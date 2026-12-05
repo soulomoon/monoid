@@ -1,0 +1,738 @@
+import "adb_proto"
+import "base_codec"
+import "grant_proto"
+import "host_runtime"
+import "net"
+
+pub let GRANT_REFUSED_CODE : String = "adb_grant_refused"
+
+// Private AF_UNIX endpoint handoff from authorized DevicesActor to the phone's reverse QUIC stream worker.
+pub struct ReverseTunnelHandoff {
+  pub kind : String
+  pub bridge_fd : Int
+  pub cancel : host_runtime::CancelToken
+  pub timeout_ms : Int64
+  pub ready : Channel[Result[Unit, String]]
+}
+
+pub struct PhoneControlReply {
+  pub status : Int
+  pub body : String
+}
+
+pub fn is_valid_android_package(name : String) -> Bool {
+  if name.length() == 0 || name.length() > 200 { return false }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95
+    if !ok { return false }
+  }
+  true
+}
+
+fn filter_digits(raw : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      sb.write_string(raw.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn first_line_trimmed(s : String) -> String {
+  let nl = s.index_of("\n")
+  let part = if nl >= 0 { s.slice(0, nl) } else { s }
+  part.trim()
+}
+
+fn phone_msg_json(message : String, code : Option[String] = None) -> String {
+  let fields : Array[(String, base_codec::Json)] = [("message", base_codec::json_str(message))]
+  match code {
+    Some(c) => fields.push(("code", base_codec::json_str(c)))
+    None => ()
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn parse_grant_scope_str(s : String) -> Option[grant_proto::GrantScope] {
+  match s {
+    "hour" => Some(grant_proto::GrantScope::Hour)
+    "idle" => Some(grant_proto::GrantScope::Idle)
+    "eight" => Some(grant_proto::GrantScope::Eight)
+    "chat" => Some(grant_proto::GrantScope::Chat)
+    _ => None
+  }
+}
+
+fn emit_device_event(subs : Array[DeviceEventsQueue], ev : DeviceEvent) -> Unit {
+  for q in subs {
+    q.push(ev)
+  }
+}
+
+pub fn DevicesService::set_station_id(self : DevicesService, station_id : String) -> Unit {
+  let _ = self.mailbox.send(DeviceCommand::SetStationId(own_str(station_id)))
+}
+
+pub fn DevicesService::subscribe_device_events(self : DevicesService, q : DeviceEventsQueue) -> Unit {
+  let _ = self.mailbox.send(DeviceCommand::SubscribeDeviceEvents(q))
+}
+
+// Registers a phone `op: "share"` over a private AF_UNIX endpoint with reverse QUIC tunnel handoff.
+// Never binds a bare TCP listener.
+pub fn DevicesService::share_phone_reverse(
+  self : DevicesService,
+  conn_fd : Int,
+  phone_key : String,
+  owner_email : String,
+  owner_name : String,
+  workspace : String,
+  handoff_ch : Channel[ReverseTunnelHandoff],
+) -> Result[SharePhoneResult, String] {
+  let reply : Channel[Result[SharePhoneResult, String]] = Channel::new(1)
+  let cmd = DeviceCommand::SharePhoneReverse(conn_fd, phone_key, owner_email, owner_name, workspace, handoff_ch, reply)
+  if !self.mailbox.send(cmd) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+fn await_reverse_tunnel_ready(
+  w : World,
+  local_fd : Int,
+  child_tok : host_runtime::CancelToken,
+  ready : Channel[Result[Unit, String]],
+  timeout_ms : Int64,
+) -> Result[(Int, host_runtime::CancelToken), String] {
+  let deadline = clock_monotonic_us() + timeout_ms * 1000L
+  while true {
+    if host_runtime::cancelled(child_tok) {
+      tcp_close(w, local_fd)
+      return Err("reverse tunnel cancelled")
+    }
+    let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
+    if rem_ms <= 0L {
+      host_runtime::cancel(child_tok)
+      tcp_close(w, local_fd)
+      return Err("the phone did not take the tunnel")
+    }
+    let step = if rem_ms > 25L { 25L } else { rem_ms }
+    match ready.recv_timeout(step) {
+      Ok(Some(Ok(_))) => return Ok((local_fd, child_tok))
+      Ok(Some(Err(e))) => {
+        host_runtime::cancel(child_tok)
+        tcp_close(w, local_fd)
+        return Err(e)
+      }
+      Ok(None) => {
+        host_runtime::cancel(child_tok)
+        tcp_close(w, local_fd)
+        return Err("the phone closed the tunnel")
+      }
+      Err(_) => ()
+    }
+  }
+  host_runtime::cancel(child_tok)
+  tcp_close(w, local_fd)
+  Err("the phone did not take the tunnel")
+}
+
+// Chat-authorized reverse tunnel handoff: ALWAYS requires a live, non-revoked, same-workspace,
+// non-archived grant for `(session_key, grant_id)` (never falls back to unauthenticated shared mode).
+pub fn DevicesService::open_phone_reverse_tunnel(
+  self : DevicesService,
+  w : World,
+  phone_key : String,
+  workspace : String,
+  session_key : String,
+  grant_id : String,
+  kind : String,
+  caller_cancel : Option[host_runtime::CancelToken],
+  timeout_ms : Int64,
+) -> Result[(Int, host_runtime::CancelToken), String] {
+  let reply : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]] = Channel::new(1)
+  let cmd = DeviceCommand::OpenPhoneReverseTunnel(phone_key, workspace, session_key, grant_id, kind, false, caller_cancel, timeout_ms, reply)
+  if !self.mailbox.send(cmd) { return Err("devices actor stopped") }
+  let (local_fd, child_tok, ready) = reply.recv().unwrap_or(Err("devices actor stopped"))?
+  await_reverse_tunnel_ready(w, local_fd, child_tok, ready, timeout_ms)
+}
+
+// Station-internal reverse tunnel handoff for real ADB connect probe, `pair`, and `grant` control ops.
+fn open_phone_reverse_tunnel_internal(
+  mailbox : host_runtime::Mailbox[DeviceCommand],
+  w : World,
+  phone_key : String,
+  workspace : String,
+  kind : String,
+  caller_cancel : Option[host_runtime::CancelToken],
+  timeout_ms : Int64,
+) -> Result[(Int, host_runtime::CancelToken), String] {
+  let reply : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]] = Channel::new(1)
+  let cmd = DeviceCommand::OpenPhoneReverseTunnel(phone_key, workspace, "", "", kind, true, caller_cancel, timeout_ms, reply)
+  if !mailbox.send(cmd) { return Err("devices actor stopped") }
+  let (local_fd, child_tok, ready) = reply.recv().unwrap_or(Err("devices actor stopped"))?
+  await_reverse_tunnel_ready(w, local_fd, child_tok, ready, timeout_ms)
+}
+
+// Production public entry for an approved chat to open a real reverse ADB `connect` stream directly.
+pub fn DevicesService::open_authorized_phone_adb(
+  self : DevicesService,
+  w : World,
+  session_key : String,
+  workspace : String,
+  device : String,
+  caller_cancel : Option[host_runtime::CancelToken],
+  timeout_ms : Int64,
+) -> Result[(Int, host_runtime::CancelToken), String] {
+  let res_ch : Channel[Result[(String, String), String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ResolveAuthorizedPhone(session_key, workspace, device, res_ch)) {
+    return Err("devices actor stopped")
+  }
+  let (phone_key, grant_id) = res_ch.recv().unwrap_or(Err("devices actor stopped"))?
+  self.open_phone_reverse_tunnel(w, phone_key, workspace, session_key, grant_id, "connect", caller_cancel, timeout_ms)
+}
+
+pub fn DevicesService::handle_phone_control(
+  self : DevicesService,
+  w : World,
+  phone_key : String,
+  owner_email : String,
+  workspace : String,
+  head_json : String,
+  cancel : host_runtime::CancelToken,
+) -> PhoneControlReply {
+  if host_runtime::cancelled(cancel) {
+    return PhoneControlReply::{ status: 499, body: phone_msg_json("cancelled") }
+  }
+  let head = match base_codec::json_parse(head_json) {
+    Ok(v) => v
+    Err(_) => return PhoneControlReply::{ status: 400, body: phone_msg_json("invalid adb ask") }
+  }
+  let ask = match base_codec::json_get(head, "adb") {
+    Some(Obj(fs)) => base_codec::json_obj(fs)
+    _ => head
+  }
+  let op = match base_codec::json_get(ask, "op") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  if op == "lasts" {
+    return PhoneControlReply::{ status: 200, body: "{\"lasts\":\"chat\"}" }
+  }
+  if op == "pair" {
+    let typed = match base_codec::json_get(ask, "code") { Some(Str(s)) => s; _ => "" }
+    let code = filter_digits(typed)
+    if code.length() != 6 {
+      return PhoneControlReply::{ status: 422, body: phone_msg_json("pairing code must be 6 digits") }
+    }
+    return self.run_phone_pair_op(w, phone_key, workspace, code, cancel)
+  }
+  if op == "grant" {
+    return self.run_phone_grant_op(w, phone_key, workspace, cancel)
+  }
+  let reply : Channel[PhoneControlReply] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::PhoneControlOp(phone_key, owner_email, workspace, head_json, reply)) {
+    return PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") }
+  }
+  reply.recv().unwrap_or(PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") })
+}
+
+fn handle_share_phone_reverse(
+  w : World,
+  s : Scope,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  actor_token : host_runtime::CancelToken,
+  phones : Map[String, ActivePhone],
+  retired_phones : Map[Int64, ActivePhone],
+  offer_id : Int64,
+  conn_fd : Int,
+  phone_key : String,
+  owner_email : String,
+  owner_name : String,
+  workspace : String,
+  handoff_ch : Channel[ReverseTunnelHandoff],
+  reply : Channel[Result[SharePhoneResult, String]],
+) -> Unit {
+  let parsed = match read_ndjson_line(w, conn_fd, actor_token, 16384, 5000) {
+    Ok(pair) => pair
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err(e))
+      return
+    }
+  }
+  let (head_line, saw_fin) = parsed
+  let ask = match parse_adb_share_head(head_line) {
+    Ok(a) => a
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err("invalid adb ask: " + e))
+      return
+    }
+  }
+  let is_share = match ask.op {
+    adb_proto::AdbOp::Share => true
+    _ => false
+  }
+  match phones.get(phone_key) {
+    Some(old) => {
+      old.alive.store(0)
+      host_runtime::cancel(old.token)
+      old.state_wake.stop()
+      match old.reverse_handoff { Some(ch) => ch.close(); None => () }
+      retired_phones.set(old.offer_id, old)
+    }
+    None => ()
+  }
+  let opened_wake : Result[host_runtime::Mailbox[Int], String] = host_runtime::Mailbox::new(64)
+  let state_wake = match opened_wake {
+    Ok(b) => b
+    Err(e) => {
+      tcp_close(w, conn_fd)
+      handoff_ch.close()
+      let _ = reply.send(Err(e))
+      return
+    }
+  }
+  let state_queue : Mutex[Array[String]] = Mutex::new([])
+  let tunnel_tokens : Mutex[Array[(String, String, host_runtime::CancelToken)]] = Mutex::new([])
+  let share_token = host_runtime::CancelToken::new()
+  let alive = AtomicInt::new(1)
+  // P0: NEVER fabricate "connected" or "reverse:..." when adbd is off or connect port is absent!
+  let adbd_ready = ask.adbd != Some(false) && ask.connect.is_some()
+  let initial_state = if adbd_ready {
+    adb_proto::AdbStateEvent::{ serial: "", adb: "connecting", message: "", screens: None }
+  } else {
+    adb_proto::AdbStateEvent::{ serial: "", adb: "off", message: "wireless debugging is off on the phone", screens: None }
+  }
+  let initial_json = initial_state.to_json()
+  let entry = ActivePhone::{
+    key: phone_key,
+    offer_id: offer_id,
+    workspace: workspace,
+    owner_email: owner_email,
+    owner_name: owner_name,
+    device_name: ask.device.unwrap_or("android"),
+    android: ask.android.unwrap_or(""),
+    package_name: ask.package_name.unwrap_or(""),
+    pair_open: ask.pair.unwrap_or(false),
+    serial: "",
+    listen_port: 0,
+    transport_host: "",
+    transport_port: 0,
+    reverse_handoff: Some(handoff_ch),
+    state: initial_state,
+    state_wake: state_wake,
+    state_queue: state_queue,
+    token: share_token,
+    alive: alive,
+    tunnel_tokens: tunnel_tokens,
+  }
+  phones.set(phone_key, entry)
+  let spawn_init_json = own_str(initial_json)
+  let spawn_key = own_str(phone_key)
+  let online_ch : Channel[Bool] = Channel::new(1)
+  spawn(s, fn() -> Unit {
+    run_phone_share_connection(w, conn_fd, is_share, saw_fin, spawn_init_json, state_wake, state_queue, share_token, online_ch, alive, actor_mailbox, spawn_key, offer_id)
+  })
+  if online_ch.recv() == Some(true) {
+    if adbd_ready {
+      let probe_key = own_str(phone_key)
+      let probe_ws = own_str(workspace)
+      spawn(s, fn() -> Unit {
+        run_phone_connect_probe_sync(actor_mailbox, w, probe_key, probe_ws, share_token)
+      })
+    }
+    let _ = reply.send(Ok(SharePhoneResult::{ serial: "", offer_id: offer_id }))
+  } else {
+    handoff_ch.close()
+    retired_phones.set(offer_id, entry)
+    let _ = phones.remove(phone_key)
+    let _ = reply.send(Err("phone share closed before coming online"))
+  }
+}
+
+fn handle_open_phone_reverse_tunnel(
+  w : World,
+  s : Scope,
+  store : DevicesStore,
+  phones : Map[String, ActivePhone],
+  now_ms : Int64,
+  now_secs : Int64,
+  phone_key : String,
+  workspace : String,
+  session_key : String,
+  grant_id : String,
+  kind : String,
+  is_internal : Bool,
+  caller_cancel : Option[host_runtime::CancelToken],
+  timeout_ms : Int64,
+  reply : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]],
+) -> Unit {
+  let ph = match phones.get(phone_key) {
+    Some(p) if p.alive.load() != 0 && p.workspace == workspace => p
+    _ => { let _ = reply.send(Err("phone is not online in workspace")); return }
+  }
+  let handoff_ch = match ph.reverse_handoff {
+    Some(ch) => ch
+    None => { let _ = reply.send(Err("phone does not have a reverse QUIC transport")); return }
+  }
+  if is_internal {
+    if kind == "pair" {
+      if !ph.pair_open {
+        let _ = reply.send(Err("pairing port is not open on the phone"))
+        return
+      }
+    } else if kind != "connect" {
+      let _ = reply.send(Err("unknown internal reverse tunnel kind: " + kind))
+      return
+    }
+  } else {
+    // P1-4: Chat-authorized tunnels (`connect` / `fetch`) ALWAYS require a live, non-revoked grant!
+    if kind != "connect" && kind != "fetch" {
+      let _ = reply.send(Err("unknown authorized reverse tunnel kind: " + kind))
+      return
+    }
+    if grant_id == "" || session_key == "" {
+      let _ = reply.send(Err("phone requires an active grant"))
+      return
+    }
+    match store.is_phone_grant_revoked(ph.owner_email, grant_id, now_secs) {
+      Ok(true) => { let _ = reply.send(Err("phone grant was revoked")); return }
+      Ok(false) => ()
+      Err(e) => { let _ = reply.send(Err("revoke check failed: " + e)); return }
+    }
+    let g = match store.get_phone_request(grant_id) {
+      Ok(Some(r)) => r
+      Ok(None) => { let _ = reply.send(Err("unknown phone grant")); return }
+      Err(e) => { let _ = reply.send(Err(e)); return }
+    }
+    if !is_phone_grant_live(g, now_ms) {
+      let _ = reply.send(Err("phone grant is expired or not granted"))
+      return
+    }
+    if ascii_lower(g.owner) != ascii_lower(ph.owner_email) {
+      let _ = reply.send(Err("grant owner mismatch"))
+      return
+    }
+    if g.session != session_key {
+      let _ = reply.send(Err("grant belongs to another session"))
+      return
+    }
+    let sinfo = match store.get_session_info(g.session) {
+      Ok(Some(si)) => si
+      Ok(None) => { let _ = reply.send(Err("grant session does not exist")); return }
+      Err(e) => { let _ = reply.send(Err(e)); return }
+    }
+    if sinfo.archived_at != None {
+      let _ = reply.send(Err("grant session is archived"))
+      return
+    }
+    if sinfo.ws.unwrap_or(store.home_workspace) != workspace {
+      let _ = reply.send(Err("cross-workspace phone tunnel denied"))
+      return
+    }
+    match store.touch_phone_grant(g.id, now_ms) {
+      Err(e) => { let _ = reply.send(Err(e)); return }
+      Ok(_) => ()
+    }
+  }
+  let (local_fd, bridge_fd) = match host_runtime::socketpair() {
+    Ok(pair) => pair
+    Err(e) => { let _ = reply.send(Err(e)); return }
+  }
+  let child_tok = host_runtime::CancelToken::new()
+  link_parent_cancel(w, s, Some(ph.token), child_tok)
+  link_parent_cancel(w, s, caller_cancel, child_tok)
+  prune_cancelled_tunnel_tokens(ph.tunnel_tokens)
+  let tlist = ph.tunnel_tokens.lock()
+  tlist.push((if is_internal { "" } else { own_str(grant_id) }, if is_internal { "" } else { own_str(session_key) }, child_tok))
+  ph.tunnel_tokens.unlock()
+  let ready : Channel[Result[Unit, String]] = Channel::new(1)
+  let msg = ReverseTunnelHandoff::{
+    kind: own_str(kind),
+    bridge_fd: bridge_fd,
+    cancel: child_tok,
+    timeout_ms: timeout_ms,
+    ready: ready,
+  }
+  if !handoff_ch.send(move msg) {
+    host_runtime::cancel(child_tok)
+    prune_cancelled_tunnel_tokens(ph.tunnel_tokens)
+    tcp_close(w, local_fd)
+    tcp_close(w, bridge_fd)
+    let _ = reply.send(Err("phone reverse transport closed"))
+    return
+  }
+  let _ = reply.send(Ok((local_fd, child_tok, ready)))
+}
+
+fn handle_phone_control_op(
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  phones : Map[String, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  now_ms : Int64,
+  now_secs : Int64,
+  owner_email : String,
+  workspace : String,
+  head_json : String,
+  reply : Channel[PhoneControlReply],
+) -> Unit {
+  let head = match base_codec::json_parse(head_json) {
+    Ok(v) => v
+    Err(_) => { let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json("invalid adb ask") }); return }
+  }
+  let ask = match base_codec::json_get(head, "adb") {
+    Some(Obj(fs)) => base_codec::json_obj(fs)
+    _ => head
+  }
+  let op = match base_codec::json_get(ask, "op") { Some(Str(s)) => s; _ => "" }
+  let email_lc = ascii_lower(owner_email)
+  if op == "grants" {
+    match store.list_owner_grants_and_revokes_json(email_lc, workspace, now_ms) {
+      Ok(body) => { let _ = reply.send(PhoneControlReply::{ status: 200, body: body }) }
+      Err(e) => { let _ = reply.send(PhoneControlReply::{ status: 500, body: phone_msg_json(e) }) }
+    }
+    return
+  }
+  if op == "revoke" {
+    let is_relay = match base_codec::json_get(ask, "relay") { Some(Bool(true)) => true; _ => false }
+    if is_relay {
+      let signed = match base_codec::json_get(ask, "signed") {
+        Some(v) => v
+        None => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("not a signature") }); return }
+      }
+      let (chk_req_id, _chk_exp, chk_text) = match validate_signed_revoke(signed) {
+        Ok(t) => t
+        Err(why) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(why) }); return }
+      }
+      if store.station_id != "" {
+        let rev_st = signed_revoke_station(chk_text)
+        if rev_st == store.station_id || rev_st.ends_with("/" + store.station_id) {
+          match store.get_phone_request(chk_req_id) {
+            Ok(Some(g)) if ascii_lower(g.owner) == email_lc => {
+              if store.session_workspace(g.session) != Ok(Some(workspace)) {
+                let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("cross-workspace revoke denied") })
+                return
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      match store.keep_phone_revoke(email_lc, signed, now_secs) {
+        Err(why) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(why) }) }
+        Ok(Some((req_id, kept_json))) => {
+          if store.station_id != "" {
+            let rev_st = signed_revoke_station(kept_json)
+            if rev_st == store.station_id || rev_st.ends_with("/" + store.station_id) {
+              match store.get_phone_request(req_id) {
+                Ok(Some(g)) => {
+                  if ascii_lower(g.owner) == email_lc && store.session_workspace(g.session) == Ok(Some(workspace)) {
+                    cut_phone_grant_tunnels(doors, phones, req_id, email_lc, workspace)
+                  }
+                }
+                _ => ()
+              }
+            }
+          }
+          emit_device_event(event_subs, DeviceEvent::{
+            name: "adb-revoke",
+            data_json: kept_json,
+            workspace: workspace,
+            email: email_lc,
+            key: "adb-revoke\u{0}" + email_lc + "\u{0}" + req_id,
+          })
+          let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"ok\":true}" })
+        }
+        Ok(None) => { let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"ok\":true}" }) }
+      }
+      return
+    }
+    let id = match base_codec::json_get(ask, "request") { Some(Str(s)) => s; _ => "" }
+    let existing = match store.get_phone_request(id) {
+      Ok(Some(r)) => r
+      Ok(None) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("no such request") }); return }
+      Err(e) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(e) }); return }
+    }
+    if store.session_workspace(existing.session) != Ok(Some(workspace)) {
+      let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("no such request") })
+      return
+    }
+    if ascii_lower(existing.owner) != email_lc {
+      let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("only its owner takes a grant back") })
+      return
+    }
+    match existing.status {
+      grant_proto::GrantStatus::Granted | grant_proto::GrantStatus::Pending => ()
+      st => {
+        let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("the request is " + status_to_sql(st) + " already") })
+        return
+      }
+    }
+    let signed_val : Option[(String, Int64, String)] = match base_codec::json_get(ask, "signed") {
+      Some(Null) | None => None
+      Some(v) => {
+        match validate_signed_revoke(v) {
+          Ok((s_req_id, s_exp, s_text)) => {
+            if s_req_id != id {
+              let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("signed revoke does not match request") })
+              return
+            }
+            Some((s_req_id, s_exp, s_text))
+          }
+          Err(why) => {
+            let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(why) })
+            return
+          }
+        }
+      }
+    }
+    let next_status = match existing.status {
+      grant_proto::GrantStatus::Pending => grant_proto::GrantStatus::Denied
+      _ => grant_proto::GrantStatus::Ended
+    }
+    let ended = grant_proto::PhoneRequestRecord::{
+      ..existing,
+      status: next_status,
+      why: Some("revoked"),
+      last_used_at: None,
+    }
+    match store.settle_phone_request_atomic(ended, false, true, email_lc, now_ms, None, signed_revoke=signed_val) {
+      Err(e) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(e) }) }
+      Ok(_) => {
+        match signed_val {
+          Some((req_id, rev_exp, kept_json)) if rev_exp > now_secs => {
+            emit_device_event(event_subs, DeviceEvent::{
+              name: "adb-revoke",
+              data_json: kept_json,
+              workspace: workspace,
+              email: email_lc,
+              key: "adb-revoke\u{0}" + email_lc + "\u{0}" + req_id,
+            })
+          }
+          _ => ()
+        }
+        let _ = store.replay_card_outcomes(now_ms)
+        cut_phone_grant_tunnels(doors, phones, id, email_lc, workspace)
+        let shown = phone_request_shown_json(store, ended)
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: shown,
+          workspace: workspace,
+          email: email_lc,
+          key: "adb-grant\u{0}" + ended.id,
+        })
+        let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"request\":" + shown + "}" })
+      }
+    }
+    return
+  }
+  if op == "sign" {
+    let id = match base_codec::json_get(ask, "request") { Some(Str(s)) => s; _ => "" }
+    let signed = match base_codec::json_get(ask, "signed") {
+      Some(v) => v
+      None => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("not a signature") }); return }
+    }
+    match store.sign_phone_request(email_lc, id, workspace, signed, now_ms=now_ms) {
+      Err(why) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(why) }) }
+      Ok(updated) => {
+        let _ = store.replay_card_outcomes(now_ms)
+        let shown = phone_request_shown_json(store, updated)
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: shown,
+          workspace: workspace,
+          email: email_lc,
+          key: "adb-grant\u{0}" + updated.id,
+        })
+        let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"request\":" + shown + "}" })
+      }
+    }
+    return
+  }
+  if op == "decide" {
+    let id = match base_codec::json_get(ask, "request") { Some(Str(s)) => s; _ => "" }
+    let existing = match store.get_phone_request(id) {
+      Ok(Some(r)) => r
+      Ok(None) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("no such request") }); return }
+      Err(e) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(e) }); return }
+    }
+    if store.session_workspace(existing.session) != Ok(Some(workspace)) {
+      let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("no such request") })
+      return
+    }
+    if ascii_lower(existing.owner) != email_lc {
+      let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("only the person the chat's agent works for decides its requests") })
+      return
+    }
+    match existing.status {
+      grant_proto::GrantStatus::Pending => ()
+      st => {
+        let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("the request is " + status_to_sql(st) + " already") })
+        return
+      }
+    }
+    let scope_opt = match base_codec::json_get(ask, "scope") {
+      None | Some(Null) => None
+      Some(Str(s)) => match parse_grant_scope_str(s) {
+        Some(sc) => Some(sc)
+        None => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("scope: hour, idle, eight or chat") }); return }
+      }
+      _ => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("scope: hour, idle, eight or chat") }); return }
+    }
+    if scope_opt.is_some() {
+      match store.get_session_info(existing.session) {
+        Ok(Some(si)) if si.archived_at == None => ()
+        _ => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json("the chat is archived") }); return }
+      }
+    }
+    let signed_opt = match base_codec::json_get(ask, "signed") {
+      Some(Null) | None => None
+      Some(v) => match normalize_signed_grant(v) {
+        Ok(k) => Some(k)
+        Err(_) => None
+      }
+    }
+    let updated = match scope_opt {
+      None => grant_proto::PhoneRequestRecord::{
+        ..existing,
+        status: grant_proto::GrantStatus::Denied,
+        grant_scope: None,
+        exp: None,
+        why: Some("denied"),
+        last_used_at: None,
+        signed: None,
+      }
+      Some(sc) => grant_proto::PhoneRequestRecord::{
+        ..existing,
+        status: grant_proto::GrantStatus::Granted,
+        grant_scope: Some(sc),
+        exp: Some(now_secs + grant_scope_max_secs(sc)),
+        why: None,
+        last_used_at: Some(now_ms),
+        signed: signed_opt,
+      }
+    }
+    match store.settle_phone_request_atomic(updated, true, true, email_lc, now_ms, None) {
+      Err(e) => { let _ = reply.send(PhoneControlReply::{ status: 422, body: phone_msg_json(e) }) }
+      Ok(_) => {
+        let _ = store.replay_card_outcomes(now_ms)
+        let shown = phone_request_shown_json(store, updated)
+        emit_device_event(event_subs, DeviceEvent::{
+          name: "adb-grant",
+          data_json: shown,
+          workspace: workspace,
+          email: email_lc,
+          key: "adb-grant\u{0}" + updated.id,
+        })
+        let _ = reply.send(PhoneControlReply::{ status: 200, body: "{\"request\":" + shown + "}" })
+      }
+    }
+    return
+  }
+  let _ = reply.send(PhoneControlReply::{ status: 400, body: phone_msg_json("unknown adb ask") })
+}

@@ -1,4 +1,4 @@
-// How a thread found live transcript paths before the MoonBit program (`--builder live-locator`) took it: what the
+// How a thread found live transcript paths before the reader (`--builder live-locator`) took it: what the
 // program is compared with (test/mb-live-locator.test.ts, given a LiveLocator as its `reference`). The temporary source
 // snapshot keeps its order without holding a main-database read transaction while the filesystem is searched.
 import { parentPort, workerData } from "node:worker_threads";

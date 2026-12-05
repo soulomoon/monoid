@@ -1,0 +1,728 @@
+import "base_codec"
+import "host_http"
+import "host_connects"
+import "host_mesh"
+import "host_shim"
+import "host_upkeep"
+import "station_common"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+// Admin sign-ins for new subscription profiles (`POST /admin-api/logins`, `DELETE /admin-api/logins/:id`,
+// `overview.logins`, matching `station/src/accounts/login.ts` and `station/src/accounts/index.ts`).
+
+let PROFILE_LOGIN_EVENTS : Int64 = 137438953472L
+let PROFILE_LOGIN_TIMEOUT_MS : Int64 = 900000L
+let PROFILE_LOGIN_OUTPUT_MAX : Int = 16384
+// The active-session cap a newly signed-in subscription is given (accounts/index.ts
+// `DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS`).
+let NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS : Int = 8
+
+struct ProfileLogin {
+  id : String
+  runtime : String
+  home : String
+  fresh : Bool
+  workspace : String
+  mut state : String
+  mut url : Option[String]
+  mut user_code : Option[String]
+  mut error : Option[String]
+  started_at : Int64
+  mut expires_at : Int64
+  mut created : Option[String]
+  mut create_error : Option[String]
+  mut child : Option[station_sys::ChildProcess]
+  event_id : Int64
+  mut out_eof : Bool
+  mut err_eof : Bool
+  mut exited : Bool
+  mut exit_code : Option[Int]
+  mut output : String
+  opened : String
+  page : host_connects::LoginPageLife
+  browser : Bool
+  mut screen : Option[(String,String)]
+}
+
+struct ProfileLogins {
+  data : String
+  share : Option[host_upkeep::ShareHandle]
+  connects : Option[host_connects::ConnectsHandle]
+  pending : Map[String, ProfileLogin]
+  events : Map[Int64, String]
+  mut next_event : Int64
+  mut dirty : Bool
+}
+
+fn open_profile_logins(data : String, share : Option[host_upkeep::ShareHandle] = None, connects : Option[host_connects::ConnectsHandle] = None) -> ProfileLogins {
+  ProfileLogins::{
+    data: data,
+    share: share,
+    connects: connects,
+    pending: Map::new(),
+    events: Map::new(),
+    next_event: PROFILE_LOGIN_EVENTS,
+    dirty: false,
+  }
+}
+
+fn profile_login_job_json(p : ProfileLogin, viewer : Option[host_mesh::Viewer] = None) -> base_codec::Json {
+  let url_j = match p.url { Some(u) => base_codec::json_str(u); None => base_codec::json_null() }
+  let code_j = match p.user_code { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }
+  let err_j = match p.error { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }
+  let fields = [
+    ("profile", base_codec::json_str(p.id)),
+    ("runtime", base_codec::json_str(p.runtime)),
+    ("state", base_codec::json_str(p.state)),
+    ("url", url_j),
+    ("userCode", code_j),
+    ("error", err_j),
+    ("startedAt", base_codec::json_int64(p.started_at)),
+    ("expiresAt", base_codec::json_int64(p.expires_at)),
+  ]
+  if p.browser && (p.state == "needs_code" || p.state == "needs_approval") && p.url.is_some() {
+    fields.push(("browser",base_codec::json_bool(true)))
+  }
+  if let (Some((workspace,screen)),Some(member)) = (p.screen,viewer) {
+    if workspace == member.workspace && !member.read_only() && p.page.visible(screen) { fields.push(("screen",base_codec::json_str(screen))) }
+  }
+  base_codec::json_obj(fields)
+}
+
+fn ProfileLogins::overview_json(self : ProfileLogins, viewer : Option[host_mesh::Viewer] = None) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  match viewer {
+    Some(v) if v.read_only() => return out
+    _ => ()
+  }
+  for id in self.pending.keys() {
+    let p = self.pending[id]
+    if !p.fresh { continue }
+    match viewer {
+      Some(v) => if !profile_login_same_workspace(p,v.workspace) { continue }
+      None => ()
+    }
+    let created_j = match p.created { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }
+    let cerr_j = match p.create_error { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }
+    out.push(base_codec::json_obj([
+      ("id", base_codec::json_str(p.id)),
+      ("runtime", base_codec::json_str(p.runtime)),
+      ("job", profile_login_job_json(p,viewer=viewer)),
+      ("created", created_j),
+      ("error", cerr_j),
+    ]))
+  }
+  out
+}
+
+fn is_upper_alnum(s : String, min_len : Int, max_len : Int) -> Bool {
+  if s.length() < min_len || s.length() > max_len { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+    if !ok { return false }
+  }
+  true
+}
+
+// Matches `station/src/accounts/login.ts` `deviceCode`.
+fn parse_device_code(output : String) -> Option[String] {
+  let words : Array[String] = []
+  let mut cur = StringBuilder::new()
+  for i in 0..<output.length() {
+    let c = output.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+    if ok {
+      cur.write_string(output.slice(i, i + 1))
+    } else {
+      let w = cur.to_string()
+      if w != "" { words.push(w) }
+      cur = StringBuilder::new()
+    }
+  }
+  let tail = cur.to_string()
+  if tail != "" { words.push(tail) }
+  for word in words {
+    let parts = word.split("-")
+    for i in 0..<parts.length() - 1 {
+      if is_upper_alnum(parts[i], 4, 4) && is_upper_alnum(parts[i + 1], 4, 6) {
+        return Some(parts[i] + "-" + parts[i + 1])
+      }
+    }
+  }
+  None
+}
+
+fn find_device_url(output : String, site : String) -> Option[String] {
+  let mut i = 0
+  while i < output.length() {
+    let rest = output.slice(i, output.length())
+    let at = rest.index_of(site)
+    if at < 0 { break }
+    let start = i + at
+    let mut end = start
+    while end < output.length() {
+      let c = output.code_unit_at(end)
+      if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 { break }
+      end += 1
+    }
+    let u = output.slice(start, end)
+    if u.contains("device") { return Some(u) }
+    i = end + 1
+  }
+  None
+}
+
+// Keeps the last `max` bytes of `s` without splitting a UTF-8 code point
+// (aligned with `station/src/accounts/login.ts:1100` bounded output buffer).
+fn tail_utf8_bytes(s : String, max : Int) -> String {
+  if s.length() <= max { return s }
+  let mut start = s.length() - max
+  while start < s.length() && (s.code_unit_at(start) & 0xC0) == 0x80 { start += 1 }
+  s.slice(start, s.length())
+}
+
+// Strips ANSI CSI escape sequences (`\x1b[...<letter>`) so URLs and prompts parse cleanly.
+fn strip_ansi_csi(s : String) -> String {
+  if !s.contains("\x1b") { return s }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 27 && i + 1 < s.length() && s.code_unit_at(i + 1) == 91 {
+      i += 2
+      while i < s.length() {
+        let ch = s.code_unit_at(i)
+        i += 1
+        if ch >= 64 && ch <= 126 { break }
+      }
+      continue
+    }
+    sb.write_string(s.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+// Matches `station/src/accounts/login.ts:1267-1273` Claude authorize URL extraction.
+fn find_claude_auth_url(output : String) -> Option[String] {
+  let mut i = 0
+  while i < output.length() {
+    let rest = output.slice(i, output.length())
+    let at = rest.index_of("https://")
+    if at < 0 { break }
+    let start = i + at
+    let mut end = start
+    while end < output.length() {
+      let c = output.code_unit_at(end)
+      if c <= 32 || c == 34 || c == 39 || c == 60 || c == 62 || c == 41 { break }
+      end += 1
+    }
+    let u = output.slice(start, end)
+    if u.contains("/oauth/authorize?") && !u.ends_with("?") { return Some(u) }
+    i = end + 1
+  }
+  None
+}
+
+// Validates and normalizes a pasted Claude OAuth code or callback URL into `code#state`
+// (matching `station/src/accounts/login.ts:1315-1341` `claudeCodeOf`).
+fn claude_code_of(raw : String, auth_url : Option[String]) -> Result[String, String] {
+  let clean = raw.trim()
+  if clean == "" { return Err("code is required") }
+  let expected = match auth_url {
+    Some(u) => query_param(u.split("#")[0], "state").unwrap_or("").trim()
+    None => ""
+  }
+  let lower = station_common::ascii_lower(clean)
+  let mut code = ""
+  let mut state = ""
+  if lower.starts_with("http://") || lower.starts_with("https://") {
+    let callback = clean.split("#")[0]
+    let q_at = callback.index_of("?")
+    let path_part = if q_at >= 0 { callback.slice(0, q_at) } else { callback }
+    let is_authorize = path_part.ends_with("/authorize") || path_part.ends_with("/authorize/")
+    code = if is_authorize { "" } else { query_param(callback, "code").unwrap_or("").trim() }
+    state = query_param(callback, "state").unwrap_or("").trim()
+  } else {
+    let parts = clean.split("#")
+    if parts.length() != 2 { return Err("paste the full code#state value shown after signing in") }
+    code = parts[0].trim()
+    state = parts[1].trim()
+  }
+  if code == "" || state == "" { return Err("paste the full code#state value shown after signing in") }
+  if expected != "" && state != expected { return Err("code state does not match this sign-in") }
+  Ok(code + "#" + state)
+}
+
+fn slugify_profile_id(raw : String, max_len : Int) -> String {
+  let lower = station_common::ascii_lower(raw.trim())
+  let sb = StringBuilder::new()
+  let mut prev_dash = true
+  let mut n = 0
+  for i in 0..<lower.length() {
+    if n >= max_len { break }
+    let c = lower.code_unit_at(i)
+    let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+    if alnum {
+      sb.write_string(lower.slice(i, i + 1))
+      prev_dash = false
+      n += 1
+    } else if !prev_dash && n < max_len {
+      sb.write_string("-")
+      prev_dash = true
+      n += 1
+    }
+  }
+  let mut s = sb.to_string()
+  while s.ends_with("-") { s = s.slice(0, s.length() - 1) }
+  s
+}
+
+fn unique_profile_id(w : World, data : String, base_in : String) -> String {
+  let base = if base_in == "" { "account" } else { base_in }
+  let taken : Map[String, Bool] = Map::new()
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => { for p in ps { let id = field(p, "id"); if id != "" { taken.set(id, true) } } }
+    _ => ()
+  }
+  for name in fs_list_dir(w, data + "/homes") { taken.set(name, true) }
+  if !taken.contains(base) { return base }
+  let mut n = 2
+  while n < 1000 {
+    let cand = base + "-" + n.to_string()
+    if !taken.contains(cand) { return cand }
+    n += 1
+  }
+  base + "-" + station_sys::random_hex(4).unwrap_or("x")
+}
+
+fn is_scrubbed_login_var(k : String) -> Bool {
+  k == "ANTHROPIC_API_KEY" || k == "ANTHROPIC_AUTH_TOKEN" || k == "ANTHROPIC_BASE_URL" ||
+  k == "CLAUDE_CONFIG_DIR" || k == "CLAUDECODE" || k == "CLAUDE_CODE_ENTRYPOINT" ||
+  k == "CODEX_HOME" || k == "OPENAI_API_KEY" || k == "CODEX_API_KEY" ||
+  k == "GROK_HOME" || k == "GROK_AUTH" || k == "GROK_AUTH_PATH" || k == "XAI_API_KEY" ||
+  k == "BROWSER" || k == "GH_BROWSER" || k == "STILLFAIL_LOGIN_OPENED" || k == "TERM"
+}
+
+// Where a sign-in's `security` stand-in lives (no-keychain.ts `stubDirSoon`, under the data directory as the whole
+// station keeps it): made again when missing or another, never `None` but when it cannot be written.
+fn no_keychain_dir(data : String) -> Option[String] {
+  let dir = data + "/run/no-keychain"
+  let path = dir + "/security"
+  match station_sys::read_file_strict(path) {
+    Ok(b) if b.to_string() == station_drivers::NO_KEYCHAIN_STUB => return Some(dir)
+    _ => ()
+  }
+  let _ = station_sys::mkdir_mode(data + "/run", mode=448)
+  let _ = station_sys::mkdir_mode(dir, mode=448)
+  if station_sys::write_file_atomic(path, station_drivers::NO_KEYCHAIN_STUB.to_bytes(), mode=493) { Some(dir) } else { None }
+}
+
+// The sign-in's PATH: the stand-ins for a browser first, and, for Claude Code on a Mac, the `security` that keeps its
+// login off the keychain before them (login.ts `fileCredentialsSoon`): the keychain item is named for the config
+// directory's path, which is renamed once signed in, so the login has to be the file in its home.
+fn login_path(path : String, shims : String, no_keychain : Option[String]) -> String {
+  let base = if path == "" { shims } else { shims + ":" + path }
+  match no_keychain { Some(dir) => dir + ":" + base; None => base }
+}
+
+fn ProfileLogins::start_login(self : ProfileLogins, body : String, workspace : String = "") -> host_http::Reply {
+  let parsed = match base_codec::json_parse(body) { Ok(v) => v; Err(_) => return reply(400, "{\"error\":\"invalid JSON\"}") }
+  let now = host_shim::wall_ms()
+  let id = "login-" + station_sys::random_hex(4).unwrap_or(now.to_string())
+  self.launch_login(id,field(parsed,"runtime").trim(),self.data+"/homes/"+id,true,workspace=workspace)
+}
+
+fn ProfileLogins::launch_login(self : ProfileLogins, id : String, runtime : String, home : String, fresh : Bool, workspace : String = "") -> host_http::Reply {
+  if runtime != "codex" && runtime != "claude" && runtime != "grok" {
+    return reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("unknown runtime " + runtime))])))
+  }
+  let now = host_shim::wall_ms()
+  match self.pending.get(id) {
+    Some(existing) => {
+      if workspace != "" && !profile_login_same_workspace(existing, workspace) {
+        return reply(403, "{\"error\":\"cannot replace a login started by another workspace\"}")
+      }
+      let _ = self.drop_login(id)
+    }
+    None => ()
+  }
+  if !station_sys::mkdir_p(home) { return said(500,"cannot prepare the profile's home") }
+  let run_dir = self.data + "/run"
+  let shims = run_dir + "/login-shims"
+  for d in [run_dir, shims] { let _ = station_sys::mkdir_mode(d, mode=448) }
+  write_login_browser_shims(shims)
+  let no_keychain : Option[String] = if runtime == "claude" && station_sys::os_name() == "darwin" {
+    match no_keychain_dir(self.data) {
+      Some(d) => Some(d)
+      None => {
+        if fresh { let _ = (station_jobs::sys_fs().remove_dir_all)(home) }
+        return reply(500, "{\"error\":\"cannot keep Claude Code's sign-in off the keychain\"}")
+      }
+    }
+  } else {
+    None
+  }
+  let env : Array[String] = []
+  let mut path = ""
+  for entry in station_sys::env_all() {
+    let eq = entry.index_of("=")
+    if eq <= 0 { continue }
+    let k = entry.slice(0, eq)
+    let v = entry.slice(eq + 1, entry.length())
+    if is_scrubbed_login_var(k) { continue }
+    if k == "PATH" { path = v } else { env.push(entry) }
+  }
+  env.push("PATH=" + login_path(path, shims, no_keychain))
+  env.push("TERM=xterm-256color")
+  env.push("BROWSER=" + shims + "/browser")
+  env.push("GH_BROWSER=" + shims + "/browser")
+  let (prog, args) = if runtime == "codex" {
+    env.push("CODEX_HOME=" + home)
+    ("codex", ["login", "--device-auth"])
+  } else if runtime == "grok" {
+    let ghome = home + "/grok"
+    let _ = station_sys::mkdir_p(ghome)
+    env.push("GROK_HOME=" + ghome)
+    ("grok", ["login", "--device-auth"])
+  } else {
+    env.push("CLAUDE_CONFIG_DIR=" + home)
+    ("claude", ["auth", "login"])
+  }
+  let ev_id = self.next_event
+  self.next_event += 1L
+  let opened = run_dir + "/profile-login-" + station_sys::random_hex(12).unwrap_or(ev_id.to_string()) + ".opened"
+  if !station_sys::write_file_atomic(opened,"".to_bytes(),mode=384) {
+    if fresh { let _ = (station_jobs::sys_fs().remove_dir_all)(home) }
+    return said(500,"cannot prepare the sign-in browser")
+  }
+  env.push("STILLFAIL_LOGIN_OPENED="+opened)
+  let opts = station_sys::SpawnOptions::{
+    program: prog,
+    args: args,
+    env: Some(env),
+    cwd: home,
+    new_pgid: true,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  match station_sys::proc_spawn(ev_id, opts) {
+    Err(e) => {
+      let _ = station_sys::unlink(opened)
+      if fresh { let _ = (station_jobs::sys_fs().remove_dir_all)(home) }
+      reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("cannot start login: " + e))])))
+    }
+    Ok(child) => {
+      let p = ProfileLogin::{
+        id: id,
+        runtime: runtime,
+        home: home,
+        fresh:fresh,
+        workspace: workspace,
+        state: "starting",
+        url: None,
+        user_code: None,
+        error: None,
+        started_at: now,
+        expires_at: now + PROFILE_LOGIN_TIMEOUT_MS,
+        created: None,
+        create_error: None,
+        child: Some(child),
+        event_id: ev_id,
+        out_eof: false,
+        err_eof: false,
+        exited: false,
+        exit_code: None,
+        output: "",
+        opened,
+        page: host_connects::LoginPageLife::new(),
+        browser: match self.connects { Some(connects) => connects.user_screens.available; None => false },
+        screen: None,
+      }
+      self.pending.set(id, p)
+      self.events.set(ev_id, id)
+      reply(200, base_codec::json_stringify(base_codec::json_obj([
+        ("id", base_codec::json_str(id)),
+        ("job", profile_login_job_json(p)),
+      ])))
+    }
+  }
+}
+
+fn ProfileLogins::drop_login(self : ProfileLogins, id : String, workspace : Option[String] = None) -> host_http::Reply {
+  let p = match self.pending.get(id) {
+    Some(x) => x
+    None => return reply(404, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("no route DELETE /logins/" + id))])))
+  }
+  match workspace {
+    Some(ws) if !profile_login_same_workspace(p, ws) => {
+      return reply(403, "{\"error\":\"cannot cancel a login started by another workspace\"}")
+    }
+    _ => ()
+  }
+  let _ = self.pending.remove(id)
+  let _ = self.events.remove(p.event_id)
+  p.state = "cancelled"
+  self.close_page(p,if p.fresh { "" } else { p.home })
+  match p.child {
+    Some(ch) => {
+      let _ = ch.kill(station_sys::SIG_KILL, true)
+      ch.close()
+      p.child = None
+    }
+    None => ()
+  }
+  if p.fresh && p.created.is_none() {
+    let _ = (station_jobs::sys_fs().remove_dir_all)(p.home)
+  }
+  reply(200, "{\"ok\":true}")
+}
+
+// `POST /admin-api/logins/:id/code` (matching `station/src/accounts/login.ts:807` `submitCode`).
+// Returns `(reply, changed)`.
+fn ProfileLogins::submit_code(self : ProfileLogins, id : String, body : String, from_profile : Bool = false, words : Option[host_upkeep::Words] = None, workspace : Option[String] = None) -> (host_http::Reply, Bool) {
+  let lang = fn(key : String,fallback : String) -> String { match words { Some(w) => w.tr(key,[]); None => fallback } }
+  let not_waiting = lang("station.login.notWaitingForCode","sign-in is not waiting for a code")
+  let p = match self.pending.get(id) {
+    Some(x) => x
+    None => return (if from_profile { said(400,not_waiting) } else { said(404,"no route POST /logins/"+id+"/code") },false)
+  }
+  match workspace {
+    Some(ws) if p.workspace == "" || p.workspace != ws => {
+      return (reply(403, "{\"error\":\"cannot submit a code for a login started by another workspace\"}"), false)
+    }
+    _ => ()
+  }
+  let parsed = match base_codec::json_parse(body) {
+    Ok(v) => v
+    Err(_) => return (reply(400, "{\"error\":\"invalid JSON\"}"), false)
+  }
+  if p.state != "needs_code" {
+    return (said(400,not_waiting),false)
+  }
+  let raw = match base_codec::json_get(parsed,"code") {
+    Some(Str(text)) => text
+    None | Some(Null) => ""
+    Some(value) => base_codec::json_stringify(value)
+  }
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return (said(400,lang("station.login.emptyCode","code is required")),false)
+  }
+  let clean = if p.runtime == "claude" {
+    match claude_code_of(trimmed, p.url) {
+      Ok(v) => v
+      Err(e) => return (reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))), false)
+    }
+  } else {
+    trimmed
+  }
+  if clean.contains("\u{0}") || clean.contains("\n") || clean.contains("\r") || clean.length() > 16384 {
+    return (said(400,"invalid sign-in code"),false)
+  }
+  match p.child {
+    Some(ch) if ch.write_stdin((clean+"\n").to_bytes()) => ()
+    _ => return (said(400,not_waiting),false)
+  }
+  p.state = "verifying"
+  p.expires_at = host_shim::wall_ms()+90000L
+  p.output = ""
+  (reply(200, base_codec::json_stringify(base_codec::json_obj([("job", profile_login_job_json(p))]))), true)
+}
+
+fn is_active_login_state(state : String) -> Bool {
+  state != "done" && state != "failed" && state != "cancelled"
+}
+
+fn ProfileLogins::open_browser(self : ProfileLogins, id : String) -> host_http::Reply {
+  let p = match self.pending.get(id) {
+    Some(x) => x
+    None => return reply(404, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("no route POST /logins/" + id + "/browser"))])))
+  }
+  if p.url.is_none() {
+    return reply(409, "{\"error\":\"no sign-in page to open yet\"}")
+  }
+  reply(409, "{\"error\":\"station browser is not available\"}")
+}
+
+fn ProfileLogins::delay(self : ProfileLogins, now : Int64) -> Int64 {
+  if self.dirty { return 0L }
+  let mut best = -1L
+  for id in self.pending.keys() {
+    let p = self.pending[id]
+    if !is_active_login_state(p.state) { continue }
+    let rem = if p.expires_at <= now { 0L } else { p.expires_at - now }
+    if best < 0L || rem < best { best = rem }
+  }
+  best
+}
+
+// Expires any pending sign-in past `expires_at` (15 min, matching `station/src/accounts/login.ts:441`).
+fn ProfileLogins::tick(self : ProfileLogins, now : Int64) -> Bool {
+  let mut changed = self.dirty
+  self.dirty = false
+  for id in self.pending.keys() {
+    let p = self.pending[id]
+    if !is_active_login_state(p.state) || now < p.expires_at { continue }
+    let _ = self.events.remove(p.event_id)
+    match p.child {
+      Some(ch) => {
+        let _ = ch.kill(station_sys::SIG_KILL, true)
+        ch.close()
+        p.child = None
+      }
+      None => ()
+    }
+    p.state = "failed"
+    p.error = Some("sign-in timed out")
+    self.close_page(p,if p.fresh { "" } else { p.home })
+    if p.fresh && p.created.is_none() { let _ = (station_jobs::sys_fs().remove_dir_all)(p.home) }
+    changed = true
+  }
+  changed
+}
+
+fn ProfileLogins::settle_done(self : ProfileLogins, w : World, p : ProfileLogin) -> Unit {
+  if !p.fresh || p.created.is_some() || p.create_error.is_some() { return }
+  let email : Option[String] = if p.runtime == "codex" {
+    let (e, _, _) = host_upkeep::codex_auth_email_plan(w, p.home)
+    e
+  } else {
+    None
+  }
+  let base_raw = match email { Some(e) => e; None => p.runtime + "-subscription" }
+  let slug = slugify_profile_id(base_raw, 40)
+  let profile_id = unique_profile_id(w, self.data, if slug == "" { p.runtime } else { slug })
+  let dest = self.data + "/homes/" + profile_id
+  if !station_sys::rename(p.home, dest) {
+    p.create_error = Some("cannot move login home")
+    return
+  }
+  let display_name = match email { Some(e) => e; None => p.runtime }
+  let made = base_codec::json_obj([
+    ("id", base_codec::json_str(profile_id)),
+    ("name", base_codec::json_str(display_name)),
+    ("runtime", base_codec::json_str(p.runtime)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ("home", base_codec::json_str("homes/" + profile_id)),
+    ("env", base_codec::json_obj([])),
+    // (as accounts/index.ts makes a signed-in subscription: a cap on its active sessions, guarded while new)
+    ("maxConcurrentSessions", base_codec::json_int(NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS)),
+    ("newAccountProtection", base_codec::json_bool(true)),
+  ])
+  let saved = host_upkeep::update_config(w, self.data, fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let next : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(cfg), "profiles") {
+      Some(Arr(ps)) => { for item in ps { next.push(item) } }
+      _ => ()
+    }
+    next.push(made)
+    base_codec::json_obj_set(cfg, "profiles", base_codec::json_arr(next))
+    Ok(true)
+  })
+  match saved {
+    Ok(_) => {
+      p.created = Some(profile_id)
+      match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::LoginUpdated(profile_id)) }; None => () }
+    }
+    Err(e) => {
+      let _ = (station_jobs::sys_fs().remove_dir_all)(dest)
+      p.create_error = Some(e)
+    }
+  }
+}
+
+// Returns `(handled, changed)`.
+fn ProfileLogins::on_sys(self : ProfileLogins, w : World, event_id : Int64, bytes : Bytes) -> (Bool, Bool) {
+  if event_id < PROFILE_LOGIN_EVENTS || event_id >= PROFILE_LOGIN_EVENTS + 4294967296L { return (false, false) }
+  let id = match self.events.get(event_id) { Some(i) => i; None => return (true, false) }
+  let p = match self.pending.get(id) { Some(x) => x; None => return (true, false) }
+  let mut changed = false
+  match station_sys::decode_sys_event(bytes) {
+    Some(ProcStdout(b)) | Some(ProcStderr(b)) => {
+      p.output = tail_utf8_bytes(p.output + b.to_string(), PROFILE_LOGIN_OUTPUT_MAX)
+      if p.state == "starting" {
+        let clean = strip_ansi_csi(p.output)
+        if p.runtime == "claude" {
+          match find_claude_auth_url(clean) {
+            Some(u) if station_common::ascii_lower(clean).contains("paste code") => {
+              p.url = Some(u)
+              p.state = "needs_code"
+              changed = true
+            }
+            _ => ()
+          }
+        } else if p.runtime == "codex" || p.runtime == "grok" {
+          let site = if p.runtime == "grok" { "https://accounts.x.ai/" } else { "https://auth.openai.com/" }
+          match (find_device_url(clean, site), parse_device_code(clean)) {
+            (Some(u), Some(code)) => {
+              p.url = Some(u)
+              p.user_code = Some(code)
+              p.state = "needs_approval"
+              changed = true
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    Some(ProcStdoutEof) => p.out_eof = true
+    Some(ProcStderrEof) => p.err_eof = true
+    Some(ProcExit(status)) => {
+      p.exited = true
+      p.exit_code = if status.signal == 0 { Some(status.code) } else { None }
+    }
+    _ => ()
+  }
+  if p.exited && p.out_eof && p.err_eof {
+    let _ = self.events.remove(event_id)
+    match p.child { Some(ch) => { ch.close(); p.child = None }; None => () }
+    if p.state != "cancelled" {
+      if p.exit_code == Some(0) {
+        p.state = "done"
+        self.settle_done(w, p)
+        let home = if p.fresh {
+          match p.created { Some(id) => self.data+"/homes/"+id; None => "" }
+        } else { p.home }
+        self.close_page(p,home)
+      } else {
+        p.state = "failed"
+        p.error = Some("sign-in command failed")
+        self.close_page(p,if p.fresh { "" } else { p.home })
+        if p.fresh && p.created.is_none() { let _ = (station_jobs::sys_fs().remove_dir_all)(p.home) }
+      }
+      changed = true
+    }
+  }
+  (true, changed)
+}
+
+fn ProfileLogins::close(self : ProfileLogins) -> Unit {
+  for id in self.pending.keys() {
+    let p = self.pending[id]
+    self.close_page(p,if p.fresh { "" } else { p.home })
+    match p.child {
+      Some(ch) => {
+        let _ = ch.kill(station_sys::SIG_KILL, true)
+        ch.close()
+        p.child = None
+      }
+      None => ()
+    }
+  }
+  self.pending.clear()
+  self.events.clear()
+}
+
+test "Claude OAuth code checks ignore URL fragments" {
+  let auth = Some("https://login.example.com/authorize?state=nonce#top")
+  debug_assert(claude_code_of("https://station.example.com/callback?code=token%23part&state=nonce#finished",auth) == Ok("token#part#nonce"), "strip only the literal URL fragment")
+  debug_assert(claude_code_of("token#nonce",auth) == Ok("token#nonce"), "preserve pasted code/state syntax")
+  debug_assert(claude_code_of("https://station.example.com/callback?code=token#?state=nonce",auth).is_err(), "never read state from a fragment")
+}

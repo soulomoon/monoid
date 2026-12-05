@@ -1,0 +1,587 @@
+// Hot relays' narrowing as each steer ticks (`hot.pion`): a station narrowed once settled (`#pickHotForStation`),
+// relaxed as its tick says (`#updateHotOnTick`), its paths' loss sampled (`#sampleLinkLoss`), an idle station's steer
+// sleeping `idle_tick_ms` (`#steerSleepMs`, `#steer`'s `#steerWakes`), and a link come on a way relaxing it as it goes.
+
+import "base_codec"
+import "effect"
+import "shell"
+
+struct HotPick {
+  key : String
+  url : String
+  score : Int
+  loss : Double
+  selected : Bool
+}
+
+/// Station `id` narrowed to the relays it is best reached by, once settled (`#pickHotForStation`): its main links
+/// healthy `hot_settle_ms` since they opened and since it was last relaxed, each answering its pings, each with as many
+/// measured relay paths as the budget; picked by round trip, loss and speed, the chosen path first, then across hosts
+/// and `/16` subnets, then hosts, then by score.
+fn Mesh::pick_hot(self : Mesh, id : String) -> Unit {
+  let budget = self.hot_budget(id)
+  if budget <= 0 || self.hot.hot.contains(id) || !self.hot_eligible(id) {
+    return
+  }
+  let now = self.now_ms()
+  match self.hot.relaxed_at.get(id) {
+    Some(at) => if now - at < hot_settle_ms.to_int64() { return }
+    None => ()
+  }
+  let mains : Array[(Place, Link)] = []
+  let ops = self.station_places(id)
+  for i in 0..<ops.length() {
+    let place = ops[i].place
+    let off = match self.ways_of.get(place.map_key()) {
+      Some(ws) => ws.off.length()
+      None => 0
+    }
+    if ops[i].result.is_none() || off > 0 || !self.main_on(place) {
+      return
+    }
+    let l = match ops[i].result {
+      Some(Opened::Open(l)) => if l.usable() { l } else { continue }
+      _ => continue
+    }
+    if l.pin.is_some() {
+      return
+    }
+    let exploring = match self.ways_of.get(place.map_key()) {
+      Some(ws) => ws.exploring
+      None => false
+    }
+    if self.racing.contains(place.map_key()) || exploring {
+      return
+    }
+    if now - l.opened_at < hot_settle_ms.to_int64() {
+      return
+    }
+    let mut on_way = false
+    let live = self.live_ways(place)
+    for j in 0..<live.length() {
+      if live[j].link.uid == l.uid {
+        on_way = true
+      }
+    }
+    if !on_way || l.missed != 0 || l.samples < min_samples {
+      return
+    }
+    mains.push((place, l))
+  }
+  if mains.length() == 0 {
+    return
+  }
+  let down = self.disconnected_official()
+  let per_link : Array[Array[String]] = []
+  let best_score : Map[String, Int] = Map::new()
+  let selected_any : Array[String] = []
+  let url_of : Map[String, String] = Map::new()
+  for m in 0..<mains.length() {
+    let (place, l) = mains[m]
+    let allowed_urls = self.relays_for(place)
+    let allowed : Array[String] = []
+    for i in 0..<allowed_urls.length() {
+      allowed.push(relay_key(allowed_urls[i]))
+    }
+    let measured : Array[HotPick] = []
+    let ps = l.paths()
+    for i in 0..<ps.length() {
+      let p = ps[i]
+      let relay = match json_get_str(p, "relay") {
+        Some(r) => r
+        None => continue
+      }
+      let rtt = match base_codec::json_get(p, "rttMs") {
+        Some(base_codec::Json::Num(n, _)) => n
+        _ => continue
+      }
+      let k = self.logical_relay(relay)
+      if !keys_has(allowed, k) || keys_has(down, k) {
+        continue
+      }
+      let mut canonical = relay
+      for j in 0..<allowed_urls.length() {
+        if relay_key(allowed_urls[j]) == k {
+          canonical = allowed_urls[j]
+          break
+        }
+      }
+      url_of.set(k, canonical)
+      let loss = match self.path_loss(l, json_get_str(p, "id").unwrap_or("")) {
+        Some(s) => s.rate
+        None => 0.0
+      }
+      let speed_pen = match self.speed(place.peer, canonical) {
+        Some(bps) => if bps > 0.0 {
+          let ms = round_half_up(typical_bytes.to_double() / bps * 1000.0)
+          if ms > 2000 { 2000 } else { ms }
+        } else {
+          0
+        }
+        None => 0
+      }
+      let score = round_half_up(rtt) + loss_penalty_ms(loss) + speed_pen
+      let sel = json_get_bool(p, "selected") == Some(true)
+      let mut found = -1
+      for j in 0..<measured.length() {
+        if measured[j].key == k {
+          found = j
+        }
+      }
+      if found < 0 {
+        measured.push(HotPick::{ key: k, url: canonical, score, loss, selected: sel })
+      } else {
+        let prev = measured[found]
+        if sel || (!prev.selected && score < prev.score) {
+          measured[found] = HotPick::{ key: k, url: canonical, score, loss, selected: sel || prev.selected }
+        }
+      }
+      match best_score.get(k) {
+        Some(b) => if score < b { best_score.set(k, score) }
+        None => best_score.set(k, score)
+      }
+    }
+    if measured.length() < budget {
+      return
+    }
+    // by score, the order measured kept where they tie
+    for i in 1..<measured.length() {
+      let mut j = i
+      while j > 0 && measured[j - 1].score > measured[j].score {
+        let t = measured[j - 1]
+        measured[j - 1] = measured[j]
+        measured[j] = t
+        j -= 1
+      }
+    }
+    let picked : Array[String] = []
+    let hosts : Array[String] = []
+    let subnets : Array[String] = []
+    let add_pick = fn(item : HotPick) -> Unit {
+      if keys_has(picked, item.key) {
+        return
+      }
+      picked.push(item.key)
+      match hot_host_of(item.url) {
+        Some(h) => hosts.push(h)
+        None => ()
+      }
+      match hot_subnet_of(item.url) {
+        Some(s) => subnets.push(s)
+        None => ()
+      }
+      if item.selected && !keys_has(selected_any, item.key) {
+        selected_any.push(item.key)
+      }
+    }
+    for i in 0..<measured.length() {
+      if measured[i].selected && measured[i].loss < hot_loss_relax_rate {
+        add_pick(measured[i])
+        break
+      }
+    }
+    // pass 1: a host and a /16 subnet of its own
+    for i in 0..<measured.length() {
+      if picked.length() >= budget {
+        break
+      }
+      let h = hot_host_of(measured[i].url)
+      let s = hot_subnet_of(measured[i].url)
+      let host_taken = match h { Some(x) => keys_has(hosts, x); None => false }
+      let net_taken = match s { Some(x) => keys_has(subnets, x); None => false }
+      if host_taken || net_taken {
+        continue
+      }
+      add_pick(measured[i])
+    }
+    // pass 2: a host of its own
+    for i in 0..<measured.length() {
+      if picked.length() >= budget {
+        break
+      }
+      let host_taken = match hot_host_of(measured[i].url) { Some(x) => keys_has(hosts, x); None => false }
+      if host_taken {
+        continue
+      }
+      add_pick(measured[i])
+    }
+    // pass 3: by score
+    for i in 0..<measured.length() {
+      if picked.length() >= budget {
+        break
+      }
+      add_pick(measured[i])
+    }
+    if picked.length() < budget {
+      return
+    }
+    per_link.push(picked)
+  }
+  let union : Array[String] = []
+  for i in 0..<per_link.length() {
+    for j in 0..<per_link[i].length() {
+      if !keys_has(union, per_link[i][j]) {
+        union.push(per_link[i][j])
+      }
+    }
+  }
+  let chosen = if union.length() > budget {
+    // those chosen on a link first, then by their best score
+    let rank = fn(k : String) -> Int64 {
+      (if keys_has(selected_any, k) { 0L } else { 1L }) * 4294967296L + best_score.get(k).unwrap_or(2147483647).to_int64()
+    }
+    for i in 1..<union.length() {
+      let mut j = i
+      while j > 0 && rank(union[j - 1]) > rank(union[j]) {
+        let t = union[j - 1]
+        union[j - 1] = union[j]
+        union[j] = t
+        j -= 1
+      }
+    }
+    let out : Array[String] = []
+    for i in 0..<budget {
+      out.push(union[i])
+    }
+    out
+  } else {
+    union
+  }
+  // (nothing to narrow: every relay it may go by chosen)
+  let all = self.hot_candidates(id)
+  let mut narrows = false
+  for i in 0..<all.length() {
+    if !keys_has(chosen, self.logical_relay(all[i])) {
+      narrows = true
+      break
+    }
+  }
+  if !narrows {
+    return
+  }
+  self.hot.hot.set(id, chosen)
+  self.hot.relaxed_at.remove(id)
+  self.record("conn hot", fn() -> String {
+    let sb = StringBuilder::new()
+    sb.write_string(short_id(id))
+    sb.write_string(" narrowed -> ")
+    for i in 0..<chosen.length() {
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string(relay_host(url_of.get(chosen[i]).unwrap_or(chosen[i])))
+    }
+    sb.to_string()
+  })
+  self.schedule_hot_sync()
+}
+
+/// Each steer's tick (`#updateHotOnTick`): a station no longer eligible relaxed, its current link missing a ping relaxed,
+/// a narrowed one relaxed where its budget grew, the chosen path loses or fewer of its relays are live; else narrowed
+/// once settled.
+fn Mesh::hot_on_tick_k(self : Mesh, place : Place, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if !self.has_hot_mode() {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  let id = place.peer
+  let budget = self.hot_budget(id)
+  if budget <= 0 || !self.hot_eligible(id) {
+    if self.hot.hot.contains(id) {
+      self.relax_station_now_k(id, k)
+    } else {
+      k(effect::Exit::Succeeded(()))
+    }
+    return
+  }
+  let cur = self.current(place.peer, link_scope=place.link_scope)
+  let live = self.live_ways(place)
+  let mine = match cur {
+    Some(c) => {
+      let mut found : Option[Link] = None
+      for i in 0..<live.length() {
+        if live[i].link.uid == c.uid {
+          found = Some(c)
+        }
+      }
+      found
+    }
+    None => None
+  }
+  let usable = match cur {
+    Some(c) => c.usable()
+    None => false
+  }
+  match mine {
+    Some(m) => if !usable || m.missed >= 1 {
+      if self.hot.hot.contains(id) || m.missed == 1 {
+        self.relax_station_now_k(id, k)
+      } else {
+        k(effect::Exit::Succeeded(()))
+      }
+      return
+    }
+    None => {
+      if self.hot.hot.contains(id) {
+        self.relax_station_now_k(id, k)
+      } else {
+        k(effect::Exit::Succeeded(()))
+      }
+      return
+    }
+  }
+  let c = match cur {
+    Some(c) => c
+    None => {
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  match self.hot.hot.get(id) {
+    Some(keys) => {
+      if keys.length() < budget {
+        self.relax_station_now_k(id, k)
+        return
+      }
+      if keys.length() > budget {
+        self.hot.hot.remove(id)
+        self.pick_hot(id)
+        k(effect::Exit::Succeeded(()))
+        return
+      }
+      let down = self.disconnected_official()
+      let live_in : Array[String] = []
+      let ps = c.paths()
+      for i in 0..<ps.length() {
+        let p = ps[i]
+        if json_get_bool(p, "selected") == Some(true) {
+          match self.path_loss(c, json_get_str(p, "id").unwrap_or("")) {
+            Some(s) =>
+            if s.delta_tx >= hot_loss_min_tx && s.rate >= hot_loss_relax_rate {
+              self.relax_station_now_k(id, k)
+              return
+            }
+            None => ()
+          }
+        }
+        match json_get_str(p, "relay") {
+          Some(r) => {
+            let rk = self.logical_relay(r)
+            if !keys_has(down, rk) && keys_has(keys, rk) && !keys_has(live_in, rk) {
+              live_in.push(rk)
+            }
+          }
+          None => ()
+        }
+      }
+      let least = if budget < keys.length() { budget } else { keys.length() }
+      if live_in.length() < least {
+        self.relax_station_now_k(id, k)
+        return
+      }
+      k(effect::Exit::Succeeded(()))
+    }
+    None => {
+      self.pick_hot(id)
+      k(effect::Exit::Succeeded(()))
+    }
+  }
+}
+
+fn Mesh::path_loss(self : Mesh, link : Link, path : String) -> Option[PathLoss] {
+  match self.hot.loss.get(link.uid) {
+    Some(m) => m.get(path)
+    None => None
+  }
+}
+
+/// Each path's packets lost since the last tick (`#sampleLinkLoss`'s loss): a rate of a tick's worth, halved where a
+/// quiet one lost none.
+fn Mesh::sample_link_loss(self : Mesh, link : Link) -> Unit {
+  let m = match self.hot.loss.get(link.uid) {
+    Some(m) => m
+    None => {
+      let m : Map[String, PathLoss] = Map::new()
+      self.hot.loss.set(link.uid, m)
+      m
+    }
+  }
+  let seen : Array[String] = []
+  let ps = link.paths()
+  for i in 0..<ps.length() {
+    let p = ps[i]
+    let id = json_get_str(p, "id").unwrap_or("")
+    seen.push(id)
+    let tx = int_of(base_codec::json_get(p, "txPackets"))
+    let lost = int_of(base_codec::json_get(p, "lostPackets"))
+    let mut delta_tx = 0L
+    let mut rate = 0.0
+    match m.get(id) {
+      Some(prev) => {
+        rate = prev.rate
+        if tx < prev.sent || lost < prev.lost {
+          delta_tx = tx
+          rate = if tx >= hot_loss_min_tx { hot_min1(lost.to_double() / tx.to_double()) } else { 0.0 }
+        } else {
+          delta_tx = tx - prev.sent
+          let delta_lost = lost - prev.lost
+          if delta_tx >= hot_loss_min_tx {
+            rate = hot_min1(delta_lost.to_double() / delta_tx.to_double())
+          } else if delta_tx > 0L && delta_lost == 0L {
+            rate = rate * 0.5
+          }
+        }
+      }
+      None => {
+        delta_tx = tx
+        rate = if tx >= hot_loss_min_tx { hot_min1(lost.to_double() / tx.to_double()) } else { 0.0 }
+      }
+    }
+    m.set(id, PathLoss::{ sent: tx, lost, rate, delta_tx })
+  }
+  let keys = m.keys()
+  for i in 0..<keys.length() {
+    if !keys_has(seen, keys[i]) {
+      m.remove(keys[i])
+    }
+  }
+}
+
+fn hot_min1(x : Double) -> Double {
+  if x > 1.0 {
+    1.0
+  } else {
+    x
+  }
+}
+
+/// How long the steer of `place` sleeps before its next tick (`#steerSleepMs`): `idle_tick_ms` for a settled idle
+/// station on its one main link, answering, not raced or explored, and not about to narrow; else `tick_ms`.
+fn Mesh::steer_sleep_ms(self : Mesh, place : Place, link : Link) -> Int {
+  if !self.is_idle_at(place) || !self.main_on(place) {
+    return tick_ms
+  }
+  let exploring = match self.ways_of.get(place.map_key()) {
+    Some(ws) => ws.exploring
+    None => false
+  }
+  if self.racing.contains(place.map_key()) || exploring {
+    return tick_ms
+  }
+  if !link.usable() || link.pin.is_some() {
+    return tick_ms
+  }
+  let live = self.live_ways(place)
+  if live.length() != 1 || live[0].link.uid != link.uid || link.samples < min_samples || link.missed != 0 {
+    return tick_ms
+  }
+  let id = place.peer
+  let budget = self.hot_budget(id)
+  let now = self.now_ms()
+  let soon = (hot_settle_ms + tick_ms).to_int64()
+  let relaxed_lately = match self.hot.relaxed_at.get(id) {
+    Some(at) => now - at < soon
+    None => false
+  }
+  // (`#steerSleepMs` holds both, `&&`: a link just opened on a station just relaxed is ticked until it may narrow; a
+  // station never relaxed, `relaxedAt` none, is `-Infinity` there, so not lately)
+  if budget > 0 && !self.hot.hot.contains(id) && now - link.opened_at < soon && relaxed_lately {
+    return tick_ms
+  }
+  idle_tick_ms
+}
+
+/// A steer's sleep before its next tick: an idle one's long sleep cut short as the station turns active, its link
+/// closes or the mesh is woken (`#steer`'s `#steerWakes`).
+fn Mesh::steer_sleep_k(self : Mesh, place : Place, link : Link, wait : Int, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if wait <= tick_ms {
+    effect::sleep_later_k(tick_ms, true, k)
+    return
+  }
+  let wake : effect::Deferred[Unit] = effect::Deferred::new()
+  let pk = place.map_key()
+  self.hot.sleeps += 1
+  let n = self.hot.sleeps
+  self.hot.wakes.set(pk, (n, wake))
+  effect::race_first_k(
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { effect::sleep_later_k(wait, true, rk) },
+    fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      effect::race_first_k(
+        fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit { wake.wait_k(wk) },
+        fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          link.closed_k(fn(cex : effect::Exit[Closed]) -> Unit {
+            match cex {
+              effect::Exit::Interrupted => wk(effect::Exit::Interrupted)
+              _ => wk(effect::Exit::Succeeded(()))
+            }
+          })
+        },
+        rk,
+      )
+    },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      match self.hot.wakes.get(pk) {
+        Some((m, _)) => if m == n { self.hot.wakes.remove(pk) }
+        None => ()
+      }
+      k(ex)
+    },
+  )
+}
+
+/// Every idle steer woken (a wake of the mesh).
+fn Mesh::wake_all_steers(self : Mesh) -> Unit {
+  let keys = self.hot.wakes.keys()
+  for i in 0..<keys.length() {
+    match self.hot.wakes.get(keys[i]) {
+      Some((_, d)) => {
+        let _ = d.succeed(())
+      }
+      None => ()
+    }
+  }
+  self.hot.wakes.clear()
+}
+
+/// A link come on a way (`#adopt`'s hot part): a pinned one relaxes a narrowed station; one on the main endpoint going
+/// while still a way relaxes it as it goes.
+fn Mesh::hot_adopted(self : Mesh, place : Place, link : Link) -> Unit {
+  if !self.has_hot_mode() {
+    return
+  }
+  let id = place.peer
+  if link.pin.is_some() && self.hot.hot.contains(id) {
+    self.relax_station(id)
+  }
+  let _ = self.fibers.fork_named("mesh hot close", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    link.closed_k(fn(cex : effect::Exit[Closed]) -> Unit {
+      match cex {
+        effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+        _ => {
+          self.hot.loss.remove(link.uid)
+          let mut retiring = false
+          for i in 0..<self.retiring.length() {
+            if self.retiring[i].uid == link.uid {
+              retiring = true
+            }
+          }
+          let mut on_way = self.is_current(link)
+          match self.ways_of.get(place.map_key()) {
+            Some(ws) => {
+              for i in 0..<ws.all.length() {
+                if ws.all[i].link.uid == link.uid {
+                  on_way = true
+                }
+              }
+            }
+            None => ()
+          }
+          if !self.closed && !retiring && on_way {
+            self.relax_station(id)
+          }
+          fk(effect::Exit::Succeeded(()))
+        }
+      }
+    })
+  })
+}

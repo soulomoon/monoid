@@ -119,6 +119,11 @@ test("phone_use says the chat's own screen and how to work on it, or why there i
   assert.match(said, /screencap -d 11529215049899194809 -p/);
   assert.match(reached(phones, 41000, null, { failed: "scrcpy ended" }), /could not be made \(scrcpy ended\).*ask them in the chat before you operate it/);
   assert.doesNotMatch(reached(phones, 41000, null, null), /display/);
+  // Lent to the station, but the grant's adb server could not start (for example adb is missing): say so instead of blaming the phone.
+  const noServer = reached([{ serial: "127.0.0.1:37001", adb: "missing", device: "Pixel 8", message: "No adb on this station" }], null, null, null);
+  assert.match(noServer, /phone is lent to this station.*Pixel 8 \(adb missing: No adb on this station\)/);
+  assert.match(noServer, /could not start an adb server for the grant/);
+  assert.match(reached([], null, null, null), /phone is not lent to this station right now/);
 });
 
 test("a display made on the phone in the grant's adb server, held while it is used, closed when idle", { skip: process.platform === "win32" }, async () => {

@@ -1,5 +1,5 @@
 // The TypeScript the station read, hashed and wrote a shared skill's files with on its own thread (station/src/share/
-// index.ts) before they moved to the MoonBit program (station/mb src/memory skills.mbt, reader `--builder memory`),
+// index.ts) before they moved to the reader (stillfail-pion, reader `--builder memory`),
 // kept for the tests to compare the program with (test/mb-share-skills.test.ts): these functions as index.ts had them.
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";

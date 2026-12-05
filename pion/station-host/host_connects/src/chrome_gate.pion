@@ -1,0 +1,567 @@
+// Bidirectional CDP security Gate (`from_client` / `wants` / `from_chrome`).
+
+import "base_codec"
+import "station_common"
+
+// ============================================================================
+// Per-chat CDP Gate (`station/src/browser/gate.ts`)
+// ============================================================================
+
+pub enum BrowserMethodPolicy {
+  Pass
+  Target
+  Context
+  Window
+  Answer
+  Own
+}
+
+fn browser_method_policy(method : String) -> Option[BrowserMethodPolicy] {
+  if method == "Browser.getVersion" ||
+  method == "Schema.getDomains" ||
+  method == "Target.setDiscoverTargets" ||
+  method == "Target.setAutoAttach" ||
+  method == "Target.getTargets" ||
+  method == "Target.createBrowserContext" {
+    return Some(BrowserMethodPolicy::Pass)
+  }
+  if method == "Browser.getWindowForTarget" ||
+  method == "Target.getTargetInfo" ||
+  method == "Target.attachToTarget" ||
+  method == "Target.closeTarget" ||
+  method == "Target.autoAttachRelated" {
+    return Some(BrowserMethodPolicy::Target)
+  }
+  if method == "Browser.getWindowBounds" || method == "Browser.setWindowBounds" {
+    return Some(BrowserMethodPolicy::Window)
+  }
+  if method == "Browser.setDownloadBehavior" ||
+  method == "Browser.grantPermissions" ||
+  method == "Browser.resetPermissions" ||
+  method == "Browser.setPermission" ||
+  method == "Storage.getCookies" ||
+  method == "Storage.setCookies" ||
+  method == "Storage.clearCookies" ||
+  method == "Target.createTarget" ||
+  method == "Target.disposeBrowserContext" {
+    return Some(BrowserMethodPolicy::Context)
+  }
+  if method == "Target.activateTarget" || method == "Target.getBrowserContexts" {
+    return Some(BrowserMethodPolicy::Answer)
+  }
+  if method == "Target.detachFromTarget" {
+    return Some(BrowserMethodPolicy::Own)
+  }
+  None
+}
+
+pub fn is_front_method(method : String) -> Bool {
+  method == "Page.bringToFront"
+}
+
+pub fn is_acting_method(method : String) -> Bool {
+  method == "Page.navigate" ||
+  method == "Page.reload" ||
+  method == "Page.navigateToHistoryEntry" ||
+  method == "Page.setDocumentContent" ||
+  method == "Input.dispatchMouseEvent" ||
+  method == "Input.dispatchKeyEvent" ||
+  method == "Input.dispatchTouchEvent" ||
+  method == "Input.insertText" ||
+  method == "Input.imeSetComposition" ||
+  method == "Runtime.callFunctionOn" ||
+  method == "Runtime.evaluate" ||
+  method == "DOM.focus" ||
+  method == "DOM.setFileInputFiles"
+}
+
+fn is_cookies_method(method : String) -> Bool {
+  method == "Storage.getCookies" ||
+  method == "Storage.setCookies" ||
+  method == "Storage.clearCookies"
+}
+
+fn is_target_news_method(method : String) -> Bool {
+  method == "Target.targetCreated" ||
+  method == "Target.targetInfoChanged" ||
+  method == "Target.targetDestroyed" ||
+  method == "Target.targetCrashed" ||
+  method == "Target.attachedToTarget" ||
+  method == "Target.detachedFromTarget" ||
+  method == "Target.receivedMessageFromTarget"
+}
+
+/// What to do with a CDP message: send `up` to Chrome, send `down` back to the agent.
+pub struct GatePassed {
+  pub up : Array[String]
+  pub down : Array[String]
+}
+
+pub fn GatePassed::empty() -> GatePassed {
+  GatePassed::{ up: [], down: [] }
+}
+
+/// Hooks supplied to `Gate` per call or at construction (kept acyclic: no Gate reference inside).
+pub struct GateHooks {
+  pub context_of : (String) -> Option[String]
+  pub on_opened : (String) -> Unit
+  pub on_used : (String, Option[String]) -> Unit
+  pub on_act : (String, String) -> Option[String]
+}
+
+enum AskedKind {
+  Used(String, Option[String])
+  WindowForTarget
+  AttachToTarget(String)
+  CreateTarget
+  CreateBrowserContext
+  GetTargets
+}
+
+pub struct Gate {
+  context : String
+  hooks : GateHooks
+  contexts : Map[String, Bool]
+  mine : Map[String, Bool]
+  sessions : Map[String, Bool]
+  targets : Map[String, String]
+  foreign : Map[String, Bool]
+  windows : Map[Int64, Bool]
+  asked : Map[String, AskedKind]
+  own : Map[String, Bool]
+  mut own_id : Int64
+}
+
+pub fn Gate::new(context : String, hooks : GateHooks) -> Gate {
+  Gate::{
+    context: context,
+    hooks: hooks,
+    contexts: Map::new(),
+    mine: Map::new(),
+    sessions: Map::new(),
+    targets: Map::new(),
+    foreign: Map::new(),
+    windows: Map::new(),
+    asked: Map::new(),
+    own: Map::new(),
+    own_id: GATE_OWN_IDS,
+  }
+}
+
+fn gate_error(id : base_codec::Json, session_id : Option[String], message : String) -> String {
+  let fields : Array[(String, base_codec::Json)] = [("id", id)]
+  match session_id {
+    Some(sid) => fields.push(("sessionId", base_codec::json_str(sid)))
+    None => ()
+  }
+  fields.push(
+    (
+      "error",
+      base_codec::json_obj(
+        [("code", base_codec::json_int(-32601)), ("message", base_codec::json_str(message))],
+      ),
+    ),
+  )
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn parse_valid_id(v : base_codec::Json) -> Option[(String, Option[Int64])] {
+  match v {
+    base_codec::Json::Num(d, _) => {
+      // Safe integer check
+      let n = d.to_int64()
+      if n.to_double() != d {
+        return None
+      }
+      if n < -9007199254740991L || n > 9007199254740991L {
+        return None
+      }
+      Some((n.to_string(), Some(n)))
+    }
+    base_codec::Json::Str(s) => {
+      if s.length() == 0 {
+        None
+      } else {
+        Some((s, None))
+      }
+    }
+    _ => None
+  }
+}
+
+fn opt_bool_is(opt : Option[Bool], expected : Bool) -> Bool {
+  match opt {
+    Some(b) => b == expected
+    None => false
+  }
+}
+
+fn opt_json_is_none(opt : Option[base_codec::Json]) -> Bool {
+  match opt {
+    None => true
+    Some(_) => false
+  }
+}
+
+fn Gate::is_ours(self : Gate, ctx : Option[String]) -> Bool {
+  match ctx {
+    None => false
+    Some(c) => c == self.context || self.contexts.contains(c)
+  }
+}
+
+fn Gate::is_our_target(self : Gate, id : Option[String], info_ctx : Option[String]) -> Bool {
+  match id {
+    None => false
+    Some(tid) => {
+      if self.mine.contains(tid) {
+        return true
+      }
+      let ctx = match info_ctx {
+        Some(c) => Some(c)
+        None => (self.hooks.context_of)(tid)
+      }
+      if !self.is_ours(ctx) {
+        return false
+      }
+      self.mine.set(tid, true)
+      true
+    }
+  }
+}
+
+fn asked_key(sid : Option[String], id_str : String) -> String {
+  match sid {
+    Some(s) => s + "\u{0}" + id_str
+    None => "\u{0}" + id_str
+  }
+}
+
+/// Process a text message from the agent toward Chrome.
+pub fn Gate::from_client(self : Gate, text : String) -> GatePassed {
+  let m = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return GatePassed::empty()
+  }
+  let raw_id = match base_codec::json_get(m, "id") {
+    Some(v) => v
+    None => base_codec::json_null()
+  }
+  let sid = station_common::json_str_field(m, "sessionId")
+  let method = match station_common::json_str_field(m, "method") {
+    Some(s) => s
+    None => {
+      return GatePassed::{
+        up: [],
+        down: [gate_error(raw_id, sid, "a message is {id, method, params}")],
+      }
+    }
+  }
+  let (id_str, id_num) = match parse_valid_id(raw_id) {
+    Some(pair) => pair
+    None => {
+      return GatePassed::{
+        up: [],
+        down: [gate_error(raw_id, sid, "a message is {id, method, params}")],
+      }
+    }
+  }
+  let key = asked_key(sid, id_str)
+  if self.asked.contains(key) || self.own.contains(key) {
+    return GatePassed::{
+      up: [],
+      down: [gate_error(raw_id, sid, "Duplicate or reserved request id.")],
+    }
+  }
+  let params = match base_codec::json_get(m, "params") {
+    Some(base_codec::Json::Obj(fs)) => base_codec::Json::Obj(fs)
+    _ => base_codec::json_obj([])
+  }
+  match sid {
+    Some(s) => {
+      if !self.sessions.contains(s) {
+        return GatePassed::{
+          up: [],
+          down: [gate_error(raw_id, Some(s), "No such session of this chat's.")],
+        }
+      }
+      if method.starts_with("WebAuthn.") {
+        return GatePassed::{
+          up: [],
+          down: [gate_error(raw_id, Some(s), method + " is not for one chat's browser.")],
+        }
+      }
+      match self.targets.get(s) {
+        Some(target) => {
+          if is_acting_method(method) {
+            match (self.hooks.on_act)(target, method) {
+              Some(refused) => {
+                return GatePassed::{ up: [], down: [gate_error(raw_id, Some(s), refused)] }
+              }
+              None => ()
+            }
+          }
+          match id_num {
+            Some(_) => {
+              let p_type = station_common::json_str_field(params, "type")
+              let track_used = method == "Page.navigate" ||
+              method == "Runtime.callFunctionOn" ||
+              (method == "Input.dispatchMouseEvent" && station_common::opt_str_is(p_type, "mousePressed")) ||
+              (method == "Input.dispatchKeyEvent" && station_common::opt_str_is(p_type, "keyDown"))
+              if track_used {
+                self.asked.set(key, AskedKind::Used(target, station_common::json_str_field(params, "url")))
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      if is_front_method(method) {
+        let resp = base_codec::json_obj(
+          [
+            ("id", raw_id),
+            ("sessionId", base_codec::json_str(s)),
+            ("result", base_codec::json_obj([])),
+          ],
+        )
+        return GatePassed::{ up: [], down: [base_codec::json_stringify(resp)] }
+      }
+      if method == "Target.setAutoAttach" || method == "Target.autoAttachRelated" {
+        return GatePassed::{ up: [text], down: [] }
+      }
+      if method.starts_with("Target.") || method.starts_with("Browser.") || is_cookies_method(method) {
+        return self.handle_browser_method(m, raw_id, method, params, Some(s), key)
+      }
+      GatePassed::{ up: [text], down: [] }
+    }
+    None => self.handle_browser_method(m, raw_id, method, params, None, key)
+  }
+}
+
+fn clone_obj_fields(j : base_codec::Json) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  match j {
+    base_codec::Json::Obj(fs) => {
+      let mut i = 0
+      while i < fs.length() {
+        out.push(fs[i])
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn Gate::handle_browser_method(
+  self : Gate,
+  m : base_codec::Json,
+  raw_id : base_codec::Json,
+  method : String,
+  params : base_codec::Json,
+  session_id : Option[String],
+  key : String,
+) -> GatePassed {
+  let policy = match browser_method_policy(method) {
+    Some(p) => p
+    None => {
+      return GatePassed::{
+        up: [],
+        down: [gate_error(raw_id, session_id, method + " is not for one chat's browser.")],
+      }
+    }
+  }
+  match policy {
+    BrowserMethodPolicy::Answer => {
+      let result = if method == "Target.getBrowserContexts" {
+        let ctx_arr : Array[base_codec::Json] = []
+        let ckeys = self.contexts.keys()
+        let mut ci = 0
+        while ci < ckeys.length() {
+          ctx_arr.push(base_codec::json_str(ckeys[ci]))
+          ci = ci + 1
+        }
+        base_codec::json_obj(
+          [
+            ("browserContextIds", base_codec::json_arr(ctx_arr)),
+            ("defaultBrowserContextId", base_codec::json_str(self.context)),
+          ],
+        )
+      } else {
+        base_codec::json_obj([])
+      }
+      let fields : Array[(String, base_codec::Json)] = [("id", raw_id)]
+      match session_id {
+        Some(sid) => fields.push(("sessionId", base_codec::json_str(sid)))
+        None => ()
+      }
+      fields.push(("result", result))
+      GatePassed::{ up: [], down: [base_codec::json_stringify(base_codec::json_obj(fields))] }
+    }
+    BrowserMethodPolicy::Window => {
+      match station_common::json_strict_int64_field(params, "windowId") {
+        Some(wid) => {
+          if !self.windows.contains(wid) {
+            return GatePassed::{
+              up: [],
+              down: [gate_error(raw_id, session_id, "No such window of this chat's.")],
+            }
+          }
+          GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+        }
+        None => {
+          GatePassed::{
+            up: [],
+            down: [gate_error(raw_id, session_id, "No such window of this chat's.")],
+          }
+        }
+      }
+    }
+    BrowserMethodPolicy::Target => {
+      if method == "Target.attachToTarget" && !opt_bool_is(station_common::json_bool_field(params, "flatten"), true) {
+        return GatePassed::{
+          up: [],
+          down: [gate_error(raw_id, session_id, "Target.attachToTarget requires flatten: true.")],
+        }
+      }
+      let target_id_val = base_codec::json_get(params, "targetId")
+      let target_id_str = station_common::json_str_field(params, "targetId")
+      if method == "Browser.getWindowForTarget" {
+        match target_id_val {
+          None => {
+            match session_id {
+              None => {
+                return GatePassed::{
+                  up: [],
+                  down: [gate_error(raw_id, session_id, "No such target of this chat's.")],
+                }
+              }
+              Some(_) => ()
+            }
+          }
+          Some(_) => {
+            if !self.is_our_target(target_id_str, None) {
+              return GatePassed::{
+                up: [],
+                down: [gate_error(raw_id, session_id, "No such target of this chat's.")],
+              }
+            }
+          }
+        }
+        self.asked.set(key, AskedKind::WindowForTarget)
+        return GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+      }
+      if opt_json_is_none(target_id_val) &&
+      method != "Target.attachToTarget" &&
+      method != "Target.closeTarget" {
+        return GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+      }
+      if !self.is_our_target(target_id_str, None) {
+        return GatePassed::{
+          up: [],
+          down: [gate_error(raw_id, session_id, "No such target of this chat's.")],
+        }
+      }
+      let tid = match target_id_str {
+        Some(t) => t
+        None => ""
+      }
+      if method == "Target.closeTarget" {
+        match (self.hooks.on_act)(tid, method) {
+          Some(refused) => {
+            return GatePassed::{ up: [], down: [gate_error(raw_id, session_id, refused)] }
+          }
+          None => ()
+        }
+      }
+      if method == "Target.attachToTarget" {
+        self.asked.set(key, AskedKind::AttachToTarget(tid))
+      }
+      GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+    }
+    BrowserMethodPolicy::Own => {
+      match station_common::json_str_field(params, "sessionId") {
+        Some(psid) => {
+          if !self.sessions.contains(psid) {
+            return GatePassed::{
+              up: [],
+              down: [gate_error(raw_id, session_id, "No such session of this chat's.")],
+            }
+          }
+          GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+        }
+        None => {
+          GatePassed::{
+            up: [],
+            down: [gate_error(raw_id, session_id, "No such session of this chat's.")],
+          }
+        }
+      }
+    }
+    BrowserMethodPolicy::Context => {
+      let given_val = base_codec::json_get(params, "browserContextId")
+      let given_str = station_common::json_str_field(params, "browserContextId")
+      if !opt_json_is_none(given_val) && !self.is_ours(given_str) {
+        return GatePassed::{
+          up: [],
+          down: [gate_error(raw_id, session_id, "No such browser context of this chat's.")],
+        }
+      }
+      if method == "Target.disposeBrowserContext" {
+        match given_str {
+          None => {
+            return GatePassed::{
+              up: [],
+              down: [
+                gate_error(
+                  raw_id,
+                  session_id,
+                  "This chat's own context is not disposed of from here.",
+                ),
+              ],
+            }
+          }
+          Some(g) => {
+            if g == self.context {
+              return GatePassed::{
+                up: [],
+                down: [
+                  gate_error(
+                    raw_id,
+                    session_id,
+                    "This chat's own context is not disposed of from here.",
+                  ),
+                ],
+              }
+            }
+            self.contexts.remove(g)
+            return GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+          }
+        }
+      }
+      let eff_ctx = match given_str {
+        Some(g) => g
+        None => self.context
+      }
+      let out_params = clone_obj_fields(params)
+      base_codec::json_obj_set(out_params, "browserContextId", base_codec::json_str(eff_ctx))
+      if method == "Target.createTarget" {
+        base_codec::json_obj_set(out_params, "newWindow", base_codec::json_bool(true))
+        base_codec::json_obj_set(out_params, "background", base_codec::json_bool(true))
+        self.asked.set(key, AskedKind::CreateTarget)
+      }
+      let out_fields = clone_obj_fields(m)
+      base_codec::json_obj_set(out_fields, "params", base_codec::json_obj(out_params))
+      GatePassed::{ up: [base_codec::json_stringify(base_codec::json_obj(out_fields))], down: [] }
+    }
+    BrowserMethodPolicy::Pass => {
+      if method == "Target.createBrowserContext" {
+        self.asked.set(key, AskedKind::CreateBrowserContext)
+      } else if method == "Target.getTargets" {
+        self.asked.set(key, AskedKind::GetTargets)
+      }
+      GatePassed::{ up: [base_codec::json_stringify(m)], down: [] }
+    }
+  }
+}

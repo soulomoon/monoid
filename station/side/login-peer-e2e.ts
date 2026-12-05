@@ -10,8 +10,11 @@
 // It prints a line per check and a table at the end, and exits 1 if any check failed. Real processes and a real relay:
 // a side test, not one of the deterministic ones.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { endRunner, groupAlive } from "../src/agents/process.ts";
+import { liveRunners } from "../src/agents/runner.ts";
 // The core, as the desktop app runs it: imported by its path at run time (see lock-e2e.ts).
 const CORE = "../../client/core-ts/src/hosts/node.ts";
 type CoreAuth = { needsAuth(name: string): boolean; whenReady(): Promise<void>; takeMessage(m: unknown): boolean; callAuth(name: string, params: unknown): unknown };
@@ -24,7 +27,7 @@ const ROOT = join(import.meta.dirname, "..", "..");
 const PORT = Number(process.env.PORT ?? 8907);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const RELAY = process.env.RELAY ?? "http://127.0.0.1:3340";
-const WORK = process.env.WORK ?? "/tmp/login-peer-e2e";
+const WORK = process.env.WORK ?? mkdtempSync(join(tmpdir(), "login-peer-e2e-"));
 const AUTH_KEY = "login-peer-e2e-auth-key-0123456789abcdef0123456789ab";
 
 const results: { check: string; seen: string; ok: boolean }[] = [];
@@ -34,6 +37,9 @@ function check(name: string, seen: string, ok: boolean) {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}\n     ${seen}`);
 }
 const native = (what: string) => execFileSync(process.execPath, [join(ROOT, "scripts/native.ts"), "file", what], { encoding: "utf8" }).trim();
+/// The launcher: the one the run names (STILLFAIL_LAUNCHER: one built from this commit's sources where none is
+/// prebuilt yet, as scripts/pion-station-e2e-gate.mjs passes it), else the prebuilt one.
+const launcher = () => process.env.STILLFAIL_LAUNCHER || native("launcher");
 process.env.STILLFAIL_MESH_NATIVE ??= native("mesh");
 const until = async <T>(what: () => Promise<T | null | undefined | false>, label: string, tries = 300): Promise<T> => {
   for (let i = 0; i < tries; i++) {
@@ -44,27 +50,71 @@ const until = async <T>(what: () => Promise<T | null | undefined | false>, label
   throw new Error(`gave up waiting: ${label}`);
 };
 
+// Wait until the launcher has stopped its station before the gate removes the data directory.
+function stopWhenAsked(child: ChildProcess): () => Promise<void> {
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  return async () => {
+    child.kill("SIGTERM");
+    await closed;
+  };
+}
+
+const stations: Array<{ data: string; stop: () => Promise<void> }> = [];
+
+async function stopStations() {
+  const stopped = await Promise.allSettled(stations.map(async ({ data, stop }) => {
+    await stop();
+    // A station leaves warm runners for its successor. This test has no successor.
+    const runners = await liveRunners(data, { strict: true });
+    for (const info of runners) await endRunner(data, info.id, "peer login test finished", info);
+    const remaining = await liveRunners(data, { strict: true });
+    if (remaining.length > 0 || runners.some((info) => groupAlive(info.pgid))) {
+      throw new Error("peer login test left a live runner or agent under " + data);
+    }
+    if (runners.length > 0) console.log("Stopped %d warm runner(s) in %s", runners.length, data);
+  }));
+  for (const result of stopped) if (result.status === "rejected") throw result.reason;
+}
+
 // ── the cloud ──
 
-let cloud: ChildProcess | null = null;
+let stopCloud: (() => Promise<void>) | undefined;
+let cloudStderr = "";
+const appendCloudStderr = (chunk: unknown) => {
+  cloudStderr += String(chunk);
+  if (cloudStderr.length > 8192) cloudStderr = cloudStderr.slice(-8192);
+};
 async function startCloud() {
   for (let attempt = 0; attempt < 20; attempt++) {
-    const p = spawn("pnpm", ["exec", "tsx", "test/dev.ts"], { cwd: join(ROOT, "cloud"), env: { ...process.env, PORT: String(PORT), RELAY, PERSIST: join(WORK, "cloud"), AUTH_KEY }, stdio: ["ignore", "pipe", "pipe"] });
+    cloudStderr = "";
+    const p = spawn(process.execPath, ["--import", "tsx", "test/dev.ts"], { cwd: join(ROOT, "cloud"), env: { ...process.env, PORT: String(PORT), RELAY, PERSIST: join(WORK, "cloud"), AUTH_KEY }, stdio: ["ignore", "pipe", "pipe"] });
+    const stop = stopWhenAsked(p);
+    p.stderr!.on("data", appendCloudStderr);
     const up = await new Promise<boolean>((resolve) => {
       let out = "";
-      p.stdout!.on("data", (d) => ((out += d), out.includes("READY still.fail cloud") && resolve(true)));
-      p.on("exit", () => resolve(false));
+      let done = false;
+      const onOut = (d: unknown) => {
+        if (done) return;
+        out += String(d);
+        if (out.includes("READY still.fail cloud")) {
+          done = true;
+          p.stdout!.off("data", onOut);
+          p.stdout!.resume();
+          resolve(true);
+        }
+      };
+      p.stdout!.on("data", onOut);
+      p.once("exit", () => {
+        if (!done) {
+          done = true;
+          resolve(false);
+        }
+      });
     });
-    if (up) return (cloud = p);
+    if (up) { stopCloud = stop; return; }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  throw new Error("the dev cloud did not start");
-}
-async function stopCloud() {
-  if (!cloud) return;
-  const p = cloud;
-  cloud = null;
-  await new Promise((r) => (p.on("exit", r), p.kill()));
+  throw new Error(`the dev cloud did not start${cloudStderr ? `:\n${cloudStderr.trim()}` : ""}`);
 }
 
 type Account = { sub: string; email: string; access: string; refresh: string; accessExpires: number };
@@ -89,7 +139,7 @@ function makeStation(name: string, enroll: string[]): Station {
   mkdirSync(join(dir, "data/homes/fake"), { recursive: true });
   symlinkSync(join(ROOT, "station/dist"), join(dir, "app/station"));
   symlinkSync(process.execPath, join(dir, "app/node/bin/node"));
-  execFileSync(native("launcher"), ["enroll", ...enroll, "--app", join(dir, "app"), "--data", join(dir, "data")], { env: env(), encoding: "utf8" });
+  execFileSync(launcher(), ["enroll", ...enroll, "--app", join(dir, "app"), "--data", join(dir, "data")], { env: env(), encoding: "utf8" });
   writeFileSync(join(dir, "data/config.json"), JSON.stringify({ autoUpdate: false, maxNudges: 0, autoArchiveDays: 0, profiles: [{ id: "fake", runtime: "claude", home: "homes/fake", models: ["claude-opus-4-1"] }] }));
   writeFileSync(join(dir, "data/homes/fake/.credentials.json"), "{}");
   const id = JSON.parse(readFileSync(join(dir, "data/mesh/cloud.json"), "utf8")).station as string;
@@ -97,7 +147,12 @@ function makeStation(name: string, enroll: string[]): Station {
 }
 function run(s: Station) {
   const log = openSync(join(s.data, "../station.log"), "a");
-  spawn(native("launcher"), ["run", "--app", join(s.data, "../app"), "--data", s.data], { env: env(), stdio: ["ignore", log, log] });
+  try {
+    const child = spawn(launcher(), ["run", "--app", join(s.data, "../app"), "--data", s.data], { env: env(), stdio: ["ignore", log, log] });
+    stations.push({ data: s.data, stop: stopWhenAsked(child) });
+  } finally {
+    closeSync(log);
+  }
 }
 
 // ── the owner's core ──
@@ -146,17 +201,8 @@ function agent() {
 }
 const told = () => (existsSync(join(WORK, "claude.dump.stdin")) ? readFileSync(join(WORK, "claude.dump.stdin"), "utf8") : "");
 
-function stopStations() {
-  try {
-    execFileSync("pkill", ["-f", `${WORK}/`], { stdio: "ignore" });
-  } catch {
-    // None left.
-  }
-}
-
 async function main() {
-  stopStations();
-  rmSync(WORK, { recursive: true, force: true });
+  if (process.env.WORK) rmSync(WORK, { recursive: true, force: true });
   mkdirSync(bin, { recursive: true });
   // A device-code login, as gh says one: a code, its page opened, then waiting for the person.
   writeFileSync(join(bin, "fakelogin"), `#!/bin/sh\necho "! First copy your one-time code: 1A2B-C3D4"\n"$BROWSER" https://github.com/login/device\necho "Waiting for the browser"\nwhile [ ! -f "${approved}" ]; do sleep 0.2; done\necho "Logged in as octocat on $(hostname)"\n`);
@@ -215,8 +261,8 @@ try {
   ok = await main();
 } catch (e) {
   console.error("e2e stopped:", e);
+  if (cloudStderr.trim()) console.error("dev cloud stderr:\n" + cloudStderr.trim());
 } finally {
-  await stopCloud();
-  stopStations();
+  try { await stopStations(); } finally { await stopCloud?.(); }
 }
 process.exit(ok ? 0 : 1);

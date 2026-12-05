@@ -1,0 +1,815 @@
+// 1:1 port of `station/mb/src/readops/usageworkload.mbt`:
+// Read-time concurrency reconstruction (`turns` + `jobs`) and whole-machine `host_15m` bucket aggregation
+// for `GET /usage/workload` (`usageWorkload`). Every SQLite query is index-bounded and streamed via `Db::each_row`.
+
+import "base_codec"
+import "host_shim"
+import "js_json"
+import "readops_core"
+import "sql_db"
+
+let WORKLOAD_QUARTER_MS : Int64 = 900000L
+let JOB_ENDED_TIME_PENDING_MSG : String = "job ended time lookup pending"
+pub let JOB_ENDED_BY_TIME_FROM_SQL : String = " FROM job_ended_by_time e CROSS JOIN jobs j ON j.id = e.id"
+pub let JOB_ENDED_BY_TIME_WHERE_SQL : String = " WHERE e.ended_at > ?1 AND j.started_at < ?2"
+
+struct Span64 {
+  start_ms : Int64
+  end_ms : Int64
+}
+
+struct SweepEvent {
+  at_ms : Int64
+  kind : Int
+  delta : Int
+}
+
+struct HostQuarterRow {
+  quarter : Int64
+  cpu_last_at : Int64
+  cpu_up_ms : Int64
+  cpu_core_ms : Int64
+  cpu_peak_milli : Int64
+  mem_last_at : Int64
+  mem_up_ms : Int64
+  mem_kib_ms : Int64
+  mem_peak_kib : Int64
+}
+
+fn wl_max64(a : Int64, b : Int64) -> Int64 {
+  if a >= b { a } else { b }
+}
+
+fn wl_min64(a : Int64, b : Int64) -> Int64 {
+  if a <= b { a } else { b }
+}
+
+fn wl_find_byte(s : String, target : Int, from_idx : Int) -> Int {
+  let b = s.to_bytes()
+  for i in from_idx..<b.length() {
+    if (b[i].to_int() & 0xFF) == target {
+      return i
+    }
+  }
+  -1
+}
+
+fn wl_add_span(by_session : Map[Int64, Int], slots : Array[Array[Span64]], s_id : Int64, start_ms : Int64, end_ms : Int64) -> Unit {
+  match by_session.get(s_id) {
+    Some(slot) => slots[slot].push(Span64::{ start_ms: start_ms, end_ms: end_ms })
+    None => {
+      by_session.set(s_id, slots.length())
+      slots.push([Span64::{ start_ms: start_ms, end_ms: end_ms }])
+    }
+  }
+}
+
+fn wl_sift_down[T](arr : Array[T], start : Int, end : Int, before : (T, T) -> Bool) -> Unit {
+  let mut root = start
+  while root * 2 + 1 < end {
+    let mut child = root * 2 + 1
+    if child + 1 < end && before(arr[child], arr[child + 1]) { child = child + 1 }
+    if before(arr[root], arr[child]) {
+      let tmp = arr[root]; arr[root] = arr[child]; arr[child] = tmp; root = child
+    } else { return }
+  }
+}
+
+fn wl_sort[T](arr : Array[T], before : (T, T) -> Bool) -> Unit {
+  let n = arr.length()
+  if n <= 1 { return }
+  if n <= 16 {
+    for i in 1..<n {
+      let cur = arr[i]; let mut j = i
+      while j > 0 && before(cur, arr[j - 1]) { arr[j] = arr[j - 1]; j = j - 1 }
+      arr[j] = cur
+    }
+    return
+  }
+  let mut start = n / 2 - 1
+  while start >= 0 { wl_sift_down(arr, start, n, before); start = start - 1 }
+  let mut end = n - 1
+  while end > 0 {
+    let tmp = arr[0]; arr[0] = arr[end]; arr[end] = tmp
+    wl_sift_down(arr, 0, end, before); end = end - 1
+  }
+}
+
+fn wl_merge_intervals(spans : Array[Span64]) -> Array[Span64] {
+  if spans.length() <= 1 { return spans }
+  wl_sort(spans, fn(a : Span64, b : Span64) -> Bool {
+    if a.start_ms != b.start_ms { a.start_ms < b.start_ms } else { a.end_ms < b.end_ms }
+  })
+  let merged : Array[Span64] = []
+  let mut cur_s = spans[0].start_ms
+  let mut cur_e = spans[0].end_ms
+  for i in 1..<spans.length() {
+    let sp = spans[i]
+    if sp.start_ms <= cur_e {
+      if sp.end_ms > cur_e { cur_e = sp.end_ms }
+    } else {
+      merged.push(Span64::{ start_ms: cur_s, end_ms: cur_e })
+      cur_s = sp.start_ms
+      cur_e = sp.end_ms
+    }
+  }
+  merged.push(Span64::{ start_ms: cur_s, end_ms: cur_e })
+  merged
+}
+
+fn wl_place_spans(
+  spans : Array[Span64],
+  kind : Int,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int64,
+  eff_as_of : Int64,
+  bucket_ms : Array[Int64],
+  bucket_events : Array[Array[SweepEvent]],
+) -> Unit {
+  let n = bucket_ms.length()
+  for i in 0..<spans.length() {
+    let sp = spans[i]
+    let mut bi0 = ((sp.start_ms - from_ms) / step_ms).to_int()
+    let mut bi1 = ((sp.end_ms - 1L - from_ms) / step_ms).to_int()
+    if bi0 < 0 {
+      bi0 = 0
+    }
+    if bi1 >= n {
+      bi1 = n - 1
+    }
+    for bi in bi0..<(bi1 + 1) {
+      let b0 = from_ms + bi.to_int64() * step_ms
+      if b0 >= eff_as_of {
+        break
+      }
+      let eff_b1 = wl_min64(wl_min64(to_ms, b0 + step_ms), eff_as_of)
+      let s = wl_max64(b0, sp.start_ms)
+      let e = wl_min64(eff_b1, sp.end_ms)
+      if e > s {
+        bucket_ms[bi] = bucket_ms[bi] + (e - s)
+        let evs = bucket_events[bi]
+        evs.push(SweepEvent::{ at_ms: s, kind: kind, delta: 1 })
+        evs.push(SweepEvent::{ at_ms: e, kind: kind, delta: -1 })
+      }
+    }
+  }
+}
+
+/// Build a SQLite boolean expression for `sees_ws(viewer, s.ws)` matching `usage.pion` `sees_ws`.
+fn wl_sess_ws_sql(ws_param_idx : Int, viewer_ws_opt : Option[String], allow_null_ws : Bool) -> String {
+  match viewer_ws_opt {
+    Some(_) => {
+      if allow_null_ws {
+        "(s.ws = ?" + ws_param_idx.to_string() + " OR s.ws IS NULL)"
+      } else {
+        "(s.ws = ?" + ws_param_idx.to_string() + ")"
+      }
+    }
+    None => if allow_null_ws { "(s.ws IS NULL)" } else { "(0)" }
+  }
+}
+
+/// Build a SQLite boolean expression for `job_visible(j.session_key, s.key, s.ws)` matching `remoteWs` + `sees_ws`,
+/// appending any bound workspace/prefix strings to `params`.
+fn wl_bind_job_vis(
+  params : Array[base_codec::Json],
+  viewer_ws_opt : Option[String],
+  allow_null_ws : Bool,
+  viewer_home : Bool,
+  remote_pfx_valid : Bool,
+  remote_pfx : String,
+) -> String {
+  let ws_param_idx = match viewer_ws_opt {
+    Some(w) => {
+      params.push(base_codec::json_str(w))
+      params.length()
+    }
+    None => 0
+  }
+  let pfx_param_idx = if remote_pfx_valid {
+    params.push(base_codec::json_str(remote_pfx))
+    params.length()
+  } else {
+    0
+  }
+  let local_sess = wl_sess_ws_sql(ws_param_idx, viewer_ws_opt, allow_null_ws)
+  let local_vis = if viewer_home {
+    "(s.key IS NULL OR " + local_sess + ")"
+  } else {
+    "(s.key IS NOT NULL AND " + local_sess + ")"
+  }
+  let remote_vis = if remote_pfx_valid {
+    let p = "?" + pfx_param_idx.to_string()
+    let rest = "substr(j.session_key, length(" + p + ") + 1)"
+    let c2 = "instr(" + rest + ", ':')"
+    "(substr(j.session_key, 1, length(" + p + ")) = " + p + " AND " + c2 + " > 1 AND " + c2 + " < length(" + rest + ") AND instr(substr(" + rest + ", 1, " + c2 + " - 1), '/') = 0)"
+  } else {
+    "(0)"
+  }
+  "(CASE WHEN substr(j.session_key, 1, 7) = 'remote:' THEN " + remote_vis + " ELSE " + local_vis + " END)"
+}
+
+pub fn usage_workload(
+  db : sql_db::Db,
+  args : base_codec::Json,
+) -> Result[base_codec::Json, readops_core::ReadError] {
+  let from_ms = match big_of(readops_core::json_val(args, "from")) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let to_ms = match big_of(readops_core::json_val(args, "to")) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let step_ms = match big_of(readops_core::json_val(args, "stepMs")) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let as_of = match big_of(readops_core::json_val(args, "asOf")) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let n_buckets64 = (to_ms - from_ms + step_ms - 1L) / step_ms
+  if step_ms < WORKLOAD_QUARTER_MS ||
+  step_ms % WORKLOAD_QUARTER_MS != 0L ||
+  from_ms % WORKLOAD_QUARTER_MS != 0L ||
+  to_ms % WORKLOAD_QUARTER_MS != 0L ||
+  to_ms <= from_ms ||
+  to_ms - from_ms > 35L * 86400000L ||
+  n_buckets64 > 160L {
+    return Err(readops_core::refused(400, "invalid workload window"))
+  }
+  let n_buckets = n_buckets64.to_int()
+  let eff_as_of = wl_max64(from_ms, wl_min64(to_ms, as_of))
+  let viewer = readops_core::json_val_or_null(args, "viewer")
+  let viewer_ws_json = readops_core::json_val_or_null(viewer, "workspace")
+  let viewer_ws_opt : Option[String] = match viewer_ws_json {
+    base_codec::Json::Str(w) => Some(w)
+    _ => None
+  }
+  let viewer_ws_is_null = match viewer_ws_json {
+    base_codec::Json::Null => true
+    _ => false
+  }
+  let viewer_home = match readops_core::json_val(viewer, "home") {
+    Some(base_codec::Json::Bool(false)) => false
+    _ => true
+  }
+  let allow_null_ws = viewer_home || viewer_ws_is_null
+  let (remote_pfx_valid, remote_pfx) = match viewer_ws_opt {
+    Some(w) => {
+      if w.length() > 0 && wl_find_byte(w, 58, 0) < 0 && wl_find_byte(w, 47, 0) < 0 {
+        (true, "remote:" + w + ":")
+      } else {
+        (false, "")
+      }
+    }
+    None => (false, "")
+  }
+
+  let by_session : Map[Int64, Int] = Map::new()
+  let session_slots : Array[Array[Span64]] = []
+
+  if eff_as_of > from_ms {
+    let turns_ws_sql = wl_sess_ws_sql(3, viewer_ws_opt, allow_null_ws)
+    let turns_params : Array[base_codec::Json] = match viewer_ws_opt {
+      Some(w) => [sql_db::int64_to_json(from_ms), sql_db::int64_to_json(eff_as_of), base_codec::json_str(w)]
+      None => [sql_db::int64_to_json(from_ms), sql_db::int64_to_json(eff_as_of)]
+    }
+    match db.each_row(
+      "SELECT s.rowid, t.started_at, t.ended_at FROM turns t INDEXED BY turns_ended JOIN sessions s ON s.key = t.session_key WHERE t.ended_at > ?1 AND t.started_at < ?2 AND COALESCE(t.kind, '') != 'title' AND t.ended_at > t.started_at AND " +
+      turns_ws_sql,
+      turns_params,
+      fn(cur : sql_db::RowCursor) -> Unit {
+        let s0 = cur.raw_i64(1)
+        let e0 = cur.raw_i64(2)
+        if e0 <= s0 {
+          return
+        }
+        let cs = wl_max64(from_ms, s0)
+        let ce = wl_min64(eff_as_of, e0)
+        if ce > cs {
+          wl_add_span(by_session, session_slots, cur.raw_i64(0), cs, ce)
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+
+    let running_sessions : Array[(Int64, String)] = []
+    let run_ws_sql = wl_sess_ws_sql(1, viewer_ws_opt, allow_null_ws)
+    let run_params : Array[base_codec::Json] = match viewer_ws_opt {
+      Some(w) => [base_codec::json_str(w)]
+      None => []
+    }
+    match db.each_row(
+      "SELECT s.rowid, s.key FROM sessions s INDEXED BY sessions_running WHERE s.running = 1 AND " + run_ws_sql,
+      run_params,
+      fn(cur : sql_db::RowCursor) -> Unit {
+        running_sessions.push((cur.raw_i64(0), cur.str(1)))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    for i in 0..<running_sessions.length() {
+      let (s_id, sk) = running_sessions[i]
+      match db.each_row(
+        "SELECT kind, started_at, ended_at FROM turns INDEXED BY turns_by_session WHERE session_key = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        [base_codec::json_str(sk)],
+        fn(cur : sql_db::RowCursor) -> Unit {
+          if cur.is_null(2) && cur.str(0) != "title" {
+            let s0 = cur.i64(1, 0L)
+            if s0 < eff_as_of {
+              let cs = wl_max64(from_ms, s0)
+              if eff_as_of > cs {
+                wl_add_span(by_session, session_slots, s_id, cs, eff_as_of)
+              }
+            }
+          }
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::map_sql_err(e))
+      }
+    }
+  }
+
+  let agent_spans : Array[Span64] = []
+  for i in 0..<session_slots.length() {
+    let merged = wl_merge_intervals(session_slots[i])
+    for j in 0..<merged.length() {
+      agent_spans.push(merged[j])
+    }
+  }
+
+  // 2. Jobs: standing count + running & ended compute jobs (`job` vs `task`).
+  let mut has_ran_at = false
+  match db.each_row("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'ran_at' LIMIT 1", [], fn(_c) {
+    has_ran_at = true
+  }) {
+    Ok(_) => ()
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  let has_remote_runs = match db.has_schema("table", "remote_runs") {
+    Ok(b) => b
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  let ran_at_col = if has_ran_at { "j.ran_at" } else { "NULL" }
+  let sess_join = " LEFT JOIN sessions s ON substr(j.session_key, 1, 7) != 'remote:' AND s.key = j.session_key"
+  let rr_join = if has_remote_runs {
+    if has_ran_at {
+      " LEFT JOIN remote_runs rr ON j.ran_at IS NULL AND COALESCE(j.restarts, 0) = 0 AND substr(j.session_key, 1, 7) = 'remote:' AND rr.job = j.id AND rr.session = j.session_key"
+    } else {
+      " LEFT JOIN remote_runs rr ON COALESCE(j.restarts, 0) = 0 AND substr(j.session_key, 1, 7) = 'remote:' AND rr.job = j.id AND rr.session = j.session_key"
+    }
+  } else {
+    ""
+  }
+  let rr_cols = if has_remote_runs { "(rr.job IS NOT NULL), rr.at" } else { "0, NULL" }
+
+  let vis_params_0 : Array[base_codec::Json] = []
+  let job_vis_0 = wl_bind_job_vis(vis_params_0, viewer_ws_opt, allow_null_ws, viewer_home, remote_pfx_valid, remote_pfx)
+
+  let job_spans : Array[Span64] = []
+  let task_spans : Array[Span64] = []
+  let mut standing_count = 0
+
+  match db.each_row(
+    "SELECT (substr(j.session_key, 1, 7) = 'remote:'), (j.port IS NOT NULL), (j.pgid IS NOT NULL), j.started_at, COALESCE(j.restarts, 0), COALESCE(j.watch, 0), COALESCE(j.queued, 0), " +
+    ran_at_col +
+    ", " +
+    rr_cols +
+    " FROM jobs j INDEXED BY jobs_state" +
+    sess_join +
+    rr_join +
+    " WHERE j.state = 'running' AND " +
+    job_vis_0,
+    vis_params_0,
+    fn(cur : sql_db::RowCursor) -> Unit {
+      let is_remote = cur.raw_i64(0) != 0L
+      let has_port = cur.raw_i64(1) != 0L
+      let has_pgid = cur.raw_i64(2) != 0L
+      let watch = cur.raw_i64(5) != 0L
+      let queued = cur.raw_i64(6) != 0L
+      if watch || has_port {
+        if !queued {
+          standing_count = standing_count + 1
+        }
+        return
+      }
+      if queued || !has_pgid || eff_as_of <= from_ms {
+        return
+      }
+      let started_at = cur.i64(3, 0L)
+      let raw_start : Option[Int64] = match cur.opt_i64(7) {
+        Some(ra) => Some(ra)
+        None => {
+          if cur.raw_i64(4) != 0L {
+            None
+          } else if is_remote {
+            match cur.opt_i64(9) {
+              Some(ra) => Some(wl_max64(started_at, ra))
+              None => Some(started_at)
+            }
+          } else {
+            Some(started_at)
+          }
+        }
+      }
+      match raw_start {
+        Some(rs) => {
+          if rs < eff_as_of {
+            let cs = wl_max64(from_ms, rs)
+            if eff_as_of > cs {
+              if is_remote {
+                task_spans.push(Span64::{ start_ms: cs, end_ms: eff_as_of })
+              } else {
+                job_spans.push(Span64::{ start_ms: cs, end_ms: eff_as_of })
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+
+  match db.each_row(
+    "SELECT 1 FROM jobs j INDEXED BY jobs_up" +
+    sess_join +
+    " WHERE j.state = 'exited' AND j.port IS NOT NULL AND " +
+    job_vis_0,
+    vis_params_0,
+    fn(_c) { standing_count = standing_count + 1 },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+
+  if eff_as_of > from_ms {
+    let has_meta = match db.has_schema("table", "job_ended_time_meta") {
+      Ok(b) => b
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    let has_by_time = match db.has_schema("table", "job_ended_by_time") {
+      Ok(b) => b
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    let ended_params : Array[base_codec::Json] = [sql_db::int64_to_json(from_ms), sql_db::int64_to_json(eff_as_of)]
+    let job_vis_2 = wl_bind_job_vis(ended_params, viewer_ws_opt, allow_null_ws, viewer_home, remote_pfx_valid, remote_pfx)
+    let ended_select = "SELECT (substr(j.session_key, 1, 7) = 'remote:'), (j.state = 'exited'), (j.exit_code IS NOT NULL), j.started_at, j.ended_at, COALESCE(j.restarts, 0), " +
+    ran_at_col +
+    ", " +
+    rr_cols
+
+    let ended_sql : String = if has_meta && has_by_time {
+      let mut complete_val : Option[Int64] = None
+      match db.each_row("SELECT complete FROM job_ended_time_meta WHERE id = 1", [], fn(cur) {
+        complete_val = cur.opt_i64(0)
+      }) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::map_sql_err(e))
+      }
+      match complete_val {
+        Some(v) if v == 1L =>
+        ended_select +
+        JOB_ENDED_BY_TIME_FROM_SQL +
+        sess_join +
+        rr_join +
+        JOB_ENDED_BY_TIME_WHERE_SQL +
+        " AND COALESCE(j.watch, 0) = 0 AND j.port IS NULL AND " +
+        job_vis_2
+        _ => return Err(readops_core::refused(503, JOB_ENDED_TIME_PENDING_MSG))
+      }
+    } else {
+      let mut over_batch = false
+      match db.each_row("SELECT 1 FROM jobs LIMIT 1 OFFSET 64", [], fn(_c) { over_batch = true }) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::map_sql_err(e))
+      }
+      if over_batch {
+        return Err(readops_core::refused(503, JOB_ENDED_TIME_PENDING_MSG))
+      }
+      ended_select +
+      " FROM jobs j" +
+      sess_join +
+      rr_join +
+      " WHERE j.ended_at > ?1 AND j.started_at < ?2 AND COALESCE(j.watch, 0) = 0 AND j.port IS NULL AND " +
+      job_vis_2 +
+      " LIMIT 64"
+    }
+
+    match db.each_row(ended_sql, ended_params, fn(cur : sql_db::RowCursor) -> Unit {
+      let ended_at = match cur.opt_i64(4) {
+        Some(v) => v
+        None => return
+      }
+      let is_remote = cur.raw_i64(0) != 0L
+      let started_at = cur.i64(3, 0L)
+      let raw_start : Option[Int64] = match cur.opt_i64(6) {
+        Some(ra) => if ended_at > ra { Some(ra) } else { None }
+        None => {
+          if cur.raw_i64(5) != 0L {
+            None
+          } else if is_remote {
+            if !has_remote_runs || cur.raw_i64(7) == 0L {
+              None
+            } else {
+              let st = match cur.opt_i64(8) {
+                Some(ra) => wl_max64(started_at, ra)
+                None => started_at
+              }
+              if ended_at > st { Some(st) } else { None }
+            }
+          } else {
+            let is_exited = cur.raw_i64(1) != 0L
+            let has_code = cur.raw_i64(2) != 0L
+            if ended_at > started_at && (is_exited || has_code) {
+              Some(started_at)
+            } else {
+              None
+            }
+          }
+        }
+      }
+      match raw_start {
+        Some(rs) => {
+          let cs = wl_max64(from_ms, rs)
+          let ce = wl_min64(eff_as_of, ended_at)
+          if ce > cs {
+            if is_remote {
+              task_spans.push(Span64::{ start_ms: cs, end_ms: ce })
+            } else {
+              job_spans.push(Span64::{ start_ms: cs, end_ms: ce })
+            }
+          }
+        }
+        None => ()
+      }
+    }) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+  }
+
+  // 3. Machine `host_15m` quarters (already ordered by quarter ASC for O(1) cursor merge).
+  let mut host_since = base_codec::json_null()
+  let mut host_cpus : Int64 = 0L
+  let mut host_mem_total_kib : Int64 = 0L
+  let host_rows : Array[HostQuarterRow] = []
+  let has_host_15m = match db.has_schema("table", "host_15m") {
+    Ok(b) => b
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  if has_host_15m {
+    match db.each_row("SELECT quarter FROM host_15m ORDER BY quarter ASC LIMIT 1", [], fn(cur) {
+      match cur.opt_i64(0) {
+        Some(q0) => host_since = base_codec::json_int64(q0 * WORKLOAD_QUARTER_MS)
+        None => ()
+      }
+    }) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    match db.each_row("SELECT cpus, mem_total_kib FROM host_15m ORDER BY quarter DESC LIMIT 1", [], fn(cur) {
+      host_cpus = cur.i64(0, 0L)
+      host_mem_total_kib = cur.i64(1, 0L)
+    }) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+    let q_from = from_ms / WORKLOAD_QUARTER_MS
+    let q_to = (to_ms - 1L) / WORKLOAD_QUARTER_MS
+    match db.each_row(
+      "SELECT quarter, cpu_last_at, cpu_up_ms, cpu_core_ms, cpu_peak_milli, mem_last_at, mem_up_ms, mem_kib_ms, mem_peak_kib FROM host_15m WHERE quarter >= ?1 AND quarter <= ?2 ORDER BY quarter ASC",
+      [sql_db::int64_to_json(q_from), sql_db::int64_to_json(q_to)],
+      fn(cur : sql_db::RowCursor) -> Unit {
+        let q = cur.raw_i64(0)
+        host_rows.push(
+          HostQuarterRow::{
+            quarter: q,
+            cpu_last_at: cur.i64(1, q * WORKLOAD_QUARTER_MS),
+            cpu_up_ms: cur.raw_i64(2),
+            cpu_core_ms: cur.raw_i64(3),
+            cpu_peak_milli: cur.raw_i64(4),
+            mem_last_at: cur.i64(5, q * WORKLOAD_QUARTER_MS),
+            mem_up_ms: cur.raw_i64(6),
+            mem_kib_ms: cur.raw_i64(7),
+            mem_peak_kib: cur.raw_i64(8),
+          },
+        )
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+  }
+
+  // 4. Direct O(spans) bucket placement + per-bucket sweep-line + O(quarters) cursor aggregation.
+  let bucket_agent_ms : Array[Int64] = []
+  let bucket_job_ms : Array[Int64] = []
+  let bucket_task_ms : Array[Int64] = []
+  let bucket_events : Array[Array[SweepEvent]] = []
+  for _i in 0..<n_buckets {
+    bucket_agent_ms.push(0L)
+    bucket_job_ms.push(0L)
+    bucket_task_ms.push(0L)
+    bucket_events.push([])
+  }
+  if eff_as_of > from_ms {
+    wl_place_spans(agent_spans, 0, from_ms, to_ms, step_ms, eff_as_of, bucket_agent_ms, bucket_events)
+    wl_place_spans(job_spans, 1, from_ms, to_ms, step_ms, eff_as_of, bucket_job_ms, bucket_events)
+    wl_place_spans(task_spans, 2, from_ms, to_ms, step_ms, eff_as_of, bucket_task_ms, bucket_events)
+  }
+
+  let sb_end = StringBuilder::new()
+  sb_end.write_byte(0x65 as Byte)
+  sb_end.write_byte(0x6E as Byte)
+  sb_end.write_byte(0x64 as Byte)
+  let k_end = sb_end.to_string()
+  let buckets : Array[base_codec::Json] = []
+  let mut h_idx = 0
+  let h_len = host_rows.length()
+  for bi in 0..<n_buckets {
+    let b0 = from_ms + bi.to_int64() * step_ms
+    let b1 = wl_min64(to_ms, b0 + step_ms)
+    if b0 >= eff_as_of {
+      buckets.push(
+        base_codec::json_obj([
+          ("at", base_codec::json_int64(b0)),
+          (k_end, base_codec::json_int64(b1)),
+          ("agentAvgMilli", base_codec::json_int(0)),
+          ("jobAvgMilli", base_codec::json_int(0)),
+          ("taskAvgMilli", base_codec::json_int(0)),
+          ("agentPeak", base_codec::json_int(0)),
+          ("jobPeak", base_codec::json_int(0)),
+          ("taskPeak", base_codec::json_int(0)),
+          ("totalPeak", base_codec::json_int(0)),
+          ("cpuAvgMilli", base_codec::json_null()),
+          ("cpuPeakMilli", base_codec::json_null()),
+          ("cpuComplete", base_codec::json_bool(false)),
+          ("memAvgKib", base_codec::json_null()),
+          ("memPeakKib", base_codec::json_null()),
+          ("memComplete", base_codec::json_bool(false)),
+        ]),
+      )
+      continue
+    }
+    let eff_b1 = wl_min64(b1, eff_as_of)
+    let denom = eff_b1 - b0
+
+    let events = bucket_events[bi]
+    if events.length() > 1 {
+      wl_sort(events, fn(a : SweepEvent, b : SweepEvent) -> Bool {
+        if a.at_ms != b.at_ms { a.at_ms < b.at_ms } else { a.delta < b.delta }
+      })
+    }
+
+    let mut cur_a = 0
+    let mut cur_j = 0
+    let mut cur_t = 0
+    let mut peak_a = 0
+    let mut peak_j = 0
+    let mut peak_t = 0
+    let mut peak_tot = 0
+    let mut idx = 0
+    while idx < events.length() {
+      let t_at = events[idx].at_ms
+      while idx < events.length() && events[idx].at_ms == t_at {
+        let ev = events[idx]
+        if ev.kind == 0 {
+          cur_a = cur_a + ev.delta
+        } else if ev.kind == 1 {
+          cur_j = cur_j + ev.delta
+        } else {
+          cur_t = cur_t + ev.delta
+        }
+        idx = idx + 1
+      }
+      if cur_a > peak_a { peak_a = cur_a }
+      if cur_j > peak_j { peak_j = cur_j }
+      if cur_t > peak_t { peak_t = cur_t }
+      let tot = cur_a + cur_j + cur_t
+      if tot > peak_tot { peak_tot = tot }
+    }
+
+    let agent_avg_milli = (bucket_agent_ms[bi] * 1000L + denom / 2L) / denom
+    let job_avg_milli = (bucket_job_ms[bi] * 1000L + denom / 2L) / denom
+    let task_avg_milli = (bucket_task_ms[bi] * 1000L + denom / 2L) / denom
+
+    let mut sum_cpu_guar = 0L
+    let mut sum_cpu_obs_up = 0L
+    let mut sum_cpu_core_ms = 0L
+    let mut max_cpu_peak = 0L
+    let mut sum_mem_guar = 0L
+    let mut sum_mem_obs_up = 0L
+    let mut sum_mem_kib_ms = 0L
+    let mut max_mem_peak = 0L
+
+    let q_start_idx = b0 / WORKLOAD_QUARTER_MS
+    let q_end_idx = (eff_b1 - 1L) / WORKLOAD_QUARTER_MS
+    let mut q = q_start_idx
+    while q <= q_end_idx {
+      let q_start = q * WORKLOAD_QUARTER_MS
+      let eff_q_end = wl_min64((q + 1L) * WORKLOAD_QUARTER_MS, eff_as_of)
+      let q_target = eff_q_end - q_start
+      if q_target > 0L {
+        while h_idx < h_len && host_rows[h_idx].quarter < q {
+          h_idx = h_idx + 1
+        }
+        if h_idx < h_len && host_rows[h_idx].quarter == q {
+          let hr = host_rows[h_idx]
+          if hr.cpu_last_at <= eff_q_end {
+            let cpu_missing = wl_max64(0L, (hr.cpu_last_at - q_start) - hr.cpu_up_ms)
+            let cpu_reached = wl_max64(0L, hr.cpu_last_at - q_start)
+            let cpu_guar = wl_max64(0L, cpu_reached - cpu_missing)
+            let cpu_obs_up = wl_min64(hr.cpu_up_ms, cpu_reached)
+            sum_cpu_guar = sum_cpu_guar + cpu_guar
+            sum_cpu_obs_up = sum_cpu_obs_up + cpu_obs_up
+            sum_cpu_core_ms = sum_cpu_core_ms + hr.cpu_core_ms
+            if cpu_obs_up > 0L && hr.cpu_peak_milli > max_cpu_peak {
+              max_cpu_peak = hr.cpu_peak_milli
+            }
+          }
+
+          if hr.mem_last_at <= eff_q_end {
+            let mem_missing = wl_max64(0L, (hr.mem_last_at - q_start) - hr.mem_up_ms)
+            let mem_reached = wl_max64(0L, hr.mem_last_at - q_start)
+            let mem_guar = wl_max64(0L, mem_reached - mem_missing)
+            let mem_obs_up = wl_min64(hr.mem_up_ms, mem_reached)
+            sum_mem_guar = sum_mem_guar + mem_guar
+            sum_mem_obs_up = sum_mem_obs_up + mem_obs_up
+            sum_mem_kib_ms = sum_mem_kib_ms + hr.mem_kib_ms
+            if mem_obs_up > 0L && hr.mem_peak_kib > max_mem_peak {
+              max_mem_peak = hr.mem_peak_kib
+            }
+          }
+        }
+      }
+      q = q + 1L
+    }
+
+    let cpu_complete = sum_cpu_guar == denom
+    let cpu_avg = if sum_cpu_obs_up > 0L {
+      base_codec::json_int64((sum_cpu_core_ms * 1000L + sum_cpu_obs_up / 2L) / sum_cpu_obs_up)
+    } else {
+      base_codec::json_null()
+    }
+    let cpu_peak = if sum_cpu_obs_up > 0L {
+      base_codec::json_int64(max_cpu_peak)
+    } else {
+      base_codec::json_null()
+    }
+    let mem_complete = sum_mem_guar == denom
+    let mem_avg = if sum_mem_obs_up > 0L {
+      base_codec::json_int64((sum_mem_kib_ms + sum_mem_obs_up / 2L) / sum_mem_obs_up)
+    } else {
+      base_codec::json_null()
+    }
+    let mem_peak = if sum_mem_obs_up > 0L {
+      base_codec::json_int64(max_mem_peak)
+    } else {
+      base_codec::json_null()
+    }
+
+    buckets.push(
+      base_codec::json_obj([
+        ("at", base_codec::json_int64(b0)),
+        (k_end, base_codec::json_int64(b1)),
+        ("agentAvgMilli", base_codec::json_int64(agent_avg_milli)),
+        ("jobAvgMilli", base_codec::json_int64(job_avg_milli)),
+        ("taskAvgMilli", base_codec::json_int64(task_avg_milli)),
+        ("agentPeak", base_codec::json_int(peak_a)),
+        ("jobPeak", base_codec::json_int(peak_j)),
+        ("taskPeak", base_codec::json_int(peak_t)),
+        ("totalPeak", base_codec::json_int(peak_tot)),
+        ("cpuAvgMilli", cpu_avg),
+        ("cpuPeakMilli", cpu_peak),
+        ("cpuComplete", base_codec::json_bool(cpu_complete)),
+        ("memAvgKib", mem_avg),
+        ("memPeakKib", mem_peak),
+        ("memComplete", base_codec::json_bool(mem_complete)),
+      ]),
+    )
+  }
+
+  Ok(
+    base_codec::json_obj([
+      ("from", base_codec::json_int64(from_ms)),
+      ("to", base_codec::json_int64(to_ms)),
+      ("stepMs", base_codec::json_int64(step_ms)),
+      ("asOf", base_codec::json_int64(eff_as_of)),
+      ("cpus", base_codec::json_int64(host_cpus)),
+      ("memTotalKib", base_codec::json_int64(host_mem_total_kib)),
+      ("hostSince", host_since),
+      ("standingCount", base_codec::json_int(standing_count)),
+      ("buckets", base_codec::json_arr(buckets)),
+    ]),
+  )
+}

@@ -1,0 +1,153 @@
+import "base_codec"
+import "builders_core"
+import "http"
+import "js_json"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+
+fn read_peer_thread(db : sql_db::Db, data : String, cloud : base_codec::Json, ws : String, reference : String, tool : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  if tool == "session_history" { return peer_execution_history(db,data,cloud,ws,reference,args) }
+  if tool != "chat_read" { return Err(reject("cannot read with "+tool)) }
+  read_thread_row(db,cloud,ws,peer_thread(db,cloud,ws,reference)?,reference,args)
+}
+
+// A conversation read for another station (others.ts `chatRead`): its messages and their attachments.
+fn read_thread_row(db : sql_db::Db, cloud : base_codec::Json, ws : String, thread : Map[String,base_codec::Json], reference : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let tid = sql_db::row_val(thread,"id")
+  let members = peer_thread_agents(db,tid,field(cloud,"workspace"),ws)?
+  let keys : Array[String] = []
+  for member in members { keys.push(text_column(member,"key")) }
+  let address = text_column(thread,"channel")+"/"+text_column(thread,"thread_ts")
+  let link = if keys.length() > 0 { peer_chat_link(cloud,ws,keys[0]) } else { "" }
+  let limit = number_arg(args,"limit",1,200,30)
+  let max_chars = number_arg(args,"max_chars",100,4000,1500)
+  let before = field(args,"before")
+  let from = thread_before(db,tid,before,reference)?
+  let rows = db.all("SELECT * FROM (SELECT n,ts,author,text,attachments,at FROM entries WHERE thread=?1 AND kind='message' AND (?2 IS NULL OR n<?2) ORDER BY n DESC LIMIT ?3) ORDER BY n",[
+    tid,from,base_codec::json_int(limit),
+  ])?
+  let files : Array[base_codec::Json] = []
+  let lines = ["Conversation "+address+(if link == "" { "" } else { " ("+link+")" })+"; its agents: "+(if keys.length() == 0 { "none" } else { keys.join(", ") })+"."]
+  for row in rows {
+    let text = text_column(row,"text")
+    lines.push(text_column(row,"ts")+" "+text_column(row,"author")+" "+(peer_list_line(text,max_chars)))
+    match base_codec::json_parse(text_column(row,"attachments")) {
+      Ok(Arr(items)) => {
+        for item in items {
+          let path = field(item,"path")
+          let size = prop(item,"size")
+          if path == "" || !(size is Num(_,_)) { continue }
+          files.push(base_codec::json_obj([("path",base_codec::json_str(path)),("name",prop(item,"name")),("size",size)]))
+          lines.push("- "+path+" ("+base_codec::json_stringify(size)+" bytes)")
+        }
+      }
+      _ => ()
+    }
+  }
+  if rows.length()==0 { lines.push("(no messages)") }
+  Ok(base_codec::json_obj([("text",base_codec::json_str(lines.join("\n"))),("files",base_codec::json_arr(files))]))
+}
+
+fn thread_before(db : sql_db::Db, tid : base_codec::Json, before : String, reference : String) -> Result[base_codec::Json,sql_db::SqlError] {
+  if before == "" { return Ok(base_codec::json_null()) }
+  match db.first("SELECT n FROM entries WHERE thread=?1 AND kind='message' AND ts=?2",[tid,base_codec::json_str(before)])? {
+    Some(row) => Ok(sql_db::row_val(row,"n"))
+    None => Err(reject("no message "+before+" in "+reference))
+  }
+}
+
+fn peer_thread_agents(db : sql_db::Db, thread : base_codec::Json, home : String, ws : String) -> Result[Array[Map[String,base_codec::Json]],sql_db::SqlError] {
+  db.all("SELECT s.key FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=?1 AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key) ORDER BY m.joined_at,m.rowid",[
+    thread,base_codec::json_str(home),base_codec::json_str(ws),
+  ])
+}
+
+let LAST_HISTORY_ENTRY : Int64 = 9007199254740991L
+
+fn history_index(value : base_codec::Json) -> Int64 {
+  let n = match value { Num(d,_) => d; Str(s) => js_json::js_number_parse(s); Bool(true) => 1.0; _ => 0.0 }
+  if n != n || n <= 0.0 { 0L } else if n >= LAST_HISTORY_ENTRY.to_double() { LAST_HISTORY_ENTRY } else { n.to_int64() }
+}
+
+fn peer_execution_history(db : sql_db::Db, data : String, cloud : base_codec::Json, ws : String, reference : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let home = field(cloud,"workspace")
+  let url = reference.split("?")
+  let params = if url.length() > 1 { http::query_params(url[1].split("#")[0]) } else { Map::new() }
+  let linked = peer_link_key(cloud,ws,url[0])?
+  let key = match (params.get("history"),linked) {
+    (Some(k),_) if k != "" => k
+    (_,Some(k)) => k
+    _ if !url[0].contains("/") => url[0]
+    _ => {
+      let thread = peer_thread(db,cloud,ws,reference)?
+      let agents = peer_thread_agents(db,sql_db::row_val(thread,"id"),home,ws)?
+      if agents.length() == 0 { return Err(reject(reference+" has no agent, so no execution history")) }
+      if agents.length() > 1 { return Err(reject("give the session key of one agent in the conversation")) }
+      text_column(agents[0],"key")
+    }
+  }
+  let target = base_codec::json_str(key)
+  // Execution history spans all threads of a session. A shared thread never grants it.
+  let row = match db.first("SELECT s.runtime,s.model FROM sessions s WHERE s.key=?1 AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key)",[target,base_codec::json_str(home),base_codec::json_str(ws)])? {
+    Some(r) => r
+    None => return Err(reject("unknown chat in this workspace"))
+  }
+  let limit = number_arg(args,"limit",1,200,40)
+  let max_chars = number_arg(args,"max_chars",100,4000,1500)
+  let entry = match params.get("entry") { Some(s) => Some(base_codec::json_str(s)); None => base_codec::json_get(args,"entry") }
+  let before = match base_codec::json_get(args,"before") {
+    Some(v) => history_index(v)
+    None => match entry {
+      Some(v) => history_index(v)+1L+(limit/2).to_int64()
+      None => LAST_HISTORY_ENTRY
+    }
+  }
+  let query = base_codec::json_obj([("args",base_codec::json_obj([
+    ("key",target),("before",base_codec::json_str(before.to_string())),("limit",base_codec::json_str(limit.to_string())),
+  ]))])
+  let state = readops_core::ReaderState::new(builders_core::ShellClient::new(),"/")
+  let page = match readops_local::timeline(db,state,data,query) {
+    Ok(p) => p
+    Err(e) => return Err(reject(readops_core::read_error_message(e)))
+  }
+  Ok(peer_text(history_page_text(key,row,page,before,max_chars)))
+}
+
+fn history_page_text(key : String, row : Map[String,base_codec::Json], page : base_codec::Json, before : Int64, max_chars : Int) -> String {
+  let total = history_index(prop(page,"end"))
+  if total == 0L { return "Session "+key+" has no execution history yet." }
+  let entries = values(prop(page,"entries"))
+  if entries.length() == 0 { return "Session "+key+" has "+total.to_string()+" entries of execution history; none before #"+before.to_string()+"." }
+  let start = history_index(prop(page,"start"))
+  let last = start+entries.length().to_int64()-1L
+  let model = match sql_db::row_val(row,"model") { Str(s) => ", "+s; _ => "" }
+  let older = if start > 0L { " Older ones: before="+start.to_string()+"." } else { "" }
+  let sections = ["Session "+key+" ("+text_column(row,"runtime")+model+"): entries #"+start.to_string()+"–#"+last.to_string()+" of "+total.to_string()+"."+older]
+  for i in 0..<entries.length() {
+    let entry = entries[i]
+    let kind = field(entry,"kind")
+    let what = match (kind,prop(entry,"tool"),prop(entry,"ok")) {
+      ("tool_call",Str(tool),_) => kind+" "+tool
+      ("tool_result",_,Bool(false)) => kind+" (error)"
+      _ => kind
+    }
+    let at = match prop(entry,"at") { Str(when) => " "+when; _ => "" }
+    let subagent = if prop(entry,"subagent") is Bool(true) { " subagent" } else { "" }
+    sections.push("#"+(start+i.to_int64()).to_string()+at+" "+what+subagent+":\n"+history_excerpt(field(entry,"text").trim(),max_chars))
+  }
+  sections.join("\n\n")
+}
+
+fn history_excerpt(text : String, limit : Int) -> String {
+  let bytes = text.to_bytes()
+  let mut count = 0
+  let mut stop = bytes.length()
+  for i in 0..<bytes.length() {
+    if (bytes[i].to_int() & 192) != 128 {
+      if count == limit { stop = i }
+      count += 1
+    }
+  }
+  if count <= limit { text } else { text.slice(0,stop)+"… ("+(count-limit).to_string()+" more characters)" }
+}

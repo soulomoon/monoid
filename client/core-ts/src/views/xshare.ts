@@ -114,7 +114,9 @@ const unreached = (e: CoreError) => e.status === undefined;
 
 /// What a sharing is asked to be: the chat (its station, its session, its thread when known), the workspaces, whether
 /// their agents may send, what it was before, and (`prefer`) the station of a workspace newly given it to tell first.
-type Asking = { station: string; session: string; thread: number | null; to: string[]; write: boolean; before: { to: { workspace: string; name: string }[]; write: boolean } | null; prefer: string | null };
+/// `add`: one workspace more, the rest as its station keeps them (`chat.xshareAdd`: a row's word of them may be of
+/// another chat that goes by the same key).
+type Asking = { station: string; session: string; thread: number | null; to: string[]; write: boolean; before: { to: { workspace: string; name: string }[]; write: boolean } | null; prefer: string | null; add?: string };
 
 /// Shares a chat with the workspaces asked (with those it is shared with that the viewer is not in, kept): its station
 /// told, then each workspace newly given it told to trust that station, through one of its own that answers (`prefer`
@@ -151,9 +153,20 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
     askedOf(inner, station).set(key, { to, write: a.write });
     const done = yield* Effect.result(
       Effect.gen(function* () {
+        // (the conversation shared, so a station refuses where the session's key would give another: 409)
+        const whole = { to: targets, write: a.write, ...(thread !== null ? { thread } : {}) };
+        const added = a.add === undefined ? undefined : targets.find((t) => t.workspace === a.add);
+        const put = (body: J) => inner.stations.requests.call(addr, "PUT", `/sessions/${encode(a.session)}/xshare`, body, { ctx });
+        // One more: as the station keeps the rest, never a list guessed here; a station from before (it asks for `to`)
+        // is to be updated first.
+        // (an add whose workspace is none to add, the chat's own, writes nothing: never the whole list)
+        if (a.add !== undefined && added === undefined) return null;
+        const asked = added === undefined
+          ? put(whole)
+          : Effect.catch(put({ add: added, ...(thread !== null ? { thread } : {}) }), (e: CoreError) => Effect.fail(e.status === 400 && e.message.startsWith("to:") ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e));
         const answer = yield* Effect.mapError(
-          inner.stations.requests.call(addr, "PUT", `/sessions/${encode(a.session)}/xshare`, { to: targets, write: a.write }, { ctx }),
-          (e) => (e.status === 404 ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e),
+          asked,
+          (e) => (e.status === 404 ? new CoreError("http_404", t("core-misc.xshare.oldStation"), 404) : e.status === 409 ? new CoreError("http_409", t(e.message.includes("another chat of this agent") ? "core-misc.xshare.otherShared" : "core-misc.xshare.notItself"), 409) : e),
         );
         // What it says now, into its thread as held: the chat shows it without reading it again.
         if (thread !== null) {
@@ -245,12 +258,13 @@ export function install(inner: Inner): void {
     // Not read yet: whom it is shared with is not known, and must not be lost.
     if (row === undefined) return Effect.fail(new CoreError("not_ready", t("core-misc.xshare.notRead", { name: inner.views.stationName(c.station) })));
     const was = rowShare(row);
-    if (was.to.includes(c.workspace)) return Effect.succeed(null);
+    // (its own workspace is none to share it with)
+    if (was.to.includes(c.workspace) || c.workspace === ofAddress(c.station)) return Effect.succeed(null);
     const session = str(get(row, "session")) ?? c.id;
     const thread = typeof get(row, "thread") === "number" ? (get(row, "thread") as number) : null;
     const names = places(inner);
     const before = { to: was.to.map((w) => ({ workspace: w, name: names.find((p) => p.id === w)?.name ?? w })), write: was.write };
-    return share(inner, { station: c.station, session, thread, to: [...was.to, c.workspace], write: was.write, before, prefer: c.prefer }, ctx);
+    return share(inner, { station: c.station, session, thread, to: [...was.to, c.workspace], write: was.write, before, prefer: c.prefer, add: c.workspace }, ctx);
   };
   handlers.chatOutsideRefs = (_inner, call) => {
     const c = call as Of<"chatOutsideRefs">;

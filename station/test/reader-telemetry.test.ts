@@ -8,13 +8,7 @@ import { LogExport, record } from "../src/ops/log-export.ts";
 import { type Line, hearLines } from "../src/ops/log.ts";
 import { type ProcessInfo, isBackgroundWrapperExecFailure, isBackgroundWrapperStderrLine } from "../src/platform/index.ts";
 import { ArchiveMarkBuilder } from "../src/read/archive-mark-builder.ts";
-import {
-  type LiveProgram,
-  MbProcess,
-  MbReader,
-  resetReaderSelectionStateForTest,
-  setMbReaderBinaryOverrideForTest,
-} from "../src/read/mb-reader.ts";
+import { type LiveProgram, MbProcess, MbReader, resetReaderSelectionStateForTest } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import {
   DEFAULT_MAX_SAMPLES,
@@ -24,12 +18,7 @@ import {
   readerTelemetry,
 } from "../src/read/reader-telemetry.ts";
 import { ProgramRunner } from "../src/replica/runner.ts";
-import {
-  measured,
-  triggerShadowDeadlineForTest,
-  waitForShadowDeadlineArmedForTest,
-  waitForShadowMeasures,
-} from "../src/sessions/footprint.ts";
+import { measured } from "../src/sessions/footprint.ts";
 import { MinuteReader } from "../src/usage/minute-reader.ts";
 
 const KiB = 1024;
@@ -54,7 +43,7 @@ function makeFakeExecutable(dir: string, filename: string, jsBody: string): stri
   return cmdPath;
 }
 
-test("classifyProgram classifies Unix/Windows paths, .exe, pion vs mb, and all modes", () => {
+test("classifyProgram takes every program for the Pion reader and its mode from Unix/Windows paths, .exe, and args", () => {
   assert.deepEqual(
     classifyProgram("/opt/stillfail/stillfail-pion", ["--builder", "replica-export", "--db", "/tmp/a.db"]),
     { engine: "pion", mode: "replica-export" },
@@ -68,24 +57,24 @@ test("classifyProgram classifies Unix/Windows paths, .exe, pion vs mb, and all m
     { engine: "pion", mode: "usage-counter" },
   );
   assert.deepEqual(
-    classifyProgram("/usr/local/bin/stillfail-reader", ["--serve", "--port", "0"]),
-    { engine: "mb", mode: "serve" },
+    classifyProgram("/usr/local/bin/stillfail-pion", ["--serve", "--port", "0"]),
+    { engine: "pion", mode: "serve" },
   );
   assert.deepEqual(
-    classifyProgram("C:\\stillfail\\stillfail-reader.EXE", ["--sessions", "1", "--data", "C:\\d"]),
-    { engine: "mb", mode: "sessions" },
+    classifyProgram("C:\\stillfail\\stillfail-pion.EXE", ["--sessions", "1", "--data", "C:\\d"]),
+    { engine: "pion", mode: "sessions" },
   );
   assert.deepEqual(
-    classifyProgram("/usr/local/bin/stillfail-reader", ["--builder", "footprint", "--sep", "/"]),
-    { engine: "mb", mode: "footprint" },
+    classifyProgram("/usr/local/bin/stillfail-pion", ["--builder", "footprint", "--sep", "/"]),
+    { engine: "pion", mode: "footprint" },
   );
   assert.deepEqual(
-    classifyProgram("/usr/local/bin/stillfail-reader", ["--builder"]),
-    { engine: "mb", mode: "other" },
+    classifyProgram("/usr/local/bin/stillfail-pion", ["--builder"]),
+    { engine: "pion", mode: "other" },
   );
   assert.deepEqual(
     classifyProgram("/bin/sleep", ["30"]),
-    { engine: "mb", mode: "other" },
+    { engine: "pion", mode: "other" },
   );
 });
 
@@ -100,10 +89,9 @@ test("ReaderTelemetry computes p50/p95/max/avg, bounds sample memory at 512, and
   t.recordReady("pion", "data", 120, 40, 80);
   t.recordReady("pion", "data", 200, 60, 140);
   t.recordSpawn("pion", "data");
-  t.recordFallback("search");
 
   const summaries = t.flushWindow(601_000);
-  assert.equal(summaries.length, 2);
+  assert.equal(summaries.length, 1);
 
   const dataSummary = summaries.find((s) => s.engine === "pion" && s.mode === "data")!;
   assert.ok(dataSummary);
@@ -123,12 +111,6 @@ test("ReaderTelemetry computes p50/p95/max/avg, bounds sample memory at 512, and
   assert.equal(dataSummary.engineRssKb, undefined);
   assert.equal(dataSummary.enginePeakRssKb, undefined);
 
-  const searchSummary = summaries.find((s) => s.engine === "pion" && s.mode === "search")!;
-  assert.ok(searchSummary);
-  assert.equal(searchSummary.fallbacks, 1);
-  assert.equal(searchSummary.p50Ms, undefined);
-  assert.equal(searchSummary.readyP50Ms, undefined);
-
   assert.deepEqual(t.flushWindow(1_201_000), []);
 });
 
@@ -138,40 +120,36 @@ test("programsByEngineMode attributes descendant trees without double counting, 
     { pid: 10, ppid: 1, pgid: 10, bytes: 12 * MiB, command: "stillfail-pion" },
     { pid: 11, ppid: 10, pgid: 10, bytes: 3 * MiB, command: "pion-helper" },
     { pid: 20, ppid: 1, pgid: 20, bytes: 8 * MiB, command: "stillfail-pion" },
-    { pid: 30, ppid: 1, pgid: 30, bytes: 45 * MiB, command: "stillfail-reader" },
-    { pid: 31, ppid: 30, pgid: 30, bytes: 5 * MiB, command: "mb-child" },
-    { pid: 32, ppid: 31, pgid: 30, bytes: 10 * MiB, command: "mb-grandchild" },
+    { pid: 30, ppid: 1, pgid: 30, bytes: 45 * MiB, command: "stillfail-pion" },
+    { pid: 31, ppid: 30, pgid: 30, bytes: 5 * MiB, command: "pion-child" },
+    { pid: 32, ppid: 31, pgid: 30, bytes: 10 * MiB, command: "pion-grandchild" },
     { pid: 99, ppid: 1, pgid: 99, bytes: 500 * MiB, command: "unrelated" },
   ];
   const live: LiveProgram[] = [
     { pid: 10, binary: "/bin/stillfail-pion", args: ["--data", "/d"], background: false, startedAt: 1 },
     { pid: 20, binary: "/bin/stillfail-pion", args: ["--builder", "memory"], background: false, startedAt: 2 },
-    { pid: 30, binary: "/bin/stillfail-reader", args: ["--data", "/d"], background: false, startedAt: 3 },
+    { pid: 30, binary: "/bin/stillfail-pion", args: ["--builder", "packed"], background: false, startedAt: 3 },
     // Duplicate entry for pid 30 must not double-count RSS.
-    { pid: 30, binary: "/bin/stillfail-reader", args: ["--data", "/d"], background: false, startedAt: 3 },
+    { pid: 30, binary: "/bin/stillfail-pion", args: ["--builder", "packed"], background: false, startedAt: 3 },
   ];
 
   const snap = programsByEngineMode(table, live);
   assert.equal(snap.totalBytes, (12 + 3 + 8 + 45 + 5 + 10) * MiB);
   assert.equal(snap.totalCount, 4);
-  assert.equal(snap.pionRssBytes, (12 + 3 + 8) * MiB);
-  assert.equal(snap.mbRssBytes, (45 + 5 + 10) * MiB);
-  assert.equal(snap.pionProcs, 2);
-  assert.equal(snap.mbProcs, 2);
+  assert.equal(snap.pionRssBytes, (12 + 3 + 8 + 45 + 5 + 10) * MiB);
+  assert.equal(snap.pionProcs, 4);
 
   const pionData = snap.byEngineMode.find((e) => e.engine === "pion" && e.mode === "data");
   const pionMem = snap.byEngineMode.find((e) => e.engine === "pion" && e.mode === "memory");
-  const mbData = snap.byEngineMode.find((e) => e.engine === "mb" && e.mode === "data");
+  const pionPacked = snap.byEngineMode.find((e) => e.engine === "pion" && e.mode === "packed");
   assert.deepEqual(pionData, { engine: "pion", mode: "data", liveCount: 1, rssBytes: 15 * MiB });
   assert.deepEqual(pionMem, { engine: "pion", mode: "memory", liveCount: 1, rssBytes: 8 * MiB });
-  assert.deepEqual(mbData, { engine: "mb", mode: "data", liveCount: 2, rssBytes: 60 * MiB });
+  assert.deepEqual(pionPacked, { engine: "pion", mode: "packed", liveCount: 2, rssBytes: 60 * MiB });
 
   // table === null preserves liveCount > 0 and omits RSS keys (never emits stringValue: "null" in OTLP).
   const nullSnap = programsByEngineMode(null, live);
   assert.equal(nullSnap.pionRssBytes, null);
-  assert.equal(nullSnap.mbRssBytes, null);
-  assert.equal(nullSnap.pionProcs, 2);
-  assert.equal(nullSnap.mbProcs, 2);
+  assert.equal(nullSnap.pionProcs, 4);
   assert.equal(nullSnap.byEngineMode[0]!.rssBytes, null);
 
   const nullTel = new ReaderTelemetry({ nowMs: 1_000 });
@@ -237,7 +215,6 @@ test("arbitrary filename STILLFAIL_PION_READER is classified as pion on MbProces
         [liveEntry],
       );
       assert.equal(breakdown.pionProcs, 1);
-      assert.equal(breakdown.mbProcs, 0);
       assert.equal(breakdown.pionRssBytes, 15 * MiB);
       assert.equal(breakdown.byEngineMode[0]!.engine, "pion");
     } finally {
@@ -256,7 +233,7 @@ test("MbProcess lifecycle records spawns, stderrLines, STDIN_MOST stall without 
   readerTelemetry.resetForTest(1_000);
   const stderrLogs: Line[] = [];
   hearLines((l) => {
-    if (l.at === "readers" && l.message === "a MoonBit reader said") stderrLogs.push(l);
+    if (l.at === "readers" && l.message === "a reader program said") stderrLogs.push(l);
   });
 
   try {
@@ -296,12 +273,8 @@ test("MbProcess lifecycle records spawns, stderrLines, STDIN_MOST stall without 
     p4.postLine("x".repeat(256 * KiB));
     await stallExited;
 
-    // 5. ENOENT missing executable: must NOT record spawn, fallback, or unexpectedExit.
-    const p5 = new MbProcess(
-      "/nonexistent/stillfail-missing-binary-xyz",
-      ["--builder", "telemetry-enoent"],
-      { fallbackMode: "telemetry-enoent" },
-    );
+    // 5. ENOENT missing executable: must NOT record spawn or unexpectedExit.
+    const p5 = new MbProcess("/nonexistent/stillfail-missing-binary-xyz", ["--builder", "telemetry-enoent"]);
     await new Promise<void>((resolve) => {
       let errors = 0;
       p5.once("error", () => { errors++; });
@@ -311,7 +284,7 @@ test("MbProcess lifecycle records spawns, stderrLines, STDIN_MOST stall without 
     const flushed = readerTelemetry.flushWindow(11_000);
 
     const term = flushed.find((s) => s.mode === "telemetry-term")!;
-    assert.equal(term.engine, "mb");
+    assert.equal(term.engine, "pion");
     assert.equal(term.spawns, 1);
     assert.equal(term.unexpectedExits, 0);
 
@@ -332,29 +305,28 @@ test("MbProcess lifecycle records spawns, stderrLines, STDIN_MOST stall without 
     assert.equal(
       flushed.find((s) => s.mode === "telemetry-enoent"),
       undefined,
-      "ENOENT failed spawn must not emit spawns, fallbacks, or unexpectedExits",
+      "ENOENT failed spawn must not emit spawns or unexpectedExits",
     );
 
     const crashLogs = stderrLogs.filter((l) => l.fields.mode === "telemetry-crash");
     assert.equal(crashLogs.length, 2);
-    assert.equal(crashLogs[0]!.fields.engine, "mb");
+    assert.equal(crashLogs[0]!.fields.engine, "pion");
   } finally {
     hearLines(null);
     readerTelemetry.resetForTest();
   }
 });
 
-test("ReaderPool counts fallback once across multiple pumps, ignores abort/close in errors, and tolerates malformed ready:null", async () => {
+test("ReaderPool records its spawns and reads, ignores abort/close in errors, and tolerates malformed ready:null", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pool-telemetry-"));
   const prevPion = process.env.STILLFAIL_PION_READER;
-  const prevData = process.env.STILLFAIL_READER_DATA;
   readerTelemetry.resetForTest(1_000);
   resetReaderSelectionStateForTest();
 
   let onHangSignal: (() => void) | null = null;
   const nextHangSignal = () => new Promise<void>((resolve) => { onHangSignal = resolve; });
   hearLines((l) => {
-    if (l.at === "readers" && l.message === "a MoonBit reader said" && l.fields.line === "HANG_RECEIVED") {
+    if (l.at === "readers" && l.message === "a reader program said" && l.fields.line === "HANG_RECEIVED") {
       const wake = onHangSignal;
       onHangSignal = null;
       wake?.();
@@ -362,11 +334,11 @@ test("ReaderPool counts fallback once across multiple pumps, ignores abort/close
   });
 
   try {
-    // Event-driven fake MB reader: emits malformed `{"ready":null}`, replies to normal reads,
+    // Event-driven fake reader: emits malformed `{"ready":null}`, replies to normal reads,
     // and signals stderr `HANG_RECEIVED` when holding a hang read (zero setTimeout sleeps).
-    const fakeMb = makeFakeExecutable(
+    const fakeReader = makeFakeExecutable(
       dir,
-      "stillfail-reader",
+      "stillfail-pion",
       `import { createInterface } from "node:readline";
 process.stdout.write(JSON.stringify({ ready: null }) + "\\n");
 createInterface({ input: process.stdin }).on("line", (line) => {
@@ -378,13 +350,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   process.stdout.write(JSON.stringify({ id: msg.id, text: JSON.stringify({ ok: msg.op }) }) + "\\n");
 });`,
     );
-    process.env.STILLFAIL_PION_READER = join(dir, "does-not-exist-pion");
-    process.env.STILLFAIL_READER_DATA = "pion";
-    setMbReaderBinaryOverrideForTest(() => fakeMb);
+    process.env.STILLFAIL_PION_READER = fakeReader;
 
     const pool = new Readers(dir, 1);
     try {
-      // Multiple reads pump the same single fallback-spawned worker -> fallbacks stays 1.
+      // Multiple reads pump the same single spawned worker.
       assert.equal(await pool.read("thread", {}, "en"), JSON.stringify({ ok: "thread" }));
       assert.equal(await pool.read("chats", {}, "en"), JSON.stringify({ ok: "chats" }));
       assert.equal(await pool.read("summary", {}, "en"), JSON.stringify({ ok: "summary" }));
@@ -409,46 +379,38 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
     const flushed = readerTelemetry.flushWindow(61_000);
     const pionData = flushed.find((s) => s.engine === "pion" && s.mode === "data");
-    const mbData = flushed.find((s) => s.engine === "mb" && s.mode === "data");
-    assert.ok(pionData, "fallback counter recorded under pion/data");
-    assert.ok(mbData, "actual MB worker traffic recorded under mb/data");
-    assert.equal(pionData.fallbacks, 2);
-    assert.equal(mbData.spawns, 2);
-    assert.equal(mbData.ops, 3);
-    assert.equal(mbData.errors, 0, "aborted and closed reads must not pollute errors");
-    assert.ok(mbData.readyCount >= 1, "malformed ready:null handled without throwing");
-    assert.equal(mbData.loadedP50Ms, undefined);
-    assert.equal(mbData.openedP50Ms, undefined);
+    assert.ok(pionData, "worker traffic recorded under pion/data");
+    assert.equal(pionData.spawns, 2);
+    assert.equal(pionData.ops, 3);
+    assert.equal(pionData.errors, 0, "aborted and closed reads must not pollute errors");
+    assert.ok(pionData.readyCount >= 1, "malformed ready:null handled without throwing");
+    assert.equal(pionData.loadedP50Ms, undefined);
+    assert.equal(pionData.openedP50Ms, undefined);
   } finally {
     hearLines(null);
     if (prevPion === undefined) delete process.env.STILLFAIL_PION_READER;
     else process.env.STILLFAIL_PION_READER = prevPion;
-    if (prevData === undefined) delete process.env.STILLFAIL_READER_DATA;
-    else process.env.STILLFAIL_READER_DATA = prevData;
     resetReaderSelectionStateForTest();
     readerTelemetry.resetForTest();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("non-pool builder (ArchiveMarkBuilder) records fallback once on real MB spawn", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "archive-mark-fallback-"));
+test("non-pool builder (ArchiveMarkBuilder) records its spawn and op under pion/archive-marks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "archive-mark-telemetry-"));
   const prevPion = process.env.STILLFAIL_PION_READER;
-  const prevMode = process.env.STILLFAIL_READER_ARCHIVE_MARKS;
   readerTelemetry.resetForTest(1_000);
   resetReaderSelectionStateForTest();
   try {
-    const fakeMb = makeFakeExecutable(
+    const fakeReader = makeFakeExecutable(
       dir,
-      "stillfail-reader",
+      "stillfail-pion",
       `import { createInterface } from "node:readline";
 createInterface({ input: process.stdin }).on("line", () => {
   process.stdout.write(JSON.stringify({ done: true }) + "\\n");
 });`,
     );
-    setMbReaderBinaryOverrideForTest(() => fakeMb);
-    process.env.STILLFAIL_PION_READER = join(dir, "missing-pion");
-    process.env.STILLFAIL_READER_ARCHIVE_MARKS = "pion";
+    process.env.STILLFAIL_PION_READER = fakeReader;
 
     const builder = new ArchiveMarkBuilder(join(dir, "stillfail.db"));
     try {
@@ -458,73 +420,14 @@ createInterface({ input: process.stdin }).on("line", () => {
     }
 
     const flushed = readerTelemetry.flushWindow(61_000);
-    const pionFallback = flushed.find((s) => s.engine === "pion" && s.mode === "archive-marks");
-    const mbWork = flushed.find((s) => s.engine === "mb" && s.mode === "archive-marks");
-    assert.ok(pionFallback);
-    assert.ok(mbWork);
-    assert.equal(pionFallback.fallbacks, 1);
-    assert.equal(mbWork.spawns, 1);
-    assert.equal(mbWork.ops, 1);
-    assert.equal(mbWork.errors, 0);
+    const work = flushed.find((s) => s.engine === "pion" && s.mode === "archive-marks");
+    assert.ok(work);
+    assert.equal(work.spawns, 1);
+    assert.equal(work.ops, 1);
+    assert.equal(work.errors, 0);
   } finally {
     if (prevPion === undefined) delete process.env.STILLFAIL_PION_READER;
     else process.env.STILLFAIL_PION_READER = prevPion;
-    if (prevMode === undefined) delete process.env.STILLFAIL_READER_ARCHIVE_MARKS;
-    else process.env.STILLFAIL_READER_ARCHIVE_MARKS = prevMode;
-    resetReaderSelectionStateForTest();
-    readerTelemetry.resetForTest();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("footprint shadow internal deadline timeout records ops=1, errors=1 once without polling or sleep", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "footprint-shadow-tel-"));
-  const prevPion = process.env.STILLFAIL_PION_READER;
-  const prevFoot = process.env.STILLFAIL_READER_FOOTPRINT;
-  readerTelemetry.resetForTest(1_000);
-  resetReaderSelectionStateForTest();
-
-  try {
-    const fakeMb = makeFakeExecutable(
-      dir,
-      "stillfail-reader",
-      `import { createInterface } from "node:readline";
-createInterface({ input: process.stdin }).once("line", () => {
-  process.stdout.write(JSON.stringify({ size: 123, complete: true }) + "\\n");
-  process.exit(0);
-});`,
-    );
-    const hangingPion = makeFakeExecutable(
-      dir,
-      "custom-shadow-pion",
-      "process.stdin.resume(); setInterval(() => {}, 1000);",
-    );
-    setMbReaderBinaryOverrideForTest(() => fakeMb);
-    process.env.STILLFAIL_PION_READER = hangingPion;
-    process.env.STILLFAIL_READER_FOOTPRINT = "shadow";
-
-    const deadlineArmed = waitForShadowDeadlineArmedForTest();
-    const bytes = await measured(dir, undefined, { maxDurationMs: 60_000 });
-    assert.equal(bytes, 123);
-
-    await deadlineArmed;
-    assert.equal(triggerShadowDeadlineForTest(), true);
-    await waitForShadowMeasures();
-
-    const flushed = readerTelemetry.flushWindow(61_000);
-    const mbFoot = flushed.find((s) => s.engine === "mb" && s.mode === "footprint")!;
-    const pionFoot = flushed.find((s) => s.engine === "pion" && s.mode === "footprint")!;
-    assert.ok(mbFoot);
-    assert.ok(pionFoot);
-    assert.equal(mbFoot.ops, 1);
-    assert.equal(mbFoot.errors, 0);
-    assert.equal(pionFoot.ops, 1);
-    assert.equal(pionFoot.errors, 1);
-  } finally {
-    if (prevPion === undefined) delete process.env.STILLFAIL_PION_READER;
-    else process.env.STILLFAIL_PION_READER = prevPion;
-    if (prevFoot === undefined) delete process.env.STILLFAIL_READER_FOOTPRINT;
-    else process.env.STILLFAIL_READER_FOOTPRINT = prevFoot;
     resetReaderSelectionStateForTest();
     readerTelemetry.resetForTest();
     rmSync(dir, { recursive: true, force: true });
@@ -612,22 +515,21 @@ test("OTel log-export preserves all updated telemetry fields without scrubbing a
   t.recordUnexpectedExit("pion", "replica-export");
   t.recordStall("pion", "replica-export");
   t.recordStderr("pion", "replica-export");
-  t.recordFallback("replica-export");
   t.recordReady("pion", "replica-export", 85, 25, 60);
   t.recordCall("pion", "replica-export", 12, true);
   t.recordCall("pion", "replica-export", 48, false);
   const rss = t.recordRssSnapshot(
     [
       { pid: 100, ppid: 1, pgid: 100, bytes: 18 * MiB + 512 * KiB, command: "stillfail-pion" },
-      { pid: 200, ppid: 1, pgid: 200, bytes: 64 * MiB, command: "stillfail-reader" },
+      { pid: 200, ppid: 1, pgid: 200, bytes: 64 * MiB, command: "stillfail-pion" },
     ],
     [
       { pid: 100, binary: "/opt/stillfail-pion", args: ["--builder", "replica-export"], background: true, startedAt: 1, engine: "pion", mode: "replica-export" },
-      { pid: 200, binary: "/opt/stillfail-reader", args: ["--data", "/d"], background: false, startedAt: 1, engine: "mb", mode: "data" },
+      { pid: 200, binary: "/opt/stillfail-pion", args: ["--data", "/d"], background: false, startedAt: 1, engine: "pion", mode: "data" },
     ],
     10_000,
   );
-  const [summary] = t.flushWindow(601_000).filter((s) => s.engine === "pion");
+  const [summary] = t.flushWindow(601_000).filter((s) => s.mode === "replica-export");
   assert.ok(summary);
 
   const summaryRecord = record(
@@ -644,7 +546,7 @@ test("OTel log-export preserves all updated telemetry fields without scrubbing a
 
   const intKeys = [
     "log.windowSec", "log.spawns", "log.unexpectedExits", "log.stalls", "log.stderrLines",
-    "log.fallbacks", "log.ops", "log.errors", "log.p50Ms", "log.p95Ms", "log.maxMs", "log.avgMs",
+    "log.ops", "log.errors", "log.p50Ms", "log.p95Ms", "log.maxMs", "log.avgMs",
     "log.readyCount", "log.readyP50Ms", "log.readyMaxMs", "log.loadedP50Ms", "log.openedP50Ms",
     "log.liveCount", "log.engineRssKb", "log.enginePeakRssKb",
   ];
@@ -664,9 +566,7 @@ test("OTel log-export preserves all updated telemetry fields without scrubbing a
       fields: {
         rssMb: 210,
         pionRssMb: Math.round(rss.pionRssBytes! / MiB),
-        mbRssMb: Math.round(rss.mbRssBytes! / MiB),
         pionProcs: rss.pionProcs,
-        mbProcs: rss.mbProcs,
       },
     },
     "/Users/alice",
@@ -674,11 +574,9 @@ test("OTel log-export preserves all updated telemetry fields without scrubbing a
   const mAttrs = attrsOf(memRecord);
   const mRaw = rawAttrsOf(memRecord);
   assert.equal(mAttrs["log.target"], "memory");
-  assert.equal(mAttrs["log.pionRssMb"], "19");
-  assert.equal(mAttrs["log.mbRssMb"], "64");
-  assert.equal(mAttrs["log.pionProcs"], "1");
-  assert.equal(mAttrs["log.mbProcs"], "1");
-  for (const key of ["log.pionRssMb", "log.mbRssMb", "log.pionProcs", "log.mbProcs"]) {
+  assert.equal(mAttrs["log.pionRssMb"], "83");
+  assert.equal(mAttrs["log.pionProcs"], "2");
+  for (const key of ["log.pionRssMb", "log.pionProcs"]) {
     assert.ok("intValue" in mRaw[key]!, `${key} must be OTLP intValue`);
   }
 });
@@ -737,26 +635,23 @@ test("isBackgroundWrapperExecFailure distinguishes taskpolicy/nice/ionice exec f
 test("background wrapper exec failure (bad shebang) stays uncredited even across a mid-flight flushWindow(), while real exit 66/127 still counts", { skip: unix ? false : "Unix background wrappers only" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "bg-wrapper-exec-fail-"));
   const prevPion = process.env.STILLFAIL_PION_READER;
-  const prevFoot = process.env.STILLFAIL_READER_FOOTPRINT;
   readerTelemetry.resetForTest(1_000);
   resetReaderSelectionStateForTest();
 
   try {
-    // 1. Executable with non-existent shebang interpreter via measured() (background: true) + missing Pion fallback.
+    // 1. Executable with non-existent shebang interpreter via measured() (background: true).
     // Flush once mid-flight right after the wrapper diagnostic stderr line arrives (before `close` settles),
-    // and again after `measured()` rejects: across both windows combined, spawns/fallbacks/stderrLines/unexpectedExits
-    // must all remain 0 and no `pion/footprint` bucket may be emitted.
-    const badShebang = join(dir, "stillfail-reader");
+    // and again after `measured()` rejects: across both windows combined, spawns/stderrLines/unexpectedExits
+    // must all remain 0.
+    const badShebang = join(dir, "stillfail-pion");
     writeFileSync(badShebang, "#!/nonexistent/interp\n");
     chmodSync(badShebang, 0o755);
-    setMbReaderBinaryOverrideForTest(() => badShebang);
-    process.env.STILLFAIL_PION_READER = join(dir, "missing-pion");
-    process.env.STILLFAIL_READER_FOOTPRINT = "pion";
+    process.env.STILLFAIL_PION_READER = badShebang;
 
     let midFlightFlushed = false;
     let window1: ReturnType<typeof readerTelemetry.flushWindow> = [];
     hearLines((entry) => {
-      if (!midFlightFlushed && entry.at === "readers" && entry.message === "a MoonBit reader said") {
+      if (!midFlightFlushed && entry.at === "readers" && entry.message === "a reader program said") {
         midFlightFlushed = true;
         window1 = readerTelemetry.flushWindow(31_000);
       }
@@ -768,20 +663,14 @@ test("background wrapper exec failure (bad shebang) stays uncredited even across
 
     const window2 = readerTelemetry.flushWindow(61_000);
     const combined = [...window1, ...window2];
-    const mbFoot = combined.filter((s) => s.engine === "mb" && s.mode === "footprint");
-    const sum = (items: typeof mbFoot, key: "ops" | "errors" | "spawns" | "unexpectedExits" | "stderrLines" | "fallbacks") =>
+    const foot = combined.filter((s) => s.engine === "pion" && s.mode === "footprint");
+    const sum = (items: typeof foot, key: "ops" | "errors" | "spawns" | "unexpectedExits" | "stderrLines") =>
       items.reduce((acc, item) => acc + item[key], 0);
-    assert.equal(sum(mbFoot, "ops"), 1);
-    assert.equal(sum(mbFoot, "errors"), 1);
-    assert.equal(sum(mbFoot, "spawns"), 0);
-    assert.equal(sum(mbFoot, "unexpectedExits"), 0);
-    assert.equal(sum(mbFoot, "stderrLines"), 0);
-    assert.equal(sum(mbFoot, "fallbacks"), 0);
-    assert.deepEqual(
-      combined.filter((s) => s.engine === "pion" && s.mode === "footprint"),
-      [],
-      "no pion/footprint fallback bucket emitted in either window",
-    );
+    assert.equal(sum(foot, "ops"), 1);
+    assert.equal(sum(foot, "errors"), 1);
+    assert.equal(sum(foot, "spawns"), 0);
+    assert.equal(sum(foot, "unexpectedExits"), 0);
+    assert.equal(sum(foot, "stderrLines"), 0);
 
     // 2. Contrast control: real runnable script under background: true exiting with 66 and 127 MUST still count.
     for (const exitCode of [66, 127] as const) {
@@ -790,7 +679,7 @@ test("background wrapper exec failure (bad shebang) stays uncredited even across
       const p = new MbProcess(realScript, ["--builder", mode], { background: true });
       await new Promise<void>((resolve) => p.once("exit", () => resolve()));
       const flushed = readerTelemetry.flushWindow(121_000 + exitCode);
-      const bucket = flushed.find((s) => s.engine === "mb" && s.mode === mode);
+      const bucket = flushed.find((s) => s.engine === "pion" && s.mode === mode);
       assert.ok(bucket, `bucket for exit ${exitCode} present`);
       assert.equal(bucket.spawns, 1, `real exit ${exitCode} keeps spawns=1`);
       assert.equal(bucket.unexpectedExits, 1, `real exit ${exitCode} keeps unexpectedExits=1`);
@@ -811,7 +700,7 @@ process.exit(${wrapperExitCode});`,
     const mixed = new MbProcess(mixedStderrScript, ["--builder", "bg-mixed-stderr"], { background: true });
     await new Promise<void>((resolve) => mixed.once("exit", () => resolve()));
     const flushedMixed = readerTelemetry.flushWindow(181_000);
-    const mixedBucket = flushedMixed.find((s) => s.engine === "mb" && s.mode === "bg-mixed-stderr");
+    const mixedBucket = flushedMixed.find((s) => s.engine === "pion" && s.mode === "bg-mixed-stderr");
     assert.ok(mixedBucket, "bg-mixed-stderr bucket present");
     assert.equal(mixedBucket.spawns, 1);
     assert.equal(mixedBucket.stderrLines, 2);
@@ -820,8 +709,6 @@ process.exit(${wrapperExitCode});`,
     hearLines(null);
     if (prevPion === undefined) delete process.env.STILLFAIL_PION_READER;
     else process.env.STILLFAIL_PION_READER = prevPion;
-    if (prevFoot === undefined) delete process.env.STILLFAIL_READER_FOOTPRINT;
-    else process.env.STILLFAIL_READER_FOOTPRINT = prevFoot;
     resetReaderSelectionStateForTest();
     readerTelemetry.resetForTest();
     rmSync(dir, { recursive: true, force: true });

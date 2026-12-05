@@ -22,8 +22,11 @@ export class DirectoryWorkspaces {
    * A workspace changed: its members (and `also`) are told, with `workspaces`
    * too when what their lists show changed (a name, a role, a count).
    */
-  changed(workspace: string, list: boolean, also: Iterable<string> = [], only: "lock" | "requests" | null = null): ChangedView | null {
-    for (const station of this.#db.stationsIn(workspace)) this.#host.sendState(station);
+  changed(workspace: string, list: boolean, also: Iterable<string> = [], only: "lock" | "requests" | null = null, stations: "all" | "full" | "none" = "all", membershipsChanged = false): ChangedView | null {
+    if (stations !== "none") {
+      const targets = stations === "full" ? this.#db.fullStationsIn(workspace) : this.#db.stationsIn(workspace);
+      for (const station of targets) this.#host.sendState(station);
+    }
     // (its lock moving on, or its requests to be let in, are nothing the console lists)
     if (only === null) this.#host.adminChanged("workspaces");
     if (only !== null) {
@@ -36,13 +39,15 @@ export class DirectoryWorkspaces {
     // of an account's 187 requests in a minute, 49 `/v1/me` and 61 the view). Those whose role changed, or who were not
     // members before, get the view whole as before (what they see of it changed beyond what the others are told), and
     // whoever else is told (`also`: taken out, or invited) the list read again.
+    // When `membershipsChanged` is set, managers receive a plain `{ type: "workspace", id }` refresh hint so they read
+    // live `station_memberships` with a fresh GET rather than ever pushing peer owners over WebSocket frames.
     // (who is told never hangs on what is told: the members as the Directory has them, whatever `#told` comes to)
     const subs = this.#db.members(workspace);
     const plain: AccountEvent = { type: "workspace", id: workspace };
     const groups = new Map<string, { subs: string[]; events: AccountEvent[] }>();
     let kept: ChangedView | null = null;
     try {
-      const told = this.#told(workspace);
+      const told = this.#told(workspace, membershipsChanged);
       kept = told ? { now: told.now, rev: told.rev[1] } : null;
       const roles = new Map((told?.now.members ?? []).map((m) => [m.sub, m.role]));
       const before = new Map((told?.before?.members ?? []).map((m) => [m.sub, m.role]));
@@ -59,7 +64,8 @@ export class DirectoryWorkspaces {
         }
         const same = told.before !== null && before.get(sub) === role;
         const manager = MANAGERS.includes(role);
-        into(`${role} ${same}`, sub, () => [...(list ? [{ type: "workspaces", entry: told.entry(role) } as AccountEvent] : []), same ? { type: "workspace", id: workspace, rev: told.rev, ...told.change(manager) } : plain]);
+        const patch = same && !(membershipsChanged && manager);
+        into(`${role} ${patch}`, sub, () => [...(list ? [{ type: "workspaces", entry: told.entry(role) } as AccountEvent] : []), patch ? { type: "workspace", id: workspace, rev: told.rev, ...told.change(manager) } : plain]);
       }
     } catch (error) {
       // What tells a change never fails the request it follows (2026-11-15: a first version answered 500 to an
@@ -93,17 +99,26 @@ export class DirectoryWorkspaces {
     }
   }
 
-  /** What a workspace's view says alike to every member: `#view` but the viewer's role and lock requests, the managers'
-   * parts (invitations, added) of it, `rigs` with none too. */
-  #alike(id: string): AlikeView | null {
+  /** Tells managers of other workspaces sharing any station with `workspace` to refresh their `station_memberships` via a fresh GET. */
+  notifyStationPeers(workspace: string, skip: Iterable<string> = []): void {
+    const skipped = new Set(skip);
+    for (const other of this.#db.peerWorkspaces(workspace)) {
+      if (!skipped.has(other)) this.changed(other, false, [], null, "none", true);
+    }
+  }
+
+  /** What a workspace's view says alike to every member: `#view` but the viewer's role, lock requests, and
+   * `station_memberships` (which is computed live on GET alone), the managers' parts (invitations, added) of it,
+   * `rigs` with none too. */
+  #alike(id: string, includeManager = true): AlikeView | null {
     const w = this.#db.one("SELECT id, name, created_at, relays, ways_off, emoji, icon FROM workspaces WHERE id = ?", id);
     if (!w) return null;
     const members = this.#db.rows(`
       SELECT m.sub, COALESCE(u.email, '') AS email, COALESCE(u.name, '') AS name, COALESCE(${SHOWN_PICTURE}, '') AS picture, m.role, m.added_at
       FROM members m LEFT JOIN users u ON u.sub = m.sub WHERE m.workspace = ? ORDER BY m.added_at`, id) as unknown as MemberView[];
     const stations = this.#db.stationViews(id).map(({ workspace: _, ...station }) => station);
-    const invitations = this.#db.rows("SELECT id, role, email, created_by, expires_at FROM invitations WHERE workspace = ? AND expires_at > ? ORDER BY expires_at", id, nowSeconds()) as unknown as InvitationView[];
-    const added = this.#db.rows("SELECT email, role, added_by, added_at FROM added WHERE workspace = ? ORDER BY added_at", id) as unknown as AddedView[];
+    const invitations = includeManager ? (this.#db.rows("SELECT id, role, email, created_by, expires_at FROM invitations WHERE workspace = ? AND expires_at > ? ORDER BY expires_at", id, nowSeconds()) as unknown as InvitationView[]) : [];
+    const added = includeManager ? (this.#db.rows("SELECT email, role, added_by, added_at FROM added WHERE workspace = ? ORDER BY added_at", id) as unknown as AddedView[]) : [];
     const ownRelays = parseRelays(w.relays);
     const waysOff = parseRelays(w.ways_off);
     return { id, name: w.name as string, ...marks(w.emoji, w.icon), created_at: w.created_at as number, members, stations, rigs: this.#db.rigViews(id), invitations, added, relays: ownRelays, ...(waysOff.length > 0 ? { ways_off: waysOff } : {}), ways: waysOf(this.#db.relays(this.#host.meshRelays()), ownRelays, waysOff), lock: this.#host.lockHead(id), ...(this.#host.locked(id) ? { locked: true } : {}) };
@@ -111,26 +126,30 @@ export class DirectoryWorkspaces {
 
   /**
    * A workspace's view as it is now against the one last told (kept in `told`, with its version): the versions before
-   * and after (one more where anything changed), what changed for a manager and for anyone else, and a member's entry
-   * of their list by their role. Nothing kept yet (a workspace not changed since, or moved in): what is now is kept,
-   * at a version above any before (this second's thousandths), and `before` is null.
+   * and after (one more where anything changed or `bump` marks a `station_memberships` change), what changed for a
+   * manager and for anyone else, and a member's entry of their list by their role. Nothing kept yet (a workspace not
+   * changed since, or moved in): what is now is kept, at a version above any before (this second's thousandths), and
+   * `before` is null.
    */
-  #told(workspace: string): { before: AlikeView | null; now: AlikeView; rev: [number, number]; change: (manager: boolean) => ViewTold; entry: (role: Role) => WorkspaceSummary } | null {
+  #told(workspace: string, bump = false): { before: AlikeView | null; now: AlikeView; rev: [number, number]; change: (manager: boolean) => ViewTold; entry: (role: Role) => WorkspaceSummary } | null {
     const now = this.#alike(workspace);
     if (!now) return null;
     const kept = this.#db.one("SELECT rev, view FROM told WHERE workspace = ?", workspace);
     const before = kept ? (JSON.parse(kept.view as string) as AlikeView) : null;
     const text = JSON.stringify(now);
     const was = kept ? (kept.rev as number) : nowSeconds() * 1000;
-    const rev: [number, number] = [was, !kept || kept.view === text ? was : was + 1];
-    if (kept?.view !== text) this.#db.run("INSERT INTO told (workspace, rev, view) VALUES (?, ?, ?) ON CONFLICT (workspace) DO UPDATE SET rev = excluded.rev, view = excluded.view", workspace, rev[1], text);
+    const moved = !kept || kept.view !== text || bump;
+    const rev: [number, number] = [was, kept && moved ? was + 1 : was];
+    if (moved) this.#db.run("INSERT INTO told (workspace, rev, view) VALUES (?, ?, ?) ON CONFLICT (workspace) DO UPDATE SET rev = excluded.rev, view = excluded.view", workspace, rev[1], text);
     const { members, stations, ...rest } = now;
+    const hubRow = this.#db.one("SELECT hub_enabled FROM workspaces WHERE id = ?", workspace);
+    const hubUrl = this.#host.hubUrlFor(hubRow?.hub_enabled);
     return {
       before,
       now,
       rev,
       change: (manager) => (before === null ? {} : viewTold(before, now, manager)),
-      entry: (role) => ({ id: now.id, name: now.name, ...marks(rest.emoji, rest.icon), role, created_at: now.created_at, stations: stations.length, members: members.length, relays: now.relays, ...(now.ways_off ? { ways_off: now.ways_off } : {}) }) as WorkspaceSummary,
+      entry: (role) => ({ id: now.id, name: now.name, ...marks(rest.emoji, rest.icon), role, created_at: now.created_at, stations: stations.length, members: members.length, relays: now.relays, ...(now.ways_off ? { ways_off: now.ways_off } : {}), ...(hubUrl ? { hub_url: hubUrl } : {}) }) as WorkspaceSummary,
     };
   }
 
@@ -223,9 +242,12 @@ export class DirectoryWorkspaces {
     if (!old || old.email !== identity.email || old.name !== nextName || old.picture !== nextPicture) this.#host.adminChanged("users");
     if (!old || (old.email === identity.email && old.name === nextName && old.picture === nextPicture)) return;
     // Members lists show them; invitations they sent show their name; a new email has other invitations.
-    for (const row of this.#db.rows("SELECT workspace FROM members WHERE sub = ?", identity.sub)) {
-      if (old.email !== identity.email) this.#host.forgetMailRetry(row.workspace as string, old.email as string);
-      this.changed(row.workspace as string, false);
+    for (const row of this.#db.rows("SELECT workspace, role FROM members WHERE sub = ?", identity.sub)) {
+      const ws = row.workspace as string;
+      if (old.email !== identity.email) this.#host.forgetMailRetry(ws, old.email as string);
+      const ownerChanged = row.role === "owner" && (old.email !== identity.email || old.name !== nextName);
+      this.changed(ws, false, [], null, "all", ownerChanged && this.#db.peerWorkspaces(ws).length > 0);
+      if (ownerChanged) this.notifyStationPeers(ws);
     }
     const invited = this.#db.rows("SELECT i.email FROM invitations i WHERE i.created_by = ? AND i.expires_at > ?", identity.sub, nowSeconds()).flatMap((r) => this.#db.byEmail(r.email as string));
     this.#host.tell([...invited, ...(old.email === identity.email ? [] : [identity.sub])], LIST);
@@ -249,14 +271,23 @@ export class DirectoryWorkspaces {
   #joinAdded(sub: string, email: string): void {
     const rows = this.#db.rows("SELECT workspace, role FROM added WHERE email = ?", email.toLowerCase());
     if (rows.length === 0) return;
+    const newlyJoined: string[] = [];
     this.#db.ctx.storage.transactionSync(() => {
       for (const row of rows) {
-        this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (workspace, sub) DO NOTHING", row.workspace, sub, row.role, nowSeconds());
+        const ws = row.workspace as string;
+        if (!this.#db.one("SELECT 1 AS x FROM members WHERE workspace = ? AND sub = ?", ws, sub)) newlyJoined.push(ws);
+        this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (workspace, sub) DO NOTHING", ws, sub, row.role, nowSeconds());
       }
       this.#db.run("DELETE FROM added WHERE email = ?", email.toLowerCase());
       this.#db.run("UPDATE users SET admitted = 'invitation' WHERE sub = ? AND admitted IS NULL", sub);
     });
-    for (const row of rows) this.changed(row.workspace as string, true);
+    for (const row of rows) {
+      const ws = row.workspace as string;
+      const ownerJoined = row.role === "owner";
+      this.changed(ws, true, [], null, "all", ownerJoined && this.#db.peerWorkspaces(ws).length > 0);
+      if (ownerJoined) this.notifyStationPeers(ws);
+    }
+    for (const ws of newlyJoined) this.#host.wakePersonLocks(this.#db.stationsIn(ws), [sub]);
   }
 
   /**
@@ -312,7 +343,8 @@ export class DirectoryWorkspaces {
       }
     });
     for (const [workspace, also] of changed) {
-      this.changed(workspace, true, also);
+      this.changed(workspace, true, also, null, "all", this.#db.peerWorkspaces(workspace).length > 0);
+      this.notifyStationPeers(workspace);
       this.#host.tell(also, LIST);
     }
     if (changed.size > 0) this.#host.tell(this.#db.byEmail(address), LIST);
@@ -341,9 +373,12 @@ export class DirectoryWorkspaces {
     const workspaces = this.#db.rows(`
       SELECT w.id, w.name, m.role, w.created_at,
         (SELECT COUNT(*) FROM station_members s WHERE s.workspace = w.id AND s.rig IS NULL) AS stations,
-        (SELECT COUNT(*) FROM members x WHERE x.workspace = w.id) AS members, w.relays, w.ways_off, w.emoji, w.icon
+        (SELECT COUNT(*) FROM members x WHERE x.workspace = w.id) AS members, w.relays, w.ways_off, w.emoji, w.icon, w.hub_enabled
       FROM members m JOIN workspaces w ON w.id = m.workspace WHERE m.sub = ? ORDER BY w.created_at`, sub)
-      .map(({ relays: wsRelays, ways_off, emoji, icon, ...w }) => ({ ...w, relays: parseRelays(wsRelays), ...offOf(ways_off), ...marks(emoji, icon) })) as unknown as WorkspaceSummary[];
+      .map(({ relays: wsRelays, ways_off, emoji, icon, hub_enabled, ...w }) => {
+        const hubUrl = this.#host.hubUrlFor(hub_enabled);
+        return { ...w, relays: parseRelays(wsRelays), ...offOf(ways_off), ...marks(emoji, icon), ...(hubUrl ? { hub_url: hubUrl } : {}) };
+      }) as unknown as WorkspaceSummary[];
     return { user: user ?? null, workspaces, ...relays(this.#db.relays(this.#host.meshRelays()), true) };
   }
 
@@ -424,16 +459,27 @@ export class DirectoryWorkspaces {
   }
 
   workspace(sub: string, id: string): WorkspaceView {
-    return this.view(sub, id);
+    return this.view(sub, id, null, true);
   }
 
-  /** A workspace as the caller sees it (what its changes answer with: called within them, it is not counted again). */
-  view(sub: string, id: string, kept?: ChangedView | null): WorkspaceView {
+  /** A workspace as the caller sees it (what its changes answer with: called within them, it is not counted again).
+   * `station_memberships` is computed live from current role and memberships on GET (`includeMemberships = true`)
+   * alone and omitted from all mutation responses. */
+  view(sub: string, id: string, kept?: ChangedView | null, includeMemberships = false): WorkspaceView {
     const role = this.#db.role(sub, id);
-    const { rigs, invitations, added, ...alike } = kept?.now ?? this.#alike(id)!;
-    const rev = kept?.rev ?? (this.#db.one("SELECT rev FROM told WHERE workspace = ?", id)?.rev as number | undefined);
     const manager = MANAGERS.includes(role);
-    return { ...(rev !== undefined ? { rev } : {}), ...alike, role, ...(rigs.length ? { rigs } : {}), invitations: manager ? invitations : [], added: manager ? added : [], lock_requests: this.#host.lockRequestCount(id, sub, role) };
+    const { rigs, invitations, added, ...alike } = kept?.now ?? this.#alike(id, manager)!;
+    const rev = kept?.rev ?? (this.#db.one("SELECT rev FROM told WHERE workspace = ?", id)?.rev as number | undefined);
+    return {
+      ...(rev !== undefined ? { rev } : {}),
+      ...alike,
+      role,
+      ...(rigs.length ? { rigs } : {}),
+      ...(includeMemberships && manager ? { station_memberships: this.#db.stationMemberships(id) } : {}),
+      invitations: manager ? invitations : [],
+      added: manager ? added : [],
+      lock_requests: this.#host.lockRequestCount(id, sub, role),
+    };
   }
 
   /**
@@ -519,8 +565,10 @@ export class DirectoryWorkspaces {
     if (name !== undefined) this.#db.run("UPDATE workspaces SET name = ? WHERE id = ?", name, id);
     if (emoji !== undefined) this.#db.run("UPDATE workspaces SET emoji = ? WHERE id = ?", emoji, id);
     if (icon !== undefined) this.#db.run("UPDATE workspaces SET icon = ? WHERE id = ?", icon, id);
-    // Invitations show the name; the switchers, the mark.
-    return this.view(sub, id, this.changed(id, true, name !== undefined ? this.#db.invitees(id) : []));
+    // Invitations show the name; the switchers, the mark; other workspaces sharing a station show its name (not mark).
+    const kept = this.changed(id, true, name !== undefined ? this.#db.invitees(id) : [], null, "all", name !== undefined && this.#db.peerWorkspaces(id).length > 0);
+    if (name !== undefined) this.notifyStationPeers(id);
+    return this.view(sub, id, kept);
   }
 
   async deleteWorkspace(sub: string, id: string): Promise<void> {

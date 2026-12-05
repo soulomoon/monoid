@@ -1,12 +1,20 @@
-//! The DSCP every iroh packet of the station is marked with (`STILLFAIL_MESH_DSCP`, docs/station-lan-firewall.md), for
-//! a router that sends packets so marked their own way (a Monoid Machine's edge lets them past its proxy).
+//! The DSCP every iroh and Hub packet of the station is marked with (`STILLFAIL_MESH_DSCP`,
+//! docs/station-lan-firewall.md), for a router that sends packets so marked their own way (a Monoid Machine's edge lets
+//! them past its proxy).
 
-/// Marks every iroh socket of this process with `dscp` (`Options::dscp`) before an endpoint binds: its datagrams
-/// (noq-udp, vendor/README.md) and its relays' connections (iroh's `set_relay_dscp`), the main endpoint's and the
-/// keepers' (keep.rs) alike, as it is a property of the machine's network. None leaves them as they are. A value
-/// outside 1..=63, or one on a system where it cannot be set, fails the bind: never a station silently unmarked.
-pub(crate) fn apply(dscp: Option<u32>) -> Result<(), String> {
-    let Some(dscp) = dscp else { return Ok(()) };
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use std::time::Duration;
+
+use napi_derive::napi;
+
+/// Per-address connect timeout when DNS resolves to multiple addresses (aligned with `client/shell/src/net.rs` and
+/// `station/src/main.ts`), preventing a single blackholed IPv6 address from consuming the connection budget.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const TCP_MULTI_ADDR_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const DEFAULT_DIAL_TIMEOUT_MS: u32 = 15_000;
+
+fn validate(dscp: u32) -> Result<u8, String> {
     let dscp = u8::try_from(dscp)
         .ok()
         .filter(|d| (1..=63).contains(d))
@@ -14,9 +22,145 @@ pub(crate) fn apply(dscp: Option<u32>) -> Result<(), String> {
     if !cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
         return Err(format!("the mesh's packets cannot be marked with a DSCP ({dscp}) on this system"));
     }
+    Ok(dscp)
+}
+
+/// Marks every iroh socket of this process with `dscp` (`Options::dscp`) before an endpoint binds: its datagrams
+/// (noq-udp, vendor/README.md) and its relays' connections (iroh's `set_relay_dscp`), the main endpoint's and the
+/// keepers' (keep.rs) alike, as it is a property of the machine's network. None leaves them as they are. A value
+/// outside 1..=63, or one on a system where it cannot be set, fails the bind: never a station silently unmarked.
+pub(crate) fn apply(dscp: Option<u32>) -> Result<(), String> {
+    let Some(dscp) = dscp else { return Ok(()) };
+    let dscp = validate(dscp)?;
     noq_udp::set_dscp(dscp);
     iroh::set_relay_dscp(dscp);
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn set_tcp_dscp(socket: &tokio::net::TcpSocket, dscp: u8, ipv4: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let value: libc::c_int = libc::c_int::from(dscp) << 2;
+    let (level, option) = if ipv4 {
+        (libc::IPPROTO_IP, libc::IP_TOS)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+    };
+    // SAFETY: setsockopt on a live socket fd owned by `socket`, with one initialized `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn keep_idle(socket: &tokio::net::TcpSocket) {
+    use std::os::fd::AsRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let option = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    let option = libc::TCP_KEEPALIVE;
+    let idle: libc::c_int = 30;
+    // SAFETY: setsockopt on a live socket fd owned by `socket`, with one initialized `c_int`.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            option,
+            (&idle as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Dials a TCP connection to `(host, port)` with `dscp` applied to the socket before `connect(2)` so the initial SYN
+/// and every subsequent packet carry the mark.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(crate) async fn dial_tcp_dscp_stream(
+    host: &str,
+    port: u16,
+    dscp: u32,
+    timeout_ms: Option<u32>,
+) -> Result<tokio::net::TcpStream, String> {
+    let dscp = validate(dscp)?;
+    if port == 0 {
+        return Err("port must be 1 to 65535".into());
+    }
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let within = Duration::from_millis(u64::from(timeout_ms.unwrap_or(DEFAULT_DIAL_TIMEOUT_MS).max(1)));
+    let dial = async {
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| e.to_string())?
+            .collect();
+        let mut failed: Option<String> = None;
+        for (idx, addr) in addrs.iter().copied().enumerate() {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .map_err(|e| e.to_string())?;
+            set_tcp_dscp(&socket, dscp, addr.is_ipv4()).map_err(|e| format!("marking TCP socket with DSCP {dscp}: {e}"))?;
+            socket.set_keepalive(true).map_err(|e| e.to_string())?;
+            keep_idle(&socket);
+            let is_last = idx + 1 == addrs.len();
+            let connected = if !is_last {
+                // timer: per-address connect deadline when multiple addresses exist, avoiding blackhole IPv6 exhaustion
+                match tokio::time::timeout(TCP_MULTI_ADDR_ATTEMPT_TIMEOUT, socket.connect(addr)).await {
+                    Ok(res) => res.map_err(|e| e.to_string()),
+                    Err(_) => Err(format!("connect {addr} timed out within {} ms", TCP_MULTI_ADDR_ATTEMPT_TIMEOUT.as_millis())),
+                }
+            } else {
+                socket.connect(addr).await.map_err(|e| e.to_string())
+            };
+            match connected {
+                Ok(stream) => {
+                    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+                    return Ok(stream);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        Err(match failed {
+            Some(e) => e,
+            None => format!("{host} has no address"),
+        })
+    };
+    // timer: overall dial deadline for a DSCP-marked TCP connection
+    tokio::time::timeout(within, dial)
+        .await
+        .map_err(|_| format!("TCP dial to {host}:{port} timed out within {} ms", within.as_millis()))?
+}
+
+/// Opens a TCP connection to `(host, port)` with `dscp` set via `IP_TOS` / `IPV6_TCLASS` before `connect(2)` and
+/// returns the connected non-blocking raw file descriptor for Node's `net.Socket({ fd })` to own.
+#[napi]
+pub async fn dial_tcp_dscp(host: String, port: u16, dscp: u32, timeout_ms: Option<u32>) -> napi::Result<i32> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::IntoRawFd;
+        let stream = dial_tcp_dscp_stream(&host, port, dscp, timeout_ms)
+            .await
+            .map_err(napi::Error::from_reason)?;
+        // `into_std()` deregisters the socket from Tokio's reactor while keeping it non-blocking for libuv.
+        let std_stream = stream.into_std().map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(std_stream.into_raw_fd())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (host, port, timeout_ms);
+        Err(napi::Error::from_reason(validate(dscp).unwrap_err()))
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -122,5 +266,56 @@ mod tests {
             assert!(err.contains("1 to 63") && err.contains(&bad.to_string()), "{bad}: {err}");
         }
         assert_eq!(apply(None), Ok(()));
+    }
+
+    fn socket_tos(fd: libc::c_int, ipv4: bool) -> u8 {
+        let (level, option) = if ipv4 {
+            (libc::IPPROTO_IP, libc::IP_TOS)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        };
+        let mut value: libc::c_int = 0;
+        let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt reads one `c_int` from a live socket fd.
+        let rc = unsafe { libc::getsockopt(fd, level, option, (&mut value as *mut libc::c_int).cast(), &mut len) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        value as u8
+    }
+
+    #[tokio::test]
+    async fn tcp_dial_marks_socket_before_connect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (ip, dial_host) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), "127.0.0.1"),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), "::1"),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), "[::1]"),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap(); // 127.0.0.1 or ::1
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4];
+                peer.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                peer.write_all(b"pong").await.unwrap();
+            });
+            let mut stream = super::dial_tcp_dscp_stream(dial_host, port, 43, Some(5_000)).await.unwrap();
+            assert_eq!(socket_tos(stream.as_raw_fd(), ip.is_ipv4()) & !0b11, 43 << 2, "{dial_host}");
+            stream.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_dial_refuses_bad_dscp_before_dialing() {
+        for bad in [0, 64, 255, u32::MAX] {
+            let err = super::dial_tcp_dscp_stream("127.0.0.1", 1, bad, Some(1_000)).await.unwrap_err();
+            assert!(err.contains("1 to 63"), "{bad}: {err}");
+        }
     }
 }

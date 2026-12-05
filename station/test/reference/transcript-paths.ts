@@ -25,15 +25,21 @@ const isDir = (path: string) => {
   }
 };
 
+const isFileSync = (path: string) => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+const storedSync = (path: string) => isFileSync(path) || isFileSync(`${path}.zst`);
+
 function answerNow(look: Look): unknown {
   switch (look.ask) {
     case "there": return existsSync(look.path);
-    case "file":
-      try {
-        return statSync(look.path).isFile();
-      } catch {
-        return false;
-      }
+    case "file": return isFileSync(look.path);
+    case "stored": return storedSync(look.path);
     case "names":
       try {
         return readdirSync(look.path);
@@ -46,6 +52,19 @@ function answerNow(look: Look): unknown {
       } catch {
         return null;
       }
+    case "claudeProject": {
+      let projects: string[];
+      try {
+        projects = readdirSync(look.path);
+      } catch {
+        return undefined;
+      }
+      for (const project of projects) {
+        const path = join(look.path, project, `${look.id}.jsonl`);
+        if (storedSync(path)) return path;
+      }
+      return null;
+    }
     case "rollout": return rolloutUnder(look.path, look.id);
   }
 }

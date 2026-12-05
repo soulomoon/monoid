@@ -158,7 +158,7 @@ test("registration: a temporary save failure is retried with the same app while 
 });
 
 /// A surface on Feishu's stand-in, with its threads in a temporary directory.
-async function surfaceRig(o: { topics?: boolean; threadMode?: boolean; directThreads?: boolean; names?: boolean; before?: (threads: FeishuThreads, fake: FakeFeishu) => void } = {}) {
+async function surfaceRig(o: { topics?: boolean; threadMode?: boolean; directThreads?: boolean; names?: boolean; before?: (threads: FeishuThreads, fake: FakeFeishu) => void; held?: Promise<void> } = {}) {
   const fake = await FakeFeishu.start();
   if (o.topics) fake.answer("GET /open-apis/im/v1/chats/oc_t", { code: 0, data: { name: "话题群", chat_mode: "group", group_message_type: "thread" } });
   const dir = mkdtempSync(join(tmpdir(), "fs-"));
@@ -168,7 +168,10 @@ async function surfaceRig(o: { topics?: boolean; threadMode?: boolean; directThr
   const book = o.names ? new NameBook(join(dir, "names.json"), { clock: t.clock }) : null;
   const surface = new FeishuSurface({ connect: "fs", appId: "cli_test", appSecret: "s", domain: "feishu", threads, threadMode: o.threadMode, directThreads: o.directThreads, book, client: new FeishuClient("cli_test", "s", "feishu", fake.base), clock: t.clock });
   const events: ChatEvent[] = [];
-  await surface.start(async (e) => void events.push(e));
+  await surface.start(async (e) => {
+    events.push(e);
+    await o.held;
+  });
   await fake.until("connected", () => surface.socket().connected);
   return {
     fake, surface, events, threads, t,
@@ -207,6 +210,58 @@ test("surface: the first @ begins the chat's conversation, the rest of the chat 
     await r.fake.until("heard", () => r.events.length === 5);
     assert.equal(r.threads.current("fs", "oc_other"), null);
   } finally {
+    await r.close();
+  }
+});
+
+test("surface: stopping it (a move) waits for what it is taking, conversations begun one after another kept to the last; after, nothing is taken or begun", async () => {
+  const gate = Promise.withResolvers<void>();
+  const r = await surfaceRig({ held: gate.promise });
+  try {
+    r.fake.message({ id: "om_r1", text: "开始", at: true });
+    await r.fake.until("first held", () => r.events.length === 1);
+    r.fake.message({ id: "om_r2", text: "新会话", at: true });
+    await r.fake.until("second held", () => r.events.length === 2);
+    r.fake.message({ id: "om_r3", text: "新会话", at: true });
+    await r.fake.until("third held", () => r.events.length === 3);
+    let stopped = false;
+    const stopping = r.surface.stop().then(() => void (stopped = true));
+    await settle();
+    assert.equal(stopped, false, "waits for what it is taking");
+    gate.resolve();
+    await stopping;
+    assert.equal(r.threads.current("fs", "oc_g"), "om_r3", "the last conversation begun kept");
+    await assert.rejects(r.surface.take({ header: { event_type: "im.message.receive_v1" } }, async () => {}), /stopped/);
+    await assert.rejects(r.surface.begin("oc_g", "hi"), /stopped/);
+    assert.equal(r.threads.current("fs", "oc_g"), "om_r3", "nothing written after");
+  } finally {
+    gate.resolve();
+    await r.close();
+  }
+});
+
+test("surface: stopping it as it reads what was said while away waits for the message it is taking, reads no more, and keeps its position there", async () => {
+  const gate = Promise.withResolvers<void>();
+  const r = await surfaceRig({
+    held: gate.promise,
+    before: (threads, fake) => {
+      threads.begin("fs", "oc_g", "om_a");
+      threads.heard("fs", "oc_g", 1_000_000);
+      const said = (id: string, at: number) => ({ message_id: id, chat_id: "oc_g", create_time: String(at), msg_type: "text", body: { content: JSON.stringify({ text: id }) }, sender: { id: "ou_ada", sender_type: "user" } });
+      fake.answer("GET /open-apis/im/v1/messages", () => ({ code: 0, data: { has_more: false, items: [said("om_away1", 1_000_100), said("om_away2", 1_000_200)] } }));
+    },
+  });
+  try {
+    await r.fake.until("first held", () => r.events.length === 1);
+    const stopping = r.surface.stop();
+    gate.resolve();
+    await stopping;
+    assert.deepEqual(r.events.map((e) => (e.type === "message" ? e.message.ts : null)), ["om_away1"], "no more read once stopped");
+    // (its run cut short: kept just before the last it took, so the connection that runs it next reads on from there,
+    // the store keeping each message once, and none after it skipped)
+    assert.deepEqual(r.threads.conversations("fs"), [["oc_g", 1_000_099]], "read on from there by the connection that runs it next");
+  } finally {
+    gate.resolve();
     await r.close();
   }
 });
@@ -970,6 +1025,45 @@ test("routes: a connect of an app given by its id and secret, or made by a scan;
   }
 });
 
+test("connects: one whose move is under way is not connected until it is settled; one stopped to move (pause) is disconnected and stays so through config edits until let go (resume), then connects again", async () => {
+  const fake = await FakeFeishu.start();
+  const was = process.env.STILLFAIL_FEISHU_API;
+  process.env.STILLFAIL_FEISHU_API = fake.base;
+  const data = mkdtempSync(join(tmpdir(), "fp-"));
+  delete process.env.STILLFAIL_CONFIG;
+  delete process.env.EMBER_CONFIG;
+  writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "fl", kind: "feishu", feishu: { appId: "cli_test", appSecret: "s" } }] }));
+  const { ConfigFile } = await import("../src/ops/config.ts");
+  const { Store } = await import("../src/store/store.ts");
+  const { makeFeishu } = await import("../src/feishu/index.ts");
+  const config = new ConfigFile(data);
+  const store = Store.open(":memory:", null);
+  // (a move of it kept under way, from before a stop: not connected until settled)
+  let moving = true;
+  const feishu = makeFeishu({ data, store, config, receive: async () => {}, bound: () => true, moving: () => moving });
+  try {
+    await feishu.reconcile();
+    assert.equal(feishu.chat("fl"), undefined, "its move under way: not connected");
+    moving = false;
+    await feishu.resume("fl");
+    await fake.until("connected", () => feishu.state("fl")?.state === "connected");
+    await feishu.pause("fl");
+    assert.equal(feishu.chat("fl"), undefined, "disconnected once it settles");
+    await config.updateSoon((raw) => void (raw.language = "en"));
+    await feishu.reconcile();
+    assert.equal(feishu.chat("fl"), undefined, "an edit of config.json does not connect it");
+    await feishu.resume("fl");
+    await fake.until("connected again", () => feishu.state("fl")?.state === "connected");
+  } finally {
+    if (was === undefined) delete process.env.STILLFAIL_FEISHU_API;
+    else process.env.STILLFAIL_FEISHU_API = was;
+    await feishu.close();
+    store.close();
+    await fake.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
 test("scan: the station resumes a waiting scan and retries a failed save after restarts, without a client or another app", async () => {
   const fake = await FakeFeishu.start();
   let confirmed = false;
@@ -1092,5 +1186,153 @@ test("surface: a person found by their email (contact batch_get_id), their open_
     assert.equal(r.surface.mention("ou_ada"), "<at id=ou_ada></at>");
   } finally {
     await r.close();
+  }
+});
+
+test("hub: chat_post to a Feishu user by open_id with directThreads on joins the new DM thread to the sender (FB-87)", async () => {
+  const r = await surfaceRig({ directThreads: true });
+  const { rig, key } = await feishuHub(r);
+  try {
+    let n = 0;
+    r.fake.answer("POST /open-apis/im/v1/messages", (seen: Json) => {
+      if (seen.query.receive_id_type === "open_id") return { code: 0, data: { message_id: `om_dm${++n}`, chat_id: "oc_dmbob" } };
+      return { code: 0, data: { message_id: `om_m${++n}` } };
+    });
+    const answer = await rig.call(key, "chat_post", { to: "ou_bob", text: "你好 Bob", title: "跟进 Bob" });
+    assert.ok(answer.startsWith("Posted to oc_dmbob/om_dm1 (now one of your conversations)."), answer);
+    const sent = r.fake.calls("POST", "/open-apis/im/v1/messages").at(-1)!;
+    assert.deepEqual([sent.query.receive_id_type, sent.body.receive_id, sent.body.msg_type], ["open_id", "ou_bob", "post"]);
+    assert.equal(r.threads.topicRoot("fs", "om_dm1"), "om_dm1");
+    assert.equal(rig.store.sessionThread(key, "oc_dmbob", "om_dm1")?.connect, "fs");
+    // A reply in that DM thread reaches the sender session.
+    r.fake.message({ id: "om_r1", chat: "oc_dmbob", user: "ou_bob", text: "收到", p2p: true, thread: "omt_dm1", root: "om_dm1" });
+    assert.equal((await heardLast(rig, r, 1))?.threadTs, "om_dm1");
+    const thread = rig.store.threadAt("feishu:fs", "oc_dmbob", "om_dm1")!;
+    assert.deepEqual(rig.said(thread.id).map((m) => m.text), ["你好 Bob", "收到"]);
+    assert.deepEqual(rig.store.threadSessions(thread.id).map((m) => m.session), [key]);
+  } finally {
+    await r.close();
+    await rig.close();
+  }
+});
+
+test("hub: chat_post to a Feishu user in flat DM mode (directThreads off) never hijacks existing DMs or binds new ones; replies see the cross-session note (FB-87)", async () => {
+  const r = await surfaceRig({ directThreads: false });
+  const rig = new Rig();
+  try {
+    rig.edit((raw) => raw.connects.push({ id: "fs", kind: "feishu", feishu: { appId: "cli_test", appSecret: "s" }, bind: { runtime: "claude" } }));
+    await rig.hub.shutdown();
+    rig.hub = rig.newHub({ chats: (id) => (id === "fs" ? r.surface : undefined), link: true });
+    await rig.accept({ channel: "oc_g", threadTs: "om_a", ts: "om_a", user: "ou_ada", text: "@Bot 发周报", addressed: true }, "fs");
+    await settle();
+    const senderKey = "fs:oc_g:om_a";
+    const senderRuntime = rig.claude.last();
+    senderRuntime.reads();
+    await rig.call(senderKey, "chat_post", { to: "oc_g/om_a", title: "外骨骼周报" });
+
+    // Existing flat DM session B for ou_bob on oc_dmbob.
+    r.fake.message({ id: "om_b1", chat: "oc_dmbob", user: "ou_bob", text: "帮我查一下日志", p2p: true });
+    await heardLast(rig, r, 1);
+    const bobKey = "fs:oc_dmbob:om_b1";
+    const bobRuntime = rig.claude.last();
+    bobRuntime.reads();
+    await rig.call(bobKey, "chat_post", { to: "oc_dmbob/om_b1", text: "好的，正在查", kind: "all_done", done: "已在日志中核对完错误并回复 Bob" });
+    bobRuntime.complete();
+    await settle();
+    assert.equal(r.threads.current("fs", "oc_dmbob"), "om_b1");
+    const bobPromptsBefore = bobRuntime.prompts.length;
+
+    let n = 0;
+    let dmN = 0;
+    r.fake.answer("POST /open-apis/im/v1/messages", (seen: Json) => {
+      if (seen.query.receive_id_type === "open_id") {
+        const chatMap: Record<string, string> = { ou_new: "oc_dmnew", ou_bob: "oc_dmbob", ou_self: "oc_dmself", ou_fallback: "oc_dmfb" };
+        const id = `om_dm${++dmN}`;
+        if (seen.body.receive_id === "ou_fallback") return { code: 0, data: { message_id: id } };
+        return { code: 0, data: { message_id: id, chat_id: chatMap[seen.body.receive_id] ?? "oc_dmother" } };
+      }
+      return { code: 0, data: { message_id: `om_m${++n}` } };
+    });
+    r.fake.answer("GET /open-apis/im/v1/messages/om_dm3", { code: 0, data: { items: [{ message_id: "om_dm3", chat_id: "oc_dmfb" }] } });
+
+    // Interactive cards are refused in flat DM mode before sending anything.
+    const callsBeforeCard = r.fake.calls("POST", "/open-apis/im/v1/messages").length;
+    await assert.rejects(
+      rig.call(senderKey, "chat_post", { to: "ou_new", text: "选一个", card: { type: "options", options: [{ label: "A" }] }, kind: "need_human", need: "选 A" }),
+      /directThreads is off/,
+    );
+    assert.equal(r.fake.calls("POST", "/open-apis/im/v1/messages").length, callsBeforeCard);
+
+    // 1. Brand-new user (never chatted before): sends via open_id, does not join senderKey, does not eagerly spawn a session.
+    const ansNew = await rig.call(senderKey, "chat_post", { to: "ou_new", text: "本周外骨骼周报内容" });
+    assert.match(ansNew, /Feishu DM oc_dmnew.*cross-session note.*session_send/);
+    assert.equal(r.threads.current("fs", "oc_dmnew"), "om_dm1");
+    const newThread = rig.store.threadAt("feishu:fs", "oc_dmnew", "om_dm1")!;
+    assert.deepEqual(rig.store.threadSessions(newThread.id), [], "sender is not joined and no empty session is spawned eagerly");
+    assert.equal(rig.store.getSession("fs:oc_dmnew:om_dm1"), null);
+
+    // When ou_new later replies in Feishu, their own DM session spawns and receives both the cross-session note and their reply.
+    const senderPromptsBefore = senderRuntime.prompts.length;
+    const senderSteersBefore = senderRuntime.steers.length;
+    r.fake.message({ id: "om_newr1", chat: "oc_dmnew", user: "ou_new", text: "收到，第 3 条怎么算？", p2p: true });
+    await heardLast(rig, r, 2);
+    const newSessionKey = "fs:oc_dmnew:om_dm1";
+    assert.ok(rig.store.getSession(newSessionKey), "recipient gets their own DM session on reply");
+    const newPrompt = rig.claude.last().prompts.at(-1) ?? "";
+    assert.ok(newPrompt.includes("外骨骼周报"), `recipient session sees sender title: ${newPrompt}`);
+    assert.ok(newPrompt.includes("本周外骨骼周报内容"), `recipient session sees proactive message: ${newPrompt}`);
+    assert.ok(newPrompt.includes("收到，第 3 条怎么算？"), `recipient session sees user reply: ${newPrompt}`);
+    assert.equal(senderRuntime.prompts.length, senderPromptsBefore, "sender session is not woken by recipient reply");
+    assert.equal(senderRuntime.steers.length, senderSteersBefore, "sender session is not steered by recipient reply");
+
+    // 2. Existing flat DM user (ou_bob): does NOT overwrite threads.current and does NOT wake Bob's session immediately.
+    const ansBob = await rig.call(senderKey, "chat_post", { to: "ou_bob", text: "给 Bob 的周报" });
+    assert.match(ansBob, /Feishu DM oc_dmbob.*cross-session note in fs:oc_dmbob:om_b1/);
+    assert.equal(r.threads.current("fs", "oc_dmbob"), "om_b1", "existing flat DM thread pointer is preserved");
+    await settle();
+    assert.equal(bobRuntime.prompts.length, bobPromptsBefore, "Bob's session is not woken before Bob replies");
+    assert.equal(rig.store.hasPending(bobKey), false, "no pending delivery queued while Bob has not replied");
+
+    // When ou_bob replies in Feishu, Bob's existing session wakes with the cross-session note AND Bob's reply.
+    r.fake.message({ id: "om_bobr1", chat: "oc_dmbob", user: "ou_bob", text: "帮我回一下收到", p2p: true });
+    await heardLast(rig, r, 3);
+    const bobPrompt = bobRuntime.prompts.at(-1) ?? "";
+    assert.ok(bobPrompt.includes("外骨骼周报"), `Bob sees sender title: ${bobPrompt}`);
+    assert.ok(bobPrompt.includes("给 Bob 的周报"), `Bob sees interjected proactive message: ${bobPrompt}`);
+    assert.ok(bobPrompt.includes("帮我回一下收到"), `Bob sees his own reply: ${bobPrompt}`);
+
+    // 3. Fallback GET /open-apis/im/v1/messages/:id when POST omits chat_id.
+    const ansFb = await rig.call(senderKey, "chat_post", { to: "ou_fallback", text: "兜底查 chat_id" });
+    assert.match(ansFb, /Feishu DM oc_dmfb/);
+    assert.equal(r.fake.calls("GET", "/open-apis/im/v1/messages/om_dm3").length, 1);
+
+    // 4. Flat DM already owned by sender itself: posts directly into sender's existing thread (no self-letter).
+    r.fake.message({ id: "om_s1", chat: "oc_dmself", user: "ou_self", text: "开始私聊", p2p: true });
+    await heardLast(rig, r, 4);
+    const selfKey = "fs:oc_dmself:om_s1";
+    rig.claude.last().reads();
+    const selfThread = rig.store.threadAt("feishu:fs", "oc_dmself", "om_s1")!;
+    const lettersBeforeSelf = rig.store.lastLetter(selfThread.id);
+    const ansSelf = await rig.call(selfKey, "chat_post", { to: "ou_self", text: "自己线程里说" });
+    assert.equal(ansSelf, "Posted to oc_dmself/om_s1.");
+    assert.equal(rig.store.lastLetter(selfThread.id), lettersBeforeSelf, "no self-letter written");
+    assert.equal(rig.said(selfThread.id).at(-1)?.text, "自己线程里说");
+
+    // 5. Email target lookup: success, not found, and missing scope error.
+    let scopeOk = true;
+    r.fake.answer("POST /open-apis/contact/v3/users/batch_get_id", (seen: Json) =>
+      !scopeOk
+        ? { code: 99991672, msg: "Access denied. One of the following scopes is required: [contact:user.id:readonly]" }
+        : { code: 0, data: { user_list: (seen.body.emails as string[]).map((email) => (email === "alice@example.com" ? { email, user_id: "ou_new" } : { email })) } },
+    );
+    const ansEmail = await rig.call(senderKey, "chat_post", { to: "Alice@Example.com", text: "按邮箱发周报" });
+    assert.match(ansEmail, /Feishu DM oc_dmnew/);
+    assert.equal(r.fake.calls("POST", "/open-apis/im/v1/messages").at(-1)!.body.receive_id, "ou_new");
+    await assert.rejects(rig.call(senderKey, "chat_post", { to: "nobody@example.com", text: "hi" }), /no Feishu user found for email nobody@example\.com/);
+    scopeOk = false;
+    await assert.rejects(rig.call(senderKey, "chat_post", { to: "other@example.com", text: "hi" }), /contact:user\.id:readonly/);
+  } finally {
+    await r.close();
+    await rig.close();
   }
 });

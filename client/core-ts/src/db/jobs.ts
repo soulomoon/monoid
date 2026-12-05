@@ -2,8 +2,15 @@
 import type { SqlRow, SqlValue } from "../host.ts";
 import { type DbEnv, type J, K, get, idText, parse, placesFor, str } from "./collection.ts";
 
+/// How many jobs over (`open = 0`) an account's database keeps, the latest written: what a card of one shows, of those
+/// no longer kept read again as it is shown (station/sync.ts `jobShown`). Kept whole, every job any station told of
+/// (most of them a moment's work in the background of a session) took one device 297,000 rows, 848 MB.
+export const CLOSED_JOBS_KEPT = 200;
+
 export class JobsStore {
   readonly #env: DbEnv;
+  /// Jobs written over since the last let go (`pruneClosed`): a database past its room for them has them let go.
+  closedWritten = 0;
 
   constructor(env: DbEnv) {
     this.#env = env;
@@ -53,12 +60,20 @@ export class JobsStore {
       for (const [id, r] of was) {
         if (seen.has(id) || r[4] !== 1) continue;
         changed = true;
-        this.#env.run("UPDATE job SET open = 0 WHERE station = ? AND id = ?", [station, id]);
+        this.#close(station, id);
         this.#env.loadedList(station, "jobs")?.delete(id);
         this.#env.tell({ topic: "jobs", station });
       }
       this.#env.markListed(station, "jobs", confirmed, changed);
     });
+  }
+
+  /// An open job's row over now, written anew (`INSERT OR REPLACE` of itself): a new `rowid`, the latest, as `putJob`
+  /// gives one, so a job up for days (a dev server) is among the latest kept as it ends (`pruneClosed`), not the first
+  /// let go.
+  #close(station: string, id: string): void {
+    this.#env.run("INSERT OR REPLACE INTO job (station, id, session, open, ord, chat, json) SELECT station, id, session, 0, ord, chat, json FROM job WHERE station = ? AND id = ?", [station, id]);
+    this.closedWritten++;
   }
 
   #putJobRow(station: string, id: string, json: string, chat: string | null, open: number, ord: number, session: string | null): void {
@@ -72,22 +87,33 @@ export class JobsStore {
     this.#env.tell({ topic: "job", station, id });
   }
 
-  /// A job as an event has it: as it is now, among the open ones while it is open (with the chat the list said).
-  /// Answers whether it is open and the list does not have it (which chat it is in is the station's to say).
-  putJob(station: string, job: J, open: boolean): boolean {
+  /// A job as an event has it: as it is now, among the open ones while it is open (with any chat a station from
+  /// before said; otherwise views name it from the sidebar). Newly open jobs are placed directly once the station's
+  /// open list has been loaded, avoiding a full `/jobs?chats=0` re-read across every connected client. One over that
+  /// was never held here is not written unless `keepClosed` (it is shown, or read for being shown): of hundreds of
+  /// stations' short jobs in the background, none of which any page shows, each was a row and a write.
+  putJob(station: string, job: J, open: boolean, keepClosed = true): boolean {
     const id = idText(get(job, "id"));
     if (id === null) return false;
-    let unknown = false;
+    if (!open && !keepClosed && this.#env.sql.all("SELECT 1 FROM job WHERE station = ? AND id = ?", [station, id]).length === 0) return false;
     this.#env.write(() => {
       const r = this.#env.sql.all("SELECT ord, json, chat, open FROM job WHERE station = ? AND id = ?", [station, id])[0];
       const json = JSON.stringify(job);
       const wasOpen = r?.[3] === 1;
-      const nowOpen = open && wasOpen ? 1 : 0;
-      if (open && !wasOpen) unknown = this.#env.listed(station, "jobs");
+      const nowOpen = open && (wasOpen || this.#env.listed(station, "jobs")) ? 1 : 0;
       if (r && r[1] === json && (r[3] as number) === nowOpen) return;
-      this.#putJobRow(station, id, json, (r?.[2] as string | null | undefined) ?? null, nowOpen, (r?.[0] as number | undefined) ?? 0, str(get(job, "session")));
+      let ord: number;
+      if (nowOpen === 1 && !wasOpen) {
+        const minRow = this.#env.sql.all("SELECT MIN(ord) FROM job WHERE station = ? AND open = 1", [station])[0];
+        const minOrd = typeof minRow?.[0] === "number" ? minRow[0] : null;
+        ord = minOrd === null ? 0 : minOrd - 1;
+      } else {
+        ord = (r?.[0] as number | undefined) ?? 0;
+      }
+      if (nowOpen === 0) this.closedWritten++;
+      this.#putJobRow(station, id, json, (r?.[2] as string | null | undefined) ?? null, nowOpen, ord, str(get(job, "session")));
     });
-    return unknown;
+    return false;
   }
 
   /// A job gone from its station (`job-removed`): its row let go of, off the open ones at once. Answers whether it was
@@ -116,11 +142,34 @@ export class JobsStore {
       if (found.length === 0) return;
       for (const r of found) {
         const id = String(r[0]);
-        this.#env.run("UPDATE job SET open = 0 WHERE station = ? AND id = ?", [station, id]);
+        this.#close(station, id);
         this.#env.cache.delete(K("jobitem", station, id));
         this.#env.loadedList(station, "jobs")?.delete(id);
       }
       this.#env.tell({ topic: "jobs", station });
     });
+  }
+
+  /// One step of letting go of the jobs over past the latest CLOSED_JOBS_KEPT written (by `rowid`, as each was last put
+  /// in: `INSERT OR REPLACE` gives it a new one), the oldest first, of those after `after` (the `rowid` the step before
+  /// reached), at most `most`, sparing those `spared` (shown). Answers the `rowid` it reached, or null where none is
+  /// left past them. Its reads walk the table's own order from either end, no index, and stop at once: of a database
+  /// within them, one short look.
+  pruneClosed(after: number, most: number, spared: (station: string, id: string) => boolean): number | null {
+    const sql = this.#env.sql;
+    const edge = sql.all("SELECT rowid FROM job NOT INDEXED WHERE open = 0 ORDER BY rowid DESC LIMIT 1 OFFSET ?", [CLOSED_JOBS_KEPT - 1])[0]?.[0];
+    if (typeof edge !== "number") return null;
+    const found = sql.all("SELECT rowid, station, id FROM job NOT INDEXED WHERE rowid > ? AND rowid < ? AND open = 0 ORDER BY rowid LIMIT ?", [after, edge, most]);
+    if (found.length === 0) return null;
+    this.#env.write(() => {
+      for (const [rowid, station, id] of found) {
+        if (spared(String(station), String(id))) continue;
+        this.#env.run("DELETE FROM job WHERE rowid = ?", [rowid as number]);
+        // (over, it was in no open list: only what was kept of it as itself goes)
+        this.#env.cache.delete(K("job", String(station), String(id)));
+        this.#env.cache.delete(K("jobitem", String(station), String(id)));
+      }
+    });
+    return found[found.length - 1]![0] as number;
   }
 }

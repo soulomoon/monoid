@@ -1,0 +1,796 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+
+extern "C" fn hc_fs_rename(root_fd : Int, from : Ptr, to : Ptr) -> Int
+
+// ── iroh `im/2` Link Client (`station/src/group/link.ts`) ──
+
+pub struct GroupLetIn {
+  pub member : String
+  pub name : String
+  pub owner : Bool
+  pub joined : Bool
+}
+
+pub enum GroupConnectOutcome {
+  Admitted(GroupLetIn)
+  Refused(String, String)
+  Unreached(String)
+}
+
+pub struct GroupAnswer {
+  pub status : Int
+  pub body : Bytes
+}
+
+fn concat_bytes(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 { return b }
+  if b.length() == 0 { return a }
+  let total = a.length() + b.length()
+  let p = ptr_alloc(total.to_int64())
+  for i in 0..<a.length() { ptr_write_u8(p, i.to_int64(), a[i].to_int()) }
+  for i in 0..<b.length() { ptr_write_u8(p, (a.length() + i).to_int64(), b[i].to_int()) }
+  let out = bytes_from_ptr(p, total)
+  ptr_free(p)
+  out
+}
+
+fn bytes_slice(b : Bytes, start : Int, end : Int) -> Bytes {
+  let s = if start < 0 { 0 } else if start > b.length() { b.length() } else { start }
+  let e = if end < s { s } else if end > b.length() { b.length() } else { end }
+  let n = e - s
+  if n == 0 { return Bytes::new(0) }
+  let p = ptr_alloc(n.to_int64())
+  for i in 0..<n { ptr_write_u8(p, i.to_int64(), b[s + i].to_int()) }
+  let out = bytes_from_ptr(p, n)
+  ptr_free(p)
+  out
+}
+
+fn find_newline_byte(b : Bytes) -> Int {
+  for i in 0..<b.length() {
+    if b[i].to_int() == 10 { return i }
+  }
+  -1
+}
+
+pub struct GroupLink {
+  pub transport : GroupShellTransport
+  pub secret_key : Bytes
+  pub server : String
+  pub relays : Array[String]
+  pub ips : Array[String]
+  pub mut endpoint_id : Int64
+  pub mut conn_id : Int64
+  pub mut control_stream : Int64
+  mut control_carry : Bytes
+  pub mut closed : Bool
+}
+
+pub fn GroupLink::new(
+  transport : GroupShellTransport,
+  secret_key : Bytes,
+  server : String,
+  relays : Array[String],
+  ips : Array[String],
+) -> GroupLink {
+  GroupLink::{
+    transport: transport,
+    secret_key: secret_key,
+    server: server,
+    relays: relays,
+    ips: ips,
+    endpoint_id: -1L,
+    conn_id: -1L,
+    control_stream: -1L,
+    control_carry: Bytes::new(0),
+    closed: false,
+  }
+}
+
+pub fn GroupLink::is_open(self : GroupLink) -> Bool {
+  !self.closed && self.conn_id >= 0L && self.control_stream >= 0L
+}
+
+fn GroupLink::ensure_bound(self : GroupLink) -> Result[Int64, String] {
+  if self.endpoint_id >= 0L { return Ok(self.endpoint_id) }
+  let relay_arr : Array[base_codec::Json] = []
+  for r in self.relays { relay_arr.push(base_codec::json_str(r)) }
+  // Do not advertise unimplemented `im-secret/1` ALPN (architect scope decision P2-3).
+  let args = base_codec::json_obj([
+    ("alpns", base_codec::json_arr([])),
+    ("relayUrls", base_codec::json_arr(relay_arr)),
+    ("discovery", base_codec::json_bool(false)),
+    ("dht", base_codec::json_bool(false)),
+    ("congestion", base_codec::json_str("cubic")),
+    ("relayOnly", base_codec::json_bool(false)),
+  ])
+  let (j_opt, _) = self.transport.call("iroh.bind", args, Some(self.secret_key))?
+  let eid = match j_opt {
+    Some(j) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    None => -1L
+  }
+  if eid < 0L { return Err("iroh.bind returned no endpoint id") }
+  self.endpoint_id = eid
+  Ok(eid)
+}
+
+fn GroupLink::read_line_from(self : GroupLink, stream_id : Int64, carry : Bytes) -> Result[(Option[base_codec::Json], Bytes), String] {
+  let mut buf = carry
+  while true {
+    let nl = find_newline_byte(buf)
+    if nl >= 0 {
+      let line_bytes = bytes_slice(buf, 0, nl)
+      let rest = bytes_slice(buf, nl + 1, buf.length())
+      let parsed = match base_codec::json_parse(line_bytes.to_string()) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+      }
+      return Ok((Some(parsed), rest))
+    }
+    let (j_opt, chunk_opt) = self.transport.call("istream.read", base_codec::json_obj([("id", base_codec::json_int64(stream_id))]), None)?
+    let ended = match j_opt { Some(j) => j_bool(j, "end", false); None => false }
+    match chunk_opt {
+      Some(ch) if ch.length() > 0 => { buf = concat_bytes(buf, ch) }
+      _ => if ended { return Ok((None, buf)) }
+    }
+    if ended && find_newline_byte(buf) < 0 {
+      return Ok((None, buf))
+    }
+  }
+  Ok((None, buf))
+}
+
+fn GroupLink::write_json_line(self : GroupLink, stream_id : Int64, j : base_codec::Json) -> Result[Unit, String] {
+  let line = base_codec::json_stringify(j) + "\n"
+  let _ = self.transport.call("istream.write", base_codec::json_obj([("id", base_codec::json_int64(stream_id))]), Some(line.to_bytes()))?
+  Ok(())
+}
+
+fn token_cancelled(tok : Option[host_runtime::CancelToken]) -> Bool {
+  match tok {
+    Some(t) => host_runtime::cancelled(t)
+    None => false
+  }
+}
+
+pub fn GroupLink::connect(
+  self : GroupLink,
+  credential : String,
+  bot_name : Option[String],
+  conn_slot : Option[Mutex[Array[Int64]]] = None,
+  cancel : Option[host_runtime::CancelToken] = None,
+  stop : Option[host_runtime::CancelToken] = None,
+) -> GroupConnectOutcome {
+  if self.closed || token_cancelled(cancel) || token_cancelled(stop) {
+    return GroupConnectOutcome::Unreached("cancelled")
+  }
+  self.drop("dialled again")
+  let eid = match self.ensure_bound() {
+    Ok(id) => id
+    Err(e) => return GroupConnectOutcome::Unreached("bind failed: " + e)
+  }
+  match conn_slot {
+    Some(mu) => { let a = mu.lock(); a[1] = eid; mu.unlock() }
+    None => ()
+  }
+  if token_cancelled(cancel) || token_cancelled(stop) {
+    return GroupConnectOutcome::Unreached("cancelled")
+  }
+  let relay_arr : Array[base_codec::Json] = []
+  for r in self.relays { relay_arr.push(base_codec::json_str(r)) }
+  let ip_arr : Array[base_codec::Json] = []
+  for ip in self.ips { ip_arr.push(base_codec::json_str(ip)) }
+  let cargs = base_codec::json_obj([
+    ("id", base_codec::json_int64(eid)),
+    ("addr", base_codec::json_obj([
+      ("id", base_codec::json_str(self.server)),
+      ("relays", base_codec::json_arr(relay_arr)),
+      ("ips", base_codec::json_arr(ip_arr)),
+    ])),
+    ("additional", base_codec::json_arr([])),
+  ])
+  let conn_id = match self.transport.call("iroh.connect", cargs, Some(GROUP_IM_ALPN.to_bytes())) {
+    Ok((Some(j), _)) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    Ok((None, _)) => -1L
+    Err(e) => return GroupConnectOutcome::Unreached("the server was not reached: " + e)
+  }
+  if conn_id < 0L { return GroupConnectOutcome::Unreached("iroh.connect returned no conn id") }
+  match conn_slot {
+    Some(mu) => { let a = mu.lock(); a[0] = conn_id; mu.unlock() }
+    None => ()
+  }
+  if token_cancelled(cancel) || token_cancelled(stop) {
+    let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("cancelled"))]), None)
+    return GroupConnectOutcome::Unreached("cancelled")
+  }
+  let ctrl = match self.transport.call("conn.openBi", base_codec::json_obj([("id", base_codec::json_int64(conn_id))]), None) {
+    Ok((Some(j), _)) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  if ctrl < 0L {
+    let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("no hello"))]), None)
+    return GroupConnectOutcome::Unreached("openBi failed")
+  }
+  let hfields : Array[(String, base_codec::Json)] = [("credential", base_codec::json_str(credential))]
+  match bot_name { Some(n) if n != "" => hfields.push(("name", base_codec::json_str(n))); _ => () }
+  if self.write_json_line(ctrl, base_codec::json_obj(hfields)).is_err() {
+    let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("no hello"))]), None)
+    return GroupConnectOutcome::Unreached("hello write failed")
+  }
+  let (ans_opt, rest) = match self.read_line_from(ctrl, Bytes::new(0)) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("no hello"))]), None)
+      return GroupConnectOutcome::Unreached("hello read failed: " + e)
+    }
+  }
+  match ans_opt {
+    None => {
+      let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("refused"))]), None)
+      GroupConnectOutcome::Unreached("the server did not answer the hello")
+    }
+    Some(ans) => {
+      if !j_bool(ans, "ok", false) {
+        let _ = self.transport.call("conn.close", base_codec::json_obj([("id", base_codec::json_int64(conn_id)), ("code", base_codec::json_int(0)), ("reason", base_codec::json_str("refused"))]), None)
+        let why_raw = j_str(ans, "why")
+        let code_raw = j_str(ans, "code")
+        let why = if why_raw != "" { why_raw } else if code_raw != "" { code_raw } else { "refused" }
+        let err_msg = j_str(ans, "error")
+        return GroupConnectOutcome::Refused(why, if err_msg != "" { err_msg } else { why })
+      }
+      self.conn_id = conn_id
+      self.control_stream = ctrl
+      self.control_carry = rest
+      GroupConnectOutcome::Admitted(GroupLetIn::{
+        member: j_str(ans, "member"),
+        name: j_str(ans, "name"),
+        owner: j_bool(ans, "owner", false),
+        joined: j_bool(ans, "joined", false),
+      })
+    }
+  }
+}
+
+pub fn GroupLink::ping(self : GroupLink) -> GroupConnectOutcome {
+  if !self.is_open() { return GroupConnectOutcome::Unreached("not connected") }
+  if self.write_json_line(self.control_stream, base_codec::json_obj([("credential", base_codec::json_str(""))])).is_err() {
+    return GroupConnectOutcome::Unreached("ping write failed")
+  }
+  let (ans_opt, rest) = match self.read_line_from(self.control_stream, self.control_carry) {
+    Ok(v) => v
+    Err(e) => return GroupConnectOutcome::Unreached("ping read failed: " + e)
+  }
+  self.control_carry = rest
+  match ans_opt {
+    None => GroupConnectOutcome::Unreached("the link went")
+    Some(ans) => {
+      if !j_bool(ans, "ok", false) {
+        let err_msg = j_str(ans, "error")
+        if err_msg != "" {
+          let why = j_str(ans, "why")
+          return GroupConnectOutcome::Refused(if why != "" { why } else { "refused" }, err_msg)
+        }
+        return GroupConnectOutcome::Unreached("ping not ok")
+      }
+      GroupConnectOutcome::Admitted(GroupLetIn::{
+        member: j_str(ans, "member"),
+        name: j_str(ans, "name"),
+        owner: j_bool(ans, "owner", false),
+        joined: j_bool(ans, "joined", false),
+      })
+    }
+  }
+}
+
+pub fn GroupLink::open_request(
+  self : GroupLink,
+  method : String,
+  path : String,
+  body : Option[Bytes],
+  content_type : String,
+) -> Result[(Int, Int64, Bytes), String] {
+  if !self.is_open() { return Err("not connected") }
+  let sid = match self.transport.call("conn.openBi", base_codec::json_obj([("id", base_codec::json_int64(self.conn_id))]), None)? {
+    (Some(j), _) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    _ => -1L
+  }
+  if sid < 0L { return Err("openBi failed") }
+  let hdrs = if content_type != "" {
+    base_codec::json_obj([("content-type", base_codec::json_str(content_type))])
+  } else {
+    base_codec::json_obj([])
+  }
+  let head_json = base_codec::json_obj([
+    ("method", base_codec::json_str(method)),
+    ("path", base_codec::json_str(path)),
+    ("headers", hdrs),
+  ])
+  self.write_json_line(sid, head_json)?
+  match body {
+    Some(b) if b.length() > 0 => {
+      let _ = self.transport.call("istream.write", base_codec::json_obj([("id", base_codec::json_int64(sid))]), Some(b))?
+    }
+    _ => ()
+  }
+  let _ = self.transport.call("istream.finish", base_codec::json_obj([("id", base_codec::json_int64(sid))]), None)?
+  let (resp_head_opt, carry) = self.read_line_from(sid, Bytes::new(0))?
+  match resp_head_opt {
+    Some(rh) => {
+      let st = match base_codec::json_get(rh, "status") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+      if st < 0 { return Err("request was not answered with status") }
+      Ok((st, sid, carry))
+    }
+    None => Err("the request was not answered")
+  }
+}
+
+pub fn GroupLink::read_stream_chunk(self : GroupLink, stream_id : Int64) -> Result[(Bytes, Bool), String] {
+  let (j_opt, chunk_opt) = self.transport.call("istream.read", base_codec::json_obj([("id", base_codec::json_int64(stream_id))]), None)?
+  let ended = match j_opt { Some(j) => j_bool(j, "end", false); None => false }
+  let chunk = match chunk_opt { Some(ch) => ch; None => Bytes::new(0) }
+  Ok((chunk, ended))
+}
+
+pub fn GroupLink::ask_bytes(
+  self : GroupLink,
+  method : String,
+  path : String,
+  body : Option[Bytes],
+  content_type : String,
+) -> Result[GroupAnswer, String] {
+  let (status, sid, carry) = self.open_request(method, path, body, content_type)?
+  let parts : Array[Bytes] = []
+  let mut total = 0
+  if carry.length() > 0 { parts.push(carry); total = carry.length() }
+  while true {
+    let (chunk, ended) = self.read_stream_chunk(sid)?
+    if chunk.length() > 0 {
+      total = total + chunk.length()
+      if total.to_int64() > GROUP_WHOLE_MOST {
+        self.reset_stream(sid)
+        return Err("response body exceeded whole-answer limit")
+      }
+      parts.push(chunk)
+    }
+    if ended { break }
+  }
+  let out = if parts.length() == 0 {
+    Bytes::new(0)
+  } else if parts.length() == 1 {
+    parts[0]
+  } else {
+    let p = ptr_alloc(total.to_int64())
+    let mut off = 0L
+    for part in parts {
+      for i in 0..<part.length() { ptr_write_u8(p, off + i.to_int64(), part[i].to_int()) }
+      off = off + part.length().to_int64()
+    }
+    let joined = bytes_from_ptr(p, total)
+    ptr_free(p)
+    joined
+  }
+  Ok(GroupAnswer::{ status: status, body: out })
+}
+
+pub fn GroupLink::ask_json(self : GroupLink, method : String, path : String, body : Option[base_codec::Json]) -> Result[GroupAnswer, String] {
+  match body {
+    Some(j) => self.ask_bytes(method, path, Some(base_codec::json_stringify(j).to_bytes()), "application/json")
+    None => self.ask_bytes(method, path, None, "")
+  }
+}
+
+pub fn GroupLink::reset_stream(self : GroupLink, stream_id : Int64) -> Unit {
+  if stream_id >= 0L {
+    let _ = self.transport.call("istream.reset", base_codec::json_obj([("id", base_codec::json_int64(stream_id)), ("code", base_codec::json_int(0))]), None)
+  }
+}
+
+pub fn GroupLink::drop(self : GroupLink, reason : String) -> Unit {
+  let cid = self.conn_id
+  self.conn_id = -1L
+  self.control_stream = -1L
+  self.control_carry = Bytes::new(0)
+  if cid >= 0L {
+    let _ = self.transport.call("conn.close", base_codec::json_obj([
+      ("id", base_codec::json_int64(cid)),
+      ("code", base_codec::json_int(0)),
+      ("reason", base_codec::json_str(reason)),
+    ]), None)
+  }
+}
+
+pub fn GroupLink::close(self : GroupLink) -> Unit {
+  self.closed = true
+  self.drop("connect stopped")
+  let eid = self.endpoint_id
+  self.endpoint_id = -1L
+  if eid >= 0L {
+    let _ = self.transport.call("iroh.close", base_codec::json_obj([
+      ("id", base_codec::json_int64(eid)),
+      ("forget", base_codec::json_bool(true)),
+    ]), None)
+  }
+}
+
+// ── O_NOFOLLOW Streaming File Upload & Download (runs off the SSE loop) ──
+
+fn read_file_nofollow_range(root_fd : Int, rel : String, offset : Int64, length : Int) -> Result[(Bytes, Int64), String] {
+  let out_len = ptr_alloc(4L)
+  let out_total = ptr_alloc(8L)
+  ptr_write_i32(out_len, 0L, 0)
+  ptr_write_i64(out_total, 0L, 0L)
+  let raw = hc_fs_read_at(root_fd, rel.as_cstr(), offset, length, out_len, out_total)
+  let n = ptr_read_i32(out_len, 0L)
+  let total = ptr_read_i64(out_total, 0L)
+  ptr_free(out_len)
+  ptr_free(out_total)
+  if ptr_is_null(raw) {
+    if n == 0 && offset >= total { return Ok((Bytes::new(0), total)) }
+    return Err("refused or unreadable file (symlink or IO error)")
+  }
+  let b = if n > 0 { bytes_from_ptr(raw, n) } else { Bytes::new(0) }
+  ptr_free(raw)
+  Ok((b, total))
+}
+
+fn write_nofollow_chunk(root_fd : Int, rel : String, offset : Int64, chunk : Bytes, create_trunc : Bool) -> Result[Unit, String] {
+  let len = chunk.length()
+  let buf = ptr_alloc(if len > 0 { len.to_int64() } else { 1L })
+  for i in 0..<len { ptr_write_u8(buf, i.to_int64(), chunk[i].to_int()) }
+  let cf = if create_trunc { 1 } else { 0 }
+  let tf = if create_trunc { 1 } else { 0 }
+  let rc = hc_fs_write_at(root_fd, rel.as_cstr(), offset, buf, len, cf, tf)
+  ptr_free(buf)
+  if rc < 0L { Err("failed to write file safely (symlink or IO error)") } else { Ok(()) }
+}
+
+extern "C" fn hc_fs_open_dir_under(root_fd : Int, rel : Ptr) -> Int
+
+// Opens trusted `file.root_dir`, walks `file.rel_path` segment-by-segment with O_NOFOLLOW,
+// computes SHA-256 incrementally in 1 MiB pieces (O(1 MiB) memory), and uploads chunked or whole.
+fn upload_file_nofollow(link : GroupLink, space : String, file : GroupOutFile, deadline_ms : Int64, cancelled : AtomicInt) -> Result[base_codec::Json, String] {
+  if group_op_expired(deadline_ms, cancelled) { return Err("group post cancelled/timed out") }
+  if !drive_absolute(file.root_dir) || file.rel_path == "" || file.rel_path.starts_with("/") {
+    return Err("invalid file path for " + file.name)
+  }
+  let root_fd = hc_fs_open_root(file.root_dir.as_cstr())
+  if root_fd < 0 { return Err("cannot open trusted root directory for " + file.name) }
+  let sz_ptr = ptr_alloc(8L)
+  let mt_ptr = ptr_alloc(8L)
+  let st_rc = hc_fs_stat(root_fd, file.rel_path.as_cstr(), sz_ptr, mt_ptr)
+  let size = ptr_read_i64(sz_ptr, 0L)
+  ptr_free(sz_ptr)
+  ptr_free(mt_ptr)
+  if st_rc != 1 {
+    let _ = hc_fs_close_root(root_fd)
+    return Err("file refused (must be a regular non-symlink file): " + file.name)
+  }
+  if size > GROUP_FILE_MOST {
+    let _ = hc_fs_close_root(root_fd)
+    return Err(file.name + " exceeds 512 MiB limit")
+  }
+  let head_len = if size < 262144L { size.to_int() } else { 262144 }
+  let sides = match read_file_nofollow_range(root_fd, file.rel_path, 0L, head_len) {
+    Ok((hb, _)) => match group_image_size(hb) {
+      Some((iw, ih)) => "&width=" + iw.to_string() + "&height=" + ih.to_string()
+      None => ""
+    }
+    Err(e) => { let _ = hc_fs_close_root(root_fd); return Err(e) }
+  }
+  let files_url = "/spaces/" + group_url_encode(space) + "/files?name=" + group_url_encode(file.name) + "&mime=" + group_url_encode(group_mime_of(file.name)) + sides
+  if size <= GROUP_PIECE.to_int64() {
+    let res = read_file_nofollow_range(root_fd, file.rel_path, 0L, size.to_int())
+    let _ = hc_fs_close_root(root_fd)
+    let (bytes, _) = res?
+    if group_op_expired(deadline_ms, cancelled) { return Err("group post cancelled/timed out") }
+    let ans = link.ask_bytes("POST", files_url, Some(bytes), "application/octet-stream")?
+    if group_op_expired(deadline_ms, cancelled) { return Err("group post cancelled/timed out") }
+    if ans.status != 200 && ans.status != 201 {
+      return Err("anchor rejected file " + file.name + " (" + ans.status.to_string() + ")")
+    }
+    let parsed = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+    return match base_codec::json_get(parsed, "file") {
+      Some(f) => Ok(f)
+      None => Err("anchor returned no file metadata")
+    }
+  }
+  // Multi-piece upload (> 1 MiB): incremental streaming SHA-256 without holding whole file in RAM (P1-5).
+  let hasher = crypto::Sha256::new()
+  let mut off = 0L
+  while off < size {
+    if group_op_expired(deadline_ms, cancelled) { let _ = hc_fs_close_root(root_fd); return Err("group post cancelled/timed out") }
+    let want = if size - off > GROUP_PIECE.to_int64() { GROUP_PIECE } else { (size - off).to_int() }
+    let (chunk, _) = match read_file_nofollow_range(root_fd, file.rel_path, off, want) {
+      Ok(v) => v
+      Err(e) => { let _ = hc_fs_close_root(root_fd); return Err(e) }
+    }
+    if chunk.length() == 0 { let _ = hc_fs_close_root(root_fd); return Err("file changed while reading") }
+    hasher.update(chunk)
+    off = off + chunk.length().to_int64()
+  }
+  if group_op_expired(deadline_ms, cancelled) { let _ = hc_fs_close_root(root_fd); return Err("group post cancelled/timed out") }
+  let sha = hasher.finalize_hex()
+  let asked = match link.ask_bytes("GET", "/spaces/" + group_url_encode(space) + "/uploads/" + sha, None, "") {
+    Ok(a) => a
+    Err(e) => { let _ = hc_fs_close_root(root_fd); return Err(e) }
+  }
+  if group_op_expired(deadline_ms, cancelled) { let _ = hc_fs_close_root(root_fd); return Err("group post cancelled/timed out") }
+  if asked.status != 200 {
+    // Legacy anchor fallback: whole upload capped at 32 MiB (surface.ts:846).
+    if size > GROUP_WHOLE_MOST {
+      let _ = hc_fs_close_root(root_fd)
+      return Err(file.name + " exceeds 32 MiB whole-upload limit for this anchor")
+    }
+    let whole_res = read_file_nofollow_range(root_fd, file.rel_path, 0L, size.to_int())
+    let _ = hc_fs_close_root(root_fd)
+    let (whole, _) = whole_res?
+    if group_op_expired(deadline_ms, cancelled) { return Err("group post cancelled/timed out") }
+    let ans = link.ask_bytes("POST", files_url, Some(whole), "application/octet-stream")?
+    if group_op_expired(deadline_ms, cancelled) { return Err("group post cancelled/timed out") }
+    if ans.status != 200 && ans.status != 201 { return Err("anchor rejected file (" + ans.status.to_string() + ")") }
+    let parsed = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+    return match base_codec::json_get(parsed, "file") { Some(f) => Ok(f); None => Err("anchor returned no file metadata") }
+  }
+  let mut have = match base_codec::json_parse(asked.body.to_string()) { Ok(j) => whole_i64(j, "have"); Err(_) => 0L }
+  let mut stalled = 0
+  while true {
+    if group_op_expired(deadline_ms, cancelled) { let _ = hc_fs_close_root(root_fd); return Err("group post cancelled/timed out") }
+    let at = if have < size { have } else { size }
+    let want = if size - at > GROUP_PIECE.to_int64() { GROUP_PIECE } else { (size - at).to_int() }
+    let (piece, _) = match read_file_nofollow_range(root_fd, file.rel_path, at, want) {
+      Ok(v) => v
+      Err(e) => { let _ = hc_fs_close_root(root_fd); return Err(e) }
+    }
+    let url = files_url + "&sha256=" + sha + "&size=" + size.to_string() + "&from=" + at.to_string()
+    let ans = match link.ask_bytes("POST", url, Some(piece), "application/octet-stream") {
+      Ok(a) => a
+      Err(e) => { let _ = hc_fs_close_root(root_fd); return Err(e) }
+    }
+    if group_op_expired(deadline_ms, cancelled) { let _ = hc_fs_close_root(root_fd); return Err("group post cancelled/timed out") }
+    if ans.status != 202 && ans.status != 409 {
+      let _ = hc_fs_close_root(root_fd)
+      if ans.status != 200 && ans.status != 201 { return Err("anchor rejected piece (" + ans.status.to_string() + ")") }
+      let parsed = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+      return match base_codec::json_get(parsed, "file") { Some(f) => Ok(f); None => Err("anchor returned no file metadata") }
+    }
+    let now_have = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => whole_i64(j, "have"); Err(_) => 0L }
+    stalled = if now_have == have { stalled + 1 } else { 0 }
+    if stalled > 3 {
+      let _ = hc_fs_close_root(root_fd)
+      return Err("upload stalled for " + file.name)
+    }
+    have = now_have
+  }
+  let _ = hc_fs_close_root(root_fd)
+  Err("upload ended unexpectedly")
+}
+
+// Atomically pin `uploads_dir_fd` under trusted `root_fd` via mkdirat + openat(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC) (P1-3).
+fn open_pinned_uploads_dir(root_dir : String) -> Result[(Int, Int), String] {
+  let root_fd = hc_fs_open_root(root_dir.as_cstr())
+  if root_fd < 0 { return Err("cannot open trusted workspace root directory") }
+  let mk_rc = hc_fs_mkdir(root_fd, "uploads".as_cstr())
+  if mk_rc < 0 && mk_rc != -17 {
+    let _ = hc_fs_close_root(root_fd)
+    return Err("cannot create uploads directory")
+  }
+  let uploads_fd = hc_fs_open_dir_under(root_fd, "uploads".as_cstr())
+  if uploads_fd < 0 {
+    let _ = hc_fs_close_root(root_fd)
+    return Err("uploads path is not a safe directory (symlink refused)")
+  }
+  Ok((root_fd, uploads_fd))
+}
+
+// Streaming download directly to pinned `uploads_dir_fd` using pure basename `.part-*` + SHA-256
+// verification + atomic `hc_fs_rename` + real `-ELOOP` rejection (P1-4).
+fn download_file_nofollow(link : GroupLink, space : String, sha256 : String, root_dir : String, upload_name : String) -> Result[String, String] {
+  if sha256.length() != 64 { return Err("invalid file sha256") }
+  if !drive_absolute(root_dir) || upload_name == "" || upload_name.contains("/") || upload_name == "." || upload_name == ".." {
+    return Err("invalid download destination")
+  }
+  let (status, sid, carry) = link.open_request("GET", "/spaces/" + group_url_encode(space) + "/files/" + group_url_encode(sha256), None, "")?
+  if status != 200 {
+    link.reset_stream(sid)
+    return Err("anchor answered " + status.to_string() + " for file")
+  }
+  let (root_fd, uploads_fd) = match open_pinned_uploads_dir(root_dir) {
+    Ok(fds) => fds
+    Err(e) => { link.reset_stream(sid); return Err(e) }
+  }
+  let tmp_name = ".part-" + clock_monotonic_us().to_string() + "-" + sid.to_string()
+  let hasher = crypto::Sha256::new()
+  let mut total = 0L
+  let mut first = true
+  if carry.length() > 0 {
+    total = carry.length().to_int64()
+    if total > GROUP_FILE_MOST {
+      link.reset_stream(sid)
+      let _ = hc_fs_close_root(uploads_fd)
+      let _ = hc_fs_close_root(root_fd)
+      return Err("downloaded file exceeds 512 MiB limit")
+    }
+    hasher.update(carry)
+    match write_nofollow_chunk(uploads_fd, tmp_name, 0L, carry, true) {
+      Ok(_) => { first = false }
+      Err(e) => { link.reset_stream(sid); let _ = hc_fs_close_root(uploads_fd); let _ = hc_fs_close_root(root_fd); return Err(e) }
+    }
+  }
+  while true {
+    let (chunk, ended) = match link.read_stream_chunk(sid) {
+      Ok(v) => v
+      Err(e) => {
+        if !first { let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0) }
+        let _ = hc_fs_close_root(uploads_fd)
+        let _ = hc_fs_close_root(root_fd)
+        return Err(e)
+      }
+    }
+    if chunk.length() > 0 {
+      let next_total = total + chunk.length().to_int64()
+      if next_total > GROUP_FILE_MOST {
+        link.reset_stream(sid)
+        if !first { let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0) }
+        let _ = hc_fs_close_root(uploads_fd)
+        let _ = hc_fs_close_root(root_fd)
+        return Err("downloaded file exceeds 512 MiB limit")
+      }
+      hasher.update(chunk)
+      match write_nofollow_chunk(uploads_fd, tmp_name, total, chunk, first) {
+        Ok(_) => { total = next_total; first = false }
+        Err(e) => {
+          link.reset_stream(sid)
+          if !first { let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0) }
+          let _ = hc_fs_close_root(uploads_fd)
+          let _ = hc_fs_close_root(root_fd)
+          return Err(e)
+        }
+      }
+    }
+    if ended { break }
+  }
+  if first {
+    match write_nofollow_chunk(uploads_fd, tmp_name, 0L, Bytes::new(0), true) {
+      Ok(_) => ()
+      Err(e) => { let _ = hc_fs_close_root(uploads_fd); let _ = hc_fs_close_root(root_fd); return Err(e) }
+    }
+  }
+  if crypto::bytes_to_hex(hasher.finalize()) != sha256 {
+    let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0)
+    let _ = hc_fs_close_root(uploads_fd)
+    let _ = hc_fs_close_root(root_fd)
+    return Err("downloaded file sha256 mismatch")
+  }
+  // connects_sys.c `hc_fs_stat` returns 1=regular, 2=dir, -2=ENOENT, -ELOOP(-40/-62)=symlink.
+  // Allow publishing ONLY when destination is absent (-2) or an existing regular file (1).
+  let dst_st = hc_fs_stat(uploads_fd, upload_name.as_cstr(), ptr_null(), ptr_null())
+  if dst_st != 1 && dst_st != -2 {
+    let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0)
+    let _ = hc_fs_close_root(uploads_fd)
+    let _ = hc_fs_close_root(root_fd)
+    return Err("refusing to overwrite directory or symlink at download destination")
+  }
+  if hc_fs_rename(uploads_fd, tmp_name.as_cstr(), upload_name.as_cstr()) != 0 {
+    let _ = hc_fs_unlink(uploads_fd, tmp_name.as_cstr(), 0)
+    let _ = hc_fs_close_root(uploads_fd)
+    let _ = hc_fs_close_root(root_fd)
+    return Err("failed to atomically publish downloaded file")
+  }
+  let _ = hc_fs_close_root(uploads_fd)
+  let _ = hc_fs_close_root(root_fd)
+  Ok(root_dir + "/uploads/" + upload_name)
+}
+
+pub fn group_mime_of(name : String) -> String {
+  let lo = http::ascii_lower(name)
+  if lo.ends_with(".png") { "image/png" }
+  else if lo.ends_with(".jpg") || lo.ends_with(".jpeg") { "image/jpeg" }
+  else if lo.ends_with(".gif") { "image/gif" }
+  else if lo.ends_with(".webp") { "image/webp" }
+  else if lo.ends_with(".svg") { "image/svg+xml" }
+  else if lo.ends_with(".pdf") { "application/pdf" }
+  else if lo.ends_with(".txt") { "text/plain" }
+  else if lo.ends_with(".md") { "text/markdown" }
+  else if lo.ends_with(".json") { "application/json" }
+  else if lo.ends_with(".csv") { "text/csv" }
+  else if lo.ends_with(".html") { "text/html" }
+  else if lo.ends_with(".mp4") { "video/mp4" }
+  else if lo.ends_with(".mov") { "video/quicktime" }
+  else if lo.ends_with(".webm") { "video/webm" }
+  else if lo.ends_with(".mp3") { "audio/mpeg" }
+  else if lo.ends_with(".zip") { "application/zip" }
+  else { "application/octet-stream" }
+}
+
+fn u16_be(b : Bytes, at : Int) -> Int { (b[at].to_int() << 8) | b[at + 1].to_int() }
+fn u16_le(b : Bytes, at : Int) -> Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+fn u32_be(b : Bytes, at : Int) -> Int {
+  (b[at].to_int() << 24) | (b[at + 1].to_int() << 16) | (b[at + 2].to_int() << 8) | b[at + 3].to_int()
+}
+
+// Matches `imageSize` in `station/src/group/surface.ts:1109-1148` (PNG, GIF, JPEG, WebP).
+pub fn group_image_size(b : Bytes) -> Option[(Int, Int)] {
+  let n = b.length()
+  if n >= 24 && b[0].to_int() == 0x89 && b[1].to_int() == 80 && b[2].to_int() == 78 && b[3].to_int() == 71 &&
+  b[12].to_int() == 73 && b[13].to_int() == 72 && b[14].to_int() == 68 && b[15].to_int() == 82 {
+    let w = u32_be(b, 16)
+    let h = u32_be(b, 20)
+    if w > 0 && h > 0 { return Some((w, h)) }
+    return None
+  }
+  if n >= 10 && b[0].to_int() == 71 && b[1].to_int() == 73 && b[2].to_int() == 70 && b[3].to_int() == 56 &&
+  (b[4].to_int() == 55 || b[4].to_int() == 57) && b[5].to_int() == 97 {
+    let w = u16_le(b, 6)
+    let h = u16_le(b, 8)
+    if w > 0 && h > 0 { return Some((w, h)) }
+    return None
+  }
+  if n >= 4 && b[0].to_int() == 0xff && b[1].to_int() == 0xd8 {
+    let mut i = 2
+    while i + 4 <= n {
+      if b[i].to_int() != 0xff { return None }
+      let m = b[i + 1].to_int()
+      if m == 0xff { i = i + 1; continue }
+      if m == 0x01 || (m >= 0xd0 && m <= 0xd8) { i = i + 2; continue }
+      if m == 0xd9 || m == 0xda { return None }
+      let len = u16_be(b, i + 2)
+      if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+        if i + 9 <= n {
+          let h = u16_be(b, i + 5)
+          let w = u16_be(b, i + 7)
+          if w > 0 && h > 0 { return Some((w, h)) }
+        }
+        return None
+      }
+      if len < 2 { return None }
+      i = i + 2 + len
+    }
+    return None
+  }
+  if n >= 30 && b[0].to_int() == 82 && b[1].to_int() == 73 && b[2].to_int() == 70 && b[3].to_int() == 70 &&
+  b[8].to_int() == 87 && b[9].to_int() == 69 && b[10].to_int() == 66 && b[11].to_int() == 80 {
+    let c0 = b[12].to_int()
+    let c1 = b[13].to_int()
+    let c2 = b[14].to_int()
+    let c3 = b[15].to_int()
+    if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 32 && b[23].to_int() == 0x9d && b[24].to_int() == 0x01 && b[25].to_int() == 0x2a {
+      let w = u16_le(b, 26) & 0x3fff
+      let h = u16_le(b, 28) & 0x3fff
+      if w > 0 && h > 0 { return Some((w, h)) }
+    } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 76 && b[20].to_int() == 0x2f {
+      let b0 = b[21].to_int()
+      let b1 = b[22].to_int()
+      let b2 = b[23].to_int()
+      let b3 = b[24].to_int()
+      let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+      let w = (bits & 0x3fff) + 1
+      let h = ((bits >> 14) & 0x3fff) + 1
+      if w > 0 && h > 0 { return Some((w, h)) }
+    } else if c0 == 86 && c1 == 80 && c2 == 56 && c3 == 88 {
+      let w = (b[24].to_int() | (b[25].to_int() << 8) | (b[26].to_int() << 16)) + 1
+      let h = (b[27].to_int() | (b[28].to_int() << 8) | (b[29].to_int() << 16)) + 1
+      if w > 0 && h > 0 { return Some((w, h)) }
+    }
+  }
+  None
+}
+
+pub fn group_url_encode(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let raw = s.to_bytes()
+  let sb = StringBuilder()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+    if unreserved {
+      sb.write_byte(b as Byte)
+    } else {
+      sb.write_string("%")
+      sb.write_string(hex.slice(b / 16, b / 16 + 1))
+      sb.write_string(hex.slice(b % 16, b % 16 + 1))
+    }
+  }
+  sb.to_string()
+}

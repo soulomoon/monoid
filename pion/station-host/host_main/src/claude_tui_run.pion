@@ -1,0 +1,238 @@
+// Production `claude-tui` entrypoint wiring `station_hooks_tui::ClaudeTuiIo` onto `TuiDriver`.
+
+import "builders_core"
+import "host_shim"
+import "station_hooks_tui"
+import "station_http"
+import "station_sys"
+
+fn run_claude_tui_os(argv : Array[String]) -> Int {
+  let os_name = station_sys::os_name()
+  let sep = if os_name == "win32" { "\\" } else { "/" }
+  let cur_cwd = station_sys::getcwd().unwrap_or(".")
+  let argv0 = if argv.length() > 0 { argv[0] } else { "" }
+  let self_exe = resolve_self_executable_with(argv0, cur_cwd, station_sys::env_get("PATH"), sep, os_name, station_sys::realpath, station_sys::is_executable)
+  let effective_argv = match rewrite_native_claude_tui_argv(argv, self_exe) {
+    Ok(a) => a
+    Err(e) => { let _ = host_shim::write_stderr((e + "\n").to_bytes()); return 1 }
+  }
+  let callback_script = resolve_claude_tui_callback_script(argv, cur_cwd, sep, station_sys::realpath)
+  let (is_hook_mode, is_mcp_mode, is_run_mode) = match station_hooks_tui::claude_tui_mode(effective_argv) {
+    Some(station_hooks_tui::ClaudeTuiMode::Hook) => (true, false, false)
+    Some(station_hooks_tui::ClaudeTuiMode::Mcp(_)) => (false, true, false)
+    Some(station_hooks_tui::ClaudeTuiMode::Run(_, _, _, _, _)) => (false, false, true)
+    None => (false, false, false)
+  }
+  if !is_hook_mode && !is_mcp_mode && !is_run_mode {
+    let _ = host_shim::write_stderr("claude-tui: <node> <runner> <claude> [args...]\n".to_bytes())
+    return 1
+  }
+  let shell_dir = station_sys::tmpdir() + "/stillfail-claude-tui-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  if !host_shim::start(shell_dir, true) {
+    let _ = host_shim::write_stderr("claude-tui: failed to start host shell\n".to_bytes())
+    return 1
+  }
+  let driver_box : Array[Option[TuiDriver]] = [None]
+  let host_tx = builders_core::MuxTransport::host()
+  let custom_tx = builders_core::MuxTransport::{
+    call_async: host_tx.call_async,
+    call_sync: host_tx.call_sync,
+    write_stdout_line: host_tx.write_stdout_line,
+    write_stdout_frame: host_tx.write_stdout_frame,
+    now_ms: host_tx.now_ms,
+    wall_ms: host_tx.wall_ms,
+    wait: fn(ms : Int64) -> Option[host_shim::HostEvent] {
+      match host_shim::wait(ms) {
+        None => None
+        Some(host_shim::HostEvent::ShellDone(d)) => Some(host_shim::HostEvent::ShellDone(d))
+        Some(other) => {
+          match driver_box[0] { Some(drv) => drv.handle_host_event(other, is_mcp_mode); None => () }
+          None
+        }
+      }
+    },
+  }
+  let mux = builders_core::ShellMux::new(custom_tx, start_stdin=false)
+  let drv = TuiDriver::{
+    mux: mux,
+    http_client: station_http::HttpClient::new(mux),
+    line_reader: host_shim::LineReader::new(TUI_MAX_STDIN_LINE_BYTES),
+    stdin_eof_seen: false,
+    stdin_fatal_err: false,
+    stdin_raw: [],
+    collect_raw_stdin: is_hook_mode,
+    next_mcp_req_id: 1,
+    mcp_id_to_key: Map::new(),
+    mcp_key_to_call: Map::new(),
+    mcp_aborted: Map::new(),
+    mcp_queue: [],
+    mcp_queue_head: 0,
+    notify: TuiNotifyState::{ seq: 0, active_seq: 0, done: true, failed: None, conn_id: -1, answer: [] },
+    hook_listen_id: -1,
+    hook_listen_port: 0,
+    hook_listen_done: false,
+    hook_listen_err: None,
+    hook_closed: false,
+    hook_conns: Map::new(),
+    hook_pending_writes: 0,
+    pty_child: None,
+    pty_exited: false,
+    sig_watching: false,
+    term_signal: 0,
+    term_grace_deadline_ms: 0L,
+    deadline_active: false,
+    deadline_gen: 0,
+    deadline_at_ms: 0L,
+    run_queue: [],
+    run_queue_head: 0,
+  }
+  driver_box[0] = Some(drv)
+  if is_run_mode { drv.sig_watching = station_sys::signal_watch(TUI_SIG_EVENT_ID) }
+  let io = station_hooks_tui::ClaudeTuiIo::{
+    env_get: station_sys::env_get,
+    random_uuid: hooks_os_uuid_v4,
+    read_stdin_all: fn() -> String {
+      while !drv.stdin_eof_seen { drv.step_once(100L, is_mcp_mode) }
+      host_byte_array_to_string(drv.stdin_raw)
+    },
+    write_stdout: fn(s : String) -> Unit { let _ = host_shim::write_stdout(s.to_bytes()) },
+    write_stderr: fn(s : String) -> Unit { let _ = host_shim::write_stderr(s.to_bytes()) },
+    notify_local_hook: fn(port : Int, payload_line : String) -> station_hooks_tui::HookNotifyResult {
+      drv.notify_local_hook_blocking(port, payload_line, is_mcp_mode)
+    },
+    mcp_http_start: fn(req_key : String, url : String, token : String, body : String) -> Unit {
+      let rid = drv.next_mcp_req_id
+      drv.next_mcp_req_id = drv.next_mcp_req_id + 1
+      let opts = station_http::FetchOptions::{
+        method: "POST",
+        url: url,
+        headers: [("content-type", "application/json"), ("authorization", "Bearer " + token)],
+        body: Some(body.to_bytes()),
+        timeout_ms: None,
+        stall_ms: None,
+        redirect: "error",
+        proxy: None,
+        ca_pem: None,
+        entry: None,
+      }
+      let call_id = drv.http_client.fetch_async(rid, opts)
+      drv.mcp_id_to_key.set(rid, req_key)
+      drv.mcp_key_to_call.set(req_key, call_id)
+    },
+    mcp_http_abort: fn(req_key : String) -> Unit {
+      drv.mcp_aborted.set(req_key, true)
+      match drv.mcp_key_to_call.get(req_key) { Some(call_id) => { let _ = drv.mux.cancel(call_id) }; None => () }
+    },
+    next_mcp_event: fn() -> Option[station_hooks_tui::McpEvent] {
+      while true {
+        match drv.pop_mcp() { Some(ev) => return Some(ev); None => () }
+        drv.step_once(50L, true)
+      }
+      None
+    },
+    listen_local_hook: fn() -> Result[Int, String] {
+      drv.hook_listen_done = false
+      drv.hook_listen_err = None
+      let _ = drv.mux.call_async_raw(builders_core::MuxToken::Tagged(0, TUI_TOK_HOOK_LISTEN, 0L), "tcp.listen", "{\"port\":0}", None)
+      // timer: bounded local loopback hook listener bind deadline (5s)
+      let deadline = host_shim::now_ms() + 5000L
+      while !drv.hook_listen_done && host_shim::now_ms() < deadline { drv.step_once(20L, false) }
+      if !drv.hook_listen_done { return Err("claude-tui: timed out binding local hook listener") }
+      match drv.hook_listen_err { Some(e) => Err(e); None => Ok(drv.hook_listen_port) }
+    },
+    close_local_hook: fn() -> Unit {
+      drv.hook_closed = true
+      if drv.hook_listen_id >= 0 {
+        let lid = drv.hook_listen_id
+        drv.hook_listen_id = -1
+        let _ = drv.mux.call_async_raw(builders_core::MuxToken::Tagged(lid, TUI_TOK_HOOK_LISTEN_CLOSE, 0L), "listen.close", "{\"id\":" + lid.to_string() + "}", None)
+      }
+      // timer: bounded drain of pending hook replies on shutdown (150ms)
+      let flush_end = host_shim::now_ms() + 150L
+      while drv.hook_pending_writes > 0 && host_shim::now_ms() < flush_end { drv.step_once(10L, false) }
+    },
+    reply_hook_conn: fn(conn_id : Int, accepted : Bool) -> Unit {
+      let _ = drv.hook_conns.remove(conn_id)
+      if accepted {
+        drv.hook_pending_writes = drv.hook_pending_writes + 1
+        let _ = drv.mux.call_async_raw(builders_core::MuxToken::Tagged(conn_id, TUI_TOK_HOOK_WRITE, 0L), "tcp.write", "{\"id\":" + conn_id.to_string() + "}", Some("ok\n".to_bytes()))
+      } else {
+        drv.send_hook_tcp_close(conn_id)
+      }
+    },
+    spawn_pty_relay: fn(runner : String, relay_args : Array[String], extra_env : Array[(String, String)]) -> Result[Unit, String] {
+      let opts = station_sys::SpawnOptions::{
+        program: runner,
+        args: relay_args,
+        env: Some(merge_env_overrides(station_sys::env_all(), extra_env)),
+        cwd: station_sys::getcwd().unwrap_or("."),
+        new_pgid: true,
+        strip_malloc_space_efficient: true,
+        pipe_stdin: true,
+        pipe_stdout: true,
+        pipe_stderr: true,
+      }
+      match station_sys::proc_spawn(TUI_PTY_EVENT_ID, opts) {
+        Ok(child) => { drv.pty_child = Some(child); Ok(()) }
+        Err(e) => Err(e)
+      }
+    },
+    pty_write: fn(data : Bytes) -> Unit {
+      match drv.pty_child { Some(child) => { let _ = child.write_stdin(data) }; None => () }
+    },
+    pty_close_stdin: fn() -> Unit {
+      match drv.pty_child { Some(child) => { let _ = child.close_stdin() }; None => () }
+    },
+    arm_deadline: fn(gen : Int, ms : Int) -> Unit {
+      drv.deadline_active = true
+      drv.deadline_gen = gen
+      // timer: TUI startup / submission acknowledgment deadline armed by TuiBridgeMachine
+      drv.deadline_at_ms = host_shim::now_ms() + ms.to_int64()
+    },
+    clear_deadline: fn() -> Unit { drv.deadline_active = false },
+    next_run_event: fn() -> Option[station_hooks_tui::TuiRunEvent] {
+      while true {
+        match drv.pop_run() { Some(ev) => return Some(ev); None => () }
+        let now = host_shim::now_ms()
+        if drv.term_signal != 0 && now >= drv.term_grace_deadline_ms { return None }
+        if drv.deadline_active && now >= drv.deadline_at_ms {
+          drv.deadline_active = false
+          return Some(station_hooks_tui::TuiRunEvent::DeadlineFired(drv.deadline_gen))
+        }
+        let mut wait_ms = 50L
+        if drv.deadline_active {
+          let rem = drv.deadline_at_ms - now
+          if rem < wait_ms { wait_ms = if rem <= 1L { 1L } else { rem } }
+        }
+        if drv.term_signal != 0 {
+          let rem = drv.term_grace_deadline_ms - now
+          if rem < wait_ms { wait_ms = if rem <= 1L { 1L } else { rem } }
+        }
+        drv.step_once(wait_ms, false)
+      }
+      None
+    },
+  }
+  let base_rc = station_hooks_tui::run_claude_tui_with_script(io, effective_argv, callback_script)
+  match drv.pty_child {
+    Some(child) => {
+      if !drv.pty_exited {
+        let _ = child.close_stdin()
+        let _ = child.kill(if drv.term_signal != 0 { station_sys::SIG_KILL } else { station_sys::SIG_TERM }, true)
+      }
+      let _ = child.close()
+      drv.pty_child = None
+    }
+    None => ()
+  }
+  if drv.sig_watching {
+    let _ = station_sys::signal_unwatch()
+    drv.sig_watching = false
+  }
+  driver_box[0] = None
+  host_shim::stop()
+  let _ = station_sys::rmdir(shell_dir)
+  if drv.term_signal != 0 { return 128 + drv.term_signal }
+  if drv.stdin_fatal_err && base_rc == 0 { return 1 }
+  base_rc
+}

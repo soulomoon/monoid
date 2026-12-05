@@ -1,9 +1,9 @@
-// What the TypeScript station made of each runtime's output before the MoonBit program read it (station/mb/src/claude,
-// mb/src/dsh, mb/src/cursor, mb/src/acp; mb/src/reader/agents_own.mbt): live.ts's `LiveFrom*`, claude.ts `turnAfter`,
+// What the TypeScript station made of each runtime's output before the reader read it (stillfail-pion,
+// stillfail-pion): live.ts's `LiveFrom*`, claude.ts `turnAfter`,
 // and what dsh.ts, cursor.ts and acp.ts (with agy.ts, grok.ts, hermes.ts) did of a line as it was heard and of a
 // crash's lines read again, as they were, with what acp.ts's KeptTranscript wrote told as the program tells it
 // (`kept`). The tests hold the program to them (test/runtime-cases.ts writes what these say of each case as
-// station/mb/src/{dsh,cursor,acp}/as_typescript_said_test.mbt; test/mb-dsh.test.ts, mb-cursor.test.ts, mb-acp.test.ts
+// stillfail-pion; test/mb-dsh.test.ts, mb-cursor.test.ts, mb-acp.test.ts
 // hold that file to these).
 import type { LiveEvent } from "../../src/agents/runtime.ts";
 import { TOOL_SERVERS, failureOf, stationTool, unreachable, type FailureReason, type PlanItem, type TurnOutcome } from "../../src/agents/runtime.ts";
@@ -546,8 +546,8 @@ const ENDED = new Set(["completed", "failed", "killed", "stopped"]);
 const RENEW_ATTEMPTS = 2;
 
 /// Where the turn stands after a frame, as a station reads again what the one before it had handled when it crashed
-/// (`crashed`): what the frames say as they come (the turn's events, its outcome) is the MoonBit program's to tell
-/// (mb/src/claude `on_frame`), none of it here. `now`: when a task it tells of starts.
+/// (`crashed`): what the frames say as they come (the turn's events, its outcome) is the reader's to tell
+/// (stillfail-pion `on_frame`), none of it here. `now`: when a task it tells of starts.
 export function turnAfter(frame: Json, turn: Turn, now: () => number = wall.now) {
   const kind = typeof frame?.type === "string" ? frame.type : "";
   const subtype = typeof frame?.subtype === "string" ? frame.subtype : "";
@@ -589,7 +589,7 @@ export function turnAfter(frame: Json, turn: Turn, now: () => number = wall.now)
 // ── what a line did to a session, as the drivers heard it ───────────────────────────────────────────────────────
 
 /// What a line of a session's output came to: the runtime's events, and whether the driver read it as an answer of its
-/// own (a line the program gives Node: mb agents_own.mbt).
+/// own (a line the program gives Node: stillfail-pion).
 export type Said = { events: Json[]; node: boolean };
 
 const live = (event: LiveEvent): Json => ({ type: "live", event });
@@ -752,6 +752,8 @@ const AGY_TERMINATED = "⚠ agent execution terminated due to error.";
 const AGY_EXECUTOR_ERROR = "⚠ agent executor error:";
 const AGY_UNAUTHENTICATED = "⚠ unauthenticated (code 401):";
 const AGY_VERIFICATION_REQUIRED = "⚠ verification required";
+const AGY_QUOTA_REACHED = ["⚠ individual quota reached", "⚠ third-party quota reached"];
+const AGY_LOCATION_REFUSED = "user location is not supported";
 const AGY_PERMISSION_DENIED = "⚠ permission '";
 const AGY_UNABLE_TO_SUBMIT = "⚠ unable to submit request";
 export function noticeFailure(said: string): FailureReason | null {
@@ -765,6 +767,8 @@ export function noticeFailure(said: string): FailureReason | null {
   }
   if (lower.startsWith(AGY_UNAUTHENTICATED)) return "auth";
   if (lower.startsWith(AGY_VERIFICATION_REQUIRED)) return "auth";
+  if (AGY_QUOTA_REACHED.some((prefix) => lower.startsWith(prefix))) return acpClassify("agy", last);
+  if (lower.startsWith("⚠") && lower.includes(AGY_LOCATION_REFUSED)) return "refused";
   if (!text.startsWith("⚠") || text.includes("\n")) return null;
   if (lower.startsWith(AGY_PERMISSION_DENIED) && lower.includes("denied")) return "auth";
   if (lower.startsWith(AGY_UNABLE_TO_SUBMIT)) return "other";
@@ -777,6 +781,15 @@ export function agyUpdate(update: Json): Json {
   if (update?.sessionUpdate !== "tool_call" || typeof update.title !== "string") return update;
   for (const server of TOOL_SERVERS) {
     const prefix = `Run mcp_${server}_`;
+    if (update.title.startsWith(prefix)) return { ...update, title: `mcp__${server}__${update.title.slice(prefix.length)}` };
+  }
+  return update;
+}
+/// kiro.ts: Kiro CLI names an MCP tool `Running: @<server>/<tool>`.
+export function kiroUpdate(update: Json): Json {
+  if (update?.sessionUpdate !== "tool_call" || typeof update.title !== "string") return update;
+  for (const server of TOOL_SERVERS) {
+    const prefix = `Running: @${server}/`;
     if (update.title.startsWith(prefix)) return { ...update, title: `mcp__${server}__${update.title.slice(prefix.length)}` };
   }
   return update;
@@ -814,6 +827,7 @@ export class AcpReference {
   session = "";
   loading = true;
   private loadReplayGuard = false;
+  private stageKept = false;
   private guardStartedAt: number | null = null;
   private stagedKept: Json[] = [];
   live = new LiveFromAcp();
@@ -832,24 +846,32 @@ export class AcpReference {
   }
 
   opened(resumed = false) {
-    if (this.loading && this.flavor === "agy" && resumed) this.loadReplayGuard = true;
+    if (this.loading && this.flavor === "agy" && resumed) {
+      this.loadReplayGuard = true;
+      this.stageKept = true;
+    }
     this.loading = false;
   }
 
   private emitKept(line: Json, events: Json[]) {
-    if (this.loadReplayGuard && this.guardStartedAt !== null) this.stagedKept.push({ type: "kept", line });
+    if (this.stageKept && this.guardStartedAt !== null) this.stagedKept.push({ type: "kept", line });
     else events.push({ type: "kept", line });
   }
 
-  private flushStaged(events: Json[]) {
+  private flushStagedKept(events: Json[]) {
     for (const e of this.stagedKept) events.push(e);
     this.stagedKept = [];
-    this.loadReplayGuard = false;
+    this.stageKept = false;
     this.guardStartedAt = null;
   }
 
+  private flushStaged(events: Json[]) {
+    this.flushStagedKept(events);
+    this.loadReplayGuard = false;
+  }
+
   private normalized(update: Json) {
-    return this.flavor === "agy" ? agyUpdate(update) : this.flavor === "hermes" ? hermesUpdate(update) : update;
+    return this.flavor === "agy" ? agyUpdate(update) : this.flavor === "hermes" ? hermesUpdate(update) : this.flavor === "kiro" ? kiroUpdate(update) : update;
   }
 
   private endsTurn(id: unknown): id is string {
@@ -896,11 +918,11 @@ export class AcpReference {
       return;
     }
     if (!this.turn.busy && turnStep(update) && !this.unprompted(events)) return;
-    if (this.loadReplayGuard) {
-      if (this.guardStartedAt !== null && this.now() - this.guardStartedAt >= 5000) this.flushStaged(events);
+    if (this.stageKept) {
+      if (this.guardStartedAt !== null && this.now() - this.guardStartedAt >= 5000) this.flushStagedKept(events);
       else if (this.guardStartedAt === null && this.turn.busy) this.guardStartedAt = this.now();
-      if (update?.sessionUpdate === "usage_update") this.flushStaged(events);
     }
+    if (this.loadReplayGuard && update?.sessionUpdate === "usage_update") this.flushStaged(events);
     const done = this.track(update);
     if (update?.sessionUpdate === "agent_message_chunk") {
       if (typeof update.content?.text === "string") this.saidLast += update.content.text;
@@ -981,6 +1003,7 @@ export class AcpReference {
     if (failed !== null) outcome = { kind: "failed", reason: failed, message: chars(said.slice(said.lastIndexOf("\n") + 1).trim(), 1000) };
     if (this.flavor === "agy" && this.loadReplayGuard && !this.turn.aborting && this.turn.steering.length === 0 && outcome.kind === "completed" && !hasTurnUsage(answer)) {
       this.loadReplayGuard = false;
+      this.stageKept = false;
       this.guardStartedAt = null;
       this.stagedKept = [];
       this.said = null;
@@ -1011,7 +1034,7 @@ export class AcpReference {
     this.saidLast = "";
     this.turn.owner = owner;
     this.user(text, false, events);
-    if (this.loadReplayGuard) this.guardStartedAt = this.now();
+    if (this.stageKept) this.guardStartedAt = this.now();
     for (const event of this.live.prompted()) events.push(live(event));
     return events;
   }
@@ -1021,6 +1044,7 @@ export class AcpReference {
     this.turn.busy = true;
     this.saidLast = "";
     this.turn.owner = owner;
+    if (this.stageKept) this.guardStartedAt = this.now();
     for (const event of this.live.prompted()) events.push(live(event));
     return events;
   }
@@ -1096,7 +1120,7 @@ export class AcpReference {
     return { session: this.session, turn: this.turn, live: this.state(), opened, usages };
   }
 
-  /// What a station taking it up goes on from (mb/src/acp `Session::state`).
+  /// What a station taking it up goes on from (stillfail-pion `Session::state`).
   state(): Json {
     return {
       live: this.live.state(),

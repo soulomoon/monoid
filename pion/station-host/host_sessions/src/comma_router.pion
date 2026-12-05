@@ -1,0 +1,741 @@
+import "base_codec"
+import "host_connects"
+import "http"
+import "js_json"
+import "jscase"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Comma workspace metadata builder, owner activity quantization, Router `task.read`/`task.say`,
+// and inbound `task.file` attachment download wiring.
+
+let COMMA_MAX_WORKSPACE_STATIONS : Int = 100
+let COMMA_OWNER_ACTIVE_BUCKET_MS : Int64 = 30000L
+
+fn quantize_owner_active_ms(at_ms : Int64) -> Option[Int64] {
+  if at_ms <= 0L { return None }
+  let bucket = (at_ms / COMMA_OWNER_ACTIVE_BUCKET_MS) * COMMA_OWNER_ACTIVE_BUCKET_MS
+  if bucket > 0L { Some(bucket) } else { None }
+}
+
+// Builds `capabilities.stillfail_workspace` object `{ id, name, station, emoji?, icon?, stations }`
+// aligned 1:1 with `workspaceMetaOf` in `station/src/comma/surface.ts:214-248`.
+fn comma_workspace_meta_json(w : World, data : String, connect_ws : String) -> Option[base_codec::Json] {
+  let cloud = match disk_json(w, data + "/mesh/cloud.json") {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let home = field(cloud, "workspace").trim()
+  if home == "" || !matches_null(prop(cloud, "removed_at")) { return None }
+  let target_ws = if connect_ws != "" { connect_ws } else { home }
+  let self_id = field(cloud, "station").trim()
+  let fallback_host = station_sys::hostname()
+  let mut ws_obj = cloud
+  if target_ws != home {
+    let mut found = false
+    match prop(cloud, "joined") {
+      Arr(members) => {
+        for m in members {
+          if field(m, "workspace").trim() == target_ws {
+            ws_obj = m
+            found = true
+            break
+          }
+        }
+      }
+      _ => ()
+    }
+    if !found { return None }
+  }
+  let raw_self = field(ws_obj, "name").trim()
+  let self_name = if raw_self != "" { raw_self } else if fallback_host != "" { fallback_host } else { "stillfail" }
+  let ws_name = field(ws_obj, "workspace_name").trim()
+  let ws_emoji = field(ws_obj, "workspace_emoji").trim()
+  let ws_icon = field(ws_obj, "workspace_icon").trim()
+  let seen : Map[String, Int] = Map::new()
+  let stations : Array[(String, String)] = []
+  match prop(ws_obj, "peers") {
+    Arr(peers) => {
+      for p in peers {
+        let pid = field(p, "id").trim()
+        if pid == "" || seen.get(pid).is_some() { continue }
+        let pname = field(p, "name").trim()
+        seen.set(pid, stations.length())
+        stations.push((pid, if pname != "" { pname } else { pid }))
+      }
+    }
+    _ => ()
+  }
+  if self_id != "" {
+    match seen.get(self_id) {
+      Some(idx) => { stations[idx] = (self_id, self_name) }
+      None => stations.push((self_id, self_name))
+    }
+  }
+  let final_stations : Array[base_codec::Json] = []
+  let cap = if stations.length() > COMMA_MAX_WORKSPACE_STATIONS { COMMA_MAX_WORKSPACE_STATIONS } else { stations.length() }
+  let mut has_self = false
+  for i in 0..<cap {
+    let pair = stations[i]
+    if pair.0 == self_id { has_self = true }
+    final_stations.push(base_codec::json_obj([
+      ("id", base_codec::json_str(pair.0)),
+      ("name", base_codec::json_str(pair.1)),
+    ]))
+  }
+  if self_id != "" && !has_self && final_stations.length() == COMMA_MAX_WORKSPACE_STATIONS {
+    final_stations[COMMA_MAX_WORKSPACE_STATIONS - 1] = base_codec::json_obj([
+      ("id", base_codec::json_str(self_id)),
+      ("name", base_codec::json_str(self_name)),
+    ])
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(target_ws)),
+    ("name", base_codec::json_str(ws_name)),
+    ("station", base_codec::json_str(self_name)),
+  ]
+  if ws_emoji != "" { fields.push(("emoji", base_codec::json_str(ws_emoji))) }
+  if ws_icon != "" { fields.push(("icon", base_codec::json_str(ws_icon))) }
+  fields.push(("stations", base_codec::json_arr(final_stations)))
+  Some(base_codec::json_obj(fields))
+}
+
+fn parse_chat_ref(ref_str : String) -> Option[(Int64, Option[String])] {
+  let s = ref_str.trim()
+  if s == "" { return None }
+  let at_idx = s.index_of("@")
+  let (num_str, st_opt) = if at_idx >= 0 {
+    let st = s.slice(at_idx + 1, s.length()).trim()
+    (s.slice(0, at_idx), if st != "" { Some(st) } else { None })
+  } else {
+    (s, None)
+  }
+  match base_codec::parse_int64_str(num_str) {
+    Some(tid) if tid > 0L => Some((tid, st_opt))
+    _ => None
+  }
+}
+
+fn self_station_id(w : World, data : String) -> String {
+  match disk_json(w, data + "/mesh/cloud.json") {
+    Ok(cloud) => field(cloud, "station").trim()
+    Err(_) => ""
+  }
+}
+
+fn comma_outflow_files(att_val : base_codec::Json) -> Option[base_codec::Json] {
+  let items = match readops_core::json_list(att_val, readops_core::parse_attachment) {
+    Arr(xs) => xs
+    _ => return None
+  }
+  if items.length() == 0 { return None }
+  let files : Array[base_codec::Json] = []
+  for item in items {
+    match (readops_core::json_val(item, "name"), readops_core::json_val(item, "size")) {
+      (Some(Str(name)), Some(size)) => {
+        let f : Array[(String, base_codec::Json)] = [
+          ("name", base_codec::json_str(name)),
+          ("size", size),
+        ]
+        match readops_core::json_val(item, "width") { Some(wv) => f.push(("width", wv)); None => () }
+        match readops_core::json_val(item, "height") { Some(hv) => f.push(("height", hv)); None => () }
+        files.push(base_codec::json_obj(f))
+      }
+      _ => ()
+    }
+  }
+  if files.length() > 0 { Some(base_codec::json_arr(files)) } else { None }
+}
+
+fn valid_router_email(raw : String) -> Option[String] {
+  let s = jscase::lower(jscase::trim(raw))
+  let at = s.index_of("@")
+  if at <= 0 || at >= s.length() - 1 || js_json::utf16_len(s) > 200 || s.contains(":") { return None }
+  if s.slice(at + 1, s.length()).contains("@") { return None }
+  for u in js_json::utf16_units(s) {
+    if jscase::is_space(u) { return None }
+  }
+  Some(s)
+}
+
+fn verify_thread_all_members_in_ws(
+  t : sql_db::Db,
+  tid : Int64,
+  home_ws : String,
+  eff_ws : String,
+) -> Result[Array[String], sql_db::SqlError] {
+  let rows = t.all(
+    "SELECT m.session, m.left_at, s.key AS skey, s.ws, COALESCE(s.archived_by,'') AS archived_by FROM thread_sessions m LEFT JOIN sessions s ON s.key=m.session WHERE m.thread=?1 ORDER BY m.joined_at ASC",
+    [sql_db::int64_to_json(tid)],
+  )?
+  if rows.length() == 0 { return Err(reject("no such chat of the workspace")) }
+  let targets : Array[String] = []
+  for r in rows {
+    if text_column(r, "skey") == "" { return Err(reject("no such chat of the workspace")) }
+    let sws = text_column(r, "ws")
+    let member_ws = if sws != "" { sws } else { home_ws }
+    if member_ws != eff_ws { return Err(reject("no such chat of the workspace")) }
+    let left_is_null = match sql_db::row_val(r, "left_at") { Null => true; _ => false }
+    if left_is_null && text_column(r, "archived_by") != "manual" {
+      targets.push(text_column(r, "session"))
+    }
+  }
+  Ok(targets)
+}
+
+fn find_pending_card(t : sql_db::Db, tid : Int64) -> Result[Option[(Int64, String, base_codec::Json, Option[base_codec::Json])], sql_db::SqlError] {
+  let row = match t.first(
+    "SELECT p.n, e.author, e.ts, e.card, e.options FROM pending_cards p JOIN entries e ON e.thread=p.thread AND e.n=p.n WHERE p.thread=?1 AND e.kind='message' LIMIT 1",
+    [sql_db::int64_to_json(tid)],
+  )? {
+    Some(r) => r
+    None => return Ok(None)
+  }
+  let n = row_id(row, "n")?
+  let card_opt = readops_core::card_of(sql_db::row_val(row, "card"), sql_db::row_val(row, "options"))
+  Ok(Some((n, text_column(row, "author"), sql_db::row_val(row, "ts"), card_opt)))
+}
+
+fn match_silent_close_option(card_opt : Option[base_codec::Json], text : String) -> Option[String] {
+  let c = match card_opt { Some(v) => v; None => return None }
+  if field(c, "type") != "options" { return None }
+  let want = text.trim()
+  if want == "" { return None }
+  let opts = match base_codec::json_get(c, "options") { Some(Arr(xs)) => xs; _ => return None }
+  for o in opts {
+    if field(o, "action") == "close" && field(o, "label").trim() == want {
+      return Some(want)
+    }
+  }
+  None
+}
+
+fn comma_project_card(
+  db : sql_db::Db,
+  tid : Int64,
+  n : Int64,
+  card_val : base_codec::Json,
+  options_val : base_codec::Json,
+) -> Option[base_codec::Json] {
+  let projected = readops_usage::outflow_card(readops_core::card_of(card_val, options_val))
+  match projected {
+    Some(Obj(card_fields)) => {
+      let choice = match db.first("SELECT option FROM card_choices WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)]) {
+        Ok(Some(cr)) => { let s = text_column(cr, "option").trim(); if s != "" { Some(s) } else { None } }
+        _ => None
+      }
+      let is_closed = if choice.is_some() { true } else {
+        match db.first("SELECT 1 FROM closed_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)]) {
+          Ok(Some(_)) => true
+          _ => false
+        }
+      }
+      if is_closed {
+        let out_card : Array[(String, base_codec::Json)] = []
+        for pair in card_fields { out_card.push(pair) }
+        out_card.push(("closed", base_codec::json_bool(true)))
+        match choice { Some(opt) => out_card.push(("choice", base_codec::json_str(opt))); None => () }
+        Some(base_codec::json_obj(out_card))
+      } else {
+        Some(base_codec::json_obj(card_fields))
+      }
+    }
+    other => other
+  }
+}
+
+let COMMA_LEGACY_READ_PAGES : Int = 8
+let COMMA_LEGACY_READ_ROWS : Int = 100
+
+fn project_outflow_entry(entry : base_codec::Json, n : Int64) -> base_codec::Json {
+  let ak = field(entry, "authorKind")
+  let author_kind = if ak != "" { ak } else { field(entry, "author_kind") }
+  let person_name = match base_codec::json_get(entry, "person") {
+    Some(Obj(pfs)) => {
+      let po = base_codec::json_obj(pfs)
+      let nm = field(po, "name").trim()
+      if nm != "" { nm } else { field(po, "email").trim() }
+    }
+    _ => ""
+  }
+  let author = if person_name != "" { person_name } else { field(entry, "author") }
+  let at_val = match base_codec::json_get(entry, "at") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let mf : Array[(String, base_codec::Json)] = [
+    ("seq", base_codec::json_num(n.to_double())),
+    ("author_kind", base_codec::json_str(author_kind)),
+    ("author", base_codec::json_str(author)),
+    ("text", base_codec::json_str(field(entry, "text"))),
+    ("at", base_codec::json_num(at_val.to_double())),
+  ]
+  match base_codec::json_get(entry, "card") {
+    Some(Obj(cfs)) => mf.push(("card", base_codec::json_obj(cfs)))
+    _ => ()
+  }
+  match base_codec::json_get(entry, "files") {
+    Some(Arr(fs)) if fs.length() > 0 => mf.push(("files", base_codec::json_arr(fs)))
+    _ => ()
+  }
+  base_codec::json_obj(mf)
+}
+
+// P1-4: bounded continuation for peer `outflow.read` aligned 1:1 with `station/src/comma/chats.ts:64-108`.
+fn forward_peer_outflow_page(
+  remoting : Remoting,
+  eff_ws : String,
+  st : String,
+  tid : Int64,
+  cursor : Int64,
+  limit : Int,
+  page_num : Int,
+  acc_msgs : Array[base_codec::Json],
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let req_limit = if page_num == 1 { limit } else { COMMA_LEGACY_READ_ROWS }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("outflow.read")),
+    ("workspace", base_codec::json_str(eff_ws)),
+    ("op", base_codec::json_str("outflowMessages")),
+    ("args", base_codec::json_obj([
+      ("thread", base_codec::json_num(tid.to_double())),
+      ("after", base_codec::json_num(cursor.to_double())),
+      ("limit", base_codec::json_int(req_limit)),
+      ("messagesOnly", base_codec::json_bool(true)),
+    ])),
+    ("whole", base_codec::json_bool(true)),
+  ])
+  remoting.ask(Some(eff_ws), st, req, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    let txt = match ans {
+      Ok(pa) => match pa.raw { Some(s) => s; None => pa.result }
+      Err(e) => { let _ = reply_ch.send(Err(e)); return }
+    }
+    let got = match base_codec::json_parse(txt) {
+      Ok(Null) => { let _ = reply_ch.send(Err("no such chat of the workspace")); return }
+      Ok(Obj(fs)) => base_codec::json_obj(fs)
+      _ => { let _ = reply_ch.send(Err("that station's message answer is incomplete")); return }
+    }
+    let raw_msgs = match base_codec::json_get(got, "messages") {
+      Some(Arr(xs)) => xs
+      _ => { let _ = reply_ch.send(Err("that station's message answer is incomplete")); return }
+    }
+    let last_n = match base_codec::json_get(got, "last") {
+      Some(Num(d, _)) if d >= 0.0 && d.to_int64().to_double() == d => d.to_int64()
+      _ => { let _ = reply_ch.send(Err("that station's message answer is incomplete")); return }
+    }
+    let msgs_only = match base_codec::json_get(got, "messagesOnly") { Some(Bool(true)) => true; _ => false }
+    let more = match base_codec::json_get(got, "more") {
+      None => false
+      Some(Bool(b)) => b
+      _ => { let _ = reply_ch.send(Err("that station's message answer is incomplete")); return }
+    }
+    if msgs_only && (base_codec::json_get(got, "more").is_none() || (more && raw_msgs.length() == 0)) {
+      let _ = reply_ch.send(Err("that station's message answer is incomplete"))
+      return
+    }
+    if page_num > 1 && last_n < cursor {
+      let _ = reply_ch.send(Err("that station's message answer is incomplete"))
+      return
+    }
+    let mut previous = cursor
+    for entry in raw_msgs {
+      let n = match base_codec::json_get(entry, "n") {
+        Some(Num(d, _)) if d >= 0.0 && d.to_int64().to_double() == d => d.to_int64()
+        _ => { let _ = reply_ch.send(Err("that station's message answer is incomplete")); return }
+      }
+      let kind = field(entry, "kind")
+      if n <= previous || n > last_n || (msgs_only && kind != "message") {
+        let _ = reply_ch.send(Err("that station's message answer is incomplete"))
+        return
+      }
+      previous = n
+      if (kind == "" || kind == "message") && acc_msgs.length() < limit {
+        acc_msgs.push(project_outflow_entry(entry, n))
+      }
+    }
+    if !msgs_only && more && acc_msgs.length() < limit {
+      if previous <= cursor {
+        let _ = reply_ch.send(Err("that station's message cursor does not continue"))
+        return
+      }
+      if page_num >= COMMA_LEGACY_READ_PAGES {
+        if acc_msgs.length() == 0 {
+          let _ = reply_ch.send(Err("that station needs an update to read past these edits"))
+          return
+        }
+      } else {
+        forward_peer_outflow_page(remoting, eff_ws, st, tid, previous, limit, page_num + 1, acc_msgs, reply_ch)
+        return
+      }
+    }
+    let title_v = match base_codec::json_get(got, "title") { Some(Str(s)) if s != "" => base_codec::json_str(s); _ => base_codec::json_null() }
+    let _ = reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
+      ("title", title_v),
+      ("messages", base_codec::json_arr(acc_msgs)),
+      ("through", base_codec::json_num(last_n.to_double())),
+    ]))))
+  })
+}
+
+// Handles `task.read` locally or forwards to a peer station via `remoting.ask` (`outflow.read`).
+fn handle_comma_router_read(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  remoting : Remoting,
+  connect_id : String,
+  connect_ws : String,
+  task_ref : String,
+  after : Int64,
+  limit : Int,
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let target_ws = match verify_comma_connect_scope(w, data, connect_id, connect_ws) {
+    Ok(v) => v
+    Err(e) => { let _ = reply_ch.send(Err(e)); return }
+  }
+  let (tid, st_opt) = match parse_chat_ref(task_ref) {
+    Some(v) => v
+    None => { let _ = reply_ch.send(Err("no such chat")); return }
+  }
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  match st_opt {
+    Some(st) if st != self_station_id(w, data) => {
+      forward_peer_outflow_page(remoting, eff_ws, st, tid, after, limit, 1, [], reply_ch)
+      return
+    }
+    _ => ()
+  }
+  let th_row = match db.first(
+    "SELECT t.id, t.title FROM threads t JOIN sessions s ON s.key=t.home WHERE t.id=?1 AND COALESCE(s.ws,?2)=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+    [sql_db::int64_to_json(tid), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
+  ) {
+    Ok(Some(r)) => r
+    Ok(None) => { let _ = reply_ch.send(Err("no such chat of the workspace")); return }
+    Err(e) => { let _ = reply_ch.send(Err(e.message)); return }
+  }
+  let title = text_column(th_row, "title")
+  let rows = match db.all(
+    "SELECT n, author_kind, author, text, quotes, at, card, options, attachments FROM entries WHERE thread=?1 AND kind='message' AND n>?2 ORDER BY n ASC LIMIT ?3",
+    [sql_db::int64_to_json(tid), sql_db::int64_to_json(after), base_codec::json_int(limit)],
+  ) {
+    Ok(xs) => xs
+    Err(e) => { let _ = reply_ch.send(Err(e.message)); return }
+  }
+  let last_n = match db.first(
+    "SELECT COALESCE(MAX(n), 0) AS last_n FROM entries WHERE thread=?1",
+    [sql_db::int64_to_json(tid)],
+  ) {
+    Ok(Some(r)) => match sql_db::row_val(r, "last_n") { Num(d, _) => d.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let msgs : Array[base_codec::Json] = []
+  for r in rows {
+    let n = match sql_db::row_val(r, "n") { Num(d, _) => d.to_int64(); _ => 0L }
+    let at_val = match sql_db::row_val(r, "at") { Num(d, _) => d.to_int64(); _ => 0L }
+    let mf : Array[(String, base_codec::Json)] = [
+      ("seq", base_codec::json_num(n.to_double())),
+      ("author_kind", base_codec::json_str(text_column(r, "author_kind"))),
+      ("author", base_codec::json_str(text_column(r, "author"))),
+      ("text", readops_usage::outflow_text(base_codec::json_str(text_column(r, "text")), sql_db::row_val(r, "quotes"))),
+      ("at", base_codec::json_num(at_val.to_double())),
+    ]
+    match comma_project_card(db, tid, n, sql_db::row_val(r, "card"), sql_db::row_val(r, "options")) {
+      Some(c) => mf.push(("card", c))
+      None => ()
+    }
+    match comma_outflow_files(sql_db::row_val(r, "attachments")) {
+      Some(files) => mf.push(("files", files))
+      None => ()
+    }
+    msgs.push(base_codec::json_obj(mf))
+  }
+  let _ = reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("title", if title != "" { base_codec::json_str(title) } else { base_codec::json_null() }),
+    ("messages", base_codec::json_arr(msgs)),
+    ("through", base_codec::json_num(last_n.to_double())),
+  ]))))
+}
+
+fn comma_router_say_in_db(
+  db : sql_db::Db,
+  data : String,
+  eff_ws : String,
+  tid : Int64,
+  connect_id : String,
+  scope_key : String,
+  text : String,
+  scoped_key : String,
+  requester : String,
+  close_card : Bool,
+  expected_card_seq : Option[Int64],
+  requester_email : String,
+  now : Int64,
+) -> Result[(Int64, Bool, Option[Int64]), String] {
+  let home_ws = home_ws_from_disk(data)
+  let valid_email = valid_router_email(requester_email)
+  let author = "slack:" + connect_id + ":" + requester
+  let mut should_deliver = false
+  let mut complete_once_id : Option[Int64] = None
+  let mut silent_closed = false
+  let seq_res = db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    if scoped_key != "" {
+      match t.first("SELECT id, thread, n, pending FROM comma_router_once WHERE key=?1 LIMIT 1", [base_codec::json_str(scoped_key)])? {
+        Some(prev) => {
+          let prev_id = row_id(prev, "id")?
+          let prev_tid = row_id(prev, "thread")?
+          let prev_n = row_id(prev, "n")?
+          let prev_pending = row_id(prev, "pending")?
+          if prev_tid != tid { return Err(reject("Router key already used on another chat")) }
+          if prev_pending == 2L { return Err(reject("the Router's write has expired")) }
+          if prev_pending != 0L {
+            let cur_targets = verify_thread_all_members_in_ws(t, prev_tid, home_ws, eff_ws)?
+            let trows = t.all("SELECT session FROM comma_router_once_targets WHERE id=?1 ORDER BY position", [sql_db::int64_to_json(prev_id)])?
+            for tr in trows {
+              let sess = text_column(tr, "session")
+              if cur_targets.contains(sess) {
+                let _ = t.run(
+                  "INSERT OR IGNORE INTO deliveries(thread, n, session, delivered_at) VALUES(?1, ?2, ?3, NULL)",
+                  [sql_db::int64_to_json(prev_tid), sql_db::int64_to_json(prev_n), base_codec::json_str(sess)],
+                )?
+              }
+            }
+            should_deliver = true
+            complete_once_id = Some(prev_id)
+          }
+          return Ok(prev_n)
+        }
+        None => match comma_said_lookup(data, eff_ws, home_ws, scoped_key) {
+          Ok(Some(prev_n)) => return Ok(prev_n)
+          Ok(None) => ()
+          Err(e) => return Err(reject(e))
+        }
+      }
+    }
+    let targets = verify_thread_all_members_in_ws(t, tid, home_ws, eff_ws)?
+    let pending = find_pending_card(t, tid)?
+    let close_opt = match pending { Some((_, _, _, copt)) => match_silent_close_option(copt, text); None => None }
+    if close_opt.is_some() || close_card {
+      let closed_n = match expected_card_seq {
+        Some(want) => match pending {
+          Some((pn, pauthor, pts, _)) if pn == want => match close_opt {
+            Some(chosen_label) => {
+              let at_j = sql_db::int64_to_json(now)
+              let chosen_j = base_codec::json_str(chosen_label)
+              let who_j = base_codec::json_str(author)
+              let _ = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?3,?4)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(pn), who_j, at_j])?
+              let _ = t.run("INSERT OR REPLACE INTO card_choices(thread,n,session,ts,viewer,option,at) VALUES(?1,?2,?3,?4,?5,?6,?7)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(pn), base_codec::json_str(pauthor), pts, who_j, chosen_j, at_j])?
+              let _ = t.run("UPDATE turns SET declared=CASE WHEN ended_at IS NULL THEN declared ELSE 'final' END,need=?1,wait_seconds=NULL WHERE id=(SELECT id FROM turns WHERE session_key=?2 ORDER BY started_at DESC LIMIT 1) AND about_thread=?3 AND about_n=?4 AND declared IN ('need_human','block','need_help','need_decision')", [chosen_j, base_codec::json_str(pauthor), sql_db::int64_to_json(tid), sql_db::int64_to_json(pn)])?
+              pn
+            }
+            None => return Err(reject("stale_card: choice does not match pending card"))
+          }
+          _ => return Err(reject("stale_card: the card is no longer pending"))
+        }
+        None => match (pending, close_opt) {
+          (Some((pn, pauthor, pts, _)), Some(chosen_label)) => {
+            let at_j = sql_db::int64_to_json(now)
+            let chosen_j = base_codec::json_str(chosen_label)
+            let who_j = base_codec::json_str(author)
+            let _ = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?3,?4)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(pn), who_j, at_j])?
+            let _ = t.run("INSERT OR REPLACE INTO card_choices(thread,n,session,ts,viewer,option,at) VALUES(?1,?2,?3,?4,?5,?6,?7)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(pn), base_codec::json_str(pauthor), pts, who_j, chosen_j, at_j])?
+            let _ = t.run("UPDATE turns SET declared=CASE WHEN ended_at IS NULL THEN declared ELSE 'final' END,need=?1,wait_seconds=NULL WHERE id=(SELECT id FROM turns WHERE session_key=?2 ORDER BY started_at DESC LIMIT 1) AND about_thread=?3 AND about_n=?4 AND declared IN ('need_human','block','need_help','need_decision')", [chosen_j, base_codec::json_str(pauthor), sql_db::int64_to_json(tid), sql_db::int64_to_json(pn)])?
+            pn
+          }
+          _ => 0L
+        }
+      }
+      // P1-1 & P1-3: persist idempotency key for silent card close (success or no-op) into both tables.
+      if scoped_key != "" {
+        let _ = t.run(
+          "INSERT OR IGNORE INTO comma_router_once(key, thread, n, at, pending) VALUES(?1, ?2, ?3, ?4, 0)",
+          [base_codec::json_str(scoped_key), sql_db::int64_to_json(tid), sql_db::int64_to_json(closed_n), sql_db::int64_to_json(now)],
+        )?
+      }
+      silent_closed = true
+      return Ok(closed_n)
+    }
+    match expected_card_seq {
+      Some(want) => match pending {
+        Some((pn, _, _, _)) if pn == want => ()
+        _ => return Err(reject("stale_card: the card is no longer pending"))
+      }
+      None => ()
+    }
+    let msg = station_store::NewMessage::{
+      thread: tid, ts: None, author_kind: "person", author: author,
+      agent_identity: None, text: Some(text), attachments: None, quotes: None,
+      declared: None, client: if scoped_key != "" { Some("comma-router:" + scoped_key) } else { None },
+      card: None, options: None, proposal: None, at: now,
+    }
+    let (n, _) = station_store::insert_message_in_tx(t, msg, deliver_to=targets)?
+    let _ = t.run(
+      "INSERT INTO comma_router_connects(thread, connect, at) VALUES(?1, ?2, ?3) ON CONFLICT(thread, connect) DO UPDATE SET at=excluded.at",
+      [sql_db::int64_to_json(tid), base_codec::json_str(scope_key), sql_db::int64_to_json(now)],
+    )?
+    match valid_email {
+      Some(em) => {
+        let _ = t.run(
+          "INSERT INTO comma_task_participants(thread, connect, email, at) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(thread, connect, email) DO UPDATE SET at=excluded.at",
+          [sql_db::int64_to_json(tid), base_codec::json_str(scope_key), base_codec::json_str(em), sql_db::int64_to_json(now)],
+        )?
+      }
+      None => ()
+    }
+    if scoped_key != "" {
+      let ins_row = t.first(
+        "INSERT INTO comma_router_once(key, thread, n, at, pending) VALUES(?1, ?2, ?3, ?4, 1) RETURNING id",
+        [base_codec::json_str(scoped_key), sql_db::int64_to_json(tid), sql_db::int64_to_json(n), sql_db::int64_to_json(now)],
+      )?
+      match ins_row {
+        Some(ir) => {
+          let oid = row_id(ir, "id")?
+          for pos in 0..<targets.length() {
+            let _ = t.run(
+              "INSERT OR IGNORE INTO comma_router_once_targets(id, position, session) VALUES(?1, ?2, ?3)",
+              [sql_db::int64_to_json(oid), base_codec::json_int(pos), base_codec::json_str(targets[pos])],
+            )?
+          }
+          complete_once_id = Some(oid)
+        }
+        None => ()
+      }
+    }
+    should_deliver = true
+    Ok(n)
+  })
+  match seq_res {
+    Ok(n) => {
+      if silent_closed && scoped_key != "" {
+        comma_said_remember(data, eff_ws, home_ws, scoped_key, n, now)
+      }
+      Ok((n, should_deliver, complete_once_id))
+    }
+    Err(e) => Err(e.message)
+  }
+}
+
+// Strict validator for `expectedCardSeq` (station/src/comma/module.ts:101-106).
+fn parse_expected_card_seq_strict(obj : base_codec::Json, key_name : String) -> Result[Option[Int64], String] {
+  match base_codec::json_get(obj, key_name) {
+    None | Some(Null) => Ok(None)
+    Some(Num(d, _)) if d >= 1.0 && d.to_int64().to_double() == d => Ok(Some(d.to_int64()))
+    _ => Err("no such write")
+  }
+}
+
+// P1-2: Unified local + peer `comma.say` execution: writes DB, runs `deliver_pending`, sets `pending=0`, mirrors `said`.
+fn comma_router_say_exec(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  eff_ws : String,
+  tid : Int64,
+  connect_id : String,
+  scope_key : String,
+  text : String,
+  scoped_key : String,
+  requester : String,
+  close_card : Bool,
+  expected_card_seq : Option[Int64],
+  requester_email : String,
+) -> Result[Int64, String] {
+  let now = clock_now_ms(w)
+  let (n, should_deliver, complete_once_id) = comma_router_say_in_db(
+    db, data, eff_ws, tid, connect_id, scope_key, text, scoped_key, requester, close_card, expected_card_seq, requester_email, now,
+  )?
+  if should_deliver {
+    deliver_pending(w, s, engine, db, owner)?
+    match complete_once_id {
+      Some(oid) => match db.run("UPDATE comma_router_once SET pending=0 WHERE id=?1", [sql_db::int64_to_json(oid)]) {
+        Ok(changed) if changed > 0 => ()
+        Ok(_) => return Err("the Router's recorded write changed; retry")
+        Err(e) => return Err(e.message)
+      }
+      None => ()
+    }
+    if scoped_key != "" {
+      comma_said_remember(data, eff_ws, home_ws_from_disk(data), scoped_key, n, now)
+    }
+  }
+  Ok(n)
+}
+
+fn handle_comma_router_say(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  remoting : Remoting,
+  connect_id : String,
+  connect_ws : String,
+  task_ref : String,
+  text : String,
+  key : String,
+  requester : String,
+  close_card : Bool,
+  expected_card_seq : Option[Int64],
+  requester_email : String,
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let target_ws = match verify_comma_connect_scope(w, data, connect_id, connect_ws) {
+    Ok(v) => v
+    Err(e) => { let _ = reply_ch.send(Err(e)); return }
+  }
+  let (tid, st_opt) = match parse_chat_ref(task_ref) {
+    Some(v) => v
+    None => { let _ = reply_ch.send(Err("no such chat")); return }
+  }
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let scoped_key = if key == "" { "" } else { connect_id + ":" + key }
+  let valid_email = valid_router_email(requester_email)
+  let self_st = self_station_id(w, data)
+  match st_opt {
+    Some(st) if st != self_st => {
+      let sf : Array[(String, base_codec::Json)] = [
+        ("thread", base_codec::json_num(tid.to_double())),
+        ("text", base_codec::json_str(text)),
+        ("key", base_codec::json_str(scoped_key)),
+        ("requester", base_codec::json_str(requester)),
+        ("connect", base_codec::json_str(connect_id)),
+      ]
+      match valid_email { Some(em) => sf.push(("requesterEmail", base_codec::json_str(em))); None => () }
+      if close_card { sf.push(("closeCard", base_codec::json_bool(true))) }
+      match expected_card_seq { Some(es) => sf.push(("expectedCardSeq", base_codec::json_num(es.to_double()))); None => () }
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("comma.say")),
+        ("workspace", base_codec::json_str(eff_ws)),
+        ("say", base_codec::json_obj(sf)),
+      ])
+      remoting.ask(Some(eff_ws), st, req, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+        match ans {
+          Ok(pa) => { let _ = reply_ch.send(Ok(pa.result)) }
+          Err(e) => { let _ = reply_ch.send(Err(e)) }
+        }
+      })
+      return
+    }
+    _ => ()
+  }
+  // P1-3: `station/connect` separator aligned 1:1 with `station/src/comma/stats.ts:127-138`.
+  let scope_key = if self_st != "" { self_st + "/" + connect_id } else { connect_id }
+  let n = match comma_router_say_exec(
+    w, s, engine, db, data, owner, eff_ws, tid, connect_id, scope_key, text, scoped_key, requester, close_card, expected_card_seq, requester_email,
+  ) {
+    Ok(v) => v
+    Err(e) => { let _ = reply_ch.send(Err(e)); return }
+  }
+  let _ = reply_ch.send(Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("seq", base_codec::json_num(n.to_double())),
+  ]))))
+}
+
+// (`comma_download_inbound_files` lives in `comma_files.pion`.)

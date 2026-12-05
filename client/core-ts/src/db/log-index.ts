@@ -4,7 +4,17 @@ import { lowerBound, upperBound } from "../ordered.ts";
 
 export class LogIndex {
   numbers: number[];
-  constructor(numbers: number[]) { this.numbers = numbers; }
+  /// The lowest number from which on it holds every number the log does (-Infinity: the log whole). A chat's window read
+  /// keeps those of its window on, so each new message reads no number again (logs.ts `logRange`).
+  readonly from: number;
+  constructor(numbers: number[], from = -Infinity) {
+    this.numbers = numbers;
+    this.from = from;
+  }
+  get whole(): boolean { return this.from === -Infinity; }
+  /// Whether it says every number held of `from` on.
+  covers(from: number): boolean { return from >= this.from; }
+  /// Of the log whole only.
   get span(): { min: number; max: number; count: number } | null {
     const n = this.numbers;
     return n.length ? { min: n[0]!, max: n[n.length - 1]!, count: n.length } : null;

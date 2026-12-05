@@ -90,9 +90,108 @@ test("words_in_english", () => {
   assert.equal(f.windowName("3 天", "en"), "3 days");
   assert.equal(f.windowName("每周 · Opus", "en"), "Weekly · Opus");
   assert.equal(f.windowName("每月", "en"), "Monthly");
+  assert.equal(f.windowName("试用", "en"), "Trial");
+  assert.equal(f.windowName("试用", "zh"), "试用");
+  assert.equal(f.windowName("试用", "zh-TW"), "試用");
+  assert.equal(f.windowName("试用", "ja"), "トライアル");
+  assert.equal(f.windowName("试用", "ko"), "체험");
+  assert.equal(f.windowName("赠送", "en"), "Bonus");
+  assert.equal(f.windowName("赠送", "zh"), "赠送");
   assert.equal(f.windowName("5 小时", "zh"), "5 小时");
   assert.equal(f.windowName("Spark", "en"), "Spark");
   assert.deepEqual(f.windowMark(f.windowName("3 天", "en")), ["3D", 1]);
+});
+
+test("windows_named_and_marked_by_what_their_station_says_each_is_and_whose_in_every_language", () => {
+  const LANGS = ["zh", "zh-TW", "en", "ja", "ko"] as const;
+  // (each as a station tells it: its Chinese label beside, for cores from before `kind`)
+  const W: Record<string, f.QuotaWindowInput> = {
+    hour: { label: "1 小时", kind: "rolling", minutes: 60 },
+    hours: { label: "5 小时", kind: "rolling", minutes: 300 },
+    days: { label: "3 天", kind: "rolling", minutes: 3 * 1440 },
+    weekly: { label: "每周", kind: "weekly", minutes: 10_080 },
+    monthly: { label: "每月", kind: "monthly", minutes: 43_200 },
+    trial: { label: "试用", kind: "trial" },
+    bonus: { label: "赠送", kind: "bonus" },
+    premium: { label: "Premium requests", kind: "premium" },
+    limit: { label: "限额", kind: "limit", minutes: null },
+  };
+  // zh, zh-TW, en, ja, ko
+  const NAMES: Record<string, string[]> = {
+    hour: ["1 小时", "1 小時", "1 hour", "1 時間", "1시간"],
+    hours: ["5 小时", "5 小時", "5 hours", "5 時間", "5시간"],
+    days: ["3 天", "3 天", "3 days", "3 日", "3일"],
+    weekly: ["每周", "每週", "Weekly", "毎週", "매주"],
+    monthly: ["每月", "每月", "Monthly", "毎月", "매월"],
+    trial: ["试用", "試用", "Trial", "トライアル", "체험"],
+    bonus: ["赠送", "贈送", "Bonus", "ボーナス", "보너스"],
+    premium: ["高级请求", "進階請求", "Premium requests", "プレミアムリクエスト", "프리미엄 요청"],
+    limit: ["限额", "限額", "Limit", "上限", "한도"],
+  };
+  // (a window of a length marked by it in every language; the others by their name, among the days')
+  const MARKS: Record<string, [string, number]> = { hour: ["1H", 0], hours: ["5H", 0], days: ["3D", 1], weekly: ["W", 2], monthly: ["M", 3] };
+  LANGS.forEach((lang, i) => {
+    for (const [k, w] of Object.entries(W)) {
+      const name = NAMES[k]![i]!;
+      const mark = MARKS[k] ?? [name, 1];
+      assert.equal(f.windowNameFor(w, lang), name, `${lang} ${k}`);
+      assert.deepEqual(f.windowMarkFor(w, lang), mark, `${lang} ${k} mark`);
+      // One of a group: named after it, marked by it among the account's of its length.
+      const g = { ...w, label: `${w.label} · Opus`, group: " Opus " };
+      assert.equal(f.windowNameFor(g, lang), `${name} · Opus`, `${lang} ${k} of a group`);
+      assert.deepEqual(f.windowMarkFor(g, lang), ["Opus", mark[1]], `${lang} ${k} of a group's mark`);
+    }
+  });
+  // A station from before `kind`: its label says, as windowName and windowMark read it.
+  for (const label of ["5 小时", "每周 · Opus", "每月", "3 天", "试用", "赠送", "Spark", ""]) {
+    for (const lang of LANGS) {
+      assert.equal(f.windowNameFor({ label }, lang), f.windowName(label, lang), `${lang} ${label}`);
+      assert.deepEqual(f.windowMarkFor({ label }, lang), f.windowMark(label), `${lang} ${label} mark`);
+    }
+  }
+  // A few hours' with no length, a kind this core does not know, a kind not a string: its label says too.
+  assert.equal(f.windowNameFor({ label: "5 小时", kind: "rolling" }, "en"), "5 hours");
+  assert.equal(f.windowNameFor({ label: "5 小时", kind: "rolling", minutes: 0 }, "ja"), "5 時間");
+  assert.equal(f.windowNameFor({ label: "每周 · Opus", kind: "fortnightly", minutes: 20_160 }, "en"), "Weekly · Opus");
+  assert.deepEqual(f.windowMarkFor({ label: "每周 · Opus", kind: 7 }, "en"), ["Opus", 2]);
+  assert.equal(f.windowNameFor(null, "en"), "");
+  assert.deepEqual(f.windowMarkFor(undefined, "en"), ["", 1]);
+  // Of a kind said, a group is only what the station said: its label's suffix is not taken.
+  assert.equal(f.windowNameFor({ label: "每周 · Opus", kind: "weekly", minutes: 10_080 }, "en"), "Weekly");
+});
+
+test("an_allowances_window_marks_by_what_each_is_tell_one_groups_apart_and_keep_pools_together", () => {
+  const w = (label: string, kind: string, minutes: number | null, group?: string): f.QuotaWindowInput => ({ label, kind, minutes, ...(group !== undefined ? { group } : {}) });
+  // An Antigravity allowance: every window a pool's (or a model's); each pool's together, the model's week after them.
+  const agy = [
+    w("5 小时 · Gemini", "rolling", 300, "Gemini"), w("每周 · Gemini", "weekly", 10_080, "Gemini"),
+    w("5 小时 · Claude / GPT", "rolling", 300, "Claude / GPT"), w("每周 · Claude / GPT", "weekly", 10_080, "Claude / GPT"),
+    w("每周 · Argon", "weekly", 10_080, "Argon"),
+  ];
+  const pools: [string, number][] = [["Gemini 5H", 0], ["Gemini W", 2], ["Claude / GPT 5H", 10], ["Claude / GPT W", 12], ["Argon W", 22]];
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"] as const) assert.deepEqual(f.windowMarksFor(agy, lang), pools, lang);
+  // A Claude allowance: Opus's and Sonnet's weeks marked by their group, one each, after the account's 5H and W.
+  const claude = [w("5 小时", "rolling", 300), w("每周", "weekly", 10_080), w("每周 · Opus", "weekly", 10_080, "Opus"), w("每周 · Sonnet", "weekly", 10_080, "Sonnet")];
+  assert.deepEqual(f.windowMarksFor(claude, "ko"), [["5H", 0], ["W", 2], ["Opus", 2], ["Sonnet", 2]]);
+  // Two of one group on an allowance not all of groups: those two told apart by their length alone.
+  assert.deepEqual(f.windowMarksFor([w("5 小时", "rolling", 300), w("5 小时 · Gemini", "rolling", 300, "Gemini"), w("每周 · Gemini", "weekly", 10_080, "Gemini")], "ja"), [
+    ["5H", 0], ["Gemini 5H", 0], ["Gemini W", 2],
+  ]);
+  // A station from before `kind`: as windowMarks of its labels, and with windows of a newer one beside.
+  for (const labels of [
+    ["5 小时", "每周", "每周 · Opus", "每周 · Sonnet"], ["5 小时 · Gemini", "每周 · Gemini", "5 小时 · Claude / GPT", "每周 · Claude / GPT", "每周 · Argon"],
+    ["5 小时", "5 小时 · Gemini", "每周 · Gemini"], ["每月"], ["试用"], ["Spark", "限额"], [],
+  ]) {
+    assert.deepEqual(f.windowMarksFor(labels.map((label) => ({ label })), "en"), f.windowMarks(labels), labels.join(", "));
+  }
+  assert.deepEqual(f.windowMarksFor([{ label: "5 小时 · Gemini" }, w("每周 · Gemini", "weekly", 10_080, "Gemini")], "en"), [["Gemini 5H", 0], ["Gemini W", 2]]);
+  assert.deepEqual(f.windowMarksFor([{ label: "5 小时 · Gemini" }, w("每周 · Claude / GPT", "weekly", 10_080, "Claude / GPT")], "en"), [
+    ["Gemini", 0], ["Claude / GPT", 2],
+  ]);
+  assert.deepEqual(
+    f.windowMarksFor([{ label: "5 小时 · Gemini" }, w("每周 · Gemini", "weekly", 10_080, "Gemini"), w("每周 · Claude / GPT", "weekly", 10_080, "Claude / GPT")], "en"),
+    [["Gemini 5H", 0], ["Gemini W", 2], ["Claude / GPT W", 12]],
+  );
 });
 
 test("spellings_of_one_model_share_a_key", () => {
@@ -212,7 +311,7 @@ test("reported_levels_aliases_empty_and_legacy", () => {
 
 test("deepseek_harness_is_named_thinks_at_its_own_levels_and_runs_on_any_endpoint", () => {
   assert.deepEqual(["claude", "codex", "dsh"].map(f.runtimeLabel), ["Claude Code", "Codex", "DeepSeek Harness"]);
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"]);
   assert.deepEqual(fallback("dsh"), ["low", "medium", "high", "max"]);
   assert.deepEqual(available("dsh", "deepseek-v4", { codex: { "deepseek-v4": ["low"] } }), fallback("dsh"));
   const runs = (id: string, endpoint: string | null = null, protocol: string | null = null) => {
@@ -251,7 +350,7 @@ test("grok_build_is_named_thinks_up_to_max_and_runs_on_xais_own_api_alone", () =
 
 test("cursor_is_named_last_sets_no_effort_and_runs_on_no_providers_key", () => {
   assert.equal(f.runtimeLabel("cursor"), "Cursor");
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"]);
   assert.deepEqual([f.efforts("cursor"), fallback("cursor")], [[], []]);
   assert.deepEqual(available("cursor", "composer-2", { codex: { "composer-2": ["low"] } }), []);
   assert.deepEqual(f.makerOf("composer-2"), ["cursor", "Cursor"]);
@@ -271,7 +370,7 @@ test("devin_is_named_after_cursor_its_models_at_their_own_thinking_levels_on_no_
         // A Fusion pairing is its lead's.
     ["devin", "Cognition"], ["devin", "Cognition"], ["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Google"], ["anthropic", "Anthropic"], ["openai", "OpenAI"],
   ]);
-  assert.equal(f.agentLabel("fusion-gpt-6-sol-sidekick-swe-2-medium", null), "GPT-6 Sol + SWE-2 (中)");
+  assert.equal(f.agentLabel("fusion-gpt-6-sol-sidekick-swe-2-medium", null), "GPT-6 Sol + SWE-2 (Medium)");
   assert.equal(f.agentLabel("gpt-oss-120b", null), "GPT-OSS 120B");
   assert.equal(f.agentLabel("gpt-4o", null), "GPT-4o");
   for (const id of ["openai", "anthropic", "xai", "opencode-go"]) {
@@ -281,7 +380,13 @@ test("devin_is_named_after_cursor_its_models_at_their_own_thinking_levels_on_no_
 
 test("fills_and_counts", () => {
   assert.equal(tr("zh", "no.such.key", { a: 1 }), "no.such.key");
-  assert.equal(fromLocale("zh-Hant-TW"), "zh");
+  assert.equal(fromLocale("zh-Hant-TW"), "zh-TW");
+  assert.equal(fromLocale("zh-TW"), "zh-TW");
+  assert.equal(fromLocale("zh-HK"), "zh-TW");
+  assert.equal(fromLocale("zh-Hans-TW"), "zh");
+  assert.equal(fromLocale("zh-CN"), "zh");
+  assert.equal(fromLocale("ja-JP"), "ja");
+  assert.equal(fromLocale("ko-KR"), "ko");
   assert.equal(fromLocale("en-GB"), "en");
   assert.equal(fromLocale(""), "zh");
   assert.equal(tr("en", "no.such.key"), "no.such.key");

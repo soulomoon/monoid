@@ -1,0 +1,248 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_devices"
+
+struct AndroidControls {
+  exec : (Array[String]) -> Result[String,station_devices::AndroidTvError]
+}
+
+pub fn android_tv_control(w : World, stop : host_runtime::CancelToken, data : String, device : AndroidTvDevice, action : String, args : base_codec::Json) -> Result[base_codec::Json,station_devices::AndroidTvError] {
+  let action = station_devices::validate_android_tv_action(action)?
+  let kept = match load_device_credentials(data,device.workspace,device.id) {
+    Ok(value) => value.unwrap_or(base_codec::json_null())
+    Err(e) => return Err(android_error("internal_error",e))
+  }
+  let has_adb = base_codec::json_get(kept,"adb").is_some() || device.protocols.contains("adb")
+  let adb_only = action == "apps" || action == "playing"
+  if adb_only && !has_adb { return Err(android_error("not_supported","action '"+action+"' requires ADB protocol on Android TV")) }
+  let app = tv_string(args,"app").trim()
+  let use_package = action == "launch" && !adb_has_url_scheme(app) && has_adb
+  if !adb_only && !use_package && (base_codec::json_get(kept,"atv_remote") is Some(remote)) {
+    match android_remote_control(w,stop,remote,device.target,action,args) {
+      Err(e) if e.code == "not_supported" && has_adb => ()
+      result => return result
+    }
+  }
+  if !has_adb { return Err(android_error("auth_failed","Android TV has no paired protocols (pair atv_remote or adb first)")) }
+  let target = android_adb_target(data,device,false)?
+  with_android_adb(w,stop,data,fn(adb : AndroidAdb) -> Result[base_codec::Json,station_devices::AndroidTvError] {
+    let serial = adb.ensure_connected(w,stop,target)?
+    let shell = AndroidControls::{exec:fn(args : Array[String]) -> Result[String,station_devices::AndroidTvError] {
+      let command = ["-s",serial,"shell"]
+      for arg in args { command.push(arg) }
+      let result = adb.exec(w,stop,command,1048576,20000)?
+      if result.code != 0 { return Err(android_error("adb_failed","adb shell "+args[0]+" failed: "+result.details())) }
+      Ok(result.stdout.to_string().trim())
+    }}
+    shell.run(action,args,serial)
+  })
+}
+
+fn adb_key(name : String) -> Option[Int] {
+  let key = station_common::ascii_lower(name)
+  match key {
+    "up" => Some(19); "down" => Some(20); "left" => Some(21); "right" => Some(22)
+    "select" | "center" => Some(23); "enter" => Some(66); "back" => Some(4); "home" => Some(3)
+    "menu" => Some(82); "play" => Some(126); "pause" => Some(127); "play_pause" => Some(85)
+    "stop" => Some(86); "next" => Some(87); "previous" => Some(88)
+    "volume_up" => Some(24); "volume_down" => Some(25); "mute" => Some(164)
+    "power" => Some(26); "power_on" => Some(224); "power_off" => Some(223)
+    "channel_up" => Some(166); "channel_down" => Some(167); "search" => Some(84); "settings" => Some(176)
+    _ => {
+      let number = adb_decimal(key)
+      match number { Some(n) if n <= 1024 => Some(if key.length() == 1 { n+7 } else { n }); _ => None }
+    }
+  }
+}
+
+fn adb_decimal(text : String) -> Option[Int] {
+  if text == "" { return None }
+  let mut out = 0
+  for i in 0..<text.length() {
+    let code = text.code_unit_at(i)
+    if !station_common::is_ascii_digit(code) || out > 100000000 { return None }
+    out = out*10+code-48
+  }
+  Some(out)
+}
+
+fn adb_after(text : String, marker : String) -> String {
+  let at = text.index_of(marker)
+  if at < 0 { "" } else { text.slice(at+marker.length(),text.length()) }
+}
+
+fn adb_power(dump : String) -> String {
+  let awake = adb_after(dump,"mWakefulness=")
+  let on = if awake == "" { dump.contains("Display Power: state=ON") } else { awake.starts_with("Awake") }
+  if on { "on" } else { "off" }
+}
+
+fn adb_volume_fields(dump : String) -> Array[(String,base_codec::Json)] {
+  let value = adb_after(dump,"volume is ")
+  let pieces = value.split(" in range [")
+  if pieces.length() != 2 { return [] }
+  let limit = pieces[1].split("]")[0].split("..")
+  if limit.length() != 2 { return [] }
+  match (adb_decimal(pieces[0]),adb_decimal(limit[0]),adb_decimal(limit[1])) {
+    (Some(n),Some(lo),Some(hi)) => [("volume",base_codec::json_int(n)),("volumeMin",base_codec::json_int(lo)),("volumeMax",base_codec::json_int(hi))]
+    _ => []
+  }
+}
+
+fn AndroidControls::volume(self : AndroidControls) -> String {
+  (self.exec)(["cmd","media_session","volume","--stream","3","--get"]).unwrap_or("")
+}
+
+fn AndroidControls::input_key(self : AndroidControls, code : Int, hold : Bool) -> Result[Unit,station_devices::AndroidTvError] {
+  let cmd = ["input","keyevent"]
+  if hold { cmd.push("--longpress") }
+  cmd.push(code.to_string())
+  let _ = (self.exec)(cmd)?
+  Ok(())
+}
+
+fn adb_quote(text : String) -> Result[String,station_devices::AndroidTvError] {
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c < 32 || c == 127 { return Err(android_error("invalid_params","shell argument contains unsupported control characters")) }
+  }
+  Ok("'"+text.split("'").join("'\\''")+"'")
+}
+
+fn adb_keyboard(text : String) -> Result[String,station_devices::AndroidTvError] {
+  let line = text.split("\r\n").join(" ").split("\r").join(" ").split("\n").join(" ").split("\t").join(" ")
+  match adb_quote(line.split(" ").join("%s")) {
+    Ok(quoted) => Ok(quoted)
+    Err(_) => Err(android_error("invalid_params","keyboard text contains unsupported control characters"))
+  }
+}
+
+fn adb_package(value : String) -> Bool {
+  let bytes = value.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if !(station_common::is_ascii_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95) { return false }
+  }
+  true
+}
+
+fn adb_has_url_scheme(value : String) -> Bool {
+  let at = value.index_of("://")
+  if at < 1 { return false }
+  let prefix = value.slice(0,at).to_bytes()
+  for i in 0..<prefix.length() {
+    let c = prefix[i].to_int()
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+      (i > 0 && (station_common::is_ascii_digit(c) || c == 43 || c == 45 || c == 46))) { return false }
+  }
+  true
+}
+
+fn AndroidControls::run(self : AndroidControls, action : String, args : base_codec::Json, serial : String) -> Result[base_codec::Json,station_devices::AndroidTvError] {
+  let field = fn(key : String, otherwise : String) -> String { station_common::json_str_field(args,key).unwrap_or(otherwise) }
+  let atom = fn(k : String, v : String) -> (String,base_codec::Json) { (k,base_codec::json_str(v)) }
+  let okay = ("ok",base_codec::json_bool(true))
+  let fields : Array[(String,base_codec::Json)] = match action {
+    "status" => self.status(serial)
+    "power" => {
+      let desired = station_common::ascii_lower(field("state","toggle").trim())
+      if desired == "get" { [atom("power",adb_power((self.exec)(["dumpsys","power"])?))] }
+      else {
+        self.input_key(if desired == "on" { 224 } else if desired == "off" { 223 } else { 26 },false)?
+        [okay,atom("action","power"),atom("state",desired)]
+      }
+    }
+    "remote" => {
+      let key = field("key","").trim()
+      let code = match adb_key(key) { Some(n) => n; None => return Err(android_error("invalid_params","unsupported remote key: "+key)) }
+      let press = station_common::ascii_lower(field("press","single").trim())
+      let raw = station_common::json_int_field(args,"repeat").unwrap_or(1)
+      let repeat = if raw < 1 { 1 } else if raw > 20 { 20 } else { raw }
+      for _ in 0..<repeat {
+        self.input_key(code,press == "hold")?
+        if press == "double" { self.input_key(code,false)? }
+      }
+      [okay,atom("key",key),("keyCode",base_codec::json_int(code)),atom("press",press),("repeat",base_codec::json_int(repeat))]
+    }
+    "apps" => {
+      let parsed : Array[base_codec::Json] = []
+      for line in (self.exec)(["pm","list","packages","-3"])?.split("\n") {
+        let id = if line.starts_with("package:") { line.slice(8,line.length()).trim() } else { line.trim() }
+        if id != "" { parsed.push(base_codec::json_obj([atom("id",id),atom("name",id)])) }
+      }
+      [("apps",base_codec::json_arr(parsed))]
+    }
+    "playing" => {
+      let dump = (self.exec)(["dumpsys","media_session"]).unwrap_or("")
+      let out : Array[(String,base_codec::Json)] = []
+      let state = adb_after(dump,"state=PlaybackState {state=").split(",")[0].split(" ")[0]
+      if let Some(n) = adb_decimal(state) { out.push(("playbackState",base_codec::json_int(n))) }
+      let desc = adb_after(dump,"description=").split("\n")[0].trim()
+      if desc != "" { out.push(atom("description",desc)) }
+      out
+    }
+    "launch" => {
+      let app = field("app",field("url","")).trim()
+      if app == "" { return Err(android_error("invalid_params","launch requires args.app (package name or URL)")) }
+      let via = if adb_has_url_scheme(app) {
+        let _ = (self.exec)(["am","start","-a","android.intent.action.VIEW","-d",adb_quote(app)?])?
+        "view_intent"
+      } else {
+        if !adb_package(app) { return Err(android_error("invalid_params","invalid Android package name: "+app)) }
+        if (self.exec)(["monkey","-p",app,"-c","android.intent.category.LEANBACK_LAUNCHER","1"]).is_ok() { "leanback_launcher" }
+        else { let _ = (self.exec)(["monkey","-p",app,"-c","android.intent.category.LAUNCHER","1"])?; "launcher" }
+      }
+      [okay,atom("launched",app),atom("via",via)]
+    }
+    "play_url" => {
+      let url = field("url","").trim()
+      if url == "" { return Err(android_error("invalid_params","play_url requires args.url")) }
+      let _ = (self.exec)(["am","start","-a","android.intent.action.VIEW","-d",adb_quote(url)?])?
+      [okay,atom("url",url)]
+    }
+    "keyboard" => {
+      let text = field("text","")
+      if text != "" { let _ = (self.exec)(["input","text",adb_keyboard(text)?])? }
+      [okay,atom("text",text)]
+    }
+    "volume" => self.volume_action(args,field("action",""),okay)?
+    _ => return Err(android_error("unknown_action","unsupported action: "+action))
+  }
+  Ok(base_codec::json_obj(fields))
+}
+
+fn AndroidControls::status(self : AndroidControls, serial : String) -> Array[(String,base_codec::Json)] {
+  let cmd = self.exec
+  let out = [("online",base_codec::json_bool(true)),("protocol",base_codec::json_str("adb")),("serial",base_codec::json_str(serial))]
+  for entry in [("model","ro.product.model"),("manufacturer","ro.product.manufacturer"),("androidVersion","ro.build.version.release")] {
+    let (key,prop) = entry
+    let text = cmd(["getprop",prop]).unwrap_or("")
+    if text != "" { out.push((key,base_codec::json_str(text))) }
+  }
+  out.push(("power",base_codec::json_str(adb_power(cmd(["dumpsys","power"]).unwrap_or("")))))
+  let focus = adb_after(cmd(["dumpsys","window","displays"]).unwrap_or(""),"mCurrentFocus=Window{").split(" ")
+  if focus.length() >= 3 && focus[2].contains("/") { out.push(("foregroundApp",base_codec::json_str(focus[2].split("/")[0]))) }
+  for pair in adb_volume_fields(self.volume()) { out.push(pair) }
+  out
+}
+
+fn AndroidControls::volume_action(self : AndroidControls, args : base_codec::Json, action : String, okay : (String,base_codec::Json)) -> Result[Array[(String,base_codec::Json)],station_devices::AndroidTvError] {
+  if action == "mute" || station_common::json_bool_field(args,"mute").unwrap_or(false) {
+    self.input_key(164,false)?
+    return Ok([okay,("muted",base_codec::json_bool(true))])
+  }
+  if action == "up" || action == "down" {
+    self.input_key(if action == "up" { 24 } else { 25 },false)?
+    return Ok([okay,("direction",base_codec::json_str(action))])
+  }
+  let measured = adb_volume_fields(self.volume())
+  if let Some(raw) = station_common::json_int_field(args,"level") {
+    let level = if raw < 0 { 0 } else if raw > 100 { 100 } else { raw }
+    let max = station_common::json_int_field(base_codec::json_obj(measured),"volumeMax").unwrap_or(15)
+    let index = (level*max+50)/100
+    let _ = (self.exec)(["cmd","media_session","volume","--stream","3","--set",index.to_string()])?
+    return Ok([okay,("level",base_codec::json_int(level)),("index",base_codec::json_int(index)),("max",base_codec::json_int(max))])
+  }
+  Ok(if measured.length() > 0 { measured } else { [("volume",base_codec::json_null())] })
+}

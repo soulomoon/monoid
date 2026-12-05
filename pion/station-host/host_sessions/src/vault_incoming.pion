@@ -1,0 +1,221 @@
+import "base_codec"
+import "host_devices"
+import "host_mesh"
+import "host_runtime"
+import "host_vault"
+import "station_sys"
+
+// A command another station sent to run here: until when its grant lasts (0: taken back).
+struct Sent {
+  until : Mutex[Int64]
+}
+
+// What a command another station sent is known by here: its workspace, that station and its id.
+fn sent_key(ws : String, peer : String, id : String) -> String { ws + "\n" + peer + "\n" + id }
+
+// Takes a command's grant back for good: no later renewal gives it time again.
+fn revoke(until : Mutex[Int64]) -> Unit {
+  let _ = until.lock()
+  until.set(0L)
+  until.unlock()
+}
+
+struct IncomingGrant {
+  authorize : (base_codec::Json) -> Bool
+  peer : String
+  workspace : String
+  raw : String
+  work : String
+}
+
+fn receive_incoming_vault(
+  w : World,
+  sent : Mutex[Map[String,Sent]],
+  peer : String,
+  ws : String,
+  request : base_codec::Json,
+  work : (String) -> String,
+  submit : (IncomingGrant) -> Bool,
+  rig : Bool = false,
+  authorize : (base_codec::Json) -> Bool = fn(_ : base_codec::Json) -> Bool { true },
+) -> Result[base_codec::Json,String] {
+  let method = field(request,"method")
+  let id = field(request,"id")
+  let key = sent_key(ws,peer,id)
+  match method {
+    "vault.capabilities" => {
+      let caps = [("timeouts",base_codec::json_bool(true))]
+      if rig {
+        for cap in [("env",true),("proxy",false),("ssh",false),("scrub",true)] {
+          caps.push((cap.0,base_codec::json_bool(cap.1)))
+        }
+      }
+      Ok(base_codec::json_obj(caps))
+    }
+    "vault.revoke" => {
+      let found = match sent.lock().get(key) { Some(s) => Some(s.until); None => None }
+      sent.unlock()
+      match found {
+        Some(until) => { revoke(until); Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) }
+        None => Err("no such command from that station")
+      }
+    }
+    "vault.run" => {
+      match incoming_refusal(request) { Some(why) => return Err(why); None => () }
+      if rig && field(request,"mode") != "env" { return Err("this vault mode is not supported on rigs") }
+      let until = match base_codec::json_get(request,"expires") {
+        Some(Num(n,_)) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n => n.to_int64()
+        None => 9007199254740991L
+        _ => return Err("invalid grant expiry")
+      }
+      if until <= clock_now_ms(w)/1000L { return Err("the grant expired") }
+      let pending = sent.lock()
+      let room = if pending.contains(key) {
+        Err("that command runs here already")
+      } else if rig && pending.length() >= 8 {
+        Err("this rig runs as many grant commands as it can; try again shortly")
+      } else {
+        pending.set(key,Sent::{until:Mutex::new(until)})
+        Ok(())
+      }
+      sent.unlock()
+      room?
+      let job = IncomingGrant::{authorize:authorize,peer:peer,workspace:ws,raw:base_codec::json_stringify(request),work:work(field(request,"session"))}
+      if !submit(job) {
+        forget_incoming(sent,key)
+        return Err("this station runs as many grant commands as it can; try again shortly")
+      }
+      Ok(base_codec::json_obj([("started",base_codec::json_bool(true))]))
+    }
+    _ => Err("unknown method " + method)
+  }
+}
+
+fn forget_incoming(sent : Mutex[Map[String,Sent]], key : String) -> Unit {
+  let pending = sent.lock()
+  let _ = pending.remove(key)
+  sent.unlock()
+}
+
+fn run_incoming_vault(
+  w : World,
+  plane : Option[host_mesh::PlaneInbox],
+  sent : Mutex[Map[String,Sent]],
+  job : IncomingGrant,
+  stop : host_runtime::CancelToken,
+  door : Option[host_vault::VaultDoor],
+) -> Unit {
+  let request = match base_codec::json_parse(job.raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let id = field(request,"id")
+  let key = sent_key(job.workspace,job.peer,id)
+  let held = match sent.lock().get(key) { Some(s) => s.until; None => Mutex::new(0L) }
+  sent.unlock()
+  match plane {
+    Some(p) => {
+      let tell = fn(method : String, extra : Array[(String,base_codec::Json)]) -> Result[host_mesh::PeerAnswer,String] {
+        extra.push(("method",base_codec::json_str(method)))
+        extra.push(("workspace",base_codec::json_str(job.workspace)))
+        extra.push(("id",base_codec::json_str(id)))
+        p.ask(Some(job.workspace),job.peer,base_codec::json_obj(extra),None)
+      }
+      let ran = execute_incoming_vault(w,request,job.work,held,stop,door,fn() -> Result[host_mesh::PeerAnswer,String] {
+        tell("vault.used",[])
+      },job.authorize)
+      let result = match ran {
+        Ok(r) => match r.to_json() {
+          Obj(fields) => { base_codec::json_obj_set(fields,"used",base_codec::json_bool(true)); base_codec::json_obj(fields) }
+          value => value
+        }
+        Err(e) => host_vault::Ran::{code:None,signal:"",output:e,cut:false,timed_out:false}.to_json()
+      }
+      match tell("vault.done",[("result",result)]) {
+        Err(e) => io_eprintln(w,"vault: a command's end not told to its station: " + e)
+        Ok(_) => ()
+      }
+    }
+    None => ()
+  }
+  forget_incoming(sent,key)
+}
+
+fn rig_vault_authorization(data : String, devices : Option[host_devices::DevicesService], ws : String, peer : String) -> (base_codec::Json) -> Bool {
+  let device_handle = match devices { Some(d) => Some(d.clone()); None => None }
+  fn(request : base_codec::Json) -> Bool {
+    if !(check_rig_peer_gate(data,device_handle,ws,peer,request) is Ok(true)) { return false }
+    match device_handle {
+      Some(d) => d.record_rig_command(ws,peer,field(request,"session"),field(request,"id"),"",field(request,"command"),secret=true)
+      None => ()
+    }
+    true
+  }
+}
+
+fn execute_incoming_vault(
+  w : World,
+  request : base_codec::Json,
+  work : String,
+  held : Mutex[Int64],
+  stop : host_runtime::CancelToken,
+  door : Option[host_vault::VaultDoor],
+  used : () -> Result[host_mesh::PeerAnswer,String],
+  authorized : (base_codec::Json) -> Bool,
+) -> Result[host_vault::Ran,String] {
+  let active = fn() -> Bool { host_vault::sent_grant_active(w,held) }
+  if !active() || host_runtime::cancelled(stop) { return Err("not run: its grant was taken back or ran out") }
+  let timeout = base_codec::json_get(request,"grantTimeout").unwrap_or(base_codec::json_null())
+  let idle_seconds = match base_codec::json_get(timeout,"seconds") {
+    Some(Num(n,_)) if n >= 1.0 && n <= 2592000.0 && n.to_int64().to_double() == n => n.to_int64()
+    _ => 0L
+  }
+  let idle = field(timeout,"kind") == "idle" && idle_seconds > 0L
+  let hosts : Array[String] = []
+  match base_codec::json_get(request,"hosts") { Some(Arr(xs)) => { for x in xs { match x { Str(h) => hosts.push(h); _ => () } } }; _ => () }
+  let ms = match base_codec::json_get(request,"timeoutMs") { Some(Num(n,_)) if n >= 1.0 => if n > 3600000.0 { 3600000L } else { n.to_int64() }; _ => 600000L }
+  let grant = host_vault::RunGrant::incoming(field(request,"grant"),field(request,"mode"),hosts,base_codec::json_get(request,"secret").unwrap_or(base_codec::json_null()))?
+  let said = used()
+  let current = held.lock()
+  held.set(holds_until(said,idle,current,clock_now_ms(w)/1000L))
+  held.unlock()
+  if !active() || !authorized(request) { return Err("not run: its grant was taken back or ran out") }
+  let under = field(request,"under")
+  let cwd = if under == "" { work } else { work + "/" + under }
+  if !station_sys::mkdir_p(cwd) { return Err("could not create the command's directory") }
+  let seconds = (ms+999L)/1000L
+  let command = field(request,"command")
+  let env = field(request,"env")
+  match door {
+    Some(d) => d.execute(w,grant,command,cwd,env,seconds,station_environment(),host_vault::Keep::Sent(held))
+    None => host_vault::execute_env(w,grant,command,cwd,env,seconds,station_environment(),stop,active)
+  }
+}
+
+// A command sent here that is not one (incoming.ts `heard`'s checks): why, else None.
+fn incoming_refusal(request : base_codec::Json) -> Option[String] {
+  let session = field(request,"session")
+  let under = field(request,"under")
+  if !valid_command_id(field(request,"id")) || session == "" || session.length() > 256 || field(request,"command").trim() == "" { return Some("id, session and command are required") }
+  if under.starts_with("/") || under.contains("\\") || under.split("/").contains("..") { return Some("under is a path inside the session's directory") }
+  if field(request,"mode") == "" || field(request,"grant") == "" { return Some("mode, grant and secret are required") }
+  match base_codec::json_get(request,"secret") { Some(Obj(_)) => None; _ => Some("mode, grant and secret are required") }
+}
+
+// Until when a command another station sent may run, as that station answered `vault.used` (`current`: until when
+// it was sent with, 0 once taken back): only a time to come it said, none for whatever else (a refusal, no such
+// command there, no answer); an idle grant's renewed to it, a fixed one's kept.
+fn holds_until(said : Result[host_mesh::PeerAnswer,String], idle : Bool, current : Int64, now : Int64) -> Int64 {
+  let until = match said {
+    Ok(a) => match base_codec::json_get(a.json(),"until") { Some(Num(n,_)) if n.to_int64().to_double() == n => n.to_int64(); _ => return 0L }
+    Err(_) => return 0L
+  }
+  if current <= 0L || until <= now { return 0L }
+  if idle { until } else if until < current { until } else { current }
+}
+
+fn valid_command_id(id : String) -> Bool {
+  if id.length() != 28 || !id.starts_with("x_") { return false }
+  for i in 2..<28 {
+    let c = id.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90)) { return false }
+  }
+  true
+}

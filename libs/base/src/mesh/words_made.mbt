@@ -26,6 +26,7 @@ let made_zh : Map[String, String] = {
   "core-logic.mesh.station_removed": "服务器断开了连接：station_removed",
   "core-logic.mesh.timed_out": "连接超时",
   "core-logic.mesh.unreached": "无法连接服务器",
+  "core-logic.mesh.unsupported": "服务器不支持此操作",
 }
 
 ///|
@@ -53,4 +54,5 @@ let made_en : Map[String, String] = {
   "core-logic.mesh.station_removed": "The server closed the connection: station_removed",
   "core-logic.mesh.timed_out": "Timed out",
   "core-logic.mesh.unreached": "Couldn't reach the server",
+  "core-logic.mesh.unsupported": "The server does not support this operation",
 }

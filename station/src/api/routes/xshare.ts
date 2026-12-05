@@ -28,17 +28,43 @@ export const routes = ({ xshare, store }: { xshare?: ChatShares; store?: Store }
       handle: (r, [k]) =>
         answer(async (x, s) => {
           const key = segment(k!);
-          // Its own chat on the pages, else the Slack thread it is in.
-          const home = s.getSession(key) === null ? null : (s.homeChat(key) ?? s.sessionThreads(key, 1)[0]?.thread ?? null);
-          if (home === null) throw new Refused(404, `no chat ${key} on this station`);
+          // The chat shared: the one the page names (a core from before names none: the one chat that goes by the
+          // key, where only one does). A share keeps it; one kept for another chat of the key must be stopped first,
+          // so a page never carries another chat's workspaces into a share of its own.
+          const chats = s.getSession(key) === null ? [] : s.shareCandidates(key);
+          const kept = s.shareThread(key);
+          const i = input(r);
+          const stopping = Array.isArray(i.to) && i.to.length === 0;
+          // (stopping goes even where no chat goes by the key any more: a workspace owner or admin may)
+          if (chats.length === 0 && !(stopping && s.chatShare(key) !== null)) throw new Refused(404, `no chat goes by ${key} on this station: share the chat from its own page`);
+          const named = typeof i.thread === "number" ? chats.find((c) => c.id === i.thread) ?? null : chats.length === 1 ? chats[0]! : null;
+          const home = stopping ? (kept ?? named ?? chats[0] ?? null) : named;
+          if (home === null && stopping) {
+            if (r.viewer.role !== "owner" && r.viewer.role !== "admin") throw new Refused(403, "only a workspace owner or admin may stop this share");
+            return { xshare: await x.share(key, [], false, r.viewer.email) };
+          }
+          if (home === null) {
+            throw new Refused(409, typeof i.thread === "number"
+              ? "this conversation cannot be shared by itself: it goes by an agent of another chat; start a chat for this work and share it"
+              : "this chat's agent goes by more than one conversation: update the app to share it");
+          }
+          // (a share lapsed for every workspace blocks nothing: it is shared no longer)
+          if (!stopping && (kept === null || kept.id !== home.id) && s.chatShare(key) !== null) {
+            throw new Refused(409, "another chat of this agent is shared: stop sharing that one first");
+          }
           const viewer = r.viewer;
           if (home.createdBy !== viewer.email && viewer.role !== "owner" && viewer.role !== "admin") {
             throw new Refused(403, "only the chat's starter or a workspace owner or admin may share it");
           }
-          const i = input(r);
+          // One workspace more (`add`, as a referred chat is shared with the workspace written in): with whom else and
+          // whether to write as the station keeps this chat's share, never as the page saw it.
+          if (i.add !== null && typeof i.add === "object" && !Array.isArray(i.add)) {
+            const t = i.add as any;
+            return { xshare: await x.add(key, { workspace: str(t.workspace), name: str(t.name), stations: t.stations }, viewer.email, home.id) };
+          }
           if (!Array.isArray(i.to)) throw new Refused(400, "to: [{workspace, name, stations: [{id, name}]}]");
           const to: Target[] = i.to.map((t: any) => ({ workspace: str(t?.workspace), name: str(t?.name), stations: t?.stations }));
-          return { xshare: await x.share(key, to, i.write === true, viewer.email) };
+          return { xshare: await x.share(key, to, i.write === true, viewer.email, home.id) };
         }),
     },
     {

@@ -1,7 +1,7 @@
 import preact from "@preact/preset-vite";
 import { vanillaExtractPlugin } from "@vanilla-extract/vite-plugin";
 import { execFileSync } from "node:child_process";
-import { readFileSync, renameSync } from "node:fs";
+import { readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { uiAlias } from "./ui/alias.ts";
@@ -59,7 +59,9 @@ export default defineConfig(({ mode }) => {
         name: "stillfail-app-page",
         apply: "build",
         writeBundle(options) {
-          if (consoleBuild || !options.dir) return;
+          if (!options.dir) return;
+          // (the operator's console runs no app: the app's files public/ carries, public/mbui, stay out of its build)
+          if (consoleBuild) return rmSync(join(options.dir, "mbui"), { recursive: true, force: true });
           renameSync(join(options.dir, "index.html"), join(options.dir, "web.html"));
           renameSync(join(options.dir, "mbui.html"), join(options.dir, "index.html"));
         },

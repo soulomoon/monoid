@@ -12,7 +12,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { writePrivateSoon } from "../ops/files.ts";
 import { profileFetch } from "../ops/agent-env.ts";
-import { Said } from "../ops/i18n.ts";
+import { type Lang, Said } from "../ops/i18n.ts";
+import { code, type NoticeCode, quote } from "../ops/notice-code.ts";
 
 type Json = any;
 
@@ -34,16 +35,20 @@ export type DeviceAnswer = { pending: true; slowDown: boolean } | { token: Token
 
 export type Token = { access: string; refresh: string; expiresInMs: number; org: string | null };
 
+/// What a sign-in over says where nothing more is known of it.
+const SIGNED_OUT: NoticeCode = code("station.quota.signInExpired");
+
 /// A sign-in that can no longer be renewed (the Console's, Kimi's, Claude Code's: oauth.ts): its refresh token turned
 /// down (`status`), or none kept (null). It is over (signed out there, or spent elsewhere): its check says to sign in
-/// again.
+/// again. `words`: what it says where that is not its code's words, as it said them before codes (a provider's word
+/// for it, `invalid_grant`): the text every core reads stays the same, while a client of codes says its code.
 export class RenewRefused extends Said {
   readonly status: number | null;
   /// The profile whose login it is, where known (said by the one who opened a session on it: sessions/actor.ts
   /// `openAgent`), for a session that could not start on it to go on on another.
   profileId: string | null = null;
-  constructor(status: number | null, message: string) {
-    super(message);
+  constructor(status: number | null, code: NoticeCode = SIGNED_OUT, lang?: Lang, words?: string) {
+    super(code, lang, words);
     this.status = status;
   }
 }
@@ -51,8 +56,18 @@ export class RenewRefused extends Said {
 /// A borrowed profile's login over on its host (share/index.ts `LOGIN_OVER`), said as the profile it is of: a session
 /// that could not start on it goes on on another (the sessions' `auth` failover, as a turn refused on it).
 export class ProfileLoginOver extends RenewRefused {
-  constructor(profileId: string, message: string) {
-    super(null, message);
+  constructor(profileId: string, code: NoticeCode = SIGNED_OUT) {
+    super(null, code);
+    this.profileId = profileId;
+  }
+}
+
+/// A borrowed profile whose host station could not lend a sign-in (share/index.ts `notLent`): a session that could not
+/// start on it goes on on another profile without revoking the login or alerting managers.
+export class ShareNotLent extends Said {
+  profileId: string | null;
+  constructor(profileId: string | null, code: NoticeCode = { key: "station.share.notLent" }) {
+    super(code);
     this.profileId = profileId;
   }
 }
@@ -110,7 +125,9 @@ export function pollAnswer<T>(token: T | null, error: () => string): { token: T 
 export function renewAnswer<T>(status: number, token: T | null, error: () => string): T {
   if (token) return token;
   const e = error();
-  if (status === 400 || status === 401 || status === 403) throw new RenewRefused(status, e);
+  // (the provider's own word for it, `invalid_grant`, quoted in the code after the station's; none: only the status. Its
+  // words as they were before codes, the provider's alone)
+  if (status === 400 || status === 401 || status === 403) throw new RenewRefused(status, /^HTTP \d+$/.test(e) ? SIGNED_OUT : code("station.quota.signInExpiredSaying", { said: quote(e) }), undefined, e);
   throw new Error(e);
 }
 

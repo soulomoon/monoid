@@ -1,0 +1,133 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_sys"
+import "station_common"
+
+fn screen_agent_name(db : sql_db::Db, session : String) -> String {
+  let title = match db.first("SELECT COALESCE(title,key) AS title FROM sessions WHERE key=?1", [base_codec::json_str(session)]) {
+    Ok(Some(row)) => text_column(row,"title")
+    _ => session
+  }
+  "agent: "+title
+}
+
+fn screen_tool_view(screen : base_codec::Json, link : base_codec::Json) -> base_codec::Json {
+  let fields = [("link",link)]
+  let on : Array[base_codec::Json] = []
+  if let Obj(from) = screen {
+    for pair in from {
+      if pair.0 != "views" { fields.push(pair); continue }
+      if let Arr(rows) = pair.1 {
+        for view in rows {
+          let shaped = [("view",prop(view,"id")),("who",prop(view,"name")),("controlling",prop(view,"control"))]
+          if !(prop(view,"agent") is Bool(true)) {
+            let client = field(view,"client")
+            let app = field(view,"app")
+            shaped.push(("where",base_codec::json_str(if client != "" { client } else if app != "" { app } else { "still.fail" })))
+          }
+          on.push(base_codec::json_obj(shaped))
+        }
+      }
+    }
+  }
+  fields.push(("on",base_codec::json_arr(on)))
+  base_codec::json_obj(fields)
+}
+
+fn screen_link(pages : Option[base_codec::Json], id : String) -> Option[String] {
+  match pages {
+    Some(p) => Some(field(p,"origin")+"/w/"+field(p,"workspace")+"/s/"+field(p,"station")+"/screen/"+station_common::encode_uri_component(id))
+    None => None
+  }
+}
+
+fn screen_tool_list(screens : Array[base_codec::Json], ids : Array[String], data : String, id : String) -> base_codec::Json {
+  if id != "" && !ids.contains(id) { return text_result("no screen "+id+" on this station (it has: "+ids.join(", ")+")",true) }
+  let pages = comma_pages_of(data, None, host_shim::wall_ms().to_double() / 1000.0)
+  let shown : Array[base_codec::Json] = []
+  for screen in screens {
+    let key = field(screen,"id")
+    if id != "" && key != id { continue }
+    let link = match screen_link(pages,key) {
+      Some(link) => base_codec::json_str(link)
+      None => base_codec::json_null()
+    }
+    shown.push(screen_tool_view(screen,link))
+  }
+  let listing = base_codec::json_stringify(base_codec::json_arr(shown))
+  let how = if pages.is_some() {
+    "To have a person act on a screen, post its link on a line of its own in the conversation (chat_post kind=need_human, saying what to do there) and end your turn. It opens the screen in their still.fail app."
+  } else {
+    "This station's control plane has no pages, so there is no link to give: a person opens its screens from the still.fail app."
+  }
+  return text_result(listing+"\n\n"+how,false)
+}
+
+fn handle_live_screen_tool(w : World, db : sql_db::Db, session : String, connects : host_connects::ConnectsHandle, data : String, args : base_codec::Json) -> base_codec::Json {
+  let action = field(args,"action").trim()
+  let id = field(args,"id").trim()
+  let caller = browser_screen_session(db,session)
+  let visible = fn(owner : String) -> Bool {
+    match (caller,browser_screen_session(db,owner)) {
+      (Some(Null),Some(Null)) => true
+      (Some(Str(a)),Some(Str(b))) => a == b
+      _ => false
+    }
+  }
+  let views = connects.screen_views
+  let screens = [views.screen("desktop","desktop",station_sys::hostname())]
+  if id != "desktop" {
+    for simulator in host_connects::simulator_screens(w,host_runtime::CancelToken::new()) { screens.push(simulator.shape(views)) }
+    match session_live_browser_screens(connects,visible) {
+      Ok(tabs) => { for tab in tabs { screens.push(tab.shape(views)) } }
+      Err(e) => if id != "" { return text_result(e,true) }
+    }
+  }
+  let ids : Array[String] = []
+  for screen in screens { ids.push(field(screen,"id")) }
+  if action == "" || action == "list" { return screen_tool_list(screens,ids,data,id) }
+  if id == "" { return text_result(action+" needs id, the screen",true) }
+  if !ids.contains(id) { return text_result("This screen is no longer on this station",true) }
+  if !["take_control","disconnect","watch_only","disconnect_all"].contains(action) {
+    return text_result("no action "+action+": list, take_control, disconnect, watch_only or disconnect_all",true)
+  }
+  let one = action == "disconnect" || action == "watch_only"
+  let view = if one { field(args,"view").trim() } else { "" }
+  if one && view == "" { return text_result(action+" needs view, a view's id from the list",true) }
+  let op = if action == "take_control" || action == "watch_only" { "watch" } else { "end" }
+  match views.change_view(id,view,op,screen_agent_name(db,session)) {
+    Err((404,_)) => text_result("This connection has already ended",true)
+    Err((_,e)) => text_result(e,true)
+    Ok(n) => text_result(match action {
+      "take_control" => n.to_string()+" people's views of "+id+" now only look; your input goes through until one of them takes it back. Tell them when you are done."
+      "disconnect" => "View "+view+" of "+id+" disconnected; it is not opened again by itself."
+      "watch_only" => "View "+view+" of "+id+" now only looks."
+      _ => n.to_string()+" people's views of "+id+" disconnected."
+    },false)
+  }
+}
+
+struct ScreenToolJob {
+  connects : host_connects::ConnectsHandle
+  data : String
+  session : String
+  args : String
+  rid : String
+  done : host_http::Pending
+}
+
+fn ScreenToolJob::run(self : ScreenToolJob, w : World) -> Unit {
+  let db = match sql_db::Db::attach(self.data+"/stillfail.db") {
+    Ok(db) => db
+    Err(_) => { answer(self.rid,Err("the station's screen store did not answer"),self.done); return }
+  }
+  let args = match base_codec::json_parse(self.args) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+  let result = handle_live_screen_tool(w,db,self.session,self.connects,self.data,args)
+  db.close()
+  let id = match base_codec::json_parse(self.rid) { Ok(id) => id; Err(_) => base_codec::json_null() }
+  let _ = self.done.send(reply(200,RpcResult::{jsonrpc:"2.0",id,result}.to_json()))
+}

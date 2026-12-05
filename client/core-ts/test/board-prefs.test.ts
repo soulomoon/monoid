@@ -30,11 +30,11 @@ test("a_workspaces_board_view_and_grouping_are_kept_each_its_own_and_none_goes_b
   const values = new Map();
   apply(host, values);
   assert.deepEqual([v(values, 1).boardViews, v(values, 1).boardGroups], [{}, {}]);
-  await ask(host, core, ui, 2, "prefs.set", { boardViews: { w1: "board" }, boardGroups: { w1: "station", w2: "person" } });
+  await ask(host, core, ui, 2, "prefs.set", { boardViews: { w1: "board" }, boardGroups: { w1: "station", w2: "person", w3: "project" } });
   apply(host, values);
   assert.deepEqual(v(values, 1).boardViews, { w1: "board" });
-  assert.deepEqual(v(values, 1).boardGroups, { w1: "station", w2: "person" });
-  await ask(host, core, ui, 3, "prefs.set", { boardViews: { w1: null }, boardGroups: { w2: null } });
+  assert.deepEqual(v(values, 1).boardGroups, { w1: "station", w2: "person", w3: "project" });
+  await ask(host, core, ui, 3, "prefs.set", { boardViews: { w1: null }, boardGroups: { w2: null, w3: null } });
   apply(host, values);
   assert.deepEqual([v(values, 1).boardViews, v(values, 1).boardGroups], [{}, { w1: "station" }]);
   for (const [id, bad] of [[4, { boardViews: { w1: "list" } }], [5, { boardViews: { w1: true } }], [6, { boardGroups: { w1: "date" } }]] as [number, J][]) {

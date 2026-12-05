@@ -2,6 +2,7 @@
 // timeline, files, transcript and widget-state; GET /threads, /threads/:id; GET /jobs, /jobs/:id, /jobs/:id/log. As
 // the Rust splits a path, its parts are those between slashes that are not empty, each percent-decoded (a `+` stays
 // itself), and parts after the third do not count.
+import { execFile, spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -65,14 +66,46 @@ async function fromDisk(contentType: string, path: string): Promise<Answer> {
 /// Over this a file is sent as it is read.
 const STREAMED = 8 * 1024 * 1024;
 
+/// Looks up a deferred platform file belonging to one of session `key`'s threads by its upload basename.
+function deferredOf(tools: Tools, key: string, name: string) {
+  const base = name.split(/[/\\]/).at(-1) ?? "";
+  if (base === "" || tools.agents === undefined) return null;
+  return tools.agents.hub.deferredFileForSession(key, base);
+}
+
 /// The bytes of a file sent in a chat, answered as files.rs does; an error as it came. With `thumb`, an image's thumbnail
 /// (made by the image codecs off this thread when it is not yet: drive/thumbs.ts), or the image itself when it gets none
 /// (small already, not an image). With `thumb` 2, its preview for the whole-window viewer, or the image itself where it
 /// gets none: a core tells which by the bytes, the image's size (what a station from before answers too). One packed
 /// with its archived workspace is read out of the archive here, under the room's lock (sessions/archive.ts).
+/// For an unfetched deferred platform file (`deferred_files`): `thumb=1` fetches only the platform thumbnail when
+/// available (never downloading the full original file); opening/previewing/downloading fetches the original on demand.
 async function file(tools: Tools, r: Request, key: string, name: string, thumb: "1" | "2" | null): Promise<Answer> {
-  const found = await uploaded(tools, r, key, name);
-  if ("status" in found) return found;
+  let found = await uploaded(tools, r, key, name);
+  if ("status" in found) {
+    if (found.status !== 404) return found;
+    const deferred = deferredOf(tools, key, name);
+    if (deferred === null) return found;
+    const hub = tools.agents!.hub;
+    if (thumb === "1" && deferred.file.thumbUrl) {
+      try {
+        const remoteThumb = await hub.downloadDeferredThumb(key, deferred.thread, deferred.connect, deferred.file);
+        if (remoteThumb !== null) {
+          const small = tools.data !== undefined && wantedThumb(remoteThumb.path) ? await thumbnail(remoteThumb.path, thumbsDir(tools.data)) : null;
+          return small !== null ? fromDisk(small.type, small.path) : fromDisk(remoteThumb.type, remoteThumb.path);
+        }
+      } catch (e) {
+        return error(502, (e as Error).message);
+      }
+    }
+    try {
+      await hub.fetchDeferredFile(key, deferred.thread, deferred.connect, deferred.file.id);
+    } catch (e) {
+      return error(502, (e as Error).message);
+    }
+    found = await uploaded(tools, r, key, name);
+    if ("status" in found) return found;
+  }
   if ("archived" in found) {
     const { room, path, relative } = found.archived;
     // Restored meanwhile: it is back in its upload directory.
@@ -86,10 +119,22 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
 
 /// A file of a session on the disk, for a part of it or its poster: one packed with its archived workspace is put back
 /// in its upload directory first (as sending it again does), so its parts are read from there. Its path and type, or the
-/// answer to give instead.
-async function onDisk(tools: Tools, r: Request, key: string, name: string): Promise<{ path: string; type: string } | Answer> {
-  const found = await uploaded(tools, r, key, name);
-  if ("status" in found) return found;
+/// answer to give instead. When `allowDeferred` is true (explicit file/part reads), an unfetched deferred platform file
+/// is downloaded on demand; video posters pass `false` so viewing a chat never downloads an unplayed video.
+async function onDisk(tools: Tools, r: Request, key: string, name: string, allowDeferred = true): Promise<{ path: string; type: string } | Answer> {
+  let found = await uploaded(tools, r, key, name);
+  if ("status" in found) {
+    if (!allowDeferred || found.status !== 404) return found;
+    const deferred = deferredOf(tools, key, name);
+    if (deferred === null) return found;
+    try {
+      await tools.agents!.hub.fetchDeferredFile(key, deferred.thread, deferred.connect, deferred.file.id);
+    } catch (e) {
+      return error(502, (e as Error).message);
+    }
+    found = await uploaded(tools, r, key, name);
+    if ("status" in found) return found;
+  }
   if ("file" in found) return { path: found.file, type: found.contentType };
   const { room, path, relative } = found.archived;
   const back = await withLock(room, async () => {
@@ -152,17 +197,117 @@ async function part(tools: Tools, r: Request, key: string): Promise<Answer> {
 }
 
 /// GET /sessions/:key/poster?name=: a video's poster (drive/posters.ts), a JPEG; 404 when none can be made.
+/// For an unfetched deferred platform video, fetches only the platform cover (`thumbUrl`, e.g. Slack `thumb_video` or
+/// Feishu `image_key`) when available, and returns 404 otherwise without ever downloading the video itself.
 async function posterOf(tools: Tools, r: Request, key: string, dataDir: string | undefined): Promise<Answer> {
   const name = param(r, "name") ?? "";
   if (dataDir === undefined || !wantedPoster(name)) return error(404, "no poster");
-  const found = await onDisk(tools, r, key, name);
-  if ("status" in found) return found;
+  const found = await onDisk(tools, r, key, name, false);
+  if ("status" in found) {
+    if (found.status !== 404) return found;
+    const deferred = deferredOf(tools, key, name);
+    if (deferred?.file.thumbUrl) {
+      try {
+        const cover = await tools.agents!.hub.downloadDeferredThumb(key, deferred.thread, deferred.connect, deferred.file);
+        if (cover !== null) {
+          const small = wantedThumb(cover.path) ? await thumbnail(cover.path, thumbsDir(dataDir)) : null;
+          return small !== null ? fromDisk(small.type, small.path) : fromDisk(cover.type, cover.path);
+        }
+      } catch {
+        return error(404, "no poster");
+      }
+    }
+    return error(404, "no poster");
+  }
   const made = await poster(found.path, thumbsDir(dataDir));
   return made === null ? error(404, "no poster") : fromDisk("image/jpeg", made);
 }
 
-/// What a file read (`sessionPlace`) found.
-type Place = { path: string; name: string; dir: boolean; size: number; mtime: number; contentType: string };
+/// What a file read (`sessionPlace`) found. When `git` is set, the file lives in a shared
+/// repository cache's latest fetched commit (`<data>/repos`) whose working tree is absent (bare)
+/// or behind the fetched remote ref, so bytes and directory entries are read directly from git.
+type GitPlace = { repo: string; ref: string; file: string };
+type Place = { path: string; name: string; dir: boolean; size: number; mtime: number; contentType: string; git?: GitPlace };
+
+const GIT_READ_TIMEOUT_MS = 15_000;
+
+/// Read a byte slice `[offset, offset + length)` from a git blob without writing to disk,
+/// stopping the child process as soon as the requested window has been collected.
+function gitBlobSlice(git: GitPlace, offset: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Promise.resolve(Buffer.alloc(0));
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", git.repo, "cat-file", "blob", `${git.ref}:${git.file}`], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_READ_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      windowsHide: true,
+    });
+    const end = offset + length;
+    const chunks: Buffer[] = [];
+    let seen = 0;
+    let settled = false;
+    let early = false;
+    let errText = "";
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    child.stdout.on("error", () => {});
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled || early) return;
+      const chunkStart = seen;
+      const chunkEnd = seen + chunk.length;
+      seen = chunkEnd;
+      if (chunkEnd > offset && chunkStart < end) {
+        const from = Math.max(0, offset - chunkStart);
+        const to = Math.min(chunk.length, end - chunkStart);
+        if (to > from) chunks.push(chunk.subarray(from, to));
+      }
+      if (seen >= end) {
+        early = true;
+        child.stdout.destroy();
+        child.kill();
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (errText.length < 512) errText += chunk.toString("utf8");
+    });
+    child.on("error", (err) => done(() => reject(err)));
+    child.on("close", (code) => {
+      if (early || code === 0) return done(() => resolve(Buffer.concat(chunks)));
+      done(() => reject(new Error(errText.trim() || `git cat-file exited with ${code}`)));
+    });
+  });
+}
+
+/// List visible (non-dot) entries of a git tree object for `/sessions/:key/peek`.
+function gitTreeEntries(git: GitPlace): Promise<{ name: string; dir: boolean }[]> {
+  const spec = git.file === "" ? git.ref : `${git.ref}:${git.file}`;
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      ["--literal-pathspecs", "-C", git.repo, "ls-tree", "-z", spec],
+      { encoding: "utf8", maxBuffer: 16 << 20, timeout: GIT_READ_TIMEOUT_MS, killSignal: "SIGKILL", windowsHide: true },
+      (err, stdout) => {
+        if (err !== null) return reject(err);
+        const entries: { name: string; dir: boolean }[] = [];
+        for (const raw of stdout.split("\0")) {
+          if (raw === "") continue;
+          const tab = raw.indexOf("\t");
+          if (tab < 0) continue;
+          const header = raw.slice(0, tab);
+          const name = raw.slice(tab + 1);
+          if (name === "" || name.startsWith(".")) continue;
+          const toks = header.split(" ").filter(Boolean);
+          if (toks.length < 2) continue;
+          entries.push({ name, dir: toks[1] === "tree" });
+        }
+        resolve(entries);
+      },
+    );
+  });
+}
 
 /// How much of a file a peek reads, at most: its lines are looked for in this.
 const PEEK_BYTES = 64 * 1024;
@@ -194,24 +339,37 @@ async function peek(read: Tools["read"], r: Request, key: string, dataDir: strin
   const base = { path, name, size, mtime, type: contentType };
   try {
     if (dir) {
+      if (found.git !== undefined) {
+        const entries = await gitTreeEntries(found.git);
+        entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+        return jsonAnswer({ ...base, kind: "dir", entries: entries.slice(0, 12).map((e) => (e.dir ? `${e.name}/` : e.name)), count: entries.length });
+      }
       const entries = (await readdir(path, { withFileTypes: true })).filter((e) => !e.name.startsWith("."));
       entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
       return jsonAnswer({ ...base, kind: "dir", entries: entries.slice(0, 12).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)), count: entries.length });
     }
     if (contentType.startsWith("image/")) {
+      if (found.git !== undefined) {
+        const bytes = size <= PEEK_IMAGE ? await gitBlobSlice(found.git, 0, size) : null;
+        return jsonAnswer({ ...base, kind: "image", ...(bytes ? { image: { type: contentType, data: bytes.toString("base64") } } : {}) });
+      }
       const small = wantedThumb(name) && size > PEEK_IMAGE && dataDir !== undefined ? await thumbnail(path, thumbsDir(dataDir)) : null;
       const [file, type] = small !== null ? [small.path, small.type] : [path, contentType];
       const bytes = small !== null || size <= PEEK_IMAGE ? await readFile(file) : null;
       return jsonAnswer({ ...base, kind: "image", ...(bytes ? { image: { type, data: bytes.toString("base64") } } : {}) });
     }
-    const handle = await open(path, "r");
     let head: Buffer;
-    try {
-      head = Buffer.alloc(Math.min(size, PEEK_BYTES));
-      const { bytesRead } = await handle.read(head, 0, head.length, 0);
-      head = head.subarray(0, bytesRead);
-    } finally {
-      await handle.close();
+    if (found.git !== undefined) {
+      head = await gitBlobSlice(found.git, 0, Math.min(size, PEEK_BYTES));
+    } else {
+      const handle = await open(path, "r");
+      try {
+        head = Buffer.alloc(Math.min(size, PEEK_BYTES));
+        const { bytesRead } = await handle.read(head, 0, head.length, 0);
+        head = head.subarray(0, bytesRead);
+      } finally {
+        await handle.close();
+      }
     }
     if (head.includes(0)) return jsonAnswer({ ...base, kind: "binary" });
     const lines = head.toString("utf8").split(/\r?\n/);
@@ -246,11 +404,20 @@ async function openFile(read: Tools["read"], r: Request, key: string): Promise<A
   if (param(r, "raw") === "1" && (param(r, "offset") !== undefined || param(r, "length") !== undefined)) {
     const range = rangeOf(r);
     if (range === null) return error(400, "invalid offset or length");
+    if (found.git !== undefined) {
+      try {
+        const take = Math.max(0, Math.min(range.length, found.size - range.offset));
+        const bytes = await gitBlobSlice(found.git, range.offset, take);
+        return answered(found.contentType, bytes, { ...named, "stillfail-total": String(found.size) });
+      } catch (e) {
+        return error(500, ioMessage(e as NodeJS.ErrnoException));
+      }
+    }
     return rangeAnswer(found.path, found.contentType, range.offset, range.length, named);
   }
   if (found.size > OPEN_MAX) return error(413, "too big to open here");
   try {
-    const bytes = await readFile(found.path);
+    const bytes = found.git !== undefined ? await gitBlobSlice(found.git, 0, found.size) : await readFile(found.path);
     if (param(r, "raw") === "1") return answered(found.contentType, bytes, named);
     return jsonAnswer({ name: found.name, path: found.path, type: found.contentType, size: bytes.length, bytes: bytes.toString("base64") });
   } catch (e) {

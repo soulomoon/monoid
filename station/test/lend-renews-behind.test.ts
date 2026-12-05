@@ -19,6 +19,7 @@ import { Fibers } from "../src/ops/fibers.ts";
 import { type Line, hearLines } from "../src/ops/log.ts";
 import { Sharing, type SharingDeps } from "../src/share/index.ts";
 import { ProfileLoginOver, RenewRefused } from "../src/accounts/console.ts";
+import { agyToken } from "../src/agents/agy.ts";
 import { given, settle, testClock } from "./hub-fakes.ts";
 
 const lines: Line[] = [];
@@ -277,10 +278,111 @@ test("FB-44: a Codex login lent with less than an hour left whose renewal is ref
     lent.catch(() => {});
     await given(s.reached, "its renewal asked");
     // (its refresh token turned down by the token endpoint: no renewal will ever come of it)
-    s.renewal.reject(new RenewRefused(401, "the token endpoint answered 401"));
+    s.renewal.reject(new RenewRefused(401));
     await assert.rejects(lent, (e: Error) => e instanceof ProfileLoginOver && /登录已过期或失效/.test(e.message));
     assert.deepEqual(expired, [s.copy.id], "the borrower's copy marked signed out at once");
     await settle();
     assert.ok(rechecked.includes(true), "the host checks its own login again, for borrowers from before to read");
   } finally { await s.a.sharing.close(); await s.b.sharing.close(); }
+});
+
+test("a Codex login right above CODEX_MIN_MS whose renewal outlasts the bound is still lent as promised", async () => {
+  // 60m 05s left at lend start: after waiting LEND_BOUND_MS (10 s) it drops to 59m 55s, still lendable.
+  const s = await sharedCodex(3605);
+  try {
+    const lent = s.b.sharing.lendCodex(s.copy);
+    await given(s.reached, "its renewal asked");
+    await s.time.adjust(LEND_BOUND_MS + 5);
+    const until = await given(lent, "lent at the bound despite ticking below 60m during wait");
+    assert.ok(until > Date.now() + 3580_000, "the existing Codex login was lent");
+    s.renewal.reject(new Error("the app-server did not answer"));
+    await s.a.sharing.renewedBehind("plus");
+  } finally { await s.a.sharing.close(); await s.b.sharing.close(); }
+});
+
+const AGY = { id: "gem", name: "Google AI", runtime: "agy", access: { kind: "subscription" }, home: "homes/gem", env: {} };
+const agyLogin = (nowMs: number, seconds: number, token = "ya29.existing") =>
+  JSON.stringify({
+    token: { access_token: token, token_type: "Bearer", refresh_token: "1//refresh", expiry: new Date(nowMs + seconds * 1000).toISOString(), expires_in: 3599 },
+    auth_method: "consumer",
+    id_token_email: "dev@example.com",
+  });
+
+async function sharedAgy(seconds: number, extraA: Partial<SharingDeps> = {}, extraB: Partial<SharingDeps> = {}) {
+  const all = new Map<string, Sharing>();
+  const renewal = held<void>();
+  const reached = held();
+  const time = testClock();
+  const startNow = Date.now();
+  await time.adjust(startNow);
+  const a = station(A, all, [AGY], async () => false, time.clock, {
+    agyRenew: () => (reached.resolve(), renewal.promise),
+    ...extraA,
+  });
+  const b = station(B, all, [], async () => false, time.clock, extraB);
+  all.set(A, a.sharing).set(B, b.sharing);
+  const hostHome = join(a.data, "homes", "gem");
+  const file = agyToken(hostHome);
+  mkdirSync(join(hostHome, "agy", ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(file, agyLogin(startNow, seconds));
+  await a.sharing.shareProfile("gem", true, null);
+  await a.sharing.reconcile();
+  await b.sharing.reconcile();
+  const copy = b.config.raw().profiles[0];
+  assert.ok(copy, "B has A's agy profile");
+  const renewed = (lasts: number) => { writeFileSync(file, agyLogin(time.clock.currentTimeMillisUnsafe(), lasts, "ya29.renewed")); renewal.resolve(); };
+  return { a, b, time, startNow, renewal, renewed, reached: reached.promise, copy: { ...copy, home: join(b.data, copy.home) } };
+}
+
+test("an Antigravity login right above AGY_MIN_MS whose renewal outlasts the bound is still lent as promised", async () => {
+  // 42m 05s left at lend start: after waiting LEND_BOUND_MS (10 s) it drops to 41m 55s (< 42m), must still be lent.
+  const s = await sharedAgy(42 * 60 + 5);
+  try {
+    const lent = s.b.sharing.lendAgy(s.copy);
+    await given(s.reached, "its renewal asked");
+    await s.time.adjust(LEND_BOUND_MS + 5);
+    const until = await given(lent, "lent at the bound despite ticking below 42m during wait");
+    assert.ok(until > s.startNow + 41 * 60_000, "the existing 42m Antigravity login was lent");
+    s.renewal.reject(new Error("Command failed: agy models"));
+    await s.a.sharing.renewedBehind("gem");
+  } finally { await s.a.sharing.close(); await s.b.sharing.close(); }
+});
+
+test("an Antigravity login right above AGY_MIN_MS whose renewal fails transiently within the bound is still lent", async () => {
+  // 42m 05s left at lend start: renewal fails transiently after 6 s (inTime branch, 41m 59s left), must still be lent.
+  const s = await sharedAgy(42 * 60 + 5);
+  try {
+    const lent = s.b.sharing.lendAgy(s.copy);
+    await given(s.reached, "its renewal asked");
+    await s.time.adjust(6_000);
+    s.renewal.reject(new Error("Command failed: agy models"));
+    const until = await given(lent, "lent after transient renewal failure within bound");
+    assert.ok(until > s.startNow + 41 * 60_000, "the existing 42m Antigravity login was lent");
+  } finally { await s.a.sharing.close(); await s.b.sharing.close(); }
+});
+
+test("an Antigravity login below AGY_MIN_MS waits for renewal and is refused when renewal fails (transient or LOGIN_OVER)", async () => {
+  // 30m left (< AGY_MIN_MS = 42m) + transient failure -> waits past LEND_BOUND_MS, then refused.
+  const fail30 = await sharedAgy(30 * 60);
+  try {
+    const lent = fail30.b.sharing.lendAgy(fail30.copy);
+    lent.catch(() => {});
+    await given(fail30.reached, "30m renewal asked");
+    await fail30.time.adjust(LEND_BOUND_MS);
+    assert.equal(await answered(lent), false, "no bound below AGY_MIN_MS: waits for renewal");
+    fail30.renewal.reject(new Error("Command failed: agy models"));
+    await assert.rejects(lent, /未能借出/);
+  } finally { await fail30.a.sharing.close(); await fail30.b.sharing.close(); }
+
+  // 30m left + permanent LOGIN_OVER -> refused as expired.
+  const expired: string[] = [];
+  const over30 = await sharedAgy(30 * 60, {}, { loginExpired: (id) => void expired.push(id) });
+  try {
+    const lent = over30.b.sharing.lendAgy(over30.copy);
+    lent.catch(() => {});
+    await given(over30.reached, "30m LOGIN_OVER renewal asked");
+    over30.renewal.reject(new RenewRefused(401));
+    await assert.rejects(lent, (e: Error) => e instanceof ProfileLoginOver && /登录已过期或失效/.test(e.message));
+    assert.deepEqual(expired, [over30.copy.id]);
+  } finally { await over30.a.sharing.close(); await over30.b.sharing.close(); }
 });

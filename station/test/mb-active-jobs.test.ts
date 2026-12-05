@@ -1,4 +1,4 @@
-// The MoonBit session backfill builds an older store's active-job lookups beside the running queue and publishes them
+// The reader's session backfill builds an older store's active-job lookups beside the running queue and publishes them
 // (and copies the remote keys of an other-jobs table older than its remote index) as `activeJobUpgradeStep` does: the
 // same schema, answers and rows, batch by batch, with jobs written meanwhile and the schema changed between batches.
 import assert from "node:assert/strict";
@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { activeJobUpgradeStep } from "./reference/backfill/active-jobs-upgrade.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A jobs table of 400 jobs (watched and not, running and done, some remote); `remote`: the two lookups already there
 /// but the other jobs' table from before its remote index.
@@ -57,8 +57,8 @@ function tables(db: DatabaseSync): string {
 }
 
 for (const remote of [false, true]) {
-  test(`the MoonBit session backfill ${remote ? "copies the remote keys" : "builds and publishes the active-job lookups"} as the TypeScript does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's session backfill ${remote ? "copies the remote keys" : "builds and publishes the active-job lookups"} as the TypeScript does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(remote), mb = old(remote);
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
     try {

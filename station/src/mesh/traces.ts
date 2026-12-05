@@ -234,7 +234,7 @@ export function otlpBody(station: string, spans: unknown[], resource: [string, s
   });
 }
 
-/// Records an internal span payload emitted by the MoonBit `--sessions` program (`told("trace", [payload])`).
+/// Records an internal span payload emitted by the reader's `--sessions` program (`told("trace", [payload])`).
 export function recordTracePayload(traces: Traces | null | undefined, payload: unknown): void {
   if (!traces || !traces.enabled || payload === null || typeof payload !== "object") return;
   const p = payload as Record<string, unknown>;

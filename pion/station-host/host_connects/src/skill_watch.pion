@@ -1,0 +1,105 @@
+import "host_runtime"
+import "host_upkeep"
+import "net"
+
+// The watches of shared skills (station/src/share/index.ts `watchDir`, ops/follow.ts `FollowedTree`): each directory of
+// a skill the share actor follows watched on its own, never one recursive watch over a tree agents write to (which
+// directories: host_upkeep `skill_watch_dirs`); a change told back to the share actor once it has settled for
+// SKILL_SETTLE_MS, the tree looked at again then. Started by the main package beside the share actor, whose mailbox
+// (`ShareHandle.skill_watch`) says what to follow; ends as that mailbox is stopped or the station stops.
+
+let SKILL_SETTLE_MS : Int64 = 2000L
+
+struct Followed {
+  root : String
+  fds : Array[Int]
+}
+
+fn close_all(w : World, r : host_runtime::Reactor[String], fds : Array[Int]) -> Unit {
+  for fd in fds {
+    r.remove(w, fd)
+    hc_watch_close(fd)
+  }
+}
+
+// Watches for every directory of `root`'s tree, each added to one watch where the system lets one watch more than one
+// directory (inotify, kqueue), else a watch of its own (Windows').
+fn open_tree(w : World, r : host_runtime::Reactor[String], key : String, root : String) -> Array[Int] {
+  let fds : Array[Int] = []
+  let mut current = -1
+  for dir in host_upkeep::skill_watch_dirs(root) {
+    if current >= 0 && hc_watch_add(current, dir.as_cstr()) >= 0 { continue }
+    let fd = hc_watch_open()
+    if fd < 0 { break }
+    if hc_watch_add(fd, dir.as_cstr()) < 0 || !r.add(w, fd, key, net::EV_READ) {
+      hc_watch_close(fd)
+      continue
+    }
+    fds.push(fd)
+    current = fd
+  }
+  fds
+}
+
+pub fn follow_shared_skills(w : World, stop : host_runtime::CancelToken, share : host_upkeep::ShareHandle) -> Unit {
+  let box = match share.skill_watch { Some(b) => b; None => return }
+  let opened : Result[host_runtime::Reactor[String], String] = host_runtime::Reactor::open(w, stop)
+  let r = match opened { Ok(r) => r; Err(_) => return }
+  if !r.add(w, box.fd, "", net::EV_READ) { r.close(w); return }
+  let followed : Map[String, Followed] = Map::new()
+  let due : Map[String, Int64] = Map::new()
+  let mut open = true
+  while open && !host_runtime::cancelled(stop) {
+    let now = clock_now_ms(w)
+    let mut wait = -1
+    for key in due.keys() {
+      let left = if due[key] > now { (due[key] - now).to_int() } else { 0 }
+      if wait < 0 || left < wait { wait = left }
+    }
+    let events = match r.wait(w, wait) { Ok(e) => e; Err(_) => break }
+    for ev in events {
+      match ev {
+        Cancelled => open = false
+        Timeout => ()
+        Source("", _) => {
+          while true {
+            match box.try_recv() {
+              Ok(Some(host_upkeep::SkillWatch::Follow(key, root))) => {
+                match followed.get(key) { Some(f) => close_all(w, r, f.fds); None => () }
+                followed.set(key, Followed::{ root: root, fds: open_tree(w, r, key, root) })
+              }
+              Ok(Some(host_upkeep::SkillWatch::Unfollow(key))) => {
+                match followed.get(key) { Some(f) => close_all(w, r, f.fds); None => () }
+                let _ = followed.remove(key)
+                let _ = due.remove(key)
+              }
+              Ok(None) => { open = false; break }
+              Err(_) => break
+            }
+          }
+        }
+        Source(key, _) => {
+          match followed.get(key) { Some(f) => { for fd in f.fds { let _ = hc_watch_drain(fd) } }; None => () }
+          // timer: a debounce of a burst of changes, told once they settle
+          due.set(key, clock_now_ms(w) + SKILL_SETTLE_MS)
+        }
+      }
+    }
+    let after = clock_now_ms(w)
+    for key in due.keys() {
+      if due[key] > after { continue }
+      let _ = due.remove(key)
+      match followed.get(key) {
+        Some(f) => {
+          // (the tree looked at again: a directory made or gone since is followed as it is now)
+          close_all(w, r, f.fds)
+          followed.set(key, Followed::{ root: f.root, fds: open_tree(w, r, key, f.root) })
+          if !share.send(host_upkeep::ShareMsg::SkillChanged(key)) { open = false }
+        }
+        None => ()
+      }
+    }
+  }
+  for key in followed.keys() { close_all(w, r, followed[key].fds) }
+  r.close(w)
+}

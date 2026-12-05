@@ -4,6 +4,7 @@
 // before) and the core (station/sync.ts), as titles.ts is for a chat's name: the station makes the chat list, never a
 // list for one device.
 import * as titles from "./titles.ts";
+import { CMFT_CHANNEL_PREFIX, cmftChannelAuthorName, extractLegacyCmftPreview, isGenericChannelAuthor } from "./cmft-display.ts";
 
 type J = Record<string, any>;
 
@@ -49,6 +50,29 @@ export function worded(row: J, words: Words): J {
   const last = out.last;
   if (words.admin !== undefined && last && typeof last === "object" && (last.authorName === null || last.authorName === undefined)
     && last.authorKind === "person" && last.author === "local") out.last = { ...last, authorName: words.admin };
+  // Legacy CMFT rows from older stations before `<cmft-event>` and `channel:` were cleaned on the station side.
+  if (out.last && typeof out.last === "object" && out.last.authorKind === "person") {
+    const rawLastText = typeof out.last.text === "string" ? out.last.text : "";
+    const legacyCmft = rawLastText.startsWith("<cmft-event ") ? extractLegacyCmftPreview(rawLastText) : null;
+    const rawAuthor = typeof out.last.author === "string" ? out.last.author : "";
+    const rawAuthorName = out.last.authorName;
+    let nextAuthorName = rawAuthorName;
+    if (legacyCmft !== null && isGenericChannelAuthor(rawAuthor)) {
+      nextAuthorName = legacyCmft.sender;
+    } else if (
+      rawAuthor.startsWith(CMFT_CHANNEL_PREFIX) &&
+      (rawAuthorName === rawAuthor || rawAuthorName === null || rawAuthorName === undefined)
+    ) {
+      nextAuthorName = cmftChannelAuthorName(rawAuthor);
+    }
+    if (legacyCmft !== null || nextAuthorName !== rawAuthorName) {
+      out.last = {
+        ...out.last,
+        ...(legacyCmft !== null ? { text: legacyCmft.text } : {}),
+        ...(nextAuthorName !== rawAuthorName ? { authorName: nextAuthorName } : {}),
+      };
+    }
+  }
   return out;
 }
 

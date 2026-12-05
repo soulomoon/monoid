@@ -8,7 +8,7 @@
 // device in the lock), that it answers the request as asked, and that it stays within what the item allows.
 import type { LockState } from "../../../shared/lock.ts";
 import { wall } from "../ops/fibers.ts";
-import { type CrossListing, type Grant, type Item, type Mode, type Request, type Scope, type Vault, TAG, allows, grantContext, newBoxPair, openSeal, signedOk, signerOf } from "./crypto.ts";
+import { type CrossListing, type Grant, type Item, type Mode, type Request, type Scope, type Vault, TAG, allows, grantContext, newBoxPair, openSeal, signedOk, signersOf } from "./crypto.ts";
 
 /// The longest a grant may last, by its scope (seconds), with a minute's slack for the clocks of phone and station. A
 /// chat's ends when the chat is archived; 30 days at most, should it never be.
@@ -18,26 +18,24 @@ const SLACK = 60;
 /// An item's secret as the app seals it into a grant: its kind, name and fields.
 export type Secret = { kind: string; name: string; fields: Record<string, string> };
 
-export type Held = { request: Request; grant: Grant; secret: Secret; uses: number; until?: number };
+export type Held = { request: Request; grant: Grant; secret: Secret; uses: number; until?: number; signer?: { sub: string; device: string; signKey: string } };
 
 /// What a keeper holds, as it goes over to the next station process at a handover: the boxes of the requests still
 /// waiting (their private halves, base64) and the grants held.
 export type Carried = { boxes: [string, string][]; held: Held[] };
 
-/// What a keeper is told of: whether a session's chat is over (archived or gone), and where its grants are kept
-/// across restarts (`save` each grant taken or used, `forget` each one gone).
-export type KeeperDeps = { ended?(session: string): boolean; kept?: {
+/// What a keeper is told of: whether a session's chat is over (archived or gone), where its grants are kept
+/// across restarts (`save` each grant taken or used, `forget` each one gone), and when a held grant is actively
+/// revoked (failed `current` check or session ended on recheck, distinct from normal expiry).
+export type KeeperDeps = { ended?(session: string): boolean; revoked?(h: Held): void; kept?: {
   save(h: Held): void; forget(h: Held): void; spendOnce?(h: Held): boolean | null;
   spendAgain?(h: Held): boolean | null; renew?(h: Held, until: number): number | false | null;
   current?(h: Held): { uses: number; until?: number } | false | null;
   expire?(h: Held, now: number): boolean | null;
 } };
 
-/// Whether `host` is one of `patterns`: the same name, or under a `*.` pattern's domain (not the domain itself).
-export function hostAllowed(host: string, patterns: string[]): boolean {
-  const h = host.toLowerCase().replace(/\.$/, "");
-  return patterns.some((p) => (p.startsWith("*.") ? h.endsWith(p.slice(1)) && h.length > p.length - 1 : h === p));
-}
+import { hostAllowed } from "../secret-run/host.ts";
+export { hostAllowed };
 
 /// The value a grant's secret is used as: a token's value, a login's password, an SSH key's private key, a file's
 /// content (its bytes in base64), a sign-in's cookies.
@@ -169,8 +167,10 @@ export class Keeper {
   #refresh(h: Held): boolean {
     const current = this.#d.kept?.current?.(h);
     if (current === false) {
-      // Another connection removed or replaced the durable grant. Do not delete its newer record.
+      // Another connection removed or replaced the durable grant, or its lock/vault/item was revoked.
+      // Do not delete a newer durable record; notify listeners of revocation so active browser sign-ins evict at once.
       this.#forget(h.request.id, false);
+      this.#d.revoked?.(h);
       return false;
     }
     if (current !== null && current !== undefined) {
@@ -208,7 +208,7 @@ export class Keeper {
   /// Check and open a grant without changing the keeper. The returned operation takes it once, provided the box
   /// still belongs to this request and the grant has not expired. This lets callers verify the decision's database
   /// state under a write transaction without holding that writer during signature verification and decryption.
-  prepareAccept(lock: LockState, vault: Vault, item: Item, request: Request, grant: Grant): string | (() => string | null) {
+  prepareAccept(lock: LockState, vault: Vault, item: Item, request: Request, grant: Grant, expectedSub?: string): string | (() => string | null) {
     const g = grant as any;
     if (g === null || typeof g !== "object" || g.v !== 1) return "a grant is {v: 1, …}";
     if (request.status !== "pending") return `the request is ${request.status}`;
@@ -227,8 +227,11 @@ export class Keeper {
     }
     if (g.mode === "proxy" && g.hosts.length === 0) return "a grant through the proxy names its hosts";
     if (g.mode === "browser" && g.hosts.length === 0) return "a sign-in's grant names its sites (an app from before sign-ins sends none: update it)";
-    const by = typeof g.sig?.key === "string" ? signerOf(lock, g.sig.key) : null;
-    if (by === null || !vault.members.includes(by.sub)) return "a grant is signed by a vault member's device in the lock";
+    const by = typeof g.sig?.key === "string" ? signersOf(lock, g.sig.key) : [];
+    const matched = expectedSub !== undefined
+      ? (vault.members.includes(expectedSub) ? by.find((s) => s.sub === expectedSub) : undefined)
+      : by.find((s) => vault.members.includes(s.sub));
+    if (matched === undefined) return "a grant is signed by a vault member's device in the lock";
     if (!signedOk(g, TAG.grant)) return "the grant's signature is invalid";
     const box = this.#boxes.get(request.id);
     if (box === undefined) return "this station no longer holds the request's box (it restarted): ask again";
@@ -240,18 +243,19 @@ export class Keeper {
     }
     if (secret === null || typeof secret !== "object" || valueOf(secret) === null) return "the grant's secret has no value to use";
     const checked = structuredClone(grant);
+    const signer = { sub: matched.sub, device: matched.device, signKey: g.sig.key as string };
     return () => {
       if (this.#boxes.get(request.id) !== box) return "this station no longer holds the request's box (it restarted): ask again";
       if (checked.exp <= this.#now()) return "the grant's expiry is out of range for its scope";
       this.#boxes.delete(request.id);
-      this.#hold({ request: { ...request, status: "granted" }, grant: checked, secret, uses: 0 });
+      this.#hold({ request: { ...request, status: "granted" }, grant: checked, secret, uses: 0, signer });
       return null;
     };
   }
 
   /// Takes `grant` for `request` (of `item` in `vault`, as the lock has it now); why not, or null when taken.
-  accept(lock: LockState, vault: Vault, item: Item, request: Request, grant: Grant): string | null {
-    const prepared = this.prepareAccept(lock, vault, item, request, grant);
+  accept(lock: LockState, vault: Vault, item: Item, request: Request, grant: Grant, expectedSub?: string): string | null {
+    const prepared = this.prepareAccept(lock, vault, item, request, grant, expectedSub);
     return typeof prepared === "string" ? prepared : prepared();
   }
 
@@ -279,8 +283,9 @@ export class Keeper {
     }
     if (g.mode === "proxy" && g.hosts.length === 0) return "a grant through the proxy names its hosts";
     if (g.mode === "browser" && g.hosts.length === 0) return "a sign-in's grant names its sites (an app from before sign-ins sends none: update it)";
-    const by = typeof g.sig?.key === "string" ? signerOf(lock, g.sig.key) : null;
-    if (by === null || by.sub !== expectedSub) return "a cross-workspace grant is signed by its owner's device in the lock";
+    const by = typeof g.sig?.key === "string" ? signersOf(lock, g.sig.key) : [];
+    const matched = by.find((s) => s.sub === expectedSub);
+    if (matched === undefined) return "a cross-workspace grant is signed by its owner's device in the lock";
     if (!signedOk(g, TAG.grant)) return "the grant's signature is invalid";
     const box = this.#boxes.get(request.id);
     if (box === undefined) return "this station no longer holds the request's box (it restarted): ask again";
@@ -292,11 +297,12 @@ export class Keeper {
     }
     if (secret === null || typeof secret !== "object" || valueOf(secret) === null) return "the grant's secret has no value to use";
     const checked = structuredClone(grant);
+    const signer = { sub: matched.sub, device: matched.device, signKey: g.sig.key as string };
     return () => {
       if (this.#boxes.get(request.id) !== box) return "this station no longer holds the request's box (it restarted): ask again";
       if (checked.exp <= this.#now()) return "the grant's expiry is out of range for its scope";
       this.#boxes.delete(request.id);
-      this.#hold({ request: { ...request, status: "granted" }, grant: checked, secret, uses: 0 });
+      this.#hold({ request: { ...request, status: "granted" }, grant: checked, secret, uses: 0, signer });
       return null;
     };
   }
@@ -436,6 +442,49 @@ export class Keeper {
       if (typeof h !== "string") result.push(h);
     }
     return result;
+  }
+
+  /// Active grants `session` holds whose expiry has not elapsed and whose backing lock/vault/item is still valid,
+  /// including already-spent `once` grants (for restoring Chrome passkeys across handover without changing `uses`).
+  activeHeld(session: string): Held[] {
+    const result: Held[] = [];
+    for (const id of [...(this.#heldBySession.get(session) ?? [])]) {
+      const h = this.#held.get(id);
+      if (h === undefined || h.request.session !== session) continue;
+      if (!this.#refresh(h)) continue;
+      if (this.#d.ended?.(session)) {
+        this.#forget(id);
+        continue;
+      }
+      if ((h.until ?? h.grant.exp) <= this.#now()) {
+        this.#expire(h);
+        continue;
+      }
+      result.push(h);
+    }
+    return result;
+  }
+
+  /// Proactively re-checks held grants (in `ws`, or across all workspaces when omitted) against live lock/vault/item
+  /// state, immediately evicting any revoked or ended grant (firing `revoked`) and expiring any due grant.
+  recheck(ws?: string): Held[] {
+    const evicted: Held[] = [];
+    for (const h of [...this.#held.values()]) {
+      if (ws !== undefined && h.request.ws !== ws && h.request.cross?.workspace !== ws) continue;
+      if (this.#held.get(h.request.id) !== h) continue;
+      if (!this.#refresh(h)) {
+        evicted.push(h);
+        continue;
+      }
+      if (this.#d.ended?.(h.request.session)) {
+        this.#forget(h.request.id);
+        this.#d.revoked?.(h);
+        evicted.push(h);
+        continue;
+      }
+      if ((h.until ?? h.grant.exp) <= this.#now()) this.#expire(h);
+    }
+    return evicted;
   }
 
   /// Whether request `id` still has its box here.

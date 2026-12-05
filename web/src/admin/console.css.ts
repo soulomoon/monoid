@@ -265,3 +265,22 @@ export const ticks = style({ position: "relative", height: "16px", fontSize: var
 globalStyle(`${ticks} > span`, { position: "absolute", top: "0", transform: "translateX(-50%)", whiteSpace: "nowrap" });
 globalStyle(`${ticks} > span[data-edge=start]`, { transform: "none" });
 globalStyle(`${ticks} > span[data-edge=end]`, { transform: "translateX(-100%)" });
+
+export const hubStatsHead = style({
+  display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "8px 16px",
+});
+globalStyle(`${hubStatsHead} h2`, { margin: "0", fontSize: vars.textUi, lineHeight: "22px", fontWeight: "600" });
+export const hubPods = style({ display: "grid", gap: "10px", minWidth: "0" });
+export const hubPod = style({
+  display: "grid", gridTemplateColumns: "auto minmax(0, 1fr) auto", alignItems: "start", gap: "6px 10px",
+  "@media": { [NARROW]: { gridTemplateColumns: "auto minmax(0, 1fr)" } },
+});
+globalStyle(`${hubPod} > :first-child`, { marginTop: "7px" });
+globalStyle(`${hubPod} > dl`, { "@media": { [NARROW]: { gridColumn: "2" } } });
+export const hubPodInfo = style({ display: "grid", gap: "2px", minWidth: "0" });
+export const hubPodHead = style({ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "0 12px", lineHeight: "22px" });
+globalStyle(`${hubPodHead} > b`, { fontSize: vars.textUi, fontWeight: "600", overflowWrap: "anywhere" });
+globalStyle(`${hubPodHead} > span`, { fontSize: vars.textMeta, color: vars.subtle });
+export const hubCharts = style([relayCharts, { gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))" }]);
+export const hubNumbers = style([relayNumbers, {}]);
+globalStyle(`${hubNumbers} :is(dt, dd)`, { whiteSpace: "normal", overflowWrap: "anywhere" });

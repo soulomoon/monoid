@@ -1,0 +1,271 @@
+// The `/events` stream across freezes and wakes on the runtime's virtual clock (`station_events_wake.pion`, #9819),
+// after `client/core-ts/test/link-freeze-wake.test.ts`: a freeze past `STREAM_IDLE_MS` on a racing wire never lets a
+// live stream go at once, a dead one goes `POST_FREEZE_IDLE_MS` later, a plain 40 s silence still goes at 40 s and
+// waits `RECONNECT_MS`, and a stream from before a wake that breaks soon after it opens again at once, once.
+
+import "effect"
+import "outbox"
+
+let WK_WS : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+struct WkStream {
+  at : Int64
+  on_chunk : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+}
+
+struct WkEnv {
+  rt : effect::Runtime
+  ev : StationEvents
+  streams : Array[WkStream]
+  // how far the wall clock is ahead of the runtime's: a freeze the runtime's clock did not see
+  wall : Array[Int64]
+}
+
+fn wk_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station events wake: " + msg)
+  }
+}
+
+fn wk_env(races : Bool = true) -> WkEnv {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "acct-wake") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let streams : Array[WkStream] = []
+  let tr = StationTransport::{
+    request_k: fn(_ : String, _ : String, _ : Array[(String, String)], _ : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: Bytes::new(0) }))
+    },
+    stream_k: fn(_ : String, _ : Array[(String, String)], on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      streams.push(WkStream::{ at: rt.now(), on_chunk: on_chunk, k: k })
+    },
+  }
+  let ev = StationEvents::new(WK_WS, WK_WS + "/st1", db, outbox::FrameOutbox::new(fn() -> Unit {}), tr)
+  if races {
+    ev.set_serving_link_getter(Some(fn() -> (Int, Int64) { (1, 1L) }))
+  }
+  let wall : Array[Int64] = [0L]
+  ev.set_wall_clock(fn() -> Int64 { rt.now() + wall[0] })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  wk_must(streams.length() == 1, "opened at start")
+  let env = WkEnv::{ rt: rt, ev: ev, streams: streams, wall: wall }
+  // heard, at a known time
+  wk_ping(env, 0)
+  env.rt.advance(20)
+  env
+}
+
+fn wk_ping(env : WkEnv, i : Int) -> Unit {
+  let s = env.streams[i]
+  let f = s.on_chunk
+  f(": ping\n\n".to_bytes())
+  let _ = env.rt.run_ready()
+}
+
+fn wk_end(env : WkEnv, i : Int, err : Option[String]) -> Unit {
+  let s = env.streams[i]
+  let f = s.k
+  match err {
+    Some(m) => f(effect::Exit::Failed(effect::EffectError::Custom(m)))
+    None => f(effect::Exit::Succeeded(()))
+  }
+  let _ = env.rt.run_ready()
+}
+
+/// A freeze of `freeze_ms` past the last ping (`simulateFreeze`): the runtime's clock comes to just before the idle
+/// wait's end, the wall clock jumps on past it (the process was frozen), and the timer runs on waking.
+fn wk_freeze(env : WkEnv, freeze_ms : Int) -> Unit {
+  env.rt.advance(STREAM_IDLE_MS - 100)
+  wk_must(env.streams.length() == 1, "not let go before the freeze")
+  env.wall[0] = env.wall[0] + (freeze_ms - STREAM_IDLE_MS).to_int64()
+  env.rt.advance(200)
+}
+
+fn wk_waits(env : WkEnv, ms : Int) -> Bool {
+  match env.ev.connection_state() {
+    ConnectionState::Reconnecting(d) => d == ms
+    _ => false
+  }
+}
+
+fn wk_up(env : WkEnv) -> Bool {
+  match env.ev.connection_state() {
+    ConnectionState::Connected => true
+    _ => false
+  }
+}
+
+fn wk_wake(env : WkEnv, id : Int, counts : Bool = true) -> Unit {
+  env.ev.note_wake(env.rt, id, counts)
+  let _ = env.rt.run_ready()
+}
+
+test "wake: a plain 40 s silence lets the stream go at STREAM_IDLE_MS and waits RECONNECT_MS" {
+  let env = wk_env()
+  env.rt.advance(STREAM_IDLE_MS - 200)
+  wk_must(env.streams.length() == 1, "kept before STREAM_IDLE_MS")
+  env.rt.advance(300)
+  // let go at 40 s: waiting its backoff, not opened again yet
+  wk_must(wk_waits(env, reconnect_ms()), "waiting RECONNECT_MS")
+  env.rt.advance(reconnect_ms() - 200)
+  wk_must(env.streams.length() == 1, "not opened before RECONNECT_MS")
+  env.rt.advance(300)
+  wk_must(env.streams.length() == 2, "opened again after RECONNECT_MS")
+}
+
+test "wake: a freeze past STREAM_IDLE_MS on a racing wire keeps a live stream; it speaks and nothing is opened again" {
+  for freeze in [45000, 90000, 120000] {
+    let env = wk_env()
+    wk_freeze(env, freeze)
+    wk_must(env.streams.length() == 1 && wk_up(env), "kept at the unfreeze: " + freeze.to_string())
+    env.rt.advance(20)
+    wk_wake(env, 1)
+    env.rt.advance(50)
+    wk_ping(env, 0)
+    env.rt.advance(POST_FREEZE_IDLE_MS + 2000)
+    wk_must(env.streams.length() == 1 && wk_up(env), "kept after it spoke: " + freeze.to_string())
+  }
+}
+
+test "wake: a frozen stream that stays silent goes POST_FREEZE_IDLE_MS after the unfreeze, opened again at once" {
+  let env = wk_env()
+  wk_freeze(env, 90000)
+  let unfroze = env.rt.now()
+  env.rt.advance(POST_FREEZE_IDLE_MS - 300)
+  wk_must(env.streams.length() == 1, "still in the grace")
+  env.rt.advance(400)
+  wk_must(env.streams.length() == 2, "opened again at the grace's end, no backoff")
+  let took = env.streams[1].at - unfroze
+  wk_must(took >= (POST_FREEZE_IDLE_MS - 200).to_int64() && took <= (POST_FREEZE_IDLE_MS + 200).to_int64(), "in about POST_FREEZE_IDLE_MS: " + took.to_string())
+}
+
+test "wake: a wake just before the idle wait ends gives what is left of POST_FREEZE_IDLE_MS" {
+  let env = wk_env()
+  env.rt.advance(STREAM_IDLE_MS - 200)
+  wk_wake(env, 1)
+  env.rt.advance(250)
+  wk_must(env.streams.length() == 1 && wk_up(env), "a recent wake's grace, not let go at 40 s")
+  wk_ping(env, 0)
+  env.rt.advance(POST_FREEZE_IDLE_MS + 2000)
+  wk_must(env.streams.length() == 1, "kept after it spoke")
+}
+
+test "wake: a stream not on a racing wire is let go at STREAM_IDLE_MS even after a freeze" {
+  let env = wk_env(races=false)
+  wk_freeze(env, 90000)
+  wk_must(wk_waits(env, reconnect_ms()), "let go at once, its backoff waited")
+}
+
+test "wake: a stream from before a wake that breaks just after it opens again at once, once a wake" {
+  for eof in [false, true] {
+    let env = wk_env()
+    env.rt.advance(5000)
+    wk_wake(env, 1)
+    env.rt.advance(10)
+    wk_end(env, 0, if eof { None } else { Some("connection reset by peer") })
+    wk_must(env.streams.length() == 2 && env.streams[1].at == env.rt.now(), "opened again at once")
+    // broken again with no wake since: its backoff
+    wk_end(env, 1, Some("still broken"))
+    env.rt.advance(reconnect_ms() - 200)
+    wk_must(env.streams.length() == 2, "a second break waits RECONNECT_MS")
+    env.rt.advance(300)
+    wk_must(env.streams.length() == 3, "then opened again")
+    // a later wake hurries once more
+    wk_wake(env, 2)
+    wk_end(env, 2, Some("broken after another wake"))
+    wk_must(env.streams.length() == 4, "another wake, another hurry")
+  }
+}
+
+test "wake: an open under way as the wake came that fails after it is tried again at once; a refusal is not" {
+  let env = wk_env()
+  wk_end(env, 0, Some("drop before"))
+  env.rt.advance(reconnect_ms() + 10)
+  wk_must(env.streams.length() == 2, "a second open under way")
+  wk_wake(env, 1)
+  env.rt.advance(10)
+  wk_end(env, 1, Some("dead from before the wake"))
+  wk_must(env.streams.length() == 3, "tried again at once")
+  wk_end(env, 2, Some("still unreachable"))
+  wk_must(env.streams.length() == 3, "then its backoff")
+  // a refusal with a status after a wake waits as before
+  env.rt.advance(60000)
+  let n = env.streams.length()
+  wk_wake(env, 2)
+  wk_end(env, n - 1, Some("events stream status 503"))
+  wk_must(env.streams.length() == n, "a status refusal is not hurried")
+}
+
+test "wake: a wake older than POST_WAKE_HURRY_MS hurries nothing; one that neither checks nor suspects either" {
+  let env = wk_env()
+  wk_wake(env, 1)
+  env.rt.advance(POST_WAKE_HURRY_MS + 1000)
+  wk_end(env, 0, Some("later drop"))
+  wk_must(env.streams.length() == 1, "a stale wake waits RECONNECT_MS")
+  env.rt.advance(reconnect_ms() + 10)
+  wk_must(env.streams.length() == 2, "then opened again")
+  wk_ping(env, 1)
+  wk_wake(env, 2, counts=false)
+  wk_end(env, 1, Some("drop after a short look away"))
+  wk_must(env.streams.length() == 2, "a wake that checks nothing hurries nothing")
+}
+
+test "wake: any wake takes a reconnect out of its wait; one told twice counts once; a stop lets the wait go" {
+  let env = wk_env()
+  wk_end(env, 0, Some("drop"))
+  env.rt.advance(100)
+  wk_must(env.streams.length() == 1, "waiting its backoff")
+  wk_wake(env, 1, counts=false)
+  wk_must(env.streams.length() == 2, "a wake ends the wait")
+  wk_wake(env, 2)
+  wk_wake(env, 2)
+  wk_must(env.ev.wake_gen() == 1, "one wake told twice counts once: " + env.ev.wake_gen().to_string())
+  // stopped while waiting: nothing opened, the wait let go of
+  wk_end(env, 1, Some("events stream status 500"))
+  env.ev.stop()
+  wk_must(env.ev.woke.waiting.is_none() && env.ev.woke.idle.is_none(), "nothing held of a stopped stream")
+  wk_wake(env, 3)
+  env.rt.advance(60000)
+  wk_must(env.streams.length() == 2, "a stopped stream opens nothing")
+}
+
+test "wake: a wait ended late lets go of none after it; a pause or a reset lets the wait go" {
+  let env = wk_env()
+  let woken : Array[String] = []
+  // one wait, then another put over it before the first ended (a stream begun anew at once)
+  let first = env.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    env.ev.wait_or_wake_k(60000, fn(_ : effect::Exit[Bool]) -> Unit { fk(effect::Exit::Succeeded(())) })
+  })
+  let _ = env.rt.run_ready()
+  let _ = env.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    env.ev.wait_or_wake_k(60000, fn(ex : effect::Exit[Bool]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(true) => woken.push("second")
+        _ => ()
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = env.rt.run_ready()
+  // the first ends only now: the second's wait stays to be woken
+  first.interrupt()
+  let _ = env.rt.run_ready()
+  wk_must(env.ev.woke.waiting.is_some(), "the later wait kept")
+  wk_wake(env, 1, counts=false)
+  wk_must(woken == ["second"], "the later wait woken")
+  // a stream waiting its backoff, paused for admission: the wait let go of
+  wk_end(env, 0, Some("drop"))
+  wk_must(env.ev.woke.waiting.is_some(), "waiting its backoff")
+  env.ev.pause_for_admission()
+  wk_must(env.ev.woke.waiting.is_none(), "a pause lets the wait go")
+  let _ = env.rt.run_ready()
+  wk_must(env.ev.woke.waiting.is_none(), "its end lets nothing else go")
+  env.ev.heard_wall_at = 5L
+  env.ev.reset_state()
+  wk_must(env.ev.heard_wall_at == -1L && env.ev.woke.waiting.is_none(), "a reset forgets when it was heard")
+}

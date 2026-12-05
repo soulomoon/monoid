@@ -13,11 +13,16 @@
 //   tool          a Bash call that waits until background_tasks (or interrupt)
 //   again         a reply, then a turn of its own (no prompt of ours)
 //   exit          says why on stderr and exits 3 in the middle of the turn
+//   …limits:<5h>:<7d>[:rejected]   (anywhere in a message) a rate_limit_event first, as Claude Code 2.1.332 writes it:
+//                 the 5-hour and weekly windows used <5h>% and <7d>% (told as fractions), the 5-hour one refused
+//                 with `:rejected`; then the turn the rest of it asks for
 //   …post:<text>  (anywhere in a message the station hands it) calls chat_post through the MCP endpoint of --mcp-config
 //                 with its token, to the message's thread, ending the turn all_done; then a reply with what it answered
 //                 (`slow:<n> post:<text>`: n deltas, 50 ms apart, before it)
 // Input while busy is read into the turn (a delta "steer:<text>"); "queue:<text>" becomes a turn after it.
 // FAKE_DUMP: its argv and env are appended there as a JSON line, and every line of stdin to FAKE_DUMP.stdin.
+// `-p <prompt>` without --input-format (the station's probe of a token login's allowance, accounts/claude-probe.ts): that
+// one turn, then it exits; FAKE_PROBE=<5h>:<7d>[:rejected] has it tell those limits first, as `limits:` does.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -106,6 +111,26 @@ async function turn(text) {
   backgrounded = false;
   say({ type: "system", subtype: "init", session_id: sessionId, model: flag("--model") || "default", tools: [], mcp_servers: [] });
   say({ type: "system", subtype: "status", status: "requesting", session_id: sessionId });
+  const limits = /limits:(\d+):(\d+)(:rejected)?\s*/.exec(text);
+  if (limits) {
+    text = text.replace(limits[0], "");
+    const status = limits[3] ? "rejected" : "allowed";
+    const window = (used, resetsAt, s) => ({ utilization: Number(used) / 100, resetsAt, status: s });
+    say({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status,
+        resetsAt: 1795960200,
+        rateLimitType: "five_hour",
+        overageStatus: "rejected",
+        overageDisabledReason: "org_level_disabled",
+        isUsingOverage: false,
+        unifiedWindows: { five_hour: window(limits[1], 1795960200, status), seven_day: window(limits[2], 1796313600, "allowed") },
+      },
+      uuid: `rl-${++n}`,
+      session_id: sessionId,
+    });
+  }
   if (text === "fail:auth") result({ is_error: true, result: "API Error: 401 invalid x-api-key" });
   else if (text === "fail:rate") result({ is_error: true, result: "You've hit your weekly limit · resets Oct 8" });
   else if (text === "fail:model") result({ is_error: true, result: "prompt is too long" });
@@ -185,6 +210,12 @@ async function turn(text) {
   busy = false;
   const next = queued.shift();
   if (next !== undefined) setTimeout(() => turn(next), 50);
+}
+
+const prompt = flag("-p");
+if (prompt !== undefined && !prompt.startsWith("--") && !args.includes("--input-format")) {
+  await turn(process.env.FAKE_PROBE ? `limits:${process.env.FAKE_PROBE} ${prompt}` : prompt);
+  process.exit(0);
 }
 
 const rl = readline.createInterface({ input: process.stdin });

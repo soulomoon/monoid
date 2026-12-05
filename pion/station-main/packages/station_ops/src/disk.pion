@@ -8,6 +8,7 @@ pub let DISK_LOW_BYTES : Int64 = 20.to_int64() * 1073741824.to_int64()
 pub let DISK_SOFT_BYTES : Int64 = 30.to_int64() * 1073741824.to_int64()
 pub let DISK_EVERY_MS : Int64 = 300000.to_int64()
 pub let DISK_SOFT_EVERY_MS : Int64 = 30000.to_int64()
+pub let DISK_CHECK_CACHE_MS : Int64 = 10000.to_int64()
 
 pub enum DiskTier {
   Ok
@@ -42,6 +43,81 @@ pub fn disk_tier(free : Int64, total : Int64) -> DiskTier {
   }
 }
 
+/// Hysteresis for pausing new incoming work under low disk: enters paused on `Low`,
+/// clears only on `Ok`, and holds its current state across the `Soft` band (`disk_low..disk_soft`).
+pub fn next_disk_low_paused(paused : Bool, tier : DiskTier) -> Bool {
+  match tier {
+    DiskTier::Low => true
+    DiskTier::Ok => false
+    DiskTier::Soft => paused
+  }
+}
+
+/// Caches local disk-tier probes for `cache_ms` (default `DISK_CHECK_CACHE_MS`) with hysteresis
+/// (`next_disk_low_paused`), so incoming remote-task/mirror/upload bursts do at most one `statvfs`
+/// per `cache_ms` while catching sudden low-disk drops promptly.
+///
+/// Always timestamps against its own injected monotonic clock (`now_ms`, wired to
+/// `host_shim::now_ms()` in production daemons) so wall-clock callers and monotonic-clock callers
+/// can never skew the cache.
+pub struct DiskLowGate {
+  pub mut paused : Bool
+  pub mut has_checked : Bool
+  pub mut checked_at_ms : Int64
+  pub cache_ms : Int64
+  pub probe : () -> DiskTier
+  pub now_ms : () -> Int64
+}
+
+pub fn DiskLowGate::new(
+  probe : () -> DiskTier,
+  now_ms : () -> Int64,
+  cache_ms~ : Int64 = DISK_CHECK_CACHE_MS,
+) -> DiskLowGate {
+  DiskLowGate::{
+    paused: false,
+    has_checked: false,
+    checked_at_ms: 0L,
+    cache_ms: cache_ms,
+    probe: probe,
+    now_ms: now_ms,
+  }
+}
+
+pub fn DiskLowGate::for_path(
+  data_dir : String,
+  now_ms : () -> Int64,
+  cache_ms~ : Int64 = DISK_CHECK_CACHE_MS,
+) -> DiskLowGate {
+  DiskLowGate::new(
+    fn() -> DiskTier {
+      match disk_space(data_dir) {
+        Some(ds) => disk_tier(ds.free, ds.total)
+        None => DiskTier::Ok
+      }
+    },
+    now_ms,
+    cache_ms=cache_ms,
+  )
+}
+
+pub fn DiskLowGate::update(self : DiskLowGate, tier : DiskTier) -> Bool {
+  self.paused = next_disk_low_paused(self.paused, tier)
+  self.has_checked = true
+  self.checked_at_ms = (self.now_ms)()
+  self.paused
+}
+
+pub fn DiskLowGate::is_paused(self : DiskLowGate) -> Bool {
+  let now = (self.now_ms)()
+  if self.has_checked && now - self.checked_at_ms < self.cache_ms {
+    return self.paused
+  }
+  self.paused = next_disk_low_paused(self.paused, (self.probe)())
+  self.has_checked = true
+  self.checked_at_ms = now
+  self.paused
+}
 pub fn disk_every(tier : DiskTier) -> Int64 {
   match tier {
     DiskTier::Ok => DISK_EVERY_MS
@@ -81,4 +157,143 @@ pub fn disk_free(path : String) -> Option[Int64] {
     Some(s) => Some(s.free)
     None => None
   }
+}
+
+/// Whether free space on the disk holding `path` is currently below `disk_low(total)`.
+pub fn is_disk_low(path : String) -> Bool {
+  match disk_space(path) {
+    Some(s) => s.free < disk_low(s.total)
+    None => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Host Machine Role Resolution (`personal` vs `dedicated`)
+// ---------------------------------------------------------------------------
+
+pub enum MachineRole {
+  Personal
+  Dedicated
+}
+
+pub fn machine_role_name(r : MachineRole) -> String {
+  match r {
+    MachineRole::Personal => "personal"
+    MachineRole::Dedicated => "dedicated"
+  }
+}
+
+pub struct MachineRoleResolution {
+  pub role : MachineRole
+  pub source : String // "config" | "monoid-vm" | "default"
+}
+
+/// Checks whether Linux `/proc/cmdline` contains a standalone `monoid.vm=<non-empty>` parameter token.
+pub fn has_monoid_vm_cmdline_token(cmdline : String) -> Bool {
+  let raw = cmdline.to_bytes()
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    while i < n {
+      let c = raw[i].to_int() & 0xFF
+      if c == 32 || c == 9 || c == 10 || c == 13 {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    let start = i
+    while i < n {
+      let c = raw[i].to_int() & 0xFF
+      if c == 32 || c == 9 || c == 10 || c == 13 {
+        break
+      }
+      i = i + 1
+    }
+    if i - start > 10 {
+      let tok = ops_slice_str(cmdline, start, i)
+      if tok.starts_with("monoid.vm=") {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Pure machine-role resolver:
+/// 1. Explicit `config.json` `"machine": "personal" | "dedicated"` wins unconditionally;
+/// 2. Unset: `"dedicated"` ONLY when `is_linux`, `/proc/cmdline` has standalone `monoid.vm=<val>`,
+///    `/data/.monoid/system` is a regular non-symlink file, and `real_data` lies strictly inside `/data`;
+/// 3. Everything else defaults to `"personal"`.
+pub fn resolve_machine_role_pure(
+  raw_cfg : base_codec::Json,
+  is_linux : Bool,
+  proc_cmdline : Option[String],
+  monoid_system_regular_file : Bool,
+  real_data : Option[String],
+) -> MachineRoleResolution {
+  match base_codec::json_get(raw_cfg, "machine") {
+    Some(base_codec::Json::Str(s)) => {
+      if s == "dedicated" {
+        return MachineRoleResolution::{ role: MachineRole::Dedicated, source: "config" }
+      }
+      if s == "personal" {
+        return MachineRoleResolution::{ role: MachineRole::Personal, source: "config" }
+      }
+      return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+    }
+    Some(base_codec::Json::Null) => ()
+    Some(_) => return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+    None => ()
+  }
+  if is_linux && monoid_system_regular_file {
+    let cmd_ok = match proc_cmdline {
+      Some(cmd) => has_monoid_vm_cmdline_token(cmd)
+      None => false
+    }
+    let data_ok = match real_data {
+      Some(rd) => rd.starts_with("/data/") && rd.length() > 6
+      None => false
+    }
+    if cmd_ok && data_ok {
+      return MachineRoleResolution::{ role: MachineRole::Dedicated, source: "monoid-vm" }
+    }
+  }
+  MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+}
+
+/// Live resolver reading `/proc/cmdline`, `lstat("/data/.monoid/system")`, and `realpath(data_dir)` only when
+/// `raw_cfg.machine` is unset on Linux.
+pub fn resolve_machine_role(raw_cfg : base_codec::Json, data_dir : String) -> MachineRoleResolution {
+  match base_codec::json_get(raw_cfg, "machine") {
+    Some(base_codec::Json::Str(s)) => {
+      if s == "dedicated" {
+        return MachineRoleResolution::{ role: MachineRole::Dedicated, source: "config" }
+      }
+      if s == "personal" {
+        return MachineRoleResolution::{ role: MachineRole::Personal, source: "config" }
+      }
+      return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+    }
+    Some(base_codec::Json::Null) => ()
+    Some(_) => return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+    None => ()
+  }
+  let is_linux = station_sys::os_name() == "linux"
+  if !is_linux {
+    return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+  }
+  let marker_ok = match station_sys::lstat_raw("/data/.monoid/system") {
+    Some(raw) => raw.starts_with("file|")
+    None => false
+  }
+  if !marker_ok {
+    return MachineRoleResolution::{ role: MachineRole::Personal, source: "default" }
+  }
+  let cmdline = match station_sys::read_file_strict("/proc/cmdline") {
+    Ok(b) => Some(ops_bytes_to_str(b))
+    Err(_) => None
+  }
+  let real_data = station_sys::realpath(data_dir)
+  resolve_machine_role_pure(raw_cfg, true, cmdline, true, real_data)
 }

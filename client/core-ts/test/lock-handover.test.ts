@@ -14,24 +14,24 @@
 // member, each with an app device; stations A and B) and each member's `person` binding to their own log. w2, another
 // workspace of s1's, lists station D, which takes nothing of `ws`.
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
+import { test } from "node:test";
 import { Effect } from "effect";
 import { type Entry as StationEntry, entryHash as stationHash } from "../../../shared/lock.ts";
 import { HAND_OVER_FROM } from "../src/lock-handover.ts";
-import { LOGS_ANY_FROM_BUILD, LOGS_BEFORE, MOVED_FROM_BUILD } from "../../../shared/moved-from.ts";
+import { MOVED_FROM_BUILD } from "../../../shared/moved-from.ts";
 import { type Key, Log, dev, ed, signed } from "../../../station/test/lock-moved-world.ts";
 import { d4Diff } from "../../../station/test/lock-roster4-model.ts";
 import { key } from "../../../station/test/lock-world-sim.ts";
 import type { CoreError } from "../src/error.ts";
 import { type Entry, canonical, entryHash, next } from "../src/lock.ts";
-import { crypto } from "../src/personal-lock.ts";
 import { hex } from "../src/util.ts";
 import { ownBuild, setOwnBuild } from "../src/station/oldest.ts";
 import { handOver, handOverState, held, inForceOf, lockView, pendingHeld, read } from "../src/views/lock.ts";
 import { serveTrusted, tryOne } from "../src/views/pair.ts";
 import { pipe } from "./lock-rig.ts";
 import { jsonResponse } from "../src/testing.ts";
-import { MbLockStation } from "./mb-lock-station.ts";
+import { signIn } from "./helpers.ts";
+import { LockStation } from "./lock-station.ts";
 import { stationLater } from "./station-fixture.ts";
 import { type Opts, T0, admitted, asTheChain, d4Core, d4Station, hello, movedAt, onLog, setUp, silent, takeChain } from "./lock-handover-world.ts";
 
@@ -71,6 +71,7 @@ test("a member with only a web page and one with no device: in force by the chai
   await asTheChain(w, before, [["r5", { base: w.WEB5 }, "admin"]]);
   assert.deepEqual([...inForceOf(w.inner, "ws").f.members.keys()].sort(), ["r2", "r3", "r5", "r6", "s1"]);
   w.r.host.advance((10 * DAY + 60) * 1000);
+  signIn(w.r.host);
   const page = admitted("r5", { base: w.WEB5 }, "admin");
   assert.equal((await w.stations.A.inLock(page, "admin", page.viewer.device)).ok, false, "out at its exp");
 });
@@ -84,17 +85,16 @@ test("the owner's own web page on the chain: let in after, nothing said on their
   assert.equal(res.ok && res.viewer.role, "owner", "let in by A");
 });
 
-test("no station reachable: the moved pending; a station back and handOver again: moved, nobody asked", async () => {
+test("no station reachable: moved commits via Cloud CAS immediately (no pending), and stations take it once back", async () => {
   const w = await setUp({ early: true });
   w.st.silent = true;
   const out = await w.hand();
   assert.equal(out.error, undefined, out.error?.message);
-  assert.ok((out.ok as { pending?: unknown } | null)?.pending, `pending: ${JSON.stringify(out.ok)}`);
-  assert.deepEqual(await movedAt(w), [null, null], "no moved at a station");
+  assert.equal(out.ok, null, `handed over via Cloud CAS: ${JSON.stringify(out.ok)}`);
+  assert.equal(pendingHeld(w.inner, "ws").length, 0);
+  assert.equal(held(w.inner, "ws")!.entries.at(-1)?.kind, "moved");
   w.st.silent = false;
-  const again = await w.hand();
-  assert.equal(again.error, undefined, again.error?.message);
-  assert.equal(again.ok, null, `handed over: ${JSON.stringify(again.ok)}`);
+  await w.run(read(w.inner, "ws"));
   assert.deepEqual(await movedAt(w), [w.gMe, w.gMe]);
   silent(w);
 });
@@ -205,7 +205,7 @@ test("a member the chain named with only a web page, after the move: their first
 
 /// The workspace's stations meeting: each given what the other keeps of the chain (as another keeper's, so the fork
 /// choice decides), of the person logs and of the bodies.
-async function meet(a: MbLockStation, b: MbLockStation) {
+async function meet(a: LockStation, b: LockStation) {
   for (const [x, y] of [[a, b], [b, a]] as const) for (const [g, es] of await x.personChainsEvery()) await y.personChainsKeep(g, es, "ws");
   const ka = await a.lockKept(null), kb = await b.lockKept(null);
   await a.keepLock(kb, null, true);
@@ -260,7 +260,7 @@ for (const wins of ["bob", "this device"] as const) {
         assert.equal(res.ok && res.viewer.role, role, `${sub}'s device let in`);
       }
     }
-    const mine = async (c: MbLockStation) => (await c.lockKept(null)).filter((e) => e.kind === "moved" && e.sig.key === w.signer.id).length;
+    const mine = async (c: LockStation) => (await c.lockKept(null)).filter((e) => e.kind === "moved" && e.sig.key === w.signer.id).length;
     assert.deepEqual([await mine(a), await mine(b)], [1, 1], "this device's moved signed once");
     assert.ok(!pendingHeld(w.inner, "ws").some((x) => x.entry.kind === "moved"), "no moved pending here");
     silent(w);
@@ -379,169 +379,8 @@ test("a station of another workspace of theirs that says nothing of builds: not 
   silent(w);
 });
 
-// A workspace of any size is upgraded (the owner, 2026-11-14: a moved workspace does for every person what an unmoved
-// one does): a device keeps every log its stations give (views/lock.ts `keepLogs`; of before at most 256, measured
-// 2026-11-15: of 300 members 42 listed with no device, the owner's `handOver` refused `lock_not_ready` for good), and a
-// chain binding more than LOGS_BEFORE logs is handed over once every station it names says `heads` (a core of before
-// keeps no more, and stations of this build tell it to update there, serve.ts `movedFloor`).
-/// The chain moved as an owner's device moves it (`moved` signed by this device's signer), taken by every station.
-const movedByStations = async (w: Awaited<ReturnType<typeof setUp>>) => {
-  w.after(w.signer, "moved", { root: w.gMe });
-  for (const c of Object.values(w.stations)) await c.takeLock([...w.chain], null, true);
-  await w.run(read(w.inner, "ws"));
-  assert.equal(held(w.inner, "ws")?.entries.at(-1)?.kind, "moved", "the chain held moved");
-};
-/// The devices station `c`'s state names that the state here does not (by id), and those here it does not.
-const devicesApart = async (w: Awaited<ReturnType<typeof setUp>>, c: MbLockStation) => {
-  const here = inForceOf(w.inner, "ws").f.devices, there = (await c.locked(null))!.state!.devices;
-  return { missing: [...there.keys()].filter((id) => !here.has(id)).length, extra: [...here.keys()].filter((id) => !there.has(id)).length };
-};
-/// This device's build (`0.1.<n>`) while `f` runs.
-const onBuild = async <X>(n: number, f: () => Promise<X>): Promise<X> => {
-  const was = ownBuild();
-  setOwnBuild(`0.1.${n}`);
-  try {
-    return await f();
-  } finally {
-    setOwnBuild(was);
-  }
-};
-
-test("a moved workspace of 300 members, each bound to a log of their own with a phone on it alone: the state here is each station's, device for device", async () => {
-  const w = await setUp({ crowd: 297, crowdPhones: true, early: true });
-  assert.ok(new Set((await w.stations.A.chain(null))!.state!.persons.values()).size > LOGS_BEFORE, "more logs bound than a device of before kept");
-  await movedByStations(w);
-  for (const c of [w.stations.A, w.stations.B]) assert.deepEqual(await devicesApart(w, c), { missing: 0, extra: 0 }, "every device of the station's state here, and no other");
-  const now = Math.floor(w.r.host.nowMs() / 1000);
-  assert.deepEqual(d4Diff(await d4Station(w.stations.A, w.gMe, now), d4Core(w.inner)), [], "the state here is A's (the model's D4)");
-  assert.equal(((w.inner.data.record("lockLogs", "ws") as { logs?: unknown[] } | null)?.logs ?? []).length, 299, "every member's log but this device's own person's kept");
-});
-
-test("an owner's device hands a chain binding 300 logs over by itself, on a build from LOGS_ANY_FROM_BUILD; under it (a release's): held, nothing said", async () => {
-  await onBuild(LOGS_ANY_FROM_BUILD - 1, async () => {
-    const w = await setUp({ crowd: 297 });
-    assert.deepEqual(handOverState(w.inner, "ws"), { held: ["own build"] }, "a release under LOGS_ANY_FROM_BUILD: held");
-    assert.deepEqual(await movedAt(w), [null, null]);
-  });
-  await onBuild(LOGS_ANY_FROM_BUILD, async () => {
-    const w = await setUp({ crowd: 297 });
-    const before = w.d4Chain(w.chain);
-    await w.run(read(w.inner, "ws"));
-    await w.run(read(w.inner, "ws"));
-    assert.deepEqual(await movedAt(w), [w.gMe, w.gMe], "moved at A and B, nobody calling lock.handOver");
-    silent(w);
-    await asTheChain(w, before, []);
-  });
-});
-
-test("a chain binding 300 logs, one station not saying `heads`: waited for and named as one not serving `carried` is; it says it: moved", async () => {
-  await onBuild(LOGS_ANY_FROM_BUILD, async () => {
-    const w = await setUp({ crowd: 297, noHeads: ["B"] });
-    assert.deepEqual(handOverState(w.inner, "ws"), { stations: [w.B] });
-    const lines = texts(lockView(w.inner, "ws").upgrade);
-    assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /^等待 station studio 2：请将它更新到最新版本并保持在线/);
-    await w.run(read(w.inner, "ws"));
-    assert.deepEqual(await movedAt(w), [null, null], "nothing moved");
-    assert.equal((await w.hand()).error?.code, "lock_stations_not_ready", "lock.handOver says so");
-    w.st.noHeads.clear();
-    await w.run(read(w.inner, "ws"));
-    await w.run(read(w.inner, "ws"));
-    assert.deepEqual(await movedAt(w), [w.gMe, w.gMe], "moved once B says it");
-    silent(w);
-  });
-});
-
-test("a chain of 20 members, one station not saying `heads`: handed over at once, nothing waited for", async () => {
-  const w = await setUp({ crowd: 17, noHeads: ["B"] });
-  assert.equal(handOverState(w.inner, "ws"), null, "nothing holds it back");
-  await w.run(read(w.inner, "ws"));
-  await w.run(read(w.inner, "ws"));
-  assert.deepEqual(await movedAt(w), [w.gMe, w.gMe], "moved");
-  silent(w);
-});
-
-// What a read of a moved workspace asks (the brief of 2026-11-15: each read asked each station for every log and every
-// body whole, 66 KB at 50 members, 1.3 MB at 1000, nothing changed): by their heads, then only what changed.
-/// The lock's reads of the logs and bodies asked since `from`, a line each: `<station> <method> <path> <body sent>`.
-const readsOf = (w: Awaited<ReturnType<typeof setUp>>, from: number) =>
-  w.st.asked.slice(from).filter((a) => /^\/lock\/(logs|bodies|heads|given)$/.test(a.path) && !(a.method === "POST" && a.path === "/lock/bodies")).map((a) => `${a.at.slice(-1)} ${a.method} ${a.path}${a.method === "POST" ? ` ${a.body}` : ""}`).sort();
-/// Requests and bytes answered of a read since `from` (every /lock route), printed.
-const weighed = (w: Awaited<ReturnType<typeof setUp>>, from: number, n: number, what: string) => {
-  const asked = w.st.asked.slice(from).filter((a) => a.path.startsWith("/lock"));
-  const by = new Map<string, { n: number; got: number }>();
-  for (const a of asked) {
-    const k = `${a.method} ${a.path.split("?")[0]}`;
-    const x = by.get(k) ?? { n: 0, got: 0 };
-    x.n++, x.got += a.got ?? 0;
-    by.set(k, x);
-  }
-  console.log(`READ N=${n} ${what}: ${asked.length} requests ${asked.reduce((t, a) => t + (a.got ?? 0), 0)} B [${[...by].map(([k, x]) => `${k} x${x.n} ${x.got} B`).join(", ")}]`);
-};
-for (const n of [50, 300]) {
-  test(`a moved workspace of ${n} members read: nothing changed, nothing asked; one log grown, that log alone of each station; a statement, its body and its signer's log; a station from before, whole`, async () => {
-    const w = await setUp({ crowd: n - 3, early: true, bobOwner: true });
-    await movedByStations(w);
-    await w.run(read(w.inner, "ws"));
-    // (each step weighed and checked, what was wrong said at the end: so a run on code of before weighs them all)
-    const wrong: string[] = [];
-    const check = (got: unknown, want: unknown, what: string) => {
-      if (JSON.stringify(got) !== JSON.stringify(want)) wrong.push(`${what}: ${JSON.stringify(got).slice(0, 400)}`);
-    };
-    let from = w.st.asked.length;
-    await w.run(read(w.inner, "ws"));
-    weighed(w, from, n, "nothing changed");
-    check(readsOf(w, from), ["A GET /lock/heads", "B GET /lock/heads"], "nothing changed: the heads alone");
-    // one member's log grows (a phone put on it), brought to A and B
-    const m = w.crowd[3]!;
-    onLog(m, dev(), `${m.sub}'s phone`);
-    await takeChain(w, [m]);
-    from = w.st.asked.length;
-    await w.run(read(w.inner, "ws"));
-    weighed(w, from, n, "one log grown");
-    const asks = (logs: string[], bodies: string[]) => JSON.stringify({ logs, bodies });
-    check(readsOf(w, from), ["A GET /lock/heads", `A POST /lock/given ${asks([m.genesis], [])}`, "B GET /lock/heads", `B POST /lock/given ${asks([m.genesis], [])}`], "that log alone, of each");
-    check((await devicesApart(w, w.stations.A)).missing, 0, "the phone in force here");
-    // one statement: bob, an owner, takes xena out
-    const movedEntry = held(w.inner, "ws")!.entries.at(-1)!;
-    const said = w.bob.say("member.remove", { sub: "r3", cancels: [stationHash(movedEntry as unknown as StationEntry)] }, "ws");
-    for (const c of Object.values(w.stations)) await c.bring(w.bob, true, "ws");
-    from = w.st.asked.length;
-    await w.run(read(w.inner, "ws"));
-    weighed(w, from, n, "one statement");
-    check(readsOf(w, from), ["A GET /lock/heads", `A POST /lock/given ${asks([w.bob.genesis], [said.h])}`, "B GET /lock/heads", `B POST /lock/given ${asks([w.bob.genesis], [said.h])}`], "its body and its signer's log");
-    check(inForceOf(w.inner, "ws").f.members.has("r3"), false, "xena out here");
-    // nothing changed again, a body held: a read hashes it once as kept here, the next hashes no body again (the
-    // rules' body_hash_js hashes a body's canonical text by the crypto it is given, `sha256Hex`: counted by what it
-    // hashes, a statement's body)
-    await w.run(read(w.inner, "ws"));
-    const hashed = { bodies: 0 };
-    const original = crypto.sha256Hex;
-    const sha = mock.method(crypto, "sha256Hex", (text: string) => {
-      try {
-        const v = JSON.parse(text);
-        if (v !== null && typeof v === "object" && "salt" in v && "kind" in v && !("sig" in v)) hashed.bodies++;
-      } catch {
-        // (not JSON: not a body)
-      }
-      return original(text);
-    });
-    from = w.st.asked.length;
-    await w.run(read(w.inner, "ws"));
-    sha.mock.restore();
-    weighed(w, from, n, "nothing changed, a body held");
-    check(readsOf(w, from), ["A GET /lock/heads", "B GET /lock/heads"], "nothing changed again: the heads alone");
-    console.log(`READ N=${n} bodies hashed in a read with nothing changed: ${hashed.bodies}`);
-    check(hashed.bodies, 0, "no body hashed again");
-    // B from before: read whole there
-    w.st.noHeads.add("B");
-    from = w.st.asked.length;
-    await w.run(read(w.inner, "ws"));
-    weighed(w, from, n, "B from before");
-    check(readsOf(w, from), ["A GET /lock/heads", "B GET /lock/bodies", "B GET /lock/logs"], "B whole");
-    assert.deepEqual(wrong, []);
-  });
-}
+// Large-workspace (crowd) handover and incremental read tests live in test/lock-handover-crowd.test.ts
+// and test/lock-handover-crowd-reads.test.ts.
 // A member with only a web page holds nothing back (the owner, 2026-11-13: 「开了安全模式那就需要 app」, web pages not
 // waited for; 2026-11-14: 无感迁移): their page is carried by the chain as it moved until its `exp` (rules `carry_of`),
 // nothing said to anyone before or after, and nothing on the owner's page.
@@ -558,6 +397,7 @@ test("a member with only a web page: handed over by itself, nobody asked, nothin
   silent(w);
   await asTheChain(w, before, [["r5", { base: w.WEB5 }, "admin"]]);
   w.r.host.advance((10 * DAY + 60) * 1000);
+  signIn(w.r.host);
   for (const [n, c] of Object.entries(w.stations)) {
     const was = await hello(c, "r5", w.WEB5, "admin");
     assert.equal(was.in, false, `out at its exp at ${n}`);
@@ -577,6 +417,7 @@ test("a member with only a web page, moved by itself, the page run out: their fi
   assert.deepEqual(await movedAt(w), [w.gMe, w.gMe], "moved by itself");
   silent(w);
   w.r.host.advance((10 * DAY + 60) * 1000);
+  signIn(w.r.host);
   for (const c of Object.values(w.stations)) assert.equal((await hello(c, "r5", w.WEB5, "admin")).left?.apps, false, "run out, nobody to approve it there");
   const r5 = new Log("r5");
   for (const c of Object.values(w.stations)) await c.bring(r5, false, "ws");
@@ -611,6 +452,7 @@ test("another owner's device: not before 14 days from the genesis, then by itsel
   await w.run(read(w.inner, "ws"));
   assert.deepEqual(await movedAt(w), [null, null], "nothing before 14 days");
   w.r.host.advance((DAY + 60) * 1000);
+  signIn(w.r.host);
   assert.deepEqual(handOverState(w.inner, "ws"), { moving: true });
   await w.run(read(w.inner, "ws"));
   await w.run(read(w.inner, "ws"));
@@ -623,16 +465,6 @@ test("another owner's device at once where the genesis's person is no owner any 
   await w.run(read(w.inner, "ws"));
   await w.run(read(w.inner, "ws"));
   assert.deepEqual(await movedAt(w), [w.gMe, w.gMe]);
-});
-
-test("a workspace of 100 members and 3 stations handed over by itself: nothing said, the chain's list in force at each station and here", async () => {
-  const w = await setUp({ crowd: 100, third: true });
-  const before = w.d4Chain(w.chain);
-  await w.run(read(w.inner, "ws"));
-  await w.run(read(w.inner, "ws"));
-  assert.deepEqual(await movedAt(w), [w.gMe, w.gMe, w.gMe], "moved at A, B and C");
-  silent(w);
-  await asTheChain(w, before, []);
 });
 
 // The `moved` waits for every station the chain names to have said to this device that it serves `bodies`, `logs`,
@@ -762,17 +594,17 @@ test("words: a station waited for, by its overview: updatable and newer, an owne
   assert.equal(line()?.canUpdate, undefined, "offline: no press, as its page shows its software only online");
 });
 
-test("words: a handover's moved pending is one row, 完成安全模式的升级", async () => {
+test("words: a handover's moved commits via Cloud CAS with zero pending rows even when stations are silent", async () => {
   const w = await setUp({ early: true });
   w.st.silent = true;
   const out = await w.hand();
-  assert.ok((out.ok as { pending?: unknown } | null)?.pending, JSON.stringify(out.ok));
-  const rows = lockView(w.inner, "ws").pending as { text: string }[];
-  assert.equal(rows.length, 1, JSON.stringify(rows));
-  assert.match(rows[0]!.text, /^完成安全模式的升级：已记下，等 .+ 上线后生效$/);
+  assert.equal(out.error, undefined, out.error?.message);
+  assert.equal(out.ok, null);
+  assert.deepEqual(lockView(w.inner, "ws").pending, []);
+  assert.equal(held(w.inner, "ws")!.entries.at(-1)?.kind, "moved");
 });
 
-test("words: moved and turned off by the root's person: the page offers turning it on again, which asks and is pending in its own words", async () => {
+test("words: moved and turned off by the root's person: the page offers turning it on again, which asks and commits via Cloud CAS", async () => {
   const w = await setUp({ early: true });
   assert.equal((await w.hand()).error, undefined);
   await w.run(read(w.inner, "ws"));
@@ -791,8 +623,8 @@ test("words: moved and turned off by the root's person: the page offers turning 
   const on = await w.run(Effect.tryPromise({ try: () => w.r.ask("lock.open", { workspace: "ws" }), catch: (e) => e as CoreError }));
   assert.equal(on.error, undefined, on.error?.message);
   assert.equal(w.r.host.secureAsked.at(-1)?.reason, "重新开启安全模式");
-  const rows = (lockView(w.inner, "ws").pending as { text: string }[]).map((x) => x.text);
-  assert.ok(rows.some((x) => /^重新开启安全模式：已记下，等 .+ 上线后生效$/.test(x)), JSON.stringify(rows));
+  assert.deepEqual(lockView(w.inner, "ws").pending, []);
+  assert.equal(inForceOf(w.inner, "ws").said, "on");
 });
 
 // This device let in by its person's own lock, which does not say the signer it keeps (one from before signers were

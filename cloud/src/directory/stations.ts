@@ -1,12 +1,12 @@
 import { ulid } from "ulid";
-import { STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
+import { RIGS_PER_WORKSPACE, STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import { b64url, digest, nowSeconds, pastedSecret } from "../auth";
 import { publicOrigins } from "../compat";
 import { langOf, type Lang } from "../i18n.ts";
 import { showsOf, type Shows } from "../noticeText";
 import type { ProvisionKeyView, Role, WorkspaceView } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { ENROLLMENT_TTL_SEC, LIMITS, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type ChangedView, type PushDevice, type PushRegistration, type Row } from "./types";
+import { ENROLLMENT_TTL_SEC, LIMITS, MANAGERS, REVOCATION_DAYS, cleanEmoji, cleanIcon, cleanName, fail, type PushDevice, type PushRegistration, type Row } from "./types";
 
 /** A provisioning key's beginning, which only `/v1/provision/*` takes (api.ts). */
 export const PROVISION_KEY_PREFIX = "sfpk_";
@@ -28,15 +28,19 @@ export class DirectoryStations {
     this.#host = host;
   }
 
-  /** A person no longer in a workspace: their rigs and unused rig enrollment tokens leave it with them. */
-  rigsGone(workspace: string, sub: string): void {
+  /** A person no longer in a workspace: their rigs and unused rig enrollment tokens leave it with them. Returns whether any removed rig was shared with another workspace. */
+  rigsGone(workspace: string, sub: string): boolean {
     this.#db.run("DELETE FROM enrollments WHERE workspace = ? AND created_by = ? AND rig = 1", workspace, sub);
+    let removedShared = false;
     for (const r of this.#db.rows("SELECT station FROM station_members WHERE workspace = ? AND rig = 1 AND enrolled_by = ?", workspace, sub)) {
       const station = r.station as string;
-      const home = this.#db.memberships(station)[0]!;
+      const was = this.#db.memberships(station);
+      const home = was[0]!;
+      if (was.length > 1) removedShared = true;
       this.#db.run("DELETE FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
       this.left(station, home);
     }
+    return removedShared;
   }
 
   async createEnrollment(sub: string, workspace: string, name: string): Promise<{ token: string; expires_at: number }> {
@@ -55,7 +59,7 @@ export class DirectoryStations {
 
   async enrollment(sub: string, workspace: string, name: unknown, rig = false): Promise<{ token: string; expires_at: number }> {
     const clean = cleanName(name) ?? fail(400, "invalid_name");
-    if (this.#stationsFull(workspace)) fail(429, "too_many_stations");
+    if (rig ? this.#rigsFull(workspace) : this.#stationsFull(workspace)) fail(429, rig ? "too_many_rigs" : "too_many_stations");
     // (pasted after a command: never beginning with `-`, auth.ts pastedSecret)
     const token = pastedSecret();
     const expires = nowSeconds() + ENROLLMENT_TTL_SEC;
@@ -138,8 +142,13 @@ export class DirectoryStations {
   }
 
   #stationsFull(workspace: string): boolean {
-    const stations = this.#db.one("SELECT COUNT(*) AS n FROM station_members WHERE workspace = ?", workspace)!.n as number;
+    const stations = this.#db.one("SELECT COUNT(*) AS n FROM station_members WHERE workspace = ? AND rig IS NULL", workspace)!.n as number;
     return stations >= STATIONS_PER_WORKSPACE;
+  }
+
+  #rigsFull(workspace: string): boolean {
+    const rigs = this.#db.one("SELECT COUNT(*) AS n FROM station_members WHERE workspace = ? AND rig = 1", workspace)!.n as number;
+    return rigs >= RIGS_PER_WORKSPACE;
   }
 
   /**
@@ -162,10 +171,8 @@ export class DirectoryStations {
     if (rig && !this.#db.one("SELECT 1 AS x FROM members WHERE workspace = ? AND sub = ?", workspace, row!.created_by)) fail(404, "enrollment_not_found");
     const was = this.#db.memberships(station);
     const member = was.includes(workspace);
-    if (join && member) {
-      const existing = this.#db.one("SELECT rig FROM station_members WHERE workspace = ? AND station = ?", workspace, station);
-      if ((existing?.rig === 1) !== rig) fail(409, row!.rig === 1 ? "rig_enrollment" : "station_enrollment");
-    }
+    const existing = member ? this.#db.one("SELECT rig FROM station_members WHERE workspace = ? AND station = ?", workspace, station) : undefined;
+    if (join && member && (existing?.rig === 1) !== rig) fail(409, row!.rig === 1 ? "rig_enrollment" : "station_enrollment");
     // Across a lock: any locked workspace into an unlocked workspace; or into a locked one, by a station that would not pin it.
     // A chain moved is on or off by its root's log, which this cloud never reads: into one as into a locked one; out
     // of one as the home, no refusal on a guess (the asker's own check comes first, the station's own after: it takes
@@ -173,7 +180,9 @@ export class DirectoryStations {
     const anyLockedOn = was.some((w) => this.#host.locked(w) && !this.#host.moved(w));
     if (join && !member && was.length > 0 && (anyLockedOn ? !this.#host.locked(workspace) : this.#host.locked(workspace) && !locks)) fail(409, "locked_workspace");
     // Several tokens may be out at once: the last free place goes to the first redeemed.
-    if (!member && this.#stationsFull(workspace)) fail(429, "too_many_stations");
+    // Re-enrolling in the same workspace under the other mode counts toward that mode's cap.
+    const sameKind = member && (existing?.rig === 1) === rig;
+    if (!sameKind && (rig ? this.#rigsFull(workspace) : this.#stationsFull(workspace))) fail(429, rig ? "too_many_rigs" : "too_many_stations");
     const left = join ? [] : was.filter((w) => w !== workspace);
     this.#db.ctx.storage.transactionSync(() => {
       this.#db.run("DELETE FROM enrollments WHERE token_hash = ?", hash);
@@ -188,14 +197,30 @@ export class DirectoryStations {
       }
     });
     const w = this.#db.one("SELECT name FROM workspaces WHERE id = ?", workspace)!;
-    const home = this.#db.memberships(station)[0]!;
-    this.#host.changed(workspace, true);
-    for (const other of left) this.#host.changed(other, true);
-    if (join && was.length > 0 && home !== was[0] && was[0] !== workspace) this.#host.changed(was[0]!, true);
-    // Already connected (re-enrolled while running): it learns where it is now, before the answer when it left some.
-    this.#host.sendState(station, left.length > 0 || (was.length > 0 && home !== was[0]));
+    const now = this.#db.memberships(station);
+    const home = now[0]!;
+    const shared = was.length > 1 || now.length > 1;
+    // Already connected (re-enrolled while running): deliver its new state before notifying peer workspaces so a
+    // peer refresh reads the updated station state.
+    this.#host.sendState(station, left.length > 0 || was.length > 0);
+    // Newly sharing `workspace` with its members: wake any already-kept personal locks on an open presence socket.
+    if (!member) this.#host.wakePersonLocks([station], this.#db.members(workspace));
     const owner = rig ? this.#db.one("SELECT email, name FROM users WHERE sub = ?", row!.created_by) : undefined;
     await this.#host.delivered();
+    // A pure rig enrollment/rename does not change the workspace's full-station roster (`peers`), and rigs receive no
+    // `rigs` list in their state frames; notify full stations only (the enrolling rig got `sendState(station)` above).
+    const rigOnlyChange = rig && (!member || existing?.rig === 1);
+    const after = this.#db.memberships(station);
+    this.#host.changed(workspace, true, [], null, rigOnlyChange ? "full" : "all", shared);
+    for (const other of left) this.#host.changed(other, true, [], null, "all", shared);
+    const notified = new Set<string>([workspace, ...left]);
+    if (join && was.length > 0 && home !== was[0] && was[0] !== workspace && after.includes(was[0]!)) {
+      this.#host.changed(was[0]!, true, [], null, "all", shared);
+      notified.add(was[0]!);
+    }
+    for (const other of after) {
+      if (!notified.has(other)) this.#host.changed(other, false, [], null, "none", true);
+    }
     return {
       workspace, workspace_name: w.name as string, name: row!.name as string, home,
       ...(rig ? { rig: { owner: row!.created_by as string, owner_email: (owner?.email as string | undefined) ?? "", owner_name: (owner?.name as string | undefined) ?? "" } } : {}),
@@ -209,10 +234,11 @@ export class DirectoryStations {
     const emoji = input.emoji === undefined ? undefined : input.emoji === null || input.emoji === "" ? null : cleanEmoji(input.emoji) ?? fail(400, "invalid_emoji");
     const icon = input.icon === undefined ? undefined : input.icon === null || input.icon === "" ? null : cleanIcon(input.icon, publicOrigins(this.#db.env)) ?? fail(400, "invalid_icon");
     if (name === undefined && emoji === undefined && icon === undefined) fail(400, "invalid_name");
+    const existing = this.#db.one("SELECT rig FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
     if (name !== undefined) this.#db.run("UPDATE station_members SET name = ? WHERE station = ? AND workspace = ?", name, station, workspace);
     if (emoji !== undefined) this.#db.run("UPDATE station_members SET emoji = ? WHERE station = ? AND workspace = ?", emoji, station, workspace);
     if (icon !== undefined) this.#db.run("UPDATE station_members SET icon = ? WHERE station = ? AND workspace = ?", icon, station, workspace);
-    const kept = this.#host.changed(workspace, false);
+    const kept = this.#host.changed(workspace, false, [], null, existing?.rig === 1 ? "full" : "all");
     if (name !== undefined) this.#host.sendState(station);
     return this.#host.view(sub, workspace, kept);
   }
@@ -230,29 +256,51 @@ export class DirectoryStations {
     const role = this.#db.role(sub, workspace);
     if (mode !== "full" && mode !== "tasks") fail(400, "invalid_name");
     const row = this.#db.one("SELECT rig, enrolled_by FROM station_members WHERE station = ? AND workspace = ?", station, workspace) ?? fail(404, "station_not_found");
-    let kept: ChangedView | null = null;
     if ((row.rig === 1) !== (mode === "tasks")) {
-      const oldHome = this.#db.memberships(station)[0];
+      const oldMemberships = this.#db.memberships(station);
+      const oldHome = oldMemberships[0];
       const mine = row.enrolled_by === sub;
       if (mode === "tasks") {
         if (!mine && !MANAGERS.includes(role)) fail(403, "forbidden");
         if (!this.#db.one("SELECT 1 AS x FROM station_members WHERE workspace = ? AND rig IS NULL AND station != ?", workspace, station)) fail(409, "last_station");
+        // Demoting a locked home workspace to tasks-only would promote another full workspace to home; refuse if that
+        // successor workspace is unlocked (a locked station's `succeed()` refuses an unpinned home and would split-brain).
+        if (oldHome === workspace && this.#host.locked(oldHome) && !this.#host.moved(oldHome)) {
+          const nextHome = this.#db.one("SELECT workspace FROM station_members WHERE station = ? AND workspace != ? AND rig IS NULL ORDER BY enrolled_at, rowid LIMIT 1", station, workspace)?.workspace as string | undefined;
+          if (nextHome !== undefined && !this.#host.locked(nextHome)) fail(409, "locked_workspace");
+        }
+        if (this.#rigsFull(workspace)) fail(429, "too_many_rigs");
         // Theirs already, or (an owner's or admin's doing) theirs now: the rig's owner is who made it one.
         this.#db.run("UPDATE station_members SET rig = 1, enrolled_by = ? WHERE station = ? AND workspace = ?", sub, station, workspace);
       } else {
         if (!mine || !MANAGERS.includes(role)) fail(403, "forbidden");
+        if (this.#stationsFull(workspace)) fail(429, "too_many_stations");
         this.#db.run("UPDATE station_members SET rig = NULL WHERE station = ? AND workspace = ?", station, workspace);
       }
-      const newHome = this.#db.memberships(station)[0];
-      kept = this.#host.changed(workspace, true);
-      if (newHome !== oldHome) {
-        if (oldHome && oldHome !== workspace) this.#host.changed(oldHome, true);
-        if (newHome && newHome !== workspace) this.#host.changed(newHome, true);
-      }
+      // Deliver urgent state to the station BEFORE queueing workspace / peer notifications so a peer client's
+      // `GET /workspaces` refresh reads the station after the mode transition has been delivered.
       this.#host.sendState(station, true);
       await this.#host.delivered();
+      const afterMemberships = this.#db.memberships(station);
+      const newHome = afterMemberships[0];
+      const shared = oldMemberships.length > 1 || afterMemberships.length > 1;
+      this.#host.changed(workspace, true, [], null, "all", shared);
+      const notified = new Set<string>([workspace]);
+      if (newHome !== oldHome) {
+        if (oldHome && oldHome !== workspace && afterMemberships.includes(oldHome)) {
+          this.#host.changed(oldHome, true, [], null, "all", shared);
+          notified.add(oldHome);
+        }
+        if (newHome && newHome !== workspace && afterMemberships.includes(newHome)) {
+          this.#host.changed(newHome, true, [], null, "all", shared);
+          notified.add(newHome);
+        }
+      }
+      for (const other of afterMemberships) {
+        if (!notified.has(other)) this.#host.changed(other, false, [], null, "none", true);
+      }
     }
-    return this.#host.view(sub, workspace, kept);
+    return this.#host.view(sub, workspace);
   }
 
   /** Takes a station out of this workspace only; it stays in the others it is in. A rig: its person may too. */
@@ -260,12 +308,29 @@ export class DirectoryStations {
     const mine = this.#db.role(sub, workspace);
     const row = this.#db.one("SELECT rig, enrolled_by FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
     if (!MANAGERS.includes(mine) && !(row?.rig === 1 && row.enrolled_by === sub)) fail(403, "forbidden");
-    const home = this.#db.memberships(station)[0];
+    const was = this.#db.memberships(station);
+    const home = was[0];
     if (!row) return;
+    const shared = was.length > 1;
     this.#db.run("DELETE FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
-    this.#host.changed(workspace, true);
-    this.left(station, home!);
+    const now = this.#db.memberships(station);
+    if (now.length === 0) {
+      this.#db.run("DELETE FROM stations WHERE id = ?", station);
+      this.#host.disconnect(station);
+    } else {
+      // Until it hears it, it takes that workspace's members still.
+      this.#host.sendState(station, true);
+    }
     await this.#host.delivered();
+    this.#host.changed(workspace, true, [], null, row.rig === 1 ? "full" : "all", shared);
+    const after = this.#db.memberships(station);
+    if (after.length > 0) {
+      const promoted = after[0] !== home ? after[0]! : null;
+      if (promoted) this.#host.changed(promoted, true, [], null, "all", true);
+      for (const other of after) {
+        if (other !== promoted) this.#host.changed(other, false, [], null, "none", true);
+      }
+    }
   }
 
   /**
@@ -280,7 +345,11 @@ export class DirectoryStations {
       this.#host.disconnect(station);
       return;
     }
-    if (now[0] !== home) this.#host.changed(now[0]!, true);
+    const promoted = now[0] !== home ? now[0]! : null;
+    if (promoted) this.#host.changed(promoted, true, [], null, "all", true);
+    for (const other of now) {
+      if (other !== promoted) this.#host.changed(other, false, [], null, "none", true);
+    }
     // Until it hears it, it takes that workspace's members still.
     this.#host.sendState(station, true);
   }
@@ -318,6 +387,11 @@ export class DirectoryStations {
     const out: string[] = [];
     await this.#host.said(station, message, (frame) => out.push(frame));
     return out;
+  }
+
+  /** Synchronously validates and returns authorized `person_lock.get` asks for `Station` DO independent fan-out. */
+  stationPersonLockAsks(station: string, message: string) {
+    return this.#host.authorizePersonLockAsks(station, message);
   }
 
   /** A mstill.fail's role, which its credential names (grants.ts). */

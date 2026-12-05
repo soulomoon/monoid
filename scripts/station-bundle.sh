@@ -10,11 +10,11 @@
 #   stillfail/mesh/target/release/stillfail-station       (the launcher, with the Rust station's command line and path:
 #                                                          what the installer, bin/stillfail, the desktop app and
 #                                                          services run)
-#   stillfail/station/{main.js, built workers and assets, mesh.node, stillfail-runner, stillfail-reader,
+#   stillfail/station/{main.js, built workers and assets, mesh.node, stillfail-runner,
 #                      stillfail-pion, stillfail-station-pion, package.json, pion-rules/ (pion/rules/js)}
 #                                                         (and on darwin-arm64 "still.fail Helper.app": the station's
 #                                                          macOS app for what macOS grants §4;
-#                                                          on win32-x64 stillfail-screen.exe: the desktop's screen,
+#                                                          on win32-x64 and win32-arm64 stillfail-screen.exe: the desktop's screen,
 #                                                          and agent-desktop.exe: its apps'
 #                                                          accessibility trees, which the Helper carries on macOS)
 #   stillfail/NODE_VERSION                                (the version of the Node it runs on: .node-version's)
@@ -24,34 +24,37 @@
 #   stillfail/VERSION, BUILD, BUILT_AT                    (the commit; commits in its history; commit Unix ms timestamp)
 # On darwin-arm64 the native parts are signed when $STILLFAIL_SIGN_STATION is set (the station release job).
 # Its Node is the station's own: the agents' PATH never has it (a runtime installed with it would land there).
-# On win32-x64 the executables are .exe, and the command is bin/stillfail.cmd (bin/stillfail.ps1 behind it); its
-# installers are bin/install.{zh,en}.ps1.
+# On win32-x64 and win32-arm64 the executables are .exe, and the command is bin/stillfail.cmd (bin/stillfail.ps1 behind
+# it); its installers are bin/install.{zh,en}.ps1. Every .exe, .dll and .node of it is checked to be for its machine
+# (x64's or ARM64's) and to need no Visual C++ redistributable (scripts/native.ts check-win), agent-desktop.exe (its
+# upstream's MSVC build) apart. On win32-arm64 the runner's ghostty-vt.dll is beside it (scripts/native.ts withGhosttyVt).
 # STILLFAIL_STATION_BUILT=1: dist/admin and station/dist were built by the caller already (scripts/release.sh, once for
 # the platforms it bundles side by side), used as they are.
-#   station-bundle.sh DIR [darwin-arm64|linux-x64|linux-arm64|win32-x64]
+#   station-bundle.sh DIR [darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: station-bundle.sh DIR [PLATFORM]}
 platform=${2:-darwin-arm64}
 case "$platform" in
-  darwin-arm64|linux-x64|linux-arm64|win32-x64) ;;
+  darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64) ;;
   *) echo "no such platform: $platform" >&2; exit 1 ;;
 esac
 # Written afresh here, so a release never carries what an older build left in dist/admin (its page), nor an old key.
 [ "${STILLFAIL_STATION_BUILT:-}" = 1 ] || node "$root/scripts/posthog-key.ts" >&2
 native() { node "$root/scripts/native.ts" file "$1" "$platform"; }
-x=; [ "$platform" = win32-x64 ] && x=.exe
+win=; case "$platform" in win32-*) win=1 ;; esac
+x=; [ -z "$win" ] || x=.exe
 launcher="$(native launcher)"
 mesh="$(native mesh)"
 runner="$(native runner)"
+rescue="$(native rescue)"
 helper=; [ "$platform" = darwin-arm64 ] && helper="$(native helper)"
-# The reader in MoonBit (station/mb), its Pion counterpart (pion/station), and the opt-in full Pion station (pion/station-main).
-reader="$(native reader)"
+# The reader (pion/station) and the opt-in full Pion station (pion/station-main).
 pion_reader="$(native pion-reader)"
 station_pion="$(native station-pion)"
-screen=; [ "$platform" = win32-x64 ] && screen="$(native screen)"
+screen=; [ -z "$win" ] || screen="$(native screen)"
 screen_linux=; case "$platform" in linux-*) screen_linux="$(native screen-linux)" ;; esac
-tree=; [ "$platform" = win32-x64 ] && tree="$(native agent-desktop)"
+tree=; [ -z "$win" ] || tree="$(native agent-desktop)"
 # The build's output is the complete set of station files for this release, not a previous build's leftover workers.
 if [ "${STILLFAIL_STATION_BUILT:-}" != 1 ]; then
   rm -rf "$root/station/dist"
@@ -59,8 +62,8 @@ if [ "${STILLFAIL_STATION_BUILT:-}" != 1 ]; then
 fi
 app="$out/stillfail"
 rm -rf "$app"
-mkdir -p "$app/bin" "$app/mesh/target/release" "$app/dist" "$app/station"
-if [ "$platform" = win32-x64 ]; then
+mkdir -p "$app/bin" "$app/mesh/target/release" "$app/dist" "$app/station" "$app/rescue"
+if [ -n "$win" ]; then
   cp "$root/bin/stillfail.cmd" "$root/bin/stillfail.ps1" "$app/bin/"
 else
   cp "$root/bin/stillfail" "$app/bin/"
@@ -70,9 +73,11 @@ cp -R "$root/dist/admin" "$app/dist/admin"
 cp "$launcher" "$app/mesh/target/release/stillfail-station$x"
 # And on Windows the launcher with no window beside it (what install.ps1's scheduled task runs; scripts/native.ts keeps
 # it in the launcher's artifact).
-[ "$platform" = win32-x64 ] && cp "$(dirname "$launcher")/stillfail-station-w.exe" "$app/mesh/target/release/"
+[ -z "$win" ] || cp "$(dirname "$launcher")/stillfail-station-w.exe" "$app/mesh/target/release/"
 cp "$mesh" "$runner" "$app/station/"
-cp "$reader" "$pion_reader" "$station_pion" "$app/station/"
+[ "$platform" != win32-arm64 ] || cp "$(dirname "$runner")/ghostty-vt.dll" "$app/station/"
+cp "$rescue" "$app/rescue/stillfail-rescue$x"
+cp "$pion_reader" "$station_pion" "$app/station/"
 [ -z "$helper" ] || cp -R "$helper" "$app/station/"
 [ -z "$screen" ] || cp "$screen" "$app/station/"
 [ -z "$screen" ] || [ ! -f "$(dirname "$screen")/stillfail-screen-svc.exe" ] || cp "$(dirname "$screen")/stillfail-screen-svc.exe" "$app/station/"
@@ -87,13 +92,13 @@ if [ "$platform" = darwin-arm64 ] && [ -n "${STILLFAIL_SIGN_STATION:-}" ]; then
   hm="$app/station/still.fail Helper.app/Contents/MacOS"
   sh "$root/.github/sign-station.sh" "$app/mesh/target/release/stillfail-station" fail.still.station \
     "$app/station/$(basename "$runner")" fail.still.runner "$app/station/$(basename "$mesh")" fail.still.mesh \
-    "$app/station/stillfail-reader" fail.still.reader \
+    "$app/rescue/stillfail-rescue" fail.still.rescue \
     "$app/station/stillfail-pion" fail.still.pion \
     "$app/station/stillfail-station-pion" fail.still.station-pion \
     "$hm/agent-desktop" fail.still.agent-desktop "$hm/agent-desktop-macos-helper" fail.still.agent-desktop-macos-helper \
     "$app/station/still.fail Helper.app" fail.still.helper >&2 ||
     { echo "::warning::the station's native parts were not signed (.github/sign-station.sh): ad hoc" >&2
-      cp "$launcher" "$app/mesh/target/release/stillfail-station"; cp "$mesh" "$runner" "$reader" "$pion_reader" "$station_pion" "$app/station/"
+      cp "$launcher" "$app/mesh/target/release/stillfail-station"; cp "$mesh" "$runner" "$pion_reader" "$station_pion" "$app/station/"; cp "$rescue" "$app/rescue/stillfail-rescue"
       rm -rf "$app/station/still.fail Helper.app"; cp -R "$helper" "$app/station/"; }
 fi
 # Copy all files produced by the station build, including workers in new directories. Naming individual workers here
@@ -113,3 +118,4 @@ cp "$root/.node-version" "$app/NODE_VERSION"
 git -C "$root" rev-parse HEAD > "$app/VERSION"
 git -C "$root" rev-list --count HEAD > "$app/BUILD"
 printf '%s000\n' "$(git -C "$root" show -s --format=%ct HEAD)" > "$app/BUILT_AT"
+[ -z "$win" ] || node "$root/scripts/native.ts" check-win "$app" "$platform" --redist agent-desktop.exe >&2

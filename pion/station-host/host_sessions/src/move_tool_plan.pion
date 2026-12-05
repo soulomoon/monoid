@@ -1,0 +1,555 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// `station_move` tool plan/item/module formatting, outcome contract, single-item non-chat moves, and non-blocking
+// remote `move.tool` wait with `ANSWER_SOON_MS` release + final `StationNotice` (1:1 with Node `tools/move.ts`).
+
+let MOVE_ANSWER_SOON_MS : Int64 = 20000L
+let MOVE_PAGE_DEFAULT : Int = 50
+let MOVE_PAGE_MOST : Int = 200
+
+fn move_soon_ms(w : World) -> Int64 {
+  match env_get(w, "STILLFAIL_MOVE_SOON_MS") {
+    Some(s) if s != "" => match sql_db::parse_int64_strict(s) { Some(n) if n > 0L => n; _ => MOVE_ANSWER_SOON_MS }
+    _ => MOVE_ANSWER_SOON_MS
+  }
+}
+
+// One plan item formatted as Node `tools/move.ts:307` `brief(x)`.
+fn move_tool_brief(module : String, x : base_codec::Json) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("module", base_codec::json_str(module)),
+    ("item", base_codec::json_str(field(x, "id"))),
+    ("label", base_codec::json_str(field(x, "label"))),
+    ("state", base_codec::json_str(field(x, "state"))),
+  ]
+  match prop(x, "needs") { Arr(ns) if ns.length() > 0 => fs.push(("needs", base_codec::json_arr(ns))); _ => () }
+  match prop(x, "cannot") { Str(s) if s != "" => fs.push(("cannot", base_codec::json_str(s))); _ => () }
+  match prop(x, "leaves") { Str(s) if s != "" => fs.push(("leaves", base_codec::json_str(s))); _ => () }
+  match prop(x, "error") { Str(s) if s != "" => fs.push(("error", base_codec::json_str(s))); _ => () }
+  match prop(x, "waitsFor") { Obj(_) => fs.push(("waitsFor", prop(x, "waitsFor"))); _ => () }
+  match prop(x, "wouldStop") { Arr(ws) if ws.length() > 0 => fs.push(("wouldStop", base_codec::json_arr(ws))); _ => () }
+  match prop(x, "progress") { Obj(_) => fs.push(("progress", prop(x, "progress"))); _ => () }
+  base_codec::json_obj(fs)
+}
+
+// Searches one page JSON for `item` in `module` (or any module if `module == ""`), returning `Some(brief)` or `None`.
+fn find_item_in_page(p : base_codec::Json, module : String, item : String) -> Option[base_codec::Json] {
+  match base_codec::json_get(p, "modules") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        let mid = field(m, "id")
+        if module != "" && mid != module { continue }
+        match base_codec::json_get(m, "items") {
+          Some(Arr(xs)) => {
+            for x in xs {
+              if field(x, "id") == item { return Some(move_tool_brief(mid, x)) }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+fn page_module_cursor(p : base_codec::Json, module : String) -> String {
+  match base_codec::json_get(p, "modules") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        if field(m, "id") != module { continue }
+        match prop(m, "more") {
+          Str(s) if s != "" => return s
+          Bool(true) => {
+            let mut last_id = ""
+            match base_codec::json_get(m, "items") {
+              Some(Arr(xs)) => { for x in xs { last_id = field(x, "id") } }
+              _ => ()
+            }
+            return last_id
+          }
+          _ => return ""
+        }
+      }
+    }
+    _ => ()
+  }
+  ""
+}
+
+// Untruncated single-item lookup across all pages of `page_of` (never clipped by the 200-item page cap).
+fn MoveHandle::find_plan_item(self : MoveHandle, w : World, lang : host_upkeep::Words, data : String, plane : host_mesh::PlaneInbox, ws : String, to : String, module : String, item : String) -> Result[String, String] {
+  let first_rep = self.page_of(w, lang, data, plane, ws, to, module, "", MOVE_PAGE_MOST)
+  if first_rep.status != 200 { return Err(first_rep.body) }
+  let first = match base_codec::json_parse(first_rep.body) { Ok(j) => j; Err(e) => return Err(e) }
+  match find_item_in_page(first, module, item) {
+    Some(b) => return Ok(base_codec::json_stringify(base_codec::json_obj([("item", b)])))
+    None => ()
+  }
+  let mods : Array[(String, String)] = []
+  match base_codec::json_get(first, "modules") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        let mid = field(m, "id")
+        if module != "" && mid != module { continue }
+        let cur = page_module_cursor(first, mid)
+        if cur != "" { mods.push((mid, cur)) }
+      }
+    }
+    _ => ()
+  }
+  for mc in mods {
+    let (mid, first_cur) = mc
+    let mut after = first_cur
+    let mut steps = 0
+    while after != "" && steps < 500 {
+      steps += 1
+      let rep = self.page_of(w, lang, data, plane, ws, to, mid, after, MOVE_PAGE_MOST)
+      if rep.status != 200 { return Err(rep.body) }
+      let pj = match base_codec::json_parse(rep.body) { Ok(j) => j; Err(e) => return Err(e) }
+      match find_item_in_page(pj, mid, item) {
+        Some(b) => return Ok(base_codec::json_stringify(base_codec::json_obj([("item", b)])))
+        None => ()
+      }
+      let next_after = page_module_cursor(pj, mid)
+      if next_after == "" || next_after == after { break }
+      after = next_after
+    }
+  }
+  let mod_part = if module != "" { " of " + module } else { "" }
+  Err("no item " + item + mod_part + " in the plan: plan with module lists them")
+}
+
+// Module pagination from `move_page` JSON (Node `tools/move.ts:225,312-319`).
+fn move_tool_plan_module(p : base_codec::Json, module : String, after : String, raw_limit : Int) -> Result[String, String] {
+  let limit = if raw_limit <= 0 { MOVE_PAGE_DEFAULT } else if raw_limit > MOVE_PAGE_MOST { MOVE_PAGE_MOST } else { raw_limit }
+  let names : Array[String] = []
+  match base_codec::json_get(p, "modules") {
+    Some(Arr(ms)) => {
+      for m in ms {
+        let mid = field(m, "id")
+        if mid != "" { names.push(mid) }
+        if mid != module { continue }
+        let total = match prop(m, "total") { Num(d, _) => d.to_int(); _ => 0 }
+        let items : Array[base_codec::Json] = []
+        let mut last_id = ""
+        let mut count = 0
+        match base_codec::json_get(m, "items") {
+          Some(Arr(xs)) => {
+            for x in xs {
+              if count < limit {
+                items.push(move_tool_brief(mid, x))
+                last_id = field(x, "id")
+                count = count + 1
+              }
+            }
+          }
+          _ => ()
+        }
+        let more_j = match prop(m, "more") {
+          Str(s) if s != "" => base_codec::json_str(s)
+          Bool(true) if last_id != "" => base_codec::json_str(last_id)
+          _ => base_codec::json_null()
+        }
+        let _ = after
+        return Ok(base_codec::json_stringify(base_codec::json_obj([
+          ("module", base_codec::json_str(module)),
+          ("total", base_codec::json_int(total)),
+          ("items", base_codec::json_arr(items)),
+          ("more", more_j),
+        ])))
+      }
+    }
+    _ => ()
+  }
+  Err("no module " + module + ": one of " + names.join(", "))
+}
+
+fn json_arr_or_empty(v : base_codec::Json) -> Array[base_codec::Json] {
+  match v { Arr(xs) => xs; _ => [] }
+}
+
+// Converts `"<module> <id>"` strings into `{ module, id }` objects (matching Node `tools/move.ts:374-383`).
+fn outcome_need_obj(v : base_codec::Json) -> base_codec::Json {
+  match v {
+    Obj(_) => v
+    Str(s) => {
+      let sp = s.index_of(" ")
+      if sp > 0 {
+        base_codec::json_obj([
+          ("module", base_codec::json_str(s.slice(0, sp))),
+          ("id", base_codec::json_str(s.slice(sp + 1, s.length()))),
+        ])
+      } else {
+        base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str(s))])
+      }
+    }
+    _ => v
+  }
+}
+
+fn outcome_need_list(v : base_codec::Json) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for x in json_arr_or_empty(v) { out.push(outcome_need_obj(x)) }
+  out
+}
+
+fn outcome_short(s : String) -> String {
+  if s.length() > 80 { s.slice(0, 79) + "…" } else { s }
+}
+
+fn outcome_take_page(xs : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  if xs.length() <= MOVE_PAGE_DEFAULT { return xs }
+  let out : Array[base_codec::Json] = []
+  for i in 0..<MOVE_PAGE_DEFAULT { out.push(xs[i]) }
+  out
+}
+
+fn outcome_stopped_list(v : base_codec::Json) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for x in json_arr_or_empty(v) {
+    match x {
+      Obj(_) if !(prop(x, "item") is Null) && !(prop(x, "waitsFor") is Null) => out.push(base_codec::json_obj([("item", outcome_need_obj(prop(x, "item"))), ("waitsFor", outcome_need_obj(prop(x, "waitsFor")))]))
+      _ => out.push(outcome_need_obj(x))
+    }
+  }
+  out
+}
+
+// Outcome payload aligned 1:1 with Node `tools/move.ts:374-383` (`outcomeOf`):
+// full counts in `counts`, each list truncated to the first 50 items (`PAGE`).
+fn move_tool_outcome(last : base_codec::Json) -> base_codec::Json {
+  let done = outcome_need_list(prop(last, "done"))
+  let refused : Array[base_codec::Json] = []
+  for r in json_arr_or_empty(prop(last, "refused")) {
+    refused.push(base_codec::json_obj([("item", outcome_need_obj(prop(r, "item"))), ("why", base_codec::json_str(outcome_short(field(r, "why"))))]))
+  }
+  let stopped = outcome_stopped_list(prop(last, "stopped"))
+  let resumed = outcome_need_list(prop(last, "resumed"))
+  let failures : Array[base_codec::Json] = []
+  for f in json_arr_or_empty(prop(last, "failures")) {
+    failures.push(base_codec::json_obj([("item", outcome_need_obj(prop(f, "item"))), ("error", base_codec::json_str(outcome_short(field(f, "error"))))]))
+  }
+  let returned = outcome_need_list(prop(last, "returned"))
+  let lent = json_arr_or_empty(prop(last, "lent"))
+  let failed_out = match prop(last, "failed") {
+    Obj(_) => {
+      let f = prop(last, "failed")
+      base_codec::json_obj([
+        ("item", outcome_need_obj(prop(f, "item"))),
+        ("error", base_codec::json_str(outcome_short(field(f, "error")))),
+      ])
+    }
+    _ => base_codec::json_null()
+  }
+  let counts = base_codec::json_obj([
+    ("done", base_codec::json_int(done.length())),
+    ("refused", base_codec::json_int(refused.length())),
+    ("stopped", base_codec::json_int(stopped.length())),
+    ("resumed", base_codec::json_int(resumed.length())),
+    ("failures", base_codec::json_int(failures.length())),
+    ("returned", base_codec::json_int(returned.length())),
+    ("lent", base_codec::json_int(lent.length())),
+  ])
+  base_codec::json_obj([
+    ("done", base_codec::json_arr(outcome_take_page(done))),
+    ("refused", base_codec::json_arr(outcome_take_page(refused))),
+    ("stopped", base_codec::json_arr(outcome_take_page(stopped))),
+    ("resumed", base_codec::json_arr(outcome_take_page(resumed))),
+    ("failures", base_codec::json_arr(outcome_take_page(failures))),
+    ("returned", base_codec::json_arr(outcome_take_page(returned))),
+    ("lent", base_codec::json_arr(outcome_take_page(lent))),
+    ("failed", failed_out),
+    ("counts", counts),
+  ])
+}
+
+// Resolves a pre-move `own:<pid>@<here>` account item ID to its current hosted identity on `from`:
+// 1. Shareable account: local `pid` has `share.borrowed == true && share.host == from` -> `share:<share_id>`.
+// 2. Non-shareable account (e.g. Kimi, gone from local config.json after move): persisted `accounts-mapped.json`
+//    maps `(ws, from, pid) -> there_pid` -> `own:<there_pid>@<from>`.
+// Never guesses by name prefix.
+fn resolve_account_back_id(w : World, data : String, ws : String, here : String, from : String, item : String) -> String {
+  let suffix = "@" + here
+  if !item.starts_with("own:") || !item.ends_with(suffix) { return item }
+  let pid = item.slice(4, item.length() - suffix.length())
+  if pid == "" { return item }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => {
+      for p in ps {
+        if field(p, "id") != pid { continue }
+        let sh = prop(p, "share")
+        if prop(sh, "borrowed") is Bool(true) && field(sh, "host") == from {
+          let sid = field(sh, "id")
+          if sid != "" { return "share:" + sid }
+        }
+      }
+    }
+    _ => ()
+  }
+  match host_upkeep::mapped_of(w, data, ws, from) {
+    Ok(m) => match m.get(pid) {
+      Some(there_pid) if there_pid != "" => return "own:" + there_pid + "@" + from
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  item
+}
+
+fn live_chats_on_profile(data : String, home : String, ws : String, pid : String) -> Array[String] {
+  let out : Array[String] = []
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(_) => return out }
+  let mut after = ""
+  while true {
+    let rows = match db.all("SELECT s.key, s.ws FROM sessions s WHERE s.key>?1 AND s.profile=?2 AND s.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key) ORDER BY s.key LIMIT 200", [base_codec::json_str(after), base_codec::json_str(pid)]) { Ok(r) => r; Err(_) => break }
+    for r in rows {
+      let k = text_column(r, "key")
+      after = k
+      let rws = text_column(r, "ws")
+      if (rws == "" && ws == home) || (rws != "" && rws == ws) { out.push(k) }
+    }
+    if rows.length() < 200 { break }
+  }
+  db.close()
+  out
+}
+
+// Single-item move of an `accounts` item (strictly matched by exact full account identity, Node `station.ts:923`).
+// When the login cannot stay usable here (e.g. non-shareable Kimi), dependent live chats are stopped and held until
+// the account returns (matching Node `move-accounts.test.ts:1021`).
+fn MoveHandle::move_single_account(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], to : String, ws : String, item : String, done : Array[base_codec::Json], stopped : Array[base_codec::Json], restore_id : String = "") -> base_codec::Json {
+  let (here, home) = here_of(plane)
+  let lang = host_upkeep::config_lang(w, data)
+  let share = match self.share {
+    Some(sh) => sh
+    None => return failed_item("accounts", item, "account sharing is not active on this station")
+  }
+  let mut matched_pid = ""
+  let mut matched_label = item
+  let mut matched_profile = base_codec::json_null()
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => {
+      for p in ps {
+        let pid = field(p, "id")
+        if pid == "" || prop(p, "machine") is Bool(true) { continue }
+        let it_here = host_upkeep::account_item_of(p, pid, here)
+        if it_here != item { continue }
+        if prop(prop(p, "share"), "borrowed") is Bool(true) {
+          return failed_item("accounts", item, "account " + item + " is borrowed on this station and cannot be moved from here")
+        }
+        matched_pid = pid
+        matched_label = if field(p, "name") != "" { field(p, "name") } else { pid }
+        matched_profile = p
+        break
+      }
+    }
+    _ => ()
+  }
+  if matched_pid == "" {
+    return failed_item("accounts", item, "no hosted account " + item + " on this station")
+  }
+  let usable_here = host_upkeep::account_usable_here(matched_profile, here)
+  let dep_chats = if usable_here { [] } else { live_chats_on_profile(data, home, ws, matched_pid) }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(matched_label)), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  let ch : Channel[Result[(String, String), String]] = Channel::new(1)
+  if !share.send(host_upkeep::ShareMsg::MoveHost(matched_pid, to, ws, ch, restore_id)) {
+    return failed_item("accounts", item, move_words(lang, "station.move.why.stopping", []))
+  }
+  match ch.recv_timeout(120000L) {
+    Ok(Some(Ok(_))) => {
+      if !usable_here && dep_chats.length() > 0 {
+        let hold_stopped = hold_stopped_for(box)
+        for ck in dep_chats { let _ = hold_stopped(ck) }
+        let waits = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(matched_label)), ("at", base_codec::json_str(to))])
+        let _ = host_upkeep::note_arrived_stopped(data, dep_chats, ws, waits)
+        for ck in dep_chats {
+          stopped.push(base_codec::json_obj([
+            ("item", base_codec::json_obj([("module", base_codec::json_str("chats")), ("id", base_codec::json_str(ck))])),
+            ("waitsFor", base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(item))])),
+          ]))
+        }
+      }
+      done.push(base_codec::json_str("accounts " + item))
+      let _ = ask_station(lang, plane, ws, to, base_codec::json_obj([("method", base_codec::json_str("move.arrived")), ("workspace", base_codec::json_str(ws)), ("item", base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str(item))]))]), None)
+      base_codec::json_null()
+    }
+    Ok(Some(Err(e))) => failed_item("accounts", item, e)
+    Ok(None) => failed_item("accounts", item, move_words(lang, "station.move.why.stopping", []))
+    Err(_) => failed_item("accounts", item, move_words(lang, "station.move.why.unanswered", []))
+  }
+}
+
+// Single-item move of a `connects` item: pauses ONLY that connect (not every connect in the workspace).
+// Qualified `<id>@<station>` items match strictly by exact full ID (never falling back to bare short ID).
+fn MoveHandle::move_single_connect(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], to : String, ws : String, item : String, done : Array[base_codec::Json]) -> base_codec::Json {
+  let (here, home) = here_of(plane)
+  let lang = host_upkeep::config_lang(w, data)
+  let connects = match host_upkeep::connects_in(w, data, home, ws) { Ok(c) => c; Err(e) => return failed_item("connects", item, e) }
+  let mut matched = base_codec::json_null()
+  let mut matched_id = ""
+  let qualified = item.contains("@")
+  for c in connects {
+    let cid = field(c, "id")
+    let full = if cid.contains("@") { cid } else { cid + "@" + here }
+    if (qualified && full == item) || (!qualified && cid == item) { matched = c; matched_id = cid; break }
+  }
+  if matched is Null {
+    return failed_item("connects", item, "connect " + item + " is not on this station")
+  }
+  if !(prop(matched, "routed") is Bool(true)) {
+    return failed_item("connects", item, "this station does not move a " + field(matched, "kind") + " connect or a single-session one yet")
+  }
+  let fp = host_upkeep::connect_fingerprint(w, data, matched_id)
+  let pch : Channel[Bool] = Channel::new(1)
+  if !box.send(Request::ConnectsPause(matched_id, pch)) { return failed_item("connects", item, "the station is stopping") }
+  wake()
+  let paused = match pch.recv_timeout(30000L) { Ok(Some(true)) => true; _ => false }
+  if !paused {
+    if box.send(Request::ConnectsResume) { wake() }
+    return failed_item("connects", item, "connect did not stop taking messages in time: nothing moved, try again")
+  }
+  let there = match host_upkeep::mapped_of(w, data, ws, to) {
+    Ok(m) => m
+    Err(e) => { if box.send(Request::ConnectsResume) { wake() }; return failed_item("connects", item, e) }
+  }
+  match host_upkeep::hosted_there(w, data, home, ws, to, there, fn(req : base_codec::Json) -> Result[base_codec::Json, host_upkeep::PeerFail] { ask_peer(lang, plane, ws, to, req) }) {
+    Ok(_) => ()
+    Err(e) => { if box.send(Request::ConnectsResume) { wake() }; return failed_item("connects", item, e) }
+  }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("connects")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(field(matched, "name"))), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  let r = host_upkeep::connect_move(w, data, here, home, matched_id, to, there, Some(fp), fn(req : base_codec::Json) -> Result[base_codec::Json, host_upkeep::PeerFail] { ask_peer(lang, plane, ws, to, req) }, tell_of(plane), stations_in(plane, ws))
+  if box.send(Request::ConnectsChanged) { wake() }
+  if box.send(Request::ConnectsResume) { wake() }
+  match r {
+    Ok(_) => { done.push(base_codec::json_str("connects " + item)); base_codec::json_null() }
+    Err(e) => failed_item("connects", item, e)
+  }
+}
+
+// Dispatches a remote `move.tool` off the `MoveHandle::front` thread (Node `tools/move.ts:114-125,153-158`):
+// `front` stays immediately responsive for `status` and `stop`; if the remote call takes longer than
+// `MOVE_ANSWER_SOON_MS`, the caller is released with `{ underWay: true, say }` and notified via blocking
+// `box.send(Request::StationNotice(...))` once the remote call completes (never dropped under mailbox pressure).
+fn MoveHandle::spawn_remote_tool(self : MoveHandle, w : World, s : Scope, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], eff_ws : String, at_id : String, at_name : String, action : String, rest_json : String, session : String, rid : String, done : host_http::Pending) -> Unit {
+  let soon = move_soon_ms(w)
+  let what = action + " on " + at_name
+  spawn(s, fn() -> Unit {
+    let ch : Channel[Result[String, String]] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let rest = match base_codec::json_parse(rest_json) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+      let res = if action == "move" || action == "back" {
+        let told = "tool:" + action + ":" + host_upkeep::random_hex(6)
+        let req = base_codec::json_obj([("method", base_codec::json_str("move.tool")), ("workspace", base_codec::json_str(eff_ws)), ("args", rest), ("told", base_codec::json_str(told))])
+        self.ask_step(lang, plane, eff_ws, at_id, req, told)
+      } else {
+        let req = base_codec::json_obj([("method", base_codec::json_str("move.tool")), ("workspace", base_codec::json_str(eff_ws)), ("args", rest)])
+        ask_station(lang, plane, eff_ws, at_id, req, None)
+      }
+      let out = match res { Ok(ans) => Ok(base_codec::json_stringify(ans)); Err(e) => Err(e) }
+      let _ = ch.send(out)
+    })
+    match ch.recv_timeout(soon) {
+      Ok(Some(res)) => answer(rid, res, done)
+      Ok(None) => answer(rid, Err(move_words(lang, "station.move.why.stopping", [])), done)
+      Err(_) => {
+        let uw = base_codec::json_stringify(base_codec::json_obj([
+          ("underWay", base_codec::json_bool(true)),
+          ("say", base_codec::json_str("station_move " + what + " is still under way: its answer is told in this chat once it ends. Do not ask again; end your turn waiting (status shows where each item stands meanwhile).")),
+        ]))
+        answer(rid, Ok(uw), done)
+        match ch.recv() {
+          Some(Ok(raw)) => {
+            let say = match base_codec::json_parse(raw) {
+              Ok(j) => { let s2 = field(j, "say"); if s2 != "" { s2 } else { raw } }
+              Err(_) => raw
+            }
+            if session != "" && box.send(Request::StationNotice(session, "station_move " + what + " ended: " + say)) { wake() }
+          }
+          Some(Err(e)) => {
+            if session != "" && box.send(Request::StationNotice(session, "station_move " + what + " did not go: " + e)) { wake() }
+          }
+          None => ()
+        }
+      }
+    }
+  })
+}
+
+// GET /moved (api/routes/hub.ts): the chats of the viewer's workspace handed to other stations and shown there, a page
+// at a time by session (`after`, `limit` at most 500), each with where it went and when.
+fn moved_list(data : String, plane : host_mesh::PlaneInbox, asked : String, q : String) -> host_http::Reply {
+  let (_, home0) = here_of(plane)
+  let home = if asked == "" { home0 } else { asked }
+  let limit = match sql_db::parse_int64_strict(query_of(q, "limit")) { Some(n) if n >= 1L && n <= 500L => n.to_int(); Some(n) if n > 500L => 500; _ => 200 }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return move_error(500, e.message) }
+  let rows = moved_rows(db, home, home0, query_of(q, "after"), limit)
+  db.close()
+  match rows { Err(e) => move_error(500, e); Ok(out) => move_reply(200, base_codec::json_obj([("moved", base_codec::json_arr(out))])) }
+}
+
+fn moved_rows(db : sql_db::Db, ws : String, home : String, after : String, limit : Int) -> Result[Array[base_codec::Json], String] {
+  let rows = match db.all("SELECT h.session, h.station, h.thread, h.there, h.at FROM handed_over h JOIN sessions s ON s.key=h.session WHERE h.session>?3 AND COALESCE(h.ws,?2)=?1 AND s.ws LIKE 'handed:%' ORDER BY h.session LIMIT ?4", [base_codec::json_str(ws), base_codec::json_str(home), base_codec::json_str(after), base_codec::json_int(limit)]) { Ok(r) => r; Err(e) => return Err(e.message) }
+  let out : Array[base_codec::Json] = []
+  for r in rows { out.push(base_codec::json_obj([("session", sql_db::row_val(r, "session")), ("station", sql_db::row_val(r, "station")), ("thread", sql_db::row_val(r, "thread")), ("there", sql_db::row_val(r, "there")), ("at", sql_db::row_val(r, "at"))])) }
+  Ok(out)
+}
+
+// Every chat of `ws` here, in sight and not handed away, a page at a time (a whole move).
+fn chats_here(data : String, home : String, ws : String) -> Array[String] {
+  match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(db) => { let out = chats_in(db, home, ws); db.close(); out }; Err(_) => [] }
+}
+
+// The chats of workspace `ws` in sight here and not handed away (`home`: the one a chat of no workspace is of).
+fn chats_in(db : sql_db::Db, home : String, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut after = ""
+  while true {
+    let rows = match db.all("SELECT s.key, s.ws FROM sessions s WHERE s.key>?1 AND s.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key) ORDER BY s.key LIMIT 200", [base_codec::json_str(after)]) { Ok(r) => r; Err(_) => break }
+    for r in rows {
+      after = text_column(r, "key")
+      let w = text_column(r, "ws")
+      if (w == "" && ws == home) || (w != "" && w == ws) { out.push(after) }
+    }
+    if rows.length() < 200 { break }
+  }
+  out
+}
+
+fn hold_stopped_for(box : host_runtime::Mailbox[Request]) -> (String) -> Bool {
+  fn(key : String) -> Bool {
+    let ch : Channel[Bool] = Channel::new(1)
+    if !box.send(Request::HoldStopped(key, ch)) { return false }
+    wake()
+    ch.recv() == Some(true)
+  }
+}
+
+fn release_stopped_for(box : host_runtime::Mailbox[Request]) -> (String) -> Unit {
+  fn(key : String) -> Unit { if box.send(Request::ReleaseStopped(key)) { wake() } }
+}
+
+fn hooks_for(data : String, box : host_runtime::Mailbox[Request]) -> host_upkeep::HandoverHooks {
+  let _ = data
+  host_upkeep::HandoverHooks::{
+    hold: fn(key : String) -> Bool {
+      let ch : Channel[Bool] = Channel::new(1)
+      if !box.send(Request::Hold(key, ch)) { return false }
+      wake()
+      ch.recv() == Some(true)
+    },
+    release: fn(key : String) -> Unit { if box.send(Request::Release(key)) { wake() } },
+    release_stopped: release_stopped_for(box),
+    changed: fn(keys : Array[String]) -> Unit { if box.send(Request::Moved(keys.join("\n"))) { wake() } },
+  }
+}

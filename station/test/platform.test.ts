@@ -8,9 +8,9 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { portableComponent, portableName } from "../src/ops/paths.ts";
-import { elasticMemory, isMonoidStationVm } from "../src/platform/text.ts";
+import { cmdlineUsesProfile, elasticMemory, isMonoidStationVm } from "../src/platform/text.ts";
 import { elasticMemoryReader, unix } from "../src/platform/unix.ts";
-import { cmdPath, drives, gitShell, gitShellSoon, posixShells, readShim, savedPathOf, windows } from "../src/platform/windows.ts";
+import { cmdPath, drives, gitShell, gitShellSoon, posixShells, readShim, savedPathOf, unshim, unshimSoon, windows, windowsPosixPath, windowsSshCommandSetup } from "../src/platform/windows.ts";
 import { syncCalls } from "./main-thread-sync.ts";
 
 const src = fileURLToPath(new URL("../src", import.meta.url));
@@ -169,19 +169,57 @@ test("what an npm or pnpm shim runs is run without cmd, which cannot pass a newl
   const claude = { program: { beside: "node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" } };
   assert.deepEqual(readShim(npmExe), claude);
   assert.deepEqual(readShim(pnpmExe), claude);
-  // Vite+'s hands on to another.
+  // Vite+'s hands on to another; call forwarders with comments and endlocal do too.
   assert.deepEqual(readShim('@echo off\r\n"C:\\Users\\a\\.vite-plus\\npm\\said.cmd" %*\r\nexit /b %ERRORLEVEL%\r\n'), {
     program: { at: "C:\\Users\\a\\.vite-plus\\npm\\said.cmd" },
+  });
+  assert.deepEqual(readShim('@echo off\r\nsetlocal\r\nREM wrapper comment\r\nrem\r\n:: another\r\nCALL "C:\\tools\\claude.exe" %*\r\nendlocal\r\nexit /b %ERRORLEVEL%\r\n'), {
+    program: { at: "C:\\tools\\claude.exe" },
+  });
+  assert.deepEqual(readShim('@echo off\r\n@call "%~dp0\\claude.exe" %*\r\n'), {
+    program: { beside: "claude.exe" },
   });
   // Anything else is cmd's: what the station writes for a script (Git's sh, through a variable) among them.
   for (const other of [
     "@echo said %*\r\n",
     '@echo off\r\nset X=1\r\n"%~dp0\\said.exe" %*\r\n',
     '@"%~dp0\\said.exe" --flag %*\r\n',
+    '@echo off\r\ncall "%~dp0\\said.exe" --flag %*\r\n',
+    '@echo off\r\nremtool "C:\\a\\b.exe" %*\r\n',
+    '@echo off\r\nset X=1\r\ncall "C:\\tools\\claude.exe" %*\r\n',
     '@"%USERPROFILE%\\Git\\bin\\sh.exe" "%~dp0said" %*\r\n',
     '@"%USERPROFILE%\\bin\\said.exe" %*\r\n',
   ])
     assert.equal(readShim(other), null, other);
+});
+
+test("unshim and unshimSoon follow .bat, call forwarders, and nested node.cmd shims with bounded depth", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "unshim-"));
+  try {
+    const realNode = join(dir, "real-node.exe");
+    writeFileSync(realNode, "");
+    const nodeCmd = join(dir, "node.cmd");
+    writeFileSync(nodeCmd, `@echo off\r\nREM volta-style node shim\r\ncall "${realNode}" %*\r\n`);
+    const npmDir = join(dir, "npm");
+    mkdirSync(npmDir, { recursive: true });
+    const cli = join(npmDir, "cli.js");
+    writeFileSync(cli, "");
+    const npmShim = join(npmDir, "claude.cmd");
+    writeFileSync(npmShim, `@SETLOCAL\r\n@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe" "%~dp0\\cli.js" %*\r\n) ELSE (\r\n  node "%~dp0\\cli.js" %*\r\n)\r\n`);
+    const batWrapper = join(dir, "claude.bat");
+    writeFileSync(batWrapper, `@echo off\r\nsetlocal\r\n:: wrapper\r\ncall "${npmShim}" %*\r\nendlocal\r\nexit /b %ERRORLEVEL%\r\n`);
+
+    const env = { PATH: dir, PATHEXT: ".CMD;.BAT;.EXE" };
+    assert.deepEqual(unshim(batWrapper, env), { file: realNode, args: [cli] });
+    assert.deepEqual(await unshimSoon(batWrapper, env), { file: realNode, args: [cli] });
+
+    // Self-looping node.cmd terminates within the 4-layer depth budget instead of recursing forever.
+    writeFileSync(nodeCmd, `@echo off\r\n"${nodeCmd}" %*\r\n`);
+    assert.deepEqual(unshim(batWrapper, env), { file: nodeCmd, args: [cli] });
+    assert.deepEqual(await unshimSoon(batWrapper, env), { file: nodeCmd, args: [cli] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a .cmd so written runs what is at such a path", { skip: process.platform !== "win32" && "cmd is Windows'" }, () => {
@@ -271,6 +309,33 @@ test("Monoid Machine station VM cmdline detection matches monoid.vm=station as a
   assert.equal(isMonoidStationVm(""), false);
 });
 
+test("Windows ssh-agent endpoint is a random named pipe and command setup prefers Windows OpenSSH", async () => {
+  const ep = await windows.sshAgentEndpoint();
+  assert.match(ep.path, /^\\\\\.\\pipe\\sf-ssh-[0-9a-f]{32}$/);
+  assert.equal(ep.cleanup, undefined);
+
+  assert.equal(windowsPosixPath("C:\\Windows\\System32\\OpenSSH"), "/c/Windows/System32/OpenSSH");
+  assert.equal(windowsPosixPath("d:\\Custom Dir\\OpenSSH"), "/d/Custom Dir/OpenSSH");
+  assert.equal(windowsPosixPath("/already/posix"), "/already/posix");
+
+  const fs = windowsFiles("C:\\Windows\\System32\\OpenSSH\\ssh.exe");
+  const baseEnv = { SystemRoot: "C:\\Windows", PATH: "C:\\Windows\\System32" };
+  const prepared = await windowsSshCommandSetup(baseEnv, "ssh host", fs.soon);
+  assert.equal(prepared.env.GIT_SSH, "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
+  assert.equal(prepared.command, "export PATH='/c/Windows/System32/OpenSSH':\"$PATH\"\nssh host");
+
+  // Caller-supplied GIT_SSH or GIT_SSH_COMMAND is preserved (case-insensitive).
+  const keptSsh = await windowsSshCommandSetup({ ...baseEnv, git_ssh: "D:\\my-ssh.exe" }, "git fetch", fs.soon);
+  assert.equal(keptSsh.env.git_ssh, "D:\\my-ssh.exe");
+  assert.equal(keptSsh.env.GIT_SSH, undefined);
+  const keptCmd = await windowsSshCommandSetup({ ...baseEnv, GIT_SSH_COMMAND: "ssh -v" }, "git fetch", fs.soon);
+  assert.equal(keptCmd.env.GIT_SSH, undefined);
+
+  // Absent Windows OpenSSH leaves env and command untouched.
+  const absent = await windowsSshCommandSetup(baseEnv, "ssh host", async () => false);
+  assert.deepEqual(absent, { env: baseEnv, command: "ssh host" });
+});
+
 test("elasticMemory adds unplugged dom0 headroom and leaves invalid or unknown memory unchanged", () => {
   const T = 12681484 * 1024;
   const U = 4_000_000_000;
@@ -321,4 +386,105 @@ test("elasticMemoryReader skips fetch off a station VM and caches the last good 
   clock = 10_000 + 60_000;
   assert.deepEqual(elasticMemory(base, await vm()), base);
   assert.equal(cmdlineReads, 1);
+});
+
+test("Windows' findCommand finds commands that already carry a PATHEXT extension and bare names alike", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "win-find-cmd-"));
+  try {
+    const ps = join(dir, "powershell.exe");
+    const codex = join(dir, "codex.cmd");
+    const py = join(dir, "python3.12.exe");
+    writeFileSync(ps, "");
+    writeFileSync(codex, "");
+    writeFileSync(py, "");
+
+    const env = { Path: dir, pathext: ".COM;.EXE;.BAT;.CMD" };
+    assert.equal(windows.findCommand("powershell.exe", env)?.onPath, ps);
+    assert.equal((await windows.findCommandSoon("powershell.exe", env))?.onPath, ps);
+    assert.equal(windows.findCommand("powershell", env)?.onPath, ps);
+    assert.equal((await windows.findCommandSoon("powershell", env))?.onPath, ps);
+    assert.equal(windows.findCommand("codex.cmd", env)?.onPath, codex);
+    assert.equal((await windows.findCommandSoon("codex.cmd", env))?.onPath, codex);
+    assert.equal(windows.findCommand("codex", env)?.onPath, codex);
+    assert.equal((await windows.findCommandSoon("codex", env))?.onPath, codex);
+    assert.equal(windows.findCommand("python3.12", env)?.onPath, py);
+    assert.equal((await windows.findCommandSoon("python3.12", env))?.onPath, py);
+    assert.equal(windows.findCommand("missing.exe", env), null);
+    assert.equal(await windows.findCommandSoon("missing.exe", env), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cmdlineUsesProfile matches exact --user-data-dir tokens across platforms and ignores inspection tools", () => {
+  const macProfile = "/Users/lin/.stillfail/browser/profile";
+  assert.equal(
+    cmdlineUsesProfile(
+      `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} --remote-debugging-port=0`,
+      [macProfile],
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    cmdlineUsesProfile(
+      `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile}/ --headless=new`,
+      [macProfile],
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    cmdlineUsesProfile(
+      `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/users/lin/.stillfail/browser/profile`,
+      [macProfile],
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    cmdlineUsesProfile(
+      `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/users/lin/.stillfail/browser/profile`,
+      [macProfile],
+      false,
+    ),
+    false,
+  );
+  // Prefix collisions and personal Chrome profiles never match.
+  assert.equal(
+    cmdlineUsesProfile(`/usr/bin/chromium --user-data-dir=${macProfile}-other --headless=new`, [macProfile], false),
+    false,
+  );
+  assert.equal(
+    cmdlineUsesProfile(`/usr/bin/chromium --user-data-dir=${macProfile}/sub --headless=new`, [macProfile], false),
+    false,
+  );
+  assert.equal(
+    cmdlineUsesProfile(`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, [macProfile], true),
+    false,
+  );
+  // Quoted paths (Windows and spaces in paths).
+  const winProfile = "C:\\Users\\lin\\.stillfail\\browser\\profile";
+  assert.equal(
+    cmdlineUsesProfile(`"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" --headless=new`, [winProfile], true),
+    true,
+  );
+  assert.equal(
+    cmdlineUsesProfile(`chrome.exe --user-data-dir="${winProfile}" --headless=new`, [winProfile], true),
+    true,
+  );
+  const spaced = "/Users/lin smith/.stillfail/browser/profile";
+  assert.equal(
+    cmdlineUsesProfile(`/usr/bin/chromium --user-data-dir=${spaced} --remote-debugging-port=0`, [spaced], false),
+    true,
+  );
+  const utf8Profile = "/Users/café/.stillfail/browser/profile";
+  assert.equal(
+    cmdlineUsesProfile(`/usr/bin/chromium --user-data-dir=${utf8Profile} --headless=new`, [utf8Profile], false),
+    true,
+  );
+  // Process inspection tools never match.
+  assert.equal(cmdlineUsesProfile(`grep --user-data-dir=${macProfile}`, [macProfile], true), false);
+  assert.equal(cmdlineUsesProfile(`/usr/bin/pkill -f --user-data-dir=${macProfile}`, [macProfile], true), false);
+  assert.equal(cmdlineUsesProfile(`"C:\\Windows\\System32\\rg.exe" --user-data-dir=${winProfile}`, [winProfile], true), false);
 });

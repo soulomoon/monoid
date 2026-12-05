@@ -1,0 +1,357 @@
+import "host_runtime"
+import "net"
+import "proc"
+
+pub let ADB_CMD_STLS : Int = 0x534c5453 // "STLS"
+pub let ADB_AUTH_TOKEN : Int = 1
+pub let ADB_AUTH_SIGNATURE : Int = 2
+pub let ADB_AUTH_RSAPUBLICKEY : Int = 3
+pub let ADB_STLS_VERSION : Int = 0x01000000
+
+fn find_openssl_bin(w : World) -> Option[String] {
+  match env_get(w, "PATH") {
+    Some(path_env) => {
+      for dir in path_env.split(":") {
+        let d = dir.trim()
+        if d != "" {
+          let cand = d + "/openssl"
+          if path_is_file(cand) { return Some(cand) }
+        }
+      }
+    }
+    None => ()
+  }
+  for fixed in ["/usr/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"] {
+    if path_is_file(fixed) { return Some(fixed) }
+  }
+  None
+}
+
+fn push_unique_file(out : Array[String], path : String) -> Unit {
+  let p = path.trim()
+  if p == "" || !path_is_file(p) { return }
+  for existing in out {
+    if existing == p { return }
+  }
+  out.push(p)
+}
+
+pub fn find_adb_private_keys(w : World) -> Array[String] {
+  let out : Array[String] = []
+  match env_get(w, "STILLFAIL_ADB_KEY") {
+    Some(p) => push_unique_file(out, p)
+    None => ()
+  }
+  match env_get(w, "ANDROID_USER_HOME") {
+    Some(h) if h.trim() != "" => push_unique_file(out, h.trim() + "/adbkey")
+    _ => ()
+  }
+  match env_get(w, "HOME") {
+    Some(h) if h.trim() != "" => push_unique_file(out, h.trim() + "/.android/adbkey")
+    _ => ()
+  }
+  match env_get(w, "ADB_VENDOR_KEYS") {
+    Some(vk) => {
+      for part in vk.split(":") {
+        let p = part.trim()
+        if p != "" {
+          push_unique_file(out, p)
+          push_unique_file(out, p + "/adbkey")
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// Signs a 20-byte ADB `AUTH_TOKEN` with RSA PKCS#1 v1.5 SHA-1 using the paired private key
+// via `openssl pkeyutl -sign -inkey <key> -pkeyopt digest:sha1` over raw stdin/stdout (zero temp files).
+pub fn sign_adb_auth_token(
+  w : World,
+  key_path : String,
+  token_bytes : Bytes,
+  cancel : host_runtime::CancelToken,
+  timeout_ms : Int64,
+) -> Result[Bytes, String] {
+  let openssl = match find_openssl_bin(w) {
+    Some(b) => b
+    None => return Err("openssl not found for adb AUTH signing")
+  }
+  let argv : Array[String] = [openssl, "pkeyutl", "-sign", "-inkey", key_path, "-pkeyopt", "digest:sha1"]
+  let child = proc::child_spawn(w, move argv, proc::spawn_options())?
+  match proc::child_write_stdin(w, child, token_bytes) {
+    Ok(n) if n == token_bytes.length() => ()
+    Ok(_) => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return Err("short write to openssl stdin")
+    }
+    Err(e) => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return Err(e)
+    }
+  }
+  proc::child_close_stdin(w, child)
+
+  let sig_chunks : Array[Byte] = []
+  let deadline = clock_monotonic_us() + timeout_ms * 1000L
+  let mut exited = false
+  let mut exit_ok = false
+  let mut timed_out = false
+  let mut was_cancelled = false
+  while true {
+    if host_runtime::cancelled(cancel) {
+      was_cancelled = true
+      break
+    }
+    let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
+    if rem_ms <= 0L {
+      timed_out = true
+      break
+    }
+    let step = if rem_ms > 50L { 50 } else { rem_ms.to_int() }
+    match proc::child_read_stdout_timeout(w, child, 4096, step) {
+      Ok(Data(bs)) => { for i in 0..<bs.length() { sig_chunks.push(bs[i]) } }
+      _ => ()
+    }
+    match proc::child_try_wait(w, child) {
+      Ok(Some(st)) => {
+        exited = true
+        exit_ok = match st { proc::ExitStatus::Exited(0) => true; _ => false }
+        break
+      }
+      _ => ()
+    }
+  }
+  if !exited {
+    let _ = proc::child_kill_tree(w, child)
+  }
+  match proc::child_wait(w, child) {
+    Ok(st) if !exited => { exit_ok = match st { proc::ExitStatus::Exited(0) => true; _ => false } }
+    _ => ()
+  }
+  while true {
+    match proc::child_read_stdout_timeout(w, child, 4096, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => { for i in 0..<bs.length() { sig_chunks.push(bs[i]) } }
+      _ => break
+    }
+  }
+  proc::child_close(w, child)
+  if was_cancelled { return Err("cancelled") }
+  if timed_out { return Err("openssl sign timed out") }
+  if !exit_ok || sig_chunks.length() == 0 {
+    return Err("openssl adb AUTH signing failed")
+  }
+  let out = Bytes::new(sig_chunks.length())
+  for i in 0..<sig_chunks.length() { out[i] = sig_chunks[i] }
+  Ok(out)
+}
+
+// Performs a complete ADB `CNXN` + `AUTH` (RSA-SHA1 signature / public key) handshake.
+// Returns:
+// - `Ok(())` when `CNXN` is accepted (already authenticated or AUTH signature accepted),
+// - `Err("stls_required")` when raw `adbd` requests `STLS` TLS upgrade,
+// - `Err("unauthorized: ...")` when `adbd` rejects all known keys and waits for on-device prompt.
+pub fn adb_wire_authenticate(
+  w : World,
+  fd : Int,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[Unit, String] {
+  let cnxn = adb_pack_msg(ADB_CMD_CNXN, ADB_VERSION, ADB_MAXDATA, adb_cstr_bytes("host::"))
+  write_raw_bytes_nosig(w, fd, cnxn, token, timeout_ms)?
+  let keys = find_adb_private_keys(w)
+  let mut key_idx = 0
+  let mut sent_pubkey = false
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let mut rounds = 0
+  while rounds < 8 && !host_runtime::cancelled(token) {
+    rounds = rounds + 1
+    let rem_ms = ((deadline - clock_monotonic_us() + 999L) / 1000L).to_int()
+    if rem_ms <= 0 { return Err("adb handshake timed out") }
+    let (cmd, arg0, _arg1, payload) = adb_read_msg(w, fd, token, rem_ms)?
+    if cmd == ADB_CMD_CNXN {
+      return Ok(())
+    }
+    if cmd == ADB_CMD_STLS {
+      return Err("stls_required")
+    }
+    if cmd == ADB_CMD_AUTH && arg0 == ADB_AUTH_TOKEN {
+      let mut signed_sent = false
+      while key_idx < keys.length() {
+        let kp = keys[key_idx]
+        key_idx = key_idx + 1
+        match sign_adb_auth_token(w, kp, payload, token, 3000L) {
+          Ok(sig) => {
+            let pkt = adb_pack_msg(ADB_CMD_AUTH, ADB_AUTH_SIGNATURE, 0, sig)
+            write_raw_bytes_nosig(w, fd, pkt, token, rem_ms)?
+            signed_sent = true
+            break
+          }
+          Err(_) => ()
+        }
+      }
+      if signed_sent { continue }
+      if !sent_pubkey && keys.length() > 0 {
+        let pub_path = keys[0] + ".pub"
+        match fs_read(w, pub_path) {
+          Ok(pub_txt) if pub_txt.trim() != "" => {
+            sent_pubkey = true
+            let pkt = adb_pack_msg(ADB_CMD_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, adb_cstr_bytes(pub_txt.trim()))
+            write_raw_bytes_nosig(w, fd, pkt, token, rem_ms)?
+            continue
+          }
+          _ => ()
+        }
+      }
+      return Err("unauthorized: allow debugging prompt on the phone")
+    }
+    return Err("unexpected adb handshake reply")
+  }
+  if host_runtime::cancelled(token) { return Err("cancelled") }
+  Err("unauthorized: allow debugging prompt on the phone")
+}
+
+// P0-1: Runs host `adb` CLI for raw `adbd` `STLS` TLS 1.3 negotiation using a private `0700`
+// `AF_UNIX` ephemeral `adb server nodaemon` (NEVER the default public port 5037 adb server),
+// and strictly gates every accept on the single-shot loopback bridge to that ephemeral server PID
+// via `os_tcp_fd_pids(cfd)` 4-tuple verification.
+fn run_adb_stls_fallback(
+  w : World,
+  mailbox : host_runtime::Mailbox[DeviceCommand],
+  phone_key : String,
+  workspace : String,
+  adb_bin : String,
+  sub_args : Array[String],
+  cancel : host_runtime::CancelToken,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  let priv_dir = match make_private_adb_dir("stls") {
+    Some(d) => d
+    None => return Err("cannot create private stls adb directory")
+  }
+  let sock_path = priv_dir + "/s"
+  let srv_argv : Array[String] = [adb_bin, "server", "nodaemon"]
+  let env_set : Map[String, String] = Map::new()
+  env_set.set("ADB_SERVER_SOCKET", "localfilesystem:" + sock_path)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: env_set, clear_env: false }
+  let srv_child = match proc::child_spawn(w, move srv_argv, opts) {
+    Ok(c) => c
+    Err(e) => { cleanup_private_adb_dir(priv_dir, sock_path); return Err(e) }
+  }
+  proc::child_close_stdin(w, srv_child)
+  let srv_pid = srv_child.pid
+  let up_dl = clock_monotonic_us() + 600000L
+  let mut srv_up = false
+  while clock_monotonic_us() < up_dl && !host_runtime::cancelled(cancel) {
+    match proc::child_try_wait(w, srv_child) {
+      Ok(Some(_)) => break
+      _ => ()
+    }
+    let pfd = unix_connect_path(sock_path)
+    if pfd >= 0 {
+      tcp_close(w, pfd)
+      srv_up = true
+      break
+    }
+    let _ = sleep_ms(w, 15)
+  }
+  if !srv_up {
+    let _ = proc::child_kill_tree(w, srv_child)
+    let _ = proc::child_wait(w, srv_child)
+    proc::child_close(w, srv_child)
+    cleanup_private_adb_dir(priv_dir, sock_path)
+    return Err("private stls adb server failed to start")
+  }
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  if listen_fd < 0 {
+    let _ = proc::child_kill_tree(w, srv_child)
+    let _ = proc::child_wait(w, srv_child)
+    proc::child_close(w, srv_child)
+    cleanup_private_adb_dir(priv_dir, sock_path)
+    return Err("cannot bind stls fallback loopback socket")
+  }
+  let port = tcp_local_port(w, listen_fd)
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+  let serial = "127.0.0.1:" + port.to_string()
+  let bridge_stop = host_runtime::CancelToken::new()
+  let pk = own_str(phone_key)
+  let ws = own_str(workspace)
+  let mut out_res : Result[String, String] = Err("stls fallback not run")
+  scope(w, fn(s : Scope) -> Unit {
+    link_parent_cancel(w, s, Some(cancel), bridge_stop)
+    spawn(s, fn() -> Unit {
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, bridge_stop)
+      match opened {
+        Ok(r) => {
+          if r.add(w, listen_fd, 1, net::EV_READ) {
+            scope(w, fn(inner : Scope) -> Unit {
+              while !host_runtime::cancelled(bridge_stop) {
+                match r.wait(w, 200) {
+                  Ok(xs) => {
+                    for ev in xs {
+                      match ev {
+                        host_runtime::Ready::Source(1, _) => {
+                          while !host_runtime::cancelled(bridge_stop) {
+                            let cfd = tcp_accept(w, listen_fd)
+                            if cfd < 0 { break }
+                            // Strictly admit ONLY our own ephemeral private STLS adb server PID!
+                            let admitted = match os_tcp_fd_pids(cfd) {
+                              Ok(holders) => array_contains_int(holders, srv_pid)
+                              Err(_) => false
+                            }
+                            if !admitted {
+                              tcp_close(w, cfd)
+                              continue
+                            }
+                            let pk_i = own_str(pk)
+                            let ws_i = own_str(ws)
+                            spawn(inner, fn() -> Unit {
+                              match open_phone_reverse_tunnel_internal(mailbox, w, pk_i, ws_i, "connect", Some(bridge_stop), 5000L) {
+                                Ok((lfd, ctok)) => {
+                                  let _ = tcp_set_nonblock(w, cfd, true)
+                                  let _ = tcp_set_nonblock(w, lfd, true)
+                                  let rcopy = host_runtime::io_copy_duplex(w, ctok, host_runtime::Stream::new(cfd), host_runtime::Stream::new(lfd), 10000)
+                                  if rcopy.is_err() { host_runtime::cancel(ctok) }
+                                  tcp_close(w, cfd)
+                                  tcp_close(w, lfd)
+                                }
+                                Err(_) => tcp_close(w, cfd)
+                              }
+                            })
+                          }
+                        }
+                        host_runtime::Ready::Cancelled => break
+                        _ => ()
+                      }
+                    }
+                  }
+                  Err(_) => break
+                }
+              }
+            })
+          }
+          r.close(w)
+        }
+        Err(_) => ()
+      }
+      tcp_close(w, listen_fd)
+    })
+    let _ = run_adb_cli_with_socket(w, adb_bin, ["connect", serial], sock_path, cancel, timeout_ms)
+    let full_args : Array[String] = ["-s", serial]
+    for a in sub_args { full_args.push(a) }
+    out_res = run_adb_cli_with_socket(w, adb_bin, full_args, sock_path, cancel, timeout_ms)
+    let _ = run_adb_cli_with_socket(w, adb_bin, ["disconnect", serial], sock_path, cancel, 3000L)
+    host_runtime::cancel(bridge_stop)
+  })
+  let _ = proc::child_kill_tree(w, srv_child)
+  let _ = proc::child_wait(w, srv_child)
+  proc::child_close(w, srv_child)
+  cleanup_private_adb_dir(priv_dir, sock_path)
+  out_res
+}

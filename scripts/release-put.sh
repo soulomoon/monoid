@@ -61,7 +61,7 @@ ensure_account_id || true
 # The object put straight through Cloudflare's API, as wrangler does it, without its start-up and at the speed the line
 # has (a 148 MB zip took wrangler ~45 s from the CI Mac, whose upload is ~5.5 MB/s): wrangler when that cannot be done.
 # R2's answer names the object's MD5 as it was written (its etag, one request's upload): the same as the file's, it is
-# in the bucket as made, said where STILLFAIL_PUT_RECEIPTS names a directory (apps/mbui/scripts/beta.sh: then not
+# in the bucket as made, said where STILLFAIL_PUT_RECEIPTS names a directory (pion/app/scripts/beta.sh: then not
 # fetched back whole to be compared, 20-105 s of GitHub's runners now and then, main ae77ba19, 2a233edf, 2026-11-02).
 api_put() {
   ensure_account_id || return 1

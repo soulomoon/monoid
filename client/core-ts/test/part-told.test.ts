@@ -35,6 +35,7 @@ const CHANGE: Record<string, (o: J, n: number) => J> = {
   software: (o, n) => ({ ...o, updates: o.updates.map((u: J) => (u.id === "station" ? { ...u, latest: `0.1.${9000 + n}` } : u)) }),
   connects: (o, n) => ({ ...o, slackApps: [...o.slackApps, { appId: `A-TOLD-${n}` }] }),
   settings: (o, n) => ({ ...o, archiving: { ...o.archiving, days: 100 + n } }),
+  origin: (o, n) => ({ ...o, mesh: { ...o.mesh, origin: `https://app-${n}.monoid.build` } }),
 };
 
 const station = UP[0]!;

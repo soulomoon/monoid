@@ -1,0 +1,174 @@
+import "base_codec"
+import "host_http"
+import "sql_db"
+import "station_store"
+
+fn guarded_post(w : World, db : sql_db::Db, owner : TurnOwner, session : String, args : base_codec::Json) -> base_codec::Json {
+  let send = field(args,"send")
+  match owner.active.get(session) {
+    Some(run) => {
+      if run.unread {
+        // (a held post sent again before the message is read is held again under its own id: conversations.ts
+        // `held.id ?? hold`)
+        if send != "" {
+          if !run.held.contains(send) { return text_result("unknown held post",true) }
+          return text_result("Not posted: a new message arrived. Held as "+send+".",false)
+        }
+        if run.held.length() >= 8 { return text_result("Not posted: read the new message before posting.",false) }
+        run.next_held = run.next_held+1
+        let id = "held-"+run.next_held.to_string()
+        run.held.set(id,args)
+        return text_result("Not posted: a new message arrived. Held as "+id+".",false)
+      }
+      if send != "" {
+        let original = match run.held.get(send) { Some(a) => a; None => return text_result("unknown held post",true) }
+        if field(args,"to") != field(original,"to") { return text_result("held post belongs to a different conversation",true) }
+        let fields = match original { Obj(items) => items.copy(); _ => return text_result("invalid held post",true) }
+        match args { Obj(pairs) => { for pair in pairs {
+          let (name,value) = pair
+          match name {
+            "send" | "to" => ()
+            "kind" | "done" | "need" | "for" | "seconds" | "watch" | "about" => base_codec::json_obj_set(fields,name,value)
+            _ => return text_result("send takes only the destination and state of the held post",true)
+          }
+        } }; _ => return text_result("invalid held post",true) }
+        let posted = post_state(w,db,owner,session,base_codec::json_obj(fields),true)
+        if !(prop(posted,"isError") is Bool(true)) { let _ = run.held.remove(send) }
+        return posted
+      }
+    }
+    None => if send != "" { return text_result("unknown held post",true) }
+  }
+  post_state(w,db,owner,session,args,true)
+}
+
+let SYSTEM_CARD_AT_SQL : String =
+"SELECT 1 AS x FROM entries e WHERE e.thread = ?1 AND e.n = ?2 AND e.kind = 'message' AND " +
+station_store::system_card_sql("e.card")
+
+let ANSWER_AFTER_SQL : String =
+"SELECT 1 AS x FROM entries p WHERE p.thread = ?1 AND p.kind = 'message' AND p.author_kind = 'person' AND p.n > ?2" +
+" AND ((SELECT surface FROM threads WHERE id = ?1) = 'chat' OR EXISTS (SELECT 1 FROM deliveries d WHERE d.thread = ?1 AND d.n = p.n)) LIMIT 1"
+
+let CONVERSATION_CARD_AFTER_POSTS_SQL : String =
+"SELECT 1 AS x FROM card_posts c JOIN entries e ON e.thread = c.thread AND e.n = c.n" +
+" WHERE c.thread = ?1 AND c.n > ?2 AND NOT " + station_store::system_card_sql("e.card") + " LIMIT 1"
+
+pub let CLOSED_CARD_AFTER_SQL : String =
+"SELECT EXISTS(SELECT 1 FROM entries WHERE thread = ?1 AND n > ?2 AND kind = 'message' AND author_kind = 'person')" +
+" OR EXISTS(SELECT 1 FROM entries WHERE thread = ?1 AND n > ?2 AND kind = 'message' AND card IS NOT NULL)" +
+" OR EXISTS(SELECT 1 FROM entries WHERE thread = ?1 AND n > ?2 AND kind = 'message' AND options IS NOT NULL) AS ended"
+
+pub let UNTOLD_CARD_CHOICES_SQL : String =
+"SELECT thread, n, viewer, option FROM card_choices INDEXED BY card_choices_untold WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
+
+let UNTOLD_CARD_CHOICES_FALLBACK_SQL : String =
+"SELECT thread, n, viewer, option FROM card_choices WHERE session = ?1 AND told_at IS NULL ORDER BY at LIMIT 20"
+
+fn card_posts_ready_in_tx(t : sql_db::Db, thread_j : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  if !t.has_schema("table", "card_post_meta")? || !t.has_schema("table", "card_post_scopes")? {
+    return Ok(false)
+  }
+  if t.first("SELECT 1 FROM card_post_meta WHERE id = 1 AND version = 1", [])?.is_none() {
+    return Ok(false)
+  }
+  Ok(t.first("SELECT 1 FROM card_post_scopes WHERE thread = ?1 AND phase = 2", [thread_j])?.is_some())
+}
+
+fn card_ended_after_in_tx(t : sql_db::Db, thread_j : base_codec::Json, n_j : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  if t.first(SYSTEM_CARD_AT_SQL, [thread_j, n_j])?.is_some() {
+    return Ok(false)
+  }
+  if t.first(ANSWER_AFTER_SQL, [thread_j, n_j])?.is_some() {
+    return Ok(true)
+  }
+  if card_posts_ready_in_tx(t, thread_j)? {
+    return Ok(t.first(CONVERSATION_CARD_AFTER_POSTS_SQL, [thread_j, n_j])?.is_some())
+  }
+  match t.first(CLOSED_CARD_AFTER_SQL, [thread_j, n_j])? {
+    Some(r) => match sql_db::row_val(r, "ended") {
+      Num(v, _) => Ok(v.to_int64() != 0L)
+      _ => Ok(false)
+    }
+    None => Ok(false)
+  }
+}
+
+fn close_card_in_tx_db(db : sql_db::Db, tid_i64 : Int64, n_i64 : Int64, label : String, viewer : String, now_ms : Int64) -> Result[String, sql_db::SqlError] {
+  let id = sql_db::int64_to_json(tid_i64)
+  let n = sql_db::int64_to_json(n_i64)
+  let chosen = base_codec::json_str(label)
+  db.tx(fn(t : sql_db::Db) -> Result[String, sql_db::SqlError] {
+    let row = match t.first("SELECT e.author,e.ts FROM entries e WHERE e.thread=?1 AND e.n=?2 AND e.kind='message' AND e.author_kind='agent' AND json_extract(e.card,'$.type')='options' AND EXISTS (SELECT 1 FROM json_each(e.card,'$.options') WHERE json_extract(value,'$.action')='close' AND json_extract(value,'$.label')=?3)", [id, n, chosen])? {
+      Some(row) => row
+      None => return Err(reject("card does not offer that choice"))
+    }
+    if t.first("SELECT 1 FROM closed_cards WHERE thread=?1 AND n=?2", [id, n])?.is_some() { return Ok("") }
+    if card_ended_after_in_tx(t, id, n)? { return Err(reject("the card has changed")) }
+    let now = sql_db::int64_to_json(now_ms)
+    let author = sql_db::row_val(row, "author")
+    let card_ts = text_column(row, "ts")
+    let who = base_codec::json_str(viewer)
+    let _ = t.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,?4,?3)", [id, n, now, who])?
+    let _ = t.run("INSERT INTO card_choices(thread,n,session,ts,viewer,option,at) VALUES(?1,?2,?3,?4,?7,?5,?6)", [id, n, author, sql_db::row_val(row, "ts"), chosen, now, who])?
+    let _ = t.run("UPDATE turns SET declared=CASE WHEN ended_at IS NULL THEN declared ELSE 'final' END,need=?1,wait_seconds=NULL WHERE id=(SELECT id FROM turns WHERE session_key=?2 ORDER BY started_at DESC LIMIT 1) AND about_thread=?3 AND about_n=?4 AND declared IN ('need_human','block','need_help','need_decision')", [chosen, author, id, n])?
+    Ok(card_ts)
+  })
+}
+
+fn close_card(w : World, db : sql_db::Db, thread : String, body : String, viewer : String, owner : Option[TurnOwner] = None, role : String = "owner", ws : Option[String] = None) -> host_http::Reply {
+  let tid_i64 = match sql_db::parse_int64_strict(thread) { Some(n) if n>0L => n; _ => return reply(400,"invalid thread") }
+  let id = sql_db::int64_to_json(tid_i64)
+  let args = match ChooseCard::from_json(body) { Ok(j) => j; Err(e) => return reply(400,e) }
+  let n = sql_db::int64_to_json(args.n)
+  let label = args.option.trim()
+  if label == "" { return reply(400,"missing option") }
+  // (a part's own card, the managed MCP servers' (`mcpServer`): who may choose on it is the part's to say, marks.ts)
+  let mcp_card : Option[(McpServers, base_codec::Json, String)] = match owner {
+    Some(o) => match o.mcp {
+      Some(m) => match db.first("SELECT card, ts FROM entries WHERE thread=?1 AND n=?2 AND kind='message'",[id,n]) {
+        Ok(Some(r)) => match base_codec::json_parse(text_column(r,"card")) {
+          Ok(c) if base_codec::json_get(c,"mcpServer") is Some(Obj(_)) => Some((m,c,text_column(r,"ts")))
+          _ => None
+        }
+        _ => None
+      }
+      None => None
+    }
+    None => None
+  }
+  match mcp_card {
+    Some((m,c,ts)) => match m.may(c,role,ws,tid_i64,ts) { Some(why) => return reply(403,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(why))]))); None => () }
+    None => ()
+  }
+  let r = close_card_in_tx_db(db, tid_i64, args.n, label, viewer, clock_now_ms(w))
+  match r {
+    Ok(card_ts) => {
+      match (mcp_card, owner) {
+        (Some((m,c,ts)),Some(o)) if card_ts != "" => {
+          let option_id = match base_codec::json_parse(body) { Ok(b) => match base_codec::json_get(b,"optionId") { Some(Str(x)) if x.trim() != "" => Some(x.trim()); _ => None }; Err(_) => None }
+          m.chosen(w,db,o.data,c,viewer,label,tid_i64,ts,option_id)
+          o.inbox_changed = true
+        }
+        _ => ()
+      }
+      if card_ts != "" {
+        match owner {
+          Some(o) => group_notify_card_ended(o.group_bridge, db, home_workspace(w, o.data).unwrap_or(""), tid_i64, card_ts)
+          None => ()
+        }
+      }
+      reply(200,base_codec::json_stringify(base_codec::json_obj([("closedCard",base_codec::json_obj([("thread",id),("n",n)]))])))
+    }
+    Err(err) => reply(409,err.message)
+  }
+}
+
+fn choices(db : sql_db::Db, key : base_codec::Json) -> Result[(String,Array[Map[String,base_codec::Json]]),String] {
+  let has_idx = match db.has_schema("index", "card_choices_untold") { Ok(b) => b; Err(_) => false }
+  let sql = if has_idx { UNTOLD_CARD_CHOICES_SQL } else { UNTOLD_CARD_CHOICES_FALLBACK_SQL }
+  let rows = match db.all(sql,[key]) { Ok(xs) => xs; Err(e) => return Err(e.message) }
+  let text = StringBuilder()
+  for row in rows { text.write_string("<card-choice>"+text_column(row,"viewer")+" chose "+text_column(row,"option")+"</card-choice>\n") }
+  Ok((text.to_string(),rows))
+}

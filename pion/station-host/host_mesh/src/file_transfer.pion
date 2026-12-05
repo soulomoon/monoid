@@ -1,0 +1,415 @@
+// Streaming off-actor stationFile storage:
+// - Caller identity (caller_peer_id, caller_workspace) comes strictly from the
+//   authenticated transport caller, never from untrusted request body fields.
+// - Per-(workspace, session_id) isolation walked step-by-step from trusted `base_dir`
+//   via openat(..., O_DIRECTORY | O_NOFOLLOW) so intermediate workspace/session symlinks
+//   cannot escape.
+// - Unique upload staging filenames (`.staging/u_<id>.part`), atomic quota & in-flight
+//   range reservation under one lock, and strict per-chunk size cap (2 MiB) enforced
+//   before decoding or reading.
+import "base_codec"
+import "station_common"
+
+extern "C" fn mesh_open_rel_nofollow(base_dir : Ptr, rel : Ptr, for_write : Int, create_dirs : Int) -> Int
+extern "C" fn mesh_pwrite_fd(fd : Int, buf : Ptr, len : Int, offset : Int64) -> Int
+extern "C" fn mesh_pread_fd(fd : Int, buf : Ptr, len : Int, offset : Int64) -> Int
+extern "C" fn mesh_file_size_fd(fd : Int) -> Int64
+extern "C" fn mesh_ftruncate_fd(fd : Int, size : Int64) -> Int
+extern "C" fn mesh_close_fd(fd : Int) -> Int
+extern "C" fn mesh_rename_rel_nofollow(base_dir : Ptr, src_rel : Ptr, dst_rel : Ptr) -> Int
+extern "C" fn mesh_unlink_rel_nofollow(base_dir : Ptr, rel : Ptr) -> Int
+
+pub let MAX_STATION_FILE_BYTES : Int64 = 1073741824L
+pub let DEFAULT_FILE_CHUNK_BYTES : Int = 262144
+pub let MAX_FILE_CHUNK_BYTES : Int = 2097152
+pub let DEFAULT_STAGING_QUOTA_BYTES : Int64 = 268435456L
+
+pub fn safe_rel_path(rel : String) -> Result[String, String] {
+  if rel.length() == 0 {
+    return Err("empty file path")
+  }
+  if rel.code_unit_at(0) == 47 || rel.code_unit_at(0) == 92 {
+    return Err("file path must be relative")
+  }
+  for i in 0..<rel.length() {
+    let c = rel.code_unit_at(i)
+    if c == 0 || c == 92 {
+      return Err("invalid character in file path")
+    }
+  }
+  let parts = rel.split("/")
+  for part in parts {
+    if part.length() == 0 || part == "." || part == ".." || is_staging(part) {
+      return Err("path traversal or reserved segment is not allowed")
+    }
+  }
+  Ok(rel)
+}
+
+// The staging directory by any name a file system may take for it: case aside (Windows', macOS's), dots and spaces
+// after it aside (Windows drops them).
+fn is_staging(part : String) -> Bool {
+  let mut end = part.length()
+  while end > 0 && (part.code_unit_at(end - 1) == 46 || part.code_unit_at(end - 1) == 32) { end = end - 1 }
+  station_common::ascii_lower(part.slice(0, end)) == ".staging"
+}
+
+pub fn safe_id_segment(id : String) -> Result[String, String] {
+  if id.length() == 0 || id.length() > 128 {
+    return Err("invalid scope identifier")
+  }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+    if !ok {
+      return Err("invalid character in scope identifier")
+    }
+  }
+  Ok(id)
+}
+
+// Immutable record so Array[StagingUpload] inside Mutex is strictly Send.
+pub struct StagingUpload {
+  key : String
+  total_size : Int64
+  received : Int64
+  reserved : Int64
+  in_flight : Bool
+  stage_rel : String
+}
+
+pub struct FileStore {
+  pub base_dir : String
+  pub max_file_bytes : Int64
+  pub max_staging_quota : Int64
+  // Single mutex guarding uploads array; counters[0] = total_staged_bytes, counters[1] = next_upload_id.
+  uploads : Mutex[Array[StagingUpload]]
+  counters : Mutex[Array[Int64]]
+}
+
+pub fn FileStore::new(base_dir : String, max_file_bytes : Int64, max_staging_quota : Int64) -> FileStore {
+  FileStore::{
+    base_dir: base_dir,
+    max_file_bytes: max_file_bytes,
+    max_staging_quota: max_staging_quota,
+    uploads: Mutex::new([]),
+    counters: Mutex::new([0L, 1L]),
+  }
+}
+
+fn find_upload_idx(uploads : Array[StagingUpload], key : String) -> Int {
+  for i in 0..<uploads.length() {
+    if uploads[i].key == key {
+      return i
+    }
+  }
+  -1
+}
+
+fn remove_upload_idx(uploads : Array[StagingUpload], idx : Int) -> Unit {
+  let last = uploads.length() - 1
+  if idx != last {
+    uploads[idx] = uploads[last]
+  }
+  let _ = uploads.pop()
+}
+
+fn scope_prefix(workspace : String, session_id : String) -> Result[String, (Int, String)] {
+  let ws_seg = match safe_id_segment(workspace) {
+    Ok(s) => s
+    Err(e) => return Err((400, e))
+  }
+  let sess_seg = match safe_id_segment(session_id) {
+    Ok(s) => s
+    Err(e) => return Err((400, e))
+  }
+  Ok(ws_seg + "/" + sess_seg)
+}
+
+fn upload_key(workspace : String, session_id : String, peer_id : String, rel_path : String) -> String {
+  workspace + "|" + session_id + "|" + peer_id + "|" + rel_path
+}
+
+fn cleanup_staging(uploads : Array[StagingUpload], counters : Array[Int64], key : String, base_dir : String) -> Unit {
+  let idx = find_upload_idx(uploads, key)
+  if idx >= 0 {
+    let u = uploads[idx]
+    counters[0] = counters[0] - u.reserved
+    if counters[0] < 0L {
+      counters[0] = 0L
+    }
+    let _ = mesh_unlink_rel_nofollow(base_dir.as_cstr(), u.stage_rel.as_cstr())
+    remove_upload_idx(uploads, idx)
+  }
+}
+
+// Authorize caller via MeshActor, enforce per-chunk size cap before decoding, atomically
+// reserve quota & upload slot, then stream chunk directly via O_NOFOLLOW + pwrite.
+pub fn FileStore::put_chunk(
+  self : FileStore,
+  _w : World,
+  mesh : MeshHandle,
+  caller_peer_id : String,
+  caller_workspace : String,
+  session_id : String,
+  msg : FileChunkMsg,
+) -> Result[(Int64, Bool), (Int, String)] {
+  if msg.peer_id.length() > 0 && msg.peer_id != caller_peer_id {
+    return Err((403, "file chunk peerId disagrees with authenticated caller"))
+  }
+  if msg.workspace.length() > 0 && msg.workspace != caller_workspace {
+    return Err((403, "file chunk workspace disagrees with authenticated caller"))
+  }
+  let _ = mesh.authorize_peer(caller_peer_id, caller_workspace)?
+  let rel = match safe_rel_path(msg.path) {
+    Ok(p) => p
+    Err(e) => return Err((400, e))
+  }
+  let prefix = scope_prefix(caller_workspace, session_id)?
+  if msg.total_size < 0L || msg.total_size > self.max_file_bytes {
+    return Err((413, "file exceeds maximum allowed size"))
+  }
+  if msg.offset < 0L || msg.offset > msg.total_size {
+    return Err((400, "invalid chunk offset"))
+  }
+  // Enforce single-chunk byte cap BEFORE base64 decoding to prevent OOM on huge chunks.
+  let max_b64_len = ((MAX_FILE_CHUNK_BYTES + 2) / 3) * 4
+  if msg.data_b64.length() > max_b64_len {
+    return Err((413, "single chunk exceeds maximum chunk size"))
+  }
+  let raw = match base_codec::base64_decode_strict(msg.data_b64) {
+    Some(b) => b
+    None => return Err((400, "invalid base64 chunk payload"))
+  }
+  if raw.length() > MAX_FILE_CHUNK_BYTES {
+    return Err((413, "single chunk exceeds maximum chunk size"))
+  }
+  let chunk_len = raw.length().to_int64()
+  let key = upload_key(caller_workspace, session_id, caller_peer_id, rel)
+  let scoped_target_rel = prefix + "/" + rel
+
+  // Lock ordering: always `uploads` then `counters`, released before disk I/O.
+  let ups = self.uploads.lock()
+  let cnt = self.counters.lock()
+  if msg.offset == 0L {
+    let existing_idx = find_upload_idx(ups, key)
+    if existing_idx >= 0 {
+      if ups[existing_idx].in_flight {
+        self.counters.unlock()
+        self.uploads.unlock()
+        return Err((409, "concurrent chunk already in flight for this upload"))
+      }
+      cleanup_staging(ups, cnt, key, self.base_dir)
+    }
+    if cnt[0] + chunk_len > self.max_staging_quota {
+      self.counters.unlock()
+      self.uploads.unlock()
+      return Err((507, "staging quota exceeded"))
+    }
+    let uid = cnt[1]
+    cnt[1] = uid + 1L
+    let stage_rel = prefix + "/.staging/u_" + uid.to_string() + ".part"
+    ups.push(
+      StagingUpload::{
+        key: key,
+        total_size: msg.total_size,
+        received: 0L,
+        reserved: 0L,
+        in_flight: false,
+        stage_rel: stage_rel,
+      },
+    )
+  }
+  let cur_idx = find_upload_idx(ups, key)
+  if cur_idx < 0 {
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((400, "missing initial chunk at offset 0"))
+  }
+  let cur = ups[cur_idx]
+  if cur.in_flight {
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((409, "concurrent chunk already in flight for this upload"))
+  }
+  if cur.total_size != msg.total_size {
+    cleanup_staging(ups, cnt, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((400, "total_size changed mid-upload"))
+  }
+  if msg.offset != cur.received {
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((409, "out-of-order chunk offset"))
+  }
+  let next_received = cur.received + chunk_len
+  if next_received > cur.total_size || next_received > self.max_file_bytes {
+    cleanup_staging(ups, cnt, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((413, "chunk exceeds declared file size"))
+  }
+  if cnt[0] + chunk_len > self.max_staging_quota {
+    cleanup_staging(ups, cnt, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((507, "staging quota exceeded"))
+  }
+  ups[cur_idx] = StagingUpload::{
+    key: cur.key,
+    total_size: cur.total_size,
+    received: cur.received,
+    reserved: cur.reserved + chunk_len,
+    in_flight: true,
+    stage_rel: cur.stage_rel,
+  }
+  cnt[0] = cnt[0] + chunk_len
+  let active_stage = cur.stage_rel
+  self.counters.unlock()
+  self.uploads.unlock()
+
+  // Stream chunk bytes directly to disk via base_dir-rooted O_NOFOLLOW + pwrite.
+  let fd = mesh_open_rel_nofollow(self.base_dir.as_cstr(), active_stage.as_cstr(), 1, 1)
+  if fd < 0 {
+    let u2 = self.uploads.lock()
+    let c2 = self.counters.lock()
+    cleanup_staging(u2, c2, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((403, "cannot open staging file safely (symlink or unsafe path)"))
+  }
+  if msg.offset == 0L {
+    let _ = mesh_ftruncate_fd(fd, 0L)
+  }
+  let raw_str = raw.to_string()
+  let written = mesh_pwrite_fd(fd, raw_str.as_cstr(), raw.length(), msg.offset)
+  let _ = mesh_close_fd(fd)
+  if written != raw.length() {
+    let u2 = self.uploads.lock()
+    let c2 = self.counters.lock()
+    cleanup_staging(u2, c2, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((500, "staging chunk write failed"))
+  }
+
+  let u3 = self.uploads.lock()
+  let c3 = self.counters.lock()
+  let st_idx = find_upload_idx(u3, key)
+  if st_idx < 0 {
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((409, "upload state disappeared"))
+  }
+  let done_u = u3[st_idx]
+  u3[st_idx] = StagingUpload::{
+    key: done_u.key,
+    total_size: done_u.total_size,
+    received: next_received,
+    reserved: done_u.reserved,
+    in_flight: false,
+    stage_rel: done_u.stage_rel,
+  }
+  if !msg.final_chunk {
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Ok((next_received, false))
+  }
+  if next_received != msg.total_size {
+    cleanup_staging(u3, c3, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((400, "final chunk ended before declared total_size"))
+  }
+  let target_check = mesh_open_rel_nofollow(self.base_dir.as_cstr(), scoped_target_rel.as_cstr(), 1, 1)
+  if target_check < 0 {
+    cleanup_staging(u3, c3, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((403, "target path rejected (symlink or unsafe parent)"))
+  }
+  let _ = mesh_close_fd(target_check)
+  let rc = mesh_rename_rel_nofollow(self.base_dir.as_cstr(), active_stage.as_cstr(), scoped_target_rel.as_cstr())
+  if rc != 0 {
+    cleanup_staging(u3, c3, key, self.base_dir)
+    self.counters.unlock()
+    self.uploads.unlock()
+    return Err((500, "atomic file commit failed"))
+  }
+  c3[0] = c3[0] - next_received
+  if c3[0] < 0L {
+    c3[0] = 0L
+  }
+  remove_upload_idx(u3, st_idx)
+  self.counters.unlock()
+  self.uploads.unlock()
+  Ok((next_received, true))
+}
+
+// Authorize caller via MeshActor, enforce per-chunk read cap, then stream a single
+// offset/len slice via base_dir-rooted O_NOFOLLOW + pread.
+pub fn FileStore::get_chunk(
+  self : FileStore,
+  _w : World,
+  mesh : MeshHandle,
+  caller_peer_id : String,
+  caller_workspace : String,
+  session_id : String,
+  rel_path : String,
+  offset : Int64,
+  max_chunk : Int,
+) -> Result[FileChunkMsg, (Int, String)] {
+  let _ = mesh.authorize_peer(caller_peer_id, caller_workspace)?
+  let rel = match safe_rel_path(rel_path) {
+    Ok(p) => p
+    Err(e) => return Err((400, e))
+  }
+  let prefix = scope_prefix(caller_workspace, session_id)?
+  if max_chunk > MAX_FILE_CHUNK_BYTES {
+    return Err((413, "requested chunk exceeds maximum chunk size"))
+  }
+  let chunk_cap = if max_chunk <= 0 { DEFAULT_FILE_CHUNK_BYTES } else { max_chunk }
+  let scoped_rel = prefix + "/" + rel
+  let fd = mesh_open_rel_nofollow(self.base_dir.as_cstr(), scoped_rel.as_cstr(), 0, 0)
+  if fd < 0 {
+    return Err((403, "file not found or blocked by no-symlink policy: " + rel))
+  }
+  let total = mesh_file_size_fd(fd)
+  if total < 0L {
+    let _ = mesh_close_fd(fd)
+    return Err((500, "cannot stat file"))
+  }
+  if offset < 0L || offset > total {
+    let _ = mesh_close_fd(fd)
+    return Err((400, "chunk offset out of range"))
+  }
+  let rem = (total - offset).to_int()
+  let want = if rem < chunk_cap { rem } else { chunk_cap }
+  let buf_str = Bytes::new(want).to_string()
+  let got = if want > 0 { mesh_pread_fd(fd, buf_str.as_cstr(), want, offset) } else { 0 }
+  let _ = mesh_close_fd(fd)
+  if got < 0 {
+    return Err((500, "file read failed"))
+  }
+  let raw_bytes = buf_str.to_bytes()
+  let slice = if got == want {
+    raw_bytes
+  } else {
+    let out = Bytes::new(got)
+    for i in 0..<got {
+      out[i] = raw_bytes[i]
+    }
+    out
+  }
+  let is_final = offset + got.to_int64() >= total
+  Ok(FileChunkMsg::{
+    workspace: caller_workspace,
+    peer_id: caller_peer_id,
+    path: rel,
+    offset: offset,
+    total_size: total,
+    data_b64: base_codec::base64_encode(slice),
+    final_chunk: is_final,
+  })
+}

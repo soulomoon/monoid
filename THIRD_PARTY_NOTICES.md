@@ -2,6 +2,10 @@
 
 The root MIT license covers this project's original work. It does not replace licenses or copyright notices for third-party code and assets.
 
+## Central Icons (UI icons)
+
+142 UI icons in `design/icons/*.svg` (and their outputs in `pion/ui/packages/sf_assets_native`, `pion/ui/packages/sf` and `web/ui/src/icons.tsx`) are sourced from **Central Icons** by David & Storm GbR - iconists (`@central-icons-react/round-outlined-radius-2-stroke-2` and `@central-icons-react/round-filled-radius-2-stroke-2`, v1.2.31, <https://iconists.co/central>). They are embedded under the commercial [Iconists License Agreement](https://iconists.co/license) and are **excluded from the root MIT License**; they may not be extracted or redistributed separately as an icon library or asset pack.
+
 ## Vendored Rust crates
 
 These patched crates come from the corresponding crates.io releases. The iroh and iroh-mdns-address-lookup MIT/Apache license texts were restored from the upstream revisions recorded in those releases’ `.cargo_vcs_info.json` (`f2eb930dda3779c6d852b72f3712aacd6e573ab1` and `87fdd7ea1a902845695f8f685c1905f096b3d02d`). Preserve their license files when redistributing them; local changes are described in [vendor/README.md](vendor/README.md).
@@ -32,7 +36,7 @@ still.fail Helper (macOS) carries `agent-desktop` and `agent-desktop-macos-helpe
 
 ## Model and runtime marks
 
-The AI model and runtime logos (`web/public/models/`, `design/mobile/assets/`, the Android `maker_*` drawables, their copies in `libs/ui/src/controls/drawable_data.mbt` and the marks drawn in `web/src/ui.tsx`) are adapted from [Simple Icons](https://github.com/simple-icons/simple-icons) (CC0-1.0) and [LobeHub Icons](https://github.com/lobehub/lobe-icons) (MIT). The names and logos are trademarks of their respective owners; their use here identifies the services and does not imply endorsement.
+The AI model and runtime logos (`web/public/models/`, `design/mobile/assets/`, the Android `maker_*` drawables, their copies in `pion/ui/packages/sf` and the marks drawn in `web/src/ui.tsx`) are adapted from [Simple Icons](https://github.com/simple-icons/simple-icons) (CC0-1.0) and [LobeHub Icons](https://github.com/lobehub/lobe-icons) (MIT). The names and logos are trademarks of their respective owners; their use here identifies the services and does not imply endorsement.
 
 LobeHub Icons is distributed under this notice:
 
@@ -60,13 +64,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## The apps (`apps/mbui`)
+## The apps (`pion/app`)
 
-still.fail's apps (`apps/mbui`) are written in mbui (MIT, Copyright (c) 2026 still.fail contributors), which is in this repository at `libs/ui`; its notices are its `THIRD_PARTY_NOTICES.md`. Its ThumbHash decoder (`apps/mbui/src/gallery/thumbhash.mbt`) is ported from [ThumbHash](https://github.com/evanw/thumbhash)'s reference implementation (MIT, Copyright (c) 2023 Evan Wallace). Its Android build fetches Hermes, JSI and fbjni (MIT, Meta Platforms) and AndroidX Media3 (Apache-2.0) from Maven Central. The pictures its photos and books apps show are drawn by mbui's `scripts/test_images.swift` (CC0 1.0); its `goldens/` are its own output over made-up data, drawn with the system's fonts.
+still.fail's apps (`pion/app`, on the component library `pion/ui`) are written in Pion on [Invar](https://github.com/AFK-surf/invar) (MIT, Copyright (c) 2026 still.fail contributors). Its ThumbHash decoder (`pion/app/packages/gallery`) is ported from [ThumbHash](https://github.com/evanw/thumbhash)'s reference implementation (MIT, Copyright (c) 2023 Evan Wallace). Its Android build fetches Hermes, JSI and fbjni (MIT, Meta Platforms) and AndroidX Media3 (Apache-2.0) from Maven Central.
 
 ## Installed dependencies
 
-JavaScript, Rust and Android dependencies are recorded in their package manifests and lockfiles and retain their respective licenses. Inter is supplied by `@fontsource-variable/inter` under the SIL Open Font License. The apps carry JetBrains Mono (`apps/mbui/assets/fonts/jetbrains_mono.ttf`, Copyright 2020 The JetBrains Mono Project Authors) under the SIL Open Font License 1.1, whose text is below. Electron and application bundles include additional third-party components; preserve the notices distributed with them.
+JavaScript, Rust and Android dependencies are recorded in their package manifests and lockfiles and retain their respective licenses. Inter is supplied by `@fontsource-variable/inter` under the SIL Open Font License. The apps carry JetBrains Mono (`pion/app/assets/fonts/jetbrains_mono.ttf`, Copyright 2020 The JetBrains Mono Project Authors) under the SIL Open Font License 1.1, whose text is below. Electron and application bundles include additional third-party components; preserve the notices distributed with them.
 
 The core bundles [alien-signals](https://github.com/stackblitz/alien-signals) 3.2.1 under this license:
 

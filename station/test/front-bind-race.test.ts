@@ -4,7 +4,7 @@
 // the second taking the first's place without closing it. Hours later the relay held the one the front had in place
 // inactive (SameEndpointIdConnected): devices still came in on the one left over, but every dial of this station's
 // timed out, the other station's answers going to the endpoint that had not dialed. The front binds one ask at a time
-// (mesh.mbt `bind_lock`), so the second is given the first's endpoint.
+// (stillfail-pion `bind_lock`), so the second is given the first's endpoint.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -14,10 +14,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { withFront } from "../src/mesh/front.ts";
 import type { Mesh } from "../src/mesh/native.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the station's MoonBit program is not built here" : false;
+const binary = pionBinary();
+const skip = binary === null ? "the station's reader is not built here" : false;
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
@@ -134,7 +134,7 @@ test("a Node gone while its bind waits takes nothing from the one that stays", {
   await stays.close();
 });
 
-// The front ends once the endpoint bound gives no more connections (mesh.mbt `accepting`), for the launcher to start
+// The front ends once the endpoint bound gives no more connections (stillfail-pion `accepting`), for the launcher to start
 // another; the endpoint let go as one of the same key bound otherwise (here its DSCP) is bound in its place ends its
 // accepting too, and must not end the front: the new one is the endpoint bound before the old one is let go.
 test("an endpoint let go for one bound otherwise in its place leaves the front running, taking connections", { skip, timeout: 60_000 }, async () => {

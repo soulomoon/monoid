@@ -7,7 +7,7 @@ import * as brand from "../src/brand.ts";
 import type { Data } from "../src/data.ts";
 import * as prefs from "../src/prefs.ts";
 import type { Core } from "../src/core.ts";
-import { experimentalItemsOf, experimentalOf, featureEnabled, FEATURES, featuresOf, type FeatureSpec, stationFeatureIds } from "../src/features.ts";
+import { experimentalItemsOf, experimentalOf, featureEnabled, FEATURES, featuresOf, type FeatureSpec, stationFeatureIds, stationHasCapability } from "../src/features.ts";
 import type { FakeHost } from "../src/testing.ts";
 import { apply, call, subscribe, v } from "./helpers.ts";
 import { started } from "./station-fixture.ts";
@@ -70,8 +70,13 @@ test("the_graduated_chat_page_switch_is_no_feature", () => {
   // 试用新对话页 graduated: neither its older prefs field nor its switch turns anything on
   assert.deepEqual(experimentalOf({ chatPage: "nodes" }), {});
   assert.deepEqual(experimentalOf({ chatPage: "nodes", experimental: { chatPage: true, board: true } }), { board: true });
-  assert.deepEqual(Object.keys(FEATURES), ["board", "selectionIntent", "cmdQuote", "terminal", "projects"]);
-  assert.deepEqual(stationFeatureIds(), ["terminal", "projects"]);
+  assert.deepEqual(Object.keys(FEATURES), ["board", "selectionIntent", "cmdQuote"]);
+  assert.deepEqual(stationFeatureIds(), []);
+  assert.equal(stationHasCapability({ features: ["terminal", "projects", "stationMove"] }, "terminal"), true);
+  assert.equal(stationHasCapability({ features: ["terminal", "projects", "stationMove"] }, "projects"), true);
+  assert.equal(stationHasCapability({ features: ["stationMove"] }, "terminal"), false);
+  assert.equal(stationHasCapability({ features: ["stationMove"] }, "projects"), false);
+  assert.equal(stationHasCapability(null, "projects"), false);
 });
 
 test("the_switches_are_kept_on_the_device_and_shown_with_the_prefs", async () => {

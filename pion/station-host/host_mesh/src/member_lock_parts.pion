@@ -1,0 +1,564 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_rules_bridge"
+import "station_sys"
+import "station_vault"
+
+// Member lock routes beyond `/lock`, `/lock/person`, and `/lock/bodies` (station/src/mesh/serve.ts
+// `lockPartRoute`, `lockDeviceKeysDurable`, `seen-devices.ts`):
+// - `GET /lock/devices`
+// - `GET /lock/logs`
+// - `GET /lock/heads`
+// - `POST /lock/given`
+// - `GET` / `PUT` / `DELETE /lock/device-keys`
+
+let SEEN_DEVICES_TTL_SECS : Int64 = 31L * 86400L
+let SEEN_DEVICES_AGAIN_SECS : Int64 = 3600L
+let SEEN_DEVICES_MOST : Int = 4096
+
+struct SeenDevice {
+  workspace : String
+  sub : String
+  email : String
+  role : Option[String]
+  device : String
+  base : Option[String]
+  kind : Option[String]
+  label : Option[String]
+  first_seen : Int64
+  last_seen : Int64
+}
+
+fn seen_key(workspace : String, sub : String, device : String, base : Option[String]) -> String {
+  match base {
+    Some(b) if b != "" => workspace + "\u{0}" + sub + "\u{0}b:" + b
+    _ => workspace + "\u{0}" + sub + "\u{0}d:" + device
+  }
+}
+
+fn seen_together(a : SeenDevice, b : SeenDevice) -> SeenDevice {
+  let newer = if b.last_seen >= a.last_seen { b } else { a }
+  let older = if b.last_seen >= a.last_seen { a } else { b }
+  SeenDevice::{
+    workspace: newer.workspace,
+    sub: newer.sub,
+    email: newer.email,
+    role: match newer.role { Some(r) => Some(r); None => older.role },
+    device: newer.device,
+    base: match newer.base { Some(x) => Some(x); None => older.base },
+    kind: match newer.kind { Some(x) => Some(x); None => older.kind },
+    label: match newer.label { Some(x) => Some(x); None => older.label },
+    first_seen: if a.first_seen < b.first_seen { a.first_seen } else { b.first_seen },
+    last_seen: if a.last_seen > b.last_seen { a.last_seen } else { b.last_seen },
+  }
+}
+
+fn seen_to_form(r : SeenDevice) -> form::Json {
+  let fields : Array[(String, form::Json)] = [
+    ("workspace", form::Json::Str(r.workspace)),
+    ("sub", form::Json::Str(r.sub)),
+    ("email", form::Json::Str(r.email)),
+  ]
+  match r.role { Some(role) if role != "" => fields.push(("role", form::Json::Str(role))); _ => () }
+  fields.push(("device", form::Json::Str(r.device)))
+  fields.push(("base", match r.base { Some(b) => form::Json::Str(b); None => form::Json::Null }))
+  fields.push(("kind", match r.kind { Some(k) => form::Json::Str(k); None => form::Json::Null }))
+  fields.push(("label", match r.label { Some(l) => form::Json::Str(l); None => form::Json::Null }))
+  fields.push(("first_seen", form::Json::Num(r.first_seen.to_double())))
+  fields.push(("last_seen", form::Json::Num(r.last_seen.to_double())))
+  form::Json::Obj(fields)
+}
+
+fn seen_from_json(v : base_codec::Json) -> Option[SeenDevice] {
+  let workspace = match base_codec::json_get(v, "workspace") { Some(Str(s)) if s != "" => s; _ => return None }
+  let sub = match base_codec::json_get(v, "sub") { Some(Str(s)) if s != "" => s; _ => return None }
+  let device = match base_codec::json_get(v, "device") { Some(Str(s)) if s != "" => s; _ => return None }
+  let email = match base_codec::json_get(v, "email") { Some(Str(s)) => s; _ => "" }
+  let role = match base_codec::json_get(v, "role") { Some(Str(s)) if s != "" => Some(s); _ => None }
+  let base = match base_codec::json_get(v, "base") { Some(Str(s)) if s != "" => Some(s); _ => None }
+  let kind = match base_codec::json_get(v, "kind") { Some(Str(s)) if s == "app" || s == "web" => Some(s); _ => None }
+  let label = match base_codec::json_get(v, "label") { Some(Str(s)) => Some(s); _ => None }
+  let first_seen = match base_codec::json_get(v, "first_seen") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+  let last_seen = match base_codec::json_get(v, "last_seen") { Some(Num(n, _)) => n.to_int64(); _ => first_seen }
+  Some(SeenDevice::{ workspace, sub, email, role, device, base, kind, label, first_seen, last_seen })
+}
+
+struct SeenDevices {
+  mut loaded_data : Option[String]
+  rows : Map[String, SeenDevice]
+  order : Array[String]
+  mut dirty : Bool
+  mut last_flush_at : Int64
+}
+
+fn SeenDevices::new() -> SeenDevices {
+  SeenDevices::{ loaded_data: None, rows: Map::new(), order: [], dirty: false, last_flush_at: 0L }
+}
+
+fn SeenDevices::path_of(data : String) -> String {
+  if data == "" { "" } else { data + "/mesh/seen-devices.json" }
+}
+
+fn SeenDevices::set_row(self : SeenDevices, k : String, r : SeenDevice) -> Unit {
+  self.rows.set(k, r)
+  let next : Array[String] = []
+  for x in self.order { if x != k { next.push(x) } }
+  next.push(k)
+  self.order.clear()
+  for x in next { self.order.push(x) }
+}
+
+fn SeenDevices::remove_row(self : SeenDevices, k : String) -> Unit {
+  let _ = self.rows.remove(k)
+  let next : Array[String] = []
+  for x in self.order { if x != k { next.push(x) } }
+  self.order.clear()
+  for x in next { self.order.push(x) }
+}
+
+fn SeenDevices::persist(self : SeenDevices, data : String) -> Bool {
+  let path = SeenDevices::path_of(data)
+  if path == "" { return false }
+  let _ = station_sys::mkdir_mode(data + "/mesh", mode=448)
+  let items : Array[form::Json] = []
+  for k in self.order {
+    match self.rows.get(k) { Some(r) => items.push(seen_to_form(r)); None => () }
+  }
+  let text = base_codec::json_stringify(station_rules_bridge::form_to_base(form::Json::Arr(items)))
+  station_sys::write_file_atomic(path, text.to_bytes(), mode=384)
+}
+
+fn SeenDevices::ensure_loaded(self : SeenDevices, data : String) -> Unit {
+  if self.loaded_data == Some(data) { return }
+  self.loaded_data = Some(data)
+  let path = SeenDevices::path_of(data)
+  if path == "" { return }
+  let raw = match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => return }
+  let items = match base_codec::json_parse(raw) { Ok(Arr(a)) => a; _ => return }
+  let mut merged = false
+  for it in items {
+    match seen_from_json(it) {
+      Some(r) => {
+        let k = seen_key(r.workspace, r.sub, r.device, r.base)
+        match self.rows.get(k) {
+          Some(had) => { merged = true; self.set_row(k, seen_together(had, r)) }
+          None => self.set_row(k, r)
+        }
+      }
+      None => ()
+    }
+  }
+  if merged { let _ = self.persist(data) }
+}
+
+// P2-1: Only clear `dirty` after atomic write succeeds so a transient write failure is retried.
+fn SeenDevices::flush(self : SeenDevices, data : String, at : Int64 = 0L) -> Bool {
+  if !self.dirty { return true }
+  if self.persist(data) {
+    self.dirty = false
+    if at > 0L { self.last_flush_at = at }
+    true
+  } else {
+    false
+  }
+}
+
+fn SeenDevices::saw(
+  self : SeenDevices,
+  data : String,
+  at : Int64,
+  viewer : Viewer,
+  said : Option[base_codec::Json],
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+  sync_persist : Bool = true,
+) -> Unit {
+  self.ensure_loaded(data)
+  let kind_opt = match said {
+    Some(s) => match base_codec::json_get(s, "kind") { Some(Str(k)) if k == "app" || k == "web" => Some(k); _ => None }
+    None => None
+  }
+  let label_opt = match said {
+    Some(s) => match base_codec::json_get(s, "label") {
+      Some(Str(l)) => Some(if l.length() > 120 { l.slice(0, 120) } else { l })
+      _ => None
+    }
+    None => None
+  }
+  // P1-2: Only record `base` when cryptographically verified by `endpointProof` (serve.ts:906).
+  let base_opt = match (viewer.lock_base, viewer.lock_proof) {
+    (Some(b), Some(p)) if b != "" && p != "" && viewer.device != "" =>
+    if station_rules_bridge::endpoint_proof_with(viewer.workspace, b, viewer.device, p, verify_fn) {
+      Some(b)
+    } else {
+      None
+    }
+    _ => None
+  }
+  let by_base = match base_opt { Some(b) => Some(seen_key(viewer.workspace, viewer.sub, viewer.device, Some(b))); None => None }
+  let by_endpoint = seen_key(viewer.workspace, viewer.sub, viewer.device, None)
+  let mut was_key = match by_base { Some(k) => k; None => by_endpoint }
+  let mut was = self.rows.get(was_key)
+  let mut absorbed = false
+  match by_base {
+    Some(_) => match self.rows.get(by_endpoint) {
+      Some(before) => {
+        self.remove_row(by_endpoint)
+        absorbed = true
+        was = Some(match was { Some(w) => seen_together(before, w); None => before })
+      }
+      None => ()
+    }
+    None => if was.is_none() {
+      for k in self.order {
+        match self.rows.get(k) {
+          Some(r) if r.workspace == viewer.workspace && r.sub == viewer.sub && r.device == viewer.device && r.base.is_some() => {
+            was_key = k
+            was = Some(r)
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  let next = SeenDevice::{
+    workspace: viewer.workspace,
+    sub: viewer.sub,
+    email: viewer.email,
+    role: if viewer.role != "" { Some(viewer.role) } else { match was { Some(w) => w.role; None => None } },
+    device: viewer.device,
+    base: match base_opt { Some(b) => Some(b); None => match was { Some(w) => w.base; None => None } },
+    kind: match kind_opt { Some(k) => Some(k); None => match was { Some(w) => w.kind; None => None } },
+    label: match label_opt { Some(l) => Some(l); None => match was { Some(w) => w.label; None => None } },
+    first_seen: match was { Some(w) => w.first_seen; None => at },
+    last_seen: at,
+  }
+  match was {
+    Some(w) if !absorbed && at - w.last_seen < SEEN_DEVICES_AGAIN_SECS && w.device == next.device && w.base == next.base && w.kind == next.kind && w.label == next.label && w.email == next.email && w.role == next.role => return
+    _ => ()
+  }
+  let nk = seen_key(next.workspace, next.sub, next.device, next.base)
+  if was_key != nk { self.remove_row(was_key) }
+  self.set_row(nk, next)
+  let cutoff = at - SEEN_DEVICES_TTL_SECS
+  let drop_keys : Array[String] = []
+  for k in self.order {
+    match self.rows.get(k) { Some(r) if r.last_seen < cutoff => drop_keys.push(k); _ => () }
+  }
+  for k in drop_keys { self.remove_row(k) }
+  while self.order.length() > SEEN_DEVICES_MOST {
+    let oldest = self.order[0]
+    self.remove_row(oldest)
+  }
+  self.dirty = true
+  // P2-2: Bounded persistence — sync_persist flushes immediately; handshake path flushes on first seen and at most once per 60s thereafter.
+  if sync_persist || self.last_flush_at == 0L || at - self.last_flush_at >= 60L {
+    let _ = self.flush(data, at=at)
+  }
+}
+
+fn SeenDevices::of_json(self : SeenDevices, data : String, ws : String, at : Int64, sub : String, manages : Bool) -> form::Json {
+  self.ensure_loaded(data)
+  let _ = self.flush(data, at=at)
+  let cutoff = at - SEEN_DEVICES_TTL_SECS
+  let matched : Array[SeenDevice] = []
+  for k in self.order {
+    match self.rows.get(k) {
+      Some(r) if r.workspace == ws && r.last_seen >= cutoff && (manages || r.sub == sub) => matched.push(r)
+      _ => ()
+    }
+  }
+  // Sort by sub asc, last_seen desc (1:1 with seen-devices.ts `of`).
+  for i in 1..<matched.length() {
+    let cur = matched[i]
+    let mut j = i
+    while j > 0 {
+      let prev = matched[j - 1]
+      let before = cur.sub < prev.sub || (cur.sub == prev.sub && cur.last_seen > prev.last_seen)
+      if !before { break }
+      matched[j] = prev
+      j = j - 1
+    }
+    matched[j] = cur
+  }
+  let out : Array[form::Json] = []
+  for r in matched { out.push(seen_to_form(r)) }
+  form::Json::Arr(out)
+}
+
+// ── Pre-registered device keys (PUT/GET/DELETE /lock/device-keys) ──
+
+struct DeviceKeysHolder {
+  mut loaded_data : Option[String]
+  store : station_vault::PreRegDeviceKeys
+}
+
+fn DeviceKeysHolder::new() -> DeviceKeysHolder {
+  DeviceKeysHolder::{ loaded_data: None, store: station_vault::PreRegDeviceKeys::new() }
+}
+
+fn DeviceKeysHolder::path_of(data : String) -> String {
+  if data == "" { "" } else { data + "/mesh/device-keys.json" }
+}
+
+// P1 R5: Distinguish ENOENT (empty store valid) from read/parse error (never cache empty state or overwrite file).
+fn DeviceKeysHolder::ensure_loaded(self : DeviceKeysHolder, data : String) -> Result[Unit, String] {
+  if self.loaded_data == Some(data) { return Ok(()) }
+  let path = DeviceKeysHolder::path_of(data)
+  if path == "" {
+    self.loaded_data = Some(data)
+    return Ok(())
+  }
+  match station_sys::read_file_strict(path) {
+    Ok(raw) => {
+      match self.store.load_json_text_strict(raw.to_string()) {
+        Ok(_) => {
+          self.loaded_data = Some(data)
+          Ok(())
+        }
+        Err(e) => Err(e + "; refusing to overwrite")
+      }
+    }
+    Err(station_sys::StrictReadErr::NotFound) => {
+      self.loaded_data = Some(data)
+      Ok(())
+    }
+    Err(_) => Err("cannot read device keys store; refusing to overwrite")
+  }
+}
+
+fn DeviceKeysHolder::write_snapshot(data : String, snap : station_vault::PreRegDeviceKeys) -> Result[Unit, String] {
+  let path = DeviceKeysHolder::path_of(data)
+  if path == "" { return Ok(()) }
+  let _ = station_sys::mkdir_mode(data + "/mesh", mode=448)
+  if station_sys::write_file_atomic(path, snap.to_json_text().to_bytes(), mode=384) { Ok(()) } else { Err("write failed") }
+}
+
+fn DeviceKeysHolder::clear_sub(self : DeviceKeysHolder, data : String, sub : String) -> Unit {
+  if self.ensure_loaded(data).is_err() { return }
+  let cand = self.store.clone()
+  if cand.clear_sub(sub) == 0 { return }
+  match DeviceKeysHolder::write_snapshot(data, cand) {
+    Ok(_) => self.store.replace_from(cand)
+    Err(_) => ()
+  }
+}
+
+fn has_personal_chain_for(store : station_cloud::CloudStore, sub : String) -> Bool {
+  for kv in store.person_chains {
+    if kv.1.length() > 0 && person_sub_of(kv.1) == Some(sub) { return true }
+  }
+  false
+}
+
+// ── Lock logs, heads, and given (serve.ts `lockPartRoute`, state.ts `logsOf` / `lacking`) ──
+
+fn logs_of_ws(store : station_cloud::CloudStore, ws_opt : Option[String], ws_id : String, now_d : Double) -> Array[String] {
+  let l = match store.lock_of(ws_opt) { Some(kl) => kl; None => return [] }
+  let st = match l.state { Some(s) => s; None => return [] }
+  let needed = store.needs(now_d, ws=ws_opt)
+  if needed.length() > 0 {
+    let out : Array[String] = []
+    for k in needed.keys() { out.push(k) }
+    return out
+  }
+  let bound : Array[String] = []
+  for k in st.persons.keys() {
+    match st.persons.get(k) { Some(g) if g != "" && !bound.contains(g) => bound.push(g); _ => () }
+  }
+  let out : Array[String] = []
+  for kv in store.person_chains {
+    let (g, es) = kv
+    if bound.contains(g) {
+      out.push(g)
+      continue
+    }
+    let tag = station_rules_bridge::ws_tag(ws_id, g)
+    let mut matched = false
+    for e in es {
+      if station_cloud::entry_kind(e) == "ws" {
+        match form::json_field(form::json_field(Some(e), "body"), "t") {
+          Some(form::Json::Str(t)) if t == tag => { matched = true; break }
+          _ => ()
+        }
+      }
+    }
+    if matched { out.push(g) }
+  }
+  out
+}
+
+fn lacking_bodies(store : station_cloud::CloudStore, ws_opt : Option[String], ws_id : String) -> Array[String] {
+  if store.lock_of(ws_opt).is_none() { return [] }
+  let bodies = store.bodies(ws=ws_opt)
+  let out : Array[String] = []
+  for kv in store.person_chains {
+    let (g, es) = kv
+    let tag = station_rules_bridge::ws_tag(ws_id, g)
+    for e in es {
+      if station_cloud::entry_kind(e) != "ws" { continue }
+      let b = form::json_field(Some(e), "body")
+      let t_ok = match form::json_field(b, "t") { Some(form::Json::Str(t)) if t == tag => true; _ => false }
+      if !t_ok { continue }
+      match form::json_field(b, "h") {
+        Some(form::Json::Str(h)) if h != "" && !bodies.has(h) && !out.contains(h) => out.push(h)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+fn logs_given(store : station_cloud::CloudStore, ws_opt : Option[String], ws_id : String, now_d : Double, only : Option[Array[String]]) -> Array[form::Json] {
+  let out : Array[form::Json] = []
+  for g in logs_of_ws(store, ws_opt, ws_id, now_d) {
+    match only { Some(allow) if !allow.contains(g) => continue; _ => () }
+    match find_person_chain(store, g) {
+      Some(entries) => out.push(form::Json::Obj([("genesis", form::Json::Str(g)), ("entries", form::Json::Arr(entries))]))
+      None => ()
+    }
+  }
+  out
+}
+
+fn Plane::lock_devices_route(self : Plane, viewer : Viewer, method : String, secs : Int64) -> (Int, String) {
+  if method != "GET" { return lock_said(405, [("error", form::Json::Str("GET"))]) }
+  let manages = viewer.manages()
+  let devices = self.members.seen.of_json(self.client.store.data, viewer.workspace, secs, viewer.sub, manages)
+  lock_said(200, [("devices", devices)])
+}
+
+fn Plane::lock_logs_route(self : Plane, viewer : Viewer, method : String, secs : Int64) -> (Int, String) {
+  if method != "GET" { return lock_said(405, [("error", form::Json::Str("GET"))]) }
+  let store = self.client.store
+  let ws_opt = if viewer.home { None } else { Some(viewer.workspace) }
+  let now_d = secs.to_double()
+  let _ = store.reload_lock_if_changed(now_d)
+  if !gives_device(store, ws_opt, now_d) { return lock_said(200, [("chains", form::Json::Arr([]))]) }
+  lock_said(200, [("chains", form::Json::Arr(logs_given(store, ws_opt, viewer.workspace, now_d, None)))])
+}
+
+fn Plane::lock_heads_route(self : Plane, viewer : Viewer, method : String, secs : Int64) -> (Int, String) {
+  if method != "GET" { return lock_said(405, [("error", form::Json::Str("GET"))]) }
+  let store = self.client.store
+  let ws_opt = if viewer.home { None } else { Some(viewer.workspace) }
+  let now_d = secs.to_double()
+  let _ = store.reload_lock_if_changed(now_d)
+  if !gives_device(store, ws_opt, now_d) {
+    return lock_said(200, [("logs", form::Json::Arr([])), ("bodies", form::Json::Arr([])), ("lacking", form::Json::Arr([]))])
+  }
+  let logs : Array[form::Json] = []
+  for g in logs_of_ws(store, ws_opt, viewer.workspace, now_d) {
+    match find_person_chain(store, g) {
+      Some(es) if es.length() > 0 => logs.push(form::Json::Arr([form::Json::Str(g), form::Json::Str(station_cloud::hash_of_entry(es[es.length() - 1]))]))
+      _ => ()
+    }
+  }
+  let bodies : Array[form::Json] = []
+  for kv in store.bodies(ws=ws_opt).all_entries() { bodies.push(form::Json::Str(kv.0)) }
+  let lacking : Array[form::Json] = []
+  for h in lacking_bodies(store, ws_opt, viewer.workspace) { lacking.push(form::Json::Str(h)) }
+  lock_said(200, [("logs", form::Json::Arr(logs)), ("bodies", form::Json::Arr(bodies)), ("lacking", form::Json::Arr(lacking))])
+}
+
+fn Plane::lock_given_route(self : Plane, viewer : Viewer, method : String, body : String, secs : Int64) -> (Int, String) {
+  if method != "POST" { return lock_said(405, [("error", form::Json::Str("POST"))]) }
+  let parsed = match base_codec::json_parse(if body == "" { "{}" } else { body }) {
+    Ok(j) => station_rules_bridge::base_to_form(j)
+    Err(_) => return lock_said(400, [("error", form::Json::Str("invalid JSON"))])
+  }
+  let want_logs : Array[String] = []
+  match form::json_field(Some(parsed), "logs") {
+    Some(form::Json::Arr(items)) => { for it in items { match it { form::Json::Str(s) if !want_logs.contains(s) => want_logs.push(s); _ => () } } }
+    _ => ()
+  }
+  let want_bodies : Array[String] = []
+  match form::json_field(Some(parsed), "bodies") {
+    Some(form::Json::Arr(items)) => { for it in items { match it { form::Json::Str(s) if !want_bodies.contains(s) => want_bodies.push(s); _ => () } } }
+    _ => ()
+  }
+  let store = self.client.store
+  let ws_opt = if viewer.home { None } else { Some(viewer.workspace) }
+  let now_d = secs.to_double()
+  let _ = store.reload_lock_if_changed(now_d)
+  if !gives_device(store, ws_opt, now_d) {
+    return lock_said(200, [("chains", form::Json::Arr([])), ("bodies", form::Json::Arr([]))])
+  }
+  let chains = if want_logs.length() == 0 { [] } else { logs_given(store, ws_opt, viewer.workspace, now_d, Some(want_logs)) }
+  let all = store.bodies(ws=ws_opt)
+  let bodies : Array[form::Json] = []
+  for h in want_bodies {
+    match all.get(h) { Some(v) => bodies.push(v); None => () }
+  }
+  lock_said(200, [("chains", form::Json::Arr(chains)), ("bodies", form::Json::Arr(bodies))])
+}
+
+fn Plane::lock_device_keys_route(self : Plane, viewer : Viewer, method : String, body : String, secs : Int64) -> (Int, String) {
+  let store = self.client.store
+  let ws_opt = if viewer.home { None } else { Some(viewer.workspace) }
+  let now_d = secs.to_double()
+  let _ = store.reload_lock_if_changed(now_d)
+  let lk_active = match store.locked(now_d, ws=ws_opt) {
+    Some(eff) => match eff.state { Some(s) => !s.disabled; None => true }
+    None => false
+  }
+  let mem_locked = match store.membership(viewer.workspace, now_d) { Some(m) => m.locked; None => false }
+  let in_safe_mode = lk_active || mem_locked
+  let has_personal = has_personal_chain_for(store, viewer.sub)
+  let holder = self.members.device_keys
+  match holder.ensure_loaded(store.data) {
+    Ok(_) => ()
+    Err(e) => return lock_said(500, [("error", form::Json::Str(e))])
+  }
+  if method == "GET" {
+    if !in_safe_mode && has_personal {
+      holder.clear_sub(store.data, viewer.sub)
+      return (200, "{\"devices\":[],\"revoked\":[]}")
+    }
+    let (st, resp, _) = station_vault::handle_lock_device_keys_request(
+      holder.store,
+      "GET",
+      Bytes::new(0),
+      viewer.workspace,
+      viewer.sub,
+      Some(viewer.device),
+      viewer.lock_base,
+      viewer.lock_proof,
+      in_safe_mode,
+      has_personal,
+      secs,
+      verify_fn=store.verify_fn,
+    )
+    return (st, resp)
+  }
+  if method != "PUT" && method != "DELETE" {
+    return lock_said(405, [("error", form::Json::Str("GET, PUT or DELETE"))])
+  }
+  // P1-9: Read-only viewers cannot mutate `/lock/device-keys`, even with a valid self endpointProof.
+  if viewer.read_only() {
+    return lock_said(403, [("error", form::Json::Str("a viewer reads, and changes nothing here"))])
+  }
+  // Copy-on-write transactional commit: mutate candidate and write disk BEFORE swapping committed state.
+  let cand = holder.store.clone()
+  let (st, resp, mutated) = station_vault::handle_lock_device_keys_request(
+    cand,
+    method,
+    body.to_bytes(),
+    viewer.workspace,
+    viewer.sub,
+    Some(viewer.device),
+    viewer.lock_base,
+    viewer.lock_proof,
+    in_safe_mode,
+    has_personal,
+    secs,
+    verify_fn=store.verify_fn,
+  )
+  if mutated {
+    match DeviceKeysHolder::write_snapshot(store.data, cand) {
+      Ok(_) => holder.store.replace_from(cand)
+      Err(e) => return lock_said(500, [("error", form::Json::Str("not kept on this station, try again: " + e))])
+    }
+  }
+  (st, resp)
+}

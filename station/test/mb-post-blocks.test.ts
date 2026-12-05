@@ -1,15 +1,15 @@
-// The MoonBit builder of the agents' post markers (station/mb, src/posts) marks an older store's requested chat suffix
+// The reader's builder of the agents' post markers (stillfail-pion) marks an older store's requested chat suffix
 // as `postBlocksStep` does: the same answers, markers and coverage, step by step, with messages written meanwhile.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { postBlocksStep } from "./reference/backfill/post-blocks.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A store from before the markers' backfill (not fresh): two chats of 400 messages by people and three agents.
 function old() {
@@ -39,8 +39,8 @@ function tables(store: Store): string {
     store.db.prepare("SELECT * FROM post_blocks_coverage ORDER BY thread").all()]);
 }
 
-test("the MoonBit builder marks requested chat suffixes as postBlocksStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder marks requested chat suffixes as postBlocksStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "post-blocks", "--db", mb.path]);
   try {

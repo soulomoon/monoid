@@ -1,5 +1,5 @@
 // What the agents spent, added up by quarter hour: the one statistic of the `usage` table the usage page and a Comma
-// connect read (mb/src/readops/usagegroups.mbt, usagepage.mbt; test/reference/usage.ts the TypeScript they are held to).
+// connect read (stillfail-pion; test/reference/usage.ts the TypeScript they are held to).
 // Kept by the database itself, in the same write as each call recorded, grown, moved or removed, whichever process
 // writes it (the triggers below), so a read never waits for a statistic to be prepared:
 // - usage_15m: each quarter's calls by workspace (`scope`: its session's `ws`, '' the home one's), session, chat,
@@ -11,7 +11,7 @@
 //
 // Installed as the store opens, without reading old calls (`installUsage15m`): a database with calls from before keeps
 // them out (usage.rollup_counted = 0) and says from when every call is counted (usage_15m_meta.since); the station takes
-// them in afterwards, newest first, a few quarters at a time, off the main thread (the MoonBit builder's: station/mb
+// them in afterwards, newest first, a few quarters at a time, off the main thread (the reader's builder's: stillfail-pion
 // src/usagefill `fill_step`; the TypeScript it is held to, test/reference/backfill/usage-retire.ts).
 //
 // What the 37 tables before it kept (usage_detail*, usage_minute*, usage_day_quarters, usage_quarters, usage_compact*,
@@ -159,7 +159,7 @@ export const hasUsage15m = (db: DatabaseSync): boolean => has(db, "usage_15m_met
 
 /// Installs the quarters in one short write as the store opens, reading no call: a new database counts from its first
 /// (since NULL); one with calls already counts from now (`now`, ms, or past its latest call, by the index on their
-/// time), the calls before taken in later (station/mb src/usagefill `fill_step`).
+/// time), the calls before taken in later (stillfail-pion `fill_step`).
 export function installUsage15m(db: DatabaseSync, now: number): void {
   if (hasUsage15m(db)) return;
   db.exec("BEGIN IMMEDIATE");
@@ -228,7 +228,7 @@ export type UsageViewer = { workspace: string; home?: boolean } | null;
 
 /// The calls from `from` until `to` (ms; `to` I64_MAX: on, with no end), added up by day `offset` minutes east of UTC
 /// and by session, chat, person, account, runtime and model, as the usage page and a Comma connect read them
-/// (mb/src/readops/usagegroups.mbt `usage_groups`, the same statement): the whole quarters from usage_15m by its
+/// (stillfail-pion `usage_groups`, the same statement): the whole quarters from usage_15m by its
 /// primary key (a viewer's) or its time index (all), and the calls themselves only where a quarter is not wholly in the
 /// span or in one local day: the span's two partial edges, and, where the offset is not of whole quarters, the quarter
 /// each local midnight falls in. Those are found by the quarters (which sessions have calls there), then read by the

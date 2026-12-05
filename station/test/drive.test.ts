@@ -308,6 +308,19 @@ test("stage: a file copied among the uploads for a message to send; not a folder
   assert.equal((await ask(table, request("POST", "/drive/stage", {}, { root, path: ".stillfail/key" }))).json.code, "protected");
   assert.equal((await ask(table, request("POST", "/drive/stage", {}, { root, path: "notes.md" }, "viewer"))).status, 403);
   assert.equal((await ask(table, request("POST", "/drive/stage", {}, { root: base, path: "outside.txt" }))).json.name, "outside.txt");
+  // Staged media files carry dimensions (and video duration/frames) so messages never jump from 240x160 on send.
+  const { film, jpeg } = await import("../../client/core-ts/test/media-bytes.ts");
+  const mp4 = film(720, 1652, { at: "end", ms: 11_500, frames: 345 });
+  const jpg = jpeg(1140, 2616);
+  writeFileSync(join(root, "clip.mp4"), mp4);
+  writeFileSync(join(root, "shot.jpg"), jpg);
+  const stagedVid = await ask(table, request("POST", "/drive/stage", {}, { root, path: "clip.mp4" }));
+  assert.deepEqual(
+    [stagedVid.json.width, stagedVid.json.height, stagedVid.json.duration, stagedVid.json.frames],
+    [720, 1652, 11_500, 345],
+  );
+  const stagedImg = await ask(table, request("POST", "/drive/stage", {}, { root, path: "shot.jpg" }));
+  assert.deepEqual([stagedImg.json.width, stagedImg.json.height], [1140, 2616]);
 });
 
 test("stage a folder as a zip: every file under it, links not followed, the station's own data left out", async () => {

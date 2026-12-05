@@ -1,10 +1,14 @@
 // 1:1 port of `station/src/ops/health.ts`:
 // `<data>/run/health.json` serialization, parsing, atomic write, and `working_of` status derivation.
 
+import "station_common"
 import "base_codec"
 import "nodepath"
 
 pub let HEALTH_FRESH_MS : Int64 = 60000.to_int64()
+pub let PEER_PROBE_HEARTBEAT_MS : Int64 = 300000L
+pub let PEER_PROBE_MIN_INTERVAL_MS : Int64 = 15000L
+pub let PEER_PROBE_TIMEOUT_MS : Int64 = 10000L
 
 pub enum FrontLink {
   Ok
@@ -32,12 +36,245 @@ pub fn front_link_from_str(s : String) -> Option[FrontLink] {
   }
 }
 
+/// Event-loop lag histogram summary over the last sampling window (milliseconds, monotonic clock).
+/// `samples` semantics differ by engine: Node counts `monitorEventLoopDelay` resolution timer ticks in the window,
+/// while Pion counts `run_daemon` main event-loop iterations in the window; `p50_ms`/`p99_ms`/`max_ms` are excess lag
+/// above the idle baseline (0 ms when idle on both engines).
+pub struct LoopLag {
+  pub p50_ms : Int64
+  pub p99_ms : Int64
+  pub max_ms : Int64
+  pub samples : Int
+  pub window_ms : Int64
+}
+
+/// Result of the latest authenticated outbound peer `describe` probe over the mesh.
+/// Scope: directly detects local `front` detachment (such as `part(client_id)` leaving `client.gone=true, bound=0`,
+/// where subsequent `front` `connect`/`describe` immediately fails locally). Pure inbound-only routing failures where
+/// outbound dials still succeed are outside this probe's scope and require reverse probing from a remote peer.
+pub struct PeerProbe {
+  pub ok : Bool
+  pub checked_at : Int64
+  pub peer : Option[String]
+  pub rtt_ms : Option[Int64]
+  pub error : Option[String]
+}
+
+pub struct ProbeTarget {
+  pub id : String
+  pub workspace : String
+  pub home : Bool
+  /// Cloud membership peers (`{ id, name, version }`) omit `online`; only explicit `Some(false)` excludes a peer.
+  pub online : Option[Bool]
+  /// Whether this station already has a live mesh connection to the peer (prioritized before cold peers).
+  pub live : Bool
+}
+
+/// Fixed 256-bucket piecewise linear/log histogram for monotonic event-loop lag (ms).
+/// Buckets 0..99: 1 ms resolution; 100..189: 10 ms (100..999 ms);
+/// 190..249: 100 ms (1000..6999 ms); 250..255: overflow (7s, 10s, 15s, 30s, 60s, >60s).
+pub struct LoopLagHistogram {
+  buckets : Array[Int]
+  mut samples : Int
+  mut max_ms : Int64
+}
+
+let LOOP_LAG_BUCKETS : Int = 256
+
+fn loop_lag_bucket_of(ms : Int64) -> Int {
+  if ms <= 0L {
+    return 0
+  }
+  if ms < 100L {
+    return ms.to_int()
+  }
+  if ms < 1000L {
+    return 100 + ((ms - 100L) / 10L).to_int()
+  }
+  if ms < 7000L {
+    return 190 + ((ms - 1000L) / 100L).to_int()
+  }
+  if ms < 10000L {
+    return 250
+  }
+  if ms < 15000L {
+    return 251
+  }
+  if ms < 30000L {
+    return 252
+  }
+  if ms < 60000L {
+    return 253
+  }
+  if ms < 120000L {
+    return 254
+  }
+  255
+}
+
+fn loop_lag_bucket_value(idx : Int) -> Int64 {
+  if idx < 100 {
+    return idx.to_int64()
+  }
+  if idx < 190 {
+    return 100L + (idx - 100).to_int64() * 10L + 9L
+  }
+  if idx < 250 {
+    return 1000L + (idx - 190).to_int64() * 100L + 99L
+  }
+  if idx == 250 {
+    return 9999L
+  }
+  if idx == 251 {
+    return 14999L
+  }
+  if idx == 252 {
+    return 29999L
+  }
+  if idx == 253 {
+    return 59999L
+  }
+  if idx == 254 {
+    return 119999L
+  }
+  120000L
+}
+
+pub fn LoopLagHistogram::new() -> LoopLagHistogram {
+  let b : Array[Int] = []
+  for _ in 0..<LOOP_LAG_BUCKETS {
+    b.push(0)
+  }
+  LoopLagHistogram::{ buckets: b, samples: 0, max_ms: 0L }
+}
+
+pub fn LoopLagHistogram::record(self : LoopLagHistogram, lag_ms : Int64) -> Unit {
+  let clamped = if lag_ms > 0L { lag_ms } else { 0L }
+  let idx = loop_lag_bucket_of(clamped)
+  self.buckets[idx] = self.buckets[idx] + 1
+  self.samples = self.samples + 1
+  if clamped > self.max_ms {
+    self.max_ms = clamped
+  }
+}
+
+pub fn LoopLagHistogram::percentile(self : LoopLagHistogram, pct : Int) -> Int64 {
+  if self.samples <= 0 {
+    return 0L
+  }
+  let p = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+  let target = (self.samples.to_int64() * p.to_int64() + 99L) / 100L
+  let need = if target <= 0L { 1L } else { target }
+  let mut acc : Int64 = 0L
+  for i in 0..<LOOP_LAG_BUCKETS {
+    acc = acc + self.buckets[i].to_int64()
+    if acc >= need {
+      let v = loop_lag_bucket_value(i)
+      return if v > self.max_ms { self.max_ms } else { v }
+    }
+  }
+  self.max_ms
+}
+
+pub fn LoopLagHistogram::snapshot(self : LoopLagHistogram, window_ms : Int64) -> LoopLag {
+  let win = if window_ms > 0L { window_ms } else { 0L }
+  if self.samples <= 0 {
+    return LoopLag::{ p50_ms: 0L, p99_ms: 0L, max_ms: 0L, samples: 0, window_ms: win }
+  }
+  let p50 = self.percentile(50)
+  let raw_p99 = self.percentile(99)
+  let p99 = if raw_p99 < p50 { p50 } else { raw_p99 }
+  let max_v = if self.max_ms < p99 { p99 } else { self.max_ms }
+  LoopLag::{ p50_ms: p50, p99_ms: p99, max_ms: max_v, samples: self.samples, window_ms: win }
+}
+
+pub fn LoopLagHistogram::reset(self : LoopLagHistogram) -> Unit {
+  for i in 0..<LOOP_LAG_BUCKETS {
+    self.buckets[i] = 0
+  }
+  self.samples = 0
+  self.max_ms = 0L
+}
+
+pub fn compute_mesh_reachable(
+  front : FrontLink,
+  front_attached : Bool,
+  relay_conflict : Bool,
+  peer_probe : Option[PeerProbe],
+) -> Bool {
+  if !front_attached {
+    return false
+  }
+  match front {
+    FrontLink::Reconnecting => return false
+    _ => ()
+  }
+  if relay_conflict {
+    return false
+  }
+  match peer_probe {
+    Some(p) => if !p.ok { return false }
+    None => ()
+  }
+  true
+}
+
+/// Pick up to `limit` unique remote peers strictly from the station's home workspace, rotated from `start_index`.
+/// Excludes guest/joined workspaces (`!c.home`), explicitly offline peers (`c.online is Some(false)`; missing `online`
+/// is eligible since cloud peer listings send `{ id, name, version }`), and `self_id`. Live-connected peers (`c.live`)
+/// are ordered ahead of cold peers. Returns `(targets, total_unique)` for cursor modulo rotation.
+pub fn pick_probe_targets(
+  candidates : Array[ProbeTarget],
+  self_id : String,
+  start_index : Int,
+  limit : Int = 2,
+) -> (Array[ProbeTarget], Int) {
+  let live_list : Array[ProbeTarget] = []
+  let rest_list : Array[ProbeTarget] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<candidates.length() {
+    let c = candidates[i]
+    if !c.home || c.online is Some(false) || c.id.length() == 0 || c.id == self_id || seen.get(c.id) is Some(_) {
+      continue
+    }
+    seen.set(c.id, true)
+    if c.live {
+      live_list.push(c)
+    } else {
+      rest_list.push(c)
+    }
+  }
+  let unique : Array[ProbeTarget] = []
+  for i in 0..<live_list.length() {
+    unique.push(live_list[i])
+  }
+  for i in 0..<rest_list.length() {
+    unique.push(rest_list[i])
+  }
+  let n = unique.length()
+  if n == 0 || limit <= 0 {
+    return ([], 0)
+  }
+  let rem = start_index % n
+  let start = if rem < 0 { rem + n } else { rem }
+  let count = if limit < n { limit } else { n }
+  let out : Array[ProbeTarget] = []
+  for i in 0..<count {
+    out.push(unique[(start + i) % n])
+  }
+  (out, n)
+}
+
 pub struct Health {
   pub pid : Int
   pub updated_at : Int64
   pub held_max_ms : Int64
   pub front : FrontLink
   pub presence_online : Bool
+  pub front_attached : Option[Bool]
+  pub mesh_reachable : Option[Bool]
+  pub loop_lag : Option[LoopLag]
+  pub peer_probe : Option[PeerProbe]
   pub relay_conflict : Bool
   pub open_fds : Option[Int]
   pub rss_bytes : Option[Int64]
@@ -55,6 +292,49 @@ pub fn health_to_json(h : Health) -> base_codec::Json {
     ("front", base_codec::json_str(front_link_str(h.front))),
     ("presenceOnline", base_codec::json_bool(h.presence_online)),
   ]
+  match h.front_attached {
+    Some(v) => fields.push(("frontAttached", base_codec::json_bool(v)))
+    None => ()
+  }
+  match h.mesh_reachable {
+    Some(v) => fields.push(("meshReachable", base_codec::json_bool(v)))
+    None => ()
+  }
+  match h.loop_lag {
+    Some(l) => fields.push((
+      "loopLag",
+      base_codec::json_obj([
+        ("p50Ms", base_codec::json_int64(l.p50_ms)),
+        ("p99Ms", base_codec::json_int64(l.p99_ms)),
+        ("maxMs", base_codec::json_int64(l.max_ms)),
+        ("samples", base_codec::json_int(l.samples)),
+        ("windowMs", base_codec::json_int64(l.window_ms)),
+      ]),
+    ))
+    None => ()
+  }
+  match h.peer_probe {
+    Some(p) => {
+      let pf : Array[(String, base_codec::Json)] = [
+        ("ok", base_codec::json_bool(p.ok)),
+        ("checkedAt", base_codec::json_int64(p.checked_at)),
+      ]
+      match p.peer {
+        Some(s) => if s.length() > 0 { pf.push(("peer", base_codec::json_str(s))) }
+        None => ()
+      }
+      match p.rtt_ms {
+        Some(ms) => if ms >= 0L { pf.push(("rttMs", base_codec::json_int64(ms))) }
+        None => ()
+      }
+      match p.error {
+        Some(err) => if err.length() > 0 { pf.push(("error", base_codec::json_str(err))) }
+        None => ()
+      }
+      fields.push(("peerProbe", base_codec::json_obj(pf)))
+    }
+    None => ()
+  }
   if h.relay_conflict {
     fields.push(("relayConflict", base_codec::json_bool(true)))
   }
@@ -67,6 +347,54 @@ pub fn health_to_json(h : Health) -> base_codec::Json {
     None => ()
   }
   base_codec::json_obj(fields)
+}
+
+fn loop_lag_of(v : base_codec::Json) -> Option[LoopLag] {
+  let p50_ms = match base_codec::json_get(v, "p50Ms") {
+    Some(base_codec::Json::Num(d, _)) => if d >= 0.0 && d == d { d.to_int64() } else { return None }
+    _ => return None
+  }
+  let p99_ms = match base_codec::json_get(v, "p99Ms") {
+    Some(base_codec::Json::Num(d, _)) => if d >= 0.0 && d == d { d.to_int64() } else { return None }
+    _ => return None
+  }
+  let max_ms = match base_codec::json_get(v, "maxMs") {
+    Some(base_codec::Json::Num(d, _)) => if d >= 0.0 && d == d { d.to_int64() } else { return None }
+    _ => return None
+  }
+  let samples = match base_codec::json_get(v, "samples") {
+    Some(base_codec::Json::Num(d, _)) => {
+      let n = d.to_int()
+      if n.to_double() == d && n >= 0 { n } else { return None }
+    }
+    _ => return None
+  }
+  let window_ms = match base_codec::json_get(v, "windowMs") {
+    Some(base_codec::Json::Num(d, _)) => if d >= 0.0 && d == d { d.to_int64() } else { return None }
+    _ => return None
+  }
+  Some(LoopLag::{ p50_ms: p50_ms, p99_ms: p99_ms, max_ms: max_ms, samples: samples, window_ms: window_ms })
+}
+
+fn peer_probe_of(v : base_codec::Json) -> Option[PeerProbe] {
+  let ok = station_common::json_bool_field(v, "ok")?
+  let checked_at = match base_codec::json_get(v, "checkedAt") {
+    Some(base_codec::Json::Num(d, _)) => if d == d { d.to_int64() } else { return None }
+    _ => return None
+  }
+  let peer = match base_codec::json_get(v, "peer") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let rtt_ms = match base_codec::json_get(v, "rttMs") {
+    Some(base_codec::Json::Num(d, _)) => if d >= 0.0 && d == d { Some(d.to_int64()) } else { None }
+    _ => None
+  }
+  let error = match base_codec::json_get(v, "error") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  Some(PeerProbe::{ ok: ok, checked_at: checked_at, peer: peer, rtt_ms: rtt_ms, error: error })
 }
 
 pub fn health_of(v : base_codec::Json) -> Option[Health] {
@@ -82,24 +410,25 @@ pub fn health_of(v : base_codec::Json) -> Option[Health] {
     _ => return None
   }
   let front = match base_codec::json_get(v, "front") {
-    Some(base_codec::Json::Str(s)) => match front_link_from_str(s) {
-      Some(fl) => fl
-      None => return None
-    }
+    Some(base_codec::Json::Str(s)) => front_link_from_str(s)?
     _ => return None
   }
   let held_max_ms = match base_codec::json_get(v, "heldMaxMs") {
     Some(base_codec::Json::Num(d, _)) => d.to_int64()
     _ => 0.to_int64()
   }
-  let presence_online = match base_codec::json_get(v, "presenceOnline") {
-    Some(base_codec::Json::Bool(b)) => b
-    _ => false
+  let presence_online = station_common::json_bool_field(v, "presenceOnline").unwrap_or(false)
+  let front_attached = station_common::json_bool_field(v, "frontAttached")
+  let mesh_reachable = station_common::json_bool_field(v, "meshReachable")
+  let loop_lag = match base_codec::json_get(v, "loopLag") {
+    Some(j) => loop_lag_of(j)
+    None => None
   }
-  let relay_conflict = match base_codec::json_get(v, "relayConflict") {
-    Some(base_codec::Json::Bool(b)) => b
-    _ => false
+  let peer_probe = match base_codec::json_get(v, "peerProbe") {
+    Some(j) => peer_probe_of(j)
+    None => None
   }
+  let relay_conflict = station_common::json_bool_field(v, "relayConflict").unwrap_or(false)
   let open_fds = match base_codec::json_get(v, "openFds") {
     Some(base_codec::Json::Num(d, _)) => {
       let n = d.to_int()
@@ -119,6 +448,10 @@ pub fn health_of(v : base_codec::Json) -> Option[Health] {
     held_max_ms: held_max_ms,
     front: front,
     presence_online: presence_online,
+    front_attached: front_attached,
+    mesh_reachable: mesh_reachable,
+    loop_lag: loop_lag,
+    peer_probe: peer_probe,
     relay_conflict: relay_conflict,
     open_fds: open_fds,
     rss_bytes: rss_bytes,
@@ -181,6 +514,10 @@ pub fn working_of(
         }
         match h.front {
           FrontLink::Reconnecting => return Working::Front
+          _ => ()
+        }
+        match h.front_attached {
+          Some(false) => return Working::Front
           _ => ()
         }
         if h.relay_conflict {

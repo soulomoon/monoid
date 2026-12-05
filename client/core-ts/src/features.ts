@@ -25,8 +25,6 @@ export const FEATURES = {
   board: { stage: "experimental" },
   selectionIntent: { stage: "experimental" },
   cmdQuote: { stage: "experimental" },
-  terminal: { stage: "beta", station: true },
-  projects: { stage: "beta", station: true },
 } as const satisfies Record<string, FeatureSpec>;
 
 export type FeatureId = keyof typeof FEATURES;
@@ -85,8 +83,9 @@ export function experimentalItemsOf(prefs: unknown, testChannel: boolean, regist
   return out;
 }
 
-/// Whether a station's `overview` says it runs its `beta` feature `id`.
-export function stationFeature(overview: unknown, id: FeatureId): boolean {
+/// Whether a station's `overview` advertises a graduated capability in `features`
+/// (distinguishing stations that ship it from older stable stations that predate graduation).
+export function stationHasCapability(overview: unknown, id: "terminal" | "projects"): boolean {
   const ids = isObj(overview) ? overview.features : undefined;
   return Array.isArray(ids) && ids.includes(id);
 }

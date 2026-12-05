@@ -1,0 +1,180 @@
+// Per-account index of the numbers held on disk. A partial index covers only its lower bound onward.
+import "base_codec"
+import "sql"
+
+struct LogIndex {
+  from : Int
+  mut numbers : Array[Int]
+  mut epoch : Int64
+  mut used : Int64
+  mut charged : Int
+}
+
+struct LogIndices {
+  logs : Map[String, LogIndex]
+  max_logs : Int
+  max_numbers : Int
+  mut total : Int
+  mut clock : Int64
+}
+
+fn LogIndices::new(max_logs : Int = 128, max_numbers : Int = 1000000) -> LogIndices {
+  LogIndices::{ logs: Map::new(), max_logs: max_logs, max_numbers: max_numbers, total: 0, clock: 0L }
+}
+
+fn log_index_key(station : String, key : String, entries : Bool) -> String {
+  (if entries { "e" } else { "t" }) + station.length().to_string() + ":" + station + key
+}
+
+fn LogIndices::drop(self : LogIndices, key : String) -> Unit {
+  match self.logs.get(key) {
+    Some(index) => { self.total -= index.charged; self.logs.remove(key) }
+    None => ()
+  }
+}
+
+fn LogIndices::get(self : LogIndices, key : String, epoch : Int64) -> Option[LogIndex] {
+  match self.logs.get(key) {
+    Some(index) if index.epoch == epoch => {
+      self.clock += 1L
+      index.used = self.clock
+      Some(index)
+    }
+    _ => { self.drop(key); None }
+  }
+}
+
+fn LogIndices::keep(self : LogIndices, key : String, index : LogIndex) -> Unit {
+  self.drop(key)
+  index.charged = index.numbers.length()
+  if index.charged > self.max_numbers { return }
+  self.clock += 1L
+  index.used = self.clock
+  self.total += index.charged
+  self.logs.set(key, index)
+  while self.logs.length() > self.max_logs || self.total > self.max_numbers {
+    let mut oldest = self.clock + 1L
+    let mut evict = key
+    for k in self.logs.keys() {
+      match self.logs.get(k) {
+        Some(log) if log.used < oldest => { oldest = log.used; evict = k }
+        _ => ()
+      }
+    }
+    self.drop(evict)
+  }
+}
+
+fn upper_bound(ns : Array[Int], n : Int) -> Int {
+  let mut lo = 0
+  let mut hi = ns.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if ns[mid] <= n { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+fn LogIndex::between(self : LogIndex, from : Int, to : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  for i in lower_bound(self.numbers, from)..<upper_bound(self.numbers, to) { out.push(self.numbers[i]) }
+  out
+}
+
+fn LogIndex::put(self : LogIndex, added : Array[Int], cut : Option[Int]) -> Unit {
+  let incoming = added.copy()
+  incoming.sort()
+  let ns = self.numbers
+  if ns.length() == 0 || incoming.length() == 0 || incoming[0] >= ns[ns.length() - 1] {
+    for n in incoming {
+      if n >= self.from && (ns.length() == 0 || ns[ns.length() - 1] < n) { ns.push(n) }
+    }
+  } else {
+    let merged : Array[Int] = []
+    let mut at = 0
+    for n in incoming {
+      if n < self.from { continue }
+      while at < ns.length() && ns[at] < n { merged.push(ns[at]); at += 1 }
+      if at < ns.length() && ns[at] == n { at += 1 }
+      if merged.length() == 0 || merged[merged.length() - 1] != n { merged.push(n) }
+    }
+    for i in at..<ns.length() { merged.push(ns[i]) }
+    self.numbers = merged
+  }
+  match cut {
+    Some(n) => {
+      let end = upper_bound(self.numbers, n)
+      while self.numbers.length() > end { let _ = self.numbers.pop() }
+    }
+    None => ()
+  }
+}
+
+fn LogIndices::committed(self : LogIndices, key : String, before : Int64, after : Int64, added : Array[Int], cut : Option[Int]) -> Unit {
+  match self.get(key, before) {
+    Some(index) => {
+      match cut {
+        Some(n) if n < index.from => { self.drop(key); return }
+        _ => ()
+      }
+      index.put(added, cut)
+      index.epoch = after
+      self.keep(key, index)
+    }
+    None => ()
+  }
+}
+
+/// A missing prefix is read only as far as the suffix already held. A disjoint historical page
+/// leaves the hot suffix in place. A failed query never establishes a cache entry.
+fn ClientCore::log_numbers_between(self : ClientCore, station : String, id : base_codec::Json, entries : Bool, from : Int, to : Int, tail : Bool) -> Array[Int] {
+  if to < from { return [] }
+  let key = log_index_key(station, base_codec::json_stringify(id), entries)
+  let epoch = self.db.write_generation()
+  let held = self.log_indices.get(key, epoch)
+  let mut before = to
+  match held {
+    Some(index) => {
+      if index.from <= from { return if from == -1 { index.numbers } else { index.between(from, to) } }
+      if before >= index.from { before = index.from - 1 }
+    }
+    None => ()
+  }
+  let col = if entries { "n" } else { "i" }
+  let head = if entries { "SELECT n FROM entry WHERE station = ? AND thread = ?" } else { "SELECT i FROM transcript WHERE station = ? AND session = ?" }
+  let args = [base_codec::json_str(station), id]
+  let mut stmt = head
+  if from >= 0 || before != 2147483647 {
+    stmt += " AND " + col + " >= ? AND " + col + " <= ?"
+    args.push(base_codec::json_int(from))
+    args.push(base_codec::json_int(before))
+  }
+  let ns : Array[Int] = []
+  match self.db.all(stmt + " ORDER BY " + col, params=args) {
+    sql::SqlResult::Ok(rows) => { for row in rows { ns.push(sql::col_int(row, 0)) } }
+    sql::SqlResult::Err(_) => return []
+  }
+  let mut keep = tail
+  match held {
+    Some(index) if before == index.from - 1 && to >= before => {
+      for n in index.numbers { ns.push(n) }
+      keep = true
+    }
+    _ => ()
+  }
+  let index = LogIndex::{ from: from, numbers: ns, epoch: epoch, used: 0L, charged: 0 }
+  if keep { self.log_indices.keep(key, index) }
+  if ns.length() == 0 || ns[ns.length() - 1] <= to { ns } else { index.between(from, to) }
+}
+
+pub fn ClientCore::entry_window_numbers(self : ClientCore, st : String, th : Int, from : Int, to : Int, at_end : Bool) -> Array[Int] {
+  self.log_numbers_between(st, base_codec::json_int(th), true, from, to, at_end)
+}
+
+fn ClientCore::entry_numbers(self : ClientCore, st : String, th : Int) -> Array[Int] {
+  self.entry_window_numbers(st, th, -1, 2147483647, true)
+}
+
+fn ClientCore::session_numbers(self : ClientCore, st : String, key : String) -> Array[Int] {
+  self.log_numbers_between(st, base_codec::json_str(key), false, -1, 2147483647, true)
+}

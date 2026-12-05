@@ -1,0 +1,269 @@
+import "base_codec"
+import "host_runtime"
+import "proc"
+import "station_drivers"
+import "net"
+import "host_http"
+import "pieces"
+import "parse_claude"
+import "js_json"
+import "crypto"
+
+struct RunnerInput {
+  compact : Bool
+  resume : String
+  mcp_url : String
+  credential : String
+  profile_home : String
+  model : String
+  // The chat's thinking level, "" for the runtime's own.
+  effort : String
+  // The station's instructions, for a runtime given them with each prompt (Hermes Agent: acp_runtimes.pion).
+  instructions : String
+  data : String
+  key : String
+  turn : String
+  inbox : host_runtime::Mailbox[String]
+  sessions : host_runtime::Mailbox[Request]
+  events : host_runtime::Mailbox[host_http::Publication]
+  // Cancelled when a person stops the turn (session_actions.pion): Claude Code is asked to interrupt it (claude.ts
+  // `interruptRequest`) and its process ended after STOP_GRACE_MS if the turn has not ended by then (own-process.ts).
+  stop : host_runtime::CancelToken
+}
+
+let STOP_GRACE_MS : Int64 = 30000L
+
+fn RunnerInput::report(self : RunnerInput, event : Request) -> Bool {
+  if !self.sessions.send(event) { return false }
+  wake()
+  true
+}
+
+fn prompt_text(message : UserContent) -> String {
+  let text = StringBuilder::new()
+  for part in message.content { if part.kind=="text" { text.write_string(part.text) } }
+  text.to_string()
+}
+
+fn user_line(text : String) -> String {
+  UserInput::{kind:"user",message:UserContent::{role:"user",content:[TextContent::{kind:"text",text:text}]}}.to_json()+"\n"
+}
+
+fn run_child(w : World, spec : station_drivers::DriverLaunchSpec, prompt : String, stop : host_runtime::CancelToken, input : RunnerInput) -> Result[Unit,String] {
+  let argv = [spec.program]
+  for arg in spec.args { argv.push(arg) }
+  let env : Map[String,String] = Map::new()
+  for entry in spec.env { let (key,value) = entry; env.set(key,value) }
+  let options = proc::SpawnOptions::{..proc::spawn_options(),cwd:spec.cwd,env_set:env,clear_env:true}
+  host_runtime::with_child(w,argv,options,fn(child : proc::Child) -> Result[Unit,String] {
+    let finished = host_runtime::CancelToken::new()
+    let fd = host_runtime::subscribe(stop)
+    if fd < 0 { return Err("cannot register runner stop") }
+    let tree = host_runtime::child_tree(child)
+    let ready : Channel[Bool] = Channel::new(1)
+    let outcome : Channel[Result[Unit,String]] = Channel::new(1)
+    scope(w,fn(s : Scope) -> Unit {
+      // The owner keeps the leader unreaped until this watcher has joined.
+      // A stop breaks even a blocking input write to a child that wedged.
+      spawn(s,fn() -> Unit {
+        let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,finished)
+        match opened {
+          Err(_) => { let _ = ready.send(false) }
+          Ok(r) => {
+            let ok = r.add(w,fd,1,net::EV_READ)
+            let _ = ready.send(ok)
+            if ok {
+              let _ = r.wait(w,-1)
+              if host_runtime::cancelled(stop) { tree.kill() }
+            }
+            r.close(w)
+          }
+        }
+      })
+      let result = if ready.recv() == Some(true) { match spec.runtime { Agy | Devin | Hermes | Kiro | Grok => acp_turn(w,child,spec,prompt,input,stop); _ => direct_claude(w,child,prompt,input,env,stop) } } else { Err("cannot watch agent cancellation") }
+      let _ = outcome.send(result)
+      host_runtime::cancel(finished)
+    })
+    tree.close()
+    host_runtime::unsubscribe(w,stop,fd)
+    outcome.recv().unwrap_or(Err("agent stopped"))
+  })
+}
+
+fn write_line(w : World, child : proc::Child, line : String) -> Result[Unit,String] {
+  if proc::child_write_stdin_str(w,child,line)? != line.length() { return Err("agent input closed") }
+  Ok(())
+}
+
+enum AgentOutput { Out(Bytes); ErrorStream(Bytes); Closed; Idle }
+
+fn direct_claude(w : World, child : proc::Child, prompt : String, input : RunnerInput, env : Map[String,String], stop : host_runtime::CancelToken) -> Result[Unit,String] {
+  let read = fn() -> Result[AgentOutput,String] {
+    match proc::child_read_stderr_timeout(w,child,65536,0)? {
+      Data(bytes) => return Ok(ErrorStream(bytes))
+      _ => ()
+    }
+    match proc::child_read_stdout_timeout(w,child,8192,50)? {
+      Data(bytes) => Ok(Out(bytes))
+      Timeout => waited(stop)
+      Eof => match proc::child_read_stderr_timeout(w,child,65536,0)? { Data(bytes) => Ok(ErrorStream(bytes)); _ => Ok(Closed) }
+    }
+  }
+  let credential = ActiveCredential::{token:env.get("CLAUDE_CODE_OAUTH_TOKEN"),known:true}
+  stream_turn(w,prompt,input,credential,env.get("STILLFAIL_RUNTIME_SESSION_ID").unwrap_or(""),fn(line : String) -> Result[Unit,String] { write_line(w,child,line) },read,pieces::Pieces::new(),fn(_ : Int64) -> Unit { () })
+}
+
+// The setup token a Claude process runs on, as far as this station knows it: `known` false for one taken up from the
+// process before (adopt_turn.pion), whose token may be older than what the profile's login says now.
+struct ActiveCredential {
+  mut token : Option[String]
+  mut known : Bool
+}
+
+// The token what the process tells of its allowance is put to: none while which one it holds is not known.
+fn ActiveCredential::usage_token(self : ActiveCredential) -> Option[String] {
+  if self.known { self.token } else { None }
+}
+
+// The token a renewal the process asks for is answered with (`got`: the profile's setup token now): one other than the
+// process holds, or, where what it holds is not known, the profile's; none twice, so a refused one is not asked again.
+fn ActiveCredential::renewal(self : ActiveCredential, got : Option[String]) -> Option[String] {
+  match got {
+    Some(t) if !self.known || self.token != Some(t) => {
+      self.token = Some(t)
+      self.known = true
+      Some(t)
+    }
+    _ => None
+  }
+}
+
+// A turn's output read to its result. `prompt` "" for a turn already under way on a runner taken up (adopt_turn.pion):
+// nothing written, its output read on from where the process before acknowledged it. `consumed` is told how many bytes
+// of stdout were taken in, whole lines alone, as each chunk of them is done; `parts` holds what came of a line not
+// whole yet, kept from turn to turn on one process (a line after a turn's result, which none writes, goes with it).
+fn stream_turn(w : World, prompt : String, input : RunnerInput, credential : ActiveCredential, launched_id : String, write : (String) -> Result[Unit,String], read : () -> Result[AgentOutput,String], parts : pieces::Pieces, consumed : (Int64) -> Unit) -> Result[Unit,String] {
+  if prompt != "" {
+    write(prompt)?
+    if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") }
+  }
+  let live = parse_claude::Live::new()
+  let mut refused = false
+  let mut limited = false
+  let mut session_id = input.resume
+  let mut asked_stop = -1L
+  while true {
+    if host_runtime::cancelled(input.stop) {
+      let now = clock_monotonic_us() / 1000L
+      if asked_stop < 0L {
+        asked_stop = now
+        write(interrupt_request(input.turn))?
+      } else if now - asked_stop > STOP_GRACE_MS { return Err("agent stopped") }
+    }
+    match input.inbox.receive() { Some(line) => { write(line)?; if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") } }; None => () }
+    match read()? {
+      ErrorStream(bytes) => { if bytes.to_string().contains("rate_limit_error") { limited = true } }
+      Out(bytes) => {
+        let before = parts.size.to_int64()
+        let lines = parts.lines(bytes)
+        // (the bytes of the lines made whole now: what was kept of the first, this chunk, less what is kept of the last)
+        let taken = before + bytes.length().to_int64() - parts.size.to_int64()
+        for line in lines {
+          if line.length() > 1048576 { return Err("oversized agent frame") }
+          let raw = line.to_string()
+          let frame = match base_codec::json_parse(raw) { Ok(f) => f; _ => continue }
+          let kind = field(frame,"type")
+          if kind == "rate_limit_event" {
+            match (credential.usage_token(), RateLimitInfo::from_json_value(prop(frame,"rate_limit_info"))) {
+              (Some(t),Ok(info)) => { let _ = input.report(Request::Usage(input.key,input.turn,crypto::sha256_hex(t.to_bytes()),info.to_json())) }
+              _ => ()
+            }
+          }
+          if kind == "control_request" && field(prop(frame,"request"),"subtype") == "oauth_token_refresh" {
+            let id = field(frame,"request_id")
+            let response = if credential.token.is_some() || !credential.known {
+              credential.renewal(match setup_token(w,input.profile_home) { Ok(value) => value; Err(_) => None })
+            } else { None }
+            refused = response.is_none()
+            let result = RenewedToken::{access_token:match response { Some(t) => base_codec::json_str(t); None => base_codec::json_null() },reason:if refused { Some("refresh_failed") } else { None }}
+            let answer = ControlFrame::{kind:"control_response",response:ControlReply::{subtype:"success",request_id:id,response:result}}
+            write(answer.to_json()+"\n")?
+            continue
+          }
+          let id = claude_session_id(frame, if session_id == "" { launched_id } else { session_id })
+          if id != "" && id != session_id {
+            if !input.report(Request::RuntimeId(input.key,input.turn,id)) { return Err("station stopped") }
+            session_id = id
+          }
+          if kind == "system" && field(frame,"subtype") == "status" && field(frame,"status") == "requesting" {
+            if !input.report(Request::Read(input.key,input.turn)) { return Err("station stopped") }
+          }
+          match js_json::parse(raw) {
+            Ok(parsed) => {
+              for ev in live.feed(parsed,fn() -> Double { clock_now_ms(w).to_double() }) {
+                let raw_event = js_json::stringify(ev)
+                let event = match credential.token { Some(t) if t!="" => raw_event.replace(t,"[redacted]"); _ => raw_event }
+                let key_json = base_codec::json_stringify(base_codec::json_str(input.key))
+                let payload = "{\"session\":"+key_json+",\"event\":"+event+"}"
+                // (a stream following the session is told it as events.ts `live` tells a step: sessions/live.ts
+                // `{type:"step",event}` with its `key` beside, which the core's sync.ts reads it by)
+                let step = "{\"type\":\"step\",\"event\":"+event+",\"key\":"+key_json+"}"
+                let _ = input.report(Request::LiveEvent(own_str(input.key), own_str(step)))
+                if !input.events.send(host_http::Publication::{name:"live",data:payload}) { return Err("station stopped") }
+              }
+            }
+            _ => ()
+          }
+          if input.compact && kind == "system" && field(frame,"subtype") == "compact_boundary" {
+            let _ = input.report(Request::Notice(input.key,input.turn,"会话上下文已压缩"))
+          }
+          if kind == "result" {
+            consumed(taken)
+            if refused { return Err("Failed to authenticate") }
+            // (an error says what failed it, kept as the turn's detail; any other result ends the turn done, as
+            // parse_claude's `result` frame does: the subtype is not looked at)
+            match prop(frame,"is_error") { Bool(true) => return Err(result_failure(frame)); _ => () }
+            // (what it said, kept by the sessions actor in case the turn and its nudges end without a state: nudge.pion)
+            if !input.compact && field(frame,"result").trim() != "" { let _ = input.report(Request::Answer(input.key,input.turn,field(frame,"result"))) }
+            return Ok(())
+          }
+        }
+        consumed(taken)
+        if parts.size > 1048576 { return Err("oversized agent frame") }
+      }
+      Idle => ()
+      Closed => {
+        if refused { return Err("Failed to authenticate") }
+        if limited { return Err("⚠️ agent 进程意外退出 (rate_limit_error)") }
+        return Err("agent disconnected before the turn ended")
+      }
+    }
+  }
+  Err("agent stopped")
+}
+
+// Claude Code asked to interrupt its turn (claude.ts `interruptRequest`): the turn still ends with a result frame.
+fn interrupt_request(turn : String) -> String {
+  base_codec::json_stringify(base_codec::json_obj([("type",base_codec::json_str("control_request")),("request_id",base_codec::json_str("interrupt-" + turn)),("request",base_codec::json_obj([("subtype",base_codec::json_str("interrupt"))]))])) + "\n"
+}
+
+// A new Claude process is given a UUID by the driver. A result can be the first frame seen when taking up a runner.
+fn claude_session_id(frame : base_codec::Json, launched_id : String) -> String {
+  let kind = field(frame, "type")
+  let init = kind == "system" && field(frame, "subtype") == "init"
+  if !init && kind != "result" { return "" }
+  let told = field(frame, "session_id")
+  if station_drivers::is_valid_uuid_v4(told) { return told }
+  if (init || !(prop(frame, "is_error") is Bool(true))) && station_drivers::is_valid_uuid_v4(launched_id) { return launched_id }
+  ""
+}
+
+// What an error result says (parse_claude frames.pion): its text, else its errors, else its subtype, at most 1000
+// characters; `model_unsupported` alone stays a word, which moves the chat to another account.
+fn result_failure(frame : base_codec::Json) -> String {
+  let errors : Array[String] = []
+  match prop(frame,"errors") { Arr(xs) => { for x in xs { match x { Str(e) if e.trim() != "" => errors.push(e); _ => () } } }; _ => () }
+  let said = if field(frame,"result").trim() != "" { field(frame,"result") } else if errors.length() > 0 { errors.join("\n") } else { field(frame,"subtype") }
+  if parse_claude::classify_result(said) == "model_unsupported" { return "model_unsupported" }
+  head_chars(said,1000)
+}

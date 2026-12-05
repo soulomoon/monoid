@@ -22,10 +22,6 @@ import { type Mesh, loadMesh, withRelays } from "./mesh/native.ts";
 import { withFront } from "./mesh/front.ts";
 import { verifyWith } from "../../shared/lock.ts";
 import { Readers as ReaderPool } from "./read/pool.ts";
-import { warmPionProbeForConfig } from "./read/mb-reader.ts";
-import { PionCircuitBreaker } from "./read/pion-breaker.ts";
-import { registerSessionsReaderConfig } from "./agents/mb-program.ts";
-import type { InstalledChannel, ReaderSelectConfig } from "./read/reader-select.ts";
 import { repairMergedEditLookup } from "./store/schema.ts";
 import { makeStore } from "./read/store.ts";
 import { apiOf, entryViews, spokenIn } from "./read/views.ts";
@@ -56,6 +52,9 @@ import { Net } from "./jobs/load.ts";
 import type { PeerRoute } from "./tools/http.ts";
 import type { HereLocal } from "./mesh/peer-http.ts";
 import type { Traces } from "./mesh/traces.ts";
+import type { HubMirror } from "./mesh/hub-sync.ts";
+import type { HubClient } from "./mesh/hub-client.ts";
+import type { RescueDialFn } from "./rescue/client.ts";
 import type { Json } from "./store/store.ts";
 import { StationParts } from "./parts.ts";
 import { wall } from "./ops/fibers.ts";
@@ -116,7 +115,7 @@ export class Up extends Context.Service<Up, SubscriptionRef.SubscriptionRef<bool
   static readonly layer = Layer.effect(Up, SubscriptionRef.make(false));
 }
 
-/// The readers (the MoonBit program's processes) answering the admin API's reads.
+/// The readers (the reader's processes) answering the admin API's reads.
 export class Readers extends Context.Service<Readers, ReaderPool>()("stillfail/Readers") {
   static readonly layer = Layer.effect(
     Readers,
@@ -124,10 +123,9 @@ export class Readers extends Context.Service<Readers, ReaderPool>()("stillfail/R
       const { data } = yield* Paths;
       const store = yield* Store;
       const previous = yield* Previous;
-      const readerConfig = yield* ReaderConfig;
       yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const builder = buildLegacyEntryLookups(store, previous.exited, undefined, undefined, readerConfig);
+          const builder = buildLegacyEntryLookups(store, previous.exited);
           const wait = () => builder.waitForDecisionSessions();
           store.waitForDecisionSessions = wait;
           return { builder, wait };
@@ -140,7 +138,7 @@ export class Readers extends Context.Service<Readers, ReaderPool>()("stillfail/R
       return yield* Effect.acquireRelease(Effect.sync(() => {
         // The usage checker (`startUsageIndex`, reader `--builder usage-check`) only says whether the statistics are
         // complete, filling nothing: it is started by the read that finds them not yet (pool.ts `usageRead`), not here.
-        const pool = new ReaderPool(data, undefined, undefined, undefined, { previousGone: previous.exited, priority: store.backfillPriority, readers: readerConfig });
+        const pool = new ReaderPool(data, undefined, undefined, undefined, { previousGone: previous.exited, priority: store.backfillPriority });
         // (the merged view a builder leaves to the writer, repaired on the station's one write connection, which waits
         // for no lock meanwhile: one held elsewhere is SQLITE_BUSY, and the builder asks again after a pause)
         pool.repairEdits = () => {
@@ -310,7 +308,12 @@ export class Events extends Context.Service<Events, EventStreams>()("stillfail/E
       });
       // Handed over as the station stops, after the parts made on it (the agents' side has handed over its sessions,
       // the mesh let go of every stream): the last it tells is told by then.
-      yield* Effect.addFinalizer(() => Effect.promise(() => events.handOver()));
+      admin.attachWorkloadStore(store.db, () => events.workloadChanged());
+      yield* Effect.addFinalizer(() => Effect.promise(async () => {
+        await admin.flushWorkload();
+        admin.attachWorkloadStore(null);
+        await events.handOver();
+      }));
       // The screens as they change, and who is on them (`screens`).
       yield* Effect.acquireRelease(
         Effect.sync(() => screens.onChange(() => emitScreens())),
@@ -354,113 +357,13 @@ export class StationConfig extends Context.Service<StationConfig, ConfigFile>()(
   );
 }
 
-function installedChannelForRestore(app?: string): InstalledChannel | null {
-  if (app !== undefined) return releaseChannel(app);
-  const at = process.argv.indexOf("--app");
-  const argApp = at >= 0 ? process.argv[at + 1] : undefined;
-  return (argApp ? releaseChannel(argApp) : null) ?? releaseChannel(appDir());
-}
-
-/// Live in-memory snapshot of `config.json`'s `readers` map plus installed `<app>/CHANNEL`
-/// (strictly never `config.updateChannel`), initialized once from the watched `ConfigFile`
-/// and updated via `config.listen(...)` (zero per-request `readFileSync`/`config.raw()`, zero module globals).
-export function makeReaderConfigSnapshot(
-  config: ConfigFile,
-  installedChannel: InstalledChannel | null = null,
-  breaker: PionCircuitBreaker | null = null,
-): { get: () => ReaderSelectConfig; stop: () => void } {
-  const extract = (raw: any): ReaderSelectConfig => {
-    const readers = raw?.readers;
-    const hasReaders = readers !== null && readers !== undefined && typeof readers === "object" && !Array.isArray(readers);
-    if (!hasReaders && installedChannel === null && breaker === null) return undefined;
-    return {
-      ...(hasReaders ? { readers: { ...readers } } : {}),
-      ...(installedChannel !== null ? { channel: installedChannel } : {}),
-      ...(breaker !== null ? { breaker } : {}),
-    };
-  };
-  let snapshot: ReaderSelectConfig = extract(config.raw());
-  const stop = config.listen((raw) => {
-    snapshot = extract(raw);
-  });
-  return { get: () => snapshot, stop };
-}
-
-/// Extract the `ReaderSelectConfig` shape passed to cold `takeBackSoon` from `settings.raw()` (`main.ts:238`),
-/// attaching the installed release channel from `<app>/CHANNEL` (strictly never `config.updateChannel`) and
-/// the station's persisted default-only Pion circuit breaker (`<data>/run/pion-demoted.jsonl`) when `data` is given.
-export function restoreReaderConfig(
-  raw: { readonly readers?: Readonly<Record<string, unknown>> | null } | null | undefined,
-  app?: string,
-  data?: string,
-): ReaderSelectConfig {
-  const installedChannel = installedChannelForRestore(app);
-  const readers = raw?.readers !== null && raw?.readers !== undefined && typeof raw?.readers === "object" && !Array.isArray(raw.readers)
-    ? raw.readers
-    : undefined;
-  const breaker = data !== undefined ? new PionCircuitBreaker({ stateFile: join(data, "run", "pion-demoted.jsonl"), watch: false }) : undefined;
-  if (readers === undefined && installedChannel === null && breaker === undefined) return undefined;
-  return {
-    ...(readers !== undefined ? { readers } : {}),
-    ...(installedChannel !== null ? { channel: installedChannel } : {}),
-    ...(breaker !== undefined ? { breaker } : {}),
-  };
-}
-
-/// Releases a `PionCircuitBreaker` on scope teardown with bounded retries so a transient I/O error
-/// (e.g. `EMFILE`/`ENOSPC`) during the final flush/sync/marker-publish pass does not lose demotion state.
-export function releasePionCircuitBreaker(
-  breaker: PionCircuitBreaker,
-  options?: { maxAttempts?: number; retryDelayMs?: number },
-): Effect.Effect<boolean> {
-  const maxAttempts = options?.maxAttempts ?? 4;
-  const retryDelayMs = options?.retryDelayMs ?? 25;
-  return Effect.gen(function* () {
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (breaker.close()) return true;
-      if (attempt + 1 < maxAttempts) {
-        yield* Effect.sleep(retryDelayMs);
-      }
-    }
-    return false;
-  });
-}
-
-/// Live in-memory getter of `config.json`'s `readers` engine overrides for every reader/builder spawn.
-export class ReaderConfig extends Context.Service<ReaderConfig, () => ReaderSelectConfig>()("stillfail/ReaderConfig") {
-  static readonly layer = Layer.effect(
-    ReaderConfig,
-    Effect.gen(function* () {
-      const { data, app } = yield* Paths;
-      const config = yield* StationConfig;
-      const installedChannel = yield* Effect.promise(() => releaseChannelSoon(app));
-      const breaker = yield* Effect.acquireRelease(
-        Effect.sync(() => new PionCircuitBreaker({ stateFile: join(data, "run", "pion-demoted.jsonl") })),
-        (b) => releasePionCircuitBreaker(b),
-      );
-      const snap = yield* Effect.acquireRelease(
-        Effect.sync(() => makeReaderConfigSnapshot(config, installedChannel, breaker)),
-        (s) => Effect.sync(() => s.stop()),
-      );
-      yield* Effect.acquireRelease(
-        Effect.sync(() => registerSessionsReaderConfig(data, snap.get)),
-        (unregister) => Effect.sync(() => unregister()),
-      );
-      yield* Effect.promise(() => warmPionProbeForConfig(snap.get()));
-      return snap.get;
-    }),
-  );
-}
-
-/// Station-scoped `--builder packed` program bound to this station's `ReaderConfig` snapshot (isolated per station,
-/// never overwriting the config-free module singleton `packedProgram()`).
+/// Station-scoped `--builder packed` program (isolated per station, never the module singleton `packedProgram()`).
 export class StationPacked extends Context.Service<StationPacked, PackedProgram>()("stillfail/Packed") {
   static readonly layer = Layer.effect(
     StationPacked,
     Effect.gen(function* () {
-      const readerConfig = yield* ReaderConfig;
       return yield* Effect.acquireRelease(
-        Effect.sync(() => new PackedProgram({ readers: readerConfig })),
+        Effect.sync(() => new PackedProgram()),
         (program) => Effect.promise(() => program.close()),
       );
     }),
@@ -513,9 +416,20 @@ export type MeshSideShape = {
   device: HereLocal["device"] | null;
   /// Active OTLP trace batcher (mesh/mesh.ts), null when mesh is not up or telemetry.traces is false.
   traces?: Traces | null;
+  /// Dedicated one-shot `stillfail/rescue/1` dialer (mesh/mesh.ts), never sharing PeerCall pools.
+  rescueDial?: RescueDialFn | null;
+  /// The hub the station is connected through (mesh/hub-*.ts, `hub.url` in config), while the mesh runs with one: its
+  /// state as a peer (what MemorySync brings level with in place of each station), and who is told as it comes and goes.
+  readonly hub?: HubSide;
+  /// What says this station is busy now (a turn running, a job, a screen watched, a terminal), each part its own: a
+  /// serverless station sleeps only while none does (mesh/hub-sleep.ts).
+  readonly busy?: Set<() => boolean>;
 };
+/// The hub as the station's parts see it (mesh/mesh.ts sets `current`).
+export type HubSide = { current: HubNow | null; readonly listeners: Set<(hub: HubNow | null) => void> };
+export type HubNow = { mirror: HubMirror; client: HubClient; carries: (workspace: string) => boolean; describeChanged?: () => void };
 export class MeshSide extends Context.Service<MeshSide, MeshSideShape>()("stillfail/MeshSide") {
-  static readonly layer = Layer.sync(MeshSide, (): MeshSideShape => ({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null, traces: null }));
+  static readonly layer = Layer.sync(MeshSide, (): MeshSideShape => ({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null, traces: null, rescueDial: null, hub: { current: null, listeners: new Set() }, busy: new Set() }));
 }
 
 /// A device as an agent is shown it (devices/, 2026-11-10): what it is, where it is attached, whose it is, and whether
@@ -585,7 +499,7 @@ export class StationDrive extends Context.Service<StationDrive, Drive>()("stillf
 
 /// The agents' side once it is made (sessions/agents.ts sets it): the admin API is made before it and asks for it as a
 /// request comes; nothing of the platform waits on it.
-export class AgentsSide extends Context.Service<AgentsSide, { current: AgentsParts | null }>()("stillfail/AgentsSide") {
+export class AgentsSide extends Context.Service<AgentsSide, { current: AgentsParts | null; keptSends?: { exportFn: () => ReturnType<Admin["keptSendsAll"]>; restoreFn: (sends: Parameters<Admin["keepSends"]>[0]) => void } }>()("stillfail/AgentsSide") {
   static readonly layer = Layer.sync(AgentsSide, () => ({ current: null }));
 }
 
@@ -601,14 +515,20 @@ export class AdminApi extends Context.Service<AdminApi, Admin>()("stillfail/Admi
     Effect.gen(function* () {
       const side = yield* AgentsSide;
       const config = yield* StationConfig;
-      const readerConfig = yield* ReaderConfig;
       const packed = yield* StationPacked;
       const paths = yield* Paths;
-      return new Admin(yield* Readers, {
+      const admin = new Admin(yield* Readers, {
         store: yield* Store, events: yield* Events, host: yield* AdminHost, agents: () => side.current ?? undefined, screens: yield* ScreenRegistry, helper: yield* Helper, grants: yield* Grants,
-        drive: yield* StationDrive, parts: yield* Parts, config, readerConfig, packed, data: paths.data, cloud: (yield* ControlPlane).state,
+        drive: yield* StationDrive, parts: yield* Parts, config, packed, data: paths.data, cloud: (yield* ControlPlane).state,
         ...(paths.restartFront ? { restartFront: paths.restartFront } : {}),
       });
+      const handlers = {
+        exportFn: () => admin.keptSendsAll(),
+        restoreFn: (sends: Parameters<Admin["keepSends"]>[0]) => admin.keepSends(sends),
+      };
+      side.keptSends = handlers;
+      side.current?.hub.attachKeptSends(handlers.exportFn, handlers.restoreFn);
+      return admin;
     }),
   );
 }
@@ -619,7 +539,7 @@ export class MeshNative extends Context.Service<MeshNative, Mesh>()("stillfail/M
   static readonly layer = Layer.effect(MeshNative, Effect.sync(() => {
     const mesh = loadMesh();
     if (mesh.verify) verifyWith((alg, key, signature, message) => mesh.verify!(alg, key, signature, message));
-    // The endpoint kept by the MoonBit front where the launcher started one (mesh/front.ts), across handovers.
+    // The endpoint kept by the reader's front where the launcher started one (mesh/front.ts), across handovers.
     const front = process.env.STILLFAIL_MESH_FRONT;
     return front ? withFront(mesh, front) : withRelays(mesh);
   }));

@@ -7,6 +7,7 @@
 import { t } from "../i18n.ts";
 import { waitNote } from "../looks.ts";
 import * as model from "../shapes/model.ts";
+import { find as provider } from "../shapes/providers.ts";
 import { profileServes } from "./profile-scope.ts";
 
 type J = any;
@@ -15,8 +16,19 @@ const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof 
 const KEYED = new Set(["opencode-go", "anthropic-api", "api-provider"]);
 
 /// A station of the workspace as the entries name it: `acceptAutoChats`, `tasksOnly` whether it is on the workspace's
-/// whitelist (a share following it reaches it).
-export type ShareStation = { id: string; station: string; name: string; online: boolean; allowed: boolean; acceptAutoChats: boolean; tasksOnly: boolean };
+/// whitelist (a share following it reaches it); `unprotected` / `tooOld` when safe mode blocks sharing with it.
+export type ShareStation = {
+  id: string;
+  station: string;
+  name: string;
+  online: boolean;
+  allowed: boolean;
+  acceptAutoChats: boolean;
+  tasksOnly: boolean;
+  unprotected?: true;
+  tooOld?: true;
+  canProtect?: true;
+};
 
 /// Whether a station is on the workspace's whitelist as its overview says it (`autoChats`, not one only running
 /// tasks), as the station hosting a share following it goes by (station share/index.ts `autoAllow`).
@@ -38,15 +50,17 @@ function account(p: J): string | null {
 
 /// The kinds of account the list is grouped by, in their order: a vendor's subscription (Claude's, ChatGPT's, SuperGrok's,
 /// Kimi Code's, OpenCode Go's, Cursor's, Devin's, a Google account's), Google Colab's compute accounts (signed in under
-/// Google's tile but a kind of their own, not Gemini's), then keys and service accounts. A profile signed in to an account rather than
+/// Google's tile but a kind of their own, not Gemini's), then keys, model servers a station starts
+/// itself (Portato: no key) and service accounts. A profile signed in to an account rather than
 /// given a key (`access.login`: Kimi Code's, OpenCode Go's) is its vendor's subscription.
-export const GROUPS = ["claude", "chatgpt", "grok", "kimi", "opencode", "cursor", "devin", "copilot", "agy", "colab", "key", "service"] as const;
+export const GROUPS = ["claude", "chatgpt", "grok", "kimi", "opencode", "cursor", "devin", "copilot", "kiro", "agy", "colab", "key", "local", "service"] as const;
 
 export function group(p: J): (typeof GROUPS)[number] {
   if (p.access?.kind === "service") return (p.access?.service ?? p.service) === "colab" ? "colab" : "service";
   if (p.access?.login === true) return p.access?.provider === "kimi-code" ? "kimi" : "opencode";
+  if (p.access?.kind === "api-provider" && provider(String(p.access?.provider ?? ""))?.served === true) return "local";
   if (p.access?.kind !== "subscription") return "key";
-  return p.runtime === "codex" ? "chatgpt" : p.runtime === "grok" ? "grok" : p.runtime === "cursor" ? "cursor" : p.runtime === "devin" ? "devin" : p.runtime === "copilot" ? "copilot" : p.runtime === "agy" ? "agy" : "claude";
+  return p.runtime === "codex" ? "chatgpt" : p.runtime === "grok" ? "grok" : p.runtime === "cursor" ? "cursor" : p.runtime === "devin" ? "devin" : p.runtime === "copilot" ? "copilot" : p.runtime === "kiro" ? "kiro" : p.runtime === "agy" ? "agy" : "claude";
 }
 
 /// A kind of account in words: Claude 订阅.
@@ -94,6 +108,11 @@ export function workspaceProfiles(stations: J[]): J {
     for (const p of listedProfiles(overview, s)) {
       const share = isObject(p.share) ? p.share : null;
       const identity = typeof share?.id === "string" ? identities.get(share.id) : undefined;
+      // A copy of a share whose host is up and read yet hosts it no more (deleted or no longer shared there): its
+      // station, away, has not heard. Nothing is left to use of it, so it is no member of any row (not one calling its
+      // up host away, nor beside a login of the same account, whose places and stations it would claim).
+      const host = share?.role === "user" ? byId.get(String(share.host)) : undefined;
+      if (identity !== undefined && !identity.host && host?.online === true && isObject(host.overview)) continue;
       const sharedAccount = identity?.host ? identity.account : identity?.copies.size === 1 ? [...identity.copies][0] : null;
       const key = identity ? (sharedAccount ?? `share:${share.id}`) : (account(p) ?? `${s.station}/${p.id}`);
       const list = groups.get(key) ?? [];
@@ -151,7 +170,8 @@ export function workspaceProfiles(stations: J[]): J {
       const sourceName = m.role === "user" ? name(String(profile.share.host)) : "";
       return {
         station: m.station, stationId: m.stationId, stationName: m.stationName, profileId: m.profileId,
-        online: m.online, usable: m.usable, sourceName, state: stateOf(true, sourceName, profile, null).state,
+        online: m.online, usable: m.usable, sourceName,
+        state: stateOf(servesHere[i]! && profile.enabled !== false, sourceName, profile, null, servesHere[i]).state,
       };
     });
     // Permission can arrive before a station's profile does (or while the station is away). Keep that place, but do
@@ -163,13 +183,24 @@ export function workspaceProfiles(stations: J[]): J {
       if (!source) continue;
       const share = source.share;
       const online = station.online === true;
-      // A copy goes from its host to it only while both know the workspace's stations from still.fail cloud: either
-      // cut off from it, the copy does not come, and the row says which one rather than waiting on.
+      // A copy goes from its host to it only while both know the workspace's stations from still.fail cloud and both
+      // are on the same side of safe mode: if one is unprotected and the other protected, sharing between them stops.
+      const targetUnprotected = station.unprotected === true;
+      const hostStation = byId.get(String(share.host));
+      const hostUnprotected = hostStation?.unprotected === true;
+      const safeModeMismatch = id !== String(share.host) && targetUnprotected !== hostUnprotected;
       const cutOff = [id, String(share.host)].find((at) => byId.get(at)?.overview?.mesh?.reached === false);
       places.push({
         station: String(station.station), stationId: id, stationName: String(station.name), profileId: "",
         online, usable: false, sourceName: id === String(share.host) ? "" : name(String(share.host)),
-        state: !online ? null
+        state: safeModeMismatch
+          ? {
+              text: targetUnprotected
+                ? t(station.tooOld === true ? "core-views.profiles.unprotectedTooOld" : "core-views.profiles.unprotected")
+                : t("core-views.profiles.hostUnprotected", { station: name(String(share.host)) }),
+              tone: "amber",
+            }
+          : !online ? null
           : cutOff === id ? { text: t("core-views.profiles.cutOff"), tone: "amber" }
           : cutOff !== undefined ? { text: t("core-views.profiles.hostCutOff", { station: name(cutOff) }), tone: "amber" }
           : { text: t(isObject(station.overview) ? "core-views.profiles.waitSync" : "core-views.profiles.reading"), tone: "neutral" },
@@ -190,19 +221,22 @@ export function workspaceProfiles(stations: J[]): J {
       editable && !several && share !== null && share.allowAuto !== true && Array.isArray(share.allow)
         ? stations.filter((x) => String(x.id) === host || share.allow.includes(String(x.id))).length
         : undefined;
-    // Where it can be used: every station that has it, signed in or borrowing (how each has it is the account's page's,
-    // who may borrow its sharing's).
-    const availableAt = stationsOf(members.filter((m) => m.enabled));
+    // Where it can be used: every station that has it enabled and serving this workspace.
+    const availableAt = stationsOf(members.filter((m, i) => m.enabled && servesHere[i]));
     const where = availableAt.length > 0 ? t("core-views.profiles.usableOn", { stations: availableAt.join(t("core-views.list_separator")) }) : "";
     const kind = group(p);
     const usable = members.some((m) => m.usable);
+    const anyServesHere = servesHere.some(Boolean);
     const hostOnline = byId.get(host)?.online === true;
     const canShare = s.overview?.sharing === true;
     // Whether the list's 多选 can share it or set its stations (`profile.share` on the row's station's profile), else why
     // not: a copy of another station's, one signed in on several (each set on its own page), its station sharing
     // nothing (one from before), down, or its kind of login that cannot be lent yet.
     const batchWhy = !editable ? "borrowed" : several ? "several" : !hostOnline ? "offline" : !canShare ? "unsupported" : share === null && p.shareable === false ? "unshareable" : null;
-    const state = stateOf(usable, name(host), p, signedIn.length > 1 ? troubleOn(list, members) : null);
+    // Unusable with its host up and none of its copies on a station that is: those stations, not the host, are missing.
+    const awayAt = hostOnline && !members.some((m, i) => m.online && m.enabled && servesHere[i]) ? stationsOf(members.filter((m, i) => !m.online && m.enabled && servesHere[i])) : [];
+    const awayName = awayAt.length > 0 ? awayAt.join(t("core-views.list_separator")) : name(host);
+    const state = stateOf(usable, awayName, p, signedIn.length > 1 ? troubleOn(list, members) : null, anyServesHere);
     // A station's warning stays on the account row. A working copy still supplies the pool.
     const working = state.look ? [...byStation.values()].find(({ i }) =>
       members[i]!.usable && !troubled(i) && members[i]!.checkTone !== "red" && list[i]![1].quota?.state !== "blocked"
@@ -238,6 +272,9 @@ export function workspaceProfiles(stations: J[]): J {
           id: String(x.id), station: String(x.station), name: String(x.name), online: x.online === true,
           allowed: share !== null ? allowed(share, String(x.id)) : allow === null || allow.includes(String(x.id)) || String(x.id) === host,
           acceptAutoChats: x.overview?.autoChats?.enabled === true, tasksOnly: x.mode === "tasks",
+          ...(x.unprotected === true ? { unprotected: true } : {}),
+          ...(x.tooOld === true ? { tooOld: true } : {}),
+          ...(x.canProtect === true ? { canProtect: true } : {}),
         }),
       ),
       editable,
@@ -252,34 +289,54 @@ export function workspaceProfiles(stations: J[]): J {
       usedCount: Array.isArray(p.usedBy) ? p.usedBy.length : 0,
     });
   }
-  // By kind of account; in each, what needs a look first, then by name.
+  // By kind of account; for API keys, follow explicit priority (unset last) then name so user-defined priority order is
+  // never jumped by transient warnings; in other kinds, what needs a look first, then by name.
   // Not localeCompare: Hermes on Android asks Java for it, which the app does not carry (it aborts the app).
   const byName = (a: J, b: J) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0);
-  items.sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) || Number(b.look) - Number(a.look) || byName(a, b));
+  const keyPrio = (item: J) => {
+    const n = item?.profile?.priority;
+    return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+  };
+  items.sort((a, b) => {
+    const byGroup = GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group);
+    if (byGroup !== 0) return byGroup;
+    if (a.group === "key") {
+      const pa = keyPrio(a);
+      const pb = keyPrio(b);
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      return byName(a, b);
+    }
+    return Number(b.look) - Number(a.look) || byName(a, b);
+  });
   return { items, attention: items.filter((e) => e.look).length, wait: waitNote(waiting, [], items.length === 0) };
 }
 
-/// A station's profiles by account kind; those needing a look come first within their kind.
+/// A station's profiles by account kind; API keys stay in explicit priority order, while other kinds put those needing a look first.
 export function stationProfileSummary(overview: J, station: J, byId: Map<string, J>): { profileGroups: J[]; profileStates: Record<string, J> } {
   const profiles = listedProfiles(overview, station);
   const profileStates: Record<string, J> = {};
-  const groups = new Map<string, { group: string; title: string; troubled: string[]; fine: string[] }>();
+  const groups = new Map<string, { group: string; title: string; troubled: string[]; fine: string[]; ordered: string[]; attention: number }>();
+  const ws = String(station?.station ?? station?.address ?? "").split("/")[0] ?? "";
+  const joined = station?.joined === true;
   for (const p of profiles) {
     if (!isObject(p) || typeof p.id !== "string") continue;
     const kind = group(p);
     let g = groups.get(kind);
     if (!g) {
-      g = { group: kind, title: groupTitle(kind), troubled: [], fine: [] };
+      g = { group: kind, title: groupTitle(kind), troubled: [], fine: [], ordered: [], attention: 0 };
       groups.set(kind, g);
     }
-    const { usable, awayName } = profileAvailability(station, p, byId);
-    const { state, look } = stateOf(usable, awayName, p, null);
+    const serves = profileServes(p, ws, joined);
+    const { usable: reachable, awayName } = profileAvailability(station, p, byId);
+    const { state, look } = stateOf(reachable && p.enabled !== false && serves, awayName, p, null, serves);
     if (state !== null) profileStates[p.id] = state;
-    (look ? g.troubled : g.fine).push(p.id);
+    if (look) g.attention++;
+    if (kind === "key") g.ordered.push(p.id);
+    else (look ? g.troubled : g.fine).push(p.id);
   }
   const profileGroups = GROUPS.flatMap((kind) => {
     const g = groups.get(kind);
-    return g ? [{ group: g.group, title: g.title, profiles: [...g.troubled, ...g.fine], attention: g.troubled.length }] : [];
+    return g ? [{ group: g.group, title: g.title, profiles: kind === "key" ? g.ordered : [...g.troubled, ...g.fine], attention: g.attention }] : [];
   });
   return { profileGroups, profileStates };
 }
@@ -301,8 +358,9 @@ function profileAvailability(s: J, p: J, byId: Map<string, J>): { usable: boolea
 /// not made (未检查, neutral), which needs none.
 /// `on`: of an account signed in on several stations, the trouble of those of its copies that have one, said with
 /// where (the row's own copy may be one that works).
-function stateOf(usable: boolean, hostName: string, p: J, on: { stations: string[]; p: J } | null): { state: J; look: boolean } {
+function stateOf(usable: boolean, hostName: string, p: J, on: { stations: string[]; p: J } | null, servesHere = true): { state: J; look: boolean } {
   if (p.enabled === false && !usable) return { state: { text: t("core-views.present.profile.disabled"), tone: "neutral" }, look: false };
+  if (!servesHere && !usable) return { state: { text: t("core-views.present.profile.disabledHere"), tone: "neutral" }, look: false };
   if (!usable) return { state: { text: t("core-views.profiles.away", { station: hostName }), tone: "red" }, look: true };
   if (on !== null) {
     const { state, look } = stateOf(true, hostName, on.p, null);
@@ -316,7 +374,7 @@ function stateOf(usable: boolean, hostName: string, p: J, on: { stations: string
 /// Of an account's copies, those signed in on a station that is up and in trouble: their stations, and the first's profile
 /// (null: none).
 function troubleOn(list: [J, J][], members: J[]): { stations: string[]; p: J } | null {
-  const found = members.flatMap((m, i) => (m.role !== "user" && m.online && isObject(list[i]![1].trouble) ? [i] : []));
+  const found = members.flatMap((m, i) => (m.role !== "user" && m.online && m.serves !== false && isObject(list[i]![1].trouble) ? [i] : []));
   if (found.length === 0) return null;
   return { stations: [...new Set(found.map((i) => String(members[i]!.stationName)))], p: list[found[0]!]![1] };
 }
@@ -327,9 +385,10 @@ function member(s: J, p: J, name: (id: string) => string, byId: Map<string, J>):
   const role = share?.role === "user" ? "user" : share ? "host" : "own";
   const subscription = p.access?.kind === "subscription";
   const online = s.online === true;
+  const serves = profileServes(p, String(s.station).split("/")[0] ?? "", s.joined === true);
   // A borrowed subscription: as good as its host is reachable (the cloud's word, and the borrower's).
   const { usable: reachable } = profileAvailability(s, p, byId);
-  const usable = reachable && p.enabled !== false;
+  const usable = reachable && p.enabled !== false && serves;
   // Only the stations of this workspace: a station from before names those of its other workspaces too, by their ids.
   const users: string[] = role === "host" && Array.isArray(share.users) ? share.users.filter((u: string) => byId.has(u)).map((u: string) => name(u)) : [];
   let about: string;
@@ -343,6 +402,7 @@ function member(s: J, p: J, name: (id: string) => string, byId: Map<string, J>):
     title: String(s.name),
     online,
     enabled: p.enabled !== false,
+    serves,
     profileId: String(p.id),
     profileName: String(p.name ?? ""),
     role,

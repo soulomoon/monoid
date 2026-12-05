@@ -46,6 +46,7 @@ interface ProfileInput {
   env?: Record<string, string | null>;
   /** Claude Code: a message to a running turn moves what it waits on to the background first. */
   backgroundOnMessage?: boolean;
+  claudeArtifacts?: boolean;
   fast?: boolean;
   /** The workspaces the station joined whose chats may run on it too ([] or null: its home's only); its home's managers'. */
   workspaces?: string[] | null;

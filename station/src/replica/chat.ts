@@ -1,13 +1,12 @@
 // One chat read from a station's copy that this station keeps (replica/AGENTS.md "One chat from a copy"), for a
-// handoff prompt on another station while that station is away (handoff.ts). The MoonBit program reads it off the main
-// thread (`--builder replica-chat`, station/mb/src/replica/chat.mbt): it folds the newest generation's batches in a
+// handoff prompt on another station while that station is away (handoff.ts). The reader reads it off the main
+// thread (`--builder replica-chat`, stillfail-pion): it folds the newest generation's batches in a
 // scratch database and takes out only the chat's thread row, its last entries of people and agents, and its sessions,
 // each part bounded. No TypeScript fallback.
 import { sep } from "node:path";
 import { wall } from "../ops/fibers.ts";
-import { MbProcess, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelectionAsync } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import type { Head } from "./format.ts";
 import type { Held, Holding } from "./places.ts";
 
@@ -100,19 +99,18 @@ export async function readChatSoon(o: {
   work: string;
   thread: number;
   shellDir: string;
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig);
   binary?: string;
   signal?: AbortSignal;
 }): Promise<ChatCopy> {
-  const selected = await resolveReaderSelectionAsync("replica-chat", { binary: o.binary, config: o.readers, logAt: "replica" }, o.signal);
+  const selected = readerBinary(o.binary);
   return new Promise((resolve, reject) => {
     if (o.signal?.aborted) return reject(new Error("called off"));
     const startedAt = wall.now();
-    const p = new MbProcess(selected.primaryBinary, [
+    const p = new MbProcess(selected, [
       "--builder", "replica-chat", "--dir", o.dir, "--work", o.work, "--thread", String(o.thread),
       "--entries", String(CHAT_ENTRIES), "--text", String(CHAT_TEXT), "--bytes", String(CHAT_BYTES),
       "--sep", sep, "--shell-dir", o.shellDir,
-    ], { engine: engineOfSelection(selected), fallbackMode: fallbackModeOf(selected.selection), breaker: breakerOfSelection(selected) });
+    ]);
     // (what it comes to, the first thing told, given and counted once the program has ended: a reading that came to
     // something is counted, as restore.ts and carry.ts count theirs, and one that took too long as a failure, even when
     // the program had answered and not ended by then (its caller is told it took too long); one called off otherwise is

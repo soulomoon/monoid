@@ -9,6 +9,7 @@ import { checkConfig } from "../src/accounts/check.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import type { profileFetch } from "../src/ops/agent-env.ts";
 import { BorrowedCopilotLeases, CopilotLeases, readCopilotLease } from "../src/share/copilot.ts";
+import { RenewRefused, ShareNotLent } from "../src/accounts/console.ts";
 import { Sharing, shareRefusal } from "../src/share/index.ts";
 import { agyAccountFile, agyToken } from "../src/agents/agy.ts";
 import { NoLink, Refused } from "../src/mesh/bus.ts";
@@ -63,7 +64,7 @@ type Station = { data: string; config: ConfigFile; sharing: Sharing; lent: strin
 const made: Sharing[] = [];
 after(() => Promise.all(made.map((s) => s.close())));
 
-function station(cloud: FakeCloud, id: string, others: () => Map<string, Station>, profiles: any[] = [], codexRenewRunning: (id: string) => Promise<boolean> = async () => false, extra: { copilotExchange?: typeof profileFetch; profileAdded?: (id: string) => void; profileChanged?: (id: string, reset: boolean) => Promise<void>; quotaReset?: (id: string) => Promise<void>; machineEmail?: (runtime: string) => string | null; profileGone?: (id: string) => Promise<void>; itself?: (station: string) => boolean; agyRenew?: (home: string) => Promise<void>; clock?: any; recheck?: () => void; accountKey?: (id: string) => string; accountCap?: (id: string) => number | undefined; accountProtection?: (id: string) => boolean; localActiveForAccount?: (key: string) => number; onSlotFreed?: () => void } = {}): Station {
+function station(cloud: FakeCloud, id: string, others: () => Map<string, Station>, profiles: any[] = [], codexRenewRunning: (id: string) => Promise<boolean> = async () => false, extra: { copilotExchange?: typeof profileFetch; profileAdded?: (id: string) => void; profileChanged?: (id: string, reset: boolean) => Promise<void>; quotaReset?: (id: string) => Promise<void>; machineEmail?: (runtime: string) => string | null; profileGone?: (id: string) => Promise<void>; itself?: (station: string) => boolean; agyRenew?: (home: string) => Promise<void>; clock?: any; recheck?: (host?: string) => void; accountKey?: (id: string) => string; accountCap?: (id: string) => number | undefined; accountProtection?: (id: string) => boolean; localActiveForAccount?: (key: string) => number; onSlotFreed?: () => void } = {}): Station {
   const data = mkdtempSync(join(tmpdir(), "share-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ profiles }));
   const config = new ConfigFile(data);
@@ -156,10 +157,12 @@ test("a shared key profile is copied to the other station, key and all; stopping
   assert.equal(b.config.raw().profiles.find((p: any) => p.id === id).enabled, false, "a disabled key stays disabled on its copy");
   assert.equal(b.config.raw().profiles.find((p: any) => p.id === id).access.key, "sk-new", "the key is retained");
   assert.equal(b.config.raw().profiles.find((p: any) => p.id === id).share.hostOff, true);
+  assert.equal(b.sharing.profileView(b.config.raw().profiles.find((p: any) => p.id === id))?.pausable, undefined, "host-disabled copy cannot be unpaused on borrower");
   a.config.update((raw) => { delete raw.profiles[0].enabled; });
   await settle(a, b);
   assert.equal(b.config.raw().profiles.find((p: any) => p.id === id).enabled, undefined, "enabling propagates too");
   assert.equal(b.config.raw().profiles.find((p: any) => p.id === id).share.hostOff, undefined);
+  assert.equal(b.sharing.profileView(b.config.raw().profiles.find((p: any) => p.id === id))?.pausable, true);
   // Paused on the borrowing station (accounts/index.ts putProfile): so it stays as its host edits it, disables it and
   // enables it again.
   b.config.update((raw) => { const c = raw.profiles.find((p: any) => p.id === id); c.share.paused = true; c.enabled = false; });
@@ -388,12 +391,22 @@ test("stations chosen among one workspace's change only theirs: a choice in anot
   await settle(...every);
   assert.deepEqual([has(o), has(r1), has(r2)], [false, false, true]);
   assert.deepEqual([...allow()].sort(), [H, R2].sort());
-  // Each ticked again in its workspace: every station again (those to come too).
+  // Explicit list naming every current station keeps a fixed list instead of upgrading to null (future stations excluded).
   await h.sharing.shareProfile("deepseek", true, [H, O], [H, O]);
   assert.deepEqual([...allow()].sort(), [H, O, R2].sort());
+  await h.sharing.shareProfile("deepseek", true, [H, R1, R2], [H, R1, R2]);
+  await settle(...every);
+  assert.deepEqual([...allow()].sort(), [H, O, R1, R2].sort());
+  assert.deepEqual([has(o), has(r1), has(r2)], [true, true, true]);
+  // Explicit null ("All stations") when every reachable station is allowed restores null (including future stations).
   await h.sharing.shareProfile("deepseek", true, null, [H, R1, R2]);
   await settle(...every);
   assert.equal(allow(), null);
+  assert.deepEqual([has(o), has(r1), has(r2)], [true, true, true]);
+  // Pinning all current stations of W1 explicitly while before === null converts null to a fixed list.
+  await h.sharing.shareProfile("deepseek", true, [H, O], [H, O]);
+  await settle(...every);
+  assert.deepEqual([...allow()].sort(), [H, O, R1, R2].sort());
   assert.deepEqual([has(o), has(r1), has(r2)], [true, true, true]);
   // A list said whole (a borrow's, an app from before): as it says.
   await h.sharing.shareProfile("deepseek", true, [H, R1]);
@@ -408,6 +421,9 @@ test("one left out where every station was allowed, while the stations a profile
   // (a station whose cloud has said nothing yet)
   Object.defineProperty((h.sharing as any).deps.cloud, "state", { get: () => null, configurable: true });
   await assert.rejects(h.sharing.shareProfile("deepseek", true, [H], [H, O]), /stations its workspaces have|都有哪些 station/);
+  assert.equal(h.config.raw().profiles[0].share.allow, null);
+  // Pinning all stations of W1 explicitly also needs other workspaces' stations known first.
+  await assert.rejects(h.sharing.shareProfile("deepseek", true, [H, O], [H, O]), /stations its workspaces have|都有哪些 station/);
   assert.equal(h.config.raw().profiles[0].share.allow, null);
   // Nothing left out of those chosen among: every station as before, said or not.
   await h.sharing.shareProfile("deepseek", true, null, [H, O]);
@@ -881,7 +897,7 @@ test("a profile not shared moves to another station: its login there, gone here,
   await b.sharing.close();
 });
 
-test("a moved account serves there only the workspaces it served here; one whose new station's home workspace it did not serve is not moved", async () => {
+test("a moved account serves there only the workspaces it served here, including withholding the new station's home workspace", async () => {
   const cloud = new FakeCloud();
   // (both stations in w, A's home, and in w2, where A's accounts are withheld from)
   cloud.rosters.w2 = [{ id: A, name: "studio" }, { id: B, name: "mini" }];
@@ -900,13 +916,50 @@ test("a moved account serves there only the workspaces it served here; one whose
   const shared = b.config.raw().profiles.find((p: any) => p.share?.id === sid);
   assert.equal(shared.share.borrowed, undefined);
   assert.deepEqual(shared.withheld, ["w2"]);
-  // B's home is w2, which it never served: refused in words, kept here with its key.
+  // B's home is w2, which it never served: moved and withheld from B's home workspace w2 so it serves only w.
   cloud.homes[B] = "w2";
-  await assert.rejects(a.sharing.moveProfile("later", B, "en"), /home workspace is not one of them[^]*Move it to a station whose home workspace it serves/);
-  assert.ok(a.config.raw().profiles.some((p: any) => p.id === "later"), "it stays here");
-  assert.equal(b.config.raw().profiles.some((p: any) => p.id === "later"), false);
+  await a.sharing.moveProfile("later", B, "en");
+  assert.equal(a.config.raw().profiles.some((p: any) => p.id === "later"), false);
+  const later = b.config.raw().profiles.find((p: any) => p.id === "later");
+  assert.deepEqual(later.withheld, ["w2"]);
+  assert.equal(allowedIn(later, "w2", "w2"), false);
+  assert.equal(allowedIn(later, null, "w2"), false);
+  assert.equal(allowedIn(later, "w", "w2"), true);
   await a.sharing.close();
   await b.sharing.close();
+});
+
+test("a borrowed copy follows host workspace decisions across refreshes", async () => {
+  const { cloud, h, o, r1, r2, every } = joinedWorkspaces();
+  // Put O in W2 as well so O has a borrowed copy serving both W1 and W2.
+  cloud.rosters.W2 = [...cloud.rosters.W2, { id: O, name: "studio" }];
+  await h.sharing.shareProfile("deepseek", true, null);
+  await settle(...every);
+  const id = h.config.raw().profiles[0].share.id;
+  // Withhold W1 locally on borrower O.
+  o.config.update((raw) => {
+    const p = raw.profiles.find((x: any) => x.share?.id === id);
+    p.withheld = ["W1"];
+  });
+  // Host changes profile name to trigger a refresh on O.
+  h.config.update((raw) => {
+    raw.profiles[0].name = "DeepSeek Updated";
+  });
+  await settle(...every);
+  const copy = o.config.raw().profiles.find((p: any) => p.share?.id === id);
+  assert.equal(copy.name, "DeepSeek Updated");
+  assert.equal(copy.withheld, undefined);
+  assert.equal(allowedIn(copy, "W1", "W1"), true);
+  assert.equal(allowedIn(copy, "W2", "W1"), true);
+  // Host withholding its own home workspace W1 withdraws the share from W1-only borrowers while keeping W2.
+  h.config.update((raw) => {
+    raw.profiles[0].withheld = ["W1"];
+  });
+  await settle(...every);
+  const copyAfter = o.config.raw().profiles.find((p: any) => p.share?.id === id);
+  assert.deepEqual(copyAfter.share.workspaces, ["W2"]);
+  assert.equal(r1.config.raw().profiles.length, 1);
+  assert.equal(r2.config.raw().profiles.length, 1);
 });
 
 test("the machine's own login and a borrowed copy are not moved, in words that say what to do", async () => {
@@ -1574,6 +1627,68 @@ test("cross-station concurrency slots: older host refusing share.slotClaim falls
   await b.sharing.close();
 });
 
+test("cross-station concurrency slots: a host slow to answer share.slotClaim does not hold the turn, and its late slot is given back once the turn ended", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const a = station(cloud, A, () => all, [{ ...SUB, id: "p1", name: "Sub 1", maxConcurrentSessions: 2 }], undefined, { clock: time.clock });
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+  await a.sharing.shareProfile("p1", true, null);
+  await settle(a, b);
+  const bp = b.config.raw().profiles.find((p: any) => p.name === "Sub 1");
+  assert.equal(b.sharing.needsRemoteSlot(bp), true);
+
+  // The host takes the claim but its answer is held back, as a host reconnecting after an update holds it.
+  const origAsk = (b.sharing as any).deps.ask;
+  const held: (() => void)[] = [];
+  const sent: string[] = [];
+  (b.sharing as any).deps.ask = (to: string, ws: string | null, req: any) => {
+    sent.push(req?.method);
+    if (req?.method !== "share.slotClaim") return origAsk(to, ws, req);
+    // The claim itself reaches the host only later, after the turn's release.
+    return new Promise((resolve, reject) => held.push(() => origAsk(to, ws, req).then(resolve, reject)));
+  };
+  const claim = b.sharing.claimBorrowedSlot(bp, "s-slow");
+  await time.begun(1);
+  await time.adjust(3000);
+  assert.deepEqual(await claim, { ok: true, fallback: true }, "the turn starts under the local cap after 3 s");
+  assert.equal(b.sharing.hasBorrowedSlot("s-slow"), true);
+  assert.equal(b.sharing.isHostUnreachable(bp), false, "a slow host is not marked unreachable");
+
+  // The turn ends before the host's answer comes; the late slot is given back.
+  b.sharing.releaseBorrowedSlot("s-slow");
+  const releases = sent.filter((m) => m === "share.slotRelease").length;
+  held.shift()!();
+  await settle(a, b);
+  assert.equal(sent.filter((m) => m === "share.slotRelease").length, releases + 1, "the late claim is released");
+  assert.equal(b.sharing.hasBorrowedSlot("s-slow"), false);
+  (b.sharing as any).deps.ask = origAsk;
+  assert.deepEqual(await b.sharing.claimBorrowedSlot(bp, "s-a"), { ok: true });
+  assert.deepEqual(await b.sharing.claimBorrowedSlot(bp, "s-b"), { ok: true }, "no slot was left held on the host");
+
+  // A claim stuck on the host's old connection fails late, after the host answered a newer claim: it stays reachable.
+  let failLate: (() => void) | undefined;
+  (b.sharing as any).deps.ask = (to: string, ws: string | null, req: any) => {
+    if (req?.method === "share.slotClaim" && failLate === undefined) return new Promise((_, reject) => (failLate = () => reject(new Error("peer request timed out"))));
+    return origAsk(to, ws, req);
+  };
+  const stuck = b.sharing.claimBorrowedSlot(bp, "s-stuck");
+  await time.begun(2);
+  await time.adjust(3000);
+  assert.deepEqual(await stuck, { ok: true, fallback: true });
+  b.sharing.releaseBorrowedSlot("s-a");
+  b.sharing.releaseBorrowedSlot("s-b");
+  await settle(a, b);
+  assert.deepEqual(await b.sharing.claimBorrowedSlot(bp, "s-new"), { ok: true });
+  failLate!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(b.sharing.isHostUnreachable(bp), false, "a late failure older than the host's last answer does not mark it unreachable");
+
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
 test("Copilot reuses its in-memory grant while the host is offline and evicts it on unsharing", async () => {
   const cloud = new FakeCloud();
   const all = new Map<string, Station>();
@@ -1662,4 +1777,245 @@ test("the Copilot host replaces a rejected token even when it has time left", as
   const second = await leases.get("p", "login", 0, exchange, first.token);
   assert.notEqual(second.token, first.token);
   assert.deepEqual(await leases.get("p", "login", 0, exchange, first.token), second);
+});
+
+test("an unanswered peer hanging outbound share notifications never blocks quota resets between reachable stations", async () => {
+  const D = "d".repeat(64);
+  const cloud = new FakeCloud();
+  cloud.peers = [...cloud.peers, { id: D, name: "wedged" }];
+  const all = new Map<string, Station>();
+  const CODEX = { id: "plus", name: "ChatGPT Pro", runtime: "codex", access: { kind: "subscription" }, home: "homes/plus", env: {} };
+  const received: boolean[] = [];
+  const a = station(cloud, A, () => all, [CODEX]);
+  const b = station(cloud, B, () => all, [KEY], undefined, {
+    profileChanged: async (_id, reset) => {
+      received.push(reset);
+    },
+  });
+  all.set(A, a).set(B, b);
+  mkdirSync(join(a.data, "homes", "plus"), { recursive: true });
+  writeFileSync(join(a.data, "homes", "plus", "auth.json"), JSON.stringify({ tokens: { access_token: "a", refresh_token: "r" } }));
+  await a.sharing.shareProfile("plus", true, null);
+  await b.sharing.shareProfile("deepseek", true, null);
+  // Wait for A and B to sync with each other while D was simply absent.
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setImmediate(r));
+    await Promise.all([a.sharing.reconcile(), b.sharing.reconcile()]);
+  }
+
+  // Now D hangs indefinitely in-flight on both A and B (simulating a wedged 30s mesh timeout).
+  const hungOnD = Promise.withResolvers<void>();
+  const enteredA = Promise.withResolvers<void>();
+  const enteredB = Promise.withResolvers<void>();
+  for (const [st, entered] of [[a, enteredA], [b, enteredB]] as const) {
+    const deps = (st.sharing as any).deps;
+    const origAsk = deps.ask;
+    deps.ask = async (to: string, ws: string | null, request: any) => {
+      if (to === D) {
+        entered.resolve();
+        await hungOnD.promise;
+        throw new Error("peer request timed out");
+      }
+      return origAsk(to, ws, request);
+    };
+  }
+
+  // Bump another share on A and B so both enter an in-flight RPC to D and stay blocked on `hungOnD`.
+  writeFileSync(join(a.data, "homes", "plus", "auth.json"), JSON.stringify({ tokens: { access_token: "a2", refresh_token: "r" } }));
+  await b.config.updateSoon((raw: any) => {
+    raw.profiles[0].name = "DeepSeek Renamed";
+  });
+  void a.sharing.reconcile();
+  void b.sharing.reconcile();
+  await Promise.all([enteredA.promise, enteredB.promise]);
+  received.length = 0;
+
+  // Redeem a quota reset on A while BOTH A and B have in-flight outbound RPCs stuck on D:
+  // B must receive `share.changed`, pull `share.get`, and invoke `profileChanged(..., true)` without waiting on D.
+  await a.sharing.quotaReset("plus", "reset-while-d-hung");
+  await until(() => received.includes(true), "borrower receives reset while third peer hangs");
+  assert.deepEqual(received, [true]);
+
+  hungOnD.resolve();
+  await Promise.all([a.sharing.reconcile(), b.sharing.reconcile()]);
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("lend failure on unreachable host throws ShareNotLent, notifies borrowUnavailable, and claimBorrowedSlot short-circuits while unreachable", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const unavailable: string[] = [];
+  const a = station(cloud, A, () => all, [SUB]);
+  const b = station(cloud, B, () => all, [], undefined, {
+    clock: time.clock,
+    borrowUnavailable: (id: string) => unavailable.push(id),
+  } as any);
+  all.set(A, a).set(B, b);
+
+  await a.sharing.shareProfile("max", true, null);
+  await settle(a, b);
+  const borrowed = b.config.raw().profiles[0];
+  assert.ok(borrowed?.share?.borrowed === true);
+  assert.equal(b.sharing.isHostUnreachable(borrowed), false);
+
+  // Host disappears before any token was lent.
+  all.delete(A);
+  let thrown: unknown;
+  try {
+    await b.sharing.lendClaude(borrowed);
+  } catch (e) {
+    thrown = e;
+  }
+  assert.ok(thrown instanceof ShareNotLent, "throws ShareNotLent for failover");
+  assert.ok(!(thrown instanceof RenewRefused), "ShareNotLent is not a login revocation");
+  assert.equal((thrown as ShareNotLent).profileId, borrowed.id);
+  assert.deepEqual(unavailable, [borrowed.id]);
+  assert.equal(b.sharing.isHostUnreachable(borrowed), true);
+
+  // claimBorrowedSlot short-circuits without sending an RPC while host is known unreachable.
+  let slotAsks = 0;
+  const origAsk = (b.sharing as any).deps.ask;
+  (b.sharing as any).deps.ask = async (to: string, ws: string | null, req: any) => {
+    if (req?.method === "share.slotClaim") slotAsks++;
+    return origAsk(to, ws, req);
+  };
+  const slot = await b.sharing.claimBorrowedSlot(borrowed, "sess-1");
+  assert.equal(slot.ok, true);
+  assert.equal((slot as any).fallback, true);
+  assert.equal(slotAsks, 0, "skips RPC timeout while host is already unreachable");
+
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("FB-98: any answer from a host that had not answered rechecks what is borrowed from it, once, naming that host", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const rechecked: (string | undefined)[] = [];
+  let changes = 0;
+  const a = station(cloud, A, () => all, [SUB]);
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock, recheck: (host?: string) => rechecked.push(host), changed: () => { changes++; } } as any);
+  all.set(A, a).set(B, b);
+  await a.sharing.shareProfile("max", true, null);
+  await settle(a, b);
+  const borrowed = b.config.raw().profiles[0];
+  assert.ok(borrowed?.share?.borrowed === true);
+
+  const flap = async (answer: () => Promise<unknown>, what: string) => {
+    all.delete(A);
+    await assert.rejects(() => b.sharing.status(borrowed));
+    assert.equal(b.sharing.isHostUnreachable(borrowed), true);
+    all.set(A, a);
+    rechecked.length = 0;
+    const before = changes;
+    await answer();
+    assert.equal(b.sharing.isHostUnreachable(borrowed), false, `${what} clears unreachable`);
+    assert.deepEqual(rechecked, [A], `${what} rechecks the host's borrowed accounts`);
+    assert.ok(changes > before, `${what} tells the overview`);
+    // Already reachable: no further recheck.
+    await answer();
+    assert.deepEqual(rechecked, [A], `${what} again rechecks nothing more`);
+  };
+  await flap(() => b.sharing.status(borrowed), "share.status");
+  await flap(() => b.sharing.lendClaude(borrowed), "share.lend");
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("FB-98: retries after a host that did not answer back off to 5 minutes at most", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(B, b);
+  const s = b.sharing as any;
+  for (let i = 0; i < 12; i++) {
+    s.scheduleRetry();
+    s.retry?.();
+    s.retry = null;
+  }
+  assert.equal(s.retryMs, 5 * 60_000);
+  await b.sharing.close();
+});
+
+test("disabled hosted subscription refuses share.lend and share.slotClaim without borrower fallback", async () => {
+  const cloud = new FakeCloud();
+  const time = testClock();
+  const all = new Map<string, Station>();
+  const a = station(cloud, A, () => all, [{ ...SUB, maxConcurrentSessions: 2 }], undefined, { clock: time.clock });
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  all.set(A, a).set(B, b);
+
+  await a.sharing.shareProfile("max", true, null);
+  await settle(a, b);
+  const copy = b.config.raw().profiles[0];
+  assert.equal((await b.sharing.lendClaude(copy)).token, "token-of-max");
+
+  // Host disables the profile in config.json; even before reconcile reaches B, lend and slotClaim are refused without fallback.
+  a.lent.length = 0;
+  a.config.update((raw) => {
+    raw.profiles[0].enabled = false;
+  });
+  await assert.rejects(() => b.sharing.claimBorrowedSlot(copy, "s-disabled"), /disabled on its host/);
+  assert.equal(b.sharing.hasBorrowedSlot("s-disabled"), false);
+  await assert.rejects(() => b.sharing.lendClaude(copy, "token-of-max"), (e: Error) => !/token-of-max/.test(e.message));
+  assert.deepEqual(a.lent, []);
+  await settle(a, b);
+  assert.equal(b.config.raw().profiles[0].enabled, false);
+  assert.equal(b.config.raw().profiles[0].share.hostOff, true);
+  assert.equal(b.sharing.profileView(b.config.raw().profiles[0])?.pausable, undefined);
+
+  await a.sharing.close();
+  await b.sharing.close();
+});
+
+test("HOST_DISABLED evicts borrowed Codex and Agy logins on disk so a later offline retry cannot reuse them", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const CODEX = { id: "plus", name: "ChatGPT Plus", runtime: "codex", access: { kind: "subscription" }, home: "homes/plus", env: {} };
+  const AGY = { id: "gem", name: "Google AI Pro", runtime: "agy", access: { kind: "subscription" }, home: "homes/gem", env: {} };
+  const a = station(cloud, A, () => all, [CODEX, AGY]);
+  const b = station(cloud, B, () => all);
+  all.set(A, a).set(B, b);
+
+  const jwt = (claims: object) => ["{}", JSON.stringify(claims), "s"].map((p) => Buffer.from(p).toString("base64url")).join(".");
+  mkdirSync(join(a.data, "homes", "plus"), { recursive: true });
+  writeFileSync(join(a.data, "homes", "plus", "auth.json"), JSON.stringify({ tokens: { id_token: "id", access_token: jwt({ exp: Math.floor(Date.now() / 1000) + 2 * 86400 }), account_id: "acct", refresh_token: "r" } }));
+  const agyHostHome = join(a.data, "homes", "gem");
+  mkdirSync(join(agyHostHome, "agy", ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(agyToken(agyHostHome), JSON.stringify({ token: { access_token: "agy-live", token_type: "Bearer", refresh_token: "r", expiry: new Date(Date.now() + 57 * 60_000).toISOString(), expires_in: 3599 }, auth_method: "consumer", id_token_email: "lin@example.com" }));
+
+  await a.sharing.shareProfile("plus", true, null);
+  await a.sharing.shareProfile("gem", true, null);
+  await settle(a, b);
+  const cxCopy = b.config.raw().profiles.find((p: any) => p.runtime === "codex");
+  const agyCopy = b.config.raw().profiles.find((p: any) => p.runtime === "agy");
+  const cxHome = join(b.data, cxCopy.home);
+  const agyHome = join(b.data, agyCopy.home);
+
+  // Borrow both while enabled -> files written on B's disk.
+  await b.sharing.lendCodex({ ...cxCopy, home: cxHome }, false);
+  await b.sharing.lendAgy({ ...agyCopy, home: agyHome }, false);
+  assert.equal(existsSync(join(cxHome, "auth.json")), true);
+  assert.equal(existsSync(agyToken(agyHome)), true);
+
+  // Host disables both profiles in config.json without reconcile reaching B yet.
+  a.config.update((raw) => {
+    for (const p of raw.profiles) p.enabled = false;
+  });
+  await assert.rejects(() => b.sharing.lendCodex({ ...cxCopy, home: cxHome }, false), /未能借出/);
+  await assert.rejects(() => b.sharing.lendAgy({ ...agyCopy, home: agyHome }, false), /未能借出/);
+  assert.equal(existsSync(join(cxHome, "auth.json")), false, "HOST_DISABLED must remove borrowed Codex auth.json");
+  assert.equal(existsSync(agyToken(agyHome)), false, "HOST_DISABLED must remove borrowed Agy oauth token");
+
+  // Host then goes offline before reconcile pushes hostOff: transient failures must not fall back to the removed files.
+  all.delete(A);
+  await assert.rejects(() => b.sharing.lendCodex({ ...cxCopy, home: cxHome }, false), /未能借出/);
+  await assert.rejects(() => b.sharing.lendAgy({ ...agyCopy, home: agyHome }, false), /未能借出/);
+
+  await a.sharing.close();
+  await b.sharing.close();
 });

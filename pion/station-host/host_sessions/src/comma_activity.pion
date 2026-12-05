@@ -1,0 +1,162 @@
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+// When the people of this station's workspaces last read a chat, here or on another station of the workspace
+// (station/src/comma/surface.ts `OwnerActivity`), in 30-second buckets: what Comma is told as
+// `capabilities.stillfail_owner_active_at`, so it holds back an ordinary notice while its owner is using still.fail
+// anywhere. A station tells the others its own reads alone (`comma.changed`'s `active`), never what it was told.
+
+// The most forward clock skew of a reading another station tells (surface.ts MAX_PEER_ACTIVE_SKEW_MS).
+let MAX_PEER_ACTIVE_SKEW_MS : Int64 = 300000L
+let MAX_ACTIVE_VIEWERS : Int = 32
+
+struct OwnerActivity {
+  local_by_viewer : Map[String, Int64]
+  mut local_latest : Option[Int64]
+  merged_by_viewer : Map[String, Int64]
+  mut unattributed : Option[Int64]
+  mut merged_latest : Option[Int64]
+  // The workspaces each viewer read in here (the members a workspace's peers are told of).
+  seen_in : Map[String, Array[String]]
+}
+
+fn OwnerActivity::new() -> OwnerActivity {
+  OwnerActivity::{ local_by_viewer: Map::new(), local_latest: None, merged_by_viewer: Map::new(), unattributed: None, merged_latest: None, seen_in: Map::new() }
+}
+
+fn later(prev : Option[Int64], bucket : Int64) -> Bool { match prev { Some(p) => bucket > p; None => true } }
+
+// `bucket` for `key` unless it is not later; the oldest of more than MAX_ACTIVE_VIEWERS let go (`setBoundedMax`).
+fn set_bounded_max(m : Map[String, Int64], key : String, bucket : Int64) -> Bool {
+  if !later(m.get(key), bucket) { return false }
+  m.set(key, bucket)
+  if m.length() > MAX_ACTIVE_VIEWERS {
+    let mut oldest = ""
+    let mut oldest_at = 0L
+    let mut first = true
+    for k in m.keys() {
+      let v = m[k]
+      if first || v < oldest_at { oldest = k; oldest_at = v; first = false }
+    }
+    if oldest != "" && oldest != key { let _ = m.remove(oldest) }
+  }
+  true
+}
+
+fn viewer_key(v : String) -> String { station_common::ascii_lower(v.trim()) }
+
+// A read of a chat here by `viewer` (none: not known who) at `at`, in workspace `ws`; true when what is known moved on.
+fn OwnerActivity::record_local(self : OwnerActivity, viewer : Option[String], at : Int64, ws : String) -> Bool {
+  let bucket = match quantize_owner_active_ms(at) { Some(b) => b; None => return false }
+  let v = match viewer { Some(x) => viewer_key(x); None => "" }
+  let mut moved = false
+  if v != "" {
+    let _ = set_bounded_max(self.local_by_viewer, v, bucket)
+    if set_bounded_max(self.merged_by_viewer, v, bucket) { moved = true }
+    if ws != "" {
+      let wss = self.seen_in.get(v).unwrap_or([])
+      if !wss.contains(ws) { wss.push(ws); self.seen_in.set(v, wss) }
+    }
+  } else if later(self.unattributed, bucket) {
+    self.unattributed = Some(bucket)
+    moved = true
+  }
+  if later(self.local_latest, bucket) { self.local_latest = Some(bucket) }
+  if later(self.merged_latest, bucket) { self.merged_latest = Some(bucket); moved = true }
+  moved
+}
+
+// This station's own reads as another station is told them (`localPayload`), those of `allowed` viewers alone when
+// given; None when there are none to tell.
+fn OwnerActivity::local_payload(self : OwnerActivity, allowed : Option[Array[String]]) -> Option[base_codec::Json] {
+  let latest = match self.local_latest { Some(l) => l; None => return None }
+  match allowed {
+    Some(names) => {
+      let by : Array[(String, base_codec::Json)] = []
+      let mut best = 0L
+      for v in self.local_by_viewer.keys() {
+        if !names.contains(v) { continue }
+        let b = self.local_by_viewer[v]
+        by.push((v, base_codec::json_int64(b)))
+        if b > best { best = b }
+      }
+      if best > 0L { return Some(base_codec::json_obj([("at", base_codec::json_int64(best)), ("byViewer", base_codec::json_obj(by))])) }
+      if self.local_by_viewer.length() == 0 { Some(base_codec::json_obj([("at", base_codec::json_int64(latest))])) } else { None }
+    }
+    None => {
+      if self.local_by_viewer.length() == 0 { return Some(base_codec::json_obj([("at", base_codec::json_int64(latest))])) }
+      let by : Array[(String, base_codec::Json)] = []
+      for v in self.local_by_viewer.keys() { by.push((v, base_codec::json_int64(self.local_by_viewer[v]))) }
+      Some(base_codec::json_obj([("at", base_codec::json_int64(latest)), ("byViewer", base_codec::json_obj(by))]))
+    }
+  }
+}
+
+// What workspace `ws`'s other stations are told: the reads here of those who read in it.
+fn OwnerActivity::payload_for(self : OwnerActivity, ws : String) -> Option[base_codec::Json] {
+  let names : Array[String] = []
+  for v in self.seen_in.keys() { if self.seen_in[v].contains(ws) { names.push(v) } }
+  self.local_payload(Some(names))
+}
+
+// What another station of the workspace told of its own reads (`mergePeer`); true when what is known moved on.
+fn OwnerActivity::merge_peer(self : OwnerActivity, raw : base_codec::Json, now : Int64) -> Bool {
+  let fields = match raw { Obj(fs) => fs; _ => return false }
+  let obj = base_codec::json_obj(fields)
+  let most = if now > 0L { Some(now + MAX_PEER_ACTIVE_SKEW_MS) } else { None }
+  let accept = fn(v : Option[base_codec::Json]) -> Option[Int64] {
+    let at = match v { Some(Num(d, _)) => if d >= 9.2e18 { return None } else { d.to_int64() }; _ => return None }
+    let bucket = quantize_owner_active_ms(at)?
+    match most { Some(m) if bucket > m => None; _ => Some(bucket) }
+  }
+  let mut moved = false
+  let by = base_codec::json_get(obj, "byViewer")
+  let has_by = match by { Some(Obj(_)) => true; _ => false }
+  match by {
+    Some(Obj(entries)) => {
+      let mut seen = 0
+      for e in entries {
+        seen = seen + 1
+        if seen > MAX_ACTIVE_VIEWERS { break }
+        let (k, v) = e
+        let viewer = viewer_key(k)
+        if viewer == "" { continue }
+        let bucket = match accept(Some(v)) { Some(b) => b; None => continue }
+        if set_bounded_max(self.merged_by_viewer, viewer, bucket) { moved = true }
+        if later(self.merged_latest, bucket) { self.merged_latest = Some(bucket); moved = true }
+      }
+    }
+    _ => ()
+  }
+  match accept(base_codec::json_get(obj, "at")) {
+    Some(at) => {
+      if !has_by && later(self.unattributed, at) { self.unattributed = Some(at); moved = true }
+      if later(self.merged_latest, at) { self.merged_latest = Some(at); moved = true }
+    }
+    None => ()
+  }
+  moved
+}
+
+// The latest bucket of `owner` (or of anyone, given none), an unattributed reading counting for every owner (`get`).
+fn OwnerActivity::get(self : OwnerActivity, owner : String) -> Option[Int64] {
+  let o = viewer_key(owner)
+  if o == "" { return self.merged_latest }
+  match (self.merged_by_viewer.get(o), self.unattributed) {
+    (None, u) => u
+    (Some(k), None) => Some(k)
+    (Some(k), Some(u)) => Some(if k >= u { k } else { u })
+  }
+}
+
+// The workspaces this station joined in full (state.ts `fullMemberships`, its home apart): none a rig of.
+fn joined_workspaces(data : String) -> Array[String] {
+  let out : Array[String] = []
+  let cloud = match station_sys::read_file_strict(data + "/mesh/cloud.json") { Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => return out }; Err(_) => return out }
+  match prop(cloud, "joined") {
+    Arr(members) => { for m in members { let ws = field(m, "workspace"); if ws != "" && matches_null(prop(m, "rig")) && !out.contains(ws) { out.push(ws) } } }
+    _ => ()
+  }
+  out
+}

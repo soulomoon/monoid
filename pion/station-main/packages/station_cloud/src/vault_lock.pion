@@ -47,9 +47,12 @@ pub fn PersonalLockSources::empty() -> PersonalLockSources {
 struct FoldedPerson {
   genesis : String
   head : String
-  at : Int64
+  non_removal_at : Int64
+  genesis_at : Int64
   chain : Array[form::Json]
   devices : Array[lock::PersonDevice]
+  recovery_pubs : form::OrderedMap[String]
+  recovery_succeeds : form::OrderedMap[Array[lock::PersonSucceed]]
 }
 
 fn sub_of_chain(chain : Array[form::Json]) -> Option[String] {
@@ -78,20 +81,45 @@ fn fold_one_person(
     Ok(v) => v
     Err(_) => return None
   }
-  let last_at : Int64 = if chain.length() > 0 {
-    match form::json_field(Some(chain[chain.length() - 1]), "at") {
+  let genesis_at : Int64 = if chain.length() > 0 {
+    match form::json_field(Some(chain[0]), "at") {
       Some(form::Json::Num(n)) => n.to_int64()
       _ => 0.to_int64()
     }
   } else {
     0.to_int64()
   }
+  // Track the newest non-`device.remove` entry timestamp so a late revocation pushed onto a retired root cannot
+  // outrank a newer replacement root in the no-vault/no-box fallback.
+  let mut non_removal_at : Int64 = genesis_at
+  let mut ei = 0
+  while ei < chain.length() {
+    let is_remove = match form::json_field(Some(chain[ei]), "kind") {
+      Some(form::Json::Str("device.remove")) => true
+      _ => false
+    }
+    if !is_remove {
+      match form::json_field(Some(chain[ei]), "at") {
+        Some(form::Json::Num(n)) => {
+          let t = n.to_int64()
+          if t > non_removal_at {
+            non_removal_at = t
+          }
+        }
+        _ => ()
+      }
+    }
+    ei = ei + 1
+  }
   Some(FoldedPerson::{
     genesis: genesis,
     head: p.head,
-    at: last_at,
+    non_removal_at: non_removal_at,
+    genesis_at: genesis_at,
     chain: chain,
     devices: p.devices.values(),
+    recovery_pubs: p.recovery_pubs,
+    recovery_succeeds: p.recovery_succeeds,
   })
 }
 
@@ -101,6 +129,7 @@ fn bare_lock_state(
   devices : form::OrderedMap[lock::Device],
   sign_keys : form::OrderedMap[Array[String]],
   persons : form::OrderedMap[String],
+  extra_devices : Array[(lock::Device, Array[String])] = [],
 ) -> lock::LockState {
   let signed : form::OrderedMap[Bool] = form::OrderedMap::new()
   let ds = devices.values()
@@ -108,6 +137,11 @@ fn bare_lock_state(
   while i < ds.length() {
     signed.set(ds[i].sub, true)
     i = i + 1
+  }
+  let mut ei = 0
+  while ei < extra_devices.length() {
+    signed.set(extra_devices[ei].0.sub, true)
+    ei = ei + 1
   }
   lock::LockState::{
     ws: ws,
@@ -120,6 +154,7 @@ fn bare_lock_state(
     members: members,
     devices: devices,
     sign_keys: sign_keys,
+    extra_devices: extra_devices,
     passkeys: form::OrderedMap::new(),
     signed: signed,
     stations: form::OrderedMap::new(),
@@ -138,18 +173,29 @@ fn lock_of_one(ws : String, sub : String, f : FoldedPerson) -> lock::LockState {
   let mut i = 0
   while i < f.devices.length() {
     let d = f.devices[i]
+    let sign_key = match d.sign_key {
+      Some(k) => Some(k)
+      None => match devices.get(d.id) {
+        Some(existing) => existing.sign_key
+        None => None
+      }
+    }
     devices.set(d.id, lock::Device::{
       id: d.id,
       sub: sub,
       kind: "app",
       label: d.label,
-      sign_key: d.sign_key,
+      sign_key: sign_key,
       endpoints: None,
       exp: None,
       by: None,
       own: true,
     })
-    sign_keys.set(d.id, d.sign_keys)
+    let merged = match sign_keys.get(d.id) {
+      Some(prev) => merge_unique_strings(prev, d.sign_keys)
+      None => d.sign_keys
+    }
+    sign_keys.set(d.id, merged)
     i = i + 1
   }
   let persons : form::OrderedMap[String] = form::OrderedMap::new()
@@ -194,6 +240,265 @@ fn log_has_device(f : FoldedPerson, dev_id : String) -> Bool {
   false
 }
 
+fn recovery_ws_tag(sub : String, ws : String) -> String {
+  station_rules_bridge::sha256_hex_str("stillfail-person-recovery-ws/1:" + sub + ":" + ws)
+}
+
+/// Build the verified 24-word recovery succession graph for `(sub, ws)` and return `(winner, component)`
+/// over the full undirected connected component containing `base` (confluent from any starting `base`).
+fn succession_result(
+  ws : String,
+  sub : String,
+  logs : Array[FoldedPerson],
+  base : FoldedPerson,
+) -> (FoldedPerson, Array[FoldedPerson]) {
+  let t = recovery_ws_tag(sub, ws)
+  let by_gen : Map[String, FoldedPerson] = Map::new()
+  let mut li = 0
+  while li < logs.length() {
+    by_gen.set(logs[li].genesis, logs[li])
+    li = li + 1
+  }
+  let out_edges : Map[String, Array[(String, Int64)]] = Map::new()
+  let in_edges : Map[String, Array[String]] = Map::new()
+  let mut edge_count = 0
+  let mut yi = 0
+  while yi < logs.length() {
+    let y = logs[yi]
+    match y.recovery_pubs.get(t) {
+      Some(y_pub) if y_pub.starts_with("ed25519:") => {
+        match y.recovery_succeeds.get(t) {
+          Some(sucs) => {
+            let mut si = 0
+            while si < sucs.length() {
+              let s = sucs[si]
+              if s.root != y.genesis {
+                match by_gen.get(s.root) {
+                  Some(x) => {
+                    match x.recovery_pubs.get(t) {
+                      Some(x_pub) if x_pub == y_pub => {
+                        let list = match out_edges.get(x.genesis) {
+                          Some(arr) => arr
+                          None => []
+                        }
+                        let s_at = s.at.to_int64()
+                        let mut exists = false
+                        let mut ej = 0
+                        while ej < list.length() {
+                          if list[ej].0 == y.genesis {
+                            if s_at > list[ej].1 {
+                              list[ej] = (y.genesis, s_at)
+                            }
+                            exists = true
+                            break
+                          }
+                          ej = ej + 1
+                        }
+                        if !exists {
+                          list.push((y.genesis, s_at))
+                          out_edges.set(x.genesis, list)
+                          let rev = match in_edges.get(y.genesis) {
+                            Some(arr) => arr
+                            None => []
+                          }
+                          rev.push(x.genesis)
+                          in_edges.set(y.genesis, rev)
+                          edge_count = edge_count + 1
+                        }
+                      }
+                      _ => ()
+                    }
+                  }
+                  None => ()
+                }
+              }
+              si = si + 1
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    yi = yi + 1
+  }
+  if edge_count == 0 {
+    return (base, [base])
+  }
+  // Undirected BFS over `out_edges ∪ in_edges` from `base.genesis` to collect the full connected component.
+  let comp : Map[String, Bool] = Map::new()
+  let comp_list : Array[String] = [base.genesis]
+  let depth : Map[String, Int] = Map::new()
+  let max_at : Map[String, Int64] = Map::new()
+  comp.set(base.genesis, true)
+  depth.set(base.genesis, 0)
+  max_at.set(base.genesis, 0L)
+  let mut qi = 0
+  while qi < comp_list.length() {
+    let u = comp_list[qi]
+    match out_edges.get(u) {
+      Some(es) => {
+        let mut ej = 0
+        while ej < es.length() {
+          let to = es[ej].0
+          if !comp.contains(to) {
+            comp.set(to, true)
+            comp_list.push(to)
+            depth.set(to, 0)
+            max_at.set(to, 0L)
+          }
+          ej = ej + 1
+        }
+      }
+      None => ()
+    }
+    match in_edges.get(u) {
+      Some(prevs) => {
+        let mut pi = 0
+        while pi < prevs.length() {
+          let prev = prevs[pi]
+          if !comp.contains(prev) {
+            comp.set(prev, true)
+            comp_list.push(prev)
+            depth.set(prev, 0)
+            max_at.set(prev, 0L)
+          }
+          pi = pi + 1
+        }
+      }
+      None => ()
+    }
+    qi = qi + 1
+  }
+  let n = comp_list.length()
+  let mut round = 0
+  while round < n {
+    let mut changed = false
+    let mut ui = 0
+    while ui < n {
+      let u = comp_list[ui]
+      let du = depth.get(u).unwrap_or(0)
+      match out_edges.get(u) {
+        Some(es) => {
+          let mut ej = 0
+          while ej < es.length() {
+            let (to, eat) = es[ej]
+            if comp.contains(to) {
+              let cand = if du + 1 < n { du + 1 } else { n }
+              if cand > depth.get(to).unwrap_or(0) {
+                depth.set(to, cand)
+                changed = true
+              }
+              if eat > max_at.get(to).unwrap_or(0L) {
+                max_at.set(to, eat)
+              }
+            }
+            ej = ej + 1
+          }
+        }
+        None => ()
+      }
+      ui = ui + 1
+    }
+    if !changed {
+      break
+    }
+    round = round + 1
+  }
+  let terms : Array[String] = []
+  let mut ti = 0
+  while ti < n {
+    let g = comp_list[ti]
+    let mut has_out = false
+    match out_edges.get(g) {
+      Some(es) => {
+        let mut ej = 0
+        while ej < es.length() {
+          if comp.contains(es[ej].0) {
+            has_out = true
+            break
+          }
+          ej = ej + 1
+        }
+      }
+      None => ()
+    }
+    if !has_out {
+      terms.push(g)
+    }
+    ti = ti + 1
+  }
+  let pick_list = if terms.length() > 0 { terms } else { comp_list }
+  let mut best = match by_gen.get(pick_list[0]) {
+    Some(f) => f
+    None => base
+  }
+  let mut pi = 1
+  while pi < pick_list.length() {
+    match by_gen.get(pick_list[pi]) {
+      Some(cur) => {
+        let cd = depth.get(cur.genesis).unwrap_or(0)
+        let bd = depth.get(best.genesis).unwrap_or(0)
+        let ca = max_at.get(cur.genesis).unwrap_or(0L)
+        let ba = max_at.get(best.genesis).unwrap_or(0L)
+        let better = if cd != bd {
+          cd > bd
+        } else if ca != ba {
+          ca > ba
+        } else if cur.genesis_at != best.genesis_at {
+          cur.genesis_at > best.genesis_at
+        } else {
+          cur.genesis < best.genesis
+        }
+        if better {
+          best = cur
+        }
+      }
+      None => ()
+    }
+    pi = pi + 1
+  }
+  let comp_folded : Array[FoldedPerson] = []
+  let mut ci = 0
+  while ci < n {
+    match by_gen.get(comp_list[ci]) {
+      Some(f) => comp_folded.push(f)
+      None => ()
+    }
+    ci = ci + 1
+  }
+  // Insertion sort component by `(depth desc, genesis_at desc, genesis asc)` matching TS.
+  let mut si = 1
+  while si < comp_folded.length() {
+    let cur = comp_folded[si]
+    let cd = depth.get(cur.genesis).unwrap_or(0)
+    let mut sj = si - 1
+    while sj >= 0 {
+      let prev = comp_folded[sj]
+      let pd = depth.get(prev.genesis).unwrap_or(0)
+      let cur_before = if cd != pd {
+        cd > pd
+      } else if cur.genesis_at != prev.genesis_at {
+        cur.genesis_at > prev.genesis_at
+      } else {
+        cur.genesis < prev.genesis
+      }
+      if !cur_before {
+        break
+      }
+      comp_folded[sj + 1] = prev
+      sj = sj - 1
+    }
+    comp_folded[sj + 1] = cur
+    si = si + 1
+  }
+  (best, comp_folded)
+}
+
+fn advance_by_succession(ws : String, sub : String, logs : Array[FoldedPerson], base : FoldedPerson) -> FoldedPerson {
+  succession_result(ws, sub, logs, base).0
+}
+
 fn choose_person_log(
   ws : String,
   sub : String,
@@ -205,69 +510,88 @@ fn choose_person_log(
   if logs.length() == 1 {
     return logs[0]
   }
-  // 1. Prefer a log that signed an active own vault of `sub`.
-  let mut vi = 0
-  while vi < vaults.length() {
-    let v = vaults[vi]
-    if v.owner == sub && !v.deleted && v.sig_key != "" {
+  let mut base_opt : Option[FoldedPerson] = None
+  // 1. Prefer a log that signed an active own vault of `sub`, then tombstones.
+  let mut pass = 0
+  while pass < 2 && base_opt is None {
+    let want_del = pass == 1
+    let mut vi = 0
+    while vi < vaults.length() && base_opt is None {
+      let v = vaults[vi]
+      if v.owner == sub && v.deleted == want_del && v.sig_key != "" {
+        let mut li = 0
+        while li < logs.length() {
+          if log_has_key(logs[li], v.sig_key) {
+            base_opt = Some(logs[li])
+            break
+          }
+          li = li + 1
+        }
+      }
+      vi = vi + 1
+    }
+    pass = pass + 1
+  }
+  // 2. Else prefer the log verified by the newest box certificate (`at` descending).
+  if base_opt is None {
+    let sorted_boxes : Array[BoxCertSummary] = []
+    let mut bi = 0
+    while bi < boxes.length() {
+      sorted_boxes.push(boxes[bi])
+      bi = bi + 1
+    }
+    let mut si = 1
+    while si < sorted_boxes.length() {
+      let cur = sorted_boxes[si]
+      let mut sj = si - 1
+      while sj >= 0 && sorted_boxes[sj].at < cur.at {
+        sorted_boxes[sj + 1] = sorted_boxes[sj]
+        sj = sj - 1
+      }
+      sorted_boxes[sj + 1] = cur
+      si = si + 1
+    }
+    let mut ci = 0
+    while ci < sorted_boxes.length() && base_opt is None {
+      let cert = sorted_boxes[ci]
       let mut li = 0
       while li < logs.length() {
-        if log_has_key(logs[li], v.sig_key) {
-          return logs[li]
+        if log_has_device(logs[li], cert.device) && cert_ok(lock_of_one(ws, sub, logs[li]), cert) {
+          base_opt = Some(logs[li])
+          break
         }
         li = li + 1
       }
+      ci = ci + 1
     }
-    vi = vi + 1
   }
-  // 2. Else prefer the log verified by the newest box certificate (`at` descending).
-  let sorted_boxes : Array[BoxCertSummary] = []
-  let mut bi = 0
-  while bi < boxes.length() {
-    sorted_boxes.push(boxes[bi])
-    bi = bi + 1
-  }
-  // Insertion sort by `at` descending
-  let mut si = 1
-  while si < sorted_boxes.length() {
-    let cur = sorted_boxes[si]
-    let mut sj = si - 1
-    while sj >= 0 && sorted_boxes[sj].at < cur.at {
-      sorted_boxes[sj + 1] = sorted_boxes[sj]
-      sj = sj - 1
-    }
-    sorted_boxes[sj + 1] = cur
-    si = si + 1
-  }
-  let mut ci = 0
-  while ci < sorted_boxes.length() {
-    let cert = sorted_boxes[ci]
-    let mut li = 0
-    while li < logs.length() {
-      if log_has_device(logs[li], cert.device) && cert_ok(lock_of_one(ws, sub, logs[li]), cert) {
-        return logs[li]
+  // 3. Else pick the newest log by `(non_removal_at, genesis_at, genesis)` descending.
+  let base = match base_opt {
+    Some(b) => b
+    None => {
+      let mut best = logs[0]
+      let mut k = 1
+      while k < logs.length() {
+        let cur = logs[k]
+        let better = cur.non_removal_at > best.non_removal_at ||
+        (cur.non_removal_at == best.non_removal_at && cur.genesis_at > best.genesis_at) ||
+        (cur.non_removal_at == best.non_removal_at && cur.genesis_at == best.genesis_at && cur.genesis >= best.genesis)
+        if better {
+          best = cur
+        }
+        k = k + 1
       }
-      li = li + 1
+      best
     }
-    ci = ci + 1
   }
-  // 3. Else pick the newest log (`at` ascending, take last).
-  let mut best = logs[0]
-  let mut k = 1
-  while k < logs.length() {
-    if logs[k].at >= best.at {
-      best = logs[k]
-    }
-    k = k + 1
-  }
-  best
+  advance_by_succession(ws, sub, logs, base)
 }
 
-fn select_person_logs(
+fn select_person_logs_with_all(
   ws : String,
   sources : PersonalLockSources,
   verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool],
-) -> form::OrderedMap[FoldedPerson] {
+) -> (form::OrderedMap[FoldedPerson], form::OrderedMap[Array[FoldedPerson]]) {
   let by_sub : form::OrderedMap[Array[FoldedPerson]] = form::OrderedMap::new()
   let mut i = 0
   while i < sources.chains.length() {
@@ -297,7 +621,15 @@ fn select_person_logs(
     picked.set(sub, chosen)
     ei = ei + 1
   }
-  picked
+  (picked, by_sub)
+}
+
+fn select_person_logs(
+  ws : String,
+  sources : PersonalLockSources,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool],
+) -> form::OrderedMap[FoldedPerson] {
+  select_person_logs_with_all(ws, sources, verify_fn).0
 }
 
 fn normalize_role(r : Option[String]) -> String {
@@ -335,20 +667,15 @@ fn merge_unique_strings(prev : Array[String], next : Array[String]) -> Array[Str
   out
 }
 
-/// Build the workspace's personal-lock vault `LockState` (`genesis: ""`), 1:1 with `vault-lock.ts`.
-pub fn personal_vault_lock(
+fn build_personal_lock_from_picked(
   ws : String,
   sources : PersonalLockSources,
-  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+  picked : form::OrderedMap[FoldedPerson],
 ) -> lock::LockState {
-  let picked = select_person_logs(ws, sources, verify_fn)
   let members : form::OrderedMap[lock::Member] = form::OrderedMap::new()
   let ensure_member = fn(sub : String) -> Unit {
     if !members.contains(sub) {
-      let email = match sources.member_emails.get(sub) {
-        Some(e) => e
-        None => ""
-      }
+      let email = sources.member_emails.get(sub).unwrap_or("")
       let role = normalize_role(sources.member_roles.get(sub))
       members.set(sub, lock::Member::{ sub: sub, email: email, role: role })
     }
@@ -374,6 +701,7 @@ pub fn personal_vault_lock(
   }
   let devices : form::OrderedMap[lock::Device] = form::OrderedMap::new()
   let sign_keys : form::OrderedMap[Array[String]] = form::OrderedMap::new()
+  let extra_devices : Array[(lock::Device, Array[String])] = []
   let persons : form::OrderedMap[String] = form::OrderedMap::new()
   let p_entries = picked.entries()
   let mut pi = 0
@@ -384,27 +712,106 @@ pub fn personal_vault_lock(
     let mut di = 0
     while di < f.devices.length() {
       let d = f.devices[di]
-      devices.set(d.id, lock::Device::{
-        id: d.id,
-        sub: sub,
-        kind: "app",
-        label: d.label,
-        sign_key: d.sign_key,
-        endpoints: None,
-        exp: None,
-        by: None,
-        own: true,
-      })
-      let merged = match sign_keys.get(d.id) {
-        Some(prev) => merge_unique_strings(prev, d.sign_keys)
-        None => d.sign_keys
+      match devices.get(d.id) {
+        None => {
+          devices.set(d.id, lock::Device::{
+            id: d.id,
+            sub: sub,
+            kind: "app",
+            label: d.label,
+            sign_key: d.sign_key,
+            endpoints: None,
+            exp: None,
+            by: None,
+            own: true,
+          })
+          sign_keys.set(d.id, d.sign_keys)
+        }
+        Some(existing) if existing.sub == sub => {
+          let sign_key = match d.sign_key {
+            Some(k) => Some(k)
+            None => existing.sign_key
+          }
+          devices.set(d.id, lock::Device::{
+            id: d.id,
+            sub: sub,
+            kind: "app",
+            label: d.label,
+            sign_key: sign_key,
+            endpoints: None,
+            exp: None,
+            by: None,
+            own: true,
+          })
+          let merged = match sign_keys.get(d.id) {
+            Some(prev) => merge_unique_strings(prev, d.sign_keys)
+            None => d.sign_keys
+          }
+          sign_keys.set(d.id, merged)
+        }
+        Some(_) => {
+          let mut found_idx = -1
+          let mut xi = 0
+          while xi < extra_devices.length() {
+            if extra_devices[xi].0.id == d.id && extra_devices[xi].0.sub == sub {
+              found_idx = xi
+              break
+            }
+            xi = xi + 1
+          }
+          if found_idx >= 0 {
+            let (prev_dev, prev_ks) = extra_devices[found_idx]
+            let sign_key = match d.sign_key {
+              Some(k) => Some(k)
+              None => prev_dev.sign_key
+            }
+            extra_devices[found_idx] = (
+              lock::Device::{
+                id: d.id,
+                sub: sub,
+                kind: "app",
+                label: d.label,
+                sign_key: sign_key,
+                endpoints: None,
+                exp: None,
+                by: None,
+                own: true,
+              },
+              merge_unique_strings(prev_ks, d.sign_keys),
+            )
+          } else {
+            extra_devices.push((
+              lock::Device::{
+                id: d.id,
+                sub: sub,
+                kind: "app",
+                label: d.label,
+                sign_key: d.sign_key,
+                endpoints: None,
+                exp: None,
+                by: None,
+                own: true,
+              },
+              d.sign_keys,
+            ))
+          }
+        }
       }
-      sign_keys.set(d.id, merged)
       di = di + 1
     }
     pi = pi + 1
   }
-  bare_lock_state(ws, members, devices, sign_keys, persons)
+  bare_lock_state(ws, members, devices, sign_keys, persons, extra_devices=extra_devices)
+}
+
+/// Build the workspace's personal-lock vault `LockState` (`genesis: ""`), 1:1 with `vault-lock.ts`.
+pub fn personal_vault_lock(
+  ws : String,
+  sources : PersonalLockSources,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> lock::LockState {
+  let picked = select_person_logs(ws, sources, verify_fn)
+  build_personal_lock_from_picked(ws, sources, picked)
 }
 
 /// Selected personal chain per member `sub` outside security mode.
@@ -420,6 +827,65 @@ pub fn personal_vault_chains(
   while i < entries.length() {
     let (sub, f) = entries[i]
     out.set(sub, f.chain)
+    i = i + 1
+  }
+  out
+}
+
+/// Non-chosen chains in each member's connected 24-word recovery succession component outside security mode
+/// (`GET /vault/boxes` `chainPaths`), 1:1 with `vault-lock.ts` `personalVaultChainPaths`.
+pub fn personal_vault_chain_paths(
+  ws : String,
+  sources : PersonalLockSources,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Map[String, Array[Array[form::Json]]] {
+  let (picked, by_sub) = select_person_logs_with_all(ws, sources, verify_fn)
+  let out : Map[String, Array[Array[form::Json]]] = Map::new()
+  let entries = picked.entries()
+  let mut i = 0
+  while i < entries.length() {
+    let (sub, winner) = entries[i]
+    match by_sub.get(sub) {
+      Some(of) if of.length() > 1 => {
+        let (_, comp) = succession_result(ws, sub, of, winner)
+        let extras : Array[Array[form::Json]] = []
+        let mut ci = 0
+        while ci < comp.length() && extras.length() < 32 {
+          if comp[ci].genesis != winner.genesis {
+            extras.push(comp[ci].chain)
+          }
+          ci = ci + 1
+        }
+        if extras.length() > 0 {
+          out.set(sub, extras)
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// All valid kept personal-lock chains of `sub` on this station outside security mode (`GET /vault/boxes` `ownChains`).
+pub fn personal_own_vault_chains(
+  sources : PersonalLockSources,
+  target_sub : String,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Array[Array[form::Json]] {
+  let out : Array[Array[form::Json]] = []
+  let mut i = 0
+  while i < sources.chains.length() {
+    let (gen, chain) = sources.chains[i]
+    match sub_of_chain(chain) {
+      Some(sub) if sub == target_sub => {
+        match fold_one_person(gen, chain, sub, verify_fn) {
+          Some(f) => out.push(f.chain)
+          None => ()
+        }
+      }
+      _ => ()
+    }
     i = i + 1
   }
   out

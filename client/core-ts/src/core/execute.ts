@@ -34,7 +34,7 @@ export const hooks: {
   enrolled?: (inner: Inner, sub: string, workspace: string, made: unknown) => Effect.Effect<unknown, CoreError>;
   /// A station refused this device for the workspace lock (what to say of it); why a station is not asked now
   /// (views/lock.ts).
-  lockRefused?: (inner: Inner, workspace: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown }) => CoreError | null;
+  lockRefused?: (inner: Inner, workspace: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown; why?: unknown }) => CoreError | null;
   lockWaiting?: (inner: Inner, workspace: string, station: string) => CoreError | null;
   /// A member about to be taken out of a workspace or given another role, or a station taken out: so in its lock
   /// first, by this device's signature where it signs there (views/lock.ts).
@@ -46,6 +46,10 @@ export const hooks: {
   added?: (inner: Inner, sub: string, workspace: string, role: string, answer: unknown) => Effect.Effect<unknown, CoreError>;
   /// A new device's connection, met face to face (views/pair.ts).
   lockPair?: (inner: Inner, connection: import("../iroh.ts").IrohConnection) => void;
+  /// Non-blocking sign-out barrier + local unclaimed pre-reg cleanup + background station DELETE.
+  signOutPreReg?: (inner: Inner, sub: string) => void;
+  /// Block new pre-reg publishes before `DELETE /v1/me` and return a release callback if deletion fails.
+  beforeDeleteAccountPreReg?: (inner: Inner, sub: string) => () => void;
 } = {};
 
 /// What a write to still.fail cloud changes of a workspace's roster, as its lock has one: a member out, a member's
@@ -105,7 +109,8 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
       case "authComplete":
         return Effect.map(inner.accounts.completeSignIn(call.query), ([account, returnTo]) => ({ account, return_to: returnTo }));
       case "wake": {
-        const wake = new Wake(inner.host.nowMs(), Math.max(call.away, 0), call.network && !call.retry, call.retry);
+        const target = call.station !== null && call.station.length > 0 ? call.station : null;
+        const wake = new Wake(inner.host.nowMs(), Math.max(call.away, 0), call.network && !call.retry, call.retry, target);
         // What is asked again as the wake fails what was under way goes on new connections.
         if (wake.suspectsConnections()) inner.host.resetConnections();
         inner.wakes.wake(wake);
@@ -115,6 +120,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
         span.set("stillfail.away_ms", Math.round(wake.away));
         if (wake.network) span.set("stillfail.network", true);
         if (wake.retry) span.set("stillfail.retry", true);
+        if (wake.target !== null) span.set("stillfail.station", wake.target);
         span.set("stillfail.reset", wake.suspectsConnections());
         span.end();
         return Effect.succeed({});
@@ -154,9 +160,12 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
           span.end();
           return Effect.succeed(null);
         }
-        // (the app's first page shown, how long from its splash: app.first_page, beside core.start)
-        if (call.metricKind === "first_page") {
-          const span = inner.tracer.always("app.first_page", Kind.Internal);
+        // (the app's first page shown, how long from its splash: app.first_page, beside core.start; where it was let in
+        // before what it shows was there, `expired`, that came later: app.first_page_ready; a chat opened, from its
+        // page entered till its words show or it is left: ui.chat_open)
+        if (call.metricKind === "first_page" || call.metricKind === "first_page_ready" || call.metricKind === "chat_open") {
+          const name = call.metricKind === "first_page" ? "app.first_page" : call.metricKind === "first_page_ready" ? "app.first_page_ready" : "ui.chat_open";
+          const span = inner.tracer.always(name, Kind.Internal);
           span.set("stillfail.duration_ms", Math.round(call.durationMs));
           for (const [k, v] of Object.entries(call.attrs)) span.set(`stillfail.${k}`, v);
           // (from the core's own first step to now, the page shown just before, this told behind whatever the core was
@@ -184,18 +193,38 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
       case "clientShown":
         inner.useCounts.shown(call.page);
         return Effect.succeed({});
+      // (on a cellular network as on any: no transcript is read but those shown, sync.ts `#transcriptSpared`)
       case "clientNetwork":
-        inner.stations.spare(call.cellular);
         return Effect.succeed({});
       case "clientSyncAuth":
         return Effect.succeed(null);
       case "signOut":
-        return Effect.as(inner.accounts.signOut(call.account), null);
+        return Effect.as(
+          Effect.andThen(
+            Effect.sync(() => void hooks.signOutPreReg?.(inner, call.account)),
+            inner.accounts.signOut(call.account),
+          ),
+          null,
+        );
       // The account deleted in the cloud (DELETE /v1/me), then forgotten here as signing out does.
+      // Barrier stops concurrent pre-reg PUTs before the cloud call; on cloud failure the barrier is released so
+      // unclaimed keys remain retryable; on success local slot is cleared immediately and station DELETEs are forked.
       case "deleteAccount":
-        return Effect.as(Effect.andThen(inner.provider.request(call.account, "DELETE", "/v1/me", null), inner.accounts.signOut(call.account)), null);
+        return Effect.gen(function* () {
+          const release = hooks.beforeDeleteAccountPreReg?.(inner, call.account);
+          const del = yield* Effect.result(inner.provider.request(call.account, "DELETE", "/v1/me", null));
+          if (del._tag === "Failure") {
+            release?.();
+            return yield* Effect.fail(del.failure);
+          }
+          hooks.signOutPreReg?.(inner, call.account);
+          yield* inner.accounts.signOut(call.account);
+          return null;
+        });
       case "pushKey":
         return inner.provider.pushKey();
+      case "hubConnect":
+        return inner.hubConnectors.run(call.op);
       case "op":
         if ("cloud" in call.op.target) {
           const op = call.op;
@@ -274,7 +303,6 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
         return Effect.try({
           try: () => {
             prefs.device(inner.data, call.facts);
-            inner.stations.refreshSparing();
             const app = isObject(call.facts) ? call.facts.app : undefined;
             if (typeof app === "string") inner.deviceApp = app;
             inner.adb.deviceTold();

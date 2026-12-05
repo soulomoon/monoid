@@ -1,0 +1,648 @@
+import "adb_proto"
+import "adb_wire_proto"
+import "base_codec"
+import "crypto"
+import "grant_proto"
+import "host_devices"
+import "host_runtime"
+import "rig_proto"
+import "rig_signed_proto"
+import "rig_use_proto"
+
+extern "C" fn hd_set_sockbuf(fd : Int, bytes : Int) -> Int
+extern "C" fn hd_shutdown_wr(fd : Int) -> Int
+extern "C" fn hd_mkdir_p(dir : Ptr) -> Int
+
+fn temp_db_path(w : World, tag : String) -> String {
+  "/tmp/host_devices_int_" + host_devices::os_self_pid().to_string() + "_" + tag + "_" + clock_now_ms(w).to_string() + ".db"
+}
+
+fn cleanup_db(w : World, path : String) -> Unit {
+  let _ = fs_remove(w, path)
+  let _ = fs_remove(w, path + "-wal")
+  let _ = fs_remove(w, path + "-shm")
+}
+
+fn bytes_to_hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 255
+    sb.write_string(digits.slice((v >> 4) & 15, ((v >> 4) & 15) + 1))
+    sb.write_string(digits.slice(v & 15, (v & 15) + 1))
+  }
+  sb.to_string()
+}
+
+fn loopback_pair(w : World) -> (Int, Int) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen loopback")
+  let port = tcp_local_port(w, lfd)
+  let cfd = tcp_connect(w, "127.0.0.1", port)
+  debug_assert(cfd >= 0, "connect loopback")
+  let sfd = tcp_accept(w, lfd)
+  debug_assert(sfd >= 0, "accept loopback")
+  tcp_close(w, lfd)
+  (cfd, sfd)
+}
+
+fn start_echo_server(w : World, s : Scope, token : host_runtime::CancelToken) -> Int {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen echo")
+  let port = tcp_local_port(w, lfd)
+  let _ = tcp_set_nonblock(w, lfd, true)
+  spawn(s, fn() -> Unit {
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+    let r = match opened {
+      Ok(v) => v
+      Err(_) => { tcp_close(w, lfd); return }
+    }
+    let _ = r.add(w, lfd, 1, 1)
+    scope(w, fn(inner : Scope) -> Unit {
+      while !host_runtime::cancelled(token) {
+        let batch = match r.wait(w, 200) {
+          Ok(b) => b
+          Err(_) => break
+        }
+        let mut stop = false
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Cancelled => stop = true
+            host_runtime::Ready::Timeout => ()
+            host_runtime::Ready::Source(_, _) => {
+              while !host_runtime::cancelled(token) {
+                let c = tcp_accept(w, lfd)
+                if c < 0 { break }
+                let _ = tcp_set_nonblock(w, c, true)
+                spawn(inner, fn() -> Unit {
+                  let conn_r_res : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+                  match conn_r_res {
+                    Ok(cr) => {
+                      let _ = cr.add(w, c, 1, 1)
+                      while !host_runtime::cancelled(token) {
+                        let cbatch = match cr.wait(w, 200) {
+                          Ok(b) => b
+                          Err(_) => break
+                        }
+                        let mut cstop = false
+                        for cev in cbatch {
+                          match cev {
+                            host_runtime::Ready::Cancelled => cstop = true
+                            host_runtime::Ready::Timeout => ()
+                            host_runtime::Ready::Source(_, _) => {
+                              let sb = StringBuilder()
+                              let n = tcp_read_nb(w, c, sb, 4096)
+                              if n > 0 {
+                                if host_devices::write_all_nosig(w, c, sb.to_string(), token, 5000).is_err() {
+                                  cstop = true
+                                }
+                              } else if n == 0 || n != -2 {
+                                cstop = true
+                              }
+                            }
+                          }
+                          if cstop { break }
+                        }
+                        if cstop { break }
+                      }
+                      cr.close(w)
+                    }
+                    Err(_) => ()
+                  }
+                  tcp_close(w, c)
+                })
+              }
+            }
+          }
+          if stop { break }
+        }
+        if stop { break }
+      }
+    })
+    r.close(w)
+    tcp_close(w, lfd)
+  })
+  port
+}
+
+fn read_line_blocking(w : World, fd : Int) -> String {
+  let sb = StringBuilder()
+  while true {
+    let ch = tcp_read(w, fd, 1)
+    if ch.length() == 0 { break }
+    if ch == "\n" { break }
+    sb.write_string(ch)
+  }
+  sb.to_string()
+}
+
+// Mock phone PhoneTransport endpoint implementing BOTH:
+// - ADB tunnel handshake (`station/src/adb/link.ts:582`): reads `{"tunnel":"connect"}\n`, writes `{"ok":true}\n`, then echoes ADB bytes;
+// - `phone_send` fetch protocol (`station/src/adb/send.ts:48`): reads `{"fetch":{"key","name","size"}}\n`, verifies staged file via
+//   `read_staged_part`, sends `{"at":...}\n` progress and `{"path":"/sdcard/Download/..."}` receipt (or stalls if `stall_fetch == 1`).
+fn start_mock_phone_transport(
+  w : World,
+  s : Scope,
+  token : host_runtime::CancelToken,
+  ws_dir : String,
+  stall_fetch : AtomicInt,
+) -> Int {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen mock phone")
+  let port = tcp_local_port(w, lfd)
+  let _ = tcp_set_nonblock(w, lfd, true)
+  let ws_copy = ws_dir.slice(0, ws_dir.length())
+  spawn(s, fn() -> Unit {
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+    let r = match opened {
+      Ok(v) => v
+      Err(_) => { tcp_close(w, lfd); return }
+    }
+    let _ = r.add(w, lfd, 1, 1)
+    scope(w, fn(inner : Scope) -> Unit {
+      while !host_runtime::cancelled(token) {
+        let batch = match r.wait(w, 200) {
+          Ok(b) => b
+          Err(_) => break
+        }
+        let mut stop = false
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Cancelled => stop = true
+            host_runtime::Ready::Timeout => ()
+            host_runtime::Ready::Source(_, _) => {
+              while !host_runtime::cancelled(token) {
+                let c = tcp_accept(w, lfd)
+                if c < 0 { break }
+                let _ = tcp_set_nonblock(w, c, false)
+                let local_ws = ws_copy.slice(0, ws_copy.length())
+                spawn(inner, fn() -> Unit {
+                  let head = read_line_blocking(w, c)
+                  if head.contains("\"tunnel\"") {
+                    let open_req = match adb_wire_proto::AdbTunnelOpen::from_json(head) {
+                      Ok(v) => v
+                      Err(_) => { tcp_close(w, c); return }
+                    }
+                    if open_req.tunnel != "connect" {
+                      let _ = tcp_write(w, c, "{\"error\":\"unknown tunnel\"}\n")
+                      tcp_close(w, c)
+                      return
+                    }
+                    let _ = tcp_write(w, c, "{\"ok\":true}\n")
+                    while !host_runtime::cancelled(token) {
+                      let data = tcp_read(w, c, 4096)
+                      if data.length() == 0 { break }
+                      let _ = tcp_write(w, c, data)
+                    }
+                  } else if head.contains("\"fetch\"") {
+                    let fenv = match adb_wire_proto::PhoneFetchEnvelope::from_json(head) {
+                      Ok(v) => v
+                      Err(_) => { tcp_close(w, c); return }
+                    }
+                    if stall_fetch.load() != 0 {
+                      let sr_res : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+                      match sr_res {
+                        Ok(sr) => {
+                          let _ = sr.wait(w, 5000)
+                          sr.close(w)
+                        }
+                        Err(_) => ()
+                      }
+                      tcp_close(w, c)
+                      return
+                    }
+                    let staged_path = local_ws + "/uploads/" + fenv.fetch.name
+                    match host_devices::read_staged_part(staged_path, 0L, 16) {
+                      Ok(chunk) => {
+                        if chunk.length() == 16 {
+                          let _ = tcp_write(w, c, "{\"at\":16}\n")
+                          let _ = tcp_write(w, c, "{\"path\":\"/sdcard/Download/" + fenv.fetch.name + "\"}\n")
+                        } else {
+                          let _ = tcp_write(w, c, "{\"error\":\"short staged part\"}\n")
+                        }
+                      }
+                      Err(e) => {
+                        let _ = tcp_write(w, c, "{\"error\":\"" + e + "\"}\n")
+                      }
+                    }
+                  }
+                  tcp_close(w, c)
+                })
+              }
+            }
+          }
+          if stop { break }
+        }
+        if stop { break }
+      }
+    })
+    r.close(w)
+    tcp_close(w, lfd)
+  })
+  port
+}
+
+fn parse_port_from_serial(serial : String) -> Int {
+  let parts = serial.split(":")
+  let s = parts[parts.length() - 1]
+  let mut n = 0
+  for i in 0..<s.length() { n = n * 10 + (s.code_unit_at(i) - 48) }
+  n
+}
+
+fn test_half_close_tunnel_handshake_and_offer_isolation(w : World) -> Unit {
+  let db = temp_db_path(w, "halfclose")
+  let token = host_runtime::CancelToken::new()
+  let stall = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let phone_transport_port = start_mock_phone_transport(w, s, token, "/tmp", stall)
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-1", self_pid: host_devices::os_self_pid() },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let (cfd1, sfd1) = loopback_pair(w)
+    let env = adb_proto::AdbHeadEnvelope::{
+      adb: adb_proto::AdbShareAsk::{
+        op: adb_proto::AdbOp::Share,
+        phone: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        device: Some("Pixel 9"),
+        android: Some("15"),
+        package_name: Some("fail.still.app"),
+        adbd: Some(true),
+        pair: Some(false),
+        connect: Some(37123),
+        code: None,
+      },
+    }
+    let req_line = env.to_json() + "\n"
+    debug_assert(tcp_write(w, cfd1, req_line) == req_line.length(), "write head.adb share")
+    debug_assert(hd_shutdown_wr(cfd1) == 0, "client SHUT_WR half-close")
+
+    let res1 = match svc.share_phone(sfd1, "phone-1", "lin@example.com", "Lin", "ws-1", "127.0.0.1", phone_transport_port) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, "share_phone failed: " + e); return }
+    }
+    let phone_port1 = parse_port_from_serial(res1.serial)
+    debug_assert(phone_port1 > 0, "real bound phone listener port")
+    debug_assert(read_line_blocking(w, cfd1).contains("\"status\":200"), "200 ndjson head")
+    let ev1 = match adb_proto::AdbStateEvent::from_json(read_line_blocking(w, cfd1)) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    debug_assert(ev1.adb == "connected" && ev1.serial == res1.serial, "initial state event")
+
+    // Connect to the phone's real listener port -> performs `{"tunnel":"connect"}\n` + `{"ok":true}\n` handshake -> echoes ADB bytes!
+    let pconn = tcp_connect(w, "127.0.0.1", phone_port1)
+    debug_assert(pconn >= 0, "connect real phone port")
+    debug_assert(tcp_write(w, pconn, "adbd-ok") == 7 && tcp_read(w, pconn, 32) == "adbd-ok", "tunnel handshake + ADB echo works")
+    tcp_close(w, pconn)
+
+    // Re-share same phone_key (offer #2): stale transport-close callback for offer #1 MUST NOT retire offer #2!
+    let (cfd2, sfd2) = loopback_pair(w)
+    debug_assert(tcp_write(w, cfd2, req_line) == req_line.length(), "write offer #2")
+    debug_assert(hd_shutdown_wr(cfd2) == 0, "offer #2 SHUT_WR")
+    let res2 = match svc.share_phone(sfd2, "phone-1", "lin@example.com", "Lin", "ws-1", "127.0.0.1", phone_transport_port) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, "share_phone #2 failed: " + e); return }
+    }
+    debug_assert(res2.offer_id != res1.offer_id, "distinct offer_id")
+    let _ = read_line_blocking(w, cfd2)
+    let _ = read_line_blocking(w, cfd2)
+    tcp_close(w, cfd1)
+
+    // Late callback for offer #1 is ignored; offer #2 stays online!
+    debug_assert(svc.notify_phone_transport_closed("phone-1", res1.offer_id, 0).is_ok(), "stale offer #1 close ignored")
+    debug_assert(svc.list_phones_json().contains("Pixel 9"), "offer #2 survives stale offer #1 close")
+
+    // Transport close for current offer #2 retires immediately!
+    debug_assert(svc.notify_phone_transport_closed("phone-1", res2.offer_id, 0).is_ok(), "current offer #2 close")
+    debug_assert(svc.list_phones_json() == "[]", "offer #2 retired immediately")
+    debug_assert(tcp_read(w, cfd2, 64) == "", "peer sees EOF on transport close")
+    tcp_close(w, cfd2)
+
+    // Item 7: Reconnect the same phone 20 times in a row -> retired Mailbox FDs MUST be reclaimed (no FD leak)!
+    let fds_before = host_devices::os_count_open_fds()
+    for _ in 0..<20 {
+      let (rc, rs) = loopback_pair(w)
+      debug_assert(tcp_write(w, rc, req_line) == req_line.length(), "write reconnect")
+      debug_assert(hd_shutdown_wr(rc) == 0, "reconnect SHUT_WR")
+      let rr = match svc.share_phone(rs, "phone-1", "lin@example.com", "Lin", "ws-1", "127.0.0.1", phone_transport_port) {
+        Ok(v) => v
+        Err(e) => { debug_assert(false, "reconnect share_phone failed: " + e); return }
+      }
+      let _ = read_line_blocking(w, rc)
+      let _ = read_line_blocking(w, rc)
+      debug_assert(svc.notify_phone_transport_closed("phone-1", rr.offer_id, 0).is_ok(), "retire reconnect")
+      let _ = tcp_read(w, rc, 64)
+      tcp_close(w, rc)
+    }
+    // Wait briefly for the final retired worker threads to finish closing their reactors & send ReclaimRetiredPhone.
+    let mut fds_after = host_devices::os_count_open_fds()
+    for _ in 0..<25 {
+      let _ = svc.list_phones_json()
+      fds_after = host_devices::os_count_open_fds()
+      if fds_before < 0 || fds_after <= fds_before + 2 { break }
+      sleep_ms(w, 20)
+    }
+    if fds_before >= 0 && fds_after >= 0 {
+      debug_assert(fds_after - fds_before <= 2, "FD leak across 20 reconnects: before=" + fds_before.to_string() + " after=" + fds_after.to_string())
+    }
+
+    // Item 3 (R4): 20x early handshake failures (non-share op / immediate disconnect) -> zero FD leak!
+    let fds_early_before = host_devices::os_count_open_fds()
+    let non_share_line = "{\"adb\":{\"op\":\"pair\"}}\n"
+    for _ in 0..<20 {
+      let (ec, es) = loopback_pair(w)
+      let _ = tcp_write(w, ec, non_share_line)
+      let _ = hd_shutdown_wr(ec)
+      let _ = svc.share_phone(es, "phone-early", "lin@example.com", "Lin", "ws-1", "127.0.0.1", phone_transport_port)
+      tcp_close(w, ec)
+    }
+    let mut fds_early_after = host_devices::os_count_open_fds()
+    for _ in 0..<25 {
+      let _ = svc.list_phones_json()
+      fds_early_after = host_devices::os_count_open_fds()
+      if fds_early_before < 0 || fds_early_after <= fds_early_before + 2 { break }
+      sleep_ms(w, 20)
+    }
+    if fds_early_before >= 0 && fds_early_after >= 0 {
+      debug_assert(
+        fds_early_after - fds_early_before <= 2,
+        "FD leak across 20 early handshake failures: before=" + fds_early_before.to_string() + " after=" + fds_early_after.to_string(),
+      )
+    }
+
+    svc.stop()
+  })
+  cleanup_db(w, db)
+  io_println(w, "PASS 1: head.adb listener + tunnel handshake + SHUT_WR + offer_id isolation + app code 0 retire")
+}
+
+fn test_fail_closed_and_4tuple_gating(w : World) -> Unit {
+  let db = temp_db_path(w, "gating")
+  let store = match host_devices::DevicesStore::open(db, "ws-alpha") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.upsert_session("sess-alpha", "/nonexistent-ws-dir", Some("ws-alpha"), None).is_ok(), "upsert sess")
+  debug_assert(store.upsert_job("job-1", "sess-alpha", "running", Some(host_devices::os_self_pgid())).is_ok(), "upsert job")
+  let now_ms = clock_now_ms(w)
+  let now_secs = now_ms / 1000L
+  let pending = grant_proto::PhoneRequestRecord::{
+    id: "g-alpha",
+    session: "sess-alpha",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "debug",
+    at: now_secs,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: Some(grant_proto::GrantScope::Hour),
+    exp: None,
+    thread: Some(1L),
+    card_ts: Some("100.1"),
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.create_phone_request(pending).is_ok(), "create pending")
+  let granted = grant_proto::PhoneRequestRecord::{
+    id: "g-alpha",
+    session: "sess-alpha",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "debug",
+    at: now_secs,
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Hour),
+    exp: Some(now_secs + 3600L),
+    thread: Some(1L),
+    card_ts: Some("100.1"),
+    why: None,
+    last_used_at: Some(now_ms),
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.decide_phone_request_atomic(granted, None).is_ok(), "approve grant")
+  debug_assert(
+    store.db.exec("INSERT INTO adb_requests (id, session, owner, status, body) VALUES ('g-bad', 'sess-alpha', 'bad@example.com', 'granted', '{corrupt')").is_ok(),
+    "insert corrupt row",
+  )
+
+  let token = host_runtime::CancelToken::new()
+  let mut stop_start = 0L
+  scope(w, fn(s : Scope) -> Unit {
+    let echo_port = start_echo_server(w, s, token)
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-alpha", self_pid: 999999 },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let bad_door = match svc.open_grant_door("g-bad", "ws-alpha", echo_port, []) {
+      Ok(p) => p
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let cb = tcp_connect(w, "127.0.0.1", bad_door)
+    debug_assert(tcp_read(w, cb, 512).starts_with("FAIL"), "corrupt row door fails closed")
+    tcp_close(w, cb)
+
+    // Exact address-family + full 4-tuple socket probe (`getsockname`/`getpeername`).
+    let door_ok = match svc.open_grant_door("g-alpha", "ws-alpha", echo_port, []) {
+      Ok(p) => p
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let c1 = tcp_connect(w, "127.0.0.1", door_ok)
+    debug_assert(tcp_write(w, c1, "hello-adb") == 9 && tcp_read(w, c1, 64) == "hello-adb", "exact 4-tuple pgid admitted")
+    tcp_close(w, c1)
+
+    debug_assert(store.upsert_job("job-1", "sess-other", "running", Some(host_devices::os_self_pgid())).is_ok(), "move job")
+    let c2 = tcp_connect(w, "127.0.0.1", door_ok)
+    debug_assert(tcp_read(w, c2, 512).starts_with("FAIL"), "wrong session pgid rejected")
+    tcp_close(w, c2)
+
+    // Item 2 (R5): Shutdown race test — connect all 8 clients while `door_ok` is still bound so
+    // `tcp_connect` can never race with port reuse / loopback self-connect after `listen_fd` closes,
+    // then stop the actor immediately while admissions are in flight; elapsed join time is asserted
+    // OUTSIDE `scope(...)` so ALL worker joins are measured!
+    let connected : Channel[Int] = Channel::new(8)
+    for _ in 0..<8 {
+      spawn(s, fn() -> Unit {
+        let rc = tcp_connect(w, "127.0.0.1", door_ok)
+        let _ = connected.send(if rc >= 0 { 1 } else { 0 })
+        if rc >= 0 {
+          let _ = tcp_read(w, rc, 64)
+          tcp_close(w, rc)
+        }
+      })
+    }
+    for _ in 0..<8 {
+      let _ = connected.recv()
+    }
+    stop_start = clock_now_ms(w)
+    svc.stop()
+  })
+  debug_assert(clock_now_ms(w) - stop_start < 1000L, "scope join during concurrent admission must finish in <1s")
+  store.close()
+  cleanup_db(w, db)
+  io_println(w, "PASS 2: fail-closed door + exact address-family 4-tuple jobs(session_key, pgid) gating")
+}
+
+fn test_revoke_and_phone_send_fetch_protocol(w : World) -> Unit {
+  let db = temp_db_path(w, "revoke_send")
+  let ws_dir = "/tmp/host_devices_ws_" + host_devices::os_self_pid().to_string() + "_" + clock_now_ms(w).to_string()
+  let _ = hd_mkdir_p(ws_dir.as_cstr())
+  let _ = ws_dir.length()
+  let rel_name = "rel_payload.bin"
+  let file_path = ws_dir + "/" + rel_name
+  let payload = "0123456789abcdef0123456789abcdef"
+  debug_assert(fs_write(w, file_path, payload).is_ok(), "write test file inside session workspace")
+  // Verify staging respects pre-cancelled CancelToken immediately without leaving .part files!
+  let pre_cancel = host_runtime::CancelToken::new()
+  host_runtime::cancel(pre_cancel)
+  debug_assert(host_devices::stage_phone_send_file(ws_dir, rel_name, "payload.bin", pre_cancel).is_err(), "cancelled staging fails")
+
+  let store = match host_devices::DevicesStore::open(db, "ws-1") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.upsert_session("sess-1", ws_dir, Some("ws-1"), None).is_ok(), "upsert sess")
+  debug_assert(store.upsert_job("job-1", "sess-1", "running", Some(host_devices::os_self_pgid())).is_ok(), "upsert job")
+  store.close()
+
+  let now_secs = clock_now_ms(w) / 1000L
+  let token = host_runtime::CancelToken::new()
+  let stall = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let echo_port = start_echo_server(w, s, token)
+    let phone_transport_port = start_mock_phone_transport(w, s, token, ws_dir, stall)
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-1", self_pid: 999999 },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let send_req = host_devices::PhoneSendRequest::{
+      session_key: "sess-1",
+      owner: "lin@example.com",
+      workspace_dir: ws_dir,
+      file_path: rel_name,
+      file_name: "payload.bin",
+      chunk_size: 16384,
+    }
+    debug_assert(svc.start_phone_send(send_req).is_err(), "phone_send rejects without grant")
+
+    // Share phone + approve grant atomically.
+    let (p_cfd, p_sfd) = loopback_pair(w)
+    let env = adb_proto::AdbHeadEnvelope::{
+      adb: adb_proto::AdbShareAsk::{ op: adb_proto::AdbOp::Share, phone: None, device: Some("Pixel"), android: Some("15"), package_name: None, adbd: Some(true), pair: None, connect: None, code: None },
+    }
+    let _ = tcp_write(w, p_cfd, env.to_json() + "\n")
+    let _ = hd_shutdown_wr(p_cfd)
+    let shared = match svc.share_phone(p_sfd, "ph-1", "lin@example.com", "Lin", "ws-1", "127.0.0.1", phone_transport_port) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let phone_port = parse_port_from_serial(shared.serial)
+    let _ = read_line_blocking(w, p_cfd)
+    let _ = read_line_blocking(w, p_cfd)
+
+    let preq = grant_proto::PhoneRequestRecord::{
+      id: "g-live",
+      session: "sess-1",
+      chat: "CHAT/1",
+      owner: "lin@example.com",
+      reason: "send+adb",
+      at: now_secs,
+      status: grant_proto::GrantStatus::Pending,
+      grant_scope: None,
+      exp: None,
+      thread: Some(42L),
+      card_ts: Some("1.0"),
+      why: None,
+      last_used_at: None,
+      signed: None,
+      link: None,
+      told_link: None,
+    }
+    debug_assert(svc.ask_phone_grant(preq).is_ok(), "ask grant")
+    let dec = grant_proto::PhoneDecideRequest::{ request_id: "g-live", email: "lin@example.com", workspace: "ws-1", grant_scope: Some(grant_proto::GrantScope::Hour), thread: Some(42L), card_n: Some(7L) }
+    debug_assert(svc.decide_phone_grant(dec).is_ok(), "approve grant")
+    debug_assert(svc.register_grant_server_pid("g-live", host_devices::os_self_pid()).is_ok(), "register grant server pid")
+
+    // phone_send stages into `<ws_dir>/uploads/<sha256_16>-payload.bin`, sends `{"fetch":{...}}\n`, reads `{"at":16}` + `{"path":...}` receipt!
+    let h1 = match svc.start_phone_send(send_req) {
+      Ok(h) => h
+      Err(e) => { debug_assert(false, e); return }
+    }
+    match h1.result_chan.recv() {
+      Some(Ok(out)) => {
+        debug_assert(out.saved_path.starts_with("/sdcard/Download/") && out.saved_path.ends_with("-payload.bin"), "phone receipt path")
+        debug_assert(out.last_at == 16L && out.size == payload.length().to_int64(), "progress + size verified")
+      }
+      Some(Err(e)) => debug_assert(false, "phone_send failed: " + e)
+      None => debug_assert(false, "phone_send closed")
+    }
+
+    // CancelToken abort while phone stalls waiting to reply to fetch.
+    stall.store(1)
+    let h2 = match svc.start_phone_send(send_req) {
+      Ok(h) => h
+      Err(e) => { debug_assert(false, e); return }
+    }
+    debug_assert(svc.cancel_phone_send(h2.transfer_id).is_ok(), "cancel phone_send")
+    match h2.result_chan.recv() {
+      Some(Err(msg)) => debug_assert(msg.contains("cancelled"), "cancelled: " + msg)
+      _ => debug_assert(false, "expected cancelled error")
+    }
+
+    // Open BOTH a grant door tunnel AND a phone listener tunnel -> revoke MUST cut BOTH immediately!
+    let door_port = match svc.open_grant_door("g-live", "ws-1", echo_port, []) {
+      Ok(p) => p
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let c_door = tcp_connect(w, "127.0.0.1", door_port)
+    let c_phone = tcp_connect(w, "127.0.0.1", phone_port)
+    debug_assert(tcp_write(w, c_door, "d1") == 2 && tcp_read(w, c_door, 16) == "d1", "door tunnel live")
+    debug_assert(tcp_write(w, c_phone, "p1") == 2 && tcp_read(w, c_phone, 16) == "p1", "phone listener tunnel live")
+
+    debug_assert(svc.revoke_phone_grant("g-live", "lin@example.com", "ws-1").is_ok(), "revoke grant")
+    debug_assert(tcp_read(w, c_door, 16) == "", "door tunnel cut on revoke")
+    debug_assert(tcp_read(w, c_phone, 16) == "", "phone listener tunnel cut on revoke")
+    debug_assert(svc.decide_phone_grant(dec).is_err(), "stale approval rejected after revoke")
+
+    tcp_close(w, c_door)
+    tcp_close(w, c_phone)
+    tcp_close(w, p_cfd)
+    svc.stop()
+  })
+  let _ = fs_remove(w, file_path)
+  cleanup_db(w, db)
+  io_println(w, "PASS 3: phone_send staging+fetch+receipt+cancel & revoke cuts door+phone tunnels")
+}
+
+pub fn main(w : World) -> Int {
+  test_half_close_tunnel_handshake_and_offer_isolation(w)
+  test_fail_closed_and_4tuple_gating(w)
+  test_revoke_and_phone_send_fetch_protocol(w)
+  test_rig_signed_grants_off_actor_dial_reauth_and_mode(w)
+  test_mcp_device_use_station_use_and_cancel(w)
+  test_rig_device_detach_rebind_held_and_linked_cancel(w)
+  test_rig_cloud_json_persistence_isolation_probe_and_leave(w)
+  test_phone_reverse_tunnel_control_plane_revokes_and_fd_hygiene(w)
+  test_phone_r4_cold_start_and_slow_reader_backpressure(w)
+  0
+}

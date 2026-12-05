@@ -1,4 +1,4 @@
-// The MoonBit program in the live locator's worker's place (station/mb, src/locate; sessions/live-locator.ts) finds
+// The reader in the live locator's worker's place (stillfail-pion; sessions/live-locator.ts) finds
 // what live-locator-worker.ts finds, on the same stores and the same transcripts: each runtime's layout (Claude's
 // places, reached through a link too, and a project found elsewhere by a history read; Codex's days, a rollout put
 // away, one a thread said; DeepSeek Harness's versions; Grok Build's; Cursor's and the others'), homes of their own and
@@ -8,17 +8,17 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { rememberCodexRollout, transcriptSources } from "./reference/transcript-paths.ts";
 import { LiveLocator } from "../src/sessions/live-locator.ts";
 import { Store } from "../src/store/store.ts";
 import { Worker } from "node:worker_threads";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 const put = (path: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, ""); };
 
-test("the MoonBit live locator finds what the worker finds", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader's live locator finds what the worker finds", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-live-locator-")), store = Store.open(join(data, "stillfail.db"));
   const own = join(data, "own-home"), linked = join(data, "linked-home"), real = join(data, "real-work");
   const profiles = [{ id: "own", home: own }, { id: "linked", home: linked }, { id: "gone", home: join(data, "no-home") }];

@@ -6,13 +6,14 @@
 // their cause, none.
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { Jobs } from "../src/jobs/jobs.ts";
 import { Remote, written } from "../src/jobs/remote.ts";
 import { platform } from "../src/platform/index.ts";
-import { Store } from "../src/store/store.ts";
+import { MessageWriteBusy, Store } from "../src/store/store.ts";
 import { timeFiles, timeProcesses } from "../src/ops/file-waits.ts";
 import { WAITED_MS } from "../src/ops/waits.ts";
 import { takeQueries } from "../src/store/timed.ts";
@@ -77,8 +78,8 @@ const STATEMENTS = {
   // 98 until #5188 (6810813bf): a session whose model no account enables is kept on its account before each turn, so the
   // pool is not asked to pick and no longer reads each running session's row (hub.ts `running`, `getSession`).
   // 97 until sessions stopped running in sandboxes: a turn no longer reads its session's row to copy its files there.
-  // 96 until the sessions' actors read and wrote their turns, running and sessions' rows themselves, in the MoonBit
-  // program (mb/src/reader/actor_store.mbt): not on this thread. 74 since it marks what it was given delivered there too.
+  // 96 until the sessions' actors read and wrote their turns, running and sessions' rows themselves, in the reader's
+  // program (stillfail-pion): not on this thread. 74 since it marks what it was given delivered there too.
   // 65 since a message that brings its chat back asks whether it is archived by hand (3 each) only of a thread hidden.
   turn: 65,
   toolCall: 4,
@@ -95,7 +96,7 @@ const STATEMENTS = {
   seenTold: 0,
   // 20 before: each tool call asked the session of its token.
   tokenResolved: 0,
-  // None: the MoonBit program reads the transcripts and writes what it found (usage/counter-mb.ts), only told here.
+  // None: the reader reads the transcripts and writes what it found (usage/counter-mb.ts), only told here.
   // (Before it, 16 here: the counter's cursor, the sessions, their runtime sources and one transaction of the calls; and
   // before that a transaction for each transcript, the turns of each part here and a usage record's 11.)
   usageRead: 0,
@@ -103,9 +104,9 @@ const STATEMENTS = {
   // bindings, pin, chats, row, jobs, keeps and work, read here. Now the look is a reader's; here only the archiving of each
   // session it archives: BEGIN, its row and its chat out of the lists, COMMIT, its chats and row for what is told, its
   // last turn as its process is let go (7 each). 24 since what archiving each sets going is counted to its end (its
-  // last turn again as its wait is let go, after a turn of the loop), as where its actor runs in the MoonBit program
+  // last turn again as its wait is let go, after a turn of the loop), as where its actor runs in the reader
   // that all comes after one (sessions/mb-actor.ts): the same work, counted whole, in either.
-  // 21 since the actor reads its last turn and ends its wait in the MoonBit program (actor_store.mbt).
+  // 21 since the actor reads its last turn and ends its wait in the reader.
   autoArchiveLook: 21,
   // The session's thread list, its row and its runtime sessions (afresh.ts `toldResumeLost`): the machine's transcript
   // is looked for by a walk off this thread (read/machine.ts `transcriptOf`), no file of it here.
@@ -128,10 +129,51 @@ test("a transcript growing: read and told, its length gathered, written with the
       await time.adjust(LENGTHS_GATHER_MS);
       await settle();
     });
-    // BEGIN, the two sessions' upserts, COMMIT.
+    // Non-blocking tryWrite: PRAGMA busy_timeout read, =0, one multi-row json_each upsert, restore.
     assert.deepEqual(writtenOnce, { files: 0, processes: 0, statements: STATEMENTS.lengthsWritten });
     assert.deepEqual(r.store.db.prepare("SELECT session, n FROM transcript_lengths ORDER BY session").all().map((row) => ({ ...row })), [{ session: "s0", n: 50 }, { session: "s1", n: 49 }]);
   } finally {
+    await r.close();
+  }
+});
+
+test("transcript length flushes yield immediately when another connection holds the write lock and retry on the next gather tick", async () => {
+  const time = testClock();
+  const r = new Rig({ clock: time.clock });
+  const locker = new DatabaseSync(r.store.db.location()!);
+  try {
+    // Seed initial lengths while unlocked.
+    r.hub.live.lengths!("s0", 1);
+    r.hub.live.lengths!("s1", 1);
+    // Hold the SQLite write lock from a second connection.
+    locker.exec("BEGIN IMMEDIATE");
+    assert.throws(
+      () => r.store.setTranscriptLengths(new Map([["s0", 10], ["s1", 20]]), true),
+      MessageWriteBusy,
+    );
+    // Queue updates + a brand-new session while locked; timer flush must yield without stalling on busy_timeout.
+    r.hub.live.lengths!("s0", 50);
+    r.hub.live.lengths!("s1", 49);
+    r.hub.live.lengths!("s2", 7);
+    await time.adjust(LENGTHS_GATHER_MS);
+    await settle();
+    // Nothing written while locked, and a newer update for s0 must supersede the deferred 50.
+    assert.deepEqual(
+      r.store.db.prepare("SELECT session, n FROM transcript_lengths ORDER BY session").all().map((row) => ({ ...row })),
+      [{ session: "s0", n: 1 }, { session: "s1", n: 1 }],
+    );
+    r.hub.live.lengths!("s0", 55);
+    // Release the external writer; the rescheduled gather tick persists all deferred lengths.
+    locker.exec("COMMIT");
+    await time.adjust(LENGTHS_GATHER_MS);
+    await settle();
+    assert.deepEqual(
+      r.store.db.prepare("SELECT session, n FROM transcript_lengths ORDER BY session").all().map((row) => ({ ...row })),
+      [{ session: "s0", n: 55 }, { session: "s1", n: 49 }, { session: "s2", n: 7 }],
+    );
+  } finally {
+    try { locker.exec("ROLLBACK"); } catch {}
+    locker.close();
     await r.close();
   }
 });

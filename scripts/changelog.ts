@@ -46,10 +46,18 @@ export interface Entry {
 const PARTS: [RegExp, Part[]][] = [
   // Shared modules used by multiple parts.
   [/^shared\/(lock|log-keep)\.ts$/, ["station", "cloud"]],
-  [/^shared\/(release-keys|moved-from)\.ts$/, ["station", "web", "android", "desktop"]],
+  [/^shared\/(release-keys|moved-from|tofu-form)\.ts$/, ["station", "web", "android", "desktop"]],
   [/^shared\//, ["station"]],
   // The station: station/ (src/, assets/, and its native parts; not its tests), and mesh/ in the history before it (the Rust one).
   [/^station\/(src|native|assets)\/|^mesh\//, ["station"]],
+  // still.fail's app in pure Pion (pion/app on pion/ui, its core's host in client/hermes-host), every app's since
+  // apps/mbui went (the web's too). What one platform's own files alone build reaches that platform (iOS is no part
+  // yet), the desktop's own pages (sfdesk) the desktop; the core's host the apps but the web's.
+  [/^pion\/app\/ios\/|^client\/hermes-host\/(ios|apple_product)/, []],
+  [/^(pion\/app\/android\/|client\/hermes-host\/android_)/, ["android"]],
+  [/^(pion\/app\/(macos|windows|linux)\/|client\/hermes-host\/(apple|win|linux)_|pion\/app\/packages\/sfdesk\/)/, ["desktop"]],
+  [/^client\/hermes-host\//, ["android", "desktop"]],
+  [/^pion\/(app|ui)\//, ["web", "android", "desktop"]],
   // Android's native shell (the web's iroh, client/iroh-wasm, is among what Android does not carry).
   [/^client\/(shell\/|Cargo\.)/, ["android"]],
   // The core, which every app carries; but what client/core-ts/scripts/not-carried.txt says the apps do not.
@@ -57,7 +65,7 @@ const PARTS: [RegExp, Part[]][] = [
   [/^web\//, ["web"]],
   [/^apps\/android\//, ["android"]],
   [/^apps\/desktop\//, ["desktop"]],
-  // still.fail's mbui app (apps/mbui, mbui itself in libs/ui, its component library in libs/ui): the Android app since 2026-10-23 (the Kotlin one,
+  // still.fail's mbui app before it (apps/mbui, mbui itself in libs/ui, its component library in libs/ui): the Android app since 2026-10-23 (the Kotlin one,
   // apps/android, before it), and the desktop app, in the Electron one's place since 2026-10-26 (it tells the core it is
   // "desktop"). What one platform's host alone builds reaches that platform (iOS is no part yet); the desktop's own
   // pages (src/sfdesk, and what sfapp still has of them: its wide frame, the menu bar, the settings ported from the
@@ -75,9 +83,10 @@ const PARTS: [RegExp, Part[]][] = [
 // and docs.
 const CHANGES_NOTHING = new RegExp(
   [
-    /^client\/core-ts\/(test|bench|harness|side|scripts)\//,
+    /^client\/core-ts\/(test|bench|harness|side|scripts|e2e)\//,
     /^apps\/android\/[^/]+\/src\/(androidTest|test)\/|^apps\/android\/(carries\.sh|not-carried\.txt)$/,
     /^client\/core-ts\/src\/shapes\/schema\.ts$|^web\/src\/core\/(shapes|operations)\.ts$|^apps\/android\/.*\/data\/(Shapes|Operations)\.kt$/,
+    /^pion\/(app|ui)\/(e2e|screens|scripts|tools)\/|^pion\/(app|ui)\/packages\/(sffilm|sfreplay|sfreplay_flows|sfkept|sfscreens|sfapptest|sfapp_realsize|sfapp_pages_test|sfrealsize|sffixture|sfstorybook|sf_smoke|sf_test)\/|_test\.pion$/,
     /^(apps\/mbui|libs\/ui)\/([^/]+|(detlint\.counts|e2e|docs|screens|scripts|tools|bench|goldens|test|web)\/.*)$/,
     /^apps\/mbui\/src\/(sffilm|sfreplay|sffix|sfkept|sflayout|sfscreens|sfapptest|sfapp_realsize|sfapp_pages_test|coredemo|books|photos|videos)\//,
     /^libs\/ui\/src\/(\w*demo|effecttest|awly|film|textdiff)\//,

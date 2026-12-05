@@ -1,0 +1,184 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "station_replica"
+import "station_sys"
+
+struct S3Failure {
+  why : String
+  reason : String
+}
+
+fn s3_failed(why : String) -> S3Failure { S3Failure::{ why: why, reason: "error" } }
+
+struct S3Holding {
+  files : Map[String, Bool]
+  batches : Map[String, Bool]
+  mut head : Option[station_replica::Head]
+}
+
+fn list_s3(client : station_replica::S3Client, base : String) -> Result[S3Holding, S3Failure] {
+  let listing = station_replica::S3KnownListing::new(base)
+  let mut token : Option[String] = None
+  while true {
+    let raw = s3_request(client, "GET", "", station_replica::s3_known_list_query(base, token), Bytes::new(0))?
+    let next = match listing.take_page(raw.to_string()) { Ok(v) => v; Err(_) => return Err(s3_failed("Invalid S3 ListObjectsV2 response")) }
+    if next is None { break }
+    if next == token { return Err(s3_failed("Repeated S3 continuation token")) }
+    token = next
+  }
+  let files : Map[String, Bool] = Map::new()
+  let batches : Map[String, Bool] = Map::new()
+  for tag in listing.file_tags { files.set(tag, true) }
+  for batch in listing.batches { batches.set(batch, true) }
+  Ok(S3Holding::{ files: files, batches: batches, head: None })
+}
+
+fn s3_head_key(h : station_replica::Head) -> String { "head/" + h.gen }
+
+fn s3_read_head(client : station_replica::S3Client, base : String, key : Bytes, own : station_replica::Head) -> Result[Option[station_replica::Head], S3Failure] {
+  let path = s3_head_key(own)
+  let sealed = match client.object_request("GET", base + path + ".enc", Map::new(), Bytes::new(0)) {
+    Ok(data) => data
+    Err(NotFound) => return Ok(None)
+    Err(Offline) => return Err(S3Failure::{why:"S3 request failed or timed out",reason:"offline"})
+    Err(_) => return Err(s3_failed("Cannot read the current S3 backup head. Check the bucket permissions."))
+  }
+  let ctx = station_replica::Sfb1Context::{ws:own.workspace,origin:station_replica::s3_origin_tag(key,own.origin),logical_path:path}
+  let head = match station_replica::sfb1_open(key, ctx, sealed) {
+    Ok(plain) => match base_codec::json_parse(plain.to_string()) { Ok(j) => station_replica::as_head(j); Err(_) => None }
+    Err(_) => None
+  }
+  match head {
+    Some(h) if h.workspace == own.workspace && h.origin == own.origin && h.gen == own.gen => Ok(Some(h))
+    _ => Err(s3_failed("Cannot verify the current S3 backup head. Check the bucket and encryption key."))
+  }
+}
+
+struct S3Level {
+  client : station_replica::S3Client
+  key : Bytes
+  base : String
+  stop : host_runtime::CancelToken
+  pace : (Int) -> Unit
+}
+
+fn S3Level::put(self : S3Level, ws : String, origin : String, logical : String, remote : String, bytes : Bytes) -> Result[Unit, S3Failure] {
+  if host_runtime::cancelled(self.stop) { return Err(s3_failed("S3 backup cancelled")) }
+  let ctx = station_replica::Sfb1Context::{ws:ws,origin:origin,logical_path:logical}
+  let salt = match station_sys::random_bytes(station_replica::sfb1_salt_len) { Ok(v) => v; Err(e) => return Err(s3_failed(e)) }
+  let sealed = match station_replica::sfb1_seal(self.key, ctx, bytes, salt) { Ok(v) => v; Err(e) => return Err(s3_failed(e)) }
+  self.pace(sealed.length())
+  if host_runtime::cancelled(self.stop) { return Err(s3_failed("S3 backup cancelled")) }
+  let _ = s3_request(self.client, "PUT", self.base + remote + ".enc", Map::new(), sealed)?
+  Ok(())
+}
+
+fn S3Level::put_head(self : S3Level, head : station_replica::Head, known : S3Holding) -> Result[Unit, S3Failure] {
+  let path = s3_head_key(head)
+  self.put(head.workspace, station_replica::s3_origin_tag(self.key,head.origin), path, path, station_replica::head_to_bytes(head))?
+  known.head = Some(head)
+  Ok(())
+}
+
+fn s3_replica_bytes(path : String) -> Result[Bytes, S3Failure] {
+  match read_own(path, PLACE_MOST) {
+    Ok(Some(bytes)) => Ok(bytes)
+    Ok(None) => Err(s3_failed("The local copy changed before it could be sent"))
+    Err(_) => Err(s3_failed("Cannot read a file from the local copy"))
+  }
+}
+
+fn s3_file_bytes(path : String, hash : String) -> Result[Option[Bytes], S3Failure] {
+  match read_own(path, PLACE_MOST) {
+    Ok(Some(bytes)) if crypto::sha256_hex(bytes) == hash => Ok(Some(bytes))
+    Ok(_) => Ok(None)
+    Err(e) if e.starts_with("a link") || e.starts_with("not a file") => Ok(None)
+    Err(_) => Err(s3_failed("Cannot read a file from the local copy"))
+  }
+}
+
+fn level_s3(
+  level : S3Level, data : String, head : station_replica::Head, known : S3Holding,
+  sources : (Array[String]) -> Result[Map[String,String], String],
+  published : (Int64) -> Unit,
+) -> Result[Int, S3Failure] {
+  // A restarted host can be running from an older local copy. Keep the head that S3 already holds.
+  match known.head {
+    Some(h) if h.to > head.to || (h.to == head.to && h.made > head.made) =>
+    return Err(s3_failed("S3 already holds a newer backup of this generation"))
+    _ => ()
+  }
+  let ws = head.workspace
+  let origin = head.origin
+  let tx = level.client.target.include_transcripts
+  for batch in head.batches {
+    let rel = head.gen + "/" + batch
+    if known.batches.contains(rel) { continue }
+    if host_runtime::cancelled(level.stop) { return Err(s3_failed("S3 backup cancelled")) }
+    let bytes = s3_replica_bytes(data + "/replica/own/" + ws + "/" + head.gen + "/log/" + batch)?
+    level.put(ws, origin, "log/" + rel, "log/" + rel, bytes)?
+    known.batches.set(rel, true)
+  }
+  let tf = if tx {
+    match own_transcripts(data, head) { Ok(v) => v; Err(_) => return Err(s3_failed("Cannot read the local transcript manifest")) }
+  } else { None }
+  let chunks = tf.unwrap_or(Map::new())
+  let lacking_chats : Array[(String, String)] = []
+  let lacking_transcripts : Array[(String, String)] = []
+  let held_transcripts : Map[String, Bool] = Map::new()
+  let needed : Array[String] = []
+  for hash in head.files.keys() {
+    if host_runtime::cancelled(level.stop) { return Err(s3_failed("S3 backup cancelled")) }
+    let tag = station_replica::s3_file_tag(level.key, hash)
+    if !known.files.contains(tag) {
+      lacking_chats.push((hash, tag))
+      needed.push(hash)
+    }
+  }
+  for hash in chunks.keys() {
+    if host_runtime::cancelled(level.stop) { return Err(s3_failed("S3 backup cancelled")) }
+    if head.files.contains(hash) { continue }
+    let tag = station_replica::s3_file_tag(level.key, hash)
+    if known.files.contains(tag) { held_transcripts.set(hash, true) }
+    else { lacking_transcripts.push((hash, tag)); needed.push(hash) }
+  }
+  let paths = if needed.length() == 0 { Map::new() } else {
+    match sources(needed) { Ok(v) => v; Err(_) => return Err(s3_failed("Cannot find files for the local copy")) }
+  }
+  let mut missing = 0
+  let send = fn(item : (String, String)) -> Result[Unit, S3Failure] {
+    if host_runtime::cancelled(level.stop) { return Err(s3_failed("S3 backup cancelled")) }
+    let (hash, tag) = item
+    let found = match paths.get(hash) { Some(path) => s3_file_bytes(path, hash)?; None => None }
+    let bytes = match found {
+      Some(b) => b
+      None if chunks.contains(hash) => return Err(s3_failed("A transcript chunk in the local copy is unavailable or changed"))
+      None => { missing += 1; return Ok(()) }
+    }
+    level.put(ws, origin, "files/" + hash, "files/" + tag, bytes)?
+    known.files.set(tag, true)
+    Ok(())
+  }
+  for item in lacking_chats { send(item)? }
+  // Make the chat data available before the first transcript upload can finish.
+  let publish_partial = lacking_transcripts.length() > 0 && (match known.head { Some(h) => h.to < head.to; None => true })
+  if publish_partial {
+    level.put_head(station_replica::partial_head(head, held_transcripts, tf), known)?
+    published(head.to)
+  }
+  for item in lacking_transcripts { send(item)? }
+  let full = match known.head {
+    Some(h) if h.to == head.to && h.made == head.made && !h.partial => {
+      let has_transcripts = h.transcript_files is Some(_) || h.transcript_manifest is Some(_)
+      // Preserve a complete head already backed up, even if the local config now skips transcripts.
+      !tx || has_transcripts || tf is None
+    }
+    _ => false
+  }
+  if !full {
+    level.put_head(wire_head(head, tf, None), known)?
+  }
+  published(head.to)
+  Ok(missing)
+}

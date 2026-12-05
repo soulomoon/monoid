@@ -1,0 +1,550 @@
+import "base_codec"
+import "js_json"
+import "readops_core"
+import "station_store"
+
+// A workspace's projects as its stations share them (`PROJECTS.jsonl`, station/src/projects/info.ts, synced by the
+// memory builder as MEMORY.md is): one compact JSON object a line, sorted by the UTF-8 bytes of its name. Pure: what
+// a line says, how two of one project merge, what is written back, byte for byte as Node writes it.
+//
+// An entry is kept as a JSON object whose members stay in the order Node's object would have them (a member set again
+// keeps its place, a new one goes last, one deleted is gone), since what it answers is that object as JSON.
+
+let PROJECT_NOTE_MOST : Int = 2000
+let PROJECT_REFS_MOST : Int = 32
+let PROJECT_REF_MOST : Int = 512
+let APPLIED_OP_IDS_MOST : Int = 64
+let PROPOSAL_OP_ID_PREFIX : String = "proposal:"
+// The size PROJECTS.jsonl may be (`FILE_MOST`, as share/memory.ts's).
+let PROJECTS_INFO_MOST : Int = 524288
+
+// One project's entry (`ProjectInfoEntry`), its members in Node's order.
+struct PEntry {
+  mut f : Array[(String,base_codec::Json)]
+}
+
+fn PEntry::empty() -> PEntry { PEntry::{f:[]} }
+fn PEntry::copy(self : PEntry) -> PEntry { let f : Array[(String,base_codec::Json)] = []; for x in self.f { f.push(x) }; PEntry::{f} }
+fn PEntry::get(self : PEntry, k : String) -> Option[base_codec::Json] { for x in self.f { if x.0 == k { return Some(x.1) } }; None }
+fn PEntry::set(self : PEntry, k : String, v : base_codec::Json) -> Unit {
+  for i in 0..<self.f.length() { if self.f[i].0 == k { self.f[i] = (k,v); return } }
+  self.f.push((k,v))
+}
+fn PEntry::del(self : PEntry, k : String) -> Unit {
+  let out : Array[(String,base_codec::Json)] = []
+  for x in self.f { if x.0 != k { out.push(x) } }
+  self.f = out
+}
+fn PEntry::num(self : PEntry, k : String) -> Option[Double] { match self.get(k) { Some(Num(d,_)) => Some(d); _ => None } }
+fn PEntry::text(self : PEntry, k : String) -> Option[String] { match self.get(k) { Some(Str(s)) => Some(s); _ => None } }
+fn PEntry::refs(self : PEntry) -> Array[String] { match self.get("refs") { Some(Arr(xs)) => { let out : Array[String] = []; for x in xs { match x { Str(s) => out.push(s); _ => () } }; out }; _ => [] } }
+fn PEntry::has_refs(self : PEntry) -> Bool { self.get("refs").is_some() }
+fn PEntry::ops(self : PEntry) -> Option[Array[String]] { match self.get("appliedOpIds") { Some(Arr(xs)) => { let out : Array[String] = []; for x in xs { match x { Str(s) => out.push(s); _ => () } }; Some(out) }; _ => None } }
+// `refAts[r]`, a ref's own time.
+fn PEntry::ref_at(self : PEntry, r : String) -> Option[Double] {
+  match self.get("refAts") { Some(Obj(fs)) => { for x in fs { if x.0 == r { match x.1 { Num(d,_) => return Some(d); _ => () } } }; None }; _ => None }
+}
+
+// All projects (`ProjectsInfoDoc.projects`): by name, in the order Node's object keeps them.
+struct PDoc {
+  mut names : Array[String]
+  entries : Map[String,PEntry]
+}
+
+fn PDoc::empty() -> PDoc { PDoc::{names:[],entries:Map::new()} }
+fn PDoc::get(self : PDoc, name : String) -> Option[PEntry] { self.entries.get(name) }
+fn PDoc::put(self : PDoc, name : String, e : PEntry) -> Unit {
+  if !self.entries.contains(name) { self.names.push(name) }
+  self.entries.set(name,e)
+}
+fn PDoc::remove(self : PDoc, name : String) -> Unit {
+  if !self.entries.contains(name) { return }
+  let out : Array[String] = []
+  for n in self.names { if n != name { out.push(n) } }
+  self.names = out
+  self.entries.remove(name)
+}
+
+// What a file reads as (`parseProjectsJsonlWithRaw`): the projects, each one's deletion watermark and the ids of the
+// decisions kept with it, and the lines that did not read, kept as they were.
+struct PFile {
+  doc : PDoc
+  tombstones : Map[String,Double]
+  tomb_ops : Map[String,Array[String]]
+  raw : Array[String]
+}
+
+let NEG_INF : Double = -1.0e308 * 10.0
+
+fn finite(d : Double) -> Bool { d == d && d < 1.0e308 * 10.0 && d > NEG_INF }
+
+// A number as JavaScript writes it.
+fn pnum(d : Double) -> base_codec::Json { base_codec::Json::Num(d,js_json::num_text(d)) }
+
+fn strs(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+// An object's keys in the order JavaScript gives them: array indices first, ascending, then the rest as put.
+fn js_key_order(fs : Array[(String,base_codec::Json)]) -> Array[(String,base_codec::Json)] {
+  let idx : Array[(Int64,(String,base_codec::Json))] = []
+  let rest : Array[(String,base_codec::Json)] = []
+  for x in fs {
+    match js_json::index_key(js_json::utf16_units(x.0)) {
+      Some(n) => {
+        let mut at = idx.length()
+        for i in 0..<idx.length() { if at == idx.length() && n < idx[i].0 { at = i } }
+        let next : Array[(Int64,(String,base_codec::Json))] = []
+        for i in 0..<idx.length() { if i == at { next.push((n,x)) }; next.push(idx[i]) }
+        if at == idx.length() { next.push((n,x)) }
+        idx.clear()
+        for y in next { idx.push(y) }
+      }
+      None => rest.push(x)
+    }
+  }
+  let out : Array[(String,base_codec::Json)] = []
+  for y in idx { out.push(y.1) }
+  for x in rest { out.push(x) }
+  out
+}
+
+// `v` as JSON.stringify writes it: every object's index keys first.
+fn js_stringify(v : base_codec::Json) -> String { base_codec::json_stringify(js_ordered(v)) }
+
+fn js_ordered(v : base_codec::Json) -> base_codec::Json {
+  match v {
+    Obj(fs) => { let out : Array[(String,base_codec::Json)] = []; for x in js_key_order(fs) { out.push((x.0,js_ordered(x.1))) }; base_codec::json_obj(out) }
+    Arr(xs) => { let out : Array[base_codec::Json] = []; for x in xs { out.push(js_ordered(x)) }; base_codec::json_arr(out) }
+    _ => v
+  }
+}
+
+// ── the ids of the decisions an entry carries (`appliedOpIds`) ──
+
+// Each once, the latest last, never cut (`dedupOpIds`).
+fn dedup_ops(raw : Array[base_codec::Json]) -> Option[Array[String]] {
+  let out : Array[String] = []
+  for item in raw {
+    match item {
+      Str(s) => {
+        let t = js_json::trim_js(s)
+        if t == "" { continue }
+        if out.contains(t) {
+          let kept : Array[String] = []
+          for o in out { if o != t { kept.push(o) } }
+          out.clear()
+          for o in kept { out.push(o) }
+        }
+        out.push(t)
+      }
+      _ => ()
+    }
+  }
+  if out.length() == 0 { None } else { Some(out) }
+}
+
+fn ops_json(xs : Array[String]) -> Array[base_codec::Json] { let out : Array[base_codec::Json] = []; for x in xs { out.push(base_codec::json_str(x)) }; out }
+
+fn merge_ops_lossless(lists : Array[Option[Array[String]]]) -> Option[Array[String]] {
+  let flat : Array[String] = []
+  for l in lists { match l { Some(xs) => { for x in xs { flat.push(x) } }; None => () } }
+  if flat.length() == 0 { None } else { dedup_ops(ops_json(flat)) }
+}
+
+// Kept to the latest APPLIED_OP_IDS_MOST but those `keep` names (the pending renames' the store lists) and every
+// proposal's receipt (`normalizeOpIds`); all of them where `keep` is not known.
+fn normalize_ops(raw : Array[String], keep : Option[Array[String]]) -> Option[Array[String]] {
+  let dedup = match dedup_ops(ops_json(raw)) { Some(d) => d; None => return None }
+  let kept = match keep { Some(k) => k; None => return Some(dedup) }
+  let pinned : Array[String] = []
+  let rest : Array[String] = []
+  for id in dedup { if kept.contains(id) || id.starts_with(PROPOSAL_OP_ID_PREFIX) { pinned.push(id) } else { rest.push(id) } }
+  let from = if rest.length() > APPLIED_OP_IDS_MOST { rest.length() - APPLIED_OP_IDS_MOST } else { 0 }
+  for i in from..<rest.length() { pinned.push(rest[i]) }
+  Some(pinned)
+}
+
+fn merge_ops(lists : Array[Option[Array[String]]], keep : Option[Array[String]]) -> Option[Array[String]] {
+  let flat : Array[String] = []
+  for l in lists { match l { Some(xs) => { for x in xs { flat.push(x) } }; None => () } }
+  if flat.length() == 0 { None } else { normalize_ops(flat, keep) }
+}
+
+// ── notes and refs ──
+
+// A note as kept (`normalizeNote`): trimmed, none when empty; past the most cut, or refused when `strict`.
+fn normalize_note(raw : base_codec::Json, strict : Bool) -> Result[Option[String],String] {
+  match raw {
+    Null => Ok(None)
+    Str(s) => {
+      let t = js_json::trim_js(s)
+      if t == "" { return Ok(None) }
+      if js_json::utf16_len(t) > PROJECT_NOTE_MOST {
+        if strict { return Err("note must be at most " + PROJECT_NOTE_MOST.to_string() + " characters") }
+        return Ok(Some(js_json::utf16_slice(t,0,PROJECT_NOTE_MOST)))
+      }
+      Ok(Some(t))
+    }
+    _ => if strict { Err("note must be a string or null") } else { Ok(None) }
+  }
+}
+
+// Refs as kept (`normalizeRefs`): trimmed, each once, the first PROJECT_REFS_MOST; none when none.
+fn normalize_refs(raw : base_codec::Json, strict : Bool) -> Result[Option[Array[String]],String] {
+  let items = match raw {
+    Null => return Ok(None)
+    Arr(xs) => xs
+    _ => return if strict { Err("refs must be an array of strings or null") } else { Ok(None) }
+  }
+  let out : Array[String] = []
+  for item in items {
+    let s = match item { Str(s) => s; _ => { if strict { return Err("refs must be strings") }; continue } }
+    let r = js_json::trim_js(s)
+    if r == "" { continue }
+    if js_json::utf16_len(r) > PROJECT_REF_MOST {
+      if strict { return Err("ref must be at most " + PROJECT_REF_MOST.to_string() + " characters") }
+      continue
+    }
+    if out.contains(r) { continue }
+    out.push(r)
+    if out.length() >= PROJECT_REFS_MOST {
+      if strict && items.length() > PROJECT_REFS_MOST { return Err("at most " + PROJECT_REFS_MOST.to_string() + " refs are allowed") }
+      break
+    }
+  }
+  Ok(if out.length() > 0 { Some(out) } else { None })
+}
+
+// Refs by their times, the latest first, then by name (`sortRefsByAt`).
+fn sort_refs_by_at(ats : Array[(String,Double)]) -> Array[String] {
+  let order : Array[(String,Double)] = []
+  for a in ats {
+    let mut at = order.length()
+    for i in 0..<order.length() {
+      if at == order.length() {
+        let b = order[i]
+        if a.1 > b.1 || (a.1 == b.1 && js_json::js_less(a.0,b.0)) { at = i }
+      }
+    }
+    let next : Array[(String,Double)] = []
+    for i in 0..<order.length() { if i == at { next.push(a) }; next.push(order[i]) }
+    if at == order.length() { next.push(a) }
+    order.clear()
+    for x in next { order.push(x) }
+  }
+  let out : Array[String] = []
+  for x in order { out.push(x.0) }
+  out
+}
+
+fn at_of(ats : Array[(String,Double)], r : String) -> Option[Double] { for a in ats { if a.0 == r { return Some(a.1) } }; None }
+
+fn ats_set(ats : Array[(String,Double)], r : String, d : Double) -> Unit {
+  for i in 0..<ats.length() { if ats[i].0 == r { ats[i] = (r,d); return } }
+  ats.push((r,d))
+}
+
+fn ats_json(order : Array[String], ats : Array[(String,Double)]) -> base_codec::Json {
+  let fs : Array[(String,base_codec::Json)] = []
+  for r in order { match at_of(ats,r) { Some(d) => fs.push((r,pnum(d))); None => () } }
+  base_codec::json_obj(fs)
+}
+
+// The latest time an entry says (`maxEntryTimestamp`), NEG_INF for none.
+fn max_entry_at(e : Option[PEntry]) -> Double {
+  let x = match e { Some(x) => x; None => return NEG_INF }
+  let mut m = NEG_INF
+  for k in ["updatedAt","noteAt","refsAt","noteClearedAt","refsClearedAt"] { match x.num(k) { Some(d) if d > m => m = d; _ => () } }
+  match x.get("refAts") { Some(Obj(fs)) => { for f in fs { match f.1 { Num(d,_) if finite(d) && d > m => m = d; _ => () } } }; _ => () }
+  m
+}
+
+// Two live entries of one project made one (`mergeProjectEntries`): the note of the later `noteAt`, each ref at its
+// latest time, the later `updatedAt`, every decision id of both.
+fn merge_entries(a : PEntry, b : PEntry) -> PEntry {
+  let out = PEntry::empty()
+  let a_note = match a.text("note") { Some(n) if n != "" => Some(n); _ => None }
+  let b_note = match b.text("note") { Some(n) if n != "" => Some(n); _ => None }
+  let note_at = fn(e : PEntry) -> Option[Double] { match e.num("noteAt") { Some(d) => Some(d); None => e.num("updatedAt") } }
+  match (a_note,b_note) {
+    (Some(an),Some(bn)) => {
+      let aa = note_at(a).unwrap_or(-1.0)
+      let ba = note_at(b).unwrap_or(-1.0)
+      let b_wins = if ba != aa { ba > aa } else { js_json::js_less(an,bn) }
+      out.set("note",base_codec::json_str(if b_wins { bn } else { an }))
+      match if b_wins { note_at(b) } else { note_at(a) } { Some(d) => out.set("noteAt",pnum(d)); None => () }
+    }
+    (None,Some(bn)) => { out.set("note",base_codec::json_str(bn)); match note_at(b) { Some(d) => out.set("noteAt",pnum(d)); None => () } }
+    (Some(an),None) => { out.set("note",base_codec::json_str(an)); match note_at(a) { Some(d) => out.set("noteAt",pnum(d)); None => () } }
+    (None,None) => ()
+  }
+  let merged : Array[(String,Double)] = []
+  let mut any_at = false
+  for e in [a,b] {
+    let refs = e.refs()
+    if refs.length() == 0 { continue }
+    let fallback = match e.num("refsAt") { Some(d) => Some(d); None => e.num("updatedAt") }
+    for r in refs {
+      let own = e.ref_at(r)
+      if own.is_some() || fallback.is_some() { any_at = true }
+      let at = match own { Some(d) => d; None => fallback.unwrap_or(-1.0) }
+      match at_of(merged,r) { Some(p) if at <= p => (); _ => ats_set(merged,r,at) }
+    }
+  }
+  let sorted = sort_refs_by_at(merged)
+  if sorted.length() > 0 {
+    let capped : Array[String] = []
+    for i in 0..<sorted.length() { if i < PROJECT_REFS_MOST { capped.push(sorted[i]) } }
+    out.set("refs",strs(capped))
+    if any_at {
+      let mut most = NEG_INF
+      for r in capped { let d = at_of(merged,r).unwrap_or(-1.0); if d > most { most = d } }
+      out.set("refAts",ats_json(capped,merged))
+      if finite(most) && most >= 0.0 { out.set("refsAt",pnum(most)) }
+    }
+  }
+  let aa = a.num("updatedAt").unwrap_or(-1.0)
+  let ba = b.num("updatedAt").unwrap_or(-1.0)
+  let most = if aa > ba { aa } else { ba }
+  if most >= 0.0 && (a.num("updatedAt").is_some() || b.num("updatedAt").is_some()) { out.set("updatedAt",pnum(most)) }
+  match merge_ops_lossless([a.ops(),b.ops()]) { Some(ops) => out.set("appliedOpIds",strs(ops)); None => () }
+  out
+}
+
+// Whether two entries say the same note and refs (`sameEntry`).
+fn same_entry(a : PEntry, b : PEntry) -> Bool {
+  a.text("note").unwrap_or("") == b.text("note").unwrap_or("") && a.refs() == b.refs()
+}
+
+fn num_field(fs : Array[(String,base_codec::Json)], k : String) -> Option[Double] {
+  match base_codec::json_obj_get(fs,k) { Some(Num(d,_)) if finite(d) => Some(d); _ => None }
+}
+
+// What `text` reads as (`parseProjectsJsonlWithRaw`): first every deletion watermark, then each live line newer than
+// its project's, each field newer than its clear, merged; a line that does not read refused when `strict`, else kept.
+fn parse_projects(text : String, strict : Bool) -> Result[PFile,String] {
+  let doc = PDoc::empty()
+  let tombstones : Map[String,Double] = Map::new()
+  let tomb_ops : Map[String,Array[String]] = Map::new()
+  let raw : Array[String] = []
+  let live : Array[(String,PEntry)] = []
+  let lines = text.split("\n")
+  for i in 0..<lines.length() {
+    let row = if lines[i].ends_with("\r") { lines[i].slice(0,lines[i].length() - 1) } else { lines[i] }
+    let line = js_json::trim_js(row)
+    if line == "" { continue }
+    let fs = match base_codec::json_parse(line) {
+      Ok(Obj(fs)) => fs
+      Ok(_) => { if strict { return Err("corrupt PROJECTS.jsonl at line " + (i + 1).to_string() + ": expected JSON object") }; raw.push(row); continue }
+      Err(e) => { if strict { return Err("corrupt PROJECTS.jsonl at line " + (i + 1).to_string() + ": " + e) }; raw.push(row); continue }
+    }
+    let name = match base_codec::json_obj_get(fs,"name") {
+      Some(Str(n)) => match station_store::normalize_project(n) {
+        Ok(v) if v != "" => v
+        Ok(_) => { if strict { return Err("PROJECTS.jsonl line " + (i + 1).to_string() + " has invalid project name: empty name") }; raw.push(row); continue }
+        Err(e) => { if strict { return Err("PROJECTS.jsonl line " + (i + 1).to_string() + " has invalid project name: " + e) }; raw.push(row); continue }
+      }
+      _ => { if strict { return Err("PROJECTS.jsonl line " + (i + 1).to_string() + " has invalid project name: missing name") }; raw.push(row); continue }
+    }
+    let updated = num_field(fs,"updatedAt")
+    let ops = match base_codec::json_obj_get(fs,"appliedOpIds") { Some(Arr(xs)) => dedup_ops(xs); _ => None }
+    if base_codec::json_obj_get(fs,"deleted") is Some(Bool(true)) {
+      let at = updated.unwrap_or(0.0)
+      match tombstones.get(name) { Some(p) if at <= p => (); _ => tombstones.set(name,at) }
+      match merge_ops_lossless([tomb_ops.get(name),ops]) { Some(m) => tomb_ops.set(name,m); None => () }
+      continue
+    }
+    match num_field(fs,"deletedAt") { Some(d) => match tombstones.get(name) { Some(p) if d <= p => (); _ => tombstones.set(name,d) }; None => () }
+    let e = PEntry::empty()
+    match normalize_note(base_codec::json_obj_get(fs,"note").unwrap_or(base_codec::json_null()),false) {
+      Ok(Some(n)) => {
+        e.set("note",base_codec::json_str(n))
+        match num_field(fs,"noteAt") { Some(d) => e.set("noteAt",pnum(d)); None => match updated { Some(d) => e.set("noteAt",pnum(d)); None => () } }
+      }
+      _ => ()
+    }
+    match normalize_refs(base_codec::json_obj_get(fs,"refs").unwrap_or(base_codec::json_null()),false) {
+      Ok(Some(refs)) => {
+        e.set("refs",strs(refs))
+        let eff = match num_field(fs,"refsAt") { Some(d) => Some(d); None => updated }
+        match eff { Some(d) => e.set("refsAt",pnum(d)); None => () }
+        let given = match base_codec::json_obj_get(fs,"refAts") { Some(Obj(r)) => r; _ => [] }
+        let ats : Array[(String,Double)] = []
+        for r in refs {
+          match num_field(given,r) { Some(d) => ats.push((r,d)); None => match eff { Some(d) => ats.push((r,d)); None => () } }
+        }
+        if ats.length() > 0 { e.set("refAts",ats_json(refs,ats)) }
+      }
+      _ => ()
+    }
+    match updated { Some(d) => e.set("updatedAt",pnum(d)); None => () }
+    match num_field(fs,"noteClearedAt") { Some(d) => e.set("noteClearedAt",pnum(d)); None => () }
+    match num_field(fs,"refsClearedAt") { Some(d) => e.set("refsClearedAt",pnum(d)); None => () }
+    match ops { Some(o) => e.set("appliedOpIds",strs(o)); None => () }
+    live.push((name,e))
+  }
+  // (live lines no newer than their project's deletion fall, their decision ids kept with it; the clear watermarks)
+  let surviving : Array[(String,PEntry)] = []
+  let note_cleared : Map[String,Double] = Map::new()
+  let refs_cleared : Map[String,Double] = Map::new()
+  for item in live {
+    let (name,e) = item
+    match tombstones.get(name) {
+      Some(del) if e.num("updatedAt").unwrap_or(-1.0) <= del => {
+        match merge_ops_lossless([tomb_ops.get(name),e.ops()]) { Some(m) => tomb_ops.set(name,m); None => () }
+        continue
+      }
+      _ => ()
+    }
+    surviving.push(item)
+    match e.num("noteClearedAt") { Some(d) => match note_cleared.get(name) { Some(p) if d <= p => (); _ => note_cleared.set(name,d) }; None => () }
+    match e.num("refsClearedAt") { Some(d) => match refs_cleared.get(name) { Some(p) if d <= p => (); _ => refs_cleared.set(name,d) }; None => () }
+  }
+  let cut = fn(a : Option[Double], b : Option[Double]) -> Option[Double] {
+    match (a,b) { (Some(x),Some(y)) => Some(if x > y { x } else { y }); (Some(x),None) => Some(x); (None,y) => y }
+  }
+  for item in surviving {
+    let (name,e) = item
+    let del = tombstones.get(name)
+    let note_cut = cut(note_cleared.get(name),del)
+    let refs_cut = cut(refs_cleared.get(name),del)
+    let filtered = PEntry::empty()
+    let eff_note = match e.num("noteAt") { Some(d) => d; None => e.num("updatedAt").unwrap_or(-1.0) }
+    match e.text("note") {
+      Some(n) if (match note_cut { Some(c) => eff_note > c; None => true }) => {
+        filtered.set("note",base_codec::json_str(n))
+        match e.num("noteAt") { Some(d) => filtered.set("noteAt",pnum(d)); None => match e.num("updatedAt") { Some(d) => filtered.set("noteAt",pnum(d)); None => () } }
+      }
+      _ => ()
+    }
+    let refs = e.refs()
+    if refs.length() > 0 {
+      let kept : Array[String] = []
+      let ats : Array[(String,Double)] = []
+      let mut most = NEG_INF
+      let mut any_at = false
+      let fallback = match e.num("refsAt") { Some(d) => Some(d); None => e.num("updatedAt") }
+      for r in refs {
+        let own = e.ref_at(r)
+        let at = match own { Some(d) => d; None => fallback.unwrap_or(-1.0) }
+        match refs_cut { Some(c) if at <= c => continue; _ => () }
+        kept.push(r)
+        if own.is_some() || fallback.is_some() { ats.push((r,at)); any_at = true; if at > most { most = at } }
+      }
+      if kept.length() > 0 {
+        filtered.set("refs",strs(kept))
+        if any_at {
+          filtered.set("refAts",ats_json(kept,ats))
+          if finite(most) && most >= 0.0 { filtered.set("refsAt",pnum(most)) }
+        }
+      }
+    }
+    match e.num("updatedAt") { Some(d) => filtered.set("updatedAt",pnum(d)); None => () }
+    match e.get("appliedOpIds") { Some(v) => filtered.set("appliedOpIds",v); None => () }
+    match doc.get(name) {
+      None => doc.put(name,merge_entries(filtered,PEntry::empty()))
+      Some(prev) => doc.put(name,merge_entries(prev,filtered))
+    }
+  }
+  for name in doc.names {
+    let e = doc.entries[name]
+    match note_cleared.get(name) { Some(d) => e.set("noteClearedAt",pnum(d)); None => () }
+    match refs_cleared.get(name) { Some(d) => e.set("refsClearedAt",pnum(d)); None => () }
+    match tomb_ops.get(name) {
+      Some(t) => {
+        match merge_ops_lossless([e.ops(),Some(t)]) { Some(m) => e.set("appliedOpIds",strs(m)); None => () }
+        tomb_ops.remove(name)
+      }
+      None => ()
+    }
+  }
+  Ok(PFile::{doc,tombstones,tomb_ops,raw})
+}
+
+// Names by their UTF-8 bytes (rows.ts `byBytes`).
+fn by_bytes_sorted(items : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for s in items {
+    let mut at = out.length()
+    for i in 0..<out.length() { if at == out.length() && readops_core::by_bytes(s,out[i]) < 0 { at = i } }
+    let next : Array[String] = []
+    for i in 0..<out.length() { if i == at { next.push(s) }; next.push(out[i]) }
+    if at == out.length() { next.push(s) }
+    out.clear()
+    for x in next { out.push(x) }
+  }
+  out
+}
+
+// The file's text (`serializeProjectsJsonl`): live projects and deletions by the UTF-8 bytes of their names, then the
+// lines that did not read as they were; refused past the most it may be.
+fn serialize_projects(doc : PDoc, raw : Array[String], tombstones : Map[String,Double], tomb_ops : Map[String,Array[String]], keep : Option[Array[String]]) -> Result[String,String] {
+  let names : Array[String] = []
+  for n in doc.names { if !names.contains(n) { names.push(n) } }
+  for n in tombstones.keys() { if !names.contains(n) { names.push(n) } }
+  let names = by_bytes_sorted(names)
+  let lines : Array[String] = []
+  for name in names {
+    match doc.get(name) {
+      Some(e) => {
+        let rec : Array[(String,base_codec::Json)] = [("name",base_codec::json_str(name))]
+        match e.text("note") {
+          Some(n) if n != "" => {
+            rec.push(("note",base_codec::json_str(n)))
+            match (match e.num("noteAt") { Some(d) => Some(d); None => e.num("updatedAt") }) { Some(d) if finite(d) => rec.push(("noteAt",pnum(d))); _ => () }
+          }
+          _ => ()
+        }
+        let refs = e.refs()
+        if refs.length() > 0 {
+          let ats : Array[(String,Double)] = []
+          let mut any_at = false
+          for r in refs {
+            let v = match e.ref_at(r) { Some(d) => Some(d); None => match e.num("refsAt") { Some(d) => Some(d); None => e.num("updatedAt") } }
+            match v { Some(d) if finite(d) => { ats_set(ats,r,d); any_at = true }; _ => ats_set(ats,r,-1.0) }
+          }
+          let sorted = sort_refs_by_at(ats)
+          rec.push(("refs",strs(sorted)))
+          if any_at {
+            let mut most = NEG_INF
+            for r in sorted { let d = at_of(ats,r).unwrap_or(-1.0); if d > most { most = d } }
+            if finite(most) && most >= 0.0 { rec.push(("refsAt",pnum(most))) }
+            rec.push(("refAts",ats_json(sorted,ats)))
+          }
+        }
+        match e.num("updatedAt") { Some(d) if finite(d) => rec.push(("updatedAt",pnum(d))); _ => () }
+        match tombstones.get(name) { Some(d) if finite(d) => rec.push(("deletedAt",pnum(d))); _ => () }
+        match e.num("noteClearedAt") { Some(d) if finite(d) => rec.push(("noteClearedAt",pnum(d))); _ => () }
+        match e.num("refsClearedAt") { Some(d) if finite(d) => rec.push(("refsClearedAt",pnum(d))); _ => () }
+        match merge_ops([e.ops(),tomb_ops.get(name)],keep) { Some(o) if o.length() > 0 => rec.push(("appliedOpIds",strs(o))); _ => () }
+        lines.push(js_stringify(base_codec::json_obj(rec)))
+      }
+      None => match tombstones.get(name) {
+        Some(d) if finite(d) => {
+          let rec : Array[(String,base_codec::Json)] = [("name",base_codec::json_str(name)),("deleted",base_codec::json_bool(true)),("updatedAt",pnum(d))]
+          match merge_ops([tomb_ops.get(name)],keep) { Some(o) if o.length() > 0 => rec.push(("appliedOpIds",strs(o))); _ => () }
+          lines.push(js_stringify(base_codec::json_obj(rec)))
+        }
+        _ => ()
+      }
+    }
+  }
+  for r in raw { if js_json::trim_js(r) != "" { lines.push(r) } }
+  let text = if lines.length() == 0 { "" } else { lines.join("\n") + "\n" }
+  if text.to_bytes().length() > PROJECTS_INFO_MOST { return Err("PROJECTS.jsonl exceeds maximum size (" + PROJECTS_INFO_MOST.to_string() + " bytes)") }
+  Ok(text)
+}
+
+// The projects as HTTP gives them (`stripInternalProjectInfo`): no decision ids.
+fn public_projects(doc : PDoc) -> base_codec::Json {
+  let out : Array[(String,base_codec::Json)] = []
+  for name in doc.names {
+    let e = doc.entries[name].copy()
+    e.del("appliedOpIds")
+    out.push((name,base_codec::json_obj(e.f)))
+  }
+  js_ordered(base_codec::json_obj(out))
+}

@@ -66,7 +66,7 @@ run() {
   echo "${SOURCE_CONTACT:-{\"data\":{\"attributes\":{\"contactFirstName\":\"Source\",\"contactLastName\":\"Person\",\"contactPhone\":\"+15555550123\",\"contactEmail\":\"review@example.com\",\"demoAccountName\":\"never-copy\"}}}}" > "$FAKE/source-contact"
   [ -z "${REFUSE:-}" ] || touch "$FAKE/refuse"
   touch "$FAKE/calls"
-  RELEASE_ROUND=${ROUND:-1} RELEASE_EXTERNAL=${2:-false} bash -c '. "$1/../apps/mbui/scripts/testflight-product.sh"; export IOS_ASC_APP_ID IOS_BUNDLE_ID; bash "$1/testflight-distribute.sh"' _ "$D" > "$W/out" 2>&1
+  RELEASE_ROUND=${ROUND:-1} RELEASE_EXTERNAL=${2:-false} bash -c '. "$1/../pion/app/scripts/testflight-product.sh"; export IOS_ASC_APP_ID IOS_BUNDLE_ID; bash "$1/testflight-distribute.sh"' _ "$D" > "$W/out" 2>&1
 }
 posts() { grep '^POST' "$FAKE/calls" || true; }
 expect_posts() { [ "$(posts)" = "$1" ] || { echo "expected posts: $1"$'\n'"got: $(posts)" >&2; cat "$W/out" >&2; exit 1; }; }

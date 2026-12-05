@@ -1,0 +1,111 @@
+import "host_runtime"
+import "net"
+import "base_codec"
+import "station_drivers"
+import "station_sys"
+
+extern "C" fn host_agy_watch(path : Ptr) -> Int
+extern "C" fn host_agy_changed(fd : Int) -> Int
+
+struct AgyState {
+  tracker : station_drivers::AgyStateTracker
+  root : String
+  leaf : String
+  fd : Int
+}
+
+fn install_agy_hook(w : World, assets : String, home : String) -> Result[Unit,String] {
+  let dir = station_drivers::agy_gemini_dir(home,"/")+"/config"
+  if !station_sys::mkdir_p(dir) { return Err("cannot create Agy config directory") }
+  let path = dir+"/hooks.json"
+  let config : Array[(String,base_codec::Json)] = if fs_exists(w,path) {
+    match disk_json(w,path)? { Obj(fields) => fields; _ => return Err("invalid Agy hooks") }
+  } else { [] }
+  let managed : Array[(String,base_codec::Json)] = match prop(base_codec::json_obj(config),"stillfail") { Obj(fields) => fields; _ => [] }
+  let hook = assets+"/agy-stop-hook.mjs"
+  let node = station_drivers::hook_node(hook,fn(path : String) -> Bool { fs_exists(w,path) },"node","/")
+  let command = station_drivers::agy_hook_command(node,hook,"linux")
+  let stop = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("command")),("command",base_codec::json_str(command)),("timeout",base_codec::json_int(10))])])
+  if base_codec::json_stringify(prop(base_codec::json_obj(managed),"Stop")) == base_codec::json_stringify(stop) { return Ok(()) }
+  base_codec::json_obj_set(managed,"Stop",stop)
+  base_codec::json_obj_set(config,"stillfail",base_codec::json_obj(managed))
+  if !station_sys::write_file_atomic(path,(base_codec::json_stringify(base_codec::json_obj(config))+"\n").to_bytes()) { return Err("cannot store Agy Stop hook") }
+  Ok(())
+}
+
+extern "C" fn host_agent_exit_handle(pid : Int) -> Int
+
+// No Antigravity CLI background state to follow: another runtime's turn, or one given no state directory.
+fn AgyState::unwatched() -> AgyState {
+  AgyState::{tracker:station_drivers::AgyStateTracker::new("",None),root:"",leaf:"",fd:-1}
+}
+
+// The background state an Antigravity CLI turn of session `key` follows, in the directory its launch names under
+// `<data>/run/agy-state`. Only Antigravity CLI is given one: another runtime's turn follows none, whatever the
+// environment it was started with carries.
+fn agy_state(spec : station_drivers::DriverLaunchSpec, data : String, key : String) -> Result[AgyState,String] {
+  if !(spec.runtime is Agy) { return Ok(AgyState::unwatched()) }
+  agy_state_in(station_drivers::env_get(spec.env,"STILLFAIL_AGY_STATE_DIR"),data,key)
+}
+
+// The background state in `dir` (an Antigravity CLI process's `STILLFAIL_AGY_STATE_DIR`), followed.
+fn agy_state_in(dir : Option[String], data : String, key : String) -> Result[AgyState,String] {
+  let root = data+"/run/agy-state/"+station_drivers::runner_id(station_drivers::RuntimeKind::Agy,key)
+  let path = match dir { Some(d) => d; None => return Ok(AgyState::unwatched()) }
+  let tracker = station_drivers::AgyStateTracker::new("",dir)
+  if !path.starts_with(root+"/") { return Err("invalid Agy state directory") }
+  let leaf = path.slice(root.length()+1,path.length())
+  if !station_drivers::is_valid_agy_session_id(leaf) || !station_sys::mkdir_p(path) { return Err("cannot create Agy state directory") }
+  let fd = host_agy_watch(path.as_cstr())
+  if fd<0 { return Err("cannot watch Agy state") }
+  Ok(AgyState::{tracker:tracker,root:root,leaf:leaf,fd:fd})
+}
+
+fn AgyState::sync(self : AgyState, now : Int64) -> Unit {
+  let tracker = self.tracker
+  if tracker.state_file("/").is_none() { return }
+  let rel = self.leaf+"/"+tracker.session_id+".json"
+  let bytes = match station_sys::read_file_under_nofollow_capped(self.root,rel,16384L) { Ok(b) => b; Err(_) => return }
+  let value = match AgyStopReport::from_json(bytes.to_string()) { Ok(v) => v; Err(_) => return }
+  tracker.holding = !value.fully_idle
+  if tracker.holding && tracker.holding_since.is_none() { tracker.holding_since = Some(value.at.unwrap_or(now)) }
+  if !tracker.holding { tracker.holding_since = None }
+}
+
+// No longer followed here, its process left running (warm_agents.pion): its directory kept for whoever takes it up.
+fn AgyState::unwatch(self : AgyState, w : World) -> Unit {
+  if self.fd >= 0 { tcp_close(w,self.fd) }
+}
+
+fn AgyState::close(self : AgyState, w : World) -> Unit {
+  if self.fd<0 { return }
+  tcp_close(w,self.fd)
+  match self.tracker.on_exited() {
+    Some(pair) => {
+      let (_,dir) = pair
+      match station_sys::read_dir(dir) { Some(files) => { for name in files { let _ = station_sys::unlink_under_nofollow(self.root,self.leaf+"/"+name) } }; None => () }
+      let _ = station_sys::rmdir_under_nofollow(self.root,self.leaf)
+    }
+    None => ()
+  }
+}
+
+fn AgyState::wait_idle(self : AgyState, w : World, input : RunnerInput, stop : host_runtime::CancelToken, pid : Int) -> Result[Unit,String] {
+  self.sync(clock_now_ms(w))
+  if !self.tracker.holding || self.fd<0 { return Ok(()) }
+  if !input.report(Request::Background(input.key,input.turn)) { return Err("station stopped") }
+  let reactor : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w,stop)?
+  if !reactor.add(w,self.fd,1,net::EV_READ) { reactor.close(w); return Err("cannot watch background tasks") }
+  let exit_fd = host_agent_exit_handle(pid)
+  if exit_fd<0 || !reactor.add(w,exit_fd,2,net::EV_READ) { if exit_fd>=0 { tcp_close(w,exit_fd) }; reactor.close(w); return Err("cannot watch background agent") }
+  let mut alive = true
+  while alive && self.tracker.holding && !host_runtime::cancelled(stop) {
+    match reactor.wait(w,-1) {
+      Ok(events) => { for event in events { match event { Source(2,_) => alive=false; Source(1,_) => if host_agy_changed(self.fd)>0 { self.sync(clock_now_ms(w)) }; _ => () } } }
+      Err(_) => break
+    }
+  }
+  reactor.close(w)
+  tcp_close(w,exit_fd)
+  Ok(())
+}

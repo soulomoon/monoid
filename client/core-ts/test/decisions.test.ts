@@ -5,6 +5,7 @@ import { conform } from "../src/conform.ts";
 import * as d from "../src/decisions.ts";
 import { holdLanguage, setCurrent } from "../src/i18n.ts";
 import { rowStateLine } from "../src/present.ts";
+import { shownMessage } from "../src/views/views.ts";
 
 holdLanguage();
 // deno-lint-ignore no-explicit-any
@@ -352,4 +353,149 @@ test("what_waits_in_a_chat_says_the_agents_need_else_its_posts_first_line", () =
   // None once the viewer let it go, or with nothing asked.
   assert.deepEqual(d.undecided({ creator: me, card: { ...card, dismissed: true } }), []);
   assert.deepEqual(d.undecided({ creator: me }), []);
+});
+
+test("legacy_password_card_without_type_is_normalized_and_conforms", () => {
+  const legacy = {
+    seq: 22,
+    ts: "9.000022",
+    authorKind: "agent",
+    text: "请求使用密码管理器条目「路由器」：登录配置页",
+    card: {
+      assignee: "owner@x.com",
+      password: {
+        request: "p_01TEST",
+        query: "路由器",
+        reason: "登录配置页",
+        mode: "env",
+        hosts: [],
+        owner: "owner@x.com",
+        box: "box_1",
+      },
+    },
+  };
+  const card = d.ofMessage(legacy);
+  assert.equal(card?.type, "password");
+  const out = d.inMessages([legacy], undefined);
+  shape("MessageCard", out[0].card);
+  assert.equal(out[0].card.type, "password");
+  assert.equal(out[0].card.passwordAsk?.request, "p_01TEST");
+
+  const malformed = shownMessage({ seq: 23, ts: "9.000023", authorKind: "agent", text: "bad card", card: { foo: "bar" } }, [], { email: "owner@x.com" }, [], [], [], null);
+  assert.equal("card" in malformed, false);
+});
+
+// The station's approval cards as their station posted them (in Chinese): with option ids, and from before ids.
+const mcpCard = (ids: boolean): J => ({
+  type: "options",
+  options: [
+    { ...(ids ? { id: "confirm" } : {}), label: "批准并应用", detail: "立即应用此 MCP 服务变更", action: "close", recommended: true },
+    { ...(ids ? { id: "decline" } : {}), label: "拒绝", detail: "取消此次变更", action: "close" },
+  ],
+  mcpServer: { ask: "mcp_1", action: "upsert", name: "docs" },
+});
+const retireCard = (kind: string): J => ({
+  type: "options",
+  options: [
+    { id: "confirm", label: "开始迁移", detail: "先传文件", action: "close", recommended: true },
+    { id: "decline", label: "先不迁移", detail: "通知 agent，什么都不做", action: "close" },
+  ],
+  retire: { ask: "r_1", kind, station: "st", name: "Mac", to: "st2", toName: "Linux" },
+});
+const moveCard = (ids: boolean): J => ({
+  type: "options",
+  options: [
+    { ...(ids ? { id: "confirm" } : {}), label: "全部迁走", detail: "依次迁过去", action: "close", recommended: true },
+    { ...(ids ? { id: "decline" } : {}), label: "先不迁", detail: "什么都不迁", action: "close" },
+  ],
+  move: { ask: "m_1", to: "st2", toName: "Linux" },
+});
+const inLang = (lang: "zh" | "zh-TW" | "en" | "ja" | "ko", f: () => void) => {
+  setCurrent(lang);
+  try {
+    f();
+  } finally {
+    setCurrent("zh");
+  }
+};
+
+test("a_station_approval_cards_options_are_in_the_viewers_language", () => {
+  const said: Record<string, [string, string, string, string]> = {
+    en: ["Refuse", "Cancel this change", "Approve and apply", "Apply this MCP server change now"],
+    ja: ["拒否", "この変更を取り消します", "承認して適用", "この MCP サーバーの変更をすぐに適用します"],
+    ko: ["거부", "이 변경을 취소합니다", "승인 후 적용", "이 MCP 서버 변경을 바로 적용합니다"],
+    "zh-TW": ["拒絕", "取消此次變更", "核准並套用", "立即套用此 MCP 服務變更"],
+    zh: ["拒绝", "取消此次变更", "批准并应用", "立即应用此 MCP 服务变更"],
+  };
+  for (const [lang, [decline, declineDetail, confirm, confirmDetail]] of Object.entries(said)) {
+    for (const ids of [true, false]) {
+      inLang(lang as "en", () => {
+        const shown = d.cardShown(mcpCard(ids)).options;
+        assert.deepEqual(shown, [
+          { label: decline, detail: declineDetail, closes: true },
+          { label: confirm, detail: confirmDetail, recommended: true, closes: true },
+        ], `${lang} ${ids ? "with" : "without"} ids`);
+        for (const o of shown) shape("DecisionOption", o);
+      });
+    }
+  }
+  inLang("en", () => {
+    // (a retirement's two moments word their options apart; its decline's detail is shared)
+    assert.deepEqual(d.cardShown(retireCard("start")).options.map((o: J) => [o.label, o.detail]), [["Not now", "Tell the agent; nothing is done"], ["Start moving", "Send the files first while the chats keep working; confirm the hand-over after"]]);
+    assert.deepEqual(d.cardShown(retireCard("hand_over")).options.map((o: J) => o.label), ["Not yet", "Pause the chats and hand over"]);
+    assert.deepEqual(d.cardShown(retireCard("other")).options.map((o: J) => o.label), ["先不迁移", "开始迁移"], "a retirement of a kind not known stays as posted");
+    for (const ids of [true, false]) assert.deepEqual(d.cardShown(moveCard(ids)).options.map((o: J) => [o.label, o.detail]), [["Not now", "Nothing is moved"], ["Move everything", "Each chat, its jobs, accounts and connects go to that station in turn; one that cannot move is said"]]);
+  });
+  inLang("ja", () => assert.deepEqual(d.cardShown(moveCard(true)).options.map((o: J) => o.label), ["今はしない", "すべて移行"]));
+  inLang("ko", () => assert.deepEqual(d.cardShown(retireCard("hand_over")).options.map((o: J) => o.label), ["아직 인계 안 함", "대화 일시 중지 및 인계"]));
+  inLang("zh-TW", () => assert.deepEqual(d.cardShown(retireCard("start")).options.map((o: J) => o.label), ["先不遷移", "開始遷移"]));
+});
+
+test("only_the_stations_own_approval_options_are_said_again", () => {
+  inLang("en", () => {
+    // An agent's card (no system field), recommended or not, with or without ids, is shown as its agent wrote it.
+    const agent: J = { type: "options", options: [{ id: "confirm", label: "部署", action: "close", recommended: true }, { label: "不部署", action: "close" }] };
+    assert.deepEqual(d.cardShown(agent).options, [{ label: "不部署", closes: true }, { label: "部署", recommended: true, closes: true }]);
+    // A card from before ids that is not two closing options, one recommended, is not guessed at.
+    const three: J = { ...mcpCard(false), options: [...mcpCard(false).options, { label: "再想想", action: "close" }] };
+    assert.deepEqual(d.cardShown(three).options.map((o: J) => o.label), ["拒绝", "再想想", "批准并应用"]);
+    const none: J = { ...moveCard(false), options: moveCard(false).options.map((o: J) => ({ ...o, recommended: false })) };
+    assert.deepEqual(d.cardShown(none).options.map((o: J) => o.label), ["全部迁走", "先不迁"]);
+    // An option that does not close is no approval.
+    const open: J = { ...mcpCard(true), options: [{ ...mcpCard(true).options[0], action: undefined }, mcpCard(true).options[1]] };
+    assert.deepEqual(d.cardShown(open).options.map((o: J) => o.label), ["Refuse", "批准并应用"]);
+    assert.equal(d.systemOptionId(open, open.options[0], open.options), null);
+    assert.equal(d.systemCardKind({ type: "options", options: [] }), null);
+  });
+  // (nothing given is written: shared values are frozen)
+  const frozen = Object.freeze({ ...mcpCard(true), options: Object.freeze(mcpCard(true).options.map((o: J) => Object.freeze(o))) });
+  assert.equal(d.cardShown(frozen).options.length, 2);
+});
+
+test("a_picked_approval_option_is_the_cards_own_label_and_id_however_it_was_shown", () => {
+  const row = (card: J) => ({ seq: 4, card, message: { seq: 4, ts: "9.000004", text: "批准这个 MCP 变更吗？", authorName: "Claude" } });
+  inLang("en", () => {
+    const c = row(mcpCard(true));
+    const confirm = { label: "批准并应用", shownLabel: "Approve and apply", id: "confirm", closes: true };
+    assert.deepEqual(d.resolveOption(c, " Approve and apply "), confirm, "by the words shown");
+    assert.deepEqual(d.resolveOption(c, "批准并应用"), confirm, "by the card's own label");
+    assert.deepEqual(d.resolveOption(c, "confirm"), confirm, "by its id");
+    assert.deepEqual(d.resolveOption(c, "Refuse"), { label: "拒绝", shownLabel: "Refuse", id: "decline", closes: true });
+    assert.equal(d.resolveOption(c, "Approve"), null);
+    assert.equal(d.resolveOption(c, " "), null);
+    assert.equal(d.closes(c, "Approve and apply"), true);
+    assert.deepEqual(d.answer(c, "批准并应用")![0], "Approve and apply");
+    // From before ids: the recommended of its two closing options confirms.
+    assert.deepEqual(d.resolveOption(row(moveCard(false)), "Not now"), { label: "先不迁", shownLabel: "Not now", id: "decline", closes: true });
+    assert.deepEqual(d.resolveOption(row(retireCard("hand_over")), "Pause the chats and hand over"), { label: "开始迁移", shownLabel: "Pause the chats and hand over", id: "confirm", closes: true });
+    // An agent's card: as written, its own id kept, an option that sends a message not closing.
+    const agent = row({ type: "options", options: [{ id: "ship", label: " 部署 " }, { label: "不需要部署", action: "close" }] });
+    assert.deepEqual(d.resolveOption(agent, "部署"), { label: "部署", shownLabel: "部署", id: "ship", closes: false });
+    assert.deepEqual(d.resolveOption(agent, "不需要部署"), { label: "不需要部署", shownLabel: "不需要部署", closes: true });
+    assert.equal(d.closes(agent, "部署"), false);
+    assert.equal(d.resolveOption(textCard(5), "sk"), null);
+  });
+  inLang("ja", () => assert.deepEqual(d.resolveOption(row(mcpCard(true)), "承認して適用")?.label, "批准并应用"));
+  inLang("ko", () => assert.deepEqual(d.resolveOption(row(retireCard("start")), "이전 시작")?.id, "confirm"));
+  inLang("zh-TW", () => assert.deepEqual(d.resolveOption(row(moveCard(true)), "先不遷")?.id, "decline"));
 });

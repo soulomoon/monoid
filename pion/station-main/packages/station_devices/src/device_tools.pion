@@ -1,0 +1,375 @@
+// Pure device tools state & policy (`process.*` ring buffer, path protection, admission, JSON envelopes).
+// Mirrors `station/src/device/tools.ts` and `station/src/mesh/tools.ts`; OS process spawning stays in `station_main`.
+
+import "base_codec"
+import "station_common"
+
+/// Maximum output bytes retained per kept device-tool process (`station/src/device/tools.ts` `PROCESS_KEEP`).
+pub let DEVICE_TOOL_PROCESS_KEEP : Int = 4194304
+
+/// Maximum concurrent kept device-tool processes (`station/src/device/tools.ts` `MAX_PROCESSES`).
+pub let DEVICE_TOOL_MAX_PROCESSES : Int = 32
+
+pub fn dt_err(code : String, msg : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("ok", base_codec::json_bool(false)),
+    (
+      "error",
+      base_codec::json_obj([
+        ("code", base_codec::json_str(code)),
+        ("message", base_codec::json_str(msg)),
+      ]),
+    ),
+  ])
+}
+
+pub fn dt_ok(result : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("result", result),
+  ])
+}
+
+/// Bounded output ring buffer for a kept device-tool process (`PROCESS_KEEP` = 4 MiB).
+/// Uses a moving `head` index with amortized O(1) eviction (periodic compaction instead of O(n) shift per drop).
+pub struct DeviceProcBuf {
+  chunks : Array[Bytes]
+  mut head : Int
+  pub mut base : Int
+  pub mut total : Int
+}
+
+pub fn DeviceProcBuf::new() -> DeviceProcBuf {
+  DeviceProcBuf::{ chunks: [], head: 0, base: 0, total: 0 }
+}
+
+pub fn DeviceProcBuf::take_chunk(self : DeviceProcBuf, chunk : Bytes) -> Unit {
+  if chunk.length() == 0 {
+    return
+  }
+  self.chunks.push(chunk)
+  self.total = self.total + chunk.length()
+  let mut held = self.total - self.base
+  while held > DEVICE_TOOL_PROCESS_KEEP && self.chunks.length() - self.head > 1 {
+    let dropped = self.chunks[self.head]
+    self.head = self.head + 1
+    self.base = self.base + dropped.length()
+    held = held - dropped.length()
+  }
+  if self.head >= 64 && self.head * 2 >= self.chunks.length() {
+    let rest : Array[Bytes] = []
+    for i in self.head..<self.chunks.length() {
+      rest.push(self.chunks[i])
+    }
+    self.chunks.clear()
+    for i in 0..<rest.length() {
+      self.chunks.push(rest[i])
+    }
+    self.head = 0
+  }
+}
+
+/// Slice bytes from the ring buffer starting at `since_raw` (`station/src/device/tools.ts:409-418`).
+pub fn DeviceProcBuf::tail_slice(self : DeviceProcBuf, since_raw : Int) -> Bytes {
+  let since = if since_raw > self.base { since_raw } else { self.base }
+  let mut total_len = 0
+  for i in self.head..<self.chunks.length() {
+    total_len = total_len + self.chunks[i].length()
+  }
+  let offset = since - self.base
+  if offset >= total_len {
+    return Bytes::new(0)
+  }
+  let out_len = total_len - offset
+  let out = Bytes::new(out_len)
+  let mut pos = 0
+  let mut out_pos = 0
+  for i in self.head..<self.chunks.length() {
+    let c = self.chunks[i]
+    let clen = c.length()
+    if pos + clen <= offset {
+      pos = pos + clen
+      continue
+    }
+    let start_in = if offset > pos { offset - pos } else { 0 }
+    for j in start_in..<clen {
+      out[out_pos] = c[j]
+      out_pos = out_pos + 1
+    }
+    pos = pos + clen
+  }
+  out
+}
+
+pub fn dt_trim_trailing_sep(path : String, sep : String) -> String {
+  let mut p = path
+  while p.length() > 1 && p.ends_with(sep) {
+    p = station_common::slice_bytes_str(p.to_bytes(), 0, p.length() - sep.length())
+  }
+  p
+}
+
+pub fn dt_path_within(candidate : String, root : String, sep : String) -> Bool {
+  let c = dt_trim_trailing_sep(candidate, sep)
+  let r = dt_trim_trailing_sep(root, sep)
+  if r.length() == 0 {
+    return false
+  }
+  c == r || c.starts_with(r + sep)
+}
+
+fn dt_join_one(base : String, sep : String, leaf : String) -> String {
+  let b = dt_trim_trailing_sep(base, sep)
+  if b == sep { b + leaf } else { b + sep + leaf }
+}
+
+/// Pure path-containment check against protected station roots (`station/src/device/tools.ts:158-173`).
+pub fn device_tool_path_protected_pure(
+  asked : String,
+  data_dir : String,
+  home_dir : String,
+  sep : String,
+) -> Bool {
+  if data_dir.length() > 0 && dt_path_within(asked, data_dir, sep) {
+    return true
+  }
+  if home_dir.length() > 0 {
+    if dt_path_within(asked, dt_join_one(home_dir, sep, ".claude"), sep) ||
+    dt_path_within(asked, dt_join_one(home_dir, sep, ".codex"), sep) ||
+    dt_path_within(asked, dt_join_one(home_dir, sep, ".claude.json"), sep) {
+      return true
+    }
+  }
+  false
+}
+
+/// Known device tool ops (1:1 with `station/src/device/tools.ts:34-44`).
+pub fn device_tool_op_known(op : String) -> Bool {
+  op == "exec" ||
+  op == "fs.read" ||
+  op == "fs.write" ||
+  op == "fs.list" ||
+  op == "fs.stat" ||
+  op == "process.start" ||
+  op == "process.write" ||
+  op == "process.tail" ||
+  op == "process.stop" ||
+  op == "process.list" ||
+  op == "runtime.probe" ||
+  op == "session.start" ||
+  op == "session.say" ||
+  op == "session.status"
+}
+
+pub fn device_tool_access_of(cfg_raw : base_codec::Json) -> String {
+  match base_codec::json_get(cfg_raw, "tools") {
+    Some(tools_obj) => match station_common::json_str_field(tools_obj, "access") {
+      Some(s) if s == "off" || s == "read" || s == "full" => s
+      _ => "off"
+    }
+    None => "off"
+  }
+}
+
+pub fn device_tool_op_permitted(access : String, op : String) -> Bool {
+  if access == "full" {
+    true
+  } else if access == "read" {
+    op == "fs.read" ||
+    op == "fs.list" ||
+    op == "fs.stat" ||
+    op == "runtime.probe" ||
+    op == "process.list" ||
+    op == "process.tail" ||
+    op == "session.status"
+  } else {
+    false
+  }
+}
+
+/// Pure shared admission check for both presence-socket device tools and `comma/tools/1` ALPN
+/// (1:1 with `station/src/mesh/mesh.ts:291,308` & `station/src/mesh/tools.ts`).
+pub fn validate_device_tools_admission_raw(
+  has_cloud : Bool,
+  removed : Bool,
+  home_workspace : String,
+  gateway_keys : Array[String],
+  cfg_raw : base_codec::Json,
+  head : base_codec::Json,
+  remote_id_opt : Option[String],
+) -> Result[(String, String, base_codec::Json), base_codec::Json] {
+  if !has_cloud {
+    return Err(dt_err("forbidden", "this station takes no device tools"))
+  }
+  if removed {
+    return Err(dt_err("forbidden", "station removed"))
+  }
+  match remote_id_opt {
+    Some(remote_id) => {
+      let mut is_gateway = false
+      for i in 0..<gateway_keys.length() {
+        if gateway_keys[i] == remote_id {
+          is_gateway = true
+          break
+        }
+      }
+      if !is_gateway {
+        return Err(dt_err("forbidden", "not a gateway of this station's control plane"))
+      }
+    }
+    None => ()
+  }
+  let op = station_common::json_str_field(head, "op").unwrap_or("")
+  if op.length() == 0 {
+    return Err(dt_err("invalid_request", "a request names its op"))
+  }
+  let ctx_obj = match base_codec::json_get(head, "context") {
+    Some(c) => c
+    None => base_codec::json_obj([])
+  }
+  let req_ws = station_common::json_str_field(ctx_obj, "workspace").unwrap_or("")
+  if req_ws != home_workspace || req_ws.length() == 0 {
+    return Err(dt_err("forbidden", "the request is for another workspace than this station's"))
+  }
+  if !device_tool_op_known(op) {
+    return Err(dt_err("unknown_op", "unknown op " + op))
+  }
+  let access = device_tool_access_of(cfg_raw)
+  if !device_tool_op_permitted(access, op) {
+    let msg = if access == "off" {
+      "device tools are turned off on this station"
+    } else {
+      op + " needs full access; this station allows " + access
+    }
+    return Err(dt_err("forbidden", msg))
+  }
+  let args = match base_codec::json_get(head, "args") {
+    Some(a) => a
+    None => base_codec::json_obj([])
+  }
+  Ok((op, req_ws, args))
+}
+
+/// Extract optional `env` object overrides `(key, value)` from `process.start` args.
+pub fn dt_parse_env_entries(args : base_codec::Json) -> Result[Option[Array[(String, String)]], base_codec::Json] {
+  match base_codec::json_get(args, "env") {
+    None | Some(base_codec::Json::Null) => Ok(None)
+    Some(base_codec::Json::Obj(entries)) => {
+      if entries.length() == 0 {
+        return Ok(None)
+      }
+      let extra : Array[(String, String)] = []
+      for i in 0..<entries.length() {
+        let (k, v) = entries[i]
+        match v {
+          base_codec::Json::Str(s) => extra.push((k, s))
+          _ => return Err(dt_err("invalid_request", "env values must be strings"))
+        }
+      }
+      Ok(Some(extra))
+    }
+    _ => Err(dt_err("invalid_request", "env must be an object of string values"))
+  }
+}
+
+pub fn dt_process_list_item(
+  id : String,
+  command : String,
+  pid : Int,
+  started_at_ms : Int64,
+  exited : Bool,
+  exit_code : Option[Int],
+) -> base_codec::Json {
+  let exit_j = match exit_code {
+    Some(c) => base_codec::json_int(c)
+    None => base_codec::json_null()
+  }
+  base_codec::json_obj([
+    ("process_id", base_codec::json_str(id)),
+    ("command", base_codec::json_str(command)),
+    ("pid", base_codec::json_int(pid)),
+    ("started_at_ms", base_codec::json_int64(started_at_ms)),
+    ("exited", base_codec::json_bool(exited)),
+    ("exit_code", exit_j),
+  ])
+}
+
+pub fn dt_tail_result(
+  data_b64 : String,
+  next : Int,
+  exited : Bool,
+  exit_code : Option[Int],
+) -> base_codec::Json {
+  let out_fields : Array[(String, base_codec::Json)] = [
+    ("data_base64", base_codec::json_str(data_b64)),
+    ("next", base_codec::json_int(next)),
+    ("exited", base_codec::json_bool(exited)),
+  ]
+  if exited {
+    let exit_j = match exit_code {
+      Some(c) => base_codec::json_int(c)
+      None => base_codec::json_null()
+    }
+    out_fields.push(("exit_code", exit_j))
+  }
+  dt_ok(base_codec::json_obj(out_fields))
+}
+
+pub fn dt_stop_result(id : String, exited : Bool) -> base_codec::Json {
+  dt_ok(
+    base_codec::json_obj([
+      ("process_id", base_codec::json_str(id)),
+      ("exited", base_codec::json_bool(exited)),
+    ]),
+  )
+}
+
+/// Resolve `process.start` `cwd`: empty -> `home_dir`, relative -> joined onto `home_dir`, absolute -> unchanged.
+pub fn dt_resolve_cwd(cwd_raw : String, home_dir : String, sep : String) -> String {
+  if cwd_raw.length() == 0 {
+    return home_dir
+  }
+  if cwd_raw.starts_with("/") || cwd_raw.starts_with("\\") || (cwd_raw.length() >= 2 && cwd_raw.code_unit_at(1) == 58) {
+    return cwd_raw
+  }
+  if home_dir.length() == 0 {
+    return cwd_raw
+  }
+  dt_join_one(home_dir, sep, cwd_raw)
+}
+
+/// Enforce the `DEVICE_TOOL_MAX_PROCESSES` (32) cap across all kept processes (including exited ones):
+/// when at capacity, evicts the earliest-started exited process; rejects only if all 32 are still running.
+pub fn dt_pick_eviction_candidate(
+  entries : Array[(String, Bool, Int64)],
+) -> Result[Option[String], base_codec::Json] {
+  if entries.length() < DEVICE_TOOL_MAX_PROCESSES {
+    return Ok(None)
+  }
+  let mut best_id : Option[String] = None
+  let mut best_started : Int64 = 0L
+  for i in 0..<entries.length() {
+    let (id, exited, started_at) = entries[i]
+    if exited {
+      match best_id {
+        None => {
+          best_id = Some(id)
+          best_started = started_at
+        }
+        Some(_) => if started_at < best_started {
+          best_id = Some(id)
+          best_started = started_at
+        }
+      }
+    }
+  }
+  match best_id {
+    Some(id) => Ok(Some(id))
+    None => Err(
+      dt_err(
+        "too_many_processes",
+        DEVICE_TOOL_MAX_PROCESSES.to_string() + " processes are already running; stop one first",
+      ),
+    )
+  }
+}

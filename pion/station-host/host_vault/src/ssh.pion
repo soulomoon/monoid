@@ -1,0 +1,105 @@
+import "crypto"
+import "host_runtime"
+import "station_vault"
+
+// SSH agent keys are station_vault's (`parse_ssh_private_key`, `handle_agent_message`): OpenSSH and PKCS#8 Ed25519,
+// OpenSSH/PKCS#8 RSA, and here also PKCS#1 RSA (`BEGIN RSA PRIVATE KEY`, put in PKCS#8's envelope). RSA signs
+// rsa-sha2-256 only; rsa-sha2-512 and legacy SHA-1 `ssh-rsa` fail closed.
+
+fn ssh_loop(w : World, c : Connection, key : station_vault::SshEd25519Key, active : () -> Bool, on_use : Option[(String) -> Unit] = None, on_refuse_rsa_sha512 : Option[() -> Unit] = None) -> Result[Unit, String] {
+  let mut pending = ""
+  while true {
+    let part = c.read(w, 16384)?
+    if part == "" { return if pending == "" { Ok(()) } else { Err("incomplete SSH agent message") } }
+    let (frames, rest) = station_vault::unframe_agent_messages((pending + part).to_bytes())?
+    pending = rest.to_string()
+    for frame in frames {
+      if !active() { return Err("SSH grant ended") }
+      let (response, signed) = station_vault::handle_agent_message(key, frame, true, on_refuse_rsa_sha512=on_refuse_rsa_sha512)
+      if signed { match on_use { Some(f) => f("ssh signature"); None => () } }
+      c.write(w, station_vault::frame_agent_message(response).to_string())?
+    }
+  }
+  Ok(())
+}
+
+fn bytes_of(parts : Array[Int]) -> Bytes {
+  let out = Bytes::new(parts.length())
+  for i in 0..<parts.length() { out[i] = parts[i].to_byte() }
+  out
+}
+
+fn joined(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts { n = n + p.length() }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in parts {
+    for i in 0..<p.length() { out[at + i] = p[i] }
+    at = at + p.length()
+  }
+  out
+}
+
+fn der_tlv(tag : Int, body : Bytes) -> Bytes {
+  let n = body.length()
+  let head = if n < 0x80 { bytes_of([tag, n]) } else if n < 0x100 { bytes_of([tag, 0x81, n]) } else if n < 0x10000 {
+    bytes_of([tag, 0x82, n >> 8, n & 0xFF])
+  } else { bytes_of([tag, 0x83, n >> 16, (n >> 8) & 0xFF, n & 0xFF]) }
+  joined([head, body])
+}
+
+// A PKCS#1 RSAPrivateKey as PKCS#8's PrivateKeyInfo (version 0, rsaEncryption with NULL parameters).
+fn pkcs8_of_pkcs1(pkcs1 : Bytes) -> Bytes {
+  let version = bytes_of([0x02, 0x01, 0x00])
+  let alg = bytes_of([0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00])
+  let key = der_tlv(0x04, pkcs1)
+  let body = joined([version, alg, key])
+  let out = der_tlv(0x30, body)
+  wipe(key)
+  wipe(body)
+  out
+}
+
+fn wipe(b : Bytes) -> Unit {
+  for i in 0..<b.length() { b[i] = 0 as Byte }
+}
+
+/// The SSH key an approved secret holds.
+pub fn ssh_key(text : String) -> Result[station_vault::SshEd25519Key, String] {
+  if !text.contains("-----BEGIN RSA PRIVATE KEY-----") { return station_vault::parse_ssh_private_key(text) }
+  let pkcs1 = station_vault::pem_decode(text, "RSA PRIVATE KEY")?
+  let pkcs8 = pkcs8_of_pkcs1(pkcs1)
+  let pem = station_vault::pem_encode(pkcs8, label="PRIVATE KEY")
+  wipe(pkcs1)
+  wipe(pkcs8)
+  station_vault::parse_ssh_private_key(pem)
+}
+
+/// `(kind, pub_blob_hex)` of an approved SSH key.
+pub fn inspect_ssh_pem(pem : String) -> Result[(String, String), String] {
+  let key = ssh_key(pem)?
+  let kind = match key.rsa { Some(_) => "ssh-rsa"; None => "ssh-ed25519" }
+  let blob = crypto::bytes_to_hex(key.blob)
+  key.scrub()
+  Ok((kind, blob))
+}
+
+/// Serves one accepted Unix-socket client with the key `pem` holds; the caller owns `fd`.
+pub fn serve_ssh_pem_connection(w : World, pem : String, fd : Int, stop : host_runtime::CancelToken, timeout_ms : Int, active : () -> Bool, on_use : Option[(String) -> Unit] = None, on_refuse_rsa_sha512 : Option[() -> Unit] = None) -> Result[Unit, String] {
+  let key = ssh_key(pem)?
+  let c = match Connection::open(w, fd, stop, clock_monotonic_us() + timeout_ms.to_int64() * 1000L) {
+    Ok(conn) => conn
+    Err(e) => { key.scrub(); return Err(e) }
+  }
+  let r = ssh_loop(w, c, key, active, on_use=on_use, on_refuse_rsa_sha512=on_refuse_rsa_sha512)
+  key.scrub()
+  c.close(w)
+  r
+}
+
+// The run owns the private Unix listener. Each client can use only this key.
+pub fn RunGrant::ssh_connection(self : RunGrant, w : World, fd : Int, stop : host_runtime::CancelToken, timeout_ms : Int, active : () -> Bool, on_use : Option[(String) -> Unit] = None, on_refuse_rsa_sha512 : Option[() -> Unit] = None) -> Result[Unit, String] {
+  if self.mode != "ssh" || !active() { return Err("active SSH grant required") }
+  serve_ssh_pem_connection(w, self.secret, fd, stop, timeout_ms, active, on_use=on_use, on_refuse_rsa_sha512=on_refuse_rsa_sha512)
+}

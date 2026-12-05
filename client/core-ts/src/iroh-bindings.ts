@@ -38,11 +38,11 @@ export type BoundEndpoint = {
   /// The addon's alone (iroh-wasm takes no connections): the next one coming, its handshake done, and the ALPN agreed.
   accept?(): Promise<(BoundConnection & { alpn(): Uint8Array }) | null>;
   addAddr(addr: IrohAddr): void;
-  networkChange(): Promise<void>;
+  networkChange(reconnectRelays?: boolean): Promise<void>;
   relayStatus(): { url: string; connected: boolean; access?: string }[];
   setRelayEntries?(entries: { entry: string; relay: string }[]): Promise<void>;
   setDisabledRelays?(id: string, relays: string[]): Promise<void>;
-  insertRelay?(url: string): Promise<void>;
+  insertRelay?(url: string, token?: string): Promise<void>;
   removeRelay?(url: string): Promise<void>;
   mediaDatagrams?(): boolean;
   close(): Promise<void>;
@@ -73,11 +73,37 @@ export function wrapIroh(bind: (o: BindOptions) => Promise<BoundEndpoint>, bytes
     reset: (code) => void Promise.resolve(s.reset?.(code)).catch(() => {}),
     ...(s.receiveMediaDatagrams && { receiveMediaDatagrams: (token: number) => call(() => s.receiveMediaDatagrams!(token)) }),
   });
+  const openStream = <A extends BoundStream | null>(f: () => Promise<A>): Effect.Effect<A, HostError> =>
+    Effect.callback<A, HostError>((resume) => {
+      let interrupted = false;
+      let promise: Promise<A>;
+      try {
+        promise = f();
+      } catch (e) {
+        resume(Effect.fail(host(e)));
+        return;
+      }
+      promise.then(
+        (s) => {
+          if (interrupted) {
+            if (s !== null) void Promise.resolve(s.reset?.(0)).catch(() => {});
+            return;
+          }
+          resume(Effect.succeed(s));
+        },
+        (e) => {
+          if (!interrupted) resume(Effect.fail(host(e)));
+        },
+      );
+      return Effect.sync(() => {
+        interrupted = true;
+      });
+    });
   const connection = (c: BoundConnection, resolveAll: (relays: (string | null)[]) => (string | null)[]): IrohConnection => ({
     remoteId: () => c.remoteId(),
-    openBi: () => Effect.map(call(() => c.openBi()), stream),
-    acceptBi: () => Effect.orElseSucceed(Effect.map(call(() => c.acceptBi()), (s) => (s === null ? null : stream(s))), () => null),
-    openUni: () => Effect.map(call(() => c.openUni()), stream),
+    openBi: () => Effect.map(openStream(() => c.openBi()), stream),
+    acceptBi: () => Effect.orElseSucceed(Effect.map(openStream(() => c.acceptBi()), (s) => (s === null ? null : stream(s))), () => null),
+    openUni: () => Effect.map(openStream(() => c.openUni()), stream),
     close: (code, reason) => c.close(code, reason),
     closeReason: () => c.closeReason() ?? null,
     closed: () => Effect.promise(() => c.closedInfo()),
@@ -116,11 +142,11 @@ export function wrapIroh(bind: (o: BindOptions) => Promise<BoundEndpoint>, bytes
         accept: () => Effect.orElseSucceed(Effect.map(call(accept), (c) => (c === null ? null : { connection: connection(c, access.resolveAll), alpn: view(c.alpn()) })), () => null),
       }),
       addAddr: (addr) => e.addAddr(addr),
-      networkChange: () => Effect.ensuring(Effect.promise(() => e.networkChange()), Effect.sync(access.clear)),
+      networkChange: (reconnectRelays?: boolean) => Effect.ensuring(Effect.promise(() => (reconnectRelays ? e.networkChange(true) : e.networkChange())), Effect.sync(access.clear)),
       relayStatus: access.readStatus,
       ...(e.setRelayEntries && { setRelayEntries: (entries: { entry: string; relay: string }[]) => Effect.ensuring(call(() => e.setRelayEntries!(entries)), Effect.sync(access.clear)) }),
       ...(options.relayControls && e.setDisabledRelays && { setDisabledRelays: (id: string, relays: string[]) => call(() => e.setDisabledRelays!(id, relays)) }),
-      ...(options.relayControls && e.insertRelay && { insertRelay: (url: string) => Effect.ensuring(call(() => e.insertRelay!(url)), Effect.sync(access.clear)) }),
+      ...(options.relayControls && e.insertRelay && { insertRelay: (url: string, token?: string) => Effect.ensuring(call(() => (token === undefined ? e.insertRelay!(url) : e.insertRelay!(url, token))), Effect.sync(access.clear)) }),
       ...(options.relayControls && e.removeRelay && { removeRelay: (url: string) => Effect.ensuring(call(() => e.removeRelay!(url)), Effect.sync(access.clear)) }),
       ...(e.mediaDatagrams && { mediaDatagrams: () => e.mediaDatagrams!() }),
       close: () => Effect.promise(() => e.close()),

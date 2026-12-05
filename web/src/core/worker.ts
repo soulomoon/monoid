@@ -309,7 +309,7 @@ void navigator.locks.request(tabLock(tab), () => new Promise<void>(() => {}));
 relay.postMessage({ hello: tab } satisfies Relayed);
 /** The lock taken from this worker by another that heard nothing from it: this core is done, and its page starts a worker that follows that one. */
 const lost = (error: unknown) => {
-  if ((error as { name?: unknown } | null)?.name === "AbortError") fatal("核心已被其他页面接管");
+  if ((error as { name?: unknown } | null)?.name === "AbortError") fatal("core lock taken by another tab");
   else fault(error);
 };
 // Runs the core once the lock is this worker's: at once when no other tab runs one, else when it goes.
@@ -333,7 +333,7 @@ async function lead(): Promise<void> {
     if (!dead) fault(error);
     fatal(reason);
   }, loadSqlite, fault, typeof __BUILD__ === "string" ? __BUILD__ : "", import.meta.env.DEV ? 0 : BUILT_AT);
-  ready.catch((error: unknown) => fatal(`核心启动失败：${String(error)}`));
+  ready.catch((error: unknown) => fatal(`core failed to start: ${String(error)}`));
   const running = await ready;
   core = running;
   leader = tab;

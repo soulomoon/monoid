@@ -81,6 +81,7 @@ export class DirectoryMembers {
   /** addMembers once allowed: each email a member now, or as soon as it first signs in. */
   addEmails(by: string, workspace: string, role: Role, wanted: string[]): { joined: string[]; added: string[]; already: string[]; view: ChangedView | null } {
     const joined: string[] = [];
+    const joinedSubs: string[] = [];
     const added: string[] = [];
     const already: string[] = [];
     const cap = this.#host.memberCap(workspace);
@@ -99,6 +100,7 @@ export class DirectoryMembers {
         const accounts = this.#db.byEmail(email);
         if (accounts.length > 0) {
           for (const account of accounts) {
+            if (!this.#db.one("SELECT 1 AS x FROM members WHERE workspace = ? AND sub = ?", workspace, account)) joinedSubs.push(account);
             this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (workspace, sub) DO NOTHING", workspace, account, role, nowSeconds());
             this.#db.run("UPDATE users SET admitted = 'invitation' WHERE sub = ? AND admitted IS NULL", account);
           }
@@ -110,7 +112,10 @@ export class DirectoryMembers {
         }
       }
     });
-    const view = this.#host.changed(workspace, true, joined.flatMap((e) => this.#db.byEmail(e)));
+    const ownerJoined = role === "owner" && joinedSubs.length > 0;
+    const view = this.#host.changed(workspace, true, joined.flatMap((e) => this.#db.byEmail(e)), null, "all", ownerJoined && this.#db.peerWorkspaces(workspace).length > 0);
+    if (ownerJoined) this.#host.notifyStationPeers(workspace);
+    if (joinedSubs.length > 0) this.#host.wakePersonLocks(this.#db.stationsIn(workspace), joinedSubs);
     return { joined, added, already, view };
   }
 
@@ -168,7 +173,11 @@ export class DirectoryMembers {
       if (!existing) this.#db.run("INSERT INTO members (workspace, sub, role, added_at) VALUES (?, ?, ?, ?)", workspace, sub, row!.role, nowSeconds());
       else if (ROLES.indexOf(row!.role as Role) < ROLES.indexOf(existing.role as Role)) this.#db.run("UPDATE members SET role = ? WHERE workspace = ? AND sub = ?", row!.role, workspace, sub);
     });
-    return this.#host.view(sub, workspace, this.#host.changed(workspace, true));
+    const ownerJoined = row!.role === "owner";
+    const kept = this.#host.changed(workspace, true, [], null, "all", ownerJoined && this.#db.peerWorkspaces(workspace).length > 0);
+    if (ownerJoined) this.#host.notifyStationPeers(workspace);
+    if (!existing) this.#host.wakePersonLocks(this.#db.stationsIn(workspace), [sub]);
+    return this.#host.view(sub, workspace, kept);
   }
 
   /** Invitations waiting for this email: what someone sees right after signing in. */
@@ -193,7 +202,11 @@ export class DirectoryMembers {
       // As with the invitation's link, accepting grants its role without lowering one already held.
       else if (ROLES.indexOf(row!.role as Role) < ROLES.indexOf(existing.role as Role)) this.#db.run("UPDATE members SET role = ? WHERE workspace = ? AND sub = ?", row!.role, workspace, sub);
     });
-    return this.#host.view(sub, workspace, this.#host.changed(workspace, true));
+    const ownerJoined = row!.role === "owner";
+    const kept = this.#host.changed(workspace, true, [], null, "all", ownerJoined && this.#db.peerWorkspaces(workspace).length > 0);
+    if (ownerJoined) this.#host.notifyStationPeers(workspace);
+    if (!existing) this.#host.wakePersonLocks(this.#db.stationsIn(workspace), [sub]);
+    return this.#host.view(sub, workspace, kept);
   }
 
   declineById(email: string, id: string): void {
@@ -222,11 +235,12 @@ export class DirectoryMembers {
     this.#db.run("UPDATE members SET role = ? WHERE workspace = ? AND sub = ?", role, workspace, target);
     // The credentials it holds name its old role: its stations take none of them from now on (it gets a new one).
     this.#host.revoke(workspace, "sub", target);
-    const kept = this.#host.changed(workspace, false);
+    const ownerChanged = current!.role === "owner" || role === "owner";
+    this.#host.changed(workspace, false, [], null, "all", ownerChanged && this.#db.peerWorkspaces(workspace).length > 0);
+    if (ownerChanged) this.#host.notifyStationPeers(workspace);
     this.#host.tell([target], LIST);
-    const view = this.#host.view(sub, workspace, kept);
     await this.#host.delivered();
-    return view;
+    return this.#host.view(sub, workspace);
   }
 
   /** Removes a member; anyone may remove themselves (leave). */
@@ -242,9 +256,11 @@ export class DirectoryMembers {
     this.#db.run("DELETE FROM members WHERE workspace = ? AND sub = ?", workspace, target);
     const email = this.#db.one("SELECT email FROM users WHERE sub = ?", target)?.email as string | undefined;
     if (email) this.forgetMailRetry(workspace, email);
-    this.#host.rigsGone(workspace, target);
+    const removedShared = this.#host.rigsGone(workspace, target);
     this.#host.revoke(workspace, "sub", target);
-    this.#host.changed(workspace, true, [target]);
+    const ownerRemoved = row!.role === "owner";
+    this.#host.changed(workspace, true, [target], null, "all", removedShared || (ownerRemoved && this.#db.peerWorkspaces(workspace).length > 0));
+    if (ownerRemoved) this.#host.notifyStationPeers(workspace);
     await this.#host.delivered();
   }
 
@@ -266,11 +282,13 @@ export class DirectoryMembers {
       this.#db.role(sub, workspace, ["owner"]);
       this.#host.removeWorkspace(workspace);
     }
-    for (const { workspace } of memberships.filter((m) => !alone.includes(m.workspace))) {
+    for (const { workspace, role } of memberships.filter((m) => !alone.includes(m.workspace))) {
       this.#db.run("DELETE FROM members WHERE workspace = ? AND sub = ?", workspace, sub);
-      this.#host.rigsGone(workspace, sub);
+      const removedShared = this.#host.rigsGone(workspace, sub);
       this.#host.revoke(workspace, "sub", sub);
-      this.#host.changed(workspace, true);
+      const ownerRemoved = role === "owner";
+      this.#host.changed(workspace, true, [], null, "all", removedShared || (ownerRemoved && this.#db.peerWorkspaces(workspace).length > 0));
+      if (ownerRemoved) this.#host.notifyStationPeers(workspace);
     }
     const appleTokens: string[] = [];
     this.#db.ctx.storage.transactionSync(() => {

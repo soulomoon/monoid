@@ -8,6 +8,7 @@
 // after still.fail's, as they are added or taken away; and a relay every workspace of the station's turns off (`off`:
 // one's URL, `ours` for still.fail's) is not kept, nor dialed to another station (`stationAddr`).
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { isIPv4, isIPv6 } from "node:net";
 import { dirname } from "node:path";
 import { Clock, Effect, Option, Schedule, Stream } from "effect";
 import type { Net } from "../jobs/load.ts";
@@ -17,6 +18,7 @@ import { ControlPlane } from "../services.ts";
 import type { Cloud } from "../cloud/state.ts";
 import type { Addr, Connection, Endpoint } from "./native.ts";
 import { offRelays, sameUrl, waysOf, workspaceRelays } from "./ways.ts";
+import { relayTokensOf, type RelayToken } from "./relay-token.ts";
 import type { Ways } from "./ways.ts";
 
 /// Asking our relays whether they answer is asking an outside system: the one timer here.
@@ -28,7 +30,7 @@ const RELAY_RANK_TIMEOUT_MS = 5_000;
 
 /// The relays the station is kept on: each of its workspaces' (`workspaceRelays`: still.fail's, then its own, but those
 /// its ways turn off), the home one's first; still.fail's where it is in none. What its endpoint is bound with (mesh.ts,
-/// rig/main.ts), so a front's endpoint taken over in a handover is reconciled with all of them (mesh.mbt `bind`).
+/// rig/main.ts), so a front's endpoint taken over in a handover is reconciled with all of them (stillfail-pion `bind`).
 export function wantedRelays(state: Cloud): string[] {
   const ways = waysOf(state);
   const out: string[] = [];
@@ -36,22 +38,69 @@ export function wantedRelays(state: Cloud): string[] {
   return out.length > 0 ? out : state.relays();
 }
 
+/// Maximum direct socket address hints forwarded from a peer's roster entry (matches `MAX_UNDERLAY_ADDRS`).
+const MAX_PEER_IPS = 8;
+
+function validPort(portStr: string): boolean {
+  return /^[1-9]\d{0,4}$/.test(portStr) && Number(portStr) <= 65535;
+}
+
+/// Whether `raw` is a literal, dialable `IPv4:port` or `[IPv6]:port` socket address (matching Rust's
+/// `std::net::SocketAddr::from_str` in `station/native/mesh/src/lib.rs`, so invalid hints in a roster are ignored
+/// instead of failing `endpoint_addr`). Kept separate from `rescue/trust.ts` `validateDirectDialCandidates`, which
+/// caps at 4 entries and rejects loopback, link-local, and v4-mapped addresses by default.
+function validSocketAddr(raw: unknown): raw is string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 64) return false;
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]:");
+    if (close <= 1) return false;
+    const host = raw.slice(1, close);
+    const portStr = raw.slice(close + 2);
+    if (host.includes("%") || !isIPv6(host)) return false;
+    if (host.replace(/[:0.]/g, "") === "" || /^[:0]*ffff:0\.0\.0\.0$/i.test(host)) return false;
+    return validPort(portStr);
+  }
+  const colon = raw.indexOf(":");
+  if (colon <= 0 || raw.lastIndexOf(":") !== colon) return false;
+  const host = raw.slice(0, colon);
+  const portStr = raw.slice(colon + 1);
+  if (!isIPv4(host) || host === "0.0.0.0") return false;
+  return validPort(portStr);
+}
+
 /// Where station `id` is dialed (peer.ts, peer-http.ts): through the relays of the workspace it is asked in, or, where
 /// none is said (or it is another workspace's, sharing chats), of every workspace of this station's it is in too; and
 /// not through those all of them turn off (`disabledRelays`: iroh drops them where Address Lookup names them, the
-/// other station kept on them for a workspace of its own that keeps them on). One of none of them: as this station is
+/// other station kept on them for a workspace of its own that keeps them on). Any valid direct `ip:port` hints carried
+/// on matching peer entries in those shared workspaces are forwarded as `ips` (parity with Pion's peer dialers; dial
+/// hints only, peer identity is still authenticated by Ed25519 EndpointId). One of none of them: as this station is
 /// kept (`wantedRelays`).
 export function stationAddr(cloud: Cloud, id: string, workspace: string | null = null): Addr & { disabledRelays: string[] } {
   const ways = waysOf(cloud);
-  const shared = workspace !== null && cloud.membership(workspace) !== null
-    ? [workspace]
-    : cloud.memberships().filter((m) => m.peers.some((p) => p?.id === id) || cloud.rigs(m.workspace).some((r) => r.id === id)).map((m) => m.workspace);
+  const memberships = cloud.memberships();
+  const scoped = workspace !== null ? cloud.membership(workspace) : null;
+  const shared = scoped !== null
+    ? [workspace!]
+    : memberships.filter((m) => m.peers.some((p) => p?.id === id) || cloud.rigs(m.workspace).some((r) => r.id === id)).map((m) => m.workspace);
   if (shared.length === 0) return { id, relays: wantedRelays(cloud), disabledRelays: [] };
   const relays: string[] = [];
   for (const ws of shared) for (const u of workspaceRelays(ways, ws)) if (!relays.some((r) => sameUrl(r) === sameUrl(u))) relays.push(u);
   const offs = shared.map((ws) => offRelays(ways, ws));
   const disabledRelays = offs[0]!.filter((u) => offs.every((o) => o.some((x) => sameUrl(x) === sameUrl(u))) && !relays.some((r) => sameUrl(r) === sameUrl(u)));
-  return { id, relays, disabledRelays };
+  const ips: string[] = [];
+  for (const m of memberships) {
+    if (!shared.includes(m.workspace)) continue;
+    for (const p of m.peers) {
+      if (p?.id !== id || !Array.isArray(p.ips)) continue;
+      for (const ip of p.ips) {
+        if (ips.length >= MAX_PEER_IPS) break;
+        if (validSocketAddr(ip) && !ips.includes(ip)) ips.push(ip);
+      }
+      if (ips.length >= MAX_PEER_IPS) break;
+    }
+    if (ips.length >= MAX_PEER_IPS) break;
+  }
+  return { id, relays, disabledRelays, ...(ips.length > 0 ? { ips } : {}) };
 }
 
 const among = (urls: string[], url: string) => urls.some((u) => sameUrl(u) === sameUrl(url));
@@ -179,13 +228,35 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
     const cloud = yield* ControlPlane;
     const ways = waysOf(cloud.state);
     const wanted = () => wantedRelays(cloud.state);
+    const wantedEntries = (relays: string[]) => cloud.state.relayEntries?.(relays) ?? [];
+    const entriesKey = (entries: { entry: string; relay: string }[]) =>
+      entries.map((e) => `${sameUrl(e.entry)}->${sameUrl(e.relay)}`).sort().join("\n");
     let ours = wanted();
     const was = bound ?? cloud.state.relays();
+    // The station's relay token (relay-token.ts), on each relay put in; a new one given to every relay it is on.
+    const tokens = relayTokensOf(cloud.state);
+    yield* Effect.promise(() => tokens.load());
+    const timeNow = yield* Clock.Clock;
+    const token = () => tokens.current(timeNow.currentTimeMillisUnsafe())?.token;
+    // (the token the relays were given as it started; one come meanwhile is given them once its listener is on, below)
+    const startToken = token();
     for (const url of ours.filter((u) => !among(was, u))) {
-      yield* Effect.promise(() => endpoint.insertRelay(url).catch((e) => log.warn("mesh", "a workspace's relay was not added", { relay: url, error: (e as Error).message })));
+      yield* Effect.promise(() => endpoint.insertRelay(url, startToken).catch((e) => log.warn("mesh", "a workspace's relay was not added", { relay: url, error: (e as Error).message })));
+    }
+    // (an endpoint the front kept across a handover may hold the relays it was bound with without the token: given it)
+    const given = startToken;
+    if (given !== undefined) {
+      for (const url of ours.filter((u) => among(was, u))) {
+        yield* Effect.promise(() => endpoint.insertRelay(url, given).catch((e) => log.warn("mesh", "the relay token was not given a relay", { relay: url, error: (e as Error).message })));
+      }
     }
     for (const url of was.filter((u) => !among(ours, u))) {
       yield* Effect.promise(() => endpoint.removeRelay(url).catch((e) => log.warn("mesh", "a relay turned off was not removed", { relay: url, error: (e as Error).message })));
+    }
+    let curEntries = wantedEntries(ours);
+    let curEntriesKey = entriesKey(curEntries);
+    if (curEntries.length > 0 && endpoint.setRelayEntries !== undefined) {
+      yield* Effect.promise(() => endpoint.setRelayEntries!(curEntries).catch((e) => log.warn("mesh", "relay entries were not set", { error: (e as Error).message })));
     }
     endpoint.keep(ours);
     // Whether iroh's public relays are on: not known at first, since an endpoint kept across a handover (the front's)
@@ -197,16 +268,41 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
     const changed = () => (changing = changing.then(async () => {
       const now = wanted();
       // (none: not in a workspace now, cloud.json gone; the relays stay as they are)
-      if (now.length === 0 || (now.length === ours.length && now.every((u, i) => sameUrl(u) === sameUrl(ours[i]!)))) return;
-      log.info("mesh", "the relays kept changed", { relays: now });
-      const was = ours;
-      ours = now;
-      for (const url of now.filter((u) => !among(was, u))) await endpoint.insertRelay(url);
-      for (const url of was.filter((u) => !among(now, u))) await endpoint.removeRelay(url);
-      endpoint.keep(now);
+      if (now.length === 0) return;
+      const relaysChanged = now.length !== ours.length || !now.every((u, i) => sameUrl(u) === sameUrl(ours[i]!));
+      const nextEntries = wantedEntries(now);
+      const nextKey = entriesKey(nextEntries);
+      const entriesChanged = nextKey !== curEntriesKey;
+      if (!relaysChanged && !entriesChanged) return;
+      if (relaysChanged) {
+        log.info("mesh", "the relays kept changed", { relays: now });
+        const prev = ours;
+        ours = now;
+        for (const url of now.filter((u) => !among(prev, u))) await endpoint.insertRelay(url, token());
+        for (const url of prev.filter((u) => !among(now, u))) await endpoint.removeRelay(url);
+        endpoint.keep(now);
+      }
+      if (entriesChanged) {
+        curEntries = nextEntries;
+        curEntriesKey = nextKey;
+        if (endpoint.setRelayEntries !== undefined) {
+          await endpoint.setRelayEntries(nextEntries);
+        }
+      }
     }).catch((e) => log.warn("mesh", "the relays kept were not changed", { error: (e as Error).message })));
     const follow = cloud.changes.pipe(Stream.runForEach(() => Effect.promise(changed)));
     const stopWays = ways.listen(() => void changed());
+    // A new relay token: every relay the endpoint is on put in again with it, in turn with the changes above.
+    // Each relay apart: one refusing it leaves the others given it.
+    const retoken = (given: RelayToken) => void (changing = changing.then(async () => {
+      for (const url of ours) {
+        await endpoint.insertRelay(url, given.token).catch((e) => log.warn("mesh", "the relay token was not given a relay", { relay: url, error: (e as Error).message }));
+      }
+    }));
+    const stopTokens = tokens.listen(retoken);
+    // A token come while the relays were put in above, before anyone listened for it.
+    const now = tokens.current(timeNow.currentTimeMillisUnsafe());
+    if (now !== null && now.token !== startToken) retoken(now);
 
     // The endpoint's watch (`PROBE`).
     const p: ProbeParams = { ...PROBE, ...watch?.params };
@@ -478,7 +574,7 @@ export const keepRelays = (endpoint: Endpoint, net?: Net, bound?: string[], watc
       yield* probeTick(up, reachable, rest);
     });
 
-    yield* Effect.all([follow, Effect.repeat(check, Schedule.spaced(RELAY_CHECK))], { concurrency: "unbounded", discard: true }).pipe(Effect.ensuring(Effect.sync(stopWays))); // timer: a ping that measures the relays, which tell nothing by themselves
+    yield* Effect.all([follow, Effect.repeat(check, Schedule.spaced(RELAY_CHECK))], { concurrency: "unbounded", discard: true }).pipe(Effect.ensuring(Effect.sync(() => { stopWays(); stopTokens(); }))); // timer: a ping that measures the relays, which tell nothing by themselves
   });
 
 /// Calls `sweep` whenever a workspace's ways or the cloud's state change here; returns what stops it.

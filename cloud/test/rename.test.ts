@@ -50,10 +50,10 @@ test("each host's old name serves the same: static sites, the API, the relay, th
     const enrollment = await (await alice("POST", `/v1/workspaces/${w}/enrollments`, { name: "willow" })).json() as { install: string; command: string };
     assert.ok(enrollment.install.startsWith(`curl -fsSL ${h.origin}/install.sh | sh -s -- `));
 
-    // Both apps' App Links, on both hosts.
+    // Both apps' App Links (still.fail + monoid, release + beta), on both hosts.
     for (const fetch of [h.fetch, (path: string) => h.fetchOld("main", path)]) {
       const links = (await (await fetch("/.well-known/assetlinks.json")).json()) as { target: { package_name: string } }[];
-      assert.deepEqual(links.map((l) => l.target.package_name), ["fail.still.android", "fail.still.android.beta"]);
+      assert.deepEqual(links.map((l) => l.target.package_name), ["fail.still.android", "fail.still.android.beta", "build.monoid.android", "build.monoid.android.beta"]);
     }
     // Still no wildcard.
     assert.equal((await h.fetchWorker("api", "https://other.relay.example/v1/me", { headers: { authorization: `Bearer ${tokens.access_token}` } })).status, 421);

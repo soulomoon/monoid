@@ -93,13 +93,13 @@ export function recentOf(live: unknown, stations?: ReadonlyMap<string, string>):
   return out;
 }
 
-/// Its latest lines, three at most, oldest first: what it did, then while it works what it does now (unless that is
-/// the last of them already), marked `now` and keyed so (it stays the one line while its words change).
+/// Its latest lines, three at most, oldest first: what it did, then while its turn runs what it does now (unless that
+/// is the last of them already), marked `now` and keyed so (it stays the one line while its words change).
 export function latestOf(agent: unknown, live: unknown, stations?: ReadonlyMap<string, string>): { key: string; text: string; now?: boolean }[] {
   const recent: { key: string; text: string; now?: boolean }[] = recentOf(live, stations);
   const status = get(agent, "status");
   const now = get(get(get(live, "activity"), "now"), "text");
-  if ((status === "running" || status === "queued") && typeof now === "string" && now !== "" && now !== recent.at(-1)?.text) recent.push({ key: "now", text: now, now: true });
+  if (status === "running" && typeof now === "string" && now !== "" && now !== recent.at(-1)?.text) recent.push({ key: "now", text: now, now: true });
   return recent.slice(-RECENT);
 }
 

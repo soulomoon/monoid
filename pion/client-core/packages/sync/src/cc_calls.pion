@@ -1,0 +1,372 @@
+// Call routing (`handle_request`): local reads, station operations, local calls, router.
+
+import "base_codec"
+import "protocol"
+import "views"
+
+/// Handle a `protocol::CoreRequest` across both Slice 1 read-only queries and Slice 2 sync/outbox commands.
+/// Enforces the single unified `MembershipAuthority` O(1) read gate on ALL direct-read and mutation RPCs.
+pub fn ClientCore::handle_request(self : ClientCore, req : protocol::CoreRequest) -> Option[protocol::CoreEvent] {
+  match req {
+    protocol::CoreRequest::Call(id, call_name, params, bytes) => self.handle_call(req, id, call_name, params, bytes)
+    protocol::CoreRequest::Subscribe(id, topic, keyed, _from, _have, gen) => {
+      // Rule 4: subscribing NEVER starts a network request; only reads local SQLite.
+      // If subscribing to a specific chat thread, only raises priority without opening a new fetch.
+      self.drop_chat_sub_snapshot(id)
+      if topic.name == "chat" {
+        match topic.param("thread") {
+          Some(base_codec::Json::Num(n, _)) => self.sync.focus_thread(Some(n.to_int()))
+          _ => ()
+        }
+      }
+      // (a `have` or `from` of a value from before what it was asked under is not taken: its value goes whole)
+      let asked = if self.sub_gen_ok(topic, gen) {
+        req
+      } else {
+        protocol::CoreRequest::Subscribe(id, topic, keyed, None, None, gen)
+      }
+      let ev = self.router.handle(asked)
+      self.topic_shown(topic)
+      ev
+    }
+    protocol::CoreRequest::Unsubscribe(id, _, _) => {
+      let was = self.router.active_sub_topic(id)
+      let ev = self.router.handle(req)
+      self.close_chat_sub_snapshot(id)
+      match was {
+        Some(topic) => self.topic_hidden(topic)
+        None => ()
+      }
+      ev
+    }
+    protocol::CoreRequest::Cancel(id, _) => {
+      self.call_cancel(id)
+      self.router.handle(req)
+    }
+  }
+}
+
+/// Let go of subscription `id` of the router, saying nothing (`store.ts` `subscribe`'s `unsubscribe(client, id)`
+/// before the same `id` is taken up again): as an unsubscribe without `keep` lets it go, where `id` was the
+/// router's and is now another's (`core_runtime`'s own topics).
+pub fn ClientCore::drop_router_sub(self : ClientCore, id : Int64) -> Unit {
+  match self.router.active_sub_topic(id) {
+    Some(topic) => {
+      let _ = self.router.handle(protocol::CoreRequest::Unsubscribe(id, true, false))
+      self.close_chat_sub_snapshot(id)
+      self.topic_hidden(topic)
+    }
+    None => ()
+  }
+}
+
+/// Whether what a subscription says it was asked under holds now (`store.ts` `subscribe`'s `clientGenOk`): its
+/// `conn` this connection's, its `authGen` and `vaultGen` the topic's own as `AuthGenTracker` says them.
+pub fn ClientCore::sub_gen_ok(self : ClientCore, topic : protocol::Topic, gen : protocol::SubGen) -> Bool {
+  protocol::sub_gen_ok(gen, self.auth.conn_seq(), self.auth.auth_gen_of(topic).to_int64(), self.auth.vault_gen_of(topic).to_int64())
+}
+
+/// Answers a call: local reads first, then operations (cloud, station reads, station writes queued in the
+/// outbox), then the rest of the local calls, then the router. Each call has its own function, grouped by
+/// domain in the `cc_calls_*.pion` files.
+fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  if !call_name.starts_with("client.") {
+    self.use_count_call(call_name)
+  }
+  if call_name.starts_with("composer.") {
+    match self.composer_call_gate(id, call_name, params) {
+      Some(ev) => return Some(ev)
+      None => ()
+    }
+  }
+  match call_name {
+    "workspace.get" => return self.call_workspace_get(req, id, call_name, params)
+    "workspaces.list" => return self.call_workspaces_list(req, id, call_name, params)
+    "chat.open" => return self.call_chat_open(req, id, call_name, params)
+    "chats.window" => return self.call_chats_window(req, id, call_name, params, bytes)
+    "stations.list" => return self.call_stations_list(req, id, call_name, params)
+    "account.doc" => return self.call_account_doc(req, id, call_name, params)
+    "chat.draft" => return self.call_chat_draft(req, id, call_name, params)
+    "settings.get" => return self.call_settings(req, id, call_name, params)
+    "settings.set" => return self.call_settings(req, id, call_name, params)
+    "search.chats" => return self.call_search_chats(req, id, call_name, params, bytes)
+    "search.messages" => return self.call_search_messages(req, id, call_name, params)
+    "client.focus" => return self.call_client_focus(req, id, call_name, params)
+    "chat.send" => return self.call_chat_send(req, id, call_name, params)
+    "decision.answer" => return self.call_decision_answer(req, id, call_name, params)
+    "chat.read" => return self.call_chat_read(req, id, call_name, params)
+    "profile.put" if is_profile_models_call(call_name, params) => return self.call_profile_models(id, params)
+    "profiles.reorder" => return self.call_profiles_reorder(id, params)
+    "station.join" => return self.call_station_join(id, params)
+    "device.add" => return self.call_device(id, call_name, params)
+    "device.pairStart" => return self.call_device(id, call_name, params)
+    "device.pairFinish" => return self.call_device(id, call_name, params)
+    "device.remove" => return self.call_device(id, call_name, params)
+    "device.setOpen" => return self.call_device(id, call_name, params)
+    "device.scan" => return self.call_device(id, call_name, params)
+    "device.installAirplay" => return self.call_device(id, call_name, params)
+    "device.pairCancel" => return self.call_device(id, call_name, params)
+    "device.rebindPair" => return self.call_device(id, call_name, params)
+    "rig.decide" => return self.call_rig(id, call_name, params)
+    "rig.log" => return self.call_rig(id, call_name, params)
+    "rig.add" => return self.call_rig(id, call_name, params)
+    "rig.revoke" => return self.call_rig(id, call_name, params)
+    "rig.setOpen" => return self.call_rig(id, call_name, params)
+    "rig.setMode" => return self.call_rig(id, call_name, params)
+    "rig.vouch" => return self.call_rig(id, call_name, params)
+    "password.state" => return self.call_passwords(id, call_name, params)
+    "password.setEnabled" => return self.call_passwords(id, call_name, params)
+    "password.connect" => return self.call_passwords(id, call_name, params)
+    "password.unlock" => return self.call_passwords(id, call_name, params)
+    "password.lock" => return self.call_passwords(id, call_name, params)
+    "password.sync" => return self.call_passwords(id, call_name, params)
+    "password.setSettings" => return self.call_passwords(id, call_name, params)
+    "password.disconnect" => return self.call_passwords(id, call_name, params)
+    "password.approve" => return self.call_passwords(id, call_name, params)
+    "password.deny" => return self.call_passwords(id, call_name, params)
+    "password.signinFill" => return self.call_passwords(id, call_name, params)
+    "preset.setProject" => return self.call_preset_set_project(id, params)
+    "history.tool" => return self.call_steps(id, call_name, params)
+    "chat.publishPreview" => return self.call_steps(id, call_name, params)
+    "history.older" => return self.call_history_older(id, params)
+    "history.detail" => return self.call_history_detail(id, params)
+    "download.start" => return self.call_download(id, call_name, params)
+    "download.retry" => return self.call_download(id, call_name, params)
+    "download.take" => return self.call_download(id, call_name, params)
+    "download.read" => return self.call_download(id, call_name, params)
+    "download.done" => return self.call_download(id, call_name, params)
+    "download.cancel" => return self.call_download(id, call_name, params)
+    "download.saved" => return self.call_download(id, call_name, params)
+    "station.file" => return self.call_station_file(id, params)
+    "station.file.part" => return self.call_station_file_part(id, params)
+    "drive.read" => return self.call_drive_read(id, params)
+    "chat.classify" => return self.call_chat_classify(id, params)
+    "workspaceSettings.set" => return self.call_workspace_settings_set(id, params)
+    "farview.view" => return self.call_farview_view(id, params)
+    "farview.send" => return self.call_farview_send(id, params, bytes)
+    "screen.view" => return self.call_screen_view(id, params)
+    "screen.ack" | "screen.keyframe" | "screen.sound" | "screen.micOn" | "screen.mic" | "screen.input" | "screen.control" | "screen.bounds" | "screen.look" | "screen.clipboard" =>
+    return self.call_screen(id, call_name, params, bytes)
+    "terminal.view" => return self.call_terminal_view(id, params)
+    "terminal.input" => return self.call_terminal_input(id, params, bytes)
+    "terminal.resize" => return self.call_terminal_resize(id, params)
+    "terminal.take" => return self.call_terminal_take(id, params)
+    "fill.want" => return self.call_fill(id, call_name, params)
+    "fill.start" => return self.call_fill(id, call_name, params)
+    "fill.stop" => return self.call_fill(id, call_name, params)
+    "fill.stopAll" => return self.call_fill(id, call_name, params)
+    "workspace.setRelays" | "workspace.setWay" => return self.call_ways_set(id, call_name, params)
+    "app.update" | "picture" | "buddies" => return self.call_ask(id, call_name, params)
+    "changelog.seen" => return self.call_changelog_seen(id)
+    "feedback.dismiss" => return self.call_feedback_dismiss(id, params)
+    "station.preview" => return self.call_station_preview(id, params, bytes)
+    "preview.socket" => return self.call_preview_socket(id, params)
+    "preview.socket.send" => return self.call_preview_socket_send(id, params, bytes)
+    "fonts.fetch" | "fonts.preview" | "fonts.share" | "fonts.file" | "fonts.keep" => return self.call_fonts(id, call_name, params, bytes)
+    "files.tabs" => return self.call_files_tabs(id, params)
+    "client.reports" => return self.call_client_reports(id, params)
+    "client.error" => return self.call_client_error(id, params)
+    "client.metric" => return self.call_client_metric(id, params)
+    "station.poster" => return self.call_station_poster(id, params)
+    "file.open" => return self.call_file_open(id, params)
+    "link.preview.picture" => return self.call_link_picture(id, params)
+    "file.peek.picture" => return self.call_peek_picture(id, params)
+    "drive.refresh" => return self.call_drive_refresh(id, params)
+    "machineLogin.open" => return self.call_machine_login_open(id, params)
+    "station.measure" => return self.call_station_measure(id, params)
+    "composer.picture" => return self.call_composer_picture(id, params)
+    "drive.browse" => return self.call_browse(id, call_name, params)
+    "drive.arrange" => return self.call_browse(id, call_name, params)
+    "drive.name" => return self.call_browse(id, call_name, params)
+    "drive.moves" => return self.call_browse(id, call_name, params)
+    "files.go" => return self.call_browse(id, call_name, params)
+    "drive.place" => return self.call_drive_place(id, params)
+    "shareIn.open" => return self.call_share_in_open(id, params)
+    "client.shown" => return self.call_client_shown(id, params)
+    "client.network" => return self.call_client_network(id, params)
+    "push.unregister" => return self.call_push_unregister(id)
+    "push.register" => return self.call_push_register(id, params)
+    "drive.upload.part" => return self.call_drive_upload_part(id, params, bytes)
+    "cache.usage" => return self.call_cache_usage(id)
+    "cache.clear" => return self.call_cache_clear(id, params)
+    "cache.file.clear" => return self.call_cache_file_clear(id, params)
+    "drive.kept.clear" => return self.call_drive_kept_clear(id)
+    "drive.transfer.cancel" | "drive.transfer.retry" => return self.call_drive_transfer_act(id, call_name, params)
+    "drive.transfer" => return self.call_drive_transfer_start(id, params)
+    "progress.set" => return self.call_progress_set(id, params)
+    "board.drafts" => return self.call_board_drafts(id, params)
+    "gitIdentity.setMine" | "gitIdentity.clearMine" | "gitIdentity.retry" => return self.call_git_identity(id, call_name, params)
+    "notice.claim" => return self.call_notice_claim(id, params)
+    "notice.pushed" => return self.call_notice_pushed(id, params)
+    "notice.bring" => return self.call_notice_bring(id, params)
+    "station.updateNotice" => return self.call_station_update_notice(id, params)
+    "chat.dismissMoveFailed" => return self.call_chat_dismiss_move_failed(id, params)
+    "mermaid.chart" => return self.call_mermaid_chart(id, params)
+    "mermaid.load" => return self.call_mermaid_load(id, bytes)
+    _ => ()
+  }
+  if is_picker_call(call_name) {
+    return self.call_picker(id, call_name, params, bytes)
+  }
+  if views::is_words_call(call_name) {
+    return self.call_words(id, call_name, params)
+  }
+  if is_choose_call(call_name) {
+    return self.call_choose(id, call_name, params)
+  }
+  if is_form_call(call_name) {
+    return self.call_form(id, call_name, params)
+  }
+  if is_credential_changing_op(call_name) && call_name != "signin.fill" {
+    return self.call_direct_profile_login_op(req, id, call_name, params)
+  }
+  if is_projects_call(call_name) {
+    return self.call_projects(id, call_name, params)
+  }
+  if is_adb_call(call_name) {
+    return self.call_adb(id, call_name, params)
+  }
+  if is_vault_call_here(call_name) {
+    return self.call_vault(id, call_name, params)
+  }
+  if is_lock_call_here(call_name) {
+    return self.call_lock(req, id, call_name, params)
+  }
+  if is_hub_connect_call(call_name) || hub_slack_workspace(call_name, params) != "" {
+    return self.call_hub_connect(id, call_name, params)
+  }
+  match self.call_station_op(id, call_name, params) {
+    Some(answer) => return answer
+    None => ()
+  }
+  match call_name {
+    "lock.status" => self.call_lock_status(req, id, params)
+    "sessions.list" => self.call_sessions_list(req, id)
+    "jobs.open" => self.call_jobs_open(req, id)
+    "auth.begin" => self.call_auth_begin(req, id, params)
+    "auth.complete" => self.call_auth_complete(req, id, params)
+    "auth.cancel" => self.call_auth_cancel(req, id)
+    "preset.copy" => self.call_preset_copy(req, id, params)
+    "prefs.get" => self.call_prefs_get(req, id)
+    "prefs.set" => self.call_prefs_set(req, id, params)
+    "keys.set" => self.call_keys_set(id, params)
+    "client.device" => self.call_client_device(req, id, params)
+    "notify.permission" => self.call_notify_permission(req, id, params)
+    "notify.set" => self.call_notify_set(req, id, params)
+    "chat.place" => self.call_chat_place(req, id, params)
+    "chat.window" => self.call_chat_window(req, id, params)
+    "draft.get" => self.call_draft_get(req, id, params)
+    "draft.put" => self.call_draft_put(req, id, params)
+    "markdown" => self.call_markdown(req, id, params)
+    "code.ink" => self.call_code_ink(id, params)
+    "link.parse" => self.call_link_parse(req, id, params)
+    "composer.text" => self.call_composer_text(req, id, params)
+    "composer.append" => self.call_composer_append(req, id, params)
+    "composer.take" => self.call_composer_take(req, id, params)
+    "composer.add" => self.call_composer_add(req, id, params, bytes)
+    "composer.mode" => self.call_composer_mode(req, id, params)
+    "composer.quote" => self.call_composer_quote(req, id, params)
+    "composer.comment" => self.call_composer_comment(req, id, params)
+    "composer.unquote" => self.call_composer_unquote(req, id, params)
+    "composer.focused" => self.call_composer_focused(req, id, params)
+    "composer.error" => self.call_composer_error(req, id, params)
+    "composer.remove" => self.call_composer_remove(req, id, params)
+    "composer.retry" => self.call_composer_retry(id, params)
+    "composer.restore" => self.call_composer_restore(req, id, params)
+    "composer.carry" => self.call_composer_carry(req, id, params)
+    "composer.starting" => self.call_composer_starting(req, id, params)
+    "composer.recall" => self.call_composer_recall(id, params)
+    "chat.said.mine" => self.call_chat_said_mine(id, params)
+    "chat.cc" => self.call_chat_cc(id, params)
+    "chat.find" => self.call_chat_find(id, params, false)
+    "chat.outline.find" => self.call_chat_find(id, params, true)
+    "account.switch" => self.call_account_switch(req, id, params)
+    "chat.create" => self.call_chat_create(id, params)
+    "chat.retry" | "chat.discard" => self.call_chat_outbox(id, call_name, params)
+    "decision.reply" => self.call_decision_reply(id, params)
+    "chat.older" => self.call_chat_older(id, params)
+    "chat.newer" => self.call_chat_newer(id, params)
+    "chat.latest" => self.call_chat_latest(id, params)
+    "chat.around" => self.call_chat_around(id, params)
+    "chat.xshare" => self.call_chat_xshare(id, params)
+    "chat.xshareAdd" => self.call_chat_xshare_add(id, params)
+    "chat.outsideRefs" => self.call_chat_outside_refs(id, params)
+    "chat.outsideShare" => self.call_chat_outside_share(id, params)
+    "chat.ref" => self.call_chat_ref(id, params)
+    "chat.refs" => self.call_chat_refs(id, params)
+    _ => self.router.handle(req)
+  }
+}
+
+/// A call no local reader answered that names an operation (`ops_request`): a cloud operation goes to the
+/// host's cloud executor (`cc_calls_ops.pion`), a station read (`GET`) goes once over the station's
+/// transport, and a station write is queued in the local outbox at once (Rule 5). `None` when it names none,
+/// else `Some` of what is answered at once (`Some(None)`: answered later, through `emit_wire_out`).
+fn ClientCore::call_station_op(self : ClientCore, id : Int64, call_name : String, params : base_codec::Json) -> Option[Option[protocol::CoreEvent]] {
+  let enriched = match base_codec::json_get(params, "station") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { params } else { j_set_field(params, "station", base_codec::json_str(self.station)) }
+    _ => j_set_field(params, "station", base_codec::json_str(self.station))
+  }
+  // (people added are mailed in the language of the one who added them: `ops.ts` `lang: current()`)
+  let with_lang = if call_name == "workspace.addMembers" { j_set_field(enriched, "lang", base_codec::json_str(self.lang)) } else { enriched }
+  let op_probe = ops_request(call_name, with_lang)
+  match op_probe {
+    OpResult::Invalid(msg) =>
+    return Some(Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: msg })))
+    OpResult::Ok(req) => {
+      match req.target {
+        OpTarget::Cloud(acc) => return Some(self.call_cloud_op(id, call_name, req, acc))
+        OpTarget::Station(st_target) => {
+          if !self.can_read_station(st_target) {
+            return Some(Some(protocol::CoreEvent::Err(id, self.gate_err())))
+          }
+          // (a read; `memory.put`, where a 409 refusal must reach the page; `move.start`/`move.back`/`move.stop`,
+          // which go to the station at once and surface 409 refusals; and `signin.fill`, which carries
+          // credentials that must never enter the outbox and whose station refusal must reach the sign-in card)
+          if req.method == "GET" || call_name == "memory.put" || call_name == "signin.fill" || call_name == "move.start" || call_name == "move.back" || call_name == "move.stop" {
+            return Some(self.call_station_read(id, call_name, req, st_target))
+          }
+          if is_credential_changing_op(call_name) || is_credential_changing_path(req.path) || is_credential_changing_body(req.body) {
+            self.choose_perform_k(call_name, with_lang, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+              match r {
+                Ok(v) => self.reply_later(protocol::CoreEvent::Ok(id, v, None))
+                Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+              }
+            })
+            return Some(None)
+          }
+        }
+      }
+      let chat_id = match proto_str(params, "session") {
+        Some(s) => s
+        None =>
+        match proto_str(params, "key") {
+          Some(s) => s
+          None =>
+          match proto_str(params, "id") {
+            Some(s) => s
+            None =>
+            match proto_int(params, "thread") {
+              Some(th) => "thread:" + th.to_string()
+              None => ""
+            }
+          }
+        }
+      }
+      match self.perform_op(call_name, params, chat_id=chat_id) {
+        Ok(op_id) => return Some(Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("opId", base_codec::json_int(op_id))]), None)))
+        Err(msg) => return Some(Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: msg })))
+      }
+    }
+    OpResult::Unknown => ()
+  }
+  None
+}
+
+/// Where a local read falls through: a station operation, else the router.
+fn ClientCore::call_station_op_or_router(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  match self.call_station_op(id, call_name, params) {
+    Some(answer) => answer
+    None => self.router.handle(req)
+  }
+}

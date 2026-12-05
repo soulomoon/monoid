@@ -68,7 +68,8 @@ test("days_split_by_who_and_lists_ranked_by_cost", () => {
   const chats = list(1);
   assert.deepEqual([chats[0].title, chats[0].chat], ["修登录", { station: "ws/st", session: "chat:c-1" }]);
   // each chat said with who it was for and its model, the most of each, then where it is
-  assert.deepEqual([chats[0].sub, chats[1].sub, chats[1].chat], ["阿一 · Opus 5.5", "阿一 · Opus 5.5 · Slack · 已归档", { station: "ws/st", session: "chat:c-2" }]);
+  // (a chat of several people says the most of them and how many, so what it cost is not taken for theirs alone)
+  assert.deepEqual([chats[0].sub, chats[1].sub, chats[1].chat], ["阿一 等 2 人 · Opus 5.5", "阿一 · Opus 5.5 · Slack · 已归档", { station: "ws/st", session: "chat:c-2" }]);
   // one person, one model: neither said of a chat, nor any list of one told apart
   const one = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([row("2026-10-02", "a@x", 7, "cc", "claude-opus-5-5", 10, 3.0)])) }], 7, NOW, 480, { id: "a@x", email: "a@x" }, []);
   assert.deepEqual([one.lists[1].items[0].sub, one.lists.map((l: J) => l.parts.length)], [null, [0, 0, 0, 0]]);
@@ -269,8 +270,72 @@ test("what_goes_out_keeps_each_tiles_words_under_it_and_each_parts_cost", () => 
   const shaped = conform("UsageView", v) as J;
   assert.ok("ok" in shaped);
   // (the tiles' words under them: dropped by the shape before, the page drew none)
-  assert.deepEqual(shaped.ok.tiles.map((x: J) => x.sub), ["按 API 标准单价估算", "日均 2 次", "缓存命中 90%", "平均每次 1"]);
+  assert.deepEqual(shaped.ok.tiles.map((x: J) => x.sub), ["按 API 公开单价估算，订阅账号不实际扣费", "日均 2 次", "缓存命中 90%", "平均每次 1"]);
   assert.deepEqual(shaped.ok.series.map((x: J) => [x.key, x.costText]), [["a@x", "$3.00"], ["b@x", "$1.00"]]);
+});
+
+test("turns_no_person_started_are_their_own_row_never_the_last_who_spoke_and_the_whole_adds_up", () => {
+  const rows = [
+    row("2026-10-02", "a@x", 7, "cc", "gpt-6", 3, 3),
+    // a job ending, a watch waking the chat: Alice spoke last, but it is not hers
+    row("2026-10-02", "system:auto", 7, "cc", "gpt-6", 2, 2),
+    row("2026-10-02", "b@x", 7, "cc", "gpt-6", 1, 1),
+  ];
+  // (an older station names the sentinel as a cloud person: it is still the automated row)
+  const said = station(rows);
+  said.people = { ...said.people, "system:auto": { id: "system:auto", name: "system:auto", email: "system:auto", via: "cloud" } };
+  const v = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, []);
+  const people = v.lists[0].items;
+  assert.deepEqual(people.map((p: J) => [p.key, p.title, p.costText]), [["a@x", "a@x", "$3.00"], ["system:auto", "自动任务 / 无人值守", "$2.00"], ["b@x", "b@x", "$1.00"]]);
+  assert.equal(people[1].person, null);
+  assert.equal(people[1].sub, "定时任务、监听唤醒、通知与 agent 来信触发的轮次");
+  assert.equal(people.reduce((n: number, p: J) => n + p.cost, 0), 6, "every call someone's row: the whole adds up");
+  // (of the chat: the people it was for, the automated row not among them)
+  assert.equal(v.lists[1].items[0].sub, "a@x 等 2 人");
+  assert.equal(tr("en", "core-views.usage.chat_people", { name: "Alice", n: 3 }), "Alice + others (3 people)");
+  assert.equal(tr("en", "core-views.usage.automated"), "Automated / unattended");
+  // seen alone, by its key
+  const alone = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, [], { only: { list: "people", key: "system:auto" } });
+  assert.equal(alone.tiles[0].value, "$2.00");
+  assert.ok("ok" in (conform("UsageView", v) as J));
+});
+
+test("comma_for_teams_managed_chats_are_one_row_among_people_and_chats_and_their_accounts_stay_whole", () => {
+  const managed = (person: string | null, thread: number, cost: number): J => ({ ...row("2026-10-02", "", thread, "team", "gpt-6", 1, cost), session: "channel:cmft:t-1", person });
+  const rows = [row("2026-10-02", "a@x", 7, "cc", "gpt-6", 1, 1), managed(null, 99, 4), managed("system:auto", 99, 2), managed("a@x", 98, 3)];
+  const said = station(rows);
+  said.threads = { ...said.threads, "98": { title: "客户群答疑", surface: "chat", home: "channel:cmft:t-1", archived: false } };
+  const v = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, []);
+  const [people, chats, profiles] = [v.lists[0].items, v.lists[1].items, v.lists[2].items];
+  // a managed chat's person not known here (or none, its background) is the managed row, never 未知用户
+  assert.deepEqual(people.map((p: J) => [p.key, p.title, p.costText]), [["cmft/managed", "Comma for Teams 托管任务", "$6.00"], ["a@x", "a@x", "$4.00"]]);
+  assert.ok(!people.some((p: J) => p.title === "未知用户"));
+  // its chats the station does not name are one row, never 已删除的对话; one it names is itself
+  assert.deepEqual(chats.map((c: J) => [c.key, c.title, c.costText, c.deleted ?? false]), [
+    ["cmft/managed", "Comma for Teams 托管任务", "$6.00", false], ["ws/st/98", "客户群答疑", "$3.00", false], ["ws/st/7", "修登录", "$1.00", false],
+  ]);
+  assert.equal(chats[1].sub, "a@x · Comma for Teams");
+  // the accounts' list keeps everything, as each account spent it
+  assert.deepEqual(profiles.map((p: J) => [p.key, p.costText]), [["ws/st/team", "$9.00"], ["ws/st/cc", "$1.00"]]);
+  assert.equal(tr("en", "core-views.usage.cmft_managed"), "Comma for Teams managed");
+});
+
+test("a_chat_says_where_it_is_by_its_own_platform", () => {
+  const said = station([row("2026-10-02", "a@x", 9, "cc", "gpt-6", 1, 3), row("2026-10-02", "a@x", 10, "cc", "gpt-6", 1, 2), row("2026-10-02", "a@x", 11, "cc", "gpt-6", 1, 1), row("2026-10-02", "a@x", 8, "cc", "gpt-6", 1, 0.5)]);
+  said.threads = {
+    ...said.threads,
+    "9": { title: "周报", surface: "feishu:tenant", home: "chat:c-9", archived: false },
+    "10": { title: "群里", surface: "group:g1", home: "chat:c-10", archived: false },
+    "11": { title: "任务", surface: "comma:c1", home: "chat:c-11", archived: false },
+  };
+  const v = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(said) }], 7, NOW, 480, {}, []);
+  assert.deepEqual(v.lists[1].items.map((c: J) => c.sub), ["飞书", "Group", "Comma", "Slack · 已归档"]);
+});
+
+test("an_estimate_says_so_beside_it_and_what_it_leaves_out", () => {
+  const v = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([row("2026-10-02", "a@x", 7, "cc", "gpt-6", 3, 3), row("2026-10-02", "a@x", 7, "cc", "mystery", 2, null)])) }], 7, NOW, 480, {}, []);
+  assert.deepEqual([v.tiles[0].value, v.tiles[0].sub], ["≥$3.00", "按 API 公开单价估算，2 次调用无价目未计入"]);
+  assert.equal(tr("en", "core-views.usage.tile.cost_sub"), "Estimated at API list prices; subscription accounts are not billed per call");
 });
 
 test("unknown_people_keep_their_usage_and_the_view_decodes", () => {
@@ -379,15 +444,33 @@ test("a_day_picked_the_lists_parts_and_each_allowance_beside_what_it_spent", () 
   ];
   const sources: Source[] = [{ address: "ws/st", name: "studio", online: true, value: ok(station(rows)) }];
   const me = { id: "a@x", email: "a@x" };
-  // a day picked: the days' bars all of them, the rest of that day alone, against nothing
+  // a day picked: the days' bars all of them, the rest of that day alone, against nothing, no daily-average subtitle on calls
   const day = usageView(sources, 7, NOW, 480, me, [], { day: "2026-10-01" });
-  assert.deepEqual([day.day, day.period, day.tiles[0].value, day.tiles[0].change, day.daily[6].cost], ["2026-10-01", "10/1", "$2.50", null, 3]);
+  assert.deepEqual([day.day, day.period, day.tiles[0].value, day.tiles[0].change, day.tiles[1].sub, day.daily[6].cost], ["2026-10-01", "10/1", "$2.50", null, null, 3]);
+  // picked day's series only sums that day, not the whole period
+  const dayByPeople = usageView(
+    [{ address: "ws/st", name: "studio", online: true, value: ok(station([...rows, row("2026-10-01", "a@x", 7, "cc", "claude-opus-5-5", 1, 1.0)])) }],
+    7,
+    NOW,
+    480,
+    me,
+    [],
+    { day: "2026-10-01", split: "people" },
+  );
+  assert.deepEqual(dayByPeople.series.map((s: J) => [s.key, s.costText]), [["b@x", "$2.50"], ["a@x", "$1.00"]]);
   assert.equal(usageView(sources, 7, NOW, 480, me, [], { day: "2025-01-01" }).day, null);
+  // what goes out keeps each day's per-series cost text aligned with `series` (including 其他 and $0)
+  const five = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([...rows, row("2026-09-29", "e@x", 8, "kimi", "gpt-6", 1, 0.125), row("2026-10-01", "f@x", 8, "kimi", "gpt-6", 1, 0.05)])) }], 7, NOW, 480, me, []);
+  const fiveShaped = conform("UsageView", five) as J;
+  assert.ok("ok" in fiveShaped, JSON.stringify(fiveShaped));
+  assert.deepEqual(fiveShaped.ok.series.map((s: J) => s.key), ["a@x", "b@x", "c@x", "d@x", ""]);
+  assert.deepEqual(fiveShaped.ok.daily[5].partsText, ["$0", "$2.50", "$0", "$0", "$0.05"]);
+  assert.deepEqual(fiveShaped.ok.daily[6].partsText, ["$3.00", "$0", "$0", "$0", "$0"]);
   // a list's first three and the rest
   const v = usageView(sources, 7, NOW, 480, me, []);
   assert.deepEqual(v.lists[0].parts.map((p: J) => [p.key, p.title, p.costText]), [["a@x", "你", "$3.00"], ["b@x", "b@x", "$2.50"], ["c@x", "未知用户", "$0.25"], ["d@x", "未知用户", "$0.13"]]);
-  const five = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([...rows, row("2026-09-29", "e@x", 8, "kimi", "gpt-6", 1, 0.125)])) }], 7, NOW, 480, me, []);
-  assert.deepEqual(five.lists[0].parts.map((p: J) => [p.key, p.title, p.costText]), [["a@x", "你", "$3.00"], ["b@x", "b@x", "$2.50"], ["c@x", "未知用户", "$0.25"], ["", "其他", "$0.25"]]);
+  const fiveOrig = usageView([{ address: "ws/st", name: "studio", online: true, value: ok(station([...rows, row("2026-09-29", "e@x", 8, "kimi", "gpt-6", 1, 0.125)])) }], 7, NOW, 480, me, []);
+  assert.deepEqual(fiveOrig.lists[0].parts.map((p: J) => [p.key, p.title, p.costText]), [["a@x", "你", "$3.00"], ["b@x", "b@x", "$2.50"], ["c@x", "未知用户", "$0.25"], ["", "其他", "$0.25"]]);
   // a subscription with an allowance, what its copies spent beside it; one without, none
   const quota = { state: "ok", windows: [{ label: "5h", usedPercent: 40, mark: "5H", left: 60, level: "ok", checkedAt: 0 }], checkedAt: 0 };
   const accounts = [
@@ -397,4 +480,59 @@ test("a_day_picked_the_lists_parts_and_each_allowance_beside_what_it_spent", () 
   const with_ = usageView(sources, 7, NOW, 480, me, [], {}, accounts);
   assert.deepEqual(with_.accounts.map((a: J) => [a.key, a.costText, a.quota.windows[0].left]), [["a@claude", "$5.00", 60]]);
   assert.ok("ok" in conform("UsageView", with_));
+});
+
+test("an_offline_station_counts_as_last_read_so_a_dropped_link_never_moves_the_totals", () => {
+  const away = (value: Source["value"]): Source => ({ address: "ws/b", name: "beta", online: false, value });
+  const here: Source = { address: "ws/a", name: "alpha", online: true, value: ok(station([row("2026-10-02", "a@x", 7, "cc", "claude-opus-5-5", 1, 3)])) };
+  const read = ok(station([row("2026-10-01", "b@x", 7, "cc", "claude-opus-5-5", 2, 5)]));
+  const both = usageView([here, { ...away(read), online: true }], 7, NOW, 480, {}, []);
+  const left = usageView([here, away(read)], 7, NOW, 480, {}, []);
+  // (the same totals, people and prices with its link down as up: only a note says it is away)
+  assert.deepEqual([left.tiles[0].value, left.lists[0].items.length], [both.tiles[0].value, both.lists[0].items.length]);
+  assert.equal(left.tiles[0].value, "$8.00");
+  assert.deepEqual(left.notes, ["beta 离线，按上次读到的用量计入"]);
+  assert.deepEqual(priceTables([away(read)], "2026-09-26", "2026-10-02")[0].rows, priceTables([{ ...away(read), online: true }], "2026-09-26", "2026-10-02")[0].rows);
+  // (one never read, or read while still preparing, is not counted and says so)
+  for (const value of [undefined, ok({ ...station([]), detailsPreparing: true }), { err: new CoreError("http_500", "no", 500) }]) {
+    const v = usageView([here, away(value)], 7, NOW, 480, {}, []);
+    assert.equal(v.tiles[0].value, "$3.00");
+    assert.deepEqual(v.notes, ["beta 离线，其用量未计入"]);
+    assert.notEqual(v.detailsPreparing, true);
+  }
+});
+
+test("usage_view_caps_lists_and_omits_prices_by_default_until_requested", () => {
+  const rows: J[] = [];
+  const threads: Record<string, J> = {};
+  for (let i = 1; i <= 25; i++) {
+    rows.push(row("2026-10-02", "lin@example.com", i, `c-${i}`, "claude-opus-5-5", 1, i));
+    threads[String(i)] = { title: `Chat ${i}` };
+  }
+  const src: Source = {
+    address: "ws/st",
+    name: "studio",
+    online: true,
+    value: ok({
+      ...station(rows),
+      threads,
+      prices: { note: "standard", rows: [{ model: "claude-opus-5-5", input: 15, output: 75 }] },
+    }),
+  };
+  const compact = usageView([src], 7, NOW, 480, {}, []);
+  const chatsCompact = compact.lists.find((l: J) => l.key === "chats");
+  assert.equal(chatsCompact.items.length, 16);
+  assert.equal(chatsCompact.total, 25);
+  assert.equal(chatsCompact.parts.length, 4);
+  assert.equal(compact.prices, undefined);
+
+  const full = usageView([src], 7, NOW, 480, {}, [], { all: true });
+  const chatsFull = full.lists.find((l: J) => l.key === "chats");
+  assert.equal(chatsFull.items.length, 25);
+  assert.equal(chatsFull.total, undefined);
+  assert.equal(full.prices, undefined);
+
+  const withPrices = usageView([src], 7, NOW, 480, {}, [], { prices: true });
+  assert.equal(withPrices.prices.length, 1);
+  assert.equal(withPrices.prices[0].rows[0].model, "claude-opus-5-5");
 });

@@ -16,8 +16,7 @@
   request on to a station (the root AGENTS.md, No way into a station from outside).
 - Workers, each deployed on its own (`deploy.py` lists them, `wrangler*.jsonc` route them): the API
   (`src/index.ts`), the relay (`src/relay-worker.ts`: deploying it drops every relay connection, so it is deployed
-  only when it changed), the static web, admin, preview, status, site, the component library's page (kit), and the
-  ui.monoid.build site (ui). Their
+  only when it changed), the static web, admin, preview, status and site. Their
   names, Durable Objects, bucket and secrets keep their names from before the rename: a renamed one would be new and
   empty.
 - `src/directory.ts` (one SQLite Durable Object, `primary`) is who belongs where, every change one transaction: the
@@ -35,13 +34,39 @@
   objects. Whether a station is up is not the cloud's to say: devices find out over the mesh.
 - A member's credential is a JWT the cloud signs (Ed25519, 30 days, bound to the device's key); stations check it
   offline with the key the presence socket's `state` frame gives, so a signed-in device works with the cloud down.
-  A workspace in safe mode (the lock, `src/lock.ts` over `shared/lock.ts` and `rules/`, kept as a station
-  keeps it by `shared/log-keep.ts`) is decided by
-  what its owners signed, not by the cloud: the cloud cannot add people or stations to it. It and the personal lock
-  are kept here only for the stations and devices from before the stations carried them (the root AGENTS.md, The
-  cloud is the account system): nothing new that is not the account system comes here. Once a chain moved (`moved`
-  its last entry) whether it is on is said in its root's log, never here: its `locked` stays true for those from before,
-  and nothing here refuses by it as if it knew (`enroll`; the stations and the core go by the lock they hold).
+  A relay token (`src/grants.ts` `signRelayToken`, its own `typ`, bound to an endpoint id) rides with each credential
+  and on each station's presence socket (`relay_token`): still.fail's relays check it offline (`docs/operations.md`).
+  Monoid Hub configuration (URL, `off` / `allowlist` / `all` rollout mode, per-workspace `hub_enabled`) and its
+  dynamically generated ML-DSA-87 signing seed (with 24 h overlap key rotation) live in `Directory` SQLite
+  (`src/directory/hub.ts`), never in Workers env vars; public verification keys are published at
+  `GET /.well-known/monoid-hub-keys`, changes push live to station presence sockets (`state.hub`) and admin/member
+  sockets, and stations/clients mint short-lived `monoid-hub+jwt` tokens via `POST /v1/stations/hub/token` and
+  `POST /v1/hub/token`.
+  Hub pods send operational counters to `POST /v1/hub/load`. The Directory keeps the report credential hash.
+  RelayLoad keeps two samples per pod and eight days of minute history. UTC-day totals are kept separately so a
+  long gap within one day still counts toward that day without a rate. RelayLoad notifies connected admin consoles.
+  Personal locks (`src/personal-lock.ts`, `src/account.ts`, `/v1/me/personal-lock`) and workspace locks
+  (`src/lock.ts`, `src/directory/locks.ts`, `/v1/workspaces/:id/lock`) are checked here by `rules/` (`shared/lock.ts`)
+  without trusting the cloud: devices and stations verify signatures locally and pin monotonically. Once a personal
+  lock receives a `cas: true` or `replace` write, it latches into strict linear CAS mode (`personal-lock-strict`):
+  conflicting writes return 409 with `{ head, entries }`, and replacing an existing genesis requires explicit
+  `replace: <currentGenesis>`. `Account` DO pushes `personal_lock` on `/v1/events` and sends a stateless
+  `person_lock` wakeup hint to member workspaces' stations (which read authoritative chains from `Account` DO via
+  `person_lock.get`; when an Account DO stays unreachable past inline retries, Cloud replies with
+  `{ type: "person_lock_retry", sub, root }` instead of closing the socket so stations back off per root). Workspace locks latch into strict linear CAS (`workspaces.lock_strict = 1`) on their first
+  `cas: true` write (rejecting `keep: true` forks with 409 `{ head, entries }`), and a new root only restarts an
+  already-persisted `disable` chain (never in the same unverified batch). Conditional `DELETE /v1/workspaces/:id/lock?genesis=...&head=...`
+  on a moved lock (`kind === "moved"`) acts as defense-in-depth against stale/buggy clients (distinct from
+  unconditional owner `DELETE`, with zero new Cloud state and zero hot-path coupling to personal-lock writes): it
+  requires 1..64 Ed25519-verified station reset receipts (`stillfail-lock-reset-v1:<ws>:<station>:<genesis>:<at>`)
+  from allowed workspace stations (`fullStationsIn` or pre-move lock stations — non-member or rig receipts fail 409)
+  and atomically re-verifies head and station authorization inside SQLite `transactionSync`. Plaintext moved-workspace
+  statement bodies never enter `cloud/` (they stay workspace-only per `rules/AGENTS.md`), so Cloud cannot derive the
+  moved station roster; full moved-roster completeness (`lackingOf === 0`, verified receipts from EVERY in-force
+  `inForce.f.stations` member, post-DELETE re-check) and per-station fail-closed pinning are enforced by Client Core
+  and stations (which also works when the root owner's account has been deleted). Once a chain moved (`moved` its last entry)
+  whether it is on is said in its root's log, never here: its `locked` stays true for those from before, and nothing
+  here refuses by it as if it knew (`enroll`; the stations and the core go by the lock they hold).
 - One cloud answers as the other product too (`src/guests.ts`; the user, 2026-11-12: still.fail's accounts move into
   monoid's cloud, both apps staying, each its own name): still.fail's hosts stay in still.fail's account, its API
   Worker forwarding there (`FORWARD_TO`), monoid's answering a forwarded request as still.fail's (`GUESTS`, under

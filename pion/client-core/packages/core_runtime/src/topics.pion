@@ -1,0 +1,202 @@
+// Topics the runtime answers itself (`chats`, `chat`, `stations`: `sess.core`'s own answers with the runtime's
+// clock, viewer and station links) and their live refresh (`emit_topic_refresh`).
+
+import "base_codec"
+import "protocol"
+import "sync"
+
+/// The forms' topics told again (`decisionForm`, `policyForm`, `agentEnvForm`, `profileFlow`, `connectFlow`,
+/// `slackTokens`).
+fn emit_form_topics_refresh(sess : RuntimeSession) -> Unit {
+  let names = sync::form_topic_names()
+  for i in 0..<names.length() {
+    emit_topic_refresh(sess, names[i])
+  }
+}
+
+/// A chat's pages that show all of it told again (`sync::chat_page_topic_names`).
+fn emit_page_topics_refresh(sess : RuntimeSession) -> Unit {
+  for name in sync::chat_page_topic_names() {
+    emit_topic_refresh(sess, name)
+  }
+}
+
+/// Every topic `cause` reads again (`sync::topics_for_refresh`), in its order.
+fn emit_refresh_for(sess : RuntimeSession, cause : sync::RefreshCause) -> Unit {
+  let topics = sync::topics_for_refresh(cause)
+  for i in 0..<topics.length() {
+    emit_topic_refresh(sess, topics[i])
+  }
+}
+
+fn runtime_former_history_turn(sess : RuntimeSession) -> Bool {
+  former_history_turn(sess.pool, changed=fn(sub : String, table : String, owners : Map[String,Bool]) -> Unit {
+    if sess.core.db_account_sub != Some(sub) { return }
+    if table == "entry" {
+      sess.core.imported_chat_entries(owners)
+      emit_topic_refresh(sess,"chat",touched_threads=Some(owners))
+    }
+    else {
+      for name in ["live","agentCard","history"] {
+        emit_topic_refresh(sess,name,touched_sessions=Some(owners))
+      }
+    }
+  })
+}
+fn emit_topic_refresh(
+  sess : RuntimeSession,
+  topic_name : String,
+  changed_keys : Option[Array[(String, String)]] = None,
+  touched_threads : Option[Map[String, Bool]] = None,
+  touched_sessions : Option[Map[String, Bool]] = None,
+) -> Unit {
+  let include = fn(topic : protocol::Topic) -> Bool {
+    match touched_sessions {
+      None => true
+      Some(owners) => {
+        let params = base_codec::json_obj(topic.params)
+        owners.contains(opt_str_param(params,"station").unwrap_or("") + "\u{01}" + opt_str_param(params,"key").unwrap_or(""))
+      }
+    }
+  }
+  let deltas = sess.core.refresh_topic_with_topics(topic_name, include=include)
+  for i in 0..<deltas.length() {
+    let (topic, ev) = deltas[i]
+    let (dj, db) = sess.core.encode_sub_event(topic, ev)
+    emit_wire(dj, payload=db)
+  }
+  for i in 0..<sess.runtime_subs.length() {
+    let sub = sess.runtime_subs[i]
+    if sub.topic.name != topic_name || !include(sub.topic) {
+      continue
+    }
+    if topic_name == "chat" {
+      match touched_threads {
+        Some(tmap) => {
+          // Match against the subscription's resolved destination `(station, thread)` so moved
+          // chats receive live replies on their destination; fail-open when target is unknown
+          // (e.g. pending/waiting or session-only subscription before thread resolution).
+          match sess.core.chat_sub_resolved_target(sub.id) {
+            Some((res_st, Some(res_th))) => {
+              let tk = thread_touch_key(res_st, res_th)
+              if tmap.get(tk).is_none() {
+                continue
+              }
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+    }
+    match evaluate_runtime_topic(sess, sub.id, sub.topic, changed_keys=changed_keys) {
+      // (a refusal said once as it comes, the value let go of so the next is said whole: `routing.ts`' `err`, an
+      // account signed out among them)
+      Some(protocol::CoreEvent::Err(eid, err)) => {
+        let said = err.code + "\n" + err.message
+        if sub.last_err != Some(said) {
+          sub.last_err = Some(said)
+          note_runtime_sent(sess, sub, None)
+          sub.asked = None
+          let (ej, eb) = sess.core.encode_sub_event(sub.topic, protocol::CoreEvent::Err(eid, err))
+          emit_wire(ej, payload=eb)
+        }
+      }
+      Some(protocol::CoreEvent::Value(_, new_val, _)) => {
+        sub.last_err = None
+        // (what went last went under other generations: this one goes whole, `store.ts` `#flush`)
+        let (ag, vg) = runtime_gens(sess, sub.topic)
+        let same_gen = sub.auth_gen == ag && sub.vault_gen == vg
+        if !same_gen {
+          sub.asked = None
+        }
+        let last = if same_gen { sub.last_val } else { None }
+        match last {
+          Some(prev_val) => {
+            let spec = if sub.keyed { protocol::spec_for_topic(topic_name) } else { None }
+            let prior = protocol::SharedValue::{ value: prev_val, source: sub.source.unwrap_or(prev_val) }
+            let shared = prior.next(new_val, spec, protocol::ShareWork::new())
+            sub.source = Some(shared.source)
+            if !physical_equal(prev_val, shared.value) {
+              sub.last_val = Some(shared.value)
+              if sub.keyed {
+                let ops = sub.walks.changes(prev_val, shared.value, spec)
+                if ops.length() > 0 {
+                  let ev = if protocol::change_is_heavier(ops, shared.value, spec) {
+                    protocol::CoreEvent::Value(sub.id, shared.value, None)
+                  } else {
+                    protocol::CoreEvent::Delta(sub.id, ops, None, false)
+                  }
+                  let (dj, db) = sess.core.encode_sub_event(sub.topic, ev)
+                  emit_wire(dj, payload=db)
+                }
+              } else if topic_name == "chat" {
+                // The chat can be large. Use the same ordinary delta and size test as store.ts #flush.
+                let ops = protocol::diff(prev_val, shared.value)
+                let ev = if protocol::larger_than(ops, new_val) {
+                  protocol::CoreEvent::Value(sub.id, new_val, None)
+                } else {
+                  protocol::CoreEvent::Delta(sub.id, ops, None, false)
+                }
+                let (j, b) = sess.core.encode_sub_event(sub.topic, ev)
+                emit_wire(j, payload=b)
+              } else {
+                let (vj, vb) = sess.core.encode_sub_event(sub.topic, protocol::CoreEvent::Value(sub.id, new_val, None))
+                emit_wire(vj, payload=vb)
+              }
+            }
+          }
+          None => {
+            note_runtime_sent(sess, sub, Some(new_val))
+            // its first value after `Waiting`: what it was asked with taken now (`store.ts` `#flush`'s `#first`)
+            let asked = sub.asked
+            sub.asked = None
+            let first = match asked {
+              Some((have, from_id)) => runtime_first_of(sess, sub, new_val, have, from_id)
+              None => None
+            }
+            let (vj, vb) = sess.core.encode_sub_event(sub.topic, match first {
+              Some(f) => f
+              None => protocol::CoreEvent::Value(sub.id, new_val, None)
+            })
+            emit_wire(vj, payload=vb)
+            pool_chats_sent(sess, sub.topic)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// What only the runtime knows as `sess.core` answers `chats`, `chat` and `stations` for it: the wall clock and
+/// zone, the viewer's language and email, and which stations the runtime's links reach now.
+fn runtime_topic_host(sess : RuntimeSession) -> sync::TopicHost {
+  let now_ms = pion_core_wall_now_ms()
+  sync::TopicHost::{
+    now_ms,
+    utc_offset_min: pion_core_utc_offset_min(now_ms),
+    lang: sess_lang(sess),
+    viewer_email: sess_viewer_email(sess),
+    is_online: Some(fn(addr : String) -> Bool { is_station_online(sess, addr) }),
+  }
+}
+
+/// The value of a subscription the runtime answers itself (`chats`, `chat`, `stations`, by `sess.core` with the
+/// runtime's `TopicHost`; `loginSessions`, login_sessions.pion; then the static topics of `handle_runtime_subscribe`);
+/// `None` when `sess.core` answers the topic. `shown`: a page subscribing to it now, not a refresh.
+fn evaluate_runtime_topic(
+  sess : RuntimeSession,
+  id : Int64,
+  topic : protocol::Topic,
+  changed_keys : Option[Array[(String, String)]] = None,
+  shown : Bool = false,
+) -> Option[protocol::CoreEvent] {
+  match topic.name {
+    "chats" => sess.core.answer_chats_topic(id, topic, runtime_topic_host(sess), changed_keys=changed_keys)
+    "chat" => sess.core.answer_chat_topic(id, topic, runtime_topic_host(sess))
+    "stations" => sess.core.answer_stations_topic(id, topic, runtime_topic_host(sess))
+    "loginSessions" => Some(login_sessions_topic(sess, id, topic, shown=shown))
+    _ => handle_runtime_subscribe(sess, id, topic)
+  }
+}

@@ -34,12 +34,13 @@ export type MdNode = MdWords | [kind: string] | [kind: string, children: MdNode[
 export type Md = MdNode[];
 
 /// Where trees are kept past this run (an account's database: `md_kept`), by their text's key (`mdKey`), as JSON.
+/// `hasMany`: which of these keys are kept, in one statement for a page of them, without reading their trees.
 /// `preload`: the trees of these keys read at once (one statement for a page of them), before each is asked for.
-export type MdStore = { has(key: string): boolean; get(key: string): string | null; put(key: string, json: string, replaces?: string): void; refresh?(text: string): void; preload?(keys: readonly string[]): void };
+export type MdStore = { has(key: string): boolean; hasMany?(keys: readonly string[]): Set<string>; get(key: string): string | null; put(key: string, json: string, replaces?: string): void; refresh?(text: string): void; preload?(keys: readonly string[]): void };
 
 /// How the trees kept are read: another number whenever what `parse` makes of a text changes (a test holds it to the
 /// trees of a set of texts: markdown.test.ts). A drawable older tree can be shown while it is read again in the background.
-export const MD_READING = 14;
+export const MD_READING = 15;
 
 /// Earlier readings whose tree format this core can still draw while they are read again. Raise this independently of
 /// MD_READING if a future change makes an old tree impossible to draw; a change in interpretation alone need not.

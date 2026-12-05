@@ -1,4 +1,4 @@
-// The MoonBit session backfill keeps an older store's agent-message times (`legacyAgentMaintenanceStep`) and login
+// The reader's session backfill keeps an older store's agent-message times (`legacyAgentMaintenanceStep`) and login
 // cards (`legacyLoginCardsMaintenanceStep`) and reclaims orphaned page-letter scopes (`pageLetterGcStep`) as the
 // TypeScript does: the same answers and tables, batch by batch, with an older writer changing entries meanwhile.
 import assert from "node:assert/strict";
@@ -6,13 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { installLegacyAgent, legacyAgentMaintenanceStep } from "./reference/backfill/legacy-agent-build.ts";
 import { installLegacyLoginCards, legacyLoginCardsMaintenanceStep } from "./reference/backfill/legacy-login-cards.ts";
 import { installPageLetterIndex, pageLetterGcStep } from "./reference/backfill/page-letter-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A store of three chats of 120 entries: agents' and people's messages, some with login cards (folded case, a NUL,
 /// tokens too long or not plain, one card of 150 tokens), from before these lookups, the lookups made over them.
@@ -72,8 +72,8 @@ const kinds = [
 ] as const;
 
 for (const [kind, step, prefixes] of kinds) {
-  test(`the MoonBit session backfill does ${kind} as the TypeScript does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's session backfill does ${kind} as the TypeScript does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(), mb = old();
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
     try {

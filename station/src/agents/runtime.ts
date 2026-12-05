@@ -1,18 +1,30 @@
-// The seam between the station and a coding-agent runtime (Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, Copilot, CodeBuddy), as the Rust station's
+// The seam between the station and a coding-agent runtime (Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, Copilot, Kiro, CodeBuddy), as the Rust station's
 // runtime/mod.rs has it: everything above is runtime-agnostic. A driver opens sessions; what a session's runtime does
 // comes back as events, in order, to the one listener it was opened with. Processes run under runners (./runner.ts): a
 // station that starts again takes its sessions up from the runners (`adopt`), from what the previous one left
 // (`snapshot`) or, after a crash, from what the runner kept unread.
 import type { Router } from "./mb-agents.ts";
 import { startEnv } from "../ops/agent-env.ts";
+import type { SessionGitIdentity } from "../ops/git-identity.ts";
 
 /// The runtimes a station runs, in the order they are offered.
-export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "codebuddy";
-export const RUNTIME_KINDS: RuntimeKind[] = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"];
+export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "codebuddy";
+export const RUNTIME_KINDS: RuntimeKind[] = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"];
 /// A runtime as stored or sent (a name of one of them), none for anything else.
 export const runtimeKind = (v: unknown): RuntimeKind | undefined => (RUNTIME_KINDS as unknown[]).includes(v) ? (v as RuntimeKind) : undefined;
 /// How a runtime is named to people.
-export const runtimeLabel = (r: RuntimeKind) => (r === "claude" ? "Claude Code" : r === "codex" ? "Codex" : r === "dsh" ? "DeepSeek Harness" : r === "grok" ? "Grok Build" : r === "cursor" ? "Cursor" : r === "hermes" ? "Hermes Agent" : r === "agy" ? "Antigravity CLI" : r === "pi" ? "Pi" : r === "copilot" ? "GitHub Copilot" : r === "codebuddy" ? "CodeBuddy" : "Devin");
+export const runtimeLabel = (r: RuntimeKind) => (r === "claude" ? "Claude Code" : r === "codex" ? "Codex" : r === "dsh" ? "DeepSeek Harness" : r === "grok" ? "Grok Build" : r === "cursor" ? "Cursor" : r === "hermes" ? "Hermes Agent" : r === "agy" ? "Antigravity CLI" : r === "pi" ? "Pi" : r === "copilot" ? "GitHub Copilot" : r === "kiro" ? "Kiro" : r === "codebuddy" ? "CodeBuddy" : "Devin");
+
+/// A runtime rejected the requested model during `open()` (for example `agy` offered a non-empty model catalog that omits
+/// the model, or `session/set_model` refused it with "Unknown model ID"). Carries `profileId` so `sessions_actors` can
+/// cool down `(profile, model)` and fail over to another eligible profile without losing a resumed conversation.
+export class ModelUnsupportedError extends Error {
+  profileId: string | null;
+  constructor(message: string, profileId: string | null = null) {
+    super(message);
+    this.profileId = profileId;
+  }
+}
 
 /// What failed a turn, as people are told it (sessions/actor.ts `failureNotice`, the client's `failureText`): the account
 /// (`auth`), the provider turning away where the request comes from (`refused`: a region it does not serve, an address
@@ -20,7 +32,7 @@ export const runtimeLabel = (r: RuntimeKind) => (r === "claude" ? "Claude Code" 
 /// (`context`), else the model's own error; the process gone (`exited`), or the station's (`other`).
 export type FailureReason = "auth" | "refused" | "blocked" | "denied" | "rate_limit" | "overloaded" | "network" | "context" | "model" | "exited" | "other";
 
-export type TurnOutcome = { kind: "completed" } | { kind: "aborted" } | { kind: "failed"; reason: FailureReason; message: string };
+export type TurnOutcome = { kind: "completed" } | { kind: "aborted" } | { kind: "failed"; reason: FailureReason; message: string; stalled?: boolean };
 
 /// A turn's steps as they happen (runtime/mod.rs `LiveEvent`, the same JSON).
 export type LiveEvent =
@@ -33,7 +45,7 @@ export type LiveEvent =
   /// What it has going in the background now, all of it (said again whenever it changes; none once its process ends).
   | { kind: "tasks"; tasks: BackgroundTask[] }
   /// Its checklist as it said it last, whole (an ACP runtime's `plan` update): a runtime that writes it with a tool
-  /// call says it in its transcript instead (mb/src/reader/live.mbt `read_plan`).
+  /// call says it in its transcript instead (stillfail-pion `read_plan`).
   | { kind: "plan"; plan: PlanItem[] };
 
 /// What a session's runtime says, in order.
@@ -82,6 +94,10 @@ export type OpenOptions = {
   /// The skills of the session's workspace (its agent home's skills/, sessions/agent-home.ts), for a runtime that
   /// loads skills from a folder of the session's own (Cursor, Devin); not a session continued from a terminal's.
   skills?: string;
+  /// Where the runtime keeps its own temporary files (Claude Code's `CLAUDE_CODE_TMPDIR`: its scratchpads and its
+  /// background commands' output): the session's `tmp/` beside its workspace, so they are the session's storage, counted
+  /// and let go with it (sessions/cold.ts); none for a session continued from a terminal.
+  tmpDir?: string;
   /// Bearer token the session presents to the station's MCP endpoint.
   mcpToken: string;
   mcpUrl: string;
@@ -95,6 +111,8 @@ export type OpenOptions = {
   /// Called during takeover (`adopt`) after each completed step so the launcher resets its takeover deadline when a
   /// heavily loaded machine slows recovery down without hanging.
   taking?: () => void;
+  /// Per-member Git commit identity resolved for this chat's starter.
+  gitIdentity?: SessionGitIdentity | null;
 };
 
 export interface AgentSession {
@@ -106,7 +124,7 @@ export interface AgentSession {
   runtimeUpdateMatchesStation?(): Promise<boolean>;
   busy(): boolean;
   /// Starts a turn. Fails when a turn is already running (or the runtime cannot take one as it is).
-  prompt(text: string): Promise<void>;
+  prompt(text: string, options?: { resend?: boolean }): Promise<void>;
   /// Adds input to the running turn. False when nothing is running or the turn cannot take it.
   steer(text: string): Promise<boolean>;
   /// Moves the tool calls the running turn waits on to the background (Claude's ctrl+b); nothing for a runtime that
@@ -123,6 +141,12 @@ export interface AgentSession {
   /// Between turns, its process can no longer take one as it is (an Antigravity CLI process whose borrowed sign-in
   /// runs out): ended and opened again before the next turn. Absent: never.
   outlived?(): boolean;
+  /// When a turn ends on an unnamed runtime termination, whether the process's borrowed sign-in has already reached
+  /// expiry under the turn. Absent: never.
+  signInExpired?(): boolean;
+  /// Explicit credential lease currently bound to this session's process (decoupled from concurrency slot leases).
+  /// Absent or null: externally managed credential with no process-bound expiry.
+  credentialLease?(): CredentialLease | null;
   /// Releases the session; ends the runtime process when it is not shared.
   dispose(): Promise<void>;
   /// What a next station needs to take this session up (its turn's state): written by the session layer at handover.
@@ -169,16 +193,39 @@ export function accountRestricted(text: string): boolean {
   return ACCOUNT_RESTRICTED.some((s) => lower.includes(s));
 }
 /// What its messages (any runtime's) say when it is the account: signed out, a key refused, not allowed, or restricted.
-const AUTH = ["unauthorized", "authenticat", "not logged in", "sign in", "log in", "api key", "permission_denied", "invalid credential", ...ACCOUNT_RESTRICTED];
+const AUTH = ["unauthorized", "authenticat", "not logged in", "sign in", "log in", "api key", "permission_denied", "invalid credential", "bearer token", "invalid_token", "token expired", "expired token", "expiredtoken", ...ACCOUNT_RESTRICTED];
 /// What they say when the provider turns away where the request comes from, whoever asks: its region. Only what says
 /// so: a 403 that does not is `denied`, its cause not known.
-const REFUSED = ["request not allowed", "unsupported_country", "unsupported country", "not available in your region", "region is not supported", "not authorized in this region"];
+const REFUSED = ["request not allowed", "unsupported_country", "unsupported country", "not available in your region", "region is not supported", "not authorized in this region", "user location is not supported"];
 /// What a 403 is answered with when the provider's CDN firewall blocks the address it comes from (its IP's reputation:
 /// a datacenter's, a shared proxy's, whatever region): its page (Cloudflare's, HTML where an API answer was due).
 const BLOCK_PAGE = ["<html", "<!doctype html", "attention required", "just a moment", "cloudflare"];
+/// What they say when an API key or prepaid provider account ran out of credits / balance (402 Payment Required,
+/// OpenRouter "This request requires more credits", Anthropic "Your credit balance is too low", DeepSeek "insufficient
+/// balance"). Recognized before AUTH phrases because messages often mention "API key" or "sign in".
+export const CREDIT_LIMIT = [
+  "payment required",
+  "insufficient credits",
+  "more credits",
+  "out of credits",
+  "not enough credits",
+  "no credits",
+  "credits exhausted",
+  "insufficient balance",
+  "credit balance",
+  "insufficient_quota",
+  "exceeded your current quota",
+  "billing hard limit",
+];
+/// Whether a runtime failure message indicates HTTP 402 or exhausted prepaid credits/balance on a provider key.
+export function isCreditFailure(text: string): boolean {
+  const lower = text.toLowerCase();
+  const words = lower.split(/[^\p{L}\p{N}_]+/u);
+  return words.includes("402") || CREDIT_LIMIT.some((s) => lower.includes(s));
+}
 /// What they say when it is a limit: of rate, quota or usage, or an API key's prepaid credits run out (Anthropic's
 /// "Credit balance is too low"): another account may well have room, so it is moved off as from a spent one.
-const LIMIT = ["rate limit", "rate_limit", "quota", "usage limit", "limit reached", "resource_exhausted", "too many requests", "credit balance"];
+const LIMIT = ["rate limit", "rate_limit", "quota", "usage limit", "limit reached", "resource_exhausted", "too many requests", ...CREDIT_LIMIT];
 /// What they say when it is the provider: the model has no room for anyone just now (whatever account asks).
 export const OVERLOADED = ["overloaded", "at capacity"];
 /// What they say when the conversation no longer fits the model.
@@ -219,18 +266,111 @@ export function failureOf(text: string, extra: FailureWords = {}): FailureReason
   if (["401", ...(extra.authCodes ?? [])].some(word)) return "auth";
   // A 403 is the account's where it says so, the request's origin where it says that; else not known.
   if (word("403")) return account(["token", "scope"]) ? "auth" : REFUSED.some(says) ? "refused" : BLOCK_PAGE.some(says) ? "blocked" : "denied";
-  if (["429", ...(extra.limitCodes ?? [])].some(word)) return "rate_limit";
+  if (["429", "402", ...(extra.limitCodes ?? [])].some(word)) return "rate_limit";
   if (word("529")) return "overloaded";
   if (REFUSED.some(says)) return "refused";
   if (says("forbidden")) return "denied";
+  if (CREDIT_LIMIT.some(says)) return "rate_limit";
   if (account()) return "auth";
   if ([...LIMIT, ...(extra.limit ?? [])].some(says)) return "rate_limit";
   if (OVERLOADED.some(says)) return "overloaded";
   return failureRest(text);
 }
 
+/// How a session's runtime process holds its credential, strictly decoupled from concurrency slot leases.
+/// `kind` is the single source of truth for hot-reloadability (`isCredentialLeaseHotReloadable`):
+/// - `hot_reloadable`: credential can be refreshed on disk or via a local door under a running process (e.g. borrowed Codex `auth.json`, borrowed Copilot local door).
+/// - `process_bound`: credential is read once at process start and never hot-reloaded (e.g. borrowed `agy`, wired via `AgySession.credentialLease()`; Claude TUI machine token semantics); process must be evicted before expiry.
+/// - `external`: externally managed or CLI self-refreshed credential with no station-enforced process expiry (e.g. own subscription, API key, env).
+export type CredentialLeaseKind = "hot_reloadable" | "process_bound" | "external";
+
+/// Explicit runtime credential lease bound to a session/process (decoupled from concurrency slots).
+/// Hot-reloadability is derived solely from `kind` via `isCredentialLeaseHotReloadable(lease)` so invalid
+/// combinations (such as `process_bound` with hot-reload enabled) are unrepresentable.
+export type CredentialLease = {
+  profileId: string;
+  kind: CredentialLeaseKind;
+  /// Epoch ms when the leased credential expires (`0` = borrowed with unknown expiry after crash adoption; `null` = no expiry).
+  expiresAtMs: number | null;
+  /// Epoch ms when the process opened on this lease (used by `credentialLeaseLentExpired` anti-loop guard).
+  openedAtMs?: number | null;
+};
+
+/// Single source of truth for whether a credential lease can be hot-reloaded without evicting the runtime process.
+export function isCredentialLeaseHotReloadable(lease: CredentialLease | null | undefined): boolean {
+  return !lease || lease.kind !== "process_bound";
+}
+
+export function externalCredentialLease(profileId: string): CredentialLease {
+  return { profileId, kind: "external", expiresAtMs: null };
+}
+
+export function hotReloadableCredentialLease(profileId: string, expiresAtMs: number | null, openedAtMs?: number | null): CredentialLease {
+  return { profileId, kind: "hot_reloadable", expiresAtMs, ...(openedAtMs !== undefined ? { openedAtMs } : {}) };
+}
+
+export function processBoundCredentialLease(profileId: string, expiresAtMs: number | null, openedAtMs?: number | null): CredentialLease {
+  return { profileId, kind: "process_bound", expiresAtMs, ...(openedAtMs !== undefined ? { openedAtMs } : {}) };
+}
+
+/// Between turns, whether a session's process must be evicted because its non-hot-reloadable credential lease
+/// is within `renewMarginMs` of expiry (or has unknown expiry `0` after crash adoption).
+export function credentialLeaseNeedsEviction(lease: CredentialLease | null | undefined, nowMs: number, renewMarginMs: number): boolean {
+  if (!lease || isCredentialLeaseHotReloadable(lease) || lease.expiresAtMs === null) return false;
+  return lease.expiresAtMs - nowMs < renewMarginMs;
+}
+
+/// Whether a credential lease has reached expiry within `expireMarginMs` (including `expiresAtMs === 0` after crash adoption).
+export function credentialLeaseExpired(lease: CredentialLease | null | undefined, nowMs: number, expireMarginMs: number): boolean {
+  if (!lease || lease.expiresAtMs === null) return false;
+  return lease.expiresAtMs - nowMs <= expireMarginMs;
+}
+
+/// Whether a process-bound borrowed lease opened with a known expiry, ran for at least `minRunMs`, and has now expired.
+export function credentialLeaseLentExpired(lease: CredentialLease | null | undefined, nowMs: number, expireMarginMs: number, minRunMs: number): boolean {
+  if (!lease || isCredentialLeaseHotReloadable(lease) || lease.expiresAtMs === null || lease.expiresAtMs <= 0) return false;
+  if (lease.openedAtMs === undefined || lease.openedAtMs === null) return false;
+  return lease.expiresAtMs - nowMs <= expireMarginMs && nowMs - lease.openedAtMs >= minRunMs;
+}
+
+/// Explicit capability table for a runtime driver (backward-compatible: drivers omitting optional methods default to false).
+export type DriverCapabilities = {
+  /// Session reports between-turn process eviction via `outlived()`.
+  outlived: boolean;
+  /// Session classifies unnamed mid-turn terminations as expired borrowed sign-in via `signInExpired()`.
+  signInExpired: boolean;
+  /// Session supports in-process model/effort switching between turns (`retune()` / `session/set_model`).
+  setModel: boolean;
+  /// Driver sends runtime protocol `_meta` on session open/load (e.g. `agy` `_meta.antigravity.systemPrompt.append`,
+  /// `grok` `_meta.rules`; `pi` uses `STILLFAIL_PI_SETUP` env instead and its Pion `opening_meta_json` carries only
+  /// host-side session file paths, so `pi.openMeta` is `false`).
+  openMeta: boolean;
+  /// Driver classifies runtime-emitted plain-text warning lines as turn failures (`noticeFailure()`).
+  noticeFailure: boolean;
+};
+
+export const DRIVER_CAPABILITIES: Readonly<Record<RuntimeKind, DriverCapabilities>> = {
+  claude: { outlived: true, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  codex: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  dsh: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
+  grok: { outlived: false, signInExpired: false, setModel: true, openMeta: true, noticeFailure: false },
+  cursor: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  devin: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  hermes: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
+  agy: { outlived: true, signInExpired: true, setModel: true, openMeta: true, noticeFailure: true },
+  pi: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
+  copilot: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  kiro: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+};
+
+export function driverCapabilities(runtime: RuntimeKind): DriverCapabilities {
+  return DRIVER_CAPABILITIES[runtime];
+}
+
 export interface AgentDriver {
   runtime(): RuntimeKind;
+  /// Explicit driver capability table. Optional for backward compatibility with drivers that do not declare one.
+  capabilities?(): DriverCapabilities;
   open(options: OpenOptions, events: (event: RuntimeEvent) => void): Promise<AgentSession>;
   /// Takes up a session whose process a runner kept: `snapshot` as the previous station left it, or null after a crash
   /// (then what the runner kept unread says where the turn is). What it does comes to `events` from now on.

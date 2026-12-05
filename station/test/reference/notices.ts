@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/notices.ts's.
 //
 // What the people of a chat hear about while no client of theirs runs: an

@@ -1,0 +1,327 @@
+// Approving face to face over the mesh (`views/pair.ts` `served`, `streamDuplex`, `dialer.open`): a `mesh::Mesh` of
+// this device's own key that takes `pair::pair_alpn` (`pair_mesh_binding`) serves each connection's first stream to
+// `ClientCore::pair_serve` as the trusted device (`pair_take_loop`), and the new device connects to a trusted one by
+// its id on it (`pair_connect_k`); each stream is a line of JSON each way (`pair_stream_duplex`). `core_runtime`
+// (`pair_mesh.pion`) owns the endpoint; tests run the same over a simulated network (`lock_pair_mesh_test.pion`).
+
+import "base_codec"
+import "effect"
+import "mesh"
+import "pair"
+import "wire"
+
+/// The protocol a trusted device takes a new one's connection on, as the mesh names it.
+pub fn pair_alpn_text() -> String {
+  let b = pair::pair_alpn()
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    sb.write_byte(b[i])
+  }
+  sb.to_string()
+}
+
+/// What the pairing endpoint binds: `pair_alpn` taken, stations' relays looked up.
+pub fn pair_mesh_binding() -> mesh::Binding {
+  mesh::Binding::{ lookup: true, takes: [pair_alpn_text()], entries: [] }
+}
+
+/// One stream as a `PairDuplex` (`streamDuplex`): a line of JSON written at a time, the lines read in order (a line
+/// that is no JSON, one past PAIR_MAX_HELLO_BYTES, or the stream's end: `None`), closed once. `graceful`: the stream
+/// finished and its end taken by the other before the connection is closed (the trusted device's last word not raced
+/// by the close, `served`). `after`: what the host does once something came (`core_runtime` drains its frame).
+pub fn pair_stream_duplex(rt : effect::Runtime, inbound : mesh::Inbound, close_conn : () -> Unit, graceful : Bool, after : () -> Unit) -> PairDuplex {
+  let closed = [false]
+  // One write at a time, in order; the stream finished only once every line before it is written.
+  let w = PairWrites::{ queue: [], writing: false, closing: false, ended: false }
+  let finish = fn() -> Unit {
+    if w.ended {
+      return
+    }
+    w.ended = true
+    let _ = rt.fork_quiet_named("pair close", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      inbound.out.finish_k(fn(fex : effect::Exit[Unit]) -> Unit {
+        match fex {
+          effect::Exit::Succeeded(_) =>
+          inbound.out.stopped_k(fn(_ : effect::Exit[Option[Int]]) -> Unit {
+            close_conn()
+            fk(effect::Exit::Succeeded(()))
+          })
+          _ => {
+            close_conn()
+            fk(effect::Exit::Succeeded(()))
+          }
+        }
+      })
+    })
+  }
+  let pump = PairPump::{ rt, inbound, w, finish, close_conn }
+  let send_checked = fn(m : base_codec::Json, may : () -> Bool) -> Unit {
+    if closed[0] || w.ended {
+      return
+    }
+    w.queue.push(PairWrite::{ line: (base_codec::json_stringify(m) + "\n").to_bytes(), may: may })
+    pair_pump(pump)
+  }
+  let listen = fn(on : (Option[base_codec::Json]) -> Unit) -> Unit {
+    pair_read_loop(rt, inbound, wire::Carry::new(), closed, on, after)
+  }
+  let close = fn() -> Unit {
+    if closed[0] {
+      return
+    }
+    closed[0] = true
+    if !graceful {
+      w.queue.clear()
+      w.ended = true
+      inbound.cancel()
+      close_conn()
+      return
+    }
+    w.closing = true
+    pair_pump(pump)
+  }
+  let send = fn(m : base_codec::Json) -> Unit { send_checked(m, fn() -> Bool { true }) }
+  PairDuplex::new(send, listen, close, checked_send=Some(send_checked))
+}
+
+/// What a stream's writes go on with, line after line (`pair_stream_duplex`).
+struct PairPump {
+  rt : effect::Runtime
+  inbound : mesh::Inbound
+  w : PairWrites
+  finish : () -> Unit
+  close_conn : () -> Unit
+}
+
+/// The next line written where none is being written; none left, the stream finished where it is to be.
+fn pair_pump(p : PairPump) -> Unit {
+  let w = p.w
+  if w.writing || w.ended {
+    return
+  }
+  if w.queue.length() == 0 {
+    if w.closing {
+      (p.finish)()
+    }
+    return
+  }
+  let next = w.queue[0]
+  let rest : Array[PairWrite] = []
+  for i in 1..<w.queue.length() {
+    rest.push(w.queue[i])
+  }
+  w.queue.clear()
+  for i in 0..<rest.length() {
+    w.queue.push(rest[i])
+  }
+  w.writing = true
+  let _ = p.rt.fork_quiet_named("pair send", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if w.ended || !(next.may)() {
+      w.writing = false
+      if !w.ended {
+        w.queue.clear()
+        w.ended = true
+        p.inbound.cancel()
+        (p.close_conn)()
+      }
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    p.inbound.out.write_k(next.line, fn(ex : effect::Exit[Unit]) -> Unit {
+      w.writing = false
+      fk(effect::Exit::Succeeded(()))
+      match ex {
+        effect::Exit::Succeeded(_) => pair_pump(p)
+        // (the stream cut: nothing more goes on it, and the connection is let go)
+        _ => {
+          w.queue.clear()
+          if !w.ended {
+            w.ended = true
+            (p.close_conn)()
+          }
+        }
+      }
+    })
+  })
+}
+
+struct PairWrite {
+  line : Bytes
+  may : () -> Bool
+}
+
+/// The lines a stream is to write, one at a time (`writing`), and whether it is to be finished after them.
+struct PairWrites {
+  queue : Array[PairWrite]
+  mut writing : Bool
+  mut closing : Bool
+  mut ended : Bool
+}
+
+fn pair_read_loop(
+  rt : effect::Runtime,
+  inbound : mesh::Inbound,
+  carry : wire::Carry,
+  closed : Array[Bool],
+  on : (Option[base_codec::Json]) -> Unit,
+  after : () -> Unit,
+) -> Unit {
+  let _ = rt.fork_quiet_named("pair read", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    inbound.take_k(fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if closed[0] {
+        return
+      }
+      match ex {
+        effect::Exit::Succeeded(Some(chunk)) => {
+          // (no line of this exchange is longer than a hello may be: one past it, said whole or not, is its end)
+          if carry.length() + chunk.length() > PAIR_MAX_HELLO_BYTES * 2 {
+            on(None)
+            after()
+            return
+          }
+          carry.push(chunk)
+          while true {
+            match carry.line() {
+              Some(l) => {
+                if l.to_bytes().length() > PAIR_MAX_HELLO_BYTES {
+                  on(None)
+                  after()
+                  return
+                }
+                match base_codec::json_parse(l) {
+                  base_codec::JsonParseResult::Ok(j) => on(Some(j))
+                  base_codec::JsonParseResult::Err(_) => {
+                    on(None)
+                    after()
+                    return
+                  }
+                }
+              }
+              None => break
+            }
+            if closed[0] {
+              after()
+              return
+            }
+          }
+          if carry.length() > PAIR_MAX_HELLO_BYTES {
+            on(None)
+            after()
+            return
+          }
+          after()
+          pair_read_loop(rt, inbound, carry, closed, on, after)
+        }
+        _ => {
+          on(None)
+          after()
+        }
+      }
+    })
+  })
+}
+
+/// Each connection `m` takes on `pair_alpn` served by this core as the trusted device (`served`), one after another,
+/// while `alive` says the endpoint is still the host's; another protocol's is closed.
+pub fn ClientCore::pair_take_loop(self : ClientCore, m : mesh::Mesh, alive : () -> Bool, after : () -> Unit) -> Unit {
+  let alpn = pair_alpn_text()
+  let _ = self.rt.fork_quiet_named("pair take", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    m.incoming_k(fn(ex : effect::Exit[Option[mesh::Incoming]]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      match ex {
+        effect::Exit::Succeeded(Some(inc)) => {
+          if !alive() {
+            inc.close()
+            return
+          }
+          if inc.alpn == alpn {
+            self.pair_serve_incoming(inc, after)
+          } else {
+            inc.close()
+          }
+          self.pair_take_loop(m, alive, after)
+        }
+        _ => ()
+      }
+    })
+  })
+}
+
+/// A new device's connection: its first stream served, what was said last finished before it is closed.
+fn ClientCore::pair_serve_incoming(self : ClientCore, inc : mesh::Incoming, after : () -> Unit) -> Unit {
+  // (one that connects and opens no stream within PAIR_HELLO_MS is let go)
+  let opened = [false]
+  self.pair_after(PAIR_HELLO_MS, "pair accept", fn() -> Unit {
+    if !opened[0] {
+      opened[0] = true
+      inc.close()
+    }
+  })
+  let _ = self.rt.fork_quiet_named("pair served", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    inc.accept_k(fn(ex : effect::Exit[Option[mesh::Inbound]]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if opened[0] {
+        match ex {
+          effect::Exit::Succeeded(Some(inbound)) => inbound.cancel()
+          _ => ()
+        }
+        return
+      }
+      opened[0] = true
+      match ex {
+        effect::Exit::Succeeded(Some(inbound)) => {
+          let d = pair_stream_duplex(self.rt, inbound, fn() -> Unit { inc.close(reason="done") }, true, after)
+          // (who it is is the connection's own: the key its end proved, never what it says)
+          self.pair_serve(inc.peer, d)
+          after()
+        }
+        _ => inc.close()
+      }
+    })
+  })
+}
+
+/// The new device's way to trusted device `id` (`dialer.open`): connected on `pair_alpn` by `m` (its own key, which
+/// the trusted device takes as who it is), its first stream opened, within PAIR_DIAL_MS.
+pub fn pair_connect_k(
+  rt : effect::Runtime,
+  m : mesh::Mesh,
+  id : String,
+  after : () -> Unit,
+  k : (Result[PairDuplex, String]) -> Unit,
+  relays : Array[String] = [],
+) -> Unit {
+  let _ = rt.fork_quiet_named("pair dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    m.connect_k(id, pair_alpn_text(), relays=relays, fn(ex : effect::Exit[mesh::Incoming]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(inc) =>
+        inc.open_k(fn(oex : effect::Exit[mesh::Inbound]) -> Unit {
+          fk(effect::Exit::Succeeded(()))
+          match oex {
+            effect::Exit::Succeeded(inbound) =>
+            k(Ok(pair_stream_duplex(rt, inbound, fn() -> Unit { inc.close(reason="done") }, false, after)))
+            effect::Exit::Failed(e) => {
+              inc.close()
+              k(Err(effect::effect_error_to_string(e)))
+            }
+            effect::Exit::Interrupted => {
+              inc.close()
+              k(Err("interrupted"))
+            }
+          }
+          after()
+        })
+        effect::Exit::Failed(e) => {
+          fk(effect::Exit::Succeeded(()))
+          k(Err(effect::effect_error_to_string(e)))
+          after()
+        }
+        effect::Exit::Interrupted => {
+          fk(effect::Exit::Succeeded(()))
+          k(Err("interrupted"))
+        }
+      }
+    }, within=PAIR_DIAL_MS)
+  })
+}

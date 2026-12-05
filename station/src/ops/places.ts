@@ -24,8 +24,9 @@ import { basename, join, resolve } from "node:path";
 import type { Fs, Grant } from "../drive/fs.ts";
 import { protectedPlace, protectedPlaceSoon } from "../drive/fs.ts";
 import { platform } from "../platform/index.ts";
-import { type Lang, Said, tr } from "./i18n.ts";
-import { unreadableDirAsync, unreadableDirMessage } from "./files.ts";
+import { type Lang, Said } from "./i18n.ts";
+import { unreadableDirAsync, unreadableDirCode } from "./files.ts";
+import { code as noticeCode, type NoticeCode, render } from "./notice-code.ts";
 import { log } from "./log.ts";
 
 /// How long the child process looking at a protected folder is given before it is killed.
@@ -43,15 +44,17 @@ export type Look =
 
 type Code = "gone" | "not_a_directory" | "not_a_file" | "too_large" | "denied" | "grant" | "timeout";
 
-/// Why a directory or file may not be used, in words for whoever asked (`code` for the callers that tell them apart;
-/// `grant` and `window` when still.fail Helper lacks the grant for it).
+/// Why a directory or file may not be used, in words for whoever asked (`reason` for the callers that tell them apart;
+/// `grant` and `window` when still.fail Helper lacks the grant for it). `told`: an agent's words instead of the code's
+/// (what it does next, in English: an agent is no reader of codes).
 export class PlaceRefused extends Said {
-  readonly code: Code;
+  readonly reason: Code;
   readonly grant?: Grant;
   readonly window?: "up" | "closed" | "none";
-  constructor(code: Code, message: string, extra: { grant?: Grant; window?: "up" | "closed" | "none" } = {}) {
-    super(message);
-    this.code = code;
+  constructor(reason: Code, code: NoticeCode, lang: Lang, extra: { grant?: Grant; window?: "up" | "closed" | "none"; told?: string } = {}) {
+    super(code, lang);
+    if (extra.told !== undefined) this.message = extra.told;
+    this.reason = reason;
     this.grant = extra.grant;
     this.window = extra.window;
   }
@@ -361,20 +364,20 @@ export class Places {
 
   #refused(code: Exclude<Code, "grant">, path: string, asker: Asker): PlaceRefused {
     const lang = asker.agent ? "en" : asker.lang;
-    if (code === "denied") return new PlaceRefused(code, unreadableDirMessage(lang, path));
-    if (code === "timeout") return new PlaceRefused(code, tr(lang, "station.place.timeout", { cwd: path, seconds: Math.ceil(this.#timeoutMs / 1000), machine: machine() }));
+    if (code === "denied") return new PlaceRefused(code, unreadableDirCode(path), lang);
+    if (code === "timeout") return new PlaceRefused(code, noticeCode("station.place.timeout", { cwd: path, seconds: Math.ceil(this.#timeoutMs / 1000), machine: machine() }), lang);
     const key = { gone: "station.place.gone", not_a_directory: "station.place.notDir", not_a_file: "station.place.notFile", too_large: "station.place.tooLarge" }[code];
-    return new PlaceRefused(code, tr(lang, key, { cwd: path }));
+    return new PlaceRefused(code, noticeCode(key, { cwd: path }), lang);
   }
 
   #needs(grant: Grant, top: string, window: "up" | "closed" | "none", path: string, asker: Asker): PlaceRefused {
     const lang = asker.agent ? "en" : asker.lang;
     const key = window === "up" ? "station.place.grant" : window === "closed" ? "station.place.grantClosed" : "station.place.grantNone";
-    const words = tr(lang, key, { folder: tr(lang, `station.helper.window.${grant}`), top, cwd: path, machine: machine() });
+    const said = noticeCode(key, { folder: noticeCode(`station.helper.window.${grant}`), top, cwd: path, machine: machine() });
     const told = asker.agent
-      ? `${words} Ask a person for it: call the permissions tool with request=${grant}, post what it says with chat_post kind=need_human and end your turn; try again once it is granted.`
-      : words;
-    return new PlaceRefused("grant", told, { grant, window });
+      ? `${render(said, lang)} Ask a person for it: call the permissions tool with request=${grant}, post what it says with chat_post kind=need_human and end your turn; try again once it is granted.`
+      : undefined;
+    return new PlaceRefused("grant", said, lang, { grant, window, ...(told !== undefined ? { told } : {}) });
   }
 }
 

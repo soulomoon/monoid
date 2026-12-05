@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { cc } from "../src/sessions/cc.ts";
 import { sessionKey } from "../src/sessions/hub.ts";
 import { ensureConversationChat, newSession, say as sayIn } from "../src/sessions/lifecycle.ts";
@@ -112,7 +112,7 @@ test("decider: two agents in one conversation resolve deciders independently by 
     db.prepare("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES (?,?,'input',?,?,?,?,?)")
       .run("turn-2", "gpt:C1:10.1", 2050, 2250, "completed", "need_help", "need key");
 
-    const readers = readersOf(data, mbReaderBinary());
+    const readers = readersOf(data, pionBinary());
     try {
       // While agent 1's assigned card is pending on the shared thread, decider resolves to the card assignee.
       const n1 = JSON.parse(await readers.read("turnNotices", { key: "cl:C1:10.1", since: 0, ended: null, lang: "en" }, "en", { told: true })) as { notices?: { to: string[] }[] };

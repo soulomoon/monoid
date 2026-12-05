@@ -13,6 +13,7 @@ import type { Events } from "./own-process.ts";
 import { expandRoute, profileEnv, profileModel } from "./profiles.ts";
 import { cleanEnv, failureOf, uuid, type FailureReason, type OpenOptions, type Profile } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -86,6 +87,7 @@ export async function hermesEnv(options: OpenOptions): Promise<Record<string, st
   env.CODEX_HOME ??= join(env.HERMES_HOME, "codex");
   await fileCredentialsSoon(env);
   env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
+  applyGitIdentityEnv(env, options.gitIdentity);
   return env;
 }
 

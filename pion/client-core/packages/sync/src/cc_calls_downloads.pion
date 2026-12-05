@@ -1,0 +1,334 @@
+// The `download.*` calls, 1:1 with `client/core-ts/src/views/downloads.ts` `#asked` (`cc_downloads.pion` holds the
+// downloads they act on): `download.start`, `download.retry`, `download.take`, `download.read`, `download.done`,
+// `download.cancel`, `download.saved`. Each answers only of a station of a workspace the mounted account holds and may
+// read (`station_is_accounts`).
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "views"
+
+fn download_bad(lang : String, field : String) -> protocol::CoreError {
+  protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.params.missing", [("field", field)]) }
+}
+
+/// A param that must be a word (`need`).
+fn download_need(lang : String, params : base_codec::Json, field : String) -> Result[String, protocol::CoreError] {
+  match base_codec::json_get(params, field) {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Ok(s) } else { Err(download_bad(lang, field)) }
+    _ => Err(download_bad(lang, field))
+  }
+}
+
+/// A whole number of bytes or ms (`count`: a safe integer, not below 0).
+fn download_count(params : base_codec::Json, field : String) -> Option[Int64] {
+  match base_codec::json_get(params, field) {
+    Some(base_codec::Json::Num(n, _)) => if n == n.floor() && n >= 0.0 && n <= 9007199254740991.0 { Some(n.to_int64()) } else { None }
+    _ => None
+  }
+}
+
+fn download_ok(id : Int64, v : base_codec::Json) -> Option[protocol::CoreEvent] {
+  Some(protocol::CoreEvent::Ok(id, v, None))
+}
+
+/// The `download.*` calls (`downloads.ts` `#asked`).
+fn ClientCore::call_download(self : ClientCore, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  let action = call_name.slice(9, call_name.length())
+  if action == "start" {
+    return self.call_download_start(id, params)
+  }
+  if action == "saved" {
+    return self.call_download_saved(id, params)
+  }
+  let did = match download_need(self.lang, params, "id") {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  // (one of a station the account may not read now is none of its)
+  let d = match self.downloads.held.get(did) {
+    Some(d) => if self.station_is_accounts(d.station) { Some(d) } else { None }
+    None => None
+  }
+  if action == "retry" {
+    match d {
+      Some(x) => if x.state == "failed" || x.state == "waiting" { self.download_go(x) }
+      None => ()
+    }
+    return download_ok(id, base_codec::json_obj([]))
+  }
+  if action == "take" {
+    match d {
+      Some(x) =>
+      if x.state == "ready" {
+        x.state = "saving"
+        self.downloads_changed()
+        let fields : Array[(String, base_codec::Json)] = [("taken", base_codec::json_bool(true))]
+        if x.kind == "drive" {
+          fields.push(("mtime", base_codec::json_int64(x.mtime)))
+        }
+        return download_ok(id, base_codec::json_obj(fields))
+      }
+      None => ()
+    }
+    return download_ok(id, base_codec::json_obj([("taken", base_codec::json_bool(false))]))
+  }
+  if action == "read" {
+    return self.call_download_read(id, d, params)
+  }
+  let x = match d {
+    Some(x) => x
+    None => return download_ok(id, base_codec::json_obj([]))
+  }
+  if action == "done" {
+    let at = match base_codec::json_get(params, "at") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    // (where it can be read back from where it was saved, that is its copy: what was kept of it goes there)
+    match download_kept(x) {
+      Some((fid, _, fmtime)) => if at.length() > 0 {
+        let epoch = self.account_epoch
+        let answered : Array[Bool] = [false]
+        let sync_answer : Array[Bool] = [true]
+        self.drive_kept.saved_k(fid, at, x.size, fmtime, fn(_saved : Bool) -> Unit {
+          self.download_drop(x)
+          answered[0] = true
+          if !sync_answer[0] && self.account_epoch == epoch {
+            self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([]), None))
+          }
+        })
+        sync_answer[0] = false
+        return if answered[0] { download_ok(id, base_codec::json_obj([])) } else { None }
+      }
+      None => ()
+    }
+    self.download_drop(x)
+    return download_ok(id, base_codec::json_obj([]))
+  }
+  if action == "cancel" {
+    // called off: stopped, then let go
+    x.run = -1
+    download_stop_reads(x)
+    self.downloads.remove(did)
+    self.downloads_changed()
+    self.download_drop(x)
+    return download_ok(id, base_codec::json_obj([]))
+  }
+  Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "unknown_call", message: call_name }))
+}
+
+/// `download.start {station, key, name, size, from?}` (a chat's file), `{station, root, path, name, size, mtime}` (a
+/// drive's), `{station, root, path, name, zip: true}` (a folder): one of it under way or ready is that one (a failed
+/// one, or one waiting for its station, starts again); answers `{download}`.
+fn ClientCore::call_download_start(self : ClientCore, id : Int64, p : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let st = match download_need(self.lang, p, "station") {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let name = match download_need(self.lang, p, "name") {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let zip = match base_codec::json_get(p, "zip") {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+  let size = if zip {
+    0L
+  } else {
+    match download_count(p, "size") {
+      Some(s) => s
+      None => return Some(protocol::CoreEvent::Err(id, download_bad(self.lang, "size")))
+    }
+  }
+  match station_addr_error(self.lang, st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  if !self.station_is_accounts(st) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  let is_chat = match base_codec::json_get(p, "key") {
+    Some(base_codec::Json::Str(_)) => true
+    _ => false
+  }
+  // a chat's file by its session; a drive's by where it is, as its folder said it is; a folder zipped
+  let (kind, key, root, path) = if is_chat {
+    match download_need(self.lang, p, "key") {
+      Ok(k) => ("chat", k, "", "")
+      Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+    }
+  } else {
+    let root = match download_need(self.lang, p, "root") {
+      Ok(s) => s
+      Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+    }
+    let path = match download_need(self.lang, p, "path") {
+      Ok(s) => s
+      Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+    }
+    (if zip { "zip" } else { "drive" }, "", root, path)
+  }
+  let file = if kind == "chat" { name } else { "" }
+  let did = download_id_of(st, kind, key, file, root, path)
+  match self.downloads.held.get(did) {
+    Some(was) => {
+      if was.state == "failed" || was.state == "waiting" {
+        self.download_go(was)
+      }
+      return download_ok(id, base_codec::json_obj([("download", self.download_shown(was))]))
+    }
+    None => ()
+  }
+  // (a chat's file: where it was opened, KeptFrom, leading back there from the list)
+  let opened = if kind == "chat" {
+    match base_codec::json_get(p, "from") {
+      Some(f) => views::conform_kept_from(f)
+      None => None
+    }
+  } else {
+    None
+  }
+  self.downloads.serial += 1
+  let d = Download::{
+    serial: self.downloads.serial,
+    id: did,
+    station: st,
+    kind: kind,
+    key: key,
+    file: file,
+    root: root,
+    path: path,
+    mtime: if kind == "drive" { download_count(p, "mtime").unwrap_or(0L) } else { 0L },
+    made: None,
+    name: name,
+    size: size,
+    loaded: 0L,
+    state: "going",
+    error: None,
+    started_at: self.rt.now(),
+    opened: opened,
+    told: -1,
+    told_at: 0L,
+    rate: 0L,
+    flow: Flow::new(),
+    run: 0,
+    reads: [],
+  }
+  self.downloads.put(d)
+  self.download_note(d)
+  self.download_go(d)
+  download_ok(id, base_codec::json_obj([("download", self.download_shown(d))]))
+}
+
+/// `download.read {id, offset, length}`: bytes of one all here, as kept (from the station again only where what was
+/// kept is gone): `{type, total}` (a drive's with its `mtime`) and the bytes.
+fn ClientCore::call_download_read(self : ClientCore, id : Int64, d : Option[Download], params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let x = match d {
+    Some(x) => x
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }))
+  }
+  let (_, _, fmtime) = match download_kept(x) {
+    Some(f) => f
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }))
+  }
+  match self.file_read_refused(x.station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let offset = match base_codec::json_get(params, "offset") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => 0L
+  }
+  let length = match base_codec::json_get(params, "length") {
+    Some(base_codec::Json::Num(n, _)) => if n.to_int64() < DOWNLOAD_PART * 2L { n.to_int64() } else { DOWNLOAD_PART * 2L }
+    _ => DOWNLOAD_PART
+  }
+  let epoch = self.account_epoch
+  let st = x.station
+  let gen = self.station_gen(st)
+  if x.kind == "chat" {
+    self.chat_part_k(st, x.key, x.file, offset, length, Some(x.size), false, fn(r : Result[(PartHead, Bytes), FileFail]) -> Unit {
+      match r {
+        Ok((head, bytes)) => self.file_answer_later(epoch, gen, st, part_answer(id, head, bytes, false))
+        Err(f) => self.file_answer_later(epoch, gen, st, protocol::CoreEvent::Err(id, f.error))
+      }
+    })
+  } else {
+    let (root, path) = match x.made {
+      Some(m) => if x.kind == "zip" { (m.root, m.path) } else { (x.root, x.path) }
+      None => (x.root, x.path)
+    }
+    self.drive_part_k(st, root, path, offset, length, Some(("file", fmtime, x.size)), false, fn(r : Result[(PartHead, Bytes), FileFail]) -> Unit {
+      match r {
+        Ok((head, bytes)) => self.file_answer_later(epoch, gen, st, part_answer(id, head, bytes, true))
+        Err(f) => self.file_answer_later(epoch, gen, st, protocol::CoreEvent::Err(id, f.error))
+      }
+    })
+  }
+  None
+}
+
+/// `download.saved {station, key, name, size}` (`{station, root, path, size, mtime}` a drive's): where it was saved on
+/// this device, while it is still there: `{at}` ("" none).
+fn ClientCore::call_download_saved(self : ClientCore, id : Int64, p : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let st = match download_need(self.lang, p, "station") {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  if !self.station_is_accounts(st) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  // (what this device keeps of it is not told while its workspace's permissions are confirmed again)
+  if !self.station_read_open(st) {
+    return Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
+  }
+  let size = match base_codec::json_get(p, "size") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => 0L
+  }
+  let (fid, mtime) = match base_codec::json_get(p, "root") {
+    Some(base_codec::Json::Str(root)) => {
+      let path = match download_need(self.lang, p, "path") {
+        Ok(s) => s
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+      }
+      let m = match base_codec::json_get(p, "mtime") {
+        Some(base_codec::Json::Num(n, _)) => n.to_int64()
+        _ => 0L
+      }
+      (kept_id(st, root, path), m)
+    }
+    _ => {
+      let key = match download_need(self.lang, p, "key") {
+        Ok(s) => s
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+      }
+      let name = match download_need(self.lang, p, "name") {
+        Ok(s) => s
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+      }
+      (chat_kept_id(st, key, name), 0L)
+    }
+  }
+  let epoch = self.account_epoch
+  let gen = self.station_gen(st)
+  let answer : Array[String] = []
+  let later : Array[Bool] = [false]
+  self.drive_kept.saved_at_k(fid, size, mtime, fn(at : String) -> Unit {
+    if later[0] {
+      self.file_answer_later(epoch, gen, st, protocol::CoreEvent::Ok(id, base_codec::json_obj([("at", base_codec::json_str(at))]), None))
+    } else {
+      answer.push(at)
+    }
+  })
+  later[0] = true
+  if answer.length() > 0 {
+    return download_ok(id, base_codec::json_obj([("at", base_codec::json_str(answer[0]))]))
+  }
+  None
+}

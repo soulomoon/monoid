@@ -1,9 +1,9 @@
 // What DeepSeek Harness' driver plugin, Cursor's bridge and the ACP runtimes say that the station reads of them, for
-// comparing the program's reading (station/mb/src/dsh, mb/src/cursor, mb/src/acp) with the TypeScript station's
+// comparing the program's reading (stillfail-pion) with the TypeScript station's
 // (test/reference/live.ts): every message of each, a call's input pretty-printed and cut short, the station's tools out
 // of reach, each failure's reason, a prompt refused, a turn put in the running one, subagents, what is kept of a
 // transcript, and what a crash reads again. `node test/runtime-cases.ts` writes what the TypeScript says of them as
-// station/mb/src/{dsh,cursor,acp}/as_typescript_said_test.mbt; test/mb-dsh.test.ts, mb-cursor.test.ts and
+// stillfail-pion; test/mb-dsh.test.ts, mb-cursor.test.ts and
 // mb-acp.test.ts hold those files to what it says now.
 import { writeFileSync } from "node:fs";
 import { AcpReference, CursorReference, DshReference, LiveFromCursor, LiveFromDsh } from "./reference/live.ts";
@@ -11,7 +11,7 @@ import { AcpReference, CursorReference, DshReference, LiveFromCursor, LiveFromDs
 type Json = any;
 
 /// What a case's words are made of past what a test would write out: `<<long:N>>` is N characters of letters and
-/// emoji, the same in the program's test (as_typescript_said_test.mbt's `expand`).
+/// emoji, the same in the program's test (as_typescript_said_test.pion's `expand`).
 export const long = (n: number) => Array.from({ length: n }, (_, i) => (i % 7 === 3 ? "😀" : String.fromCharCode(0x61 + (i % 26)))).join("");
 
 export function expand(v: Json): Json {
@@ -424,47 +424,37 @@ export function replayed(kind: "dsh" | "cursor" | "acp", raw: Json[]): [string, 
   return [JSON.stringify(raw), JSON.stringify(folded(result))];
 }
 
-/// The file of what the TypeScript said, for the program's tests in mb/src/<kind>.
+/// The file of what the TypeScript said, for the program's tests in pion/station/packages/parse_<kind>.
 export function written(kind: "dsh" | "cursor" | "acp"): string {
-  const json = (s: string) => s.replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  const json = (s: string) => s.replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  const str = (s: string) => JSON.stringify(json(s));
   const steps = said(kind, kind === "dsh" ? DSH : kind === "cursor" ? CURSOR : ACP);
   const replays = (kind === "dsh" ? DSH_REPLAYS : kind === "cursor" ? CURSOR_REPLAYS : ACP_REPLAYS).map((r) => replayed(kind, r));
-  const lines: string[] = [];
-  lines.push(`// What the TypeScript station made of ${kind === "dsh" ? "DeepSeek Harness'" : kind === "cursor" ? "Cursor's bridge's" : "the ACP runtimes'"} lines (station/test/reference/live.ts, written by`);
-  lines.push("// station/test/runtime-cases.ts): each line's events, whether Node reads it, the turn and the session's state after it,");
-  lines.push("// and what a crash reads again of an output. Do not edit: run `node test/runtime-cases.ts` in station/.");
-  lines.push("");
-  lines.push("///|");
-  lines.push("/// (line, events, read by Node, turn after, state after), as node said.");
-  lines.push("let steps_said : Array[(String, String, String, String, String)] = [");
-  for (const step of steps) {
-    lines.push("  (");
-    for (const s of step) {
-      lines.push("    (");
-      lines.push(`      #|${json(s)}`);
-      lines.push("    ),");
+  const lines: string[] = [
+    `// What the TypeScript station made of ${kind === "dsh" ? "DeepSeek Harness'" : kind === "cursor" ? "Cursor's bridge's" : "the ACP runtimes'"} lines (station/test/reference/live.ts), written by`,
+    "// station/test/runtime-cases.ts. Do not edit: run `node test/runtime-cases.ts` in station/.",
+    "",
+  ];
+  const CHUNK = 40;
+  const table = (name: string, type: string, rows: string[][]) => {
+    const chunks = Math.ceil(rows.length / CHUNK);
+    for (let c = 0; c < chunks; c++) {
+      lines.push(`fn ${name}_chunk_${c}(out : Array[${type}]) -> Unit {`);
+      for (const row of rows.slice(c * CHUNK, (c + 1) * CHUNK)) lines.push(`  out.push((${row.map(str).join(", ")}))`);
+      lines.push("}", "");
     }
-    lines.push("  ),");
-  }
-  lines.push("]");
+    lines.push(`fn ${name}() -> Array[${type}] {`, `  let out : Array[${type}] = []`);
+    for (let c = 0; c < chunks; c++) lines.push(`  ${name}_chunk_${c}(out)`);
+    lines.push("  out", "}");
+  };
+  table("steps_said", "(String, String, String, String, String)", steps);
   lines.push("");
-  lines.push("///|");
-  lines.push("/// (lines, what they come to), as node said.");
-  lines.push("let replays_said : Array[(String, String)] = [");
-  for (const step of replays) {
-    lines.push("  (");
-    for (const s of step) {
-      lines.push("    (");
-      lines.push(`      #|${json(s)}`);
-      lines.push("    ),");
-    }
-    lines.push("  ),");
-  }
-  lines.push("]");
+  table("replays_said", "(String, String)", replays);
   return lines.join("\n") + "\n";
 }
 
-export const said_file = (kind: "dsh" | "cursor" | "acp") => new URL(`../mb/src/${kind}/as_typescript_said_test.mbt`, import.meta.url);
+export const said_file = (kind: "dsh" | "cursor" | "acp") =>
+  new URL(`../../pion/station/packages/parse_${kind}/src/as_typescript_said_test.pion`, import.meta.url);
 
 if (import.meta.main) {
   for (const kind of ["dsh", "cursor", "acp"] as const) writeFileSync(said_file(kind), written(kind));

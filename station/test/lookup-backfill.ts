@@ -1,5 +1,5 @@
 // The orchestration tests decide when handover and probes happen. The decision batches themselves are held to the
-// real MoonBit program in mb-legacy-ids.test.ts; no child process or real-clock pause runs in this test worker.
+// real reader program in mb-legacy-ids.test.ts; no child process or real-clock pause runs in this test worker.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { Store } from "../src/store/store.ts";

@@ -1,0 +1,1289 @@
+// Downloads, kept files and station file reads through the wire (`handle_wire`, `subscribe`), on a virtual clock with
+// a stand-in station whose answers the test holds, a stand-in account database, and a stand-in `drive-kept` database
+// and host storage that keep what they are given (no sockets, no sleeps). Every check panics on its own, kept in
+// `--release`.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+fn dl_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+// ── The device's `drive-kept` database and host storage, kept in memory ──
+
+struct KeptPartRow {
+  id : String
+  at : Int64
+  length : Int64
+  key : String
+}
+
+struct KeptSim {
+  sh : shell::Shell
+  kept : Map[String, Array[base_codec::Json]]
+  parts : Array[KeptPartRow]
+  download_ids : Array[String]
+  download_json : Map[String, String]
+  saved : Map[String, Array[base_codec::Json]]
+  origin : Map[String, String]
+  /// Asked to load (`wanted`): kind and size, in the order written.
+  wanted : Map[String, (String, Int64)]
+  wanted_order : Array[String]
+  storage : Map[String, Bytes]
+  unknown : Array[String]
+  mut sets : Int
+  /// Host storage reads held until the test lets them go (`release_gets`).
+  read_ranges : Array[(Int64, Int64)]
+  mut hold_gets : Bool
+  held_gets : Array[() -> Unit]
+  /// Host storage writes held until the test lets them go (`release_sets`).
+  mut hold_sets : Bool
+  held_sets : Array[() -> Unit]
+  /// A part's row refused (a disk full, a key taken).
+  mut fail_part_put : Bool
+  /// What is written down of the files going up (`upload`), by upload id.
+  uploads : Map[String, String]
+}
+
+fn KeptSim::new(rt : effect::Runtime) -> KeptSim {
+  let holder : Array[KeptSim] = []
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult { holder[0].answer(op, args) },
+    fn(n : Int) -> Bytes {
+      let b = Bytes::new(n)
+      holder[0].sets += 0
+      b
+    },
+  )
+  let sim = KeptSim::{
+    sh: sh,
+    kept: Map::new(),
+    parts: [],
+    download_ids: [],
+    download_json: Map::new(),
+    saved: Map::new(),
+    origin: Map::new(),
+    wanted: Map::new(),
+    wanted_order: [],
+    storage: Map::new(),
+    unknown: [],
+    sets: 0,
+    read_ranges: [],
+    hold_gets: false,
+    held_gets: [],
+    hold_sets: false,
+    held_sets: [],
+    fail_part_put: false,
+    uploads: Map::new(),
+  }
+  holder.push(sim)
+  sim
+}
+
+/// The kept files over this database and storage (the clock of `rt`).
+fn KeptSim::drive_kept(self : KeptSim, rt : effect::Runtime) -> DriveKept {
+  let db = match sql::Sql::open(self.sh, "drive-kept") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("drive-kept open")
+  }
+  let counter : Array[Int] = [0]
+  DriveKept::new(Some(db), KeptHost::{
+    get_k: fn(key : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit {
+      if self.hold_gets {
+        self.held_gets.push(fn() -> Unit { k(Ok(self.storage.get(key))) })
+      } else {
+        k(Ok(self.storage.get(key)))
+      }
+    },
+    set_k: fn(key : String, v : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit {
+      self.sets += 1
+      self.storage.set(key, v)
+      if self.hold_sets {
+        self.held_sets.push(fn() -> Unit { k(Ok(())) })
+      } else {
+        k(Ok(()))
+      }
+    },
+    delete_k: fn(key : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+      self.storage.remove(key)
+      k(Ok(()))
+    },
+    saved_read_k: None,
+    random: fn(n : Int) -> Bytes {
+      counter[0] = counter[0] + 1
+      let b = Bytes::new(n)
+      b[0] = (counter[0] % 256).to_byte()
+      b[1] = (counter[0] / 256).to_byte()
+      b
+    },
+  }, fn() -> Int64 { rt.now() })
+}
+
+fn KeptSim::parts_of(self : KeptSim, id : String) -> Array[KeptPartRow] {
+  let out : Array[KeptPartRow] = []
+  for i in 0..<self.parts.length() {
+    if self.parts[i].id == id {
+      out.push(self.parts[i])
+    }
+  }
+  // (by `at`)
+  for i in 1..<out.length() {
+    let cur = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j].at > cur.at {
+      out[j + 1] = out[j]
+      j -= 1
+    }
+    out[j + 1] = cur
+  }
+  out
+}
+
+fn KeptSim::drop_parts_where(self : KeptSim, pick : (KeptPartRow) -> Bool) -> Unit {
+  let keep : Array[KeptPartRow] = []
+  for i in 0..<self.parts.length() {
+    if !pick(self.parts[i]) {
+      keep.push(self.parts[i])
+    }
+  }
+  self.parts.clear()
+  for i in 0..<keep.length() {
+    self.parts.push(keep[i])
+  }
+}
+
+fn kj_rows(rows : Array[Array[base_codec::Json]]) -> shell::AskResult {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<rows.length() {
+    out.push(base_codec::json_arr(rows[i]))
+  }
+  shell::AskResult::Ok(base_codec::json_arr(out))
+}
+
+fn KeptSim::answer(self : KeptSim, op : String, args : base_codec::Json) -> shell::AskResult {
+  if op == "sql.open" {
+    return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(7))]))
+  }
+  let q = match base_codec::json_get(args, "sql") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return shell::AskResult::Err(shell::ShellError::{ message: "no sql" })
+  }
+  let p = match base_codec::json_get(args, "params") {
+    Some(base_codec::Json::Arr(a)) => a
+    _ => []
+  }
+  if op == "sql.exec" {
+    return shell::AskResult::Ok(base_codec::json_null())
+  }
+  let none : Array[Array[base_codec::Json]] = []
+  if q == KEPT_SAVED_COLUMNS {
+    return kj_rows([[base_codec::json_int(4), base_codec::json_str("mtime")]])
+  }
+  if q == KEPT_ROW {
+    return match self.kept.get(p_str(p, 0)) {
+      Some(r) => kj_rows([r])
+      None => kj_rows(none)
+    }
+  }
+  if q == KEPT_PART_KEYS {
+    let ps = self.parts_of(p_str(p, 0))
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ps.length() {
+      rows.push([base_codec::json_str(ps[i].key)])
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_PARTS_DROP {
+    let id = p_str(p, 0)
+    self.drop_parts_where(fn(r : KeptPartRow) -> Bool { r.id == id })
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_DROP {
+    self.kept.remove(p_str(p, 0))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_ORIGIN_DROP {
+    self.origin.remove(p_str(p, 0))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_WANTED_DROP {
+    self.wanted.remove(p_str(p, 0))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  match self.answer_wanted(q, p) {
+    Some(r) => return r
+    None => ()
+  }
+  if q == KEPT_SIZE_OF {
+    let id = p_str(p, 0)
+    match self.kept.get(id) {
+      Some(r) => return kj_rows([[r[2]]])
+      None => ()
+    }
+    return match self.saved.get(id) {
+      Some(r) => kj_rows([[r[1]]])
+      None => kj_rows(none)
+    }
+  }
+  if q == KEPT_PARTS_IN {
+    let ps = self.parts_of(p_str(p, 0))
+    let end = p_int64(p, 1)
+    let offset = p_int64(p, 2)
+    self.read_ranges.push((offset, end))
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ps.length() {
+      if ps[i].at < end && ps[i].at + ps[i].length > offset {
+        rows.push([base_codec::json_int64(ps[i].at), base_codec::json_int64(ps[i].length), base_codec::json_str(ps[i].key)])
+      }
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_PART_DROP {
+    let id = p_str(p, 0)
+    let at = p_int64(p, 1)
+    let length = p_int64(p, 2)
+    self.drop_parts_where(fn(r : KeptPartRow) -> Bool { r.id == id && r.at == at && r.length == length })
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_USED {
+    match self.kept.get(p_str(p, 1)) {
+      Some(r) => r[4] = base_codec::json_int64(p_int64(p, 0))
+      None => ()
+    }
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_PARTS_ON {
+    let ps = self.parts_of(p_str(p, 0))
+    let at = p_int64(p, 1)
+    let end = p_int64(p, 2)
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ps.length() {
+      if ps[i].at + ps[i].length > at && ps[i].at < end {
+        rows.push([base_codec::json_int64(ps[i].at), base_codec::json_int64(ps[i].length)])
+      }
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_NEXT {
+    let ps = self.parts_of(p_str(p, 0))
+    let at = p_int64(p, 1)
+    let end = p_int64(p, 2)
+    let mut best : Option[Int64] = None
+    for i in 0..<ps.length() {
+      if ps[i].at > at && ps[i].at < end {
+        match best {
+          Some(b) => if ps[i].at < b { best = Some(ps[i].at) }
+          None => best = Some(ps[i].at)
+        }
+      }
+    }
+    return kj_rows([[match best { Some(b) => base_codec::json_int64(b); None => base_codec::json_null() }]])
+  }
+  if q == KEPT_PUT {
+    if self.kept.get(p_str(p, 0)).is_some() {
+      return shell::AskResult::Err(shell::ShellError::{ message: "UNIQUE constraint failed: kept.id" })
+    }
+    self.kept.set(p_str(p, 0), [p[1], p[2], p[3], p[4], p[5]])
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_PART_HAS {
+    let id = p_str(p, 0)
+    let at = p_int64(p, 1)
+    let length = p_int64(p, 2)
+    let ps = self.parts_of(id)
+    for i in 0..<ps.length() {
+      if ps[i].at == at && ps[i].length == length {
+        return kj_rows([[base_codec::json_int(1)]])
+      }
+    }
+    return kj_rows(none)
+  }
+  if q == KEPT_PART_PUT {
+    if self.fail_part_put {
+      return shell::AskResult::Err(shell::ShellError::{ message: "database or disk is full" })
+    }
+    self.parts.push(KeptPartRow::{ id: p_str(p, 0), at: p_int64(p, 1), length: p_int64(p, 2), key: p_str(p, 3) })
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_PART_DROP_KEY {
+    let key = p_str(p, 0)
+    self.drop_parts_where(fn(r : KeptPartRow) -> Bool { r.key == key })
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_OF_KIND {
+    let kind = p_str(p, 0)
+    let rows : Array[Array[base_codec::Json]] = []
+    let ids = self.kept.keys()
+    for i in 0..<ids.length() {
+      match self.kept.get(ids[i]) {
+        Some(r) =>
+        if base_codec::json_stringify(r[0]) == base_codec::json_stringify(base_codec::json_str(kind)) {
+          let ps = self.parts_of(ids[i])
+          let mut n = 0L
+          for j in 0..<ps.length() {
+            n += ps[j].length
+          }
+          rows.push([base_codec::json_str(ids[i]), base_codec::json_int64(n)])
+        }
+        None => ()
+      }
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_PARTS_ALL {
+    let ps = self.parts_of(p_str(p, 0))
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ps.length() {
+      rows.push([base_codec::json_int64(ps[i].at), base_codec::json_int64(ps[i].length)])
+    }
+    return kj_rows(rows)
+  }
+  // (where each was saved: `[at, size, type, mtime]` by id)
+  if q == KEPT_SAVED_ROW || q == KEPT_SAVED_AT || q == KEPT_SAVED_TYPE {
+    return match self.saved.get(p_str(p, 0)) {
+      Some(r) =>
+      if q == KEPT_SAVED_ROW {
+        kj_rows([[r[0], r[1], r[2], r[3]]])
+      } else if q == KEPT_SAVED_AT {
+        kj_rows([[r[0]]])
+      } else {
+        kj_rows([[r[2]]])
+      }
+      None => kj_rows(none)
+    }
+  }
+  if q == KEPT_SAVED_PUT {
+    self.saved.set(p_str(p, 0), [p[1], p[2], p[3], p[4]])
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_SAVED_GONE {
+    match self.saved.get(p_str(p, 0)) {
+      Some(r) => if base_codec::json_stringify(r[0]) == base_codec::json_stringify(p[1]) { self.saved.remove(p_str(p, 0)) }
+      None => ()
+    }
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_DOWNLOADS {
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<self.download_ids.length() {
+      match self.download_json.get(self.download_ids[i]) {
+        Some(j) => rows.push([base_codec::json_str(j)])
+        None => ()
+      }
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_DOWNLOAD_PUT || q == KEPT_DOWNLOAD_DROP {
+    let id = p_str(p, 0)
+    // (INSERT OR REPLACE: a new rowid, last)
+    let keep : Array[String] = []
+    for i in 0..<self.download_ids.length() {
+      if self.download_ids[i] != id {
+        keep.push(self.download_ids[i])
+      }
+    }
+    self.download_ids.clear()
+    for i in 0..<keep.length() {
+      self.download_ids.push(keep[i])
+    }
+    self.download_json.remove(id)
+    if q == KEPT_DOWNLOAD_PUT {
+      self.download_ids.push(id)
+      self.download_json.set(id, p_str(p, 1))
+    }
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_UPLOAD_PUT {
+    self.uploads.set(p_str(p, 0), p_str(p, 1))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_UPLOAD_DROP {
+    self.uploads.remove(p_str(p, 0))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_UPLOAD_OF {
+    return match self.uploads.get(p_str(p, 0)) {
+      Some(j) => kj_rows([[base_codec::json_str(j)]])
+      None => kj_rows(none)
+    }
+  }
+  if q == KEPT_ORIGIN_PUT {
+    self.origin.set(p_str(p, 0), p_str(p, 1))
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_ORIGIN_OF {
+    return match self.origin.get(p_str(p, 0)) {
+      Some(j) => kj_rows([[base_codec::json_str(j)]])
+      None => kj_rows(none)
+    }
+  }
+  if q == KEPT_SAVED_DROP_BETWEEN {
+    let from = p_str(p, 0)
+    let to = p_str(p, 1)
+    let ids = self.saved.keys()
+    for i in 0..<ids.length() {
+      if ids[i] > from && ids[i] < to {
+        self.saved.remove(ids[i])
+      }
+    }
+    return shell::AskResult::Ok(base_codec::json_int(1))
+  }
+  if q == KEPT_IDS_BETWEEN {
+    let from = p_str(p, 0)
+    let to = p_str(p, 1)
+    let rows : Array[Array[base_codec::Json]] = []
+    let ids = self.kept.keys()
+    for i in 0..<ids.length() {
+      if ids[i] > from && ids[i] < to {
+        rows.push([base_codec::json_str(ids[i])])
+      }
+    }
+    return kj_rows(rows)
+  }
+  if q == KEPT_NOT_CHATS || q == KEPT_CHAT_BETWEEN {
+    let rows : Array[Array[base_codec::Json]] = []
+    let ids = self.kept.keys()
+    for i in 0..<ids.length() {
+      let kind = match self.kept.get(ids[i]) {
+        Some(r) => if r.length() > 0 { sql::col_text(r, 0) } else { "" }
+        None => ""
+      }
+      let take = if q == KEPT_NOT_CHATS {
+        kind != "chat" && kind != "outbox"
+      } else {
+        ids[i] > p_str(p, 0) && ids[i] < p_str(p, 1) && kind == "chat"
+      }
+      if take {
+        rows.push([base_codec::json_str(ids[i])])
+      }
+    }
+    return kj_rows(rows)
+  }
+  self.unknown.push(q)
+  shell::AskResult::Err(shell::ShellError::{ message: "unknown statement: " + q })
+}
+
+/// The host storage reads held, let go in order.
+fn KeptSim::release_gets(self : KeptSim) -> Unit {
+  let gets : Array[() -> Unit] = []
+  for i in 0..<self.held_gets.length() {
+    gets.push(self.held_gets[i])
+  }
+  self.held_gets.clear()
+  for i in 0..<gets.length() {
+    (gets[i])()
+  }
+}
+
+/// A file of the drive kept whole (`size` bytes, as `mtime`), as a read of it before left it.
+fn KeptSim::plant(self : KeptSim, id : String, mtime : Int64, size : Int64) -> Unit {
+  self.kept.set(id, [base_codec::json_str("file"), base_codec::json_int64(mtime), base_codec::json_int64(size), base_codec::json_str("text/plain"), base_codec::json_int(0)])
+  self.parts.push(KeptPartRow::{ id: id, at: 0L, length: size, key: "planted-" + id })
+  self.storage.set("planted-" + id, dl_bytes(0L, size))
+}
+
+/// Every byte of the file `id` kept, as stored.
+fn KeptSim::kept_bytes(self : KeptSim, id : String) -> Int64 {
+  let ps = self.parts_of(id)
+  let mut n = 0L
+  for i in 0..<ps.length() {
+    match self.storage.get(ps[i].key) {
+      Some(b) => n += b.length().to_int64()
+      None => ()
+    }
+  }
+  n
+}
+
+// ── A station whose file answers the test holds ──
+
+struct FileStation {
+  seen : Array[String]
+  held : Array[(effect::Exit[HttpReply]) -> Unit]
+  mut next : Int
+}
+
+fn FileStation::new() -> FileStation {
+  FileStation::{ seen: [], held: [], next: 0 }
+}
+
+fn FileStation::transport(self : FileStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      self.seen.push(m + " " + p)
+      self.held.push(k)
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+/// The oldest held request answered.
+fn FileStation::reply(self : FileStation, status : Int, headers : Array[(String, String)], body : Bytes) -> Unit {
+  let k = self.held[self.next]
+  self.next += 1
+  k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: headers, body: body }))
+}
+
+/// The oldest held request answered with a part of a file `total` long (and a drive's `mtime`).
+fn FileStation::part(self : FileStation, total : Int64, mtime : Option[Int64], body : Bytes) -> Unit {
+  let headers : Array[(String, String)] = [("Content-Type", "application/octet-stream"), ("stillfail-total", total.to_string())]
+  match mtime {
+    Some(m) => headers.push(("stillfail-mtime", m.to_string()))
+    None => ()
+  }
+  self.reply(200, headers, body)
+}
+
+fn FileStation::waiting(self : FileStation) -> Int {
+  self.held.length() - self.next
+}
+
+/// `n` bytes of a file, byte `i` of it `(from + i) % 251`.
+fn dl_bytes(from : Int64, n : Int64) -> Bytes {
+  let b = Bytes::new(n.to_int())
+  for i in 0..<n.to_int() {
+    b[i] = ((from + i.to_int64()) % 251L).to_int().to_byte()
+  }
+  b
+}
+
+fn dl_same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+let DL_ST : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV/st1"
+let DL_PART : Int64 = 4194304L
+
+fn dl_core(rt : effect::Runtime, st : FileStation, kept : KeptSim) -> ClientCore {
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-dl") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let core = ClientCore::new(OPS_WS, OPS_WS + "/st1", rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = store::upsert_workspace(db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":1,\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}", confirmed=Some(1000L))
+  core.drive_kept = kept.drive_kept(rt)
+  core
+}
+
+fn dl_call(core : ClientCore, id : Int, call : String, params : String) -> String {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"" + call + "\",\"params\":" + params + "}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+}
+
+/// The answer to call `id` sent out since, and the bytes beside it.
+fn dl_answer(core : ClientCore, id : Int) -> (String, Option[Bytes]) {
+  let evs = core.drain_pending_wire_events()
+  let needle = "{\"id\":" + id.to_string() + ","
+  let mut out = ("", None)
+  for i in 0..<evs.length() {
+    if evs[i].0.starts_with(needle) {
+      out = evs[i]
+    }
+  }
+  out
+}
+
+/// What the `downloads` topic shows now.
+fn dl_list(core : ClientCore, id : Int) -> String {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"downloads\"}}") {
+    Some((txt, _)) => {
+      let _ = core.handle_wire("{\"id\":" + id.to_string() + ",\"unsubscribe\":true}")
+      txt
+    }
+    None => ""
+  }
+}
+
+let DL_DRIVE_ID : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV/st1\n/data\ndocs/big.bin"
+
+fn dl_start_drive(core : ClientCore, id : Int, size : Int64, mtime : Int64) -> String {
+  dl_call(core, id, "download.start", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"name\":\"big.bin\",\"size\":" + size.to_string() + ",\"mtime\":" + mtime.to_string() + "}")
+}
+
+fn dl_id_param(id : String) -> String {
+  base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_str(id))]))
+}
+
+test "downloads: a drive's file fetched a part at a time and kept, taken once, read from what is kept, done and forgotten" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = DL_PART + 1000L
+  let _ = core.handle_wire("{\"id\":90,\"subscribe\":{\"topic\":\"downloads\"},\"keyed\":true}")
+  let started = dl_start_drive(core, 1, size, 77L)
+  dl_must(started.contains("\"state\":\"going\"") && started.contains("\"statusText\":\"正在下载 0% · 4.0 MB\""), "started going: " + started)
+  dl_must(kept.download_ids.length() == 1, "written down as asked")
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && st.seen[0] == "GET /drive/read?root=%2Fdata&path=docs%2Fbig.bin&offset=0&length=4194304", "first part asked: " + st.seen.join(" | "))
+  st.part(size, Some(77L), dl_bytes(0L, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2 && st.seen[1] == "GET /drive/read?root=%2Fdata&path=docs%2Fbig.bin&offset=4194304&length=1000", "the rest asked: " + st.seen.join(" | "))
+  let told = core.drain_pending_wire_events()
+  let mut delta = ""
+  for i in 0..<told.length() {
+    if told[i].0.contains("\"id\":90") && told[i].0.contains("\"delta\"") {
+      delta = told[i].0
+    }
+  }
+  dl_must(delta.length() > 0 && delta.length() <= 4096 && delta.contains("99%"), "told by key as it moved on: " + delta)
+  st.part(size, Some(77L), dl_bytes(DL_PART, 1000L))
+  let _ = rt.run_ready()
+  let ready = dl_list(core, 91)
+  dl_must(ready.contains("\"state\":\"ready\"") && ready.contains("\"loaded\":" + size.to_string()), "ready: " + ready)
+  dl_must(kept.kept_bytes(DL_DRIVE_ID) == size, "all of it kept")
+  // taken once
+  let taken = dl_call(core, 2, "download.take", dl_id_param(DL_DRIVE_ID))
+  dl_must(taken.contains("\"taken\":true") && taken.contains("\"mtime\":77"), "taken: " + taken)
+  dl_must(dl_call(core, 3, "download.take", dl_id_param(DL_DRIVE_ID)).contains("\"taken\":false"), "taken once")
+  dl_must(dl_list(core, 92).contains("\"state\":\"saving\""), "saving")
+  // read from what is kept: nothing asked of the station
+  let asked = st.seen.length()
+  let _ = dl_call(core, 4, "download.read", "{\"id\":" + base_codec::json_stringify(base_codec::json_str(DL_DRIVE_ID)) + ",\"offset\":4194000,\"length\":4194304}")
+  let _ = rt.run_ready()
+  let (read, bytes) = dl_answer(core, 4)
+  dl_must(read.contains("\"total\":" + size.to_string()) && read.contains("\"mtime\":77"), "read answered: " + read)
+  match bytes {
+    Some(b) => dl_must(dl_same(b, dl_bytes(4194000L, 1304L)), "the bytes kept, across both parts")
+    None => dl_must(false, "bytes beside the answer")
+  }
+  dl_must(st.seen.length() == asked, "read from what is kept, nothing asked")
+  // done: out of the list, no longer written down; where it went is not read back here, so what was kept stays
+  let done = dl_call(core, 5, "download.done", "{\"id\":" + base_codec::json_stringify(base_codec::json_str(DL_DRIVE_ID)) + ",\"at\":\"/Users/lin/Downloads/big.bin\"}")
+  dl_must(done.contains("\"ok\":{}"), "done: " + done)
+  dl_must(!dl_list(core, 93).contains("big.bin") && kept.download_ids.length() == 0, "out of the list and its record")
+  dl_must(kept.kept_bytes(DL_DRIVE_ID) == size, "kept where the host cannot read the saved file back")
+  let saved = dl_call(core, 6, "download.saved", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"size\":" + size.to_string() + ",\"mtime\":77}")
+  dl_must(saved.contains("\"at\":\"\""), "saved nowhere it can be read back: " + saved)
+  dl_must(kept.unknown.length() == 0, "every statement known: " + kept.unknown.join(" | "))
+}
+
+test "downloads: a chat's file from a station from before parts comes whole; a retry of a failed one starts it again" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let started = dl_call(core, 1, "download.start", "{\"station\":\"" + DL_ST + "\",\"key\":\"chat:c-1\",\"name\":\"2026-10-24T21-59-13-dc7ed5-tune.m4a\",\"size\":300,\"from\":{\"thread\":2,\"session\":\"chat:c-1\",\"file\":{\"name\":\"My tune.m4a\",\"path\":\"/x/tune.m4a\",\"size\":300},\"junk\":1}}")
+  dl_must(started.contains("\"key\":\"chat:c-1\"") && started.contains("\"title\":\"My tune.m4a\"") && started.contains("\"from\":{\"thread\":2,\"session\":\"chat:c-1\",\"file\":{\"name\":\"My tune.m4a\",\"path\":\"/x/tune.m4a\",\"size\":300}}"), "a chat's, where it was opened: " + started)
+  let _ = rt.run_ready()
+  dl_must(st.seen[0] == "GET /sessions/chat%3Ac-1/parts?name=2026-10-24T21-59-13-dc7ed5-tune.m4a&offset=0&length=300", "part asked: " + st.seen.join(" | "))
+  st.reply(404, [], "{\"error\":\"no route GET /sessions/x/parts\"}".to_bytes())
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2 && st.seen[1] == "GET /sessions/chat%3Ac-1/files?name=2026-10-24T21-59-13-dc7ed5-tune.m4a", "whole asked: " + st.seen.join(" | "))
+  st.reply(200, [("content-type", "audio/mp4")], dl_bytes(0L, 300L))
+  let _ = rt.run_ready()
+  let id = "chat\n" + DL_ST + "\nchat:c-1\n2026-10-24T21-59-13-dc7ed5-tune.m4a"
+  dl_must(dl_list(core, 90).contains("\"state\":\"ready\""), "ready")
+  dl_must(kept.kept_bytes(id) == 300L, "kept whole")
+  // another: refused by its station, failed in its words; retried, asked again
+  let _ = dl_call(core, 2, "download.start", "{\"station\":\"" + DL_ST + "\",\"key\":\"chat:c-1\",\"name\":\"gone.txt\",\"size\":10}")
+  let _ = rt.run_ready()
+  st.reply(403, [], "{\"code\":\"forbidden\",\"error\":\"not yours\"}".to_bytes())
+  let _ = rt.run_ready()
+  let failed = dl_list(core, 91)
+  dl_must(failed.contains("\"state\":\"failed\"") && failed.contains("\"active\":false") && failed.contains("下载失败：not yours"), "failed: " + failed)
+  let asked = st.seen.length()
+  let _ = dl_call(core, 3, "download.retry", dl_id_param("chat\n" + DL_ST + "\nchat:c-1\ngone.txt"))
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == asked + 1 && dl_list(core, 92).contains("正在下载 0%"), "going again")
+}
+
+test "downloads: written down, a download goes on as the account is mounted again, asking only what is not kept" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = DL_PART * 2L + 10L
+  let _ = dl_start_drive(core, 1, size, 5L)
+  let _ = rt.run_ready()
+  st.part(size, Some(5L), dl_bytes(0L, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.waiting() == 1, "second part out")
+  // the app ends here: a new core over the same device
+  let st2 = FileStation::new()
+  let core2 = dl_core(rt, st2, kept)
+  dl_must(dl_list(core2, 90).contains("\"downloads\":[]"), "nothing held before it goes on")
+  core2.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(st2.seen.length() == 1 && st2.seen[0].contains("offset=4194304&length=4194304"), "only what is not kept asked: " + st2.seen.join(" | "))
+  let going = dl_list(core2, 91)
+  dl_must(going.contains("\"loaded\":4194304") && going.contains("big.bin"), "what was kept counted: " + going)
+  st2.part(size, Some(5L), dl_bytes(DL_PART, DL_PART))
+  let _ = rt.run_ready()
+  st2.part(size, Some(5L), dl_bytes(DL_PART * 2L, 10L))
+  let _ = rt.run_ready()
+  dl_must(dl_list(core2, 92).contains("\"state\":\"ready\""), "ready")
+  // resumed again: one held already is that one
+  core2.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(st2.seen.length() == 2 && core2.downloads.held.length() == 1, "not twice: " + st2.seen.join(" | ") + " held " + core2.downloads.held.length().to_string())
+}
+
+test "downloads: called off mid-part, nothing more is asked or kept, its record goes; asked again it starts anew from what was kept" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = DL_PART * 2L
+  let _ = dl_start_drive(core, 1, size, 9L)
+  let _ = rt.run_ready()
+  st.part(size, Some(9L), dl_bytes(0L, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.waiting() == 1, "second part out")
+  let cancelled = dl_call(core, 2, "download.cancel", dl_id_param(DL_DRIVE_ID))
+  dl_must(cancelled.contains("\"ok\":{}"), "cancel: " + cancelled)
+  dl_must(kept.download_ids.length() == 0 && !dl_list(core, 90).contains("big.bin"), "out of the list and its record")
+  // its station answers after: dropped, nothing kept of it, nothing more asked
+  st.part(size, Some(9L), dl_bytes(DL_PART, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2 && kept.kept_bytes(DL_DRIVE_ID) == DL_PART, "the answer after being called off taken by nothing")
+  // asked again: what was fetched before is never asked again
+  let _ = dl_start_drive(core, 3, size, 9L)
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 3 && st.seen[2].contains("offset=4194304"), "from what was kept: " + st.seen.join(" | "))
+}
+
+test "downloads: a save and a viewer's read of the same part share one request, whichever asks first; the viewer's read alone is let go" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = 2000L
+  let read = "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":2000,\"keep\":\"file\",\"mtime\":3,\"size\":2000}"
+  // the save first, then the viewer
+  let _ = dl_start_drive(core, 1, size, 3L)
+  let _ = rt.run_ready()
+  let _ = dl_call(core, 2, "drive.read", read)
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1, "one request for both: " + st.seen.join(" | "))
+  st.part(size, Some(3L), dl_bytes(0L, size))
+  let _ = rt.run_ready()
+  let (viewer, bytes) = dl_answer(core, 2)
+  dl_must(viewer.contains("\"total\":2000") && bytes.is_some(), "the viewer answered: " + viewer)
+  dl_must(dl_list(core, 90).contains("\"state\":\"ready\""), "the save ready")
+  // the viewer first, then the save, for another file
+  let read2 = "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"b.bin\",\"offset\":0,\"length\":500,\"keep\":\"file\",\"mtime\":4,\"size\":500}"
+  let _ = dl_call(core, 3, "drive.read", read2)
+  let _ = rt.run_ready()
+  let _ = dl_call(core, 4, "download.start", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"b.bin\",\"name\":\"b.bin\",\"size\":500,\"mtime\":4}")
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2, "one request for both, the other way: " + st.seen.join(" | "))
+  // the save called off while the viewer still reads: the request stays for the viewer
+  let _ = dl_call(core, 5, "download.cancel", dl_id_param(DL_ST + "\n/data\nb.bin"))
+  dl_must(core.station_files.drive_parts.active("[\"" + DL_ST + "\",\"/data\",\"b.bin\",[4,500]]") == 1, "the viewer's range still reserved")
+  st.part(500L, Some(4L), dl_bytes(0L, 500L))
+  let _ = rt.run_ready()
+  let (v2, b2) = dl_answer(core, 3)
+  dl_must(v2.contains("\"total\":500") && b2.is_some(), "the viewer still answered: " + v2)
+  dl_must(kept.kept_bytes(DL_ST + "\n/data\nb.bin") == 500L, "kept for the viewer")
+}
+
+test "downloads: a folder is zipped on its station first, a zip gone is made again; a file changed on its station starts again" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let started = dl_call(core, 1, "download.start", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs\",\"name\":\"docs.zip\",\"zip\":true}")
+  dl_must(started.contains("\"zip\":true") && started.contains("\"title\":\"docs.zip\""), "a folder: " + started)
+  let _ = rt.run_ready()
+  dl_must(st.seen[0] == "POST /drive/zip", "zipped first: " + st.seen.join(" | "))
+  dl_must(dl_list(core, 90).contains("正在打包"), "zipping said")
+  st.reply(200, [], "{\"root\":\"/tmp/z\",\"path\":\"docs-1.zip\",\"name\":\"docs-1.zip\",\"size\":100}".to_bytes())
+  let _ = rt.run_ready()
+  dl_must(st.seen[1] == "GET /drive/read?root=%2Ftmp%2Fz&path=docs-1.zip&offset=0&length=100", "the zip read: " + st.seen.join(" | "))
+  // the zip let go by its station meanwhile: made again
+  st.reply(404, [], "{\"code\":\"not_found\"}".to_bytes())
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2, "a zip made in this go is not made again: failed")
+  dl_must(dl_list(core, 91).contains("\"state\":\"failed\""), "failed")
+  // a drive's file changed on its station since its folder was read: from its start, as it is now
+  let _ = dl_start_drive(core, 2, 100L, 1L)
+  let _ = rt.run_ready()
+  st.part(120L, Some(2L), dl_bytes(0L, 100L))
+  let _ = rt.run_ready()
+  dl_must(st.seen[st.seen.length() - 1].contains("offset=0&length=120"), "read again as it is now: " + st.seen.join(" | "))
+  st.part(120L, Some(2L), dl_bytes(0L, 120L))
+  let _ = rt.run_ready()
+  let ready = dl_list(core, 92)
+  dl_must(ready.contains("\"size\":120") && ready.contains("\"state\":\"ready\""), "ready as it is now: " + ready)
+}
+
+test "downloads: a folder called off while its station zips it: its answer goes nowhere, nothing more is asked" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let _ = dl_call(core, 1, "download.start", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs\",\"name\":\"docs.zip\",\"zip\":true}")
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && st.seen[0] == "POST /drive/zip", "zipping")
+  let _ = dl_call(core, 2, "download.cancel", dl_id_param("zip\n" + DL_ST + "\n/data\ndocs"))
+  st.reply(200, [], "{\"root\":\"/tmp/z\",\"path\":\"docs-1.zip\",\"name\":\"docs-1.zip\",\"size\":100}".to_bytes())
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && kept.download_ids.length() == 0 && core.downloads.held.length() == 0, "nothing more asked or written down: " + st.seen.join(" | "))
+}
+
+test "downloads: a workspace left mid-download stops it, drops it, its record and what was kept, and nothing more is asked" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = DL_PART * 2L
+  let _ = dl_start_drive(core, 1, size, 9L)
+  let _ = rt.run_ready()
+  st.part(size, Some(9L), dl_bytes(0L, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.waiting() == 1 && kept.kept_bytes(DL_DRIVE_ID) == DL_PART, "a part kept, the next out")
+  match core.drop_workspace(OPS_WS) {
+    Ok(_) => ()
+    Err(e) => panic("drop: " + e)
+  }
+  let _ = rt.run_ready()
+  dl_must(core.downloads.held.length() == 0 && kept.download_ids.length() == 0, "out of the list and its record")
+  dl_must(kept.kept_bytes(DL_DRIVE_ID) == 0L && kept.storage.keys().length() == 0, "what was kept of its station let go")
+  st.part(size, Some(9L), dl_bytes(DL_PART, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2 && kept.kept_bytes(DL_DRIVE_ID) == 0L, "its answer taken by nothing")
+  // nothing of it asked again, read or started
+  let refused = dl_start_drive(core, 2, size, 9L)
+  dl_must(refused.contains("access_revoked") && st.seen.length() == 2, "refused: " + refused)
+  core.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 2, "nothing resumed")
+  let part = dl_call(core, 3, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":10}")
+  dl_must(part.contains("access_revoked") && st.seen.length() == 2, "a read refused: " + part)
+}
+
+test "downloads: another account mounted sees none of the first's, nothing is asked of its stations, and its own go on as it is mounted again" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let size = DL_PART * 2L
+  let _ = dl_start_drive(core, 1, size, 9L)
+  let _ = rt.run_ready()
+  dl_must(st.waiting() == 1, "first part out")
+  // Alice let go of (her session ended), Bob mounted on his own database
+  core.clear_account_scoped_runtime_state()
+  st.part(size, Some(9L), dl_bytes(0L, DL_PART))
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && kept.kept_bytes(DL_DRIVE_ID) == 0L, "Alice's answer after the switch taken by nothing")
+  dl_must(core.downloads.held.length() == 0, "none held")
+  let bob_db = SimAccountDb::new(rt)
+  let db_b = match sql::Sql::open(bob_db.sh, "acct-bob") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  let mem = SimAccountDb::new(rt)
+  let mem_db = match sql::Sql::open(mem.sh, ":memory:") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  match core.switch_account_db(db_b, "u-bob") {
+    Ok(_) => ()
+    Err(e) => panic("switch: " + e)
+  }
+  let bob = dl_list(core, 90)
+  dl_must(!bob.contains("big.bin"), "nothing of Alice's shown to Bob: " + bob)
+  core.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && core.downloads.held.length() == 0, "Alice's record not resumed for Bob, nothing asked")
+  dl_must(kept.download_ids.length() == 1, "Alice's record kept for her")
+  // what this device keeps of a station of hers is not read for Bob, whose workspace it is not
+  kept.parts.push(KeptPartRow::{ id: DL_DRIVE_ID, at: 0L, length: 3L, key: "alice-part" })
+  kept.kept.set(DL_DRIVE_ID, [base_codec::json_str("file"), base_codec::json_int(9), base_codec::json_int(3), base_codec::json_str("text/plain"), base_codec::json_int(0)])
+  kept.storage.set("alice-part", "abc".to_bytes())
+  let peek = dl_call(core, 7, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":3,\"keep\":\"file\",\"mtime\":9,\"size\":3}")
+  let _ = rt.run_ready()
+  let (peeked, peek_bytes) = dl_answer(core, 7)
+  dl_must(peek.contains("access_revoked") && peeked.length() == 0 && peek_bytes.is_none(), "Alice's kept bytes not read for Bob: " + peek + peeked)
+  // Bob a member of the same workspace: still not Alice's download to go on with, nor to list
+  let _ = store::upsert_workspace(db_b, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":1}", confirmed=Some(1L))
+  core.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1 && core.downloads.held.length() == 0 && !dl_list(core, 91).contains("big.bin"), "Alice's record is hers alone")
+  // and hers again as she is mounted again
+  let alice_db = SimAccountDb::new(rt)
+  let db_a = match sql::Sql::open(alice_db.sh, "acct-alice") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  match core.switch_account_db(db_a, "u-alice") {
+    Ok(_) => ()
+    Err(e) => panic("switch back: " + e)
+  }
+  let _ = store::upsert_workspace(db_a, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":1}", confirmed=Some(1L))
+  core.downloads_resume()
+  let _ = rt.run_ready()
+  dl_must(core.downloads.held.length() == 1 && st.seen.length() == 1 && dl_list(core, 94).contains("\"state\":\"waiting\""), "Alice's back, waiting for her station's link")
+  core.attach_station_transport(DL_ST, st.transport())
+  core.station_stream_opened(DL_ST)
+  let _ = rt.run_ready()
+  let mut again = 0
+  for i in 1..<st.seen.length() {
+    if st.seen[i].starts_with("GET /drive/read?root=%2Fdata&path=docs%2Fbig.bin&offset=0&length=4194304") {
+      again += 1
+    }
+  }
+  dl_must(again == 1, "Alice's goes on for her once her station is linked: " + st.seen.join(" | "))
+}
+
+test "downloads: while its workspace's permissions are confirmed again nothing is asked and nothing read; confirmed, it goes on" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let gen = core.auth.workspace_auth_gen(OPS_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 2L)
+  let started = dl_start_drive(core, 1, 100L, 1L)
+  dl_must(started.contains("\"state\":\"going\""), "asked: " + started)
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 0, "nothing asked while pending")
+  dl_must(dl_list(core, 90).contains("\"state\":\"waiting\""), "waiting")
+  let part = dl_call(core, 2, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":10,\"keep\":\"file\",\"mtime\":1,\"size\":100}")
+  dl_must(part.contains("auth_confirm_pending"), "a read refused: " + part)
+  let _ = core.confirm_station_auth_key(OPS_WS, "chats:" + DL_ST, gen, 2L)
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1, "asked once confirmed: " + st.seen.join(" | "))
+  // a boundary while the part is out: its answer not taken, waiting again
+  let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 3L)
+  st.part(100L, Some(1L), dl_bytes(0L, 100L))
+  let _ = rt.run_ready()
+  dl_must(kept.kept_bytes(DL_DRIVE_ID) == 0L && dl_list(core, 91).contains("\"state\":\"waiting\""), "an answer after the boundary not kept")
+}
+
+test "downloads: a station not reached waits; its stream opened, it goes on; params refused in the TypeScript core's words" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let other = "01ARZ3NDEKTSV4RRFFQ69G5FAV/st2"
+  let started = dl_call(core, 1, "download.start", "{\"station\":\"" + other + "\",\"root\":\"/d\",\"path\":\"a\",\"name\":\"a\",\"size\":5,\"mtime\":1}")
+  dl_must(started.contains("\"state\":\"going\""), "asked: " + started)
+  let _ = rt.run_ready()
+  let waiting = dl_list(core, 90)
+  dl_must(waiting.contains("\"state\":\"waiting\"") && waiting.contains("等待连接 station"), "waiting: " + waiting)
+  core.attach_station_transport(other, st.transport())
+  core.station_stream_opened(other)
+  let _ = rt.run_ready()
+  let mut reads = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i] == "GET /drive/read?root=%2Fd&path=a&offset=0&length=5" {
+      reads += 1
+    }
+  }
+  dl_must(reads == 1, "going on: " + st.seen.join(" | "))
+  // params
+  dl_must(dl_call(core, 2, "download.start", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\"}").contains("参数无效：缺少 size"), "size")
+  dl_must(dl_call(core, 3, "download.start", "{\"station\":\"" + DL_ST + "\",\"name\":\"n\",\"size\":1}").contains("缺少 root"), "root")
+  dl_must(dl_call(core, 4, "download.start", "{\"station\":\"nope\",\"key\":\"k\",\"name\":\"n\",\"size\":1}").contains("invalid_params"), "station")
+  dl_must(dl_call(core, 5, "download.take", "{}").contains("缺少 id"), "id")
+  dl_must(dl_call(core, 6, "download.read", dl_id_param("none")).contains("not_found"), "read of none")
+  dl_must(dl_call(core, 7, "download.cancel", dl_id_param("none")).contains("\"ok\":{}"), "cancel of none")
+  dl_must(dl_call(core, 8, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":1,\"stream\":true}") == "", "a streamed part answered as it comes, not at once")
+}
+
+test "downloads R2: an account let go stops its station reads, and the next account's read of the same part is its own" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let read = "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":10}"
+  let _ = dl_call(core, 1, "drive.read", read)
+  let _ = rt.run_ready()
+  dl_must(st.seen.length() == 1, "Alice's read out")
+  core.clear_account_scoped_runtime_state()
+  let (gone, gone_bytes) = dl_answer(core, 1)
+  dl_must(gone.contains("\"error\"") && gone_bytes.is_none(), "Alice's read let go: " + gone)
+  dl_must(core.station_files.drive_parts.active("[\"" + DL_ST + "\",\"/data\",\"docs/big.bin\",null]") == 0, "nothing of it reserved")
+  let mem = SimAccountDb::new(rt)
+  let mem_db = match sql::Sql::open(mem.sh, ":memory:") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  let bob_db = SimAccountDb::new(rt)
+  let db_b = match sql::Sql::open(bob_db.sh, "acct-bob") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  match core.switch_account_db(db_b, "u-bob") {
+    Ok(_) => ()
+    Err(e) => panic("switch: " + e)
+  }
+  let _ = store::upsert_workspace(db_b, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":1}", confirmed=Some(1L))
+  core.attach_station_transport(DL_ST, st.transport())
+  let _ = dl_call(core, 2, "drive.read", read)
+  let _ = rt.run_ready()
+  let mut reads = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i].starts_with("GET /drive/read?root=%2Fdata&path=docs%2Fbig.bin&offset=0&length=10") {
+      reads += 1
+    }
+  }
+  dl_must(reads == 2, "Bob's read asked of its own: " + st.seen.join(" | "))
+  // Alice's answer comes late: nothing of it reaches Bob
+  st.part(10L, Some(1L), dl_bytes(100L, 10L))
+  let _ = rt.run_ready()
+  let (early, _) = dl_answer(core, 2)
+  dl_must(early.length() == 0, "Bob not answered with Alice's: " + early)
+  while st.next < st.held.length() - 1 {
+    st.next += 1
+  }
+  st.part(10L, Some(1L), dl_bytes(0L, 10L))
+  let _ = rt.run_ready()
+  let (bob, bob_bytes) = dl_answer(core, 2)
+  dl_must(bob.contains("\"ok\"") && bob.contains("\"total\":10"), "Bob answered by his own read: " + bob)
+  match bob_bytes {
+    Some(b) => dl_must(dl_same(b, dl_bytes(0L, 10L)), "Bob's bytes")
+    None => dl_must(false, "Bob's bytes beside")
+  }
+}
+
+test "downloads R2: what is kept, read while the host reads it back, is not told once the workspace's permissions are confirmed again" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  kept.plant(DL_DRIVE_ID, 4L, 20L)
+  kept.hold_gets = true
+  let _ = dl_call(core, 1, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":20,\"keep\":\"file\",\"mtime\":4,\"size\":20}")
+  let _ = rt.run_ready()
+  dl_must(kept.held_gets.length() == 1 && st.seen.length() == 0, "read from what is kept, through the host")
+  let gen = core.auth.workspace_auth_gen(OPS_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 2L)
+  kept.release_gets()
+  let _ = rt.run_ready()
+  let (said, bytes) = dl_answer(core, 1)
+  dl_must(said.contains("auth_confirm_pending") && bytes.is_none(), "refused, nothing told: " + said)
+  // where it was saved is not told meanwhile either
+  let saved = dl_call(core, 2, "download.saved", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"size\":20,\"mtime\":4}")
+  dl_must(saved.contains("auth_confirm_pending"), "saved refused: " + saved)
+  // the same read with the gate open is answered from what is kept
+  let _ = core.confirm_station_auth_key(OPS_WS, "chats:" + DL_ST, gen, 2L)
+  kept.hold_gets = false
+  let _ = dl_call(core, 3, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/data\",\"path\":\"docs/big.bin\",\"offset\":0,\"length\":20,\"keep\":\"file\",\"mtime\":4,\"size\":20}")
+  let _ = rt.run_ready()
+  let (again, again_bytes) = dl_answer(core, 3)
+  dl_must(again.contains("\"total\":20") && again_bytes.is_some() && st.seen.length() == 0, "answered from what is kept: " + again)
+}
+
+test "downloads R2: a range of no bytes is asked of the station all the same, as the TypeScript core asks it" {
+  let ranges = FileRanges::new()
+  let asked : Array[(Int64, Int64)] = []
+  let held : Array[(Result[PartHead, FileFail]) -> Unit] = []
+  let got : Array[Result[PartGot, FileFail]] = []
+  let fetch = RangeFetch::{
+    run: fn(at : Int64, n : Int64, _no_hedge : Bool, _take : (Bytes) -> Unit, _said : (PartHead) -> Unit, k : (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit) {
+      asked.push((at, n))
+      held.push(k)
+      fn() -> Unit { () }
+    },
+  }
+  let _ = ranges.read("f", 5L, 0L, fetch, false, "zh", fn(r : Result[PartGot, FileFail]) -> Unit { got.push(r) })
+  dl_must(asked.length() == 1 && asked[0].0 == 5L && asked[0].1 == 0L, "asked once, of no bytes")
+  (held[0])(Ok(PartHead::{ type_: "text/plain", total: 9L, mtime: None }))
+  dl_must(got.length() == 1, "answered")
+  match got[0] {
+    Ok(p) => dl_must(p.head.total == 9L && p.head.type_ == "text/plain" && p.bytes.length() == 0, "what the station said the file is")
+    Err(_) => dl_must(false, "not failed")
+  }
+  dl_must(ranges.active("f") == 0, "let go")
+}
+
+test "downloads R2: a part whose row is refused leaves no bytes in the host's storage" {
+  let rt = effect::Runtime::new()
+  let kept = KeptSim::new(rt)
+  let dk = kept.drive_kept(rt)
+  kept.fail_part_put = true
+  let done : Array[Bool] = [false]
+  dk.keep_k("f", "file", 1L, 3L, "text/plain", 0L, "abc".to_bytes(), fn() -> Unit { done[0] = true })
+  dl_must(done[0] && kept.sets == 0 && kept.storage.keys().length() == 0 && kept.parts.length() == 0, "nothing written without its row")
+  kept.fail_part_put = false
+  dk.keep_k("f", "file", 1L, 3L, "text/plain", 0L, "abc".to_bytes(), fn() -> Unit { () })
+  dl_must(kept.sets == 1 && kept.parts.length() == 1, "kept once its row is")
+}
+
+test "downloads R2: a workspace left forgets this account's downloads and where its files were saved, not another account's" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let _ = dl_start_drive(core, 1, 100L, 1L)
+  let _ = rt.run_ready()
+  // another account's download of the same station, and a file of it saved, on this device
+  kept.download_ids.push("bob-1")
+  kept.download_json.set("bob-1", "{\"id\":\"bob-1\",\"station\":\"" + DL_ST + "\",\"name\":\"b\",\"size\":1,\"sub\":\"u-bob\"}")
+  kept.saved.set(DL_ST + "\n/data\nsaved.bin", [base_codec::json_str("/x/saved.bin"), base_codec::json_int(5), base_codec::json_str(""), base_codec::json_int(1)])
+  match core.drop_workspace(OPS_WS) {
+    Ok(_) => ()
+    Err(e) => panic("drop: " + e)
+  }
+  let _ = rt.run_ready()
+  dl_must(kept.download_ids.length() == 1 && kept.download_ids[0] == "bob-1", "Bob's record stays: " + kept.download_ids.join(","))
+  dl_must(kept.saved.keys().length() == 0, "where its files were saved forgotten")
+}
+
+test "downloads R2: a station's stream opened before its workspace's permissions are confirmed leaves its downloads waiting, untold" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let gen = core.auth.workspace_auth_gen(OPS_WS).to_int64()
+  let _ = core.membership.install_pending_auth_confirm(OPS_WS, gen, 2L)
+  let _ = core.handle_wire("{\"id\":90,\"subscribe\":{\"topic\":\"downloads\"},\"keyed\":true}")
+  let _ = dl_start_drive(core, 1, 100L, 1L)
+  let _ = rt.run_ready()
+  dl_must(dl_list(core, 91).contains("\"state\":\"waiting\""), "waiting")
+  let _ = core.drain_pending_wire_events()
+  core.station_stream_opened(DL_ST)
+  let _ = rt.run_ready()
+  let told = core.drain_pending_wire_events()
+  for i in 0..<told.length() {
+    dl_must(!(told[i].0.contains("\"id\":90") && told[i].0.contains("going")), "no going told: " + told[i].0)
+  }
+  let mut reads = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i].starts_with("GET /drive/read") {
+      reads += 1
+    }
+  }
+  dl_must(reads == 0, "nothing asked")
+}
+
+// ── What is asked to load, and what is left to bring (`drive_kept_wanted.pion`) ──
+
+fn KeptSim::kept_of(self : KeptSim, id : String) -> Option[Array[base_codec::Json]] {
+  self.kept.get(id)
+}
+
+/// The kept files `unfinished` reads of a kind: read since `since`, or asked to load.
+fn KeptSim::those(self : KeptSim, kind : String, since : Int64) -> Array[String] {
+  let out : Array[String] = []
+  let ids = self.kept.keys()
+  for i in 0..<ids.length() {
+    match self.kept_of(ids[i]) {
+      Some(r) =>
+      if base_codec::json_stringify(r[0]) == base_codec::json_stringify(base_codec::json_str(kind)) {
+        let used = match r[4] {
+          base_codec::Json::Num(n, _) => n.to_int64()
+          _ => 0L
+        }
+        if used >= since || self.wanted.get(ids[i]).is_some() {
+          out.push(ids[i])
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn KeptSim::answer_wanted(self : KeptSim, q : String, p : Array[base_codec::Json]) -> Option[shell::AskResult] {
+  let none : Array[Array[base_codec::Json]] = []
+  if q == KEPT_WANTED_ALL {
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<self.wanted_order.length() {
+      match self.wanted.get(self.wanted_order[i]) {
+        Some((kind, size)) => rows.push([base_codec::json_str(self.wanted_order[i]), base_codec::json_str(kind), base_codec::json_int64(size)])
+        None => ()
+      }
+    }
+    return Some(kj_rows(rows))
+  }
+  if q == KEPT_WANTED_PUT {
+    let id = p_str(p, 0)
+    if self.wanted.get(id).is_none() {
+      self.wanted_order.push(id)
+    }
+    self.wanted.set(id, (p_str(p, 1), p_int64(p, 2)))
+    return Some(shell::AskResult::Ok(base_codec::json_int(1)))
+  }
+  if q == KEPT_WANTED_HAS {
+    return Some(if self.wanted.get(p_str(p, 0)).is_some() { kj_rows([[base_codec::json_int(1)]]) } else { kj_rows(none) })
+  }
+  if q == KEPT_UNFINISHED_ROWS {
+    let ids = self.those(p_str(p, 0), p_int64(p, 1))
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ids.length() {
+      match self.kept_of(ids[i]) {
+        Some(r) => rows.push([base_codec::json_str(ids[i]), r[1], r[2], r[4]])
+        None => ()
+      }
+    }
+    return Some(kj_rows(rows))
+  }
+  if q == KEPT_UNFINISHED_PARTS {
+    let ids = self.those(p_str(p, 0), p_int64(p, 1))
+    let rows : Array[Array[base_codec::Json]] = []
+    for i in 0..<ids.length() {
+      let ps = self.parts_of(ids[i])
+      for j in 0..<ps.length() {
+        rows.push([base_codec::json_str(ids[i]), base_codec::json_int64(ps[j].at), base_codec::json_int64(ps[j].length)])
+      }
+    }
+    return Some(kj_rows(rows))
+  }
+  if q == KEPT_KIND_BYTES {
+    let ids = self.those(p_str(p, 0), -1L)
+    let mut n = 0L
+    for i in 0..<ids.length() {
+      let ps = self.parts_of(ids[i])
+      for j in 0..<ps.length() {
+        n += ps[j].length
+      }
+    }
+    return Some(kj_rows([[base_codec::json_int64(n)]]))
+  }
+  if q == KEPT_WANTED_DROP_BETWEEN || q == KEPT_ORIGIN_DROP_BETWEEN {
+    let from = p_str(p, 0)
+    let to = p_str(p, 1)
+    let ids = if q == KEPT_WANTED_DROP_BETWEEN { self.wanted.keys() } else { self.origin.keys() }
+    for i in 0..<ids.length() {
+      if ids[i] > from && ids[i] < to {
+        if q == KEPT_WANTED_DROP_BETWEEN {
+          self.wanted.remove(ids[i])
+        } else {
+          self.origin.remove(ids[i])
+        }
+      }
+    }
+    return Some(shell::AskResult::Ok(base_codec::json_int(1)))
+  }
+  None
+}
+
+/// The host storage writes held, let go in order.
+fn KeptSim::release_sets(self : KeptSim) -> Unit {
+  let sets : Array[() -> Unit] = []
+  for i in 0..<self.held_sets.length() {
+    sets.push(self.held_sets[i])
+  }
+  self.held_sets.clear()
+  for i in 0..<sets.length() {
+    (sets[i])()
+  }
+}

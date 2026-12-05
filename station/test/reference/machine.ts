@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it (where the
 // runtimes keep their sessions, and a transcript's path found off the station's thread) is station/src/read/machine.ts's.
 //

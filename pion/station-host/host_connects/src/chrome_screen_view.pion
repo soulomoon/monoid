@@ -1,0 +1,177 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "station_common"
+
+struct BrowserViewOpen {
+  ws : String
+  stop : host_runtime::CancelToken
+  target : String
+  title : String
+  url : String
+  owner : String
+  login_workspace : Option[String]
+  frame_port : Int
+}
+
+fn ChromeHost::browser_view(self : ChromeHost, w : World, s : Scope, id : String, read_only : Bool, peek : Bool) -> Result[BrowserViewOpen,(Int,String)] {
+  if valid_chrome_target(id) {
+    if let Some(process) = self.running() {
+      if let Some(source) = self.login_tab_view(w,process,id) { return Ok(source) }
+      match self.agent_screens(w) {
+        Ok(sources) => {
+          for source in sources {
+            if source.id == "browser:"+id {
+              return Ok(BrowserViewOpen::{ws:process.ws,stop:process.stop,target:id,title:source.title,url:source.url,owner:source.owner,login_workspace:None,frame_port:0})
+            }
+          }
+        }
+        Err(e) => return Err((503,e))
+      }
+    }
+    return Err((404,"This screen is no longer on this station"))
+  }
+  let tab = match self.users.get(id) {
+    Some(tab) => tab
+    None => return Err((404,"This screen is no longer on this station"))
+  }
+  if tab.target == "" && read_only { return Err((403,"Read-only members can't wake a sleeping tab")) }
+  if tab.target == "" && peek { return Err((503,"This tab is sleeping.")) }
+  match self.wake_user(w,s,tab) {
+    Ok((p,live)) => Ok(BrowserViewOpen::{ws:p.ws,stop:p.stop,target:live.target,title:if live.title != "" { live.title } else { site_of_browser_url(live.url).unwrap_or("") },url:live.url,owner:"",login_workspace:None,frame_port:0})
+    Err(e) => Err((503,"The screen could not be opened: "+e))
+  }
+}
+
+fn ConnectsHandle::open_browser_view(self : ConnectsHandle, id : String, read_only : Bool, peek : Bool) -> Result[BrowserViewOpen,(Int,String)] {
+  let reply : Channel[Result[BrowserViewOpen,(Int,String)]] = Channel::new(1)
+  if self.browser.try_send(BrowserCmd::OpenBrowserView(id,read_only,peek,reply)) {
+    match reply.recv_timeout(20000L) {
+      Ok(Some(answer)) => return answer
+      _ => ()
+    }
+  }
+  Err((503,"the station's browser did not answer"))
+}
+
+fn screen_view_bound(doc : base_codec::Json, key : String, fallback : Int) -> Int {
+  let n = station_common::json_int_field(doc,key).unwrap_or(fallback)
+  if n < 16 { 16 } else if n > 8192 { 8192 } else { n }
+}
+
+fn chrome_capture(w : World, source : BrowserViewOpen, id : String, doc : base_codec::Json, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  with_chrome_tab(w,source.ws,source.stop,source.target,fn(conn : Int64,wake : Int,sid : String) -> Result[Unit,String] {
+    let mut call = 1
+    let request = fn(method : String, params : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+      call += 1
+      chrome_cdp_exchange(conn,wake,method,base_codec::json_obj(params),call_id=call,session=sid)
+    }
+    let metrics = request("Page.getLayoutMetrics",[])?
+    let viewport = base_codec::json_get(metrics,"cssVisualViewport").unwrap_or(base_codec::json_null())
+    let width = screen_view_bound(viewport,"clientWidth",1280)
+    let height = screen_view_bound(viewport,"clientHeight",900)
+    let max_width = screen_view_bound(doc,"maxWidth",1920).to_double()
+    let max_height = screen_view_bound(doc,"maxHeight",1080).to_double()
+    let x_scale = max_width/width.to_double()
+    let y_scale = max_height/height.to_double()
+    let reduced = if x_scale < y_scale { x_scale } else { y_scale }
+    let evaluate = request("Runtime.evaluate",[input_word("expression","window.devicePixelRatio"),("returnByValue",base_codec::json_bool(true))])?
+    let ratio = member_num(base_codec::json_get(evaluate,"result").unwrap_or(base_codec::json_null()),"value").unwrap_or(1.0)
+    let dpr = if ratio > 0.0 { ratio } else { 1.0 }
+    let scale = (if reduced < 1.0 { reduced } else { 1.0 })/dpr
+    let next = fn(_ : Bool, _force : Bool) -> Result[Option[ScreenVideo],String] {
+      let metrics = request("Page.getLayoutMetrics",[])?
+      let viewport = base_codec::json_get(metrics,"cssVisualViewport").unwrap_or(base_codec::json_null())
+      let x = member_num(viewport,"pageX").unwrap_or(0.0)
+      let y = member_num(viewport,"pageY").unwrap_or(0.0)
+      let clip = base_codec::json_obj([input_num("x",x),input_num("y",y),input_int("width",width),input_int("height",height),input_num("scale",scale)])
+      let reply = request("Page.captureScreenshot",[input_word("format","jpeg"),input_int("quality",80),("captureBeyondViewport",base_codec::json_bool(false)),("clip",clip)])?
+      let raw = match base_codec::base64_decode(tab_string(reply,"data")) { Some(bytes) => bytes; None => return Err("Chrome did not return a JPEG picture") }
+      let dims = match base_codec::media_facts_bytes(raw) { Some(dimensions) => dimensions; None => return Err("Chrome did not return a picture size") }
+      Ok(Some(jpeg_screen_video(dims.width,dims.height,raw)))
+    }
+    let input = fn(_ : base_codec::Json,_ : base_codec::Json, input : base_codec::Json) -> Result[Unit,String] {
+      chrome_screen_input(request,input,width,height)
+    }
+    use(ScreenCapture::{next,input,screen:id,title:source.title,address:source.url,owner:source.owner,farview:false})
+  })
+}
+
+fn chrome_screen_input(request : (String,Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String], doc : base_codec::Json, width : Int, height : Int) -> Result[Unit,String] {
+  let kind = tab_string(doc,"kind")
+  match tab_string(doc,"t") {
+    "pointer" | "wheel" => {
+      let wheel = tab_string(doc,"t") == "wheel"
+      let button = match station_common::json_int_field(doc,"button").unwrap_or(-1) { 0 => "left"; 1 => "middle"; 2 => "right"; _ => "none" }
+      let event = if wheel { "mouseWheel" } else if kind == "down" { "mousePressed" } else if kind == "up" { "mouseReleased" } else { "mouseMoved" }
+      let x = member_num(doc,"x").unwrap_or(0.0)*width.to_double()
+      let y = member_num(doc,"y").unwrap_or(0.0)*height.to_double()
+      let fields = [input_word("type",event),input_num("x",x),input_num("y",y),input_word("button",if wheel { "none" } else { button }),
+        input_int("buttons",station_common::json_int_field(doc,"buttons").unwrap_or(0))]
+      if wheel {
+        fields.push(input_num("deltaX",member_num(doc,"dx").unwrap_or(0.0)))
+        fields.push(input_num("deltaY",member_num(doc,"dy").unwrap_or(0.0)))
+      } else if kind != "move" { fields.push(input_int("clickCount",1)) }
+      let _ = request("Input.dispatchMouseEvent",fields)?
+    }
+    "key" => {
+      let key = tab_string(doc,"key")
+      let code = tab_string(doc,"code")
+      let modifiers = station_common::json_int_field(doc,"mods").unwrap_or(0)
+      let event = if kind == "down" { "keyDown" } else { "keyUp" }
+      let fields = [input_word("type",event),input_word("key",key),input_word("code",code),input_int("modifiers",modifiers)]
+      if kind == "down" && key.length() == 1 && (modifiers&7) == 0 { fields.push(input_word("text",key)) }
+      let _ = request("Input.dispatchKeyEvent",fields)?
+    }
+    "text" => { let _ = request("Input.insertText",[input_word("text",tab_string(doc,"text"))])? }
+    _ => ()
+  }
+  Ok(())
+}
+
+pub fn serve_browser_screen(w : World, stop : host_runtime::CancelToken, fd : Int, data : String, connects : ConnectsHandle, reader : ScreenReader, screen : String, options : String, read_only : Bool, workspace : String, session_visible : (String) -> Bool) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  if let Ok(reactor) = opened {
+    if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+      let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false}
+      let _ = browser_screen_link(w,link,data,connects,reader,screen,options,read_only,workspace,session_visible)
+    }
+    reactor.close(w)
+  }
+  tcp_close(w,fd)
+}
+
+fn browser_screen_link(w : World, link : SocketStream, data : String, connects : ConnectsHandle, reader : ScreenReader, screen : String, options : String, read_only : Bool, workspace : String, session_visible : (String) -> Bool) -> Result[Unit,String] {
+  let key = match browser_screen_segment(screen) { Some(key) if valid_user_tab(key) || valid_chrome_target(key) || valid_farview_target(key) => key; _ => return screen_failure(link,w,404,"This screen is no longer on this station") }
+  let doc = match base_codec::json_parse(options) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+  let offered = match base_codec::json_get(doc,"codecs") { Some(Arr(codecs)) => codecs.contains(base_codec::json_str("jpeg")); _ => false }
+  if !offered { return screen_failure(link,w,400,"screen.codecs: jpeg is required for a browser view") }
+  let peek = station_common::json_bool_field(doc,"peek").unwrap_or(false)
+  let control = !peek && !read_only && station_common::json_bool_field(doc,"control").unwrap_or(false)
+  let taken = station_common::json_bool_field(doc,"taken").unwrap_or(false)
+  let source = match connects.open_browser_view(key,read_only,peek) {
+    Ok(source) => source
+    Err((code,reason)) => return screen_failure(link,w,code,reason)
+  }
+  if (source.login_workspace is Some(owner) && owner != workspace) || (source.owner != "" && !session_visible(source.owner)) {
+    return screen_failure(link,w,404,"This screen is no longer on this station")
+  }
+  let mut started = false
+  let views = connects.screen_views
+  let id = "browser:"+key
+  let viewer = if peek { None } else { Some(views.join(id,reader,control,taken,hc_wall_ms())) }
+  let serve = fn(capture : ScreenCapture) -> Result[Unit,String] {
+    let first = capture.first_picture()?
+    link.write(w,"{\"status\":200,\"headers\":{\"content-type\":\"application/x-stillfail-screen\"}}\n")?
+    started = true
+    screen_stream_loop(w,link,views,viewer,capture,first,if peek { 500 } else { 67 },host_upkeep::config_lang(w,data))
+  }
+  let result = if source.frame_port == 0 { chrome_capture(w,source,id,doc,serve) } else { farview_capture(w,source,id,doc,screen_control(viewer),serve) }
+  if let Some(view) = viewer { views.leave(view.id) }
+  match result {
+    Err(e) if !started => screen_failure(link,w,503,"The screen could not be opened: "+e)
+    Err(_) if !host_runtime::cancelled(link.stop) => link.write(w,screen_ended("gone"))
+    _ => Ok(())
+  }
+}

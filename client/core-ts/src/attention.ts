@@ -146,10 +146,7 @@ export class Attention implements Owner {
       if (shown) core.views.checkMoments();
       else core.data.shrinkMemory();
     };
-    attend.onFocus = () => {
-      core.stations.focusMoved();
-      core.stations.refreshSparing();
-    };
+    attend.onFocus = () => core.stations.focusMoved();
     core.stations.also.push({
       read: () => Effect.void,
       event: (station, name, data) => {

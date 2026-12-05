@@ -7,7 +7,7 @@
 // refused.
 import type { Logins, Login, Starter } from "./index.ts";
 import { COLS, type Screen } from "./run.ts";
-import { urlContinuation } from "../ops/command-output.ts";
+import { devicePage, urlContinuation, urlsMarked } from "../ops/command-output.ts";
 import type { Tool } from "../tools/mcp.ts";
 
 
@@ -77,7 +77,7 @@ export type LoginToolDeps = {
 
 /// A login's text with its page's address and code hidden (the agent has no use for them).
 function hidden(login: Login, text: string): string {
-  const out = text.replace(/https?:\/\/\S+/g, "<link>");
+  const out = urlsMarked(text, "<link>");
   return login.code ? out.split(login.code).join("<code>") : out;
 }
 
@@ -157,9 +157,11 @@ export function told(logins: Logins, login: Login, link: string | null, where: W
       : login.paste
         ? `The person's browser step is ready: they open the page and enter what it gives (a code) in the login card's field, which types it here; do not answer its prompt yourself. ${post}`
       : login.waiting
-        ? `It waits on the prompt above: answer it with login {id${where ? ", station" : ""}, input and/or key} (the tool's default, usually key enter, or what the task needs)${login.step === "open" ? `, unless it asks for what the page it gave hands out (a code to paste back): then do not answer it; login {id${where ? ", station" : ""}, paste: true} gives the login card a field for the person, and post the card as below` : ""}. If you truly cannot decide, ask the person in the chat.`
+        ? `It waits on the prompt above: answer it with login {id${where ? ", station" : ""}, input and/or key} (the tool's default, usually key enter, or what the task needs)${login.step === "open" && devicePage(login.url) ? `, unless it asks for what the page it gave hands out (a code to paste back): then do not answer it; login {id${where ? ", station" : ""}, paste: true} gives the login card a field for the person, and post the card as below` : ""}. If you truly cannot decide, ask the person in the chat.`
+        : login.step === "open" && login.url !== undefined && !devicePage(login.url) && login.browser !== true
+          ? `Its page is the command's own ${placeOf(where)} (a local start page, or not https): no device opens it, and there is no browser ${placeOf(where)} to open it in, so its card cannot finish it. Cancel it (login {id${where ? ", station" : ""}, cancel: true}) and log in another way, one that gives a link or a code (the tool's device-code or no-browser login), or tell the person this tool cannot be logged in this way.`
         : login.step === "device" || login.step === "loopback" || login.step === "open"
-          ? `The person's browser step is ready${login.step === "open" ? ` (if the screen says the page gives a code to paste back here, first login {id${where ? ", station" : ""}, paste: true}: the card gets a field for it; never type it yourself)` : ""}: ${post}`
+          ? `The person's browser step is ready${login.step === "open" && devicePage(login.url) ? ` (if the screen says the page gives a code to paste back here, first login {id${where ? ", station" : ""}, paste: true}: the card gets a field for it; never type it yourself)` : ""}: ${post}`
           : `It is still working: look again with login {id${where ? ", station" : ""}}.`;
   const shown = where ? { ...state, station: where.station, stationName: where.name } : state;
   return `${JSON.stringify(shown, null, 2)}\n\nScreen:\n${screen === "" ? "(nothing yet)" : screen}\n\n${next}`;

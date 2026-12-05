@@ -1,0 +1,130 @@
+import "base_codec"
+import "host_runtime"
+import "station_replica"
+import "station_sys"
+
+// The backup settings as an owner or admin changes and tries them (station/src/api/routes/copies.ts `PUT
+// /copies/settings`, `POST /copies/s3/test`, `GET /copies/history`; replica/backup-config.ts): written to config.json's
+// `backup` in Node's form through `update_config` (so a hand-over between the engines reads it as it was), secrets kept
+// there alone and never answered back, the copies and the S3 worker told at once.
+
+// One S3 target as config.json keeps it (backup-config.ts `normalizeS3Target`'s shape).
+fn s3_target_raw(t : station_replica::NormalizedS3Target) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id",base_codec::json_str(t.id)),("name",base_codec::json_str(t.name)),("endpoint",base_codec::json_str(t.endpoint)),
+    ("region",base_codec::json_str(t.region)),("bucket",base_codec::json_str(t.bucket)),("prefix",base_codec::json_str(t.prefix)),
+    ("forcePathStyle",base_codec::json_bool(t.force_path_style)),("accessKeyId",base_codec::json_str(t.access_key_id)),
+    ("secretAccessKey",base_codec::json_str(t.secret_access_key)),("encryptionKey",base_codec::json_str(t.encryption_key)),
+    ("includeTranscripts",base_codec::json_bool(t.include_transcripts)),
+  ])
+}
+
+// config.json's `backup` as `applyBackupUpdate` makes it: `stations` "auto" or the ones named, `uploadMbps` only where
+// it is not the default.
+pub fn backup_raw(b : station_replica::NormalizedBackupConfig) -> base_codec::Json {
+  let stations : Array[base_codec::Json] = []
+  for s in b.stations { stations.push(base_codec::json_str(s)) }
+  let s3 : Array[base_codec::Json] = []
+  for t in b.s3 { s3.push(s3_target_raw(t)) }
+  let fields : Array[(String,base_codec::Json)] = [
+    ("stations",if b.mode == "manual" { base_codec::json_arr(stations) } else { base_codec::json_str("auto") }),
+    ("acceptOthers",base_codec::json_bool(b.accept_others)),
+    ("s3",base_codec::json_arr(s3)),
+  ]
+  if b.upload_mbps != station_replica::default_upload_mbps { fields.push(("uploadMbps",base_codec::json_num(b.upload_mbps))) }
+  base_codec::json_obj(fields)
+}
+
+// (a stand-in encryption key, 64 hex zeros, where a test is given none: backup-config.ts accepts it, S3 never sees it)
+let ZERO_KEY : String = "0000000000000000000000000000000000000000000000000000000000000000"
+
+fn random_hex_of(n : Int) -> String {
+  match station_sys::random_hex(n) { Ok(h) => h; Err(e) => panic("no randomness for a backup key: " + e) }
+}
+
+// PUT /copies/settings for workspace `ws` (copies.ts): `body` the request's JSON (Null where it is none). The view the
+// settings show, with the keys made for new S3 targets (`generatedKeys`, said this once), or the status and why not.
+pub fn CopiesHandle::put_settings(self : CopiesHandle, w : World, data : String, ws : String, body : base_codec::Json) -> Result[base_codec::Json,(Int,String)] {
+  match body { Obj(_) => (); _ => return Err((400,"invalid JSON")) }
+  let generated : Array[(String,base_codec::Json)] = []
+  match update_config(w,data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    // Compute backup update under the config lock against the latest config.json to avoid concurrent overwrite.
+    let updated = match station_replica::apply_backup_update(base_codec::json_obj(fields),body,random_hex_of) { Ok(u) => u; Err(e) => return Err(e) }
+    base_codec::json_obj_set(fields,"backup",backup_raw(updated.backup))
+    for id in updated.generated_keys.keys() { generated.push((id,base_codec::json_str(updated.generated_keys[id]))) }
+    Ok(true)
+  }) {
+    Ok(_) => ()
+    Err(e) => return Err((400,e))
+  }
+  self.config_changed()
+  let view = self.s3_settings(w,data,ws)
+  let fields : Array[(String,base_codec::Json)] = match view { Obj(fs) => fs; _ => [] }
+  let out : Array[(String,base_codec::Json)] = []
+  for kv in fields { out.push(kv) }
+  out.push(("generatedKeys",base_codec::json_obj(generated)))
+  Ok(base_codec::json_obj(out))
+}
+
+// POST /copies/s3/test (copies.ts): the target asked of, what the body leaves out taken from the saved one of its `id`,
+// its encryption key a stand-in where none (a connection needs none). `{ok}`, `{ok: false, error}` where S3 refused or
+// was not reached, or the status and why the target is not one.
+pub fn copies_s3_test(w : World, data : String, body : base_codec::Json, stop : host_runtime::CancelToken) -> Result[base_codec::Json,(Int,String)] {
+  match body { Obj(_) => (); _ => return Err((400,"invalid JSON")) }
+  let saved = station_replica::read_backup_config(read_json(w,data + "/config.json").unwrap_or(base_codec::json_null())).s3
+  let id = match base_codec::json_get(body,"id") { Some(Str(s)) if s != "" => s; _ => "" }
+  let mut prev : Option[station_replica::NormalizedS3Target] = None
+  if id != "" { for t in saved { if prev.is_none() && t.id == id { prev = Some(t) } } }
+  let p = match prev { Some(t) => s3_target_raw(t); None => base_codec::json_obj([]) }
+  // (`b.x ?? prev?.x`: the body's where it says one, null or absent the saved one's)
+  let given = fn(k : String) -> Option[base_codec::Json] {
+    match base_codec::json_get(body,k) {
+      Some(Null) | None => base_codec::json_get(p,k)
+      v => v
+    }
+  }
+  let text = fn(k : String, trimmed : Bool) -> Option[String] {
+    match base_codec::json_get(body,k) {
+      Some(Str(s)) if (if trimmed { s.trim() } else { s }) != "" => Some(if trimmed { s.trim() } else { s })
+      _ => match base_codec::json_get(p,k) { Some(Str(s)) => Some(s); _ => None }
+    }
+  }
+  let fields : Array[(String,base_codec::Json)] = [("id",base_codec::json_str(if id != "" { id } else { "test" }))]
+  let name = match base_codec::json_get(body,"name") {
+    Some(Str(s)) if s.trim() != "" => s
+    _ => match base_codec::json_get(p,"name") { Some(Str(s)) => s; _ => "test" }
+  }
+  fields.push(("name",base_codec::json_str(name)))
+  for k in ["endpoint","region","bucket","prefix","forcePathStyle"] { match given(k) { Some(v) => fields.push((k,v)); None => () } }
+  match text("accessKeyId",true) { Some(s) => fields.push(("accessKeyId",base_codec::json_str(s))); None => () }
+  match text("secretAccessKey",false) { Some(s) => fields.push(("secretAccessKey",base_codec::json_str(s))); None => () }
+  // (an encryption key is not needed to reach S3: a valid stand-in where none is given or saved)
+  fields.push(("encryptionKey",base_codec::json_str(match text("encryptionKey",false) { Some(s) => s; None => ZERO_KEY })))
+  match given("includeTranscripts") { Some(v) => fields.push(("includeTranscripts",v)); None => () }
+  let target = match station_replica::normalize_s3_target(base_codec::json_obj(fields),0) { Ok(t) => t; Err(e) => return Err((400,e)) }
+  let client = station_replica::S3Client::new(target,fn() -> Int64 { clock_now_ms(w) },
+    fn(method : String, url : String, headers : Map[String,String], b : Bytes) -> Result[station_replica::S3HttpResponse,String] { s3_send(w,stop,method,url,headers,b) })
+  Ok(match client.test_connection() {
+    Ok(_) => base_codec::json_obj([("ok",base_codec::json_bool(true))])
+    Err(e) => base_codec::json_obj([("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e))])
+  })
+}
+
+// GET /copies/history for workspace `ws` (copies.ts `history`): its records, a station named as the workspace names it,
+// an S3 target as the settings do (its name, else its bucket).
+pub fn CopiesHandle::history_json(self : CopiesHandle, w : World, data : String, ws : String, limit : Int) -> base_codec::Json {
+  let s3 = station_replica::read_backup_config(read_json(w,data + "/config.json").unwrap_or(base_codec::json_null())).s3
+  self.history.list(ws,limit,fn(is_s3 : Bool, id : String) -> String {
+    if !is_s3 { return peer_name_in(w,data,ws,id) }
+    for t in s3 { if t.id == id { return if t.name != "" { t.name } else { t.bucket } } }
+    id
+  })
+}
+
+// What the settings call S3 target `id`: its name, else its bucket, else its id (copies.ts `#s3TargetName`).
+pub fn s3_target_name(w : World, data : String, id : String) -> String {
+  for t in station_replica::read_backup_config(read_json(w,data + "/config.json").unwrap_or(base_codec::json_null())).s3 {
+    if t.id == id { return if t.name != "" { t.name } else { t.bucket } }
+  }
+  id
+}

@@ -1,5 +1,5 @@
-// A session's summary and the session list (`summary`, `sessions`: GET /sessions) by the MoonBit reader (station/mb
-// src/readops/summaries.mbt; read/pool.ts MOVED) as the worker reads them, on the same database: sessions of either
+// A session's summary and the session list (`summary`, `sessions`: GET /sessions) by the reader (stillfail-pion
+// read/pool.ts MOVED) as the worker reads them, on the same database: sessions of either
 // runtime, pinned to a profile or given several, quick or not, capped, archived, of a connect, of a workspace or of
 // none, started by a person, the local page or a Slack user; with turns, messages not delivered, bindings, people
 // in its chats and Slack threads, watches, transcripts read and calls used (one usage that does not read); a session
@@ -9,14 +9,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads sessions' summaries and the session list as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads sessions' summaries and the session list as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-sessions-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "team", slack: { botName: "Helper", team: { id: "T1", name: "Team" } } }] }));
   writeFileSync(join(data, "slack-names.json"), JSON.stringify({ "u:T1:U1": { person: { name: "Una", email: "una@x" } } }));

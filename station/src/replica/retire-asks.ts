@@ -29,6 +29,7 @@ import { STILLFAIL_SURFACE, type SessionThread } from "../store/rows.ts";
 import type { Ask } from "./peers.ts";
 import type { Retire } from "./retire.ts";
 import { STATION } from "./format.ts";
+import { choiceConfirms } from "../store/card-choice.ts";
 
 type Json = any;
 
@@ -245,8 +246,8 @@ export class RetireAsks {
     const card = {
       type: "options",
       options: [
-        { label: confirm, detail: tr(lang, `${OPTION_KEYS[a.kind]}.confirmDetail`), action: "close", recommended: true },
-        { label: tr(lang, `${OPTION_KEYS[a.kind]}.decline`), detail: tr(lang, "station.retire.card.declineDetail"), action: "close" },
+        { id: "confirm", label: confirm, detail: tr(lang, `${OPTION_KEYS[a.kind]}.confirmDetail`), action: "close", recommended: true },
+        { id: "decline", label: tr(lang, `${OPTION_KEYS[a.kind]}.decline`), detail: tr(lang, "station.retire.card.declineDetail"), action: "close" },
       ],
       retire: { ask: a.id, kind: a.kind, station: a.station, name: a.stationName, to: a.to, toName: a.toName },
     };
@@ -279,12 +280,14 @@ export class RetireAsks {
   }
 
   /// `viewer` chose `option` on the card at `at` (it closed): confirmed, the step is taken as them; declined, nothing.
-  /// Once, and only on the card the station posted for it.
-  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt): void {
+  /// Once, and only on the card the station posted for it. Which option confirms is its id when the card gives one
+  /// (cards from before ids: the label it was posted with).
+  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt, optionId?: string): void {
     const a = this.#askAt(card, at);
     if (a === null || a.state !== "asked") return;
     const name = a.stationName || a.station.slice(0, 12);
-    if (option.trim() !== (a.confirm ?? confirmLabel(a.kind))) {
+    const confirmed = choiceConfirms(option, a.confirm ?? confirmLabel(a.kind), optionId);
+    if (!confirmed) {
       a.state = "declined";
       a.by = viewer.email;
       void this.#save();
@@ -337,7 +340,7 @@ export class RetireAsks {
   }
 }
 
-const listed = (xs: { name: string }[]) => xs.map((x) => x.name).join(stationLang() === "en" ? ", " : "、");
+const listed = (xs: { name: string }[]) => xs.map((x) => x.name).join(tr(stationLang(), "station.list.separator"));
 
 /// Card one's words (the station's, in its language): what would move and what would not, from the preview.
 function startCard(name: string, toName: string, r: Json): string {
@@ -356,7 +359,7 @@ function startCard(name: string, toName: string, r: Json): string {
     }),
     w("start.stays", { outside: p.outside ? w("start.outside", { n: p.outside }) : "", accountsStay: stay.length > 0 ? w("start.accountsStay", { names: listed(stay) }) : "" }),
     ...(typeof to.free === "number" ? [w(to.git === false ? "start.roomNoGit" : "start.room", { free: gbOf(to.free) })] : []),
-    `${w("start.next")}${lang === "en" ? " " : ""}${w("owners")}`,
+    `${w("start.next")}${lang === "en" || lang === "ko" ? " " : ""}${w("owners")}`,
   ].join("\n\n");
 }
 

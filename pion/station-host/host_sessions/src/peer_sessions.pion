@@ -1,0 +1,300 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_common"
+
+fn peer_text(text : String) -> base_codec::Json {
+  base_codec::json_obj([("text",base_codec::json_str(text))])
+}
+
+fn reply_peer(req : host_mesh::PeerRequest, result : Result[base_codec::Json,String]) -> Unit {
+  match result { Ok(v) => req.answer(Ok(host_mesh::PeerAnswer::of(v,None))); Err(e) => req.answer(Err(e)) }
+}
+
+// Peer identity comes from the mesh envelope. An "as" from another workspace needs the share path.
+fn peer_workspace(req : host_mesh::PeerRequest, request : base_codec::Json) -> Result[String,String] {
+  if req.workspace == "" || req.allow_rig { return Err("workspace membership required") }
+  match prop(request,"as") {
+    Null | Str("") => Ok(req.workspace)
+    Str(as_ws) if as_ws == req.workspace => Ok(req.workspace)
+    Str(_) => Err("that chat is not shared with your workspace")
+    _ => Err("invalid caller workspace")
+  }
+}
+
+let PEER_CHAT_READS : Array[String] = ["session.list","session.read","session.file","session.put","search.query","skill.read","projects.names"]
+let PEER_CHAT_WRITES : Array[String] = [
+  "session.open","session.create","session.create.preset","session.create.speed","session.create.preset.speed","session.create.preset.tui",
+  "session.archive","session.notice","session.configure","thread.classify",
+]
+
+fn Remoting::peer_session(self : Remoting, w : World, owner : TurnOwner, waits : WaitPool, req : host_mesh::PeerRequest, request : base_codec::Json) -> Bool {
+  let method = field(request,"method")
+  if !PEER_CHAT_READS.contains(method) && !PEER_CHAT_WRITES.contains(method) { return false }
+  let ws = match peer_workspace(req,request) { Ok(v) => v; Err(e) => { req.answer(Err(e)); return true } }
+  if req.raw.is_some() || (method != "session.put" && req.spool.is_some()) { req.answer(Err("unexpected request body")); return true }
+  if PEER_CHAT_READS.contains(method) {
+    if !waits.submit(PeerRead(PeerRead::{ask:req,data:self.data,assets:self.assets,stop:owner.stop})) {
+      req.answer(Err("station is busy; retry shortly"))
+    }
+    return true
+  }
+  let cloud = self.cloud_state()
+  if method == "thread.classify" {
+    match prop(request,"rename") {
+      Obj(_) => {
+        let job = PeerRename(PeerProjectRename::{
+          ask:req,data:self.data,home_ws:optional(field(cloud,"workspace")),
+          ws:ws,events:self.events,rename_locks:self.rename_locks,rename_obj:prop(request,"rename"),
+        })
+        if !waits.submit(job) {
+          req.answer(Err("station is busy; retry shortly"))
+        }
+        return true
+      }
+      _ => ()
+    }
+  }
+  let result = match method {
+    "session.archive" => match archive_for_peer(w,self,owner,cloud,ws,field(request,"chat").trim()) {
+      Ok(v) => Ok(peer_text(v))
+      Err(e) => Err(e)
+    }
+    "session.configure" => peer_configure(w,self,owner,cloud,ws,req.peer,request)
+    "session.notice" => peer_notice(self,cloud,ws,req.peer,request)
+    "thread.classify" => classify_peer(w,self,cloud,ws,request)
+    _ => peer_create(w,self,cloud,ws,req.peer,request)
+  }
+  reply_peer(req,match result { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+  true
+}
+
+struct PeerRead {
+  ask : host_mesh::PeerRequest
+  data : String
+  assets : String
+  stop : host_runtime::CancelToken
+}
+
+fn PeerRead::run(self : PeerRead, w : World) -> Unit {
+  if self.ask.is_cancelled() { return }
+  let request = match base_codec::json_parse(self.ask.request) { Ok(v) => v; Err(e) => { self.ask.answer(Err(e)); return } }
+  let home = home_workspace(w,self.data)
+  let ws = self.ask.workspace
+  if field(request,"method") == "skill.read" {
+    let answer = local_skill(w,self.data,self.assets,home,Some(ws),request)
+    reply_peer(self.ask,match answer { Ok(v) => Ok(peer_text(v)); Err(e) => Err(e) })
+    return
+  }
+  let db = match sql_db::Db::attach(self.data+"/stillfail.db",wait_ms=500) { Ok(d) => d; Err(e) => { self.ask.answer(Err(e.message)); return } }
+  let result = if field(request,"method") == "search.query" {
+    let viewer = host_upkeep::UpkeepViewer::{workspace:ws,home:home==Some(ws),scopes:["write"],email:"",lang:"",manage:false}
+    let args = peer_search_args(request)
+    match host_upkeep::run_local_search(w,db,self.data,self.stop,viewer,base_codec::json_stringify(args)) {
+      Ok(raw) => match base_codec::json_parse(raw) { Ok(v) => Ok(v); Err(e) => Err(e) }
+      Err(e) => Err(e)
+    }
+  } else {
+    let cloud = disk_json(w,self.data+"/mesh/cloud.json").unwrap_or(base_codec::json_null())
+    let op = match field(request,"method") {
+      "session.read" => {
+        let args = prop(request,"args")
+        let name = field(args,"chat").trim()
+        if name == "" { Err(reject("chat is required")) } else { read_peer_thread(db,self.data,cloud,ws,name,field(request,"tool"),args) }
+      }
+      "session.file" => peer_file(db,self.data,cloud,ws,request)
+      "session.put" => peer_put(db,self.data,field(cloud,"workspace"),self.ask,request)
+      "projects.names" => peer_project_names(w,db,self.data,field(cloud,"workspace"),ws,request)
+      _ => return finish_peer_list(db,self.ask,cloud,ws,request)
+    }
+    match op { Ok(v) => Ok(v); Err(e) => Err(e.message) }
+  }
+  db.close()
+  reply_peer(self.ask,result)
+}
+
+fn finish_peer_list(db : sql_db::Db, ask : host_mesh::PeerRequest, cloud : base_codec::Json, ws : String, request : base_codec::Json) -> Unit {
+  let result = peer_chat_list(db,cloud,ws,prop(request,"args"))
+  db.close()
+  reply_peer(ask,result)
+}
+
+fn values(v : base_codec::Json) -> Array[base_codec::Json] {
+  match v { Arr(items) => items; _ => [] }
+}
+
+fn peer_search_args(request : base_codec::Json) -> base_codec::Json {
+  let mut kinds = string_items(prop(request,"kinds"))
+  if kinds.length() == 0 { kinds = ["chat","message","history","job","skill","memory","profile","file"] }
+  let kinds_json : Array[base_codec::Json] = []
+  for kind in kinds { kinds_json.push(base_codec::json_str(kind)) }
+  base_codec::json_obj([
+    ("query",base_codec::json_str(field(request,"query"))),
+    ("kinds",base_codec::json_arr(kinds_json)),
+    ("limit",base_codec::json_int(number_arg(request,"limit",1,50,5))),
+  ])
+}
+
+fn number_arg(args : base_codec::Json, name : String, low : Int, high : Int, fallback : Int) -> Int {
+  let n = match base_codec::json_get(args,name) {
+    None => return fallback
+    Some(Num(n,_)) => n
+    Some(Str(s)) => js_json::js_number_parse(s)
+    Some(Bool(true)) => 1.0
+    _ => 0.0
+  }
+  if n != n { 0 } else if n < low.to_double() { low } else if n > high.to_double() { high } else { n.to_int() }
+}
+
+fn peer_chat_list(db : sql_db::Db, cloud : base_codec::Json, ws : String, args : base_codec::Json) -> Result[base_codec::Json,String] {
+  let compact = prop(args,"compact") is Bool(true)
+  let limit = number_arg(args,"limit",1,if compact { 500 } else { 100 },if compact { 200 } else { 20 })
+  let offset = number_arg(args,"offset",0,2147483647,0)
+  let query = field(args,"query").trim()
+  let model = field(args,"model").trim()
+  let creator = field(args,"created_by").trim()
+  let archived = prop(args,"archived")
+  let project = prop(args,"project")
+  let filter = model != "" || (creator != "" && station_common::ascii_lower(creator) != "me") || archived is Bool(_) || project is Str(_)
+  let routed = base_codec::json_obj([
+    ("ws",base_codec::json_str(ws)),
+    ("home",base_codec::json_str(field(cloud,"workspace"))),
+    ("query",base_codec::json_str(query)),
+    ("model",base_codec::json_str(model)),
+    ("createdBy",base_codec::json_str(if station_common::ascii_lower(creator) == "me" { "" } else { creator })),
+    ("archived",archived),("project",project),("offset",base_codec::json_int(offset)),("limit",base_codec::json_int(limit)),
+  ])
+  let found = match readops_chats::search_chat_list(db,routed) { Ok(v) => v; Err(e) => return Err(readops_core::read_error_message(e)) }
+  let sessions : Map[String,base_codec::Json] = Map::new()
+  for row in values(prop(found,"sessions")) { sessions.set(field(row,"key"),row) }
+  let lines : Array[String] = []
+  for row in values(prop(found,"threads")) { lines.push(format_peer_list_row(row,sessions,cloud,ws,compact)) }
+  let more = number_arg(found,"total",0,2147483647,0)-offset-lines.length()
+  let filtered = filter || offset > 0
+  let mut text = lines.join("\n")
+  if lines.length() == 0 {
+    text = if !filtered && query == "" { "No conversations on this station." } else if !filtered { "No conversation matches "+base_codec::json_stringify(base_codec::json_str(query))+"." } else { "No conversation matches the filter." }
+  } else if more > 0 {
+    text = text+if compact || offset > 0 {
+      "\n("+more.to_string()+" more of "+(more+offset+lines.length()).to_string()+"; next offset="+(offset+lines.length()).to_string()+")"
+    } else {
+      "\n("+more.to_string()+" more; raise limit or narrow query)"
+    }
+  }
+  Ok(base_codec::json_obj([("text",base_codec::json_str(text)),("filtered",base_codec::json_bool(true))]))
+}
+
+fn peer_list_line(text : String, length : Int) -> String {
+  let flat = text.replace("\n"," ").replace("\r"," ").trim()
+  let head = station_common::truncate_utf16(flat,length)
+  if head == flat { flat } else { head+"…" }
+}
+
+fn peer_chat_link(cloud : base_codec::Json, ws : String, session : String) -> String {
+  let origin = field(cloud,"origin")
+  let station = field(cloud,"station")
+  if origin == "" || station == "" || session == "" { return "" }
+  origin + "/o/" + readops_core::encode_uri_component(ws) + "/" + readops_core::encode_uri_component(station) + "/" + readops_core::encode_uri_component(session)
+}
+
+fn format_peer_list_row(row : base_codec::Json, sessions : Map[String,base_codec::Json], cloud : base_codec::Json, ws : String, compact : Bool) -> String {
+  let thread = prop(row,"thread")
+  let addr = field(thread,"channel")+"/"+field(thread,"threadTs")
+  let members = values(prop(row,"sessions"))
+  let last = prop(row,"lastMessage")
+  let project = field(thread,"project")
+  let tags = string_items(prop(thread,"tags"))
+  let mut title = optional(field(thread,"title")).unwrap_or(optional(field(thread,"autoTitle")).unwrap_or(field(row,"firstText")))
+  let mut creator = field(thread,"createdBy")
+  let agents : Array[String] = []
+  let models : Array[String] = []
+  let owner = field(thread,"home")
+  let mut first = ""
+  for member in members {
+    let key = field(member,"session")
+    let s = sessions.get(key).unwrap_or(base_codec::json_null())
+    // A multi-workspace platform thread may have agents in other workspaces.
+    if optional(field(s,"ws")).unwrap_or(field(cloud,"workspace")) != ws { continue }
+    if first == "" { first = key }
+    if title == "" { title = field(s,"title") }
+    if creator == "" { creator = field(s,"createdBy") }
+    agents.push(key+if prop(s,"archivedAt") is Null { "" } else { " archived" })
+    let runtime = field(s,"runtime")
+    if runtime != "" {
+      let model = field(s,"model")
+      let effort = field(s,"effort")
+      models.push(runtime+(if model != "" { "/"+model } else { "" })+(if effort != "" { " ("+effort+")" } else { "" })+(if prop(s,"running") is Bool(true) { " running" } else { "" }))
+    }
+  }
+  let title = peer_list_line(optional(title).unwrap_or("(untitled)"),80)
+  if compact {
+    let meta = [optional(project).unwrap_or("unclassified")]
+    if tags.length() > 0 {
+      let labels : Array[String] = []
+      for tag in tags { labels.push("#"+tag) }
+      meta.push(labels.join(" "))
+    }
+    if prop(thread,"projectLocked") is Bool(true) { meta.push("locked") }
+    return "- "+addr+" \""+title+"\" ["+meta.join(" | ")+"]"
+  }
+  let place = if field(thread,"surface")=="chat" { "still.fail chat" } else { "Slack thread" }
+  let at = match prop(last,"createdAt") { Num(n,_) => js_json::format_iso_ms(n.to_int64()); _ => match prop(thread,"createdAt") { Num(n,_) => js_json::format_iso_ms(n.to_int64()); _ => "" } }
+  let mut line = "- "+addr+" ("+place+(if prop(thread,"hiddenAt") is Null { "" } else { ", archived" })+") \""+title+"\""
+  line = line+"\n  agents: "+(if agents.length() == 0 { "none" } else { agents.join(", ") })+"; last message "+at
+  let last_text = field(last,"text")
+  if last_text != "" { line = line+": "+peer_list_line(last_text,120) }
+  let details : Array[String] = []
+  if models.length() > 0 { details.push("model: "+models.join(", ")) }
+  if creator != "" { details.push("by: "+creator) }
+  if project != "" { details.push("project: "+project) }
+  if tags.length() > 0 { details.push("tags: "+tags.join(", ")) }
+  if details.length() > 0 { line = line+"\n  "+details.join("; ") }
+  let link = peer_chat_link(cloud,ws,optional(owner).unwrap_or(first))
+  if link != "" { line = line+"\n  link: "+link }
+  line
+}
+
+fn peer_link_key(cloud : base_codec::Json, ws : String, ref : String) -> Result[Option[String],sql_db::SqlError] {
+  match peer_chat_location(ref) {
+    Some((there,station,key)) if there==ws && station==field(cloud,"station") => Ok(Some(key))
+    Some(_) => Err(reject("unknown chat in this workspace"))
+    None if ref.contains("/o/") || (ref.contains("/w/") && ref.contains("/chats/")) => Err(reject("invalid chat link"))
+    None => Ok(None)
+  }
+}
+
+fn peer_thread(db : sql_db::Db, cloud : base_codec::Json, ws : String, given : String) -> Result[Map[String,base_codec::Json],sql_db::SqlError] {
+  let ref = given.split("?")[0]
+  let linked = peer_link_key(cloud,ws,ref)?
+  let key = linked.unwrap_or(ref)
+  let address = linked.is_none() && ref.contains("/")
+  let args = [base_codec::json_str(key),base_codec::json_str(field(cloud,"workspace")),base_codec::json_str(ws)]
+  let sql = if address {
+    "SELECT t.* FROM threads t WHERE t.channel=substr(?1,1,instr(?1,'/')-1) AND t.thread_ts=substr(?1,instr(?1,'/')+1) AND CASE WHEN t.home IS NOT NULL THEN EXISTS (SELECT 1 FROM sessions s WHERE s.key=t.home AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key)) WHEN NOT EXISTS (SELECT 1 FROM thread_sessions m WHERE m.thread=t.id) THEN ?2=?3 ELSE EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=t.id AND COALESCE(s.ws,?2)=?3) END ORDER BY t.id DESC LIMIT 1"
+  } else {
+    "SELECT t.* FROM sessions s JOIN thread_sessions m ON m.session=s.key JOIN threads t ON t.id=m.thread WHERE s.key=?1 AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key) AND (t.home IS NULL OR EXISTS (SELECT 1 FROM sessions h WHERE h.key=t.home AND COALESCE(h.ws,?2)=?3)) ORDER BY (t.home=s.key) DESC,t.id DESC LIMIT 1"
+  }
+  match db.first(sql,args)? { Some(row) => Ok(row); None => Err(reject("unknown chat in this workspace")) }
+}
+
+fn archive_for_peer(w : World, remote : Remoting, owner : TurnOwner, cloud : base_codec::Json, ws : String, given : String) -> Result[String,sql_db::SqlError] {
+  if given == "" { return Err(reject("chat is required")) }
+  let row = peer_thread(remote.db,cloud,ws,given)?
+  if text_column(row,"surface") != "chat" { return Err(reject("only still.fail chats can be archived with chat_archive")) }
+  let key = text_column(row,"home")
+  if key == "" {
+    if text_column(row,"hidden_by") == "manual" { return Ok("Already archived: "+given+".") }
+    let thread = row_id(row,"id")?
+    let _ = station_store::hide_thread(remote.db,thread,clock_now_ms(w))?
+  } else {
+    let got = archive_chat(w,remote.db,remote.jobs,owner,None,key)?
+    if got.starts_with("Already archived") { return Ok("Already archived: "+given+".") }
+  }
+  Ok("Archived "+given+".")
+}

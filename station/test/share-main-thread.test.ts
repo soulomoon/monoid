@@ -74,7 +74,7 @@ function station(id: string, others: Map<string, Station>, profiles: unknown[] =
   return { data, config, sharing };
 }
 
-/// The skills' program, found once before: where it is (src/read/mb-reader.ts `mbReaderBinary`) is not what is held here.
+/// The skills' program, found once before: where it is (src/read/mb-reader.ts `pionBinary`) is not what is held here.
 const binary = readerBinary();
 
 const settle = async (...stations: Station[]) => {

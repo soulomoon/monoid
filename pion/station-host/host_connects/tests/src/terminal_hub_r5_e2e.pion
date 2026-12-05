@@ -1,0 +1,711 @@
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "net"
+import "terminals_proto"
+
+extern "C" fn setenv(name : Ptr, value : Ptr, overwrite : Int) -> Int
+extern "C" fn unsetenv(name : Ptr) -> Int
+extern "C" fn kill(pid : Int, sig : Int) -> Int
+extern "C" fn atoi(s : Ptr) -> Int
+extern "C" fn hc_pid_gone(pid : Int) -> Int
+extern "C" fn hc_runner_connect(path : Ptr, runner_pid : Int) -> Int
+extern "C" fn hc_runner_write(fd : Int, data : Ptr, len : Int) -> Int
+extern "C" fn hc_fs_close_root(fd : Int) -> Int
+
+fn r5_write_all_nb(w : World, fd : Int, data : String, timeout_ms : Int) -> Bool {
+  let mut off = 0
+  let total = data.length()
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  while off < total && clock_monotonic_us() < deadline {
+    let chunk = if off == 0 { data } else { data.slice(off, total) }
+    let n = tcp_write(w, fd, chunk)
+    if n > 0 {
+      off += n
+    } else {
+      sleep_ms(w, 2)
+    }
+  }
+  off >= total
+}
+
+fn r5_extract_json_str(raw : String, key : String) -> String {
+  let pat = "\"" + key + "\":\""
+  let idx = raw.index_of(pat)
+  if idx < 0 { return "" }
+  let start = idx + pat.length()
+  let rest = raw.slice(start, raw.length())
+  let end = rest.index_of("\"")
+  if end < 0 { return "" }
+  rest.slice(0, end)
+}
+
+fn r5_http_viewer(req : host_http::Request) -> host_connects::TerminalViewer {
+  let role = req.head.header("x-test-role").unwrap_or("rw")
+  if role == "ro" {
+    return host_connects::TerminalViewer::{ name: "viewer-ro", email: "ro@example.com", workspace: "ws-r5", read_only: true }
+  }
+  host_connects::TerminalViewer::{ name: "alice-r5", email: "alice@example.com", workspace: "ws-r5", read_only: false }
+}
+
+// R5 E2E regression suite:
+// (1) P1-1: STATION_INTERNAL env vars (`STILLFAIL_MESH_FRONT` etc.) are stripped from spawned runner shells.
+// (2) P1-2 + P2-1: 64 KiB paste on Terminal A does NOT stall Terminal B (per-runner writer thread).
+// (3) P1-4: Back-to-back RESIZEs (92x26 -> 112x34) converge spectator to latest 112x34 STATE & SCREEN.
+// (4) P2-3: Default cwd resolves `head.cwd ?? chat_dir(chat) ?? $HOME` (never hardcoded `/tmp`).
+// (5) P1-3: Node-compatible metadata `{by, byEmail, at, cwd, workspace}` + restart adopts live runner
+//           by original ID while ended terminal returns 404 + `end_all_terminals` leaves 0 orphan runners.
+fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String) -> Result[Unit, String] {
+  let data_dir = base + "/hub_r5"
+  let chat_ws = base + "/r5_chat_ws"
+  let _ = fs_mkdir_p(w, data_dir)
+  let _ = fs_mkdir_p(w, chat_ws)
+  let mut err_msg : Option[String] = None
+  let mut live_term_id = ""
+  let mut ended_term_id = ""
+
+  let head_rw = terminals_proto::TerminalHead::{
+    terminal: terminals_proto::TerminalHeadInner::{
+      cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: Some("c-r12-chat"),
+    },
+  }.to_json()
+  let head_ro = terminals_proto::TerminalHead::{
+    terminal: terminals_proto::TerminalHeadInner::{
+      cols: 80, rows: 24, control: Some(false), taken: Some(false), cwd: None, chat: None,
+    },
+  }.to_json()
+
+  // Set STATION_INTERNAL env var in parent process before opening Terminal A.
+  let _ = setenv("STILLFAIL_MESH_FRONT".as_cstr(), "/tmp/r5-secret-front.sock".as_cstr(), 1)
+
+  let _ = host_connects::with_connects(w, data_dir, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r5 tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_of = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h.clone(), viewer_of)
+    .with_pty_cmd("/bin/sh")
+    .with_offered(fn() -> Bool { true })
+    .with_chat_dir_entry("c-r5-test", chat_ws)
+    .register(routes)
+
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() != Some(true) {
+        err_msg = Some("r5 host_http failed")
+        host_runtime::cancel(http_tok)
+        return
+      }
+      // R12/R13: Subscribe coalescing workspace-scoped `terminals` SSE queue before opening any terminal.
+      let term_events = host_connects::TerminalEventsQueue::new()
+      h.subscribe_terminal_events(term_events)
+      // R11 P1: Empty list (200 {"terminals":[]}) BEFORE creating any terminal.
+      let req_list = "GET /admin-api/terminals HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n"
+      match http_req_all(w, port, req_list) {
+        Ok(resp) => if !resp.contains("200") || !resp.contains("{\"terminals\":[]}") {
+          err_msg = Some("R11 P1: expected 200 empty terminals list before open, got: " + resp)
+          host_runtime::cancel(http_tok); return
+        }
+        Err(e) => { err_msg = Some("R11 P1: list before open failed: " + e); host_runtime::cancel(http_tok); return }
+      }
+      let req_new = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+
+      // ── (1) P1-1: STILLFAIL_MESH_FRONT must NOT leak into spawned shell ──
+      let fd_a = tcp_connect(w, "127.0.0.1", port)
+      if fd_a < 0 { err_msg = Some("r5 connect fd_a failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_a, req_new)
+      let _ = tcp_set_nonblock(w, fd_a, true)
+      let rx_a0 = hub_read_until(w, fd_a, "\"types\":true", 30)
+      live_term_id = hub_extract_term_id(rx_a0)
+      if live_term_id == "" {
+        err_msg = Some("r5 did not get live_term_id: " + rx_a0)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      // R11/R12: After creating terminal, BOTH GET list and `terminals` SSE event contain
+      // live single-source-of-truth fields (`id`, `cols`, `rows`, `typing`, `looking`, `at`, `chat`).
+      match http_req_all(w, port, req_list) {
+        Ok(resp) => if !resp.contains("200") || !resp.contains(live_term_id) || !resp.contains("\"chat\":\"c-r12-chat\"") || !resp.contains("\"typing\":\"alice-r5\"") || !resp.contains("\"looking\":[]") || !resp.contains("\"at\":") {
+          err_msg = Some("R12: terminals list missing live fields for " + live_term_id + ": " + resp)
+          tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+        }
+        Err(e) => { err_msg = Some("R11 P1: list after open failed: " + e); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      }
+      if h.list_terminals("ws-other").terminals.length() != 0 || h.list_terminals("").terminals.length() != 0 {
+        err_msg = Some("R12: workspace isolation violated in TerminalsHub list_terminals")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let mut saw_create_ev = false
+      for item in term_events.drain() {
+        let (ws, body) = item
+        if ws == "ws-r5" && body.contains(live_term_id) && body.contains("\"chat\":\"c-r12-chat\"") && body.contains("\"typing\":\"alice-r5\"") && body.contains("\"at\":") {
+          saw_create_ev = true
+        }
+      }
+      if !saw_create_ev {
+        err_msg = Some("R12: missing workspace-scoped terminals event on create")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s=[%s]\\n' MF _VAL \"$STILLFAIL_MESH_FRONT\"\n"))
+      let env_out = hub_read_until(w, fd_a, "MF_VAL=[", 30)
+      if !env_out.contains("MF_VAL=[]") {
+        err_msg = Some("P1-1: STILLFAIL_MESH_FRONT leaked into terminal: " + env_out)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+
+      // Check Node-compatible metadata schema on disk (`by`, `byEmail`, `at`, `cwd`, `workspace`).
+      let meta_json = fs_read(w, data_dir + "/run/terminals/" + live_term_id + ".json").unwrap_or("")
+      if !meta_json.contains("\"by\":\"alice-r5\"") || !meta_json.contains("\"byEmail\":\"alice@example.com\"") || !meta_json.contains("\"at\":") || !meta_json.contains("\"workspace\":\"ws-r5\"") {
+        err_msg = Some("P1-3: terminal metadata missing Node fields: " + meta_json)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+
+      // P2-1: Shell OSC 7 (split across writes, percent-encoded UTF-8) updates live `cwd`,
+      // broadcasts STATE frame, updates GET /admin-api/terminals, and persists metadata on disk.
+      let _ = tcp_write(
+        w,
+        fd_a,
+        host_connects::encode_terminal_frame(
+          host_connects::TERM_KIND_INPUT,
+          "printf '\\033]7;file://mac.local/tmp/osc7-'; sleep 0.05; printf 'dir%%20%%E6%%96%%87\\007OSC7_DONE\\n'\n",
+        ),
+      )
+      let osc_out = hub_read_until(w, fd_a, "/tmp/osc7-dir 文", 30)
+      if !osc_out.contains("/tmp/osc7-dir 文") {
+        err_msg = Some("P2-1: expected STATE frame with decoded OSC 7 cwd, got: " + osc_out)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let meta_after = fs_read(w, data_dir + "/run/terminals/" + live_term_id + ".json").unwrap_or("")
+      if !meta_after.contains("\"cwd\":\"/tmp/osc7-dir 文\"") {
+        err_msg = Some("P2-1: expected persisted terminal metadata with OSC 7 cwd, got: " + meta_after)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      match http_req_all(w, port, req_list) {
+        Ok(resp) => if !resp.contains("/tmp/osc7-dir 文") {
+          err_msg = Some("P2-1: GET /admin-api/terminals missing updated OSC 7 cwd: " + resp)
+          tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+        }
+        Err(e) => { err_msg = Some("P2-1: list after OSC 7 failed: " + e); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      }
+
+      // ── (2) P1-2 + P2-1: 64 KiB paste on Terminal A does NOT stall Terminal B ──
+      let fd_b = tcp_connect(w, "127.0.0.1", port)
+      if fd_b < 0 { err_msg = Some("r5 connect fd_b failed"); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_b, req_new)
+      let _ = tcp_set_nonblock(w, fd_b, true)
+      let rx_b0 = hub_read_until(w, fd_b, "\"types\":true", 30)
+      ended_term_id = hub_extract_term_id(rx_b0)
+      // Warm up Terminal B shell before measuring latency under Terminal A backpressure.
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s\\n' B_WARM\n"))
+      let _ = hub_read_until(w, fd_b, "B_WARM", 20)
+      // Start a 64 KiB paste into Terminal A (takes ~380ms in A's dedicated single-threaded IO loop).
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "cat >/dev/null <<'R5_EOF'\n"))
+      let _ = hub_read_until(w, fd_a, "R5_EOF", 10)
+      let sb64 = StringBuilder()
+      for _ in 0..<1024 {
+        sb64.write_string("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDE\n")
+      }
+      let paste64 = sb64.to_string()
+      let t_paste = clock_monotonic_us()
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, paste64))
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "R5_EOF\nprintf '%s%s\\n' PASTE_ DONE\n"))
+      // Immediately send command on Terminal B and assert it completes well before A's 380ms paste!
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' B_FAST_ OK\n"))
+      let b_out = hub_read_until(w, fd_b, "B_FAST_OK", 30)
+      let b_ms = (clock_monotonic_us() - t_paste) / 1000L
+      if !b_out.contains("B_FAST_OK") {
+        err_msg = Some("P1-2: Terminal B did not respond during Terminal A 64KiB paste")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      if b_ms > 250L {
+        err_msg = Some("P1-2: Terminal B stalled for " + b_ms.to_string() + "ms during Terminal A paste")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      if !r4_read_until_fast(w, fd_a, "PASTE_DONE", 8000) {
+        err_msg = Some("P1-2: Terminal A 64KiB paste did not finish")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      // ── (2a) R8 P1-2 & P1-1: Strict pending_in_bytes <= 256 KiB (0 overshoot) + FIFO order
+      // of 64 KiB paste -> RESIZE(101,31) -> trailing stty size input ──
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "cat >/dev/null <<'R7_EOF'\n"))
+      let _ = hub_read_until(w, fd_a, "R7_EOF", 10)
+      let frame64 = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, paste64)
+      let resize_101 = host_connects::encode_terminal_frame(
+        host_connects::TERM_KIND_RESIZE,
+        terminals_proto::TerminalSize::{ cols: 101, rows: 31 }.to_json(),
+      )
+      let tail_r7 = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "R7_EOF\n") +
+      resize_101 +
+      host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf 'R7_PASTE_OK:%s\\n' \"$(stty size)\"\n")
+      let mut peak_pending = 0
+      let limit_pending = host_connects::MAX_TERM_PENDING_IN_BYTES
+      for _ in 0..<5 {
+        if !r5_write_all_nb(w, fd_a, frame64, 5000) {
+          err_msg = Some("R8 P1-2: failed writing 64KiB frame under backpressure")
+          tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+        }
+        let cur = h.terminal_pending_in_bytes(live_term_id)
+        if cur > peak_pending { peak_pending = cur }
+        if cur > limit_pending {
+          err_msg = Some("R8 P1-2: pending_in_bytes exceeded strict 256KiB bound: " + cur.to_string() + " > " + limit_pending.to_string())
+          tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+        }
+      }
+      if !r5_write_all_nb(w, fd_a, tail_r7, 5000) {
+        err_msg = Some("R8 P1-1/P1-2: failed writing R7_EOF + RESIZE(101,31) + tail under backpressure")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      if !r4_read_until_fast(w, fd_a, "R7_PASTE_OK:31 101", 15000) {
+        err_msg = Some("R8 P1-1/P1-2: 320KiB backpressured paste + RESIZE(101,31) -> stty size order failed")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      if h.terminal_pending_in_bytes(live_term_id) != 0 {
+        err_msg = Some("R8 P1-2: pending_in_bytes did not drain to 0 after paste")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      // Exit Terminal B cleanly so after restart its ID returns 404.
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd_b, "\"ended\":", 30)
+      tcp_close(w, fd_b)
+
+      // ── (2b) R6 P1-3: Abrupt runner death / socket write failure immediately ends & reclaims terminal ──
+      let fd_c = tcp_connect(w, "127.0.0.1", port)
+      if fd_c < 0 { err_msg = Some("r6 connect fd_c failed"); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_c, req_new)
+      let _ = tcp_set_nonblock(w, fd_c, true)
+      let rx_c0 = hub_read_until(w, fd_c, "\"types\":true", 30)
+      let crash_term_id = hub_extract_term_id(rx_c0)
+      let manifest_c = fs_read(w, data_dir + "/run/runners/" + crash_term_id + ".json").unwrap_or("")
+      let mut crash_pid = 0
+      let rkey = "\"runner\":"
+      let ridx = manifest_c.index_of(rkey)
+      if ridx >= 0 {
+        let mut i = ridx + rkey.length()
+        while i < manifest_c.length() {
+          let ch = manifest_c.slice(i, i + 1)
+          if ch >= "0" && ch <= "9" {
+            crash_pid = crash_pid * 10 + (ch.to_bytes()[0].to_int() - 48)
+            i += 1
+          } else {
+            break
+          }
+        }
+      }
+      if crash_pid <= 1 {
+        err_msg = Some("R6 P1-3: could not parse runner pid from manifest: " + manifest_c)
+        tcp_close(w, fd_c); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let _ = kill(crash_pid, 9)
+      let _ = tcp_write(w, fd_c, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "echo after_kill\n"))
+      let rx_c_end = hub_read_until(w, fd_c, "\"ended\":", 30)
+      tcp_close(w, fd_c)
+      if !rx_c_end.contains("\"ended\":") {
+        err_msg = Some("R6 P1-3: dead runner did not emit ended STATE promptly")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let mut reclaimed = false
+      for _ in 0..<20 {
+        if !h.list_terminals("ws-r5").to_json().contains(crash_term_id) {
+          reclaimed = true
+          break
+        }
+        sleep_ms(w, 25)
+      }
+      if !reclaimed {
+        err_msg = Some("R6 P1-3: dead runner terminal was not reclaimed from list_terminals")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+
+      // ── (2d) R10 P1-2: 80-frame continuous RESIZE flood pauses EV_READ without disconnecting view ──
+      let flood_sb = StringBuilder()
+      for i in 0..<79 {
+        let c = 81 + (i % 40)
+        flood_sb.write_string(host_connects::encode_terminal_frame(
+          host_connects::TERM_KIND_RESIZE,
+          terminals_proto::TerminalSize::{ cols: c, rows: 30 }.to_json(),
+        ))
+      }
+      flood_sb.write_string(host_connects::encode_terminal_frame(
+        host_connects::TERM_KIND_RESIZE,
+        terminals_proto::TerminalSize::{ cols: 105, rows: 33 }.to_json(),
+      ))
+      flood_sb.write_string(host_connects::encode_terminal_frame(
+        host_connects::TERM_KIND_INPUT,
+        "printf 'R10_FLOOD_OK:%s\\n' \"$(stty size)\"\n",
+      ))
+      if !r5_write_all_nb(w, fd_a, flood_sb.to_string(), 5000) {
+        err_msg = Some("R10 P1-2: failed to write 80-frame RESIZE flood")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let flood_out = hub_read_until(w, fd_a, "R10_FLOOD_OK:33 105", 50)
+      if !flood_out.contains("R10_FLOOD_OK:33 105") {
+        err_msg = Some("R10 P1-2: view dropped or reordered during 80-frame RESIZE flood, got: " + flood_out)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+
+      // ── (3) P1-4: Back-to-back RESIZEs converge spectator to latest 112x34 STATE & SCREEN ──
+      let fd_spec = tcp_connect(w, "127.0.0.1", port)
+      if fd_spec < 0 { err_msg = Some("r5 connect fd_spec failed"); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      let req_spec = "POST /admin/api/terminals/" + live_term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: ro\r\n\r\n" + head_ro + "\n"
+      let _ = tcp_write(w, fd_spec, req_spec)
+      let _ = tcp_set_nonblock(w, fd_spec, true)
+      let rx_s0 = r4_read_more(w, fd_spec, "", 3000, fn(s : String) -> Bool {
+        r4_count_kind(r4_decode_stream_frames(s), host_connects::TERM_KIND_SCREEN) >= 1
+      })
+      let base_screens = r4_count_kind(r4_decode_stream_frames(rx_s0), host_connects::TERM_KIND_SCREEN)
+      if base_screens < 1 {
+        let preview = if rx_s0.length() > 200 { rx_s0.slice(0, 200) } else { rx_s0 }
+        err_msg = Some("P1-4: spectator did not receive initial SCREEN (len=" + rx_s0.length().to_string() + ", frames=" + r4_decode_stream_frames(rx_s0).length().to_string() + ", head=" + preview + ")")
+        tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      // R11 P2-1: Dual-viewer STATE frame must report typing & looking viewer names.
+      if !rx_s0.contains("\"typing\":\"alice-r5\"") || !rx_s0.contains("\"looking\":[\"viewer-ro\"]") {
+        err_msg = Some("R11 P2-1: dual-viewer STATE missing typing/looking names, got: " + rx_s0)
+        tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      // Send two RESIZE frames back-to-back in a single write without waiting between them!
+      let r1 = terminals_proto::TerminalSize::{ cols: 92, rows: 26 }.to_json()
+      let r2 = terminals_proto::TerminalSize::{ cols: 112, rows: 34 }.to_json()
+      let back_to_back = host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, r1) +
+      host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, r2)
+      let _ = tcp_write(w, fd_a, back_to_back)
+      let rx_s1 = r4_read_more(w, fd_spec, rx_s0, 3000, fn(s : String) -> Bool {
+        let frames = r4_decode_stream_frames(s)
+        let mut saw_112 = false
+        let mut screen_after_112 = false
+        for item in frames {
+          let (k, payload) = item
+          if k == host_connects::TERM_KIND_STATE && payload.contains("\"cols\":112") && payload.contains("\"rows\":34") {
+            saw_112 = true
+          } else if saw_112 && k == host_connects::TERM_KIND_SCREEN {
+            screen_after_112 = true
+          }
+        }
+        saw_112 && screen_after_112
+      })
+      let frames_after = r4_decode_stream_frames(rx_s1)
+      let mut got_112 = false
+      let mut got_screen_after_112 = false
+      for item in frames_after {
+        let (k, payload) = item
+        if k == host_connects::TERM_KIND_STATE && payload.contains("\"cols\":112") && payload.contains("\"rows\":34") {
+          got_112 = true
+        } else if got_112 && k == host_connects::TERM_KIND_SCREEN {
+          got_screen_after_112 = true
+        }
+      }
+      if !got_112 || !got_screen_after_112 {
+        err_msg = Some("P1-4: back-to-back RESIZE did not deliver latest 112x34 STATE+SCREEN")
+        tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      // R12: Both GET list and `terminals` SSE events must reflect live 112x34 + typing/looking + chat + at.
+      match http_req_all(w, port, req_list) {
+        Ok(resp) => if !resp.contains("\"cols\":112") || !resp.contains("\"rows\":34") || !resp.contains("\"typing\":\"alice-r5\"") || !resp.contains("\"looking\":[\"viewer-ro\"]") || !resp.contains("\"chat\":\"c-r12-chat\"") || !resp.contains("\"at\":") {
+          err_msg = Some("R12: GET list did not reflect live 112x34/typing/looking/chat/at: " + resp)
+          tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+        }
+        Err(e) => { err_msg = Some("R12: list after resize failed: " + e); tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
+      }
+      let mut saw_live_ev = false
+      for item in term_events.drain() {
+        let (ws, body) = item
+        if ws == "ws-r5" && body.contains("\"cols\":112") && body.contains("\"rows\":34") && body.contains("\"typing\":\"alice-r5\"") && body.contains("\"looking\":[\"viewer-ro\"]") && body.contains("\"chat\":\"c-r12-chat\"") {
+          saw_live_ev = true
+        }
+      }
+      if !saw_live_ev {
+        err_msg = Some("R12: missing live 112x34+typing/looking terminals event")
+        tcp_close(w, fd_spec); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      tcp_close(w, fd_spec)
+      // ── (3b) R7 P1-2: Control socket replacement/EOF while runner stays alive must preserve metadata! ──
+      let live_manifest = fs_read(w, data_dir + "/run/runners/" + live_term_id + ".json").unwrap_or("")
+      let live_sock_path = r5_extract_json_str(live_manifest, "socket")
+      if live_sock_path == "" {
+        err_msg = Some("R7 P1-2: could not parse socket from manifest: " + live_manifest)
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      // Attaching a second direct socket to the runner replaces & EOFs Hub 1's control socket
+      // while the runner process and shell remain alive.
+      let probe_fd = hc_runner_connect(live_sock_path.as_cstr(), 0)
+      if probe_fd < 0 {
+        err_msg = Some("R7 P1-2: probe connect to live runner socket failed")
+        tcp_close(w, fd_a); host_runtime::cancel(http_tok); return
+      }
+      let attach_line = "{\"op\":\"attach\"}\n"
+      let _ = hc_runner_write(probe_fd, attach_line.as_cstr(), attach_line.length())
+      sleep_ms(w, 50)
+      let _ = hc_fs_close_root(probe_fd)
+      // Detach fd_a (last view leaves Hub 1) and assert metadata file is STILL preserved on disk,
+      // while Hub 1's active Connects terminal list no longer exposes the detached terminal (R9 P2-1)!
+      tcp_close(w, fd_a)
+      sleep_ms(w, 100)
+      if !fs_exists(w, data_dir + "/run/terminals/" + live_term_id + ".json") {
+        err_msg = Some("R7 P1-2: control socket disconnect deleted metadata of still-live runner!")
+        host_runtime::cancel(http_tok); return
+      }
+      if h.list_terminals("ws-r5").to_json().contains(live_term_id) {
+        err_msg = Some("R9 P2-1: Hub 1 list_terminals still contains detached " + live_term_id)
+        host_runtime::cancel(http_tok); return
+      }
+      let mut saw_empty_ev = false
+      for item in term_events.drain() {
+        let (ws, body) = item
+        if ws == "ws-r5" && body == "{\"terminals\":[]}" { saw_empty_ev = true }
+      }
+      term_events.close()
+      if !saw_empty_ev {
+        err_msg = Some("R12: missing empty terminals event after detach")
+        host_runtime::cancel(http_tok); return
+      }
+
+      // ── (4) P2-3: Default cwd = head.cwd ?? chat_dir(chat) ?? $HOME ──
+      let head_chat = terminals_proto::TerminalHead::{
+        terminal: terminals_proto::TerminalHeadInner::{
+          cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: None, chat: Some("c-r5-test"),
+        },
+      }.to_json()
+      let fd_chat = tcp_connect(w, "127.0.0.1", port)
+      if fd_chat < 0 { err_msg = Some("r5 connect fd_chat failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_chat, "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_chat + "\n")
+      let _ = tcp_set_nonblock(w, fd_chat, true)
+      let rx_chat = hub_read_until(w, fd_chat, "\"types\":true", 30)
+      if !rx_chat.contains(chat_ws) {
+        err_msg = Some("P2-3: chat_dir cwd fallback failed, got: " + rx_chat)
+        tcp_close(w, fd_chat); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_chat, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd_chat, "\"ended\":", 20)
+      tcp_close(w, fd_chat)
+
+      let home_dir = env_get(w, "HOME").unwrap_or("/")
+      let head_home = terminals_proto::TerminalHead::{
+        terminal: terminals_proto::TerminalHeadInner::{
+          cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: None, chat: None,
+        },
+      }.to_json()
+      let fd_home = tcp_connect(w, "127.0.0.1", port)
+      if fd_home < 0 { err_msg = Some("r5 connect fd_home failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_home, "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_home + "\n")
+      let _ = tcp_set_nonblock(w, fd_home, true)
+      let rx_home = hub_read_until(w, fd_home, "\"types\":true", 30)
+      if !rx_home.contains(home_dir) {
+        err_msg = Some("P2-3: $HOME cwd fallback failed (expected " + home_dir + "), got: " + rx_home)
+        tcp_close(w, fd_home); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_home, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd_home, "\"ended\":", 20)
+      tcp_close(w, fd_home)
+
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    tcp_close(w, listener)
+  })
+  let _ = unsetenv("STILLFAIL_MESH_FRONT".as_cstr())
+  if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
+
+  // ── (4b) R7 P1-1: CommitNew metadata persist failure fails closed (503) & closes sock_fd once ──
+  let bad_dir = base + "/hub_r7_bad_meta"
+  let _ = fs_mkdir_p(w, bad_dir + "/run")
+  let _ = fs_write(w, bad_dir + "/run/terminals", "not-a-dir")
+  let _ = host_connects::with_connects(w, bad_dir, "", fn(h_bad : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r7 bad_meta tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_bad = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h_bad.clone(), viewer_bad)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() == Some(true) {
+        let req_bad = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+        match http_req_all(w, port, req_bad) {
+          Ok(resp) => if !resp.contains("503") {
+            err_msg = Some("R7 P1-1: expected 503 on metadata persist failure, got: " + resp)
+          }
+          Err(e) => { err_msg = Some("R7 P1-1: http_req_all failed: " + e) }
+        }
+      }
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h_bad.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
+
+  // ── (4c) R9/R10 P1-1: spawn_term_runner kills BOTH pty_pgid (separate session) and runner_pid on connect failure ──
+  let bad_conn_dir = base + "/hub_r9_bad_conn"
+  let _ = fs_mkdir_p(w, bad_conn_dir)
+  let mock_runner = bad_conn_dir + "/mock-runner.sh"
+  let runner_pid_file = bad_conn_dir + "/runner.pid"
+  let pty_pid_file = bad_conn_dir + "/pty.pid"
+  let mock_script = "#!/bin/sh\npython3 -c 'import os,subprocess,sys; p=subprocess.Popen([\"sleep\",\"30\"],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); open(sys.argv[1],\"w\").write(str(p.pid))' \"" + pty_pid_file + "\"\nsleep 30 </dev/null >/dev/null 2>&1 &\nrp=$!\necho \"$rp\" > \"" + runner_pid_file + "\"\npp=$(cat \"" + pty_pid_file + "\")\nprintf '{\"ready\":true,\"socket\":\"%s/nonexistent.sock\",\"runner\":%d,\"pid\":%d,\"pgid\":%d}\\n' \"" + bad_conn_dir + "\" \"$rp\" \"$pp\" \"$pp\"\n"
+  let _ = fs_write(w, mock_runner, mock_script)
+  let _ = chmod(mock_runner.as_cstr(), 493)
+  let prev_runner = env_get(w, "STILLFAIL_RUNNER").unwrap_or("")
+  let _ = setenv("STILLFAIL_RUNNER".as_cstr(), mock_runner.as_cstr(), 1)
+  let _ = host_connects::with_connects(w, bad_conn_dir, "", fn(h_bc : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r9 bad_conn tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_bc = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h_bc.clone(), viewer_bc)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() == Some(true) {
+        let req_bc = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+        match http_req_all(w, port, req_bc) {
+          Ok(resp) => if !resp.contains("503") {
+            err_msg = Some("R10 P1-1: expected 503 on failed runner connect, got: " + resp)
+          }
+          Err(e) => { err_msg = Some("R10 P1-1: http_req_all failed: " + e) }
+        }
+      }
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h_bc.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  if prev_runner != "" {
+    let _ = setenv("STILLFAIL_RUNNER".as_cstr(), prev_runner.as_cstr(), 1)
+  } else {
+    let _ = unsetenv("STILLFAIL_RUNNER".as_cstr())
+  }
+  let orphan_runner = atoi(fs_read(w, runner_pid_file).unwrap_or("").trim().as_cstr())
+  let orphan_pty = atoi(fs_read(w, pty_pid_file).unwrap_or("").trim().as_cstr())
+  if orphan_runner <= 1 || orphan_pty <= 1 || orphan_runner == orphan_pty {
+    return Err("R10 P1-1: mock runner did not record distinct runner/pty pids")
+  }
+  let mut killed_ok = false
+  for _ in 0..<25 {
+    if hc_pid_gone(orphan_runner) != 0 && hc_pid_gone(orphan_pty) != 0 { killed_ok = true; break }
+    sleep_ms(w, 10)
+  }
+  if !killed_ok {
+    return Err("R10 P1-1: leaked runner_pid=" + orphan_runner.to_string() + " or pty_pgid=" + orphan_pty.to_string())
+  }
+  if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
+
+  // ── (5) P1-3: Restart Hub 2 on same data_dir -> adopts `live_term_id`, rejects `ended_term_id` (404) ──
+  let _ = host_connects::with_connects(w, data_dir, "", fn(h2 : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r5 restart tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_of2 = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h2.clone(), viewer_of2)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() != Some(true) {
+        err_msg = Some("r5 restart host_http failed")
+        host_runtime::cancel(http_tok)
+        return
+      }
+      // Adopted live terminal must be in `list_terminals("ws-r5")` and reconnectable!
+      if !h2.list_terminals("ws-r5").to_json().contains(live_term_id) {
+        err_msg = Some("P1-3: Hub 2 list_terminals missing adopted " + live_term_id)
+        host_runtime::cancel(http_tok); return
+      }
+      // R6 P2-1: Read-only reconnect to adopted terminal (opened 80x24, resized 112x34 before restart)
+      // must sync real PTY size from runner SCREEN and broadcast STATE(112x34)!
+      let fd_ro2 = tcp_connect(w, "127.0.0.1", port)
+      if fd_ro2 < 0 { err_msg = Some("r6 connect fd_ro2 failed"); host_runtime::cancel(http_tok); return }
+      let req_ro2 = "POST /admin/api/terminals/" + live_term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: ro\r\n\r\n" + head_ro + "\n"
+      let _ = tcp_write(w, fd_ro2, req_ro2)
+      let _ = tcp_set_nonblock(w, fd_ro2, true)
+      let rx_ro2 = hub_read_until(w, fd_ro2, "\"cols\":112", 30)
+      tcp_close(w, fd_ro2)
+      if !rx_ro2.contains("\"cols\":112") || !rx_ro2.contains("\"rows\":34") {
+        err_msg = Some("R6 P2-1: adopted terminal did not sync STATE(112x34) from SCREEN, got: " + rx_ro2)
+        host_runtime::cancel(http_tok); return
+      }
+
+      // Reconnect controlling viewer with 112x34 and verify `stty size` matches `34 112`.
+      let head_rw_112 = terminals_proto::TerminalHead::{
+        terminal: terminals_proto::TerminalHeadInner::{
+          cols: 112, rows: 34, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+        },
+      }.to_json()
+      let fd_adopt = tcp_connect(w, "127.0.0.1", port)
+      if fd_adopt < 0 { err_msg = Some("r5 connect fd_adopt failed"); host_runtime::cancel(http_tok); return }
+      let req_adopt = "POST /admin/api/terminals/" + live_term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw_112 + "\n"
+      let _ = tcp_write(w, fd_adopt, req_adopt)
+      let _ = tcp_set_nonblock(w, fd_adopt, true)
+      let rx_ad = hub_read_until(w, fd_adopt, "\"types\":true", 30)
+      if !rx_ad.contains("\"types\":true") || !rx_ad.contains("\"cols\":112") || !rx_ad.contains("\"rows\":34") {
+        err_msg = Some("P1-3/P2-1: failed to attach to adopted terminal with 112x34: " + rx_ad)
+        tcp_close(w, fd_adopt); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_adopt, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf 'ADOPTED_ALIVE:%s\\n' \"$(stty size)\"\n"))
+      let ad_out = hub_read_until(w, fd_adopt, "ADOPTED_ALIVE:34 112", 30)
+      if !ad_out.contains("ADOPTED_ALIVE:34 112") {
+        err_msg = Some("P1-3/P2-1: adopted terminal stty size mismatch: " + ad_out)
+        tcp_close(w, fd_adopt); host_runtime::cancel(http_tok); return
+      }
+      tcp_close(w, fd_adopt)
+
+      // Ended terminal must return 404 on Hub 2!
+      let ended_req = "POST /admin/api/terminals/" + ended_term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+      match http_req_all(w, port, ended_req) {
+        Ok(resp) => if !resp.contains("404") { err_msg = Some("P1-3: expected 404 for ended terminal after restart, got: " + resp) }
+        Err(e) => { err_msg = Some(e) }
+      }
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h2.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}

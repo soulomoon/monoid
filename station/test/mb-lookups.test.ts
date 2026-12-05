@@ -1,4 +1,4 @@
-// The MoonBit builders of a large old store's per-chat lookups (station/mb, src/lookups) prepare them as
+// The reader's builders of a large old store's per-chat lookups (stillfail-pion) prepare them as
 // `closedCardsStep` and `peopleSinceStep` do: the same schema, and for the same chats, batch by batch, the same answers
 // and the same tables, with the station writing meanwhile; a small store gets the same native index.
 import assert from "node:assert/strict";
@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { closedCardsStep } from "./reference/backfill/legacy-closed-cards.ts";
 import { peopleSinceStep } from "./reference/backfill/legacy-people-since.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 type Kind = { role: string; step: typeof closedCardsStep; prefix: string; native: string };
 const kinds: Kind[] = [
@@ -64,8 +64,8 @@ function tables(store: Store, k: Kind): string {
 }
 
 for (const k of kinds) for (const small of [false, true]) {
-  test(`the MoonBit builder prepares ${k.role} as the TypeScript does${small ? " (a small store: the native index)" : ""}`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's builder prepares ${k.role} as the TypeScript does${small ? " (a small store: the native index)" : ""}`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(small), mb = old(small);
     const builder = new MbProcess(binary!, ["--builder", k.role, "--db", mb.path]);
     try {

@@ -1,0 +1,309 @@
+import "base_codec"
+import "host_passwords"
+import "station_sys"
+import "host_http"
+import "net"
+import "host_runtime"
+import "json"
+
+enum Control { Signal; ChannelReady; Directory; Previous }
+
+fn supervise(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : Int, token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication]) -> Result[Unit, String] {
+  let r : host_runtime::Reactor[Control] = host_runtime::Reactor::open(w, token)?
+  let res = supervise_with(w, data, dir, ver, mcp, api, control, signals, watch, r, token, events)
+  r.close(w)
+  res
+}
+
+fn supervise_with(w : World, data : String, dir : String, ver : String, mcp : Int, api : Int, control : Launcher, signals : Int, watch : Int, r : host_runtime::Reactor[Control], token : host_runtime::CancelToken, events : host_runtime::Mailbox[host_http::Publication]) -> Result[Unit, String] {
+  if !r.add(w,watch,Directory,net::EV_READ) || !r.add(w, signals, Signal, net::EV_READ) || (control.fd >= 0 && !r.add(w, control.fd, ChannelReady, net::EV_READ)) { return Err("cannot watch launcher") }
+  let pid = getpid().to_string()
+  let (admin_port, mcp_port) = (tcp_local_port(w, api), tcp_local_port(w, mcp))
+  let a = shown_port(admin_port, control.shown_admin).to_string()
+  let m = shown_port(mcp_port, control.shown_mcp).to_string()
+  fs_write_atomic_bytes(dir + "/ports.json", ("{\"admin\":" + a + "}").to_bytes())?
+  control.ports_id = file_id(dir + "/ports.json")
+  fs_write_atomic_bytes(dir + "/hub.json", ("{\"pid\":" + pid + "}").to_bytes())?
+  fs_write_atomic_bytes(dir + "/health.json", health(w,pid,ver).to_bytes())?
+  fs_write_atomic_bytes(dir + "/mcp.json", ("{\"port\":" + m + "}").to_bytes())?
+  control.mcp_id = file_id(dir + "/mcp.json")
+  host_clear_watch(watch)
+  answer_requests(w,data,dir)
+  // (as the Node station says it: what its agents and the side tests find the door by)
+  io_eprintln(w, "agents' door open url=http://127.0.0.1:" + m + "/mcp")
+  if control.fd >= 0 {
+    if control.announce(w,ver).is_err() || control.serving(w, admin_port, mcp_port).is_err() { return Ok(()) }
+  }
+  if !events.send(host_http::Publication::{name: "ready", data: "{\"pid\":" + pid + "}"}) { return if host_runtime::cancelled(token) { Ok(()) } else { Err("events actor exited") } }
+  let mut next_heartbeat = clock_monotonic_us() + 1000000L
+  while true {
+    let left = next_heartbeat - clock_monotonic_us()
+    if left <= 0L {
+      let update = health(w, pid,ver)
+      fs_write_atomic_bytes(dir + "/health.json", update.to_bytes())?
+      host_clear_watch(watch)
+      answer_requests(w,data,dir)
+      if !events.send(host_http::Publication::{name: "health", data: update}) { return if host_runtime::cancelled(token) { Ok(()) } else { Err("events actor exited") } }
+      if control.fd >= 0 { let ping = "{\"heartbeat\":true}\n"; if tcp_write(w,control.fd,ping) != ping.length() { return Ok(()) } }
+      next_heartbeat = clock_monotonic_us() + 1000000L
+      continue
+    }
+    for event in r.wait(w, ((left + 999L) / 1000L).to_int())? {
+      match event {
+        Cancelled => return Ok(())
+        Source(Signal, _) => return Ok(())
+        Source(ChannelReady, _) => if !control.read(w, data, dir)? { return Ok(()) }
+        Source(Directory, _) => { host_clear_watch(watch); answer_requests(w,data,dir) }
+        Source(Previous, _) => ()
+        Timeout => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+extern "C" fn host_watch_dir(path : Ptr) -> Int
+extern "C" fn host_clear_watch(fd : Int) -> Unit
+extern "C" fn host_owner_fd(pid : Int) -> Int
+extern "C" fn host_file_id(path : Ptr) -> Int64
+
+struct Launcher {
+  fd : Int
+  mut pending : String
+  mut ready : Bool
+  carried : Mutex[json::JsonValue]
+  // (which files ports.json and mcp.json were as this process wrote them, -1 before: leave_run's)
+  mut ports_id : Int64
+  mut mcp_id : Int64
+  // Windows' launcher's own ports (`--launcher-ports <mcp>,<admin>`, -1 without): it keeps the listening sockets and
+  // carries each connection to the ports this process listens on and tells it (run_windows.rs, launcher.ts `ports`),
+  // so run/, the agents and a request's authority have the launcher's.
+  shown_mcp : Int
+  shown_admin : Int
+  mut passwords : Option[host_passwords::PasswordsService]
+  // The updates, which answer what `stillfail-station channel` and `replace --wait` ask (updates.ts `answerChannelAsk`).
+  mut updates : Option[host_upkeep::UpdatesDoor]
+}
+
+// `--launcher-ports <mcp>,<admin>`, both above 0, else none (-1, -1), as launcher.ts and station_ops read it.
+fn launcher_ports(given : Option[String]) -> (Int, Int) {
+  let parts = match given { Some(v) => v.split(","); None => return (-1, -1) }
+  if parts.length() != 2 { return (-1, -1) }
+  let port = fn(s : String) -> Int {
+    if s.length() == 0 || s.length() > 5 { return -1 }
+    let mut n = 0
+    for i in 0..<s.length() {
+      let d = s.code_unit_at(i) - 48
+      if d < 0 || d > 9 { return -1 }
+      n = n * 10 + d
+    }
+    if n > 0 && n <= 65535 { n } else { -1 }
+  }
+  let (m, a) = (port(parts[0]), port(parts[1]))
+  if m > 0 && a > 0 { (m, a) } else { (-1, -1) }
+}
+
+// The port told as this door's: the launcher's where it holds one, else the one listened on.
+fn shown_port(actual : Int, given : Int) -> Int { if given > 0 { given } else { actual } }
+
+// Where this process listens, told the launcher (which carries its own ports' connections there on Windows).
+fn Launcher::serving(self : Launcher, w : World, admin : Int, mcp : Int) -> Result[Unit,String] {
+  let lines = serving_lines(admin, mcp)
+  if self.fd >= 0 && tcp_write(w, self.fd, lines) != lines.length() { Err("launcher disconnected") } else { Ok(()) }
+}
+
+fn serving_lines(admin : Int, mcp : Int) -> String {
+  "{\"serving\":\"admin\",\"port\":" + admin.to_string() + "}\n{\"serving\":\"mcp\",\"port\":" + mcp.to_string() + "}\n"
+}
+
+fn default_carried() -> json::JsonValue {
+  obj([
+    json::field("live.plans", json::JsonValue::JArr([])),
+    json::field("live.tails", json::JsonValue::JArr([])),
+    json::field("vault", obj([])),
+  ])
+}
+
+/// P2-1: Strip the `"passwords"` field from the launcher's carried object once imported so
+/// decrypted grant secrets and box private keys are never retained in `self.carried`.
+fn strip_passwords_field(v : json::JsonValue) -> json::JsonValue {
+  match v {
+    JObj(fs) => {
+      let kept : Array[json::JsonField] = []
+      for f in fs {
+        if f.key != "passwords" { kept.push(f) }
+      }
+      obj(kept)
+    }
+    _ => v
+  }
+}
+
+fn apply_carried_passwords(w : World, pw : host_passwords::PasswordsService, carried : json::JsonValue) -> Unit {
+  match field_value(carried, "passwords") {
+    JObj(fs) => match base_codec::json_parse(json::stringify(obj(fs))) {
+      Ok(bj) => pw.carry_json(bj, clock_now_ms(w) / 1000L)
+      Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+fn Launcher::attach_passwords(self : Launcher, w : World, pw : host_passwords::PasswordsService) -> Unit {
+  self.passwords = Some(pw)
+  let cur = self.carried.lock()
+  apply_carried_passwords(w, pw, cur)
+  self.carried.set(strip_passwords_field(cur))
+  self.carried.unlock()
+}
+
+fn Launcher::announce(self : Launcher, w : World, ver : String) -> Result[Unit,String] {
+  if self.ready { return Ok(()) }
+  self.say(w,"{\"ready\":true,\"version\":\"" + ver + "\"}")?
+  self.ready = true
+  Ok(())
+}
+
+fn Launcher::say(self : Launcher, w : World, text : String) -> Result[Unit,String] {
+  let line = text + "\n"
+  if self.fd >= 0 && tcp_write(w,self.fd,line) != line.length() { Err("launcher disconnected") } else { Ok(()) }
+}
+
+fn Launcher::read(self : Launcher, w : World, data : String, dir : String) -> Result[Bool,String] {
+  let chunk = tcp_read(w,self.fd,8192)
+  if chunk == "" { return Ok(false) }
+  let lines = (self.pending + chunk).split("\n")
+  self.pending = lines[lines.length()-1]
+  if self.pending.length() > 8388608 { return Err("oversized launcher message") }
+  for i in 0..<lines.length()-1 {
+    if lines[i] == "" { continue }
+    let m = json::parse(lines[i])?
+    match string_field(m,"op") {
+      "stop" => return Ok(false)
+      "hup" => if data != "" && dir != "" { match self.updates { Some(u) => { heap_request(w, dir); u.hup() }; None => answer_requests(w, data, dir) } }
+      "handover" => {
+        let cur = self.carried.lock()
+        let out_val = match (self.passwords, cur) {
+          (Some(pw), JObj(fs)) => {
+            let merged : Array[json::JsonField] = []
+            for f in fs {
+              if f.key != "passwords" { merged.push(f) }
+            }
+            // P1-1 & P1-4: freeze passwords service before exporting; omit `"passwords"` when empty.
+            match pw.freeze_for_handover(clock_now_ms(w) / 1000L) {
+              Some(pw_j) => match json::parse(base_codec::json_stringify(pw_j)) {
+                Ok(pv) => merged.push(json::field("passwords", pv))
+                Err(_) => ()
+              }
+              None => ()
+            }
+            obj(merged)
+          }
+          _ => cur
+        }
+        let out = json::stringify(obj([json::field("carry", out_val)]))
+        self.carried.unlock()
+        self.say(w, out)?
+        return Ok(false)
+      }
+      "drain" => self.say(w,"{\"drained\":\"idle\"}")?
+      "carried" => match field_value(m,"carried") {
+        JObj(fs) => {
+          let carried_obj = obj(fs)
+          let _ = self.carried.lock()
+          match self.passwords {
+            Some(pw) => {
+              apply_carried_passwords(w, pw, carried_obj)
+              self.carried.set(strip_passwords_field(carried_obj))
+            }
+            None => self.carried.set(carried_obj)
+          }
+          self.carried.unlock()
+        }
+        _ => return Err("invalid handover data")
+      }
+      _ => ()
+    }
+  }
+  Ok(true)
+}
+
+fn owner(w : World, path : String) -> Int {
+  let m = read_object(w,path).unwrap_or(obj([]))
+  let pid = json::as_int(field_value(m,"pid")).unwrap_or(0L)
+  if pid > 0L && pid <= 2147483647L && host_pid_alive(pid.to_int()) == 1 { pid.to_int() } else { 0 }
+}
+
+fn try_acquire(w : World, dir : String, standalone : Bool) -> Int {
+  let lock = host_run_lock(dir.as_cstr())
+  if lock < 0 { return lock }
+  if owner(w,dir + "/hub.json") > 0 || (standalone && owner(w,dir + "/station.json") > 0) { tcp_close(w,lock); return -2 }
+  lock
+}
+
+fn acquire(w : World, dir : String, ver : String, control : Launcher, signals : Int, watch : Int) -> Result[Int,String] {
+  let standalone = control.fd < 0
+  let lock = try_acquire(w,dir,standalone)
+  if lock == -1 { return Err("cannot lock run directory") }
+  if lock >= 0 || standalone { return Ok(lock) }
+  let r : host_runtime::Reactor[Control] = host_runtime::Reactor::open(w,host_runtime::CancelToken::new())?
+  if control.announce(w,ver).is_err() { r.close(w); return Ok(-3) }
+  let result = wait_for_owner(w,dir,control,signals,watch,r)
+  r.close(w)
+  result
+}
+
+fn wait_for_owner(w : World, dir : String, control : Launcher, signals : Int, watch : Int, r : host_runtime::Reactor[Control]) -> Result[Int,String] {
+  if !r.add(w,signals,Signal,net::EV_READ) || !r.add(w,watch,Directory,net::EV_READ) || !r.add(w,control.fd,ChannelReady,net::EV_READ) { return Err("cannot watch previous station") }
+  control.say(w,"{\"taking\":true}")?
+  let mut next_taking = clock_monotonic_us() + 5000000L
+  while true {
+    let old = host_owner_fd(owner(w,dir + "/hub.json"))
+    if old >= 0 && !r.add(w,old,Previous,net::EV_READ) { tcp_close(w,old); return Err("cannot watch owner pid") }
+    let lock = try_acquire(w,dir,false)
+    // Without a pidfd the lock can become free without a directory event.
+    let retry_ms = if old < 0 { 50 } else { 5000 }
+    let batch = if lock == -2 { r.wait(w,retry_ms) } else { Ok([]) }
+    if old >= 0 { r.remove(w,old); tcp_close(w,old) }
+    if lock == -1 { return Err("cannot lock run directory") }
+    if lock >= 0 { return Ok(lock) }
+    for event in batch? {
+      match event {
+        Source(ChannelReady,_) => if !control.read(w, "", dir)? { return Ok(-3) }
+        Source(Signal,_) => return Ok(-3)
+        Source(Directory,_) => host_clear_watch(watch)
+        Timeout => if clock_monotonic_us() >= next_taking {
+          control.say(w,"{\"taking\":true}")?
+          next_taking = clock_monotonic_us() + 5000000L
+        }
+        _ => ()
+      }
+    }
+  }
+  Err("takeover ended")
+}
+
+fn file_id(path : String) -> Int64 { host_file_id(path.as_cstr()) }
+
+fn pid_in(path : String) -> Int64 {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => match base_codec::json_get(j, "pid") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => -1L }
+      Err(_) => -1L
+    }
+    Err(_) => -1L
+  }
+}
+
+// What this process wrote in run/ goes as it stops, and only what is still its own: a station taking over writes its
+// own before this one has gone (a Node one renames its status.sock in and writes ports.json as it starts, hub.json as
+// it takes the sessions up), and the launcher's ports.json, its port, stays for the next (as Node leaves it). hub.json
+// and health.json are this process's by the pid they name (sessions/agents.ts), the rest by which file it wrote (`host_file_id`).
+fn leave_run(dir : String, pid : Int64, control : Launcher, status_id : Int64) -> Unit {
+  let gone = fn(name : String, mine : Bool) -> Unit { if mine { let _ = station_sys::unlink(dir + "/" + name) } }
+  gone("status.sock", status_id >= 0L && file_id(dir + "/status.sock") == status_id)
+  gone("health.json", pid_in(dir + "/health.json") == pid)
+  gone("mcp.json", control.mcp_id >= 0L && file_id(dir + "/mcp.json") == control.mcp_id)
+  gone("ports.json", control.fd < 0 && control.ports_id >= 0L && file_id(dir + "/ports.json") == control.ports_id)
+  gone("hub.json", pid_in(dir + "/hub.json") == pid)
+}

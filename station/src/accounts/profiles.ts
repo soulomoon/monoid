@@ -17,6 +17,7 @@ import { claudeOAuthToken, claudeToken as tokenOf } from "./oauth.ts";
 import { CONSOLE, RenewRefused } from "./console.ts";
 import { CURSOR, type CursorUrls, cursorMe, cursorModels, readCursor } from "./cursor.ts";
 import { type DevinFusion, devinCatalog, devinData } from "../agents/devin.ts";
+import { isLegacyMacKiro, kiroData, kiroHome, kiroListedModels, kiroMacAuthHome, type KiroMethod, kiroWhoami, noteKiroAccount, prepareKiroMacAuthHome } from "../agents/kiro.ts";
 import { AGY_FILE_TOKENS, agyHome, agyPlanIn, agyTakeBack, agyToken, agyTokenReady, noteAgyEmail } from "../agents/agy.ts";
 import { platform } from "../platform/index.ts";
 import { profileFetch } from "../ops/agent-env.ts";
@@ -32,6 +33,9 @@ export type ProfileCheck = {
   decision?: Capability;
   /// The subscription tier as reported by its login; absent when the runtime does not say.
   plan?: string;
+  /// The plan (lower case) its `models` were read under, where a subscription's allowance or login named one: an
+  /// allowance naming another has them read again (accounts/index.ts `tierStale`).
+  modelsPlan?: string;
   /// runtime → model → reasoning levels, as the runtime reports them.
   modelEfforts?: Record<string, Record<string, string[]>>;
   /// runtime → model → its own reasoning level, where the runtime says one.
@@ -50,10 +54,27 @@ export type ProfileCheck = {
   checkedAt: number;
 };
 
+/// What a window is, for a core to name in its viewer's language (client/core-ts/src/format.ts `windowNameFor`):
+/// a few hours' or days' (`rolling`, its length in `minutes`), a week's, a month's, a trial's, a bonus's, a plain limit,
+/// or premium requests.
+export type QuotaWindowKind = "rolling" | "weekly" | "monthly" | "trial" | "bonus" | "limit" | "premium";
+
+/// `label`: its name in Chinese, as cores from before `kind` read it (format.ts `windowName`).
+/// `kind`, `group`: what it is and whose (a model's or a pool's: Opus, Gemini), where the station knows.
 /// `minutes`: how long the window is, where known (the pool weighs what is left by how soon it is lost).
 /// `scope`: the one model it is the allowance of (its series as the provider names it: Fable).
-export type QuotaWindow = { label: string; usedPercent: number; resetsAt: number | null; minutes?: number | null; scope?: string };
-export type QuotaCredits = { hasCredits: boolean; unlimited: boolean; balance: string | null };
+export type QuotaWindow = {
+  label: string;
+  kind?: QuotaWindowKind;
+  group?: string;
+  usedPercent: number;
+  resetsAt: number | null;
+  minutes?: number | null;
+  scope?: string;
+};
+/// `overage`: past its included allowance the provider bills further use to a budget the account turned on (Copilot's
+/// additional budget), so a used-up window does not stop it; the provider's own refusal does, as for credits.
+export type QuotaCredits = { hasCredits: boolean; unlimited: boolean; balance: string | null; overage?: boolean };
 
 /// How much of a profile's allowance is used, where the provider says.
 export type ProfileQuota = {
@@ -78,6 +99,9 @@ export type ProfileQuota = {
   extraUsage?: boolean;
   detail: string | null;
   checkedAt: number;
+  /// Its windows are what Claude Code told as a turn ran (`rate_limit_event`: a `claude setup-token` login's, which
+  /// cannot ask /api/oauth/usage), not read from the provider: when they were last seen. Never on what was read.
+  seenAt?: number;
   /// Asked with a login that turned out to be over: its profile's check is updated. Not kept in the allowance.
   signedOut?: boolean;
   /// Asked and not answered: the provider was not reached, gave no answer in time, or was itself in trouble (429, a
@@ -117,6 +141,8 @@ export type Urls = {
   agyQuotaProduction?: string;
   /// Command Code's API (its key tried at chat completions: checkApi); its real one when not given.
   commandCode?: string;
+  /// Kiro / CodeWhisperer quota endpoint override for tests (`https://q.<region>.amazonaws.com` when not given).
+  kiroApi?: string;
 };
 
 export const URLS: Urls = {
@@ -143,6 +169,8 @@ export function accessKinds(runtime: Runtime): AccessKind[] {
   if (runtime === "cursor") return ["subscription", "env"];
   // Devin: a Devin account signed in to, or its own variables (WINDSURF_API_KEY).
   if (runtime === "devin") return ["subscription", "env"];
+  // Kiro: a Kiro account signed in to, or its own variables (KIRO_API_KEY).
+  if (runtime === "kiro") return ["subscription", "env"];
   return ["subscription", "opencode-go", "api-provider", "env"];
 }
 
@@ -170,7 +198,7 @@ export const runtimesFor = (access: Json, runtime: unknown): Runtime[] => profil
 /// None for DeepSeek Harness, which has no subscription here. One on the machine's own login (`machine`) is signed in
 /// where the machine's is, its usual home (machine-logins.ts): its own home holds no login, so signing that in changes
 /// nothing it uses.
-export const loginCommand = (runtime: Runtime | undefined, home: string, machine = false) =>
+export const loginCommand = (runtime: Runtime | undefined, home: string, machine = false, os: string = platform.os) =>
   runtime === undefined ? ""
   : machine ? (runtime === "claude" ? "claude auth login" : runtime === "codex" ? "codex login" : "")
   : runtime === "claude" ? `CLAUDE_CONFIG_DIR=${home} claude auth login`
@@ -178,6 +206,7 @@ export const loginCommand = (runtime: Runtime | undefined, home: string, machine
   : runtime === "grok" ? `GROK_HOME=${join(home, "grok")} grok login --device-auth`
   : runtime === "devin" ? `XDG_DATA_HOME=${devinData(home)} devin auth login --force-manual-token-flow`
   : runtime === "agy" ? `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=${AGY_FILE_TOKENS.AGY_CLI_FORCE_FILE_TOKEN_STORAGE} SSH_CLIENT='${AGY_FILE_TOKENS.SSH_CLIENT}' HOME=${agyHome(home)} agy`
+  : runtime === "kiro" ? (os === "macos" ? `HOME=${kiroMacAuthHome(home)} KIRO_HOME=${kiroHome(home)} kiro-cli login --use-device-flow` : `XDG_DATA_HOME=${kiroData(home)} KIRO_HOME=${kiroHome(home)} kiro-cli login --use-device-flow`)
   : runtime === "copilot" ? ""
   : "";
 
@@ -209,6 +238,8 @@ export type CheckOptions = {
   recheck?: boolean;
   /// The installed Claude Code version, sent as the User-Agent on direct Anthropic OAuth calls when known.
   claudeVersion?: string | null;
+  /// Host OS (`platform.os` by default; overridden in tests).
+  os?: string;
 };
 
 /// Whether Anthropic's answer refuses a Claude subscription's OAuth token: a revoked one is answered 401 or 403.
@@ -231,8 +262,9 @@ async function modelIds(response: Response): Promise<string[]> {
 const sorted = (list: string[]) => list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
 /// Runs a runtime's own status command, in `env` only; what it said and how it ended.
-async function statusOf(command: string, args: string[], env: Env): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  env = await withShellCommand(command, env);
+/// `lookup`: environment used for shell PATH discovery when `env` overrides `HOME` (default `env`).
+async function statusOf(command: string, args: string[], env: Env, lookup: Env = env): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  env = await withShellCommand(command, env, lookup);
   const r = await platform.runnableSoon(command, args, env as NodeJS.ProcessEnv);
   return new Promise((resolve, reject) => {
     execFile(r.file, r.args, { env: env as NodeJS.ProcessEnv, timeout: 20_000, killSignal: "SIGKILL", windowsVerbatimArguments: r.windowsVerbatimArguments }, (error, stdout, stderr) => {
@@ -298,6 +330,9 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     if (!source) return check("failed", t("station.profile.unknownProvider"), null);
     const at = endpoints(source, o.via.endpoint, o.via.protocol);
     if (!at) return check("failed", t("station.profile.addressNeeded"), null);
+    // A server the station starts for its sessions, not running now (no address given): nothing is asked of it, which
+    // would start it and load its model for a check, and it is fine as it is.
+    if (source.served && o.via.endpoint === undefined) return check("ok", t("station.profile.servedCold", { provider: source.name }), null);
     // Signed in to Kimi: a sign-in no longer renewed, or a token refused, is one to sign in again.
     if (o.login === true && o.key === "") return check("login", t("station.profile.kimiSignedOut"), null);
     if (source.id === "google-vertex") {
@@ -454,7 +489,62 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     if (plan !== null) result.plan = plan;
     return result;
   }
+  if (o.kind === "subscription" && o.runtime === "kiro") {
+    const rawExplicitHome = (o.profile?.env as Record<string, unknown> | undefined)?.HOME;
+    const explicitHome = typeof rawExplicitHome === "string" && rawExplicitHome !== "" ? rawExplicitHome : null;
+    const who = await readKiroAccount(o.home, o.env, { explicitHome, os: o.os });
+    const text = `${who.stdout}${who.stderr}`;
+    const parsed = who.parsed;
+    if (!parsed.loggedIn) {
+      if (who.code === 0 || /not logged in|not authenticated|sign in/i.test(text)) return check("login", t("station.profile.signedOut"), null);
+      throw new Error(`Command failed: kiro-cli whoami --format json\n${text.trim()}`);
+    }
+    let models: string[] = [];
+    try {
+      const listed = await statusOf("kiro-cli", ["chat", "--list-models", "--format", "json"], who.env, o.env);
+      if (listed.code === 0) models = kiroListedModels(JSON.parse(listed.stdout));
+    } catch {}
+    return check("ok", [t("station.profile.signedIn"), parsed.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), models.length > 0 ? models : null);
+  }
   return check("unknown", t("station.profile.envUnchecked"), null);
+}
+
+/// Environment for running `kiro-cli` account/probe commands against `home`.
+/// On macOS, `kiro-cli` ignores XDG_DATA_HOME / KIRO_DATA_DIR and reads `$HOME/Library/Application Support/kiro-cli/`,
+/// so `HOME` is pointed to `<home>/kiro/mac-home` (`prepareKiroMacAuthHome`) while `baseEnv` is kept for shell PATH
+/// lookup. Explicit `profile.env.HOME` is kept as given, and pre-isolation macOS profiles stay on `baseEnv.HOME`.
+async function kiroCliEnv(home: string, baseEnv: Env, o: { explicitHome?: string | null; os?: string } = {}): Promise<Env> {
+  const explicitHome = typeof o.explicitHome === "string" && o.explicitHome !== "" ? o.explicitHome : null;
+  const macHome = explicitHome === null && (o.os ?? platform.os) === "macos" && !(await isLegacyMacKiro(home, baseEnv.HOME)) ? await prepareKiroMacAuthHome(home) : null;
+  return {
+    ...baseEnv,
+    ...(explicitHome !== null ? { HOME: explicitHome } : macHome !== null ? { HOME: macHome } : {}),
+    KIRO_HOME: kiroHome(home),
+    XDG_DATA_HOME: kiroData(home),
+    KIRO_DATA_DIR: join(kiroData(home), "kiro-cli"),
+    KIRO_NO_AUTO_UPDATE: "1",
+    KIRO_DISABLE_TELEMETRY: "1",
+  };
+}
+
+/// Reads the signed-in Kiro account from `kiro-cli whoami --format json` and notes its email and sign-in method in
+/// `<home>/kiro/account.json`. Used both by `checkProfile` and right after a new Kiro sign-in completes so the new
+/// profile is named by its email at once (`kiro-cli login` only writes `data.sqlite3`, which holds no email).
+export async function readKiroAccount(
+  home: string,
+  baseEnv: Env,
+  o: { command?: string; explicitHome?: string | null; os?: string; method?: KiroMethod } = {},
+): Promise<{ code: number | null; stdout: string; stderr: string; env: Env; parsed: ReturnType<typeof kiroWhoami> }> {
+  const env = await kiroCliEnv(home, baseEnv, o);
+  const who = await statusOf(o.command ?? "kiro-cli", ["whoami", "--format", "json"], env, baseEnv);
+  const parsed = kiroWhoami(who.stdout);
+  if (parsed.loggedIn) {
+    const method = o.method ?? parsed.method;
+    if (parsed.email !== null || method !== null) {
+      await noteKiroAccount(home, { ...(parsed.email !== null ? { email: parsed.email } : {}), ...(method !== null ? { method } : {}) }).catch(() => {});
+    }
+  }
+  return { ...who, env, parsed };
 }
 
 /// The account `devin auth status` says it is signed in as (its `Email:` line).
@@ -521,7 +611,7 @@ async function profileToken(o: CheckOptions, urls: Urls, lang: Lang): Promise<{ 
   }
 }
 
-async function claudeModels(urls: Urls, token: string, version: string | null = null): Promise<{ models: string[] | null; status: number | null }> {
+export async function claudeModels(urls: Urls, token: string, version: string | null = null): Promise<{ models: string[] | null; status: number | null }> {
   try {
     const response = await get(`${urls.anthropic}/v1/models?limit=100`, {
       authorization: `Bearer ${token}`,
@@ -568,6 +658,13 @@ async function checkApi(source: Source, at: Endpoints, key: string, lang: Lang, 
     });
     if (probe.status === 401 || probe.status === 403) return check("failed", t("station.profile.keyRefused", { provider: source.name, status: probe.status }), null);
     if (probe.status >= 500) return check("unknown", t("station.profile.noModelList", { provider: source.name }), null);
+  }
+  // OpenRouter lists its models to anyone too: its key is read at `/key` (401 "User not found" for one revoked), or a
+  // dead key passed every check and the pool sent chats to it again and again (checked 2026-12-02).
+  if (source.id === "openrouter") {
+    const probe = await get(`${listAt}/key`, headers);
+    if (probe.status === 401 || probe.status === 403) return check("failed", t("station.profile.keyRefused", { provider: source.name, status: probe.status }), null);
+    if (!probe.ok) return check("unknown", t("station.profile.noModelList", { provider: source.name }), null);
   }
   const response = await get(`${listAt}/models`, headers);
   if (response.status === 401 || response.status === 403) return check("failed", t("station.profile.keyRefused", { provider: source.name, status: response.status }), null);

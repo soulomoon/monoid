@@ -1,0 +1,750 @@
+// Workspace and personal lock state: persistence, restore and pinned roots.
+
+import "base_codec"
+import "form"
+import "lock"
+import "sql"
+import "store"
+import "views"
+
+fn lock_aside_most() -> Int { 256 }
+
+fn lock_entry_hash(e : form::Json, c : lock::Crypto) -> String {
+  match lock::entry_hash(e, c) {
+    Ok(h) => h
+    Err(_) => ""
+  }
+}
+
+fn lock_entry_seq(e : form::Json) -> Int {
+  match form::json_field(Some(e), "seq") {
+    Some(form::Json::Num(n)) => n.to_int()
+    _ => -1
+  }
+}
+
+fn lock_entry_prev(e : form::Json) -> Option[String] {
+  match form::json_field(Some(e), "prev") {
+    Some(form::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn lock_is_aside_off(o : lock::Off) -> Bool {
+  match o {
+    lock::Off::Beaten(_, _) => true
+    lock::Off::Below(_) => true
+    _ => false
+  }
+}
+
+fn lock_sort_by_seq(xs : Array[form::Json]) -> Unit {
+  for i in 1..<xs.length() {
+    let cur = xs[i]
+    let cur_seq = lock_entry_seq(cur)
+    let mut j = i - 1
+    while j >= 0 && lock_entry_seq(xs[j]) > cur_seq {
+      xs[j + 1] = xs[j]
+      j -= 1
+    }
+    xs[j + 1] = cur
+  }
+}
+
+fn lock_same_hash_seq(a : Array[form::Json], b : Array[form::Json], c : lock::Crypto) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if lock_entry_hash(a[i], c) != lock_entry_hash(b[i], c) {
+      return false
+    }
+  }
+  true
+}
+
+fn serialize_lock_pref_json(
+  state : Option[lock::LockState],
+  root : Option[String],
+  kept_entries : Array[form::Json],
+  kept_aside : Array[form::Json],
+  seen : Option[base_codec::Json],
+) -> Option[String] {
+  let head_j = match state {
+    Some(st) =>
+    base_codec::json_obj([
+      ("seq", base_codec::json_num(st.seq)),
+      ("hash", base_codec::json_str(st.head)),
+      ("genesis", base_codec::json_str(st.genesis)),
+    ])
+    None =>
+    match root {
+      Some(g) =>
+      base_codec::json_obj([
+        ("seq", base_codec::json_int(-1)),
+        ("hash", base_codec::json_str("")),
+        ("genesis", base_codec::json_str(g)),
+      ])
+      None => return None
+    }
+  }
+  let entries_j : Array[base_codec::Json] = []
+  for i in 0..<kept_entries.length() {
+    entries_j.push(form_to_codec(kept_entries[i]))
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("head", head_j),
+    ("entries", base_codec::json_arr(entries_j)),
+  ]
+  if kept_aside.length() > 0 {
+    let aside_j : Array[base_codec::Json] = []
+    for i in 0..<kept_aside.length() {
+      aside_j.push(form_to_codec(kept_aside[i]))
+    }
+    fields.push(("aside", base_codec::json_arr(aside_j)))
+  }
+  match seen {
+    Some(seen_v) => fields.push(("seen", seen_v))
+    None => ()
+  }
+  Some(base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+/// Persist lock state into `workspace_pref(target_ws, "lock")` using the exact TS schema
+/// (`client/core-ts/src/views/lock.ts:1249`): `{ head: { seq, hash, genesis }, entries, aside?, seen? }`.
+fn ClientCore::persist_lock_state_for_workspace(
+  self : ClientCore,
+  target_ws : String,
+  state : Option[lock::LockState],
+  root : Option[String],
+  kept_entries : Array[form::Json],
+  kept_aside : Array[form::Json],
+  seen : Option[base_codec::Json],
+  cloud_only : Bool = false,
+  drop_safe : Bool = false,
+  kept : Option[MovedKept] = None,
+) -> Result[Unit, String] {
+  let raw0 = match serialize_lock_pref_json(state, root, kept_entries, kept_aside, seen) {
+    Some(s) => s
+    None => return Ok(())
+  }
+  // (marked as the cloud's alone, `cloudOnly`, in the same write as the chain, as the caller says it is now)
+  let keep_mark = cloud_only
+  let raw = if keep_mark {
+    match base_codec::json_parse(raw0) {
+      base_codec::JsonParseResult::Ok(nj) => base_codec::json_stringify(with_field(nj, "cloudOnly", Some(base_codec::json_bool(true))))
+      base_codec::JsonParseResult::Err(_) => return Err("failed to persist lock state: unreadable record")
+    }
+  } else {
+    raw0
+  }
+  let wrote = if drop_safe || kept.is_some() {
+    sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+      match b.run(store::sql_pref_put(), params=[base_codec::json_str(target_ws), base_codec::json_str("lock"), base_codec::json_str(raw)]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        _ => ()
+      }
+      // (the person logs and bodies a root swapped in goes by, in the same write: none of either let go of)
+      match kept {
+        Some(kk) => {
+          let logs = if kk.logs.length() > 0 {
+            b.run(store::sql_pref_put(), params=[base_codec::json_str(target_ws), base_codec::json_str("lockLogs"), base_codec::json_str(mv_logs_json(kk.logs))])
+          } else {
+            b.run(store::sql_pref_delete(), params=[base_codec::json_str(target_ws), base_codec::json_str("lockLogs")])
+          }
+          match logs {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            _ => ()
+          }
+          let bodies = if kk.bodies.length() > 0 {
+            b.run(store::sql_pref_put(), params=[base_codec::json_str(target_ws), base_codec::json_str("lockBodies"), base_codec::json_str(mv_bodies_json(kk.bodies))])
+          } else {
+            b.run(store::sql_pref_delete(), params=[base_codec::json_str(target_ws), base_codec::json_str("lockBodies")])
+          }
+          match bodies {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      if !drop_safe {
+        return sql::SqlResult::Ok(())
+      }
+      match b.run(store::sql_pref_delete(), params=[base_codec::json_str(target_ws), base_codec::json_str("lockSafe")]) {
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+        _ => sql::SqlResult::Ok(())
+      }
+    })
+  } else {
+    store::put_workspace_pref(self.db, target_ws, "lock", raw)
+  }
+  match wrote {
+    sql::SqlResult::Ok(_) => {
+      self.lock_writes.cloud_only.set(target_ws, keep_mark)
+      Ok(())
+    }
+    sql::SqlResult::Err(e) => {
+      let msg = "failed to persist lock state: " + e.to_string()
+      self.outbox.tell(CoreEvent::LockRejected(target_ws, msg))
+      Err(msg)
+    }
+  }
+}
+
+/// A kept lock record's own `cloudOnly` (`Held.cloudOnly`): its top-level field alone.
+fn cloud_only_of(doc : base_codec::Json) -> Bool {
+  match base_codec::json_get(doc, "cloudOnly") {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+}
+
+fn ClientCore::load_lock_slot_from_db(self : ClientCore, target_ws : String) -> Result[WorkspaceLockSlot, String] {
+  let slot = empty_lock_slot()
+  let mark_corrupt = fn(detail : String) -> Unit {
+    slot.lock_corrupt = true
+    self.outbox.tell(CoreEvent::LockRejected(target_ws, "corrupt persisted lock state; refusing TOFU reset (" + detail + ")"))
+  }
+  let raw = match store::get_workspace_pref(self.db, target_ws, "lock") {
+    sql::SqlResult::Ok(Some(s)) => if s.length() > 0 { s } else { return Ok(slot) }
+    sql::SqlResult::Ok(None) => return Ok(slot)
+    sql::SqlResult::Err(e) => return Err("failed to read persisted lock state: " + e.to_string())
+  }
+  let doc = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => {
+      mark_corrupt("invalid json: " + e)
+      return Ok(slot)
+    }
+  }
+  // (whether it is the cloud's alone: its own top-level `cloudOnly`, nothing it carries inside)
+  self.lock_writes.cloud_only.set(target_ws, cloud_only_of(doc))
+  let root : String = match base_codec::json_get(doc, "head") {
+    Some(base_codec::Json::Null) => {
+      // Valid TS unlocked workspace record: `{"head": null, "entries": [], "seen": [...]}` (`views/lock.ts:1249`).
+      // (none held, as written: the next lock held is a move of the authorization, never a first read of one)
+      if self.lock_digest_by_ws.get(target_ws).is_none() {
+        self.lock_digest_by_ws.set(target_ws, LOCK_NONE_DIGEST)
+        self.lock_sec_digest_by_ws.set(target_ws, LOCK_NONE_DIGEST)
+      }
+      match base_codec::json_get(doc, "entries") {
+        None => {
+          slot.lock_seen = base_codec::json_get(doc, "seen")
+          return Ok(slot)
+        }
+        Some(base_codec::Json::Arr(xs)) => {
+          if xs.length() == 0 {
+            slot.lock_seen = base_codec::json_get(doc, "seen")
+            return Ok(slot)
+          }
+          mark_corrupt("head is null with non-empty entries")
+          return Ok(slot)
+        }
+        _ => {
+          mark_corrupt("head is null with non-array entries")
+          return Ok(slot)
+        }
+      }
+    }
+    Some(head_j) =>
+    match proto_str(head_j, "genesis") {
+      Some(g) => if g.length() > 0 { g } else {
+        mark_corrupt("empty head.genesis")
+        return Ok(slot)
+      }
+      None => {
+        mark_corrupt("missing head.genesis")
+        return Ok(slot)
+      }
+    }
+    None => {
+      mark_corrupt("missing head")
+      return Ok(slot)
+    }
+  }
+  let kept_entries : Array[form::Json] = []
+  match base_codec::json_get(doc, "entries") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        kept_entries.push(codec_to_form(xs[i]))
+      }
+    }
+    None => ()
+    _ => {
+      mark_corrupt("entries is not an array")
+      return Ok(slot)
+    }
+  }
+  let kept_aside : Array[form::Json] = []
+  match base_codec::json_get(doc, "aside") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        kept_aside.push(codec_to_form(xs[i]))
+      }
+    }
+    None => ()
+    _ => {
+      mark_corrupt("aside is not an array")
+      return Ok(slot)
+    }
+  }
+  slot.lock_seen = base_codec::json_get(doc, "seen")
+  if kept_entries.length() == 0 {
+    slot.lock_root = Some(root)
+    return Ok(slot)
+  }
+  let all : Array[form::Json] = []
+  for i in 0..<kept_entries.length() {
+    all.push(kept_entries[i])
+  }
+  for i in 0..<kept_aside.length() {
+    all.push(kept_aside[i])
+  }
+  match verify_workspace_lock(all, root, votes=lock::Votes::Roles, now=None) {
+    Ok(v) => {
+      if v.state.ws != target_ws || v.state.genesis != root {
+        mark_corrupt("persisted chain workspace/genesis mismatch")
+        return Ok(slot)
+      }
+      slot.lock_root = Some(root)
+      slot.lock_state = Some(v.state)
+      slot.lock_kept_entries = v.chain.entries
+      slot.lock_kept_aside = kept_aside
+      // Seed canonical lock digests from SQLite at startup without bumping `authGen` / `vaultGen`.
+      let now_secs = self.rt.now().to_double() / 1000.0
+      let made = self.moved_made_of(target_ws, v.chain.entries, now_secs)
+      let eff_opt = made.eff
+      slot.lock_effective = eff_opt
+      self.moved_install(target_ws, made)
+      let (full_dig, sec_dig) = canonical_lock_digest(lock_auth_state(v.state, eff_opt))
+      self.lock_digest_by_ws.set(target_ws, full_dig)
+      self.lock_sec_digest_by_ws.set(target_ws, sec_dig)
+      Ok(slot)
+    }
+    Err(why) => {
+      mark_corrupt("persisted chain verification failed: " + why)
+      Ok(slot)
+    }
+  }
+}
+
+/// Restore or look up an extra workspace's lock slot. On transient SQLite `Err`, NEVER cache an
+/// empty unpinned slot so a future retry reads the true persisted pin from SQLite.
+fn ClientCore::get_or_restore_extra_lock(self : ClientCore, target_ws : String) -> Result[WorkspaceLockSlot, String] {
+  match self.extra_locks.get(target_ws) {
+    Some(slot) => Ok(slot)
+    None =>
+    match self.load_lock_slot_from_db(target_ws) {
+      Ok(loaded) => {
+        self.extra_locks.set(target_ws, loaded)
+        Ok(loaded)
+      }
+      Err(msg) => Err(msg)
+    }
+  }
+}
+
+fn ClientCore::restore_lock_state(self : ClientCore) -> Unit {
+  match self.load_lock_slot_from_db(self.workspace) {
+    Ok(slot) => {
+      self.lock_state = slot.lock_state
+      self.lock_root = slot.lock_root
+      self.lock_kept_entries = slot.lock_kept_entries
+      self.lock_kept_aside = slot.lock_kept_aside
+      self.lock_seen = slot.lock_seen
+      self.lock_corrupt = slot.lock_corrupt
+      self.lock_read_pending = false
+      self.lock_effective = slot.lock_effective
+    }
+    Err(_) => {
+      self.lock_read_pending = true
+    }
+  }
+}
+
+/// Pin this workspace's lock genesis hash and persist it to SQLite `workspace_pref(ws, "lock")`.
+/// Once pinned to `G` (or if persisted state is corrupt or unreadable), any attempt to re-pin is rejected.
+pub fn ClientCore::pin_lock_root(self : ClientCore, genesis : String) -> Unit {
+  if self.lock_read_pending {
+    self.restore_lock_state()
+    if self.lock_read_pending {
+      self.outbox.tell(CoreEvent::LockRejected(self.workspace, "persisted lock state unreadable; refusing TOFU pin"))
+      return
+    }
+  }
+  if self.lock_corrupt {
+    self.outbox.tell(CoreEvent::LockRejected(self.workspace, "corrupt persisted lock state; refusing TOFU reset"))
+    return
+  }
+  if genesis.length() == 0 {
+    return
+  }
+  match self.lock_root {
+    Some(pinned) => {
+      if pinned != genesis {
+        self.outbox.tell(CoreEvent::LockRejected(self.workspace, "lock root already pinned to " + pinned + ", refusing " + genesis))
+        return
+      }
+    }
+    None => {
+      match self.persist_lock_state_for_workspace(self.workspace, None, Some(genesis), [], [], self.lock_seen) {
+        Ok(_) => {
+          self.lock_root = Some(genesis)
+        }
+        Err(_) => ()
+      }
+    }
+  }
+}
+
+pub fn ClientCore::is_lock_corrupt(self : ClientCore) -> Bool {
+  self.lock_corrupt
+}
+
+pub fn ClientCore::pinned_lock_root(self : ClientCore) -> Option[String] {
+  self.lock_root
+}
+
+pub fn ClientCore::lock_kept_entries(self : ClientCore) -> Array[form::Json] {
+  self.lock_kept_entries
+}
+
+pub fn ClientCore::lock_kept_entries_for(self : ClientCore, workspace : String) -> Array[form::Json] {
+  if workspace.length() == 0 || workspace == self.workspace {
+    if self.lock_read_pending {
+      self.restore_lock_state()
+    }
+    self.lock_kept_entries
+  } else {
+    match self.get_or_restore_extra_lock(workspace) {
+      Ok(sl) => sl.lock_kept_entries
+      Err(_) => []
+    }
+  }
+}
+
+pub fn ClientCore::lock_kept_aside(self : ClientCore) -> Array[form::Json] {
+  self.lock_kept_aside
+}
+
+fn person_signed_entry_key(fe : form::Json) -> String {
+  match form::canonical(fe) {
+    Ok(s) => s
+    Err(_) => base_codec::json_stringify(form_to_codec(fe))
+  }
+}
+
+fn person_lock_entries_fingerprint(entries : Array[base_codec::Json]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<entries.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(person_signed_entry_key(codec_to_form(entries[i])))
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+fn validate_person_lock_entries_one(
+  xs : Array[base_codec::Json],
+  sub : String,
+  expected_genesis : Option[String],
+  c : lock::Crypto,
+) -> Option[(String, Array[base_codec::Json])] {
+  if xs.length() == 0 {
+    return None
+  }
+  let form_entries : Array[form::Json] = []
+  for i in 0..<xs.length() {
+    form_entries.push(codec_to_form(xs[i]))
+  }
+  match expected_genesis {
+    Some(g) => {
+      if g.length() > 0 {
+        match verify_person_lock(form_entries, sub, g) {
+          Ok(vp) => {
+            let out : Array[base_codec::Json] = []
+            for i in 0..<vp.chain.entries.length() {
+              out.push(form_to_codec(vp.chain.entries[i]))
+            }
+            if out.length() > 0 {
+              return Some((g, out))
+            }
+            return None
+          }
+          Err(_) => return None
+        }
+      }
+    }
+    None => ()
+  }
+  match lock::fold_person(form_entries, sub, native_person_crypto()) {
+    Ok(_) => {
+      let g = lock_entry_hash(form_entries[0], c)
+      Some((g, xs))
+    }
+    Err(_) => None
+  }
+}
+
+/// Reconcile a personal lock chain (`personal-lock-<hex(sub)>` flat entry array OR real
+/// `station/src/mesh/serve.ts:150-151` `[{ genesis, entries }, ...]` chain array) using the
+/// canonical protocol engine `lock::person_chain` + `lock::fold_person` (matching
+/// `station/src/mesh/person-sync.ts:20` and `client/core-ts/src/personal-lock.ts` `#chosen`/`keep`):
+/// - `allow_initial_pin = false` (untrusted station refusal observations): NEVER pins a genesis
+///   when local `self.person_lock_entries` is empty (returns `(false, false)`).
+/// - Once pinned (`cur_genesis != ""`): rejects foreign genesis chains (`vg != cur_genesis`),
+///   deduplicates `self.person_lock_entries ∪ self.person_lock_aside ∪ incoming`, runs
+///   `lock::person_chain(combined, cur_genesis, c)` (`device.remove` priority + canonical fork
+///   choice), keeps beaten aside branches up to `ASIDE_MOST` (256), and wakes paused stations ONLY
+///   when the canonical active chain actually changes.
+fn ClientCore::load_person_lock_json_inner(
+  self : ClientCore,
+  raw : base_codec::Json,
+  sub : String,
+  allow_initial_pin : Bool,
+) -> (Bool, Bool) {
+  if sub.length() == 0 {
+    return (false, false)
+  }
+  let xs = match raw {
+    base_codec::Json::Arr(arr) => arr
+    _ => return (false, false)
+  }
+  if xs.length() == 0 {
+    return (false, false)
+  }
+  let c = native_lock_crypto()
+  let cur_genesis = if self.person_lock_entries.length() > 0 {
+    lock_entry_hash(codec_to_form(self.person_lock_entries[0]), c)
+  } else {
+    ""
+  }
+  // Detect real `serve.ts:150-151` chain-object array `[{ genesis?, entries: [...] }, ...]`.
+  let mut is_chain_obj_array = false
+  for i in 0..<xs.length() {
+    match base_codec::json_get(xs[i], "entries") {
+      Some(base_codec::Json::Arr(_)) => {
+        is_chain_obj_array = true
+        break
+      }
+      _ => ()
+    }
+  }
+
+  // Unpinned state: ONLY trusted local/cloud entrypoints (`allow_initial_pin = true`) may pin a genesis.
+  if cur_genesis.length() == 0 {
+    if !allow_initial_pin {
+      return (false, false)
+    }
+    let init_opt : Option[Array[base_codec::Json]] = if is_chain_obj_array {
+      let mut found : Option[Array[base_codec::Json]] = None
+      for i in 0..<xs.length() {
+        let item = xs[i]
+        let item_entries = match base_codec::json_get(item, "entries") {
+          Some(base_codec::Json::Arr(es)) => es
+          _ => continue
+        }
+        let g_opt = proto_str(item, "genesis")
+        match validate_person_lock_entries_one(item_entries, sub, g_opt, c) {
+          Some((_, ventries)) => {
+            found = Some(ventries)
+            break
+          }
+          None => ()
+        }
+      }
+      found
+    } else {
+      match validate_person_lock_entries_one(xs, sub, None, c) {
+        Some((_, ventries)) => Some(ventries)
+        None => None
+      }
+    }
+    match init_opt {
+      None => return (false, false)
+      Some(validated) => {
+        self.person_lock_entries = validated
+        self.person_lock_aside = []
+        self.refresh_all_moved_effective()
+        self.wake_paused_stations_on_lock_change("")
+        return (true, true)
+      }
+    }
+  }
+
+  // Pinned state (`cur_genesis != ""`): filter strictly to `cur_genesis` and reconcile via `lock::person_chain`.
+  let incoming_form : Array[form::Json] = []
+  let mut matched_genesis = false
+  if is_chain_obj_array {
+    for i in 0..<xs.length() {
+      let item = xs[i]
+      let item_entries = match base_codec::json_get(item, "entries") {
+        Some(base_codec::Json::Arr(es)) => es
+        _ => continue
+      }
+      if item_entries.length() == 0 {
+        continue
+      }
+      match proto_str(item, "genesis") {
+        Some(g) => if g.length() > 0 && g != cur_genesis { continue }
+        None => ()
+      }
+      let mut foreign = false
+      let item_form : Array[form::Json] = []
+      for j in 0..<item_entries.length() {
+        let fe = codec_to_form(item_entries[j])
+        if lock_entry_seq(fe) == 0 && lock_entry_hash(fe, c) != cur_genesis {
+          foreign = true
+          break
+        }
+        item_form.push(fe)
+      }
+      if foreign {
+        continue
+      }
+      matched_genesis = true
+      for j in 0..<item_form.length() {
+        incoming_form.push(item_form[j])
+      }
+    }
+  } else {
+    let mut foreign = false
+    for j in 0..<xs.length() {
+      let fe = codec_to_form(xs[j])
+      if lock_entry_seq(fe) == 0 && lock_entry_hash(fe, c) != cur_genesis {
+        foreign = true
+        break
+      }
+      incoming_form.push(fe)
+    }
+    if !foreign && incoming_form.length() > 0 {
+      matched_genesis = true
+    }
+  }
+  if !matched_genesis || incoming_form.length() == 0 {
+    return (false, false)
+  }
+
+  // Merge `person_lock_entries ∪ person_lock_aside ∪ incoming_form` deduplicated by
+  // `form::canonical(fe)` (`person_signed_entry_key`: full canonical signed JSON with zero
+  // delimiter ambiguity) so distinct signed variants sharing an unsigned `entry_hash`
+  // (e.g. bad signature or colon-colliding `sig.key`/`sig.sig` before valid signature) are
+  // NEVER dropped before `lock::person_chain`!
+  let seen : Map[String, Bool] = Map::new()
+  let combined : Array[form::Json] = []
+  let push_unique = fn(fe : form::Json) -> Unit {
+    let k = person_signed_entry_key(fe)
+    if k.length() > 0 && seen.get(k).is_none() {
+      seen.set(k, true)
+      combined.push(fe)
+    }
+  }
+  for i in 0..<self.person_lock_entries.length() {
+    push_unique(codec_to_form(self.person_lock_entries[i]))
+  }
+  for i in 0..<self.person_lock_aside.length() {
+    push_unique(codec_to_form(self.person_lock_aside[i]))
+  }
+  for i in 0..<incoming_form.length() {
+    push_unique(incoming_form[i])
+  }
+
+  let ch = match lock::person_chain(combined, cur_genesis, native_person_crypto()) {
+    Ok(x) => x
+    Err(_) => return (false, false)
+  }
+  match lock::fold_person(ch.entries, sub, native_person_crypto()) {
+    Ok(_) => ()
+    Err(_) => return (false, false)
+  }
+
+  let next_active : Array[base_codec::Json] = []
+  for i in 0..<ch.entries.length() {
+    next_active.push(form_to_codec(ch.entries[i]))
+  }
+  // Retain beaten/below aside branches up to `ASIDE_MOST` (256), pruning orphans (`lock-keep.ts:91-104`).
+  let side_raw : Array[form::Json] = []
+  for i in 0..<ch.off.length() {
+    let (idx, why) = ch.off[i]
+    if lock_is_aside_off(why) && idx >= 0 && idx < combined.length() {
+      side_raw.push(combined[idx])
+    }
+  }
+  lock_sort_by_seq(side_raw)
+  let side_start = if side_raw.length() > lock_aside_most() { side_raw.length() - lock_aside_most() } else { 0 }
+  let kept_hashes : Map[String, Bool] = Map::new()
+  for i in 0..<ch.hashes.length() {
+    kept_hashes.set(ch.hashes[i], true)
+  }
+  let next_aside : Array[base_codec::Json] = []
+  for i in side_start..<side_raw.length() {
+    let e = side_raw[i]
+    match lock_entry_prev(e) {
+      Some(p) => if kept_hashes.get(p).is_some() {
+        let h = lock_entry_hash(e, c)
+        if h.length() > 0 {
+          kept_hashes.set(h, true)
+          next_aside.push(form_to_codec(e))
+        }
+      }
+      None => ()
+    }
+  }
+  self.person_lock_aside = next_aside
+
+  let prev_fp = person_lock_entries_fingerprint(self.person_lock_entries)
+  let next_fp = person_lock_entries_fingerprint(next_active)
+  if prev_fp == next_fp {
+    return (true, false)
+  }
+  self.person_lock_entries = next_active
+  self.refresh_all_moved_effective()
+  self.wake_paused_stations_on_lock_change("")
+  (true, true)
+}
+
+/// Validate and store the viewer's personal lock chain (`personal-lock-<hex(sub)>`, as read from the disk) via
+/// `lock::person_chain`. Rejects malformed or cryptographically invalid chains without overwriting existing state.
+/// What this run pinned of the person since and has not written yet (`person_writes`) is the newer word: it is put
+/// back over the disk's (never behind it), and written.
+pub fn ClientCore::load_person_lock_json(
+  self : ClientCore,
+  raw : base_codec::Json,
+  sub : String,
+) -> Bool {
+  // (what this run pinned of them is the word: the disk's read never put up first, not even for a moment)
+  match self.lock_writes.person_writes.get(sub) {
+    Some(w) => if w.deleting || w.latest.length() > 0 {
+      self.merge_person_writes(sub)
+      return true
+    }
+    None => ()
+  }
+  let ok = self.load_person_lock_json_inner(raw, sub, true).0
+  self.merge_person_writes(sub)
+  ok
+}
+
+/// Return the validated personal lock chain entries kept for `hello.lock.person`.
+pub fn ClientCore::person_lock_kept_entries(self : ClientCore) -> Array[base_codec::Json] {
+  self.person_lock_entries
+}
+
+/// Verify and apply a workspace lock chain natively via `pion/rules` (0 JSON boundary),
+/// enforcing genesis root pinning, fork-choice merge (`lock::lock_chain` + `ASIDE_MOST = 256`),
+/// anti-rollback protection, and persist-first TS-compatible `workspace_pref(ws, "lock")` persistence
+/// (memory & `authGen`/`vaultGen` commit ONLY after SQLite write returns `Ok`).
+pub fn ClientCore::apply_lock_chain(
+  self : ClientCore,
+  entries : Array[form::Json],
+  root_hash : String,
+  now : Option[Double] = None,
+  workspace : String = "",
+) -> Result[VerifiedWorkspaceLock, String] {
+  let target_ws = if workspace.length() > 0 { workspace } else { self.workspace }
+  self.apply_lock_chain_for_workspace(target_ws, entries, root_hash, now=now)
+}

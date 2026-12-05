@@ -9,9 +9,10 @@
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { type Cloud, NOT_GIVEN, UNPROTECTED, personChainsOf } from "../cloud/state.ts";
-import { BYTES, CHECK_BYTES, type Bytes, NoBytes, NoLink, type PeerBus, type PeerCall, Refused, type Rtt, bytesOf } from "./bus.ts";
+import { BOOTSTRAP_PEER, BYTES, CHECK_BYTES, type Bytes, NoBytes, NoLink, type PeerBus, type PeerCall, Refused, type Rtt, bytesOf } from "./bus.ts";
+import { LocalStreamHandoffError } from "./front.ts";
 import type { Addr, Connection, Endpoint, Stream } from "./native.ts";
-import { answerLock } from "./lock-sync.ts";
+import { answerLock, answerLockBootstrap } from "./lock-sync.ts";
 import { answerMarks, stationMarksOf } from "./station-marks.ts";
 import { answerWays, waysOf } from "./ways.ts";
 import { goesThrough, onRelaysChanged, stationAddr } from "./relays.ts";
@@ -50,6 +51,25 @@ export function heardWaiting(cloud: Cloud, method: unknown, workspace?: string |
   if (typeof method !== "string") return false;
   const ws = workspace ?? cloud.home() ?? "";
   return method.startsWith("lock.") || (ws !== "" && cloud.rigIn(ws) !== null && (method === "rig.added" || method === "rig.proof"));
+}
+
+/// Subset of `heardWaiting` allowed from an unverified control-plane peer during moved-lock bootstrap: head-only
+/// personal-log and commitment-verified body sync (no reads of local logs/bodies, no workspace-chain writes, no fork
+/// switching), plus owner-verified `rig.added`/`rig.proof` on a rig.
+const BOOTSTRAP_LOCK_METHODS: ReadonlySet<string> = new Set([
+  "lock.person.kept",
+  "lock.person.heads",
+  "lock.person.offer",
+  "lock.person.put",
+  "lock.bodies.kept",
+  "lock.bodies.offer",
+]);
+
+export function heardBootstrapWaiting(cloud: Cloud, method: unknown, workspace?: string | null): boolean {
+  if (typeof method !== "string") return false;
+  if (BOOTSTRAP_LOCK_METHODS.has(method)) return true;
+  const ws = workspace ?? cloud.home() ?? "";
+  return ws !== "" && cloud.rigIn(ws) !== null && (method === "rig.added" || method === "rig.proof");
 }
 
 export function member(cloud: Cloud, peer: string, workspace: string | null): string {
@@ -205,6 +225,24 @@ function workspaceFor(cloud: Cloud, target: string, workspace: string | null, ou
 
 /// How long a request's answer is waited for.
 const ANSWER_MS = 30_000;
+
+/// What a request that got no answer in time says (each starts "peer request timed out", as callers match): a task's
+/// (`task.*`, `file.*`, `sync.*`) is asked again by its task key; a read's (`*.read`, `*.list`, `*.get`, `*.size`,
+/// `*.query`, and `task.list` and `task.mirrors`, a session's lists, which have no task key) is simply asked again;
+/// `task.clean`'s is checked in the mirrors' list; any other may have run there. Every one said the task key's
+/// (2026-12: agents asked a `session.read` or `session.message` again "by the same task key", which neither has).
+export function lateWords(method: unknown): string {
+  const m = typeof method === "string" ? method : "";
+  if (m === "task.list" || m === "task.mirrors") return "peer request timed out; it only reads: ask again";
+  // (a mirror's clean is by session and mirror, no task key: whether it went shows in the mirrors' list)
+  if (m === "task.clean") return 'peer request timed out; execution may have happened — check action="mirrors"';
+  if (/^(task|file|sync)\./.test(m)) return "peer request timed out; execution may have happened — query the same task key";
+  if (/\.(read|list|get|size|query)$/.test(m)) return "peer request timed out; it only reads: ask again";
+  return "peer request timed out; execution may have happened";
+}
+/// How long the receiving station waits to read a request's head line (aligned with ANSWER_MS so weak links carrying
+/// large JSON heads do not fail earlier than the caller's own deadline).
+const HEAD_READ_MS = ANSWER_MS;
 /// A connection whose request was not answered in time is kept when its peer is heard within this (the answer is
 /// late, the connection fine), closed when not. Asked three times within it (the addon's `answers`): a relay's round
 /// trip of over a second still answers.
@@ -230,7 +268,7 @@ export const mayHaveRun = (error: unknown): boolean =>
   error !== null && typeof error === "object" && (error as { [MAY_HAVE_RUN]?: boolean })[MAY_HAVE_RUN] === true;
 
 /// What a station's connections are closed with as its process stops or hands over to the next (mesh.ts `closing`; the
-/// front's, mb/src/front/mesh.mbt `part`, says the same words).
+/// front's, stillfail-pion `part`, says the same words).
 export const STOPPING = "station stopping";
 
 /// A PeerGone the other station said: its process stopped or handed over to the next as the request waited, closing its
@@ -249,7 +287,7 @@ type Dial = { made: Promise<Connection>; waiters: number; settled: boolean; aban
 
 /// What the station transport's caller is given: its requests, and `arrived` for each connection another station
 /// opens to this one (what this one keeps to it is asked whether it is still there: a station started again dials anew).
-export type StationCall = PeerCall & { arrived(conn: Connection): void; close?(): void; rtts?(): Rtt[] };
+export type StationCall = PeerCall & { arrived(conn: Connection): void; close?(): void; rtts?(): Rtt[]; connected?(key: string): boolean };
 
 /// Whether `conn` was closed by its other end's process stopping (`STOPPING`), as its close says.
 const closedStopping = (conn: Connection): boolean => {
@@ -482,7 +520,7 @@ export function peerCall(
         opening = false;
       }
     };
-    const late = "peer request timed out; execution may have happened — query the same task key";
+    const late = lateWords(request?.method);
     // What goes after the request (a file): sent as the other end takes it, however long that is; the answer is
     // waited for answerMs once they all went.
     const body = bytesOf(request);
@@ -505,7 +543,10 @@ export function peerCall(
         const watched = watch(target, conn, before);
         const read = await Promise.race([readAll(stream, MAX_MESSAGE), watched.gone]).finally(watched.stop);
         const answer = JSON.parse(read.toString("utf8"));
-        if (typeof answer?.error === "string") throw new Refused(answer.error);
+        if (typeof answer?.error === "string") {
+          if (answer.timeout === true || answer.error === "peer request timed out") throw new Error(answer.error);
+          throw new Refused(answer.error);
+        }
         return answer?.result ?? null;
       }
       const stream = await open(conn);
@@ -548,7 +589,10 @@ export function peerCall(
         if (answer === null && sourceFailed !== null) throw sourceFailed;
       }
       if (answer === null) throw new Error("the other station answered nothing");
-      if (typeof answer?.error === "string") throw new Refused(answer.error);
+      if (typeof answer?.error === "string") {
+        if (answer.timeout === true || answer.error === "peer request timed out") throw new Error(answer.error);
+        throw new Refused(answer.error);
+      }
       const result = answer?.result ?? null;
       if (answer?.bytes !== true) return result;
       if (result === null || typeof result !== "object") throw new Error("bytes after an answer that is no object");
@@ -566,6 +610,9 @@ export function peerCall(
       // stops counting against the connection's streams, and its other end stops waiting to send an answer nobody reads.
       const stream = opened as Stream | null;
       if (stream !== null && !(error instanceof Refused) && !(error instanceof NoBytes)) void stream.reset(STOPPED).catch(() => {});
+      // Local front-to-Node Unix socket handoff failed (e.g. backlog full under local load): the remote peer QUIC
+      // connection itself is healthy, so fail only this request without closing or probing/evicting the peer link.
+      if (error instanceof LocalStreamHandoffError) throw mark(error);
       // (its connection found gone, by this request or another: said so, whatever the stream failed with as it closed)
       if (failed !== null && found.has(failed)) throw mark(error instanceof PeerGone ? error : new PeerGone());
       // (no stream came in time on a connection that is there: it has none left to give, whatever its other end answers;
@@ -620,7 +667,116 @@ export function peerCall(
     }
     return out;
   };
-  return Object.assign(ask, { arrived, close: stopSweeping, rtts });
+  /// Whether a connection to `key` is kept and open now, whether or not its path has reported a round trip yet
+  /// (loopback, a sub-millisecond LAN, one just dialed).
+  const isOpen = (key: string): boolean => {
+    const conn = connections.get(key);
+    return conn !== undefined && !conn.isClosed();
+  };
+  return Object.assign(ask, { arrived, close: stopSweeping, rtts, connected: isOpen });
+}
+
+/// What `peer` is to this station now: `inside`, whether it is one of its workspaces' stations (throws why not when it
+/// may not be heard at all); `rig`, whether it is a rig of one of them (a station that only runs tasks: heard for what
+/// it tells of itself alone).
+function peerChecks(cloud: Cloud, remote: Pick<PeerBus, "hearsOutside">, peer: string): { inside: () => boolean; rig: () => boolean } {
+  const outsider = (error: unknown) =>
+    cloud.peersCurrent && remote.hearsOutside?.() === true && cloud.state !== null && cloud.home() !== null && peer !== cloud.state.station ? false : error;
+  return {
+    inside: () => {
+      try {
+        member(cloud, peer, null);
+        return true;
+      } catch (error) {
+        const why = outsider(error);
+        if (why !== false) throw why;
+        return false;
+      }
+    },
+    rig: () => cloud.peersCurrent && cloud.rigOf(peer) !== null,
+  };
+}
+
+/// A request of station `peer` in `workspace`, however it came (a stream of `stillfail/station/2`, servePeer; a hub's
+/// `ask.in` or mailbox message, mesh/hub-transport.ts): checked as the station it is in that workspace now (one of its
+/// stations, a rig of it, a control-plane peer bootstrapping its lock, or one of another workspace a chat is shared
+/// with) and answered by the part that answers it. Throws why not.
+export async function answerPeerRequest(
+  cloud: Cloud,
+  remote: Pick<PeerBus, "handle" | "handleOutside" | "hearsOutside">,
+  meshDirectory: ((peer: string, workspace: string, request: any) => Promise<unknown>) | undefined,
+  peer: string,
+  workspace: string,
+  request: any,
+): Promise<unknown> {
+  const { inside, rig } = peerChecks(cloud, remote, peer);
+  // Check per workspace whether `peer` is a formal peer or a rig, so a mixed-mode peer (full in WS A,
+  // rig in WS B) is never misclassified as a rig when calling in WS A.
+  const localIsRig = cloud.rigIn(workspace) !== null;
+  const inPeers = cloud.peersCurrent && cloud.membership(workspace)?.peers.some((p) => p?.id === peer) === true;
+  const asRig = !inPeers && cloud.peersCurrent ? cloud.rigOf(peer, workspace) : null;
+  const bootstrap = !inPeers && asRig === null && cloud.peersCurrent ? (cloud.bootstrapPeer?.(peer, workspace) ?? null) : null;
+  if (!inPeers && asRig === null && bootstrap === null && rig() && !remote.hearsOutside?.()) throw new Error("a rig asks nothing of a station");
+  const ours = asRig === null && bootstrap === null && inside();
+  const there = ours && inPeers;
+  if (asRig !== null) {
+    const method = request?.method;
+    if (method !== "task.changed" && !(typeof method === "string" && RIG_TELLS.has(method))) throw new Error("a rig asks nothing of a station");
+    return await remote.handle(workspace, peer, request ?? null);
+  } else if (bootstrap !== null) {
+    const method = request?.method;
+    const tagged = request !== null && typeof request === "object"
+      ? Object.assign(request, { [BOOTSTRAP_PEER]: true })
+      : request ?? null;
+    if (bootstrap === "waiting") {
+      if (!heardBootstrapWaiting(cloud, method, workspace)) throw new Error(NOT_GIVEN);
+      const result = typeof method === "string" && method.startsWith("lock.")
+        ? answerLockBootstrap(cloud, request, workspace, peer)
+        : await remote.handle(workspace, peer, tagged);
+      if (method === "lock.person.put" || method === "lock.person.offer") await personChainsOf(cloud).written();
+      return result;
+    } else {
+      // Joined rig awaiting its workspace lock (`unpinned`/`pending`): only owner-verified `rig.added` and
+      // `rig.proof` are heard until the lock is pinned.
+      if (method !== "rig.added" && method !== "rig.proof") throw new Error(NOT_GIVEN);
+      return await remote.handle(workspace, peer, tagged);
+    }
+  } else if (there || (ours && !remote.hearsOutside?.())) {
+    member(cloud, peer, workspace);
+    const method = request?.method;
+    // (a workspace whose chain moved, this station waiting for its root's log or `open`: its chain's stations are
+    // answered only the lock's own, which bring it what it lacks: Cloud `rosterOf`)
+    const w = workspace && workspace !== cloud.home() ? workspace : null;
+    if (cloud.waiting(w) && !heardWaiting(cloud, method, workspace)) throw new Error(NOT_GIVEN);
+    const result = typeof method === "string" && method.startsWith("lock.") ? answerLock(cloud, request, workspace, peer)
+      // The workspace's ways (mesh/ways.ts), kept level between its stations.
+      : typeof method === "string" && method.startsWith("ways.") ? answerWays(waysOf(cloud), request, workspace ?? cloud.home() ?? "")
+      // When this station is a rig in `workspace`, disallow stationMarks / meshScopes / meshRelays and
+      // route everything else through remote.handle (where rig.#guard enforces the explicit rig method allowlist).
+      : !localIsRig && typeof method === "string" && method.startsWith("stationMarks.") ? answerMarks(stationMarksOf(cloud), request, workspace ?? cloud.home() ?? "")
+      : !localIsRig && (method === "meshScopes.exchange" || method === "meshRelays.exchange" || method === "meshRelays.revoke") && meshDirectory ? await meshDirectory(peer, workspace ?? cloud.home() ?? "", request)
+      : localIsRig && (method === "projects.names" || method === "thread.classify") ? (() => { throw new Error(`a rig does not answer ${method}`); })()
+      : await remote.handle(workspace, peer, request ?? null);
+    // (a person's chain it took answered once it is on disk: person-chains.ts `written`)
+    if (method === "lock.person.put" || method === "lock.person.offer") await personChainsOf(cloud).written();
+    return result;
+  } else {
+    if (localIsRig) throw new Error("a rig does not serve outside workspaces");
+    if (cloud.membership(workspace) === null) throw new Error("station is outside this workspace");
+    // Production full stations register an outside handler (`hearsOutside() === true`), so an unvouched
+    // control-plane-listed rig's `rig.hello`/`rig.changed` lands here instead of failing `inside()` at accept:
+    // trigger an immediate `rig.proof` re-probe while `handleOutside` still refuses the tell fail-closed.
+    const method = request?.method;
+    if (
+      cloud.peersCurrent
+      && (method === "rig.hello" || method === "rig.changed")
+      && cloud.rigOf(peer, workspace) === null
+      && cloud.rigsNamed(workspace).some((r) => r.id === peer)
+    ) {
+      cloud.onUnvouchedRig?.(workspace, peer);
+    }
+    return await remote.handleOutside(peer, request ?? null, workspace);
+  }
 }
 
 /// Another station's connection: each of its requests answered by the remote tasks, while it belongs.
@@ -631,28 +787,36 @@ export function peerCall(
 /// was not current yet (this station just started) was taken for an outsider's for its whole life, every request of
 /// the workspace's own stations refused as sharing no chat until it idled out (2026-10-17). While the roster is not
 /// current a request is refused as that, and the caller asks again.
-export async function servePeer(conn: Connection, cloud: Cloud, remote: Pick<PeerBus, "handle" | "handleOutside" | "hearsOutside">, meshDirectory?: (peer: string, workspace: string, request: any) => Promise<unknown>) {
+export async function servePeer(
+  conn: Connection,
+  cloud: Cloud,
+  remote: Pick<PeerBus, "handle" | "handleOutside" | "hearsOutside">,
+  meshDirectory?: (peer: string, workspace: string, request: any) => Promise<unknown>,
+  timing: { headReadMs?: number } = {},
+) {
+  const headReadMs = timing.headReadMs ?? HEAD_READ_MS;
   const peer = conn.remoteId();
-  const outsider = (error: unknown) =>
-    cloud.peersCurrent && remote.hearsOutside?.() === true && cloud.state !== null && cloud.home() !== null && peer !== cloud.state.station ? false : error;
-  /// Whether it is one of this station's workspaces' stations now; throws why not when it may not be heard at all.
-  const inside = () => {
+  const { inside, rig } = peerChecks(cloud, remote, peer);
+  /// Whether `peer` is a control-plane peer allowed to bootstrap safe-mode state (moved-chain `waiting` or joined-rig
+  /// `unpinned`/`pending`), so pure rigs and waiting stations do not drop its connection before the first stream.
+  const bootstrapAny = () => cloud.peersCurrent && (cloud.bootstrapPeer?.(peer) ?? null) !== null;
+  // Not to be heard at all: the connection ends. Check normal workspace membership first so the hot path never runs
+  // `bootstrapAny()`; only fall back to safe-mode bootstrap admission when `inside()` rejects.
+  if (!rig()) {
     try {
-      member(cloud, peer, null);
-      return true;
+      inside();
     } catch (error) {
-      const why = outsider(error);
-      if (why !== false) throw why;
-      return false;
+      if (cloud.peersCurrent && !bootstrapAny()) {
+        // If an unvouched control-plane-listed rig attempted to connect (e.g. `rig.hello` after promoting its proof),
+        // kick an immediate `rig.proof` re-probe while still refusing the inbound connection fail-closed.
+        for (const m of cloud.fullMemberships()) {
+          if (cloud.rigOf(peer, m.workspace) === null && cloud.rigsNamed(m.workspace).some((r) => r.id === peer)) {
+            cloud.onUnvouchedRig?.(m.workspace, peer);
+          }
+        }
+        throw error;
+      }
     }
-  };
-  /// Whether it is a rig of one of this station's workspaces now (a station that only runs tasks): heard for what it tells of itself alone.
-  const rig = () => cloud.peersCurrent && cloud.rigOf(peer) !== null;
-  // Not to be heard at all: the connection ends. A roster not current yet ends nothing: its requests are refused meanwhile.
-  try {
-    if (!rig()) inside();
-  } catch (error) {
-    if (cloud.peersCurrent) throw error;
   }
   // Each request answered on its own, as it comes: answered one after another, a slow one (a sync while the station
   // was loaded) held up every other one of the caller's, whose chats all share the connection; each timed out at 30 s,
@@ -679,7 +843,8 @@ export async function servePeer(conn: Connection, cloud: Cloud, remote: Pick<Pee
   async function answerStream(stream: Stream) {
     const bytes = conn.alpn().equals(PEER_BYTES_ALPN);
     const reader = new Reader(stream, MAX_MESSAGE);
-    let answer: { result?: unknown; error?: string; bytes?: true };
+    let answer: { result?: unknown; error?: string; timeout?: true; bytes?: true };
+    let headTimedOut = false;
     let asked: unknown = null;
     // The request's bytes, and the answer's.
     let incoming: Incoming | null = null;
@@ -692,9 +857,13 @@ export async function servePeer(conn: Connection, cloud: Cloud, remote: Pick<Pee
     let unanswered = true;
     void stream.stopped().then((code) => { if (unanswered && typeof code === "number") void stream.reset(STOPPED).catch(() => {}); }, () => {});
     try {
-      const envelope = bytes
-        ? await within(15_000, reader.line(), "peer request timed out")
-        : JSON.parse((await within(15_000, readAll(stream, MAX_MESSAGE), "peer request timed out")).toString("utf8"));
+      const envelope = await (bytes
+        ? within(headReadMs, reader.line(), "peer request timed out")
+        : within(headReadMs, readAll(stream, MAX_MESSAGE), "peer request timed out").then((buf) => JSON.parse(buf.toString("utf8")))
+      ).catch((err) => {
+        if ((err as Error)?.message === "peer request timed out") headTimedOut = true;
+        throw err;
+      });
       if (typeof envelope?.workspace !== "string") throw new Error("workspace missing");
       asked = envelope.request;
       // A file asked for whole (`whole`, bus.ts) on the transport of before: answered as then, a chunk.
@@ -705,47 +874,12 @@ export async function servePeer(conn: Connection, cloud: Cloud, remote: Pick<Pee
         incoming.held = true;
         envelope.request[BYTES] = incoming;
       }
-      // Check per envelope.workspace whether `peer` is a formal peer or a rig, so a mixed-mode peer (full in WS A,
-      // rig in WS B) is never misclassified as a rig when calling in WS A.
-      const localIsRig = cloud.rigIn(envelope.workspace) !== null;
-      const inPeers = cloud.peersCurrent && cloud.membership(envelope.workspace)?.peers.some((p) => p?.id === peer) === true;
-      const asRig = !inPeers && cloud.peersCurrent ? cloud.rigOf(peer, envelope.workspace) : null;
-      if (!inPeers && asRig === null && rig() && !remote.hearsOutside?.()) throw new Error("a rig asks nothing of a station");
-      const ours = asRig === null && inside();
-      const there = ours && inPeers;
-      let result: unknown;
-      if (asRig !== null) {
-        const method = envelope.request?.method;
-        if (method !== "task.changed" && !(typeof method === "string" && RIG_TELLS.has(method))) throw new Error("a rig asks nothing of a station");
-        result = await remote.handle(envelope.workspace, peer, envelope.request ?? null);
-      } else if (there || (ours && !remote.hearsOutside?.())) {
-        member(cloud, peer, envelope.workspace);
-        const method = envelope.request?.method;
-        // (a workspace whose chain moved, this station waiting for its root's log or `open`: its chain's stations are
-        // answered only the lock's own, which bring it what it lacks: Cloud `rosterOf`)
-        const w = envelope.workspace && envelope.workspace !== cloud.home() ? envelope.workspace : null;
-        if (cloud.waiting(w) && !heardWaiting(cloud, method, envelope.workspace)) throw new Error(NOT_GIVEN);
-        result = typeof method === "string" && method.startsWith("lock.") ? answerLock(cloud, envelope.request, envelope.workspace, peer)
-          // The workspace's ways (mesh/ways.ts), kept level between its stations.
-          : typeof method === "string" && method.startsWith("ways.") ? answerWays(waysOf(cloud), envelope.request, envelope.workspace ?? cloud.home() ?? "")
-          // When this station is a rig in `envelope.workspace`, disallow stationMarks / meshScopes / meshRelays and
-          // route everything else through remote.handle (where rig.#guard enforces the explicit rig method allowlist).
-          : !localIsRig && typeof method === "string" && method.startsWith("stationMarks.") ? answerMarks(stationMarksOf(cloud), envelope.request, envelope.workspace ?? cloud.home() ?? "")
-          : !localIsRig && (method === "meshScopes.exchange" || method === "meshRelays.exchange" || method === "meshRelays.revoke") && meshDirectory ? await meshDirectory(peer, envelope.workspace ?? cloud.home() ?? "", envelope.request)
-          : localIsRig && (method === "projects.names" || method === "thread.classify") ? (() => { throw new Error(`a rig does not answer ${method}`); })()
-          : await remote.handle(envelope.workspace, peer, envelope.request ?? null);
-        // (a person's chain it took answered once it is on disk: person-chains.ts `written`)
-        if (method === "lock.person.put" || method === "lock.person.offer") await personChainsOf(cloud).written();
-      } else {
-        if (localIsRig) throw new Error("a rig does not serve outside workspaces");
-        if (cloud.membership(envelope.workspace) === null) throw new Error("station is outside this workspace");
-        result = await remote.handleOutside(peer, envelope.request ?? null, envelope.workspace);
-      }
+      const result = await answerPeerRequest(cloud, remote, meshDirectory, peer, envelope.workspace, envelope.request ?? null);
       outgoing = bytesOf(result);
       if (outgoing !== null && !bytes) throw new Error("this answer has bytes the caller's transport cannot take");
       answer = outgoing === null ? { result } : { result, bytes: true };
     } catch (error) {
-      answer = { error: (error as Error).message };
+      answer = headTimedOut ? { error: (error as Error).message, timeout: true } : { error: (error as Error).message };
       outgoing = null;
     }
     // A request this slow has callers giving up at 30 s: said, so who held the station up is found (2026-10-20: nothing

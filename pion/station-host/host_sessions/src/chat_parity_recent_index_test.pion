@@ -1,0 +1,229 @@
+import "base_codec"
+import "builders_core"
+import "builders_recent"
+import "sql_db"
+import "station_store"
+
+fn recent_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(station_store::install_said_state_index(db).is_ok(), "said_state")
+  db
+}
+
+fn prep_all(prep : builders_recent::Preparation, ws : Option[String], home : Option[String], max_steps : Int = 512) -> Int {
+  let mut steps = 0
+  while steps < max_steps {
+    steps += 1
+    match prep.step(ws, home) {
+      Ok(true) => return steps
+      Ok(false) => ()
+      Err(_) => panic("Preparation::step failed at step " + steps.to_string())
+    }
+  }
+  panic("Preparation::step did not converge within " + max_steps.to_string() + " steps")
+}
+
+fn page_ids(db : sql_db::Db, ws : Option[String], home : Option[String], limit : Int) -> (Array[Int64], Int) {
+  match builders_recent::page(db, ws, home, limit) {
+    Ok(Some((ids, total))) => {
+      let out : Array[Int64] = []
+      for j in ids {
+        out.push(station_store::json_i64(j).unwrap_or(-1L))
+      }
+      (out, total.to_int())
+    }
+    Ok(None) => panic("expected ready recent page, got None")
+    Err(_) => panic("builders_recent::page failed")
+  }
+}
+
+fn seed_thread(db : sql_db::Db, id : Int64, home : Option[String], created_at : Int64, said_at : Option[Int64], members : Array[String]) -> Unit {
+  let home_j = match home { Some(h) => base_codec::json_str(h); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'chat','CHAT',?2,?3,?4,?5)",
+      [sql_db::int64_to_json(id), base_codec::json_str("ts-" + id.to_string()), base_codec::json_str("T" + id.to_string()), sql_db::int64_to_json(created_at), home_j],
+    ).is_ok(),
+    "thread " + id.to_string(),
+  )
+  for m in members {
+    debug_assert(
+      db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(id), base_codec::json_str(m)]).is_ok(),
+      "join " + m,
+    )
+  }
+  match said_at {
+    Some(at) => {
+      debug_assert(
+        db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,1,'message','1.1','person','p','hi',?2)", [sql_db::int64_to_json(id), sql_db::int64_to_json(at)]).is_ok(),
+        "entry " + id.to_string(),
+      )
+      debug_assert(
+        db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(?1,1,1,1,0)", [sql_db::int64_to_json(id)]).is_ok(),
+        "state " + id.to_string(),
+      )
+    }
+    None => ()
+  }
+}
+
+test "parity(chat-list-index-schema): installed checks, missing versions rejection, and all 4 part DDLs" {
+  let db = recent_db()
+  debug_assert(builders_recent::installed(db, "global") is Ok(false), "global uninstalled")
+  debug_assert(builders_recent::installed(db, "scope") is Ok(false), "scope uninstalled")
+  debug_assert(builders_recent::installed(db, "home") is Ok(false), "home uninstalled")
+  debug_assert(builders_recent::installed(db, "overlap") is Ok(false), "overlap uninstalled")
+
+  // Component table without recent_chat_versions must error.
+  debug_assert(db.exec("CREATE TABLE recent_chat_meta (id INTEGER PRIMARY KEY);").is_ok(), "orphan meta")
+  debug_assert(builders_recent::installed(db, "global") is Err(_), "missing versions errors")
+  debug_assert(db.exec("DROP TABLE recent_chat_meta;").is_ok(), "drop orphan")
+
+  // Install all 4 parts and verify installed() == true.
+  debug_assert(builders_recent::install_global(db).is_ok(), "install_global")
+  debug_assert(builders_recent::install_scope(db).is_ok(), "install_scope")
+  debug_assert(builders_recent::install_home(db).is_ok(), "install_home")
+  debug_assert(builders_recent::install_overlap(db).is_ok(), "install_overlap")
+  debug_assert(builders_recent::installed(db, "global") is Ok(true), "global installed")
+  debug_assert(builders_recent::installed(db, "scope") is Ok(true), "scope installed")
+  debug_assert(builders_recent::installed(db, "home") is Ok(true), "home installed")
+  debug_assert(builders_recent::installed(db, "overlap") is Ok(true), "overlap installed")
+  db.close()
+}
+
+test "parity(chat-list-index & bounded & page-size & entry-rowid & prepare): global ordering, dirty triggers, rowid eviction, EXPLAIN QUERY PLAN, and bounded batching" {
+  let db = recent_db()
+  // Seed 12 threads with varying said_at / created_at to verify ordering & bounded batching (limit=4).
+  for i in 1..<13 {
+    let tid = i.to_int64()
+    let said : Option[Int64] = if i % 3 == 0 { None } else { Some(tid * 100L) }
+    seed_thread(db, tid, None, tid * 10L, said, [])
+  }
+  let prep = match builders_recent::Preparation::new(db, limit=4) { Ok(p) => p; Err(_) => panic("prep new") }
+  let steps = prep_all(prep, None, None)
+  debug_assert(steps >= 3, "bounded batching took multiple steps: " + steps.to_string())
+
+  // EXPLAIN QUERY PLAN uses recent_chat_order without TEMP B-TREE or full scan.
+  let plan = plan_text(db, "SELECT thread FROM recent_chat_rows INDEXED BY recent_chat_order ORDER BY at DESC, said_at DESC, created_at DESC, thread DESC LIMIT ?", [base_codec::json_int(5)])
+  debug_assert(plan.contains("recent_chat_order") && !plan.contains("TEMP B-TREE"), "global plan=" + plan)
+
+  // Top 3 should be threads 11 (said=1100), 10 (said=1000), 8 (said=800); total = 12.
+  let (ids, total) = page_ids(db, None, None, 3)
+  debug_assert(total == 12 && ids.length() == 3 && ids[0] == 11L && ids[1] == 10L && ids[2] == 8L, "global top 3 order")
+  // P1-4 regression: page size 0 returns empty; negative page size is rejected across global/workspace/home.
+  let (z_ids, z_total) = page_ids(db, None, None, 0)
+  debug_assert(z_ids.length() == 0 && z_total == 0, "zero page size")
+  debug_assert(builders_recent::page(db, None, None, -1) is Err(_), "negative global limit rejected")
+  debug_assert(builders_recent::page(db, Some("w1"), Some("home"), -5) is Err(_), "negative workspace limit rejected")
+  debug_assert(builders_recent::page(db, Some("home"), Some("home"), -1) is Err(_), "negative home limit rejected")
+
+  // Updating entry timestamp marks thread dirty and moves thread 1 to the top after re-step.
+  debug_assert(db.run("UPDATE entries SET at=9999 WHERE thread=1 AND n=1", []).is_ok(), "update entry at")
+  debug_assert(builders_recent::page(db, None, None, 3) is Ok(None), "dirty page returns None until prepared")
+  let _ = prep_all(prep, None, None)
+  let (ids2, total2) = page_ids(db, None, None, 3)
+  debug_assert(total2 == 12 && ids2[0] == 1L && ids2[1] == 11L, "thread 1 promoted to #1")
+
+  // Entry rowid replacement trigger (INSERT OR REPLACE with same rowid on another thread) marks evicted thread dirty.
+  let rid = match db.first("SELECT rowid FROM entries WHERE thread=1 AND n=1", []) {
+    Ok(Some(r)) => station_store::json_i64(sql_db::row_val(r, "rowid")).unwrap_or(0L)
+    _ => panic("rowid")
+  }
+  debug_assert(
+    db.run("INSERT OR REPLACE INTO entries(rowid,thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,2,99,'message','99.1','person','p','evict',50000)", [sql_db::int64_to_json(rid)]).is_ok(),
+    "replace rowid",
+  )
+  debug_assert(db.first("SELECT 1 FROM recent_chat_dirty WHERE thread=1", []) is Ok(Some(_)), "evicted thread 1 marked dirty")
+  let _ = prep_all(prep, None, None)
+  let (ids3, _) = page_ids(db, None, None, 3)
+  debug_assert(ids3[0] == 2L && ids3[1] == 11L && ids3[2] == 10L, "after eviction thread 2 is #1 (50000) and thread 1 dropped from top 3")
+  db.close()
+}
+
+test "parity(chat-list-scope-build & rows & order & source & journal & visibility): multi-workspace isolation, shared chat dedup, recursive triggers ON/OFF, home moves" {
+  for recursive in [false, true] {
+    let db = recent_db()
+    debug_assert(db.exec(if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" }).is_ok(), "pragma")
+    mk_sess(db, "a1", "ember", 10L, sc="all", ws=Some("w1"))
+    mk_sess(db, "a2", "ember", 10L, sc="all", ws=Some("w1"))
+    mk_sess(db, "b1", "ember", 10L, sc="all", ws=Some("w2"))
+
+    // Thread 1: home in w1 (even though b1 is member -> only w1 sees it).
+    seed_thread(db, 1L, Some("a1"), 100L, Some(1000L), ["a1", "b1"])
+    // Thread 2: home in w2 -> only w2 sees it.
+    seed_thread(db, 2L, Some("b1"), 100L, Some(2000L), ["a1", "b1"])
+    // Thread 3: shared (home=NULL) with TWO w1 members (a1, a2) and one w2 member (b1) -> counted ONCE per workspace!
+    seed_thread(db, 3L, None, 100L, Some(1500L), ["a1", "a2", "b1"])
+    // Thread 4: orphan (home=NULL, no members) -> neither non-home workspace sees it.
+    seed_thread(db, 4L, None, 100L, Some(3000L), [])
+
+    let prep = match builders_recent::Preparation::new(db, limit=2) { Ok(p) => p; Err(_) => panic("prep") }
+    let _ = prep_all(prep, Some("w1"), Some("home"))
+    let _ = prep_all(prep, Some("w2"), Some("home"))
+
+    let (w1_ids, w1_total) = page_ids(db, Some("w1"), Some("home"), 10)
+    let (w2_ids, w2_total) = page_ids(db, Some("w2"), Some("home"), 10)
+    debug_assert(w1_total == 2 && w1_ids.length() == 2 && w1_ids[0] == 3L && w1_ids[1] == 1L, "w1 sees [3, 1]")
+    debug_assert(w2_total == 2 && w2_ids.length() == 2 && w2_ids[0] == 2L && w2_ids[1] == 3L, "w2 sees [2, 3]")
+
+    // Moving thread 1's home from a1 (w1) to b1 (w2) updates both workspaces after re-step.
+    debug_assert(db.run("UPDATE threads SET home='b1' WHERE id=1", []).is_ok(), "move home to b1")
+    let _ = prep_all(prep, Some("w1"), Some("home"))
+    let _ = prep_all(prep, Some("w2"), Some("home"))
+    let (w1_after, w1_t2) = page_ids(db, Some("w1"), Some("home"), 10)
+    let (w2_after, w2_t2) = page_ids(db, Some("w2"), Some("home"), 10)
+    debug_assert(w1_t2 == 1 && w1_after.length() == 1 && w1_after[0] == 3L, "w1 lost thread 1")
+    debug_assert(w2_t2 == 3 && w2_after.length() == 3 && w2_after[0] == 2L && w2_after[1] == 3L && w2_after[2] == 1L, "w2 gained thread 1")
+
+    // Deleting shared thread 3 removes it from both workspaces.
+    debug_assert(db.run("DELETE FROM threads WHERE id=3", []).is_ok(), "delete thread 3")
+    let _ = prep_all(prep, Some("w1"), Some("home"))
+    let _ = prep_all(prep, Some("w2"), Some("home"))
+    let (w1_del, w1_td) = page_ids(db, Some("w1"), Some("home"), 10)
+    let (w2_del, w2_td) = page_ids(db, Some("w2"), Some("home"), 10)
+    debug_assert(w1_td == 0 && w1_del.length() == 0, "w1 empty after delete")
+    debug_assert(w2_td == 2 && w2_del.length() == 2 && w2_del[0] == 2L && w2_del[1] == 1L, "w2 has [2, 1]")
+    db.close()
+  }
+}
+
+test "parity(chat-list-home-index & source & batching & overlap & interleaved): home workspace includes legacy NULL ws, orphan chats, overlap dedup, and interleaved writes" {
+  let db = recent_db()
+  mk_sess(db, "h_explicit", "ember", 10L, sc="all", ws=Some("home"))
+  mk_sess(db, "h_legacy", "ember", 10L, sc="all", ws=None)
+  mk_sess(db, "other_ws", "ember", 10L, sc="all", ws=Some("other"))
+
+  // Thread 1: explicit home ws session.
+  seed_thread(db, 1L, Some("h_explicit"), 10L, Some(100L), ["h_explicit"])
+  // Thread 2: legacy NULL ws session (belongs to home).
+  seed_thread(db, 2L, Some("h_legacy"), 10L, Some(200L), ["h_legacy"])
+  // Thread 3: shared thread with BOTH h_explicit and h_legacy (overlap! must count ONCE in home!).
+  seed_thread(db, 3L, None, 10L, Some(300L), ["h_explicit", "h_legacy"])
+  // Thread 4: orphan thread (home=NULL, no members) -> visible in home!
+  seed_thread(db, 4L, None, 10L, Some(400L), [])
+  // Thread 5: other workspace -> NOT visible in home!
+  seed_thread(db, 5L, Some("other_ws"), 10L, Some(500L), ["other_ws"])
+
+  let prep = match builders_recent::Preparation::new(db, limit=2) { Ok(p) => p; Err(_) => panic("prep") }
+  // Step once (partial), interleave a new legacy-home thread 6 and a mutation to thread 1, then finish!
+  let _ = prep.step(Some("home"), Some("home"))
+  seed_thread(db, 6L, Some("h_legacy"), 10L, Some(600L), ["h_legacy"])
+  debug_assert(db.run("UPDATE entries SET at=700 WHERE thread=1 AND n=1", []).is_ok(), "interleaved bump")
+  let _ = prep_all(prep, Some("home"), Some("home"))
+
+  let (home_ids, home_total) = page_ids(db, Some("home"), Some("home"), 10)
+  // Visible in home: 1 (700), 6 (600), 4 (400), 3 (300, counted once!), 2 (200); total = 5 (excludes 5).
+  debug_assert(home_total == 5 && home_ids.length() == 5, "home total=5, got " + home_total.to_string())
+  debug_assert(home_ids[0] == 1L && home_ids[1] == 6L && home_ids[2] == 4L && home_ids[3] == 3L && home_ids[4] == 2L, "home order exact")
+
+  // Short scope ("other") can finish independently while another scope ("busy") has 120 sessions unprepared.
+  for i in 0..<120 {
+    mk_sess(db, "busy-" + i.to_string(), "ember", 10L, sc="all", ws=Some("busy"))
+  }
+  let _ = prep.step(Some("busy"), Some("home"))
+  let _ = prep_all(prep, Some("other"), Some("home"))
+  let (other_ids, other_total) = page_ids(db, Some("other"), Some("home"), 10)
+  debug_assert(other_total == 1 && other_ids.length() == 1 && other_ids[0] == 5L, "other scope finished while busy pending")
+  db.close()
+}

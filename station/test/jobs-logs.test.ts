@@ -210,6 +210,62 @@ describe("jobs' files", { concurrency: true }, () => {
     assert.ok(!existsSync(join(logs, "over.log")) && !existsSync(join(logs, "ghost.log")));
   });
 
+  test("collect asks its jobs' ends of the readers when given them, never the store on the station's thread", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "jobs-logs-"));
+    dirs.push(dir);
+    const store = Store.open(":memory:");
+    stores.push(store);
+    const asked: string[][] = [];
+    // (the readers' answer: the store's own rows, read here as a reader would read them, and given later)
+    const jobsEnds = store.jobsEnds.bind(store);
+    const jobs = new Jobs({
+      store, data: dir, notify: () => undefined, link: () => null,
+      jobsEnds: async (ids) => {
+        asked.push([...ids]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return jobsEnds(ids);
+      },
+    });
+    all.push(jobs);
+    let onThread = 0;
+    store.jobsEnds = (ids: readonly string[]) => (onThread++, jobsEnds(ids));
+    const logs = join(dir, "jobs", "logs");
+    const T = 1_000_000_000_000;
+    const old = (T - JOB_FILES_ORPHAN_MS - JOB_LOGS_KEPT_MS) / 1000;
+    const row = (id: string, state: string, endedAt: number | null) => ({
+      id, sessionKey: "s1", name: id, command: "true", cwd: dir, port: null, token: `t-${id}`, state, pgid: null,
+      exitCode: state === "running" ? null : 0, startedAt: T - JOB_LOGS_KEPT_MS - 2000, endedAt, restarts: 0, log: join(logs, `${id}.log`), watch: false,
+    });
+    store.insertJob(row("over", "exited", T - JOB_LOGS_KEPT_MS - 1000));
+    store.insertJob(row("recent", "exited", T - 1000));
+    store.insertJob(row("unended", "exited", null));
+    for (const id of ["over", "recent", "unended", "ghost"]) {
+      writeFileSync(join(logs, `${id}.log`), "x");
+      utimesSync(join(logs, `${id}.log`), old, old);
+    }
+    assert.deepEqual((await jobs.collect(T)).sort(), ["ghost", "over"], "past its time, and one the store has not");
+    assert.equal(onThread, 0, "the store not read on the station's thread");
+    assert.deepEqual(asked.flat().sort(), ["ghost", "over", "recent", "unended"]);
+    assert.ok(existsSync(join(logs, "recent.log")) && existsSync(join(logs, "unended.log")), "the others kept");
+    assert.ok(!existsSync(join(logs, "over.log")) && !existsSync(join(logs, "ghost.log")));
+  });
+
+  test("collect keeps the files of jobs the readers could not say", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "jobs-logs-"));
+    dirs.push(dir);
+    const store = Store.open(":memory:");
+    stores.push(store);
+    const jobs = new Jobs({ store, data: dir, notify: () => undefined, link: () => null, jobsEnds: async () => { throw new Error("readers closed"); } });
+    all.push(jobs);
+    const logs = join(dir, "jobs", "logs");
+    const T = 1_000_000_000_000;
+    const old = (T - JOB_FILES_ORPHAN_MS - JOB_LOGS_KEPT_MS) / 1000;
+    writeFileSync(join(logs, "ghost.log"), "x");
+    utimesSync(join(logs, "ghost.log"), old, old);
+    assert.deepEqual(await jobs.collect(T), []);
+    assert.ok(existsSync(join(logs, "ghost.log")));
+  });
+
   test("a job's exit code is there whole or not at all: written aside, then moved into place", { skip: WINDOWS && "the wrapper's sh and mv" }, () => {
     // A watch on jobs/exit hears the file as it is made: on Linux one made empty by `>` and written after was read as
     // no code (a job an earlier station started, CI 2026-11-17). Here mv says what it found as it moved it.

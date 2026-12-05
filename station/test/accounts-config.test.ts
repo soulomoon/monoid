@@ -7,7 +7,11 @@ import { needsKey, runtimesOf } from "../src/accounts/profiles.ts";
 import { accessEnv, billedPerUse, codexOverrides, dshRoute, OPENCODE, piRoute, profileEnv, profileRuntimes, vertexAccount, vertexKeyFile } from "../src/agents/profiles.ts";
 import { groupOf } from "../src/agents/providers.ts";
 import type { Profile } from "../src/agents/runtime.ts";
-import { hubConfig } from "../src/sessions/config.ts";
+import { hubConfig, refusesModel, runs, spelling } from "../src/sessions/config.ts";
+import { fingerprint, resolvedModel } from "../src/sessions/decision.ts";
+import { fitsModel, pickProfile, serves } from "../src/sessions/pool.ts";
+import { pickHaikuModel } from "../src/sessions/selection-intent.ts";
+import { titleCompletion } from "../src/sessions/title-completion.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { temp } from "./accounts-fakes.ts";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -43,11 +47,9 @@ test("a config is filled in from what it says", () => {
   assert.equal(config.warmMs, 300_000);
 });
 
-test("maxConcurrentTurns defaults to 0 (unlimited) and honors explicit positive override", () => {
-  assert.equal(hubConfig({}, "/data").maxConcurrentTurns, 0);
-  assert.equal(hubConfig({ maxConcurrentTurns: 0 }, "/data").maxConcurrentTurns, 0);
-  assert.equal(hubConfig({ maxConcurrentTurns: -3 }, "/data").maxConcurrentTurns, 0);
-  assert.equal(hubConfig({ maxConcurrentTurns: 7.9 }, "/data").maxConcurrentTurns, 7);
+test("a maxConcurrentTurns left in config.json is ignored", () => {
+  const config = hubConfig({ maxConcurrentTurns: 1 }, "/data");
+  assert.equal("maxConcurrentTurns" in config, false);
 });
 
 test("what cannot run is refused in words", () => {
@@ -213,4 +215,226 @@ test("google-vertex profile passes checkConfig with a key, runs agy only, is bil
   assert.equal(overridden.AGY_ADC_AUTH, "1");
   assert.equal(overridden.GOOGLE_APPLICATION_CREDENTIALS, vertexKeyFile(profile.home));
   assert.equal(overridden.GEMINI_API_KEY, undefined);
+});
+
+test("a subscription runs only what its tier's check lists of the models it names; a key, a gateway or no list yet keeps them all", () => {
+  const raw = {
+    profiles: [
+      { id: "free-codex", runtime: "codex", home: "homes/fc", access: { kind: "subscription" }, model: "gpt-6.2-astra", models: ["gpt-6.1-terra", "gpt-6.2-astra"] },
+      { id: "pro-codex", runtime: "codex", home: "homes/pc", access: { kind: "subscription" }, model: "gpt-6.2-astra", models: ["gpt-6.2-astra"] },
+      { id: "claude-1m", runtime: "claude", home: "homes/c1", access: { kind: "subscription" }, models: ["claude-opus-5-5[1m]", "claude-fable-5-2"] },
+      { id: "unchecked-sub", runtime: "codex", home: "homes/us", access: { kind: "subscription" }, models: ["gpt-6.2-astra"] },
+      { id: "empty-sub", runtime: "codex", home: "homes/es", access: { kind: "subscription" }, models: ["gpt-6.2-astra"] },
+      { id: "api-key", home: "homes/ak", access: { kind: "api-provider", provider: "openai", key: "k" }, model: "custom-preview-model", models: ["custom-preview-model"] },
+      { id: "gateway", runtime: "codex", home: "homes/gw", access: { kind: "api-provider", provider: "custom", endpoint: "https://gateway.example.com/v1", key: "k" }, models: ["gpt-6.2-astra"] },
+    ],
+  };
+  const found: Record<string, string[] | null> = {
+    "free-codex": ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"],
+    "pro-codex": ["gpt-6.1-terra", "gpt-6.2-astra"],
+    "claude-1m": ["claude-opus-5-5", "claude-sonnet-5-5"],
+    "unchecked-sub": null,
+    "empty-sub": [],
+    "api-key": ["gpt-6.2-sol"],
+    gateway: ["gpt-6.2-sol"],
+  };
+  const cfg = hubConfig(raw, "/data", (id) => found[id] ?? null);
+  const byId = Object.fromEntries(cfg.profiles.map((p) => [p.id, p]));
+  assert.deepEqual(byId["free-codex"]!.models, ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"]);
+  assert.deepEqual(byId["free-codex"]!.named, []);
+  assert.equal(byId["free-codex"]!.model, undefined);
+  assert.deepEqual(byId["pro-codex"]!.models, ["gpt-6.2-astra", "gpt-6.1-terra"]);
+  assert.equal(byId["pro-codex"]!.model, "gpt-6.2-astra");
+  assert.deepEqual(byId["claude-1m"]!.models, ["claude-opus-5-5[1m]", "claude-opus-5-5", "claude-sonnet-5-5"]);
+  assert.deepEqual(byId["claude-1m"]!.named, ["claude-opus-5-5[1m]"]);
+  assert.deepEqual(byId["unchecked-sub"]!.models, ["gpt-6.2-astra"]);
+  assert.deepEqual(byId["empty-sub"]!.models, ["gpt-6.2-astra"]);
+  assert.deepEqual(byId["api-key"]!.models, ["custom-preview-model", "gpt-6.2-sol"]);
+  assert.deepEqual(byId["api-key"]!.named, ["custom-preview-model"]);
+  assert.equal(byId["api-key"]!.model, "custom-preview-model");
+  assert.deepEqual(byId["gateway"]!.models, ["gpt-6.2-astra", "gpt-6.2-sol"]);
+
+  // Devin Fusion combinations the check offers to tick (`allowed`) stay when named, and are not run unless named.
+  const devin = hubConfig(
+    { profiles: [{ id: "dv", runtime: "devin", home: "homes/dv", access: { kind: "subscription" }, models: ["fusion-gpt-6-sol-sidekick-swe-2-medium", "fusion-removed-combo"] }] },
+    "/data",
+    () => ["gpt-6-sol"],
+    () => ["gpt-6-sol", "fusion-gpt-6-sol-sidekick-swe-2-medium", "fusion-other-unticked"],
+  );
+  assert.deepEqual(devin.profiles[0]!.named, ["fusion-gpt-6-sol-sidekick-swe-2-medium"]);
+  assert.deepEqual(devin.profiles[0]!.models, ["fusion-gpt-6-sol-sidekick-swe-2-medium", "gpt-6-sol"]);
+});
+
+test("disabledModels filters enabled models per profile without affecting sibling profiles", () => {
+  const raw = {
+    profiles: [
+      { id: "p1", runtime: "claude", home: "homes/p1", access: { kind: "subscription" }, model: "claude-sonnet-5", disabledModels: ["claude-sonnet-5", "anthropic/claude-haiku-4-5", "removed-model"] },
+      { id: "p2", runtime: "claude", home: "homes/p2", access: { kind: "subscription" }, model: "claude-sonnet-5" },
+      { id: "unchecked", home: "homes/u", access: { kind: "api-provider", provider: "openai", key: "k" }, model: "gpt-6", disabledModels: ["gpt-6"] },
+    ],
+  };
+  const found: Record<string, string[] | null> = {
+    p1: ["claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"],
+    p2: ["claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"],
+    unchecked: null,
+  };
+  const cfg = hubConfig(raw, "/data", (id) => found[id] ?? null);
+  const byId = Object.fromEntries(cfg.profiles.map((p) => [p.id, p]));
+  assert.deepEqual(byId.p1!.models, ["claude-opus-5-5"]);
+  assert.deepEqual(byId.p1!.disabledModels, ["claude-sonnet-5", "claude-haiku-4-5"]);
+  assert.equal(byId.p1!.model, undefined);
+  assert.deepEqual(byId.p2!.models, ["claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"]);
+  assert.equal(byId.p2!.disabledModels, undefined);
+  assert.equal(byId.p2!.model, "claude-sonnet-5");
+  assert.deepEqual(byId.unchecked!.models, []);
+  assert.deepEqual(byId.unchecked!.disabledModels, ["gpt-6"]);
+  assert.equal(byId.unchecked!.model, undefined);
+
+  // When every disabledModels entry is filtered out (provider dropped it), raw disabledModels must not leak through.
+  const stale = hubConfig(
+    { profiles: [{ id: "stale", runtime: "claude", home: "homes/s", access: { kind: "subscription" }, disabledModels: ["dropped-model"] }] },
+    "/data",
+    () => ["claude-opus-5-5"],
+  ).profiles[0]!;
+  assert.deepEqual(stale.models, ["claude-opus-5-5"]);
+  assert.equal(stale.disabledModels, undefined);
+  assert.equal("disabledModels" in stale, false);
+});
+
+test("disabledModels gate blocks all-disabled default, unstrict fallback, Fusion/agy variants, decision, and title/intent fallbacks", () => {
+  const signals = {
+    health: () => ({ check: { state: "ok" }, quota: { state: "ok", windows: [] } }),
+    load: () => 0,
+    lastPicked: () => 0,
+    now: () => 1_000,
+  };
+
+  // All models disabled: serves(p, null) is false; pickProfile skips it and throws if no other profile remains.
+  const allOffCfg = hubConfig(
+    {
+      profiles: [
+        { id: "off", runtime: "claude", home: "homes/off", access: { kind: "subscription" }, disabledModels: ["claude-opus-5-5", "claude-sonnet-5"] },
+        { id: "on", runtime: "claude", home: "homes/on", access: { kind: "subscription" }, disabledModels: ["claude-sonnet-5"] },
+      ],
+    },
+    "/data",
+    () => ["claude-opus-5-5", "claude-sonnet-5"],
+  );
+  const off = allOffCfg.profiles[0]!;
+  const on = allOffCfg.profiles[1]!;
+  assert.equal(serves(off, null), false);
+  assert.equal(serves(on, null), true);
+  assert.equal(pickProfile([off, on], null, signals, true).id, "on");
+  assert.equal(pickProfile([off, on], null, signals, false).id, "on");
+  assert.throws(() => pickProfile([off], null, signals, true), /no profile has any model enabled/);
+  assert.throws(() => pickProfile([off], null, signals, false), /no profile has any model enabled/);
+
+  // Explicit disabledModels must not take the strict=false "bound before models were enabled" fallback.
+  assert.throws(() => pickProfile([off, on], "claude-sonnet-5", signals, false), /no profile has claude-sonnet-5 enabled/);
+  assert.equal(fitsModel([off, on], off, "claude-sonnet-5"), false);
+  assert.equal(fitsModel([off, on], on, "claude-sonnet-5"), false);
+
+  // An unchecked profile without disabledModels still takes the strict=false fallback while a disabled profile is skipped.
+  const unchecked = hubConfig(
+    { profiles: [{ id: "u", runtime: "claude", home: "homes/u", access: { kind: "subscription" } }] },
+    "/data",
+    () => null,
+  ).profiles[0]!;
+  assert.equal(pickProfile([on, unchecked], "claude-sonnet-5", signals, false).id, "u");
+  assert.equal(fitsModel([on, unchecked], on, "claude-sonnet-5"), false);
+  assert.equal(fitsModel([on, unchecked], unchecked, "claude-sonnet-5"), true);
+
+  // Devin Fusion and agy variants through hubConfig without hand-listing the disabled entry in `models` or `check.models`.
+  const devin = hubConfig(
+    {
+      profiles: [{
+        id: "dv",
+        runtime: "devin",
+        home: "homes/dv",
+        access: { kind: "subscription" },
+        disabledModels: ["fusion-gpt-6-sol-sidekick-swe-2-medium"],
+      }],
+    },
+    "/data",
+    () => ["gpt-6-sol"],
+    () => ["gpt-6-sol", "fusion-gpt-6-sol-sidekick-swe-2-medium"],
+  ).profiles[0]!;
+  assert.deepEqual(devin.disabledModels, ["fusion-gpt-6-sol-sidekick-swe-2-medium"]);
+  assert.equal(runs(devin, "gpt-6-sol"), true);
+  assert.equal(spelling(devin, "fusion-gpt-6-sol-sidekick-swe-2-medium"), null);
+  assert.equal(runs(devin, "fusion-gpt-6-sol-max-sidekick-swe-2-medium"), false);
+
+  const agy = hubConfig(
+    {
+      profiles: [{
+        id: "ag",
+        runtime: "agy",
+        home: "homes/ag",
+        access: { kind: "subscription" },
+        disabledModels: ["gemini-4-pro-high"],
+      }],
+    },
+    "/data",
+    () => ["gemini-4-pro-low"],
+  ).profiles[0]!;
+  assert.deepEqual(agy.disabledModels, ["gemini-4-pro-high"]);
+  assert.equal(runs(agy, "gemini-4-pro-low"), true);
+  assert.equal(spelling(agy, "gemini-4-pro-high"), null);
+  assert.equal(runs(agy, "gemini-4-pro-high"), false);
+
+  // Shared Node/Pion modelDisabled parity table: context suffixes, modelKey spellings, Devin Fusion, and agy tiers.
+  const parityCases: Array<{ rt: "claude" | "agy" | "devin"; disabled: string[]; query: string; blocked: boolean }> = [
+    { rt: "claude", disabled: ["claude-opus-5-5"], query: "claude-opus-5-5", blocked: true },
+    { rt: "claude", disabled: ["claude-opus-5-5"], query: "claude-opus-5-5[1m]", blocked: true },
+    { rt: "claude", disabled: ["claude-opus-5-5[1m]"], query: "claude-opus-5-5[1m]", blocked: true },
+    { rt: "claude", disabled: ["claude-opus-5-5[1m]"], query: "claude-opus-5-5", blocked: false },
+    { rt: "claude", disabled: ["claude-sonnet-4-5"], query: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", blocked: true },
+    { rt: "claude", disabled: ["claude-sonnet-4.5@20250929"], query: "claude-sonnet-4-5", blocked: true },
+    { rt: "claude", disabled: ["claude-sonnet-4-5"], query: "claude-sonnet-4.5@20250929[1m]", blocked: true },
+    { rt: "agy", disabled: ["gemini-4-pro-high"], query: "gemini-4-pro-high", blocked: true },
+    { rt: "agy", disabled: ["gemini-4-pro-high"], query: "gemini-4-pro-low", blocked: false },
+    { rt: "agy", disabled: ["gemini-4-pro"], query: "gemini-4-pro-high", blocked: true },
+    { rt: "devin", disabled: ["fusion-gpt-6-sol-sidekick-swe-2-medium"], query: "fusion-gpt-6-sol-sidekick-swe-2-medium", blocked: true },
+    { rt: "devin", disabled: ["fusion-gpt-6-sol-sidekick-swe-2-medium"], query: "fusion-gpt-6-sol-high-sidekick-swe-2-medium", blocked: true },
+    { rt: "devin", disabled: ["fusion-gpt-6-sol-sidekick-swe-2-medium"], query: "gpt-6-sol", blocked: false },
+  ];
+  for (const tc of parityCases) {
+    const p = hubConfig(
+      { profiles: [{ id: "t", runtime: tc.rt, home: "homes/t", disabledModels: tc.disabled }] },
+      "/data",
+      () => null,
+    ).profiles[0]!;
+    assert.equal(refusesModel(p, tc.query), tc.blocked, `parity ${tc.rt} disabled=${tc.disabled.join(",")} query=${tc.query}`);
+  }
+
+  // Decision fingerprint and resolvedModel refuse a disabled model immediately.
+  const decBefore = hubConfig(
+    { profiles: [{ id: "ds", home: "homes/ds", access: { kind: "api-provider", provider: "deepseek", key: "k" }, models: ["deepseek-v4-flash"] }] },
+    "/data",
+    () => ["deepseek-v4-flash", "deepseek-v4"],
+  ).profiles[0]!;
+  const decAfter = hubConfig(
+    { profiles: [{ id: "ds", home: "homes/ds", access: { kind: "api-provider", provider: "deepseek", key: "k" }, models: ["deepseek-v4-flash"], disabledModels: ["deepseek-v4-flash"] }] },
+    "/data",
+    () => ["deepseek-v4-flash", "deepseek-v4"],
+  ).profiles[0]!;
+  const cap = { state: "ready", detail: "ok", reason: "found", model: "deepseek-v4-flash", provider: "chat_logprobs" as const, models: ["deepseek-v4-flash"], fingerprint: fingerprint(decBefore) };
+  assert.ok(resolvedModel(decBefore, cap, "deepseek-v4-flash"));
+  assert.notEqual(fingerprint(decBefore), fingerprint(decAfter));
+  assert.equal(resolvedModel(decAfter, cap, "deepseek-v4-flash"), undefined);
+  assert.equal(resolvedModel(decAfter, { ...cap, fingerprint: fingerprint(decAfter) }, "deepseek-v4-flash"), undefined);
+
+  // Title completion and selection-intent fallbacks refuse disabled models.
+  const dsRunOn = { ...decAfter, spelling: (m: string) => spelling(decAfter, m) };
+  assert.equal(titleCompletion(dsRunOn, null, "s1"), null);
+  assert.equal(titleCompletion(dsRunOn, "deepseek-v4-flash", "s1"), null);
+  assert.equal(titleCompletion(dsRunOn, "deepseek-v4", "s1")?.model, "deepseek-v4");
+
+  const haikuOff = hubConfig(
+    { profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", access: { kind: "subscription" }, disabledModels: ["claude-haiku-5"] }] },
+    "/data",
+    () => ["claude-opus-5-5", "claude-haiku-5"],
+  ).profiles[0]!;
+  assert.equal(pickHaikuModel({ ...haikuOff, spelling: (m: string) => spelling(haikuOff, m) }), undefined);
+  assert.equal(pickHaikuModel({ ...off, spelling: (m: string) => spelling(off, m) }), undefined);
 });

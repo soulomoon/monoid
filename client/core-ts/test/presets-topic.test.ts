@@ -388,12 +388,13 @@ test("a_preset_that_binds_a_model_starts_only_on_stations_that_run_it_never_on_a
   assert.equal(v(values, 1).pick.value.model, "claude-sonnet-5-5");
   // Made again, the page asks each station whether it runs the preset's model of the models it made of that station's
   // overview already, not each made anew (six times a page, a second and more on a phone before its model showed):
-  // its own station's alone, as with no preset.
+  // its own station's alone, as with no preset, and that one kept too while its overview and the minute are (a new
+  // object of the profiles serving the workspace each time made it again).
   const made = work.models;
   call(core, ui, 30, "newChat.pick", { scope: "ws", preset: "review", presetStation: S });
   await host.settle();
   apply(host, values);
-  assert.equal(work.models - made, 1, "only the station it is on, as the page shows it");
+  assert.equal(work.models - made, 0, "none made again: the overviews are as they were");
   // Mini is not offered, and asked for it is refused saying why, the page as it was.
   assert.deepEqual(v(values, 1).stations.map((s: { id: string }) => s.id), ["st"]);
   call(core, ui, 4, "newChat.pick", { scope: "ws", station: "st2" });
@@ -578,6 +579,9 @@ test("ephemeral_jobLog_presets_and_coldstart_screens_terminals_authDigest_readon
   });
   const ui = core.connect();
   const values = new Map<number, unknown>();
+  // (as where they were read as its stream opened, something showing them then: nothing owed, none read on subscribing,
+  // sync.ts `SHOWN_BY`)
+  link.owed.clear();
   subscribe(core, ui, 1, { topic: "screens", station: S });
   subscribe(core, ui, 2, { topic: "terminals", station: S });
   subscribe(core, ui, 3, { topic: "presets", station: S });
@@ -648,6 +652,8 @@ test("ephemeral_jobLog_presets_and_coldstart_screens_terminals_authDigest_readon
   c2.inner.data.device.put("auth", `capRev:${S}:screens`, { rev: sRev2, denied: false });
   link2.memory.deletePrefix("screens");
   c2.inner.data.keepStationMemory(S, "screens", { screens: [{ id: "desktop", kind: "desktop", title: "LateSeed", width: 800, height: 600, viewers: [], controlledBy: [] }], outdated: false, authDigest: c2.inner.store.authGen.workspaceDigest("ws"), capRev: sRev2 });
+  // (nothing owed: none read on subscribing, sync.ts `SHOWN_BY`)
+  link2.owed.clear();
   subscribe(c2, ui2, 1, { topic: "screens", station: S });
   await h2.settle();
   apply(h2, vals2);
@@ -731,6 +737,8 @@ test("same_gen_sse_beats_older_inflight_get_and_403_clears_screens_terminals_con
     }
     return undefined;
   });
+  // (read as a stream opens only while shown: sync.ts `SHOWN_BY`)
+  subscribe(core, ui, 50, { topic: "screens", station: S });
   core.inner.stations.snapshot(S);
   await host.settle();
   assert.equal(core.inner.stations.isDenied("screens", S), true, "403 on GET /screens marks screens denied");
@@ -998,6 +1006,11 @@ test("r11_capRev_survives_readonly_403_restart_and_500_deeplink_and_tap_abort_an
     "GET /terminals": { terminals: [{ id: "t-disk", by: "a@x.com", cwd: "/tmp", at: 1, looking: [] }] },
   };
   const first = await started(said as never);
+  // (shown, so read and kept: sync.ts `SHOWN_BY`)
+  const firstUi = first.core.connect();
+  subscribe(first.core, firstUi, 1, { topic: "screens", station: S });
+  subscribe(first.core, firstUi, 2, { topic: "terminals", station: S });
+  await first.host.settle();
   const firstDigest = first.core.inner.store.authGen.workspaceDigest("ws");
   assert.ok(firstDigest);
   await first.host.time.pass(KEEP_MS + 1_000, 1_000);

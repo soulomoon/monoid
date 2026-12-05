@@ -9,10 +9,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Effect, Fiber } from "effect";
 import { Bridge, bridgeIroh } from "../src/hosts/bridge.ts";
 import { loadAddon, nodeIroh } from "../src/hosts/node-iroh.ts";
+import { type Addon, addonIroh } from "../src/hosts/node-addon.ts";
 import type { Iroh, IrohStream } from "../src/iroh.ts";
-import { type BoundEndpoint, wrapIroh } from "../src/iroh-bindings.ts";
+import { type BoundConnection, type BoundEndpoint, type BoundStream, wrapIroh } from "../src/iroh-bindings.ts";
 import { NodeShell } from "./node-shell.ts";
 import { run } from "./run.ts";
 
@@ -39,12 +41,13 @@ function loopback(endpoint: J): string[] {
 }
 
 /// `iroh` binds both ends; `bound(i)`: the addon's endpoint the `i`th bind made.
-async function acceptsOver(iroh: Iroh, bound: (i: number) => J, relayControls = false) {
+async function acceptsOver(iroh: Iroh, bound: (i: number) => J, relayControls: boolean | ("setDisabledRelays" | "insertRelay" | "removeRelay")[] = false) {
   const a = await run(iroh.bind({ secretKey: randomBytes(32), relayUrls: [], lookup: false, relayOnly: false }));
   const b = await run(iroh.bind({ secretKey: randomBytes(32), relayUrls: [], lookup: false, relayOnly: false, alpns: [utf8("test/1")] }));
   assert.equal(typeof b.accept, "function");
   for (const method of ["setDisabledRelays", "insertRelay", "removeRelay"] as const) {
-    assert.equal(typeof b[method], relayControls ? "function" : "undefined");
+    const offered = Array.isArray(relayControls) ? relayControls.includes(method) : relayControls;
+    assert.equal(typeof b[method], offered ? "function" : "undefined", method);
   }
   a.addAddr({ id: b.id(), ips: loopback(bound(1)) });
   const coming = run(b.accept!());
@@ -83,7 +86,8 @@ test("the Node host's endpoint takes a connection on its ALPN", { skip }, async 
       return e;
     },
   };
-  await acceptsOver(nodeIroh(watched)!, (i) => seen[i], false);
+  // (the addon's: relays put in and taken out, a token given with them; no `setDisabledRelays` of the shell's shape)
+  await acceptsOver(nodeIroh(watched)!, (i) => seen[i], ["insertRelay", "removeRelay"]);
 });
 
 test("the bridge's endpoint takes a connection on its ALPN", { skip }, async () => {
@@ -123,4 +127,72 @@ test("browser relay controls preserve arguments, completion and failures through
   await run(endpoint.insertRelay!("https://relay.invalid/"));
   await assert.rejects(run(endpoint.removeRelay!("https://relay.invalid/")), /relay removal failed/);
   assert.deepEqual(calls, [["01".repeat(32), ["https://relay.invalid/"]], "https://relay.invalid/"]);
+});
+
+test("the station addon's endpoint takes a relay token as relays are put in, so the mesh can give it one", async () => {
+  const calls: unknown[] = [];
+  const bound = {
+    id: () => "00",
+    insertRelay: async (url: string, token?: string) => { calls.push([url, token]); },
+    removeRelay: async () => {},
+  } as unknown as BoundEndpoint;
+  const options: unknown[] = [];
+  const addon = { bind: async (o: unknown) => { options.push(o); return bound; } } as unknown as Addon;
+  const endpoint = await run(addonIroh(addon).bind({ secretKey: new Uint8Array(32), relayUrls: [], lookup: false, relayOnly: true, relayToken: "t-bound" }));
+  assert.equal(typeof endpoint.insertRelay, "function", "insertRelay offered (Mesh.relayToken gives the token through it)");
+  await run(endpoint.insertRelay!("https://relay.invalid/", "t-1"));
+  assert.deepEqual(calls, [["https://relay.invalid/", "t-1"]]);
+  assert.equal((options[0] as { relayToken?: string }).relayToken, "t-bound");
+});
+
+test("interrupting wrapIroh stream open or accept resets the late stream", async () => {
+  const resets: { tag: string; code: number }[] = [];
+  const mkStream = (tag: string): BoundStream => ({
+    read: async () => null,
+    write: async () => {},
+    finish: async () => {},
+    stopped: async () => null,
+    reset: (code) => void resets.push({ tag, code }),
+  });
+  let resolveBi!: (s: BoundStream) => void;
+  let resolveUni!: (s: BoundStream) => void;
+  let resolveAcc!: (s: BoundStream | null) => void;
+  const conn: BoundConnection = {
+    remoteId: () => "peer",
+    openBi: () => new Promise<BoundStream>((r) => { resolveBi = r; }),
+    openUni: () => new Promise<BoundStream>((r) => { resolveUni = r; }),
+    acceptBi: () => new Promise<BoundStream | null>((r) => { resolveAcc = r; }),
+    close: () => {},
+    closeReason: () => null,
+    closedInfo: () => new Promise(() => {}),
+    paths: () => [],
+    stats: () => ({ rxBytes: 0, txBytes: 0 }),
+  };
+  const bound = {
+    id: () => "00",
+    connect: async () => conn,
+    relayStatus: () => [],
+    addAddr: () => {},
+    networkChange: async () => {},
+    close: async () => {},
+  } as unknown as BoundEndpoint;
+  const endpoint = await run(wrapIroh(async () => bound, (b) => b).bind({ secretKey: new Uint8Array(32), relayUrls: [], lookup: false, relayOnly: true }));
+  const wrapped = await run(endpoint.connect({ id: "peer" }, utf8("test/1"), []));
+
+  const fBi = Effect.runFork(wrapped.openBi());
+  const fUni = Effect.runFork(wrapped.openUni());
+  const fAcc = Effect.runFork(wrapped.acceptBi());
+  await run(Fiber.interrupt(fBi));
+  await run(Fiber.interrupt(fUni));
+  await run(Fiber.interrupt(fAcc));
+
+  resolveBi(mkStream("bi"));
+  resolveUni(mkStream("uni"));
+  resolveAcc(mkStream("acc"));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(resets, [
+    { tag: "bi", code: 0 },
+    { tag: "uni", code: 0 },
+    { tag: "acc", code: 0 },
+  ]);
 });

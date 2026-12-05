@@ -1,4 +1,4 @@
-// The steps the usage retirement takes before the MoonBit builder took them over (station/mb src/usagefill, run by
+// The steps the usage retirement takes before the reader's builder took them over (stillfail-pion, run by
 // src/usage/module.ts `retireAfterPrevious`), kept to compare the program with and for databases in memory: the
 // station has no step in TypeScript to fall back to. What it still runs is src/store/usage-retire.ts's and
 // src/store/usage-15m.ts's.
@@ -18,7 +18,7 @@ export function usageIndexBatchSql(db: DatabaseSync, table: string): string {
   return `DELETE FROM ${quote(table)} WHERE ${tuple} IN (SELECT ${keys.join(", ")} FROM ${quote(table)} LIMIT ?)`;
 }
 
-/// One bounded delete is one transaction (station/mb src/usagefill `drop_step`). Only drop a table and its indexes once
+/// One bounded delete is one transaction (stillfail-pion `drop_step`). Only drop a table and its indexes once
 /// every row has been removed. True when none is left; none taken while their writers still run (they are stopped
 /// first: then nothing is left to do now, and a later start takes them).
 export function dropUsageIndexStep(db: DatabaseSync, batch = 256): boolean {
@@ -42,7 +42,7 @@ const FILL_BATCH = 256;
 /// One step of taking in the calls from before the quarters were installed (rollup_counted = 0), newest first: at
 /// least `batch` calls, or those left, and whole quarters, in one transaction with the `since` it moves back to, so a
 /// read always knows which days are complete and a stopped fill goes on from there. True when none is left. A call
-/// written meanwhile counts by the triggers either way, so none is missed or counted twice. What station/mb
+/// written meanwhile counts by the triggers either way, so none is missed or counted twice. What stillfail-pion
 /// src/usagefill `fill_step`, which the station runs, is held to.
 export function fillUsage15mStep(db: DatabaseSync, batch = FILL_BATCH): boolean {
   if (!hasUsage15m(db)) return true;

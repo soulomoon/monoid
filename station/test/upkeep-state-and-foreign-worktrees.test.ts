@@ -22,7 +22,7 @@ import {
   pruneRepoWorktrees,
   storageEntry,
 } from "../src/ops/storage.ts";
-import { UPKEEP_STATE_FILE, patchUpkeepState, readUpkeepState } from "../src/ops/upkeep-state.ts";
+import { IDLE_MEASURED_VERSION, UPKEEP_STATE_FILE, patchUpkeepState, readUpkeepState } from "../src/ops/upkeep-state.ts";
 import { Store } from "../src/store/store.ts";
 import { settle, testClock } from "./hub-fakes.ts";
 
@@ -268,7 +268,7 @@ describe("Item 1: persistent idleMeasured & lastArchiveUpkeepAt in <data>/upkeep
     writeFileSync(
       stateFile,
       JSON.stringify({
-        idleMeasuredVersion: 2,
+        idleMeasuredVersion: IDLE_MEASURED_VERSION,
         idleMeasured,
         lastRepoBranchesAt: null,
         lastOrphanRoomsAt: null,
@@ -370,14 +370,47 @@ describe("Item 1: persistent idleMeasured & lastArchiveUpkeepAt in <data>/upkeep
     assert.equal(state.lastArchiveUpkeepAt, 444);
 
     const wrote = await patchUpkeepState(data, { lastArchiveUpkeepAt: 444 });
-    assert.equal(wrote, true, "legacy state file atomically rewritten with version 2");
+    assert.equal(wrote, true, "legacy state file atomically rewritten with current version");
     const upgraded = JSON.parse(readFileSync(stateFile, "utf8"));
-    assert.equal(upgraded.idleMeasuredVersion, 2);
+    assert.equal(upgraded.idleMeasuredVersion, IDLE_MEASURED_VERSION);
     assert.deepEqual(upgraded.idleMeasured, {});
     assert.equal(upgraded.lastRepoBranchesAt, 111);
     assert.equal(upgraded.lastOrphanRoomsAt, 222);
     assert.equal(upgraded.lastFullRelieveAt, 333);
     assert.equal(upgraded.lastArchiveUpkeepAt, 444);
+  });
+
+  test("v2 upkeep-state.json resets idleMeasured on upgrade to v3 while preserving timestamps", async () => {
+    const data = fresh("v2-state-upgrade");
+    const stateFile = join(data, UPKEEP_STATE_FILE);
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        idleMeasuredVersion: 2,
+        idleMeasured: { "s-old-venv-1": 1000, "s-old-venv-2": 2000 },
+        lastRepoBranchesAt: 111,
+        lastOrphanRoomsAt: 222,
+        lastFullRelieveAt: 333,
+        lastArchiveUpkeepAt: 444,
+        lastExternalCachesAt: 555,
+      }),
+    );
+
+    const state = await readUpkeepState(data);
+    assert.deepEqual(state.idleMeasured, {}, "v2 idleMeasured cleared so idle sessions re-scan under new rebuildable rules");
+    assert.equal(state.lastRepoBranchesAt, 111);
+    assert.equal(state.lastOrphanRoomsAt, 222);
+    assert.equal(state.lastFullRelieveAt, 333);
+    assert.equal(state.lastArchiveUpkeepAt, 444);
+    assert.equal(state.lastExternalCachesAt, 555);
+
+    const wrote = await patchUpkeepState(data, { idleMeasured: { "s-old-venv-1": 1000 } });
+    assert.equal(wrote, true);
+    const upgraded = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(upgraded.idleMeasuredVersion, 3);
+    assert.deepEqual(upgraded.idleMeasured, { "s-old-venv-1": 1000 });
+    assert.equal(upgraded.lastArchiveUpkeepAt, 444);
+    assert.equal(upgraded.lastExternalCachesAt, 555);
   });
 });
 

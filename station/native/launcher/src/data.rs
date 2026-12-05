@@ -68,11 +68,18 @@ pub fn lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Writes `text` to `path` whole (a reader never sees half of it).
+/// Writes `text` to `path` whole (a reader never sees half of it). Cleans up the temporary file on error.
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    if let Err(err) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// run/station.json's line, its fields in the Rust station's order (the installer reads it with sed). `handoff` stays 1:
@@ -105,10 +112,6 @@ pub struct Config {
     pub port: u16,
     pub named: bool,
     pub english: bool,
-    /// Legacy `"engine": "moonbit"` flag in config.json (retired; `crate::station_of` logs and starts Node
-    /// directly whenever `station/main.js` is present, falling back to `stillfail-reader` only on Node-less
-    /// rollback releases or harness test layouts).
-    pub moonbit: bool,
 }
 
 impl Config {
@@ -131,8 +134,7 @@ impl Config {
         };
         // As client/i18n's Lang::from_locale: none, empty or zh… is Chinese, anything else English.
         let english = raw["language"].as_str().map(|l| l.trim().to_ascii_lowercase()).is_some_and(|l| !l.is_empty() && !l.starts_with("zh"));
-        let moonbit = raw["engine"].as_str() == Some("moonbit");
-        Ok(Config { port: port.unwrap_or(4750), named: port.is_some(), english, moonbit })
+        Ok(Config { port: port.unwrap_or(4750), named: port.is_some(), english })
     }
 }
 
@@ -147,7 +149,7 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Reads the optional `"engine"` string (`"node"`, `"pion"`, `"moonbit"`, ...) from `$STILLFAIL_CONFIG` or
+/// Reads the optional `"engine"` string (`"node"`, `"pion"`, or a retired one, ...) from `$STILLFAIL_CONFIG` or
 /// `<data>/config.json`, trimmed and lowercased.
 /// Returns `Ok(None)` ONLY when the file does not exist or the top-level JSON object omits the `"engine"` key.
 /// Returns `Err(...)` (naming only path, field, and JSON type — never echoing config contents) on I/O errors,
@@ -211,6 +213,133 @@ pub fn is_rig(data: &Path) -> bool {
     enrolled && not_removed && home_rig && joined_rig
 }
 
+/// Persisted G6 station engine circuit breaker record under `<data>/run/`.
+pub const ENGINE_BREAKER_FILE: &str = "engine-circuit-breaker.json";
+
+/// Identity of the installed `stillfail-station-pion` binary (`--version` token + file metadata stamp).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PionIdentity {
+    pub version: String,
+    pub stamp: Option<String>,
+}
+
+/// Three-state status of `stillfail-station-pion` for G6 circuit breaker reconciliation.
+/// Distinguishes an explicit non-Pion configuration from a transient config read or binary probe failure
+/// so transient errors never clear a persisted circuit breaker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PionStatus {
+    /// Configured engine is `"pion"` and the binary was probed successfully.
+    Pion(PionIdentity),
+    /// Configured engine is explicitly non-`"pion"` (`"node"`, a retired one, or `"engine"` omitted).
+    ConfiguredNonPion,
+    /// Config could not be read cleanly or the Pion binary could not be probed right now; never clears breaker.
+    Unavailable,
+}
+
+/// One abnormal Pion crash recorded in the circuit breaker's sliding window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreakerCrash {
+    pub at_ms: u64,
+    pub how: String,
+    pub pid: u32,
+}
+
+/// Structured state written to `<data>/run/engine-circuit-breaker.json` when G6 trips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineCircuitBreakerRecord {
+    pub tripped_at_ms: u64,
+    pub reason: String,
+    pub crashes: Vec<BreakerCrash>,
+    pub fallback_engine: String,
+    pub pion_version: String,
+    pub pion_stamp: Option<String>,
+}
+
+impl EngineCircuitBreakerRecord {
+    /// Whether this tripped record still applies to `current` (`stillfail-station-pion` has not upgraded).
+    pub fn matches_pion(&self, current: &PionIdentity) -> bool {
+        if self.fallback_engine != "node" {
+            return false;
+        }
+        if self.pion_version != current.version {
+            return false;
+        }
+        if let (Some(recorded), Some(now)) = (&self.pion_stamp, &current.stamp)
+            && recorded != now
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        let crashes: Vec<Value> = self
+            .crashes
+            .iter()
+            .map(|c| serde_json::json!({ "atMs": c.at_ms, "how": c.how, "pid": c.pid }))
+            .collect();
+        let mut obj = serde_json::json!({
+            "trippedAtMs": self.tripped_at_ms,
+            "reason": self.reason,
+            "crashes": crashes,
+            "fallbackEngine": self.fallback_engine,
+            "pionVersion": self.pion_version,
+        });
+        if let (Some(map), Some(stamp)) = (obj.as_object_mut(), &self.pion_stamp) {
+            map.insert("pionStamp".to_string(), Value::String(stamp.clone()));
+        }
+        obj
+    }
+
+    pub fn from_json_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let tripped_at_ms = obj.get("trippedAtMs")?.as_u64()?;
+        let reason = obj.get("reason")?.as_str()?.to_string();
+        let fallback_engine = obj.get("fallbackEngine")?.as_str()?.to_string();
+        let pion_version = obj.get("pionVersion")?.as_str()?.to_string();
+        let pion_stamp = obj.get("pionStamp").and_then(Value::as_str).map(str::to_string);
+        let crashes = obj
+            .get("crashes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        Some(BreakerCrash {
+                            at_ms: item.get("atMs")?.as_u64()?,
+                            how: item.get("how")?.as_str()?.to_string(),
+                            pid: item.get("pid")?.as_u64().and_then(|p| u32::try_from(p).ok())?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(EngineCircuitBreakerRecord {
+            tripped_at_ms,
+            reason,
+            crashes,
+            fallback_engine,
+            pion_version,
+            pion_stamp,
+        })
+    }
+}
+
+pub fn read_engine_circuit_breaker(run: &Path) -> Option<EngineCircuitBreakerRecord> {
+    let text = std::fs::read_to_string(run.join(ENGINE_BREAKER_FILE)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    EngineCircuitBreakerRecord::from_json_value(&value)
+}
+
+pub fn write_engine_circuit_breaker(run: &Path, record: &EngineCircuitBreakerRecord) -> Result<()> {
+    let text = serde_json::to_string_pretty(&record.to_json_value())
+        .map_err(std::io::Error::other)?;
+    write_whole(&run.join(ENGINE_BREAKER_FILE), &format!("{text}\n"))
+}
+
+pub fn clear_engine_circuit_breaker(run: &Path) -> bool {
+    std::fs::remove_file(run.join(ENGINE_BREAKER_FILE)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,15 +370,11 @@ mod tests {
     #[test]
     fn the_config_names_the_mcp_port_or_leaves_the_usual_one() {
         let of = |s: &str| Config::of(&serde_json::from_str(s).unwrap());
-        assert_eq!(of("null").unwrap(), Config { port: 4750, named: false, english: false, moonbit: false });
+        assert_eq!(of("null").unwrap(), Config { port: 4750, named: false, english: false });
         assert_eq!(
             of(r#"{"http":{"host":"0.0.0.0","port":5000},"language":"en-US"}"#).unwrap(),
-            Config { port: 5000, named: true, english: true, moonbit: false }
+            Config { port: 5000, named: true, english: true }
         );
-        // (the MoonBit station alone, this station's switch: only its own word turns it on)
-        assert!(of(r#"{"engine":"moonbit"}"#).unwrap().moonbit);
-        assert!(!of(r#"{"engine":"node"}"#).unwrap().moonbit);
-        assert!(!of(r#"{"engine":true}"#).unwrap().moonbit);
         assert!(!of(r#"{"language":"zh-CN"}"#).unwrap().english);
         assert!(of(r#"{"http":{"port":70000}}"#).is_err());
 
@@ -326,5 +451,55 @@ mod tests {
     fn station_json_is_one_line_in_the_rust_stations_order() {
         let renew = if cfg!(unix) { ",\"renew\":1" } else { "" };
         assert_eq!(station_json(7, 12, "0.1.\"x", None), format!("{{\"pid\":7,\"startedAt\":12,\"version\":\"0.1.\\\"x\",\"handoff\":1,\"drain\":1,\"channel\":1{renew}}}\n"));
+    }
+
+    #[test]
+    fn engine_circuit_breaker_round_trips_and_matches_pion_identity() {
+        let dir = temp("engine-breaker");
+        let record = EngineCircuitBreakerRecord {
+            tripped_at_ms: 1_795_977_600_000,
+            reason: "stillfail-station-pion crashed 3 times within 300s (last: exited with 70)".into(),
+            crashes: vec![
+                BreakerCrash { at_ms: 1_795_977_500_000, how: "exited with 1".into(), pid: 101 },
+                BreakerCrash { at_ms: 1_795_977_540_000, how: "exited with 70".into(), pid: 102 },
+                BreakerCrash { at_ms: 1_795_977_600_000, how: "was ended by signal 9".into(), pid: 103 },
+            ],
+            fallback_engine: "node".into(),
+            pion_version: "0.1.0".into(),
+            pion_stamp: Some("100:1000.0:42".into()),
+        };
+        assert_eq!(read_engine_circuit_breaker(&dir), None);
+        write_engine_circuit_breaker(&dir, &record).unwrap();
+        let loaded = read_engine_circuit_breaker(&dir).expect("breaker file should read back");
+        assert_eq!(loaded, record);
+
+        // Same version and stamp -> matches (hysteresis holds).
+        assert!(loaded.matches_pion(&PionIdentity { version: "0.1.0".into(), stamp: Some("100:1000.0:42".into()) }));
+        // Same version without stamp -> matches.
+        assert!(loaded.matches_pion(&PionIdentity { version: "0.1.0".into(), stamp: None }));
+        // Upgraded version -> does not match (auto-reset).
+        assert!(!loaded.matches_pion(&PionIdentity { version: "0.2.0".into(), stamp: Some("100:1000.0:42".into()) }));
+        // Same version with replaced binary stamp -> does not match (auto-reset).
+        assert!(!loaded.matches_pion(&PionIdentity { version: "0.1.0".into(), stamp: Some("101:1001.0:43".into()) }));
+
+        assert!(clear_engine_circuit_breaker(&dir));
+        assert!(!clear_engine_circuit_breaker(&dir));
+        assert_eq!(read_engine_circuit_breaker(&dir), None);
+
+        // Corrupt or incomplete JSON is ignored gracefully (returns None).
+        std::fs::write(dir.join(ENGINE_BREAKER_FILE), "{not valid json").unwrap();
+        assert_eq!(read_engine_circuit_breaker(&dir), None);
+        std::fs::write(dir.join(ENGINE_BREAKER_FILE), r#"{"trippedAtMs":1}"#).unwrap();
+        assert_eq!(read_engine_circuit_breaker(&dir), None);
+        let _ = clear_engine_circuit_breaker(&dir);
+
+        // write_whole failure cleans up its tmp-<pid> file.
+        let blocked = dir.join(ENGINE_BREAKER_FILE);
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(write_engine_circuit_breaker(&dir, &record).is_err());
+        let tmp = blocked.with_extension(format!("tmp-{}", std::process::id()));
+        assert!(!tmp.exists(), "write_whole must clean up tmp file on failure");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

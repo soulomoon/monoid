@@ -83,6 +83,14 @@ export class Announcements {
   }
   publish(scope: string, descriptor: MeshDescriptor, signer: { id: string; sign(text: string): string }): Announcement {
     descriptorOf(descriptor, scope, signer.id);
+    const cached = this.#cache.get(scope)?.get(signer.id);
+    if (cached) {
+      const cachedBody = JSON.parse(cached.body);
+      if (JSON.stringify(cachedBody.descriptor) === JSON.stringify(descriptor)) {
+        const current = this.db.prepare("SELECT revision FROM mesh_announcements WHERE scope = ? AND node = ?").get(scope, signer.id);
+        if (current && Number(current.revision) === cachedBody.revision) return { ...cached };
+      }
+    }
     this.db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
@@ -107,6 +115,8 @@ export class Announcements {
   }
   take(raw: Announcement, scope: string, allowed: ReadonlySet<string>): boolean {
     const value = announcementOf(raw, scope, allowed);
+    const cached = this.#cache.get(scope)?.get(value.node);
+    if (cached && JSON.parse(cached.body).revision >= value.revision) return false;
     const changed = this.#keep(scope, value.node, value.revision, raw);
     if (changed) this.#remember(scope, raw);
     return changed;

@@ -6,9 +6,44 @@ import { after, test } from "node:test";
 import { Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
 import type { Pressure } from "../src/jobs/admit.ts";
-import { MemoryWatch, SETTLE_MS, STOP_GRACE_MS, type Unit, kmsgKill, limitOf, unitsOf } from "../src/jobs/memory.ts";
+import {
+  MemoryWatch,
+  SETTLE_MS,
+  STOP_GRACE_MS,
+  type Unit,
+  cgroupV2Path,
+  detachedOrphanCandidates,
+  detachedOrphanUnits,
+  kmsgKill,
+  limitOf,
+  parseCgroupAnon,
+  parseCgroupPids,
+  unitsOf,
+} from "../src/jobs/memory.ts";
+import { type Line, hearLines } from "../src/ops/log.ts";
 import type { ProcessInfo } from "../src/platform/index.ts";
-import { fieldOrNull, parsePs, parseTopMem, pressureOfAvailable, pressureOfLevel, pressureOfMemoryPsi, pressureOfSwap, psiAvg10, swapUsedOf, swapoutsOf, worsePressure } from "../src/platform/text.ts";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resumePausedBefore } from "../src/jobs/memory.ts";
+import { platform } from "../src/platform/index.ts";
+import { type Bound, pageSizeReader, procScanner, sharedBounded } from "../src/platform/unix.ts";
+import {
+  fieldOrNull,
+  parseAuxvPageSize,
+  parseProcStat,
+  parsePs,
+  parseTopMem,
+  pressureOfAvailable,
+  pressureOfLevel,
+  pressureOfMemoryPsi,
+  pressureOfSwap,
+  pressureOfSwaplessAnon,
+  psiAvg10,
+  swapUsedOf,
+  swapoutsOf,
+  worsePressure,
+} from "../src/platform/text.ts";
 
 const GiB = 1024 ** 3;
 const p = (pid: number, ppid: number, pgid: number, gib: number, command = "node"): ProcessInfo => ({ pid, ppid, pgid, bytes: gib * GiB, command });
@@ -80,6 +115,221 @@ test("Linux /proc/pressure/memory (PSI) catches reclaim thrashing that MemAvaila
   // Unknown available/total still honors PSI thresholds; missing PSI falls back cleanly to MemAvailable.
   assert.equal(pressureOfMemoryPsi(psi(20), null, null), "critical");
   assert.equal(worsePressure(pressureOfAvailable(2 * GiB, 24 * GiB), pressureOfMemoryPsi(null, 2 * GiB, 24 * GiB)), "high");
+});
+
+test("PSI `some` catches the station's own thread stuck in reclaim while `full` stays low (many cores)", () => {
+  const psi = (full: number, some: number) =>
+    `some avg10=${some.toFixed(2)} avg60=5.00 avg300=2.00 total=1000\nfull avg10=${full.toFixed(2)} avg60=4.00 avg300=1.00 total=500\n`;
+  // Tight (8% available): some alone decides once full is low.
+  assert.equal(pressureOfMemoryPsi(psi(1, 29), 2 * GiB, 24 * GiB), "normal");
+  assert.equal(pressureOfMemoryPsi(psi(1, 30), 2 * GiB, 24 * GiB), "high");
+  assert.equal(pressureOfMemoryPsi(psi(1, 60), 2 * GiB, 24 * GiB), "critical");
+  // The worse of full and some.
+  assert.equal(pressureOfMemoryPsi(psi(22, 31), 2 * GiB, 24 * GiB), "critical");
+  assert.equal(pressureOfMemoryPsi(psi(12, 61), 2 * GiB, 24 * GiB), "critical");
+  assert.equal(pressureOfMemoryPsi(psi(12, 10), 2 * GiB, 24 * GiB), "high");
+  // Plenty available: some says nothing; only severe full does.
+  assert.equal(pressureOfMemoryPsi(psi(1, 60), 8 * GiB, 24 * GiB), "normal");
+  assert.equal(pressureOfMemoryPsi(psi(50, 1), 8 * GiB, 24 * GiB), "critical");
+  // Only one line there: that line decides; neither: unknown.
+  assert.equal(pressureOfMemoryPsi("some avg10=65.00 avg60=1.00 avg300=1.00 total=1\n", null, null), "critical");
+  assert.equal(pressureOfMemoryPsi("full avg10=12.00 avg60=1.00 avg300=1.00 total=1\n", null, null), "high");
+  assert.equal(pressureOfMemoryPsi("", null, null), null);
+});
+
+test("a swapless Linux machine is pressed by memory nothing can page out (AnonPages + Shmem), whatever MemAvailable says", () => {
+  // In /proc/meminfo's kB, as memoryPressure passes them.
+  const kB = (gib: number) => Math.round((gib * GiB) / 1024);
+  const total = 100;
+  assert.equal(pressureOfSwaplessAnon(79, 0, 0, total), "normal");
+  assert.equal(pressureOfSwaplessAnon(80, 0, 0, total), "high");
+  assert.equal(pressureOfSwaplessAnon(87, 0, 0, total), "high");
+  assert.equal(pressureOfSwaplessAnon(88, 0, 0, total), "critical");
+  // Shmem is not in AnonPages: the two add up.
+  assert.equal(pressureOfSwaplessAnon(70, 10, 0, total), "high");
+  assert.equal(pressureOfSwaplessAnon(78, 10, 0, total), "critical");
+  assert.equal(pressureOfSwaplessAnon(79, null, 0, total), "normal");
+  // The machine that froze: 21.01 GiB, no swap, 2.00 GiB Shmem.
+  assert.equal(pressureOfSwaplessAnon(kB(16.06), kB(2.0), 0, kB(21.01)), "high");
+  assert.equal(pressureOfSwaplessAnon(kB(16.57), kB(2.0), 0, kB(21.01)), "critical");
+  // With swap, or a field missing or malformed: nothing to say.
+  assert.equal(pressureOfSwaplessAnon(95, 0, 1, total), null);
+  assert.equal(pressureOfSwaplessAnon(95, 0, null, total), null);
+  assert.equal(pressureOfSwaplessAnon(null, 0, 0, total), null);
+  assert.equal(pressureOfSwaplessAnon(-1, 0, 0, total), null);
+  assert.equal(pressureOfSwaplessAnon(95, 0, 0, null), null);
+  assert.equal(pressureOfSwaplessAnon(95, 0, 0, 0), null);
+  // Read off /proc/meminfo the way memoryPressure reads it.
+  const info = `MemTotal:       ${kB(21.01)} kB\nMemAvailable:   ${kB(2.5)} kB\nAnonPages:      ${kB(16.57)} kB\nShmem:          ${kB(2.0)} kB\nSwapTotal:             0 kB\n`;
+  assert.equal(pressureOfSwaplessAnon(fieldOrNull(info, "AnonPages"), fieldOrNull(info, "Shmem"), fieldOrNull(info, "SwapTotal"), fieldOrNull(info, "MemTotal")), "critical");
+  assert.equal(pressureOfAvailable(fieldOrNull(info, "MemAvailable"), fieldOrNull(info, "MemTotal")), "normal");
+});
+
+test("a /proc/<pid>/stat line reads as ps would say its process", () => {
+  const rest = (ppid: number, pgid: number, rss: string) =>
+    `S ${ppid} ${pgid} ${pgid} 0 -1 4194560 1000 0 0 0 10 5 0 0 20 0 12 0 123456 987654321 ${rss} 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0`;
+  assert.deepEqual(parseProcStat(`4242 (node) ${rest(4200, 4242, "2560")}\n`, 4096), { pid: 4242, ppid: 4200, pgid: 4242, bytes: 2560 * 4096, command: "node" });
+  // A name with spaces and parentheses of its own: the last ")" ends it.
+  assert.deepEqual(parseProcStat(`77 (Web Content (2)) ${rest(1, 70, "10")}`, 16384), { pid: 77, ppid: 1, pgid: 70, bytes: 10 * 16384, command: "Web Content (2)" });
+  assert.deepEqual(parseProcStat(`78 (a) b\nc) ${rest(1, 78, "1")}`, 4096)?.command, "a) b\nc");
+  // Cut short, malformed, or a negative rss: none.
+  assert.equal(parseProcStat("4242 (node) S 4200 4242", 4096), null);
+  assert.equal(parseProcStat(`4242 node ${rest(4200, 4242, "1")}`, 4096), null);
+  assert.equal(parseProcStat(`x (node) ${rest(4200, 4242, "1")}`, 4096), null);
+  assert.equal(parseProcStat(`4242 (node) ${rest(4200, 4242, "-1")}`, 4096), null);
+  assert.equal(parseProcStat(`4242 (node) ${rest(4200, 4242, "1")}`, 0), null);
+  assert.equal(parseProcStat("", 4096), null);
+});
+
+test("the process table holds this process with its memory", { skip: process.platform === "win32" ? "no process table on Windows" : false }, async () => {
+  const table = await platform.processTable(false);
+  assert.ok(table !== null && table.length > 1);
+  const self = table.find((p) => p.pid === process.pid);
+  assert.ok(self !== undefined, "this process is in it");
+  assert.equal(self.ppid, process.ppid);
+  assert.ok(self.bytes > 0);
+});
+
+/// A bound the test ends: each wait given up when `expire()` is called.
+function bounds() {
+  const waiting: (() => void)[] = [];
+  const bound: Bound = (what) => Promise.race([what, new Promise<never>((_, reject) => void waiting.push(() => reject(new Error("late"))))]);
+  return { bound, expire: () => waiting.splice(0).forEach((f) => f()) };
+}
+const flush = async () => {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("a /proc scan given up on starts no further batch, and the next caller waits on it rather than reading /proc again", async () => {
+  const pids = Array.from({ length: 130 }, (_, i) => String(1000 + i));
+  const held: (() => void)[] = [];
+  let hold = true;
+  let reads = 0;
+  const stat = (pid: string) => `${pid} (sh) S 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 1 3 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0`;
+  const io = {
+    list: async () => [...pids, "self", "meminfo"],
+    stat: (pid: string) => {
+      reads++;
+      return hold ? new Promise<string>((resolve) => void held.push(() => resolve(stat(pid)))) : Promise.resolve(stat(pid));
+    },
+    pageSize: async () => 4096,
+  };
+  const { bound, expire } = bounds();
+  const table = sharedBounded(procScanner(io), bound);
+  const first = table();
+  await flush();
+  assert.equal(reads, 64, "one batch at a time");
+  expire();
+  assert.equal(await first, null);
+  const second = table();
+  await flush();
+  expire();
+  assert.equal(await second, null);
+  assert.equal(reads, 64, "the second caller started no read of its own");
+  // The stuck batch comes back: the scan was given up on, so no next batch starts.
+  hold = false;
+  held.splice(0).forEach((f) => f());
+  await flush();
+  assert.equal(reads, 64);
+  // Once it is over, a caller starts a scan of its own.
+  const third = await table();
+  assert.equal(third?.value?.length, 130);
+  assert.equal(reads, 64 + 130);
+});
+
+test("a /proc scan given up on answers null to whoever waited on it too, stuck in its last batch or not", async () => {
+  const stat = (pid: string) => `${pid} (sh) S 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 1 3 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0`;
+  for (const count of [2, 130]) {
+    let pids = Array.from({ length: count }, (_, i) => String(123 + i));
+    const held: (() => void)[] = [];
+    let hold = true;
+    let reads = 0;
+    const io = {
+      list: async () => pids,
+      stat: (pid: string) => {
+        reads++;
+        return hold ? new Promise<string>((resolve) => void held.push(() => resolve(stat(pid)))) : Promise.resolve(stat(pid));
+      },
+      pageSize: async () => 4096,
+    };
+    const { bound, expire } = bounds();
+    const table = sharedBounded(procScanner(io), bound);
+    const first = table();
+    await flush();
+    expire();
+    assert.equal(await first, null);
+    // A second caller joins, not timed out; the stuck read then comes back.
+    const second = table();
+    await flush();
+    hold = false;
+    held.splice(0).forEach((f) => f());
+    assert.equal(await second, null, `${count} processes: no stale table, and no { value: null } that would start ps`);
+    assert.equal(reads, Math.min(count, 64), "no next batch");
+    // A fresh scan reads the table as it is now.
+    pids = ["999"];
+    const third = await table();
+    assert.deepEqual(third?.value?.map((p) => p.pid), [999]);
+  }
+});
+
+test("a command for the process table stuck past its signal answers null in time, and none is started beside it", async () => {
+  let started = 0;
+  const { bound, expire } = bounds();
+  const ps = sharedBounded(() => {
+    started++;
+    return new Promise<string>(() => {});
+  }, bound);
+  const first = ps();
+  expire();
+  assert.equal(await first, null);
+  const second = ps();
+  await flush();
+  expire();
+  assert.equal(await second, null);
+  assert.equal(started, 1);
+});
+
+test("the page size is read off /proc/self/auxv, and only a size read is kept", async () => {
+  const auxv = (pairs: [number, number][], word: 4 | 8, le: boolean) => {
+    const view = new DataView(new ArrayBuffer(pairs.length * 2 * word));
+    pairs.forEach(([type, value], i) => {
+      for (const [at, v] of [[i * 2 * word, type], [(i * 2 + 1) * word, value]] as const) {
+        if (word === 8) view.setBigUint64(at, BigInt(v), le);
+        else view.setUint32(at, v, le);
+      }
+    });
+    return new Uint8Array(view.buffer);
+  };
+  const real: [number, number][] = [[33, 0x7ffd0000], [16, 0xbfebfbff], [6, 4096], [17, 100], [0, 0]];
+  assert.equal(parseAuxvPageSize(auxv(real, 8, true), 8, true), 4096);
+  assert.equal(parseAuxvPageSize(auxv([[16, 1], [6, 16384], [0, 0]], 8, false), 8, false), 16384);
+  assert.equal(parseAuxvPageSize(auxv([[16, 1], [6, 65536], [0, 0]], 4, true), 4, true), 65536);
+  // Absent, after AT_NULL, cut short, or no page size: none.
+  assert.equal(parseAuxvPageSize(auxv([[16, 1], [0, 0]], 8, true), 8, true), null);
+  assert.equal(parseAuxvPageSize(auxv([[16, 1], [0, 0], [6, 4096]], 8, true), 8, true), null);
+  assert.equal(parseAuxvPageSize(auxv([[16, 1], [6, 4096]], 8, true).slice(0, 28), 8, true), null);
+  assert.equal(parseAuxvPageSize(auxv([[6, 3000], [0, 0]], 8, true), 8, true), null);
+  assert.equal(parseAuxvPageSize(auxv([[6, 2 ** 32], [0, 0]], 8, true), 8, true), null);
+  assert.equal(parseAuxvPageSize(new Uint8Array(0), 8, true), null);
+  // Nothing read: 4096 for now, asked again next time; once read, kept.
+  let auxvOk = false;
+  let asked = 0;
+  const size = pageSizeReader({
+    auxv: async () => {
+      asked++;
+      if (!auxvOk) throw new Error("EACCES");
+      return auxv([[6, 65536], [0, 0]], 8, true);
+    },
+    getconf: async () => "not a number\n",
+  }, 8, true);
+  assert.equal(await size(), 4096);
+  auxvOk = true;
+  assert.equal(await size(), 65536);
+  assert.equal(await size(), 65536);
+  assert.equal(asked, 2);
+  // getconf when auxv says nothing.
+  const viaGetconf = pageSizeReader({ auxv: async () => new Uint8Array(0), getconf: async () => "16384\n" }, 8, true);
+  assert.equal(await viaGetconf(), 16384);
 });
 
 test("what the machines say reads", () => {
@@ -359,6 +609,98 @@ test("about to run out, the largest is stopped and its agent told why; the next 
   assert.ok(r.told.some(([who, text]) => who === "job_1" && /stopped your Job "build"/.test(text)));
 });
 
+test("a watch started looks at once, not a round later: a station started again after a freeze stops what still eats the memory", async () => {
+  const r = rig();
+  r.state.table = tables.some(9);
+  r.state.pressure = "critical";
+  r.watch.start();
+  try {
+    await Effect.runPromise(r.clock.adjust("0 millis"));
+    // In-process promises only (the rig's table, pressure, signals): let them run, never waiting on time.
+    for (let i = 0; i < 100 && r.signals.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(r.state.exact, [true], "one look, the memory read exactly");
+    assert.deepEqual(r.signals.slice(0, 2), [[22, "SIGTERM"], [23, "SIGTERM"]]);
+  } finally {
+    await r.watch.close();
+  }
+});
+
+test("a look asked for while one runs is that one: nothing is told or stopped twice", async () => {
+  const r = rig();
+  r.state.table = tables.some(9);
+  r.state.pressure = "high";
+  const first = r.watch.look();
+  const second = r.watch.look();
+  assert.equal(first, second);
+  assert.equal(await first, "high");
+  assert.equal(await second, "high");
+  assert.deepEqual(r.state.exact, [true]);
+  const told = r.told.length;
+  assert.ok(told > 0);
+  // Once it is done, the next look is a look of its own.
+  await r.watch.look();
+  assert.deepEqual(r.state.exact, [true, true]);
+  assert.equal(r.told.length, told, "told once while the pressure lasts");
+});
+
+test("what a station before this one paused goes on before the first look pauses anything, and this one's record stays", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paused-"));
+  try {
+    const file = join(dir, "paused-commands.json");
+    await writeFile(file, JSON.stringify([777, 1, "x"]));
+    const events: string[] = [];
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const shell = (pid: number, gib: number) => [p(pid, 21, pid, 0.1, "zsh"), p(pid + 1, pid, pid, gib, "lean")];
+    const watch: MemoryWatch = new MemoryWatch({
+      pressure: async () => "high", table: async () => [p(21, 20, 20, 0.5, "claude"), ...shell(30, 6), ...shell(40, 5)], totalBytes: () => 64 * GiB,
+      cwds: async () => new Map(), jobs: () => [], agents: async () => [{ pid: 21, session: "s2" }],
+      sessionAt: () => null, tell: () => {}, stopJob: async () => {}, self: 10,
+      signal: (pid, signal) => void events.push(`${signal} ${pid}`),
+      savePaused: async (pids) => {
+        events.push(`save ${pids.join(",")}`);
+        await writeFile(file, JSON.stringify(pids));
+      },
+      beforeFirstLook: async () => {
+        await gate;
+        await resumePausedBefore(file, (pids) => watch.resumeSaved(pids));
+        events.push("resumed");
+      },
+    });
+    const look = watch.look();
+    await flush();
+    assert.equal(events.length, 0, "the first look waits for what was paused before");
+    release();
+    await look;
+    assert.equal(events[0], "SIGCONT 777");
+    assert.equal(events[1], "resumed");
+    assert.ok(events.slice(2).some((e) => e.startsWith("SIGSTOP")), "then this station pauses its own");
+    assert.ok(!events.slice(2).includes("SIGCONT 777"));
+    const kept = JSON.parse(await readFile(file, "utf8")) as number[];
+    assert.ok(kept.length > 0, "this station's record of what it paused is kept");
+    // Only before the first look.
+    await watch.look();
+    assert.equal(events.filter((e) => e === "resumed").length, 1);
+    await watch.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failure before the first look is only logged: the look goes on", async () => {
+  const r = rig();
+  const watch = new MemoryWatch({
+    pressure: async () => "normal", table: async (exact) => (r.state.exact.push(exact), []), totalBytes: () => 64 * GiB,
+    cwds: async () => new Map(), jobs: () => [], agents: async () => [], sessionAt: () => null, tell: () => {},
+    stopJob: async () => {}, signal: () => {}, self: 10,
+    beforeFirstLook: async () => {
+      throw new Error("unreadable");
+    },
+  });
+  assert.equal(await watch.look(), "normal");
+  assert.deepEqual(r.state.exact, [false]);
+});
+
 test("the kernel's log says whom its OOM killer killed, and when", () => {
   assert.deepEqual(kmsgKill("3,8812,52194958134,-;Out of memory: Killed process 1190811 (chromium) total-vm:1518404136kB, anon-rss:122600kB, file-rss:128316kB, shmem-rss:4148kB, UID:1000 pgtables:2173kB oom_score_adj:300"),
     { usec: 52194958134, pid: 1190811, name: "chromium" });
@@ -443,6 +785,316 @@ test("each look puts what the agents run first for the kernel's OOM killer: thei
   try {
     await watch.look();
     assert.deepEqual(first, [[22, 23, 30, 31]]);
+  } finally {
+    await watch.close();
+  }
+});
+
+test("process detached before the first poll is discovered via session workspace cwd, gets OOM_FIRST, caches non-orphans, and stops under high pressure", async () => {
+  const scope = Effect.runSync(Scope.make());
+  scopes.push(scope);
+  const clock = Effect.runSync(Scope.provide(TestClock.make(), scope));
+  let pressure: Pressure = "normal";
+  const table: ProcessInfo[] = [
+    p(1, 0, 1, 0, "systemd"),
+    p(5, 1, 5, 0.05, "stillfail-station"),
+    p(10, 5, 10, 0.5, "node"),
+    // Station helper child whose cwd happens to be inside a session workspace: must stay protected.
+    p(11, 10, 10, 0.9, "stillfail-pion"),
+    p(20, 1, 20, 0.01, "stillfail-runner"),
+    p(21, 20, 20, 0.8, "claude"),
+    // Unrelated host app over TOLD_MIN outside orphanRoots.
+    p(60, 1, 60, 4, "Xcode"),
+    // Detached batch driver reparented to systemd --user (pid 1000) before MemoryWatch ever saw it under pid 21.
+    p(1000, 1, 1000, 0.02, "systemd"),
+    p(5000, 1000, 5000, 0.05, "python3"),
+    p(5001, 5000, 5000, 0.85, "rodcell3d.py"),
+    p(5002, 5000, 5000, 0.85, "rodcell3d.py"),
+  ];
+  const cwdMap = new Map<number, string>([
+    [11, "/data/station/sessions/chat/c-1/workspace"],
+    [20, "/data/station/sessions/chat/c-1/workspace"],
+    [21, "/data/station/sessions/chat/c-1/workspace"],
+    [60, "/Users/dev/app"],
+    [1000, "/home/monoid"],
+    [5000, "/data/station/sessions/chat/c-1/workspace"],
+    [5001, "/data/station/sessions/chat/c-1/workspace"],
+    [5002, "/data/station/sessions/chat/c-1/workspace"],
+  ]);
+  const cwdCalls: number[][] = [];
+  const first: number[][] = [];
+  const told: [string | null, string][] = [];
+  const signals: [number, string][] = [];
+  const watch = new MemoryWatch({
+    clock,
+    pressure: async () => pressure,
+    table: async () => table,
+    totalBytes: () => 22 * GiB,
+    cwds: async (pids) => {
+      cwdCalls.push([...pids]);
+      return new Map(pids.flatMap((pid) => (cwdMap.has(pid) ? [[pid, cwdMap.get(pid)!] as const] : [])));
+    },
+    jobs: () => [],
+    agents: async () => [{ pid: 21, runner: 20, session: "c-1" }],
+    sessionAt: (dir) => (dir.startsWith("/data/station/sessions/chat/c-1/") || dir === "/data/station/sessions/chat/c-1/workspace" ? "c-1" : null),
+    tell: (u, text) => void told.push([u.session, text]),
+    stopJob: async () => {},
+    signal: (pid, sig) => void signals.push([pid, sig]),
+    self: 10,
+    orphanRoots: ["/data/station/sessions", "/data/station/remote"],
+    killFirst: (pids) => first.push([...pids].sort((a, b) => a - b)),
+  });
+  try {
+    await watch.look();
+    assert.deepEqual(first[0], [5000, 5001, 5002], "detached orphan subtree gets OOM_FIRST; station/runner/runtime/Xcode excluded");
+    assert.equal(cwdCalls.length, 1);
+    assert.ok(!cwdCalls[0]!.includes(11), "station child never scanned");
+    assert.ok(!cwdCalls[0]!.includes(20) && !cwdCalls[0]!.includes(21), "runner and runtime never scanned");
+
+    // Look #2 with a new worker child (5003): already remembered as orphan:5000, and Xcode/systemd --user cached as non-orphan -> 0 cwds calls.
+    table.push(p(5003, 5000, 5000, 0.85, "rodcell3d.py"));
+    await watch.look();
+    assert.equal(cwdCalls.length, 1, "no redundant cwds scan for cached non-orphans or already-remembered orphans");
+    assert.deepEqual(first[1], [5000, 5001, 5002, 5003]);
+    assert.equal(signals.length, 0, "nothing stopped while memory is normal");
+
+    // High pressure stops the detached orphan subtree immediately and notifies its session.
+    pressure = "high";
+    const look = watch.look();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await Effect.runPromise(clock.adjust(`${STOP_GRACE_MS} millis`));
+    await look;
+    assert.deepEqual(
+      signals.filter(([, s]) => s === "SIGTERM").map(([pid]) => pid).sort((a, b) => a - b),
+      [5000, 5001, 5002, 5003],
+    );
+    assert.deepEqual(
+      signals.filter(([, s]) => s === "SIGKILL").map(([pid]) => pid).sort((a, b) => a - b),
+      [5000, 5001, 5002, 5003],
+    );
+    assert.ok(signals.slice(0, 4).every(([, s]) => s === "SIGTERM") && signals.slice(4).every(([, s]) => s === "SIGKILL"));
+    assert.ok(told.some(([who, text]) => who === "c-1" && /stopped your command rodcell3d\.py \(pid 5000, left running after its shell ended\)/.test(text)));
+  } finally {
+    await watch.close();
+  }
+});
+
+test("detached orphan surviving a station restart (empty #remembered) is discovered on first look and stopped before running jobs under critical pressure", async () => {
+  const scope = Effect.runSync(Scope.make());
+  scopes.push(scope);
+  const clock = Effect.runSync(Scope.provide(TestClock.make(), scope));
+  const table: ProcessInfo[] = [
+    p(1, 0, 1, 0, "systemd"),
+    p(10, 1, 10, 0.5, "node"),
+    // Larger active job (4 GiB) vs surviving detached orphan (1.5 GiB) left behind from before restart.
+    p(30, 1, 30, 4, "cargo"),
+    p(800, 1, 800, 1.5, "python3"),
+    // Prefix-collision path `/data/station/sessions-other` must NOT match `/data/station/sessions`.
+    p(900, 1, 900, 3, "other"),
+  ];
+  const stoppedJobs: string[] = [];
+  const signals: [number, string][] = [];
+  const told: [string | null, string][] = [];
+  const cwdMap = new Map<number, string>([
+    [800, "/data/station/sessions/chat/c-2/workspace/sub"],
+    [900, "/data/station/sessions-other/chat/x"],
+  ]);
+  const watch = new MemoryWatch({
+    clock,
+    pressure: async () => "critical",
+    table: async () => table,
+    totalBytes: () => 16 * GiB,
+    cwds: async (pids) => new Map(pids.flatMap((pid) => (cwdMap.has(pid) ? [[pid, cwdMap.get(pid)!] as const] : []))),
+    jobs: () => [{ id: "job_1", session: "c-job", pgid: 30, label: 'Job "build" (job_1)' }],
+    agents: async () => [],
+    sessionAt: (dir) => (dir.startsWith("/data/station/sessions/chat/c-2/") ? "c-2" : null),
+    tell: (u, text) => void told.push([u.job ?? u.session, text]),
+    stopJob: async (id) => void stoppedJobs.push(id),
+    signal: (pid, sig) => void signals.push([pid, sig]),
+    self: 10,
+    orphanRoots: async () => ["/data/station/sessions", "/"],
+  });
+  try {
+    const look = watch.look();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await Effect.runPromise(clock.adjust(`${STOP_GRACE_MS} millis`));
+    await look;
+    assert.deepEqual(stoppedJobs, [], "surviving detached orphan is stopped before active jobs");
+    assert.deepEqual(signals, [[800, "SIGTERM"], [800, "SIGKILL"]]);
+    assert.ok(told.some(([who, text]) => who === "c-2" && /command python3 \(pid 800, left running after its shell ended\)/.test(text)));
+  } finally {
+    await watch.close();
+  }
+});
+
+test("detachedOrphanCandidates and detachedOrphanUnits ignore root '/' and protect station/runner/runtime subtrees", () => {
+  const table = [
+    p(1, 0, 1, 0, "systemd"),
+    p(5, 1, 5, 0.05, "stillfail-station"),
+    p(10, 5, 10, 0.5, "node"),
+    p(11, 10, 10, 1.0, "stillfail-pion"),
+    p(20, 10, 20, 0.01, "stillfail-runner"),
+    p(21, 20, 20, 1.0, "agy"),
+    p(700, 1, 700, 1.0, "stray"),
+  ];
+  const { candidates, protectedPids } = detachedOrphanCandidates(table, [{ pid: 21, runner: 20, session: "s1" }], 10, new Set());
+  assert.deepEqual(candidates, [700]);
+  assert.ok(protectedPids.has(5) && protectedPids.has(10) && protectedPids.has(11) && protectedPids.has(20) && protectedPids.has(21));
+  const none = detachedOrphanUnits(table, protectedPids, new Map([[700, "/tmp/work"]]), ["/"], () => "s1");
+  assert.deepEqual(none, [], "filesystem root '/' is never accepted as an orphan root");
+});
+
+test("Linux cgroup v2 parsers handle valid paths, root cgroup, traversal, anon bytes, and pids", () => {
+  assert.equal(cgroupV2Path("0::/app.slice/stillfail-station.service\n"), "/app.slice/stillfail-station.service");
+  assert.equal(cgroupV2Path("12:memory:/legacy\n0::/user.slice/s.service\n"), "/user.slice/s.service");
+  assert.equal(cgroupV2Path("0::/\n"), null);
+  assert.equal(cgroupV2Path("0::/app.slice/../etc\n"), null);
+  assert.equal(cgroupV2Path("12:memory:/legacy\n"), null);
+  assert.equal(parseCgroupAnon("file 4000\nanon 6979321856\nslab 123\n"), 6979321856);
+  assert.equal(parseCgroupAnon("file 4000\nanon_thp 1024\n"), null);
+  assert.deepEqual([...parseCgroupPids("10\n21\nbad\n0\n5000\n")], [10, 21, 5000]);
+});
+
+test("pressure logs include Linux cgroup anon unattributed gap and re-log on high -> critical escalation (re-checking chdir'd processes)", async () => {
+  const scope = Effect.runSync(Scope.make());
+  scopes.push(scope);
+  const clock = Effect.runSync(Scope.provide(TestClock.make(), scope));
+  let pressure: Pressure = "normal";
+  let anonGiB = 6.5;
+  let strayCwd = "/tmp/unrelated";
+  const table: ProcessInfo[] = [
+    p(10, 1, 10, 0.5, "node"),
+    p(21, 20, 20, 1.75, "claude"),
+    p(30, 1, 30, 0.75, "sh"),
+    p(400, 1, 400, 2.5, "python3"),
+    // Process outside the station cgroup must not appear in largestUnattributed.
+    p(999, 1, 999, 9.0, "outside"),
+  ];
+  const signals: [number, string][] = [];
+  const lines: Line[] = [];
+  hearLines((line) => lines.push(line));
+  const watch = new MemoryWatch({
+    clock,
+    pressure: async () => pressure,
+    table: async () => table,
+    totalBytes: () => 22 * GiB,
+    cwds: async (pids) => new Map(pids.flatMap((pid) => (pid === 400 ? [[400, strayCwd] as const] : []))),
+    jobs: () => [{ id: "job_1", session: "s1", pgid: 30, label: 'Job "audit" (job_1)' }],
+    agents: async () => [{ pid: 21, runner: 20, session: "s2" }],
+    sessionAt: (dir) => (dir.startsWith("/data/station/sessions/chat/c-3/") || dir === "/data/station/sessions/chat/c-3/workspace" ? "c-3" : null),
+    tell: () => {},
+    stopJob: async () => {},
+    signal: (pid, sig) => void signals.push([pid, sig]),
+    self: 10,
+    orphanRoots: ["/data/station/sessions"],
+    cgroup: async () => ({ anonBytes: anonGiB * GiB, pids: new Set([10, 21, 30, 400]) }),
+  });
+  try {
+    // Warm up non-orphan cache for pid 400 while normal.
+    await watch.look();
+    // normal -> high: logs snapshot with cgroup anon gap & largest unattributed processes inside cgroup.
+    pressure = "high";
+    await watch.look();
+    await watch.look(); // repeated high: must not spam
+    const pressedLogs = () => lines.filter((l) => l.message === "the memory is under pressure");
+    assert.equal(pressedLogs().length, 1);
+    const firstLog = pressedLogs()[0]!.fields;
+    assert.equal(firstLog.pressure, "high");
+    assert.equal(firstLog.cgroupAnonBytes, 6.5 * GiB);
+    assert.equal(firstLog.unitsBytes, 0.75 * GiB);
+    assert.equal(firstLog.unattributedBytes, 4.75 * GiB);
+    assert.deepEqual(firstLog.largestUnattributed, [
+      ["python3 (pid 400)", 2.5 * GiB],
+      ["claude (pid 21)", 1.75 * GiB],
+      ["node (pid 10)", 0.5 * GiB],
+    ]);
+
+    // Escalate high -> critical: re-logs snapshot AND clears #nonOrphan so chdir'd pid 400 is discovered as orphan:400.
+    strayCwd = "/data/station/sessions/chat/c-3/workspace";
+    anonGiB = 8.0;
+    pressure = "critical";
+    const critLook = watch.look();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await Effect.runPromise(clock.adjust(`${STOP_GRACE_MS} millis`));
+    await critLook;
+    assert.equal(pressedLogs().length, 2, "high -> critical escalation re-logs pressure snapshot");
+    const critLog = pressedLogs()[1]!.fields;
+    assert.equal(critLog.pressure, "critical");
+    assert.equal(critLog.cgroupAnonBytes, 8.0 * GiB);
+    assert.equal(critLog.unitsBytes, 3.25 * GiB);
+    assert.equal(critLog.unattributedBytes, 2.25 * GiB);
+    assert.deepEqual(critLog.largestUnattributed, [
+      ["claude (pid 21)", 1.75 * GiB],
+      ["node (pid 10)", 0.5 * GiB],
+    ]);
+    assert.deepEqual(signals, [[400, "SIGTERM"], [400, "SIGKILL"]]);
+
+    // Pid 400 exited after SIGKILL; repeated critical -> critical must not spam again.
+    table.splice(table.findIndex((x) => x.pid === 400), 1);
+    await watch.look();
+    assert.equal(pressedLogs().length, 2);
+
+    // Dropping back to normal resets so the next high logs fresh.
+    pressure = "normal";
+    await watch.look();
+    pressure = "high";
+    await watch.look();
+    assert.equal(pressedLogs().length, 3);
+  } finally {
+    hearLines(null);
+    await watch.close();
+  }
+});
+
+test("candidates whose cwd cannot be read (e.g. root WindowServer on macOS) are cached as non-orphans until pressure escalates; transient cwds failure is not cached", async () => {
+  let pressure: Pressure = "normal";
+  let failCwds = true;
+  const table: ProcessInfo[] = [
+    p(1, 0, 1, 0, "launchd"),
+    p(10, 1, 10, 0.5, "node"),
+    // Root-owned WindowServer: `lsof -d cwd` omits it from the returned map.
+    p(200, 1, 200, 1.25, "WindowServer"),
+    // User process whose cwd IS readable and outside orphanRoots.
+    p(300, 1, 300, 1.0, "Safari"),
+  ];
+  const cwdCalls: number[][] = [];
+  const watch = new MemoryWatch({
+    pressure: async () => pressure,
+    table: async () => table,
+    totalBytes: () => 32 * GiB,
+    cwds: async (pids) => {
+      cwdCalls.push([...pids].sort((a, b) => a - b));
+      if (failCwds) throw new Error("lsof transient error");
+      // Return only Safari (300); omit WindowServer (200).
+      return new Map(pids.includes(300) ? [[300, "/Users/dev"]] : []);
+    },
+    jobs: () => [],
+    agents: async () => [],
+    sessionAt: () => null,
+    tell: () => {},
+    stopJob: async () => {},
+    signal: () => {},
+    self: 10,
+    orphanRoots: ["/data/station/sessions"],
+  });
+  try {
+    // Look #1: cwds throws -> must not poison #nonOrphan.
+    await watch.look();
+    assert.deepEqual(cwdCalls, [[200, 300]]);
+
+    // Look #2: cwds succeeds returning only [300]; both 200 (unreadable) and 300 (outside roots) are cached.
+    failCwds = false;
+    await watch.look();
+    assert.deepEqual(cwdCalls, [[200, 300], [200, 300]]);
+
+    // Look #3: neither 200 nor 300 should be re-queried on idle looks.
+    await watch.look();
+    assert.equal(cwdCalls.length, 2, "unreadable root pids are not re-queried every idle look");
+
+    // Pressure escalation clears #nonOrphan so candidates are re-checked once.
+    pressure = "high";
+    await watch.look();
+    assert.deepEqual(cwdCalls, [[200, 300], [200, 300], [200, 300]]);
   } finally {
     await watch.close();
   }

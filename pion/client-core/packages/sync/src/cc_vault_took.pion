@@ -1,0 +1,326 @@
+// What lock took a vault's version where the lock as it is takes it no more, 1:1 with
+// `client/core-ts/src/views/vault.ts` `tookAs`, `prefixTook`, `keptFor`, `keepTook`, `tookHeld`, `waitingAs` and
+// `currentPersonalRoot`: a vault keyed for a device or a member taken out since waits to be keyed anew (`rekeyGone`,
+// `cc_vault_rekey.pion`), read and checked meanwhile as the lock that last took it took it, and changed by nothing
+// else. What of the state in force took each version is kept as the TypeScript core keeps it
+// (`workspace_pref(ws, "vaultTook")`, `{took: {<vault>: {<epoch>: TookState}}}`); the pure parts are `vault_core`'s
+// `took.pion`.
+
+import "base_codec"
+import "crypto"
+import "form"
+import "lock"
+import "store"
+import "sql"
+import "vault"
+import "vault_core"
+import "views"
+
+/// How many prefixes' answers are kept (`took`'s WeakMap, bounded here): let go of whole past it.
+let TOOK_CACHE_MOST : Int = 512
+
+/// Whether `ws`'s chain moved (`movedHere`).
+fn ClientCore::vault_moved_here(self : ClientCore, ws : String) -> Bool {
+  match self.held_lock_state(ws) {
+    Some(st) => st.moved.is_some()
+    None => false
+  }
+}
+
+/// The root of `owner`'s own lock where `ws` goes by it (`currentPersonalRoot`): none in safe mode, or for another.
+fn ClientCore::vault_person_root(self : ClientCore, ws : String, owner : String) -> Option[String] {
+  if self.vault_safe(ws) || owner != self.membership.effective_sub() {
+    None
+  } else {
+    self.personal_root()
+  }
+}
+
+/// The chain `owner`'s own lock pinned here (`pinnedOf`): none of another's.
+fn ClientCore::vault_pinned_of(self : ClientCore, owner : String) -> Array[form::Json] {
+  if owner.length() > 0 && owner == self.membership.effective_sub() { self.personal_pinned() } else { [] }
+}
+
+/// What was kept of the state that took each vault's version (`tookHeld`): by vault, then by epoch. One that cannot be
+/// read is none, as the TypeScript core reads it.
+fn ClientCore::vault_took_held(self : ClientCore, ws : String) -> Array[(String, base_codec::Json)] {
+  match store::get_workspace_pref(self.db, ws, "vaultTook") {
+    sql::SqlResult::Ok(Some(raw)) =>
+    match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => vj_fields(base_codec::json_get(j, "took"))
+      base_codec::JsonParseResult::Err(_) => []
+    }
+    _ => []
+  }
+}
+
+fn vault_took_state(took : Array[(String, base_codec::Json)], id : String, epoch : Int64) -> Option[base_codec::Json] {
+  for f in took {
+    if f.0 == id {
+      return base_codec::json_get(f.1, epoch.to_string())
+    }
+  }
+  None
+}
+
+/// The state kept as having taken that very version of `v` (`keptFor`), where it takes it.
+fn ClientCore::vault_kept_for(self : ClientCore, ws : String, v : base_codec::Json) -> Option[vault::LockView] {
+  match vault_took_state(self.vault_took_held(ws), vj_text(v, "id"), vj_num(v, "epoch")) {
+    Some(s) => {
+      let fs = codec_to_form(s)
+      if !vault_core::took_is_of(fs, codec_to_form(v)) {
+        return None
+      }
+      match vault_core::took_lock(ws, fs) {
+        Some(l) => if vault_trusted(l, v) { Some(l) } else { None }
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+/// The longest prefix of `entries` (the workspace's chain, or `own`: the person's own) whose lock takes `v`
+/// (`prefixTook`), found once for each chain and version.
+fn ClientCore::vault_prefix_took(self : ClientCore, ws : String, v : base_codec::Json, entries : Array[form::Json], own : Bool) -> Option[vault::LockView] {
+  if entries.length() <= 1 {
+    return None
+  }
+  let c = if own { native_person_crypto() } else { native_lock_crypto() }
+  let at = (if own { "own\n" } else { "chain\n" }) + ws + "\n" + lock_entry_hash(entries[0], c) + "\n" +
+  entries.length().to_string() + "\n" + lock_entry_hash(entries[entries.length() - 1], c) + "\n" +
+  crypto::sha256_hex(base_codec::json_stringify(v).to_bytes())
+  // (by the whole record asked of, not its signature alone, and what was found checked again against it)
+  match self.vault.took_cache.get(at) {
+    Some(Some(l)) => if vault_trusted(l, v) { return Some(l) }
+    Some(None) => return None
+    None => ()
+  }
+  let now = self.rt.now().to_double() / 1000.0
+  let mut was : Option[vault::LockView] = None
+  let mut n = entries.length() - 1
+  while n > 0 && was.is_none() {
+    let prefix : Array[form::Json] = []
+    for i in 0..<n {
+      prefix.push(entries[i])
+    }
+    let l = if own {
+      match self.vault_personal_lock_on(ws, views::PersonalLockStanding::Member, prefix) {
+        Ok(l) => Some(l)
+        Err(_) => None
+      }
+    } else {
+      match lock::fold(prefix, Some(now), c) {
+        Ok(st) => if st.disabled { None } else { Some(lock_view_of(st)) }
+        Err(_) => None
+      }
+    }
+    match l {
+      Some(l) => if vault_trusted(l, v) { was = Some(l) }
+      None => ()
+    }
+    n -= 1
+  }
+  if self.vault.took_cache.length() >= TOOK_CACHE_MOST {
+    self.vault.took_cache.clear()
+  }
+  self.vault.took_cache.set(at, was)
+  was
+}
+
+/// The lock as it stood when it last took vault version `v` (`tookAs`): the lock as it is where it takes it, else the
+/// longest prefix of the chain held (or of the person's own) that does, else what was kept, else the lock as it is
+/// with the devices of keys it no longer lists put back, where its owner's device it trusts now signed it.
+fn ClientCore::vault_took_as(self : ClientCore, ws : String, v : base_codec::Json) -> Option[vault::LockView] {
+  let lock = self.vault_lock_of(ws)
+  match lock {
+    Ok(l) => if vault_trusted(l, v) { return Some(l) }
+    Err(_) => ()
+  }
+  let sub = self.membership.effective_sub()
+  let own = !self.vault_safe(ws) && sub.length() > 0
+  let moved = !own && self.vault_moved_here(ws)
+  let chain = match self.held_lock_of(ws) {
+    Some((_, _, es, _)) => es
+    None => []
+  }
+  let theirs = sub.length() > 0 && !vault_is_ws(v) && vj_text(v, "owner") == sub
+  let current = fn() -> Option[vault::LockView] {
+    match lock {
+      Ok(l) => vault_core::signed_by_current(l, codec_to_form(v))
+      Err(_) => None
+    }
+  }
+  let found = fn(x : Option[vault::LockView]) -> Bool { x.is_some() }
+  if moved {
+    let kept = self.vault_kept_for(ws, v)
+    if found(kept) {
+      return kept
+    }
+    if theirs {
+      let p = self.vault_prefix_took(ws, v, self.personal_pinned(), true)
+      if found(p) {
+        return p
+      }
+    }
+    let c = self.vault_prefix_took(ws, v, chain, false)
+    if found(c) {
+      return c
+    }
+    return current()
+  }
+  let was = self.vault_prefix_took(ws, v, if own { self.personal_pinned() } else { chain }, own)
+  if found(was) {
+    return was
+  }
+  let kept = self.vault_kept_for(ws, v)
+  if found(kept) {
+    return kept
+  }
+  if own {
+    let c = self.vault_prefix_took(ws, v, chain, false)
+    if found(c) {
+      return c
+    }
+  } else if theirs {
+    let p = self.vault_prefix_took(ws, v, self.personal_pinned(), true)
+    if found(p) {
+      return p
+    }
+  }
+  current()
+}
+
+/// A vault waiting to be keyed anew (`waitingAs`): the lock as it stood when it last took `v`, where the lock as it is
+/// takes it no more only for a device or a member taken out since that holds a key of it or is in it, and a manager
+/// of it is in the lock still; outside safe mode only a version of the person's own lock as it is pinned (a retired
+/// root's waits for its recovery words, never this); else none.
+fn ClientCore::vault_waiting_as(self : ClientCore, ws : String, lock : vault::LockView, v : base_codec::Json) -> Option[vault::LockView] {
+  if vj_true(v, "deleted") || vault_trusted(lock, v) {
+    return None
+  }
+  let fv = codec_to_form(v)
+  if !vault_core::keys_gone(lock, fv) || !vault_core::manager_in(lock, fv) {
+    return None
+  }
+  let owner = vj_text(v, "owner")
+  if !self.vault_safe(ws) && !vault_is_ws(v) {
+    match self.vault_person_root(ws, owner) {
+      Some(root) => {
+        match vault_took_state(self.vault_took_held(ws), vj_text(v, "id"), vj_num(v, "epoch")) {
+          Some(s) =>
+          if vault_core::took_is_of(codec_to_form(s), fv) {
+            match base_codec::json_get(s, "personRoot") {
+              Some(base_codec::Json::Str(r)) => if r != root { return None }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+        let on_root = self.vault_prefix_took(ws, v, self.vault_pinned_of(owner), true).is_some()
+        let mut owner_key = false
+        for k in vault_keys(v) {
+          match base_codec::json_get(k, "cert") {
+            Some(c) => if vault_cert_owners(lock, c, true).contains(owner) { owner_key = true }
+            None => ()
+          }
+        }
+        if !on_root && !vault_core::owner_signed_in(lock, fv, owner) && !owner_key {
+          return None
+        }
+      }
+      None => ()
+    }
+  }
+  self.vault_took_as(ws, v)
+}
+
+/// What of the state in force took each vault version held, kept (`keepTook`): as the vaults held change and as the
+/// lock comes; a version the state takes no more keeps what was kept of it, and one of an earlier epoch is kept while
+/// its last version is (`before`).
+fn ClientCore::vault_keep_took(self : ClientCore, ws : String) -> Unit {
+  let h = match self.vault_held(ws) {
+    Ok(x) => VaultHeldEdit::of(x)
+    Err(_) => return
+  }
+  let lock = match self.vault_lock_of(ws) {
+    Ok(l) => Some(l)
+    Err(_) => None
+  }
+  let was = self.vault_took_held(ws)
+  let next : Array[(String, base_codec::Json)] = []
+  for f in h.map("vaults") {
+    let v = f.1
+    if vj_true(v, "deleted") {
+      continue
+    }
+    let id = vj_text(v, "id")
+    let epoch = vj_num(v, "epoch").to_string()
+    let keep : Array[(String, base_codec::Json)] = []
+    let before = h.get_in("before", id)
+    for w in was {
+      if w.0 == id {
+        for e in vj_fields(Some(w.1)) {
+          let kept_before = match before {
+            Some(b) => base_codec::json_get(b, e.0).is_some()
+            None => false
+          }
+          if e.0 == epoch || kept_before {
+            keep.push(e)
+          }
+        }
+      }
+    }
+    match lock {
+      Some(l) => if vault_trusted(l, v) {
+        let root = if !self.vault_safe(ws) && !vault_is_ws(v) { self.vault_person_root(ws, vj_text(v, "owner")) } else { None }
+        let s = form_to_codec(vault_core::took_slice(l, codec_to_form(v), root))
+        let had = base_codec::json_get(base_codec::json_obj(keep), epoch)
+        let same = match had {
+          Some(x) => base_codec::json_stringify(x) == base_codec::json_stringify(s)
+          None => false
+        }
+        if !same {
+          base_codec::json_obj_set(keep, epoch, s)
+        }
+      }
+      None => ()
+    }
+    if keep.length() > 0 {
+      next.push((id, base_codec::json_obj(keep)))
+    }
+  }
+  let text = base_codec::json_stringify(base_codec::json_obj([("took", base_codec::json_obj(next))]))
+  let had = base_codec::json_stringify(base_codec::json_obj([("took", base_codec::json_obj(was))]))
+  if text != had && (next.length() > 0 || was.length() > 0) {
+    let _ = store::put_workspace_pref(self.db, ws, "vaultTook", text)
+  }
+  // (an ask of one approver that fell back to all is let go of once its vault is deleted or keyed here, #9990)
+  match lock {
+    Some(l) => if self.vault.ask_fallback.length() > 0 {
+      let here = self.vault_here(ws, h, l)
+      for f in h.map("vaults") {
+        let key = ws + "/" + f.0
+        if self.vault.ask_fallback.contains(key) && (vj_true(f.1, "deleted") || here.keyed(f.1)) {
+          let _ = self.vault_ask_fallback_drop(key)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+/// The lock vault `v` is read by on this device (`readAs`): the lock as it is, where it takes it; the lock as it stood,
+/// where it waits to be keyed anew and this device (`device`, in the lock) holds one of its keys; else none.
+fn ClientCore::vault_read_as(self : ClientCore, ws : String, lock : vault::LockView, v : base_codec::Json, device : Option[String]) -> Option[vault::LockView] {
+  if vj_true(v, "deleted") {
+    return None
+  }
+  if vault_trusted(lock, v) {
+    return Some(lock)
+  }
+  match device {
+    Some(d) => if vault_keyed_to_device(v, d) { self.vault_waiting_as(ws, lock, v) } else { None }
+    None => None
+  }
+}

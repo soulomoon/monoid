@@ -20,7 +20,7 @@ after(async () => {
 
 test("job_start, job_list, job_log and job_stop, and the stations' tools: named, described, their inputs objects", () => {
   const tools = [...jobTools(jobs, () => null).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), ...STATION_TOOLS];
-  assert.deepEqual(tools.map((t) => t.name), ["job_start", "job_list", "job_log", "job_stop", "station_list", "station_task", "station_file"]);
+  assert.deepEqual(tools.map((t) => t.name), ["job_start", "job_list", "job_log", "job_stop", "station_list", "station_task", "station_file", "station_rescue"]);
   for (const tool of tools) {
     assert.ok(tool.description.length > 0, tool.name);
     assert.equal((tool.inputSchema as { type?: string }).type, "object", tool.name);

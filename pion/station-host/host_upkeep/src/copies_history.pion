@@ -1,0 +1,198 @@
+import "base_codec"
+import "station_cloud"
+import "station_sys"
+
+// The backup & restore history the station's settings show (station/src/replica/copies.ts `#record`, `history`,
+// `GET /copies/history`): each workspace's last HISTORY_MAX records, newest first, kept in `<data>/replica/history.json`
+// in Node's form (`{v: 1, workspaces: {<ws>: [record]}}`) so a hand-over between the engines keeps it. A sync that went
+// well after one that went well to the same place takes its place; one that failed is noted only as it begins to fail,
+// or fails for another reason. Written by the copies' thread and the S3 worker alike, one at a time.
+
+let HISTORY_MAX : Int = 50
+
+pub struct CopyHistory {
+  data : String
+  // (each record as its JSON text: what crosses threads is text)
+  lists : Mutex[Map[String,Array[String]]]
+  seq : AtomicInt
+  // What the last restore here came to (`replica/restored.json`, restore.ts `Outcome`), read once as the station starts.
+  restored : String
+}
+
+fn history_file(data : String) -> String { data + "/replica/history.json" }
+
+fn num_at(j : base_codec::Json, name : String) -> Double {
+  match base_codec::json_get(j,name) { Some(Num(d,_)) => d; _ => 0.0 }
+}
+
+fn str_at(j : base_codec::Json, name : String) -> String {
+  match base_codec::json_get(j,name) { Some(Str(s)) => s; _ => "" }
+}
+
+fn count_of(j : base_codec::Json, name : String) -> base_codec::Json {
+  match base_codec::json_get(j,name) { Some(Num(d,_)) if d >= 0.0 => base_codec::json_int64(d.to_int64()); _ => base_codec::json_int(0) }
+}
+
+// copies.ts `parseBackupRecord`: a record kept as Node keeps it, or none.
+fn parse_record(raw : base_codec::Json) -> Option[base_codec::Json] {
+  let id = match base_codec::json_get(raw,"id") { Some(Str(s)) if s != "" => s; _ => return None }
+  let at = match base_codec::json_get(raw,"at") { Some(Num(d,repr)) => base_codec::Json::Num(d,repr); _ => return None }
+  let kind = str_at(raw,"kind")
+  if kind != "sync" && kind != "restore" { return None }
+  let target_kind = str_at(raw,"targetKind")
+  if target_kind != "station" && target_kind != "s3" { return None }
+  let target = match base_codec::json_get(raw,"target") { Some(Str(s)) => s; _ => return None }
+  let target_name = match base_codec::json_get(raw,"targetName") { Some(Str(s)) => s; _ => return None }
+  let status = str_at(raw,"status")
+  if status != "ok" && status != "error" { return None }
+  let reason = match base_codec::json_get(raw,"reason") {
+    Some(Str(r)) if r == "offline" || r == "old" || r == "error" || r == "gone" || r == "notEmpty" => base_codec::json_str(r)
+    _ => base_codec::json_null()
+  }
+  let error = match base_codec::json_get(raw,"error") { Some(Str(e)) => base_codec::json_str(e); _ => base_codec::json_null() }
+  Some(base_codec::json_obj([
+    ("id",base_codec::json_str(id)),("at",at),("kind",base_codec::json_str(kind)),("targetKind",base_codec::json_str(target_kind)),
+    ("target",base_codec::json_str(target)),("targetName",base_codec::json_str(target_name)),("status",base_codec::json_str(status)),
+    ("chats",count_of(raw,"chats")),("messages",count_of(raw,"messages")),("batches",count_of(raw,"batches")),("bytes",count_of(raw,"bytes")),
+    ("reason",reason),("error",error),
+  ]))
+}
+
+pub fn CopyHistory::load(data : String) -> CopyHistory {
+  let lists : Map[String,Array[String]] = Map::new()
+  let text = match station_sys::read_file_strict(history_file(data)) { Ok(b) => b.to_string(); Err(_) => "" }
+  match base_codec::json_parse(text) {
+    Ok(j) if num_at(j,"v") == 1.0 => match base_codec::json_get(j,"workspaces") {
+      Some(Obj(wss)) => {
+        for kv in wss {
+          let (ws,list) = kv
+          let parsed : Array[String] = []
+          match list { Arr(xs) => { for x in xs { match parse_record(x) { Some(r) => parsed.push(base_codec::json_stringify(r)); None => () } } }; _ => () }
+          lists.set(ws,parsed)
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  let restored = match station_sys::read_file_strict(data + "/replica/restored.json") { Ok(b) => b.to_string(); Err(_) => "" }
+  CopyHistory::{data:data,lists:Mutex::new(lists),seq:AtomicInt::new(0),restored:restored}
+}
+
+// One record of workspace `ws` (copies.ts `#record`): `entry` its fields but `id`, as Node orders them. False where the
+// file could not be written (kept in memory all the same, written with the next).
+pub fn CopyHistory::record(self : CopyHistory, ws : String, at : Int64, kind : String, target_kind : String, target : String, target_name : String, ok : Bool, counts : (Int,Int,Int,Int64), reason : String, error : Option[String]) -> Bool {
+  let (chats,messages,batches,bytes) = counts
+  let id = at.to_string() + "-" + (self.seq.fetch_add(1) + 1).to_string()
+  let rec = base_codec::json_obj([
+    ("id",base_codec::json_str(id)),("at",base_codec::json_int64(at)),("kind",base_codec::json_str(kind)),("targetKind",base_codec::json_str(target_kind)),
+    ("target",base_codec::json_str(target)),("targetName",base_codec::json_str(target_name)),("status",base_codec::json_str(if ok { "ok" } else { "error" })),
+    ("chats",base_codec::json_int(chats)),("messages",base_codec::json_int(messages)),("batches",base_codec::json_int(batches)),("bytes",base_codec::json_int64(bytes)),
+    ("reason",if reason == "" { base_codec::json_null() } else { base_codec::json_str(reason) }),
+    ("error",match error { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }),
+  ])
+  let lists = self.lists.lock()
+  let list : Array[base_codec::Json] = []
+  match lists.get(ws) { Some(l) => { for t in l { match base_codec::json_parse(t) { Ok(j) => list.push(j); Err(_) => () } } }; None => () }
+  let next : Array[base_codec::Json] = []
+  // (a sync that went well after one that went well to the same place takes its place: a place brought level at every
+  // pass filled the history in minutes)
+  let first_same = fn() -> Int {
+    for i in 0..<list.length() { if str_at(list[i],"kind") == "sync" && str_at(list[i],"target") == target { return i } }
+    -1
+  }
+  let same = if kind == "sync" && ok { first_same() } else { -1 }
+  // (newest first: the new one before every record of its time or older, as Node's `unshift` then stable sort)
+  let mut placed = false
+  for i in 0..<list.length() {
+    if i == same && str_at(list[i],"status") == "ok" { continue }
+    if !placed && num_at(list[i],"at") <= at.to_double() { next.push(rec); placed = true }
+    next.push(list[i])
+  }
+  if !placed { next.push(rec) }
+  let kept : Array[String] = []
+  for i in 0..<next.length() { if i < HISTORY_MAX { kept.push(base_codec::json_stringify(next[i])) } }
+  lists.set(ws,kept)
+  let workspaces : Array[(String,base_codec::Json)] = []
+  for k in lists.keys() {
+    let xs : Array[base_codec::Json] = []
+    for t in lists[k] { match base_codec::json_parse(t) { Ok(j) => xs.push(j); Err(_) => () } }
+    workspaces.push((k,base_codec::json_arr(xs)))
+  }
+  let payload = base_codec::json_stringify(base_codec::json_obj([("v",base_codec::json_int(1)),("workspaces",base_codec::json_obj(workspaces))]))
+  let _ = station_sys::mkdir_p(self.data + "/replica")
+  let saved = station_sys::write_file_atomic(history_file(self.data),payload.to_bytes())
+  self.lists.unlock()
+  saved
+}
+
+// What the last restore came to, as a record (copies.ts `#restoredRecord`): `name` what the settings call a station or
+// an S3 target by its id.
+fn CopyHistory::restored_record(self : CopyHistory, name : (Bool,String) -> String) -> Option[base_codec::Json] {
+  let o = match base_codec::json_parse(self.restored) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return None }
+  let from = str_at(o,"from")
+  let is_s3 = from.starts_with("s3:")
+  let target = if is_s3 { from.slice(3,from.length()) } else { from }
+  let target_name = if is_s3 || target != "" { name(is_s3,target) } else { str_at(o,"name") }
+  let reason = match str_at(o,"reason") { "full" => "error"; r => r }
+  let error = match base_codec::json_get(o,"error") { Some(Str(e)) => base_codec::json_str(e); _ => base_codec::json_null() }
+  let rows = match base_codec::json_get(o,"rows") { Some(r) => r; None => base_codec::json_null() }
+  let at = num_at(o,"at")
+  Some(base_codec::json_obj([
+    ("id",base_codec::json_str("restore-" + at.to_int64().to_string())),("at",base_codec::json_get(o,"at").unwrap_or(base_codec::json_int(0))),
+    ("kind",base_codec::json_str("restore")),("targetKind",base_codec::json_str(if is_s3 { "s3" } else { "station" })),
+    ("target",base_codec::json_str(target)),("targetName",base_codec::json_str(target_name)),
+    ("status",base_codec::json_str(match error { Null => "ok"; _ => "error" })),
+    ("chats",match base_codec::json_get(rows,"sessions") { Some(Num(d,r)) => base_codec::Json::Num(d,r); _ => base_codec::json_int(0) }),
+    ("messages",match base_codec::json_get(rows,"entries") { Some(Num(d,r)) => base_codec::Json::Num(d,r); _ => base_codec::json_int(0) }),
+    ("batches",base_codec::json_int(0)),("bytes",base_codec::json_int(0)),
+    ("reason",if reason == "" { base_codec::json_null() } else { base_codec::json_str(reason) }),("error",error),
+  ]))
+}
+
+// Workspace `ws`'s last `limit` records (1 to HISTORY_MAX, 30 when not a number), newest first (copies.ts `history`).
+pub fn CopyHistory::list(self : CopyHistory, ws : String, limit : Int, name : (Bool,String) -> String) -> base_codec::Json {
+  let n = if limit < 1 { 1 } else if limit > HISTORY_MAX { HISTORY_MAX } else { limit }
+  let lists = self.lists.lock()
+  let out : Array[base_codec::Json] = []
+  match lists.get(ws) { Some(l) => { for t in l { match base_codec::json_parse(t) { Ok(j) => out.push(j); Err(_) => () } } }; None => () }
+  self.lists.unlock()
+  match self.restored_record(name) {
+    Some(r) => {
+      let at = num_at(r,"at")
+      let mut has = false
+      for x in out { if str_at(x,"kind") == "restore" && num_at(x,"at") == at { has = true } }
+      if !has {
+        // (pushed then sorted newest first, stable: after every record of its time)
+        let sorted : Array[base_codec::Json] = []
+        let mut placed = false
+        for x in out {
+          if !placed && num_at(x,"at") < at { sorted.push(r); placed = true }
+          sorted.push(x)
+        }
+        if !placed { sorted.push(r) }
+        out.clear()
+        for x in sorted { out.push(x) }
+      }
+    }
+    None => ()
+  }
+  let shown : Array[base_codec::Json] = []
+  for i in 0..<out.length() { if i < n { shown.push(out[i]) } }
+  base_codec::json_arr(shown)
+}
+
+// What `ws` calls station `id` (`<data>/mesh/cloud.json`), its id's first 8 where none (copies.ts `#peerName`).
+pub fn peer_name_in(w : World, data : String, ws : String, id : String) -> String {
+  let text = match fs_read(w,data + "/mesh/cloud.json") { Ok(t) => t; Err(_) => return id.slice(0,if id.length() < 8 { id.length() } else { 8 }) }
+  let peers : Array[base_codec::Json] = []
+  match station_cloud::parse_cloud_state(text) {
+    Ok(st) => {
+      if st.workspace == ws { match base_codec::json_parse(text) { Ok(j) => match base_codec::json_get(j,"peers") { Some(Arr(ps)) => { for p in ps { peers.push(p) } }; _ => () }; Err(_) => () } }
+      for j in st.joined { if j.workspace == ws { for p in j.peers { peers.push(p) } } }
+    }
+    Err(_) => ()
+  }
+  for p in peers { if str_at(p,"id") == id && str_at(p,"name") != "" { return str_at(p,"name") } }
+  id.slice(0,if id.length() < 8 { id.length() } else { 8 })
+}

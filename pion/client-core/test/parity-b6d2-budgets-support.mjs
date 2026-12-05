@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+function pionc() {
+  if (process.env.PIONC) return process.env.PIONC;
+  const pin = fs.readFileSync(path.join(repoRoot, "pion/app/TOOLCHAIN"), "utf8").trim();
+  const pinned = path.join(os.homedir(), ".cache/pion-ui-toolchain", pin, "bin/pionc");
+  return fs.existsSync(pinned) ? pinned : path.join(os.homedir(), ".pion/bin/pionc");
+}
+
+export function buildPion(dir) {
+  const bin = path.join(dir, "parity_cli");
+  execFileSync(pionc(), ["build", "-o", bin, "pion/client-core/packages/parity_cli"], { cwd: repoRoot, stdio: "inherit" });
+  return new Pion(bin);
+}
+
+export const spaced = (s) => s.replace(/\s+/g, " ").trim();
+
+export function nodeSql(file) {
+  const db = new DatabaseSync(file);
+  return {
+    raw: db,
+    exec: (sql) => db.exec(sql),
+    run: (sql, params = []) => Number(db.prepare(sql).run(...params).changes ?? 0),
+    all: (sql, params = []) => {
+      const s = db.prepare(sql);
+      s.setReturnArrays(true);
+      return s.all(...params);
+    },
+    close: () => db.close(),
+  };
+}
+
+const textBytes = (v) => (typeof v === "string" ? Buffer.byteLength(v) : v instanceof Uint8Array ? v.byteLength : 0);
+const writes = (sql) => /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i.test(sql);
+
+/// `parity_cli`, its `sql.*` asks answered by the database of the call, each counted: statements, rows returned, bytes
+/// of text in them, statements that write, transactions begun; every statement seen kept for its plan.
+export class Pion {
+  constructor(bin) {
+    this.proc = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+    this.buf = "";
+    this.waiting = [];
+    this.sql = null;
+    this.count = null;
+    this.seen = new Map();
+    this.stderr = "";
+    this.dead = null;
+    this.closing = false;
+    this.proc.stderr.on("data", (chunk) => {
+      this.stderr = (this.stderr + chunk.toString("utf8")).slice(-4000);
+    });
+    // (a `parity_cli` that dies or cannot start fails every call waiting on it, and every later one, with what it said)
+    const die = (why) => {
+      if (this.dead) return;
+      this.dead = new Error(`parity_cli ${why}${this.stderr ? `: ${this.stderr.trim()}` : ""}`);
+      for (const w of this.waiting.splice(0)) w.reject(this.dead);
+    };
+    this.proc.on("error", (e) => die(`failed: ${e.message}`));
+    this.proc.on("exit", (code, signal) => {
+      if (!this.closing) die(`exited (code ${code}, signal ${signal})`);
+    });
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk) => {
+      this.buf += chunk;
+      for (let nl; (nl = this.buf.indexOf("\n")) >= 0; ) {
+        const msg = JSON.parse(this.buf.slice(0, nl));
+        this.buf = this.buf.slice(nl + 1);
+        if ("sqlReq" in msg) this.#answer(msg.sqlReq);
+        else this.waiting.shift()?.resolve(msg);
+      }
+    });
+  }
+
+  #answer({ op, args }) {
+    const reply = (o) => this.proc.stdin.write(`${JSON.stringify(o)}\n`);
+    try {
+      if (op === "sql.open") return reply({ ok: { id: 1 } });
+      if (op === "sql.close") return reply({ ok: null });
+      if (op === "sql.inTransaction") return reply({ ok: this.sql.raw.isTransaction });
+      const c = this.count;
+      const sql = args.sql;
+      if (c) {
+        c.statements++;
+        if (/^\s*BEGIN\b/i.test(sql)) c.transactions++;
+        else if (writes(sql)) {
+          c.writes++;
+          for (const v of args.params ?? []) c.writtenBytes += textBytes(v);
+        }
+        if (!this.seen.has(sql)) this.seen.set(sql, c.op);
+        const k = spaced(sql).slice(0, 90);
+        c.by[k] = (c.by[k] ?? 0) + 1;
+      }
+      if (op === "sql.exec") return reply({ ok: (this.sql.exec(sql), null) });
+      if (op === "sql.run") return reply({ ok: this.sql.run(sql, args.params ?? []) });
+      if (op === "sql.all") {
+        const rows = this.sql.all(sql, args.params ?? []);
+        if (c) {
+          c.rows += rows.length;
+          for (const r of rows) for (const v of r) c.bytes += textBytes(v);
+        }
+        return reply({ ok: rows });
+      }
+      reply({ err: `unsupported ${op}` });
+    } catch (e) {
+      reply({ err: String(e?.message ?? e) });
+    }
+  }
+
+  /// `op` on `sql`, counted: its answer and what it asked of the database.
+  async call(sql, op, args, counted = true) {
+    this.sql = sql;
+    this.count = counted ? { op, statements: 0, rows: 0, bytes: 0, writes: 0, writtenBytes: 0, transactions: 0, by: {} } : null;
+    const resp = await new Promise((resolve, reject) => {
+      if (this.dead) return reject(this.dead);
+      this.waiting.push({ resolve, reject });
+      this.proc.stdin.write(`${JSON.stringify({ op, args })}\n`);
+    }).finally(() => {
+      this.sql = null;
+    });
+    const count = this.count;
+    this.count = null;
+    if ("err" in resp) throw new Error(`${op}: ${resp.err}`);
+    return { ok: resp.ok, count };
+  }
+
+  close() {
+    this.closing = true;
+    this.proc.stdin.end();
+    this.proc.kill();
+  }
+}
+
+export async function coldRuntime(dir, accounts, files, request, onStarted, storageDir = dir) {
+  const lib = path.join(dir, "runtime.a");
+  const bin = path.join(dir, "startup");
+  const compiler = pionc();
+  if (!fs.existsSync(bin)) {
+    execFileSync(compiler, ["build", "--no-main", "--emit-staticlib", lib, "pion/client-core/packages/core_runtime"], { cwd: repoRoot });
+    const rt = process.env.PION_RT_LIB || path.resolve(path.dirname(fs.realpathSync(compiler)), "../lib/libpionrt.a");
+    execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror",
+      "pion/client-core/test/parity-b6d2-budgets-host.c", "pion/client-core/packages/core_runtime/native/core_runtime_test_host.c",
+      lib, rt, "-lpthread", "-lm", "-o", bin], { cwd: repoRoot });
+  }
+  const requests = Array.isArray(request) ? request : [request];
+  const proc = spawn(bin, [storageDir, JSON.stringify(accounts), ...requests.map(r => r === "wake" ? "--wake" : JSON.stringify(r))], { stdio: ["pipe", "pipe", "inherit"] });
+  const exited = once(proc, "exit");
+  const handles = new Map();
+  const opens = [], reads = [], writes = [], frames = [];
+  let started = false;
+  let startupReads = 0;
+  const requestsAt = [], writesAt = [];
+  try {
+    for await (const line of createInterface({ input: proc.stdout })) {
+      const msg = JSON.parse(line);
+      if (msg.started) {
+        started = true;
+        startupReads = reads.length;
+        if (onStarted) await onStarted(opens);
+        continue;
+      }
+      if ("requestIndex" in msg) { requestsAt[msg.requestIndex] = reads.length; writesAt[msg.requestIndex] = writes.length; continue; }
+      if (!msg.op) { frames.push(msg); continue; }
+      const { op, args } = msg;
+      let value;
+      if (op === "sql.open") {
+        opens.push(args.name);
+        const db = files.get(args.name);
+        if (!db) throw new Error("unexpected database " + args.name);
+        const id = handles.size + 1;
+        handles.set(id, db);
+        value = { id };
+      } else {
+        const db = handles.get(args.id);
+        if (!db) throw new Error("unknown handle " + args.id);
+        if (op === "sql.all") {
+          reads.push(args.sql);
+          value = db.all(args.sql, args.params);
+        } else if (op === "sql.run" || op === "sql.exec") {
+          if ((op === "sql.run" || /\b(BEGIN|COMMIT|CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b/i.test(args.sql))) writes.push({ name: [...files].find(([, f]) => f === db)[0], sql: args.sql });
+          value = op === "sql.run" ? db.run(args.sql, args.params) : (db.exec(args.sql), null);
+        } else if (op === "sql.inTransaction") value = db.raw.isTransaction;
+        else if (op === "sql.close") value = null;
+        else throw new Error("unexpected shell call " + op);
+      }
+      proc.stdin.write(JSON.stringify({ value }) + "\n");
+    }
+    const [code] = await exited;
+    if (code !== 0 || !started) throw new Error(`startup exited ${code}`);
+    return { opens, reads, requestsAt, writesAt, startupReads, writes, frames };
+  } finally {
+    proc.stdin.end();
+    proc.kill();
+  }
+}
+
+export function assertCorpusShape(name, value, { types, shapes: SHAPES, empty }) {
+  const fieldName = key => /^[A-Za-z]{1,24}$/.test(key);
+  const pathAt = (path, k) => path === "" ? k : `${path}.${k}`;
+  const shown = (path) => path === "" ? "(whole)" : path;
+  function declared(ty, path, out, within = []) {
+    if (typeof ty === "object") {
+      if ("opt" in ty) return declared(ty.opt, path, out, within);
+      if ("vec" in ty) {
+        out.add(path);
+        return declared(ty.vec, `${path}[]`, out, within);
+      }
+      if ("map" in ty) {
+        out.add(path);
+        return declared(ty.map, `${path}{}`, out, within);
+      }
+      return ty.tuple.forEach((t, i) => declared(t, `${path}[${i}]`, out, within));
+    }
+    const shape = SHAPES[ty];
+    if (shape === undefined || shape.kind === "enum" || within.includes(ty)) return;
+    const inner = [...within, ty];
+    if (shape.kind === "tagged") {
+      for (const [tag, variant] of Object.entries(shape.variants)) {
+        declared(variant, `${pathAt(path, shape.content)}(${tag})`, out, inner);
+      }
+    } else {
+      for (const f of shape.fields) declared(f.ty, pathAt(path, f.name), out, inner);
+    }
+  }
+  function holding(v, ty, path, out) {
+    if (v === null || v === undefined) return;
+    if (typeof ty === "object") {
+      if ("opt" in ty) return holding(v, ty.opt, path, out);
+      if ("vec" in ty) {
+        if (!Array.isArray(v)) return;
+        if (v.length > 0) out.add(path);
+        return v.forEach((x) => holding(x, ty.vec, `${path}[]`, out));
+      }
+      if ("map" in ty) {
+        if (typeof v !== "object") return;
+        const xs = Object.values(v);
+        if (xs.length > 0) out.add(path);
+        return xs.forEach((x) => holding(x, ty.map, `${path}{}`, out));
+      }
+      if (Array.isArray(v)) ty.tuple.forEach((t, i) => holding(v[i], t, `${path}[${i}]`, out));
+      return;
+    }
+    const shape = SHAPES[ty];
+    if (shape === undefined || shape.kind === "enum" || typeof v !== "object") return;
+    const o = v;
+    if (shape.kind === "tagged") {
+      const t = shape.variants[String(o[shape.tag])];
+      if (t !== undefined) holding(o[shape.content], t, `${pathAt(path, shape.content)}(${String(o[shape.tag])})`, out);
+    } else {
+      for (const f of shape.fields) holding(o[f.name], f.ty, pathAt(path, f.name), out);
+    }
+  }
+  function found(v, path, all, held) {
+    if (v === null || typeof v !== "object") return;
+    all.add(path);
+    const xs = Array.isArray(v) ? v : Object.values(v);
+    if (xs.length > 0) held.add(path);
+    if (Array.isArray(v)) v.forEach((x) => found(x, `${path}[]`, all, held));
+    else {
+      for (const [k, x] of Object.entries(v)) found(x, fieldName(k) ? pathAt(path, k) : `${path}{}`, all, held);
+    }
+  }
+  const under = (path, outer) => path !== outer && (outer === "" || path.startsWith(outer) && "[{.(".includes(path[outer.length]));
+
+  const all = new Set(), held = new Set();
+  assert.ok(value != null && value.loading !== true, name);
+  if (types[name] === undefined) found(value, "", all, held);
+  else {
+    declared(types[name], "", all);
+    holding(value, types[name], "", held);
+  }
+  const missing = [...all].filter(p => !held.has(p));
+  const roots = missing.filter(p => !missing.some(other => under(p, other))).map(shown);
+  assert.deepEqual(roots.sort(), Object.keys(empty[name] ?? {}).sort(), name);
+}

@@ -1,0 +1,594 @@
+// Real-SQLite self-test suites migrated from `builders_core`, `builders_stateful`,
+// `builders_legacy`, `builders_recent`, and `builders_vault`
+// (invoked from `station-readops-harness --smoke-sql-db`).
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_recent"
+import "builders_stateful"
+import "builders_vault"
+import "js_json"
+import "sql_db"
+
+fn run_builders_core_selftest() -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err("create :memory: failed: " + e.message)
+  }
+  let schema = "CREATE TABLE pins (viewer TEXT, session TEXT, at INTEGER);" +
+  "CREATE TABLE kept_chats (viewer TEXT, thread INTEGER);" +
+  "CREATE TABLE archive_pin_rows (session TEXT, position INTEGER);" +
+  "CREATE TABLE archive_keep_rows (thread INTEGER, position INTEGER);" +
+  "CREATE TABLE archive_mark_meta (kind TEXT PRIMARY KEY, version INTEGER, last_rowid INTEGER, end_rowid INTEGER, complete INTEGER);"
+  match db.exec(schema) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("schema failed: " + e.message) }
+  }
+
+  // 1. Missing markers -> App error & autocommit still true (no lock leak).
+  match builders_core::archive_marks_step(db, limit=4) {
+    Ok(_) => { db.close(); return Err("expected missing marker error") }
+    Err(builders_core::StepError::App(msg)) => {
+      if msg != "archive mark index version marker is missing" {
+        db.close()
+        return Err("missing marker msg mismatch: " + msg)
+      }
+      if !db.autocommit() {
+        db.close()
+        return Err("lock leaked after missing marker error")
+      }
+    }
+    Err(builders_core::StepError::Sql(e)) => { db.close(); return Err("expected App error, got Sql: " + e.message) }
+    Err(builders_core::StepError::Fallback) => { db.close(); return Err("expected App error, got Fallback") }
+  }
+
+  // 2. Seed rows + incompatible version -> App error & autocommit still true.
+  let _ = match db.run("INSERT INTO archive_mark_meta VALUES ('kept', 99, NULL, 5, 0)", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  let _ = match db.run("INSERT INTO archive_mark_meta VALUES ('pins', 1, NULL, 5, 0)", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  match builders_core::archive_marks_step(db, limit=4) {
+    Ok(_) => { db.close(); return Err("expected incompatible version error") }
+    Err(builders_core::StepError::App(msg)) => {
+      if msg != "archive mark index version 99 is incompatible with 1" {
+        db.close()
+        return Err("incompatible version msg mismatch: " + msg)
+      }
+      if !db.autocommit() {
+        db.close()
+        return Err("lock leaked after incompatible version error")
+      }
+    }
+    Err(builders_core::StepError::Sql(e)) => { db.close(); return Err("expected App error, got Sql: " + e.message) }
+    Err(builders_core::StepError::Fallback) => { db.close(); return Err("expected App error, got Fallback") }
+  }
+
+  // 2b. P1-1: kept.version = 'is locked' must return App error (never misclassified as SQLITE_BUSY).
+  let _ = match db.run("UPDATE archive_mark_meta SET version = 'is locked' WHERE kind = 'kept'", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  let locked_res = builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("all"))]))
+  let locked_wire = builders_core::format_step_response("archive mark", locked_res)
+  let want_locked = "{\"done\":false,\"error\":\"archive mark index version \\\"is locked\\\" is incompatible with 1\"}"
+  if locked_wire != want_locked {
+    db.close()
+    return Err("is locked version wire mismatch: got=" + locked_wire + " want=" + want_locked)
+  }
+
+  // 3. Fix version to 1, seed 5 kept_chats and 6 pins, batch with limit=3 -> multiple batches then done=true.
+  let _ = match db.run("UPDATE archive_mark_meta SET version = 1 WHERE kind = 'kept'", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  for i in 1..<6 {
+    let _ = match db.run("INSERT INTO kept_chats (viewer, thread) VALUES (?, ?)", [base_codec::json_str("u"), base_codec::json_int(i * 10)]) {
+      Ok(n) => n
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+  }
+  for i in 1..<7 {
+    let _ = match db.run("INSERT INTO pins (viewer, session, at) VALUES (?, ?, ?)", [base_codec::json_str("u"), base_codec::json_str("s-" + i.to_string()), base_codec::json_int(i)]) {
+      Ok(n) => n
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+  }
+  let _ = match db.run("UPDATE archive_mark_meta SET end_rowid = 6 WHERE kind = 'pins'", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+
+  let mut batches = 0
+  let mut finished = false
+  while !finished && batches < 20 {
+    batches = batches + 1
+    match builders_core::archive_marks_step(db, limit=3) {
+      Ok(d) => finished = d
+      Err(builders_core::StepError::App(m)) => { db.close(); return Err("batch app failed: " + m) }
+      Err(builders_core::StepError::Sql(e)) => { db.close(); return Err("batch sql failed: " + e.message) }
+      Err(builders_core::StepError::Fallback) => { db.close(); return Err("batch unexpected fallback") }
+    }
+  }
+  if !finished || batches != 5 {
+    db.close()
+    return Err("expected finished=true in 5 batches, got finished=" + finished.to_string() + " batches=" + batches.to_string())
+  }
+  let pin_cnt = match db.first("SELECT COUNT(*) AS n FROM archive_pin_rows", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  let keep_cnt = match db.first("SELECT COUNT(*) AS n FROM archive_keep_rows", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "n")
+    _ => -1
+  }
+  if pin_cnt != 6 || keep_cnt != 5 {
+    db.close()
+    return Err("row counts mismatch: pins=" + pin_cnt.to_string() + " keeps=" + keep_cnt.to_string())
+  }
+  // Already complete -> returns true immediately.
+  match builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("all"))])) {
+    Ok(Some(true)) => ()
+    _ => { db.close(); return Err("expected Ok(Some(true)) when already complete") }
+  }
+  // Invalid scope -> returns Ok(None).
+  match builders_core::archive_marks_dispatch(db, base_codec::json_obj([("scope", base_codec::json_str("other"))])) {
+    Ok(None) => ()
+    _ => { db.close(); return Err("expected Ok(None) for invalid scope") }
+  }
+  db.close()
+  Ok(())
+}
+
+fn run_builders_stateful_gc_selftest() -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err("gc_selftest create db: " + e.message)
+  }
+  let schema = "CREATE TABLE threads (id INTEGER PRIMARY KEY);" +
+  "CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, letter TEXT, ts TEXT);"
+  match db.exec(schema) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("gc_selftest schema: " + e.message) }
+  }
+  let l = builders_stateful::Letters::new(db)
+  // 1. Out-of-bounds limit returns StepError::App("page letter batch must be 1–64").
+  match l.gc_step(limit=0) {
+    Err(builders_core::StepError::App(msg)) => {
+      if msg != "page letter batch must be 1–64" {
+        db.close()
+        return Err("gc_step limit=0 msg mismatch: " + msg)
+      }
+    }
+    _ => { db.close(); return Err("gc_step limit=0 should fail with App error") }
+  }
+  match l.gc_step(limit=65) {
+    Err(builders_core::StepError::App(msg)) => {
+      if msg != "page letter batch must be 1–64" {
+        db.close()
+        return Err("gc_step limit=65 msg mismatch: " + msg)
+      }
+    }
+    _ => { db.close(); return Err("gc_step limit=65 should fail with App error") }
+  }
+  // 2. Empty DB installs cleanly and returns Ok(true).
+  match l.gc_step(limit=4) {
+    Ok(true) => ()
+    _ => { db.close(); return Err("gc_step empty should return Ok(true)") }
+  }
+  // 3. Seed stale-epoch scope (epoch=1 while meta epoch=2) with 3 rows + 2 dirty = 5 items.
+  let _ = match db.run("UPDATE page_letter_meta SET epoch=2 WHERE id=1", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  let _ = match db.run("INSERT INTO page_letter_scopes VALUES(7,'oldtok',1,3,3,1)", []) {
+    Ok(n) => n
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  for i in 1..<4 {
+    let _ = match db.run("INSERT INTO page_letter_rows VALUES(7,'oldtok',?)", [base_codec::json_int(i)]) {
+      Ok(n) => n
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+  }
+  for i in 1..<3 {
+    let _ = match db.run("INSERT INTO page_letter_dirty VALUES(7,'oldtok',?)", [base_codec::json_int(i)]) {
+      Ok(n) => n
+      Err(e) => { db.close(); return Err(e.message) }
+    }
+  }
+  // Step 1 (limit=4): moves stale scope to garbage, deletes 3 rows + 1 dirty = 4 (not < 4 -> garbage kept, returns false).
+  match l.gc_step(limit=4) {
+    Ok(false) => ()
+    _ => { db.close(); return Err("gc_step batch 1 should return Ok(false)") }
+  }
+  // Step 2 (limit=4): deletes remaining 1 dirty (< 4 -> removes garbage, returns true).
+  match l.gc_step(limit=4) {
+    Ok(true) => ()
+    _ => { db.close(); return Err("gc_step batch 2 should return Ok(true)") }
+  }
+  if !db.autocommit() {
+    db.close()
+    return Err("gc_selftest left transaction open")
+  }
+  db.close()
+  Ok(())
+}
+
+fn run_builders_legacy_conv_selftest() -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err("conv selftest create db: " + e.message)
+  }
+  let schema = "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, home TEXT, hidden_at INTEGER, hidden_by TEXT);" +
+  "CREATE INDEX threads_at ON threads(channel, thread_ts);" +
+  "CREATE TABLE sessions (key TEXT PRIMARY KEY, conv TEXT, scope TEXT, created_at INTEGER, archived_at INTEGER, archived_by TEXT, ws TEXT);" +
+  "CREATE INDEX sessions_conv_todo ON sessions(key) WHERE scope = 'thread' AND conv IS NULL;" +
+  "CREATE TABLE thread_sessions (thread INTEGER, session TEXT, connect TEXT, joined_at INTEGER, left_at INTEGER, PRIMARY KEY (thread, session));" +
+  "CREATE TABLE chat_shares (session TEXT PRIMARY KEY, shared TEXT, at INTEGER);"
+  match db.exec(schema) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("conv selftest schema: " + e.message) }
+  }
+  // Seed a multi-session birth thread (s1 earlier than s2) + a lone session s3 + a home thread for s1.
+  let seed = "INSERT INTO threads(id, surface, channel, thread_ts, home) VALUES (10, 'slack', 'C1', '100.1', NULL), (20, 'chat', 'CHAT', 'h1', 'slack:C1:100.1');" +
+  "INSERT INTO sessions(key, conv, scope, created_at, archived_at, archived_by, ws) VALUES " +
+  "('slack:C1:100.1', NULL, 'thread', 1000, NULL, NULL, 'W1')," +
+  "('bot2:C1:100.1', NULL, 'thread', 2000, NULL, NULL, 'W1')," +
+  "('lone:C2:200.2', NULL, 'thread', 3000, NULL, NULL, 'W1');" +
+  "INSERT INTO thread_sessions(thread, session, connect, joined_at, left_at) VALUES " +
+  "(10, 'slack:C1:100.1', 'slack', 1000, NULL)," +
+  "(10, 'bot2:C1:100.1', 'slack', 2000, NULL)," +
+  "(20, 'slack:C1:100.1', 'chat', 1000, NULL);"
+  match db.exec(seed) {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err("conv selftest seed: " + e.message) }
+  }
+  let fixed_now = base_codec::json_num(1700000000123.0)
+  match builders_legacy::backfill_conversations_step(db, fixed_now, limit=32) {
+    Ok(true) => ()
+    Ok(false) => { db.close(); return Err("conv selftest expected done=true") }
+    Err(builders_core::StepError::Sql(e)) => { db.close(); return Err("conv selftest sql: " + e.message) }
+    Err(builders_core::StepError::App(m)) => { db.close(); return Err("conv selftest app: " + m) }
+    Err(builders_core::StepError::Fallback) => { db.close(); return Err("conv selftest unexpected fallback") }
+  }
+  // Verify bot2 grouped into slack:C1:100.1, joined home thread 20 with exact fixed_now, and lone got conv=key.
+  match db.first("SELECT conv FROM sessions WHERE key = 'bot2:C1:100.1'", []) {
+    Ok(Some(r)) => {
+      if !base_codec::json_eq(sql_db::row_val(r, "conv"), base_codec::json_str("slack:C1:100.1")) {
+        db.close()
+        return Err("conv selftest bot2 conv mismatch")
+      }
+    }
+    _ => { db.close(); return Err("conv selftest bot2 missing") }
+  }
+  match db.first("SELECT joined_at FROM thread_sessions WHERE thread = 20 AND session = 'bot2:C1:100.1'", []) {
+    Ok(Some(r)) => {
+      if !base_codec::json_eq(sql_db::row_val(r, "joined_at"), fixed_now) {
+        db.close()
+        return Err("conv selftest home joined_at mismatch")
+      }
+    }
+    _ => { db.close(); return Err("conv selftest bot2 not joined to home thread") }
+  }
+  match db.first("SELECT conv FROM sessions WHERE key = 'lone:C2:200.2'", []) {
+    Ok(Some(r)) => {
+      if !base_codec::json_eq(sql_db::row_val(r, "conv"), base_codec::json_str("lone:C2:200.2")) {
+        db.close()
+        return Err("conv selftest lone conv mismatch")
+      }
+    }
+    _ => { db.close(); return Err("conv selftest lone missing") }
+  }
+  if !db.autocommit() {
+    db.close()
+    return Err("conv selftest left tx open")
+  }
+  db.close()
+  Ok(())
+}
+
+fn recent_exists(db : sql_db::Db, sql : String) -> Result[Bool, String] {
+  match db.first(sql, []) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn recent_one_int(db : sql_db::Db, sql : String, col : String) -> Result[Int, String] {
+  match db.first(sql, []) {
+    Ok(Some(r)) => Ok(sql_db::row_int(r, col))
+    Ok(None) => Err("missing row for: " + sql)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn run_builders_recent_selftest() -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err("recent selftest open :memory: failed: " + e.message)
+  }
+  let setup_sql = "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, home TEXT, created_at INTEGER NOT NULL); CREATE INDEX threads_home ON threads(home); CREATE TABLE thread_state (thread INTEGER PRIMARY KEY, said_n INTEGER); CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, ts TEXT, at INTEGER NOT NULL); CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, connect TEXT); CREATE INDEX sessions_by_connect ON sessions(connect); CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL); CREATE INDEX thread_sessions_session ON thread_sessions(session);"
+  match db.exec(setup_sql) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err("recent selftest setup failed: " + e.message)
+    }
+  }
+  // 1a. Missing recent_chat_versions + missing component -> Ok(false).
+  match builders_recent::installed(db, "scope") {
+    Ok(false) => ()
+    Ok(true) => {
+      db.close()
+      return Err("expected installed(scope) == false on empty db")
+    }
+    Err(_) => {
+      db.close()
+      return Err("expected installed(scope) to return Ok(false) when versions table missing")
+    }
+  }
+  // 1b. Component table present without recent_chat_versions -> incompatible/missing version error.
+  let _ = db.exec("CREATE TABLE recent_chat_meta (id INTEGER PRIMARY KEY);")
+  match builders_recent::installed(db, "global") {
+    Err(builders_core::StepError::App(msg)) => {
+      if msg != "recent chat global index has an incompatible or missing version" {
+        db.close()
+        return Err("unexpected missing-versions error: " + msg)
+      }
+    }
+    _ => {
+      db.close()
+      return Err("expected missing-versions error when component exists without recent_chat_versions")
+    }
+  }
+  let _ = db.exec("DROP TABLE recent_chat_meta;")
+  // 2. Install scope, track W1 & W2, and install a trigger that aborts W2's total update AFTER
+  //    builders_recent::put_source(W2, ...) has inserted into recent_scope_sources and recent_scope_rows.
+  match builders_recent::install_scope(db) {
+    Ok(_) => ()
+    Err(_) => {
+      db.close()
+      return Err("install_scope failed")
+    }
+  }
+  match builders_recent::track(db, 1, "W1") {
+    Ok(_) => ()
+    Err(_) => {
+      db.close()
+      return Err("track(W1) failed")
+    }
+  }
+  match builders_recent::track(db, 1, "W2") {
+    Ok(_) => ()
+    Err(_) => {
+      db.close()
+      return Err("track(W2) failed")
+    }
+  }
+  match db.exec(
+    "CREATE TRIGGER test_fail_w2 BEFORE UPDATE OF total ON recent_scope_tracked WHEN NEW.ws = 'W2' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+  ) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err("create test_fail_w2 trigger failed: " + e.message)
+    }
+  }
+  let _ = db.exec(
+    "INSERT INTO threads(id, surface, channel, thread_ts, home, created_at) VALUES (1, 'web', 'c', 't1', NULL, 100), (2, 'web', 'c', 't2', NULL, 200), (3, 'web', 'c', 't3', NULL, 300);",
+  )
+  let outer_res : Result[Unit, String] = db.tx_err(
+    fn(tx_db : sql_db::Db) -> Result[Unit, String] {
+      match builders_recent::put_source(tx_db, base_codec::json_str("W1"), base_codec::json_str("1"), base_codec::json_str("s1")) {
+        Ok(_) => ()
+        Err(builders_core::StepError::App(m)) => return Err("W1 put_source app error: " + m)
+        Err(builders_core::StepError::Sql(e)) => return Err("W1 put_source sql error: " + e.message)
+        Err(builders_core::StepError::Fallback) => return Err("W1 put_source unexpected fallback")
+      }
+      // Production put_source(W2, 2, s2) runs inside contribution() -> savepoint_err("recent_scope_contribution"),
+      // inserts into recent_scope_sources and recent_scope_rows, then aborts on UPDATE recent_scope_tracked.
+      match builders_recent::put_source(tx_db, base_codec::json_str("W2"), base_codec::json_str("2"), base_codec::json_str("s2")) {
+        Err(builders_core::StepError::Sql(e)) => {
+          if !e.message.contains("boom") {
+            return Err("unexpected inner sql error: " + e.message)
+          }
+        }
+        _ => return Err("expected Sql(boom) from W2 contribution")
+      }
+      let w2_src_in = match recent_exists(tx_db, "SELECT 1 FROM recent_scope_sources WHERE ws = 'W2'") {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+      let w2_row_in = match recent_exists(tx_db, "SELECT 1 FROM recent_scope_rows WHERE ws = 'W2'") {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+      let w2_tot_in = match recent_one_int(tx_db, "SELECT total FROM recent_scope_tracked WHERE kind = 1 AND ws = 'W2'", "total") {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+      if w2_src_in || w2_row_in || w2_tot_in != 0 {
+        return Err("W2 partial writes leaked past nested savepoint rollback")
+      }
+      let w1_src_in = match recent_exists(tx_db, "SELECT 1 FROM recent_scope_sources WHERE ws = 'W1' AND thread = 1") {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+      let w1_row_in = match recent_exists(tx_db, "SELECT 1 FROM recent_scope_rows WHERE ws = 'W1' AND thread = 1") {
+        Ok(b) => b
+        Err(e) => return Err(e)
+      }
+      let w1_tot_in = match recent_one_int(tx_db, "SELECT total FROM recent_scope_tracked WHERE kind = 1 AND ws = 'W1'", "total") {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+      if !w1_src_in || !w1_row_in || w1_tot_in != 1 {
+        return Err("W1 writes were not preserved inside outer tx")
+      }
+      // Outer tx remains usable: write a second W1 contribution through production put_source and commit cleanly.
+      match builders_recent::put_source(tx_db, base_codec::json_str("W1"), base_codec::json_str("3"), base_codec::json_str("s3")) {
+        Ok(_) => Ok(())
+        Err(builders_core::StepError::App(m)) => Err("W1 second put_source app error: " + m)
+        Err(builders_core::StepError::Sql(e)) => Err("W1 second put_source sql error: " + e.message)
+        Err(builders_core::StepError::Fallback) => Err("W1 second put_source unexpected fallback")
+      }
+    },
+    fn(e : sql_db::SqlError) -> String { "outer tx sql error: " + e.message },
+  )
+  match outer_res {
+    Ok(_) => ()
+    Err(msg) => {
+      db.close()
+      return Err(msg)
+    }
+  }
+  let w1_cnt = match recent_one_int(db, "SELECT COUNT(*) AS n FROM recent_scope_rows WHERE ws = 'W1'", "n") {
+    Ok(n) => n
+    Err(_) => -1
+  }
+  let w1_total = match recent_one_int(db, "SELECT total FROM recent_scope_tracked WHERE kind = 1 AND ws = 'W1'", "total") {
+    Ok(n) => n
+    Err(_) => -1
+  }
+  let w2_src_after = match recent_exists(db, "SELECT 1 FROM recent_scope_sources WHERE ws = 'W2'") {
+    Ok(b) => b
+    Err(_) => true
+  }
+  let w2_row_after = match recent_exists(db, "SELECT 1 FROM recent_scope_rows WHERE ws = 'W2'") {
+    Ok(b) => b
+    Err(_) => true
+  }
+  let w2_total = match recent_one_int(db, "SELECT total FROM recent_scope_tracked WHERE kind = 1 AND ws = 'W2'", "total") {
+    Ok(n) => n
+    Err(_) => -1
+  }
+  db.close()
+  if w1_cnt != 2 || w1_total != 2 || w2_src_after || w2_row_after || w2_total != 0 {
+    return Err("post-commit nested savepoint partial rollback invariant violated")
+  }
+  Ok(())
+}
+
+fn run_builders_vault_selftest(temp_db_path : String) -> Result[Unit, String] {
+  let db_path = temp_db_path + ".vault-selftest.db"
+  let db = match sql_db::Db::create(db_path, wait_ms=100) {
+    Ok(d) => d
+    Err(e) => return Err("builders_vault selftest open failed: " + e.message)
+  }
+  let setup_sql = [
+    "CREATE TABLE IF NOT EXISTS vault_requests (ws TEXT NOT NULL, id TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (ws,id))",
+    "CREATE TABLE IF NOT EXISTS vault_use_lookup (ws TEXT NOT NULL, id TEXT NOT NULL, vault TEXT, owner TEXT, at INTEGER, PRIMARY KEY (ws,id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS vault_use_lookup_vault ON vault_use_lookup (ws, vault, at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS vault_use_lookup_owner ON vault_use_lookup (ws, vault, owner, at DESC, id DESC)",
+    "CREATE TABLE IF NOT EXISTS vault_use_backfill (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS vault_use_ambiguous_v2 (ws TEXT NOT NULL, id TEXT NOT NULL, dirty INTEGER NOT NULL, is_use INTEGER NOT NULL, vault BLOB, owner BLOB, at INTEGER, PRIMARY KEY (ws,id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS vault_use_ambiguous_vault_v2 ON vault_use_ambiguous_v2 (ws, vault, at DESC, id DESC) WHERE dirty = 0 AND is_use = 1",
+    "CREATE INDEX IF NOT EXISTS vault_use_ambiguous_owner_v2 ON vault_use_ambiguous_v2 (ws, vault, owner, at DESC, id DESC) WHERE dirty = 0 AND is_use = 1",
+    "CREATE TABLE IF NOT EXISTS vault_use_ambiguous_audit_v2 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID",
+    "DELETE FROM vault_requests; DELETE FROM vault_use_lookup; DELETE FROM vault_use_backfill; DELETE FROM vault_use_ambiguous_v2; DELETE FROM vault_use_ambiguous_audit_v2",
+    "INSERT INTO vault_requests VALUES ('w', 'r1', 's', 'granted', '{\"item\":\"r1\",\"vault\":\"wrong\",\"vault\":\"v\",\"at\":1}')",
+  ]
+  for i in 0..<setup_sql.length() {
+    match db.exec(setup_sql[i]) {
+      Ok(_) => ()
+      Err(e) => {
+        db.close()
+        return Err("builders_vault selftest setup failed: " + e.message)
+      }
+    }
+  }
+  // Prepare workspace w (backfill + audit + repair).
+  let mut prepared = false
+  for _ in 0..<10 {
+    match builders_vault::backfill_use_preparation(db, base_codec::json_str("w")) {
+      Ok(true) => {
+        prepared = true
+        break
+      }
+      Ok(false) => ()
+      Err(builders_vault::VaultError::Sql(e)) => {
+        db.close()
+        return Err("builders_vault selftest prepare sql failed: " + e.message)
+      }
+      Err(builders_vault::VaultError::App(m)) => {
+        db.close()
+        return Err("builders_vault selftest prepare app failed: " + m)
+      }
+    }
+  }
+  if !prepared {
+    db.close()
+    return Err("builders_vault selftest prepare did not complete")
+  }
+  let q = builders_vault::UseRead::{
+    ws: base_codec::json_str("w"),
+    vault: js_json::utf16_units("v"),
+    owner: None,
+    limit: base_codec::json_num(10.0),
+  }
+  // Run try_read_uses inside an outer tx, then delete the row and abort the outer tx to verify rollback.
+  let outer_res : Result[Unit, String] = db.tx_err(
+    fn(tx_db : sql_db::Db) -> Result[Unit, String] {
+      match builders_vault::try_read_uses(tx_db, q) {
+        Ok(Some(bodies)) => {
+          if bodies.length() != 1 {
+            return Err("nested try_read_uses expected 1 body, got " + bodies.length().to_string())
+          }
+        }
+        Ok(None) => return Err("nested try_read_uses returned None")
+        Err(builders_vault::VaultError::Sql(e)) => return Err("nested try_read_uses sql err: " + e.message)
+        Err(builders_vault::VaultError::App(m)) => return Err("nested try_read_uses app err: " + m)
+      }
+      if tx_db.autocommit() {
+        return Err("nested try_read_uses prematurely ended outer transaction")
+      }
+      match tx_db.run("DELETE FROM vault_requests WHERE ws = 'w' AND id = 'r1'", []) {
+        Ok(_) => ()
+        Err(e) => return Err("outer delete failed: " + e.message)
+      }
+      Err("intentional-rollback")
+    },
+    fn(e : sql_db::SqlError) -> String { "outer tx sql err: " + e.message },
+  )
+  match outer_res {
+    Err(m) => {
+      if m != "intentional-rollback" {
+        db.close()
+        return Err(m)
+      }
+    }
+    Ok(_) => {
+      db.close()
+      return Err("outer tx unexpectedly committed")
+    }
+  }
+  // After outer rollback, row r1 must still be readable.
+  match builders_vault::try_read_uses(db, q) {
+    Ok(Some(bodies)) => {
+      if bodies.length() != 1 {
+        db.close()
+        return Err("post-rollback try_read_uses expected 1 body, got " + bodies.length().to_string())
+      }
+    }
+    Ok(None) => {
+      db.close()
+      return Err("post-rollback try_read_uses returned None")
+    }
+    Err(builders_vault::VaultError::Sql(e)) => {
+      db.close()
+      return Err("post-rollback try_read_uses sql err: " + e.message)
+    }
+    Err(builders_vault::VaultError::App(m)) => {
+      db.close()
+      return Err("post-rollback try_read_uses app err: " + m)
+    }
+  }
+  db.close()
+  Ok(())
+}

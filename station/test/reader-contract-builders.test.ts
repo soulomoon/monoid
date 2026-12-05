@@ -1,11 +1,11 @@
 // Black-box contract tests for SQLite builders (`--builder archive-marks --db <file>`) against
 // any reader binary, spoken to over its stdio alone.
 //
-// By default this runs against the shipped MoonBit `stillfail-reader` (`mbReaderBinary()`). Set
+// By default this runs against the station's reader `stillfail-pion` (`pionBinary()`). Set
 // `STILLFAIL_READER_CANDIDATE=/path/to/stillfail-pion` to verify a candidate binary with zero edits
 // to this suite: a candidate named but empty, missing or not executable fails every test, never skips.
-// Set `STILLFAIL_REQUIRE_DUAL_READER=1` (used in CI `verify-linux`) to require BOTH a real MoonBit
-// `stillfail-reader` and a distinct candidate binary, failing loudly if either is missing or identical.
+// Set `STILLFAIL_REQUIRE_DUAL_READER=1` to require BOTH the station's reader and a distinct candidate binary,
+// failing loudly if either is missing or identical.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -25,7 +25,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { archiveMarksReady, archiveMarksStep, installArchiveMarkIndex } from "./reference/backfill/archive-mark-index.ts";
 
@@ -33,7 +33,7 @@ const ASK_TIMEOUT_MS = 30_000;
 
 // Sole known wire difference between MoonBit `fail(...)` and Pion `StepError::App(...)`:
 // MoonBit's `Failure::to_string()` prepends its compiler source location prefix
-// (`src/marks/marks.mbt:46:12-46:101@station FAILED: `). Strip ONLY that exact prefix before
+// (`src/marks/stillfail-pion:12-46:101@station FAILED: `). Strip ONLY that exact prefix before
 // strict `assert.deepStrictEqual` on the full response object.
 const MB_FAIL_PREFIX = /^\S+:\d+:\d+-\d+:\d+@\S+ FAILED: /;
 
@@ -60,9 +60,9 @@ function resolveCandidate(): { binary: string } | { fail: string } | { skip: str
     }
     return { binary };
   }
-  const binary = mbReaderBinary();
+  const binary = pionBinary();
   if (binary !== null) return { binary: resolve(binary) };
-  const why = "stillfail-reader is not built here; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run reader -- ...`";
+  const why = "stillfail-pion is not built here; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run pion-reader -- ...`";
   return process.env.CI ? { fail: why } : { skip: why };
 }
 
@@ -248,9 +248,9 @@ class BuilderProcess {
   }
 }
 
-test("archive-marks: cloned single-seed per-batch 0-diff parity (TS reference + candidate + MoonBit reader)", { skip }, async () => {
+test("archive-marks: cloned single-seed per-batch 0-diff parity (TS reference + candidate + the station's reader)", { skip }, async () => {
   const candBin = candidate();
-  const mbBinRaw = mbReaderBinary();
+  const mbBinRaw = pionBinary();
   const requireDual = process.env.STILLFAIL_REQUIRE_DUAL_READER === "1";
 
   let mbBin: string | null = null;
@@ -263,7 +263,7 @@ test("archive-marks: cloned single-seed per-batch 0-diff parity (TS reference + 
       assert.fail(`STILLFAIL_REQUIRE_DUAL_READER=1 requires distinct MB and candidate binaries, but both resolved to ${candReal}`);
     }
   } else if (requireDual) {
-    assert.fail("STILLFAIL_REQUIRE_DUAL_READER=1 requires MoonBit reader binary (mbReaderBinary() returned null)");
+    assert.fail("STILLFAIL_REQUIRE_DUAL_READER=1 requires MoonBit reader binary (pionBinary() returned null)");
   }
 
   const { dir, seedPath } = createSeedSnapshot();

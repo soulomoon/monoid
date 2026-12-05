@@ -302,7 +302,7 @@ test("SFB1 encryption: empty, small, multi-frame, cross-engine vectors, and tamp
   const salt = Buffer.from("00112233445566778899aabbccddeeff", "hex");
   const ctx = { ws: "W1", origin: sid("a"), logicalPath: "head/lz5x0-0123abcd" };
 
-  // Exact cross-engine vectors verified by station/mb/src/replica_coord/replica_coord_s3_wbtest.mbt
+  // Exact cross-engine vectors verified by stillfail-pion
   const emptySealed = sfb1Seal(key, ctx, Buffer.alloc(0), { salt });
   assert.equal(
     emptySealed.toString("hex"),
@@ -1189,9 +1189,9 @@ test("D71: S3Client.deleteObjects batches >1000 keys with Content-MD5/SigV4, han
   const originToggle = sid("c");
   const genOld = "5000-11111111";
   const genCur = "6000-22222222";
-  const hChat = sid("d");
-  const hCurTr = sid("e");
-  const hOldOnlyTr = sid("f");
+  const hChat = createHash("sha256").update("chat").digest("hex");
+  const hCurTr = createHash("sha256").update("current-transcript").digest("hex");
+  const hOldOnlyTr = createHash("sha256").update("old-gen-exclusive-transcript").digest("hex");
   const placeToggle = new S3Place(target);
   await placeToggle.putFile(HOME, originToggle, hOldOnlyTr, Buffer.from("old-gen-exclusive-transcript"));
   const headOld = {

@@ -88,7 +88,10 @@ export type Endpoint = {
   /// the endpoint not to blame; `endpoint_failed`: the relay is in reach, yet this endpoint is not reached through it).
   /// An addon or a front from before has none (a front says `no operation`).
   probeRelay?(url: string): Promise<{ ok: boolean; stage?: "probe_offline" | "endpoint_failed" }>;
-  insertRelay(url: string): Promise<void>;
+  /// A relay put in (again). `token`: the relay token the endpoint gives every relay from now on, this one and those
+  /// inserted later (a relay whose connection is up takes it from its next connect); an addon or a front from before
+  /// takes none.
+  insertRelay(url: string, token?: string): Promise<void>;
   removeRelay(url: string): Promise<void>;
   publicRelays(on: boolean): Promise<void>;
   /// The relays the endpoint `id` is not to be reached through (`relays`; none: any), and its own public relays too
@@ -96,6 +99,8 @@ export type Endpoint = {
   /// to it has through one is given up, its direct paths kept. Absent from an addon or a front from before.
   disabledRelays?(id: string, relays: string[], noPublic: boolean): Promise<void>;
   keep(urls: string[]): void;
+  /// Forwarding entrances into active relays (`{entry, relay}`); absent from an addon or front from before.
+  setRelayEntries?(entries: { entry: string; relay: string }[]): Promise<void>;
   /// The advanced network setting changed while running (lib.rs): the controller of the connections made from now
   /// on. Absent from an addon from before.
   setCongestion?(congestion: "cubic" | "bbr"): void;
@@ -112,8 +117,9 @@ export type Endpoint = {
 };
 /// What an endpoint is bound with. `relayOnly`: through the relays alone, no IP transports (what measures the way
 /// through a relay). `dht`: false leaves the DHT out of `discovery`, mDNS kept (on when not said). `dscp`: the DSCP
-/// (1 to 63) every packet of the process's iroh is marked with from this bind on.
-export type Bind = { secretKey: Buffer; alpns: Buffer[]; relayUrls: string[]; discovery?: boolean; dht?: boolean; bindAddr?: string; relayOnly?: boolean; congestion?: "cubic" | "bbr"; dscp?: number };
+/// (1 to 63) every packet of the process's iroh is marked with from this bind on. `relayToken`: given every relay from
+/// the first connect (`insertRelay`'s `token`).
+export type Bind = { secretKey: Buffer; alpns: Buffer[]; relayUrls: string[]; relayEntries?: { entry: string; relay: string }[]; discovery?: boolean; dht?: boolean; bindAddr?: string; relayOnly?: boolean; congestion?: "cubic" | "bbr"; dscp?: number; relayToken?: string };
 /// What binds endpoints: the addon, or what stands in for it (a test's mesh in memory).
 export type Endpoints = { bind(options: Bind): Promise<Endpoint> };
 

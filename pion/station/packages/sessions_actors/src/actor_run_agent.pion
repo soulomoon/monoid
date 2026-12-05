@@ -9,9 +9,20 @@ import "sessions_core"
 
 /// Deadline for `node.open` before it is given up (FB-34; `actor_run.mbt:2245`).
 pub let OPEN_TIMEOUT_MS : Double = 120000.0
+pub let HERMES_OPEN_TIMEOUT_MS : Double = 600000.0
+
+pub fn open_timeout_ms_for_runtime(runtime : String) -> Double {
+  if runtime == "hermes" { HERMES_OPEN_TIMEOUT_MS } else { OPEN_TIMEOUT_MS }
+}
 
 /// Maximum profiles tried in a chain of `auth_retry` / `open_over` attempts (FB-44; `actor_run.mbt:2319`).
 pub let AUTH_TRIED_MOST : Int = 16
+
+/// Maximum consecutive silent ACP stall auto-retries before posting a network failure notice.
+pub let STALL_RETRY_MOST : Int = 2
+
+/// Absolute cap on silent-stall reopens per prompt chain even when tool calls complete between stalls.
+pub let STALL_RETRY_TOTAL_MOST : Int = 4
 
 /// Backoff before the second `toolsUnheard` restart (`actor_run.mbt:3264`).
 pub let TOOLS_RETRY_DELAY_MS : Double = 5000.0
@@ -38,38 +49,19 @@ fn json_eq(a : base_codec::Json, b : base_codec::Json) -> Bool {
 }
 
 fn is_json_null(v : base_codec::Json) -> Bool {
-  match v {
-    base_codec::Json::Null => true
-    _ => false
-  }
-}
-
-fn is_json_true_val(v : base_codec::Json) -> Bool {
-  match v {
-    base_codec::Json::Bool(true) => true
-    _ => false
-  }
+  v is base_codec::Json::Null
 }
 
 fn is_json_false_val(v : base_codec::Json) -> Bool {
-  match v {
-    base_codec::Json::Bool(false) => true
-    _ => false
-  }
+  v is base_codec::Json::Bool(false)
 }
 
 fn is_opt_json_true(v : Option[base_codec::Json]) -> Bool {
-  match v {
-    Some(base_codec::Json::Bool(true)) => true
-    _ => false
-  }
+  v is Some(base_codec::Json::Bool(true))
 }
 
 fn is_opt_json_false(v : Option[base_codec::Json]) -> Bool {
-  match v {
-    Some(base_codec::Json::Bool(false)) => true
-    _ => false
-  }
+  v is Some(base_codec::Json::Bool(false))
 }
 
 fn is_opt_null_or_none(v : Option[base_codec::Json]) -> Bool {
@@ -88,17 +80,11 @@ fn opt_str_is(v : Option[String], expected : String) -> Bool {
 }
 
 fn str_or(v : Option[String], fallback : String) -> String {
-  match v {
-    Some(s) => s
-    None => fallback
-  }
+  (v).unwrap_or(fallback)
 }
 
 fn num_or(v : Option[Double], fallback : Double) -> Double {
-  match v {
-    Some(n) => n
-    None => fallback
-  }
+  (v).unwrap_or(fallback)
 }
 
 fn parse_double_or_zero(s : String) -> Double {
@@ -157,6 +143,9 @@ pub fn open_error_type(e : effect::EffectError) -> (String, Bool) {
       if is_opt_json_true(sessions_core::jget(j, "auth")) {
         return ("auth", false)
       }
+      if is_opt_json_true(sessions_core::jget(j, "modelUnsupported")) {
+        return ("model_unsupported", false)
+      }
       if is_opt_json_true(sessions_core::jget(j, "missing")) {
         return ("missing", false)
       }
@@ -177,6 +166,12 @@ pub fn auth_tried_json(a : Actor) -> base_codec::Json {
     items.push(sessions_core::jstr(a.auth_tried[i]))
   }
   base_codec::json_arr(items)
+}
+
+pub fn clear_auth_retry(a : Actor) -> Unit {
+  a.auth_tried = []
+  a.auth_forced = []
+  a.auth_retries = 0
 }
 
 // ── Agent process state & RPCs ──
@@ -294,7 +289,8 @@ pub fn ActorsGen::rpc_open_k(
   let epoch = self.gen.counters.epoch
   self.host.hub_asked.set(id, sessions_core::HubAskedEntry::{ epoch: epoch, deferred: d })
   a.opening_rpc = Some(id)
-  let timer_id = self.arm_open_timeout_timer(a, OPEN_TIMEOUT_MS, id)
+  let open_timeout = open_timeout_ms_for_runtime(a.runtime)
+  let timer_id = self.arm_open_timeout_timer(a, open_timeout, id)
   self.mirror(a)
   self.gen.counters.active = self.gen.counters.active - 1
   let full_args : Array[base_codec::Json] = []
@@ -390,6 +386,8 @@ pub fn ActorsGen::rpc_open_k(
                               let cause = base_codec::json_obj([
                                 ("message", sessions_core::jstr(msg)),
                                 ("said", sessions_core::jbool(true)),
+                                // (its code, as Node's `Said` errors carry theirs: `cannotStartWords` nests it)
+                                ("code", notice_code("station.notice.openTimedOut", base_codec::json_null())),
                                 ("openTimeout", sessions_core::jbool(true)),
                               ])
                               k(effect::Exit::Failed(sessions_core::AskedError::new(cause).to_effect_error()))
@@ -461,15 +459,15 @@ pub fn ActorsGen::open_over_k(
                       return
                     }
                   }
-                  if a.auth_tried.length() >= AUTH_TRIED_MOST {
+                  if a.auth_tried.length() >= AUTH_TRIED_MOST ||
+                  a.auth_retries >= AUTH_TRIED_MOST * 2 ||
+                  array_contains_str(a.auth_forced, id) {
+                    clear_auth_retry(a)
                     sk(effect::Exit::Failed(e))
                     return
                   }
                   let already = array_contains_str(a.auth_tried, id)
-                  let err_msg = match sessions_core::jget(j, "message") {
-                    Some(v) => v
-                    None => sessions_core::jstr("")
-                  }
+                  let err_msg = (sessions_core::jget(j, "message")).unwrap_or(sessions_core::jstr(""))
                   self.deps_k(
                     a,
                     "recheck",
@@ -491,25 +489,22 @@ pub fn ActorsGen::open_over_k(
                                   let retry = !is_json_false_val(can_v)
                                   if !already {
                                     a.auth_tried.push(id)
+                                  } else if !array_contains_str(a.auth_forced, id) {
+                                    a.auth_forced.push(id)
                                   }
                                   if !retry {
-                                    a.auth_tried = []
+                                    clear_auth_retry(a)
                                     sk(effect::Exit::Failed(e))
                                     return
                                   }
+                                  a.auth_retries = a.auth_retries + 1
                                   self.log(
                                     a,
                                     "info",
                                     "its login is over where it was to open; going on on another profile",
                                     [
                                       ("profile", sessions_core::jstr(id)),
-                                      (
-                                        "error",
-                                        match sessions_core::jget(j, "message") {
-                                          Some(m) => m
-                                          None => sessions_core::jstr("")
-                                        },
-                                      ),
+                                      ("error", err_msg),
                                     ],
                                   )
                                   sk(effect::Exit::Succeeded(sessions_core::IterStep::Continue))
@@ -523,9 +518,150 @@ pub fn ActorsGen::open_over_k(
                   )
                   return
                 }
+                if !passive &&
+                is_opt_json_true(sessions_core::jget(j, "modelUnsupported")) &&
+                !is_some(open_abort_reason(e)) {
+                  let id_opt : Option[String] = match
+                  sessions_core::str_of(sessions_core::jget(j, "modelUnsupportedProfile"))
+                  {
+                    Some(p) => if p != "" { Some(p) } else { None }
+                    None => None
+                  }
+                  let resolved_id : Option[String] = match id_opt {
+                    Some(p) => Some(p)
+                    None => {
+                      match a.profile {
+                        base_codec::Json::Str(p) => if p != "" { Some(p) } else { None }
+                        _ => None
+                      }
+                    }
+                  }
+                  let id = match resolved_id {
+                    Some(p) => p
+                    None => {
+                      a.model_unsupported_tried = []
+                      sk(effect::Exit::Failed(e))
+                      return
+                    }
+                  }
+                  if a.model_unsupported_tried.length() >= AUTH_TRIED_MOST ||
+                  array_contains_str(a.model_unsupported_tried, id) {
+                    a.model_unsupported_tried = []
+                    sk(effect::Exit::Failed(e))
+                    return
+                  }
+                  let tried_items : Array[base_codec::Json] = []
+                  for i in 0..<a.model_unsupported_tried.length() {
+                    tried_items.push(sessions_core::jstr(a.model_unsupported_tried[i]))
+                  }
+                  let tried_before = base_codec::json_arr(tried_items)
+                  a.model_unsupported_tried.push(id)
+                  let err_msg = (sessions_core::jget(j, "message")).unwrap_or(sessions_core::jstr(""))
+                  sessions_core::try_k(
+                    fn(tk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+                      self.deps_k(
+                        a,
+                        "spend",
+                        [
+                          sessions_core::jstr(a.key),
+                          sessions_core::jstr(id),
+                          base_codec::json_null(),
+                          err_msg,
+                          sessions_core::jstr("model_unsupported"),
+                          tried_before,
+                        ],
+                        tk,
+                      )
+                    },
+                    fn(ex_mu : effect::Exit[Result[base_codec::Json, effect::EffectError]]) -> Unit {
+                      match ex_mu {
+                        effect::Exit::Interrupted => {
+                          a.model_unsupported_tried = []
+                          sk(effect::Exit::Interrupted)
+                        }
+                        effect::Exit::Failed(e2) => {
+                          a.model_unsupported_tried = []
+                          sk(effect::Exit::Failed(e2))
+                        }
+                        effect::Exit::Succeeded(res) => {
+                          let moved = match res {
+                            Ok(v) => v
+                            Err(err_sp) => {
+                              self.log(
+                                a,
+                                "warn",
+                                "could not move off a profile that rejected the model during open",
+                                [
+                                  ("profile", sessions_core::jstr(id)),
+                                  ("error", sessions_core::jstr(sessions_core::error_message(err_sp))),
+                                ],
+                              )
+                              base_codec::json_null()
+                            }
+                          }
+                          match moved {
+                            base_codec::Json::Arr(m) => {
+                              let from_v = if m.length() > 0 { m[0] } else { base_codec::json_null() }
+                              let to_v = if m.length() > 1 { m[1] } else { base_codec::json_null() }
+                              self.log(
+                                a,
+                                "info",
+                                "model unsupported where it was to open; going on on another profile",
+                                [
+                                  ("profile", sessions_core::jstr(id)),
+                                  ("from", from_v),
+                                  ("to", to_v),
+                                  ("error", err_msg),
+                                ],
+                              )
+                              sk(effect::Exit::Succeeded(sessions_core::IterStep::Continue))
+                            }
+                            base_codec::Json::Obj(_) if opt_str_is(
+                              sessions_core::str_of(sessions_core::jget(moved, "paused")),
+                              "session_cap",
+                            ) => {
+                              a.model_unsupported_tried = []
+                              let cap_err = base_codec::json_obj([
+                                ("message", err_msg),
+                                ("sessionCap", sessions_core::jbool(true)),
+                                (
+                                  "profile",
+                                  (sessions_core::jget(moved, "profile")).unwrap_or(sessions_core::jstr("")),
+                                ),
+                                (
+                                  "profileId",
+                                  (sessions_core::jget(moved, "profileId")).unwrap_or(sessions_core::jstr("")),
+                                ),
+                                (
+                                  "active",
+                                  (sessions_core::jget(moved, "active")).unwrap_or(sessions_core::jnum(0.0)),
+                                ),
+                                (
+                                  "cap",
+                                  (sessions_core::jget(moved, "cap")).unwrap_or(sessions_core::jnum(0.0)),
+                                ),
+                                (
+                                  "protection",
+                                  (sessions_core::jget(moved, "protection")).unwrap_or(sessions_core::jbool(false)),
+                                ),
+                              ])
+                              sk(effect::Exit::Failed(sessions_core::AskedError::new(cap_err).to_effect_error()))
+                            }
+                            _ => {
+                              a.model_unsupported_tried = []
+                              sk(effect::Exit::Failed(e))
+                            }
+                          }
+                        }
+                      }
+                    },
+                  )
+                  return
+                }
               }
               None => ()
             }
+            a.model_unsupported_tried = []
             sk(effect::Exit::Failed(e))
           }
         }
@@ -533,8 +669,14 @@ pub fn ActorsGen::open_over_k(
     },
     fn(ex : effect::Exit[Unit]) -> Unit {
       match ex {
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => {
+          a.model_unsupported_tried = []
+          k(effect::Exit::Interrupted)
+        }
+        effect::Exit::Failed(e) => {
+          a.model_unsupported_tried = []
+          k(effect::Exit::Failed(e))
+        }
         effect::Exit::Succeeded(_) => {
           match result {
             Some(g) => k(effect::Exit::Succeeded(g))
@@ -868,14 +1010,8 @@ pub fn ActorsGen::catch_up_k(
                             base_codec::Json::Obj(_) => {
                               a.running_identity = identity
                               self.mirror(a)
-                              let model_v = match sessions_core::jget(identity, "model") {
-                                Some(v) => v
-                                None => sessions_core::jstr("")
-                              }
-                              let effort_v = match sessions_core::jget(identity, "effort") {
-                                Some(v) => v
-                                None => sessions_core::jstr("")
-                              }
+                              let model_v = (sessions_core::jget(identity, "model")).unwrap_or(sessions_core::jstr(""))
+                              let effort_v = (sessions_core::jget(identity, "effort")).unwrap_or(sessions_core::jstr(""))
                               self.log(a, "info", "session process takes the change in place", [
                                 ("model", model_v),
                                 ("effort", effort_v),
@@ -1017,7 +1153,7 @@ pub fn ActorsGen::refused_thread_k(
                   "station.notice.afreshRefused",
                   "as its Codex thread taken up again was refused with Bad Request",
                   true,
-                  fn(ex_cl : effect::Exit[Option[String]]) -> Unit {
+                  fn(ex_cl : effect::Exit[Option[(String, base_codec::Json)]]) -> Unit {
                     match ex_cl {
                       effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(()))
                       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
@@ -1147,12 +1283,14 @@ pub fn ActorsGen::tools_heard_k(
   )
 }
 
-/// Shared Codex update finished callback (`actor_run.mbt:3343-3361`).
+/// Shared Codex update finished callback (`actor_run.mbt:3343-3361`). `why_code` is the code of why it failed where
+/// that is the station's own (`Said`, Node's `whyCode`), else null and `why` is quoted as it was.
 pub fn ActorsGen::codex_updated_k(
   self : ActorsGen,
   a : Actor,
   id : Int,
   why : Option[String],
+  why_code : base_codec::Json,
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
   let update = match a.codex_update {
@@ -1176,6 +1314,10 @@ pub fn ActorsGen::codex_updated_k(
     }
     Some(reason) => {
       a.codex_update = None
+      let why_arg = match why_code {
+        base_codec::Json::Obj(_) => why_code
+        _ => sessions_core::jstr(quote_arg(reason))
+      }
       self.set_running_k(a, false, fn(ex1 : effect::Exit[Unit]) -> Unit {
         match ex1 {
           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
@@ -1198,6 +1340,7 @@ pub fn ActorsGen::codex_updated_k(
                       base_codec::json_null(),
                       Some(update.turn),
                       false,
+                      notice_code("station.notice.codexUpdateFailed", base_codec::json_obj([("why", why_arg)])),
                       fn(ex3 : effect::Exit[Unit]) -> Unit {
                         match ex3 {
                           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
@@ -1545,6 +1688,7 @@ pub fn ActorsGen::reassign_k(
                                                   base_codec::json_null(),
                                                   None,
                                                   false,
+                                                  notice_code(key_msg, base_codec::json_null()),
                                                   fn(ex_n : effect::Exit[Unit]) -> Unit {
                                                     match ex_n {
                                                       effect::Exit::Interrupted => k(effect::Exit::Interrupted)

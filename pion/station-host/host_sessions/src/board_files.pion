@@ -1,0 +1,237 @@
+import "base_codec"
+import "builders_replica"
+import "host_mesh"
+import "host_shim"
+import "station_sys"
+
+// The files of a person's drafts of 待派发 (sessions/board-drafts.ts, api/routes/board.ts): kept by the station each
+// draft is to run on in `<data>/board-files/<sha256(ws\0sub)>/<sha256(draft)>/<sha256(file)>` (hashes cut to 32 hex,
+// member_records.pion `board_key`), shared with Node's. A device puts one among the uploads (POST /uploads) and names it
+// the draft's (`POST /board/files`), another reads it (`GET /board/files`) or has it copied among the uploads for a
+// message (`POST /board/stage`). A draft started or deleted has its files put aside (`.gone`) for a day. Read and moved
+// on a wait pool thread, never the sessions actor's.
+
+// So long is a file of a draft started or deleted kept aside (board-drafts.ts `GONE_FILES_MS`).
+let BOARD_GONE_MS : Int64 = 86400000L
+
+fn board_person_dir(data : String, ws : String, sub : String) -> String {
+  data + "/board-files/" + board_key(ws + "\u{0}" + sub)
+}
+
+fn board_file_at(data : String, ws : String, sub : String, draft : String, file : String, gone : Bool) -> String {
+  board_person_dir(data,ws,sub) + (if gone { "/.gone/" } else { "/" }) + board_key(draft) + "/" + board_key(file)
+}
+
+fn board_is_file(path : String) -> Option[Int64] {
+  match station_sys::lstat_raw(path) {
+    Some(st) if st.starts_with("file|") => {
+      let parts = st.split("|")
+      Some(if parts.length() > 1 { base_codec::parse_int64_str(parts[1]).unwrap_or(0L) } else { 0L })
+    }
+    _ => None
+  }
+}
+
+// A person's drafts as the store keeps them (`board_drafts.drafts`: an object by id): the one named, if it is live.
+fn live_draft(drafts : base_codec::Json, id : String) -> Option[base_codec::Json] {
+  match base_codec::json_get(drafts,id) {
+    Some(d) if !(prop(d,"gone") is Bool(true)) => Some(d)
+    _ => None
+  }
+}
+
+fn draft_file_name(draft : base_codec::Json, file : String) -> Option[String] {
+  match prop(draft,"files") {
+    Arr(fs) => { for f in fs { if field(f,"id") == file { return Some(field(f,"name")) } }; None }
+    _ => None
+  }
+}
+
+// What the station keeps of a draft (board-drafts.ts `#found`): live, else put aside; with its name and size.
+fn board_found(data : String, ws : String, sub : String, drafts : base_codec::Json, draft : String, file : String) -> Option[(String,String,Int64)] {
+  let named = match live_draft(drafts,draft) { Some(d) => draft_file_name(d,file); None => None }
+  for gone in [false,true] {
+    let path = board_file_at(data,ws,sub,draft,file,gone)
+    match board_is_file(path) { Some(size) => return Some((path,named.unwrap_or(file),size)); None => () }
+  }
+  None
+}
+
+// The ids of the files of the person's live drafts kept here, sorted (board-drafts.ts `#files`).
+fn board_kept(data : String, ws : String, sub : String, drafts : base_codec::Json) -> Array[base_codec::Json] {
+  let ids : Array[String] = []
+  match drafts {
+    Obj(pairs) => {
+      for pair in pairs {
+        let d = pair.1
+        if prop(d,"gone") is Bool(true) { continue }
+        match prop(d,"files") { Arr(fs) => { for f in fs { if board_is_file(board_file_at(data,ws,sub,field(d,"id"),field(f,"id"),false)).is_some() { ids.push(field(f,"id")) } } }; _ => () }
+      }
+    }
+    _ => ()
+  }
+  ids.sort()
+  let out : Array[base_codec::Json] = []
+  for id in ids { out.push(base_codec::json_str(id)) }
+  out
+}
+
+// What a carry changed of the files (board-drafts.ts `carry`): a draft gone has its files put aside, kept a day from
+// `now`; a file a draft no longer names is dropped; what was put aside a day before let go.
+fn board_carried(data : String, ws : String, sub : String, was : base_codec::Json, now_drafts : base_codec::Json, now : Int64) -> Unit {
+  match was {
+    Obj(pairs) => {
+      for pair in pairs {
+        let before = pair.1
+        if prop(before,"gone") is Bool(true) { continue }
+        let id = field(before,"id")
+        let files = match prop(before,"files") { Arr(fs) => fs; _ => [] }
+        match live_draft(now_drafts,id) {
+          None => {
+            for f in files {
+              let from = board_file_at(data,ws,sub,id,field(f,"id"),false)
+              if board_is_file(from).is_none() { continue }
+              let to = board_file_at(data,ws,sub,id,field(f,"id"),true)
+              let dir = board_person_dir(data,ws,sub) + "/.gone/" + board_key(id)
+              if station_sys::mkdir_p(dir) && station_sys::rename(from,to) { let _ = builders_replica::c_utimes(to,now.to_double() / 1000.0) }
+            }
+            let left = board_person_dir(data,ws,sub) + "/" + board_key(id)
+            for name in station_sys::read_dir(left).unwrap_or([]) { let _ = station_sys::unlink(left + "/" + name) }
+            let _ = station_sys::rmdir(left)
+          }
+          Some(after) => {
+            for f in files {
+              if draft_file_name(after,field(f,"id")).is_none() { let _ = station_sys::unlink(board_file_at(data,ws,sub,id,field(f,"id"),false)) }
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let aside = board_person_dir(data,ws,sub) + "/.gone"
+  for d in station_sys::read_dir(aside).unwrap_or([]) {
+    let dir = aside + "/" + d
+    for f in station_sys::read_dir(dir).unwrap_or([]) {
+      match station_sys::lstat_raw(dir + "/" + f) {
+        Some(st) if st.starts_with("file|") => {
+          let parts = st.split("|")
+          let at = if parts.length() > 3 { base_codec::parse_int64_str(parts[3]).unwrap_or(now) } else { now }
+          if now - at > BOARD_GONE_MS { let _ = station_sys::unlink(dir + "/" + f) }
+        }
+        _ => ()
+      }
+    }
+    if station_sys::read_dir(dir).unwrap_or([]).length() == 0 { let _ = station_sys::rmdir(dir) }
+  }
+}
+
+// A member's `/board/files` or `/board/stage`, its person's drafts as kept here read by the actor beforehand.
+struct MemberBoard {
+  data : String
+  ask : host_mesh::MemberAsk
+  path : String
+  query : String
+  drafts : String
+}
+
+// What a `/board/files` or `/board/stage` is answered: its status, headers and body.
+struct BoardAnswer { status : Int; headers : Array[(String,String)]; body : String }
+
+fn board_json(status : Int, v : base_codec::Json) -> BoardAnswer {
+  BoardAnswer::{status:status,headers:[("content-type","application/json")],body:base_codec::json_stringify(v)}
+}
+
+fn board_error(status : Int, error : String) -> BoardAnswer {
+  board_json(status,base_codec::json_obj([("error",base_codec::json_str(error))]))
+}
+
+// The answer to person `sub`'s request in workspace `ws` (api/routes/board.ts), `drafts` theirs as the store keeps them.
+fn board_answer(data : String, ws : String, sub : String, method : String, path : String, query : String, text : String, drafts : base_codec::Json, now : Int64) -> BoardAnswer {
+  if method == "GET" {
+    let draft = query_param("?" + query,"draft").unwrap_or("")
+    let file = query_param("?" + query,"file").unwrap_or("")
+    return match board_found(data,ws,sub,drafts,draft,file) {
+      None => board_error(404,"no such file")
+      Some((at,name,_)) => match station_sys::read_file_strict(at) {
+        Ok(bytes) => BoardAnswer::{status:200,headers:[("content-type",session_file_mime(name)),("cache-control","no-store")],body:bytes.to_string()}
+        Err(_) => board_error(404,"no such file")
+      }
+    }
+  }
+  let body = match base_codec::json_parse(if text == "" { "{}" } else { text }) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return board_error(400,"invalid JSON") }
+  let draft = field(body,"draft")
+  let file = field(body,"file")
+  if path == "/board/stage" {
+    return match board_found(data,ws,sub,drafts,draft,file) {
+      None => board_error(404,"no such file")
+      Some((at,_,size)) => match upload_place(data,field(body,"name"),now) {
+        Err(e) => board_error(500,e)
+        Ok((shown,to)) => match station_sys::clone_file(at,to,true) {
+          Ok(_) => board_json(200,base_codec::json_obj([("name",base_codec::json_str(shown)),("path",base_codec::json_str(to)),("size",base_codec::json_int64(size))]))
+          Err(_) => board_error(500,"cannot copy the file among the uploads")
+        }
+      }
+    }
+  }
+  // POST /board/files: an upload kept as a file of a live draft of the person's (board-drafts.ts `keep`).
+  let live = match live_draft(drafts,draft) { Some(d) => d; None => return board_error(400,"no such draft or file") }
+  if draft_file_name(live,file).is_none() { return board_error(400,"no such draft or file") }
+  let staged = real_dir(staged_dir(data))
+  let name = match rel_in(field(body,"path"),staged_dir(data),staged) { Some(n) if n != "" && !n.contains("/") && !n.starts_with(".") => n; _ => return board_error(400,"not an upload") }
+  if board_is_file(staged + "/" + name).is_none() { return board_error(400,"not an upload") }
+  let dir = board_person_dir(data,ws,sub) + "/" + board_key(draft)
+  if !station_sys::mkdir_p(dir) { return board_error(500,"cannot keep the draft's file") }
+  match take_upload(staged,name,real_dir(dir)) {
+    Err(e) => board_error(500,e)
+    Ok(_) => {
+      if !station_sys::rename(dir + "/" + name,dir + "/" + board_key(file)) { return board_error(500,"cannot keep the draft's file") }
+      board_json(200,base_codec::json_obj([("files",base_codec::json_arr(board_kept(data,ws,sub,drafts)))]))
+    }
+  }
+}
+
+fn MemberBoard::run(self : MemberBoard) -> Unit {
+  let drafts = match base_codec::json_parse(self.drafts) { Ok(d) => d; Err(_) => base_codec::json_obj([]) }
+  let a = board_answer(self.data,self.ask.viewer.workspace,self.ask.viewer.sub,self.ask.method,self.path,self.query,self.ask.body,drafts,host_shim::wall_ms())
+  self.ask.answer_headers(a.status,a.headers,a.body)
+}
+
+// `/board/files` and `/board/stage` for a member (api/routes/board.ts): their own drafts' alone, on the wait pool.
+fn Remoting::board_route(self : Remoting, pool : WaitPool, ask : host_mesh::MemberAsk, path : String, query : String) -> Option[host_http::Reply] {
+  let viewer = ask.viewer
+  if viewer.sub == "" { return Some(said(403,"drafts are a person's own")) }
+  let drafts = match self.db.first("SELECT drafts FROM board_drafts WHERE ws=?1 AND sub=?2",[base_codec::json_str(viewer.workspace),base_codec::json_str(viewer.sub)]) {
+    Ok(Some(r)) => text_column(r,"drafts")
+    Ok(None) => "{}"
+    Err(_) => return Some(said(500,"cannot read the drafts"))
+  }
+  let job = BoardAsked(MemberBoard::{data:self.data,ask:ask,path:path,query:query,drafts:drafts})
+  if pool.submit(job) { None } else { Some(said(503,"the station is busy; try again shortly")) }
+}
+
+// A person's drafts read or changed by the actor (member_records.pion `personal_records`), their files looked at here on
+// the wait pool: a change carried first (board-drafts.ts `carry`: a draft gone has its files put aside for a day, a file
+// it no longer names dropped, what was put aside a day ago let go), then the files there are said with the drafts.
+struct BoardCarry {
+  data : String
+  ask : host_mesh::MemberAsk
+  // The drafts as they were before a PUT; none for a GET.
+  was : Option[String]
+  // The drafts as kept now, by id, and what the answer says of them (`drafts`).
+  kept : String
+  said : String
+}
+
+fn BoardCarry::run(self : BoardCarry) -> Unit {
+  let ws = self.ask.viewer.workspace
+  let sub = self.ask.viewer.sub
+  let kept = match base_codec::json_parse(self.kept) { Ok(k) => k; Err(_) => base_codec::json_obj([]) }
+  match self.was {
+    Some(text) => board_carried(self.data,ws,sub,match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_obj([]) },kept,host_shim::wall_ms())
+    None => ()
+  }
+  let answer = match base_codec::json_parse(self.said) { Ok(Obj(fs)) => fs; _ => [] }
+  answer.push(("files",base_codec::json_arr(board_kept(self.data,ws,sub,kept))))
+  self.ask.answer(200,"application/json",base_codec::json_stringify(base_codec::json_obj(answer)))
+}

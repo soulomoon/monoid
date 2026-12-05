@@ -1,0 +1,545 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+fn aaa_int_col(row : Map[String, base_codec::Json], col : String) -> Int64 {
+  match sql_db::row_val(row, col) {
+    Num(v, _) => v.to_int64()
+    other => panic("expected integer column " + col + ", got " + base_codec::json_stringify(other))
+  }
+}
+
+fn aaa_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => aaa_int_col(r, "n")
+    Ok(None) => panic("COUNT(*) returned no row for: " + sql)
+    Err(e) => panic("COUNT(*) failed: " + e.message)
+  }
+}
+
+fn aaa_explain(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN QUERY PLAN failed: " + e.message)
+  }
+  let parts : Array[String] = []
+  for r in rows {
+    parts.push(text_column(r, "detail"))
+  }
+  parts.join(" | ")
+}
+
+fn aaa_assert_active_sets_equal(db : sql_db::Db, label : String) -> Unit {
+  let a_minus_b = aaa_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT session, job FROM (SELECT session, job FROM active_watch_jobs UNION ALL SELECT session, job FROM active_other_jobs) EXCEPT SELECT session_key AS session, id AS job FROM jobs WHERE state = 'running')",
+  )
+  let b_minus_a = aaa_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT session_key AS session, id AS job FROM jobs WHERE state = 'running' EXCEPT SELECT session, job FROM (SELECT session, job FROM active_watch_jobs UNION ALL SELECT session, job FROM active_other_jobs))",
+  )
+  let overlap = aaa_count(
+    db,
+    "SELECT COUNT(*) AS n FROM (SELECT session, job FROM active_watch_jobs INTERSECT SELECT session, job FROM active_other_jobs)",
+  )
+  let active_total = aaa_count(db, "SELECT COUNT(*) AS n FROM active_watch_jobs") + aaa_count(db, "SELECT COUNT(*) AS n FROM active_other_jobs")
+  let jobs_total = aaa_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE state = 'running'")
+  debug_assert(a_minus_b == 0L, label + ": active tables had extra rows: " + a_minus_b.to_string())
+  debug_assert(b_minus_a == 0L, label + ": jobs had missing active rows: " + b_minus_a.to_string())
+  debug_assert(overlap == 0L, label + ": cross-bucket duplicate between active_watch_jobs and active_other_jobs: " + overlap.to_string())
+  debug_assert(active_total == jobs_total, label + ": active multiset count mismatch: " + active_total.to_string() + " != " + jobs_total.to_string())
+}
+
+test "active-jobs parity: triggers under recursive_triggers OFF/ON, REPLACE/IGNORE/UPSERT, exact EXCEPT set equality, and EXPLAIN QUERY PLAN" {
+  for recursive in [false, true] {
+    let data = scratch("aaa-active-" + (if recursive { "on" } else { "off" }))
+    let db = wt_setup_db(data)
+    let pragma = if recursive { "PRAGMA recursive_triggers = ON;" } else { "PRAGMA recursive_triggers = OFF;" }
+    debug_assert(db.exec(pragma).is_ok(), "pragma recursive_triggers")
+    let add = fn(id : String, session : String, state : String, watch : Int, token : String) -> Unit {
+      let r = db.run(
+        "INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES(?1,?2,?1,'true','/',?3,?4,1,'/dev/null',?5)",
+        [base_codec::json_str(id), base_codec::json_str(session), base_codec::json_str(token), base_codec::json_str(state), base_codec::json_int(watch)],
+      )
+      debug_assert(r.is_ok(), "insert job " + id)
+    }
+    for i in 0..<80 {
+      add("old-" + i.to_string(), "a", "exited", 0, "tok-old-" + i.to_string())
+    }
+    add("a-watch", "a", "running", 1, "token-a-watch")
+    add("a-job", "a", "running", 0, "token-a-job")
+    add("b-job", "b", "running", 0, "token-b-job")
+
+    debug_assert(station_store::install_active_watches(db).is_ok(), "install_active_watches")
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "install_other_active_jobs")
+    debug_assert(station_store::install_remote_queue_index(db).is_ok(), "install_remote_queue_index")
+    aaa_assert_active_sets_equal(db, "after install")
+
+    // Verify EXPLAIN QUERY PLAN on production SQL constants (positive SEARCH, no SCAN).
+    let watch_plan = aaa_explain(db, station_store::HAS_SESSION_ACTIVE_WATCH_SQL, [base_codec::json_str("a")])
+    debug_assert(
+      watch_plan.contains("SEARCH active_watch_jobs USING COVERING INDEX active_watch_jobs_session (session=?)") ||
+      watch_plan.contains("SEARCH active_watch_jobs USING INDEX active_watch_jobs_session (session=?)"),
+      "unexpected watch plan: " + watch_plan,
+    )
+    debug_assert(!watch_plan.contains("SCAN active_watch_jobs"), "watch plan must not scan: " + watch_plan)
+
+    let remote_plan = aaa_explain(db, station_store::REMOTE_QUEUE_JOBS_SQL, [])
+    debug_assert(remote_plan.contains("SEARCH w USING PRIMARY KEY"), "remote watch plan: " + remote_plan)
+    debug_assert(remote_plan.contains("SEARCH a USING COVERING INDEX active_other_remote_jobs") || remote_plan.contains("SEARCH a USING INDEX active_other_remote_jobs"), "remote other plan: " + remote_plan)
+    debug_assert(!remote_plan.contains("SCAN w") && !remote_plan.contains("SCAN a"), "remote plan must not scan: " + remote_plan)
+
+    // Watch toggle & session move
+    debug_assert(db.run("UPDATE jobs SET watch = 1 WHERE id = 'a-job'", []).is_ok(), "watch 0->1")
+    aaa_assert_active_sets_equal(db, "watch 0->1")
+    debug_assert(db.run("UPDATE jobs SET watch = 0 WHERE id = 'a-watch'", []).is_ok(), "watch 1->0")
+    aaa_assert_active_sets_equal(db, "watch 1->0")
+    debug_assert(db.run("UPDATE jobs SET session_key = 'b' WHERE id = 'a-job'", []).is_ok(), "move session")
+    debug_assert(station_store::has_session_active_watch(db, "a").unwrap_or(true) == false, "a no longer has watch")
+    debug_assert(station_store::has_session_active_watch(db, "b").unwrap_or(false) == true, "b now has watch")
+    aaa_assert_active_sets_equal(db, "after move")
+
+    // INSERT OR IGNORE / UPDATE OR IGNORE cannot corrupt staging table
+    debug_assert(
+      db.run("INSERT OR IGNORE INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('ignored','a','ignored','true','/','token-b-job','running',1,'/dev/null',0)", []).is_ok(),
+      "insert or ignore",
+    )
+    aaa_assert_active_sets_equal(db, "after insert or ignore")
+    debug_assert(db.run("UPDATE OR IGNORE jobs SET token = 'token-b-job' WHERE id = 'a-watch'", []).is_ok(), "update or ignore")
+    aaa_assert_active_sets_equal(db, "after update or ignore")
+
+    // INSERT OR REPLACE / UPDATE OR REPLACE displacing by unique token
+    debug_assert(
+      db.run("INSERT OR REPLACE INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('replace','a','replace','true','/','token-b-job','exited',1,'/dev/null',0)", []).is_ok(),
+      "insert or replace",
+    )
+    aaa_assert_active_sets_equal(db, "after insert or replace")
+    add("overwritten", "b", "running", 0, "token-overwritten")
+    debug_assert(db.run("UPDATE OR REPLACE jobs SET token = 'token-overwritten' WHERE id = 'replace'", []).is_ok(), "update or replace")
+    aaa_assert_active_sets_equal(db, "after update or replace")
+
+    // ON CONFLICT(id) DO UPDATE moves session
+    add("upserted", "b", "running", 0, "token-upserted")
+    debug_assert(
+      db.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('upserted','a','upserted','true','/','token-upserted','running',1,'/dev/null',0) ON CONFLICT(id) DO UPDATE SET session_key=excluded.session_key, state=excluded.state, watch=excluded.watch, token=excluded.token", []).is_ok(),
+      "upsert",
+    )
+    aaa_assert_active_sets_equal(db, "after upsert")
+    debug_assert(db.run("DELETE FROM jobs WHERE id = 'upserted'", []).is_ok(), "delete upserted")
+    aaa_assert_active_sets_equal(db, "after delete")
+
+    // Idempotent re-install
+    debug_assert(station_store::install_other_active_jobs(db).is_ok(), "re-install other")
+    aaa_assert_active_sets_equal(db, "after re-install")
+    db.close()
+  }
+}
+
+test "active-jobs-upgrade parity: >64 running jobs and NULL id defer install; prepared remote queue uses active_remote_job_rows with SEARCH plan" {
+  // 1. >64 running jobs defers immediate install_active_watches / install_other_active_jobs
+  let d1 = scratch("aaa-defer-64")
+  let db1 = wt_setup_db(d1)
+  for i in 0..<70 {
+    let r = db1.run(
+      "INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES(?1,'s','n','true','/',?2,'running',?3,'/dev/null',?4)",
+      [base_codec::json_str("job-" + i.to_string()), base_codec::json_str("tok-" + i.to_string()), base_codec::json_int(i), base_codec::json_int(i % 2)],
+    )
+    debug_assert(r.is_ok(), "insert 70 running jobs")
+  }
+  debug_assert(station_store::install_active_watches(db1).is_ok(), "install watches deferred")
+  debug_assert(station_store::install_other_active_jobs(db1).is_ok(), "install other deferred")
+  debug_assert(!db1.has_schema("table", "active_watch_jobs").unwrap_or(true), "active_watch_jobs must be deferred when >64 running jobs")
+  debug_assert(!db1.has_schema("table", "active_other_jobs").unwrap_or(true), "active_other_jobs must be deferred when >64 running jobs")
+  // Fallback still works accurately
+  debug_assert(station_store::has_session_active_watch(db1, "s").unwrap_or(false) == true, "fallback has_session_active_watch")
+  db1.close()
+
+  // 2. Small store with NULL id running job defers install without throwing
+  let d2 = scratch("aaa-null-id")
+  let db2 = wt_setup_db(d2)
+  debug_assert(
+    db2.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES(NULL,'old','n','true','/','missing','running',1,'/dev/null',0)", []).is_ok(),
+    "insert null id job",
+  )
+  debug_assert(station_store::install_active_watches(db2).is_ok(), "install watches with null id")
+  debug_assert(station_store::install_other_active_jobs(db2).is_ok(), "install other with null id")
+  debug_assert(!db2.has_schema("table", "active_other_jobs").unwrap_or(true), "active_other_jobs must be deferred on NULL id")
+  db2.close()
+
+  // 3. Prepared remote queue (active_remote_job_meta complete=1 + active_remote_job_rows, no active_other_remote_jobs index)
+  let d3 = scratch("aaa-remote-prepared")
+  let db3 = wt_setup_db(d3)
+  debug_assert(station_store::install_active_watches(db3).is_ok(), "install watches")
+  debug_assert(station_store::install_other_active_jobs(db3).is_ok(), "install other")
+  for i in 0..<80 {
+    let r = db3.run(
+      "INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES(?1,'s','local','true','/',?2,'running',?3,'/dev/null',0)",
+      [base_codec::json_str("local-" + i.to_string()), base_codec::json_str("ltok-" + i.to_string()), base_codec::json_int(i)],
+    )
+    debug_assert(r.is_ok(), "insert local")
+  }
+  debug_assert(
+    db3.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('remote_one','s','remote','true','/','rtok-1','running',200,'/dev/null',0)", []).is_ok(),
+    "insert remote_one",
+  )
+  debug_assert(
+    db3.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('remote_watch','s','rwatch','true','/','rtok-2','running',205,'/dev/null',1)", []).is_ok(),
+    "insert remote_watch",
+  )
+  // install_remote_queue_index defers because active_other_jobs has >64 rows
+  debug_assert(station_store::install_remote_queue_index(db3).is_ok(), "defer remote index")
+  debug_assert(!db3.has_schema("index", "active_other_remote_jobs").unwrap_or(true), "remote index deferred on >64 rows")
+  debug_assert(!station_store::active_remote_jobs_available(db3).unwrap_or(true), "not prepared yet")
+
+  // Simulate in-progress (complete=0) -> fallback, then completed (complete=1) -> prepared SQL via production jobs_ports callback
+  debug_assert(
+    db3.exec(
+      "CREATE TABLE active_remote_job_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor_session TEXT, cursor_job TEXT, end_session TEXT, end_job TEXT) WITHOUT ROWID;" +
+      "INSERT INTO active_remote_job_meta VALUES (1, 1, 0, NULL, NULL, NULL, NULL);" +
+      "CREATE TABLE active_remote_job_rows (job TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (job, session)) WITHOUT ROWID;" +
+      "INSERT INTO active_remote_job_rows VALUES ('remote_one', 's');",
+    ).is_ok(),
+    "create preparing remote tables",
+  )
+  debug_assert(!station_store::active_remote_jobs_available(db3).unwrap_or(true), "complete=0 is not available")
+
+  // Insert an exited sentinel row in jobs AND place it in active_remote_job_rows:
+  // prepared path returns it (proving prepared branch is actually taken), fallback path does not.
+  debug_assert(
+    db3.run("INSERT INTO jobs(id, session_key, name, command, cwd, token, state, started_at, log, watch) VALUES('remote_sentinel','s','sentinel','true','/','rtok-sent','exited',190,'/dev/null',0)", []).is_ok(),
+    "insert sentinel job",
+  )
+  debug_assert(db3.run("INSERT INTO active_remote_job_rows VALUES ('remote_sentinel', 's')", []).is_ok(), "insert sentinel in prepared rows")
+
+  // While complete=0, list_remote_queue_jobs uses fallback (excludes exited remote_sentinel)
+  let while_prep = match station_store::list_remote_queue_jobs(db3) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(while_prep.length() == 2 && while_prep[0].id == "remote_watch" && while_prep[1].id == "remote_one", "complete=0 uses fallback")
+
+  // Mark complete=1: now list_remote_queue_jobs MUST take REMOTE_QUEUE_PREPARED_SQL (returns remote_sentinel too!)
+  debug_assert(db3.run("UPDATE active_remote_job_meta SET complete = 1 WHERE id = 1", []).is_ok(), "mark prepared complete")
+  debug_assert(station_store::active_remote_jobs_available(db3).unwrap_or(false) == true, "prepared available")
+  let got = match station_store::list_remote_queue_jobs(db3) { Ok(xs) => xs; Err(e) => panic(e.message) }
+  debug_assert(got.length() == 3 && got[0].id == "remote_watch" && got[1].id == "remote_one" && got[2].id == "remote_sentinel", "prepared branch must be used when complete=1")
+
+  // Also test the real production host_sessions remoteQueueJobs encoder (`remote_queue_jobs_json`) directly!
+  match remote_queue_jobs_json(db3) {
+    Ok(Arr(items)) => {
+      debug_assert(items.length() == 3, "production remoteQueueJobs returns 3 items, got " + items.length().to_string())
+      debug_assert(field(items[0], "id") == "remote_watch" && field(items[1], "id") == "remote_one" && field(items[2], "id") == "remote_sentinel", "production remoteQueueJobs order & prepared path")
+    }
+    _ => panic("production remoteQueueJobs failed")
+  }
+
+  // EXPLAIN QUERY PLAN on production REMOTE_QUEUE_PREPARED_SQL: both w and a MUST use PRIMARY KEY SEARCH, zero SCAN
+  let prep_plan = aaa_explain(db3, station_store::REMOTE_QUEUE_PREPARED_SQL, [])
+  debug_assert(prep_plan.contains("SEARCH w USING PRIMARY KEY"), "prepared plan watch seek: " + prep_plan)
+  debug_assert(prep_plan.contains("SEARCH a USING PRIMARY KEY"), "prepared plan remote rows seek: " + prep_plan)
+  debug_assert(prep_plan.contains("SEARCH j USING INDEX") || prep_plan.contains("SEARCH j USING PRIMARY KEY"), "prepared plan jobs seek: " + prep_plan)
+  debug_assert(!prep_plan.contains("SCAN w") && !prep_plan.contains("SCAN a") && !prep_plan.contains("SCAN j"), "prepared plan must never scan w/a/j: " + prep_plan)
+  db3.close()
+}
+
+test "awake parity: AwakeState linger/release/unheld/close and AwakeHolder::needs_hold counts watched port services" {
+  // 1. station_ops::AwakeState state machine parity with awake.test.ts
+  let holds : Array[String] = []
+  let mut released = 0
+  let awake = station_ops::AwakeState::new(fn(why : String) -> Option[() -> Unit] {
+    holds.push(why)
+    Some(fn() -> Unit { released += 1 })
+  })
+  let mut now = 1000000L
+  debug_assert(!awake.check(now, false), "idle at start")
+  debug_assert(awake.check(now, true), "held when working")
+  debug_assert(awake.check(now, true), "still held")
+  debug_assert(holds.length() == 1, "held once while busy")
+  now += 30000L
+  debug_assert(awake.check(now, false), "still held during 60s linger")
+  now += 31000L
+  debug_assert(!awake.check(now, false), "released after 60s linger")
+  debug_assert(released == 1, "released once")
+  debug_assert(awake.check(now, true), "re-acquired on work")
+  awake.close()
+  debug_assert(!awake.is_held() && released == 2, "close releases hold")
+
+  // Unheld machine: asked again without failing
+  let mut asked = 0
+  let unheld = station_ops::AwakeState::new(fn(_why : String) -> Option[() -> Unit] {
+    asked += 1
+    None
+  })
+  debug_assert(!unheld.check(now, true), "unheld returns false")
+  debug_assert(!unheld.check(now + 1000L, true), "asked again")
+  debug_assert(asked == 2, "asked twice")
+  unheld.close()
+
+  // 2. AwakeHolder::needs_hold_at regression: watched service on a port holds awake within 2h JOB_SPAN, expires at >= 2h
+  let data = scratch("aaa-awake-holder")
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let t0 = 1000000L
+  debug_assert(!AwakeHolder::needs_hold_at(jobs, owner, t0), "idle needs no hold")
+  // Unwatched service on a port: does NOT hold awake
+  let svc1 = stored_job(station_store::JobRecord::{
+    id: "svc-1", session_key: "s1", name: "web", command: "true", cwd: "/",
+    port: Some(5173L), token: "t1", state: "running", pgid: None, exit_code: None,
+    started_at: t0, ended_at: None, restarts: 0L, log: "/dev/null", watch: false,
+    queued: None, screen: None, size: None, small: None, ran_at: None,
+  })
+  jobs.jobs.set(svc1.id, svc1)
+  jobs.job_ids.push(svc1.id)
+  debug_assert(!AwakeHolder::needs_hold_at(jobs, owner, t0 + 1000L), "unwatched port service must not hold awake")
+  // Watched service on a port: MUST hold awake within 2 hours, MUST release at >= 2 hours (AWAKE_JOB_SPAN_MS = 7_200_000)
+  let svc_w = stored_job(station_store::JobRecord::{
+    id: "svc-watch", session_key: "s1", name: "watch-web", command: "true", cwd: "/",
+    port: Some(5173L), token: "t2", state: "running", pgid: None, exit_code: None,
+    started_at: t0, ended_at: None, restarts: 0L, log: "/dev/null", watch: true,
+    queued: None, screen: None, size: None, small: None, ran_at: None,
+  })
+  jobs.jobs.set(svc_w.id, svc_w)
+  jobs.job_ids.push(svc_w.id)
+  debug_assert(AwakeHolder::needs_hold_at(jobs, owner, t0 + 7199999L), "watched port service must hold awake within 2h span")
+  debug_assert(!AwakeHolder::needs_hold_at(jobs, owner, t0 + 7200000L), "watched port service must release at 2h boundary")
+  debug_assert(!AwakeHolder::needs_hold_at(jobs, owner, t0 + 10800000L), "watched port service must not hold infinitely past 2h")
+
+  // 3. Differential last-turn baseline (Node awake.ts:38-41: turns.ended_at takes precedence over job.started_at)
+  let db_t = wt_setup_db(data)
+  debug_assert(db_t.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES('s1','c','s1','codex','p','/w','t',1,1)").is_ok(), "seed session s1")
+  debug_assert(db_t.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('r1','s1','message',1,11700000,'completed','all_done')").is_ok(), "seed recent turn")
+  debug_assert(AwakeHolder::needs_hold_at(jobs, owner, 11800000L), "old job + recent last turn MUST hold")
+  // Swap: new job started_at=11700000 but last turn ended_at=1000000 -> MUST release
+  svc_w.started_at = 11700000L
+  debug_assert(db_t.exec("UPDATE turns SET ended_at = 1000000 WHERE id = 'r1'").is_ok(), "set old turn")
+  debug_assert(!AwakeHolder::needs_hold_at(jobs, owner, 11800000L), "new job + old last turn MUST release")
+  db_t.close()
+
+  // 4. Production AwakeHolder::sync_step 60s linger state machine
+  let holder = AwakeHolder::new()
+  let mut spawns = 0
+  let mut releases = 0
+  let fake_hold = fn() -> Int { spawns += 1; 4200 + spawns }
+  let fake_rel = fn(_ : Int) -> Unit { releases += 1 }
+  debug_assert(!holder.sync_step(1000L, false, fake_hold, fake_rel), "idle start not held")
+  debug_assert(holder.sync_step(1000L, true, fake_hold, fake_rel), "work holds awake")
+  debug_assert(spawns == 1 && releases == 0, "spawned once")
+  debug_assert(holder.sync_step(1000L + 59999L, false, fake_hold, fake_rel), "holds through 60s linger")
+  debug_assert(spawns == 1 && releases == 0, "still held before 60s")
+  debug_assert(holder.sync_step(1000L + 59999L, true, fake_hold, fake_rel), "resumed work keeps same hold")
+  debug_assert(spawns == 1 && releases == 0, "no double spawn on resume")
+  debug_assert(!holder.sync_step(1000L + 59999L + 60000L, false, fake_hold, fake_rel), "releases at 60s after last work")
+  debug_assert(spawns == 1 && releases == 1, "released once")
+}
+
+test "autoarchive parity: autoarchive_pass skips pinned sessions via archive_pin_rows and pins, skips up jobs, and archives idle sessions" {
+  let data = scratch("aaa-autoarchive")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES" +
+      "('pinned-s','ember','pinned-s','claude','cc','m','/tmp','t1',0,1,1)," +
+      "('busy-job-s','ember','busy-job-s','claude','cc','m','/tmp','t2',0,1,1)," +
+      "('idle-s','ember','idle-s','claude','cc','m','/tmp','t3',0,1,1)",
+      [],
+    ).is_ok(),
+    "insert sessions",
+  )
+  debug_assert(db.run("INSERT INTO pins(viewer,session,at) VALUES('person','pinned-s',1)", []).is_ok(), "pin session")
+  // Install archive_pin_rows + archive_mark_meta and run builders_core::archive_marks_step
+  debug_assert(
+    db.exec(
+      "CREATE TABLE archive_mark_meta (kind TEXT PRIMARY KEY, version INTEGER NOT NULL, last_rowid INTEGER, end_rowid INTEGER, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+      "CREATE TABLE archive_pin_rows (session TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (session, position)) WITHOUT ROWID;" +
+      "CREATE TABLE archive_keep_rows (thread INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (thread, position)) WITHOUT ROWID;" +
+      "INSERT INTO archive_mark_meta VALUES ('pins', 1, NULL, (SELECT MAX(rowid) FROM pins), 0), ('kept', 1, NULL, NULL, 1);",
+    ).is_ok(),
+    "create archive mark tables",
+  )
+  let step_res = builders_core::archive_marks_step(db)
+  debug_assert(match step_res { Ok(true) => true; _ => false }, "archive_marks_step completes")
+  let pin_plan = aaa_explain(db, "SELECT 1 FROM archive_pin_rows WHERE session = ?1 LIMIT 1", [base_codec::json_str("pinned-s")])
+  debug_assert(pin_plan.contains("SEARCH archive_pin_rows USING PRIMARY KEY (session=?)"), "archive_pin_rows plan: " + pin_plan)
+  debug_assert(!pin_plan.contains("SCAN archive_pin_rows"), "archive_pin_rows must not scan: " + pin_plan)
+
+  let j_busy = stored_job(station_store::JobRecord::{
+    id: "j-busy", session_key: "busy-job-s", name: "work", command: "true", cwd: "/",
+    port: None, token: "tj", state: "running", pgid: None, exit_code: None,
+    started_at: 1L, ended_at: None, restarts: 0L, log: "/dev/null", watch: false,
+    queued: None, screen: None, size: None, small: None, ran_at: None,
+  })
+  jobs.jobs.set(j_busy.id, j_busy)
+  jobs.job_ids.push(j_busy.id)
+
+  let now = 5L * 86400000L
+  autoarchive_pass_with_days(db, jobs, owner, 2.0, false, now)
+
+  // pinned-s and busy-job-s stay unarchived; idle-s is archived with archived_by='auto'
+  let archived_of = fn(k : String) -> Option[String] {
+    match db.first("SELECT archived_by FROM sessions WHERE key = ?1", [base_codec::json_str(k)]) {
+      Ok(Some(r)) => match sql_db::row_val(r, "archived_by") { Str(s) => Some(s); _ => None }
+      _ => None
+    }
+  }
+  debug_assert(archived_of("pinned-s").is_none(), "pinned session must NOT be auto-archived")
+  debug_assert(archived_of("busy-job-s").is_none(), "session with running job must NOT be auto-archived")
+  debug_assert(archived_of("idle-s") == Some("auto"), "idle unpinned session must be auto-archived")
+
+  // Verify pins index fallback without metadata, ready reverse index path sentinel, and progress beyond oldest 32 pinned sessions
+  let d_nometa = scratch("aaa-pins-nometa")
+  let db_nm = wt_setup_db(d_nometa)
+  debug_assert(db_nm.exec("INSERT INTO pins(viewer,session,at) VALUES('v','p',1); CREATE TABLE archive_pin_rows(session TEXT, position INTEGER, PRIMARY KEY(session,position)) WITHOUT ROWID").is_ok(), "nometa fixture")
+  debug_assert(session_is_pinned_for_archive(db_nm, "p"), "source pin must survive unready/missing metadata")
+  db_nm.close()
+
+  let d_ready = scratch("aaa-pins-ready")
+  let db_rd = wt_setup_db(d_ready)
+  debug_assert(db_rd.exec("CREATE TABLE archive_mark_meta(kind TEXT PRIMARY KEY, version INTEGER, last_rowid INTEGER, end_rowid INTEGER, complete INTEGER) WITHOUT ROWID; INSERT INTO archive_mark_meta VALUES('pins',1,NULL,NULL,1),('kept',1,NULL,NULL,1); CREATE TABLE archive_pin_rows(session TEXT, position INTEGER, PRIMARY KEY(session,position)) WITHOUT ROWID; INSERT INTO archive_pin_rows VALUES('p',1)").is_ok(), "ready sentinel fixture")
+  debug_assert(session_is_pinned_for_archive(db_rd, "p"), "complete reverse index must be consulted")
+  db_rd.close()
+
+  let d33 = scratch("aaa-pins-33")
+  let db33 = wt_setup_db(d33)
+  let owner33 = wt_test_owner(d33)
+  let jobs33 = station_jobs::JobManager::new(d33, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  for i in 0..<33 {
+    let k = base_codec::json_str("s" + i.to_string())
+    debug_assert(db33.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES(?1,'ember',?1,'codex','p','/w',?1,0,1,?2)", [k, base_codec::json_int(i + 1)]).is_ok(), "session 33")
+    if i < 32 { debug_assert(db33.run("INSERT INTO pins(viewer,session,at) VALUES('v',?1,1)", [k]).is_ok(), "pin 32") }
+  }
+  autoarchive_pass_with_days(db33, jobs33, owner33, 2.0, false, 5L * 86400000L)
+  debug_assert(aaa_count(db33, "SELECT COUNT(*) AS n FROM sessions WHERE key='s32' AND archived_by='auto'") == 1L, "eligible 33rd session must be archived without starvation")
+  debug_assert(aaa_count(db33, "SELECT COUNT(*) AS n FROM sessions WHERE archived_by='auto'") == 1L, "none of the 32 pinned sessions archived")
+  db33.close()
+
+  // New DB entry: read_indexes installs archive_mark_meta complete=1 in O(1); triggers keep pins indexed; candidate SQL never scans pins
+  let d_new = scratch("aaa-new-db")
+  debug_assert(station_sys::mkdir_p(d_new), "mkdir d_new")
+  let db_new = match sql_db::Db::create(d_new + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db_new, 1).is_ok(), "init_schema")
+  match read_indexes(db_new) { Ok(_) => (); Err(e) => panic("read_indexes failed: " + e) }
+  debug_assert(archive_pin_index_ready(db_new), "empty new DB archive_pin_rows ready immediately")
+  debug_assert(db_new.run("INSERT INTO pins(viewer,session,at) VALUES('v1','p_new',1)", []).is_ok(), "trigger tracks new pin")
+  debug_assert(aaa_count(db_new, "SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='p_new'") == 1L, "trigger populated archive_pin_rows")
+  let cand_sql = "SELECT key FROM sessions WHERE archived_at IS NULL AND COALESCE(running,0)=0 AND last_active_at <= ?1 AND NOT EXISTS (SELECT 1 FROM archive_pin_rows p WHERE p.session = sessions.key) ORDER BY last_active_at ASC LIMIT 32"
+  let cand_plan = aaa_explain(db_new, cand_sql, [base_codec::json_int64(10L)])
+  debug_assert(cand_plan.contains("SEARCH p USING PRIMARY KEY (session=?)"), "candidate plan must seek archive_pin_rows: " + cand_plan)
+  debug_assert(!cand_plan.contains("SCAN p") && !cand_plan.contains("pins"), "candidate plan must never scan pins: " + cand_plan)
+  db_new.close()
+
+  // Reopened legacy DB with >256 pre-existing pins: round 1 defers after 1 bounded 256-row step, round 2 completes & archives
+  let d_old = scratch("aaa-old-300pins")
+  let db_old = wt_setup_db(d_old)
+  let owner_old = wt_test_owner(d_old)
+  let jobs_old = station_jobs::JobManager::new(d_old, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(db_old.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('elig','ember','elig','codex','p','/w','elig',0,1,1)", []).is_ok(), "elig session")
+  for i in 0..<300 {
+    debug_assert(db_old.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [base_codec::json_str("v" + i.to_string()), base_codec::json_str("other" + i.to_string())]).is_ok(), "seed 300 pins")
+  }
+  autoarchive_pass_with_days(db_old, jobs_old, owner_old, 2.0, false, 5L * 86400000L)
+  debug_assert(!archive_pin_index_ready(db_old), "round 1 bounded to 256 rows -> still unready")
+  debug_assert(aaa_count(db_old, "SELECT COUNT(*) AS n FROM sessions WHERE key='elig' AND archived_by='auto'") == 0L, "round 1 defers autoarchive while backfilling")
+  autoarchive_pass_with_days(db_old, jobs_old, owner_old, 2.0, false, 5L * 86400000L)
+  debug_assert(archive_pin_index_ready(db_old), "round 2 finishes 300-pin backfill")
+  debug_assert(aaa_count(db_old, "SELECT COUNT(*) AS n FROM sessions WHERE key='elig' AND archived_by='auto'") == 1L, "round 2 archives eligible session once indexed")
+  db_old.close()
+
+  // Dual-connection WAL reopen & lock-release recovery: read_indexes fails closed under active writer and succeeds once released
+  let d_wal = scratch("aaa-wal-lock")
+  let wal_path = d_wal + "/stillfail.db"
+  debug_assert(station_sys::mkdir_p(d_wal), "mkdir wal")
+  let init_db = match sql_db::Db::create(wal_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(init_db.exec("PRAGMA journal_mode=WAL").is_ok(), "wal mode")
+  debug_assert(station_store::init_schema(init_db, 1).is_ok(), "wal init_schema")
+  debug_assert(!archive_pin_index_ready(init_db), "pre-index db unready")
+  debug_assert(init_db.exec("INSERT INTO pins VALUES('v','p',1)").is_ok(), "seed pre-index pin")
+  init_db.close()
+  let lock_db = match sql_db::Db::attach(wal_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(lock_db.exec("BEGIN IMMEDIATE").is_ok(), "writer holds write lock")
+  let open_db = match sql_db::Db::attach(wal_path, 1) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(read_indexes(open_db).is_err(), "read_indexes fails closed under write lock")
+  debug_assert(!archive_pin_index_ready(open_db), "no partial publication")
+  debug_assert(lock_db.exec("ROLLBACK").is_ok(), "release write lock")
+  debug_assert(read_indexes(open_db).is_ok(), "read_indexes succeeds after writer release")
+  debug_assert(builders_core::archive_marks_step(open_db).is_ok() && archive_pin_index_ready(open_db), "backfill completes")
+  debug_assert(lock_db.exec("BEGIN IMMEDIATE").is_ok(), "second write lock")
+  debug_assert(read_indexes(open_db).is_ok(), "installed path stays read-only under writer")
+  debug_assert(session_is_pinned_for_archive(open_db, "p"), "preserved pin")
+  debug_assert(lock_db.exec("ROLLBACK").is_ok(), "release second lock")
+  open_db.close()
+  lock_db.close()
+  db.close()
+}
+
+extern "C" fn r3capture_next() -> Int
+extern "C" fn r3arm(path : Ptr) -> Int
+extern "C" fn r3finish() -> Int
+
+test "R3 lock pin published before archive writes" {
+  let data = scratch("r3-race")
+  let owner = wt_test_owner(data)
+  let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  debug_assert(r3capture_next()==0,"capture reader")
+  let db = wt_setup_db(data)
+  debug_assert(db.exec("PRAGMA journal_mode=WAL").is_ok(), "WAL")
+  debug_assert(station_store::install_archive_mark_index(db).is_ok(), "ready reverse index")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('eligible','c','s','codex','p','/w','t',0,1,1)").is_ok(),"eligible session")
+  debug_assert(r3arm((data+"/stillfail.db").as_cstr())==0, "writer pins and holds lock")
+  autoarchive_pass_with_days(db,jobs,owner,2.0,false,5L*86400000L)
+  debug_assert(r3finish()==1, "writer committed in SQLite busy handler before archive got lock")
+  debug_assert(aaa_count(db,"SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='eligible'")==1L,"committed pin indexed")
+  debug_assert(aaa_count(db,"SELECT COUNT(*) AS n FROM sessions WHERE key='eligible' AND archived_at IS NULL")==1L,"newly pinned session must remain live")
+  db.close()
+}
+
+test "R7 parity: archive_pin_change/archive_keep_change retain row on UPDATE SET rowid and AwakeHolder throttles on monotonic clock" {
+  // 1. P1-2: UPDATE pins/kept_chats SET rowid=2000 under both recursive_triggers=OFF and ON retains reverse-index row
+  for rec in [0, 1] {
+    let data = scratch("r7-rowid-rec-" + rec.to_string())
+    let owner = wt_test_owner(data)
+    let jobs = station_jobs::JobManager::new(data, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+    let db = wt_setup_db(data)
+    debug_assert(db.exec("PRAGMA recursive_triggers = " + rec.to_string()).is_ok(), "set recursive_triggers")
+    debug_assert(station_store::install_archive_mark_index(db).is_ok(), "install archive mark triggers")
+    debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('p1','ember','p1','codex','p','/w','t1',0,1,1)").is_ok(), "seed session")
+    debug_assert(db.exec("INSERT INTO pins(viewer,session,at) VALUES('v1','p1',1)").is_ok(), "insert pin")
+    debug_assert(db.exec("UPDATE pins SET rowid = 2000 WHERE session = 'p1'").is_ok(), "move pin rowid to empty slot")
+    debug_assert(aaa_count(db, "SELECT COUNT(*) AS n FROM archive_pin_rows WHERE session='p1' AND position=2000") == 1L, "archive_pin_rows retains moved rowid")
+    autoarchive_pass_with_days(db, jobs, owner, 2.0, false, 5L * 86400000L)
+    debug_assert(aaa_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key='p1' AND archived_at IS NULL") == 1L, "pinned session after rowid move must NOT be archived")
+
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(77,'chat','CHAT','77',1)").is_ok(), "seed thread")
+    debug_assert(db.exec("INSERT INTO kept_chats(viewer,thread) VALUES('v1',77)").is_ok(), "insert kept_chat")
+    debug_assert(db.exec("UPDATE kept_chats SET rowid = 2000 WHERE thread = 77").is_ok(), "move kept_chat rowid to empty slot")
+    debug_assert(aaa_count(db, "SELECT COUNT(*) AS n FROM archive_keep_rows WHERE thread=77 AND position=2000") == 1L, "archive_keep_rows retains moved rowid")
+    db.close()
+  }
+
+  // 2. P2-1: AwakeHolder::sync_with_clocks uses monotonic clock for 20s throttle (immune to wall-clock rollback)
+  let h_mono = AwakeHolder::new()
+  let mut job_checks = 0
+  let check_jobs = fn(_ : Int64) -> Bool { job_checks += 1; false }
+  let noop_hold = fn() -> Int { 0 }
+  let noop_rel = fn(_ : Int) -> Unit {}
+  let _ = h_mono.sync_with_clocks(10000000L, 1000L, 0, check_jobs, noop_hold, noop_rel)
+  debug_assert(job_checks == 0, "tick 0 arms throttle without querying DB")
+  // Wall clock jumps backwards by 1 hour, monotonic clock advances 20s -> check_jobs MUST run
+  let _ = h_mono.sync_with_clocks(6400000L, 21000L, 0, check_jobs, noop_hold, noop_rel)
+  debug_assert(job_checks == 1, "wall-clock rollback must not freeze 20s check throttle")
+
+  // 3. P2-2: Unheld machine with active turn throttles hold() retries to 20s on monotonic clock
+  let h_unheld = AwakeHolder::new()
+  let mut hold_calls = 0
+  let failing_hold = fn() -> Int { hold_calls += 1; 0 }
+  for i in 0..<100 {
+    let t = 5000L + i.to_int64() * 10L
+    let _ = h_unheld.sync_with_clocks(10000000L + i.to_int64() * 10L, t, 1, check_jobs, failing_hold, noop_rel)
+  }
+  debug_assert(hold_calls == 1, "unheld active machine must not spam hold() 100 times/sec: got " + hold_calls.to_string())
+  let _ = h_unheld.sync_with_clocks(10025000L, 25000L, 1, check_jobs, failing_hold, noop_rel)
+  debug_assert(hold_calls == 2, "unheld active machine retries hold() after 20s monotonic interval")
+}

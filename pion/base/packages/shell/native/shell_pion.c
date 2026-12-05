@@ -5,15 +5,22 @@
 // from any thread (a media decoder's) without entering the Pion runtime.
 
 #include <errno.h>
+#ifdef _MSC_VER
+#include "win_pthread.h" // no <pthread.h> or clock_gettime in the MSVC runtime
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#ifdef __linux__
-#include <sys/random.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/random.h> // bionic declares getrandom only from API 28; Android uses arc4random_buf
+#elif defined(_WIN32)
+#include <windows.h>
+#include <bcrypt.h>
 #endif
 
 // Rust shell C ABI (client/shell/src/ffi.rs).
@@ -64,6 +71,7 @@ extern uint8_t *sf_shell_call_sync(
     size_t json_len,
     size_t *out_len);
 extern uint8_t sf_shell_screen_ack(const void *shell, uint64_t call, double ts);
+extern uint8_t sf_shell_screen_ack_wait(const void *shell, uint64_t call, double ts, uint32_t wait_us);
 extern uint8_t sf_shell_screen_input(const void *shell, uint64_t call, const uint8_t *json, size_t len);
 extern void sf_free(uint8_t *ptr, size_t len);
 
@@ -523,7 +531,9 @@ int32_t bsh_start(const char *dir_cstr) {
     void *started = sf_shell_start(cdir, bsh_completed, (void *)gen);
     if (started != NULL) {
         if (made) {
+#ifndef _WIN32 // Windows keeps no POSIX mode: the directory inherits its parent's ACL (under the user's profile)
             (void)chmod(cdir, 0700);
+#endif
         }
         sf_shell_set_say(started, bsh_say_trampoline, (void *)gen);
         sf_shell_set_media(started, bsh_media_trampoline, (void *)gen);
@@ -640,6 +650,20 @@ int32_t bsh_screen_ack(double call, double ts) {
         return 0;
     }
     uint8_t ok = sf_shell_screen_ack(sh, (uint64_t)call, ts);
+    bsh_leave();
+    return ok ? 1 : 0;
+}
+
+// Acknowledge a screen frame with client jitter-buffer hold time `wait_us` (µs): thread-safe like `bsh_screen_ack`.
+int32_t bsh_screen_ack_wait(double call, double ts, uint32_t wait_us) {
+    if (!bsh_call_id(call)) {
+        return 0;
+    }
+    void *sh = bsh_enter();
+    if (sh == NULL) {
+        return 0;
+    }
+    uint8_t ok = sf_shell_screen_ack_wait(sh, (uint64_t)call, ts, wait_us);
     bsh_leave();
     return ok ? 1 : 0;
 }
@@ -806,7 +830,7 @@ void *bsh_random(int32_t n) {
     if (out == NULL) {
         abort();
     }
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     size_t done = 0;
     while (done < (size_t)n) {
         ssize_t got = getrandom(out + done, (size_t)n - done, 0);
@@ -817,6 +841,10 @@ void *bsh_random(int32_t n) {
             abort();
         }
         done += (size_t)got;
+    }
+#elif defined(_WIN32)
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        abort();
     }
 #else
     arc4random_buf(out, (size_t)n);

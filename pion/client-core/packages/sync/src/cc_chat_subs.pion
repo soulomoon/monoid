@@ -1,0 +1,524 @@
+// Chat subscription snapshots, `chat.place` memory, and open jobs.
+
+import "base_codec"
+import "sql"
+import "store"
+import "views"
+
+/// Restore persisted notification settings (`on`, `asked`, `preview`, `kinds`, `muted`) from SQLite.
+fn ClientCore::restore_notify_state(self : ClientCore) -> Unit {
+  match store::get_account_doc(self.db, "notify") {
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => {
+        match base_codec::json_get(j, "on") {
+          Some(base_codec::Json::Bool(b)) => {
+            self.notify_on = b
+            self.notify_push = b
+          }
+          _ => ()
+        }
+        match base_codec::json_get(j, "asked") {
+          Some(base_codec::Json::Bool(b)) => { self.notify_asked = b }
+          _ => ()
+        }
+        match base_codec::json_get(j, "preview") {
+          Some(base_codec::Json::Bool(b)) => { self.notify_preview = b }
+          _ => ()
+        }
+        match base_codec::json_get(j, "muted") {
+          Some(base_codec::Json::Arr(xs)) => {
+            self.notify_muted.clear()
+            for i in 0..<xs.length() {
+              match xs[i] {
+                base_codec::Json::Str(s) => if s.length() > 0 { self.notify_muted.push(s) }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        match base_codec::json_get(j, "kinds") {
+          Some(kj) => match kj {
+            base_codec::Json::Obj(_) => {
+              let cur = self.notify_kinds
+              let next_done = match proto_str(kj, "done") {
+                Some(s) => if s == "off" || s == "away" || s == "always" { s } else { cur.done }
+                None => cur.done
+              }
+              self.notify_kinds = views::NotifyKindsInput::{
+                wait: match base_codec::json_get(kj, "wait") { Some(base_codec::Json::Bool(b)) => b; _ => cur.wait },
+                failed: match base_codec::json_get(kj, "failed") { Some(base_codec::Json::Bool(b)) => b; _ => cur.failed },
+                done: next_done,
+                message: match base_codec::json_get(kj, "message") { Some(base_codec::Json::Bool(b)) => b; _ => cur.message },
+                billed: match base_codec::json_get(kj, "billed") { Some(base_codec::Json::Bool(b)) => b; _ => cur.billed },
+              }
+            }
+            _ => ()
+          }
+          None => ()
+        }
+      }
+      base_codec::JsonParseResult::Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+struct ChatSubSnapshot {
+  station : String
+  thread : Option[Int]
+  session : Option[String]
+  rows : Int
+  weighted : Bool
+}
+
+/// Record the resolved destination `(station, thread)` for an active `chat` subscription `id`.
+/// Updated on every `answer_chat_view` evaluation so moved chats and session-only subscriptions
+/// share one source of truth for `touched_threads` filtering and silent history backfill.
+fn ClientCore::note_chat_sub_target(self : ClientCore, id : Int64, station : String, thread : Option[Int]) -> Unit {
+  match self.chat_sub_snapshots.get(id) {
+    Some(snap) if snap.station != station || snap.thread != thread => self.drop_chat_sub_snapshot(id)
+    _ => ()
+  }
+  self.chat_sub_targets.set(id, (station, thread))
+}
+
+/// Resolved `(station, thread)` target last observed for `chat` subscription `id`, if known.
+/// Returns `None` when `id` has not yet evaluated — callers must fail-open and refresh.
+pub fn ClientCore::chat_sub_resolved_target(self : ClientCore, id : Int64) -> Option[(String, Option[Int])] {
+  self.chat_sub_targets.get(id)
+}
+
+/// Whether any active `chat` subscription currently resolves to `(station, thread)`
+/// (fail-open if an active subscription on `station` has not yet resolved to a concrete thread).
+pub fn ClientCore::has_open_chat_sub_for_thread(self : ClientCore, station : String, thread : Int) -> Bool {
+  let ks = self.chat_sub_targets.keys()
+  for i in 0..<ks.length() {
+    match self.chat_sub_targets.get(ks[i]) {
+      Some((res_st, Some(res_th))) => if res_st == station && res_th == thread { return true }
+      Some((res_st, None)) => if res_st == station { return true }
+      None => ()
+    }
+  }
+  let sks = self.chat_sub_snapshots.keys()
+  for i in 0..<sks.length() {
+    match self.chat_sub_snapshots.get(sks[i]) {
+      Some(snap) => if snap.station == station && (snap.thread == Some(thread) || snap.thread.is_none()) { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+/// Snapshot `rows` (`chat.window`) once when a `chat` subscription opens and reuse it for every
+/// refresh (`EntryAdded` / `ConnectionChanged` / `chat.send`) on that subscription (`views.ts:1453`),
+/// so mid-subscription `chat.window` calls never reshape the active view.
+fn ClientCore::chat_sub_window(
+  self : ClientCore,
+  id : Int64,
+  station : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> ChatSubSnapshot {
+  match self.chat_sub_snapshots.get(id) {
+    Some(snap) => snap
+    None => {
+      let wanted = self.requested_chat_rows(station, thread, session)
+      let snap = ChatSubSnapshot::{
+        station: station,
+        thread: thread,
+        session: session,
+        rows: if wanted > 0 { wanted } else { CHAT_PAGE },
+        weighted: wanted > 0,
+      }
+      self.chat_sub_snapshots.set(id, snap)
+      snap
+    }
+  }
+}
+
+pub fn ClientCore::chat_sub_window_rows_for(
+  self : ClientCore,
+  id : Int64,
+  station : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> Int {
+  self.chat_sub_window(id, station, thread, session).rows
+}
+
+fn ClientCore::prune_unused_failed_chat_peeks(self : ClientCore, ignore_sid : Option[Int64] = None) -> Unit {
+  let active_keys : Map[String, Bool] = Map::new()
+  let subs = self.router.active_subs_snapshot()
+  for i in 0..<subs.length() {
+    let (sid, topic) = subs[i]
+    match ignore_sid {
+      Some(skip) => if sid == skip { continue }
+      None => ()
+    }
+    if topic.name != "chatPeek" {
+      continue
+    }
+    let st = match topic.param("station") {
+      Some(base_codec::Json::Str(s)) => if s.length() > 0 { s } else { self.station }
+      _ => self.station
+    }
+    let sess = match topic.param("session") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    if sess.length() > 0 {
+      let (fst, fsess) = self.resolve_chat_peek_target(st, sess)
+      active_keys.set(chat_peek_slot_key(fst, fsess), true)
+    }
+  }
+  let ks = self.chat_peeks.slots.keys()
+  for i in 0..<ks.length() {
+    if active_keys.get(ks[i]).is_none() {
+      match self.chat_peeks.slots.get(ks[i]) {
+        Some(slot) => self.chat_peeks.drop_failed(slot.station, slot.key)
+        None => ()
+      }
+    }
+  }
+}
+
+/// Drop a `chat` subscription's open snapshot on `Unsubscribe` and reclaim its `chat_windows` entry
+/// when no other live subscription targets the same chat (`views.ts:1453`).
+pub fn ClientCore::close_chat_sub_snapshot(self : ClientCore, id : Int64) -> Unit {
+  self.drop_chat_sub_snapshot(id)
+  self.prune_unused_failed_chat_peeks(ignore_sid=Some(id))
+}
+
+/// Release the prior page on unsubscribe, subscription id reuse, or a change of destination.
+pub fn ClientCore::drop_chat_sub_snapshot(self : ClientCore, id : Int64) -> Unit {
+  self.chat_sub_targets.remove(id)
+  self.chat_row_dest_ws.remove(id)
+  match self.chat_sub_snapshots.get(id) {
+    None => ()
+    Some(snap) => {
+      self.chat_sub_snapshots.remove(id)
+      let rem_ids = self.chat_sub_snapshots.keys()
+      match snap.thread {
+        Some(th) => {
+          let mut in_use = false
+          for i in 0..<rem_ids.length() {
+            match self.chat_sub_snapshots.get(rem_ids[i]) {
+              Some(other) => {
+                if other.station == snap.station {
+                  match other.thread {
+                    Some(oth) => if oth == th { in_use = true }
+                    None => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          if !in_use {
+            self.chat_windows.remove(snap.station + ":t:" + th.to_string())
+            self.chat_pages.remove(chat_page_key(snap.station, th))
+          }
+        }
+        None => ()
+      }
+      match snap.session {
+        Some(sk) => if sk.length() > 0 {
+          let mut in_use = false
+          for i in 0..<rem_ids.length() {
+            match self.chat_sub_snapshots.get(rem_ids[i]) {
+              Some(other) => {
+                if other.station == snap.station {
+                  match other.session {
+                    Some(osk) => if osk == sk { in_use = true }
+                    None => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          if !in_use {
+            self.chat_windows.remove(snap.station + ":s:" + sk)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+/// Look up effective `chat.window` row count for `(station, thread?, session?)` (`views.ts:5023`).
+pub fn ClientCore::chat_window_for(
+  self : ClientCore,
+  station : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> Int {
+  let best = self.requested_chat_rows(station, thread, session)
+  if best > 0 { best } else { CHAT_PAGE }
+}
+
+fn ClientCore::requested_chat_rows(
+  self : ClientCore,
+  station : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> Int {
+  let mut best = 0
+  match thread {
+    Some(th) => match self.chat_windows.get(station + ":t:" + th.to_string()) {
+      Some(n) => if n > best { best = n }
+      None => ()
+    }
+    None => ()
+  }
+  match session {
+    Some(sk) => if sk.length() > 0 {
+      match self.chat_windows.get(station + ":s:" + sk) {
+        Some(n) => if n > best { best = n }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  best
+}
+
+fn chat_place_pref_key(station : String, thread : Int) -> String {
+  "place:" + station + "/" + thread.to_string()
+}
+
+fn ClientCore::chat_place_workspace(self : ClientCore, station : String) -> String {
+  let ws = station_workspace_prefix(station)
+  if ws.length() > 0 { ws } else { self.workspace }
+}
+
+fn ClientCore::cache_chat_place_lru(
+  self : ClientCore,
+  pk : String,
+  entry : Option[(Int, Option[Double])],
+) -> Unit {
+  self.chat_places.set(pk, entry)
+  let next : Array[String] = []
+  for i in 0..<self.chat_place_order.length() {
+    if self.chat_place_order[i] != pk {
+      next.push(self.chat_place_order[i])
+    }
+  }
+  next.push(pk)
+  self.chat_place_order.clear()
+  for i in 0..<next.length() {
+    self.chat_place_order.push(next[i])
+  }
+  while self.chat_place_order.length() > 256 {
+    let oldest = self.chat_place_order[0]
+    let trimmed : Array[String] = []
+    for i in 1..<self.chat_place_order.length() {
+      trimmed.push(self.chat_place_order[i])
+    }
+    self.chat_place_order.clear()
+    for i in 0..<trimmed.length() {
+      self.chat_place_order.push(trimmed[i])
+    }
+    self.chat_places.remove(oldest)
+  }
+}
+
+/// Look up scroll position `(at, atOffset)` for `(station, thread)` (`topics.ts:712-721`, `data.ts:1776`):
+/// hits bounded 256-entry in-memory LRU first (caching `None` misses too so repeated reads avoid SQL),
+/// lazily hydrating from SQLite `workspace_pref(ws, "place:<st>/<th>")` across restarts.
+pub fn ClientCore::chat_place_for(
+  self : ClientCore,
+  station : String,
+  thread : Option[Int],
+) -> (Option[Int], Option[Double]) {
+  match thread {
+    None => (None, None)
+    Some(th) => {
+      let pk = station + "\u{01}" + th.to_string()
+      match self.chat_places.get(pk) {
+        Some(Some((seq, off))) => (Some(seq), off)
+        Some(None) => (None, None)
+        None => {
+          let ws = self.chat_place_workspace(station)
+          let loaded : Option[(Int, Option[Double])] = match store::get_workspace_pref(self.db, ws, chat_place_pref_key(station, th)) {
+            sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+              base_codec::JsonParseResult::Ok(j) => match proto_int(j, "at") {
+                Some(seq) => {
+                  let off_opt : Option[Double] = match base_codec::json_get(j, "offset") {
+                    Some(base_codec::Json::Num(n, _)) => Some(n)
+                    _ => None
+                  }
+                  Some((seq, off_opt))
+                }
+                None => None
+              }
+              base_codec::JsonParseResult::Err(_) => None
+            }
+            _ => None
+          }
+          self.cache_chat_place_lru(pk, loaded)
+          match loaded {
+            Some((seq, off)) => (Some(seq), off)
+            None => (None, None)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn chat_place_equal(
+  a_seq : Option[Int],
+  a_off : Option[Double],
+  b_seq : Option[Int],
+  b_off : Option[Double],
+) -> Bool {
+  let seq_eq = match (a_seq, b_seq) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+  if !seq_eq {
+    return false
+  }
+  match (a_off, b_off) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
+
+fn ClientCore::set_chat_place_mem(
+  self : ClientCore,
+  station : String,
+  thread : Int,
+  seq_opt : Option[Int],
+  offset_opt : Option[Double],
+) -> Unit {
+  let eff_off : Option[Double] = match seq_opt {
+    Some(_) => offset_opt
+    None => None
+  }
+  let (cur_seq, cur_off) = self.chat_place_for(station, Some(thread))
+  if chat_place_equal(cur_seq, cur_off, seq_opt, eff_off) {
+    return
+  }
+  let pk = station + "\u{01}" + thread.to_string()
+  let ws = self.chat_place_workspace(station)
+  let dk = chat_place_pref_key(station, thread)
+  match seq_opt {
+    None => {
+      self.cache_chat_place_lru(pk, None)
+      let _ = store::delete_workspace_pref(self.db, ws, dk)
+    }
+    Some(seq) => {
+      self.cache_chat_place_lru(pk, Some((seq, eff_off)))
+      let off_j = match eff_off {
+        Some(off) => base_codec::json_num(off)
+        None => base_codec::json_null()
+      }
+      let fields : Array[(String, base_codec::Json)] = [
+        ("at", base_codec::json_int(seq)),
+        ("offset", off_j),
+      ]
+      let _ = store::put_workspace_pref(self.db, ws, dk, base_codec::json_stringify(base_codec::json_obj(fields)))
+    }
+  }
+}
+
+/// Configure the cloud origin used by `auth.begin` (e.g. `"https://app.still.fail"`).
+pub fn ClientCore::set_cloud_origin(self : ClientCore, origin : String) -> Unit {
+  if origin.length() > 0 {
+    self.cloud_origin = origin
+  }
+}
+
+fn ClientCore::confirmed_station_briefs(
+  self : ClientCore,
+  ws_scope : String,
+  key_prefix : String = "chats:",
+  is_online : Option[(String) -> Bool] = None,
+  lang : Option[String] = None,
+) -> Array[views::StationBrief] {
+  let raw_briefs = self.station_briefs_for_scope(ws_scope, is_online=is_online, lang=lang)
+  let out : Array[views::StationBrief] = []
+  for i in 0..<raw_briefs.length() {
+    let addr = if raw_briefs[i].address.length() > 0 { raw_briefs[i].address } else { raw_briefs[i].id }
+    if self.can_read_station_key(addr, key_prefix + addr) {
+      out.push(raw_briefs[i])
+    }
+  }
+  out
+}
+
+/// Return `(jobs_json_array, is_authoritative)` for a single station (primary or extra).
+/// When an authoritative `GET /jobs?chats=0` snapshot has been loaded on `station` (even `[]`),
+/// returns its verbatim job objects (preserving `session`) with `is_authoritative = true`.
+fn ClientCore::jobs_for_station(
+  self : ClientCore,
+  station : String,
+) -> (Array[base_codec::Json], Bool) {
+  let ev = match self.station_events(station) {
+    Some(e) => e
+    None => return ([], false)
+  }
+  if ev.has_authoritative_jobs() {
+    return (ev.authoritative_jobs_snapshot(), true)
+  }
+  let open_list = ev.open_jobs()
+  let out : Array[base_codec::Json] = []
+  for i in 0..<open_list.length() {
+    let j = open_list[i]
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(j.id)),
+      ("station", base_codec::json_str(station)),
+      ("state", base_codec::json_str(if j.open { "running" } else { "exited" })),
+      ("startedAt", base_codec::json_int64(0.to_int64())),
+    ]
+    match j.session {
+      Some(s) => if s.length() > 0 { fields.push(("session", base_codec::json_str(s))) }
+      None => ()
+    }
+    match j.chat {
+      Some(c) => fields.push(("chat", base_codec::json_str(c)))
+      None => ()
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  (out, false)
+}
+
+fn ClientCore::open_jobs_json_list_for_scope(self : ClientCore, ws_scope : String) -> Array[base_codec::Json] {
+  if ws_scope.length() > 0 && !self.can_read_workspace(ws_scope) {
+    return []
+  }
+  let out : Array[base_codec::Json] = []
+  let collect_station = fn(st : String, st_ws : String) -> Unit {
+    if ws_scope.length() > 0 && st_ws != ws_scope {
+      return
+    }
+    if !self.can_read_station_key(st, "jobs:" + st) {
+      return
+    }
+    let (items, _) = self.jobs_for_station(st)
+    for i in 0..<items.length() {
+      out.push(items[i])
+    }
+  }
+  collect_station(self.station, self.events.workspace)
+  let eks = self.extra_events.keys()
+  for i in 0..<eks.length() {
+    let st = eks[i]
+    match self.extra_events.get(st) {
+      Some(ev) => collect_station(st, ev.workspace)
+      None => ()
+    }
+  }
+  out
+}
+
+fn ClientCore::open_jobs_json_list(self : ClientCore) -> Array[base_codec::Json] {
+  self.open_jobs_json_list_for_scope(self.workspace)
+}

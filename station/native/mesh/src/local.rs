@@ -231,3 +231,262 @@ fn peer(fd: i32) -> Option<PeerProcess> {
 fn peer(_fd: i32) -> Option<PeerProcess> {
     None
 }
+
+/// A local-only Windows named pipe server for framed SSH-agent messages (`[u32be len][payload]`),
+/// created with `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+/// Calling `close()` stops accepting and immediately drops all active client pipe instances.
+#[napi]
+pub struct LocalPipeServer {
+    #[cfg(windows)]
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+#[napi]
+impl LocalPipeServer {
+    #[napi]
+    pub fn close(&mut self) {
+        #[cfg(windows)]
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LocalPipeServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[cfg(windows)]
+const PIPE_MAX_MESSAGE: usize = 256 * 1024;
+#[cfg(windows)]
+const PIPE_MAX_CONCURRENT: usize = 32;
+
+#[cfg(windows)]
+fn valid_windows_pipe_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| path.strip_prefix(r"\\?\pipe\"));
+    matches!(rest, Some(name) if !name.is_empty() && !name.contains('\0'))
+}
+
+#[cfg(windows)]
+fn start_windows_pipe_server<F, Fut>(
+    path: String,
+    handler: F,
+) -> std::io::Result<tokio::sync::watch::Sender<bool>>
+where
+    F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
+{
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use tokio::sync::{Semaphore, watch};
+
+    if !valid_windows_pipe_path(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows named pipe path: {path}"),
+        ));
+    }
+
+    let first = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&path)?;
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let handler = Arc::new(handler);
+    let permits = Arc::new(Semaphore::new(PIPE_MAX_CONCURRENT));
+
+    tokio::spawn(async move {
+        let mut server: NamedPipeServer = first;
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = server.connect() => res,
+            };
+            if accepted.is_err() {
+                break;
+            }
+            let conn = server;
+            let next = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&path);
+
+            let permit = match permits.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    drop(conn);
+                    match next {
+                        Ok(s) => {
+                            server = s;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            let handler = handler.clone();
+            let mut conn_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let mut conn = conn;
+                let mut header = [0u8; 4];
+                loop {
+                    let read_hdr = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => break,
+                        res = conn.read_exact(&mut header) => res,
+                    };
+                    if read_hdr.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(header) as usize;
+                    if len == 0 || len > PIPE_MAX_MESSAGE {
+                        break;
+                    }
+                    let mut body = vec![0u8; len];
+                    let read_body = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => break,
+                        res = conn.read_exact(&mut body) => res,
+                    };
+                    if read_body.is_err() {
+                        break;
+                    }
+                    let reply = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => break,
+                        res = handler(body) => res,
+                    };
+                    let Some(reply) = reply else {
+                        break;
+                    };
+                    if reply.len() > PIPE_MAX_MESSAGE {
+                        break;
+                    }
+                    let mut frame = Vec::with_capacity(4 + reply.len());
+                    frame.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&reply);
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => break,
+                        res = conn.write_all(&frame) => res,
+                    };
+                    if write_res.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            match next {
+                Ok(s) => server = s,
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(shutdown_tx)
+}
+
+#[napi]
+pub fn local_pipe_serve(
+    path: String,
+    callback: napi::threadsafe_function::ThreadsafeFunction<
+        napi::bindgen_prelude::Buffer,
+        napi::bindgen_prelude::Buffer,
+        napi::bindgen_prelude::Buffer,
+        napi::Status,
+        false,
+    >,
+) -> napi::Result<LocalPipeServer> {
+    #[cfg(windows)]
+    {
+        use std::sync::Arc;
+        let callback = Arc::new(callback);
+        // Ensure we bind inside the napi tokio runtime so tokio::net::windows::named_pipe has a reactor.
+        let handle = napi::bindgen_prelude::within_runtime_if_available(|| {
+            start_windows_pipe_server(path, move |msg| {
+                let callback = callback.clone();
+                async move {
+                    callback
+                        .call_async(napi::bindgen_prelude::Buffer::from(msg))
+                        .await
+                        .ok()
+                        .map(|b| b.to_vec())
+                }
+            })
+        })
+        .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(LocalPipeServer { shutdown: Some(handle) })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, callback);
+        Err(napi::Error::from_reason("local_pipe_serve is only supported on Windows"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod local_pipe_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    #[tokio::test]
+    async fn local_pipe_rejects_duplicate_and_tears_down_clients_on_close() {
+        let pipe = format!(r"\\.\pipe\sf-mesh-test-{}", std::process::id());
+        let shutdown = start_windows_pipe_server(pipe.clone(), |msg| async move {
+            let mut out = vec![0x99];
+            out.extend_from_slice(&msg);
+            Some(out)
+        })
+        .expect("server should bind");
+
+        // first_pipe_instance(true) must prevent another server from binding the same name.
+        assert!(
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe)
+                .is_err()
+        );
+
+        let mut client = ClientOptions::new().open(&pipe).expect("client should connect");
+        let payload = b"hello";
+        let mut req = Vec::new();
+        req.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        req.extend_from_slice(payload);
+        client.write_all(&req).await.expect("write req");
+
+        let mut hdr = [0u8; 4];
+        client.read_exact(&mut hdr).await.expect("read hdr");
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut resp = vec![0u8; len];
+        client.read_exact(&mut resp).await.expect("read resp");
+        assert_eq!(resp, b"\x99hello");
+
+        // Closing the server must immediately tear down the already-connected client.
+        let _ = shutdown.send(true);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut after = [0u8; 1];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read(&mut after),
+        )
+        .await
+        .expect("read should not hang after server close");
+        match res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected EOF or error after close, got {n} bytes"),
+        }
+    }
+}

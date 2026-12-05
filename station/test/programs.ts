@@ -1,4 +1,4 @@
-// The station's MoonBit program given to what starts it (a builder, a backfill) as a script that stands for it at a
+// The station's reader program given to what starts it (a builder, a backfill) as a script that stands for it at a
 // path of the test's: one that ends at its first start (the program's process dying under its builder), one that ends
 // every time, one that counts its starts, each else the program itself. A script, as the program is a process of its
 // own: the tests run where a shell is (CI's Linux, a Mac).

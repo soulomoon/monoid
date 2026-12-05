@@ -26,8 +26,10 @@ export function splitBy(text: string, pattern: RegExp): (string | RegExpExecArra
 }
 
 /// A link to a chat's page (…/chats/<key>, or still.fail cloud's /o/<workspace>/<station>/<key>).
+/// Excludes web service links (…/o/<workspace>/<station>/<chat>?service=<job>), which share the /o/ path prefix.
 export function isChatLink(href: string | undefined): boolean {
-  return !!href && (/\/chats\/[^/?#\s]+\/?(?:[?#]|$)/.test(href) || /^https?:\/\/[^/]+\/o\/[^/]+\/[^/]+\/[^/?#]+\/?(?:[?#]|$)/.test(href));
+  if (!href || serviceOfLink(href) !== null) return false;
+  return /\/chats\/[^/?#\s]+\/?(?:[?#]|$)/.test(href) || /^https?:\/\/[^/]+\/o\/[^/]+\/[^/]+\/[^/?#]+\/?(?:[?#]|$)/.test(href);
 }
 
 /// The link a chat is given away by: still.fail's, `…/o/<workspace>/<station>/<session>` under `at.cloud` (still.fail
@@ -169,6 +171,8 @@ export function githubOf(url: string): { kind: "pull" | "issue"; repository: str
 /// themselves.
 export type LinkTo = { chat?: true; card?: "screen" | "terminal" | "adb" | "service"; station?: string; screen?: string; terminal?: string; job?: string; peek?: "pull" | "issue" | "run" };
 export function linkTo(href: string): LinkTo | null {
+  const service = serviceOfLink(href);
+  if (service) return { card: "service", station: service.station, job: service.job };
   const chat = isChatLink(href) ? { chat: true as const } : {};
   const screen = screenOfLink(href);
   if (screen) return { ...chat, card: "screen", station: screen.station, screen: screen.screen };
@@ -176,8 +180,6 @@ export function linkTo(href: string): LinkTo | null {
   if (terminal) return { ...chat, card: "terminal", station: terminal.station, terminal: terminal.terminal };
   const adb = adbOfLink(href);
   if (adb) return { ...chat, card: "adb", station: adb };
-  const service = serviceOfLink(href);
-  if (service) return { ...chat, card: "service", station: service.station, job: service.job };
   if (/^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+(?:\/attempts\/\d+)?\/?(?:[?#]|$)/i.test(href)) return { ...chat, peek: "run" };
   const github = githubOf(href);
   if (github) return { ...chat, peek: github.kind };
@@ -308,7 +310,7 @@ function read(text: string, marks: boolean): { runs: WordsRun[]; set: WordsStyle
       if (typeof each === "string") plain(each, at);
       else {
         const to = linkTo(each[2]!);
-        placed.push({ run: { text: each[1]!, link: each[2]!, ref: true, ...(to ? { to } : {}) }, at, len: each[0].length });
+        placed.push({ run: { text: each[1]!, link: each[2]!, ...(to?.chat ? { ref: true as const } : {}), ...(to ? { to } : {}) }, at, len: each[0].length });
       }
     }
   };

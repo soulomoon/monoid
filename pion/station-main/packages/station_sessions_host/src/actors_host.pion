@@ -1,0 +1,810 @@
+// `ActorsHost` lifecycle, posts, calls, and async `/mcp` stateWrite retry state machine.
+
+import "base_codec"
+import "builders_core"
+import "js_json"
+import "station_common"
+
+pub struct ActorsHost {
+  transport : WorkerTransport
+  now_fn : () -> Int64
+  pub mut ready : Bool
+  pub mut closed : Bool
+  pub mut sent : Int
+  pub mut seen : Int
+  pub mut active : Int
+  pub mut answering : Int
+  pub mut quiet_count : Int
+  pub mut db_epoch : Int
+  mut next_call_id : Int
+  mut next_instance_id : Int
+  mut next_handle : Int
+  mut next_state_write : Int
+  mut next_error_id : Int
+  mut fail_stop_fired : Bool
+  active_by_key : Map[String, Int]
+  targets : Map[Int, TargetKind]
+  retired_by_key : Map[String, Array[Int]]
+  retired_idle_order : Array[Int]
+  retired_retain_if_idle : Map[Int, Bool]
+  pub handle_owners : Map[Int, Int]
+  pub state_write_owners : Map[Int, Int]
+  /// Active in-flight `/mcp` stateWrite records (deleted on settle/timeout/disconnect to prevent closure leaks).
+  pub state_write_records : Map[Int, StateWriteRecord]
+  /// Lightweight terminal outcomes of settled/expired stateWrites (zero closures, capped at `MAX_STATE_WRITE_OUTCOMES`).
+  pub state_write_outcomes : Map[Int, StateWriteOutcome]
+  state_write_outcome_order : Array[Int]
+  mut state_write_outcome_head : Int
+  pub provisional_deliveries : Map[Int, Int]
+  provisional_by_actor : Map[Int, Array[Int]]
+  pending_calls : Map[Int, PendingCall]
+  pending_calls_by_actor : Map[Int, Int]
+  answering_by_actor : Map[Int, Int]
+  /// Structured error registry keyed by `id` (`cause.id` lossless recovery, capped at `MAX_ERROR_REGISTRY`).
+  error_registry : Map[Int, RpcError]
+  error_order : Array[Int]
+  /// Last structured error recovered from a `returned` frame's `cause.id`.
+  pub mut last_recovered_error : Option[RpcError]
+  pub timers : Map[Int, PendingTimer]
+  pub posted_counts : Map[String, Int]
+  pub mut on_changes : Option[(Array[base_codec::Json]) -> Unit]
+  pub mut on_actor_turn_change : Option[(String, Option[String], Option[String]) -> Unit]
+  pub mut on_close_db : Option[() -> Unit]
+  pub mut on_fail_stop : Option[(Int) -> Unit]
+  pub mut on_agent_frame : Option[(SaidFrame) -> Unit]
+  pub mut on_worker_exit_notify : Option[(Int) -> Unit]
+  worker_exit_listeners : Array[(Int) -> Unit]
+  mut exit_listeners_fired : Bool
+  db_epoch_listeners : Array[(Int) -> Unit]
+}
+
+pub fn ActorsHost::new(transport : WorkerTransport, now_fn : () -> Int64) -> ActorsHost {
+  ActorsHost::{
+    transport: transport,
+    now_fn: now_fn,
+    ready: false,
+    closed: false,
+    sent: 0,
+    seen: 0,
+    active: 0,
+    answering: 0,
+    quiet_count: 0,
+    db_epoch: 0,
+    next_call_id: 0,
+    next_instance_id: 0,
+    next_handle: 0,
+    next_state_write: 0,
+    next_error_id: 0,
+    fail_stop_fired: false,
+    active_by_key: Map::new(),
+    targets: Map::new(),
+    retired_by_key: Map::new(),
+    retired_idle_order: [],
+    retired_retain_if_idle: Map::new(),
+    handle_owners: Map::new(),
+    state_write_owners: Map::new(),
+    state_write_records: Map::new(),
+    state_write_outcomes: Map::new(),
+    state_write_outcome_order: [],
+    state_write_outcome_head: 0,
+    provisional_deliveries: Map::new(),
+    provisional_by_actor: Map::new(),
+    pending_calls: Map::new(),
+    pending_calls_by_actor: Map::new(),
+    answering_by_actor: Map::new(),
+    error_registry: Map::new(),
+    error_order: [],
+    last_recovered_error: None,
+    timers: Map::new(),
+    posted_counts: Map::new(),
+    on_changes: None,
+    on_actor_turn_change: None,
+    on_close_db: None,
+    on_fail_stop: None,
+    on_agent_frame: None,
+    on_worker_exit_notify: None,
+    worker_exit_listeners: [],
+    exit_listeners_fired: false,
+    db_epoch_listeners: [],
+  }
+}
+
+/// Register a listener invoked idempotently when the worker exits or `ActorsHost::close()` runs.
+/// Used by sibling hosts (`#jobs`, `#remote`, `#live`, `AgentsHost`) to settle in-flight state cleanly.
+pub fn ActorsHost::add_worker_exit_listener(self : ActorsHost, cb : (Int) -> Unit) -> Unit {
+  self.worker_exit_listeners.push(cb)
+}
+
+/// Register a listener invoked whenever `{"db": ...}` rotates the worker's `HubGen` epoch.
+/// Used by `#jobs` and `#remote` to cancel old-generation in-flight work and clear stale barriers.
+pub fn ActorsHost::add_db_epoch_listener(self : ActorsHost, cb : (Int) -> Unit) -> Unit {
+  self.db_epoch_listeners.push(cb)
+}
+
+fn ActorsHost::notify_exit_listeners_once(self : ActorsHost, code : Int) -> Unit {
+  if self.exit_listeners_fired {
+    return
+  }
+  self.exit_listeners_fired = true
+  match self.on_worker_exit_notify {
+    Some(cb) => cb(code)
+    None => ()
+  }
+  for i in 0..<self.worker_exit_listeners.length() {
+    (self.worker_exit_listeners[i])(code)
+  }
+}
+
+/// Wire this `ActorsHost` onto its `WorkerTransport` (`on_frame` demux + `on_exit` fail-stop).
+pub fn ActorsHost::attach_transport(self : ActorsHost) -> Unit {
+  (self.transport.set_on_frame)(fn(frame : SaidFrame) -> Unit {
+    self.on_transport_frame(frame)
+  })
+  (self.transport.set_on_exit)(fn(code : Int) -> Unit {
+    self.on_worker_exited(code)
+  })
+}
+
+pub fn ActorsHost::now(self : ActorsHost) -> Int64 {
+  (self.now_fn)()
+}
+
+fn ActorsHost::record_error(self : ActorsHost, err : RpcError) -> Int {
+  self.next_error_id = self.next_error_id + 1
+  let id = self.next_error_id
+  self.error_registry.set(id, err)
+  self.error_order.push(id)
+  if self.error_order.length() > MAX_ERROR_REGISTRY {
+    let oldest = self.error_order[0]
+    remove_int_first(self.error_order, oldest)
+    let _ = self.error_registry.remove(oldest)
+  }
+  id
+}
+
+pub fn ActorsHost::alloc_handle(self : ActorsHost, actor : ActorShell, sess : AgentSessionHandle) -> Int {
+  self.next_handle = self.next_handle + 1
+  let h = self.next_handle
+  self.handle_owners.set(h, actor.instance_id)
+  actor.agents.set(h, sess)
+  h
+}
+
+pub fn ActorsHost::unregister_handle(self : ActorsHost, handle : Int, actor_id : Int) -> Unit {
+  match self.handle_owners.get(handle) {
+    Some(owner) => {
+      if owner == actor_id {
+        let _ = self.handle_owners.remove(handle)
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn ActorsHost::alloc_state_write(self : ActorsHost, actor_id : Int) -> Int {
+  self.next_state_write = self.next_state_write + 1
+  let token = self.next_state_write
+  self.state_write_owners.set(token, actor_id)
+  token
+}
+
+pub fn ActorsHost::unregister_state_write(self : ActorsHost, token : Int, actor_id : Int) -> Unit {
+  match self.state_write_owners.get(token) {
+    Some(owner) => {
+      if owner == actor_id {
+        let _ = self.state_write_owners.remove(token)
+      }
+    }
+    None => ()
+  }
+}
+
+/// Register a pseudo-actor `ProgramShell` (e.g. `#live` with `uncounted: true`, `#jobs`, `#remote`).
+pub fn ActorsHost::register_shell(self : ActorsHost, shell : ProgramShell) -> Int {
+  self.next_instance_id = self.next_instance_id + 1
+  let id = self.next_instance_id
+  self.targets.set(id, TargetKind::Shell(shell))
+  self.active_by_key.set(shell.key, id)
+  id
+}
+
+/// Create and register a Session Actor (`ActorShell`), immediately sending `{"runtime": ..., "actor": key}`.
+pub fn ActorsHost::create_actor(
+  self : ActorsHost,
+  key : String,
+  runtime : String,
+  ports : ActorDispatchPorts,
+) -> ActorShell {
+  self.next_instance_id = self.next_instance_id + 1
+  let id = self.next_instance_id
+  let actor = ActorShell::{
+    instance_id: id,
+    key: key,
+    runtime: runtime,
+    ports: ports,
+    mirror: Mirror::initial(runtime, self.now()),
+    sent: 0,
+    read_at: 0,
+    last_call_id: 0,
+    closed: false,
+    agents: Map::new(),
+    on_state_change: None,
+  }
+  self.targets.set(id, TargetKind::SessionActor(actor))
+  self.active_by_key.set(key, id)
+  let _ = self.post_runtime(key, runtime)
+  actor
+}
+
+fn ActorsHost::inc_actor_sent(self : ActorsHost, actor_key : String) -> Unit {
+  match self.active_by_key.get(actor_key) {
+    Some(oid) => {
+      match self.targets.get(oid) {
+        Some(TargetKind::SessionActor(a)) => {
+          a.sent = a.sent + 1
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn ActorsHost::runtime_of_key(self : ActorsHost, actor_key : String) -> String {
+  if actor_key.length() == 0 {
+    return ""
+  }
+  match self.active_by_key.get(actor_key) {
+    Some(oid) => {
+      match self.targets.get(oid) {
+        Some(TargetKind::SessionActor(a)) => return a.runtime
+        Some(TargetKind::Shell(sh)) => return sh.runtime
+        None => ()
+      }
+    }
+    None => ()
+  }
+  match self.latest_retired(actor_key) {
+    Some(oid) => {
+      match self.targets.get(oid) {
+        Some(TargetKind::SessionActor(a)) => return a.runtime
+        Some(TargetKind::Shell(sh)) => return sh.runtime
+        None => ()
+      }
+    }
+    None => ()
+  }
+  ""
+}
+
+// ---------------------------------------------------------------------------
+// All 10 Actors-Routed Top-Level `post` Methods (First-Key Routing + `"now"`)
+// ---------------------------------------------------------------------------
+
+fn ActorsHost::post_actors(
+  self : ActorsHost,
+  first_key : String,
+  first_val : base_codec::Json,
+  rest : Array[(String, base_codec::Json)],
+) -> Bool {
+  if self.closed {
+    return false
+  }
+  if first_key == "db" {
+    self.db_epoch = self.db_epoch + 1
+    let owners_to_prune = self.provisional_by_actor.keys()
+    self.provisional_deliveries.clear()
+    self.provisional_by_actor.clear()
+    for i in 0..<owners_to_prune.length() {
+      self.maybe_prune_retired(owners_to_prune[i])
+    }
+    for i in 0..<self.db_epoch_listeners.length() {
+      (self.db_epoch_listeners[i])(self.db_epoch)
+    }
+  }
+  self.sent = self.sent + 1
+  let prev = self.posted_counts.get(first_key).unwrap_or(0)
+  self.posted_counts.set(first_key, prev + 1)
+  let fields : Array[(String, base_codec::Json)] = [(first_key, first_val)]
+  for i in 0..<rest.length() {
+    fields.push(rest[i])
+  }
+  fields.push(("now", base_codec::json_int64(self.now())))
+  (self.transport.post_actor)(base_codec::json_obj(fields))
+}
+
+/// 1. `{"db": path|null, "now": ms}` — epoch rotation / SQLite attachment (Invariant 5).
+pub fn ActorsHost::post_db(self : ActorsHost, path : Option[String]) -> Bool {
+  let v = match path {
+    Some(p) => base_codec::json_str(p)
+    None => base_codec::json_null()
+  }
+  self.post_actors("db", v, [])
+}
+
+/// 4. `{"due": id, "now": ms}`
+pub fn ActorsHost::post_due(self : ActorsHost, timer_id : Int) -> Bool {
+  self.post_actors("due", base_codec::json_int(timer_id), [])
+}
+
+/// 5. `{"runtime": runtime, "actor": key, "now": ms}` (increments actor's `sent`).
+pub fn ActorsHost::post_runtime(self : ActorsHost, actor_key : String, runtime : String) -> Bool {
+  self.inc_actor_sent(actor_key)
+  self.post_actors("runtime", base_codec::json_str(runtime), [("actor", base_codec::json_str(actor_key))])
+}
+
+/// 6. `{"event": ev, "generation": gen, ["read": read_id,] "actor": key, "now": ms}` (increments actor's `sent`).
+pub fn ActorsHost::post_event(
+  self : ActorsHost,
+  actor_key : String,
+  event : base_codec::Json,
+  generation : Int,
+  read_id : Option[Int] = None,
+) -> Bool {
+  self.inc_actor_sent(actor_key)
+  let rest : Array[(String, base_codec::Json)] = [
+    ("generation", base_codec::json_int(generation)),
+    ("actor", base_codec::json_str(actor_key)),
+  ]
+  match read_id {
+    Some(r) => rest.push(("read", base_codec::json_int(r)))
+    None => ()
+  }
+  self.post_actors("event", event, rest)
+}
+
+/// 7. `{"routed": proc_n, "batch": batch, "generation": gen, ["outcome": ...,] "actor": key, "now": ms}` (increments actor's `sent`).
+pub fn ActorsHost::post_routed(
+  self : ActorsHost,
+  actor_key : String,
+  proc_n : Int,
+  batch : Int,
+  generation : Int,
+  outcome : Option[base_codec::Json] = None,
+) -> Bool {
+  self.inc_actor_sent(actor_key)
+  let rest : Array[(String, base_codec::Json)] = [
+    ("batch", base_codec::json_int(batch)),
+    ("generation", base_codec::json_int(generation)),
+    ("actor", base_codec::json_str(actor_key)),
+  ]
+  match outcome {
+    Some(o) => rest.push(("outcome", o))
+    None => ()
+  }
+  self.post_actors("routed", base_codec::json_int(proc_n), rest)
+}
+
+/// 9. `{"answer": rpc_id, "value": v, "now": ms}` / `{"answer": rpc_id, "error": err, "now": ms}`
+pub fn ActorsHost::post_answer_value(self : ActorsHost, rpc_id : Int, value : base_codec::Json) -> Bool {
+  self.post_actors("answer", base_codec::json_int(rpc_id), [("value", value)])
+}
+
+pub fn ActorsHost::post_answer_error(self : ActorsHost, rpc_id : Int, err : base_codec::Json) -> Bool {
+  self.post_actors("answer", base_codec::json_int(rpc_id), [("error", err)])
+}
+
+/// 10. `{"call": id, "actor": key, "method": method, "args": args, "now": ms}`
+pub fn ActorsHost::call_raw(
+  self : ActorsHost,
+  key : String,
+  method : String,
+  args : Array[base_codec::Json],
+  owner_id : Option[Int],
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+  state_write_token : Option[Int] = None,
+) -> Int {
+  self.next_call_id = self.next_call_id + 1
+  let id = self.next_call_id
+  let resolved_owner = match owner_id {
+    Some(oid) => Some(oid)
+    None => self.active_by_key.get(key)
+  }
+  // Register `PendingCall` (including `state_write_token`) BEFORE `post_actors` so a synchronous
+  // in-process reply always sees the full call record and cleans up `state_write_records`.
+  self.pending_calls.set(
+    id,
+    PendingCall::{ id: id, owner_id: resolved_owner, state_write_token: state_write_token, on_done: on_done },
+  )
+  match resolved_owner {
+    Some(oid) => {
+      let n = self.pending_calls_by_actor.get(oid).unwrap_or(0)
+      self.pending_calls_by_actor.set(oid, n + 1)
+      remove_int_first(self.retired_idle_order, oid)
+    }
+    None => ()
+  }
+  let ok = self.post_actors(
+    "call",
+    base_codec::json_int(id),
+    [
+      ("actor", base_codec::json_str(key)),
+      ("method", base_codec::json_str(method)),
+      ("args", base_codec::json_arr(args)),
+    ],
+  )
+  if !ok {
+    let _ = self.pending_calls.remove(id)
+    match state_write_token {
+      Some(tok) => self.cleanup_state_write_on_return(tok)
+      None => ()
+    }
+    match resolved_owner {
+      Some(oid) => {
+        self.dec_pending_call(oid)
+        self.maybe_prune_retired(oid)
+      }
+      None => ()
+    }
+    on_done(Ok(base_codec::json_null()))
+  }
+  id
+}
+
+// ---------------------------------------------------------------------------
+// All 38 Session Actor `call` Methods (`ActorShell` facade via `ActorsHost`)
+// ---------------------------------------------------------------------------
+
+pub fn ActorsHost::call_actor(
+  self : ActorsHost,
+  actor : ActorShell,
+  method : String,
+  args : Array[base_codec::Json],
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+  state_write_token : Option[Int] = None,
+) -> Int {
+  if actor.closed {
+    match state_write_token {
+      Some(tok) => self.cleanup_state_write_on_return(tok)
+      None => ()
+    }
+    on_done(Ok(base_codec::json_null()))
+    return 0
+  }
+  actor.sent = actor.sent + 1
+  self.call_raw(actor.key, method, args, Some(actor.instance_id), on_done, state_write_token=state_write_token)
+}
+
+pub fn ActorsHost::actor_adopt(self : ActorsHost, a : ActorShell, snap : base_codec::Json, taken : base_codec::Json, profile : String, sess_row : base_codec::Json, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "adopt", [snap, taken, base_codec::json_str(profile), sess_row], on_done)
+}
+pub fn ActorsHost::actor_cancel_retry(self : ActorsHost, a : ActorShell, thread : Int, seq : Int, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "cancelRetry", [base_codec::json_int(thread), base_codec::json_int(seq)], on_done)
+}
+pub fn ActorsHost::actor_changed(self : ActorsHost, a : ActorShell, restart : Bool, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "changed", [base_codec::json_bool(restart)], on_done)
+}
+pub fn ActorsHost::actor_clear(self : ActorsHost, a : ActorShell, say : Bool, read_back : Bool, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "clear", [base_codec::json_bool(say), base_codec::json_bool(read_back)], on_done)
+}
+pub fn ActorsHost::actor_compact(self : ActorsHost, a : ActorShell, say : Bool, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "compact", [base_codec::json_bool(say)], on_done)
+}
+pub fn ActorsHost::actor_cut_off_by_restart(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "cutOffByRestart", [], on_done)
+}
+pub fn ActorsHost::actor_evict(self : ActorsHost, a : ActorShell, force : Bool, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "evict", [base_codec::json_bool(force)], on_done)
+}
+pub fn ActorsHost::actor_go_on(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "goOn", [], on_done)
+}
+pub fn ActorsHost::actor_kick(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "kick", [], on_done)
+}
+pub fn ActorsHost::actor_notify(self : ActorsHost, a : ActorShell, text : String, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "notify", [base_codec::json_str(text)], on_done)
+}
+pub fn ActorsHost::actor_put_away(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "putAway", [], on_done)
+}
+pub fn ActorsHost::actor_reassign(self : ActorsHost, a : ActorShell, thread : Int, seq : Int, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "reassign", [base_codec::json_int(thread), base_codec::json_int(seq)], on_done)
+}
+pub fn ActorsHost::actor_retry_failed(self : ActorsHost, a : ActorShell, thread : Int, seq : Int, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "retryFailed", [base_codec::json_int(thread), base_codec::json_int(seq)], on_done)
+}
+pub fn ActorsHost::actor_snapshot(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "snapshot", [], on_done)
+}
+pub fn ActorsHost::actor_stop(self : ActorsHost, a : ActorShell, handed : Array[base_codec::Json], on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  let args = if handed.length() > 0 { [base_codec::json_arr(handed)] } else { [] }
+  self.call_actor(a, "stop", args, on_done)
+}
+pub fn ActorsHost::actor_warm(self : ActorsHost, a : ActorShell, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_actor(a, "warm", [], on_done)
+}
+
+// ---------------------------------------------------------------------------
+// Async `/mcp` `stateForTurn` / `node.stateWrite` (Invariant 6)
+// ---------------------------------------------------------------------------
+
+/// 38th Actor `call`: `stateForTurn(turnId, state, token)` with true async 30s pre-commit deadline,
+/// async timed `StateWriteBusy` retry, commit-boundary idempotency, and zero closure leaks (Invariant 6).
+/// - `on_http_status`: invoked immediately with `200` on SQLite COMMIT, or `503` on pre-commit
+///   deadline expiry, HTTP client disconnect, or unexpected worker exit.
+/// Returns `(call_id, state_write_token)`.
+pub fn ActorsHost::actor_state_for_turn(
+  self : ActorsHost,
+  a : ActorShell,
+  turn_id : String,
+  state : base_codec::Json,
+  commit_fn : (String, base_codec::Json) -> Result[Unit, RpcError],
+  on_http_status : (Int) -> Unit,
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+) -> (Int, Int) {
+  let token = self.alloc_state_write(a.instance_id)
+  let now = self.now()
+  let rec = StateWriteRecord::{
+    token: token,
+    actor_id: a.instance_id,
+    turn_id: turn_id,
+    state: state,
+    created_at_ms: now,
+    deadline_ms: now + MCP_STATE_WRITE_DEADLINE_MS,
+    retry_count: 0,
+    next_backoff_ms: STATE_WRITE_BUSY_INITIAL_MS,
+    retry_at_ms: None,
+    pending_rpc_reply: None,
+    on_http_status: on_http_status,
+    commit_fn: commit_fn,
+  }
+  self.state_write_records.set(token, rec)
+  let cid = self.call_actor(
+    a,
+    "stateForTurn",
+    [base_codec::json_str(turn_id), state, base_codec::json_int(token)],
+    on_done,
+    state_write_token=Some(token),
+  )
+  (cid, token)
+}
+
+/// Record a terminal `StateWriteOutcome` with FIFO eviction capped at `MAX_STATE_WRITE_OUTCOMES`.
+fn ActorsHost::record_state_write_outcome(
+  self : ActorsHost,
+  token : Int,
+  outcome : StateWriteOutcome,
+) -> Unit {
+  let existed = self.state_write_outcomes.contains(token)
+  self.state_write_outcomes.set(token, outcome)
+  if !existed {
+    self.state_write_outcome_order.push(token)
+    while self.state_write_outcome_order.length() - self.state_write_outcome_head > MAX_STATE_WRITE_OUTCOMES {
+      let evict = self.state_write_outcome_order[self.state_write_outcome_head]
+      self.state_write_outcome_head = self.state_write_outcome_head + 1
+      let _ = self.state_write_outcomes.remove(evict)
+    }
+    if self.state_write_outcome_head >= MAX_STATE_WRITE_OUTCOMES {
+      let kept : Array[Int] = []
+      for i in self.state_write_outcome_head..<self.state_write_outcome_order.length() {
+        kept.push(self.state_write_outcome_order[i])
+      }
+      self.state_write_outcome_order.clear()
+      for i in 0..<kept.length() {
+        self.state_write_outcome_order.push(kept[i])
+      }
+      self.state_write_outcome_head = 0
+    }
+  }
+}
+
+/// Unconditionally remove any still-pending `StateWriteRecord` when `stateForTurn` returns
+/// directly (e.g. `false` or error) without ever committing via `node.stateWrite` (Node `finally`).
+/// Does NOT fire `on_http_status(503)` because the caller already received the `stateForTurn`
+/// return value/error — preventing a spurious 503 when the 30s deadline later elapses.
+fn ActorsHost::cleanup_state_write_on_return(self : ActorsHost, token : Int) -> Unit {
+  match self.state_write_records.get(token) {
+    Some(rec) => {
+      let _ = self.state_write_records.remove(token)
+      self.unregister_state_write(rec.token, rec.actor_id)
+      match rec.pending_rpc_reply {
+        Some(reply_fn) => {
+          rec.pending_rpc_reply = None
+          reply_fn(Err(RpcError::simple("stateForTurn returned before stateWrite committed")))
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+/// Remove and finalize a `StateWriteRecord`, freeing its `commit_fn` / `on_http_status` closures
+/// immediately while recording the lightweight `StateWriteOutcome`.
+fn ActorsHost::finish_state_write_record(
+  self : ActorsHost,
+  rec : StateWriteRecord,
+  committed : Bool,
+  http_status : Int,
+) -> Unit {
+  let _ = self.state_write_records.remove(rec.token)
+  self.unregister_state_write(rec.token, rec.actor_id)
+  self.record_state_write_outcome(
+    rec.token,
+    StateWriteOutcome::{
+      committed: committed,
+      http_status: http_status,
+      retry_count: rec.retry_count,
+    },
+  )
+  (rec.on_http_status)(http_status)
+}
+
+/// Attempt a single non-blocking commit of `rec`. On `StateWriteBusy`, schedules an async retry
+/// at `now + next_backoff_ms` (NEVER busy-loops in the same tick!).
+fn ActorsHost::attempt_state_write_once(
+  self : ActorsHost,
+  rec : StateWriteRecord,
+  reply : (Result[base_codec::Json, RpcError]) -> Unit,
+) -> Unit {
+  let now = self.now()
+  if now >= rec.deadline_ms {
+    rec.retry_at_ms = None
+    rec.pending_rpc_reply = None
+    self.finish_state_write_record(rec, false, 503)
+    reply(Err(RpcError::state_write_timed_out()))
+    return
+  }
+  match (rec.commit_fn)(rec.turn_id, rec.state) {
+    Ok(_) => {
+      // COMMIT succeeded: MUST answer success and HTTP 200 OK — NEVER 503!
+      rec.retry_at_ms = None
+      rec.pending_rpc_reply = None
+      self.finish_state_write_record(rec, true, 200)
+      reply(Ok(base_codec::json_null()))
+    }
+    Err(err) => {
+      if !err.busy {
+        rec.retry_at_ms = None
+        rec.pending_rpc_reply = None
+        self.finish_state_write_record(rec, false, 503)
+        reply(Err(err))
+        return
+      }
+      rec.retry_count = rec.retry_count + 1
+      let step = rec.next_backoff_ms
+      let next = step * 2.to_int64()
+      rec.next_backoff_ms = if next > STATE_WRITE_BUSY_MAX_MS { STATE_WRITE_BUSY_MAX_MS } else { next }
+      let next_try = now + step
+      if next_try >= rec.deadline_ms {
+        rec.retry_at_ms = None
+        rec.pending_rpc_reply = None
+        self.finish_state_write_record(rec, false, 503)
+        reply(Err(RpcError::state_write_timed_out()))
+        return
+      }
+      // Schedule async retry — do NOT loop synchronously!
+      rec.retry_at_ms = Some(next_try)
+      rec.pending_rpc_reply = Some(reply)
+    }
+  }
+}
+
+/// Drive due asynchronous `StateWriteBusy` retries whose `retry_at_ms <= now_ms`.
+pub fn ActorsHost::pump_state_write_retries(self : ActorsHost, now_ms : Int64) -> Int {
+  let due_tokens : Array[Int] = []
+  let tokens = self.state_write_records.keys()
+  for i in 0..<tokens.length() {
+    let tok = tokens[i]
+    match self.state_write_records.get(tok) {
+      Some(rec) => {
+        match rec.retry_at_ms {
+          Some(at) => {
+            if now_ms >= at {
+              due_tokens.push(tok)
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  let mut ran = 0
+  for i in 0..<due_tokens.length() {
+    match self.state_write_records.get(due_tokens[i]) {
+      Some(rec) => {
+        match rec.pending_rpc_reply {
+          Some(reply) => {
+            rec.retry_at_ms = None
+            rec.pending_rpc_reply = None
+            ran = ran + 1
+            self.attempt_state_write_once(rec, reply)
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  ran
+}
+
+/// Expire any uncommitted `/mcp` `stateWrite` records whose 30s deadline has elapsed (Invariant 6).
+/// Immediately invokes `on_http_status(503)` and any pending `node.stateWrite` RPC reply with `timedOut`,
+/// and deletes the record to release all closures. Committed tokens are NEVER downgraded to 503.
+pub fn ActorsHost::check_state_write_deadlines(self : ActorsHost, now_ms : Int64) -> Array[Int] {
+  let expired_tokens : Array[Int] = []
+  let tokens = self.state_write_records.keys()
+  for i in 0..<tokens.length() {
+    let token = tokens[i]
+    match self.state_write_records.get(token) {
+      Some(rec) => {
+        if now_ms >= rec.deadline_ms {
+          expired_tokens.push(token)
+        }
+      }
+      None => ()
+    }
+  }
+  for i in 0..<expired_tokens.length() {
+    let tok = expired_tokens[i]
+    match self.state_write_records.get(tok) {
+      Some(rec) => {
+        let pending_reply = rec.pending_rpc_reply
+        rec.retry_at_ms = None
+        rec.pending_rpc_reply = None
+        self.finish_state_write_record(rec, false, 503)
+        match pending_reply {
+          Some(reply) => reply(Err(RpcError::state_write_timed_out()))
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  expired_tokens
+}
+
+/// Handle HTTP client disconnect on `/mcp` before `node.stateWrite` commits (Invariant 6).
+/// - If already committed (recorded in `state_write_outcomes`): returns `200`, never `503`.
+/// - If still pending: immediately terminates with `503`, rejects any pending RPC reply with `timedOut`,
+///   and deletes the record from `state_write_records`.
+pub fn ActorsHost::on_mcp_disconnect(self : ActorsHost, token : Int) -> Int {
+  match self.state_write_outcomes.get(token) {
+    Some(out) => return out.http_status
+    None => ()
+  }
+  match self.state_write_records.get(token) {
+    Some(rec) => {
+      let pending_reply = rec.pending_rpc_reply
+      rec.retry_at_ms = None
+      rec.pending_rpc_reply = None
+      self.finish_state_write_record(rec, false, 503)
+      match pending_reply {
+        Some(reply) => reply(Err(RpcError::state_write_timed_out()))
+        None => ()
+      }
+      503
+    }
+    None => 503
+  }
+}
+
+/// Fire all pending `after` timers whose `fire_at_ms <= now_ms`, posting `{"due": id}` for each.
+pub fn ActorsHost::fire_due_timers(self : ActorsHost, now_ms : Int64) -> Int {
+  let due_ids : Array[Int] = []
+  let ids = self.timers.keys()
+  for i in 0..<ids.length() {
+    let id = ids[i]
+    match self.timers.get(id) {
+      Some(t) => {
+        if t.fire_at_ms <= now_ms {
+          due_ids.push(id)
+        }
+      }
+      None => ()
+    }
+  }
+  for i in 0..<due_ids.length() {
+    let id = due_ids[i]
+    let _ = self.timers.remove(id)
+    let _ = self.post_due(id)
+  }
+  due_ids.length()
+}
+
+// ---------------------------------------------------------------------------
+// Inbound Frame Demultiplexing & Handling (`ActorsProgram.#said` / `#hear`)
+// ---------------------------------------------------------------------------

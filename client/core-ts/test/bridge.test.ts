@@ -110,6 +110,51 @@ test("interrupting_an_in_flight_iroh_bind_closes_its_handle_when_it_completes_la
   }
 });
 
+test("interrupting_an_in_flight_stream_open_or_accept_resets_it_when_it_completes_later", async () => {
+  const { dir, native, bridge } = shell();
+  const sent: { id: number; op: string; json: J }[] = [];
+  native.call = (id, op, json) => {
+    sent.push({ id, op, json: JSON.parse(json) });
+  };
+  try {
+    const bi = Effect.runFork(bridge.call("conn.openBi", { id: 1 }));
+    const uni = Effect.runFork(bridge.call("conn.openUni", { id: 1 }));
+    const acc = Effect.runFork(bridge.call("conn.acceptBi", { id: 1 }));
+    const accEnd = Effect.runFork(bridge.call("conn.acceptBi", { id: 1 }));
+    const biErr = Effect.runFork(bridge.call("conn.openBi", { id: 1 }));
+    const normal = Effect.runFork(bridge.call("conn.openBi", { id: 1 }));
+    assert.equal(sent.length, 6);
+    const [cBi, cUni, cAcc, cAccEnd, cBiErr, cNormal] = sent;
+
+    await run(Fiber.interrupt(bi));
+    await run(Fiber.interrupt(uni));
+    await run(Fiber.interrupt(acc));
+    await run(Fiber.interrupt(accEnd));
+    await run(Fiber.interrupt(biErr));
+
+    // Late success with a stream handle resets immediately so the peer does not see a silent zombie stream.
+    bridge.complete(cBi!.id, JSON.stringify({ id: 101 }), null, null);
+    bridge.complete(cUni!.id, JSON.stringify({ id: 102 }), null, null);
+    bridge.complete(cAcc!.id, JSON.stringify({ id: 103 }), null, null);
+    // Late { end: true } or error has no stream handle to reset.
+    bridge.complete(cAccEnd!.id, JSON.stringify({ end: true }), null, null);
+    bridge.complete(cBiErr!.id, null, "connection closed", null);
+    // Normal completion must not trigger an automatic reset.
+    bridge.complete(cNormal!.id, JSON.stringify({ id: 104 }), null, null);
+
+    assert.deepEqual((await run(Fiber.join(normal))).json, { id: 104 });
+    const resets = sent.filter((c) => c.op === "istream.reset");
+    assert.deepEqual(resets.map((c) => c.json), [
+      { id: 101, code: 0 },
+      { id: 102, code: 0 },
+      { id: 103, code: 0 },
+    ]);
+  } finally {
+    native.host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("secureGetMany_unpacks_sizes_and_bytes_and_falls_back_on_unsupported", async () => {
   const { dir, native, bridge, host } = shell();
   const a = new Uint8Array(32).fill(0x11);
@@ -296,25 +341,32 @@ test("a_core_on_the_bridge_signs_in_and_hears_the_cloud", async () => {
   const until = async (done: () => boolean) => {
     for (read(); !done(); read()) await native.heard();
   };
-  core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "accounts" } }));
-  core.receive(client, JSON.stringify({ id: 50, call: "auth.begin", params: { redirect_uri: "stillfail://auth/callback", return_to: "/" } }));
-  await until(() => answers.has(50));
-  const state = new URL(String(answers.get(50).url)).searchParams.get("state");
-  core.receive(client, JSON.stringify({ id: 51, call: "auth.complete", params: { query: `?code=code-alice&state=${state}` } }));
-  core.receive(client, JSON.stringify({ id: 2, subscribe: { topic: "workspace", workspace: "ws1" } }));
-  await until(() => (states.get(2) as J)?.name === "研发");
-  assert.deepEqual((states.get(1) as J[]).map((a) => a.email), ["alice@x.test"]);
-  // The events socket is open through the bridge: a rename the cloud tells of comes in.
-  await cloud.socketOpen();
-  cloud.workspaces.get("ws1")!.name = "研发部";
-  cloud.push({ type: "workspace", id: "ws1" });
-  await until(() => (states.get(2) as J)?.name === "研发部");
-  assert.equal((states.get(2) as J).name, "研发部");
-  assert.deepEqual(fatal, []);
-  for (const op of ["storage.get", "db.read", "fetch", "ws.open", "ws.next"]) assert.ok(native.calls.includes(op), op);
-  await cloud.close();
-  native.host.close();
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "accounts" } }));
+    core.receive(client, JSON.stringify({ id: 50, call: "auth.begin", params: { redirect_uri: "stillfail://auth/callback", return_to: "/" } }));
+    await until(() => answers.has(50));
+    const state = new URL(String(answers.get(50).url)).searchParams.get("state");
+    core.receive(client, JSON.stringify({ id: 51, call: "auth.complete", params: { query: `?code=code-alice&state=${state}` } }));
+    core.receive(client, JSON.stringify({ id: 2, subscribe: { topic: "workspace", workspace: "ws1" } }));
+    await until(() => (states.get(2) as J)?.name === "研发");
+    assert.deepEqual((states.get(1) as J[]).map((a) => a.email), ["alice@x.test"]);
+    // The events socket is open through the bridge: a rename the cloud tells of comes in.
+    await cloud.socketOpen();
+    cloud.workspaces.get("ws1")!.name = "研发部";
+    cloud.push({ type: "workspace", id: "ws1" });
+    await until(() => (states.get(2) as J)?.name === "研发部");
+    assert.equal((states.get(2) as J).name, "研发部");
+    assert.deepEqual(fatal, []);
+    for (const op of ["storage.get", "db.read", "fetch", "ws.open", "ws.next"]) assert.ok(native.calls.includes(op), op);
+  } finally {
+    try {
+      await core.close().catch((e) => console.error("bridge test core.close:", e));
+    } finally {
+      await cloud.close().catch((e) => console.error("bridge test cloud.close:", e));
+      native.host.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("a_file_picked_in_the_app_is_read_from_there_as_it_goes_up", async (t) => {
@@ -346,21 +398,28 @@ test("a_file_picked_in_the_app_is_read_from_there_as_it_goes_up", async (t) => {
   const until = async (done: () => boolean) => {
     for (read(); !done(); read()) await native.heard();
   };
-  await until(() => authConn > 0);
-  const auth = { conn: authConn, authGen };
-  core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "composer", key: "phone-1" } }));
-  // A picture: its size is read from its head too.
-  core.receive(client, JSON.stringify({ id: 2, call: "composer.add", params: { key: "phone-1", station: "ws/st", files: [{ id: "f1", name: "a.png", size: 3, blob: { hostFile: 7, size: 3, type: "image/png" } }] }, auth }));
-  // No such station here: it fails once its first part is read from the app.
-  await until(() => errors.has(2) || states.get(1)?.files?.[0]?.error != null);
-  assert.equal(errors.get(2), undefined);
-  // Named first (the station may have it already), read from the app as it goes (a picture's head before, for its size).
-  assert.ok(native.calls.indexOf("picked.hash") >= 0 && native.calls.indexOf("picked.hash") < native.calls.lastIndexOf("picked.read"));
-  assert.ok(native.picked.has(7), "a failed upload keeps its file, to go again");
-  core.receive(client, JSON.stringify({ id: 3, call: "composer.remove", params: { key: "phone-1", id: "f1" }, auth }));
-  await until(() => !native.picked.has(7));
-  native.host.close();
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    await until(() => authConn > 0);
+    const auth = { conn: authConn, authGen };
+    core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "composer", key: "phone-1" } }));
+    // A picture: its size is read from its head too.
+    core.receive(client, JSON.stringify({ id: 2, call: "composer.add", params: { key: "phone-1", station: "ws/st", files: [{ id: "f1", name: "a.png", size: 3, blob: { hostFile: 7, size: 3, type: "image/png" } }] }, auth }));
+    // No such station here: it fails once its first part is read from the app.
+    await until(() => errors.has(2) || states.get(1)?.files?.[0]?.error != null);
+    assert.equal(errors.get(2), undefined);
+    // Named first (the station may have it already), read from the app as it goes (a picture's head before, for its size).
+    assert.ok(native.calls.indexOf("picked.hash") >= 0 && native.calls.indexOf("picked.hash") < native.calls.lastIndexOf("picked.read"));
+    assert.ok(native.picked.has(7), "a failed upload keeps its file, to go again");
+    core.receive(client, JSON.stringify({ id: 3, call: "composer.remove", params: { key: "phone-1", id: "f1" }, auth }));
+    await until(() => !native.picked.has(7));
+  } finally {
+    try {
+      await core.close().catch((e) => console.error("bridge test core.close:", e));
+    } finally {
+      native.host.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test("a_file_held_whole_by_the_app_goes_up_from_the_bytes_beside_its_call", async (t) => {
@@ -390,22 +449,29 @@ test("a_file_held_whole_by_the_app_goes_up_from_the_bytes_beside_its_call", asyn
   const until = async (done: () => boolean) => {
     for (read(); !done(); read()) await native.heard();
   };
-  await until(() => authConn > 0);
-  const auth = { conn: authConn, authGen };
-  core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "composer", key: "mbui-1" } }));
-  // two files in one call, each its own run of the bytes
-  const sha = "a".repeat(64);
-  core.receive(client, JSON.stringify({ id: 2, call: "composer.add", params: { key: "mbui-1", station: "ws/st", files: [
-    { id: "f1", name: "a.txt", size: 3, blob: { hostBytes: [0, 3], type: "text/plain", sha256: sha } },
-    { id: "f2", name: "b.txt", size: 2, blob: { hostBytes: [3, 2], type: "text/plain" } },
-  ] }, auth }), bytes("abcde"));
-  // taken (no such station here: each fails as it goes up), never asked of the app
-  await until(() => errors.has(2) || (states.get(1)?.files?.length === 2 && states.get(1).files.every((f: J) => f.error != null)));
-  assert.equal(errors.get(2), undefined);
-  assert.deepEqual(states.get(1).files.map((f: J) => [f.id, f.size]), [["f1", 3], ["f2", 2]]);
-  assert.ok(!native.calls.some((c) => c.startsWith("picked.")));
-  native.host.close();
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    await until(() => authConn > 0);
+    const auth = { conn: authConn, authGen };
+    core.receive(client, JSON.stringify({ id: 1, subscribe: { topic: "composer", key: "mbui-1" } }));
+    // two files in one call, each its own run of the bytes
+    const sha = "a".repeat(64);
+    core.receive(client, JSON.stringify({ id: 2, call: "composer.add", params: { key: "mbui-1", station: "ws/st", files: [
+      { id: "f1", name: "a.txt", size: 3, blob: { hostBytes: [0, 3], type: "text/plain", sha256: sha } },
+      { id: "f2", name: "b.txt", size: 2, blob: { hostBytes: [3, 2], type: "text/plain" } },
+    ] }, auth }), bytes("abcde"));
+    // taken (no such station here: each fails as it goes up), never asked of the app
+    await until(() => errors.has(2) || (states.get(1)?.files?.length === 2 && states.get(1).files.every((f: J) => f.error != null)));
+    assert.equal(errors.get(2), undefined);
+    assert.deepEqual(states.get(1).files.map((f: J) => [f.id, f.size]), [["f1", 3], ["f2", 2]]);
+    assert.ok(!native.calls.some((c) => c.startsWith("picked.")));
+  } finally {
+    try {
+      await core.close().catch((e) => console.error("bridge test core.close:", e));
+    } finally {
+      native.host.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 const skip = loadAddon() === null ? "the mesh addon is not built here" : false;
@@ -489,11 +555,15 @@ test("bridgeIroh_caches_relay_access_map_across_conn_paths_and_invalidates_on_re
     assert.equal(conn.paths()[0]!.relay, "https://e2-new.test/");
     assert.equal(relayStatusCalls, 3);
 
-    // `networkChange` also invalidates the cached map.
+    // `networkChange` also invalidates the cached map (and forwards reconnectRelays only when true).
     statuses = [{ url: "https://r2.test/", connected: true, access: "https://e2-net.test/" }];
     await runner.run(ep.networkChange());
     assert.equal(conn.paths()[0]!.relay, "https://e2-net.test/");
     assert.equal(relayStatusCalls, 4);
+    statuses = [{ url: "https://r2.test/", connected: true, access: "https://e2-wake.test/" }];
+    await runner.run(ep.networkChange(true));
+    assert.equal(conn.paths()[0]!.relay, "https://e2-wake.test/");
+    assert.equal(relayStatusCalls, 5);
   } finally {
     runner.shutdown();
   }
@@ -539,6 +609,8 @@ test("bridgeIroh_wires_relay_control_ops_to_shell_and_refreshes_access_cache", a
     assert.equal(conn.paths()[0]!.relay, "https://e1-inserted.test/");
     assert.equal(relayStatusCalls, 2);
 
+    // With the device's relay token: given the shell beside the url.
+    await runner.run(ep.insertRelay!("https://r3.test/", "relay-token"));
     statuses = [{ url: "https://r1.test/", connected: true, access: "https://e1-removed.test/" }];
     await runner.run(ep.removeRelay!("https://r2.test/"));
     assert.equal(conn.paths()[0]!.relay, "https://e1-removed.test/");
@@ -548,6 +620,7 @@ test("bridgeIroh_wires_relay_control_ops_to_shell_and_refreshes_access_cache", a
     assert.deepEqual(relayCalls, [
       { op: "iroh.disabledRelays", arg: { id: 7, peer: "deadbeef", relays: ["https://r2.test/", "https://r3.test/"] } },
       { op: "iroh.insertRelay", arg: { id: 7, url: "https://r2.test/" } },
+      { op: "iroh.insertRelay", arg: { id: 7, url: "https://r3.test/", token: "relay-token" } },
       { op: "iroh.removeRelay", arg: { id: 7, url: "https://r2.test/" } },
     ]);
   } finally {

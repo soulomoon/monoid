@@ -24,7 +24,7 @@
 - **One account pool across every station.** Accounts signed in on every station in a workspace act as one pool. New chats pick a working account with the chosen model that resets soonest and has the most quota left. Per-account concurrency limits queue overflow, and accounts can fall back to API keys or Vertex AI. When a chat moves to another account, the agent reads its history back.
 - **One team, wherever you already talk.** Mention the bot in a Slack thread or a Feishu (Lark) group, bring a station's agents into a Comma Task, or start a chat in the app. Everyone in the workspace shares the same chats, stations, jobs, team skills, presets, and `MEMORY.md`. Share a single chat outside the workspace with an end-to-end encrypted read-only link.
 - **Computers that work as one.** Stations run on macOS, Linux, Windows, and Docker. Agents run tasks and open chats on other stations, syncing only changed files, and borrow profiles and skills across the mesh. Add task-only stations (**rigs**) for owner-approved compute, attach Google Colab GPU sandboxes, or migrate chats and accounts live between stations.
-- **Your machine and devices, from anywhere.** Browse and share files, view and drive a station's desktop or browser, open remote terminals (beta), or complete a CLI sign-in from a card in the app. Attach USB devices via adb, serial ports (macOS and Linux), or network devices, or lend your Android phone so agents test on a virtual screen while you keep using it.
+- **Your machine and devices, from anywhere.** Browse and share files, view and drive a station's desktop or browser, open remote terminals, or complete a CLI sign-in from a card in the app. Attach USB devices via adb, serial ports (macOS and Linux), or network devices, or lend your Android phone so agents test on a virtual screen while you keep using it.
 - **Persistent sessions and backups.** Each chat keeps its working directory, history, and memory. Builds, watches, scheduled jobs, and web previews keep running after a turn ends and report back when done. Chats copy automatically to two other workspace stations over the encrypted mesh (stored there unencrypted, so a station can go on with one chat of a station that does not answer), and optionally to your own R2/S3 bucket with end-to-end encryption.
 - **Peer to peer, local-first.** Clients connect to stations over [iroh](https://github.com/n0-computer/iroh), directly on the local network or through an end-to-end encrypted relay, with no inbound ports or VPNs. Conversations and files stay on your stations, never in the cloud database.
 - **Optional safe mode and credential vault.** Turn on safe mode so members, devices, and stations require signatures from trusted devices. The cloud alone cannot grant access. An encrypted vault holds API keys and website logins and releases them to an agent only after a person approves.
@@ -90,20 +90,19 @@ Free for now. Agents use your own subscriptions or API keys.
 
 - **Station (`station/`).** TypeScript on bundled Node with prebuilt native parts (Rust launcher, runner, mesh, and screen, plus Swift Helper on macOS) and a MoonBit reader/builder. It keeps agent sessions alive across restarts, connects outbound to Slack, Feishu, and Comma, and stores chats in local SQLite. Nothing reaches a station from outside except over the encrypted iroh mesh.
 - **Workspace and cloud (`cloud/`).** A workspace groups people and stations. The cloud (Cloudflare Workers or self-hosted `workerd`) is the account system and nothing else: accounts, workspaces, member credentials, station registry, and encrypted relays. Chat content never passes through its database.
-- **Clients (`apps/mbui/`, `client/core-ts/`).** One cross-platform app for Android, iOS, macOS, Windows, Linux, and the web, built in MoonBit on `libs/ui` (`ui.monoid`). Every client shares the TypeScript client core (`client/core-ts/`), which caches workspace state locally and syncs with stations over the mesh.
+- **Clients (`pion/app/`, `pion/ui/`, `client/core-ts/`).** One cross-platform app for Android, iOS, macOS, Windows, Linux, and the web, written in Pion on `AFK-surf/invar`. Every client shares the TypeScript client core (`client/core-ts/`), which caches workspace state locally and syncs with stations over the mesh.
 
 ## Repository
 
 | Path | Contents |
 | --- | --- |
-| `station/` | Station daemon (agent runtimes, Slack/Feishu/Comma, jobs, files, screens, vault), native parts (`station/native/`), MoonBit reader (`station/mb/`), and Docker setup (`station/docker/`) |
-| `client/` | Shared client core (`core-ts/`), Rust native shell (`shell/`), browser iroh (`iroh-wasm/`), and translations (`i18n/`) |
-| `apps/mbui/` | Cross-platform app (Android, iOS, macOS, Windows, Linux, web) built on `libs/ui` ([README](apps/mbui/README.md)) |
+| `station/` | Station daemon (agent runtimes, Slack/Feishu/Comma, jobs, files, screens, vault), native parts (`station/native/`), Pion reader (`pion/station/`), and Docker setup (`station/docker/`) |
+| `client/` | Shared client core (`core-ts/`), its Hermes host (`hermes-host/`), Rust native shell (`shell/`), browser iroh (`iroh-wasm/`), and translations (`i18n/`) |
 | `apps/extension/` | Chrome and Edge extension to send browser pages, links, and selections to a chat ([README](apps/extension/README.md)) |
-| `libs/` | `ui` (mbui framework and component library), `comma-ui`, `base` (MoonBit base), `client-core`, and `mesh-transport` |
-| `pion/` | Active Pion migration workspaces (`app`, `station`, `ui`, `client-core`, `rules`, `base`, `tools`) |
-| `web/` | Web host for the mbui app plus sign-in, share, preview, and admin pages |
-| `website/` | Official sites: [monoid.build](https://monoid.build) and [ui.monoid.build](https://ui.monoid.build) |
+| `libs/` | `base` (MoonBit base), `client-core`, and `mesh-transport` |
+| `pion/` | Pion workspaces: the cross-platform app (`app`, Android, iOS, macOS, Windows, Linux, web) and its component library (`ui`), `station`, `client-core`, `rules`, `base`, `tools` |
+| `web/` | Web host for the app plus sign-in, share, preview, and admin pages |
+| `website/` | Official site: [monoid.build](https://monoid.build) |
 | `cloud/` | Accounts, workspaces, relays, releases on Cloudflare Workers, and [self-hosted `workerd`](cloud/selfhost/README.md) |
 | `rules/` | Shared lock and vault verification rules for station, cloud, and core (MoonBit compiled to JS, plus Tamarin protocol model) |
 | `shared/` | Shared TypeScript modules (locks, deltas, release signing, rules runtime) |

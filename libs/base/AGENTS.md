@@ -1,11 +1,12 @@
 # Working in the base (for agents)
 
-The first of the base in MoonBit: what a client's core stands on where the core is MoonBit, written once and shared (the user, 2026-11-14: still.fail's own core moves to MoonBit, 「以后 still fail 也会切 mb」, a module written once for both sides, 「这样两边共用」). A moon module of its own, `base`, taking mbui's `effect` as a member of its workspace (`moon.work`); `effect` stays in mbui.
+The first of the base in MoonBit: what a client's core stands on where the core is MoonBit, written once and shared (the user, 2026-11-14: still.fail's own core moves to MoonBit, 「以后 still fail 也会切 mb」, a module written once for both sides, 「这样两边共用」). A moon module of its own, `base`, alone in its workspace (`moon.work`), with the fibers and effects it runs on (`src/effect`, and `src/halt`, which it imports) among its packages.
 
 Narrower rules: `src/shell/AGENTS.md` (the shell's binding), `src/mesh/AGENTS.md` (what the mesh gives a program, what is left to the shells, fibers and shell lifetimes).
 
 ## Its parts
 
+- `src/effect`: fibers, scopes, queues, races and the services a program gives them (`@effect`), on which every package here runs; `src/halt`: what a process stopping writes out first.
 - `src/shell`: the Rust shell's binding (`client/shell`, via its C interface) for a program on `@effect`, natively and on js, with `Shell::stood_in` for tests (`src/shell/AGENTS.md`).
 - `src/sql`: SQLite in the shell, asked synchronously (`sql.*`, `Shell::ask`): `Sql` (open, attach, exec, run, all, close), `Burst` (one writer's transaction: `BEGIN IMMEDIATE` at its first write, committed once, none if nothing written, `in_tx` rolls back what raised), `query_in_chunks` (one statement per `chunk_most` keys, each key once, none for none), the `col_*` readers. The schema is its program's.
 - `src/scheduler`: one lane of requests to a peer, most urgent first (as `client/core-ts/src/sync/scheduler.ts`): urgent in `width` plus `urgent_room`, shown in `width`, background one at a time behind them and any request in sight (`foreground_begin`), idle alone and told to give way (`Preempt`) when anything above background is asked; background waits for an idle step to end. A task runs in the asking fiber (`Scheduler::run`); interrupted, a `defer` frees its place or slot.
@@ -19,8 +20,7 @@ Narrower rules: `src/shell/AGENTS.md` (the shell's binding), `src/mesh/AGENTS.md
 ## It knows no program
 
 - Not still.fail's app, station or cloud, nor any application. Everything program-specific comes in through `Options` (`Binding`: lookup, protocols taken, relay entries), `Mesh::link` (`scope`), `Mesh::drop_link` (`reason`) and `Shell::start`.
-- `scripts/mb-base.ts` (`scripts/check.sh`) allows imports only of its own packages, `mbui/effect` and MoonBit's core, and no line under `src/` naming `still.fail` or application words (`member`, `conversation`, `im`). Legacy exceptions in `NAMED` (`sf_shell_start`, …) only shrink: never add a name chosen here; ask the owner before adding an external symbol. The script counts what is there, so that the table only falls is this file's rule: a count is raised or entry added only by the change that needs it, saying what removes it.
-- The station's MoonBit programs keep their own host binding (`station/mb/src/host`) until moved whole: they take the shell-free packages (`src/hash`, `src/net`), never `src/shell`, whose `shell.c` binds C symbols that `station/mb/src/host/host.c` binds too.
+- `scripts/mb-base.ts` (`scripts/check.sh`) allows imports only of its own packages and MoonBit's core, and no line under `src/` naming `still.fail` or application words (`member`, `conversation`, `im`). Legacy exceptions in `NAMED` (`sf_shell_start`, …) only shrink: never add a name chosen here; ask the owner before adding an external symbol. The script counts what is there, so that the table only falls is this file's rule: a count is raised or entry added only by the change that needs it, saying what removes it.
 - Every suberror here shows as words for people (`impl Show`, own or derived), never package path and constructor: `scripts/mb-base.ts` refuses one that does not.
 
 ## What is checked here, and what is not
@@ -31,5 +31,5 @@ Narrower rules: `src/shell/AGENTS.md` (the shell's binding), `src/mesh/AGENTS.md
 
 ## Working here
 
-- Never run `moon check` or `moon info` on the whole workspace (it rewrites `mbui`'s `.mbti` files). Check and test by package: `moon check --target native src/mesh` (and `--target js`), `moon test --target native src/wire`. Committed `pkg.generated.mbti` files are from `native`.
-- A compiler warning is an error or off (`moon.mod`'s `warnings`, as `libs/ui`).
+- Check and test by package, writing no interface where `scripts/check.sh` does: `moon check --target native src/mesh` (and `--target js`), `moon test --target native src/wire`. Committed `pkg.generated.mbti` files are from `native`.
+- A compiler warning is an error or off (`moon.mod`'s `warnings`).

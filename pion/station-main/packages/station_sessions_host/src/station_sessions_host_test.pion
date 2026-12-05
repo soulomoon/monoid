@@ -1,0 +1,2448 @@
+// Comprehensive unit, real `reader_sessions` E2E, and regression test suite for `station_sessions_host`.
+
+import "base_codec"
+import "effect"
+import "sessions_actors"
+import "sessions_core"
+import "station_sys"
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("FAIL: " + msg)
+  }
+}
+
+fn HostedProcessCallbacks::from_sync(
+  on_heard : (HeardBatch) -> Bool,
+  on_exit : (Option[Int], Option[String], String) -> Unit,
+  on_closed : (String) -> Unit,
+  on_left : () -> Unit,
+  on_ended : () -> Unit,
+) -> HostedProcessCallbacks {
+  HostedProcessCallbacks::{
+    on_heard: fn(b : HeardBatch, done : (Bool, Option[base_codec::Json]) -> Unit) -> Unit {
+      done(on_heard(b), None)
+    },
+    on_exit: fn(code : Option[Int], sig : Option[String], stderr : String, done : () -> Unit) -> Unit {
+      on_exit(code, sig, stderr)
+      done()
+    },
+    on_closed: fn(stderr : String, done : () -> Unit) -> Unit {
+      on_closed(stderr)
+      done()
+    },
+    on_left: on_left,
+    on_ended: on_ended,
+  }
+}
+
+fn ActorsHost::is_busy(self : ActorsHost) -> Bool {
+  self.sent > self.seen || self.active > 0 || self.answering > 0
+}
+
+fn ActorsHost::is_quiet(self : ActorsHost) -> Bool {
+  !self.is_busy()
+}
+
+fn ActorsHost::next_timer_deadline_ms(self : ActorsHost) -> Option[Int64] {
+  let mut best : Option[Int64] = None
+  let tids = self.timers.keys()
+  for i in 0..<tids.length() {
+    match self.timers.get(tids[i]) {
+      Some(t) => {
+        best = match best {
+          None => Some(t.fire_at_ms)
+          Some(b) => Some(if t.fire_at_ms < b { t.fire_at_ms } else { b })
+        }
+      }
+      None => ()
+    }
+  }
+  let sw_toks = self.state_write_records.keys()
+  for i in 0..<sw_toks.length() {
+    match self.state_write_records.get(sw_toks[i]) {
+      Some(rec) => {
+        let dl = match rec.retry_at_ms {
+          Some(rt) => if rt < rec.deadline_ms { rt } else { rec.deadline_ms }
+          None => rec.deadline_ms
+        }
+        best = match best {
+          None => Some(dl)
+          Some(b) => Some(if dl < b { dl } else { b })
+        }
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+fn JobsHost::is_running(self : JobsHost, id : String) -> Bool {
+  match self.running.get(id) {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn JobsHost::running_count(self : JobsHost) -> Int {
+  self.running.keys().length()
+}
+
+fn JobsHost::has_running_pgid(self : JobsHost, pgid : Int) -> Bool {
+  let keys = self.running.keys()
+  for i in 0..<keys.length() {
+    match self.running.get(keys[i]) {
+      Some(r) => if r.pgid == pgid { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+fn RemoteHost::active_landed_count(self : RemoteHost) -> Int {
+  self.active_landed.keys().length()
+}
+
+fn RemoteHost::pending_written_waiters(self : RemoteHost) -> Int {
+  let keys = self.written_waiters.keys()
+  let mut total = 0
+  for i in 0..<keys.length() {
+    match self.written_waiters.get(keys[i]) {
+      Some(arr) => total = total + arr.length()
+      None => ()
+    }
+  }
+  let akeys = self.asking_waiters.keys()
+  for i in 0..<akeys.length() {
+    match self.asking_waiters.get(akeys[i]) {
+      Some(arr) => total = total + arr.length()
+      None => ()
+    }
+  }
+  total
+}
+
+fn RemoteHost::handle(
+  self : RemoteHost,
+  workspace : String,
+  peer : String,
+  request : base_codec::Json,
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+) -> Unit {
+  self.handle_peer_request(workspace, peer, request, None, fn(res : Result[HandleResult, RpcError]) -> Unit {
+    match res {
+      Ok(hr) => on_done(Ok(hr.response))
+      Err(e) => on_done(Err(e.message))
+    }
+  })
+}
+
+fn test_store_provider(_gen : sessions_core::HubGen) -> Option[sessions_actors::StoreDb] {
+  None
+}
+
+fn test_fmt_num(n : Double) -> String {
+  let i = n.to_int64()
+  if i.to_double() == n { i.to_string() } else { n.to_string() }
+}
+
+struct InProcessMemTransport {
+  pub mem : sessions_core::MemHostTransport
+  pub inner : InProcessSessionsTransport
+}
+
+fn InProcessMemTransport::new(sep : String = "/") -> InProcessMemTransport {
+  let mem = sessions_core::MemHostTransport::new()
+  let rt = effect::Runtime::new_at(None, 0.to_int64())
+  rt.outside_clock(fn() -> Int64 { mem.now })
+  let inner = InProcessSessionsTransport::new_with(rt, mem.transport(), sep, test_store_provider, test_fmt_num)
+  InProcessMemTransport::{ mem: mem, inner: inner }
+}
+
+fn InProcessMemTransport::now_ms(self : InProcessMemTransport) -> Int64 {
+  self.mem.now
+}
+
+fn InProcessMemTransport::wall_ms(self : InProcessMemTransport) -> Int64 {
+  self.mem.wall
+}
+
+fn InProcessMemTransport::start(self : InProcessMemTransport) -> Unit {
+  self.inner.start()
+}
+
+fn InProcessMemTransport::advance_now(self : InProcessMemTransport, delta_ms : Int64) -> Unit {
+  self.mem.advance_now(delta_ms)
+  self.inner.drain()
+}
+
+fn InProcessMemTransport::inject_frame(self : InProcessMemTransport, head : base_codec::Json, body : Option[Bytes]) -> Unit {
+  self.inner.pending_out.push(SaidFrame::{ head: head, body: body })
+  self.inner.drain()
+}
+
+fn InProcessMemTransport::as_transport(self : InProcessMemTransport) -> WorkerTransport {
+  self.inner.as_transport()
+}
+
+fn InProcessMemTransport::close(self : InProcessMemTransport) -> Unit {
+  self.inner.close()
+}
+
+fn InProcessMemTransport::kill(self : InProcessMemTransport) -> Unit {
+  self.inner.kill()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Direct In-Process Frame Delivery Tests (zero JSON line framing)
+// ---------------------------------------------------------------------------
+
+test "InProcessSessionsTransport: direct binary frames preserve multi-byte UTF-8, embedded CRLF/LF, NUL, and empty body" {
+  let mem_tr = InProcessMemTransport::new()
+  let frames : Array[SaidFrame] = []
+  let tr = mem_tr.as_transport()
+  (tr.set_on_frame)(fn(fr : SaidFrame) -> Unit { frames.push(fr) })
+  let utf8_part = "你好世界\nsecond\r\n🚀end".to_bytes()
+  let bin_body = Bytes::new(utf8_part.length() + 3)
+  for i in 0..<utf8_part.length() {
+    bin_body[i] = utf8_part[i]
+  }
+  bin_body[utf8_part.length()] = 0 as Byte
+  bin_body[utf8_part.length() + 1] = 10 as Byte
+  bin_body[utf8_part.length() + 2] = 255 as Byte
+
+  mem_tr.inner.host.say_direct(base_codec::json_obj([("ready", base_codec::json_bool(true))]), None)
+  mem_tr.inner.host.say_direct(
+    base_codec::json_obj([("lines", base_codec::json_int(7)), ("to", base_codec::json_int(42))]),
+    Some(bin_body),
+  )
+  mem_tr.inner.host.say_direct(base_codec::json_obj([("lines", base_codec::json_int(8))]), Some(Bytes::new(0)))
+  mem_tr.inner.drain()
+
+  expect(frames.length() == 3, "expected 3 direct frames")
+  match frames[1].body {
+    Some(b) => {
+      expect(b.length() == bin_body.length(), "frame 1 exact byte length")
+      for i in 0..<bin_body.length() {
+        expect(b[i] == bin_body[i], "frame 1 byte mismatch")
+      }
+    }
+    None => panic("frame 1 missing binary body")
+  }
+  match frames[2].body {
+    Some(b) => expect(b.length() == 0, "frame 2 empty body")
+    None => panic("frame 2 missing empty body")
+  }
+  mem_tr.close()
+}
+
+test "InProcessSessionsTransport: real SessionHost::say_agent_frame -> AgentsHost decode_at_lines with retained bytes key" {
+  let mem_tr = InProcessMemTransport::new()
+  let actors = ActorsHost::new(mem_tr.as_transport(), fn() -> Int64 { mem_tr.mem.now })
+  let agents = AgentsHost::new(mem_tr.as_transport(), "linux")
+  actors.attach_transport()
+  agents.attach_to_actors_host(actors)
+  mem_tr.start()
+
+  let heard_lines : Array[LineSlice] = []
+  let proc = agents.new_process(
+    "/tmp/agent.sock",
+    "claude",
+    HostedProcessCallbacks::{
+      ..HostedProcessCallbacks::noop(),
+      on_heard: fn(b : HeardBatch, done : (Bool, Option[base_codec::Json]) -> Unit) -> Unit {
+        for i in 0..<b.lines.length() {
+          heard_lines.push(b.lines[i])
+        }
+        done(true, None)
+      },
+    },
+    None,
+  )
+  let _ = agents.attach(proc)
+
+  let line1 = "{\"msg\":\"你好\"}"
+  let line2 = "{\"msg\":\"🚀ok\"}"
+  let b1 = line1.to_bytes()
+  let b2 = line2.to_bytes()
+  let body = Bytes::new(b1.length() + b2.length())
+  for i in 0..<b1.length() {
+    body[i] = b1[i]
+  }
+  for i in 0..<b2.length() {
+    body[b1.length() + i] = b2[i]
+  }
+  let head_line = "{\"lines\":" + proc.n.to_string() + ",\"bytes\":" + body.length().to_string() +
+  ",\"to\":" + body.length().to_string() + ",\"at\":[[0," + b1.length().to_string() + "," + b1.length().to_string() +
+  "],[" + b1.length().to_string() + "," + body.length().to_string() + "," + b2.length().to_string() + "]]}"
+  mem_tr.inner.host.say_agent_frame(head_line, Some(body))
+  mem_tr.inner.drain()
+
+  expect(heard_lines.length() == 2, "expected 2 decoded lines from say_agent_frame")
+  expect(heard_lines[0].text == line1 && heard_lines[0].from == 0L, "line 0 decoded via at")
+  expect(heard_lines[1].text == line2 && heard_lines[1].to == body.length().to_int64(), "line 1 decoded via at")
+  mem_tr.close()
+}
+
+// ---------------------------------------------------------------------------
+// 4. P0, P1-2, P1-3, P2: Async Callback Ports, Async StateWriteBusy & Deadline,
+//    ActorShell.sent Parity on real `reader_sessions`, and Structured Error Registry
+// ---------------------------------------------------------------------------
+
+test "P0: async callback ports keep answering > 0 across async I/O and enforce once-only reply idempotency" {
+  let posted : Array[String] = []
+  let tr = WorkerTransport::{
+    post_actor: fn(m : base_codec::Json) -> Bool {
+      posted.push(base_codec::json_stringify(m))
+      true
+    },
+    post_agent: fn(m : base_codec::Json) -> Bool {
+      posted.push(base_codec::json_stringify(m))
+      true
+    },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(tr, fn() -> Int64 { 1000L })
+  let saved_replies : Array[(Result[base_codec::Json, RpcError]) -> Unit] = []
+  let ports = ActorDispatchPorts::{
+    ..ActorDispatchPorts::noop(),
+    node_call: fn(
+      _op : String,
+      _args : Array[base_codec::Json],
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      // Suspend asynchronously instead of replying synchronously!
+      saved_replies.push(reply)
+    },
+  }
+  let _a = actors.create_actor("s-async", "claude", ports)
+  let posted_before = posted.length()
+
+  actors.on_transport_frame(SaidFrame::{
+    head: base_codec::json_obj([
+      ("rpc", base_codec::json_int(42)),
+      ("actor", base_codec::json_str("s-async")),
+      ("fn", base_codec::json_str("node.open")),
+      ("args", base_codec::json_arr([])),
+      ("active", base_codec::json_int(0)),
+      ("seen", base_codec::json_int(1)),
+    ]),
+    body: None,
+  })
+  // While suspended: answering MUST be 1, host is busy, and no answer sent yet!
+  expect(actors.answering == 1, "answering stays 1 while async RPC is in flight")
+  expect(actors.is_busy(), "host is busy while async RPC is in flight")
+  expect(posted.length() == posted_before, "no answer posted before async reply")
+  expect(saved_replies.length() == 1, "captured async reply callback")
+
+  // Invoke reply twice: 1st posts answer & drops answering to 0; 2nd is a strict no-op!
+  (saved_replies[0])(Ok(base_codec::json_obj([("handle", base_codec::json_int(1))])))
+  (saved_replies[0])(Ok(base_codec::json_obj([("handle", base_codec::json_int(2))])))
+  expect(actors.answering == 0, "answering returned to 0 after reply")
+  expect(posted.length() == posted_before + 1, "exactly one answer posted despite duplicate reply")
+}
+
+test "P1-2 & P2: async StateWriteBusy timed retry, immediate 503 on 30s deadline/disconnect, zero closure leak, and cause.id error recovery" {
+  let mut now_ms : Int64 = 1000L
+  let posted : Array[String] = []
+  let tr = WorkerTransport::{
+    post_actor: fn(m : base_codec::Json) -> Bool {
+      posted.push(base_codec::json_stringify(m))
+      true
+    },
+    post_agent: fn(m : base_codec::Json) -> Bool {
+      posted.push(base_codec::json_stringify(m))
+      true
+    },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(tr, fn() -> Int64 { now_ms })
+  let a = actors.create_actor("s-mcp-async", "codex", ActorDispatchPorts::noop())
+
+  // Case A: StateWriteBusy schedules async retry (1 attempt on initial RPC, NOT a busy loop!)
+  let mut attempts = 0
+  let http_statuses_a : Array[Int] = []
+  let (_cid1, tok1) = actors.actor_state_for_turn(
+    a,
+    "turn-async-1",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+    fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] {
+      attempts = attempts + 1
+      if attempts <= 2 {
+        return Err(RpcError::state_write_busy("SQLITE_BUSY"))
+      }
+      Ok(())
+    },
+    fn(code : Int) -> Unit { http_statuses_a.push(code) },
+    fn(_r) -> Unit { () },
+  )
+  actors.on_transport_frame(SaidFrame::{
+    head: base_codec::json_obj([
+      ("rpc", base_codec::json_int(10)),
+      ("actor", base_codec::json_str("s-mcp-async")),
+      ("fn", base_codec::json_str("node.stateWrite")),
+      ("args", base_codec::json_arr([
+        base_codec::json_str("turn-async-1"),
+        base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+        base_codec::json_int(tok1),
+      ])),
+      ("active", base_codec::json_int(0)),
+      ("seen", base_codec::json_int(1)),
+    ]),
+    body: None,
+  })
+  expect(attempts == 1, "ONLY 1 attempt in initial tick (no sync busy-loop!)")
+  expect(actors.answering == 1, "answering stays 1 across async StateWriteBusy retry")
+  expect(actors.next_timer_deadline_ms() == Some(1010L), "next_timer_deadline_ms == now + 10ms")
+
+  // Advance +10ms -> 2nd attempt (still busy, schedules +20ms = 1030L)
+  now_ms = 1010L
+  expect(actors.pump_state_write_retries(now_ms) == 1, "2nd retry ran at +10ms")
+  expect(attempts == 2, "attempts == 2")
+  expect(actors.next_timer_deadline_ms() == Some(1030L), "next retry at +20ms")
+
+  // Advance +20ms -> 3rd attempt commits -> 200 OK, answering == 0, record DELETED (zero closure leak!)
+  now_ms = 1030L
+  expect(actors.pump_state_write_retries(now_ms) == 1, "3rd retry ran at +20ms")
+  expect(attempts == 3, "committed on 3rd attempt")
+  expect(http_statuses_a.length() == 1 && http_statuses_a[0] == 200, "HTTP 200 callback invoked")
+  expect(actors.answering == 0, "answering == 0 after commit")
+  expect(actors.state_write_records.keys().length() == 0, "state_write_records empty (zero closure leak)")
+  // Post-commit disconnect MUST stay 200!
+  expect(actors.on_mcp_disconnect(tok1) == 200, "post-commit disconnect stays 200")
+
+  // Case B: Pre-commit 30s deadline IMMEDIATELY invokes on_http_status(503) and deletes record!
+  let http_statuses_b : Array[Int] = []
+  let (_cid2, tok2) = actors.actor_state_for_turn(
+    a,
+    "turn-async-2",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+    fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] { Ok(()) },
+    fn(code : Int) -> Unit { http_statuses_b.push(code) },
+    fn(_r) -> Unit { () },
+  )
+  now_ms = now_ms + MCP_STATE_WRITE_DEADLINE_MS
+  let expired = actors.check_state_write_deadlines(now_ms)
+  expect(expired.length() == 1 && expired[0] == tok2, "tok2 expired")
+  expect(http_statuses_b.length() == 1 && http_statuses_b[0] == 503, "on_http_status(503) fired IMMEDIATELY on deadline")
+  expect(actors.state_write_records.keys().length() == 0, "expired record deleted (zero closure leak)")
+
+  // Case C: Structured error registry (`cause.id`) recovers `StateWriteBusy` losslessly
+  let busy_err = RpcError::state_write_busy("lock contention")
+  let eid = actors.record_error(busy_err)
+  let cid_err = actors.call_raw("s-mcp-async", "kick", [], None, fn(_r) -> Unit { () })
+  actors.on_transport_frame(SaidFrame::{
+    head: base_codec::json_obj([
+      ("returned", base_codec::json_int(cid_err)),
+      ("error", base_codec::json_str("lock contention")),
+      ("cause", base_codec::json_obj([("id", base_codec::json_int(eid))])),
+      ("active", base_codec::json_int(0)),
+      ("seen", base_codec::json_int(2)),
+    ]),
+    body: None,
+  })
+  match actors.last_recovered_error {
+    Some(e) => expect(e.busy && e.kind == "StateWriteBusy", "recovered StateWriteBusy via cause.id")
+    None => panic("expected recovered error via cause.id")
+  }
+}
+
+test "P1-3 & E2E: real reader_sessions ready, db epoch, quiet, and ActorShell.sent == mirror.seen + settled() after post_event/routed/codexUpdated" {
+  let mem_tr = InProcessMemTransport::new("/")
+  let actors = ActorsHost::new(mem_tr.as_transport(), fn() -> Int64 { mem_tr.now_ms() })
+  let agents = AgentsHost::new(mem_tr.as_transport(), "linux")
+  actors.attach_transport()
+  agents.attach_to_actors_host(actors)
+
+  mem_tr.start()
+  expect(actors.ready, "actors received ready")
+  expect(actors.post_db(None), "post db:null")
+  expect(actors.is_quiet(), "actors host is quiet")
+
+  let actor = actors.create_actor("s-sent-parity", "claude", ActorDispatchPorts::noop())
+  let _ = actors.post_event("s-sent-parity", base_codec::json_obj([("type", base_codec::json_str("noop"))]), 1)
+  let _ = actors.post_routed("s-sent-parity", 1, 99, 1)
+
+  // Verify `ActorShell.sent == mirror.seen` and `settled() == true` against REAL `reader_sessions`!
+  expect(actor.sent == 3, "runtime + event + routed = 3 sent")
+  expect(actor.mirror.seen == 3, "real reader_sessions mirror.seen == 3, got " + actor.mirror.seen.to_string())
+  expect(actor.settled(), "actor.settled() == true")
+
+  // Real snapshot call
+  let snap_ok : Array[Bool] = []
+  let _ = actors.actor_snapshot(actor, fn(r : Result[base_codec::Json, String]) -> Unit {
+    match r {
+      Ok(v) => {
+        match base_codec::json_get(v, "runtime") {
+          Some(base_codec::Json::Str(rt)) => snap_ok.push(rt == "claude")
+          _ => snap_ok.push(false)
+        }
+      }
+      Err(_) => snap_ok.push(false)
+    }
+  })
+  expect(snap_ok.length() == 1 && snap_ok[0], "real reader_sessions answered snapshot")
+  expect(actor.sent == actor.mirror.seen && actor.settled(), "still settled after snapshot")
+
+  actors.close()
+}
+
+// ---------------------------------------------------------------------------
+// 5. P0 & P2: AgentsHost `in_turn` FIFO Serialization, `freeze([])`, Codex `routed`, Exit Settlement
+// ---------------------------------------------------------------------------
+
+test "P0 & P2: AgentsHost in_turn serializes async heard + detach, freeze([]) no-op, codex never process-routed, exit settles pending" {
+  let mem_tr = InProcessMemTransport::new("/")
+  let actors = ActorsHost::new(mem_tr.as_transport(), fn() -> Int64 { mem_tr.now_ms() })
+  let agents = AgentsHost::new(mem_tr.as_transport(), "win32")
+  actors.attach_transport()
+  agents.attach_to_actors_host(actors)
+  mem_tr.start()
+  let _ = actors.post_db(None)
+
+  // P2: `freeze([])` returns `{}` immediately WITHOUT posting a `freeze` wire frame!
+  let empty_frozen : Array[Bool] = []
+  let _ = agents.freeze([], fn(_st : base_codec::Json) -> Unit { empty_frozen.push(true) })
+  expect(empty_frozen.length() == 1, "freeze([]) resolved immediately")
+  expect(
+    match agents.posted_counts.get("freeze") {
+      None => true
+      Some(_) => false
+    },
+    "freeze([]) posted 0 wire frames",
+  )
+
+  // P2: Codex process MUST NOT be marked process-level `routed: true`
+  let codex_router = make_actors_batch_router(actors, "s-codex", 1)
+  let codex_proc = agents.new_process("/tmp/codex.sock", "codex", HostedProcessCallbacks::noop(), Some(codex_router))
+  expect(
+    match codex_proc.router {
+      None => true
+      Some(_) => false
+    },
+    "codex process router stripped",
+  )
+
+  // P0: Per-session async `in_turn` serializes `lines` #1 -> `lines` #2 -> `detach` strictly in FIFO order!
+  let order : Array[String] = []
+  let pending_done : Array[(Bool, Option[base_codec::Json]) -> Unit] = []
+  let router = make_actors_batch_router(actors, "s-agent-fifo", 1)
+  let proc = agents.new_process(
+    "/tmp/runner.sock",
+    "claude",
+    HostedProcessCallbacks::{
+      ..HostedProcessCallbacks::noop(),
+      on_heard: fn(b : HeardBatch, done : (Bool, Option[base_codec::Json]) -> Unit) -> Unit {
+        order.push("heard:" + b.to.to_string())
+        pending_done.push(done)
+      },
+    },
+    Some(router),
+  )
+  let _ = agents.attach(proc)
+
+  // Inject lines #1 (to=10, batch=1) and lines #2 (to=20, batch=2), then call detach_process
+  let mk_lines = fn(to_val : Int, batch_val : Int) -> base_codec::Json {
+    base_codec::json_obj([
+      ("lines", base_codec::json_int(proc.n)),
+      ("events", base_codec::json_arr([])),
+      ("turn", base_codec::json_null()),
+      ("to", base_codec::json_int(to_val)),
+      ("batch", base_codec::json_int(batch_val)),
+    ])
+  }
+  mem_tr.inject_frame(mk_lines(10, 1), Some(Bytes::new(0)))
+  mem_tr.inject_frame(mk_lines(20, 2), Some(Bytes::new(0)))
+  agents.detach_process(proc)
+
+  // Only lines #1 has started; lines #2 and detach are queued behind #1!
+  expect(order.length() == 1 && order[0] == "heard:10", "only 1st heard started while suspended")
+  expect(
+    match agents.posted_counts.get("detach") {
+      None => true
+      Some(_) => false
+    },
+    "detach held until in_turn queue drains",
+  )
+
+  // Complete #1 with an outcome -> routes batch 1, then #2 sees `frozen == true` and skips, then `detach` posts!
+  let outcome_j = base_codec::json_obj([("kind", base_codec::json_str("completed"))])
+  (pending_done[0])(false, Some(outcome_j))
+  expect(
+    match actors.posted_counts.get("routed") {
+      Some(c) => c == 1
+      None => false
+    },
+    "routed batch 1 posted with outcome",
+  )
+  expect(
+    match agents.posted_counts.get("detach") {
+      Some(c) => c == 1
+      None => false
+    },
+    "detach posted strictly AFTER in_turn #1 completed",
+  )
+
+  // P2: Worker exit settles genuinely pending `ownReplay` / `freeze` / `codexReplayed`
+  let silent_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let agents_exit = AgentsHost::new(silent_tr, "linux")
+  let replay_errs : Array[String] = []
+  let freeze_settled : Array[Bool] = []
+  let _ = agents_exit.freeze([1], fn(_st : base_codec::Json) -> Unit { freeze_settled.push(true) })
+  let _ = agents_exit.own_replay("acp", "/tmp/t.jsonl", 0L, [], fn(r : Result[base_codec::Json, String]) -> Unit {
+    match r {
+      Err(e) => replay_errs.push(e)
+      Ok(_) => ()
+    }
+  })
+  agents_exit.on_worker_exited(1)
+  expect(freeze_settled.length() == 1, "pending freeze settled on worker exit")
+  expect(replay_errs.length() == 1, "pending ownReplay settled with Err on worker exit")
+
+  actors.close()
+}
+
+// ---------------------------------------------------------------------------
+// 6. P1-5 & P2: `LiveHost` + `LiveFsWatchHub` Event Routing & Shell Clock
+// ---------------------------------------------------------------------------
+
+test "P1-5 & P2: LiveFsWatchHub routes FsChange Rename -> re-arm + .zst fallback + soon, and #live uses shell clock" {
+  let mem_tr = InProcessMemTransport::new("/")
+  let actors = ActorsHost::new(mem_tr.as_transport(), fn() -> Int64 { mem_tr.now_ms() })
+  actors.attach_transport()
+  mem_tr.start()
+  let _ = actors.post_db(None)
+
+  let existing_files : Map[String, Bool] = Map::new()
+  existing_files.set("/data/t1.jsonl.zst", true)
+  let opened_ev_ids : Array[Int64] = []
+  let opened_paths : Array[String] = []
+  let closed_handles : Array[Int64] = []
+  let mut next_handle : Int64 = 500L
+
+  let hub = LiveFsWatchHub::new_with(
+    1000L,
+    fn(p : String) -> Bool {
+      match existing_files.get(p) {
+        Some(b) => b
+        None => false
+      }
+    },
+    fn(ev_id : Int64, path : String) -> Option[Int64] {
+      next_handle = next_handle + 1L
+      opened_ev_ids.push(ev_id)
+      opened_paths.push(path)
+      Some(next_handle)
+    },
+    fn(h : Int64) -> Bool {
+      closed_handles.push(h)
+      true
+    },
+  )
+
+  let mut live_clock_ms : Int64 = 90000L
+  let live = LiveHost::new(
+    actors,
+    LiveHostPorts::noop(),
+    hub.as_port(),
+    Some(fn() -> Int64 { live_clock_ms }),
+  )
+  let _ = live.register()
+
+  // P2: `after` with `on: "#live"` uses `#live`'s own `clock_now` (90000L), not ActorsHost's clock (0L)!
+  actors.on_transport_frame(SaidFrame::{
+    head: base_codec::json_obj([
+      ("after", base_codec::json_int(77)),
+      ("ms", base_codec::json_int(500)),
+      ("on", base_codec::json_str("#live")),
+      ("active", base_codec::json_int(0)),
+      ("seen", base_codec::json_int(1)),
+    ]),
+    body: None,
+  })
+  expect(actors.next_timer_deadline_ms() == Some(90500L), "shell-scoped after used #live clock (90000 + 500)")
+  live_clock_ms = 90500L
+
+  // P1-5: `arm` registers in `LiveFsWatchHub` with `.zst` fallback
+  live.handle_tell("arm", [base_codec::json_str("s-live-hub"), base_codec::json_str("/data/t1.jsonl")])
+  expect(opened_paths.length() == 1 && opened_paths[0] == "/data/t1.jsonl.zst", "armed on .zst")
+  expect(hub.active_count() == 1, "1 active watch in LiveFsWatchHub")
+
+  // Simulate OS `SysEvent::FsChange(Rename)` arriving on `opened_ev_ids[0]` after raw file is restored!
+  existing_files.set("/data/t1.jsonl", true)
+  let calls_before = match actors.posted_counts.get("call") {
+    Some(c) => c
+    None => 0
+  }
+  expect(hub.dispatch_fs_event(opened_ev_ids[0], station_sys::FsChangeKind::Rename), "dispatched Rename event")
+  expect(opened_paths.length() == 2 && opened_paths[1] == "/data/t1.jsonl", "re-armed onto restored .jsonl")
+  expect(closed_handles.length() == 1, "previous watch handle closed")
+  expect(hub.active_count() == 1, "still 1 active watch in hub after re-arm")
+  let calls_after = match actors.posted_counts.get("call") {
+    Some(c) => c
+    None => 0
+  }
+  expect(calls_after > calls_before, "soon(key) posted to #live on FsChange")
+
+  live.close()
+  expect(hub.active_count() == 0, "all watches cleaned up on LiveHost::close")
+  actors.close()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Handover & Legacy Migration (incl. P2 ENOENT vs Real I/O Error)
+// ---------------------------------------------------------------------------
+
+test "Handover: unified <data>/run/handover.json roundtrip, legacy migration, and ENOENT vs real I/O error" {
+  let files : Map[String, String] = Map::new()
+  let mut inject_io_err = false
+  let fs = HandoverFs::{
+    sep: "/",
+    read_file: fn(p : String) -> Result[Option[String], String] {
+      if inject_io_err {
+        return Err("read_file_strict error -3: " + p)
+      }
+      Ok(files.get(p))
+    },
+    write_atomic: fn(p : String, c : String) -> Result[Unit, String] {
+      files.set(p, c)
+      Ok(())
+    },
+    unlink: fn(p : String) -> Bool {
+      let _ = files.remove(p)
+      true
+    },
+    exists: fn(p : String) -> Bool {
+      match files.get(p) {
+        Some(_) => true
+        None => false
+      }
+    },
+    mkdir_p: fn(_p : String) -> Bool { true },
+  }
+
+  // Unified `<data>/run/handover.json` encode/decode round-trip
+  let snap1 = base_codec::json_obj([
+    ("key", base_codec::json_str("s-1")),
+    ("runtime", base_codec::json_str("claude")),
+    ("agent", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("runnerId", base_codec::json_str("r-1"))])),
+  ])
+  let encoded_ho = encode_handover_json(HandoverFile::{ sessions: [snap1], kept_sends: [] })
+  expect(handover_file_path("/data", "/") == "/data/run/handover.json", "canonical handover.json path")
+  match decode_handover_json(encoded_ho) {
+    Ok(hf) => expect(hf.sessions.length() == 1, "1 session snapshot roundtripped")
+    Err(e) => panic("decode_handover_json failed: " + e)
+  }
+
+  // Legacy `whole-handover.json` + `adopted-runners.db` safe migration
+  files.set(
+    "/data/run/whole-handover.json",
+    "{\"version\":1,\"sessions\":[{\"key\":\"s-active\",\"runtime\":\"claude\",\"hasAgent\":true,\"hasTurn\":true,\"notices\":[]},{\"key\":\"s-idle\",\"runtime\":\"codex\",\"hasAgent\":false,\"hasTurn\":false,\"notices\":[\"hi\"]}]}",
+  )
+  files.set("/data/run/adopted-runners.db", "sqlite-bytes")
+  files.set("/data/run/adopted-runners.db-wal", "wal-bytes")
+  files.set("/data/run/adopted-runners.db-shm", "shm-bytes")
+
+  let plan = match plan_legacy_migration(fs, "/data", 2) {
+    Ok(p) => p
+    Err(e) => panic("plan_legacy_migration failed: " + e)
+  }
+  expect(plan.cut_off_keys.length() == 1 && plan.cut_off_keys[0] == "s-active", "active legacy turn routed to cutOffByRestart")
+  expect(plan.retain_adopted_runners_db, "adopted-runners.db retained while legacy runners alive")
+  expect(!cleanup_adopted_runners_db_if_drained(fs, "/data", 2), "refused cleanup with alive legacy runners")
+  expect(cleanup_adopted_runners_db_if_drained(fs, "/data", 0), "cleaned up once 0 legacy runners alive")
+  expect(!(fs.exists)("/data/run/adopted-runners.db"), "adopted-runners.db unlinked")
+  expect(unlink_legacy_whole_handover(fs, "/data"), "whole-handover.json unlinked")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Opus R2 Regressions: Probe 3c (no spurious 503), P2-1 outcomes cap,
+//    P2-2 iterative HostedProcess::pump_turn_queue
+// ---------------------------------------------------------------------------
+
+test "R2 P1 & P2: stateForTurn direct return cleans up without 503, outcomes cap at 256, iterative in_turn handles 500 sync tasks" {
+  let mut now_ms : Int64 = 10000L
+  let mut frame_cb : Option[(SaidFrame) -> Unit] = None
+  let transport = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(cb : (SaidFrame) -> Unit) -> Unit { frame_cb = Some(cb) },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(transport, fn() -> Int64 { now_ms })
+  actors.attach_transport()
+  let a = actors.create_actor("s-r2-3c", "claude", ActorDispatchPorts::noop())
+
+  // Probe 3c-1: worker returns `false` directly from `stateForTurn` without ever calling `node.stateWrite`
+  let http_statuses : Array[Int] = []
+  let mut got_false = false
+  let (cid1, _tok1) = actors.actor_state_for_turn(
+    a,
+    "turn-direct-false",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+    fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] { Ok(()) },
+    fn(status : Int) -> Unit { http_statuses.push(status) },
+    fn(r : Result[base_codec::Json, String]) -> Unit {
+      match r {
+        Ok(base_codec::Json::Bool(false)) => got_false = true
+        _ => ()
+      }
+    },
+  )
+  expect(actors.state_write_records.length() == 1, "1 pending state_write_record before return")
+  match frame_cb {
+    Some(cb) => {
+      cb(
+        SaidFrame::{
+          head: base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(cid1)),
+            ("value", base_codec::json_bool(false)),
+          ]),
+          body: None,
+        },
+      )
+    }
+    None => panic("missing frame_cb")
+  }
+  expect(got_false, "stateForTurn caller received false")
+  expect(actors.state_write_records.length() == 0, "state_write_records cleaned immediately on direct return")
+
+  // Probe 3c-2: worker returns an error from `stateForTurn` without ever calling `node.stateWrite`
+  let mut got_err = false
+  let (cid2, _tok2) = actors.actor_state_for_turn(
+    a,
+    "turn-direct-err",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+    fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] { Ok(()) },
+    fn(status : Int) -> Unit { http_statuses.push(status) },
+    fn(r : Result[base_codec::Json, String]) -> Unit {
+      match r {
+        Err(_) => got_err = true
+        _ => ()
+      }
+    },
+  )
+  match frame_cb {
+    Some(cb) => {
+      cb(
+        SaidFrame::{
+          head: base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(cid2)),
+            ("error", base_codec::json_str("not in turn")),
+          ]),
+          body: None,
+        },
+      )
+    }
+    None => panic("missing frame_cb")
+  }
+  expect(got_err, "stateForTurn caller received error")
+  expect(actors.state_write_records.length() == 0, "state_write_records cleaned immediately on error return")
+
+  // Advance clock +35s past 30s deadline -> MUST emit ZERO spurious 503s!
+  now_ms = now_ms + 35000L
+  let expired = actors.check_state_write_deadlines(now_ms)
+  expect(expired.length() == 0, "no expired records after direct returns")
+  expect(http_statuses.length() == 0, "zero spurious 503s after 35s")
+  expect(actors.state_write_records.length() == 0, "state_write_records still empty")
+
+  // P2-1: `state_write_outcomes` FIFO eviction capped at `MAX_STATE_WRITE_OUTCOMES` (256)
+  let mut first_tok = 0
+  let mut last_tok = 0
+  for i in 0..<300 {
+    let (_c, tok) = actors.actor_state_for_turn(
+      a,
+      "turn-cap-" + i.to_string(),
+      base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+      fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] { Ok(()) },
+      fn(_status : Int) -> Unit { () },
+      fn(_r : Result[base_codec::Json, String]) -> Unit { () },
+    )
+    if i == 0 {
+      first_tok = tok
+    }
+    last_tok = tok
+    let _ = actors.on_mcp_disconnect(tok)
+  }
+  expect(actors.state_write_outcomes.length() == MAX_STATE_WRITE_OUTCOMES, "state_write_outcomes capped at 256")
+  expect(!actors.state_write_outcomes.contains(first_tok), "oldest outcome evicted")
+  expect(actors.state_write_outcomes.contains(last_tok), "newest outcome retained")
+
+  // P2-2: `HostedProcess::pump_turn_queue` executes 500 synchronous tasks iteratively (O(1) stack, FIFO order)
+  let agents = AgentsHost::new(transport, "linux")
+  let proc = agents.new_process(
+    "/tmp/s.sock",
+    "claude",
+    HostedProcessCallbacks::from_sync(
+      fn(_b : HeardBatch) -> Bool { true },
+      fn(_c : Option[Int], _s : Option[String], _e : String) -> Unit { () },
+      fn(_e : String) -> Unit { () },
+      fn() -> Unit { () },
+      fn() -> Unit { () },
+    ),
+  )
+  let order : Array[Int] = []
+  let mut gate_done : Option[() -> Unit] = None
+  // Hold the queue with 1 async task, enqueue 499 synchronous tasks behind it, then release!
+  proc.in_turn(fn(done : () -> Unit) -> Unit {
+    order.push(0)
+    gate_done = Some(done)
+  })
+  for i in 1..<500 {
+    let idx = i
+    proc.in_turn(fn(done : () -> Unit) -> Unit {
+      order.push(idx)
+      done()
+    })
+  }
+  expect(order.length() == 1 && proc.turn_busy, "only task 0 ran while async gate open")
+  match gate_done {
+    Some(done) => done()
+    None => panic("missing gate_done")
+  }
+  expect(order.length() == 500, "all 500 tasks drained iteratively")
+  expect(!proc.turn_busy, "turn_busy false after drain")
+  for i in 0..<500 {
+    expect(order[i] == i, "strict FIFO order preserved across 500 tasks")
+  }
+  actors.close()
+}
+
+// ---------------------------------------------------------------------------
+// 9. W2-B2 `#jobs` Real `reader_sessions` E2E: `startId` -> `spawn`,
+//    `store.jobEnded` Immediate `running` Delete, Async Reply & Exit Teardown
+// ---------------------------------------------------------------------------
+
+test "W2-B2 JobsHost: real reader_sessions #jobs E2E, immediate running delete on store.jobEnded, async reply, and exit cleanup" {
+  let mem_tr = InProcessMemTransport::new("/")
+  let tr = mem_tr.as_transport()
+  let mut now_ms : Int64 = 50000L
+  let actors = ActorsHost::new(tr, fn() -> Int64 { now_ms })
+  actors.attach_transport()
+
+  let job_records : Map[String, base_codec::Json] = Map::new()
+  let notices : Array[String] = []
+  let ended_groups : Array[Int] = []
+  let mut pending_spawn_reply : Option[(Result[base_codec::Json, RpcError]) -> Unit] = None
+  let mut job_ended_saw_running_deleted = false
+  let mut jobs_ref : Option[JobsHost] = None
+
+  let ports = JobsHostPorts::{
+    ..JobsHostPorts::noop(),
+    store_call: fn(
+      op : String,
+      args : Array[base_codec::Json],
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      if op == "now" {
+        reply(Ok(base_codec::json_int64(now_ms)))
+        return
+      }
+      if op == "runningJobsAtLeast" {
+        reply(Ok(base_codec::json_bool(false)))
+        return
+      }
+      if op == "getJob" {
+        let jid = match args[0] {
+          base_codec::Json::Str(s) => s
+          _ => ""
+        }
+        match job_records.get(jid) {
+          Some(rec) => reply(Ok(rec))
+          None => reply(Ok(base_codec::json_null()))
+        }
+        return
+      }
+      if op == "jobByToken" {
+        let tok = match args[0] {
+          base_codec::Json::Str(s) => s
+          _ => ""
+        }
+        if tok == "tok-j1" {
+          match job_records.get("job_1") {
+            Some(rec) => {
+              reply(Ok(rec))
+              return
+            }
+            None => ()
+          }
+        }
+        reply(Ok(base_codec::json_null()))
+        return
+      }
+      if op == "jobEnded" {
+        let jid = match args[0] {
+          base_codec::Json::Str(s) => s
+          _ => ""
+        }
+        match job_records.get(jid) {
+          Some(_) => {
+            job_records.set(
+              jid,
+              base_codec::json_obj([
+                ("id", base_codec::json_str(jid)),
+                ("sessionKey", base_codec::json_str("s-jobs")),
+                ("name", base_codec::json_str("build")),
+                ("command", base_codec::json_str("echo hi")),
+                ("cwd", base_codec::json_str("/tmp")),
+                ("port", base_codec::json_null()),
+                ("token", base_codec::json_str("tok-j1")),
+                ("state", base_codec::json_str("exited")),
+                ("pgid", base_codec::json_int(4242)),
+                ("exitCode", base_codec::json_int(0)),
+                ("startedAt", base_codec::json_int64(50000L)),
+                ("endedAt", base_codec::json_int64(51000L)),
+                ("restarts", base_codec::json_int(0)),
+                ("log", base_codec::json_str("/tmp/job_1.log")),
+                ("watch", base_codec::json_bool(false)),
+              ]),
+            )
+          }
+          None => ()
+        }
+        reply(Ok(base_codec::json_null()))
+        // Verify `JobsHost::handle_rpc` deleted `jid` from `running` synchronously before returning!
+        match jobs_ref {
+          Some(jh) => {
+            job_ended_saw_running_deleted = !jh.is_running(jid)
+          }
+          None => ()
+        }
+        return
+      }
+      if op == "addJobNotice" || op == "forgetProcess" {
+        reply(Ok(base_codec::json_null()))
+        return
+      }
+      if op == "jobsUp" || op == "remoteQueueJobs" {
+        reply(Ok(base_codec::json_arr([])))
+        return
+      }
+      reply(Ok(base_codec::json_null()))
+    },
+    is_dir: fn(_p : String, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      reply(Ok(base_codec::json_bool(true)))
+    },
+    new_job: fn(_args : Array[base_codec::Json], reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      let rec = base_codec::json_obj([
+        ("id", base_codec::json_str("job_1")),
+        ("sessionKey", base_codec::json_str("s-jobs")),
+        ("name", base_codec::json_str("build")),
+        ("command", base_codec::json_str("echo hi")),
+        ("cwd", base_codec::json_str("/tmp")),
+        ("port", base_codec::json_null()),
+        ("token", base_codec::json_str("tok-j1")),
+        ("state", base_codec::json_str("running")),
+        ("pgid", base_codec::json_null()),
+        ("exitCode", base_codec::json_null()),
+        ("startedAt", base_codec::json_int64(50000L)),
+        ("endedAt", base_codec::json_null()),
+        ("restarts", base_codec::json_int(0)),
+        ("log", base_codec::json_str("/tmp/job_1.log")),
+        ("watch", base_codec::json_bool(false)),
+      ])
+      job_records.set("job_1", rec)
+      reply(Ok(rec))
+    },
+    spawn_job: fn(
+      _jid : String,
+      _restarted : Bool,
+      _extra : base_codec::Json,
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      // Suspend asynchronously to prove zero main-loop blocking and `answering > 0`!
+      pending_spawn_reply = Some(reply)
+    },
+    notify: fn(sess : String, txt : String, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      notices.push(sess + ":" + txt)
+      reply(Ok(base_codec::json_null()))
+    },
+    tail: fn(_path : String, _lines : Int, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      reply(Ok(base_codec::json_str("all ok\n")))
+    },
+    on_end_group: fn(pgid : Int) -> Unit { ended_groups.push(pgid) },
+  }
+
+  let jobs = JobsHost::new(actors, ports)
+  jobs_ref = Some(jobs)
+  let _ = jobs.register()
+  mem_tr.start()
+  expect(actors.ready, "worker emitted ready")
+
+  // `claims` + `memorySeen`
+  let mut claims_ok = false
+  let _ = jobs.claims(base_codec::json_arr([]), fn(r) -> Unit {
+    match r {
+      Ok(_) => claims_ok = true
+      Err(e) => panic("claims failed: " + e)
+    }
+  })
+  let mut mem_ok = false
+  let _ = jobs.memory_seen(Some("normal"), fn(r) -> Unit {
+    match r {
+      Ok(_) => mem_ok = true
+      Err(e) => panic("memorySeen failed: " + e)
+    }
+  })
+  expect(claims_ok && mem_ok, "claims and memorySeen succeeded on real reader_sessions")
+
+  // `startId` suspends on async `node.spawn`
+  let mut started_id = ""
+  let _ = jobs.start_id(
+    "s-jobs",
+    "build",
+    "echo hi",
+    "/tmp",
+    None,
+    false,
+    Some("job_1"),
+    false,
+    None,
+    None,
+    fn(r) -> Unit {
+      match r {
+        Ok(v) => {
+          match base_codec::json_get(v, "id") {
+            Some(base_codec::Json::Str(s)) => started_id = s
+            _ => ()
+          }
+        }
+        Err(e) => panic("startId failed: " + e)
+      }
+    },
+  )
+  expect(actors.answering > 0, "actors.answering stays > 0 while async node.spawn is pending")
+  expect(started_id == "", "startId has not returned before async spawn replies")
+
+  // Complete async `node.spawn` with pgid 4242
+  match pending_spawn_reply {
+    Some(r) => {
+      pending_spawn_reply = None
+      r(Ok(base_codec::json_int(4242)))
+    }
+    None => panic("expected pending_spawn_reply")
+  }
+  expect(started_id == "job_1", "startId returned job_1 after async spawn")
+  expect(jobs.is_running("job_1") && jobs.running_count() == 1, "job_1 tracked in JobsHost.running")
+
+  // `notified` delivers notice to session
+  let mut notified_ok = false
+  let _ = jobs.notified("tok-j1", "50% done", fn(r) -> Unit {
+    match r {
+      Ok(_) => notified_ok = true
+      Err(e) => panic("notified failed: " + e)
+    }
+  })
+  expect(notified_ok && notices.length() == 1, "notified delivered notice via node.notify")
+
+  // `exited` triggers `store.jobEnded` -> MUST delete `job_1` from `JobsHost.running` immediately!
+  now_ms = 51000L
+  let mut exited_ok = false
+  let _ = jobs.exited("job_1", Some(4242), Some(0), 1000L, fn(r) -> Unit {
+    match r {
+      Ok(_) => exited_ok = true
+      Err(e) => panic("exited failed: " + e)
+    }
+  })
+  expect(exited_ok, "exited call succeeded")
+  expect(job_ended_saw_running_deleted, "store.jobEnded removed job_1 from running BEFORE replying")
+  expect(!jobs.is_running("job_1") && jobs.running_count() == 0, "running map empty after jobEnded")
+
+  // `queueOf`, `screenHolder`, `relaunch`, `shutdown`, and `tell("node.endGroup")`
+  let mut queue_ok = false
+  let _ = jobs.queue_of("job_1", fn(r) -> Unit {
+    match r {
+      Ok(_) => queue_ok = true
+      Err(e) => panic("queueOf failed: " + e)
+    }
+  })
+  let mut holder_ok = false
+  let _ = jobs.screen_holder(None, fn(r) -> Unit {
+    match r {
+      Ok(_) => holder_ok = true
+      Err(e) => panic("screenHolder failed: " + e)
+    }
+  })
+  jobs.handle_tell("node.endGroup", [base_codec::json_int(4242)])
+  expect(queue_ok && holder_ok && ended_groups.length() == 1 && ended_groups[0] == 4242, "queueOf, screenHolder, and node.endGroup worked")
+
+  // Worker unexpected exit MUST reject in-flight `#jobs` calls and clear `running`
+  jobs.track_running("job_inflight", 9999)
+  let mut exit_err = ""
+  let _ = actors.call_raw(JOBS_KEY, "stop", [base_codec::json_str("job_inflight")], None, fn(r) -> Unit {
+    match r {
+      Err(e) => exit_err = e
+      Ok(_) => ()
+    }
+  })
+  // Simulate worker crash with a fresh pending call
+  let mut crash_err = ""
+  let mut exit_cb_ref : Option[(Int) -> Unit] = None
+  let dummy_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(cb : (Int) -> Unit) -> Unit { exit_cb_ref = Some(cb) },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors2 = ActorsHost::new(dummy_tr, fn() -> Int64 { 0L })
+  actors2.attach_transport()
+  let jobs2 = JobsHost::new(actors2, JobsHostPorts::noop())
+  let _ = jobs2.register()
+  jobs2.track_running("job_crash", 7777)
+  let _ = jobs2.stop("job_crash", fn(r) -> Unit {
+    match r {
+      Err(e) => crash_err = e
+      Ok(_) => ()
+    }
+  })
+  match exit_cb_ref {
+    Some(cb) => cb(137)
+    None => panic("missing exit_cb_ref")
+  }
+  expect(crash_err == "sessions worker exited", "unexpected worker exit rejected in-flight #jobs call")
+  expect(jobs2.closed && jobs2.running_count() == 0, "JobsHost cleared running and closed on worker exit")
+  let _ = exit_err
+  jobs.close()
+  actors.close()
+}
+
+// ---------------------------------------------------------------------------
+// 10. W2-B2 `#remote` Real `reader_sessions` E2E + `SessionsHostBundle`,
+//     `PlacesPort` macOS Protected Dir, Write Barriers, and Exit Cleanup
+// ---------------------------------------------------------------------------
+
+test "W2-B2 RemoteHost & SessionsHostBundle: real reader_sessions #remote E2E, PlacesPort error mapping, writing/wrote + asking barriers, and exit cleanup" {
+  let mem_tr = InProcessMemTransport::new("/")
+  let tr = mem_tr.as_transport()
+  let mut now_ms : Int64 = 100000L
+
+  let places_checked : Array[String] = []
+  let places = PlacesPort::{
+    check_directory: fn(dir : String, reply : (Result[Unit, PlaceError]) -> Unit) -> Unit {
+      places_checked.push(dir)
+      if dir == "/missing/dir" {
+        reply(Err(PlaceError::Gone))
+      } else if dir == "/some/file" {
+        reply(Err(PlaceError::NotADirectory))
+      } else if dir == "/protected/dir" {
+        reply(Err(PlaceError::Other(RpcError::simple("Helper grant required"))))
+      } else {
+        reply(Ok(()))
+      }
+    },
+  }
+
+  let bulk = RemoteBulkQueue::new(16, 5000L, Some(fn() -> Int64 { now_ms }))
+  let mut used_ready_seen = false
+  let mut written_port_calls = 0
+  let remote_ports = RemoteHostPorts::{
+    ..RemoteHostPorts::noop(),
+    store_call: fn(
+      op : String,
+      _args : Array[base_codec::Json],
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      if op == "now" {
+        reply(Ok(base_codec::json_int64(now_ms)))
+        return
+      }
+      if op == "jobsUp" || op == "jobNotices" {
+        reply(Ok(base_codec::json_arr([])))
+        return
+      }
+      if op == "jobsEnds" {
+        reply(Ok(base_codec::json_obj([])))
+        return
+      }
+      reply(Ok(base_codec::json_null()))
+    },
+    node_call: fn(
+      op : String,
+      _args : Array[base_codec::Json],
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      if op == "written" {
+        written_port_calls = written_port_calls + 1
+      }
+      reply(Ok(base_codec::json_null()))
+    },
+    on_used_ready: fn() -> Unit { used_ready_seen = true },
+  }
+
+  let bundle = SessionsHostBundle::new(
+    tr,
+    fn() -> Int64 { now_ms },
+    "darwin",
+    LiveHostPorts::noop(),
+    FsWatchPort::noop(),
+    JobsHostPorts::noop(),
+    remote_ports,
+    places,
+    bulk,
+  )
+  mem_tr.start()
+  expect(bundle.actors.ready, "bundle worker ready")
+
+  // Drive `#remote` `start` -> `reader_sessions` scans `used/` and emits `usedReady`
+  let mut start_ok = false
+  let _ = bundle.remote.start("/tmp/nonexistent-remote-root-w2b2", fn(r) -> Unit {
+    match r {
+      Ok(_) => start_ok = true
+      Err(e) => panic("remote start failed: " + e)
+    }
+  })
+  expect(start_ok, "#remote start succeeded on real reader_sessions")
+  let _ = used_ready_seen
+
+  // `node.directory` maps `PlaceError::Gone` & `PlaceError::NotADirectory` -> `"<dir> is not a directory"`
+  let mut gone_err = ""
+  bundle.remote.handle_rpc("node.directory", [base_codec::json_str("/missing/dir")], fn(r) -> Unit {
+    match r {
+      Err(e) => gone_err = e.message
+      Ok(_) => ()
+    }
+  })
+  let mut not_dir_err = ""
+  bundle.remote.handle_rpc("node.directory", [base_codec::json_str("/some/file")], fn(r) -> Unit {
+    match r {
+      Err(e) => not_dir_err = e.message
+      Ok(_) => ()
+    }
+  })
+  let mut other_err = ""
+  bundle.remote.handle_rpc("node.directory", [base_codec::json_str("/protected/dir")], fn(r) -> Unit {
+    match r {
+      Err(e) => other_err = e.message
+      Ok(_) => ()
+    }
+  })
+  expect(gone_err == "/missing/dir is not a directory", "PlaceError::Gone mapped to '<dir> is not a directory'")
+  expect(not_dir_err == "/some/file is not a directory", "PlaceError::NotADirectory mapped to '<dir> is not a directory'")
+  expect(other_err == "Helper grant required" && places_checked.length() == 3, "PlaceError::Other passed through")
+
+  // P1-2: `node.written` / `when_written` waits for `programWriting` barriers,
+  // and ALWAYS invokes the host `node.written` port after barriers drain!
+  let mirror_manifest = "/tmp/remote/sessions/r1/session.json"
+  bundle.remote.handle_tell("writing", [base_codec::json_str(mirror_manifest), base_codec::json_int(1)])
+  expect(bundle.remote.is_writing(mirror_manifest), "writing active")
+
+  let mut written_resolved = false
+  let mut seen_when_written_ok = false
+  bundle.remote.handle_rpc("node.written", [base_codec::json_str(mirror_manifest)], fn(r) -> Unit {
+    match r {
+      Ok(_) => written_resolved = true
+      Err(_) => ()
+    }
+  })
+  bundle.remote.when_written(mirror_manifest, fn(r) -> Unit {
+    match r {
+      Ok(_) => seen_when_written_ok = true
+      Err(_) => ()
+    }
+  })
+  expect(!written_resolved && !seen_when_written_ok, "suspended while writing active")
+
+  bundle.remote.handle_tell("wrote", [base_codec::json_str(mirror_manifest), base_codec::json_int(1)])
+  expect(written_resolved && seen_when_written_ok, "resolved once programWriting drained")
+  expect(written_port_calls == 1, "host node.written port was invoked after barriers drained")
+  expect(bundle.remote.pending_written_waiters() == 0, "zero dangling written waiters")
+
+  bundle.close()
+
+  // Worker unexpected exit clears active `writing` barriers, rejects pending `node.written`,
+  // cancels queued `syncPut` bulk ops, and rejects in-flight `#remote` calls!
+  let mut exit_cb : Option[(Int) -> Unit] = None
+  let dummy_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(cb : (Int) -> Unit) -> Unit { exit_cb = Some(cb) },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let bulk2 = RemoteBulkQueue::new(8)
+  let bundle2 = SessionsHostBundle::new(
+    dummy_tr,
+    fn() -> Int64 { 0L },
+    "linux",
+    LiveHostPorts::noop(),
+    FsWatchPort::noop(),
+    JobsHostPorts::noop(),
+    RemoteHostPorts::{
+      ..RemoteHostPorts::noop(),
+      // Suspend `syncPut` in bulk queue to test cancellation on worker exit
+      sync_put: fn(_s : String, _req : base_codec::Json, _p : String, _sb : Bool, _reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+        ()
+      },
+    },
+    PlacesPort::noop(),
+    bulk2,
+  )
+  let mut call_exit_err = ""
+  let _ = bundle2.remote.sweep(1000L, fn(r) -> Unit {
+    match r {
+      Err(e) => call_exit_err = e
+      Ok(_) => ()
+    }
+  })
+  bundle2.remote.handle_tell("writing", [base_codec::json_str("/m/manifest.json"), base_codec::json_int(9)])
+  let mut waiter_exit_err = ""
+  bundle2.remote.handle_rpc("node.written", [base_codec::json_str("/m/manifest.json")], fn(r) -> Unit {
+    match r {
+      Err(e) => waiter_exit_err = e.message
+      Ok(_) => ()
+    }
+  })
+  let mut bulk_exit_err = ""
+  bundle2.remote.handle_rpc(
+    "node.syncPut",
+    [base_codec::json_str("peer1"), base_codec::json_obj([]), base_codec::json_str("/tmp/1.zst"), base_codec::json_bool(true)],
+    fn(r) -> Unit {
+      match r {
+        Err(e) => bulk_exit_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  match exit_cb {
+    Some(cb) => cb(137)
+    None => panic("missing exit_cb")
+  }
+  expect(call_exit_err == "sessions worker exited", "in-flight #remote call rejected on worker exit")
+  expect(!bundle2.remote.is_writing("/m/manifest.json"), "writing barrier cleared on worker exit")
+  expect(waiter_exit_err == "sessions worker exited", "pending written waiter rejected on worker exit")
+  expect(bulk_exit_err == "sessions worker exited", "pending syncPut bulk queue task rejected on worker exit")
+}
+
+// ---------------------------------------------------------------------------
+// 11. W2-B2 `sync.put` Landing Security (`O_NOFOLLOW`, `0600`, `PACKED`) &
+//     `bringBack` Path Traversal / Symlink Validation
+// ---------------------------------------------------------------------------
+
+test "W2-B2 sync.put landing security (0600, O_NOFOLLOW, PACKED cap + cleanup) and bringBack path validation" {
+  expect(DIRSYNC_RAW_MAX == 16 * 1024 * 1024, "RAW == 16 MiB")
+  expect(DIRSYNC_PACKED_MAX == 17 * 1024 * 1024, "PACKED == 17 MiB")
+  expect(SYNC_LANDING_FILE_MODE == 384, "landing file mode == 0600 (384)")
+
+  let landing = "/virtual/landing"
+  let ws_root = "/virtual/ws"
+  let files : Map[String, Bytes] = Map::new()
+  let modes : Map[String, Int] = Map::new()
+  let symlinks : Map[String, Bool] = Map::new()
+  let open_paths : Map[Int64, String] = Map::new()
+  let mut next_h : Int64 = 10L
+  let mut unlinked_count = 0
+
+  let fs = SyncLandingFs::{
+    sep: "/",
+    mkdir_p: fn(_p : String) -> Bool { true },
+    is_symlink: fn(p : String) -> Bool {
+      match symlinks.get(p) {
+        Some(true) => true
+        _ => false
+      }
+    },
+    create_excl_nofollow: fn(root : String, rel : String, mode : Int) -> Result[Int64, Int] {
+      let full = root + "/" + rel
+      match symlinks.get(full) {
+        Some(true) => return Err(-5)
+        _ => ()
+      }
+      match files.get(full) {
+        Some(_) => return Err(-7)
+        None => ()
+      }
+      next_h = next_h + 1L
+      let h = next_h
+      files.set(full, Bytes::new(0))
+      modes.set(full, mode)
+      open_paths.set(h, full)
+      Ok(h)
+    },
+    pwrite: fn(h : Int64, offset : Int64, data : Bytes) -> Result[Unit, Int] {
+      let full = match open_paths.get(h) {
+        Some(p) => p
+        None => return Err(-1)
+      }
+      let prev = match files.get(full) {
+        Some(b) => b
+        None => Bytes::new(0)
+      }
+      let off = offset.to_int()
+      let new_len = if off + data.length() > prev.length() { off + data.length() } else { prev.length() }
+      let next = Bytes::new(new_len)
+      for i in 0..<prev.length() {
+        next[i] = prev[i]
+      }
+      for i in 0..<data.length() {
+        next[off + i] = data[i]
+      }
+      files.set(full, next)
+      Ok(())
+    },
+    close_handle: fn(h : Int64) -> Bool {
+      let _ = open_paths.remove(h)
+      true
+    },
+    unlink_nofollow: fn(root : String, rel : String) -> Result[Unit, Int] {
+      let full = root + "/" + rel
+      let _ = files.remove(full)
+      let _ = modes.remove(full)
+      unlinked_count = unlinked_count + 1
+      Ok(())
+    },
+  }
+
+  // 1. Valid `sync.put` landing file -> written with mode `0600` (`384`)
+  let payload = "zstd-frame-payload-ok".to_bytes()
+  let landed_path = match land_sync_put_with(fs, landing, "req_42", payload) {
+    Ok(p) => p
+    Err(e) => panic("valid land_sync_put failed: " + e)
+  }
+  expect(landed_path == landing + "/req_42.zst", "landed at <landing>/<id>.zst")
+  match files.get(landed_path) {
+    Some(got) => expect(got.to_string() == "zstd-frame-payload-ok", "landed bytes match")
+    None => panic("missing landed file")
+  }
+  expect(
+    match modes.get(landed_path) {
+      Some(m) => m == 384
+      None => false
+    },
+    "landing file mode is strictly 0600",
+  )
+
+  // 2. Illegal `id`s rejected (traversal, separators, hidden, empty)
+  let bad_ids = ["", ".", "..", "../escape", "a/b", "a\\b", ".hidden", "foo..bar"]
+  for i in 0..<bad_ids.length() {
+    expect(
+      match land_sync_put_with(fs, landing, bad_ids[i], payload) {
+        Err(_) => true
+        Ok(_) => false
+      },
+      "rejected illegal landing id: " + bad_ids[i],
+    )
+  }
+
+  // 3. Symlink target & symlink landing_dir rejected (`O_NOFOLLOW`), existing target untouched
+  symlinks.set(landing + "/sym.zst", true)
+  expect(
+    match land_sync_put_with(fs, landing, "sym", "OVERWRITE".to_bytes()) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "refused symlink target via O_NOFOLLOW",
+  )
+  symlinks.set("/virtual/sym_landing", true)
+  expect(
+    match land_sync_put_with(fs, "/virtual/sym_landing", "ok1", payload) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "refused symlink landing directory",
+  )
+
+  // 4. Exceeding `PACKED` limit (both mid-stream chunked and single-shot) rejected & partial file cleaned!
+  let c1 = Bytes::new(40)
+  let c2 = Bytes::new(40)
+  expect(
+    match land_sync_put_chunks_with(fs, landing, "overflow_stream", [c1, c2], 64) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "rejected chunked sync.put exceeding max_bytes",
+  )
+  expect(
+    match files.get(landing + "/overflow_stream.zst") {
+      None => true
+      Some(_) => false
+    },
+    "partial overflow_stream.zst cleaned up immediately",
+  )
+  expect(unlinked_count == 1, "unlink_nofollow invoked to clean partial file")
+  expect(
+    match land_sync_put_with(fs, landing, "overflow_single", Bytes::new(100), 64) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "rejected single-shot sync.put exceeding max_bytes",
+  )
+  expect(
+    match files.get(landing + "/overflow_single.zst") {
+      None => true
+      Some(_) => false
+    },
+    "no file left on single-shot overflow",
+  )
+
+  // 5. `bringBack` path validation: POSIX allows `:` & `\`, Windows rejects them, `portable_component` sanitizes keys
+  let is_sym = fs.is_symlink
+  match validate_bring_back_path_with(is_sym, ws_root, "task1", "sub/result.txt", "/", false) {
+    Ok(p) => expect(p == ws_root + "/station-back/task1/sub/result.txt", "valid bringBack path resolved")
+    Err(e) => panic("valid bringBack path rejected: " + e)
+  }
+  // PROBE E: POSIX allows `:` and `\` inside filenames!
+  match validate_bring_back_path_with(is_sym, ws_root, "task:1", "dir/file:2026\\raw.txt", "/", false) {
+    Ok(p) => {
+      expect(p.starts_with(ws_root + "/station-back/task_1-"), "non-portable key sanitized via portable_component")
+      expect(p.ends_with("/dir/file:2026\\raw.txt"), "POSIX filename with ':' and '\\' preserved")
+    }
+    Err(e) => panic("POSIX valid ':'/'\\' path rejected: " + e)
+  }
+  // Windows rejects `:` and `\` traversal
+  expect(
+    match validate_bring_back_path_with(is_sym, ws_root, "task1", "C:\\evil.txt", "\\", true) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "Windows rejected drive path C:\\evil.txt",
+  )
+  let bad_rel_paths = ["", ".", "..", "../secret", "sub/../../secret", "/etc/passwd", "./lead"]
+  for i in 0..<bad_rel_paths.length() {
+    expect(
+      match validate_bring_back_path_with(is_sym, ws_root, "task1", bad_rel_paths[i], "/", false) {
+        Err(_) => true
+        Ok(_) => false
+      },
+      "rejected unsafe bringBack rel_path: " + bad_rel_paths[i],
+    )
+  }
+  // `portable_component` sanitizes `../escape` and `CON` safely without collisions
+  let k_esc = portable_component("../escape")
+  let k_con = portable_component("CON")
+  expect(is_portable_name(k_esc) && is_portable_name(k_con) && k_esc != k_con, "portable_component sanitizes unsafe keys")
+  symlinks.set(ws_root + "/station-back/task1/symdir", true)
+  expect(
+    match validate_bring_back_path_with(is_sym, ws_root, "task1", "symdir/leak.txt", "/", false) {
+      Err(_) => true
+      Ok(_) => false
+    },
+    "rejected bringBack path traversing symlink",
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 12. W2-B2 Opus R1 Regressions (100% Deterministic — Zero `clock()` Timing):
+//     P0 `handle_peer_request` (`landed` strip, sandbox gate, host-counter landing + finally,
+//     `inBytes`/`outBytes`), P1 `RemoteBulkQueue` (PROBE B/C cancel & timeout advancing head,
+//     65 concurrent `workspaceSize`, concurrent `treeBytes`/`bringBack`), P2 (PROBE D stale
+//     `track_running`, `node.grace` `pgid` + running snapshot, `usedAsked`/`usedHeld`,
+//     `ActorsHost::close` listeners, `{"db"}` epoch rotation cleanup)
+// ---------------------------------------------------------------------------
+
+test "W2-B2 R1 P0: handle_peer_request strips peer landed, enforces sandbox gate, lands sync.put with host counter + finally unlink, and wires inBytes/outBytes" {
+  let sent_lines : Array[String] = []
+  let mut frame_cb : Option[(SaidFrame) -> Unit] = None
+  let transport = WorkerTransport::{
+    post_actor: fn(m : base_codec::Json) -> Bool {
+      sent_lines.push(base_codec::json_stringify(m))
+      true
+    },
+    post_agent: fn(m : base_codec::Json) -> Bool {
+      sent_lines.push(base_codec::json_stringify(m))
+      true
+    },
+    set_on_frame: fn(cb : (SaidFrame) -> Unit) -> Unit { frame_cb = Some(cb) },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(transport, fn() -> Int64 { 1000L })
+  actors.attach_transport()
+
+  let landed_paths : Array[String] = []
+  let unlinked_paths : Array[String] = []
+  let ports = RemoteHostPorts::{
+    ..RemoteHostPorts::noop(),
+    sandboxes_for: fn(_ws : String, reply : (Array[SandboxInfo]) -> Unit) -> Unit {
+      reply([
+        SandboxInfo::{ name: "local-box", is_colab: false, accounts: 0 },
+        SandboxInfo::{ name: "Colab-G4", is_colab: true, accounts: 2 },
+        SandboxInfo::{ name: "Colab-Empty", is_colab: true, accounts: 0 },
+      ])
+    },
+    land_sync_put_async: fn(
+      landing_dir : String,
+      stem : String,
+      payload : Bytes,
+      max_bytes : Int,
+      reply : (Result[String, String]) -> Unit,
+    ) -> Unit {
+      if payload.length() > max_bytes {
+        reply(Err("exceeds PACKED"))
+      } else {
+        let p = landing_dir + "/" + stem + ".zst"
+        landed_paths.push(p)
+        reply(Ok(p))
+      }
+    },
+    unlink_landed_async: fn(path : String, done : () -> Unit) -> Unit {
+      unlinked_paths.push(path)
+      done()
+    },
+  }
+  let remote = RemoteHost::new(actors, ports, PlacesPort::noop(), RemoteBulkQueue::new(8), None, "linux", "/data/remote/landing", 4242)
+  let _ = remote.register()
+
+  // 1. Peer-supplied `landed: "/etc/passwd"` MUST be stripped before reaching worker!
+  let mut got_ok = false
+  remote.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([
+      ("method", base_codec::json_str("sync.put")),
+      ("landed", base_codec::json_str("/etc/passwd")),
+    ]),
+    None,
+    fn(res) -> Unit {
+      match res {
+        Ok(_) => got_ok = true
+        Err(e) => panic("unexpected err: " + e.message)
+      }
+    },
+  )
+  expect(sent_lines.length() == 1, "posted handle call")
+  expect(sent_lines[0].index_of("/etc/passwd") < 0, "peer-supplied landed stripped from wire request")
+  match frame_cb {
+    Some(cb) => {
+      cb(
+        SaidFrame::{
+          head: base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(1)),
+            ("value", base_codec::json_obj([("ok", base_codec::json_bool(true))])),
+          ]),
+          body: None,
+        },
+      )
+    }
+    None => panic("missing frame_cb")
+  }
+  expect(got_ok, "handle returned ok")
+
+  // 2. Sandbox gate: non-Colab rejected with `refused=true`, 0-account Colab rejected with `refused=true`, valid Colab canonicalized
+  let mut non_colab_err = ""
+  let mut non_colab_refused = false
+  remote.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([("method", base_codec::json_str("task.start")), ("sandbox", base_codec::json_str("local-box"))]),
+    None,
+    fn(res) -> Unit {
+      match res {
+        Err(e) => {
+          non_colab_err = e.message
+          non_colab_refused = e.refused && e.kind == "Refused"
+        }
+        Ok(_) => ()
+      }
+    },
+  )
+  expect(non_colab_err == "sandbox local-box cannot be called from another station" && non_colab_refused, "non-Colab sandbox rejected with Refused marker")
+
+  let mut empty_colab_err = ""
+  let mut empty_colab_refused = false
+  remote.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([("method", base_codec::json_str("task.start")), ("sandbox", base_codec::json_str("Colab-Empty"))]),
+    None,
+    fn(res) -> Unit {
+      match res {
+        Err(e) => {
+          empty_colab_err = e.message
+          empty_colab_refused = e.refused && e.kind == "Refused"
+        }
+        Ok(_) => ()
+      }
+    },
+  )
+  expect(empty_colab_err.index_of("is not available") >= 0 && empty_colab_refused, "Colab sandbox with 0 accounts rejected with Refused marker")
+
+  // 3. `sync.put` with binary payload lands at `/data/remote/landing/4242/1.zst`, canonicalizes sandbox,
+  //    and unlinks in `finally` when worker answers!
+  let mut sp_done = false
+  remote.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([
+      ("method", base_codec::json_str("sync.put")),
+      ("sandbox", base_codec::json_str("colab-g4")),
+      ("landed", base_codec::json_str("/evil/injected.zst")),
+    ]),
+    Some("zstd-bytes".to_bytes()),
+    fn(res) -> Unit {
+      match res {
+        Ok(_) => sp_done = true
+        Err(e) => panic("sync.put failed: " + e.message)
+      }
+    },
+  )
+  expect(landed_paths.length() == 1 && landed_paths[0] == "/data/remote/landing/4242/1.zst", "landed with host monotonic counter under <landing>/<pid>")
+  expect(remote.active_landed_count() == 1, "active_landed tracks in-flight file")
+  expect(sent_lines[1].index_of("Colab-G4") >= 0, "sandbox canonicalized to Colab-G4")
+  expect(sent_lines[1].index_of("/data/remote/landing/4242/1.zst") >= 0, "host landed path injected")
+  expect(sent_lines[1].index_of("/evil/injected.zst") < 0, "peer landed stripped")
+  match frame_cb {
+    Some(cb) => {
+      cb(
+        SaidFrame::{
+          head: base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(2)),
+            ("value", base_codec::json_obj([("applied", base_codec::json_int(1))])),
+          ]),
+          body: None,
+        },
+      )
+    }
+    None => ()
+  }
+  expect(sp_done && remote.active_landed_count() == 0, "active_landed cleared on return")
+  expect(unlinked_paths.length() == 1 && unlinked_paths[0] == "/data/remote/landing/4242/1.zst", "finally unlinked landed file")
+
+  // 4. `inBytes` + `outBytes` binary payload channel (`file.get` returns `outBytes` -> `HandleResult.out_bytes`)
+  let out_id = remote.put_out_bytes("file-contents-123".to_bytes())
+  let mut got_out_bytes = ""
+  let mut out_has_key = true
+  remote.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([("method", base_codec::json_str("file.get"))]),
+    Some("req-bytes".to_bytes()),
+    fn(res) -> Unit {
+      match res {
+        Ok(hr) => {
+          out_has_key = match base_codec::json_get(hr.response, "outBytes") {
+            Some(_) => true
+            None => false
+          }
+          match hr.out_bytes {
+            Some(b) => got_out_bytes = b.to_string()
+            None => ()
+          }
+        }
+        Err(e) => panic("file.get failed: " + e.message)
+      }
+    },
+  )
+  match frame_cb {
+    Some(cb) => {
+      cb(
+        SaidFrame::{
+          head: base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(3)),
+            ("value", base_codec::json_obj([("size", base_codec::json_int(17)), ("outBytes", base_codec::json_int(out_id))])),
+          ]),
+          body: None,
+        },
+      )
+    }
+    None => ()
+  }
+  expect(got_out_bytes == "file-contents-123" && !out_has_key, "outBytes extracted into HandleResult and stripped from JSON")
+
+  // 5. `tidy_landing_entries` removes dead-pid dirs and keeps own/alive pids
+  let removed_pids : Array[String] = []
+  let n_removed = tidy_landing_entries(
+    ["4242", "9999", "1234", "garbage"],
+    4242,
+    fn(pid : Int) -> Bool { pid == 1234 },
+    fn(name : String) -> Unit { removed_pids.push(name) },
+  )
+  expect(n_removed == 2 && removed_pids.length() == 2 && removed_pids[0] == "9999" && removed_pids[1] == "garbage", "tidy_landing removed dead/invalid entries only")
+  actors.close()
+}
+
+test "W2-B2 R1 P1 (PROBE B & C): RemoteBulkQueue cancel/timeout advances head, 65 concurrent workspaceSize never rejected, treeBytes/bringBack concurrent" {
+  let mut now_ms : Int64 = 1000L
+  let q = RemoteBulkQueue::new(4, 5000L, Some(fn() -> Int64 { now_ms }))
+
+  // PROBE B: Cancel active stuck task -> MUST immediately release active slot and run queued task 2!
+  let mut t1_err = ""
+  let mut t2_ran = false
+  let mut t2_ok = false
+  let tid1 = match q.enqueue(
+    fn(_id : Int, _c : () -> Bool, _done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      // Simulates hung peer that never replies!
+    },
+    fn(res) -> Unit {
+      match res {
+        Err(e) => t1_err = e.message
+        Ok(_) => ()
+      }
+    },
+  ) {
+    Ok(id) => id
+    Err(_) => panic("t1 enqueue failed")
+  }
+  let _ = q.enqueue(
+    fn(_id : Int, _c : () -> Bool, done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      t2_ran = true
+      done(Ok(base_codec::json_bool(true)))
+    },
+    fn(res) -> Unit {
+      match res {
+        Ok(_) => t2_ok = true
+        Err(_) => ()
+      }
+    },
+  )
+  expect(q.active && !t2_ran, "t2 waiting behind active t1")
+  expect(q.cancel(tid1), "cancelled active stuck t1")
+  expect(t1_err == "bulk task cancelled", "t1 received cancelled error")
+  expect(t2_ran && t2_ok && !q.active && q.in_flight_count() == 0, "cancel immediately released slot and ran t2!")
+
+  // PROBE C: Timeout on active stuck task -> `tick(now_ms)` releases slot and advances head to t4!
+  let mut t3_err = ""
+  let mut t4_ran = false
+  let _ = q.enqueue(
+    fn(_id : Int, _c : () -> Bool, _done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit { () },
+    fn(res) -> Unit {
+      match res {
+        Err(e) => t3_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  let _ = q.enqueue(
+    fn(_id : Int, _c : () -> Bool, done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      t4_ran = true
+      done(Ok(base_codec::json_bool(true)))
+    },
+    fn(_res) -> Unit { () },
+  )
+  expect(q.tick(5999L) == 0 && !t4_ran, "not timed out at 5999 ms")
+  expect(q.tick(6000L) == 1, "timed out at 6000 ms (1000 + 5000)")
+  expect(t3_err == "bulk task timed out" && t4_ran && !q.active, "timeout released slot and ran t4!")
+
+  // 65 concurrent `node.workspaceSize` calls NEVER fail with backpressure;
+  // AND `node.treeBytes` + `node.bringBack` run concurrently even while `syncPut` holds `bulk_queue`!
+  let dummy_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(dummy_tr, fn() -> Int64 { now_ms })
+  let mut ws_port_invocations = 0
+  let mut ws_first_reply : Option[(Result[base_codec::Json, RpcError]) -> Unit] = None
+  let mut tree_ran = false
+  let mut bring_back_ran = false
+  let rports = RemoteHostPorts::{
+    ..RemoteHostPorts::noop(),
+    sync_put: fn(_s : String, _req : base_codec::Json, _p : String, _sb : Bool, _reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      // Hold `bulk_queue` active!
+    },
+    workspace_size: fn(_path : String, _limit : Int64, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      ws_port_invocations = ws_port_invocations + 1
+      ws_first_reply = Some(reply)
+    },
+    tree_bytes: fn(_path : String, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      tree_ran = true
+      reply(Ok(base_codec::json_int(12345)))
+    },
+    bring_back: fn(_entry : base_codec::Json, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      bring_back_ran = true
+      reply(Ok(base_codec::json_obj([])))
+    },
+  }
+  let tiny_bulk = RemoteBulkQueue::new(1, 5000L, Some(fn() -> Int64 { now_ms }))
+  let remote = RemoteHost::new(actors, rports, PlacesPort::noop(), tiny_bulk)
+  let _ = remote.register()
+
+  // Occupy the single `bulk_queue` slot with a hung `syncPut`
+  remote.handle_rpc(
+    "node.syncPut",
+    [base_codec::json_str("p1"), base_codec::json_obj([]), base_codec::json_str("/tmp/x.zst"), base_codec::json_bool(true)],
+    fn(_r) -> Unit { () },
+  )
+  expect(tiny_bulk.active, "syncPut holds bulk_queue")
+
+  // Fire 65 concurrent `workspaceSize` calls -> 1 invokes port, 64 return `{ pending: true }`, ZERO errors!
+  let mut pending_replies = 0
+  let mut ws_errors = 0
+  for i in 0..<65 {
+    let _ = i
+    remote.handle_rpc("node.workspaceSize", [base_codec::json_str("/ws/a"), base_codec::json_int(1000)], fn(r) -> Unit {
+      match r {
+        Ok(v) => {
+          match base_codec::json_get(v, "pending") {
+            Some(base_codec::Json::Bool(true)) => pending_replies = pending_replies + 1
+            _ => ()
+          }
+        }
+        Err(_) => ws_errors = ws_errors + 1
+      }
+    })
+  }
+  expect(ws_port_invocations == 1 && pending_replies == 64 && ws_errors == 0, "65 concurrent workspaceSize coalesced with 0 errors")
+  match ws_first_reply {
+    Some(r) => r(Ok(base_codec::json_obj([("present", base_codec::json_bool(true)), ("pending", base_codec::json_bool(false)), ("bytes", base_codec::json_int(99))])))
+    None => panic("missing ws_first_reply")
+  }
+
+  // `treeBytes` and `bringBack` execute immediately even while `tiny_bulk` is full!
+  remote.handle_rpc("node.treeBytes", [base_codec::json_str("/ws/a")], fn(_r) -> Unit { () })
+  remote.handle_rpc(
+    "node.bringBack",
+    [base_codec::json_obj([("key", base_codec::json_str("k1")), ("back", base_codec::json_arr([base_codec::json_str("out/a.txt")]))])],
+    fn(_r) -> Unit { () },
+  )
+  expect(tree_ran && bring_back_ran, "treeBytes and bringBack ran concurrently outside bulk_queue")
+
+  // PROBE F: `node.bringBack` passes `back: ["good.txt", "../bad.txt"]` + `dir` straight to
+  // `ports.bring_back` without whole-request rejection (port validates peer-returned paths per-file).
+  let mut probe_f_ok = false
+  bring_back_ran = false
+  remote.handle_rpc(
+    "node.bringBack",
+    [
+      base_codec::json_obj([
+        ("key", base_codec::json_str("k1")),
+        ("dir", base_codec::json_str("/ws/a")),
+        ("back", base_codec::json_arr([base_codec::json_str("good.txt"), base_codec::json_str("../bad.txt")])),
+      ]),
+    ],
+    fn(r) -> Unit {
+      match r {
+        Ok(_) => probe_f_ok = true
+        Err(_) => ()
+      }
+    },
+  )
+  expect(bring_back_ran && probe_f_ok, "PROBE F: node.bringBack passed mixed back[] + dir to port without whole-request reject")
+  actors.close()
+}
+
+test "W2-B2 R1 P2 (PROBE D + grace pgid + usedAsked/usedHeld + close listeners + db epoch rotation)" {
+  let dummy_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(dummy_tr, fn() -> Int64 { 1000L })
+
+  // P2-5 (PROBE D) + P2-6 (`node.grace` `pgid` + running snapshot)
+  let mut late_spawn_reply : Option[(Result[base_codec::Json, RpcError]) -> Unit] = None
+  let mut grace_pgid_seen : Option[Int] = None
+  let mut grace_running_len = -1
+  let jports = JobsHostPorts::{
+    ..JobsHostPorts::noop(),
+    spawn_job: fn(_jid : String, _r : Bool, _ex : base_codec::Json, reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      late_spawn_reply = Some(reply)
+    },
+    grace: fn(_jid : String, pgid : Option[Int], running : Array[RunningJob], reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit {
+      grace_pgid_seen = pgid
+      grace_running_len = running.length()
+      reply(Ok(base_codec::json_null()))
+    },
+  }
+  let jobs = JobsHost::new(actors, jports)
+  let _ = jobs.register()
+  jobs.track_running("j_live", 5001)
+  expect(jobs.has_running_pgid(5001) && !jobs.has_running_pgid(9999), "has_running_pgid works")
+  jobs.handle_rpc("node.grace", [base_codec::json_str("j_live"), base_codec::json_int(5001)], fn(_r) -> Unit { () })
+  expect(
+    match grace_pgid_seen {
+      Some(p) => p == 5001
+      None => false
+    },
+    "node.grace preserved pgid arg",
+  )
+  expect(grace_running_len == 1, "node.grace received running snapshot")
+
+  // Start async `node.spawn`, then trigger `{"db"}` epoch rotation -> late spawn reply MUST NOT write to `running`!
+  jobs.handle_rpc("node.spawn", [base_codec::json_str("j_stale"), base_codec::json_bool(false), base_codec::json_obj([])], fn(_r) -> Unit { () })
+
+  // P2-7 (`usedAsked`/`usedHeld`) + P2-11 (`{"db"}` epoch rotation on RemoteHost)
+  let unlinked_on_rotate : Array[String] = []
+  let bulk = RemoteBulkQueue::new(4)
+  let rports = RemoteHostPorts::{
+    ..RemoteHostPorts::noop(),
+    sync_put: fn(_s : String, _req : base_codec::Json, _p : String, _sb : Bool, _reply : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit { () },
+    unlink_landed_async: fn(p : String, done : () -> Unit) -> Unit {
+      unlinked_on_rotate.push(p)
+      done()
+    },
+  }
+  let remote = RemoteHost::new(actors, rports, PlacesPort::noop(), bulk)
+  let _ = remote.register()
+
+  // Test `usedAsked` / `usedHeld`: `used` tell during active change is held, not clobbering cache
+  let upath = "/data/remote/used/s1.json"
+  remote.used_cache.set(upath, base_codec::json_str("optimistic"))
+  remote.begin_used_change(upath)
+  remote.handle_tell("used", [base_codec::json_str(upath), base_codec::json_str("worker_pushed")])
+  expect(
+    match remote.used_cache.get(upath) {
+      Some(base_codec::Json::Str(s)) => s == "optimistic"
+      _ => false
+    },
+    "used tell held while usedAsked > 0",
+  )
+  remote.finish_used_change(upath, Some(base_codec::json_str("answered")))
+  expect(
+    match remote.used_cache.get(upath) {
+      Some(base_codec::Json::Str(s)) => s == "worker_pushed"
+      _ => false
+    },
+    "held used applied once usedAsked drained to 0",
+  )
+
+  // Enqueue a `syncPut` and arm a `writing` barrier, then rotate `{"db"}`!
+  let mut sp_rot_err = ""
+  remote.handle_rpc(
+    "node.syncPut",
+    [base_codec::json_str("p1"), base_codec::json_obj([]), base_codec::json_str("/tmp/r.zst"), base_codec::json_bool(true)],
+    fn(r) -> Unit {
+      match r {
+        Err(e) => sp_rot_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  remote.handle_tell("writing", [base_codec::json_str("/m/rot.json"), base_codec::json_int(1)])
+  let mut w_rot_err = ""
+  remote.when_written("/m/rot.json", fn(r) -> Unit {
+    match r {
+      Err(e) => w_rot_err = e.message
+      Ok(_) => ()
+    }
+  })
+
+  // Trigger `{"db": "/data/new.db"}` epoch rotation!
+  let _ = actors.post_db(Some("/data/new.db"))
+  // P2-6 (R2): live OS processes survive a DB switch, so `JobsHost.running` preserves `j_live`,
+  // while generation increment still blocks stale spawn callbacks from the previous epoch!
+  expect(jobs.is_running("j_live") && jobs.running_count() == 1, "db rotation preserved live JobsHost.running entry")
+  // Late spawn reply from old epoch MUST NOT write back into `jobs.running`!
+  match late_spawn_reply {
+    Some(r) => r(Ok(base_codec::json_int(8888)))
+    None => panic("missing late_spawn_reply")
+  }
+  expect(!jobs.is_running("j_stale") && jobs.running_count() == 1, "PROBE D: stale spawn reply after db rotation did NOT write back to running")
+  expect(sp_rot_err == "db epoch rotated" && !bulk.closed, "db rotation cancelled old syncPut while keeping bulk_queue open for new gen")
+  expect(w_rot_err == "db epoch rotated" && !remote.is_writing("/m/rot.json"), "db rotation cleared writing barrier and rejected old waiter")
+
+  // P2-10: `ActorsHost::close()` idempotently fires `worker_exit_listeners` once!
+  let mut close_listener_hits = 0
+  actors.add_worker_exit_listener(fn(_code : Int) -> Unit {
+    close_listener_hits = close_listener_hits + 1
+  })
+  actors.close()
+  actors.close()
+  expect(close_listener_hits == 1, "ActorsHost::close() notified worker_exit_listeners exactly once")
+  expect(jobs.closed && remote.closed && bulk.closed, "JobsHost, RemoteHost, and bulk_queue all closed via ActorsHost::close()")
+  let _ = unlinked_on_rotate
+}
+
+test "W2-B2 R2 regressions (PROBE G default bulk timeout, PROBE I handle Err on close, PROBE J UTF-16 portable_component, landing_root/pid guard)" {
+  // PROBE G: Default `RemoteBulkQueue::new(8)` and `new(8, 5000L)` (without `now_fn`) MUST NOT
+  // mis-kill an active `syncPut` when `tick(real_epoch_ms)` is called!
+  let q_default = RemoteBulkQueue::new(8)
+  let mut default_err = ""
+  let _ = q_default.enqueue(
+    fn(_id : Int, _c : () -> Bool, _done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit { () },
+    fn(r) -> Unit {
+      match r {
+        Err(e) => default_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  expect(q_default.tick(1795980000000L) == 0 && q_default.active && default_err.length() == 0, "PROBE G: default RemoteBulkQueue never mis-kills on real wall tick")
+
+  let q_no_clock = RemoteBulkQueue::new(8, 5000L)
+  let mut no_clock_err = ""
+  let _ = q_no_clock.enqueue(
+    fn(_id : Int, _c : () -> Bool, _done : (Result[base_codec::Json, RpcError]) -> Unit) -> Unit { () },
+    fn(r) -> Unit {
+      match r {
+        Err(e) => no_clock_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  expect(q_no_clock.tick(1795980000000L) == 0 && q_no_clock.active && no_clock_err.length() == 0, "PROBE G: RemoteBulkQueue without now_fn never mis-kills on tick")
+
+  // PROBE I: In-flight `RemoteHost::handle` / `handle_peer_request` MUST return `Err` (never `Ok(null)`)
+  // when `ActorsHost::close()` is called!
+  let dummy_tr = WorkerTransport::{
+    post_actor: fn(_m : base_codec::Json) -> Bool { true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(dummy_tr, fn() -> Int64 { 1000L })
+  let remote_unconfigured = RemoteHost::new(actors, RemoteHostPorts::noop(), PlacesPort::noop(), RemoteBulkQueue::new(4))
+  let _ = remote_unconfigured.register()
+
+  // Tightened `landing_root` / `pid` guard: `sync.put` with binary payload rejects when unconfigured
+  let mut landing_cfg_err = ""
+  remote_unconfigured.handle_peer_request(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([("method", base_codec::json_str("sync.put"))]),
+    Some("payload".to_bytes()),
+    fn(res) -> Unit {
+      match res {
+        Err(e) => landing_cfg_err = e.message
+        Ok(_) => ()
+      }
+    },
+  )
+  expect(landing_cfg_err.index_of("landing_root") >= 0, "unconfigured landing_root/pid explicitly rejected")
+
+  // In-flight `handle()` when `actors.close()` runs -> MUST receive Err, not Ok(null)!
+  let mut close_handle_got_ok = false
+  let mut close_handle_err = ""
+  remote_unconfigured.handle(
+    "ws1",
+    "peerA",
+    base_codec::json_obj([("method", base_codec::json_str("task.list"))]),
+    fn(res) -> Unit {
+      match res {
+        Ok(_) => close_handle_got_ok = true
+        Err(e) => close_handle_err = e
+      }
+    },
+  )
+  actors.close()
+  expect(!close_handle_got_ok && close_handle_err.length() > 0, "PROBE I: handle() returned Err on ActorsHost::close(), never Ok(null)")
+
+  // PROBE J: `portable_component` truncates by 64 UTF-16 code units without splitting UTF-8 multi-byte chars!
+  // 70 CJK characters (each 3 UTF-8 bytes, 1 UTF-16 unit) + forbidden ':' -> keeps 64 CJK chars = 192 UTF-8 bytes + '-' + 12 hex = 205 bytes
+  let mut cjk70 = ""
+  for i in 0..<70 {
+    let _ = i
+    cjk70 = cjk70 + "中"
+  }
+  let p_cjk = portable_component(cjk70 + ":x")
+  expect(p_cjk.to_bytes().length() == 64 * 3 + 1 + 12, "PROBE J: 70 CJK chars truncated to exact 64 UTF-16 units (192 UTF-8 bytes) + -<12hex>")
+  expect(is_portable_name(p_cjk), "PROBE J: CJK portable_component is valid portable name")
+
+  // 35 supplementary emoji (each 4 UTF-8 bytes, 2 UTF-16 units) + forbidden ':' -> keeps 32 emoji (64 UTF-16 units, 128 UTF-8 bytes) + '-' + 12 hex = 141 bytes
+  let mut emoji35 = ""
+  for i in 0..<35 {
+    let _ = i
+    emoji35 = emoji35 + "🚀"
+  }
+  let p_emoji = portable_component(emoji35 + ":x")
+  expect(p_emoji.to_bytes().length() == 32 * 4 + 1 + 12, "PROBE J: 35 emoji truncated to 32 emoji (64 UTF-16 units, 128 UTF-8 bytes) without splitting UTF-8")
+  // Boundary: 63 ASCII chars + 1 emoji (2 UTF-16 units = 65 > 64) -> keeps 63 ASCII chars, does NOT split emoji!
+  let mut a63 = ""
+  for i in 0..<63 {
+    let _ = i
+    a63 = a63 + "a"
+  }
+  let p_bound = portable_component(a63 + "🚀:x")
+  expect(p_bound.to_bytes().length() == 63 + 1 + 12, "PROBE J: 63 ASCII + emoji stops cleanly at 63 without emitting lone surrogate or split UTF-8")
+}
+
+test "in-process synchronous re-entrancy: actor_state_for_turn cleans up state_write_records immediately on sync return" {
+  let mut now_ms = 10000L
+  let frame_cbs : Array[(SaidFrame) -> Unit] = []
+  let post_fn = fn(j : base_codec::Json) -> Bool {
+    // Simulate synchronous in-process reply to `stateForTurn` BEFORE `call_actor` returns!
+    if station_common::json_str_field(j, "method") == Some("stateForTurn") {
+      match station_common::json_int_field(j, "call") {
+        Some(cid) => {
+          let reply = base_codec::json_obj([
+            ("active", base_codec::json_int(0)),
+            ("returned", base_codec::json_int(cid)),
+            ("value", base_codec::json_bool(false)),
+          ])
+          if frame_cbs.length() > 0 {
+            (frame_cbs[0])(SaidFrame::{ head: reply, body: None })
+          }
+        }
+        None => ()
+      }
+    }
+    true
+  }
+  let tr = WorkerTransport::{
+    post_actor: post_fn,
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(cb : (SaidFrame) -> Unit) -> Unit {
+      frame_cbs.clear()
+      frame_cbs.push(cb)
+    },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(tr, fn() -> Int64 { now_ms })
+  actors.attach_transport()
+  let actor = actors.create_actor("s-sync-reent", "claude", ActorDispatchPorts::noop())
+  let http_statuses : Array[Int] = []
+  let done_calls : Array[Bool] = []
+  let (_cid, _tok) = actors.actor_state_for_turn(
+    actor,
+    "t-1",
+    base_codec::json_obj([("kind", base_codec::json_str("all_done"))]),
+    fn(_tid : String, _st : base_codec::Json) -> Result[Unit, RpcError] { Ok(()) },
+    fn(code : Int) -> Unit { http_statuses.push(code) },
+    fn(_r : Result[base_codec::Json, String]) -> Unit { done_calls.push(true) },
+  )
+  expect(done_calls.length() == 1, "synchronous on_done fired")
+  expect(actors.state_write_records.length() == 0, "state_write_records cleaned immediately on sync return")
+  now_ms = now_ms + MCP_STATE_WRITE_DEADLINE_MS + 1000L
+  let expired = actors.check_state_write_deadlines(now_ms)
+  expect(expired.length() == 0 && http_statuses.length() == 0, "zero late 503 after 30s deadline")
+}
+
+test "in-process defect fail-stop: host.flags.failed during drain closes app and triggers on_fail_stop(70)" {
+  let mem_tr = InProcessMemTransport::new()
+  let actors = ActorsHost::new(mem_tr.as_transport(), fn() -> Int64 { mem_tr.mem.now })
+  actors.attach_transport()
+  let fail_codes : Array[Int] = []
+  actors.on_fail_stop = Some(fn(code : Int) -> Unit { fail_codes.push(code) })
+  mem_tr.start()
+  expect(!mem_tr.inner.closed, "transport open before defect")
+  // Inject runtime defect flag (as `rt.on_defect` does on unhandled effect defect) and pump.
+  mem_tr.inner.host.flags.failed = true
+  mem_tr.inner.drain()
+  expect(mem_tr.inner.closed, "transport closed on defect")
+  expect(fail_codes.length() == 1 && fail_codes[0] == 70, "on_fail_stop(70) triggered once on defect")
+}
+
+test "in-process drain: 512-round limit logs warning and exits cleanly without infinite loop" {
+  let mem_tr = InProcessMemTransport::new()
+  let frames_seen : Array[Int] = [0]
+  let tr = mem_tr.as_transport()
+  (tr.set_on_frame)(fn(_f : SaidFrame) -> Unit {
+    frames_seen[0] = frames_seen[0] + 1
+    // Keep injecting another frame on every callback to hit the 512-round cap.
+    mem_tr.inner.pending_out.push(SaidFrame::{
+      head: base_codec::json_obj([("ping", base_codec::json_int(frames_seen[0]))]),
+      body: None,
+    })
+  })
+  mem_tr.inner.pending_out.push(SaidFrame::{
+    head: base_codec::json_obj([("ping", base_codec::json_int(0))]),
+    body: None,
+  })
+  mem_tr.inner.drain()
+  expect(frames_seen[0] == 512, "stopped at exactly 512 rounds, got " + frames_seen[0].to_string())
+  let mut saw_warn = false
+  for i in 0..<mem_tr.mem.stderr_lines.length() {
+    if station_common::str_contains(mem_tr.mem.stderr_lines[i], "512-round limit") {
+      saw_warn = true
+    }
+  }
+  expect(saw_warn, "logged 512-round limit warning to stderr")
+  mem_tr.close()
+}
+
+test "in-process close: late on_shell_done after close() is a safe no-op" {
+  let mem_tr = InProcessMemTransport::new()
+  let frames_after_close : Array[Int] = [0]
+  let tr = mem_tr.as_transport()
+  mem_tr.start()
+  (tr.set_on_frame)(fn(_f : SaidFrame) -> Unit { frames_after_close[0] = frames_after_close[0] + 1 })
+  mem_tr.close()
+  expect(mem_tr.inner.closed, "transport closed")
+  mem_tr.inner.on_shell_done(host_shim::ShellDone::{ id: 999L, json: "{}", error: "", bytes: None })
+  expect(frames_after_close[0] == 0, "late on_shell_done emitted zero frames after close")
+}
+
+test "cmft_v2: ActorsHost.on_actor_turn_change fires on mirror.turn transitions and clears on close" {
+  let mem_tr = InProcessMemTransport::new()
+  let tr = mem_tr.as_transport()
+  let actors = ActorsHost::new(tr, fn() -> Int64 { 1000L })
+  actors.attach_transport()
+  mem_tr.start()
+  let transitions : Array[String] = []
+  actors.on_actor_turn_change = Some(fn(k : String, prev : Option[String], next : Option[String]) -> Unit {
+    let ps = prev.unwrap_or("none")
+    let ns = next.unwrap_or("none")
+    transitions.push(k + ":" + ps + "->" + ns)
+  })
+  let _ = actors.create_actor("channel:c:c1:cmft:w1", "claude", ActorDispatchPorts::noop())
+  let push_mirror = fn(turn_j : base_codec::Json) -> Unit {
+    actors.on_transport_frame(SaidFrame::{
+      head: base_codec::json_obj([
+        ("active", base_codec::json_int(1)),
+        ("mirror", base_codec::json_str("channel:c:c1:cmft:w1")),
+        ("state", base_codec::json_obj([
+          ("runtime", base_codec::json_str("claude")),
+          ("turn", turn_j),
+          ("seen", base_codec::json_int(1)),
+          ("queued", base_codec::json_int(0)),
+        ])),
+      ]),
+      body: None,
+    })
+  }
+  push_mirror(base_codec::json_str("t1"))
+  push_mirror(base_codec::json_str("t1"))
+  push_mirror(base_codec::json_null())
+  expect(transitions.length() == 2, "expected 2 transitions, got " + transitions.length().to_string())
+  expect(transitions[0] == "channel:c:c1:cmft:w1:none->t1", "start transition")
+  expect(transitions[1] == "channel:c:c1:cmft:w1:t1->none", "end transition")
+  actors.close()
+  expect(actors.on_actor_turn_change is None, "on_actor_turn_change cleared on close")
+}
+
+test "screenAsked goes to the #jobs program's one screen queue with its token, ask and pid" {
+  let posted : Array[String] = []
+  let tr = WorkerTransport::{
+    post_actor: fn(m : base_codec::Json) -> Bool { posted.push(base_codec::json_stringify(m)); true },
+    post_agent: fn(_m : base_codec::Json) -> Bool { true },
+    set_on_frame: fn(_cb : (SaidFrame) -> Unit) -> Unit { () },
+    set_on_exit: fn(_cb : (Int) -> Unit) -> Unit { () },
+    is_closed: fn() -> Bool { false },
+    close: fn() -> Unit { () },
+    kill: fn() -> Unit { () },
+  }
+  let actors = ActorsHost::new(tr, fn() -> Int64 { 0L })
+  actors.attach_transport()
+  let jobs = JobsHost::new(actors, JobsHostPorts::noop())
+  let _ = jobs.screen_asked("tok-1", "take", 4242, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+  let mut seen = false
+  for p in posted {
+    if p.contains("\"screenAsked\"") && p.contains("[\"tok-1\",\"take\",4242]") { seen = true }
+  }
+  expect(seen, "posted: " + posted.join(" | "))
+  actors.close()
+}

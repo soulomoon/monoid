@@ -5,7 +5,8 @@ import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { RENAME_BACKOFF, moveFile, renameRetrying, writePrivateSoon } from "../src/ops/files.ts";
+import { RENAME_BACKOFF, moveFile, renameRetrying, renameSyncRetrying, writePrivate, writePrivateSoon } from "../src/ops/files.ts";
+import { ConfigFile } from "../src/ops/config.ts";
 import fsModule from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { healthOf, healthPath, writeHealth, type Health } from "../src/ops/health.ts";
@@ -183,4 +184,114 @@ test("moveFile copies across disks (EXDEV), moved all the same where the disk wi
   assert.equal(await readFile(join(dir, "b", "shot.png"), "utf8"), "png");
   assert.deepEqual(await readdir(join(dir, "a")), []);
   assert.deepEqual(await readdir(join(dir, "b")), ["shot.png"]);
+});
+
+test("renameSyncRetrying waits out EPERM, EBUSY and EACCES, then renames", async (t) => {
+  const dir = await directory(t);
+  await writeFile(join(dir, "from"), "moved");
+  const left = ["EPERM", "EBUSY", "EACCES"];
+  const waits: number[] = [];
+  renameSyncRetrying(join(dir, "from"), join(dir, "to"), {
+    rename: (from, to) => {
+      const code = left.shift();
+      if (code) throw failing(code);
+      fsModule.renameSync(from, to);
+    },
+    wait: (ms) => { waits.push(ms); },
+  });
+  assert.deepEqual(waits, [20, 40, 80]);
+  assert.deepEqual(await readdir(dir), ["to"]);
+  assert.equal(await readFile(join(dir, "to"), "utf8"), "moved");
+});
+
+test("renameSyncRetrying throws any other error at once", () => {
+  const failure = failing("ENOENT");
+  const waits: number[] = [];
+  let attempts = 0;
+  assert.throws(() => renameSyncRetrying("a", "b", {
+    rename: () => { attempts++; throw failure; },
+    wait: (ms) => { waits.push(ms); },
+  }), (error) => error === failure);
+  assert.equal(attempts, 1);
+  assert.deepEqual(waits, []);
+});
+
+test("renameSyncRetrying throws the last error once the backoff is spent", () => {
+  const failures: Error[] = [];
+  const waits: number[] = [];
+  assert.throws(() => renameSyncRetrying("a", "b", {
+    rename: () => {
+      const failure = failing("EPERM");
+      failures.push(failure);
+      throw failure;
+    },
+    wait: (ms) => { waits.push(ms); },
+  }), (error) => error === failures.at(-1));
+  assert.equal(failures.length, RENAME_BACKOFF.length + 1);
+  assert.deepEqual(waits, [20, 40, 80, 160]);
+});
+
+test("writePrivate writes through a passing EPERM and EBUSY, nothing left beside", async (t) => {
+  const dir = await directory(t);
+  const path = join(dir, "cloud.json");
+  await writeFile(path, "before");
+  const left = ["EPERM", "EBUSY"];
+  const waits: number[] = [];
+  writePrivate(path, "after", {
+    rename: (from, to) => {
+      const code = left.shift();
+      if (code) throw failing(code);
+      fsModule.renameSync(from, to);
+    },
+    wait: (ms) => { waits.push(ms); },
+  });
+  assert.deepEqual(waits, [20, 40]);
+  assert.equal(await readFile(path, "utf8"), "after");
+  assert.deepEqual(await readdir(dir), ["cloud.json"]);
+});
+
+test("writePrivate keeps the file and removes what it wrote beside when EPERM stays", async (t) => {
+  const dir = await directory(t);
+  const path = join(dir, "cloud.json");
+  await writeFile(path, "before");
+  const waits: number[] = [];
+  assert.throws(() => writePrivate(path, "after", {
+    rename: () => { throw failing("EPERM"); },
+    wait: (ms) => { waits.push(ms); },
+  }), { code: "EPERM" });
+  assert.deepEqual(waits, [...RENAME_BACKOFF]);
+  assert.equal(await readFile(path, "utf8"), "before");
+  assert.deepEqual(await readdir(dir), ["cloud.json"]);
+});
+
+test("writePrivate throws any other error at once and removes what it wrote beside", async (t) => {
+  const dir = await directory(t);
+  const path = join(dir, "lock.json");
+  await writeFile(path, "before");
+  const waits: number[] = [];
+  assert.throws(() => writePrivate(path, "after", {
+    rename: () => { throw failing("ENOENT"); },
+    wait: (ms) => { waits.push(ms); },
+  }), { code: "ENOENT" });
+  assert.deepEqual(waits, []);
+  assert.equal(await readFile(path, "utf8"), "before");
+  assert.deepEqual(await readdir(dir), ["lock.json"]);
+});
+
+test("ConfigFile.update keeps config.json and removes its temp file when the rename fails", async (t) => {
+  const dir = await directory(t);
+  const path = join(dir, "config.json");
+  await writeFile(path, `${JSON.stringify({ kept: true })}\n`);
+  const config = new ConfigFile(dir);
+  const real = fsModule.renameSync;
+  fsModule.renameSync = (() => { throw failing("ENOTDIR"); }) as typeof real;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => config.update((raw) => { raw.changed = true; }), { code: "ENOTDIR" });
+  } finally {
+    fsModule.renameSync = real;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { kept: true });
+  assert.deepEqual(await readdir(dir), ["config.json"]);
 });

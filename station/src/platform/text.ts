@@ -66,20 +66,43 @@ export function psiAvg10(text: string | null, which: "some" | "full"): number | 
 /// refaulting under thrashing, so a swapless Linux station can freeze in direct reclaim and hit the kernel OOM killer
 /// while `MemAvailable` stays between 4% and 10% (2026-11-25: pvg-office-1 hit 41-71% `full` stall and OOM-killed the
 /// station while `MemAvailable` stayed in `high`). When `available/total` is below `PSI_TIGHT_SHARE` (or unknown),
-/// `full avg10` >= 10% is high and >= 20% is critical; >= 50% `full avg10` is critical unconditionally.
+/// `full avg10` >= 10% is high and >= 20% is critical, and so is `some avg10` >= 30% and >= 60%: on a many-core
+/// machine the station's own thread can sit in direct reclaim while other threads still run, so `full` stays low
+/// (2026-12-01: the station froze in `D` state with `full avg10` under 20%). >= 50% `full avg10` is critical
+/// unconditionally.
 export const PSI_FULL_HIGH = 10;
 export const PSI_FULL_CRITICAL = 20;
 export const PSI_FULL_SEVERE = 50;
+export const PSI_SOME_HIGH = 30;
+export const PSI_SOME_CRITICAL = 60;
 export const PSI_TIGHT_SHARE = 0.25;
 export function pressureOfMemoryPsi(text: string | null, available: number | null = null, total: number | null = null): "normal" | "high" | "critical" | null {
   const full = psiAvg10(text, "full");
-  if (full === null) return null;
-  if (full >= PSI_FULL_SEVERE) return "critical";
+  const some = psiAvg10(text, "some");
+  if (full === null && some === null) return null;
+  if (full !== null && full >= PSI_FULL_SEVERE) return "critical";
   const tight = available === null || total === null || !(total > 0) || !(available >= 0) || available > total
     ? true
     : available / total < PSI_TIGHT_SHARE;
   if (!tight) return "normal";
-  return full >= PSI_FULL_CRITICAL ? "critical" : full >= PSI_FULL_HIGH ? "high" : "normal";
+  const ofFull = full === null ? null : full >= PSI_FULL_CRITICAL ? "critical" : full >= PSI_FULL_HIGH ? "high" : "normal";
+  const ofSome = some === null ? null : some >= PSI_SOME_CRITICAL ? "critical" : some >= PSI_SOME_HIGH ? "high" : "normal";
+  return worsePressure(ofFull, ofSome);
+}
+
+/// What a swapless Linux machine's unreclaimable memory says of its pressure: with no swap, anonymous pages
+/// (`AnonPages`) and shared memory (`Shmem`, tmpfs included) cannot be paged out, so once they fill most of the memory
+/// the kernel reclaims only file cache, refaulting it in a loop that freezes every process in direct reclaim while
+/// `MemAvailable` still flickers above a tenth (2026-12-01: 86% unreclaimable read normal, two more builds were let in
+/// and 88% froze the machine). `AnonPages` leaves `Shmem` out, so the two add up. High at `SWAPLESS_ANON_HIGH` of the
+/// memory, critical at `SWAPLESS_ANON_CRITICAL`; null with swap (`swapTotal > 0`) or a field missing. All four in one
+/// unit (`/proc/meminfo`'s kB).
+export const SWAPLESS_ANON_HIGH = 0.8;
+export const SWAPLESS_ANON_CRITICAL = 0.88;
+export function pressureOfSwaplessAnon(anonBytes: number | null, shmemBytes: number | null, swapTotal: number | null, total: number | null): "normal" | "high" | "critical" | null {
+  if (swapTotal !== 0 || total === null || !(total > 0) || anonBytes === null || !(anonBytes >= 0)) return null;
+  const share = (anonBytes + (shmemBytes !== null && shmemBytes > 0 ? shmemBytes : 0)) / total;
+  return share >= SWAPLESS_ANON_CRITICAL ? "critical" : share >= SWAPLESS_ANON_HIGH ? "high" : "normal";
 }
 
 const RANK = { normal: 0, high: 1, critical: 2 } as const;
@@ -115,6 +138,43 @@ export function parsePs(text: string): { pid: number; ppid: number; pgid: number
     out.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), bytes: Number(m[4]) * 1024, command: trim(m[5] ?? "") });
   }
   return out;
+}
+
+/// One Linux `/proc/<pid>/stat` line (`pid (comm) state ppid pgrp … rss …`, proc(5)) as `parsePs` gives a process,
+/// its resident memory `rss` pages of `pageSize` bytes; null where it is cut short or malformed. `comm` is what lies
+/// between the first `(` and the last `)`: a process names itself, spaces, newlines and parentheses included.
+export function parseProcStat(stat: string, pageSize: number): { pid: number; ppid: number; pgid: number; bytes: number; command: string } | null {
+  const open = stat.indexOf("(");
+  const close = stat.lastIndexOf(")");
+  if (open < 0 || close < open) return null;
+  const pid = parseU64(trim(stat.slice(0, open)));
+  // After comm: state (0), ppid (1), pgrp (2), … rss (21).
+  const fields = splitWords(stat.slice(close + 1));
+  if (pid === null || fields.length <= 21) return null;
+  const ppid = parseU64(fields[1]!);
+  const pgid = parseU64(fields[2]!);
+  // rss is signed in the kernel (`%ld`) and can read negative for a moment; parseU64 refuses that.
+  const rss = parseU64(fields[21]!);
+  if (ppid === null || pgid === null || rss === null || !(pageSize > 0)) return null;
+  return { pid, ppid, pgid, bytes: rss * pageSize, command: stat.slice(open + 1, close) };
+}
+
+/// Whether `n` can be a memory page size: a power of two from 4 KiB to 1 GiB.
+export const isPageSize = (n: number | null): n is number => n !== null && Number.isInteger(n) && n >= 4096 && n <= 2 ** 30 && (n & (n - 1)) === 0;
+
+/// The memory page size (`AT_PAGESZ`, 6) in a Linux `/proc/<pid>/auxv`: (type, value) pairs of `wordBytes` words each,
+/// ended by `AT_NULL` (0). Null where it is absent or cut short, or no page size (`isPageSize`).
+export function parseAuxvPageSize(bytes: Uint8Array, wordBytes: 4 | 8, littleEndian: boolean): number | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const word = (at: number) => (wordBytes === 8 ? Number(view.getBigUint64(at, littleEndian)) : view.getUint32(at, littleEndian));
+  for (let at = 0; at + 2 * wordBytes <= bytes.byteLength; at += 2 * wordBytes) {
+    const type = word(at);
+    if (type === 0) return null;
+    if (type !== 6) continue;
+    const size = word(at + wordBytes);
+    return isPageSize(size) ? size : null;
+  }
+  return null;
 }
 
 /// `top -l 1 -stats pid,mem`: each process's footprint (bytes) as top says it (27M, 3056K, 1.2G, a + or - after it).
@@ -209,4 +269,69 @@ export function elasticMemory<T extends { totalBytes: number; usedBytes: number;
   const held = answer.boot + answer.plugged;
   if (!(answer.max > held)) return memory;
   return { ...memory, totalBytes: memory.totalBytes + (answer.max - held) };
+}
+
+/// Maps a remote rescue daemon's `ping` `{ os, arch }` (Rust `std::env::consts` or Node names)
+/// to its release platform key in `rescue.json`.
+export function rescuePlatformKey(os: unknown, arch: unknown): string | null {
+  const o = typeof os === "string" ? os.trim().toLowerCase() : "";
+  const a = typeof arch === "string" ? arch.trim().toLowerCase() : "";
+  if ((o === "macos" || o === "darwin") && (a === "aarch64" || a === "arm64")) return "darwin-arm64";
+  if (o === "linux" && (a === "x86_64" || a === "x64")) return "linux-x64";
+  if (o === "linux" && (a === "aarch64" || a === "arm64")) return "linux-arm64";
+  if ((o === "windows" || o === "win32") && (a === "x86_64" || a === "x64")) return "win32-x64";
+  if ((o === "windows" || o === "win32") && (a === "aarch64" || a === "arm64")) return "win32-arm64";
+  return null;
+}
+
+const INSPECT_TOOLS = new Set(["ps", "pgrep", "pkill", "grep", "egrep", "fgrep", "rg"]);
+const isSpace = (ch: string | undefined) => ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+
+/// Whether a process command line carries `--user-data-dir=<profile>` for one of `profiles` (with token boundaries,
+/// optional quotes, and inspection commands excluded so a search for the path never matches itself).
+export function cmdlineUsesProfile(cmdline: string, profiles: readonly string[], ignoreCase = false): boolean {
+  const trimmed = trim(cmdline);
+  if (trimmed === "" || profiles.length === 0) return false;
+  let firstEnd = 0;
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const close = trimmed.indexOf(trimmed[0]!, 1);
+    firstEnd = close > 0 ? close : trimmed.length;
+  } else {
+    while (firstEnd < trimmed.length && !isSpace(trimmed[firstEnd])) firstEnd++;
+  }
+  const first = (trimmed[0] === '"' || trimmed[0] === "'" ? trimmed.slice(1, firstEnd) : trimmed.slice(0, firstEnd)).toLowerCase();
+  const base = first.slice(Math.max(first.lastIndexOf("/"), first.lastIndexOf("\\")) + 1).replace(/\.exe$/, "");
+  if (INSPECT_TOOLS.has(base)) return false;
+
+  const hay = ignoreCase ? trimmed.toLowerCase() : trimmed;
+  const flag = "--user-data-dir=";
+  for (const rawProfile of profiles) {
+    if (rawProfile === "") continue;
+    let needle = ignoreCase ? rawProfile.toLowerCase() : rawProfile;
+    while (needle.length > 1 && (needle.endsWith("/") || needle.endsWith("\\"))) needle = needle.slice(0, -1);
+    let from = 0;
+    while (from < hay.length) {
+      const idx = hay.indexOf(flag, from);
+      if (idx < 0) break;
+      from = idx + flag.length;
+      const prev = idx > 0 ? hay[idx - 1] : undefined;
+      if (prev !== undefined && !isSpace(prev) && prev !== '"' && prev !== "'") continue;
+      const outerQuote = prev === '"' || prev === "'" ? prev : "";
+      const valStart = idx + flag.length;
+      const innerQuote = outerQuote === "" && (hay[valStart] === '"' || hay[valStart] === "'") ? hay[valStart]! : "";
+      const pathStart = innerQuote !== "" ? valStart + 1 : valStart;
+      if (!hay.startsWith(needle, pathStart)) continue;
+      let after = pathStart + needle.length;
+      if (!needle.endsWith("/") && !needle.endsWith("\\")) {
+        while (after < hay.length && (hay[after] === "/" || hay[after] === "\\")) after++;
+      }
+      const quote = innerQuote || outerQuote;
+      if (quote !== "") {
+        if (hay[after] === quote && (after + 1 === hay.length || isSpace(hay[after + 1]))) return true;
+      } else if (after === hay.length || isSpace(hay[after])) {
+        return true;
+      }
+    }
+  }
+  return false;
 }

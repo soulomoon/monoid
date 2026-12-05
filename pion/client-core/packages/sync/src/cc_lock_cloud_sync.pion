@@ -1,0 +1,582 @@
+// Locks moved on as the cloud tells (`/v1/events`): a workspace's `lock` (`workspace` with `lock`) and the
+// person's own lock (`personal_lock`), 1:1 with `client/core-ts/src/sync/cloud.ts` `#onEvent` and
+// `client/core-ts/src/personal-lock.ts` `cloudNotified` / `#syncFromCloud` / `#advanceSameRoot`. Read on the
+// event alone, never on a timer. The cloud never decides: what it serves is checked by signatures here, and only
+// moves a lock already pinned here further on its own root (a workspace's through `hold_cloud_chain`, the person's
+// through `load_person_lock_json_inner` with no first pin), never back, never to another root.
+
+import "base_codec"
+import "form"
+import "lock"
+
+/// An event of the account `sub`'s `/v1/events` socket.
+pub fn ClientCore::on_cloud_event(self : ClientCore, sub : String, ev : CloudEvent) -> Unit {
+  match ev {
+    CloudEvent::Other("personal_lock", j) => {
+      let head = match base_codec::json_get(j, "head") {
+        Some(h) => h
+        None => base_codec::json_null()
+      }
+      self.personal_lock_notified(sub, head)
+    }
+    // (the team's replies on a workspace's bug reports changed: `sync/cloud.ts` `feedbackChanged`)
+    CloudEvent::Feedback(j) => if sub == self.membership.effective_sub() {
+      match base_codec::json_get(j, "workspace") {
+        Some(base_codec::Json::Str(ws)) => self.feedback_changed(ws)
+        _ => ()
+      }
+    }
+    CloudEvent::WorkspaceChanged(ws, j) =>
+    match base_codec::json_get(j, "lock") {
+      Some(l) =>
+      match base_codec::json_get(l, "head") {
+        Some(h) => self.workspace_lock_told(sub, ws, h)
+        None => ()
+      }
+      None => ()
+    }
+    _ => ()
+  }
+}
+
+/// A workspace's lock moved on at the cloud (`workspace` with `lock`, `{ head }`): the stations read again (they
+/// decide), and the cloud's chain read once to move a lock pinned here on to it where it holds; a head of another
+/// genesis, or none, changes nothing here.
+pub fn ClientCore::workspace_lock_told(self : ClientCore, sub : String, ws : String, head : base_codec::Json) -> Unit {
+  if sub != self.membership.effective_sub() || ws.length() == 0 || !self.can_read_workspace(ws) {
+    return
+  }
+  if ws == self.workspace {
+    self.sync.schedule_lock_refresh(self.rt)
+  }
+  let (genesis, held_head, _, _) = match self.held_lock_of(ws) {
+    Some(h) => h
+    // (none held: read as `read` reads it, the stations, then the cloud where none of them answered)
+    None => {
+      self.read_lock_k(ws, fn(_ : LockReadOut) -> Unit { () })
+      return
+    }
+  }
+  let told_genesis = match base_codec::json_get(head, "genesis") {
+    Some(base_codec::Json::Str(g)) => g
+    _ => return
+  }
+  let told_hash = match base_codec::json_get(head, "hash") {
+    Some(base_codec::Json::Str(h)) => h
+    _ => return
+  }
+  if told_genesis != genesis || told_hash == held_head {
+    return
+  }
+  match self.lock_writes.ws_pulling.get(ws) {
+    Some(true) => {
+      // (one read at a time: a head told while it reads is read once more after it)
+      self.lock_writes.ws_again.set(ws, true)
+      return
+    }
+    _ => ()
+  }
+  self.pull_workspace_lock(sub, ws)
+}
+
+fn ClientCore::pull_workspace_lock(self : ClientCore, sub : String, ws : String) -> Unit {
+  self.lock_writes.ws_pulling.set(ws, true)
+  self.lock_writes.ws_again.set(ws, false)
+  let epoch = self.account_epoch
+  self.cloud_lock_req_k(sub, "GET", workspace_lock_path(ws), None, LOCK_ASKED_MS, fn() -> Bool { self.account_epoch == epoch }, fn(step : CloudLockStep) -> Unit {
+    // (an answer for an account let go of meanwhile touches nothing of the account after it, its reads among them)
+    if self.account_epoch != epoch {
+      return
+    }
+    let again = match self.lock_writes.ws_again.get(ws) {
+      Some(b) => b
+      None => false
+    }
+    self.lock_writes.ws_pulling.set(ws, false)
+    self.lock_writes.ws_again.set(ws, false)
+    if sub != self.membership.effective_sub() || !self.can_read_workspace(ws) {
+      return
+    }
+    match step {
+      CloudLockStep::Done(j) =>
+      match cloud_lock_entries_of(j) {
+        Some(entries) => { let _ = self.hold_cloud_chain(ws, entries) }
+        None => ()
+      }
+      CloudLockStep::Refused(_, _, _) => ()
+    }
+    if again {
+      self.pull_workspace_lock(sub, ws)
+    }
+  })
+}
+
+/// Set where the person's own lock goes once it moved on here (`#pin`'s `keptAs(sub)`: the chain, a JSON list):
+/// `cb(sub, entries, done)`, `done(true)` once it is written. One write at a time, the latest pin after it; one that
+/// failed is written again when the cloud next tells of the lock, even of the head pinned.
+pub fn ClientCore::set_on_person_lock_pinned(self : ClientCore, cb : (String, Array[base_codec::Json], (Bool) -> Unit) -> Unit) -> Unit {
+  self.lock_writes.on_person_lock_pinned = Some(cb)
+}
+
+/// The person's own lock as pinned now (every way it moves on here but its first read from the disk: the cloud, a
+/// station's word), written by the host (`set_on_person_lock_pinned`): one write at a time per person, the latest
+/// pinned after it. An account switched meanwhile does not stop a write of the person before: what was pinned for
+/// them is still written where it is kept for them (`keptAs(sub)`).
+fn ClientCore::keep_person_lock_pinned(self : ClientCore, sub : String) -> Unit {
+  if sub.length() == 0 || self.person_lock_entries.length() == 0 {
+    return
+  }
+  self.keep_person_lock_pinned_k(sub, fn(_ : Bool) -> Unit { () })
+}
+
+/// The same, `k` told whether what is pinned now (or one pinned after it) was written: the one way the chain pinned
+/// and its aside (`aside_changed`: the aside the pin put beside it, else the one the disk keeps) reach the disk, a
+/// chain let go of (`forget`, none pinned) written as none.
+fn ClientCore::keep_person_lock_pinned_k(self : ClientCore, sub : String, k : (Bool) -> Unit, rollback_to : Option[(Array[base_codec::Json], Array[base_codec::Json])] = None, aside_changed : Bool = false) -> Unit {
+  let prev = self.lock_writes.person_writes.get(sub)
+  // (whether what a pin goes back to was written, or was a deletion waiting: read off what waits before this pin goes
+  // in its place)
+  let (was_kept, was_deleting, was_aside_kept) = match (rollback_to, prev) {
+    (Some((was, had)), Some(p)) => {
+      let aside_kept = p.aside_kept && person_lock_entries_fingerprint(p.aside) == person_lock_entries_fingerprint(had)
+      if was.length() == 0 {
+        if p.deleting { (p.kept, true, aside_kept) } else { (true, false, true) }
+      } else {
+        (p.kept && !p.deleting && person_lock_entries_fingerprint(p.latest) == person_lock_entries_fingerprint(was), false, aside_kept)
+      }
+    }
+    _ => (true, false, true)
+  }
+  if sub.length() == 0 || self.lock_writes.on_person_lock_pinned.is_none() {
+    k(false)
+    return
+  }
+  let aside = self.person_lock_aside.copy()
+  // (the aside as the disk keeps it unless this pin put another beside it, or what waits says another: a write not
+  // done yet stays one to do)
+  let aside_kept = !aside_changed && (match prev {
+    Some(p) => p.aside_kept && person_lock_entries_fingerprint(p.aside) == person_lock_entries_fingerprint(aside)
+    None => true
+  })
+  let w = self.person_write_of(sub)
+  // (what is pinned now is what the rules chose, `lock::person_chain`: the one to write, longer or not)
+  let snap = self.person_lock_entries.copy()
+  w.rollback_to = match rollback_to {
+    Some((was, had)) => Some(PersonRollback::{ fp: person_lock_entries_fingerprint(snap), was: was.copy(), had: had.copy(), was_kept: was_kept, was_deleting: was_deleting, was_aside_kept: was_aside_kept })
+    None => None
+  }
+  w.latest = snap
+  w.aside = aside
+  w.aside_kept = aside_kept
+  // (none pinned: the lock let go of, `forget`, is the latest word, written as none and never taken back by the disk)
+  w.deleting = w.latest.length() == 0
+  if w.deleting {
+    w.deleting_gen = self.person_genesis_gen(sub)
+  }
+  w.kept = false
+  w.waiting.push((person_write_root(w), k))
+  if w.writing {
+    w.again = true
+    return
+  }
+  self.flush_person_write(sub, w)
+}
+
+/// What waits to be written of the person's own lock, made where none is.
+fn ClientCore::person_write_of(self : ClientCore, sub : String) -> PersonWrite {
+  match self.lock_writes.person_writes.get(sub) {
+    Some(x) => x
+    None => {
+      let x = PersonWrite::{ latest: [], writing: false, again: false, kept: true, waiting: [], deleting: false, deleting_gen: 0, aside: [], aside_kept: true, rollback_to: None }
+      self.lock_writes.person_writes.set(sub, x)
+      x
+    }
+  }
+}
+
+/// What waits of the person's own lock written, one write at a time (`w.writing`): its aside first, then its chain
+/// (`Effect.andThen(keptAside, kept(...))`), each as it is when its turn comes; the latest pinned meanwhile written
+/// after it. A lock let go of (`forget`) has its chain's deletion written first and what was kept beside it (its aside,
+/// its genesis kept) let go of after, a failure of that never failing the deletion. Each who waits is told by the
+/// write of the root it pinned (none for a deletion), never by another's. A write that fails leaves what waits for the
+/// next retry, a pin's own failure taking that pin back.
+fn ClientCore::flush_person_write(self : ClientCore, sub : String, w : PersonWrite) -> Unit {
+  if w.writing {
+    return
+  }
+  if w.aside_kept && w.kept {
+    let told = w.waiting.copy()
+    w.waiting.clear()
+    let now = person_write_root(w)
+    for i in 0..<told.length() {
+      (told[i].1)(told[i].0 == now)
+    }
+    return
+  }
+  // (a lock let go of: its chain's deletion first, what was kept beside it let go of after it as it may be, `forget`)
+  if !w.aside_kept && (!w.deleting || w.kept) {
+    w.writing = true
+    w.again = false
+    let snap = w.aside.copy()
+    let fp = person_lock_entries_fingerprint(snap)
+    let this_rb = w.rollback_to
+    // (a deletion written: its genesis kept let go of with its aside, a retry's too, unless one was kept since)
+    let cleanup = w.deleting && w.kept
+    let cleanup_gen = w.deleting_gen
+    // (who waits on this write alone: told by the chain written after it only while that chain is still of their root)
+    let step_told = w.waiting.copy()
+    w.waiting.clear()
+    let landed = fn(r : Result[Unit, String]) -> Unit {
+      w.writing = false
+      let ok = r is Ok(_)
+      if ok && person_lock_entries_fingerprint(w.aside) == fp {
+        w.aside_kept = true
+      }
+      if ok || w.again {
+        // (written, or a pin came meanwhile whose write goes now: those of the root written next wait for it, the
+        // rest told it failed; all put in place before anyone is told, so one told that pins again finds them so)
+        let now = person_write_root(w)
+        let rest = w.waiting.copy()
+        w.waiting.clear()
+        let failed : Array[(String, (Bool) -> Unit)] = []
+        for i in 0..<step_told.length() {
+          if step_told[i].0 == now {
+            w.waiting.push(step_told[i])
+          } else {
+            failed.push(step_told[i])
+          }
+        }
+        for i in 0..<rest.length() {
+          w.waiting.push(rest[i])
+        }
+        w.again = false
+        for i in 0..<failed.length() {
+          (failed[i].1)(false)
+        }
+        if !w.writing {
+          self.flush_person_write(sub, w)
+        }
+      } else {
+        match this_rb {
+          Some(rb) => if rb.fp == person_lock_entries_fingerprint(w.latest) { self.take_person_pin_back(sub, w, rb) }
+          None => ()
+        }
+        for i in 0..<step_told.length() {
+          (step_told[i].1)(false)
+        }
+      }
+    }
+    self.personal_write(personal_aside_key(sub), if snap.length() == 0 { None } else { Some(base_codec::json_arr(snap)) }, fn(r : Result[Unit, String]) -> Unit {
+      match r {
+        Ok(_) => if cleanup { self.personal_genesis_write_k(sub, None, Some(cleanup_gen), landed) } else { landed(r) }
+        Err(_) => landed(r)
+      }
+    })
+    return
+  }
+  let cb = match self.lock_writes.on_person_lock_pinned {
+    Some(c) => c
+    None => return
+  }
+  w.writing = true
+  w.again = false
+  // (what this write writes and was asked under: each answer settled by its own write alone, true only to those who
+  // pinned the root it writes)
+  let snap = w.latest.copy()
+  let snap_fp = person_lock_entries_fingerprint(snap)
+  let snap_root = person_chain_root(snap)
+  let written_root = if w.deleting { "" } else { snap_root }
+  let this_rb = w.rollback_to
+  let told = w.waiting.copy()
+  w.waiting.clear()
+  cb(sub, snap, fn(ok : Bool) -> Unit {
+    w.writing = false
+    let mut back = false
+    if ok {
+      if !w.again {
+        w.kept = true
+        w.rollback_to = None
+      } else if snap_root.length() > 0 && person_chain_root(w.latest) == snap_root {
+        // (its root written: what goes on from it is no pin to take back)
+        w.rollback_to = None
+      }
+    } else if !w.again {
+      match this_rb {
+        Some(rb) => if rb.fp == snap_fp {
+          self.take_person_pin_back(sub, w, rb)
+          back = true
+        } else {
+          w.kept = false
+        }
+        None => w.kept = false
+      }
+    }
+    for i in 0..<told.length() {
+      (told[i].1)(ok && told[i].0 == written_root)
+    }
+    // (the next pin's write, or what a pin taken back goes back to on the disk where it is not there, or what was kept
+    // beside a lock let go of)
+    if w.again || (!w.aside_kept && (back || (w.deleting && w.kept)) && self.lock_writes.person_writes.get(sub) is Some(_)) {
+      self.flush_person_write(sub, w)
+    }
+  })
+}
+
+/// The genesis kept of a person (`genesisAs`) written, one write at a time in the order asked: a genesis put numbered
+/// as it is asked, and a deletion asked under an older number (`only_if_gen`) let be only where a genesis put after it
+/// was written, never letting go of that one nor keeping one whose write failed.
+fn ClientCore::personal_genesis_write_k(self : ClientCore, sub : String, v : Option[base_codec::Json], only_if_gen : Option[Int], k : (Result[Unit, String]) -> Unit) -> Unit {
+  let g = self.person_genesis_of(sub)
+  let put_id = if v is Some(_) {
+    g.next_id += 1
+    g.next_id
+  } else {
+    0
+  }
+  g.queue.push((v, only_if_gen, put_id, k))
+  if !g.writing {
+    self.flush_person_genesis(sub, g)
+  }
+}
+
+/// The genesis puts asked of a person so far: what a deletion asked now is asked under.
+fn ClientCore::person_genesis_gen(self : ClientCore, sub : String) -> Int {
+  self.person_genesis_of(sub).next_id
+}
+
+fn ClientCore::person_genesis_of(self : ClientCore, sub : String) -> PersonGenesisWrite {
+  match self.lock_writes.person_genesis.get(sub) {
+    Some(g) => g
+    None => {
+      let g = PersonGenesisWrite::{ next_id: 0, last_ok_id: 0, writing: false, queue: [] }
+      self.lock_writes.person_genesis.set(sub, g)
+      g
+    }
+  }
+}
+
+fn ClientCore::flush_person_genesis(self : ClientCore, sub : String, g : PersonGenesisWrite) -> Unit {
+  while !g.writing && g.queue.length() > 0 {
+    let (v, only_if_gen, put_id, k) = g.queue[0]
+    let left = g.queue.copy()
+    g.queue.clear()
+    for i in 1..<left.length() {
+      g.queue.push(left[i])
+    }
+    match only_if_gen {
+      Some(up_to) => if g.last_ok_id > up_to {
+        // (a genesis put after it was asked is written: let be)
+        k(Ok(()))
+        continue
+      }
+      None => ()
+    }
+    g.writing = true
+    self.personal_write(personal_genesis_key(sub), v, fn(r : Result[Unit, String]) -> Unit {
+      g.writing = false
+      if put_id > 0 && r is Ok(_) {
+        g.last_ok_id = put_id
+      }
+      k(r)
+      if !g.writing {
+        self.flush_person_genesis(sub, g)
+      }
+    })
+  }
+}
+
+/// The root what waits of a person is written as: none for a lock let go of.
+fn person_write_root(w : PersonWrite) -> String {
+  if w.deleting { "" } else { person_chain_root(w.latest) }
+}
+
+/// The root of a chain of the person's own lock, "" where it has none.
+fn person_chain_root(es : Array[base_codec::Json]) -> String {
+  if es.length() == 0 { "" } else { lock_entry_hash(codec_to_form(es[0]), native_lock_crypto()) }
+}
+
+/// A pin taken back where its write fails (`rollbackPendingGenesis`), only by the write of that pin: what it went in
+/// place of is the word again, here and for the account mounted, whichever mount it is, written as it was before (its
+/// aside put back where the pin's moved it, the chain written again where it was not), a first pin let go of whole.
+fn ClientCore::take_person_pin_back(self : ClientCore, sub : String, w : PersonWrite, rb : PersonRollback) -> Unit {
+  let pin_fp = person_lock_entries_fingerprint(w.latest)
+  let pin_aside_fp = person_lock_entries_fingerprint(w.aside)
+  if rb.was.length() == 0 && !rb.was_deleting {
+    self.lock_writes.person_writes.remove(sub)
+  } else if rb.was.length() == 0 {
+    // (a deletion waited before it: the deletion the word again, still to be written where it was not)
+    w.latest = []
+    w.aside = []
+    w.deleting = true
+    w.kept = rb.was_kept
+    w.aside_kept = rb.was_aside_kept && pin_aside_fp == person_lock_entries_fingerprint([])
+    w.rollback_to = None
+  } else {
+    w.latest = rb.was.copy()
+    w.aside = rb.had.copy()
+    w.deleting = false
+    w.kept = rb.was_kept
+    w.aside_kept = rb.was_aside_kept && pin_aside_fp == person_lock_entries_fingerprint(rb.had)
+    w.rollback_to = None
+  }
+  if sub == self.membership.effective_sub() && person_lock_entries_fingerprint(self.person_lock_entries) == pin_fp {
+    self.person_lock_entries = rb.was.copy()
+    self.person_lock_aside = rb.had.copy()
+    self.refresh_all_moved_effective()
+    self.wake_paused_stations_on_lock_change("")
+    self.pair_told(false, true)
+  }
+}
+
+/// What waits to be written of the person's own lock written again, as it is (`w.latest`, its aside first): never
+/// what is pinned now put in its place.
+fn ClientCore::retry_person_write(self : ClientCore, sub : String) -> Unit {
+  match self.lock_writes.person_writes.get(sub) {
+    Some(w) => if (!w.aside_kept || !w.kept) && !w.writing { self.flush_person_write(sub, w) }
+    None => ()
+  }
+}
+
+/// The person's own lock read from the disk (`load_person_lock_json`) met with what this run pinned of them
+/// (`person_writes`, `#pinned`): that is the word wherever it is, the disk's read let be, and what waits written again.
+pub fn ClientCore::merge_person_writes(self : ClientCore, sub : String) -> Unit {
+  let w = match self.lock_writes.person_writes.get(sub) {
+    Some(x) => x
+    None => return
+  }
+  if w.deleting {
+    // (the lock let go of here is the latest word: what the disk still keeps of it, a deletion not written yet or
+    // failed, is not pinned again, and the deletion is written again where it did not go through)
+    self.person_lock_entries = []
+    self.person_lock_aside = []
+    self.refresh_all_moved_effective()
+    self.retry_person_write(sub)
+    return
+  }
+  if w.latest.length() == 0 {
+    return
+  }
+  // (what this run pinned of them is theirs here, `#pinned`: the disk's read, never newer in this run, is not put
+  // over it, nor written back)
+  if person_lock_entries_fingerprint(self.person_lock_entries) != person_lock_entries_fingerprint(w.latest) {
+    self.person_lock_entries = []
+    self.person_lock_aside = []
+    let _ = self.load_person_lock_json_inner(base_codec::json_arr(w.latest), sub, true)
+    self.person_lock_aside = w.aside.copy()
+    self.refresh_all_moved_effective()
+  }
+  self.retry_person_write(sub)
+}
+
+/// The genesis hash of the person's own lock pinned here, "" where none is.
+pub fn ClientCore::person_lock_root(self : ClientCore) -> String {
+  if self.person_lock_entries.length() == 0 {
+    return ""
+  }
+  lock_entry_hash(codec_to_form(self.person_lock_entries[0]), native_lock_crypto())
+}
+
+/// The person's own lock moved on or was replaced at the cloud (`personal_lock`, `cloudNotified`): nothing where it
+/// is the head pinned already; else the cloud's chain read, one read at a time and once more for what came meanwhile.
+/// A device with none pinned takes nothing from the cloud here (it joins a lock face to face).
+pub fn ClientCore::personal_lock_notified(self : ClientCore, sub : String, head : base_codec::Json) -> Unit {
+  if sub.length() == 0 || sub != self.membership.effective_sub() {
+    return
+  }
+  // (none pinned: nothing to read; a lock let go of here whose deletion did not go through is written again)
+  if self.person_lock_entries.length() == 0 {
+    self.retry_person_write(sub)
+    return
+  }
+  let root = self.person_lock_root()
+  // (the head pinned already, and kept: nothing to read; kept not yet, written again)
+  match (base_codec::json_get(head, "seq"), base_codec::json_get(head, "hash"), base_codec::json_get(head, "genesis")) {
+    (Some(base_codec::Json::Num(n, _)), Some(base_codec::Json::Str(h)), Some(base_codec::Json::Str(g))) =>
+    match json_safe_int(n) {
+      Some(at) => if g == root && at < self.person_lock_entries.length() && lock_entry_hash(codec_to_form(self.person_lock_entries[at]), native_lock_crypto()) == h {
+        self.retry_person_write(sub)
+        return
+      }
+      None => ()
+    }
+    _ => ()
+  }
+  if self.lock_writes.person_pulling {
+    self.lock_writes.person_again = true
+    return
+  }
+  self.lock_writes.person_pulling = true
+  self.lock_writes.person_again = false
+  self.pull_person_lock(sub)
+}
+
+fn ClientCore::pull_person_lock(self : ClientCore, sub : String) -> Unit {
+  let epoch = self.account_epoch
+  let end = fn() -> Unit {
+    // (an account let go of meanwhile: its pull's flags were reset with it, the account after it's left alone)
+    if self.account_epoch != epoch {
+      return
+    }
+    if self.lock_writes.person_again && sub == self.membership.effective_sub() {
+      self.lock_writes.person_again = false
+      self.pull_person_lock(sub)
+    } else {
+      self.lock_writes.person_pulling = false
+      self.lock_writes.person_again = false
+    }
+  }
+  let still = fn() -> Bool { self.account_epoch == epoch && sub == self.membership.effective_sub() }
+  let take = fn(entries : Array[form::Json]) -> Unit {
+    // (read again after the cloud answered: a newer pin made meanwhile is what the cloud's chain meets)
+    if !still() || entries.length() == 0 || self.person_lock_entries.length() == 0 {
+      return
+    }
+    let raw : Array[base_codec::Json] = []
+    for i in 0..<entries.length() {
+      raw.push(form_to_codec(entries[i]))
+    }
+    let (_, changed) = self.load_person_lock_json_inner(base_codec::json_arr(raw), sub, false)
+    if changed {
+      self.keep_person_lock_pinned(sub)
+    } else {
+      self.retry_person_write(sub)
+    }
+  }
+  self.cloud_lock_req_k(sub, "GET", PERSONAL_LOCK_PATH, None, LOCK_ASKED_MS, still, fn(step : CloudLockStep) -> Unit {
+    if !still() {
+      end()
+      return
+    }
+    let entries = match step {
+      CloudLockStep::Done(j) =>
+      match cloud_lock_entries_of(j) {
+        Some(xs) => xs
+        None => []
+      }
+      CloudLockStep::Refused(_, _, _) => {
+        end()
+        return
+      }
+    }
+    let pinned_root = self.person_lock_root()
+    let c = native_lock_crypto()
+    if entries.length() > 0 && pinned_root.length() > 0 && lock_entry_hash(entries[0], c) != pinned_root {
+      // The cloud's active root is another (`replace`): what it keeps of the root pinned here (`?root=`), where a
+      // `device.remove` of it may have gone meanwhile.
+      self.cloud_lock_req_k(sub, "GET", PERSONAL_LOCK_PATH + "?root=" + encode_uri_component(pinned_root), None, LOCK_ASKED_MS, still, fn(old : CloudLockStep) -> Unit {
+        match old {
+          CloudLockStep::Done(j) =>
+          match cloud_lock_entries_of(j) {
+            Some(xs) => take(xs)
+            None => ()
+          }
+          CloudLockStep::Refused(_, _, _) => ()
+        }
+        end()
+      })
+      return
+    }
+    take(entries)
+    end()
+  })
+}

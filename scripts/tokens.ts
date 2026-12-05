@@ -1,29 +1,6 @@
-// Writes the app's tokens (libs/ui/src/controls/tokens_data.mbt) from still.fail's type scale, lines and corners
-// (web/ui/src/tokens.ts), so the web's pages and the app have one set; and holds still.fail's colours
-// (web/ui/src/palette.ts) to what reads: each ink on the grounds it is drawn on, by WCAG 2.1's contrast ratio and
-// APCA's Lc. `--check` fails when the file is not what the tokens make or a pair falls under its floor; `--report`
-// prints every pair.
-import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+// Holds still.fail's colours (web/ui/src/palette.ts) to what reads: each ink on the grounds it is drawn on, by WCAG 2.1's
+// contrast ratio and APCA's Lc. `--check` fails when a pair falls under its floor; `--report` prints every pair.
 import { PALETTE, TONE } from "../web/ui/src/palette.ts";
-import { LEADING, RADII, TYPE_SCALE } from "../web/ui/src/tokens.ts";
-
-const at = (p: string) => fileURLToPath(new URL(`../${p}`, import.meta.url));
-const out = at("libs/ui/src/controls/tokens_data.mbt");
-
-// --- the app's tokens
-
-const num = (n: number) => (Number.isInteger(n) ? `${n}.0` : `${n}`);
-const lets: [string, number][] = [];
-for (const screen of ["wide", "narrow"] as const)
-  for (const [role, t] of Object.entries(TYPE_SCALE[screen])) {
-    lets.push([`token_${screen}_${role}`, t.size], [`token_${screen}_${role}_line`, t.line]);
-  }
-for (const [name, n] of Object.entries(LEADING)) lets.push([`token_leading_${name}`, n]);
-for (const [name, n] of Object.entries(RADII.app)) lets.push([`token_${name}`, n]);
-const text =
-  "// Made by scripts/tokens.ts from web/ui/src/tokens.ts: do not edit.\n" +
-  lets.map(([name, n]) => `\n///|\nlet ${name} : Double = ${num(n)}\n`).join("");
 
 // --- contrast
 
@@ -114,11 +91,8 @@ if (process.argv.includes("--report")) {
   }
 }
 if (process.argv.includes("--check")) {
-  let was = "";
-  try { was = readFileSync(out, "utf8"); } catch {}
-  if (was !== text) { console.error(`not what web/ui/src/tokens.ts makes: ${out} — run node scripts/tokens.ts`); process.exit(1); }
   if (low.length) {
     for (const r of low) console.error(`${r.theme}: ${r.ink} on ${r.ground} reads ${r.wcag.toFixed(2)}:1, Lc ${r.apca.toFixed(1)}: under ${r.kind}' floor (${floors[r.kind].wcag}:1, Lc ${floors[r.kind].apca}) — web/ui/src/palette.ts`);
     process.exit(1);
   }
-} else if (!process.argv.includes("--report")) writeFileSync(out, text);
+}

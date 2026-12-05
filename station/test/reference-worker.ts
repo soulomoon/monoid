@@ -1,6 +1,8 @@
-// The reads as a reader thread answered them before the MoonBit program took them (read/pool.ts MOVED, HISTORY), the
-// checkpoint, and a card's queued pages (`internalCardEditPage`, `internalCardMessagePage`, outside `ops` as a device
-// may not ask them): what the program's answers are compared with (`REFERENCE`, given to a test's Readers). A read-only
+// The reads as a reader thread answered them before the reader took them (read/pool.ts MOVED, HISTORY), the
+// checkpoint, a card's queued pages, the jobs' ends, and the profiles' pace hours (`internalCardEditPage`,
+// `internalCardMessagePage`, `internalJobsEnds`, `internalProfileHours`, outside `ops` as a device may not ask them):
+// what the program's answers are compared with
+// (`REFERENCE`, given to a test's Readers). A read-only
 // connection of its own (WAL lets readers and the one writer go on together), each read by the table it is given; what
 // it answers is text, ready to send.
 import { join } from "node:path";
@@ -12,6 +14,8 @@ import { ops, type ReadOp } from "./reference/ops.ts";
 import { openStore } from "./reference/store.ts";
 import { HttpError, spokenIn } from "./reference/views.ts";
 import { cardEditPage, cardMessagePage } from "../src/store/card-outbox.ts";
+import { readJobsEnds } from "../src/store/job-ends.ts";
+import { readProfileHours } from "../src/store/profile-hours.ts";
 
 /// How long a checkpoint of a log past its bound waits for the readers and the writer.
 const HARD_WAIT_MS = 1000;
@@ -94,4 +98,6 @@ parentPort!.on("message", async (ask: Ask) => {
 serveReads(ops, {
   internalCardEditPage: (db, a) => cardEditPage(db, a.thread, a.target, a.before),
   internalCardMessagePage: (db, a) => cardMessagePage(db, a.thread, a.target, a.before),
+  internalJobsEnds: (db, a) => readJobsEnds(db, Array.isArray(a.ids) ? a.ids : []),
+  internalProfileHours: (db, a) => readProfileHours(db, a ?? {}),
 });

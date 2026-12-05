@@ -1,0 +1,536 @@
+// Bitwarden's keys, 1:1 with `client/core-ts/src/passwords/bitwarden-crypto.ts`: the master key (KDF 0 PBKDF2-SHA256,
+// KDF 1 Argon2id over SHA-256 of the email), the master password hash `/identity/connect/token` is sent, the stretched
+// master key (HKDF-Expand `enc` / `mac`), EncString type 2 (`2.<iv>|<ct>|<mac>`: AES-256-CBC, HMAC-SHA256 over
+// `iv ‖ ct` checked in constant time before anything is decrypted), the user key, an item's own key and the PIN's
+// wrapping of the user key. No IO: a host's native PBKDF2 or Argon2id is handed in where it has one, else this package's
+// own. Every key derived on the way (a PIN's master key, a stretched key, a MAC) is wiped once done with; what the caller
+// hands in or gets back is the caller's to wipe. An email is folded as V8 folds it (`js_lower`).
+
+import "base_codec"
+import "crypto"
+import "vault_core"
+
+/// A Bitwarden account's KDF (`KdfConfig`): 0 PBKDF2-SHA256 with its iterations, 1 Argon2id with its iterations, memory
+/// (MiB) and parallelism.
+pub enum KdfConfig {
+  Pbkdf2(Int)
+  Argon2id(Int, Int, Int)
+}
+
+/// A 64-byte Bitwarden key in its halves (`SymmetricKey`).
+pub struct SymmetricKey {
+  pub enc_key : Bytes
+  pub mac_key : Bytes
+}
+
+/// The PBKDF2 iterations a PIN's key is made with.
+pub let PIN_ITERATIONS : Int = 100000
+
+/// Whether `a` and `b` are the same bytes, looked at in constant time over their length (`constantTimeEqual`).
+pub fn constant_time_equal(a : Bytes, b : Bytes) -> Bool {
+  crypto::constant_time_eq(a, b)
+}
+
+/// ASCII letters lower-cased, every other byte as it is.
+pub fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    out[i] = (if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte()
+  }
+  out.to_string()
+}
+
+/// An account's email as Bitwarden salts with it (`normalizeEmail`: trimmed as JavaScript trims, lower case).
+pub fn normalize_email(email : String) -> String {
+  vault_core::js_lower(vault_core::js_trim(email))
+}
+
+/// Whether `config` is one Bitwarden's KDF takes (`deriveMasterKey`'s bounds): PBKDF2 of 5,000 to 2,000,000
+/// iterations; Argon2id of 2 to 64 iterations, 16 to 1,024 MiB and 1 to 16 lanes.
+pub fn kdf_ok(config : KdfConfig) -> Bool {
+  match config {
+    KdfConfig::Pbkdf2(n) => n >= 5000 && n <= 2000000
+    KdfConfig::Argon2id(n, m, p) => n >= 2 && n <= 64 && m >= 16 && m <= 1024 && p >= 1 && p <= 16
+  }
+}
+
+/// A host runner's 32-byte key as a copy of its own, what the runner handed back wiped whatever its length (it may be
+/// the runner's own buffer or one of the copies it was handed); none where it gave none of 32 bytes.
+fn runner_copy(got : Option[Bytes]) -> Option[Bytes] {
+  match got {
+    Some(out) => {
+      let k = if out.length() == 32 { Some(vault_core::concat_all([out])) } else { None }
+      vault_core::zero_bytes(out)
+      k
+    }
+    None => None
+  }
+}
+
+fn pbkdf2_sha256(password : Bytes, salt : Bytes, iterations : Int, native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]]) -> Result[Bytes, String] {
+  match native {
+    Some(run) => {
+      // (the host handed copies of its inputs, so what it hands back may be one of them or its own buffer: the key
+      // taken as a copy, then what it handed back and both copies wiped, the caller's own never touched)
+      let pw = vault_core::concat_all([password])
+      let sa = vault_core::concat_all([salt])
+      let got = run(pw, sa, iterations, 32)
+      let copy = runner_copy(got)
+      vault_core::zero_bytes(pw)
+      vault_core::zero_bytes(sa)
+      match copy {
+        Some(k) => return Ok(k)
+        None => ()
+      }
+    }
+    None => ()
+  }
+  match crypto::pbkdf2_hmac_sha256(password, salt, iterations, 32) {
+    Ok(k) => Ok(k)
+    Err(_) => Err("PBKDF2 failed")
+  }
+}
+
+/// The 32-byte master key of `password` and `email` under `config` (`deriveMasterKey`), by the host's Argon2id or
+/// PBKDF2 where it gives one (`Argon2Runner`: password, salt, iterations, memory in KiB, parallelism, length;
+/// `Pbkdf2Runner`: password, salt, iterations, length; each none where it cannot), else this package's own.
+pub fn derive_master_key(
+  password : String,
+  email : String,
+  config : KdfConfig,
+  argon2 : Option[(Bytes, Bytes, Int, Int, Int, Int) -> Option[Bytes]] = None,
+  pbkdf2_native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]] = None,
+) -> Result[Bytes, String] {
+  let pw = password.to_bytes()
+  let salt_text = normalize_email(email).to_bytes()
+  let out = derive_from(pw, salt_text, config, argon2, pbkdf2_native)
+  vault_core::zero_bytes(pw)
+  out
+}
+
+fn derive_from(
+  pw : Bytes,
+  salt_text : Bytes,
+  config : KdfConfig,
+  argon2 : Option[(Bytes, Bytes, Int, Int, Int, Int) -> Option[Bytes]],
+  pbkdf2_native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]],
+) -> Result[Bytes, String] {
+  match config {
+    KdfConfig::Pbkdf2(n) => {
+      if !kdf_ok(config) {
+        return Err("invalid PBKDF2 iterations")
+      }
+      pbkdf2_sha256(pw, salt_text, n, pbkdf2_native)
+    }
+    KdfConfig::Argon2id(n, m, p) => {
+      if !kdf_ok(config) {
+        return Err("invalid Argon2id parameters")
+      }
+      let salt = crypto::sha256(salt_text)
+      let kib = m * 1024
+      match argon2 {
+        Some(run) => {
+          // (copies handed to the host, as for PBKDF2)
+          let pw2 = vault_core::concat_all([pw])
+          let copy = runner_copy(run(pw2, vault_core::concat_all([salt]), n, kib, p, 32))
+          vault_core::zero_bytes(pw2)
+          match copy {
+            Some(k) => {
+              vault_core::zero_bytes(salt)
+              return Ok(k)
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      argon2id(pw, salt, n, kib, p, 32)
+    }
+  }
+}
+
+/// The base64 master password hash sent to `/identity/connect/token` (`deriveMasterPasswordHash`): one PBKDF2 round of
+/// the master key salted with the password.
+pub fn derive_master_password_hash(master_key : Bytes, password : String) -> Result[String, String] {
+  if master_key.length() != 32 {
+    return Err("master key must be 32 bytes")
+  }
+  let pw = password.to_bytes()
+  let hashed = crypto::pbkdf2_hmac_sha256(master_key, pw, 1, 32)
+  vault_core::zero_bytes(pw)
+  match hashed {
+    Ok(h) => {
+      let out = base_codec::base64_encode(h)
+      vault_core::zero_bytes(h)
+      Ok(out)
+    }
+    Err(_) => Err("PBKDF2 failed")
+  }
+}
+
+/// The master key stretched to a key of its own (`stretchMasterKey`): HKDF-Expand of it with `enc`, then with `mac`.
+pub fn stretch_master_key(master_key : Bytes) -> Result[SymmetricKey, String] {
+  if master_key.length() != 32 {
+    return Err("master key must be 32 bytes")
+  }
+  match (crypto::hkdf_sha256_expand(master_key, "enc".to_bytes(), 32), crypto::hkdf_sha256_expand(master_key, "mac".to_bytes(), 32)) {
+    (Ok(e), Ok(m)) => Ok(SymmetricKey::{ enc_key: e, mac_key: m })
+    _ => Err("HKDF failed")
+  }
+}
+
+/// A 64-byte key in its halves (`splitSymmetricKey`).
+pub fn split_symmetric_key(raw : Bytes) -> Result[SymmetricKey, String] {
+  if raw.length() != 64 {
+    return Err("expected 64-byte symmetric key, got " + raw.length().to_string())
+  }
+  Ok(SymmetricKey::{ enc_key: raw.slice(0, 32), mac_key: raw.slice(32, 64) })
+}
+
+/// The key's 64 bytes (`joinSymmetricKey`).
+pub fn join_symmetric_key(key : SymmetricKey) -> Bytes {
+  vault_core::concat_all([key.enc_key, key.mac_key])
+}
+
+/// Both halves of `key` wiped.
+pub fn wipe_key(key : SymmetricKey) -> Unit {
+  vault_core::zero_bytes(key.enc_key)
+  vault_core::zero_bytes(key.mac_key)
+}
+
+fn key_ok(key : SymmetricKey) -> Bool {
+  key.enc_key.length() == 32 && key.mac_key.length() == 32
+}
+
+/// `plain` as an EncString type 2 under `key` and `iv` (`encryptEncString`).
+pub fn encrypt_enc_string(plain : Bytes, key : SymmetricKey, iv : Bytes) -> Result[String, String] {
+  if iv.length() != 16 {
+    return Err("AES-CBC IV must be 16 bytes")
+  }
+  if !key_ok(key) {
+    return Err("key must be 32 + 32 bytes")
+  }
+  let ct = match aes256_cbc_encrypt(key.enc_key, iv, plain) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let mac = crypto::hmac_sha256(key.mac_key, vault_core::concat_all([iv, ct]))
+  Ok("2." + base_codec::base64_encode(iv) + "|" + base_codec::base64_encode(ct) + "|" + base_codec::base64_encode(mac))
+}
+
+/// The bytes an EncString type 2 holds under `key` (`decryptEncStringBytes`): its MAC checked in constant time before
+/// any of it is decrypted. Every refusal names what was wrong with its shape, or that the MAC did not hold, or that its
+/// padding did not; never anything of the key or the plaintext.
+pub fn decrypt_enc_string_bytes(enc : String, key : SymmetricKey) -> Result[Bytes, String] {
+  let dot = index_of_byte(enc, 46)
+  if dot <= 0 {
+    return Err("malformed EncString")
+  }
+  let kind = enc.slice(0, dot)
+  if kind != "2" {
+    return Err("unsupported EncString type " + kind)
+  }
+  let parts = split_bytes(enc.slice(dot + 1, enc.length()), 124)
+  if parts.length() != 3 {
+    return Err("malformed EncString type 2 parts")
+  }
+  let (iv, ct, mac) = match (from_base64(parts[0]), from_base64(parts[1]), from_base64(parts[2])) {
+    (Some(a), Some(b), Some(c)) => (a, b, c)
+    _ => return Err("invalid EncString type 2 payload")
+  }
+  if iv.length() != 16 || ct.length() == 0 || ct.length() % 16 != 0 || mac.length() != 32 {
+    return Err("invalid EncString type 2 payload")
+  }
+  if !key_ok(key) {
+    return Err("key must be 32 + 32 bytes")
+  }
+  let expected = crypto::hmac_sha256(key.mac_key, vault_core::concat_all([iv, ct]))
+  let same = constant_time_equal(mac, expected)
+  vault_core::zero_bytes(expected)
+  if !same {
+    return Err("EncString MAC verification failed")
+  }
+  aes256_cbc_decrypt(key.enc_key, iv, ct)
+}
+
+/// The text an EncString type 2 holds (`decryptEncString`), its UTF-8 read as `TextDecoder` reads it.
+pub fn decrypt_enc_string(enc : String, key : SymmetricKey) -> Result[String, String] {
+  match decrypt_enc_string_bytes(enc, key) {
+    Ok(b) => {
+      let s = utf8_text(b)
+      vault_core::zero_bytes(b)
+      Ok(s)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// The user key of `profile.key` / the token's `Key` under the master key (`decryptUserKey`).
+pub fn decrypt_user_key(protected_key : String, master_key : Bytes) -> Result[SymmetricKey, String] {
+  let stretched = match stretch_master_key(master_key) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  let out = decrypt_raw_key(protected_key, stretched)
+  wipe_key(stretched)
+  out
+}
+
+/// An item's own key (`cipher.key`) under the user key (`decryptCipherKey`).
+pub fn decrypt_cipher_key(cipher_key : String, user_key : SymmetricKey) -> Result[SymmetricKey, String] {
+  decrypt_raw_key(cipher_key, user_key)
+}
+
+fn decrypt_raw_key(enc : String, key : SymmetricKey) -> Result[SymmetricKey, String] {
+  match decrypt_enc_string_bytes(enc, key) {
+    Ok(raw) => {
+      let out = split_symmetric_key(raw)
+      vault_core::zero_bytes(raw)
+      out
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn pin_key(pin : String, salt : Bytes, pbkdf2_native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]]) -> Result[SymmetricKey, String] {
+  let pin_bytes = pin.to_bytes()
+  let derived = pbkdf2_sha256(pin_bytes, salt, PIN_ITERATIONS, pbkdf2_native)
+  vault_core::zero_bytes(pin_bytes)
+  let master = match derived {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let out = stretch_master_key(master)
+  vault_core::zero_bytes(master)
+  out
+}
+
+/// The user key wrapped with a PIN (`wrapUserKeyWithPin`): PBKDF2-SHA256 of 100,000 iterations, stretched, then an
+/// EncString type 2 of the key's 64 bytes.
+pub fn wrap_user_key_with_pin(
+  user_key : SymmetricKey,
+  pin : String,
+  salt : Bytes,
+  iv : Bytes,
+  pbkdf2_native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]] = None,
+) -> Result[String, String] {
+  if !key_ok(user_key) {
+    return Err("key must be 32 + 32 bytes")
+  }
+  let k = match pin_key(pin, salt, pbkdf2_native) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  let raw = join_symmetric_key(user_key)
+  let out = encrypt_enc_string(raw, k, iv)
+  vault_core::zero_bytes(raw)
+  wipe_key(k)
+  out
+}
+
+/// The user key a PIN wrapped (`unwrapUserKeyWithPin`); an error for a wrong PIN or a changed wrapping alike.
+pub fn unwrap_user_key_with_pin(
+  wrapped : String,
+  pin : String,
+  salt : Bytes,
+  pbkdf2_native : Option[(Bytes, Bytes, Int, Int) -> Option[Bytes]] = None,
+) -> Result[SymmetricKey, String] {
+  let k = match pin_key(pin, salt, pbkdf2_native) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  let out = decrypt_raw_key(wrapped, k)
+  wipe_key(k)
+  out
+}
+
+// ── Text and base64 as the TypeScript core reads them ──
+
+/// The code point at byte `i` of `s` and its length in bytes.
+fn cp_at(s : String, i : Int) -> (Int, Int) {
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 {
+    (b0, 1)
+  } else if b0 < 0xE0 && i + 1 < s.length() {
+    (((b0 & 0x1F) << 6) | (s.code_unit_at(i + 1) & 0x3F), 2)
+  } else if b0 < 0xF0 && i + 2 < s.length() {
+    (((b0 & 0x0F) << 12) | ((s.code_unit_at(i + 1) & 0x3F) << 6) | (s.code_unit_at(i + 2) & 0x3F), 3)
+  } else if i + 3 < s.length() {
+    (
+      ((b0 & 0x07) << 18) | ((s.code_unit_at(i + 1) & 0x3F) << 12) | ((s.code_unit_at(i + 2) & 0x3F) << 6) |
+      (s.code_unit_at(i + 3) & 0x3F),
+      4,
+    )
+  } else {
+    (b0, 1)
+  }
+}
+
+/// A hex digit's value of either case, else -1.
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+fn index_of_byte(s : String, c : Int) -> Int {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == c {
+      return i
+    }
+  }
+  -1
+}
+
+/// `s.split(sep)` of one ASCII byte, as JavaScript splits (an empty part kept wherever two meet or one ends it).
+pub fn split_bytes(s : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == sep {
+      out.push(s.slice(from, i))
+      from = i + 1
+    }
+  }
+  out.push(s.slice(from, s.length()))
+  out
+}
+
+fn b64_value(c : Int) -> Int {
+  if c >= 65 && c <= 90 {
+    c - 65
+  } else if c >= 97 && c <= 122 {
+    c - 71
+  } else if c >= 48 && c <= 57 {
+    c + 4
+  } else if c == 43 {
+    62
+  } else if c == 47 {
+    63
+  } else {
+    -1
+  }
+}
+
+/// Standard base64 with its padding (`fromBase64`): none where it is not that — a length no multiple of four, a
+/// character not of the alphabet, `=` anywhere but the padding, or bits left over that are not zero.
+pub fn from_base64(text : String) -> Option[Bytes] {
+  let n = text.length()
+  if n % 4 != 0 {
+    return None
+  }
+  let pad = if n == 0 || text.code_unit_at(n - 1) != 61 { 0 } else if text.code_unit_at(n - 2) == 61 { 2 } else { 1 }
+  let out = Bytes::new(n / 4 * 3 - pad)
+  let mut o = 0
+  let mut i = 0
+  while i < n {
+    let tail = if i == n - 4 { pad } else { 0 }
+    let a = b64_value(text.code_unit_at(i))
+    let b = b64_value(text.code_unit_at(i + 1))
+    let c = if tail == 2 { 0 } else { b64_value(text.code_unit_at(i + 2)) }
+    let d = if tail >= 1 { 0 } else { b64_value(text.code_unit_at(i + 3)) }
+    if (a | b | c | d) < 0 {
+      return None
+    }
+    let v = (a << 18) | (b << 12) | (c << 6) | d
+    out[o] = ((v >> 16) & 255).to_byte()
+    o += 1
+    if tail < 2 {
+      out[o] = ((v >> 8) & 255).to_byte()
+      o += 1
+    }
+    if tail < 1 {
+      out[o] = (v & 255).to_byte()
+      o += 1
+    }
+    if (tail == 1 && (c & 3) != 0) || (tail == 2 && (b & 15) != 0) {
+      return None
+    }
+    i += 4
+  }
+  Some(out)
+}
+
+/// `bytes` as `TextDecoder` reads them: a leading byte order mark dropped, every ill-formed sequence one U+FFFD (its
+/// longest well-formed start, WHATWG's way).
+pub fn utf8_text(bytes : Bytes) -> String {
+  utf8_decode(bytes, true)
+}
+
+/// `bytes` as UTF-8, each ill-formed sequence one U+FFFD; a leading byte order mark dropped where `strip_bom`.
+pub fn utf8_decode(bytes : Bytes, strip_bom : Bool) -> String {
+  let n = bytes.length()
+  let sb = StringBuilder::new()
+  let mut i = if strip_bom && n >= 3 && (bytes[0].to_int() & 0xFF) == 0xEF && (bytes[1].to_int() & 0xFF) == 0xBB && (bytes[2].to_int() & 0xFF) == 0xBF {
+    3
+  } else {
+    0
+  }
+  while i < n {
+    let b0 = bytes[i].to_int() & 0xFF
+    let (need, lo, hi) = if b0 < 0x80 {
+      (0, 0x80, 0xBF)
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      (1, 0x80, 0xBF)
+    } else if b0 == 0xE0 {
+      (2, 0xA0, 0xBF)
+    } else if b0 == 0xED {
+      (2, 0x80, 0x9F)
+    } else if b0 >= 0xE1 && b0 <= 0xEF {
+      (2, 0x80, 0xBF)
+    } else if b0 == 0xF0 {
+      (3, 0x90, 0xBF)
+    } else if b0 == 0xF4 {
+      (3, 0x80, 0x8F)
+    } else if b0 >= 0xF1 && b0 <= 0xF3 {
+      (3, 0x80, 0xBF)
+    } else {
+      (-1, 0, 0)
+    }
+    if need < 0 {
+      write_replacement(sb)
+      i += 1
+      continue
+    }
+    let mut j = 1
+    let mut ok = true
+    while j <= need {
+      if i + j >= n {
+        ok = false
+        break
+      }
+      let c = bytes[i + j].to_int() & 0xFF
+      let (l, h) = if j == 1 { (lo, hi) } else { (0x80, 0xBF) }
+      if c < l || c > h {
+        ok = false
+        break
+      }
+      j += 1
+    }
+    if ok {
+      for k in 0..<(need + 1) {
+        sb.write_byte(bytes[i + k])
+      }
+      i += need + 1
+    } else {
+      // (the well-formed start read so far is one U+FFFD; the byte that broke it is read again)
+      write_replacement(sb)
+      i += j
+    }
+  }
+  sb.to_string()
+}
+
+fn write_replacement(sb : StringBuilder) -> Unit {
+  sb.write_byte(0xEF.to_byte())
+  sb.write_byte(0xBF.to_byte())
+  sb.write_byte(0xBD.to_byte())
+}

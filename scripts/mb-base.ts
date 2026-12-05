@@ -1,11 +1,9 @@
 // The base in MoonBit knows no program (libs/base/AGENTS.md): not still.fail's app, station or cloud, nor the program
-// it was first written for outside this repository (an instant messenger). As mbui's own rule is held (libs/ui's
-// detlint, `app-word`), and here over comments too, since none of these files needs the names even there. Refused:
-//   - a member of its workspace (moon.work) but itself and mbui, a module it imports (moon.mod) but mbui;
-//   - a package of it importing anything but its own packages, mbui's `effect` and MoonBit's core (`moonbitlang/core`),
-//     in any of its moon.pkg's import blocks (its tests' too: `import { … } for "test"`);
-//   - mbui's `effect` taking more of mbui than OF_MBUI says, or scripts/check.sh not running the base's moon step for
-//     a change to each of those: what the base is built with is checked again when it changes;
+// it was first written for outside this repository (an instant messenger), over comments too, since none of these
+// files needs the names even there. Refused:
+//   - a member of its workspace (moon.work) but itself, a module it imports (moon.mod) at all;
+//   - a package of it importing anything but its own packages (`effect` and `halt` among them) and MoonBit's core
+//     (`moonbitlang/core`), in any of its moon.pkg's import blocks (its tests' too: `import { … } for "test"`);
 //   - a library named to link (a moon.pkg's link flags): what a program built on it links is that program's to say
 //     (the Rust shell's `libstillfail_shell.a` natively), as where a page serves iroh for the browser from is
 //     (`stillfail_iroh_wasm.js` and its wasm): the page's shell loads the address it is given, and no other file here
@@ -25,14 +23,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../libs/base", import.meta.url));
 
-/// What a package here may import: the library's own packages, mbui's effect, MoonBit's core.
-const MAY = /^(base\/[a-z_]+|ui\/effect|moonbitlang\/core\/.+)$/;
-/// The workspace: the library and mbui, which it takes `effect` of.
-const MEMBERS = [".", "../ui"];
-/// The packages of mbui the base is built with: `effect`, and what `effect` imports of mbui, through any number of
-/// imports. scripts/check.sh type-checks and tests the base again for a change to any of them, and names them there.
-const OF_MBUI = ["effect", "halt"];
-const CHECK = "scripts/check.sh";
+/// What a package here may import: the library's own packages, MoonBit's core.
+const MAY = /^(base\/[a-z_]+|moonbitlang\/core\/.+)$/;
+/// The workspace: the library alone.
+const MEMBERS = ["."];
 
 /// still.fail's name, its code's prefixes (`sf_`, `sfh_`, the app's `sf…` packages: mbui's own list), its programs and
 /// what is theirs.
@@ -47,7 +41,7 @@ const ITS_WORDS = /(?<![A-Za-z0-9])(conversations?|members?|im)(?![A-Za-z0-9])/g
 /// Where a file still says one of WORDS: [file, the text it is said in, how many times the file says it, what takes
 /// it away]. The text is let be only whole (not as part of a longer name), and as many times as said here: once more
 /// is refused, once fewer lowers the count. This table only falls.
-const C_INTERFACE = "the Rust shell's C interface named for no program (client/shell/src/lib.rs: what every program linked to it declares, station/mb/src/host/host.c too)";
+const C_INTERFACE = "the Rust shell's C interface named for no program (client/shell/src/lib.rs: what every program linked to it declares)";
 const KEY = "the key renamed in the device base's words (client/core-ts/src/lang.zh.json, lang.en.json, whose texts say \"the server\" already)";
 const REASON = "another reason on the wire: it is what a peer closes a connection with as it takes a device out (client/core-ts/src/mesh.ts reads the same), and the key of the words for it";
 const NAMED: [file: string, text: string, times: number, until: string][] = [
@@ -98,23 +92,10 @@ const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 // ── the workspace and the module ──
 
 const members = blocks(text("moon.work"), /\bmembers\s*=\s*\[/);
-if (members.join() !== MEMBERS.join()) wrong.push(`moon.work: its members are ${members.join(", ")}: the library and mbui alone (${MEMBERS.join(", ")})`);
+if (members.join() !== MEMBERS.join()) wrong.push(`moon.work: its members are ${members.join(", ")}: the library alone (${MEMBERS.join(", ")})`);
 for (const imported of blocks(text("moon.mod"), /\bimport\s*\{/)) {
-  if (imported.replace(/@.*$/, "") !== "ui") wrong.push(`moon.mod: imports the module ${imported}: of other modules the base takes mbui alone (its effect)`);
+  wrong.push(`moon.mod: imports the module ${imported}: the base takes no other module`);
 }
-
-// ── what it is built with of mbui ──
-
-/// `effect` and every package of mbui it reaches, by their moon.pkg files.
-const reached = new Set<string>();
-for (let queue = ["effect"], taken = queue.pop(); taken !== undefined; taken = queue.pop()) {
-  if (reached.has(taken)) continue;
-  reached.add(taken);
-  for (const imported of blocks(text(`../ui/src/${taken}/moon.pkg`), /\bimport\s*\{/)) if (imported.startsWith("ui/")) queue.push(imported.slice("ui/".length));
-}
-if ([...reached].sort().join() !== [...OF_MBUI].sort().join()) wrong.push(`libs/ui/src/effect reaches ${[...reached].sort().join(", ")} of mbui, and OF_MBUI (scripts/mb-base.ts) says ${OF_MBUI.join(", ")}: say there what it reaches now, and in ${CHECK} where the base's moon step is run for a change to them`);
-const stepFor = `^libs/ui/src/(${OF_MBUI.join("|")})/`;
-if (!text(`../../${CHECK}`).includes(stepFor)) wrong.push(`${CHECK} does not run the base's moon step for ${stepFor}: the base is built with those packages of mbui (OF_MBUI, scripts/mb-base.ts), and is checked again as one changes`);
 
 // ── the packages ──
 
@@ -124,7 +105,7 @@ for (const file of files) {
   const lines = source.split("\n");
   if (file.endsWith("moon.pkg")) {
     for (const imported of blocks(source, /\bimport\s*\{/)) {
-      if (!MAY.test(imported)) wrong.push(`${file}: imports ${imported}: a package of the base imports its own, ui/effect and moonbitlang/core alone`);
+      if (!MAY.test(imported)) wrong.push(`${file}: imports ${imported}: a package of the base imports its own and moonbitlang/core alone`);
     }
     lines.forEach((line, i) => {
       if (/cc-link-flags|cc-flags|\.(a|o|so|dylib|lib|dll)\b/.test(line.replace(/\/\/.*$/, ""))) wrong.push(`${file}:${i + 1}: names what is linked or how: that is the linking program's to say`);

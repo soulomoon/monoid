@@ -6,14 +6,20 @@ import { DurableObject } from "cloudflare:workers";
 import { nowSeconds } from "./auth";
 import { header } from "./compat";
 import { CLOSE, SILENT_MS, sockets, type Delivery } from "./directory";
+import { personLockReplyFrame, personLockRetryFrame, readPersonalLockWithRetry } from "./directory/sockets";
 import type { Env } from "./env";
+import { RELAY_TOKEN_TTL_SEC, relayTokenFrame } from "./grants";
 
 /** How long a station's socket opening is taken as noted (`fetch`): one replacing it meanwhile, same version, only reads its state. */
 const STATION_SEEN_WINDOW_SEC = 300;
 
 /** `gen`: as the Directory counted this socket's opening (stationConnected), said back as it closes. `origin`: a
  * guest's it connected on (guests.ts), which its state frames name in this cloud's place, so it stays where it is. */
-type Attachment = { station: string; at: number; gen: number; dropped?: boolean; origin?: string };
+type Attachment = { station: string; at: number; gen: number; dropped?: boolean; origin?: string; relayAt?: number };
+
+/** A station's relay token is given again once half its life has gone, at the heartbeat's check (`sweep`). */
+const RELAY_TOKEN_RENEW_MS = (RELAY_TOKEN_TTL_SEC * 1000) / 2;
+
 
 /** `frame` for a socket of `origin`: a state frame naming that origin (the Directory names this cloud's own). */
 function framed(frame: string, origin: string | undefined): string {
@@ -94,12 +100,15 @@ export class Station extends DurableObject<Env> {
       return Response.json({ error: "station_removed" }, { status: 404 });
     }
     if (before === this.#letGo && !this.ctx.storage.kv.get("enrolled")) this.ctx.storage.kv.put("enrolled", true);
+    const relayToken = await relayTokenFrame(this.env, station);
     for (const old of this.#open()) this.#drop(old, CLOSE.replaced, "replaced");
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
     const origin = header(request, "origin") ?? undefined;
-    pair[1].serializeAttachment({ station, at: Date.now(), gen: said.gen, ...(origin ? { origin } : {}) } satisfies Attachment);
+    const at = Date.now();
+    pair[1].serializeAttachment({ station, at, gen: said.gen, relayAt: at, ...(origin ? { origin } : {}) } satisfies Attachment);
     pair[1].send(framed(said.frame, origin));
+    pair[1].send(relayToken);
     const frames = this.#opening === 0 ? this.#framesMeanwhile.splice(0) : [...this.#framesMeanwhile];
     const told = this.#toldMeanwhile;
     if (this.#opening === 0) this.#toldMeanwhile = false;
@@ -197,10 +206,49 @@ export class Station extends DurableObject<Env> {
   }
 
   /** "ping" is answered by the runtime; what else a station says (of the workspace locks, of its ways) is answered by
-   * the Directory. */
+   * the Directory. `person_lock.get` asks are authorized synchronously by the Directory and fanned out directly to each
+   * Account DO so each root's entries travel in their own independent RPC (avoiding single-RPC batch size limits and
+   * isolating individual Account failures). */
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return;
     const { station, origin } = ws.deserializeAttachment() as Attachment;
+    let isPersonLockGet = false;
+    try {
+      const parsed = JSON.parse(message) as { type?: unknown } | null;
+      isPersonLockGet = parsed !== null && typeof parsed === "object" && parsed.type === "person_lock.get";
+    } catch {
+      return;
+    }
+    if (isPersonLockGet) {
+      const asks = await this.#directory().stationPersonLockAsks(station, message);
+      if (asks.length === 0) return;
+      await Promise.allSettled(
+        asks.map(async (q) => {
+          try {
+            const state = await readPersonalLockWithRetry(this.env.ACCOUNTS, q);
+            if (ws.readyState !== WebSocket.OPEN || (ws.deserializeAttachment() as Attachment).dropped) return;
+            try {
+              ws.send(personLockReplyFrame(q, state));
+            } catch {
+              // Closing already; station syncs on reconnect.
+            }
+          } catch (err) {
+            console.warn(`person_lock.get failed for ${q.sub}: ${err instanceof Error ? err.message : String(err)}`);
+            if (ws.readyState === WebSocket.OPEN && !(ws.deserializeAttachment() as Attachment).dropped) {
+              const retry = personLockRetryFrame(q);
+              if (retry !== null) {
+                try {
+                  ws.send(retry);
+                } catch {
+                  // Closing already; station syncs on reconnect.
+                }
+              }
+            }
+          }
+        }),
+      );
+      return;
+    }
     for (const frame of await this.#directory().stationSaid(station, message)) ws.send(framed(frame, origin));
   }
 
@@ -243,7 +291,17 @@ export class Station extends DurableObject<Env> {
         this.#drop(ws, CLOSE.silent, "silent");
         this.#lastConnectedAt = null;
         await this.#directory().stationLeft(attachment.station, attachment.gen);
-      } else connected = true;
+      } else {
+        connected = true;
+        if (now - (attachment.relayAt ?? attachment.at) > RELAY_TOKEN_RENEW_MS) {
+          ws.serializeAttachment({ ...attachment, relayAt: now });
+          try {
+            ws.send(await relayTokenFrame(this.env, attachment.station));
+          } catch {
+            // Closing already: it is given one as it connects again.
+          }
+        }
+      }
     }
     return connected;
   }

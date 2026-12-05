@@ -13,11 +13,12 @@
 // it one who comes back is yet to hear.
 import { randomBytes } from "node:crypto";
 
-/// What was told is kept this long, at most this many and this much: an hour, as a phone comes back to a chat after a
-/// while in a pocket (ten minutes, half of its streams could not be told what they missed, and read the station again).
-export const KEPT_MS = 3_600_000;
-export const KEPT_MOST = 20_000;
-export const KEPT_BYTES = 8 * 1024 * 1024;
+/// What was told is kept this long, at most this many and this much: four hours, as a phone comes back to a chat after
+/// a while in a pocket or a desktop after a meeting (ten minutes, half of its streams could not be told what they
+/// missed; an hour, or a busy station's 20,000 events, and a desktop away read its station again whole, 2026-12-02).
+export const KEPT_MS = 4 * 3_600_000;
+export const KEPT_MOST = 50_000;
+export const KEPT_BYTES = 32 * 1024 * 1024;
 
 /// How long, how many and how much a log keeps. The station's is the three above; another program's log says its own.
 export type Keeps = { ms: number; most: number; bytes: number };

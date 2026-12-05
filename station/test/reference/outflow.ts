@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/outflow.ts's.
 //
 // The statistics a Comma connect sends of the workspace (comma/stats.ts), as one station reads them of its own: what
@@ -14,7 +14,7 @@ import { cardOf, cardOfEntry, ending, sees, takeChars } from "../../src/store/ro
 import { outflowChatIndexReady, outflowChatScopes } from "./backfill/outflow-index.ts";
 import { titleNeedsFirstText, titleOf } from "./views.ts";
 import { slackCreator } from "./slack-known.ts";
-import { usage } from "./usage.ts";
+import { cost } from "../../src/read/usage.ts";
 import type { Lang } from "../../src/ops/i18n.ts";
 import { type PageBase, sessionPage } from "../../src/sessions/page.ts";
 import { OUTFLOW_CHATS_PENDING } from "../../src/read/outflow.ts";
@@ -39,16 +39,16 @@ function person(s: Store, ref: string): Json {
 
 /// v1 `usage`: the model calls from `from` until `to` (ms), added up by day in UTC+`tz` minutes, chat, session, person,
 /// account and model, with what they cost at list prices (null for a model without one); `people` the rows' persons.
-export function outflowUsage(s: Store, lang: Lang, from: number, to: number, tz: number, of: Of = HOME): Json {
-  // The export has no remote-task field, so it need not wait for or read those statistics.
-  const read = usage(s, lang, BigInt(from), BigInt(to), BigInt(tz), false, of, false, { remoteRuns: false, metadata: false }) as Json;
-  const rows = (read.rows as Json[]).map((r) => ({
-    day: r.day, thread: r.thread, session: r.session, person: r.person, account: r.profile, runtime: r.runtime, model: r.model,
-    calls: r.calls, input: r.input, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, output: r.output, cost: r.cost,
+export function outflowUsage(s: Store, _lang: Lang, from: number, to: number, tz: number, of: Of = HOME): Json {
+  // The export has no remote-task field, so it need not wait for or read those statistics. Its rows are the usage
+  // groups as they are, Fast told apart (usagepage.pion `outflow_usage`).
+  const rows = store.usageGroups(s, BigInt(from), BigInt(to), BigInt(tz), of).map((g) => ({
+    day: g.day, thread: g.thread, session: g.session, person: g.person, account: g.profile, runtime: g.runtime, model: g.model,
+    fast: g.fast, calls: g.calls, input: g.input, cacheRead: g.cacheRead, cacheWrite: g.cacheWrite + g.cacheWriteLong, output: g.output, cost: cost(g),
   }));
   const people: Record<string, Json> = {};
   for (const r of rows) if (r.person !== null && !(r.person in people)) people[r.person] = person(s, r.person);
-  return { from, to, tz, since: read.since ?? null, rows, people };
+  return { from, to, tz, since: store.usageSince(s) ?? null, rows, people };
 }
 
 /// How a chat stands, by its agents' latest turn: `working` while one runs, else how it said it ended (`all_done`,

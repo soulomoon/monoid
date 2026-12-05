@@ -44,6 +44,8 @@ export class KeptCacheStore {
   #logBytes = false;
   /// The tables whose every station's logs are counted in `log_bytes` (countLogs), as far as this core knows.
   #logsCounted = new Set<string>();
+  /// What the transcripts take as last counted (`transcriptsUsed`), till anything is written.
+  #transcripts: number | null | undefined = undefined;
 
   constructor(env: DbEnv, logs: KeptCacheLogs) {
     this.#env = env;
@@ -159,6 +161,25 @@ export class KeptCacheStore {
       this.#mdKept = false;
       return false;
     }
+  }
+
+  /// Which of the texts keyed `keys` are kept here, in one statement for each MD_MANY of them: read-only, without
+  /// pulling the kept JSON trees into memory.
+  hasMdMany(station: string, keys: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    if (!this.#mdKept || keys.length === 0) return out;
+    const unique = [...new Set(keys)];
+    try {
+      for (let i = 0; i < unique.length; i += MD_MANY) {
+        const some = unique.slice(i, i + MD_MANY);
+        const rows = this.#env.sql.all("SELECT m.key FROM json_each(?) AS k CROSS JOIN md_kept AS m WHERE m.station = ? AND m.key = k.value", [JSON.stringify(some), station]);
+        for (const r of rows) out.add(String(r[0]));
+      }
+    } catch {
+      this.#mdKept = false;
+      return new Set();
+    }
+    return out;
   }
 
   /// Owners with cached trees from an older reading, in bounded pages, so updating them does not hold up the app.
@@ -314,6 +335,34 @@ export class KeptCacheStore {
       return true;
     }
     return false;
+  }
+
+  /// Whether every station's transcripts are counted in `log_bytes` (`countLogs`).
+  transcriptsCounted(): boolean {
+    if (!this.#logBytes || this.#env.readOnly) return false;
+    if (!this.#logsCounted.has("transcript") && this.#env.sql.all("SELECT 1 FROM log_bytes_done WHERE tbl = 'transcript' AND station = ''").length > 0) this.#logsCounted.add("transcript");
+    return this.#logsCounted.has("transcript");
+  }
+
+  /// What the agents' transcripts take, in characters of their JSON (`length(json)`, as `log_bytes` counts every log,
+  /// `cacheUsage` and `md_kept` too: near enough their bytes), of their counts, never of their rows; null until every
+  /// station's are counted (`countLogs`), or where they cannot be. Kept till anything is written (`invalidate`).
+  transcriptsUsed(): number | null {
+    if (this.#transcripts !== undefined) return this.#transcripts;
+    if (!this.transcriptsCounted()) return null;
+    this.#transcripts = Number(this.#env.sql.all("SELECT coalesce(sum(bytes), 0) FROM log_bytes WHERE tbl = 'transcript'")[0]?.[0] ?? 0);
+    return this.#transcripts;
+  }
+
+  /// What one session's transcript takes, as `transcriptsUsed` counts it (0 where it is not counted), by its key.
+  transcriptBytes(station: string, session: string): number {
+    if (!this.transcriptsCounted()) return 0;
+    return Number(this.#env.sql.all("SELECT bytes FROM log_bytes WHERE tbl = 'transcript' AND station = ? AND id = ?", [station, session])[0]?.[0] ?? 0);
+  }
+
+  /// Something was written or rolled back: what the transcripts take is counted again when next asked.
+  invalidate(): void {
+    this.#transcripts = undefined;
   }
 
   /// What this database keeps of each chat (a thread): its entries, its sessions' transcripts and what it shows small, in

@@ -143,7 +143,7 @@ function apiEnv(runtime: Runtime, key: string, model: string | undefined, via: V
     // Claude Code's background calls use a small model; where the profile names one, it is that.
     if (model !== undefined) Object.assign(env, { ANTHROPIC_DEFAULT_HAIKU_MODEL: model, ANTHROPIC_SMALL_FAST_MODEL: model });
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-    return env;
+    return { ...env, ...source.claudeEnv };
   }
   if (runtime === "dsh") {
     const route = dshRoute({ id: "", runtime: "dsh", home: "", access: { kind: "api-provider", ...via } });
@@ -236,6 +236,17 @@ export function piRoute(p: Profile): PiRoute | null {
   return found && chat !== undefined ? { name: found[0].name, api: "openai-completions", baseURL: chat } : null;
 }
 
+/// The model server of this station's a profile is on (providers.ts `served`: its source's id), none for any other.
+export const servedBy = (p: Profile): string | undefined => {
+  if (accessKind(p) !== "api-provider") return undefined;
+  const source = find(str(access(p).provider) ?? "");
+  return source?.served ? source.id : undefined;
+};
+
+/// A served profile as a session opens on it: its server's address, which no config keeps (the server's port is the
+/// station's to choose, model-servers.ts).
+export const servedAt = <P extends Profile>(p: P, address: string): P => ({ ...p, access: { ...access(p), endpoint: address } });
+
 /// The runtimes an account runs: an OpenCode Go key Claude Code, Codex, DeepSeek Harness and Pi, an Anthropic key
 /// Claude Code, DeepSeek Harness and Pi, a provider's what it speaks; a subscription (and custom variables) the runtime
 /// it was made for.
@@ -248,6 +259,8 @@ export function profileRuntimes(p: Profile): Runtime[] {
     // xAI's key runs Grok Build too (its own API, not one of the protocols). A Kimi sign-in runs Claude Code alone: only
     // it reads its key again as the token is renewed (`keyFile`).
     if (kimiSignedIn(p)) return ["claude"];
+    // A server the station starts (Portato) runs Claude Code alone: the one runtime tried on it.
+    if (found[0].served) return ["claude"];
     // A Google Vertex AI service account runs the Antigravity CLI alone; a Gemini key runs it too.
     if (found[0].id === "google-vertex") return ["agy"];
     return found[0].id === "xai" ? [...runtimesOf(found[1]), "grok"] : found[0].id === "google" ? [...runtimesOf(found[1]), "agy"] : runtimesOf(found[1]);

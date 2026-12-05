@@ -708,6 +708,7 @@ test("routes: standalone signed KeyAsk (/vault/asks) isolates per-vault asks fro
   }
 
   // 4b. Invalidated stored ask (e.g. rotated signing key with higher `at`) is replaced even by a lower-`at` compliant ask.
+  vaultsStore.pruneAsks(WS, VAULT, [], [bobs]);
   const oldSigner = ed();
   const staleHigh = makeAsk(VAULT, 9999, {}, oldSigner);
   vaultsStore.putAsk(staleHigh);
@@ -740,5 +741,37 @@ test("routes: standalone signed KeyAsk (/vault/asks) isolates per-vault asks fro
   assert.equal(vaultsStore.askSnapshot(WS, VAULT, bobs), null, "deleted vault wipes vault_asks");
   assert.equal(isFor(firstTold.rawTo, { viewer: viewer("bob"), lang: "en" }, whose), false, "deleted vault blocks SSE replay");
   assert.equal((await askRoute("PUT", "/vault/asks", "bob", makeAsk(VAULT, 2000, { box: bobBox2 }), bobs)).status, 404);
+
+  // 7. Targeted KeyAsk (`to?`): optional signed target validated strictly in askOk and restricted to vault managers on PUT /vault/asks.
+  const vTargetId = `v_${"0".repeat(24)}99`;
+  const vWsBase = { ...vaultOf(w, { id: vTargetId, seq: 0, members: [w.alice, w.bob], certs: [aliceBox] }), scope: "workspace" as const };
+  const { sig: _oldSig, ...vWsUnsigned } = vWsBase;
+  const vWsTarget = signed(vWsUnsigned, TAG.vault, w.alice.signer) as unknown as Vault;
+  assert.equal((await askRoute("PUT", "/vault/vaults", "alice", vWsTarget)).status, 200);
+  const targetedAlice = makeAsk(vTargetId, 2100, { to: "alice" });
+  assert.equal(askOk(w.state, targetedAlice), null, "valid targeted KeyAsk passes askOk");
+  const putTargeted = await askRoute("PUT", "/vault/asks", "bob", targetedAlice, bobs);
+  assert.equal(putTargeted.status, 200);
+  assert.deepEqual(putTargeted.body.ask, targetedAlice);
+  assert.deepEqual((await askRoute("GET", "/vault/asks", "alice")).body.asks, [targetedAlice]);
+  // Tampered `to` fails signature verification.
+  const tamperedTo = { ...targetedAlice, to: "carol" };
+  assert.notEqual(askOk(w.state, tamperedTo), null, "tampered `to` invalidates signature");
+  // Empty, overlong, or non-string `to` fails shape validation (400 vault_invalid).
+  for (const badTo of ["", "x".repeat(201), 123 as never, null as never]) {
+    const bad = makeAsk(vTargetId, 2101, { to: badTo });
+    assert.notEqual(askOk(w.state, bad), null);
+    const r = await askRoute("PUT", "/vault/asks", "bob", bad, bobs);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "vault_invalid");
+  }
+  // Targeting a non-manager (regular member bob or non-member carol) is rejected with 400 vault_ask_target_invalid.
+  for (const nonMgr of ["bob", "carol"]) {
+    const badTarget = makeAsk(vTargetId, 2102, { to: nonMgr });
+    assert.equal(askOk(w.state, badTarget), null, "askOk checks syntax/signature; route checks vault manager role");
+    const r = await askRoute("PUT", "/vault/asks", "bob", badTarget, bobs);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "vault_ask_target_invalid");
+  }
 });
 

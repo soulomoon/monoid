@@ -369,10 +369,10 @@ test("a failure at each step before it went: the chat works here afterwards and 
   }
 });
 
-test("a chat goes only where it leaves the floor free there: the larger of 20 GiB and a tenth of that disk, said in numbers", async () => {
+test("a chat goes below the floor there (a reminder, not a limit) and is refused only where it would fill that disk, said in numbers", async () => {
   const GiB = 1024 ** 3;
-  // (its disk's size, its free bytes: refused or not; one that does not say its size keeps FLOOR_MIN)
-  for (const [total, free, goes] of [[undefined, 19 * GiB, false], [undefined, 21 * GiB, true], [400 * GiB, 39 * GiB, false], [400 * GiB, 41 * GiB, true], [100 * GiB, 21 * GiB, true]] as const) {
+  // (its disk's size, its free bytes: refused only under HEADROOM (1 GiB) left; the floor, 20 GiB or a tenth, is no limit)
+  for (const [total, free, goes] of [[undefined, 0.5 * GiB, false], [400 * GiB, 0.9 * GiB, false], [undefined, 19 * GiB, true], [undefined, 1.5 * GiB, true], [400 * GiB, 39 * GiB, true], [926 * GiB, 41 * GiB, true]] as const) {
     const w = world();
     const a = w.get(A);
     const b = w.get(B);
@@ -387,7 +387,7 @@ test("a chat goes only where it leaves the floor free there: the larger of 20 Gi
       assert.equal(a.rig.store.handedTo(key)?.station, B, at);
       continue;
     }
-    assert.match(error ?? "", new RegExp(`has ${(free / GiB).toFixed(1)} GB free and this chat needs 0\\.0 GB, which would leave less than the ${Math.max(20, (total ?? 0) / GiB / 10).toFixed(1)} GB kept free there: free some room there|只剩 ${(free / GiB).toFixed(1)} GB.*要留出的 ${Math.max(20, (total ?? 0) / GiB / 10).toFixed(1)} GB`), at);
+    assert.match(error ?? "", new RegExp(`has ${(free / GiB).toFixed(1)} GB free and this chat needs 0\\.0 GB, which would leave less than the 1\\.0 GB kept free there: free some room there|只剩 ${(free / GiB).toFixed(1)} GB.*要留出的 1\\.0 GB`), at);
     assert.equal(a.rig.store.handedTo(key), null, at);
     assert.equal(b.rig.store.getSession(key), null, at);
   }
@@ -1020,4 +1020,76 @@ test("a Slack thread with unfetched deferred_files carries them across handover 
   assert.match(fetched, /report\.txt/, "target fetched deferred file via source station connect");
   const dstThreadAfter = b.rig.store.threadAt("slack:T1", first.channel, first.threadTs)!;
   assert.equal(dstThreadAfter.hasDeferred, undefined, "has_deferred cleared after fetch on target");
+});
+
+test("handover.lacking splits batches by byte budget so long paths stay well below MAX_MESSAGE", async () => {
+  const w = world();
+  const a = w.get(A);
+  const b = w.get(B);
+  const { key } = await stillfailChat(a);
+  const room = a.rig.session(key).workspace;
+  // Create 700 files with long nested paths (~400 B JSON each => >280 KiB in a single batch if uncapped by bytes).
+  const deep = join(room, "a".repeat(60), "b".repeat(60), "c".repeat(60));
+  mkdirSync(deep, { recursive: true });
+  for (let i = 0; i < 700; i++) writeFileSync(join(deep, `file-${String(i).padStart(4, "0")}-${"x".repeat(40)}.txt`), `content-${i}`);
+  const lackingSizes: number[] = [];
+  w.tamper((to, r) => {
+    if (to === B && r.method === "handover.lacking" && Array.isArray(r.files) && r.files.length > 1) {
+      lackingSizes.push(Buffer.byteLength(JSON.stringify(r), "utf8"));
+    }
+    return r;
+  });
+  try {
+    const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+    await w.quiet();
+    assert.equal(out.failed, null, JSON.stringify(out));
+    assert.ok(lackingSizes.length >= 2, `expected lacking to split into multiple byte-bounded batches, got ${JSON.stringify(lackingSizes)}`);
+    for (const sz of lackingSizes) {
+      assert.ok(sz <= 300 * 1024, `lacking batch ${sz} bytes exceeded safe byte cap`);
+    }
+  } finally {
+    w.tamper(null);
+  }
+});
+
+test("handover failure includes explicit stage and never leaks raw English peer request timed out; stopTurn names stoppedBy", async () => {
+  // 1) Timeout during handover.lacking: localized, names lacking stage, no raw English timeout.
+  {
+    const w = world();
+    const a = w.get(A);
+    const { key } = await stillfailChat(a);
+    w.tamper((to, r) => {
+      if (to === B && r.method === "handover.lacking") throw new Error("peer request timed out");
+      return r;
+    });
+    try {
+      const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+      await w.quiet();
+      const err = out.failed?.error ?? "";
+      assert.ok(err.includes(tr(stationLang(), "station.move.stage.lacking")), `expected lacking stage in error: ${err}`);
+      assert.ok(err.includes(tr(stationLang(), "station.move.why.carryUnanswered")), `expected carryUnanswered in error: ${err}`);
+      assert.ok(!err.includes("peer request timed out"), `must not leak raw English timeout: ${err}`);
+    } finally {
+      w.tamper(null);
+    }
+  }
+  // 2) Stopped by owner@x during handover.put: names owner@x and put stage.
+  {
+    const w = world();
+    const a = w.get(A);
+    const { key } = await roomyChat(a);
+    w.tamper((to, r) => {
+      if (to === B && r.method === "handover.put") a.moves.scheduler.stopTurn("owner@x");
+      return r;
+    });
+    try {
+      const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+      await w.quiet();
+      const err = out.failed?.error ?? "";
+      assert.ok(err.includes("owner@x"), `expected stoppedBy owner@x in error: ${err}`);
+      assert.ok(err.includes(tr(stationLang(), "station.move.stage.put")), `expected put stage in error: ${err}`);
+    } finally {
+      w.tamper(null);
+    }
+  }
 });

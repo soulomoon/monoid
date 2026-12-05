@@ -58,3 +58,30 @@ test("a_chats_latest_replies_are_read_ahead_as_they_come_however_long_ago_said",
   assert.deepEqual([recent, mention, person, old].map((t) => read.get(mdKey(t)) ?? null), ["t:7", null, null, "t:7"]);
   core.close();
 });
+
+test("hasMdMany_checks_a_page_of_50_replies_in_one_sql_query", async () => {
+  const entries = Array.from({ length: 50 }, (_, idx) => reply(idx + 1, `第 ${idx + 1} 条 **测试** 回复`, START - (50 - idx) * 1000));
+  const answers = {
+    ...base(),
+    "GET /threads": [threadView(7, 50)],
+    "GET /threads/7/entries?limit=50": { last: 50, entries },
+  };
+  const { host, push, core } = await started(answers);
+  await host.time.pass(200);
+  const read = kept(host);
+  assert.equal(read.size >= 50, true, "all 50 replies read ahead into md_kept");
+  // Wait past md flush so pending.puts is empty, then count md_kept SELECT queries during a live thread rescan.
+  await host.time.pass(1000);
+  let mdSelects = 0;
+  for (const sql of host.sqls.values()) {
+    const origAll = sql.all.bind(sql);
+    sql.all = (stmt, params) => {
+      if (stmt.includes("FROM md_kept") || stmt.includes("JOIN md_kept")) mdSelects++;
+      return origAll(stmt, params);
+    };
+  }
+  push("thread", { id: 7, entries: [reply(51, "ok", START, "person")] });
+  await host.time.pass(200);
+  assert.equal(mdSelects, 1, `expected 1 batched SELECT on md_kept for 49 kept replies, got ${mdSelects}`);
+  core.close();
+});

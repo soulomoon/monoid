@@ -7,14 +7,17 @@ import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { addWords, I18nRoot, t, type Words } from "@stillfail/ui/i18n.ts";
 import zhPages from "../../../client/i18n/catalog/zh/web-pages.json" with { type: "json" };
+import zhTwPages from "../../../client/i18n/catalog/zh-TW/web-pages.json" with { type: "json" };
 import enPages from "../../../client/i18n/catalog/en/web-pages.json" with { type: "json" };
+import jaPages from "../../../client/i18n/catalog/ja/web-pages.json" with { type: "json" };
+import koPages from "../../../client/i18n/catalog/ko/web-pages.json" with { type: "json" };
 import { ButtonLink } from "@stillfail/ui/button.tsx";
 import { StandPage } from "@stillfail/ui/standPage.tsx";
 import { core } from "../core/react.ts";
 import { NAME } from "../channel.ts";
 import { accounts, signInHere, takeSignedIn } from "./core.ts";
 
-addWords({ zh: zhPages as Words, en: enPages as Words });
+addWords({ zh: zhPages as Words, "zh-TW": zhTwPages as Words, en: enPages as Words, ja: jaPages as Words, ko: koPages as Words });
 
 type Result = { name: string } | { error: string } | "signedOut";
 

@@ -1,0 +1,209 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "nodepath"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+// Host workload counters as in store.ts `runningJobs`; this connection is read on the sampler alone.
+fn running_load(db : sql_db::Db) -> Result[station_jobs::RunningCounts,sql_db::SqlError] {
+  let jobs = db.first("SELECT COALESCE(SUM(substr(id,1,7)='remote_'),0) AS remote, COALESCE(SUM(substr(id,1,7)<>'remote_' AND port IS NOT NULL),0) AS services, COUNT(*) AS n FROM jobs WHERE state='running' AND COALESCE(queued,0)=0", [])?
+  let turns = db.first("SELECT COUNT(*) AS n FROM sessions WHERE running=1", [])?
+  let n = fn(row : Option[Map[String,base_codec::Json]], key : String) -> Int {
+    match row { Some(r) => match sql_db::row_val(r,key) { Num(n,_) => n.to_int(); _ => 0 }; None => 0 }
+  }
+  let remote = n(jobs,"remote")
+  let services = n(jobs,"services")
+  Ok(station_jobs::RunningCounts::{remote_tasks:remote,jobs:n(jobs,"n")-remote-services,services:services,turns:n(turns,"n")})
+}
+
+fn configured_sandboxes(cfg : base_codec::Json) -> Array[station_drivers::Sandbox] {
+  let boxes : Array[station_drivers::Sandbox] = []
+  match prop(cfg,"sandboxes") {
+    Arr(items) => { for item in items {
+      let name = field(item,"name").trim()
+      let gpu = field(item,"gpu")
+      let target = field(item,"target")
+      if name == "" { continue }
+      if field(item,"kind") == "colab" {
+        if ["G4","L4","T4","A100","H100"].contains(gpu) { boxes.push(station_drivers::Sandbox::{name:name,kind:station_drivers::SandboxKind::Colab(gpu)}) }
+      } else if target != "" {
+        boxes.push(station_drivers::Sandbox::{name:name,kind:station_drivers::SandboxKind::L4es(target,None,None)})
+      }
+    } }
+    _ => ()
+  }
+  boxes
+}
+
+fn usable_colab_profiles(w : World, data : String, cfg : base_codec::Json) -> Array[(base_codec::Json,String)] {
+  let usable : Array[(base_codec::Json,String)] = []
+  match prop(cfg,"profiles") {
+    Arr(profiles) => { for p in profiles {
+      let access = prop(p,"access")
+      let id = field(p,"id")
+      if id == "" || prop(p,"enabled") is Bool(false) || field(access,"kind") != "service" || field(access,"service") != "colab" { continue }
+      let sep = if station_sys::os_name() == "win32" { "\\" } else { "/" }
+      let given = field(p,"home")
+      let home = if given == "" { nodepath::join(sep,[data,"homes",id]) } else if nodepath::is_absolute(sep,given) { given } else { nodepath::join(sep,[data,given]) }
+      let auth = nodepath::join(sep,[home,station_drivers::COLAB_AUTH_FILE])
+      if fs_exists(w,auth) { usable.push((p,auth)) }
+    } }
+    _ => ()
+  }
+  usable
+}
+
+fn colab_advertisements(w : World, data : String, cfg : base_codec::Json, cloud : base_codec::Json) -> base_codec::Json {
+  let profiles = usable_colab_profiles(w,data,cfg)
+  let configured = configured_sandboxes(cfg)
+  let home = field(cloud,"workspace")
+  let workspaces = [home]
+  match prop(cloud,"joined") { Arr(items) => { for j in items { let ws = field(j,"workspace"); if ws != "" { workspaces.push(ws) } } }; _ => () }
+  let all : Array[(String,base_codec::Json)] = []
+  for ws in workspaces {
+    let mut count = 0
+    for item in profiles { if profile_serves_ws(item.0,optional(ws),optional(home)) { count += 1 } }
+    if count == 0 { continue }
+    let ads : Array[base_codec::Json] = []
+    for sandbox in station_drivers::effective_sandboxes(configured,count) {
+      match sandbox.kind {
+        Colab(gpu) => ads.push(base_codec::json_obj([("name",base_codec::json_str(sandbox.name)),("kind",base_codec::json_str("colab")),("gpu",base_codec::json_str(gpu)),("accounts",base_codec::json_int(count))]))
+        _ => ()
+      }
+    }
+    if ads.length() > 0 { all.push((ws,base_codec::json_arr(ads))) }
+  }
+  base_codec::json_obj(all)
+}
+
+fn host_load_sample_ms(said : Option[String]) -> Int {
+  match said {
+    Some(v) => match base_codec::parse_int64_str(v) {
+      Some(n) if n >= 20L && n <= 10000L => n.to_int()
+      _ => 10000
+    }
+    None => 10000
+  }
+}
+
+fn sample_host_load(
+  probe : station_jobs::SysLoadProbe,
+  data : String,
+  os_label : String,
+  gpus : base_codec::Json,
+  relay : base_codec::Json,
+  history : Array[station_jobs::CpuSample],
+  next : Int,
+) -> (station_jobs::Load, Option[station_jobs::CpuSample], base_codec::Json, Int) {
+  let (sample, cpu) = station_jobs::measure(probe, data, prev_cpu=if history.length() > 0 { Some(history[next]) } else { None })
+  let mut next_idx = next
+  match cpu {
+    Some(value) => {
+      if history.length() < 6 {
+        history.push(value)
+      } else {
+        history[next_idx] = value
+        next_idx = (next_idx + 1) % 6
+      }
+    }
+    None => ()
+  }
+  let average = if sample.os == "win32" { None } else { rounded_load_average(sample.load_avg) }
+  let load = station_jobs::Load::{ ..sample, os: os_label, load_avg: average }
+  let info = load.to_json()
+  match info {
+    Obj(fields) => {
+      base_codec::json_obj_set(fields, "gpus", gpus)
+      base_codec::json_obj_set(fields, "relay", relay)
+    }
+    _ => ()
+  }
+  (sample, cpu, info, next_idx)
+}
+
+// This is the only thread that collects the host description. Both actors see complete cached snapshots.
+pub fn run_host_load(w : World, data : String, plane : host_mesh::PlaneInbox, stop : host_runtime::CancelToken, workload : Option[WorkloadSampler] = None) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let poll = match opened { Ok(p) => p; Err(e) => { io_eprintln(w,"host load: " + e); return } }
+  let mut disk_low = false
+  let history : Array[station_jobs::CpuSample] = []
+  let mut next = 0
+  let mut counts = station_jobs::RunningCounts::{remote_tasks:0,jobs:0,services:0,turns:0}
+  let mut db : Option[sql_db::Db] = None
+  let memory = host_upkeep::MemoryWatch::new()
+  let os_label = host_upkeep::host_os_label(w,stop)
+  let sample_ms = host_load_sample_ms(env_get(w,"STILLFAIL_TEST_LOAD_SAMPLE_MS"))
+  let mut gpus = base_codec::json_null()
+  while !host_runtime::cancelled(stop) {
+    if db.is_none() { db = match sql_db::Db::attach(data+"/stillfail.db",wait_ms=100) { Ok(d) => Some(d); Err(_) => None } }
+    match db { Some(d) => counts = running_load(d).unwrap_or(counts); None => () }
+    let running = counts
+    let probe = station_jobs::live_sys_load_probe(fn() -> station_jobs::RunningCounts { running },fn() -> Option[station_jobs::RelayLoad] { None })
+    let (sample, cpu, info, next_idx) = sample_host_load(probe,data,os_label,gpus,plane.host_relay_load(),history,next)
+    next = next_idx
+    match workload { Some(wl) => { let _ = wl.record_beat(w, db, sample, cpu) }; None => () }
+    match (sample.disk.free_bytes,sample.disk.total_bytes) {
+      (Some(free),Some(total)) => disk_low = station_ops::next_disk_low_paused(disk_low,station_ops::disk_tier(free,total))
+      _ => ()
+    }
+    let cfg = disk_json(w,data+"/config.json").unwrap_or(base_codec::json_null())
+    let cloud = disk_json(w,data+"/mesh/cloud.json").unwrap_or(base_codec::json_null())
+    let pressure = if sample.os == "linux" {
+      memory.sample("/proc/meminfo","/proc/pressure/memory")
+      memory.pressure()
+    } else {
+      match host_upkeep::memory_pressure(sample.memory.available_bytes.unwrap_or(-1L),sample.memory.total_bytes.unwrap_or(-1L),-1.0) {
+        Normal => "normal"
+        High => "high"
+        Critical => "critical"
+        Unknown => "unknown"
+      }
+    }
+    let accepts = prop(cfg,"acceptAutoChats") is Bool(true)
+    let boxes = colab_advertisements(w,data,cfg,cloud)
+    let models = if plane.has_hub_connectors() {
+      let statuses = match db { Some(d) => statuses_kept(d); None => Map::new() }
+      connector_models(cfg, cloud, statuses)
+    } else { base_codec::json_null() }
+    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models)
+    gpus = host_upkeep::probe_host_gpus(w,stop)
+    match info { Obj(fields) => base_codec::json_obj_set(fields,"gpus",gpus); _ => () }
+    plane.set_host_description(info,disk_low,accepts,boxes,pressure,connector_models=models)
+    // timer: sample changes to the local machine at the same cadence as the Node host.
+    match poll.wait(w,sample_ms) { Ok(_) => (); Err(_) => break }
+  }
+  match (workload, db) {
+    (Some(wl), Some(d)) => wl.flush_now(w, data, d)
+    _ => ()
+  }
+  match db { Some(d) => d.close(); None => () }
+  poll.close(w)
+}
+
+fn rounded_load_average(average : Option[Array[Double]]) -> Option[Array[Double]] {
+  match average {
+    Some(values) => {
+      let rounded : Array[Double] = []
+      for n in values { rounded.push((n*100.0+0.5).to_int64().to_double()/100.0) }
+      Some(rounded)
+    }
+    None => None
+  }
+}
+
+fn Remoting::host_load(self : Remoting) -> base_codec::Json {
+  match self.plane { Some(p) => p.host_load(); None => host_mesh::load_pending() }
+}
+
+fn Remoting::disk_low(self : Remoting) -> Bool {
+  match self.plane { Some(p) => p.host_disk_low(); None => false }
+}
+
+fn Remoting::host_pressure(self : Remoting) -> Option[String] {
+  match self.plane { Some(p) => p.host_pressure(); None => None }
+}

@@ -16,6 +16,7 @@ import { setStationLang, stationLang, tr } from "../src/ops/i18n.ts";
 import { hearLines } from "../src/ops/log.ts";
 import { Refused } from "../src/mesh/bus.ts";
 import { Said, sayOf } from "../src/move/module.ts";
+import { code, type NoticeCode, render } from "../src/ops/notice-code.ts";
 
 // (the scheduler's words in English here, as this file reads them)
 setStationLang("en");
@@ -323,9 +324,9 @@ test("a need usable there though it is not there (an account the other station b
 });
 
 test("a clone refused for want of a login says to sign in to that host on that station", () => {
-  assert.equal(cloneLogin("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "https://github.com/o/r.git", "Office-Host-2"),
-    tr(stationLang(), "station.move.why.cloneLogin", { station: "Office-Host-2", url: "https://github.com/o/r.git", host: "github.com" }));
-  assert.match(cloneLogin("git@gitlab.com: Permission denied (publickey).", "git@gitlab.com:o/r.git", "B") ?? "", /not signed in to gitlab\.com/);
+  assert.deepEqual(cloneLogin("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "https://github.com/o/r.git", "Office-Host-2"),
+    code("station.move.why.cloneLogin", { station: "Office-Host-2", url: "https://github.com/o/r.git", host: "github.com" }));
+  assert.match(render(cloneLogin("git@gitlab.com: Permission denied (publickey).", "git@gitlab.com:o/r.git", "B")!, "en"), /not signed in to gitlab\.com/);
   assert.equal(cloneLogin("fatal: destination path exists", "https://x/y", "B"), null);
 });
 
@@ -422,7 +423,7 @@ test("an item's failure is said in the station's words: its own and the other st
   const lines: string[] = [];
   hearLines((l) => void lines.push(`${l.message} ${JSON.stringify(l.fields ?? {})}`));
   try {
-    assert.equal(sayOf(new Said("its own words"), "chats/x"), "its own words");
+    assert.equal(sayOf(new Said(code("station.move.why.noSpace")), "chats/x"), render(code("station.move.why.noSpace")));
     assert.equal(sayOf(new Refused("the other station's words"), "chats/x"), "the other station's words");
     assert.equal(lines.length, 0, `nothing logged of words said as they are: ${lines.join(" | ")}`);
     for (const cause of ["the other station answered nothing", "peer request timed out; execution may have happened — query the same task key", "the other station's connection was gone: the request got no answer from it (asked again, it is dialed anew)"])
@@ -449,4 +450,117 @@ test("the plan says a move would stop only what the turn stops: an item of a mod
   assert.deepEqual(out.stopped.map((x) => x.item.id), ["c1"]);
   const chat = await s.move("ws", "B", { module: "chats", item: "c1" });
   assert.deepEqual([chat.done.map((d) => d.id), chat.stopped], [["c1"], []]);
+});
+
+test("single-item move records asked in last even on turn-level refusal/error and notifies changed at start and end", async () => {
+  const log: string[] = [];
+  const chats = fake("chats", [], [{ id: "c1", label: "chat one", needs: [] }], log);
+  let changes = 0;
+  let refuse: NoticeCode | null = code("station.move.offThere", { station: "B" });
+  const data = mkdtempSync(join(process.env.STILLFAIL_TEST_TMP ?? tmpdir(), "move-"));
+  const s = new Scheduler({
+    data,
+    modules: [chats],
+    now: () => 12345,
+    refusal: async () => refuse,
+    changed: () => { changes++; },
+  });
+  await assert.rejects(() => s.move("ws", "B", { module: "chats", item: "c1", withNeeds: true }));
+  assert.deepEqual(s.last("ws")?.asked, { module: "chats", id: "c1" });
+  assert.deepEqual(s.last("ws")?.failed, { item: null, error: render(code("station.move.offThere", { station: "B" })) });
+  assert.equal(changes, 1);
+
+  refuse = null;
+  changes = 0;
+  await s.move("ws", "B", { all: true });
+  assert.equal(s.last("ws")?.asked, undefined);
+  assert.ok(changes >= 1, `expected changed on end, got ${changes}`);
+});
+
+test("chatFailures keeps per-chat failures across other moves and restarts, clears immediately on retry before plan, and ignores all:true batch moves", async () => {
+  const log: string[] = [];
+  let blockPlan: (() => void) | null = null;
+  let planEntered: (() => void) | null = null;
+  let c1Fails = true;
+  const chats = fake("chats", [], [
+    { id: "c1", label: "chat one", needs: [] },
+    { id: "c2", label: "chat two", needs: [] },
+  ], log);
+  const origMove = chats.move.bind(chats);
+  chats.move = async (item, to, progress, opts) => {
+    if (item.id === "c1" && c1Fails) throw new Said(code("station.move.why.noSpace"));
+    return await origMove(item, to, progress, opts);
+  };
+  const origPlan = chats.plan.bind(chats);
+  chats.plan = async (ws, to, reads) => {
+    planEntered?.();
+    if (blockPlan !== null) await new Promise<void>((r) => { const prev = blockPlan; blockPlan = () => { prev?.(); r(); }; });
+    return await origPlan(ws, to, reads);
+  };
+  let now = 1000;
+  let changes = 0;
+  let refuse: NoticeCode | null = null;
+  const data = mkdtempSync(join(process.env.STILLFAIL_TEST_TMP ?? tmpdir(), "move-"));
+  const s = new Scheduler({
+    data,
+    modules: [chats],
+    now: () => now,
+    refusal: async () => refuse,
+    changed: () => { changes++; },
+  });
+
+  // 1) Single-chat move of c1 fails -> recorded in chatFailures.
+  await s.move("ws", "B", { module: "chats", item: "c1" });
+  assert.deepEqual(s.chatFailures("ws"), [{ id: "c1", to: "B", error: render(code("station.move.why.noSpace")), at: 1000 }]);
+
+  // 2) Moving another chat c2 (and moving it back) does NOT clear c1's failure.
+  now = 2000;
+  await s.move("ws", "B", { module: "chats", item: "c2" });
+  now = 2500;
+  await s.back("ws", "B", { module: "chats", item: "c2" });
+  assert.deepEqual(s.chatFailures("ws"), [{ id: "c1", to: "B", error: render(code("station.move.why.noSpace")), at: 1000 }]);
+
+  // 3) Batch move (all: true) refusal does NOT enter chatFailures.
+  refuse = code("station.move.off");
+  now = 3000;
+  await assert.rejects(() => s.move("ws", "B", { all: true }));
+  assert.deepEqual(s.chatFailures("ws"), [{ id: "c1", to: "B", error: render(code("station.move.why.noSpace")), at: 1000 }]);
+  refuse = null;
+
+  // 4) Persists across Scheduler restart.
+  let overviewChanges = 0;
+  const s2 = new Scheduler({
+    data,
+    modules: [chats],
+    now: () => now,
+    changed: () => { changes++; },
+    overviewChanged: () => { overviewChanges++; },
+  });
+  assert.deepEqual(s2.chatFailures("ws"), [{ id: "c1", to: "B", error: render(code("station.move.why.noSpace")), at: 1000 }]);
+
+  // 5) Retrying c1 clears its old failure immediately when the turn starts (before plan finishes),
+  // notifying overviewChanged without firing a premature move SSE changed() while current() is null.
+  c1Fails = false;
+  now = 4000;
+  changes = 0;
+  overviewChanges = 0;
+  let entered = false;
+  const waitEntered = new Promise<void>((r) => { planEntered = () => { entered = true; r(); }; });
+  let releasePlan!: () => void;
+  blockPlan = () => {};
+  const origBlock = blockPlan;
+  const retry = s2.move("ws", "B", { module: "chats", item: "c1" });
+  await waitEntered;
+  assert.ok(entered);
+  assert.deepEqual(s2.chatFailures("ws"), [], "old failure cleared before plan finishes");
+  assert.equal(overviewChanges, 1, "overviewChanged notified when clearing old failure on retry start");
+  assert.equal(changes, 0, "changed() must not fire before current() is set");
+  releasePlan = blockPlan!;
+  blockPlan = null;
+  planEntered = null;
+  void origBlock;
+  releasePlan();
+  const out = await retry;
+  assert.deepEqual(out.done, [{ module: "chats", id: "c1" }]);
+  assert.deepEqual(s2.chatFailures("ws"), []);
 });

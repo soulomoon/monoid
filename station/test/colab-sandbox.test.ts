@@ -4,12 +4,12 @@
 // refuses with 429 when asked a few times in seconds). Colab itself is a stand-in here (its CLI's answers: READY, 412 past 3 VMs/GPU, 503 when
 // Google has none); the clock is the test's.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 // @ts-expect-error: a plain .mjs of the station's assets
-import { KEEP_WARM_MS, MUX_PERSIST_S, MUX_RETRY_MS, PER_ACCOUNT, REFUSED_MS, acquire, cliHomeOf, controlPathOf, ensureControlMaster, markNodeReady, reap, release, sshTo, syncKeyring } from "../assets/agents/colab-sandbox.mjs";
+import { CLI, KEEP_WARM_MS, MUX_PERSIST_S, MUX_RETRY_MS, PER_ACCOUNT, PYTHON_CANDIDATES, REFUSED_MS, acquire, cliHomeOf, controlPathOf, ensureCli, ensureControlMaster, markNodeReady, reap, release, sshTo, syncKeyring } from "../assets/agents/colab-sandbox.mjs";
 
 type Account = { id: string; authFile: string };
 type Call = { account: string; vm: string | null; args: string[] };
@@ -130,6 +130,78 @@ describe("Colab sandboxes' pool", () => {
     utimesSync(acct.authFile, future, future);
     assert.equal(syncKeyring(pool, acct, { python: "/fake/python", run: fakeRun }), true);
     assert.equal(runs.length, 3);
+  });
+
+  test("syncKeyring reports spawn error when the venv interpreter cannot be launched (such as a dangling symlink)", () => {
+    const [acct] = makeAccounts("p1");
+    const enoent = Object.assign(new Error("spawnSync /fake/python ENOENT"), { code: "ENOENT" });
+    const fakeRun = () => ({ status: null, stdout: null, stderr: null, error: enoent });
+    assert.throws(
+      () => syncKeyring(pool, acct, { python: "/fake/python", run: fakeRun }),
+      /failed to sync Colab keyring for p1: spawnSync \/fake\/python ENOENT/,
+    );
+  });
+
+  test("ensureCli pins google-colab-cli 0.8.1, probes python3.14, skips healthy venvs, and rebuilds dangling or outdated venvs", () => {
+    assert.equal(CLI, "google-colab-cli==0.8.1");
+    assert.equal(PYTHON_CANDIDATES[0], "python3.14");
+
+    const { io } = fakeColab();
+    const binDir = join(pool, "venv", "bin");
+    const calls: { cmd: string; args: string[] }[] = [];
+    let checkStatus = 0;
+
+    const fakeRun = (cmd: string, args: string[]) => {
+      calls.push({ cmd, args });
+      if (cmd === join(binDir, "python") && args[0] === "-c") return { status: checkStatus };
+      if (cmd === "python3.14" && args[0] === "-c") return { status: 0 };
+      if (cmd === "python3.14" && args[0] === "-m" && args[1] === "venv") {
+        mkdirSync(binDir, { recursive: true });
+        writeFileSync(join(binDir, "python"), "");
+        return { status: 0 };
+      }
+      if (cmd === join(binDir, "pip") && args[0] === "install") {
+        writeFileSync(join(binDir, "colab"), "");
+        return { status: 0 };
+      }
+      return { status: 1 };
+    };
+
+    // Fresh pool: installs with python3.14 and CLI + keyrings.alt.
+    assert.equal(ensureCli(pool, { io, run: fakeRun }), true);
+    assert.ok(calls.some((c) => c.cmd === "python3.14" && c.args[1] === "venv"));
+    assert.ok(calls.some((c) => c.cmd === join(binDir, "pip") && c.args.includes(CLI) && c.args.includes("keyrings.alt")));
+    assert.equal(existsSync(join(pool, "venv.lock")), false);
+
+    // Healthy venv on matching version: no rebuild.
+    calls.length = 0;
+    assert.equal(ensureCli(pool, { io, run: fakeRun }), false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.cmd, join(binDir, "python"));
+
+    // Outdated CLI version (e.g. 0.8.0): rebuilds to 0.8.1.
+    calls.length = 0;
+    checkStatus = 1;
+    assert.equal(ensureCli(pool, { io, run: fakeRun }), true);
+    assert.ok(calls.some((c) => c.cmd === join(binDir, "pip") && c.args.includes(CLI)));
+
+    // Dangling python symlink while colab script still exists (after Homebrew prunes Python): rebuilds.
+    calls.length = 0;
+    checkStatus = 0;
+    rmSync(join(binDir, "python"), { force: true });
+    symlinkSync(join(pool, "missing-python"), join(binDir, "python"));
+    assert.equal(ensureCli(pool, { io, run: fakeRun }), true);
+    assert.ok(calls.some((c) => c.cmd === "python3.14" && c.args[1] === "venv"));
+    assert.equal(existsSync(join(pool, "venv.lock")), false);
+
+    // Missing Python >= 3.10 fails cleanly and releases lock.
+    calls.length = 0;
+    checkStatus = 1;
+    assert.throws(
+      () => ensureCli(pool, { io, pythons: ["python3.14"], run: () => ({ status: 1 }) }),
+      /Python 3\.10 or newer/,
+    );
+    assert.equal(existsSync(join(pool, "venv.lock")), false);
   });
 
   test("no account available: the task fails telling the user to add one in Settings → Profiles → Google Colab", () => {
@@ -272,9 +344,23 @@ describe("Colab sandboxes' pool", () => {
     assert.deepEqual(limited.sleeps, MUX_RETRY_MS);
     assert.equal(existsSync(`${controlPathOf(pool, vm)}.err`), false);
 
+    const tlsEof = fakeColab({
+      masters: [
+        "[colab] WebSocket connection failed: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol",
+        "ok",
+      ],
+    });
+    assert.equal(ensureControlMaster(pool, vm, "a", tlsEof.io, { platform: "linux" }), controlPathOf(pool, vm));
+    assert.deepEqual(tlsEof.sleeps, [MUX_RETRY_MS[0]]);
+    rmSync(controlPathOf(pool, vm), { force: true });
+
     const denied = fakeColab({ masters: ["root@colab-runtime: Permission denied (publickey)."] });
     assert.throws(() => ensureControlMaster(pool, vm, "a", denied.io, { platform: "linux" }), /tried 1 times\): root@colab-runtime: Permission denied/);
     assert.deepEqual(denied.sleeps, []);
+
+    const forbidden = fakeColab({ masters: ["[colab] WebSocket connection failed: server rejected WebSocket connection: HTTP 403"] });
+    assert.throws(() => ensureControlMaster(pool, vm, "a", forbidden.io, { platform: "linux" }), /tried 1 times\): .*HTTP 403/);
+    assert.deepEqual(forbidden.sleeps, []);
   });
 
   test("a VM whose task died while starting it is stopped when Colab made it, forgotten when not", () => {

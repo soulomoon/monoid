@@ -1,5 +1,5 @@
 // A session's page and the threads as a viewer reads them (`session`, `threads`, `thread`: GET /sessions/:key,
-// /threads, /threads/:id) by the MoonBit reader (station/mb src/readops/threadviews.mbt; read/pool.ts MOVED) as the
+// /threads, /threads/:id) by the reader (stillfail-pion; read/pool.ts MOVED) as the
 // worker reads them, on the same database: a chat of two agents read in part by the viewer, with letters in both logs,
 // shared with a workspace, copying to the Slack thread its agent is in (their copy destinations prepared as the read
 // asks), a Slack thread with a Slack self of the viewer's; threads of another workspace; a session with turns and more
@@ -10,14 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { wall } from "../src/ops/fibers.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads a session's page and the threads as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a session's page and the threads as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-threads-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "team", slack: { botName: "Helper", team: { id: "T1", name: "Team" } } }] }));
   writeFileSync(join(data, "slack-names.json"), JSON.stringify({ "u:T1:U1": { person: { name: "Una" } }, "c:T1:C1": { channel: "general" } }));
@@ -50,7 +50,8 @@ test("the MoonBit reader reads a session's page and the threads as the worker do
   for (let i = 0; i < 5; i++) say(chat, i % 2 === 0 ? "person" : "agent", i % 2 === 0 ? (i === 4 ? "q@x" : "p@x") : "a1", `m${i}`);
   db.prepare("INSERT INTO reads (viewer, thread, n, at) VALUES ('p@x', ?, 2, 1)").run(chat);
   db.prepare("INSERT INTO letters (thread, n, ts, author_kind, author, text, attachments, at, letter) VALUES (?, 1, 'l1', 'agent', 'a1', 'in', NULL, 5, ?)").run(chat, JSON.stringify({ way: "in", title: "From far" }));
-  db.prepare("INSERT INTO chat_shares(session,shared,write,by,at) VALUES ('a1',?,1,'p@x',?)").run(JSON.stringify([{ workspace: "w2", name: 7, used: now }, { workspace: "w3", used: now }, { workspace: "w4", used: 1 }]), now);
+  // (the chat it gives kept with it: its page shows it, no other chat of `a1` would)
+  db.prepare("INSERT INTO chat_shares(session,shared,write,by,at,thread) VALUES ('a1',?,1,'p@x',?,?)").run(JSON.stringify([{ workspace: "w2", name: 7, used: now }, { workspace: "w3", used: now }, { workspace: "w4", used: 1 }]), now, chat);
   const sub = store.openThread("ember", "CHAT", "sub", "Sub", "p@x").id;
   db.prepare("UPDATE threads SET home = 'sub', hidden_at = 50 WHERE id = ?").run(sub);
   store.joinThread(sub, "sub", "ember");

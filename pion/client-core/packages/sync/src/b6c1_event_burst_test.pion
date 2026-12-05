@@ -1,0 +1,516 @@
+// Wave B6c-1 R3 parity tests for `event-burst.test.ts` (real async burst slicing on live `StationEvents`):
+// - [1] A waiting chat open runs asynchronously before the rest of a 60-event SSE burst drains;
+// - [2] Overview + patches before a whole overview in a burst coalesce to whole + trailing patches;
+// - [3] A stream made stale (`authGen` bump) while yielded stops without applying remaining events,
+//       and `heard` persisted to SQLite equals the exact cursor written before the yield.
+
+import "base_codec"
+import "effect"
+import "outbox"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+
+fn b6c1_eb_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6c1_event_burst_test failed: " + msg)
+  }
+}
+
+fn b6c1_eb_make_db(rt : effect::Runtime, name : String) -> (sql::Sql, SimAccountDb) {
+  let sim = SimAccountDb::new(rt)
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult { sim.answer(op, args) },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  (db, sim)
+}
+
+fn b6c1_eb_thread_burst(count : Int, start_n : Int, id_prefix : String) -> Bytes {
+  let sb = StringBuilder::new()
+  for i in 0..<count {
+    let n = start_n + i
+    sb.write_string("id: " + id_prefix + "." + (i + 1).to_string() + "\n")
+    sb.write_string("event: thread\n")
+    sb.write_string("data: {\"id\":7,\"entries\":[{\"n\":" + n.to_string() + ",\"kind\":\"msg\",\"text\":\"m" + n.to_string() + "\"}]}\n\n")
+  }
+  sb.to_string().to_bytes()
+}
+
+test "b6c1 event-burst [1]: chat.open completes asynchronously before remaining slices of a 60-event SSE burst" {
+  let rt = effect::Runtime::new()
+  let (db, _sim) = b6c1_eb_make_db(rt, "b6c1-eb-1")
+  let page_waiting : Array[Bool] = [false]
+  let chat_open_done : Array[Bool] = [false]
+  let entries_at_open : Array[Int] = [-1]
+  let entries_seen : Array[Int] = [0]
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-eb1", db, ob, tr)
+  // Default slice limit is active (> 0) without any opt-in
+  b6c1_eb_must(ev.woke.burst_slice_limit == DEFAULT_EVENTS_BURST_SLICE && DEFAULT_EVENTS_BURST_SLICE > 0, "default burst slice limit is enabled")
+  // Simulate a chat.open arriving right as the first event of the burst is processed
+  ev.set_page_waiting_hook(fn() -> Bool {
+    entries_seen[0] += 1
+    if entries_seen[0] == 1 && !page_waiting[0] {
+      page_waiting[0] = true
+      // Fork a concurrent fiber representing `chat.open` waiting on the cooperative scheduler
+      let _ = rt.fork_quiet_named("chat-open", fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
+        entries_at_open[0] = entries_seen[0]
+        chat_open_done[0] = true
+        page_waiting[0] = false
+        ck(effect::Exit::Succeeded(()))
+      })
+    }
+    page_waiting[0]
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  // Push a 60-event SSE burst in one chunk
+  on_chunk(b6c1_eb_thread_burst(60, 4, "r1"))
+  let _ = rt.run_ready()
+  // Advance 1ms ticks so `effect::sleep_k(1)` yields let `chat-open` run before remaining slices
+  for _ in 0..<10 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(chat_open_done[0], "chat.open completed")
+  b6c1_eb_must(entries_at_open[0] > 0 && entries_at_open[0] <= 2, "chat.open completed after " + entries_at_open[0].to_string() + " of 60 burst events, not after all 60")
+  b6c1_eb_must(ev.last_event_id == Some("r1.60"), "all 60 burst events drained and last_event_id reached r1.60")
+  b6c1_eb_must(entries_seen[0] == 59, "is_waiting checked between all 59 inter-event boundaries")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst [2]: overview + patches before a whole overview coalesce through live StationEvents" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let ov_writes : Array[Int] = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.run" {
+        match base_codec::json_get(args, "sql") {
+          Some(base_codec::Json::Str(s)) if s.contains("INTO station ") => ov_writes[0] += 1
+          _ => ()
+        }
+      }
+      sim.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "b6c1-eb-2") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-eb2", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  let burst = (
+    "id: o1.1\nevent: overview-patch\ndata: {\"set\":{\"counts\":{\"sessions\":2,\"running\":1}},\"del\":[]}\n\n" +
+    "id: o1.2\nevent: overview\ndata: {\"counts\":{\"sessions\":3,\"running\":0}}\n\n" +
+    "id: o1.3\nevent: overview-patch\ndata: {\"set\":{\"counts\":{\"sessions\":4,\"running\":0}}}\n\n" +
+    "id: o1.4\nevent: overview-patch\ndata: {\"set\":{\"counts\":{\"sessions\":5,\"running\":2}}}\n\n"
+  ).to_bytes()
+  on_chunk(burst)
+  let _ = rt.run_ready()
+  b6c1_eb_must(ov_writes[0] == 2, "coalesced to 1 whole overview + 1 merged patch write, got " + ov_writes[0].to_string())
+  b6c1_eb_must(ev.last_event_id == Some("o1.4"), "cursor advanced to o1.4")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst [3]: authGen bump during async yield aborts remaining slices and keeps flushed heard cursor" {
+  let rt = effect::Runtime::new()
+  let (db, _sim) = b6c1_eb_make_db(rt, "b6c1-eb-3")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tracker = AuthGenTracker::new()
+  tracker.ensure_workspace("ws")
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-eb3", db, ob, tr)
+  ev.set_auth_tracker(tracker)
+  let yields : Array[(Int, Option[String])] = []
+  ev.set_burst_slice(10, fn(told : Int, heard_at_yield : Option[String]) -> Unit {
+    yields.push((told, heard_at_yield))
+    // While yielded between slices, bump workspace authGen (lock change / member removed)
+    let _ = tracker.bump_workspace("ws")
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  on_chunk(b6c1_eb_thread_burst(60, 4, "abcdef"))
+  let _ = rt.run_ready()
+  for _ in 0..<5 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(yields.length() == 1, "yielded once after first slice before authGen bump stopped drain")
+  b6c1_eb_must(yields[0].0 == 10, "first slice processed 10 of 60 events")
+  b6c1_eb_must(yields[0].1 == Some("abcdef.10"), "heard cursor abcdef.10 was flushed to SQLite BEFORE yield")
+  b6c1_eb_must(store::heard_read(db, "ws", "ws/st-eb3") == Some("abcdef.10"), "SQLite heard stayed at abcdef.10 after stale abort")
+  b6c1_eb_must(ev.last_event_id == Some("abcdef.10"), "remaining 50 events were dropped without advancing cursor")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst r3-review: final burst before successful EOF drains all 60 events" {
+  let rt = effect::Runtime::new()
+  let (db, _) = b6c1_eb_make_db(rt, "review-eof")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, k) -> Unit {
+      on_chunk(b6c1_eb_thread_burst(60, 4, "r1"))
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/s", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  for _ in 0..<10 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  let heard = ev.last_event_id.unwrap_or("no_cursor")
+  ev.stop()
+  b6c1_eb_must(heard == "r1.60", "expected r1.60, got " + heard)
+}
+
+test "b6c1 event-burst [4]: 4096-event burst drains in O(N) slices and interleaves with real ClientCore chat open" {
+  let rt = effect::Runtime::new()
+  let (db, _sim) = b6c1_eb_make_db(rt, "b6c1-eb-4096")
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit {
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let core = ClientCore::new("ws", "ws/st-eb4k", rt, db, tr, fn() -> Unit {})
+  core.start()
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  let yields = [0]
+  let live_cursor_at_open : Array[Option[String]] = [None]
+  core.events.set_burst_slice(256, fn(_told : Int, _h : Option[String]) -> Unit {
+    yields[0] += 1
+    if yields[0] == 1 {
+      let _ = rt.fork_quiet_named("real-chat-open", fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
+        let topic = protocol::Topic::{
+          name: "chat",
+          params: [("station", base_codec::json_str("ws/st-eb4k")), ("thread", base_codec::json_int(7))],
+        }
+        let _ = core.evaluate_chat_topic(1L, topic)
+        live_cursor_at_open[0] = core.events.last_event_id
+        ck(effect::Exit::Succeeded(()))
+      })
+    }
+  })
+  on_chunk(b6c1_eb_thread_burst(4096, 1, "big"))
+  let _ = rt.run_ready()
+  for _ in 0..<25 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(live_cursor_at_open[0] == Some("big.256"), "real ClientCore evaluate_chat_topic ran mid-burst at live cursor big.256 (< 4096), got " + live_cursor_at_open[0].unwrap_or("none"))
+  b6c1_eb_must(core.events.last_event_id == Some("big.4096"), "all 4096 events drained in O(N)")
+  core.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst r4-review: last complete burst before transport failure drains all 60 events" {
+  let rt = effect::Runtime::new()
+  let (db, _) = b6c1_eb_make_db(rt, "review-io-fail")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, k) -> Unit {
+      on_chunk(b6c1_eb_thread_burst(60, 4, "r1"))
+      k(effect::Exit::Failed(effect::EffectError::IoError("read failed")))
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/s", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  for _ in 0..<10 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  let heard = ev.last_event_id.unwrap_or("no_cursor")
+  ev.stop()
+  b6c1_eb_must(heard == "r1.60", "expected r1.60 after transport failure, got " + heard)
+}
+
+test "b6c1 event-burst [5]: whole-chunk coalesce collapses 40 overview-patches to 1 SQL write under slice=16" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let ov_writes : Array[Int] = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.run" {
+        match base_codec::json_get(args, "sql") {
+          Some(base_codec::Json::Str(s)) if s.contains("INTO station ") => ov_writes[0] += 1
+          _ => ()
+        }
+      }
+      sim.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "b6c1-eb-40ov") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-eb40ov", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  // Seed initial overview so patches apply cleanly
+  on_chunk("id: op.0\nevent: overview\ndata: {\"counts\":{\"sessions\":0,\"running\":0}}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  ov_writes[0] = 0
+  // Send 40 overview-patches in ONE chunk under default slice=16 -> whole-chunk coalesce must produce 1 SQL write!
+  let sb = StringBuilder::new()
+  for i in 1..<41 {
+    sb.write_string("id: op." + i.to_string() + "\n")
+    sb.write_string("event: overview-patch\n")
+    sb.write_string("data: {\"set\":{\"counts\":{\"sessions\":" + i.to_string() + ",\"running\":1}},\"del\":[]}\n\n")
+  }
+  on_chunk(sb.to_string().to_bytes())
+  let _ = rt.run_ready()
+  for _ in 0..<5 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(ov_writes[0] == 1, "40 overview-patches in one chunk must write SQL once, got " + ov_writes[0].to_string())
+  b6c1_eb_must(ev.last_event_id == Some("op.40"), "cursor reached op.40")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst [6]: sustained non-empty 1040-event stream compacts prefix and bounds backing array" {
+  let rt = effect::Runtime::new()
+  let (db, _sim) = b6c1_eb_make_db(rt, "b6c1-eb-compact")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-eb-cmp", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  // Initial 32 events so queue stays non-empty across ticks
+  on_chunk(b6c1_eb_thread_burst(32, 1, "s0"))
+  let _ = rt.run_ready()
+  // Feed 64 more chunks of 16 events (1,024 more = 1,056 total) while queue never drains to empty
+  for c in 1..<65 {
+    on_chunk(b6c1_eb_thread_burst(16, 32 + (c - 1) * 16 + 1, "s" + c.to_string()))
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  for _ in 0..<10 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(ev.last_event_id == Some("s64.16"), "all 1056 events drained to s64.16")
+  b6c1_eb_must(ev.burst_max_queue_len() < 128, "backing queue length stayed bounded (< 128), got " + ev.burst_max_queue_len().to_string())
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst [7]: invalid/other-workspace overview in same chunk never clobbers valid workspace overview" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let ov_writes : Array[Int] = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.run" {
+        match base_codec::json_get(args, "sql") {
+          Some(base_codec::Json::Str(s)) if s.contains("INTO station ") => ov_writes[0] += 1
+          _ => ()
+        }
+      }
+      sim.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, "b6c1-eb-ws-filter") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("wsA", "wsA/st1", db, ob, tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  let chunk = (
+    "id: w.1\nevent: overview\ndata: {\"workspace\":\"wsA\",\"counts\":{\"sessions\":7}}\n\n" +
+    "id: w.2\nevent: overview\ndata: {\"workspace\":\"wsB\",\"counts\":{\"sessions\":99}}\n\n" +
+    "id: w.3\nevent: overview\ndata: {broken json\n\n"
+  ).to_bytes()
+  on_chunk(chunk)
+  let _ = rt.run_ready()
+  b6c1_eb_must(ov_writes[0] == 1, "valid wsA overview must NOT be clobbered by wsB/bad-JSON overview, got writes=" + ov_writes[0].to_string())
+  b6c1_eb_must(ev.last_event_id == Some("w.3"), "cursor still advanced monotonically to w.3")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst [8]: cross-slice coalesced overview-patch never advances cursor ahead of unapplied middle events" {
+  let rt = effect::Runtime::new()
+  let (db, _sim) = b6c1_eb_make_db(rt, "b6c1-eb-cursor-order")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tracker = AuthGenTracker::new()
+  tracker.ensure_workspace("ws")
+  let stream_on_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { stream_on_chunk[0] = Some(on_chunk) },
+  }
+  let ev = StationEvents::new("ws", "ws/st-ord", db, ob, tr)
+  ev.set_auth_tracker(tracker)
+  let heard_at_yield1 : Array[Option[String]] = [None]
+  ev.set_burst_slice(16, fn(_told : Int, h : Option[String]) -> Unit {
+    if heard_at_yield1[0].is_none() {
+      heard_at_yield1[0] = h
+      // Abort mid-burst via authGen bump: cursor MUST NOT have jumped to r1.22!
+      let _ = tracker.bump_workspace("ws")
+    }
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let on_chunk = match stream_on_chunk[0] {
+    Some(f) => f
+    None => panic("stream did not open")
+  }
+  // [overview-patch(abcdef.1), 20x thread(abcdef.2..21), overview-patch(abcdef.22)]
+  let sb = StringBuilder::new()
+  sb.write_string("id: abcdef.1\nevent: overview-patch\ndata: {\"set\":{\"counts\":{\"sessions\":1}},\"del\":[]}\n\n")
+  for i in 2..<22 {
+    sb.write_string("id: abcdef." + i.to_string() + "\nevent: thread\ndata: {\"id\":7,\"entries\":[{\"n\":" + i.to_string() + ",\"kind\":\"msg\",\"text\":\"m" + i.to_string() + "\"}]}\n\n")
+  }
+  sb.write_string("id: abcdef.22\nevent: overview-patch\ndata: {\"set\":{\"counts\":{\"sessions\":2}},\"del\":[]}\n\n")
+  on_chunk(sb.to_string().to_bytes())
+  let _ = rt.run_ready()
+  for _ in 0..<5 {
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  b6c1_eb_must(heard_at_yield1[0] == Some("abcdef.16"), "slice 1 yield cursor must be abcdef.16 (NOT abcdef.22!), got " + heard_at_yield1[0].unwrap_or("none"))
+  b6c1_eb_must(store::heard_read(db, "ws", "ws/st-ord") == Some("abcdef.16"), "persisted heard stayed at abcdef.16 without skipping abcdef.17..abcdef.21")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 event-burst r5-review: keep the order of prepared events from two network reads without double-coalesce" {
+  let rt = effect::Runtime::new()
+  let (db, _) = b6c1_eb_make_db(rt, "r5-two-reads")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let send : Array[Option[(Bytes) -> Unit]] = [None]
+  let opened_paths : Array[String] = []
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(p, _h, on_chunk, _k) -> Unit {
+      opened_paths.push(p)
+      send[0] = Some(on_chunk)
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/s", db, ob, tr)
+  let observed : Array[String] = []
+  ev.set_on_memory_event(fn(n : String, p : base_codec::Json) -> Unit {
+    if n == "screens" {
+      match base_codec::json_get(p, "screens") {
+        Some(base_codec::Json::Arr(items)) if items.length() > 0 => observed.push("screens:" + j_str(items[0], "id"))
+        _ => panic("unexpected list")
+      }
+    } else if n == "progress" {
+      observed.push("progress:between")
+    }
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  b6c1_eb_must(opened_paths.length() == 1 && opened_paths[0].contains("overviewPatch=1"), "StationEvents.start() requests overviewPatch=1, got " + opened_paths.join(","))
+  let write = match send[0] {
+    Some(cb) => cb
+    None => panic("no stream")
+  }
+  let chunk = StringBuilder::new()
+  for i in 1..<17 {
+    chunk.write_string("id: t." + i.to_string() + "\nevent: workload\ndata: {}\n\n")
+  }
+  chunk.write_string("id: t.17\nevent: screens\ndata: {\"screens\":[{\"id\":\"A\"}]}\n\n")
+  chunk.write_string("id: t.18\nevent: progress\ndata: {\"v\":\"between\"}\n\n")
+  write(chunk.to_string().to_bytes())
+  let _ = rt.run_ready()
+  write("id: t.19\nevent: screens\ndata: {\"screens\":[{\"id\":\"B\"}]}\n\n".to_bytes())
+  rt.advance(1)
+  let _ = rt.run_ready()
+  let cursor = ev.last_event_id
+  ev.stop()
+  b6c1_eb_must(cursor == Some("t.19"), "incomplete test drain")
+  let summary = StringBuilder::new()
+  for o in observed { summary.write_string(" " + o) }
+  b6c1_eb_must(observed.length() == 3 && observed[0] == "screens:A" && observed[1] == "progress:between" && observed[2] == "screens:B", "received " + summary.to_string())
+}

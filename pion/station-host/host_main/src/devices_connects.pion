@@ -1,0 +1,716 @@
+import "base_codec"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_sessions"
+import "host_runtime"
+import "host_upkeep"
+import "json"
+import "sql_db"
+import "station_sys"
+
+fn home_workspace_id(w : World, data : String) -> String {
+  match state_file(w, data + "/mesh/cloud.json") {
+    Ok(doc) => string_field(doc, "workspace")
+    Err(_) => ""
+  }
+}
+
+fn json_err(status : Int, msg : String) -> host_http::Reply {
+  host_http::Reply::{
+    status: status,
+    body: json::stringify(obj([json::field("error", json::JsonValue::JStr(msg))])),
+  }
+}
+
+fn register_devices_routes(
+  w : World,
+  routes : host_http::Routes,
+  data : String,
+  devices : host_devices::DevicesService,
+  plane : Option[host_mesh::PlaneInbox] = None,
+) -> Unit {
+  routes.get("/rigs", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let raw_q = if req.query.starts_with("?") { req.query.slice(1, req.query.length()) } else { req.query }
+    let mut qws = ""
+    for part in raw_q.split("&") {
+      if part.starts_with("workspace=") { qws = part.slice(10, part.length()) }
+    }
+    let ws = if qws != "" { qws } else { home_workspace_id(w, data) }
+    if ws == "" {
+      return host_http::Handler::Respond(json_err(403, "workspace not enrolled"))
+    }
+    match host_sessions::build_member_rigs_list(plane, devices, ws) {
+      Ok(body) => host_http::Handler::Respond(host_http::Reply::{ status: 200, body: body })
+      Err(e) => host_http::Handler::Respond(json_err(500, e))
+    }
+  }))
+
+  let dec_devices = devices.clone()
+  routes.add("POST", "/rigs/requests/decide", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(body : json::JsonValue) -> host_http::Reply {
+      let op = parse_jval(body)
+      let req_id = match base_codec::json_get(op, "requestId") { Some(Str(s)) => s; _ => "" }
+      let ws = match base_codec::json_get(op, "workspace") { Some(Str(s)) if s != "" => s; _ => home_workspace_id(w, data) }
+      let allow = match base_codec::json_get(op, "allow") { Some(Bool(true)) => true; _ => false }
+      let viewer = match base_codec::json_get(op, "viewer") { Some(Str(s)) => s; _ => "" }
+      if req_id == "" || ws == "" || viewer == "" {
+        return json_err(400, "requestId, workspace, and viewer are required")
+      }
+      let fields : Array[(String, base_codec::Json)] = [
+        ("requestId", base_codec::json_str(req_id)),
+        ("workspace", base_codec::json_str(ws)),
+        ("approve", base_codec::json_bool(allow)),
+        ("viewer", base_codec::json_str(viewer)),
+      ]
+      if allow {
+        match base_codec::json_get(op, "signed") { Some(s) => fields.push(("signedGrant", s)); None => () }
+      }
+      match base_codec::json_get(op, "chain") {
+        Some(c) if !(c is Null) => fields.push(("chainJson", base_codec::json_str(base_codec::json_stringify(c))))
+        _ => ()
+      }
+      match dec_devices.decide_station_use_json(base_codec::json_stringify(base_codec::json_obj(fields)), viewer) {
+        Ok(r) => host_http::Reply::{ status: 200, body: "{\"request\":" + r + "}" }
+        Err(e) => json_err(422, e)
+      }
+    })
+  }))
+
+  routes.get("/admin-api/devices/phones", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    let ws = home_workspace_id(w, data)
+    if ws == "" {
+      return host_http::Handler::Respond(json_err(403, "workspace not enrolled"))
+    }
+    host_http::Handler::Respond(host_http::Reply::{ status: 200, body: devices.list_phones_for_workspace_json(ws) })
+  }))
+}
+
+// Mounts read-only local inventory routes on the loopback admin door.
+fn register_devices_connects(
+  w : World,
+  routes : host_http::Routes,
+  data : String,
+  devices : host_devices::DevicesService,
+  connects : host_connects::ConnectsHandle,
+  pool : AdminPool,
+  _local_admin : Bool,
+  plane : Option[host_mesh::PlaneInbox] = None,
+) -> Unit {
+  register_devices_routes(w, routes, data, move devices, plane=plane)
+
+  routes.get("/admin-api/connects", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Respond(host_http::Reply::{ status: 200, body: connects.overviews_json() })
+  }))
+
+  routes.get("/admin-api/screens", host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+    local_screen_handler(pool,"GET","/screens")
+  }))
+}
+
+// Matches `station/src/terminals/module.ts:65`:
+// `const row = store.getSession(chat); return row ? (row.cwd ?? row.workspace) : undefined;`
+fn resolve_session_chat_dir(data : String, chat_key : String) -> Option[String] {
+  if data == "" || chat_key == "" { return None }
+  let db = match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let res = match db.first("SELECT cwd, workspace FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(chat_key)]) {
+    Ok(Some(r)) => {
+      let cwd = match r.get("cwd") { Some(Str(s)) if s != "" => Some(s); _ => None }
+      match cwd {
+        Some(c) => Some(c)
+        None => match r.get("workspace") { Some(Str(s)) if s != "" => Some(s); _ => None }
+      }
+    }
+    _ => None
+  }
+  db.close()
+  res
+}
+
+extern "C" fn mkdir(path : Ptr, mode : Int) -> Int
+extern "C" fn unlink(path : Ptr) -> Int
+extern "C" fn rmdir(path : Ptr) -> Int
+extern "C" fn open(path : Ptr, flags : Int, mode : Int) -> Int
+extern "C" fn read(fd : Int, buf : Ptr, count : Int) -> Int
+extern "C" fn write(fd : Int, buf : Ptr, len : Int) -> Int
+// poll(2) over the Unix `struct pollfd` layout written below (admin_http.c: WSAPoll on Windows).
+extern "C" fn host_poll(fds : Ptr, nfds : Int64, timeout : Int) -> Int
+extern "C" fn host_serial_open(path : Ptr) -> Int
+
+test "resolve_session_chat_dir reads cwd ?? workspace from SQLite sessions table" {
+  let dir = "/tmp/stillfail-test-chat-dir-" + clock_monotonic_us().to_string()
+  let _ = mkdir(dir.as_cstr(), 493)
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => { debug_assert(false, "create db failed: " + e.message); return }
+  }
+  let _ = db.exec(
+    "CREATE TABLE sessions (key TEXT PRIMARY KEY, cwd TEXT, workspace TEXT);" +
+    "INSERT INTO sessions (key, cwd, workspace) VALUES ('chat:c-both', '/work/repo', '/data/ws-both');" +
+    "INSERT INTO sessions (key, cwd, workspace) VALUES ('chat:c-ws-only', NULL, '/data/ws-only');" +
+    "INSERT INTO sessions (key, cwd, workspace) VALUES ('chat:c-empty-cwd', '', '/data/ws-empty-cwd');" +
+    "INSERT INTO sessions (key, cwd, workspace) VALUES ('chat:c-none', NULL, '');"
+  )
+  db.close()
+  debug_assert(resolve_session_chat_dir(dir, "chat:c-both") == Some("/work/repo"), "prefers non-empty cwd")
+  debug_assert(resolve_session_chat_dir(dir, "chat:c-ws-only") == Some("/data/ws-only"), "falls back to workspace on NULL cwd")
+  debug_assert(resolve_session_chat_dir(dir, "chat:c-empty-cwd") == Some("/data/ws-empty-cwd"), "falls back to workspace on empty cwd")
+  debug_assert(resolve_session_chat_dir(dir, "chat:c-none") == None, "returns None when both empty")
+  debug_assert(resolve_session_chat_dir(dir, "chat:c-missing") == None, "returns None for unknown session key")
+  let _ = unlink(db_path.as_cstr())
+  let _ = unlink((db_path + "-wal").as_cstr())
+  let _ = unlink((db_path + "-shm").as_cstr())
+  let _ = rmdir(dir.as_cstr())
+}
+
+fn open_serial_device_fd(w : World, stop : host_runtime::CancelToken, path : String, baud : Int) -> Result[Int, String] {
+  // (Node's own refusal, connect.ts `reachSerial`: no stty and no POSIX device there)
+  if station_sys::os_name() == "win32" { return Err("serial ports are not reached on Windows stations yet") }
+  // Match Node `station/src/devices/connect.ts:52`: set raw -echo <baud> via `stty` (-f on macOS, -F on Linux).
+  let stty_flag = if station_sys::os_name() == "darwin" { "-f" } else { "-F" }
+  let speed = if baud > 0 { baud } else { 115200 }
+  let _ = host_upkeep::command(w,stop,["stty",stty_flag,path,"raw","-echo",speed.to_string()],5000)?
+  if host_runtime::cancelled(stop) { return Err("serial connection was cancelled") }
+  let fd = host_serial_open(path.as_cstr())
+  let _ = path.length()
+  if fd < 0 {
+    return Err("cannot open serial device: " + path)
+  }
+  Ok(fd)
+}
+
+fn write_all_posix(dst_fd : Int, buf : Ptr, n : Int, cancel_fd : Int) -> Bool {
+  let pfs = ptr_alloc(16L)
+  let mut rem = n
+  let mut ok = true
+  while rem > 0 {
+    let w = write(dst_fd, buf, rem)
+    if w > 0 {
+      if w < rem {
+        let mut i = 0
+        while i < rem - w {
+          ptr_write_u8(buf, i.to_int64(), ptr_read_u8(buf, (i + w).to_int64()))
+          i = i + 1
+        }
+      }
+      rem = rem - w
+      continue
+    }
+    ptr_write_i32(pfs, 0L, dst_fd)
+    ptr_write_u8(pfs, 4L, 4) // POLLOUT = 4 on Linux & macOS
+    ptr_write_u8(pfs, 5L, 0)
+    ptr_write_u8(pfs, 6L, 0)
+    ptr_write_u8(pfs, 7L, 0)
+    ptr_write_i32(pfs, 8L, cancel_fd)
+    ptr_write_u8(pfs, 12L, 1) // POLLIN = 1
+    ptr_write_u8(pfs, 13L, 0)
+    ptr_write_u8(pfs, 14L, 0)
+    ptr_write_u8(pfs, 15L, 0)
+    let pr = host_poll(pfs, 2L, 1000)
+    if pr < 0 { continue }
+    let crev = ptr_read_u8(pfs, 14L)
+    if crev != 0 { ok = false; break }
+    let drev = ptr_read_u8(pfs, 6L)
+    if (drev & 24) != 0 { ok = false; break } // POLLERR|POLLHUP
+  }
+  ptr_free(pfs)
+  ok
+}
+
+fn pump_fd_one_way(src_fd : Int, dst_fd : Int, cancel_fd : Int) -> Unit {
+  let buf = ptr_alloc(16384L)
+  let pfs = ptr_alloc(16L)
+  while true {
+    ptr_write_i32(pfs, 0L, src_fd)
+    ptr_write_u8(pfs, 4L, 1) // POLLIN = 1
+    ptr_write_u8(pfs, 5L, 0)
+    ptr_write_u8(pfs, 6L, 0)
+    ptr_write_u8(pfs, 7L, 0)
+    ptr_write_i32(pfs, 8L, cancel_fd)
+    ptr_write_u8(pfs, 12L, 1) // POLLIN = 1
+    ptr_write_u8(pfs, 13L, 0)
+    ptr_write_u8(pfs, 14L, 0)
+    ptr_write_u8(pfs, 15L, 0)
+    let pr = host_poll(pfs, 2L, 1000)
+    if pr <= 0 { continue }
+    if ptr_read_u8(pfs, 14L) != 0 { break }
+    let srev = ptr_read_u8(pfs, 6L)
+    if (srev & 1) != 0 {
+      let n = read(src_fd, buf, 16384)
+      if n <= 0 { break }
+      if !write_all_posix(dst_fd, buf, n, cancel_fd) { break }
+    } else if (srev & 24) != 0 {
+      break
+    }
+  }
+  ptr_free(pfs)
+  ptr_free(buf)
+}
+
+fn handle_peer_rig_duplex_open(
+  w : World,
+  station_id : String,
+  devices : host_devices::DevicesService,
+  open : host_mesh::MemberDuplexOpen,
+  whole_plane : Option[host_mesh::PlaneInbox] = None,
+  data_dir : String = "",
+  assets_dir : String = "",
+) -> Unit {
+  if host_runtime::cancelled(open.cancel) {
+    open.release_aborted(w)
+    return
+  }
+  let ws = open.viewer.workspace
+  let peer = open.viewer.device
+  let head = match base_codec::json_parse(open.head_json) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => {
+      open.reply_peer_text(w, 400, "invalid device tunnel head")
+      return
+    }
+  }
+  let dev_id = match base_codec::json_get(head, "device") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let session = match base_codec::json_get(head, "session") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let probe = match base_codec::json_get(head, "probe") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+  if dev_id == "" {
+    open.reply_peer_text(w, 400, "missing device id")
+    return
+  }
+  if whole_plane is Some(plane) {
+    let mut revision : Option[Int64] = None
+    let checked = fn(host : String, port : Int) -> Result[Option[String], host_devices::RigTunnelError] {
+      match station_sys::resolve_host_for_tunnel(host, true) {
+        station_sys::TunnelResolveResult::Allowed(ip) => Ok(Some(ip))
+        station_sys::TunnelResolveResult::NeedsAsyncDns => Ok(None)
+        station_sys::TunnelResolveResult::BlockedLoopback => {
+          match plane.device_port_revision(port, revision) {
+            Ok(now) => revision = Some(now)
+            Err(e) => return Err(host_devices::RigTunnelError::{ status: 403, message: e })
+          }
+          match station_sys::resolve_host_for_tunnel(host, false) {
+            station_sys::TunnelResolveResult::Allowed(ip) => Ok(Some(ip))
+            _ => Err(host_devices::RigTunnelError::{ status: 502, message: "invalid loopback address" })
+          }
+        }
+        station_sys::TunnelResolveResult::Failed => Err(host_devices::RigTunnelError::{ status: 502, message: "invalid device target address" })
+      }
+    }
+    if !probe { devices.track_whole_stream(ws, dev_id, open.token, open.cancel) }
+    let handled = serve_whole_device(w, devices, open, station_id, dev_id, probe, checked,data_dir,assets_dir)
+    if !probe { devices.untrack_whole_stream(open.token) }
+    if handled { return }
+  }
+  if probe {
+    // Probe checks authorization ONLY (`touch = false`, zero dial, zero `last-used` renewal).
+    match devices.probe_rig_tunnel(ws, station_id, peer, session, dev_id) {
+      Ok(_) => open.reply_raw(w, "{\"status\":200}\n")
+      Err(e) => open.reply_peer_text(w, e.status, "that machine refused: " + e.message)
+    }
+    return
+  }
+  let (target_host, target_port, spec_ver) = match devices.prepare_rig_tunnel(ws, station_id, peer, session, dev_id) {
+    Ok(triple) => triple
+    Err(e) => {
+      open.reply_peer_text(w, e.status, "that machine refused: " + e.message)
+      return
+    }
+  }
+  let is_serial = target_port <= 0
+  let serial_baud = if target_port < 0 { -target_port } else { 115200 }
+  let mut serial_raw_fd = -1
+  let mut serial_bridge_fd = -1
+  let target_fd = if is_serial {
+    match open_serial_device_fd(w, open.cancel, target_host, serial_baud) {
+      Err(e) => {
+        open.reply_peer_text(w, 502, "the serial device could not be reached there: " + e)
+        return
+      }
+      Ok(sfd) => {
+        match host_mesh::open_duplex_socketpair() {
+          Err(e) => {
+            tcp_close(w, sfd)
+            open.reply_peer_text(w, 503, e)
+            return
+          }
+          Ok((sa, sb)) => {
+            serial_raw_fd = sfd
+            serial_bridge_fd = sb
+            sa
+          }
+        }
+      }
+    }
+  } else {
+    let cfd = host_runtime::subscribe(open.cancel)
+    let fd = host_tcp_connect_host(target_host.as_cstr(), target_port, cfd, 10000)
+    let _ = target_host.length()
+    host_runtime::unsubscribe(w, open.cancel, cfd)
+    if fd < 0 {
+      if host_runtime::cancelled(open.cancel) {
+        open.release_aborted(w)
+      } else {
+        open.reply_peer_text(w, 502, "the device could not be reached there: connect failed to " + target_host + ":" + target_port.to_string())
+      }
+      return
+    }
+    fd
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(pair) => pair
+    Err(e) => {
+      tcp_close(w, target_fd)
+      if serial_raw_fd >= 0 { tcp_close(w, serial_raw_fd) }
+      if serial_bridge_fd >= 0 { tcp_close(w, serial_bridge_fd) }
+      open.reply_peer_text(w, 503, e)
+      return
+    }
+  }
+  match devices.attach_rig_tunnel_cancellable(
+    w,
+    ws,
+    station_id,
+    peer,
+    session,
+    dev_id,
+    target_host,
+    target_port,
+    spec_ver,
+    app_fd,
+    target_fd,
+    0,
+    Some(open.cancel),
+  ) {
+    Err(e) => {
+      tcp_close(w, mesh_fd)
+      if serial_raw_fd >= 0 { tcp_close(w, serial_raw_fd) }
+      if serial_bridge_fd >= 0 { tcp_close(w, serial_bridge_fd) }
+      open.reply_peer_text(w, e.status, "that machine refused: " + e.message)
+      return
+    }
+    Ok(_) => ()
+  }
+  if is_serial {
+    pump_serial_device(w, open, mesh_fd, serial_raw_fd, serial_bridge_fd)
+  } else {
+    let _ = open.pump_socket(
+      w,
+      mesh_fd,
+      prefix_to_app=open.carry,
+      prefix_to_client="{\"status\":200}\n",
+      close_on_app_eof=false,
+    )
+    host_runtime::cancel(open.cancel)
+  }
+}
+
+fn is_hex64(s : String) -> Bool {
+  if s.length() != 64 { return false }
+  for i in 0..<64 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
+// Offer index key includes `workspace` (`(ws, sub, phone)`) so same person + same phone
+// across different workspaces never overwrite each other.
+fn phone_key_of(viewer : host_mesh::Viewer, head_json : String) -> (String, String) {
+  let mut op = ""
+  let mut phone_id = viewer.device
+  match base_codec::json_parse(head_json) {
+    Ok(h) => {
+      let ask = match base_codec::json_get(h, "adb") {
+        Some(Obj(fs)) => base_codec::json_obj(fs)
+        _ => h
+      }
+      match base_codec::json_get(ask, "op") {
+        Some(Str(s)) => op = s
+        _ => ()
+      }
+      match base_codec::json_get(ask, "phone") {
+        Some(Str(p)) if is_hex64(p) => phone_id = p
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  (viewer.workspace + "/" + viewer.sub + "/" + phone_id, op)
+}
+
+fn bridge_phone_reverse_tunnel(
+  w : World,
+  opener : host_mesh::ReverseBiOpener,
+  h : host_devices::ReverseTunnelHandoff,
+) -> Unit {
+  let rev = match opener.open(h.cancel, h.timeout_ms) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = h.ready.send(Err(e))
+      host_runtime::cancel(h.cancel)
+      tcp_close(w, h.bridge_fd)
+      return
+    }
+  }
+  // `fetch` streams (`phone_send`) write `{"fetch":{"key","name","size"}}\n` directly from the worker.
+  if h.kind == "fetch" {
+    if !h.ready.send(Ok(())) {
+      rev.release_aborted(w)
+      host_runtime::cancel(h.cancel)
+      tcp_close(w, h.bridge_fd)
+      return
+    }
+    let _ = rev.pump_socket(w, h.bridge_fd, close_on_app_eof=false)
+    host_runtime::cancel(h.cancel)
+    return
+  }
+  let open_line = base_codec::json_stringify(base_codec::json_obj([("tunnel", base_codec::json_str(h.kind))])) + "\n"
+  let (ans_line, carry, peer_fin) = match rev.exchange_ndjson_line(w, open_line, h.timeout_ms) {
+    Ok(triple) => triple
+    Err(e) => {
+      let _ = h.ready.send(Err(e))
+      rev.release_aborted(w)
+      host_runtime::cancel(h.cancel)
+      tcp_close(w, h.bridge_fd)
+      return
+    }
+  }
+  match base_codec::json_parse(ans_line) {
+    Ok(j) => {
+      match base_codec::json_get(j, "error") {
+        Some(Str(e)) => {
+          let is_unpaired = match base_codec::json_get(j, "unpaired") { Some(Bool(true)) => true; _ => false }
+          let msg = if is_unpaired { "unpaired:" + e } else { e }
+          let _ = h.ready.send(Err(msg))
+          rev.release_aborted(w)
+          host_runtime::cancel(h.cancel)
+          tcp_close(w, h.bridge_fd)
+          return
+        }
+        _ => ()
+      }
+    }
+    Err(_) => {
+      let _ = h.ready.send(Err("invalid tunnel answer from phone"))
+      rev.release_aborted(w)
+      host_runtime::cancel(h.cancel)
+      tcp_close(w, h.bridge_fd)
+      return
+    }
+  }
+  if !h.ready.send(Ok(())) {
+    rev.release_aborted(w)
+    host_runtime::cancel(h.cancel)
+    tcp_close(w, h.bridge_fd)
+    return
+  }
+  let _ = rev.pump_socket(w, h.bridge_fd, prefix_to_app=carry, close_on_app_eof=false, initial_peer_fin=peer_fin)
+  host_runtime::cancel(h.cancel)
+}
+
+fn run_phone_reverse_handoff_worker(
+  w : World,
+  opener : host_mesh::ReverseBiOpener,
+  handoff_ch : Channel[host_devices::ReverseTunnelHandoff],
+) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      match handoff_ch.recv() {
+        None => break
+        Some(h) => {
+          let op = opener
+          spawn(s, fn() -> Unit {
+            bridge_phone_reverse_tunnel(w, op, move h)
+          })
+        }
+      }
+    }
+  })
+}
+
+fn handle_member_duplex_open(
+  w : World,
+  data : String,
+  app : String,
+  station_id : String,
+  devices : host_devices::DevicesService,
+  connects : host_connects::ConnectsHandle,
+  plane : host_mesh::PlaneInbox,
+  open : host_mesh::MemberDuplexOpen,
+) -> Unit {
+  match open.kind {
+    host_mesh::MemberDuplexKind::Screen => serve_member_screen(w,data,app+"/station",connects,open)
+    host_mesh::MemberDuplexKind::PeerRig => {
+      handle_peer_rig_duplex_open(w, station_id, devices, move open, whole_plane=Some(plane),data_dir=data,assets_dir=app+"/station")
+    }
+    host_mesh::MemberDuplexKind::Terminal => {
+      if host_runtime::cancelled(open.cancel) {
+        open.release_aborted(w)
+        return
+      }
+      let term_id = host_mesh::terminal_id_from_path(open.path).unwrap_or("new")
+      let viewer_name = if open.viewer.name != "" { open.viewer.name } else { open.viewer.email }
+      let term_viewer = host_connects::TerminalViewer::{
+        name: viewer_name,
+        email: open.viewer.email,
+        workspace: open.viewer.workspace,
+        read_only: open.viewer.read_only(),
+      }
+      let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+        Ok(pair) => pair
+        Err(e) => { open.reply_error(w, 503, e); return }
+      }
+      let pty_cmd = env_get(w, "STILLFAIL_TERMINAL_CMD").unwrap_or("")
+      let initial = (open.head_json + "\n" + open.carry).to_bytes()
+      let cancel = open.cancel
+      let c_handle = connects.clone()
+      let chat_data = data
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let resolve_chat_dir = fn(cid : String) -> Option[String] {
+            resolve_session_chat_dir(chat_data, cid)
+          }
+          let _ = (move c_handle).serve_terminal_view(
+            w, app_fd, term_id, term_viewer, pty_cmd, cancel, 30000, offered=true, initial_bytes=move initial, chat_dir=resolve_chat_dir,
+          )
+          tcp_close(w, app_fd)
+        })
+        let _ = open.pump_socket(w, mesh_fd, close_on_app_eof=true)
+        host_runtime::cancel(cancel)
+      })
+    }
+    host_mesh::MemberDuplexKind::Phone => {
+      if host_runtime::cancelled(open.cancel) {
+        open.release_aborted(w)
+        return
+      }
+      let (phone_key, op) = phone_key_of(open.viewer, open.head_json)
+      if op != "share" {
+        let rep = devices.handle_phone_control(w, phone_key, open.viewer.email, open.viewer.workspace, open.head_json, open.cancel)
+        open.reply_json(w, rep.status, rep.body)
+        return
+      }
+      let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+        Ok(pair) => pair
+        Err(e) => { open.reply_error(w, 503, e); return }
+      }
+      let handoff_ch : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(32)
+      let opener = open.reverse_opener()
+      let cancel = open.cancel
+      let d_svc = devices.clone()
+      let owner_email = open.viewer.email
+      let owner_name = if open.viewer.name != "" { open.viewer.name } else { open.viewer.email }
+      let ws = open.viewer.workspace
+      let head_line = open.head_json + "\n"
+      let offer_out : Channel[Option[Int64]] = Channel::new(1)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          run_phone_reverse_handoff_worker(w, opener, handoff_ch)
+        })
+        spawn(s, fn() -> Unit {
+          match (move d_svc).share_phone_reverse(app_fd, phone_key, owner_email, owner_name, ws, handoff_ch) {
+            Ok(res) => { let _ = offer_out.send(Some(res.offer_id)) }
+            Err(_) => {
+              let _ = offer_out.send(None)
+              host_runtime::cancel(cancel)
+            }
+          }
+        })
+        let _ = open.pump_socket(w, mesh_fd, prefix_to_app=head_line, close_on_app_eof=false)
+        host_runtime::cancel(cancel)
+        handoff_ch.close()
+        match offer_out.recv() {
+          Some(Some(oid)) => { let _ = devices.notify_phone_transport_closed(phone_key, oid, 0) }
+          _ => ()
+        }
+      })
+    }
+  }
+}
+
+fn run_member_duplex_dispatcher(
+  w : World,
+  data : String,
+  app : String,
+  station_id : String,
+  devices : host_devices::DevicesService,
+  connects : host_connects::ConnectsHandle,
+  queue : host_mesh::DuplexQueue[host_mesh::MemberDuplexOpen],
+  plane : host_mesh::PlaneInbox,
+) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    while true {
+      match queue.recv() {
+        None => break
+        Some(open) => {
+          let c = connects.clone()
+          let d = devices.clone()
+          let q = queue
+          spawn(s, fn() -> Unit {
+            handle_member_duplex_open(w, data, app, station_id, move d, move c, plane, move open)
+            q.done_worker()
+          })
+        }
+      }
+    }
+  })
+}
+
+fn serve_whole_serial(w : World, devices : host_devices::DevicesService, open : host_mesh::MemberDuplexOpen, station : String, device : String, path : String, baud : Int) -> Unit {
+  let sfd = match open_serial_device_fd(w, open.cancel, path, baud) {
+    Ok(fd) => fd
+    Err(e) => { open.reply_peer_text(w, 502, "the serial device could not be reached there: " + e); return }
+  }
+  match devices.check_peer_serial(open.viewer.workspace, station, device, path, baud) {
+    Ok(_) => ()
+    Err(e) => { tcp_close(w, sfd); open.reply_peer_text(w, e.status, "that machine refused: " + e.message); return }
+  }
+  if host_runtime::cancelled(open.cancel) {
+    tcp_close(w, sfd)
+    open.release_aborted(w)
+    return
+  }
+  match host_mesh::open_duplex_socketpair() {
+    Ok((front, back)) => pump_serial_device(w, open, front, sfd, back)
+    Err(e) => { tcp_close(w, sfd); open.reply_peer_text(w, 503, e) }
+  }
+}
+
+fn pump_serial_device(w : World, open : host_mesh::MemberDuplexOpen, front : Int, serial : Int, back : Int) -> Unit {
+  let cancel = open.cancel
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = host_runtime::subscribe(cancel)
+      if fd >= 0 {
+        pump_fd_one_way(serial, back, fd)
+        host_runtime::unsubscribe(w, cancel, fd)
+      }
+      let _ = host_fd_shutdown_write(back)
+    })
+    spawn(s, fn() -> Unit {
+      let fd = host_runtime::subscribe(cancel)
+      if fd >= 0 {
+        pump_fd_one_way(back, serial, fd)
+        host_runtime::unsubscribe(w, cancel, fd)
+      }
+    })
+    let _ = open.pump_socket(w, front, prefix_to_app=open.carry, prefix_to_client="{\"status\":200}\n", close_on_app_eof=false)
+    host_runtime::cancel(cancel)
+  })
+  tcp_close(w, serial)
+  tcp_close(w, back)
+}

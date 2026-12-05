@@ -1,4 +1,4 @@
-// The TypeScript that read a runtime's transcript into a timeline before the MoonBit program did (mb/src/history), kept
+// The TypeScript that read a runtime's transcript into a timeline before the reader did (stillfail-pion), kept
 // for the tests to compare the program with; where transcripts are is station/src/read/transcript.ts's, found on this
 // thread as the tests' reference finds them (./transcript-paths.ts), which this gives on.
 //
@@ -148,7 +148,7 @@ export const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /// How lines are read into entries (`timelineOf`): a change to how many entries a line gives, or which, takes this one
 /// higher, so what was counted and marked of transcripts the way before is read anew (read/transcripts.ts).
-export const READING = 3;
+export const READING = 4;
 
 /**
  * An entry as an execution history shows it before it is opened (`brief: true` when anything was left out; the whole of
@@ -209,7 +209,7 @@ function toText(v: Json): string {
 
 /// A post: shown whole in the history, where the agent made it (its words are what people read, not a call to cut).
 export const isPosting = (tool: string) => tool === "mcp__stillfail__chat_post" || tool === "mcp__ember__chat_post";
-/// A call kept whole, never cut short: a post (what it said), and a checklist's (the live view reads the list from it: mb/src/reader/live.mbt `read_plan`).
+/// A call kept whole, never cut short: a post (what it said), and a checklist's (the live view reads the list from it: stillfail-pion `read_plan`).
 const keptWhole = (tool: string) => isPosting(tool) || isPlanTool(tool);
 
 /// What reading keeps between lines: calls taken out of a script.
@@ -221,7 +221,7 @@ export function timelineOf(runtime: RuntimeKind, record: Json, state: ReadState,
   if (runtime === "claude") claudeTimeline(record, state, out);
   else if (runtime === "dsh") dshTimeline(record, out);
   else if (runtime === "grok") grokTimeline(record, out);
-  else if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "copilot") cursorTimeline(record, out);
+  else if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "copilot" || runtime === "kiro") cursorTimeline(record, out);
   else codexTimeline(record, state, out);
 }
 
@@ -527,14 +527,16 @@ function codexTimeline(r: Json, state: ReadState, out: TimelineEntry[]) {
     // call them.
     const script = stringOf(get(p, "input")) ?? "";
     const [calls, only] = scriptCalls(script);
-    if (!only) out.push(withBrief(call("exec", callId, clip(script)), script));
+    // The script's output answers its call when the script is nothing but that one call. Of several, which one its
+    // output answers is not said: the script is a step of its own.
+    const single = only && calls.length === 1;
+    if (!single) out.push(withBrief(call("exec", callId, clip(script)), script));
     calls.forEach(([tool, args], i) => {
-      // The script's output answers its first call when the script is nothing but calls.
-      const id = callId === undefined ? undefined : only && i === 0 ? callId : `${callId}#${i}`;
+      const id = callId === undefined ? undefined : single ? callId : `${callId}#${i}`;
       out.push(withBrief(call(tool, id, isPosting(tool) ? pretty(args) : clip(pretty(args))), args));
     });
-    // Calls taken out of a script that does more: they are done when the script is.
-    if (!only && callId !== undefined && calls.length > 0) state.inner.set(callId, calls.length);
+    // Calls taken out of a script: they are done when the script is.
+    if (!single && callId !== undefined && calls.length > 0) state.inner.set(callId, calls.length);
     return;
   }
   if (kind === "function_call" || kind === "custom_tool_call") {
@@ -553,15 +555,98 @@ function codexTimeline(r: Json, state: ReadState, out: TimelineEntry[]) {
     return;
   }
   if (kind === "function_call_output" || kind === "custom_tool_call_output") {
-    const text = toText(get(p, "output") ?? null);
-    const said = text.indexOf("Process exited with code ");
-    const failed = said >= 0 && /^[1-9]/.test(text.slice(said + 25));
+    const output = get(p, "output") ?? null;
+    const text = toText(output);
+    const failed = codexFailed(output, text);
     out.push(result(!failed, callId, clip(text)));
     const count = callId === undefined ? 0 : (state.inner.get(callId) ?? 0);
     // Done with: what is kept between lines (and at every mark, read/transcripts.ts) is the scripts still running.
     if (callId !== undefined) state.inner.delete(callId);
-    for (let i = 0; i < count; i++) out.push({ ...result(!failed, `${callId ?? ""}#${i}`, ""), inScript: true });
+    // A failure is its call's only when the script made one call (of several, which one failed is not said), and not
+    // when the script printed its call's result whole, done well, and failed after it.
+    const callFailed = failed && count === 1 && !printedWell(output);
+    for (let i = 0; i < count; i++) out.push({ ...result(!callFailed, `${callId ?? ""}#${i}`, ""), inScript: true });
   }
+}
+
+/// Whether a Codex tool's output (`text`, its words) says it failed, by what Codex itself writes, never by words a command
+/// printed: a call Codex could not make (`tool call error: `); outside code mode, a command's exit code (`Process exited
+/// with code 1`); in code mode's output (`Script …` heading it), a script that failed or ran out of time (`Script failed`,
+/// `Script timed out`), or a call's result the script printed whole (an item that is nothing but its JSON, `printedFailed`).
+function codexFailed(output: Json, text: string): boolean {
+  if (text.startsWith("tool call error: ")) return true;
+  if (!text.startsWith("Script ")) {
+    const said = text.indexOf("Process exited with code ");
+    return said >= 0 && /^[1-9]/.test(text.slice(said + 25));
+  }
+  if (text.startsWith("Script failed\n") || text.startsWith("Script timed out\n")) return true;
+  if (!Array.isArray(output)) return false;
+  return output.slice(1).some((item) => {
+    const v = printedOf(item);
+    return v !== undefined && printedFailed(v);
+  });
+}
+
+/// What a script's output item is when it is nothing but JSON a script printed whole (code mode's items after the first).
+function printedOf(item: Json): Json | undefined {
+  const printed = get(item, "text");
+  if (get(item, "type") !== "input_text" || !isStr(printed) || !(printed.startsWith("{") || printed.startsWith("["))) return undefined;
+  try {
+    return JSON.parse(printed);
+  } catch {
+    return undefined;
+  }
+}
+
+/// Whether a script's output says its call went well: a result printed whole that did (`resultWell`), as is, as
+/// `Promise.allSettled` gives it, or among an array of nothing but such settled results, and none that did not.
+function printedWell(output: Json): boolean {
+  if (!Array.isArray(output)) return false;
+  let well = false;
+  for (const item of output.slice(1)) {
+    const v = printedOf(item);
+    if (v === undefined) continue;
+    if (printedFailed(v)) return false;
+    if (Array.isArray(v)) {
+      if (v.length > 0 && v.every(settled) && v.some((e) => get(e, "status") === "fulfilled" && resultWell(get(e, "value")))) well = true;
+      continue;
+    }
+    if (resultWell(get(v, "status") === "fulfilled" ? get(v, "value") : v)) well = true;
+  }
+  return well;
+}
+
+/// A command's result that exited 0, or an MCP tool's answer: `isError` false, or none said and its `content` nothing but
+/// typed items.
+function resultWell(value: Json | undefined): boolean {
+  if (value === undefined) return false;
+  if (isStr(get(value, "chunk_id")) && get(value, "exit_code") === 0) return true;
+  const content = get(value, "content");
+  if (!Array.isArray(content)) return false;
+  if (get(value, "isError") === false) return true;
+  return get(value, "isError") === undefined && content.length > 0 && content.every((c) => isStr(get(c, "type")));
+}
+
+/// A call's result a script printed whole that says it failed: a command's (an `exit_code` beside its `chunk_id`) that did
+/// not exit 0, or an MCP tool's (`isError` beside its `content`); each as is or as `Promise.allSettled` gives it
+/// (`{"status":"fulfilled","value":…}`), one rejected (`{"status":"rejected","reason":…}`), or an array of nothing but such
+/// settled results with one of them failed.
+function printedFailed(v: Json): boolean {
+  if (Array.isArray(v)) return v.length > 0 && v.every(settled) && v.some((e) => get(e, "status") === "rejected" || resultFailed(get(e, "value")));
+  if (get(v, "status") === "rejected" && get(v, "reason") !== undefined) return true;
+  return resultFailed(get(v, "status") === "fulfilled" ? get(v, "value") : v);
+}
+
+/// One of what `Promise.allSettled` gives.
+const settled = (v: Json) =>
+  (get(v, "status") === "fulfilled" && get(v, "value") !== undefined) || (get(v, "status") === "rejected" && get(v, "reason") !== undefined);
+
+/// A command's result that did not exit 0, or an MCP tool's error.
+function resultFailed(value: Json | undefined): boolean {
+  if (value === undefined) return false;
+  const code = get(value, "exit_code");
+  if (isStr(get(value, "chunk_id")) && typeof code === "number" && code !== 0) return true;
+  return get(value, "isError") === true && Array.isArray(get(value, "content"));
 }
 
 // ---- code mode's scripts ----

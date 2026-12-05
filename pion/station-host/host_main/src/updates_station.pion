@@ -1,0 +1,484 @@
+import "base64"
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "js_json"
+import "proc"
+import "station_cli"
+import "station_common"
+import "station_ops"
+import "station_sys"
+
+// The station's own release (updates.ts `readStation`, `updateStation`, `backStation`, `startPlanned`, `follow`): read
+// from its channel's signed feed; updated by the installer the running release carries, run apart from the station
+// (run/update.started first, its steps in run/update.step, its end in run/update.exit), and followed to its end by
+// this process or the one after a handover or restart.
+
+/// `readStation`: what runs, and the feed of `channel` as it came (verified by the actor); the included manifest of
+/// its latest where wait conditions need it.
+fn read_station(w : World, stop : host_runtime::CancelToken, data : String, app : String, channel : String, wants_included : Bool) -> Work {
+  let mut feed_text : Option[String] = None
+  let mut included : Option[Included] = None
+  match host_upkeep::release_source(w, data, app, channel) {
+    Some(src) => match src.feed(w, stop) {
+      Ok(feed) => {
+        feed_text = Some(base_codec::json_stringify(feed))
+        if wants_included {
+          match station_cli::verify_feed(feed, src.trusted) {
+            Ok(r) => match r.included { Some(inc) => included = read_included(w, stop, src, inc); None => () }
+            Err(_) => ()
+          }
+        }
+      }
+      Err(why) => io_eprintln(w, "updates: the station's latest release not read (" + why + ")")
+    }
+    None => ()
+  }
+  Work::StationRead(StationSeen::{ version: station_version_in(w, app), note: station_note(w, data, app), channel: channel, feed: feed_text, included: included })
+}
+
+/// `readIncluded`: a release's included manifest, its size and SHA-256 the signed words', read whole.
+fn read_included(w : World, stop : host_runtime::CancelToken, src : host_upkeep::ReleaseSource, inc : station_cli::ReleaseIncludedRef) -> Option[Included] {
+  let dir = env_get(w, "TMPDIR").unwrap_or("/tmp") + "/stillfail-included-" + random_hex8()
+  if !fs_mkdir_p(w, dir) { return None }
+  let path = dir + "/included.json"
+  let got = host_upkeep::fetch_file(w, stop, src.origin + "/releases/" + inc.file, "", path, inc.size, inc.sha256, 15000)
+  let text = if got.is_ok() { fs_read(w, path).unwrap_or("") } else { "" }
+  let _ = fs_remove(w, path)
+  let _ = fs_remove(w, dir)
+  if got.is_err() { io_eprintln(w, "updates: the station's included manifest not read"); return None }
+  let j = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return None }
+  let nums = fn(key : String) -> ImmArray[Int64] {
+    let out : Array[Int64] = []
+    match base_codec::json_get(j, key) { Some(Arr(xs)) => { for x in xs { match x { Num(n, _) => out.push(n.to_int64()); _ => () } } }; _ => () }
+    out.to_imm()
+  }
+  let commits : Array[String] = []
+  match base_codec::json_get(j, "commits") { Some(Arr(xs)) => { for x in xs { match x { Str(c) => commits.push(c); _ => () } } }; _ => () }
+  Some(Included::{ prs: nums("prs"), fixes: nums("fixes"), commits: commits.to_imm() })
+}
+
+/// `updateStation` (`to`: None) or `backStation`: the station taken as updating now; the plan made, the installer
+/// started and followed on a worker; `Started` says how it went.
+fn Updates::update_station(self : Updates, w : World, s : Scope, to : Option[String], words : host_upkeep::Words) -> Result[Unit, (Int, String)] {
+  let base = match origin_of(w, self.data) { Some(b) => b; None => return Err((400, words.tr("station.updates.notJoined", []))) }
+  let at = clock_now_ms(w)
+  let run_dir = self.data + "/run"
+  if !fs_mkdir_p(w, run_dir) { return Err((500, "cannot create the station's run directory")) }
+  let _ = fs_remove(w, run_dir + "/update.exit")
+  let _ = fs_remove(w, run_dir + "/update.step")
+  self.set(w, "station", fn(i : Item) -> Unit { i.updating = Some(at); i.failed = None; i.done = None })
+  let data = self.data
+  let app = self.app
+  let door = self.door
+  let works = self.works
+  let channel = self.channel(w)
+  let installed = self.installed
+  let override_meta = self.override_meta
+  let lang = words.lang
+  let product = words.product
+  let was_auto = self.auto(w)
+  let stop = self.stop
+  spawn(s, fn() -> Unit {
+    let outcome = match to {
+      None => start_update(w, stop, data, app, base, channel, installed, override_meta, lang, product, at)
+      Some(v) => start_back(w, stop, data, app, channel, v, lang, at, was_auto)
+    }
+    works.put(door, Work::Started(at, outcome))
+  })
+  Ok(())
+}
+
+// The station's installer of the latest release planned (release.ts `planUpdate`), handed what a delta made of the
+// release this one runs (`takeDelta`), and started apart from the station.
+fn start_update(w : World, stop : host_runtime::CancelToken, data : String, app : String, base : String, channel : String, installed : String, override_meta : Option[station_cli::OverrideMeta], lang : station_ops::Lang, product : station_ops::Product, at : Int64) -> Result[StartedUpdate, host_upkeep::Said] {
+  if host_runtime::cancelled(stop) { return Err(said("station.updates.couldNotStart", [])) }
+  let ports = build_host_cli_ports(w, data, app, stop=Some(stop))
+  let env : Map[String, String] = Map::new()
+  match env_get(w, "STILLFAIL_RELEASE_KEYS") { Some(v) if v != "" => env.set("STILLFAIL_RELEASE_KEYS", v); _ => () }
+  let plan = match station_cli::plan_update(base, channel, app, installed, override_meta, station_cli::trusted_release_keys(env), station_ops::I18nState::{ lang: lang, product: product }, ports) {
+    Ok(p) => p
+    Err(e) => return Err(host_upkeep::Said::Text(e))
+  }
+  if host_runtime::cancelled(stop) { return Err(said("station.updates.couldNotStart", [])) }
+  let handed = station_cli::take_delta(plan, app, ports)
+  if host_runtime::cancelled(stop) { return Err(said("station.updates.couldNotStart", [])) }
+  let given : Array[(String, String)] = [("STILLFAIL_DATA", data)]
+  for kv in plan.env { given.push(kv) }
+  for kv in handed { given.push(kv) }
+  start_installer(w, stop, data, app, plan.script, given, plan.release.version, at)
+}
+
+// `backStation`: the release to go back to planned and its archive downloaded and checked (host_upkeep `install_back`,
+// which holds updating by itself as it goes back and starts its installer).
+fn start_back(w : World, stop : host_runtime::CancelToken, data : String, app : String, channel : String, version : String, lang : station_ops::Lang, at : Int64, _was_auto : Bool) -> Result[StartedUpdate, host_upkeep::Said] {
+  if host_runtime::cancelled(stop) { return Err(said("station.updates.couldNotStart", [])) }
+  let src = match host_upkeep::release_source(w, data, app, channel) { Some(x) => x; None => return Err(said("station.updates.notJoined", [])) }
+  let plan = match host_upkeep::plan_back(w, src, stop, app, version, station_ops::installer_lang_code(lang)) { Ok(p) => p; Err(e) => return Err(host_upkeep::Said::Text(e)) }
+  if host_runtime::cancelled(stop) { return Err(said("station.updates.couldNotStart", [])) }
+  let from = station_version_in(w, app)
+  match host_upkeep::install_back(w, data, plan, stop) {
+    Ok(_) => Ok(StartedUpdate::{ version: version, from: from, at: at })
+    Err(e) => Err(said("station.updates.backNotDownloaded", [("version", version), ("why", e)]))
+  }
+}
+
+fn ps_q(s : String) -> String { "'" + s.replace("'", "''") + "'" }
+
+fn default_win_task(data : String) -> String {
+  let mut end = data.length()
+  while end > 0 && (data.code_unit_at(end - 1) == 47 || data.code_unit_at(end - 1) == 92) { end -= 1 }
+  let trimmed = data.slice(0, end)
+  let mut last_sep = -1
+  for i in 0..<trimmed.length() { let c = trimmed.code_unit_at(i); if c == 47 || c == 92 { last_sep = i } }
+  let leaf = station_common::ascii_lower(trimmed.slice(last_sep + 1, trimmed.length()))
+  if leaf == ".monoid" { "Monoid station" } else { "still.fail station" }
+}
+
+fn ps_utf8_bom() -> String {
+  let b = Bytes::new(3)
+  b[0] = (0xEF).to_byte()
+  b[1] = (0xBB).to_byte()
+  b[2] = (0xBF).to_byte()
+  b.to_string()
+}
+
+/// PowerShell wrapper run by `<task> update` (station/src/platform/windows.ts `windowsUpdateScript`), prefixed with UTF-8 BOM.
+fn windows_update_script(run_dir : String, given : Array[(String, String)], task : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(ps_utf8_bom())
+  sb.write_string("$ErrorActionPreference = 'Continue'\r\n")
+  for kv in given {
+    sb.write_string("$env:" + kv.0 + " = " + ps_q(kv.1) + "\r\n")
+  }
+  sb.write_string("$log = " + ps_q(run_dir + "\\update.log") + "\r\n")
+  sb.write_string("$exitFile = " + ps_q(run_dir + "\\update.exit") + "\r\n")
+  sb.write_string("$code = 1\r\n")
+  sb.write_string("try {\r\n")
+  sb.write_string("  & " + ps_q(run_dir + "\\install.ps1") + " *>&1 | Out-File -FilePath $log -Encoding UTF8\r\n")
+  sb.write_string("  if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE } else { $code = 0 }\r\n")
+  sb.write_string("} catch {\r\n")
+  sb.write_string("  $_.Exception.Message | Out-File -FilePath $log -Append -Encoding UTF8\r\n")
+  sb.write_string("  $code = 1\r\n")
+  sb.write_string("}\r\n")
+  sb.write_string("[IO.File]::WriteAllText($exitFile, [string]$code + [char]10)\r\n")
+  sb.write_string("try { Unregister-ScheduledTask -TaskName " + ps_q(task) + " -Confirm:$false -ErrorAction Stop } catch {}\r\n")
+  sb.to_string()
+}
+
+/// Windows scheduled-task station installer (`station/src/platform/windows.ts:547` `startInstaller`).
+fn start_installer_windows(w : World, data : String, app : String, script : String, given : Array[(String, String)], version : String, at : Int64) -> Result[StartedUpdate, host_upkeep::Said] {
+  let run_dir = data + "\\run"
+  let from = station_version_in(w, app)
+  let started = base_codec::json_obj([("at", base_codec::json_int64(at)), ("from", match from { Some(f) => base_codec::json_str(f); None => base_codec::json_null() })])
+  let _ = station_sys::write_file_atomic(run_dir + "\\update.started", base_codec::json_stringify(started).to_bytes())
+  let mut task = default_win_task(data)
+  let mut admin = false
+  match fs_read(w, data + "\\windows.json") {
+    Ok(text) => match base_codec::json_parse(text.trim()) {
+      Ok(j) => {
+        match base_codec::json_get(j, "task") { Some(Str(t)) if t != "" => task = t; _ => () }
+        if base_codec::json_get(j, "admin") is Some(Bool(true)) { admin = true }
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+  task = task + " update"
+  let hidden = run_dir + "\\stillfail-run-w.exe"
+  let ps1 = run_dir + "\\update.ps1"
+  let install_ps1 = run_dir + "\\install.ps1"
+  let _ = fs_remove(w, run_dir + "\\update.err")
+  let exe_bytes = match station_sys::read_file_strict(app + "\\mesh\\target\\release\\stillfail-station-w.exe") { Ok(b) => b; Err(_) => { let _ = fs_remove(w, run_dir + "\\update.started"); return Err(said("station.updates.couldNotStart", [])) } }
+  let script_bytes = match station_sys::read_file_strict(script) { Ok(b) => b; Err(_) => { let _ = fs_remove(w, run_dir + "\\update.started"); return Err(said("station.updates.couldNotStart", [])) } }
+  if !station_sys::write_file_atomic(hidden, exe_bytes) || !station_sys::write_file_atomic(install_ps1, script_bytes) || !station_sys::write_file_atomic(ps1, windows_update_script(run_dir, given, task).to_bytes()) {
+    let _ = fs_remove(w, run_dir + "\\update.started")
+    return Err(said("station.updates.couldNotStart", []))
+  }
+  let level = if admin { "Highest" } else { "Limited" }
+  let register = "$ErrorActionPreference = 'Stop'\r\n" +
+  "$ps = (Get-Process -Id $PID).Path\r\n" +
+  "$action = New-ScheduledTaskAction -Execute " + ps_q(hidden) + " -Argument ('--run \"' + $ps + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + " + ps_q(ps1) + " + '\"') -WorkingDirectory " + ps_q(run_dir) + "\r\n" +
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew\r\n" +
+  "$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel " + level + "\r\n" +
+  "Register-ScheduledTask -TaskName " + ps_q(task) + " -Action $action -Settings $settings -Principal $principal -Force | Out-Null\r\n" +
+  "Start-ScheduledTask -TaskName " + ps_q(task)
+  let encoded = base64::encode(js_json::utf16le_bytes(js_json::utf16_units(register)))
+  let opts = proc::spawn_options()
+  for kv in given { opts.env_set.set(kv.0, kv.1) }
+  let ok = match proc::child_spawn(w, ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], opts) {
+    Ok(child) => { let st = proc::child_wait(w, child); proc::child_close(w, child); st is Ok(Exited(0)) }
+    Err(_) => false
+  }
+  if !ok {
+    let _ = fs_remove(w, run_dir + "\\update.started")
+    return Err(said("station.updates.couldNotStart", []))
+  }
+  io_eprintln(w, "updates: updating the station to " + version)
+  Ok(StartedUpdate::{ version: version, from: from, at: at })
+}
+
+/// `startPlanned` (unix.ts / windows.ts `startInstaller`): run/update.started written, the installer copied and
+/// started apart from the station (outliving handover and restart), its exit to run/update.exit and log to run/update.log.
+fn start_installer(w : World, stop : host_runtime::CancelToken, data : String, app : String, script : String, given : Array[(String, String)], version : String, at : Int64) -> Result[StartedUpdate, host_upkeep::Said] {
+  if station_sys::os_name() == "win32" { return start_installer_windows(w, data, app, script, given, version, at) }
+  let run_dir = data + "/run"
+  let from = station_version_in(w, app)
+  let started = base_codec::json_obj([("at", base_codec::json_int64(at)), ("from", match from { Some(f) => base_codec::json_str(f); None => base_codec::json_null() })])
+  if !station_sys::write_file_atomic(run_dir + "/update.started", base_codec::json_stringify(started).to_bytes()) {
+    io_eprintln(w, "updates: update.started not written; a handover or restart will not say how the update went")
+  }
+  let copy = run_dir + "/install.sh"
+  let bytes = match station_sys::read_file_strict(script) { Ok(b) => b; Err(_) => { let _ = fs_remove(w, run_dir + "/update.started"); return Err(said("station.updates.couldNotStart", [])) } }
+  if !station_sys::write_file_atomic(copy, bytes) { let _ = fs_remove(w, run_dir + "/update.started"); return Err(said("station.updates.couldNotStart", [])) }
+  let opts = proc::spawn_options()
+  // (never what an installer gave the station it started: an archive long taken, a handing that is not this one's)
+  opts.env_unset.push("STILLFAIL_ARCHIVE")
+  opts.env_unset.push("STILLFAIL_INSTALLER_HANDED")
+  for kv in given { opts.env_set.set(kv.0, kv.1) }
+  let shell = "( sh \"$1\"; echo $? > \"$2/update.exit\" ) > \"$2/update.log\" 2>&1 < /dev/null &"
+  let ok = match proc::child_spawn(w, ["/bin/sh", "-c", shell, "sh", copy, run_dir], opts) {
+    Ok(child) => { let st = proc::child_wait(w, child); proc::child_close(w, child); st is Ok(Exited(0)) }
+    Err(_) => false
+  }
+  if !ok {
+    let _ = fs_remove(w, run_dir + "/update.started")
+    for kv in given { if kv.0 == "STILLFAIL_ARCHIVE" { let _ = host_upkeep::run_output(w, stop, ["rm", "-rf", nodepath_dirname(kv.1)], 30000) } }
+    return Err(said("station.updates.couldNotStart", []))
+  }
+  io_eprintln(w, "updates: updating the station to " + version)
+  Ok(StartedUpdate::{ version: version, from: from, at: at })
+}
+
+fn nodepath_dirname(p : String) -> String { dirname_of(p) }
+
+/// How the station's installer started: followed, or the station not updating, why said.
+fn Updates::started(self : Updates, w : World, at : Int64, outcome : Result[StartedUpdate, host_upkeep::Said]) -> Unit {
+  let waiting = self.planning
+  self.planning = None
+  match outcome {
+    Ok(st) => {
+      match waiting { Some(r) => { let _ = r.send(Ok(())) }; None => () }
+      if self.retry_due == Some(st.version) { self.retried = Some(st.version) }
+      self.retry_due = None
+      self.tried = Some(st.version)
+      self.follow(w, st)
+    }
+    Err(why) => {
+      let words = config_lang(w, self.data)
+      match waiting {
+        // (a plan refused is the asker's to see, the station not left updating)
+        Some(r) => { let _ = r.send(Err((400, why.say(words)))); self.set(w, "station", fn(i : Item) -> Unit { i.updating = None; i.step = None; i.percent = None }) }
+        None => {
+          io_eprintln(w, "updates: the station's installer not started: " + why.say(words))
+          self.set(w, "station", fn(i : Item) -> Unit { if i.updating == Some(at) { i.updating = None; i.step = None; i.percent = None; i.done = None; i.failed = Some(why) } })
+        }
+      }
+    }
+  }
+}
+
+/// `followStarted`: an update started before this process followed as if started here (one older than its limit let
+/// go).
+fn Updates::follow_started(self : Updates, w : World) -> Unit {
+  let dir = self.data + "/run"
+  let said_text = match fs_read(w, dir + "/update.started") { Ok(t) => t; Err(_) => return }
+  let j = match base_codec::json_parse(said_text) { Ok(j) => j; Err(_) => return }
+  let at = match base_codec::json_get(j, "at") { Some(Num(n, _)) => n.to_int64(); _ => return }
+  let from = match base_codec::json_get(j, "from") { Some(Str(f)) => Some(f); _ => None }
+  if clock_now_ms(w) - at > STATION_LIMIT_MS {
+    let _ = fs_remove(w, dir + "/update.started")
+    let _ = fs_remove(w, dir + "/update.step")
+    return
+  }
+  io_eprintln(w, "updates: following the station's update started before this process")
+  self.follow(w, StartedUpdate::{ version: "", from: from, at: at })
+}
+
+fn Updates::follow(self : Updates, w : World, st : StartedUpdate) -> Unit {
+  self.following = Some(st)
+  self.set(w, "station", fn(i : Item) -> Unit { i.updating = Some(st.at); i.step = None; i.progress = None; i.percent = None; i.failed = None; i.done = None })
+  self.follow_at = clock_now_ms(w)
+}
+
+/// One look at the update followed (`follow`'s `lookOnce`): its exit first, then its step.
+fn Updates::look_follow(self : Updates, w : World) -> Unit {
+  let st = match self.following { Some(x) => x; None => return }
+  let dir = self.data + "/run"
+  let now = clock_now_ms(w)
+  self.follow_at = now + FOLLOW_LOOK_MS
+  let code = match fs_read(w, dir + "/update.exit") { Ok(c) if c.trim() != "" => Some(c.trim()); _ => None }
+  let step = match fs_read(w, dir + "/update.step") { Ok(t) => t.trim(); Err(_) => "" }
+  let mut failed : Option[host_upkeep::Said] = None
+  let mut done : Option[host_upkeep::Said] = None
+  match code {
+    Some("0") => done = Some(self.done_words(w, st, step))
+    Some(c) => failed = Some(match fs_read(w, dir + "/update.log") { Ok(log) => host_upkeep::Said::Text(tail_said(log, config_lang(w, self.data))); Err(_) => said("station.updates.installerExit", [("code", c)]) })
+    None => if now - st.at > STATION_LIMIT_MS { failed = Some(said("station.updates.installerTimedOut", [])) } else {
+      let percent = if step == "download" { download_percent(w, dir + "/update.log") } else { None }
+      let running = if step == "drain" { running_turns(self.data) } else { self.running }
+      match self.items.get("station") {
+        Some(i) => {
+          let step_now = if step == "" { None } else { Some(step) }
+          if i.step != step_now || i.percent != percent || running != self.running {
+            i.step = step_now
+            i.percent = percent
+            self.running = running
+            self.changed(w)
+          }
+        }
+        None => ()
+      }
+      return
+    }
+  }
+  self.following = None
+  self.follow_at = -1L
+  let _ = fs_remove(w, dir + "/update.started")
+  let _ = fs_remove(w, dir + "/update.step")
+  io_eprintln(w, "updates: the station's update ended" + (if failed is Some(_) { " (failed)" } else { "" }))
+  self.set(w, "station", fn(i : Item) -> Unit { i.updating = None; i.step = None; i.progress = None; i.percent = None; i.failed = failed; i.done = done })
+  // (a timeout alone does not mean the installer exited; it and success cancel a retry; a failure retried once)
+  if code is None || failed is None {
+    self.retry_due = None
+    self.retried = self.tried
+    self.retry_at = -1L
+  } else if self.tried is Some(_) && self.retried != self.tried {
+    self.retry_due = None
+    self.retry_wait = 120000L
+    self.retry_at = now + STATION_RETRY_MS
+  }
+  self.next_look = now
+  self.last_check = None
+  if done is Some(_) { self.done_until = now + DONE_SHOWN_MS }
+}
+
+/// `done`: how an update that ended well went, by the step it ended on.
+fn Updates::done_words(self : Updates, w : World, st : StartedUpdate, step : String) -> host_upkeep::Said {
+  let now = station_version_in(w, self.app)
+  if now is Some(_) && now == st.from { return said("station.updates.upToDate", []) }
+  let (with_version, without) = if step == "handoff" { ("station.updates.doneHandoff", "station.updates.doneHandoffNoVersion") } else if step == "drain" || step == "restart" { ("station.updates.doneRestart", "station.updates.doneRestartNoVersion") } else { ("station.updates.done", "station.updates.doneNoVersion") }
+  match now { Some(v) => said(with_version, [("version", v)]); None => said(without, []) }
+}
+
+/// `stationDownloadPercent`: the last whole percentage of curl's bar in update.log's last 4 KiB.
+fn download_percent(w : World, log : String) -> Option[Int] {
+  let text = match fs_read(w, log) { Ok(t) => t; Err(_) => return None }
+  let b = text.to_bytes()
+  let tail_text = if b.length() > 4096 { host_shim_lossy(b, b.length() - 4096) } else { text }
+  curl_percent(tail_text)
+}
+
+fn host_shim_lossy(b : Bytes, from : Int) -> String {
+  let sb = StringBuilder()
+  for i in from..<b.length() { let c = b[i].to_int() & 0xFF; sb.write_char((if c < 128 { c } else { 63 }).unsafe_to_char()) }
+  sb.to_string()
+}
+
+/// versions.ts `curlPercent`.
+fn curl_percent(log : String) -> Option[Int] {
+  let lines = log.replace("\r", "\n").split("\n")
+  let mut i = lines.length() - 1
+  while i >= 0 {
+    let line = rstrip(lines[i])
+    i -= 1
+    let at = last_index(line, " ")
+    if at < 0 { continue }
+    let bar = line.slice(0, at)
+    let value = line.slice(at + 1, line.length())
+    let mut only = bar.length() > 0
+    let bb = bar.to_bytes()
+    for k in 0..<bb.length() { let x = bb[k].to_int() & 0xFF; if x != 35 && x != 32 && x != 9 { only = false } }
+    if !only || !value.ends_with("%") { continue }
+    let num = value.slice(0, value.length() - 1)
+    let mut digits = num.length() > 0
+    let mut dots = 0
+    let nb = num.to_bytes()
+    for k in 0..<nb.length() { let x = nb[k].to_int() & 0xFF; if x == 46 { dots += 1 } else if x < 48 || x > 57 { digits = false } }
+    if !digits || dots > 1 { continue }
+    let whole = match num.index_of(".") { d if d >= 0 => num.slice(0, d); _ => num }
+    let n = if whole == "" { 0 } else { sql_db_digits(whole).to_int() }
+    if n >= 0 && n <= 100 { return Some(n) }
+  }
+  None
+}
+
+/// versions.ts `tail`: a command's last lines for the pages (at most four, at most 600 characters), what it told a
+/// terminal (colours, a bar's carriage returns) left out.
+fn tail_said(text : String, words : host_upkeep::Words) -> String {
+  let lines : Array[String] = []
+  for raw in text.split("\n") {
+    let parts = rstrip_cr(raw).split("\r")
+    let line = strip_ansi(parts[parts.length() - 1])
+    if line.trim() != "" { lines.push(line) }
+  }
+  let from = if lines.length() > 4 { lines.length() - 4 } else { 0 }
+  let kept : Array[String] = []
+  for i in from..<lines.length() { kept.push(lines[i]) }
+  let last = kept.join("\n").trim()
+  if last == "" { return words.tr("station.updates.noOutput", []) }
+  let points = js_points(last)
+  if points.length() <= 600 { return last }
+  let sb = StringBuilder()
+  for i in (points.length() - 600)..<points.length() { sb.write_string(points[i]) }
+  sb.to_string()
+}
+
+// A text's code points, each its own string (`[...s]`).
+fn js_points(s : String) -> Array[String] {
+  let b = s.to_bytes()
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 1..<(b.length() + 1) {
+    if i == b.length() || (b[i].to_int() & 0xC0) != 0x80 { out.push(host_upkeep_utf8(b, start, i)); start = i }
+  }
+  out
+}
+
+fn host_upkeep_utf8(b : Bytes, from : Int, to : Int) -> String { host_shim::decode_utf8_lossy_bytes(host_shim::slice_bytes_range(b, from, to)) }
+
+// ESC [ … final byte, and ESC ] … BEL / ST: what a terminal is told, not what is said.
+fn strip_ansi(s : String) -> String {
+  let b = s.to_bytes()
+  let out = StringBuilder()
+  let mut i = 0
+  let mut start = 0
+  while i < b.length() {
+    if (b[i].to_int() & 0xFF) == 27 {
+      out.write_string(host_upkeep_utf8(b, start, i))
+      i += 1
+      if i < b.length() && (b[i].to_int() & 0xFF) == 91 {
+        i += 1
+        while i < b.length() && !((b[i].to_int() & 0xFF) >= 64 && (b[i].to_int() & 0xFF) <= 126) { i += 1 }
+        i += 1
+      } else if i < b.length() && (b[i].to_int() & 0xFF) == 93 {
+        while i < b.length() && (b[i].to_int() & 0xFF) != 7 { i += 1 }
+        i += 1
+      } else { i += 1 }
+      start = i
+    } else { i += 1 }
+  }
+  if start < b.length() { out.write_string(host_upkeep_utf8(b, start, b.length())) }
+  out.to_string()
+}
+
+fn rstrip(s : String) -> String {
+  let mut n = s.length()
+  while n > 0 && (s.code_unit_at(n - 1) == 32 || s.code_unit_at(n - 1) == 9) { n -= 1 }
+  s.slice(0, n)
+}
+
+fn rstrip_cr(s : String) -> String {
+  let mut n = s.length()
+  while n > 0 && s.code_unit_at(n - 1) == 13 { n -= 1 }
+  s.slice(0, n)
+}
+
+fn random_hex8() -> String {
+  let b = station_sys::random_bytes(8).unwrap_or(Bytes::new(8))
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<b.length() { let x = b[i].to_int() & 0xFF; sb.write_string(digits.slice(x / 16, x / 16 + 1) + digits.slice(x % 16, x % 16 + 1)) }
+  sb.to_string()
+}

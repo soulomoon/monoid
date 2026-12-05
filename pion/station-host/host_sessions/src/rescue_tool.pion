@@ -1,0 +1,104 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "station_cli"
+import "station_cloud"
+
+// jobs/remote.ts `stationRescue` and rescue/client.ts `executeRescueUpgrade`: a call of another station's
+// `stillfail-rescue` daemon when its station is down or wedged, on a wait pool's thread. Its target is a station of the
+// chat's workspace whose rescue its own signature bound (the plane's `rescue_target`); a call that would change that
+// machine is refused while its station still answers `describe`, unless forced with a reason; the call goes on a
+// connection of its own (the plane's `rescue_dial_to`).
+
+fn rescue_dial(plane : host_mesh::PlaneInbox, addr : base_codec::Json, op : String, args : base_codec::Json, body : Bytes, timeout_ms : Int64) -> Result[(station_cloud::RescueResponseHead, Bytes), String] {
+  let frame = station_cloud::encode_rescue_request(op, args, body)?
+  let queue = host_mesh::ReplyQueue::new(1)
+  let _ = plane.rescue_dial_to(base_codec::json_stringify(addr), frame.to_string(), timeout_ms, host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+  // (the plane holds the dial's own deadlines: this wait only outlasts them)
+  let got = match queue.recv_timeout(timeout_ms * 2L + 15000L) {
+    Ok(Some(r)) => r.result
+    Ok(None) => return Err("station mesh stopped")
+    Err(_) => return Err("rescue request timed out")
+  }
+  let bytes = match got { Ok(a) => a.bytes().unwrap_or(Bytes::new(0)); Err(e) => return Err(e) }
+  station_cloud::decode_rescue_response(bytes)
+}
+
+fn rescue_tool(w : World, call : StationTool, home : Option[String], params : base_codec::Json) -> Result[String, String] {
+  let plane = match call.plane { Some(p) => p; None => return Err("station_rescue is unavailable on this station") }
+  let ws = match call.workspace { Some(v) if v != "" => v; _ => home.unwrap_or("") }
+  let parsed = station_cloud::parse_rescue_tool_args(params)?
+  let target = match base_codec::json_parse(plane.rescue_target(ws, field(params, "station"))?) { Ok(t) => t; Err(_) => return Err("station mesh is not ready") }
+  let station_id = field(target, "stationId")
+  let name = field(target, "name")
+  let rescue_id = field(target, "rescueId")
+  let addr = prop(target, "addr")
+  if parsed.action == "upgrade_rescue" { return rescue_upgrade(w, call.stop, plane, call.data, target, parsed) }
+  if station_cloud::is_rescue_mutating_action(parsed.action) && !parsed.force {
+    let queue = host_mesh::ReplyQueue::new(1)
+    let describe = base_codec::json_obj([("method", base_codec::json_str("describe")), ("workspace", base_codec::json_str(ws))])
+    let _ = plane.ask_to(Some(ws), station_id, describe, None, host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+    match queue.recv_timeout(station_cloud::RESCUE_PRIMARY_CHECK_MS) {
+      Ok(Some(r)) if r.result.is_ok() => return Err("primary station " + name + " is reachable (answered describe); use station_task for normal operations (pass force: true with a non-empty reason only if primary tasks/DB are wedged despite answering describe)")
+      _ => ()
+    }
+  }
+  let (head, body) = rescue_dial(plane, addr, parsed.op, parsed.args, parsed.body, parsed.timeout_ms)?
+  let out = station_cloud::format_rescue_tool_reply(name, station_id, rescue_id, parsed.action, head, body, force=parsed.force, reason=parsed.reason)?
+  Ok(base_codec::json_stringify(out))
+}
+
+/// Verifies the Ed25519 release signature on `rescue.json` before extracting the platform build metadata
+/// (matching Node `station/src/rescue/client.ts:640` `verifyRescueFeed`).
+fn verify_and_extract_rescue_upgrade(
+  manifest : base_codec::Json,
+  platform : String,
+  env : Map[String, String],
+) -> Result[(String, String, Int64, String), String] {
+  let trusted = station_cli::trusted_release_keys(env)
+  let _ = station_cli::verify_rescue_feed(manifest, trusted)?
+  station_cloud::extract_rescue_upgrade_build(manifest, platform)
+}
+
+/// client.ts `executeRescueUpgrade`: the target's platform from its `ping`, the signed slow-channel feed and the build
+/// for it fetched from the cloud's origin, its Ed25519 release signature, size and SHA-256 checked before handing to
+/// the rescue, which re-verifies the feed, hash and `--self-check` itself before taking it.
+fn rescue_upgrade(w : World, stop : host_runtime::CancelToken, plane : host_mesh::PlaneInbox, data : String, target : base_codec::Json, parsed : station_cloud::ParsedRescueToolCall) -> Result[String, String] {
+  let mut base = match disk_json(w, data + "/mesh/cloud.json") { Ok(c) => field(c, "origin").trim(); Err(_) => "" }
+  while base.ends_with("/") { base = base.slice(0, base.length() - 1) }
+  if base == "" { return Err("station cloud origin is unavailable for upgrade_rescue") }
+  let addr = prop(target, "addr")
+  let (ping, _) = rescue_dial(plane, addr, "ping", base_codec::json_obj([]), Bytes::new(0), 5000L)?
+  if !ping.ok { return Err(ping.error.unwrap_or("rescue ping failed before upgrade_rescue")) }
+  let pinged = ping.result.unwrap_or(base_codec::json_null())
+  let platform = match station_cloud::rescue_platform_key(field(pinged, "os"), field(pinged, "arch")) {
+    Some(p) => p
+    None => return Err("unsupported rescue target platform: " + field(pinged, "os") + "/" + field(pinged, "arch"))
+  }
+  let feed_url = base + "/releases/rescue.json"
+  let manifest = match host_connects::http_request_cancel(w, stop, "GET", feed_url, [], "", 15000) {
+    Ok((200, text, _)) => match base_codec::json_parse(text) { Ok(m) => m; Err(e) => return Err("invalid JSON in " + feed_url + ": " + e) }
+    Ok((status, _, _)) => return Err("failed to fetch " + feed_url + ": HTTP " + status.to_string())
+    Err(e) => return Err("failed to fetch " + feed_url + ": " + e)
+  }
+  let env : Map[String, String] = Map::new()
+  match env_get(w, "STILLFAIL_RELEASE_KEYS") { Some(v) => env.set("STILLFAIL_RELEASE_KEYS", v); None => () }
+  let (version, file, size, sha) = verify_and_extract_rescue_upgrade(manifest, platform, env)?
+  if size > station_cloud::RESCUE_MAX_REQ_BODY_BYTES.to_int64() { return Err("rescue release " + version + " (" + platform + ") exceeds " + station_cloud::RESCUE_MAX_REQ_BODY_BYTES.to_string() + " bytes") }
+  let bin_url = base + "/releases/" + file
+  let wait = if parsed.timeout_ms < 60000L { parsed.timeout_ms } else { 60000L }
+  let bin = match host_connects::http_request_cancel_most(w, stop, "GET", bin_url, [], "", wait.to_int(), station_cloud::RESCUE_MAX_REQ_BODY_BYTES) {
+    Ok((200, text, _)) => text.to_bytes()
+    Ok((status, _, _)) => return Err("failed to fetch " + bin_url + ": HTTP " + status.to_string())
+    Err(e) => return Err("failed to fetch " + bin_url + ": " + e)
+  }
+  if bin.length().to_int64() != size { return Err("rescue binary size mismatch for " + platform + ": expected " + size.to_string() + ", got " + bin.length().to_string()) }
+  if crypto::sha256_hex(bin) != sha { return Err("rescue binary sha256 mismatch for " + platform) }
+  let fields = match parsed.args { Obj(fs) => fs; _ => [] }
+  fields.push(("manifest", manifest))
+  let (head, body) = rescue_dial(plane, addr, "control.upgrade_rescue", base_codec::json_obj(fields), bin, parsed.timeout_ms)?
+  let out = station_cloud::format_rescue_tool_reply(field(target, "name"), field(target, "stationId"), field(target, "rescueId"), parsed.action, head, body, force=parsed.force, reason=parsed.reason)?
+  Ok(base_codec::json_stringify(out))
+}

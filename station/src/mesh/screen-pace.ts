@@ -17,6 +17,13 @@ import { wall } from "../ops/fibers.ts";
 
 /// Frames sent and not acknowledged, at most: before the link's round trip is known, and however short it is.
 export const START_UNACKED = 2;
+/// How long frames on the way may go without a single acknowledgement (and at least ACK_LOST_RTTS round trips) before
+/// they are taken as never to be acknowledged: an acknowledgement goes as an unreliable datagram (client/shell
+/// screen_dgram.rs `KIND_ACK`) or a client may drop it, and a held pace with nothing on the way to wake it held the view
+/// still for good, whatever the screen did after (FB-101).
+export const ACK_LOST_MS = 2000;
+export const ACK_LOST_RTTS = 8;
+export const ackLostMs = (rtt: number | null) => Math.max(ACK_LOST_MS, ACK_LOST_RTTS * (rtt ?? 0));
 export const MAX_UNACKED = 16;
 /// Minimum concurrent frames allowed in flight once RTT is known (unless severe backlog builds), so normal LAN/metro
 /// jitter of a single frame never starves the frame cadence.
@@ -263,6 +270,19 @@ export class Pacer {
 
   get unacked(): number {
     return this.#out.length;
+  }
+
+  /// How long the oldest frame on the way has waited (ms, the station's loop standing still left out); 0 with none.
+  oldestWaited(): number {
+    return this.#out.length === 0 ? 0 : this.#waited(this.#now());
+  }
+
+  /// The frames on the way taken as never to be acknowledged (their acknowledgements lost or dropped on the way back,
+  /// past `ackLostMs`): forgotten, so the next frames go, the rate left as the queue's own measure set it. How many.
+  unheard(): number {
+    const n = this.#out.length;
+    this.#out.length = 0;
+    return n;
   }
 
   /// The source's own bit rate (its picture's size changed): what it is asked goes no higher.

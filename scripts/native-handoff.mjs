@@ -6,6 +6,7 @@ import { Resolver } from "node:dns/promises";
 import { createReadStream, realpathSync } from "node:fs";
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,7 @@ const redirects = [301, 302, 303, 307, 308];
 
 const log = (line) => process.stderr.write("native-handoff: " + line + "\n");
 const reason = (error) => (error?.message ?? String(error)) + (error?.cause?.message ? " (" + error.cause.message + ")" : "");
+const isRedirectError = (error) => Boolean(error?.redirect) || error?.cause?.message === "unexpected redirect";
 
 /** The DNS server STILLFAIL_DIRECT_DNS names for release and R2 requests, or "" for the machine's routing. */
 function directDns(url) {
@@ -51,16 +53,66 @@ async function directAddresses(dns, host, ms, signal) {
   }
 }
 
+/**
+ * Build an AbortSignal that aborts after `ms` or when `callerSignal` aborts, using an explicit
+ * AbortController + setTimeout instead of `AbortSignal.any([AbortSignal.timeout(ms), callerSignal])`
+ * so timeout enforcement never relies on composite-signal retention semantics.
+ */
+function timeoutSignal(ms, callerSignal, unref = false) {
+  const controller = new AbortController();
+  let timer = null;
+  const onCallerAbort = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    controller.abort(callerSignal.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  if (!controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timer = null;
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+      const err = new Error("The operation was aborted due to timeout");
+      err.name = "TimeoutError";
+      controller.abort(err);
+    }, ms);
+    if (unref) timer.unref?.();
+  }
+  const cleanup = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  };
+  return { signal: controller.signal, cleanup };
+}
+
+/** Reject promptly when `signal` aborts even if a wedged fetch()/body read ignores the signal. */
+function raceAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  promise.catch(() => {});
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 /** One request to `address` with the URL's own Host and TLS name; any HTTP answer but a redirect is the Response. */
 function directRequest(url, address, init, routeMs, idleMs) {
-  const signal = AbortSignal.any([AbortSignal.timeout(routeMs), ...(init.signal ? [init.signal] : [])]);
   const headers = Object.fromEntries(new Headers(init.headers));
   headers.host = url.host;
   let body = init.body ?? null;
   if (typeof body === "string") body = Buffer.from(body);
   else if (body !== null && !(body instanceof Uint8Array)) throw new TypeError("Unsupported body for a direct request");
   if (body !== null && headers["content-length"] === undefined) headers["content-length"] = String(body.byteLength);
+  const { signal, cleanup } = timeoutSignal(routeMs, init.signal, true);
   return new Promise((ok, fail) => {
+    const failClean = (err) => { cleanup(); fail(err); };
     const request = httpsRequest({ hostname: address, port: url.port || 443, servername: url.hostname,
       path: url.pathname + url.search, method: init.method ?? "GET", headers, signal }, (response) => {
       const status = response.statusCode ?? 0;
@@ -68,13 +120,13 @@ function directRequest(url, address, init, routeMs, idleMs) {
         response.resume();
         // The server's own answer, as fetch's redirect: "error" would refuse it: no other route is tried.
         const location = r2Host.test(url.hostname) ? "" : " to " + response.headers.location;
-        fail(Object.assign(new Error("HTTP " + status + ": redirected" + location), { status, redirect: true }));
+        failClean(Object.assign(new Error("HTTP " + status + ": redirected" + location), { status, redirect: true }));
         return;
       }
       // The route's deadline and the caller's signal hold over the body too: a stalled read is cut, not waited on.
       const stop = () => response.destroy(signal.reason);
       signal.addEventListener("abort", stop, { once: true });
-      response.once("close", () => signal.removeEventListener("abort", stop));
+      response.once("close", () => { signal.removeEventListener("abort", stop); cleanup(); });
       const resultHeaders = new Headers();
       for (const [name, value] of Object.entries(response.headers)) {
         if (Array.isArray(value)) for (const item of value) resultHeaders.append(name, item);
@@ -85,7 +137,7 @@ function directRequest(url, address, init, routeMs, idleMs) {
       ok(new Response(nobody ? null : Readable.toWeb(response), { status, headers: resultHeaders }));
     });
     request.setTimeout(idleMs, () => request.destroy(new Error("no bytes moved in " + idleMs + " ms")));
-    request.on("error", fail);
+    request.on("error", failClean);
     request.end(body ?? undefined);
   });
 }
@@ -93,8 +145,8 @@ function directRequest(url, address, init, routeMs, idleMs) {
 const preferredRoutes = new Map();
 
 function usualRequest(at, init, usualMs) {
-  const signal = AbortSignal.any([AbortSignal.timeout(usualMs), ...(init.signal ? [init.signal] : [])]);
-  return fetch(at, { ...init, redirect: "error", signal });
+  const { signal, cleanup } = timeoutSignal(usualMs, init.signal, true);
+  return fetch(at, { ...init, redirect: "error", signal }).catch((err) => { cleanup(); throw err; });
 }
 
 /**
@@ -135,7 +187,7 @@ export async function fetchHandoff(at, init = {}, options = {}) {
       if (response.status >= 500) preferredRoutes.delete(routeKey);
       return response;
     } catch (error) {
-      if (init.signal?.aborted) throw error;
+      if (isRedirectError(error) || init.signal?.aborted) throw error;
       preferredRoutes.delete(routeKey);
       triedUsual = true;
       lastError = error;
@@ -174,6 +226,9 @@ const getTimeoutsMs = [20_000, 30_000, 45_000, 60_000];
 // instead of aborting healthy streams at 20 s and 30 s (#45632883823, #8703).
 const directGetTimeoutsMs = [60_000, 60_000, 90_000];
 const writeTimeoutsMs = [60_000, 60_000, 60_000];
+const r2UploadTimeoutsMs = [35_000, 35_000, 35_000];
+// Presigned R2 PUT URLs expire after 120 s (NATIVE_UPLOAD_TTL_SECONDS): stop retrying before expiry.
+const r2UploadDeadlineMs = 95_000;
 const knownTargets = [
   "ios-sim-arm64", "android-arm64", "darwin-arm64", "darwin-x64",
   "linux-arm64", "linux-x64", "win32-arm64", "win32-x64", "ios-arm64", "wasm32",
@@ -236,23 +291,27 @@ async function transfer(url, options, consume, policy = {}) {
   for (let attempt = 1; ; attempt++) {
     callerSignal?.throwIfAborted();
     try {
-      // Directly, pass the escalating attempt deadline to fetchHandoff's routeMs so retries do not stay pinned at 15 s;
-      // otherwise GETs cut stalls fast and retry via AbortSignal.timeout.
       const timeoutMs = timeouts[Math.min(attempt - 1, timeouts.length - 1)];
-      const signal = direct
-        ? callerSignal
-        : callerSignal
-          ? AbortSignal.any([AbortSignal.timeout(timeoutMs), callerSignal])
-          : AbortSignal.timeout(timeoutMs);
-      const fetcher = policy.fetcher ?? fetchHandoff;
-      const response = await fetcher(
-        url,
-        { ...options, redirect: "error", ...(signal ? { signal } : {}) },
-        direct ? { routeMs: timeoutMs } : undefined,
-      );
-      if (response.ok) return await consume(response);
-      const text = (await response.text().catch(() => "")).trim().slice(0, 200);
-      throw Object.assign(new Error("HTTP " + response.status + (text ? ": " + text : "")), { status: response.status });
+      const attemptTimeout = direct ? null : timeoutSignal(timeoutMs, callerSignal);
+      const signal = direct ? callerSignal : attemptTimeout.signal;
+      try {
+        // Directly, pass the escalating attempt deadline to fetchHandoff's routeMs so retries do not stay pinned at 15 s;
+        // otherwise GETs cut stalls fast via an explicit AbortController timer (and raceAbort in case fetch ignores abort).
+        const fetcher = policy.fetcher ?? fetchHandoff;
+        const attemptWork = (async () => {
+          const response = await fetcher(
+            url,
+            { ...options, redirect: "error", ...(signal ? { signal } : {}) },
+            direct ? { routeMs: timeoutMs } : undefined,
+          );
+          if (response.ok) return await consume(response);
+          const text = (await response.text().catch(() => "")).trim().slice(0, 200);
+          throw Object.assign(new Error("HTTP " + response.status + (text ? ": " + text : "")), { status: response.status });
+        })();
+        return await raceAbort(attemptWork, signal);
+      } finally {
+        attemptTimeout?.cleanup();
+      }
     } catch (error) {
       const status = error?.status;
       if (direct && !callerSignal?.aborted && !(status && status < 500 && status !== 429)) {
@@ -288,61 +347,175 @@ async function requestUpload(bytes, token) {
   }
 }
 
-async function uploadToR2(upload, key, bytes) {
+export async function uploadToR2(upload, key, bytes, policy = {}) {
   let url;
   try { url = new URL(upload); } catch { throw new Error("Invalid R2 upload URL"); }
   if (url.protocol !== "https:" || !r2Host.test(url.hostname) || url.port || url.username || url.password || url.hash ||
       url.pathname !== "/stillfail-releases/staged/ci-natives/" + key || !url.searchParams.has("X-Amz-Signature")) {
     throw new Error("Invalid R2 upload URL");
   }
-  let response;
-  try {
-    response = await fetchHandoff(url, { method: "PUT", headers: { "content-length": String(bytes.byteLength), "if-none-match": "*" },
-      body: bytes, redirect: "error", signal: AbortSignal.timeout(40_000) });
-  } catch {
-    throw new Error("The direct R2 upload did not respond");
+  const direct = directDns(url);
+  const timeouts = policy.timeoutsMs?.length ? policy.timeoutsMs : r2UploadTimeoutsMs;
+  const maxAttempts = timeouts.length;
+  const backoffMs = policy.backoffMs ?? ((attempt) => attempt * 1000);
+  const fetcher = policy.fetcher ?? fetchHandoff;
+  const now = policy.now ?? Date.now;
+  const deadline = now() + (policy.deadlineMs ?? r2UploadDeadlineMs);
+  for (let attempt = 1; ; attempt++) {
+    const remaining = deadline - now();
+    const timeoutMs = Math.min(timeouts[Math.min(attempt - 1, timeouts.length - 1)], Math.max(1, remaining));
+    const attemptTimeout = timeoutSignal(timeoutMs, null);
+    let response;
+    try {
+      response = await raceAbort(
+        fetcher(
+          url,
+          {
+            method: "PUT",
+            headers: { "content-length": String(bytes.byteLength), "if-none-match": "*" },
+            body: bytes,
+            redirect: "error",
+            signal: attemptTimeout.signal,
+          },
+          direct ? { routeMs: Math.min(timeoutMs, 15_000), usualMs: timeoutMs } : undefined,
+        ),
+        attemptTimeout.signal,
+      );
+    } catch (error) {
+      attemptTimeout.cleanup();
+      const redirected = isRedirectError(error);
+      if (direct && !redirected) preferredRoutes.delete(direct + "\0" + url.origin);
+      const delay = backoffMs(attempt);
+      if (redirected || attempt >= maxAttempts || now() + delay >= deadline) {
+        throw new Error("The direct R2 upload did not respond");
+      }
+      log("PUT R2 object attempt " + attempt + " failed (did not respond); again in " + (delay / 1000) + " s");
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      continue;
+    }
+    attemptTimeout.cleanup();
+    await response.body?.cancel().catch(() => {});
+    // Each URL names a fresh, immutable object. A retry can find the preceding route's completed write.
+    if (response.ok || response.status === 412) return;
+    const retryable = response.status === 429 || response.status >= 500;
+    if (direct && retryable) preferredRoutes.delete(direct + "\0" + url.origin);
+    const delay = backoffMs(attempt);
+    if (!retryable || attempt >= maxAttempts || now() + delay >= deadline) {
+      throw new Error("R2 upload returned HTTP " + response.status);
+    }
+    log("PUT R2 object attempt " + attempt + " failed (HTTP " + response.status + "); again in " + (delay / 1000) + " s");
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
-  await response.body?.cancel().catch(() => {});
-  // Each URL names a fresh, immutable object. A retry can find the preceding route's completed write.
-  if (!response.ok && response.status !== 412) throw new Error("R2 upload returned HTTP " + response.status);
 }
 
 async function put(dir, manifest) {
   const files = await readdir(dir);
   if (!files.length) return;
   let direct = process.env.STILLFAIL_NATIVE_DIRECT_R2 === "1";
-  let token = await oidcToken(direct ? monoidOrigin : origin);
+  // Keep OIDC tokens and in-flight refreshes isolated per audience so a late direct-route refresh
+  // can never overwrite the origin-route token after fallbackToOrigin() flips direct to false.
+  const tokens = {
+    direct: direct ? await oidcToken(monoidOrigin) : null,
+    origin: direct ? null : await oidcToken(origin),
+  };
+  const refreshes = { direct: null, origin: null };
+  let fallbackInit = null;
+  const rawConcurrency = Number(process.env.STILLFAIL_NATIVE_PUT_CONCURRENCY ?? 1);
+  const concurrency = Number.isFinite(rawConcurrency) ? Math.max(1, Math.min(8, Math.floor(rawConcurrency))) : 1;
+
+  const refreshToken = async (route, failedToken, retry) => {
+    if (tokens[route] !== failedToken) return tokens[route];
+    if (!refreshes[route]) {
+      const targetOrigin = route === "direct" ? monoidOrigin : origin;
+      refreshes[route] = (async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (retry + 1)));
+        const fresh = await oidcToken(targetOrigin);
+        tokens[route] = fresh;
+        return fresh;
+      })().finally(() => { refreshes[route] = null; });
+    }
+    return refreshes[route];
+  };
+
+  const fallbackToOrigin = async () => {
+    if (!direct && !fallbackInit) return;
+    if (!fallbackInit) {
+      fallbackInit = (async () => {
+        if (!direct) return;
+        log("monoid has no direct R2 upload configured; using the still.fail upload endpoint");
+        tokens.origin = await oidcToken(origin);
+        direct = false;
+      })().finally(() => { fallbackInit = null; });
+    }
+    await fallbackInit;
+  };
+
+  const uploadChunk = async (bytes) => {
+    let part;
+    let usedDirect = direct;
+    let sentRoute = "origin";
+    let sentToken = null;
+    for (let retry = 0; ; retry++) {
+      if (fallbackInit) await fallbackInit;
+      usedDirect = direct;
+      try {
+        if (usedDirect) {
+          sentRoute = "direct";
+          sentToken = tokens.direct;
+          part = await requestUpload(bytes, sentToken);
+        } else {
+          part = null;
+        }
+        if (!part) {
+          if (usedDirect) {
+            await fallbackToOrigin();
+            usedDirect = false;
+          }
+          sentRoute = "origin";
+          sentToken = tokens.origin;
+          part = await transfer(endpoint, { method: "PUT", headers: { authorization: "Bearer " + sentToken }, body: bytes }, (r) => r.json());
+        }
+        break;
+      } catch (error) {
+        if (error?.status !== 401 || retry === 2) throw error;
+        if (sentRoute === "direct" && !direct) continue;
+        await refreshToken(sentRoute, sentToken, retry);
+      }
+    }
+    if (receipt.exec(part.receipt)?.[1] !== process.env.GITHUB_SHA) throw new Error("Invalid native upload receipt");
+    if (usedDirect) await uploadToR2(part.upload, part.receipt, bytes);
+    return usedDirect ? monoidReceiptPrefix + part.receipt : part.receipt;
+  };
+
   const entries = [];
   for (const name of files) {
     if (!asset.test(name)) throw new Error("Unexpected native archive name: " + name);
     const chunks = [];
     const hash = createHash("sha256");
-    for await (const bytes of createReadStream(join(dir, name), { highWaterMark: 4 * 1024 * 1024 })) {
-      hash.update(bytes);
-      // A 401 can be the Worker's clock behind GitHub's or a token run out over a long upload: a new token, twice.
-      let part;
-      for (let retry = 0; ; retry++) {
-        try {
-          part = direct ? await requestUpload(bytes, token) : null;
-          if (!part) {
-            if (direct) {
-              log("monoid has no direct R2 upload configured; using the still.fail upload endpoint");
-              direct = false;
-              token = await oidcToken(origin);
-            }
-            part = await transfer(endpoint, { method: "PUT", headers: { authorization: "Bearer " + token }, body: bytes }, (r) => r.json());
-          }
-          break;
-        } catch (error) {
-          if (error?.status !== 401 || retry === 2) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 2000 * (retry + 1)));
-          token = await oidcToken(direct ? monoidOrigin : origin);
+    const inFlight = new Set();
+    let firstError = null;
+    let index = 0;
+    const stream = createReadStream(join(dir, name), { highWaterMark: 4 * 1024 * 1024 });
+    try {
+      for await (const bytes of stream) {
+        if (firstError) break;
+        hash.update(bytes);
+        const chunkIndex = index++;
+        const task = uploadChunk(bytes).then(
+          (key) => { chunks[chunkIndex] = key; },
+          (err) => { if (!firstError) firstError = err; },
+        ).finally(() => { inFlight.delete(task); });
+        inFlight.add(task);
+        if (inFlight.size >= concurrency) {
+          await Promise.race(inFlight);
+          if (firstError) break;
         }
       }
-      if (receipt.exec(part.receipt)?.[1] !== process.env.GITHUB_SHA) throw new Error("Invalid native upload receipt");
-      if (direct) await uploadToR2(part.upload, part.receipt, bytes);
-      chunks.push(direct ? monoidReceiptPrefix + part.receipt : part.receipt);
+    } finally {
+      stream.destroy();
+      await Promise.allSettled(inFlight);
     }
+    if (firstError) throw firstError;
     if (!chunks.length) throw new Error("Empty native archive: " + name);
     entries.push({ name, sha256: hash.digest("hex"), chunks });
     console.log((chunks.every((key) => key.startsWith(monoidReceiptPrefix)) ? "Staged directly in R2: " : "Staged in R2: ") + name);
@@ -356,11 +529,19 @@ function receiptLocation(key) {
     : { endpoint, receipt: key };
 }
 
+/** Default native cache directory (matching scripts/native.ts); explicit STILLFAIL_NATIVE_CACHE="" disables it. */
+export function defaultNativeCache(platform = process.platform, env = process.env, home = homedir()) {
+  if (env.STILLFAIL_NATIVE_CACHE !== undefined) return env.STILLFAIL_NATIVE_CACHE;
+  if (platform === "darwin") return join(home, "Library/Caches/stillfail-native");
+  if (platform === "win32") return join(env.LOCALAPPDATA || join(home, "AppData/Local"), "stillfail-native");
+  return join(env.XDG_CACHE_HOME || join(home, ".cache"), "stillfail-native");
+}
+
 export async function restore(dir, sha, options = {}) {
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("Missing source commit for native artifacts");
   const allowed = resolveTargets(options.targets, options.host);
   const excludedParts = resolvePartSet(options.excludeParts);
-  const cacheDir = options.cacheDir !== undefined ? String(options.cacheDir) : (process.env.STILLFAIL_NATIVE_CACHE ?? "");
+  const cacheDir = options.cacheDir !== undefined ? String(options.cacheDir) : defaultNativeCache();
   const rawConcurrency = options.concurrency ?? 4;
   const concurrency = Number.isFinite(rawConcurrency) ? Math.max(1, Math.floor(rawConcurrency)) : 4;
   const policy = {
@@ -370,7 +551,7 @@ export async function restore(dir, sha, options = {}) {
   };
   const restored = new Set();
   const files = await readdir(dir).catch((error) => { if (error.code === "ENOENT") return []; throw error; });
-  for (const manifest of files.filter((f) => /^natives(?:-mac(?:-reader|-shell-station|-station-pion)?|-win-reader|-harness|-(?:linux-x64|linux-arm64|win32-x64|android-arm64|wasm32)(?:-(?:shell|mesh|other|readers))?)?\.r2\.json$/.test(f))) {
+  for (const manifest of files.filter((f) => /^natives(?:-mac(?:-reader|-shell-station|-station-pion)?|-win-reader|-harness|-(?:linux-x64|linux-arm64|win32-x64|win32-arm64|android-arm64|wasm32)(?:-(?:shell|mesh|rescue|other|readers))?)?\.r2\.json$/.test(f))) {
     const entries = JSON.parse(await readFile(join(dir, manifest), "utf8"));
     for (const { name, sha256, chunks } of entries) {
       if (!asset.test(name) || !/^[a-f0-9]{64}$/.test(sha256) || !Array.isArray(chunks) || !chunks.length ||
@@ -379,10 +560,10 @@ export async function restore(dir, sha, options = {}) {
       if (allowed && meta && !allowed.has(meta.target)) continue;
       if (excludedParts && meta && excludedParts.has(meta.part)) continue;
       if (restored.has(name)) continue;
-      // When STILLFAIL_NATIVE_CACHE is set (shared NVMe across ci-1 runners), scripts/native.ts checks the cache before
-      // STILLFAIL_NATIVE_INBOX. Skip re-downloading via R2 if the entry is already complete and unlocked: touch .access
-      // first (so a concurrent trimCache sees fresh mtime before deleting), then verify no .lock is held and manifest
-      // is still present.
+      // scripts/native.ts checks the local native cache ($STILLFAIL_NATIVE_CACHE on ci-1, or the OS default cache
+      // such as ~/Library/Caches/stillfail-native on Mini1) before STILLFAIL_NATIVE_INBOX. Skip re-downloading via R2
+      // if the entry is already complete and unlocked: touch .access first (so a concurrent trimCache sees fresh mtime
+      // before deleting), then verify no .lock is held and manifest is still present.
       if (cacheDir && meta) {
         const entryDir = join(cacheDir, meta.part, `${meta.target}-${meta.key}`);
         const cachedManifest = join(entryDir, "manifest.json");
@@ -457,4 +638,8 @@ if (isMain()) {
     }
     await restore(dir, arg, { targets, excludeParts });
   } else throw new Error("Usage: native-handoff.mjs put DIR MANIFEST | get DIR COMMIT [--targets SPEC] [--exclude-parts PARTS]");
+  // Exit promptly once all output is flushed so a wedged HTTP socket left behind by a timed-out
+  // fetch attempt cannot pin the Node event loop until the job timeout.
+  await new Promise((resolve) => process.stdout.write("", () => process.stderr.write("", resolve)));
+  process.exit(0);
 }

@@ -1,8 +1,8 @@
 // Zero-dependency AWS SigV4 S3/R2 client and end-to-end encrypted `S3Place` implementing `Place` + restore.
 // Compatible with Cloudflare R2, AWS S3, MinIO, Backblaze B2 (path-style and virtual-hosted URLs).
 import { createHash, createHmac } from "node:crypto";
-import { open } from "node:fs/promises";
 import { wall } from "../ops/fibers.ts";
+import { openVerifiedFile } from "./verified-file.ts";
 import { oneBytes } from "../mesh/files.ts";
 import { type Pace, SLICE } from "./pace.ts";
 import type { NormalizedS3Target } from "./backup-config.ts";
@@ -469,20 +469,6 @@ export class S3Client {
   }
 }
 
-async function* fileChunks(path: string): AsyncIterable<Buffer> {
-  const f = await open(path, "r");
-  try {
-    for (;;) {
-      const piece = Buffer.allocUnsafe(FILE_READ_PIECE);
-      const { bytesRead } = await f.read(piece, 0, FILE_READ_PIECE, null);
-      if (bytesRead === 0) return;
-      yield piece.subarray(0, bytesRead);
-    }
-  } finally {
-    await f.close();
-  }
-}
-
 async function* oneChunk(bytes: Buffer): AsyncIterable<Buffer> {
   yield bytes;
 }
@@ -833,9 +819,18 @@ export class S3Place implements Place {
 
   async putFile(ws: string, origin: string, hash: string, source: string | Buffer): Promise<void> {
     if (!WORKSPACE.test(ws) || !STATION.test(origin) || !HASH.test(hash)) throw new Error("not a file's hash");
-    const chunks = Buffer.isBuffer(source) ? oneChunk(source) : fileChunks(source);
-    const encStream = sfb1SealStream(this.#key, { ws, origin, logicalPath: `files/${hash}` }, chunks);
-    await this.client.putStream(this.#fileKey(ws, origin, hash), encStream);
+    if (Buffer.isBuffer(source)) {
+      const encStream = sfb1SealStream(this.#key, { ws, origin, logicalPath: `files/${hash}` }, oneChunk(source));
+      await this.client.putStream(this.#fileKey(ws, origin, hash), encStream);
+    } else {
+      const vf = await openVerifiedFile(source, hash);
+      try {
+        const encStream = sfb1SealStream(this.#key, { ws, origin, logicalPath: `files/${hash}` }, vf.stream());
+        await this.client.putStream(this.#fileKey(ws, origin, hash), encStream);
+      } finally {
+        await vf.close();
+      }
+    }
     const tag = this.fileTag(hash);
     const scopeKey = `${ws}\n${origin}`;
     this.#presentFileTags.get(scopeKey)?.add(tag);

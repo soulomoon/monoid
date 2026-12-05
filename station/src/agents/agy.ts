@@ -9,9 +9,11 @@
 // - the station keeps the transcript (acp.ts KeptTranscript), with each turn's usage: the prompt's answer says it.
 import { execFile } from "node:child_process";
 import { watch, type FSWatcher, type Stats } from "node:fs";
-import { access, copyFile, cp, link as hardLink, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, cp, link as hardLink, lstat, mkdir, mkdtemp, open as openFile, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Duration, Effect, type Clock } from "effect";
 import { liveClock, wall } from "../ops/fibers.ts";
 import { writePrivateSoon } from "../ops/files.ts";
@@ -25,8 +27,26 @@ import { runnerId } from "./process.ts";
 import { accessKind, expandRoute, profileEnv, profileModel, profileVia, vertexKeyFile } from "./profiles.ts";
 import { AGY_REPO_RULES_COMMAND, agyHookCommand } from "./repo-rules.ts";
 import type { RunnerInfo } from "./runner.ts";
-import { cleanEnv, failureOf, uuid, type BackgroundTask, type FailureReason, type OpenOptions, type Profile } from "./runtime.ts";
+import {
+  cleanEnv,
+  credentialLeaseExpired,
+  credentialLeaseLentExpired,
+  credentialLeaseNeedsEviction,
+  driverCapabilities,
+  externalCredentialLease,
+  failureOf,
+  ModelUnsupportedError,
+  processBoundCredentialLease,
+  uuid,
+  type BackgroundTask,
+  type CredentialLease,
+  type DriverCapabilities,
+  type FailureReason,
+  type OpenOptions,
+  type Profile,
+} from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -110,6 +130,139 @@ async function lastWritten(cli: string, id: string): Promise<number | null> {
 }
 
 const there = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+/// The conversation's workspace as its CLI keeps it: a `file://` URI, field 7 of `trajectory_metadata_blob` (and 1.1).
+const AGY_WORKSPACE_FIELD = 7;
+
+/// A protobuf message's fields, each its key and where its bytes are; null where `b` is not one whole message.
+function protoFields(b: Uint8Array): { key: number; wire: number; start: number; end: number; value?: [number, number] }[] | null {
+  const varint = (i: number): [number, number] | null => {
+    let v = 0;
+    for (let shift = 1; i < b.length; shift *= 128) {
+      const x = b[i++]!;
+      v += (x & 0x7f) * shift;
+      if ((x & 0x80) === 0) return [v, i];
+      if (shift > 2 ** 42) return null;
+    }
+    return null;
+  };
+  const out: { key: number; wire: number; start: number; end: number; value?: [number, number] }[] = [];
+  for (let i = 0; i < b.length; ) {
+    const start = i;
+    const k = varint(i);
+    if (k === null || k[0] < 8) return null;
+    const wire = k[0] % 8;
+    i = k[1];
+    if (wire === 0) {
+      const v = varint(i);
+      if (v === null) return null;
+      i = v[1];
+    } else if (wire === 1 || wire === 5) i += wire === 1 ? 8 : 4;
+    else if (wire === 2) {
+      const l = varint(i);
+      if (l === null || l[1] + l[0] > b.length) return null;
+      out.push({ key: k[0], wire, start, end: l[1] + l[0], value: [l[1], l[1] + l[0]] });
+      i = l[1] + l[0];
+      continue;
+    } else return null;
+    if (i > b.length) return null;
+    out.push({ key: k[0], wire, start, end: i });
+  }
+  return out;
+}
+
+function protoVarint(n: number): number[] {
+  const out: number[] = [];
+  do {
+    let x = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) x |= 0x80;
+    out.push(x);
+  } while (n > 0);
+  return out;
+}
+
+/// Protobuf message `blob` with every string field that is URI `from`, or a path under it, said under `to` instead,
+/// in messages nested at any depth (their lengths written again); null where none is.
+export function agyRebased(blob: Uint8Array, from: string, to: string): Uint8Array | null {
+  const f = Buffer.from(from);
+  const t = Buffer.from(to);
+  const walk = (b: Uint8Array, depth: number): Buffer | null => {
+    const fields = protoFields(b);
+    if (fields === null) return null;
+    const parts: Uint8Array[] = [];
+    let changed = false;
+    for (const x of fields) {
+      if (x.value === undefined) {
+        parts.push(b.subarray(x.start, x.end));
+        continue;
+      }
+      const v = Buffer.from(b.buffer, b.byteOffset + x.value[0], x.value[1] - x.value[0]);
+      let next: Buffer | null = null;
+      if (v.equals(f) || (v.length > f.length && v[f.length] === 0x2f && v.subarray(0, f.length).equals(f))) next = Buffer.concat([t, v.subarray(f.length)]);
+      else if (depth < 32 && v.includes(f)) next = walk(v, depth + 1);
+      if (next === null) {
+        parts.push(b.subarray(x.start, x.end));
+        continue;
+      }
+      changed = true;
+      parts.push(Uint8Array.from([...protoVarint(x.key), ...protoVarint(next.length)]), next);
+    }
+    return changed ? Buffer.concat(parts) : null;
+  };
+  return walk(blob, 0);
+}
+
+/// The workspace conversation `id` of profile home `home` keeps for itself said as `cwd`, where it keeps another: one
+/// moved from another station (or another data directory) under its old path. `session/load` takes `cwd` and its
+/// `run_command` still runs in the kept one ("Command failed to run: <old>: no such directory", agy 1.5.22,
+/// FB-109). Only before a process opens it; nothing where it keeps none, or that same one. Whether it was said anew.
+export async function agyRebase(home: string, id: string, cwd: string): Promise<boolean> {
+  if (!SESSION_ID.test(id)) return false;
+  const file = join(agyConversations(home), `${id}.db`);
+  if (!(await there(file))) return false;
+  // (not a database: left as it is; one read without writing, so that its -wal stays as the CLI left it, written only
+  // where it keeps another workspace)
+  const head = await openFile(file, "r").then(async (f) => {
+    try {
+      const { buffer, bytesRead } = await f.read(Buffer.alloc(16), 0, 16, 0);
+      return buffer.subarray(0, bytesRead).toString("latin1");
+    } finally {
+      await f.close();
+    }
+  }, () => "");
+  if (head !== "SQLite format 3\u0000") return false;
+  let read: DatabaseSync | null = null;
+  let write: DatabaseSync | null = null;
+  try {
+    read = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
+    const row = read.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get() as { data: Uint8Array | null } | undefined;
+    read.close();
+    read = null;
+    if (row?.data == null) return false;
+    const blob = Uint8Array.from(row.data);
+    const kept = protoFields(blob)?.find((x) => x.key >> 3 === AGY_WORKSPACE_FIELD && x.value !== undefined);
+    if (kept?.value === undefined) return false;
+    const from = Buffer.from(blob.subarray(kept.value[0], kept.value[1])).toString("utf8");
+    if (!from.startsWith("file://")) return false;
+    const to = pathToFileURL(cwd).href;
+    if (from === to) return false;
+    const next = agyRebased(blob, from, to);
+    if (next === null) return false;
+    write = new DatabaseSync(file, { timeout: 1000 });
+    write.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(next);
+    log.info("agy", "a conversation's kept workspace said as its chat's working directory here", { id, from, to });
+    return true;
+  } catch (error) {
+    // (not the CLI's database as known: left as it is, the process says what it finds)
+    log.warn("agy", "a conversation's kept workspace could not be read or said anew", { id, error: (error as Error).message });
+    return false;
+  } finally {
+    read?.close();
+    write?.close();
+  }
+}
+
 export function agyEmailIn(text: string): string | null {
   try {
     const email = JSON.parse(text)?.id_token_email;
@@ -430,7 +583,7 @@ export const classifyFailure = (text: string): FailureReason =>
 /// session went on asking the spent account instead of moving to another. It comes after the turn's calls too, its
 /// last words (2026-11-15: a turn of tool calls and thinking ending on it was taken as finished). What the model says
 /// is never one: a notice is all of the turn's last words, one line of its own, and only what tells the account, a
-/// limit or the provider counts (not `model`, the rest). What the program reads a process by does this (mb/src/acp
+/// limit or the provider counts (not `model`, the rest). What the program reads a process by does this (stillfail-pion
 /// `notice_failure`); this is what it is held to.
 /// Its own words for any failure it gives no reason for (1.5.8 `AGY_TERMINATED`: a token run out under it, 2026-11-16;
 /// 1.5.9 `AGY_EXECUTOR_ERROR`: its executor's error line), even after partial streamed text, fail the turn too, never
@@ -446,7 +599,8 @@ export function noticeFailure(said: string): FailureReason | null {
   }
   if (lower.startsWith(AGY_UNAUTHENTICATED)) return "auth";
   if (lower.startsWith(AGY_VERIFICATION_REQUIRED)) return "auth";
-  if (lower.startsWith(AGY_QUOTA_REACHED)) return classifyFailure(last);
+  if (AGY_QUOTA_REACHED.some((prefix) => lower.startsWith(prefix))) return classifyFailure(last);
+  if (lower.startsWith("⚠") && lower.includes(AGY_LOCATION_REFUSED)) return "refused";
   if (!text.startsWith("⚠") || text.includes("\n")) return null;
   if (lower.startsWith(AGY_PERMISSION_DENIED) && lower.includes("denied")) return "auth";
   if (lower.startsWith(AGY_UNABLE_TO_SUBMIT)) return "other";
@@ -460,13 +614,21 @@ const AGY_EXECUTOR_ERROR = "⚠ agent executor error:";
 const AGY_UNAUTHENTICATED = "⚠ unauthenticated (code 401):";
 const AGY_VERIFICATION_REQUIRED = "⚠ verification required";
 /// Its spent quota, even after the turn's own text (2026-11-24: "…\n⚠ Individual quota reached. … Resets in 4h46m59s."
-/// ended a turn as finished, the session kept the spent account, and the process stopped answering).
-const AGY_QUOTA_REACHED = "⚠ individual quota reached";
+/// ended a turn as finished, the session kept the spent account, and the process stopped answering; 2026-11-30:
+/// "⚠ Third-party quota reached. … Resets in 51h30m25s." for Claude models via agy).
+const AGY_QUOTA_REACHED = ["⚠ individual quota reached", "⚠ third-party quota reached"];
+/// Google turning away where the station's requests come from, even after the turn's own text (2026-12-02: "⚠
+/// FAILED_PRECONDITION (code 400): User location is not supported for the API use." read as a process missing the
+/// station's tools, every agy account passed over).
+const AGY_LOCATION_REFUSED = "user location is not supported";
 const AGY_PERMISSION_DENIED = "⚠ permission '";
 const AGY_UNABLE_TO_SUBMIT = "⚠ unable to submit request";
 
-/// The process's arguments: the profile's files, no approvals, no telemetry.
-export const agyArgs = (home: string) => ["acp", "--gemini-dir", geminiDir(home), "--dangerously-skip-permissions", "--disable-telemetry"];
+/// The process's arguments: the profile's files, no telemetry, and no approvals unless `textOnly` asks to keep approvals off.
+export const agyArgs = (home: string, textOnly = false) =>
+  textOnly
+    ? ["acp", "--gemini-dir", geminiDir(home), "--disable-telemetry"]
+    : ["acp", "--gemini-dir", geminiDir(home), "--dangerously-skip-permissions", "--disable-telemetry"];
 
 /// Environment of an Antigravity CLI process: the station's scrubbed environment, the profile's own variables (which
 /// win), its `--gemini-dir` (`ANTIGRAVITY_GEMINI_DIR`, for sandbox sync too), its sign-in in that file alone
@@ -480,6 +642,7 @@ export function agyEnv(options: OpenOptions, stateDir?: string): Record<string, 
   env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
   if (options.instructions === "" || options.textOnly) env.STILLFAIL_REPO_RULES = "0";
   if (stateDir !== undefined && stateDir !== "") env.STILLFAIL_AGY_STATE_DIR = stateDir;
+  applyGitIdentityEnv(env, options.gitIdentity);
   return env;
 }
 
@@ -591,6 +754,56 @@ export function agyWithOmittedSkills(instructions: string, left: number): string
   return `${instructions}\n\nNote: ${left} additional ${noun} omitted from .agent/skills to stay within Antigravity CLI's declaration budget. Use search with kinds=["skill"] to find relevant skills and skill_read to read them in full.`;
 }
 
+async function replaceAgySkillLink(skillMd: string, dstMd: string, srcStat: Stats): Promise<void> {
+  const dstMeta = await lstat(dstMd).catch(() => null);
+  const sameInode = dstMeta !== null && !dstMeta.isSymbolicLink() && dstMeta.dev === srcStat.dev && dstMeta.ino === srcStat.ino;
+  const sameCopy = dstMeta !== null && !dstMeta.isSymbolicLink() && dstMeta.dev !== srcStat.dev && dstMeta.size === srcStat.size && Math.abs(dstMeta.mtimeMs - srcStat.mtimeMs) < 1;
+  if (sameInode || sameCopy) return;
+  const tmp = join(dirname(dstMd), `.SKILL.md.${process.pid}.${uuid()}.tmp`);
+  try {
+    await hardLink(skillMd, tmp).catch(async () => {
+      await copyFile(skillMd, tmp);
+    });
+    await rename(tmp, dstMd);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/// Refreshes already-materialized `.agent/skills/<name>/SKILL.md` hard links before a turn without re-reading every
+/// skill file: if a shared skill was atomically replaced (`rename`), the session's hard link would otherwise stay
+/// pinned to the old inode.
+export async function refreshAgySkillLinks(cwd: string, skillsDir?: string): Promise<void> {
+  const root = join(cwd, ".agent", "skills");
+  const names = await readdir(root).catch(() => [] as string[]);
+  if (names.length === 0) return;
+  const dotAgents = join(cwd, ".agents", "skills");
+  for (const name of names) {
+    if (name.startsWith(".")) continue;
+    const target = join(root, name);
+    const targetMeta = await lstat(target).catch(() => null);
+    if (targetMeta === null || !targetMeta.isDirectory()) continue;
+    let resolved: { skillMd: string; stat: Stats } | null = null;
+    for (const base of skillsDir !== undefined ? [dotAgents, skillsDir] : [dotAgents]) {
+      try {
+        const dir = await realpath(join(base, name));
+        const skillMd = await realpath(join(dir, "SKILL.md"));
+        const st = await stat(skillMd);
+        if (st.isFile()) {
+          resolved = { skillMd, stat: st };
+          break;
+        }
+      } catch {}
+    }
+    if (resolved === null) {
+      await rm(target, { recursive: true, force: true }).catch(() => {});
+      continue;
+    }
+    await replaceAgySkillLink(resolved.skillMd, join(target, "SKILL.md"), resolved.stat).catch(() => {});
+  }
+}
+
 /// Antigravity CLI confines workspace skills to paths inside the workspace (`pinnedEvalSymlinks` skips symbolic links in
 /// `.agents/skills/` that resolve outside `cwd`, 1.5.9). Materializes each skill of `<cwd>/.agents/skills/` (the
 /// workspace's and any preset's, `sessionSkills` and `keepCopy`) and `skillsDir` into `<cwd>/.agent/skills/<name>/` as a
@@ -638,16 +851,7 @@ export async function agySkills(cwd: string, skillsDir?: string): Promise<{ kept
     const targetMeta = await lstat(target).catch(() => null);
     if (targetMeta !== null && !targetMeta.isDirectory()) await rm(target, { recursive: true, force: true });
     await mkdir(target, { recursive: true });
-    const dstMd = join(target, "SKILL.md");
-    const dstMeta = await lstat(dstMd).catch(() => null);
-    const sameInode = dstMeta !== null && !dstMeta.isSymbolicLink() && dstMeta.dev === srcStat.dev && dstMeta.ino === srcStat.ino;
-    const sameCopy = dstMeta !== null && !dstMeta.isSymbolicLink() && dstMeta.dev !== srcStat.dev && dstMeta.size === srcStat.size && Math.abs(dstMeta.mtimeMs - srcStat.mtimeMs) < 1;
-    if (!sameInode && !sameCopy) {
-      await rm(dstMd, { force: true });
-      await hardLink(skillMd, dstMd).catch(async () => {
-        await copyFile(skillMd, dstMd);
-      });
-    }
+    await replaceAgySkillLink(skillMd, join(target, "SKILL.md"), srcStat);
     const siblings = (await readdir(dir).catch(() => [] as string[])).filter((e) => e !== "SKILL.md" && !NOT_SKILL_ENTRIES.has(e));
     const keep = new Set(["SKILL.md", ...siblings]);
     for (const existing of await readdir(target).catch(() => [] as string[])) {
@@ -773,6 +977,9 @@ export type AgyDriverOptions = {
 /// sessions failed as the machine came up, its network four seconds later). Such a process is ended and another opened
 /// after these waits; the last failure is the network's (`failureOf`), never the model's.
 export const AGY_CATALOG_RETRY_MS = [1000, 2000, 4000];
+/// `session/set_model` refusal patterns indicating the profile's account does not offer the requested model.
+const AGY_MODEL_UNSUPPORTED_RE = /\bunknown model id\b|\bmodel not supported\b|\bunsupported model\b|\bmodel_not_found\b/i;
+
 /// What an opening that offered no models fails with: the network's words (`failureOf`), so its caller keeps the
 /// conversation it was resuming and says the network failed.
 export class AgyNoCatalog extends Error {
@@ -785,7 +992,7 @@ export class AgyNoCatalog extends Error {
 /// `agy` never reads its sign-in's file again (1.5.9, measured 2026-11-15: a file renewed under it, its next call still
 /// "oauth2: token expired and refresh token is not set"), so one that runs out under a process fails its turn as a
 /// sign-in's failure (`classifyFailure`), which the session's actor answers by ending the process and going on once in a
-/// new one (actor_run.mbt `auth_retry`), opened here on a sign-in lent anew. Google's access tokens last an hour; `agy`
+/// new one (stillfail-pion `auth_retry`), opened here on a sign-in lent anew. Google's access tokens last an hour; `agy`
 /// refuses to start on one with under 5 minutes.
 export const AGY_LENT_RENEW_MS = 40 * 60_000;
 /// What `agy` needs left of a sign-in to start on it (it asks to sign in under 5 minutes, 1.5.9), with a margin.
@@ -793,10 +1000,15 @@ const AGY_LENT_LEAST_MS = 10 * 60_000;
 /// Margin before a borrowed sign-in's recorded expiry within which an auth failure is taken as that token running out
 /// (covers host/borrower clock skew and early expiry; well below AGY_LENT_LEAST_MS so a freshly opened process does
 /// not match it immediately).
-const AGY_LENT_EXPIRE_MARGIN_MS = 5 * 60_000;
+export const AGY_LENT_EXPIRE_MARGIN_MS = 5 * 60_000;
 /// Minimum time a process must have been open on its borrowed sign-in before another mid-turn expiry reopens it past
 /// the one-shot `auth_retried` guard, so even severe clock skew cannot loop retries.
-const AGY_LENT_MIN_RUN_MS = 5 * 60_000;
+export const AGY_LENT_MIN_RUN_MS = 5 * 60_000;
+/// How long an Antigravity CLI turn may hear nothing with no tool call or background task open before its process is
+/// ended: `agy` streams thinking and text chunks incrementally during normal model calls, whereas its own HTTP/2 stream
+/// idle timeout waits 10 minutes silently when a connection blackholes. Four minutes cuts silent hangs well below 10
+/// minutes while leaving headroom for large-context prompt prefill, and lets `sessions_actors` reopen and continue.
+export const AGY_STALL_MS = 4 * 60_000;
 
 export class AgyDriver extends AcpDriver<AgySession> {
   protected readonly keepsTranscript = true;
@@ -843,6 +1055,10 @@ export class AgyDriver extends AcpDriver<AgySession> {
 
   runtime(): "agy" {
     return "agy";
+  }
+
+  capabilities(): DriverCapabilities {
+    return driverCapabilities("agy");
   }
 
   /// The models a profile's CLI offers, normalized into base models and their thinking levels: a session opened only to ask.
@@ -913,20 +1129,29 @@ export class AgyDriver extends AcpDriver<AgySession> {
     const until = borrowed ? await agyExpiry(options.profile.home) : null;
     // Failed here, before anything starts, so the session goes on in a new conversation and reads back.
     if (options.resume !== undefined) await this.ensureConversation(options.profile.home, options.resume);
-    let openOptions = options;
-    if (!probe) {
-      await agyHooks(options.profile.home);
-      if (options.skills !== undefined) {
-        const { left } = await agySkills(options.cwd, options.skills);
-        if (left.length > 0) openOptions = { ...options, instructions: agyWithOmittedSkills(options.instructions, left.length) };
+    const textOnly = options.textOnly === true;
+    // (a conversation moved here from another data directory: its kept workspace said as its cwd here, FB-109)
+    if (options.resume !== undefined && !textOnly) await agyRebase(options.profile.home, options.resume, options.cwd);
+    const tempDir = textOnly ? await mkdtemp(join(tmpdir(), "stillfail-agy-text-")) : null;
+    let openOptions = textOnly ? { ...options, cwd: tempDir!, skills: undefined } : options;
+    try {
+      if (!probe && !textOnly) {
+        await agyHooks(options.profile.home);
+        if (options.skills !== undefined) {
+          const { left } = await agySkills(options.cwd, options.skills);
+          if (left.length > 0) openOptions = { ...options, instructions: agyWithOmittedSkills(options.instructions, left.length) };
+        }
       }
+      // (given up while it was made ready: no process started)
+      if (options.signal?.aborted) throw new Error("open aborted");
+      const session = await super.begin(openOptions, events, probe);
+      session.signInUntil = until;
+      session.signInOpenedAt = borrowed ? wall.now() : null;
+      return session;
+    } catch (error) {
+      if (tempDir !== null) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      throw error;
     }
-    // (given up while it was made ready: no process started)
-    if (options.signal?.aborted) throw new Error("open aborted");
-    const session = await super.begin(openOptions, events, probe);
-    session.signInUntil = until;
-    session.signInOpenedAt = borrowed ? wall.now() : null;
-    return session;
   }
 
   override async adopt(options: OpenOptions, snapshot: unknown | null, events: Events): Promise<AgySession> {
@@ -973,7 +1198,7 @@ export class AgyDriver extends AcpDriver<AgySession> {
     // Not one the station kept.
     if (options.resume !== undefined && !(await access(join(sessions, `${options.resume}.jsonl`)).then(() => true, () => false))) throw new Error(`no Antigravity conversation ${options.resume}`);
     const stateDir = probe || options.textOnly ? undefined : agyStateDir(this.data, options.key);
-    return { command: this.command, args: agyArgs(options.profile.home), env: agyEnv(options, stateDir), opening: agyOpening(options.instructions) };
+    return { command: this.command, args: agyArgs(options.profile.home, options.textOnly === true), env: agyEnv(options, stateDir), opening: agyOpening(options.instructions) };
   }
 
   protected override async initialized(session: AgySession, answer: Json, options: OpenOptions): Promise<void> {
@@ -990,14 +1215,33 @@ export class AgyDriver extends AcpDriver<AgySession> {
     if (session.availableModels.length === 0) throw new AgyNoCatalog();
     const model = probe ? undefined : (options.model ?? profileModel(options.profile));
     if (model === undefined) return;
-    const target = agyVariant(model, options.effort, session.availableModels, session.defaultModelId) ?? model;
-    if (target !== session.currentModelId) await session.request(`model:${uuid()}`, "session/set_model", { sessionId: session.id(), modelId: target });
+    const target = agyVariant(model, options.effort, session.availableModels, session.defaultModelId);
+    if (target === null) {
+      throw new ModelUnsupportedError(`agy session/set_model: Unknown model ID: ${model}`, options.profile.id);
+    }
+    if (target !== session.currentModelId) {
+      try {
+        await session.request(`model:${uuid()}`, "session/set_model", { sessionId: session.id(), modelId: target });
+      } catch (error) {
+        const msg = (error as Error)?.message ?? String(error);
+        if (AGY_MODEL_UNSUPPORTED_RE.test(msg)) {
+          throw new ModelUnsupportedError(msg, options.profile.id);
+        }
+        throw error;
+      }
+    }
     session.currentModelId = target;
     session.model = agyBaseModel(model).model;
   }
 }
 
 export class AgySession extends AcpSession {
+  protected override stallMs(): number {
+    return AGY_STALL_MS;
+  }
+  protected override autoReopenOnStall(): boolean {
+    return true;
+  }
   /// What session/new or session/load said it offers.
   availableModels: string[] = [];
   /// The raw ACP `modelId` currently active in the process.
@@ -1013,6 +1257,8 @@ export class AgySession extends AcpSession {
   signInUntil: number | null = null;
   /// When the process opened on its borrowed sign-in (ms); null on a sign-in of this station's own or unknown.
   signInOpenedAt: number | null = null;
+  /// Profile id this session opened on (used to construct its explicit `CredentialLease`).
+  readonly profileId: string;
   private readonly agyDriver: AgyDriver;
   /// Per-process directory where `agy-stop-hook.mjs` writes `<conversationId>.json` (`fullyIdle`).
   #stateDir: string | null;
@@ -1033,11 +1279,24 @@ export class AgySession extends AcpSession {
   #closed = false;
   /// True once the underlying process has exited (distinct from handover/detach, which keep `#stateDir` alive).
   #exited = false;
+  /// Session workspace and shared workspace skills directory for refreshing `.agent/skills` hard links before each turn.
+  #cwd: string;
+  #skillsDir: string | undefined;
+  /// Profile home and empty temp cwd to clean up on dispose for `textOnly` sessions (null for normal sessions).
+  #textOnlyHome: string | null;
+  #textOnlyDir: string | null;
+  #textOnlyCleanup: Promise<void> | null = null;
 
   constructor(driver: AgyDriver, events: Events, options: OpenOptions, stateDir: string | null = null) {
-    super(driver, events, new KeptTranscript("agy", join(agyHome(options.profile.home), SESSIONS)));
+    const textOnly = options.textOnly === true;
+    super(driver, events, textOnly ? null : new KeptTranscript("agy", join(agyHome(options.profile.home), SESSIONS)));
+    this.profileId = options.profile.id;
     this.agyDriver = driver;
     this.#stateDir = stateDir;
+    this.#cwd = options.cwd;
+    this.#skillsDir = options.skills;
+    this.#textOnlyHome = textOnly ? options.profile.home : null;
+    this.#textOnlyDir = textOnly ? options.cwd : null;
   }
 
   /// Restores the per-process state directory discovered during crash recovery before `adopted()` reads it.
@@ -1195,11 +1454,34 @@ export class AgySession extends AcpSession {
     return super.exited(said, stderr);
   }
 
+  #cleanupTextOnly(): Promise<void> {
+    if (this.#textOnlyCleanup !== null) return this.#textOnlyCleanup;
+    const home = this.#textOnlyHome;
+    const dir = this.#textOnlyDir;
+    const id = this.sessionId;
+    if (home === null && dir === null) return Promise.resolve();
+    const targets: string[] = [];
+    if (dir !== null) targets.push(dir);
+    if (home !== null && id !== "" && SESSION_ID.test(id)) {
+      const cli = join(geminiDir(home), "antigravity-cli");
+      targets.push(
+        join(cli, "conversations", `${id}.db`),
+        join(cli, "conversations", `${id}.db-wal`),
+        join(cli, "conversations", `${id}.db-shm`),
+        join(cli, "annotations", `${id}.pbtxt`),
+        join(cli, "brain", id),
+      );
+    }
+    this.#textOnlyCleanup = Promise.all(targets.map((p) => rm(p, { recursive: true, force: true }).catch(() => {}))).then(() => undefined);
+    return this.#textOnlyCleanup;
+  }
+
   override async dispose() {
     this.#closed = true;
     this.#unwatchState();
     await super.dispose();
     await this.#removeStateDir();
+    await this.#cleanupTextOnly();
   }
 
   named(id: string) {
@@ -1245,29 +1527,37 @@ export class AgySession extends AcpSession {
     this.#holdingSince = this.#holding && typeof snapshot.holdingSince === "number" && Number.isFinite(snapshot.holdingSince) ? snapshot.holdingSince : null;
   }
 
+  /// Explicit credential lease bound to this Antigravity CLI process:
+  /// - borrowed sign-ins are `process_bound` (`isCredentialLeaseHotReloadable === false`) because `agy` never re-reads its token file;
+  /// - own sign-ins / API keys are `external` (`isCredentialLeaseHotReloadable === true`, `expiresAtMs: null`).
+  credentialLease(): CredentialLease {
+    if (this.signInUntil !== null) {
+      return processBoundCredentialLease(this.profileId, this.signInUntil, this.signInOpenedAt);
+    }
+    return externalCredentialLease(this.profileId);
+  }
+
   /// Its process's borrowed sign-in has less than AGY_LENT_RENEW_MS left: it takes no turn on it, but is ended and
   /// opened again before the next (on a token lent anew, `renewLent`). Without it a process kept warm for an hour ran
   /// out under every turn, which `agy` told only as "⚠ Agent execution terminated due to error." (1.5.9; its log said
   /// "oauth2: token expired and refresh token is not set"), no sign-in failure `auth_retry` answers: Office-Host-2,
   /// 2026-11-16, five chats failing every turn in 0.1 s.
   outlived() {
-    return this.signInUntil !== null && this.signInUntil - wall.now() < AGY_LENT_RENEW_MS;
+    return credentialLeaseNeedsEviction(this.credentialLease(), wall.now(), AGY_LENT_RENEW_MS);
   }
 
   /// When a turn ends on `AGY_TERMINATED` (1.5.8), whether its process's borrowed sign-in has already run out under the
-  /// turn (within AGY_LENT_EXPIRE_MARGIN_MS; 0 when taken up without a known expiry): `actor_run.mbt` then answers it
+  /// turn (within AGY_LENT_EXPIRE_MARGIN_MS; 0 when taken up without a known expiry): `stillfail-pion` then answers it
   /// as `auth`, ending the process and going on in a new one on a sign-in lent anew (`auth_retry`).
   signInExpired() {
-    return this.signInUntil !== null && this.signInUntil - wall.now() <= AGY_LENT_EXPIRE_MARGIN_MS;
+    return credentialLeaseExpired(this.credentialLease(), wall.now(), AGY_LENT_EXPIRE_MARGIN_MS);
   }
 
   /// Whether this process opened on a known borrowed sign-in, ran for at least AGY_LENT_MIN_RUN_MS, and that sign-in
   /// has now reached expiry: lets a long-running turn reopen on a newly lent token across multiple hourly expiries
   /// while stopping immediately on a broken login or severe clock skew.
   lentExpired() {
-    if (this.signInUntil === null || this.signInUntil <= 0 || this.signInOpenedAt === null) return false;
-    const now = wall.now();
-    return this.signInUntil - now <= AGY_LENT_EXPIRE_MARGIN_MS && now - this.signInOpenedAt >= AGY_LENT_MIN_RUN_MS;
+    return credentialLeaseLentExpired(this.credentialLease(), wall.now(), AGY_LENT_EXPIRE_MARGIN_MS, AGY_LENT_MIN_RUN_MS);
   }
 
   protected updated(update: Json, _owner: string | null) {
@@ -1290,15 +1580,31 @@ export class AgySession extends AcpSession {
     this.ending(id, answer);
   }
 
+  /// Refreshes hard-linked `.agent/skills/<name>/SKILL.md` entries before sending a turn so atomic renames to shared
+  /// skills never leave a warm Antigravity CLI session reading a stale inode.
+  override async prompt(text: string, options?: { resend?: boolean }) {
+    if (!this.turn.closed && !this.turn.busy && this.#skillsDir !== undefined) {
+      await refreshAgySkillLinks(this.#cwd, this.#skillsDir).catch(() => {});
+    }
+    return super.prompt(text, options);
+  }
+
   /// Into the running turn: Antigravity CLI immediately resolves the superseded prompt and finishes on the new one.
   async steer(text: string) {
+    if (!this.turn.closed && this.#skillsDir !== undefined) {
+      await refreshAgySkillLinks(this.#cwd, this.#skillsDir).catch(() => {});
+    }
     return this.promptTakeover(text);
   }
 
   /// Between turns, another model or thinking level is set in the running process, read from its next turn on.
   retune(options: OpenOptions) {
     if (this.turn.closed || this.turn.busy || this.sessionId === "" || this.outlived()) return false;
-    if (options.skills !== undefined) void agySkills(options.cwd, options.skills).catch(() => {});
+    this.#cwd = options.cwd;
+    if (options.skills !== undefined) {
+      this.#skillsDir = options.skills;
+      void agySkills(options.cwd, options.skills).catch(() => {});
+    }
     const model = options.model ?? profileModel(options.profile);
     if (model === undefined) return false;
     const target = agyVariant(model, options.effort, this.availableModels, this.defaultModelId);

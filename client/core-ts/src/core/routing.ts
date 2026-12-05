@@ -52,7 +52,7 @@ const PENDING = "new:";
 /// each is that session's (`#madeTo`), the page's own topic all along. `chat` and what is made of it (`chatJobs`,
 /// `chatSubchats`, `imageNear`) follow the key themselves (views.ts `pendingThread`); a topic of `TOPICS` named by `session` is one of
 /// the two (test/made-key.test.ts).
-export const OF_A_SESSION = new Set(["chatRow", "chatFeedback"]);
+export const OF_A_SESSION = new Set(["chatRow", "chatPeek", "chatFeedback"]);
 export const SESSION_FOLLOWS_KEY = new Set(["chat", "chatJobs", "chatSubchats", "imageNear"]);
 
 export class Router implements Source {
@@ -76,6 +76,9 @@ export class Router implements Source {
   start(topic: Topic): void {
     const owner = this.owners.find((o) => o.owns(topic));
     if (owner?.start) timed(`${topic.topic}.start`, () => owner.start!(topic));
+    if (topic.topic === "workspaceWays" && typeof topic.workspace === "string") {
+      this.#core.gitIdentity?.firstShow(topic.workspace);
+    }
     // Computed when it goes out: its first value now.
     this.#core.store.invalidate(topic);
   }

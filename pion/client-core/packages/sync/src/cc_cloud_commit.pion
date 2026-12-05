@@ -1,0 +1,1042 @@
+// Committing cloud `/v1/me` and `/v1/workspaces/<ws>`, refreshed tokens and session invalidation.
+
+import "base_codec"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// Single non-reentrant atomic Cloud `/v1/me` commit point:
+/// - Validates non-empty `me.sub` matches immutable `db_account_sub` BEFORE any mutation.
+/// - Rejects stale out-of-order responses (`req_seq <= cloud_commit_seq`).
+/// - Synthesizes the merged effective `account_doc("me")` JSON preserving newer `/v1/workspaces/<ws>`
+///   details/roles (`ws_commit_seq[ws] >= req_seq`) so `account.doc("me")` and `workspace` never disagree.
+/// - Executes ALL removed-workspace DDL drops + pending-rejoin DDL purges + merged `account_doc("me")` +
+///   `revoked` / `pending_purges` / `completed_purge_gen` / `station_bindings` inside ONE single SQLite
+///   `Burst::in_tx` transaction with ZERO blocking host I/O inside the critical section.
+/// - Role changes update `ws_roles` + `auth.bump_workspace(ws)` + `cred_epoch` (evicting cached creds &
+///   triggering `fresh=true` credential refresh).
+pub fn ClientCore::commit_cloud_me(
+  self : ClientCore,
+  me : CloudMe,
+  req_seq : Int64 = 0L,
+  now_ms : Int64 = 0L,
+  tombstone : Bool = false,
+  previous_workspaces : Option[Array[String]] = None,
+) -> Result[Bool, String] {
+  if me.sub.length() == 0 {
+    return Err("account_sub_mismatch: empty /v1/me sub")
+  }
+  if self.membership.is_unauthenticated() {
+    return Err("unauthenticated")
+  }
+  if self.membership.is_session_invalidated() {
+    return Err("session_invalidated")
+  }
+  // Pure account-binding validation: NEVER call `set_db_account_sub` or trigger host I/O here!
+  match self.db_account_sub {
+    None => return Err("account_sub_unbound: db account sub not bound")
+    Some(existing) => if existing != me.sub {
+      return Err("account_sub_mismatch: expected " + existing + ", got " + me.sub)
+    }
+  }
+  if !self.membership.can_commit_cloud_me(req_seq) {
+    return Ok(false)
+  }
+  match self.membership.enter_commit_guard() {
+    Err(msg) => return Err(msg)
+    Ok(_) => ()
+  }
+
+  let raw_me_ws_ids : Map[String, CloudWorkspaceRef] = Map::new()
+  for i in 0..<me.workspaces.length() {
+    raw_me_ws_ids.set(me.workspaces[i].id, me.workspaces[i])
+  }
+  let raw_me_ws_items : Map[String, base_codec::Json] = Map::new()
+  match base_codec::json_get(me.raw, "workspaces") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        let wid = j_str(xs[i], "id")
+        if wid.length() > 0 {
+          raw_me_ws_items.set(wid, xs[i])
+        }
+      }
+    }
+    _ => ()
+  }
+
+  // Collect all currently existing workspaces (SQLite `workspace` + `pending_purges` + active bindings).
+  let existing_ws : Array[String] = []
+  let existing_ws_rows : Map[String, base_codec::Json] = Map::new()
+  match store::list_workspaces(self.db) {
+    sql::SqlResult::Ok(rows) => {
+      for i in 0..<rows.length() {
+        let r = rows[i]
+        push_unique_str_cc(existing_ws, r.id)
+        match base_codec::json_parse(r.json) {
+          base_codec::JsonParseResult::Ok(j) => existing_ws_rows.set(r.id, j)
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  let pend_ws = self.membership.pending_purge_workspaces()
+  for i in 0..<pend_ws.length() {
+    push_unique_str_cc(existing_ws, pend_ws[i])
+  }
+  let known_ws = self.membership.known_workspaces()
+  for i in 0..<known_ws.length() {
+    let wid = known_ws[i]
+    if !self.membership.is_revoked(wid) {
+      push_unique_str_cc(existing_ws, wid)
+    }
+  }
+
+  match previous_workspaces {
+    Some(ids) => {
+      for id in existing_ws { push_unique_str_cc(ids, id) }
+      match store::get_account_doc(self.db, "me") {
+        sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+          base_codec::JsonParseResult::Ok(doc) => match base_codec::json_get(doc, "workspaces") {
+            Some(base_codec::Json::Arr(items)) => { for item in items { let id = j_str(item, "id"); if id != "" { push_unique_str_cc(ids, id) } } }
+            _ => ()
+          }
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+
+  // Classify removed workspaces (`to_drop`) and rejoined workspaces (`rejoin_pending` + `rejoined`).
+  let to_drop : Array[(String, Array[String])] = []
+  for i in 0..<existing_ws.length() {
+    let wid = existing_ws[i]
+    if raw_me_ws_ids.get(wid).is_none() && self.membership.should_apply_me_workspace(wid, req_seq) {
+      to_drop.push((wid, self.collect_stations_to_purge(wid)))
+    }
+  }
+  let rejoin_pending : Array[(String, Array[String])] = []
+  let rejoined : Array[String] = []
+  for i in 0..<me.workspaces.length() {
+    let wid = me.workspaces[i].id
+    if !self.membership.should_apply_me_workspace(wid, req_seq) {
+      continue
+    }
+    let was_pending = self.membership.has_pending_purge(wid)
+    let was_revoked = self.membership.is_revoked(wid)
+    if was_pending {
+      rejoin_pending.push((wid, self.collect_stations_to_purge(wid)))
+    }
+    if was_pending || was_revoked {
+      rejoined.push(wid)
+    }
+  }
+
+  // Synthesize merged effective `account_doc("me")` BEFORE mutating `workspace` rows so surviving
+  // newer detail workspaces (`ws_commit_seq[ws] >= req_seq`) retain their newer role/summary!
+  let effective_me_json = build_merged_effective_me_json(self.db, me, self.membership, req_seq)
+  let raw_json = base_codec::json_stringify(effective_me_json)
+  let eff_now = if now_ms > 0L { now_ms } else { self.rt.now() }
+
+  // Prepare `workspace` table summary upserts for workspaces where `should_apply_me_workspace(wid, req_seq)`
+  // so fresh DBs immediately show all workspaces after first `/v1/me` without overwriting newer details.
+  let ws_upserts : Array[(String, String)] = []
+  for i in 0..<me.workspaces.length() {
+    let wid = me.workspaces[i].id
+    if !self.membership.should_apply_me_workspace(wid, req_seq) {
+      continue
+    }
+    match raw_me_ws_items.get(wid) {
+      Some(me_item) => {
+        let existing_opt = if contains_str_ma(rejoined, wid) { None } else { existing_ws_rows.get(wid) }
+        let merged_row = merge_me_summary_into_workspace_row(existing_opt, me_item)
+        ws_upserts.push((wid, base_codec::json_stringify(merged_row)))
+      }
+      None => ()
+    }
+  }
+
+  let need_ddl = to_drop.length() > 0 || rejoin_pending.length() > 0
+  let opt_tables = if need_ddl {
+    match detect_existing_optional_tables(self.db) {
+      sql::SqlResult::Ok(ts) => ts
+      sql::SqlResult::Err(e) => {
+        // Fail-closed on schema probe error: latch `revoked` + `pending_purges` and purge memory
+        // for all removed / rejoin-pending workspaces before returning `Err`!
+        let latched_events : Array[(String, Array[String])] = []
+        for i in 0..<to_drop.length() {
+          let (wid, sts) = to_drop[i]
+          let _ = self.membership.latch_purge(wid, sts)
+          self.purge_workspace_memory(wid, sts)
+          let _ = self.membership.bump_cred_epoch(wid)
+          self.membership.clear_role(wid)
+          let _ = self.auth.bump_workspace_and_vault(wid)
+          latched_events.push((wid, sts))
+        }
+        for i in 0..<rejoin_pending.length() {
+          let (wid, sts) = rejoin_pending[i]
+          let _ = self.membership.latch_purge(wid, sts)
+          self.purge_workspace_memory(wid, sts)
+          let _ = self.membership.bump_cred_epoch(wid)
+          self.membership.clear_role(wid)
+          let _ = self.auth.bump_workspace_and_vault(wid)
+          latched_events.push((wid, sts))
+        }
+        if latched_events.length() > 0 {
+          let _ = self.membership.persist_pending_purges_sqlite(self.db)
+        }
+        self.membership.leave_commit_guard()
+        if latched_events.length() > 0 {
+          self.membership.enqueue_host_pending_purges_sync()
+          match self.on_workspace_dropped {
+            Some(cb) => {
+              for i in 0..<latched_events.length() {
+                cb(latched_events[i].0, latched_events[i].1)
+              }
+            }
+            None => ()
+          }
+        }
+        return Err(e.to_string())
+      }
+    }
+  } else {
+    []
+  }
+
+  // Snapshot membership state for atomic rollback on SQLite error.
+  let snap = self.membership.snapshot_for_tx()
+  let drop_op_gens : Array[(String, Int64, Array[String])] = []
+  let drop_plans : Array[Array[(String, Array[base_codec::Json])]] = []
+  for i in 0..<to_drop.length() {
+    let (wid, sts) = to_drop[i]
+    let og = self.membership.latch_purge(wid, sts)
+    drop_op_gens.push((wid, og, sts))
+    drop_plans.push(drop_workspace_sql_plan(wid, sts, optional_tables=opt_tables))
+    self.membership.unbind_workspace_stations(wid)
+    let _ = self.membership.complete_purge(wid, og)
+  }
+  for i in 0..<rejoin_pending.length() {
+    let (wid, sts) = rejoin_pending[i]
+    let og = self.membership.latch_purge(wid, sts)
+    drop_op_gens.push((wid, og, sts))
+    drop_plans.push(drop_workspace_sql_plan(wid, sts, optional_tables=opt_tables))
+    self.membership.unbind_workspace_stations(wid)
+    let _ = self.membership.complete_purge(wid, og)
+  }
+  for i in 0..<rejoined.length() {
+    let _ = self.membership.record_rejoin_completed_gen(rejoined[i])
+  }
+
+  let meta_changed = need_ddl || rejoined.length() > 0
+  let burst = sql::Burst::new(self.db)
+  let tx_res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for i in 0..<drop_plans.length() {
+      match run_drop_plan_in_burst(b, drop_plans[i]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    for i in 0..<ws_upserts.length() {
+      let (wid, wjson) = ws_upserts[i]
+      match b.run(sql_workspace_put(), params=[
+        base_codec::json_str(wid),
+        base_codec::json_str(wjson),
+        base_codec::json_int64(eff_now),
+      ]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    let written = if tombstone {
+      b.run("DELETE FROM account_doc WHERE name = ?", params=[base_codec::json_str("me")])
+    } else { b.run(sql_account_doc_put(), params=[
+      base_codec::json_str("me"),
+      base_codec::json_str(raw_json),
+      base_codec::json_int64(eff_now),
+    ]) }
+    match written {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    if meta_changed {
+      match self.membership.persist_meta_state_in_burst(b, include_bindings=need_ddl) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    sql::SqlResult::Ok(())
+  })
+
+  match tx_res {
+    sql::SqlResult::Err(e) => {
+      // Restore snapshot, re-latch failed drops/rejoin purges, purge their memory, and fail closed!
+      self.membership.restore_from_snapshot(snap)
+      for i in 0..<drop_op_gens.length() {
+        let (wid, og, sts) = drop_op_gens[i]
+        self.membership.restore_pending_purge(wid, og, sts)
+        self.purge_workspace_memory(wid, sts)
+        let _ = self.membership.bump_cred_epoch(wid)
+        self.membership.clear_role(wid)
+        let _ = self.auth.bump_workspace_and_vault(wid)
+      }
+      if drop_op_gens.length() > 0 {
+        let _ = self.membership.persist_pending_purges_sqlite(self.db)
+      }
+      self.membership.leave_commit_guard()
+      if drop_op_gens.length() > 0 {
+        self.membership.enqueue_host_pending_purges_sync()
+        match self.on_workspace_dropped {
+          Some(cb) => {
+            for i in 0..<drop_op_gens.length() {
+              cb(drop_op_gens[i].0, drop_op_gens[i].2)
+            }
+          }
+          None => ()
+        }
+      }
+      return Err(e.to_string())
+    }
+    sql::SqlResult::Ok(_) => ()
+  }
+
+  // SQLite transaction committed atomically! Now update in-memory caches, cred/auth gens, and roles.
+  let dropped_events : Array[(String, Array[String])] = []
+  for i in 0..<to_drop.length() {
+    let (wid, sts) = to_drop[i]
+    self.purge_workspace_memory(wid, sts)
+    let _ = self.membership.bump_cred_epoch(wid)
+    self.membership.clear_role(wid)
+    self.membership.clear_pending_auth_confirm(wid)
+    let _ = self.auth.bump_workspace_and_vault(wid)
+    dropped_events.push((wid, sts))
+  }
+  for i in 0..<rejoin_pending.length() {
+    let (wid, sts) = rejoin_pending[i]
+    self.purge_workspace_memory(wid, sts)
+    self.membership.clear_role(wid)
+    self.membership.clear_pending_auth_confirm(wid)
+    dropped_events.push((wid, sts))
+  }
+  let cred_refresh_ws : Array[String] = []
+  let ws_refresh_ws : Array[String] = []
+  for i in 0..<rejoined.length() {
+    let wid = rejoined[i]
+    self.membership.clear_pending_auth_confirm(wid)
+    let _ = self.membership.bump_cred_epoch(wid)
+    let _ = self.auth.bump_workspace_and_vault(wid)
+    push_unique_str_cc(cred_refresh_ws, wid)
+  }
+
+  // Role updates ONLY for workspaces where `should_apply_me_workspace(wid, req_seq)`:
+  // - Downgrade (`owner/admin -> member`, `owner -> admin`):
+  //   1. `required_epoch = membership.bump_cred_epoch(ws)`
+  //   2. `install_pending_auth_confirm(ws, next_auth_gen, required_epoch, boundary_seq)` BEFORE `auth.bump_workspace(ws)`!
+  //   3. `auth.bump_workspace(ws)` (so every boundary subscriber immediately sees the active gate!)
+  //   4. Trigger `on_credential_refresh(ws)` + `on_workspace_refresh(ws)` after leaving commit guard.
+  // - Upgrade (`member -> admin/owner`, `admin -> owner`): clear `PendingAuthConfirm` BEFORE `auth.bump_workspace(ws)`.
+  let paused_ws : Array[String] = []
+  let resumed_ws : Array[String] = []
+  for i in 0..<me.workspaces.length() {
+    let wref = me.workspaces[i]
+    if !self.membership.should_apply_me_workspace(wref.id, req_seq) {
+      continue
+    }
+    let was_rejoined = contains_str_ma(rejoined, wref.id)
+    if !was_rejoined {
+      match self.membership.role_of(wref.id) {
+        Some(prev_role) => {
+          if prev_role != wref.role && is_valid_workspace_role(wref.role) {
+            self.membership.set_role(wref.id, wref.role)
+            let req_ep = self.membership.bump_cred_epoch(wref.id)
+            if is_role_downgrade(prev_role, wref.role) {
+              let next_ag = (self.auth.workspace_auth_gen(wref.id) + 1).to_int64()
+              let alloc_seq = self.membership.next_cloud_seq()
+              let bseq = if req_seq > alloc_seq { req_seq } else { alloc_seq }
+              let _ = self.membership.install_pending_auth_confirm(
+                wref.id,
+                next_ag,
+                req_ep,
+                boundary_seq=bseq,
+              )
+              push_unique_str_cc(ws_refresh_ws, wref.id)
+              push_unique_str_cc(paused_ws, wref.id)
+            } else if is_role_upgrade(prev_role, wref.role) {
+              self.membership.clear_pending_auth_confirm(wref.id)
+              push_unique_str_cc(resumed_ws, wref.id)
+            }
+            let _ = self.auth.bump_workspace(wref.id)
+            push_unique_str_cc(cred_refresh_ws, wref.id)
+          } else if is_valid_workspace_role(wref.role) {
+            self.membership.set_role(wref.id, wref.role)
+          }
+        }
+        None => if is_valid_workspace_role(wref.role) { self.membership.set_role(wref.id, wref.role) }
+      }
+    } else if is_valid_workspace_role(wref.role) {
+      self.membership.set_role(wref.id, wref.role)
+    }
+  }
+
+  // Advance `cloud_commit_seq` and per-workspace `ws_commit_seq` monotonically (never regressing newer ws commits!).
+  self.membership.advance_cloud_me_seq(req_seq)
+  for i in 0..<me.workspaces.length() {
+    self.membership.advance_workspace_seq(me.workspaces[i].id, req_seq)
+  }
+  for i in 0..<existing_ws.length() {
+    self.membership.advance_workspace_seq(existing_ws[i], req_seq)
+  }
+  // [Codex P1-3] Any workspace still in `PendingAuthConfirm` with unconfirmed Cloud keys must
+  // trigger a fresh `/v1/workspaces/<ws>` fetch AFTER advancing `ws_commit_seq` so an earlier
+  // in-flight detail response rejected by the newer seq never strands Cloud confirmation.
+  for i in 0..<me.workspaces.length() {
+    let wid = me.workspaces[i].id
+    if self.membership.has_pending_auth_confirm(wid) &&
+    (!self.can_read_confirmed_key(wid, "workspace:" + wid) ||
+      !self.can_read_confirmed_key(wid, "stations:" + wid)) {
+      push_unique_str_cc(ws_refresh_ws, wid)
+    }
+  }
+
+  match self.membership.role_of(self.workspace) {
+    Some(r) => { self.viewer_role = r }
+    None => ()
+  }
+
+  self.membership.leave_commit_guard()
+
+  for i in 0..<paused_ws.length() {
+    self.pause_workspace_streams_if_unadmitted(paused_ws[i])
+  }
+  for i in 0..<resumed_ws.length() {
+    self.resume_workspace_streams(resumed_ws[i])
+  }
+
+  // Post-critical-section async host mirror & runtime callbacks.
+  if meta_changed {
+    self.membership.enqueue_host_pending_purges_sync()
+  }
+  match self.on_workspace_dropped {
+    Some(cb) => {
+      for i in 0..<dropped_events.length() {
+        cb(dropped_events[i].0, dropped_events[i].1)
+      }
+    }
+    None => ()
+  }
+  match self.on_credential_refresh {
+    Some(cb) => {
+      for i in 0..<cred_refresh_ws.length() {
+        cb(cred_refresh_ws[i])
+      }
+    }
+    None => ()
+  }
+  match self.on_workspace_refresh {
+    Some(cb) => {
+      for i in 0..<ws_refresh_ws.length() {
+        cb(ws_refresh_ws[i])
+      }
+    }
+    None => ()
+  }
+  Ok(true)
+}
+
+/// Single non-reentrant atomic Cloud `/v1/workspaces/<id>` commit point:
+/// - Rejects stale out-of-order responses (`req_seq <= ws_commit_seq[ws.id]` or `< cloud_commit_seq`).
+/// - Refuses writes into revoked or pending-purge workspaces (0 resurrection of stale data).
+/// - Validates all station addresses against `ws.id` BEFORE persisting.
+/// - Atomically persists `workspace(id)` row + canonical `station_bindings` in ONE SQLite tx.
+/// - On role change, updates `ws_roles`, bumps `auth.bump_workspace(ws)` + `cred_epoch`, and
+///   triggers `fresh=true` credential refresh.
+/// - Never older than the view held (`rev`, `sync/cloud.ts` `#took`'s `nextRev < heldRev`), a read's or a write's.
+/// - `full_read`: a whole `GET /v1/workspaces/<ws>` (`#took`'s `fullRead`). A write's answer (false) is not ordered
+///   by `req_seq` and moves no `ws_commit_seq` (its fence, `took_cloud_write`, and `rev` order it: no read or `/v1/me`,
+///   sent before or after the write, is held back by it), and where it lowers the viewer's role, or
+///   enters safe mode while a lowering is still unconfirmed, confirms nothing under the new `authGen` and has the
+///   workspace read whole (`core.ts` `syncWorkspaceAuth`'s `preconfirm`, `refreshWorkspace`).
+/// - The list the TypeScript core keeps beside the view (`workspace_pref` `station_memberships`, `db/docs.ts`
+///   `putWorkspace`) is let go of in the same transaction by a whole read, or where the viewer manages it no more.
+pub fn ClientCore::commit_cloud_workspace(
+  self : ClientCore,
+  ws : CloudWorkspace,
+  req_seq : Int64 = 0L,
+  now_ms : Int64 = 0L,
+  captured_cred_epoch : Int64 = 0L,
+  full_read : Bool = true,
+) -> Result[Bool, String] {
+  if self.membership.is_unauthenticated() {
+    return Err("unauthenticated")
+  }
+  if self.membership.is_session_invalidated() {
+    return Err("session_invalidated")
+  }
+  if full_read && !self.membership.can_commit_workspace(ws.id, req_seq) {
+    return Ok(false)
+  }
+  // Reject pre-boundary `/v1/workspaces/<ws>` responses captured under an older cred_epoch or seq
+  // while `PendingAuthConfirm` is active so stale pre-downgrade Cloud data never overwrites or confirms.
+  match self.membership.pending_auth_confirm_of(ws.id) {
+    Some(p) => {
+      if captured_cred_epoch > 0L && captured_cred_epoch < p.required_cred_epoch {
+        return Ok(false)
+      }
+      if req_seq > 0L && p.boundary_seq > 0L && req_seq <= p.boundary_seq {
+        return Ok(false)
+      }
+      if captured_cred_epoch <= 0L && (req_seq <= 0L || (p.boundary_seq > 0L && req_seq <= p.boundary_seq)) {
+        return Ok(false)
+      }
+    }
+    None => ()
+  }
+  // (never older than the view held, `#took`'s `nextRev < heldRev`)
+  if workspace_rev_older(store::get_workspace(self.db, ws.id), ws.raw) {
+    return Ok(false)
+  }
+  // Strictly validate EVERY station address belongs to `ws.id` BEFORE entering guard or writing SQLite!
+  for i in 0..<ws.stations.length() {
+    match resolve_station_for_workspace(ws.id, ws.stations[i].id) {
+      Err(msg) => return Err(msg)
+      Ok(_) => ()
+    }
+  }
+  match self.membership.enter_commit_guard() {
+    Err(msg) => return Err(msg)
+    Ok(_) => ()
+  }
+  if self.membership.has_pending_purge(ws.id) {
+    let drop_res = self.drop_workspace_locked(ws.id)
+    self.membership.leave_commit_guard()
+    self.membership.enqueue_host_pending_purges_sync()
+    match drop_res {
+      Err(msg) => return Err(msg)
+      Ok(dropped_sts) => {
+        match self.on_workspace_dropped {
+          Some(cb) => cb(ws.id, dropped_sts)
+          None => ()
+        }
+        return Ok(false)
+      }
+    }
+  }
+  if self.membership.is_revoked(ws.id) {
+    self.membership.leave_commit_guard()
+    return Ok(false)
+  }
+
+  // Detect cloud-reported Safe Mode transition when no local lock chain is loaded.
+  let mut prev_ws_row_exists = false
+  let mut prev_cloud_locked = false
+  match store::get_workspace(self.db, ws.id) {
+    sql::SqlResult::Ok(Some(row)) => {
+      prev_ws_row_exists = true
+      match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(pj) => {
+          prev_cloud_locked = j_bool(pj, "locked")
+        }
+        base_codec::JsonParseResult::Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  let next_cloud_locked = j_bool(ws.raw, "locked")
+  let has_local_lock = if ws.id == self.workspace {
+    self.lock_state.is_some()
+  } else {
+    match self.extra_locks.get(ws.id) {
+      Some(sl) => sl.lock_state.is_some()
+      None => false
+    }
+  }
+
+  // Determine viewer's effective role from `ws.raw.role` or matching member entry BEFORE SQLite tx
+  // so `account_doc("me")` is bidirectionally merged in the EXACT same atomic transaction!
+  let mut new_role = j_str(ws.raw, "role")
+  if new_role.length() == 0 {
+    for i in 0..<ws.members.length() {
+      let m = ws.members[i]
+      let sub_match = self.viewer_sub.length() > 0 && m.sub == self.viewer_sub
+      let email_match = self.viewer_marks.me.length() > 0 && m.email == self.viewer_marks.me
+      if sub_match || email_match {
+        new_role = m.role
+        break
+      }
+    }
+  }
+  let merged_role_opt : Option[String] = if is_valid_workspace_role(new_role) {
+    Some(new_role)
+  } else {
+    self.membership.role_of(ws.id)
+  }
+  let merged_me_json_opt : Option[String] = match store::get_account_doc(self.db, "me") {
+    sql::SqlResult::Ok(Some(me_raw)) => match base_codec::json_parse(me_raw) {
+      base_codec::JsonParseResult::Ok(me_doc) => match merge_workspace_detail_into_me_json(me_doc, ws, merged_role_opt) {
+        Some(updated_me) => Some(base_codec::json_stringify(updated_me))
+        None => None
+      }
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    _ => None
+  }
+
+  let snap = self.membership.snapshot_for_tx()
+  for i in 0..<ws.stations.length() {
+    let _ = self.membership.bind_station_checked(ws.id, ws.stations[i].id)
+  }
+  let eff_now = if now_ms > 0L { now_ms } else { self.rt.now() }
+  let raw_json = base_codec::json_stringify(ws.raw)
+  let kept_goes = full_read || !(merged_role_opt == Some("owner") || merged_role_opt == Some("admin"))
+  let burst = sql::Burst::new(self.db)
+  let tx_res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match b.run(sql_workspace_put(), params=[
+      base_codec::json_str(ws.id),
+      base_codec::json_str(raw_json),
+      base_codec::json_int64(eff_now),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    match merged_me_json_opt {
+      Some(me_str) => match b.run(sql_account_doc_put(), params=[
+        base_codec::json_str("me"),
+        base_codec::json_str(me_str),
+        base_codec::json_int64(eff_now),
+      ]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+      None => ()
+    }
+    if kept_goes {
+      match b.run(store::sql_pref_delete(), params=[base_codec::json_str(ws.id), base_codec::json_str("station_memberships")]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    self.membership.persist_station_bindings_in_burst(b)
+  })
+  match tx_res {
+    sql::SqlResult::Err(e) => {
+      self.membership.restore_from_snapshot(snap)
+      self.membership.leave_commit_guard()
+      return Err(e.to_string())
+    }
+    sql::SqlResult::Ok(_) => ()
+  }
+  // (a write's answer is ordered by its fence and `rev`, never by a seq: it moves none, so a read sent before it and
+  // answered after it is still taken where it is newer)
+  if full_read {
+    self.membership.advance_workspace_seq(ws.id, req_seq)
+  } else if req_seq > 0L {
+    // (a `/v1/me` sent before the write says nothing of its workspace over it, `should_apply_me_workspace`)
+    self.membership.advance_workspace_write_seq(ws.id, req_seq)
+  }
+
+  let mut role_changed = false
+  let mut downgraded = false
+  let mut upgraded = false
+  if is_valid_workspace_role(new_role) {
+    match self.membership.role_of(ws.id) {
+      Some(prev_role) => {
+        if prev_role != new_role {
+          self.membership.set_role(ws.id, new_role)
+          role_changed = true
+          if is_role_downgrade(prev_role, new_role) {
+            downgraded = true
+          } else if is_role_upgrade(prev_role, new_role) {
+            upgraded = true
+          }
+        }
+      }
+      None => self.membership.set_role(ws.id, new_role)
+    }
+    if ws.id == self.workspace {
+      self.viewer_role = new_role
+    }
+  }
+  let enter_safe_cloud = prev_ws_row_exists && !has_local_lock && !prev_cloud_locked && next_cloud_locked
+  let exit_safe_cloud = prev_ws_row_exists && !has_local_lock && prev_cloud_locked && !next_cloud_locked
+  let mut confirm_cloud_after = false
+  let mut pause_streams_after = false
+  let mut resume_streams_after = false
+  let mut re_fetch_ws_after = false
+  if downgraded || enter_safe_cloud {
+    // (`core.ts` `syncWorkspaceAuth`: a whole read pre-confirms; a write's answer only where it lowers no role and no
+    // lowering before it is still unconfirmed, else nothing and the workspace read whole)
+    let preconfirm = full_read ||
+    (
+      !downgraded &&
+      (match self.membership.pending_auth_confirm_of(ws.id) {
+        None => true
+        Some(p) => p.confirmed_keys.get("workspace:" + ws.id).is_some() && p.confirmed_keys.get("stations:" + ws.id).is_some()
+      })
+    )
+    let req_ep = self.membership.bump_cred_epoch(ws.id)
+    let next_ag = (self.auth.workspace_auth_gen(ws.id) + 1).to_int64()
+    let alloc_seq = self.membership.next_cloud_seq()
+    let bseq = if req_seq > alloc_seq { req_seq } else { alloc_seq }
+    // Aligned with `cloud.ts:1432-1436`: this full `/v1/workspaces/<ws>` response IS the
+    // authoritative post-downgrade workspace view, so pre-confirm `workspace:<ws>` & `stations:<ws>`
+    // while keeping ALL station keys gated until `admitted_cred_epoch >= required_cred_epoch`!
+    // A write's answer lowering a role is not: nothing confirmed under the new gen, the workspace read whole.
+    let _ = self.membership.install_pending_auth_confirm(
+      ws.id,
+      next_ag,
+      req_ep,
+      boundary_seq=bseq,
+      preconfirm_keys=if preconfirm { ["workspace:" + ws.id, "stations:" + ws.id] } else { [] },
+    )
+    if !preconfirm {
+      re_fetch_ws_after = true
+    }
+    let _ = self.auth.bump_workspace(ws.id)
+    role_changed = true
+    pause_streams_after = true
+  } else if upgraded {
+    self.membership.clear_pending_auth_confirm(ws.id)
+    let _ = self.membership.bump_cred_epoch(ws.id)
+    let _ = self.auth.bump_workspace(ws.id)
+    resume_streams_after = true
+  } else if exit_safe_cloud {
+    let next_ag = (self.auth.workspace_auth_gen(ws.id) + 1).to_int64()
+    let keep_pending = self.membership.exit_safe_mode_pending_auth(ws.id, next_ag)
+    let _ = self.auth.bump_workspace(ws.id)
+    if keep_pending {
+      re_fetch_ws_after = true
+    } else {
+      resume_streams_after = true
+    }
+  } else if role_changed {
+    let _ = self.membership.bump_cred_epoch(ws.id)
+    let _ = self.auth.bump_workspace(ws.id)
+  } else if self.membership.has_pending_auth_confirm(ws.id) {
+    confirm_cloud_after = true
+  }
+  self.membership.leave_commit_guard()
+  if pause_streams_after {
+    self.pause_workspace_streams_if_unadmitted(ws.id)
+  }
+  if resume_streams_after {
+    self.resume_workspace_streams(ws.id)
+  }
+  if pause_streams_after || resume_streams_after {
+    self.wake_paused_stations_on_lock_change(ws.id)
+  }
+  if re_fetch_ws_after {
+    match self.on_workspace_refresh {
+      Some(cb) => cb(ws.id)
+      None => ()
+    }
+    self.refresh_workspace_stations_if_admitted(ws.id)
+  }
+  if confirm_cloud_after {
+    let cur_ag = self.auth.workspace_auth_gen(ws.id).to_int64()
+    let _ = self.confirm_cloud_auth_key(
+      ws.id,
+      "workspace:" + ws.id,
+      cur_ag,
+      req_seq=req_seq,
+      captured_cred_epoch=captured_cred_epoch,
+    )
+    let _ = self.confirm_cloud_auth_key(
+      ws.id,
+      "stations:" + ws.id,
+      cur_ag,
+      req_seq=req_seq,
+      captured_cred_epoch=captured_cred_epoch,
+    )
+  }
+  if !pause_streams_after && !resume_streams_after && self.has_paused_station_in_workspace(ws.id) {
+    self.wake_paused_stations_on_lock_change(ws.id)
+  }
+  if role_changed {
+    match self.on_credential_refresh {
+      Some(cb) => cb(ws.id)
+      None => ()
+    }
+  }
+  // (its stations may have changed, one taken out: what is pending of the person's own lock brought as they stand now,
+  // `stationsChanged`)
+  self.personal_stations_changed()
+  // (its stations known now: those to wait behind the workspace in view said to wait before anything reads them)
+  self.stations_known(ws.id)
+  // (the view saying how far the cloud's lock went: read as `read` reads it, `readSaid`, the stations then the cloud)
+  match base_codec::json_get(ws.raw, "lock") {
+    // (`cloudSays`: any `lock` the view has, `null` too, says how far: its hash, else none)
+    Some(l) => self.read_lock_said(ws.id, match proto_str(l, "hash") { Some(h) => h; None => "" })
+    None => ()
+  }
+  Ok(true)
+}
+
+/// Apply rotated OAuth tokens for `sub`, conditioned on `(sub, expected_session, expected_refresh)`
+/// so a stale refresh response NEVER overwrites a newer re-login or rotated refresh token!
+/// Persists ALL accounts with TS `accounts.ts:50` `"access_expires"` (epoch seconds) and `"session"` IDs.
+/// NEVER bumps station `cred_epoch` (Cloud OAuth tokens and station mesh credentials are decoupled!).
+pub fn ClientCore::apply_refreshed_tokens(
+  self : ClientCore,
+  sub : String,
+  tokens : RefreshedTokens,
+  expected_session : Option[String] = None,
+  expected_refresh : Option[String] = None,
+) -> Result[String, String] {
+  match expected_session {
+    Some(es) => if es.length() > 0 {
+      let cur_sess = match self.account_sessions.get(sub) { Some(s) => s; None => "" }
+      if cur_sess != es {
+        return Err("stale_session")
+      }
+    }
+    None => ()
+  }
+  match expected_refresh {
+    Some(er) => if er.length() > 0 {
+      let mut found = false
+      for i in 0..<self.auth_store.accounts.length() {
+        if self.auth_store.accounts[i].sub == sub {
+          found = true
+          if self.auth_store.accounts[i].refresh != er {
+            return Err("stale_refresh")
+          }
+          break
+        }
+      }
+      if !found {
+        return Err("signed_out")
+      }
+    }
+    None => ()
+  }
+  match self.auth_store.complete_refresh(
+    sub,
+    tokens.access,
+    tokens.refresh,
+    tokens.access_expires,
+    new_name=tokens.name,
+  ) {
+    Err(e) => Err(e)
+    Ok(access) => {
+      let persisted = serialize_stored_accounts(self.auth_store.accounts, sessions=Some(self.account_sessions))
+      match self.on_accounts_persisted {
+        Some(hook) => match hook(persisted) {
+          Err(msg) => return Err(msg)
+          Ok(_) => ()
+        }
+        None => ()
+      }
+      let _ = store::put_account_doc(
+        self.db,
+        "accounts",
+        base_codec::json_stringify(views::project_accounts_topic(self.auth_store)),
+      )
+      Ok(access)
+    }
+  }
+}
+
+/// Handle permanent refresh failure (`401` / `invalid_grant` / session expired), strictly conditioned
+/// on `(sub, expected_session, expected_refresh)` so a stale 401 from an old session NEVER kicks out
+/// a newer re-login or rotated session!
+/// Returns `true` if `sub` was actually invalidated, `false` if skipped as stale.
+pub fn ClientCore::invalidate_session(
+  self : ClientCore,
+  sub : String,
+  expected_session : Option[String] = None,
+  expected_refresh : Option[String] = None,
+  persist_accounts : Bool = true,
+) -> Bool {
+  match expected_session {
+    Some(es) => if es.length() > 0 {
+      let cur_sess = match self.account_sessions.get(sub) { Some(s) => s; None => "" }
+      if cur_sess != es {
+        return false
+      }
+    }
+    None => ()
+  }
+  match expected_refresh {
+    Some(er) => if er.length() > 0 {
+      let mut matches = false
+      for i in 0..<self.auth_store.accounts.length() {
+        if self.auth_store.accounts[i].sub == sub {
+          if self.auth_store.accounts[i].refresh == er {
+            matches = true
+          }
+          break
+        }
+      }
+      if !matches {
+        return false
+      }
+    }
+    None => ()
+  }
+  let _ = self.auth_store.fail_refresh(sub, 401, lang=self.lang)
+  self.account_sessions.remove(sub)
+  let affects_active_db = match self.db_account_sub {
+    Some(active) => active == sub
+    None => true
+  }
+  if affects_active_db {
+    match self.on_session_invalidated {
+      Some(cb) => cb(sub)
+      None => ()
+    }
+    self.membership.mark_session_invalidated()
+    if self.auth_store.accounts.length() == 0 {
+      self.membership.set_unauthenticated(true)
+    }
+    self.stop()
+    self.events.reset_state()
+    let eks = self.extra_events.keys()
+    for i in 0..<eks.length() {
+      match self.extra_events.get(eks[i]) {
+        Some(ev) => ev.reset_state()
+        None => ()
+      }
+    }
+    // Always scrub outbound frames and account-scoped registries on active account 401
+    // (whether sibling accounts remain or not!).
+    self.clear_account_scoped_runtime_state()
+    let _ = self.auth.bump_all()
+  }
+  if persist_accounts {
+    let persisted = serialize_stored_accounts(self.auth_store.accounts, sessions=Some(self.account_sessions))
+    match self.on_accounts_persisted {
+      Some(hook) => { let _ = hook(persisted) }
+      None => ()
+    }
+  }
+  let _ = store::put_account_doc(
+    self.db,
+    "accounts",
+    base_codec::json_stringify(views::project_accounts_topic(self.auth_store)),
+  )
+  true
+}
+
+pub fn station_workspace_prefix(addr : String) -> String {
+  match addr.index_of("/") {
+    idx if idx > 0 => addr.slice(0, idx)
+    _ => ""
+  }
+}
+
+/// What a cloud write was asked under, taken just before it goes (`core.ts` `env.cloud`'s and `execute.ts`'
+/// `preReadGen`): the workspace its path names, that workspace's `authGen` and credential epoch, a commit seq of
+/// its own and the account's turn, so the view it answers with is held only where none of them moved.
+pub struct CloudWriteFence {
+  pub ws : String
+  pub read_gen : Int
+  pub cred_epoch : Int64
+  pub req_seq : Int64
+  pub account_epoch : Int64
+}
+
+/// The fence of a cloud write about to go to `path` (`ws` empty where its path names no workspace).
+pub fn ClientCore::cloud_write_fence(self : ClientCore, path : String) -> CloudWriteFence {
+  match cloud_op_workspace_of(path) {
+    Some(ws) if ws.length() > 0 =>
+    CloudWriteFence::{
+      ws: ws,
+      read_gen: self.auth.workspace_auth_gen(ws),
+      cred_epoch: self.membership.cred_epoch_of(ws),
+      req_seq: self.membership.next_cloud_seq(),
+      account_epoch: self.account_epoch,
+    }
+    _ => CloudWriteFence::{ ws: "", read_gen: 0, cred_epoch: 0L, req_seq: 0L, account_epoch: self.account_epoch }
+  }
+}
+
+/// Whether `next` is older than the view `held` holds (`rev`; either saying none, not older).
+fn workspace_rev_older(held : sql::SqlResult[Option[store::WorkspaceRow]], next : base_codec::Json) -> Bool {
+  let rev_of = fn(j : base_codec::Json) -> Option[Int64] {
+    match base_codec::json_get(j, "rev") {
+      Some(base_codec::Json::Num(_, _)) => Some(j_int64(j, "rev"))
+      _ => None
+    }
+  }
+  let was = match held {
+    sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(j) => rev_of(j)
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    _ => None
+  }
+  match (was, rev_of(next)) {
+    (Some(w), Some(n)) => n < w
+    _ => false
+  }
+}
+
+/// A workspace's view as a write of this device's answered with it, held at once (`sync/cloud.ts` `#took`, not a
+/// full read): only for the workspace `f` was taken of, while the account's turn and that workspace's `authGen`
+/// stand; never stamped with
+/// `station_memberships` of its own (a write's answer is not a full read: those it says are dropped, the ones held
+/// kept while the viewer manages the workspace, and the TypeScript core's beside it let go of where it does not,
+/// `db/docs.ts` `putWorkspace`, in the commit's own transaction); then committed as a write's answer
+/// (`commit_cloud_workspace` with `full_read` false: never older than the view held, not held back by a read or
+/// `/v1/me` that went in while it was on its way, refused by a `PendingAuthConfirm` that came after `f` was taken as
+/// a read from before is, by `f`'s seq and credential epoch, and moving no seq, so it never holds back a read or
+/// `/v1/me` sent before or after the write). `Ok(true)` once held.
+pub fn ClientCore::took_cloud_write(
+  self : ClientCore,
+  f : CloudWriteFence,
+  view : base_codec::Json,
+  now_ms : Int64 = 0L,
+) -> Result[Bool, String] {
+  if f.ws.length() == 0 || self.account_epoch != f.account_epoch || self.auth.workspace_auth_gen(f.ws) != f.read_gen {
+    return Ok(false)
+  }
+  let held = match store::get_workspace(self.db, f.ws) {
+    sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(j) => Some(j)
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    _ => None
+  }
+  let role = match base_codec::json_get(view, "role") {
+    Some(base_codec::Json::Str(r)) => r
+    _ => match held {
+      Some(h) => match base_codec::json_get(h, "role") {
+        Some(base_codec::Json::Str(r)) => r
+        _ => self.membership.role_of(f.ws).unwrap_or("")
+      }
+      None => self.membership.role_of(f.ws).unwrap_or("")
+    }
+  }
+  let manages = role == "owner" || role == "admin"
+  let kept = if manages {
+    match held {
+      Some(h) => base_codec::json_get(h, "station_memberships")
+      None => None
+    }
+  } else {
+    None
+  }
+  let fields : Array[(String, base_codec::Json)] = []
+  match view {
+    base_codec::Json::Obj(fs) => {
+      for i in 0..<fs.length() {
+        if fs[i].0 != "station_memberships" {
+          fields.push(fs[i])
+        }
+      }
+    }
+    _ => return Err("malformed workspace: root must be object")
+  }
+  match kept {
+    Some(sm) => fields.push(("station_memberships", sm))
+    None => ()
+  }
+  let w = match parse_cloud_workspace_strict(base_codec::json_obj(fields), f.ws) {
+    Err(msg) => return Err(msg)
+    Ok(w) => w
+  }
+  self.commit_cloud_workspace(w, req_seq=f.req_seq, now_ms=now_ms, captured_cred_epoch=f.cred_epoch, full_read=false)
+}

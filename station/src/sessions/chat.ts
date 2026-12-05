@@ -70,8 +70,17 @@ export type InboundMessage = {
 export type ModelChoice = { runtime: string; model: string | null };
 
 /// A file shared with a message, as the platform holds it. `url`: where its bytes are; null where the platform keeps
-/// them back (a file over a free workspace's limit, a deleted one).
-export type InboundFile = { id: string; name: string; size: number; url: string | null };
+/// them back (a file over a free workspace's limit, a deleted one). `thumbUrl`: platform-hosted thumbnail or video
+/// poster URL (when the platform provides one separately from the original file); `width`/`height`: intrinsic pixels.
+export type InboundFile = {
+  id: string;
+  name: string;
+  size: number;
+  url: string | null;
+  thumbUrl?: string | null;
+  width?: number | null;
+  height?: number | null;
+};
 
 /// What a platform tells the station: a new message, an edit, or a request to stop a bot's current turn (deletes are not
 /// taken: the station keeps what was said).
@@ -137,6 +146,8 @@ export interface ChatSurface {
   /// How a new session's link is said as it starts (null: it is not said: Feishu's status card has it); absent: Slack's
   /// `<url|label>`.
   sessionLink?(url: string, label: string): string | null;
+  /// Comma-managed memory for a Comma Task thread on this surface, or null when not managed by Comma.
+  taskMemory?(threadTs: string): { mode: "comma"; content: string } | null;
   /// A shared file's bytes, as the bot may read them; throws where it may not (a Slack app without files:read).
   download?(file: InboundFile): Promise<Uint8Array>;
   /// The files of an `api` answer.
@@ -177,7 +188,7 @@ export interface ChatSurface {
   /// Starts a conversation in one of its places with `message`, as the station: the thread it is from now on. `title`:
   /// what the conversation is called where the platform names one (a group space's topic). `files` and `card`: as a
   /// post's, where the platform takes them in a conversation's first message (Feishu's: an agent's chat_post to a chat).
-  begin?(channel: string, message: string, title?: string, files?: Attachment[], card?: Json | null): Promise<{ thread: ThreadRef; ts: string }>;
+  begin?(channel: string, message: string, title?: string, files?: Attachment[], card?: Json | null): Promise<{ thread: ThreadRef; ts: string; joined?: boolean }>;
   /// Changes a message the bot posted to `message`, when it fits in one message; false, with nothing changed, when it
   /// does not.
   edit?(thread: ThreadRef, ts: string, message: string): Promise<boolean>;

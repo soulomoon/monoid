@@ -6,14 +6,14 @@ import { createServer as httpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbStationBinary } from "./mb-harness.ts";
+import { NO_STATION, mbStationBinary } from "./mb-harness.ts";
 import type { Held } from "../src/vault/keeper.ts";
-import { Proxy } from "../src/vault/proxy.ts";
+import { Proxy } from "../src/secret-run/proxy.ts";
 import { runWith } from "../src/vault/run.ts";
-import { makeCa, makeLeaf, pem } from "../src/vault/x509.ts";
+import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 
 const binary = mbStationBinary();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here" : false;
+const skip = binary === null ? NO_STATION : false;
 
 function readBody(req: IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -113,7 +113,7 @@ function execReaderAdmin(argv: string[], env: Record<string, string | undefined>
   });
 }
 
-test("stillfail-reader admin matches admin-cli.ts across commands, filters, guards, and redaction", { skip }, async () => {
+test("the station's admin matches admin-cli.ts across commands, filters, guards, and redaction", { skip }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sf-mb-admin-cli-"));
   const mock = await startMockCloud();
   try {
@@ -204,7 +204,7 @@ test("stillfail-reader admin matches admin-cli.ts across commands, filters, guar
   }
 });
 
-test("stillfail-reader admin works end-to-end through vault Proxy + runWith(mode: proxy) without leaking plaintext key", { skip }, async () => {
+test("the station's admin works end-to-end through vault Proxy + runWith(mode: proxy) without leaking plaintext key", { skip }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "sf-mb-admin-cli-proxy-"));
   const dataDir = join(dir, "data");
   const realKey = "sfa_real_vault_secret_token_9876543210abcdef";

@@ -1,4 +1,4 @@
-// The station's endpoint kept by the MoonBit front (station/mb's src/front/mesh.mbt) instead of this process: what
+// The station's endpoint kept by the reader's front (stillfail-pion) instead of this process: what
 // `Mesh.bind` gives is asked of it on its Unix socket, a JSON object a line both ways, and each stream comes as a Unix
 // socket of its own to this process's (its head the connection's id and the stream's), carried by the front's shell between iroh and
 // that socket (client/shell's `istream.pipe`), those the other end opens given as they come: what comes as frames, a length (4 bytes, big-endian) then the bytes, its
@@ -58,6 +58,18 @@ async function sweepStreams(dir: string): Promise<void> {
   }
 }
 
+/// Listen backlog for the Unix socket the mesh front delivers streams onto (matches client/shell's UNIX_LISTEN_BACKLOG).
+export const STREAMS_LISTEN_BACKLOG = 1024;
+
+/// Local front-to-Node Unix stream handoff failed (e.g. accept backlog transiently full during a main-thread stall).
+/// Distinct from a remote QUIC stream timeout so `peerCall` does not blame or close a healthy peer connection.
+export class LocalStreamHandoffError extends Error {
+  constructor(detail?: string) {
+    super(detail ? `local mesh stream handoff failed: ${detail}` : "local mesh stream handoff failed");
+    this.name = "LocalStreamHandoffError";
+  }
+}
+
 /// One process's link to the front: its asks and answers, and the streams it is given.
 export class Front {
   meshScopes: MeshScopeView[] | null = null;
@@ -69,6 +81,7 @@ export class Front {
   readonly #asked = new Map<number, { resolve(v: any): void; reject(e: Error): void }>();
   /// Streams whose socket came before what asked for them was answered, and asks answered before their socket came.
   readonly #sockets = new Map<number, { conn: number; socket: Socket; carry: Buffer }>();
+  readonly #failedSockets = new Map<number, { conn: number; error: string }>();
   readonly #wanted = new Map<number, { conn: number; resolve(s: { socket: Socket; carry: Buffer }): void; reject(e: Error): void }>();
   /// The streams each connection's other end opened, in the order it opened them, till they are taken (`acceptBi`).
   readonly #incoming = new Map<number, Incoming>();
@@ -94,12 +107,25 @@ export class Front {
     createInterface({ input: control })
       .on("error", end)
       .on("line", (line) => {
-        let said: { id: number; ok?: unknown; error?: string; event?: string; scopes?: MeshScopeView[] };
+        let said: { id: number; ok?: unknown; error?: string; event?: string; scopes?: MeshScopeView[]; stream?: number; conn?: number };
         try { said = JSON.parse(line); }
         catch { return void log.warn("mesh", "the front said what is not JSON", { line: line.slice(0, 200) }); }
         if (said.event === "meshScopes" && Array.isArray(said.scopes) && said.scopes.length <= 32) {
           this.meshScopes = said.scopes;
           this.onMeshScopes?.(said.scopes);
+          return;
+        }
+        if (said.event === "streamNotHanded" && typeof said.stream === "number") {
+          const detail = typeof said.error === "string" ? said.error : "";
+          const conn = typeof said.conn === "number" ? said.conn : -1;
+          const wanted = this.#wanted.get(said.stream);
+          if (wanted) {
+            this.#wanted.delete(said.stream);
+            wanted.reject(new LocalStreamHandoffError(detail));
+          } else if (!this.#forgotten.has(conn)) {
+            this.#failedSockets.set(said.stream, { conn, error: detail });
+            if (this.#failedSockets.size > 1024) this.#failedSockets.delete(this.#failedSockets.keys().next().value!);
+          }
           return;
         }
         const asked = this.#asked.get(said.id);
@@ -119,8 +145,8 @@ export class Front {
     await rm(streamsPath, { force: true });
     await sweepStreams(dirname(socket));
     const server = createServer({ allowHalfOpen: true });
-    // what the front gives this process its streams on
-    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(streamsPath, () => resolve())); // a Unix socket, by its path
+    // what the front gives this process its streams on (explicit backlog avoids Node's default 511 cap when somaxconn is raised)
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen({ path: streamsPath, backlog: STREAMS_LISTEN_BACKLOG }, () => resolve())); // a Unix socket, by its path
     // (the front not reached: what was listened on for its streams is let go, not left open for each try)
     const control = await new Promise<Socket>((resolve, reject) => {
       const s = connect(socket);
@@ -153,6 +179,7 @@ export class Front {
 
   /// A connection gone: the streams it had and nobody took with it, plus half-open sockets still on its side.
   forget(conn: number) {
+    if (this.#gone) return;
     this.#forgotten.add(conn);
     if (this.#forgotten.size > 1024) this.#forgotten.delete(this.#forgotten.values().next().value!);
     this.#incoming.get(conn)?.end();
@@ -172,6 +199,10 @@ export class Front {
       this.#sockets.delete(id);
       s.socket.destroy();
     }
+    for (const [id, f] of this.#failedSockets) {
+      if (f.conn !== conn) continue;
+      this.#failedSockets.delete(id);
+    }
   }
 
   /// The socket of stream `id`, once it came.
@@ -180,6 +211,11 @@ export class Front {
     if (came) {
       this.#sockets.delete(id);
       return Promise.resolve({ socket: came.socket, carry: came.carry });
+    }
+    const failed = this.#failedSockets.get(id);
+    if (failed) {
+      this.#failedSockets.delete(id);
+      return Promise.reject(new LocalStreamHandoffError(failed.error));
     }
     if (this.#gone) return Promise.reject(this.#gone);
     if (this.#forgotten.has(conn)) return Promise.reject(new Error("the connection is closed"));
@@ -190,6 +226,7 @@ export class Front {
     this.#open.add(socket);
     socket.once("close", () => this.#open.delete(socket));
     let head = Buffer.alloc(0);
+    const earlyEnd = () => socket.destroy();
     const first = (data: Buffer) => {
       head = Buffer.concat([head, data]);
       // The connection's id and the stream's, then 1 (one this process opened), 0 (the other end's, from a front
@@ -197,6 +234,7 @@ export class Front {
       // one the front answers itself (client/shell `conn.hand`'s `routes`), told so it is not waited for.
       if (head.length < 17 || ((head[16] === 2 || head[16] === 3) && head.length < 25)) return;
       socket.off("data", first);
+      socket.off("end", earlyEnd);
       socket.pause();
       const conn = Number(head.readBigUInt64BE(0));
       const id = Number(head.readBigUInt64BE(8));
@@ -226,6 +264,7 @@ export class Front {
       } else this.#sockets.set(id, { conn, socket: came.socket, carry: came.carry });
     };
     socket.on("data", first);
+    socket.once("end", earlyEnd);
     socket.on("error", () => {});
   }
 
@@ -244,6 +283,7 @@ export class Front {
     this.#connSockets.clear();
     this.#forgotten.clear();
     this.#sockets.clear();
+    this.#failedSockets.clear();
     this.#server.close();
     void rm(this.streamsPath, { force: true });
   }
@@ -256,40 +296,52 @@ export class Front {
 
 type Came = { socket: Socket; carry: Buffer; id: number };
 
-/// What a connection's other end opened, taken in turn in the order it opened them; none once the connection is gone.
-/// The front hands each stream on a socket of its own, so they come here in any order: one with its index (`index`)
-/// waits for those before it (a device opens its credential stream first and its requests at once after it, which
-/// taken first were refused as a credential, 2026-11-13). One from a front before the index goes as it came.
+/// What a connection's other end opened, delivered so stream 0 (credential/control) always comes first; none once
+/// the connection is gone. The front hands each stream on a socket of its own, so they come here in any order:
+/// streams with `index > 0` wait only until stream 0 is given or skipped (a device opens its credential stream first
+/// and its requests at once after it, which taken first were refused as a credential, 2026-11-13). Once stream 0 is
+/// done, later streams are delivered immediately without head-of-line blocking behind a missing or stalled index.
+/// One from a front before the index goes as it came.
 export class Incoming {
   readonly #came: Came[] = [];
-  /// Those that came before one opened ahead of them, by index; the index the next to be taken has.
-  readonly #early = new Map<number, Came | null>();
-  #nextIndex = 0;
+  /// Streams (`index > 0`) that arrived before stream 0, by index.
+  readonly #early = new Map<number, Came>();
+  #firstDone = false;
   #taker: ((s: Came | null) => void) | null = null;
   #ended = false;
 
   give(s: Came & { index?: number }) {
     if (this.#ended) return void s.socket.destroy();
     if (s.index === undefined) return this.#put(s);
-    if (s.index !== this.#nextIndex) return void this.#early.set(s.index, s);
-    this.#put(s);
-    this.#onFrom(this.#nextIndex + 1);
-  }
-
-  /// The stream of index `index` is not coming here (the front answers it): those after it are not held for it.
-  skip(index: number) {
-    if (this.#ended) return;
-    if (index !== this.#nextIndex) return void this.#early.set(index, null);
-    this.#onFrom(index + 1);
-  }
-
-  /// Those that came early given in turn from index `from`, till one has not come yet.
-  #onFrom(from: number) {
-    this.#nextIndex = from;
-    for (let next = this.#early.get(from); next !== undefined; next = this.#early.get(++this.#nextIndex)) {
-      this.#early.delete(this.#nextIndex);
-      if (next !== null) this.#put(next);
+    if (s.index < 0) return void s.socket.destroy();
+    if (this.#firstDone) {
+      if (s.index === 0) return void s.socket.destroy();
+      return this.#put(s);
     }
+    if (s.index === 0) {
+      this.#firstDone = true;
+      this.#put(s);
+      this.#drainEarly();
+      return;
+    }
+    if (this.#early.has(s.index)) return void s.socket.destroy();
+    this.#early.set(s.index, s);
+  }
+
+  /// Stream 0 is not coming here (the front answers it): release any streams waiting behind it.
+  /// Later skips (`index > 0`) are no-ops because streams after 0 do not block one another.
+  skip(index: number) {
+    if (this.#ended || this.#firstDone || index !== 0) return;
+    this.#firstDone = true;
+    this.#drainEarly();
+  }
+
+  /// Deliver streams that arrived before stream 0 in ascending index order (ignoring gaps).
+  #drainEarly() {
+    if (this.#early.size === 0) return;
+    const ordered = [...this.#early.entries()].sort((a, b) => a[0] - b[0]);
+    this.#early.clear();
+    for (const [, s] of ordered) this.#put(s);
   }
 
   #put(s: Came) {
@@ -310,7 +362,7 @@ export class Incoming {
   end() {
     this.#ended = true;
     for (const s of this.#came.splice(0)) s.socket.destroy();
-    for (const s of this.#early.values()) s?.socket.destroy();
+    for (const s of this.#early.values()) s.socket.destroy();
     this.#early.clear();
     const taker = this.#taker;
     this.#taker = null;
@@ -341,17 +393,20 @@ class FrontStream implements Stream {
     this.#socket = came.socket;
     this.#both = both;
     const carry = came.carry;
+    const onEnded = () => {
+      // A send-only stream has no read side, so its normal EOF must not close its write side.
+      if (this.#both && !this.#over && !this.#socket.writableEnded && !this.#socket.destroyed) this.#socket.end();
+      this.#came(new Error("the stream's way to the front ended"));
+    };
     this.#socket.on("data", (d) => {
       this.#parse(d);
     });
-    this.#socket.on("end", () => {
-      // A send-only stream has no read side, so its normal EOF must not close its write side.
-      if (this.#both && !this.#over && !this.#socket.writableEnded) this.#socket.end();
-      this.#came(new Error("the stream's way to the front ended"));
-    });
+    this.#socket.on("end", onEnded);
     this.#socket.on("close", () => this.#came(new Error("the stream's way to the front ended")));
     this.#parse(carry);
     this.#socket.resume();
+    // EOF may have fired while the socket sat paused after header parsing in `Front.#took`.
+    if (this.#socket.readableEnded || this.#socket.destroyed) onEnded();
   }
 
   #parse(d: Buffer) {
@@ -495,6 +550,7 @@ class FrontConnection implements Connection {
       },
       (e: Error) => {
         this.#closed ??= { kind: "other", reason: e.message };
+        front.forget(this.#id);
         return e.message;
       },
     );
@@ -589,6 +645,7 @@ class FrontEndpoint implements Endpoint {
         ...(options.relayOnly ? { relayOnly: true } : {}),
         ...(options.congestion ? { congestion: options.congestion } : {}),
         ...(options.dscp !== undefined ? { dscp: options.dscp } : {}),
+        ...(options.relayToken ? { relayToken: options.relayToken } : {}),
       },
     };
     const { front, said } = await FrontEndpoint.#link(socket, bind);
@@ -747,7 +804,13 @@ class FrontEndpoint implements Endpoint {
   async meshRemove(scope: string): Promise<void> {
     await this.#meshChange(scope, null);
   }
-  insertRelay(url: string) { return this.#ask("insertRelay", { args: { url } }).then(() => this.#relayUrls((urls) => urls.some((u) => bare(u) === bare(url)) ? urls : [...urls, url])); }
+  insertRelay(url: string, token?: string) {
+    return this.#ask("insertRelay", { args: { url, ...(token ? { token } : {}) } }).then(() => {
+      this.#relayUrls((urls) => urls.some((u) => bare(u) === bare(url)) ? urls : [...urls, url]);
+      // (a front linked to anew is bound with it)
+      if (token) (this.#bind.options as { relayToken?: string }).relayToken = token;
+    });
+  }
   removeRelay(url: string) { return this.#ask("removeRelay", { args: { url } }).then(() => this.#relayUrls((urls) => urls.filter((u) => bare(u) !== bare(url)))); }
   #relayUrls(change: (urls: string[]) => string[]) {
     const options = this.#bind.options as { relayUrls: string[] };

@@ -19,7 +19,7 @@ import { access, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Lang, tr } from "../ops/i18n.ts";
+import { type Lang, installerLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { platform as machine } from "../platform/index.ts";
 import { type Build, type Release, type ReleaseIncludedRef, Unverified, allowed, expected, sha256, trustedKeys, verifyFeed } from "../../../shared/release-signed.ts";
@@ -76,7 +76,7 @@ export function verifiedOrNull(said: any, trusted = trustedKeys()): { release: R
 }
 
 /// The installer `app` carries for this machine, in `lang`.
-export const bundledInstaller = (app: string, lang: Lang) => join(app, "bin", `install.${lang}.${machine.installerExt}`);
+export const bundledInstaller = (app: string, lang: Lang) => join(app, "bin", `install.${installerLang(lang)}.${machine.installerExt}`);
 
 /// A delta the feed lists for this machine from the build it runs, with what it must make (the signed raw form).
 export type Delta = { from: number; url: string; sha256: string; size: number; rawSha256: string; rawSize: number };
@@ -175,7 +175,7 @@ export async function planUpdate(o: { base: string; channel: Channel; app: strin
       STILLFAIL_CHANNEL: o.channel,
       STILLFAIL_RELEASE_SHA256: build.sha256,
       STILLFAIL_NODE_SHA256: build.nodeSha256,
-      STILLFAIL_INSTALL_LANG: o.lang,
+      STILLFAIL_INSTALL_LANG: installerLang(o.lang),
     },
     delta: override !== null ? null : deltaFor(said, build, platform(), Number.isSafeInteger(current) ? current : null, o.base),
   };
@@ -359,7 +359,7 @@ export async function planBack(o: { base: string; channel: Channel; app: string;
       STILLFAIL_CHANNEL: o.channel,
       STILLFAIL_RELEASE_SHA256: build.sha256,
       STILLFAIL_NODE_SHA256: build.nodeSha256,
-      STILLFAIL_INSTALL_LANG: o.lang,
+      STILLFAIL_INSTALL_LANG: installerLang(o.lang),
     },
     delta: null,
     archive: { url: archiveUrl(o.base, o.channel, release, platform()!), sha256: build.sha256, size: build.size },

@@ -1,0 +1,510 @@
+import "base_codec"
+import "builders_core"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+// What an overview shows of the station is of its viewer's workspace (api/overview.ts `sees`): its connects, the
+// chats counted and at work, the mesh's word on that workspace. A member of the home workspace sees what says no
+// workspace too; one of a workspace the station joined, that workspace's alone. None: the station's own door, which
+// sees all of it.
+struct OverviewScope {
+  ws : String
+  home : Bool
+}
+
+// 1:1 with `station/src/store/session-counts.ts` PK point-lookup queries (O(visible connects), independent of total historical connects).
+pub let SESSION_COUNT_TOTAL_SQL : String = "SELECT n FROM session_count_totals WHERE kind = ?1 AND ws = ?2"
+pub let SESSION_COUNT_CONNECT_SQL : String = "SELECT n FROM session_count_groups WHERE kind = ?1 AND ws = ?2 AND connect = ?3"
+pub let SESSION_COUNT_ALL_TOTALS_SQL : String = "SELECT kind, ws, n FROM session_count_totals"
+pub let SESSION_COUNTS_NOT_READY : String = "session_counts_not_ready"
+
+/// Strongly typed result of building an overview JSON payload (eliminates magic sentinel strings).
+enum OverviewBuild {
+  Ready(base_codec::Json)
+  NotReady
+  Err(String)
+}
+
+enum PendingOverviewKind {
+  Direct
+  WithField(String, String)
+  WithIntField(String, Int)
+  MergeField(String, String)
+}
+
+pub let MAX_PENDING_OVERVIEWS : Int = 32
+pub let MAX_DETACHED_WRITES : Int = 32
+
+struct PendingOverview {
+  ask : host_mesh::MemberAsk
+  kind : PendingOverviewKind
+}
+
+struct PendingOverviews {
+  items : Array[PendingOverview]
+  detached_writes : Array[PendingOverview]
+  in_flight : Map[Int64, Bool]
+  mut reserved : Int
+  mut failed_err : Option[String]
+}
+
+fn PendingOverviews::new() -> PendingOverviews {
+  PendingOverviews::{ items: [], detached_writes: [], in_flight: Map::new(), reserved: 0, failed_err: None }
+}
+
+fn PendingOverviews::len(self : PendingOverviews) -> Int {
+  self.items.length()
+}
+
+fn PendingOverviews::reserve_token(self : PendingOverviews, token : Int64) -> Unit {
+  self.reserved = self.reserved + 1
+  self.in_flight.set(token, true)
+}
+
+fn PendingOverviews::finish_reserved(self : PendingOverviews, token : Int64) -> Bool {
+  if self.reserved > 0 { self.reserved = self.reserved - 1 }
+  let live = self.in_flight.contains(token)
+  let _ = self.in_flight.remove(token)
+  live
+}
+
+/// Fast read-only readiness probe of `session_count_meta` + maintained count tables for pre-write admission checks.
+fn session_counts_meta_status(db : sql_db::Db) -> OverviewBuild {
+  let has_meta = match readops_core::exists_in(db, "table", "session_count_meta") {
+    Ok(b) => b
+    Err(e) => return OverviewBuild::Err(readops_core::read_error_message(e))
+  }
+  if !has_meta { return OverviewBuild::NotReady }
+  match db.first("SELECT version, complete FROM session_count_meta WHERE id = 1", []) {
+    Ok(Some(row)) => {
+      let version = match sql_db::row_val(row, "version") { Num(d, _) => d.to_int(); _ => -1 }
+      let complete = match sql_db::row_val(row, "complete") { Num(d, _) => d.to_int(); _ => 0 }
+      if version != 1 { OverviewBuild::Err("unsupported session_count_meta version: " + version.to_string()) }
+      else if complete != 1 { OverviewBuild::NotReady }
+      else {
+        let has_totals = match readops_core::exists_in(db, "table", "session_count_totals") { Ok(b) => b; Err(e) => return OverviewBuild::Err(readops_core::read_error_message(e)) }
+        let has_groups = match readops_core::exists_in(db, "table", "session_count_groups") { Ok(b) => b; Err(e) => return OverviewBuild::Err(readops_core::read_error_message(e)) }
+        if !has_totals { OverviewBuild::Err("no such table: session_count_totals") }
+        else if !has_groups { OverviewBuild::Err("no such table: session_count_groups") }
+        else { OverviewBuild::Ready(base_codec::json_null()) }
+      }
+    }
+    Ok(None) => OverviewBuild::Err("session count index version marker is missing")
+    Err(e) => OverviewBuild::Err(e.message)
+  }
+}
+
+/// Pre-write admission check for routes that persist changes and then return an overview.
+/// Rejects before any side effect when session counts are not ready and the caller cannot park
+/// (local admin door, full `PendingOverviews` queue, or terminal worker/schema error).
+fn PendingOverviews::admit_write(self : PendingOverviews, db : sql_db::Db, is_member : Bool) -> Option[host_http::Reply] {
+  match session_counts_meta_status(db) {
+    Ready(_) => None
+    Err(e) => Some(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))))
+    NotReady => {
+      match self.failed_err {
+        Some(e) => Some(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))))
+        None => {
+          if !is_member {
+            Some(reply(503, "{\"error\":\"session counts backfill in progress\"}"))
+          } else {
+            let mut parked_once = 0
+            for item in self.items {
+              if item.ask.has_once() { parked_once = parked_once + 1 }
+            }
+            if self.items.length() + self.reserved >= MAX_PENDING_OVERVIEWS
+            || self.detached_writes.length() + parked_once + self.reserved >= MAX_DETACHED_WRITES {
+              Some(reply(503, "{\"error\":\"too many pending overview requests\"}"))
+            } else {
+              None
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn format_overview_body(kind : PendingOverviewKind, ov : base_codec::Json) -> String {
+  match kind {
+    Direct => base_codec::json_stringify(ov)
+    WithField(k, v) => base_codec::json_stringify(base_codec::json_obj([(k, base_codec::json_str(v)), ("overview", ov)]))
+    WithIntField(k, n) => base_codec::json_stringify(base_codec::json_obj([(k, base_codec::json_int(n)), ("overview", ov)]))
+    MergeField(body, field) => {
+      let fs = match base_codec::json_parse(body) { Ok(Obj(f)) => f; _ => [] }
+      base_codec::json_obj_set(fs, field, ov)
+      base_codec::json_stringify(base_codec::json_obj(fs))
+    }
+  }
+}
+
+/// Unified member overview responder for both reads (`GET /overview`) and writes (`PUT /auto-chats`, `POST /profiles`, `POST /comma/connects`, etc.).
+/// Writes execute once before calling this: `Ready` answers 200 immediately, `Err` answers 500 immediately,
+/// and `NotReady` either fails immediately with the worker's recorded terminal error or parks until `run_session_counts_worker` notifies the sessions actor.
+fn PendingOverviews::answer_or_park(
+  self : PendingOverviews,
+  ask : host_mesh::MemberAsk,
+  kind : PendingOverviewKind,
+  ov : OverviewBuild,
+) -> Unit {
+  match ov {
+    Ready(j) => {
+      self.failed_err = None
+      ask.answer(200, "application/json", format_overview_body(kind, j))
+    }
+    Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    NotReady => {
+      match self.failed_err {
+        Some(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+        None => {
+          if self.items.length() + self.reserved >= MAX_PENDING_OVERVIEWS {
+            ask.answer(503, "application/json", "{\"error\":\"too many pending overview requests\"}")
+          } else {
+            self.items.push(PendingOverview::{ ask: ask, kind: kind })
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Answer a committed member write whether its original connection is still `live` or already `Gone`.
+/// When `!live`, drops non-idempotent writes immediately (`detached_writes` stays untouched); for keyed writes
+/// registered in `OnceBook`, settles immediately if `Ready`/`Err`, or parks minimal state in `detached_writes`
+/// (outside the 32-slot live cap) so `drain()` settles `OnceBook` once backfill completes.
+fn PendingOverviews::answer_or_detach(
+  self : PendingOverviews,
+  ask : host_mesh::MemberAsk,
+  kind : PendingOverviewKind,
+  ov : OverviewBuild,
+  live : Bool,
+) -> Unit {
+  if live {
+    self.answer_or_park(ask, kind, ov)
+    return
+  }
+  let slim = match ask.detached_once() { Some(a) => a; None => return }
+  match ov {
+    Ready(j) => {
+      self.failed_err = None
+      slim.answer(200, "application/json", format_overview_body(kind, j))
+    }
+    Err(e) => slim.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    NotReady => {
+      match self.failed_err {
+        Some(e) => slim.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+        None => self.detached_writes.push(PendingOverview::{ ask: slim, kind: kind })
+      }
+    }
+  }
+}
+
+/// Immediately drop a parked or in-flight member request on disconnect (`MemberNote::Gone`), freeing its live slot.
+/// Only parked writes with an active `OnceBook` registration move (stripped of headers/body) to `detached_writes`
+/// so `OnceBook` settles on `drain()`; GETs and non-idempotent writes are dropped immediately.
+fn PendingOverviews::gone(self : PendingOverviews, member_token : Int64) -> Unit {
+  let _ = self.in_flight.remove(member_token)
+  let kept : Array[PendingOverview] = []
+  for item in self.items {
+    if item.ask.token() != member_token {
+      kept.push(item)
+    } else {
+      match item.ask.detached_once() {
+        Some(slim) => self.detached_writes.push(PendingOverview::{ ask: slim, kind: item.kind })
+        None => ()
+      }
+    }
+  }
+  self.items.clear()
+  for item in kept { self.items.push(item) }
+}
+
+/// Drain all parked live requests and detached committed writes once `run_session_counts_worker` finishes.
+fn PendingOverviews::drain(
+  self : PendingOverviews,
+  overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild,
+  err : String,
+) -> Unit {
+  self.failed_err = if err != "" { Some(err) } else { None }
+  let batch : Array[PendingOverview] = []
+  for item in self.items { batch.push(item) }
+  self.items.clear()
+  for item in self.detached_writes { batch.push(item) }
+  self.detached_writes.clear()
+  for item in batch {
+    if err != "" {
+      item.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(err))])))
+    } else {
+      match overview_for(Some(item.ask.viewer)) {
+        Ready(j) => item.ask.answer(200, "application/json", format_overview_body(item.kind, j))
+        Err(e) => item.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+        NotReady => item.ask.answer(503, "application/json", "{\"error\":\"session counts are not ready\"}")
+      }
+    }
+  }
+}
+
+struct SessionCountsSinkState {
+  sinks : Map[String, host_runtime::Mailbox[Request]]
+  done : Map[String, String]
+}
+
+let SESSION_COUNTS_SINKS : Mutex[SessionCountsSinkState] = Mutex::new(SessionCountsSinkState::{ sinks: Map::new(), done: Map::new() })
+
+fn clear_session_counts_done(db_path : String) -> Unit {
+  let st = SESSION_COUNTS_SINKS.lock()
+  let _ = st.done.remove(db_path)
+  SESSION_COUNTS_SINKS.unlock()
+}
+
+fn register_session_counts_sink(db_path : String, box : host_runtime::Mailbox[Request]) -> Unit {
+  let st = SESSION_COUNTS_SINKS.lock()
+  st.sinks.set(db_path, box)
+  let early = st.done.get(db_path)
+  SESSION_COUNTS_SINKS.unlock()
+  match early {
+    Some(err) => if box.send(Request::Profiled(ProfileDone::SessionCountsReady(0L, err))) { wake() }
+    None => ()
+  }
+}
+
+fn unregister_session_counts_sink(db_path : String) -> Unit {
+  let st = SESSION_COUNTS_SINKS.lock()
+  let _ = st.sinks.remove(db_path)
+  let _ = st.done.remove(db_path)
+  SESSION_COUNTS_SINKS.unlock()
+}
+
+fn notify_session_counts_done(db_path : String, err : String) -> Unit {
+  let st = SESSION_COUNTS_SINKS.lock()
+  st.done.set(db_path, err)
+  let sink = st.sinks.get(db_path)
+  SESSION_COUNTS_SINKS.unlock()
+  match sink {
+    Some(box) => if box.send(Request::Profiled(ProfileDone::SessionCountsReady(0L, err))) { wake() }
+    None => ()
+  }
+}
+
+fn scope_of(viewer : Option[host_mesh::Viewer]) -> Option[OverviewScope] {
+  match viewer { Some(v) => Some(OverviewScope::{ws:v.workspace,home:v.home}); None => None }
+}
+
+// Whether what is of workspace `ws` ("": none, the home's) is shown.
+fn scope_sees(sight : Option[OverviewScope], ws : String) -> Bool {
+  match sight { None => true; Some(s) => if ws == "" { s.home } else { ws == s.ws } }
+}
+
+fn scalar_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Result[Int, String] {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") {
+      Num(d, _) => Ok(d.to_int())
+      Null => Ok(0)
+      _ => Err("non-numeric session count")
+    }
+    Ok(None) => Ok(0)
+    Err(e) => Err(e.message)
+  }
+}
+
+// Maintained session counts (`store.ts` `overviewSessionCounts`):
+// - Uses `session_count_totals` and `session_count_groups` PK point lookups ONLY for visible `connects` when
+//   `session_count_meta` (`version = 1 AND complete = 1`) is ready, in a single read snapshot.
+// - Rejects missing/incompatible `session_count_meta.version != 1` and propagates SQL errors (e.g. dropped groups table)
+//   rather than silently returning 200/0.
+// - Falls back to scoped `sessions` aggregation only while `session_count_meta` is not yet installed or `complete = 0`.
+fn scoped_session_counts(db : sql_db::Db, sight : Option[OverviewScope], connects : Array[String]) -> Result[(Int, Map[String,Int]), String] {
+  db.savepoint_swallow_err(
+    "overview_session_counts",
+    fn(sp : sql_db::Db) -> Result[(Int, Map[String,Int]), String] {
+      let has_meta = match sp.has_schema("table", "session_count_meta") {
+        Ok(b) => b
+        Err(e) => return Err(e.message)
+      }
+      let ready = if has_meta {
+        match sp.first("SELECT version, complete FROM session_count_meta WHERE id = 1", []) {
+          Ok(Some(r)) => {
+            let ver = match sql_db::row_val(r, "version") { Num(d, _) => d.to_int(); _ => -1 }
+            let comp = match sql_db::row_val(r, "complete") { Num(d, _) => d.to_int(); _ => -1 }
+            if ver != 1 {
+              return Err("session count index version " + ver.to_string() + " is incompatible with 1")
+            }
+            comp == 1
+          }
+          Ok(None) => return Err("session count index version marker is missing")
+          Err(e) => return Err(e.message)
+        }
+      } else {
+        false
+      }
+      let by : Map[String,Int] = Map::new()
+      if ready {
+        match sight {
+          Some(s) => {
+            let mut total = scalar_count(sp, SESSION_COUNT_TOTAL_SQL, [base_codec::json_int(1), base_codec::json_str(s.ws)])?
+            if s.home {
+              total = total + scalar_count(sp, SESSION_COUNT_TOTAL_SQL, [base_codec::json_int(0), base_codec::json_str("")])?
+            }
+            for c in connects {
+              if by.contains(c) { continue }
+              let mut cn = scalar_count(sp, SESSION_COUNT_CONNECT_SQL, [base_codec::json_int(1), base_codec::json_str(s.ws), base_codec::json_str(c)])?
+              if s.home {
+                cn = cn + scalar_count(sp, SESSION_COUNT_CONNECT_SQL, [base_codec::json_int(0), base_codec::json_str(""), base_codec::json_str(c)])?
+              }
+              if cn > 0 { by.set(c, cn) }
+            }
+            return Ok((total, by))
+          }
+          None => {
+            let scopes : Array[(Int, String)] = []
+            let mut total = 0
+            match sp.all(SESSION_COUNT_ALL_TOTALS_SQL, []) {
+              Ok(rs) => {
+                for r in rs {
+                  let k = match sql_db::row_val(r, "kind") { Num(d, _) => d.to_int(); _ => 0 }
+                  let w = text_column(r, "ws")
+                  let n = match sql_db::row_val(r, "n") { Num(d, _) => d.to_int(); _ => 0 }
+                  total = total + n
+                  scopes.push((k, w))
+                }
+              }
+              Err(e) => return Err(e.message)
+            }
+            for c in connects {
+              if by.contains(c) { continue }
+              let mut cn = 0
+              for sc in scopes {
+                cn = cn + scalar_count(sp, SESSION_COUNT_CONNECT_SQL, [base_codec::json_int(sc.0), base_codec::json_str(sc.1), base_codec::json_str(c)])?
+              }
+              if cn > 0 { by.set(c, cn) }
+            }
+            return Ok((total, by))
+          }
+        }
+      }
+      // Never synchronously aggregate `sessions` on the sessions actor while `session_count_meta`
+      // is absent or still backfilling (`complete = 0`): callers wait for the background worker.
+      Err(SESSION_COUNTS_NOT_READY)
+    },
+    fn(e : sql_db::SqlError) -> String { e.message },
+  )
+}
+
+fn sleep_until_cancel(w : World, stop : host_runtime::CancelToken, ms : Int) -> Bool {
+  if host_runtime::cancelled(stop) { return true }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  match opened {
+    Ok(r) => {
+      let _ = r.wait(w, ms)
+      r.close(w)
+    }
+    Err(_) => ()
+  }
+  host_runtime::cancelled(stop)
+}
+
+/// One bounded install-or-backfill step for `session_count_*`.
+/// Returns `Ok(true)` when `complete = 1`, `Ok(false)` when more batches remain,
+/// `Err("busy")` on SQLite write-lock contention, or `Err(msg)` on hard error.
+pub fn session_counts_worker_step(db : sql_db::Db, limit~ : Int = 256) -> Result[Bool, String] {
+  let has_meta = match readops_core::exists_in(db, "table", "session_count_meta") {
+    Ok(b) => b
+    Err(e) => return Err(readops_core::read_error_message(e))
+  }
+  if !has_meta {
+    match station_store::install_session_counts(db) {
+      Ok(_) => ()
+      Err(e) => return Err(if sql_db::is_busy(e) { "busy" } else { e.message })
+    }
+  }
+  match builders_core::session_counts_step(db, limit=limit) {
+    Ok(done) => Ok(done)
+    Err(Sql(e)) => Err(if sql_db::is_busy(e) { "busy" } else { e.message })
+    Err(App(m)) => Err(m)
+    Err(Fallback) => Err("fallback")
+  }
+}
+
+/// Background worker that installs `session_count_*` (retrying on SQLite write-lock contention) and
+/// drives bounded `builders_core::session_counts_step` batches to completion without blocking startup or member reads.
+pub fn run_session_counts_worker(w : World, db_path : String, stop : host_runtime::CancelToken) -> Unit {
+  clear_session_counts_done(db_path)
+  let db = match sql_db::Db::create(db_path, wait_ms=100) {
+    Ok(d) => d
+    Err(e) => {
+      io_eprintln(w, "session_counts worker open failed: " + e.message)
+      notify_session_counts_done(db_path, e.message)
+      return
+    }
+  }
+  let mut backoff = 20
+  while !host_runtime::cancelled(stop) {
+    match session_counts_worker_step(db, limit=256) {
+      Ok(true) => {
+        notify_session_counts_done(db_path, "")
+        break
+      }
+      Ok(false) => {
+        backoff = 20
+        if sleep_until_cancel(w, stop, 10) { break }
+      }
+      Err("busy") => {
+        if sleep_until_cancel(w, stop, backoff) { break }
+        if backoff < 250 { backoff = backoff + 50 }
+      }
+      Err(msg) => {
+        io_eprintln(w, "session_counts worker error: " + msg)
+        notify_session_counts_done(db_path, msg)
+        break
+      }
+    }
+  }
+  db.close()
+}
+
+// Of sessions `keys` (those running, or kept warm), those the viewer sees.
+fn scoped_sessions(db : sql_db::Db, sight : Option[OverviewScope], keys : Array[String]) -> Int {
+  match sight { None => return keys.length(); Some(_) => () }
+  let mut n = 0
+  for key in keys {
+    let ws = match db.first("SELECT ws FROM sessions WHERE key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => text_column(r, "ws"); _ => continue }
+    if scope_sees(sight, ws) { n = n + 1 }
+  }
+  n
+}
+
+// The connects config.json names that the viewer sees, by id (preserving empty string id when explicitly present as String).
+fn scoped_connect_ids(cfg : base_codec::Json, sight : Option[OverviewScope]) -> Map[String,Bool] {
+  let out : Map[String,Bool] = Map::new()
+  match prop(cfg, "connects") {
+    Arr(cs) => {
+      for c in cs {
+        if scope_sees(sight, host_connects::connect_workspace(c)) {
+          match prop(c, "id") {
+            Str(id) => out.set(id, true)
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// The workspace the mesh shows the viewer, its id and name (overview.ts `meshStatus`: a joined workspace's membership).
+fn scoped_mesh(cloud : base_codec::Json, sight : Option[OverviewScope]) -> (String, String) {
+  match sight {
+    Some(s) if s.ws != field(cloud, "workspace") => match prop(cloud, "joined") {
+      Arr(js) => {
+        for j in js { if field(j, "workspace") == s.ws { return (s.ws, if field(j, "workspace_name") != "" { field(j, "workspace_name") } else { s.ws }) } }
+        (field(cloud, "workspace"), field(cloud, "workspace_name"))
+      }
+      _ => (field(cloud, "workspace"), field(cloud, "workspace_name"))
+    }
+    _ => (field(cloud, "workspace"), field(cloud, "workspace_name"))
+  }
+}

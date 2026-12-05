@@ -1,5 +1,5 @@
 // Inter's advances for the core's mermaid (src/mermaid.ts measures a chart's words with them; the app draws them in
-// the same face): the face the app carries (apps/mbui/src/sfbase/inter_face.mbt, gzipped in a Bytes literal), read at
+// the same face): the face the app carries (pion/app/packages/sfapp_assets_native/src/inter_face.pion, gzipped, base64 in strings), read at
 // weights 400 and 700 for the characters a chart's labels mostly have. Run from core-ts after Inter changes there:
 //   node scripts/mermaid-widths.ts [--check]
 import { readFileSync, writeFileSync } from "node:fs";
@@ -8,19 +8,10 @@ import * as fontkit from "fontkit";
 
 const RANGES: [number, number][] = [[0x20, 0x24f], [0x370, 0x3ff], [0x400, 0x4ff], [0x2000, 0x206f], [0x20a0, 0x20bf], [0x2100, 0x214f], [0x2190, 0x21ff], [0x2200, 0x22ff], [0x2500, 0x25ff]];
 
-const mbt = readFileSync(new URL("../../../apps/mbui/src/sfbase/inter_face.mbt", import.meta.url), "utf8");
-const literal = mbt.slice(mbt.indexOf('b"') + 2, mbt.lastIndexOf('"'));
-const bytes: number[] = [];
-const escapes: Record<string, number> = { n: 10, t: 9, r: 13, "\\": 92, '"': 34, "'": 39, "0": 0, b: 8 };
-for (let i = 0; i < literal.length; ) {
-  if (literal[i] !== "\\") { bytes.push(literal.charCodeAt(i++)); continue; }
-  const e = literal[i + 1]!;
-  if (e === "x") { bytes.push(parseInt(literal.slice(i + 2, i + 4), 16)); i += 4; continue; }
-  const b = escapes[e];
-  if (b === undefined) throw new Error(`escape \\${e} in inter_face.mbt`);
-  bytes.push(b);
-  i += 2;
-}
+const pion = readFileSync(new URL("../../../pion/app/packages/sfapp_assets_native/src/inter_face.pion", import.meta.url), "utf8");
+const b64 = [...pion.matchAll(/^\s*sb\.write_string\("([A-Za-z0-9+/=]*)"\)$/gm)].map((m) => m[1]).join("");
+if (b64 === "") throw new Error("no face in inter_face.pion");
+const bytes = Buffer.from(b64, "base64");
 // deno-lint-ignore no-explicit-any
 const font = fontkit.create(gunzipSync(Buffer.from(bytes))) as any;
 

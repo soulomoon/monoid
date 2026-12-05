@@ -90,12 +90,12 @@ test("A1 moved: alice's new app (no log known, then her log begun anew) is told 
   const { w, c } = moved();
   const phone = dev();
   assert.equal(lets(c[0]!, "alice", phone, "owner"), null, "refused");
-  assert.deepEqual(leftFor(c[0]!, phone, "alice"), { approvers: [w.alice.app.base.hex], apps: true }, "her lost app alone");
+  assert.deepEqual(leftFor(c[0]!, phone, "alice"), { approvers: [w.alice.app.base.hex], apps: true, first: false, v: 2 }, "her lost app alone");
   const again = new Log("alice", phone);
-  assert.deepEqual(leftFor(c[0]!, phone, "alice", again.entries), { approvers: [w.alice.app.base.hex], apps: true }, "the same with her new log brought");
+  assert.deepEqual(leftFor(c[0]!, phone, "alice", again.entries), { approvers: [w.alice.app.base.hex], apps: true, first: false, v: 2 }, "the same with her new log brought");
   w.bob.say("member.remove", { sub: "alice", cancels: [w.alice.genesis] });
   bring(c[0]!, w.bob);
-  assert.deepEqual(leftFor(c[0]!, phone, "alice", again.entries), { approvers: [w.bob.app.base.hex], apps: false }, "bob's app, the owner's: hers named no more");
+  assert.deepEqual(leftFor(c[0]!, phone, "alice", again.entries), { approvers: [w.bob.app.base.hex], apps: false, first: false, v: 2 }, "bob's app, the owner's: hers named no more");
 });
 
 test("A1 moved: carol an admin and bob not there: alice's new app still told her lost app alone; carol's admit of her new log binds nothing, nor does her removal of alice naming alice's log (an owner's alone takes her out)", () => {
@@ -121,7 +121,7 @@ test("A1 moved, alice the only member, held as found: her new app is told her lo
   const { w, c } = alone();
   assert.deepEqual([...c[0]!.locked()!.state!.members.keys()], ["alice"]);
   const phone = dev();
-  assert.deepEqual(leftFor(c[0]!, phone, "alice"), { approvers: [w.alice.app.base.hex], apps: true });
+  assert.deepEqual(leftFor(c[0]!, phone, "alice"), { approvers: [w.alice.app.base.hex], apps: true, first: false, v: 2 });
   assert.equal(lets(c[0]!, "alice", phone, "owner"), null);
 });
 

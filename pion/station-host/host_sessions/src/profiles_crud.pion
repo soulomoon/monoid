@@ -1,0 +1,454 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_upkeep"
+import "http"
+import "sql_db"
+
+// Remaining `/profiles/*` member routes (station/src/api/routes/accounts.ts):
+// - `POST /profiles` (new keyed profile with validation + credential probe, P1-3)
+// - `PUT /profiles/:p` (edit profile with manager/borrowed/withheld guards, P1-1 & P1-2)
+// - `DELETE /profiles/:p` (delete owned profile with full state & session cleanup, P1-2)
+// - `POST /profiles/:p/move` (move profile host to another station)
+// - `POST /profiles/machine` (adopt verified machine-login profile + Codex auth, P1-4)
+// - `PUT /profiles/priorities` (non-negative int or null, owned only, P1-2 & P2-2)
+// - `GET /profiles/pace` (v1/v2 + sinceRev + workspace filter on WaitPool, P1-5)
+// - `GET /profiles/:p/fusion` (profile fusion status)
+// - `GET /profiles/:p/login`, `DELETE /profiles/:p/login` (P1-6)
+
+fn is_hex64_lower(s : String) -> Bool {
+  if s.length() != 64 { return false }
+  for i in 0..<64 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
+fn known_runtime_name(rt : String) -> Bool {
+  rt == "claude" || rt == "codex" || rt == "dsh" || rt == "grok" || rt == "cursor"
+  || rt == "devin" || rt == "hermes" || rt == "agy" || rt == "pi" || rt == "copilot" || rt == "kiro"
+}
+
+fn valid_ws_id(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 128 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+    if !ok { return false }
+  }
+  true
+}
+
+fn valid_ws_list_or_null(v : base_codec::Json) -> Bool {
+  match v {
+    Null => true
+    Arr(items) => {
+      for it in items {
+        match it { Str(s) if valid_ws_id(s) => (); _ => return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn sql_int64_col(row : Map[String, base_codec::Json], name : String) -> Int64 {
+  match sql_db::row_val(row, name) {
+    Num(n, _) => n.to_int64()
+    _ => 0L
+  }
+}
+
+// P1-2: Apply local pause/unpause on a borrowed copy while preserving `share.hostOff` & `share.paused`.
+fn apply_borrowed_pause(existing : base_codec::Json, enabled : Bool) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  let share_fs : Array[(String, base_codec::Json)] = []
+  let prev_enabled_false = base_codec::json_get(existing, "enabled") is Some(Bool(false))
+  let mut host_off = false
+  let mut prev_paused = false
+  match prop(existing, "share") {
+    Obj(sfs) => {
+      for kv in sfs {
+        if kv.0 == "hostOff" && kv.1 is Bool(true) { host_off = true }
+        if kv.0 == "paused" && kv.1 is Bool(true) { prev_paused = true }
+        if kv.0 != "paused" && kv.0 != "hostOff" { share_fs.push(kv) }
+      }
+    }
+    _ => ()
+  }
+  if prev_enabled_false && !prev_paused { host_off = true }
+  if host_off { share_fs.push(("hostOff", base_codec::json_bool(true))) }
+  if !enabled { share_fs.push(("paused", base_codec::json_bool(true))) }
+  match existing {
+    Obj(pfs) => {
+      for kv in pfs {
+        if kv.0 != "share" && kv.0 != "enabled" { out.push(kv) }
+      }
+    }
+    _ => ()
+  }
+  out.push(("share", base_codec::json_obj(share_fs)))
+  if !enabled || host_off { out.push(("enabled", base_codec::json_bool(false))) }
+  base_codec::json_obj(out)
+}
+
+// P1-1 & P1-4: Shared manager-only + mutual-exclusion validator for enabled/workspaces/withheld across POST & PUT.
+fn validate_profile_manager_fields(body_j : base_codec::Json, viewer : host_mesh::Viewer) -> Option[host_http::Reply] {
+  let has_enabled = base_codec::json_get(body_j, "enabled").is_some()
+  let has_workspaces = base_codec::json_get(body_j, "workspaces").is_some()
+  let has_withheld = base_codec::json_get(body_j, "withheld").is_some()
+  if has_enabled && !(base_codec::json_get(body_j, "enabled") is Some(Bool(_))) {
+    return Some(said_json(400, "enabled must be a boolean"))
+  }
+  if has_workspaces && has_withheld {
+    return Some(said_json(400, "cannot specify both withheld and workspaces"))
+  }
+  if (has_workspaces || has_withheld) && !viewer.manages() {
+    return Some(said_json(403, "only the workspace's owners and admins can change profile workspaces"))
+  }
+  if has_enabled && !viewer.manages() {
+    return Some(said_json(403, "only the workspace's owners and admins can enable or disable a profile"))
+  }
+  if has_workspaces && !valid_ws_list_or_null(prop(body_j, "workspaces")) {
+    return Some(said_json(400, "workspaces must be workspace ids"))
+  }
+  if has_withheld && !valid_ws_list_or_null(prop(body_j, "withheld")) {
+    return Some(said_json(400, "withheld must be workspace ids"))
+  }
+  None
+}
+
+fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
+  let existing = match config_profile(w, self.data, id) { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
+  let body = match base_codec::json_parse(ask.body) { Ok(Obj(fs)) => fs; _ => return Some(said_json(400, "invalid JSON")) }
+  let body_j = base_codec::json_obj(body)
+  match validate_profile_manager_fields(body_j, ask.viewer) { Some(r) => return Some(r); None => () }
+  let has_enabled = base_codec::json_get(body_j, "enabled").is_some()
+  if has_enabled && prop(existing, "machine") is Bool(true) {
+    return Some(said_json(400, "a machine login cannot be paused here"))
+  }
+  // P1-2: Borrowed copies can only be paused/unpaused locally (`enabled` only), never edited.
+  let pausing_only = has_enabled && body.length() == 1
+  if is_borrowed(existing) {
+    if !pausing_only {
+      return Some(said_json(409, "a shared copy can only be edited on its host station"))
+    }
+    let en = match base_codec::json_get(body_j, "enabled") { Some(Bool(b)) => b; _ => true }
+    return match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      let next_ps : Array[base_codec::Json] = []
+      let mut found = false
+      match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+        Some(Arr(ps)) => {
+          for p in ps {
+            if field(p, "id") == id { found = true; next_ps.push(apply_borrowed_pause(p, en)) } else { next_ps.push(p) }
+          }
+        }
+        _ => ()
+      }
+      if !found { return Err("unknown profile " + id) }
+      base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
+      Ok(true)
+    }) {
+      Ok(_) => { self.logins.dirty = true; self.answer_overview(ask, Direct, overview()); None }
+      Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
+    }
+  }
+  let allowed = ["name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "models", "maxConcurrentSessions", "access"]
+  let patch : Map[String, base_codec::Json] = Map::new()
+  for kv in body {
+    if allowed.contains(kv.0) { patch.set(kv.0, kv.1) }
+  }
+  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let mut found = false
+    let next_ps : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+      Some(Arr(ps)) => {
+        for p in ps {
+          if field(p, "id") == id {
+            found = true
+            let merged : Array[(String, base_codec::Json)] = []
+            match p {
+              Obj(pfs) => {
+                for pkv in pfs {
+                  if !patch.contains(pkv.0) { merged.push(pkv) }
+                }
+              }
+              _ => ()
+            }
+            for pk in patch.keys() {
+              let v = patch[pk]
+              if (pk == "workspaces" || pk == "withheld") && v is Null { continue }
+              merged.push((pk, v))
+            }
+            next_ps.push(base_codec::json_obj(merged))
+          } else {
+            next_ps.push(p)
+          }
+        }
+      }
+      _ => ()
+    }
+    if !found { return Err("unknown profile " + id) }
+    base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
+    Ok(true)
+  }) {
+    Ok(_) => {
+      self.logins.dirty = true
+      self.answer_overview(ask, Direct, overview())
+      None
+    }
+    Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
+  }
+}
+
+// P1-2: Delete owned profile only, clearing profile_status + profile_quota_hours and evicting/stopping warm/active sessions on it.
+fn ProfileDoor::delete_profile(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
+  let existing = match config_profile(w, self.data, id) { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
+  if is_borrowed(existing) {
+    return Some(said_json(409, "a shared copy cannot be deleted here"))
+  }
+  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let mut removed = false
+    let next_ps : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+      Some(Arr(ps)) => {
+        for p in ps {
+          if field(p, "id") == id { removed = true } else { next_ps.push(p) }
+        }
+      }
+      _ => ()
+    }
+    if !removed { return Err("unknown profile " + id) }
+    base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
+    Ok(true)
+  }) {
+    Ok(_) => {
+      let _ = db.run("DELETE FROM profile_status WHERE profile=?1", [base_codec::json_str(id)])
+      let _ = db.run("DELETE FROM profile_quota_hours WHERE profile=?1", [base_codec::json_str(id)])
+      // Detach warm runners and notify sessions pinned to the deleted profile.
+      match db.all("SELECT key FROM sessions WHERE profile=?1 AND archived_at IS NULL", [base_codec::json_str(id)]) {
+        Ok(rows) => {
+          for r in rows {
+            let skey = text_column(r, "key")
+            if skey != "" {
+              evict_idle(owner, skey)
+              let _ = owner.notices.push(db, skey, "Profile " + id + " was removed; subsequent turns will use another available profile.", clock_now_ms(w))
+              owner.inbox_changed = true
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      self.logins.dirty = true
+      self.answer_overview(ask, Direct, overview())
+      None
+    }
+    Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
+  }
+}
+
+// P1-2 & P2-2: Validate priorities (non-negative integer or null to clear) and reject borrowed profiles.
+fn parse_priority_updates(w : World, data : String, body : base_codec::Json) -> Result[Map[String, Option[Int64]], (Int, String)] {
+  let prios : Map[String, Option[Int64]] = Map::new()
+  match base_codec::json_get(body, "priorities") {
+    Some(Obj(fs)) => {
+      for kv in fs {
+        let pid = kv.0
+        match kv.1 {
+          Null => prios.set(pid, None)
+          Num(d, _) => {
+            let n = d.to_int64()
+            if d < 0.0 || n.to_double() != d {
+              return Err((400, "priority for " + pid + " must be a non-negative integer or null"))
+            }
+            prios.set(pid, Some(n))
+          }
+          _ => return Err((400, "priority for " + pid + " must be a non-negative integer or null"))
+        }
+        match config_profile(w, data, pid) {
+          Some(p) if is_borrowed(p) => return Err((409, "a shared copy's priority cannot be changed here"))
+          Some(_) => ()
+          None => return Err((404, "unknown profile " + pid))
+        }
+      }
+      Ok(prios)
+    }
+    _ => Err((400, "priorities object is required"))
+  }
+}
+
+fn ProfileDoor::put_priorities(self : ProfileDoor, w : World, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
+  let body = match base_codec::json_parse(ask.body) { Ok(v) => v; Err(_) => return Some(said_json(400, "invalid JSON")) }
+  let prios = match parse_priority_updates(w, self.data, body) {
+    Ok(m) => m
+    Err((st, msg)) => return Some(said_json(st, msg))
+  }
+  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let next_ps : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+      Some(Arr(ps)) => {
+        for p in ps {
+          let pid = field(p, "id")
+          match prios.get(pid) {
+            Some(opt_n) => {
+              let merged : Array[(String, base_codec::Json)] = []
+              match p { Obj(pfs) => { for pkv in pfs { if pkv.0 != "priority" { merged.push(pkv) } } }; _ => () }
+              match opt_n { Some(n) => merged.push(("priority", sql_db::int64_to_json(n))); None => () }
+              next_ps.push(base_codec::json_obj(merged))
+            }
+            None => next_ps.push(p)
+          }
+        }
+      }
+      _ => ()
+    }
+    base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
+    Ok(true)
+  }) {
+    Ok(_) => {
+      self.logins.dirty = true
+      self.answer_overview(ask, Direct, overview())
+      None
+    }
+    Err(e) => Some(said_json(500, e))
+  }
+}
+
+fn ProfileDoor::crud_route(
+  self : ProfileDoor,
+  w : World,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  ask : host_mesh::MemberAsk,
+  path : String,
+  query : String,
+  overview : () -> OverviewBuild,
+  publish : () -> Unit,
+  machine_logins : Option[host_upkeep::MachineLogins],
+  connects : Option[host_connects::ConnectsHandle],
+) -> Option[Option[host_http::Reply]] {
+  if path != "/profiles" && !path.starts_with("/profiles/") { return None }
+  let parts = path.split("/")
+  match (ask.method, parts.length()) {
+    ("POST", 2) if parts[1] == "profiles" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      let body = match base_codec::json_parse(ask.body) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return Some(Some(said_json(400, "invalid JSON"))) }
+      // P1-4: Enforce manager-only check on enabled/workspaces/withheld at creation time too.
+      match validate_profile_manager_fields(body, ask.viewer) { Some(r) => return Some(Some(r)); None => () }
+      let (rt, kind, label, _) = match validate_keyed_profile_input(body) {
+        Ok(x) => x
+        Err(e) => return Some(Some(said_json(400, e)))
+      }
+      match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
+      let reserved = if session_counts_meta_status(db) is NotReady { self.pending_overviews.reserve_token(ask.token()); true } else { false }
+      let job = ProfileCreateJob::{ stop: self.stop, box: owner.box, data: self.data, runtime: rt, kind: kind, label: label, body_raw: ask.body, ask: ask, reserved: reserved }
+      if self.pool.submit(Job::ProfileCreate(job)) { return Some(None) }
+      if reserved { let _ = self.pending_overviews.finish_reserved(ask.token()) }
+      return Some(Some(said_json(503, "the station is busy; try again shortly")))
+    }
+    ("GET", 3) if parts[1] == "profiles" && parts[2] == "pace" => {
+      let job = MemberPaceJob::{ stop: self.stop, data: self.data, viewer: ask.viewer, query: query, ask: ask }
+      return if self.pool.submit(Job::MemberPace(job)) { Some(None) } else { Some(Some(said_json(503, "the station is busy; try again shortly"))) }
+    }
+    ("PUT", 3) if parts[1] == "profiles" && parts[2] == "priorities" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
+      let r = self.put_priorities(w, ask, overview)
+      if r is None { publish() }
+      return Some(r)
+    }
+    ("POST", 3) if parts[1] == "profiles" && parts[2] == "machine" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      match base_codec::json_parse(ask.body) {
+        Ok(Obj(fs)) => {
+          let bj = base_codec::json_obj(fs)
+          match validate_profile_manager_fields(bj, ask.viewer) { Some(r) => return Some(Some(r)); None => () }
+          // P2 R5: Machine profile creation enforces the exact same `enabled` rule as PUT /profiles/:id.
+          if base_codec::json_get(bj, "enabled").is_some() {
+            return Some(Some(said_json(400, "a machine login cannot be paused here")))
+          }
+        }
+        _ => ()
+      }
+      let (rt, m) = match admin_post_machine_profile_validate(w, self.data, ask.body, machine_logins) {
+        Ok(x) => x
+        Err(r) => return Some(Some(r))
+      }
+      match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
+      let reserved = if session_counts_meta_status(db) is NotReady { self.pending_overviews.reserve_token(ask.token()); true } else { false }
+      let job = MemberMachineProfileJob::{ stop: self.stop, box: owner.box, data: self.data, runtime: rt, body_raw: ask.body, machine: m, ask: ask, reserved: reserved }
+      if self.pool.submit(Job::MemberMachineProfile(job)) { return Some(None) }
+      if reserved { let _ = self.pending_overviews.finish_reserved(ask.token()) }
+      return Some(Some(said_json(503, "the station is busy; try again shortly")))
+    }
+    ("PUT", 3) if parts[1] == "profiles" && parts[2] != "" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      let r = self.edit_profile(w, id, ask, overview)
+      if r is None { publish() }
+      return Some(r)
+    }
+    ("DELETE", 3) if parts[1] == "profiles" && parts[2] != "" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      match self.pending_overviews.admit_write(db, true) { Some(r) => return Some(Some(r)); None => () }
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      let r = self.delete_profile(w, db, owner, id, ask, overview)
+      if r is None { publish() }
+      return Some(r)
+    }
+    ("GET", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "fusion" => {
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      let p = match config_profile(w, self.data, id) { Some(x) => x; None => return Some(Some(said_json(404, "unknown profile " + id))) }
+      let fusion = if is_borrowed(p) {
+        base_codec::json_null()
+      } else {
+        match status_of(db, id).0 { Some(chk) => prop(chk, "fusion"); None => base_codec::json_null() }
+      }
+      return Some(Some(reply(200, base_codec::json_stringify(base_codec::json_obj([("fusion", fusion)])))))
+    }
+    ("GET", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "login" => {
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      if config_profile(w, self.data, id).is_none() { return Some(Some(said_json(404, "unknown profile " + id))) }
+      // P1-2: Never expose login URL/userCode to read-only viewers or other workspaces.
+      let job_j = if ask.viewer.read_only() {
+        base_codec::json_null()
+      } else {
+        match self.logins.pending.get(id) {
+          Some(pl) if pl.workspace != "" && pl.workspace == ask.viewer.workspace => profile_login_job_json(pl)
+          _ => base_codec::json_null()
+        }
+      }
+      return Some(Some(reply(200, base_codec::json_stringify(base_codec::json_obj([("job", job_j)])))))
+    }
+    ("DELETE", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "login" => {
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      if config_profile(w, self.data, id).is_none() { return Some(Some(said_json(404, "unknown profile " + id))) }
+      match self.logins.pending.get(id) {
+        Some(pl) => {
+          if pl.workspace == "" || pl.workspace != ask.viewer.workspace {
+            return Some(Some(said_json(403, "cannot cancel a login started by another workspace")))
+          }
+          let _ = self.logins.drop_login(id)
+          self.logins.dirty = true
+          publish()
+        }
+        None => ()
+      }
+      return Some(Some(reply(200, "{\"job\":null}")))
+    }
+    ("POST", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "move" => {
+      if !ask.viewer.manages() { return Some(Some(said_json(403, "only the workspace's owners and admins share a profile"))) }
+      let id = http::url_decode(parts[2].replace("+", "%2B"))
+      if config_profile(w, self.data, id).is_none() { return Some(Some(said_json(404, "unknown profile " + id))) }
+      let to = field(ask.json(), "station").trim()
+      if !is_hex64_lower(to) { return Some(Some(said_json(400, "station must be a station id"))) }
+      return Some(self.later(MoveProfile(id, to, ask.viewer.workspace), ask))
+    }
+    _ => None
+  }
+}

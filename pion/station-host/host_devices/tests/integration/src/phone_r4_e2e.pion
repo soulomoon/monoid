@@ -1,0 +1,172 @@
+import "adb_proto"
+import "base_codec"
+import "grant_proto"
+import "host_devices"
+import "host_runtime"
+import "sqlite_ffi"
+
+// R4 E2E regression:
+// - P0-2: Cold-start (0 grants, 0 online phone offers) `device_use` creates pending request + card;
+// - P1-1: Repeated `device_use` for same `(session, owner)` reuses the existing pending request (no duplicate);
+// - P0-2: After approval, `device_use` returns granted/`adb:"gone"` until phone `share` comes online, then exposes gated `serial` + private-IPC `serverPort`;
+// - P1-3: Fast-writer / slow-reader 256 KiB transfer (> 4x Stream 64 KiB high_water) completes with ZERO truncation!
+fn test_phone_r4_cold_start_and_slow_reader_backpressure(w : World) -> Unit {
+  let db = temp_db_path(w, "phone_r4_e2e")
+  let ws_dir = "/tmp/stillfail-phone-r4-ws-" + clock_monotonic_us().to_string()
+  let _ = mkdir(ws_dir.as_cstr(), 493)
+  let _ = ws_dir.length()
+  let fake_adb_path = ws_dir + "/fake-adb.sh"
+  write_fake_adb_pair_script(w, fake_adb_path)
+  let _ = setenv("STILLFAIL_ADB".as_cstr(), fake_adb_path.as_cstr(), 1)
+  let _ = fake_adb_path.length()
+
+  let now_ms = clock_now_ms(w)
+  let init_store = match host_devices::DevicesStore::open(db, "ws-1") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let _ = init_store.db.exec("DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS threads; DROP TABLE IF EXISTS thread_sessions; DROP TABLE IF EXISTS entries;")
+  debug_assert(init_store.db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, workspace TEXT NOT NULL, ws TEXT, archived_at INTEGER, title TEXT);").is_ok(), "sessions")
+  debug_assert(init_store.db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);").is_ok(), "threads")
+  debug_assert(init_store.db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT, joined_at INTEGER, left_at INTEGER);").is_ok(), "thread_sessions")
+  debug_assert(init_store.db.exec("CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));").is_ok(), "entries")
+  debug_assert(init_store.db.exec("INSERT INTO sessions VALUES('sess-cold', '" + ws_dir + "', 'ws-1', NULL, 'Cold Start Chat');").is_ok(), "sess-cold")
+  debug_assert(init_store.db.exec("INSERT INTO threads VALUES(202, 'chat', 'CHAT', '202.0', 'Cold Start Chat', NULL);").is_ok(), "thread 202")
+  debug_assert(init_store.db.exec("INSERT INTO thread_sessions VALUES(202, 'sess-cold', 1000, NULL);").is_ok(), "ts 202")
+  debug_assert(init_store.upsert_job("job-cold", "sess-cold", "running", Some(host_devices::os_self_pgid())).is_ok(), "job-cold")
+  init_store.close()
+
+  let token = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    let svc = match host_devices::DevicesService::start(
+      w,
+      s,
+      host_devices::DevicesConfig::{ db_path: db, home_workspace: "ws-1", self_pid: host_devices::os_self_pid() },
+      token,
+    ) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    svc.set_station_id("st-r4")
+
+    // P0-2: Zero grants, zero online phone offers -> `device_use` MUST create pending request + approval card!
+    let du1 = match svc.ask_phone_grant_mcp_json("sess-cold", "ws-1", "cold@example.com", "{\"reason\":\"cold start borrow\"}", now_ms) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, "cold-start device_use must succeed: " + e); return }
+    }
+    let rec1 = match grant_proto::PhoneRequestRecord::from_json(du1) {
+      Ok(r) => r
+      Err(e) => { debug_assert(false, e); return }
+    }
+    debug_assert(rec1.thread == Some(202L) && rec1.card_ts.is_some(), "cold-start persisted pending card")
+
+    // P1-1: Repeated `device_use` for same `(session, owner)` MUST reuse existing pending request!
+    let du2 = match svc.ask_phone_grant_mcp_json("sess-cold", "ws-1", "cold@example.com", "{\"reason\":\"retry same\"}", now_ms + 100L) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, "retry device_use failed: " + e); return }
+    }
+    let rec2 = match grant_proto::PhoneRequestRecord::from_json(du2) {
+      Ok(r) => r
+      Err(e) => { debug_assert(false, e); return }
+    }
+    debug_assert(rec2.id == rec1.id, "retry must reuse existing pending request id: " + rec1.id + " vs " + rec2.id)
+
+    let phone_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let phone_key = "ws-1/sub-cold/" + phone_id
+    let req_tok = host_runtime::CancelToken::new()
+    // Approve while phone is still offline (0 offers) -> `device_use` returns granted + adb:"gone"
+    let dec = svc.handle_phone_control(w, phone_key, "cold@example.com", "ws-1", "{\"adb\":{\"op\":\"decide\",\"request\":\"" + rec1.id + "\",\"scope\":\"hour\"}}", req_tok)
+    debug_assert(dec.status == 200, "approve cold-start grant: " + dec.body)
+    let du_gone = match svc.ask_phone_grant_mcp_json("sess-cold", "ws-1", "cold@example.com", "{\"reason\":\"check before offer\"}", now_ms + 200L) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    debug_assert(du_gone.contains("\"status\":\"granted\"") && du_gone.contains("\"adb\":\"gone\""), "granted before offer reports adb=gone: " + du_gone)
+
+    // Now the Android app auto-shares after seeing the grant -> phone comes online!
+    let share_line = adb_proto::AdbHeadEnvelope::{
+      adb: adb_proto::AdbShareAsk::{
+        op: adb_proto::AdbOp::Share,
+        phone: Some(phone_id),
+        device: Some("Pixel Cold"),
+        android: Some("15"),
+        package_name: Some("fail.still.app"),
+        adbd: Some(true),
+        pair: Some(false),
+        connect: Some(37555),
+        code: None,
+      },
+    }.to_json() + "\n"
+    let (sc, sa) = match host_runtime::socketpair() { Ok(p) => p; Err(e) => { debug_assert(false, e); return } }
+    let _ = tcp_write(w, sc, share_line)
+    let _ = host_runtime::shutdown_write(sc)
+    let handoff_ch : Channel[host_devices::ReverseTunnelHandoff] = Channel::new(16)
+    let stall = AtomicInt::new(0)
+    let refuse = AtomicInt::new(0)
+    let saw_peer = AtomicInt::new(0)
+    let auth_m = AtomicInt::new(0)
+    let auth_v = AtomicInt::new(0)
+    spawn_real_wire_phone_worker(w, s, handoff_ch, stall, refuse, saw_peer, auth_m, auth_v, "", ws_dir)
+    debug_assert(svc.share_phone_reverse(sa, phone_key, "cold@example.com", "Cold", "ws-1", handoff_ch).is_ok(), "auto-share after approval")
+    let _ = read_line_blocking(w, sc)
+    let _ = read_line_blocking(w, sc)
+    let st2 = read_line_blocking(w, sc)
+    debug_assert(st2.contains("\"adb\":\"connected\""), "cold-start phone reached connected: " + st2)
+
+    let du_live = match svc.ask_phone_grant_mcp_json("sess-cold", "ws-1", "cold@example.com", "{\"reason\":\"get transport\"}", now_ms + 300L) {
+      Ok(v) => v
+      Err(e) => { debug_assert(false, e); return }
+    }
+    let (serial_str, server_port) = match base_codec::json_parse(du_live) {
+      Ok(j) => {
+        let ser = match base_codec::json_get(j, "serial") { Some(Str(sv)) => sv; _ => "" }
+        let sp = match base_codec::json_get(j, "serverPort") { Some(Num(f, _)) => f.to_int(); _ => 0 }
+        (ser, sp)
+      }
+      Err(_) => ("", 0)
+    }
+    let colon = serial_str.index_of(":")
+    let door_port = serial_str.slice(colon + 1, serial_str.length()).to_int().unwrap_or(0)
+    debug_assert(door_port > 0 && server_port > 0, "cold-start grant exposes gated serial + private-IPC serverPort: " + du_live)
+
+    // P1-3: Fast-writer / slow-reader 256 KiB (> 4x Stream 64 KiB high_water) MUST NOT truncate!
+    let bp_fd = tcp_connect(w, "127.0.0.1", door_port)
+    debug_assert(bp_fd >= 0, "connect door for 256 KiB backpressure test")
+    let total_bytes = 262144
+    let sb = StringBuilder()
+    for _ in 0..<total_bytes { sb.write_string("Q") }
+    let payload = sb.to_string()
+    let got_len = AtomicInt::new(0)
+    scope(w, fn(inner : Scope) -> Unit {
+      spawn(inner, fn() -> Unit {
+        let mut off = 0
+        while off < payload.length() {
+          let end = if off + 16384 < payload.length() { off + 16384 } else { payload.length() }
+          let n = tcp_write(w, bp_fd, payload.slice(off, end))
+          if n <= 0 { break }
+          off = off + n
+        }
+        let _ = host_runtime::shutdown_write(bp_fd)
+      })
+      // Deliberately slow reader (4 KiB chunks with 2ms sleep) to trigger 64 KiB backpressure pause/resume!
+      let mut read_total = 0
+      while true {
+        let chunk = tcp_read(w, bp_fd, 4096)
+        if chunk.length() == 0 { break }
+        read_total = read_total + chunk.length()
+        sleep_ms(w, 2)
+      }
+      got_len.store(read_total)
+    })
+    tcp_close(w, bp_fd)
+    // Echo server echoes all 262144 bytes + "TAIL-FIN" (8 bytes) = 262152 bytes!
+    debug_assert(got_len.load() == total_bytes + 8, "256 KiB slow-reader backpressure must not truncate: got=" + got_len.load().to_string())
+
+    handoff_ch.close()
+    tcp_close(w, sc)
+    svc.stop()
+  })
+
+  cleanup_db(w, db)
+  io_println(w, "PASS 8: R4 cold-start 0-offer borrow + pending reuse + private AF_UNIX adb daemon + 256KiB slow-reader backpressure")
+}

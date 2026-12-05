@@ -29,11 +29,12 @@ function makeBundleSandbox(t: { after: (fn: () => void) => void }) {
     "natives/stillfail-station-w.exe",
     "natives/mesh.node",
     "natives/stillfail-runner",
+    "natives/stillfail-rescue",
+    "natives/stillfail-rescue.exe",
     "natives/stillfail-screen.exe",
     "natives/stillfail-screen-linux",
     "natives/agent-desktop.exe",
-    "natives/stillfail-reader",
-    "natives/stillfail-reader.exe",
+    "natives/ghostty-vt.dll",
     "natives/stillfail-pion",
     "natives/stillfail-pion.exe",
     "natives/still.fail Helper.app/Contents/MacOS/helper",
@@ -55,20 +56,21 @@ function makeBundleSandbox(t: { after: (fn: () => void) => void }) {
 set -eu
 case "$1" in
   */native.ts)
+    [ "$2" != check-win ] || exit 0
     case "$3" in
       launcher) name=stillfail-station ;;
       mesh) name=mesh.node ;;
       runner) name=stillfail-runner ;;
+      rescue) name=stillfail-rescue; case "$4" in win32-*) name=stillfail-rescue.exe ;; esac ;;
       helper) name='still.fail Helper.app' ;;
-      reader) name=stillfail-reader; [ "$4" = win32-x64 ] && name=stillfail-reader.exe ;;
-      pion-reader) name=stillfail-pion; [ "$4" = win32-x64 ] && name=stillfail-pion.exe ;;
+      pion-reader) name=stillfail-pion; case "$4" in win32-*) name=stillfail-pion.exe ;; esac ;;
       station-pion)
         if [ -n "\${STILLFAIL_STATION_PION:-}" ]; then
           printf '%s\\n' "$STILLFAIL_STATION_PION"
           exit 0
         fi
         name=stillfail-station-pion
-        [ "$4" = win32-x64 ] && name=stillfail-station-pion.exe
+        case "$4" in win32-*) name=stillfail-station-pion.exe ;; esac
         ;;
       screen) name=stillfail-screen.exe ;;
       screen-linux) name=stillfail-screen-linux ;;
@@ -88,11 +90,11 @@ esac
   return { root, file, fakeStationPionUnix, fakeStationPionWin };
 }
 
-test("station-bundle.sh bundles stillfail-station-pion for all four platforms including win32-x64 .exe", { skip: process.platform === "win32" }, (t) => {
+test("station-bundle.sh bundles stillfail-station-pion for every platform including Windows' .exe", { skip: process.platform === "win32" }, (t) => {
   const { root, fakeStationPionUnix, fakeStationPionWin } = makeBundleSandbox(t);
-  for (const platform of ["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"] as const) {
+  for (const platform of ["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64"] as const) {
     const out = join(root, `out-${platform}`);
-    const isWin = platform === "win32-x64";
+    const isWin = platform.startsWith("win32-");
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       BUNDLE_TEST_ROOT: root,
@@ -105,6 +107,8 @@ test("station-bundle.sh bundles stillfail-station-pion for all four platforms in
     const bundled = join(out, "stillfail/station", isWin ? "stillfail-station-pion.exe" : "stillfail-station-pion");
     assert.ok(existsSync(bundled), `${platform}: expected ${bundled}`);
     assert.equal(readFileSync(bundled, "utf8"), isWin ? "orig-station-pion-win32" : "orig-station-pion-unix", `${platform}: bytes`);
+    const bundledRescue = join(out, "stillfail/rescue", isWin ? "stillfail-rescue.exe" : "stillfail-rescue");
+    assert.ok(existsSync(bundledRescue), `${platform}: expected ${bundledRescue}`);
   }
 });
 
@@ -137,6 +141,8 @@ done
   const pairs = readFileSync(signLog, "utf8").trim().split("\n");
   const expectedTarget = `${join(outOk, "stillfail/station/stillfail-station-pion")}|fail.still.station-pion`;
   assert.ok(pairs.includes(expectedTarget), `expected ${expectedTarget} in sign-station.sh args:\n${pairs.join("\n")}`);
+  const expectedRescue = `${join(outOk, "stillfail/rescue/stillfail-rescue")}|fail.still.rescue`;
+  assert.ok(pairs.includes(expectedRescue), `expected ${expectedRescue} in sign-station.sh args:\n${pairs.join("\n")}`);
 
   // 2. Failed signing after mutating the target binary: fallback branch must re-copy the original ad-hoc binary.
   file(
@@ -161,7 +167,7 @@ exit 1
   );
 });
 
-test("pion-reader and shell-apple cache keys remain byte-for-byte identical to origin/main", (t) => {
+test("existing targets' cache keys remain byte-for-byte identical to origin/main's scripts/native.ts", (t) => {
   const show = spawnSync("git", ["show", "origin/main:scripts/native.ts"], { cwd: repoRoot, encoding: "utf8" });
   if (show.status !== 0) {
     t.skip("origin/main ref unavailable in checkout");
@@ -177,11 +183,17 @@ test("pion-reader and shell-apple cache keys remain byte-for-byte identical to o
   assert.notEqual(patched, show.stdout, "expected ROOT declaration in origin/main:scripts/native.ts");
   writeFileSync(mainScript, patched);
 
+  // (the station's parts, readers and shells of every target origin/main has: Windows on ARM64's station parts are new
+  // targets beside them, and the keys of those before stay theirs)
+  const station = ["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"];
   const checks: [string, string][] = [
-    ["pion-reader", "darwin-arm64"],
-    ["pion-reader", "linux-x64"],
-    ["pion-reader", "linux-arm64"],
-    ["pion-reader", "win32-x64"],
+    ...["launcher", "mesh", "runner", "rescue", "pion-reader"].flatMap((p) => station.map((t): [string, string] => [p, t])),
+    // (station-pion is the station host on every platform, its own inputs and recipe: its keys are not origin/main's)
+    ["screen", "win32-x64"], ["agent-desktop", "win32-x64"], ["agent-desktop", "darwin-arm64"],
+    ["shell-station", "linux-x64"], ["shell-station", "linux-arm64"], ["shell-station", "win32-x64"],
+    // (not the engine's: its sources moved to client/hermes-host/engine with apps/mbui, so its key changed once there)
+    ["shell", "win32-x64"], ["shell", "win32-arm64"],
+    ["ghostty-vt", "win32-x64"], ["ghostty-vt", "win32-arm64"],
     ["shell-apple", "darwin-arm64"],
     ["shell-apple", "ios-arm64"],
     ["shell-apple", "ios-sim-arm64"],

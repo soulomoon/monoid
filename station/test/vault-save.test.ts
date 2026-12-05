@@ -334,9 +334,10 @@ test("a secret kept for and used by the person the agent names, who wrote in the
     await use.run("s1", { item: "Kimi key", reason: "use it", command: "true", person: "bob@x.com" });
     assert.equal(h.cards[1]!.card.assignee, "bob@x.com");
 
-    // Left out, it is the starter's as before.
-    await save.run("s1", { name: "Other", about: "另一个", kind: "token", reason: "keep it", value: "other" });
-    assert.equal(h.cards[2]!.card.assignee, "slack:c:u1");
+    // Left out, the starter's: a platform's name whose email is not known here, so nothing is kept for them and no card
+    // waits for no one (sessions/starter.ts).
+    await assert.rejects(save.run("s1", { name: "Other", about: "另一个", kind: "token", reason: "keep it", value: "other" }), /not known here yet/);
+    assert.equal(h.cards.length, 2);
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }

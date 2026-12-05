@@ -1,0 +1,635 @@
+// What turning a workspace's lock on would sign, 1:1 with `client/core-ts/src/views/lock.ts` `draft`, `draftDevices`,
+// `draftView` and the `toggle` call: the stations of the workspace asked whether they understand a lock (`GET /lock`:
+// one from before answers 404, one keeping a lock of its own keeps another), the devices that came to them (`GET
+// /lock/devices`, of the cloud only where none says), and what the owner left out (`excluded`), the account's alone.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// One workspace's draft (`part(ws)`): each station asked (`ok`, `other`, `old`, `offline`), the devices that came to
+/// them (None: not read yet), what is left out, and the read under way with those waiting on it.
+struct LockDraft {
+  // which draft this is (`LockWrites.draft_serial` as it was made): one let go of and made again is another
+  serial : Int
+  probes : Map[String, String]
+  mut devices : Option[Array[base_codec::Json]]
+  excluded : Map[String, Bool]
+  mut reading : Bool
+  waiting : Array[() -> Unit]
+}
+
+/// A device the draft would sign (`draftDevices`): this one first, then the others that came to the stations.
+struct DraftDevice {
+  id : String
+  sub : String
+  kind : String
+  label : String
+  older : Bool
+  endpoint : String
+  seen : Double
+  this : Bool
+}
+
+/// What a station said to a request of the lock's (`#station`, LOCK_ASKED_MS at most): its status and body, or why
+/// none came (`offline`: no transport mounted, or none by the deadline).
+enum StationSaid {
+  Answered(Int, base_codec::Json)
+  NoAnswer(String)
+}
+
+/// Set how this device's lock key is made where none is kept (`Signer.make`, `core_runtime` `DeviceIdentity::make_k`):
+/// the key's id once made and told (`set_device_identity`), else why not. Never asked where a key is in hand.
+pub fn ClientCore::set_lock_signer_maker(self : ClientCore, make : ((Result[String, String]) -> Unit) -> Unit) -> Unit {
+  self.lock_writes.make_signer = Some(make)
+}
+
+/// Whether a draft changed since this was last asked (the `lockDraft` topic to be told), cleared by asking.
+pub fn ClientCore::take_lock_draft_touched(self : ClientCore) -> Bool {
+  let t = self.lock_writes.draft_touched
+  self.lock_writes.draft_touched = false
+  t
+}
+
+/// The drafts of `ws` (all, for `None`) let go of: what they were read under changed (`handle_auth_boundary`).
+fn ClientCore::drop_lock_drafts(self : ClientCore, ws : Option[String]) -> Unit {
+  match ws {
+    Some(w) => self.lock_writes.drafts.remove(w)
+    None => self.lock_writes.drafts.clear()
+  }
+  self.lock_writes.draft_touched = true
+}
+
+fn ClientCore::lock_draft_of(self : ClientCore, ws : String) -> LockDraft {
+  match self.lock_writes.drafts.get(ws) {
+    Some(d) => d
+    None => {
+      self.lock_writes.draft_serial += 1
+      let d = LockDraft::{ serial: self.lock_writes.draft_serial, probes: Map::new(), devices: None, excluded: Map::new(), reading: false, waiting: [] }
+      self.lock_writes.drafts.set(ws, d)
+      d
+    }
+  }
+}
+
+/// A device or station of the draft left out, or put back (`toggle`).
+fn ClientCore::lock_toggle(self : ClientCore, ws : String, id : String) -> Unit {
+  let d = self.lock_draft_of(ws)
+  if d.excluded.get(id).is_some() {
+    d.excluded.remove(id)
+  } else {
+    d.excluded.set(id, true)
+  }
+  self.lock_writes.draft_touched = true
+}
+
+/// One request of the lock's to station `id` of `ws`, LOCK_ASKED_MS at most.
+fn ClientCore::lock_station_ask_k(
+  self : ClientCore,
+  ws : String,
+  id : String,
+  method : String,
+  path : String,
+  body : Bytes,
+  k : (StationSaid) -> Unit,
+  may : Option[() -> Bool] = None,
+  failed : Option[(effect::EffectError) -> Unit] = None,
+  refused : Option[(base_codec::Json) -> Unit] = None,
+) -> Unit {
+  let tr = match self.lock_station_transport(ws, id) {
+    Some(t) => t
+    None => {
+      k(StationSaid::NoAnswer("offline"))
+      return
+    }
+  }
+  let answered = [false]
+  let once = fn(v : StationSaid) -> Unit {
+    if answered[0] {
+      return
+    }
+    answered[0] = true
+    k(v)
+  }
+  let deadline = self.rt.fork_quiet_named("lock-ask-deadline:" + id, fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a deadline on a lock request to a station (`ASKED_MS`)
+    effect::sleep_k(LOCK_ASKED_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => once(StationSaid::NoAnswer("offline"))
+        _ => ()
+      }
+      dk(effect::Exit::Succeeded(()))
+    })
+  })
+  let headers = if body.length() > 0 { [("content-type", "application/json")] } else { [("accept", "application/json")] }
+  let _ = self.rt.fork_quiet_named("lock-ask:" + id, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // (what it is asked for looked at again as its task runs: nothing sent once that no longer stands)
+    match may {
+      Some(m) => if !m() {
+        deadline.interrupt()
+        once(StationSaid::NoAnswer("no longer asked"))
+        fk(effect::Exit::Succeeded(()))
+        return
+      }
+      None => ()
+    }
+    (tr.request_k)(method, path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      deadline.interrupt()
+      match ex {
+        effect::Exit::Succeeded(reply) => {
+          // (a 2xx that is no JSON is no answer: never read as one saying nothing; a refusal's words may be plain)
+          match base_codec::json_parse(bytes_to_str(reply.body)) {
+            base_codec::JsonParseResult::Ok(j) => once(StationSaid::Answered(reply.status, j))
+            base_codec::JsonParseResult::Err(_) =>
+            if reply.status >= 200 && reply.status < 300 {
+              once(StationSaid::NoAnswer("not an answer"))
+            } else {
+              once(StationSaid::Answered(reply.status, base_codec::json_obj([("error", base_codec::json_str(bytes_to_str(reply.body)))])))
+            }
+          }
+        }
+        effect::Exit::Failed(e) => {
+          match failed {
+            Some(f) => f(e)
+            None => ()
+          }
+          // (this request's own refusal, as its station said it: `failure.data`)
+          match (refused, station_mesh_refusal_json(e)) {
+            (Some(r), Some(j)) => r(j)
+            _ => ()
+          }
+          once(StationSaid::NoAnswer(effect_error_text(e)))
+        }
+        effect::Exit::Interrupted => once(StationSaid::NoAnswer("interrupted"))
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+/// Whether a station's answer says it does not know the route (one from before locks: its 404, or `no route`).
+fn lock_station_old(status : Int, data : base_codec::Json, said : String) -> Bool {
+  status == 404 || said.contains("404") || said.contains("no route") || j_str(data, "error").contains("no route")
+}
+
+/// The draft of turning `ws`'s lock on read again (`draft`): each station of the workspace asked, the devices that came
+/// to them merged, of the cloud only where none says; `k` once done. One read at a time, those asking meanwhile told as
+/// it ends. What it reads is kept only for the account it began under.
+fn ClientCore::read_lock_draft_k(self : ClientCore, ws : String, sub : String, k : () -> Unit) -> Unit {
+  let d = self.lock_draft_of(ws)
+  d.waiting.push(k)
+  if d.reading {
+    return
+  }
+  d.reading = true
+  let epoch = self.account_epoch
+  let finish = fn() -> Unit {
+    d.reading = false
+    self.lock_writes.draft_touched = true
+    let ks : Array[() -> Unit] = []
+    for i in 0..<d.waiting.length() {
+      ks.push(d.waiting[i])
+    }
+    d.waiting.clear()
+    for i in 0..<ks.length() {
+      ks[i]()
+    }
+  }
+  let stations = list_workspace_stations(self.db, ws)
+  let came : Array[Array[base_codec::Json]] = []
+  let devices_of_cloud = fn() -> Unit {
+    if came.length() > 0 || self.account_epoch != epoch {
+      if self.account_epoch == epoch {
+        d.devices = Some(lock_merge_seen(came))
+      }
+      finish()
+      return
+    }
+    let path = "/v1/workspaces/" + encode_uri_component(ws) + "/devices"
+    self.cloud_lock_req_k(sub, "GET", path, None, LOCK_ASKED_MS, fn() -> Bool { self.account_epoch == epoch }, fn(step : CloudLockStep) -> Unit {
+      if self.account_epoch == epoch {
+        d.devices = Some(match step {
+          CloudLockStep::Done(j) => json_arr_of(j, "devices")
+          CloudLockStep::Refused(_, _, _) => []
+        })
+      }
+      finish()
+    })
+  }
+  if stations.length() == 0 {
+    devices_of_cloud()
+    return
+  }
+  let left = [stations.length()]
+  let one_done = fn() -> Unit {
+    left[0] -= 1
+    if left[0] == 0 {
+      devices_of_cloud()
+    }
+  }
+  for i in 0..<stations.length() {
+    let id = stations[i].id
+    self.lock_station_ask_k(ws, id, "GET", "/lock", Bytes::new(0), fn(said : StationSaid) -> Unit {
+      if self.account_epoch != epoch {
+        one_done()
+        return
+      }
+      match said {
+        StationSaid::Answered(status, data) =>
+        if status >= 200 && status < 300 {
+          // one that answers with a lock of its own keeps another (turned on before, not off there): reset first; an
+          // answer that says neither, plainly, is no answer
+          let probe = match base_codec::json_get(data, "head") {
+            Some(base_codec::Json::Null) => "ok"
+            Some(h) => if lock_head_of(h).is_some() { "other" } else { "offline" }
+            None => "offline"
+          }
+          d.probes.set(id, probe)
+          if probe == "offline" {
+            self.lock_writes.draft_touched = true
+            one_done()
+            return
+          }
+          self.lock_writes.draft_touched = true
+          if !json_str_list(data, "serves").contains("devices") {
+            one_done()
+            return
+          }
+          self.lock_station_ask_k(ws, id, "GET", "/lock/devices", Bytes::new(0), fn(ds : StationSaid) -> Unit {
+            match ds {
+              StationSaid::Answered(s2, d2) => if s2 >= 200 && s2 < 300 && self.account_epoch == epoch {
+                came.push(json_arr_of(d2, "devices"))
+              }
+              StationSaid::NoAnswer(_) => ()
+            }
+            one_done()
+          })
+        } else {
+          d.probes.set(id, if lock_station_old(status, data, "") { "old" } else { "offline" })
+          self.lock_writes.draft_touched = true
+          one_done()
+        }
+        StationSaid::NoAnswer(why) => {
+          d.probes.set(id, if lock_station_old(0, base_codec::json_obj([]), why) { "old" } else { "offline" })
+          self.lock_writes.draft_touched = true
+          one_done()
+        }
+      }
+    })
+  }
+}
+
+/// `{seq, hash, genesis}` as a station or the cloud said it (`readHead`), None where it is not one.
+fn lock_head_of(h : base_codec::Json) -> Option[(Int, String, String)] {
+  let seq = match base_codec::json_get(h, "seq") {
+    Some(base_codec::Json::Num(n, _)) => match json_safe_int(n) { Some(x) => x; None => return None }
+    _ => return None
+  }
+  let hash = match base_codec::json_get(h, "hash") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return None
+  }
+  Some((seq, hash, j_str(h, "genesis")))
+}
+
+fn json_arr_of(j : base_codec::Json, k : String) -> Array[base_codec::Json] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+}
+
+fn json_str_list(j : base_codec::Json, k : String) -> Array[String] {
+  let out : Array[String] = []
+  let xs = json_arr_of(j, k)
+  for i in 0..<xs.length() {
+    match xs[i] {
+      base_codec::Json::Str(s) => out.push(s)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn json_num_or(j : base_codec::Json, k : String, d : Double) -> Double {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, _)) => n
+    _ => d
+  }
+}
+
+/// The devices each station said came to it, one per person and device (`mergeSeen`): what a later list says over
+/// what an earlier did, their base, kind and label kept where it says none, first seen the earliest, last the latest.
+fn lock_merge_seen(lists : Array[Array[base_codec::Json]]) -> Array[base_codec::Json] {
+  let order : Array[String] = []
+  let by : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<lists.length() {
+    for j in 0..<lists[i].length() {
+      let r = lists[i][j]
+      let key = j_str(r, "sub") + "\n" + j_str(r, "device")
+      match by.get(key) {
+        None => {
+          order.push(key)
+          by.set(key, r)
+        }
+        Some(had) => {
+          let fields : Array[(String, base_codec::Json)] = []
+          let put = fn(k : String, v : base_codec::Json) -> Unit {
+            for x in 0..<fields.length() {
+              if fields[x].0 == k {
+                fields[x] = (k, v)
+                return
+              }
+            }
+            fields.push((k, v))
+          }
+          let put_all = fn(j : base_codec::Json) -> Unit {
+            match j {
+              base_codec::Json::Obj(fs) => {
+                for x in 0..<fs.length() {
+                  put(fs[x].0, fs[x].1)
+                }
+              }
+              _ => ()
+            }
+          }
+          put_all(had)
+          put_all(r)
+          let keep = ["base", "kind", "label"]
+          for x in 0..<keep.length() {
+            let f = keep[x]
+            match base_codec::json_get(r, f) {
+              Some(base_codec::Json::Null) | None =>
+              match base_codec::json_get(had, f) {
+                Some(v) => put(f, v)
+                None => ()
+              }
+              _ => ()
+            }
+          }
+          let inf = 1.0e308
+          let f1 = json_num_or(had, "first_seen", inf)
+          let f2 = json_num_or(r, "first_seen", inf)
+          put("first_seen", base_codec::json_num(if f1 < f2 { f1 } else { f2 }))
+          let l1 = json_num_or(had, "last_seen", 0.0)
+          let l2 = json_num_or(r, "last_seen", 0.0)
+          put("last_seen", base_codec::json_num(if l1 > l2 { l1 } else { l2 }))
+          by.set(key, base_codec::json_obj(fields))
+        }
+      }
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  for i in 0..<order.length() {
+    match by.get(order[i]) {
+      Some(v) => out.push(v)
+      None => ()
+    }
+  }
+  out
+}
+
+/// The workspace's view as the cloud last gave it, None where it is not kept or not readable.
+fn ClientCore::lock_workspace_view(self : ClientCore, ws : String) -> Option[base_codec::Json] {
+  match store::get_workspace(self.db, ws) {
+    sql::SqlResult::Ok(Some(row)) =>
+    match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(j) => Some(j)
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    _ => None
+  }
+}
+
+/// This device's name as its person called it (prefs `device.name`), "" for none.
+fn ClientCore::lock_device_name(self : ClientCore) -> String {
+  match store::get_device_prefs(self.db) {
+    sql::SqlResult::Ok(p) =>
+    match base_codec::json_get(p, "device") {
+      Some(dv) => j_str(dv, "name")
+      None => ""
+    }
+    sql::SqlResult::Err(_) => ""
+  }
+}
+
+/// What this device says of itself as it asks for a credential with its claim for the endpoint
+/// (`client/core-ts/src/sync/cloud.ts` `#credential`'s `said`: the claim's base key and proof, an app's kind, the name
+/// its person gave it or "").
+pub fn ClientCore::credential_said(self : ClientCore, claim : EndpointClaim) -> DeviceSaid {
+  DeviceSaid::{ base: claim.device, proof: claim.proof, kind: self.device_kind, label: self.lock_device_name() }
+}
+
+/// The devices the draft would sign (`draftDevices`): this one first, then the others of the workspace's members that
+/// asked for credentials; older clients by the endpoint they asked for.
+fn ClientCore::lock_draft_devices(self : ClientCore, ws : String) -> Array[DraftDevice] {
+  let d = self.lock_draft_of(ws)
+  let members : Map[String, Bool] = Map::new()
+  match self.lock_workspace_view(ws) {
+    Some(v) => {
+      let ms = json_arr_of(v, "members")
+      for i in 0..<ms.length() {
+        members.set(j_str(ms[i], "sub"), true)
+      }
+    }
+    None => ()
+  }
+  let out : Array[DraftDevice] = []
+  if self.device_id.length() > 0 {
+    out.push(DraftDevice::{
+      id: self.device_id,
+      sub: self.membership.effective_sub(),
+      kind: if self.device_kind == "app" { "app" } else { "web" },
+      label: self.lock_device_name(),
+      older: false,
+      endpoint: "",
+      seen: (self.rt.now().to_double() / 1000.0).floor(),
+      this: true,
+    })
+  }
+  let came = match d.devices {
+    Some(xs) => xs
+    None => []
+  }
+  for i in 0..<came.length() {
+    let r = came[i]
+    let sub = j_str(r, "sub")
+    if members.get(sub).is_none() {
+      continue
+    }
+    let base = match base_codec::json_get(r, "base") {
+      Some(base_codec::Json::Str(b)) => Some(b)
+      _ => None
+    }
+    let id = match base {
+      Some(b) => b
+      None => j_str(r, "device")
+    }
+    let mut dup = false
+    for x in 0..<out.length() {
+      if out[x].id == id {
+        dup = true
+      }
+    }
+    if dup {
+      continue
+    }
+    out.push(DraftDevice::{
+      id: id,
+      sub: sub,
+      kind: if j_str(r, "kind") == "web" { "web" } else { "app" },
+      label: j_str(r, "label"),
+      older: base.is_none(),
+      endpoint: j_str(r, "device"),
+      seen: json_num_or(r, "last_seen", 0.0),
+      this: false,
+    })
+  }
+  out
+}
+
+/// A device's name as people know it (`deviceText`): its own name, else what kind of client it is.
+fn ClientCore::lock_device_text(self : ClientCore, kind : String, label : String, older : Bool) -> String {
+  if label.length() > 0 {
+    return label
+  }
+  if older {
+    return i18n::tr(self.lang, "web-pages.security.olderClient")
+  }
+  if kind == "web" { i18n::tr(self.lang, "web-pages.security.webDevice") } else { i18n::tr(self.lang, "web-pages.security.appDevice") }
+}
+
+/// What the `lockDraft` topic says where there is nothing to say (`NO_DRAFT`).
+fn lock_no_draft() -> base_codec::Json {
+  base_codec::json_obj([
+    ("available", base_codec::json_bool(false)),
+    ("loading", base_codec::json_bool(false)),
+    ("canSign", base_codec::json_bool(false)),
+    ("owner", base_codec::json_bool(false)),
+    ("ready", base_codec::json_bool(false)),
+    ("members", base_codec::json_arr([])),
+    ("devices", base_codec::json_arr([])),
+    ("stations", base_codec::json_arr([])),
+  ])
+}
+
+/// The `lockDraft` topic (`draftView`): the draft as read, the read begun where none was made yet (as the TypeScript
+/// core reads it once the topic is shown).
+fn ClientCore::evaluate_lock_draft_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws = match topic.param("workspace") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  if ws.length() == 0 || self.membership.is_unauthenticated() || !self.can_read_workspace(ws) || self.membership.role_of(ws).is_none() {
+    return Some(protocol::CoreEvent::Value(id, lock_no_draft(), None))
+  }
+  // (its roster and devices are the workspace's: none shown while its permissions are confirmed again)
+  if !self.can_read_confirmed_key(ws, "workspace:" + ws) {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  let d = self.lock_draft_of(ws)
+  if d.devices.is_none() && !d.reading {
+    self.read_lock_draft_k(ws, self.membership.effective_sub(), fn() -> Unit { () })
+  }
+  Some(protocol::CoreEvent::Value(id, self.lock_draft_view(ws), None))
+}
+
+fn ClientCore::lock_draft_view(self : ClientCore, ws : String) -> base_codec::Json {
+  let d = self.lock_draft_of(ws)
+  let v = match self.lock_workspace_view(ws) {
+    Some(j) => j
+    None => base_codec::json_obj([])
+  }
+  let ms = json_arr_of(v, "members")
+  let members : Array[base_codec::Json] = []
+  let names : Map[String, String] = Map::new()
+  for i in 0..<ms.length() {
+    let m = ms[i]
+    let name = j_str(m, "name")
+    let email = j_str(m, "email")
+    let role = j_str(m, "role")
+    let shown = if name.length() > 0 { name } else { email }
+    names.set(j_str(m, "sub"), shown)
+    members.push(base_codec::json_obj([
+      ("sub", base_codec::json_str(j_str(m, "sub"))),
+      ("email", base_codec::json_str(email)),
+      ("name", base_codec::json_str(name)),
+      ("role", base_codec::json_str(role)),
+      ("nameText", base_codec::json_str(shown)),
+      ("roleText", base_codec::json_str(views::role_text(role, self.lang))),
+    ]))
+  }
+  let devices : Array[base_codec::Json] = []
+  let ds = self.lock_draft_devices(ws)
+  for i in 0..<ds.length() {
+    let x = ds[i]
+    let person = match names.get(x.sub) {
+      Some(n) => n
+      None => ""
+    }
+    let what = if x.this { i18n::tr(self.lang, "web-pages.security.thisDevice") } else { self.lock_device_text(x.kind, x.label, x.older) }
+    let how = (if x.older {
+      i18n::tr(self.lang, "web-pages.security.olderHow")
+    } else if x.kind == "web" {
+      i18n::tr(self.lang, "web-pages.security.web")
+    } else {
+      i18n::tr(self.lang, "web-pages.security.app")
+    }) + (if x.this && x.kind == "app" { " · " + i18n::tr(self.lang, "web-pages.security.signs") } else { "" })
+    devices.push(base_codec::json_obj([
+      ("id", base_codec::json_str(x.id)),
+      ("person", base_codec::json_str(person)),
+      ("kind", base_codec::json_str(x.kind)),
+      ("label", base_codec::json_str(x.label)),
+      ("older", base_codec::json_bool(x.older)),
+      ("current", base_codec::json_bool(x.this)),
+      ("last_seen", base_codec::json_num(x.seen)),
+      ("on", base_codec::json_bool(x.this || d.excluded.get(x.id).is_none())),
+      ("fixed", base_codec::json_bool(x.this)),
+      ("nameText", base_codec::json_str(person + " · " + what)),
+      ("howText", base_codec::json_str(how)),
+    ]))
+  }
+  let stations : Array[base_codec::Json] = []
+  let listed = list_workspace_stations(self.db, ws)
+  let mut ready = self.device_id.length() > 0 && d.devices.is_some()
+  for i in 0..<listed.length() {
+    let s = listed[i]
+    let state = match d.probes.get(s.id) {
+      Some(p) => p
+      None => "asking"
+    }
+    if state == "asking" {
+      ready = false
+    }
+    let text = match state {
+      "ok" => base_codec::json_null()
+      "asking" => base_codec::json_str(i18n::tr(self.lang, "web-pages.security.asking"))
+      "old" => base_codec::json_str(i18n::tr(self.lang, "web-pages.security.tooOld"))
+      "other" => base_codec::json_str(i18n::tr_branded(self.lang, "core-misc.lock.stationOtherLock", self.cloud_origin))
+      _ => base_codec::json_str(i18n::tr(self.lang, "web-pages.security.offline"))
+    }
+    stations.push(base_codec::json_obj([
+      ("id", base_codec::json_str(s.id)),
+      ("name", base_codec::json_str(s.name)),
+      ("version", match s.version { Some(x) => base_codec::json_str(x); None => base_codec::json_null() }),
+      ("state", base_codec::json_str(state)),
+      ("on", base_codec::json_bool(state == "ok" && d.excluded.get(s.id).is_none())),
+      ("fixed", base_codec::json_bool(state != "ok")),
+      ("stateText", text),
+    ]))
+  }
+  base_codec::json_obj([
+    ("available", base_codec::json_bool(true)),
+    ("loading", base_codec::json_bool(d.devices.is_none())),
+    ("canSign", base_codec::json_bool(self.device_kind == "app")),
+    ("owner", base_codec::json_bool(j_str(v, "role") == "owner" || self.membership.role_of(ws) == Some("owner"))),
+    ("members", base_codec::json_arr(members)),
+    ("devices", base_codec::json_arr(devices)),
+    ("stations", base_codec::json_arr(stations)),
+    ("ready", base_codec::json_bool(ready)),
+  ])
+}

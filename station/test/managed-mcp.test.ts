@@ -20,7 +20,7 @@ import { maskValue } from "../src/ops/agent-env.ts";
 import { ManagedMcp } from "../src/tools/managed-mcp.ts";
 import { ManagedMcpAsks, mcpServerTools } from "../src/tools/managed-mcp-tool.ts";
 import { given } from "./hub-fakes.ts";
-import type { McpClient, McpClientEvents, UpstreamTool } from "../src/tools/managed-mcp-client.ts";
+import { RemoteMcpClient, type McpClient, type McpClientEvents, type UpstreamTool } from "../src/tools/managed-mcp-client.ts";
 import {
   MAX_RESULT_BYTES,
   MAX_TOOL_NAME_LEN,
@@ -768,8 +768,63 @@ test("mcp_servers agent tool: list is immediate, writes require owner/admin card
     assert.equal(notices.length, 3);
     assert.ok(notices[2]!.text.includes("declined"));
 
+    // 8. the card's options carry ids, and an id decides over whatever label came with it
+    assert.deepEqual((posted[2]!.card.options as { id: string; label: string }[]).map((o) => [o.id, o.label]), [["confirm", "批准并应用"], ["decline", "拒绝"]]);
+    await tool!.run!("sess-1", { action: "remove", args: { name: "docs", reason: "declined by id" } });
+    const at3 = { thread: posted[3]!.thread, n: 4, ts: posted[3]!.ts };
+    asks.chosen({ email: "o@example.com" }, posted[3]!.card, "批准并应用", at3, "decline");
+    assert.ok((config.raw().mcpServers as Record<string, unknown> | undefined)?.docs !== undefined);
+    assert.ok(notices[3]!.text.includes("declined"));
+    await tool!.run!("sess-1", { action: "remove", args: { name: "docs", reason: "approved by id in English" } });
+    const at4 = { thread: posted[4]!.thread, n: 5, ts: posted[4]!.ts };
+    asks.chosen({ email: "o@example.com" }, posted[4]!.card, "Approve and apply", at4, " confirm ");
+    await told(5);
+    assert.equal((config.raw().mcpServers as Record<string, unknown> | undefined)?.docs, undefined);
+    assert.ok(notices[4]!.text.includes("approved"));
+
     await mgr.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("RemoteMcpClient.close resolves when a hanging HTTP DELETE is aborted by its timeout signal", async () => {
+  let deleteAborted = false;
+  const fakeFetch: typeof fetch = (async (_url, init) => {
+    const method = init?.method ?? "GET";
+    if (method === "DELETE") {
+      const signal = init?.signal;
+      assert.ok(signal instanceof AbortSignal, "HTTP DELETE during close() must pass a timeout AbortSignal");
+      return await new Promise<Response>((_resolve, reject) => {
+        const fail = () => {
+          deleteAborted = true;
+          reject(signal.reason ?? new Error("aborted"));
+        };
+        if (signal.aborted) fail();
+        else signal.addEventListener("abort", fail, { once: true });
+      });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+    if (body.method === "initialize") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "fake", version: "1" } } }),
+        { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "sess-xyz" } },
+      );
+    }
+    if (body.method === "notifications/initialized") {
+      return new Response("", { status: 202 });
+    }
+    if (body.method === "tools/list") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [] } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  const client = new RemoteMcpClient("docs", { type: "http", url: "https://docs.example.com/mcp" }, {}, fakeFetch, 25);
+  await client.connect();
+  await client.close();
+  assert.equal(deleteAborted, true, "close() must resolve once the hanging DELETE is aborted by its timeout");
 });

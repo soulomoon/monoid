@@ -1,0 +1,557 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "host_connects"
+
+struct InputMark {
+  letter : Bool
+  thread : base_codec::Json
+  n : base_codec::Json
+}
+
+struct PendingInput {
+  deliveries : Array[InputMark]
+  notices_upto : Int64
+  choices : Array[Map[String,base_codec::Json]]
+  newest : String
+}
+
+struct InputBatch {
+  session : Map[String,base_codec::Json]
+  deliveries : Array[InputMark]
+  messages : Array[String]
+  mut trigger : base_codec::Json
+  // The last message a person can see (never a letter between stations): the live status follows it.
+  mut live_thread : base_codec::Json
+  mut trigger_ts : String
+  mut person : Option[String]
+  mut notices_upto : Int64
+}
+
+fn is_pasted_text_name(name : String) -> Bool {
+  // Matches Node `^pasted-text-[0-9a-f-]{36}\.txt$` (length 12 + 36 + 4 = 52).
+  if name.length() != 52 || !name.starts_with("pasted-text-") || !name.ends_with(".txt") { return false }
+  for i in 12..<48 {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || c == 45
+    if !ok { return false }
+  }
+  true
+}
+
+fn format_incoming_message(text : String, attachments_json : String, quotes_json : String) -> String {
+  let attachments : Array[base_codec::Json] = if attachments_json == "" || attachments_json == "[]" {
+    []
+  } else {
+    match readops_core::json_list(base_codec::json_str(attachments_json), readops_core::parse_attachment) {
+      Arr(xs) => xs
+      _ => []
+    }
+  }
+  let quotes : Array[base_codec::Json] = if quotes_json == "" || quotes_json == "[]" {
+    []
+  } else {
+    match readops_core::json_list(base_codec::json_str(quotes_json), readops_core::parse_quote) {
+      Arr(xs) => xs
+      _ => []
+    }
+  }
+  if attachments.length() == 0 && quotes.length() == 0 { return text }
+  let parts : Array[String] = []
+  let again : Map[String, Bool] = Map::new()
+  for q in quotes {
+    let role = field(q, "role")
+    let author = field(q, "author")
+    let qfile = field(q, "file")
+    let whose = if role == "agent" {
+      "your own earlier message"
+    } else if role == "page" {
+      let mut shot_path = ""
+      if qfile != "" {
+        for a in attachments {
+          if field(a, "name") == qfile { shot_path = field(a, "path"); break }
+        }
+      }
+      if shot_path != "" {
+        "a web page shown in the chat's preview (" + author + "), marked with its number in its own screenshot " + shot_path
+      } else {
+        "a web page shown in the chat's preview (" + author + "), marked with its number in the attached screenshot"
+      }
+    } else if role == "image" {
+      "an image marked in the chat (" + author + "), its number pinned on the marked image attached"
+    } else if role == "pdf" {
+      "a PDF shown in the chat's preview (" + author + ")"
+    } else if role == "file" {
+      "a file shown in the chat's preview (" + author + "), its lines and heading in the file's own text"
+    } else {
+      "a message from " + author
+    }
+    let ts = field(q, "ts")
+    let mut which = if ts != "" { whose + " " + ts + " in this conversation" } else { whose }
+    if qfile != "" && role != "page" && role != "image" {
+      for a in attachments {
+        if field(a, "name") == qfile {
+          let ap = field(a, "path")
+          which = which + ", its file " + ap + " (sent with that message, not again)"
+          again.set(ap, true)
+          break
+        }
+      }
+    }
+    let qlines : Array[String] = []
+    for line in field(q, "text").split("\n") { qlines.push("> " + line) }
+    let comment = field(q, "comment")
+    let tail = if comment == "" { "" } else { "\nTheir comment on it: " + comment }
+    parts.push("[Quote] From " + which + ":\n" + qlines.join("\n") + tail)
+  }
+  if text != "" { parts.push(text) }
+  let pasted : Array[String] = []
+  let attached : Array[String] = []
+  for item in attachments {
+    let name = field(item, "name")
+    let path = field(item, "path")
+    if is_pasted_text_name(name) { pasted.push("- " + path) }
+    if !again.contains(path) {
+      let sz = match prop(item, "size") {
+        Num(n, _) => n.to_int64().to_string()
+        _ => "0"
+      }
+      attached.push("- " + path + " (" + name + ", " + sz + " bytes)")
+    }
+  }
+  if pasted.length() > 0 {
+    parts.push("The user pasted text into the composer; its full contents are in these text attachments. Read them as part of the user's message:\n" + pasted.join("\n"))
+  }
+  if attached.length() > 0 {
+    parts.push("Attached files:\n" + attached.join("\n"))
+  }
+  if parts.length() == 0 { text } else { parts.join("\n\n") }
+}
+
+fn InputBatch::add_delivery(self : InputBatch, row : Map[String,base_codec::Json]) -> Unit {
+  let mark = InputMark::{
+    letter:sql_db::row_val(row,"letter") is Num(n,_) && n==1.0,
+    thread:sql_db::row_val(row,"thread"),n:sql_db::row_val(row,"n"),
+  }
+  self.deliveries.push(mark)
+  let seen = text_column(row,"trigger_ts")
+  if !mark.letter && seen != "" {
+    self.live_thread = mark.thread
+    self.trigger_ts = seen
+  }
+  if self.person.is_none() && !mark.letter && text_column(row,"incoming_kind") == "person" {
+    let author = text_column(row,"incoming_author")
+    if author != "" {
+      let surface = text_column(row,"incoming_surface")
+      let connect = text_column(row,"incoming_connect")
+      let who = if surface == "chat" { author } else { "slack:" + connect + ":" + author }
+      self.person = Some(who)
+      self.trigger = mark.thread
+    }
+  }
+  let address = text_column(row,"channel")+"/"+text_column(row,"thread_ts")
+  let body = format_incoming_message(text_column(row,"incoming"), text_column(row,"incoming_attachments"), text_column(row,"incoming_quotes"))
+  self.messages.push("<message thread=\""+address+"\">\n"+body+"\n</message>")
+}
+
+fn InputBatch::add_notices(self : InputBatch, notes : Array[InboxNotice]) -> Unit {
+  for note in notes {
+    self.messages.push(station_notice_message(note))
+    self.notices_upto = note.id
+  }
+}
+
+fn InputBatch::newest(self : InputBatch) -> String {
+  let last = if self.deliveries.length() == 0 { [] } else {
+    let item = self.deliveries[self.deliveries.length()-1]
+    [base_codec::json_bool(item.letter),item.thread,item.n]
+  }
+  base_codec::json_stringify(base_codec::json_arr([base_codec::json_arr(last),base_codec::json_int64(self.notices_upto)]))
+}
+
+fn acknowledge(w : World, db : sql_db::Db, notices : InboxNotices, key : String, run : Running) -> Result[Unit,sql_db::SqlError] {
+  let pending = match run.pending { Some(p) => p; None => return Ok(()) }
+  commit_pending_input(db,notices,key,pending,clock_now_ms(w))?
+  run.pending = None
+  Ok(())
+}
+
+fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64) -> Result[Unit,sql_db::SqlError] {
+  let now = sql_db::int64_to_json(at)
+  let k = base_codec::json_str(key)
+  if pending.deliveries.length()>0 || pending.choices.length()>0 { db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    for item in pending.deliveries {
+      let table = if item.letter { "letter_deliveries" } else { "deliveries" }
+      let _ = t.run("UPDATE "+table+" SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n])?
+    }
+    for choice in pending.choices {
+      let _ = t.run("UPDATE card_choices SET told_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND told_at IS NULL",[now,k,sql_db::row_val(choice,"thread"),sql_db::row_val(choice,"n")])?
+    }
+    Ok(())
+  })? }
+  notices.ack(key,pending.notices_upto)
+  Ok(())
+}
+
+fn pending_row_at(row : Map[String,base_codec::Json]) -> Double {
+  match sql_db::row_val(row,"incoming_at") {
+    Num(d,_) => d
+    _ => 0.0
+  }
+}
+
+let PENDING_SAID_SQL : String = "SELECT s.*,0 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,m.ts AS trigger_ts,m.author_kind AS incoming_kind,m.author AS incoming_author,m.text AS incoming,COALESCE(m.attachments,'') AS incoming_attachments,COALESCE(m.quotes,'') AS incoming_quotes,COALESCE(m.at,0) AS incoming_at FROM deliveries d JOIN sessions s ON s.key=d.session AND " + INBOX_SESSION_LIVE + " JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN entries m ON m.thread=d.thread AND m.n=d.n WHERE d.delivered_at IS NULL ORDER BY d.rowid"
+
+fn pending_batches_read(
+  db : sql_db::Db,
+  notices : InboxNotices,
+  on_said : Option[() -> Unit] = None,
+) -> Result[(Array[InputBatch], Bool), sql_db::SqlError] {
+  db.savepoint_swallow_err(
+    "pending_batches_read",
+    fn(sp_db : sql_db::Db) -> Result[(Array[InputBatch], Bool), sql_db::SqlError] {
+      let edits_ready = match builders_legacy::merged_read_ready(sp_db) {
+        Ok(b) => b
+        Err(builders_core::StepError::Sql(e)) => return Err(e)
+        Err(_) => false
+      }
+      let said = sp_db.all(PENDING_SAID_SQL, [])?
+      match on_said { Some(f) => f(); None => () }
+      let unprepared_keys : Map[String, Bool] = Map::new()
+      for row in said {
+        let key = text_column(row, "key")
+        if unprepared_keys.contains(key) { continue }
+        let thr = sql_db::row_val(row, "thread")
+        let nval = sql_db::row_val(row, "n")
+        let merged_row = if edits_ready {
+          sp_db.first("SELECT text,COALESCE(attachments,'') AS attachments,COALESCE(quotes,'') AS quotes FROM merged WHERE thread=?1 AND n=?2", [thr, nval])?
+        } else {
+          match builders_legacy::bounded_edit_key(sp_db, thr, nval) {
+            Ok(builders_legacy::EditKey::Key(Some(ek))) => sp_db.first("SELECT text,COALESCE(attachments,'') AS attachments,COALESCE(quotes,'') AS quotes FROM entries WHERE thread=?1 AND n=CAST(?2 AS INTEGER)", [thr, base_codec::json_str(ek)])?
+            Ok(builders_legacy::EditKey::Key(None)) => None
+            Ok(builders_legacy::EditKey::Unprepared) => { unprepared_keys.set(key, true); None }
+            Err(builders_core::StepError::Sql(e)) => return Err(e)
+            Err(_) => { unprepared_keys.set(key, true); None }
+          }
+        }
+        match merged_row {
+          Some(ed) => {
+            row.set("incoming", sql_db::row_val(ed, "text"))
+            row.set("incoming_attachments", sql_db::row_val(ed, "attachments"))
+            row.set("incoming_quotes", sql_db::row_val(ed, "quotes"))
+          }
+          None => ()
+        }
+      }
+      let letters_head = "SELECT s.*,1 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,'' AS trigger_ts,'' AS incoming_kind,'' AS incoming_author,l.text AS incoming,"
+      let letters_tail = ",'' AS incoming_quotes,COALESCE(l.at,0) AS incoming_at FROM letter_deliveries d JOIN sessions s ON s.key=d.session AND "+INBOX_SESSION_LIVE+" JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN letters l ON l.thread=d.thread AND l.n=d.n WHERE d.delivered_at IS NULL ORDER BY d.rowid"
+      let letters = match sp_db.all(letters_head + "COALESCE(l.attachments,'') AS incoming_attachments" + letters_tail, []) {
+        Ok(rows) => rows
+        Err(e) if e.message.contains("no such column: l.attachments") => sp_db.all(letters_head + "'' AS incoming_attachments" + letters_tail, [])?
+        Err(e) => return Err(e)
+      }
+      let keys : Array[String] = []
+      let said_by_key : Map[String,Array[Map[String,base_codec::Json]]] = Map::new()
+      let letters_by_key : Map[String,Array[Map[String,base_codec::Json]]] = Map::new()
+      for row in said {
+        let key = text_column(row,"key")
+        if unprepared_keys.contains(key) { continue }
+        match said_by_key.get(key) {
+          Some(xs) => xs.push(row)
+          None => { keys.push(key); said_by_key.set(key,[row]) }
+        }
+      }
+      for row in letters {
+        let key = text_column(row,"key")
+        if unprepared_keys.contains(key) { continue }
+        match letters_by_key.get(key) {
+          Some(xs) => xs.push(row)
+          None => {
+            if !said_by_key.contains(key) { keys.push(key) }
+            letters_by_key.set(key,[row])
+          }
+        }
+      }
+      let by_key : Map[String,InputBatch] = Map::new()
+      let ordered : Array[InputBatch] = []
+      for key in keys {
+        let s_rows = said_by_key.get(key).unwrap_or([])
+        let l_rows = letters_by_key.get(key).unwrap_or([])
+        let mut i = 0
+        let mut j = 0
+        while i < s_rows.length() || j < l_rows.length() {
+          let row = if j >= l_rows.length() || (i < s_rows.length() && pending_row_at(s_rows[i]) <= pending_row_at(l_rows[j])) {
+            let r = s_rows[i]
+            i = i + 1
+            r
+          } else {
+            let r = l_rows[j]
+            j = j + 1
+            r
+          }
+          let batch = match by_key.get(key) {
+            Some(b) => b
+            None => {
+              let b = InputBatch::{session:row,deliveries:[],messages:[],trigger:sql_db::row_val(row,"thread"),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L}
+              by_key.set(key,b)
+              ordered.push(b)
+              b
+            }
+          }
+          batch.add_delivery(row)
+        }
+      }
+      for key in notices.pending.keys() {
+        if unprepared_keys.contains(key) { continue }
+        let row = match by_key.get(key) {
+          Some(batch) => { batch.add_notices(notices.pending[key]); continue }
+          None => sp_db.first("SELECT s.* FROM sessions s WHERE s.key=? AND "+INBOX_SESSION_LIVE,[base_codec::json_str(key)])?
+        }
+        match row {
+          Some(s) => {
+            let b = InputBatch::{session:s,deliveries:[],messages:[],trigger:base_codec::json_null(),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L}
+            b.add_notices(notices.pending[key])
+            ordered.push(b)
+          }
+          None => notices.clear(key)
+        }
+      }
+      Ok((ordered, unprepared_keys.length() > 0))
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+}
+
+fn pending_batches(db : sql_db::Db, notices : InboxNotices) -> Result[Array[InputBatch],sql_db::SqlError] {
+  let (batches, _) = pending_batches_read(db, notices)?
+  Ok(batches)
+}
+
+let LEGACY_EDITS_PREP_RUNNING : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+fn run_legacy_edits_prep(
+  db_path : String,
+  stop : host_runtime::CancelToken,
+  sleep : (Int) -> Unit,
+  wake : () -> Unit,
+) -> Unit {
+  let mut backoff_ms = 20
+  while !host_runtime::cancelled(stop) {
+    let bg_db = match sql_db::Db::attach(db_path, wait_ms=250) {
+      Ok(d) => d
+      Err(e) if sql_db::is_busy(e) => {
+        // timer: SQLITE_BUSY backoff while attaching DB for async legacy edit preparation
+        sleep(backoff_ms)
+        if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+        continue
+      }
+      Err(_) => break
+    }
+    let mut installed_ok = true
+    while !host_runtime::cancelled(stop) {
+      match station_store::install_legacy_edits(bg_db, prefer_native=true) {
+        Ok(_) => { backoff_ms = 20; break }
+        Err(e) if sql_db::is_busy(e) => {
+          // timer: SQLITE_BUSY backoff while installing or repairing legacy edit metadata
+          sleep(backoff_ms)
+          if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+        }
+        Err(_) => { installed_ok = false; break }
+      }
+    }
+    if !installed_ok { bg_db.close(); break }
+    let mut converged = false
+    let mut repair_attempts = 0
+    while !host_runtime::cancelled(stop) {
+      match builders_legacy::merged_read_ready(bg_db) {
+        Ok(true) => { converged = true; break }
+        Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+          // timer: SQLITE_BUSY backoff while checking merged_read_ready
+          sleep(backoff_ms)
+          if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+          continue
+        }
+        Err(_) => break
+        Ok(false) => ()
+      }
+      match builders_legacy::edits_maintenance(bg_db) {
+        Ok(true) => match builders_legacy::merged_read_ready(bg_db) {
+          Ok(true) => { converged = true; break }
+          Ok(false) => {
+            if repair_attempts >= 4 { break }
+            repair_attempts = repair_attempts + 1
+            match station_store::install_legacy_edits(bg_db, prefer_native=true) {
+              Ok(_) => { backoff_ms = 20 }
+              Err(e) if sql_db::is_busy(e) => {
+                // timer: SQLITE_BUSY backoff while repairing legacy edit view
+                sleep(backoff_ms)
+                if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+              }
+              Err(_) => break
+            }
+          }
+          Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+            // timer: SQLITE_BUSY backoff while checking merged_read_ready
+            sleep(backoff_ms)
+            if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+          }
+          Err(_) => break
+        }
+        Ok(false) => { backoff_ms = 20; repair_attempts = 0 }
+        Err(builders_core::StepError::Sql(e)) if sql_db::is_busy(e) => {
+          // timer: SQLITE_BUSY backoff during async legacy edit preparation
+          sleep(backoff_ms)
+          if backoff_ms < 200 { backoff_ms = backoff_ms * 2 }
+        }
+        Err(_) => break
+      }
+    }
+    bg_db.close()
+    if converged && !host_runtime::cancelled(stop) { wake() }
+    break
+  }
+}
+
+fn notify_legacy_edits_ready(box : host_runtime::Mailbox[Request]) -> Unit {
+  if box.send(Request::Notified("")) { wake() }
+}
+
+fn start_legacy_edits_prep(
+  w : World,
+  s : Scope,
+  db_path : String,
+  stop : host_runtime::CancelToken,
+  box : host_runtime::Mailbox[Request],
+) -> Unit {
+  if db_path == "" { return }
+  let active = LEGACY_EDITS_PREP_RUNNING.lock()
+  let already = active.contains(db_path)
+  if !already { active.set(db_path, true) }
+  LEGACY_EDITS_PREP_RUNNING.unlock()
+  if already { return }
+  spawn(s, fn() -> Unit {
+    run_legacy_edits_prep(
+      db_path,
+      stop,
+      fn(ms : Int) -> Unit { sleep_ms(w, ms) },
+      fn() -> Unit { notify_legacy_edits_ready(box) },
+    )
+    let done = LEGACY_EDITS_PREP_RUNNING.lock()
+    let _ = done.remove(db_path)
+    LEGACY_EDITS_PREP_RUNNING.unlock()
+  })
+}
+
+fn deliver_pending_prepare(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  start_prep : (String, host_runtime::CancelToken, host_runtime::Mailbox[Request]) -> Unit,
+) -> Result[Array[InputBatch], String] {
+  owner.borrow.reconcile_slots(owner)
+  let (batches, has_unprepared) = match pending_batches_read(db, owner.notices) {
+    Ok(v) => v
+    Err(err) => return Err(err.message)
+  }
+  if has_unprepared && owner.data != "" {
+    start_prep(owner.data + "/stillfail.db", owner.stop, owner.box)
+  }
+  Ok(batches)
+}
+
+fn deliver_pending_cmft_prepare(db : sql_db::Db, owner : TurnOwner, key : String, now_mono : Int64) -> Result[Option[CmftPrepared], String] {
+  match cmft_prepare_turn(db, owner.cmft, key) {
+    Ok(p) => Ok(p)
+    Err(err) => {
+      if !owner.cmft.has_settling(key) { owner.cmft.baseline_retry_mono = now_mono + CMFT_USAGE_RETRY_MIN_MS }
+      Err(err)
+    }
+  }
+}
+
+fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner) -> Result[Unit,String] {
+  let batches = deliver_pending_prepare(db, owner, fn(db_path : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request]) -> Unit {
+    start_legacy_edits_prep(w, s, db_path, stop, box)
+  })?
+  for batch in batches {
+    let row = batch.session
+    let key = text_column(row,"key")
+    if owner.rooms.held(key) || !cmft_ready(w,db,owner,key,clock_monotonic_us()/1000L) { continue }
+    let newest = batch.newest()
+    if owner.failed_input.get(key) == Some(newest) { continue }
+    // (a session shown again whose files are still put away: its turn waits for them, member_unarchive.pion; after
+    // one failed, input it already failed on does not start another restore, the next input does)
+    let thawing = if owner.active.contains(key) { None } else { files_wait(w,s,owner,row) }
+    if thawing == Some("") { continue }
+    let running = owner.active.get(key)
+    match running { Some(r) if r.pending.is_some() || r.unread || !r.steerable => continue; _ => () }
+    let rt = text_column(row,"runtime")
+    if rt != "claude" && rt != "codex" && !is_acp_runtime(rt) && !is_bridge_wire_runtime(rt) { continue }
+    let mut prof_id = text_column(row,"profile")
+    let pinned = sql_db::row_val(row,"profile_pinned") is Num(n,_) && n != 0.0
+    if running.is_none() {
+      // TOCTOU cap failover (`new-account-cap.test.ts:834`): if unpinned and capped, switch to another uncapped profile.
+      if !pinned && owner.borrow.is_slot_capped(w,key,prof_id) {
+        let listed = match sql_db::row_val(row,"profiles") { Str(sv) => match base_codec::json_parse(sv) { Ok(Arr(items)) => string_items(base_codec::json_arr(items)); _ => [] }; _ => [] }
+        match select_profile(w,db,owner,rt,optional(text_column(row,"model")),optional(text_column(row,"ws")),listed,[prof_id],false) {
+          Ok(next_p) if next_p.id != prof_id => {
+            let _ = db.run("UPDATE sessions SET profile=?1,runtime_session_id=NULL WHERE key=?2 AND profile=?3 AND profile_pinned=0 AND archived_at IS NULL",[base_codec::json_str(next_p.id),base_codec::json_str(key),base_codec::json_str(prof_id)])
+            row.set("profile",base_codec::json_str(next_p.id))
+            row.set("runtime_session_id",base_codec::json_null())
+            owner.borrow.release_slot(key)
+            prof_id = next_p.id
+          }
+          _ => ()
+        }
+      }
+      if owner.borrow.waits_slot(w,owner,key,prof_id,pinned) { continue }
+      if owner.borrow.waits(w,owner,prof_id,rt,text_column(row,"ws")) { continue }
+    }
+    let keyarg = base_codec::json_str(key)
+    let (prefix,told) = choices(db,keyarg)?
+    let prompt = user_line(prefix+batch.messages.join("\n"))
+    let pending = PendingInput::{deliveries:batch.deliveries,notices_upto:batch.notices_upto,choices:told,newest:newest}
+    match running {
+      Some(r) => {
+        cancel_waiting(owner,key)
+        if r.input.send(prompt) { r.pending=Some(pending); r.unread=true }
+      }
+      None => {
+        let cmft_prep = match deliver_pending_cmft_prepare(db, owner, key, clock_monotonic_us() / 1000L) {
+          Err(err) => { io_eprintln(w, "cmft: deferring turn start (" + key + "): " + err); continue }
+          Ok(p) => p
+        }
+        let turn = new_id(w)
+        if turn == "" { return Err("cannot allocate turn id") }
+        let by_fields : Array[(String,base_codec::Json)] = [("profile",sql_db::row_val(row,"profile")),("thread",batch.trigger)]
+        match batch.person { Some(p) => by_fields.push(("person",base_codec::json_str(p))); None => () }
+        let by = base_codec::json_obj(by_fields)
+        let kind = if batch.deliveries.length()==0 { "input" } else { "message" }
+        let _ = owner.nudging.remove(key)
+        cancel_waiting(owner,key)
+        e.app.gen().counters.now = clock_now_ms(w).to_double()
+        e.store("startTurnFor",[base_codec::json_str(turn),keyarg,base_codec::json_str(kind),by])?
+        match (match thawing { Some(why) => Err(why); None => start_runner(w,s,e,db,owner,row,key,turn,prompt,false,cmft_prepared=cmft_prep) }) {
+          Err(err) => {
+            owner.borrow.release_slot(key)
+            owner.borrow.sync_local_active(owner)
+            owner.failed_input.set(key,newest)
+            finish(w,e,db,key,turn,Some(err),group_bridge=Some(owner.group_bridge.clone()),data=owner.data,opener=owner.opener)?
+          }
+          Ok(_) => {
+            let tid_live = match batch.live_thread { Num(d,_) if d>0.0 => d.to_int64(); _ => 0L }
+            let trig_ts = optional(batch.trigger_ts)
+            owner.active[key].pending = Some(pending)
+            owner.active[key].thread_id = tid_live
+            owner.active[key].trigger_ts = batch.trigger_ts
+            group_notify_live(owner.group_bridge,db,home_workspace(w,owner.data).unwrap_or(""),key,tid_live,"working",trigger_ts=trig_ts)
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}

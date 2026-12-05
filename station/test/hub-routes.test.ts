@@ -820,6 +820,12 @@ test("a file a message names by its path: its peek and the file whole, only with
     for (const dir of ["x/lib/ifc", "apps/x/lib/ifc/", "lib"]) assert.deepEqual((await peek(dir))[1].entries, dir === "lib" ? ["ifc/"] : ["destination.ex"], dir);
     for (const short of ["apps/.../ifc/destination.ex", "apps/…/destination.ex", ".../lib/ifc"]) assert.equal((await peek(short))[0], 200, short);
     assert.equal((await peek("apps/.../y/destination.ex"))[0], 404);
+    // Untracked new files added inside the repository after its git listing is cached are still found immediately.
+    writeFileSync(join(repo, "apps", "x", "lib", "ifc", "new_untracked.ex"), "defmodule NewUntracked do\nend\n");
+    const [foundNew, dNew] = await peek("x/lib/ifc/new_untracked.ex");
+    assert.deepEqual([foundNew, dNew.lines?.text[0]], [200, "defmodule NewUntracked do"]);
+    const [foundNewDirect, dNewDirect] = await peek("apps/x/lib/ifc/new_untracked.ex");
+    assert.deepEqual([foundNewDirect, dNewDirect.lines?.text[0]], [200, "defmodule NewUntracked do"]);
     // Else one of the station's clones (<data>/repos), as agents read them without a worktree: the one fetched last.
     for (const [name, age] of [["old", 3600], ["new", 0]] as const) {
       const clone = join(r.data, "repos", name);
@@ -1149,6 +1155,31 @@ test("sidebar answers read only chats that can have a card answer", async () => 
   } finally { await r.close(); }
 });
 
+test("GET /chats?archived=1&session=<key> reads a single archived row without changing default GET /chats?session=<key>", async () => {
+  const r = rig();
+  try {
+    const made = (await r.ask("POST", "/sessions", { runtime: "claude", title: "Archived Peek Target" }))[1] as any;
+    r.store.insertMessage(newMessage(made.thread.id, "m1", "person", viewer.email, "Final archived note"));
+    await r.ask("POST", `/sessions/${encodeURIComponent(made.key)}/archive`, {});
+    const [activeStatus, activeBody] = await r.ask("GET", "/chats", undefined, [["session", made.key]]);
+    assert.equal(activeStatus, 200);
+    assert.deepEqual((activeBody as any).rows, []);
+    const [archivedStatus, archivedBody] = await r.ask("GET", "/chats", undefined, [["archived", "1"], ["session", made.key]]);
+    assert.equal(archivedStatus, 200);
+    const rows = (archivedBody as any).rows as any[];
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, made.key);
+    assert.equal(rows[0].thread, made.thread.id);
+    assert.ok(rows[0].archived);
+    assert.equal(rows[0].last?.text, "Final archived note");
+    assert.ok(typeof rows[0].lastActiveAt === "number");
+    const [byThreadStatus, byThreadBody] = await r.ask("GET", "/chats", undefined, [["archived", "1"], ["thread", String(made.thread.id)]]);
+    assert.equal(byThreadStatus, 200);
+    assert.equal((byThreadBody as any).rows.length, 1);
+    assert.equal((byThreadBody as any).rows[0].id, made.key);
+  } finally { await r.close(); }
+});
+
 test("the cards answered in some chats are those the whole station's say, read by their cards", async () => {
   const r = rig();
   try {
@@ -1326,5 +1357,112 @@ test("an agent's message comes with its session's model and runtime, for its mar
     assert.deepEqual([by("person").authorModel, by("person").authorRuntime], [undefined, undefined]);
   } finally {
     await r.close();
+  }
+});
+
+test("session peek and open read fresh origin/main git objects from stale or bare shared repository caches", async () => {
+  const r = rig();
+  const away = mkdtempSync(join(tmpdir(), "hr-shared-repo-"));
+  try {
+    const put = (path: string, text: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
+    const git = (dir: string, ...args: string[]) =>
+      execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { stdio: "pipe" });
+    const commitAt = (dir: string, msg: string, epochSec: number) =>
+      execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", msg], {
+        stdio: "pipe",
+        env: { ...process.env, GIT_AUTHOR_DATE: `${epochSec} +0000`, GIT_COMMITTER_DATE: `${epochSec} +0000` },
+      });
+
+    const upstream = join(away, "upstream.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", upstream]);
+    const work = join(away, "work");
+    execFileSync("git", ["clone", "-q", upstream, work]);
+    put(join(work, "src", "file.ts"), "line1 old\nline2 old\n");
+    git(work, "add", "-A");
+    commitAt(work, "v1", 1700001000);
+    git(work, "push", "-q", "origin", "HEAD:main");
+
+    // Non-bare clone left at v1, plus a bare clone with origin/* refs.
+    const stale = join(r.data, "repos", "stale");
+    execFileSync("git", ["clone", "-q", upstream, stale]);
+    const bare = join(r.data, "repos", "bare");
+    execFileSync("git", ["clone", "-q", "--bare", upstream, bare]);
+    git(bare, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    git(bare, "fetch", "-q", "origin");
+
+    // Push v2 to upstream and only run `git fetch` in both shared repos (working tree in `stale` stays at v1).
+    put(join(work, "src", "file.ts"), "line1 fresh\nline2 fresh\n");
+    put(join(work, "src", "brand_new.ts"), "0123456789abcdef\n");
+    put(join(work, "src", "sub", "nested.md"), "# nested\n");
+    git(work, "add", "-A");
+    commitAt(work, "v2", 1700002000);
+    git(work, "push", "-q", "origin", "HEAD:main");
+    git(stale, "fetch", "-q", "origin");
+    git(bare, "fetch", "-q", "origin");
+
+    const [, made] = await r.ask("POST", "/sessions", { runtime: "claude" });
+    const key = made.key as string;
+
+    // 1. Peek updated existing file via stale non-bare repo -> must show v2 content, not v1 working tree.
+    const [peekSt, peekBody] = await r.ask("GET", `/sessions/${key}/peek`, undefined, [["path", "stale/src/file.ts"], ["line", "2"]]);
+    assert.equal(peekSt, 200);
+    assert.equal(peekBody.kind, "text");
+    assert.deepEqual(peekBody.lines.text, ["line1 fresh", "line2 fresh", ""]);
+    assert.equal(peekBody.lines.at, 2);
+
+    // 2. Peek brand-new file via bare repo -> must succeed (not 404).
+    const [newPeekSt, newPeek] = await r.ask("GET", `/sessions/${key}/peek`, undefined, [["path", "bare/src/brand_new.ts"]]);
+    assert.equal(newPeekSt, 200);
+    assert.equal(newPeek.kind, "text");
+    assert.deepEqual(newPeek.lines.text, ["0123456789abcdef", ""]);
+
+    // 3. Peek directory via bare repo -> lists tree entries sorted dirs-first.
+    const [dirSt, dirPeek] = await r.ask("GET", `/sessions/${key}/peek`, undefined, [["path", "bare/src"]]);
+    assert.equal(dirSt, 200);
+    assert.equal(dirPeek.kind, "dir");
+    assert.deepEqual(dirPeek.entries, ["sub/", "brand_new.ts", "file.ts"]);
+    assert.equal(dirPeek.count, 3);
+
+    // 4. Open full JSON, raw, ranged slice, and `have=` 304 cache validation.
+    const [openJsonSt, openJson] = await r.ask("GET", `/sessions/${key}/open`, undefined, [["path", "stale/src/file.ts"]]);
+    assert.equal(openJsonSt, 200);
+    assert.equal(Buffer.from(openJson.bytes, "base64").toString("utf8"), "line1 fresh\nline2 fresh\n");
+
+    const rawAns = await r.answer("GET", `/sessions/${key}/open`, [["path", "bare/src/brand_new.ts"], ["raw", "1"]]);
+    assert.equal(rawAns.status, 200);
+    assert.equal(Buffer.from(rawAns.body as Buffer).toString("utf8"), "0123456789abcdef\n");
+    const mtimeV2 = rawAns.headers["stillfail-mtime"];
+    assert.equal(mtimeV2, String(1700002000 * 1000));
+
+    const rangeAns = await r.answer("GET", `/sessions/${key}/open`, [["path", "bare/src/brand_new.ts"], ["raw", "1"], ["offset", "4"], ["length", "6"]]);
+    assert.equal(rangeAns.status, 200);
+    assert.equal(Buffer.from(rangeAns.body as Buffer).toString("utf8"), "456789");
+    assert.equal(rangeAns.headers["stillfail-total"], String(Buffer.byteLength("0123456789abcdef\n")));
+
+    const notMod = await r.answer("GET", `/sessions/${key}/open`, [
+      ["path", "bare/src/brand_new.ts"],
+      ["raw", "1"],
+      ["have", `${mtimeV2}:${Buffer.byteLength("0123456789abcdef\n")}`],
+    ]);
+    assert.equal(notMod.status, 304);
+
+    // 5. Push v3 and fetch: `have=` with v2 stamp must return 200 with v3 bytes.
+    put(join(work, "src", "brand_new.ts"), "v3 updated bytes!\n");
+    git(work, "add", "-A");
+    commitAt(work, "v3", 1700003000);
+    git(work, "push", "-q", "origin", "HEAD:main");
+    git(bare, "fetch", "-q", "origin");
+
+    const afterV3 = await r.answer("GET", `/sessions/${key}/open`, [
+      ["path", "bare/src/brand_new.ts"],
+      ["raw", "1"],
+      ["have", `${mtimeV2}:${Buffer.byteLength("0123456789abcdef\n")}`],
+    ]);
+    assert.equal(afterV3.status, 200);
+    assert.equal(Buffer.from(afterV3.body as Buffer).toString("utf8"), "v3 updated bytes!\n");
+    assert.equal(afterV3.headers["stillfail-mtime"], String(1700003000 * 1000));
+  } finally {
+    await r.close();
+    rmSync(away, { recursive: true, force: true });
   }
 });

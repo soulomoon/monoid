@@ -1,0 +1,496 @@
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "net"
+import "terminals_proto"
+
+fn r4_decode_stream_frames(raw : String) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  let mut buf = raw
+  let nl = buf.index_of("\n")
+  if nl >= 0 && buf.slice(0, nl).contains("\"status\":200") {
+    buf = buf.slice(nl + 1, buf.length())
+  }
+  while true {
+    match host_connects::decode_terminal_frame(buf, max_len=16777216) {
+      Ok(Some((kind, payload, rest))) => {
+        out.push((kind, payload))
+        buf = rest
+      }
+      _ => break
+    }
+  }
+  out
+}
+
+fn r4_count_kind(frames : Array[(Int, String)], want_kind : Int) -> Int {
+  let mut n = 0
+  for item in frames {
+    let (k, _) = item
+    if k == want_kind { n += 1 }
+  }
+  n
+}
+
+fn r4_read_until_fast(w : World, fd : Int, needle : String, timeout_ms : Int) -> Bool {
+  let tok = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+  let r = match opened {
+    Ok(x) => x
+    Err(_) => return false
+  }
+  if !r.add(w, fd, 1, net::EV_READ) { r.close(w); return false }
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let mut tail = ""
+  let mut found = false
+  let mut eof = false
+  while !eof && !found && clock_monotonic_us() < deadline {
+    match r.wait(w, 100) {
+      Ok(xs) => {
+        for ev in xs {
+          match ev {
+            host_runtime::Ready::Source(1, _) => {
+              while !eof && !found {
+                let sb = StringBuilder()
+                let n = tcp_read_nb(w, fd, sb, 65536)
+                if n == 0 {
+                  eof = true
+                } else if n > 0 {
+                  let chunk = tail + sb.to_string()
+                  if chunk.contains(needle) {
+                    found = true
+                  } else {
+                    let keep = if chunk.length() > 64 { chunk.length() - 64 } else { 0 }
+                    tail = chunk.slice(keep, chunk.length())
+                  }
+                } else {
+                  break
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      Err(_) => break
+    }
+  }
+  r.close(w)
+  found
+}
+
+fn r4_read_more(w : World, fd : Int, existing : String, timeout_ms : Int, check : (String) -> Bool) -> String {
+  let tok = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+  let r = match opened {
+    Ok(x) => x
+    Err(_) => return existing
+  }
+  if !r.add(w, fd, 1, net::EV_READ) { r.close(w); return existing }
+  let mut rx = existing
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let mut eof = false
+  while !eof && !check(rx) && clock_monotonic_us() < deadline {
+    match r.wait(w, 100) {
+      Ok(xs) => {
+        for ev in xs {
+          match ev {
+            host_runtime::Ready::Source(1, _) => {
+              while !eof {
+                let sb = StringBuilder()
+                let n = tcp_read_nb(w, fd, sb, 16384)
+                if n == 0 {
+                  eof = true
+                } else if n > 0 {
+                  rx = rx + sb.to_string()
+                } else {
+                  break
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      Err(_) => break
+    }
+  }
+  r.close(w)
+  rx
+}
+
+fn r4_is_hex_char(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+fn r4_valid_random_term_id(id : String) -> Bool {
+  if !id.starts_with("term-") || id.length() != 21 { return false }
+  for i in 5..<21 {
+    if !r4_is_hex_char(id.code_unit_at(i)) { return false }
+  }
+  true
+}
+
+fn r4_http_viewer(req : host_http::Request) -> host_connects::TerminalViewer {
+  match req.head.header("x-test-role") {
+    Some("rw") => host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-r4", read_only: false }
+    Some("ro") => host_connects::TerminalViewer::{ name: "bob", email: "bob@example.com", workspace: "ws-r4", read_only: true }
+    _ => host_connects::TerminalViewer::{ name: "", email: "", workspace: "", read_only: true }
+  }
+}
+
+fn test_terminal_hub_r4_vt_evict_order_and_cleanup(w : World, base : String) -> Result[Unit, String] {
+  let mut err_msg : Option[String] = None
+  let mut saved_term_id = ""
+  let data_dir = base + "/hub_r4"
+
+  let head_rw = terminals_proto::TerminalHead::{
+    terminal: terminals_proto::TerminalHeadInner::{
+      cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+    },
+  }.to_json()
+  let head_ro = terminals_proto::TerminalHead::{
+    terminal: terminals_proto::TerminalHeadInner::{
+      cols: 80, rows: 24, control: Some(false), taken: Some(false), cwd: Some("/tmp"), chat: None,
+    },
+  }.to_json()
+
+  let _ = host_connects::with_connects(w, data_dir, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r4 tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_of = fn(req : host_http::Request) -> host_connects::TerminalViewer { r4_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h.clone(), viewer_of)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() != Some(true) {
+        err_msg = Some("r4 host_http failed to start")
+        host_runtime::cancel(http_tok)
+        return
+      }
+
+      // ── (1) P1-3 & P1-4: Random term-<16hex> ID + Real VT SCREEN snapshot + RESIZE refreshes spectator SCREEN ──
+      let req_new = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+      let fd1 = tcp_connect(w, "127.0.0.1", port)
+      if fd1 < 0 { err_msg = Some("r4 connect fd1 failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd1, req_new)
+      let _ = tcp_set_nonblock(w, fd1, true)
+      let rx1 = hub_read_until(w, fd1, "\"types\":true", 30)
+      let term_id = hub_extract_term_id(rx1)
+      if !r4_valid_random_term_id(term_id) {
+        err_msg = Some("expected random term-<16hex> id, got: " + term_id)
+        tcp_close(w, fd1)
+        host_runtime::cancel(http_tok)
+        return
+      }
+      saved_term_id = term_id
+      // Emit text, then clear screen & move home & write VT_TOP_VISIBLE so real VT snapshot excludes CLEARED_BEFORE!
+      let vt_cmd = "printf '%s%s\\n' CLEARED_ BEFORE; printf '\\033[2J\\033[H%s%s\\n' VT_TOP_ VISIBLE\n"
+      let _ = tcp_write(w, fd1, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, vt_cmd))
+      let out1 = hub_read_until(w, fd1, "VT_TOP_VISIBLE", 30)
+      if !out1.contains("VT_TOP_VISIBLE") {
+        err_msg = Some("expected VT_TOP_VISIBLE from runner PTY, got: " + out1)
+        tcp_close(w, fd1)
+        host_runtime::cancel(http_tok)
+        return
+      }
+      // Attach spectator: must receive real TERM_KIND_SCREEN containing VT_TOP_VISIBLE and NOT CLEARED_BEFORE.
+      let fd_spec = tcp_connect(w, "127.0.0.1", port)
+      if fd_spec < 0 { err_msg = Some("r4 connect fd_spec failed"); tcp_close(w, fd1); host_runtime::cancel(http_tok); return }
+      let req_spec = "POST /admin/api/terminals/" + term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: ro\r\n\r\n" + head_ro + "\n"
+      let _ = tcp_write(w, fd_spec, req_spec)
+      let _ = tcp_set_nonblock(w, fd_spec, true)
+      let spec_rx1 = r4_read_more(w, fd_spec, "", 3000, fn(buf : String) -> Bool {
+        r4_count_kind(r4_decode_stream_frames(buf), host_connects::TERM_KIND_SCREEN) >= 1
+      })
+      let spec_frames1 = r4_decode_stream_frames(spec_rx1)
+      let mut got_vt_screen = false
+      let mut leaked_cleared = false
+      let mut last_screen_tail = ""
+      for item in spec_frames1 {
+        let (k, p) = item
+        if k == host_connects::TERM_KIND_SCREEN {
+          if p.contains("VT_TOP_VISIBLE") { got_vt_screen = true }
+          if p.contains("CLEARED_BEFORE") { leaked_cleared = true }
+          let st = if p.length() > 200 { p.length() - 200 } else { 0 }
+          last_screen_tail = p.slice(st, p.length())
+        }
+      }
+      if !got_vt_screen || leaked_cleared {
+        err_msg = Some("expected real VT SCREEN with VT_TOP_VISIBLE and without CLEARED_BEFORE (got_vt=" + got_vt_screen.to_string() + ", leaked=" + leaked_cleared.to_string() + ", tail=" + last_screen_tail + ")")
+        tcp_close(w, fd_spec); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
+      }
+      // Typing view sends RESIZE(100, 30) -> spectator MUST receive refreshed STATE(100x30) + second SCREEN frame!
+      let _ = tcp_write(w, fd1, host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, "{\"cols\":100,\"rows\":30}"))
+      let spec_rx2 = r4_read_more(w, fd_spec, spec_rx1, 3000, fn(buf : String) -> Bool {
+        let fs = r4_decode_stream_frames(buf)
+        r4_count_kind(fs, host_connects::TERM_KIND_SCREEN) >= 2 && buf.contains("\"cols\":100") && buf.contains("\"rows\":30")
+      })
+      let spec_frames2 = r4_decode_stream_frames(spec_rx2)
+      if r4_count_kind(spec_frames2, host_connects::TERM_KIND_SCREEN) < 2 || !spec_rx2.contains("\"cols\":100") {
+        err_msg = Some("RESIZE did not refresh spectator SCREEN + STATE(100x30)")
+        tcp_close(w, fd_spec); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd1, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd1, "\"ended\":", 30)
+      tcp_close(w, fd_spec)
+      tcp_close(w, fd1)
+
+      // ── (2) P1-1: Slow viewer auto-eviction WITHOUT client closing (client_overflow saturated >128 KiB) ──
+      let fd_flood = tcp_connect(w, "127.0.0.1", port)
+      let (cli_slow, srv_slow) = match host_runtime::socketpair(true) {
+        Ok(p) => p
+        Err(e) => {
+          err_msg = Some("r4 socketpair failed: " + e)
+          if fd_flood >= 0 { tcp_close(w, fd_flood) }
+          host_runtime::cancel(http_tok)
+          return
+        }
+      }
+      if fd_flood < 0 {
+        err_msg = Some("r4 connect flood failed")
+        tcp_close(w, cli_slow)
+        tcp_close(w, srv_slow)
+        host_runtime::cancel(http_tok)
+        return
+      }
+      let _ = tcp_write(w, fd_flood, req_new)
+      let _ = tcp_set_nonblock(w, fd_flood, true)
+      let rx_fl = hub_read_until(w, fd_flood, "\"types\":true", 30)
+      let slow_term = hub_extract_term_id(rx_fl)
+      // Attach slow viewer over AF_UNIX socketpair (same transport as member_duplex_pump) and NEVER read cli_slow!
+      let slow_viewer = host_connects::TerminalViewer::{ name: "slow", email: "slow@example.com", workspace: "ws-r4", read_only: true }
+      let slow_h = h.clone()
+      let slow_sb = StringBuilder()
+      slow_sb.write_string(slow_term)
+      let slow_tid = slow_sb.to_string()
+      let slow_done = AtomicInt::new(0)
+      let slow_tok = host_runtime::CancelToken::new()
+      let _ = tcp_write(w, cli_slow, head_ro + "\n")
+      spawn(s, fn() -> Unit {
+        let _ = (move slow_h).serve_terminal_view(w, srv_slow, move slow_tid, move slow_viewer, "", slow_tok, 5000, offered=true)
+        tcp_close(w, srv_slow)
+        slow_done.store(1)
+      })
+      // Give slow view time to attach without ever reading from cli_slow.
+      let _ = hub_read_until(w, fd_flood, "NEVER_MATCH_ATTACH_WAIT", 2)
+      // Flood > 1.5 MiB into slow_term (exceeding AF_UNIX buffer + 64 KiB client_overflow + 256 KiB mailbox cap)
+      // while cli_slow never reads a single byte.
+      let flood_cmd = "awk 'BEGIN{s=\"\"; for(j=0;j<16;j++) s=s \"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"; for(i=0;i<1600;i++) printf \"%04d:%s\\n\", i, s}'; printf '%s%s\\n' FLOOD_ DONE_R4\n"
+      let _ = tcp_write(w, fd_flood, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, flood_cmd))
+      if !r4_read_until_fast(w, fd_flood, "FLOOD_DONE_R4", 8000) {
+        err_msg = Some("flood terminal did not finish")
+        tcp_close(w, fd_flood); tcp_close(w, cli_slow); host_runtime::cancel(http_tok); return
+      }
+      // Second independent terminal must still work smoothly.
+      let fd_t2 = tcp_connect(w, "127.0.0.1", port)
+      if fd_t2 < 0 { err_msg = Some("connect fd_t2 failed"); tcp_close(w, fd_flood); tcp_close(w, cli_slow); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_t2, req_new)
+      let _ = tcp_set_nonblock(w, fd_t2, true)
+      let _ = hub_read_until(w, fd_t2, "\"types\":true", 20)
+      let _ = tcp_write(w, fd_t2, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' LIVE_ TWO; exit 0\n"))
+      let out_t2 = hub_read_until(w, fd_t2, "LIVE_TWO", 30)
+      tcp_close(w, fd_t2)
+      if !out_t2.contains("LIVE_TWO") {
+        err_msg = Some("second terminal stalled while slow viewer saturated")
+        tcp_close(w, fd_flood); tcp_close(w, cli_slow); host_runtime::cancel(http_tok); return
+      }
+      // WITHOUT closing cli_slow, assert slow viewer's serve_terminal_view ALREADY exited & detached!
+      let mut evicted_and_detached = false
+      for _ in 0..<30 {
+        if slow_done.load() == 1 {
+          evicted_and_detached = true
+          break
+        }
+        let wtok = host_runtime::CancelToken::new()
+        let wopen : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wtok)
+        match wopen {
+          Ok(wr) => { let _ = wr.wait(w, 100); wr.close(w) }
+          Err(_) => ()
+        }
+      }
+      // Exit slow_term and close fd_flood WITHOUT closing cli_slow yet -> list_terminals MUST also drop slow_term!
+      let _ = tcp_write(w, fd_flood, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd_flood, "\"ended\":", 30)
+      tcp_close(w, fd_flood)
+      let mut listed_dropped = false
+      for _ in 0..<30 {
+        if !h.list_terminals("ws-r4").to_json().contains(slow_term) {
+          listed_dropped = true
+          break
+        }
+        let wtok = host_runtime::CancelToken::new()
+        let wopen : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wtok)
+        match wopen {
+          Ok(wr) => { let _ = wr.wait(w, 100); wr.close(w) }
+          Err(_) => ()
+        }
+      }
+      host_runtime::cancel(slow_tok)
+      tcp_close(w, cli_slow)
+      if !evicted_and_detached || !listed_dropped {
+        err_msg = Some("slow viewer was NOT auto-evicted & detached while client remained open and unread (evicted=" + evicted_and_detached.to_string() + ", dropped=" + listed_dropped.to_string() + ")")
+        host_runtime::cancel(http_tok)
+        return
+      }
+
+      // ── (3) P1-2: Same-packet vs split-packet strict INPUT/CONTROL frame ordering ──
+      let fd_a = tcp_connect(w, "127.0.0.1", port)
+      let fd_b = tcp_connect(w, "127.0.0.1", port)
+      if fd_a < 0 || fd_b < 0 {
+        err_msg = Some("r4 connect order views failed")
+        if fd_a >= 0 { tcp_close(w, fd_a) }
+        if fd_b >= 0 { tcp_close(w, fd_b) }
+        host_runtime::cancel(http_tok)
+        return
+      }
+      let _ = tcp_write(w, fd_a, req_new)
+      let _ = tcp_set_nonblock(w, fd_a, true)
+      let rx_a = hub_read_until(w, fd_a, "\"types\":true", 30)
+      let ord_term = hub_extract_term_id(rx_a)
+      let req_b = "POST /admin/api/terminals/" + ord_term + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_ro + "\n"
+      let _ = tcp_write(w, fd_b, req_b)
+      let _ = tcp_set_nonblock(w, fd_b, true)
+      let _ = hub_read_until(w, fd_b, "\"types\":false", 30)
+
+      // (3a) Same-packet: INPUT("BEFORE_SAME") + CONTROL(release) + INPUT("AFTER_SAME")
+      let batch_rel = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' BEFORE_ SAME\n")
+      + host_connects::encode_terminal_frame(host_connects::TERM_KIND_CONTROL, "{\"control\":false}")
+      + host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' AFTER_ SAME\n")
+      let _ = tcp_write(w, fd_a, batch_rel)
+      let o_3a = hub_read_until(w, fd_a, "BEFORE_SAME", 30)
+      let o_3a_extra = hub_read_until(w, fd_a, "AFTER_SAME", 3)
+      if !o_3a.contains("BEFORE_SAME") || o_3a.contains("AFTER_SAME") || o_3a_extra.contains("AFTER_SAME") {
+        err_msg = Some("same-packet INPUT+CONTROL(release) ordering violated")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+
+      // (3b) Same-packet: non-typing fd_b sends INPUT("DENIED_SAME") + CONTROL(takeover) + INPUT("ALLOWED_SAME")
+      let batch_take = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' DENIED_ SAME\n")
+      + host_connects::encode_terminal_frame(host_connects::TERM_KIND_CONTROL, "{\"control\":true,\"taken\":true}")
+      + host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' ALLOWED_ SAME\n")
+      let _ = tcp_write(w, fd_b, batch_take)
+      let o_3b = hub_read_until(w, fd_b, "ALLOWED_SAME", 30)
+      if !o_3b.contains("ALLOWED_SAME") || o_3b.contains("DENIED_SAME") {
+        err_msg = Some("same-packet INPUT+CONTROL(takeover)+INPUT ordering violated")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+
+      // (3c) Split-packet: typing fd_b sends INPUT("BEFORE_SPLIT"), then CONTROL(release), then INPUT("AFTER_SPLIT")
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' BEFORE_ SPLIT\n"))
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_CONTROL, "{\"control\":false}"))
+      let _ = tcp_write(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' AFTER_ SPLIT\n"))
+      let o_3c = hub_read_until(w, fd_b, "BEFORE_SPLIT", 30)
+      let o_3c_extra = hub_read_until(w, fd_b, "AFTER_SPLIT", 3)
+      if !o_3c.contains("BEFORE_SPLIT") || o_3c.contains("AFTER_SPLIT") || o_3c_extra.contains("AFTER_SPLIT") {
+        err_msg = Some("split-packet INPUT+CONTROL(release) ordering violated")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+
+      // (3d) Split-packet: non-typing fd_a sends INPUT("DENIED_SPLIT"), then CONTROL(takeover), then INPUT("ALLOWED_SPLIT")
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' DENIED_ SPLIT\n"))
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_CONTROL, "{\"control\":true,\"taken\":true}"))
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' ALLOWED_ SPLIT\n"))
+      let o_3d = hub_read_until(w, fd_a, "ALLOWED_SPLIT", 30)
+      if !o_3d.contains("ALLOWED_SPLIT") || o_3d.contains("DENIED_SPLIT") {
+        err_msg = Some("split-packet INPUT+CONTROL(takeover)+INPUT ordering violated")
+        tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+      let _ = hub_read_until(w, fd_a, "\"ended\":", 30)
+      tcp_close(w, fd_a)
+      tcp_close(w, fd_b)
+
+      // ── (4) P2-2: Last view disconnects BEFORE PTY exits -> Connects list_terminals drops terminal on PtyEnded ──
+      let fd_p2 = tcp_connect(w, "127.0.0.1", port)
+      if fd_p2 < 0 { err_msg = Some("r4 connect fd_p2 failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd_p2, req_new)
+      let _ = tcp_set_nonblock(w, fd_p2, true)
+      let rx_p2 = hub_read_until(w, fd_p2, "\"types\":true", 30)
+      let p2_term = hub_extract_term_id(rx_p2)
+      if !h.list_terminals("ws-r4").to_json().contains(p2_term) {
+        err_msg = Some("list_terminals missing active terminal " + p2_term)
+        tcp_close(w, fd_p2); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_p2, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "sleep 0.3; exit 0\n"))
+      // Wait briefly so the shell starts executing sleep, then disconnect the ONLY view BEFORE PTY exits!
+      let _ = hub_read_until(w, fd_p2, "sleep 0.3", 10)
+      tcp_close(w, fd_p2)
+      let mut p2_cleaned = false
+      for _ in 0..<30 {
+        if !h.list_terminals("ws-r4").to_json().contains(p2_term) {
+          p2_cleaned = true
+          break
+        }
+        let wtok = host_runtime::CancelToken::new()
+        let wopen : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, wtok)
+        match wopen {
+          Ok(wr) => { let _ = wr.wait(w, 100); wr.close(w) }
+          Err(_) => ()
+        }
+      }
+      if !p2_cleaned {
+        err_msg = Some("P2-2: list_terminals still listed terminal after last view detached and PTY exited")
+      }
+
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    tcp_close(w, listener)
+  })
+  if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
+
+  // ── (5) P1-3: Fresh hub after restart MUST return 404 for previous ended term_id ──
+  let _ = host_connects::with_connects(w, data_dir, "", fn(h2 : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("r4 restart tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_of2 = fn(req : host_http::Request) -> host_connects::TerminalViewer { r4_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h2.clone(), viewer_of2)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() != Some(true) {
+        err_msg = Some("r4 restart host_http failed")
+        host_runtime::cancel(http_tok)
+        return
+      }
+      let old_req = "POST /admin/api/terminals/" + saved_term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+      match http_req_all(w, port, old_req) {
+        Ok(resp) => if !resp.contains("404") { err_msg = Some("expected 404 for old ended term_id after restart, got: " + resp) }
+        Err(e) => { err_msg = Some(e) }
+      }
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h2.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}

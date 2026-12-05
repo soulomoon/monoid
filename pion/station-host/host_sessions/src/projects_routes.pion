@@ -1,0 +1,230 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+// Members' routes of a workspace's projects (api/routes/projects.ts, preset-projects.ts): its PROJECTS.jsonl read and
+// a project's note and refs set, a chat's project and tags set by a person (locked against agents), each person's
+// default project per preset. None of them a read-only member makes (admin.ts `readOnlyMay`).
+
+let PROJECTS_BODY_MOST : Int = 262144
+
+// The decision ids of the renames still to be kept in PROJECTS.jsonl (store.ts `listPendingRenameInfoOpIds`).
+fn pending_rename_op_ids(db : sql_db::Db, ws : String) -> Result[Array[String],sql_db::SqlError] {
+  let out : Array[String] = []
+  for r in db.all("SELECT op_id FROM project_rename_events WHERE workspace = ?1 AND pending_info = 1 AND op_id IS NOT NULL",[base_codec::json_str(ws)])? {
+    let id = text_column(r,"op_id").trim()
+    if id != "" && !out.contains(id) { out.push(id) }
+  }
+  Ok(out)
+}
+
+fn tell_projects(events : MemberEvents, ws : String) -> Unit {
+  if ws == "" { events.tell("projects",base_codec::json_obj([]),base_codec::json_obj([]),Some("projects")) }
+  else { let d = base_codec::json_obj([("workspace",base_codec::json_str(ws))]); events.tell("projects",d,d,Some("projects\u{0}" + ws)) }
+}
+
+// A JSON object body (`parseBody`), or the answer refusing it.
+fn projects_body(body : String) -> Result[base_codec::Json,host_http::Reply] {
+  if body.to_bytes().length() > PROJECTS_BODY_MOST { return Err(said(413,"request too large")) }
+  match base_codec::json_parse(if body == "" { "{}" } else { body }) { Ok(Obj(fs)) => Ok(base_codec::json_obj(fs)); _ => Err(said(400,"invalid JSON body")) }
+}
+
+// `note` as given (`validateNoteArg`): none, null or a string.
+fn given_note(b : base_codec::Json) -> Result[Option[base_codec::Json],String] {
+  match base_codec::json_get(b,"note") { None => Ok(None); Some(Null) => Ok(Some(base_codec::json_null())); Some(Str(s)) => Ok(Some(base_codec::json_str(s))); Some(_) => Err("note must be a string or null") }
+}
+
+// `refs` as given (`validateRefsArg`): none, null or strings.
+fn given_refs(b : base_codec::Json) -> Result[Option[base_codec::Json],String] {
+  match base_codec::json_get(b,"refs") {
+    None => Ok(None)
+    Some(Null) => Ok(Some(base_codec::json_null()))
+    Some(Arr(xs)) => { for x in xs { match x { Str(_) => (); _ => return Err("refs must be an array of strings or null") } }; Ok(Some(base_codec::json_arr(xs))) }
+    Some(_) => Err("refs must be an array of strings or null")
+  }
+}
+
+fn projects_answer(projects : base_codec::Json) -> host_http::Reply { reply(200,js_stringify(base_codec::json_obj([("projects",projects)]))) }
+
+// None: not a projects route. `home`: the workspace agent home of the viewer's workspace; `home_ws` this station's own
+// workspace.
+fn projects_route(db : sql_db::Db, events : MemberEvents, home : String, ws : String, method : String, path : String, body : String, now : Int64, viewer : Option[host_mesh::Viewer] = None) -> Option[host_http::Reply] {
+  if path == "/projects/info" {
+    if method == "GET" {
+      return Some(match projects_read_lenient(home) {
+        Ok((projects,corrupt)) => {
+          let fs : Array[(String,base_codec::Json)] = [("projects",projects)]
+          if corrupt > 0 { fs.push(("corruptLines",base_codec::json_int(corrupt))) }
+          reply(200,js_stringify(base_codec::json_obj(fs)))
+        }
+        Err(e) => said(500,e)
+      })
+    }
+    if method != "PUT" { return None }
+    let b = match projects_body(body) { Ok(b) => b; Err(r) => return Some(r) }
+    let name = match prop(b,"name") { Str(s) => s; _ => return Some(said(400,"provide name (single project update)")) }
+    let note = match given_note(b) { Ok(n) => n; Err(e) => return Some(said(400,e)) }
+    let refs = match given_refs(b) { Ok(r) => r; Err(e) => return Some(said(400,e)) }
+    let keep = match pending_rename_op_ids(db,ws) { Ok(k) => k; Err(e) => return Some(said(500,e.message)) }
+    return Some(match update_project_info(home,name,note,refs,prop(b,"delete") is Bool(true),now.to_double(),Some(keep)) {
+      Ok((doc,_)) => { tell_projects(events,ws); projects_answer(public_projects(doc)) }
+      Err(e) => {
+        let low = station_common::ascii_lower(e)
+        said(if low.contains("corrupt") || low.contains("invalid projects.jsonl") || low.contains("exceeds") { 500 } else { 400 },e)
+      }
+    })
+  }
+  let parts = path.split("/")
+  if method == "PUT" && parts.length() == 4 && parts[1] == "threads" && parts[3] == "classification" {
+    return Some(classify_thread(db,events,home,ws,parts[2],body,now))
+  }
+  if method == "POST" && parts.length() == 6 && parts[1] == "threads" && parts[3] == "proposals" && parts[5] == "resolve" {
+    let (email,sub) = match viewer { Some(v) => (v.email,v.sub); None => ("","") }
+    return Some(resolve_proposal_route(db,events,home,ws,email,sub,parts[2],parts[4],body,now))
+  }
+  None
+}
+
+fn digits(s : String) -> Bool {
+  if s == "" { return false }
+  for i in 0..<s.length() { let c = s.code_unit_at(i); if c < 48 || c > 57 { return false } }
+  true
+}
+
+// A person's project and tags for a chat (PUT /threads/:id/classification), locked against agents; a project named is
+// registered in PROJECTS.jsonl, what failed of that said beside (`infoError`).
+fn classify_thread(db : sql_db::Db, events : MemberEvents, home : String, ws : String, raw_thread : String, body : String, now : Int64) -> host_http::Reply {
+  if !digits(raw_thread) { return said(400,"thread must be a positive integer") }
+  let b = match projects_body(body) { Ok(b) => b; Err(r) => return r }
+  let project = match base_codec::json_get(b,"project") {
+    None => None
+    Some(Null) => Some(None)
+    Some(Str(s)) => match station_store::normalize_project(s) { Ok(p) => Some(Some(p)); Err(e) => return said(400,e) }
+    Some(_) => return said(400,"project must be a string or null")
+  }
+  let tags = match base_codec::json_get(b,"tags") {
+    None => None
+    Some(Null) => Some([])
+    Some(Arr(xs)) => {
+      let given : Array[String] = []
+      for x in xs { match x { Str(s) => given.push(s); _ => return said(400,"tags must be strings") } }
+      match station_store::normalize_tags(given,strict=true) { Ok(t) => Some(t); Err(e) => return said(400,e) }
+    }
+    Some(_) => return said(400,"tags must be an array of strings or null")
+  }
+  let id = base_codec::parse_int64_str(raw_thread).unwrap_or(0L)
+  let tid = sql_db::int64_to_json(id)
+  let done = db.tx(fn(t : sql_db::Db) -> Result[(Map[String,base_codec::Json],Bool),sql_db::SqlError] {
+    let row = match t.first("SELECT * FROM threads WHERE id = ?1",[tid])? { Some(r) => r; None => return Err(reject("unknown thread " + raw_thread)) }
+    let cur_project = match sql_db::row_val(row,"project") { Str(p) => Some(p); _ => None }
+    let cur_locked = match sql_db::row_val(row,"project_locked") { Num(n,_) => n == 1.0; _ => false }
+    let cur_tags = match base_codec::json_parse(text_column(row,"tags")) { Ok(Arr(xs)) => { let o : Array[String] = []; for x in xs { match x { Str(s) => o.push(s); _ => () } }; o }; _ => [] }
+    let next_project = match project { Some(p) => p; None => cur_project }
+    let next_tags = match tags { Some(t) => t; None => cur_tags }
+    let tags_text = fn(xs : Array[String]) -> Option[String] { if xs.length() == 0 { None } else { Some(base_codec::json_stringify(strs(xs))) } }
+    let changed = next_project != cur_project || !cur_locked || tags_text(next_tags) != tags_text(cur_tags)
+    if changed {
+      let _ = t.run("UPDATE threads SET project = ?1, project_locked = 1, tags = ?2 WHERE id = ?3",[
+        match next_project { Some(p) => base_codec::json_str(p); None => base_codec::json_null() },
+        match tags_text(next_tags) { Some(s) => base_codec::json_str(s); None => base_codec::json_null() },tid,
+      ])?
+    }
+    match t.first("SELECT * FROM threads WHERE id = ?1",[tid])? { Some(r) => Ok((r,changed)); None => Err(reject("unknown thread " + raw_thread)) }
+  })
+  let (row,changed) = match done { Ok(d) => d; Err(e) => return said(if e.message.starts_with("unknown thread") { 404 } else if e.code == -1 { 400 } else { 500 },e.message) }
+  if changed {
+    events.tell("thread",base_codec::json_obj([("id",tid),("entries",base_codec::json_arr([]))]),base_codec::json_obj([("sees",base_codec::json_obj([("thread",tid)]))]),None)
+    events.changed([base_codec::json_obj([("type",base_codec::json_str("thread")),("id",tid)])])
+  }
+  let fs : Array[(String,base_codec::Json)] = [("thread",readops_core::thread_json(row)),("changed",base_codec::json_bool(changed))]
+  match project {
+    Some(Some(p)) if p != "" => {
+      let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+      match ensure_project_registered(home,p,now.to_double(),keep) {
+        Ok((_,true)) => tell_projects(events,ws)
+        Ok(_) => ()
+        Err(e) => fs.push(("infoError",base_codec::json_str(e)))
+      }
+    }
+    _ => ()
+  }
+  reply(200,js_stringify(base_codec::json_obj(fs)))
+}
+
+// A person's preferences (GET/PUT /preset-projects): theirs alone, merged a preset at a time, moved along the renames
+// made here, told to their own devices (`presetProjects`).
+fn preset_projects_route(db : sql_db::Db, events : MemberEvents, home : String, home_ws : Option[String], viewer : host_mesh::Viewer, method : String, body : String) -> Option[host_http::Reply] {
+  if method != "GET" && method != "PUT" { return None }
+  if viewer.sub == "" { return Some(said(403,"preset projects are a person's own")) }
+  let ws = viewer.workspace
+  let read = fn() -> (Array[(String,PProject)],Array[(String,PWatermark)],Option[String]) {
+    match db.first("SELECT json, meta FROM preset_projects WHERE workspace = ?1 AND sub = ?2",[base_codec::json_str(ws),base_codec::json_str(viewer.sub)]) {
+      Ok(Some(r)) => match base_codec::json_parse(text_column(r,"json")) {
+        Ok(j) => match preset_projects_of(j) {
+          Ok(m) => (m,preset_projects_meta(text_column(r,"meta")),match sql_db::row_val(r,"meta") { Str(s) => Some(s); _ => None })
+          Err(_) => ([],[],None)
+        }
+        Err(_) => ([],[],None)
+      }
+      _ => ([],[],None)
+    }
+  }
+  if method == "GET" { return Some(reply(200,js_stringify(base_codec::json_obj([("presetProjects",pprojects_json(read().0))])))) }
+  if body.to_bytes().length() > PROJECTS_BODY_MOST { return Some(said(413,"request too large")) }
+  let given = match base_codec::json_parse(if body == "" { "{}" } else { body }) {
+    Ok(j) => match preset_projects_of(prop(j,"presetProjects")) { Ok(m) => m; Err(e) => return Some(said(400,e)) }
+    Err(_) => return Some(said(400,"invalid JSON"))
+  }
+  let renames = match rename_events(db,ws) { Ok(r) => r; Err(e) => return Some(said(500,e.message)) }
+  let local = fn(name : String) -> Bool { has_local_project(db,ws,name,home_ws).unwrap_or(false) }
+  // (PROJECTS.jsonl read only where a preference falls in a rename's same-millisecond window and no chat here has it)
+  let mut info = PDoc::empty()
+  if home != "" && renames.length() > 0 {
+    let mut need = false
+    for x in merge_preset_projects(read().0,given) {
+      let p = match x.1.project { Some(p) if p != "" => p; _ => continue }
+      for ev in renames {
+        if ev.from == p && x.1.at.to_double() == ev.wall_at && x.1.at.to_double() < ev.renamed_at && x.1.ren.is_none() && !local(p) { need = true; break }
+      }
+      if need { break }
+    }
+    if need {
+      match projects_read_strict(home) {
+        Ok(d) => info = d
+        Err(e) => return Some(said(503,"projects metadata temporarily unavailable: " + e))
+      }
+    }
+  }
+  let (was,was_meta,was_meta_raw) = read()
+  let merged = merge_preset_projects(was,given)
+  let merged_meta : Array[(String,PWatermark)] = []
+  for x in merged {
+    match (pp_get(was,x.0),wm_get(was_meta,x.0)) {
+      (Some(w),Some(wm)) => {
+        let m = x.1
+        let kept = w.project == m.project && w.rev == m.rev && w.at == m.at && w.ren.unwrap_or(0L) == m.ren.unwrap_or(0L)
+        let newer_choice = m.rev > w.rev && m.at.to_double() >= wm.wall_at.unwrap_or(wm.at)
+        if kept || newer_choice { merged_meta.push((x.0,wm)) }
+      }
+      _ => ()
+    }
+  }
+  let (now_map,next_meta,_) = migrate_preset_projects(merged,renames,Some(merged_meta),fn(name : String) -> Bool { local(name) || info.get(name).is_some() })
+  let next_meta_raw = if next_meta.length() > 0 { Some(meta_json(next_meta)) } else { None }
+  let data_changed = canonical_pprojects(now_map) != canonical_pprojects(was)
+  if data_changed || next_meta_raw != was_meta_raw {
+    let stored = db.run("INSERT INTO preset_projects (workspace, sub, json, meta) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (workspace, sub) DO UPDATE SET json = excluded.json, meta = excluded.meta",[
+      base_codec::json_str(ws),base_codec::json_str(viewer.sub),base_codec::json_str(js_stringify(pprojects_json(now_map))),
+      match next_meta_raw { Some(s) => base_codec::json_str(s); None => base_codec::json_null() },
+    ])
+    match stored { Err(e) => return Some(said(500,e.message)); Ok(_) => () }
+    if data_changed {
+      let d = base_codec::json_obj([("workspace",base_codec::json_str(ws))])
+      events.tell("presetProjects",d,base_codec::json_obj([("workspace",base_codec::json_str(ws)),("subs",base_codec::json_arr([base_codec::json_str(viewer.sub)]))]),Some("presetProjects\u{0}" + ws + "\u{0}" + viewer.sub))
+    }
+  }
+  Some(reply(200,js_stringify(base_codec::json_obj([("presetProjects",pprojects_json(now_map))]))))
+}

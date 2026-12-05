@@ -11,6 +11,7 @@ import { test } from "node:test";
 import type { Item, ItemState, Module } from "../src/move/module.ts";
 import { Scheduler } from "../src/move/scheduler.ts";
 import { MoveAsks, outcomeOf, outcomeWords, PAGE, PAGE_MOST } from "../src/tools/move.ts";
+import { setStationLang, stationLang } from "../src/ops/i18n.ts";
 
 /// A module of `items`, each here, one stopping what needs it (a chat's `stop`).
 function fake(id: string, needs: string[], items: Omit<Item, "module">[], stops = false): Module {
@@ -94,4 +95,47 @@ test("a turn's outcome as the tool answers it: each list's first page and its co
   const words = outcomeWords(outcome(3_000), "moved to", "B");
   assert.ok(words.length - outcomeWords(outcome(PAGE), "moved to", "B").length < 100, words.slice(0, 300));
   assert.match(words, /Moved to B \(3000\): .* and 2980 more\./);
+});
+
+test("moving all is confirmed by its card's option id, or (a card from before ids) the label it was posted with, even after the station speaks another language and starts again", async () => {
+  const modules = [fake("chats", [], [{ id: "chat:c-1", label: "a chat", needs: [] }])];
+  const data = mkdtempSync(join(process.env.STILLFAIL_TEST_TMP ?? tmpdir(), "move-asks-"));
+  const scheduler = new Scheduler({ data, modules });
+  const posted: { thread: number; ts: string; card: any }[] = [];
+  const told: string[] = [];
+  const made = () => new MoveAsks({
+    data, scheduler, here: () => "A", wsOf: () => "ws", roster: () => [{ id: "A", name: "A" }, { id: "B", name: "B" }],
+    cards: { post: async (_s: string, _t: string, card: unknown) => (posted.push({ thread: 1, ts: String(posted.length + 1), card }), { thread: 1, ts: String(posted.length) }) },
+    notify: (_s: string, t: string) => void told.push(t),
+  } as never);
+  const ask = async (asks: MoveAsks) => {
+    await asks.toolIn("ws", "chat:c-1", { action: "move", to: "B", all: true });
+    const p = posted.at(-1)!;
+    return { card: p.card, at: { thread: p.thread, n: posted.length, ts: p.ts } };
+  };
+  const owner = { email: "o@x" };
+  const before = stationLang();
+  setStationLang("zh");
+  try {
+    let asks = made();
+    // (its confirming label with the decline's id: declined)
+    let { card, at } = await ask(asks);
+    assert.deepEqual(card.options.map((o: { id: string; label: string }) => [o.id, o.label]), [["confirm", "全部迁走"], ["decline", "先不迁"]]);
+    asks.chosen(owner, card, "全部迁走", at, "decline");
+    assert.match(told.at(-1)!, /nothing was moved/);
+    // Asked again in Chinese; the station then speaks English and starts again: the label it was posted with confirms.
+    ({ card, at } = await ask(asks));
+    setStationLang("en");
+    asks = made();
+    asks.chosen(owner, card, "全部迁走", at);
+    await asks.settle();
+    assert.match(told.at(-1)!, /o@x confirmed moving everything to B/);
+    // By its id, whatever label a device sent with it.
+    ({ card, at } = await ask(asks));
+    asks.chosen(owner, card, "Move everything?", at, "confirm");
+    await asks.settle();
+    assert.match(told.at(-1)!, /o@x confirmed moving everything to B/);
+  } finally {
+    setStationLang(before);
+  }
 });

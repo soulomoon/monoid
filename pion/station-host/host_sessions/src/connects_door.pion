@@ -1,0 +1,550 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "sql_db"
+import "station_ops"
+import "station_sys"
+
+// The connects' routes through the pages, a member's over the mesh and the station's own door's alike
+// (api/routes/{connects,slack,feishu,comma,group}.ts, connects/workspace.ts `move`): what writes only the store is
+// done here on the sessions actor, its one writer; what asks Slack, Feishu or another station runs on the wait pool
+// (`connects_calls.pion`), which writes config.json through `update_config` and tells the actor what came of it
+// (`Request::ConnectsDone`): the actor runs the connects as config.json says, tells the overview and answers.
+
+// Who waits on a connects' route: a member over the mesh, or the station's own door.
+enum ConnectsAsker {
+  ByMember(host_mesh::MemberAsk)
+  ByStation(host_http::Pending)
+}
+
+fn ConnectsAsker::answer(self : ConnectsAsker, status : Int, body : String) -> Unit {
+  match self { ByMember(a) => a.answer(status,"application/json",body); ByStation(p) => { let _ = p.send(reply(status,body)) } }
+}
+
+// What a route is asked with, carried to the pool (nothing of the asker's own, which stays here by its token).
+struct ConnectsCall {
+  method : String
+  path : String
+  query : String
+  body : String
+  viewer : host_mesh::Viewer
+  lang : String
+  local : Bool
+  // Original connect JSON when the pool must check the Hub before enabling it.
+  hub_enable : String
+}
+
+// What a pool's route came to (`Request::ConnectsDone`): its answer (a JSON object's text), where the overview goes in
+// it ("": none, "*": it is the overview), whether config.json's connects changed, a connect to connect again ("": none).
+pub struct ConnectsDone {
+  token : Int64
+  status : Int
+  body : String
+  overview : String
+  changed : Bool
+  reconnect : String
+  // A chat relayed: what is kept of it, its answer made of it (relay.pion `keep_relay`).
+  relay : Option[RelayWrite]
+}
+
+struct MemberConnects {
+  call : ConnectsCall
+  data : String
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  plane : Option[host_mesh::PlaneInbox]
+  regs : Registrations
+  groups : host_connects::GroupBridge
+  token : Int64
+}
+
+fn MemberConnects::told(self : MemberConnects, status : Int, body : base_codec::Json, overview : String, changed : Bool, reconnect : String) -> Unit {
+  let done = ConnectsDone::{token:self.token,status:status,body:base_codec::json_stringify(body),overview:overview,changed:changed,reconnect:reconnect,relay:None}
+  if self.box.send(Request::ConnectsDone(done)) { wake() }
+}
+
+fn MemberConnects::relayed(self : MemberConnects, r : RelayWrite) -> Unit {
+  if self.box.send(Request::ConnectsDone(ConnectsDone::{token:self.token,status:200,body:"{}",overview:"",changed:false,reconnect:"",relay:Some(r)})) { wake() }
+}
+
+fn MemberConnects::refused(self : MemberConnects, r : Refusal) -> Unit { self.told(r.status,base_codec::json_obj([("error",base_codec::json_str(r.words))]),"",false,"") }
+
+struct ConnectsDoor {
+  data : String
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  pool : WaitPool
+  plane : Option[host_mesh::PlaneInbox]
+  regs : Registrations
+  groups : host_connects::GroupBridge
+  asks : Map[Int64,(ConnectsAsker,ConnectsCall,Bool)]
+  relay_claims : Map[String,(String,String)]
+  mut next : Int64
+}
+
+fn ConnectsDoor::new(data : String, stop : host_runtime::CancelToken, box : host_runtime::Mailbox[Request], pool : WaitPool, plane : Option[host_mesh::PlaneInbox], groups : host_connects::GroupBridge) -> ConnectsDoor {
+  ConnectsDoor::{data:data,stop:stop,box:box,pool:pool,plane:plane,regs:Registrations::new(data),groups:groups,asks:Map::new(),relay_claims:Map::new(),next:0L}
+}
+
+// The routes this door serves (connects.ts, slack.ts, feishu.ts, comma.ts, group.ts, workspace.ts `move`).
+// Whether `path` is one of this door's (its segments as Node's patterns read them, `/*connects/+(x)/*`: none empty).
+fn connects_route_of(method : String, path : String) -> Bool {
+  let parts : Array[String] = []
+  for p in path.split("/") { if p != "" { parts.push(p) } }
+  let n = parts.length()
+  if n == 0 { return false }
+  match parts[0] {
+    "threads" => (n == 3 || n == 4) && parts[2] == "relay"
+    "slack" | "feishu" | "comma" | "group" => true
+    "connects" => n == 1 || n == 3 || n == 2 && (method == "PUT" || method == "DELETE") || n == 4 && parts[2] == "hub"
+    "me" => n >= 2 && parts[1] == "slack"
+    _ => false
+  }
+}
+
+fn seg(s : String) -> String { http::url_decode(s.replace("+","%2B")) }
+
+fn said_error(status : Int, words : String) -> host_http::Reply { reply(status,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(words))]))) }
+
+fn header_lang(headers : String) -> String { match base_codec::json_parse(headers) { Ok(h) => field(h,"stillfail-lang"); Err(_) => "" } }
+
+// The words of whoever asks: their language, else the station's.
+fn words_in(w : World, data : String, lang : String) -> host_upkeep::Words {
+  let base = host_upkeep::config_lang(w,data)
+  if lang == "" { base } else { host_upkeep::Words::{..base,lang:station_ops::lang_of(Some(lang))} }
+}
+
+fn asker_of(w : World, data : String, call : ConnectsCall) -> Asker {
+  Asker::{viewer:call.viewer,words:words_in(w,data,call.lang),home:home_workspace(w,data).unwrap_or("")}
+}
+
+// A member's request of the connects (None: not one of theirs), answered now (`Some(Some)`) or later (`Some(None)`).
+fn ConnectsDoor::route(self : ConnectsDoor, w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, pending : PendingOverviews) -> Option[Option[host_http::Reply]] {
+  let at = ask.path.index_of("?")
+  let path = if at >= 0 { ask.path.slice(0,at) } else { ask.path }
+  if !connects_route_of(ask.method,path) { return None }
+  let call = ConnectsCall::{method:ask.method,path:path,query:if at >= 0 { ask.path.slice(at + 1,ask.path.length()) } else { "" },body:ask.body,viewer:ask.viewer,lang:header_lang(ask.headers),local:false,hub_enable:""}
+  Some(self.take(w,db,owner,ask.viewer,call,ByMember(ask),pending))
+}
+
+// The station's own door's (`/admin-api/...`), as the station's owner of its home workspace.
+fn ConnectsDoor::route_local(self : ConnectsDoor, w : World, db : sql_db::Db, owner : TurnOwner, viewer : host_mesh::Viewer, method : String, path : String, query : String, body : String, lang : String, done : host_http::Pending, pending : PendingOverviews) -> Unit {
+  if !connects_route_of(method,path) { let _ = done.send(said_error(404,"no route " + method + " " + path)); return }
+  let call = ConnectsCall::{method:method,path:path,query:query,body:body,viewer:viewer,lang:lang,local:true,hub_enable:""}
+  match self.take(w,db,owner,viewer,call,ByStation(done),pending) { Some(r) => { let _ = done.send(r) }; None => () }
+}
+
+/// Exact predicate of pool-dispatched connects routes whose 200 response actually assembles an overview.
+/// Independent validation/metadata routes (`/slack/verify`, `/feishu/verify`, `/slack/apps`, `/slack/installs`,
+/// `/connects/:id/slack-app`, `/threads/:id/relay`) do not return an overview.
+fn connects_returns_overview(method : String, parts : Array[String]) -> Bool {
+  let n = parts.length()
+  match (method, n) {
+    ("POST", 1) => parts[0] == "connects"
+    ("PUT", 2) => parts[0] == "connects"
+    ("POST", 2) => (parts[0] == "slack" && parts[1] == "config-tokens")
+    || (parts[0] == "feishu" && (parts[1] == "connects" || parts[1] == "registrations"))
+    || (parts[0] == "comma" && parts[1] == "connects")
+    || (parts[0] == "group" && parts[1] == "connects")
+    ("POST", 3) => parts[0] == "connects" && parts[2] == "move"
+    ("DELETE", 3) => (parts[0] == "slack" && (parts[1] == "apps" || parts[1] == "config-tokens"))
+    || (parts[0] == "feishu" && parts[1] == "registrations")
+    ("PUT", 4) => parts[0] == "feishu" && parts[1] == "connects" && parts[3] == "secret"
+    _ => false
+  }
+}
+
+// An enabled Hub is consulted from the wait pool when a local Slack or Feishu socket would start.
+fn ConnectsDoor::hub_enable_route(self : ConnectsDoor, w : World, method : String, path : String, body : String) -> Bool {
+  if method != "PUT" || path.split("/").length() != 3 || !path.starts_with("/connects/") { return false }
+  let patch = match base_codec::json_parse(body) { Ok(p) => p; Err(_) => return false }
+  let id = seg(path.slice(10,path.length()))
+  let entry = hub_move_entry(connects_of(base_codec::json_obj(read_config_obj(w,self.data))),id).unwrap_or(base_codec::json_null())
+  self.hub_enable_entry(entry,patch)
+}
+
+fn ConnectsDoor::hub_enable_entry(self : ConnectsDoor, entry : base_codec::Json, patch : base_codec::Json) -> Bool {
+  if !(prop(patch,"enabled") is Bool(true)) || !(prop(entry,"enabled") is Bool(false)) { return false }
+  if !["slack","feishu"].contains(optional(field(entry,"kind")).unwrap_or("slack")) { return false }
+  match self.plane { Some(p) => p.has_hub_connectors(); None => false }
+}
+
+// Answered here at once where it writes the store alone or nothing at all; else handed to the pool.
+fn ConnectsDoor::take(self : ConnectsDoor, w : World, db : sql_db::Db, owner : TurnOwner, viewer : host_mesh::Viewer, call : ConnectsCall, asker : ConnectsAsker, pending : PendingOverviews) -> Option[host_http::Reply] {
+  let parts : Array[String] = []
+  for p in call.path.split("/") { if p != "" { parts.push(p) } }
+  let n = parts.length()
+  let asker_words = asker_of(w,self.data,call)
+  let input = match base_codec::json_parse(call.body) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let cfg = base_codec::json_obj(read_config_obj(w,self.data))
+  // (a connect of another workspace is none of theirs before anything is asked: `mine`)
+  if (n == 2 || n == 3) && parts[0] == "connects" { match asker_words.mine(connects_of(cfg),seg(parts[1])) { Ok(_) => (); Err(r) => return Some(said_error(r.status,r.words)) } }
+  if call.method == "PUT" && n == 2 && parts[0] == "connects" {
+    let cid = seg(parts[1])
+    if !(input is Obj(_)) { return Some(said_error(400,"invalid JSON")) }
+    if host_upkeep::connect_busy(w,self.data,cid) { return Some(said_error(409,"connect " + cid + " is moving to another station: edit it once it is there")) }
+    match pending.admit_write(db, !call.local) { Some(r) => return Some(r); None => () }
+    let mut existing = base_codec::json_null()
+    for c in connects_of(cfg) { if field(c,"id") == cid { existing = c; break } }
+    if existing is Null { return self.on_pool(db,pending,call,asker,true) }
+    if self.hub_enable_entry(existing,input) {
+      return self.on_pool(db,pending,ConnectsCall::{..call,hub_enable:base_codec::json_stringify(existing)},asker,true)
+    }
+    match apply_connect_edit(w,db,owner,self.data,asker_words,cid,input,existing) {
+      Err(r) => return Some(said_error(r.status,r.words))
+      Ok(_) => return self.later(db,pending,call,asker,ConnectsDone::{token:0L,status:200,body:"{}",overview:"*",changed:true,reconnect:"",relay:None})
+    }
+  }
+  if call.method == "DELETE" && n == 2 && parts[0] == "connects" {
+    let cid = seg(parts[1])
+    if host_upkeep::connect_busy(w,self.data,cid) { return Some(said_error(409,"connect " + cid + " is moving to another station: delete it once it is there")) }
+    match pending.admit_write(db, !call.local) { Some(r) => return Some(r); None => () }
+    match remove_connect(w,self.data,asker_words,cid) {
+      Err(r) => return Some(said_error(r.status,r.words))
+      Ok(_) => {
+        owner.comma_bridge.clear_auth_failed(cid)
+        owner.group_bridge.clear_auth_failed(cid)
+        owner.group_bridge.mark_pending_delete(cid)
+        let _ = owner.group_bridge.begin_disconnect(cid)
+        return self.later(db,pending,call,asker,ConnectsDone::{token:0L,status:200,body:"{}",overview:"*",changed:true,reconnect:"",relay:None})
+      }
+    }
+  }
+  if n == 2 && parts[0] == "connects" { return Some(said_error(404,"no route " + call.method + " " + call.path)) }
+  if call.method == "GET" && n == 2 && parts[0] == "slack" && parts[1] == "create-app-url" {
+    let name = match query_param("/?" + call.query,"name") { Some(x) => x.trim(); None => "" }
+    if name == "" { return Some(said_error(400,"name is required")) }
+    return Some(reply(200,base_codec::json_stringify(base_codec::json_obj([("url",base_codec::json_str(create_app_url(name)))]))))
+  }
+  // ("这是我" / "不是我" on a Slack user's name: taken at the viewer's word)
+  if (call.method == "PUT" || call.method == "DELETE") && n == 3 && parts[0] == "me" && parts[1] == "slack" {
+    match pending.admit_write(db, !call.local) { Some(r) => return Some(r); None => () }
+    let user = seg(parts[2])
+    let res = if call.method == "PUT" {
+      db.run("INSERT OR IGNORE INTO identities (viewer, slack_user, at) VALUES (?1, ?2, ?3)",[base_codec::json_str(viewer.email),base_codec::json_str(user),sql_db::int64_to_json(clock_now_ms(w))])
+    } else {
+      db.run("DELETE FROM identities WHERE viewer = ?1 AND slack_user = ?2",[base_codec::json_str(viewer.email),base_codec::json_str(user)])
+    }
+    return match res { Ok(_) => self.later(db,pending,call,asker,ConnectsDone::{token:0L,status:200,body:"{}",overview:"*",changed:false,reconnect:"",relay:None}); Err(e) => Some(said_error(500,e.message)) }
+  }
+  if call.method == "POST" && n == 3 && parts[0] == "connects" && parts[2] == "session" {
+    return match bind_single(w,db,owner,self.data,seg(parts[1]),field(input,"session"),field(input,"title"),viewer.email) {
+      Ok(key) => Some(reply(200,base_codec::json_stringify(base_codec::json_obj([("session",base_codec::json_str(key))]))))
+      Err(e) => Some(said_error(500,e))
+    }
+  }
+  if call.method == "POST" && n == 3 && parts[0] == "connects" && parts[2] == "reconnect" {
+    return self.later(db,pending,call,asker,ConnectsDone::{token:0L,status:200,body:"{\"ok\":true}",overview:"",changed:false,reconnect:seg(parts[1]),relay:None})
+  }
+  // Pre-write admission check ONLY for routes whose success response actually assembles an overview
+  // (prevents 503-after-write duplicate creation on retry without blocking `/slack/verify`, `/feishu/verify`, etc.).
+  let is_overview_write = connects_returns_overview(call.method, parts)
+  if is_overview_write {
+    match pending.admit_write(db, !call.local) { Some(r) => return Some(r); None => () }
+  }
+  // (what asks Slack, Feishu or another station: on the pool, its asker kept here by a token; a path none answers is
+  // refused there)
+  self.on_pool(db,pending,call,asker,is_overview_write)
+}
+
+fn ConnectsDoor::on_pool(self : ConnectsDoor, db : sql_db::Db, pending : PendingOverviews, call : ConnectsCall, asker : ConnectsAsker, reserve_overview : Bool) -> Option[host_http::Reply] {
+  let mut reserved = false
+  if reserve_overview {
+    match asker {
+      ByMember(a) if session_counts_meta_status(db) is NotReady => {
+        pending.reserve_token(a.token())
+        reserved = true
+      }
+      _ => ()
+    }
+  }
+  self.next = self.next + 1L
+  self.asks.set(self.next,(asker,call,reserved))
+  let job = MemberConnects::{call:call,data:self.data,stop:self.stop,box:self.box,plane:self.plane,regs:self.regs,groups:self.groups.clone(),token:self.next}
+  if self.pool.submit(ConnectsAsked(job)) { return None }
+  if reserved { match asker { ByMember(a) => { let _ = pending.finish_reserved(a.token()) }; _ => () } }
+  let _ = self.asks.remove(self.next)
+  Some(said_error(503,"the station is busy; try again shortly"))
+}
+
+// Answered as a pool's job is (`done`): at once, here.
+// Reserves an overview slot immediately when `done.overview != ""` and session counts are `NotReady`,
+// preventing concurrent writes from passing `admit_write` before `ConnectsDoor::done` parks this reply.
+fn ConnectsDoor::later(self : ConnectsDoor, db : sql_db::Db, pending : PendingOverviews, call : ConnectsCall, asker : ConnectsAsker, done : ConnectsDone) -> Option[host_http::Reply] {
+  let mut reserved = false
+  if done.overview != "" {
+    match asker {
+      ByMember(a) if session_counts_meta_status(db) is NotReady => {
+        pending.reserve_token(a.token())
+        reserved = true
+      }
+      _ => ()
+    }
+  }
+  self.next = self.next + 1L
+  self.asks.set(self.next,(asker,call,reserved))
+  // (its own mailbox, from its own thread: never waited on)
+  if self.box.try_send(Request::ConnectsDone(ConnectsDone::{..done,token:self.next})) {
+    wake()
+    None
+  } else {
+    if reserved { match asker { ByMember(a) => { let _ = pending.finish_reserved(a.token()) }; _ => () } }
+    let _ = self.asks.remove(self.next)
+    Some(said_error(503,"the station is stopping"))
+  }
+}
+
+// What a route came to, on the actor (whether a chat was relayed, so what waits is delivered at once): the connects run as config.json says, the overview told, its asker answered.
+fn ConnectsDoor::done(self : ConnectsDoor, w : World, db : sql_db::Db, owner : TurnOwner, done : ConnectsDone, overview_for : (Option[host_mesh::Viewer]) -> OverviewBuild, connects_reload : Channel[host_connects::ConnectsCtl], publish : () -> Unit, pending : PendingOverviews) -> Bool {
+  let kept = self.asks.get(done.token)
+  let done = match kept {
+    Some((_,call,_)) if done.status == 200 && call.hub_enable != "" => match self.finish_enable(w,db,owner,call) {
+      Ok(_) => ConnectsDone::{..done,changed:true}
+      Err(r) => ConnectsDone::{..done,status:r.status,body:base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(r.words))])),overview:""}
+    }
+    _ => done
+  }
+  if done.changed || done.reconnect != "" {
+    let _ = connects_reload.send(if done.reconnect != "" { host_connects::ConnectsCtl::Reconnect(done.reconnect) } else { host_connects::ConnectsCtl::Reload })
+    if done.reconnect != "" { owner.comma_bridge.clear_auth_failed(done.reconnect); owner.group_bridge.clear_auth_failed(done.reconnect); let _ = owner.group_bridge.begin_disconnect(done.reconnect) }
+    owner.comma_bridge.reconcile_connects()
+    owner.group_bridge.reconcile_connects()
+  }
+  if done.changed || done.overview != "" { publish() }
+  let (asker,call,reserved) = match kept { Some(a) => { let _ = self.asks.remove(done.token); a }; None => return false }
+  let live = if reserved { match asker { ByMember(a) => pending.finish_reserved(a.token()); _ => true } } else { true }
+  let viewer = if call.local { None } else { Some(call.viewer) }
+  match done.relay {
+    Some(r) => {
+      let res = keep_relay(w,db,owner,home_workspace(w,self.data).unwrap_or(""),r)
+      release_relay_slot(self.relay_claims,r.claim_key,r.claim_token)
+      match res { Ok(v) => asker.answer(200,base_codec::json_stringify(v)); Err(e) => asker.answer(500,base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(e))]))) }
+      return true
+    }
+    None => ()
+  }
+  if done.status == 200 && done.overview != "" {
+    let kind = if done.overview == "*" { PendingOverviewKind::Direct } else { PendingOverviewKind::MergeField(done.body, done.overview) }
+    match asker {
+      ByMember(ask) => pending.answer_or_detach(ask, kind, overview_for(viewer), live)
+      ByStation(p) => {
+        match overview_for(viewer) {
+          Ready(ov) => { let _ = p.send(reply(200, format_overview_body(kind, ov))) }
+          Err(e) => { let _ = p.send(reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))) }
+          NotReady => { let _ = p.send(reply(503, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("session counts backfill in progress"))])))) }
+        }
+      }
+    }
+    return false
+  }
+  match asker {
+    ByMember(a) if call.path.ends_with("/hub/prepare") => a.answer_headers(done.status,[("content-type","application/json"),("cache-control","no-store")],done.body)
+    _ => asker.answer(done.status,done.body)
+  }
+  false
+}
+
+// Restores `prev` into config.json after a bound-session sync failure so config.json never diverges from SQLite.
+fn ConnectsDoor::finish_enable(self : ConnectsDoor, w : World, db : sql_db::Db, owner : TurnOwner, call : ConnectsCall) -> Result[Unit,Refusal] {
+  let existing = match base_codec::json_parse(call.hub_enable) { Ok(j) => j; Err(_) => return Err(refusal(409,"The Station connector changed. Retry the edit")) }
+  let cid = field(existing,"id")
+  if host_upkeep::connect_busy(w,self.data,cid) { return Err(refusal(409,"connect " + cid + " is moving to another station: edit it once it is there")) }
+  let input = match base_codec::json_parse(call.body) { Ok(j) => j; Err(_) => return Err(refusal(400,"invalid JSON")) }
+  apply_connect_edit(w,db,owner,self.data,asker_of(w,self.data,call),cid,input,existing,expected=call.hub_enable,local=call.local)
+}
+
+fn apply_connect_edit(w : World, db : sql_db::Db, owner : TurnOwner, data : String, asker : Asker, cid : String, input : base_codec::Json, existing : base_codec::Json, expected : String = "", local : Bool = false) -> Result[Unit,Refusal] {
+  update_connect(w,data,asker,cid,input,expected=expected,local=local)?
+  match sync_single_session_bind(w,db,owner,data,cid,prop(existing,"bind")) {
+    Err((st,msg)) => { restore_connect_entry(w,data,cid,existing); return Err(refusal(st,msg)) }
+    Ok(_) => ()
+  }
+  owner.comma_bridge.clear_auth_failed(cid)
+  owner.group_bridge.clear_auth_failed(cid)
+  Ok(())
+}
+
+fn restore_connect_entry(w : World, data : String, cid : String, prev : base_codec::Json) -> Unit {
+  let _ = host_upkeep::update_config(w,data,fn(fs : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    let list : Array[base_codec::Json] = []
+    for c in connects_of(base_codec::json_obj(fs)) {
+      if field(c,"id") == cid { list.push(prev) } else { list.push(c) }
+    }
+    base_codec::json_obj_set(fs,"connects",base_codec::json_arr(list))
+    Ok(true)
+  })
+}
+
+// When an existing single-session connect's `bind` changes in this PUT, propagate ONLY the changed bind fields
+// to its bound session and surface any failure to the caller (1:1 with Node `api/routes/connects.ts:296-320`).
+// Unchanged bind fields (e.g. an unrelated edit like `requireMention`) never overwrite session overrides.
+fn sync_single_session_bind(w : World, db : sql_db::Db, owner : TurnOwner, data : String, cid : String, old_bind : base_codec::Json) -> Result[Unit,(Int,String)] {
+  let cfg = base_codec::json_obj(read_config_obj(w,data))
+  let mut next = base_codec::json_null()
+  for c in connects_of(cfg) { if field(c,"id") == cid { next = c; break } }
+  if next is Null || field(next,"mode") != "single-session" { return Ok(()) }
+  let new_bind = prop(next,"bind")
+  if base_codec::json_stringify(old_bind) == base_codec::json_stringify(new_bind) { return Ok(()) }
+  let bound = match db.first("SELECT session_key FROM bindings WHERE connect = ?1",[base_codec::json_str(cid)]) {
+    Ok(Some(r)) => text_column(r,"session_key")
+    Ok(None) => ""
+    Err(e) => return Err((500,e.message))
+  }
+  if bound == "" { return Ok(()) }
+  let run : Array[(String,base_codec::Json)] = []
+  let old_rt = field(old_bind,"runtime")
+  let new_rt = field(new_bind,"runtime")
+  let moved = new_rt != "" && new_rt != old_rt
+  if moved { run.push(("runtime",base_codec::json_str(new_rt))) }
+  let differs = fn(k : String) -> Bool {
+    base_codec::json_stringify(prop(old_bind,k)) != base_codec::json_stringify(prop(new_bind,k))
+  }
+  if moved || differs("model") { run.push(("model",prop(new_bind,"model"))) }
+  if moved || differs("model") || differs("effort") { run.push(("effort",prop(new_bind,"effort"))) }
+  if moved || differs("profile") || differs("profiles") {
+    match prop(new_bind,"profiles") {
+      Arr(ps) if ps.length() > 0 => {
+        run.push(("profiles",base_codec::json_arr(ps)))
+        if ps.length() == 1 { run.push(("profile",ps[0])) }
+      }
+      _ => match prop(new_bind,"profile") {
+        Str(p) if p != "" => { run.push(("profile",base_codec::json_str(p))); run.push(("profiles",base_codec::json_arr([base_codec::json_str(p)]))) }
+        _ => { run.push(("profile",base_codec::json_null())); run.push(("profiles",base_codec::json_null())) }
+      }
+    }
+  }
+  if run.length() == 0 { return Ok(()) }
+  match configure_settings(w,db,owner,bound,base_codec::json_obj(run)) {
+    Ok(_) => Ok(())
+    Err(e) => Err((500,e.message))
+  }
+}
+
+// ── single-session binding (lifecycle.ts `bindSingle`) ──────────────────────────────────────────────────────────
+
+// Single-session connect `id` pointed at session `target` ("": a new one, titled `title`): the session it delivers into.
+fn bind_single(w : World, db : sql_db::Db, owner : TurnOwner, data : String, id : String, target : String, title : String, by : String) -> Result[String,String] {
+  bind_single_in(db,owner,data,base_codec::json_obj(read_config_obj(w,data)),home_workspace(w,data).unwrap_or(""),clock_now_ms(w),id,target,title,by)
+}
+
+// `bind_single` of config.json as `cfg` says, the home workspace `home` and the time `now`.
+fn bind_single_in(db : sql_db::Db, owner : TurnOwner, data : String, cfg : base_codec::Json, home : String, now_ms : Int64, id : String, target : String, title : String, by : String) -> Result[String,String] {
+  let mut connect = base_codec::json_null()
+  for c in connects_of(cfg) { if field(c,"id") == id { connect = c } }
+  if connect is Null { return Err("unknown connect " + id) }
+  if field(connect,"mode") != "single-session" { return Err("connect " + id + " is not single-session") }
+  let bind = prop(connect,"bind")
+  let runtime = if field(bind,"runtime") == "" { "claude" } else { field(bind,"runtime") }
+  let ws = host_connects::connect_workspace(connect)
+  if target == "" {
+    let key = id + ":s-" + host_upkeep::random_hex(4)
+    if key.ends_with(":s-") { return Err("no randomness for a session key") }
+    // (the profile it keeps to: its one, else the first of those it may run on)
+    let named = if field(bind,"profile") != "" { field(bind,"profile") } else { match prop(bind,"profiles") { Arr(ps) if ps.length() > 0 => jtext(ps[0]); _ => "" } }
+    let (rt,prof,model) = resolve_connect_profile(data,runtime,named)
+    let wd = data + "/sessions/" + sanitize_path_segment(id) + "/" + sanitize_path_segment(key) + "/workspace"
+    if !station_sys::mkdir_p(wd) { return Err("could not create the session's workspace") }
+    let token = match station_sys::random_hex(32) { Ok(t) => t; Err(e) => return Err(e) }
+    let now = sql_db::int64_to_json(now_ms)
+    let made = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'all',?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12)",[
+        base_codec::json_str(key),base_codec::json_str(id),if title.trim() == "" { base_codec::json_null() } else { base_codec::json_str(title.trim()) },
+        if by == "" { base_codec::json_null() } else { base_codec::json_str(by) },base_codec::json_str(rt),base_codec::json_str(prof),
+        match model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() },match prop(bind,"effort") { Str(e) => base_codec::json_str(e); _ => base_codec::json_null() },
+        base_codec::json_str(wd),base_codec::json_str(token),now,if ws == "" { base_codec::json_null() } else { base_codec::json_str(ws) },
+      ])?
+      let _ = t.run("INSERT OR REPLACE INTO bindings (connect, session_key) VALUES (?1, ?2)",[base_codec::json_str(id),base_codec::json_str(key)])?
+      Ok(())
+    })
+    match made { Ok(_) => { told_session(owner,key); return Ok(key) }; Err(e) => return Err(e.message) }
+  }
+  let row = match db.first("SELECT runtime, COALESCE(ws, ?2) AS ws FROM sessions WHERE key = ?1",[base_codec::json_str(target),base_codec::json_str(home)]) { Ok(Some(r)) => r; Ok(None) => return Err("unknown session " + target); Err(e) => return Err(e.message) }
+  if text_column(row,"runtime") != runtime { return Err("session " + target + " runs " + text_column(row,"runtime") + ", the connect runs " + runtime) }
+  // (a connect's sessions are its workspace's chats: none of another workspace)
+  if home != "" && text_column(row,"ws") != (if ws == "" { home } else { ws }) { return Err("session " + target + " is in another workspace than the connect") }
+  let before = match db.first("SELECT session_key FROM bindings WHERE connect = ?1",[base_codec::json_str(id)]) { Ok(Some(r)) => text_column(r,"session_key"); _ => "" }
+  match db.run("INSERT OR REPLACE INTO bindings (connect, session_key) VALUES (?1, ?2)",[base_codec::json_str(id),base_codec::json_str(target)]) { Ok(_) => (); Err(e) => return Err(e.message) }
+  if before != "" && before != target { told_session(owner,before) }
+  told_session(owner,target)
+  Ok(target)
+}
+
+// ── across the workspace (connects/workspace.ts) ────────────────────────────────────────────────────────────────
+
+// What a connect's secret is known by across the workspace without being said (`fingerprint`): "" for none yet.
+fn connect_print(kind : String, own : base_codec::Json) -> String {
+  let secret = match kind { "feishu" => field(own,"appId"); "comma" => field(own,"token"); "group" => field(own,"key"); _ => field(own,"botToken") }
+  if secret == "" { "" } else { crypto::sha256_hex((kind + "\n" + secret).to_bytes()) }
+}
+
+// Another station's `connect.list`: whether a connect of its workspace runs here with that secret.
+fn connect_list_answer(w : World, data : String, home : String, ws : String, request : base_codec::Json, active_only : Bool = false) -> base_codec::Json {
+  connects_have(base_codec::json_obj(read_config_obj(w,data)),home,ws,request,active_only=active_only)
+}
+
+fn connects_have(cfg : base_codec::Json, home : String, ws : String, request : base_codec::Json, active_only : Bool = false) -> base_codec::Json {
+  let print = field(request,"fingerprint")
+  let mut has = false
+  for c in connects_of(cfg) {
+    if active_only && prop(c,"enabled") is Bool(false) { continue }
+    let at = host_connects::connect_workspace(c)
+    let kind = if field(c,"kind") == "" { "slack" } else { field(c,"kind") }
+    if (if at == "" { home } else { at }) == ws && print != "" && connect_print(kind,prop(c,kind)) == print { has = true }
+  }
+  base_codec::json_obj([("has",base_codec::json_bool(has))])
+}
+
+// The station of `ws` a connect of `kind` with this part runs on already, by its name ("" none, or none answered).
+fn held_by(plane : Option[host_mesh::PlaneInbox], ws : String, kind : String, own : base_codec::Json) -> String {
+  let print = connect_print(kind,own)
+  let p = match plane { Some(p) => p; None => return "" }
+  if print == "" || ws == "" { return "" }
+  let (here,_) = here_of(p)
+  let roster = plane_answer(p,true,ws)
+  let stations = match prop(roster,"stations") { Arr(ss) => ss; _ => [] }
+  for s in stations {
+    let id = field(s,"id")
+    if id == "" || id == here { continue }
+    let queue = host_mesh::ReplyQueue::new(1)
+    let _ = p.ask_to(Some(ws),id,base_codec::json_obj([("method",base_codec::json_str("connect.list")),("workspace",base_codec::json_str(ws)),("fingerprint",base_codec::json_str(print))]),None,host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+    match queue.recv_timeout(15000L) {
+      Ok(Some(r)) => match r.result { Ok(a) if prop(a.json(),"has") is Bool(true) => return if field(s,"name") != "" { field(s,"name") } else { id }; _ => () }
+      _ => ()
+    }
+  }
+  ""
+}
+
+// These connects (\n-joined ids) stopped taking what their platforms say (`Request::ConnectsPause`), `reply` told once
+// they did, by the token `pausing` keeps it by.
+fn pause_connects(w : World, pausing : Map[String,Channel[Bool]], reload : Channel[host_connects::ConnectsCtl], ids : String, reply : Channel[Bool]) -> Unit {
+  let token = station_sys::random_hex(8).unwrap_or(clock_now_ms(w).to_string())
+  pausing.set(token,reply)
+  if !reload.send(host_connects::ConnectsCtl::Pause(ids,token)) { let _ = pausing.remove(token); let _ = reply.send(false) }
+}
+
+// The registrar started on the actor's scope (`run_registrar`).
+fn ConnectsDoor::start_registrar(self : ConnectsDoor, w : World, s : Scope) -> Unit {
+  let job = self.registrar_job()
+  spawn(s,fn() -> Unit { run_registrar(w,job) })
+}
+
+// Whether a member's request was taken by a door (`route`'s answer): answered now, or later by its job.
+fn answered_now(ask : host_mesh::MemberAsk, taken : Option[Option[host_http::Reply]]) -> Bool {
+  match taken {
+    Some(Some(r)) => { ask.answer(r.status,"application/json",r.body); true }
+    Some(None) => true
+    None => false
+  }
+}
+
+// The registrar's own job: what it saves a scanned app's connect with (nobody waits on it by a token).
+fn ConnectsDoor::registrar_job(self : ConnectsDoor) -> MemberConnects {
+  let none = host_mesh::Viewer::{sub:"",email:"",name:"",role:"",workspace:"",device:"",home:true,lock_base:None,lock_proof:None}
+  MemberConnects::{call:ConnectsCall::{method:"",path:"",query:"",body:"",viewer:none,lang:"",local:true,hub_enable:""},data:self.data,stop:self.stop,box:self.box,plane:self.plane,regs:self.regs,groups:self.groups.clone(),token:0L}
+}

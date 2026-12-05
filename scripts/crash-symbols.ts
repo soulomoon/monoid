@@ -1,7 +1,8 @@
 // Names the frames of the Android app's native crashes (a tombstone as text: PostHog's `$exception`, logcat's DEBUG
-// lines): each `#NN pc <hex> … libmbui.so` frame gets `<function>+0x<offset>` appended, from the release's symbols,
-// what scripts/release.sh keeps for 30 days as symbols/android/<the APK's name without .apk>.syms.xz (`<address>
-// <name>` a line, sorted by address: llvm-nm of the library as linked, mbui's scripts/android.sh MBUI_SYMBOLS). A
+// lines): each `#NN pc <hex> … libmbui.so` frame (libinvar_android.so's: the pure-Pion UI's APK, STILLFAIL_UI=pion)
+// gets `<function>+0x<offset>` appended, from the release's symbols, what scripts/release.sh keeps for 30 days as
+// symbols/android/<the APK's name without .apk>.syms.xz (`<address> <name>` a line, sorted by address: llvm-nm of the
+// library as linked, mbui's scripts/android.sh or scripts/android-pion.sh MBUI_SYMBOLS). A
 // frame's pc is its address in the library's own address space, the space llvm-nm prints, so the release's symbols
 // need no shift. Other lines as they are. A function's size is not kept: a pc past the last one's end is named by it.
 //   node scripts/crash-symbols.ts <symbols (.syms.xz or plain)> [tombstone file]
@@ -36,10 +37,10 @@ export function lookup(symbols: Symbols, pc: bigint): { name: string; offset: bi
   return at < 0 ? null : { name: symbols.names[at]!, offset: pc - symbols.addresses[at]! };
 }
 
-/** The tombstone's text with each libmbui.so frame named. */
+/** The tombstone's text with each libmbui.so (or libinvar_android.so) frame named. */
 export function symbolize(tombstone: string, symbols: Symbols): string {
   return tombstone.split("\n").map((line) => {
-    const m = /#\d+\s+pc\s+([0-9a-fA-F]+)\s.*libmbui\.so/.exec(line);
+    const m = /#\d+\s+pc\s+([0-9a-fA-F]+)\s.*(?:libmbui|libinvar_android)\.so/.exec(line);
     const found = m ? lookup(symbols, BigInt(`0x${m[1]}`)) : null;
     return found ? `${line.replace(/\s+$/, "")} ${found.name}+0x${found.offset.toString(16)}` : line;
   }).join("\n");

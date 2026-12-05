@@ -62,10 +62,14 @@ export const PHONE_SEND = {
 /// `gone`: when the phone was last offered no longer and why, if it was since the station started.
 /// `display`: the chat's own screen on the phone (displays.ts), or why it could not be made; none while the phone is not
 /// connected.
-export function reached(serials: { serial: string; adb: string; device: string }[], port: number | null, gone?: { at: number; ended: string } | null, display?: Display | { failed: string } | null): string {
-  if (serials.length === 0 || port === null) {
+export function reached(serials: { serial: string; adb: string; device: string; message?: string }[], port: number | null, gone?: { at: number; ended: string } | null, display?: Display | { failed: string } | null): string {
+  if (serials.length === 0) {
     const since = gone ? ` It stopped being offered ${new Date(gone.at).toISOString()} (${gone.ended === "stopped" ? "its app ended the share: its 共享调试 switch turned off, say" : `its link went: ${gone.ended}`}).` : "";
     return `Granted, but the phone is not lent to this station right now.${since} Its app lends it by itself while a grant is live and its 共享调试 switch is on (started again with the phone, kept up in the background); call phone_use again in a minute. Only if it stays away, ask its person to turn on 共享调试 in the app's settings on the phone (设置 › 共享调试), saying what this says.`;
+  }
+  if (port === null) {
+    const detail = serials.map((p) => `${p.device || "phone"} (adb ${p.adb}${p.message ? `: ${p.message}` : ""})`).join(", ");
+    return `Granted, and the phone is lent to this station (${detail}), but this station could not start an adb server for the grant. Check that Android platform-tools (adb) is installed on this station and on PATH, then call phone_use again.`;
   }
   const lines = serials.map((p) => `- ${p.device || "phone"}: adb -P ${port} -s ${p.serial} … (adb ${p.adb})`);
   return [

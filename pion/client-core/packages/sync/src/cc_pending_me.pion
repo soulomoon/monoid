@@ -1,0 +1,166 @@
+// A live membership answer that SQLite could not keep follows the login that received it.
+import "base_codec"
+import "present"
+
+fn choice_map_entry(doc : base_codec::Json, name : String, sub : String, value : Option[base_codec::Json]) -> base_codec::Json {
+  let map = base_codec::json_get(doc, name).unwrap_or(base_codec::json_obj([]))
+  let next = with_field(map, sub, value)
+  match next {
+    base_codec::Json::Obj(fs) if fs.length() == 0 => present::cj_without(doc, name)
+    _ => present::cj_with(doc, name, next)
+  }
+}
+
+fn ClientCore::save_recovery_choice(self : ClientCore, doc : base_codec::Json, enqueue : Option[(base_codec::Json) -> Unit] = None) -> Result[Unit, String] {
+  if present::cj_eq(doc, self.choose.device) && !self.choose.device_dirty { return Ok(()) }
+  self.choose.device = doc
+  self.choose.device_dirty = true
+  if self.choose.device_unread { return Err("device/choice not read") }
+  match enqueue { Some(save) => { save(doc); self.choose.device_dirty = false; return Ok(()) }; None => () }
+  match self.choose.on_device_saved {
+    Some(save) => match save(doc) { Err(e) => return Err(e); Ok(_) => () }
+    None => return Err("device/choice not writable")
+  }
+  self.choose.device_dirty = false
+  Ok(())
+}
+
+pub fn ClientCore::prior_account_login(self : ClientCore, sub : String, sid : String) -> Bool {
+  if sub == "" || sid == "" { return false }
+  for table in ["accountSessions", "pendingMeSessions"] {
+    let old = j_str(base_codec::json_get(self.choose.device, table).unwrap_or(base_codec::json_null()), sub)
+    if old != "" && old != sid { return true }
+  }
+  false
+}
+
+pub fn ClientCore::pending_account_me(self : ClientCore, sub : String, sid : String) -> Option[base_codec::Json] {
+  if sub == "" || sid == "" { return None }
+  let doc = self.choose.device
+  if j_str(base_codec::json_get(doc, "pendingMeSessions").unwrap_or(base_codec::json_null()), sub) != sid { return None }
+  let raw = base_codec::json_get(base_codec::json_get(doc, "pendingMe").unwrap_or(base_codec::json_null()), sub)
+  match raw {
+    Some(base_codec::Json::Null) => raw
+    Some(v) => match parse_cloud_me_strict(v) { Ok(me) if me.sub == sub => raw; _ => None }
+    None => None
+  }
+}
+
+pub fn empty_account_me(sub : String) -> CloudMe {
+  let raw = base_codec::json_obj([("sub", base_codec::json_str(sub)), ("workspaces", base_codec::json_arr([]))])
+  CloudMe::{sub: sub, email: "", name: "", workspaces: [], relays: [], raw: raw}
+}
+
+pub fn ClientCore::accept_account_me(self : ClientCore, me : CloudMe, sid : String, req_seq : Int64 = 0L, now_ms : Int64 = 0L, tombstone : Bool = false) -> Result[Bool, String] {
+  if req_seq <= self.choose.me_seq && req_seq > 0L { return Ok(false) }
+  let previous : Array[String] = []
+  let result = self.commit_cloud_me(me, req_seq=req_seq, now_ms=now_ms, tombstone=tombstone, previous_workspaces=Some(previous))
+  let permanent = match result {
+    Ok(true) => !self.db.temporary && !self.db.is_read_only()
+    Err(e) if e == "database or disk is full" || e == "disk I/O error" || e.starts_with("SQLITE_FULL") || e.starts_with("SQLITE_IOERR") => false
+    _ => return result
+  }
+  if req_seq > 0L { self.choose.me_seq = req_seq }
+  if sid == "" { return result }
+  let deferred = !permanent || self.choose.device_unread
+  let value = if tombstone { base_codec::json_null() } else { me.raw }
+  let mut doc = choice_map_entry(self.choose.device, "accountSessions", me.sub, Some(base_codec::json_str(sid)))
+  doc = choice_map_entry(doc, "pendingMe", me.sub, if deferred { Some(value) } else { None })
+  doc = choice_map_entry(doc, "pendingMeSessions", me.sub, if deferred { Some(base_codec::json_str(sid)) } else { None })
+  let key = "credWorkspaces/" + me.sub
+  let ws : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  match base_codec::json_get(doc, key) {
+    Some(base_codec::Json::Arr(ids)) => { for id in ids { match id { base_codec::Json::Str(w) => { ws.push(id); seen.set(w, true) }; _ => () } } }
+    _ => ()
+  }
+  for id in previous { if !seen.contains(id) { ws.push(base_codec::json_str(id)); seen.set(id, true) } }
+  for w in me.workspaces { if !seen.contains(w.id) { ws.push(base_codec::json_str(w.id)); seen.set(w.id, true) } }
+  if ws.length() > 0 { doc = present::cj_with(doc, key, base_codec::json_arr(ws)) }
+  match self.save_recovery_choice(doc) { Err(e) if !permanent && !self.choose.device_unread => Err(e); _ => result }
+}
+
+pub fn ClientCore::replay_pending_me(self : ClientCore, sub : String, sid : String) -> Result[Bool, String] {
+  if self.prior_account_login(sub, sid) {
+    return self.accept_account_me(empty_account_me(sub), sid, req_seq=self.membership.next_cloud_seq(), tombstone=true)
+  }
+  let raw = match self.pending_account_me(sub, sid) { Some(v) => v; None => return Ok(false) }
+  let gone = match raw { base_codec::Json::Null => true; _ => false }
+  let me = if gone { empty_account_me(sub) } else { match parse_cloud_me_strict(raw) { Ok(m) => m; Err(e) => return Err(e) } }
+  self.accept_account_me(me, sid, req_seq=self.membership.next_cloud_seq(), now_ms=0L, tombstone=gone)
+}
+
+fn recoverable_credential_key(key : String) -> Bool {
+  let parts = key.split("/")
+  (parts.length() == 3 || (parts.length() == 4 && parts[3] == "others")) && parts[0] == "credential" && parts[1] != "" && parts[2] != ""
+}
+
+pub fn ClientCore::queued_credential_keys(self : ClientCore) -> Array[String] {
+  let keys : Array[String] = []
+  match base_codec::json_get(self.choose.device, "pendingCredentialDeletes") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs { match x { base_codec::Json::Str(k) if recoverable_credential_key(k) => push_unique_str_cc(keys, k); _ => () } }
+    }
+    _ => ()
+  }
+  keys
+}
+
+fn pending_deletes_in(doc : base_codec::Json, keys : Array[String]) -> base_codec::Json {
+  if keys.length() == 0 { return present::cj_without(doc, "pendingCredentialDeletes") }
+  let items : Array[base_codec::Json] = []
+  for k in keys { items.push(base_codec::json_str(k)) }
+  present::cj_with(doc, "pendingCredentialDeletes", base_codec::json_arr(items))
+}
+
+pub fn ClientCore::credentials_deleted(self : ClientCore, keys : Array[String], enqueue : (base_codec::Json) -> Unit) -> Result[Unit, String] {
+  let left : Array[String] = []
+  for k in self.queued_credential_keys() { if !keys.contains(k) { left.push(k) } }
+  self.save_recovery_choice(pending_deletes_in(self.choose.device, left), enqueue=Some(enqueue))
+}
+
+pub fn ClientCore::accounts_with_credentials(self : ClientCore) -> Array[String] {
+  let known : Array[String] = []
+  match self.choose.device {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if f.0.starts_with("credWorkspaces/") { push_unique_str_cc(known, f.0.slice("credWorkspaces/".length(), f.0.length())) }
+        if f.0 == "pendingMe" || f.0 == "accountSessions" {
+          match f.1 { base_codec::Json::Obj(ms) => { for m in ms { push_unique_str_cc(known, m.0) } }; _ => () }
+        }
+        if f.0 == "workspaceOwners" {
+          match f.1 { base_codec::Json::Obj(ms) => { for m in ms { match m.1 { base_codec::Json::Str(s) => push_unique_str_cc(known, s); _ => () } } }; _ => () }
+        }
+      }
+    }
+    _ => ()
+  }
+  known
+}
+
+// All keys and their removal from the former account's index are kept together. Each
+// individual deletion is acknowledged separately and can be repeated after a restart.
+pub fn ClientCore::forget_account_credentials(self : ClientCore, sub : String, former : Array[String], enqueue : Option[(base_codec::Json) -> Unit] = None) -> Result[Unit, String] {
+  let mut doc = self.choose.device
+  let ws : Array[String] = []
+  for id in former { push_unique_str_cc(ws, id) }
+  let index = "credWorkspaces/" + sub
+  match base_codec::json_get(doc, index) { Some(base_codec::Json::Arr(items)) => { for item in items { match item { base_codec::Json::Str(s) => push_unique_str_cc(ws, s); _ => () } } }; _ => () }
+  let raw = base_codec::json_get(base_codec::json_get(doc, "pendingMe").unwrap_or(base_codec::json_null()), sub).unwrap_or(base_codec::json_null())
+  match base_codec::json_get(raw, "workspaces") { Some(base_codec::Json::Arr(items)) => { for item in items { push_unique_str_cc(ws, j_str(item, "id")) } }; _ => () }
+  match base_codec::json_get(doc, "workspaceOwners") {
+    Some(base_codec::Json::Obj(owners)) => {
+      for o in owners { match o.1 { base_codec::Json::Str(s) if s == sub => { push_unique_str_cc(ws, o.0); doc = choice_map_entry(doc, "workspaceOwners", o.0, None) }; _ => () } }
+    }
+    _ => ()
+  }
+  let keys = self.queued_credential_keys()
+  for id in ws {
+    if id == "" || id.contains("/") || sub == "" || sub.contains("/") { continue }
+    let k = "credential/" + sub + "/" + id
+    push_unique_str_cc(keys, k)
+    push_unique_str_cc(keys, k + "/others")
+  }
+  for name in ["pendingMe", "pendingMeSessions", "accountSessions"] { doc = choice_map_entry(doc, name, sub, None) }
+  self.save_recovery_choice(pending_deletes_in(present::cj_without(doc, index), keys), enqueue=enqueue)
+}

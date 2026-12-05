@@ -9,6 +9,8 @@ import { Fibers } from "../ops/fibers.ts";
 
 export type CloudEntry = { origin: string; host: string; port: number };
 export const CLOUD_ORIGIN = "https://app.still.fail";
+export const MONOID_CLOUD_ORIGIN = "https://app.monoid.build";
+export const CANONICAL_CLOUD_ORIGINS: ReadonlySet<string> = new Set([CLOUD_ORIGIN, MONOID_CLOUD_ORIGIN]);
 export type CloudFetch = (url: string, init?: RequestInit) => Promise<Response>;
 type Socket = Pick<Duplex, "once" | "destroy" | "removeListener">;
 export type DialIO = {
@@ -16,11 +18,21 @@ export type DialIO = {
   tls: (host: string, port: number, servername: string) => Socket;
 };
 
+function canonicalCloudOriginOf(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const norm = parsed.protocol === "wss:" ? `https://${parsed.host}` : parsed.origin;
+    return CANONICAL_CLOUD_ORIGINS.has(norm) ? norm : null;
+  } catch {
+    return null;
+  }
+}
+
 export function cloudEntry(raw: any): CloudEntry | null {
   const e = raw?.cloudEntry;
   if (e === undefined) return null;
-  if (e?.origin !== CLOUD_ORIGIN || typeof e.host !== "string" || !e.host || !Number.isInteger(e.port) || e.port < 1 || e.port > 65535) {
-    throw new Error("cloudEntry needs origin https://app.still.fail, a host and a TCP port (1–65535); correct config.json");
+  if (!CANONICAL_CLOUD_ORIGINS.has(e?.origin) || typeof e.host !== "string" || !e.host || !Number.isInteger(e.port) || e.port < 1 || e.port > 65535) {
+    throw new Error("cloudEntry needs origin https://app.still.fail or https://app.monoid.build, a host and a TCP port (1–65535); correct config.json");
   }
   return { origin: e.origin, host: e.host, port: e.port };
 }
@@ -96,18 +108,19 @@ export class CloudTransport {
     const direct = buildConnector({ timeout: 10_000 });
     this.#agent = new Agent({ connect: (options, callback) => {
       if (this.#closed) { callback(new Error("cloud transport closed"), null); return; }
-      if (options.protocol !== "https:" || new URL(`https://${options.host ?? options.hostname}`).origin !== CLOUD_ORIGIN) return direct(options, callback);
-      this.dial(10_000, (error, socket) => error ? callback(error, null) : callback(null, socket! as TLSSocket));
+      const targetOrigin = options.protocol === "https:" ? canonicalCloudOriginOf(`https://${options.host ?? options.hostname}`) : null;
+      if (targetOrigin === null) return direct(options, callback);
+      this.dial(10_000, (error, socket) => error ? callback(error, null) : callback(null, socket! as TLSSocket), targetOrigin);
     } });
   }
   private readonly io: DialIO;
-  dial(budget: number, done: (error: Error | null, socket?: Socket) => void): () => void {
+  dial(budget: number, done: (error: Error | null, socket?: Socket) => void, origin = CLOUD_ORIGIN): () => void {
     if (this.#closed) { done(new Error("cloud transport closed")); return () => {}; }
     let cancel = () => {};
     const held = () => cancel();
     this.#pending.add(held);
     try {
-      cancel = dialCloud(this.io, CLOUD_ORIGIN, this.#entry(), budget, (error, socket) => {
+      cancel = dialCloud(this.io, origin, this.#entry(), budget, (error, socket) => {
         this.#pending.delete(held);
         done(error, socket);
       });
@@ -118,7 +131,7 @@ export class CloudTransport {
     return held;
   }
   eligible(url: string, provider = "stillfail"): boolean {
-    return provider === "stillfail" && new URL(url).origin === CLOUD_ORIGIN && this.#entry() !== null;
+    return provider === "stillfail" && canonicalCloudOriginOf(url) !== null && this.#entry() !== null;
   }
   fetch: CloudFetch = async (url, init) => {
     if (this.#closed) throw new Error("cloud transport closed");
@@ -129,8 +142,9 @@ export class CloudTransport {
   /// Each WebSocket gets its own dial and an encompassing TLS + Upgrade deadline.
   websocket(url: string, headers: Record<string, string>, WebSocketType: typeof WebSocket): WebSocket {
     let cancelDial = () => {};
+    const targetOrigin = canonicalCloudOriginOf(url) ?? CLOUD_ORIGIN;
     const socket = new WebSocketType(url, { headers, createConnection: ((_options: unknown, callback: (error: Error | null, socket?: TLSSocket) => void) => {
-      cancelDial = this.dial(20_000, (error, connected) => callback!(error, connected as TLSSocket));
+      cancelDial = this.dial(20_000, (error, connected) => callback!(error, connected as TLSSocket), targetOrigin);
       return undefined as unknown as TLSSocket;
     }) as unknown as WebSocket.ClientOptions["createConnection"] });
     // timer: a deadline for this exclusive TLS + HTTP Upgrade handshake.

@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/store.ts's.
 //
 // The station's database as the admin API reads it (once ported from the Rust station's store.rs): the store's SQL over
@@ -868,8 +868,51 @@ export function lastEntry(s: Store, thread: number): number {
   return one(s, "SELECT MAX(n) AS n FROM entries WHERE thread = ?", thread).n ?? 0;
 }
 
+function applyDeferredAttachments(s: Store, thread: number, entries: EntryRow[]): EntryRow[] {
+  if (entries.length === 0) return entries;
+  if (one(s, "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'deferred_files'") === undefined) return entries;
+  const ns = [...new Set(entries.map((e) => (e.kind === "edit" ? e.target : e.n)).filter((n): n is number => n !== null && n !== undefined))];
+  if (ns.length === 0) return entries;
+  const hasMeta = one(s, "SELECT 1 AS x FROM pragma_table_info('deferred_files') WHERE name = 'upload_name' LIMIT 1") !== undefined;
+  const sql = hasMeta
+    ? "SELECT n, file_id, name, size, upload_name, width, height FROM deferred_files WHERE thread = ? AND n IN (SELECT value FROM json_each(?)) AND resolved_at IS NULL ORDER BY n, ord LIMIT 500"
+    : "SELECT n, file_id, name, size FROM deferred_files WHERE thread = ? AND n IN (SELECT value FROM json_each(?)) AND resolved_at IS NULL ORDER BY n, ord LIMIT 500";
+  const byN = new Map<number, rows.Attachment[]>();
+  const baseOf = (p: string) => p.split(/[/\\]/).at(-1) ?? "";
+  for (const df of all(s, sql, thread, JSON.stringify(ns))) {
+    const n = Number(df.n);
+    const fid = String(df.file_id);
+    const name = String(df.name);
+    const clean = (str: string) => Array.from(str).map((c) => (c === "\\" || c === "/" || c.codePointAt(0)! < 0x20 ? "_" : c)).join("");
+    const path = hasMeta && typeof df.upload_name === "string" && df.upload_name !== "" ? df.upload_name : `${clean(fid) || "file"}-${clean(name) || "attachment"}`;
+    const att: rows.Attachment = {
+      name,
+      path,
+      size: Number(df.size),
+      ...(hasMeta && typeof df.width === "number" && df.width > 0 && typeof df.height === "number" && df.height > 0 ? { width: df.width, height: df.height } : {}),
+    };
+    const list = byN.get(n);
+    if (list) list.push(att);
+    else byN.set(n, [att]);
+  }
+  if (byN.size === 0) return entries;
+  return entries.map((e) => {
+    const target = e.kind === "edit" ? e.target : e.n;
+    const defs = target === null || target === undefined ? undefined : byN.get(target);
+    if (!defs) return e;
+    const seen = new Set(e.attachments.map((a) => baseOf(a.path)));
+    const added = defs.filter((d) => {
+      const b = baseOf(d.path);
+      if (seen.has(b)) return false;
+      seen.add(b);
+      return true;
+    });
+    return added.length > 0 ? { ...e, attachments: [...e.attachments, ...added] } : e;
+  });
+}
+
 function applyProposalOutcomes(s: Store, thread: number, entries: EntryRow[]): EntryRow[] {
-  let withSidecars = entries;
+  let withSidecars = applyDeferredAttachments(s, thread, entries);
   const missingNs = entries.filter((e) => e.proposal === undefined).map((e) => e.n);
   if (missingNs.length > 0 && one(s, "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'entry_proposals'") !== undefined) {
     const sidecars = new Map<number, rows.ProjectProposal>();
@@ -1158,7 +1201,7 @@ export const OPENED_OF = `${OPENED} WHERE o.parent_station = '' AND o.parent IN 
 /// What each chat shared with other workspaces is shared with now (its shares not lapsed, store/rows.ts), by the
 /// session key its link names (none on a database from before the table): of those `sessions` name alone (a sidebar's
 /// items a change touched, a chat), or of all.
-export function chatShares(s: Store, sessions: string[] | null = null): Map<string, { to: { workspace: string; name: string }[]; write: boolean; by: string; at: number }> {
+export function chatShares(s: Store, sessions: string[] | null = null): Map<string, { to: { workspace: string; name: string }[]; write: boolean; by: string; at: number; thread: number | null }> {
   let rows: Json[];
   try {
     rows = sessions === null ? all(s, "SELECT * FROM chat_shares") : all(s, SHARES_OF, JSON.stringify(sessions));
@@ -1168,10 +1211,18 @@ export function chatShares(s: Store, sessions: string[] | null = null): Map<stri
   const now = nowMs();
   return new Map(
     rows.flatMap((r) => {
-      const share = liveShare(toChatShare(r), now);
+      // (a share kept with no chat, from before the chat was kept with it, gives none)
+      const share = typeof r.thread === "number" ? liveShare(toChatShare(r), now) : null;
       return share === null ? [] : [[r.session, { ...share, to: share.to.map(({ workspace, name }) => ({ workspace, name })) }] as const];
     }),
   );
+}
+
+/// chatShares as a chat's row shows them: only where the share is kept with the key's own chat (its chat on the pages,
+/// else, with none, the conversation it was shared from), never another chat that goes by the key.
+export function rowChatShares(s: Store, sessions: string[] | null = null): ReturnType<typeof chatShares> {
+  const own = (thread: number | null, key: string) => thread !== null && one(s, "SELECT 1 AS x FROM threads t WHERE t.id = ?1 AND (t.home = ?2 OR (t.home IS NULL AND NOT EXISTS (SELECT 1 FROM threads h WHERE h.home = ?2)))", thread, key) !== undefined;
+  return new Map([...chatShares(s, sessions)].filter(([key, share]) => own(share.thread, key)));
 }
 
 // ── chats an agent opened (opened_chats) ──

@@ -16,15 +16,17 @@ import { stationTools } from "./station-tools.ts";
 const MODEL = "gemini-4-argon";
 
 /// A rig whose chats bound to `cl` run Antigravity CLI on MODEL, which a Claude Code profile runs as well.
-function agyRig(o: { agy?: string[]; pin?: string } = {}) {
+function agyRig(o: { agy?: string[]; pin?: string; billed?: boolean } = {}) {
   const time = testClock();
   const heard = new Map<string, number>();
   const r = new Rig({ clock: time.clock, maxNudges: 2, toolsHeard: heard });
   const agy = new FakeDriver("agy");
   r.edit((raw) => {
     raw.profiles = [
-      { id: "cc", runtime: "claude", home: "homes/cc", models: [MODEL] },
-      ...(o.agy ?? ["ag"]).map((id) => ({ id, runtime: "agy", home: `homes/${id}`, models: [MODEL] })),
+      o.billed
+        ? { id: "cc", name: "OpenRouter", runtime: "claude", home: "homes/cc", access: { kind: "api-provider", provider: "openrouter", key: "k" }, models: [MODEL] }
+        : { id: "cc", runtime: "claude", home: "homes/cc", models: [MODEL] },
+      ...(o.agy ?? ["ag"]).map((id) => ({ id, runtime: "agy", home: `homes/${id}`, models: [MODEL], ...(o.billed ? { access: { kind: "subscription" } } : {}) })),
     ];
     raw.connects.find((c: any) => c.id === "cl").bind = { runtime: "agy", model: MODEL, ...(o.pin ? { profile: o.pin } : {}) };
   });
@@ -114,6 +116,32 @@ test("FB-66: another profile of the same runtime is tried first; one runtime's t
     assert.equal(agy.count(), 6);
     assert.equal(r.claude.count(), 1, "both its runtime's profiles missed them: on to Claude Code");
     assert.deepEqual([r.session(key).runtime, r.session(key).profile], ["claude", "cc"]);
+  } finally {
+    await r.close();
+  }
+});
+
+test("FB-66: a subscription session whose runtime is passed over is not taken to another runtime's key billed per use, not even when asked again", async () => {
+  // 2026-12-02: two Antigravity accounts missed the tools (Google refusing the station's location), the runtime was
+  // passed over, and the retry took the chat to an OpenRouter key nobody chose for it, then back and forth on each message.
+  const rig = agyRig({ agy: ["ag", "ag2"], billed: true });
+  const { r, agy } = rig;
+  try {
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const key = agy.last().options.route;
+    await missesThrice(rig, agy);
+    await missesThrice(rig, agy);
+    assert.equal(r.claude.count(), 0, "not on to the billed key when its runtime's profiles missed them");
+    assert.equal(r.session(key).runtime, "agy");
+
+    // Asked again while agy is passed over: still not the billed key.
+    await r.accept({ ...message(), threadTs: m.threadTs, ts: `${Number(m.ts) + 1}.000100` });
+    await settle();
+    assert.equal(r.claude.count(), 0, r.chat.texts().join("\n"));
+    assert.equal(r.session(key).runtime, "agy");
+    assert.ok(!r.chat.texts().some((t) => t.includes("Claude Code")), r.chat.texts().join("\n"));
   } finally {
     await r.close();
   }

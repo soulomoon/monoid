@@ -142,10 +142,24 @@ export function messageFiles(m: Json): InboundFile[] {
   return (Array.isArray(m?.files) ? m.files : []).filter((f: Json) => text(f?.id) !== "").map(fileOf);
 }
 
+function positiveInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null;
+}
+
 function fileOf(f: Json): InboundFile {
   const held = !["tombstone", "hidden_by_limit", "external"].includes(text(f?.mode));
   const url = text(f?.url_private_download) || text(f?.url_private);
-  return { id: text(f.id), name: text(f?.name) || text(f?.title) || text(f.id), size: typeof f?.size === "number" ? f.size : 0, url: held && url !== "" ? url : null };
+  const thumb = text(f?.thumb_video) || text(f?.thumb_720) || text(f?.thumb_480) || text(f?.thumb_360) || text(f?.thumb_160);
+  const width = positiveInt(f?.original_w) ?? positiveInt(f?.thumb_video_w);
+  const height = positiveInt(f?.original_h) ?? positiveInt(f?.thumb_video_h);
+  return {
+    id: text(f.id),
+    name: text(f?.name) || text(f?.title) || text(f.id),
+    size: typeof f?.size === "number" ? f.size : 0,
+    url: held && url !== "" ? url : null,
+    ...(held && thumb !== "" ? { thumbUrl: thumb } : {}),
+    ...(width !== null && height !== null ? { width, height } : {}),
+  };
 }
 
 /// Ids of the files of an event that Slack gave only as `{ id, file_access: "check_file_info" }`: their name, size

@@ -1,0 +1,294 @@
+// `<dir>/.core.lock` ownership and `<dir>/accounts`, the sole persisted account list: atomic
+// reads and writes through the native helpers, the in-memory 401-rejected tuple filter, and the
+// in-memory account list kept in step with it.
+
+import "base_codec"
+import "sync"
+import "views"
+
+extern "C" fn pion_core_dir_owner_lock_acquire(dir : Ptr, dir_len : Int64) -> Int64
+extern "C" fn pion_core_dir_owner_lock_release(handle : Int64) -> Unit
+extern "C" fn pion_core_accounts_read(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_core_accounts_data() -> Ptr
+extern "C" fn pion_core_accounts_len() -> Int64
+extern "C" fn pion_core_accounts_write_atomic(dir : Ptr, dir_len : Int64, bytes : Ptr, len : Int64) -> Int
+extern "C" fn pion_core_accounts_remove_atomic(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_core_accounts_sync_dir(dir : Ptr, dir_len : Int64) -> Int
+
+struct AccountInfo {
+  sub : String
+  email : String
+  name : String
+  picture : String
+  access : String
+  refresh : String
+  access_expires : Int64
+  session : String
+}
+
+fn acquire_dir_owner_lock(dir : String) -> Int64 {
+  let bs = dir.to_bytes()
+  let h = pion_core_dir_owner_lock_acquire(bytes_data_ptr(bs), bs.length().to_int64())
+  let _ = bs.length()
+  h
+}
+
+fn read_accounts_file_state(dir : String) -> sync::HostStorageRead {
+  let bs = dir.to_bytes()
+  let st = pion_core_accounts_read(bytes_data_ptr(bs), bs.length().to_int64())
+  let _ = bs.length()
+  if st == 0 {
+    return sync::HostStorageRead::Absent
+  }
+  if st != 1 {
+    return sync::HostStorageRead::ReadError("accounts read error")
+  }
+  let raw_str = ptr_to_string(pion_core_accounts_data(), pion_core_accounts_len())
+  match base_codec::json_parse(raw_str) {
+    base_codec::JsonParseResult::Ok(j) => sync::HostStorageRead::Found(j)
+    base_codec::JsonParseResult::Err(e) => sync::HostStorageRead::ReadError(e)
+  }
+}
+
+/// Atomic write of `<dir>/accounts` (strictly `temp + fsync + rename + fsync_dir_strict`, or
+/// zero-block `unlink + fsync_dir_strict` when writing empty `[]` fails under ENOSPC).
+/// Returns strict 3-state C status:
+/// - `0`: confirmed durable (`rename`/`unlink` + `fsync_dir_strict` succeeded)
+/// - `-1`: failed BEFORE replace (existing `<dir>/accounts` untouched)
+/// - `-2`: `rename`/`unlink` succeeded, `fsync_dir_strict` failed (durability uncertain!)
+fn write_accounts_file_raw(dir : String, doc : base_codec::Json) -> Int {
+  let raw_bs = base_codec::json_stringify(doc).to_bytes()
+  let dbs = dir.to_bytes()
+  let rc = pion_core_accounts_write_atomic(
+    bytes_data_ptr(dbs),
+    dbs.length().to_int64(),
+    bytes_data_ptr(raw_bs),
+    raw_bs.length().to_int64(),
+  )
+  let _ = raw_bs.length()
+  if rc == 0 || rc == -2 {
+    let _ = dbs.length()
+    return rc
+  }
+  // Zero-block ENOSPC fallback ONLY when clearing the last account (`[]`): atomic `unlink`!
+  let is_empty = match doc {
+    base_codec::Json::Arr(xs) => xs.length() == 0
+    _ => false
+  }
+  if is_empty {
+    let rrc = pion_core_accounts_remove_atomic(bytes_data_ptr(dbs), dbs.length().to_int64())
+    let _ = dbs.length()
+    return rrc
+  }
+  let _ = dbs.length()
+  -1
+}
+
+fn sync_accounts_dir(dir : String) -> Int {
+  let dbs = dir.to_bytes()
+  let rc = pion_core_accounts_sync_dir(bytes_data_ptr(dbs), dbs.length().to_int64())
+  let _ = dbs.length()
+  rc
+}
+
+/// Filter out any `(sub, session, refresh)` tuples already confirmed 401-rejected in memory
+/// (`sess.rejected_tuples_in_memory`) so later writes from this runtime NEVER resurrect a rejected sibling!
+fn filter_rejected_tuples_from_doc(
+  rejected : Map[String, (String, String)],
+  doc : base_codec::Json,
+  exempt_sub : String = "",
+) -> base_codec::Json {
+  if rejected.keys().length() == 0 {
+    return doc
+  }
+  match sync::parse_stored_accounts_strict(doc) {
+    None => doc
+    Some(list) => {
+      let sids = sync::parse_stored_account_sessions(doc)
+      let kept : Array[views::StoredAccount] = []
+      let kept_sids : Map[String, String] = Map::new()
+      let mut dropped_any = false
+      for i in 0..<list.length() {
+        let a = list[i]
+        let sid = match sids.get(a.sub) { Some(s) => s; None => "" }
+        let mut is_rej = false
+        if a.sub != exempt_sub {
+          match rejected.get(a.sub) {
+            Some((rsid, rref)) => if (rsid.length() == 0 || rsid == sid) && rref == a.refresh {
+              is_rej = true
+            }
+            None => ()
+          }
+        }
+        if is_rej {
+          dropped_any = true
+        } else {
+          kept.push(a)
+          if sid.length() > 0 {
+            kept_sids.set(a.sub, sid)
+          }
+        }
+      }
+      if dropped_any {
+        sync::serialize_stored_accounts(kept, sessions=Some(kept_sids))
+      } else {
+        doc
+      }
+    }
+  }
+}
+
+/// `<dir>/accounts` as a start reads it (`accounts.ts` `load`): the accounts it holds, none there, or not read (its file
+/// there and not readable, or not JSON), which is never taken as none.
+enum AccountsRead {
+  Found(Array[AccountInfo])
+  Absent
+  ReadError(String)
+}
+
+fn read_accounts_file_sync(dir : String) -> AccountsRead {
+  match read_accounts_file_state(dir) {
+    sync::HostStorageRead::Found(j) => AccountsRead::Found(parse_stored_accounts(j))
+    sync::HostStorageRead::Absent => AccountsRead::Absent
+    sync::HostStorageRead::ReadError(reason) => AccountsRead::ReadError(reason)
+  }
+}
+
+/// What a start goes on with: the accounts read, and whether they are still to be read (`accounts.isUnloaded()`: the
+/// data directory not synced, or `<dir>/accounts` not read), so nothing is decided of them meanwhile (the owners kept
+/// in `device/choice` among it, `keep_runtime_workspace_owners`) and they are read again (`start_startup_dir_sync_retry`).
+fn startup_accounts(dir_synced : Bool, read : () -> AccountsRead) -> (Array[AccountInfo], Bool) {
+  if !dir_synced {
+    log_runtime_warn("startup data_dir fsync failed; staying fail-closed unauthenticated with backoff retry")
+    return ([], true)
+  }
+  match read() {
+    AccountsRead::Found(accounts) => (accounts, false)
+    AccountsRead::Absent => ([], false)
+    AccountsRead::ReadError(reason) => {
+      log_runtime_warn("startup accounts read failed (" + reason + "); staying fail-closed unauthenticated, read again with backoff")
+      ([], true)
+    }
+  }
+}
+
+fn sync_mem_accounts_from_list(
+  sess : RuntimeSession,
+  list : Array[views::StoredAccount],
+  sessions : Map[String, String],
+) -> Unit {
+  // Clone inputs BEFORE clearing live containers so passing `sess.core.auth_store.accounts`
+  // or `sess.core.account_sessions` directly can NEVER alias and wipe them!
+  let list_copy : Array[views::StoredAccount] = []
+  for i in 0..<list.length() {
+    list_copy.push(list[i])
+  }
+  let sessions_copy : Map[String, String] = Map::new()
+  let sks = sessions.keys()
+  for i in 0..<sks.length() {
+    match sessions.get(sks[i]) {
+      Some(v) => sessions_copy.set(sks[i], v)
+      None => ()
+    }
+  }
+  sess.core.auth_store.accounts.clear()
+  sess.core.account_sessions.clear()
+  sess.accounts.clear()
+  for i in 0..<list_copy.length() {
+    let a = list_copy[i]
+    let sid = match sessions_copy.get(a.sub) { Some(s) => s; None => "" }
+    if sid.length() > 0 {
+      sess.core.account_sessions.set(a.sub, sid)
+    }
+    sess.core.auth_store.register_account(a)
+    sess.accounts.push(AccountInfo::{
+      sub: a.sub,
+      email: a.email,
+      name: a.name,
+      picture: a.picture,
+      access: a.access,
+      refresh: a.refresh,
+      access_expires: a.access_expires,
+      session: sid,
+    })
+  }
+  // (an account's picture changed: its last one stands in for it until it is had, `asks.ts` `follow`)
+  sess.core.asks_accounts_said(runtime_account_pictures(sess))
+  // (the database of an account no longer signed in here closed, with what this run read of its sign-ins)
+  pool_reconcile(sess)
+}
+
+/// Each account signed in here and its picture, as `asks.ts` `follow` reads them.
+fn runtime_account_pictures(sess : RuntimeSession) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for a in sess.accounts {
+    out.push((a.sub, a.picture))
+  }
+  out
+}
+
+fn parse_stored_accounts(raw : base_codec::Json) -> Array[AccountInfo] {
+  let out : Array[AccountInfo] = []
+  let sessions = sync::parse_stored_account_sessions(raw)
+  match sync::parse_stored_accounts_strict(raw) {
+    Some(strict_list) => {
+      for i in 0..<strict_list.length() {
+        let a = strict_list[i]
+        let sid = match sessions.get(a.sub) { Some(s) => s; None => "" }
+        out.push(AccountInfo::{
+          sub: a.sub,
+          email: a.email,
+          name: a.name,
+          picture: a.picture,
+          access: a.access,
+          refresh: a.refresh,
+          access_expires: a.access_expires,
+          session: sid,
+        })
+      }
+      return out
+    }
+    None => ()
+  }
+  match raw {
+    base_codec::Json::Arr(xs) => {
+      for i in 0..<xs.length() {
+        let a = xs[i]
+        let sub = match opt_str_param(a, "sub") {
+          Some(s) => s
+          None => match opt_str_param(a, "id") {
+            Some(s) => s
+            None => ""
+          }
+        }
+        if sub.length() == 0 {
+          continue
+        }
+        let email = match opt_str_param(a, "email") { Some(s) => s; None => "" }
+        let name = match opt_str_param(a, "name") { Some(s) => s; None => email }
+        let picture = match opt_str_param(a, "picture") { Some(s) => s; None => "" }
+        let access = match opt_str_param(a, "access") { Some(s) => s; None => "" }
+        let refresh = match opt_str_param(a, "refresh") { Some(s) => s; None => "" }
+        let exp : Int64 = match base_codec::json_get(a, "access_expires") {
+          Some(base_codec::Json::Num(n, repr)) => if repr.length() > 0 && !repr.contains(".") {
+            match base_codec::parse_int64_str(repr) { Some(v) => v; None => n.to_int64() }
+          } else { n.to_int64() }
+          _ => 0L
+        }
+        let sid = match opt_str_param(a, "session") { Some(s) => s; None => "" }
+        out.push(AccountInfo::{
+          sub: sub,
+          email: email,
+          name: name,
+          picture: picture,
+          access: access,
+          refresh: refresh,
+          access_expires: exp,
+          session: sid,
+        })
+      }
+    }
+    _ => ()
+  }
+  out
+}

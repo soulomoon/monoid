@@ -1,0 +1,228 @@
+import "base_codec"
+import "jscase"
+import "lock"
+import "sql_db"
+import "station_rules_bridge"
+import "station_vault"
+import "vault"
+
+// Cross-workspace personal secret browsing (secrets.ts `browse`, `browsed`, `crossUses`): `secret_list` with
+// `other_workspaces` asks the person to list their personal secrets from their other workspaces for one chat; their app
+// answers with a signed `BrowseAnswer` (POST vault/browses), whose listings are kept for that chat alone
+// (`vault_cross_listings`, read-only here) and listed by `secret_list` after its own; GET vault/cross-uses tells the
+// person what was asked of them that way.
+
+let TAG_BROWSE : String = "stillfail-vault-browse/1"
+let BROWSE_ITEMS_MOST : Int = 500
+let CROSS_USES_MOST : Int = 50
+
+// A browse request made: what its card says.
+pub struct BrowseAsked {
+  pub request : String
+  pub owner : String
+  pub reason : String
+  pub workspace : String
+  pub session : String
+}
+
+// `listingOk`: why a standalone listing (one of a BrowseAnswer) is not one, or None.
+pub fn listing_ok(v : Option[base_codec::Json]) -> Option[String] {
+  let l = match v { Some(Obj(fs)) => base_codec::json_obj(fs); _ => return Some("a listing is an object") }
+  match base_codec::json_get(l, "name") {
+    Some(Str(n)) if jscase::trim(n) != "" && js_length(n) <= 200 => ()
+    _ => return Some("a listing names the item")
+  }
+  let kind = match base_codec::json_get(l, "kind") { Some(Str(k)) if kinds().contains(k) => k; _ => return Some("a listing's kind is token, ssh_key, login, file or browser") }
+  let ms = match strings_in(base_codec::json_get(l, "modes")) { Some(ms) => ms; None => [] }
+  let mut modes_ok = ms.length() > 0
+  for mo in ms { if !modes().contains(mo) { modes_ok = false } }
+  if !modes_ok { return Some("a listing's modes are proxy, ssh, env, file or browser") }
+  if ms.contains("file") != (kind == "file") || (kind == "file" && ms.length() > 1) { return Some("a file is given as a file, and only a file is") }
+  let hosts : Array[String] = []
+  match base_codec::json_get(l, "hosts") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(h) if js_length(h) <= 253 && host_shape(h) => hosts.push(h); _ => return Some("a listing's hosts are host names") } } }
+    _ => return Some("a listing's hosts are host names")
+  }
+  if ms.contains("proxy") && hosts.length() == 0 { return Some("given through the proxy, it names its hosts") }
+  match vault::browser_listing_ok(kind, ms, hosts) { Some(why) => return Some(why); None => () }
+  match base_codec::json_get(l, "env") {
+    None => ()
+    Some(e) => if !(is_str(Some(e), max=100) && env_shape(str_of(Some(e)))) { return Some("env is a variable's name") }
+  }
+  match base_codec::json_get(l, "lasts") {
+    None => ()
+    Some(Str(s)) if scopes().contains(s) => ()
+    Some(_) => return Some("lasts is once, hour or chat")
+  }
+  match base_codec::json_get(l, "about") {
+    None => ()
+    Some(a) => if !is_str(Some(a), max=2000) { return Some("about is at most 2000 characters of text") }
+  }
+  None
+}
+
+// secret_list { other_workspaces: true, reason, workspace? }: a pending request kept for whom the chat works for.
+pub fn browse_request_in_db(db : sql_db::Db, caller : Caller, home : String, args : base_codec::Json, now_ms : Int64) -> Result[BrowseAsked, GrantError] {
+  let reason = jscase::trim(field(args, "reason"))
+  let hint = jscase::trim(field(args, "workspace"))
+  let _ = ensure_vault_use_index_schema(db)
+  db.tx_err(fn(tx : sql_db::Db) -> Result[BrowseAsked, GrantError] {
+    let session = authenticate(tx, caller, home)?
+    let owner = listing_owner(tx, session, field(args, "person"))?
+    if owner == "" {
+      return Err(Refused(403, "No one started this chat: there is no one to ask for other workspaces' personal secrets; name the person (person)."))
+    }
+    if reason == "" { return Err(Refused(400, "reason is required: why you need to browse their personal secrets in other workspaces")) }
+    let id = "r_" + ulid(now_ms)
+    let browse = if hint == "" { base_codec::json_obj([]) } else { base_codec::json_obj([("workspace", text(hint))]) }
+    let body = base_codec::json_obj([
+      ("id", text(id)), ("ws", text(caller.workspace)), ("vault", text("")), ("item", text("")), ("session", text(session)),
+      ("chat", text(session)), ("mode", text("browse")), ("reason", text(reason)), ("box", text("")),
+      ("at", base_codec::json_int64(now_ms / 1000L)), ("status", text("pending")), ("owner", text(owner)), ("browse", browse),
+    ])
+    match write_request(tx, "INSERT INTO vault_requests(ws,id,session,status,body) VALUES(?1,?2,?3,'pending',?4)", [text(caller.workspace), text(id), text(session), text(base_codec::json_stringify(body))]) {
+      Ok(1) => Ok(BrowseAsked::{ request: id, owner: owner, reason: reason, workspace: hint, session: session })
+      _ => Err(Storage)
+    }
+  }, storage)
+}
+
+pub fn VaultDoor::browse(self : VaultDoor, w : World, caller : Caller, home : String, args : base_codec::Json) -> Result[BrowseAsked, String] {
+  let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return Err("vault storage unavailable") }
+  let res = browse_request_in_db(db, caller, home, args, clock_now_ms(w))
+  db.close()
+  match res { Ok(a) => Ok(a); Err(e) => Err(grant_error(e)) }
+}
+
+fn safe_int(v : Option[base_codec::Json]) -> Bool { safe_integer(v) }
+
+// `browsed`: a signed BrowseAnswer of the request's owner's device; why not, or None once its listings are kept.
+pub fn browse_answer(db : sql_db::Db, l : lock::LockState, sub : String, a : base_codec::Json, now : Int64) -> Option[String] {
+  let shape = "a browse answer is {v: 1, ws, request, items, at, sig}"
+  match a { Obj(_) => (); _ => return Some(shape) }
+  match base_codec::json_get(a, "v") { Some(Num(d, _)) if d == 1.0 => (); _ => return Some(shape) }
+  let req_id = match base_codec::json_get(a, "request") { Some(Str(s)) => s; _ => return Some(shape) }
+  let a_ws = match base_codec::json_get(a, "ws") { Some(Str(s)) => s; _ => return Some(shape) }
+  let row = match db.first("SELECT r.body, r.status, s.archived_at AS archived, s.key AS live FROM vault_requests r LEFT JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=?", [text(l.ws), text(req_id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Some("no such cross-workspace browse request")
+    Err(_) => return Some("vault storage unavailable")
+  }
+  let raw_body = row_text(row, "body")
+  let r = match base_codec::json_parse(raw_body) { Ok(v) => v; Err(_) => return Some("no such cross-workspace browse request") }
+  let browse = match base_codec::json_get(r, "browse") { Some(Obj(fs)) => fs; _ => return Some("no such cross-workspace browse request") }
+  if field(r, "ws") != a_ws { return Some("no such cross-workspace browse request") }
+  let status = row_text(row, "status")
+  if status != "pending" { return Some("the request is " + status) }
+  let items = match base_codec::json_get(a, "items") {
+    Some(Arr(xs)) if xs.length() >= 1 && xs.length() <= BROWSE_ITEMS_MOST => xs
+    _ => return Some("items must contain 1 to 500 cross-workspace listings")
+  }
+  if !safe_int(base_codec::json_get(a, "at")) { return Some("at is unix seconds") }
+  let form_a = station_rules_bridge::base_to_form(a)
+  let sig_key = field(base_codec::json_get(a, "sig").unwrap_or(base_codec::json_null()), "key")
+  let mut by_owner = false
+  for s in vault::signers_of(station_vault::lock_view_of(l), sig_key) { let (who, _) = s; if who == sub { by_owner = true } }
+  let email = match l.members.get(sub) { Some(m) => jscase::lower(m.email); None => "" }
+  if !by_owner || email != field(r, "owner") { return Some("only the owner's device in the lock may answer a browse request") }
+  if !station_vault::record_signed_ok(form_a, TAG_BROWSE) { return Some("the browse answer's signature is invalid") }
+  let session = field(r, "session")
+  // (`#expireIfEnded`: its chat gone or archived)
+  let ended = match (row.get("live"), row.get("archived")) { (Some(Str(_)), Some(Null)) | (Some(Str(_)), None) => false; _ => true }
+  if ended {
+    let _ = db.tx(fn(tx : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+      write_request(tx, "UPDATE vault_requests SET status='expired',body=json_set(body,'$.status','expired') WHERE ws=? AND id=? AND status='pending' AND body=?", [text(l.ws), text(req_id), text(raw_body)])
+    })
+    return Some("the request is expired")
+  }
+  let workspaces : Array[String] = []
+  let checked : Array[(String, base_codec::Json)] = []
+  let owner = field(r, "owner")
+  for e in items {
+    let fs = match e { Obj(fs) => fs; _ => return Some("each cross-workspace listing must be an object") }
+    match base_codec::json_get(e, "sourceWs") { Some(Str(s)) if jscase::trim(s) != "" && s != field(r, "ws") => (); _ => return Some("sourceWs must name another workspace") }
+    for k in ["sourceWsName", "vault", "vaultName", "item"] {
+      match base_codec::json_get(e, k) {
+        Some(Str(s)) if jscase::trim(s) != "" => ()
+        _ => return Some(if k == "sourceWsName" { "sourceWsName is required" } else { k + " is required" })
+      }
+    }
+    match base_codec::json_get(e, "vaultLasts") { None => (); Some(Str(s)) if scopes().contains(s) => (); _ => return Some("vaultLasts must be once, hour or chat") }
+    match listing_ok(base_codec::json_get(e, "listing")) { Some(why) => return Some(why); None => () }
+    let src = field(e, "sourceWs")
+    if !workspaces.contains(src) { workspaces.push(src) }
+    // (`{ ...e, owner }`: the listing kept as its owner's)
+    let kept : Array[(String, base_codec::Json)] = []
+    for kv in fs { kept.push(kv) }
+    if owner != "" { base_codec::json_obj_set(kept, "owner", text(owner)) }
+    checked.push((field(e, "item"), base_codec::json_obj(kept)))
+  }
+  let next_browse : Array[(String, base_codec::Json)] = []
+  for kv in browse { next_browse.push(kv) }
+  base_codec::json_obj_set(next_browse, "workspaces", base_codec::json_int(workspaces.length()))
+  base_codec::json_obj_set(next_browse, "items", base_codec::json_int(checked.length()))
+  let next : Array[(String, base_codec::Json)] = match r { Obj(fs) => { let o : Array[(String, base_codec::Json)] = []; for kv in fs { o.push(kv) }; o }; _ => [] }
+  base_codec::json_obj_set(next, "status", text("granted"))
+  base_codec::json_obj_set(next, "browse", base_codec::json_obj(next_browse))
+  let settled = db.tx(fn(tx : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let n = write_request(tx, "UPDATE vault_requests SET status='granted',body=? WHERE ws=? AND id=? AND status='pending' AND body=?", [text(base_codec::json_stringify(base_codec::json_obj(next))), text(l.ws), text(req_id), text(raw_body)])?
+    if n != 1 { return Ok(false) }
+    for c in checked {
+      let (item, body) = c
+      let _ = tx.run("INSERT OR REPLACE INTO vault_cross_listings (ws, session, item, body, at) VALUES (?, ?, ?, ?, ?)", [text(l.ws), text(session), text(item), text(base_codec::json_stringify(body)), base_codec::json_int64(now)])?
+    }
+    Ok(true)
+  })
+  match settled {
+    Ok(true) => None
+    Ok(false) => Some("the request changed while it was decided; try again")
+    Err(_) => Some("vault storage unavailable")
+  }
+}
+
+// The cross-workspace listings granted to `session`, as `secret_list` shows them after its own.
+pub fn cross_listed(db : sql_db::Db, ws : String, session : String) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let rows = match db.all("SELECT body FROM vault_cross_listings WHERE ws = ? AND session = ? ORDER BY item", [text(ws), text(session)]) { Ok(rs) => rs; Err(_) => return out }
+  for row in rows {
+    let e = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => continue }
+    let l = base_codec::json_get(e, "listing").unwrap_or(base_codec::json_obj([]))
+    let f = listed(field(e, "item"), l)
+    f.push(("vaultName", text(field(e, "vaultName"))))
+    f.push(("crossWorkspace", base_codec::json_bool(true)))
+    f.push(("workspace", text(field(e, "sourceWs"))))
+    f.push(("workspaceName", text(field(e, "sourceWsName"))))
+    out.push(base_codec::json_obj(f))
+  }
+  out
+}
+
+// GET vault/cross-uses: the decided cross-workspace uses of `email`'s personal secrets asked in `ws`, latest first.
+pub fn cross_uses(db : sql_db::Db, ws : String, email : String) -> (Int, String) {
+  let owner = jscase::lower(email)
+  let rows = match db.all("SELECT r.body FROM vault_cross_use_lookup u INDEXED BY vault_cross_use_owner JOIN vault_requests r ON r.ws = u.ws AND r.id = u.id WHERE u.ws = ?1 AND u.owner = ?2 ORDER BY u.at DESC, u.id DESC LIMIT ?3", [text(ws), text(owner), base_codec::json_int(CROSS_USES_MOST)]) {
+    Ok(rs) => rs
+    Err(_) => return (500, "{\"error\":\"vault storage unavailable\",\"code\":\"vault_error\"}")
+  }
+  let uses : Array[base_codec::Json] = []
+  for row in rows {
+    let r = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => continue }
+    let cross = match base_codec::json_get(r, "cross") { Some(Obj(_)) => base_codec::json_get(r, "cross").unwrap_or(base_codec::json_null()); _ => continue }
+    let status = field(r, "status")
+    if field(r, "owner") != owner || (status != "granted" && status != "denied") { continue }
+    let f : Array[(String, base_codec::Json)] = [
+      ("at", base_codec::json_get(r, "at").unwrap_or(base_codec::json_null())),
+      ("request", text(field(r, "id"))),
+      ("sourceWorkspace", text(field(cross, "workspace"))),
+      ("sourceVault", text(field(r, "vault"))),
+      ("item", text(field(r, "item"))),
+      ("session", text(field(r, "session"))),
+      ("mode", text(field(r, "mode"))),
+    ]
+    if field(r, "command") != "" { f.push(("command", text(field(r, "command")))) }
+    f.push(("hosts", strings(arr(r, "hosts"))))
+    if status == "denied" { f.push(("denied", base_codec::json_bool(true))) }
+    uses.push(base_codec::json_obj(f))
+  }
+  (200, base_codec::json_stringify(base_codec::json_obj([("uses", base_codec::json_arr(uses))])))
+}

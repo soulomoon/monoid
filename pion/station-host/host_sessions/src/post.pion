@@ -1,0 +1,106 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+fn post_state(w : World, db : sql_db::Db, owner : TurnOwner, key : String, args : base_codec::Json, post : Bool) -> base_codec::Json {
+  let sender = base_codec::json_str(key)
+  let to = field(args,"to")
+  let text = field(args,"text")
+  let kind = field(args,"kind")
+  let state = match kind {
+    // (today's words, as Node keeps them: rows.ts `ending`; `final` and `block` are those from before)
+    "all_done" => "all_done"
+    "need_human" => "need_help"
+    "waiting" => "waiting"
+    "" if post => ""
+    _ => return text_result("declare all_done, need_human or waiting",true)
+  }
+  let why = field(args,match kind { "need_human" => "need"; "waiting" => "for"; _ => "done" })
+  if kind != "" && why.trim() == "" { return text_result("give a reason for this state",true) }
+  let wait_seconds = if kind == "waiting" {
+    let watch = prop(args,"watch") is Bool(true)
+    match prop(args,"seconds") {
+      Num(n,_) if n > 0.0 && n <= 43200.0 => base_codec::json_int64(clamp_wait_seconds(n))
+      Null if watch => base_codec::json_int64(WATCH_WAIT_SECONDS)
+      _ => return text_result("give a wait in seconds",true)
+    }
+  } else { prop(args,"seconds") }
+  let about = match prop(args,"about") {
+    Null => None
+    Str(ts) if kind!="" && ts.trim()!="" => Some(ts.trim())
+    _ => return text_result("about needs a state and a message timestamp",true)
+  }
+  let result = db.tx(fn(t : sql_db::Db) -> Result[String,sql_db::SqlError] {
+    let turn = t.first("SELECT id FROM turns WHERE session_key=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",[sender])?
+    if kind != "" && turn.is_none() { return Err(reject("no active turn")) }
+    if kind=="waiting" && prop(args,"watch") is Bool(true) {
+      if !station_store::has_session_active_watch(t,key)? { return Err(reject("start a watch job before waiting with watch: true")) }
+    }
+    let mut thread = base_codec::json_null()
+    let mut number = base_codec::json_null()
+    let mut stamp = base_codec::json_null()
+    if post {
+      let th = match t.first("SELECT t.id,s.model,s.effort,s.runtime FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?2 AND t.surface='chat' AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",[sender,base_codec::json_str(to)])? {
+        Some(row) => row
+        None => return Err(reject("unknown chat"))
+      }
+      let tid = sql_db::row_val(th,"id")
+      let num = match tid { Num(d,repr) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64()); _ => return Err(reject("invalid thread id")) }
+      let withdraw = field(args,"withdraw")
+      if withdraw != "" {
+        let changed = t.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) SELECT thread,n,?1,?2 FROM entries WHERE thread=?3 AND ts=?4 AND author_kind='agent' AND author=?1 AND (card IS NOT NULL OR options IS NOT NULL)",[sender,sql_db::int64_to_json(clock_now_ms(w)),tid,base_codec::json_str(withdraw)])?
+        if changed == 0 { return Err(reject("no open card at that message")) }
+        return Ok("Card withdrawn.")
+      }
+      // (a card goes with the words that ask it: conversations.ts)
+      if text.trim() == "" { return Err(reject(if prop(args,"card") is Null { "a post needs text" } else { "text is required with a card: what it asks and the facts it turns on, so it can be answered from this message alone" })) }
+      let identity = base_codec::json_stringify(base_codec::json_obj([("model",sql_db::row_val(th,"model")),("effort",sql_db::row_val(th,"effort")),("runtime",sql_db::row_val(th,"runtime"))]))
+      let card = match prop(args,"card") {
+        Null => None
+        value => {
+          let card = match ConversationCard::from_json_value(value) { Ok(c) => c; Err(e) => return Err(reject(e)) }
+          if card.kind == "options" {
+            let opts = card.options.unwrap_or([])
+            if opts.length() < 1 || opts.length() > 6 { return Err(reject("choose between one and six options")) }
+            for opt in opts {
+              if opt.label.trim() == "" || (opt.action.is_some() && opt.action != Some("reply") && opt.action != Some("close")) { return Err(reject("invalid option")) }
+            }
+          } else if card.kind != "text" { return Err(reject("unsupported conversational card")) }
+          Some(card.to_json())
+        }
+      }
+      let msg = station_store::NewMessage::{thread:num,ts:None,author_kind:"agent",author:key,agent_identity:Some(identity),text:Some(text),attachments:None,quotes:None,declared:optional(state),client:None,card:card,options:None,proposal:None,at:clock_now_ms(w)}
+      let (n,_) = station_store::insert_message_in_tx(t,msg)?
+      thread = tid
+      number = sql_db::int64_to_json(n)
+      stamp = base_codec::json_str(station_store::format_message_ts(msg.at,n))
+    }
+    if kind != "" {
+      let id = match turn { Some(r) => sql_db::row_val(r,"id"); None => return Err(reject("no active turn")) }
+      let target = match about {
+        Some(ts) => {
+          let found = t.first("SELECT e.thread,e.n,e.ts FROM thread_sessions m JOIN entries e ON e.thread=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND e.ts=?2 AND e.kind='message' AND (?3 IS NULL OR e.thread=?3) ORDER BY e.at DESC LIMIT 1",[sender,base_codec::json_str(ts),thread])?
+          if found.is_none() { return Err(reject("about must name a message in your conversation")) }
+          found
+        }
+        None if !post && kind=="need_human" => t.first("SELECT e.thread,e.n,e.ts FROM thread_sessions m JOIN pending_cards c ON c.thread=m.thread JOIN entries e ON e.thread=c.thread AND e.n=c.n WHERE m.session=?1 AND m.left_at IS NULL AND e.author_kind='agent' AND e.author=?1 ORDER BY e.at DESC,e.n DESC LIMIT 1",[sender])?
+        _ => None
+      }
+      match target {
+        Some(r) => { thread=sql_db::row_val(r,"thread"); number=sql_db::row_val(r,"n"); stamp=sql_db::row_val(r,"ts") }
+        None => ()
+      }
+      let _ = t.run("UPDATE turns SET declared=?1,need=?2,wait_seconds=?3,wait_for=?4,wait_watch=?5,about_thread=?6,about_n=?7,about_ts=?8 WHERE id=?9 AND ended_at IS NULL",[base_codec::json_str(state),base_codec::json_str(why),wait_seconds,prop(args,"for"),prop(args,"watch"),thread,number,stamp,id])?
+    }
+    if post { Ok("Posted to "+to+ (if kind == "" { "." } else { ", and recorded state "+kind+"." })) } else { Ok("Recorded state "+kind+".") }
+  })
+  match result {
+    Ok(s) => {
+      if field(args,"withdraw")=="" {
+        match owner.active.get(key) { Some(run) => run.progress_post = kind==""; None => () }
+      }
+      text_result(s,false)
+    }
+    Err(e) => text_result(e.message,true)
+  }
+}

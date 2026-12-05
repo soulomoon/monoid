@@ -1,0 +1,274 @@
+// Unified `<data>/run/handover.json` codec & I/O + legacy `whole-handover.json` /
+// `adopted-runners.db` safe migration helper (Contract Invariant 2).
+
+import "base_codec"
+import "nodepath"
+import "station_common"
+import "station_sys"
+
+/// Symmetric maximum size for `<data>/run/handover.json` shared by both writer pre-check and reader cap (256 MiB:
+/// far above any legitimate snapshot Node writes, still a bound on what a successor reads into memory).
+pub let HANDOVER_MAX_BYTES : Int64 = 268435456L
+
+/// Validate encoded `handover.json` payload size against `HANDOVER_MAX_BYTES` BEFORE stopping the predecessor worker.
+pub fn validate_handover_file_size(raw : String) -> Result[Unit, String] {
+  let n = raw.to_bytes().length().to_int64()
+  if n > HANDOVER_MAX_BYTES {
+    return Err("handover.json exceeds 256 MiB limit (" + n.to_string() + " bytes)")
+  }
+  Ok(())
+}
+
+/// Minimal filesystem capability for handover read/write/unlink (injectable in unit tests).
+/// `read_file` returns `Ok(None)` ONLY on `ENOENT` (`-2`), and `Err(msg)` on real I/O / permission errors
+/// so corrupt permissions or disk failures are NEVER silently treated as a missing handover file.
+pub struct HandoverFs {
+  pub sep : String
+  pub read_file : (String) -> Result[Option[String], String]
+  pub write_atomic : (String, String) -> Result[Unit, String]
+  pub unlink : (String) -> Bool
+  pub exists : (String) -> Bool
+  pub mkdir_p : (String) -> Bool
+}
+
+pub fn HandoverFs::live(sep : String = "/") -> HandoverFs {
+  HandoverFs::{
+    sep: sep,
+    read_file: fn(path : String) -> Result[Option[String], String] {
+      let dir = nodepath::dirname(sep, path)
+      let base = nodepath::basename(sep, path)
+      if dir.length() == 0 || base.length() == 0 || base == "." || base == ".." {
+        return Err("invalid handover file path: " + path)
+      }
+      match station_sys::read_file_under_nofollow_capped(dir, base, HANDOVER_MAX_BYTES) {
+        Ok(b) => Ok(Some(b.to_string()))
+        Err(-2) => Ok(None)
+        Err(-3) => Err("permission denied: " + path)
+        Err(-5) => Err("refused symlink or non-regular file: " + path)
+        Err(-6) => Err("file too large (> 256 MiB): " + path)
+        Err(rc) => Err("io error reading " + path + " (" + rc.to_string() + ")")
+      }
+    },
+    write_atomic: fn(path : String, content : String) -> Result[Unit, String] {
+      if station_sys::write_file_atomic(path, content.to_bytes(), 384) {
+        Ok(())
+      } else {
+        Err("write_file_atomic failed: " + path)
+      }
+    },
+    unlink: station_sys::unlink,
+    exists: fn(path : String) -> Bool {
+      // Distinguish `ENOENT` (`-2`) from real stat/permission errors: never treat I/O errors as missing!
+      match station_sys::lstat_raw_err(path) {
+        Err(-2) => false
+        _ => true
+      }
+    },
+    mkdir_p: station_sys::mkdir_p,
+  }
+}
+
+/// Canonical handover file path: `<data>/run/handover.json` (`station/src/sessions/hub.ts:266`).
+pub fn handover_file_path(data_dir : String, sep : String = "/") -> String {
+  nodepath::join(sep, [data_dir, "run", "handover.json"])
+}
+
+/// Legacy Pion handover file path: `<data>/run/whole-handover.json`.
+pub fn legacy_whole_handover_path(data_dir : String, sep : String = "/") -> String {
+  nodepath::join(sep, [data_dir, "run", "whole-handover.json"])
+}
+
+/// Legacy Pion adopted runners SQLite DB path: `<data>/run/adopted-runners.db`.
+pub fn legacy_adopted_runners_db_path(data_dir : String, sep : String = "/") -> String {
+  nodepath::join(sep, [data_dir, "run", "adopted-runners.db"])
+}
+
+/// Unified handover payload: `{ "sessions": Snapshot[], "keptSends"?: KeptSend[] }` (`station/src/sessions/hub.ts:197`).
+/// Byte-for-byte structurally compatible between Node and Pion hosts (Node ignores optional `keptSends`).
+pub struct HandoverFile {
+  pub sessions : Array[base_codec::Json]
+  pub kept_sends : Array[base_codec::Json]
+}
+
+pub fn encode_handover_json(file : HandoverFile) -> String {
+  let fields : Array[(String, base_codec::Json)] = [("sessions", base_codec::json_arr(file.sessions))]
+  if file.kept_sends.length() > 0 {
+    fields.push(("keptSends", base_codec::json_arr(file.kept_sends)))
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+pub fn decode_handover_json(raw : String) -> Result[HandoverFile, String] {
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Err(e) => Err("invalid handover.json: " + e)
+    base_codec::JsonParseResult::Ok(j) => {
+      match j {
+        base_codec::Json::Obj(_) => {
+          let kept_sends : Array[base_codec::Json] = match base_codec::json_get(j, "keptSends") {
+            Some(base_codec::Json::Arr(ks)) => ks
+            _ => []
+          }
+          match base_codec::json_get(j, "sessions") {
+            Some(base_codec::Json::Arr(items)) => Ok(HandoverFile::{ sessions: items, kept_sends: kept_sends })
+            Some(_) => Err("invalid handover.json: sessions must be an array")
+            None => Err("invalid handover.json: missing sessions array")
+          }
+        }
+        _ => Err("invalid handover.json: root must be a JSON object")
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `whole-handover.json` / `adopted-runners.db` Safe Migration Helper
+// ---------------------------------------------------------------------------
+
+pub struct LegacySessionEntry {
+  pub key : String
+  pub runtime : String
+  pub has_agent : Bool
+  pub has_turn : Bool
+  pub notices : Array[String]
+}
+
+/// Result of inspecting legacy `<data>/run/whole-handover.json` during engine upgrade.
+/// - `cut_off_keys`: sessions that had an active turn or live agent WITHOUT `Snapshot.agent`
+///   frozen parser state. Host MUST call `actor.cutOffByRestart()` (`RESUME_AFTER_RESTART`)
+///   and end their legacy runners cleanly rather than attempting a lossy mid-turn handoff.
+/// - `idle_keys`: sessions that had no active turn/agent.
+/// - `retain_adopted_runners_db`: true if `adopted-runners.db` exists and must remain readable
+///   until all legacy-adopted runners exit.
+pub struct LegacyMigrationPlan {
+  pub found_legacy_handover : Bool
+  pub cut_off_keys : Array[String]
+  pub idle_keys : Array[String]
+  pub entries : Array[LegacySessionEntry]
+  pub retain_adopted_runners_db : Bool
+}
+
+fn json_str_field(obj : base_codec::Json, key : String, default_val : String) -> String {
+  station_common::json_str_field(obj, key).unwrap_or(default_val)
+}
+
+fn json_bool_field(obj : base_codec::Json, key : String) -> Bool {
+  station_common::json_bool_field(obj, key).unwrap_or(false)
+}
+
+fn json_has_non_null_field(obj : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Null) => false
+    Some(_) => true
+    None => false
+  }
+}
+
+/// Parse legacy `<data>/run/whole-handover.json` and build a safe migration plan.
+/// Any session lacking `Snapshot.agent` frozen parser state that was active (`hasTurn` or `hasAgent`)
+/// is routed to `cut_off_keys` (Invariant 2).
+pub fn plan_legacy_migration(
+  fs : HandoverFs,
+  data_dir : String,
+  alive_legacy_runners : Int,
+) -> Result[LegacyMigrationPlan, String] {
+  let db_path = legacy_adopted_runners_db_path(data_dir, fs.sep)
+  let db_exists = (fs.exists)(db_path)
+  let legacy_path = legacy_whole_handover_path(data_dir, fs.sep)
+  match (fs.read_file)(legacy_path) {
+    Err(e) => return Err(e)
+    Ok(None) => {
+      Ok(LegacyMigrationPlan::{
+        found_legacy_handover: false,
+        cut_off_keys: [],
+        idle_keys: [],
+        entries: [],
+        retain_adopted_runners_db: db_exists && alive_legacy_runners > 0,
+      })
+    }
+    Ok(Some(raw)) => {
+      let parsed = match base_codec::json_parse(raw) {
+        base_codec::JsonParseResult::Ok(j) => j
+        base_codec::JsonParseResult::Err(e) => return Err("corrupt legacy whole-handover.json: " + e)
+      }
+      let sessions_arr = match base_codec::json_get(parsed, "sessions") {
+        Some(base_codec::Json::Arr(arr)) => arr
+        _ => return Err("corrupt legacy whole-handover.json: missing sessions array")
+      }
+      let cut_off : Array[String] = []
+      let idle : Array[String] = []
+      let entries : Array[LegacySessionEntry] = []
+      for i in 0..<sessions_arr.length() {
+        let item = sessions_arr[i]
+        let key = json_str_field(item, "key", "")
+        if key.length() == 0 {
+          return Err("corrupt legacy whole-handover.json: session entry missing non-empty key")
+        }
+        let runtime = json_str_field(item, "runtime", "claude")
+        let has_agent = json_bool_field(item, "hasAgent")
+        let has_turn = json_bool_field(item, "hasTurn")
+        let has_frozen_agent = json_has_non_null_field(item, "agent")
+        let notices : Array[String] = []
+        match base_codec::json_get(item, "notices") {
+          Some(base_codec::Json::Arr(ns)) => {
+            for j in 0..<ns.length() {
+              match ns[j] {
+                base_codec::Json::Str(s) => notices.push(s)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        entries.push(LegacySessionEntry::{
+          key: key,
+          runtime: runtime,
+          has_agent: has_agent,
+          has_turn: has_turn,
+          notices: notices,
+        })
+        // Legacy format lacks `Snapshot.agent` frozen parser state: cut off any active turn/agent cleanly.
+        if (has_turn || has_agent) && !has_frozen_agent {
+          cut_off.push(key)
+        } else {
+          idle.push(key)
+        }
+      }
+      Ok(LegacyMigrationPlan::{
+        found_legacy_handover: true,
+        cut_off_keys: cut_off,
+        idle_keys: idle,
+        entries: entries,
+        retain_adopted_runners_db: db_exists && alive_legacy_runners > 0,
+      })
+    }
+  }
+}
+
+/// Remove legacy `whole-handover.json` once `takeUp` has committed cleanly.
+pub fn unlink_legacy_whole_handover(fs : HandoverFs, data_dir : String) -> Bool {
+  let path = legacy_whole_handover_path(data_dir, fs.sep)
+  (fs.unlink)(path)
+}
+
+/// Whether `<data>/run/adopted-runners.db` must be retained (true while any legacy-adopted runner is alive).
+pub fn should_retain_adopted_runners_db(alive_legacy_runners : Int) -> Bool {
+  alive_legacy_runners > 0
+}
+
+/// Best-effort cleanup of `<data>/run/adopted-runners.db`, `-wal`, and `-shm`.
+/// Refuses to delete while `alive_legacy_runners > 0` (Invariant 2).
+/// Returns `true` if cleanup was executed (all legacy runners gone), `false` if retained.
+pub fn cleanup_adopted_runners_db_if_drained(
+  fs : HandoverFs,
+  data_dir : String,
+  alive_legacy_runners : Int,
+) -> Bool {
+  if should_retain_adopted_runners_db(alive_legacy_runners) {
+    return false
+  }
+  let base = legacy_adopted_runners_db_path(data_dir, fs.sep)
+  let _ = (fs.unlink)(base)
+  let _ = (fs.unlink)(base + "-wal")
+  let _ = (fs.unlink)(base + "-shm")
+  true
+}

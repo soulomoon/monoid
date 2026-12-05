@@ -1,13 +1,98 @@
+import type { Env } from "../env";
 import { denied, nowSeconds } from "../auth";
 import { header } from "../compat";
-import { grantKeys, verifyKeySignature } from "../grants";
+import { grantKeys, relayTokenFrame, verifyKeySignature } from "../grants";
 import { watchMessage, watchRequest, type MeshRelayEvents } from "../mesh-relay-events";
+import { personalHead, type PersonalEntry } from "../personal-lock";
 import { MAX_RELAYS, parseRelays, relays, relayUrls, sameUrl, WAY_KINDS, waysOf } from "../relays";
-import type { AccountEvent, StationEvent } from "../types";
+import type { AccountEvent, Role, StationEvent } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { CLOSE, EVENTS_PROTOCOLS, OUTBOX_MAX_DELAY, REVOCATION_DAYS, SILENT_MS, sockets, type Attachment, type Delivery } from "./types";
+import { CLOSE, EVENTS_PROTOCOLS, LIST, MANAGERS, OUTBOX_MAX_DELAY, REVOCATION_DAYS, SILENT_MS, sockets, type Attachment, type Delivery, type PersonLockAsk } from "./types";
 
 // ── notifications, deliveries, sockets, and presence ────────────────────
+
+const STALE_LIVE_BATCH = 64;
+const PERSON_LOCK_RETRY_MS = [100, 300];
+const PRIVILEGED_VIEW_KEYS = ["invitations", "added"] as const;
+
+function eventMentionsKey(ev: Record<string, unknown>, key: string): boolean {
+  for (const bag of [ev.put, ev.gone, ev.set]) {
+    if (bag && typeof bag === "object" && !Array.isArray(bag) && key in (bag as Record<string, unknown>)) return true;
+  }
+  return Array.isArray(ev.unset) && ev.unset.includes(key);
+}
+
+/**
+ * Guarantees no pushed account frame ever carries `station_memberships` (defense-in-depth at both enqueue and outbox
+ * dispatch, including legacy queued rows): any `workspace` frame mentioning it is downgraded to a plain refresh hint.
+ */
+function sanitizeAccountFrame(raw: string): string {
+  if (!raw.includes("station_memberships")) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return raw;
+    const ev = parsed as Record<string, unknown>;
+    if (ev.type === "workspace" && typeof ev.id === "string" && eventMentionsKey(ev, "station_memberships")) {
+      return JSON.stringify({ type: "workspace", id: ev.id });
+    }
+  } catch {
+    // Non-JSON frame; leave untouched.
+  }
+  return raw;
+}
+
+function serializeAccountEvent(event: AccountEvent): string {
+  return sanitizeAccountFrame(JSON.stringify(event));
+}
+
+/** Builds the `person_lock_retry` hint sent back when an Account DO stays unreachable past inline retries. */
+export function personLockRetryFrame(q: PersonLockAsk): string | null {
+  const root = q.root ?? q.genesis;
+  if (typeof root !== "string" || root.length === 0) return null;
+  return JSON.stringify({
+    type: "person_lock_retry",
+    sub: q.sub,
+    root,
+    ...(q.named === null ? {} : { workspace: q.named }),
+  });
+}
+
+/** Builds the `person_lock` reply frame for one `person_lock.get` ask. */
+export function personLockReplyFrame(
+  q: PersonLockAsk,
+  state: { head: ReturnType<typeof personalHead>; entries: PersonalEntry[] },
+): string {
+  return JSON.stringify({
+    type: "person_lock",
+    sub: q.sub,
+    head: state.head,
+    entries: state.entries,
+    ...(state.head === null && typeof q.root === "string" && q.root.length > 0 ? { root: q.root } : {}),
+    ...(q.named === null ? {} : { workspace: q.named }),
+  });
+}
+
+/** Reads one root's personal lock from its Account DO with bounded backoff retries (never closes the station socket). */
+export async function readPersonalLockWithRetry(
+  accounts: Env["ACCOUNTS"],
+  q: PersonLockAsk,
+): Promise<{ head: ReturnType<typeof personalHead>; entries: PersonalEntry[] }> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= PERSON_LOCK_RETRY_MS.length; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, PERSON_LOCK_RETRY_MS[attempt - 1]!)); // timer: failure retry with backoff
+    }
+    try {
+      return (await accounts.getByName(q.sub).personalLockState(q.root, q.genesis, q.after)) as unknown as {
+        head: ReturnType<typeof personalHead>;
+        entries: PersonalEntry[];
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
 
 export class DirectorySockets {
   #db: DirectoryDb;
@@ -21,6 +106,8 @@ export class DirectorySockets {
   #soon: Promise<void> | null = null;
   /** Hints sent once, kept in no outbox (#deliverEphemeral): under way now. */
   readonly #ephemeral = new Set<Promise<void>>();
+  /** Stale `live` rows found by #deliverEphemeral, deleted together in one transaction instead of holding every answer behind one write per offline object. */
+  #staleLive: { kind: "account" | "station"; key: string; gen: number }[] = [];
 
   constructor(db: DirectoryDb, host: DirectoryHost, meshEvents: MeshRelayEvents) {
     this.#db = db;
@@ -49,7 +136,7 @@ export class DirectorySockets {
 
   /** Pushes events to every events socket of these accounts: on their objects, and any held here. */
   tell(subs: Iterable<string>, ...events: AccountEvent[]): void {
-    const frames = events.map((event) => JSON.stringify(event));
+    const frames = events.map(serializeAccountEvent);
     for (const sub of new Set(subs)) {
       this.deliver("account", sub, { frames });
       for (const ws of this.#db.ctx.getWebSockets(`sub:${sub}`)) {
@@ -69,7 +156,7 @@ export class DirectorySockets {
    * the next one or a reconnect makes up for (the cron's `relays`), so it holds nothing behind a write.
    */
   tellEphemeral(subs: Iterable<string>, ...events: AccountEvent[]): void {
-    const frames = events.map((event) => JSON.stringify(event));
+    const frames = events.map(serializeAccountEvent);
     for (const sub of new Set(subs)) {
       for (const ws of this.#db.ctx.getWebSockets(`sub:${sub}`)) {
         for (const frame of frames) {
@@ -84,24 +171,39 @@ export class DirectorySockets {
     }
   }
 
+  #flushStaleLive(): void {
+    if (this.#staleLive.length === 0) return;
+    const batch = this.#staleLive.splice(0);
+    this.#db.ctx.storage.transactionSync(() => {
+      for (const { kind, key, gen } of batch) {
+        this.#db.run("DELETE FROM live WHERE kind = ? AND key = ? AND gen <= ?", kind, key, gen);
+      }
+    });
+  }
+
   /**
    * Sends an object holding a socket `frames` once, never through the outbox: a failure is not tried again (what it
    * says is read again as the socket reconnects). Each outbox delivery is a write and a delete, and a release told to
    * every object wrote and deleted a row each, holding every answer of this object behind them.
    */
-  #deliverEphemeral(kind: "account" | "station", key: string, frames: string[]): void {
-    const row = this.#db.one("SELECT gen FROM live WHERE kind = ? AND key = ?", kind, key);
-    if (!row) return;
-    const gen = row.gen as number;
+  #deliverEphemeral(kind: "account" | "station", key: string, frames: string[], knownGen?: number): void {
+    const gen = knownGen ?? (this.#db.one("SELECT gen FROM live WHERE kind = ? AND key = ?", kind, key)?.gen as number | undefined);
+    if (gen === undefined) return;
     const p: Promise<void> = this.#host.send(kind, key, { frames }).then(
       (said) => {
         // It holds no socket: out of `live`, unless one opened since (a newer gen).
-        if (!said.live) this.#db.run("DELETE FROM live WHERE kind = ? AND key = ? AND gen <= ?", kind, key, gen);
+        if (!said.live) {
+          this.#staleLive.push({ kind, key, gen });
+          if (this.#staleLive.length >= STALE_LIVE_BATCH) this.#flushStaleLive();
+        }
       },
       () => {
         // Not tried again: the next hint, or its reconnect, makes up for it.
       },
-    ).finally(() => this.#ephemeral.delete(p));
+    ).finally(() => {
+      this.#ephemeral.delete(p);
+      if (this.#ephemeral.size === 0) this.#flushStaleLive();
+    });
     this.#ephemeral.add(p);
   }
 
@@ -147,8 +249,9 @@ export class DirectorySockets {
       const bodies = group.map((r) => JSON.parse(r.body as string) as Delivery);
       const tried = group.some((r) => (r.tries as number) > 0);
       const beta = [...bodies].reverse().find((b) => b.beta !== undefined)?.beta;
+      const rawFrames = bodies.flatMap((b) => b.frames ?? []);
       const body: Delivery = {
-        frames: bodies.flatMap((b) => b.frames ?? []),
+        frames: kind === "account" ? this.#authorizeAccountFrames(key, rawFrames) : rawFrames,
         ...(beta === undefined ? {} : { beta }),
         // Tried again, a station is told its state too: what was told late is then followed by all of it as it is.
         // Made as it is sent, so the station need not ask for it.
@@ -176,6 +279,47 @@ export class DirectorySockets {
         return;
       }
     }
+  }
+
+  /**
+   * Re-checks queued account frames against the account's current workspace role at delivery time so a patch serialized
+   * before a demotion or removal never leaks stale privileged data on retry, and unconditionally strips
+   * `station_memberships` from any frame (including pre-deploy outbox rows) by downgrading to a plain refresh hint.
+   */
+  #authorizeAccountFrames(sub: string, frames: string[]): string[] {
+    if (frames.length === 0) return frames;
+    const roles = new Map<string, Role | null>();
+    const roleIn = (workspace: string): Role | null => {
+      if (roles.has(workspace)) return roles.get(workspace)!;
+      const row = this.#db.one("SELECT role FROM members WHERE workspace = ? AND sub = ?", workspace, sub);
+      const role = (row?.role as Role | undefined) ?? null;
+      roles.set(workspace, role);
+      return role;
+    };
+    const hasPrivileged = (ev: Record<string, unknown>): boolean => PRIVILEGED_VIEW_KEYS.some((k) => eventMentionsKey(ev, k));
+    return frames.map((raw) => {
+      const sanitized = sanitizeAccountFrame(raw);
+      let ev: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(sanitized);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return sanitized;
+        ev = parsed as Record<string, unknown>;
+      } catch {
+        return sanitized;
+      }
+      if (ev.type === "workspace" && typeof ev.id === "string") {
+        const role = roleIn(ev.id);
+        if (role === null) return JSON.stringify({ type: "workspace", id: ev.id });
+        if (!MANAGERS.includes(role) && hasPrivileged(ev)) return JSON.stringify({ type: "workspace", id: ev.id });
+      } else if (ev.type === "workspaces" && ev.entry && typeof ev.entry === "object" && !Array.isArray(ev.entry)) {
+        const entry = ev.entry as Record<string, unknown>;
+        if (typeof entry.id === "string") {
+          const role = roleIn(entry.id);
+          if (role === null || role !== entry.role) return JSON.stringify(LIST);
+        }
+      }
+      return sanitized;
+    });
   }
 
   /** The alarm at the next delivery due again, unless it is set sooner. */
@@ -221,7 +365,7 @@ export class DirectorySockets {
    * (a release out) sent once, kept in no outbox (#deliverEphemeral); otherwise delivered until it gets there.
    */
   tellAll(event: AccountEvent, station: StationEvent | null, how: { ephemeral?: boolean } = {}): void {
-    const frames = [JSON.stringify(event), station === null ? null : JSON.stringify(station)];
+    const frames = [serializeAccountEvent(event), station === null ? null : JSON.stringify(station)];
     for (const ws of this.#db.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as Attachment;
       const frame = "station" in attachment ? frames[1] : frames[0];
@@ -232,10 +376,10 @@ export class DirectorySockets {
         // Closing already; it reads what it needs as it connects again.
       }
     }
-    for (const r of this.#db.rows("SELECT kind, key FROM live")) {
+    for (const r of this.#db.rows("SELECT kind, key, gen FROM live")) {
       const frame = r.kind === "station" ? frames[1] : frames[0];
       if (frame === null) continue;
-      if (how.ephemeral) this.#deliverEphemeral(r.kind as "account" | "station", r.key as string, [frame]);
+      if (how.ephemeral) this.#deliverEphemeral(r.kind as "account" | "station", r.key as string, [frame], r.gen as number);
       else this.deliver(r.kind as "account" | "station", r.key as string, { frames: [frame] });
     }
   }
@@ -251,6 +395,79 @@ export class DirectorySockets {
       } catch {}
     }
     for (const r of this.#db.rows("SELECT key FROM live WHERE kind = 'station'")) this.deliver("station", r.key as string, { frames: [frame] });
+  }
+
+  /** Sends stateless `person_lock` wakeup hints to live `stations` for `subs` (both Station DO and primary sockets). */
+  wakePersonLocks(stations: Iterable<string>, subs: Iterable<string>): void {
+    const frames = [...new Set(subs)].map((sub) => JSON.stringify({ type: "person_lock", sub }));
+    if (frames.length === 0) return;
+    for (const station of new Set(stations)) {
+      this.deliver("station", station, { frames });
+      for (const ws of this.presence(station)) {
+        for (const frame of frames) {
+          try {
+            ws.send(frame);
+          } catch {
+            // Closing already; station syncs on reconnect.
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Parses and authorizes a station's `person_lock.get` frame synchronously against current workspace memberships,
+   * returning deduplicated asks (capped at 64) for either `Station` DO fan-out or direct `Directory` WebSockets.
+   */
+  authorizePersonLockAsks(station: string, raw: string): PersonLockAsk[] {
+    let body: { type?: unknown; workspace?: unknown; asks?: unknown; sub?: unknown; root?: unknown; genesis?: unknown; after?: unknown };
+    try {
+      body = JSON.parse(raw) as typeof body;
+    } catch {
+      return [];
+    }
+    if (body.type !== "person_lock.get") return [];
+    const all = this.#db.memberships(station);
+    if (all.length === 0) return [];
+    const named = typeof body.workspace === "string" ? body.workspace : null;
+    if (named !== null && !all.includes(named)) return [];
+    const rawAsks: Record<string, unknown>[] = Array.isArray(body.asks)
+      ? body.asks.slice(0, 64).filter((x): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x))
+      : [body as Record<string, unknown>];
+    const sees = new Map<string, boolean>();
+    const seen = new Set<string>();
+    const valid: PersonLockAsk[] = [];
+    for (const item of rawAsks) {
+      const targetSub = typeof item.sub === "string" && item.sub.length > 0 && item.sub.length <= 200 ? item.sub : null;
+      if (targetSub === null) continue;
+      const itemNamed = typeof item.workspace === "string" ? item.workspace : named;
+      if (itemNamed !== null && !all.includes(itemNamed)) continue;
+      const seeKey = `${targetSub}\0${itemNamed ?? ""}`;
+      let allowed = sees.get(seeKey);
+      if (allowed === undefined) {
+        allowed = this.#host.stationSeesSub(station, targetSub, itemNamed ?? undefined);
+        sees.set(seeKey, allowed);
+      }
+      if (!allowed) continue;
+      const root = typeof item.root === "string" && /^[0-9a-f]{64}$/.test(item.root) ? item.root : undefined;
+      const genesis = typeof item.genesis === "string" && /^[0-9a-f]{64}$/.test(item.genesis) ? item.genesis : undefined;
+      const after = Number.isSafeInteger(item.after) ? (item.after as number) : -1;
+      const dedupKey = `${targetSub}\0${root ?? ""}\0${genesis ?? ""}\0${after}\0${itemNamed ?? ""}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      valid.push({ sub: targetSub, root, genesis, after, named: itemNamed });
+    }
+    return valid;
+  }
+
+  /** Sends `event` only to primary-mode `/v1/events` sockets held directly on Directory for `sub`. */
+  sendPrimaryAccount(sub: string, event: AccountEvent): void {
+    const frame = serializeAccountEvent(event);
+    for (const ws of this.#db.ctx.getWebSockets(`sub:${sub}`)) {
+      try {
+        ws.send(frame);
+      } catch {}
+    }
   }
 
   /** The models' catalog the cron made (models.ts `checkModels`): told to every connected station when it changed. */
@@ -316,6 +533,9 @@ export class DirectorySockets {
     this.#db.ctx.acceptWebSocket(pair[1], [`station:${station}`]);
     pair[1].serializeAttachment({ station, at: Date.now() } satisfies Attachment);
     this.sendState(station);
+    // Its relay token (grants.ts), given again as it connects again.
+    const relayToken = await relayTokenFrame(this.#db.env, station);
+    if (pair[1].readyState === WebSocket.OPEN) pair[1].send(relayToken);
     if ((await this.#db.ctx.storage.getAlarm()) === null) await this.#db.ctx.storage.setAlarm(Date.now() + SILENT_MS);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -357,7 +577,7 @@ export class DirectorySockets {
 
   /** A station's state frame (#sendState); null for one in no workspace. */
   frame(station: string): string | null {
-    const found = this.#db.rows(`SELECT m.workspace, w.name AS workspace_name, w.emoji AS workspace_emoji, w.icon AS workspace_icon, m.name, w.relays, w.ways_off, m.rig, m.enrolled_by FROM station_members m JOIN workspaces w ON w.id = m.workspace
+    const found = this.#db.rows(`SELECT m.workspace, w.name AS workspace_name, w.emoji AS workspace_emoji, w.icon AS workspace_icon, m.name, w.relays, w.ways_off, w.hub_enabled, m.rig, m.enrolled_by FROM station_members m JOIN workspaces w ON w.id = m.workspace
       WHERE m.station = ? ORDER BY (m.rig IS NOT NULL), m.enrolled_at, m.rowid`, station);
     if (!found.length) return null;
     const since = nowSeconds() - REVOCATION_DAYS * 86400;
@@ -367,10 +587,11 @@ export class DirectorySockets {
     // (`ways`: the workspace's own relays and the ways it turned off, as kept here before its stations kept them: what a
     // station takes as its first of them, station/src/mesh/ways.ts), but one of still.fail's a workspace also added as its
     // own before it was still.fail's: kept as both, a station took it for neither (2026-11-16, 上海 in hypershell-算法)
-    const told = relays(this.#db.relays(this.#host.meshRelays()));
+    const told = relays(this.#db.relays(this.#host.meshRelays()), true);
     const ours = told.relay_urls.map(sameUrl);
     const theirs = (raw: unknown) => parseRelays(raw).filter((u) => !ours.includes(sameUrl(u)));
-    const [home, ...joined] = found.map(({ relays: wsRelays, ways_off, rig, enrolled_by, workspace_emoji, workspace_icon, ...row }) => ({
+    const hub = this.#host.stationHubFor(found as Array<{ workspace: unknown; rig: unknown; hub_enabled: unknown }>);
+    const [home, ...joined] = found.map(({ relays: wsRelays, ways_off, hub_enabled: _hubEnabled, rig, enrolled_by, workspace_emoji, workspace_icon, ...row }) => ({
       ...(row as { workspace: string; workspace_name: string; name: string }),
       ...(typeof workspace_emoji === "string" && workspace_emoji !== "" ? { workspace_emoji } : {}),
       ...(typeof workspace_icon === "string" && workspace_icon !== "" ? { workspace_icon } : {}),
@@ -396,7 +617,7 @@ export class DirectorySockets {
         relay_urls.push(url);
       }
     }
-    return JSON.stringify({ type: "state", peers, ...row, origin: this.#db.env.PUBLIC_ORIGIN, ...told, relay_urls, stillfail_relays, grant_keys: grantKeys(this.#db.env), revocations, lock, workspaces: joined });
+    return JSON.stringify({ type: "state", peers, ...row, origin: this.#db.env.PUBLIC_ORIGIN, ...told, relay_urls, stillfail_relays, grant_keys: grantKeys(this.#db.env), revocations, lock, workspaces: joined, ...(hub ? { hub } : {}) });
   }
 
   #offline(station: string): void {
@@ -416,7 +637,18 @@ export class DirectorySockets {
 
   /** What a station said (here or on its object), answered with `send`. */
   async said(station: string, message: string, send: (frame: string) => void): Promise<void> {
-    let body: { type?: unknown; after?: unknown; entries?: unknown; workspace?: unknown; genesis?: unknown; keep?: unknown };
+    let body: {
+      type?: unknown;
+      after?: unknown;
+      entries?: unknown;
+      workspace?: unknown;
+      genesis?: unknown;
+      root?: unknown;
+      keep?: unknown;
+      sub?: unknown;
+      asks?: unknown;
+      hashes?: unknown;
+    };
     try {
       body = JSON.parse(message);
     } catch {
@@ -437,6 +669,27 @@ export class DirectorySockets {
       // what the station keeps of the lock that the cloud's chain parted from (its head an entry that lost), kept by
       // the fork choice (a station from before says none, and is answered as before).
       await this.#host.appendLockInternal(workspace, body.entries, body.keep === true).catch(() => this.sendState(station));
+    } else if (body.type === "person_lock.get") {
+      const valid = this.authorizePersonLockAsks(station, message);
+      if (valid.length === 0) return;
+      await Promise.allSettled(
+        valid.map(async (q) => {
+          try {
+            const state = await readPersonalLockWithRetry(this.#db.env.ACCOUNTS, q);
+            send(personLockReplyFrame(q, state));
+          } catch (err) {
+            console.warn(`person_lock.get failed for ${q.sub}: ${err instanceof Error ? err.message : String(err)}`);
+            const retry = personLockRetryFrame(q);
+            if (retry !== null) {
+              try {
+                send(retry);
+              } catch {
+                // Closing already; station syncs on reconnect.
+              }
+            }
+          }
+        }),
+      );
     } else if (body.type === "ways.put" && named !== null) {
       this.#waysPut(station, workspace, body as Record<string, unknown>);
     }

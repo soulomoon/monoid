@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Build and run the real `core_api.h` C host E2E test linking:
 # - Pion `packages/core_runtime` (real `ClientCore` + `shell_native::open`)
-# - `packages/core_abi/native/core_pion.c` (6-function `apps/mbui/src/host/core_api.h` C ABI)
+# - `packages/core_abi/native/core_pion.c` (6-function `client/hermes-host/core_api.h` C ABI)
 # - `pion/base/packages/shell/native/shell_pion.c` + real Rust `libstillfail_shell.so`
 # Usage: sh pion/client-core/packages/core_runtime/run_e2e.sh [target_dir]
 set -eu
@@ -19,10 +19,10 @@ if [ -f "$LIB_DIR/libstillfail_shell.so" ]; then
   SHELL_LIB="$LIB_DIR/libstillfail_shell.so"
 elif [ -f "$LIB_DIR/libstillfail_shell.dylib" ]; then
   SHELL_LIB="$LIB_DIR/libstillfail_shell.dylib"
-elif [ -f "$ROOT/apps/mbui/out/core/aarch64-apple-darwin/libstillfail_shell.a" ]; then
-  SHELL_LIB="$ROOT/apps/mbui/out/core/aarch64-apple-darwin/libstillfail_shell.a"
-  if [ -f "$ROOT/apps/mbui/out/core/shell-aarch64-apple-darwin.libs" ]; then
-    EXTRA_LIBS="$(tr '\n' ' ' < "$ROOT/apps/mbui/out/core/shell-aarch64-apple-darwin.libs")"
+elif [ -f "$ROOT/pion/app/out/core/aarch64-apple-darwin/libstillfail_shell.a" ]; then
+  SHELL_LIB="$ROOT/pion/app/out/core/aarch64-apple-darwin/libstillfail_shell.a"
+  if [ -f "$ROOT/pion/app/out/core/shell-aarch64-apple-darwin.libs" ]; then
+    EXTRA_LIBS="$(tr '\n' ' ' < "$ROOT/pion/app/out/core/shell-aarch64-apple-darwin.libs")"
   else
     EXTRA_LIBS="-framework Security -framework CoreFoundation -framework SystemConfiguration -liconv -lresolv"
   fi
@@ -44,23 +44,37 @@ cc -O2 -Wall -Wextra -Werror -c \
   -o "$OUT_DIR/shell_pion.o"
 
 cc -O2 -Wall -Wextra -Werror \
-  -I"$ROOT/apps/mbui/src/host" \
+  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
   -I"$PION_RT_DIR" \
   -c "$ROOT/pion/client-core/packages/core_abi/native/core_pion.c" \
   -o "$OUT_DIR/core_pion.o"
 
 cc -O2 -Wall -Wextra -Werror \
-  -I"$ROOT/apps/mbui/src/host" \
+  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
   -c "$ROOT/pion/client-core/packages/core_runtime/native/core_runtime_bridge.c" \
   -o "$OUT_DIR/core_runtime_bridge.o"
 
+# secure.* (native/core_secure.h): the Keychain on macOS, files elsewhere
+SECURE_LIBS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cc -O2 -Wall -Wextra -Werror -fobjc-arc \
+    -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
+    -c "$ROOT/pion/client-core/packages/core_runtime/native/core_secure_apple.m" \
+    -o "$OUT_DIR/core_secure.o"
+  SECURE_LIBS="-framework Foundation -framework Security -framework LocalAuthentication"
+else
+  cc -O2 -Wall -Wextra -Werror \
+    -c "$ROOT/pion/client-core/packages/core_runtime/native/core_secure_posix.c" \
+    -o "$OUT_DIR/core_secure.o"
+fi
+
 cc -O2 -Wall -Wextra -Werror \
-  -I"$ROOT/apps/mbui/src/host" \
+  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
   -c "$ROOT/pion/client-core/packages/core_runtime/native/core_runtime_e2e.c" \
   -o "$OUT_DIR/core_runtime_e2e.o"
 
 cc -O2 -Wall -Wextra -Werror \
-  -I"$ROOT/apps/mbui/src/host" \
+  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
   -c "$ROOT/pion/client-core/packages/core_runtime/native/core_runtime_live_net_e2e.c" \
   -o "$OUT_DIR/core_runtime_live_net_e2e.o"
 
@@ -68,12 +82,13 @@ cc -O2 -Wall -Wextra -Werror \
 cc -O2 \
   "$OUT_DIR/core_runtime_e2e.o" \
   "$OUT_DIR/core_runtime_bridge.o" \
+  "$OUT_DIR/core_secure.o" \
   "$OUT_DIR/core_pion.o" \
   "$OUT_DIR/shell_pion.o" \
   "$OUT_DIR/libpion_core_runtime.a" \
   "$OUT_DIR/pion_rt.o" \
   "$SHELL_LIB" \
-  $EXTRA_LIBS \
+  $EXTRA_LIBS $SECURE_LIBS \
   -lpthread -lm -ldl \
   -o "$OUT_DIR/core_runtime_e2e"
 
@@ -81,12 +96,13 @@ cc -O2 \
 cc -O2 \
   "$OUT_DIR/core_runtime_live_net_e2e.o" \
   "$OUT_DIR/core_runtime_bridge.o" \
+  "$OUT_DIR/core_secure.o" \
   "$OUT_DIR/core_pion.o" \
   "$OUT_DIR/shell_pion.o" \
   "$OUT_DIR/libpion_core_runtime.a" \
   "$OUT_DIR/pion_rt.o" \
   "$SHELL_LIB" \
-  $EXTRA_LIBS \
+  $EXTRA_LIBS $SECURE_LIBS \
   -lpthread -lm -ldl \
   -o "$OUT_DIR/core_runtime_live_net_e2e"
 

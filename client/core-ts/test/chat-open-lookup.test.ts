@@ -47,8 +47,12 @@ test("a_chat_opens_by_what_it_shows_whatever_else_the_device_holds", async () =>
   const again = await Core.create(host, { clock: host.time.clock, sample: 0, wire: () => new HostWire(host) });
   try {
     await host.time.pass(10_000, 100);
-    host.takeEmitted();
+    // (Home's long jobs shown, as the app keeps them: its stations' screens, which a chat's bar shows, read as they
+    // are shown, sync.ts `SHOWN_BY`, not as the chat opens)
     const ui = again.connect();
+    subscribe(again, ui, 8, { topic: "longJobs", scope: "ws" });
+    await host.time.pass(1_000, 100);
+    host.takeEmitted();
     const [rows, md, checked, asked] = [rowsRead.count, readAfresh.chars, verifies.count, host.requests.length];
     rowsRead.by = new Map();
     subscribe(again, ui, 1, { topic: "chat", station: ST, thread: 7, session: null });
@@ -60,8 +64,6 @@ test("a_chat_opens_by_what_it_shows_whatever_else_the_device_holds", async () =>
     const by = [...rowsRead.by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([q, n]) => `${n} ${q.slice(0, 160)}`);
     rowsRead.by = undefined;
     const spent = { by, rows: rowsRead.count - rows, md: readAfresh.chars - md, checked: verifies.count - checked, asked: host.requests.slice(asked).map((r) => r.url).filter((u) => !u.includes("/timeline?")) };
-    // (an agent's history brought whole as its chat is used, behind every other read: the sync's, not the opening's,
-    // topics.ts `#wholeHistory`)
     assert.ok(value?.messages?.length === 50, JSON.stringify(spent));
     assert.ok(value.messages.some((m: any) => (m.chats ?? []).some((c: any) => c.archived)), "its links said, an archived one so");
     assert.deepEqual({ md: spent.md, checked: spent.checked, asked: spent.asked }, { md: 0, checked: 0, asked: [] }, JSON.stringify(spent));

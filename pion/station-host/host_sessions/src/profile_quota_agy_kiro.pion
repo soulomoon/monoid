@@ -1,0 +1,437 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// Antigravity CLI (`agy-quota.ts`) and Kiro (`kiro-quota.ts`) quota parsers and live probes.
+
+let AGY_CLOUD_CODE_URL : String = "https://daily-cloudcode-pa.googleapis.com"
+let AGY_USER_AGENT : String = "antigravity/cli/1.5.15"
+let KIRO_DEFAULT_REGION : String = "us-east-1"
+let KIRO_DEFAULT_SOCIAL_ARN : String = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+
+// ── Antigravity CLI (`agy-quota.ts`) ──
+
+pub fn agy_scope_for_model(model : String) -> String {
+  let trimmed = station_common::ascii_lower(model.trim())
+  if trimmed == "" { return "gemini" }
+  let no_b = match trimmed.index_of("[") { i if i >= 0 => trimmed.slice(0, i); _ => trimmed }
+  let slash = {
+    let mut idx = -1
+    for i in 0..<no_b.length() { if no_b.code_unit_at(i) == 47 { idx = i } }
+    idx
+  }
+  let tail = if slash >= 0 { no_b.slice(slash + 1, no_b.length()) } else { no_b }
+  let bare = match tail.index_of("@") { i if i >= 0 => tail.slice(0, i); _ => tail }
+  let m = match bare.index_of(".") {
+    i if i > 0 => {
+      let mut last_dot = i
+      for j in i..<bare.length() { if bare.code_unit_at(j) == 46 { last_dot = j } }
+      bare.slice(last_dot + 1, bare.length())
+    }
+    _ => bare
+  }
+  if m.starts_with("gemini") || m.starts_with("gemma") { "gemini" } else { "3p" }
+}
+
+fn agy_group_meta(group_name : String, bucket_id : String) -> (String, String, Bool) {
+  let id = station_common::ascii_lower(bucket_id.trim())
+  let g = station_common::ascii_lower(group_name.trim())
+  if g == "gemini models" || g == "gemini" || id.starts_with("gemini-5h") || id == "gemini-weekly" || id == "gemini-daily" || id == "gemini-monthly" {
+    return ("Gemini", "gemini", false)
+  }
+  if (g.contains("claude") && g.contains("gpt")) || g == "claude / gpt" || id.starts_with("3p-5h") || id == "3p-weekly" || id == "3p-daily" || id == "3p-monthly" {
+    return ("Claude / GPT", "3p", false)
+  }
+  let own = group_name.trim()
+  if own != "" { (own, own, true) } else { ("", "", false) }
+}
+
+fn agy_window_duration(raw_win : String, bucket_id : String) -> (Option[Int], String, String) {
+  let w = station_common::ascii_lower(raw_win.trim())
+  let id = station_common::ascii_lower(bucket_id.trim())
+  if w == "weekly" || id.ends_with("-weekly") { return (Some(WEEK_MINUTES), "每周", "weekly") } // non-ui: wire quota window label
+  if w == "monthly" || id.ends_with("-monthly") { return (Some(MONTH_MINUTES), "每月", "monthly") } // non-ui: wire quota window label
+  if w == "daily" || id.ends_with("-daily") { return (Some(DAY_MINUTES), "1 天", "rolling") } // non-ui: wire quota window label
+  if w.ends_with("h") {
+    let num_s = w.slice(0, w.length() - 1).trim()
+    match sql_db::parse_int64_strict(num_s) {
+      Some(h) if h > 0L => {
+        let mins = (h * 60L).to_int()
+        return (Some(mins), quota_window_label(Some(mins), h.to_string() + " 小时"), quota_window_kind(Some(mins), "rolling")) // non-ui: wire quota window label
+      }
+      _ => ()
+    }
+  }
+  if raw_win.trim() != "" { (None, raw_win.trim(), "") } else { (None, "限额", "limit") } // non-ui: wire quota window label
+}
+
+/// Parses `agy -p /usage --output-format json` or Cloud Code quota summary (`agy-quota.ts` `agyAllowance`).
+pub fn agy_allowance_of(body : base_codec::Json) -> (Array[base_codec::Json], Array[base_codec::Json]) {
+  let groups = match prop(prop(prop(body, "command"), "data"), "groups") {
+    Arr(g) => g
+    _ => match prop(prop(body, "quotaSummary"), "groups") {
+      Arr(g) => g
+      _ => match prop(body, "groups") { Arr(g) => g; _ => [] }
+    }
+  }
+  let multi = groups.length() > 1
+  let windows : Array[base_codec::Json] = []
+  let scoped : Array[base_codec::Json] = []
+  for group in groups {
+    let gname = { let d = field(group, "displayName"); if d != "" { d } else { field(group, "name") } }
+    match prop(group, "buckets") {
+      Arr(bs) => {
+        for b in bs {
+          let disabled = prop(b, "disabled") is Bool(true)
+          let frac : Option[Double] = match prop(b, "remainingFraction") {
+            Num(x, _) => Some(x)
+            _ => match prop(b, "remaining_fraction") { Num(x, _) => Some(x); _ => None }
+          }
+          if frac.is_none() && !disabled { continue }
+          let used = if disabled { 100 } else { quota_percent(base_codec::json_num((1.0 - frac.unwrap_or(0.0)) * 100.0)) }
+          let bid = { let a = field(b, "bucketId"); if a != "" { a } else { field(b, "id") } }
+          let rwin = { let a = field(b, "refreshWindowLabel"); if a != "" { a } else { field(b, "window") } }
+          let (mins, base_lbl, kind) = agy_window_duration(rwin, bid)
+          let (suffix, mscope, model_scoped) = agy_group_meta(gname, bid)
+          let has_group = (multi || mscope != "") && suffix != ""
+          let label = if has_group { base_lbl + " · " + suffix } else { base_lbl }
+          let reset = match quota_at(prop(b, "resetTime")) { Some(t) => Some(t); None => quota_at(prop(b, "reset_time")) }
+          let win = make_window(label, kind, if has_group { suffix } else { "" }, used, reset, mins, mscope)
+          if model_scoped { scoped.push(win) } else { windows.push(win) }
+        }
+      }
+      _ => ()
+    }
+  }
+  (windows, scoped)
+}
+
+/// Extracts Google verification URL when Google holds an account (`agy-quota.ts` `agyVerify`).
+pub fn agy_verify_url(text : String) -> Option[String] {
+  let lower = station_common::ascii_lower(text)
+  if !lower.contains("verify your account") && !lower.contains("validation_required") { return None }
+  let at = text.index_of("https://accounts.google.com/")
+  if at < 0 { return Some("") }
+  let mut end = text.length()
+  for i in at..<text.length() {
+    let c = text.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 { end = i; break }
+  }
+  Some(text.slice(at, end))
+}
+
+/// Clips text to `most` bytes while keeping any trailing `http(s)://` URL intact (`agy-quota.ts` `clipKeepingLinks`).
+pub fn clip_keeping_links(text : String, most : Int) -> String {
+  if text.length() <= most { return text }
+  let cut = text.slice(0, most)
+  let http_at = {
+    let mut last = -1
+    let mut pos = 0
+    while pos < cut.length() {
+      let rest = cut.slice(pos, cut.length())
+      let i1 = rest.index_of("https://")
+      let i2 = rest.index_of("http://")
+      let next = if i1 >= 0 && (i2 < 0 || i1 < i2) { i1 } else { i2 }
+      if next < 0 { break }
+      last = pos + next
+      pos = last + 4
+    }
+    last
+  }
+  if http_at < 0 { return cut }
+  let tail_in_cut = cut.slice(http_at, cut.length())
+  if tail_in_cut.contains(" ") || tail_in_cut.contains("\n") || tail_in_cut.contains("\t") { return cut }
+  let mut end = most
+  while end < text.length() {
+    let c = text.code_unit_at(end)
+    if c == 32 || c == 9 || c == 10 || c == 13 { break }
+    end = end + 1
+  }
+  text.slice(0, end)
+}
+
+fn agy_quota_probe(w : World, stop : host_runtime::CancelToken, home : String, direct : Bool, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let tok_path = home + "/agy/.gemini/antigravity-cli/antigravity-oauth-token"
+  if !fs_exists(w, tok_path) {
+    let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+    fs.push(("signedOut", base_codec::json_bool(true)))
+    return base_codec::json_obj(fs)
+  }
+  let env_set : Map[String, String] = Map::new()
+  env_set.set("HOME", home + "/agy")
+  env_set.set("ANTIGRAVITY_GEMINI_DIR", home + "/agy/.gemini")
+  env_set.set("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+  env_set.set("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+  env_set.set("SSH_CLIENT", "127.0.0.1 0 0")
+  let devnull = if station_sys::os_name() == "win32" { "NUL" } else { "/dev/null" }
+  match run_status_cmd(w, stop, ["agy", "--log-file", devnull, "-p", "/usage", "--output-format", "json"], env_set, ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "AGY_ADC_AUTH", "AGY_ACCOUNT", "SSH_CONNECTION"], home) {
+    Some((_, stdout, stderr)) => {
+      let mut parsed : Option[base_codec::Json] = None
+      let lines = stdout.trim().split("\n")
+      let mut i = lines.length() - 1
+      while i >= 0 {
+        let l = lines[i].trim()
+        if l.starts_with("{") {
+          match base_codec::json_parse(l) { Ok(j) => { parsed = Some(j); break }; Err(_) => () }
+        }
+        i = i - 1
+      }
+      match parsed {
+        Some(j) if field(j, "status") == "SUCCESS" => {
+          let (ws, sc) = agy_allowance_of(j)
+          let chosen = if ws.length() > 0 { ws } else { sc }
+          if chosen.length() == 0 {
+            return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.agyNoWindows", [])), now))
+          }
+          let fs = make_quota("ok", chosen, None, now)
+          if ws.length() > 0 && sc.length() > 0 { fs.push(("scoped", base_codec::json_arr(sc))) }
+          return base_codec::json_obj(fs)
+        }
+        _ => {
+          let said = (stderr + "\n" + stdout).trim()
+          match agy_verify_url(said) {
+            Some(url) => {
+              let detail = if url != "" { words.tr("station.quota.agyVerifyAt", [("url", url)]) } else { words.tr("station.quota.agyVerify", []) }
+              return base_codec::json_obj(make_quota("blocked", [], Some(detail), now))
+            }
+            None => ()
+          }
+          let _ = direct
+          let detail = clip_keeping_links(said, 300)
+          return base_codec::json_obj(make_quota("unavailable", [], Some(if detail != "" { detail } else { words.tr("station.quota.agyNoWindows", []) }), now))
+        }
+      }
+    }
+    None => base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.unreachable", [])), now))
+  }
+}
+
+// ── Kiro (`kiro-quota.ts`) ──
+
+fn region_ok(r : String) -> Bool {
+  if r == "" { return false }
+  let b = r.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+  }
+  true
+}
+
+pub fn region_from_arn(arn : String) -> Option[String] {
+  let parts = arn.split(":")
+  if parts.length() < 4 { return None }
+  let r = parts[3].trim()
+  if region_ok(r) { Some(r) } else { None }
+}
+
+pub struct KiroAuth {
+  pub access_token : String
+  pub expires_at : Option[Int64]
+  pub region : String
+  pub profile_arn : Option[String]
+}
+
+pub fn kiro_auth_from_kv(rows : Array[(String, String)], state_profile_json : String) -> Option[KiroAuth] {
+  let map : Map[String, String] = Map::new()
+  for kv in rows { map.set(kv.0, kv.1) }
+  let mut chosen_key = ""
+  let mut parsed : Option[base_codec::Json] = None
+  for k in ["kirocli:social:token", "kirocli:odic:token", "codewhisperer:social:token", "codewhisperer:odic:token"] {
+    match map.get(k) {
+      Some(raw) if raw.trim() != "" => match base_codec::json_parse(raw) {
+        Ok(j) if field(j, "access_token").trim() != "" => { chosen_key = k; parsed = Some(j); break }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  let p = match parsed { Some(j) => j; None => return None }
+  let state_arn = match base_codec::json_parse(state_profile_json) {
+    Ok(sp) => { let a = field(sp, "arn").trim(); if a != "" { Some(a) } else { None } }
+    Err(_) => None
+  }
+  let reg_region = {
+    let raw = match map.get("kirocli:odic:device-registration") { Some(v) => v; None => map.get("codewhisperer:odic:device-registration").unwrap_or("") }
+    match base_codec::json_parse(raw) {
+      Ok(j) => { let r = field(j, "region").trim(); if region_ok(r) { Some(r) } else { None } }
+      Err(_) => None
+    }
+  }
+  let is_social = chosen_key.contains(":social:")
+  let raw_arn = field(p, "profile_arn").trim()
+  let profile_arn = if raw_arn != "" { Some(raw_arn) } else if state_arn.is_some() { state_arn } else if is_social { Some(KIRO_DEFAULT_SOCIAL_ARN) } else { None }
+  let tok_region = { let r = field(p, "region").trim(); if region_ok(r) { Some(r) } else { None } }
+  let region = match profile_arn {
+    Some(a) => match region_from_arn(a) { Some(r) => r; None => tok_region.unwrap_or(reg_region.unwrap_or(KIRO_DEFAULT_REGION)) }
+    None => tok_region.unwrap_or(reg_region.unwrap_or(KIRO_DEFAULT_REGION))
+  }
+  Some(KiroAuth::{ access_token: field(p, "access_token").trim(), expires_at: quota_at(prop(p, "expires_at")), region: region, profile_arn: profile_arn })
+}
+
+pub fn format_kiro_credit(value : Double) -> String {
+  let clamped = if value < 0.0 { 0.0 } else { value }
+  let hundredths = quota_round_half_away(clamped * 100.0)
+  let whole = hundredths / 100
+  let frac = hundredths % 100
+  if frac == 0 { return whole.to_string() }
+  if frac % 10 == 0 { return whole.to_string() + "." + (frac / 10).to_string() }
+  let f = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  whole.to_string() + "." + f
+}
+
+pub fn kiro_plan_title(raw : String) -> Option[String] {
+  let trimmed = raw.trim()
+  if trimmed == "" { return None }
+  let mut has_upper = false
+  let mut has_lower = false
+  let b = trimmed.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 { has_upper = true }
+    if c >= 97 && c <= 122 { has_lower = true }
+  }
+  if !has_upper || has_lower { return Some(trimmed) }
+  let sb = StringBuilder()
+  let mut cap = true
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      sb.write_char((if cap { c } else { c + 32 }).unsafe_to_char())
+      cap = false
+    } else {
+      sb.write_char(c.unsafe_to_char())
+      cap = c == 32 || c == 45 || c == 95 || c == 47
+    }
+  }
+  Some(sb.to_string())
+}
+
+pub fn kiro_quota_url(region : String, profile_arn : Option[String], base_override : String) -> String {
+  let safe = if region_ok(region) { region } else { KIRO_DEFAULT_REGION }
+  let raw_base = if base_override != "" { base_override } else { "https://q." + safe + ".amazonaws.com" }
+  let base = if raw_base.ends_with("/") { raw_base.slice(0, raw_base.length() - 1) } else { raw_base }
+  let mut q = "origin=AI_EDITOR&resourceType=CREDIT&isEmailRequired=true"
+  match profile_arn {
+    Some(a) if a != "" => q = q + "&profileArn=" + a.replace(":", "%3A").replace("/", "%2F")
+    _ => ()
+  }
+  base + "/getUsageLimits?" + q
+}
+
+pub fn parse_kiro_quota(body : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let unavail = fn() -> base_codec::Json { base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now)) }
+  if !(body is Obj(_)) { return unavail() }
+  let item = match prop(body, "usageBreakdownList") {
+    Arr(items) if items.length() > 0 => {
+      let mut found = items[0]
+      for it in items { if station_common::ascii_lower(field(it, "resourceType")) == "credit" { found = it; break } }
+      found
+    }
+    _ => match prop(body, "usageBreakdown") { Obj(bf) => base_codec::json_obj(bf); _ => return unavail() }
+  }
+  let num_of = fn(v : base_codec::Json) -> Option[Double] {
+    match v { Num(n, _) => Some(n); Str(s) if s.trim() != "" => parse_double_str(s); _ => None }
+  }
+  let base_limit = match num_of(prop(item, "usageLimitWithPrecision")) { Some(n) => Some(n); None => num_of(prop(item, "usageLimit")) }
+  let base_used = match num_of(prop(item, "currentUsageWithPrecision")) { Some(n) => n; None => num_of(prop(item, "currentUsage")).unwrap_or(0.0) }
+  let resets_at = match quota_at(prop(item, "nextDateReset")) { Some(t) => Some(t); None => quota_at(prop(body, "nextDateReset")) }
+  let trial = prop(item, "freeTrialInfo")
+  let trial_active = station_common::ascii_lower(field(trial, "freeTrialStatus")) == "active"
+  let trial_limit = if trial_active { match num_of(prop(trial, "usageLimitWithPrecision")) { Some(n) => n; None => num_of(prop(trial, "usageLimit")).unwrap_or(0.0) } } else { 0.0 }
+  let trial_used = if trial_active { match num_of(prop(trial, "currentUsageWithPrecision")) { Some(n) => n; None => num_of(prop(trial, "currentUsage")).unwrap_or(0.0) } } else { 0.0 }
+  let trial_reset = if trial_active { quota_at(prop(trial, "freeTrialExpiry")) } else { None }
+  let windows : Array[base_codec::Json] = []
+  let bl = match base_limit { Some(l) if l > 0.0 => l; _ => 0.0 }
+  if bl > 0.0 {
+    windows.push(make_window("每月", "monthly", "", quota_percent(base_codec::json_num(base_used / bl * 100.0)), resets_at, Some(MONTH_MINUTES), "")) // non-ui: wire quota window label
+  }
+  if trial_limit > 0.0 {
+    windows.push(make_window("试用", "trial", "", quota_percent(base_codec::json_num(trial_used / trial_limit * 100.0)), trial_reset, None, "")) // non-ui: wire quota window label
+  }
+  if windows.length() == 0 { return unavail() }
+  let total_limit = bl + trial_limit
+  let total_used = (if bl > 0.0 { base_used } else { 0.0 }) + trial_used
+  let remaining = if total_limit > total_used { total_limit - total_used } else { 0.0 }
+  let overage = station_common::ascii_lower(field(prop(body, "overageConfiguration"), "overageStatus")) == "enabled"
+  let fs = make_quota("ok", windows, None, now)
+  fs.push(("credits", base_codec::json_obj([
+    ("hasCredits", base_codec::json_bool(remaining > 0.0 || overage)),
+    ("unlimited", base_codec::json_bool(false)),
+    ("balance", base_codec::json_str(format_kiro_credit(remaining) + " / " + format_kiro_credit(total_limit))),
+  ])))
+  match kiro_plan_title(field(prop(body, "subscriptionInfo"), "subscriptionTitle")) {
+    Some(p) => fs.push(("plan", base_codec::json_str(p)))
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+pub fn is_kiro_token_rejected(status : Int, text : String) -> Bool {
+  if quota_blocked(text) { return false }
+  if status == 401 { return true }
+  if status == 403 {
+    let l = station_common::ascii_lower(text)
+    return l.contains("expired") || l.contains("unauthorized") || l.contains("unauthenticated") || l.contains("bearer") || (l.contains("invalid") && l.contains("token"))
+  }
+  false
+}
+
+fn kiro_quota_probe(w : World, stop : host_runtime::CancelToken, home : String, profile : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let _ = profile
+  let db_path = home + "/kiro/data/kiro-cli/data.sqlite3"
+  if !fs_exists(w, db_path) {
+    let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+    fs.push(("signedOut", base_codec::json_bool(true)))
+    return base_codec::json_obj(fs)
+  }
+  let db = match sql_db::Db::attach(db_path, wait_ms=1000) {
+    Ok(d) => d
+    Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.unreachable", [])), now))
+  }
+  let kv_rows : Array[(String, String)] = []
+  match db.all("SELECT key, value FROM auth_kv WHERE key IN ('kirocli:social:token','kirocli:odic:token','codewhisperer:social:token','codewhisperer:odic:token','kirocli:odic:device-registration','codewhisperer:odic:device-registration')", []) {
+    Ok(rs) => {
+      for r in rs {
+        let k = text_column(r, "key")
+        let v = text_column(r, "value")
+        if k != "" { kv_rows.push((k, v)) }
+      }
+    }
+    Err(_) => ()
+  }
+  let state_prof = match db.first("SELECT value FROM state WHERE key = 'api.codewhisperer.profile' LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "value")
+    _ => ""
+  }
+  db.close()
+  let auth = match kiro_auth_from_kv(kv_rows, state_prof) {
+    Some(a) => a
+    None => {
+      let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+      fs.push(("signedOut", base_codec::json_bool(true)))
+      return base_codec::json_obj(fs)
+    }
+  }
+  let url = kiro_quota_url(auth.region, auth.profile_arn, env_get(w, "STILLFAIL_KIRO_API").unwrap_or(""))
+  match host_connects::http_request_cancel(w, stop, "GET", url, [("authorization", "Bearer " + auth.access_token), ("accept", "application/json")], "", 15000) {
+    Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+      Ok(j) => parse_kiro_quota(j, words, now)
+      Err(_) => base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+    }
+    Ok((st, text, _)) => {
+      if is_kiro_token_rejected(st, text) {
+        let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+        fs.push(("signedOut", base_codec::json_bool(true)))
+        return base_codec::json_obj(fs)
+      }
+      quota_refused_saying("Kiro ", st, text, words, now)
+    }
+    Err(_) => base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.unreachable", [])), now))
+  }
+}

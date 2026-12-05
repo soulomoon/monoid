@@ -56,6 +56,7 @@ import { reachDevice } from "./connect.ts";
 import { DeviceCredentialStore } from "./credentials.ts";
 import { DeviceRegistry, type Kept } from "./registry.ts";
 import { deviceTools, reachedAt } from "./tool.ts";
+import { starterOf } from "../sessions/starter.ts";
 
 /// Another station asked for its devices answers within this, or is left out of the list (as station_list's).
 const ASK_MS = 2000;
@@ -284,7 +285,7 @@ export const DevicesLive = Layer.effectDiscard(
           // A person's phone, by whose (none named: the person the agent works for), lent here now or not yet: its
           // app lends it once they grant it.
           if (given === "" || (given.includes("@") && !list.some((d) => d.name.toLowerCase() === given.toLowerCase()))) {
-            const email = (given === "" ? (store.starter(session) ?? "") : given).toLowerCase();
+            const email = (given === "" ? (starterOf(hub, session) ?? "") : given).toLowerCase();
             const phone = list.find((d) => d.via === "phone" && d.ownerEmail === email);
             if (sources.phones === null) return "Phones cannot be asked for on this station.";
             return sources.phones.use(ws, session, phone ?? { id: "", name: "", kind: "adb", target: "", via: "phone", station: self(), stationName: "", owner: email, ownerEmail: email, ownerName: "", thisChat: "", hasAccess: "" }, reason, timeout, signal);

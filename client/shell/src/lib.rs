@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use iroh::Endpoint;
@@ -21,10 +21,17 @@ use serde_json::{Value, json};
 
 mod adb;
 mod crypto;
+mod dedup;
 mod ffi;
 mod fs_ops;
 #[cfg(feature = "station")]
 mod image_thumb;
+#[cfg(feature = "station")]
+mod android_tv_tls;
+#[cfg(any(feature = "station", test))]
+mod station_fs;
+#[cfg(any(feature = "station", test))]
+mod worktree_warm;
 mod iroh_ops;
 mod istream;
 mod keep;
@@ -179,6 +186,8 @@ pub(crate) struct Inner {
     pub(crate) next: AtomicU64,
     /// The accounts' databases open, by id, with their files.
     pub(crate) sqls: Mutex<HashMap<u64, (Option<PathBuf>, rusqlite::Connection)>>,
+    /// Open SQLite connection count (`sqls.len()`), read lock-free by `stats_json` so stats never wait on SQLite I/O.
+    pub(crate) sqls_count: AtomicUsize,
     /// Files being read a part at a time (`text.open`), by id.
     pub(crate) texts: Mutex<HashMap<u64, TextReader>>,
     /// How long an account's database is waited for as it is opened, while another process holds it (`open_wait`).
@@ -235,16 +244,23 @@ pub(crate) fn counted(op: &str, started: bool) {
 }
 
 pub(crate) fn stats_json() -> Value {
-    let mut stats = STATS.lock().unwrap();
-    stats.shells.retain(|w| w.strong_count() > 0);
-    let calls: serde_json::Map<String, Value> = stats.calls.iter().map(|(op, (n, open))| (op.clone(), json!([n, open]))).collect();
+    // Snapshot `calls` and live shell refs under `STATS`, then drop `STATS` before reading per-shell state so
+    // `counted()`/`tally()` across shell threads never stall behind per-shell locks, and never lock `inner.sqls`
+    // (which is held across synchronous SQLite disk I/O, WAL checkpoints, and busy waits).
+    let (calls, shells) = {
+        let mut stats = STATS.lock().unwrap();
+        stats.shells.retain(|w| w.strong_count() > 0);
+        let calls: serde_json::Map<String, Value> = stats.calls.iter().map(|(op, (n, open))| (op.clone(), json!([n, open]))).collect();
+        let shells: Vec<Arc<Inner>> = stats.shells.iter().filter_map(std::sync::Weak::upgrade).collect();
+        (calls, shells)
+    };
     let mut handles: HashMap<&'static str, u64> = HashMap::new();
-    let mut sqls = 0;
-    for inner in stats.shells.iter().filter_map(std::sync::Weak::upgrade) {
+    let mut sqls = 0usize;
+    for inner in shells {
         for h in inner.handles.lock().unwrap().values() {
             *handles.entry(h.kind()).or_default() += 1;
         }
-        sqls += inner.sqls.lock().unwrap().len();
+        sqls += inner.sqls_count.load(Ordering::Acquire);
     }
     json!({ "calls": calls, "handles": handles, "sqls": sqls })
 }
@@ -290,7 +306,34 @@ impl Inner {
         answer.await.map_err(|_| "the disk thread is gone".to_string())?
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn run(self: &Arc<Self>, op: &str, a: Value, bytes: Option<Vec<u8>>) -> Done {
+        self.run_with_dedup(op, a, bytes, None).await
+    }
+
+    pub(crate) async fn run_with_dedup(
+        self: &Arc<Self>,
+        op: &str,
+        a: Value,
+        bytes: Option<Vec<u8>>,
+        dedup_reg: Option<dedup::CancelRegistration>,
+    ) -> Done {
+        if op == "fs.dedup" {
+            let value = tokio::task::spawn_blocking(move || match dedup_reg {
+                Some(reg) => {
+                    let res = dedup::run_json_with_cancel(&a, reg.flag());
+                    drop(reg);
+                    res
+                }
+                None => dedup::run_json(&a),
+            })
+            .await
+            .map_err(err)??;
+            return Ok(Answer::json(value));
+        }
+        if op == "fs.dedup_cancel" {
+            return Ok(Answer::json(dedup::cancel_json(&a)?));
+        }
         match op {
             "tcp.close" => {
                 // Signal cancellation before removing the handle so any in-flight `tcp.read` / `tcp.write`
@@ -382,6 +425,22 @@ impl Inner {
             "fs.put" | "fs.rotate" | "storage.get" | "storage.set" | "storage.delete" => self.run_fs_async(op, &a, bytes).await,
             #[cfg(feature = "station")]
             "image.thumb" => image_thumb::run(a, bytes).await,
+            #[cfg(feature = "station")]
+            "atv.identity" => android_tv_tls::identity().await,
+            #[cfg(feature = "station")]
+            "atv.read" => {
+                let ms = a.get("timeoutMs").and_then(Value::as_u64).filter(|&ms| ms > 0 && ms <= 10_000).ok_or("invalid Android TV read timeout")?;
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), self.run_net("tcp.read", &a, None)).await {
+                    Ok(reply) => reply,
+                    Err(_) => Ok(Answer::json(json!({ "timeout": true }))),
+                }
+            }
+            #[cfg(feature = "station")]
+            "atv.tls" => {
+                let (socket, mut details) = android_tv_tls::connect(&a).await?;
+                details["id"] = json!(self.keep(socket));
+                Ok(Answer::json(details))
+            }
             "iroh.bind"
             | "iroh.meshSubscribe"
             | "iroh.meshUnsubscribe"
@@ -448,6 +507,12 @@ impl Inner {
             let pending = self.fetches.lock().unwrap().remove(&id_of(a)?);
             return Ok(json!(pending.is_some_and(|cancel| cancel.send(()).is_ok())));
         }
+        if op == "fs.dedup" {
+            return dedup::run_json(a);
+        }
+        if op == "fs.dedup_cancel" {
+            return dedup::cancel_json(a);
+        }
         if let Some(value) = self.run_fs_sync(op, a)? {
             return Ok(value);
         }
@@ -481,7 +546,7 @@ impl Shell {
         let http_follow = Mutex::new(http_client(&tls, true));
         let db = Arc::new(Mutex::new(DbHandle { path: dir.join("core.db"), conn: None }));
         let adb = adb::Adb::new(dir.clone());
-        let inner = Arc::new(Inner { complete, ctx: Ctx(ctx), dir, disk: Mutex::new(jobs), db, tls, tls_h1, http, http_follow, entries: Mutex::default(), fetches: Mutex::default(), handles: Mutex::default(), next: AtomicU64::new(1), sqls: Mutex::default(), texts: Mutex::default(), open_wait, say: Mutex::default(), media: Mutex::default(), adb, demuxes: Mutex::default(), inputs: Mutex::default() });
+        let inner = Arc::new(Inner { complete, ctx: Ctx(ctx), dir, disk: Mutex::new(jobs), db, tls, tls_h1, http, http_follow, entries: Mutex::default(), fetches: Mutex::default(), handles: Mutex::default(), next: AtomicU64::new(1), sqls: Mutex::default(), sqls_count: AtomicUsize::new(0), texts: Mutex::default(), open_wait, say: Mutex::default(), media: Mutex::default(), adb, demuxes: Mutex::default(), inputs: Mutex::default() });
         STATS.lock().unwrap().shells.push(Arc::downgrade(&inner));
         Ok(Shell { runtime, inner })
     }
@@ -500,18 +565,33 @@ impl Shell {
         } else {
             None
         };
+        // Register `fs.dedup` cancel handles and apply `fs.dedup_cancel` synchronously on the
+        // caller thread BEFORE spawning onto tokio/blocking workers so a foreground preemption
+        // can never miss a queued or not-yet-started dedup round.
+        let dedup_reg = if op == "fs.dedup" {
+            Some(dedup::register_cancel(&dedup::session_key_from_json(&args)))
+        } else {
+            None
+        };
+        let sync_dedup_cancel = if op == "fs.dedup_cancel" {
+            Some(dedup::cancel_json(&args).map(Answer::json))
+        } else {
+            None
+        };
         counted(&op, true);
         self.runtime.spawn(async move {
-            let done = if let Some(cancelled) = cancelled {
+            let done = if let Some(res) = sync_dedup_cancel {
+                res
+            } else if let Some(cancelled) = cancelled {
                 let done = tokio::select! {
                     biased;
                     _ = cancelled => Err("cancelled".into()),
-                    done = inner.run(&op, args, bytes) => done,
+                    done = inner.run_with_dedup(&op, args, bytes, dedup_reg) => done,
                 };
                 inner.fetches.lock().unwrap().remove(&id);
                 done
             } else {
-                inner.run(&op, args, bytes).await
+                inner.run_with_dedup(&op, args, bytes, dedup_reg).await
             };
             counted(&op, false);
             let (json, error, bytes) = match done {
@@ -526,6 +606,10 @@ impl Shell {
         });
     }
 
+    /// The Hub's pure ML-DSA-87 operations use raw bytes encoded as hex in the shell JSON.
+    /// `crypto.mldsa87Keygen` {seed?} returns {seed, publicKey}. The optional seed is 32 bytes. Omit it to use system randomness.
+    /// `crypto.mldsa87Sign` {seed, message} returns {signature}. The signature is 4627 bytes, with an empty FIPS 204 context.
+    /// `crypto.mldsa87Verify` {publicKey, message, signature} returns {ok}. The public key is 2592 bytes.
     pub fn call_sync(&self, op: &str, json: &[u8]) -> Vec<u8> {
         let args: Value = serde_json::from_slice(json).unwrap_or(Value::Null);
         counted(op, true);

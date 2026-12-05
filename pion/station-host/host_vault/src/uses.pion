@@ -1,0 +1,215 @@
+import "base_codec"
+import "builders_vault"
+import "host_runtime"
+import "js_json"
+import "jscase"
+import "sql_db"
+
+pub struct VaultReply {
+  pub status : Int
+  pub body : String
+}
+
+fn reply(status : Int, body : String) -> VaultReply { VaultReply::{ status: status, body: body } }
+
+fn empty_page() -> VaultReply { reply(200, "{\"uses\":[]}") }
+
+fn valid_workspace(ws : String) -> Bool {
+  if ws.length() == 0 || ws.length() > 128 { return false }
+  for i in 0..<ws.length() {
+    let c = ws.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+  }
+  true
+}
+
+// The member door supplies the workspace and email from its verified viewer.
+// Session tokens belong to the agents door and do not authenticate a member.
+pub struct UsesQuery {
+  pub workspace : String
+  pub email : String
+  pub vault : String
+  pub limit : Int
+}
+
+fn string_field(r : js_json::JValue, name : String, value : String) -> Bool {
+  match r.get(name) {
+    Some(Str(units)) => js_json::units_eq(units, js_json::utf16_units(value))
+    _ => false
+  }
+}
+
+fn trimmed_title(raw : String) -> Option[String] {
+  let t = raw.trim()
+  if t == "" { None } else { Some(t) }
+}
+
+fn thread_given_title(row : Map[String, base_codec::Json]) -> Option[String] {
+  match trimmed_title(row_text(row, "title")) {
+    Some(t) => Some(t)
+    None => trimmed_title(row_text(row, "auto_title"))
+  }
+}
+
+let HOME_THREAD_TITLE_SQL : String =
+"SELECT t.title, t.auto_title FROM threads t INDEXED BY threads_home CROSS JOIN thread_sessions ts WHERE t.home = ?1 AND ts.thread = t.id AND ts.session = ?2 ORDER BY ts.joined_at DESC, ts.rowid DESC LIMIT 1"
+
+let SINGLE_MEMBERSHIP_SQL : String =
+"SELECT thread FROM thread_sessions WHERE session = ?1 LIMIT 2"
+
+// Resolve a session's chat title boundedly without scanning/sorting old memberships
+// (aligned with `senderTitleIfReady` + `given(thread)` in `station/src/sessions/messages.ts`):
+// 1) session's own home thread via `INDEXED BY threads_home CROSS JOIN thread_sessions` (starts at threads_home index, never scans historical thread_sessions_session),
+// 2) indexed `latest_thread_rows` when `latest_thread_meta.version = 1` and `latest_thread_scopes.complete = 1`,
+// 3) single-membership fast path (`SELECT thread FROM thread_sessions WHERE session = ?1 LIMIT 2`, then PK lookup on `threads` only when `length == 1`),
+// 4) title precedence: `threads.title` -> `threads.auto_title` -> `sessions.title` -> `session` key.
+// Returns `None` when the session does not exist (removed session).
+fn session_chat_title(db : sql_db::Db, session : String) -> Option[String] {
+  if session == "" { return None }
+  let (own_title, conv) = match db.first("SELECT title, conv FROM sessions WHERE key = ?1", [text(session)]) {
+    Ok(Some(row)) => (trimmed_title(row_text(row, "title")), row_text(row, "conv").trim())
+    Ok(None) => return None
+    Err(_) => {
+      // Minimal test schemas may omit `conv` or `title`; check `title` alone before treating as absent.
+      match db.first("SELECT title FROM sessions WHERE key = ?1", [text(session)]) {
+        Ok(Some(row)) => (trimmed_title(row_text(row, "title")), "")
+        _ => return None
+      }
+    }
+  }
+  let home_key = if conv != "" { conv } else { session }
+  let mut thread_title : Option[String] = None
+  let mut has_home = false
+  match db.first(HOME_THREAD_TITLE_SQL, [text(home_key), text(session)]) {
+    Ok(Some(row)) => {
+      has_home = true
+      thread_title = thread_given_title(row)
+    }
+    _ => ()
+  }
+  if !has_home {
+    match db.first(
+      "SELECT (SELECT version FROM latest_thread_meta WHERE id = 1) AS version, COALESCE((SELECT complete FROM latest_thread_scopes WHERE session = ?1), 0) AS ready",
+      [text(session)],
+    ) {
+      Ok(Some(meta)) => {
+        let ver = match meta.get("version") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+        let ready = match meta.get("ready") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+        if ver == 1 {
+          if ready == 1 {
+            match db.first(
+              "SELECT t.title, t.auto_title FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session = r.session AND m.thread = r.thread CROSS JOIN threads t ON t.id = r.thread WHERE r.session = ?1 ORDER BY r.has_last DESC, r.last_delivery DESC, r.joined_at DESC, r.member_rowid DESC LIMIT 1",
+              [text(session)],
+            ) {
+              Ok(Some(row)) => thread_title = thread_given_title(row)
+              _ => ()
+            }
+          } else {
+            // Bounded <= 1 raw membership check before touching `threads` so dangling rows neither scan nor misclassify as single-member.
+            match db.all(SINGLE_MEMBERSHIP_SQL, [text(session)]) {
+              Ok(rs) if rs.length() == 1 => match rs[0].get("thread") {
+                Some(tid) => match db.first("SELECT title, auto_title FROM threads WHERE id = ?1", [tid]) {
+                  Ok(Some(row)) => thread_title = thread_given_title(row)
+                  _ => ()
+                }
+                None => ()
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  match thread_title {
+    Some(t) => Some(t)
+    None => match own_title {
+      Some(s) => Some(s)
+      None => Some(session)
+    }
+  }
+}
+
+fn use_page(db : sql_db::Db, rows : Array[(String, String)], vault : String, owner : String) -> VaultReply {
+  let uses : Array[js_json::JValue] = []
+  let title_cache : Map[String, Option[String]] = Map::new()
+  for row in rows {
+    let (status, raw) = row
+    let r = match js_json::parse(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if !string_field(r, "vault", vault) || (vault == "plain" && !string_field(r, "owner", owner)) { continue }
+    let mut meta = false
+    for name in ["save", "describe", "remove", "browse", "cross"] {
+      match r.get(name) {
+        None | Some(Null) => ()
+        _ => meta = true
+      }
+    }
+    if meta { continue }
+    let sess = match r.get("session") {
+      Some(Str(units)) => js_json::text(units)
+      _ => ""
+    }
+    let title_val = if sess == "" {
+      js_json::JValue::Null
+    } else {
+      let cached = match title_cache.get(sess) {
+        Some(v) => v
+        None => {
+          let resolved = session_chat_title(db, sess)
+          title_cache.set(sess, resolved)
+          resolved
+        }
+      }
+      match cached {
+        Some(t) => js_json::JValue::Str(js_json::utf16_units(t))
+        None => js_json::JValue::Null
+      }
+    }
+    let fields : Array[(Array[Int], js_json::JValue)] = []
+    for key in ["item", "at", "session", "mode", "command"] {
+      fields.push((js_json::utf16_units(key), r.get(key).unwrap_or(js_json::JValue::Null)))
+    }
+    fields.push((js_json::utf16_units("chatTitle"), title_val))
+    fields.push((js_json::utf16_units("hosts"), js_json::JValue::Arr(js_json::jval_arr(r.get("hosts")))))
+    fields.push((js_json::utf16_units("denied"), js_json::JValue::Bool(status == "denied")))
+    uses.push(js_json::JValue::Obj(fields))
+  }
+  reply(200, "{\"uses\":" + js_json::stringify(js_json::JValue::Arr(uses)) + "}")
+}
+
+struct Prepare {
+  ws : String
+  done : Channel[Bool]
+}
+pub struct Read {
+  query : UsesQuery
+  cancel : host_runtime::CancelToken
+  result : ReplyTo
+}
+
+fn read_page(db : sql_db::Db, writer : Channel[Prepare], job : Read, stop : host_runtime::CancelToken) -> VaultReply {
+  let ask = job.query
+  let owner = jscase::lower(ask.email)
+  let q = builders_vault::UseRead::{
+    ws: base_codec::json_str(ask.workspace), vault: js_json::utf16_units(ask.vault),
+    owner: if ask.vault == "plain" { Some(js_json::utf16_units(owner)) } else { None },
+    limit: base_codec::json_int(ask.limit)
+  }
+  while !host_runtime::cancelled(stop) && !host_runtime::cancelled(job.cancel) {
+    match builders_vault::try_read_uses_with_status(db, q) {
+      Ok(Some(rows)) => return use_page(db, rows, ask.vault, owner)
+      Err(_) => return reply(500, "cannot read vault use history")
+      Ok(None) => {
+        let done : Channel[Bool] = Channel::new(1)
+        if !writer.send(Prepare::{ ws: ask.workspace, done: done }) || done.recv() != Some(true) {
+          return reply(500, "cannot prepare vault use history")
+        }
+      }
+    }
+  }
+  reply(499, "vault read cancelled")
+}

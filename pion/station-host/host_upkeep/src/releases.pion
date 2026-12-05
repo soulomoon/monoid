@@ -1,0 +1,192 @@
+import "proc"
+import "base_codec"
+import "host_runtime"
+import "host_mesh"
+import "station_cli"
+import "upkeep_routes_wire"
+import "station_common"
+
+extern "C" fn upkeep_private_dir(parent : Ptr, size : Ptr) -> Ptr
+extern "C" fn upkeep_download(url : Ptr, dest : Ptr, limit : Int64, sha : Ptr, connect_to : Ptr, wake : Int, timeout_ms : Int) -> Int
+extern "C" fn rmdir(path : Ptr) -> Int
+
+fn staging_dir(w : World) -> Result[String,String] {
+  let tmp = env_get(w,"TMPDIR").unwrap_or("/tmp")
+  let size = ptr_alloc(4L)
+  let ptr = upkeep_private_dir(tmp.as_cstr(),size)
+  let n = if ptr_is_null(ptr) { 0 } else { ptr_read_i32(size,0L) }
+  ptr_free(size)
+  if ptr_is_null(ptr) { return Err("cannot create release staging directory") }
+  let dir = bytes_from_ptr(ptr,n).to_string()
+  ptr_free(ptr)
+  Ok(dir)
+}
+
+// A request to the canonical cloud dials `entry` beside it (host_mesh cloud_entry.pion).
+fn download(w : World, token : host_runtime::CancelToken, entry : Result[Option[host_mesh::CloudEntry],String], url : String, path : String, size : Int64, sha : String, timeout_ms : Int) -> Result[Unit,String] {
+  fetch_file(w,token,url,host_mesh::connect_to_for(entry,url)?,path,size,sha,timeout_ms)
+}
+
+/// `url` into the new file `path` (at most `size` bytes; exactly those, of `sha`, where one is given), dialing
+/// `connect_to` (curl's CONNECT_TO, "": none) a second after the direct route or as soon as it fails.
+pub fn fetch_file(w : World, token : host_runtime::CancelToken, url : String, connect_to : String, path : String, size : Int64, sha : String, timeout_ms : Int) -> Result[Unit,String] {
+  let wake = host_runtime::subscribe(token)
+  if wake < 0 { return Err("cannot subscribe to release cancellation") }
+  let ok = !host_runtime::cancelled(token) && upkeep_download(url.as_cstr(),path.as_cstr(),size,sha.as_cstr(),connect_to.as_cstr(),wake,timeout_ms) == 1
+  host_runtime::unsubscribe(w,token,wake)
+  if host_runtime::cancelled(token) { return Err("release request cancelled") }
+  if ok { Ok(()) } else { Err("release download failed or did not match its signed size and SHA-256") }
+}
+
+// origin, channel and trusted keys come from the station configuration.
+// Only the target version is selected by the viewer.
+pub struct ReleaseSource {
+  pub origin : String
+  pub channel : String
+  pub platform : String
+  pub trusted : Map[String,String]
+  // `config.json`'s cloudEntry, which the feed and archives of the canonical cloud are dialed through too.
+  pub entry : Result[Option[host_mesh::CloudEntry],String]
+}
+
+pub fn ReleaseSource::feed(self : ReleaseSource, w : World, token : host_runtime::CancelToken) -> Result[base_codec::Json,String] {
+  let name = match self.channel { "stable" => "station"; "beta" => "station-beta"; _ => return Err("unknown station channel") }
+  let dir = staging_dir(w)?
+  let path = dir + "/feed.json"
+  let url = self.origin + "/releases/" + name + ".json"
+  let text = match download(w,token,self.entry,url,path,16777216L,"",15000) {
+    Ok(_) => fs_read(w,path)
+    Err(e) => Err(e)
+  }
+  let _ = fs_remove(w,path)
+  let _ = rmdir(dir.as_cstr())
+  match base_codec::json_parse(text?) {
+    Ok(j) => Ok(j)
+    Err(_) => Err("invalid station release feed")
+  }
+}
+
+pub fn check_release(w : World, source : ReleaseSource, token : host_runtime::CancelToken) -> Result[station_cli::SignedRelease,String] {
+  station_cli::verify_feed(source.feed(w,token)?,source.trusted)
+}
+
+// A plan can only be built from an older, signed entry for this exact machine.
+pub struct BackPlan {
+  source : ReleaseSource
+  build : station_cli::ReleaseBuild
+  url : String
+  script : String
+  lang : String
+  app : String
+  feed : base_codec::Json
+  current : Int64
+  pub version : String
+}
+
+pub fn plan_back(w : World, source : ReleaseSource, token : host_runtime::CancelToken, app : String, version : String, lang : String) -> Result[BackPlan,String] {
+  if fs_exists(w,app + "/OVERRIDE") { return Err("remove the local OVERRIDE before rolling back") }
+  if lang != "en" && lang != "zh" { return Err("unknown installer language") }
+  let current = match station_cli::version_build(Some("0.1." + fs_read(w,app + "/BUILD")?.trim())) {
+    Some(b) => b
+    None => return Err("cannot determine the running station build")
+  }
+  let feed = source.feed(w,token)?
+  let (releases,_) = station_cli::earlier_in(feed,source.trusted)
+  for release in releases {
+    if release.version != version { continue }
+    if release.build >= current { return Err("target must be older than the running station") }
+    let build = station_cli::expected_build(release,Some(source.platform))?
+    let script = app + "/bin/install." + lang + ".sh"
+    if !fs_exists(w,script) { return Err("this release lacks the bundled installer") }
+    let url = source.origin + "/releases/station/archive/" + source.channel + "/" +
+    release.build.to_string() + "-" + build.sha256 + "-" + source.platform + ".tar.gz"
+    return Ok(BackPlan::{ app:app,current:current,feed:feed,source:source, build:build, url:url, script:script, lang:lang, version:version })
+  }
+  Err("no signed earlier release matches the requested version")
+}
+
+pub fn take_archive(w : World, plan : BackPlan, token : host_runtime::CancelToken) -> Result[String,String] {
+  let dir = staging_dir(w)?
+  let file = dir + "/stillfail.tar.gz"
+  match download(w,token,plan.source.entry,plan.url,file,plan.build.size,plan.build.sha256,600000) {
+    Ok(_) => Ok(file)
+    Err(e) => {
+      let _ = fs_remove(w,file)
+      let _ = rmdir(dir.as_cstr())
+      Err(e)
+    }
+  }
+}
+
+// The installer replaces the release it lives in. Copy it to run/ and pass the
+// already verified archive only to this child. The launcher process survives
+// the old station exiting, and leaves its status for the new station.
+pub fn install_back(w : World, data : String, plan : BackPlan, token : host_runtime::CancelToken) -> Result[Unit,String] {
+  let archive = take_archive(w,plan,token)?
+  let result = launch_back(w,data,plan,archive,token)
+  if result.is_err() {
+    let _ = fs_remove(w,archive)
+    let dir = archive.slice(0,archive.length() - "/stillfail.tar.gz".length())
+    let _ = rmdir(dir.as_cstr())
+  }
+  result
+}
+
+fn launch_back(w : World, data : String, plan : BackPlan, archive : String, token : host_runtime::CancelToken) -> Result[Unit,String] {
+  let dir = data + "/run"
+  if !fs_mkdir_p(w,dir) { return Err("cannot create station run directory") }
+  let opts = proc::spawn_options()
+  opts.env_set.set("STILLFAIL_ARCHIVE",archive)
+  opts.env_set.set("STILLFAIL_ORIGIN",plan.source.origin)
+  opts.env_set.set("STILLFAIL_CHANNEL",plan.source.channel)
+  opts.env_set.set("STILLFAIL_RELEASE_SHA256",plan.build.sha256)
+  opts.env_set.set("STILLFAIL_NODE_SHA256",plan.build.node_sha256)
+  opts.env_set.set("STILLFAIL_INSTALL_LANG",plan.lang)
+  opts.env_set.set("STILLFAIL_DATA",data)
+  opts.env_unset.push("STILLFAIL_INSTALLER_HANDED")
+  if host_runtime::cancelled(token) { return Err("rollback cancelled") }
+  let current = "0.1." + plan.current.to_string()
+  let started = upkeep_routes_wire::UpdateStarted::{at:clock_now_ms(w),from:current}.to_json()
+  let held = hold_auto(w,data,current)?
+  // The background supervisor owns fd 9 through the last status write.
+  // Close it for the installer, which can spawn the next long-lived station.
+  let shell = "set -eu\numask 077\nexec 9>\"$2/update.lock\"\nif command -v flock >/dev/null 2>&1; then flock -n 9 || exit 75; else perl -MFcntl=:flock -e 'my $f; open($f, q(>&=), 9) && flock($f, LOCK_EX|LOCK_NB) or exit 75'; fi\n" +
+  "test ! -e \"$3/OVERRIDE\" && test \"$(cat \"$3/BUILD\")\" = \"$4\" || exit 76\n" +
+  "cp -- \"$1\" \"$2/install.sh.writing\" && mv -f -- \"$2/install.sh.writing\" \"$2/install.sh\"\n" +
+  "rm -f -- \"$2/update.exit\" \"$2/update.step\"\nprintf '%s' \"$5\" > \"$2/update.started.writing\" && mv -- \"$2/update.started.writing\" \"$2/update.started\"\n" +
+  "( set +e; sh \"$2/install.sh\" 9>&-; rc=$?; printf '%s\\n' \"$rc\" > \"$2/update.exit.writing\" && mv -- \"$2/update.exit.writing\" \"$2/update.exit\" ) > \"$2/update.log\" 2>&1 < /dev/null &"
+  let child = match proc::child_spawn(w,["/bin/sh","-c",shell,"sh",plan.script,dir,plan.app,plan.current.to_string(),started],opts) {
+    Ok(child) => child
+    Err(e) => { if held { undo_hold(w,data,current)? }; return Err(e) }
+  }
+  let status = proc::child_wait(w,child)
+  proc::child_close(w,child)
+  match status {
+    Ok(Exited(0)) => Ok(())
+    _ => { if held { undo_hold(w,data,current)? }; Err("could not start the bundled installer") }
+  }
+}
+
+fn hold_auto(w : World,data : String,version : String) -> Result[Bool,String] {
+  let held : Array[Bool] = []
+  update_config(w,data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    if station_common::json_bool_field(base_codec::json_obj(fields),"autoUpdate") != Some(true) { return Ok(false) }
+    base_codec::json_obj_set(fields,"autoUpdate",base_codec::json_bool(false))
+    base_codec::json_obj_set(fields,"autoUpdateAfter",base_codec::json_str(version))
+    held.push(true)
+    Ok(true)
+  })?
+  Ok(held.length() > 0)
+}
+
+fn undo_hold(w : World,data : String,version : String) -> Result[Unit,String] {
+  update_config(w,data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    if station_common::json_str_field(base_codec::json_obj(fields),"autoUpdateAfter") != Some(version) { return Ok(false) }
+    let kept : Array[(String,base_codec::Json)] = []
+    for field in fields { let (k,_) = field; if k != "autoUpdateAfter" { kept.push(field) } }
+    base_codec::json_obj_set(kept,"autoUpdate",base_codec::json_bool(true))
+    fields.clear()
+    for kv in kept { fields.push(kv) }
+    Ok(true)
+  })
+}

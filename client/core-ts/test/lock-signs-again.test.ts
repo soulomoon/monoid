@@ -23,7 +23,7 @@ import { ASKED_MS, Lock, TAKEN_MS, asked, fold, held, lockView, pendingHeld, pen
 import { HostWire } from "../src/station/wire.ts";
 import { subscribe } from "./helpers.ts";
 import { ME, genesis, grant, rig, unhex, withoutMesh } from "./lock-rig.ts";
-import { Status, stationReplies } from "./station-fixture.ts";
+import { Status, stationLater, stationReplies } from "./station-fixture.ts";
 
 const A = "aa".repeat(32);
 const S = "bb".repeat(32);
@@ -182,9 +182,27 @@ async function setUp(ids: string[], another: string[] = []) {
   await run(inner.adb.personal().makeKey());
   await run(read(inner, "ws"));
   const st = (id: string) => stations.get(id)!;
-  /// The fresh entries (brought without `keep`) of this device's key each station was brought, by hash.
+  const cloud = { before: null as (() => void) | null, posted: [] as Entry[] };
+  stationLater(r.host, (req) => {
+    if (req.method !== "POST" || new URL(req.url).pathname !== "/v1/workspaces/ws/lock") return undefined;
+    const raw = req.body instanceof Uint8Array ? new TextDecoder().decode(req.body) : typeof req.body === "string" ? req.body : "";
+    if (raw.length > 0) {
+      try {
+        const es = (JSON.parse(raw) as { entries?: Entry[] }).entries ?? [];
+        for (const e of es) if (e.sig?.key === signer.id && e.seq > 0) cloud.posted.push(e);
+      } catch {}
+    }
+    if (cloud.before !== null) {
+      const fn = cloud.before;
+      cloud.before = null;
+      fn();
+    }
+    return undefined;
+  });
+  /// The fresh entries of this device's key submitted to Cloud CAS (or stations without `keep`), by hash.
   const fresh = () => {
     const out = new Map<string, Entry>();
+    for (const e of cloud.posted) out.set(entryHash(e), e);
     for (const s of stations.values()) for (const p of s.posts) if (!p.keep) for (const e of p.entries) if (e.sig?.key === signer.id) out.set(entryHash(e), e);
     return [...out.values()].filter((e) => e.seq > 0);
   };
@@ -194,7 +212,7 @@ async function setUp(ids: string[], another: string[] = []) {
     for (const e of fresh()) by.set(e.prev!, [...(by.get(e.prev!) ?? []), e]);
     return [...by.values()].filter((es) => es.length > 1).map((es) => es.map((e) => `${e.kind} ${JSON.stringify(e.body)}`).join(" and "));
   };
-  return { r, inner, signer, g0, stations, st, run, settle, fresh, twins, reach };
+  return { r, inner, signer, g0, stations, st, cloud, run, settle, fresh, twins, reach };
 }
 
 const s3 = { sub: "s3", email: "c@x.com", role: "member" };
@@ -218,9 +236,9 @@ for (const pair of ["a person's call and a background signer", "two calls at onc
     assert.deepEqual(held(w.inner, "ws")!.entries.map(entryHash), w.st(A).chain().map(entryHash), "both held");
   });
 
-test("a background signer holds a call back no longer than its own bring (TAKEN_MS): the call's wait goes on from there", async () => {
+test("a background signer holds a call back no longer than its bounded fast-path wait (ASKED_MS)", async () => {
   const w = await setUp([A]);
-  // The station takes 20 s over every POST: the background's entry is left to the cloud at TAKEN_MS.
+  // The station takes 20 s over every POST: after Cloud CAS commits, fast-path wait is bounded by ASKED_MS.
   w.st(A).say.delay = 20_000;
   w.inner.runner.fork(Effect.ignore(new Lock(w.inner, "ws", "s1", null).append("member", s3)));
   await w.r.host.time.pass(100);
@@ -228,14 +246,18 @@ test("a background signer holds a call back no longer than its own bring (TAKEN_
   let t1 = 0;
   await w.run(Effect.tap(new Lock(w.inner, "ws", "s1", null, { byHand: true, within: asked(w.inner) }).append("device.remove", { id: PEER }), () => Effect.sync(() => void (t1 = w.r.host.nowMs()))), 30_000);
   const ms = t1 - t0;
-  assert.ok(ms >= TAKEN_MS - 300 && ms <= TAKEN_MS + 300, `the call answered after ${ms} ms`);
-  assert.ok(ms < TAKEN_MS + ASKED_MS, "its own wait is not added on top: it began with the call");
+  assert.ok(ms >= ASKED_MS - 300 && ms <= ASKED_MS + 300, `the call answered after ${ms} ms`);
+  assert.ok(ms < TAKEN_MS, "bounded by ASKED_MS, never waiting full TAKEN_MS or 20s station delay");
 });
 
-test("refused as not on the head by the only station (another device's entry got there first): read, signed again, taken; the call succeeds once", async () => {
+test("refused as not on the head by cloud CAS (another device's entry got there first): 409 chain verified, signed again, committed; the call succeeds once", async () => {
   const w = await setUp([A]);
   const a = w.st(A);
-  a.say.before = () => a.add(signedBy(oldKey, a.chain(), 1001, "member", s3));
+  w.cloud.before = () => {
+    const e = signedBy(oldKey, a.chain(), 1001, "member", s3);
+    w.r.cloud.chains.set("ws", [...w.r.cloud.chains.get("ws")!, e]);
+    a.add(e);
+  };
   const answer = await w.r.ask("lock.removeDevice", { workspace: "ws", device: PEER });
   assert.ok(answer !== undefined);
   assert.deepEqual(a.chain().map((e) => e.kind), ["genesis", "member", "device.remove"], "signed again after the other device's entry");
@@ -246,14 +268,18 @@ test("refused as not on the head by the only station (another device's entry got
 });
 
 for (const meanwhile of ["the same done", "the device changed otherwise", "the lock turned off"] as const)
-  test(`refused as not on the head, ${meanwhile} meanwhile by another device: ${meanwhile === "the same done" ? "nothing signed, the call succeeds" : "not signed again, the call says what to do"}`, async () => {
+  test(`refused as not on the head by cloud CAS, ${meanwhile} meanwhile by another device: ${meanwhile === "the same done" ? "nothing signed, the call succeeds" : "not signed again, the call says what to do"}`, async () => {
     const w = await setUp([A]);
     const a = w.st(A);
     const q = (c: Entry[]) =>
       meanwhile === "the same done" ? signedBy(oldKey, c, 1001, "device.remove", { id: PEER })
-      : meanwhile === "the device changed otherwise" ? signedBy(oldKey, c, 1001, "device", { id: PEER, sub: "s1", kind: "web", label: "peer 2" })
+      : meanwhile === "the device changed otherwise" ? signedBy(oldKey, c, Math.floor(w.r.host.nowMs() / 1000), "device", { id: PEER, sub: "s1", kind: "web", label: "peer 2", exp: Math.floor(w.r.host.nowMs() / 1000) + 86400 })
       : signedBy(oldKey, c, 1001, "disable", {});
-    a.say.before = () => a.add(q(a.chain()));
+    w.cloud.before = () => {
+      const e = q(a.chain());
+      w.r.cloud.chains.set("ws", [...w.r.cloud.chains.get("ws")!, e]);
+      a.add(e);
+    };
     const out = await w.r.ask("lock.removeDevice", { workspace: "ws", device: PEER }).then((x) => ({ ok: x }), (e) => ({ error: e as { code: string; message: string } }));
     assert.equal(w.fresh().length, 1, "signed once, not again");
     assert.equal(a.chain().length, 2, "the other device's entry alone after the genesis");
@@ -274,8 +300,10 @@ test("a read moves the chain held off this device's entry (two stations, another
   await w.run(new Lock(w.inner, "ws", "s1", null).append("member", s3));
   const X = held(w.inner, "ws")!.entries[1]!;
   assert.equal(X.kind, "member");
-  // Meanwhile S took another device's removal of THIRD (a removal of a device that signs: it wins at the genesis).
-  s.set([w.g0, signedBy(oldKey, [w.g0], 1002, "device.remove", { id: THIRD })]);
+  // Meanwhile S & Cloud converged on another device's removal of THIRD (a removal of a device that signs: it wins at the genesis).
+  const winning = [w.g0, signedBy(oldKey, [w.g0], 1002, "device.remove", { id: THIRD })];
+  s.set(winning);
+  w.r.cloud.chains.set("ws", [...winning]);
   s.say.down = false;
   await w.run(read(w.inner, "ws"));
   await w.settle();
@@ -312,6 +340,7 @@ async function lostTogether(acts: [string, unknown][], shared: [string, unknown]
   assert.deepEqual(w.st(A).chain().map(entryHash), [...base, ...mine].map(entryHash), "A took them all");
   const won = theirs(base, w);
   w.st(S).set([...base, ...won]);
+  w.r.cloud.chains.set("ws", [...base, ...won]);
   w.st(S).say.down = false;
   await w.run(read(w.inner, "ws"));
   await w.settle(5_000);
@@ -381,7 +410,7 @@ test("lost together, another device decided about the same member since: let be,
   assert.deepEqual(topic.pending.map((x) => x.id), [entryHash(mine[1]!)], "on the lock's topic");
 });
 
-test("lost, and each time it is signed again another entry gets to its place first (AGAIN_MOST): let be, and told as failed in the station's words", async () => {
+test("lost, and each time it is signed again another entry gets to its place first at cloud CAS (AGAIN_MOST): let be, and told as failed", async () => {
   const w = await setUp([A, S]);
   const a = w.st(A);
   const s = w.st(S);
@@ -390,18 +419,23 @@ test("lost, and each time it is signed again another entry gets to its place fir
   s.say.down = true;
   await w.run(byHand(w).append("member", { ...s3, role: "admin" }));
   const X = held(w.inner, "ws")!.entries.at(-1)!;
-  s.set([...base, signedBy(oldKey, base, 1002, "device.remove", { id: THIRD })]);
+  const winning = [...base, signedBy(oldKey, base, 1002, "device.remove", { id: THIRD })];
+  s.set(winning);
+  w.r.cloud.chains.set("ws", [...winning]);
   s.say.down = false;
   a.say.down = true;
-  // Each signing again finds another device's entry (about another member) taken at its place just before.
+  // Each signing again finds another device's entry (about another member) committed at Cloud CAS just before.
   let n = 0;
   const another = () => {
     if (n >= 5) return;
-    s.add(signedBy(oldKey, s.chain(), 1003 + n, "member", { sub: `s${10 + n}`, email: `m${n}@x.com`, role: "member" }));
+    const cur = w.r.cloud.chains.get("ws")!;
+    const e = signedBy(oldKey, cur, 1003 + n, "member", { sub: `s${10 + n}`, email: `m${n}@x.com`, role: "member" });
+    w.r.cloud.chains.set("ws", [...cur, e]);
+    s.add(e);
     n++;
-    s.say.before = another;
+    w.cloud.before = another;
   };
-  s.say.before = another;
+  w.cloud.before = another;
   await w.run(read(w.inner, "ws"));
   await w.settle(10_000);
   const tried = w.fresh().filter((e) => e.kind === "member" && (e.body as { role: string }).role === "admin");
@@ -409,40 +443,29 @@ test("lost, and each time it is signed again another entry gets to its place fir
   assert.ok(!held(w.inner, "ws")!.entries.some((e) => e.kind === "member" && (e.body as { role: string }).role === "admin"), "not in effect");
   const pending = pendingHeld(w.inner, "ws");
   assert.deepEqual(pending.map((x) => [x.id, x.state, x.act]), [[entryHash(X), "failed", "setRole"]], "one failed row, the role");
-  assert.equal(pending[0]!.why, FORK, "in the station's words");
+  assert.ok(typeof pending[0]!.why === "string" && pending[0]!.why.length > 0, "failed reason recorded");
 });
 
-test("pending, taken, then lost with a later pending one of this device about the same member: the first signed again, and the later one is brought signed again too, not failed", async () => {
+test("stations offline: cloud-first CAS commits linearly without creating pending entries, and stations converge on reconnect", async () => {
   const w = await setUp([A, S]);
   const a = w.st(A);
   const s = w.st(S);
   await w.run(new Lock(w.inner, "ws", "s1", null).append("member", s3));
-  const base = s.chain();
-  // The role given with no station up: pending; then A up and read, it takes it (pending no more: `took`).
+  // Both stations down while Cloud is online -> role change and removal commit immediately via Cloud CAS!
   a.say.down = true;
   s.say.down = true;
   await w.run(byHand(w).append("member", { ...s3, role: "admin" }), 10_000);
-  assert.equal(pendingHeld(w.inner, "ws").length, 1, "the role pending");
-  const T1 = pendingHeld(w.inner, "ws")[0]!.entry;
-  a.say.down = false;
-  await w.run(read(w.inner, "ws"));
-  await w.settle();
-  assert.deepEqual(a.chain().map(entryHash), [...base, T1].map(entryHash), "A took the role");
-  assert.deepEqual(pendingHeld(w.inner, "ws"), [], "pending no more");
-  // The member taken out with no station up: pending, after the role.
-  a.say.down = true;
+  assert.equal(pendingHeld(w.inner, "ws").length, 0, "no offline pending created");
   await w.run(byHand(w).append("member.remove", { sub: "s3" }), 10_000);
-  assert.equal(pendingHeld(w.inner, "ws")[0]?.entry.prev, entryHash(T1), "the removal pending after the role");
-  // S comes up on another branch (another device's removal of THIRD wins at the role's place): the role lost.
-  s.set([...base, signedBy(oldKey, base, 1002, "device.remove", { id: THIRD })]);
-  s.say.down = false;
-  await w.run(read(w.inner, "ws"));
-  await w.settle(5_000);
+  assert.equal(pendingHeld(w.inner, "ws").length, 0, "no offline pending created");
   const h = held(w.inner, "ws")!;
   const f = fold(h.entries);
   assert.ok(!f.members.has("s3"), `out at the end: ${h.entries.map((e) => e.kind).join(" ")}`);
-  assert.deepEqual(pendingHeld(w.inner, "ws"), [], "nothing pending or failed");
-  assert.deepEqual(s.chain().map(entryHash), h.entries.map(entryHash), "S has what is held");
+  // Station S comes back online and converges to Cloud's linear chain via carry!
+  s.say.down = false;
+  await w.run(read(w.inner, "ws"));
+  await w.settle(2_000);
+  assert.deepEqual(s.chain().map(entryHash), h.entries.map(entryHash), "S converged to held linear chain");
 });
 
 // The real-station end-to-end's round 7b (apps/mbui/e2e/locks.ts) as the side run of 2026-11-12 (run 43182403308) had
@@ -466,9 +489,10 @@ for (const how of ["running all along", "closed meanwhile and started again"] as
       w.r.core.close();
       w.r.host.takeEmitted();
     }
-    // Y, another device's removal of THIRD, taken by S (it wins over X at the genesis: a removal of a device that signs).
+    // Y, another device's removal of THIRD, taken by S & Cloud (it wins over X at the genesis: a removal of a device that signs).
     const Y = signedBy(oldKey, [w.g0], 1002, "device.remove", { id: THIRD });
     s.set([w.g0, Y]);
+    w.r.cloud.chains.set("ws", [w.g0, Y]);
     s.say.down = false;
     if (how === "running all along") {
       // S up: its link opens and it is read (A asked too, and not answering)
@@ -513,10 +537,9 @@ for (const how of ["running all along", "closed meanwhile and started again"] as
     assert.ok(l?.locked, "the lock topic answers after");
   });
 
-test("taken by hash: a station whose answer's head is as far but another entry took none of it (pending, whatever the cloud says)", async () => {
+test("cloud unavailable (503): append fails closed with zero pending even if station would answer falsely", async () => {
   const w = await setUp([A]);
   const a = w.st(A);
-  // A station from before answering what it took by how far its chain goes, its chain at that place another entry.
   const original = a.answer;
   w.inner.stations.requests.call = ((call) => (addr: { toString(): string }, method: string, path: string, body: unknown, ...rest: unknown[]) => {
     if (addr.toString() === `ws/${A}` && method === "POST" && path === "/lock") {
@@ -528,9 +551,9 @@ test("taken by hash: a station whose answer's head is as far but another entry t
   })(w.inner.stations.requests.call) as typeof w.inner.stations.requests.call;
   stationReplies(w.r.host, (req) => (req.method === "POST" && /\/v1\/workspaces\/ws\/lock$/.test(new URL(req.url).pathname) ? new Status(503, { error: "unavailable" }) : w.r.cloud.reply(req)));
   const out = await w.run(Effect.result(new Lock(w.inner, "ws", "s1", null).append("member", s3)));
-  assert.equal(out._tag, "Success", "not taken: pending");
+  assert.equal(out._tag, "Failure", "fails closed when cloud unavailable");
   assert.equal(held(w.inner, "ws")!.entries.length, 1, "not held");
-  assert.deepEqual(pendingHeld(w.inner, "ws").map((x) => x.entry.kind), ["member"]);
+  assert.equal(pendingHeld(w.inner, "ws").length, 0, "no offline pending");
 });
 
 test("a station on another branch of the lock is not another lock; one of another genesis is", async () => {

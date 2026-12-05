@@ -17,7 +17,7 @@ import { hearLines, type Line } from "../src/ops/log.ts";
 import { type Env, type Found, howToInstallSoon, howToUpdateSoon, findCommandSoon, ownNode, pinNpmVersion, run, runLines, Unable, kindCommand, kindPackage } from "../src/updates/runtimes.ts";
 import { hold } from "../src/updates/holds.ts";
 import { Updates, type UpdatesOptions } from "../src/updates/updates.ts";
-import { versionTools } from "../src/tools/version.ts";
+import { VERSION_TOOL, versionTools } from "../src/tools/version.ts";
 import { WINDOWS, platform as machine } from "../src/platform/index.ts";
 import { windowsUpdateScript, wingetPackage } from "../src/platform/windows.ts";
 import {
@@ -1467,6 +1467,10 @@ describe("going back to a release before the one the station runs", { skip: WIND
     await assert.rejects(tool!.run("s", { action: "back" }), /to: a version list names in earlier/);
     await assert.rejects(tool!.run("s", { action: "back", to: "0.1.1250" }), (e: Error) => e.message === tr("en", "station.updates.backUnknown", { version: "0.1.1250" }));
     await assert.rejects(tool!.run("s", { action: "other" }), /action: list, update, back or wait/);
+    // Left out or empty, action lists.
+    assert.deepEqual(JSON.parse(await tool!.run("s", {})), listed);
+    assert.deepEqual(JSON.parse(await tool!.run("s", { action: "" })), listed);
+    assert.equal("required" in VERSION_TOOL.inputSchema, false);
     const started = JSON.parse(await tool!.run("s", { action: "back", to: "0.1.1290" }));
     assert.equal(started.started, true);
     await until("ended", () => station(c.updates).state !== "updating", t.signal);

@@ -1,4 +1,4 @@
-// The steps src/store/session-counts.ts built its lookup by before the MoonBit builder took them over, kept to compare
+// The steps src/store/session-counts.ts built its lookup by before the reader's builder took them over, kept to compare
 // the program with: the station has no step in TypeScript to fall back to. What it still runs is src/store/session-
 // counts.ts's.
 import type { DatabaseSync } from "node:sqlite";

@@ -56,6 +56,7 @@ extern void bsh_call(
     int32_t has);
 extern void *bsh_ask(const char *op_cstr, const uint8_t *json_ptr, int64_t json_len, int64_t *out_len);
 extern int32_t bsh_screen_ack(double call, double ts);
+extern int32_t bsh_screen_ack_wait(double call, double ts, uint32_t wait_us);
 extern int32_t bsh_screen_input(double call, const uint8_t *json, size_t len);
 extern int64_t bsh_now(void);
 extern void *bsh_random(int32_t n);
@@ -92,6 +93,7 @@ static mock_shell_t *g_last_mock_shell = NULL;
 static atomic_int g_started = 0;
 static atomic_int g_stopped = 0;
 static atomic_llong g_acks_seen = 0;
+static atomic_llong g_ack_waits_seen = 0;
 static atomic_llong g_inputs_seen = 0;
 static int g_wake_count = 0;
 static int g_external_handle = 42;
@@ -226,6 +228,17 @@ uint8_t sf_shell_screen_ack(const void *shell, uint64_t call, double ts) {
     return 1;
 }
 
+uint8_t sf_shell_screen_ack_wait(const void *shell, uint64_t call, double ts, uint32_t wait_us) {
+    mock_shell_t *m = live(shell);
+    atomic_fetch_add(&m->inside, 1);
+    sched_yield();
+    CHECK(live(shell) == m);
+    CHECK(call < 1000 && ts == (double)call + 0.5 && wait_us == (uint32_t)(call * 10 + 7));
+    atomic_fetch_add(&g_ack_waits_seen, 1);
+    atomic_fetch_sub(&m->inside, 1);
+    return 1;
+}
+
 uint8_t sf_shell_screen_input(const void *shell, uint64_t call, const uint8_t *json, size_t len) {
     mock_shell_t *m = live(shell);
     atomic_fetch_add(&m->inside, 1);
@@ -306,6 +319,7 @@ static void test_basics(void) {
     CHECK(none != NULL && none_len > 0 && memcmp(none, "{\"error\"", 8) == 0);
     bsh_free(none);
     CHECK(bsh_screen_ack(1, 1.5) == 0);
+    CHECK(bsh_screen_ack_wait(1, 1.5, 17) == 0);
     CHECK(bsh_screen_input(1, (const uint8_t *)"{\"k\":1}", 7) == 0);
 }
 
@@ -694,22 +708,28 @@ static void test_wake_unregister(void) {
 
 static atomic_int g_screen_go = 0;
 static atomic_llong g_acks_ok = 0;
+static atomic_llong g_ack_waits_ok = 0;
 static atomic_llong g_inputs_ok = 0;
 static atomic_int g_hammers_done = 0;
 
-// Each hammer keeps going until SCREEN_ROUNDS acks and SCREEN_ROUNDS inputs of its own got through.
+// Each hammer keeps going until SCREEN_ROUNDS acks, ack_waits, and inputs of its own got through.
 static void *screen_hammer(void *arg) {
     (void)arg;
     while (!atomic_load(&g_screen_go)) {
         sched_yield();
     }
     int acks = 0;
+    int ack_waits = 0;
     int inputs = 0;
-    for (int i = 0; acks < SCREEN_ROUNDS || inputs < SCREEN_ROUNDS; i++) {
+    for (int i = 0; acks < SCREEN_ROUNDS || ack_waits < SCREEN_ROUNDS || inputs < SCREEN_ROUNDS; i++) {
         double call = (double)(i % 1000);
         if (acks < SCREEN_ROUNDS && bsh_screen_ack(call, call + 0.5)) {
             acks++;
             atomic_fetch_add(&g_acks_ok, 1);
+        }
+        if (ack_waits < SCREEN_ROUNDS && bsh_screen_ack_wait(call, call + 0.5, (uint32_t)((i % 1000) * 10 + 7))) {
+            ack_waits++;
+            atomic_fetch_add(&g_ack_waits_ok, 1);
         }
         if (inputs < SCREEN_ROUNDS && bsh_screen_input(call, (const uint8_t *)"{\"k\":1}", 7)) {
             inputs++;
@@ -723,13 +743,18 @@ static void *screen_hammer(void *arg) {
 static void test_screen_ops_across_restarts(void) {
     CHECK(bsh_screen_ack(-1, 0) == 0);
     CHECK(bsh_screen_ack(1.5, 0) == 0);
+    CHECK(bsh_screen_ack_wait(-1, 0, 12) == 0);
+    CHECK(bsh_screen_ack_wait(1.5, 0, 12) == 0);
     CHECK(bsh_screen_input(1, NULL, 3) == 0);
     long long acks_before = atomic_load(&g_acks_seen);
+    long long ack_waits_before = atomic_load(&g_ack_waits_seen);
     long long inputs_before = atomic_load(&g_inputs_seen);
     CHECK(bsh_start("/tmp/shell_pion_abi_test") == 1);
     CHECK(bsh_screen_ack(3, 3.5) == 1);
+    CHECK(bsh_screen_ack_wait(3, 3.5, 37) == 1);
     CHECK(bsh_screen_input(3, (const uint8_t *)"{\"k\":1}", 7) == 1);
     atomic_fetch_add(&g_acks_ok, 1);
+    atomic_fetch_add(&g_ack_waits_ok, 1);
     atomic_fetch_add(&g_inputs_ok, 1);
 
     pthread_t t[SCREEN_THREADS];
@@ -744,9 +769,9 @@ static void test_screen_ops_across_restarts(void) {
         sched_yield();
         CHECK(bsh_start("/tmp/shell_pion_abi_test") == 1);
         // Let each shell take a few ops before it is stopped again.
-        long long seen = atomic_load(&g_acks_ok) + atomic_load(&g_inputs_ok);
+        long long seen = atomic_load(&g_acks_ok) + atomic_load(&g_ack_waits_ok) + atomic_load(&g_inputs_ok);
         while (atomic_load(&g_hammers_done) < SCREEN_THREADS &&
-               atomic_load(&g_acks_ok) + atomic_load(&g_inputs_ok) < seen + 8) {
+               atomic_load(&g_acks_ok) + atomic_load(&g_ack_waits_ok) + atomic_load(&g_inputs_ok) < seen + 8) {
             sched_yield();
         }
         restarts++;
@@ -756,13 +781,16 @@ static void test_screen_ops_across_restarts(void) {
     }
     bsh_stop();
     CHECK(atomic_load(&g_acks_seen) - acks_before == atomic_load(&g_acks_ok));
+    CHECK(atomic_load(&g_ack_waits_seen) - ack_waits_before == atomic_load(&g_ack_waits_ok));
     CHECK(atomic_load(&g_inputs_seen) - inputs_before == atomic_load(&g_inputs_ok));
     CHECK(atomic_load(&g_acks_ok) == 1 + SCREEN_THREADS * SCREEN_ROUNDS);
+    CHECK(atomic_load(&g_ack_waits_ok) == 1 + SCREEN_THREADS * SCREEN_ROUNDS);
     CHECK(atomic_load(&g_inputs_ok) == 1 + SCREEN_THREADS * SCREEN_ROUNDS);
     CHECK(atomic_load(&g_started) == atomic_load(&g_stopped));
     printf(
-        "shell_abi_test: screen ops %lld acks / %lld inputs delivered across %d restarts\n",
+        "shell_abi_test: screen ops %lld acks / %lld ack_waits / %lld inputs delivered across %d restarts\n",
         (long long)atomic_load(&g_acks_ok),
+        (long long)atomic_load(&g_ack_waits_ok),
         (long long)atomic_load(&g_inputs_ok),
         restarts);
 }

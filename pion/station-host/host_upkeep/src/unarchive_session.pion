@@ -1,0 +1,178 @@
+import "host_runtime"
+import "host_native"
+import "base_codec"
+import "builders_core"
+import "locate"
+import "sql_db"
+import "station_conv"
+import "station_sys"
+
+// A session shown again by hand (store.ts `#setArchived(key, false, MANUAL)` with lifecycle.ts `archiveBy`): it and the
+// owned members of its conversation unarchived and shown now, the home chat of its conversation shown, its birth threads
+// settled. What it touched: the sessions, the threads (for the streams), and the sessions that lead it.
+pub struct Shown {
+  pub sessions : Array[String]
+  pub threads : Array[Int64]
+  pub leaders : Array[String]
+}
+
+let UNARCHIVE_SESSION_SQL : String = "UPDATE sessions SET archived_at = NULL, archived_by = NULL, shown_at = COALESCE(?1, shown_at) WHERE key IN (SELECT ?2 UNION SELECT key FROM sessions WHERE key = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?2), ?2) AND " + station_conv::owned_ws_sql + " UNION SELECT key FROM sessions INDEXED BY sessions_conv WHERE conv = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?2), ?2) AND " + station_conv::owned_ws_sql + ") RETURNING key, conv, (SELECT json_group_array(parent) FROM opened_chats WHERE child_station = '' AND child = sessions.key AND parent_station = '' AND led = 1) AS leaders"
+
+fn push_new_str(xs : Array[String], x : String) -> Unit { if x != "" && !xs.contains(x) { xs.push(x) } }
+
+fn push_new_id(xs : Array[Int64], x : Int64) -> Unit { if !xs.contains(x) { xs.push(x) } }
+
+fn row_text(r : Map[String,base_codec::Json], k : String) -> String {
+  match r.get(k) { Some(Str(s)) => s; _ => "" }
+}
+
+fn row_id(v : base_codec::Json) -> Option[Int64] {
+  match v { Num(n,_) => Some(n.to_int64()); _ => None }
+}
+
+// The store's write (the sessions actor's, the store's one writer), in one transaction.
+pub fn show_session(db : sql_db::Db, key : String, now : Int64) -> Result[Shown,sql_db::SqlError] {
+  db.tx(fn(t : sql_db::Db) -> Result[Shown,sql_db::SqlError] {
+    let rows = t.all(UNARCHIVE_SESSION_SQL,[sql_db::int64_to_json(now),base_codec::json_str(key)])?
+    let targets : Array[String] = []
+    let leaders : Array[String] = []
+    let mut anchor = ""
+    for r in rows {
+      push_new_str(targets,row_text(r,"key"))
+      if anchor == "" && row_text(r,"conv") != "" { anchor = row_text(r,"conv") }
+      match base_codec::json_parse(row_text(r,"leaders")) {
+        Ok(Arr(xs)) => { for x in xs { match x { Str(p) => push_new_str(leaders,p); _ => () } } }
+        _ => ()
+      }
+    }
+    if targets.length() == 0 { targets.push(key) }
+    if anchor == "" { anchor = key }
+    let _ = t.run("UPDATE threads SET hidden_at = NULL, hidden_by = NULL WHERE home = ?1",[base_codec::json_str(anchor)])?
+    let sessions : Array[String] = []
+    for k in targets { push_new_str(sessions,k) }
+    let threads : Array[Int64] = []
+    let births : Array[base_codec::Json] = []
+    for m in targets {
+      for tid in station_conv::birth_threads_of(t,m)? { if !births.contains(tid) { births.push(tid) } }
+    }
+    for tid in births {
+      let (ss,ts) = station_conv::settle_conversation_in_tx(t,tid,sql_db::int64_to_json(now))?
+      for k in ss { push_new_str(sessions,k) }
+      for id in ts { match row_id(id) { Some(n) => push_new_id(threads,n); None => () } }
+    }
+    for m in targets {
+      for r in t.all("SELECT thread FROM thread_sessions WHERE session = ?1",[base_codec::json_str(m)])? {
+        match r.get("thread") { Some(v) => match row_id(v) { Some(n) => push_new_id(threads,n); None => () }; None => () }
+      }
+    }
+    Ok(Shown::{sessions:sessions,threads:threads,leaders:leaders})
+  })
+}
+
+// The owned members of a session's conversation (store.ts `membersOf(conversationOf(key))`), itself where it has none.
+pub fn conversation_members(db : sql_db::Db, key : String) -> Array[String] {
+  let anchor = sql_db::conversation_of(db,key).unwrap_or(key)
+  let found = match sql_db::members_of(db,anchor) { Ok(m) => m; Err(_) => [] }
+  if found.length() == 0 { [key] } else { found }
+}
+
+// The profiles' homes as the locator takes them: by id, each as config.json names it (relative ones under the data).
+fn profile_homes(w : World, data : String) -> Array[(String,String)] {
+  let out : Array[(String,String)] = []
+  let cfg = match fs_read(w,data + "/config.json") { Ok(text) => match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return out }; Err(_) => return out }
+  match base_codec::json_get(cfg,"profiles") {
+    Some(Arr(entries)) => {
+      for e in entries {
+        let id = match base_codec::json_get(e,"id") { Some(Str(s)) => s; _ => continue }
+        let home = match base_codec::json_get(e,"home") { Some(Str(s)) if s != "" => s; _ => continue }
+        out.push((id,if home.starts_with("/") { home } else { data + "/" + home }))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// The transcripts of the runtime session a session goes on from (cold.ts `historyFilesSoon` with `ofRuntimeSession`):
+// found where the live view finds them (the locator), only those in the station's storage, Claude's subagents' files
+// beside it too. Those it went on from before stay packed (`packLeft`), read as they are.
+pub fn current_transcripts(w : World, db : sql_db::Db, data : String, key : String) -> Result[Array[String],String] {
+  let row = match db.first("SELECT runtime_session_id, workspace, cwd FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Ok([])
+    Err(e) => return Err(e.message)
+  }
+  let current = row_text(row,"runtime_session_id")
+  if current == "" { return Ok([]) }
+  let sources : Array[locate::Source] = []
+  match locate::history_sources(db,base_codec::json_str(key)) {
+    Ok(all) => { for s in all { match s { Some(src) if src.id == current => sources.push(src); _ => () } } }
+    Err(e) => return Err(e.message)
+  }
+  if sources.length() == 0 { return Ok([]) }
+  let workspace = row_text(row,"workspace")
+  let cwd = row_text(row,"cwd")
+  let places = if cwd != "" && cwd != workspace { [cwd,workspace] } else { [workspace] }
+  if !host_native::acquire_shell(data + "/shell") { return Err("this station's shell is not available") }
+  let finder = locate::Finder::new(builders_core::ShellClient::new(),"/")
+  let (paths,_) = finder.sources(data,profile_homes(w,data),sources,places)
+  host_native::release_shell()
+  let root = real(data).unwrap_or(data)
+  let files : Array[String] = []
+  for found in paths {
+    let (path,runtime) = found
+    let parent = match real(parent_of(path)) { Some(p) => p; None => continue }
+    if !within(parent,root) { continue }
+    let name = path.slice(parent_of(path).length() + 1,path.length())
+    let at = parent + "/" + name
+    if !files.contains(at) { files.push(at) }
+    if runtime == "claude" && at.ends_with(".jsonl") { jsonl_files_under(w,at.slice(0,at.length()-6),files) }
+  }
+  let ours : Array[String] = []
+  for p in files { if p.contains(current) { ours.push(p) } }
+  Ok(ours)
+}
+
+// Everything of an archived session's files brought back (cold.ts `restore`, with lifecycle.ts `archiveBy`'s removal of
+// its transcript copy): only while it is still shown (`onlyIfUnarchived`), under its room's `archive.lock`; its `cold`
+// mark taken away once all of it is back. The caller holds the session's room.
+pub fn restore_session(w : World, t : host_runtime::CancelToken, data : String, key : String) -> Result[Unit,String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let result = fn() -> Result[Unit,String] {
+    let row = match db.first("SELECT workspace, archived_at FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+      Ok(Some(r)) => r
+      Ok(None) => return Err("unknown session " + key)
+      Err(e) => return Err(e.message)
+    }
+    let shown = fn() -> Bool {
+      match db.first("SELECT archived_at FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+        Ok(Some(r)) => match r.get("archived_at") { Some(Null) | None => true; _ => false }
+        _ => false
+      }
+    }
+    let workspace = row_text(row,"workspace")
+    let room = match session_room(data,workspace) { Some(r) => r; None => return Ok(()) }
+    // (the room as Node may have named it in a worktree's lock: under the data directory as configured)
+    let rooms = [room]
+    match real(data) {
+      Some(rd) if rd != data && room.starts_with(rd + "/") => rooms.push(data + room.slice(rd.length(),room.length()))
+      _ => ()
+    }
+    with_file_lock(w,t,room + "/archive.lock",30000,fn() -> Result[Unit,String] {
+      if !shown() { return Ok(()) }
+      restore_workspace(w,t,data,room,rooms)?
+      for path in current_transcripts(w,db,data,key)? { restore_transcript(w,t,path)? }
+      room_thawed(room)
+      // (never a restore said done while what put the room away is there: a turn would wait on it again and again)
+      if room_cold(room) { return Err("the room still holds what put it away: " + room) }
+      Ok(())
+    })?
+    if shown() {
+      let copy = data + "/archive/transcripts/" + key + ".jsonl.zst"
+      if !station_sys::unlink(copy) && stat(copy).kind != 0 { return Err("cannot remove " + copy) }
+    }
+    Ok(())
+  }()
+  db.close()
+  result
+}

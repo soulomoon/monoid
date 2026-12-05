@@ -37,11 +37,31 @@ export function sessionOfPath(url: string): string | null {
 /// not running) and its chat's context there.
 export type DoorBrowsers = {
   open(session: string): Promise<{ ws: string; gate: GateParts }>;
+  /// Called when `session`'s browser context must be isolated fail-closed (e.g., revoked sign-in cleanup failed).
+  onIsolate?(f: (session: string) => void): () => void;
 };
 
 /// The browser's route on the agents' door.
 export function browserDoor(browser: DoorBrowsers, opts?: { hasSession?: (session: string) => boolean }): DoorRoute {
   const server = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX });
+  const active = new Map<string, Set<() => void>>();
+  const epoch = new Map<string, number>();
+  const addActive = (session: string, end: () => void) => {
+    let set = active.get(session);
+    if (set === undefined) {
+      set = new Set();
+      active.set(session, set);
+    }
+    set.add(end);
+    return () => {
+      set?.delete(end);
+      if (set?.size === 0) active.delete(session);
+    };
+  };
+  browser.onIsolate?.((session) => {
+    epoch.set(session, (epoch.get(session) ?? 0) + 1);
+    for (const end of [...(active.get(session) ?? [])]) end();
+  });
   return {
     prefix: PREFIX,
     async request(_req: IncomingMessage, res: ServerResponse) {
@@ -51,29 +71,58 @@ export function browserDoor(browser: DoorBrowsers, opts?: { hasSession?: (sessio
       const session = sessionOfPath(req.url ?? "");
       if (session === null) return refuseUpgrade(socket, 404, "the station's browser is /browser/<session>, as the browser tool gives it");
       if (opts?.hasSession && !opts.hasSession(session)) return refuseUpgrade(socket, 404, "no such chat session");
+      const seenEpoch = epoch.get(session) ?? 0;
       let opened: { ws: string; gate: GateParts };
       try {
         opened = await browser.open(session);
       } catch (e) {
         return refuseUpgrade(socket, 503, `the station's browser could not be started: ${(e as Error).message}`);
       }
+      if ((epoch.get(session) ?? 0) !== seenEpoch) {
+        return refuseUpgrade(socket, 503, "the station's browser was isolated while connecting");
+      }
       const upstream = new WebSocket(opened.ws, { perMessageDeflate: false, maxPayload: MAX });
+      let isolated = false;
+      const dropPending = addActive(session, () => {
+        isolated = true;
+        upstream.terminate();
+        socket.destroy();
+      });
       try {
         await wall.within(OPEN_MS, new Promise<void>((resolve, reject) => {
           upstream.once("open", () => resolve());
           upstream.once("error", reject);
+          upstream.once("close", () => reject(new Error("the browser's DevTools connection closed while opening")));
         }), "the browser's DevTools did not answer");
       } catch (e) {
+        dropPending();
         upstream.terminate();
-        return refuseUpgrade(socket, 502, (e as Error).message);
+        if (!socket.destroyed) return refuseUpgrade(socket, 502, (e as Error).message);
+        return;
       }
-      server.handleUpgrade(req, socket, head, (client) => pass(client, upstream, new Gate(opened.gate)));
+      dropPending();
+      if (isolated || (epoch.get(session) ?? 0) !== seenEpoch || socket.destroyed) {
+        upstream.terminate();
+        if (!socket.destroyed) return refuseUpgrade(socket, 503, "the station's browser was isolated while connecting");
+        return;
+      }
+      server.handleUpgrade(req, socket, head, (client) => {
+        if ((epoch.get(session) ?? 0) !== seenEpoch) {
+          client.close();
+          upstream.terminate();
+          return;
+        }
+        const end = pass(client, upstream, new Gate(opened.gate));
+        const drop = addActive(session, end);
+        client.once("close", drop);
+        upstream.once("close", drop);
+      });
     },
   };
 }
 
-/// Both ways through `gate`, until either side ends.
-export function pass(client: WebSocket, upstream: WebSocket, gate: Gate) {
+/// Both ways through `gate`, until either side ends. Returns a function to immediately sever the proxy connection.
+export function pass(client: WebSocket, upstream: WebSocket, gate: Gate): () => void {
   const up = (texts: string[]) => {
     if (upstream.readyState === WebSocket.OPEN) for (const t of texts) upstream.send(t);
   };
@@ -109,4 +158,5 @@ export function pass(client: WebSocket, upstream: WebSocket, gate: Gate) {
     ws.on("close", end);
     ws.on("error", end);
   }
+  return end;
 }

@@ -1,0 +1,585 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "proc"
+import "sql_db"
+import "station_common"
+import "station_jobs"
+import "station_sys"
+
+// Member door session preview routes aligned 1:1 with `station/src/api/routes/sessions.ts`:
+// - `GET /sessions/:key/peek?path=&line=`
+// - `GET /sessions/:key/open?path=&raw=&have=&offset=&length=`
+// - `GET /sessions/:key/poster?name=`
+// Path resolution (`sessionPlace`), disk I/O, streaming git cat-file, and poster generation all run on `WaitPool`,
+// never blocking the sessions actor.
+
+let PEEK_BYTES : Int64 = 65536L
+let PEEK_LINES : Int = 12
+let PEEK_LINE : Int = 240
+let PEEK_IMAGE : Int64 = 262144L
+let OPEN_MAX : Int64 = 16777216L
+let GIT_READ_TIMEOUT_MS : Int64 = 15000L
+
+enum SessionPreviewKind {
+  Peek(String, String, String, Int)
+  Open(String, String, String, Bool, String, Bool, Option[(Int64, Int64)])
+  Poster(String, String, String)
+}
+
+struct SessionPreviewJob {
+  stop : host_runtime::CancelToken
+  data : String
+  names : Map[String, String]
+  kind : SessionPreviewKind
+  ask : host_mesh::MemberAsk
+}
+
+// RFC 3986 / JS `encodeURIComponent` encoding (`%20` for space, never `+`).
+fn uri_encode_component(s : String) -> String {
+  let b = s.to_bytes()
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+    c == 45 || c == 95 || c == 46 || c == 33 || c == 126 || c == 42 || c == 39 || c == 40 || c == 41
+    if unreserved {
+      sb.write_char(c.unsafe_to_char())
+    } else {
+      sb.write_string("%")
+      let hi = (c >> 4) & 0xF
+      let lo = c & 0xF
+      sb.write_string(hex.slice(hi, hi + 1))
+      sb.write_string(hex.slice(lo, lo + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn wanted_poster(name : String) -> Bool {
+  let lower = station_common::ascii_lower(name)
+  lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov") ||
+  lower.ends_with(".webm") || lower.ends_with(".ogv") || lower.ends_with(".mkv") || lower.ends_with(".avi")
+}
+
+fn slice_bytes(b : Bytes, offset : Int, want : Int) -> Bytes {
+  if offset >= b.length() || want <= 0 { return Bytes::new(0) }
+  let take = if offset + want > b.length() { b.length() - offset } else { want }
+  let out = Bytes::new(take)
+  for i in 0..<take { out[i] = b[offset + i] }
+  out
+}
+
+fn concat_bytes(chunks : Array[Bytes], total : Int) -> Bytes {
+  let out = Bytes::new(total)
+  let mut at = 0
+  for c in chunks {
+    for i in 0..<c.length() {
+      if at < total { out[at] = c[i]; at += 1 }
+    }
+  }
+  out
+}
+
+fn bytes_has_nul(b : Bytes) -> Bool {
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) == 0 { return true }
+  }
+  false
+}
+
+fn path_stat_kind(path : String) -> String {
+  match station_sys::stat_raw(path) {
+    Some(raw) => match station_jobs::parse_lstat_str(raw) { Some(st) => st.kind; None => "" }
+    None => ""
+  }
+}
+
+fn read_file_bytes_err(path : String) -> Result[Bytes, String] {
+  match station_sys::read_file_strict(path) {
+    Ok(b) => Ok(b)
+    Err(_) => Err("cannot read file")
+  }
+}
+
+fn read_file_head(path : String, max_bytes : Int64) -> Result[Bytes, String] {
+  let lim = if max_bytes > 2147483647L { 2147483647 } else { max_bytes.to_int() }
+  match station_sys::read_range(path, 0L, max_bytes) {
+    Some(b) => Ok(b)
+    None => match read_file_bytes_err(path) {
+      Ok(b) => Ok(if b.length() <= lim { b } else { slice_bytes(b, 0, lim) })
+      Err(e) => Err(e)
+    }
+  }
+}
+
+// Streaming git blob slice (1:1 with Node `sessions.ts` `gitBlobSlice`): reads stdout in 64 KiB chunks,
+// keeps only `[offset, offset + length)`, and kills the child as soon as `seen >= offset + length` (no 8 MiB cap).
+fn read_git_blob(w : World, stop : host_runtime::CancelToken, repo : String, ref_name : String, file : String, offset : Int64, length : Int64) -> Result[Bytes, String] {
+  if length <= 0L { return Ok(Bytes::new(0)) }
+  let start_off = if offset < 0L { 0L } else { offset }
+  let end_off = start_off + length
+  let argv = ["git", "-C", repo, "cat-file", "blob", ref_name + ":" + file]
+  let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => return Err("git cat-file failed: " + e)
+  }
+  proc::child_close_stdin(w, child)
+  let chunks : Array[Bytes] = []
+  let mut collected = 0
+  let mut seen = 0L
+  let mut early = false
+  let mut failed_msg = ""
+  let deadline = clock_monotonic_us() + GIT_READ_TIMEOUT_MS * 1000L
+  while true {
+    if host_runtime::cancelled(stop) { failed_msg = "cancelled"; break }
+    if clock_monotonic_us() > deadline { failed_msg = "git cat-file timed out"; break }
+    let _ = proc::child_read_stderr_timeout(w, child, 4096, 0)
+    match proc::child_read_stdout_timeout(w, child, 65536, 100) {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let cstart = seen
+        let cend = seen + chunk.length().to_int64()
+        seen = cend
+        if cend > start_off && cstart < end_off {
+          let from = if start_off > cstart { (start_off - cstart).to_int() } else { 0 }
+          let to = if end_off < cend { (end_off - cstart).to_int() } else { chunk.length() }
+          if to > from {
+            let sub = slice_bytes(chunk, from, to - from)
+            collected += sub.length()
+            chunks.push(sub)
+          }
+        }
+        if seen >= end_off {
+          early = true
+          break
+        }
+      }
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => continue
+      Err(e) => { failed_msg = e; break }
+    }
+  }
+  if early || failed_msg != "" { let _ = proc::child_kill_tree(w, child) }
+  let status = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  if failed_msg != "" { return Err(failed_msg) }
+  if !early {
+    match status {
+      Ok(proc::ExitStatus::Exited(0)) => ()
+      Ok(proc::ExitStatus::Exited(c)) => return Err("git cat-file exited with " + c.to_string())
+      Ok(_) => return Err("git cat-file terminated by signal")
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(concat_bytes(chunks, collected))
+}
+
+fn sort_dir_entries(entries : Array[(String, Bool)]) -> Unit {
+  let n = entries.length()
+  for i in 0..<n {
+    for j in (i + 1)..<n {
+      let a = entries[i]
+      let b = entries[j]
+      let swap = if a.1 != b.1 { !a.1 && b.1 } else { a.0 > b.0 }
+      if swap { entries[i] = b; entries[j] = a }
+    }
+  }
+}
+
+fn preview_trunc_line(s : String, max_chars : Int) -> String {
+  let mut at = 0
+  let mut n = 0
+  while at < s.length() && n < max_chars {
+    at = at + host_connects::utf8_char_step(s, at)
+    n = n + 1
+  }
+  if at < s.length() { s.slice(0, at) + "…" } else { s }
+}
+
+fn parse_git_tree_entries(out : String) -> Array[(String, Bool)] {
+  let entries : Array[(String, Bool)] = []
+  let b = out.to_bytes()
+  let mut start = 0
+  for i in 0..<(b.length() + 1) {
+    if i == b.length() || (b[i].to_int() & 0xFF) == 0 {
+      if i > start {
+        let rec = slice_bytes(b, start, i - start).to_string()
+        let tab = rec.index_of("\t")
+        if tab > 0 {
+          let header = rec.slice(0, tab)
+          let name = rec.slice(tab + 1, rec.length())
+          if name != "" && !name.starts_with(".") {
+            let toks : Array[String] = []
+            for t in header.split(" ") { if t != "" { toks.push(t) } }
+            if toks.length() >= 2 { entries.push((name, toks[1] == "tree")) }
+          }
+        }
+      }
+      start = i + 1
+    }
+  }
+  entries
+}
+
+// Off-actor `sessionPlace` resolution (1:1 with Node `read/pool.ts:160` `placeOf` env + macOS folder permissions).
+fn resolve_session_place(w : World, data : String, names : Map[String, String], key : String, path_param : String, lang : String) -> Result[base_codec::Json, host_http::Reply] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => return Err(said(503, e.message))
+  }
+  match db.exec("PRAGMA query_only = ON") {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err(said(500, e.message)) }
+  }
+  let place_env = base_codec::json_obj([
+    ("home", base_codec::json_str(env_get(w, "HOME").unwrap_or(""))),
+    ("homedir", base_codec::json_str(station_sys::homedir())),
+    ("mac", base_codec::json_bool(station_sys::os_name() == "darwin")),
+  ])
+  let rep = answer_read(w, db, data, names, lang, "sessionPlace", [
+    ("key", base_codec::json_str(key)),
+    ("path", base_codec::json_str(path_param)),
+    ("lang", base_codec::json_str(lang)),
+    ("env", place_env),
+  ])
+  db.close()
+  if rep.status != 200 { return Err(rep) }
+  match base_codec::json_parse(rep.body) {
+    Ok(j) => Ok(j)
+    Err(_) => Err(said(500, "invalid sessionPlace"))
+  }
+}
+
+fn run_session_peek(w : World, stop : host_runtime::CancelToken, found : base_codec::Json, asked_line : Int) -> host_http::Reply {
+  let path = field(found, "path")
+  let name = field(found, "name")
+  let is_dir = prop(found, "dir") is Bool(true)
+  let size = match prop(found, "size") { Num(d, _) => d.to_int64(); _ => 0L }
+  let mtime = match prop(found, "mtime") { Num(d, _) => d.to_int64(); _ => 0L }
+  let content_type = field(found, "contentType")
+  let git = prop(found, "git")
+  let has_git = git is Obj(_)
+  let base_fields = fn() -> Array[(String, base_codec::Json)] {
+    [
+      ("path", base_codec::json_str(path)),
+      ("name", base_codec::json_str(name)),
+      ("size", sql_db::int64_to_json(size)),
+      ("mtime", sql_db::int64_to_json(mtime)),
+      ("type", base_codec::json_str(content_type)),
+    ]
+  }
+  if is_dir {
+    let entries : Array[(String, Bool)] = if has_git {
+      let repo = field(git, "repo")
+      let ref_name = field(git, "ref")
+      let gfile = field(git, "file")
+      let spec = if gfile == "" { ref_name } else { ref_name + ":" + gfile }
+      match host_upkeep::run_output(w, stop, ["git", "--literal-pathspecs", "-C", repo, "ls-tree", "-z", spec], 15000) {
+        Ok(out) => parse_git_tree_entries(out)
+        Err(e) => return said(500, e)
+      }
+    } else {
+      match station_sys::read_dir(path) {
+        Some(names) => {
+          let out : Array[(String, Bool)] = []
+          for ename in names {
+            if ename == "" || ename.starts_with(".") { continue }
+            out.push((ename, path_stat_kind(path + "/" + ename) == "dir"))
+          }
+          out
+        }
+        None => return said(500, "cannot read directory")
+      }
+    }
+    sort_dir_entries(entries)
+    let shown : Array[base_codec::Json] = []
+    let lim = if entries.length() < 12 { entries.length() } else { 12 }
+    for i in 0..<lim {
+      let e = entries[i]
+      shown.push(base_codec::json_str(if e.1 { e.0 + "/" } else { e.0 }))
+    }
+    let fs = base_fields()
+    fs.push(("kind", base_codec::json_str("dir")))
+    fs.push(("entries", base_codec::json_arr(shown)))
+    fs.push(("count", base_codec::json_int(entries.length())))
+    return reply(200, base_codec::json_stringify(base_codec::json_obj(fs)))
+  }
+  if content_type.starts_with("image/") {
+    let fs = base_fields()
+    fs.push(("kind", base_codec::json_str("image")))
+    if size <= PEEK_IMAGE {
+      let bytes = if has_git {
+        read_git_blob(w, stop, field(git, "repo"), field(git, "ref"), field(git, "file"), 0L, size)
+      } else {
+        read_file_head(path, PEEK_IMAGE)
+      }
+      match bytes {
+        Ok(b) => fs.push(("image", base_codec::json_obj([("type", base_codec::json_str(content_type)), ("data", base_codec::json_str(base_codec::base64_encode(b)))])))
+        Err(e) => return said(500, e)
+      }
+    } else if !has_git && size <= 26214400L {
+      // > 256 KiB disk image: box thumbnail via shell `image.thumb` (Node `sessions.ts:356`).
+      match read_file_head(path, size) {
+        Ok(raw_img) => match host_native::shell_run("image.thumb", "{\"mode\":\"box\"}", Some(raw_img), -1, 10000) {
+          Ok((said_json, small)) if small.length() > 0 => {
+            let mime = match base_codec::json_parse(said_json) {
+              Ok(j) => { let m = field(j, "mime"); if m != "" { m } else { "image/jpeg" } }
+              Err(_) => "image/jpeg"
+            }
+            fs.push(("image", base_codec::json_obj([("type", base_codec::json_str(mime)), ("data", base_codec::json_str(base_codec::base64_encode(small)))])))
+          }
+          _ => ()
+        }
+        Err(_) => ()
+      }
+    }
+    return reply(200, base_codec::json_stringify(base_codec::json_obj(fs)))
+  }
+  let want = if size < PEEK_BYTES { size } else { PEEK_BYTES }
+  let head = match (if has_git {
+    read_git_blob(w, stop, field(git, "repo"), field(git, "ref"), field(git, "file"), 0L, want)
+  } else {
+    read_file_head(path, want)
+  }) {
+    Ok(b) => b
+    Err(e) => return said(500, e)
+  }
+  let fs = base_fields()
+  if bytes_has_nul(head) {
+    fs.push(("kind", base_codec::json_str("binary")))
+    return reply(200, base_codec::json_stringify(base_codec::json_obj(fs)))
+  }
+  let raw_lines = head.to_string().split("\n")
+  let lines : Array[String] = []
+  for l in raw_lines {
+    lines.push(if l.ends_with("\r") { l.slice(0, l.length() - 1) } else { l })
+  }
+  if size > head.length().to_int64() && lines.length() > 0 { let _ = lines.pop() }
+  let at = if asked_line > 0 && asked_line <= lines.length() { asked_line } else { 0 }
+  let start = if at == 0 { 1 } else if at - 3 > 1 { at - 3 } else { 1 }
+  let shown : Array[base_codec::Json] = []
+  let end_idx = if start - 1 + PEEK_LINES < lines.length() { start - 1 + PEEK_LINES } else { lines.length() }
+  for i in (start - 1)..<end_idx {
+    shown.push(base_codec::json_str(preview_trunc_line(lines[i], PEEK_LINE)))
+  }
+  let line_fields : Array[(String, base_codec::Json)] = [
+    ("start", base_codec::json_int(start)),
+    ("text", base_codec::json_arr(shown)),
+  ]
+  if at > 0 { line_fields.push(("at", base_codec::json_int(at))) }
+  fs.push(("kind", base_codec::json_str("text")))
+  fs.push(("lines", base_codec::json_obj(line_fields)))
+  reply(200, base_codec::json_stringify(base_codec::json_obj(fs)))
+}
+
+fn run_session_open(w : World, stop : host_runtime::CancelToken, found : base_codec::Json, raw : Bool, have : String, has_range : Bool, range : Option[(Int64, Int64)], ask : host_mesh::MemberAsk) -> Unit {
+  if prop(found, "dir") is Bool(true) {
+    ask.answer(400, "application/json", "{\"error\":\"a directory\"}")
+    return
+  }
+  let path = field(found, "path")
+  let name = field(found, "name")
+  let size = match prop(found, "size") { Num(d, _) => d.to_int64(); _ => 0L }
+  let mtime = match prop(found, "mtime") { Num(d, _) => d.to_int64(); _ => 0L }
+  let content_type = field(found, "contentType")
+  let git = prop(found, "git")
+  let has_git = git is Obj(_)
+  let named_hdrs = fn() -> Array[(String, String)] {
+    [
+      ("content-type", content_type),
+      ("cache-control", "no-store"),
+      ("stillfail-name", uri_encode_component(name)),
+      ("stillfail-path", uri_encode_component(path)),
+      ("stillfail-mtime", mtime.to_string()),
+    ]
+  }
+  if raw && have == mtime.to_string() + ":" + size.to_string() {
+    let hdrs = named_hdrs()
+    hdrs.push(("stillfail-total", size.to_string()))
+    ask.answer_headers(304, hdrs, "")
+    return
+  }
+  if raw && has_range {
+    let (off, len) = match range {
+      Some(r) => r
+      None => {
+        ask.answer(400, "application/json", "{\"error\":\"invalid offset or length\"}")
+        return
+      }
+    }
+    let take = if off >= size { 0L } else if size - off < len { size - off } else { len }
+    let bytes = if has_git {
+      read_git_blob(w, stop, field(git, "repo"), field(git, "ref"), field(git, "file"), off, take)
+    } else {
+      let want = if take > 2147483647L { 2147483647 } else { take.to_int() }
+      match station_sys::read_range(path, off, take) {
+        Some(b) => Ok(b)
+        None => match read_file_bytes_err(path) {
+          Ok(b) => Ok(slice_bytes(b, if off > 2147483647L { b.length() } else { off.to_int() }, want))
+          Err(e) => Err(e)
+        }
+      }
+    }
+    match bytes {
+      Ok(b) => {
+        let hdrs = named_hdrs()
+        hdrs.push(("stillfail-total", size.to_string()))
+        ask.answer_headers(200, hdrs, b.to_string())
+      }
+      Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    }
+    return
+  }
+  if size > OPEN_MAX {
+    ask.answer(413, "application/json", "{\"error\":\"too big to open here\"}")
+    return
+  }
+  let bytes = if has_git {
+    read_git_blob(w, stop, field(git, "repo"), field(git, "ref"), field(git, "file"), 0L, size)
+  } else {
+    read_file_bytes_err(path)
+  }
+  match bytes {
+    Err(e) => ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    Ok(b) => {
+      if raw {
+        ask.answer_headers(200, named_hdrs(), b.to_string())
+      } else {
+        let doc = base_codec::json_obj([
+          ("name", base_codec::json_str(name)),
+          ("path", base_codec::json_str(path)),
+          ("type", base_codec::json_str(content_type)),
+          ("size", base_codec::json_int(b.length())),
+          ("bytes", base_codec::json_str(base_codec::base64_encode(b))),
+        ])
+        ask.answer(200, "application/json", base_codec::json_stringify(doc))
+      }
+    }
+  }
+}
+
+fn try_qlmanage_poster(w : World, stop : host_runtime::CancelToken, video : String, thumbs_dir : String, poster_path : String) -> Bool {
+  if station_sys::os_name() != "darwin" { return false }
+  let tmp_dir = thumbs_dir + "/ql-" + host_upkeep::random_hex(4)
+  let _ = station_sys::mkdir_p(tmp_dir)
+  let mut ok = false
+  match host_upkeep::run_output(w, stop, ["qlmanage", "-t", "-s", "640", "-o", tmp_dir, video], 30000) {
+    Ok(_) => {
+      for name in station_sys::read_dir(tmp_dir).unwrap_or([]) {
+        if name.ends_with(".png") {
+          let png = tmp_dir + "/" + name
+          let tmp_jpg = poster_path + ".tmp." + host_upkeep::random_hex(4) + ".jpg"
+          match host_upkeep::run_output(w, stop, ["sips", "-s", "format", "jpeg", png, "--out", tmp_jpg], 15000) {
+            Ok(_) if path_stat_kind(tmp_jpg) == "file" => {
+              if station_sys::rename(tmp_jpg, poster_path) { ok = true } else { let _ = station_sys::unlink(tmp_jpg) }
+            }
+            _ => { let _ = station_sys::unlink(tmp_jpg) }
+          }
+          let _ = station_sys::unlink(png)
+          break
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  let _ = station_sys::rmdir(tmp_dir)
+  ok
+}
+
+fn run_session_poster(w : World, stop : host_runtime::CancelToken, uploads_dir : String, base : String, thumbs_dir : String, ask : host_mesh::MemberAsk) -> Unit {
+  let video = uploads_dir + "/" + base
+  if path_stat_kind(video) != "file" {
+    ask.answer(404, "application/json", "{\"error\":\"no poster\"}")
+    return
+  }
+  let id = crypto::sha256_hex(video.to_bytes()).slice(0, 16)
+  let poster_path = thumbs_dir + "/" + id + ".poster.jpg"
+  if path_stat_kind(poster_path) != "file" {
+    let _ = station_sys::mkdir_p(thumbs_dir)
+    if !try_qlmanage_poster(w, stop, video, thumbs_dir, poster_path) {
+      let tmp = poster_path + ".tmp." + host_upkeep::random_hex(4) + ".jpg"
+      match host_upkeep::run_output(w, stop, ["ffmpeg", "-y", "-loglevel", "error", "-ss", "0", "-i", video, "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", tmp], 30000) {
+        Ok(_) if path_stat_kind(tmp) == "file" => {
+          if !station_sys::rename(tmp, poster_path) { let _ = station_sys::unlink(tmp) }
+        }
+        _ => { let _ = station_sys::unlink(tmp) }
+      }
+    }
+  }
+  match station_sys::read_file_strict(poster_path) {
+    Ok(b) if b.length() > 0 => ask.answer_headers(200, [("content-type", "image/jpeg"), ("cache-control", SESSION_FILE_CACHE_CONTROL)], b.to_string())
+    _ => ask.answer(404, "application/json", "{\"error\":\"no poster\"}")
+  }
+}
+
+fn SessionPreviewJob::run(self : SessionPreviewJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  match self.kind {
+    SessionPreviewKind::Peek(key, path_param, lang, asked_line) => {
+      match resolve_session_place(w, self.data, self.names, key, path_param, lang) {
+        Err(rep) => self.ask.answer(rep.status, "application/json", rep.body)
+        Ok(found) => {
+          let rep = run_session_peek(w, self.stop, found, asked_line)
+          self.ask.answer(rep.status, "application/json", rep.body)
+        }
+      }
+    }
+    SessionPreviewKind::Open(key, path_param, lang, raw, have, has_range, range) => {
+      match resolve_session_place(w, self.data, self.names, key, path_param, lang) {
+        Err(rep) => self.ask.answer(rep.status, "application/json", rep.body)
+        Ok(found) => run_session_open(w, self.stop, found, raw, have, has_range, range, self.ask)
+      }
+    }
+    SessionPreviewKind::Poster(uploads_dir, base, thumbs_dir) => run_session_poster(w, self.stop, uploads_dir, base, thumbs_dir, self.ask)
+  }
+}
+
+// Dispatch `GET /sessions/:key/peek`, `GET /sessions/:key/open`, `GET /sessions/:key/poster` off-actor onto WaitPool.
+fn session_preview_route(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, path : String, query : String) -> Option[Option[host_http::Reply]] {
+  let _ = w
+  if ask.method != "GET" { return None }
+  let parts = path.split("/")
+  if parts.length() != 4 || parts[1] != "sessions" || parts[2] == "" { return None }
+  let action = parts[3]
+  if action != "peek" && action != "open" && action != "poster" { return None }
+  let key = http::url_decode(parts[2].replace("+", "%2B"))
+  let params = parse_query_map(query)
+  let copied : Map[String, String] = Map::new()
+  for k in owner.names.keys() { match owner.names.get(k) { Some(v) => copied.set(k, v); None => () } }
+  if action == "poster" {
+    let name = params.get("name").unwrap_or("")
+    if !wanted_poster(name) { return Some(Some(said(404, "no poster"))) }
+    let base = match sanitize_session_upload_name(name) { Some(b) => b; None => return Some(Some(said(404, "no poster"))) }
+    let wd = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => text_column(r, "workspace")
+      Ok(None) => return Some(Some(said(404, "unknown session " + key)))
+      Err(e) => return Some(Some(said(500, e.message)))
+    }
+    if wd == "" { return Some(Some(said(404, "no poster"))) }
+    let job = SessionPreviewJob::{ stop: owner.stop, data: owner.data, names: copied, kind: SessionPreviewKind::Poster(wd + "/uploads", base, owner.data + "/thumbs"), ask: ask }
+    return if pool.submit(Job::SessionPreview(job)) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+  }
+  let lang = ask_lang(ask)
+  let path_param = params.get("path").unwrap_or("")
+  if action == "peek" {
+    let asked_line = match params.get("line") { Some(s) => parse_strict_nonneg_i64(s).unwrap_or(0L).to_int(); None => 0 }
+    let job = SessionPreviewJob::{ stop: owner.stop, data: owner.data, names: copied, kind: SessionPreviewKind::Peek(key, path_param, lang, asked_line), ask: ask }
+    return if pool.submit(Job::SessionPreview(job)) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+  }
+  let raw = params.get("raw") == Some("1")
+  let have = params.get("have").unwrap_or("")
+  let has_range = params.contains("offset") || params.contains("length")
+  let range = if raw && has_range { parse_parts_range(params) } else { None }
+  let job = SessionPreviewJob::{ stop: owner.stop, data: owner.data, names: copied, kind: SessionPreviewKind::Open(key, path_param, lang, raw, have, has_range, range), ask: ask }
+  if pool.submit(Job::SessionPreview(job)) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+}

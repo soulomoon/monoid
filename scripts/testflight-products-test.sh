@@ -10,7 +10,7 @@ for selection in both stillfail monoid; do
   [ "$(printf '%s' "$picked" | jq 'unique | length')" = "$([ "$selection" = both ] && echo 2 || echo 1)" ] || fail 'wrong number of apps'
   for product in $(printf '%s' "$picked" | jq -rj '.[] + " "'); do
     [ "$selection" = both ] || [ "$product" = "$selection" ] || fail 'selected another app'
-    identity=$(RELEASE_PRODUCT=$product bash -c '. "$1"; echo "$IOS_BUNDLE_ID/$IOS_EXPECTED_APP_GROUP/$IOS_ASC_APP_ID"' _ "$D/../apps/mbui/scripts/testflight-product.sh")
+    identity=$(RELEASE_PRODUCT=$product bash -c '. "$1"; echo "$IOS_BUNDLE_ID/$IOS_EXPECTED_APP_GROUP/$IOS_ASC_APP_ID"' _ "$D/../pion/app/scripts/testflight-product.sh")
     case $product in
       stillfail) [ "$identity" = 'fail.still.iphone/group.fail.still.iphone/6818750243' ] || fail 'still.fail identity' ;;
       monoid) [ "$identity" = 'build.monoid.iphone/group.build.monoid.iphone/6832495462' ] || fail 'monoid identity' ;;

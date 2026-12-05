@@ -1,6 +1,6 @@
 // The station's database as the admin API read it (once ported from the Rust station's store.rs), the store's SQL over
 // the same file: what the station still reads of it here (an entry's author and a need's question, services.ts and
-// sessions/conversations.ts), and what the MoonBit readers refuse with while they prepare (pool.ts). The reads it
+// sessions/conversations.ts), and what the readers refuse with while they prepare (pool.ts). The reads it
 // answered before the readers moved to the program are the tests' (test/reference/store.ts).
 //
 // serde's reading of a stored value is kept where it shows: a list of files or quotes that does not read is none, a

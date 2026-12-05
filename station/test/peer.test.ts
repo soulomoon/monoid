@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { Refused } from "../src/jobs/remote.ts";
-import { PEER_ALPN, PEER_BYTES_ALPN, member, peerCall, roster, servePeer } from "../src/mesh/peer.ts";
-import { NoBytes, bytesOf, withBytes } from "../src/mesh/bus.ts";
+import { PEER_ALPN, PEER_BYTES_ALPN, lateWords, member, peerCall, roster, servePeer } from "../src/mesh/peer.ts";
+import { LocalStreamHandoffError } from "../src/mesh/front.ts";
+import { NoBytes, PeerBus, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import { oneBytes, readBytes, stopBytes } from "../src/mesh/files.ts";
 import { memoryMesh } from "./memory-mesh.ts";
 import { Cloud, type Joined } from "../src/cloud/state.ts";
@@ -59,6 +60,37 @@ test("a peer's request is answered by the other station's remote tasks", async (
     sourceCloud.peersCurrent = false;
     assert.throws(() => member(sourceCloud, target.id(), null), /not current/);
   } finally {
+    await Promise.all([source.close(), target.close()]);
+  }
+});
+
+test("a station is said connected while a connection to it is open, before its path reports a round trip", async () => {
+  const mesh = memoryMesh();
+  const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [PEER_BYTES_ALPN, PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+  const [source, target] = await Promise.all([bind(), bind()]);
+  const targetCloud = cloudOf(target.id(), [source.id()]);
+  const remote: any = { handle: async (_w: string, _p: string, request: any) => ({ ok: request.method }) };
+  void (async () => {
+    for (;;) {
+      const conn = await target.accept();
+      if (!conn) return;
+      void servePeer(conn, targetCloud, remote).catch(() => {});
+    }
+  })();
+  const port = target.sockets()[0]!.split(":").at(-1);
+  const call = peerCall(source, cloudOf(source.id(), [target.id()]), (id) => ({ id, ips: [`127.0.0.1:${port}`] }));
+  const bus = new PeerBus({ sleep: async () => {} });
+  try {
+    assert.equal(bus.connected(target.id()), false);
+    bus.attach(call);
+    assert.equal(bus.connected(target.id()), false);
+    assert.deepEqual(await call(target.id(), "ws", { method: "describe" }), { ok: "describe" });
+    // (an in-memory connection, as loopback or one just dialed, has no round trip yet: search's cooldown asks this)
+    assert.equal(bus.rtts().some((r) => r.key === target.id()), false);
+    assert.equal(bus.connected(target.id()), true);
+    assert.equal(bus.connected("ab".repeat(32)), false);
+  } finally {
+    call.close?.();
     await Promise.all([source.close(), target.close()]);
   }
 });
@@ -438,4 +470,125 @@ test("a slow answer is said with what it was and its error; a copy's batch only 
   } finally {
     await Promise.all([source.close(), target.close()]);
   }
+});
+
+test("server-side request-head read timeout is a transport timeout, not Refused (both marked and legacy)", async () => {
+  for (const wire of [{ error: "peer request timed out", timeout: true }, { error: "peer request timed out" }] as const) {
+    const mesh = memoryMesh();
+    const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [PEER_BYTES_ALPN, PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+    const [source, target] = await Promise.all([bind(), bind()]);
+    void (async () => {
+      for (;;) {
+        const conn = await target.accept();
+        if (!conn) return;
+        void (async () => {
+          const stream = await conn.acceptBi();
+          if (!stream) return;
+          await stream.write(Buffer.from(JSON.stringify(wire) + "\n"));
+          await stream.finish();
+        })().catch(() => {});
+      }
+    })();
+    const port = target.sockets()[0]!.split(":").at(-1);
+    const call = peerCall(source, cloudOf(source.id(), [target.id()]), (id) => ({ id, ips: [`127.0.0.1:${port}`] }));
+    try {
+      await assert.rejects(
+        call(target.id(), "ws", { method: "handover.lacking", hashes: [], files: [] }),
+        (e: unknown) => e instanceof Error && !(e instanceof Refused) && e.message === "peer request timed out",
+        `server timeout (${JSON.stringify(wire)}) must not be wrapped as Refused`,
+      );
+    } finally {
+      call.close?.();
+      await Promise.all([source.close(), target.close()]);
+    }
+  }
+  // End-to-end servePeer head read timeout emits { error: "peer request timed out", timeout: true }.
+  {
+    const mesh = memoryMesh();
+    const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [PEER_BYTES_ALPN, PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+    const [source, target] = await Promise.all([bind(), bind()]);
+    const targetCloud = cloudOf(target.id(), [source.id()]);
+    void (async () => {
+      for (;;) {
+        const conn = await target.accept();
+        if (!conn) return;
+        void servePeer(conn, targetCloud, { handle: async () => ({ ok: true }) } as any, undefined, { headReadMs: 30 }).catch(() => {});
+      }
+    })();
+    const port = target.sockets()[0]!.split(":").at(-1);
+    const conn = await source.connect({ id: target.id(), ips: [`127.0.0.1:${port}`] }, PEER_BYTES_ALPN, [PEER_ALPN]);
+    try {
+      const stream = await conn.openBi();
+      // Write a partial head line without newline so servePeer's head read times out.
+      await stream.write(Buffer.from('{"workspace":"ws"'));
+      const reply = await stream.read();
+      assert.ok(reply !== null);
+      const parsed = JSON.parse(reply.toString("utf8").trim());
+      assert.deepEqual(parsed, { error: "peer request timed out", timeout: true });
+    } finally {
+      conn.close(0, "done");
+      await Promise.all([source.close(), target.close()]);
+    }
+  }
+});
+
+test("LocalStreamHandoffError from openBi fails only the request without closing the healthy peer connection", async () => {
+  const mesh = memoryMesh();
+  const bind = () => mesh.bind({ secretKey: randomBytes(32), alpns: [PEER_BYTES_ALPN, PEER_ALPN], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
+  const [source, target] = await Promise.all([bind(), bind()]);
+  const targetCloud = cloudOf(target.id(), [source.id()]);
+  let connects = 0;
+  void (async () => {
+    for (;;) {
+      const conn = await target.accept();
+      if (!conn) return;
+      connects += 1;
+      void servePeer(conn, targetCloud, { handle: async () => ({ ok: true }) } as any).catch(() => {});
+    }
+  })();
+
+  let failNextOpenBi = false;
+  const wrappedSource = Object.assign(Object.create(Object.getPrototypeOf(source)), source, {
+    connect: async (...args: Parameters<typeof source.connect>) => {
+      const conn = await source.connect(...args);
+      const origOpenBi = conn.openBi.bind(conn);
+      conn.openBi = async () => {
+        if (failNextOpenBi) {
+          failNextOpenBi = false;
+          throw new LocalStreamHandoffError("Connection refused (os error 61)");
+        }
+        return origOpenBi();
+      };
+      return conn;
+    },
+  });
+
+  const port = target.sockets()[0]!.split(":").at(-1);
+  const call = peerCall(wrappedSource, cloudOf(source.id(), [target.id()]), (id) => ({ id, ips: [`127.0.0.1:${port}`] }));
+  try {
+    // Establish pooled connection with one normal RPC.
+    assert.deepEqual(await call(target.id(), "ws", { method: "ping" }), { ok: true });
+    assert.equal(connects, 1);
+
+    // Simulate a local Unix handoff failure on openBi.
+    failNextOpenBi = true;
+    await assert.rejects(
+      call(target.id(), "ws", { method: "ping" }),
+      (e: unknown) => e instanceof LocalStreamHandoffError,
+    );
+
+    // Next RPC must reuse the same healthy peer connection (no close, no redial).
+    assert.deepEqual(await call(target.id(), "ws", { method: "ping" }), { ok: true });
+    assert.equal(connects, 1, "peer connection must not be closed or redialed on local handoff failure");
+  } finally {
+    call.close?.();
+    await Promise.all([source.close(), target.close()]);
+  }
+});
+
+test("a timeout names the task key only for a task, says a read can be asked again, and keeps its prefix", () => {
+  for (const m of ["task.start", "file.get", "sync.changes"]) assert.equal(lateWords(m), "peer request timed out; execution may have happened — query the same task key", m);
+  for (const m of ["task.list", "task.mirrors", "session.read", "session.list", "skill.read", "search.query", "outflow.read", "share.get", "session.size"]) assert.equal(lateWords(m), "peer request timed out; it only reads: ask again", m);
+  assert.equal(lateWords("task.clean"), 'peer request timed out; execution may have happened — check action="mirrors"');
+  for (const m of ["session.message", "session.create", "session.archive", "connect.event", "replica.put", undefined]) assert.equal(lateWords(m), "peer request timed out; execution may have happened", String(m));
 });

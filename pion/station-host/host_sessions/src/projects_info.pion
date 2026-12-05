@@ -1,0 +1,398 @@
+import "base_codec"
+import "nodepath"
+import "station_store"
+import "station_sys"
+
+// A workspace's PROJECTS.jsonl in its agent home (station/src/projects/info.ts): read and written whole, each write
+// made on what was read and given up for a read again when the file changed meanwhile (`statMatches`, another writer:
+// the memory builder's sync), a file kept private (0600) kept so.
+
+let PROJECTS_STAT_TRIES : Int = 3
+
+// What a file was as it was read (`FileSnap`).
+struct PSnap {
+  exists : Bool
+  mtime : Int64
+  size : Int64
+  mode : Int
+}
+
+fn projects_info_path(home : String) -> String { nodepath::join("/",[home,"PROJECTS.jsonl"]) }
+
+fn projects_exceeds() -> String { "PROJECTS.jsonl exceeds maximum size (" + PROJECTS_INFO_MOST.to_string() + " bytes)" }
+
+// station_sys's stat line: kind|size|exec|mtime|dev|ino|mode|uid.
+fn projects_snap(path : String) -> Result[PSnap,String] {
+  match station_sys::stat_raw_err(path) {
+    Ok(line) => {
+      let p = line.split("|")
+      let at = fn(i : Int) -> Int64 { if p.length() > i { base_codec::parse_int64_str(p[i]).unwrap_or(0L) } else { 0L } }
+      let mode = if p.length() > 6 { at(6).to_int() & 511 } else { 420 }
+      Ok(PSnap::{exists:true,mtime:at(3),size:at(1),mode})
+    }
+    Err(-2) => Ok(PSnap::{exists:false,mtime:0L,size:0L,mode:420})
+    Err(code) => Err("cannot read PROJECTS.jsonl (" + code.to_string() + ")")
+  }
+}
+
+fn snap_matches(path : String, snap : PSnap) -> Bool {
+  match projects_snap(path) {
+    Ok(now) => if snap.exists { now.exists && now.mtime == snap.mtime && now.size == snap.size && now.mode == snap.mode } else { !now.exists }
+    Err(_) => false
+  }
+}
+
+// The file's text, none where there is none; refused past the most it may be.
+fn projects_text(path : String, snap : PSnap) -> Result[String,String] {
+  if !snap.exists { return Ok("") }
+  if snap.size > PROJECTS_INFO_MOST.to_int64() { return Err(projects_exceeds()) }
+  match station_sys::read_file_strict_capped(path,(PROJECTS_INFO_MOST + 1).to_int64()) {
+    Ok(bytes) => if bytes.length() > PROJECTS_INFO_MOST { Err(projects_exceeds()) } else { Ok(bytes.to_string()) }
+    Err(station_sys::StrictReadErr::NotFound) => Ok("")
+    Err(station_sys::StrictReadErr::TooLarge) => Err(projects_exceeds())
+    Err(_) => Err("cannot read PROJECTS.jsonl")
+  }
+}
+
+// What a write starts from (`readProjectsForWrite`): the file read as it is, lines that do not read kept.
+fn projects_for_write(path : String) -> Result[(PFile,PSnap),String] {
+  let snap = projects_snap(path)?
+  let text = projects_text(path,snap)?
+  Ok((parse_projects(text,false)?,snap))
+}
+
+// `writeProjectsFileUnlocked`: atomically, a private file's mode kept, else 0644.
+fn projects_write(path : String, file : PFile, snap : PSnap, keep : Option[Array[String]]) -> Result[Unit,String] {
+  let text = serialize_projects(file.doc,file.raw,file.tombstones,file.tomb_ops,keep)?
+  let _ = station_sys::mkdir_p(nodepath::dirname("/",path))
+  let mode = if snap.exists && (snap.mode & 63) == 0 { snap.mode } else { 420 }
+  if !station_sys::write_file_atomic(path,text.to_bytes(),mode=mode) { return Err("cannot write PROJECTS.jsonl") }
+  Ok(())
+}
+
+fn projects_raced() -> String { "PROJECTS.jsonl changed concurrently too many times" }
+
+// For members (`readProjectsInfoLenient`, GET /projects/info): the projects without decision ids, and how many lines
+// did not read.
+fn projects_read_lenient(home : String) -> Result[(base_codec::Json,Int),String] {
+  let path = projects_info_path(home)
+  let snap = projects_snap(path)?
+  let file = parse_projects(projects_text(path,snap)?,false)?
+  Ok((public_projects(file.doc),file.raw.length()))
+}
+
+// The projects, refused where a line does not read (`readProjectsInfoStrict`).
+fn projects_read_strict(home : String) -> Result[PDoc,String] {
+  let path = projects_info_path(home)
+  let snap = projects_snap(path)?
+  Ok(parse_projects(projects_text(path,snap)?,true)?.doc)
+}
+
+// The projects as they read, lines that do not read let be (`readProjectsInfoBestEffort`): for hints, never refused.
+fn projects_read_best(home : String) -> PDoc {
+  match projects_for_write(projects_info_path(home)) { Ok((f,_)) => f.doc; Err(_) => PDoc::empty() }
+}
+
+fn project_name(raw : String) -> Result[String,String] {
+  let name = station_store::normalize_project(raw)?
+  if name == "" { return Err("project name is required") }
+  Ok(name)
+}
+
+fn max_of(xs : Array[Double]) -> Double { let mut m = NEG_INF; for x in xs { if x > m { m = x } }; m }
+
+fn after(d : Double) -> Double { if finite(d) { d + 1.0 } else { NEG_INF } }
+
+// One project's note and refs set, cleared or the project deleted (`updateProjectInfo`). `note` and `refs`: none leaves
+// it, null clears it, a value sets it. Whether the file changed.
+fn update_project_info(home : String, raw_name : String, note : Option[base_codec::Json], refs : Option[base_codec::Json], delete : Bool, now : Double, keep : Option[Array[String]]) -> Result[(PDoc,Bool),String] {
+  let name = project_name(raw_name)?
+  let path = projects_info_path(home)
+  for _ in 0..<PROJECTS_STAT_TRIES {
+    let (file,snap) = projects_for_write(path)?
+    let doc = file.doc
+    let existing = doc.get(name)
+    if delete {
+      let del = max_of([now,max_entry_at(existing),file.tombstones.get(name).unwrap_or(NEG_INF)])
+      match (existing,file.tombstones.get(name)) { (None,Some(t)) if t >= del => return Ok((doc,false)); _ => () }
+      match merge_ops([file.tomb_ops.get(name),match existing { Some(e) => e.ops(); None => None }],keep) { Some(m) => file.tomb_ops.set(name,m); None => () }
+      doc.remove(name)
+      file.tombstones.set(name,del)
+      if !snap_matches(path,snap) { continue }
+      projects_write(path,file,snap,keep)?
+      return Ok((doc,true))
+    }
+    let next = match existing { Some(e) => e.copy(); None => PEntry::empty() }
+    let mut note_cleared = false
+    let mut refs_cleared = false
+    let mut note_set = false
+    let mut refs_set = false
+    match note {
+      Some(v) => match (match v { Null => None; _ => normalize_note(v,true)? }) {
+        Some(n) => { next.set("note",base_codec::json_str(n)); note_set = true }
+        None => { next.del("note"); next.del("noteAt"); note_cleared = true }
+      }
+      None => ()
+    }
+    match refs {
+      Some(v) => match (match v { Null => None; _ => normalize_refs(v,true)? }) {
+        Some(r) => { next.set("refs",strs(r)); refs_set = true }
+        None => { next.del("refs"); next.del("refsAt"); next.del("refAts"); refs_cleared = true }
+      }
+      None => ()
+    }
+    // (a clear of a field already empty is written still, unless as new a clear is kept)
+    let stale_clear = fn(field : String, cleared_key : String) -> Bool {
+      match existing {
+        None => true
+        Some(e) => e.get(field).is_some() || (match e.num(cleared_key) { None => true; Some(c) => c < now })
+      }
+    }
+    let note_clear_write = note_cleared && stale_clear("note","noteClearedAt")
+    let refs_clear_write = refs_cleared && stale_clear("refs","refsClearedAt")
+    match existing { Some(e) if same_entry(e,next) && !note_clear_write && !refs_clear_write => return Ok((doc,false)); _ => () }
+    let mut write_at = max_of([now,after(max_entry_at(existing)),match file.tombstones.get(name) { Some(d) => d + 1.0; None => NEG_INF }])
+    if note_set { next.set("noteAt",pnum(write_at)) }
+    if note_cleared { next.set("noteClearedAt",pnum(max_of([next.num("noteClearedAt").unwrap_or(NEG_INF),write_at]))) }
+    if refs_set {
+      let now_refs = next.refs()
+      let prev = match existing { Some(e) => e.refs(); None => [] }
+      let mut removed = false
+      for r in prev { if !now_refs.contains(r) { removed = true } }
+      let ats : Array[(String,Double)] = []
+      if removed {
+        next.set("refsClearedAt",pnum(max_of([next.num("refsClearedAt").unwrap_or(NEG_INF),write_at])))
+        write_at = write_at + 1.0
+        for r in now_refs { ats_set(ats,r,write_at) }
+        next.set("refsAt",pnum(write_at))
+      } else {
+        let mut most = write_at
+        for r in now_refs {
+          let old = match existing {
+            Some(e) => match e.ref_at(r) { Some(d) => Some(d); None => if prev.contains(r) { match e.num("refsAt") { Some(d) => Some(d); None => e.num("updatedAt") } } else { None } }
+            None => None
+          }
+          let ra = old.unwrap_or(write_at)
+          ats_set(ats,r,ra)
+          if ra > most { most = ra }
+        }
+        next.set("refsAt",pnum(most))
+      }
+      next.set("refAts",ats_json(now_refs,ats))
+      next.set("refs",strs(sort_refs_by_at(ats)))
+    }
+    if refs_cleared { next.set("refsClearedAt",pnum(max_of([next.num("refsClearedAt").unwrap_or(NEG_INF),write_at]))) }
+    next.set("updatedAt",pnum(write_at))
+    match merge_ops([match existing { Some(e) => e.ops(); None => None },file.tomb_ops.get(name)],keep) { Some(m) => next.set("appliedOpIds",strs(m)); None => () }
+    file.tomb_ops.remove(name)
+    doc.put(name,next)
+    if !snap_matches(path,snap) { continue }
+    projects_write(path,file,snap,keep)?
+    return Ok((doc,true))
+  }
+  Err(projects_raced())
+}
+
+// A project registered (`ensureProjectRegistered`), its metadata as it was.
+fn ensure_project_registered(home : String, name : String, now : Double, keep : Option[Array[String]]) -> Result[(PDoc,Bool),String] {
+  update_project_info(home,name,None,None,false,now,keep)
+}
+
+// A resolved proposal's note and refs kept as of when it was decided (`applyProposalInfoSync`): one line of them merged
+// as a peer's line would be, a deletion since then winning. (doc, changed, skipped)
+fn apply_proposal_info(home : String, raw_name : String, note : Option[base_codec::Json], refs : Option[base_codec::Json], resolved_at : Double, op_id : Option[String]) -> Result[(PDoc,Bool,Bool),String] {
+  let name = project_name(raw_name)?
+  let path = projects_info_path(home)
+  for _ in 0..<PROJECTS_STAT_TRIES {
+    let (file,snap) = projects_for_write(path)?
+    let doc = file.doc
+    let del = file.tombstones.get(name)
+    match del { Some(d) if d >= resolved_at => return Ok((doc,false,true)); _ => () }
+    let existing = doc.get(name)
+    let delta : Array[(String,base_codec::Json)] = [("name",base_codec::json_str(name))]
+    let mut delta_at = resolved_at
+    match note {
+      Some(v) => match (match v { Null => None; _ => normalize_note(v,true)? }) {
+        None => delta.push(("noteClearedAt",pnum(resolved_at)))
+        Some(n) => { delta.push(("note",base_codec::json_str(n))); delta.push(("noteAt",pnum(resolved_at))) }
+      }
+      None => ()
+    }
+    match refs {
+      Some(v) => match (match v { Null => None; _ => normalize_refs(v,true)? }) {
+        None => delta.push(("refsClearedAt",pnum(resolved_at)))
+        Some(r) => {
+          delta.push(("refsClearedAt",pnum(resolved_at)))
+          let approved = resolved_at + 1.0
+          delta.push(("refs",strs(r)))
+          delta.push(("refsAt",pnum(approved)))
+          let ats : Array[(String,Double)] = []
+          for x in r { ats_set(ats,x,approved) }
+          delta.push(("refAts",ats_json(r,ats)))
+          if approved > delta_at { delta_at = approved }
+        }
+      }
+      None => ()
+    }
+    delta.push(("updatedAt",pnum(delta_at)))
+    match op_id { Some(id) if id != "" => delta.push(("appliedOpIds",strs([id]))); _ => () }
+    let single = PDoc::empty()
+    match existing { Some(e) => single.put(name,e); None => () }
+    let single_tombs : Map[String,Double] = Map::new()
+    match del { Some(d) => single_tombs.set(name,d); None => () }
+    let before = serialize_projects(single,[],single_tombs,Map::new(),None)?
+    let merged = parse_projects(before + js_stringify(base_codec::json_obj(delta)) + "\n",true)?
+    let after_text = serialize_projects(merged.doc,[],merged.tombstones,merged.tomb_ops,None)?
+    if after_text == before && existing.is_some() { return Ok((doc,false,false)) }
+    match merged.doc.get(name) { Some(e) => doc.put(name,e); None => () }
+    match merged.tombstones.get(name) { Some(d) => file.tombstones.set(name,d); None => () }
+    if !snap_matches(path,snap) { continue }
+    projects_write(path,file,snap,None)?
+    return Ok((doc,true,false))
+  }
+  Err(projects_raced())
+}
+
+fn has_op(file : PFile, id : String) -> Bool {
+  for name in file.doc.names { match file.doc.entries[name].ops() { Some(xs) if xs.contains(id) => return true; _ => () } }
+  for name in file.tomb_ops.keys() { if file.tomb_ops[name].contains(id) { return true } }
+  false
+}
+
+// Whether a proposal's decision receipt is kept (`checkProposalInfoApplied`): "applied", "absent", or "uncertain" where
+// it is not and lines did not read.
+fn check_proposal_info_applied(home : String, op_id : String) -> Result[String,String] {
+  let id = op_id.trim()
+  if id == "" { return Ok("absent") }
+  let (file,_) = projects_for_write(projects_info_path(home))?
+  if has_op(file,id) { return Ok("applied") }
+  Ok(if file.raw.length() > 0 { "uncertain" } else { "absent" })
+}
+
+// A project's entry renamed or merged into another (`renameProjectInfo`), the decision `op_id` kept in the same write
+// and seen as done when kept already. (doc, changed, already)
+fn rename_project_info(home : String, from_raw : String, to_raw : String, now : Double, create_if_missing : Bool, op_id : Option[String], keep : Option[Array[String]]) -> Result[(PDoc,Bool,Bool),String] {
+  let from = station_store::normalize_project(from_raw)?
+  let to = station_store::normalize_project(to_raw)?
+  if from == "" { return Err("source project name is required") }
+  let op = match op_id { Some(s) if s.trim() != "" => Some(s.trim()); _ => None }
+  let mine = match op { Some(id) => Some([id]); None => None }
+  let path = projects_info_path(home)
+  for _ in 0..<PROJECTS_STAT_TRIES {
+    let (file,snap) = projects_for_write(path)?
+    let doc = file.doc
+    match op { Some(id) if has_op(file,id) => return Ok((doc,false,true)); _ => () }
+    match doc.get(from) {
+      None => {
+        if !create_if_missing || to == "" || doc.get(to).is_some() { return Ok((doc,false,false)) }
+        let prev = file.tombstones.get(to)
+        let ops = merge_ops([file.tomb_ops.get(to),mine],keep)
+        file.tomb_ops.remove(to)
+        let e = PEntry::empty()
+        e.set("updatedAt",pnum(match prev { Some(d) if now <= d => d + 1.0; _ => now }))
+        match ops { Some(o) => e.set("appliedOpIds",strs(o)); None => () }
+        doc.put(to,e)
+      }
+      Some(src) => {
+        let src_max = max_entry_at(Some(src))
+        doc.remove(from)
+        file.tombstones.set(from,max_of([now,src_max,file.tombstones.get(from).unwrap_or(NEG_INF)]))
+        if to != "" {
+          let dst = doc.get(to)
+          let next_at = max_of([now,after(src_max),after(max_entry_at(dst)),match file.tombstones.get(to) { Some(d) => d + 1.0; None => NEG_INF }])
+          let ops = merge_ops([match dst { Some(d) => d.ops(); None => None },src.ops(),file.tomb_ops.get(from),file.tomb_ops.get(to),mine],keep)
+          file.tomb_ops.remove(from)
+          file.tomb_ops.remove(to)
+          match dst {
+            None => {
+              let moved = src.copy()
+              moved.set("updatedAt",pnum(next_at))
+              match moved.text("note") { Some(n) if n != "" => moved.set("noteAt",pnum(next_at)); _ => () }
+              let refs = moved.refs()
+              if refs.length() > 0 {
+                let ats : Array[(String,Double)] = []
+                for r in refs { ats_set(ats,r,next_at) }
+                moved.set("refAts",ats_json(refs,ats))
+                moved.set("refs",strs(sort_refs_by_at(ats)))
+                moved.set("refsAt",pnum(next_at))
+              }
+              match ops { Some(o) => moved.set("appliedOpIds",strs(o)); None => moved.del("appliedOpIds") }
+              doc.put(to,moved)
+            }
+            Some(d) => {
+              let merged = PEntry::empty()
+              merged.set("updatedAt",pnum(next_at))
+              let notes : Array[String] = []
+              for n in [d.text("note"),src.text("note")] { match n { Some(t) if t != "" && !notes.contains(t) => notes.push(t); _ => () } }
+              if notes.length() > 0 {
+                let joined = notes.join("\n")
+                merged.set("note",base_codec::json_str(if js_json::utf16_len(joined) > PROJECT_NOTE_MOST { js_json::utf16_slice(joined,0,PROJECT_NOTE_MOST) } else { joined }))
+                merged.set("noteAt",pnum(next_at))
+              }
+              let all : Array[base_codec::Json] = []
+              for r in d.refs() { all.push(base_codec::json_str(r)) }
+              for r in src.refs() { all.push(base_codec::json_str(r)) }
+              match normalize_refs(base_codec::json_arr(all),false)? {
+                Some(refs) => {
+                  let ats : Array[(String,Double)] = []
+                  for r in refs { ats_set(ats,r,next_at) }
+                  merged.set("refAts",ats_json(refs,ats))
+                  merged.set("refs",strs(sort_refs_by_at(ats)))
+                  merged.set("refsAt",pnum(next_at))
+                }
+                None => ()
+              }
+              let nc = max_of([d.num("noteClearedAt").unwrap_or(NEG_INF),src.num("noteClearedAt").unwrap_or(NEG_INF)])
+              if finite(nc) { merged.set("noteClearedAt",pnum(nc)) }
+              let rc = max_of([d.num("refsClearedAt").unwrap_or(NEG_INF),src.num("refsClearedAt").unwrap_or(NEG_INF)])
+              if finite(rc) { merged.set("refsClearedAt",pnum(rc)) }
+              match ops { Some(o) => merged.set("appliedOpIds",strs(o)); None => () }
+              doc.put(to,merged)
+            }
+          }
+        } else {
+          match merge_ops([file.tomb_ops.get(from),src.ops(),mine],keep) { Some(o) => file.tomb_ops.set(from,o); None => () }
+        }
+      }
+    }
+    if !snap_matches(path,snap) { continue }
+    projects_write(path,file,snap,keep)?
+    return Ok((doc,true,false))
+  }
+  Err(projects_raced())
+}
+
+// Confirmed decision ids let go of every entry and deletion (`pruneAppliedOpIds`), nothing else changed.
+fn prune_applied_op_ids(home : String, ids : Array[String], keep : Option[Array[String]]) -> Result[Bool,String] {
+  let drop : Array[String] = []
+  for s in ids { let t = s.trim(); if t != "" && !(match keep { Some(k) => k.contains(t); None => false }) && !drop.contains(t) { drop.push(t) } }
+  if drop.length() == 0 { return Ok(false) }
+  let path = projects_info_path(home)
+  for _ in 0..<PROJECTS_STAT_TRIES {
+    let (file,snap) = projects_for_write(path)?
+    if !snap.exists { return Ok(false) }
+    let mut changed = false
+    for name in file.doc.names {
+      let e = file.doc.entries[name]
+      match e.ops() {
+        Some(xs) if xs.length() > 0 => {
+          let next : Array[String] = []
+          for x in xs { if !drop.contains(x) { next.push(x) } }
+          if next.length() != xs.length() { changed = true; if next.length() > 0 { e.set("appliedOpIds",strs(next)) } else { e.del("appliedOpIds") } }
+        }
+        _ => ()
+      }
+    }
+    for name in file.tomb_ops.keys() {
+      let xs = file.tomb_ops[name]
+      let next : Array[String] = []
+      for x in xs { if !drop.contains(x) { next.push(x) } }
+      if next.length() != xs.length() { changed = true; if next.length() > 0 { file.tomb_ops.set(name,next) } else { file.tomb_ops.remove(name) } }
+    }
+    if !changed { return Ok(false) }
+    if !snap_matches(path,snap) { continue }
+    projects_write(path,file,snap,keep)?
+    return Ok(true)
+  }
+  Ok(false)
+}

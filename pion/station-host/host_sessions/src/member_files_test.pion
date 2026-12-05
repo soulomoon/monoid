@@ -1,0 +1,154 @@
+import "base_codec"
+import "host_mesh"
+import "http"
+import "sql_db"
+import "station_sys"
+
+fn hdr_val(hdrs : Array[(String, String)], name : String) -> Option[String] {
+  for kv in hdrs {
+    if kv.0 == name { return Some(kv.1) }
+  }
+  None
+}
+
+test "member session files: basename sanitization and MIME mapping" {
+  // Real clients (`client/core-ts/src/station/whole-file.ts`, `views/downloads.ts`, `test/station-file-preview.test.ts`,
+  // and `pion/app` preview callers) always pass flat upload basenames, never paths with separators.
+  // Invalid / traversal / separator / NUL names are strictly rejected with 404 station.files.notFound.
+  for bad in ["", ".", "..", "../secret.txt", "../../etc/passwd", "/etc/passwd", "sub/a.txt", "a\\b.txt", "a\u{0}b.txt"] {
+    debug_assert(sanitize_session_upload_name(bad).is_none(), "must reject: " + bad)
+  }
+  // Valid flat basenames pass.
+  for ok in ["a.txt", "Report.zip", "2026-12-04T08-00-00-abc123-Report.zip", ".hidden", "noext", "a b.bin"] {
+    debug_assert(sanitize_session_upload_name(ok) == Some(ok), "must accept: " + ok)
+  }
+  // MIME mapping matches Node sessions.ts + application/zip.
+  debug_assert(session_file_mime("a.txt") == "text/plain; charset=utf-8", "txt")
+  debug_assert(session_file_mime("README.MD") == "text/markdown; charset=utf-8", "md")
+  debug_assert(session_file_mime("data.json") == "application/json", "json")
+  debug_assert(session_file_mime("Report.zip") == "application/zip", "zip")
+  debug_assert(session_file_mime("pic.png") == "image/png", "png")
+  debug_assert(session_file_mime("UPPER.JPG") == "image/jpeg", "jpg")
+  debug_assert(session_file_mime("doc.pdf") == "application/pdf", "pdf")
+  debug_assert(session_file_mime("noext") == "application/octet-stream", "noext")
+  debug_assert(session_file_mime(".png") == "application/octet-stream", "leading dot only")
+  debug_assert(session_file_mime("raw.bin") == "application/octet-stream", "unknown ext")
+}
+
+test "member session files: strict offset/length range validation for /parts" {
+  let empty = http::query_params("name=a.txt")
+  debug_assert(parse_parts_range(empty) == Some((0L, SESSION_FILE_MAX_PART)), "defaults")
+  let ok = http::query_params("name=a.txt&offset=128&length=4096")
+  debug_assert(parse_parts_range(ok) == Some((128L, 4096L)), "valid range")
+  let zero_len = http::query_params("name=a.txt&offset=0&length=0")
+  debug_assert(parse_parts_range(zero_len) == Some((0L, 0L)), "zero length allowed")
+  let max_len = http::query_params("name=a.txt&offset=0&length=8388608")
+  debug_assert(parse_parts_range(max_len) == Some((0L, 8388608L)), "exact 8 MiB allowed")
+  for bad_q in [
+    "offset=-1&length=10",
+    "offset=abc&length=10",
+    "offset=1.5&length=10",
+    "offset=+1&length=10",
+    "offset=&length=10",
+    "offset=0&length=-5",
+    "offset=0&length=8388609",
+    "offset=0&length=xyz",
+    "offset=9999999999999999999999&length=10",
+  ] {
+    debug_assert(parse_parts_range(http::query_params(bad_q)).is_none(), "must reject: " + bad_q)
+  }
+}
+
+test "member session files: binary fidelity, segmented parts, past-EOF, symlink and dir rejection" {
+  let root = scratch("member-files")
+  let uploads = root + "/uploads"
+  let outside = root + "/outside"
+  debug_assert(station_sys::mkdir_p(uploads) && station_sys::mkdir_p(outside), "dirs")
+  debug_assert(station_sys::mkdir_p(uploads + "/dir.png"), "subdir")
+  debug_assert(station_sys::write_file_atomic(outside + "/secret.txt", "TOP_SECRET_DATA".to_bytes()), "secret")
+  debug_assert(station_sys::symlink(outside + "/secret.txt", uploads + "/escape.txt"), "symlink")
+
+  // Binary payload with NUL, non-UTF-8 bytes, and ZIP magic header.
+  let raw = Bytes::new(16)
+  raw[0] = 0x50.to_byte()
+  raw[1] = 0x4b.to_byte()
+  raw[2] = 0x03.to_byte()
+  raw[3] = 0x04.to_byte()
+  raw[4] = 0x00.to_byte()
+  raw[5] = 0xff.to_byte()
+  raw[6] = 0xfe.to_byte()
+  raw[7] = 0x80.to_byte()
+  raw[8] = 0xc3.to_byte()
+  raw[9] = 0x28.to_byte()
+  raw[10] = 0x00.to_byte()
+  raw[11] = 0xde.to_byte()
+  raw[12] = 0xad.to_byte()
+  raw[13] = 0xbe.to_byte()
+  raw[14] = 0xef.to_byte()
+  raw[15] = 0x01.to_byte()
+  debug_assert(station_sys::write_file_atomic(uploads + "/Report.zip", raw), "write zip")
+
+  // Whole read (/files): exact binary round-trip + headers.
+  let (st_w, hdrs_w, body_w) = read_session_upload_disk(uploads, "Report.zip", "Report.zip", SessionFileKind::Whole)
+  debug_assert(st_w == 200, "whole 200")
+  debug_assert(hdr_val(hdrs_w, "content-type") == Some("application/zip"), "zip mime")
+  debug_assert(hdr_val(hdrs_w, "cache-control") == Some("private, max-age=3600"), "cache-control")
+  debug_assert(body_w.to_bytes() == raw, "whole binary bytes identical")
+
+  // Segmented read (/parts): 2 parts + reassembly + stillfail-total.
+  let (st_p1, hdrs_p1, body_p1) = read_session_upload_disk(uploads, "Report.zip", "Report.zip", SessionFileKind::Part(0L, 6L, false))
+  let (st_p2, hdrs_p2, body_p2) = read_session_upload_disk(uploads, "Report.zip", "Report.zip", SessionFileKind::Part(6L, 64L, true))
+  debug_assert(st_p1 == 200 && st_p2 == 200, "parts 200")
+  debug_assert(hdr_val(hdrs_p1, "stillfail-total") == Some("16"), "p1 total")
+  debug_assert(hdr_val(hdrs_p1, "stillfail-preview").is_none(), "p1 no preview header")
+  debug_assert(hdr_val(hdrs_p2, "stillfail-total") == Some("16"), "p2 total")
+  debug_assert(hdr_val(hdrs_p2, "stillfail-preview") == Some("0"), "p2 preview fallback header")
+  let joined = (body_p1 + body_p2).to_bytes()
+  debug_assert(joined == raw, "segmented binary bytes identical")
+
+  // Past-EOF offset >= total: 200 empty body + stillfail-total.
+  let (st_eof, hdrs_eof, body_eof) = read_session_upload_disk(uploads, "Report.zip", "Report.zip", SessionFileKind::Part(99L, 64L, false))
+  debug_assert(st_eof == 200 && body_eof.length() == 0, "past-EOF empty 200")
+  debug_assert(hdr_val(hdrs_eof, "stillfail-total") == Some("16"), "past-EOF total")
+
+  // Symlink escape -> strictly 404 station.files.notFound, 0 bytes leaked.
+  let (st_sym, _, body_sym) = read_session_upload_disk(uploads, "escape.txt", "escape.txt", SessionFileKind::Whole)
+  debug_assert(st_sym == 404 && body_sym.contains("station.files.notFound") && !body_sym.contains("TOP_SECRET"), "symlink blocked")
+
+  // Directory -> strictly 404 station.files.notFound.
+  let (st_dir, _, body_dir) = read_session_upload_disk(uploads, "dir.png", "dir.png", SessionFileKind::Whole)
+  debug_assert(st_dir == 404 && body_dir.contains("station.files.notFound"), "dir blocked")
+
+  // Extracted archive temp file uses real attachment name for MIME type.
+  debug_assert(station_sys::write_file_atomic(root + "/workspace.tar.zst.reading-abc", "hello\n".to_bytes()), "temp")
+  let (st_ar, hdrs_ar, body_ar) = read_session_upload_disk(root, "workspace.tar.zst.reading-abc", "notes.txt", SessionFileKind::Part(0L, 1024L, false))
+  debug_assert(st_ar == 200 && body_ar == "hello\n", "archive temp read")
+  debug_assert(hdr_val(hdrs_ar, "content-type") == Some("text/plain; charset=utf-8"), "archive mime uses base name")
+  debug_assert(hdr_val(hdrs_ar, "stillfail-total") == Some("6"), "archive total")
+}
+
+test "member session files: query param decoding via http::query_params" {
+  let p = http::query_params("name=a+b%20c%2Bd.txt&thumb=2&&flag")
+  debug_assert(p.get("name") == Some("a b c+d.txt"), "decodes space/plus")
+  debug_assert(p.get("thumb") == Some("2"), "thumb parsed")
+  debug_assert(p.get("flag") == Some(""), "bare flag parsed as empty")
+}
+
+test "member session files: workspace and handed-over isolation via session_seen" {
+  let dir = scratch("member-files-unseen")
+  let db = match sql_db::Db::create(dir + "/s.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.run("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, workspace TEXT)", [])
+  let _ = db.run("INSERT INTO sessions(key,ws,workspace) VALUES('s1','w1','/tmp/ws1'),('s2','w2','/tmp/ws2'),('s3','handed:st2','/tmp/ws3')", [])
+  let w1_ro = viewer_of("w1", true, "viewer")
+  let w2_owner = viewer_of("w2", false, "owner")
+  // Same-workspace read-only viewer can see s1 (and GET /files, /parts are read-only safe).
+  debug_assert(session_seen(db, w1_ro, "s1", here=true), "same ws viewer allowed")
+  debug_assert(w1_ro.read_only(), "viewer is read-only")
+  // Cross-workspace owner is strictly refused.
+  debug_assert(!session_seen(db, w2_owner, "s1", here=true), "cross-ws s1 refused")
+  debug_assert(session_seen(db, w2_owner, "s2", here=true), "own ws s2 allowed")
+  // Handed-over and unknown sessions are strictly refused.
+  debug_assert(!session_seen(db, w1_ro, "s3", here=true), "handed-over s3 refused")
+  debug_assert(!session_seen(db, w1_ro, "missing", here=true), "unknown session refused")
+  db.close()
+}

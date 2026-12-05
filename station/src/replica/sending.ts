@@ -21,6 +21,14 @@ import { CHANGED, PACK_ENCODING, PACK_MAX_BYTES, PACK_MAX_FILES, type PackEntry,
 
 export { PACK_ENCODING, PACK_MAX_BYTES, PACK_MAX_FILES, type PackEntry, lackingIn, packBytes, receivePack } from "./pack.ts";
 
+/// The most serialized JSON bytes one `lacking` batch carries (well below mesh/peer.ts MAX_MESSAGE = 1 MiB, so long
+/// paths never blow the message limit and weak links never stall on a single large head, while a normal 500-file pack
+/// still fits in one batch).
+export const LACK_MAX_BYTES = 256 * 1024;
+
+const lackEntryBytes = (f: { hash: string; path: string; size: number; mtimeMs?: number; room?: string }): number =>
+  Buffer.byteLength(JSON.stringify(f), "utf8") + f.hash.length + 16;
+
 type Json = any;
 
 const run = promisify(execFile);
@@ -41,6 +49,8 @@ export type Sending = {
   packMost?: { files?: number; bytes?: number };
   /// The most hashes one `lacking` asks of.
   most: number;
+  /// The most serialized JSON bytes one `lacking` batch carries (LACK_MAX_BYTES; a test's smaller).
+  lackBytes?: number;
   /// Whether to stop between files (a cancel, the process closing).
   stopping(): boolean;
   /// The bytes the index names, as it is read (`total`), and `done` of them as each goes (or was there).
@@ -56,7 +66,7 @@ async function lackingBytes(index: CarryIndex, to: Sending): Promise<number> {
   const counted = new Set<string>();
   let bytes = 0;
   const ask = async (batch: { hash: string; path: string; size: number; mtimeMs?: number; room?: string }[]) => {
-    if (batch.length === 0) return;
+    if (batch.length === 0 || to.stopping()) return;
     const asked = [...new Set(batch.map((f) => f.hash))];
     const answer = await to.lacking(asked, batch);
     const lacking = new Set<string>(Array.isArray(answer?.lacking) ? answer.lacking : asked);
@@ -66,8 +76,10 @@ async function lackingBytes(index: CarryIndex, to: Sending): Promise<number> {
       bytes += f.size;
     }
   };
+  const maxBytes = Math.max(1, to.lackBytes ?? LACK_MAX_BYTES);
   for (const session of [...index.sessions, ...(index.agent ? [index.agent] : [])]) {
     let batch: { hash: string; path: string; size: number; mtimeMs?: number; room?: string }[] = [];
+    let batchBytes = 0;
     const room = "workspace" in session && typeof session.workspace === "string" ? session.workspace : undefined;
     const lines = createInterface({ input: createReadStream(session.at), crlfDelay: Infinity });
     try {
@@ -76,11 +88,15 @@ async function lackingBytes(index: CarryIndex, to: Sending): Promise<number> {
         if (line === "") continue;
         const f = JSON.parse(line);
         if (typeof f?.hash !== "string") continue;
-        batch.push({ hash: f.hash, path: f.path, size: f.size, mtimeMs: f.mtimeMs, ...(room !== undefined ? { room } : {}) });
-        if (batch.length >= to.most) {
+        const entry = { hash: f.hash, path: f.path, size: f.size, mtimeMs: f.mtimeMs, ...(room !== undefined ? { room } : {}) };
+        const entryBytes = lackEntryBytes(entry);
+        if (batch.length > 0 && (batch.length >= to.most || batchBytes + entryBytes > maxBytes)) {
           await ask(batch);
           batch = [];
+          batchBytes = 0;
         }
+        batch.push(entry);
+        batchBytes += entryBytes;
       }
     } finally {
       lines.close();
@@ -99,8 +115,10 @@ export async function sendGathered(g: Gathered, to: Sending, strict: boolean, jo
   const index = JSON.parse(await readFile(g.index, "utf8")) as CarryIndex;
   if (to.adds !== undefined) await to.adds(await lackingBytes(index, to));
   to.total(index.bytes);
+  const maxBytes = Math.max(1, to.lackBytes ?? LACK_MAX_BYTES);
   for (const session of [...index.sessions, ...(index.agent ? [index.agent] : [])]) {
     let batch: { hash: string; path: string; size: number; mtimeMs?: number; room?: string }[] = [];
+    let batchBytes = 0;
     // (the session's room, by which the other finds where a file of it lies there: restore.ts `carriedTo`)
     const room = "workspace" in session && typeof session.workspace === "string" ? session.workspace : undefined;
     const lines = createInterface({ input: createReadStream(session.at), crlfDelay: Infinity });
@@ -110,11 +128,15 @@ export async function sendGathered(g: Gathered, to: Sending, strict: boolean, jo
         if (line === "") continue;
         const f = JSON.parse(line);
         if (typeof f?.hash !== "string") continue;
-        batch.push({ hash: f.hash, path: f.path, size: f.size, mtimeMs: f.mtimeMs, ...(room !== undefined ? { room } : {}) });
-        if (batch.length >= to.most) {
+        const entry = { hash: f.hash, path: f.path, size: f.size, mtimeMs: f.mtimeMs, ...(room !== undefined ? { room } : {}) };
+        const entryBytes = lackEntryBytes(entry);
+        if (batch.length > 0 && (batch.length >= to.most || batchBytes + entryBytes > maxBytes)) {
           await sendBatch(to, batch, strict);
           batch = [];
+          batchBytes = 0;
         }
+        batch.push(entry);
+        batchBytes += entryBytes;
       }
     } finally {
       lines.close();
@@ -137,7 +159,7 @@ export async function sendGathered(g: Gathered, to: Sending, strict: boolean, jo
 
 /// Of `batch`, what the other station lacks, sent.
 async function sendBatch(to: Sending, batch: { hash: string; path: string; size: number; mtimeMs?: number; room?: string }[], strict: boolean): Promise<void> {
-  if (batch.length === 0) return;
+  if (batch.length === 0 || to.stopping()) return;
   const asked = [...new Set(batch.map((f) => f.hash))];
   const answer = await to.lacking(asked, batch);
   const lacking = new Set<string>(Array.isArray(answer?.lacking) ? answer.lacking : asked);

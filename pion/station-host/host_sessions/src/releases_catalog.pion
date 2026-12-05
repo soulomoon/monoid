@@ -1,0 +1,749 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "readops_local"
+import "sql_db"
+import "station_sys"
+
+fn cloud_origin(w : World, data : String) -> String {
+  match fs_read(w, data + "/mesh/cloud.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => {
+        let mut o = field(j, "origin").trim()
+        while o.ends_with("/") { o = o.slice(0, o.length() - 1) }
+        o
+      }
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn current_update_channel(w : World, data : String) -> String {
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => {
+        let ch = field(j, "updateChannel").trim()
+        if ch == "beta" || ch == "stable" { ch } else { "stable" }
+      }
+      Err(_) => "stable"
+    }
+    Err(_) => "stable"
+  }
+}
+
+fn current_station_version(w : World, data : String) -> String {
+  match fs_read(w, data + "/run/health.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => {
+        let v = field(j, "version").trim()
+        if v != "" { return v }
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+  match fs_read(w, data + "/app/BUILD") {
+    Ok(b) if b.trim() != "" => "0.1." + b.trim()
+    _ => "0.1.0"
+  }
+}
+
+// Trusted release signing keys (1:1 with pion/station-main/packages/station_cli/src/update_signed.pion).
+let BUILTIN_RELEASE_KEYS : Array[String] = [
+  "vJeYSXYJW04ANrn49w+I7nzS/8NFsh1MKwRCiJ8PVPI=",
+  "pvYJzkDfZGPRIPSLQ0jQDTXwhkwfbMsUtXxdVavugxc=",
+]
+
+fn release_key_id_of(raw_b64 : String) -> Option[(String, Bytes)] {
+  match base_codec::base64_decode(raw_b64.trim()) {
+    Some(pk) if pk.length() == 32 => {
+      let hex = crypto::sha256_hex(pk)
+      let kid = if hex.length() >= 16 { hex.slice(0, 16) } else { hex }
+      Some((kid, pk))
+    }
+    _ => None
+  }
+}
+
+fn trusted_release_key_map(w : World) -> Map[String, Bytes] {
+  let out : Map[String, Bytes] = Map::new()
+  for k in BUILTIN_RELEASE_KEYS {
+    match release_key_id_of(k) {
+      Some((kid, pk)) => out.set(kid, pk)
+      None => ()
+    }
+  }
+  let extra = env_get(w, "STILLFAIL_RELEASE_KEYS").unwrap_or("").trim()
+  if extra != "" {
+    for part in extra.split(",") {
+      match release_key_id_of(part) {
+        Some((kid, pk)) => out.set(kid, pk)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn is_valid_release_version(ver : String, build_n : Int64) -> Bool {
+  if build_n < 0L || !ver.starts_with("0.") { return false }
+  let suffix = "." + build_n.to_string()
+  if !ver.ends_with(suffix) { return false }
+  let mid_end = ver.length() - suffix.length()
+  if mid_end <= 2 { return false }
+  for i in 2..<mid_end {
+    let c = ver.code_unit_at(i)
+    if c < 48 || c > 57 { return false }
+  }
+  true
+}
+
+// Fail-closed Ed25519 release feed verification; returns ONLY the verified inner payload.
+fn verify_and_extract_release_feed(trusted : Map[String, Bytes], doc : base_codec::Json) -> Option[base_codec::Json] {
+  let rel_b64 = field(doc, "release").trim()
+  let sig_b64 = field(doc, "signature").trim()
+  let kid = field(doc, "key").trim()
+  if rel_b64 == "" || sig_b64 == "" || kid == "" { return None }
+  let pk = match trusted.get(kid) { Some(k) => k; None => return None }
+  let rel_bytes = match base_codec::base64_decode(rel_b64) { Some(b) => b; None => return None }
+  let sig_bytes = match base_codec::base64_decode(sig_b64) { Some(b) if b.length() == 64 => b; _ => return None }
+  if !crypto::ed25519_verify(pk, rel_bytes, sig_bytes) { return None }
+  let inner = match base_codec::json_parse(rel_bytes.to_string()) { Ok(j) => j; Err(_) => return None }
+  if field(inner, "kind") != "stillfail-station-release" { return None }
+  let ver = field(inner, "version").trim()
+  let build_n = match base_codec::json_get(inner, "build") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+  if !is_valid_release_version(ver, build_n) { return None }
+  let outer_ver = field(doc, "version").trim()
+  if outer_ver != "" && outer_ver != ver { return None }
+  match base_codec::json_get(inner, "builds") {
+    Some(Obj(_)) => Some(inner)
+    _ => None
+  }
+}
+
+fn fetch_release_feed(w : World, data : String, stop : host_runtime::CancelToken) -> Option[base_codec::Json] {
+  let origin = cloud_origin(w, data)
+  if origin == "" { return None }
+  let ch = current_update_channel(w, data)
+  let path = if ch == "beta" { "/releases/station-beta.json" } else { "/releases/station.json" }
+  let (st, body, _) = match host_connects::http_request_cancel(w, stop, "GET", origin + path, [], "", 10000) {
+    Ok(r) => r
+    Err(_) => return None
+  }
+  if st != 200 || body == "" { return None }
+  let doc = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => return None }
+  let inner = match verify_and_extract_release_feed(trusted_release_key_map(w), doc) {
+    Some(v) => v
+    None => return None
+  }
+  let out = base_codec::json_obj([
+    ("channel", base_codec::json_str(ch)),
+    ("version", base_codec::json_str(field(inner, "version"))),
+    ("build", prop(inner, "build")),
+    ("commit", base_codec::json_str(field(inner, "commit"))),
+    ("fetchedAt", base_codec::json_int64(clock_now_ms(w))),
+  ])
+  let _ = station_sys::write_file_atomic(data + "/run/latest-release.json", (base_codec::json_stringify(out) + "\n").to_bytes())
+  Some(out)
+}
+
+fn read_cached_release(w : World, data : String) -> Option[base_codec::Json] {
+  match fs_read(w, data + "/run/latest-release.json") {
+    Ok(text) => match base_codec::json_parse(text) { Ok(j) => Some(j); Err(_) => None }
+    Err(_) => None
+  }
+}
+
+fn parse_wait_spec_json(spec : String) -> Result[base_codec::Json, String] {
+  let s = spec.trim()
+  if s.starts_with("pr:") {
+    let rest = s.slice(3, s.length())
+    match base_codec::parse_int64_str(rest) {
+      Some(n) if n > 0L => return Ok(base_codec::json_obj([("kind", base_codec::json_str("pr")), ("value", base_codec::json_int64(n))]))
+      _ => return Err("invalid wait condition: " + s)
+    }
+  }
+  if s.starts_with("fix:FB-") || s.starts_with("fix:fb-") {
+    let rest = s.slice(7, s.length())
+    match base_codec::parse_int64_str(rest) {
+      Some(n) if n > 0L => return Ok(base_codec::json_obj([("kind", base_codec::json_str("fix")), ("value", base_codec::json_int64(n))]))
+      _ => return Err("invalid wait condition: " + s)
+    }
+  }
+  if s.starts_with("commit:") {
+    let h = station_common::ascii_lower(s.slice(7, s.length()))
+    if h.length() >= 7 && h.length() <= 40 {
+      return Ok(base_codec::json_obj([("kind", base_codec::json_str("commit")), ("value", base_codec::json_str(h))]))
+    }
+    return Err("invalid wait condition: " + s)
+  }
+  if s.starts_with("version:") {
+    let v = s.slice(8, s.length())
+    if v.starts_with("0.") {
+      return Ok(base_codec::json_obj([("kind", base_codec::json_str("version")), ("value", base_codec::json_str(v))]))
+    }
+    return Err("invalid wait condition: " + s)
+  }
+  if s.starts_with("after:") {
+    let v = s.slice(6, s.length())
+    if v.starts_with("0.") {
+      return Ok(base_codec::json_obj([("kind", base_codec::json_str("after")), ("value", base_codec::json_str(v))]))
+    }
+    return Err("invalid wait condition: " + s)
+  }
+  Err("invalid wait condition: " + s + " (expected pr:N, fix:FB-N, commit:SHA, version:0.x.y, or after:0.x.y)")
+}
+
+fn read_auto_update_when(w : World, data : String) -> Option[base_codec::Json] {
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(cfg) => match base_codec::json_get(cfg, "autoUpdateWhen") {
+        Some(Obj(fs)) => Some(base_codec::json_obj(fs))
+        _ => None
+      }
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+// P1-6: Read the real `OVERRIDE` file written in the app directory (station/src/updates/override.ts:79, update.pion:773).
+fn has_release_override(app_dir : String) -> Bool {
+  if app_dir == "" { return false }
+  match station_sys::read_file_strict(app_dir + "/OVERRIDE") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) {
+      Ok(doc) => {
+        let k = field(doc, "kind")
+        k == "bundle" || k == "overlay"
+      }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+fn read_auto_update_enabled(w : World, data : String) -> Bool {
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(doc) => match base_codec::json_get(doc, "autoUpdate") { Some(Bool(b)) => b; _ => false }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+fn apply_station_version_wait(
+  fs : Array[(String, base_codec::Json)],
+  parsed_conds : Option[Array[base_codec::Json]],
+  has_ov : Bool,
+  now_ms : Int64,
+) -> Bool {
+  match parsed_conds {
+    None => {
+      let kept : Array[(String, base_codec::Json)] = []
+      let mut removed = false
+      let mut restore_auto = false
+      for kv in fs {
+        if kv.0 == "autoUpdateWhen" {
+          removed = true
+          restore_auto = match base_codec::json_get(kv.1, "restoreAuto") { Some(Bool(true)) => true; _ => false }
+        } else {
+          kept.push(kv)
+        }
+      }
+      if removed {
+        if !has_ov && restore_auto {
+          base_codec::json_obj_set(kept, "autoUpdate", base_codec::json_bool(true))
+        }
+        fs.clear()
+        for kv in kept { fs.push(kv) }
+      }
+      removed
+    }
+    Some(conds) => {
+      let cur = base_codec::json_obj(fs)
+      let restore_auto = match base_codec::json_get(cur, "autoUpdateWhen") {
+        Some(ex) => match base_codec::json_get(ex, "restoreAuto") { Some(Bool(b)) => b; _ => false }
+        None => match base_codec::json_get(cur, "autoUpdate") { Some(Bool(b)) => b; _ => false }
+      }
+      let when_fs : Array[(String, base_codec::Json)] = [
+        ("wait", base_codec::json_arr(conds)),
+        ("restoreAuto", base_codec::json_bool(restore_auto)),
+        ("setAt", sql_db::int64_to_json(now_ms)),
+      ]
+      if has_ov { when_fs.push(("forOverride", base_codec::json_bool(true))) }
+      base_codec::json_obj_set(fs, "autoUpdate", base_codec::json_bool(false))
+      base_codec::json_obj_set(fs, "autoUpdateWhen", base_codec::json_obj(when_fs))
+      true
+    }
+  }
+}
+
+fn handle_station_version_mcp(w : World, data : String, app_dir : String, args : base_codec::Json) -> base_codec::Json {
+  let act = field(args, "action").trim()
+  let effective = if act == "" { "list" } else { act }
+  if effective != "list" && effective != "update" && effective != "back" && effective != "wait" {
+    return text_result("action: list, update, back or wait", true)
+  }
+  if effective == "wait" {
+    let clear = match base_codec::json_get(args, "clear") { Some(Bool(true)) => true; _ => false }
+    let has_ov = has_release_override(app_dir)
+    if clear {
+      match host_upkeep::update_config(w, data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        Ok(apply_station_version_wait(fs, None, has_ov, clock_now_ms(w)))
+      }) {
+        Ok(_) => ()
+        Err(e) => return text_result("failed to clear wait conditions: " + e, true)
+      }
+    } else {
+      let parsed_conds : Array[base_codec::Json] = []
+      match base_codec::json_get(args, "until") {
+        Some(Arr(items)) => {
+          for it in items {
+            match it {
+              Str(s) => match parse_wait_spec_json(s) {
+                Ok(c) => parsed_conds.push(c)
+                Err(e) => return text_result(e, true)
+              }
+              _ => return text_result("wait: pass until (array of conditions) or clear: true", true)
+            }
+          }
+        }
+        _ => return text_result("wait: pass until (array of conditions) or clear: true", true)
+      }
+      let now_ms = clock_now_ms(w)
+      match host_upkeep::update_config(w, data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        Ok(apply_station_version_wait(fs, Some(parsed_conds), has_ov, now_ms))
+      }) {
+        Ok(_) => ()
+        Err(e) => return text_result("failed to save wait conditions: " + e, true)
+      }
+    }
+  } else if effective != "list" {
+    return text_result("release updates require the release launcher", true)
+  }
+  let ver = current_station_version(w, data)
+  let ch = current_update_channel(w, data)
+  let cached = read_cached_release(w, data)
+  let latest_v = match cached {
+    Some(c) => {
+      let v = field(c, "version")
+      if v != "" { base_codec::json_str(v) } else { base_codec::json_null() }
+    }
+    None => base_codec::json_null()
+  }
+  let newer = match latest_v {
+    Str(lv) => lv != "" && lv != ver
+    _ => false
+  }
+  let auto_on = read_auto_update_enabled(w, data)
+  // Key order matters: ["version", "latest", "newer", "channel", "auto", "autoAfter", "earlier", "state"]
+  let fields : Array[(String, base_codec::Json)] = [
+    ("version", base_codec::json_str(ver)),
+    ("latest", latest_v),
+    ("newer", base_codec::json_bool(newer)),
+    ("channel", base_codec::json_str(ch)),
+    ("auto", base_codec::json_bool(auto_on)),
+    ("autoAfter", base_codec::json_null()),
+    ("earlier", base_codec::json_arr([])),
+    ("state", base_codec::json_str("idle")),
+  ]
+  match read_auto_update_when(w, data) {
+    Some(aw) => fields.push(("autoWhen", aw))
+    None => ()
+  }
+  text_result(base_codec::json_stringify(base_codec::json_obj(fields)), false)
+}
+
+fn catalog_price_for(w : World, data : String, model : String) -> Option[(Double, Double, Double)] {
+  // 1. Check data/model-catalog.json first.
+  match fs_read(w, data + "/model-catalog.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(doc) => match base_codec::json_get(doc, "models") {
+        Some(models) => match base_codec::json_get(models, model) {
+          Some(entry) => match base_codec::json_get(entry, "cost") {
+            Some(cost) => {
+              let inp = match base_codec::json_get(cost, "input") { Some(Num(v, _)) => Some(v); _ => None }
+              let outp = match base_codec::json_get(cost, "output") { Some(Num(v, _)) => Some(v); _ => None }
+              let cr = match base_codec::json_get(cost, "cacheRead") { Some(Num(v, _)) => Some(v); _ => None }
+              match (inp, outp) {
+                (Some(i), Some(o)) => return Some((i, o, cr.unwrap_or(i)))
+                _ => ()
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+        None => ()
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+  // 2. Fallback to built-in default price table.
+  let built_in : Array[(String, Double, Double, Double)] = [
+    ("gpt-6-astra", 10.0, 50.0, 1.0),
+    ("gpt-6.1-sol", 2.0, 10.0, 0.1),
+    ("gpt-6.1-terra", 1.0, 5.0, 0.05),
+    ("gpt-6-sol", 2.0, 10.0, 0.2),
+    ("gpt-6-luna", 0.1, 0.5, 0.01),
+    ("gpt-5.6-sol", 4.0, 20.0, 0.4),
+    ("claude-fable-5-2", 8.0, 40.0, 0.2),
+    ("claude-fable-5-1", 10.0, 50.0, 0.25),
+    ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-opus-5-5", 4.0, 20.0, 0.2),
+    ("claude-opus-5", 5.0, 25.0, 0.5),
+    ("claude-opus-4-8", 5.0, 25.0, 0.5),
+    ("claude-opus-4-7", 5.0, 25.0, 0.5),
+    ("claude-opus-4-6", 5.0, 25.0, 0.5),
+    ("claude-opus-4-5", 5.0, 25.0, 0.5),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+    ("claude-sonnet-5", 2.0, 10.0, 0.2),
+    ("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4-5", 3.0, 15.0, 0.3),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.1),
+  ]
+  for row in built_in {
+    if model == row.0 || model.starts_with(row.0 + "[") {
+      return Some((row.1, row.2, row.3))
+    }
+  }
+  None
+}
+
+fn catalog_entry_sees_images(entry : base_codec::Json) -> Bool {
+  match base_codec::json_get(entry, "input") {
+    Some(Arr(items)) => {
+      for item in items {
+        match item {
+          Str(v) if v == "image" => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn catalog_sees_images_for(data : String, model : String) -> Option[Bool] {
+  let bare = station_sessions::base_model_key(model)
+  if bare == "" { return None }
+  match station_sys::read_file_strict(data + "/model-catalog.json") {
+    Ok(bytes) => match base_codec::json_parse(bytes.to_string()) {
+      Ok(doc) => match base_codec::json_get(doc, "models") {
+        Some(models) => {
+          match base_codec::json_get(models, model) {
+            Some(entry) => return Some(catalog_entry_sees_images(entry))
+            None => ()
+          }
+          match base_codec::json_get(models, bare) {
+            Some(entry) => return Some(catalog_entry_sees_images(entry))
+            None => ()
+          }
+          let (agy_base, agy_tier) = station_sessions::agy_base_model(bare)
+          if agy_tier.is_some() {
+            match base_codec::json_get(models, agy_base) {
+              Some(entry) => return Some(catalog_entry_sees_images(entry))
+              None => ()
+            }
+          }
+          None
+        }
+        None => None
+      }
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+fn compute_row_cost(w : World, data : String, model : String, inp : Double, cr : Double, cw : Double, cwl : Double, outp : Double) -> Option[Double] {
+  match catalog_price_for(w, data, model) {
+    None => None
+    Some((pi, po, pcr)) => {
+      let c = (inp * pi + outp * po + cr * pcr + cw * pi * 1.25 + cwl * pi * 2.0) / 1000000.0
+      Some(c)
+    }
+  }
+}
+
+fn reprice_all_sessions(w : World, data : String) -> Unit {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(_) => return
+  }
+  let sess_rows = match db.all("SELECT DISTINCT session FROM usage_totals", []) {
+    Ok(rs) => rs
+    Err(_) => { db.close(); return }
+  }
+  for sr in sess_rows {
+    let key = text_column(sr, "session")
+    if key == "" { continue }
+    let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let rows = t.all("SELECT model, calls, input, cache_read, cache_write, cache_write_long, output FROM usage_totals WHERE session=?1", [base_codec::json_str(key)])?
+      let mut calls = 0.0
+      let mut input = 0.0
+      let mut cached = 0.0
+      let mut output = 0.0
+      let mut cost = 0.0
+      let mut unpriced = 0.0
+      for r in rows {
+        let m = text_column(r, "model")
+        let rc = count_number(r, "calls")
+        let ri = count_number(r, "input")
+        let rcr = count_number(r, "cache_read")
+        let rcw = count_number(r, "cache_write")
+        let rcwl = count_number(r, "cache_write_long")
+        let ro = count_number(r, "output")
+        calls += rc
+        input += ri + rcr + rcw + rcwl
+        cached += rcr
+        output += ro
+        match compute_row_cost(w, data, m, ri, rcr, rcw, rcwl, ro) {
+          Some(c) => cost += c
+          None => unpriced += rc
+        }
+      }
+      let _ = t.run(
+        "INSERT INTO session_usage(session,usage) VALUES(?1,json_object('model',NULL,'contextWindow',NULL,'modelCalls',?2,'inputTokens',?3,'cachedTokens',?4,'outputTokens',?5,'cost',?6,'unpricedCalls',?7)) ON CONFLICT(session) DO UPDATE SET usage=json_set(session_usage.usage,'$.modelCalls',?2,'$.inputTokens',?3,'$.cachedTokens',?4,'$.outputTokens',?5,'$.cost',?6,'$.unpricedCalls',?7)",
+        [
+          base_codec::json_str(key),
+          base_codec::json_num(calls),
+          base_codec::json_num(input),
+          base_codec::json_num(cached),
+          base_codec::json_num(output),
+          base_codec::json_num(cost),
+          base_codec::json_num(unpriced),
+        ],
+      )?
+      Ok(())
+    })
+  }
+  db.close()
+}
+
+fn encode_uri_component(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let bs = s.to_bytes()
+  let sb = StringBuilder()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int() & 255
+    let unreserved =
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41
+    if unreserved {
+      sb.write_byte(b as Byte)
+    } else {
+      sb.write_byte(37 as Byte)
+      sb.write_byte((hex.code_unit_at((b >> 4) & 15)) as Byte)
+      sb.write_byte((hex.code_unit_at(b & 15)) as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+fn fetch_model_catalog_once(w : World, data : String, last_etag : String, stop : host_runtime::CancelToken, want_etag : Option[String] = None) -> String {
+  let origin = cloud_origin(w, data)
+  if origin == "" { return last_etag }
+  let url = match want_etag {
+    Some(v) if v != "" => origin + "/v1/models?v=" + encode_uri_component(v)
+    _ => origin + "/v1/models"
+  }
+  let (st, body, etag) = match host_connects::http_request_cancel(w, stop, "GET", url, [], "", 8000) {
+    Ok(r) => r
+    Err(_) => return last_etag
+  }
+  if st != 200 || body == "" { return last_etag }
+  if etag != "" && etag == last_etag { return last_etag }
+  match base_codec::json_parse(body) {
+    Ok(j) => {
+      let models = base_codec::json_get(j, "models").unwrap_or(base_codec::json_obj([]))
+      let cat = base_codec::json_obj([
+        ("etag", base_codec::json_str(etag)),
+        ("models", models),
+      ])
+      if station_sys::write_file_atomic(data + "/model-catalog.json", (base_codec::json_stringify(cat) + "\n").to_bytes()) {
+        reprice_all_sessions(w, data)
+        return etag
+      }
+    }
+    Err(_) => ()
+  }
+  last_etag
+}
+
+fn sleep_watch_ms(w : World, stop : host_runtime::CancelToken, ms : Int) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  match opened {
+    Ok(r) => {
+      let _ = r.wait(w, ms)
+      r.close(w)
+    }
+    Err(_) => ()
+  }
+}
+
+struct RigWatchState {
+  mut checked_initial : Bool
+  mut last_cloud : String
+  mut pending_rig_due : Bool
+  mut retry_at : Int64
+  mut backoff_ms : Int64
+}
+
+// Single step of rig-due startup & hot-reload watcher (shared by production and unit tests).
+// On `WriteFailed`, NEVER advances `checked_initial` or `last_cloud`, and arms exponential backoff retry.
+// On `NoChange`, records the EXACT `cloud_now` snapshot that was inspected (never re-reading disk),
+// so a `rig_due` written right after `cloud_now` was read differs from `last_cloud` and triggers next tick.
+// Calls `has_due_fn()` ONLY after `MixedMode` (0 `CloudStore::open` calls/sec when idle!).
+// Returns `(yield_rig_only, emit_overview_change)`.
+fn step_rig_watch(
+  st : RigWatchState,
+  now_ms : Int64,
+  mcp_ready : Bool,
+  cloud_now : String,
+  has_due_fn : () -> Bool,
+  apply_fn : (String) -> RigApplyOutcome,
+  read_cloud_fn : () -> String,
+) -> (Bool, Bool) {
+  let retry_due = st.retry_at > 0L && now_ms >= st.retry_at
+  let initial_due = !st.checked_initial && mcp_ready && (st.retry_at == 0L || retry_due)
+  if initial_due {
+    match apply_fn(cloud_now) {
+      YieldRigOnly => return (true, false)
+      MixedMode => {
+        st.checked_initial = true
+        st.retry_at = 0L
+        st.backoff_ms = 500L
+        st.last_cloud = read_cloud_fn()
+        st.pending_rig_due = has_due_fn()
+        return (false, true)
+      }
+      NoChange => {
+        st.checked_initial = true
+        st.retry_at = 0L
+        st.backoff_ms = 500L
+        st.last_cloud = cloud_now
+        st.pending_rig_due = false
+        return (false, false)
+      }
+      WriteFailed => {
+        st.pending_rig_due = true
+        st.retry_at = now_ms + st.backoff_ms
+        st.backoff_ms = if st.backoff_ms * 2L > 10000L { 10000L } else { st.backoff_ms * 2L }
+        return (false, false)
+      }
+    }
+  }
+  let cloud_changed = cloud_now != st.last_cloud
+  if (cloud_changed || st.pending_rig_due) && (st.retry_at == 0L || retry_due) {
+    match apply_fn(cloud_now) {
+      YieldRigOnly => return (true, false)
+      MixedMode => {
+        st.retry_at = 0L
+        st.backoff_ms = 500L
+        st.last_cloud = read_cloud_fn()
+        st.pending_rig_due = has_due_fn()
+        return (false, true)
+      }
+      NoChange => {
+        st.retry_at = 0L
+        st.backoff_ms = 500L
+        st.last_cloud = cloud_now
+        st.pending_rig_due = false
+        return (false, cloud_changed)
+      }
+      WriteFailed => {
+        st.pending_rig_due = true
+        st.retry_at = now_ms + st.backoff_ms
+        st.backoff_ms = if st.backoff_ms * 2L > 10000L { 10000L } else { st.backoff_ms * 2L }
+        return (false, false)
+      }
+    }
+  }
+  (false, false)
+}
+
+fn run_catalog_and_feed_watcher(
+  w : World,
+  data : String,
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+  plane_said : Option[host_mesh::PlaneSaidLatch] = None,
+  box : Option[host_runtime::Mailbox[Request]] = None,
+  plane : Option[host_mesh::PlaneInbox] = None,
+  on_rig_yield : Option[host_runtime::CancelToken] = None,
+) -> Unit {
+  if host_runtime::cancelled(stop) { return }
+  let _ = fetch_release_feed(w, data, stop)
+  if host_runtime::cancelled(stop) { return }
+  let mut last_channel = current_update_channel(w, data)
+  let mut last_etag = fetch_model_catalog_once(w, data, "", stop)
+  if host_runtime::cancelled(stop) { return }
+  let mut last_cfg = fs_read(w, data + "/config.json").unwrap_or("")
+  let rig_watch = RigWatchState::{
+    checked_initial: false,
+    last_cloud: fs_read(w, data + "/mesh/cloud.json").unwrap_or(""),
+    pending_rig_due: false,
+    retry_at: 0L,
+    backoff_ms: 500L,
+  }
+  while !host_runtime::cancelled(stop) {
+    let batch = match plane_said {
+      Some(latch) => latch.wait_timeout(150L)
+      None => {
+        sleep_watch_ms(w, stop, 150)
+        host_mesh::PlaneSaidBatch::{ release: false, models: None }
+      }
+    }
+    if host_runtime::cancelled(stop) { break }
+    if batch.release {
+      let _ = fetch_release_feed(w, data, stop)
+    }
+    match batch.models {
+      Some(etag_opt) => { last_etag = fetch_model_catalog_once(w, data, last_etag, stop, want_etag=etag_opt) }
+      None => ()
+    }
+    let now_ms = clock_monotonic_us() / 1000L
+    let mcp_ready = fs_read(w, data + "/run/mcp.json").is_ok()
+    let cloud_now = fs_read(w, data + "/mesh/cloud.json").unwrap_or("")
+    let (should_yield, cloud_changed) = step_rig_watch(
+      rig_watch,
+      now_ms,
+      mcp_ready,
+      cloud_now,
+      fn() -> Bool { plan_rig_due(data).is_some() },
+      fn(snap : String) -> RigApplyOutcome { apply_rig_due_via_box(data, box, plane, cloud_snapshot=Some(snap)) },
+      fn() -> String { fs_read(w, data + "/mesh/cloud.json").unwrap_or("") },
+    )
+    if should_yield {
+      match on_rig_yield { Some(tok) => host_runtime::cancel(tok); None => () }
+      return
+    }
+    if cloud_changed {
+      let _ = on_change.send(true)
+    }
+    let ch = current_update_channel(w, data)
+    if ch != last_channel {
+      last_channel = ch
+      let _ = fetch_release_feed(w, data, stop)
+      if host_runtime::cancelled(stop) { break }
+      let _ = on_change.send(true)
+    }
+    let cfg_now = fs_read(w, data + "/config.json").unwrap_or("")
+    if cfg_now != last_cfg {
+      last_cfg = cfg_now
+      let _ = on_change.send(true)
+    }
+  }
+}

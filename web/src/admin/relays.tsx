@@ -125,7 +125,7 @@ const SERIES = [css.seriesFirst, css.seriesSecond];
  * other only muddy), from 0 at the foot to the highest value of any of its series at the top (its peak, said above
  * it); a gap where a bucket has no value.
  */
-function LoadChart({ chart, ticks }: { chart: RelayChart; ticks: Relay["ticks"] }) {
+export function LoadChart({ chart, ticks }: { chart: RelayChart; ticks: Relay["ticks"] }) {
   const n = Math.max(1, ...chart.series.map((s) => s.values.length));
   const top = Math.max(0, ...chart.series.flatMap((s) => s.values.filter((v): v is number => v !== null)));
   // Drawn in a box 0–100 across (stretched to the chart's width; the lines keep their width) and 0–100 down.

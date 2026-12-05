@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { backfillPendingAudit, initializePendingIndex, pendingAuditComplete, PENDING_DUPLICATES } from "../src/vault/pending-index.ts";
 import { Secrets } from "../src/vault/secrets.ts";
 import { VaultStore } from "../src/vault/store.ts";
+import { withoutUseReader } from "./vault-no-reader.ts";
 
 const viewer = { sub: "alice", email: "alice@example.test" };
 const lock = { ws: "w" } as never;
@@ -193,24 +194,34 @@ test("a file-backed pending list does not wait for its old audit, and can stop d
   const vaults = new VaultStore(db);
   vaults.putVault({ ws: "w", id: "alice-v", seq: 0, members: ["alice"] } as never);
   vaults.putVault({ ws: "w", id: "bob-v", seq: 0, members: ["bob"] } as never);
-  const secrets = new Secrets({ db, data: ".", now: () => 0, home: () => "w", lock: () => lock,
-    hub: { store: { subscribe() {}, getSession() { return {}; } } } as never,
-    proxy: {} as never, vaults, plain: {} as never });
+  let secrets: Secrets | null = null;
   try {
-    const insert = db.prepare("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?,'s','pending',?)");
-    insert.run("r", '{"ws":"w","id":"r","session":"s","vault":"bob-v","vault":"alice-v","at":0,"item":"i","mode":"env","status":"pending"}');
-    db.exec("BEGIN");
-    for (let i = 0; i < 2048; i++) {
-      const id = `z${String(i).padStart(4, "0")}`;
-      insert.run(id, JSON.stringify({ ws: "w", id, session: "s", vault: "bob-v", at: 0, item: "i", mode: "env", status: "pending" }));
+    // Seed an already-indexed store without starting the background use-reader process during setup, so direct
+    // writes (inserting 2049 rows and clearing the audit tables) cannot race with an active background writer.
+    const init = new Secrets({ db: withoutUseReader(db), data: ".", now: () => 0, home: () => "w", lock: () => lock,
+      hub: { store: { subscribe() {}, getSession() { return {}; } } } as never,
+      proxy: {} as never, vaults, plain: {} as never });
+    try {
+      const insert = db.prepare("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w',?,'s','pending',?)");
+      insert.run("r", '{"ws":"w","id":"r","session":"s","vault":"bob-v","vault":"alice-v","at":0,"item":"i","mode":"env","status":"pending"}');
+      db.exec("BEGIN");
+      for (let i = 0; i < 2048; i++) {
+        const id = `z${String(i).padStart(4, "0")}`;
+        insert.run(id, JSON.stringify({ ws: "w", id, session: "s", vault: "bob-v", at: 0, item: "i", mode: "env", status: "pending" }));
+      }
+      db.exec("COMMIT");
+      await init.preparePending("w", true);
+    } finally {
+      await init.close();
     }
-    db.exec("COMMIT");
-    await secrets.preparePending("w", true);
     db.exec("DELETE FROM vault_pending_audit_v2; DELETE FROM vault_pending_duplicates_v2");
+    secrets = new Secrets({ db, data: ".", now: () => 0, home: () => "w", lock: () => lock,
+      hub: { store: { subscribe() {}, getSession() { return {}; } } } as never,
+      proxy: {} as never, vaults, plain: {} as never });
     await secrets.preparePending("w", true);
     assert.equal(pendingAuditComplete(db, "w"), false);
     assert.deepEqual(secrets.pending("w", lock, viewer).map((r) => r.id), ["r"]);
-  } finally { await secrets.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { await secrets?.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
   await new Promise<void>((resolve) => setImmediate(resolve));
 });
 
@@ -221,7 +232,7 @@ test("an older connection's prepared update is checked after the audit triggers 
   const vaults = new VaultStore(db);
   vaults.putVault({ ws: "w", id: "alice-v", seq: 0, members: ["alice"] } as never);
   vaults.putVault({ ws: "w", id: "bob-v", seq: 0, members: ["bob"] } as never);
-  const secrets = new Secrets({ db, data: ".", now: () => 0, home: () => "w", lock: () => lock,
+  const secrets = new Secrets({ db: withoutUseReader(db), data: ".", now: () => 0, home: () => "w", lock: () => lock,
     hub: { store: { subscribe() {}, getSession() { return {}; } } } as never,
     proxy: {} as never, vaults, plain: {} as never });
   const old = new DatabaseSync(path);
@@ -270,7 +281,7 @@ test("pending audit readiness and duplicate candidates share a snapshot", async 
   const vaults = new VaultStore(observed);
   vaults.putVault({ ws: "w", id: "alice-v", seq: 0, members: ["alice"] } as never);
   vaults.putVault({ ws: "w", id: "bob-v", seq: 0, members: ["bob"] } as never);
-  const secrets = new Secrets({ db: observed, data: ".", now: () => 0, home: () => "w", lock: () => lock,
+  const secrets = new Secrets({ db: withoutUseReader(observed), data: ".", now: () => 0, home: () => "w", lock: () => lock,
     hub: { store: { subscribe() {}, getSession() { return {}; } } } as never,
     proxy: {} as never, vaults, plain: {} as never });
   try {

@@ -4,8 +4,9 @@
 // deleted since they spent, enough people and models that the days' legend takes two lines on a phone. Each value is
 // made by the core's own views (views/usage.ts usageView, views/usage-summary.ts usageSummary, the accounts as
 // views/profiles.ts workspaceProfiles lists them) and shaped as it goes out (conform `UsageView`), for the app's fixture
-// `settings-usage-real` (apps/mbui/src/sfapp/settings/usage_real.mbt: its screens' sweeps and the page's pictures).
-// USAGE_APP_WRITE=1 writes it; otherwise this fails where it is not what the core makes now.
+// `settings-usage-real` (pion/app/packages/settings/src/usage_real.pion: its screens' sweeps and the page's pictures),
+// each value one `#|` line there, in order. USAGE_APP_WRITE=1 writes them in place; otherwise this fails where they are not
+// what the core makes now.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,7 +21,7 @@ holdLanguage();
 // deno-lint-ignore no-explicit-any
 type J = any;
 
-const FILE = join(import.meta.dirname, "../../../apps/mbui/src/sfapp/settings/usage_real.mbt");
+const FILE = join(import.meta.dirname, "../../../pion/app/packages/settings/src/usage_real.pion");
 const write = process.env.USAGE_APP_WRITE === "1";
 
 const DAY_MS = 86_400_000;
@@ -140,33 +141,38 @@ function accounts(): J[] {
 }
 
 /// What the app is sent of `usage` at `days`, split by `split` (none: the core's choice): no summary (given apart).
-function shaped(days: number, split: string): J {
+function shaped(days: number, split: string, prices = false): J {
   const ss = sources();
-  const v = usageView(ss, days, NOW, OFFSET, { id: "lin@cue.surf", email: "lin@cue.surf" }, MEMBERS, split === "" ? {} : { split }, accounts());
+  const opts = { ...(split === "" ? {} : { split }), ...(prices ? { prices: true } : {}) };
+  const v = usageView(ss, days, NOW, OFFSET, { id: "lin@cue.surf", email: "lin@cue.surf" }, MEMBERS, opts, accounts());
   const out = conform("UsageView", v) as J;
   assert.ok("ok" in out, JSON.stringify(out));
   return out.ok;
 }
 
-function made(): string {
+/// The values the app's fixture holds, in the order its `#|` lines hold them: each (days, split), prices, then summary.
+function made(): string[] {
   const summary = conform("UsageView", { ...shaped(7, ""), summary: usageSummary(sources(), NOW, OFFSET, "cue") }) as J;
   assert.ok("ok" in summary);
-  let out = "// Made by client/core-ts/test/usage-app.test.ts (USAGE_APP_WRITE=1): what the core sends 用量 of a workspace of three\n"
-    + "// stations as real ones are (that file says which), for the fixture's `settings-usage-real`. Do not edit.\n\n"
-    + "///|\n/// The `usage` topic's value at `days` split by `split` (\"\": the core's choice), its summary with it; none for another.\n"
-    + "pub fn usage_real(days : Int, split : String) -> Json? {\n  let raw = match (days, split) {\n";
+  const out: string[] = [];
   for (const days of [7, 30]) {
-    for (const split of ["", "people", "models", "profiles"]) {
-      out += `    (${days}, ${JSON.stringify(split)}) =>\n      (\n        #|${JSON.stringify(shaped(days, split))}\n      )\n`;
-    }
+    for (const split of ["", "people", "models", "profiles"]) out.push(JSON.stringify(shaped(days, split)));
   }
-  out += "    _ => return None\n  }\n  let summary =\n    #|" + JSON.stringify(summary.ok.summary) + "\n";
-  out += "  match (@json.parse(raw) catch { _ => return None }) {\n    Object(o) => {\n      let all = o.copy()\n      all[\"summary\"] = @json.parse(summary) catch { _ => Json::null() }\n      Some(Json::object(all))\n    }\n    _ => None\n  }\n}\n";
+  out.push(JSON.stringify(shaped(7, "", true).prices));
+  out.push(JSON.stringify(summary.ok.summary));
   return out;
 }
 
+const RAW = /^(\s*)#\|(.*)$/;
+
 test("the_app_is_given_what_the_core_makes_of_a_workspace_spread_over_stations", () => {
-  const text = made();
-  if (write) writeFileSync(FILE, text);
-  else assert.ok(existsSync(FILE) && readFileSync(FILE, "utf8") === text, `${FILE} is not what the core makes now: USAGE_APP_WRITE=1 writes it`);
+  const want = made();
+  assert.ok(existsSync(FILE), `${FILE}: the app's fixture is not there`);
+  const lines = readFileSync(FILE, "utf8").split("\n");
+  const at = lines.flatMap((line, i) => (RAW.test(line) ? [i] : []));
+  assert.equal(at.length, want.length, `${FILE} holds ${at.length} values, the core makes ${want.length}`);
+  if (write) {
+    at.forEach((i, n) => (lines[i] = `${RAW.exec(lines[i]!)![1]}#|${want[n]}`));
+    writeFileSync(FILE, lines.join("\n"));
+  } else assert.deepEqual(at.map((i) => RAW.exec(lines[i]!)![2]), want, `${FILE} is not what the core makes now: USAGE_APP_WRITE=1 writes it`);
 });

@@ -19,7 +19,7 @@ import { SOCKET_RETRY_MS } from "../src/sync/cloud.ts";
 import { READ_RETRY_MS } from "../src/station/sync.ts";
 import { account, apply, call, nowS, readsOf, subscribe, v } from "./helpers.ts";
 import { run } from "./run.ts";
-import { base, chatsOf, entry, overview, session, started, stationHost, stationLater, stationReplies, status, threadView } from "./station-fixture.ts";
+import { base, chatsOf, entry, overview, session, started, stationHost, stationLater, stationReplies, status, threadView, type Answers } from "./station-fixture.ts";
 import { apply as applyOps } from "../src/delta.ts";
 import { conform } from "../src/conform.ts";
 import { CoreError } from "../src/error.ts";
@@ -28,7 +28,7 @@ import * as present from "../src/present.ts";
 import { PUSH_KEY } from "../src/attention.ts";
 import { dbName, SOON_MS } from "../src/data.ts";
 import { PENDING_PREFIX } from "../src/views/local.ts";
-import { t } from "../src/i18n.ts";
+import { setCurrent, t } from "../src/i18n.ts";
 import { encode } from "../src/ops.ts";
 import { EXPORT_MS } from "../src/trace.ts";
 import { takeAll } from "./adb-personal-stub.ts";
@@ -409,6 +409,10 @@ test("a_chat_opening_is_one_trace_its_requests_carry_and_ember_cloud_gets", asyn
   // nothing; what the Rust core's chat.open traced is the station's own reading, one trace from its connecting on.
   const { host, core } = await started({ ...base(), "GET /memory": { global: "" } }, 1);
   const ui = core.connect();
+  // (Home's long jobs, as the app keeps them: its stations' screens, which a chat's bar shows too, read as they are
+  // shown, sync.ts `SHOWN_BY`; a chat opened on a station whose screens nothing read reads them, coldstart-fanout.test.ts)
+  subscribe(core, ui, 2, { topic: "longJobs", scope: "ws" });
+  await host.settle();
   const before = host.requests.length;
   subscribe(core, ui, 1, { topic: "chat", station: "ws/st", thread: 7 });
   await host.settle();
@@ -417,7 +421,7 @@ test("a_chat_opening_is_one_trace_its_requests_carry_and_ember_cloud_gets", asyn
   assert.ok(said.some((m) => m.id === 1 && "value" in m), JSON.stringify(said).slice(0, 500));
   // (but its agent's history brought whole behind every other read, the sync's: topics.ts `#wholeHistory`)
   assert.equal(host.requests.slice(before).filter((r) => !r.url.includes("/timeline?")).length, 0, "opening a chat asks nothing");
-  const reads = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1", "/overview", "/sessions", "/threads", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => host.requests.find((r) => r.url === `https://stillfail.test/admin/api${p}`)!);
+  const reads = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&spare=1", "/overview", "/sessions", "/threads", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => host.requests.find((r) => r.url === `https://stillfail.test/admin/api${p}`)!);
   const parents = reads.map((r) => header(r, "traceparent")!);
   const trace = parents[0].slice(3, 35);
   assert.ok(parents.every((p) => p.slice(3, 35) === trace && p.endsWith("-01")), JSON.stringify(parents));
@@ -1341,10 +1345,10 @@ test("the_model_control_keeps_the_configurations_used_most_near_and_each_model_a
   apply(host, values);
   // the used most first, another workspace's not at all; each said as it runs
   assert.deepEqual(v(values, 1).combos.map(combo), [["gpt-6-astra", "codex", "medium", null, null], ["claude-sonnet-5", "claude", null, null, null]]);
-  assert.deepEqual(v(values, 1).combos.map((c: J) => [c.name, c.text]), [["GPT-6 Astra", "Codex · 中"], ["Sonnet 5", "CC · 默认深度"]]);
+  assert.deepEqual(v(values, 1).combos.map((c: J) => [c.name, c.text]), [["GPT-6 Astra", "Codex · Medium"], ["Sonnet 5", "CC · 默认深度"]]);
   assert.equal(option(1, "gpt-6-astra").uses, undefined);
   assert.deepEqual(ran(option(1, "gpt-6-astra")), ["codex", "medium", null]);
-  assert.equal(option(1, "gpt-6-astra").usualText, "Codex · 中");
+  assert.equal(option(1, "gpt-6-astra").usualText, "Codex · Medium");
   // a chat's whose runtime is fixed: of its runtime alone
   assert.deepEqual(v(values, 2).combos.map(combo), [["claude-sonnet-5", "claude", null, null, null]]);
   // the same model run another way: another, counted on its own
@@ -1398,7 +1402,7 @@ test("the_configurations_used_most_keep_their_context_each_on_its_own", async ()
   core.inner.choose.used("ws/st", { ...opus, context: 400_000 });
   await host.settle();
   apply(host, values);
-  assert.deepEqual(v(values, 1).combos.map((c: J) => [c.model, c.context ?? null, c.text]), [["claude-opus-5-5", 300_000, "CC · 高 · 300K"], ["claude-opus-5-5", null, "CC · 高"]]);
+  assert.deepEqual(v(values, 1).combos.map((c: J) => [c.model, c.context ?? null, c.text]), [["claude-opus-5-5", 300_000, "CC · High · 300K"], ["claude-opus-5-5", null, "CC · High"]]);
   // pressed: all of it made what it runs on, picked exactly
   await ask(host, core, ui, 2, "pick.save", { station: "ws/st", of: "new", ...opus, fast: null, context: 300_000 });
   apply(host, values);
@@ -1464,9 +1468,9 @@ test("a_model_never_run_here_takes_what_is_set_by_hand_in_its_panel_and_one_that
   const effort = () => (core.inner.store.get({ topic: "newChat", scope: "ws" }) as J).effort;
   assert.equal(effort(), "high");
   assert.equal(option("gpt-6-astra").usual.effort, "medium", "one that ran here keeps its own");
-  assert.equal(option("gpt-6-astra").usualText, "Codex · 中");
+  assert.equal(option("gpt-6-astra").usualText, "Codex · Medium");
   assert.equal(option("claude-sonnet-5").usual.effort, "high", "one that never did takes it");
-  assert.equal(option("claude-sonnet-5").usualText, "CC · 高");
+  assert.equal(option("claude-sonnet-5").usualText, "CC · High");
   // opened again: nothing set by hand in it yet
   await ask(host, core, ui, 5, "pick.set", { station: "ws/st", of: "new", open: true });
   apply(host, values);
@@ -1509,11 +1513,11 @@ test("merged_models_across_devin_and_agy_name_their_available_runtimes_and_singl
     await ask(host, core, ui, 3, "pick.save", { station: "ws/st", of: "new", model: "swe-2", runtime: "devin", effort: "high" });
     apply(host, values);
     assert.equal(opt("gemini-4-carbon").usualText, "Devin · AGY");
-    // Save gemini-4-carbon on agy + high, then view it from swe-2: shows "AGY / Devin · 高"
+    // Save gemini-4-carbon on agy + high, then view it from swe-2: shows "AGY / Devin · High"
     await ask(host, core, ui, 4, "pick.save", { station: "ws/st", of: "new", model: "gemini-4-carbon", runtime: "agy", effort: "high" });
     await ask(host, core, ui, 5, "pick.save", { station: "ws/st", of: "new", model: "swe-2", runtime: "devin", effort: "high" });
     apply(host, values);
-    assert.equal(opt("gemini-4-carbon").usualText, "AGY / Devin · 高");
+    assert.equal(opt("gemini-4-carbon").usualText, "AGY / Devin · High");
   } finally {
     core.close();
   }
@@ -1671,6 +1675,50 @@ test("a connect can switch runtime through its model control when its station su
   core.close();
 });
 
+test("a Comma connect's Workers get a model control of their own (connect-worker:), from bind until set, saved as workerBind, cleared when picked back to bind", async () => {
+  const comma = (id: string, workerBind: J) => ({ id, name: id, kind: "comma", mode: "multi-session", requireMention: true, enabled: true, bind: { runtime: "claude", model: "claude-opus-5-5", effort: "high" }, workerBind, connection: { state: "connected" }, slack: { appToken: "", botToken: "" }, sessions: 0 });
+  const { host, core } = await started({
+    ...base(),
+    "GET /overview": {
+      ...overview,
+      connectRuntimeChange: true,
+      connects: [
+        comma("c1", { runtime: "codex", model: "gpt-6-astra", effort: "medium", profile: null }),
+        comma("c2", null),
+        { id: "c3", name: "c3", kind: "slack", mode: "multi-session", requireMention: true, enabled: true, bind: { runtime: "claude" }, connection: { state: "connected" }, slack: { appToken: "", botToken: "" }, sessions: 0 },
+      ],
+      profiles: [profile("p2", "claude", ["claude-opus-5-5"], true, 80), profile("p3", "codex", ["gpt-6-astra"], true, 0)],
+    },
+    "PUT /connects/c1": { ok: true },
+    "PUT /connects/c2": { ok: true },
+  });
+  const ui = core.connect();
+  subscribe(core, ui, 1, { topic: "pick", station: "ws/st", of: "connect-worker:c1" });
+  subscribe(core, ui, 2, { topic: "pick", station: "ws/st", of: "connect-worker:c2" });
+  subscribe(core, ui, 3, { topic: "connect", scope: "ws", station: "ws/st", id: "c1" });
+  subscribe(core, ui, 4, { topic: "connect", scope: "ws", station: "ws/st", id: "c3" });
+  subscribe(core, ui, 7, { topic: "connect", scope: "ws", station: "ws/st", id: "c2" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.deepEqual([v(values, 1).value.runtime, v(values, 1).value.model, v(values, 1).value.effort], ["codex", "gpt-6-astra", "medium"]);
+  assert.deepEqual([v(values, 2).value.runtime, v(values, 2).value.model, v(values, 2).value.effort], ["claude", "claude-opus-5-5", "high"], "unset: from bind");
+  assert.equal(v(values, 3).connect.workerBindOn, true);
+  assert.equal(v(values, 4).connect.workerBindOn, undefined, "a Slack connect has no Workers");
+  assert.equal(v(values, 7).connect.workerBindOn, false, "unset: its Workers follow bind");
+  // Saved on the same runtime it shows (bind's): the runtime is named all the same, as none is kept yet.
+  await ask(host, core, ui, 5, "pick.set", { station: "ws/st", of: "connect-worker:c2", effort: "low" });
+  await ask(host, core, ui, 6, "pick.save", { station: "ws/st", of: "connect-worker:c2" });
+  const put = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/admin/api/connects/c2")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
+  assert.deepEqual(put, [{ workerBind: { model: "claude-opus-5-5", effort: "low", profile: null, runtime: "claude" } }]);
+  // Picked back to the connect's own run: its Workers follow it again (workerBind cleared).
+  await ask(host, core, ui, 8, "pick.set", { station: "ws/st", of: "connect-worker:c1", model: "claude-opus-5-5", runtime: "claude", effort: "high" });
+  await ask(host, core, ui, 9, "pick.save", { station: "ws/st", of: "connect-worker:c1" });
+  const back = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/admin/api/connects/c1")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
+  assert.deepEqual(back, [{ workerBind: null }]);
+  core.close();
+});
+
 test("a connect stays on its runtime on a station from before", async () => {
   const { host, core } = await choosing();
   const ui = core.connect();
@@ -1680,6 +1728,7 @@ test("a connect stays on its runtime on a station from before", async () => {
   apply(host, values);
   assert.equal(v(values, 1).runtimeFixed, true);
   assert.ok(!v(values, 1).options.some((o: J) => o.model === "gpt-6-astra"));
+  assert.deepEqual(v(values, 1).runtimes, [], "no runtime to set where it cannot change");
   core.close();
 });
 
@@ -3824,6 +3873,36 @@ test("an_agent_provided_close_option_never_posts_a_chat_message", async () => {
   core.close();
 });
 
+test("a_station_approval_option_closes_its_card_by_its_own_label_and_id_whatever_language_it_was_shown_in", async () => {
+  const { host, core } = await started({ ...base(), "PUT /threads/7/closed-card": {} });
+  const ui = core.connect();
+  // (posted by a station speaking Chinese; the viewer's core speaks English: they pick the words they were shown)
+  const card = {
+    seq: 4,
+    card: {
+      type: "options",
+      options: [
+        { id: "confirm", label: "批准并应用", action: "close", recommended: true },
+        { id: "decline", label: "拒绝", action: "close" },
+      ],
+      mcpServer: { ask: "mcp_1", action: "upsert", name: "docs" },
+    },
+    message: { seq: 4, ts: "9.000004", text: "批准这个 MCP 变更吗？", authorName: "Claude" },
+  };
+  core.inner.data.set({ topic: "chatRows", station: "ws/st" }, [{ id: "k1", session: "k1", thread: 7, card }]);
+  setCurrent("en");
+  try {
+    call(core, ui, 72, "decision.answer", { station: "ws/st", thread: 7, seq: 4, option: "Approve and apply" });
+    await host.settle();
+  } finally {
+    setCurrent("zh");
+  }
+  const closed = host.requests.filter((r) => r.method === "PUT" && r.url.endsWith("/threads/7/closed-card")).map((r) => JSON.parse(new TextDecoder().decode(r.body!)));
+  assert.deepEqual(closed, [{ n: 4, option: "批准并应用", optionId: "confirm" }]);
+  assert.ok(!host.requests.some((r) => r.method === "POST" && r.url.endsWith("/threads/7/messages")));
+  core.close();
+});
+
 test("preview_load_topic_reports_pending_finished_and_cancelled_resources", async () => {
   const { host, core } = await started();
   host.onFetchStream(() =>
@@ -3913,15 +3992,18 @@ test("speed_summary_only_shows_effective_fast_and_ignores_unsaved_drafts", async
       const { host, core } = await choosing(true, profileFast, sessionFast);
       const ui = core.connect();
       subscribe(core, ui, 1, { topic: "pick", station: "ws/st", of: "session:k1" });
+      subscribe(core, ui, 8, { topic: "chat", station: "ws/st", thread: 7 });
       await host.settle();
       const values = new Map();
       apply(host, values);
       const expected = (sessionFast ?? profileFast) ? "Fast" : undefined;
       assert.equal(v(values, 1).fastText, expected, `${profileFast} ${sessionFast}`);
+      assert.equal(v(values, 8).agents[0].fastText, expected, "the composer and model picker show the same speed");
       assert.equal(v(values, 1).fastAvailable, true);
       await ask(host, core, ui, 2, "pick.set", { station: "ws/st", of: "session:k1", fast: !(sessionFast ?? profileFast) });
       apply(host, values);
       assert.equal(v(values, 1).fastText, expected, "drafts do not change the summary");
+      assert.equal(v(values, 8).agents[0].fastText, expected, "drafts do not change the composer");
       subscribe(core, ui, 9, { topic: "newChat", scope: "ws" });
       subscribe(core, ui, 3, { topic: "pick", station: "ws/st", of: "new" });
       await host.settle();
@@ -4183,7 +4265,7 @@ test("profile_fusion_is_asked_on_demand_and_legacy_tiered_agy_picks_resolve_to_b
   assert.deepEqual(got, {
     fusion: {
       leads: [{ id: "gpt-6-sol", name: "GPT-6 Sol", maker: { id: "openai", name: "OpenAI" }, sides: [0] }],
-      sides: [{ id: "swe-2-medium", name: "SWE-2 · 中", maker: { id: "devin", name: "Cognition" } }],
+      sides: [{ id: "swe-2-medium", name: "SWE-2 · Medium", maker: { id: "devin", name: "Cognition" } }],
     },
   });
 
@@ -4212,13 +4294,13 @@ test("profile_fusion_is_asked_on_demand_and_legacy_tiered_agy_picks_resolve_to_b
   assert.deepEqual([newPick.value.model, newPick.value.runtime, newPick.value.effort], ["gemini-4-carbon", "agy", "medium"]);
   assert.deepEqual(newPick.sidekicks.slice(0, 2), [
     { id: "", text: "无", model: "gemini-4-carbon" },
-    { id: "swe-2-medium", text: "SWE-2 · 中", model: "fusion-gemini-4-carbon-sidekick-swe-2-medium", maker: { id: "devin" } },
+    { id: "swe-2-medium", text: "SWE-2 · Medium", model: "fusion-gemini-4-carbon-sidekick-swe-2-medium", maker: { id: "devin" } },
   ]);
   assert.deepEqual(newPick.liked, ["gemini-4-carbon", "gpt-oss-120b"]);
   assert.deepEqual(
     newPick.combos.map((c: J) => [c.model, c.runtime, c.effort, c.text]),
     [
-      ["gemini-4-carbon", "agy", "medium", "AGY · 中"],
+      ["gemini-4-carbon", "agy", "medium", "AGY · Medium"],
       ["gpt-oss-120b", "agy", undefined, "AGY · 默认深度"],
     ],
   );
@@ -4295,6 +4377,53 @@ test("an unavailable remembered speed works on an older station and its aliased 
   assert.equal(sent.speed, undefined, "the old station receives its Fast switch");
   await ask(host, core, ui, 3, "pick.forget", { ...at, ...combo });
   assert.deepEqual(core.inner.data.record("choice", "ws:ws:frequent"), []);
+  core.close();
+});
+
+test("the composer updates its speed mark when the account or model changes", async () => {
+  const saved = { ...session("k1"), runtime: "codex", profile: "subscription", model: null, fast: true };
+  const codexModel = "gpt-6.2-sol";
+  const subset = { ...saved, profile: "api", profiles: ["api", "subscription"], model: codexModel };
+  const profiles = [
+    profile("subscription", "codex", [codexModel, "gpt-6.2-astra"], true, 0, {
+      fast: true,
+      check: { state: "ok", detail: "", checkedAt: 1, codexUltrafastModels: [codexModel] },
+    }),
+    profile("api", "codex", [codexModel], true, 0, { fast: null, access: { kind: "env" } }),
+  ];
+  const answers: Answers = {
+    ...base(),
+    "GET /overview": { ...overview, profiles, modelSpeeds: true, accountSubsets: true },
+    "GET /sessions": [saved],
+    "GET /sessions/k1": { session: saved, threads: [], turns: [], jobs: [] },
+  };
+  const { host, core, push } = await started(answers);
+  const ui = core.connect();
+  subscribe(core, ui, 1, { topic: "chat", station: "ws/st", thread: 7 });
+  subscribe(core, ui, 2, { topic: "pick", station: "ws/st", of: "session:k1" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.equal(v(values, 1).agents[0].fastText, "Fast", "a chat on the account's default model shows Fast");
+  assert.equal(v(values, 2).fastText, "Fast");
+  for (const [changed, expected] of [
+    [{ ...saved, profile: "api" }, undefined],
+    [{ ...saved, profile: "api", model: codexModel, speed: "ultrafast", fast: false }, undefined],
+    [{ ...saved, model: codexModel, speed: "ultrafast", fast: false }, "Ultrafast"],
+    [{ ...saved, model: "gpt-6.2-astra", speed: "ultrafast", fast: false }, undefined],
+    [{ ...subset, fast: null }, undefined],
+    [{ ...subset, speed: "fast" }, "Fast"],
+    [{ ...subset, speed: "ultrafast", fast: false }, "Ultrafast"],
+    [{ ...subset, model: "gpt-6.2-astra", speed: "ultrafast", fast: false }, undefined],
+  ] as const) {
+    answers["GET /sessions"] = [changed];
+    answers["GET /sessions/k1"] = { session: changed, threads: [], turns: [], jobs: [] };
+    push("session", changed);
+    await host.settle();
+    apply(host, values);
+    assert.equal(v(values, 1).agents[0].fastText, expected);
+    assert.equal(v(values, 2).fastText, expected);
+  }
   core.close();
 });
 

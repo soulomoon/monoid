@@ -1,5 +1,5 @@
-// Real `apps/mbui` `sfreplay` recording protocol & keyed-delta differential parity audit.
-// Scans every real recording in `apps/mbui/e2e/traces/*.trace` and `apps/mbui/e2e/tapes/*.trace`,
+// Real `sfreplay` recording protocol & keyed-delta differential parity audit.
+// Scans every real recording in `pion/app/e2e/traces/*.trace` and `pion/app/e2e/tapes/*.trace`,
 // drives the compiled native `pion/client-core/packages/parity_cli` binary over JSONL RPC, and
 // asserts 0 diffs against `client/core-ts/src/{protocol,collections,digest}.ts` plus validates
 // `pion/client-core/scripts/coverage-ledger.mjs --json`.
@@ -111,11 +111,11 @@ after(() => {
 
 /**
  * Load all real `ClientMessage` records and consecutive keyed-topic snapshots from
- * `apps/mbui/e2e/traces/*.trace` and `apps/mbui/e2e/tapes/*.trace`.
+ * `pion/app/e2e/traces/*.trace` and `pion/app/e2e/tapes/*.trace`.
  */
 function loadRealSfreplayCorpus() {
-  const tracesDir = path.join(repoRoot, "apps/mbui/e2e/traces");
-  const tapesDir = path.join(repoRoot, "apps/mbui/e2e/tapes");
+  const tracesDir = path.join(repoRoot, "pion/app/e2e/traces");
+  const tapesDir = path.join(repoRoot, "pion/app/e2e/tapes");
 
   const traceFiles = fs.readdirSync(tracesDir).filter((f) => f.endsWith(".trace")).sort();
   const tapeFiles = fs.readdirSync(tapesDir).filter((f) => f.endsWith(".trace")).sort();
@@ -313,7 +313,9 @@ test("3. coverage-ledger.mjs --json produces complete real denominator statistic
   assert.equal(ledger.topicsTotal, Object.keys(protocolTs.TOPICS).length);
   assert.equal(ledger.topicsReal + ledger.topicsStaticStub + ledger.topicsMissing, ledger.topicsTotal);
   assert.ok(ledger.topicsReal > 0, "topicsReal should be > 0");
-  assert.ok(ledger.topicsStaticStub > 0, "topicsStaticStub should be > 0 (core_runtime static shims)");
+  // (`core_runtime` answers no protocol topic with a static placeholder any more: `releases` is the core's own count)
+  assert.equal(ledger.topicsStaticStub, 0, "topicsStaticStub should be 0 (no core_runtime static shims left)");
+  assert.deepEqual(ledger.topicsShadowedByRuntimeStub, [], "no protocol topic shadowed by a runtime stub");
   assert.ok(ledger.topicsMissing > 0, "topicsMissing should be > 0");
   assert.ok(Array.isArray(ledger.topicsShadowedByRuntimeStub), "topicsShadowedByRuntimeStub must be an array");
   for (const t of ledger.topics) {
@@ -336,8 +338,29 @@ test("3. coverage-ledger.mjs --json produces complete real denominator statistic
   assert.equal(ledger.replaysTotal, corpus.traceFiles.length + corpus.tapeFiles.length);
   assert.ok(ledger.replaysTotal >= 80, `replaysTotal should be >= 80, got ${ledger.replaysTotal}`);
   assert.equal(ledger.replayClientMessagesChecked, corpus.clientMessages.length);
-  assert.ok(Array.isArray(ledger.missingTopicsTop30) && ledger.missingTopicsTop30.length > 0);
-  assert.ok(Array.isArray(ledger.missingCallsTop30) && ledger.missingCallsTop30.length > 0);
+  // (every topic a recording asks is answered now: none missing, as every one the native app asks)
+  assert.ok(Array.isArray(ledger.missingTopicsTop30));
+  assert.deepEqual(ledger.missingTopicsTop30.map((t) => t.name), [], "no topic a recording asks is missing");
+  assert.equal(ledger.nativeTopicsMissing, 0, "every topic the native app asks is answered");
+  assert.ok(Array.isArray(ledger.missingCallsTop30));
+  // what is missing is said by what it is to the native app: the operator's console's alone, the TypeScript core's own
+  // sources no page subscribes to, or one the app asks
+  for (const t of ledger.topics) {
+    if (t.status !== "missing") assert.equal(t.exempt, null, `${t.name} answered: exempt from nothing`);
+    if (t.exempt === "admin_web_only") assert.ok(t.name.startsWith("admin"), `${t.name} is no admin topic`);
+    if (t.exempt === "core_ts_internal_source") assert.equal(t.replayCount, 0, `${t.name} is asked by a recording`);
+  }
+  for (const o of ledger.ops) if (o.exempt !== null) assert.ok(o.exempt === "admin_web_only" && o.name.startsWith("admin."), `${o.name} exempt as ${o.exempt}`);
+  // calls routed by a predicate (`name ==`, a `match` arm's alternatives, a prefix with its handler's actions) count
+  const real = new Set(ledger.replayCalls.filter((c) => c.status === "real").map((c) => c.name));
+  for (const c of ["paste.info", "ref.at", "ref.pasted", "reader.book", "chat.tabs.clear", "commands.find", "drive.check", "lock.pair", "lock.pairCode", "pick.save"]) {
+    if (ledger.replayCalls.some((r) => r.name === c)) assert.ok(real.has(c), `${c} is answered here`);
+  }
+  // the app's own subscriptions were read: never a tree moved away read as an app that subscribes to nothing
+  assert.ok(Array.isArray(ledger.uiSubscribedTopics) && ledger.uiSubscribedTopics.length > 50, `the app's subscriptions read: ${ledger.uiSubscribedTopics?.length}`);
+  for (const t of ["chats", "chat", "stationMove", "chatPeek"]) assert.ok(ledger.uiSubscribedTopics.includes(t), `${t} is subscribed to by the app`);
+  assert.equal(ledger.nativeTopicsTotal, ledger.topicsTotal - ledger.topicsAdminWebOnly - ledger.topicsCoreTsInternal);
+  assert.equal(ledger.nativeOpsTotal, ledger.opsTotal - ledger.opsAdminWebOnly);
   assert.ok(ledger.milestones?.targets?.p80 && ledger.milestones?.targets?.p95 && ledger.milestones?.targets?.p100);
 
   console.log(

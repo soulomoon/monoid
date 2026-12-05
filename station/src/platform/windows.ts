@@ -7,11 +7,12 @@ import { cpus as cpuList, freemem, release, totalmem, uptime as osUptime, versio
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createConnection } from "node:net";
 import { access, copyFile, link as hardLink, lstat, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { holder, osCpuTicks, pidAlive, runnerBinary } from "./processes.ts";
+import { loadMesh } from "../mesh/native.ts";
 import type { Env, Found, Host, Platform } from "./index.ts";
-import { pressureOfAvailable, trim } from "./text.ts";
+import { cmdlineUsesProfile, pressureOfAvailable, trim } from "./text.ts";
 import { PRODUCTS, STILLFAIL } from "../../../client/i18n/brand.ts";
 
 const run = promisify(execFile);
@@ -61,6 +62,44 @@ const isFile = (p: string) => {
   }
 };
 
+/// Converts a Windows drive path (`C:\Windows\System32\OpenSSH`) to MSYS2/Git Bash POSIX form
+/// (`/c/Windows/System32/OpenSSH`) for use in `export PATH=...` inside Git Bash `sh -c`.
+export function windowsPosixPath(winPath: string): string {
+  const slash = winPath.replaceAll("\\", "/");
+  return /^[A-Za-z]:\//.test(slash) ? `/${slash[0]!.toLowerCase()}${slash.slice(2)}` : slash;
+}
+
+/// Prepares a `mode: "ssh"` command and environment for Git Bash on Windows: Git Bash's `sh` prepends `/usr/bin`
+/// ahead of inherited `PATH`, so bare `ssh` resolves to MSYS2's OpenSSH which cannot open Windows named-pipe
+/// `SSH_AUTH_SOCK` (`\\.\pipe\…`). When Windows' built-in OpenSSH (`%SystemRoot%\System32\OpenSSH\ssh.exe`) is present,
+/// prepends its POSIX directory to `PATH` inside the command and points `GIT_SSH` at it unless the caller already set
+/// `GIT_SSH` or `GIT_SSH_COMMAND`.
+export async function windowsSshCommandSetup(
+  env: Record<string, string>,
+  command: string,
+  there: (path: string) => Promise<boolean> = async (p) => (await stat(p).catch(() => null))?.isFile() === true,
+): Promise<{ env: Record<string, string>; command: string }> {
+  const envVal = (name: string) => {
+    const upper = name.toUpperCase();
+    const k = Object.keys(env).find((e) => e.toUpperCase() === upper);
+    if (k !== undefined && env[k]) return env[k];
+    const pk = Object.keys(process.env).find((e) => e.toUpperCase() === upper);
+    return pk !== undefined ? process.env[pk] : undefined;
+  };
+  const systemRoot = envVal("SystemRoot") || envVal("WINDIR") || "C:\\Windows";
+  const openSshDir = win32.join(systemRoot, "System32", "OpenSSH");
+  const sshExe = win32.join(openSshDir, "ssh.exe");
+  if (!(await there(sshExe))) return { env, command };
+  const nextEnv: Record<string, string> = { ...env };
+  const hasGitSsh = Object.keys(nextEnv).some((k) => {
+    const u = k.toUpperCase();
+    return (u === "GIT_SSH" || u === "GIT_SSH_COMMAND") && nextEnv[k] !== "";
+  });
+  if (!hasGitSsh) nextEnv.GIT_SSH = sshExe;
+  const quotedDir = `'${windowsPosixPath(openSshDir).replaceAll("'", `'\\''`)}'`;
+  return { env: nextEnv, command: `export PATH=${quotedDir}:"$PATH"\n${command}` };
+}
+
 /// The winget package a command is of: its portable packages unpack into …\WinGet\Packages\<Id>_<Source>_<hash>
 /// (%LOCALAPPDATA%'s, or Program Files' for the machine), the command on PATH a link to it in WinGet\Links (or that
 /// directory on PATH itself); none for a command elsewhere.
@@ -83,15 +122,25 @@ async function wingetCommandSoon(env: Env): Promise<string> {
   return key && env[key] ? join(env[key], "Microsoft", "WindowsApps", "winget.exe") : "winget.exe";
 }
 
+/// Suffixes to try when looking up `name` on PATH: none if `name` already ends in a PATHEXT extension
+/// (`powershell.exe`, `npm.cmd`), else each PATHEXT extension (`codex` -> `codex.cmd`, `python3.12` -> `python3.12.exe`).
+function commandSuffixes(name: string, env: Env): string[] {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATHEXT");
+  const pathext = (key === undefined ? undefined : env[key]) ?? ".COM;.EXE;.BAT;.CMD";
+  const exts = pathext.split(";").filter((e) => e !== "").map((e) => e.toLowerCase());
+  const lower = name.toLowerCase();
+  return exts.some((ext) => lower.endsWith(ext)) ? [""] : exts;
+}
+
 /// A command is a file with one of PATHEXT's extensions (no mode bit says it runs): `codex` is found as `codex.cmd`,
-/// `claude` as `claude.exe`.
+/// `claude` as `claude.exe`, and `powershell.exe` as itself.
 function findCommand(name: string, env: Env): Found | null {
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
   const path = key === undefined ? undefined : env[key];
   if (path === undefined) return null;
-  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((e) => e !== "").map((e) => e.toLowerCase());
+  const suffixes = commandSuffixes(name, env);
   for (const dir of path.split(delimiter)) {
-    for (const ext of exts) {
+    for (const ext of suffixes) {
       const onPath = join(dir === "" ? "." : dir, name + ext);
       if (isFile(onPath)) return { onPath, real: real(onPath) ?? onPath };
     }
@@ -104,9 +153,9 @@ async function findCommandSoon(name: string, env: Env): Promise<Found | null> {
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
   const path = key === undefined ? undefined : env[key];
   if (path === undefined) return null;
-  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((e) => e !== "").map((e) => e.toLowerCase());
+  const suffixes = commandSuffixes(name, env);
   for (const dir of path.split(delimiter)) {
-    for (const ext of exts) {
+    for (const ext of suffixes) {
       const onPath = join(dir === "" ? "." : dir, name + ext);
       if ((await stat(onPath).catch(() => null))?.isFile()) return { onPath, real: (await realpath(onPath).catch(() => null)) ?? onPath };
     }
@@ -187,11 +236,12 @@ const { posixShell, posixShellSoon } = posixShells();
 export type Named = { beside: string } | { at: string };
 
 /// The lines around what an npm or pnpm shim runs (cmd-shim's), case aside, an `@` before them aside.
-const FRAME = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", ":start", "setlocal", "call :find_dp0"];
+const FRAME = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", ":start", "setlocal", "endlocal", "call :find_dp0"];
 
 /// What a shim's text runs with the arguments it is given (`%*`, last), as the runner's `shim::read` (native/runner):
 /// npm's and pnpm's for a script, with Node; theirs for a binary (Claude Code's npm package's is `claude.exe`), and one
-/// that only hands on to another `.cmd` (Vite+'s), as that program. Null for anything else, which cmd has to run.
+/// that only hands on to another `.cmd`/`.bat` (Vite+'s, `call` forwarders), as that program. Null for anything else,
+/// which cmd has to run.
 export function readShim(text: string): { node: Named } | { program: Named } | null {
   const lines = text
     .split(/\r?\n/)
@@ -205,9 +255,14 @@ export function readShim(text: string): { node: Named } | { program: Named } | n
   }
   const rest = lines
     .map((l) => (l.startsWith("@") ? l.slice(1) : l))
-    .filter((l) => !FRAME.includes(l.toLowerCase()) && !l.toLowerCase().startsWith("exit /b"));
+    .filter((l) => {
+      const lower = l.toLowerCase();
+      return !FRAME.includes(lower) && !lower.startsWith("exit /b") && !lower.startsWith("::") && !/^rem(?:\s|$)/.test(lower);
+    });
   const q = rest.length === 1 ? lastQuoted(rest[0]!) : null;
-  return q !== null && q.before === "" ? { program: named(q.path) } : null;
+  if (q === null) return null;
+  const before = q.before.trim().toLowerCase();
+  return before === "" || before === "call" ? { program: named(q.path) } : null;
 }
 
 /// A line ending `"<path>" %*`: what comes before the quoted path, and the path, when nothing in it is left for cmd
@@ -236,11 +291,13 @@ function shimOf(path: string, text: string): { script: string; beside: string } 
   return "node" in shim ? { script: at(shim.node), beside: join(dir, "node.exe") } : { program: at(shim.program) };
 }
 
-/// What a `.cmd` shim runs when its arguments can go around cmd (as the runner's `unshim`, native/runner), as
-/// `readShim` tells, a shim that hands on followed. Null for anything else.
-export function unshim(path: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[] } | null {
-  for (let i = 0; i < 4; i++) {
-    if (!/\.cmd$/i.test(path)) return null;
+const isBatch = (path: string) => /\.(cmd|bat)$/i.test(path);
+
+/// What a `.cmd` or `.bat` shim runs when its arguments can go around cmd (as the runner's `unshim`, native/runner), as
+/// `readShim` tells, a shim that hands on (or a `node` shim on PATH) followed. Null for anything else.
+export function unshim(path: string, env: NodeJS.ProcessEnv = process.env, limit = 4): { file: string; args: string[] } | null {
+  for (let i = 0; i < limit; i++) {
+    if (!isBatch(path)) return null;
     let text: string;
     try {
       const st = statSync(path);
@@ -251,7 +308,16 @@ export function unshim(path: string, env: NodeJS.ProcessEnv = process.env): { fi
     }
     const shim = shimOf(path, text);
     if (shim === null) return null;
-    if ("script" in shim) return { file: existsSync(shim.beside) ? shim.beside : (findCommand("node", env)?.onPath ?? "node"), args: [shim.script] }; // sync: runnable's, for a caller that cannot wait (else runnableSoon)
+    if ("script" in shim) {
+      if (existsSync(shim.beside)) return { file: shim.beside, args: [shim.script] }; // sync: runnable's, for a caller that cannot wait (else runnableSoon)
+      const node = findCommand("node", env)?.onPath ?? "node";
+      const left = limit - i - 1;
+      if (isBatch(node) && left > 0) {
+        const inner = unshim(node, env, left);
+        if (inner !== null) return { file: inner.file, args: [...inner.args, shim.script] };
+      }
+      return { file: node, args: [shim.script] };
+    }
     path = shim.program;
     if (/\.exe$/i.test(path)) return { file: path, args: [] };
   }
@@ -259,16 +325,25 @@ export function unshim(path: string, env: NodeJS.ProcessEnv = process.env): { fi
 }
 
 /// `unshim` off the station's thread.
-export async function unshimSoon(path: string, env: NodeJS.ProcessEnv = process.env): Promise<{ file: string; args: string[] } | null> {
-  for (let i = 0; i < 4; i++) {
-    if (!/\.cmd$/i.test(path)) return null;
+export async function unshimSoon(path: string, env: NodeJS.ProcessEnv = process.env, limit = 4): Promise<{ file: string; args: string[] } | null> {
+  for (let i = 0; i < limit; i++) {
+    if (!isBatch(path)) return null;
     const st = await stat(path).catch(() => null);
     if (st === null || !st.isFile() || st.size > SHIM_MOST) return null;
     const text = await readFile(path, "utf8").catch(() => null);
     if (text === null) return null;
     const shim = shimOf(path, text);
     if (shim === null) return null;
-    if ("script" in shim) return { file: (await isFileSoon(shim.beside)) ? shim.beside : ((await findCommandSoon("node", env))?.onPath ?? "node"), args: [shim.script] };
+    if ("script" in shim) {
+      if (await isFileSoon(shim.beside)) return { file: shim.beside, args: [shim.script] };
+      const node = (await findCommandSoon("node", env))?.onPath ?? "node";
+      const left = limit - i - 1;
+      if (isBatch(node) && left > 0) {
+        const inner = await unshimSoon(node, env, left);
+        if (inner !== null) return { file: inner.file, args: [...inner.args, shim.script] };
+      }
+      return { file: node, args: [shim.script] };
+    }
     path = shim.program;
     if (/\.exe$/i.test(path)) return { file: path, args: [] };
   }
@@ -471,7 +546,11 @@ export function defaultWindowsTask(data: string): string {
 /// starts with the user's own environment, so what this side gives it is in run/update.ps1 (windowsUpdateScript).
 async function startInstaller(script: string, runDir: string, env: Record<string, string>, app: string): Promise<boolean> {
   const ps1 = join(runDir, "update.ps1");
-  const hidden = join(runDir, "stillfail-update-w.exe");
+  // Avoid "update", "install", "setup", and "patch" in the copy's filename:
+  // stillfail-station-w.exe has no embedded asInvoker manifest, so Windows UAC
+  // installer detection rejects an executable named *update*.exe with
+  // ERROR_ELEVATION_REQUIRED (0x800702E4) when started from a non-elevated task.
+  const hidden = join(runDir, "stillfail-run-w.exe");
   // The station's task as install.ps1 named it (windows.json: a station apart's), and " update".
   let task = defaultWindowsTask(dirname(runDir));
   // The station runs elevated (install.ps1 -Admin): its update task runs so too, so the installer it starts can
@@ -593,6 +672,15 @@ export const windows: Platform = {
     await beside(`${path}.cmd`, noop ? "@exit /b 0\r\n" : `@"${cmdPath(await posixShellSoon())}" "%~dp0${name}" %*\r\n`);
     return `${path}.cmd`;
   },
+  async sshAgentEndpoint() {
+    return { path: `\\\\.\\pipe\\sf-ssh-${randomBytes(16).toString("hex")}` };
+  },
+  async listenSshAgent(path, onMessage) {
+    const mesh = loadMesh();
+    if (!mesh.localPipeServe) throw new Error("native mesh addon does not support localPipeServe");
+    return mesh.localPipeServe(path, onMessage);
+  },
+  sshCommandSetup: (env, command) => windowsSshCommandSetup(env, command),
 
   signalGroup: (pgid) => signalGroup(pgid),
   signalChildGroup(child: ChildProcess) {
@@ -709,6 +797,8 @@ export const windows: Platform = {
     program: "powershell",
     args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex"],
   },
+  /// Kiro CLI does not provide a native Windows installer.
+  kiroInstall: null,
   agyBuild: async () => (process.arch === "arm64" ? "windows_arm64" : process.arch === "x64" ? "windows_amd64" : null),
   agyStaging: (env, _url) => (env.LOCALAPPDATA ? join(env.LOCALAPPDATA, "antigravity", "staging", "agy.exe") : null),
   installerExt: "ps1",
@@ -780,6 +870,25 @@ export const windows: Platform = {
     return places.filter((_, i) => there[i]);
   },
   hasDisplay: () => true,
+  async chromeProfilePids(profile) {
+    const realProfile = await realpath(profile).catch(() => profile);
+    const candidates = realProfile !== profile ? [profile, realProfile] : [profile];
+    try {
+      const script = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }";
+      const { stdout } = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, maxBuffer: 16 << 20 });
+      const pids: number[] = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = line.match(/^\s*(\d+)\s+(.*)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+        if (cmdlineUsesProfile(m[2]!, candidates, true)) pids.push(pid);
+      }
+      return pids;
+    } catch {
+      return null;
+    }
+  },
 
   hasKeychain: false,
   trash: null,

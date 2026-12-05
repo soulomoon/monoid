@@ -406,3 +406,78 @@ test("a refresh answered after its retry window: the same credentials while the 
     await h.close();
   }
 });
+
+test("a refresh or a session's logout its account's object failed (moved, restarted) is asked once more; overloaded, or all sessions, is not, and neither is answered as a bad request", async () => {
+  const h = await harness();
+  try {
+    const session = await h.login("moved-account");
+    const account = await h.object("ACCOUNTS", session.subject);
+    const refresh = (token: string, request_id = ulid()) => h.fetch("/v1/auth/refresh", { method: "POST", headers: auth(token), body: JSON.stringify({ request_id }) });
+    const logout = (token: string, all: boolean) => h.fetch("/v1/auth/logout", { method: "POST", headers: auth(token), body: JSON.stringify({ all }) });
+    const signedIn = async (tokens: Tokens) => (await h.fetch("/v1/auth/session", { headers: auth(tokens.access_token) })).status;
+
+    // Lost before it rotated: the second ask rotates.
+    await account.loseAuth(1);
+    const first = await refresh(session.refresh_token);
+    assert.equal(first.status, 200);
+    assert.equal(await account.authAskedSince(), 2);
+    const rotated = (await first.json()) as Tokens;
+    assert.notEqual(rotated.refresh_token, session.refresh_token);
+    assert.equal(await signedIn(rotated), 200);
+
+    // Lost once it rotated: the second ask is its retry, the same credentials, not reuse.
+    await account.loseAuth(1, false, true);
+    const late = await refresh(rotated.refresh_token);
+    assert.equal(late.status, 200);
+    assert.equal(await account.authAskedSince(), 2);
+    const kept = (await late.json()) as Tokens;
+    assert.notEqual(kept.refresh_token, rotated.refresh_token);
+    assert.equal(await signedIn(kept), 200, "the family is not revoked");
+    const next = await refresh(kept.refresh_token);
+    assert.equal(next.status, 200, "what the retry answered is the current credential");
+    const current = (await next.json()) as Tokens;
+
+    // Overloaded: not asked again, and a failure (500), never a bad request (400). Lost twice: the same.
+    for (const [times, overloaded, asked] of [[1, true, 1], [2, false, 2]] as const) {
+      await account.loseAuth(times, overloaded);
+      assert.equal((await refresh(current.refresh_token)).status, 500);
+      assert.equal(await account.authAskedSince(), asked);
+    }
+    await account.loseAuth(0);
+    assert.equal(await signedIn(current), 200, "nothing rotated or revoked");
+
+    // Ending all sessions is not asked again (a second ask would find its credential revoked); it ends them when asked once more.
+    await account.loseAuth(1);
+    assert.equal((await logout(current.refresh_token, true)).status, 500);
+    assert.equal(await account.authAskedSince(), 1);
+    assert.equal(await signedIn(current), 200);
+
+    // Ending one session is asked again.
+    await account.loseAuth(1);
+    const ended = await logout(current.refresh_token, false);
+    assert.equal(ended.status, 200);
+    assert.deepEqual(await ended.json(), { revoked: true, scope: "session" });
+    assert.equal(await account.authAskedSince(), 2);
+    assert.equal(await signedIn(current), 401);
+
+    // Once it ended the session, too.
+    const other = await h.login("moved-account");
+    await account.loseAuth(1, false, true);
+    assert.equal((await logout(other.refresh_token, false)).status, 200);
+    assert.equal(await account.authAskedSince(), 2);
+    assert.equal(await signedIn(other), 401);
+
+    // A body that is not JSON is still the caller's fault.
+    const third = await h.login("moved-account");
+    for (const path of ["/v1/auth/refresh", "/v1/auth/logout"]) {
+      for (const headers of [auth(third.refresh_token), { authorization: "Bearer " + third.refresh_token, "content-type": "text/plain" }]) {
+        const bad = await h.fetch(path, { method: "POST", headers, body: "{not json" });
+        assert.equal(bad.status, 400);
+        assert.deepEqual(await bad.json(), { error: "invalid_request" });
+      }
+    }
+    assert.equal(await signedIn(third), 200);
+  } finally {
+    await h.close();
+  }
+});

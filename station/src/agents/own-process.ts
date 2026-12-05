@@ -1,6 +1,6 @@
 // A runtime that runs each session in a process of its own (Claude Code, DeepSeek Harness, Cursor, Grok Build, Devin,
 // Hermes Agent, Antigravity CLI; not Codex, whose sessions share their profile's app-server): the process under a
-// runner whose id comes from the session key (./runner.ts), read by the station's MoonBit program (./mb-agents.ts), so
+// runner whose id comes from the session key (./runner.ts), read by the station's reader (./mb-agents.ts), so
 // that a station starting again takes it up, from the snapshot the one before left at handover or, after a crash, from
 // what that one had handled of its output, which the program reads again (`replayOwn`). What every such driver does is
 // here: the sessions it has, starting a process and taking one up, its lines held while the station hands over, its
@@ -26,7 +26,7 @@ export type TurnState = { busy: boolean; aborting: boolean; closed: boolean };
 /// What every such session's snapshot says (each runtime's says more).
 export type ProcessSnapshot = { runtime: RuntimeKind; id: string; runner: string; turn: { busy: boolean } };
 
-/// What the program read again of the output of a process a station had when it crashed (mb agents_own.mbt
+/// What the program read again of the output of a process a station had when it crashed (stillfail-pion
 /// `own_replay`): the session the runtime named there, where its turn stands and its live steps (an ACP runtime's: the
 /// whole of its reading), and an ACP runtime's answer to its opening and its updates of usage.
 export type Replayed = { session?: string | null; turn: Json; live: Json; opened?: Json; usages?: Json[] };
@@ -105,7 +105,7 @@ export type Hosting = { kind: HostedKind; flavor?: string; kept?: boolean };
 export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessSession> implements AgentDriver {
   protected readonly data: string;
   protected readonly live = new Set<S>();
-  /// What reads its processes' output off the station's thread: the MoonBit program, one for every driver.
+  /// What reads its processes' output off the station's thread: the reader, one for every driver.
   protected readonly agents: AgentsHost;
   /// The runners of processes it is starting or taking up, not yet a session's of `live`.
   private readonly claimed = new Set<string>();
@@ -273,7 +273,7 @@ export abstract class OwnProcessSession<T extends TurnState = TurnState> impleme
 
   /// A line of its output the program gives Node to read: an answer to a request of ours, or one of the runtime's.
   protected abstract heard(line: string): void;
-  abstract prompt(text: string): Promise<void>;
+  abstract prompt(text: string, options?: { resend?: boolean }): Promise<void>;
   abstract steer(text: string): Promise<boolean>;
   /// Asks the runtime to stop its running turn, its own way (the program is told first, `abort`).
   protected abstract cancel(): void;
@@ -463,7 +463,7 @@ export abstract class OwnProcessSession<T extends TurnState = TurnState> impleme
     this.turn.closed = true;
     this.waiting.failAll(new Error(`${this.kind} exited (${said})${why}`));
     const busy = this.busy();
-    // (a turn asked to stop ends aborted, its process ended by the station or gone by itself: actor_run.mbt says it
+    // (a turn asked to stop ends aborted, its process ended by the station or gone by itself: stillfail-pion says it
     // stopped, not failed)
     const outcome = busy ? this.exitOutcome(said, why) : null;
     this.#stopOver();

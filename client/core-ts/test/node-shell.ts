@@ -7,7 +7,7 @@ import { concat } from "../src/station/wire.ts";
 import { Effect, Exit, Scope } from "effect";
 import { loadAddon } from "../src/hosts/node-iroh.ts";
 import { NodeHost } from "../src/hosts/node.ts";
-import type { LoopbackRequest, Pull, Sql, TcpConnection } from "../src/host.ts";
+import type { DuplexSocket, LoopbackRequest, Pull, Sql, TcpConnection, WsFrame } from "../src/host.ts";
 import type { Bridge, Native } from "../src/hosts/bridge.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -102,15 +102,22 @@ export class NodeShell implements Native {
         this.#handles.delete(a.id);
         return done({});
       case "ws.open": {
-        const { value, scope } = await this.#scoped(h.websocket(a.url, a.protocols));
+        const open: Effect.Effect<Pull<WsFrame>, unknown, Scope.Scope> =
+          a.binary ? h.websocketDuplex(a.url, a.protocols) : h.websocket(a.url, a.protocols);
+        const { value, scope } = await this.#scoped(open);
         return done({ id: this.#keep({ pull: value, scope }) });
       }
       case "ws.next": {
-        const text = await run((this.#handles.get(a.id).pull as Pull<string>).take);
-        return done(text === null ? { end: true } : { text });
+        const frame = await run((this.#handles.get(a.id).pull as Pull<WsFrame>).take);
+        if (frame === null) return done({ end: true });
+        if (typeof frame === "string") return done({ text: frame });
+        return done({ binary: true }, frame);
       }
-      case "ws.send":
+      case "ws.send": {
+        const socket = this.#handles.get(a.id).pull as Partial<DuplexSocket>;
+        if (socket.send) await run(socket.send(bytes ?? a.text));
         return done({});
+      }
       case "storage.get": {
         const v = await run(h.storageGet(a.key));
         return done(v === null ? { none: true } : {}, v);
@@ -192,7 +199,7 @@ export class NodeShell implements Native {
         return done({ id: this.#keep(c) });
       }
       case "iroh.networkChange":
-        await this.#handles.get(a.id).networkChange();
+        await this.#handles.get(a.id).networkChange(a.reconnectRelays === true ? true : undefined);
         return done({});
       case "iroh.close":
         await this.#handles.get(a.id).close();

@@ -1,6 +1,6 @@
 // What reading a workspace's chain costs the rules (rules/src/lock/lock.mbt `fold`), counted, not timed: the map entries
 // they copy (`copied_js`). A whole chain folded makes its state once and takes each entry into it, so a chain four times
-// as long copies no more for each entry; `apply`, which a station and the fork choice (chain.mbt `active`) call on a
+// as long copies no more for each entry; `apply`, which a station and the fork choice (stillfail-pion `active`) call on a
 // state they keep, still makes a new state and leaves the one it was given as it was. 2026-11-15: each entry copied the
 // whole state, 1.6 s in Node and about 110 s in Hermes for a chain of 1000 members (handover measurements).
 import assert from "node:assert/strict";
@@ -54,7 +54,7 @@ test("apply leaves the state it was given as it was", () => {
   assert.deepEqual([...apply(s, es[3]!, null).members.keys()], [...next.members.keys()]);
 });
 
-/// The map entries the rules copy choosing the active chain of `entries` (the fork choice, chain.mbt `active`).
+/// The map entries the rules copy choosing the active chain of `entries` (the fork choice, stillfail-pion `active`).
 function copiedChoosing(entries: Entry[]): number {
   const before: number = rules.copied_js();
   const c = lockChain(entries, entryHash(entries[0]!));

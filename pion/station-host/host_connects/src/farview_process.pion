@@ -1,0 +1,123 @@
+import "browser_proto"
+import "host_runtime"
+import "proc"
+import "station_sys"
+
+extern "C" fn hc_sleep_ms(ms : Int) -> Unit
+
+fn valid_host_file(f : browser_proto::FarviewHostFile) -> Bool {
+  f.pid > 0 && f.closed != Some(true) && f.port > 0 && f.port < 65536 && f.agent > 0 && f.agent < 65536 && f.frame > 0 && f.frame < 65536
+}
+
+// Spawns Farview with real FV_STATE_DIR / FV_PROFILE_DIR / FV_TAB_ID env vars and
+// requested URL, waits for `$FV_STATE_DIR/host.json` to publish its real agent port
+// before reporting ready (matching station/src/browser/farview.ts:325,353).
+fn spawn_farview_worker(
+  w : World,
+  s : Scope,
+  bin : String,
+  chat_dir : String,
+  tab_dir : String,
+  tab_id : String,
+  url : String,
+  tok : host_runtime::CancelToken,
+  exited : AtomicInt,
+  done : Channel[Bool],
+  stopping : host_runtime::CancelToken,
+  startup_timeout_ms : Int,
+  new_tabs : Bool = true,
+  window : Option[FarviewWindow] = None,
+) -> Result[browser_proto::FarviewHostFile, String] {
+  let profile_dir = chat_dir + "/profile"
+  if !fs_mkdir_p(w, profile_dir) || !fs_mkdir_p(w, tab_dir) {
+    return Err("cannot create isolated farview directories")
+  }
+  let host_json_path = tab_dir + "/host.json"
+  let _ = fs_remove(w, host_json_path)
+  let actual_pid = AtomicInt::new(0)
+  spawn(s, fn() -> Unit {
+    let env : Map[String, String] = Map::new()
+    env.set("FV_STATE_DIR", tab_dir)
+    env.set("FV_PROFILE_DIR", profile_dir)
+    env.set("FV_TAB_ID", tab_id)
+    if let Some(window) = window {
+      env.set("FV_OPENER_ID",window.opener)
+      env.set("FV_OPENER_ORIGIN",window.origin)
+    }
+    env.set("FV_NEW_TABS", if new_tabs { "1" } else { "0" })
+    env.set("FV_AGENT_PORT", "0")
+    env.set("FV_FRAME_PORT", "0")
+    env.set("FV_BIND", "127.0.0.1")
+    let opts = proc::SpawnOptions::{ cwd: tab_dir, env_set: env, env_unset: if window.is_none() { ["FV_OPENER_ID","FV_OPENER_ORIGIN"] } else { [] }, clear_env: false }
+    let argv = [bin, "--tab", "0", url]
+    let _ = host_runtime::with_child(w, argv, opts, fn(child : proc::Child) -> Result[Unit, String] {
+      actual_pid.store(proc::child_pid(child))
+      proc::child_close_stdin(w,child)
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+      match opened {
+        Ok(reactor) => {
+          while !host_runtime::cancelled(tok) && !host_runtime::cancelled(stopping) {
+            match proc::child_try_wait(w, child) {
+              Ok(Some(_)) => break
+              _ => ()
+            }
+            // timer: drain the child while watching for exit and cancellation.
+            let _ = proc::child_read_stdout_timeout(w,child,8192,100)
+            let _ = proc::child_read_stderr_timeout(w,child,8192,0)
+            match reactor.wait(w, 0) {
+              Ok(events) => {
+                let mut stop_now = false
+                for ev in events {
+                  match ev {
+                    Cancelled => { stop_now = true }
+                    _ => ()
+                  }
+                }
+                if stop_now { break }
+              }
+              Err(_) => break
+            }
+          }
+          reactor.close(w)
+        }
+        Err(_) => ()
+      }
+      Ok(())
+    })
+    exited.store(1)
+    let _ = done.send(true)
+  })
+  // Wait for child to publish host.json with its real listening agent port.
+  let start = clock_monotonic_us()
+  let stop_at = start + startup_timeout_ms.to_int64()*1000L
+  while clock_monotonic_us() < stop_at && !host_runtime::cancelled(tok) && !host_runtime::cancelled(stopping) {
+    if exited.load() != 0 {
+      return Err("farview child exited before publishing host.json")
+    }
+    match station_sys::read_file_under_nofollow_capped(tab_dir,"host.json",16384L) {
+      Ok(raw) => match browser_proto::FarviewHostFile::from_json(raw.to_string().trim()) {
+        Ok(hf) if valid_host_file(hf) && hf.pid == actual_pid.load() => return Ok(hf)
+        _ => ()
+      }
+      Err(_) => ()
+    }
+    // timer: startup deadline for Farview, which publishes its listening ports in a file.
+    hc_sleep_ms(25)
+  }
+  host_runtime::cancel(tok)
+  let _ = done.recv_timeout(5000L)
+  Err("farview child did not publish host.json in time")
+}
+
+fn FarviewTabProc::wait_ended(self : FarviewTabProc) -> Result[Unit,String] {
+  if self.exited.load() != 0 { return Ok(()) }
+  if let Some(host) = self.inherited {
+    host.end()?
+    self.exited.store(1)
+    return Ok(())
+  }
+  match self.done.recv_timeout(5000L) {
+    Ok(Some(true)) => Ok(())
+    _ => Err("Farview's host did not stop in time")
+  }
+}

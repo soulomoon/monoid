@@ -11,7 +11,7 @@ import WebSocket from "ws";
 import { log } from "../ops/log.ts";
 import { nowSecs } from "../ops/files.ts";
 import { version } from "../ops/version.ts";
-import { type Cloud as CloudState, type RigSelf, MODE_PENDING_S, isRevocation, joinedOf, joinedPendingPath, pendingLockPath, rigGrantsPath, rigsOf, waysSaidOf } from "./state.ts";
+import { type Cloud as CloudState, type RigSelf, MODE_PENDING_S, cloudHubOf, isRevocation, joinedOf, joinedPendingPath, pendingLockPath, personChainsOf, rigGrantsPath, rigsOf, waysSaidOf } from "./state.ts";
 import { type Entry, asEntry, entryHash, fold } from "../../../shared/lock.ts";
 import { hashOf } from "../../../shared/log-keep.ts";
 import type { StationKey } from "./key.ts";
@@ -20,6 +20,8 @@ import { type ProviderSpec, signedHeaders } from "./provider.ts";
 import { wall } from "../ops/fibers.ts";
 import { type Ways, waysOf } from "../mesh/ways.ts";
 import { globalRelaysOf } from "../mesh/global-relays.ts";
+import { relayTokensOf } from "../mesh/relay-token.ts";
+import { PersonLockRetries, type PersonSyncOptions, applyPersonLockFrame, applyPersonLockRetryFrame, personLockAsksAll, sendPersonLockAsks } from "./person-sync.ts";
 
 /// The cloud expects a "ping" this often and drops a station silent for three of them.
 const PING_MS = 30_000;
@@ -72,6 +74,8 @@ export type PresenceParts = {
   said?: (event: CloudSaid) => void;
   /// The heartbeat's timer (tests: theirs).
   every?: (ms: number, f: () => void) => () => void;
+  /// One-shot timer for bounded failure retries (tests: theirs).
+  after?: (ms: number, f: () => void) => () => void;
 };
 
 /// Whether another station uses this one's key, as its sockets end (`ended`) and hold (`steady`): REPLACED_IN_A_ROW
@@ -107,7 +111,7 @@ export class Replaced {
 }
 
 /// Keeps the socket for good (until interrupted): open while the station is up.
-export const presence = ({ cloud, key, up, spec, said, every = wall.every }: PresenceParts) => Effect.gen(function* () {
+export const presence = ({ cloud, key, up, spec, said, every = wall.every, after = wall.after }: PresenceParts) => Effect.gen(function* () {
   const until = (wanted: boolean) => SubscriptionRef.changes(up).pipe(Stream.filter((now) => now === wanted), Stream.runHead);
   let backoff = 1000;
   const writePresence = presenceWriter(cloud.state.data);
@@ -127,10 +131,11 @@ export const presence = ({ cloud, key, up, spec, said, every = wall.every }: Pre
       continue;
     }
     const started = yield* Clock.currentTimeMillis;
+    const attemptOrigin = s.state?.origin;
     const plane = spec();
     // The socket, until it ends or the station stops answering (then it is closed: offline at the cloud).
-    const notAnswering = { why: `station not answering; went offline at ${plane.name}`, code: null, held: false };
-    const ended = yield* Effect.result(Effect.raceFirst(connect(s, key, plane, said, every, replaced, writePresence), Effect.as(until(false), notAnswering)));
+    const notAnswering = { why: `station not answering; went offline at ${plane.name}`, code: null, held: false, reconnectNow: false };
+    const ended = yield* Effect.result(Effect.raceFirst(connect(s, key, plane, said, every, after, replaced, writePresence), Effect.as(until(false), notAnswering)));
     lapse(s);
     if (ended._tag === "Success") replaced.ended(ended.success.code, ended.success.held);
     const why = ended._tag === "Success" ? ended.success.why : failureText(ended.failure);
@@ -138,12 +143,36 @@ export const presence = ({ cloud, key, up, spec, said, every = wall.every }: Pre
     if (ended._tag === "Success") {
       // (each replaced socket said once a conflict is known: replaced.ended said it)
       if (!replaced.conflict) log.info("presence", why);
+      if (ended.success.reconnectNow) {
+        backoff = 1000;
+        continue;
+      }
     } else log.warn("presence", `no presence socket to ${plane.name}`, { error: why });
     // A socket that held a while starts over quickly; failing again and again backs off to a minute; another station
     // on this key waits the minute at once.
     if ((yield* Clock.currentTimeMillis) - started > 60_000) backoff = 1000;
     if (replaced.conflict) backoff = CONFLICT_BACKOFF_MS;
-    yield* Effect.sleep(backoff); // timer: a retry after a failure, with a backoff
+    const originChanged = Effect.callback<void>((resume) => {
+      if (s.state?.origin !== attemptOrigin) {
+        resume(Effect.void);
+        return Effect.void;
+      }
+      const unlisten = s.listen(() => {
+        if (s.state?.origin !== attemptOrigin) {
+          unlisten();
+          resume(Effect.void);
+        }
+      });
+      return Effect.sync(unlisten);
+    });
+    const waited = yield* Effect.raceFirst(
+      Effect.as(Effect.sleep(backoff), "slept" as const), // timer: a retry after a failure, with a backoff
+      Effect.as(originChanged, "origin" as const),
+    );
+    if (waited === "origin") {
+      backoff = 1000;
+      continue;
+    }
     backoff = Math.min(backoff * 2, 60_000);
   }
 });
@@ -182,14 +211,18 @@ function cloudSaid(event: unknown, said?: (event: CloudSaid) => void): boolean {
 
 /// One socket, signed at connect like enrollment: succeeds with why it ended when the cloud closes it (its code, and
 /// whether it held a heartbeat first), fails when it can't be had or breaks; closed when interrupted.
-const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((event: CloudSaid) => void) | undefined, every: (ms: number, f: () => void) => () => void, replaced: Replaced, writePresence: ReturnType<typeof presenceWriter>) =>
-  Effect.callback<{ why: string; code: number | null; held: boolean }, Error>((resume) => {
+const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((event: CloudSaid) => void) | undefined, every: (ms: number, f: () => void) => () => void, after: (ms: number, f: () => void) => () => void, replaced: Replaced, writePresence: ReturnType<typeof presenceWriter>) =>
+  Effect.callback<{ why: string; code: number | null; held: boolean; reconnectNow?: boolean }, Error>((resume) => {
     let created: WebSocket | undefined;
     let ping: (() => void) | undefined;
     let unlisten = () => {};
     let unlistenWays = () => {};
+    let unlistenPerson = () => {};
+    const personRetries = new PersonLockRetries(after);
     try {
       const state = s.state!;
+      const connectedOrigin = state.origin;
+      let originChanged = false;
       const ts = nowSecs();
       // New clouds read the canonical proof; old clouds their original one.
       const headers = signedHeaders(plane.connectPrefixes, state.station, ts, (prefix) => key.sign(`${prefix}-station-connect-v1:${state.origin}:${state.station}:${ts}`), { version: version() });
@@ -203,8 +236,21 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
       const { tell, askPending } = planeTeller(s, send, open);
       // The workspaces' ways, to still.fail's cloud alone (Comma's plane keeps none: provider.ts).
       const tellWays = plane.provider === "stillfail" ? waysTeller(s, waysOf(s), send, open) : () => {};
+      const personOpts: PersonSyncOptions = {
+        retries: personRetries,
+        onPersistError: () => {
+          // Close the presence socket so the outer exponential-backoff loop reconnects and re-fetches from the durable cursor.
+          if (socket.readyState === WebSocket.OPEN) socket.close(1011, "person-chains-persist-failed");
+        },
+      };
       tell();
       unlisten = s.listen(() => {
+        if (s.state?.origin !== connectedOrigin) {
+          originChanged = true;
+          if (regional || socket.readyState !== WebSocket.OPEN) socket.terminate();
+          else socket.close();
+          return;
+        }
         replaySkippedRigFrame(s, (frame) => open() && send(frame));
         tell();
         tellWays();
@@ -227,6 +273,44 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
         writePresence(true, replaced.conflict ? CONFLICT_ERROR : null, replaced.conflict);
         log.info("presence", `online at ${plane.name}`);
         tellWays();
+        if (plane.provider === "stillfail") {
+          const chains = personChainsOf(s);
+          const syncedRoots = new Set<string>();
+          let reconciling = false;
+          let again = false;
+          const asks = personLockAsksAll(s);
+          for (const a of asks) syncedRoots.add(a.root);
+          sendPersonLockAsks(asks, (frame) => open() && send(frame));
+          // Whenever a local/mesh whole-store save succeeds on disk while this socket is already open, reconcile
+          // ALL kept roots not yet asked on this socket so a transient write error on root A still catches up once
+          // a subsequent save for root B persists the full store (matching Pion's save callback).
+          const reconcile = () => {
+            if (!open()) return;
+            if (reconciling) {
+              again = true;
+              return;
+            }
+            reconciling = true;
+            void chains.written().then(
+              () => {
+                reconciling = false;
+                if (!open()) return;
+                const fresh = personLockAsksAll(s).filter((a) => !syncedRoots.has(a.root));
+                for (const a of fresh) syncedRoots.add(a.root);
+                sendPersonLockAsks(fresh, (frame) => open() && send(frame));
+                if (again) {
+                  again = false;
+                  reconcile();
+                }
+              },
+              () => {
+                reconciling = false;
+                again = false;
+              },
+            );
+          };
+          unlistenPerson = chains.watch(() => reconcile());
+        }
         // The cloud's answering is in the machine's time.
         ping = every(PING_MS, () => { // timer: a heartbeat that keeps the connection
           // No pong since the last ping: gone even if the socket has not noticed.
@@ -261,12 +345,18 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
         }
         if (cloudSaid(body, said)) return;
         if (body?.type === "tool") tool(s, plane, socket, body);
-        else applyFrame(s, body, (frame) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(frame)));
+        else applyFrame(s, body, (frame) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(frame)), personOpts);
       });
       socket.on("close", (code, reason) => {
         ping?.();
         unlisten();
         unlistenWays();
+        unlistenPerson();
+        personRetries.clear();
+        if (originChanged) {
+          resume(Effect.succeed({ why: "cloud origin changed", code: null, held: true, reconnectNow: true }));
+          return;
+        }
         if (code === CLOSE_REMOVED) removed(s, CLOSE_REMOVED);
         // With its code and reason: replaced by another socket of this station's (4000), silent (4008), the cloud restarting (1001, 1012)…
         const why = reason.length > 0 ? `${code} ${reason.toString("utf8")}` : String(code);
@@ -276,6 +366,8 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
         ping?.();
         unlisten();
         unlistenWays();
+        unlistenPerson();
+        personRetries.clear();
         if (regional) socket.terminate();
         else socket.close();
       });
@@ -284,6 +376,8 @@ const connect = (s: CloudState, key: StationKey, plane: ProviderSpec, said: ((ev
       ping?.();
       unlisten();
       unlistenWays();
+      unlistenPerson();
+      personRetries.clear();
       if (created) {
         created.removeAllListeners();
         created.on("error", () => {});
@@ -421,7 +515,7 @@ export function applyState(s: CloudState, text: string, send: (frame: unknown) =
   applyFrame(s, body, send);
 }
 
-function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown) {
+function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown, personOpts?: PersonSyncOptions) {
   if (body?.type === "state") {
     const meshRelays = globalRelaysOf(body.mesh_relays);
     // A workspace it joined taking over from a home it was taken out of: its lock goes along (cloud/state.ts `succeed`).
@@ -446,16 +540,22 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
       if (was.workspace && was.rig !== undefined) wasRigByWs.set(was.workspace, was.rig);
       for (const j of was.joined ?? []) if (j.rig !== undefined) wasRigByWs.set(j.workspace, j.rig);
     }
-    s.setPlaneLists(Array.isArray(body.peers) ? body.peers : [], Array.isArray(body.gateway_keys) ? body.gateway_keys.filter((k: unknown): k is string => typeof k === "string") : undefined);
-    // Current before it is told, so whoever hears of the new roster reads it as current.
-    s.peersCurrent = Array.isArray(body.peers);
-    s.reached = s.peersCurrent;
+    if (!wrongHome) {
+      s.setPlaneLists(Array.isArray(body.peers) ? body.peers : [], Array.isArray(body.gateway_keys) ? body.gateway_keys.filter((k: unknown): k is string => typeof k === "string") : undefined);
+      // Current before it is told, so whoever hears of the new roster reads it as current.
+      s.peersCurrent = Array.isArray(body.peers);
+      s.reached = s.peersCurrent;
+    } else {
+      s.reached = Array.isArray(body.peers);
+      if (!Array.isArray(body.peers)) s.peersCurrent = false;
+    }
     s.rostersSaid = (s.rostersSaid ?? 0) + 1;
     const clearedRigWorkspaces: string[] = [];
     const skippedRigWs = new Set<string>();
     s.update((st) => {
       for (const k of ["workspace", "workspace_name", "name", "origin", "relay_url"] as const) {
         if (locked && (k === "origin" || (k === "workspace" && !took))) continue;
+        if (wrongHome && (k === "workspace_name" || k === "name")) continue;
         if (typeof body[k] === "string") st[k] = body[k];
       }
       if (!wrongHome) {
@@ -468,13 +568,25 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
       st.mesh_relays = meshRelays;
       if (Array.isArray(body.stillfail_relays)) st.stillfail_relays = body.stillfail_relays.filter((u: unknown): u is string => typeof u === "string");
       else delete st.stillfail_relays;
+      if (Array.isArray(body.relay_entries)) st.relay_entries = body.relay_entries.filter((u: unknown): u is string => typeof u === "string");
+      else delete st.relay_entries;
+      if (body.relay_entry_targets && typeof body.relay_entry_targets === "object" && !Array.isArray(body.relay_entry_targets)) {
+        const targets: Record<string, string> = {};
+        for (const [k, v] of Object.entries(body.relay_entry_targets)) if (typeof v === "string") targets[k] = v;
+        st.relay_entry_targets = targets;
+      } else delete st.relay_entry_targets;
+      const cloudHub = cloudHubOf(body.hub);
+      if (cloudHub !== null) st.hub = cloudHub;
+      else delete st.hub;
       // The home workspace's own relays and ways turned off as the plane kept them: what mesh/ways.ts takes first.
-      const ways = waysSaidOf(body.ways);
-      if (ways !== null) st.ways = ways;
-      else delete st.ways;
+      if (!wrongHome) {
+        const ways = waysSaidOf(body.ways);
+        if (ways !== null) st.ways = ways;
+        else delete st.ways;
+      }
       // Kept as said; once locked, credentials are checked with the lock's keys instead (cloud/state.ts `grantKeys`).
       if (body.grant_keys && typeof body.grant_keys === "object" && !Array.isArray(body.grant_keys)) st.grant_keys = body.grant_keys;
-      if (Array.isArray(body.revocations) && body.revocations.every(isRevocation)) st.revocations = body.revocations;
+      if (!wrongHome && Array.isArray(body.revocations) && body.revocations.every(isRevocation)) st.revocations = body.revocations;
       // Prune stale pending mode requests first so we know which workspaces are authorised to transition.
       const listedRigOf = (raw: any): string | null => (raw !== null && typeof raw === "object" && typeof raw.owner === "string" ? (raw.owner as string) : null);
       const fresh = (at: number) => nowSecs() - at <= MODE_PENDING_S;
@@ -498,7 +610,7 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
       }
       if (Array.isArray(body.workspaces)) {
         for (const j of body.workspaces) {
-          if (typeof j?.workspace === "string" && j.workspace !== "") {
+          if (typeof j?.workspace === "string" && j.workspace !== "" && (!wrongHome || j.workspace !== st.workspace)) {
             listedByWs.set(j.workspace, listedRigOf(j.rig));
             rawRigsByWs.set(j.workspace, rigsOf(j.rigs));
           }
@@ -536,8 +648,13 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
       // Missing roster means an old cloud: never keep peers from another binding. Who may call the device tools
       // (Comma's gateways): only from a control plane that names them.
       const { peers, gateways } = s.filtered(st);
-      st.peers = Array.isArray(body.peers) ? peers : [];
-      if (Array.isArray(body.gateway_keys)) st.gateway_keys = gateways;
+      if (!wrongHome) {
+        st.peers = Array.isArray(body.peers) ? peers : [];
+        if (Array.isArray(body.gateway_keys)) st.gateway_keys = gateways;
+      } else {
+        st.peers = peers;
+        if (Array.isArray(body.gateway_keys)) st.gateway_keys = gateways ?? [];
+      }
       // Mode transitions per workspace, run BEFORE assigning `rigs` so a `rig -> full` frame keeps that frame's `rigs`.
       const checkMode = (ws: string, hasRig: boolean, clearRig: () => void) => {
         if (!listedByWs.has(ws)) return;
@@ -558,12 +675,14 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
           }
         }
       };
-      if (st.workspace) checkMode(st.workspace, st.rig !== undefined, () => { delete st.rig; });
+      if (!wrongHome && st.workspace) checkMode(st.workspace, st.rig !== undefined, () => { delete st.rig; });
       for (const j of st.joined ?? []) checkMode(j.workspace, j.rig !== undefined, () => { delete j.rig; });
       // Assign `rigs` per workspace after mode transitions so `rig -> full` retains this frame's `rigs`.
-      const homeRigs = rawRigsByWs.get(st.workspace) ?? rigsOf(body.rigs);
-      if (homeRigs.length > 0 && st.rig === undefined) st.rigs = homeRigs;
-      else delete st.rigs;
+      if (!wrongHome) {
+        const homeRigs = rawRigsByWs.get(st.workspace) ?? rigsOf(body.rigs);
+        if (homeRigs.length > 0 && st.rig === undefined) st.rigs = homeRigs;
+        else delete st.rigs;
+      }
       for (const j of st.joined ?? []) {
         const jr = rawRigsByWs.get(j.workspace) ?? [];
         if (jr.length > 0 && j.rig === undefined) j.rigs = jr;
@@ -576,7 +695,7 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
     if (clearedRigWorkspaces.length > 0 && s.rigMemberships().length === 0) {
       void rm(rigGrantsPath(s.data), { force: true }).catch((error) => log.warn("presence", "the grants of this station as a rig were not removed", { error: (error as Error).message }));
     }
-    syncLock(s, body.lock, send);
+    if (!wrongHome) syncLock(s, body.lock, send);
     // Each joined workspace's lock too, level with the plane's.
     if (Array.isArray(body.workspaces)) {
       for (const j of body.workspaces) if (typeof j?.workspace === "string" && s.state?.joined?.some((x) => x.workspace === j.workspace)) syncLock(s, j.lock, send, j.workspace);
@@ -594,6 +713,13 @@ function applyFrame(s: CloudState, body: any, send: (frame: unknown) => unknown)
     });
   } else if (body?.type === "lock" && Array.isArray(body.entries)) {
     takeFromPlane(s, body.entries, typeof body.workspace === "string" && body.workspace !== s.state?.workspace ? body.workspace : null, send);
+  } else if (body?.type === "person_lock" && s.provider() === "stillfail") {
+    void applyPersonLockFrame(s, body, send, personOpts);
+  } else if (body?.type === "person_lock_retry" && s.provider() === "stillfail") {
+    applyPersonLockRetryFrame(s, body, send, personOpts?.retries);
+  } else if (body?.type === "relay_token") {
+    // The station's relay token (mesh/relay-token.ts): kept, and given to every relay its endpoint is on (relays.ts).
+    relayTokensOf(s).take(body);
   }
 }
 

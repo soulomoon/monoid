@@ -107,6 +107,7 @@ impl Inner {
                 conn.busy_timeout(DB_WAIT).map_err(err)?;
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
                 sqls.insert(id, (path, conn));
+                self.sqls_count.store(sqls.len(), Ordering::Release);
                 Ok(json!({ "id": id }))
             }
             // A database another process keeps (the station's, by its path) and writes as well: never made here (but with
@@ -125,12 +126,14 @@ impl Inner {
                 conn.execute_batch("PRAGMA synchronous = NORMAL;").map_err(err)?;
                 let id = self.next.fetch_add(1, Ordering::Relaxed);
                 sqls.insert(id, (None, conn));
+                self.sqls_count.store(sqls.len(), Ordering::Release);
                 Ok(json!({ "id": id }))
             }
             "sql.delete" => {
                 let name = str_of(a, "name")?;
                 let path = self.dir.join("databases").join(format!("{name}.db"));
                 sqls.retain(|_, (p, _)| p.as_ref() != Some(&path));
+                self.sqls_count.store(sqls.len(), Ordering::Release);
                 for end in ["", "-wal", "-shm", "-journal"] {
                     let file = PathBuf::from(format!("{}{end}", path.display()));
                     match std::fs::remove_file(&file) {
@@ -144,6 +147,7 @@ impl Inner {
                 let id = id_of(a)?;
                 if op == "sql.close" {
                     sqls.remove(&id);
+                    self.sqls_count.store(sqls.len(), Ordering::Release);
                     return Ok(Value::Null);
                 }
                 let (_, conn) = sqls.get(&id).ok_or_else(|| format!("no database {id}"))?;

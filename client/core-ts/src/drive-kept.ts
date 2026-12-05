@@ -548,13 +548,13 @@ export class DriveKept {
       : Effect.map(this.#savedRead(sql, id, mtime, size, Math.max(0, size - 1), 1), (part) => part !== null));
   }
 
-  /// Where the file `id` (at its `size`, a chat's: no version but its size) was saved, while it is still there (its last
-  /// byte read back); "" when it was not saved, or is no longer there (then no longer taken as saved).
-  savedAt(id: string, size: number): Effect.Effect<string> {
+  /// Where the file `id` (at its `size` and optional `mtime`, 0 for a chat's) was saved, while it is still there (its
+  /// last byte read back); "" when it was not saved, or is no longer there (then no longer taken as saved).
+  savedAt(id: string, size: number, mtime = 0): Effect.Effect<string> {
     return Effect.flatMap(this.#db(), (sql) => {
       const at = sql?.all("SELECT at FROM saved WHERE id = ?", [id])[0]?.[0];
       if (sql === null || typeof at !== "string" || size <= 0) return Effect.succeed("");
-      return Effect.map(this.#savedRead(sql, id, 0, size, size - 1, 1), (part) => (part === null ? "" : at));
+      return Effect.map(this.#savedRead(sql, id, mtime, size, size - 1, 1), (part) => (part === null ? "" : at));
     });
   }
 

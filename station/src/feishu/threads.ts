@@ -6,6 +6,9 @@ import { PrivateFile } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
 
 type Kept = Record<string, { chats?: Record<string, string>; topics?: Record<string, string>; seen?: Record<string, number> }>;
+/// One connect's part of the file, as a move hands it to the station that takes the connect (connects/workspace.ts
+/// `move`, `take`): its chats' conversations, its topics' roots and each chat's reconnect position.
+export type FeishuThreadsSnapshot = { chats: Record<string, string>; topics: Record<string, string>; seen: Record<string, number> };
 type Receiving = { latest: number; pending: Map<string | symbol, { before: number; reading?: boolean }> };
 
 export class FeishuThreads {
@@ -126,4 +129,60 @@ export class FeishuThreads {
     topics[topic] = root;
     this.save();
   }
+
+  /// Connect `connect`'s part, copied (null: it has none): what a move of it hands on, so the station that takes it
+  /// neither starts a flat chat's conversation anew nor reads again what was heard here.
+  snapshot(connect: string): FeishuThreadsSnapshot | null {
+    const at = this.kept[connect];
+    const snap = { chats: { ...strings(at?.chats) }, topics: { ...strings(at?.topics) }, seen: { ...positions(at?.seen) } };
+    return Object.keys(snap.chats).length + Object.keys(snap.topics).length + Object.keys(snap.seen).length === 0 ? null : snap;
+  }
+
+  /// A part another station handed on with connect `connect` (`snapshot`), taken in over what is here: only non-empty
+  /// strings and positive positions, the later position kept; written before it settles. A write that fails throws, and
+  /// what was taken in is let go again: the connect must not run here, nor its station let go of its own, on a part
+  /// that would be gone after a restart.
+  async importSnapshot(connect: string, snap: unknown): Promise<void> {
+    const s = snap as Partial<FeishuThreadsSnapshot> | null;
+    if (!plain(s)) return;
+    const [chats, topics, seen] = [strings(s.chats), strings(s.topics), positions(s.seen)];
+    if (Object.keys(chats).length + Object.keys(topics).length + Object.keys(seen).length === 0) return;
+    const before = this.kept[connect] === undefined ? undefined : structuredClone(this.kept[connect]);
+    const at = this.of(connect);
+    Object.assign(at.chats, chats);
+    Object.assign(at.topics, topics);
+    for (const [chat, when] of Object.entries(seen)) at.seen[chat] = Math.max(at.seen[chat] ?? 0, when);
+    try {
+      await this.file.write(JSON.stringify(this.kept));
+    } catch (error) {
+      if (before === undefined) delete this.kept[connect];
+      else this.kept[connect] = before;
+      throw error;
+    }
+  }
+
+  /// Connect `connect`'s part let go (it moved to another station); written before it settles.
+  async drop(connect: string): Promise<void> {
+    for (const key of [...this.receiving.keys()]) if (key.startsWith(`${connect}\0`)) this.receiving.delete(key);
+    if (this.kept[connect] === undefined) return;
+    delete this.kept[connect];
+    this.save();
+    await this.written();
+  }
+}
+
+const plain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/// Of a map, its entries whose key and value are non-empty strings.
+function strings(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (plain(v)) for (const [k, x] of Object.entries(v)) if (k !== "" && typeof x === "string" && x !== "") out[k] = x;
+  return out;
+}
+
+/// Of a map, its entries whose value is a finite positive number.
+function positions(v: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (plain(v)) for (const [k, x] of Object.entries(v)) if (k !== "" && typeof x === "number" && Number.isFinite(x) && x > 0) out[k] = x;
+  return out;
 }

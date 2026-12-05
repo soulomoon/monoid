@@ -1,9 +1,12 @@
 import { nowSeconds } from "../auth";
-import { apply, asEntry, entryHash, genesis, keepLockAt, LockAppendRefused, shortCode, type Entry, type LockEntry, type LockState } from "../lock";
+import { verifyKeySignature } from "../grants";
+import { apply, asEntry, entryHash, fold, genesis, keepLockAt, LockAppendRefused, lockResetMessage, parseLockResetReceipt, shortCode, type Entry, type LockEntry, type LockResetReceipt, type LockState } from "../lock";
 import { relays } from "../relays";
 import type { DeviceView, LockHead, LockRequestView, Role } from "../types";
 import type { DirectoryDb, DirectoryHost } from "./db";
-import { LOCK_REQUEST_TTL_SEC, MANAGERS, fail } from "./types";
+import { LOCK_REQUEST_TTL_SEC, MANAGERS, fail, sockets } from "./types";
+
+const CONFLICT_CODES = new Set(["lock_exists", "lock_fork", "lock_does_not_follow"]);
 
 /** How long a device's `last_seen` may lag behind its last credential (`recordDevice`), in seconds. */
 const DEVICE_SEEN_WINDOW = 3600;
@@ -141,21 +144,28 @@ export class DirectoryLocks {
     return { head: this.lockHead(workspace), entries: this.lockAfter(workspace, after) };
   }
 
+  /** Whether this workspace's lock has latched into strict linear CAS mode (`cas: true`). */
+  #isLockStrict(workspace: string): boolean {
+    return this.#db.one("SELECT lock_strict FROM workspaces WHERE id = ?", workspace)?.lock_strict === 1;
+  }
+
   /**
    * Entries that follow the kept chain (those it has are skipped; one that disagrees is refused, with the rest). A
    * genesis starts a chain where there is none, or where the last one was turned off. Stations and members' devices
    * bring them; each is checked as a station checks it (signed by whom it may be), and one a station would refuse is
-   * refused here, with the rest: kept, it would leave every entry after it refused at the stations. `fork`: what
-   * another keeper took (a station of the lock, a device saying `keep`), kept by the rules' fork choice among all kept
-   * (lock.ts `keepLockAt`): the chain gone by (`lock_entries`, what every reader reads) is their active chain, the rest
-   * kept beside it (`lock_aside`, none in a record from before).
+   * refused here, with the rest: kept, it would leave every entry after it refused at the stations. Once latched into
+   * strict linear CAS (`cas: true` or `workspaces.lock_strict = 1`), `fork` is ignored so conflicting forks always
+   * return 409 instead of storing aside branches. Otherwise (`fork: true` from legacy pre-CAS stations/clients),
+   * `keepLockAt` keeps forks by rules fork choice (`lock_aside`).
    */
-  async appendLockInternal(workspace: string, raw: unknown, fork = false): Promise<LockHead | null> {
+  async appendLockInternal(workspace: string, raw: unknown, fork = false, cas = false): Promise<LockHead | null> {
     const entries = (Array.isArray(raw) ? raw : []).map(asEntry);
     if (entries.length === 0 || entries.length > 256 || entries.some((e) => e === null || e.ws !== workspace)) fail(400, "invalid_lock_entries");
     // Nothing else runs on this object between the reads and the writes below (no await between them), so they are
     // one step. What is refused throws before anything is written.
     this.#lockChecked(workspace);
+    const wasStrict = this.#isLockStrict(workspace);
+    const strict = cas || wasStrict;
     const parse = (r: Record<string, unknown>) => JSON.parse(r.entry as string) as LockEntry;
     const kept = {
       entries: this.#db.rows("SELECT entry FROM lock_entries WHERE workspace = ? ORDER BY seq", workspace).map(parse),
@@ -163,14 +173,16 @@ export class DirectoryLocks {
     };
     let plan: ReturnType<typeof keepLockAt>;
     try {
-      plan = keepLockAt(kept, entries as LockEntry[], nowSeconds(), fork);
+      plan = keepLockAt(kept, entries as LockEntry[], nowSeconds(), strict ? false : fork);
     } catch (e) {
       if (e instanceof LockAppendRefused) fail(e.status, e.code);
       throw e;
     }
     const { restart, changed, moved, kept: now } = plan!;
-    if (changed) {
+    if (changed || (cas && !wasStrict)) {
       this.#db.ctx.storage.transactionSync(() => {
+        if (cas && !wasStrict) this.#db.run("UPDATE workspaces SET lock_strict = 1 WHERE id = ?", workspace);
+        if (!changed) return;
         if (restart) {
           // A chain turned off, kept for the stations that missed its end (lockTurnedOff).
           const genesisHash = this.#db.one("SELECT hash FROM lock_entries WHERE workspace = ? AND seq = 0", workspace)?.hash;
@@ -193,20 +205,169 @@ export class DirectoryLocks {
     return this.lockHead(workspace);
   }
 
-  /** A member's device brings entries (its own signer's, or what a station had more: `keep`, what a station took). */
-  async appendLock(sub: string, workspace: string, entries: unknown, keep = false): Promise<{ head: LockHead | null }> {
+  /**
+   * Coordinates workspace lock entries. On 409 conflicts (`lock_exists`, `lock_fork`, `lock_does_not_follow`),
+   * returns `{ refused, status, head, entries }` for 1-RTT client convergence.
+   */
+  async appendLock(
+    sub: string,
+    workspace: string,
+    entries: unknown,
+    keep = false,
+    cas = false,
+  ): Promise<{ head: LockHead | null } | { refused: string; status: number; head: LockHead | null; entries: any[] }> {
     this.#db.role(sub, workspace);
-    return { head: await this.appendLockInternal(workspace, entries, keep) };
+    try {
+      return { head: await this.appendLockInternal(workspace, entries, keep && !cas, cas) };
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      if (CONFLICT_CODES.has(code)) {
+        return { refused: code, status: 409, head: this.lockHead(workspace), entries: this.lockAfter(workspace, -1) };
+      }
+      throw error;
+    }
   }
 
-  /** The owner lets the kept lock go (its signers lost: each station is reset on its own machine). */
-  clearLock(sub: string, workspace: string): void {
+  /**
+   * Sends a stateless `person_lock` wakeup hint to every station in workspaces where `sub` is a member (and, when
+   * `notifyAccount` is true, to primary-mode `/v1/events` sockets for `sub`). Holds no secondary head table in
+   * Directory: stations read the authoritative chain directly from `Account` DO via `person_lock.get`.
+   */
+  personalLockChanged(sub: string, head: LockHead | null, notifyAccount = true): void {
+    if (notifyAccount && sockets.where(this.#db.env) === "primary") {
+      this.#host.sendPrimaryAccount(sub, { type: "personal_lock", head });
+    }
+    const stations = this.#db
+      .rows(
+        "SELECT DISTINCT s.station FROM station_members s JOIN members m ON m.workspace = s.workspace WHERE m.sub = ?",
+        sub,
+      )
+      .map((r) => r.station as string);
+    if (stations.length === 0) return;
+    this.#host.wakePersonLocks(stations, [sub]);
+  }
+
+  /** Whether `station` is enrolled in a workspace (or specifically `workspace`) where `sub` is a member. */
+  stationSeesSub(station: string, sub: string, workspace?: string): boolean {
+    if (workspace !== undefined) {
+      return !!this.#db.one(
+        "SELECT 1 AS x FROM station_members s JOIN members m ON m.workspace = s.workspace WHERE s.station = ? AND s.workspace = ? AND m.sub = ?",
+        station,
+        workspace,
+        sub,
+      );
+    }
+    return !!this.#db.one(
+      "SELECT 1 AS x FROM station_members s JOIN members m ON m.workspace = s.workspace WHERE s.station = ? AND m.sub = ?",
+      station,
+      sub,
+    );
+  }
+
+  /**
+   * The owner lets the kept lock go (its signers lost: each station is reset on its own machine). When `genesis` is
+   * given, deletes only if the current lock's genesis matches (or none exists), returning 409 `{ head, entries }`
+   * otherwise so a concurrent owner's new genesis is never clobbered. When `head` is also given, additionally requires
+   * the current head hash to equal `head` (atomically refusing cleanup if another device already advanced the chain).
+   * Conditional deletes on a moved workspace lock (`kind === "moved"`) require at least one cryptographically verified
+   * station reset receipt (`stillfail-lock-reset-v1:<ws>:<station>:<genesis>:<at>`) from a workspace station
+   * (currently enrolled full station or pre-move lock station), with every supplied receipt valid for `(workspace, genesis)`
+   * and re-checked atomically inside the SQLite transaction after WebCrypto verification; unconditional owner `DELETE /lock`
+   * still clears as before.
+   */
+  async clearLock(
+    sub: string,
+    workspace: string,
+    genesis?: string,
+    head?: string,
+    resets?: unknown,
+  ): Promise<{ ok: true } | { refused: string; status: number; head: LockHead | null; entries: any[] }> {
     this.#db.role(sub, workspace, ["owner"]);
-    this.#db.run("DELETE FROM lock_entries WHERE workspace = ?", workspace);
-    this.#db.run("DELETE FROM lock_aside WHERE workspace = ?", workspace);
+    const hex64 = /^[0-9a-f]{64}$/;
+    const conflict = () => ({ refused: "lock_exists", status: 409, head: this.lockHead(workspace), entries: this.lockAfter(workspace, -1) });
+    const conditional = genesis !== undefined || head !== undefined;
+    if (genesis !== undefined && (typeof genesis !== "string" || !hex64.test(genesis))) return conflict();
+    if (head !== undefined && (typeof head !== "string" || !hex64.test(head))) return conflict();
+
+    const isMovedEntry = (entryJson: unknown): boolean => {
+      if (typeof entryJson !== "string") return false;
+      try {
+        return (JSON.parse(entryJson) as { kind?: unknown })?.kind === "moved";
+      } catch {
+        return false;
+      }
+    };
+    const allowedResetStations = (): Set<string> => {
+      const allowed = new Set<string>(this.#db.fullStationsIn(workspace));
+      const entries = this.lockAfter(workspace, -1) as Entry[];
+      if (entries.length > 0) {
+        try {
+          for (const id of fold(entries, null).stations.keys()) allowed.add(id);
+        } catch {}
+      }
+      return allowed;
+    };
+
+    // Pre-verify Ed25519 reset receipts outside `transactionSync` when deleting a moved lock conditionally.
+    let verifiedForGenesis: string | null = null;
+    const verifiedStations = new Set<string>();
+    if (conditional) {
+      const preHead = this.#db.one("SELECT hash, entry FROM lock_entries WHERE workspace = ? ORDER BY seq DESC LIMIT 1", workspace);
+      const preGen = this.#db.one("SELECT hash FROM lock_entries WHERE workspace = ? AND seq = 0", workspace);
+      if (preHead !== undefined && preHead !== null && isMovedEntry(preHead.entry)) {
+        const curGenesis = typeof preGen?.hash === "string" ? preGen.hash : "";
+        if ((genesis !== undefined && curGenesis !== genesis) || (head !== undefined && preHead.hash !== head)) return conflict();
+        if (!Array.isArray(resets) || resets.length === 0 || resets.length > 64) return conflict();
+        const allowed = allowedResetStations();
+        const parsed: LockResetReceipt[] = [];
+        for (const item of resets) {
+          const r = parseLockResetReceipt(item);
+          if (r === null || r.ws !== workspace || r.genesis !== curGenesis || !allowed.has(r.station)) return conflict();
+          parsed.push(r);
+        }
+        const ok = await Promise.all(
+          parsed.map((r) => verifyKeySignature(r.station, r.sig, lockResetMessage(workspace, r.station, curGenesis, r.at))),
+        );
+        if (ok.includes(false)) return conflict();
+        verifiedForGenesis = curGenesis;
+        for (const r of parsed) verifiedStations.add(r.station);
+      }
+    }
+
+    let mismatch = false;
+    this.#db.ctx.storage.transactionSync(() => {
+      this.#db.role(sub, workspace, ["owner"]);
+      const curGen = this.#db.one("SELECT hash FROM lock_entries WHERE workspace = ? AND seq = 0", workspace);
+      const curHead = this.#db.one("SELECT hash, entry FROM lock_entries WHERE workspace = ? ORDER BY seq DESC LIMIT 1", workspace);
+      const hasLock = curHead !== undefined && curHead !== null;
+      if (genesis !== undefined && curGen !== undefined && curGen !== null && curGen.hash !== genesis) {
+        mismatch = true;
+        return;
+      }
+      if (head !== undefined && hasLock && curHead.hash !== head) {
+        mismatch = true;
+        return;
+      }
+      if (conditional && hasLock && isMovedEntry(curHead.entry)) {
+        const curGenesis = typeof curGen?.hash === "string" ? curGen.hash : "";
+        const allowedNow = allowedResetStations();
+        if (
+          verifiedForGenesis !== curGenesis
+          || verifiedStations.size === 0
+          || ![...verifiedStations].every((id) => allowedNow.has(id))
+        ) {
+          mismatch = true;
+          return;
+        }
+      }
+      this.#db.run("DELETE FROM lock_entries WHERE workspace = ?", workspace);
+      this.#db.run("DELETE FROM lock_aside WHERE workspace = ?", workspace);
+    });
+    if (mismatch) return conflict();
     // Tell lock-only: `appendLockInternal` updates no `told` row, so a full view diff sees `lock: null` against a stale
     // pre-lock `told` view and emits a no-op rev, leaving clients' cached `lock` stale.
     this.#host.changed(workspace, false, [], "lock");
+    return { ok: true };
   }
 
   /** A device asked for a credential: kept for the owner to check when the lock is turned on, written later

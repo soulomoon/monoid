@@ -1,0 +1,685 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "nodepath"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Router `task.read_file` (O_NOFOLLOW fd + bounded pread + archived workspace.tar.zst fallback),
+// Node-compatible `said` table helpers (`comma-stats.db` / `comma-indexes/<sha256_utf16le>.db`),
+// outbound `outflow.read` projection, and inbound peer handlers (`outflow.read`, `comma.read_file`).
+
+let COMMA_READ_FILE_PART : Int64 = 262144L
+let COMMA_READ_FILE_MAX_BYTES : Int64 = 52428800L
+// Aligned 1:1 with `BUILD_DAYS = 31` in `station/src/comma/stats.ts:27`.
+let COMMA_SAID_RETENTION_MS : Int64 = 2678400000L
+
+fn relative_under_dir(target : String, root : String) -> Option[String] {
+  if target == "" || root == "" { return None }
+  let mut r = root
+  while r.ends_with("/") && r.length() > 1 { r = r.slice(0, r.length() - 1) }
+  let prefix = r + "/"
+  if !target.starts_with(prefix) { return None }
+  let rel = target.slice(prefix.length(), target.length())
+  match nodepath::relative_parts("/", rel) {
+    Some(parts) if parts.length() > 0 => Some(parts.join("/"))
+    _ => None
+  }
+}
+
+fn home_ws_from_disk(data : String) -> String {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(j) => field(j, "workspace").trim()
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+}
+
+// Node `CommaStats` `said` table helpers (station/src/comma/stats.ts:415-457).
+fn bytes_hex_lower(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits[(v >> 4) & 15] as Byte)
+    sb.write_byte(digits[v & 15] as Byte)
+  }
+  sb.to_string()
+}
+
+fn comma_said_db_path(data : String, eff_ws : String, home_ws : String) -> String {
+  if eff_ws == "" || eff_ws == home_ws {
+    return data + "/comma-stats.db"
+  }
+  let digest = crypto::sha256(js_json::utf16le_bytes(js_json::utf16_units(eff_ws)))
+  data + "/comma-indexes/" + bytes_hex_lower(digest) + ".db"
+}
+
+fn comma_said_lookup_path(db_path : String, key : String) -> Result[Option[Int64], String] {
+  if station_sys::stat_raw(db_path).is_none() { return Ok(None) }
+  let sdb = match sql_db::Db::attach(db_path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => return Err("failed to open comma stats db: " + e.message)
+  }
+  let res = match sdb.first("SELECT n FROM said WHERE key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(d, _) => Ok(Some(d.to_int64())); _ => Ok(None) }
+    Ok(None) => Ok(None)
+    Err(e) => if e.message.contains("no such table") { Ok(None) } else { Err("failed to query comma said table: " + e.message) }
+  }
+  sdb.close()
+  res
+}
+
+fn comma_said_lookup(data : String, eff_ws : String, home_ws : String, key : String) -> Result[Option[Int64], String] {
+  if key == "" { return Ok(None) }
+  let primary = comma_said_db_path(data, eff_ws, home_ws)
+  match comma_said_lookup_path(primary, key)? {
+    Some(n) => Ok(Some(n))
+    None => {
+      let legacy = data + "/comma-stats.db"
+      if legacy != primary { comma_said_lookup_path(legacy, key) } else { Ok(None) }
+    }
+  }
+}
+
+fn comma_said_remember(data : String, eff_ws : String, home_ws : String, key : String, n : Int64, now_ms : Int64) -> Unit {
+  if key == "" { return }
+  let db_path = comma_said_db_path(data, eff_ws, home_ws)
+  if eff_ws != "" && eff_ws != home_ws {
+    comma_indexes_dir(data)
+  }
+  let sdb = match sql_db::Db::create(db_path, wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return
+  }
+  let _ = sdb.exec("CREATE TABLE IF NOT EXISTS said (key TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL)")
+  let _ = sdb.run(
+    "INSERT OR IGNORE INTO said(key, n, at) VALUES(?1, ?2, ?3)",
+    [base_codec::json_str(key), sql_db::int64_to_json(n), sql_db::int64_to_json(now_ms)],
+  )
+  let _ = sdb.run("DELETE FROM said WHERE at < ?1", [sql_db::int64_to_json(now_ms - COMMA_SAID_RETENTION_MS)])
+  sdb.close()
+}
+
+// Aligned 1:1 with `Files::room_of` (`pion/station/packages/builders_replica/src/values.pion:1611-1648`):
+// returns the canonical session room `<sessions>/<connect>/<session>` only when `workspace` resolves to
+// `<sessions>/<connect>/<session>/workspace` under `<data>/sessions` (never external folders ending in `/workspace`).
+fn comma_session_room_of(data : String, workspace : String) -> Option[String] {
+  let sessions = match station_sys::realpath(data + "/sessions") {
+    Some(s) => s
+    None => return None
+  }
+  let mut ws = workspace.trim()
+  while ws.ends_with("/") && ws.length() > 1 { ws = ws.slice(0, ws.length() - 1) }
+  let canon = match station_sys::realpath(ws) {
+    Some(p) => Some(p)
+    None => if ws.ends_with("/workspace") {
+      match station_sys::realpath(ws.slice(0, ws.length() - 10)) {
+        Some(parent) => Some(parent + "/workspace")
+        None => None
+      }
+    } else {
+      None
+    }
+  }
+  let p = match canon { Some(v) => v; None => return None }
+  let rel = match relative_under_dir(p, sessions) { Some(r) => r; None => return None }
+  let segs = match nodepath::relative_parts("/", rel) { Some(xs) => xs; None => return None }
+  if segs.length() != 3 || segs[2] != "workspace" { return None }
+  Some(sessions + "/" + segs[0] + "/" + segs[1])
+}
+
+fn read_ro_file_chunk(ro : station_sys::ReadOnlyFile, file_name : String, offset : Int64) -> Result[String, String] {
+  let total = ro.size
+  if total > COMMA_READ_FILE_MAX_BYTES {
+    let _ = ro.close()
+    return Ok("{\"missing\":\"file too large\"}")
+  }
+  if offset > total {
+    let _ = ro.close()
+    return Ok("{\"missing\":\"offset past end\"}")
+  }
+  let rem = total - offset
+  let take = if rem > COMMA_READ_FILE_PART { COMMA_READ_FILE_PART } else { rem }
+  let part = if take > 0L {
+    match ro.pread(offset, take) {
+      Ok(b) => b
+      Err(_) => {
+        let _ = ro.close()
+        return Ok("{\"missing\":\"no longer on its station\"}")
+      }
+    }
+  } else {
+    Bytes::new(0)
+  }
+  let _ = ro.close()
+  Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("name", base_codec::json_str(file_name)),
+    ("size", base_codec::json_num(total.to_double())),
+    ("offset", base_codec::json_num(offset.to_double())),
+    ("data", base_codec::json_str(base_codec::base64_encode(part))),
+  ])))
+}
+
+fn take_tar_waiter(owner : TurnOwner, id : Int64) -> Option[TarInflight] {
+  let entry = owner.tar_waiters.get(id)
+  if entry.is_some() { let _ = owner.tar_waiters.remove(id) }
+  entry
+}
+
+fn take_tar_lock_waiter(owner : TurnOwner, id : Int64) -> Option[(Result[station_sys::FlockHandle, String]) -> Unit] {
+  let cb = owner.tar_lock_waiters.get(id)
+  if cb.is_some() { let _ = owner.tar_lock_waiters.remove(id) }
+  cb
+}
+
+// On shutdown: fail pending lock waiters immediately, and fail callers of already-submitted native `tar.file`
+// calls without unlinking `.reading-*` or unlocking `archive.lock` while the call may still write it
+// (settle_tar_waiters then takes their completions).
+fn drain_tar_waiters_stopping(owner : TurnOwner) -> Unit {
+  let lock_keys = owner.tar_lock_waiters.keys()
+  for lid in lock_keys {
+    match take_tar_lock_waiter(owner, lid) {
+      Some(cb) => cb(Err("station stopping"))
+      None => ()
+    }
+  }
+  let tar_keys = owner.tar_waiters.keys()
+  for tid in tar_keys {
+    match owner.tar_waiters.get(tid) {
+      Some(entry) => match entry.reply {
+        Some(on_done) => {
+          entry.reply = None
+          on_done(Err("station stopping"))
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+}
+
+// How long a stopping actor waits for the `tar.file` calls under way.
+let TAR_SETTLE_MS : Int64 = 5000L
+
+// After the actor's loop, `tar.file` calls already submitted are let finish: each completion is taken as the loop takes
+// it (its `.reading-*` file unlinked, `archive.lock` let go; the caller was told "station stopping" already) until none
+// is left or `deadline_ms` passes, other events dropped as the loop is over. One whose completion never comes by then is
+// ended as though it failed, its file unlinked and its lock let go all the same, so a stop leaves no `.reading-*` behind.
+fn settle_tar_waiters(owner : TurnOwner, next : (Int64) -> Option[host_shim::HostEvent], now : () -> Int64, deadline_ms : Int64) -> Unit {
+  while owner.tar_waiters.length() > 0 {
+    let left = deadline_ms - now()
+    if left <= 0L { break }
+    match next(left) {
+      Some(ShellDone(d)) => match take_tar_waiter(owner, d.id) { Some(e) => (e.on_shell_done)(d, e.reply); None => () }
+      _ => ()
+    }
+  }
+  for id in owner.tar_waiters.keys() {
+    match take_tar_waiter(owner, id) {
+      Some(e) => (e.on_shell_done)(host_shim::ShellDone::{ id: id, error: "station stopping", json: "", bytes: None }, e.reply)
+      None => ()
+    }
+  }
+}
+
+// What a `tar.file` call of member `file_name` into `<room>/<out_name>` does once it completes: reads the part asked for,
+// unlinks the out file and lets `archive.lock` go, then answers `on_done` unless it was answered already.
+fn tar_inflight(room : String, out_name : String, lock_h : station_sys::FlockHandle, file_name : String, offset : Int64, on_done : (Result[String, String]) -> Unit) -> TarInflight {
+  let out_path = room + "/" + out_name
+  TarInflight::{
+    reply: Some(on_done),
+    on_shell_done: fn(d : host_shim::ShellDone, reply_opt : Option[(Result[String, String]) -> Unit]) -> Unit {
+      match reply_opt {
+        Some(cb) => {
+          let res = if d.error != "" {
+            Err(d.error)
+          } else {
+            let found = match base_codec::json_parse(d.json) {
+              Ok(j) => match base_codec::json_get(j, "found") { Some(Bool(true)) => true; _ => false }
+              Err(_) => false
+            }
+            if !found {
+              Ok("{\"missing\":\"no longer on its station\"}")
+            } else {
+              match station_sys::file_open_ro_under_nofollow(room, out_name) {
+                Ok(ro) => read_ro_file_chunk(ro, file_name, offset)
+                Err(rc) => Err("failed to open extracted archive member (rc=" + rc.to_string() + ")")
+              }
+            }
+          }
+          let _ = station_sys::unlink(out_path)
+          let _ = lock_h.unlock()
+          cb(res)
+        }
+        None => {
+          let _ = station_sys::unlink(out_path)
+          let _ = lock_h.unlock()
+        }
+      }
+    },
+  }
+}
+
+// Holds `<room>/archive.lock` across archive stat -> async `tar.file` -> chunk read -> `.reading-*` unlink.
+fn start_tar_file_with_lock(
+  owner : TurnOwner,
+  lock_h : station_sys::FlockHandle,
+  room : String,
+  rel : String,
+  file_name : String,
+  offset : Int64,
+  on_done : (Result[String, String]) -> Unit,
+) -> Unit {
+  let archive = room + "/workspace.tar.zst"
+  if station_sys::stat_raw(archive).is_none() {
+    let _ = lock_h.unlock()
+    on_done(Ok("{\"missing\":\"no longer on its station\"}"))
+    return
+  }
+  let parts = match nodepath::relative_parts("/", rel) {
+    Some(xs) if xs.length() > 0 => xs
+    _ => {
+      let _ = lock_h.unlock()
+      on_done(Ok("{\"missing\":\"no such file\"}"))
+      return
+    }
+  }
+  let wanted : Array[base_codec::Json] = [base_codec::json_str("uploads")]
+  for seg in parts { wanted.push(base_codec::json_str(seg)) }
+  let id = owner.next_tar_id
+  owner.next_tar_id = id + 1L
+  let tag = station_sys::random_hex(8).unwrap_or(id.to_string())
+  let out_name = "workspace.tar.zst.reading-" + tag
+  let out_path = room + "/" + out_name
+  owner.tar_waiters.set(id, tar_inflight(room, out_name, lock_h, file_name, offset, on_done))
+  let args = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(archive)),
+    ("wanted", base_codec::json_arr(wanted)),
+    ("out", base_codec::json_str(out_path)),
+  ]))
+  host_shim::shell_call(id, "tar.file", args, None)
+}
+
+// Acquires `<room>/archive.lock` without blocking the sessions actor thread; retries asynchronously if contended.
+fn read_archived_member_async(
+  w : World,
+  s : Scope,
+  owner : TurnOwner,
+  room : String,
+  rel : String,
+  file_name : String,
+  offset : Int64,
+  on_done : (Result[String, String]) -> Unit,
+) -> Unit {
+  let lock_path = room + "/archive.lock"
+  match station_sys::flock_try_nofollow(lock_path, true) {
+    Acquired(fh) => { start_tar_file_with_lock(owner, fh, room, rel, file_name, offset, on_done); return }
+    Error | Missing => { on_done(Err("failed to lock archive")); return }
+    Busy => ()
+  }
+  let req_id = owner.next_tar_id
+  owner.next_tar_id = req_id + 1L
+  owner.tar_lock_waiters.set(req_id, fn(res : Result[station_sys::FlockHandle, String]) -> Unit {
+    match res {
+      Ok(fh) => start_tar_file_with_lock(owner, fh, room, rel, file_name, offset, on_done)
+      Err(e) => on_done(Err(e))
+    }
+  })
+  let stop = owner.stop
+  let box = owner.box
+  spawn(s, fn() -> Unit {
+    let deadline = clock_now_ms(w) + 30000L
+    let mut result : Result[station_sys::FlockHandle, String] = Err("station stopping")
+    while !host_runtime::cancelled(stop) {
+      match station_sys::flock_try_nofollow(lock_path, true) {
+        Acquired(fh) => { result = Ok(fh); break }
+        Error | Missing => { result = Err("failed to lock archive"); break }
+        Busy => ()
+      }
+      if clock_now_ms(w) >= deadline {
+        result = Err("archive lock timed out")
+        break
+      }
+      sleep_watch_ms(w, stop, 25)
+    }
+    if !box.send(Request::TarLockAcquired(req_id, result)) {
+      match result { Ok(fh) => { let _ = fh.unlock() }; Err(_) => () }
+    } else {
+      wake()
+    }
+  })
+}
+
+// Local `task.read_file` handler (station/src/comma/chats.ts:120-208):
+// uses O_NOFOLLOW directory-relative fd, fstat size cap, bounded single pread, and in-process `tar.file` archive fallback.
+fn comma_read_file_local_async(
+  ctx_opt : Option[(World, Scope, TurnOwner)],
+  db : sql_db::Db,
+  data : String,
+  eff_ws : String,
+  tid : Int64,
+  seq : Int64,
+  file_name : String,
+  offset : Int64,
+  on_done : (Result[String, String]) -> Unit,
+) -> Unit {
+  if tid <= 0L { on_done(Err("no such chat")); return }
+  if seq <= 0L { on_done(Err("seq must be a positive integer")); return }
+  if file_name.trim() == "" { on_done(Err("file is required")); return }
+  if offset < 0L { on_done(Err("offset must be a non-negative integer")); return }
+  let home_ws = home_ws_from_disk(data)
+  let th_ok = match db.first("SELECT 1 FROM threads WHERE id=?1 AND COALESCE(hidden_by,'')!='manual' LIMIT 1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(_)) => true
+    Ok(None) => false
+    Err(e) => { on_done(Err(e.message)); return }
+  }
+  if !th_ok { on_done(Err("no such chat of the workspace")); return }
+  let mrows = match db.all(
+    "SELECT s.key AS skey, s.ws, s.workspace FROM thread_sessions m LEFT JOIN sessions s ON s.key=m.session WHERE m.thread=?1",
+    [sql_db::int64_to_json(tid)],
+  ) {
+    Ok(xs) => xs
+    Err(e) => { on_done(Err(e.message)); return }
+  }
+  if mrows.length() == 0 { on_done(Err("no such chat of the workspace")); return }
+  let session_dirs : Array[(String, String)] = []
+  for r in mrows {
+    if text_column(r, "skey") == "" { on_done(Err("no such chat of the workspace")); return }
+    let sws = text_column(r, "ws")
+    let mws = if sws != "" { sws } else { home_ws }
+    if mws != eff_ws { on_done(Err("no such chat of the workspace")); return }
+    let wd = text_column(r, "workspace").trim()
+    if wd != "" { session_dirs.push((wd, wd + "/uploads")) }
+  }
+  let att_row = match db.first(
+    "SELECT attachments FROM entries WHERE thread=?1 AND ((n=?2 AND kind='message') OR (target=?2 AND kind='edit')) ORDER BY n DESC LIMIT 1",
+    [sql_db::int64_to_json(tid), sql_db::int64_to_json(seq)],
+  ) {
+    Ok(r) => r
+    Err(e) => { on_done(Err(e.message)); return }
+  }
+  let raw_att = match att_row { Some(r) => text_column(r, "attachments"); None => "" }
+  if raw_att == "" { on_done(Ok("{\"missing\":\"no such file\"}")); return }
+  let items = match base_codec::json_parse(raw_att) { Ok(Arr(xs)) => xs; _ => { on_done(Ok("{\"missing\":\"no such file\"}")); return } }
+  let mut found_path = ""
+  for it in items {
+    if field(it, "name") == file_name {
+      let p = field(it, "path").trim()
+      if p != "" { found_path = p; break }
+    }
+  }
+  if found_path == "" { on_done(Ok("{\"missing\":\"no such file\"}")); return }
+  let mut owner_match : Option[(String, String, String)] = None
+  for pair in session_dirs {
+    let (ws_dir, upload_root) = pair
+    match relative_under_dir(found_path, upload_root) {
+      Some(rel) => { owner_match = Some((ws_dir, upload_root, rel)); break }
+      None => ()
+    }
+  }
+  let (owner_ws, upload_root, rel) = match owner_match {
+    Some(v) => v
+    None => { on_done(Ok("{\"missing\":\"no such file\"}")); return }
+  }
+  // When hot `upload_root` exists, enforce O_NOFOLLOW (never fall back to archive for symlink escapes);
+  // when hot `upload_root` has been packed & removed, fall through to trusted `<room>/workspace.tar.zst`.
+  if station_sys::stat_raw(upload_root).is_some() {
+    match station_sys::file_open_ro_under_nofollow(upload_root, rel) {
+      Ok(ro) => { on_done(read_ro_file_chunk(ro, file_name, offset)); return }
+      Err(rc) => {
+        if rc == -5 || rc == -1001 || rc == -40 || rc == -62 {
+          on_done(Ok("{\"missing\":\"no such file\"}"))
+          return
+        }
+      }
+    }
+  }
+  // P1-1 & P1-2: only fall back to `<room>/workspace.tar.zst` for verified `<data>/sessions/<connect>/<session>/workspace`.
+  match (ctx_opt, comma_session_room_of(data, owner_ws)) {
+    (Some((w, s, owner)), Some(room)) => read_archived_member_async(w, s, owner, room, rel, file_name, offset, on_done)
+    _ => on_done(Ok("{\"missing\":\"no longer on its station\"}"))
+  }
+}
+
+// Handles `task.read_file` locally or forwards via `remoting.ask` (`comma.read_file`).
+fn handle_comma_router_read_file(
+  w : World,
+  s : Scope,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  remoting : Remoting,
+  connect_id : String,
+  connect_ws : String,
+  task_ref : String,
+  seq : Int64,
+  file_name : String,
+  offset : Int64,
+  reply_ch : Channel[Result[String, String]],
+) -> Unit {
+  let target_ws = match verify_comma_connect_scope(w, data, connect_id, connect_ws) {
+    Ok(v) => v
+    Err(e) => { let _ = reply_ch.send(Err(e)); return }
+  }
+  let (tid, st_opt) = match parse_chat_ref(task_ref) {
+    Some(v) => v
+    None => { let _ = reply_ch.send(Err("no such chat")); return }
+  }
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  match st_opt {
+    Some(st) if st != self_station_id(w, data) => {
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("comma.read_file")),
+        ("workspace", base_codec::json_str(eff_ws)),
+        ("readFile", base_codec::json_obj([
+          ("thread", base_codec::json_num(tid.to_double())),
+          ("seq", base_codec::json_num(seq.to_double())),
+          ("file", base_codec::json_str(file_name)),
+          ("offset", base_codec::json_num(offset.to_double())),
+        ])),
+      ])
+      remoting.ask(Some(eff_ws), st, req, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+        match ans {
+          Ok(pa) => { let _ = reply_ch.send(Ok(pa.result)) }
+          Err(e) => { let _ = reply_ch.send(Err(e)) }
+        }
+      })
+      return
+    }
+    _ => ()
+  }
+  comma_read_file_local_async(Some((w, s, owner)), db, data, eff_ws, tid, seq, file_name, offset, fn(res : Result[String, String]) -> Unit {
+    let _ = reply_ch.send(res)
+  })
+}
+
+// Inbound peer handler for `outflow.read` (`op == "outflowMessages"`) in `remote.pion`.
+fn handle_peer_outflow_read(
+  db : sql_db::Db,
+  data : String,
+  workspace : String,
+  request : base_codec::Json,
+) -> Result[(base_codec::Json, Option[Bytes]), String] {
+  let op = field(request, "op")
+  if op != "outflowMessages" { return Err("no such read") }
+  if workspace.trim() == "" { return Err("which workspace is not known") }
+  let args = match base_codec::json_get(request, "args") { Some(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
+  let tid = match base_codec::json_get(args, "thread") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let after = match base_codec::json_get(args, "after") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
+  let limit_raw = match base_codec::json_get(args, "limit") { Some(Num(d, _)) if d >= 1.0 => d.to_int(); _ => 100 }
+  let limit = if limit_raw > 500 { 500 } else { limit_raw }
+  let home_ws = home_ws_from_disk(data)
+  let th_ok = match db.first(
+    "SELECT t.id, t.title FROM threads t JOIN sessions s ON s.key=t.home WHERE t.id=?1 AND COALESCE(s.ws,?2)=?3 AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+    [sql_db::int64_to_json(tid), base_codec::json_str(home_ws), base_codec::json_str(workspace)],
+  ) {
+    Ok(Some(r)) => Some(r)
+    Ok(None) => None
+    Err(e) => return Err(e.message)
+  }
+  if th_ok.is_none() {
+    return Ok((base_codec::json_obj([]), Some("null".to_bytes())))
+  }
+  let rows = match db.all(
+    "SELECT n, author_kind, author, text, quotes, at, card, options, attachments FROM entries WHERE thread=?1 AND kind='message' AND n>?2 ORDER BY n ASC LIMIT ?3",
+    [sql_db::int64_to_json(tid), sql_db::int64_to_json(after), base_codec::json_int(limit + 1)],
+  ) {
+    Ok(xs) => xs
+    Err(e) => return Err(e.message)
+  }
+  let more = rows.length() > limit
+  let take = if more { limit } else { rows.length() }
+  let last_n = match db.first("SELECT COALESCE(MAX(n), 0) AS last_n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "last_n") { Num(d, _) => d.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let msgs : Array[base_codec::Json] = []
+  for i in 0..<take {
+    let r = rows[i]
+    let n = match sql_db::row_val(r, "n") { Num(d, _) => d.to_int64(); _ => 0L }
+    let at_val = match sql_db::row_val(r, "at") { Num(d, _) => d.to_int64(); _ => 0L }
+    let mf : Array[(String, base_codec::Json)] = [
+      ("n", base_codec::json_num(n.to_double())),
+      ("kind", base_codec::json_str("message")),
+      ("authorKind", base_codec::json_str(text_column(r, "author_kind"))),
+      ("author", base_codec::json_str(text_column(r, "author"))),
+      ("text", readops_usage::outflow_text(base_codec::json_str(text_column(r, "text")), sql_db::row_val(r, "quotes"))),
+      ("at", base_codec::json_num(at_val.to_double())),
+    ]
+    match comma_project_card(db, tid, n, sql_db::row_val(r, "card"), sql_db::row_val(r, "options")) {
+      Some(c) => mf.push(("card", c))
+      None => ()
+    }
+    match comma_outflow_files(sql_db::row_val(r, "attachments")) {
+      Some(fs) => mf.push(("files", fs))
+      None => ()
+    }
+    msgs.push(base_codec::json_obj(mf))
+  }
+  let body = base_codec::json_stringify(base_codec::json_obj([
+    ("messages", base_codec::json_arr(msgs)),
+    ("last", base_codec::json_num(last_n.to_double())),
+    ("more", base_codec::json_bool(more)),
+    ("messagesOnly", base_codec::json_bool(true)),
+  ]))
+  Ok((base_codec::json_obj([]), Some(body.to_bytes())))
+}
+
+// Inbound peer handler for `comma.read_file` in `remote.pion`.
+fn handle_peer_comma_read_file(
+  ctx_opt : Option[(World, Scope, TurnOwner)],
+  db : sql_db::Db,
+  data : String,
+  workspace : String,
+  request : base_codec::Json,
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+) -> Unit {
+  if workspace.trim() == "" { on_done(Err("which workspace is not known")); return }
+  let rf = match base_codec::json_get(request, "readFile") { Some(Obj(fs)) => base_codec::json_obj(fs); _ => { on_done(Err("readFile is required")); return } }
+  let tid = match base_codec::json_get(rf, "thread") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let seq = match base_codec::json_get(rf, "seq") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let file_name = field(rf, "file")
+  let offset = match base_codec::json_get(rf, "offset") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  comma_read_file_local_async(ctx_opt, db, data, workspace, tid, seq, file_name, offset, fn(res : Result[String, String]) -> Unit {
+    match res {
+      Ok(raw) => match base_codec::json_parse(raw) { Ok(j) => on_done(Ok(j)); Err(e) => on_done(Err(e)) }
+      Err(e) => on_done(Err(e))
+    }
+  })
+}
+
+// Downloads requested inbound Comma attachments via `task.file` into `<session_workspace>/uploads/`.
+fn comma_download_inbound_files(
+  w : World,
+  bridge : host_connects::CommaBridge,
+  data : String,
+  session : String,
+  to_thread : String,
+  file_ids : Array[String],
+) -> Result[Array[String], String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let th_row = match db.first(
+    "SELECT t.id, t.surface, s.workspace, COALESCE(s.ws,'') AS sws FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND t.channel||'/'||t.thread_ts=?2 AND t.surface LIKE 'comma:%' LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to_thread)],
+  ) {
+    Ok(Some(r)) => r
+    Ok(None) => { db.close(); return Err("unknown comma thread: " + to_thread) }
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  let tid = match sql_db::row_val(th_row, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+  let surf = text_column(th_row, "surface")
+  let connect_id = surf.slice(6, surf.length())
+  let ws_dir = text_column(th_row, "workspace")
+  let sws = text_column(th_row, "sws")
+  let eff_ws = if sws != "" { sws } else { home_workspace(w, data).unwrap_or("") }
+  let rows = match db.all(
+    "SELECT attachments FROM entries WHERE thread=?1 AND attachments IS NOT NULL ORDER BY n DESC LIMIT 200",
+    [sql_db::int64_to_json(tid)],
+  ) {
+    Ok(xs) => xs
+    Err(e) => { db.close(); return Err(e.message) }
+  }
+  db.close()
+  let upload_dir = ws_dir + "/uploads"
+  if !station_sys::mkdir_p(upload_dir) { return Err("cannot create uploads directory") }
+  let out_paths : Array[String] = []
+  for fid in file_ids {
+    let mut found : Option[(String, String, Int64)] = None
+    for r in rows {
+      let raw = text_column(r, "attachments")
+      match base_codec::json_parse(raw) {
+        Ok(Arr(items)) => {
+          for it in items {
+            if field(it, "id") == fid {
+              let url = field(it, "url")
+              let name = field(it, "name")
+              let sz = match base_codec::json_get(it, "size") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+              found = Some((url, if name != "" { name } else { "file" }, sz))
+              break
+            }
+          }
+        }
+        _ => ()
+      }
+      if found.is_some() { break }
+    }
+    let (url, fname, fsize) = match found {
+      Some(v) => v
+      None => return Err("no such file of the Task: " + fid)
+    }
+    if !url.starts_with("comma:") { return Err("not a Comma file reference: " + fid) }
+    let loc = match base_codec::json_parse(url.slice(6, url.length())) {
+      Ok(j) => j
+      Err(_) => return Err("malformed Comma file location")
+    }
+    let task = field(loc, "task")
+    let sess = field(loc, "session")
+    let seq = match base_codec::json_get(loc, "seq") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    let index = match base_codec::json_get(loc, "index") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+    let msg_id_opt = optional(field(loc, "id"))
+    if task == "" || sess == "" || seq < 0L || index < 0 { return Err("incomplete Comma file location") }
+    let dest = upload_dir + "/" + sanitize_path_segment(fid) + "-" + sanitize_path_segment(fname)
+    let reply_ch : Channel[Result[Unit, String]] = Channel::new(1)
+    let cmd = host_connects::CommaOutboundCmd::DownloadFile(eff_ws, task, sess, seq, msg_id_opt, index, fsize, dest, reply_ch)
+    bridge.send_outbound(connect_id, move cmd)?
+    match reply_ch.recv() {
+      Some(Ok(_)) => out_paths.push(dest)
+      Some(Err(e)) => return Err(e)
+      None => return Err("comma worker stopped while downloading file")
+    }
+  }
+  Ok(out_paths)
+}

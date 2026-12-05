@@ -1,0 +1,175 @@
+import "base_codec"
+import "crypto"
+import "footprint"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+import "station_store"
+
+// @json
+pub struct WorkspaceLimit {
+  pub bytes : Int64
+  pub over : Bool
+  pub told : Option[Int64]
+}
+
+// @json(rename_all = "camelCase")
+pub struct ColabAccount { pub id : String; pub auth_file : String }
+
+// @json
+pub struct ColabLeasePool { pub pool : String; pub accounts : Array[ColabAccount] }
+
+// This is the same on-disk pool as the task runner. It holds its directory
+// lock across reservation and counts starting VMs towards the limit of three.
+// Reap must see credentials of disabled accounts too, so it can stop their VMs.
+pub fn plan_reap_colab(w : World, data : String, profiles : base_codec::Json, node : String, script : String) -> Option[Array[String]] {
+  let accounts : Array[ColabAccount] = []
+  match profiles {
+    Arr(items) => { for profile in items {
+      let access = base_codec::json_get(profile,"access").unwrap_or(base_codec::json_null())
+      if station_common::json_str_field(access,"kind") != Some("service") || station_common::json_str_field(access,"service") != Some("colab") { continue }
+      let id = station_common::json_str_field(profile,"id").unwrap_or("")
+      let home = station_common::json_str_field(profile,"home").unwrap_or("")
+      let auth = home + "/colab-auth.json"
+      if id != "" && home != "" && fs_exists(w,auth) { accounts.push(ColabAccount::{id:id,auth_file:auth}) }
+    } }
+    _ => ()
+  }
+  let pool = data + "/colab"
+  if accounts.length() == 0 && !fs_exists(w,pool + "/vms") && !fs_exists(w,pool + "/state.json") { return None }
+  Some([node,script,"reap",ColabLeasePool::{pool:pool,accounts:accounts}.to_json()])
+}
+
+pub fn reap_colab(w : World, t : host_runtime::CancelToken, data : String, profiles : base_codec::Json, node : String, script : String) -> Result[Unit,String] {
+  if host_runtime::cancelled(t) { return Err("Colab upkeep cancelled") }
+  reap_unstarted(w,data + "/colab")?
+  match plan_reap_colab(w,data,profiles,node,script) {
+    Some(args) => { let _ = command(w,t,args,600000)?; Ok(()) }
+    None => Ok(())
+  }
+}
+
+pub struct BorrowedProfile { pub id : String; pub share : String; pub host : String }
+
+pub struct BorrowedProfileTracker { data : String; told : Map[String,Bool] }
+
+pub fn BorrowedProfileTracker::new(data : String) -> BorrowedProfileTracker { BorrowedProfileTracker::{data:data,told:Map::new()} }
+
+fn save_owed(w : World,data : String,owed : Map[String,Bool]) -> Result[Unit,String] {
+  if !fs_mkdir_p(w,data + "/move") { return Err("cannot create move directory") }
+  let entries : Array[base_codec::Json] = []
+  let keys = owed.keys()
+  keys.sort()
+  for key in keys { entries.push(base_codec::json_str(key)) }
+  fs_write_atomic_bytes(data + "/move/unused-owed.json",base_codec::json_stringify(base_codec::json_arr(entries)).to_bytes())
+}
+
+// Called on profile and live-session changes and once after restart. A single
+// indexed seek per borrowed profile also catches bulk archive/move mutations.
+// move.unused is idempotent. Only acknowledged reports are suppressed.
+pub fn BorrowedProfileTracker::changed(self : BorrowedProfileTracker, w : World, db : sql_db::Db, borrowed : Array[BorrowedProfile], tell_unused : (String,String) -> Result[Unit,String]) -> Result[Unit,String] {
+  let ids : Array[base_codec::Json] = []
+  for p in borrowed { ids.push(base_codec::json_str(p.id)) }
+  let rows = match db.all(station_store::LIVE_WITNESSES_ON_PROFILES_SQL,[base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))]) {
+    Ok(rs) => rs
+    Err(e) => return Err(e.message)
+  }
+  let live : Map[String,Bool] = Map::new()
+  for row in rows {
+    match (row.get("profile"),row.get("key")) {
+      (Some(Str(id)),Some(Str(_))) => live.set(id,true)
+      _ => ()
+    }
+  }
+  let unused : Map[String,Bool] = Map::new()
+  let active : Map[String,Bool] = Map::new()
+  for p in borrowed {
+    let key = p.share + "\n" + p.host
+    if live.contains(p.id) { active.set(key,true) } else { unused.set(key,true) }
+  }
+  for key in self.told.keys() {
+    if active.contains(key) || !unused.contains(key) { let _ = self.told.remove(key) }
+  }
+  let owed : Map[String,Bool] = Map::new()
+  let file = self.data + "/move/unused-owed.json"
+  if fs_exists(w,file) {
+    match base_codec::json_parse(fs_read(w,file)?) {
+      Ok(Arr(xs)) => { for x in xs { match x { Str(k) => owed.set(k,true); _ => return Err("invalid owed profile key") } } }
+      _ => return Err("invalid owed profile journal")
+    }
+  }
+  let mut dirty = false
+  for key in active.keys() { if owed.contains(key) { let _ = owed.remove(key); dirty = true } }
+  for key in unused.keys() {
+    if !active.contains(key) && !self.told.contains(key) && !owed.contains(key) { owed.set(key,true); dirty = true }
+  }
+  if dirty { save_owed(w,self.data,owed)? }
+  let mut result : Result[Unit,String] = Ok(())
+  for key in owed.keys() {
+    let parts = key.split("\n")
+    if parts.length() != 2 { return Err("invalid owed profile key") }
+    match tell_unused(parts[1],parts[0]) {
+      Ok(_) => {
+        let _ = owed.remove(key)
+        save_owed(w,self.data,owed)?
+        self.told.set(key,true)
+      }
+      Err(e) => result = Err(e)
+    }
+  }
+  result
+}
+
+// @json(rename_all = "camelCase")
+pub struct FootprintAsk {
+  pub path : String
+  pub stop_after : Int64
+  pub max_entries : Int
+  pub max_duration_ms : Int
+}
+
+pub struct WorkspaceWatch { data : String; gate : Mutex[Bool] }
+pub fn WorkspaceWatch::new(data : String) -> WorkspaceWatch { WorkspaceWatch::{data:data,gate:Mutex::new(false)} }
+
+fn read_limits(w : World, file : String) -> Result[Array[(String,base_codec::Json)],String] {
+  if !fs_exists(w,file) { return Ok([]) }
+  match base_codec::json_parse(fs_read(w,file)?) { Ok(Obj(fields)) => Ok(fields); _ => Err("invalid workspace limit file") }
+}
+
+// Only report a measurement for a still-working session. A partial walk can
+// establish an excess but cannot establish recovery. Limits are shared with
+// Node, including limits for the same chat on other stations.
+pub fn WorkspaceWatch::consider(self : WorkspaceWatch, w : World, session : String, workspace : String, now : Int64, working : (String) -> Bool, notify : (String,String,Int64,Int64,Bool) -> Result[Unit,String]) -> Result[Unit,String] {
+  if !working(session) { return Ok(()) }
+  let dir = self.data + "/workspace-limits"
+  let file = dir + "/" + crypto::sha256_hex(session.to_bytes()) + ".json"
+  let fields = read_limits(w,file)?
+  let previous = base_codec::json_obj_get(fields,"local")
+  let default_limit = WorkspaceLimit::{bytes:10737418240L,over:false,told:None}
+  let limit = match previous {
+    None => default_limit
+    Some(j) => WorkspaceLimit::from_json_value(j)?
+  }
+  let reading = footprint::answer(FootprintAsk::{path:workspace,stop_after:limit.bytes,max_entries:1000000,max_duration_ms:60000}.to_json(),"/")
+  let size = match station_common::json_int64_field(reading,"size") { Some(n) => n; None => return Err("cannot measure workspace " + workspace) }
+  let complete = station_common::json_bool_field(reading,"complete").unwrap_or(false)
+  if !working(session) { return Ok(()) }
+  let over = size > limit.bytes
+  if !over && (!limit.over || !complete) { return Ok(()) }
+  if over {
+    if limit.over && now - limit.told.unwrap_or(0L) < 3600000L { return Ok(()) }
+    notify(session,workspace,size,limit.bytes,complete)?
+  }
+  let _ = self.gate.lock()
+  let result = self.record_measurement(w,file,dir,previous,limit,over,now)
+  self.gate.unlock()
+  result
+}
+
+fn WorkspaceWatch::record_measurement(self : WorkspaceWatch,w : World,file : String,dir : String,previous : Option[base_codec::Json],limit : WorkspaceLimit,over : Bool,now : Int64) -> Result[Unit,String] {
+  let current = read_limits(w,file)?
+  if base_codec::json_stringify(base_codec::json_obj_get(current,"local").unwrap_or(base_codec::json_null())) != base_codec::json_stringify(previous.unwrap_or(base_codec::json_null())) { return Ok(()) }
+  base_codec::json_obj_set(current,"local",WorkspaceLimit::{bytes:limit.bytes,over:over,told:if over { Some(now) } else { None }}.to_json_value())
+  if !fs_mkdir_p(w,dir) { return Err("cannot create workspace limits directory") }
+  fs_write_atomic_bytes(file,base_codec::json_stringify(base_codec::json_obj(current)).to_bytes())
+}

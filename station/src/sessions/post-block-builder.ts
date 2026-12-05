@@ -1,5 +1,4 @@
 import { MbBackfill } from "../read/mb-reader.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import { setMaxListeners } from "node:events";
 import { Fibers } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -17,7 +16,6 @@ export class PostBlockBuilder {
   readonly #store: Store;
   readonly #previous: Promise<void>;
   readonly #binary: string | undefined;
-  readonly #readers: (() => ReaderSelectConfig) | undefined;
   readonly #timers = new Fibers("post block index");
   readonly #waiting = new Map<number, Set<Waiter>>();
   #worker: MbBackfill | null = null;
@@ -29,11 +27,10 @@ export class PostBlockBuilder {
   #idle: (() => void) | null = null;
   #retryMs = 250;
 
-  constructor(store: Store, previous: Promise<void>, binary?: string, readers?: () => ReaderSelectConfig) {
+  constructor(store: Store, previous: Promise<void>, binary?: string) {
     this.#store = store;
     this.#previous = previous;
     this.#binary = binary;
-    this.#readers = readers;
   }
 
   ready(messages: readonly { thread: number; n: number }[], signal?: AbortSignal): Promise<void> {
@@ -146,10 +143,10 @@ export class PostBlockBuilder {
     const path = this.#store.db.location();
     if (path === null) { this.#answer({ done: false, error: "post block backfill requires a file-backed store" }); return; }
     if (this.#worker === null) {
-      // (by the MoonBit builder, station/mb's src/posts: `MbBackfill`)
+      // (by the reader's builder, stillfail-pion: `MbBackfill`)
       let worker: MbBackfill;
       try {
-        worker = new MbBackfill({ mode: "post-blocks", options: { binary: this.#binary, config: this.#readers, logAt: "readers" } }, ["--builder", "post-blocks", "--db", path], this.#store.backfillPriority, REQUEST_BACKFILL_PAUSE_MS);
+        worker = new MbBackfill(this.#binary, ["--builder", "post-blocks", "--db", path], this.#store.backfillPriority, REQUEST_BACKFILL_PAUSE_MS);
       }
       catch (error) { this.#answer({ done: false, error: (error as Error).message }); return; }
       const owner = worker.threadId;

@@ -1,0 +1,403 @@
+// What the core is waiting on, 1:1 with `client/core-ts/src/status.ts`: the requests under way to the stations, for
+// the one place a UI says so (the `status` topic: only what has taken a while, `STATUS_SLOW_MS`), and, across all of
+// them, how many are waited on now and since when none has been (`Waited`): what is brought only while nothing else
+// is (`cc_fill.pion`) yields to them.
+// A request is counted from when it is sent until its answer is taken or it is stopped, whichever comes first: a
+// station's file read (`station_file_request`, not the core's own `quiet` one), a topic's read (`station_get_k`) and an
+// operation's read (`call_station_read`). A station's event stream is not counted (this core's transport says nothing
+// as one opens, so it would be waited on for as long as it stays open). What an account was waiting on is let go
+// with it (`status_reset`): one of its requests ending after that changes nothing.
+// What is said of the waits is made again as they change and as the first not shown yet has taken STATUS_SLOW_MS,
+// then each second while any is shown (`status_look_again`, armed only as the topic is worked out: while shown).
+
+import "effect"
+import "i18n"
+import "views"
+
+/// How long a wait goes before it is worth a word (`SLOW_MS`).
+pub let STATUS_SLOW_MS : Int64 = 2000L
+/// How far back bytes that came are counted for the rate (`RATE_WINDOW_MS`).
+let STATUS_RATE_WINDOW_MS : Int64 = 3000L
+/// Long ago: when none has ended yet.
+let STATUS_LONG_AGO : Int64 = -4611686018427387904L
+
+/// The requests waited on now across all of the device's waits (`status.ts` `Waited`; not connections being opened).
+pub struct Waited {
+  mut n : Int
+  /// When the last ended (none yet: long ago).
+  mut ended_at : Int64
+  /// Told once, as the next one begins (`begun`), each by its token (`on_begun`, `off_begun`).
+  begun : Array[(Int, () -> Unit)]
+  mut begun_next : Int
+  /// Told once, as none is under way any more (`#ended`).
+  ended : Array[() -> Unit]
+}
+
+fn Waited::new() -> Waited {
+  Waited::{ n: 0, ended_at: STATUS_LONG_AGO, begun: [], begun_next: 0, ended: [] }
+}
+
+/// How many are under way.
+pub fn Waited::count(self : Waited) -> Int {
+  self.n
+}
+
+fn take_all(fs : Array[() -> Unit]) -> Array[() -> Unit] {
+  let out : Array[() -> Unit] = []
+  for i in 0..<fs.length() {
+    out.push(fs[i])
+  }
+  fs.clear()
+  out
+}
+
+fn Waited::begin(self : Waited) -> Unit {
+  self.n += 1
+  let told : Array[(Int, () -> Unit)] = []
+  for i in 0..<self.begun.length() {
+    told.push(self.begun[i])
+  }
+  self.begun.clear()
+  for i in 0..<told.length() {
+    (told[i].1)()
+  }
+}
+
+fn Waited::end(self : Waited, now : Int64) -> Unit {
+  if self.n > 0 {
+    self.n -= 1
+  }
+  if self.n > 0 {
+    return
+  }
+  self.ended_at = now
+  let told = take_all(self.ended)
+  for i in 0..<told.length() {
+    (told[i])()
+  }
+}
+
+/// `f` once the next one begins (`begun`).
+/// `f` once the next one begins (`begun`); its token lets it go unheard (`off_begun`).
+pub fn Waited::on_begun(self : Waited, f : () -> Unit) -> Int {
+  self.begun_next += 1
+  self.begun.push((self.begun_next, f))
+  self.begun_next
+}
+
+/// What `on_begun` gave `token` no longer told (what waited for it ended another way).
+pub fn Waited::off_begun(self : Waited, token : Int) -> Unit {
+  let keep : Array[(Int, () -> Unit)] = []
+  for i in 0..<self.begun.length() {
+    if self.begun[i].0 != token {
+      keep.push(self.begun[i])
+    }
+  }
+  self.begun.clear()
+  for i in 0..<keep.length() {
+    self.begun.push(keep[i])
+  }
+}
+
+/// `f` once none is under way and none has been for `ms` (`idle`): looked at again as the last ends and as `ms` after
+/// it passes, so one that began and ended meanwhile is waited for again.
+pub fn Waited::idle_k(self : Waited, rt : effect::Runtime, ms : Int64, f : () -> Unit) -> Unit {
+  if self.n > 0 {
+    self.ended.push(fn() -> Unit { self.idle_k(rt, ms, f) })
+    return
+  }
+  let left = self.ended_at + ms - rt.now()
+  if left <= 0L {
+    f()
+    return
+  }
+  // timer: debounce, IDLE_MS after the last request waited on ended (`status.ts` `idle`)
+  rt.after(left.to_int(), fn() -> Unit { self.idle_k(rt, ms, f) })
+}
+
+/// A request under way (`Wait`): where, what, since when, the bytes of its answer.
+struct StatusWait {
+  id : Int
+  /// Its station as people know it (`#placeName`), "" for none.
+  place : String
+  what : String
+  since : Int64
+  mut bytes : Int64
+}
+
+/// The waits of the account mounted and the device's count (`status.ts` `Status`).
+struct Status {
+  waited : Waited
+  waits : Array[StatusWait]
+  /// Bytes that came, and when (the rate over the last STATUS_RATE_WINDOW_MS).
+  received : Array[(Int64, Int64)]
+  mut next : Int
+  /// Moved on as the account is let go: what ends of an older one changes nothing.
+  mut gen : Int
+  /// The moment what is said is looked at again (0 none), and its turn (an older timer does nothing).
+  mut look_at : Int64
+  mut look_turn : Int
+}
+
+fn Status::new() -> Status {
+  Status::{ waited: Waited::new(), waits: [], received: [], next: 0, gen: 0, look_at: 0L, look_turn: 0 }
+}
+
+/// A wait under way (`Waiting`): it ends once, whichever way.
+pub struct StatusWaiting {
+  id : Int
+  gen : Int
+  mut ended : Bool
+}
+
+/// What a station request does, in words, by its method and path (`status.ts` `stationWhat`).
+pub fn status_station_what(lang : String, method_name : String, path : String) -> String {
+  let bare = match path.index_of("?") {
+    i if i >= 0 => path.slice(0, i)
+    _ => path
+  }
+  let parts : Array[String] = []
+  let raw = bare.split("/")
+  for i in 0..<raw.length() {
+    if raw[i].length() > 0 {
+      parts.push(raw[i])
+    }
+  }
+  let get = ascii_lower(method_name) == "get"
+  let a = if parts.length() > 0 { parts[0] } else { "" }
+  let b = if parts.length() > 1 { parts[1] } else { "" }
+  let c = if parts.length() > 2 { parts[2] } else { "" }
+  let key = if get && parts.length() == 1 && a == "events" {
+    "core-logic.status.what.events"
+  } else if get && parts.length() == 3 && a == "threads" && c == "entries" {
+    "core-logic.status.what.thread"
+  } else if get && a == "threads" {
+    "core-logic.status.what.threads"
+  } else if get && parts.length() == 1 && a == "chats" {
+    "core-logic.status.what.chats"
+  } else if get && parts.length() == 3 && a == "sessions" && c == "files" {
+    "core-logic.status.what.files"
+  } else if get && parts.length() >= 2 && a == "sessions" {
+    "core-logic.status.what.session"
+  } else if get && parts.length() == 1 && a == "sessions" {
+    "core-logic.status.what.sessions"
+  } else if get && parts.length() == 1 && a == "overview" {
+    "core-logic.status.what.overview"
+  } else if a == "preview" {
+    "core-logic.status.what.preview"
+  } else if !get && parts.length() == 1 && a == "uploads" {
+    "core-logic.status.what.upload"
+  } else if a == "drive" && b == "upload" {
+    "core-logic.status.what.upload"
+  } else if get && a == "drive" && (b == "read" || b == "list") {
+    "core-logic.status.what.files"
+  } else if get {
+    "core-logic.status.what.read"
+  } else {
+    "core-logic.status.what.write"
+  }
+  i18n::tr(lang, key, [])
+}
+
+/// The device's count of requests waited on now (what `cc_fill.pion` yields to).
+pub fn ClientCore::waited(self : ClientCore) -> Waited {
+  self.status.waited
+}
+
+/// The waits as the `status` topic takes them (`status_waits`), each station said by its name.
+fn ClientCore::status_put_waits(self : ClientCore) -> Unit {
+  self.status_waits.clear()
+  for i in 0..<self.status.waits.length() {
+    let w = self.status.waits[i]
+    self.status_waits.push(views::StatusWaitEntry::{
+      place: if w.place.length() > 0 { Some(w.place) } else { None },
+      what: w.what,
+      connecting: false,
+      since_ms: w.since,
+      bytes: w.bytes,
+    })
+  }
+}
+
+/// The `status` topic told again where it is shown.
+fn ClientCore::status_changed(self : ClientCore) -> Unit {
+  let out = self.refresh_topic_wire("status")
+  for i in 0..<out.length() {
+    let (j, b) = out[i]
+    self.emit_wire_out(j, bytes=b)
+  }
+}
+
+/// A request to station `st` starts (`begin`, never `connecting`): counted until it ends; said as `what` says, else
+/// as its method and path say.
+fn ClientCore::status_begin(self : ClientCore, st : String, method_name : String, path : String, what : Option[String] = None, place : Option[String] = None) -> StatusWaiting {
+  let s = self.status
+  s.next += 1
+  let id = s.next
+  let said = match what {
+    Some(t) => t
+    None => status_station_what(self.lang, method_name, path)
+  }
+  let w = StatusWait::{ id: id, place: place.unwrap_or(self.station_display_name(st)), what: said, since: self.rt.now(), bytes: 0L }
+  s.waits.push(w)
+  self.status_waits.push(views::StatusWaitEntry::{
+    place: if w.place.length() > 0 { Some(w.place) } else { None },
+    what: w.what,
+    connecting: false,
+    since_ms: w.since,
+    bytes: 0L,
+  })
+  s.waited.begin()
+  // (what reads the waits looks again when the first of them is slow: this one's moment, when it is the first)
+  if s.waits.length() == 1 && self.status_downs.length() == 0 {
+    self.status_changed()
+  }
+  StatusWaiting::{ id: id, gen: s.gen, ended: false }
+}
+
+/// It ended (answered, `n` bytes of answer, or stopped): once, and only for the account it began under.
+fn ClientCore::status_end(self : ClientCore, w : StatusWaiting, n : Int64) -> Unit {
+  if w.ended {
+    return
+  }
+  w.ended = true
+  let s = self.status
+  if w.gen != s.gen {
+    return
+  }
+  let now = self.rt.now()
+  if n > 0L {
+    s.received.push((now, n))
+    self.status_trim_received(now)
+  }
+  let mut found : Option[StatusWait] = None
+  let mut first = false
+  let keep : Array[StatusWait] = []
+  for i in 0..<s.waits.length() {
+    if s.waits[i].id == w.id {
+      found = Some(s.waits[i])
+      first = i == 0
+    } else {
+      keep.push(s.waits[i])
+    }
+  }
+  s.waits.clear()
+  for i in 0..<keep.length() {
+    s.waits.push(keep[i])
+  }
+  match found {
+    Some(f) => {
+      f.bytes += n
+      self.status_put_waits()
+      s.waited.end(now)
+      // (shown, it goes; the first not shown yet, the next one's moment is the one looked again at)
+      if now - f.since >= STATUS_SLOW_MS || (first && s.waits.length() > 0) {
+        self.status_changed()
+      }
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::status_trim_received(self : ClientCore, now : Int64) -> Unit {
+  let s = self.status
+  let mut drop = 0
+  while drop < s.received.length() && now - s.received[drop].0 > STATUS_RATE_WINDOW_MS {
+    drop += 1
+  }
+  if drop == 0 {
+    return
+  }
+  let keep : Array[(Int64, Int64)] = []
+  for i in drop..<s.received.length() {
+    keep.push(s.received[i])
+  }
+  s.received.clear()
+  for i in 0..<keep.length() {
+    s.received.push(keep[i])
+  }
+}
+
+/// The bytes that came over the last STATUS_RATE_WINDOW_MS, and the window they are counted over (`gather`'s `recent`,
+/// `window`).
+fn ClientCore::status_recent(self : ClientCore, now : Int64) -> (Int64, Int64) {
+  let s = self.status
+  self.status_trim_received(now)
+  if s.received.length() == 0 {
+    return (0L, STATUS_RATE_WINDOW_MS)
+  }
+  let mut sum = 0L
+  for i in 0..<s.received.length() {
+    if now - s.received[i].0 <= STATUS_RATE_WINDOW_MS {
+      sum += s.received[i].1
+    }
+  }
+  let span = now - s.received[0].0
+  let floor = if span > 1000L { span } else { 1000L }
+  (sum, if floor < STATUS_RATE_WINDOW_MS { floor } else { STATUS_RATE_WINDOW_MS })
+}
+
+/// The next moment what is said of the waits changes on its own, read again then (`#lookAgain`): a shown wait's next
+/// second waited, a down socket's next second to its retry; or, none shown yet, the first to be has waited
+/// STATUS_SLOW_MS. Armed as the topic is worked out, so only while it is shown.
+fn ClientCore::status_look_again(self : ClientCore, now : Int64) -> Unit {
+  let s = self.status
+  let mut next = 0L
+  let sooner = fn(at : Int64, cur : Int64) -> Int64 { if cur == 0L || at < cur { at } else { cur } }
+  for i in 0..<self.status_downs.length() {
+    let d = self.status_downs[i]
+    if now - d.since_ms < STATUS_SLOW_MS {
+      next = sooner(d.since_ms + STATUS_SLOW_MS, next)
+    } else if d.retry_at_ms > now {
+      let secs = (d.retry_at_ms - now + 999L) / 1000L
+      next = sooner(d.retry_at_ms - (secs - 1L) * 1000L, next)
+    } else {
+      next = sooner(now + 1000L, next)
+    }
+  }
+  // (kept in the order they began: the first is the oldest)
+  if s.waits.length() > 0 {
+    let first = s.waits[0]
+    let age = now - first.since
+    if age < STATUS_SLOW_MS {
+      next = sooner(first.since + STATUS_SLOW_MS, next)
+    } else {
+      next = sooner(first.since + (age / 1000L + 1L) * 1000L, next)
+    }
+  }
+  if next == 0L || (s.look_at == next && s.look_at > now) {
+    return
+  }
+  s.look_at = next
+  s.look_turn += 1
+  let turn = s.look_turn
+  let gen = s.gen
+  let wait = if next - now > 0L { next - now } else { 1L }
+  // timer: local sampling of what is shown (a wait's seconds while the status line shows it, `Moments`)
+  self.rt.after(wait.to_int(), fn() -> Unit {
+    if s.look_turn != turn || s.gen != gen {
+      return
+    }
+    s.look_at = 0L
+    self.status_changed()
+  })
+}
+
+/// The account's waits let go with it: none counted any more, what ends of them changes nothing.
+fn ClientCore::status_reset(self : ClientCore) -> Unit {
+  let s = self.status
+  s.gen += 1
+  s.look_turn += 1
+  s.look_at = 0L
+  s.waits.clear()
+  s.received.clear()
+  let had = s.waited.n > 0
+  s.waited.n = 0
+  // (what waited on the account's waits waited with the account: let go, never told)
+  s.waited.begun.clear()
+  s.waited.ended.clear()
+  if had {
+    s.waited.ended_at = self.rt.now()
+  }
+  self.status_waits.clear()
+}

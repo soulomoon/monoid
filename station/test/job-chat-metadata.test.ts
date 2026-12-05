@@ -26,8 +26,9 @@ for (const children of [4, 400]) test(`naming a job does not read ${children} ch
 
     const put = db.prepare("INSERT INTO opened_chats (child_station, child, parent_station, parent, key, title, created_at) VALUES ('remote', ?, '', 'a', ?, ?, ?)");
     for (let i = 0; i < children; i++) put.run(`child-${i}`, `key-${i}`, `Child ${i}`, i);
-    db.prepare("INSERT INTO chat_shares (session, shared, write, by, at) VALUES ('a', ?, 0, 'ann@x', ?)")
-      .run(JSON.stringify([{ workspace: "B", name: "B", used: Date.now() }]), Date.now());
+    // (kept with the chat it gives: its row shows it)
+    db.prepare("INSERT INTO chat_shares (session, shared, write, by, at, thread) VALUES ('a', ?, 0, 'ann@x', ?, ?)")
+      .run(JSON.stringify([{ workspace: "B", name: "B", used: Date.now() }]), Date.now(), chat.id);
     db.prepare("INSERT INTO reads VALUES ('ann@x', ?, 1, 1)").run(chat.id);
     db.prepare("INSERT INTO dismissed VALUES ('ann@x', ?, 1, 1)").run(chat.id);
     db.prepare("INSERT INTO kept_chats VALUES ('ann@x', ?)").run(chat.id);

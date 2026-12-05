@@ -2,7 +2,7 @@ import { nowSeconds } from "../auth";
 import type { Env } from "../env";
 import type { MeshRelay } from "../mesh-relay-registry";
 import { ownRelay, type Relays } from "../relays";
-import type { AccountEvent, AdminList, InviteCodeView, LockHead, RigView, Role, StationEvent, StationView, WorkspaceView } from "../types";
+import type { AccountEvent, AdminList, InviteCodeView, LockHead, RigView, Role, StationEvent, StationMembershipItem, StationMembershipsEntry, StationView, WorkspaceOwnerView, WorkspaceView } from "../types";
 import { ROLES, fail, type AddedMail, type ChangedView, type Delivery, type Row } from "./types";
 
 /** Shared SQLite access and read-only queries used across directory domain modules. */
@@ -44,9 +44,87 @@ export class DirectoryDb {
     return this.rows("SELECT station FROM station_members WHERE workspace = ?", workspace).map((r) => r.station as string);
   }
 
+  /** Only the full stations in a workspace (excluding tasks-only rigs, whose state frames carry no `rigs` list). */
+  fullStationsIn(workspace: string): string[] {
+    return this.rows("SELECT station FROM station_members WHERE workspace = ? AND rig IS NULL", workspace).map((r) => r.station as string);
+  }
+
   /** The workspaces a station is in, its home first: the earliest full workspace, or earliest rig workspace if rig-only. */
   memberships(station: string): string[] {
     return this.rows("SELECT workspace FROM station_members WHERE station = ? ORDER BY (rig IS NOT NULL), enrolled_at, rowid", station).map((r) => r.workspace as string);
+  }
+
+  /** Other workspaces that share at least one station (full or rig) with `workspace`. */
+  peerWorkspaces(workspace: string): string[] {
+    return this.rows(
+      `SELECT DISTINCT m2.workspace FROM station_members m1
+       JOIN station_members m2 ON m2.station = m1.station
+       WHERE m1.workspace = ? AND m2.workspace != ?`,
+      workspace,
+      workspace,
+    ).map((r) => r.workspace as string);
+  }
+
+  /**
+   * For every station (full or rig) in `workspace` that is shared with at least one other workspace, every workspace it
+   * belongs to (home first) with its name and owners (omitting peer marks, IDs, modes, aliases, and single-workspace
+   * stations to keep `WorkspaceView` compact and privacy-scoped).
+   */
+  stationMemberships(workspace: string): StationMembershipsEntry[] {
+    const rows = this.rows(
+      `SELECT m2.station, m2.workspace, w.name AS workspace_name
+       FROM station_members m1
+       JOIN station_members m2 ON m2.station = m1.station
+       JOIN workspaces w ON w.id = m2.workspace
+       WHERE m1.workspace = ?
+         AND EXISTS (
+           SELECT 1 FROM station_members m3
+           WHERE m3.station = m1.station AND m3.workspace != m1.workspace
+         )
+       ORDER BY m1.enrolled_at, m1.rowid, (m2.rig IS NOT NULL), m2.enrolled_at, m2.rowid`,
+      workspace,
+    );
+    if (rows.length === 0) return [];
+    // Single fixed-parameter join (never binds one placeholder per workspace, avoiding DO SQL's 100-parameter cap).
+    const ownerRows = this.rows(
+      `SELECT mem.workspace, COALESCE(u.name, '') AS name, COALESCE(u.email, '') AS email
+       FROM members mem
+       LEFT JOIN users u ON u.sub = mem.sub
+       WHERE mem.role = 'owner'
+         AND mem.workspace IN (
+           SELECT DISTINCT m2.workspace
+           FROM station_members m1
+           JOIN station_members m2 ON m2.station = m1.station
+           WHERE m1.workspace = ?
+             AND EXISTS (
+               SELECT 1 FROM station_members m3
+               WHERE m3.station = m1.station AND m3.workspace != m1.workspace
+             )
+         )
+       ORDER BY mem.added_at, mem.sub`,
+      workspace,
+    );
+    const ownersByWs = new Map<string, WorkspaceOwnerView[]>();
+    for (const r of ownerRows) {
+      const ws = r.workspace as string;
+      const list = ownersByWs.get(ws) ?? [];
+      list.push({ name: r.name as string, email: r.email as string });
+      ownersByWs.set(ws, list);
+    }
+    const byStation = new Map<string, StationMembershipItem[]>();
+    for (const r of rows) {
+      const station = r.station as string;
+      const list = byStation.get(station) ?? [];
+      const ws = r.workspace as string;
+      list.push({
+        workspace_name: r.workspace_name as string,
+        home: list.length === 0,
+        ...(ws === workspace ? { here: true as const } : {}),
+        owners: ownersByWs.get(ws) ?? [],
+      });
+      byStation.set(station, list);
+    }
+    return [...byStation.entries()].map(([id, workspaces]) => ({ id, workspaces }));
   }
 
   /** Accounts signed in with this email (invitations are addressed by email). */
@@ -92,7 +170,12 @@ export class DirectoryDb {
 
   /** The relays as this cloud has them: its own, and its list in the order its relays were put on it. */
   relays(mesh: MeshRelay[] = this.meshRelays()): Relays {
-    const listed = this.rows("SELECT url, name, target FROM relays ORDER BY added_at, rowid").map((r) => ({ url: r.url as string, name: r.name as string, target: (r.target as string | null) ?? null }));
+    const listed = this.rows("SELECT url, name, target, quarantined_at FROM relays ORDER BY added_at, rowid").map((r) => ({
+      url: r.url as string,
+      name: r.name as string,
+      target: (r.target as string | null) ?? null,
+      ...(r.quarantined_at !== null ? { quarantined: true } : {}),
+    }));
     return { own: ownRelay(this.env), listed, mesh };
   }
 }
@@ -103,6 +186,7 @@ export interface DirectoryHost {
   tellEphemeral(subs: Iterable<string>, ...events: AccountEvent[]): void;
   tellAll(event: AccountEvent, station: StationEvent | null, how?: { ephemeral?: boolean }): void;
   tellStations(event: StationEvent): void;
+  sendPrimaryAccount(sub: string, event: AccountEvent): void;
   deliver(kind: "account" | "station", key: string, body: Delivery, how?: { urgent?: boolean; always?: boolean }): void;
   delivered(): Promise<void>;
   send(kind: "account" | "station", key: string, body: Delivery): Promise<{ live: boolean }>;
@@ -112,6 +196,8 @@ export interface DirectoryHost {
   disconnect(station: string): void;
   frame(station: string): string | null;
   said(station: string, message: string, send: (frame: string) => void): Promise<void>;
+  authorizePersonLockAsks(station: string, raw: string): import("./types").PersonLockAsk[];
+  wakePersonLocks(stations: Iterable<string>, subs: Iterable<string>): void;
   adminChanged(...lists: AdminList[]): void;
   adminSubs(): string[];
   betaTold(sub: string): void;
@@ -119,8 +205,9 @@ export interface DirectoryHost {
   setMayCreate(sub: string, on: boolean): { sub: string; may_create: boolean };
   inviteCodes(): InviteCodeView[];
   keepCounts(force?: boolean): void;
-  changed(workspace: string, list: boolean, also?: Iterable<string>, only?: "lock" | "requests" | null): ChangedView | null;
-  view(sub: string, id: string, kept?: ChangedView | null): WorkspaceView;
+  changed(workspace: string, list: boolean, also?: Iterable<string>, only?: "lock" | "requests" | null, stations?: "all" | "full" | "none", membershipsChanged?: boolean): ChangedView | null;
+  notifyStationPeers(workspace: string, skip?: Iterable<string>): void;
+  view(sub: string, id: string, kept?: ChangedView | null, includeMemberships?: boolean): WorkspaceView;
   removeWorkspace(id: string): void;
   standard(sub: string): boolean;
   memberCap(workspace: string): number;
@@ -130,7 +217,7 @@ export interface DirectoryHost {
   forgetMailRetry(workspace: string, email: string): void;
   enrollment(sub: string, workspace: string, name: unknown, rig?: boolean): Promise<{ token: string; expires_at: number }>;
   left(station: string, home: string): void;
-  rigsGone(workspace: string, sub: string): void;
+  rigsGone(workspace: string, sub: string): boolean;
   isStation(station: string): boolean;
   revoke(workspace: string, kind: "sub" | "sid", id: string): void;
   meshRelays(): MeshRelay[];
@@ -140,8 +227,11 @@ export interface DirectoryHost {
   lockRequestCount(workspace: string, sub: string, role: Role): number;
   lockTurnedOff(workspace: string, genesis: string, after: number): unknown[];
   lockAfter(workspace: string, after: number): unknown[];
-  appendLockInternal(workspace: string, raw: unknown, fork?: boolean): Promise<LockHead | null>;
+  appendLockInternal(workspace: string, raw: unknown, fork?: boolean, cas?: boolean): Promise<LockHead | null>;
+  stationSeesSub(station: string, sub: string, workspace?: string): boolean;
   resetFixesMarked(): void;
   resetDevicesSeen(of?: { workspace: string } | { sub: string }): void;
   flushDevices(force?: boolean): void;
+  hubUrlFor(hubEnabled: unknown): string | undefined;
+  stationHubFor(rows: ReadonlyArray<{ workspace: unknown; rig: unknown; hub_enabled: unknown }>): { url: string; workspaces: string[] } | null;
 }

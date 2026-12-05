@@ -1,6 +1,7 @@
-// A copy taken back as the station did it in TypeScript before it was the MoonBit program's (station/mb src/replica
-// restore.mbt, src/replica/restore.ts `takeBackSoon`): the tests' only, what mb-replica.test.ts holds the program to,
+// A copy taken back as the station did it in TypeScript before it was the reader's (stillfail-pion
+// stillfail-pion, src/replica/restore.ts `takeBackSoon`): the tests' only, what mb-replica.test.ts holds the program to,
 // and how the tests' own stations take a copy back.
+import { createHash } from "node:crypto";
 import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -198,6 +199,7 @@ export function build(db: string, dir: string, files: string, dataDir: string, n
         // (where the files go stays beside the rows until they are placed)
         d.exec("CREATE TABLE IF NOT EXISTS replica_restore_files (path TEXT PRIMARY KEY, hash TEXT NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO replica_restore_files SELECT path, hash FROM temp.restore_files;");
         d.exec("CREATE TABLE IF NOT EXISTS replica_restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO replica_restore_transcripts SELECT path, room, mode, chunks_json FROM temp.restore_transcripts;");
+        d.exec("CREATE TABLE IF NOT EXISTS replica_restore_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO replica_restore_meta (k, v) VALUES ('auth_v', '2');");
         d.exec("COMMIT");
       } catch (e) {
         d.exec("ROLLBACK");
@@ -222,9 +224,11 @@ export function build(db: string, dir: string, files: string, dataDir: string, n
             for (const path of attachedPaths({ attachments: p.attachments })) {
               const f = where.get(path) as { hash: string } | undefined;
               if (f === undefined) continue;
-              // (placed by a start before this one)
+              // (placed by a start before this one: verify content matches hash)
               if (existsSync(path)) { // sync: the tests' reference only
-                placed++;
+                const existingHash = createHash("sha256").update(readFileSync(path)).digest("hex");
+                if (existingHash === f.hash) placed++;
+                else missing++;
                 continue;
               }
               const from = join(files, f.hash);
@@ -233,8 +237,14 @@ export function build(db: string, dir: string, files: string, dataDir: string, n
                 continue;
               }
               mkdirSync(dirname(path), { recursive: true }); // sync: the tests' reference only
-              copyFileSync(from, `${path}.restoring`); // sync: the tests' reference only
-              renameSync(`${path}.restoring`, path); // sync: the tests' reference only
+              const actualHash = createHash("sha256").update(readFileSync(from)).digest("hex");
+              if (actualHash !== f.hash) {
+                missing++;
+                continue;
+              }
+              const tmp = `${path}.${Math.random().toString(16).slice(2, 10)}.restoring`;
+              copyFileSync(from, tmp); // sync: the tests' reference only
+              renameSync(tmp, path); // sync: the tests' reference only
               placed++;
             }
           }
@@ -285,6 +295,7 @@ export function build(db: string, dir: string, files: string, dataDir: string, n
     }
     d.exec("DELETE FROM replica_restore_files");
     d.exec("DELETE FROM replica_restore_transcripts");
+    d.exec("DROP TABLE IF EXISTS replica_restore_meta");
     return { rows, files: placed, missing };
   } finally {
     d.close();

@@ -260,72 +260,74 @@ if (typeof g.AbortController !== "function") {
 
 // ── URL: what the core reads of one (an absolute URL's parts) ──
 
+export class HermesURL {
+  protocol = "";
+  username = "";
+  password = "";
+  hostname = "";
+  port = "";
+  pathname = "";
+  search = "";
+  hash = "";
+  static canParse(input: string, base?: string): boolean {
+    try {
+      new HermesURL(input, base);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  constructor(input: string, base?: string) {
+    const s = String(input);
+    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/(?:([^:/?#\\]*)(?::([^/?#\\]*))?@)?(\[[^\]]*\]|[^:/?#\\]*)(?::(\d*))?([/\\][^?#]*)?(\?[^#]*)?(#.*)?$/.exec(s);
+    if (!m) {
+      if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+        const b = new HermesURL(base);
+        const path = s.startsWith("/") ? s : b.pathname.replace(/[^/]*$/, "") + s;
+        return new HermesURL(`${b.protocol}//${b.host}${path}`);
+      }
+      throw new TypeError(`Invalid URL: ${s}`);
+    }
+    this.protocol = m[1].toLowerCase();
+    this.username = m[2] ?? "";
+    this.password = m[3] ?? "";
+    this.hostname = m[4].toLowerCase();
+    const defaults: Record<string, string> = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443" };
+    this.port = m[5] === undefined || m[5] === defaults[this.protocol] ? "" : m[5];
+    this.pathname = !m[6] ? "/" : m[6];
+    this.search = m[7] === "?" ? "" : (m[7] ?? "");
+    this.hash = m[8] === "#" ? "" : (m[8] ?? "");
+  }
+  get host() {
+    return this.port === "" ? this.hostname : `${this.hostname}:${this.port}`;
+  }
+  get origin() {
+    return `${this.protocol}//${this.host}`;
+  }
+  get href() {
+    const auth = this.username !== "" ? `${this.username}${this.password !== "" ? `:${this.password}` : ""}@` : "";
+    return `${this.protocol}//${auth}${this.host}${this.pathname}${this.search}${this.hash}`;
+  }
+  get searchParams() {
+    const params = new Map<string, string>();
+    for (const part of this.search.replace(/^\?/, "").split("&")) {
+      if (part === "") continue;
+      const [k, v = ""] = part.split("=");
+      const d = (x: string) => decodeURIComponent(x.replace(/\+/g, " "));
+      if (!params.has(d(k))) params.set(d(k), d(v));
+    }
+    return { get: (k: string) => params.get(k) ?? null, has: (k: string) => params.has(k) };
+  }
+  toString() {
+    return this.href;
+  }
+  toJSON() {
+    return this.href;
+  }
+}
+
 if (typeof g.URL !== "function") {
-  g.URL = class URL {
-    protocol = "";
-    username = "";
-    password = "";
-    hostname = "";
-    port = "";
-    pathname = "";
-    search = "";
-    hash = "";
-    static canParse(input: string, base?: string): boolean {
-      try {
-        new URL(input, base);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    constructor(input: string, base?: string) {
-      const s = String(input);
-      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/(?:([^:@/]*)(?::([^@/]*))?@)?(\[[^\]]*\]|[^:/?#]*)(?::(\d*))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(s);
-      if (!m) {
-        if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
-          const b = new URL(base);
-          const path = s.startsWith("/") ? s : b.pathname.replace(/[^/]*$/, "") + s;
-          return new URL(`${b.protocol}//${b.host}${path}`);
-        }
-        throw new TypeError(`Invalid URL: ${s}`);
-      }
-      this.protocol = m[1].toLowerCase();
-      this.username = m[2] ?? "";
-      this.password = m[3] ?? "";
-      this.hostname = m[4].toLowerCase();
-      const defaults: Record<string, string> = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443" };
-      this.port = m[5] === undefined || m[5] === defaults[this.protocol] ? "" : m[5];
-      this.pathname = m[6] === "" ? "/" : m[6];
-      this.search = m[7] === "?" ? "" : (m[7] ?? "");
-      this.hash = m[8] === "#" ? "" : (m[8] ?? "");
-    }
-    get host() {
-      return this.port === "" ? this.hostname : `${this.hostname}:${this.port}`;
-    }
-    get origin() {
-      return `${this.protocol}//${this.host}`;
-    }
-    get href() {
-      const auth = this.username !== "" ? `${this.username}${this.password !== "" ? `:${this.password}` : ""}@` : "";
-      return `${this.protocol}//${auth}${this.host}${this.pathname}${this.search}${this.hash}`;
-    }
-    get searchParams() {
-      const params = new Map<string, string>();
-      for (const part of this.search.replace(/^\?/, "").split("&")) {
-        if (part === "") continue;
-        const [k, v = ""] = part.split("=");
-        const d = (x: string) => decodeURIComponent(x.replace(/\+/g, " "));
-        if (!params.has(d(k))) params.set(d(k), d(v));
-      }
-      return { get: (k: string) => params.get(k) ?? null, has: (k: string) => params.has(k) };
-    }
-    toString() {
-      return this.href;
-    }
-    toJSON() {
-      return this.href;
-    }
-  };
+  g.URL = HermesURL;
 }
 
 // ── clocks, randomness, the console ──

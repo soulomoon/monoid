@@ -36,7 +36,7 @@ type Kept = { pid: number; port: number; started: number | null; dir?: string };
 let recordSeq = 0;
 
 export class GrantServers {
-  readonly #adb: () => string | null;
+  readonly #adb: () => string | null | Promise<string | null>;
   readonly #servers = new Map<string, Promise<Server | null>>();
   /// Where the servers started are written down (null: nowhere, as in tests), for the next station process to stop what
   /// this one left: they are this process's children, and one that ends without stopping them (killed, a handover that
@@ -47,10 +47,12 @@ export class GrantServers {
   /// Who may use a server (door.ts); none: its port is the server's own.
   readonly #admit: Admit | null;
 
-  constructor(adb: () => string | null, record: string | null = null, admit: Admit | null = null) {
+  constructor(adb: () => string | null | Promise<string | null>, record: string | null = null, admit: Admit | null = null) {
     this.#adb = adb;
     // Where adb is, found before the station serves (link.ts `adbPath` looks on its thread only the first time).
-    adb();
+    try {
+      void Promise.resolve(adb()).catch(() => {});
+    } catch {}
     this.#record = record;
     this.#admit = admit;
   }
@@ -101,45 +103,83 @@ export class GrantServers {
 
   /// Grant `id`'s server, started if it is not running (`adb -P <port> server nodaemon`: its own process, held here).
   ensure(id: string): Promise<Server | null> {
-    let s = this.#servers.get(id);
-    if (s === undefined) {
-      s = this.#start(id);
-      this.#servers.set(id, s);
+    const kept = this.#servers.get(id);
+    if (kept !== undefined) return kept;
+    let resolved: string | null | Promise<string | null>;
+    try {
+      resolved = this.#adb();
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return s;
+    if (resolved === null) return Promise.resolve(null);
+    let p!: Promise<Server | null>;
+    p = this.#start(id, resolved, () => {
+      if (this.#servers.get(id) === p) this.#servers.delete(id);
+    }).then(
+      (server) => {
+        if (server === null && this.#servers.get(id) === p) this.#servers.delete(id);
+        return server;
+      },
+      (error) => {
+        if (this.#servers.get(id) === p) this.#servers.delete(id);
+        throw error;
+      },
+    );
+    this.#servers.set(id, p);
+    return p;
   }
 
-  async #start(id: string): Promise<Server | null> {
-    const adb = this.#adb();
+  async #start(id: string, resolved: string | Promise<string | null>, onExit: () => void): Promise<Server | null> {
+    const adb = typeof resolved === "string" ? resolved : await resolved;
     if (adb === null) return null;
     for (let i = 0; i < 3; i++) {
       // Behind its door, on a socket of a directory of its own, named in its environment and not on its command line;
       // else on the port itself.
-      const dir = this.#admit === null ? null : await mkdtemp(join(tmpdir(), "sf-adb-"));
-      const path = dir === null ? null : join(dir, "s");
-      const door = path === null ? null : await openDoor(id, path, (p) => platform.tcpPortPids(p), this.#admit!);
-      const port = door?.port ?? (await freePort());
-      const env = path === null ? process.env : { ...process.env, ADB_SERVER_SOCKET: `localfilesystem:${path}` };
-      const r = await platform.runnableSoon(adb, path === null ? ["-P", String(port), "server", "nodaemon"] : ["server", "nodaemon"], env);
-      const child = spawn(r.file, r.args, { env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: r.windowsVerbatimArguments });
+      let dir: string | null = null;
+      let door: Awaited<ReturnType<typeof openDoor>> | null = null;
       const closed = () => {
         door?.close();
         if (dir !== null) void rm(dir, { recursive: true, force: true }).catch(() => {});
       };
+      let path: string | null;
+      let port: number;
+      let child: ChildProcess;
+      try {
+        dir = this.#admit === null ? null : await mkdtemp(join(tmpdir(), "sf-adb-"));
+        path = dir === null ? null : join(dir, "s");
+        door = path === null ? null : await openDoor(id, path, (p) => platform.tcpPortPids(p), this.#admit!);
+        port = door?.port ?? (await freePort());
+        const env = path === null ? process.env : { ...process.env, ADB_SERVER_SOCKET: `localfilesystem:${path}` };
+        const r = await platform.runnableSoon(adb, path === null ? ["-P", String(port), "server", "nodaemon"] : ["server", "nodaemon"], env);
+        child = spawn(r.file, r.args, { env, stdio: "ignore", windowsHide: true, windowsVerbatimArguments: r.windowsVerbatimArguments });
+      } catch (error) {
+        closed();
+        throw error;
+      }
       const up = await new Promise<boolean>((resolve) => {
-        child.once("exit", () => resolve(false));
-        child.once("error", () => resolve(false));
+        let settled = false;
+        let cancel = () => {};
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          resolve(ok);
+        };
+        child.once("exit", () => finish(false));
+        child.once("error", () => finish(false));
         // Up once it takes a connection on its socket or port.
         const tries = { n: 0 };
         const poke = () => {
+          if (settled) return;
           const c = net.connect(path === null ? { host: "127.0.0.1", port } : { path }, () => {
             c.destroy();
-            resolve(true);
+            finish(true);
           });
           c.once("error", () => {
             c.destroy();
-            if (++tries.n < 50) wall.after(100, poke);
-            else resolve(false);
+            if (settled) return;
+            if (++tries.n < 50) cancel = wall.after(100, poke);
+            else finish(false);
           });
         };
         poke();
@@ -161,7 +201,7 @@ export class GrantServers {
           closed();
           if (pid !== undefined && this.#kept.delete(pid)) void this.#write();
           // Gone (killed, crashed): started anew when next wanted.
-          if (this.#servers.get(id) !== undefined) this.#servers.delete(id);
+          onExit();
         });
         log.info("adb", "a grant's adb server started", { grant: id, port, pid: child.pid });
         return { port, child };
@@ -170,14 +210,15 @@ export class GrantServers {
       closed();
     }
     log.warn("adb", "a grant's adb server did not start", { grant: id });
-    this.#servers.delete(id);
     return null;
   }
 
   /// Grant `id`'s server stopped (the grant ended).
   async stop(id: string): Promise<void> {
-    const s = await this.#servers.get(id);
+    const p = this.#servers.get(id);
+    if (p === undefined) return;
     this.#servers.delete(id);
+    const s = await p.catch(() => null);
     s?.child.kill("SIGTERM");
   }
 
@@ -190,7 +231,7 @@ export class GrantServers {
   async owner(socket: net.Socket, ids: string[]): Promise<string | null> {
     const pids = new Map<number, string>();
     for (const id of ids) {
-      const s = await this.#servers.get(id);
+      const s = await this.#servers.get(id)?.catch(() => null);
       if (s?.child.pid !== undefined) pids.set(s.child.pid, id);
     }
     if (pids.size === 0 || socket.remotePort === undefined) return null;

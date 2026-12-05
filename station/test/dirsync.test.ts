@@ -1,17 +1,17 @@
-// station_task's `dir` (station/mb src/reader/dirsync_source.mbt, dirsync.mbt): a source session's directory mirrored
+// station_task's `dir` (stillfail-pion): a source session's directory mirrored
 // on another station before each start, only what changed sent, over the real station transport (mesh/peer.ts, its
 // 1 MiB messages) between endpoints connected in memory; then what a task brings back and the patch of what it changed.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { describe, test } from "node:test";
 import { LOOK_MS } from "./reference/admit.ts";
 import { STOP_LOOK_MS } from "../src/jobs/jobs.ts";
 import { RAW, blobId } from "../src/jobs/dirsync.ts";
-import { MIRROR_IDLE_MS, MIRROR_RECENT_MS, hash, readJson, written } from "../src/jobs/remote.ts";
+import { MIRROR_IDLE_MS, MIRROR_LOW_RECENT_MS, MIRROR_RECENT_MS, hash, readJson, written } from "../src/jobs/remote.ts";
 import { writeJson } from "./remote-records.ts";
 import { DISK_LOW_BYTES } from "../src/ops/disk.ts";
 import { withBytes } from "../src/mesh/bus.ts";
@@ -595,6 +595,62 @@ describe("dirsync", { concurrency: true }, () => {
     await p.use("station_task", { key: "busy-2", action: "stop" });
   });
 
+  test("under critical low disk relieve evicts idle mirrors older than 2 minutes in LRU order and then idle session rooms", async () => {
+    const p = await pair();
+    const mOlder = dirOf("m-older", { "f.txt": "older\n" });
+    const mNewer = dirOf("m-newer", { "f.txt": "newer\n" });
+    const mFresh = dirOf("m-fresh", { "f.txt": "fresh\n" });
+    const mBusy = dirOf("m-busy", { "f.txt": "busy\n" });
+    await p.run("r1", mOlder, "true");
+    await p.run("r2", mNewer, "true");
+    await p.run("r3", mFresh, "true");
+    await p.run("r4", mBusy, "true");
+    await p.use("station_task", { key: "busy-keep", action: "prepare", command: FOREVER, dir: mBusy });
+    const busyKeep = await p.use("station_task", { key: "busy-keep", action: "start" });
+
+    // Non-mirror artifact in the session's room (outside mirrors).
+    const room = p.b.remote.room("ws", p.A, "s1");
+    writeFileSync(join(room, "work", "big.bin"), "x".repeat(64));
+
+    const now = Date.now() + 10 * 60_000;
+    await usedAt(p, {
+      "m-older": now - 5 * 60_000,
+      "m-newer": now - 3 * 60_000,
+      "m-fresh": now - 30_000,
+    });
+    const left = () => ["m-older", "m-newer", "m-fresh", "m-busy"].filter((n) => existsSync(p.mirror(n)));
+
+    // Soft pass (1 h recent window) leaves all four mirrors intact.
+    p.disk.free = () => DISK_LOW_BYTES - 1;
+    await p.b.remote.relieve(now, DISK_LOW_BYTES);
+    assert.deepEqual(left(), ["m-older", "m-newer", "m-fresh", "m-busy"]);
+
+    // Critical pass stops after removing the oldest >2 min mirror once space recovers.
+    p.disk.free = () => (existsSync(p.mirror("m-older")) ? DISK_LOW_BYTES - 1 : DISK_LOW_BYTES);
+    await p.b.remote.relieve(now, DISK_LOW_BYTES, { recentMs: MIRROR_LOW_RECENT_MS, evictRooms: true });
+    assert.deepEqual(left(), ["m-newer", "m-fresh", "m-busy"], "oldest >2 min mirror evicted first");
+    assert.ok(existsSync(room), "room stays once space recovered");
+
+    // Still critically low: evicts m-newer (>2 min), keeps m-fresh (<2 min) and m-busy (running task), and keeps room while task runs.
+    p.disk.free = () => DISK_LOW_BYTES - 1;
+    await p.b.remote.relieve(now, DISK_LOW_BYTES, { recentMs: MIRROR_LOW_RECENT_MS, evictRooms: true });
+    assert.deepEqual(left(), ["m-fresh", "m-busy"], "fresh (<2 min) and busy mirrors stay");
+    assert.ok(existsSync(room), "room with a running task stays even under critical low disk");
+
+    // Once the running task stops, its results are collected (`task.collected`), and the room has been idle past
+    // MIRROR_LOW_RECENT_MS, critical low disk evicts the room too.
+    await p.use("station_task", { key: "busy-keep", action: "stop" });
+    await until("busy-keep stopped", () => {
+      const st = p.b.store.getJob(busyKeep.job.id)!.state;
+      return st !== "running" && st !== "stopping";
+    });
+    await rounds(p.clock, "5 seconds", () => p.a.told.some(([, text]) => text.startsWith("Remote task busy-keep on ")));
+    const later = Date.now() + 20 * 60_000;
+    await usedAt(p, { "m-fresh": later - 3 * 60_000, "m-busy": later - 3 * 60_000 });
+    await p.b.remote.relieve(later, DISK_LOW_BYTES, { recentMs: MIRROR_LOW_RECENT_MS, evictRooms: true });
+    assert.ok(!existsSync(room), "idle remote session room is evicted when disk stays critically low");
+  });
+
   test("regular files and symlinks with identical hash never cross-reuse; exec bit changes reuse regular files", async () => {
     const p = await pair();
     const dir = join(tempdir(), "reuse-kind");
@@ -812,5 +868,403 @@ describe("dirsync", { concurrency: true }, () => {
     assert.equal(commitUntracked.removed, 0);
     assert.equal(readFileSync(join(m, "remote-only", "artifact.txt"), "utf8"), "remote-output\n", "remote-only file preserved");
     assert.ok(existsSync(join(m, "remote-only")), "remote-only parent dir preserved");
+  });
+
+  test("pooled git worktrees reuse 1 warm slot across 10 sequential branches, preserve build caches & mtime, expand under concurrency, and cap idle slots at 2", async () => {
+    const p = await pair();
+    const base = join(p.home, "pool-repo");
+    mkdirSync(join(base, "src"), { recursive: true });
+    writeFileSync(join(base, ".gitignore"), "target/\nnode_modules/\n");
+    writeFileSync(join(base, "src", "shared.txt"), "shared-content\n");
+    writeFileSync(join(base, "src", "branch.txt"), "main\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wts: string[] = [];
+    for (let i = 1; i <= 10; i++) {
+      const wt = join(p.home, `wt-${i}`);
+      git(base, "worktree", "add", "-q", "-b", `feat-${i}`, wt, "HEAD");
+      writeFileSync(join(wt, "src", "branch.txt"), `branch-${i}\n`);
+      wts.push(wt);
+    }
+
+    // Run 1 populates build caches inside the warm slot
+    const r1 = await p.run("seq-1", wts[0]!, "mkdir -p target node_modules/dep && echo obj > target/cache.o && echo dep > node_modules/dep/index.js && cat src/branch.txt > /dev/null");
+    const slot1 = r1.prepared.dir;
+    assert.equal(slot1, "pool-repo");
+    const m1 = p.mirror(slot1);
+    const sharedStamp = stamp(join(m1, "src", "shared.txt"));
+    const cacheStamp = stamp(join(m1, "target", "cache.o"));
+
+    // Runs 2..10 across 9 other worktrees reuse the exact same warm slot
+    for (let i = 1; i < 10; i++) {
+      const r = await p.run(`seq-${i + 1}`, wts[i]!, "test -f target/cache.o && test -f node_modules/dep/index.js");
+      assert.equal(r.prepared.dir, slot1, `wt-${i + 1} reuses warm slot ${slot1}`);
+      assert.equal(p.b.store.getJob(r.started.job.id)!.exitCode, 0);
+      assert.equal(readFileSync(join(m1, "src", "branch.txt"), "utf8"), `branch-${i + 1}\n`);
+      assert.deepEqual(stamp(join(m1, "src", "shared.txt")), sharedStamp, "unchanged file keeps mtime");
+      assert.deepEqual(stamp(join(m1, "target", "cache.o")), cacheStamp, "build cache untouched");
+    }
+
+    // Check task.mirrors reports pool & dir metadata
+    const listed = await p.use("station_task", { action: "mirrors" });
+    assert.equal(listed.mirrors.length, 1);
+    assert.equal(listed.mirrors[0].name, slot1);
+    assert.ok(typeof listed.mirrors[0].pool === "string" && listed.mirrors[0].pool.length === 16);
+    assert.equal(listed.mirrors[0].dir, wts[9]);
+
+    // 3 concurrent tasks on 3 worktrees expand to 3 slots (pool-repo, pool-repo-s2, pool-repo-s3)
+    const c1p = await p.use("station_task", { key: "conc-1", action: "prepare", command: FOREVER, dir: wts[0] });
+    const c1s = await p.use("station_task", { key: "conc-1", action: "start" });
+    const c2p = await p.use("station_task", { key: "conc-2", action: "prepare", command: FOREVER, dir: wts[1] });
+    const c2s = await p.use("station_task", { key: "conc-2", action: "start" });
+    const c3p = await p.use("station_task", { key: "conc-3", action: "prepare", command: FOREVER, dir: wts[2] });
+    const c3s = await p.use("station_task", { key: "conc-3", action: "start" });
+    const slots = [c1p.dir, c2p.dir, c3p.dir];
+    assert.equal(new Set(slots).size, 3, `expected 3 distinct concurrent slots, got ${slots.join(", ")}`);
+    assert.ok(slots.includes("pool-repo") && slots.includes("pool-repo-s2") && slots.includes("pool-repo-s3"), slots.join(", "));
+    await p.use("station_task", { key: "conc-1", action: "stop" });
+    await p.use("station_task", { key: "conc-2", action: "stop" });
+    await p.use("station_task", { key: "conc-3", action: "stop" });
+    await until("all 3 concurrent tasks stopped", () =>
+      [c1s.job.id, c2s.job.id, c3s.job.id].every((id) => p.b.store.getJob(id)!.state !== "running" && p.b.store.getJob(id)!.state !== "stopping"),
+    );
+    await rounds(p.clock, "5 seconds", () =>
+      ["conc-1", "conc-2", "conc-3"].every((k) => p.a.told.some(([, text]) => text.startsWith(`Remote task ${k} on `))),
+    );
+
+    // After 35 minutes idle (> POOL_EXTRA_IDLE_MS = 30m), sweep caps idle pool slots to POOL_IDLE_MAX = 2
+    const later = Date.now() + 35 * 60_000;
+    await usedAt(p, { [slots[0]!]: later - 35 * 60_000, [slots[1]!]: later - 34 * 60_000, [slots[2]!]: later - 33 * 60_000 });
+    await p.b.remote.sweep(later);
+    const remaining = slots.filter((n) => existsSync(p.mirror(n)));
+    assert.equal(remaining.length, 2, `idle pool capped at 2, remaining: ${remaining.join(", ")}`);
+    assert.ok(!existsSync(p.mirror(slots[0]!)), "oldest idle pool slot evicted first");
+  });
+
+  test("pooled worktree handoff hashes working-tree bytes so LF vs CRLF differences transfer accurately while unchanged files keep mtime", async () => {
+    const p = await pair();
+    const base = join(p.home, "eol-repo");
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "script.txt"), "line1\nline2\n");
+    writeFileSync(join(base, "keep.txt"), "unchanged\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wtLf = join(p.home, "wt-lf");
+    const wtCrlf = join(p.home, "wt-crlf");
+    git(base, "worktree", "add", "-q", "-b", "lf", wtLf, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "crlf", wtCrlf, "HEAD");
+    // Same Git index entry (LF in object DB), different checked-out bytes on disk (CRLF)
+    writeFileSync(join(wtCrlf, "script.txt"), "line1\r\nline2\r\n");
+
+    const r1 = await p.run("eol-1", wtLf, "true");
+    const m = p.mirror(r1.prepared.dir);
+    assert.equal(readFileSync(join(m, "script.txt"), "utf8"), "line1\nline2\n");
+    const keepStamp = stamp(join(m, "keep.txt"));
+
+    const r2 = await p.run("eol-2", wtCrlf, "true");
+    assert.equal(r2.prepared.dir, r1.prepared.dir);
+    assert.equal(readFileSync(join(m, "script.txt"), "utf8"), "line1\r\nline2\r\n", "CRLF bytes delivered on handoff");
+    assert.deepEqual(stamp(join(m, "keep.txt")), keepStamp, "unchanged file kept mtime");
+  });
+
+  test("commit lease protects warm slot until expiry; handoff revokes old launch right before disk mutation so delayed task.start never runs on a mixed tree", async () => {
+    const p = await pair();
+    const base = join(p.home, "lease-repo");
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "v.txt"), "v1\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wtA = join(p.home, "wt-a");
+    const wtB = join(p.home, "wt-b");
+    const wtC = join(p.home, "wt-c");
+    git(base, "worktree", "add", "-q", "-b", "a", wtA, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "b", wtB, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "c", wtC, "HEAD");
+    writeFileSync(join(wtA, "v.txt"), "from-A\n");
+    writeFileSync(join(wtB, "v.txt"), "from-B\n");
+    writeFileSync(join(wtC, "v.txt"), "from-C\n");
+
+    // A prepares and commits sync WITHOUT starting yet -> commit lease active
+    const prepA = await p.use("station_task", { key: "kA", action: "prepare", command: "echo ran-A > ran.txt", dir: wtA });
+    const room = p.b.remote.room("ws", p.A, "s1");
+    const slotPath = join(room, "slots", `${prepA.dir}.json`);
+    const bA = await p.b.remote.handle("ws", p.A, { method: "sync.begin", session: "s1", key: "kA", mirror: prepA.dir, dir: wtA });
+    const aBytes = Buffer.from("from-A\n");
+    const aHash = blobId(aBytes);
+    await p.b.remote.handle("ws", p.A, withBytes({ method: "sync.put", session: "s1", key: "kA", id: bA.id, blobs: [[aHash, aBytes.length, 0, aBytes.length]] }, oneBytes(zstdCompressSync(aBytes))));
+    await p.b.remote.handle("ws", p.A, { method: "sync.commit", session: "s1", key: "kA", id: bA.id, set: [["v.txt", aHash, "100644"]], remove: [], final: true });
+    const slotAfterA = readJson(slotPath);
+    assert.equal(slotAfterA.ownerKey, "kA");
+    assert.equal(slotAfterA.runnableSyncId, bA.id);
+
+    // While A's commit lease is fresh, C preparing gets a separate slot (-s2)
+    const prepCActive = await p.use("station_task", { key: "kC-active", action: "prepare", command: "true", dir: wtC });
+    assert.notEqual(prepCActive.dir, prepA.dir, "active commit lease blocks C from stealing A's slot");
+
+    // Simulate mid-mutation crash right after pre-mutation launch revocation (manifest still names A, slot runnableSyncId revoked)
+    writeJson(slotPath, { ...slotAfterA, runnableSyncId: null, runnableVersion: null, syncedAt: null });
+    await assert.rejects(
+      p.b.remote.handle("ws", p.A, { method: "task.start", session: "s1", key: "kA" }),
+      /re-sync|not ready|reassigned|revoked|synced/i,
+    );
+    assert.ok(!existsSync(join(p.mirror(prepA.dir), "ran.txt")), "0 executions on partially-mutated tree");
+
+    // Restore A's lease as expired (> 10m ago), let B2 reclaim the slot, then verify A's delayed task.start is refused
+    const expired = Date.now() - 15 * 60_000;
+    writeJson(slotPath, { ...slotAfterA, assignedAt: expired, syncedAt: expired });
+    const rB = await p.run("kB-reclaim", wtB, "cat v.txt");
+    assert.equal(rB.prepared.dir, prepA.dir, "expired commit lease lets B reclaim warm slot");
+    assert.equal(readFileSync(join(p.mirror(prepA.dir), "v.txt"), "utf8"), "from-B\n");
+    await assert.rejects(
+      p.b.remote.handle("ws", p.A, { method: "task.start", session: "s1", key: "kA" }),
+      /reassigned|re-sync|not ready|synced/i,
+    );
+    assert.ok(!existsSync(join(p.mirror(prepA.dir), "ran.txt")), "delayed task.start from A never ran after B took over");
+  });
+
+  test("slotGen guards file.put before first byte, allows B's own uploads on handoff, and invalidates uploads after physical mirror eviction", async () => {
+    const p = await pair();
+    const base = join(p.home, "upload-repo");
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "main.txt"), "base\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wtA = join(p.home, "up-a");
+    const wtB = join(p.home, "up-b");
+    git(base, "worktree", "add", "-q", "-b", "ua", wtA, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "ub", wtB, "HEAD");
+
+    // Warm slot with A first
+    const warm = await p.run("warm-up", wtA, "true");
+    const slotName = warm.prepared.dir;
+    const room = p.b.remote.room("ws", p.A, "s1");
+    const slotPath = join(room, "slots", `${slotName}.json`);
+
+    // A prepares (gen = N), its prepare lease expires (> 10m), then B prepares (gen = N + 1)
+    await p.use("station_task", { key: "upA", action: "prepare", command: "test -f input.bin", dir: wtA });
+    const slotA = readJson(slotPath);
+    writeJson(slotPath, { ...slotA, assignedAt: Date.now() - 15 * 60_000 });
+    const prepB = await p.use("station_task", { key: "upB", action: "prepare", command: "cat b-input.bin", dir: wtB });
+    assert.equal(prepB.dir, slotName);
+    const slotB = readJson(slotPath);
+    assert.ok(slotB.gen > slotA.gen, "slotGen incremented on reassignment");
+
+    // Delayed upload from A into the slot must be rejected BEFORE writing a single byte
+    const lateLocal = join(p.home, "late.bin");
+    writeFileSync(lateLocal, "stale-payload");
+    await assert.rejects(
+      p.use("station_file", { key: "upA", direction: "upload", local: lateLocal, path: `${slotName}/late.bin` }),
+      /reassigned|slot|another task/i,
+    );
+    assert.ok(!existsSync(join(p.mirror(slotName), "late.bin")), "0 bytes written by stale A upload");
+
+    // B uploads its own input into the warm slot BEFORE syncing/handoff -> handoff recognizes B's authorized upload and succeeds!
+    const bLocal = join(p.home, "b-input.bin");
+    writeFileSync(bLocal, "good-from-B\n");
+    await p.use("station_file", { key: "upB", direction: "upload", local: bLocal, path: `${slotName}/b-input.bin` });
+    const startB = await p.use("station_task", { key: "upB", action: "start" });
+    await until("upB ends", () => p.b.store.getJob(startB.job.id)!.state !== "running");
+    assert.equal(p.b.store.getJob(startB.job.id)!.exitCode, 0);
+    assert.equal(readFileSync(join(p.mirror(slotName), "b-input.bin"), "utf8"), "good-from-B\n");
+
+    // Physical eviction after upload invalidates uploaded markers so a task cannot silently run with missing input
+    // 1. Cross-dir wtA skips dirty slot (still has B's leftover b-input.bin)
+    const prepCross = await p.use("station_task", { key: "crossA", action: "prepare", command: "true", dir: wtA });
+    assert.notEqual(prepCross.dir, slotName, "leftover b-input.bin keeps old slot isolated from cross-dir handoff");
+    // 2. Same-dir evictB reuses warm manifested slotName, uploads need.bin, then mirror is physically cleaned
+    const prepEv = await p.use("station_task", { key: "evictB", action: "prepare", command: "cat need.bin", dir: wtB });
+    assert.equal(prepEv.dir, slotName, "same-dir affinity reuses manifested warm slot");
+    const needLocal = join(p.home, "need.bin");
+    writeFileSync(needLocal, "required-bytes\n");
+    await p.use("station_file", { key: "evictB", direction: "upload", local: needLocal, path: `${slotName}/need.bin` });
+    // Expire prepare & upload lease and physically clean the mirror
+    const slotEv = readJson(slotPath);
+    writeJson(slotPath, { ...slotEv, assignedAt: Date.now() - 35 * 60_000, uploadAt: Date.now() - 35 * 60_000 });
+    await p.use("station_task", { action: "clean", mirror: slotName });
+    assert.ok(!existsSync(p.mirror(slotName)), "mirror physically cleaned");
+    await assert.rejects(
+      p.use("station_task", { key: "evictB", action: "start" }),
+      /upload|re-upload|evict|invalidated/i,
+    );
+  });
+
+  test("handoff rejects nested unmanaged files (src/local.conf, .cargo/config.toml), post-prepare stray files, and supports bidirectional file <-> dir transitions", async () => {
+    const p = await pair();
+    const base = join(p.home, "boundary-repo");
+    mkdirSync(join(base, "src"), { recursive: true });
+    writeFileSync(join(base, "src", "main.ts"), "export const v = 1;\n");
+    writeFileSync(join(base, "shape"), "i am a file\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wt1 = join(p.home, "b-wt1");
+    const wt2 = join(p.home, "b-wt2");
+    const wt3 = join(p.home, "b-wt3");
+    git(base, "worktree", "add", "-q", "-b", "b1", wt1, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "b2", wt2, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "b3", wt3, "HEAD");
+
+    // 1. wt1 leaves nested unmanaged src/local.conf and .cargo/config.toml in mirror
+    const r1 = await p.run("b-k1", wt1, "mkdir -p .cargo && echo secret > src/local.conf && echo '[build]' > .cargo/config.toml");
+    const dirtySlot = r1.prepared.dir;
+
+    // 2. wt2 prepares -> pre-screen skips dirty slot, preserves both unmanaged files untouched, allocates clean slot
+    const r2 = await p.run("b-k2", wt2, "true");
+    assert.notEqual(r2.prepared.dir, dirtySlot, "dirty slot with nested src/local.conf & .cargo/config.toml not handed off");
+    assert.equal(readFileSync(join(p.mirror(dirtySlot), "src", "local.conf"), "utf8"), "secret\n");
+    assert.equal(readFileSync(join(p.mirror(dirtySlot), ".cargo", "config.toml"), "utf8"), "[build]\n");
+
+    // 3. Post-prepare, pre-commit stray file in clean slot -> handoff commit refuses without mutating slot
+    const cleanSlot = r2.prepared.dir;
+    const prep3 = await p.use("station_task", { key: "b-k3", action: "prepare", command: "true", dir: wt3 });
+    assert.equal(prep3.dir, cleanSlot);
+    writeFileSync(join(p.mirror(cleanSlot), "src", "stray.conf"), "late-stray\n");
+    await assert.rejects(
+      p.use("station_task", { key: "b-k3", action: "start" }),
+      /handoff|unmanaged/i,
+    );
+    assert.equal(readFileSync(join(p.mirror(cleanSlot), "src", "stray.conf"), "utf8"), "late-stray\n");
+    rmSync(join(p.mirror(cleanSlot), "src", "stray.conf"));
+
+    // 4. Bidirectional file <-> dir/child transitions on clean slot
+    rmSync(join(wt3, "shape"));
+    mkdirSync(join(wt3, "shape"), { recursive: true });
+    writeFileSync(join(wt3, "shape", "child.txt"), "now-a-dir\n");
+    const r3 = await p.run("b-k4", wt3, "cat shape/child.txt");
+    assert.equal(r3.prepared.dir, cleanSlot);
+    assert.equal(readFileSync(join(p.mirror(cleanSlot), "shape", "child.txt"), "utf8"), "now-a-dir\n");
+
+    // Transition back: dir/child -> regular file
+    const r4 = await p.run("b-k5", wt2, "cat shape");
+    assert.equal(r4.prepared.dir, cleanSlot);
+    assert.equal(readFileSync(join(p.mirror(cleanSlot), "shape"), "utf8"), "i am a file\n");
+  });
+
+  test("non-Git directories never pool and distinct Git repos sharing a basename disambiguate with pool6", async () => {
+    const p = await pair();
+    // Non-Git dirs
+    const ng1 = join(tempdir(), "plain");
+    const ng2 = join(tempdir(), "plain");
+    mkdirSync(ng1);
+    mkdirSync(ng2);
+    writeFileSync(join(ng1, "a.txt"), "1\n");
+    writeFileSync(join(ng2, "b.txt"), "2\n");
+    const rn1 = await p.run("ng-1", ng1, "true");
+    const rn2 = await p.run("ng-2", ng2, "true");
+    assert.notEqual(rn1.prepared.dir, rn2.prepared.dir, "unrelated non-Git dirs never share a slot");
+
+    // Distinct Git repos both named `dupapp`
+    const g1 = join(tempdir(), "dupapp");
+    const g2 = join(tempdir(), "dupapp");
+    mkdirSync(g1);
+    mkdirSync(g2);
+    writeFileSync(join(g1, "x.txt"), "repo1\n");
+    writeFileSync(join(g2, "x.txt"), "repo2\n");
+    git(g1, "init", "-q");
+    git(g1, "add", "-A");
+    git(g1, "commit", "-q", "-m", "r1");
+    git(g2, "init", "-q");
+    git(g2, "add", "-A");
+    git(g2, "commit", "-q", "-m", "r2");
+    const rg1 = await p.run("rg-1", g1, "true");
+    const rg2 = await p.run("rg-2", g2, "true");
+    assert.equal(rg1.prepared.dir, "dupapp");
+    assert.match(rg2.prepared.dir, /^dupapp-[0-9a-f]{6}$/, `cross-pool basename uses slug-<pool6>, got ${rg2.prepared.dir}`);
+    assert.equal(readFileSync(join(p.mirror(rg1.prepared.dir), "x.txt"), "utf8"), "repo1\n");
+    assert.equal(readFileSync(join(p.mirror(rg2.prepared.dir), "x.txt"), "utf8"), "repo2\n");
+  });
+
+  test("stale sync.commit after B reclaims expired slot is refused without mutating slotGen or mirror bytes, and A.prepare respects B's fresh cross-dir prepare claim", async () => {
+    const p = await pair();
+    const base = join(p.home, "r1-reg");
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "v.txt"), "from-A\n");
+    git(base, "init", "-q");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "init");
+
+    const wtA = join(p.home, "reg-a");
+    const wtB = join(p.home, "reg-b");
+    git(base, "worktree", "add", "-q", "-b", "ra", wtA, "HEAD");
+    git(base, "worktree", "add", "-q", "-b", "rb", wtB, "HEAD");
+    writeFileSync(join(wtB, "v.txt"), "from-B\n");
+
+    // Warm slot with wtA (`manifest.dir == wtA`)
+    const warm = await p.run("reg-warm", wtA, "true");
+    const slotName = warm.prepared.dir;
+    const room = p.b.remote.room("ws", p.A, "s1");
+    const slotPath = join(room, "slots", `${slotName}.json`);
+
+    // --- Regression 2: B.prepare -> A.prepare -> B.file.put (manifest.dir is still wtA) ---
+    const prepB1 = await p.use("station_task", { key: "reg-B1", action: "prepare", command: "cat b1.bin", dir: wtB });
+    assert.equal(prepB1.dir, slotName, "B reuses warm slot");
+    const slotB1 = readJson(slotPath);
+    assert.equal(slotB1.ownerKey, "reg-B1");
+    assert.equal(slotB1.ownerDir, wtB);
+
+    const prepA1 = await p.use("station_task", { key: "reg-A1", action: "prepare", command: "true", dir: wtA });
+    assert.notEqual(prepA1.dir, slotName, "A.prepare must respect B's fresh cross-dir prepare claim");
+    assert.equal(readJson(slotPath).ownerKey, "reg-B1", "slot ownerKey unchanged");
+    assert.equal(readJson(slotPath).gen, slotB1.gen, "slot gen unchanged");
+
+    const b1Local = join(p.home, "b1.bin");
+    writeFileSync(b1Local, "b1-payload\n");
+    await p.use("station_file", { key: "reg-B1", direction: "upload", local: b1Local, path: `${slotName}/b1.bin` });
+    assert.equal(readFileSync(join(p.mirror(slotName), "b1.bin"), "utf8"), "b1-payload\n");
+    rmSync(join(p.mirror(slotName), "b1.bin"));
+
+    // --- Regression 1: A begins sync, pauses until sync + prepare leases expire, B prepares, then A's late final sync.commit is refused ---
+    // Expire reg-B1's upload & prepare lease so reg-A2 can take slotName
+    writeJson(slotPath, { ...readJson(slotPath), assignedAt: Date.now() - 40 * 60_000, uploadAt: Date.now() - 40 * 60_000 });
+    const prepA2 = await p.use("station_task", { key: "reg-A2", action: "prepare", command: "true", dir: wtA });
+    assert.equal(prepA2.dir, slotName);
+    const bA2 = await p.b.remote.handle("ws", p.A, { method: "sync.begin", session: "s1", key: "reg-A2", mirror: slotName, dir: wtA });
+    const staleBytes = Buffer.from("stale-A2\n");
+    const staleHash = blobId(staleBytes);
+    await p.b.remote.handle(
+      "ws",
+      p.A,
+      withBytes({ method: "sync.put", session: "s1", key: "reg-A2", id: bA2.id, blobs: [[staleHash, staleBytes.length, 0, staleBytes.length]] }, oneBytes(zstdCompressSync(staleBytes))),
+    );
+    // Backdate sync dir/files AND slot assignedAt so both sync and prepare leases expire
+    const syncDir = join(room, "sync", slotName);
+    const oldDate = new Date(Date.now() - 2 * 3600_000);
+    for (const entry of readdirSync(syncDir)) utimesSync(join(syncDir, entry), oldDate, oldDate);
+    utimesSync(syncDir, oldDate, oldDate);
+    writeJson(slotPath, { ...readJson(slotPath), assignedAt: Date.now() - 40 * 60_000 });
+
+    // B2 prepares and reclaims slotName with gen = N + 1 (without calling sync.begin yet)
+    const prepB2 = await p.use("station_task", { key: "reg-B2", action: "prepare", command: "true", dir: wtB });
+    assert.equal(prepB2.dir, slotName, "B2 reclaims expired slot");
+    const slotB2 = readJson(slotPath);
+    assert.equal(slotB2.ownerKey, "reg-B2");
+
+    // A2's delayed final sync.commit must be refused, preserving B2's slot gen & mirror bytes untouched
+    await assert.rejects(
+      p.b.remote.handle("ws", p.A, {
+        method: "sync.commit",
+        session: "s1",
+        key: "reg-A2",
+        id: bA2.id,
+        set: [["v.txt", staleHash, "100644"]],
+        remove: [],
+        final: true,
+      }),
+      /reassigned|slot/i,
+    );
+    const slotAfter = readJson(slotPath);
+    assert.equal(slotAfter.ownerKey, "reg-B2", "B2 ownerKey preserved");
+    assert.equal(slotAfter.gen, slotB2.gen, "B2 gen preserved");
+    assert.equal(slotAfter.runnableSyncId, null, "A2 launch authority never restored");
+    assert.equal(readFileSync(join(p.mirror(slotName), "v.txt"), "utf8"), "from-A\n", "mirror bytes untouched by stale commit");
   });
 });

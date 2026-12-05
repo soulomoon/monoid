@@ -1,0 +1,251 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "js_json"
+import "parse_claude"
+import "parse_codex"
+import "pieces"
+import "proc"
+import "station_drivers"
+
+// One text-only exchange with a model, apart from every chat's turn (sessions/regenerate-title.ts,
+// sessions/selection-intent.ts): a process of its own told the instructions and one prompt, no station's tools, its
+// live steps heard as the drivers tell them (`RuntimeEvent`: a top-level text step's text kept, a tool started noted),
+// ended at its turn's end. Runs on a wait-pool thread; nothing of it reaches the sessions actor.
+
+extern "C" fn hn_http_bytes(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, received : Ptr) -> Ptr
+
+// Why an exchange did not answer (selection-intent.ts `AttemptFailure`): `retryable`, another candidate may be tried;
+// `skip`, not another of the same profile; `timeout`, the whole request's time is spent.
+struct Attempt {
+  reason : String
+  message : String
+  retryable : Bool
+  skip : Bool
+  timeout : Bool
+}
+
+fn attempt_failed(reason : String, message : String) -> Attempt {
+  let retryable = ["auth","refused","blocked","denied","rate_limit","overloaded","model","exited"].contains(reason)
+  Attempt::{reason:reason,message:message,retryable:retryable,skip:reason != "model",timeout:false}
+}
+
+// One that never got to a turn of the model's (an open, a prompt, a request refused, a process gone): tried on another.
+fn attempt_elsewhere(reason : String, message : String) -> Attempt { Attempt::{reason:reason,message:message,retryable:true,skip:true,timeout:false} }
+
+fn attempt_timeout() -> Attempt { Attempt::{reason:"timeout",message:"timed out",retryable:false,skip:false,timeout:true} }
+
+// What an exchange's steps said (regenerate-title.ts `events`): the text of its last top-level text step, at most `most`
+// characters' worth, and whether it started a tool; `stop_at_tool`, a tool ends it at once (a title's).
+struct Heard {
+  mut said : String
+  mut text_id : String
+  mut used_tool : Bool
+  most : Int
+  stop_at_tool : Bool
+}
+
+fn Heard::step(self : Heard, step : base_codec::Json, stop : host_runtime::CancelToken) -> Unit {
+  let kind = field(step,"kind")
+  if kind == "start" && field(step,"step") == "tool" {
+    self.used_tool = true
+    if self.stop_at_tool { host_runtime::cancel(stop) }
+    return
+  }
+  let top = !(prop(step,"subagent") is Bool(true)) && (prop(step,"parent") is Null)
+  if kind == "start" && field(step,"step") == "text" && top {
+    self.text_id = field(step,"id")
+    self.said = ""
+  }
+  if kind == "delta" && field(step,"field") == "text" && field(step,"id") == self.text_id && self.said.length() < self.most {
+    self.said = self.said + field(step,"text")
+  }
+}
+
+// How an exchange ended, as its driver tells it (`turnEnded`): its answer, or why not.
+fn ended(heard : Heard, outcome : Result[Unit,String], timed_out : Bool) -> Result[String,Attempt] {
+  if timed_out { return Err(attempt_timeout()) }
+  match outcome {
+    Err(e) if heard.used_tool && heard.stop_at_tool => Err(attempt_failed("used_tool",e))
+    Err(e) => {
+      let reason = parse_claude::classify_result(e)
+      Err(attempt_failed(if reason == "" || reason == "other" { "exited" } else { reason },e))
+    }
+    Ok(_) if heard.used_tool => Err(Attempt::{reason:"used_tool",message:"helper attempted to call a tool",retryable:true,skip:true,timeout:false})
+    Ok(_) => Ok(heard.said)
+  }
+}
+
+// A Claude Code or ACP (Antigravity CLI) process run as a turn's is (runner.pion `run_child`), its reports kept here: the
+// live steps heard, the rest let go. `deadline_us`: when the whole request's time is spent.
+fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : String, data : String, key : String, model : String, effort : String, instructions : String, text : String, heard : Heard, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
+  let opened_s : Result[host_runtime::Mailbox[Request],String] = host_runtime::Mailbox::new(256)
+  let opened_e : Result[host_runtime::Mailbox[host_http::Publication],String] = host_runtime::Mailbox::new(256)
+  let opened_i : Result[host_runtime::Mailbox[String],String] = host_runtime::Mailbox::new(1)
+  let (sessions,events,inbox) = match (opened_s,opened_e,opened_i) {
+    (Ok(a),Ok(b),Ok(c)) => (a,b,c)
+    (a,b,c) => {
+      // (those made let go: their wakes are descriptors)
+      match a { Ok(m) => m.release(w); Err(_) => () }
+      match b { Ok(m) => m.release(w); Err(_) => () }
+      match c { Ok(m) => m.release(w); Err(_) => () }
+      return Err(attempt_elsewhere("open","cannot open the helper's mailboxes"))
+    }
+  }
+  let stop = host_runtime::CancelToken::new()
+  let input = RunnerInput::{compact:false,resume:"",mcp_url:"",credential:"",profile_home:home,model:model,effort:effort,instructions:instructions,data:data,key:key,turn:key,inbox:inbox,sessions:sessions,events:events,stop:stop}
+  let finished = AtomicInt::new(0)
+  let timed = AtomicInt::new(0)
+  let told : Channel[(String,String,Bool)] = Channel::new(1)
+  let most = heard.most
+  let stop_at_tool = heard.stop_at_tool
+  let mut outcome : Result[Unit,String] = Err("not run")
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let mine = Heard::{said:"",text_id:"",used_tool:false,most:most,stop_at_tool:stop_at_tool}
+      while true {
+        match sessions.recv_timeout(50L) {
+          Ok(Some(LiveEvent(_,step))) => match base_codec::json_parse(step) { Ok(j) => mine.step(prop(j,"event"),stop); Err(_) => () }
+          Ok(Some(_)) => ()
+          Ok(None) => break
+          Err(_) => if finished.load() != 0 { break }
+        }
+        while true { match events.try_recv() { Ok(Some(_)) => (); _ => break } }
+        if finished.load() == 0 && timed.load() == 0 && (clock_monotonic_us() > deadline_us || host_runtime::cancelled(station)) { let _ = timed.fetch_add(1); host_runtime::cancel(stop) }
+      }
+      let _ = told.send((mine.said,mine.text_id,mine.used_tool))
+    })
+    outcome = run_child(w,spec,user_line(text),stop,input)
+    let _ = finished.fetch_add(1)
+  })
+  sessions.stop()
+  events.stop()
+  inbox.stop()
+  sessions.release(w)
+  events.release(w)
+  inbox.release(w)
+  match told.recv() { Some((said,id,tool)) => { heard.said = said; heard.text_id = id; heard.used_tool = tool }; None => () }
+  ended(heard,outcome,timed.load() != 0)
+}
+
+// A Codex app-server of the exchange's own (codex.ts: a thread started with the text-only settings, one turn on it), its
+// notifications heard as the Codex driver tells them (parse_codex `events`).
+fn exchange_codex(w : World, spec : station_drivers::DriverLaunchSpec, text : String, heard : Heard, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
+  let argv = [spec.program]
+  for a in spec.args { argv.push(a) }
+  let env : Map[String,String] = Map::new()
+  for pair in spec.env { let (k,v) = pair; env.set(k,v) }
+  let stop = host_runtime::CancelToken::new()
+  let options = match base_codec::json_parse(spec.mcp_config_json.unwrap_or("{}")) { Ok(Obj(fields)) => fields; _ => [] }
+  let mut answer : Result[String,Attempt] = Err(attempt_elsewhere("closed","Codex app-server closed"))
+  let ran = host_runtime::with_child(w,argv,proc::SpawnOptions::{..proc::spawn_options(),cwd:spec.cwd,env_set:env,clear_env:true},fn(child : proc::Child) -> Result[Unit,String] {
+    let send = fn(id : Int, method : String, params : base_codec::Json) -> Result[Unit,String] {
+      write_line(w,child,CodexRequest::{id:Some(id),method:method,params:params}.to_json()+"\n")
+    }
+    send(1,"initialize",base_codec::json_obj([("clientInfo",base_codec::json_obj([("name",base_codec::json_str("stillfail")),("version",base_codec::json_str("1"))]))]))?
+    let parts = pieces::Pieces::new()
+    let live = parse_codex::Live::new()
+    while true {
+      if clock_monotonic_us() > deadline_us || host_runtime::cancelled(station) { answer = Err(attempt_timeout()); return Ok(()) }
+      if host_runtime::cancelled(stop) { answer = Err(attempt_failed("used_tool","helper attempted to call a tool")); return Ok(()) }
+      let _ = proc::child_read_stderr_timeout(w,child,65536,0)?
+      let bytes = match proc::child_read_stdout_timeout(w,child,16384,50)? {
+        Data(b) => b
+        Timeout => continue
+        Eof => { answer = Err(attempt_elsewhere("closed","Codex app-server disconnected")); return Ok(()) }
+      }
+      for raw in parts.lines(bytes) {
+        if raw.length() > 1048576 { answer = Err(attempt_failed("other","oversized Codex reply")); return Ok(()) }
+        let frame = match base_codec::json_parse(raw.to_string()) { Ok(f) => f; Err(_) => continue }
+        let method = field(frame,"method")
+        let id = match prop(frame,"id") { Num(n,_) => n.to_int(); _ => -1 }
+        if method != "" && id >= 0 {
+          // (the helper has no tools: whatever the app-server asks of it is refused)
+          let failure = RpcFailure::{jsonrpc:"2.0",id:prop(frame,"id"),error:RpcError::{code:-32601,message:"unsupported app-server request"}}
+          write_line(w,child,failure.to_json()+"\n")?
+          continue
+        }
+        if method == "" {
+          if !matches_null(prop(frame,"error")) { answer = Err(attempt_elsewhere("open",field(prop(frame,"error"),"message"))); return Ok(()) }
+          if id == 1 {
+            write_line(w,child,CodexRequest::{id:None,method:"initialized",params:base_codec::json_obj([])}.to_json()+"\n")?
+            send(2,"thread/start",base_codec::json_obj(options))?
+          } else if id == 2 {
+            let tid = field(prop(prop(frame,"result"),"thread"),"id")
+            if tid == "" { answer = Err(attempt_elsewhere("open","Codex could not open its thread")); return Ok(()) }
+            let input = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(text))])])
+            send(3,"turn/start",base_codec::json_obj([("threadId",base_codec::json_str(tid)),("input",input)]))?
+          }
+          continue
+        }
+        let params = match js_json::parse(base_codec::json_stringify(prop(frame,"params"))) { Ok(p) => p; Err(_) => continue }
+        for ev in parse_codex::events(live,method,params) {
+          let e = match base_codec::json_parse(js_json::stringify(ev)) { Ok(j) => j; Err(_) => continue }
+          match field(e,"type") {
+            "live" => heard.step(prop(e,"event"),stop)
+            "turnEnded" => {
+              let o = prop(e,"outcome")
+              answer = match field(o,"kind") {
+                "completed" => ended(heard,Ok(()),false)
+                "failed" => Err(attempt_failed(field(o,"reason"),field(o,"message")))
+                other => Err(Attempt::{reason:other,message:"turn ended " + other,retryable:false,skip:false,timeout:false})
+              }
+              return Ok(())
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    Ok(())
+  })
+  match ran { Err(e) if answer.is_err() => match answer { Err(a) if a.reason == "closed" => Err(attempt_elsewhere("open",e)); _ => answer }; _ => answer }
+}
+
+// A keyed profile's chat completion (title-completion.ts `completeTitle`): the profile's own endpoint and key, no tools,
+// the answer's first choice's text.
+struct Completion {
+  endpoint : String
+  key : String
+  model : String
+  headers : Array[(String,String)]
+}
+
+fn complete_text(w : World, c : Completion, instructions : String, input : String, max_tokens : Int, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
+  let lines = StringBuilder()
+  for h in c.headers {
+    let (k,v) = h
+    if (k + v).contains("\r") || (k + v).contains("\n") { return Err(attempt_elsewhere("api","invalid header")) }
+    lines.write_string(k + ": " + v + "\n")
+  }
+  lines.write_string("content-type: application/json\n")
+  if c.key != "" { lines.write_string("authorization: Bearer " + c.key + "\n") }
+  let messages = base_codec::json_arr([
+    base_codec::json_obj([("role",base_codec::json_str("system")),("content",base_codec::json_str(instructions))]),
+    base_codec::json_obj([("role",base_codec::json_str("user")),("content",base_codec::json_str(input))]),
+  ])
+  let body = base_codec::json_stringify(base_codec::json_obj([("model",base_codec::json_str(c.model)),("stream",base_codec::json_bool(false)),("max_tokens",base_codec::json_int(max_tokens)),("messages",messages)])).to_bytes()
+  let left = ((deadline_us - clock_monotonic_us()) / 1000L).to_int()
+  if left <= 0 { return Err(attempt_timeout()) }
+  // (the request given up as the station stops)
+  if host_runtime::cancelled(station) { return Err(attempt_timeout()) }
+  let wake = host_runtime::subscribe(station)
+  if wake < 0 { return Err(attempt_elsewhere("api","cannot watch the request")) }
+  let out = ptr_alloc(8L)
+  let raw = hn_http_bytes("POST".as_cstr(),c.endpoint.as_cstr(),lines.to_string().as_cstr(),bytes_data_ptr(body),body.length(),wake,left,256000,out,ptr_offset(out,4L))
+  let _ = body.length()
+  host_runtime::unsubscribe(w,station,wake)
+  if ptr_is_null(raw) { ptr_free(out); return Err(if host_runtime::cancelled(station) { attempt_timeout() } else { attempt_elsewhere("api","title completion failed") }) }
+  let status = ptr_read_i32(out,0L)
+  let text = bytes_from_ptr(raw,ptr_read_i32(out,4L)).to_string()
+  ptr_free(out)
+  ptr_free(raw)
+  if status < 200 || status > 299 { return Err(attempt_elsewhere("api","title completion failed")) }
+  let answer = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return Err(attempt_elsewhere("api","title completion missing")) }
+  let message = match prop(answer,"choices") { Arr(xs) if xs.length() > 0 => prop(xs[0],"message"); _ => base_codec::json_null() }
+  match (prop(message,"content"),prop(message,"tool_calls")) {
+    (Str(s),Arr(calls)) if calls.length() == 0 => Ok(s)
+    (Str(s),Null) => Ok(s)
+    _ => Err(attempt_elsewhere("api","title completion missing"))
+  }
+}

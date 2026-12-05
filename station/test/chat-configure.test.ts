@@ -8,6 +8,14 @@ import { LIST, listForPeer } from "../src/sessions/others.ts";
 import { MANUAL } from "../src/store/rows.ts";
 import { stationLang, tr } from "../src/ops/i18n.ts";
 import { Rig, settle } from "./hub-fakes.ts";
+import { codeProblems } from "./notice-code-check.ts";
+
+/// The station's notices of a chat kept with their codes, and what is wrong with each (nothing).
+const coded = (r: Rig, thread: number) => {
+  const said = r.store.entriesBefore(thread, null, 20).filter((e) => e.authorKind === "station" && e.noticeCode);
+  for (const e of said) assert.deepEqual(codeProblems(e.noticeCode, e.text!), []);
+  return said.map((e) => e.noticeCode);
+};
 
 const withModels = (r: Rig) => {
   r.raw.profiles = [
@@ -134,7 +142,7 @@ test("chat_configure inspects and updates a chat on another station and refuses 
 
     // Cross-workspace writable shared chat cannot be configured locally or via peer.
     const [foreign] = await newSession(near.hub, web({ ws: "other", model: "claude-sonnet-4-6" }));
-    near.store.setChatShare(foreign, [{ workspace: "w", name: "W" }], true, "ada@example.com");
+    near.store.setChatShare(foreign, [{ workspace: "w", name: "W" }], true, "ada@example.com", near.store.shareCandidates(foreign)[0]?.id ?? null);
     const foreignLink = near.hub.link(foreign)!;
     assert.match(await near.refused(caller, "chat_configure", { chat: foreignLink, model: "claude-opus-4-6" }), /another workspace/);
     await assert.rejects(configureForPeer(near.hub, { chat: foreignLink, change: { model: "claude-opus-4-6" } }, "w"), /another workspace/);
@@ -236,6 +244,7 @@ test("chat_configure reports led/leader, adopts user chats, transfers ownership,
     // Station notice posted in target chat.
     const msgsAfterAdopt = r.store.messagesBefore(childThread.id, null, 20);
     assert.ok(msgsAfterAdopt.some((m) => m.authorKind === "station" && m.text.includes("Lead A")));
+    assert.deepEqual(coded(r, childThread.id).at(-1), { key: "station.session.adoptedByAgent", args: { from: "Lead A" } });
 
     // Idempotent adopt by the same leader: no-op, no extra notice.
     const countBeforeRepeat = msgsAfterAdopt.length;
@@ -282,6 +291,7 @@ test("chat_configure reports led/leader, adopts user chats, transfers ownership,
 
     const msgsAfterRelease = r.store.messagesBefore(childThread.id, null, 20);
     assert.ok(msgsAfterRelease.some((m) => m.authorKind === "station" && m.text.includes("Lead B") && (m.text.includes("Handed over") || m.text.includes("放权"))));
+    assert.deepEqual(coded(r, childThread.id).at(-1), { key: "station.session.handedToPerson", args: { from: "Lead B" } });
 
     // Idempotent repeat release: no-op, no extra notice.
     const repeatRelease = JSON.parse(await r.call(leadB, "chat_configure", { chat: child, for: "person" }));
@@ -323,11 +333,13 @@ test("chat_configure names the leader in its notices by its chat's title, never 
     await near.call(leader, "chat_configure", { chat: child, for: "me" });
     assert.deepEqual(notices(near, childThread.id).filter((t) => t.includes(leader)), []);
     assert.ok(notices(near, childThread.id).some((t) => t.includes(named("Invar 差距评估"))), notices(near, childThread.id).join("\n"));
+    assert.deepEqual(coded(near, childThread.id).at(-1), { key: "station.session.adoptedByAgent", args: { from: "Invar 差距评估" } });
     // On another station, by the title it sent.
     const [remote, remoteThread] = await newSession(far.hub, web({ ws: "w" }));
     await near.call(leader, "chat_configure", { chat: far.hub.link(remote)!, for: "me" });
     assert.equal(far.store.openerOf(remote)!.openerTitle, "Invar 差距评估");
     assert.ok(notices(far, remoteThread.id).some((t) => t.includes(named("Invar 差距评估"))), notices(far, remoteThread.id).join("\n"));
+    assert.deepEqual(coded(far, remoteThread.id).at(-1), { key: "station.session.adoptedByAgent", args: { from: "Invar 差距评估" } });
     // A leader nobody titled yet: as an untitled chat is called, here and there.
     const [untitled, untitledThread] = await newSession(near.hub, web({ ws: "w" }));
     near.store.setTitle(untitled, null);
@@ -341,6 +353,10 @@ test("chat_configure names the leader in its notices by its chat's title, never 
       assert.ok(said.some((t) => t.includes(named(word))), said.join("\n"));
       assert.deepEqual(said.filter((t) => t.includes(untitled)), []);
     }
+    // (an untitled leader is the station's word for one as a code, said in each reader's language)
+    const untitledFrom = { key: "station.session.adoptedByAgent", args: { from: { key: "station.chat.untitled" } } };
+    assert.deepEqual(coded(near, child2Thread.id).at(-1), untitledFrom);
+    assert.deepEqual(coded(far, remote2Thread.id).at(-1), untitledFrom);
   } finally {
     await near.close();
     await far.close();

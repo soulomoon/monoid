@@ -81,6 +81,7 @@ function makeDummyDerive() {
 const DRIVER_MAIN_PION = `// Temporary native Pion driver for parity-w28a.test.mjs
 import "base_codec"
 import "effect"
+import "present"
 import "protocol"
 import "shell"
 import "sql"
@@ -166,7 +167,7 @@ fn op_stations_merged(world : World, args : base_codec::Json) -> base_codec::Jso
     sql::SqlResult::Ok(v) => v
     sql::SqlResult::Err(e) => return base_codec::json_obj([("error", base_codec::json_str(e.to_string()))])
   }
-  let profiles_view = match views::project_profiles(db, ws) {
+  let profiles_view = match views::project_profiles(db, ws, present::fm_served) {
     sql::SqlResult::Ok(v) => v
     sql::SqlResult::Err(e) => return base_codec::json_obj([("error", base_codec::json_str(e.to_string()))])
   }
@@ -213,6 +214,7 @@ fn op_safe_mode_corrupt(world : World, args : base_codec::Json) -> base_codec::J
     device_kind: kind,
     device_sign_key: Some("ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     personal_standing: "member",
+    personal_unbound: false,
     signer_unsaid: false,
     no_device_answered: false,
     rebound_admins: [],
@@ -365,6 +367,8 @@ fn op_runtime_topics(world : World, _args : base_codec::Json) -> base_codec::Jso
         vault: "v-1",
         vault_name: "Personal",
         device: "dev-ask-1",
+        sub: None,
+        box: None,
         device_text: "MacBook Pro · still.fail",
         device_code: Some("XYZ-789"),
         owner_name: Some("Alice"),
@@ -646,10 +650,14 @@ protocol = { path = "${ccPkgs}/protocol" }
 core_abi = { path = "${ccPkgs}/core_abi" }
 views = { path = "${ccPkgs}/views" }
 sync = { path = "${ccPkgs}/sync" }
+i18n = { path = "${ccPkgs}/i18n" }
+vault_core = { path = "${ccPkgs}/vault" }
+present = { path = "${ccPkgs}/present" }
 
 [dependencies]
 base_codec = { workspace = true }
 effect = { workspace = true }
+present = { workspace = true }
 protocol = { workspace = true }
 shell = { workspace = true }
 sql = { workspace = true }

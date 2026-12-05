@@ -1,0 +1,612 @@
+// Remote room/mirror adoption and adopted task reconciliation.
+
+import "base_codec"
+
+import "nodepath"
+
+import "station_common"
+
+/// Scans `<data>/remote/sessions/*` and `<room>/mirrors/*` on startup to adopt rooms & mirrors
+/// created before a station restart so `sweep` and `remote_budget` govern them.
+/// - When `latest_in_checked` truncates past `latest_limit`, preserves the room/mirror (`last_used_at = now_ms`,
+///   aligned with TS `Infinity`) rather than falling back to a stale directory mtime.
+/// - Cross-checks `self.jobs` for any active `remote_*` job whose `cwd` lies inside a room or mirror
+///   so live remote work is never evicted.
+pub fn RemoteManager::adopt_existing(
+  self : RemoteManager,
+  now_ms : Int64,
+  latest_limit : Int = 4096,
+) -> Int {
+  let sessions_root = nodepath::join(self.fs.sep, [self.root, "sessions"])
+  let dirs = match (self.fs.read_dir)(sessions_root) {
+    Some(ds) => ds
+    None => return 0
+  }
+  let mut count = 0
+  for i in 0..<dirs.length() {
+    let rid = dirs[i]
+    if station_common::str_has_prefix(rid, ".") || is_stray_tombstone_name(rid) {
+      continue
+    }
+    let room_dir = nodepath::join(self.fs.sep, [sessions_root, rid])
+    let st = match (self.fs.lstat)(room_dir) {
+      Some(s) => s
+      None => continue
+    }
+    if !st.is_dir() || st.is_symlink() {
+      continue
+    }
+    let live_in_room = self.path_has_live_remote_job(room_dir)
+    let last_used = if live_in_room {
+      now_ms
+    } else {
+      match latest_in_checked(self.fs, room_dir, latest_limit) {
+        LatestInStatus::Found(ts) => ts
+        LatestInStatus::Truncated => now_ms
+        LatestInStatus::Empty => if st.mtime_ms > 0.to_int64() { st.mtime_ms } else { now_ms }
+      }
+    }
+    if !self.rooms.contains(rid) {
+      let work_dir = nodepath::join(self.fs.sep, [room_dir, "work"])
+      self.rooms.set(
+        rid,
+        RemoteRoomRecord::{
+          room_id: rid,
+          workspace: "",
+          source_station: "",
+          source_session: "",
+          work_dir: work_dir,
+          last_used_at: last_used,
+          closed: false,
+        },
+      )
+      self.room_ids.push(rid)
+      count = count + 1
+    } else if live_in_room {
+      match self.rooms.get(rid) {
+        Some(r) => r.last_used_at = now_ms
+        None => ()
+      }
+    }
+    let mirrors_dir = nodepath::join(self.fs.sep, [room_dir, "mirrors"])
+    match (self.fs.read_dir)(mirrors_dir) {
+      Some(mnames) => {
+        // Pass 1: Node/MB standard layout (`<room>/mirrors/<mname>.json` + `<room>/work/<mname>`).
+        for mi in 0..<mnames.length() {
+          let entry = mnames[mi]
+          if station_common::str_has_prefix(entry, ".") || is_stray_tombstone_name(entry) || !entry.ends_with(".json") {
+            continue
+          }
+          let epath = nodepath::join(self.fs.sep, [mirrors_dir, entry])
+          let est = match (self.fs.lstat)(epath) {
+            Some(s) => s
+            None => continue
+          }
+          if !est.is_file() || est.is_symlink() {
+            continue
+          }
+          let mname = station_common::slice_bytes_str(entry.to_bytes(), 0, entry.length() - 5)
+          if !is_valid_mirror_name(mname) {
+            continue
+          }
+          let mpath = nodepath::join(self.fs.sep, [room_dir, "work", mname])
+          let mut live_in_mirror = false
+          let mut m_used = if est.mtime_ms > 0.to_int64() { est.mtime_ms } else { now_ms }
+          match (self.fs.lstat)(mpath) {
+            Some(wst) => {
+              if wst.is_symlink() {
+                continue
+              }
+              if wst.is_dir() {
+                live_in_mirror = self.path_has_live_remote_job(mpath)
+                m_used = if live_in_mirror {
+                  now_ms
+                } else {
+                  match latest_in_checked(self.fs, mpath, latest_limit) {
+                    LatestInStatus::Found(ts) => ts
+                    LatestInStatus::Truncated => now_ms
+                    LatestInStatus::Empty => if wst.mtime_ms > 0.to_int64() {
+                      wst.mtime_ms
+                    } else if est.mtime_ms > 0.to_int64() {
+                      est.mtime_ms
+                    } else {
+                      now_ms
+                    }
+                  }
+                }
+              }
+            }
+            None => ()
+          }
+          let mk = mirror_compound_key(rid, mname)
+          if !self.mirrors_map.contains(mk) {
+            self.mirrors_map.set(
+              mk,
+              MirrorRecord::{
+                name: mname,
+                room_id: rid,
+                path: mpath,
+                state: if live_in_mirror { MirrorState::InUse } else { MirrorState::Idle },
+                active_task: None,
+                last_used_at: m_used,
+                bytes: 0.to_int64(),
+                manifest_hash: "",
+              },
+            )
+            self.mirror_keys.push(mk)
+          } else if live_in_mirror {
+            match self.mirrors_map.get(mk) {
+              Some(m) => {
+                m.state = MirrorState::InUse
+                m.last_used_at = now_ms
+              }
+              None => ()
+            }
+          }
+        }
+        // Pass 2: Legacy directory fallback (`<room>/mirrors/<mname>/`) when not already registered.
+        for mi in 0..<mnames.length() {
+          let mname = mnames[mi]
+          if station_common::str_has_prefix(mname, ".") || is_stray_tombstone_name(mname) || mname.ends_with(".json") {
+            continue
+          }
+          if !is_valid_mirror_name(mname) {
+            continue
+          }
+          let mpath = nodepath::join(self.fs.sep, [mirrors_dir, mname])
+          let mst = match (self.fs.lstat)(mpath) {
+            Some(s) => s
+            None => continue
+          }
+          if !mst.is_dir() || mst.is_symlink() {
+            continue
+          }
+          let mk = mirror_compound_key(rid, mname)
+          let live_in_mirror = self.path_has_live_remote_job(mpath)
+          if !self.mirrors_map.contains(mk) {
+            let m_used = if live_in_mirror {
+              now_ms
+            } else {
+              match latest_in_checked(self.fs, mpath, latest_limit) {
+                LatestInStatus::Found(ts) => ts
+                LatestInStatus::Truncated => now_ms
+                LatestInStatus::Empty => if mst.mtime_ms > 0.to_int64() { mst.mtime_ms } else { now_ms }
+              }
+            }
+            self.mirrors_map.set(
+              mk,
+              MirrorRecord::{
+                name: mname,
+                room_id: rid,
+                path: mpath,
+                state: if live_in_mirror { MirrorState::InUse } else { MirrorState::Idle },
+                active_task: None,
+                last_used_at: m_used,
+                bytes: 0.to_int64(),
+                manifest_hash: "",
+              },
+            )
+            self.mirror_keys.push(mk)
+          } else if live_in_mirror {
+            match self.mirrors_map.get(mk) {
+              Some(m) => {
+                m.state = MirrorState::InUse
+                m.last_used_at = now_ms
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  count
+}
+
+fn remote_task_state_from_str(s : String) -> RemoteTaskState {
+  if s == "prepared" {
+    RemoteTaskState::Prepared
+  } else if s == "syncing" {
+    RemoteTaskState::Syncing
+  } else if s == "queued" {
+    RemoteTaskState::Queued
+  } else if s == "running" {
+    RemoteTaskState::Running
+  } else if s == "stopping" {
+    RemoteTaskState::Stopping
+  } else if s == "exited" {
+    RemoteTaskState::Exited
+  } else if s == "stopped" {
+    RemoteTaskState::Stopped
+  } else if s == "released" {
+    RemoteTaskState::Released
+  } else {
+    RemoteTaskState::Failed
+  }
+}
+
+fn RemoteManager::finalize_orphan_mirror(self : RemoteManager, task : RemoteTaskRecord) -> Unit {
+  let keep_pending = match task.state {
+    RemoteTaskState::Exited | RemoteTaskState::Failed => !task.collected && task.mirror_name is Some(_)
+    _ => false
+  }
+  if keep_pending {
+    task.pending_results = true
+    match task.mirror_name {
+      Some(mname) => {
+        let mk = mirror_compound_key(task.room_id, mname)
+        match self.mirrors_map.get(mk) {
+          Some(m) => {
+            self.invalidate_mirror_sync(task.room_id, mname)
+            m.state = MirrorState::PendingRelease
+            m.active_task = Some(task.task_id)
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  } else {
+    self.release_task_mirror_idle(task)
+  }
+}
+
+fn RemoteManager::release_task_mirror_idle(self : RemoteManager, task : RemoteTaskRecord) -> Unit {
+  match task.mirror_name {
+    Some(mname) => {
+      let mk = mirror_compound_key(task.room_id, mname)
+      match self.mirrors_map.get(mk) {
+        Some(m) => {
+          if match m.active_task {
+            Some(ak) => ak == task.task_id
+            None => false
+          } {
+            self.invalidate_mirror_sync(task.room_id, mname)
+            m.state = MirrorState::Idle
+            m.active_task = None
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn is_safe_adopt_component(name : String) -> Bool {
+  if name.length() == 0 || name == "." || name == ".." || station_common::str_has_prefix(name, ".") {
+    return false
+  }
+  let bs = name.to_bytes()
+  for i in 0..<bs.length() {
+    let c = bs[i].to_int()
+    if c == 47 || c == 92 || c == 0 {
+      return false
+    }
+  }
+  true
+}
+
+fn path_has_dotdot(p : String) -> Bool {
+  let mut start = 0
+  let bs = p.to_bytes()
+  let n = bs.length()
+  for i in 0..<(n + 1) {
+    if i == n || bs[i].to_int() == 47 || bs[i].to_int() == 92 {
+      if i - start == 2 && bs[start].to_int() == 46 && bs[start + 1].to_int() == 46 {
+        return true
+      }
+      start = i + 1
+    }
+  }
+  false
+}
+
+fn validate_adopted_log_path(
+  fs : FsPort,
+  allowed_roots : Array[String],
+  raw_path : String,
+) -> Option[String] {
+  if raw_path.length() == 0 || path_has_dotdot(raw_path) {
+    return None
+  }
+  let mut inside = false
+  for i in 0..<allowed_roots.length() {
+    let r = allowed_roots[i]
+    let prefix = if r.ends_with(fs.sep) { r } else { r + fs.sep }
+    if station_common::str_has_prefix(raw_path, prefix) {
+      inside = true
+      break
+    }
+  }
+  if !inside {
+    return None
+  }
+  match (fs.lstat)(raw_path) {
+    Some(st) if !st.is_symlink() && st.is_file() => Some(raw_path)
+    _ => None
+  }
+}
+
+fn parse_exit_code_file(fs : FsPort, path : String) -> Option[Int] {
+  match (fs.lstat)(path) {
+    Some(st) if !st.is_symlink() && st.is_file() => {
+      match (fs.read_file)(path) {
+        Some(raw) => {
+          let trimmed = raw.trim().to_string()
+          if trimmed.length() == 0 {
+            return None
+          }
+          match base_codec::json_parse(trimmed) {
+            base_codec::JsonParseResult::Ok(base_codec::Json::Num(d, _)) => Some(d.to_int())
+            _ => None
+          }
+        }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn RemoteManager::ensure_adopted_mirror(
+  self : RemoteManager,
+  room : RemoteRoomRecord,
+  mname : String,
+  task_id : String,
+  task_state : RemoteTaskState,
+  pending_results : Bool,
+  now_ms : Int64,
+) -> Unit {
+  if !is_valid_mirror_name(mname) {
+    return
+  }
+  let mpath = nodepath::join(self.fs.sep, [room.work_dir, mname])
+  match (self.fs.lstat)(mpath) {
+    Some(st) if st.is_symlink() => return
+    _ => ()
+  }
+  let is_live = match task_state {
+    RemoteTaskState::Running | RemoteTaskState::Stopping | RemoteTaskState::Queued => true
+    _ => false
+  }
+  let is_terminal = remote_task_is_done(task_state)
+  let mk = mirror_compound_key(room.room_id, mname)
+  match self.mirrors_map.get(mk) {
+    Some(m) => {
+      if is_live {
+        m.state = MirrorState::InUse
+        m.active_task = Some(task_id)
+        m.last_used_at = now_ms
+      } else if pending_results {
+        match m.state {
+          MirrorState::Idle => {
+            m.state = MirrorState::PendingRelease
+            m.active_task = Some(task_id)
+          }
+          _ => ()
+        }
+      }
+    }
+    None => {
+      if is_terminal && !pending_results && !(self.fs.exists)(mpath) {
+        return
+      }
+      let mstate = if is_live {
+        MirrorState::InUse
+      } else if pending_results {
+        MirrorState::PendingRelease
+      } else {
+        MirrorState::Idle
+      }
+      let active = if is_live || pending_results { Some(task_id) } else { None }
+      self.mirrors_map.set(
+        mk,
+        MirrorRecord::{
+          name: mname,
+          room_id: room.room_id,
+          path: mpath,
+          state: mstate,
+          active_task: active,
+          last_used_at: now_ms,
+          bytes: 0.to_int64(),
+          manifest_hash: "",
+        },
+      )
+      self.mirror_keys.push(mk)
+    }
+  }
+}
+
+/// Unified handover reconciliation order (Pass 1 `task.json` & Pass 2 `meta.json`):
+/// 1. Live in-memory `self.jobs.get(lookup_jid)` (if up -> preserve; if terminal -> hold as fallback).
+/// 2. SQLite `jobs` via `lookup_job(lookup_jid)` for ALL states when not live (including `Prepared`/`Syncing`);
+///    SQLite terminal state takes precedence over `relaunch()`'s terminal `Failed` fallback and over exit files.
+/// 3. Exit file `<jobs_dir>/exit/<lookup_jid>` when still unresolved.
+/// 4. Zombie fallback (only when `!db_err`): `Running`/`Stopping` or (`Queued` with `job_id is Some(_)`) ->
+///    `Failed` with `job_id = Some(lookup_jid)` and `ended_at = Some(now_ms)`; `Queued` with `job_id is None`
+///    and `Prepared`/`Syncing` are preserved intact.
+/// Returns `(state, job_id, exit_code, ended_at, should_persist, became_terminal, db_err)`.
+fn RemoteManager::reconcile_adopted_task_state(
+  self : RemoteManager,
+  task_id : String,
+  default_jid : String,
+  state : RemoteTaskState,
+  job_id : Option[String],
+  exit_code : Option[Int],
+  ended_at : Option[Int64],
+  now_ms : Int64,
+  lookup_job : Option[(String) -> Result[Option[(String, Option[Int], Option[Int64])], String]],
+) -> (RemoteTaskState, Option[String], Option[Int], Option[Int64], Bool, Bool, Bool) {
+  // R2-P2-2: Already-released tasks stay `Released` untouched (never regress to `Exited` or re-lock).
+  match state {
+    RemoteTaskState::Released => {
+      match job_id {
+        Some(jid) => self.job_to_task.set(jid, task_id)
+        None => ()
+      }
+      return (RemoteTaskState::Released, job_id, exit_code, ended_at, false, false, false)
+    }
+    _ => ()
+  }
+  let was_non_terminal = match state {
+    RemoteTaskState::Prepared | RemoteTaskState::Syncing | RemoteTaskState::Queued | RemoteTaskState::Running | RemoteTaskState::Stopping => true
+    _ => false
+  }
+  let mut st = state
+  let mut jid_opt = job_id
+  let mut ec = exit_code
+  let mut ended = ended_at
+  let lookup_jid = jid_opt.unwrap_or(default_jid)
+  let mut has_live_job = false
+  let mut resolved_terminal = false
+  let mut db_err = false
+  let mut mem_terminal : Option[JobRecord] = None
+
+  // Step 1: Check live in-memory `self.jobs.get(lookup_jid)`.
+  match self.jobs.get(lookup_jid) {
+    Some(j) => {
+      if job_state_is_up(j.state) {
+        jid_opt = Some(lookup_jid)
+        self.job_to_task.set(lookup_jid, task_id)
+        st = match j.state {
+          JobState::Running => RemoteTaskState::Running
+          JobState::Stopping => RemoteTaskState::Stopping
+          _ => RemoteTaskState::Queued
+        }
+        has_live_job = true
+      } else {
+        mem_terminal = Some(j)
+      }
+    }
+    None => ()
+  }
+
+  // Step 2: When not live, query SQLite `jobs` (even for `Prepared`/`Syncing` — Node `task.json`
+  // omits `state`/`job_id`, and SQLite terminal beats `relaunch()`'s fallback `Failed` & exit files).
+  if !has_live_job {
+    match lookup_job {
+      Some(f) => {
+        match f(lookup_jid) {
+          Ok(Some((jst, jec, jended))) => {
+            if jst == "exited" || jst == "stopped" || jst == "failed" {
+              st = if jst == "exited" {
+                RemoteTaskState::Exited
+              } else if jst == "stopped" {
+                RemoteTaskState::Stopped
+              } else {
+                RemoteTaskState::Failed
+              }
+              if jec is Some(_) {
+                ec = jec
+              }
+              if jended is Some(_) {
+                ended = jended
+              }
+              jid_opt = Some(lookup_jid)
+              self.job_to_task.set(lookup_jid, task_id)
+              // R2-P1-2: Keep any in-memory `JobRecord` in `self.jobs` 100% in sync with SQLite
+              // so wire (`task.get`/`task.list`) and `on_task_changed` never serve or write back stale `Failed`.
+              match self.jobs.get(lookup_jid) {
+                Some(j) => {
+                  j.state = if jst == "exited" {
+                    JobState::Exited
+                  } else if jst == "stopped" {
+                    JobState::Stopped
+                  } else {
+                    JobState::Failed
+                  }
+                  j.pgid = None
+                  j.exit_code = ec
+                  j.ended_at = ended
+                }
+                None => ()
+              }
+              resolved_terminal = true
+            }
+          }
+          Ok(None) => ()
+          Err(_) => db_err = true
+        }
+      }
+      None => ()
+    }
+    if !resolved_terminal {
+      match mem_terminal {
+        Some(j) => {
+          st = match j.state {
+            JobState::Exited => RemoteTaskState::Exited
+            JobState::Stopped => RemoteTaskState::Stopped
+            _ => RemoteTaskState::Failed
+          }
+          ec = j.exit_code
+          ended = j.ended_at
+          jid_opt = Some(lookup_jid)
+          self.job_to_task.set(lookup_jid, task_id)
+          resolved_terminal = true
+        }
+        None => ()
+      }
+    }
+  }
+
+  // Step 3: Check exit file `<jobs_dir>/exit/<lookup_jid>` when still unresolved.
+  if !has_live_job && !resolved_terminal {
+    if is_safe_adopt_component(lookup_jid) {
+      let exit_file = nodepath::join(self.fs.sep, [self.jobs.jobs_dir, "exit", lookup_jid])
+      match parse_exit_code_file(self.fs, exit_file) {
+        Some(code) => {
+          ec = Some(code)
+          jid_opt = Some(lookup_jid)
+          self.job_to_task.set(lookup_jid, task_id)
+          match st {
+            RemoteTaskState::Prepared | RemoteTaskState::Syncing | RemoteTaskState::Queued | RemoteTaskState::Running | RemoteTaskState::Stopping => {
+              st = RemoteTaskState::Exited
+            }
+            _ => ()
+          }
+          if ended is None {
+            ended = Some(now_ms)
+          }
+          resolved_terminal = true
+        }
+        None => ()
+      }
+    }
+  }
+
+  // Step 4: Dead-zombie fallback (only when `!db_err`).
+  // Never infer `Exited` from `pushed`; preserve `Queued` when `job_id is None` (valid queued task).
+  if !has_live_job && !resolved_terminal && !db_err {
+    let is_zombie = match st {
+      RemoteTaskState::Running | RemoteTaskState::Stopping => true
+      RemoteTaskState::Queued => jid_opt is Some(_)
+      _ => false
+    }
+    if is_zombie {
+      st = RemoteTaskState::Failed
+      jid_opt = Some(lookup_jid)
+      self.job_to_task.set(lookup_jid, task_id)
+      if ended is None {
+        ended = Some(now_ms)
+      }
+    }
+  }
+
+  match jid_opt {
+    Some(jid) => self.job_to_task.set(jid, task_id)
+    None => ()
+  }
+  let now_terminal = match st {
+    RemoteTaskState::Exited | RemoteTaskState::Stopped | RemoteTaskState::Failed => true
+    _ => false
+  }
+  let became_terminal = was_non_terminal && now_terminal
+  let should_persist = became_terminal && !db_err
+  (st, jid_opt, ec, ended, should_persist, became_terminal, db_err)
+}
+
+/// Reloads persisted `<data>/remote/incoming/<task_id>/task.json` AND
+/// `<data>/remote/sessions/<room>/tasks/<key>/meta.json` records (both Node/MB and Pion formats)
+/// with symlink/`..` rejection, and reconciles them against adopted `self.jobs` and persisted logs.

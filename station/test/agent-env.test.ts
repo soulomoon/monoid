@@ -18,7 +18,7 @@ import { cleanEnv } from "../src/agents/runtime.ts";
 import { agentEnvView, routes } from "../src/api/routes/agent-env.ts";
 import type { Request } from "../src/api/request.ts";
 import { ConfigFile } from "../src/ops/config.ts";
-import { makeCa, makeLeaf, pem } from "../src/vault/x509.ts";
+import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 import { agentEnv, checkAgentEnv, keepLocal, maskValue, parseEnvText, profileFetch, readAgentEnvFrom, startEnv } from "../src/ops/agent-env.ts";
 
 const owner: Request["viewer"] = { sub: "u", email: "o@x", name: "O", role: "owner", workspace: "w", device: "d" };

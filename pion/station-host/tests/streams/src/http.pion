@@ -1,0 +1,189 @@
+import "json"
+import "host_http"
+import "host_runtime"
+
+fn fetch_fd(w : World, port : Int, path : String) -> Int {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  debug_assert(fd >= 0, "connect to HTTP actor")
+  let request = "GET " + path + " HTTP/1.1\r\nHost: localhost:" + port.to_string() + "\r\n\r\n"
+  debug_assert(tcp_write(w, fd, request) == request.length(), "request written")
+  debug_assert(contract_fin(fd) == 0, "peer will only read")
+  fd
+}
+
+fn read_until(w : World, fd : Int, marker : String) -> String {
+  let buf = StringBuilder()
+  while !buf.to_string().contains(marker) {
+    let chunk = tcp_read(w, fd, 4096)
+    debug_assert(chunk != "", "response ended early")
+    buf.write_string(chunk)
+  }
+  buf.to_string()
+}
+
+fn http_contract(w : World, events : Bool) -> Unit {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, fd)
+  let token = host_runtime::CancelToken::new()
+  let ready : Channel[Bool] = Channel::new(1)
+  let created : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
+  let inbox = match created { Ok(b) => b; Err(e) => { debug_assert(false,e); return } }
+  let body = StringBuilder()
+  for i in 0..<16384 { body.write_string("abcdefghij") }
+  let expected = body.to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let door = if events { host_http::Door::Admin } else { host_http::Door::LocalStatus }
+      let res = host_http::serve(w, None, token, fd, door, inbox, fn() -> String { expected }, ready)
+      debug_assert(res.is_ok(), "HTTP actor stopped normally")
+    })
+    debug_assert(ready.recv() == Some(true), "listener ready")
+    if events {
+      let client = fetch_fd(w, port, "/admin-api/events")
+      let _ = read_until(w, client, ": connected\n\n")
+      debug_assert(inbox.send(host_http::Publication::{name: "bad\nname", data: ""}), "send invalid event")
+      debug_assert(inbox.send(host_http::Publication::{name: "bad", data: expected}), "send oversized event")
+      debug_assert(inbox.send(host_http::Publication::{name: "next", data: "ok"}), "send valid event")
+      let got = read_until(w, client, "data: ok\n\n")
+      debug_assert(got == "event: next\nid: 1\ndata: ok\n\n", "SSE continued after FIN and rejected publications")
+      tcp_close(w, client)
+    } else {
+      let client = fetch_fd(w, port, "/v1/status")
+      let answer = StringBuilder()
+      while true {
+        let chunk = tcp_read(w, client, 4096)
+        if chunk == "" { break }
+        answer.write_string(chunk)
+      }
+      let header = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + expected.length().to_string() + "\r\n\r\n"
+      debug_assert(answer.to_string() == header + expected, "full 160 KiB response after request FIN")
+      tcp_close(w, client)
+    }
+    host_runtime::cancel(token)
+  })
+  inbox.stop()
+  inbox.release(w)
+  tcp_close(w, fd)
+}
+
+fn no_authority(w : World) -> Unit {
+  let ready : Channel[Bool] = Channel::new(1)
+  let created : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(1)
+  let box = match created { Ok(b) => b; Err(e) => { debug_assert(false,e); return } }
+  let result = host_http::serve(w,None,host_runtime::CancelToken::new(),-1,host_http::Door::Admin,box,fn() -> String { "" },ready)
+  match result { Err(e) => debug_assert(e == "cannot determine listener port",e); Ok(_) => debug_assert(false,"accepted invalid TCP listener") }
+  debug_assert(ready.recv() == Some(false),"failed startup")
+  box.release(w)
+}
+
+fn open_request(w : World, port : Int, method : String, path : String, headers : String) -> Int {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let text = method + " " + path + " HTTP/1.1\r\nHost: localhost:" + port.to_string() + "\r\n" + headers + "\r\n"
+  debug_assert(tcp_write(w,fd,text) == text.length(),"write request")
+  fd
+}
+
+fn body_contract(w : World) -> Unit {
+  let fd = tcp_listen(w,"127.0.0.1",0)
+  let port = tcp_local_port(w,fd)
+  let token = host_runtime::CancelToken::new()
+  let ready : Channel[Bool] = Channel::new(1)
+  let created : Result[host_runtime::Mailbox[host_http::Publication],String] = host_runtime::Mailbox::new(1)
+  let inbox = match created { Ok(b) => b; Err(e) => { debug_assert(false,e); return } }
+  let closed = AtomicInt::new(0)
+  let later_req : Channel[(String, host_http::Pending)] = Channel::new(2)
+  let later_arrived : Channel[Unit] = Channel::new(1)
+  let later_release : Channel[Unit] = Channel::new(1)
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      match later_req.recv() {
+        Some((payload, pending)) => {
+          let _ = later_arrived.send(())
+          let _ = later_release.recv()
+          let _ = pending.send(host_http::Reply::{status: 200, body: "later:" + payload})
+        }
+        None => ()
+      }
+    })
+    spawn(s,fn() -> Unit {
+      let routes = host_http::Routes::new()
+      for method in ["GET","POST","PUT","PATCH","DELETE","OPTIONS"] {
+        routes.add(method,"/items",host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+          debug_assert(req.raw_path == "/items?q=a+b%2Fc" && req.path == "/items" && req.query == "q=a+b%2Fc" && req.params.get("q") == Some("a b/c"),"query")
+          host_http::Handler::Json(fn(j : json::JsonValue) -> host_http::Reply { host_http::Reply::{status:200,body:json::stringify(j)} })
+        }))
+      }
+      routes.add("POST","/stream",host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+        host_http::Handler::Stream(host_http::BodyStream::{status:200,chunk:fn(b : Bytes) -> String { b.to_string() },finish:fn() -> String { "finished" },close:fn() -> Unit { closed.store(1) }})
+      }))
+      routes.add("POST","/later",host_http::Route::Handle(fn(_req : host_http::Request) -> host_http::Handler {
+        host_http::Handler::Later(fn(j : json::JsonValue, pending : host_http::Pending) -> Unit {
+          let _ = later_req.send((json::stringify(j), pending))
+        })
+      }))
+      let res = host_http::serve_routes(w,None,token,fd,host_http::Door::Admin,inbox,fn() -> String { "" },ready,routes)
+      debug_assert(res.is_ok(),"server exited")
+    })
+    debug_assert(ready.recv() == Some(true),"HTTP ready")
+    let path = "/items?q=a+b%2Fc"
+    let buf = StringBuilder()
+    for i in 0..<5000 { buf.write_string("abcd") }
+    let body = "\"" + buf.to_string() + "\""
+    for method in ["GET","POST","PUT","PATCH","DELETE","OPTIONS"] {
+      let client = open_request(w,port,method,path,"Content-Length: " + body.length().to_string() + "\r\n")
+      debug_assert(tcp_write(w,client,body) == body.length(),"body written")
+      debug_assert(read_until(w,client,body).ends_with(body),"JSON round trip")
+      tcp_close(w,client)
+    }
+    for headers in ["Transfer-Encoding: chunked\r\nContent-Length: 1", "Content-Length: 1\r\nTransfer-Encoding: chunked", "Content-Length: x", "Content-Length: -1", "Content-Length: 9223372036854775808"] {
+      let client = open_request(w,port,"POST","/stream",headers + "\r\n")
+      debug_assert(read_until(w,client,"\r\n").starts_with("HTTP/1.1 400 "), "invalid framing rejected before stream starts")
+      tcp_close(w,client)
+    }
+    let too_big = open_request(w,port,"POST",path,"Content-Length: 1048577\r\n")
+    let _ = read_until(w,too_big,"413")
+    tcp_close(w,too_big)
+    let stream = open_request(w,port,"POST","/stream","Transfer-Encoding: chunked\r\n")
+    let _ = read_until(w,stream,"\r\n\r\n")
+    debug_assert(tcp_write(w,stream,"5\r\nhello\r\n") == 10,"chunk written")
+    debug_assert(read_until(w,stream,"hello") == "hello","early response without request EOF")
+    let _ = tcp_write(w,stream,"0\r\n\r\n")
+    let _ = read_until(w,stream,"finished")
+    tcp_close(w,stream)
+    // Async Handler::Later must keep the connection open when the client sends SHUT_WR.
+    let later_body = "{\"ok\":123}"
+    let later = open_request(w,port,"POST","/later","Content-Length: " + later_body.length().to_string() + "\r\n")
+    debug_assert(tcp_write(w,later,later_body) == later_body.length(),"later body written")
+    debug_assert(later_arrived.recv().is_some(),"later handler armed")
+    debug_assert(contract_fin(later) == 0,"later client half-close")
+    // Complete an independent request on the same single-threaded HTTP actor so it processes
+    // `later`'s FIN event before the async reply is released (no fixed sleep).
+    let sync = open_request(w,port,"POST",path,"Content-Length: 2\r\n")
+    debug_assert(tcp_write(w,sync,"{}") == 2,"sync probe written")
+    debug_assert(read_until(w,sync,"{}").ends_with("{}"),"sync probe answered")
+    tcp_close(w,sync)
+    debug_assert(later_release.send(()),"release later reply")
+    let later_resp = StringBuilder()
+    while true {
+      let chunk = tcp_read(w,later,4096)
+      if chunk == "" { break }
+      later_resp.write_string(chunk)
+    }
+    debug_assert(later_resp.to_string().starts_with("HTTP/1.1 200 ") && later_resp.to_string().ends_with("later:" + later_body), "Later response survived client SHUT_WR")
+    tcp_close(w,later)
+    // Truncated body + SHUT_WR must still drop the client cleanly.
+    let trunc = open_request(w,port,"POST","/later","Content-Length: 20\r\n")
+    debug_assert(tcp_write(w,trunc,"short") == 5,"truncated body written")
+    debug_assert(contract_fin(trunc) == 0,"truncated client half-close")
+    debug_assert(tcp_read(w,trunc,4096) == "", "truncated body dropped on EOF")
+    tcp_close(w,trunc)
+    later_req.close()
+    later_arrived.close()
+    later_release.close()
+    host_runtime::cancel(token)
+  })
+  debug_assert(closed.load() == 1,"stream cleanup")
+  inbox.stop()
+  inbox.release(w)
+  tcp_close(w,fd)
+}

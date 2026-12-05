@@ -1,6 +1,6 @@
 // Black-box contract tests for `--builder footprint` against any reader binary.
 //
-// By default this runs against the shipped MoonBit `stillfail-reader` (`mbReaderBinary()`).
+// By default this runs against the station's reader `stillfail-pion` (`pionBinary()`).
 // Set `STILLFAIL_READER_CANDIDATE=/path/to/stillfail-pion` to verify a candidate binary
 // with zero edits to this suite. Never silently skips when the binary is missing.
 //
@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join, normalize, sep } from "node:path";
 import { after, test } from "node:test";
 import { platform } from "../src/platform/index.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { CARGO_TAG, MEASURE_ROOM, MEASURE_UP_TO, type MeasureBudget, measured, rebuildableSoon, type Room } from "../src/sessions/footprint.ts";
 import { measureRoomReference, measuredReference, measuredUpToReference, rebuildableKind } from "./footprint-reference.ts";
 import { measuredMounted, noMounts } from "./footprint-mounts.ts";
@@ -26,10 +26,10 @@ function resolveCandidateBinary(): string {
     assert.ok(existsSync(injected), `STILLFAIL_READER_CANDIDATE does not exist: ${injected}`);
     return injected;
   }
-  const binary = mbReaderBinary();
+  const binary = pionBinary();
   assert.ok(
     binary !== null,
-    "stillfail-reader binary not found; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run reader -- ...`",
+    "stillfail-pion binary not found; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run pion-reader -- ...`",
   );
   return binary;
 }
@@ -439,6 +439,41 @@ test("a CACHEDIR.TAG that is a FIFO (or a link to one) is refused at once; a reg
     await measuredUpToReference(root, Number.MAX_SAFE_INTEGER),
   );
   // The FIFO's directory measured on its own, as a room (its CACHEDIR.TAG only looked at, never waited on).
+  assert.deepEqual(await candidateMeasureRoom(fifoDir), await measureRoomReference(fifoDir));
+});
+
+test("a pyvenv.cfg that is a FIFO (or a link to one) is refused at once; a regular one (or a link to one) marks a Python venv", async (t) => {
+  if (process.platform === "win32") return t.skip("mkfifo: no FIFOs on Windows");
+  const root = freshDir();
+  const venvDir = (name: string) => {
+    writeSized(join(root, name, "bin/python"), 2048);
+    writeSized(join(root, name, "lib/python3.12/site-packages/pkg.py"), 4096);
+    return join(root, name);
+  };
+  const fifoDir = venvDir("fifo-venv");
+  const made = spawnSync("mkfifo", [join(fifoDir, "pyvenv.cfg")]);
+  assert.equal(made.status, 0, `mkfifo failed: ${made.stderr}`);
+  const fifoLinkDir = venvDir("fifo-link-venv");
+  symlinkSync(join(fifoDir, "pyvenv.cfg"), join(fifoLinkDir, "pyvenv.cfg"));
+  const regularDir = venvDir("regular-venv");
+  writeFileSync(join(regularDir, "pyvenv.cfg"), "home = /usr/bin\ninclude-system-site-packages = false\n");
+  const regularLinkDir = venvDir("regular-link-venv");
+  symlinkSync(join(regularDir, "pyvenv.cfg"), join(regularLinkDir, "pyvenv.cfg"));
+
+  for (const dir of [fifoDir, fifoLinkDir]) {
+    assert.equal(await rebuildableSoon(dir), null, `${dir}: a FIFO pyvenv.cfg is not a Python venv`);
+    assert.equal(rebuildableKind(dir), null, `${dir}: a FIFO pyvenv.cfg is not a Python venv (reference)`);
+  }
+  for (const dir of [regularDir, regularLinkDir]) {
+    assert.equal(await rebuildableSoon(dir), "found");
+    assert.equal(rebuildableKind(dir), "found");
+  }
+
+  const [gotRoom, refRoom] = [await candidateMeasureRoom(root), await measureRoomReference(root)];
+  assert.deepEqual(gotRoom, refRoom);
+  assert.equal(gotRoom.complete, true);
+  assert.deepEqual(gotRoom.rebuild.map(([p]) => p).sort(), [regularDir, regularLinkDir].sort());
+  assert.equal(await candidateMeasured(root), await measuredReference(root));
   assert.deepEqual(await candidateMeasureRoom(fifoDir), await measureRoomReference(fifoDir));
 });
 

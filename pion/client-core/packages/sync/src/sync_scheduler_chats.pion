@@ -1,0 +1,732 @@
+// `SyncScheduler` chat reads: chat peeks and thread transcripts.
+
+import "base_codec"
+import "effect"
+import "sql"
+
+fn parse_chat_peek_thread_id_sync(key : String) -> Option[Int] {
+  let raw = if key.starts_with("t:") { key.slice(2, key.length()) } else { key }
+  if raw.length() == 0 {
+    return None
+  }
+  let bs = raw.to_bytes()
+  let mut acc = 0L
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int()
+    if b < 48 || b > 57 {
+      return None
+    }
+    acc = acc * 10L + (b - 48).to_int64()
+    if acc > 2147483647L {
+      return None
+    }
+  }
+  if acc <= 0L { None } else { Some(acc.to_int()) }
+}
+
+fn chat_peek_row_matches(r : base_codec::Json, session : String, tid_opt : Option[Int]) -> Bool {
+  match r {
+    base_codec::Json::Obj(_) => ()
+    _ => return false
+  }
+  if j_str(r, "id") == session || j_str(r, "session") == session {
+    return true
+  }
+  match tid_opt {
+    Some(tid) => match j_opt_int64(r, "thread") {
+      Some(t) => t.to_int() == tid
+      None => false
+    }
+    None => false
+  }
+}
+
+fn trim_ascii_str_sync(s : String) -> String {
+  let bs = s.to_bytes()
+  let mut lo = 0
+  let mut hi = bs.length()
+  while lo < hi {
+    let b = bs[lo].to_int()
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      lo += 1
+    } else {
+      break
+    }
+  }
+  while hi > lo {
+    let b = bs[hi - 1].to_int()
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      hi -= 1
+    } else {
+      break
+    }
+  }
+  if lo == 0 && hi == bs.length() { s } else { s.slice(lo, hi) }
+}
+
+fn chat_peek_last_from_lm(lm : base_codec::Json, fallback_author : String) -> base_codec::Json {
+  let text0 = match j_opt_str(lm, "text") { Some(s) => trim_ascii_str_sync(s); None => "" }
+  let has_quotes = match base_codec::json_get(lm, "quotes") {
+    Some(base_codec::Json::Arr(xs)) => xs.length() > 0
+    _ => false
+  }
+  let quoted_only = text0.length() == 0 && has_quotes
+  let fields : Array[(String, base_codec::Json)] = [
+    ("seq", base_codec::json_int64(j_int64(lm, "seq", fallback=0L))),
+    ("authorKind", match base_codec::json_get(lm, "authorKind") { Some(v) => v; None => base_codec::json_str("agent") }),
+    ("author", match base_codec::json_get(lm, "author") { Some(v) => v; None => base_codec::json_str(fallback_author) }),
+    ("authorName", match base_codec::json_get(lm, "authorName") { Some(v) => v; None => base_codec::json_str("") }),
+    ("text", match j_opt_str(lm, "text") {
+      Some(_) => base_codec::json_str(if text0.length() > 200 { text0.slice(0, 200) } else { text0 })
+      None => base_codec::json_null()
+    }),
+    ("createdAt", base_codec::json_int64(j_int64(lm, "createdAt", fallback=0L))),
+  ]
+  if quoted_only {
+    fields.push(("quotedOnly", base_codec::json_bool(true)))
+  }
+  base_codec::json_obj(fields)
+}
+
+/// Synthesizes a minimal raw chat row from `GET /sessions/<key>?turns=0&jobs=now` when an older
+/// station ignores `archived=1` on scoped `GET /chats?archived=1&session=<key>` (1:1 `sync.ts:4101`).
+fn chat_row_from_session_json(detail : base_codec::Json, fallback_key : String) -> Option[base_codec::Json] {
+  let s = match base_codec::json_get(detail, "session") {
+    Some(base_codec::Json::Obj(fs)) => base_codec::json_obj(fs)
+    _ => return None
+  }
+  let id = match j_opt_str(s, "key") {
+    Some(k) => if k.length() > 0 { k } else { fallback_key }
+    None => fallback_key
+  }
+  let mut own : Option[base_codec::Json] = None
+  match base_codec::json_get(detail, "threads") {
+    Some(base_codec::Json::Arr(ts)) => {
+      for i in 0..<ts.length() {
+        let surf = j_str(ts[i], "surface")
+        if surf == "chat" || surf == "stillfail" || surf == "ember" {
+          own = Some(ts[i])
+          break
+        }
+      }
+      if own.is_none() && ts.length() > 0 {
+        match ts[0] {
+          base_codec::Json::Obj(_) => { own = Some(ts[0]) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let lm_opt : Option[base_codec::Json] = match own {
+    Some(o) => match base_codec::json_get(o, "lastMessage") {
+      Some(base_codec::Json::Obj(fs)) => Some(base_codec::json_obj(fs))
+      _ => None
+    }
+    None => None
+  }
+  let last_j = match lm_opt {
+    Some(lm) => chat_peek_last_from_lm(lm, id)
+    None => base_codec::json_null()
+  }
+  let title = {
+    let mut t = ""
+    match own {
+      Some(o) => {
+        match j_opt_str(o, "title") {
+          Some(x) => {
+            let tx = trim_ascii_str_sync(x)
+            if tx.length() > 0 { t = tx }
+          }
+          None => ()
+        }
+        if t.length() == 0 {
+          match j_opt_str(o, "autoTitle") {
+            Some(x) => {
+              let tx = trim_ascii_str_sync(x)
+              if tx.length() > 0 { t = tx }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    if t.length() == 0 {
+      match j_opt_str(s, "title") {
+        Some(x) => {
+          let tx = trim_ascii_str_sync(x)
+          if tx.length() > 0 { t = tx }
+        }
+        None => ()
+      }
+    }
+    t
+  }
+  let mut last_active = j_int64(s, "lastActiveAt", fallback=0L)
+  match lm_opt {
+    Some(lm) => {
+      let c = j_int64(lm, "createdAt", fallback=0L)
+      if c > last_active { last_active = c }
+    }
+    None => ()
+  }
+  match own {
+    Some(o) => {
+      let c = j_int64(o, "createdAt", fallback=0L)
+      if c > last_active { last_active = c }
+    }
+    None => ()
+  }
+  let archived_opt : Option[base_codec::Json] = match base_codec::json_get(s, "archivedAt") {
+    Some(base_codec::Json::Null) | None => match own {
+      Some(o) => match base_codec::json_get(o, "hiddenAt") {
+        Some(base_codec::Json::Null) | None => None
+        Some(at_v) => Some(base_codec::json_obj([
+          ("at", at_v),
+          ("by", match base_codec::json_get(o, "hiddenBy") { Some(b) => b; None => base_codec::json_str("manual") }),
+          ("alone", base_codec::json_bool(false)),
+        ]))
+      }
+      None => None
+    }
+    Some(at_v) => Some(base_codec::json_obj([
+      ("at", at_v),
+      ("by", match base_codec::json_get(s, "archivedBy") { Some(b) => b; None => base_codec::json_str("manual") }),
+      ("alone", base_codec::json_bool(false)),
+    ]))
+  }
+  let agent = base_codec::json_obj([
+    ("key", base_codec::json_str(id)),
+    ("runtime", base_codec::json_str(match j_opt_str(s, "runtime") { Some(r) => r; None => "claude" })),
+    ("model", match base_codec::json_get(s, "model") { Some(v) => v; None => base_codec::json_null() }),
+    ("effort", match base_codec::json_get(s, "effort") { Some(v) => v; None => base_codec::json_null() }),
+    ("process", base_codec::json_str(match j_opt_str(s, "process") { Some(p) => p; None => "cold" })),
+    ("pending", base_codec::json_int(j_int(s, "pending", fallback=0))),
+    ("lastTurn", match base_codec::json_get(s, "lastTurn") { Some(v) => v; None => base_codec::json_null() }),
+  ])
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("session", base_codec::json_str(id)),
+    ("title", base_codec::json_str(title)),
+    ("agents", base_codec::json_arr([agent])),
+    ("last", last_j),
+    ("unread", base_codec::json_bool(false)),
+    ("lastActiveAt", base_codec::json_int64(last_active)),
+  ]
+  match own {
+    Some(o) => {
+      match j_opt_int64(o, "id") {
+        Some(tid) => fields.push(("thread", base_codec::json_int64(tid)))
+        None => ()
+      }
+      fields.push(("named", base_codec::json_obj([
+        ("thread", o),
+        ("firstText", match j_opt_str(o, "firstText") { Some(ft) => base_codec::json_str(ft); None => base_codec::json_null() }),
+        ("channelName", match j_opt_str(o, "channelName") { Some(cn) => base_codec::json_str(cn); None => base_codec::json_null() }),
+      ])))
+      match base_codec::json_get(o, "creator") {
+        Some(c) => fields.push(("creator", c))
+        None => match base_codec::json_get(s, "creator") { Some(c) => fields.push(("creator", c)); None => () }
+      }
+      match base_codec::json_get(o, "people") {
+        Some(base_codec::Json::Arr(ps)) => fields.push(("people", base_codec::json_arr(ps)))
+        _ => ()
+      }
+    }
+    None => match base_codec::json_get(s, "creator") { Some(c) => fields.push(("creator", c)); None => () }
+  }
+  match archived_opt {
+    Some(a) => fields.push(("archived", a))
+    None => ()
+  }
+  Some(base_codec::json_obj(fields))
+}
+
+/// Synthesizes a minimal raw chat row from `GET /threads/<id>` when an older station ignores
+/// `archived=1` on scoped `GET /chats?archived=1&thread=<id>` (1:1 `sync.ts:4157`).
+fn chat_row_from_thread_json(view : base_codec::Json, thread_id : Int, fallback_key : String) -> Option[base_codec::Json] {
+  match view {
+    base_codec::Json::Obj(_) => ()
+    _ => return None
+  }
+  let home_opt = match j_opt_str(view, "home") {
+    Some(h) => if h.length() > 0 { Some(h) } else { None }
+    None => None
+  }
+  let id = match home_opt { Some(h) => h; None => fallback_key }
+  let lm_opt : Option[base_codec::Json] = match base_codec::json_get(view, "lastMessage") {
+    Some(base_codec::Json::Obj(fs)) => Some(base_codec::json_obj(fs))
+    _ => None
+  }
+  let last_j = match lm_opt {
+    Some(lm) => chat_peek_last_from_lm(lm, id)
+    None => base_codec::json_null()
+  }
+  let title = match j_opt_str(view, "title") {
+    Some(x) => {
+      let tx = trim_ascii_str_sync(x)
+      if tx.length() > 0 { tx } else {
+        match j_opt_str(view, "autoTitle") { Some(a) => trim_ascii_str_sync(a); None => "" }
+      }
+    }
+    None => match j_opt_str(view, "autoTitle") { Some(a) => trim_ascii_str_sync(a); None => "" }
+  }
+  let mut last_active = j_int64(view, "createdAt", fallback=0L)
+  match lm_opt {
+    Some(lm) => {
+      let c = j_int64(lm, "createdAt", fallback=0L)
+      if c > last_active { last_active = c }
+    }
+    None => ()
+  }
+  let eff_tid = match j_opt_int64(view, "id") { Some(v) => v; None => thread_id.to_int64() }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(id)),
+    ("thread", base_codec::json_int64(eff_tid)),
+    ("title", base_codec::json_str(title)),
+    ("named", base_codec::json_obj([
+      ("thread", view),
+      ("firstText", match j_opt_str(view, "firstText") { Some(ft) => base_codec::json_str(ft); None => base_codec::json_null() }),
+      ("channelName", match j_opt_str(view, "channelName") { Some(cn) => base_codec::json_str(cn); None => base_codec::json_null() }),
+    ])),
+    ("agents", base_codec::json_arr([])),
+    ("last", last_j),
+    ("unread", base_codec::json_bool(false)),
+    ("lastActiveAt", base_codec::json_int64(last_active)),
+  ]
+  match home_opt {
+    Some(h) => fields.push(("session", base_codec::json_str(h)))
+    None => ()
+  }
+  match base_codec::json_get(view, "hiddenAt") {
+    Some(base_codec::Json::Null) | None => ()
+    Some(at_v) => fields.push(("archived", base_codec::json_obj([
+      ("at", at_v),
+      ("by", match base_codec::json_get(view, "hiddenBy") { Some(b) => b; None => base_codec::json_str("manual") }),
+      ("alone", base_codec::json_bool(false)),
+    ])))
+  }
+  match base_codec::json_get(view, "creator") {
+    Some(c) => fields.push(("creator", c))
+    None => ()
+  }
+  match base_codec::json_get(view, "people") {
+    Some(base_codec::Json::Arr(ps)) => fields.push(("people", base_codec::json_arr(ps)))
+    _ => ()
+  }
+  Some(base_codec::json_obj(fields))
+}
+
+/// Schedule a pure read-only scoped fetch (`GET /chats?archived=1&session=...` or `&thread=...`,
+/// with legacy fallback to `GET /sessions/<key>?turns=0&jobs=now` or `GET /threads/<id>` when an
+/// older station ignores `archived=1` and returns empty `rows: []`), strictly fenced by
+/// `transport_epoch`, `cred_epoch`, `WorkspaceCapability` (`authGen`), and `is_admitted_for_commit`.
+/// Never mutates SQLite directly; returns `Ok(Some(row_json))` when found or `Ok(None)` when confirmed absent.
+pub fn SyncScheduler::fetch_chat_peek_k(
+  self : SyncScheduler,
+  session : String,
+  priority : Int,
+  k : (effect::Exit[Option[base_codec::Json]]) -> Unit,
+  allow_cred_retry : Bool = true,
+) -> Unit {
+  let tid_opt = parse_chat_peek_thread_id_sync(session)
+  let req_path = match tid_opt {
+    Some(tid) => "/chats?archived=1&thread=" + tid.to_string()
+    None => "/chats?archived=1&session=" + encode_uri_component(session)
+  }
+  let fallback_path = match tid_opt {
+    Some(tid) => "/threads/" + tid.to_string()
+    None => "/sessions/" + encode_uri_component(session) + "?turns=0&jobs=now"
+  }
+  let key = self.task_key("chatPeek:" + session)
+  let enqueue_epoch = self.transport_epoch
+  let initial_cred_epoch = self.current_cred_epoch()
+  let lane_key = key + "@" + enqueue_epoch.to_string() + ":" + initial_cred_epoch.to_string()
+  self.lane.run_k(
+    lane_key,
+    priority,
+    fn(_preempt : effect::Preempt, tk : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
+      let run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int, again : (Int64, Int) -> Unit) -> Unit {
+        let on_attempt_done = fn(ex : effect::Exit[Option[base_codec::Json]]) -> Unit {
+          match ex {
+            effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
+              if retries_left > 0 && self.transport_epoch == enqueue_epoch {
+                again(self.current_cred_epoch(), retries_left - 1)
+                return
+              }
+              tk(ex)
+            }
+            _ => tk(ex)
+          }
+        }
+        if self.transport_epoch != enqueue_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+          return
+        }
+        if self.current_cred_epoch() != enqueue_cred_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+          return
+        }
+        let start_link_uid_box : Array[Int] = [0]
+        let start_admitted_box : Array[Int64] = [0L]
+        let start_acct_box : Array[Int64] = [0L]
+        let extract_scoped = fn(j : base_codec::Json) -> Result[Option[base_codec::Json], String] {
+          match j {
+            base_codec::Json::Obj(_) => match base_codec::json_get(j, "rows") {
+              Some(base_codec::Json::Arr(xs)) => {
+                let mut found : Option[base_codec::Json] = None
+                for i in 0..<xs.length() {
+                  if chat_peek_row_matches(xs[i], session, tid_opt) {
+                    found = Some(xs[i])
+                    break
+                  }
+                }
+                if found.is_none() && xs.length() > 0 {
+                  match xs[0] {
+                    base_codec::Json::Obj(_) => { found = Some(xs[0]) }
+                    _ => ()
+                  }
+                }
+                Ok(found)
+              }
+              _ => Err("malformed_chat_peek")
+            }
+            base_codec::Json::Arr(xs) => {
+              let mut found : Option[base_codec::Json] = None
+              for i in 0..<xs.length() {
+                if chat_peek_row_matches(xs[i], session, tid_opt) {
+                  found = Some(xs[i])
+                  break
+                }
+              }
+              Ok(found)
+            }
+            _ => Err("malformed_chat_peek")
+          }
+        }
+        let do_fetch_io = fn(fk : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
+          if self.transport_epoch != enqueue_epoch {
+            fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+            return
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+            return
+          }
+          let (suid, sadm) = self.serving_link_identity()
+          start_link_uid_box[0] = suid
+          start_admitted_box[0] = sadm
+          start_acct_box[0] = self.current_account_epoch()
+          let req_fn = self.transport.request_k
+          req_fn("GET", req_path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+            if self.transport_epoch != enqueue_epoch {
+              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+              return
+            }
+            if self.current_cred_epoch() != enqueue_cred_epoch {
+              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+              return
+            }
+            match ex {
+              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(reply) => {
+                if reply.status == 404 {
+                  fk(effect::Exit::Succeeded(None))
+                  return
+                }
+                if reply.status < 200 || reply.status >= 300 {
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("http_status:" + reply.status.to_string())))
+                  return
+                }
+                match base_codec::json_parse(bytes_to_str(reply.body)) {
+                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                  base_codec::JsonParseResult::Ok(j) => match extract_scoped(j) {
+                    Err(msg) => fk(effect::Exit::Failed(effect::EffectError::Custom(msg)))
+                    Ok(Some(row)) => fk(effect::Exit::Succeeded(Some(row)))
+                    Ok(None) => {
+                      // Legacy station fallback (1:1 `sync.ts:1287-1315`): older stations ignore `archived=1`
+                      // on scoped `/chats`, returning `rows: []`. Confirm via `/sessions/<key>` or `/threads/<id>`.
+                      let fb_req = self.transport.request_k
+                      fb_req("GET", fallback_path, [], Bytes::new(0), fn(fb_ex : effect::Exit[HttpReply]) -> Unit {
+                        if self.transport_epoch != enqueue_epoch {
+                          fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+                          return
+                        }
+                        if self.current_cred_epoch() != enqueue_cred_epoch {
+                          fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+                          return
+                        }
+                        match fb_ex {
+                          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                          effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(fb_reply) => {
+                            if fb_reply.status == 404 {
+                              fk(effect::Exit::Succeeded(None))
+                              return
+                            }
+                            if fb_reply.status < 200 || fb_reply.status >= 300 {
+                              fk(effect::Exit::Failed(effect::EffectError::Custom("http_status:" + fb_reply.status.to_string())))
+                              return
+                            }
+                            match base_codec::json_parse(bytes_to_str(fb_reply.body)) {
+                              base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                              base_codec::JsonParseResult::Ok(fb_j) => {
+                                let synth = match tid_opt {
+                                  Some(tid) => chat_row_from_thread_json(fb_j, tid, session)
+                                  None => chat_row_from_session_json(fb_j, session)
+                                }
+                                fk(effect::Exit::Succeeded(synth))
+                              }
+                            }
+                          }
+                        }
+                      })
+                    }
+                  }
+                }
+              }
+            }
+          })
+        }
+        let validate_commit = fn(row_opt : Option[base_codec::Json]) -> Result[Option[base_codec::Json], String] {
+          if self.transport_epoch != enqueue_epoch {
+            return Err("transport_epoch_changed")
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            return Err("cred_epoch_changed")
+          }
+          if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
+            return Err("admitted_cred_epoch_stale")
+          }
+          self.pending_refresh.remove(key)
+          if row_opt.is_some() {
+            self.completed_order.push("chatPeek")
+          }
+          Ok(row_opt)
+        }
+        match self.auth {
+          Some(tracker) => {
+            guarded_read_k(
+              tracker,
+              self.workspace,
+              fn(_cap : WorkspaceCapability, io_done : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
+                do_fetch_io(io_done)
+              },
+              fn(_cap : WorkspaceCapability, row_opt : Option[base_codec::Json]) -> Result[Option[base_codec::Json], String] {
+                validate_commit(row_opt)
+              },
+              on_attempt_done,
+              on_exhausted_stale=Some(fn() -> Unit {
+                if self.transport_epoch == enqueue_epoch {
+                  self.pending_refresh.set(key, true)
+                }
+              }),
+            )
+          }
+          None =>
+          do_fetch_io(fn(ex : effect::Exit[Option[base_codec::Json]]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => on_attempt_done(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => on_attempt_done(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(row_opt) =>
+              match validate_commit(row_opt) {
+                Ok(res) => on_attempt_done(effect::Exit::Succeeded(res))
+                Err(msg) => on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom(msg)))
+              }
+            }
+          })
+        }
+      }
+      cred_attempt(run_attempt, initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
+    },
+    fn(ex : effect::Exit[Option[base_codec::Json]]) -> Unit {
+      match ex {
+        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
+          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
+            self.pending_refresh.remove(key)
+            self.fetch_chat_peek_k(session, priority, k, allow_cred_retry=allow_cred_retry)
+            return
+          }
+          self.pending_refresh.remove(key)
+          k(ex)
+        }
+        other => {
+          self.pending_refresh.remove(key)
+          k(other)
+        }
+      }
+    },
+  )
+}
+
+/// Schedule a thread entry fetch (`GET /threads/<id>/entries`) at the given priority.
+/// When `is_foreground` is true (`client.focus`), holds a foreground token so `idle` work yields immediately.
+pub fn SyncScheduler::fetch_thread_k(
+  self : SyncScheduler,
+  thread : Int,
+  priority : Int,
+  is_foreground : Bool,
+  k : (effect::Exit[Int]) -> Unit,
+  allow_cred_retry : Bool = true,
+) -> Unit {
+  let key = self.task_key("thread:" + thread.to_string())
+  let end_fg = if is_foreground {
+    Some(self.lane.foreground_begin())
+  } else {
+    None
+  }
+  let enqueue_epoch = self.transport_epoch
+  let initial_cred_epoch = self.current_cred_epoch()
+  let lane_key = key + "@" + enqueue_epoch.to_string() + ":" + initial_cred_epoch.to_string()
+  self.lane.run_k(
+    lane_key,
+    priority,
+    fn(_preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
+      let run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int, again : (Int64, Int) -> Unit) -> Unit {
+        let on_attempt_done = fn(ex : effect::Exit[Int]) -> Unit {
+          match ex {
+            effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
+              if retries_left > 0 && self.transport_epoch == enqueue_epoch {
+                again(self.current_cred_epoch(), retries_left - 1)
+                return
+              }
+              tk(ex)
+            }
+            _ => tk(ex)
+          }
+        }
+        if self.transport_epoch != enqueue_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+          return
+        }
+        if self.current_cred_epoch() != enqueue_cred_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+          return
+        }
+        let path = "/threads/" + thread.to_string() + "/entries"
+        let start_link_uid_box : Array[Int] = [0]
+        let start_admitted_box : Array[Int64] = [0L]
+        let start_acct_box : Array[Int64] = [0L]
+        let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+          if self.transport_epoch != enqueue_epoch {
+            fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+            return
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+            return
+          }
+          let (suid, sadm) = self.serving_link_identity()
+          start_link_uid_box[0] = suid
+          start_admitted_box[0] = sadm
+          start_acct_box[0] = self.current_account_epoch()
+          let req_fn = self.transport.request_k
+          req_fn("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+            if self.transport_epoch != enqueue_epoch {
+              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+              return
+            }
+            if self.current_cred_epoch() != enqueue_cred_epoch {
+              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+              return
+            }
+            match ex {
+              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(reply) => {
+                if reply.status < 200 || reply.status >= 300 {
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("thread fetch status " + reply.status.to_string())))
+                  return
+                }
+                match base_codec::json_parse(bytes_to_str(reply.body)) {
+                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
+                }
+              }
+            }
+          })
+        }
+        let apply_json = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
+          if self.transport_epoch != enqueue_epoch {
+            return Err("transport_epoch_changed")
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            return Err("cred_epoch_changed")
+          }
+          if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
+            return Err("admitted_cred_epoch_stale")
+          }
+          if !is_valid_thread_entries_payload(j, thread) {
+            return Err("malformed_thread_entries")
+          }
+          match self.events.apply_thread_entries(thread, j) {
+            sql::SqlResult::Err(e) => Err(e.to_string())
+            sql::SqlResult::Ok(n) => {
+              self.pending_refresh.remove(key)
+              self.completed_order.push("thread:" + thread.to_string())
+              // Confirm ONLY `chat:<station>/<thread>` — NEVER confirms `chatJobs:<station>/<thread>`!
+              self.notify_resource_confirmed("chat:" + self.station + "/" + thread.to_string(), cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
+              Ok(n)
+            }
+          }
+        }
+        match self.auth {
+          Some(tracker) => {
+            guarded_read_k(
+              tracker,
+              self.workspace,
+              fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+                do_fetch_io(io_done)
+              },
+              fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
+                apply_json(cap.auth_gen.to_int64(), j)
+              },
+              on_attempt_done,
+              on_exhausted_stale=Some(fn() -> Unit {
+                if self.transport_epoch == enqueue_epoch {
+                  self.pending_refresh.set(key, true)
+                }
+              }),
+            )
+          }
+          None =>
+          do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => on_attempt_done(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => on_attempt_done(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(j) =>
+              match apply_json(self.current_auth_gen(), j) {
+                Ok(n) => on_attempt_done(effect::Exit::Succeeded(n))
+                Err(msg) => on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom(msg)))
+              }
+            }
+          })
+        }
+      }
+      cred_attempt(run_attempt, initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
+    },
+    fn(ex : effect::Exit[Int]) -> Unit {
+      match end_fg {
+        Some(f) => f()
+        None => ()
+      }
+      match ex {
+        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
+          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
+            self.pending_refresh.remove(key)
+            self.fetch_thread_k(thread, priority, false, k, allow_cred_retry=allow_cred_retry)
+            return
+          }
+          self.pending_refresh.remove(key)
+          k(ex)
+        }
+        other => {
+          self.pending_refresh.remove(key)
+          k(other)
+        }
+      }
+    },
+  )
+}

@@ -1,0 +1,490 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "station_common"
+import "station_tools"
+
+// Station-managed third-party MCP servers (tools/managed-mcp.ts `ManagedMcp`): config.json's `mcpServers` kept
+// running on this host, each enabled server connected on a thread of its own, reconnected with a backoff after an
+// unexpected end and given up (`failed`) after five short-lived runs in a row; their tools are offered through the
+// station's own MCP door under deterministic names (`exported_tool_names`), never restarting a session. A server
+// `shared: true` is offered to the workspace's other stations over the mesh (`mcp.list`, `mcp.call`), and theirs to
+// this station's chats, looked up as a chat lists its tools.
+
+let BACKOFF_MS : Array[Int64] = [1000L, 2000L, 4000L, 8000L, 16000L, 30000L]
+let MAX_FAILURES : Int = 5
+let STABLE_RUN_MS : Int64 = 60000L
+let SHORT_CRASH_MS : Int64 = 10000L
+let PEER_LIST_MS : Int64 = 2000L
+let PEER_CALLS_MOST : Int = 16
+
+// A server as the manager keeps it: what crosses threads is kept as text (its config's and its tools' JSON).
+pub struct Slot {
+  name : String
+  cfg_raw : String
+  enabled : Bool
+  shared : Bool
+  key : String
+  status : String
+  tools_raw : String
+  error : Option[String]
+  failures : Int
+  connected_at : Int64
+  gen : Int
+  retry_at : Int64
+  stdio : Option[Channel[StdioAsk]]
+  http : Option[HttpMcp]
+}
+
+fn Slot::cfg(self : Slot) -> station_tools::ManagedServerConfig { server_config_of(self.cfg_raw) }
+
+fn Slot::tools(self : Slot) -> Array[McpTool] { tools_of_json(self.tools_raw) }
+
+pub struct ManagedMcp {
+  data : String
+  input : Channel[McpTold]
+  slots : Mutex[Map[String, Slot]]
+  running : AtomicInt
+  stop : host_runtime::CancelToken
+  plane : Option[host_mesh::PlaneInbox]
+  peers : host_mesh::PeerQueue
+  // Each workspace's tools other stations share, as last listed (`peerExposed`): a JSON array of
+  // `{name, description, inputSchema, peer, peerName, server, tool}`.
+  remote : Mutex[Map[String, String]]
+  calls : AtomicInt
+}
+
+// `managedMcpConfig`: config.json's servers, each entry checked (one that is not is left out).
+pub fn managed_mcp_config(raw : base_codec::Json) -> Array[(String, station_tools::ManagedServerConfig)] {
+  let out : Array[(String, station_tools::ManagedServerConfig)] = []
+  match base_codec::json_get(raw, "mcpServers") {
+    Some(Obj(fs)) => {
+      for kv in fs {
+        let (name, entry) = kv
+        if station_tools::check_server_entry(name, entry).is_ok() { out.push((name, station_tools::normalize_server_entry(entry))) }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn config_of(w : World, data : String) -> base_codec::Json {
+  match read_json(w, data + "/config.json") { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+}
+
+fn config_key(cfg : station_tools::ManagedServerConfig) -> String { station_tools::canonical_json(station_tools::server_config_to_json(cfg)) }
+
+fn sorted_names(m : Map[String, Slot]) -> Array[String] {
+  let names : Array[String] = []
+  for k in m.keys() { names.push(k) }
+  names.sort()
+  names
+}
+
+// Its threads started; no server runs until it is told config.json (`config_changed`), once the station took over.
+pub fn ManagedMcp::start(w : World, s : Scope, data : String, plane : Option[host_mesh::PlaneInbox]) -> ManagedMcp {
+  let m = ManagedMcp::{
+    data: data, input: Channel::new(0), slots: Mutex::new(Map::new()), running: AtomicInt::new(1), stop: host_runtime::CancelToken::new(),
+    plane: plane, peers: host_mesh::PeerQueue::new(), remote: Mutex::new(Map::new()), calls: AtomicInt::new(0),
+  }
+  spawn(s, fn() -> Unit { scope(w, fn(workers : Scope) -> Unit { m.run(w, workers) }) })
+  match plane {
+    Some(p) => {
+      spawn(s, fn() -> Unit { scope(w, fn(callers : Scope) -> Unit { m.serve_peers(w, callers) }) })
+      let _ = p.serve(["mcp."], base_codec::json_obj([("mcp", base_codec::json_int(1))]), m.peers, 0L)
+    }
+    None => ()
+  }
+  m
+}
+
+pub fn ManagedMcp::stop(self : ManagedMcp) -> Unit {
+  self.running.store(0)
+  // (cancelled first: a server's session ended as the actor lets it go asks nothing of it any more)
+  host_runtime::cancel(self.stop)
+  let _ = self.input.send(McpTold::Halt)
+  self.peers.close()
+}
+
+// config.json changed: the servers brought in line with it (`syncConfig`).
+pub fn ManagedMcp::config_changed(self : ManagedMcp) -> Unit { let _ = self.input.send(McpTold::Sync) }
+
+// `reload`: a server ("": every one) connected anew, its failures forgotten; shown `connecting` at once.
+pub fn ManagedMcp::reload(self : ManagedMcp, w : World, name : String) -> Unit {
+  let cfg = managed_mcp_config(config_of(w, self.data))
+  let held = self.slots.lock()
+  for kv in cfg {
+    let (n, c) = kv
+    if (name == "" || n == name) && c.enabled {
+      match held.get(n) { Some(slot) => held.set(n, Slot::{ ..slot, status: "connecting", error: None }); None => () }
+    }
+  }
+  self.slots.unlock()
+  let _ = self.input.send(McpTold::Reload(name))
+}
+
+fn ManagedMcp::run(self : ManagedMcp, w : World, workers : Scope) -> Unit {
+  while true {
+    let wait = self.next_retry(clock_now_ms(w))
+    let got = if wait < 0L { match self.input.recv() { Some(m) => Ok(Some(m)); None => Ok(None) } } else { self.input.recv_timeout(wait) }
+    match got {
+      Ok(None) | Ok(Some(Halt)) => break
+      Err(_) => ()
+      Ok(Some(Sync)) => self.reconcile(w, workers)
+      Ok(Some(Reload(name))) => self.reconnect(w, workers, name)
+      Ok(Some(Ready(name, gen, tools))) => self.with_slot(name, gen, fn(slot : Slot) -> Slot {
+        Slot::{ ..slot, tools_raw: tools, status: "ready", error: None, connected_at: clock_now_ms(w) }
+      })
+      Ok(Some(Tools(name, gen, tools))) => self.with_slot(name, gen, fn(slot : Slot) -> Slot { Slot::{ ..slot, tools_raw: tools } })
+      Ok(Some(Changed(name, gen))) => self.relist(w, workers, name, gen)
+      Ok(Some(Exited(name, gen, why))) => self.failed(w, name, gen, why)
+    }
+    self.retry_due(w, workers)
+  }
+  let closing : Array[HttpMcp] = []
+  let held = self.slots.lock()
+  for name in held.keys() { match held.get(name) { Some(slot) => { let _ = self.teardown(slot, closing) }; None => () } }
+  held.clear()
+  self.slots.unlock()
+  self.close_apart(w, workers, closing)
+}
+
+fn ManagedMcp::with_slot(self : ManagedMcp, name : String, gen : Int, f : (Slot) -> Slot) -> Unit {
+  let held = self.slots.lock()
+  match held.get(name) { Some(slot) if slot.gen == gen => held.set(name, f(slot)); _ => () }
+  self.slots.unlock()
+}
+
+fn ManagedMcp::next_retry(self : ManagedMcp, now : Int64) -> Int64 {
+  let held = self.slots.lock()
+  let mut wait = -1L
+  for name in held.keys() {
+    match held.get(name) {
+      Some(slot) if slot.retry_at > 0L => { let d = if slot.retry_at > now { slot.retry_at - now } else { 0L }; if wait < 0L || d < wait { wait = d } }
+      _ => ()
+    }
+  }
+  self.slots.unlock()
+  wait
+}
+
+// A server's connection let go (`teardownEntry`): its thread told to close, its tools gone; an HTTP one's session
+// handed to `closing`, ended on the server once the slots are let go (`close_apart`), never under their lock.
+fn ManagedMcp::teardown(self : ManagedMcp, slot : Slot, closing : Array[HttpMcp]) -> Slot {
+  match slot.stdio { Some(asks) => { let _ = asks.send(StdioAsk::Close); asks.close() }; None => () }
+  match slot.http { Some(h) => closing.push(h); None => () }
+  Slot::{ ..slot, gen: slot.gen + 1, retry_at: 0L, tools_raw: "[]", connected_at: 0L, stdio: None, http: None }
+}
+
+// HTTP sessions let go, each ended on its server (DELETE, two seconds at most) on a thread of its own, the actor never
+// waiting on one.
+fn ManagedMcp::close_apart(self : ManagedMcp, w : World, workers : Scope, closing : Array[HttpMcp]) -> Unit {
+  let stop = self.stop
+  for h in closing { spawn(workers, fn() -> Unit { h.close(w, stop) }) }
+}
+
+// `connectEntry`: a thread of its own connects the server; it tells what came of it.
+fn ManagedMcp::connect(self : ManagedMcp, w : World, workers : Scope, slot : Slot) -> Slot {
+  if self.running.load() == 0 || !slot.enabled { return slot }
+  let name = slot.name
+  let gen = slot.gen + 1
+  let told = self.input
+  let stop = self.stop
+  let next = Slot::{ ..slot, gen: gen, retry_at: 0L, status: "connecting" }
+  match slot.cfg().transport {
+    station_tools::ManagedTransport::Stdio => {
+      let asks : Channel[StdioAsk] = Channel::new(0)
+      let cfg_raw = slot.cfg_raw
+      spawn(workers, fn() -> Unit { run_stdio_server(w, name, gen, cfg_raw, asks, told, stop) })
+      Slot::{ ..next, stdio: Some(asks) }
+    }
+    station_tools::ManagedTransport::Http => {
+      let h = HttpMcp::new(name, slot.cfg_raw)
+      spawn(workers, fn() -> Unit {
+        let changed = fn() -> Unit { let _ = told.send(McpTold::Changed(name, gen)) }
+        match h.connect(w, stop, changed) {
+          Ok(tools) => { let _ = told.send(McpTold::Ready(name, gen, tools_json(tools))) }
+          Err(e) => { let _ = told.send(McpTold::Exited(name, gen, e)) }
+        }
+      })
+      Slot::{ ..next, http: Some(h) }
+    }
+    // (failed at once, never tried again with a backoff: it cannot come up here)
+    station_tools::ManagedTransport::Sse => Slot::{ ..next, status: "failed", error: Some("legacy HTTP+SSE MCP servers (type: sse) are not served by this station yet"), retry_at: 0L }
+  }
+}
+
+fn ManagedMcp::relist(self : ManagedMcp, w : World, workers : Scope, name : String, gen : Int) -> Unit {
+  let held = self.slots.lock()
+  let h = match held.get(name) { Some(slot) if slot.gen == gen => slot.http; _ => None }
+  self.slots.unlock()
+  let told = self.input
+  let stop = self.stop
+  match h {
+    Some(conn) => spawn(workers, fn() -> Unit {
+      match conn.list_tools(w, stop, fn() -> Unit { () }) { Ok(tools) => { let _ = told.send(McpTold::Tools(name, gen, tools_json(tools))) }; Err(_) => () }
+    })
+    None => ()
+  }
+}
+
+// `reconcile`: servers no longer configured let go, new ones made, changed ones connected anew.
+fn ManagedMcp::reconcile(self : ManagedMcp, w : World, workers : Scope) -> Unit {
+  let cfg = managed_mcp_config(config_of(w, self.data))
+  let closing : Array[HttpMcp] = []
+  let held = self.slots.lock()
+  for name in sorted_names(held) {
+    let mut kept = false
+    for kv in cfg { if kv.0 == name { kept = true } }
+    if !kept { match held.get(name) { Some(slot) => { let _ = self.teardown(slot, closing) }; None => () }; let _ = held.remove(name) }
+  }
+  for kv in cfg {
+    let (name, c) = kv
+    let key = config_key(c)
+    let raw = base_codec::json_stringify(station_tools::server_config_to_json(c))
+    match held.get(name) {
+      None => {
+        let slot = Slot::{ name: name, cfg_raw: raw, enabled: c.enabled, shared: c.shared, key: key, status: if c.enabled { "stopped" } else { "disabled" }, tools_raw: "[]", error: None, failures: 0, connected_at: 0L, gen: 0, retry_at: 0L, stdio: None, http: None }
+        held.set(name, if c.enabled { self.connect(w, workers, slot) } else { slot })
+      }
+      Some(slot) if slot.key != key => {
+        let reset = self.teardown(Slot::{ ..slot, cfg_raw: raw, enabled: c.enabled, shared: c.shared, key: key, failures: 0, error: None }, closing)
+        held.set(name, if !c.enabled { Slot::{ ..reset, status: "disabled" } } else if self.running.load() != 0 { self.connect(w, workers, reset) } else { Slot::{ ..reset, status: "stopped" } })
+      }
+      Some(slot) => if c.enabled && slot.status == "stopped" { held.set(name, self.connect(w, workers, slot)) }
+    }
+  }
+  self.slots.unlock()
+  self.close_apart(w, workers, closing)
+}
+
+fn ManagedMcp::reconnect(self : ManagedMcp, w : World, workers : Scope, name : String) -> Unit {
+  self.reconcile(w, workers)
+  let closing : Array[HttpMcp] = []
+  let held = self.slots.lock()
+  for n in sorted_names(held) {
+    if name != "" && n != name { continue }
+    match held.get(n) {
+      Some(slot) if slot.enabled => held.set(n, self.connect(w, workers, self.teardown(Slot::{ ..slot, failures: 0, error: None }, closing)))
+      _ => ()
+    }
+  }
+  self.slots.unlock()
+  self.close_apart(w, workers, closing)
+}
+
+// `onUnexpectedFailure`: tried again after its backoff, or given up after short-lived runs.
+fn ManagedMcp::failed(self : ManagedMcp, w : World, name : String, gen : Int, why : String) -> Unit {
+  let now = clock_now_ms(w)
+  if self.running.load() == 0 { return }
+  self.with_slot(name, gen, fn(slot : Slot) -> Slot {
+    let uptime = if slot.connected_at > 0L { now - slot.connected_at } else { 0L }
+    let before = if slot.connected_at > 0L && uptime >= STABLE_RUN_MS { 0 } else { slot.failures }
+    let b = why.to_bytes()
+    let failures = before + 1
+    let gone = Slot::{ ..slot, connected_at: 0L, stdio: None, http: None, tools_raw: "[]", error: Some(if b.length() > 500 { b.slice(0, 500).to_string() } else { why }), failures: failures }
+    if failures >= MAX_FAILURES && uptime < SHORT_CRASH_MS { return Slot::{ ..gone, status: "failed", retry_at: 0L } }
+    let at = if failures - 1 < BACKOFF_MS.length() { failures - 1 } else { BACKOFF_MS.length() - 1 }
+    // timer: a retry after a failure, with a backoff (managed MCP reconnect)
+    Slot::{ ..gone, status: "reconnecting", retry_at: now + BACKOFF_MS[at] }
+  })
+}
+
+fn ManagedMcp::retry_due(self : ManagedMcp, w : World, workers : Scope) -> Unit {
+  let now = clock_now_ms(w)
+  let held = self.slots.lock()
+  for n in sorted_names(held) {
+    match held.get(n) { Some(slot) if slot.retry_at > 0L && slot.retry_at <= now => held.set(n, self.connect(w, workers, slot)); _ => () }
+  }
+  self.slots.unlock()
+}
+
+// `view`: config.json's servers, masked, with how each is now (`GET /mcp-servers`, the overview's).
+pub fn ManagedMcp::view(self : ManagedMcp, w : World) -> Array[base_codec::Json] {
+  let cfg = managed_mcp_config(config_of(w, self.data))
+  let names : Array[String] = []
+  for kv in cfg { names.push(kv.0) }
+  names.sort()
+  let held = self.slots.lock()
+  let out : Array[base_codec::Json] = []
+  for name in names {
+    let mut c = cfg[0].1
+    for kv in cfg { if kv.0 == name { c = kv.1 } }
+    let rt = match held.get(name) {
+      Some(slot) => {
+        let names : Array[String] = []
+        for t in slot.tools() { names.push(t.name) }
+        station_tools::ManagedServerRuntime::{ status: slot.status, tools: names, error: slot.error }
+      }
+      None => station_tools::ManagedServerRuntime::{ status: if !c.enabled { "disabled" } else if self.running.load() != 0 { "connecting" } else { "stopped" }, tools: [], error: None }
+    }
+    out.push(station_tools::mask_server_view(name, c, rt))
+  }
+  self.slots.unlock()
+  out
+}
+
+// The tools this station's own servers give (`exposed`'s local ones), by server name.
+pub fn ManagedMcp::exposed(self : ManagedMcp) -> Array[station_tools::ToolDecl] {
+  let out : Array[station_tools::ToolDecl] = []
+  let held = self.slots.lock()
+  for n in sorted_names(held) {
+    match held.get(n) {
+      Some(slot) if slot.status == "ready" && (slot.stdio.is_some() || slot.http.is_some()) => {
+        let tools = slot.tools()
+        let names : Array[String] = []
+        for t in tools { names.push(t.name) }
+        let mapped = station_tools::exported_tool_names(n, names)
+        for i in 0..<tools.length() {
+          let t = tools[i]
+          let (_, exported) = mapped[i]
+          out.push(station_tools::ToolDecl::{ name: exported, description: "[" + n + "] " + (if t.description != "" { t.description } else { t.name }), input_schema: t.input_schema, outward: true })
+        }
+      }
+      _ => ()
+    }
+  }
+  self.slots.unlock()
+  out
+}
+
+// The server and upstream tool an exported name of this station's stands for.
+fn ManagedMcp::local_tool(self : ManagedMcp, exported : String) -> Option[(String, String)] {
+  let held = self.slots.lock()
+  let mut found : Option[(String, String)] = None
+  for n in sorted_names(held) {
+    match held.get(n) {
+      Some(slot) if slot.status == "ready" => {
+        let names : Array[String] = []
+        for t in slot.tools() { names.push(t.name) }
+        for pair in station_tools::exported_tool_names(n, names) { if pair.1 == exported { found = Some((n, pair.0)) } }
+      }
+      _ => ()
+    }
+  }
+  self.slots.unlock()
+  found
+}
+
+// `callTool`: a tool of one of this station's servers run, its reply as `{content, isError?}`.
+pub fn ManagedMcp::call_tool(self : ManagedMcp, w : World, server : String, tool : String, args : base_codec::Json) -> base_codec::Json {
+  let held = self.slots.lock()
+  let (status, stdio, http, gen) = match held.get(server) { Some(slot) => (slot.status, slot.stdio, slot.http, slot.gen); None => ("removed", None, None, 0) }
+  self.slots.unlock()
+  if status != "ready" || (stdio.is_none() && http.is_none()) {
+    return error_reply_json("MCP server " + server + " is not available right now (" + status + ").")
+  }
+  match (stdio, http) {
+    (Some(asks), _) => {
+      let reply : Channel[McpCallReply] = Channel::new(1)
+      if !asks.send(StdioAsk::Call(tool, base_codec::json_stringify(args), reply)) { return error_reply_json("MCP server " + server + " closed") }
+      match reply.recv_timeout(MCP_CALL_MS + 5000L) {
+        Ok(Some(r)) if r.ok => match base_codec::json_parse(r.body) { Ok(v) => v; Err(e) => error_reply_json(e) }
+        Ok(Some(r)) => error_reply_json(r.body)
+        _ => error_reply_json("MCP server " + server + " closed")
+      }
+    }
+    (None, Some(h)) => {
+      let told = self.input
+      match h.call(w, tool, args, self.stop, fn() -> Unit { let _ = told.send(McpTold::Changed(server, gen)) }) { Ok(v) => v; Err(e) => error_reply_json(e) }
+    }
+    _ => error_reply_json("MCP server " + server + " is not available right now (" + status + ").")
+  }
+}
+
+// A tool exported by this station or shared by another of `ws`'s (looked up as the chat last listed them).
+pub fn ManagedMcp::call(self : ManagedMcp, w : World, ws : String, exported : String, args : base_codec::Json) -> Option[base_codec::Json] {
+  match self.local_tool(exported) { Some((server, tool)) => return Some(self.call_tool(w, server, tool, args)); None => () }
+  let held = self.remote.lock()
+  let raw = held.get(ws).unwrap_or("[]")
+  self.remote.unlock()
+  let mut found : Option[base_codec::Json] = None
+  match base_codec::json_parse(raw) { Ok(Arr(xs)) => { for x in xs { if station_common::json_str_field(x, "name") == Some(exported) { found = Some(x) } } }; _ => () }
+  let r = match found { Some(r) => r; None => return None }
+  let p = match self.plane { Some(p) => p; None => return None }
+  let field = fn(k : String) -> String { station_common::json_str_field(r, k).unwrap_or("") }
+  let request = base_codec::json_obj([("method", base_codec::json_str("mcp.call")), ("workspace", base_codec::json_str(ws)), ("server", base_codec::json_str(field("server"))), ("tool", base_codec::json_str(field("tool"))), ("arguments", args)])
+  Some(match p.ask(Some(ws), field("peer"), request, None) {
+    Ok(a) => {
+      let res = a.json()
+      let items : Array[station_tools::ContentItem] = []
+      match base_codec::json_get(res, "content") { Some(Arr(xs)) => { for x in xs { items.push(station_tools::content_item_from_json(x)) } }; _ => items.push(station_tools::ContentItem::Text("")) }
+      let content : Array[base_codec::Json] = []
+      for c in station_tools::truncate_content(items, station_tools::MAX_RESULT_BYTES) { content.push(station_tools::content_item_to_json(c)) }
+      let f = [("content", base_codec::json_arr(content))]
+      if base_codec::json_get(res, "isError") is Some(Bool(true)) { f.push(("isError", base_codec::json_bool(true))) }
+      base_codec::json_obj(f)
+    }
+    Err(e) => error_reply_json("Remote MCP call to " + field("server") + " on " + field("peerName") + " failed: " + e)
+  })
+}
+
+// `handlePeer`'s `mcp.list`: this station's shared servers that are ready, and their tools.
+pub fn ManagedMcp::shared_list(self : ManagedMcp) -> base_codec::Json {
+  let held = self.slots.lock()
+  let servers : Array[base_codec::Json] = []
+  for n in sorted_names(held) {
+    match held.get(n) {
+      Some(slot) if slot.enabled && slot.shared && slot.status == "ready" && (slot.stdio.is_some() || slot.http.is_some()) => {
+        let tools : Array[base_codec::Json] = []
+        for t in slot.tools() { tools.push(t.to_json()) }
+        servers.push(base_codec::json_obj([("name", base_codec::json_str(n)), ("tools", base_codec::json_arr(tools))]))
+      }
+      _ => ()
+    }
+  }
+  self.slots.unlock()
+  base_codec::json_obj([("servers", base_codec::json_arr(servers))])
+}
+
+// `handlePeer`'s `mcp.call`: a shared server's tool run for another station.
+pub fn ManagedMcp::shared_call(self : ManagedMcp, w : World, request : base_codec::Json) -> base_codec::Json {
+  let server = station_common::json_str_field(request, "server").unwrap_or("")
+  let tool = station_common::json_str_field(request, "tool").unwrap_or("")
+  let args = match base_codec::json_get(request, "arguments") { Some(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
+  let held = self.slots.lock()
+  let ok = match held.get(server) { Some(slot) => slot.enabled && slot.shared && slot.status == "ready" && (slot.stdio.is_some() || slot.http.is_some()); None => false }
+  self.slots.unlock()
+  if !ok { return error_reply_json("MCP server " + server + " is not shared or not ready on this station.") }
+  self.call_tool(w, server, tool, args)
+}
+
+fn ManagedMcp::serve_peers(self : ManagedMcp, w : World, callers : Scope) -> Unit {
+  while true {
+    let req = match self.peers.recv() { Some(r) => r; None => break }
+    if req.is_cancelled() { req.discard_spool(); continue }
+    match req.method() {
+      "mcp.list" => req.answer(Ok(host_mesh::PeerAnswer::of(self.shared_list(), None)))
+      "mcp.call" => {
+        if self.calls.fetch_add(1) >= PEER_CALLS_MOST {
+          let _ = self.calls.fetch_add(-1)
+          req.answer(Err("this station is busy with MCP calls; try again shortly"))
+          continue
+        }
+        let calls = self.calls
+        spawn(callers, fn() -> Unit {
+          let request = match base_codec::json_parse(req.request) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+          req.answer(Ok(host_mesh::PeerAnswer::of(self.shared_call(w, request), None)))
+          let _ = calls.fetch_add(-1)
+        })
+      }
+      m => req.answer(Err("unknown mcp peer method: " + m))
+    }
+  }
+}
+
+// `managedMcpConfigView`: config.json's servers as a station that runs none shows them.
+pub fn managed_mcp_view(raw : base_codec::Json) -> Array[base_codec::Json] {
+  let cfg = managed_mcp_config(raw)
+  let names : Array[String] = []
+  for kv in cfg { names.push(kv.0) }
+  names.sort()
+  let out : Array[base_codec::Json] = []
+  for name in names {
+    for kv in cfg {
+      if kv.0 == name { out.push(station_tools::mask_server_view(name, kv.1, station_tools::ManagedServerRuntime::{ status: if kv.1.enabled { "stopped" } else { "disabled" }, tools: [], error: None })) }
+    }
+  }
+  out
+}

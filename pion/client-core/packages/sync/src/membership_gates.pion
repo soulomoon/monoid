@@ -1,0 +1,584 @@
+// `MembershipAuthority` read gates, purge generations, credentials, cloud sequencing and pending auth confirmation.
+
+/// O(1) read gate for workspace `ws`: true iff authenticated, session is valid, AND `ws` is
+/// neither revoked nor awaiting a pending purge.
+pub fn MembershipAuthority::is_workspace_readable(self : MembershipAuthority, ws : String) -> Bool {
+  if self.unauthenticated || self.session_invalidated {
+    return false
+  }
+  if ws.length() == 0 {
+    return true
+  }
+  match self.revoked.get(ws) {
+    Some(true) => return false
+    _ => ()
+  }
+  if self.pending_purges.get(ws).is_some() {
+    return false
+  }
+  true
+}
+
+/// O(1) read gate for station `raw_station` (canonical `ws/st` or unambiguously bound bare `st`).
+/// Fail-closed (`false`) when unauthenticated, session invalidated, or on multi-owner/quarantined bare aliases!
+pub fn MembershipAuthority::is_station_readable(
+  self : MembershipAuthority,
+  raw_station : String,
+  fallback_ws : String = "",
+) -> Bool {
+  if self.unauthenticated || self.session_invalidated {
+    return false
+  }
+  if self.is_ambiguous_bare_station(raw_station) {
+    return false
+  }
+  let ws = self.station_workspace(raw_station, fallback_ws=fallback_ws)
+  if ws.length() == 0 {
+    return true
+  }
+  self.is_workspace_readable(ws)
+}
+
+pub fn MembershipAuthority::is_revoked(self : MembershipAuthority, ws : String) -> Bool {
+  match self.revoked.get(ws) {
+    Some(true) => true
+    _ => false
+  }
+}
+
+pub fn MembershipAuthority::has_pending_purge(self : MembershipAuthority, ws : String) -> Bool {
+  self.pending_purges.get(ws).is_some()
+}
+
+pub fn MembershipAuthority::pending_purge_workspaces(self : MembershipAuthority) -> Array[String] {
+  self.pending_purges.keys()
+}
+
+pub fn MembershipAuthority::completed_purge_gen_of(self : MembershipAuthority, ws : String) -> Option[Int64] {
+  self.completed_purge_gen.get(ws)
+}
+
+pub fn MembershipAuthority::pending_purge_op_gen_of(self : MembershipAuthority, ws : String) -> Option[Int64] {
+  match self.pending_purges.get(ws) {
+    Some(e) => Some(e.op_gen)
+    None => None
+  }
+}
+
+/// Record `ws` as revoked and latched in `pending_purges` with a strictly monotonic `op_gen`
+/// (`max(completed_purge_gen[ws], pending_op_gen) + 1L`). Returns the allocated `op_gen`.
+pub fn MembershipAuthority::latch_purge(
+  self : MembershipAuthority,
+  ws : String,
+  stations : Array[String],
+) -> Int64 {
+  if ws.length() == 0 {
+    return 0L
+  }
+  let comp = match self.completed_purge_gen.get(ws) {
+    Some(g) => g
+    None => 0L
+  }
+  let pend = match self.pending_purges.get(ws) {
+    Some(e) => e.op_gen
+    None => 0L
+  }
+  let base = if comp >= pend { comp } else { pend }
+  let op_gen = base + 1L
+  self.revoked.set(ws, true)
+  let prefix = ws + "/"
+  let copy : Array[String] = []
+  for i in 0..<stations.length() {
+    let s = stations[i]
+    if !s.contains("/") || s.starts_with(prefix) {
+      push_unique_str_ma(copy, s)
+    }
+  }
+  self.pending_purges.set(ws, PendingPurgeEntry::{ op_gen: op_gen, stations: copy })
+  op_gen
+}
+
+/// Restore a previously latched pending purge entry verbatim (used on SQLite tx rollback).
+pub fn MembershipAuthority::restore_pending_purge(
+  self : MembershipAuthority,
+  ws : String,
+  op_gen : Int64,
+  stations : Array[String],
+) -> Unit {
+  if ws.length() == 0 {
+    return
+  }
+  self.revoked.set(ws, true)
+  self.pending_purges.set(ws, PendingPurgeEntry::{ op_gen: op_gen, stations: stations })
+}
+
+/// Record `completed_purge_gen[ws] = max(prev, op_gen)` and clear `pending_purges[ws]`.
+/// Returns previous `completed_purge_gen[ws]` for rollback on tx error.
+pub fn MembershipAuthority::complete_purge(
+  self : MembershipAuthority,
+  ws : String,
+  op_gen : Int64,
+) -> Option[Int64] {
+  let prev = self.completed_purge_gen.get(ws)
+  let prev_v = match prev {
+    Some(g) => g
+    None => 0L
+  }
+  let next_g = if op_gen > prev_v { op_gen } else if prev.is_none() && op_gen == 0L { 1L } else { prev_v }
+  self.completed_purge_gen.set(ws, next_g)
+  self.pending_purges.remove(ws)
+  prev
+}
+
+/// Record rejoin completion watermark (`completed_purge_gen[ws] >= max(prev, pending_op_gen, 1L)`),
+/// clearing `pending_purges[ws]` and `revoked[ws]`. Returns previous `completed_purge_gen[ws]` for rollback.
+pub fn MembershipAuthority::record_rejoin_completed_gen(self : MembershipAuthority, ws : String) -> Option[Int64] {
+  let prev = self.completed_purge_gen.get(ws)
+  let prev_v = match prev {
+    Some(g) => g
+    None => 0L
+  }
+  let pend_v = match self.pending_purges.get(ws) {
+    Some(e) => e.op_gen
+    None => 0L
+  }
+  let mut next_g = if prev_v >= pend_v { prev_v } else { pend_v }
+  if next_g < 1L {
+    next_g = 1L
+  }
+  self.completed_purge_gen.set(ws, next_g)
+  self.pending_purges.remove(ws)
+  self.revoked.remove(ws)
+  prev
+}
+
+pub fn MembershipAuthority::restore_completed_purge_gen(
+  self : MembershipAuthority,
+  ws : String,
+  prev : Option[Int64],
+) -> Unit {
+  match prev {
+    Some(g) => self.completed_purge_gen.set(ws, g)
+    None => self.completed_purge_gen.remove(ws)
+  }
+}
+
+pub fn MembershipAuthority::clear_pending_purge(self : MembershipAuthority, ws : String) -> Unit {
+  self.pending_purges.remove(ws)
+}
+
+pub fn MembershipAuthority::clear_revoked(self : MembershipAuthority, ws : String) -> Unit {
+  self.revoked.remove(ws)
+}
+
+/// Known active (non-revoked) workspace IDs plus any workspaces with pending purges.
+pub fn MembershipAuthority::known_workspaces(self : MembershipAuthority) -> Array[String] {
+  let out : Array[String] = []
+  let ks1 = self.ws_stations.keys()
+  for i in 0..<ks1.length() { push_unique_str_ma(out, ks1[i]) }
+  let ks2 = self.ws_roles.keys()
+  for i in 0..<ks2.length() { push_unique_str_ma(out, ks2[i]) }
+  let ks3 = self.pending_purges.keys()
+  for i in 0..<ks3.length() { push_unique_str_ma(out, ks3[i]) }
+  let ks4 = self.ws_bare_stations.keys()
+  for i in 0..<ks4.length() { push_unique_str_ma(out, ks4[i]) }
+  out
+}
+
+// ── Role Tracking & Credential Epoch ──
+
+pub fn MembershipAuthority::role_of(self : MembershipAuthority, ws : String) -> Option[String] {
+  self.ws_roles.get(ws)
+}
+
+pub fn MembershipAuthority::set_role(self : MembershipAuthority, ws : String, role : String) -> Unit {
+  if ws.length() > 0 && is_valid_workspace_role(role) {
+    self.ws_roles.set(ws, role)
+  }
+}
+
+pub fn MembershipAuthority::clear_role(self : MembershipAuthority, ws : String) -> Unit {
+  self.ws_roles.remove(ws)
+}
+
+pub fn MembershipAuthority::cred_epoch_of(self : MembershipAuthority, ws : String) -> Int64 {
+  match self.cred_epoch.get(ws) {
+    Some(v) => v
+    None => 1L
+  }
+}
+
+/// Purge-only monotonic generation counter per workspace: advances ONLY on workspace revocation /
+/// `purge_workspace_memory` (NEVER on normal lock updates or role changes!), so outbound frames
+/// enqueued before a purge are rejected even after same-turn rejoin while normal lock updates
+/// never falsely drop already-committed frames.
+pub fn MembershipAuthority::workspace_purge_gen_of(self : MembershipAuthority, ws : String) -> Int64 {
+  match self.workspace_purge_gen.get(ws) {
+    Some(v) => v
+    None => 0L
+  }
+}
+
+pub fn MembershipAuthority::bump_workspace_purge_gen(self : MembershipAuthority, ws : String) -> Int64 {
+  if ws.length() == 0 {
+    return 0L
+  }
+  let next = self.workspace_purge_gen_of(ws) + 1L
+  self.workspace_purge_gen.set(ws, next)
+  next
+}
+
+/// Advance `cred_epoch[ws]` and purge any static mesh credential captured under an older epoch.
+/// Called ONLY on role change, `fresh=true`, drop, or rejoin (NEVER on routine Cloud OAuth refresh!).
+pub fn MembershipAuthority::bump_cred_epoch(self : MembershipAuthority, ws : String) -> Int64 {
+  let next = self.cred_epoch_of(ws) + 1L
+  self.cred_epoch.set(ws, next)
+  self.static_creds.remove(ws)
+  next
+}
+
+/// Store a static mesh credential ONLY at initial epoch 1; once `cred_epoch[ws]` has advanced,
+/// static credentials are never re-armed.
+pub fn MembershipAuthority::set_static_credential(
+  self : MembershipAuthority,
+  ws : String,
+  credential : String,
+) -> Unit {
+  if ws.length() == 0 {
+    return
+  }
+  if credential.length() == 0 {
+    self.static_creds.remove(ws)
+    return
+  }
+  let ep = self.cred_epoch_of(ws)
+  if ep > 1L {
+    return
+  }
+  self.static_creds.set(ws, (credential, ep))
+}
+
+pub fn MembershipAuthority::clear_static_credential(self : MembershipAuthority, ws : String) -> Unit {
+  self.static_creds.remove(ws)
+}
+
+/// Return a static mesh credential ONLY if it matches the current `cred_epoch[ws]`.
+pub fn MembershipAuthority::get_valid_static_credential(
+  self : MembershipAuthority,
+  ws : String,
+) -> Option[String] {
+  match self.static_creds.get(ws) {
+    Some((cred, ep)) => if ep == self.cred_epoch_of(ws) && cred.length() > 0 { Some(cred) } else { None }
+    None => None
+  }
+}
+
+// ── Bidirectional Monotonic Cloud Commit Sequencing & Session Invalidation ──
+
+pub fn MembershipAuthority::next_cloud_seq(self : MembershipAuthority) -> Int64 {
+  let s = self.next_seq
+  self.next_seq += 1L
+  s
+}
+
+pub fn MembershipAuthority::cloud_commit_seq(self : MembershipAuthority) -> Int64 {
+  self.cloud_commit_seq
+}
+
+pub fn MembershipAuthority::ws_commit_seq_of(self : MembershipAuthority, ws : String) -> Int64 {
+  match self.ws_commit_seq.get(ws) {
+    Some(v) => v
+    None => 0L
+  }
+}
+
+/// Monotonicity check for `/v1/me` itself: rejects older `/v1/me` snapshots without letting
+/// a newer `/v1/workspaces/B` detail commit cancel `/v1/me`'s removal of workspace A!
+pub fn MembershipAuthority::can_commit_cloud_me(self : MembershipAuthority, req_seq : Int64) -> Bool {
+  req_seq <= 0L || req_seq > self.cloud_commit_seq
+}
+
+/// Per-workspace check inside `commit_cloud_me`: returns true iff `req_seq` is newer than the
+/// latest committed sequence for `ws` (so newer `/v1/workspaces/B` details are preserved while
+/// removed workspace `A` is still dropped) and than the last write whose answered view was held there (a `/v1/me` sent
+/// before that write never puts back the role it changed).
+pub fn MembershipAuthority::should_apply_me_workspace(
+  self : MembershipAuthority,
+  ws : String,
+  req_seq : Int64,
+) -> Bool {
+  req_seq <= 0L || (req_seq > self.ws_commit_seq_of(ws) && req_seq > self.ws_write_seq_of(ws))
+}
+
+/// The seq of the last write whose answered view was held in `ws` (`0L` when none).
+pub fn MembershipAuthority::ws_write_seq_of(self : MembershipAuthority, ws : String) -> Int64 {
+  match self.ws_write_seq.get(ws) {
+    Some(v) => v
+    None => 0L
+  }
+}
+
+/// A write's answered view held under `req_seq`: the higher kept, `ws_commit_seq` (what reads go by) left alone.
+pub fn MembershipAuthority::advance_workspace_write_seq(self : MembershipAuthority, ws : String, req_seq : Int64) -> Unit {
+  if req_seq > self.ws_write_seq_of(ws) {
+    self.ws_write_seq.set(ws, req_seq)
+  }
+}
+
+/// Sequence guard for `/v1/workspaces/<id>`: rejects responses older than EITHER
+/// `ws_commit_seq[ws]` OR the last committed `/v1/me`.
+pub fn MembershipAuthority::can_commit_workspace(
+  self : MembershipAuthority,
+  ws : String,
+  req_seq : Int64,
+) -> Bool {
+  req_seq <= 0L || (req_seq > self.ws_commit_seq_of(ws) && req_seq >= self.cloud_commit_seq)
+}
+
+pub fn MembershipAuthority::advance_cloud_me_seq(self : MembershipAuthority, req_seq : Int64) -> Unit {
+  if req_seq > self.cloud_commit_seq {
+    self.cloud_commit_seq = req_seq
+  } else if req_seq <= 0L {
+    self.cloud_commit_seq += 1L
+  }
+  if self.cloud_commit_seq >= self.next_seq {
+    self.next_seq = self.cloud_commit_seq + 1L
+  }
+}
+
+pub fn MembershipAuthority::advance_workspace_seq(
+  self : MembershipAuthority,
+  ws : String,
+  req_seq : Int64,
+) -> Unit {
+  let cur = self.ws_commit_seq_of(ws)
+  let next = if req_seq > cur { req_seq } else if req_seq <= 0L { cur + 1L } else { cur }
+  self.ws_commit_seq.set(ws, next)
+  if next >= self.next_seq {
+    self.next_seq = next + 1L
+  }
+}
+
+pub fn MembershipAuthority::mark_session_invalidated(self : MembershipAuthority) -> Unit {
+  self.session_invalidated = true
+  self.mirror_session_gen += 1L
+  self.mirror_pending_dirty = false
+  self.static_creds.clear()
+  self.pending_auth_confirm.clear()
+}
+
+pub fn MembershipAuthority::clear_session_invalidated(self : MembershipAuthority) -> Unit {
+  self.session_invalidated = false
+}
+
+pub fn MembershipAuthority::is_session_invalidated(self : MembershipAuthority) -> Bool {
+  self.session_invalidated
+}
+
+// ── Slice 2B-2: Downgrade / Safe-Mode `PendingAuthConfirm` Gate ──
+
+/// Install a fresh `PendingAuthConfirm` for workspace `ws` with empty `confirmed_keys` (plus any
+/// explicitly authorized `preconfirm_keys`). MUST be called AFTER `bump_cred_epoch(ws)` and BEFORE
+/// `auth.bump_workspace(ws)` so any boundary subscriber immediately observes the active gate.
+pub fn MembershipAuthority::install_pending_auth_confirm(
+  self : MembershipAuthority,
+  ws : String,
+  next_auth_gen : Int64,
+  required_cred_epoch : Int64,
+  boundary_seq : Int64 = 0L,
+  preconfirm_keys : Array[String] = [],
+) -> PendingAuthConfirm {
+  let keys : Map[String, Bool] = Map::new()
+  for i in 0..<preconfirm_keys.length() {
+    if preconfirm_keys[i].length() > 0 {
+      keys.set(preconfirm_keys[i], true)
+    }
+  }
+  let entry = PendingAuthConfirm::{
+    gen: next_auth_gen,
+    required_cred_epoch: required_cred_epoch,
+    boundary_seq: boundary_seq,
+    confirmed_keys: keys,
+  }
+  if ws.length() > 0 {
+    self.pending_auth_confirm.set(ws, entry)
+  }
+  entry
+}
+
+/// Re-anchor an active `PendingAuthConfirm` to a newer `workspace_auth_gen` after a non-downgrade
+/// lock change, preserving `required_cred_epoch`, `boundary_seq`, and all already-confirmed keys
+/// (aligned with `core.ts:1575-1589`). Returns `true` iff an active entry was re-anchored.
+pub fn MembershipAuthority::reanchor_pending_auth_confirm(
+  self : MembershipAuthority,
+  ws : String,
+  next_auth_gen : Int64,
+) -> Bool {
+  match self.pending_auth_confirm.get(ws) {
+    Some(p) => {
+      if next_auth_gen > p.gen {
+        p.gen = next_auth_gen
+        true
+      } else {
+        false
+      }
+    }
+    None => false
+  }
+}
+
+/// Re-anchor all active `PendingAuthConfirm` entries whose `gen < global_auth_gen` on a global bump.
+pub fn MembershipAuthority::reanchor_all_pending_auth_confirm(
+  self : MembershipAuthority,
+  global_auth_gen : Int64,
+) -> Unit {
+  let ks = self.pending_auth_confirm.keys()
+  for i in 0..<ks.length() {
+    let _ = self.reanchor_pending_auth_confirm(ks[i], global_auth_gen)
+  }
+}
+
+/// Clear `PendingAuthConfirm` for `ws` on role upgrade, rejoin, or purge/drop.
+pub fn MembershipAuthority::clear_pending_auth_confirm(self : MembershipAuthority, ws : String) -> Unit {
+  self.pending_auth_confirm.remove(ws)
+}
+
+/// Handle a lock-only Safe Mode exit aligned 1:1 with `client/core-ts/src/core.ts:1587-1592`:
+/// - If an unconfirmed Cloud downgrade is still pending (`workspace:<ws>` NOT in `confirmed_keys`),
+///   preserve the gate by re-anchoring `gen` to `next_auth_gen` and clearing `confirmed_keys`,
+///   returning `true` so callers re-fetch workspace & stations under the new gen!
+/// - Otherwise clear `PendingAuthConfirm` and return `false`.
+pub fn MembershipAuthority::exit_safe_mode_pending_auth(
+  self : MembershipAuthority,
+  ws : String,
+  next_auth_gen : Int64,
+) -> Bool {
+  match self.pending_auth_confirm.get(ws) {
+    Some(p) => {
+      if p.confirmed_keys.get("workspace:" + ws).is_none() {
+        p.gen = next_auth_gen
+        p.confirmed_keys.clear()
+        true
+      } else {
+        self.pending_auth_confirm.remove(ws)
+        false
+      }
+    }
+    None => false
+  }
+}
+
+pub fn MembershipAuthority::pending_auth_confirm_of(
+  self : MembershipAuthority,
+  ws : String,
+) -> Option[PendingAuthConfirm] {
+  self.pending_auth_confirm.get(ws)
+}
+
+pub fn MembershipAuthority::has_pending_auth_confirm(self : MembershipAuthority, ws : String) -> Bool {
+  self.pending_auth_confirm.get(ws).is_some()
+}
+
+/// Immutable `boundary_seq` of the active `PendingAuthConfirm` for `ws` (`0L` when none).
+/// Unlike `cred_epoch` (which advances on mesh `fresh` credential fetches), `boundary_seq`
+/// stays constant for the lifetime of a confirmation boundary and advances only when a new
+/// downgrade/Safe-Mode boundary is installed.
+pub fn MembershipAuthority::pending_auth_boundary_id(self : MembershipAuthority, ws : String) -> Int64 {
+  match self.pending_auth_confirm.get(ws) {
+    Some(p) => p.boundary_seq
+    None => 0L
+  }
+}
+
+pub fn MembershipAuthority::required_cred_epoch_of(
+  self : MembershipAuthority,
+  ws : String,
+) -> Option[Int64] {
+  match self.pending_auth_confirm.get(ws) {
+    Some(p) => Some(p.required_cred_epoch)
+    None => None
+  }
+}
+
+/// Whether `(ws, resource_key)` is permitted to emit cached data at `auth_gen` (aligned with `core.ts:437-440`).
+/// Returns `true` when no `PendingAuthConfirm` is active, when `auth_gen < pending.gen`, or when
+/// `resource_key` has been confirmed after the downgrade boundary.
+pub fn MembershipAuthority::is_auth_key_confirmed(
+  self : MembershipAuthority,
+  ws : String,
+  resource_key : String,
+  auth_gen : Int64,
+) -> Bool {
+  match self.pending_auth_confirm.get(ws) {
+    None => true
+    Some(p) => {
+      if auth_gen < p.gen {
+        true
+      } else {
+        p.confirmed_keys.get(resource_key).is_some()
+      }
+    }
+  }
+}
+
+/// Confirm a Cloud-side resource key (`workspace:<ws>` or `stations:<ws>`) after a full post-boundary
+/// `/v1/workspaces/<ws>` response. Rejects pre-boundary responses (`req_seq <= boundary_seq` or
+/// `captured_cred_epoch < required_cred_epoch`) and generation mismatches (`read_gen != pending.gen`).
+pub fn MembershipAuthority::confirm_cloud_auth_key(
+  self : MembershipAuthority,
+  ws : String,
+  resource_key : String,
+  read_gen : Int64,
+  req_seq : Int64 = 0L,
+  captured_cred_epoch : Int64 = 0L,
+) -> Bool {
+  match self.pending_auth_confirm.get(ws) {
+    None => false
+    Some(p) => {
+      if read_gen != p.gen {
+        return false
+      }
+      if captured_cred_epoch > 0L && captured_cred_epoch < p.required_cred_epoch {
+        return false
+      }
+      if req_seq > 0L && p.boundary_seq > 0L && req_seq <= p.boundary_seq {
+        return false
+      }
+      let has_epoch_proof = captured_cred_epoch > 0L && captured_cred_epoch >= p.required_cred_epoch
+      let has_seq_proof = req_seq > 0L && req_seq > p.boundary_seq
+      if !has_epoch_proof && !has_seq_proof {
+        return false
+      }
+      let was_new = p.confirmed_keys.get(resource_key).is_none()
+      p.confirmed_keys.set(resource_key, true)
+      was_new
+    }
+  }
+}
+
+/// Confirm a Station-side resource key (`chats:<st>`, `chat:<st>/<th>`, `chatJobs:<st>/<th>`, `jobs:<st>`)
+/// ONLY when BOTH `read_gen == pending.gen` AND the station link's real station-admitted credential epoch
+/// satisfies `admitted_cred_epoch >= pending.required_cred_epoch`.
+/// Responses from an older link (`admitted_cred_epoch < required_cred_epoch`) NEVER confirm any key.
+pub fn MembershipAuthority::confirm_station_auth_key(
+  self : MembershipAuthority,
+  ws : String,
+  resource_key : String,
+  read_gen : Int64,
+  admitted_cred_epoch : Int64,
+) -> Bool {
+  match self.pending_auth_confirm.get(ws) {
+    None => false
+    Some(p) => {
+      if read_gen != p.gen {
+        return false
+      }
+      if admitted_cred_epoch < p.required_cred_epoch {
+        return false
+      }
+      let was_new = p.confirmed_keys.get(resource_key).is_none()
+      p.confirmed_keys.set(resource_key, true)
+      was_new
+    }
+  }
+}

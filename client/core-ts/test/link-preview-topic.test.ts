@@ -6,10 +6,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { Core } from "../src/core.ts";
+import { work } from "../src/work.ts";
 import { HostWire } from "../src/station/wire.ts";
 import { apply, call, readsOf, subscribe, v } from "./helpers.ts";
 import { run } from "./run.ts";
-import { base, started, status } from "./station-fixture.ts";
+import { base, started, stationLater, status } from "./station-fixture.ts";
+import { jsonResponse } from "../src/testing.ts";
 
 const S = "ws/st";
 const URL = "https://github.com/acme/app/pull/12";
@@ -297,5 +299,154 @@ test("a_file_peeks_picture_goes_out_as_a_token_and_comes_as_its_bytes_beside_a_c
   assert.equal(same.image.picture, shown.image.picture);
   const other = await again(7, 8, peek(bytesOf(5, 9000), 9000));
   assert.notEqual(other.image.picture, shown.image.picture);
+  core.close();
+});
+
+test("chatPeek reads archived chat on demand, falls back to /sessions on older stations, and reports gone or offline", async () => {
+  const archivedRow = {
+    id: "arch-1",
+    session: "arch-1",
+    thread: 42,
+    title: "Opus 代码评审：PR #146",
+    agents: [{ key: "arch-1", runtime: "claude", model: "claude-opus-5-5", process: "cold", pending: 0, lastTurn: { ending: "all_done", done: "评审完成，无阻断问题" } }],
+    last: { seq: 9, authorKind: "agent", author: "arch-1", authorName: "Opus", text: "评审完成，建议直接合入", createdAt: 1_000 },
+    unread: false,
+    lastActiveAt: 1_000,
+    archived: { at: 2_000, by: "manual", alone: false },
+  };
+  const legacyDetail = {
+    session: { key: "legacy-1", title: "老站归档对话", runtime: "claude", model: "claude-opus-5-5", process: "cold", pending: 0, lastActiveAt: 1_500, archivedAt: 2_500, archivedBy: "manual" },
+    threads: [{ id: 77, surface: "chat", channel: "CHAT", threadTs: "1.1", title: "老站归档对话", createdAt: 1_000, hiddenAt: 2_500, lastMessage: { seq: 3, authorKind: "person", author: "a@x.com", authorName: "Ada", text: "老站最后一条消息", createdAt: 1_500 } }],
+    turns: [],
+    jobs: [],
+  };
+  const said: Record<string, unknown> = {
+    ...base(),
+    "GET /chats?archived=1&session=arch-1": { rows: [archivedRow], scope: ["arch-1"] },
+    "GET /chats?archived=1&session=legacy-1": { rows: [], scope: [] },
+    "GET /sessions/legacy-1?turns=0&jobs=now": legacyDetail,
+    "GET /chats?archived=1&session=gone-1": { rows: [], scope: [] },
+    "GET /sessions/gone-1?turns=0&jobs=now": status(404, { error: "unknown session gone-1" }),
+  };
+  const { core, host } = await started(said);
+  const ui = core.connect();
+  const values = new Map<number, unknown>();
+
+  subscribe(core, ui, 1, { topic: "chatPeek", station: S, session: "arch-1" });
+  subscribe(core, ui, 2, { topic: "chatPeek", station: S, session: "legacy-1" });
+  subscribe(core, ui, 3, { topic: "chatPeek", station: S, session: "gone-1" });
+  await host.time.pass(500, 10);
+  apply(host, values);
+
+  const got = v(values, 1);
+  assert.equal(got.id, "arch-1");
+  assert.equal(got.title, "Opus 代码评审：PR #146");
+  assert.equal(got.archived, true);
+  assert.equal(got.thread, 42);
+  assert.equal(got.last.preview, "评审完成，建议直接合入");
+  assert.equal(typeof got.time.lastActiveAt.ago, "string");
+
+  const leg = v(values, 2);
+  assert.equal(leg.id, "legacy-1");
+  assert.equal(leg.title, "老站归档对话");
+  assert.equal(leg.archived, true);
+  assert.equal(leg.thread, 77);
+  assert.equal(leg.last.preview, "老站最后一条消息");
+  assert.equal(typeof leg.time.lastActiveAt.ago, "string");
+
+  assert.equal(values.get(3), null, "404 session resolves to null");
+
+  // Re-subscribing to an already-fetched archived chat reuses the fresh cached row without another HTTP read.
+  const archReadsBefore = host.requests.flatMap(readsOf).filter((u) => u.includes("/admin/api/chats?archived=1&session=arch-1")).length;
+  assert.equal(archReadsBefore, 1);
+  core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
+  subscribe(core, ui, 4, { topic: "chatPeek", station: S, session: "arch-1" });
+  await host.time.pass(500, 10);
+  apply(host, values);
+  assert.equal(v(values, 4).title, "Opus 代码评审：PR #146");
+  const archReadsAfter = host.requests.flatMap(readsOf).filter((u) => u.includes("/admin/api/chats?archived=1&session=arch-1")).length;
+  assert.equal(archReadsAfter, 1, "fresh archived chatPeek does not refetch on repeat hover");
+
+  // Cached peekChatRow returns a reference-identical frozen object across repeated reads and skips swipeAsk.
+  const mem = core.inner.stations.link(S)?.memory.get("chatPeek\narch-1") as J;
+  assert.equal(Object.isFrozen(mem), true);
+  assert.equal(Object.isFrozen(mem.row), true);
+  const swipeBefore = work.swipeAsks;
+  const rowsBefore = work.rows;
+  const p1 = core.inner.views.peekChatRow(S, mem.row, true);
+  const p2 = core.inner.views.peekChatRow(S, mem.row, true);
+  assert.equal(p1, p2, "peekChatRow memoizes frozen row references");
+  assert.equal(Object.isFrozen(p1), true);
+  assert.equal(work.swipeAsks, swipeBefore, "archived peekChatRow skips swipeAsk work");
+  assert.equal(work.rows, rowsBefore, "repeat peekChatRow hits WeakMap cache without rebuilding row");
+
+  // session-removed invalidates cached chatPeek so re-hovering re-fetches and reflects deletion.
+  said["GET /chats?archived=1&session=arch-1"] = { rows: [], scope: [] };
+  said["GET /sessions/arch-1?turns=0&jobs=now"] = status(404, { error: "unknown session arch-1" });
+  core.receive(ui, { kind: "unsubscribe", id: 4, unsubscribe: true });
+  core.inner.stations.onEvent(S, "session-removed", JSON.stringify({ key: "arch-1" }));
+  subscribe(core, ui, 5, { topic: "chatPeek", station: S, session: "arch-1" });
+  await host.time.pass(500, 10);
+  apply(host, values);
+  assert.equal(values.get(5), null, "deleted session invalidates cached archived chatPeek");
+  const archReadsAfterDelete = host.requests.flatMap(readsOf).filter((u) => u.includes("/admin/api/chats?archived=1&session=arch-1")).length;
+  assert.equal(archReadsAfterDelete, 2, "re-fetches after session-removed invalidation");
+
+  // Legacy station thread-key fallback (`t:<id>` -> GET /threads/<id>) and bounded error cleanup on unsubscribe.
+  said["GET /chats?archived=1&thread=88"] = { rows: [], scope: [] };
+  said["GET /threads/88"] = {
+    id: 88, title: "老站线程归档", home: "legacy-t88", createdAt: 1_000, hiddenAt: 2_000,
+    lastMessage: { seq: 2, authorKind: "person", author: "a@x.com", authorName: "Ada", text: "老站线程摘要", createdAt: 1_800 },
+  };
+  subscribe(core, ui, 6, { topic: "chatPeek", station: S, session: "t:88" });
+  said["GET /chats?archived=1&session=err-500"] = status(500, { error: "boom" });
+  subscribe(core, ui, 7, { topic: "chatPeek", station: S, session: "err-500" });
+  await host.time.pass(500, 10);
+  apply(host, values);
+  assert.equal(v(values, 6).title, "老站线程归档");
+  assert.equal(v(values, 6).archived, true);
+  assert.equal(v(values, 6).last.preview, "老站线程摘要");
+  const errKey = [...(core.inner.stations.link(S)?.errors.keys() ?? [])].find((k) => k.includes("err-500"));
+  assert.ok(errKey !== undefined, "HTTP 500 records topic error while open");
+  core.receive(ui, { kind: "unsubscribe", id: 7, unsubscribe: true });
+  await host.settle();
+  assert.equal(core.inner.stations.link(S)?.errors.has(errKey), false, "closing chatPeek clears its error entry");
+
+  // In-flight first hover race with TWO consecutive invalidations (session update followed by session-removed while
+  // the first HTTP response is still in flight): the coalesced queued re-fetch must capture the latest version when
+  // it starts rather than being discarded as stale, and the open card must settle to null (never hang waiting).
+  let releaseFirst!: () => void;
+  let raceCalls = 0;
+  said["GET /chats?archived=1&session=race-1"] = { rows: [], scope: [] };
+  said["GET /sessions/race-1?turns=0&jobs=now"] = status(404, { error: "unknown session race-1" });
+  stationLater(host, (req) => {
+    if (!req.url.includes("/admin/api/chats?archived=1&session=race-1")) return undefined;
+    raceCalls += 1;
+    if (raceCalls === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve(jsonResponse(200, {
+          rows: [{ ...archivedRow, id: "race-1", session: "race-1", title: "即将被删的归档" }],
+          scope: ["race-1"],
+        }));
+      });
+    }
+    return undefined;
+  });
+  subscribe(core, ui, 8, { topic: "chatPeek", station: S, session: "race-1" });
+  await host.time.pass(50, 10);
+  assert.equal(raceCalls, 1, "first in-flight chatPeek request started");
+  core.inner.stations.onEvent(S, "session", JSON.stringify({ key: "race-1", runtime: "claude", process: "cold", pending: 0 }));
+  core.inner.stations.onEvent(S, "session-removed", JSON.stringify({ key: "race-1" }));
+  releaseFirst();
+  await host.time.pass(500, 10);
+  apply(host, values);
+  assert.equal(raceCalls, 2, "open chatPeek re-fetched after two consecutive mid-flight invalidations");
+  assert.equal(values.get(8), null, "stale in-flight archived response was discarded and card settled to null");
+
+  // Normal session updates for unpeeked sessions never trigger a SQLite keeper load for `chatPeek`.
+  const memObj = core.inner.stations.link(S)?.memory;
+  assert.equal(memObj?.hasLoaded("chatPeek\nunpeeked-1"), false);
+  core.inner.stations.onEvent(S, "session", JSON.stringify({ key: "unpeeked-1", runtime: "claude", process: "cold", pending: 0 }));
+  assert.equal(memObj?.hasLoaded("chatPeek\nunpeeked-1"), false);
   core.close();
 });

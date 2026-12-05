@@ -1,4 +1,4 @@
-// The step the session backfill copies an old store's jobs into job_ends by (`job-ends`: station/mb/src/legacy
+// The step the session backfill copies an old store's jobs into job_ends by (`job-ends`: stillfail-pion
 // `job_ends_step` and pion/station builders_legacy `job_ends_step`), in TypeScript to compare the programs with: the
 // station has no step in TypeScript to fall back to. What it runs of it is src/store/job-ends.ts's.
 import type { DatabaseSync } from "node:sqlite";

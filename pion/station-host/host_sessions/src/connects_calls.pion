@@ -1,0 +1,514 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_upkeep"
+import "js_json"
+import "sql_db"
+import "station_common"
+
+// The connects' routes that ask Slack, Feishu or another station (api/routes/{connects,slack,feishu,comma,group}.ts,
+// connects/workspace.ts `move`), on the sessions actor's wait pool: config.json written through `update_config`, what
+// came of it told the actor (`MemberConnects::told`).
+
+// A route's answer, or its refusal.
+struct Answered {
+  body : base_codec::Json
+  overview : String
+  changed : Bool
+  // A connect to connect again ("": none), as routes/connects.ts `reconnect`.
+  reconnect : String
+}
+
+fn route_answer(body : base_codec::Json, overview : String, changed : Bool) -> Answered { Answered::{body:body,overview:overview,changed:changed,reconnect:""} }
+
+fn MemberConnects::run(self : MemberConnects, w : World) -> Unit {
+  let call = self.call
+  let asker = asker_of(w,self.data,call)
+  let input = match base_codec::json_parse(call.body) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  // (a route's empty segments as Node's patterns read them: `/*connects/+(x)/*`)
+  let parts : Array[String] = []
+  for p in call.path.split("/") { if p != "" { parts.push(p) } }
+  let n = parts.length()
+  let data = self.data
+  let done = fn(res : Result[Answered,Refusal]) { match res { Ok(a) => self.told(200,if a.body is Null { base_codec::json_obj([]) } else { a.body },a.overview,a.changed,a.reconnect); Err(r) => self.refused(r) } }
+  let res = match (call.method,n) {
+    ("GET",3) if parts[0] == "threads" && parts[2] == "relay" => relay_places(w,self,asker,seg(parts[1]))
+    ("GET",4) if parts[0] == "threads" && parts[2] == "relay" && parts[3] == "people" => relay_people(w,self,asker,seg(parts[1]),call.query)
+    ("POST",3) if parts[0] == "threads" && parts[2] == "relay" => match relay_post(w,self,asker,seg(parts[1]),input) { Ok(r) => { self.relayed(r); return }; Err(e) => Err(e) }
+    ("POST",1) if parts[0] == "connects" => new_slack_connect(w,self,asker,input)
+    ("PUT",2) if parts[0] == "connects" && call.hub_enable != "" => check_connect_enable(w,self,asker,seg(parts[1]),input)
+    ("PUT",2) if parts[0] == "connects" => match add_connect_held(w,self,asker,seg(parts[1]),input) { Ok(_) => Ok(Answered::{body:base_codec::json_null(),overview:"*",changed:true,reconnect:""}); Err(r) => Err(r) }
+    ("POST",3) if parts[0] == "connects" && parts[2] == "move" => move_connect(w,self,asker,seg(parts[1]),input)
+    ("POST",4) if parts[0] == "connects" && parts[2] == "hub" => hub_move(w,self,asker,seg(parts[1]),parts[3],input)
+    ("GET",3) | ("PUT",3) | ("POST",3) if parts[0] == "connects" && parts[2] == "slack-app" => slack_app_route(w,data,asker,call.method,seg(parts[1]),input)
+    ("POST",2) if parts[0] == "slack" && parts[1] == "apps" => make_slack_app(w,data,asker,input)
+    ("POST",2) if parts[0] == "slack" && parts[1] == "installs" => slack_installed(w,data,asker,input)
+    ("POST",2) if parts[0] == "slack" && parts[1] == "verify" => slack_verify(w,data,asker,input)
+    ("POST",2) if parts[0] == "slack" && parts[1] == "config-tokens" => add_config_token(w,data,asker,input)
+    ("GET",2) if parts[0] == "slack" && parts[1] == "people" => slack_people(w,data,asker)
+    ("DELETE",3) if parts[0] == "slack" && parts[1] == "apps" => drop_made_app(w,data,asker,seg(parts[2]))
+    ("DELETE",3) if parts[0] == "slack" && parts[1] == "config-tokens" => drop_config_token(w,data,asker,seg(parts[2]))
+    ("POST",2) if parts[0] == "feishu" && parts[1] == "verify" => feishu_verify(w,data,asker,input)
+    ("POST",2) if parts[0] == "feishu" && parts[1] == "connects" => feishu_create(w,self,asker,input)
+    ("POST",2) if parts[0] == "feishu" && parts[1] == "registrations" => feishu_begin(w,self,asker,call,input)
+    ("DELETE",3) if parts[0] == "feishu" && parts[1] == "registrations" => feishu_cancel(w,self,asker,call,seg(parts[2]))
+    ("PUT",4) if parts[0] == "feishu" && parts[1] == "connects" && parts[3] == "secret" => feishu_secret(w,data,asker,seg(parts[2]),input)
+    ("POST",2) if parts[0] == "comma" && parts[1] == "connects" => comma_create(w,self,asker,input)
+    ("POST",2) if parts[0] == "group" && parts[1] == "connects" => group_create(w,self,asker,input)
+    _ => Err(refusal(404,"no route " + call.method + " " + call.path))
+  }
+  done(res)
+}
+
+fn trimmed(v : base_codec::Json, key : String) -> String { field(v,key).trim() }
+
+fn claimed_elsewhere(w : World, data : String, plane : Option[host_mesh::PlaneInbox], ws : String, id : String) -> String {
+  if ws == "" || id == "" { return "" }
+  let p = match plane { Some(p) => p; None => return "" }
+  let (here,_) = here_of(p)
+  if here == "" { return "" }
+  let holder = host_upkeep::connect_claimed_elsewhere(w,data,here,ws,id)
+  if holder == "" { return "" }
+  let roster = plane_answer(p,true,ws)
+  let stations = match prop(roster,"stations") { Arr(ss) => ss; _ => [] }
+  for s in stations {
+    if field(s,"id") == holder {
+      let name = field(s,"name")
+      return if name != "" { name } else { holder }
+    }
+  }
+  holder
+}
+
+// `add_connect` after checking the connect directory (`claimed_elsewhere`) and asking the workspace's other stations
+// whether one with its secret runs there (`held_by`).
+fn add_connect_held(w : World, job : MemberConnects, asker : Asker, id : String, input : base_codec::Json) -> Result[Unit,Refusal] {
+  let kind = if field(input,"kind") == "" { "slack" } else { field(input,"kind") }
+  let own = match kind_entry(asker.words,kind,prop(input,kind),base_codec::json_null()) { Ok(Some(o)) => o; _ => base_codec::json_null() }
+  let ws = if asker.viewer.workspace != "" { asker.viewer.workspace } else { asker.home }
+  let there = claimed_elsewhere(w,job.data,job.plane,ws,id)
+  if there != "" { return Err(refusal(409,asker.tr("station.connect.heldElsewhere",[("station",there)]))) }
+  let held = held_by(job.plane,ws,kind,own)
+  if held != "" { return Err(refusal(409,asker.tr("station.connect.heldElsewhere",[("station",held)]))) }
+  if !(prop(input,"enabled") is Bool(false)) { hub_check_duplicate(job,ws,connect_print(kind,own))? }
+  add_connect(w,job.data,asker,id,input)
+}
+
+fn hub_check_duplicate(job : MemberConnects, workspace : String, fp : String) -> Result[Unit,Refusal] {
+  if fp == "" || workspace == "" { return Ok(()) }
+  match job.plane {
+    Some(plane) if plane.has_hub_connectors() => match plane.connector_ask(job.stop,workspace,"connect.list",base_codec::json_obj([])) {
+      Ok(list) => match prop(list,"connects") {
+        Arr(rows) if hub_move_active(rows,fp) => Err(refusal(409,"These credentials already belong to an active Monoid Hub connector"))
+        _ => Ok(())
+      }
+      Err(e) => Err(refusal(503,e))
+    }
+    _ => Ok(())
+  }
+}
+
+fn check_connect_enable(w : World, job : MemberConnects, asker : Asker, id : String, patch : base_codec::Json) -> Result[Answered,Refusal] {
+  let proposed_cfg = read_config_obj(w,job.data)
+  check_connect_edit(proposed_cfg,id,job.call.hub_enable)?
+  patch_connect(proposed_cfg,asker,id,patch,job.call.local)?
+  let proposed = connects_of(base_codec::json_obj(proposed_cfg))
+  let _ = asker.mine(proposed,id)?
+  let next = match hub_move_entry(proposed,id) { Some(c) => c; None => return Err(refusal(404,"Connector not found")) }
+  let kind = optional(field(next,"kind")).unwrap_or("slack")
+  let ws = optional(host_connects::connect_workspace(next)).unwrap_or(asker.home)
+  hub_check_duplicate(job,ws,connect_print(kind,prop(next,kind)))?
+  Ok(route_answer(base_codec::json_obj([]),"*",false))
+}
+
+fn with_input(input : base_codec::Json, kind : String, own : base_codec::Json) -> base_codec::Json { with_key(with_key(input,"kind",base_codec::json_str(kind)),kind,own) }
+
+fn free_id_of(w : World, data : String, name : String, fallback : String) -> String {
+  free_connect_id(connects_of(base_codec::json_obj(read_config_obj(w,data))),connect_slug(name,fallback))
+}
+
+// Config edit `f` said in the asker's words where it refuses (a 400 unless a Refusal says otherwise).
+fn edit_config(w : World, data : String, f : (Array[(String,base_codec::Json)]) -> Result[Bool,Refusal]) -> Result[Unit,Refusal] {
+  let why : Array[Refusal] = []
+  match host_upkeep::update_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,String] { match f(cfg) { Ok(b) => Ok(b); Err(r) => { why.push(r); Err(r.words) } } }) {
+    Ok(_) => Ok(())
+    Err(e) => Err(if why.length() > 0 { why[0] } else { refusal(400,e) })
+  }
+}
+
+// A connect's `slack` (or `feishu`) part changed in place: `f` of what it has.
+fn set_connect_part(w : World, data : String, id : String, kind : String, f : (base_codec::Json) -> base_codec::Json) -> Result[Unit,Refusal] {
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    let list : Array[base_codec::Json] = []
+    for c in connects_of(base_codec::json_obj(cfg)) { list.push(if field(c,"id") == id { with_key(c,kind,f(prop(c,kind))) } else { c }) }
+    base_codec::json_obj_set(cfg,"connects",base_codec::json_arr(list))
+    Ok(true)
+  })
+}
+
+// ── Slack ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+// POST /connects: a Slack connect from its tokens, named as its bot is (`newSlackConnect`).
+fn new_slack_connect(w : World, job : MemberConnects, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let data = job.data
+  let given = prop(input,"slack")
+  let cfg = base_codec::json_obj(read_config_obj(w,data))
+  let app_token = trimmed(given,"appToken")
+  let install = match prop(given,"install") { Str(s) => Some(s); _ => None }
+  let installed = match install { Some(k) => match made_app(cfg,k) { Some(a) => prop(a,"oauth"); None => base_codec::json_null() }; None => base_codec::json_null() }
+  if install.is_some() && !(prop(installed,"botToken") is Str(_)) { return Err(refusal(400,asker.tr("station.slackApp.notInstalled",[]))) }
+  let bot_token = match prop(installed,"botToken") { Str(t) => t; _ => trimmed(given,"botToken") }
+  let (identity,errors) = verify_slack_tokens(w,asker.words,app_token,bot_token)
+  let who = match identity { Some(i) if errors.length() == 0 => i; _ => return Err(refusal(400,if errors.length() == 0 { asker.tr("station.slackApp.badToken",[]) } else { errors.join(asker.tr("station.list.semicolon",[])) })) }
+  let app_given = trimmed(given,"appId")
+  let made = match install { Some(k) => made_app(cfg,k); None => if app_given != "" { made_app(cfg,app_given) } else { None } }
+  // (an app made here, being connected: Socket Mode and its events on in its manifest)
+  match made {
+    Some(m) => match edit_manifest(w,data,field(m,"by"),field(m,"appId"),fn(cur : base_codec::Json) -> Option[base_codec::Json] { Some(with_socket_mode(cur,true)) }) {
+      Ok(_) => ()
+      Err(e) => return Err(refusal(400,asker.tr("station.slackApp.socketModeFailed",[("error",slack_error(asker.words,e))])))
+    }
+    None => ()
+  }
+  let name = if field(who,"botName") == "" { DEFAULT_APP_NAME } else { field(who,"botName") }
+  let id = free_id_of(w,data,name,"slack")
+  let app = match made { Some(m) => field(m,"appId"); None => app_given }
+  let own : Array[(String,base_codec::Json)] = [("appToken",base_codec::json_str(app_token)),("botToken",base_codec::json_str(bot_token)),("team",base_codec::json_obj([("id",prop(who,"teamId")),("name",prop(who,"team"))])),("botName",prop(who,"botName"))]
+  if prop(who,"botImage") is Str(_) { own.push(("botImage",prop(who,"botImage"))) }
+  add_connect_held(w,job,asker,id,with_input(input,"slack",base_codec::json_obj(own)))?
+  match made {
+    // (its app is connected now: no longer one waiting)
+    Some(m) => edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+      let kept : Array[base_codec::Json] = []
+      match prop(base_codec::json_obj(cfg),"slackApps") { Arr(xs) => { for a in xs { if field(a,"appId") != field(m,"appId") { kept.push(a) } } }; _ => () }
+      base_codec::json_obj_set(cfg,"slackApps",base_codec::json_arr(kept))
+      Ok(true)
+    })?
+    None => ()
+  }
+  if app != "" { set_connect_part(w,data,id,"slack",fn(s : base_codec::Json) -> base_codec::Json { with_key(s,"appId",base_codec::json_str(app)) })? }
+  Ok(route_answer(base_codec::json_obj([("id",base_codec::json_str(id))]),"overview",true))
+}
+
+// The workspace an app is made in: the one asked for, or the only one the viewer has (`teamFor`).
+fn team_for(cfg : base_codec::Json, asker : Asker, input : base_codec::Json) -> Result[String,Refusal] {
+  let teams : Array[String] = []
+  for t in config_tokens(cfg) { if field(t,"by") == asker.id() { teams.push(field(t,"teamId")) } }
+  if teams.length() == 0 { return Err(refusal(400,asker.tr("station.slackApp.noConfigToken",[]))) }
+  let team = match prop(input,"team") { Str(t) => t; _ => if teams.length() == 1 { teams[0] } else { "" } }
+  if team == "" || !teams.contains(team) { return Err(refusal(400,asker.tr("station.slackApp.chooseTeam",[]))) }
+  Ok(team)
+}
+
+fn color_ok(c : String) -> Bool {
+  let t = c.trim()
+  if t.length() != 7 || !t.starts_with("#") { return false }
+  for i in 1..<7 { if station_common::hex_val(t.code_unit_at(i)) < 0 { return false } }
+  true
+}
+
+// A form's edits as serde reads them (`editOf`): None where a field has the wrong kind.
+fn edit_of(v : base_codec::Json) -> Option[base_codec::Json] {
+  if !is_obj(v) { return None }
+  let out : Array[(String,base_codec::Json)] = []
+  for key in ["name","displayName","description","longDescription","backgroundColor"] {
+    match prop(v,key) { Null => (); Str(s) => out.push((key,base_codec::json_str(s))); _ => return None }
+  }
+  match prop(v,"groups") { Null => (); Obj(gs) => { for g in gs { if !(g.1 is Bool(_)) { return None } }; out.push(("groups",base_codec::json_obj(gs))) }; _ => return None }
+  Some(base_codec::json_obj(out))
+}
+
+// POST /slack/apps: an app made for a connect to come (`makeSlackApp`), installed through Slack's OAuth where the
+// station is in still.fail cloud.
+fn make_slack_app(w : World, data : String, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let cfg = base_codec::json_obj(read_config_obj(w,data))
+  let by = asker.id()
+  let team = team_for(cfg,asker,input)?
+  let edit = edit_of(prop(input,"settings")).unwrap_or(base_codec::json_obj([]))
+  let name = if trimmed(edit,"name") != "" { trimmed(edit,"name") } else { DEFAULT_APP_NAME }
+  if field(edit,"backgroundColor") != "" && !color_ok(field(edit,"backgroundColor")) { return Err(refusal(400,asker.tr("station.slackApp.badColor",[]))) }
+  let cloud = read_cloud_doc(w,data)
+  let origin = field(cloud,"origin")
+  let place = origin != "" && field(cloud,"workspace") != "" && field(cloud,"station") != ""
+  let redirect = if place { Some(station_common::trim_trailing_slashes(origin) + "/slack/installed") } else { None }
+  let manifest = apply_slack_settings(slack_manifest(name,redirect),with_key(edit,"name",base_codec::json_str(name)))
+  let (app,client_id,client_secret) = match create_app(w,data,by,team,with_socket_mode(manifest,false)) { Ok(m) => m; Err(e) => return Err(refusal(400,asker.tr("station.slackApp.createFailed",[("error",slack_error(asker.words,e))]))) }
+  let icon = field(input,"icon")
+  let icon_error = if icon != "" { set_app_icon(w,data,asker.words,by,app,icon) } else { None }
+  let shown = match at_path(manifest,["display_information","name"]) { Str(n) => n; _ => name }
+  let made : Array[(String,base_codec::Json)] = [("appId",base_codec::json_str(app)),("name",base_codec::json_str(shown)),("teamId",base_codec::json_str(team)),("by",base_codec::json_str(by)),("created",sql_db::int64_to_json(clock_now_ms(w)))]
+  match redirect {
+    Some(r) if client_id != "" && client_secret != "" => {
+      let state = field(cloud,"workspace") + "/" + field(cloud,"station") + "~" + host_upkeep::random_hex(16)
+      let scopes = string_items(at_path(manifest,["oauth_config","scopes","bot"])).join(",")
+      let enc = host_connects::url_encode_form_part
+      let install = "https://slack.com/oauth/v2/authorize?client_id=" + enc(client_id) + "&scope=" + enc(scopes) + "&redirect_uri=" + enc(r) + "&state=" + enc(state)
+      made.push(("oauth",base_codec::json_obj([("state",base_codec::json_str(state)),("clientId",base_codec::json_str(client_id)),("clientSecret",base_codec::json_str(client_secret)),("redirectUri",base_codec::json_str(r)),("install",base_codec::json_str(install))])))
+    }
+    _ => ()
+  }
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    let list = match prop(base_codec::json_obj(cfg),"slackApps") { Arr(xs) => xs; _ => [] }
+    list.push(base_codec::json_obj(made))
+    base_codec::json_obj_set(cfg,"slackApps",base_codec::json_arr(list))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_obj([("appId",base_codec::json_str(app)),("iconError",match icon_error { Some(e) => base_codec::json_str(e); None => base_codec::json_null() })]),"",true))
+}
+
+// POST /slack/installs: an app made here was installed; its code becomes its bot token (`installed`).
+fn slack_installed(w : World, data : String, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let state = jtext(prop(input,"state"))
+  let oauth = match made_app(base_codec::json_obj(read_config_obj(w,data)),state) { Some(a) => prop(a,"oauth"); None => base_codec::json_null() }
+  if state == "" || oauth is Null || field(oauth,"state") != state { return Err(refusal(400,asker.tr("station.slackApp.installNotOurs",[]))) }
+  let got = match slack_app(w,"oauth.v2.access","",[("client_id",field(oauth,"clientId")),("client_secret",field(oauth,"clientSecret")),("code",jtext(prop(input,"code"))),("redirect_uri",field(oauth,"redirectUri"))]) {
+    Ok(d) => d
+    Err(e) => return Err(refusal(400,asker.tr("station.slackApp.installFailed",[("error",slack_error(asker.words,e))])))
+  }
+  let bot = jtext(prop(got,"access_token"))
+  let team = match at_path(got,["team","name"]) { Str(t) if t != "" => Some(t); _ => None }
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    let list : Array[base_codec::Json] = []
+    let had = match prop(base_codec::json_obj(cfg),"slackApps") { Arr(xs) => xs; _ => [] }
+    for a in had {
+      if field(prop(a,"oauth"),"state") != state || !is_obj(prop(a,"oauth")) { list.push(a); continue }
+      let o = with_key(prop(a,"oauth"),"botToken",base_codec::json_str(bot))
+      list.push(with_key(a,"oauth",match team { Some(t) => with_key(o,"installedTeam",base_codec::json_str(t)); None => without_key(o,"installedTeam") }))
+    }
+    base_codec::json_obj_set(cfg,"slackApps",base_codec::json_arr(list))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_obj([("team",match team { Some(t) => base_codec::json_str(t); None => base_codec::json_null() })]),"",true))
+}
+
+// POST /slack/verify: the tokens as given, blank ones the stored ones of `connect` (`verify`).
+fn slack_verify(w : World, data : String, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let cfg = base_codec::json_obj(read_config_obj(w,data))
+  let mut stored = base_codec::json_null()
+  match prop(input,"connect") {
+    Str(id) => {
+      let _ = asker.mine(connects_of(cfg),id)?
+      for c in connects_of(cfg) { if field(c,"id") == id && (field(c,"kind") == "" || field(c,"kind") == "slack") { stored = prop(c,"slack") } }
+    }
+    _ => ()
+  }
+  let pick = fn(key : String) -> String { if trimmed(input,key) != "" { trimmed(input,key) } else { field(stored,key) } }
+  let from_install = match prop(input,"install") { Str(k) => match made_app(cfg,k) { Some(a) => match at_path(a,["oauth","botToken"]) { Str(t) => Some(t); _ => None }; None => None }; _ => None }
+  let (identity,errors) = verify_slack_tokens(w,asker.words,pick("appToken"),match from_install { Some(t) => t; None => pick("botToken") })
+  Ok(route_answer(base_codec::json_obj([("identity",identity.unwrap_or(base_codec::json_null())),("errors",station_common::json_str_arr(errors))]),"",false))
+}
+
+// POST /slack/config-tokens: a Slack workspace the station makes apps in, by its configuration token's refresh token.
+fn add_config_token(w : World, data : String, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let refresh = jtext(prop(input,"refreshToken")).trim()
+  if !refresh.starts_with("xoxe-") { return Err(refusal(400,asker.tr("station.slackApp.badRefreshToken",[]))) }
+  let (access,next,expires,team) = match rotate_config_token(w,refresh) {
+    Ok(t) => t
+    Err(e) => return Err(refusal(400,asker.tr("station.slackApp.tokenRefused",[("error",match e { Said(m,c,d) => m + ": " + c + (if d is Null { "" } else { " " + base_codec::json_stringify(d) }); other => slack_error(asker.words,other) })])))
+  }
+  let owner = owner_of_config_token(w,access)
+  let made : Array[(String,base_codec::Json)] = [("accessToken",base_codec::json_str(access)),("refreshToken",base_codec::json_str(next)),("expiresAt",base_codec::json_num(expires.to_double())),("teamId",base_codec::json_str(team)),("by",base_codec::json_str(asker.id()))]
+  if !(owner is Null) { made.push(("owner",owner)) }
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    base_codec::json_obj_set(cfg,"slackConfigTokens",upsert_token(prop(base_codec::json_obj(cfg),"slackConfigTokens"),base_codec::json_obj(made)))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_obj([("teamId",base_codec::json_str(team))]),"overview",true))
+}
+
+// DELETE /slack/apps/:id: a made app dropped from those waiting (it stays in Slack); only its maker's to drop.
+fn drop_made_app(w : World, data : String, asker : Asker, app : String) -> Result[Answered,Refusal] {
+  let mut mine = false
+  for a in made_apps(base_codec::json_obj(read_config_obj(w,data))) { if field(a,"appId") == app && field(a,"by") == asker.id() { mine = true } }
+  if !mine { return Err(refusal(404,asker.tr("station.slackApp.notFound",[]))) }
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    let kept : Array[base_codec::Json] = []
+    match prop(base_codec::json_obj(cfg),"slackApps") { Arr(xs) => { for a in xs { if field(a,"appId") != app { kept.push(a) } } }; _ => () }
+    base_codec::json_obj_set(cfg,"slackApps",base_codec::json_arr(kept))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_null(),"*",true))
+}
+
+// DELETE /slack/config-tokens/:team: the viewer's own token of that workspace gone.
+fn drop_config_token(w : World, data : String, asker : Asker, team : String) -> Result[Answered,Refusal] {
+  edit_config(w,data,fn(cfg : Array[(String,base_codec::Json)]) -> Result[Bool,Refusal] {
+    let kept : Array[base_codec::Json] = []
+    match prop(base_codec::json_obj(cfg),"slackConfigTokens") { Arr(xs) => { for t in xs { if field(t,"by") != asker.id() || field(t,"teamId") != team { kept.push(t) } } }; _ => () }
+    base_codec::json_obj_set(cfg,"slackConfigTokens",base_codec::json_arr(kept))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_null(),"*",true))
+}
+
+// GET /slack/people: the people of the Slack workspaces of the viewer's workspace's connects, once each by email
+// (`people`): bots and deactivated ones left out, guests marked, guests last.
+fn slack_people(w : World, data : String, asker : Asker) -> Result[Answered,Refusal] {
+  let found : Array[base_codec::Json] = []
+  let seen : Array[String] = []
+  let errors : Array[String] = []
+  for c in connects_of(base_codec::json_obj(read_config_obj(w,data))) {
+    if (field(c,"kind") != "" && field(c,"kind") != "slack") || !asker.sees(c) { continue }
+    let s = prop(c,"slack")
+    let token = field(s,"botToken")
+    if token == "" || !(prop(c,"enabled") is Bool(true) || prop(c,"enabled") is Null) { continue }
+    let named = if field(s,"botName") != "" { field(s,"botName") } else { field(c,"id") }
+    let team = match at_path(s,["team","name"]) { Str(t) => base_codec::json_str(t); _ => base_codec::json_null() }
+    let mut cursor = ""
+    while true {
+      let params : Array[(String,String)] = [("limit","200")]
+      if cursor != "" { params.push(("cursor",cursor)) }
+      let page = match slack_web(w,"users.list",token,params) { Ok(p) => p; Err(e) => { errors.push(asker.tr("station.list.labeled",[("name",named),("note",e)])); break } }
+      let members = match prop(page,"members") { Arr(ms) => ms; _ => [] }
+      for m in members {
+        let email = station_common::ascii_lower(field(prop(m,"profile"),"email"))
+        if prop(m,"is_bot") is Bool(true) || prop(m,"deleted") is Bool(true) || field(m,"id") == "USLACKBOT" || email == "" || seen.contains(email) { continue }
+        seen.push(email)
+        let name = match first_string([at_path(m,["profile","real_name"]),prop(m,"real_name"),prop(m,"name")],fn(n : String) -> Bool { n != "" }) { Some(n) => n; None => email }
+        found.push(base_codec::json_obj([("email",base_codec::json_str(email)),("name",base_codec::json_str(name)),("image",match at_path(m,["profile","image_72"]) { Str(i) => base_codec::json_str(i); _ => base_codec::json_null() }),("guest",base_codec::json_bool(prop(m,"is_restricted") is Bool(true) || prop(m,"is_ultra_restricted") is Bool(true))),("team",team)]))
+      }
+      cursor = field(prop(page,"response_metadata"),"next_cursor")
+      if cursor == "" { break }
+    }
+  }
+  // (guests after the others, each by name as JavaScript compares strings)
+  let sorted = sort_people(found)
+  Ok(route_answer(base_codec::json_obj([("people",base_codec::json_arr(sorted)),("errors",station_common::json_str_arr(errors))]),"",false))
+}
+
+fn sort_people(xs : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for x in xs {
+    let mut at = out.length()
+    for i in 0..<out.length() {
+      let y = out[i]
+      let gx = prop(x,"guest") is Bool(true)
+      let gy = prop(y,"guest") is Bool(true)
+      if (!gx && gy) || (gx == gy && js_less(field(x,"name"),field(y,"name"))) { at = i; break }
+    }
+    let next : Array[base_codec::Json] = []
+    for i in 0..<out.length() { if i == at { next.push(x) }; next.push(out[i]) }
+    if at == out.length() { next.push(x) }
+    out.clear()
+    for y in next { out.push(y) }
+  }
+  out
+}
+
+// `a < b` as JavaScript compares strings: by UTF-16 code units.
+fn js_less(a : String, b : String) -> Bool { js_json::js_compare(a,b) < 0 }
+
+// GET, PUT, POST /connects/:id/slack-app: the connect's app as its form shows it, changed, or made.
+fn slack_app_route(w : World, data : String, asker : Asker, method : String, id : String, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let cfg = base_codec::json_obj(read_config_obj(w,data))
+  let mut connect = base_codec::json_null()
+  for c in connects_of(cfg) { if field(c,"id") == id && (field(c,"kind") == "" || field(c,"kind") == "slack") { connect = c } }
+  if connect is Null { return Err(refusal(404,"unknown connect " + id)) }
+  let s = prop(connect,"slack")
+  let team = field(prop(s,"team"),"id")
+  let by = asker.id()
+  let app = if field(s,"appId") != "" { Ok(field(s,"appId")) } else if field(s,"botToken") == "" { Ok("") } else { app_id_of(w,field(s,"botToken")) }
+  let groups = strs({ let g : Array[String] = []; for x in slack_groups() { g.push(x.0) }; g })
+  let state = fn(state : String, app : base_codec::Json, links : base_codec::Json, settings : base_codec::Json, error : Option[String]) -> Answered {
+    let fs : Array[(String,base_codec::Json)] = [("state",base_codec::json_str(state)),("appId",app),("links",links),("settings",settings),("groups",groups)]
+    match error { Some(e) => fs.push(("error",base_codec::json_str(e))); None => () }
+    route_answer(base_codec::json_obj(fs),"",false)
+  }
+  match method {
+    "GET" => {
+      let app_id = match app { Ok(a) => a; Err(e) => return Ok(state("no_app",base_codec::json_null(),base_codec::json_null(),base_codec::json_null(),Some(slack_error(asker.words,e)))) }
+      if app_id == "" { return Ok(state("no_app",base_codec::json_null(),base_codec::json_null(),base_codec::json_null(),None)) }
+      let links = slack_app_links(app_id,team)
+      let mut has = false
+      for t in config_tokens(cfg) { if field(t,"by") == by { has = true } }
+      if !has { return Ok(state("no_config_token",base_codec::json_str(app_id),links,base_codec::json_null(),None)) }
+      match export_manifest(w,data,by,app_id) {
+        Ok(m) => Ok(state("ok",base_codec::json_str(app_id),links,slack_settings_of(m),None))
+        Err(e) => Ok(state("error",base_codec::json_str(app_id),links,base_codec::json_null(),Some(slack_error(asker.words,e))))
+      }
+    }
+    "PUT" => {
+      let app_id = match app { Ok(a) => a; Err(e) => return Err(refusal(500,slack_error(asker.words,e))) }
+      if app_id == "" { return Err(refusal(400,asker.tr("station.slackApp.none",[]))) }
+      let edit : Array[(String,base_codec::Json)] = []
+      for key in ["name","displayName","description","longDescription","backgroundColor"] { match prop(input,key) { Str(v) => edit.push((key,base_codec::json_str(v))); _ => () } }
+      match prop(input,"groups") { Obj(gs) => { let mut all = true; for g in gs { if !(g.1 is Bool(_)) { all = false } }; if all { edit.push(("groups",base_codec::json_obj(gs))) } }; _ => () }
+      let e = base_codec::json_obj(edit)
+      if prop(e,"name") is Str(_) && trimmed(e,"name") == "" { return Err(refusal(400,asker.tr("station.slackApp.nameEmpty",[]))) }
+      if field(e,"backgroundColor") != "" && !color_ok(field(e,"backgroundColor")) { return Err(refusal(400,asker.tr("station.slackApp.badColor",[]))) }
+      let updated = match edit_manifest(w,data,by,app_id,fn(cur : base_codec::Json) -> Option[base_codec::Json] { Some(apply_slack_settings(cur,e)) }) {
+        Ok(u) => u
+        Err(x) => return Err(refusal(400,asker.tr("station.slackApp.updateRefused",[("error",slack_error(asker.words,x))])))
+      }
+      let icon = field(input,"icon")
+      let icon_error = if icon != "" { set_app_icon(w,data,asker.words,by,app_id,icon) } else { None }
+      // (its name here is its bot's in Slack: read again by connecting it again, its worker started anew)
+      let renamed = prop(e,"name") is Str(_) || prop(e,"displayName") is Str(_)
+      Ok(Answered::{body:base_codec::json_obj([("permissionsUpdated",base_codec::json_bool(updated)),("iconError",match icon_error { Some(x) => base_codec::json_str(x); None => base_codec::json_null() }),("links",slack_app_links(app_id,team))]),overview:"",changed:false,reconnect:if renamed { id } else { "" }})
+    }
+    _ => {
+      match app { Ok(a) if a != "" => return Err(refusal(400,asker.tr("station.slackApp.already",[]))); Err(e) => return Err(refusal(500,slack_error(asker.words,e))); _ => () }
+      let name = if trimmed(input,"name") != "" { trimmed(input,"name") } else if field(s,"botName") != "" { field(s,"botName") } else { id }
+      let team_id = team_for(cfg,asker,input)?
+      let (made,_,_) = match create_app(w,data,by,team_id,slack_manifest(name,None)) { Ok(m) => m; Err(e) => return Err(refusal(400,asker.tr("station.slackApp.createFailed",[("error",slack_error(asker.words,e))]))) }
+      set_connect_part(w,data,id,"slack",fn(x : base_codec::Json) -> base_codec::Json { with_key(x,"appId",base_codec::json_str(made)) })?
+      Ok(route_answer(base_codec::json_obj([("appId",base_codec::json_str(made)),("links",slack_app_links(made,team_id))]),"",true))
+    }
+  }
+}
+
+// ── Comma and group ─────────────────────────────────────────────────────────────────────────────────────────────
+
+// The line Comma's still.fail plugin shows (`commaLine`): `comma <server> <token>`, its address kept as the https one.
+fn comma_line(line : String) -> Option[base_codec::Json] {
+  let words : Array[String] = []
+  for x in line.trim().replace("\t"," ").replace("\n"," ").replace("\r"," ").split(" ") { if x != "" { words.push(x) } }
+  if words.length() != 3 || words[0] != "comma" { return None }
+  let server = words[1]
+  let token = words[2]
+  let colon = server.index_of("://")
+  if colon <= 0 { return None }
+  let scheme = match station_common::ascii_lower(server.slice(0,colon)) { "https" | "wss" => "https"; "http" | "ws" => "http"; _ => return None }
+  let mut host = server.slice(colon + 3,server.length())
+  for stop in ["/","?","#"] { let at = host.index_of(stop); if at >= 0 { host = host.slice(0,at) } }
+  let at_sign = last_at(host,"@")
+  if at_sign >= 0 { host = host.slice(at_sign + 1,host.length()) }
+  host = station_common::ascii_lower(host)
+  if (scheme == "https" && host.ends_with(":443")) || (scheme == "http" && host.ends_with(":80")) { host = host.slice(0,last_at(host,":")) }
+  if host == "" || token.length() < 8 || token.length() > 512 { return None }
+  for i in 0..<token.length() { let c = token.code_unit_at(i); if !(station_common::is_ascii_alnum(c) || c == 95 || c == 45) { return None } }
+  Some(base_codec::json_obj([("server",base_codec::json_str(scheme + "://" + host)),("token",base_codec::json_str(token))]))
+}
+
+// POST /comma/connects: a connect made of the line Comma shows, its agents' model as `bind` says.
+fn comma_create(w : World, job : MemberConnects, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let line = match comma_line(field(input,"line")) { Some(l) => l; None => return Err(refusal(400,asker.tr("station.comma.badLine",[]))) }
+  let connects = connects_of(base_codec::json_obj(read_config_obj(w,job.data)))
+  let taken : Array[String] = []
+  for c in connects { taken.push(field(c,"id")) }
+  let mut id = "comma"
+  let mut n = 2
+  while taken.contains(id) { id = "comma-" + n.to_string(); n = n + 1 }
+  add_connect_held(w,job,asker,id,base_codec::json_obj([("bind",prop(input,"bind")),("kind",base_codec::json_str("comma")),("mode",base_codec::json_str("multi-session")),("comma",line)]))?
+  Ok(route_answer(base_codec::json_obj([("id",base_codec::json_str(id))]),"overview",true))
+}
+
+// POST /group/connects: a connect made of a server, its relays and a code, joined once saved.
+fn group_create(w : World, job : MemberConnects, asker : Asker, input : base_codec::Json) -> Result[Answered,Refusal] {
+  let given = prop(input,"group")
+  if !is_obj(given) { return Err(refusal(400,asker.tr("station.group.badServer",[]))) }
+  // (checked in the asker's words before it is saved)
+  let _ = group_entry(asker.words,given,base_codec::json_null())?
+  if !(prop(given,"code") is Str(_)) || host_connects::normalize_group_code(field(given,"code")).is_none() { return Err(refusal(400,asker.tr("station.group.noCode",[]))) }
+  let id = free_id_of(w,job.data,if trimmed(given,"botName") != "" { field(given,"botName") } else { "group" },"group")
+  add_connect_held(w,job,asker,id,with_key(with_key(input,"kind",base_codec::json_str("group")),"group",given))?
+  Ok(route_answer(base_codec::json_obj([("id",base_codec::json_str(id))]),"overview",true))
+}
+
+// Where `needle` (one ASCII character) last is in `s` (-1: nowhere).
+fn last_at(s : String, needle : String) -> Int {
+  let c = needle.code_unit_at(0)
+  let mut i = s.length() - 1
+  while i >= 0 { if s.code_unit_at(i) == c { return i }; i = i - 1 }
+  -1
+}

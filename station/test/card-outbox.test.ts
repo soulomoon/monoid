@@ -259,3 +259,27 @@ test("a queue made before a rig's card had an outcome takes one, the outcomes wa
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name='card_outbox_wider'").get()?.n, 0);
   } finally { db.close(); }
 });
+
+test("a queue made before a password card had an outcome widens on password save and keeps waiting outcomes", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE card_outbox_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,next_id INTEGER NOT NULL) WITHOUT ROWID;
+      INSERT INTO card_outbox_meta VALUES(1,1,0);
+      CREATE TABLE card_outbox(thread INTEGER NOT NULL,ts TEXT NOT NULL,id INTEGER NOT NULL,
+        agent TEXT NOT NULL,field TEXT NOT NULL CHECK(field IN ('adb','signin','vault','rig')),
+        close_card INTEGER NOT NULL CHECK(close_card IN (0,1)),outcome TEXT NOT NULL,
+        PRIMARY KEY(thread,ts,id)) WITHOUT ROWID;
+      CREATE TABLE card_outbox_head(id INTEGER PRIMARY KEY,thread INTEGER NOT NULL,ts TEXT NOT NULL);`);
+    const adb = { thread: 1, ts: "phone", agent: "a", field: "adb" as const, close: true, outcome: { status: "granted" } };
+    const pw = { thread: 2, ts: "pw", agent: "a", field: "password" as const, close: true, outcome: { status: "granted" } };
+    saveWithCardOutcome(db, adb, () => {});
+    assert.throws(() => transaction(db, () => enqueueCardOutcome(db, pw)), /CHECK constraint failed/);
+    let saved = 0;
+    saveWithCardOutcome(db, pw, () => void saved++);
+    assert.equal(saved, 1);
+    assert.deepEqual(cardOutcomeHeads(db, "0").map(({ id: _id, ...rest }) => rest), [adb, pw]);
+    const made = db.prepare("SELECT sql FROM sqlite_master WHERE name='card_outbox'").get()?.sql;
+    saveWithCardOutcome(db, { ...pw, ts: "pw2" }, () => {});
+    assert.equal(db.prepare("SELECT sql FROM sqlite_master WHERE name='card_outbox'").get()?.sql, made);
+  } finally { db.close(); }
+});

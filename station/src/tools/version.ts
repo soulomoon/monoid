@@ -7,7 +7,7 @@ import type { Tool } from "./mcp.ts";
 
 export const VERSION_TOOL = {
   name: "station_version",
-  description: "This station's release: list (version, latest, earlier, override/wait), update to latest, back to an earlier one, or wait until a PR/fix/commit/version ships.",
+  description: "This station's release: list (the default: version, latest, earlier, override/wait), update to latest, back to an earlier one, or wait until a PR/fix/commit/version ships.",
   inputSchema: {
     type: "object",
     properties: {
@@ -16,7 +16,6 @@ export const VERSION_TOOL = {
       until: { type: "array", items: { type: "string" }, description: "wait: conditions (pr:N, fix:FB-N, commit:SHA, version:0.1.N, after:0.1.N)." },
       clear: { type: "boolean", description: "wait: clear wait conditions." },
     },
-    required: ["action"],
     additionalProperties: false,
   },
 };
@@ -50,17 +49,19 @@ export function versionTools(updates: Updates): Tool[] {
   return [{
     ...VERSION_TOOL,
     run: async (_session, args) => {
-      if (args.action === "list") return JSON.stringify(line());
-      if (args.action === "update") {
+      // Left out, it lists: what agents most often meant by calling it bare.
+      const action = args.action === undefined || args.action === null || args.action === "" ? "list" : args.action;
+      if (action === "list") return JSON.stringify(line());
+      if (action === "update") {
         await updates.update("station", "en");
         return JSON.stringify({ started: true, ...line() });
       }
-      if (args.action === "back") {
+      if (action === "back") {
         if (typeof args.to !== "string" || args.to === "") throw new Error("to: a version list names in earlier");
         await updates.update("station", "en", args.to);
         return JSON.stringify({ started: true, ...line() });
       }
-      if (args.action === "wait") {
+      if (action === "wait") {
         if (args.clear === true) {
           await updates.setWait(null, "en");
           return JSON.stringify(line());

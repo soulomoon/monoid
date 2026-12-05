@@ -28,6 +28,19 @@ const PROBE_IN_FLIGHT_MS: u64 = 2_000;
 const PROBE_BUDGET_MAX: u8 = 6;
 const PROBE_BACKOFF_MS: u64 = 30_000;
 const MAX_PROBES: usize = 512;
+const QUALITY_BUCKET_MS: u64 = 5_000;
+const QUALITY_MIN_TX: u64 = 10;
+const LOSS_FREE_BPS: u64 = 200;
+const LOSS_MODERATE_BPS: u64 = 500;
+const LOSS_MODERATE_PENALTY_US: u64 = 300_000;
+const LOSS_MAX_PENALTY_US: u64 = 5_000_000;
+const SEVERE_LOSS_BPS: u64 = 800;
+const SEVERE_LOSS_MIN_TX: u64 = 15;
+const DEGRADED_OBSERVE_MS: u64 = 1_000;
+const CONGESTION_EVENT_THRESHOLD: u64 = 3;
+const CONGESTION_PENALTY_STEP_US: u64 = 100_000;
+const CONGESTION_MAX_PENALTY_US: u64 = 500_000;
+const MAX_QUALITY: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -116,6 +129,7 @@ impl<T: Eq + Clone, S: Eq + Clone> Gate<T, S> {
     ) -> bool {
         self.consider_outcome(candidate, current, next, now, kinds) == GateOutcome::Ready
     }
+    #[cfg(test)]
     fn consider_outcome(
         &mut self,
         candidate: T,
@@ -124,11 +138,35 @@ impl<T: Eq + Clone, S: Eq + Clone> Gate<T, S> {
         now: u64,
         kinds: (Kind, Kind),
     ) -> GateOutcome {
+        let current_eff = current.rtt_us;
+        let next_eff = next.rtt_us;
+        self.consider_outcome_with(
+            candidate,
+            current,
+            next,
+            current_eff,
+            next_eff,
+            now,
+            kinds,
+            kinds.0.observation(kinds.1),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn consider_outcome_with(
+        &mut self,
+        candidate: T,
+        current: Sample<S>,
+        next: Sample<S>,
+        current_eff_us: u64,
+        next_eff_us: u64,
+        now: u64,
+        kinds: (Kind, Kind),
+        observation_ms: u64,
+    ) -> GateOutcome {
         self.touched = now;
-        let gain = next
-            .rtt_us
-            .checked_add(kinds.0.margin(kinds.1, current.rtt_us))
-            .is_some_and(|required| required <= current.rtt_us);
+        let gain = next_eff_us
+            .checked_add(kinds.0.margin(kinds.1, current_eff_us))
+            .is_some_and(|required| required <= current_eff_us);
         if !gain || now < self.cooldown || current.sequence == 0 || next.sequence == 0 {
             self.reset();
             return GateOutcome::Rejected;
@@ -154,7 +192,7 @@ impl<T: Eq + Clone, S: Eq + Clone> Gate<T, S> {
             return GateOutcome::Stalled;
         }
         self.compared = Some((current, next));
-        if now.saturating_sub(self.since) >= kinds.0.observation(kinds.1) {
+        if now.saturating_sub(self.since) >= observation_ms {
             GateOutcome::Ready
         } else {
             GateOutcome::Observing
@@ -173,6 +211,8 @@ struct Candidate<T, S> {
 struct Traffic {
     rx_frames: u64,
     tx_datagrams: u64,
+    lost_packets: u64,
+    congestion_events: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +274,158 @@ impl<T, S> PathLiveness<T, S> {
     fn is_stale(&self, now: u64) -> bool {
         now.saturating_sub(self.last_rx_at) >= STALE_PATH_MS
             && self.last_tx.saturating_sub(self.tx_at_last_rx) >= STALE_TX_MIN
+    }
+}
+
+/// Per-(connection, path) rolling two-bucket (10 s) packet-loss and congestion tracker.
+/// Used to penalize lossy low-RTT paths so pure RTT never traps a connection on a relay
+/// or cross-border route that is dropping packets.
+#[derive(Clone, Debug)]
+struct PathQuality<T, S> {
+    connection: S,
+    path: T,
+    generation: u64,
+    last_tx: u64,
+    last_lost: u64,
+    last_congestion: u64,
+    cur_bucket_start: u64,
+    cur_tx: u64,
+    cur_lost: u64,
+    cur_congestion: u64,
+    prev_tx: u64,
+    prev_lost: u64,
+    prev_congestion: u64,
+    touched: u64,
+}
+impl<T, S> PathQuality<T, S> {
+    fn new(connection: S, path: T, generation: u64, traffic: Traffic, now: u64) -> Self {
+        Self {
+            connection,
+            path,
+            generation,
+            last_tx: traffic.tx_datagrams,
+            last_lost: traffic.lost_packets,
+            last_congestion: traffic.congestion_events,
+            cur_bucket_start: now,
+            cur_tx: traffic.tx_datagrams,
+            cur_lost: traffic.lost_packets,
+            cur_congestion: traffic.congestion_events,
+            prev_tx: 0,
+            prev_lost: 0,
+            prev_congestion: 0,
+            touched: now,
+        }
+    }
+    fn reset(&mut self, generation: u64, traffic: Traffic, now: u64) {
+        self.generation = generation;
+        self.last_tx = traffic.tx_datagrams;
+        self.last_lost = traffic.lost_packets;
+        self.last_congestion = traffic.congestion_events;
+        self.cur_bucket_start = now;
+        self.cur_tx = traffic.tx_datagrams;
+        self.cur_lost = traffic.lost_packets;
+        self.cur_congestion = traffic.congestion_events;
+        self.prev_tx = 0;
+        self.prev_lost = 0;
+        self.prev_congestion = 0;
+        self.touched = now;
+    }
+    fn observe(&mut self, generation: u64, traffic: Traffic, now: u64) {
+        if self.generation != generation
+            || traffic.tx_datagrams < self.last_tx
+            || traffic.lost_packets < self.last_lost
+            || traffic.congestion_events < self.last_congestion
+        {
+            self.reset(generation, traffic, now);
+            return;
+        }
+        let elapsed = now.saturating_sub(self.cur_bucket_start);
+        if elapsed >= QUALITY_BUCKET_MS.saturating_mul(2) {
+            self.prev_tx = 0;
+            self.prev_lost = 0;
+            self.prev_congestion = 0;
+            self.cur_tx = 0;
+            self.cur_lost = 0;
+            self.cur_congestion = 0;
+            self.cur_bucket_start = now;
+        } else if elapsed >= QUALITY_BUCKET_MS {
+            self.prev_tx = self.cur_tx;
+            self.prev_lost = self.cur_lost;
+            self.prev_congestion = self.cur_congestion;
+            self.cur_tx = 0;
+            self.cur_lost = 0;
+            self.cur_congestion = 0;
+            self.cur_bucket_start = now;
+        }
+        self.cur_tx = self
+            .cur_tx
+            .saturating_add(traffic.tx_datagrams - self.last_tx);
+        self.cur_lost = self
+            .cur_lost
+            .saturating_add(traffic.lost_packets - self.last_lost);
+        self.cur_congestion = self
+            .cur_congestion
+            .saturating_add(traffic.congestion_events - self.last_congestion);
+        self.last_tx = traffic.tx_datagrams;
+        self.last_lost = traffic.lost_packets;
+        self.last_congestion = traffic.congestion_events;
+        self.touched = now;
+    }
+    fn window_totals(&self, now: u64) -> (u64, u64, u64) {
+        let elapsed = now.saturating_sub(self.cur_bucket_start);
+        if elapsed >= QUALITY_BUCKET_MS.saturating_mul(2) {
+            (0, 0, 0)
+        } else if elapsed >= QUALITY_BUCKET_MS {
+            (self.cur_tx, self.cur_lost, self.cur_congestion)
+        } else {
+            (
+                self.prev_tx.saturating_add(self.cur_tx),
+                self.prev_lost.saturating_add(self.cur_lost),
+                self.prev_congestion.saturating_add(self.cur_congestion),
+            )
+        }
+    }
+    fn loss_bps(&self, now: u64) -> (u64, u64, u64) {
+        let (tx, lost, cong) = self.window_totals(now);
+        let bps = if tx == 0 {
+            0
+        } else {
+            lost.saturating_mul(10_000).saturating_div(tx).min(10_000)
+        };
+        (tx, bps, cong)
+    }
+    fn penalty_us(&self, now: u64) -> u64 {
+        let (tx, bps, cong) = self.loss_bps(now);
+        if tx < QUALITY_MIN_TX || bps <= LOSS_FREE_BPS {
+            return 0;
+        }
+        let loss_penalty = if bps <= LOSS_MODERATE_BPS {
+            (bps - LOSS_FREE_BPS)
+                .saturating_mul(LOSS_MODERATE_PENALTY_US)
+                / (LOSS_MODERATE_BPS - LOSS_FREE_BPS)
+        } else {
+            LOSS_MODERATE_PENALTY_US
+                .saturating_add((bps - LOSS_MODERATE_BPS).saturating_mul(1_500))
+                .min(LOSS_MAX_PENALTY_US)
+        };
+        let cong_penalty = if cong >= CONGESTION_EVENT_THRESHOLD {
+            (cong - CONGESTION_EVENT_THRESHOLD + 1)
+                .saturating_mul(CONGESTION_PENALTY_STEP_US)
+                .min(CONGESTION_MAX_PENALTY_US)
+        } else {
+            0
+        };
+        loss_penalty
+            .saturating_add(cong_penalty)
+            .min(LOSS_MAX_PENALTY_US)
+    }
+    fn is_severely_degraded(&self, now: u64) -> bool {
+        let (tx, bps, _) = self.loss_bps(now);
+        tx >= SEVERE_LOSS_MIN_TX && bps >= SEVERE_LOSS_BPS
+    }
+    fn is_clean(&self, now: u64) -> bool {
+        let (tx, bps, _) = self.loss_bps(now);
+        tx < QUALITY_MIN_TX || bps <= LOSS_FREE_BPS
     }
 }
 
@@ -465,6 +657,7 @@ struct Policy<T, S> {
     gates: HashMap<T, Gate<T, S>>,
     recovery: Vec<Recovery<T, S>>,
     liveness: Vec<PathLiveness<T, S>>,
+    quality: Vec<PathQuality<T, S>>,
     probes: Vec<ProbeState<T, S>>,
 }
 impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
@@ -473,6 +666,7 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             gates: HashMap::new(),
             recovery: Vec::new(),
             liveness: Vec::new(),
+            quality: Vec::new(),
             probes: Vec::new(),
         }
     }
@@ -568,6 +762,83 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             }
         }
         any
+    }
+    fn update_quality(&mut self, activities: &[Activity<T, S>], connections: &[S], now: u64) {
+        self.quality.retain(|entry| {
+            if connections.contains(&entry.connection) {
+                activities
+                    .iter()
+                    .any(|a| a.connection == entry.connection && a.path == entry.path)
+            } else {
+                now.saturating_sub(entry.touched) < LIVENESS_IDLE_MS
+            }
+        });
+        for act in activities {
+            if !connections.contains(&act.connection) {
+                continue;
+            }
+            if let Some(entry) = self
+                .quality
+                .iter_mut()
+                .find(|e| e.connection == act.connection && e.path == act.path)
+            {
+                entry.observe(act.generation, act.traffic, now);
+            }
+        }
+        for act in activities {
+            if !connections.contains(&act.connection)
+                || self
+                    .quality
+                    .iter()
+                    .any(|e| e.connection == act.connection && e.path == act.path)
+            {
+                continue;
+            }
+            if self.quality.len() >= MAX_QUALITY {
+                if let Some((oldest, _)) = self
+                    .quality
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !connections.contains(&e.connection))
+                    .min_by_key(|(_, e)| e.touched)
+                {
+                    self.quality.remove(oldest);
+                } else {
+                    continue;
+                }
+            }
+            self.quality.push(PathQuality::new(
+                act.connection.clone(),
+                act.path.clone(),
+                act.generation,
+                act.traffic,
+                now,
+            ));
+        }
+    }
+    fn quality_penalty_us(&self, connection: &S, path: &T, now: u64) -> u64 {
+        self.quality
+            .iter()
+            .find(|e| &e.connection == connection && &e.path == path)
+            .map_or(0, |e| e.penalty_us(now))
+    }
+    fn effective_us(&self, candidate: &Candidate<T, S>, now: u64) -> u64 {
+        candidate
+            .sample
+            .rtt_us
+            .saturating_add(self.quality_penalty_us(&candidate.sample.connection, &candidate.path, now))
+    }
+    fn is_path_severely_degraded(&self, connection: &S, path: &T, now: u64) -> bool {
+        self.quality
+            .iter()
+            .find(|e| &e.connection == connection && &e.path == path)
+            .is_some_and(|e| e.is_severely_degraded(now))
+    }
+    fn is_path_clean(&self, connection: &S, path: &T, now: u64) -> bool {
+        self.quality
+            .iter()
+            .find(|e| &e.connection == connection && &e.path == path)
+            .is_none_or(|e| e.is_clean(now))
     }
     /// Pure decision step. The adapter supplies a monotonic elapsed time and selectable paths.
     #[cfg(test)]
@@ -707,6 +978,7 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
         now: u64,
     ) -> (Option<usize>, Vec<ProbeTarget<T, S>>) {
         self.update_liveness(activities, connections, now);
+        self.update_quality(activities, connections, now);
         self.update_probes_with_activities(paths, activities, connections, now);
         // Retain long holds. Every active connection is touched, including when the current path wins.
         self.recovery.retain(|r| {
@@ -740,12 +1012,12 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             .iter()
             .enumerate()
             .filter(|(_, p)| !self.is_tuple_stale(&p.path, activities, connections, now))
-            .min_by_key(|(_, p)| p.sample.rtt_us)
+            .min_by_key(|(_, p)| (self.effective_us(p, now), p.sample.rtt_us))
             .map(|(i, _)| i);
         let any_best = paths
             .iter()
             .enumerate()
-            .min_by_key(|(_, p)| p.sample.rtt_us)
+            .min_by_key(|(_, p)| (self.effective_us(p, now), p.sample.rtt_us))
             .map(|(i, _)| i);
         let current_stale = seen
             && current
@@ -794,11 +1066,10 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
         let Some((current_path, current_kind)) = current else {
             return (None, Vec::new());
         };
-        let Some(current_sample) = paths
+        let Some(current_candidate) = paths
             .iter()
             .filter(|p| &p.path == current_path && p.sample.sequence != 0)
-            .min_by_key(|p| p.sample.rtt_us)
-            .map(|p| &p.sample)
+            .min_by_key(|p| (self.effective_us(p, now), p.sample.rtt_us))
         else {
             self.reset(current);
             return (None, Vec::new());
@@ -837,39 +1108,48 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
                     && p.sample.sequence >= old_next.sequence
                     && p.sample.sequence != 0
             })?;
-            let allowed = now >= cooldown
+            let cur_eff = self.effective_us(current, now);
+            let next_eff = self.effective_us(next, now);
+            let fast = self.is_path_severely_degraded(&current.sample.connection, current_path, now)
+                && self.is_path_clean(&next.sample.connection, &next.path, now);
+            let allowed = (fast || now >= cooldown)
                 && !(current_kind == Kind::Transit
                     && next.kind == Kind::Direct
                     && now < direct_until)
-                && next
-                    .sample
-                    .rtt_us
-                    .checked_add(current_kind.margin(next.kind, current.sample.rtt_us))
-                    .is_some_and(|required| required <= current.sample.rtt_us);
-            allowed.then_some((&current.sample, index, next))
+                && next_eff
+                    .checked_add(current_kind.margin(next.kind, cur_eff))
+                    .is_some_and(|required| required <= cur_eff);
+            allowed.then_some((current, index, next))
         });
-        let current_sample = pinned
+        let current_candidate = pinned
             .as_ref()
-            .map(|(sample, _, _)| *sample)
-            .unwrap_or(current_sample);
+            .map(|(cand, _, _)| *cand)
+            .unwrap_or(current_candidate);
+        let current_eff_us = self.effective_us(current_candidate, now);
+        let current_degraded = self.is_path_severely_degraded(
+            &current_candidate.sample.connection,
+            current_path,
+            now,
+        );
         // Filter before ranking: a relay that fails its margin must not hide an eligible IP path.
         let eligible = paths
             .iter()
             .enumerate()
             .filter(|(_, p)| {
+                let next_eff = self.effective_us(p, now);
+                let fast = current_degraded && self.is_path_clean(&p.sample.connection, &p.path, now);
                 &p.path != current_path
                     && !self.is_tuple_stale(&p.path, activities, connections, now)
                     && p.sample.sequence != 0
-                    && now >= cooldown
+                    && (fast || now >= cooldown)
                     && !(current_kind == Kind::Transit
                         && p.kind == Kind::Direct
                         && now < direct_until)
-                    && p.sample
-                        .rtt_us
-                        .checked_add(current_kind.margin(p.kind, current_sample.rtt_us))
-                        .is_some_and(|required| required <= current_sample.rtt_us)
+                    && next_eff
+                        .checked_add(current_kind.margin(p.kind, current_eff_us))
+                        .is_some_and(|required| required <= current_eff_us)
             })
-            .min_by_key(|(_, p)| p.sample.rtt_us);
+            .min_by_key(|(_, p)| (self.effective_us(p, now), p.sample.rtt_us));
         let Some((i, next)) = eligible else {
             self.reset(current);
             let probes = self.collect_recovery_probes(&recovery_pending, connections, now);
@@ -886,7 +1166,15 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             let probes = self.collect_recovery_probes(&recovery_pending, connections, now);
             return (None, probes);
         }
-        let current_sample = current_sample.clone();
+        let next_eff_us = self.effective_us(next, now);
+        let fast_failover =
+            current_degraded && self.is_path_clean(&next.sample.connection, &next.path, now);
+        let observation_ms = if fast_failover {
+            DEGRADED_OBSERVE_MS
+        } else {
+            current_kind.observation(next.kind)
+        };
+        let current_sample = current_candidate.sample.clone();
         let next_path = next.path.clone();
         let next_sample = next.sample.clone();
         let next_kind = next.kind;
@@ -894,13 +1182,16 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             .gates
             .entry(current_path.clone())
             .or_insert_with(|| Gate::new(now));
-        gate.cooldown = cooldown;
-        let outcome = gate.consider_outcome(
+        gate.cooldown = if fast_failover { 0 } else { cooldown };
+        let outcome = gate.consider_outcome_with(
             next_path.clone(),
             current_sample.clone(),
             next_sample.clone(),
+            current_eff_us,
+            next_eff_us,
             now,
             (current_kind, next_kind),
+            observation_ms,
         );
         let gate_since = gate.since;
         match outcome {
@@ -920,11 +1211,10 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             }
             GateOutcome::Stalled => {
                 let mut probes = self.collect_recovery_probes(&recovery_pending, connections, now);
-                let observation = current_kind.observation(next_kind);
                 if now
                     .saturating_sub(gate_since)
                     .saturating_add(PROBE_MIN_INTERVAL_MS)
-                    >= observation
+                    >= observation_ms
                 {
                     self.maybe_request_probe(
                         &mut probes,
@@ -1100,6 +1390,8 @@ impl PathSelector for Selector {
                 traffic: Traffic {
                     rx_frames,
                     tx_datagrams: stats.udp_tx.datagrams,
+                    lost_packets: stats.lost_packets,
+                    congestion_events: stats.congestion_events,
                 },
             });
             let Some(rtt) = stats.same_path_rtt else {
@@ -1127,8 +1419,12 @@ impl PathSelector for Selector {
         let best_for_withdrawal = paths
             .iter()
             .filter(|p| !policy.is_tuple_stale(&p.path, &activities, &connections, now))
-            .min_by_key(|p| p.sample.rtt_us)
-            .or_else(|| paths.iter().min_by_key(|p| p.sample.rtt_us));
+            .min_by_key(|p| (policy.effective_us(p, now), p.sample.rtt_us))
+            .or_else(|| {
+                paths
+                    .iter()
+                    .min_by_key(|p| (policy.effective_us(p, now), p.sample.rtt_us))
+            });
         if let Some(best) = best_for_withdrawal {
             let replacement_routed = self.hub.routed(&best.path.remote());
             for path in ctx.paths() {
@@ -2223,6 +2519,8 @@ mod stale_path_tests {
                 traffic: Traffic {
                     rx_frames,
                     tx_datagrams,
+                    lost_packets: 0,
+                    congestion_events: 0,
                 },
             },
         )
@@ -2885,6 +3183,8 @@ mod probe_tests {
                 traffic: Traffic {
                     rx_frames,
                     tx_datagrams,
+                    lost_packets: 0,
+                    congestion_events: 0,
                 },
             },
         )
@@ -3843,5 +4143,144 @@ mod probe_tests {
         item.0.sample.sequence = 8;
         p.update_probes_with_activities(&[item.0.clone()], &[item.1], &[1], 41_000);
         assert_eq!(p.probes[idx].remaining, PROBE_BUDGET_MAX);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observed_loss(
+        id: u64,
+        connection: u64,
+        generation: u64,
+        kind: Kind,
+        us: u64,
+        seq: u64,
+        rx_frames: u64,
+        tx_datagrams: u64,
+        lost_packets: u64,
+        congestion_events: u64,
+    ) -> ObservedPath {
+        (
+            Candidate {
+                path: id,
+                kind,
+                sample: Sample {
+                    connection,
+                    generation,
+                    epoch: 0,
+                    sequence: seq,
+                    rtt_us: us,
+                },
+            },
+            Activity {
+                path: id,
+                connection,
+                generation,
+                traffic: Traffic {
+                    rx_frames,
+                    tx_datagrams,
+                    lost_packets,
+                    congestion_events,
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn loss_weighted_initial_choice_prefers_clean_higher_rtt_over_lossy_low_rtt() {
+        let mut p = Policy::new();
+        // Path 1: 40ms RTT but 15% packet loss (15/100) -> heavy penalty (~1.8s effective).
+        // Path 2: 120ms RTT and 0% packet loss -> clean 120ms effective.
+        let items = [
+            observed_loss(1, 1, 1, Transit, 40_000, 5, 85, 100, 15, 2),
+            observed_loss(2, 1, 1, Transit, 120_000, 5, 100, 100, 0, 0),
+        ];
+        let (chosen, _) = step_probes(&mut p, None, &items, &[1], 1_000);
+        assert_eq!(chosen, Some(2));
+    }
+
+    #[test]
+    fn clean_current_path_rejects_lower_rtt_candidate_with_heavy_loss() {
+        let mut p = Policy::new();
+        // Current path 2: 120ms, 0% loss. Candidate path 1: 40ms, 12% loss.
+        for (sec, seq) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            let items = [
+                observed_loss(2, 1, 1, Transit, 120_000, seq, 100 + seq * 10, 100 + seq * 10, 0, 0),
+                observed_loss(1, 1, 1, Transit, 40_000, seq, 100 + seq * 8, 100 + seq * 10, 12 + seq * 2, 1),
+            ];
+            let (chosen, _) = step_probes(&mut p, Some((2, Transit)), &items, &[1], sec * 1_000);
+            assert_eq!(chosen, None, "must not switch onto lossy lower-RTT path at sec={sec}");
+        }
+    }
+
+    #[test]
+    fn severe_loss_triggers_fast_failover_within_1s_and_bypasses_cooldown() {
+        let mut p = Policy::new();
+        // Establish initial switch onto path 1 at t=1_000 (which starts 30s cooldown).
+        let init = [
+            observed_loss(1, 1, 1, Transit, 50_000, 1, 10, 10, 0, 0),
+            observed_loss(2, 1, 1, Transit, 110_000, 1, 10, 10, 0, 0),
+        ];
+        assert_eq!(step_probes(&mut p, Some((3, Transit)), &init, &[1], 1_000).0, Some(1));
+
+        // At t=5_000 (well inside 30s cooldown), path 1 suffers 20% packet loss (10/50 new packets),
+        // while path 2 stays clean at 110ms. Must switch within DEGRADED_OBSERVE_MS (1s).
+        let (c1, _) = step_probes(
+            &mut p,
+            Some((1, Transit)),
+            &[
+                observed_loss(1, 1, 1, Transit, 50_000, 2, 50, 60, 10, 3),
+                observed_loss(2, 1, 1, Transit, 110_000, 2, 20, 20, 0, 0),
+            ],
+            &[1],
+            5_000,
+        );
+        assert_eq!(c1, None);
+        let (c2, _) = step_probes(
+            &mut p,
+            Some((1, Transit)),
+            &[
+                observed_loss(1, 1, 1, Transit, 50_000, 3, 66, 80, 14, 4),
+                observed_loss(2, 1, 1, Transit, 110_000, 3, 22, 22, 0, 0),
+            ],
+            &[1],
+            6_000,
+        );
+        assert_eq!(c2, Some(2), "severe loss must fast-failover in 1s despite cooldown");
+    }
+
+    #[test]
+    fn quiet_path_below_min_tx_and_loss_recovery_after_window_ages_out() {
+        let mut p = Policy::new();
+        // Fewer than QUALITY_MIN_TX (10) packets with 2 lost must not be penalized.
+        let (chosen, _) = step_probes(
+            &mut p,
+            None,
+            &[
+                observed_loss(1, 1, 1, Transit, 40_000, 1, 6, 8, 2, 0),
+                observed_loss(2, 1, 1, Transit, 100_000, 1, 8, 8, 0, 0),
+            ],
+            &[1],
+            1_000,
+        );
+        assert_eq!(chosen, Some(1));
+
+        // Now inject 20% loss on path 1 at t=2_000 -> penalty > 0.
+        let _ = step_probes(
+            &mut p,
+            Some((1, Transit)),
+            &[observed_loss(1, 1, 1, Transit, 40_000, 2, 46, 58, 12, 0)],
+            &[1],
+            2_000,
+        );
+        assert!(p.quality_penalty_us(&1, &1, 2_000) > 1_000_000);
+
+        // After two QUALITY_BUCKET_MS windows (10s) with clean traffic, loss penalty clears to 0.
+        let _ = step_probes(
+            &mut p,
+            Some((1, Transit)),
+            &[observed_loss(1, 1, 1, Transit, 40_000, 3, 146, 158, 12, 0)],
+            &[1],
+            13_000,
+        );
+        assert_eq!(p.quality_penalty_us(&1, &1, 13_000), 0);
     }
 }

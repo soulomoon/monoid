@@ -262,6 +262,16 @@ fn state_json(s : @lock.LockState) -> Json {
     (Object(m), Some(root)) => m["moved"] = Json::string(root)
     _ => ()
   }
+  if s.extra_devices.length() > 0 {
+    if out is Object(m) {
+      m["extraDevices"] = Json::array(s.extra_devices.map(fn(p) {
+        Json::object(Map([
+          ("device", device(p.0)),
+          ("signKeys", Json::array(p.1.map(x => Json::string(x)))),
+        ]))
+      }))
+    }
+  }
   out
 }
 
@@ -413,7 +423,7 @@ fn person_json(p : @lock.Person) -> Json {
     }
     Json::object(m)
   }
-  Json::object(Map([
+  let out : Map[String, Json] = Map([
     ("sub", Json::string(p.sub)),
     ("genesis", Json::string(p.genesis)),
     ("head", Json::string(p.head)),
@@ -425,7 +435,24 @@ fn person_json(p : @lock.Person) -> Json {
         Json::object(Map([("id", Json::string(w.id)), ("label", Json::string(w.label)), ("at", Json::number(w.at)), ("exp", Json::number(w.exp))]))
       }).collect()),
     ),
-  ]))
+  ])
+  if p.recovery_pubs.length() > 0 {
+    let rps : Map[String, Json] = Map([])
+    for k, v in p.recovery_pubs {
+      rps[k] = Json::string(v)
+    }
+    out["recovery_pubs"] = Json::object(rps)
+  }
+  if p.recovery_succeeds.length() > 0 {
+    let rss : Map[String, Json] = Map([])
+    for k, xs in p.recovery_succeeds {
+      rss[k] = Json::array(xs.map(fn(s) {
+        Json::object(Map([("root", Json::string(s.root)), ("at", Json::number(s.at))]))
+      }))
+    }
+    out["recovery_succeeds"] = Json::object(rss)
+  }
+  Json::object(out)
 }
 
 ///|
@@ -503,7 +530,34 @@ fn lock_view(lock : JsValue) -> @vault.LockView {
     let had = js_at(js_at(ks, i), 1)
     sign_keys[js_str(js_at(js_at(ks, i), 0))] = Array::makei(js_len(had), fn(j) { js_str(js_at(had, j)) })
   }
-  { ws: js_str(js_get(lock, "ws")), members, roles, devices, sign_keys }
+  let extra_devices : Array[(String, @vault.Device, Array[String])] = []
+  let ex = js_get(lock, "extraDevices")
+  if js_kind(ex) == 4 {
+    for i in 0..<js_len(ex) {
+      let row = js_at(ex, i)
+      let d = js_get(row, "device")
+      let id = opt_str(js_get(d, "id"))
+      if id is Some(id) {
+        let sk_raw = js_get(row, "signKeys")
+        let sk = if js_kind(sk_raw) == 4 {
+          Array::makei(js_len(sk_raw), fn(j) { js_str(js_at(sk_raw, j)) })
+        } else {
+          []
+        }
+        extra_devices.push((
+          id,
+          {
+            sub: js_str(js_get(d, "sub")),
+            kind: js_str(js_get(d, "kind")),
+            sign_key: opt_str(js_get(d, "sign_key")),
+            own: js_kind(js_get(d, "own")) == 1 && js_bool(js_get(d, "own")),
+          },
+          sk,
+        ))
+      }
+    }
+  }
+  { ws: js_str(js_get(lock, "ws")), members, roles, devices, sign_keys, extra_devices }
 }
 
 ///|
@@ -562,6 +616,13 @@ pub fn signer_of_js(lock : JsValue, key : String) -> JsValue {
     Some((sub, device)) => to_js(Json::object(Map([("sub", Json::string(sub)), ("device", Json::string(device))])))
     None => js_null()
   }
+}
+
+///|
+/// All `{sub, device}` pairs of own app devices signing with `key` (empty array when none).
+pub fn signers_of_js(lock : JsValue, key : String) -> JsValue {
+  let all = @vault.signers_of(lock_view(lock), key)
+  to_js(Json::array(all.map(fn(p) { Json::object(Map([("sub", Json::string(p.0)), ("device", Json::string(p.1))])) })))
 }
 
 ///|

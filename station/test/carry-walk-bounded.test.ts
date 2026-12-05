@@ -1,4 +1,4 @@
-// What a chat's gathering (the MoonBit program's, carry.ts / station/mb src/replica/carry.mbt) asks of the disk: what
+// What a chat's gathering (the reader's, carry.ts / stillfail-pion) asks of the disk: what
 // main's walk asked (a directory's listing, a file's lstat and hash), and for what is made again of any name only where
 // a directory's own listing shows the sign of it (a `Build`, a `CACHEDIR.TAG`) and near the room's top
 // (footprint-reference.ts ANY_NAME_DEPTH): an ordinary directory costs no look more than main's (drill 35's first pass of a 500 MB
@@ -8,14 +8,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { type CarriedFile, type CarryIndex, type Gathered, inProgram } from "../src/replica/carry.ts";
 import { gather, linesOf } from "./carry-reference.ts";
 import { Store } from "../src/store/store.ts";
 import { HOME, chat, dataDir } from "./replica-fakes.ts";
 
 type Json = any;
-const skip = mbReaderBinary() === null ? "the station's MoonBit program is not built here" : false;
+const skip = pionBinary() === null ? "the station's reader is not built here" : false;
 
 /// Every file a gathering's lists name.
 function listedOf(g: Gathered): CarriedFile[] {
@@ -47,6 +47,10 @@ test("a gathering looks at the disk as main's walk did, but where a directory's 
   put(join(ws, "rs-out", "CACHEDIR.TAG"), TAG);
   put(join(ws, "rs-out", ".rustc_info.json"), "{}");
   put(join(ws, "rs-out", "debug", "app"));
+  put(join(ws, "py-venv", "pyvenv.cfg"), "home = /usr/bin\n");
+  put(join(ws, "py-venv", "bin", "python"), "x");
+  put(join(ws, "py-venv", "lib", "site.py"), "x");
+  put(join(ws, "py-cfg-only", "pyvenv.cfg"), "home = /usr/bin\n");
   put(join(ws, "mb", "moon.mod.json"), "{}");
   put(join(ws, "mb", "_build", "main.wasm"));
   put(join(ws, "mb", ".mooncakes", "x.mbt"));
@@ -62,16 +66,17 @@ test("a gathering looks at the disk as main's walk did, but where a directory's 
   const by = (k: string) => under.filter(([kind]) => kind === k).map(([, p]) => p.slice(ws.length + 1));
   // Nothing looked at on the disk but where a listing showed the sign, near the top.
   assert.deepEqual(by("fs.stat").sort(), ["ios-dd/Build/Intermediates.noindex", "ios-dd/Build/Products"], "a stat only where `Build` was listed, near the top");
-  assert.deepEqual(by("fs.read"), ["rs-out/CACHEDIR.TAG"], "a tag read only where listed");
+  assert.deepEqual(by("fs.read").sort(), ["py-venv/pyvenv.cfg", "rs-out/CACHEDIR.TAG"], "a tag or pyvenv.cfg read only where listed with its layout");
   // Main's: a listing a directory gone into, an lstat and a hash a file.
   const files = listedOf(g).filter((f) => "hash" in f).map((f) => f.path.slice(ws.length + 1));
   assert.ok(files.includes("a/b/c/d/dd/Build/Products/app"), "deep under the room, it goes as any other directory");
-  for (const left of ["ios-dd/", "rs-out/", "mb/_build/", "mb/.mooncakes/", "mb-new/_build/", "mb-new/.mooncakes/", "mb-pkg/_build/", "ex/deps/"]) assert.ok(!files.some((f) => f.startsWith(left)), `${left} stays behind`);
+  assert.ok(files.includes("py-cfg-only/pyvenv.cfg"), "a bare pyvenv.cfg without bin/lib stays carried without reading it");
+  for (const left of ["ios-dd/", "rs-out/", "py-venv/", "mb/_build/", "mb/.mooncakes/", "mb-new/_build/", "mb-new/.mooncakes/", "mb-pkg/_build/", "ex/deps/"]) assert.ok(!files.some((f) => f.startsWith(left)), `${left} stays behind`);
   assert.equal(by("fs.hash").length, files.length, "a hash a file");
   assert.equal(by("fs.lstat").length, files.length, "an lstat a file, none of a directory");
   const listed = by("fs.readdir");
   assert.equal(listed.length, new Set(listed).size, "each directory listed once");
-  assert.ok(listed.includes("ios-dd") && listed.includes("rs-out") && !listed.includes("ios-dd/Build") && !listed.includes("mb/_build"), "the sign's directory listed, nothing under it; one known by name not even listed");
+  assert.ok(listed.includes("ios-dd") && listed.includes("rs-out") && listed.includes("py-venv") && !listed.includes("ios-dd/Build") && !listed.includes("py-venv/bin") && !listed.includes("mb/_build"), "the sign's directory listed, nothing under it; one known by name not even listed");
   // The program's files as its reference's, on the same tree.
   const ref = gather(from, db, HOME, true, join(from, "scratch-ref"), null, ["chat:w"]);
   assert.deepEqual(files.sort(), listedOf(ref).filter((f) => "hash" in f).map((f) => f.path.slice(ws.length + 1)).sort(), "the program takes what its reference takes");

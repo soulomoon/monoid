@@ -20,7 +20,7 @@ operator's, read from the environment as it starts, so one build serves any name
 
 ```sh
 pnpm install --frozen-lockfile && (cd cloud && pnpm install --frozen-lockfile)
-bash apps/mbui/scripts/web-app.sh       # the app for the browser (MoonBit), as for any web build
+bash pion/app/scripts/web-app.sh        # the app for the browser (pure Pion), as for any web build
 cd cloud && node selfhost/build.ts      # --out DIR (default dist/selfhost); --sites-built to keep dist/cloud-* as they are
 ```
 

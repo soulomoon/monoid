@@ -10,7 +10,10 @@ import { useAccounts, useSignOut } from "../cloud/accounts.ts";
 import { signInHere, takeSignedIn } from "../pages/core.ts";
 import { addWords, type Words } from "@stillfail/ui/i18n.ts";
 import zhPages from "../../../client/i18n/catalog/zh/web-pages.json" with { type: "json" };
+import zhTwPages from "../../../client/i18n/catalog/zh-TW/web-pages.json" with { type: "json" };
 import enPages from "../../../client/i18n/catalog/en/web-pages.json" with { type: "json" };
+import jaPages from "../../../client/i18n/catalog/ja/web-pages.json" with { type: "json" };
+import koPages from "../../../client/i18n/catalog/ko/web-pages.json" with { type: "json" };
 import { ToastProvider } from "@stillfail/ui/toast.tsx";
 import { Button, WaitLine } from "../ui.tsx";
 import { Console } from "./console.tsx";
@@ -75,7 +78,7 @@ function NoPermission() {
   );
 }
 
-addWords({ zh: zhPages as Words, en: enPages as Words });
+addWords({ zh: zhPages as Words, "zh-TW": zhTwPages as Words, en: enPages as Words, ja: jaPages as Words, ko: koPages as Words });
 
 export async function show(root: HTMLElement): Promise<void> {
   followAppearance();

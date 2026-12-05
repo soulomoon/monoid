@@ -88,6 +88,11 @@ function statusOf(chat: Json): string {
   return "in_progress";
 }
 
+/// Where a build reads from: the start (UTC) of the day BUILD_DAYS ago. Its first day is written whole and its rows of
+/// that day no longer given are tombstoned (`apply`), so it is read whole: read from `now` less BUILD_DAYS, a build at
+/// noon gave that day's afternoon alone and wrote it over the whole day's rows.
+export const buildFrom = (now: number): number => Math.floor((now - BUILD_DAYS * DAY_MS) / DAY_MS) * DAY_MS;
+
 /// One station's Stats index rows, by key.
 export function statsRowsOf(given: StationRows, fromDay: string): Map<string, { kind: string; json: string }> {
   const at = given.station === undefined ? [] : [`@${given.station}`];
@@ -99,9 +104,12 @@ export function statsRowsOf(given: StationRows, fromDay: string): Map<string, { 
     const row = {
       day: r.day, session: r.session, thread: r.thread ?? null, person: who(people[r.person], r.person ?? null), personRef: r.person ?? null,
       account: r.account ?? null, runtime: r.runtime, model: r.model ?? null, calls: r.calls, input: r.input, cacheRead: r.cacheRead,
-      cacheWrite: r.cacheWrite, output: r.output, cost: r.cost ?? null, ...station,
+      cacheWrite: r.cacheWrite, output: r.output, cost: r.cost ?? null, fast: r.fast === true, ...station,
     };
-    rows.set([SOURCE, "usage", ...at, r.day, r.session, r.person ?? "", r.account ?? "", r.runtime, r.model ?? ""].join(SEP), { kind: "usage", json: JSON.stringify(row) });
+    // Keyed as the station groups them (usagegroups.pion: day, session, thread, person, account, runtime, model, Fast):
+    // two chats of one session, or its Fast and standard calls, on one day are two rows, never one written over the other.
+    const key = [SOURCE, "usage", ...at, r.day, r.session, String(r.thread ?? ""), r.person ?? "", r.account ?? "", r.runtime, r.model ?? "", r.fast === true ? "1" : "0"];
+    rows.set(key.join(SEP), { kind: "usage", json: JSON.stringify(row) });
   }
   for (const c of given.chats) {
     if (typeof c?.thread !== "number") continue;
@@ -537,9 +545,10 @@ export class CommaStats {
       this.#stopUnreadRetry = null;
     }
     const now = wall.now();
-    this.#building = this.#read(now - BUILD_DAYS * DAY_MS, now, { usage: includeUsage })
+    const from = buildFrom(now);
+    this.#building = this.#read(from, now, { usage: includeUsage })
       .then(async ({ stations, unread, valid }) => {
-        await this.#applyBuild(stations, unread, now - BUILD_DAYS * DAY_MS, valid, includeUsage);
+        await this.#applyBuild(stations, unread, from, valid, includeUsage);
         if (this.#closed || (valid !== undefined && !valid())) return;
         if (unread.length > 0) {
           this.#hasUnread = true;

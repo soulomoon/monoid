@@ -1,6 +1,6 @@
 // Read a skill by its name (one found by workspace search, or one a tool or the instructions name: the station's own
 // are in every workspace's catalog), using the same workspace-scoped catalog as search and GET /memory: the readers'
-// (mb/src/readops `memory`), never read on the station's thread.
+// (stillfail-pion `memory`), never read on the station's thread.
 import type { Tool } from "../tools/mcp.ts";
 import { wall } from "../ops/fibers.ts";
 import type { SearchDeps } from "./tool.ts";
@@ -16,14 +16,28 @@ function selection(args: Record<string, unknown>): { name: string; file: string 
 /// What GET /memory answers (the readers' `memory`): the catalog a skill is read from.
 export type SkillCatalog = { skills: { name: string; text: string; files: { name: string; text: string }[] }[] };
 
-/// A skill's file as `skill_read` gives it, out of the catalog of the workspace it is read in.
+/// The listed file `file` names: itself, else the one equal to it, with `.md` added where it has none, ignoring ASCII
+/// case (every listed file ends in `.md`). Agents wrote `Office-Host-2.md` for `office-host-2.md`.
+export function pickSkillFile(listed: readonly string[], file: string): string | undefined {
+  if (listed.includes(file)) return file;
+  const low = asciiLower(file);
+  const want = low.endsWith(".md") ? low : `${low}.md`;
+  return listed.find((f) => asciiLower(f) === want);
+}
+
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/// A skill's file as `skill_read` gives it, out of the catalog of the workspace it is read in. A missing file is refused
+/// with the files there, so no second call is needed to learn them.
 export function formatSkillFromCatalog(catalog: SkillCatalog, name: string, file: string): string {
   const skill = catalog.skills.find((s: any) => s.name === name);
   if (!skill) throw new Error(`No skill ${JSON.stringify(name)} in this workspace on this station`);
-  const text = file === "SKILL.md" ? skill.text : skill.files.find((f: any) => f.name === file)?.text;
-  if (typeof text !== "string") throw new Error(`No file ${JSON.stringify(file)} in skill ${JSON.stringify(name)}; read SKILL.md for the available files`);
   const files = ["SKILL.md", ...skill.files.map((f: any) => f.name)];
-  return `Skill ${JSON.stringify(name)}, file ${JSON.stringify(file)}\nAvailable files: ${files.map((f) => JSON.stringify(f)).join(", ")}\n\n${text}`;
+  const listed = files.map((f) => JSON.stringify(f)).join(", ");
+  const real = pickSkillFile(files, file);
+  const text = real === undefined ? undefined : real === "SKILL.md" ? skill.text : skill.files.find((f: any) => f.name === real)?.text;
+  if (typeof text !== "string") throw new Error(`No file ${JSON.stringify(file)} in skill ${JSON.stringify(name)}. Available files: ${listed}`);
+  return `Skill ${JSON.stringify(name)}, file ${JSON.stringify(real)}\nAvailable files: ${listed}\n\n${text}`;
 }
 
 /// Another station of the workspace reading a skill here (`skill.read` on the bus): `readCatalog` reads the catalog of

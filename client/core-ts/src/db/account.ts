@@ -57,7 +57,7 @@ import { JobsStore } from "./jobs.ts";
 import { KEPT_ALL, KeptValues } from "./kept.ts";
 import { KeptCacheStore } from "./kept-cache.ts";
 import { LogsStore } from "./logs.ts";
-import { type ChatColumnsMade, ensureChatColumns, ensureLetters, giveBackRoomStep, migrate, readSchemaSnapshot, versionOf } from "./schema.ts";
+import { type ChatColumnsMade, ensureChatColumns, ensureLetters, ensureLogNumberIndex, ensureLogNumbersOnOpen, giveBackRoomStep, migrate, readSchemaSnapshot, versionOf } from "./schema.ts";
 import { SessionsThreadsStore, counted, placeTurn, sameTurns } from "./sessions-threads.ts";
 import { SlackSaidStore } from "./slack-said.ts";
 
@@ -125,6 +125,8 @@ export class AccountDb {
   readonly #bursts: Queue.Queue<void>;
   readonly #writer: Fiber.Fiber<never, never>;
   #waiting: Deferred.Deferred<void>[] = [];
+  /// Callers requiring a durable SQLite commit (fail if COMMIT + precious retry rolled back or `#unwritten` remains).
+  #durableWaiting: Deferred.Deferred<void, SqlError>[] = [];
   readonly #cache = new Cache(4096);
   readonly #lists = new Map<string, Collection>();
   readonly #docs: DocsStore;
@@ -142,6 +144,8 @@ export class AccountDb {
   #full = false;
   /// What deriving the chat columns again took as this database was opened (schema.ts ensureChatColumns).
   chatColumnsMade: ChatColumnsMade | null = null;
+  /// `LOG_NUMBERS` indexes deferred on open because their tables already held rows (`Data.#ensureLogNumbers`).
+  #pendingLogNumbers: string[] = [];
 
   constructor(sub: string, name: string, sql: Sql, runner: Runner, derive: Derive) {
     this.sub = sub;
@@ -209,6 +213,11 @@ export class AccountDb {
       const was = this.sql.all("SELECT value FROM meta WHERE key = 'account'")[0]?.[0];
       if (was === undefined) this.sql.run("INSERT INTO meta (key, value) VALUES ('account', ?)", [sub]);
       ensureLetters(sql, snapshot);
+      try {
+        this.#pendingLogNumbers = ensureLogNumbersOnOpen(sql, snapshot);
+      } catch {
+        // No room to make them: the logs' numbers are read by their primary keys this time.
+      }
       this.#chats.openMoved(snapshot);
       this.#chats.openSharedSidecar(snapshot);
       this.#logs.openSaid(false, snapshot);
@@ -297,6 +306,7 @@ export class AccountDb {
       this.#hurry();
     } finally {
       this.#logs.invalidateUsed();
+      this.#keptCache.invalidate();
     }
   }
 
@@ -412,6 +422,7 @@ export class AccountDb {
     this.#noTx = false;
     const failed = this.#failed;
     this.#failed = null;
+    let durableErr: SqlError | null = null;
     try {
       if (failed) throw failed;
       // What could not be written before goes first.
@@ -440,6 +451,7 @@ export class AccountDb {
       this.#cache.clear();
       this.kept.forget();
       this.#logs.onRollback();
+      this.#keptCache.invalidate();
       this.#lists.clear();
       this.#chats.onRollback();
       this.#slack.onRollback();
@@ -451,26 +463,48 @@ export class AccountDb {
           this.sql.exec("BEGIN IMMEDIATE");
           for (const [sql, params] of again) this.sql.run(sql, params);
           this.sql.exec("COMMIT");
-        } catch {
+        } catch (e2) {
           try {
             this.sql.exec("ROLLBACK");
           } catch {
             // Rolled back already.
           }
           this.#unwritten = again;
+          durableErr = sqlError(e2);
         }
+      } else {
+        durableErr = error;
       }
       this.#said(error);
     }
     this.#logs.invalidateUsed();
+    this.#keptCache.invalidate();
     this.onCommit(changes);
-    this.#settled();
+    this.#settled(durableErr);
   }
 
-  #settled(): void {
+  #settled(durableErr: SqlError | null = null): void {
     const waiting = this.#waiting;
     this.#waiting = [];
     for (const d of waiting) Deferred.doneUnsafe(d, Effect.void);
+    const durable = this.#durableWaiting;
+    this.#durableWaiting = [];
+    const failErr = durableErr ?? (this.#unwritten.length > 0 ? new SqlError("database commit failed", "other") : null);
+    for (const d of durable) {
+      Deferred.doneUnsafe(d, failErr === null ? Effect.void : Effect.fail(failErr));
+    }
+  }
+
+  /// Resolves once the burst under way is committed when it would be anyway: unlike `written`, a burst that may wait
+  /// (`soon`) is not hurried.
+  get committed(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (!this.#inTx) return Effect.void;
+      return Effect.flatMap(Deferred.make<void>(), (d) => {
+        this.#waiting.push(d);
+        return Deferred.await(d);
+      });
+    });
   }
 
   /// Resolves once what was written so far is committed.
@@ -480,6 +514,21 @@ export class AccountDb {
       this.#hurry();
       return Effect.flatMap(Deferred.make<void>(), (d) => {
         this.#waiting.push(d);
+        return Deferred.await(d);
+      });
+    });
+  }
+
+  /// Resolves ONLY once pending precious writes are durably committed to SQLite; fails with `SqlError` if the commit
+  /// rolled back and could not be persisted (e.g. disk full).
+  get writtenDurable(): Effect.Effect<void, SqlError> {
+    return Effect.suspend(() => {
+      if (!this.#inTx) {
+        return this.#unwritten.length > 0 ? Effect.fail(new SqlError("database has uncommitted writes", "other")) : Effect.void;
+      }
+      this.#hurry();
+      return Effect.flatMap(Deferred.make<void, SqlError>(), (d) => {
+        this.#durableWaiting.push(d);
         return Deferred.await(d);
       });
     });
@@ -545,6 +594,24 @@ export class AccountDb {
     }
   }
 
+  /// Whether any `LOG_NUMBERS` covering indexes remain to be built in the background after cold open.
+  hasPendingLogNumbers(): boolean {
+    return !this.readOnly && !this.#closed && this.#pendingLogNumbers.length > 0;
+  }
+
+  /// Creates one deferred `LOG_NUMBERS` index outside any active write transaction (`Data.#ensureLogNumbers`).
+  ensureLogNumberStep(): "done" | "more" | "busy" {
+    if (this.readOnly || this.#closed || this.#pendingLogNumbers.length === 0) return "done";
+    if (this.#inTx) return "busy";
+    const next = this.#pendingLogNumbers.shift()!;
+    try {
+      ensureLogNumberIndex(this.sql, next);
+    } catch {
+      // No room to make it: the log's numbers stay read by its primary key this time.
+    }
+    return this.#pendingLogNumbers.length > 0 ? "more" : "done";
+  }
+
   /// One step of giving unused pages back to the device (schema.ts `giveBackRoomStep`). Returns true while more steps
   /// remain, including when a write transaction is open so the writer commits before vacuum runs.
   giveBackRoomStep(pages?: number, minFree?: number): boolean {
@@ -559,6 +626,7 @@ export class AccountDb {
       return false;
     } finally {
       this.#logs.invalidateUsed();
+      this.#keptCache.invalidate();
     }
   }
 
@@ -582,6 +650,7 @@ export class AccountDb {
   putAccountDoc(name: string, value: J, confirmed: number | null, topic: Topic | null): void { this.#docs.putAccountDoc(name, value, confirmed, topic); }
   dropAccountDoc(name: string, topic: Topic | null): void { this.#docs.dropAccountDoc(name, topic); }
   workspace(id: string): J { return this.#docs.workspace(id); }
+  workspaceMemberships(id: string): J { return this.#docs.workspaceMemberships(id); }
   putWorkspace(id: string, value: J, confirmed: number | null): void { this.#docs.putWorkspace(id, value, confirmed); }
   dropWorkspace(id: string): void { this.#docs.dropWorkspace(id); }
   workspaceIds(): string[] { return this.#docs.workspaceIds(); }
@@ -596,6 +665,7 @@ export class AccountDb {
   overviewProfiled(station: string): J { return this.#docs.overviewProfiled(station); }
   overviewConnects(station: string): J { return this.#docs.overviewConnects(station); }
   overviewSettings(station: string): J { return this.#docs.overviewSettings(station); }
+  overviewOrigin(station: string): J { return this.#docs.overviewOrigin(station); }
   overviewProfile(station: string, id: string): J { return this.#docs.overviewProfile(station, id); }
   overviewHeld(station: string): boolean { return this.#docs.overviewHeld(station); }
   boundStationDocs(station: string, prefix: string, most: number): void { this.#docs.boundStationDocs(station, prefix, most); }
@@ -786,7 +856,7 @@ export class AccountDb {
   dropChatsOf(station: string, session: string): void { this.#chats.dropChatsOf(station, session); }
   chatFound<P>(read: ChatRead<P>, p: P, wants: (cols: SqlRow) => boolean = () => true): ChatFound[] { return this.#chats.chatFound(read, p, wants); }
   chatRecords(found: ChatFound[]): void { this.#chats.chatRecords(found); }
-  chatCounted<P>(read: ChatRead<P>, p: P): SqlRow[] { return this.#chats.chatCounted(read, p); }
+  chatCounted<P>(read: ChatRead<P>, p: P, params?: readonly SqlValue[]): SqlRow[] { return this.#chats.chatCounted(read, p, params); }
   heldChat(station: string, id: string): J { return this.#chats.heldChat(station, id); }
   chat(station: string, id: string): J { return this.#chats.chat(station, id); }
   chatOfThread(station: string, thread: number): J { return this.#chats.chatOfThread(station, thread); }
@@ -811,13 +881,14 @@ export class AccountDb {
   hasDetail(station: string, key: string): boolean { return this.#sessions.hasDetail(station, key); }
   setDetail(station: string, key: string, answer: J): void { this.#sessions.setDetail(station, key, answer); }
   patchDetail(station: string, key: string, change: (detail: J) => void): void { this.#sessions.patchDetail(station, key, change); }
-  sessionKeys(station: string): string[] { return this.#sessions.sessionKeys(station); }
+  sessionKeys(station: string, first: number, older = false): string[] { return this.#sessions.sessionKeys(station, first, older); }
   sessionsToRead(station: string, keys?: readonly string[]): [string, boolean][] { return this.#sessions.sessionsToRead(station, keys); }
   thread(station: string, id: number): J { return this.#sessions.thread(station, id); }
   listedThread(station: string, id: number): J { return this.#sessions.listedThread(station, id); }
   threadOf(station: string, session: string): number | null { return this.#sessions.threadOf(station, session); }
-  threadIds(station: string): number[] { return this.#sessions.threadIds(station); }
-  threadsBehind(station: string): number[] { return this.#sessions.threadsBehind(station); }
+  threadIds(station: string, first: number, older = false): number[] { return this.#sessions.threadIds(station, first, older); }
+  threadsBehind(station: string, first: number): number[] { return this.#sessions.threadsBehind(station, first); }
+  threadFirst(station: string, id: number, first: number): boolean { return this.#sessions.threadFirst(station, id, first); }
   threadLast(station: string, id: number): number { return this.#sessions.threadLast(station, id); }
   setThreads(station: string, list: J[], confirmed: number | null, changed?: ReadonlySet<string>): void { this.#sessions.setThreads(station, list, confirmed, changed); }
   putThread(station: string, view: J): void { this.#sessions.putThread(station, view); }
@@ -831,7 +902,20 @@ export class AccountDb {
 
   job(station: string, id: string): J { return this.#jobs.job(station, id); }
   setJobs(station: string, list: J[], confirmed: number | null): void { this.#jobs.setJobs(station, list, confirmed); }
-  putJob(station: string, job: J, open: boolean): boolean { return this.#jobs.putJob(station, job, open); }
+  putJob(station: string, job: J, open: boolean, keepClosed = true): boolean { return this.#jobs.putJob(station, job, open, keepClosed); }
+  /// Jobs written over since the last let go of them began (`take`: counted from now on).
+  closedJobsWritten(take = false): number {
+    const n = this.#jobs.closedWritten;
+    if (take) this.#jobs.closedWritten = 0;
+    return n;
+  }
+  /// One step of letting go of the jobs over past what is kept (jobs.ts `pruneClosed`), each in a transaction of its
+  /// own: "busy" while the one before (or another write) is not committed yet (wait on `committed`: never hurried).
+  pruneClosedJobs(after: number, most: number, spared: (station: string, id: string) => boolean): number | null | "busy" {
+    if (this.readOnly || this.#closed) return null;
+    if (this.#inTx) return "busy";
+    return this.#jobs.pruneClosed(after, most, spared);
+  }
   dropJob(station: string, id: string): boolean { return this.#jobs.dropJob(station, id); }
   closeSessionJobs(station: string, session: string): void { this.#jobs.closeSessionJobs(station, session); }
 
@@ -847,7 +931,6 @@ export class AccountDb {
   opened(kind: LogTable, station: string, id: string, at: number): boolean { return this.#logs.opened(kind, station, id, at); }
   openedHere(kind: LogTable, station: string, id: string): boolean { return this.#logs.openedHere(kind, station, id); }
   noteOpened(kind: LogTable, station: string, id: string, at: number): void { this.#logs.noteOpened(kind, station, id, at); }
-  lastOpened(kind: LogTable, station: string, id: string): number | null { return this.#logs.lastOpened(kind, station, id); }
   transcriptsByUse(limit: number): { station: string; id: string }[] { return this.#logs.transcriptsByUse(limit); }
   evict(station: string, session: string): void { this.#logs.evict(station, session); }
   logNumbers(table: LogTable, station: string, id: string): readonly number[] { return this.#logs.logNumbers(table, station, id); }
@@ -873,6 +956,7 @@ export class AccountDb {
   hasKeptFile(station: string, session: string, name: string, kind: string): boolean { return this.#keptCache.hasKeptFile(station, session, name, kind); }
   keepFile(station: string, session: string, name: string, kind: string, type: string, bytes: string, at: number): void { this.#keptCache.keepFile(station, session, name, kind, type, bytes, at); }
   hasMd(station: string, key: string): boolean { return this.#keptCache.hasMd(station, key); }
+  hasMdMany(station: string, keys: readonly string[]): Set<string> { return this.#keptCache.hasMdMany(station, keys); }
   oldMdOwners(reading: number, after: { station: string; of: string }): { station: string; of: string }[] { return this.#keptCache.oldMdOwners(reading, after); }
   hasOldMd(station: string, of: string, reading: number): boolean { return this.#keptCache.hasOldMd(station, of, reading); }
   mdSourcePage(station: string, of: string, before: number): { n: number; json: unknown }[] { return this.#keptCache.mdSourcePage(station, of, before); }
@@ -881,6 +965,9 @@ export class AccountDb {
   keepMd(station: string, of: string, key: string, json: string, at: number, replaces?: string): void { this.#keptCache.keepMd(station, of, key, json, at, replaces); }
   flushMd(station: string, puts: readonly MdPut[], touches: readonly { key: string; at: number }[]): void { this.#keptCache.flushMd(station, puts, touches); }
   countLogs(): boolean { return this.#keptCache.countLogs(); }
+  transcriptsCounted(): boolean { return this.#keptCache.transcriptsCounted(); }
+  transcriptsUsed(): number | null { return this.#keptCache.transcriptsUsed(); }
+  transcriptBytes(station: string, session: string): number { return this.#keptCache.transcriptBytes(station, session); }
   cacheUsage(): { station: string; thread: number; view: J | null; sessions: string[]; bytes: number }[] { return this.#keptCache.cacheUsage(); }
   forgetChat(station: string, thread: number): void { this.#keptCache.forgetChat(station, thread); }
 

@@ -17,15 +17,15 @@ const SPEAKS_IN_WRITES = "slack_api";
 /// one, or send a report to the still.fail team: no message of the caller's own in the chat, though a card says its
 /// reason. A subagent is not kept from them; whether it should be is the owner's to decide (not decided, 2026-11-14).
 const ASKS = [
-  "secret_use", "secret_save", "secret_describe", "secret_delete", "secret_reask", "secret_cancel", "sign_in", "login", "station_use", "device_use", "phone_use",
+  "secret_use", "secret_save", "secret_describe", "secret_delete", "secret_reask", "secret_cancel", "password_use", "password_cancel", "sign_in", "login", "station_use", "device_use", "phone_use",
   "station_retire", "station_move", "feedback_send", "feedback_reply", "mcp_servers",
 ];
 /// These say nothing in any chat: they read, or work on the station, its jobs, its screens, its devices and its other
 /// stations. feishu_api among them: it refuses to send, answer or change a message, and adds only reactions.
 const QUIET = [
-  "chat_history", "chat_list", "chat_read", "session_history", "archive_policy", "station_list", "station_task", "station_file", "workspace_limit",
+  "chat_history", "chat_list", "chat_read", "session_history", "session_usage", "archive_policy", "station_list", "station_task", "station_file", "station_rescue", "workspace_limit",
   "job_start", "job_list", "job_log", "job_stop", "screen", "permissions", "computer", "peer_forward", "relays", "phone_send", "adb_devices", "browser",
-  "device_list", "device_control", "feishu_api", "skill_read", "search", "secret_list", "secret_run", "station_version",
+  "device_list", "device_control", "feishu_api", "skill_read", "search", "secret_list", "secret_run", "password_run", "station_version", "git_identity",
 ];
 
 test("every tool the station declares is sorted: a session speaks by it, or it does not", () => {

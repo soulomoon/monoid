@@ -16,15 +16,17 @@ import { connect as tlsConnect } from "node:tls";
 import { type Entry, entryHash, genesis, signedBytes as lockBytes } from "../../shared/lock.ts";
 import { type BoxCert, type Grant, type Item, type Request, type Sig, type Vault, TAG, encryptWith, grantContext, itemContext, keyContext, newBoxPair, seal, signedBytes } from "../src/vault/crypto.ts";
 import { Keeper, hostAllowed } from "../src/vault/keeper.ts";
-import { Proxy, placeholder, swap } from "../src/vault/proxy.ts";
+import { Proxy, placeholder, swap } from "../src/secret-run/proxy.ts";
+import { platform } from "../src/platform/index.ts";
+import { runWithGrant } from "../src/secret-run/run.ts";
 import { capture, runWith } from "../src/vault/run.ts";
-import { HIDDEN, Scrubber, scrub } from "../src/vault/scrub.ts";
+import { HIDDEN, Scrubber, scrub } from "../src/secret-run/scrub.ts";
 import { PLAIN, PlainStore } from "../src/vault/plain.ts";
 import { Secrets } from "../src/vault/secrets.ts";
-import { answer, parseSshKey, serveAgent } from "../src/vault/ssh-agent.ts";
+import { answer, parseSshKey, serveAgent } from "../src/secret-run/ssh-agent.ts";
 import { VaultStore } from "../src/vault/store.ts";
 import { STILLFAIL_SURFACE } from "../src/store/store.ts";
-import { makeCa, makeLeaf, pem } from "../src/vault/x509.ts";
+import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 
 const WS = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
 const VAULT = "v_01HZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -344,25 +346,73 @@ test("the ssh-agent lists the granted key and signs with it, Ed25519 and RSA, an
     assert.deepEqual(answer(k, Buffer.concat([Buffer.from([13]), str(Buffer.from("other")), str(data), u32(0)]), () => true), Buffer.from([5]));
     assert.deepEqual(answer(k, Buffer.from([17]), () => true), Buffer.from([5]));
   }
-  // Over its socket.
+  // Over its socket (or Windows named pipe).
   const k = parseSshKey(openssh(generateKeyPairSync("ed25519").privateKey));
-  const dir = mkdtempSync(join(tmpdir(), "vault-ssh-"));
-  const server = await serveAgent(join(dir, "a.sock"), k, () => true);
+  const endpoint = await platform.sshAgentEndpoint();
+  const server = await serveAgent(endpoint.path, k, () => true);
   try {
-    const reply = await new Promise<Buffer>((resolve) => {
-      const s = netConnect(join(dir, "a.sock"), () => s.write(Buffer.concat([u32(1), Buffer.from([11])])));
-      let got = Buffer.alloc(0);
-      s.on("data", (b) => {
-        got = Buffer.concat([got, b]);
-        if (got.length >= 4 && got.length >= 4 + got.readUInt32BE(0)) {
-          s.end();
-          resolve(got.subarray(4));
-        }
-      });
+    const reqFrame = (body: Buffer) => Buffer.concat([u32(body.length), body]);
+    const signReq = Buffer.concat([Buffer.from([13]), u32(k.blob.length), k.blob, u32(5), Buffer.from("hello"), u32(0)]);
+    const s = netConnect(endpoint.path);
+    await new Promise<void>((resolve, reject) => {
+      s.once("connect", resolve);
+      s.once("error", reject);
     });
-    assert.equal(reply[0], 12);
+    const ask = (body: Buffer) => new Promise<Buffer | "closed">((resolve) => {
+      let got = Buffer.alloc(0);
+      const done = (v: Buffer | "closed") => {
+        s.off("data", onData);
+        s.off("close", onEnd);
+        s.off("end", onEnd);
+        s.off("error", onEnd);
+        resolve(v);
+      };
+      const onEnd = () => done("closed");
+      const onData = (b: Buffer) => {
+        got = Buffer.concat([got, b]);
+        if (got.length >= 4 && got.length >= 4 + got.readUInt32BE(0)) done(got.subarray(4, 4 + got.readUInt32BE(0)));
+      };
+      s.on("data", onData);
+      s.once("close", onEnd);
+      s.once("end", onEnd);
+      s.once("error", onEnd);
+      s.write(reqFrame(body));
+    });
+    const listReply = await ask(Buffer.from([11]));
+    assert.ok(Buffer.isBuffer(listReply) && listReply[0] === 12);
+    const signReply = await ask(signReq);
+    assert.ok(Buffer.isBuffer(signReply) && signReply[0] === 14);
+
+    // Closing the agent (as when a run ends while the chat grant still lasts) must immediately revoke signing
+    // and tear down already-accepted client sockets.
+    server.close();
+    const after = await ask(signReq);
+    assert.ok(after === "closed" || (Buffer.isBuffer(after) && after[0] === 5), `expected disconnect or SSH_AGENT_FAILURE after close, got ${String(after)}`);
+    s.destroy();
   } finally {
     server.close();
+    await endpoint.cleanup?.();
+  }
+});
+
+test("runWithGrant in ssh mode serves and signs with the granted key (ssh-add -L and ssh-add -T)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vault-ssh-run-"));
+  try {
+    const keyPem = openssh(generateKeyPairSync("ed25519").privateKey);
+    const proxy = new Proxy(join(dir, "ca"), Date.now);
+    const grant = { id: "r_ssh", mode: "ssh" as const, hosts: [], value: keyPem, account: null };
+    const used: string[] = [];
+    const ran = await runWithGrant(
+      grant,
+      { command: "ssh-add -L > pub.key && cat pub.key && ssh-add -T pub.key", cwd: dir, timeoutMs: 10_000 },
+      proxy,
+      process.env as Record<string, string>,
+      (d) => used.push(d),
+    );
+    assert.equal(ran.code, 0, ran.output);
+    assert.match(ran.output, /^ssh-ed25519 \S+ test@ed\r?$/m);
+    assert.ok(used.includes("ssh signature"), `expected ssh signature audit entry, got ${JSON.stringify(used)}`);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,406 @@
+// Jobs over kept few and the card of a job not held (#10013), 1:1 with `client/core-ts/src/data.ts`
+// `#pruneClosedJobs` / `jobShown`, `client/core-ts/src/station/sync.ts` `jobUnheld` / `#jobAsk` / `jobAsked` and
+// `client/core-ts/src/station/topics.ts`' `job` (`compute`, `waits`): the account's database keeps the latest
+// `store::CLOSED_JOBS_KEPT` jobs over and every one shown (`store`'s `jobs_kept.pion`), let go of past them a step at a
+// time after it is opened and once as many more were written; a job's card (the `job` topic) shows what is held of
+// it, and of one not held, its station's open jobs answered on this link, asks `GET /jobs/:id`: while a 5xx or no answer
+// is tried again (`HISTORY_RETRY_MS` doubling, `HISTORY_RETRIES` at most) it waits, never said gone; only a 404 says it
+// is gone, another 4xx stays the answer, and why it was not answered after the last try is said and read again as the
+// card is shown again. Every answer only under the account's turn, the station's (`drop_stations`), its workspace's
+// `authGen`, readability and `PendingAuthConfirm` (`station_get_k`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+
+/// What the jobs kept and the cards of those not held are (the account's).
+pub struct JobsKeptState {
+  /// Jobs over written since they were last let go of, one count for the account's database and its stations.
+  count : store::ClosedJobsCount
+  // a letting go under way, and the account turn it is of
+  mut pruning : Bool
+  // how many steps of letting go ran this run (for the tests)
+  mut steps : Int
+  // the cards being read (`jobsAsked`), by `<station>\n<id>`
+  asked : Map[String, Bool]
+  // what a card's read last came to (`link.errors`): its station's status, or none where it was not answered, and the
+  // `authGen` it came in (one of another counts for nothing)
+  errors : Map[String, (Option[Int], protocol::CoreError, Int)]
+  mut epoch : Int64
+  station_epochs : Map[String, Int64]
+}
+
+pub fn JobsKeptState::new() -> JobsKeptState {
+  JobsKeptState::{
+    count: store::ClosedJobsCount::new(),
+    pruning: false,
+    steps: 0,
+    asked: Map::new(),
+    errors: Map::new(),
+    epoch: 0L,
+    station_epochs: Map::new(),
+  }
+}
+
+/// The account let go of: what its database counted, its cards' reads and their answers.
+pub fn JobsKeptState::clear(self : JobsKeptState) -> Unit {
+  let _ = self.count.count(true)
+  // (a letting go of the account before is over: its own task sees its turn moved and writes nothing more)
+  self.pruning = false
+  self.asked.clear()
+  self.errors.clear()
+  self.epoch += 1L
+}
+
+/// Stations let go of: their cards' reads and answers with them.
+pub fn JobsKeptState::drop_stations(self : JobsKeptState, stations : Array[String]) -> Unit {
+  for st in stations {
+    let e = match self.station_epochs.get(st) { Some(v) => v; None => 0L }
+    self.station_epochs.set(st, e + 1L)
+    let prefix = st + "\n"
+    for k in self.asked.keys() {
+      if k.starts_with(prefix) {
+        self.asked.remove(k)
+      }
+    }
+    for k in self.errors.keys() {
+      if k.starts_with(prefix) {
+        self.errors.remove(k)
+      }
+    }
+  }
+}
+
+/// A station's link let go of (its stream gone, `link.errors` and `jobsAsked` with the link): its cards' answers and
+/// reads with it.
+pub fn JobsKeptState::let_go_link(self : JobsKeptState, st : String) -> Unit {
+  self.drop_stations([st])
+}
+
+/// Whether two addresses name the same station (a bare id taken in the workspace in view).
+fn ClientCore::job_station_is(self : ClientCore, a : String, b : String) -> Bool {
+  if a == b {
+    return true
+  }
+  let ca = self.membership.canonicalize(a, fallback_ws=self.workspace)
+  ca.length() > 0 && ca == self.membership.canonicalize(b, fallback_ws=self.workspace)
+}
+
+fn jk_key(st : String, id : String) -> String {
+  st + "\n" + id
+}
+
+/// A station's events written by the account's one count of jobs over, a job over not held written only while shown.
+fn ClientCore::wire_jobs_kept(self : ClientCore, events : StationEvents) -> Unit {
+  events.closed_jobs = self.jobs_kept.count
+  events.job_shown = fn(st : String, id : String) -> Bool { self.job_shown(st, id) }
+  let st = events.station
+  events.on_jobs_listed = fn() -> Unit { self.job_unheld(st, None) }
+}
+
+/// The account's count of jobs over lets them go as it fills: armed as the core is made and as it starts, disarmed as
+/// it stops (`ClientCore::stop`), never by a station wired meanwhile.
+fn ClientCore::arm_jobs_prune(self : ClientCore) -> Unit {
+  self.jobs_kept.count.on_full = fn() -> Unit { self.jobs_prune() }
+}
+
+/// `jobShown`: whether a job's own topic is shown now: what of it is held stays, and one over its station tells of is
+/// written.
+pub fn ClientCore::job_shown(self : ClientCore, st : String, id : String) -> Bool {
+  for sub in self.router.active_subs_snapshot() {
+    let t = sub.1
+    if t.name == "job" && topic_text(t, "id") == id && self.job_station_is(topic_text(t, "station"), st) {
+      return true
+    }
+  }
+  false
+}
+
+/// How many steps of letting jobs over go ran this run.
+pub fn ClientCore::jobs_prune_steps(self : ClientCore) -> Int {
+  self.jobs_kept.steps
+}
+
+/// Whether jobs over are being let go of now.
+pub fn ClientCore::jobs_pruning(self : ClientCore) -> Bool {
+  self.jobs_kept.pruning
+}
+
+/// `#pruneClosedJobs`: the jobs over past what the database keeps let go of, `CLOSED_JOBS_STEP` at a time, each step
+/// its own transaction and a turn of its own after what was being answered, those shown spared; the room they took given back to the device after. One at a time; the count of those
+/// written taken as it begins.
+pub fn ClientCore::jobs_prune(self : ClientCore) -> Unit {
+  // (nothing let go of in a newer core's database, held read-only: `data.ts` `#pruneClosedJobs`' `readOnly`)
+  if self.jobs_kept.pruning || self.membership.is_unauthenticated() || self.db.is_read_only() {
+    return
+  }
+  self.jobs_kept.pruning = true
+  let db = self.db
+  let epoch = self.account_epoch
+  let turn = self.jobs_kept.epoch
+  let _ = self.rt.fork_quiet_named("jobs-prune", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let p = JobsPrune::{ db, epoch, turn, gone: false, fk }
+    effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
+      let _ = self.jobs_kept.count.count(true)
+      self.jobs_ensure_log_numbers(p, 0)
+    })
+  })
+}
+
+/// What a letting go of jobs over carries from one step to the next: each step a call of its own over it, never a
+/// closure kept where it reads itself back, which would keep what it captured.
+struct JobsPrune {
+  db : sql::Sql
+  epoch : Int64
+  turn : Int64
+  /// Some were let go of: the room they took may be given back after.
+  mut gone : Bool
+  fk : (effect::Exit[Unit]) -> Unit
+}
+
+/// Whether the account's turn it began in stands.
+fn ClientCore::jobs_prune_current(self : ClientCore, p : JobsPrune) -> Bool {
+  self.account_epoch == p.epoch && self.jobs_kept.epoch == p.turn
+}
+
+/// The room given back after, a step a turn while more is left (`#giveBackRoom`).
+fn ClientCore::jobs_prune_give_back(self : ClientCore, p : JobsPrune) -> Unit {
+  effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
+    if self.jobs_prune_current(p) && store::give_back_room_step(p.db, store::ROOM_BACK_PAGES, 1L) {
+      self.jobs_prune_give_back(p)
+    } else {
+      (p.fk)(effect::Exit::Succeeded(()))
+    }
+  })
+}
+
+/// Its flag let go of only while its account's turn stands: another's letting go may be under way by then.
+fn ClientCore::jobs_prune_finish(self : ClientCore, p : JobsPrune) -> Unit {
+  if !self.jobs_prune_current(p) {
+    (p.fk)(effect::Exit::Succeeded(()))
+    return
+  }
+  self.jobs_kept.pruning = false
+  if p.gone && store::freelist_pages(p.db) >= store::ROOM_BACK_PAGES.to_int64() {
+    self.jobs_prune_give_back(p)
+  } else {
+    (p.fk)(effect::Exit::Succeeded(()))
+  }
+}
+
+/// Builds any deferred `LOG_NUMBERS` covering indexes one per turn before pruning closed jobs (`#ensureLogNumbers`).
+fn ClientCore::jobs_ensure_log_numbers(self : ClientCore, p : JobsPrune, from : Int) -> Unit {
+  if !self.jobs_prune_current(p) {
+    self.jobs_prune_finish(p)
+    return
+  }
+  match store::ensure_log_number_step(p.db, from) {
+    Some(next) => effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
+      self.jobs_ensure_log_numbers(p, next)
+    })
+    None => self.jobs_prune_step(p, 0L)
+  }
+}
+
+/// The next `CLOSED_JOBS_STEP` after `after` let go of, a turn of its own.
+fn ClientCore::jobs_prune_step(self : ClientCore, p : JobsPrune, after : Int64) -> Unit {
+  effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
+    if !self.jobs_prune_current(p) {
+      self.jobs_prune_finish(p)
+      return
+    }
+    // (each step a turn of its own: this core's writes are each one transaction run whole in its turn, so none is
+    // under way as a step begins, and none is hurried)
+    match store::prune_closed_jobs(p.db, after, store::CLOSED_JOBS_STEP, fn(st : String, id : String) -> Bool { self.job_shown(st, id) }) {
+      sql::SqlResult::Ok(store::PruneStep::Reached(at)) => {
+        self.jobs_kept.steps += 1
+        p.gone = true
+        self.jobs_prune_step(p, at)
+      }
+      _ => self.jobs_prune_finish(p)
+    }
+  })
+}
+
+/// `jobAsked`: whether a job's card is being read.
+pub fn ClientCore::job_asked(self : ClientCore, st : String, id : String) -> Bool {
+  self.jobs_kept.asked.get(jk_key(st, id)).is_some()
+}
+
+/// `jobUnheld`: the jobs' cards shown of station `st` (or the one of `id`) of which nothing is held, its open jobs'
+/// list answered on this link: read now, what each is or that the station has none. A station's no (a 4xx) stays its
+/// answer; one being read is not asked again.
+pub fn ClientCore::job_unheld(self : ClientCore, st : String, id : Option[String]) -> Unit {
+  let jobs_read = match self.station_events(st) {
+    Some(ev) => ev.has_authoritative_jobs()
+    None => false
+  }
+  if !jobs_read || self.station_transport_of(st).is_none() || !self.station_read_open(st) {
+    return
+  }
+  let ids : Array[String] = []
+  match id {
+    Some(j) => ids.push(j)
+    None => {
+      for sub in self.router.active_subs_snapshot() {
+        let t = sub.1
+        if t.name == "job" && self.job_station_is(topic_text(t, "station"), st) {
+          let j = topic_text(t, "id")
+          if j.length() > 0 && !ids.contains(j) {
+            ids.push(j)
+          }
+        }
+      }
+    }
+  }
+  for j in ids {
+    let key = jk_key(st, j)
+    let refused = match self.jobs_kept.errors.get(key) {
+      Some((Some(s), _, gen)) => s >= 400 && s < 500 && gen == self.station_gen(st)
+      _ => false
+    }
+    if store::job_held(self.db, st, j).is_some() || refused || self.jobs_kept.asked.get(key).is_some() {
+      continue
+    }
+    self.jobs_kept.asked.set(key, true)
+    self.job_ask(st, j, 0)
+  }
+}
+
+/// `#jobAsk`: a read of a job's card, being read till it ends in an answer: the job, the station's no (a 404: gone), or,
+/// not answered after `HISTORY_RETRIES` tries a while apart, why not. Between tries it is still being read (its card
+/// waits); its station let go of or its turn moved, it is not.
+fn ClientCore::job_ask(self : ClientCore, st : String, id : String, attempt : Int) -> Unit {
+  let key = jk_key(st, id)
+  let turn = self.jobs_kept.epoch
+  let st_turn = match self.jobs_kept.station_epochs.get(st) { Some(v) => v; None => 0L }
+  let stands = fn() -> Bool {
+    self.jobs_kept.epoch == turn && (match self.jobs_kept.station_epochs.get(st) { Some(v) => v; None => 0L }) == st_turn
+  }
+  let over = fn() -> Unit {
+    if stands() && self.jobs_kept.asked.get(key).is_some() {
+      self.jobs_kept.asked.remove(key)
+      self.job_told(st, id)
+    }
+  }
+  let sent = self.station_get_k(st, "/jobs/" + present::encode_uri_component(id), "job", fn(got : StationGot) -> Unit {
+    if !stands() {
+      return
+    }
+    match got {
+      StationGot::Answered(status, body) => if status >= 200 && status < 300 {
+        // (what it is, held: written as one shown is, `putJob`'s `keepClosed`)
+        self.jobs_kept.errors.remove(key)
+        let _ = store::job_put_shown(self.db, self.jobs_kept.count, st, body)
+        over()
+      } else if status >= 500 && attempt < HISTORY_RETRIES {
+        self.job_again(st, id, attempt, stands)
+      } else {
+        if store::job_held(self.db, st, id).is_none() {
+          self.jobs_kept.errors.set(key, (Some(status), self.station_refusal(status, body), self.station_gen(st)))
+        }
+        over()
+      }
+      StationGot::NotAnswered(why) => if attempt < HISTORY_RETRIES {
+        self.job_again(st, id, attempt, stands)
+      } else {
+        if store::job_held(self.db, st, id).is_none() {
+          self.jobs_kept.errors.set(key, (None, protocol::CoreError::{ code: "offline", message: why }, self.station_gen(st)))
+        }
+        over()
+      }
+    }
+  }, on_drop=fn() -> Unit { over() })
+  if !sent {
+    over()
+  }
+}
+
+/// A card's read not answered tried again a while later (`READ_RETRY_MS` doubling), still being read meanwhile.
+fn ClientCore::job_again(self : ClientCore, st : String, id : String, attempt : Int, stands : () -> Bool) -> Unit {
+  let mut wait = HISTORY_RETRY_MS
+  for _i in 0..<attempt {
+    wait = wait * 2
+  }
+  let _ = self.rt.fork_quiet_named("job-again:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a retry after a failure, with a backoff (`READ_RETRY_MS`)
+    effect::sleep_k(wait, fn(_ex : effect::Exit[Unit]) -> Unit {
+      if stands() && self.jobs_kept.asked.get(jk_key(st, id)).is_some() {
+        self.job_ask(st, id, attempt + 1)
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+/// The cards of job `id` of station `st` told again.
+fn ClientCore::job_told(self : ClientCore, st : String, id : String) -> Unit {
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "job" && topic_text(t, "id") == id && self.job_station_is(topic_text(t, "station"), st) })
+}
+
+/// A station's link moved (up, down, let go of): its cards with nothing held told again, a card waiting on it saying it
+/// is down at once (`topics.ts` `LINKED`'s `job`).
+pub fn ClientCore::jobs_link_moved(self : ClientCore, st : String) -> Unit {
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    t.name == "job" && self.job_station_is(topic_text(t, "station"), st) && store::job_held(self.db, st, topic_text(t, "id")).is_none()
+  })
+}
+
+/// The `job` topic (`topics.ts` `compute`'s `job`): what is held of it; nothing held, a station not listed or down says
+/// so at once, its station's 404 says it is gone, one being read waits, its station's other no (or why it did not
+/// answer) is said, and its open jobs' list answered on this link says it is gone; else it waits for that list.
+fn ClientCore::evaluate_job_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let st = topic_text(topic, "station")
+  let jid = topic_text(topic, "id")
+  match self.live_gate(id, st) {
+    Some(ev) => return Some(ev)
+    None => ()
+  }
+  match store::job_held(self.db, st, jid) {
+    Some(j) => return Some(protocol::CoreEvent::Value(id, j, None))
+    None => ()
+  }
+  let name = self.station_display_name(st)
+  let gone = protocol::CoreError::{ code: "not_found", message: i18n::tr(self.lang, "core-views.station.job_gone", [("name", name)]) }
+  // (what was said in an authorization before counts for nothing now)
+  let said = match self.jobs_kept.errors.get(jk_key(st, jid)) {
+    Some((s, e, gen)) => if gen == self.station_gen(st) { Some((s, e)) } else { None }
+    None => None
+  }
+  match said {
+    Some((Some(404), _)) => return Some(protocol::CoreEvent::Err(id, gone))
+    _ => ()
+  }
+  let ev = match self.station_events(st) {
+    Some(e) => e
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: i18n::tr(self.lang, "core-views.station.not_listed") }))
+  }
+  if self.station_down(st) || self.station_transport_of(st).is_none() {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "offline", message: self.down_words(st, name) }))
+  }
+  if self.job_asked(st, jid) {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  match said {
+    Some((_, e)) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  if ev.has_authoritative_jobs() {
+    return Some(protocol::CoreEvent::Err(id, gone))
+  }
+  Some(protocol::CoreEvent::Waiting(id))
+}
+
+/// A job's card shown (`topics.ts` `resume`): read now where nothing is held of it; one whose read was not answered
+/// is read again, a station's no stays its answer.
+fn ClientCore::job_topic_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let st = topic_text(topic, "station")
+  let jid = topic_text(topic, "id")
+  if st.length() == 0 || jid.length() == 0 {
+    return
+  }
+  self.job_unheld(st, Some(jid))
+}

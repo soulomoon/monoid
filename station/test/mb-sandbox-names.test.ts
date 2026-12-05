@@ -1,4 +1,4 @@
-// The MoonBit session backfill names sandboxes as agents/sandbox-name.ts does (a hash of each session's key) and keeps
+// The reader's session backfill names sandboxes as agents/sandbox-name.ts does (a hash of each session's key) and keeps
 // their reverse lookup as `enableSandboxIndex`, `disableSandboxIndex` and `sandboxIndexStep` do: the same schema,
 // answers and rows, batch by batch, for keys of every kind, with sessions written meanwhile and the lookup switched off
 // and on again.
@@ -7,11 +7,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { disableSandboxIndex, enableSandboxIndex, sandboxIndexStep } from "./reference/backfill/sandbox-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// Keys plain, long, with spaces and symbols, non-ASCII letters, emoji, the Kelvin sign and İ.
 const key = (i: number) => [`plain-${i}`, `CHAT/1794127491.${i}`, `a very long session key number ${i} with spaces`,
@@ -48,8 +48,8 @@ function tables(store: Store): string {
     db.prepare("SELECT version, enabled, phase, cursor, prune, end_session, end_prune FROM sandbox_name_meta").all()]);
 }
 
-test("the MoonBit session backfill names sandboxes and keeps their lookup as the TypeScript does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's session backfill names sandboxes and keeps their lookup as the TypeScript does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
   const ask = async (kind: string) => {

@@ -1,0 +1,709 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "net"
+import "nodepath"
+import "proc"
+import "sql_db"
+import "station_common"
+import "station_jobs"
+import "station_sys"
+
+extern "C" fn host_shutdown_write(fd : Int) -> Int
+
+// Host side of `sandbox-bridge.mjs` (`<exe> <...>/sandbox-bridge.mjs host '<json>'`),
+// matching `station/assets/agents/sandbox-bridge.mjs` `host` / `connect`.
+
+let SBX_T_INIT : Int = 0
+let SBX_T_STDIN_END : Int = 2
+let SBX_T_PING : Int = 4
+let SBX_T_DATA : Int = 5
+let SBX_T_CLOSE : Int = 6
+let SBX_T_PREPARE : Int = 7
+let SBX_T_PUT : Int = 8
+let SBX_T_WANT : Int = 9
+let SBX_T_STDOUT : Int = 10
+let SBX_T_STDERR : Int = 11
+let SBX_T_EXIT : Int = 12
+let SBX_T_OPEN : Int = 13
+let SBX_T_ERROR : Int = 14
+let SBX_T_SYNCED : Int = 16
+let SBX_T_MANIFEST : Int = 17
+let SBX_T_FILE : Int = 18
+
+let SBX_MAX_FILE : Int64 = 67108864L
+let SBX_MAX_PUSH : Int64 = 536870912L
+let SBX_LOST_EXIT : Int = 75
+
+fn sbx_u32_be(n : Int) -> Bytes {
+  let b = Bytes::new(4)
+  b[0] = ((n >> 24) & 255) as Byte
+  b[1] = ((n >> 16) & 255) as Byte
+  b[2] = ((n >> 8) & 255) as Byte
+  b[3] = (n & 255) as Byte
+  b
+}
+
+fn sbx_u32_at(b : Bytes, at : Int) -> Int {
+  ((b[at].to_int() & 255) << 24) |
+  ((b[at + 1].to_int() & 255) << 16) |
+  ((b[at + 2].to_int() & 255) << 8) |
+  (b[at + 3].to_int() & 255)
+}
+
+fn sbx_frame(kind : Int, stream : Int, payload : Bytes) -> Bytes {
+  let head = Bytes::new(9)
+  head[0] = (kind & 255) as Byte
+  let s = sbx_u32_be(stream)
+  let l = sbx_u32_be(payload.length())
+  for i in 0..<4 {
+    head[1 + i] = s[i]
+    head[5 + i] = l[i]
+  }
+  station_common::bytes_concat_all([head, payload])
+}
+
+fn sbx_packed(header : base_codec::Json, body : Bytes) -> Bytes {
+  let h = base_codec::json_stringify(header).to_bytes()
+  station_common::bytes_concat_all([sbx_u32_be(h.length()), h, body])
+}
+
+fn sbx_unpacked(payload : Bytes) -> (base_codec::Json, Bytes) {
+  if payload.length() < 4 { return (base_codec::json_null(), Bytes::new(0)) }
+  let n = sbx_u32_at(payload, 0)
+  if n < 0 || payload.length() < 4 + n { return (base_codec::json_null(), Bytes::new(0)) }
+  let h = match base_codec::json_parse(payload.slice(4, 4 + n).to_string()) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  (h, payload.slice(4 + n, payload.length()))
+}
+
+fn sbx_norm_parts(path : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in path.split("/") {
+    if part == "" || part == "." { continue }
+    if part == ".." {
+      if out.length() > 0 { let _ = out.pop() }
+    } else {
+      out.push(part)
+    }
+  }
+  out
+}
+
+fn sbx_relative(from : String, to : String) -> String {
+  let a = sbx_norm_parts(from)
+  let b = sbx_norm_parts(to)
+  let mut i = 0
+  while i < a.length() && i < b.length() && a[i] == b[i] { i += 1 }
+  let out : Array[String] = []
+  for _ in i..<a.length() { out.push("..") }
+  for j in i..<b.length() { out.push(b[j]) }
+  out.join("/")
+}
+
+fn sbx_within(dir : String, path : String) -> Bool {
+  let r = sbx_relative(dir, path)
+  r == "" || (!r.starts_with("..") && !r.starts_with("/"))
+}
+
+fn sbx_join(a : String, b : String) -> String {
+  if b == "" { a } else { nodepath::join("/", [a, b]) }
+}
+
+struct SyncEntry {
+  path : String
+  to : String
+  mode : String
+  push : Bool
+  back : Bool
+  is_dir : Bool
+  skip : Array[String]
+}
+
+fn sbx_str_arr(v : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => out.push(s); _ => () } } }
+    _ => ()
+  }
+  out
+}
+
+fn sbx_parse_ports(v : Option[base_codec::Json]) -> Map[Int, Int] {
+  let out : Map[Int, Int] = Map::new()
+  match v {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x {
+          Num(n, _) => {
+            let p = n.to_int()
+            if p > 0 { out.set(p, p) }
+          }
+          Obj(_) => {
+            let sb = match base_codec::json_get(x, "sandbox") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+            let here = match base_codec::json_get(x, "here") { Some(Num(n, _)) => n.to_int(); _ => sb }
+            if sb > 0 && here > 0 { out.set(sb, here) }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+enum SbxPortCmd {
+  Open(Int, Int)
+  Data(Int, String)
+  Close(Int)
+  // A connection asked by `Open` made (its descriptor) or not (below 0), by the connector's thread.
+  Connected(Int, Int)
+}
+
+// A stream opened and not yet connected here: what came for it meanwhile, and whether the far side closed it.
+struct SbxWaiting {
+  data : Array[String]
+  mut closed : Bool
+}
+
+// Connects one stream after another to its port here on a thread of its own, so a connect that waits (a full
+// backlog) never holds up the streams already flowing (P2): each answered to the forwarder as `Connected`.
+fn sbx_connector(w : World, asks : host_runtime::Mailbox[SbxPortCmd], answers : host_runtime::Mailbox[SbxPortCmd]) -> Unit {
+  while true {
+    match asks.recv_timeout(500L) {
+      Ok(Some(Open(stream, port))) => {
+        let fd = tcp_connect(w, "127.0.0.1", port)
+        if !answers.send(SbxPortCmd::Connected(stream, fd)) {
+          if fd >= 0 { tcp_close(w, fd) }
+          return
+        }
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => return
+      Err(_) => ()
+    }
+  }
+}
+
+struct SbxTcpConn {
+  fd : Int
+  queue : net::WriteQueue
+  mut remote_closed : Bool
+  mut write_shutdown : Bool
+}
+
+fn sbx_send_locked(child_mu : Mutex[station_sys::ChildProcess], kind : Int, stream : Int, payload : Bytes) -> Unit {
+  let ch = child_mu.lock()
+  let _ = ch.write_stdin(sbx_frame(kind, stream, payload))
+  child_mu.unlock()
+}
+
+// Non-blocking reactor forwarding TCP streams between `127.0.0.1:<here>` and the sandbox bridge's
+// `OPEN` / `DATA` / `CLOSE` frames (matching `station/assets/agents/sandbox-bridge.mjs:356-372`).
+fn run_sandbox_port_forwarder(
+  w : World,
+  cmds : host_runtime::Mailbox[SbxPortCmd],
+  connects : host_runtime::Mailbox[SbxPortCmd],
+  stop : host_runtime::CancelToken,
+  child_mu : Mutex[station_sys::ChildProcess],
+) -> Unit {
+  let send = fn(kind : Int, stream : Int, payload : Bytes) -> Unit {
+    sbx_send_locked(child_mu, kind, stream, payload)
+  }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => return }
+  let conns : Map[Int, SbxTcpConn] = Map::new()
+  let waiting : Map[Int, SbxWaiting] = Map::new()
+  let drop_conn = fn(stream : Int, notify : Bool) -> Unit {
+    match conns.get(stream) {
+      Some(c) => {
+        reactor.remove(w, c.fd)
+        tcp_close(w, c.fd)
+        let _ = conns.remove(stream)
+        if notify { send(SBX_T_CLOSE, stream, Bytes::new(0)) }
+      }
+      None => ()
+    }
+  }
+  let update_interest = fn(stream : Int, c : SbxTcpConn) -> Unit {
+    let want_write = net::wq_pending(c.queue) > 0
+    if !reactor.interest(w, c.fd, true, want_write) { drop_conn(stream, true) }
+  }
+  if reactor.add(w, cmds.fd, 0, net::EV_READ) {
+    let mut alive = true
+    while alive {
+      match reactor.wait(w, 500) {
+        Err(_) => break
+        Ok(evs) => {
+          for ev in evs {
+            match ev {
+              Cancelled => { alive = false; break }
+              Timeout => ()
+              Source(0, _) => {
+                while true {
+                  match cmds.try_recv() {
+                    Ok(Some(Open(stream, here_port))) => {
+                      drop_conn(stream, false)
+                      waiting.set(stream, SbxWaiting::{ data: [], closed: false })
+                      if !connects.try_send(SbxPortCmd::Open(stream, here_port)) {
+                        let _ = waiting.remove(stream)
+                        send(SBX_T_CLOSE, stream, Bytes::new(0))
+                      }
+                    }
+                    Ok(Some(Connected(stream, fd))) => {
+                      match waiting.get(stream) {
+                        // (its stream gone meanwhile, or opened again: this connection is no one's)
+                        None => if fd >= 0 { tcp_close(w, fd) }
+                        Some(wt) => {
+                          let _ = waiting.remove(stream)
+                          if fd < 0 {
+                            send(SBX_T_CLOSE, stream, Bytes::new(0))
+                          } else {
+                            let _ = tcp_set_nonblock(w, fd, true)
+                            if reactor.add(w, fd, stream, net::EV_READ) {
+                              let c = SbxTcpConn::{ fd: fd, queue: net::write_queue_new(), remote_closed: wt.closed, write_shutdown: false }
+                              conns.set(stream, c)
+                              for d in wt.data { net::wq_push(c.queue, d) }
+                              if net::wq_flush(w, c.fd, c.queue) < 0 {
+                                drop_conn(stream, true)
+                              } else {
+                                if c.remote_closed && net::wq_pending(c.queue) == 0 {
+                                  let _ = host_shutdown_write(c.fd)
+                                  c.write_shutdown = true
+                                }
+                                update_interest(stream, c)
+                              }
+                            } else {
+                              tcp_close(w, fd)
+                              send(SBX_T_CLOSE, stream, Bytes::new(0))
+                            }
+                          }
+                        }
+                      }
+                    }
+                    Ok(Some(Data(stream, data_str))) => {
+                      match waiting.get(stream) { Some(wt) => { if data_str.length() > 0 { wt.data.push(data_str) }; continue }; None => () }
+                      match conns.get(stream) {
+                        Some(c) => {
+                          if data_str.length() > 0 { net::wq_push(c.queue, data_str) }
+                          if net::wq_flush(w, c.fd, c.queue) < 0 {
+                            drop_conn(stream, true)
+                          } else {
+                            update_interest(stream, c)
+                          }
+                        }
+                        None => ()
+                      }
+                    }
+                    Ok(Some(Close(stream))) => {
+                      match waiting.get(stream) { Some(wt) => { wt.closed = true; continue }; None => () }
+                      match conns.get(stream) {
+                        Some(c) => {
+                          c.remote_closed = true
+                          if net::wq_pending(c.queue) == 0 && !c.write_shutdown {
+                            let _ = host_shutdown_write(c.fd)
+                            c.write_shutdown = true
+                          }
+                          update_interest(stream, c)
+                        }
+                        None => ()
+                      }
+                    }
+                    Ok(None) => { alive = false; break }
+                    Err(_) => break
+                  }
+                }
+              }
+              Source(stream, mask) => {
+                match conns.get(stream) {
+                  None => ()
+                  Some(c) => {
+                    let mut closed = false
+                    if (mask & net::EV_READ) != 0 {
+                      while true {
+                        let chunk = StringBuilder()
+                        let n = tcp_read_nb(w, c.fd, chunk, 32768)
+                        if n > 0 {
+                          send(SBX_T_DATA, stream, chunk.to_string().to_bytes())
+                        } else if n == 0 {
+                          drop_conn(stream, true)
+                          closed = true
+                          break
+                        } else if n == net::IO_AGAIN {
+                          break
+                        } else {
+                          drop_conn(stream, true)
+                          closed = true
+                          break
+                        }
+                      }
+                    }
+                    if !closed && ((mask & net::EV_WRITE) != 0 || net::wq_pending(c.queue) > 0) {
+                      if net::wq_flush(w, c.fd, c.queue) < 0 {
+                        drop_conn(stream, true)
+                        closed = true
+                      } else if net::wq_pending(c.queue) == 0 && c.remote_closed && !c.write_shutdown {
+                        let _ = host_shutdown_write(c.fd)
+                        c.write_shutdown = true
+                      }
+                    }
+                    if !closed && (mask & net::EV_ERR) != 0 && (mask & (net::EV_READ | net::EV_WRITE)) == 0 {
+                      drop_conn(stream, true)
+                      closed = true
+                    }
+                    if !closed { update_interest(stream, c) }
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  for stream in conns.keys() {
+    match conns.get(stream) {
+      Some(c) => { reactor.remove(w, c.fd); tcp_close(w, c.fd) }
+      None => ()
+    }
+  }
+  conns.clear()
+  reactor.close(w)
+}
+
+pub fn run_sandbox_bridge(w : World, bridge_path : String, spec_json : String) -> Int {
+  let spec = match base_codec::json_parse(spec_json) {
+    Ok(v) => v
+    Err(_) => { io_eprintln(w, "sandbox: invalid spec JSON"); return 255 }
+  }
+  let create_argv = sbx_str_arr(base_codec::json_get(spec, "create"))
+  if create_argv.length() > 0 {
+    let opts = proc::spawn_options()
+    match host_runtime::with_child(w, create_argv, opts, fn(child : proc::Child) -> Result[Unit, String] {
+      match proc::child_wait(w, child)? {
+        Exited(0) => Ok(())
+        Exited(code) => Err("exit " + code.to_string())
+        _ => Err("terminated")
+      }
+    }) {
+      Ok(_) => ()
+      Err(e) => { io_eprintln(w, "sandbox: the sandbox was not made: " + e); return 255 }
+    }
+  }
+  let source = match station_sys::read_file_strict(bridge_path) {
+    Ok(b) => b
+    Err(_) => { io_eprintln(w, "sandbox: cannot read bridge: " + bridge_path); return 255 }
+  }
+  let ssh_argv = sbx_str_arr(base_codec::json_get(spec, "ssh"))
+  if ssh_argv.length() == 0 { io_eprintln(w, "sandbox: missing ssh command"); return 255 }
+  let remote_cmd = "exec node --input-type=module -e \"$(printf %s " + base_codec::base64_encode(source) + " | base64 -d)\" remote"
+  let ssh_args : Array[String] = []
+  for i in 1..<ssh_argv.length() { ssh_args.push(ssh_argv[i]) }
+  ssh_args.push(remote_cmd)
+
+  let root_path = match base_codec::json_get(spec, "root") { Some(r) => field(r, "path"); None => "" }
+  let shell_dir = if root_path != "" { root_path + "/shell" } else { "/tmp/stillfail-bridge-shell" }
+  let _ = station_sys::mkdir_p(shell_dir)
+  if !host_shim::start(shell_dir, false) { io_eprintln(w, "sandbox: cannot start event loop"); return 255 }
+
+  let sync_entries : Array[SyncEntry] = []
+  let prep_sync : Array[base_codec::Json] = []
+  match base_codec::json_get(spec, "sync") {
+    Some(Arr(items)) => {
+      for item in items {
+        let p = field(item, "path")
+        let to = match base_codec::json_get(item, "to") { Some(Str(s)) if s != "" => s; _ => p }
+        let mode = match base_codec::json_get(item, "mode") { Some(Str(s)) if s != "" => s; _ => "whole" }
+        let push = match base_codec::json_get(item, "push") { Some(Bool(false)) => false; _ => true }
+        let back = match base_codec::json_get(item, "back") { Some(Bool(false)) => false; _ => true }
+        let is_dir = match base_codec::json_get(item, "dir") {
+          Some(Bool(b)) => b
+          _ => match station_sys::stat_raw(p) { Some(r) => r.starts_with("dir|"); None => true }
+        }
+        let skip = sbx_str_arr(base_codec::json_get(item, "skip"))
+        sync_entries.push(SyncEntry::{ path: p, to: to, mode: mode, push: push, back: back, is_dir: is_dir, skip: skip })
+        let skip_j : Array[base_codec::Json] = []
+        for s in skip { skip_j.push(base_codec::json_str(s)) }
+        prep_sync.push(base_codec::json_obj([
+          ("path", base_codec::json_str(to)),
+          ("mode", base_codec::json_str(mode)),
+          ("skip", base_codec::json_arr(skip_j)),
+          ("back", base_codec::json_bool(back)),
+          ("dir", base_codec::json_bool(is_dir)),
+        ]))
+      }
+    }
+    _ => ()
+  }
+  let run = match base_codec::json_get(spec, "program") { Some(Str(s)) if s != "" => true; _ => false }
+  let opts = station_sys::SpawnOptions::{
+    program: ssh_argv[0],
+    args: ssh_args,
+    env: None,
+    cwd: station_sys::getcwd().unwrap_or("/tmp"),
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let child = match station_sys::proc_spawn(1L, opts) {
+    Ok(c) => c
+    Err(e) => { host_shim::stop(); io_eprintln(w, "sandbox: ssh did not start: " + e); return 255 }
+  }
+  let child_mu : Mutex[station_sys::ChildProcess] = Mutex::new(child)
+  let send = fn(kind : Int, stream : Int, payload : Bytes) -> Unit {
+    sbx_send_locked(child_mu, kind, stream, payload)
+  }
+  let allowed_ports = sbx_parse_ports(base_codec::json_get(spec, "ports"))
+  let opened_pb : Result[host_runtime::Mailbox[SbxPortCmd], String] = host_runtime::Mailbox::new(256)
+  let port_box : Option[host_runtime::Mailbox[SbxPortCmd]] = match opened_pb {
+    Ok(m) => Some(m)
+    Err(_) => None
+  }
+  let port_stop = host_runtime::CancelToken::new()
+  let prep = base_codec::json_obj([
+    ("root", base_codec::json_get(spec, "root").unwrap_or(base_codec::json_null())),
+    ("dirs", base_codec::json_get(spec, "dirs").unwrap_or(base_codec::json_arr([]))),
+    ("sync", base_codec::json_arr(prep_sync)),
+  ])
+  send(SBX_T_PREPARE, 0, base_codec::json_stringify(prep).to_bytes())
+
+  let mut buf = Bytes::new(0)
+  let mut reached = false
+  let mut synced = false
+  let mut exit_code : Option[Int] = None
+  let mut ssh_exited = false
+  let mut ssh_code = 255
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut last_ping = host_shim::wall_ms()
+
+  let opened_cb : Result[host_runtime::Mailbox[SbxPortCmd], String] = host_runtime::Mailbox::new(64)
+  let connect_box : Option[host_runtime::Mailbox[SbxPortCmd]] = match opened_cb { Ok(m) => Some(m); Err(_) => None }
+  scope(w, fn(s : Scope) -> Unit {
+    match (port_box, connect_box) {
+      (Some(pb), Some(cb)) => {
+        spawn(s, fn() -> Unit { sbx_connector(w, cb, pb) })
+        spawn(s, fn() -> Unit { run_sandbox_port_forwarder(w, pb, cb, port_stop, child_mu) })
+      }
+      _ => ()
+    }
+    while !(ssh_exited && out_eof && err_eof) {
+      let now = host_shim::wall_ms()
+      if now - last_ping >= 10000L {
+        last_ping = now
+        send(SBX_T_PING, 0, Bytes::new(0))
+      }
+      match host_shim::wait(1000L) {
+        None => ()
+        Some(Sys(_, bytes)) => {
+          match station_sys::decode_sys_event(bytes) {
+            Some(ProcStderr(b)) => { let _ = host_shim::write_stderr(b) }
+            Some(ProcStderrEof) => err_eof = true
+            Some(ProcStdoutEof) => out_eof = true
+            Some(ProcExit(st)) => { ssh_exited = true; ssh_code = st.code }
+            Some(ProcStdout(chunk)) => {
+              buf = if buf.length() == 0 { chunk } else { station_common::bytes_concat_all([buf, chunk]) }
+              let mut at = 0
+              while buf.length() - at >= 9 {
+                let length = sbx_u32_at(buf, at + 5)
+                if length < 0 || buf.length() - at < 9 + length { break }
+                let kind = buf[at].to_int() & 255
+                let stream = sbx_u32_at(buf, at + 1)
+                let payload = buf.slice(at + 9, at + 9 + length)
+                at = at + 9 + length
+                reached = true
+                if kind == SBX_T_STDOUT {
+                  let _ = host_shim::write_stdout(payload)
+                } else if kind == SBX_T_STDERR {
+                  let _ = host_shim::write_stderr(payload)
+                } else if kind == SBX_T_MANIFEST {
+                  let theirs = match base_codec::json_parse(payload.to_string()) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+                  let mut pushed = 0L
+                  let root_real = if root_path == "" { "" } else { station_sys::realpath(root_path).unwrap_or(root_path) }
+                  for e in sync_entries {
+                    let mine = sbx_scan(w, e, root_real)
+                    let there_obj = base_codec::json_get(theirs, e.to).unwrap_or(base_codec::json_obj([]))
+                    let asked : Array[String] = []
+                    for path in mine.keys() {
+                      let info = mine[path]
+                      let mapped = sbx_join(e.to, sbx_relative(e.path, path))
+                      let other = base_codec::json_get(there_obj, mapped)
+                      // (a link goes as a link, where the other side's is not one leading the same way)
+                      match info.link {
+                        Some(target) => {
+                          let same = match other {
+                            Some(Arr(ov)) if ov.length() >= 4 => (match ov[0] { Str("l") => true; _ => false }) && (match ov[3] { Str(t) => t == target; _ => false })
+                            _ => false
+                          }
+                          if e.push && !same {
+                            send(SBX_T_PUT, 0, sbx_packed(base_codec::json_obj([("path", base_codec::json_str(mapped)), ("link", base_codec::json_str(target))]), Bytes::new(0)))
+                          }
+                          continue
+                        }
+                        None => ()
+                      }
+                      let mut newer = ""
+                      match other {
+                        None | Some(Null) => newer = "here"
+                        Some(Arr(ov)) if ov.length() >= 3 => {
+                          let osize = match ov[1] { Num(n, _) => n.to_int64(); _ => 0L }
+                          let omtime = match ov[2] { Num(n, _) => n.to_int64(); _ => 0L }
+                          if e.mode == "append" {
+                            if info.size > osize { newer = "here" } else if info.size < osize { newer = "there" }
+                          } else if info.mtime_ms / 1000L > omtime / 1000L { newer = "here" }
+                          else if info.mtime_ms / 1000L < omtime / 1000L { newer = "there" }
+                          else if info.size != osize { newer = "here" }
+                          // Only the executable bit changed (chmod keeps the time): this side's is the one meant.
+                          if newer == "" && e.mode != "append" && e.push && ov.length() >= 5 {
+                            match ov[4] { Bool(oexec) if oexec != info.exec => newer = "here"; _ => () }
+                          }
+                        }
+                        _ => newer = "here"
+                      }
+                      if newer == "here" && e.push && pushed + info.size <= SBX_MAX_PUSH {
+                        match station_sys::read_file_strict(path) {
+                          Ok(fbytes) => {
+                            let hdr = base_codec::json_obj([
+                              ("path", base_codec::json_str(mapped)),
+                              ("mtime", base_codec::json_int64(info.mtime_ms)),
+                              ("exec", base_codec::json_bool(info.exec)),
+                            ])
+                            send(SBX_T_PUT, 0, sbx_packed(hdr, fbytes))
+                            pushed += info.size
+                          }
+                          Err(_) => ()
+                        }
+                      } else if newer == "there" && e.back {
+                        asked.push(mapped)
+                      }
+                    }
+                    if e.back {
+                      match there_obj {
+                        Obj(tfields) => {
+                          for kv in tfields {
+                            let (tpath, tv) = kv
+                            let unmapped = sbx_join(e.path, sbx_relative(e.to, tpath))
+                            let is_f = match tv { Arr(ov) if ov.length() > 0 => match ov[0] { Str("f") => true; _ => false }; _ => false }
+                            if is_f && !mine.contains(unmapped) { asked.push(tpath) }
+                          }
+                        }
+                        _ => ()
+                      }
+                    }
+                    for ap in asked {
+                      send(SBX_T_WANT, 0, base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(ap)), ("have", base_codec::json_int(0))])).to_bytes())
+                    }
+                  }
+                  if run {
+                    let env_fs : Array[(String, base_codec::Json)] = []
+                    for entry in station_sys::env_all() {
+                      let eq = entry.index_of("=")
+                      if eq <= 0 { continue }
+                      let k = entry.slice(0, eq)
+                      if k == "STILLFAIL_SANDBOX_BRIDGE" { continue }
+                      env_fs.push((k, base_codec::json_str(entry.slice(eq + 1, entry.length()))))
+                    }
+                    let init_obj = base_codec::json_obj([
+                      ("program", base_codec::json_get(spec, "program").unwrap_or(base_codec::json_null())),
+                      ("args", base_codec::json_get(spec, "args").unwrap_or(base_codec::json_arr([]))),
+                      ("cwd", base_codec::json_get(spec, "cwd").unwrap_or(base_codec::json_str("/tmp"))),
+                      ("env", base_codec::json_obj(env_fs)),
+                      ("ports", base_codec::json_get(spec, "ports").unwrap_or(base_codec::json_arr([]))),
+                      ("agent", base_codec::json_bool(false)),
+                      ("silentMs", base_codec::json_int(30000)),
+                    ])
+                    send(SBX_T_INIT, 0, base_codec::json_stringify(init_obj).to_bytes())
+                    send(SBX_T_STDIN_END, 0, Bytes::new(0))
+                  } else {
+                    send(SBX_T_SYNCED, 0, Bytes::new(0))
+                  }
+                } else if kind == SBX_T_FILE {
+                  let (hdr, fbytes) = sbx_unpacked(payload)
+                  let hpath = field(hdr, "path")
+                  for e in sync_entries {
+                    if e.back && sbx_within(e.to, hpath) {
+                      let local_path = sbx_join(e.path, sbx_relative(e.to, hpath))
+                      // (what could not be put back said in the task's log, as the bridge's `receive` says it)
+                      match sbx_receive(local_path, hdr, fbytes) {
+                        Ok(_) => ()
+                        Err(err) => io_eprintln(w, "sandbox: " + local_path + " not copied back: " + err)
+                      }
+                      break
+                    }
+                  }
+                } else if kind == SBX_T_SYNCED {
+                  synced = true
+                  let ch = child_mu.lock()
+                  let _ = ch.close_stdin()
+                  child_mu.unlock()
+                } else if kind == SBX_T_EXIT {
+                  match base_codec::json_parse(payload.to_string()) {
+                    Ok(j) => {
+                      let code = match base_codec::json_get(j, "code") { Some(Num(n, _)) => n.to_int(); _ => 1 }
+                      exit_code = Some(code)
+                    }
+                    Err(_) => exit_code = Some(1)
+                  }
+                } else if kind == SBX_T_ERROR {
+                  io_eprintln(w, "sandbox: " + payload.to_string())
+                } else if kind == SBX_T_OPEN {
+                  let asked = match sql_db::parse_int64_strict(payload.to_string().trim()) { Some(n) => n.to_int(); None => 0 }
+                  match (allowed_ports.get(asked), port_box) {
+                    (Some(here_port), Some(pb)) => {
+                      if !pb.send(SbxPortCmd::Open(stream, here_port)) { send(SBX_T_CLOSE, stream, Bytes::new(0)) }
+                    }
+                    _ => send(SBX_T_CLOSE, stream, Bytes::new(0))
+                  }
+                } else if kind == SBX_T_DATA {
+                  match port_box {
+                    Some(pb) => { let _ = pb.send(SbxPortCmd::Data(stream, own_str(payload.to_string()))) }
+                    None => ()
+                  }
+                } else if kind == SBX_T_CLOSE {
+                  match port_box {
+                    Some(pb) => { let _ = pb.send(SbxPortCmd::Close(stream)) }
+                    None => ()
+                  }
+                }
+              }
+              if at > 0 { buf = buf.slice(at, buf.length()) }
+            }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    host_runtime::cancel(port_stop)
+    match port_box { Some(pb) => pb.stop(); None => () }
+    match connect_box { Some(cb) => cb.stop(); None => () }
+  })
+  match port_box { Some(pb) => pb.release(w); None => () }
+  match connect_box { Some(cb) => cb.release(w); None => () }
+  let ch_end = child_mu.lock()
+  ch_end.close()
+  child_mu.unlock()
+  host_shim::stop()
+  if !run {
+    if synced { return 0 }
+    io_eprintln(w, "sandbox: the files were not copied (ssh exited " + ssh_code.to_string() + ")")
+    return 255
+  }
+  match exit_code {
+    Some(c) => c
+    None => {
+      if reached {
+        io_eprintln(w, "sandbox: the connection to the sandbox was lost (ssh exited " + ssh_code.to_string() + ")")
+        let lost = field(spec, "lostFile")
+        if lost != "" { let _ = station_sys::write_file_atomic(lost, Bytes::new(0)) }
+        SBX_LOST_EXIT
+      } else {
+        io_eprintln(w, "sandbox: the sandbox could not be reached (ssh exited " + ssh_code.to_string() + ")")
+        255
+      }
+    }
+  }
+}

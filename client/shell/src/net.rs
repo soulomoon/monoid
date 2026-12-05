@@ -178,11 +178,29 @@ const WS_WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 const WS_CLOSE_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A listening socket: TCP on this machine's loopback (one bound here, or one a launcher bound and handed down by its
-/// descriptor), or a Unix socket by its path.
+/// descriptor), a Unix socket by its path, or a Windows named pipe (`\\.\pipe\…`).
 pub(crate) enum Listener {
     Tcp(tokio::net::TcpListener),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener),
+    #[cfg(windows)]
+    NamedPipe {
+        path: String,
+        next: tokio::sync::Mutex<Option<tokio::net::windows::named_pipe::NamedPipeServer>>,
+    },
+}
+
+#[cfg(windows)]
+fn listen_named_pipe(path: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
+    let valid_prefix = path.starts_with(r"\\.\pipe\") || path.starts_with(r"\\?\pipe\");
+    if !valid_prefix || path.len() <= 9 || path.contains('\0') {
+        return Err("Windows named pipe path must start with \\\\.\\pipe\\".into());
+    }
+    tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(path)
+        .map_err(err)
 }
 
 impl Listener {
@@ -199,6 +217,27 @@ impl Listener {
             Listener::Unix(l) => {
                 let (stream, _) = l.accept().await.map_err(err)?;
                 let (read, write) = stream.into_split();
+                Ok((Handle::tcp(read, write), String::new()))
+            }
+            #[cfg(windows)]
+            Listener::NamedPipe { path, next } => {
+                let mut guard = next.lock().await;
+                let server = match guard.take() {
+                    Some(s) => s,
+                    None => tokio::net::windows::named_pipe::ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(path)
+                        .map_err(err)?,
+                };
+                server.connect().await.map_err(err)?;
+                // Create the next listening instance immediately so concurrent clients do not hit ERROR_FILE_NOT_FOUND.
+                *guard = Some(
+                    tokio::net::windows::named_pipe::ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(path)
+                        .map_err(err)?,
+                );
+                let (read, write) = tokio::io::split(server);
                 Ok((Handle::tcp(read, write), String::new()))
             }
         }
@@ -305,11 +344,66 @@ const TCP_MULTI_ADDR_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration:
 
 /// Dial a TCP connection to `(host, port)` with `SO_KEEPALIVE` (first probe after 30 s idle) and `TCP_NODELAY`.
 pub(crate) async fn tcp_connect_keepalive(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    tcp_connect_keepalive_dscp(host, port, None).await
+}
+
+/// Validates an optional DSCP value (1 to 63) for marking an outbound TCP socket before `connect(2)`.
+pub(crate) fn parse_tcp_dscp(dscp: Option<&Value>) -> Result<Option<u8>, String> {
+    let Some(dscp) = dscp.filter(|v| !v.is_null()) else { return Ok(None) };
+    let dscp = dscp
+        .as_u64()
+        .and_then(|d| u8::try_from(d).ok())
+        .filter(|d| (1..=63).contains(d))
+        .ok_or_else(|| format!("the DSCP to mark the mesh's packets with must be 1 to 63, not {dscp}"))?;
+    if !cfg!(any(target_os = "linux", target_os = "android", target_os = "macos")) {
+        return Err(format!("the mesh's packets cannot be marked with a DSCP ({dscp}) on this system"));
+    }
+    Ok(Some(dscp))
+}
+
+/// Applies `IP_TOS` / `IPV6_TCLASS` (`dscp << 2`) to `socket` before `connect(2)` so the SYN and every packet carry it.
+fn set_tcp_dscp(socket: &tokio::net::TcpSocket, dscp: u8, ipv4: bool) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let value: libc::c_int = libc::c_int::from(dscp) << 2;
+        let (level, option) = if ipv4 {
+            (libc::IPPROTO_IP, libc::IP_TOS)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+        };
+        // SAFETY: setsockopt on a live socket fd owned by `socket`, with one initialized `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&value as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("marking TCP socket with DSCP {dscp}: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (socket, ipv4);
+        Err(format!("the mesh's packets cannot be marked with a DSCP ({dscp}) on this system"))
+    }
+}
+
+/// Dial a TCP connection to `(host, port)` with `SO_KEEPALIVE`, `TCP_NODELAY`, and optional pre-connect DSCP mark.
+pub(crate) async fn tcp_connect_keepalive_dscp(host: &str, port: u16, dscp: Option<u8>) -> Result<tokio::net::TcpStream, String> {
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.map_err(err)?.collect();
     let mut failed: Option<String> = None;
     for (idx, addr) in addrs.iter().copied().enumerate() {
         let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }.map_err(err)?;
+        if let Some(d) = dscp {
+            set_tcp_dscp(&socket, d, addr.is_ipv4())?;
+        }
         socket.set_keepalive(true).map_err(err)?;
         keep_idle(&socket);
         let is_last = idx + 1 == addrs.len();
@@ -401,8 +495,8 @@ fn ms_of(a: &Value, key: &str) -> Option<std::time::Duration> {
 }
 
 /// A TCP connection a WebSocket goes over, to `host` (a name or an address, in brackets where IPv6) and `port`.
-async fn ws_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
-    tcp_connect_keepalive(host, port).await.map_err(|e| format!("websocket: {e}"))
+async fn ws_tcp(host: &str, port: u16, dscp: Option<u8>) -> Result<tokio::net::TcpStream, String> {
+    tcp_connect_keepalive_dscp(host, port, dscp).await.map_err(|e| format!("websocket: {e}"))
 }
 
 /// A kept-alive socket's first probe after 30 s idle (the system's own is two hours). Where the system has no such
@@ -711,10 +805,17 @@ fn ws_enqueue(
     }
 }
 
-/// Backoff intervals (in ms, ~2 s total) when retrying transient Unix-socket connect failures while the socket path
-/// still exists on disk (e.g. macOS listen backlog transiently full).
+/// Backoff intervals (in ms, ~5 s total) when retrying transient Unix-socket connect failures while the socket path
+/// still exists on disk (e.g. macOS listen backlog transiently full during a brief Node main-thread stall).
 #[cfg(unix)]
-const UNIX_CONNECT_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 160, 250, 250, 250, 250, 250, 250, 250];
+const UNIX_CONNECT_BACKOFF_MS: &[u64] = &[
+    5, 10, 20, 40, 80, 160, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+];
+
+/// Shorter backoff (~315 ms) when dialing an optional routed worker front so a dead worker with a stale socket fails
+/// over quickly to the next worker or falls back to Node.
+#[cfg(unix)]
+const UNIX_ROUTED_CONNECT_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 160];
 
 /// Listen backlog for `unix.listen` (higher than Rust std's hardcoded 128 so bursts during brief main-thread stalls do
 /// not immediately trigger ECONNREFUSED on macOS).
@@ -725,6 +826,11 @@ const UNIX_LISTEN_BACKLOG: libc::c_int = 1024;
 /// with bounded backoff while `path` still exists on disk. Fails immediately if `path` is missing (`NotFound`).
 #[cfg(unix)]
 pub(crate) async fn connect_unix(path: &str) -> Result<tokio::net::UnixStream, String> {
+    connect_unix_with_backoff(path, UNIX_CONNECT_BACKOFF_MS).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_unix_with_backoff(path: &str, backoff_ms: &[u64]) -> Result<tokio::net::UnixStream, String> {
     use std::io::ErrorKind;
     let mut attempt = 0usize;
     loop {
@@ -732,11 +838,11 @@ pub(crate) async fn connect_unix(path: &str) -> Result<tokio::net::UnixStream, S
             Ok(socket) => return Ok(socket),
             Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 let exists = !matches!(std::fs::symlink_metadata(path), Err(meta_err) if meta_err.kind() == ErrorKind::NotFound);
-                if !exists || attempt >= UNIX_CONNECT_BACKOFF_MS.len() {
+                if !exists || attempt >= backoff_ms.len() {
                     return Err(err(e));
                 }
                 // timer: retry after transient Unix socket ECONNREFUSED/EAGAIN (full backlog) with bounded backoff
-                tokio::time::sleep(std::time::Duration::from_millis(UNIX_CONNECT_BACKOFF_MS[attempt])).await;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms[attempt])).await;
                 attempt += 1;
             }
             Err(e) => return Err(err(e)),
@@ -838,26 +944,45 @@ fn listen_unix(path: &str, backlog: libc::c_int, mode: Option<u32>) -> Result<to
 pub(crate) async fn open_unix(path: &str, head: &[u8]) -> Result<(SocketRead, SocketWrite), String> {
     #[cfg(unix)]
     {
-        let socket = connect_unix(path).await?;
-        {
-            use std::os::fd::AsRawFd;
-            // A stream's pieces written a megabyte ahead of the other side's reads (a Unix socket's own is 8 KiB on
-            // macOS): fewer turns of both for what a stream carries.
-            let size: libc::c_int = 1 << 20;
-            // SAFETY: setsockopt on a socket this function holds, with an int it reads.
-            unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
-        }
-        let (read, mut write) = socket.into_split();
-        write.write_all(head).await.map_err(err)?;
-        let read: SocketRead = Arc::new(tokio::sync::Mutex::new(Box::new(read)));
-        let write: SocketWrite = Arc::new(tokio::sync::Mutex::new(Box::new(write)));
-        Ok((read, write))
+        open_unix_with_backoff(path, head, UNIX_CONNECT_BACKOFF_MS).await
     }
     #[cfg(not(unix))]
     {
         let _ = (path, head);
         Err("Unix sockets are Unix's".into())
     }
+}
+
+/// Like `open_unix`, with a shorter retry budget for optional routed worker sockets so failover to the next worker or
+/// Node stays snappy when a worker has died leaving a stale socket file.
+pub(crate) async fn open_unix_routed(path: &str, head: &[u8]) -> Result<(SocketRead, SocketWrite), String> {
+    #[cfg(unix)]
+    {
+        open_unix_with_backoff(path, head, UNIX_ROUTED_CONNECT_BACKOFF_MS).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, head);
+        Err("Unix sockets are Unix's".into())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn open_unix_with_backoff(path: &str, head: &[u8], backoff_ms: &[u64]) -> Result<(SocketRead, SocketWrite), String> {
+    let socket = connect_unix_with_backoff(path, backoff_ms).await?;
+    {
+        use std::os::fd::AsRawFd;
+        // A stream's pieces written a megabyte ahead of the other side's reads (a Unix socket's own is 8 KiB on
+        // macOS): fewer turns of both for what a stream carries.
+        let size: libc::c_int = 1 << 20;
+        // SAFETY: setsockopt on a socket this function holds, with an int it reads.
+        unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+    let (read, mut write) = socket.into_split();
+    write.write_all(head).await.map_err(err)?;
+    let read: SocketRead = Arc::new(tokio::sync::Mutex::new(Box::new(read)));
+    let write: SocketWrite = Arc::new(tokio::sync::Mutex::new(Box::new(write)));
+    Ok((read, write))
 }
 
 /// `bytes` said to the Unix socket at `path` on a connection of their own, then that connection ended.
@@ -1074,6 +1199,7 @@ impl Inner {
             None => self.tls.clone(),
         };
         let entry = entry_of(a)?;
+        let dscp = parse_tcp_dscp(a.get("dscp"))?;
         let use_race = race_of(a) && entry.is_some();
         let hedge = hedge_of(a);
         let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
@@ -1084,6 +1210,9 @@ impl Inner {
         let within = ms_of(a, "timeoutMs").unwrap_or(std::time::Duration::from_millis(WS_OPEN_WITHIN_MS));
         let opening = async {
             if use_race {
+                if dscp.is_some() {
+                    return Err("websocket: dscp is not supported with race".into());
+                }
                 let entry = entry.unwrap();
                 let uri = request.uri();
                 if uri.scheme_str() != Some("wss") {
@@ -1108,7 +1237,7 @@ impl Inner {
                     }
                 };
                 let connector = Some(Connector::Rustls(tls_cfg));
-                let stream = ws_tcp(&host, port).await?;
+                let stream = ws_tcp(&host, port, dscp).await?;
                 tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config), connector)
                     .await
                     .map_err(ws_error)
@@ -1599,7 +1728,7 @@ impl Inner {
                 let port = listener.local_addr().map_err(err)?.port();
                 Ok(Answer::json(json!({ "id": self.keep(Handle::Listener { listener: Arc::new(Listener::Tcp(listener)), close: SocketClose::new() }), "port": port })))
             }
-            // A Unix socket to serve at `path` (one there before is replaced).
+            // A Unix socket to serve at `path` (one there before is replaced), or a Windows named pipe (`\\.\pipe\…`).
             "unix.listen" => {
                 #[cfg(unix)]
                 {
@@ -1608,7 +1737,21 @@ impl Inner {
                     let listener = listen_unix(path, UNIX_LISTEN_BACKLOG, mode)?;
                     Ok(Answer::json(json!({ "id": self.keep(Handle::Listener { listener: Arc::new(Listener::Unix(listener)), close: SocketClose::new() }) })))
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    let path = str_of(a, "path")?;
+                    let server = listen_named_pipe(path)?;
+                    Ok(Answer::json(json!({
+                        "id": self.keep(Handle::Listener {
+                            listener: Arc::new(Listener::NamedPipe {
+                                path: path.to_string(),
+                                next: tokio::sync::Mutex::new(Some(server)),
+                            }),
+                            close: SocketClose::new(),
+                        })
+                    })))
+                }
+                #[cfg(not(any(unix, windows)))]
                 Err("Unix sockets are Unix's".into())
             }
             // Two sockets carried into each other, both ways, here (each side's end said to the other as it comes),
@@ -1808,6 +1951,186 @@ mod tests {
         let too_long = "a".repeat(256);
         assert!(listen_unix(&too_long, UNIX_LISTEN_BACKLOG, None).is_err());
         assert!(listen_unix("/tmp/bad\0path.sock", UNIX_LISTEN_BACKLOG, None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn listen_named_pipe_accepts_multiple_clients_and_rejects_bad_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(listen_named_pipe(r"C:\Temp\agent.sock").is_err());
+        assert!(listen_named_pipe(r"\\.\pipe\").is_err());
+        assert!(listen_named_pipe("\\\\.\\pipe\\bad\0name").is_err());
+
+        let path = format!(r"\\.\pipe\sf-test-{}", std::process::id());
+        let server = listen_named_pipe(&path).expect("create named pipe");
+        let listener = Arc::new(Listener::NamedPipe {
+            path: path.clone(),
+            next: tokio::sync::Mutex::new(Some(server)),
+        });
+
+        for payload in [b"hello".as_slice(), b"world".as_slice()] {
+            let l = listener.clone();
+            let accept_task = tokio::spawn(async move {
+                let (handle, peer) = l.accept().await.expect("accept");
+                assert_eq!(peer, "");
+                let Handle::Tcp { read, write, .. } = handle else { panic!("expected tcp handle") };
+                let mut buf = vec![0u8; 5];
+                read.lock().await.read_exact(&mut buf).await.expect("read");
+                write.lock().await.write_all(&buf).await.expect("write");
+                write.lock().await.shutdown().await.expect("shutdown");
+                buf
+            });
+            let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&path)
+                .expect("open client");
+            client.write_all(payload).await.expect("client write");
+            let mut echoed = vec![0u8; payload.len()];
+            client.read_exact(&mut echoed).await.expect("client read");
+            assert_eq!(echoed, payload);
+            assert_eq!(accept_task.await.expect("join"), payload);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_listener_serves_windows_ssh_add_sign_verify() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ssh_add = std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh-add.exe");
+        if !ssh_add.is_file() {
+            return;
+        }
+
+        let seed = [0x42u8; 32];
+        let mut pub_bytes = [0u8; 32];
+        libcrux_ed25519::secret_to_public(&mut pub_bytes, &seed);
+        let ssh_str = |s: &[u8]| {
+            let mut out = Vec::with_capacity(4 + s.len());
+            out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            out.extend_from_slice(s);
+            out
+        };
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&ssh_str(b"ssh-ed25519"));
+        blob.extend_from_slice(&ssh_str(&pub_bytes));
+
+        let path = format!(r"\\.\pipe\sf-ssh-shell-test-{}", std::process::id());
+        let server = listen_named_pipe(&path).expect("create named pipe");
+        let listener = Arc::new(Listener::NamedPipe {
+            path: path.clone(),
+            next: tokio::sync::Mutex::new(Some(server)),
+        });
+
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let l = listener.clone();
+        let blob_srv = blob.clone();
+        let serve_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut done_rx => break,
+                    res = l.accept() => res,
+                };
+                let Ok((handle, _)) = accepted else { break };
+                let Handle::Tcp { read, write, .. } = handle else { continue };
+                let blob_c = blob_srv.clone();
+                tokio::spawn(async move {
+                    let mut r = read.lock().await;
+                    let mut w = write.lock().await;
+                    let mut hdr = [0u8; 4];
+                    while r.read_exact(&mut hdr).await.is_ok() {
+                        let n = u32::from_be_bytes(hdr) as usize;
+                        if n == 0 || n > 256 * 1024 {
+                            break;
+                        }
+                        let mut msg = vec![0u8; n];
+                        if r.read_exact(&mut msg).await.is_err() {
+                            break;
+                        }
+                        let reply = match msg[0] {
+                            11 => {
+                                // SSH_AGENTC_REQUEST_IDENTITIES -> SSH_AGENT_IDENTITIES_ANSWER (12)
+                                let mut out = vec![12u8];
+                                out.extend_from_slice(&1u32.to_be_bytes());
+                                out.extend_from_slice(&ssh_str(&blob_c));
+                                out.extend_from_slice(&ssh_str(b"shell@test"));
+                                out
+                            }
+                            13 => {
+                                // SSH_AGENTC_SIGN_REQUEST -> SSH_AGENT_SIGN_RESPONSE (14)
+                                let mut off = 1usize;
+                                let read_str = |b: &[u8], o: &mut usize| -> Option<Vec<u8>> {
+                                    if *o + 4 > b.len() { return None; }
+                                    let len = u32::from_be_bytes(b[*o..*o + 4].try_into().ok()?) as usize;
+                                    *o += 4;
+                                    if *o + len > b.len() { return None; }
+                                    let slice = b[*o..*o + len].to_vec();
+                                    *o += len;
+                                    Some(slice)
+                                };
+                                let req_blob = read_str(&msg, &mut off);
+                                let data = read_str(&msg, &mut off);
+                                if req_blob.as_deref() == Some(blob_c.as_slice()) {
+                                    if let Some(data) = data {
+                                        let sig = libcrux_ed25519::sign(&data, &seed).expect("ed25519 sign");
+                                        let mut sig_blob = Vec::new();
+                                        sig_blob.extend_from_slice(&ssh_str(b"ssh-ed25519"));
+                                        sig_blob.extend_from_slice(&ssh_str(&sig));
+                                        let mut out = vec![14u8];
+                                        out.extend_from_slice(&ssh_str(&sig_blob));
+                                        out
+                                    } else {
+                                        vec![5u8]
+                                    }
+                                } else {
+                                    vec![5u8]
+                                }
+                            }
+                            _ => vec![5u8],
+                        };
+                        let mut frame = Vec::with_capacity(4 + reply.len());
+                        frame.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&reply);
+                        if w.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let list_out = tokio::process::Command::new(ssh_add)
+            .arg("-L")
+            .env("SSH_AUTH_SOCK", &path)
+            .output()
+            .await
+            .expect("run ssh-add -L");
+        assert!(
+            list_out.status.success(),
+            "ssh-add -L failed: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let pub_line = String::from_utf8_lossy(&list_out.stdout).to_string();
+        assert!(pub_line.starts_with("ssh-ed25519 "), "unexpected ssh-add -L output: {pub_line}");
+
+        let pub_path = std::env::temp_dir().join(format!("sf-shell-test-{}.pub", std::process::id()));
+        std::fs::write(&pub_path, &pub_line).expect("write pubkey");
+        let test_out = tokio::process::Command::new(ssh_add)
+            .arg("-T")
+            .arg(&pub_path)
+            .env("SSH_AUTH_SOCK", &path)
+            .output()
+            .await
+            .expect("run ssh-add -T");
+        let _ = std::fs::remove_file(&pub_path);
+        let _ = done_tx.send(());
+        let _ = serve_task.await;
+        assert!(
+            test_out.status.success(),
+            "ssh-add -T failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&test_out.stdout),
+            String::from_utf8_lossy(&test_out.stderr)
+        );
     }
 
     #[test]

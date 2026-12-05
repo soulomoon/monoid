@@ -2,14 +2,17 @@
 // `station_use {station, reason}`, a card in its chat asks the rig's person (whoever added it), and they approve it for this
 // chat for a time (idle or fixed, a vault's timeouts) or refuse it, from their app. What they approve is signed with
 // a key on their own lock (client/core-ts/src/rig-form.ts) and brought to the rig, which checks it itself: this
-// station only carries it, and a grant it wrote for itself is none there. Approved while the rig is away, the grant
-// is kept here and brought as the rig is next heard (rigs/module.ts).
+// station only carries it, and a grant it wrote for itself is none there. Approved while the rig is not reached, the
+// grant is kept here and brought again: with a backoff, as the rig is next heard, answers station_list, or the chat asks
+// again (rigs/module.ts, rigs/carry.ts).
 //
 // The rig says when a grant ends (its time up, idle, taken back); this station says it in the chat and to the agent.
 import type { DatabaseSync } from "node:sqlite";
 import { type GrantBody, type RevokeBody, type Signed, type Timeout, TIMEOUT_DEFAULT, latest, timeoutRefusal, wellFormed } from "../../../client/core-ts/src/rig-form.ts";
 import { UNDECIDED, threadAddress } from "../agents/instructions.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import { CARD_OCCUPIED, cardPlace, postCard } from "../sessions/card-place.ts";
+import { starterOf } from "../sessions/starter.ts";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
 import { STILLFAIL_SURFACE, type SessionThread } from "../store/store.ts";
 
@@ -80,6 +83,8 @@ export type RequestsDeps = {
     chat(connect: string): { post(where: { channel: string; threadTs: string }, text: string, files: string[]): Promise<string> };
     shared(thread: number, n: number, session: string, text: string): void;
     notify(session: string, text: string): void;
+    /// The email a platform said of a session's starter (hub.ts `memberEmailOf`, sessions/starter.ts).
+    memberEmailOf?(session: string): string | null;
   };
   /// The station's home workspace (sessions from before workspace membership was recorded), and its own id.
   home(): string | null;
@@ -89,6 +94,10 @@ export type RequestsDeps = {
   /// A grant brought to its rig: until when it holds there (unix seconds). Rejects with a `Refused` when the rig
   /// refused it (final), anything else when it was not reached.
   bring(r: RigRequest): Promise<{ until: number }>;
+  /// A grant approved did not reach its rig this time: it is brought again later (rigs/carry.ts); `reached`: it did
+  /// (the rig took or refused it).
+  unreached?(r: RigRequest): void;
+  reached?(r: RigRequest): void;
   /// A grant given back, or one taken back by its person, told to its rig (kept and told again when not reached).
   release(r: RigRequest, revoke: { signed: Signed<RevokeBody>; chain?: unknown[] } | null): void;
   now(): number;
@@ -97,15 +106,20 @@ export type RequestsDeps = {
   id?(): string;
 };
 
+/// Why a grant ended, in the station's language (`station.rig.ended.*`; `rigs/module.ts` words the rig's own reasons).
+export const endedWhy = (why: "archived" | "unattended" | "expired" | "idle" | "revoked" | "released" | "closed" | "over"): string => tr(stationLang(), `station.rig.ended.${why}`);
+
 export class RigRequests {
   readonly #d: RequestsDeps;
+  /// The grants being brought to their rigs now, by request: one brought again meanwhile waits for the same.
+  readonly #bringing = new Map<string, Promise<boolean>>();
 
   constructor(d: RequestsDeps) {
     this.#d = d;
     d.db.exec(SCHEMA);
     d.hub.store.subscribe((c) => {
       if ((c.type === "sessionRemoved" || c.type === "session") && typeof c.key === "string" && this.#gone(c.key)) {
-        for (const r of this.#bySession(c.key)) this.#end(r, "对话已归档", true, false);
+        for (const r of this.#bySession(c.key)) this.#end(r, endedWhy("archived"), true, false);
       }
     });
   }
@@ -141,11 +155,11 @@ export class RigRequests {
   #live(r: RigRequest): boolean {
     const now = this.#secs();
     if (r.status === "pending" && now - r.at >= PENDING_SECS) {
-      this.#end(r, "一天内无人处理", false);
+      this.#end(r, endedWhy("unattended"), false);
       return false;
     }
     if (r.status === "granted" && r.signed !== undefined && r.signed.body.exp <= now) {
-      this.#end(r, "授权已到期", false);
+      this.#end(r, endedWhy("expired"), false);
       return false;
     }
     return r.status === "pending" || r.status === "granted";
@@ -167,11 +181,16 @@ export class RigRequests {
   }
 
   /// station_use: a request asked in the session's chat, of the rig's person; not waited for (the agent's turn goes on),
-  /// its decision told to the session. One already open for the rig is said again, not asked twice.
+  /// its decision told to the session. One already open for the rig is said again, not asked twice; one approved that
+  /// has not reached the rig yet is brought to it again first (the agent asking is a sign it is wanted now).
   async ask(session: string, rig: { id: string; name: string; owner: string; owner_email: string }, ws: string, reason: string, timeout: Timeout | undefined, signal?: AbortSignal, device?: { id: string; name: string }): Promise<RigRequest> {
     signal?.throwIfAborted();
     if (this.#gone(session)) throw new Refused("this chat is archived or gone");
     const open = this.of(session, rig.id, device?.id)[0];
+    if (open !== undefined && open.status === "granted" && open.delivered !== true) {
+      await this.deliver(open);
+      return this.get(open.id) ?? open;
+    }
     if (open !== undefined) return open;
     if (reason.trim() === "") throw new Refused(device === undefined ? "say what you will run on that station and why (reason)" : "say what you will do with the device and why (reason)");
     if (timeout !== undefined) {
@@ -197,7 +216,7 @@ export class RigRequests {
       id: this.#d.id?.() ?? `r_${this.#d.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
       ws, session, chat, rig: rig.id, rigName: rig.name, owner: rig.owner, ownerEmail: rig.owner_email.toLowerCase(), reason: reason.trim(),
       timeout: timeout ?? TIMEOUT_DEFAULT, at: this.#secs(), status: "pending",
-      title: this.#d.title({ session, chat }) ?? "", by: this.#d.hub.store.starter(session) ?? "",
+      title: this.#d.title({ session, chat }) ?? "", by: starterOf(this.#d.hub, session) ?? "",
       ...(device !== undefined ? { device: device.id, deviceName: device.name } : {}),
     };
     this.#save(r);
@@ -214,12 +233,15 @@ export class RigRequests {
   async #post(session: string, thread: SessionThread, r: RigRequest, signal?: AbortSignal): Promise<string | null> {
     const stillfail = thread.thread.surface === STILLFAIL_SURFACE;
     const whose = r.ownerEmail || r.owner;
-    const what = r.device === undefined ? ` station「${r.rigName}」` : `设备「${r.deviceName ?? r.device}」（在 station「${r.rigName}」上）`;
-    const text = [`申请使用${what}：${r.reason}`, ...(stillfail ? [] : [`请它的所有者 ${whose} 在 still.fail app 中批准。`])].join("\n\n");
+    const lang = stationLang();
+    const title = r.device === undefined
+      ? tr(lang, "station.rig.card.titleRig", { rig: r.rigName, reason: r.reason })
+      : tr(lang, "station.rig.card.titleDevice", { device: r.deviceName ?? r.device, rig: r.rigName, reason: r.reason });
+    const text = [title, ...(stillfail ? [] : [tr(lang, "station.rig.card.hintOwner", { owner: whose })])].join("\n\n");
     const card = stillfail
       ? {
           type: "options",
-          options: [{ label: "允许", detail: r.device === undefined ? "这个对话的 agent 可以在这台 station 上运行任务" : "这个对话的 agent 可以连接这台设备", recommended: true }, { label: "拒绝", detail: "通知 agent 已拒绝" }],
+          options: [{ label: tr(lang, "station.rig.card.allow"), detail: tr(lang, r.device === undefined ? "station.rig.card.allowRigDetail" : "station.rig.card.allowDeviceDetail"), recommended: true }, { label: tr(lang, "station.rig.card.deny"), detail: tr(lang, "station.rig.card.denyDetail") }],
           assignee: r.ownerEmail,
           // The request as the app draws it, with what its person's device signs to approve it; its outcome added
           // once decided.
@@ -288,33 +310,53 @@ export class RigRequests {
   }
 
   /// A granted request brought to its rig. Taken: its agent told it may use the rig. Refused there (what was signed
-  /// does not hold for the rig): the request ends as refused, with why. Not reached: it waits, its agent told so once.
-  async deliver(given: RigRequest): Promise<void> {
+  /// does not hold for the rig): the request ends as refused, with why. Not reached: it waits, its agent told so once,
+  /// and is brought again later (`unreached`). Whether the rig was reached (it took or refused it). One brought while
+  /// it is being brought already waits for that, so the rig is not asked twice at once nor the agent told twice.
+  deliver(given: RigRequest): Promise<boolean> {
+    let going = this.#bringing.get(given.id);
+    if (going === undefined) {
+      going = this.#deliver(given).finally(() => this.#bringing.delete(given.id));
+      this.#bringing.set(given.id, going);
+    }
+    return going;
+  }
+
+  async #deliver(given: RigRequest): Promise<boolean> {
+    const reached = await this.#bringOnce(given);
+    if (reached) this.#d.reached?.(given);
+    return reached;
+  }
+
+  async #bringOnce(given: RigRequest): Promise<boolean> {
     let r = given;
     try {
       const { until } = await this.#d.bring(r);
       const now = this.get(r.id);
-      if (now === null || now.status !== "granted") return;
+      if (now === null || now.status !== "granted" || now.delivered === true) return true;
       r = now;
       r.delivered = true;
       r.until = until;
       this.#settle(r, "granted");
+      return true;
     } catch (error) {
       const now = this.get(r.id);
-      if (now === null || now.status !== "granted" || now.delivered === true) return;
+      if (now === null || now.status !== "granted" || now.delivered === true) return error instanceof Refused;
       r = now;
       if (error instanceof Refused) {
-        r.why = `这台 station 拒绝了这份授权：${error.message}`;
+        r.why = tr(stationLang(), "station.rig.refused", { said: error.message });
         delete r.signed;
         delete r.chain;
         this.#settle(r, "denied");
-        return;
+        return true;
       }
-      // Away: said once, as it was approved; brought again as the rig is next heard.
+      // Not reached: said once, as it was approved; brought again later (with a backoff, or as the rig is heard).
       if (r.toldAway !== true) {
         r.toldAway = true;
         this.#settle(r, "granted");
       }
+      this.#d.unreached?.(r);
+      return false;
     }
   }
 
@@ -325,7 +367,7 @@ export class RigRequests {
     if (r === null || r.ws !== workspace) return "no such request";
     if (r.owner !== sub) return "only the rig's owner takes a grant of it back";
     if (r.status === "pending") {
-      r.why = "所有者已拒绝";
+      r.why = tr(stationLang(), "station.rig.ownerDenied");
       this.#settle(r, "denied");
       return null;
     }
@@ -333,7 +375,7 @@ export class RigRequests {
     if (!wellFormed("revoke", signed)) return "not a rig's revoke";
     const s = signed as Signed<RevokeBody>;
     if (s.body.sub !== sub || s.body.ws !== r.ws || s.body.rig !== r.rig || s.body.request !== r.id) return "signed for something else than this grant";
-    this.#end(r, "所有者已收回", false, true, { signed: s, ...(Array.isArray(chain) ? { chain } : {}) });
+    this.#end(r, endedWhy("revoked"), false, true, { signed: s, ...(Array.isArray(chain) ? { chain } : {}) });
     return null;
   }
 
@@ -342,7 +384,7 @@ export class RigRequests {
   /// rig itself).
   release(session: string, rig: string | null, device: string | null | undefined = null): RigRequest[] {
     const ended = this.#bySession(session).filter((r) => (rig === null || r.rig === rig) && (device === null || (device === "*" ? r.device !== undefined : r.device === device)) && this.#live(r));
-    for (const r of ended) this.#end(r, "agent 已交还", true, false);
+    for (const r of ended) this.#end(r, endedWhy("released"), true, false);
     return ended;
   }
 

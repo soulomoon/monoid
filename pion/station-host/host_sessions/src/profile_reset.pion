@@ -1,0 +1,450 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "pieces"
+import "proc"
+
+// Rate-limit reset redemption (`POST /profiles/:id/reset-quota`):
+// 1:1 port of `station/src/accounts/claude-reset.ts` (`claudeHeaders`, `claudeClaim`, `claimOutcome`,
+// `claudeResetWith`) and `station/src/accounts/index.ts` (`resetFn`, `claudeReset`, `resetQuota`)
+// + `station/src/agents/codex.ts` (`resetQuota`).
+
+let CLAUDE_USAGE_PATH : String = "/api/oauth/usage?at_wall=1"
+
+pub fn reset_kind_ok(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 20 { return false }
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c < 97 || c > 122 { return false }
+  }
+  true
+}
+
+pub fn claude_claim_outcome(result : String) -> String {
+  match result {
+    "reset" => "reset"
+    "already_used" => "alreadyRedeemed"
+    "not_limited" => "nothingToReset"
+    "cooldown" | "ineligible" => "unavailable"
+    _ => "unconfirmed"
+  }
+}
+
+/// Claude Code's own headers for its OAuth endpoints (`claude-reset.ts:23-33`).
+pub fn claude_reset_headers(token : String, version : String, with_json : Bool) -> Array[(String, String)] {
+  let hdrs : Array[(String, String)] = [
+    ("authorization", "Bearer " + token),
+    ("anthropic-beta", "oauth-2025-04-20"),
+  ]
+  if version != "" { hdrs.push(("user-agent", "claude-cli/" + version + " (external, cli)")) }
+  if with_json { hdrs.push(("content-type", "application/json")) }
+  hdrs
+}
+
+/// Parses `claude --version` output (e.g. `2.1.321 (Claude Code)` -> `Some("2.1.321")`).
+pub fn parse_claude_version(out : String) -> Option[String] {
+  let t = out.trim()
+  if t == "" { return None }
+  let mut end = t.length()
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 { end = i; break }
+  }
+  let ver = t.slice(0, end)
+  if ver == "" || !ver.contains(".") { return None }
+  let b = ver.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let ok = (c >= 48 && c <= 57) || c == 46 || c == 45 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+    if !ok { return None }
+  }
+  Some(ver)
+}
+
+fn claude_org_uuid_ok(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 64 { return false }
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+    if !ok { return false }
+  }
+  true
+}
+
+pub enum ClaudeClaim {
+  Claim(base_codec::Json)
+  ClaimNone
+  ClaimNoCredit
+}
+
+/// Exact port of `station/src/accounts/claude-reset.ts:96-106` (`claudeClaim`).
+pub fn claude_claim(body : base_codec::Json, key : String, kind : String) -> ClaudeClaim {
+  let tide = prop(body, "juniper_tide")
+  let tide_eligible = prop(tide, "eligible") is Bool(true)
+  let tide_ready = tide_eligible && field(tide, "arm") == "reset" && (prop(tide, "available") is Bool(true))
+  if (kind == "" || kind == "session") && tide_ready {
+    return Claim(base_codec::json_obj([("program", base_codec::json_str("juniper_tide"))]))
+  }
+  let ember = prop(body, "cedar_ember")
+  let grants : Array[base_codec::Json] = []
+  if prop(ember, "eligible") is Bool(true) {
+    match prop(ember, "grants") {
+      Arr(gs) => {
+        for g in gs {
+          let left = match prop(g, "resets_left") { Num(n, _) => n.to_int(); _ => 0 }
+          if field(g, "id") != "" && left > 0 && !(prop(g, "paused") is Bool(true)) {
+            if kind == "" || claude_grant_kind(g) == kind { grants.push(g) }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let usable : Array[(Int64, Int, base_codec::Json)] = []
+  let max_ts : Int64 = 9223372036854775807L
+  for i in 0..<grants.length() {
+    let g = grants[i]
+    if prop(g, "usable_now") is Bool(true) {
+      let ends = match prop(g, "ends_at") {
+        Str(s) if s.length() >= 11 && s.code_unit_at(10) == 84 => match js_json::js_parse_iso(s) { Some(ms) => ms.to_int64(); None => max_ts }
+        _ => max_ts
+      }
+      usable.push((ends, i, g))
+    }
+  }
+  // Stable ascending sort by `ends_at` (then original order).
+  for i in 1..<usable.length() {
+    let mut j = i
+    while j > 0 && (usable[j - 1].0 > usable[j].0 || (usable[j - 1].0 == usable[j].0 && usable[j - 1].1 > usable[j].1)) {
+      let tmp = usable[j - 1]
+      usable[j - 1] = usable[j]
+      usable[j] = tmp
+      j = j - 1
+    }
+  }
+  let next_id = field(ember, "next_grant_id")
+  let mut picked : Option[base_codec::Json] = None
+  if next_id != "" {
+    for u in usable { if field(u.2, "id") == next_id { picked = Some(u.2); break } }
+  }
+  if picked.is_none() && usable.length() > 0 { picked = Some(usable[0].2) }
+  match picked {
+    Some(g) => {
+      let req_id = crypto::sha256_hex(key.to_bytes())
+      Claim(base_codec::json_obj([
+        ("program", base_codec::json_str("cedar_ember")),
+        ("grant_id", base_codec::json_str(field(g, "id"))),
+        ("request_id", base_codec::json_str(req_id)),
+      ]))
+    }
+    None => if grants.length() > 0 || ((kind == "" || kind == "session") && tide_eligible) { ClaimNone } else { ClaimNoCredit }
+  }
+}
+
+pub enum ClaudeResetStep {
+  ResetOutcome(String)
+  ResetUnauthorized
+  ResetFailed(String)
+}
+
+/// Exact port of `station/src/accounts/claude-reset.ts:137-160` (`claudeResetWith`).
+pub fn claude_reset_with(
+  base : String,
+  token : String,
+  version : String,
+  key : String,
+  kind : String,
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> ClaudeResetStep {
+  let get_hdrs = claude_reset_headers(token, version, false)
+  let usage_body = match ask("GET", base + CLAUDE_USAGE_PATH, get_hdrs, "") {
+    Ok((401, _)) => return ResetUnauthorized
+    Ok((st, b)) if st >= 200 && st < 300 => match base_codec::json_parse(b) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    Ok((st, _)) => return ResetFailed("Anthropic " + st.to_string())
+    Err(e) => return ResetFailed(e)
+  }
+  let claim_json = match claude_claim(usage_body, key, kind) {
+    Claim(j) => j
+    ClaimNone => return ResetOutcome("nothingToReset")
+    ClaimNoCredit => return ResetOutcome("noCredit")
+  }
+  let org_uuid = match ask("GET", base + "/api/oauth/profile", get_hdrs, "") {
+    Ok((401, _)) => return ResetUnauthorized
+    Ok((st, b)) if st >= 200 && st < 300 => match base_codec::json_parse(b) { Ok(j) => field(prop(j, "organization"), "uuid"); Err(_) => "" }
+    Ok((st, _)) => return ResetFailed("Anthropic did not say the account's organization (" + st.to_string() + ")")
+    Err(e) => return ResetFailed(e)
+  }
+  if !claude_org_uuid_ok(org_uuid) {
+    return ResetFailed("Anthropic did not say the account's organization")
+  }
+  let post_hdrs = claude_reset_headers(token, version, true)
+  match ask("POST", base + "/api/organizations/" + org_uuid + "/reset_rate_limits", post_hdrs, base_codec::json_stringify(claim_json)) {
+    Ok((401, _)) => ResetUnauthorized
+    Ok((429, _)) => ResetOutcome("unavailable")
+    Ok((st, b)) if st >= 200 && st < 300 => {
+      let res = match base_codec::json_parse(b) { Ok(j) => field(j, "result"); Err(_) => "" }
+      ResetOutcome(claude_claim_outcome(res))
+    }
+    Ok((st, _)) => ResetFailed("Anthropic " + st.to_string())
+    Err(e) => ResetFailed(e)
+  }
+}
+
+/// Exact port of `station/src/accounts/index.ts:745-760` (`claudeReset`): tries once, refreshes/re-lends on 401, retries once.
+pub fn claude_reset_retry(
+  base : String,
+  version : String,
+  key : String,
+  kind : String,
+  get_token : (String) -> Result[String, (Int, String)],
+  ask : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+  expired_msg : String,
+  unconfirmed_msg : String,
+) -> Result[String, (Int, String)] {
+  let first = match get_token("") { Ok(t) => t; Err(e) => return Err(e) }
+  match claude_reset_with(base, first, version, key, kind, ask) {
+    ResetOutcome(o) => return Ok(o)
+    ResetFailed(_) => return Err((502, unconfirmed_msg))
+    ResetUnauthorized => ()
+  }
+  let renewed = match get_token(first) { Ok(t) => t; Err(e) => return Err(e) }
+  match claude_reset_with(base, renewed, version, key, kind, ask) {
+    ResetOutcome(o) => Ok(o)
+    ResetUnauthorized => Err((502, expired_msg))
+    ResetFailed(_) => Err((502, unconfirmed_msg))
+  }
+}
+
+fn lend_profile_sync(share : Option[host_upkeep::ShareHandle], id : String, rejected : String, unsupported_msg : String, expired_msg : String) -> Result[base_codec::Json, (Int, String)] {
+  let sh = match share { Some(s) => s; None => return Err((503, unsupported_msg)) }
+  let q = host_mesh::ReplyQueue::new(1)
+  if !sh.send(host_upkeep::ShareMsg::Lend(id, "", rejected, host_mesh::Reply::{ queue: q, token: 1L, wake: 0L })) {
+    return Err((503, unsupported_msg))
+  }
+  match q.recv_timeout(30000L) {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => Ok(ans.json())
+      Err(e) => Err((502, if e != "" { e } else { expired_msg }))
+    }
+    _ => Err((502, expired_msg))
+  }
+}
+
+fn run_codex_quota_reset(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  share : Option[host_upkeep::ShareHandle],
+  profile : base_codec::Json,
+  key : String,
+  words : host_upkeep::Words,
+) -> Result[String, (Int, String)] {
+  let id = field(profile, "id")
+  if is_borrowed(profile) {
+    match lend_profile_sync(share, id, "", words.tr("station.quota.resetUnsupported", []), words.tr("station.quota.signInExpired", [])) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  // (the app-server Node leases for it, codex.ts `Host.start`: in the profile's home, a machine profile's sharing the
+  // machine's login there, on the station's environment less `codex_scrubbed` and the profile's own over it)
+  let launch = match codex_reset_launch(w, data, profile, station_environment()) { Ok(l) => l; Err(_) => return Err((503, words.tr("station.quota.resetUnsupported", []))) }
+  let (argv, env_set, codex_home) = launch
+  let mut outcome_str = ""
+  let run_res : Result[Unit, String] = host_runtime::with_child(
+    w,
+    argv,
+    proc::SpawnOptions::{ ..proc::spawn_options(), cwd: codex_home, env_set: env_set, clear_env: true },
+    fn(child : proc::Child) -> Result[Unit, String] {
+      let init_req = base_codec::json_obj([
+        ("jsonrpc", base_codec::json_str("2.0")),
+        ("id", base_codec::json_int(1)),
+        ("method", base_codec::json_str("initialize")),
+        ("params", base_codec::json_obj([("clientInfo", base_codec::json_obj([("name", base_codec::json_str("stillfail")), ("version", base_codec::json_str("1"))]))])),
+      ])
+      write_line(w, child, base_codec::json_stringify(init_req) + "\n")?
+      let parts = pieces::Pieces::new()
+      let deadline = clock_monotonic_us() + 25000000L
+      let mut sent_consume = false
+      while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline {
+        let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
+        match proc::child_read_stdout_timeout(w, child, 16384, 50)? {
+          Data(bytes) => {
+            for raw in parts.lines(bytes) {
+              match base_codec::json_parse(raw.to_string()) {
+                Ok(frame) => {
+                  let method = field(frame, "method")
+                  let fid = match prop(frame, "id") { Num(n, _) => n.to_int(); _ => -1 }
+                  if method != "" && fid >= 0 {
+                    let fail = base_codec::json_obj([
+                      ("jsonrpc", base_codec::json_str("2.0")),
+                      ("id", prop(frame, "id")),
+                      ("error", base_codec::json_obj([("code", base_codec::json_int(-32601)), ("message", base_codec::json_str("unsupported app-server request"))])),
+                    ])
+                    write_line(w, child, base_codec::json_stringify(fail) + "\n")?
+                  } else if fid == 1 && !sent_consume {
+                    if !matches_null(prop(frame, "error")) { return Err("codex init failed") }
+                    let inited = base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("method", base_codec::json_str("initialized")), ("params", base_codec::json_obj([]))])
+                    write_line(w, child, base_codec::json_stringify(inited) + "\n")?
+                    let consume = base_codec::json_obj([
+                      ("jsonrpc", base_codec::json_str("2.0")),
+                      ("id", base_codec::json_int(2)),
+                      ("method", base_codec::json_str("account/rateLimitResetCredit/consume")),
+                      ("params", base_codec::json_obj([("idempotencyKey", base_codec::json_str(key))])),
+                    ])
+                    write_line(w, child, base_codec::json_stringify(consume) + "\n")?
+                    sent_consume = true
+                  } else if fid == 2 {
+                    if !matches_null(prop(frame, "error")) { return Err(field(prop(frame, "error"), "message")) }
+                    outcome_str = field(prop(frame, "result"), "outcome")
+                    return Ok(())
+                  }
+                }
+                Err(_) => ()
+              }
+            }
+          }
+          Eof => return Err("codex app-server disconnected")
+          Timeout => ()
+        }
+      }
+      Err("codex resetQuota timed out")
+    },
+  )
+  match run_res {
+    Ok(_) => Ok(outcome_str)
+    Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("spawn") => Err((503, words.tr("station.quota.resetUnsupported", [])))
+    Err(_) => Err((502, words.tr("station.quota.resetUnconfirmed", [])))
+  }
+}
+
+/// Maps `Accounts.resetQuota` outcome (`accounts/index.ts:2851-2865`) to `(status, body_json, notify_share)`.
+pub fn map_reset_outcome(outcome : String, fresh_quota : base_codec::Json, words : host_upkeep::Words) -> (Int, String, Bool) {
+  let err_reply = fn(st : Int, msg : String) -> (Int, String, Bool) {
+    (st, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])), false)
+  }
+  if outcome == "reset" || outcome == "alreadyRedeemed" {
+    let mut windows_open = field(fresh_quota, "state") == "ok"
+    if windows_open {
+      match prop(fresh_quota, "windows") {
+        Arr(ws) => { for win in ws { if prop(win, "usedPercent") is Num(u, _) && u >= 100.0 { windows_open = false } } }
+        _ => ()
+      }
+    }
+    let notify = outcome == "reset" || windows_open
+    return (200, base_codec::json_stringify(base_codec::json_obj([("outcome", base_codec::json_str(outcome))])), notify)
+  }
+  if outcome == "nothingToReset" { return err_reply(409, words.tr("station.quota.nothingToReset", [])) }
+  if outcome == "noCredit" { return err_reply(409, words.tr("station.quota.noCredit", [])) }
+  if outcome == "unavailable" { return err_reply(409, words.tr("station.quota.resetUnavailable", [])) }
+  err_reply(502, words.tr("station.quota.resetUnconfirmed", []))
+}
+
+/// Redeems one rate-limit reset (`accounts/index.ts:495-503, 745-760, 2836-2865`, `claude-reset.ts:96-160`).
+/// Returns `(http_status, response_json, fresh_quota_json, should_notify_share)`.
+fn run_quota_reset(w : World, stop : host_runtime::CancelToken, data : String, share : Option[host_upkeep::ShareHandle], profile : base_codec::Json, key : String, kind : String) -> (Int, String, String, Bool) {
+  let words = host_upkeep::config_lang(w, data)
+  let err_reply = fn(st : Int, msg : String) -> (Int, String, String, Bool) {
+    (st, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])), "", false)
+  }
+  let rt = field(profile, "runtime")
+  let outcome_res : Result[String, (Int, String)] = match rt {
+    "claude" => {
+      let home = home_of_profile(data, profile)
+      let version = match run_status_cmd(w, stop, ["claude", "--version"], Map::new(), [], home) {
+        Some((_, out, _)) => parse_claude_version(out)
+        None => None
+      }
+      let ver = match version {
+        Some(v) => v
+        None => return err_reply(503, words.tr("station.quota.resetUnsupported", []))
+      }
+      let id = field(profile, "id")
+      let is_machine = prop(profile, "machine") is Bool(true)
+      let borrowed = is_borrowed(profile)
+      // (the machine's login renewed where it is kept, the Keychain first on macOS, as accounts/index.ts `machineToken`
+      // renews it; a profile's in its home: both under Claude Code's locks, claude_oauth.pion)
+      let cred_dir = if is_machine { claude_machine_dir(w) } else { home }
+      let get_token = fn(rejected : String) -> Result[String, (Int, String)] {
+        if borrowed {
+          let got = match lend_profile_sync(share, id, rejected, words.tr("station.quota.resetUnsupported", []), words.tr("station.quota.signInExpired", [])) {
+            Ok(j) => j
+            Err(e) => return Err(e)
+          }
+          let tok = field(got, "token")
+          if tok != "" { Ok(tok) } else { Err((502, words.tr("station.quota.signInExpired", []))) }
+        } else {
+          match claude_oauth_token(w, stop, cred_dir, is_machine, rejected, ver) {
+            Ok(tok) => Ok(tok)
+            Err(_) => Err((if rejected != "" { 502 } else { 409 }, words.tr("station.quota.signInExpired", [])))
+          }
+        }
+      }
+      let ask = fn(method : String, url : String, hdrs : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+        match host_connects::http_request_cancel(w, stop, method, url, hdrs, body, 25000) {
+          Ok((st, b, _)) => Ok((st, b))
+          Err(e) => Err(e)
+        }
+      }
+      claude_reset_retry(anthropic_origin(w), ver, key, kind, get_token, ask, words.tr("station.quota.signInExpired", []), words.tr("station.quota.resetUnconfirmed", []))
+    }
+    "codex" => run_codex_quota_reset(w, stop, data, share, profile, key, words)
+    _ => Err((503, words.tr("station.quota.resetUnsupported", [])))
+  }
+  let outcome = match outcome_res {
+    Ok(o) => o
+    Err((st, msg)) => return err_reply(st, msg)
+  }
+  let fresh = if is_borrowed(profile) {
+    match share {
+      Some(sh) => {
+        let ch : Channel[Result[String, String]] = Channel::new(1)
+        if sh.send(host_upkeep::ShareMsg::Status(field(profile, "id"), ch)) {
+          match ch.recv() {
+            Some(Ok(text)) => match base_codec::json_parse(text) { Ok(j) => prop(j, "quota"); Err(_) => base_codec::json_null() }
+            _ => base_codec::json_null()
+          }
+        } else { base_codec::json_null() }
+      }
+      None => base_codec::json_null()
+    }
+  } else {
+    check_quota_full(w, stop, data, profile)
+  }
+  let fresh_str = if matches_null(fresh) { "" } else { base_codec::json_stringify(fresh) }
+  let (st, resp_j, notify) = map_reset_outcome(outcome, fresh, words)
+  (st, resp_j, fresh_str, notify)
+}
+
+// The Codex app-server an allowance's reset runs in, as Node starts a profile's (codex.ts `Host.start`): its argv, its
+// whole environment (`station_env`, the station's, less `codex_scrubbed`, the profile's over it, `CODEX_HOME` its home, this machine
+// kept out of a proxy) and its home, where a machine profile's login is the machine's own, linked again when replaced
+// (machine-logins.ts `linkCodexAuthSoon`).
+pub fn codex_reset_launch(w : World, data : String, raw : base_codec::Json, station_env : Array[(String, String)]) -> Result[(Array[String], Map[String, String], String), String] {
+  let profile = profile_config(w, data, field(raw, "id"), "codex")?
+  let _ = station_sys::mkdir_p(profile.home)
+  if profile.machine {
+    let codex = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => env_get(w, "HOME").unwrap_or("") + "/.codex" }
+    let src = codex + "/auth.json"
+    let dst = profile.home + "/auth.json"
+    if station_sys::readlink(dst) != Some(src) {
+      let _ = station_sys::unlink(dst)
+      if !station_sys::symlink(src, dst) { return Err("cannot link the machine's Codex login") }
+    }
+  }
+  let env = station_drivers::keep_local(station_drivers::env_merge(
+    station_drivers::clean_env(station_env, [], station_drivers::codex_scrubbed()),
+    station_drivers::expand_route(station_drivers::profile_env(profile, station_drivers::RuntimeKind::Codex, "/"), profile.id),
+  ))
+  let set : Map[String, String] = Map::new()
+  for pair in station_drivers::env_set(env, "CODEX_HOME", profile.home) { set.set(pair.0, pair.1) }
+  let argv = ["codex"]
+  for a in station_drivers::codex_host_args(profile) { argv.push(a) }
+  Ok((argv, set, profile.home))
+}

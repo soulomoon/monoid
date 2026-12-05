@@ -1,0 +1,283 @@
+// Track Test-Matrix-M: parity tests for station/test/delete-marks-bounded.test.ts.
+// Verifies EXPLAIN QUERY PLAN on exact production SQL constants, bounded viewer-keyed
+// deletion across negative rowids / disappearing viewers / empty & Unicode viewers,
+// shared thread preservation, and atomic rollback on mark deletion failure.
+
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+fn dm_open_store() -> station_store::Store {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("dm_open_store: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  station_store::Store::{ db: db, path: ":memory:", schema_version: 0, tracker: station_store::TimedTracker::new() }
+}
+
+fn dm_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") {
+      Num(v, _) => v.to_int64()
+      _ => panic("dm_count: non-numeric n")
+    }
+    Ok(None) => panic("dm_count: empty")
+    Err(e) => panic("dm_count: " + e.message)
+  }
+}
+
+fn dm_explain(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Array[String] {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(r) => r
+    Err(e) => panic("dm_explain: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "detail"))
+  }
+  out
+}
+
+fn dm_insert_session(db : sql_db::Db, key : String) -> Unit {
+  let k = base_codec::json_str(key)
+  let ws = base_codec::json_str("/w/" + key)
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'ember',?1,'claude','cc',?2,?1,1,1)",
+      [k, ws],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+test "parity(delete-marks-bounded): deleting each kind of mark seeks by viewer and chat without table scan" {
+  let st = dm_open_store()
+  let db = st.db
+  let cases : Array[(String, String, String)] = [
+    ("reads", station_store::DELETE_READS_OF_THREAD, "thread"),
+    ("dismissed", station_store::DELETE_DISMISSED_OF_THREAD, "thread"),
+    ("kept_chats", station_store::DELETE_KEPT_CHAT, "thread"),
+    ("hidden_chats", station_store::DELETE_HIDDEN_CHAT, "thread"),
+    ("muted_chats", station_store::DELETE_MUTED_CHAT, "thread"),
+    ("pins", station_store::DELETE_PINS_OF_SESSION, "session"),
+  ]
+  for c in cases {
+    let (table, sql, key) = c
+    let arg = if key == "thread" { sql_db::int64_to_json(1L) } else { base_codec::json_str("x") }
+    let plan = dm_explain(db, sql, [arg])
+    let mut saw_seek = false
+    let mut saw_scan = false
+    for detail in plan {
+      if detail.contains("SEARCH " + table) && detail.contains("viewer=? AND " + key + "=?") {
+        saw_seek = true
+      }
+      if detail == "SCAN " + table {
+        saw_scan = true
+      }
+    }
+    debug_assert(saw_seek, table + " must SEARCH by (viewer, " + key + "): " + plan.join("; "))
+    debug_assert(!saw_scan, table + " must not SCAN: " + plan.join("; "))
+  }
+  db.close()
+}
+
+test "parity(delete-marks-bounded): delete_session removes orphan marks across negative rowids and disappearing viewers while keeping shared threads" {
+  for negative in [false, true] {
+    let st = dm_open_store()
+    let db = st.db
+    dm_insert_session(db, "a")
+    dm_insert_session(db, "b")
+    debug_assert(
+      db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1),(2,'ember','CHAT','shared',1)", []).is_ok(),
+      "threads",
+    )
+    debug_assert(
+      db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1),(2,'a','ember',1),(2,'b','ember',1)", []).is_ok(),
+      "memberships",
+    )
+    // Populate > 512 rows so rowid span triggers the indexed viewer-seeking branch.
+    let viewers = 10
+    let chats = 60
+    debug_assert(
+      db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for i in 0..<viewers {
+          let viewer = if i == 0 { "" } else { "person-" + i.to_string() }
+          let vj = base_codec::json_str(viewer)
+          for j in 0..<chats {
+            let tid = sql_db::int64_to_json((j + 3).to_int64())
+            let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,?2,1,1)", [vj, tid])?
+            let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,?2,1,1)", [vj, tid])?
+            let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            let _ = t.run("INSERT INTO hidden_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            let _ = t.run("INSERT INTO muted_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,?2,1)", [vj, base_codec::json_str("other-" + j.to_string())])?
+          }
+          for tid_i in [1L, 2L] {
+            let tid = sql_db::int64_to_json(tid_i)
+            let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,?2,1,1)", [vj, tid])?
+            let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            let _ = t.run("INSERT INTO hidden_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            let _ = t.run("INSERT INTO muted_chats(viewer,thread) VALUES(?1,?2)", [vj, tid])?
+            for n in [1L, 2L, 3L] {
+              let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,?2,?3,1)", [vj, tid, sql_db::int64_to_json(n)])?
+            }
+          }
+          let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'a',1)", [vj])?
+          let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'b',1)", [vj])?
+        }
+        // Viewers whose last mark disappears during deletion must never be skipped.
+        for only in ["!only", "only-one", "only-two", "~only"] {
+          let vj = base_codec::json_str(only)
+          let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+          let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+          let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,1)", [vj])?
+          let _ = t.run("INSERT INTO hidden_chats(viewer,thread) VALUES(?1,1)", [vj])?
+          let _ = t.run("INSERT INTO muted_chats(viewer,thread) VALUES(?1,1)", [vj])?
+          let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'a',1)", [vj])?
+        }
+        Ok(())
+      }).is_ok(),
+      "seed marks",
+    )
+    if negative {
+      for tbl in ["reads", "dismissed", "kept_chats", "hidden_chats", "muted_chats", "pins"] {
+        debug_assert(db.exec("UPDATE " + tbl + " SET rowid = -rowid").is_ok(), "negate " + tbl)
+      }
+    }
+    // Verify the live production selector chooses indexed SEARCH (never SCAN) on this >512-row table.
+    for pair in [
+      ("reads", "thread"),
+      ("dismissed", "thread"),
+      ("kept_chats", "thread"),
+      ("hidden_chats", "thread"),
+      ("muted_chats", "thread"),
+      ("pins", "session"),
+    ] {
+      let (tbl, key) = pair
+      let chosen_sql = match station_store::select_viewer_mark_delete_sql(db, tbl) {
+        Ok(Some(s)) => s
+        _ => panic("expected sql for " + tbl)
+      }
+      let arg = if key == "thread" { sql_db::int64_to_json(1L) } else { base_codec::json_str("a") }
+      let plan = dm_explain(db, chosen_sql, [arg])
+      let mut saw_seek = false
+      let mut saw_scan = false
+      for detail in plan {
+        if detail.contains("SEARCH " + tbl) && detail.contains("viewer=? AND " + key + "=?") {
+          saw_seek = true
+        }
+        if detail == "SCAN " + tbl {
+          saw_scan = true
+        }
+      }
+      debug_assert(saw_seek && !saw_scan, "large table must select indexed seek for " + tbl + ": " + plan.join("; "))
+    }
+    debug_assert(match st.delete_session("a") { Ok(true) => true; _ => false }, "delete_session a")
+    // P1-3: verify Store::delete_session actually executed all 6 indexed viewer-seeking SQLs (cached in db.kept)
+    // and never executed any full-table-scan small_sql on this >512-row table.
+    let kept_after_delete = db.kept_len()
+    let sentinel_tid = sql_db::int64_to_json(-999L)
+    let sentinel_sess = base_codec::json_str("__none__")
+    for indexed_pair in [
+      (station_store::DELETE_READS_OF_THREAD, sentinel_tid),
+      (station_store::DELETE_DISMISSED_OF_THREAD, sentinel_tid),
+      (station_store::DELETE_KEPT_CHAT, sentinel_tid),
+      (station_store::DELETE_HIDDEN_CHAT, sentinel_tid),
+      (station_store::DELETE_MUTED_CHAT, sentinel_tid),
+      (station_store::DELETE_PINS_OF_SESSION, sentinel_sess),
+    ] {
+      debug_assert(db.run(indexed_pair.0, [indexed_pair.1]).is_ok(), "probe indexed cache hit")
+    }
+    debug_assert(
+      db.kept_len() == kept_after_delete,
+      "delete_session must execute indexed viewer-seeking SQL on large tables (bypassed selector!)",
+    )
+    for small_pair in [
+      ("DELETE FROM reads WHERE thread = ?1", sentinel_tid),
+      ("DELETE FROM dismissed WHERE thread = ?1", sentinel_tid),
+      ("DELETE FROM kept_chats WHERE thread = ?1", sentinel_tid),
+      ("DELETE FROM hidden_chats WHERE thread = ?1", sentinel_tid),
+      ("DELETE FROM muted_chats WHERE thread = ?1", sentinel_tid),
+      ("DELETE FROM pins WHERE session = ?1", sentinel_sess),
+    ] {
+      let before_small = db.kept_len()
+      debug_assert(db.run(small_pair.0, [small_pair.1]).is_ok(), "probe small cache miss")
+      debug_assert(
+        db.kept_len() == before_small + 1,
+        "delete_session must not execute full-table-scan SQL on large table: " + small_pair.0,
+      )
+    }
+    for tbl in ["reads", "dismissed", "kept_chats", "hidden_chats", "muted_chats"] {
+      debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM " + tbl + " WHERE thread = 1", []) == 0L, tbl + " own deleted")
+      let expected_shared = (viewers * (if tbl == "dismissed" { 3 } else { 1 })).to_int64()
+      debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM " + tbl + " WHERE thread = 2", []) == expected_shared, tbl + " shared kept")
+      let expected_total = (viewers * (chats + (if tbl == "dismissed" { 3 } else { 1 }))).to_int64()
+      debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM " + tbl, []) == expected_total, tbl + " unrelated kept")
+    }
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM pins WHERE session = 'a'", []) == 0L, "pins a deleted")
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM pins WHERE session = 'b'", []) == viewers.to_int64(), "pins b kept")
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = 1", []) == 0L, "orphan thread deleted")
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = 2", []) == 1L, "shared thread kept")
+    db.close()
+  }
+}
+
+test "parity(delete-marks-bounded): removes every viewer last mark including empty and unicode viewers" {
+  let st = dm_open_store()
+  let db = st.db
+  dm_insert_session(db, "a")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1)", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", []).is_ok(), "membership")
+  let viewers : Array[String] = ["", "A", "a", "é", "🚀"]
+  for i in 0..<260 {
+    viewers.push("viewer-" + i.to_string())
+  }
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for v in viewers {
+        let vj = base_codec::json_str(v)
+        let _ = t.run("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+        let _ = t.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES(?1,1,1,1)", [vj])?
+        let _ = t.run("INSERT INTO kept_chats(viewer,thread) VALUES(?1,1)", [vj])?
+        let _ = t.run("INSERT INTO pins(viewer,session,at) VALUES(?1,'a',1)", [vj])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed unicode viewers",
+  )
+  debug_assert(match st.delete_session("a") { Ok(true) => true; _ => false }, "delete_session")
+  for tbl in ["reads", "dismissed", "kept_chats", "pins"] {
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM " + tbl, []) == 0L, tbl + " empty")
+  }
+  db.close()
+}
+
+test "parity(delete-marks-bounded): failed mark deletion rolls back session and earlier mark removals" {
+  let st = dm_open_store()
+  let db = st.db
+  dm_insert_session(db, "a")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1)", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", []).is_ok(), "membership")
+  debug_assert(db.run("INSERT INTO reads(viewer,thread,n,at) VALUES('person',1,1,1)", []).is_ok(), "read")
+  debug_assert(db.run("INSERT INTO dismissed(viewer,thread,n,at) VALUES('person',1,1,1)", []).is_ok(), "dismissed")
+  debug_assert(db.run("INSERT INTO kept_chats(viewer,thread) VALUES('person',1)", []).is_ok(), "kept")
+  debug_assert(db.run("INSERT INTO pins(viewer,session,at) VALUES('person','a',1)", []).is_ok(), "pin")
+  debug_assert(
+    db.exec("CREATE TRIGGER fail_dismissed_delete BEFORE DELETE ON dismissed BEGIN SELECT RAISE(ABORT, 'mark deletion failed'); END;").is_ok(),
+    "abort trigger",
+  )
+  debug_assert(st.delete_session("a").is_err(), "delete_session must fail")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE key = 'a'", []) == 1L, "session rolled back")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = 1", []) == 1L, "thread rolled back")
+  for tbl in ["reads", "dismissed", "kept_chats", "pins"] {
+    debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM " + tbl, []) == 1L, tbl + " rolled back")
+  }
+  // Small table (< 512 rowid span) is allowed to choose direct small_sql delete.
+  let small_sql = match station_store::select_viewer_mark_delete_sql(db, "reads") {
+    Ok(Some(s)) => s
+    _ => panic("expected small sql")
+  }
+  debug_assert(small_sql == "DELETE FROM reads WHERE thread = ?1", "small table uses direct delete: " + small_sql)
+  db.close()
+}

@@ -1,0 +1,121 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "station_common"
+
+fn browser_screen_key(segment : String) -> Option[String] {
+  match browser_screen_segment(segment) { Some(id) if valid_user_tab(id) => Some(id); _ => None }
+}
+
+pub fn is_browser_screen_action(path : String) -> Bool {
+  let parts = path.split("/")
+  parts.length() == 4 && parts[1] == "screens" && browser_screen_key(parts[2]).is_some() &&
+  ["close","open-url","reload","back","forward","sleep"].contains(parts[3])
+}
+
+fn with_chrome_tab[T](w : World, addr : String, stop : host_runtime::CancelToken, tab : String, use : (Int64,Int,String) -> Result[T,String]) -> Result[T,String] {
+  let conn = hc_ws_connect(addr.as_cstr(),5000)
+  let _ = addr.length()
+  if conn == 0L { return Err("the browser's DevTools did not answer") }
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { hc_ws_close(conn); return Err("the browser is stopping") }
+  let result = match chrome_cdp_exchange(conn,wake,"Target.attachToTarget",base_codec::json_obj([input_word("targetId",tab),("flatten",base_codec::json_bool(true))])) {
+    Ok(doc) => match station_common::json_str_field(doc,"sessionId") {
+      Some(id) => use(conn,wake,id)
+      None => Err("Chrome did not attach to the browser tab")
+    }
+    Err(e) => Err(e)
+  }
+  host_runtime::unsubscribe(w,stop,wake)
+  hc_ws_close(conn)
+  result
+}
+
+fn ChromeHost::wake_user(self : ChromeHost, w : World, s : Scope, tab : UserBrowserTab) -> Result[(ChromeProcess,UserBrowserTab),String] {
+  let p = self.ensure(w,s)?
+  let current = self.users.get(tab.id).unwrap_or(tab)
+  if current.target != "" {
+    for target in chrome_targets(w,p)? {
+      if tab_string(target,"targetId") == current.target { return Ok((p,current)) }
+    }
+  }
+  let id = chrome_user_target(w,p,current.url)?
+  let live = UserBrowserTab::{ ..current, target:id }
+  self.put_user(live)?
+  Ok((p,live))
+}
+
+fn chrome_user_history(conn : Int64, wake : Int, sid : String, delta : Int) -> Result[Option[(Int,String,String)],String] {
+  let history = chrome_cdp_exchange(conn,wake,"Page.getNavigationHistory",base_codec::json_obj([]),call_id=2,session=sid)?
+  let entries = match base_codec::json_get(history,"entries") { Some(Arr(e)) => e; _ => return Err("Chrome did not return navigation history") }
+  let index = station_common::json_int_field(history,"currentIndex").unwrap_or(-1)+delta
+  if index < 0 || index >= entries.length() { return Ok(None) }
+  let entry = entries[index]
+  match station_common::json_int_field(entry,"id") {
+    Some(id) => Ok(Some((id,tab_string(entry,"url"),tab_string(entry,"title"))))
+    None => Err("Chrome did not return a navigation entry")
+  }
+}
+
+fn ChromeHost::apply_user(self : ChromeHost, w : World, s : Scope, tab : UserBrowserTab, action : String, address : String) -> Result[Unit,String] {
+  if action == "sleep" || action == "close" {
+    if tab.target != "" {
+      if let Some(p) = self.running() {
+        let _ = chrome_cdp_call(w,p,"Target.closeTarget",base_codec::json_obj([input_word("targetId",tab.target)]))
+      }
+    }
+    if action == "close" {
+      let _ = self.users.tabs.lock().remove(tab.id)
+      self.users.tabs.unlock()
+    } else { self.users.put(UserBrowserTab::{ ..tab,target:"" }) }
+    return self.users.save(self.data)
+  }
+  let (p,active) = self.wake_user(w,s,tab)?
+  let updated = with_chrome_tab(w,p.ws,p.stop,active.target,fn(conn : Int64,wake : Int,sid : String) -> Result[UserBrowserTab,String] {
+    match action {
+      "open-url" => {
+        let result = chrome_cdp_exchange(conn,wake,"Page.navigate",base_codec::json_obj([input_word("url",address)]),call_id=2,session=sid)?
+        if let Some(error) = station_common::json_str_field(result,"errorText") {
+          if error != "" { return Err(error) }
+        }
+        Ok(UserBrowserTab::{ ..active,url:address,title:"" })
+      }
+      "reload" => {
+        let _ = chrome_cdp_exchange(conn,wake,"Page.reload",base_codec::json_obj([]),call_id=2,session=sid)?
+        Ok(active)
+      }
+      "back" | "forward" => {
+        let next = chrome_user_history(conn,wake,sid,if action == "back" { -1 } else { 1 })?
+        if let Some((entry,url,title)) = next {
+          let _ = chrome_cdp_exchange(conn,wake,"Page.navigateToHistoryEntry",base_codec::json_obj([("entryId",base_codec::json_int(entry))]),call_id=3,session=sid)?
+          let address = if url == BLANK_PAGE { url } else {
+            match valid_http_url(url) { Some(clean) => clean.href(); None => active.url }
+          }
+          return Ok(UserBrowserTab::{ ..active,url:address,title })
+        }
+        Ok(active)
+      }
+      _ => Err("no such browser operation")
+    }
+  })?
+  self.put_user(updated)
+}
+
+fn browser_user_action(w : World, s : Scope, host : ChromeHost, path : String, args : base_codec::Json) -> host_http::Reply {
+  if path == "/screens/browser" { return browser_user_open(w,s,host,args) }
+  let parts = path.split("/")
+  if !is_browser_screen_action(path) { return screen_admin_error(404,"not found") }
+  let id = browser_screen_key(parts[2]).unwrap_or("")
+  let tab = match host.users.get(id) { Some(tab) => tab; None => return screen_admin_error(404,"This screen is no longer on this station") }
+  let action = parts[3]
+  let address = if action != "open-url" { "" } else {
+    match address_or_search(tab_string(args,"url")) {
+      Some(valid) => valid
+      None => return screen_admin_error(400,"That isn't a link")
+    }
+  }
+  match host.apply_user(w,s,tab,action,address) {
+    Ok(_) => host_http::Reply::{status:200,body:"{}"}
+    Err(e) => screen_admin_error(502,"The screen operation failed: "+e)
+  }
+}

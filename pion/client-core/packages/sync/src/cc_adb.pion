@@ -1,0 +1,1143 @@
+// This phone's adb, 1:1 with `client/core-ts/src/adb.ts` `Adb` and `AdbStationGrants`: this person's chats' grants of
+// their phone as each station says them (read as its stream opens, told by its `adb-grant` and `adb-revoke` events,
+// read again past an authorization boundary), kept on the device, and the `adbShare` and `adbCard` topics. A grant is
+// taken only under the account and the workspace's `authGen` it was read under; what another account kept on the
+// device is written back as it was read.
+//
+// The lending itself (`Lend`: an offer on the station's link, the tunnels it opens to adbd) needs the host to reach
+// this device's adbd over TCP (`host.tcp`, `host.adb`), which `apps/mbui/src/host/core_api.h` does not give: this core
+// lends nowhere (`lends()` false), as the TypeScript core on a host without TCP, and says so (`adbCard`, `adb.share`,
+// `adb.on`).
+
+import "base_codec"
+import "effect"
+import "form"
+import "i18n"
+import "lock"
+import "protocol"
+
+/// Whether this core can lend this device's adb (`AdbEnv.lends`): never, its host reaching no TCP (see above).
+fn ClientCore::adb_lends(self : ClientCore) -> Bool {
+  let _ = self
+  false
+}
+
+/// The host's storage for what is kept on the device of this phone's adb (`GRANTS_KEY`, `ON_KEY`, `REVOKED_KEY`):
+/// read once given, and again as another account is mounted.
+pub fn ClientCore::set_adb_host(self : ClientCore, host : KeptHost) -> Unit {
+  self.adb.host = Some(host)
+  self.adb_load_revoked()
+  self.adb_load_kept()
+}
+
+/// An account bound to the database mounted (at start, and as another is switched to, `set_db_account_sub`): what is
+/// kept on the device read again for it.
+fn ClientCore::adb_account_bound(self : ClientCore) -> Unit {
+  if self.adb.host.is_some() {
+    self.adb_load_kept()
+  }
+}
+
+/// Whether what the `adbShare` and `adbCard` topics say changed since they were last told; taken.
+pub fn ClientCore::take_adb_touched(self : ClientCore) -> Bool {
+  let t = self.adb.touched
+  self.adb.touched = false
+  t
+}
+
+/// The person's own lock moved (`touched`): what it lets this phone lend for said again, the takings back it could not
+/// check checked again.
+pub fn ClientCore::adb_lock_changed(self : ClientCore) -> Unit {
+  self.adb.touched = true
+  if self.adb.pending_revokes.length() > 0 {
+    self.adb_recheck()
+  }
+}
+
+// ── whose, and under what ──
+
+/// The workspace of station address `st` (`<workspace>/<station>`), None where it names none.
+fn adb_ws_of(st : String) -> Option[String] {
+  let at = st.index_of("/")
+  if at <= 0 || at >= st.length() - 1 || st.slice(at + 1, st.length()).index_of("/") >= 0 {
+    return None
+  }
+  Some(st.slice(0, at))
+}
+
+/// The account `st`'s grants are of (`#ownerAt`): the account mounted, where it may read the station's workspace.
+fn ClientCore::adb_owner_at(self : ClientCore, st : String) -> Option[String] {
+  match adb_ws_of(st) {
+    Some(ws) => {
+      let sub = self.membership.effective_sub()
+      if sub.length() > 0 && !self.membership.is_unauthenticated() && self.can_read_workspace(ws) && self.adb_account_has(ws) {
+        Some(sub)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+/// Whether `ws` is one of the account's workspaces (`workspaces.owner`): its role known, else its `/v1/me` naming it.
+fn ClientCore::adb_account_has(self : ClientCore, ws : String) -> Bool {
+  if self.membership.role_of(ws).is_some() {
+    return true
+  }
+  match account_doc_json(self.db, "me") {
+    Some(me) =>
+    match base_codec::json_get(me, "workspaces") {
+      Some(base_codec::Json::Arr(xs)) => {
+        for i in 0..<xs.length() {
+          if adb_str(xs[i], "id") == Some(ws) {
+            return true
+          }
+        }
+        false
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn ClientCore::adb_gen_of(self : ClientCore, st : String) -> Int64 {
+  match adb_ws_of(st) {
+    Some(ws) => self.auth.workspace_auth_gen(ws).to_int64()
+    None => 0L
+  }
+}
+
+/// What a grant of `st` is taken under now (`capability`): its account and its workspace's `authGen`.
+fn ClientCore::adb_cap(self : ClientCore, st : String) -> Option[(String, Int64)] {
+  match self.adb_owner_at(st) {
+    Some(sub) => Some((sub, self.adb_gen_of(st)))
+    None => None
+  }
+}
+
+/// Whether what was taken under `cap` may still be (`isValid`).
+fn ClientCore::adb_cap_valid(self : ClientCore, st : String, cap : (String, Int64)) -> Bool {
+  self.adb_owner_at(st) == Some(cap.0) && self.adb_gen_of(st) == cap.1
+}
+
+/// `st`'s grants where what they were taken under stands (`get`).
+fn ClientCore::adb_bucket(self : ClientCore, st : String) -> Option[AdbBucket] {
+  match self.adb.buckets.get(st) {
+    Some(b) => if self.adb_cap_valid(st, (b.sub, b.gen)) { Some(b) } else { None }
+    None => None
+  }
+}
+
+fn ClientCore::adb_grant_of(self : ClientCore, st : String, id : String) -> Option[base_codec::Json] {
+  match self.adb_bucket(st) {
+    Some(b) => b.grants.get(id)
+    None => None
+  }
+}
+
+// ── what is kept on the device ──
+
+fn ClientCore::adb_read_json_k(self : ClientCore, key : String, k : (Option[base_codec::Json]) -> Unit) -> Unit {
+  match self.adb.host {
+    Some(h) =>
+    (h.get_k)(key, fn(r : Result[Option[Bytes], String]) -> Unit {
+      match r {
+        Ok(Some(bytes)) =>
+        match base_codec::json_parse(bytes_to_str(bytes)) {
+          base_codec::JsonParseResult::Ok(j) => k(Some(j))
+          base_codec::JsonParseResult::Err(_) => k(None)
+        }
+        _ => k(None)
+      }
+    })
+    None => k(None)
+  }
+}
+
+fn ClientCore::adb_write_json(self : ClientCore, key : String, v : base_codec::Json) -> Unit {
+  match self.adb.host {
+    Some(h) => (h.set_k)(key, base_codec::json_stringify(v).to_bytes(), fn(_r : Result[Unit, String]) -> Unit { () })
+    None => ()
+  }
+}
+
+/// What was taken back here, as kept (`REVOKED_KEY`).
+fn ClientCore::adb_load_revoked(self : ClientCore) -> Unit {
+  self.adb_read_json_k(ADB_REVOKED_KEY, fn(kept : Option[base_codec::Json]) -> Unit {
+    match kept {
+      Some(base_codec::Json::Obj(fields)) => {
+        for i in 0..<fields.length() {
+          match fields[i].1 {
+            base_codec::Json::Num(n, _) => self.adb.revoked.set(fields[i].0, n.to_int64())
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    self.adb_sync()
+  })
+}
+
+/// The grants and the switch as kept on the device (`GRANTS_KEY`, `ON_KEY`), read as `Adb` is made: what a station said
+/// since it started wins over what was kept; another account's written back as it was; one read while an authorization
+/// boundary went by stamps nothing with the generation after it, read anew where its account is still the one here.
+fn ClientCore::adb_load_kept(self : ClientCore) -> Unit {
+  let boundaries = self.adb.boundaries
+  self.adb.load_seq += 1
+  let seq = self.adb.load_seq
+  self.adb_read_json_k(ADB_GRANTS_KEY, fn(kept : Option[base_codec::Json]) -> Unit {
+    self.adb_read_json_k(ADB_ON_KEY, fn(on : Option[base_codec::Json]) -> Unit {
+      // (a later read out, or the account let go of since: this one's word is not what is kept now)
+      if self.adb.load_seq != seq {
+        return
+      }
+      // (split by the account mounted as it lands: another's kept as it was read)
+      self.adb.others.clear()
+      self.adb.mine_kept.clear()
+      match kept {
+        Some(base_codec::Json::Obj(fields)) => {
+          for i in 0..<fields.length() {
+            let (st, raw) = fields[i]
+            let sub = match adb_str(raw, "sub") {
+              Some(s) => s
+              None => continue
+            }
+            let list = match base_codec::json_get(raw, "grants") {
+              Some(base_codec::Json::Arr(xs)) => xs
+              _ => continue
+            }
+            let mine = self.membership.effective_sub()
+            if mine.length() == 0 || self.membership.is_unauthenticated() || sub != mine {
+              self.adb.others.set(st, raw)
+              continue
+            }
+            self.adb.mine_kept.set(st, raw)
+            self.adb_hydrate(st, sub, list, boundaries)
+          }
+        }
+        _ => ()
+      }
+      // (switched before it was read: as switched)
+      if !self.adb.switched {
+        match on {
+          Some(base_codec::Json::Bool(b)) => self.adb.on = b
+          _ => {
+            // (a core from before the switch: on where a grant lent the phone, so an update does not end its lending)
+            self.adb.on = self.adb_wanted().length() > 0
+            self.adb_keep_on()
+          }
+        }
+      }
+      self.adb.known = true
+      // (what was asked to be written while it was read: written now, over what was read)
+      if self.adb.dirty {
+        self.adb.dirty = false
+        self.adb_keep()
+      }
+      self.adb_sync()
+    })
+  })
+}
+
+/// One station's grants as kept (`hydratePersisted`).
+fn ClientCore::adb_hydrate(self : ClientCore, st : String, sub : String, list : Array[base_codec::Json], boundaries : Int) -> Unit {
+  if self.adb.buckets.contains(st) {
+    return
+  }
+  let cur = self.adb_owner_at(st)
+  if self.adb.boundaries != boundaries {
+    if cur == Some(sub) {
+      self.adb_schedule_refresh(st, sub)
+    }
+    return
+  }
+  // (kept before the workspaces are read: every read still asks that its account and generation stand)
+  if cur.is_none() || cur == Some(sub) {
+    let grants : form::OrderedMap[base_codec::Json] = form::OrderedMap::new()
+    for i in 0..<list.length() {
+      match adb_str(list[i], "id") {
+        Some(id) => grants.set(id, list[i])
+        None => ()
+      }
+    }
+    self.adb.buckets.set(st, AdbBucket::{ sub, gen: self.adb_gen_of(st), grants })
+  }
+}
+
+/// The grants as they stand kept on the device (`#keep`): the live ones and the requests waiting, each station's under
+/// its account; another account's as it was read.
+fn ClientCore::adb_keep(self : ClientCore) -> Unit {
+  // (what is kept not read yet: never written over, another account's with it)
+  if !self.adb.known {
+    self.adb.dirty = true
+    return
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  let order : Array[String] = []
+  let lists : Map[String, Array[base_codec::Json]] = Map::new()
+  let subs : Map[String, String] = Map::new()
+  let all = self.adb_all_grants()
+  for i in 0..<all.length() {
+    let g = all[i]
+    let st = match adb_str(g, "station") {
+      Some(s) => s
+      None => continue
+    }
+    let sub = match self.adb_bucket(st) {
+      Some(b) => b.sub
+      None => continue
+    }
+    if !lists.contains(st) {
+      order.push(st)
+      lists.set(st, [])
+      subs.set(st, sub)
+    }
+    let fields : Array[(String, base_codec::Json)] = []
+    match g {
+      base_codec::Json::Obj(fs) => {
+        for j in 0..<fs.length() {
+          if fs[j].0 != "station" {
+            fields.push(fs[j])
+          }
+        }
+      }
+      _ => ()
+    }
+    match lists.get(st) {
+      Some(l) => l.push(base_codec::json_obj(fields))
+      None => ()
+    }
+  }
+  for i in 0..<order.length() {
+    let st = order[i]
+    out.push((st, base_codec::json_obj([
+      ("sub", base_codec::json_str(match subs.get(st) { Some(s) => s; None => "" })),
+      ("grants", base_codec::json_arr(match lists.get(st) { Some(l) => l; None => [] })),
+    ])))
+  }
+  // (a station of this account's whose grants are not held now: as it was kept; one held and with none live: gone)
+  let mine = self.adb.mine_kept.keys()
+  for i in 0..<mine.length() {
+    let st = mine[i]
+    if lists.contains(st) {
+      continue
+    }
+    if self.adb_bucket(st).is_some() || self.adb_owner_at(st).is_none() {
+      self.adb.mine_kept.remove(st)
+      continue
+    }
+    match self.adb.mine_kept.get(st) {
+      Some(raw) => out.push((st, raw))
+      None => ()
+    }
+  }
+  for i in 0..<out.length() {
+    self.adb.mine_kept.set(out[i].0, out[i].1)
+  }
+  let others = self.adb.others.keys()
+  for i in 0..<others.length() {
+    if !lists.contains(others[i]) {
+      match self.adb.others.get(others[i]) {
+        Some(raw) => out.push((others[i], raw))
+        None => ()
+      }
+    }
+  }
+  self.adb_write_json(ADB_GRANTS_KEY, base_codec::json_obj(out))
+}
+
+fn ClientCore::adb_keep_on(self : ClientCore) -> Unit {
+  self.adb_write_json(ADB_ON_KEY, base_codec::json_bool(self.adb.on))
+}
+
+/// What was taken back, those ended let go (`#keepRevoked`).
+fn ClientCore::adb_keep_revoked(self : ClientCore) -> Unit {
+  let now = self.rt.now() / 1000L
+  let ids = self.adb.revoked.keys()
+  let out : Array[(String, base_codec::Json)] = []
+  for i in 0..<ids.length() {
+    match self.adb.revoked.get(ids[i]) {
+      Some(until) => if until <= now { self.adb.revoked.remove(ids[i]) } else { out.push((ids[i], base_codec::json_int64(until))) }
+      None => ()
+    }
+  }
+  self.adb_write_json(ADB_REVOKED_KEY, base_codec::json_obj(out))
+}
+
+// ── what the stations say ──
+
+/// A grant written as a station said it (`putGrant`), under `cap`: kept where it is pending or granted, else let go.
+fn ClientCore::adb_put_grant(self : ClientCore, cap : (String, Int64), st : String, d : base_codec::Json) -> Bool {
+  if !self.adb_cap_valid(st, cap) {
+    return false
+  }
+  let id = match adb_str(d, "id") {
+    Some(x) => x
+    None => return false
+  }
+  let grants = match self.adb.buckets.get(st) {
+    Some(b) => if b.sub == cap.0 && b.gen == cap.1 { b.grants } else { form::OrderedMap::new() }
+    None => form::OrderedMap::new()
+  }
+  let status = adb_str(d, "status")
+  if status == Some("pending") || status == Some("granted") {
+    grants.set(id, d)
+  } else {
+    grants.remove(id)
+  }
+  self.adb.buckets.set(st, AdbBucket::{ sub: cap.0, gen: cap.1, grants })
+  true
+}
+
+/// A station said how a grant or request of this person's stands (its `adb-grant` event, or a decision's answer:
+/// `cap` what it was asked under; `heard`).
+fn ClientCore::adb_heard(self : ClientCore, st : String, d : base_codec::Json, cap : Option[(String, Int64)]) -> Unit {
+  if adb_str(d, "id").is_none() {
+    return
+  }
+  let c = match cap {
+    Some(c) => c
+    None =>
+    match self.adb_cap(st) {
+      Some(c) => c
+      None => return
+    }
+  }
+  if !self.adb_cap_valid(st, c) {
+    return
+  }
+  self.adb.retell(st, d, c.1)
+  if !self.adb_put_grant(c, st, d) {
+    return
+  }
+  self.adb_keep()
+  self.adb_sync()
+}
+
+/// A signed taking back a station told (`adb-revoke`, `heardRevoke`): checked against the lock pinned here, and only
+/// then the grant off this phone.
+fn ClientCore::adb_heard_revoke(self : ClientCore, st : String, signed : base_codec::Json) -> Unit {
+  let sub = match self.adb_owner_at(st) {
+    Some(s) => s
+    None => return
+  }
+  if self.adb_apply_revokes(sub, [signed], st) {
+    self.adb_keep_revoked()
+    self.adb_sync()
+  }
+}
+
+/// The devices on the mounted account's own lock as pinned here (`chain(sub)`), None where none is pinned or it does
+/// not hold; `sub` another account's, none.
+fn ClientCore::adb_devices_of(self : ClientCore, sub : String) -> Option[form::OrderedMap[lock::PersonDevice]] {
+  if sub != self.membership.effective_sub() {
+    return None
+  }
+  let pinned = self.personal_pinned()
+  if pinned.length() == 0 {
+    return None
+  }
+  personal_check(pinned, sub)
+}
+
+/// Whether any of `items` took a grant off this phone; those the lock here cannot check yet held (`#applyRevokes`).
+fn ClientCore::adb_apply_revokes(self : ClientCore, sub : String, items : Array[base_codec::Json], at : String) -> Bool {
+  let devices = self.adb_devices_of(sub)
+  let now = self.rt.now() / 1000L
+  let mut changed = false
+  for i in 0..<items.length() {
+    let signed = items[i]
+    let key = match base_codec::json_get(signed, "sig") {
+      Some(sig) => adb_str(sig, "key")
+      None => None
+    }
+    let unknown = match devices {
+      None => true
+      Some(ds) => match key { Some(k) => !ds.contains(k); None => false }
+    }
+    if unknown {
+      // (bounded: the newest kept; a station gives them again as it is read)
+      self.adb.pending_revokes.push((signed, at))
+      if self.adb.pending_revokes.length() > ADB_REVOKES_HELD {
+        let keep : Array[(base_codec::Json, String)] = []
+        for j in (self.adb.pending_revokes.length() - ADB_REVOKES_HELD)..<self.adb.pending_revokes.length() {
+          keep.push(self.adb.pending_revokes[j])
+        }
+        self.adb.pending_revokes = keep
+      }
+      continue
+    }
+    let ds = match devices {
+      Some(d) => d
+      None => continue
+    }
+    match adb_revoke_holds(signed, sub, ds, now) {
+      Some((request, exp)) => {
+        let had = match self.adb.revoked.get(request) { Some(x) => x; None => 0L }
+        if had >= exp {
+          continue
+        }
+        self.adb.revoked.set(request, exp)
+        changed = true
+      }
+      None => ()
+    }
+  }
+  changed
+}
+
+/// The takings back held unchecked, checked again where the lock changed (`#recheck`).
+fn ClientCore::adb_recheck(self : ClientCore) -> Unit {
+  let sub = self.membership.effective_sub()
+  let devices = match self.adb_devices_of(sub) {
+    Some(d) => d
+    None => return
+  }
+  let pinned = self.personal_pinned()
+  let head = Some(lock_entry_hash(pinned[pinned.length() - 1], native_lock_crypto()))
+  if self.adb.pending_checked == head {
+    return
+  }
+  self.adb.pending_checked = head
+  let held = self.adb.pending_revokes
+  self.adb.pending_revokes = []
+  let now = self.rt.now() / 1000L
+  let mut changed = false
+  for i in 0..<held.length() {
+    let (signed, at) = held[i]
+    let exp = match base_codec::json_get(signed, "body") {
+      Some(b) => adb_int(b, "exp")
+      None => None
+    }
+    match exp {
+      Some(e) => if e <= now { continue }
+      None => continue
+    }
+    let key = match base_codec::json_get(signed, "sig") {
+      Some(sig) => adb_str(sig, "key")
+      None => None
+    }
+    match key {
+      Some(k) => {
+        if !devices.contains(k) {
+          // (still unknown to this lock: held for its next change)
+          self.adb.pending_revokes.push((signed, at))
+          continue
+        }
+      }
+      None => ()
+    }
+    if self.adb_apply_revokes(sub, [signed], at) {
+      changed = true
+    }
+  }
+  if changed {
+    self.adb_keep_revoked()
+    self.adb_sync()
+  }
+}
+
+/// Until when grant `g` (with its `station`) holds on this phone (`#holds`): signed by a device on the lock pinned here.
+fn ClientCore::adb_holds(self : ClientCore, g : base_codec::Json) -> Option[Int64] {
+  let id = match adb_str(g, "id") {
+    Some(x) => x
+    None => return None
+  }
+  if adb_str(g, "status") != Some("granted") || self.adb.revoked.contains(id) {
+    return None
+  }
+  let st = match adb_str(g, "station") {
+    Some(s) => s
+    None => return None
+  }
+  let sub = match self.adb_owner_at(st) {
+    Some(s) => s
+    None => return None
+  }
+  match self.adb_devices_of(sub) {
+    Some(ds) => adb_grant_holds(g, st, sub, ds, self.rt.now() / 1000L)
+    None => None
+  }
+}
+
+/// The grants live now and the requests waiting, every station's, oldest first (`#allGrants`).
+fn ClientCore::adb_all_grants(self : ClientCore) -> Array[base_codec::Json] {
+  let now = self.rt.now().to_double() / 1000.0
+  let out : Array[base_codec::Json] = []
+  let entries = self.adb.buckets.entries()
+  for i in 0..<entries.length() {
+    let (st, b) = entries[i]
+    if !self.adb_cap_valid(st, (b.sub, b.gen)) {
+      continue
+    }
+    let gs = b.grants.values()
+    for j in 0..<gs.length() {
+      let g = gs[j]
+      let id = match adb_str(g, "id") { Some(x) => x; None => continue }
+      if self.adb.revoked.contains(id) {
+        continue
+      }
+      let status = adb_str(g, "status")
+      if status == Some("pending") || (status == Some("granted") && adb_num_or_zero(g, "exp") > now) {
+        out.push(adb_with_station(g, st))
+      }
+    }
+  }
+  adb_sort(out, fn(a : base_codec::Json, b : base_codec::Json) -> Bool { adb_num_or_zero(a, "at") < adb_num_or_zero(b, "at") })
+}
+
+/// One row per chat, most recently used first (`grants`): all the grants behind it kept and taken back together.
+fn ClientCore::adb_grant_rows(self : ClientCore) -> Array[base_codec::Json] {
+  let order : Array[String] = []
+  let rows : Map[String, base_codec::Json] = Map::new()
+  let all = self.adb_all_grants()
+  let standing = self.personal_standing()
+  for i in 0..<all.length() {
+    let whole = all[i]
+    let st = match adb_str(whole, "station") { Some(s) => s; None => continue }
+    let more : Array[(String, base_codec::Json)] = []
+    match self.adb_owner_at(st) {
+      Some(sub) => more.push(("sub", base_codec::json_str(sub)))
+      None => ()
+    }
+    let status = adb_str(whole, "status")
+    if status == Some("granted") {
+      more.push(("held", base_codec::json_bool(self.adb_holds(whole).is_some())))
+      let unsigned = match base_codec::json_get(whole, "signed") {
+        Some(base_codec::Json::Null) | None => true
+        _ => false
+      }
+      more.push(("unsigned", base_codec::json_bool(unsigned)))
+    }
+    // (no lock yet is no step: allowing it begins the lock by itself)
+    if status == Some("pending") && (standing == "outside" || standing == "replaced") {
+      more.push(("join", base_codec::json_bool(true)))
+    }
+    if self.adb.old.contains(st) {
+      more.push(("oldStation", base_codec::json_bool(true)))
+    }
+    let g = adb_grant_row(whole, more)
+    let key = base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(st), base_codec::json_str(adb_grant_chat(whole))]))
+    let used = adb_num_or_zero(g, "lastUsedAt")
+    let replace = match rows.get(key) {
+      None => true
+      Some(before) => {
+        let was_used = adb_num_or_zero(before, "lastUsedAt")
+        let bs = adb_str(before, "status")
+        (bs != Some("granted") && status == Some("granted")) ||
+        (bs == status && (used > was_used || (used == was_used && adb_num_or_zero(g, "at") > adb_num_or_zero(before, "at"))))
+      }
+    }
+    if replace {
+      if !rows.contains(key) {
+        order.push(key)
+      }
+      rows.set(key, g)
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  for i in 0..<order.length() {
+    match rows.get(order[i]) {
+      Some(g) => out.push(g)
+      None => ()
+    }
+  }
+  adb_sort(out, fn(a : base_codec::Json, b : base_codec::Json) -> Bool {
+    let la = adb_num_or_zero(a, "lastUsedAt")
+    let lb = adb_num_or_zero(b, "lastUsedAt")
+    if la != lb { la > lb } else { adb_num_or_zero(a, "at") > adb_num_or_zero(b, "at") }
+  })
+}
+
+/// The stations a grant lends this phone to now (`wanted`).
+fn ClientCore::adb_wanted(self : ClientCore) -> Array[String] {
+  let out : Array[String] = []
+  let all = self.adb_all_grants()
+  for i in 0..<all.length() {
+    if self.adb_holds(all[i]).is_some() {
+      match adb_str(all[i], "station") {
+        Some(st) => if !out.contains(st) { out.push(st) }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+/// A grant live but unsigned, on a station that can carry a signature, of an account whose lock this device is on
+/// (`#toConfirm`).
+fn ClientCore::adb_to_confirm(self : ClientCore, g : base_codec::Json) -> Bool {
+  let id = match adb_str(g, "id") { Some(x) => x; None => return false }
+  let st = match adb_str(g, "station") { Some(s) => s; None => return false }
+  let unsigned = match base_codec::json_get(g, "signed") {
+    Some(base_codec::Json::Null) | None => true
+    _ => false
+  }
+  if adb_str(g, "status") != Some("granted") || !unsigned || self.adb.revoked.contains(id) || self.adb.old.contains(st) {
+    return false
+  }
+  self.adb_owner_at(st).is_some() && self.personal_standing() == "member"
+}
+
+/// What shows the lending told again, and a wake set for as the first grant it lends on ends by what was signed for it
+/// (`#sync`, `#wakeAtEnd`): this core lends nowhere (`adb_lends`), so what changes is what it says.
+fn ClientCore::adb_sync(self : ClientCore) -> Unit {
+  self.adb.touched = true
+  let all = self.adb_all_grants()
+  let mut first : Option[Int64] = None
+  for i in 0..<all.length() {
+    match self.adb_holds(all[i]) {
+      Some(e) => first = match first { Some(f) => Some(if e < f { e } else { f }); None => Some(e) }
+      None => ()
+    }
+  }
+  // (one wake at a time, set again only where the first end moved)
+  if first == self.adb.wake_at {
+    return
+  }
+  self.adb.wake_turn += 1
+  self.adb.wake_at = first
+  let turn = self.adb.wake_turn
+  match first {
+    Some(end) => {
+      let wait = end * 1000L + 1L - self.rt.now()
+      let ms = if wait < 0L { 0 } else if wait > 2147483647L { 2147483647 } else { wait.to_int() }
+      // timer: a grant's end by what was signed for it (`#wakeAtEnd`): no station need say so
+      self.rt.after_with(ms, fn() -> Unit {
+        if self.adb.wake_turn == turn {
+          self.adb.wake_at = None
+          self.adb_sync()
+        }
+      }, true, "adb:grant-end")
+    }
+    None => ()
+  }
+}
+
+// ── asking a station ──
+
+/// An ask of station `st` (`askAt`: `POST /adb {adb: {...ask, phone}}`): what it answered, or its words as the error,
+/// `true` beside where the station said them (it refused) rather than was not reached. `cap`, where given, must stand
+/// as it is sent and as it answers (`#askGuarded`).
+fn ClientCore::adb_ask_k(
+  self : ClientCore,
+  st : String,
+  ask : Array[(String, base_codec::Json)],
+  cap : Option[(String, Int64)],
+  k : (Result[base_codec::Json, (protocol::CoreError, Bool)]) -> Unit,
+) -> Unit {
+  let lang = self.lang
+  let stale = fn() -> protocol::CoreError {
+    protocol::CoreError::{ code: "auth_stale", message: i18n::tr(lang, "core-misc.auth.stale") }
+  }
+  let stands = fn() -> Bool {
+    match cap {
+      Some(c) => self.adb_cap_valid(st, c)
+      None => true
+    }
+  }
+  if !stands() {
+    k(Err((stale(), false)))
+    return
+  }
+  let tr = match self.station_transport_of(st) {
+    Some(t) => t
+    None => {
+      k(Err((protocol::CoreError::{ code: "offline", message: i18n::tr(lang, "core-views.station.offline", [("name", self.station_display_name(st))]) }, false)))
+      return
+    }
+  }
+  let fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<ask.length() {
+    fields.push(ask[i])
+  }
+  fields.push(("phone", base_codec::json_str(self.device_id)))
+  let body = base_codec::json_stringify(base_codec::json_obj([("adb", base_codec::json_obj(fields))])).to_bytes()
+  let headers = [("accept", "application/json"), ("content-type", "application/json"), ("stillfail-lang", lang)]
+  let _ = self.rt.fork_quiet_named("adb:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)("POST", "/adb", headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if !stands() {
+        k(Err((stale(), false)))
+        return
+      }
+      match ex {
+        effect::Exit::Interrupted => k(Err((host_failure(lang, "interrupted"), false)))
+        effect::Exit::Failed(e) => k(Err((host_failure(lang, effect_error_text(e)), false)))
+        effect::Exit::Succeeded(reply) => {
+          let text = bytes_to_str(reply.body)
+          let parsed = match base_codec::json_parse(text) {
+            base_codec::JsonParseResult::Ok(j) => Some(j)
+            base_codec::JsonParseResult::Err(_) => None
+          }
+          let said = match parsed { Some(j) => match adb_str(j, "message") { Some(m) => m; None => "" }; None => "" }
+          if reply.status == 200 {
+            let out : Array[(String, base_codec::Json)] = [("message", base_codec::json_str(said))]
+            match parsed {
+              Some(base_codec::Json::Obj(fs)) => {
+                for i in 0..<fs.length() {
+                  base_codec::json_obj_set(out, fs[i].0, fs[i].1)
+                }
+              }
+              _ => ()
+            }
+            k(Ok(base_codec::json_obj(out)))
+          } else {
+            // (the station's code where it gives one, which an app goes by: `adb_grant_refused`)
+            let words = if said.length() == 0 { i18n::tr(lang, "core-misc.adb.failed", [("status", reply.status.to_string())]) } else { said }
+            let code = match parsed {
+              Some(j) => match adb_str(j, "code") { Some(c) => if c.length() > 0 { c } else { "invalid_params" }; None => "invalid_params" }
+              None => "invalid_params"
+            }
+            k(Err((protocol::CoreError::{ code, message: words }, true)))
+          }
+        }
+      }
+    })
+  })
+}
+
+/// A station's grants read whole, as it is reached (`readGrants`; one from before grants answers with none): taken only
+/// while what it was asked under stands, what its stream told meanwhile put on top of it again.
+fn ClientCore::adb_read_grants_k(self : ClientCore, st : String, k : () -> Unit) -> Unit {
+  let cap = self.adb_cap(st)
+  let read = self.adb.asked()
+  self.adb_ask_k(st, [("op", base_codec::json_str("grants"))], None, fn(r : Result[base_codec::Json, (protocol::CoreError, Bool)]) -> Unit {
+    self.adb_grants_read(st, cap, read, match r { Ok(j) => Some(j); Err(_) => None })
+    self.adb.read_over(read)
+    k()
+  })
+}
+
+fn ClientCore::adb_grants_read(self : ClientCore, st : String, cap : Option[(String, Int64)], read : Int, r : Option[base_codec::Json]) -> Unit {
+  let c = match cap {
+    Some(c) => c
+    None => return
+  }
+  if !self.adb_cap_valid(st, c) {
+    return
+  }
+  let answer = match r {
+    Some(j) => j
+    None => return
+  }
+  let list = match base_codec::json_get(answer, "grants") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return
+  }
+  // (one from before signatures drops them: said on its cards, nothing allowed there would lend)
+  match base_codec::json_get(answer, "signs") {
+    Some(base_codec::Json::Bool(true)) => self.adb.old.remove(st)
+    _ => self.adb.old.set(st, true)
+  }
+  let grants : form::OrderedMap[base_codec::Json] = form::OrderedMap::new()
+  for i in 0..<list.length() {
+    match adb_str(list[i], "id") {
+      Some(id) => grants.set(id, list[i])
+      None => ()
+    }
+  }
+  self.adb.buckets.set(st, AdbBucket::{ sub: c.0, gen: c.1, grants })
+  // (a change heard while the read was out is newer than what it brought)
+  let since = self.adb.told_since(read, st)
+  for i in 0..<since.length() {
+    if since[i].gen == c.1 {
+      let _ = self.adb_put_grant(c, st, since[i].data)
+    }
+  }
+  // (what the person's devices signed to take grants back, any station's: a phone that was away hears of it here)
+  match base_codec::json_get(answer, "revokes") {
+    Some(base_codec::Json::Arr(xs)) => {
+      if xs.length() > 0 {
+        let items : Array[base_codec::Json] = []
+        for i in 0..<xs.length() {
+          if i < ADB_REVOKES_HELD {
+            items.push(xs[i])
+          }
+        }
+        if self.adb_apply_revokes(c.0, items, st) {
+          self.adb_keep_revoked()
+        }
+      }
+    }
+    _ => ()
+  }
+  self.adb_keep()
+  self.adb_sync()
+}
+
+/// A refresh of `st`'s grants, one at a time, the latest boundary read again after the one out (`scheduleRefresh`).
+fn ClientCore::adb_schedule_refresh(self : ClientCore, st : String, sub : String) -> Unit {
+  match self.adb.refreshing.get(st) {
+    Some(r) => {
+      r.sub = sub
+      r.rerun = true
+      return
+    }
+    None => ()
+  }
+  self.adb.reads += 1
+  let state = AdbRefresh::{ id: self.adb.reads, sub, rerun: false }
+  self.adb.refreshing.set(st, state)
+  self.adb_refresh_once(st, state)
+}
+
+fn ClientCore::adb_refresh_once(self : ClientCore, st : String, state : AdbRefresh) -> Unit {
+  state.rerun = false
+  let mine = match self.adb.refreshing.get(st) { Some(r) => r.id == state.id; None => false }
+  if !mine || self.adb_owner_at(st) != Some(state.sub) {
+    if mine {
+      self.adb.refreshing.remove(st)
+    }
+    return
+  }
+  self.adb_read_grants_k(st, fn() -> Unit {
+    match self.adb.refreshing.get(st) {
+      Some(after) => {
+        if after.id == state.id {
+          if after.rerun {
+            self.adb_refresh_once(st, state)
+          } else {
+            self.adb.refreshing.remove(st)
+          }
+        }
+      }
+      None => ()
+    }
+  })
+}
+
+/// An authorization boundary (`onBoundary`): another account's or a workspace no longer readable's grants let go; a
+/// generation moved on read again where its account is still the one here.
+fn ClientCore::adb_on_boundary(self : ClientCore, ev : AuthBoundaryEvent) -> Unit {
+  self.adb.boundaries += 1
+  let only = match ev {
+    AuthBoundaryEvent::Global(_, _) => None
+    AuthBoundaryEvent::Workspace(ws, _) | AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => Some(ws)
+    _ => return
+  }
+  let stations : Array[String] = self.adb.buckets.keys()
+  let refreshing = self.adb.refreshing.keys()
+  for i in 0..<refreshing.length() {
+    if !stations.contains(refreshing[i]) {
+      stations.push(refreshing[i])
+    }
+  }
+  let mut pruned = false
+  let to_refresh : Array[(String, String)] = []
+  for i in 0..<stations.length() {
+    let st = stations[i]
+    match only {
+      Some(ws) => if adb_ws_of(st) != Some(ws) { continue }
+      None => ()
+    }
+    let entry = self.adb.buckets.get(st)
+    let rf = self.adb.refreshing.get(st)
+    let entry_sub = match entry { Some(b) => Some(b.sub); None => match rf { Some(r) => Some(r.sub); None => None } }
+    let cur = self.adb_owner_at(st)
+    match cur {
+      None => {
+        if entry.is_some() {
+          self.adb.buckets.remove(st)
+          pruned = true
+        }
+        self.adb.refreshing.remove(st)
+      }
+      Some(c) => {
+        if entry_sub.is_some() && entry_sub != Some(c) {
+          if entry.is_some() {
+            self.adb.buckets.remove(st)
+            pruned = true
+          }
+          self.adb.refreshing.remove(st)
+        } else {
+          let stale = match entry { Some(b) => !self.adb_cap_valid(st, (b.sub, b.gen)); None => false }
+          if stale || rf.is_some() {
+            if entry.is_some() {
+              self.adb.buckets.remove(st)
+              pruned = true
+            }
+            to_refresh.push((st, c))
+          }
+        }
+      }
+    }
+  }
+  if pruned {
+    self.adb_keep()
+    self.adb_sync()
+  }
+  for i in 0..<to_refresh.length() {
+    self.adb_schedule_refresh(to_refresh[i].0, to_refresh[i].1)
+  }
+  // (every authorization moved, as an account is switched to: what is kept read again under it, a read out begun
+  // anew, so the account's grants are shown before its stations are reached)
+  if only.is_none() && self.membership.effective_sub().length() > 0 && !self.membership.is_unauthenticated() {
+    self.adb_account_bound()
+  }
+}
+
+/// The account let go of: its grants and what was held of them, a read of what is kept out dropped; read again for
+/// the next account as it is bound (`adb_account_bound`).
+fn ClientCore::adb_account_cleared(self : ClientCore) -> Unit {
+  self.adb.clear_account()
+}
+
+/// A workspace let go of: its stations' grants with it (kept on the device as they were, its account's no more).
+fn ClientCore::adb_workspace_dropped(self : ClientCore, ws : String) -> Unit {
+  let stations = self.adb.buckets.keys()
+  let mut dropped = false
+  for i in 0..<stations.length() {
+    if adb_ws_of(stations[i]) == Some(ws) {
+      self.adb.mine_kept.remove(stations[i])
+      self.adb.buckets.remove(stations[i])
+      self.adb.refreshing.remove(stations[i])
+      dropped = true
+    }
+  }
+  if dropped {
+    self.adb_sync()
+  }
+}
+
+// ── the topics ──
+
+/// The person's own lock as this device has it, of the account mounted (`personal.view(sub)` with its email; the
+/// `adbShare` topic's `personal`). Another account signed in here is not mounted, so its lock is not read here.
+fn ClientCore::adb_personal(self : ClientCore) -> Array[base_codec::Json] {
+  let sub = self.membership.effective_sub()
+  if sub.length() == 0 || self.membership.is_unauthenticated() {
+    return []
+  }
+  let my = self.personal_key()
+  let devices : Array[base_codec::Json] = []
+  match self.adb_devices_of(sub) {
+    Some(ds) => {
+      let vs = ds.values()
+      for i in 0..<vs.length() {
+        devices.push(base_codec::json_obj([
+          ("key", base_codec::json_str(vs[i].key)),
+          ("label", base_codec::json_str(vs[i].label)),
+          ("me", base_codec::json_bool(my == Some(vs[i].key))),
+        ]))
+      }
+    }
+    None => ()
+  }
+  // (whom a try dials, as it began, and whether they are the stations' word alone; with no try, as this device would
+  // ask now: `personalApprovers`)
+  let pair = self.personal_pair_state()
+  let approvers : Array[base_codec::Json] = []
+  if self.personal_standing() == "outside" {
+    let showing_ids : Array[String] = []
+    match pair {
+      Some(p) => match base_codec::json_get(p, "approvers") {
+        Some(base_codec::Json::Arr(xs)) => { for i in 0..<xs.length() {
+          match (base_codec::json_get(xs[i], "showing"), base_codec::json_get(xs[i], "id")) {
+            (Some(base_codec::Json::Bool(true)), Some(base_codec::Json::Str(id))) => showing_ids.push(id)
+            _ => ()
+          }
+        } }
+        _ => ()
+      }
+      None => ()
+    }
+    let ds = self.personal_dialled()
+    let seen_ids : Array[String] = []
+    for i in 0..<ds.length() {
+      if seen_ids.contains(ds[i].id) {
+        continue
+      }
+      seen_ids.push(ds[i].id)
+      let low = ascii_lower_trim(ds[i].label)
+      let kind = if low.starts_with("android ") || low.starts_with("ios ") { "phone" } else { "computer" }
+      approvers.push(base_codec::json_obj([
+        ("id", base_codec::json_str(ds[i].id)),
+        ("showing", base_codec::json_bool(showing_ids.contains(ds[i].id))),
+        ("kind", base_codec::json_str(kind)),
+        ("nameText", base_codec::json_str(self.lock_device_text("app", ds[i].label, false))),
+      ]))
+    }
+  }
+  let rows : Array[base_codec::Json] = []
+  let queue = self.personal_pending_queue(views::LockPendingQueue::new())
+  for i in 0..<queue.items.length() {
+    let p = queue.items[i]
+    // (the person's own rows by their own ids: `adb.personalPendingDismiss`)
+    let id = if p.id.starts_with("own:") { p.id.slice(4, p.id.length()) } else { p.id }
+    let row = views::PendingLockEntry::{
+      id,
+      entry: p.entry,
+      act: p.act,
+      name: p.name,
+      role: p.role,
+      at_ms: p.at_ms,
+      state: p.state,
+      why: p.why,
+      cloud_mirrored: p.cloud_mirrored,
+      tries: p.tries,
+      shown_as: p.shown_as,
+    }
+    rows.push(views::pending_row_json(row, [], "", self.lang))
+  }
+  let out : Array[(String, base_codec::Json)] = [
+    ("sub", base_codec::json_str(sub)),
+    ("email", base_codec::json_str(self.events.viewer_email)),
+    ("standing", base_codec::json_str(self.personal_standing())),
+    ("devices", base_codec::json_arr(devices)),
+    ("approvers", base_codec::json_arr(approvers)),
+    ("pending", base_codec::json_arr(rows)),
+  ]
+  match pair {
+    Some(p) => out.push(("pair", p))
+    None => out.push(("pair", base_codec::json_null()))
+  }
+  if approvers.length() > 0 && self.personal_unverified_in() {
+    out.push(("approversUnverifiedText", base_codec::json_str(i18n::tr(self.lang, "core-misc.personal.elsewhereUnverified"))))
+  }
+  if rows.length() > 0 {
+    out.push(("pendingText", base_codec::json_str(i18n::tr(self.lang, "core-misc.lock.pending.header"))))
+  }
+  [base_codec::json_obj(out)]
+}
+
+/// The `adbShare` topic (`Adb.value`): the switch's lending (none: this core lends nowhere), every grant and lending.
+fn ClientCore::adb_value(self : ClientCore) -> base_codec::Json {
+  let all = self.adb_all_grants()
+  let mut to_confirm = 0
+  for i in 0..<all.length() {
+    if self.adb_to_confirm(all[i]) {
+      to_confirm += 1
+    }
+  }
+  let wanted : Array[base_codec::Json] = []
+  let ws = self.adb_wanted()
+  for i in 0..<ws.length() {
+    wanted.push(base_codec::json_str(ws[i]))
+  }
+  base_codec::json_obj([
+    ("sharing", base_codec::json_bool(false)),
+    ("phase", base_codec::json_str("off")),
+    ("tunnels", base_codec::json_int(0)),
+    ("on", base_codec::json_bool(self.adb.on)),
+    ("grants", base_codec::json_arr(self.adb_grant_rows())),
+    ("wanted", base_codec::json_arr(wanted)),
+    ("known", base_codec::json_bool(self.adb.known)),
+    ("lends", base_codec::json_arr([])),
+    ("screens", base_codec::json_arr([])),
+    ("personal", base_codec::json_arr(self.adb_personal())),
+    ("toConfirm", base_codec::json_int(to_confirm)),
+  ])
+}
+
+fn ClientCore::evaluate_adb_share_topic(self : ClientCore, id : Int64, _topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  Some(protocol::CoreEvent::Value(id, self.adb_value(), None))
+}
+
+/// The `adbCard` topic (`Adb.card`): on a core that cannot lend, that only the Android app can.
+fn ClientCore::evaluate_adb_card_topic(self : ClientCore, id : Int64, _topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  Some(protocol::CoreEvent::Value(id, adb_card_unlendable(self.lang), None))
+}

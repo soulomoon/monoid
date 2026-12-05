@@ -1,0 +1,728 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "station_common"
+
+// Multi-runtime quota probes and parsers (station/src/accounts/{quota.ts,claude-reset.ts,kimi.ts,copilot.ts}).
+
+let DAY_MINUTES : Int = 1440
+let WEEK_MINUTES : Int = 10080
+let MONTH_MINUTES : Int = 43200
+let SHORT_WINDOW_MAX_MINUTES : Int = 360
+let WEEK_MIN_MINUTES : Int = 8640
+let WEEK_MAX_MINUTES : Int = 11520
+let MONTH_MIN_MINUTES : Int = 38880
+
+pub fn quota_round_half_away(n : Double) -> Int {
+  if n >= 0.0 { (n + 0.5).to_int() } else { 0 - (0.0 - n + 0.5).to_int() }
+}
+
+pub fn parse_double_str(s : String) -> Option[Double] {
+  match base_codec::json_parse(s.trim()) { Ok(Num(x, _)) => Some(x); _ => None }
+}
+
+pub fn quota_percent(v : base_codec::Json) -> Int {
+  let n = match v {
+    Num(x, _) => x
+    Str(s) => parse_double_str(s).unwrap_or(0.0)
+    _ => 0.0
+  }
+  let r = quota_round_half_away(n)
+  if r < 0 { 0 } else if r > 100 { 100 } else { r }
+}
+
+pub fn quota_at(v : base_codec::Json) -> Option[Int64] {
+  match v {
+    Num(n, _) => Some(if n > 1000000000000.0 { n.to_int64() } else { (n * 1000.0).to_int64() })
+    Str(s) if s != "" => match js_json::js_parse_iso(s) { Some(ms) => Some(ms.to_int64()); None => None }
+    _ => None
+  }
+}
+
+pub fn quota_window_label(minutes : Option[Int], fallback : String) -> String {
+  match minutes {
+    Some(m) if m > 0 => {
+      if m <= SHORT_WINDOW_MAX_MINUTES {
+        quota_round_half_away(m.to_double() / 60.0).to_string() + " 小时" // non-ui: wire quota window label
+      } else if m >= WEEK_MIN_MINUTES && m <= WEEK_MAX_MINUTES {
+        "每周" // non-ui: wire quota window label
+      } else if m >= MONTH_MIN_MINUTES {
+        "每月" // non-ui: wire quota window label
+      } else {
+        quota_round_half_away(m.to_double() / 1440.0).to_string() + " 天" // non-ui: wire quota window label
+      }
+    }
+    _ => fallback
+  }
+}
+
+pub fn quota_window_kind(minutes : Option[Int], fallback : String) -> String {
+  match minutes {
+    Some(m) if m > 0 => {
+      if m <= SHORT_WINDOW_MAX_MINUTES { "rolling" }
+      else if m >= WEEK_MIN_MINUTES && m <= WEEK_MAX_MINUTES { "weekly" }
+      else if m >= MONTH_MIN_MINUTES { "monthly" }
+      else { "rolling" }
+    }
+    _ => fallback
+  }
+}
+
+pub fn quota_blocked(text : String) -> Bool {
+  let lower = station_common::ascii_lower(text)
+  for w in ["on hold", "restricted", "suspend", "disabled", "deactivat", "banned", "terminated", "violat", "can't receive replies", "cannot receive replies", "verification portal"] {
+    if lower.contains(w) { return true }
+  }
+  false
+}
+
+fn quota_error_message(text : String) -> Option[String] {
+  let body = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return None }
+  let err = prop(body, "error")
+  let said = match err {
+    Str(s) if s != "" => s
+    Obj(_) => field(err, "message")
+    _ => {
+      let d = field(body, "detail")
+      if d != "" { d } else { field(body, "message") }
+    }
+  }
+  if said == "" { None } else if said.length() > 200 { Some(said.slice(0, 200)) } else { Some(said) }
+}
+
+fn make_window(label : String, kind : String, group : String, used : Int, resets_at : Option[Int64], minutes : Option[Int], model_scope : String) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [("label", base_codec::json_str(label))]
+  if kind != "" { fs.push(("kind", base_codec::json_str(kind))) }
+  if group != "" { fs.push(("group", base_codec::json_str(group))) }
+  fs.push(("usedPercent", base_codec::json_int(used)))
+  fs.push(("resetsAt", match resets_at { Some(t) => base_codec::json_int64(t); None => base_codec::json_null() }))
+  match minutes { Some(m) => fs.push(("minutes", base_codec::json_int(m))); None => () }
+  if model_scope != "" { fs.push(("scope", base_codec::json_str(model_scope))) }
+  base_codec::json_obj(fs)
+}
+
+fn make_quota(state : String, windows : Array[base_codec::Json], detail : Option[String], checked_at : Int64) -> Array[(String, base_codec::Json)] {
+  [
+    ("state", base_codec::json_str(state)),
+    ("windows", base_codec::json_arr(windows)),
+    ("detail", match detail { Some(d) => base_codec::json_str(d); None => base_codec::json_null() }),
+    ("checkedAt", base_codec::json_int64(checked_at)),
+  ]
+}
+
+pub fn quota_refused_saying(provider : String, status : Int, text : String, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  if quota_blocked(text) || status == 403 {
+    let detail = match quota_error_message(text) {
+      Some(said) => words.tr("station.quota.refusedSaying", [("provider", provider), ("status", status.to_string()), ("said", said)])
+      None => words.tr("station.quota.refused", [("provider", provider), ("status", status.to_string())])
+    }
+    return base_codec::json_obj(make_quota("blocked", [], Some(detail), now))
+  }
+  if status == 401 {
+    return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now))
+  }
+  let fs = make_quota("unavailable", [], Some(words.tr("station.quota.providerStatus", [("provider", provider), ("status", status.to_string())])), now)
+  if status == 429 || status >= 500 { fs.push(("unanswered", base_codec::json_bool(true))) }
+  base_codec::json_obj(fs)
+}
+
+/// Claude reset grant kind (`station/src/accounts/claude-reset.ts` `grantKind`).
+pub fn claude_grant_kind(g : base_codec::Json) -> String {
+  if (prop(g, "gives_back_weekly") is Bool(true)) || field(g, "type") == "fable" { return "model" }
+  let ty = field(g, "type")
+  if ty == "session" || ty == "weekly" || ty == "full" { return ty }
+  let mut session = false
+  let mut other = false
+  match prop(g, "clears") {
+    Arr(cs) => {
+      for c in cs {
+        match c { Str(s) if s == "five_hour" => session = true; _ => other = true }
+      }
+    }
+    _ => ()
+  }
+  if session && !other { "session" } else if other && !session { "weekly" } else { "full" }
+}
+
+/// Parses Claude `juniper_tide` & `cedar_ember` resets (`claude-reset.ts` `claudeResets`).
+pub fn claude_resets_of(body : base_codec::Json, model : String) -> Array[base_codec::Json] {
+  let counts : Map[String, Int] = Map::new()
+  let usables : Map[String, Bool] = Map::new()
+  let expiries : Map[String, Array[Int64]] = Map::new()
+  let add = fn(kind : String, left : Int, usable : Bool, ends : Option[Int64]) -> Unit {
+    counts.set(kind, counts.get(kind).unwrap_or(0) + left)
+    usables.set(kind, usables.get(kind).unwrap_or(false) || usable)
+    match ends {
+      Some(t) => {
+        let arr = match expiries.get(kind) { Some(a) => a; None => { let a : Array[Int64] = []; expiries.set(kind, a); a } }
+        for _ in 0..<left { arr.push(t) }
+      }
+      None => ()
+    }
+  }
+  let tide = prop(body, "juniper_tide")
+  if (prop(tide, "eligible") is Bool(true)) && field(tide, "arm") == "reset" && (prop(tide, "available") is Bool(true)) {
+    add("session", 1, true, None)
+  }
+  let ember = prop(body, "cedar_ember")
+  if prop(ember, "eligible") is Bool(true) {
+    match prop(ember, "grants") {
+      Arr(gs) => {
+        for g in gs {
+          let left = match prop(g, "resets_left") { Num(n, _) => n.to_int(); _ => 0 }
+          if field(g, "id") != "" && left > 0 && !(prop(g, "paused") is Bool(true)) {
+            add(claude_grant_kind(g), left, prop(g, "usable_now") is Bool(true), quota_at(prop(g, "ends_at")))
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  for kind in ["session", "weekly", "model", "full", "credit"] {
+    match counts.get(kind) {
+      Some(left) if left > 0 => {
+        let fs : Array[(String, base_codec::Json)] = [("id", base_codec::json_str(kind)), ("kind", base_codec::json_str(kind))]
+        if kind == "model" { fs.push(("model", base_codec::json_str(if model != "" { model } else { "Fable" }))) }
+        fs.push(("left", base_codec::json_int(left)))
+        match expiries.get(kind) {
+          Some(ex) if ex.length() > 0 => {
+            ex.sort()
+            let arr : Array[base_codec::Json] = []
+            for t in ex { arr.push(base_codec::json_int64(t)) }
+            fs.push(("expiries", base_codec::json_arr(arr)))
+          }
+          _ => ()
+        }
+        fs.push(("usable", base_codec::json_bool(usables.get(kind).unwrap_or(false))))
+        out.push(base_codec::json_obj(fs))
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+/// Parses Claude `/api/oauth/usage` JSON (`quota.ts` `claudeUsageResponse`).
+pub fn claude_usage_of(body : base_codec::Json, with_resets : Bool, now : Int64) -> base_codec::Json {
+  let specs : Array[(String, String, Int, String, String)] = [
+    ("five_hour", "5 小时", 300, "rolling", ""), // non-ui: wire quota window label
+    ("seven_day", "每周", WEEK_MINUTES, "weekly", ""), // non-ui: wire quota window label
+    ("seven_day_opus", "每周 · Opus", WEEK_MINUTES, "weekly", "Opus"), // non-ui: wire quota window label
+    ("seven_day_sonnet", "每周 · Sonnet", WEEK_MINUTES, "weekly", "Sonnet"), // non-ui: wire quota window label
+  ]
+  let windows : Array[base_codec::Json] = []
+  let seen_labels : Array[String] = []
+  for sp in specs {
+    match prop(body, sp.0) {
+      Obj(wf) => {
+        let w = base_codec::json_obj(wf)
+        seen_labels.push(sp.1)
+        windows.push(make_window(sp.1, sp.3, sp.4, quota_percent(prop(w, "utilization")), quota_at(prop(w, "resets_at")), Some(sp.2), ""))
+      }
+      _ => ()
+    }
+  }
+  let scoped : Array[base_codec::Json] = []
+  match prop(body, "limits") {
+    Arr(ls) => {
+      for l in ls {
+        if field(l, "group") != "weekly" { continue }
+        let name = field(prop(prop(l, "scope"), "model"), "display_name").trim()
+        if name == "" { continue }
+        let label = "每周 · " + name // non-ui: wire quota window label
+        if seen_labels.contains(label) { continue }
+        scoped.push(make_window(label, "weekly", name, quota_percent(prop(l, "percent")), quota_at(prop(l, "resets_at")), Some(WEEK_MINUTES), name))
+      }
+    }
+    _ => ()
+  }
+  let fs = make_quota("ok", windows, None, now)
+  if scoped.length() > 0 { fs.push(("scoped", base_codec::json_arr(scoped))) }
+  match prop(prop(body, "extra_usage"), "is_enabled") {
+    Bool(b) => fs.push(("extraUsage", base_codec::json_bool(b)))
+    _ => ()
+  }
+  if with_resets {
+    let model_name = if scoped.length() == 1 { field(scoped[0], "scope") } else { "" }
+    let resets = claude_resets_of(body, model_name)
+    if resets.length() > 0 {
+      fs.push(("resets", base_codec::json_arr(resets)))
+      let mut total_left = 0
+      let all_exp : Array[Int64] = []
+      for r in resets {
+        match prop(r, "left") { Num(n, _) => total_left = total_left + n.to_int(); _ => () }
+        match prop(r, "expiries") {
+          Arr(es) => { for e in es { match e { Num(t, _) => all_exp.push(t.to_int64()); _ => () } } }
+          _ => ()
+        }
+      }
+      fs.push(("resetCount", base_codec::json_int(total_left)))
+      if all_exp.length() > 0 {
+        all_exp.sort()
+        let arr : Array[base_codec::Json] = []
+        for t in all_exp { arr.push(base_codec::json_int64(t)) }
+        fs.push(("resetExpiries", base_codec::json_arr(arr)))
+      }
+    }
+  }
+  base_codec::json_obj(fs)
+}
+
+/// Parses OpenCode Go `/v1/usage` (`quota.ts` `opencode`).
+pub fn opencode_quota_of(body : base_codec::Json, now : Int64) -> base_codec::Json {
+  let windows : Array[base_codec::Json] = []
+  match prop(body, "usage") {
+    Obj(entries) => {
+      for kv in entries {
+        let (k, v) = kv
+        let (label, kind, mins) = match k {
+          "rolling" => ("5 小时", "rolling", Some(300)) // non-ui: wire quota window label
+          "weekly" => ("每周", "weekly", Some(WEEK_MINUTES)) // non-ui: wire quota window label
+          "monthly" => ("每月", "monthly", Some(MONTH_MINUTES)) // non-ui: wire quota window label
+          _ => (k, "", None)
+        }
+        windows.push(make_window(label, kind, "", quota_percent(prop(v, "percent")), quota_at(prop(v, "resetsAt")), mins, ""))
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_obj(make_quota("ok", windows, None, now))
+}
+
+/// Parses Kimi Code `/coding/v1/usages` (`quota.ts` `kimiWindows`, `kimiQuota`).
+pub fn kimi_windows_of(body : base_codec::Json) -> Array[base_codec::Json] {
+  let num_of = fn(v : base_codec::Json) -> Option[Double] {
+    match v {
+      Num(n, _) => Some(n)
+      Str(s) if s.trim() != "" => parse_double_str(s)
+      _ => None
+    }
+  }
+  let one = fn(d : base_codec::Json, mins : Option[Int], fb : String, fb_kind : String) -> Option[base_codec::Json] {
+    let limit = match num_of(prop(d, "limit")) { Some(l) if l > 0.0 => l; _ => return None }
+    let used = match num_of(prop(d, "used")) {
+      Some(u) => u
+      None => match num_of(prop(d, "remaining")) { Some(r) => limit - r; None => return None }
+    }
+    let reset = match quota_at(prop(d, "resetTime")) {
+      Some(t) => Some(t)
+      None => match quota_at(prop(d, "reset_time")) {
+        Some(t) => Some(t)
+        None => match quota_at(prop(d, "resetAt")) { Some(t) => Some(t); None => quota_at(prop(d, "reset_at")) }
+      }
+    }
+    Some(make_window(quota_window_label(mins, fb), quota_window_kind(mins, fb_kind), "", quota_percent(base_codec::json_num(used / limit * 100.0)), reset, mins, ""))
+  }
+  let out : Array[base_codec::Json] = []
+  match prop(body, "limits") {
+    Arr(items) => {
+      for item in items {
+        let win = match prop(item, "window") { Obj(wf) => base_codec::json_obj(wf); _ => item }
+        let dur = num_of(prop(win, "duration"))
+        let unit = field(win, "timeUnit")
+        let mins = match dur {
+          Some(d) => {
+            if unit.contains("MINUTE") { Some(d.to_int()) }
+            else if unit.contains("HOUR") { Some((d * 60.0).to_int()) }
+            else if unit.contains("DAY") { Some((d * DAY_MINUTES.to_double()).to_int()) }
+            else { Some((d / 60.0).to_int()) }
+          }
+          None => None
+        }
+        let det = match prop(item, "detail") { Obj(df) => base_codec::json_obj(df); _ => item }
+        match one(det, mins, "限额", "limit") { Some(w) => out.push(w); None => () } // non-ui: wire quota window label
+      }
+    }
+    _ => ()
+  }
+  match one(prop(body, "usage"), Some(WEEK_MINUTES), "每周", "weekly") { Some(w) => out.push(w); None => () } // non-ui: wire quota window label
+  out
+}
+
+/// Whether a Kimi Code OAuth token is due for renewal (`kimi.ts` `kimiDue`).
+pub fn kimi_due(expires_at : Int64, life_ms : Int64, now : Int64) -> Bool {
+  let half = life_ms / 2L
+  let margin = if half > 300000L { half } else { 300000L }
+  expires_at - now < margin
+}
+
+/// Parses MiniMax Token Plan usage (`quota.ts` `miniMaxWindows`).
+pub fn minimax_windows_of(body : base_codec::Json) -> Array[base_codec::Json] {
+  let ok_code = match prop(prop(body, "base_resp"), "status_code") { Num(n, _) => n.to_int() == 0; _ => false }
+  if !ok_code { return [] }
+  let general = match prop(body, "model_remains") {
+    Arr(items) => {
+      let mut found : Option[base_codec::Json] = None
+      for e in items { if field(e, "model_name") == "general" { found = Some(e); break } }
+      match found { Some(g) => g; None => return [] }
+    }
+    _ => return []
+  }
+  let out : Array[base_codec::Json] = []
+  let pairs : Array[(String, String, String)] = [
+    ("current_interval_remaining_percent", "start_time", "end_time"),
+    ("current_weekly_remaining_percent", "weekly_start_time", "weekly_end_time"),
+  ]
+  for p in pairs {
+    let rem = match prop(general, p.0) { Num(n, _) if n >= 0.0 && n <= 100.0 => n; _ => continue }
+    let start = match quota_at(prop(general, p.1)) { Some(t) => t; None => continue }
+    let end = match quota_at(prop(general, p.2)) { Some(t) => t; None => continue }
+    if end <= start { continue }
+    let mins = ((end - start) / 60000L).to_int()
+    out.push(make_window(quota_window_label(Some(mins), "限额"), quota_window_kind(Some(mins), "limit"), "", quota_percent(base_codec::json_num(100.0 - rem)), Some(end), Some(mins), "")) // non-ui: wire quota window label
+  }
+  out
+}
+
+/// Parses GLM Coding Plan usage (`quota.ts` `glmCodingWindows`).
+pub fn glm_coding_windows_of(body : base_codec::Json) -> Array[base_codec::Json] {
+  let ok_code = match prop(body, "code") { Num(n, _) => n.to_int() == 200; _ => false }
+  if !ok_code { return [] }
+  let out : Array[base_codec::Json] = []
+  match prop(prop(body, "data"), "limits") {
+    Arr(items) => {
+      for e in items {
+        if field(e, "type") != "TOKENS_LIMIT" { continue }
+        let pct = match prop(e, "percentage") { Num(n, _) if n >= 0.0 && n <= 100.0 => n; _ => continue }
+        let num = match prop(e, "number") { Num(n, _) if n > 0.0 => n.to_int(); _ => continue }
+        let unit = match prop(e, "unit") { Num(n, _) => n.to_int(); _ => -1 }
+        let unit_mins = if unit == 3 { 60 } else if unit == 6 { WEEK_MINUTES } else { continue }
+        let mins = num * unit_mins
+        out.push(make_window(quota_window_label(Some(mins), "限额"), quota_window_kind(Some(mins), "limit"), "", quota_percent(base_codec::json_num(pct)), quota_at(prop(e, "nextResetTime")), Some(mins), "")) // non-ui: wire quota window label
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Parses GitHub Copilot `/copilot_internal/user` (`quota.ts` `copilotQuotaOf`).
+pub fn copilot_quota_of(body : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let snap = prop(prop(body, "quota_snapshots"), "premium_interactions")
+  let left = match prop(snap, "percent_remaining") {
+    Num(n, _) => if n < 0.0 { 0.0 } else if n > 100.0 { 100.0 } else { n }
+    _ => return base_codec::json_obj(make_quota("unsupported", [], None, now))
+  }
+  let reset_date = field(body, "quota_reset_date")
+  let resets_at = if reset_date != "" { quota_at(base_codec::json_str(reset_date + "T23:59:59Z")) } else { None }
+  let win = make_window(words.tr("station.quota.copilotPremium", []), "premium", "", quota_percent(base_codec::json_num(100.0 - left)), resets_at, None, "")
+  let fs = make_quota("ok", [win], None, now)
+  let raw_plan = field(body, "copilot_plan")
+  if raw_plan != "" {
+    let plan = match raw_plan {
+      "individual_max" => "Copilot Max"
+      "individual_pro" => "Copilot Pro"
+      "business" => "Copilot Business"
+      "enterprise" => "Copilot Enterprise"
+      other => other
+    }
+    fs.push(("plan", base_codec::json_str(plan)))
+  }
+  let remaining : Option[Double] = match prop(snap, "quota_remaining") {
+    Num(n, _) => Some(n)
+    _ => match prop(snap, "remaining") { Num(n, _) => Some(n); _ => None }
+  }
+  let entitlement : Option[Double] = match prop(snap, "entitlement") {
+    Num(n, _) => Some(n)
+    _ => match prop(snap, "overage_entitlement") { Num(n, _) => Some(n); _ => None }
+  }
+  let overage = prop(snap, "overage_permitted") is Bool(true)
+  let unlimited = prop(snap, "unlimited") is Bool(true)
+  if remaining.is_some() || overage {
+    let has = unlimited || (match remaining { Some(r) => r > 0.0; None => false }) || overage
+    let bal = match remaining {
+      Some(r) => match entitlement { Some(e) => base_codec::json_str(r.to_int().to_string() + " / " + e.to_int().to_string()); None => base_codec::json_str(r.to_int().to_string()) }
+      None => base_codec::json_null()
+    }
+    let cf : Array[(String, base_codec::Json)] = [("hasCredits", base_codec::json_bool(has)), ("unlimited", base_codec::json_bool(unlimited)), ("balance", bal)]
+    if overage { cf.push(("overage", base_codec::json_bool(true))) }
+    fs.push(("credits", base_codec::json_obj(cf)))
+  }
+  base_codec::json_obj(fs)
+}
+
+/// Parses Grok `_x.ai/billing` answer (`quota.ts` `grokQuotaOf`).
+pub fn grok_quota_of(said : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let cfg = prop(said, "config")
+  let period = prop(cfg, "currentPeriod")
+  let plan = field(said, "subscription_tier").trim()
+  let used = match prop(cfg, "creditUsagePercent") {
+    Num(n, _) => Some(n)
+    _ => match period { Obj(_) => Some(0.0); _ => None }
+  }
+  let u = match used {
+    Some(x) => x
+    None => {
+      let fs = make_quota("unavailable", [], Some(words.tr("station.quota.grokNoWindows", [])), now)
+      if plan != "" { fs.push(("plan", base_codec::json_str(plan))) }
+      return base_codec::json_obj(fs)
+    }
+  }
+  let start = match quota_at(prop(period, "start")) { Some(t) => Some(t); None => quota_at(prop(cfg, "billingPeriodStart")) }
+  let end = match quota_at(prop(period, "end")) { Some(t) => Some(t); None => quota_at(prop(cfg, "billingPeriodEnd")) }
+  let ty = field(period, "type")
+  let mins = match (start, end) {
+    (Some(s), Some(e)) if e > s => Some(((e - s) / 60000L).to_int())
+    _ => if ty.contains("WEEKLY") { Some(WEEK_MINUTES) } else if ty.contains("MONTHLY") { Some(MONTH_MINUTES) } else { None }
+  }
+  let fb = if ty.contains("WEEKLY") { "每周" } else { "每月" } // non-ui: wire quota window label
+  let fk = if ty.contains("WEEKLY") { "weekly" } else { "monthly" }
+  let win = make_window(quota_window_label(mins, fb), quota_window_kind(mins, fk), "", quota_percent(base_codec::json_num(u)), end, mins, "")
+  let fs = make_quota("ok", [win], if plan != "" { Some(plan) } else { None }, now)
+  if plan != "" { fs.push(("plan", base_codec::json_str(plan))) }
+  base_codec::json_obj(fs)
+}
+
+/// Parses ChatGPT `/backend-api/wham/usage` (`quota.ts` `codexUsage`).
+pub fn codex_usage_of(body : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let rl = prop(body, "rate_limit")
+  let windows : Array[base_codec::Json] = []
+  let specs : Array[(String, String, String, Int)] = [
+    ("primary_window", "5 小时", "rolling", 300), // non-ui: wire quota window label
+    ("secondary_window", "每周", "weekly", WEEK_MINUTES), // non-ui: wire quota window label
+  ]
+  for sp in specs {
+    match prop(rl, sp.0) {
+      Obj(wf) => {
+        let w = base_codec::json_obj(wf)
+        let mins = match prop(w, "limit_window_seconds") { Num(s, _) if s > 0.0 => (s / 60.0).to_int(); _ => sp.3 }
+        windows.push(make_window(quota_window_label(Some(mins), sp.1), quota_window_kind(Some(mins), sp.2), "", quota_percent(prop(w, "used_percent")), quota_at(prop(w, "reset_at")), Some(mins), ""))
+      }
+      _ => ()
+    }
+  }
+  let state = if windows.length() == 0 { "unavailable" } else { "ok" }
+  let detail = if windows.length() == 0 { Some(words.tr("station.quota.chatgptNoWindows", [])) } else { None }
+  let fs = make_quota(state, windows, detail, now)
+  let c = prop(body, "credits")
+  if c is Obj(_) {
+    let raw_has = (prop(c, "has_credits") is Bool(true)) || (prop(c, "hasCredits") is Bool(true))
+    let blocked_c = (prop(c, "overage_limit_reached") is Bool(true)) || (prop(c, "overageLimitReached") is Bool(true)) || (prop(body, "spend_control_reached") is Bool(true)) || field(body, "rate_limit_reached_type").trim() != ""
+    let bal = match prop(c, "balance") { Str(s) => base_codec::json_str(s); Num(n, _) => base_codec::json_str(n.to_string()); _ => base_codec::json_null() }
+    fs.push(("credits", base_codec::json_obj([("hasCredits", base_codec::json_bool(raw_has && !blocked_c)), ("unlimited", base_codec::json_bool(prop(c, "unlimited") is Bool(true))), ("balance", bal)])))
+    base_codec::json_obj_set(fs, "state", base_codec::json_str("ok"))
+    base_codec::json_obj_set(fs, "detail", base_codec::json_null())
+  }
+  let resets = prop(body, "rate_limit_reset_credits")
+  match prop(resets, "available_count") {
+    Num(n, _) if n.to_int() >= 0 => {
+      let cnt = n.to_int()
+      fs.push(("resetCount", base_codec::json_int(cnt)))
+      base_codec::json_obj_set(fs, "state", base_codec::json_str("ok"))
+      base_codec::json_obj_set(fs, "detail", base_codec::json_null())
+    }
+    _ => ()
+  }
+  let plan = field(body, "plan_type").trim()
+  if plan != "" { fs.push(("plan", base_codec::json_str(plan))) }
+  base_codec::json_obj(fs)
+}
+
+/// Runs the live quota probe for any profile across all runtimes (`station/src/accounts/quota.ts` `checkQuota`).
+pub fn check_quota_full(w : World, stop : host_runtime::CancelToken, data : String, profile : base_codec::Json) -> base_codec::Json {
+  let words = host_upkeep::config_lang(w, data)
+  let now = clock_now_ms(w)
+  let access = prop(profile, "access")
+  let kind = { let k = field(access, "kind"); if k == "" { "env" } else { k } }
+  let runtime = field(profile, "runtime")
+  let home = home_of_profile(data, profile)
+  let is_machine = prop(profile, "machine") is Bool(true)
+  let raw_key = field(access, "key").trim()
+
+  if kind == "opencode-go" {
+    let hdrs = [("authorization", "Bearer " + raw_key)]
+    match host_connects::http_request_cancel(w, stop, "GET", opencode_origin(w) + "/v1/usage", hdrs, "", 15000) {
+      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+        Ok(j) => return opencode_quota_of(j, now)
+        Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+      }
+      Ok((st, text, _)) => return quota_refused_saying("OpenCode Go ", st, text, words, now)
+      Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.unreachable", [])), now))
+    }
+  }
+
+  if kind == "api-provider" {
+    let provider = field(access, "provider")
+    if provider == "kimi-code" {
+      let key = if prop(access, "login") is Bool(true) {
+        match fs_read(w, home + "/kimi-code.token") { Ok(t) => t.trim(); Err(_) => "" }
+      } else { raw_key }
+      let base = env_get(w, "STILLFAIL_KIMI_API").unwrap_or("https://api.kimi.com/coding/v1")
+      let hdrs = [("authorization", "Bearer " + key), ("accept", "application/json")]
+      match host_connects::http_request_cancel(w, stop, "GET", base + "/usages", hdrs, "", 15000) {
+        Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+          Ok(j) => {
+            let has_limits = match prop(j, "limits") { Arr(a) => a.length() > 0; _ => false }
+            if (prop(j, "usage") is Null) && !has_limits {
+              return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.kimiNone", [])), now))
+            }
+            let ws = kimi_windows_of(j)
+            if ws.length() == 0 { return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.kimiNoWindows", [])), now)) }
+            return base_codec::json_obj(make_quota("ok", ws, None, now))
+          }
+          Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.kimiNoWindows", [])), now))
+        }
+        Ok((st, text, _)) => return quota_refused_saying("Kimi Code ", st, text, words, now)
+        Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.unreachable", [])), now))
+      }
+    }
+    if provider == "minimax-cn" && raw_key.starts_with("sk-cp") {
+      let url = env_get(w, "STILLFAIL_MINIMAX_QUOTA_URL").unwrap_or("https://www.minimaxi.com/v1/token_plan/remains")
+      match host_connects::http_request_cancel(w, stop, "GET", url, [("authorization", "Bearer " + raw_key), ("accept", "application/json")], "", 15000) {
+        Ok((st, body, _)) if st >= 200 && st < 300 => {
+          let ws = match base_codec::json_parse(body) { Ok(j) => minimax_windows_of(j); Err(_) => [] }
+          if ws.length() > 0 { return base_codec::json_obj(make_quota("ok", ws, None, now)) }
+        }
+        _ => ()
+      }
+      return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+    }
+    if provider == "zai-coding-cn" {
+      let url = env_get(w, "STILLFAIL_GLM_QUOTA_URL").unwrap_or("https://open.bigmodel.cn/api/monitor/usage/quota/limit")
+      match host_connects::http_request_cancel(w, stop, "GET", url, [("authorization", "Bearer " + raw_key), ("accept", "application/json")], "", 15000) {
+        Ok((st, body, _)) if st >= 200 && st < 300 => {
+          let ws = match base_codec::json_parse(body) { Ok(j) => glm_coding_windows_of(j); Err(_) => [] }
+          if ws.length() > 0 { return base_codec::json_obj(make_quota("ok", ws, None, now)) }
+        }
+        _ => ()
+      }
+      return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+    }
+    return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.payAsYouGo", [])), now))
+  }
+
+  if kind == "anthropic-api" { return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.payAsYouGo", [])), now)) }
+  if kind == "env" { return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.envUnsupported", [])), now)) }
+  if kind == "service" { return base_codec::json_obj(make_quota("unsupported", [], None, now)) }
+
+  if kind == "subscription" {
+    match runtime {
+      "cursor" => return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.cursorUnsupported", [])), now))
+      "devin" => return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.devinUnsupported", [])), now))
+      "agy" => return agy_quota_probe(w, stop, home, prop(profile, "directQuota") is Bool(true), words, now)
+      "kiro" => return kiro_quota_probe(w, stop, home, profile, words, now)
+      "grok" => return grok_quota_probe(w, stop, home, words, now)
+      "copilot" => {
+        let tok = match copilot_profile_token(w, home, profile) {
+          Some(t) => t
+          None => return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.profile.signedOut", [])), now))
+        }
+        let url = env_get(w, "STILLFAIL_COPILOT_USER_URL").unwrap_or("https://api.github.com/copilot_internal/user")
+        match host_connects::http_request_cancel(w, stop, "GET", url, [("authorization", "token " + tok), ("accept", "application/json"), ("user-agent", "stillfail-station")], "", 15000) {
+          Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+            Ok(j) => return copilot_quota_of(j, words, now)
+            Err(_) => return base_codec::json_obj(make_quota("unsupported", [], None, now))
+          }
+          Ok((st, text, _)) => return quota_refused_saying("GitHub Copilot", st, text, words, now)
+          Err(_) => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+        }
+      }
+      "claude" => {
+        // (renewed first where it runs out, and once more where the provider refuses it, under Claude Code's locks:
+        // quota.ts `claudeWithRefresh`, claude_oauth.pion)
+        let cred_dir = if is_machine { claude_machine_dir(w) } else { home }
+        let token = match claude_oauth_token(w, stop, cred_dir, is_machine, "", "") { Ok(t) => t; Err(_) => "" }
+        if token == "" { return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)) }
+        let ask_usage = fn(tok : String) {
+          let hdrs = [("authorization", "Bearer " + tok), ("anthropic-beta", "oauth-2025-04-20")]
+          host_connects::http_request_cancel(w, stop, "GET", anthropic_origin(w) + "/api/oauth/usage", hdrs, "", 15000)
+        }
+        let res1 = ask_usage(token)
+        let final_res = match res1 {
+          Ok((st, text, _)) if !quota_blocked(text) && claude_auth_status_code(st) && !(st == 403 && text.contains("oauth_scope_insufficient")) => {
+            match claude_oauth_token(w, stop, cred_dir, is_machine, token, "") {
+              Ok(renewed) => ask_usage(renewed)
+              Err(_) => res1
+            }
+          }
+          _ => res1
+        }
+        match final_res {
+          Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+            Ok(j) => return claude_usage_of(j, false, now)
+            Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+          }
+          Ok((403, text, _)) if text.contains("oauth_scope_insufficient") => return base_codec::json_obj(make_quota("unsupported", [], Some(words.tr("station.quota.claudeTokenUnsupported", [])), now))
+          Ok((st, text, _)) => {
+            if !quota_blocked(text) && claude_auth_status_code(st) {
+              let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+              fs.push(("signedOut", base_codec::json_bool(true)))
+              return base_codec::json_obj(fs)
+            }
+            return quota_refused_saying("Anthropic ", st, text, words, now)
+          }
+          Err(_) => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+        }
+      }
+      "codex" => {
+        let auth_file = if is_machine {
+          match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h + "/auth.json"; _ => env_get(w, "HOME").unwrap_or("") + "/.codex/auth.json" }
+        } else { home + "/auth.json" }
+        let auth = match disk_json(w, auth_file) { Ok(j) => j; Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.codexLogin", [])), now)) }
+        let toks = prop(auth, "tokens")
+        let access_tok = field(toks, "access_token")
+        if access_tok == "" { return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.codexLogin", [])), now)) }
+        let hdrs : Array[(String, String)] = [("authorization", "Bearer " + access_tok), ("user-agent", "codex_cli_rs")]
+        let aid = field(toks, "account_id")
+        if aid != "" { hdrs.push(("chatgpt-account-id", aid)) }
+        let base = env_get(w, "STILLFAIL_CHATGPT_API").unwrap_or("https://chatgpt.com")
+        match host_connects::http_request_cancel(w, stop, "GET", base + "/backend-api/wham/usage", hdrs, "", 15000) {
+          Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+            Ok(j) => return codex_usage_of(j, words, now)
+            Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.chatgptNoWindows", [])), now))
+          }
+          Ok((st, text, _)) => return quota_refused_saying("ChatGPT ", st, text, words, now)
+          Err(_) => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+        }
+      }
+      _ => ()
+    }
+  }
+
+  base_codec::json_obj(make_quota("unsupported", [], None, now))
+}
+
+fn quota_unanswered(detail : String, now : Int64) -> base_codec::Json {
+  let fs = make_quota("unavailable", [], Some(detail), now)
+  fs.push(("unanswered", base_codec::json_bool(true)))
+  base_codec::json_obj(fs)
+}
+
+fn grok_quota_probe(w : World, stop : host_runtime::CancelToken, home : String, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let grok_home = home + "/grok"
+  if !fs_exists(w, grok_home + "/auth.json") {
+    return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.profile.signedOut", [])), now))
+  }
+  let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"_x.ai/billing\",\"params\":{}}\n"
+  let sh_cmd = "printf '%s' " + shell_quote_single(reqs) + " | GROK_HOME=" + shell_quote_single(grok_home) + " grok agent --no-leader stdio 2>/dev/null"
+  let env_map : Map[String, String] = Map::new()
+  env_map.set("GROK_HOME", grok_home)
+  match run_status_cmd(w, stop, ["/bin/sh", "-c", sh_cmd], env_map, [], home) {
+    Some((_, out, _)) => {
+      for line in out.split("\n") {
+        let t = line.trim()
+        if t == "" || !t.starts_with("{") { continue }
+        match base_codec::json_parse(t) {
+          Ok(j) => match prop(j, "id") {
+            Num(n, _) if n == 2.0 => match prop(j, "result") {
+              Obj(rf) => return grok_quota_of(base_codec::json_obj(rf), words, now)
+              _ => ()
+            }
+            _ => ()
+          }
+          Err(_) => ()
+        }
+      }
+      quota_unanswered(words.tr("station.quota.planUnavailable", []), now)
+    }
+    None => quota_unanswered(words.tr("station.quota.unreachable", []), now)
+  }
+}
+
+fn shell_quote_single(s : String) -> String {
+  "'" + s.replace("'", "'\\''") + "'"
+}

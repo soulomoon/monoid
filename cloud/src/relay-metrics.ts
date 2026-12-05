@@ -35,7 +35,14 @@ export type Load = {
   load1?: number;
   /** When the relay's machine read these (seconds). */
   time?: number;
+  /**
+   * Its relay token checks (`access.signed_token`, docs/operations.md), since it started: connections with a valid one,
+   * with none, with one that did not verify, and those refused (enforcing). Absent where it does not check them.
+   */
+  tokens?: TokenCounts;
 };
+
+export type TokenCounts = { valid: number; missing: number; invalid: number; denied: number };
 
 export function relayLoad(text: string): Load {
   const value = (name: string) => Number(new RegExp(`^${name} (\\S+)$`, "m").exec(text)?.[1] ?? NaN);
@@ -50,6 +57,10 @@ export function relayLoad(text: string): Load {
     accepts: counters.accepts,
     disconnects: counters.disconnects,
   };
+  // (an iroh-relay from before them says none of these lines: no `tokens` then)
+  if (/^relayserver_access_token_valid_total /m.test(text)) {
+    load.tokens = { valid: counter("access_token_valid"), missing: counter("access_token_missing"), invalid: counter("access_token_invalid"), denied: counter("access_token_denied") };
+  }
   for (const key of ["rx", "tx", "load1", "time"] as const) {
     const v = value(`node_${key}`);
     if (Number.isFinite(v) && v >= 0) load[key] = v;

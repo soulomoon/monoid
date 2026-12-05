@@ -1,5 +1,5 @@
-// A chat's messages as the Router reads a Task (`outflowMessages`), by the MoonBit reader (station/mb
-// src/readops/outflow.mbt; read/pool.ts MOVED) as the worker reads them, on the same data: a long chat of messages,
+// A chat's messages as the Router reads a Task (`outflowMessages`), by the reader (stillfail-pion
+// read/pool.ts MOVED) as the worker reads them, on the same data: a long chat of messages,
 // edits and letters, entries or messages alone, after a message, limits past their bounds; who wrote each as the names
 // books know them (a Slack connect's, a Feishu one's, another station's, someone unknown, the page's, a cloud person);
 // a chat of another workspace, one with no members, one not there; before and after the letters' page lookup is prepared.
@@ -8,15 +8,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { pageLetterStep } from "./reference/backfill/page-letter-index.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads a chat's messages for the Router as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a chat's messages for the Router as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-outflow-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [

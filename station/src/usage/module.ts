@@ -3,15 +3,14 @@
 // way it is shown is added up from that record: a chat's execution details and agent card (told as more is recorded,
 // on its live stream and in its session's summary, `usage`) and the usage page (GET /usage).
 import { Clock, Effect, Layer } from "effect";
-import { MbBackfill, type MbBackfillSelection } from "../read/mb-reader.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
+import { MbBackfill } from "../read/mb-reader.ts";
 import { wall } from "../ops/fibers.ts";
 import { usageRoutes } from "../api/routes/usage.ts";
 import { usageNow } from "../read/usage.ts";
 import { Agents } from "../sessions/agents.ts";
 import { hubConfig } from "../sessions/config.ts";
 import type { LiveHub } from "../sessions/live.ts";
-import { Parts, Paths, Previous, ReaderConfig, Readers, StationConfig, Store } from "../services.ts";
+import { Parts, Paths, Previous, Readers, StationConfig, Store } from "../services.ts";
 import { log } from "../ops/log.ts";
 import type { Store as StationStore } from "../store/store.ts";
 import { giveBackfill, takeBackfill } from "../store/backfill.ts";
@@ -85,9 +84,9 @@ function tryStopUsageIndexes(store: StationStore): boolean {
 }
 
 /// An older station reads and writes the old statistics during handover. Stop their writers only after it actually
-/// exits, then free them and take in the calls from before the quarters (store/usage-15m.ts). `binary`: the MoonBit
+/// exits, then free them and take in the calls from before the quarters (store/usage-15m.ts). `binary`: the reader's
 /// program, a test's own where it gives one. True once all of it is done.
-export function retireAfterPrevious(store: StationStore, exited: Promise<void>, binary?: string, readers?: () => ReaderSelectConfig) {
+export function retireAfterPrevious(store: StationStore, exited: Promise<void>, binary?: string) {
   let stopped = false;
   return Effect.gen(function* () {
     yield* Effect.tryPromise({ try: () => exited, catch: (error) => error });
@@ -101,8 +100,8 @@ export function retireAfterPrevious(store: StationStore, exited: Promise<void>, 
       if (usageIndexesLeft(store.db) || usage15mSince(store.db) !== null) log.warn("usage", "the usage retirement requires a file-backed store");
       return true;
     }
-    // (by the MoonBit builder, station/mb's src/usagefill: a step at a time, the permit taken for each)
-    yield* retireByProgram(store, { mode: "usage-retire", options: { binary, config: readers, logAt: "readers" } }, path);
+    // (by the reader's builder, stillfail-pion: a step at a time, the permit taken for each)
+    yield* retireByProgram(store, binary, path);
     return true;
   }).pipe(Effect.catch((error) => Effect.sync(() => {
     log.warn("usage", stopped ? "the old usage statistics could not be removed" : "the old usage statistics' writers could not be stopped", { error: (error as Error).message });
@@ -110,11 +109,11 @@ export function retireAfterPrevious(store: StationStore, exited: Promise<void>, 
   })));
 }
 
-/// The usage retirement by the MoonBit program (`--builder usage-retire`): the retired statistics freed, then the old
+/// The usage retirement by the reader (`--builder usage-retire`): the retired statistics freed, then the old
 /// calls taken in, newest first, with at most about a tenth of the time going to them; pages open read again once old
 /// days came in. Owned by `acquireUseRelease` so interrupting the fiber on shutdown terminates and reaps the child
 /// process before the scope closes.
-function retireByProgram(store: StationStore, mb: string | MbBackfillSelection, path: string) {
+function retireByProgram(store: StationStore, mb: string | undefined, path: string) {
   return Effect.acquireUseRelease(
     Effect.try({
       try: () => {
@@ -188,10 +187,10 @@ function retireByProgram(store: StationStore, mb: string | MbBackfillSelection, 
 }
 
 /// Retry temporary installation or cleanup failures after stopping the old writers.
-export function retireUntilComplete(store: StationStore, exited: Promise<void>, binary?: string, readers?: () => ReaderSelectConfig) {
+export function retireUntilComplete(store: StationStore, exited: Promise<void>, binary?: string) {
   return Effect.gen(function* () {
     let retryMs = 250;
-    while (!(yield* retireAfterPrevious(store, exited, binary, readers))) {
+    while (!(yield* retireAfterPrevious(store, exited, binary))) {
       yield* Effect.sleep(retryMs);
       retryMs = Math.min(retryMs * 2, 30_000);
     }
@@ -246,16 +245,15 @@ export const UsageLive = Layer.effectDiscard(
     const config = yield* StationConfig;
     const { hub } = yield* Agents;
     const previous = yield* Previous;
-    const readerConfig = yield* ReaderConfig;
     const readers = yield* Readers;
-    yield* Effect.forkScoped(retireUntilComplete(store, previous.exited, undefined, readerConfig).pipe(Effect.provideService(Clock.Clock, hub.clock)));
+    yield* Effect.forkScoped(retireUntilComplete(store, previous.exited).pipe(Effect.provideService(Clock.Clock, hub.clock)));
     yield* Effect.acquireRelease(
       Effect.sync(() => drainUsageChats(store, previous.exited)),
       (drain) => Effect.sync(() => drain.stop()),
     );
     const usage = yield* Effect.acquireRelease(
       Effect.sync(() => new UsageCounter({
-        store, config: () => ({ dataDir: data, profiles: hubConfig(config.raw(), data).profiles }), clock: hub.clock, readers: readerConfig,
+        store, config: () => ({ dataDir: data, profiles: hubConfig(config.raw(), data).profiles }), clock: hub.clock,
       })),
       (u) => Effect.promise(() => u.stop()),
     );

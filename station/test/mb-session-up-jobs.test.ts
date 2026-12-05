@@ -1,4 +1,4 @@
-// The MoonBit builder of the sessions' up jobs (station/mb, src/upjobs) prepares a session's old jobs as
+// The reader's builder of the sessions' up jobs (stillfail-pion) prepares a session's old jobs as
 // `sessionUpJobsStep` does, the station-wide lookup's as `workspaceUpJobsStep` and an own chat's first member as
 // `jobNameFirstStep`: the same data, batch by batch, give the same answers and the same tables.
 import assert from "node:assert/strict";
@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { SessionUpJobsBuilder } from "../src/read/session-up-jobs-builder.ts";
 import { WorkspaceUpJobsBuilder } from "../src/read/workspace-up-jobs-builder.ts";
 import { jobNameFirstStep } from "./reference/backfill/job-name-first.ts";
@@ -14,7 +14,7 @@ import { installSessionUpJobs, sessionUpJobsReady, sessionUpJobsStep } from "./r
 import { installWorkspaceUpJobs, workspaceUpJobsReady, workspaceUpJobsStep } from "./reference/backfill/workspace-up-jobs.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose jobs are from before their index: 900 of one session's, running, exited with a port
 /// (a service) or exited, some gone again; a few of another's; the index installed over them, nothing prepared.
@@ -42,8 +42,8 @@ function tables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder prepares a session's old jobs batch by batch as sessionUpJobsStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder prepares a session's old jobs batch by batch as sessionUpJobsStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "session-up-jobs", "--db", mb.path]);
   try {
@@ -120,7 +120,7 @@ function workspaceTables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder copies the old up jobs into the station-wide lookup batch by batch as workspaceUpJobsStep does", async () => {
+test("the reader's builder copies the old up jobs into the station-wide lookup batch by batch as workspaceUpJobsStep does", async () => {
   assert.notEqual(binary, null);
   const ts = oldWorkspace(), mb = oldWorkspace();
   const builder = new MbProcess(binary!, ["--builder", "workspace-up-jobs", "--db", mb.path]);
@@ -178,7 +178,7 @@ function oldMembers() {
 const membersTable = (store: Store) =>
   JSON.stringify(store.db.prepare("SELECT owner, thread, best, after_session, through_session, restart, ready FROM job_name_first ORDER BY owner").all());
 
-test("the MoonBit builder prepares an own chat's first member batch by batch as jobNameFirstStep does", async () => {
+test("the reader's builder prepares an own chat's first member batch by batch as jobNameFirstStep does", async () => {
   assert.notEqual(binary, null);
   const ts = oldMembers(), mb = oldMembers();
   const builder = new MbProcess(binary!, ["--builder", "session-up-jobs", "--db", mb.path]);

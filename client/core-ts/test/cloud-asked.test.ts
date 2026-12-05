@@ -285,6 +285,8 @@ test("which of an operator's lists a write changes", async () => {
   assert.deepEqual(adminListsForWrite("/v1/admin/me"), []);
   assert.deepEqual(adminListsForWrite("/v1/admin/keys"), []);
   assert.deepEqual(adminListsForWrite("/v1/admin/keys/ak_1/revoke"), []);
+  assert.deepEqual(adminListsForWrite("/v1/admin/hub"), []);
+  assert.deepEqual(adminListsForWrite("/v1/admin/hub/rotate-key"), []);
   assert.deepEqual(adminListsForWrite("/v1/admin/feedback/F1/status"), ["feedback"]);
   assert.deepEqual(adminListsForWrite("/v1/admin/invite-codes"), ["invite-codes"]);
   assert.deepEqual(adminListsForWrite("/v1/admin/pending/remove"), ["users", "workspaces"]);

@@ -1,4 +1,4 @@
-// The MoonBit builder of the search's candidate scopes (station/mb, src/searchscope) installs them and prepares their
+// The reader's builder of the search's candidate scopes (stillfail-pion) installs them and prepares their
 // old state as `SearchScopePreparation` does: on the same store, changed the same way between steps (sessions moving
 // workspace, memberships added and removed, chats gone, keys with a NUL or not plain ASCII, members of no session), the
 // same answers step by step and the same tables and schema.
@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { SearchScopeBuilder } from "../src/search/scope-builder.ts";
 import { SearchScopePreparation } from "./reference/search-scope-prepare.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A store from before the scopes: 300 chats, 200 sessions in three workspaces and none, members of each.
 function old() {
@@ -59,7 +59,7 @@ function change(f: ReturnType<typeof old>, at: number) {
   if (at === 13) store.db.prepare("DELETE FROM sessions WHERE key = ?").run(key(7));
 }
 
-test("the MoonBit builder prepares the search scopes as the TypeScript steps do", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader's builder prepares the search scopes as the TypeScript steps do", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "search-scope", "--db", mb.path]);
   try {
@@ -85,7 +85,7 @@ test("the MoonBit builder prepares the search scopes as the TypeScript steps do"
   }
 });
 
-test("the station's search scope builder finishes by the MoonBit program", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the station's search scope builder finishes by the reader", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const f = old();
   const builder = new SearchScopeBuilder(f.path, {});
   try {

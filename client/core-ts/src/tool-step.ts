@@ -316,7 +316,8 @@ function inferRecipientFromSummary(summary: string | undefined): string | undefi
 export function resolveDispatchTarget(
   name: string,
   a: Args,
-  summary?: string,
+  summary: string | undefined,
+  say: Say,
 ): { target?: string; targetId?: string } {
   const nonGenericType = (v: unknown): string | undefined => {
     const s = str(v)?.trim();
@@ -368,7 +369,7 @@ export function resolveDispatchTarget(
     name === "chat_create" ||
     rawCandidate.includes("/chats/") ||
     /^c-[0-9a-f]{8,}/i.test(rawCandidate.trim());
-  const fallback = isChat ? (name === "chat_create" ? "新对话" : "其他对话") : "子 Agent";
+  const fallback = isChat ? (name === "chat_create" ? say("web-main.newChat.title") : say("web-main.tool.otherChat")) : say("web-main.tool.subagent");
   return {
     target: inferred ?? fallback,
     targetId: rawId ?? rawCandidate,
@@ -409,7 +410,7 @@ function fields(a: Args, skip: string[], say: Say, resolvedTarget?: string): Too
       if (typeof v === "string") {
         const displayVal =
           ID_FIELD_KEYS.has(k) && isOpaqueId(v)
-            ? resolvedTarget ?? (/\/chats\/|^c-[0-9a-f]{8,}/i.test(v.trim()) ? "其他对话" : "子 Agent")
+            ? resolvedTarget ?? (/\/chats\/|^c-[0-9a-f]{8,}/i.test(v.trim()) ? say("web-main.tool.otherChat") : say("web-main.tool.subagent"))
             : v;
         const long = isLongFieldText(k, displayVal);
         return long
@@ -476,7 +477,7 @@ export function toolCall(name: string, call: string, said: boolean, say: Say): T
       str(a.Role) ??
       str(a.role) ??
       str(a.title);
-    const { target, targetId } = resolveDispatchTarget(name, a, summary);
+    const { target, targetId } = resolveDispatchTarget(name, a, summary, say);
     const consumed = [
       ...skip,
       "_target",
@@ -686,7 +687,7 @@ export function toolResult(name: string, call: string, result: string, failed: b
     }
   }
   const resolvedTarget = isArgs(args)
-    ? resolveDispatchTarget(name, args, str(args.summary) ?? str(args.description) ?? str(args.Role) ?? str(args.title)).target
+    ? resolveDispatchTarget(name, args, str(args.summary) ?? str(args.description) ?? str(args.Role) ?? str(args.title), say).target
     : undefined;
   const parsed = failed ? undefined : parse(unwrapped);
   if (parsed !== undefined) {

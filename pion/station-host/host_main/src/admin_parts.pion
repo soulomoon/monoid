@@ -1,0 +1,729 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "host_vault"
+import "http"
+import "json"
+import "proc"
+import "sql_db"
+import "station_common"
+import "station_store"
+import "station_sys"
+
+fn parts_json_ok(v : base_codec::Json) -> host_http::Reply {
+  host_http::Reply::{ status: 200, body: base_codec::json_stringify(v) }
+}
+
+fn parts_err(code : Int, msg : String) -> host_http::Reply {
+  host_http::Reply::{
+    status: code,
+    body: base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])),
+  }
+}
+
+fn parts_read_json(w : World, path : String) -> Option[base_codec::Json] {
+  match fs_read(w, path) {
+    Ok(text) => match base_codec::json_parse(text) { Ok(v) => Some(v); Err(_) => None }
+    Err(_) => None
+  }
+}
+
+fn parts_home_ws(w : World, data : String) -> String {
+  match parts_read_json(w, data + "/mesh/cloud.json") {
+    Some(c) => station_common::json_str_field(c, "workspace").unwrap_or("")
+    None => ""
+  }
+}
+
+fn redact_profile(p : base_codec::Json, status : Option[base_codec::Json]) -> base_codec::Json {
+  let fields = match p { Obj(fs) => fs; _ => return p }
+  let out : Array[(String, base_codec::Json)] = []
+  for pair in fields {
+    let (k, v) = pair
+    if k == "key" || k == "apiKey" || k == "token" || k == "secret" { continue }
+    if k == "access" {
+      match v {
+        Obj(afs) => {
+          let aout : Array[(String, base_codec::Json)] = []
+          for ap in afs {
+            let (ak, av) = ap
+            if ak == "key" || ak == "apiKey" || ak == "token" || ak == "secret" { continue }
+            aout.push((ak, av))
+          }
+          out.push((k, base_codec::json_obj(aout)))
+        }
+        _ => out.push((k, v))
+      }
+      continue
+    }
+    if k == "env" { continue }
+    out.push((k, v))
+  }
+  match status {
+    Some(st) => out.push(("check", st))
+    None => ()
+  }
+  base_codec::json_obj(out)
+}
+
+fn read_profile_status_map(data : String) -> Map[String, base_codec::Json] {
+  let map : Map[String, base_codec::Json] = Map::new()
+  match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(db) => {
+      match db.all("SELECT profile, check_json FROM profile_status", []) {
+        Ok(rows) => {
+          for r in rows {
+            let id = match r.get("profile") { Some(Str(s)) => s; _ => "" }
+            let raw = match r.get("check_json") { Some(Str(s)) => s; _ => "" }
+            if id != "" && raw != "" {
+              match base_codec::json_parse(raw) { Ok(j) => map.set(id, j); Err(_) => () }
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      db.close()
+    }
+    Err(_) => ()
+  }
+  map
+}
+
+fn save_profile_check(data : String, id : String, check : base_codec::Json, now : Int64) -> Unit {
+  match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(db) => {
+      let _ = db.run(
+        "INSERT INTO profile_status(profile, check_json, checked_at) VALUES(?1, ?2, ?3) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json, checked_at=excluded.checked_at",
+        [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(check)), base_codec::json_int64(now)],
+      )
+      db.close()
+    }
+    Err(_) => ()
+  }
+}
+
+fn check_anthropic_profile(w : World, key : String) -> (String, Array[String]) {
+  let base = env_get(w, "STILLFAIL_ANTHROPIC_API").unwrap_or("https://api.anthropic.com")
+  let url = base + "/v1/models"
+  let hdr = "x-api-key: " + key + "\nanthropic-version: 2023-06-01"
+  let len = ptr_alloc(4L)
+  let code = ptr_alloc(4L)
+  ptr_write_i32(len, 0L, 0)
+  ptr_write_i32(code, 0L, 0)
+  let p = host_cli_http(url.as_cstr(), hdr.as_cstr(), "".as_cstr(), len, code)
+  let status = ptr_read_i32(code, 0L)
+  let n = ptr_read_i32(len, 0L)
+  let text = if ptr_is_null(p) { "" } else { let s = bytes_from_ptr(p, n).to_string(); ptr_free(p); s }
+  ptr_free(len)
+  ptr_free(code)
+  if status != 200 || text == "" { return ("failed", []) }
+  let models : Array[String] = []
+  match base_codec::json_parse(text) {
+    Ok(j) => match base_codec::json_get(j, "data") {
+      Some(Arr(items)) => {
+        for item in items {
+          match station_common::json_str_field(item, "id") {
+            Some(mid) if mid != "" => models.push(mid)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    _ => return ("failed", [])
+  }
+  ("ok", models)
+}
+
+fn read_acp_line(w : World, child : proc::Child, buf : Array[String]) -> Option[String] {
+  let end = clock_monotonic_us() + 10000000L
+  while clock_monotonic_us() < end {
+    let cur = buf[0]
+    let nl = cur.index_of("\n")
+    if nl >= 0 {
+      let line = cur.slice(0, nl).trim()
+      buf[0] = cur.slice(nl + 1, cur.length())
+      if line != "" { return Some(line) }
+      continue
+    }
+    match proc::child_read_stdout_timeout(w, child, 8192, 500) {
+      Ok(Data(bytes)) => buf[0] = buf[0] + bytes.to_string()
+      Ok(Timeout) => ()
+      _ => break
+    }
+  }
+  None
+}
+
+fn check_vertex_agy_profile(w : World, data : String, profile : base_codec::Json) -> (String, Array[String]) {
+  let raw_home = station_common::json_str_field(profile, "home").unwrap_or("")
+  if raw_home == "" { return ("failed", []) }
+  let home = if raw_home.starts_with("/") { raw_home } else { data + "/" + raw_home }
+  let access = base_codec::json_get(profile, "access").unwrap_or(base_codec::json_null())
+  let key_text = station_common::json_str_field(access, "key").unwrap_or("")
+  if key_text == "" { return ("failed", []) }
+  let project_id = match base_codec::json_parse(key_text) {
+    Ok(kj) => station_common::json_str_field(kj, "project_id").unwrap_or("")
+    Err(_) => ""
+  }
+  let agy_dir = home + "/agy"
+  if !fs_mkdir_p(w, agy_dir) { return ("failed", []) }
+  let creds_path = agy_dir + "/vertex-credentials.json"
+  if !station_sys::write_file_atomic(creds_path, key_text.to_bytes()) { return ("failed", []) }
+
+  let env : Map[String, String] = Map::new()
+  for entry in station_sys::env_all() {
+    let eq = entry.index_of("=")
+    if eq > 0 { env.set(entry.slice(0, eq), entry.slice(eq + 1, entry.length())) }
+  }
+  env.set("AGY_ADC_AUTH", "1")
+  if project_id != "" { env.set("GOOGLE_CLOUD_PROJECT", project_id) }
+  env.set("GOOGLE_APPLICATION_CREDENTIALS", creds_path)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: home, env_set: env, clear_env: true }
+  let models : Array[String] = []
+  let ok = match host_runtime::with_child(w, ["agy", "acp"], opts, fn(child : proc::Child) -> Result[Unit, String] {
+    let buf : Array[String] = [""]
+    let _ = proc::child_write_stdin_str(w, child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")?
+    let _ = read_acp_line(w, child, buf)
+    let _ = proc::child_write_stdin_str(w, child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":\"agent-platform\"}}\n")?
+    let _ = read_acp_line(w, child, buf)
+    let _ = proc::child_write_stdin_str(w, child, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"" + home + "\"}}\n")?
+    match read_acp_line(w, child, buf) {
+      Some(line) => match base_codec::json_parse(line) {
+        Ok(resp) => match base_codec::json_get(resp, "result") {
+          Some(res) => match base_codec::json_get(res, "models") {
+            Some(ms) => match base_codec::json_get(ms, "availableModels") {
+              Some(Arr(arr)) => {
+                for item in arr {
+                  match station_common::json_str_field(item, "modelId") {
+                    Some(mid) if mid != "" => models.push(mid)
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+        _ => ()
+      }
+      None => ()
+    }
+    Ok(())
+  }) {
+    Ok(_) => models.length() > 0
+    Err(_) => false
+  }
+  (if ok { "ok" } else { "failed" }, models)
+}
+
+fn claude_token_reply(w : World, creds_path : String, rejected : String) -> host_http::Reply {
+  let j = match parts_read_json(w, creds_path) {
+    Some(v) => v
+    None => return host_http::Reply::{
+      status: 400,
+      body: base_codec::json_stringify(base_codec::json_obj([
+        ("kind", base_codec::json_str("RenewRefused")),
+        ("error", base_codec::json_str("missing Claude credentials")),
+      ])),
+    }
+  }
+  let oauth = base_codec::json_get(j, "claudeAiOauth").unwrap_or(base_codec::json_null())
+  let token = station_common::json_str_field(oauth, "accessToken").unwrap_or("")
+  let refresh = station_common::json_str_field(oauth, "refreshToken").unwrap_or("")
+  if token == "" || (rejected != "" && rejected == token && refresh == "") {
+    return host_http::Reply::{
+      status: 400,
+      body: base_codec::json_stringify(base_codec::json_obj([
+        ("kind", base_codec::json_str("RenewRefused")),
+        ("error", base_codec::json_str("Claude credential rejected and cannot be renewed without a refresh token")),
+      ])),
+    }
+  }
+  parts_json_ok(base_codec::json_obj([("token", base_codec::json_str(token))]))
+}
+
+fn compute_profile_fp(w : World, data : String, profile : base_codec::Json) -> String {
+  let raw_home = station_common::json_str_field(profile, "home").unwrap_or("")
+  let home = if raw_home.starts_with("/") { raw_home } else { data + "/" + raw_home }
+  let toml = fs_read(w, home + "/config.toml").unwrap_or("")
+  let env_s = match base_codec::json_get(profile, "env") { Some(v) => base_codec::json_stringify(v); None => "" }
+  crypto::sha256_hex((toml + "\n" + env_s).to_bytes())
+}
+
+fn validate_config_put(cfg : base_codec::Json) -> Result[Unit, String] {
+  match cfg { Obj(_) => (); _ => return Err("config must be an object") }
+  match base_codec::json_get(cfg, "tools") {
+    Some(tools) => match base_codec::json_get(tools, "access") {
+      Some(Str(v)) if v == "all" || v == "none" || v == "read" || v == "write" => ()
+      Some(Null) | None => ()
+      _ => return Err("invalid tools.access value")
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+fn register_admin_parts(
+  w : World,
+  routes : host_http::Routes,
+  data : String,
+  assets : String,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  stop : host_runtime::CancelToken,
+  pool : AdminPool,
+  local_admin : Bool,
+  parts : Bool,
+  plane : host_mesh::PlaneInbox,
+  share : Option[host_upkeep::ShareHandle] = None,
+) -> Unit {
+  let fp_cache : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let _ = stop
+
+  let handle_get_search = fn(req : host_http::Request) -> host_http::Handler {
+    let q = req.params.get("q").unwrap_or("").trim()
+    let kinds_raw = req.params.get("kinds").unwrap_or("").trim()
+    let has_kinds = kinds_raw != ""
+    let kinds : ImmArray[String] = if has_kinds { kinds_raw.split(",").to_imm() } else { [] }
+    let limit = match req.params.get("limit") { Some(s) => base_codec::parse_int64_str(s).unwrap_or(5L).to_int(); None => 5 }
+    let offset = match req.params.get("offset") { Some(s) => base_codec::parse_int64_str(s).unwrap_or(0L).to_int(); None => 0 }
+    let archived : Option[Bool] = match req.params.get("archived") {
+      Some("1") | Some("true") => Some(true)
+      Some("0") | Some("false") => Some(false)
+      _ => None
+    }
+    let home = parts_home_ws(w, data)
+    let viewer = host_upkeep::UpkeepViewer::{ workspace: home, home: true, scopes: ["write"], email: "", lang: "", manage: true }
+    let sreq = AdminSearchReq::{ query: q, viewer: viewer, kinds: kinds, has_kinds: has_kinds, limit: limit, offset: offset, archived: archived, typist: "", again: false }
+    host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::Search(sreq, done), done)
+    })
+  }
+
+  if local_admin {
+    routes.get("/admin-api/search", host_http::Route::Handle(handle_get_search))
+  }
+  if !parts { return }
+
+  routes.get("/parts/route/search", host_http::Route::Handle(handle_get_search))
+
+  routes.add("POST", "/parts/ask/search.query", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Later(fn(body : json::JsonValue, done : host_http::Pending) -> Unit {
+      let arr = match base_codec::json_parse(json::stringify(body)) {
+        Ok(Arr(xs)) => xs
+        _ => {
+          let _ = done.send(parts_err(400, "invalid search.query args"))
+          return
+        }
+      }
+      let q = if arr.length() >= 1 { match arr[0] { Str(s) => s; _ => "" } } else { "" }
+      let asker = if arr.length() >= 2 { arr[1] } else { base_codec::json_obj([]) }
+      let opts = if arr.length() >= 3 { arr[2] } else { base_codec::json_obj([]) }
+      let ws = station_common::json_str_field(asker, "workspace").unwrap_or(parts_home_ws(w, data))
+      let is_home = station_common::json_bool_field(asker, "home").unwrap_or(true)
+      let scopes : Array[String] = []
+      match base_codec::json_get(asker, "scopes") {
+        Some(Arr(xs)) => { for x in xs { match x { Str(s) => scopes.push(s); _ => () } } }
+        _ => ()
+      }
+      let typist = station_common::json_str_field(asker, "typist").unwrap_or("")
+      let again = station_common::json_bool_field(asker, "again").unwrap_or(false)
+      let (has_kinds, kinds) : (Bool, ImmArray[String]) = match base_codec::json_get(opts, "kinds") {
+        Some(Arr(xs)) => {
+          let ks : Array[String] = []
+          for x in xs { match x { Str(s) => ks.push(s); _ => () } }
+          (true, ks.to_imm())
+        }
+        _ => (false, [])
+      }
+      let limit = match base_codec::json_get(opts, "limit") { Some(Num(d, _)) => d.to_int(); _ => 5 }
+      let offset = match base_codec::json_get(opts, "offset") { Some(Num(d, _)) => d.to_int(); _ => 0 }
+      let archived = station_common::json_bool_field(opts, "archived")
+      let viewer = host_upkeep::UpkeepViewer::{ workspace: ws, home: is_home, scopes: scopes.to_imm(), email: "", lang: "", manage: false }
+      let sreq = AdminSearchReq::{ query: q, viewer: viewer, kinds: kinds, has_kinds: has_kinds, limit: limit, offset: offset, archived: archived, typist: typist, again: again }
+      submit_or_503(pool, AdminTask::Search(sreq, done), done)
+    })
+  }))
+
+  routes.get("/parts/route/profiles", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    let statuses = read_profile_status_map(data)
+    let out : Array[base_codec::Json] = []
+    match parts_read_json(w, data + "/config.json") {
+      Some(cfg) => match base_codec::json_get(cfg, "profiles") {
+        Some(Arr(ps)) => {
+          for p in ps {
+            let pid = station_common::json_str_field(p, "id").unwrap_or("")
+            out.push(redact_profile(p, statuses.get(pid)))
+          }
+        }
+        _ => ()
+      }
+      None => ()
+    }
+    host_http::Handler::Respond(parts_json_ok(base_codec::json_arr(out)))
+  }))
+
+  routes.pattern("POST", "/parts/route/profiles/:id/check", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let id = http::url_decode(req.path.split("/")[4].replace("+", "%2B"))
+    host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::CheckProfile(id, done), done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/config.put", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let parsed = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+      match validate_config_put(parsed) {
+        Err(e) => return parts_err(400, e)
+        Ok(_) => ()
+      }
+      // (written whole in config.json's turn: no other writer of this process loses its change meanwhile)
+      let whole = match parsed { Obj(f) => f; _ => return parts_err(400, "invalid config") }
+      let written = host_upkeep::update_config(w, data, fn(cfg : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        cfg.clear()
+        for kv in whole { cfg.push(kv) }
+        Ok(true)
+      })
+      if written.is_err() {
+        return parts_err(500, "cannot write config.json")
+      }
+      // (what is shared may have changed with it: the share actor brings it in line)
+      match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Changed) }; None => () }
+      parts_json_ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/accounts.state", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::AccountsState(done), done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/accounts.claudeToken", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+      let prof = base_codec::json_get(j, "profile").unwrap_or(base_codec::json_null())
+      let raw_home = station_common::json_str_field(prof, "home").unwrap_or("")
+      let home = if raw_home.starts_with("/") { raw_home } else { data + "/" + raw_home }
+      let rejected = station_common::json_str_field(j, "rejected").unwrap_or("")
+      claude_token_reply(w, home + "/.credentials.json", rejected)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/accounts.machineToken", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+      let rejected = station_common::json_str_field(j, "rejected").unwrap_or("")
+      let home = env_get(w, "HOME").unwrap_or("")
+      claude_token_reply(w, home + "/.claude/.credentials.json", rejected)
+    })
+  }))
+
+  routes.add("POST", "/parts/hub/decision.fingerprint", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let prof = arr[0]
+      let pid = station_common::json_str_field(prof, "id").unwrap_or("")
+      let m = fp_cache.lock()
+      let cached = m.get(pid)
+      fp_cache.unlock()
+      match cached {
+        Some(fp) => parts_json_ok(base_codec::json_str(fp))
+        None => {
+          let fp = compute_profile_fp(w, data, prof)
+          let m2 = fp_cache.lock()
+          m2.set(pid, fp)
+          fp_cache.unlock()
+          parts_json_ok(base_codec::json_str(fp))
+        }
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/hub/decision.discover", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let prof = arr[0]
+      let pid = station_common::json_str_field(prof, "id").unwrap_or("")
+      let fp = compute_profile_fp(w, data, prof)
+      let m = fp_cache.lock()
+      m.set(pid, fp)
+      fp_cache.unlock()
+      parts_json_ok(base_codec::json_obj([("fingerprint", base_codec::json_str(fp))]))
+    })
+  }))
+
+  routes.add("POST", "/parts/hub/newSession", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let opts = arr[0]
+      let lang = if arr.length() >= 2 { match arr[1] { Str(s) => s; _ => "en" } } else { "en" }
+      let pid = station_common::json_str_field(opts, "profile").unwrap_or("")
+      let runtime = station_common::json_str_field(opts, "runtime").unwrap_or("claude")
+      let model = station_common::json_str_field(opts, "model").unwrap_or("")
+      let created_by = station_common::json_str_field(opts, "createdBy").unwrap_or("u1")
+      let mut found_prof : Option[base_codec::Json] = None
+      match parts_read_json(w, data + "/config.json") {
+        Some(cfg) => match base_codec::json_get(cfg, "profiles") {
+          Some(Arr(ps)) => {
+            for p in ps {
+              if station_common::json_str_field(p, "id") == Some(pid) { found_prof = Some(p); break }
+            }
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      let prof = match found_prof { Some(p) => p; None => return parts_err(400, "unknown profile: " + pid) }
+      let pname = station_common::json_str_field(prof, "name").unwrap_or(pid)
+      if model != "" {
+        let allowed : Array[String] = []
+        match base_codec::json_get(prof, "models") {
+          Some(Arr(ms)) => { for m in ms { match m { Str(s) => allowed.push(s); _ => () } } }
+          _ => ()
+        }
+        let statuses = read_profile_status_map(data)
+        match statuses.get(pid) {
+          Some(st) => match base_codec::json_get(st, "models") {
+            Some(Arr(ms)) => { for m in ms { match m { Str(s) => allowed.push(s); _ => () } } }
+            _ => ()
+          }
+          None => ()
+        }
+        if !allowed.contains(model) {
+          let msg = if lang.starts_with("zh") {
+            "「" + pname + "」无法运行 " + model
+          } else {
+            pname + " cannot run " + model
+          }
+          return parts_err(400, msg)
+        }
+      }
+      let now = clock_now_ms(w)
+      let sid_rand = match station_sys::random_hex(8) {
+        Ok(s) => s
+        Err(e) => return parts_err(500, "cannot generate session id: " + e)
+      }
+      let tok = match station_sys::random_hex(16) {
+        Ok(s) => s
+        Err(e) => return parts_err(500, "cannot generate session token: " + e)
+      }
+      let sid = "chat:c-" + sid_rand
+      let ws_dir = data + "/sessions/chat/" + sid.slice(5, sid.length()) + "/workspace"
+      if !fs_mkdir_p(w, ws_dir) {
+        return parts_err(500, "cannot create session workspace")
+      }
+      match sql_db::Db::attach(data + "/stillfail.db") {
+        Ok(db) => {
+          let ins = db.run(
+            "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES(?1,'ember',?1,'',?2,?3,?4,?5,?6,?7,?8,?8)",
+            [base_codec::json_str(sid), base_codec::json_str(created_by), base_codec::json_str(runtime), base_codec::json_str(pid), base_codec::json_str(model), base_codec::json_str(ws_dir), base_codec::json_str(tok), base_codec::json_int64(now)],
+          )
+          db.close()
+          match ins {
+            Ok(_) => ()
+            Err(e) => return parts_err(500, e.message)
+          }
+        }
+        Err(e) => return parts_err(500, e.message)
+      }
+      parts_json_ok(base_codec::json_arr([base_codec::json_str(sid), base_codec::json_null()]))
+    })
+  }))
+
+  // ── Memory, Share, Skill Peer, Remote Describe, and Jobs-Ask Parts Routes ──
+  routes.add("POST", "/parts/ask/share.state", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::ShareState(share, done), done)
+    })
+  }))
+
+  routes.add("POST", "/parts/peer/share.status", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let from_peer = req.params.get("from").unwrap_or("")
+    let from_ws = req.params.get("workspace").unwrap_or("")
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::ShareStatus(share, from_peer, from_ws, raw, done), done)
+    })
+  }))
+
+  register_admin_xshare(routes, plane)
+
+  routes.add("POST", "/parts/peer/move.vault.put", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+      match host_vault::move_vault_put(w, data, "", j) {
+        Ok(out) => host_http::Reply::{ status: 200, body: out }
+        Err(e) => parts_err(400, e)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/peer/move.vault.back", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+      match host_vault::move_vault_back(w, data, "", j) {
+        Ok(out) => host_http::Reply::{ status: 200, body: out }
+        Err(e) => parts_err(400, e)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/hub/store.sessionChat", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let sk = match base_codec::json_parse(raw) {
+        Ok(Arr(xs)) if xs.length() >= 1 => match xs[0] { Str(s) => s; _ => "" }
+        _ => ""
+      }
+      match host_sessions::prepare_session_chat_scope(data, sk) {
+        Ok(Some(chat_json)) => parts_json_ok(chat_json)
+        Ok(None) => parts_json_ok(base_codec::json_null())
+        Err(e) => parts_err(500, e)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/peer/skill.read", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+      let name = station_common::json_str_field(j, "name").unwrap_or("")
+      let file = station_common::json_str_field(j, "file").unwrap_or("SKILL.md")
+      let ws_opt = match station_common::json_str_field(j, "workspace") {
+        Some(s) if s != "" => Some(s)
+        _ => None
+      }
+      match host_sessions::read_local_skill(w, data, assets, ws_opt, name, file) {
+        Ok(text) => parts_json_ok(base_codec::json_obj([("text", base_codec::json_str(text))]))
+        Err(e) => parts_err(if e.contains("invalid") || e.contains("Markdown") { 400 } else { 404 }, e)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/remote.describe", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
+      parts_json_ok(base_codec::json_obj([("sessions",base_codec::json_bool(true)),("load",plane.host_load())]))
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/jobs.start", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 4 => xs; _ => { let _ = done.send(parts_err(400, "invalid jobs.start args")); return } }
+      let sess = match arr[0] { Str(s) => s; _ => "" }
+      let name = match arr[1] { Str(s) => s; _ => "" }
+      let cmd = match arr[2] { Str(s) => s; _ => "" }
+      let cwd = match arr[3] { Str(s) => s; _ => "" }
+      let port : Option[Int] = if arr.length() >= 5 { match arr[4] { Num(d, _) => Some(d.to_int()); _ => None } } else { None }
+      let watch = if arr.length() >= 6 { match arr[5] { Bool(b) => b; _ => false } } else { false }
+      host_sessions::ask_start_job(sessions, sess, name, cmd, cwd, port, watch, done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/jobs.store.listJobs", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => { let _ = done.send(parts_err(400, "invalid args")); return } }
+      let sess = match arr[0] { Str(s) => s; _ => "" }
+      host_sessions::ask_list_session_jobs(sessions, sess, done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/jobs/jobs.named", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let j = arr[0]
+      let name = station_common::json_str_field(j, "name").unwrap_or("")
+      let id = station_common::json_str_field(j, "id").unwrap_or("")
+      let label = match base_codec::json_get(j, "port") {
+        Some(Num(d, _)) => "Service \"" + name + "\" (" + id + ", port " + d.to_int().to_string() + ")"
+        _ => "Job \"" + name + "\" (" + id + ")"
+      }
+      parts_json_ok(base_codec::json_str(label))
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/jobs.workspace", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let sess = match arr[0] { Str(s) => s; _ => "" }
+      match sql_db::Db::attach(data + "/stillfail.db") {
+        Ok(db) => {
+          let ws = match db.first("SELECT workspace FROM sessions WHERE key=?", [base_codec::json_str(sess)]) {
+            Ok(Some(r)) => match r.get("workspace") { Some(Str(s)) => s; _ => "" }
+            _ => ""
+          }
+          db.close()
+          parts_json_ok(base_codec::json_str(ws))
+        }
+        Err(e) => parts_err(500, e.message)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/searchDeps.workspaceOf", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => return parts_err(400, "invalid args") }
+      let sess = match arr[0] { Str(s) => s; _ => "" }
+      let home = parts_home_ws(w, data)
+      let mut ws = home
+      match sql_db::Db::attach(data + "/stillfail.db") {
+        Ok(db) => {
+          match db.first("SELECT ws FROM sessions WHERE key=?", [base_codec::json_str(sess)]) {
+            Ok(Some(r)) => match r.get("ws") { Some(Str(s)) if s != "" => ws = s; _ => () }
+            _ => ()
+          }
+          db.close()
+        }
+        Err(_) => ()
+      }
+      parts_json_ok(base_codec::json_obj([
+        ("workspace", base_codec::json_str(ws)),
+        ("home", base_codec::json_bool(ws == home)),
+      ]))
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/searchDeps.readSkill", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Text(fn(raw : String) -> host_http::Reply {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 2 => xs; _ => return parts_err(400, "invalid args") }
+      let ws_opt = match arr[0] { Str(s) if s != "" => Some(s); _ => None }
+      let name = match arr[1] { Str(s) => s; _ => "" }
+      let file = if arr.length() >= 3 { match arr[2] { Str(s) => s; _ => "SKILL.md" } } else { "SKILL.md" }
+      match host_sessions::read_local_skill(w, data, assets, ws_opt, name, file) {
+        Ok(text) => parts_json_ok(base_codec::json_str(text))
+        Err(e) => parts_err(if e.contains("invalid") || e.contains("Markdown") { 400 } else { 404 }, e)
+      }
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/jobs.upIn", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      let arr = match base_codec::json_parse(raw) { Ok(Arr(xs)) if xs.length() >= 1 => xs; _ => { let _ = done.send(parts_err(400, "invalid args")); return } }
+      let keys : Array[String] = []
+      match arr[0] {
+        Arr(ks) => { for k in ks { match k { Str(s) => keys.push(s); _ => () } } }
+        _ => ()
+      }
+      host_sessions::ask_up_jobs_in(sessions, keys, done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/stopAll", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      let why = match base_codec::json_parse(raw) {
+        Ok(j) => station_common::json_str_field(j, "why").unwrap_or("")
+        Err(_) => ""
+      }
+      host_sessions::ask_stop_all_jobs(sessions, why, done)
+    })
+  }))
+
+  routes.add("POST", "/parts/ask/setNotifyUrl", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
+      parts_json_ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+    })
+  }))
+}

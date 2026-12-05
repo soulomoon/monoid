@@ -1,0 +1,589 @@
+// A message whose words go up as a file of their own before it is sent (`inlineUpload`, experimental `agyFileInput`),
+// 1:1 with `client/core-ts/src/views/calls.ts` `deliver` (`composers.uploaded`, `outboxUploaded`, the words kept for
+// every page by the path the station kept the file at) and `client/core-ts/src/views/local.ts` `sentAs` (such a message
+// sends no words of its own), the file sent as `client/core-ts/src/station/requests.ts` `uploadPart` sends a part
+// (`POST /uploads/parts?id=&name=&size=&offset=`, the next part from what the station has, a station from before
+// parts given it whole by `POST /uploads?name=`). The words are the entry's own (`text`): after a restart they go up
+// again from the entry kept, as the TypeScript core's from the bytes it kept whole on the device. Only such a file
+// goes up here: the composer's own files do not yet.
+
+import "base_codec"
+import "crypto"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "views"
+
+/// The upload `id` of an entry's file going up (`uploads[i].id`) that carries its words, where it still has to go.
+fn inline_upload_due(msg : OutboxMessage) -> Option[(String, String)] {
+  let up = match base_codec::json_get(msg.raw_json, "inlineUpload") {
+    Some(base_codec::Json::Str(u)) => u
+    _ => return None
+  }
+  let uploads = match base_codec::json_get(msg.raw_json, "uploads") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  for i in 0..<uploads.length() {
+    match (base_codec::json_get(uploads[i], "id"), base_codec::json_get(uploads[i], "name")) {
+      (Some(base_codec::Json::Str(id)), Some(base_codec::Json::Str(name))) => if id == up { return Some((id, name)) }
+      _ => ()
+    }
+  }
+  None
+}
+
+/// What an entry sends as its words (`sentAs`): none where they go as a file.
+fn sent_words(msg : OutboxMessage) -> String {
+  match base_codec::json_get(msg.raw_json, "inlineUpload") {
+    Some(base_codec::Json::Str(_)) => ""
+    _ => msg.text
+  }
+}
+
+/// `raw` with field `k` put as `v` (in place where it is there, else last).
+fn ol_with(raw : base_codec::Json, k : String, v : base_codec::Json) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = match raw {
+    base_codec::Json::Obj(fs) => fs.copy()
+    _ => []
+  }
+  base_codec::json_obj_set(fields, k, v)
+  base_codec::json_obj(fields)
+}
+
+/// The entry `msg` of the outbox in place of the one held by its key (its words' file gone up: `outboxUploaded`).
+fn LocalOutbox::replace_queued_message(self : LocalOutbox, msg : OutboxMessage) -> Bool {
+  for i in 0..<self.queued_messages.length() {
+    let m = self.queued_messages[i]
+    if m.station == msg.station && m.client_key == msg.client_key {
+      self.queued_messages[i] = msg
+      return true
+    }
+  }
+  false
+}
+
+/// The entry's words gone up as its file, then the entry sent with that file among its own (`then`, the request as
+/// `dispatch_message` sends it). A refusal (4xx but a station from before parts) takes the entry back as a refused
+/// send does; no answer, or a 5xx, holds it failed to be sent again as its station is reached again.
+fn LocalOutbox::dispatch_inline_upload(
+  self : LocalOutbox,
+  rt : effect::Runtime,
+  msg : OutboxMessage,
+  transport : StationTransport,
+  upload_id : String,
+  name : String,
+  then : (OutboxMessage) -> Unit,
+) -> Unit {
+  let fk = thread_flight_key(msg.station, msg.thread)
+  let epoch = self.station_epoch(msg.station)
+  let bytes = msg.text.to_bytes()
+  // (the same key each time it is tried: the station goes on from what it has of it)
+  let key = crypto::sha256_hex(("inline-upload\n" + msg.station + "\n" + msg.client_key + "\n" + upload_id).to_bytes()).slice(0, 24)
+  let failed = fn(code : String, hint : String) -> Unit {
+    self.in_flight_threads.remove(fk)
+    self.mark_message_transient_failed(msg, code, hint)
+  }
+  let refused = fn(status : Int, body : Bytes) -> Unit {
+    self.in_flight_threads.remove(fk)
+    let (code, recovery) = parse_station_error(body, status)
+    let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
+    let burst = sql::Burst::new(self.db)
+    let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
+    self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", code, recovery))
+    self.pump_thread(rt, msg.station, msg.thread)
+  }
+  // (up: the file among the entry's own, its uploads done, kept so; the words kept by the file's path; then sent)
+  let uploaded = fn(file : base_codec::Json) -> Unit {
+    if self.station_epoch(msg.station) != epoch {
+      self.in_flight_threads.remove(fk)
+      return
+    }
+    let atts : Array[base_codec::Json] = match base_codec::json_get(msg.raw_json, "attachments") {
+      Some(base_codec::Json::Arr(xs)) => xs.copy()
+      _ => []
+    }
+    atts.push(file)
+    // (its words' file up: that one taken off what still goes up, the composer's files left to go after it)
+    let left : Array[base_codec::Json] = []
+    match base_codec::json_get(msg.raw_json, "uploads") {
+      Some(base_codec::Json::Arr(xs)) => {
+        for i in 0..<xs.length() {
+          match base_codec::json_get(xs[i], "id") {
+            Some(base_codec::Json::Str(x)) => if x != upload_id { left.push(xs[i]) }
+            _ => left.push(xs[i])
+          }
+        }
+      }
+      _ => ()
+    }
+    // (`inlineUpload` kept: what it sends as its words is none, `sentAs`)
+    let raw = ol_with(ol_with(msg.raw_json, "attachments", base_codec::json_arr(atts)), "uploads", base_codec::json_arr(left))
+    let next = OutboxMessage::{
+      station: msg.station,
+      id: msg.id,
+      client_key: msg.client_key,
+      thread: msg.thread,
+      author: msg.author,
+      text: msg.text,
+      created_at: msg.created_at,
+      state: msg.state,
+      seq: msg.seq,
+      final_failed: msg.final_failed,
+      unreached: msg.unreached,
+      error: msg.error,
+      raw_json: raw,
+    }
+    // (taken back meanwhile: nothing more of it)
+    if !self.replace_queued_message(next) {
+      self.in_flight_threads.remove(fk)
+      return
+    }
+    let burst = sql::Burst::new(self.db)
+    let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
+    match base_codec::json_get(file, "path") {
+      Some(base_codec::Json::Str(p)) => (self.on_inline_uploaded)(msg.station, p, msg.text)
+      _ => ()
+    }
+    then(next)
+  }
+  station_upload_k(rt, transport, "outbox-upload:" + msg.station + ":" + msg.client_key, key, name, upload_source_of(bytes), fn(_n : Int) -> Unit { () }, fn(out : UploadOut) -> Unit {
+    if self.station_epoch(msg.station) != epoch {
+      self.in_flight_threads.remove(fk)
+      return
+    }
+    match out {
+      UploadOut::Up(file) => uploaded(file)
+      UploadOut::Refused(status, body) => refused(status, body)
+      UploadOut::Failed(status, body) =>
+      if status > 0 {
+        let (code, hint) = parse_station_error(body, status)
+        failed(code, hint)
+      } else {
+        failed("upload", network_error_hint(msg.station))
+      }
+      UploadOut::Unreached => failed("network_error", network_error_hint(msg.station))
+    }
+  })
+}
+
+/// How a file sent up to a station came out (`requests.ts` `uploadPart`): up, as the station keeps it; refused for what
+/// it is (a 4xx but a station from before parts); failed there (a 5xx, an answer that is no file, nothing more taken:
+/// status 0); or the station not reached.
+/// The most a station from before parts takes of a file, whole (`requests.ts` `UPLOAD_WHOLE_MAX`).
+pub let UPLOAD_WHOLE_MAX : Int = 52428800
+
+/// What a refusal of a file too big for a station from before parts says (`UploadOut::Refused(413, _)`), said in the
+/// person's words by `upload_refused_error`.
+pub let UPLOAD_OLD_STATION : String = "upload_old_station"
+
+/// A file's refusal in the person's words: one too big for a station from before parts said so (`#wholeUpload`'s
+/// `station.core.uploadOldStation`), else as its station said it.
+pub fn upload_refused_error(lang : String, status : Int, body : Bytes) -> protocol::CoreError {
+  if status == 413 && bytes_to_str(body) == UPLOAD_OLD_STATION {
+    return protocol::CoreError::{ code: "http_413", message: i18n::tr(lang, "station.core.uploadOldStation") }
+  }
+  station_http_error(lang, status, body)
+}
+
+pub enum UploadOut {
+  Up(base_codec::Json)
+  Refused(Int, Bytes)
+  Failed(Int, Bytes)
+  Unreached
+}
+
+/// A file's bytes as they go up (`client/core-ts/src/file-source.ts` `FileSource`): its size, bytes `start` to `end` of
+/// it read as each part goes (a phone's picked file read there a part at a time, `picked.read`, never whole), its
+/// content's SHA-256 where its host names it (`hash`, `requests.ts` `uploadName`), and its letting go (`close`).
+/// `beside`: kept whole on the device beside its going up (`#keepWhole`); a file its host holds is not, so nothing of
+/// it is read but the part going up next.
+pub struct UploadSource {
+  size : Int
+  beside : Bool
+  read_k : (Int, Int, (Result[Bytes, String]) -> Unit) -> Unit
+  hash_k : Option[((Option[String]) -> Unit) -> Unit]
+  release : () -> Unit
+}
+
+/// Bytes in hand as a file going up: read of them, named by nothing (`uploadName` with no `crypto.subtle`, as in
+/// Hermes), nothing to let go of.
+pub fn upload_source_of(bytes : Bytes) -> UploadSource {
+  UploadSource::{
+    size: bytes.length(),
+    beside: true,
+    read_k: fn(start : Int, end : Int, k : (Result[Bytes, String]) -> Unit) -> Unit {
+      let from = if start < 0 { 0 } else if start > bytes.length() { bytes.length() } else { start }
+      let to = if end < from { from } else if end > bytes.length() { bytes.length() } else { end }
+      k(Ok(bytes.slice(from, to)))
+    },
+    hash_k: None,
+    release: fn() -> Unit { () },
+  }
+}
+
+/// File `src` sent up to a station as file `name`, a part at a time from what it has (`POST /uploads/parts?id=&name=
+/// &size=&offset=`, the same `key` each time it is tried: the station goes on from what it has of it), each part read
+/// of `src` only once the station said where it goes on from (`composer.ts` `#upload`'s loop: never a part ahead of
+/// it); named first where its host names its content (`uploadHave`: `offset=0&sha256=`, nothing sent; a station that
+/// has it already answers the file), a station from before parts given it whole (`POST /uploads?name=`); `went` told
+/// how far it has gone as each part is taken, `k` once how it came out (a part `src` could not read: failed, status 0).
+/// `stands`: whether what it was asked under still stands, looked at again in each request's own task right before it
+/// is sent (what was read of the file meanwhile sent nowhere: failed, `auth_stale`).
+fn station_upload_k(
+  rt : effect::Runtime,
+  transport : StationTransport,
+  label : String,
+  key : String,
+  name : String,
+  src : UploadSource,
+  went : (Int) -> Unit,
+  k : (UploadOut) -> Unit,
+  stands~ : () -> Bool = fn() -> Bool { true },
+) -> Unit {
+  let size = src.size
+  let headers = [("content-type", "application/octet-stream")]
+  let answer = fn(ex : effect::Exit[HttpReply], ok : (HttpReply) -> Unit) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(r) =>
+      if r.status >= 200 && r.status < 300 {
+        ok(r)
+      } else if r.status >= 400 && r.status < 500 {
+        k(UploadOut::Refused(r.status, r.body))
+      } else {
+        k(UploadOut::Failed(r.status, r.body))
+      }
+      _ => k(UploadOut::Unreached)
+    }
+  }
+  // A station from before parts: the file whole, read whole only for it, and only within what it takes
+  // (`#wholeUpload`'s `UPLOAD_WHOLE_MAX`: past it refused before anything of it is read).
+  let whole = fn() -> Unit {
+    if size > UPLOAD_WHOLE_MAX {
+      k(UploadOut::Refused(413, UPLOAD_OLD_STATION.to_bytes()))
+      return
+    }
+    (src.read_k)(0, size, fn(got : Result[Bytes, String]) -> Unit {
+      let bytes = match got {
+        Ok(b) => if b.length() == size { b } else {
+          k(UploadOut::Failed(0, Bytes::new(0)))
+          return
+        }
+        Err(why) => {
+          k(UploadOut::Failed(0, why.to_bytes()))
+          return
+        }
+      }
+      let _ = rt.fork_quiet_named(label, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        if !stands() {
+          fk(effect::Exit::Succeeded(()))
+          k(UploadOut::Failed(0, "auth_stale".to_bytes()))
+          return
+        }
+        (transport.request_k)("POST", "/uploads?name=" + encode_uri_component(name), headers, bytes, fn(ex : effect::Exit[HttpReply]) -> Unit {
+          fk(effect::Exit::Succeeded(()))
+          answer(ex, fn(r : HttpReply) -> Unit {
+            match base_codec::json_parse(bytes_to_str(r.body)) {
+              base_codec::JsonParseResult::Ok(file) => {
+                went(size)
+                k(UploadOut::Up(file))
+              }
+              base_codec::JsonParseResult::Err(_) => k(UploadOut::Failed(0, Bytes::new(0)))
+            }
+          })
+        })
+      })
+    })
+  }
+  let u = UploadParts::{ rt, transport, label, key, name, src, headers, went, k, answer, whole, stands }
+  match src.hash_k {
+    None => upload_part_from(u, 0)
+    Some(hash) =>
+    hash(fn(named : Option[String]) -> Unit {
+      match named {
+        None => upload_part_from(u, 0)
+        Some(sha) => upload_named(u, sha)
+      }
+    })
+  }
+}
+
+/// `uploadHave`: the file named by its content before any of it goes (`offset=0&sha256=`, no bytes); a station that has
+/// it already answers the file and nothing more goes, any other answer going on with its parts.
+fn upload_named(u : UploadParts, sha : String) -> Unit {
+  let size = u.src.size
+  let path = "/uploads/parts?id=" + u.key + "&name=" + encode_uri_component(u.name) + "&size=" + size.to_string() + "&offset=0&sha256=" + encode_uri_component(sha)
+  let _ = u.rt.fork_quiet_named(u.label, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if !(u.stands)() {
+      fk(effect::Exit::Succeeded(()))
+      (u.k)(UploadOut::Failed(0, "auth_stale".to_bytes()))
+      return
+    }
+    (u.transport.request_k)("POST", path, u.headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      match ex {
+        effect::Exit::Succeeded(r) => if r.status >= 200 && r.status < 300 {
+          match base_codec::json_parse(bytes_to_str(r.body)) {
+            base_codec::JsonParseResult::Ok(told) => match base_codec::json_get(told, "file") {
+              Some(base_codec::Json::Null) | None => ()
+              Some(file) => {
+                (u.went)(size)
+                (u.k)(UploadOut::Up(file))
+                return
+              }
+            }
+            base_codec::JsonParseResult::Err(_) => ()
+          }
+        }
+        _ => ()
+      }
+      upload_part_from(u, 0)
+    })
+  })
+}
+
+/// What `station_upload_k` carries from one part to the next.
+struct UploadParts {
+  rt : effect::Runtime
+  transport : StationTransport
+  label : String
+  key : String
+  name : String
+  src : UploadSource
+  headers : Array[(String, String)]
+  went : (Int) -> Unit
+  k : (UploadOut) -> Unit
+  answer : (effect::Exit[HttpReply], (HttpReply) -> Unit) -> Unit
+  /// A station from before parts: the file whole.
+  whole : () -> Unit
+  /// Whether what it was asked under stands, right before each request goes.
+  stands : () -> Bool
+}
+
+/// The part from `have` read of the file and sent up, then the next from what the station says it has, a call of its
+/// own each (never a closure kept where it reads itself back, which would keep the file's bytes for good).
+fn upload_part_from(u : UploadParts, have : Int) -> Unit {
+  let size = u.src.size
+  let end = if have + views::UPLOAD_PART < size { have + views::UPLOAD_PART } else { size }
+  (u.src.read_k)(have, end, fn(got : Result[Bytes, String]) -> Unit {
+    match got {
+      Ok(part) => if part.length() == end - have {
+        upload_part_send(u, have, part)
+      } else {
+        // (less or more than asked: what it says of its size is not so)
+        (u.k)(UploadOut::Failed(0, Bytes::new(0)))
+      }
+      Err(why) => (u.k)(UploadOut::Failed(0, why.to_bytes()))
+    }
+  })
+}
+
+/// Part `part` of the file, from `have`, sent up (`requests.ts` `uploadPart`).
+fn upload_part_send(u : UploadParts, have : Int, part : Bytes) -> Unit {
+  let size = u.src.size
+  let went = u.went
+  let k = u.k
+  let whole = u.whole
+  let path = "/uploads/parts?id=" + u.key + "&name=" + encode_uri_component(u.name) + "&size=" + size.to_string() + "&offset=" + have.to_string()
+  let _ = u.rt.fork_quiet_named(u.label, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if !(u.stands)() {
+      fk(effect::Exit::Succeeded(()))
+      k(UploadOut::Failed(0, "auth_stale".to_bytes()))
+      return
+    }
+    (u.transport.request_k)("POST", path, u.headers, part, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      match ex {
+        effect::Exit::Succeeded(r) => if r.status == 404 || r.status == 405 {
+          whole()
+          return
+        }
+        _ => ()
+      }
+      (u.answer)(ex, fn(r : HttpReply) -> Unit {
+        let told = match base_codec::json_parse(bytes_to_str(r.body)) {
+          base_codec::JsonParseResult::Ok(j) => j
+          base_codec::JsonParseResult::Err(_) => base_codec::json_obj([])
+        }
+        match views::upload_step(told, have, part.length(), size) {
+          views::UploadStep::Saved(file) => {
+            went(size)
+            k(UploadOut::Up(file))
+          }
+          views::UploadStep::Have(now) => {
+            went(now)
+            upload_part_from(u, now)
+          }
+          // (nothing more taken: it does not go up, said as a failure to send it again later)
+          views::UploadStep::Stuck => k(UploadOut::Failed(0, Bytes::new(0)))
+        }
+      })
+    })
+  })
+}
+
+/// The files of entry `msg` still going up (`uploads`, but its words' own file, `inlineUpload`, which goes first): by
+/// id and name.
+fn uploads_due(msg : OutboxMessage) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let inline = match base_codec::json_get(msg.raw_json, "inlineUpload") {
+    Some(base_codec::Json::Str(u)) => u
+    _ => ""
+  }
+  match base_codec::json_get(msg.raw_json, "uploads") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        match (base_codec::json_get(xs[i], "id"), base_codec::json_get(xs[i], "name")) {
+          (Some(base_codec::Json::Str(id)), Some(base_codec::Json::Str(name))) => if id != inline { out.push((id, name)) }
+          (Some(base_codec::Json::Str(id)), _) => if id != inline { out.push((id, "")) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// An entry whose files are still going up (`deliver`'s `composers.uploaded`): sent once each is up, among its own
+/// attachments (`outboxUploaded`), its files let go of then; whether it waits for them. Its station not reached as they
+/// went, it waits to be sent again as its station is (transient); a file that cannot go up takes it back as a refused
+/// send does, saying why.
+fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg : OutboxMessage) -> Bool {
+  let due = uploads_due(msg)
+  if due.length() == 0 {
+    return false
+  }
+  let fk = thread_flight_key(msg.station, msg.thread)
+  let epoch = self.station_epoch(msg.station)
+  (self.uploads_k)(msg.station, due, fn(r : Result[Array[base_codec::Json], protocol::CoreError]) -> Unit {
+    if self.station_epoch(msg.station) != epoch {
+      self.in_flight_threads.remove(fk)
+      return
+    }
+    match r {
+      Ok(files) => {
+        let atts : Array[base_codec::Json] = match base_codec::json_get(msg.raw_json, "attachments") {
+          Some(base_codec::Json::Arr(xs)) => xs.copy()
+          _ => []
+        }
+        for i in 0..<files.length() {
+          atts.push(files[i])
+        }
+        let raw = ol_with(ol_with(msg.raw_json, "attachments", base_codec::json_arr(atts)), "uploads", base_codec::json_arr([]))
+        let next = OutboxMessage::{
+          station: msg.station,
+          id: msg.id,
+          client_key: msg.client_key,
+          thread: msg.thread,
+          author: msg.author,
+          text: msg.text,
+          created_at: msg.created_at,
+          state: msg.state,
+          seq: msg.seq,
+          final_failed: msg.final_failed,
+          unreached: msg.unreached,
+          error: msg.error,
+          raw_json: raw,
+        }
+        // (taken back meanwhile: nothing more of it)
+        if !self.replace_queued_message(next) {
+          self.in_flight_threads.remove(fk)
+          return
+        }
+        let burst = sql::Burst::new(self.db)
+        let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
+        let ids : Array[String] = []
+        for i in 0..<due.length() {
+          ids.push(due[i].0)
+        }
+        (self.on_uploads_sent)(ids)
+        self.dispatch_message(rt, next)
+      }
+      Err(e) => {
+        self.in_flight_threads.remove(fk)
+        if views::upload_unreached(e.code, None) || (self.station_down)(msg.station) {
+          self.mark_message_transient_failed(msg, "network_error", network_error_hint(msg.station))
+        } else {
+          let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
+          let burst = sql::Burst::new(self.db)
+          let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
+          // (taken back for good: its files let go of with it)
+          (self.on_uploads_sent)(upload_ids_of(msg.raw_json))
+          self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", e.code, e.message))
+          self.pump_thread(rt, msg.station, msg.thread)
+        }
+      }
+    }
+  })
+  true
+}
+
+/// The ids of the files a message still has going up (`uploads`).
+fn upload_ids_of(raw : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(raw, "uploads") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        match base_codec::json_get(xs[i], "id") {
+          Some(base_codec::Json::Str(id)) => out.push(id)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// What of a message sent before its chat was made goes with it to the chat's outbox besides its words: its files
+/// still to go up (`uploads`) and which of them carries its words (`inlineUpload`).
+fn inline_upload_fields(m : base_codec::Json) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  match base_codec::json_get(m, "uploads") {
+    Some(base_codec::Json::Arr(xs)) => if xs.length() > 0 { out.push(("uploads", base_codec::json_arr(xs))) }
+    _ => ()
+  }
+  match base_codec::json_get(m, "inlineUpload") {
+    Some(base_codec::Json::Str(u)) => out.push(("inlineUpload", base_codec::json_str(u)))
+    _ => ()
+  }
+  out
+}
+
+/// What goes with a message besides its words (`outgoing`): the composer's files still going up (`uploads`), then
+/// those `extra` already carries (its words' own file, `#asFile`: `uploads: [...message.uploads, upload]`).
+fn with_uploads(extra : Array[(String, base_codec::Json)], uploads : Array[base_codec::Json]) -> Array[(String, base_codec::Json)] {
+  if uploads.length() == 0 {
+    return extra
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  let mut merged = false
+  for i in 0..<extra.length() {
+    let (k, v) = extra[i]
+    if k == "uploads" {
+      let all = uploads.copy()
+      match v {
+        base_codec::Json::Arr(xs) => {
+          for j in 0..<xs.length() {
+            all.push(xs[j])
+          }
+        }
+        _ => ()
+      }
+      out.push(("uploads", base_codec::json_arr(all)))
+      merged = true
+    } else {
+      out.push((k, v))
+    }
+  }
+  if merged {
+    return out
+  }
+  let first : Array[(String, base_codec::Json)] = [("uploads", base_codec::json_arr(uploads))]
+  for i in 0..<out.length() {
+    first.push(out[i])
+  }
+  first
+}

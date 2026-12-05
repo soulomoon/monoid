@@ -1,0 +1,227 @@
+import "base64"
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+
+// Deterministic in-process E2E regression for PR #9933 P2:
+// When `decision.ask` is refused and `execute_post_with_refs` falls back to text `msg.post`
+// for chunk 0, a subsequent chunk failure emits `GroupRpcKind::LatePost` with the original
+// `card_raw` preserved (never dropped to `None`).
+fn test_group_fallback_late_ack_preserves_card_raw(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/group-late-card"
+  let _ = fs_mkdir_p(w, data + "/mesh")
+  let _ = fs_write(w, data + "/mesh/cloud.json", "{\"workspace\":\"ws-1\"}")
+  let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+  let srv_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let cfg_json = "{\"connects\":[{\"id\":\"g-late\",\"kind\":\"group\",\"enabled\":true,\"group\":{\"server\":\""
+  + srv_hex
+  + "\",\"relays\":[\"https://r.example\"],\"key\":\""
+  + key_hex
+  + "\",\"memberId\":\"m_bot\",\"botName\":\"Bot\"}}]}"
+  let _ = fs_write(w, data + "/config.json", cfg_json)
+  let bridge = host_connects::GroupBridge::new()
+  let tr = host_connects::GroupShellTransport::new()
+  let on_change : Channel[Bool] = Channel::new(16)
+  let stop = host_runtime::CancelToken::new()
+  let sse_hold : Channel[Bool] = Channel::new(1)
+  let card_raw_str = "{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}"
+  let late_cards : Mutex[Array[(String, String, Option[String])]] = Mutex::new([])
+  let mut post_err : Option[String] = None
+
+  let _ = host_connects::with_connects(w, data, "", fn(handle : host_connects::ConnectsHandle) -> Unit {
+    scope(w, fn(s : Scope) -> Unit {
+      // Mock iroh `im/2` anchor transport.
+      spawn(s, fn() -> Unit {
+        let mut next_sid = 0L
+        let mut post_seq = 0
+        let stream_head : Map[Int64, String] = Map::new()
+        let stream_sent : Map[Int64, Bool] = Map::new()
+        while true {
+          match tr.req_tx.recv() {
+            None => break
+            Some(req) => {
+              if req.op == "iroh.bind" {
+                let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{\"id\":1}"), bytes_b64: None })
+              } else if req.op == "iroh.connect" {
+                let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{\"id\":2}"), bytes_b64: None })
+              } else if req.op == "conn.openBi" {
+                next_sid = next_sid + 1L
+                let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{\"id\":" + next_sid.to_string() + "}"), bytes_b64: None })
+              } else if req.op == "istream.write" {
+                let sid = match base_codec::json_parse(req.args_json) {
+                  Ok(j) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+                  Err(_) => -1L
+                }
+                match req.bytes_b64 {
+                  Some(b64) => match base64::decode(b64) {
+                    Ok(raw) => {
+                      let prev = stream_head.get(sid).unwrap_or("")
+                      stream_head.set(sid, prev + raw.to_string())
+                    }
+                    Err(_) => ()
+                  }
+                  None => ()
+                }
+                let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{}"), bytes_b64: None })
+              } else if req.op == "istream.read" {
+                let sid = match base_codec::json_parse(req.args_json) {
+                  Ok(j) => match base_codec::json_get(j, "id") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+                  Err(_) => -1L
+                }
+                if sid == 1L {
+                  let hello = "{\"ok\":true,\"member\":\"m_bot\",\"name\":\"Bot\",\"owner\":false,\"joined\":true}\n"
+                  let _ = req.reply.send(host_connects::GroupShellDone::{
+                    error: None,
+                    json: Some("{\"end\":false}"),
+                    bytes_b64: Some(base64::encode(hello.to_bytes())),
+                  })
+                } else if stream_sent.contains(sid) {
+                  let head = stream_head.get(sid).unwrap_or("")
+                  if head.contains("\"GET\"") && head.contains("\"/events\"") {
+                    let hold_reply = req.reply
+                    spawn(s, fn() -> Unit {
+                      let _ = sse_hold.recv()
+                      let _ = hold_reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{\"end\":true}"), bytes_b64: None })
+                    })
+                  } else {
+                    let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{\"end\":true}"), bytes_b64: None })
+                  }
+                } else {
+                  stream_sent.set(sid, true)
+                  let head = stream_head.get(sid).unwrap_or("")
+                  if head.contains("\"GET\"") && head.contains("\"/events\"") {
+                    let wire = "{\"status\":200}\n"
+                    let _ = req.reply.send(host_connects::GroupShellDone::{
+                      error: None,
+                      json: Some("{\"end\":false}"),
+                      bytes_b64: Some(base64::encode(wire.to_bytes())),
+                    })
+                  } else if head.contains("\"POST\"") && head.contains("\"/events\"") {
+                    post_seq = post_seq + 1
+                    // 1st POST: decision.ask refused -> triggers fallback text msg.post
+                    // 2nd POST: fallback msg.post for part 0 accepted (aseq 42)
+                    // 3rd POST: msg.post for part 1 refused -> triggers LatePost with accepted part 0
+                    let body = if post_seq == 1 {
+                      "{\"results\":[{\"ok\":false,\"why\":\"unsupported\"}]}"
+                    } else if post_seq == 2 {
+                      "{\"results\":[{\"ok\":true,\"aseq\":42}]}"
+                    } else {
+                      "{\"results\":[{\"ok\":false,\"why\":\"part2_refused\"}]}"
+                    }
+                    let wire = "{\"status\":200}\n" + body
+                    let _ = req.reply.send(host_connects::GroupShellDone::{
+                      error: None,
+                      json: Some("{\"end\":true}"),
+                      bytes_b64: Some(base64::encode(wire.to_bytes())),
+                    })
+                  } else {
+                    let wire = "{\"status\":200}\n{\"spaces\":[]}"
+                    let _ = req.reply.send(host_connects::GroupShellDone::{
+                      error: None,
+                      json: Some("{\"end\":true}"),
+                      bytes_b64: Some(base64::encode(wire.to_bytes())),
+                    })
+                  }
+                }
+              } else {
+                let _ = req.reply.send(host_connects::GroupShellDone::{ error: None, json: Some("{}"), bytes_b64: None })
+              }
+            }
+          }
+        }
+      })
+
+      // Capture GroupBridge RPC calls.
+      spawn(s, fn() -> Unit {
+        while true {
+          match bridge.rpc_in.recv() {
+            None => break
+            Some(rpc) => {
+              match rpc.kind {
+                host_connects::GroupRpcKind::LatePost(_, _, _, _, _, ts, text, cr, _, _) => {
+                  let arr = late_cards.lock()
+                  arr.push((ts, text, cr))
+                  late_cards.unlock()
+                }
+                _ => ()
+              }
+              let _ = rpc.reply.send(Ok("ok"))
+            }
+          }
+        }
+      })
+
+      let wh = handle.clone()
+      let wb = bridge.clone()
+      let wt = tr.clone()
+      spawn(s, fn() -> Unit {
+        let cfgs = host_connects::read_connects_config(w, data)
+        if cfgs.length() == 1 {
+          host_connects::run_group_worker(w, data, cfgs[0], move wh, move wb, move wt, on_change, stop)
+        }
+      })
+
+      // Wait for worker to register and become connected.
+      let mut connected = false
+      for _ in 0..<200 {
+        if bridge.has_worker("g-late") {
+          match on_change.try_recv() {
+            Ok(Some(true)) => { connected = true; break }
+            _ => ()
+          }
+        }
+        sleep_ms(w, 10)
+      }
+      if !connected {
+        post_err = Some("group_late_card: worker did not connect")
+      } else {
+        let sb = StringBuilder()
+        for _ in 0..<10500 { sb.write_string("x") }
+        let two_part_text = sb.to_string()
+        let meta = host_connects::GroupPostMeta::{ session: "s_1", identity: "bot", state: "need_human" }
+        let files : ImmArray[host_connects::GroupOutFile] = ImmArray::from_array([])
+        let cancelled = AtomicInt::new(0)
+        let reply : Channel[Result[String, String]] = Channel::new(1)
+        let deadline = (clock_monotonic_us() / 1000L) + 15000L
+        let sent = bridge.send_outbound(
+          "g-late",
+          host_connects::GroupOutboundCmd::Post("ws-1", "s_1", "lobby", two_part_text, Some(card_raw_str), files, meta, deadline, cancelled, reply),
+        )
+        if !sent {
+          post_err = Some("group_late_card: failed to enqueue Post")
+        } else {
+          match reply.recv() {
+            Some(Err(e)) if e.contains("part2_refused") => ()
+            Some(Err(e)) => post_err = Some("group_late_card: unexpected Err: " + e)
+            Some(Ok(ts)) => post_err = Some("group_late_card: expected Err on second chunk refusal, got Ok(" + ts + ")")
+            None => post_err = Some("group_late_card: reply channel closed unexpectedly")
+          }
+        }
+      }
+
+      host_runtime::cancel(stop)
+      let _ = sse_hold.send(true)
+      sse_hold.close()
+      tr.req_tx.close()
+      bridge.rpc_in.close()
+    })
+  })
+
+  match post_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  let got = late_cards.lock()
+  let n = got.length()
+  let ok = n == 1 && got[0].0 == "42" && got[0].1.contains("1. Yes") && got[0].2 == Some(card_raw_str)
+  let detail = if n > 0 {
+    "ts=" + got[0].0 + " card_some=" + got[0].2.is_some().to_string()
+  } else {
+    "no LatePost received"
+  }
+  late_cards.unlock()
+  if !ok {
+    return Err("group_late_card: expected LatePost preserving card_raw, got: " + detail)
+  }
+  Ok(())
+}

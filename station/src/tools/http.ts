@@ -106,7 +106,10 @@ export function openAgentsDoor(
   parts: () => readonly DoorRoute[] = () => [], screened: Notified = () => ({ status: 404, body: { error: "no screen here" } }),
 ): Promise<AgentsDoor> {
   let busy = 0;
+  let closing = false;
+  let closed: Promise<void> | null = null;
   let idle: (() => void) | null = null;
+  const active = new Set<{ res: ServerResponse; controller?: AbortController }>();
   // The ports it is reached on (the entrance's first): known once it listens, before any request.
   let ports: number[] = [];
   /// A /peer request's refusal before it goes anywhere, or where it goes.
@@ -127,6 +130,12 @@ export function openAgentsDoor(
     return notFromHere(req.headers, ports) === null ? route : "only programs on this machine reach this";
   };
   const server: Server = createServer(async (req, res) => {
+    // Reject new requests arriving on already-open keep-alive sockets once close() has begun so draining calls
+    // cannot be prolonged by back-to-back retries on the retiring process.
+    if (closing) {
+      res.writeHead(503, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "station is closing; retry on the new process" }));
+      return;
+    }
     // Another station's web service: as long as it streams, not a call the door waits for when it closes.
     if (req.url === "/peer" || req.url?.startsWith("/peer/")) {
       const [route, target] = peerOf(req);
@@ -142,10 +151,13 @@ export function openAgentsDoor(
       return;
     }
     busy++;
+    const entry: { res: ServerResponse; controller?: AbortController } = { res };
+    active.add(entry);
     const send = (status: number, body: unknown) => {
-      if (res.destroyed) return;
-      if (body === undefined) res.writeHead(status).end();
-      else res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+      if (res.destroyed || res.headersSent) return;
+      const closeHeader = closing ? { connection: "close" } : {};
+      if (body === undefined) res.writeHead(status, closeHeader).end();
+      else res.writeHead(status, { "content-type": "application/json", ...closeHeader }).end(JSON.stringify(body));
     };
     try {
       const path = new URL(req.url ?? "/", "http://agents").pathname;
@@ -163,19 +175,25 @@ export function openAgentsDoor(
         send(answer.status, answer.body);
       } else if (path === "/mcp") {
         const stop = new AbortController();
+        entry.controller = stop;
         const disconnected = () => { if (!res.writableEnded) stop.abort(); };
         res.once("close", disconnected);
         try {
           const body = (await bodyOf(req, Number.MAX_SAFE_INTEGER))!;
           const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body, stop.signal);
           send(reply.status, reply.body);
-        } finally { res.off("close", disconnected); }
-      } else res.writeHead(404, { "content-type": "text/plain" }).end();
+        } finally {
+          res.off("close", disconnected);
+        }
+      } else if (!res.headersSent && !res.destroyed) {
+        res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
+      }
     } catch (error) {
       log.warn("mcp", "a request to the agents' door failed", { error: (error as Error).message });
       if (!res.headersSent) send(500, { error: (error as Error).message });
       else res.destroy();
     } finally {
+      active.delete(entry);
       if (--busy === 0) idle?.();
     }
   });
@@ -216,14 +234,28 @@ export function openAgentsDoor(
       resolve({
         url: `http://127.0.0.1:${"shown" in at && at.shown !== undefined ? at.shown : port}/mcp`,
         port,
-        close: (graceMs = 30_000) =>
-          new Promise<void>((done) => {
+        close: (graceMs = 30_000) => {
+          if (closed !== null) return closed;
+          closing = true;
+          closed = new Promise<void>((done) => {
             server.close();
+            if (busy === 0) {
+              server.closeAllConnections();
+              return done();
+            }
             server.closeIdleConnections();
-            if (busy === 0) return done();
             // How long the agents' calls under way are given: their time, the machine's.
             const timer = wall.after(graceMs, () => {
-              server.closeAllConnections();
+              log.warn("mcp", "agents' door closed with calls still in flight", { busy, graceMs });
+              for (const entry of active) {
+                entry.controller?.abort();
+                if (!entry.res.headersSent && !entry.res.destroyed) {
+                  entry.res.writeHead(503, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: "station is closing; retry on the new process" }));
+                } else if (!entry.res.destroyed) {
+                  entry.res.destroy();
+                }
+              }
+              server.closeIdleConnections();
               done();
             });
             idle = () => {
@@ -231,7 +263,9 @@ export function openAgentsDoor(
               server.closeAllConnections();
               done();
             };
-          }),
+          });
+          return closed;
+        },
       });
     });
     if ("fd" in at) server.listen({ fd: at.fd });

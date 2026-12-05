@@ -8,7 +8,7 @@ import { installLegacyEdits, legacyEditDrain, legacyEditLatest, legacyEditStep, 
 
 function database() {
   const dir = mkdtempSync(join(tmpdir(),"legacy-edits-build-")), path = join(dir,"store.db"), db = new DatabaseSync(path);
-  db.exec(`PRAGMA journal_mode=WAL;
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
     CREATE TABLE entries(thread INTEGER NOT NULL,n INTEGER NOT NULL,kind TEXT NOT NULL,target INTEGER,ts TEXT,
       card TEXT,text TEXT,PRIMARY KEY(thread,n));
     CREATE UNIQUE INDEX entries_ts ON entries(thread,ts) WHERE ts IS NOT NULL;
@@ -32,8 +32,10 @@ const same = (db: DatabaseSync) => {
 for (const recursive of [false,true]) test(`old edit preparation follows another writer (recursive triggers ${recursive})`, () => {
   const rig = database(), { db } = rig, old = new DatabaseSync(rig.path);
   try {
-    old.exec(`PRAGMA recursive_triggers=${recursive ? "ON" : "OFF"}`);
+    old.exec(`PRAGMA synchronous=NORMAL; PRAGMA recursive_triggers=${recursive ? "ON" : "OFF"}`);
+    db.exec("BEGIN");
     for (let n=1;n<=80;n++) { put(db,1,n,n%9+1,`t${n}`); if (n<=10) put(db,2,n,n%3+1,`u${n}`); }
+    db.exec("COMMIT");
     installLegacyEdits(db);
     same(db);
     assert.deepEqual(legacyEditStep(db,8),{ ready: false,visited: 8 });
@@ -60,7 +62,9 @@ for (const recursive of [false,true]) test(`old edit preparation follows another
 test("prepared edit lookup seeks the newest key even for many edits of one message", () => {
   const rig = database(), { db } = rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=400;n++) put(db,1,n,1);
+    db.exec("COMMIT");
     while (!legacyEditStep(db,16).ready) { /* prepare */ }
     let visited = 0;
     db.function("visit_prepared_edit", (_n) => { visited++; return 1; });
@@ -77,7 +81,9 @@ test("prepared edit lookup seeks the newest key even for many edits of one messa
 test("a completed lookup skips changed candidates of other messages", () => {
   const rig = database(), { db } = rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=400;n++) { put(db,1,n,1); put(db,2,n,2); }
+    db.exec("COMMIT");
     while (!legacyEditStep(db,16).ready) { /* prepare */ }
     db.exec("UPDATE entries SET target=3 WHERE thread=2");
     let prepared=0, changed=0, fallback=0;
@@ -98,7 +104,9 @@ test("a completed lookup skips changed candidates of other messages", () => {
 test("changed latest edits do not make the prepared arm reread the whole history", () => {
   const rig = database(), { db } = rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=400;n++) put(db,1,n,1);
+    db.exec("COMMIT");
     while (!legacyEditStep(db,16).ready) { /* prepare */ }
     db.exec("UPDATE entries SET target=2 WHERE thread=1");
     db.exec("UPDATE entries SET target=1 WHERE thread=1");
@@ -116,7 +124,9 @@ test("a changed-away edit history does not make a lookup walk all stale candidat
   const visitsFor = (size: number) => {
     const rig=database(), {db}=rig;
     try {
+      db.exec("BEGIN");
       for (let n=1;n<=size;n++) put(db,1,n,1);
+      db.exec("COMMIT");
       while (!legacyEditStep(db,16).ready) { /* prepare */ }
       db.exec("UPDATE entries SET target=2 WHERE thread=1");
       let visited=0;
@@ -140,7 +150,9 @@ test("a changed-away edit history does not make a lookup walk all stale candidat
 test("a failed edit batch rolls back its cursor and staged entries", () => {
   const rig = database(), { db } = rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=40;n++) put(db,1,n,1);
+    db.exec("COMMIT");
     installLegacyEdits(db);
     db.exec("CREATE TRIGGER fail_edit_batch BEFORE INSERT ON legacy_edit_build WHEN NEW.n=4 BEGIN SELECT RAISE(ABORT,'interrupted'); END");
     assert.throws(() => legacyEditStep(db,8),/interrupted/);
@@ -155,7 +167,9 @@ test("a failed edit batch rolls back its cursor and staged entries", () => {
 test("each edit-preparation batch seeks its next entry range", () => {
   const rig=database(), {db}=rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=400;n++) { put(db,1,n,n%3); put(db,2,n,n%3); }
+    db.exec("COMMIT");
     installLegacyEdits(db);
     let visited=0,queries=0;
     db.function("visit_edit_scan", () => { visited++; return 1; });
@@ -197,6 +211,7 @@ test("the current-row bound does not assume rowid and edit number have the same 
 test("an edit lookup reads its readiness and candidates from one snapshot", () => {
   const rig=database(), {db}=rig, old=new DatabaseSync(rig.path);
   try {
+    old.exec("PRAGMA synchronous=NORMAL");
     put(db,1,1,1);
     while (!legacyEditStep(db,8).ready) { /* prepare */ }
     db.function("write_during_edit_read", () => { old.exec("UPDATE entries SET target=2 WHERE thread=1 AND n=1"); return 1; });
@@ -213,7 +228,9 @@ test("an edit lookup reads its readiness and candidates from one snapshot", () =
 test("an old store without a usable target index is still readable during bounded preparation", () => {
   const rig = database(), { db } = rig;
   try {
+    db.exec("BEGIN");
     for (let n=1;n<=400;n++) put(db,1,n,n%3+1);
+    db.exec("COMMIT");
     db.exec("DROP INDEX entries_target");
     installLegacyEdits(db);
     assert.equal(legacyEditsUseOldIndex(db),false);
@@ -285,6 +302,7 @@ for (const recursive of [false,true]) test(`nested replacements expose the curre
 for (const alias of ["rowid","_rowid_","oid"]) test(`an old writer replacing an edit by ${alias} keeps its lookup exact`, () => {
   const rig = database(), { db } = rig, old = new DatabaseSync(rig.path);
   try {
+    old.exec("PRAGMA synchronous=NORMAL");
     put(db,1,1,1); put(db,2,2,2); put(db,3,3,3);
     while (!legacyEditStep(db,2).ready) { /* prepare */ }
     const displaced = old.prepare("SELECT rowid id FROM entries WHERE thread=2 AND n=2").get()!.id;
@@ -301,7 +319,9 @@ test("an old edit cleanup batch reads only a bounded number of dirty keys", () =
   for (const size of [80, 800]) {
     const rig = database(), { db } = rig;
     try {
+      db.exec("BEGIN");
       for (let n = 1; n <= size; n++) put(db, 1, n, 1);
+      db.exec("COMMIT");
       installLegacyEdits(db);
       while (!legacyEditStep(db).ready) { /* prepare */ }
       db.exec("UPDATE entries SET target=2 WHERE thread=1");

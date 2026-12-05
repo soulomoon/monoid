@@ -1,5 +1,5 @@
-// The batches coded and folded as the station's TypeScript export and restore did before they were the MoonBit
-// program's (station/mb src/replica): the tests' only, beside what of the format the station still reads
+// The batches coded and folded as the station's TypeScript export and restore did before they were the reader's
+// program's (stillfail-pion): the tests' only, beside what of the format the station still reads
 // (src/replica/format.ts, whose names this gives again).
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";

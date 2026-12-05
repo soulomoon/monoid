@@ -53,7 +53,7 @@ import type { Attachment } from "../src/store/rows.ts";
 import { idOf, kept, thumbnail } from "../src/drive/thumbs.ts";
 import { Store } from "../src/store/store.ts";
 import type { Held } from "../src/vault/keeper.ts";
-import { Proxy } from "../src/vault/proxy.ts";
+import { Proxy } from "../src/secret-run/proxy.ts";
 import { runWith } from "../src/vault/run.ts";
 import { exe, fakeBrowser, fakeLogin, idToken, machine, provider, script, upon } from "./accounts-fakes.ts";
 import { settle, testClock } from "./hub-fakes.ts";

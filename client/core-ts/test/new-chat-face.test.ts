@@ -64,14 +64,15 @@ test("a_new_chats_page_asked_anew_makes_the_models_of_the_station_it_starts_on_a
   // (the real path: a station up it starts on, its control drawn)
   assert.equal(page.station.station, CHAT.station);
   assert.equal(typeof page.pick.valueOption.name, "string");
-  // Each time, its station's models once (every profile enabled there serves the workspace: what its page serves and
-  // its control runs on are one list; main: every station's up besides, `stationsWhole`'s, and every option annotated).
-  assert.equal(made.models, makes, "one station's models");
+  // Its station's models once, however many times the page is made (every profile enabled there serves the workspace:
+  // what its page serves and its control runs on are one list, kept while its overview and the minute are; main: every
+  // station's up besides, `stationsWhole`'s, and every option annotated).
+  assert.equal(made.models, 1, "one station's models, once");
   assert.equal(made.annotated, 0, "no option annotated");
   assert.ok(!t.store.liveTopics().some((topic) => topic.topic === "stationsWhole" || topic.topic === "pick"), "no station whole, no panel");
 });
 
-test("another_stations_overview_changing_makes_the_new_chats_page_of_its_one_stations_models_alone", async () => {
+test("another_stations_overview_changing_makes_the_new_chats_page_make_no_stations_models", async () => {
   // (a station the page does not start on: its accounts' allowance read anew. Its row is made again, and the page with
   // it; main made every station's models again for it, `stationsWhole`'s, and the whole panel)
   const t = await workspace();
@@ -81,7 +82,8 @@ test("another_stations_overview_changing_makes_the_new_chats_page_of_its_one_sta
   t.set({ topic: "overview", station: other }, { ...ov, profiles: ov.profiles.map((p: J) => ({ ...p, quota: { ...p.quota, readAt: (p.quota?.readAt ?? 0) + 1 } })) });
   await t.host.time.pass(100);
   const made = workSince(from);
-  assert.equal(made.models, 1, "its one station's models");
+  // (its own station's models kept: its overview is the one they were made of; main made them again, once)
+  assert.equal(made.models, 0, "no station's models made again");
   assert.equal(made.annotated, 0, "no option annotated");
 });
 

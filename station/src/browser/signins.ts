@@ -72,5 +72,6 @@ export function expired(cookies: CookieParam[]): CookieParam[] {
 }
 
 /// A sign-in put into a chat's browser: its request and workspace, sites, and end (unix seconds). Older kept contexts
-/// do not have the workspace.
-export type SignedIn = { request: string; workspace?: string; sites: string[]; until: number };
+/// do not have the workspace or engine. `revoked` marks a grant that was actively revoked or lost across a restart and
+/// must be stripped without returning cookie renewals.
+export type SignedIn = { request: string; workspace?: string; sites: string[]; until: number; engine?: "chrome" | "farview"; revoked?: true };

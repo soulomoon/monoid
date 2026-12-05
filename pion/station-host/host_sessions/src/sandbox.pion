@@ -1,0 +1,207 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "proc"
+import "station_common"
+import "station_sessions_host"
+import "station_sys"
+
+// Sandboxes configured in `<data>/config.json` (`sandboxes`, `station/src/agents/sandbox.ts`),
+// deterministic sandbox names (`sandbox-name.ts`), SSH key generation (`ensureIdentity`), and
+// the shell command that runs the host side of `sandbox-bridge.mjs` through this binary.
+
+struct SandboxCfg {
+  name : String
+  kind : String
+  target : String
+  size : Option[String]
+  identity : Option[String]
+}
+
+fn read_sandboxes(data : String) -> Array[SandboxCfg] {
+  let out : Array[SandboxCfg] = []
+  let raw = match station_sys::read_file_strict(data + "/config.json") { Ok(b) => b.to_string(); Err(_) => return out }
+  let cfg = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return out }
+  match base_codec::json_get(cfg, "sandboxes") {
+    Some(Arr(items)) => {
+      for item in items {
+        let name = field(item, "name").trim()
+        let kind = field(item, "kind").trim()
+        let target = field(item, "target").trim()
+        if name == "" { continue }
+        if kind != "colab" && target == "" { continue }
+        let size = match base_codec::json_get(item, "size") { Some(Str(s)) if s.trim() != "" => Some(s.trim()); _ => None }
+        let identity = match base_codec::json_get(item, "identity") { Some(Str(s)) if s.trim() != "" => Some(s.trim()); _ => None }
+        out.push(SandboxCfg::{ name: name, kind: kind, target: target, size: size, identity: identity })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn sandboxes_info(data : String) -> Array[station_sessions_host::SandboxInfo] {
+  let out : Array[station_sessions_host::SandboxInfo] = []
+  for s in read_sandboxes(data) {
+    if s.kind != "colab" { out.push(station_sessions_host::SandboxInfo::{ name: s.name, is_colab: false, accounts: 0 }) }
+  }
+  out
+}
+
+fn sandboxes_names_json(data : String) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for s in read_sandboxes(data) {
+    if s.kind != "colab" { out.push(base_codec::json_obj([("name", base_codec::json_str(s.name))])) }
+  }
+  base_codec::json_arr(out)
+}
+
+fn find_sandbox(data : String, name : String) -> Option[SandboxCfg] {
+  let lower = station_common::ascii_lower(name.trim())
+  for s in read_sandboxes(data) {
+    if station_common::ascii_lower(s.name) == lower { return Some(s) }
+  }
+  None
+}
+
+// Exact match to `station/src/agents/sandbox-name.ts` `sandboxName`.
+fn sandbox_name(key : String) -> String {
+  let lower = station_common::ascii_lower(key)
+  let sb = StringBuilder::new()
+  let mut prev_dash = true
+  let mut n = 0
+  for i in 0..<lower.length() {
+    if n >= 16 { break }
+    let c = lower.code_unit_at(i)
+    let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+    if alnum {
+      sb.write_string(lower.slice(i, i + 1))
+      prev_dash = false
+      n += 1
+    } else if !prev_dash && n < 16 {
+      sb.write_string("-")
+      prev_dash = true
+      n += 1
+    }
+  }
+  let mut clean = sb.to_string()
+  while clean.ends_with("-") { clean = clean.slice(0, clean.length() - 1) }
+  let hash = crypto::sha256_hex(key.to_bytes()).slice(0, 10)
+  if clean == "" { "s-" + hash } else { "s-" + clean + "-" + hash }
+}
+
+fn sandbox_identity_path(data : String) -> String { data + "/run/sandbox/id_ed25519" }
+fn sandbox_known_hosts_path(data : String) -> String { data + "/run/sandbox/known_hosts" }
+
+fn ensure_sandbox_identity(w : World, data : String) -> Result[Unit, String] {
+  let file = sandbox_identity_path(data)
+  if fs_exists(w, file) { return Ok(()) }
+  let _ = station_sys::mkdir_p(data + "/run/sandbox")
+  let opts = proc::spawn_options()
+  match host_runtime::with_child(w, ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "stillfail-station", "-f", file], opts, fn(child : proc::Child) -> Result[Unit, String] {
+    match proc::child_wait(w, child)? {
+      Exited(0) => Ok(())
+      _ => Err("ssh-keygen failed")
+    }
+  }) {
+    Ok(_) => Ok(())
+    Err(_) => Err("ssh-keygen did not make the station's key")
+  }
+}
+
+fn sandbox_ssh_to(data : String, dest : String, identity : Option[String]) -> Array[base_codec::Json] {
+  let id_path = identity.unwrap_or(sandbox_identity_path(data))
+  let argv = [
+    "ssh", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+    "-o", "StrictHostKeyChecking=accept-new", "-i", id_path, "-o", "IdentitiesOnly=yes",
+    "-o", "UserKnownHostsFile=" + sandbox_known_hosts_path(data), dest,
+  ]
+  let out : Array[base_codec::Json] = []
+  for a in argv { out.push(base_codec::json_str(a)) }
+  out
+}
+
+fn sh_quote(s : String) -> String {
+  "'" + s.replace("'", "'\\''") + "'"
+}
+
+fn replace_first_str(s : String, needle : String, repl : String) -> String {
+  let at = s.index_of(needle)
+  if at < 0 { return s }
+  s.slice(0, at) + repl + s.slice(at + needle.length(), s.length())
+}
+
+// Exact match to `station/src/agents/sandbox.ts` `sandboxCommand` for l4es sandboxes.
+fn build_sandbox_command(
+  data : String,
+  exe : String,
+  bridge : String,
+  cfg : SandboxCfg,
+  place : base_codec::Json,
+  command : String,
+  cwd : String,
+  ports : Array[Int],
+  lost_file : String,
+) -> String {
+  let session = field(place, "session")
+  let name = sandbox_name(cfg.name + "|" + session)
+  let ssh = sandbox_ssh_to(data, replace_first_str(cfg.target, "{name}", name), cfg.identity)
+  let base_fields = fn() -> Array[(String, base_codec::Json)] {
+    let fs : Array[(String, base_codec::Json)] = [("ssh", base_codec::json_arr(ssh))]
+    match cfg.size {
+      Some(sz) => {
+        let cr = sandbox_ssh_to(data, replace_first_str(cfg.target, "{name}", "_"), cfg.identity)
+        cr.push(base_codec::json_str("create"))
+        cr.push(base_codec::json_str(name))
+        cr.push(base_codec::json_str("--size"))
+        cr.push(base_codec::json_str(sz))
+        fs.push(("create", base_codec::json_arr(cr)))
+      }
+      None => ()
+    }
+    fs.push(("root", base_codec::json_obj([("path", base_codec::json_str(data))])))
+    fs.push(("dirs", base_codec::json_arr([base_codec::json_str(cwd)])))
+    fs
+  }
+  let ports_j : Array[base_codec::Json] = []
+  for p in ports { ports_j.push(base_codec::json_int(p)) }
+  let run_fs = base_fields()
+  run_fs.push(("ports", base_codec::json_arr(ports_j)))
+  run_fs.push(("sync", base_codec::json_arr([base_codec::json_obj([
+    ("path", base_codec::json_str(cwd)),
+    ("mode", base_codec::json_str("whole")),
+    ("back", base_codec::json_bool(false)),
+    ("dir", base_codec::json_bool(true)),
+  ])])))
+  run_fs.push(("program", base_codec::json_str("/bin/sh")))
+  run_fs.push(("args", base_codec::json_arr([base_codec::json_str("-c"), base_codec::json_str(command)])))
+  run_fs.push(("cwd", base_codec::json_str(cwd)))
+  run_fs.push(("lostFile", base_codec::json_str(lost_file)))
+  let bridged = fn(spec : Array[(String, base_codec::Json)]) -> String {
+    sh_quote(exe) + " " + sh_quote(bridge) + " " + sh_quote("host") + " " + sh_quote(base_codec::json_stringify(base_codec::json_obj(spec)))
+  }
+  let back_items : Array[base_codec::Json] = []
+  match base_codec::json_get(place, "back") {
+    Some(Arr(bs)) => {
+      for b in bs {
+        match b {
+          Str(rel) if rel != "" => back_items.push(base_codec::json_obj([
+            ("path", base_codec::json_str(cwd + "/" + rel)),
+            ("mode", base_codec::json_str("whole")),
+            ("push", base_codec::json_bool(false)),
+            ("dir", base_codec::json_bool(false)),
+          ]))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if back_items.length() == 0 {
+    bridged(run_fs)
+  } else {
+    let back_fs = base_fields()
+    back_fs.push(("sync", base_codec::json_arr(back_items)))
+    bridged(run_fs) + "; code=$?; " + bridged(back_fs) + "; exit $code"
+  }
+}

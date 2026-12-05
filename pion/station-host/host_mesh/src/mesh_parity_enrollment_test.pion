@@ -1,0 +1,170 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_store"
+
+fn mpe_hex_rep(pair : String) -> String {
+  let mut s = ""
+  for _ in 0..<32 { s = s + pair }
+  s
+}
+
+fn mpe_secret(b : Int) -> Bytes {
+  let out = Bytes::new(32)
+  for i in 0..<32 { out[i] = (b & 0xFF) as Byte }
+  out
+}
+
+fn mpe_open_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  match db.exec(station_store::mesh_schema_ddl()) {
+    Ok(_) => ()
+    Err(e) => panic("mesh_schema_ddl: " + e.message)
+  }
+  db
+}
+
+fn mpe_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(row)) => match row.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing integer count")
+    }
+    _ => panic("count query failed")
+  }
+}
+
+test "mesh-enrollment: scoped tokens expire, commit exactly one registration, and store digest only" {
+  let db = mpe_open_db()
+  let sid = mpe_hex_rep("01")
+  let other_sid = mpe_hex_rep("04")
+  let issuer = mpe_hex_rep("02")
+  let node = mpe_hex_rep("03")
+  let node2 = mpe_hex_rep("05")
+
+  let issued = match relay_token_issue(db, issuer, sid, "relay", "lin@example.com", 1000L, mpe_secret(1)) {
+    Ok(j) => j
+    Err(e) => panic("issue: " + e)
+  }
+  let token = match base_codec::json_get(issued, "token") { Some(Str(s)) => s; _ => panic("token") }
+  debug_assert(relay_token_redeem(db, issuer, other_sid, token, node, 1000L).is_err(), "wrong scope refused")
+
+  let reg = match relay_token_redeem(db, issuer, sid, token, node, 1000L) {
+    Ok(r) => r
+    Err(e) => panic("redeem: " + e)
+  }
+  debug_assert(reg.generation == 1L && reg.revoked == 0, "generation 1 active")
+  debug_assert(relay_token_redeem(db, issuer, sid, token, node2, 1000L).is_err(), "replay refused")
+  debug_assert(mpe_count(db, "SELECT COUNT(*) AS n FROM mesh_relay_registrations", []) == 1L, "exactly 1 registration")
+
+  let exp_issued = match relay_token_issue(db, issuer, sid, "expired", "lin@example.com", 1000L, mpe_secret(2)) {
+    Ok(j) => j
+    Err(e) => panic("issue expired: " + e)
+  }
+  let exp_tok = match base_codec::json_get(exp_issued, "token") { Some(Str(s)) => s; _ => panic("exp token") }
+  let exp_at = match base_codec::json_get(exp_issued, "expires") { Some(Num(n, _)) => n.to_int64(); _ => panic("expires") }
+  debug_assert(relay_token_redeem(db, issuer, sid, exp_tok, node, exp_at).is_err(), "expired token refused at boundary")
+  match db.first("SELECT hash FROM mesh_relay_tokens LIMIT 1", []) {
+    Ok(Some(row)) => match row.get("hash") {
+      Some(Str(h)) => debug_assert(h != exp_tok && h.length() == 64, "only sha256 digest is stored")
+      _ => panic("missing hash")
+    }
+    _ => panic("missing stored token")
+  }
+  db.close()
+}
+
+test "mesh-enrollment: failed registration rolls back consumption, revocation survives reload, and 32-token cap prunes expired" {
+  let db = mpe_open_db()
+  let sid = mpe_hex_rep("01")
+  let issuer = mpe_hex_rep("02")
+  let node = mpe_hex_rep("03")
+
+  let issued = relay_token_issue(db, issuer, sid, "relay", "lin@example.com", 1000L, mpe_secret(10)).unwrap_or(base_codec::json_null())
+  let token = match base_codec::json_get(issued, "token") { Some(Str(s)) => s; _ => panic("tok") }
+  match db.exec("CREATE TRIGGER reject_mesh_relay BEFORE INSERT ON mesh_relay_registrations BEGIN SELECT RAISE(ABORT, 'storage failure'); END;") {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  match relay_token_redeem(db, issuer, sid, token, node, 1000L) {
+    Err(e) => debug_assert(e.contains("storage failure"), "trigger abort must surface 'storage failure', got: " + e)
+    Ok(_) => panic("trigger must abort redeem")
+  }
+  match db.exec("DROP TRIGGER reject_mesh_relay") {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  // Token was not consumed by the failed transaction, so retry succeeds.
+  let reg1 = match relay_token_redeem(db, issuer, sid, token, node, 1000L) {
+    Ok(r) => r
+    Err(e) => panic("retry redeem after rollback: " + e)
+  }
+  debug_assert(reg1.generation == 1L, "generation 1")
+
+  // Revoke bumps generation to 2 and is idempotent on repeated revoke.
+  let rev1 = match relay_registration_revoke(db, issuer, sid, node) {
+    Ok(r) => r
+    Err(e) => panic("revoke: " + e)
+  }
+  debug_assert(rev1.generation == 2L && rev1.revoked == 1, "revoked at gen 2")
+  let rev2 = match relay_registration_revoke(db, issuer, sid, node) {
+    Ok(r) => r
+    Err(e) => panic("revoke again: " + e)
+  }
+  debug_assert(rev2.generation == 2L && rev2.revoked == 1, "second revoke keeps gen 2")
+  debug_assert(relay_token_redeem(db, issuer, sid, token, node, 1000L).is_err(), "used token stays invalid")
+
+  // Re-enrolling same node after revocation bumps generation to 3.
+  let again = relay_token_issue(db, issuer, sid, "relay again", "lin@example.com", 1000L, mpe_secret(11)).unwrap_or(base_codec::json_null())
+  let tok2 = match base_codec::json_get(again, "token") { Some(Str(s)) => s; _ => panic("tok2") }
+  let reg3 = match relay_token_redeem(db, issuer, sid, tok2, node, 1000L) {
+    Ok(r) => r
+    Err(e) => panic("re-enroll: " + e)
+  }
+  debug_assert(reg3.generation == 3L && reg3.revoked == 0, "re-enrolled at gen 3")
+
+  // Per-workspace bound of 32 pending tokens, pruned once expired.
+  let sid2 = mpe_hex_rep("09")
+  for i in 0..<32 {
+    debug_assert(relay_token_issue(db, issuer, sid2, "r", "lin@example.com", 1000L, mpe_secret(30 + i)).is_ok(), "issue #" + i.to_string())
+  }
+  match relay_token_issue(db, issuer, sid2, "r", "lin@example.com", 1000L, mpe_secret(99)) {
+    Err(e) => debug_assert(e.contains("too many"), "33rd pending token must say 'too many', got: " + e)
+    Ok(_) => panic("33rd pending token must be refused")
+  }
+  debug_assert(relay_token_issue(db, issuer, sid2, "r", "lin@example.com", 1000L + 86400000L, mpe_secret(100)).is_ok(), "expired tokens pruned")
+  debug_assert(mpe_count(db, "SELECT COUNT(*) AS n FROM mesh_relay_tokens WHERE scope = ?1", [base_codec::json_str(sid2)]) == 1L, "1 token remains")
+  db.close()
+}
+
+test "mesh-enrollment: relay_take enforces admitted issuer, signature integrity, and monotonic generation across revocation" {
+  let db = mpe_open_db()
+  let sid = mpe_hex_rep("01")
+  let other_sid = mpe_hex_rep("04")
+  let node = mpe_hex_rep("03")
+  let seed = mpe_secret(70)
+  let pub_bytes = match crypto::ed25519_public_key(seed) { Ok(b) => b; Err(_) => panic("ed25519_public_key") }
+  let issuer = base_codec::hex_encode(pub_bytes)
+  let issuers = [issuer]
+
+  let r1 = RelayRegistration::{ sid, node, issuer, generation: 1L, name: "relay", made_by: "member", revoked: 0 }
+  let r2 = RelayRegistration::{ ..r1, generation: 2L, revoked: 1 }
+  let r3 = RelayRegistration::{ ..r1, generation: 3L, revoked: 0 }
+  let s1 = match sign_relay_record(r1, seed) { Ok(s) => s; Err(e) => panic("sign r1: " + e) }
+  let s2 = match sign_relay_record(r2, seed) { Ok(s) => s; Err(e) => panic("sign r2: " + e) }
+  let s3 = match sign_relay_record(r3, seed) { Ok(s) => s; Err(e) => panic("sign r3: " + e) }
+
+  debug_assert(relay_record_of(s1, sid, []).is_err(), "unadmitted issuer refused")
+  debug_assert(relay_record_of(s1, other_sid, issuers).is_err(), "wrong scope refused")
+  let tampered = SignedRecord::{ body: s1.body.replace("\"generation\":1", "\"generation\":2"), signature: s1.signature }
+  debug_assert(relay_record_of(tampered, sid, issuers).is_err(), "tampered body fails signature check")
+
+  debug_assert(relay_take(db, s1, sid, issuers) == Ok(true), "accept grant gen 1")
+  debug_assert(relay_take(db, s2, sid, issuers) == Ok(true), "accept revocation gen 2")
+  debug_assert(relay_take(db, s1, sid, issuers) == Ok(false), "old grant gen 1 cannot undo revocation")
+  debug_assert(relay_take(db, s3, sid, issuers) == Ok(true), "newer grant gen 3 accepted")
+  db.close()
+}

@@ -12,7 +12,7 @@
 // that is gone (`del`: its table and key), a session or thread deleted with everything of it (`gone`), or an attached
 // file (`file`: its hash, size and where it was). A later record of a key stands for an earlier one; folding them
 // (`Folded`) is what both a restore and the folding of small batches into one do. The coding and folding are the
-// MoonBit program's (station/mb src/replica); the TypeScript it is held to is the tests' (test/reference/replica-format.ts).
+// reader program's (stillfail-pion); the TypeScript it is held to is the tests' (test/reference/replica-format.ts).
 /// The batches' format: a restorer takes those of its own version or before.
 export const VERSION = 1;
 

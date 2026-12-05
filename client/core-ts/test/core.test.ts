@@ -203,8 +203,10 @@ test("a_kept_credential_reaches_the_stations_without_ember_cloud", async () => {
   host.store(STORAGE_KEY, [account("s1", "a@x.com", "阿一", "a", "r", nowS(host) + 3600)]);
   let up = true;
   let asked = 0;
+  let tried = 0;
   host.onFetch((req) => {
     const path = req.url.replace("https://stillfail.test", "");
+    if (path === "/v1/workspaces/ws/credential") tried++;
     if (!up) throw new HostError("offline");
     if (path === "/v1/me") return jsonResponse(200, { workspaces: [{ id: "ws", name: "W" }], invitations: [], relay_url: "https://relay.test" });
     if (path === "/v1/workspaces/ws/credential") {
@@ -237,8 +239,27 @@ test("a_kept_credential_reaches_the_stations_without_ember_cloud", async () => {
   await host.settle();
   assert.equal(asked, 3);
   assert.equal((await credential(false)).credential, "c3");
+  // Kept from before the cloud gave relay tokens, an hour old (a device key not asked for this run): served, and asked
+  // for again beside it once a run; an ask that failed (offline) is asked again; the cloud giving none, nothing more asked.
+  const hourOld = { credential: "tokenless", issued_at: nowS(host) - 3600, expires_at: nowS(host) + 29 * 86400, relay_url: "https://relay.test" };
+  const other = () => run(inner.cloudSync.credential("ws", "dev2", false, null));
+  host.store(`${CREDENTIAL_KEY}/s1/ws`, kept(hourOld, "dev2"));
+  const askedBefore = asked;
+  const triedBefore = tried;
+  up = false;
+  assert.equal((await other()).credential, "tokenless");
+  await host.settle();
+  assert.equal([tried - triedBefore, asked - askedBefore].join(), "1,0", "asked beside it, the cloud out of reach");
+  up = true;
+  assert.equal((await other()).credential, "tokenless");
+  await host.settle();
+  assert.equal(asked, askedBefore + 1, "asked again beside it");
+  host.store(`${CREDENTIAL_KEY}/s1/ws`, kept(hourOld, "dev2"));
+  assert.equal((await other()).credential, "tokenless");
+  await host.settle();
+  assert.equal(asked, askedBefore + 1, "once a run");
   host.store(`${CREDENTIAL_KEY}/s1/ws`, kept(old, "other"));
-  assert.equal((await credential(false)).credential, "c4");
+  assert.equal((await credential(false)).credential, "c5");
   await run(inner.accounts.signOut("s1"));
   await host.time.pass(10);
   assert.equal(host.stored(`${CREDENTIAL_KEY}/s1/ws`), undefined);
@@ -709,6 +730,27 @@ async function stationCore() {
   const core = await Core.create(host, { clock: host.time.clock, sample: 0 });
   return { host, core };
 }
+
+test("workspace order survives a restart and a malformed patch leaves it intact", async () => {
+  const { host, core } = await stationCore();
+  const ui = core.connect();
+  const order = ["w2", "w1"];
+  call(core, ui, 1, "prefs.set", { workspaceOrder: order });
+  await host.settle();
+  call(core, ui, 2, "prefs.set", { workspaceOrder: ["w1", 1] });
+  await host.settle();
+  assert.ok(host.emitted.some(([, m]) => "id" in m && m.id === 2 && "error" in m));
+  await run(core.inner.data.written);
+  core.close();
+  const reopened = await Core.create(host, { clock: host.time.clock, sample: 0 });
+  const ui2 = reopened.connect();
+  subscribe(reopened, ui2, 3, { topic: "prefs" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.deepEqual(v(values, 3).workspaceOrder, order);
+  reopened.close();
+});
 
 test("removed legacy shortcuts are kept per workspace on the device", async () => {
   const { host, core } = await stationCore();

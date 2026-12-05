@@ -19,6 +19,7 @@ import type { Events } from "./own-process.ts";
 import { expandRoute, profileEnv, profileModel } from "./profiles.ts";
 import { cleanEnv, failureOf, uuid, type FailureReason, type OpenOptions } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -38,7 +39,7 @@ export const USAGE = "stillfail-usage.jsonl";
 export const grokEffort = (effort: string | undefined) => (effort && ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined);
 
 /// What failed a turn, from what Grok Build said of it (SuperGrok's sign-in is a subscription's). What the program reads
-/// a process by does this (mb/src/acp `classify`); this is what it is held to.
+/// a process by does this (stillfail-pion `classify`); this is what it is held to.
 export const classifyFailure = (text: string): FailureReason => failureOf(text, { auth: ["access token", "subscription"] });
 
 /// A turn's usage as the station keeps it beside the transcript (counted by usage/counter.ts): its input less what was
@@ -109,6 +110,7 @@ export function grokEnv(options: OpenOptions): Record<string, string> {
   // with the profile's and the station's, as Claude Code runs with its profile's home here.
   for (const vendor of ["CLAUDE", "CURSOR"]) for (const cell of ["SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS", "SESSIONS"]) env[`GROK_${vendor}_${cell}_ENABLED`] = "false";
   env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
+  applyGitIdentityEnv(env, options.gitIdentity);
   return env;
 }
 
@@ -139,7 +141,7 @@ export class GrokDriver extends AcpDriver<GrokSession> {
 }
 
 /// A session: its subagents' steps (a session of its own each in the process, said spawned and finished in Grok Build's
-/// own notifications) are the program's to read, under the call that spawned them (mb/src/acp `under_parent`).
+/// own notifications) are the program's to read, under the call that spawned them (stillfail-pion `under_parent`).
 export class GrokSession extends AcpSession {
   /// The profile's home (its sessions are in grokHome of it).
   private readonly home: string;

@@ -459,7 +459,11 @@ export class DeviceTools {
       const email = str(a, "requester_email") ?? context.user_email ?? null;
       return email === null || email === "" ? fail("invalid_request", "requester_email is required") : Effect.succeed(email);
     };
-    const refused = (e: unknown) => new ToolError({ code: (e as { code?: string }).code ?? "failed", message: (e as Error).message });
+    // (a machine-readable code only: a `Said`'s `code` is its words' notice code, ops/notice-code.ts)
+    const refused = (e: unknown) => {
+      const c = (e as { code?: unknown }).code;
+      return new ToolError({ code: typeof c === "string" ? c : "failed", message: (e as Error).message });
+    };
     switch (op) {
       case "session.start":
         return Effect.gen(function* () {

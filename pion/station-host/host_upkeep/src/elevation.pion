@@ -1,0 +1,433 @@
+import "base64"
+import "base_codec"
+import "host_runtime"
+import "js_json"
+import "proc"
+import "station_common"
+import "station_sys"
+
+// Running a Windows station as the machine's administrator (station/src/elevation/elevation.ts + module.ts).
+// Keeps `run/elevation.json` and `windows.json` (`admin`) in Node's exact format, generates the same UAC prompt
+// (`ask_script`), elevated apply (`apply_script`), and restart (`restart_script`) PowerShell scripts, and serves
+// `overview.elevation` + `PUT /elevation` on Windows.
+
+pub let ELEVATION_ASK_MS : Int64 = 120000L
+let ELEVATION_RESTART_S : Int = 180
+let ELEVATION_APPLY_MS : Int64 = 60000L
+
+pub struct ElevationKept {
+  want : Bool
+  at : Int64
+  step : String // "" | "asking" | "applying" | "restarting"
+  failed : String // "" | "declined" | "unanswered" | "notStarted" | "error"
+  message : String
+}
+
+pub struct ElevationSnap {
+  elevated : Bool
+  admin : Bool
+  on : Bool
+  kept : Option[ElevationKept]
+  prev_kept : Option[ElevationKept]
+  changing : Bool
+  made : Int64
+}
+
+pub struct ElevationDoor {
+  data : String
+  app : String
+  state : Mutex[Array[ElevationSnap]]
+}
+
+fn elev_strip_bom(s : String) -> String {
+  let b = s.to_bytes()
+  if b.length() >= 3 && (b[0].to_int() & 0xFF) == 0xEF && (b[1].to_int() & 0xFF) == 0xBB && (b[2].to_int() & 0xFF) == 0xBF {
+    b.slice(3, b.length()).to_string()
+  } else {
+    s
+  }
+}
+
+pub fn elevation_kept_in(text : Option[String]) -> Option[ElevationKept] {
+  let raw = elev_strip_bom(text.unwrap_or(""))
+  let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return None }
+  let want = match base_codec::json_get(j, "want") { Some(Bool(b)) => b; _ => return None }
+  let at = match base_codec::json_get(j, "at") { Some(Num(v, _)) => v.to_int64(); _ => 0L }
+  let step = match base_codec::json_get(j, "step") { Some(Str(s)) => s; _ => "" }
+  let failed = match base_codec::json_get(j, "failed") { Some(Str(s)) => s; _ => "" }
+  let message = match base_codec::json_get(j, "message") { Some(Str(s)) => s; _ => "" }
+  Some(ElevationKept::{ want: want, at: at, step: step, failed: failed, message: message })
+}
+
+fn elev_windows_json(text : Option[String]) -> base_codec::Json {
+  let raw = elev_strip_bom(text.unwrap_or(""))
+  match base_codec::json_parse(raw) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
+}
+
+pub fn elevation_on_in(text : Option[String]) -> Bool {
+  match base_codec::json_get(elev_windows_json(text), "admin") { Some(Bool(true)) => true; _ => false }
+}
+
+pub fn default_windows_task(data : String) -> String {
+  let mut end = data.length()
+  while end > 0 && (data.code_unit_at(end - 1) == 47 || data.code_unit_at(end - 1) == 92) { end -= 1 }
+  let trimmed = data.slice(0, end)
+  let mut last_sep = -1
+  for i in 0..<trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    if c == 47 || c == 92 { last_sep = i }
+  }
+  let leaf = station_common::ascii_lower(trimmed.slice(last_sep + 1, trimmed.length()))
+  if leaf == ".monoid" { "Monoid station" } else { "still.fail station" }
+}
+
+fn elev_kept_json(k : ElevationKept) -> String {
+  let fs : Array[(String, base_codec::Json)] = [("want", base_codec::json_bool(k.want)), ("at", base_codec::json_int64(k.at))]
+  if k.step != "" { fs.push(("step", base_codec::json_str(k.step))) }
+  if k.failed != "" { fs.push(("failed", base_codec::json_str(k.failed))) }
+  if k.message != "" { fs.push(("message", base_codec::json_str(k.message))) }
+  base_codec::json_stringify(base_codec::json_obj(fs))
+}
+
+fn elev_read_opt(path : String) -> Option[String] {
+  match station_sys::read_file_strict(path) { Ok(bs) => Some(bs.to_string()); Err(_) => None }
+}
+
+fn elev_write_str(path : String, text : String) -> Bool {
+  station_sys::write_file_atomic(path, text.to_bytes())
+}
+
+fn elev_exists(path : String) -> Bool { station_sys::stat_raw(path).is_some() }
+
+fn elev_join(a : String, b : String) -> String {
+  if station_sys::os_name() == "win32" { a + "\\" + b } else { a + "/" + b }
+}
+
+pub fn ElevationDoor::new(data : String, app : String) -> ElevationDoor {
+  let kept = elevation_kept_in(elev_read_opt(elev_join(elev_join(data, "run"), "elevation.json")))
+  let on = elevation_on_in(elev_read_opt(elev_join(data, "windows.json")))
+  let snap = ElevationSnap::{ elevated: false, admin: false, on: on, kept: kept, prev_kept: None, changing: false, made: 0L }
+  ElevationDoor::{ data: data, app: app, state: Mutex::new([snap]) }
+}
+
+/// Sets probed `(elevated, admin)` (used by startup probe and tests) and reconciles any pre-restart `step`.
+pub fn ElevationDoor::apply_probe(self : ElevationDoor, now_ms : Int64, elevated : Bool, admin : Bool) -> Unit {
+  let run_path = elev_join(elev_join(self.data, "run"), "elevation.json")
+  let mut write_text : Option[String] = None
+  let mut clear_file = false
+  let cell = self.state.lock()
+  let st = cell[0]
+  let mut next_kept = st.kept
+  let mut next_made = st.made
+  match st.kept {
+    Some(k) if k.step != "" => {
+      if k.step == "restarting" && k.want != elevated {
+        let nk = ElevationKept::{ want: k.want, at: now_ms, step: "", failed: "notStarted", message: "" }
+        next_kept = Some(nk)
+        next_made += 1L
+        write_text = Some(elev_kept_json(nk))
+      } else {
+        next_kept = None
+        next_made += 1L
+        clear_file = true
+      }
+    }
+    _ => ()
+  }
+  cell[0] = ElevationSnap::{ ..st, elevated: elevated, admin: admin, kept: next_kept, made: next_made }
+  self.state.unlock()
+  match write_text { Some(t) => { let _ = elev_write_str(run_path, t) }; None => () }
+  if clear_file { let _ = station_sys::unlink(run_path) }
+}
+
+/// Probes current Windows process elevation & Administrators group membership via PowerShell.
+pub fn ElevationDoor::probe_start(self : ElevationDoor, w : World, stop : host_runtime::CancelToken) -> Unit {
+  if station_sys::os_name() != "win32" { return }
+  let script = "$id = [Security.Principal.WindowsIdentity]::GetCurrent()\r\n" +
+  "$e = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n" +
+  "$a = [bool](& (Join-Path $env:SystemRoot 'System32\\whoami.exe') /groups /fo csv | Select-String -SimpleMatch 'S-1-5-32-544')\r\n" +
+  "Write-Output ([string]$e + ' ' + [string]$a)"
+  let encoded = base64::encode(js_json::utf16le_bytes(js_json::utf16_units(script)))
+  let (elev, adm) = match run_output(w, stop, ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], 15000) {
+    Ok(out) => {
+      let parts : Array[String] = []
+      for p in out.trim().split(" ") { if p != "" { parts.push(p) } }
+      (parts.length() >= 1 && parts[0] == "True", parts.length() >= 2 && parts[1] == "True")
+    }
+    Err(_) => (false, false)
+  }
+  self.apply_probe(clock_now_ms(w), elev, adm)
+}
+
+pub fn ElevationDoor::reload(self : ElevationDoor) -> Unit {
+  let cell0 = self.state.lock()
+  let made = cell0[0].made
+  self.state.unlock()
+  let kept = elevation_kept_in(elev_read_opt(elev_join(elev_join(self.data, "run"), "elevation.json")))
+  let on = elevation_on_in(elev_read_opt(elev_join(self.data, "windows.json")))
+  let cell = self.state.lock()
+  let st = cell[0]
+  cell[0] = ElevationSnap::{ ..st, kept: if st.made == made { kept } else { st.kept }, on: on }
+  self.state.unlock()
+}
+
+pub fn ElevationDoor::view(self : ElevationDoor, manage : Bool) -> base_codec::Json {
+  let cell = self.state.lock()
+  let st = cell[0]
+  self.state.unlock()
+  let fs : Array[(String, base_codec::Json)] = [
+    ("on", base_codec::json_bool(st.on)),
+    ("elevated", base_codec::json_bool(st.elevated)),
+    ("canElevate", base_codec::json_bool(st.elevated || st.admin)),
+  ]
+  match st.kept {
+    Some(k) if k.step != "" => {
+      fs.push(("step", base_codec::json_str(k.step)))
+      fs.push(("want", base_codec::json_bool(k.want)))
+    }
+    Some(k) if k.failed != "" => {
+      fs.push(("failed", base_codec::json_str(k.failed)))
+      fs.push(("want", base_codec::json_bool(k.want)))
+      if k.message != "" { fs.push(("message", base_codec::json_str(k.message))) }
+    }
+    _ => ()
+  }
+  fs.push(("manage", base_codec::json_bool(manage)))
+  base_codec::json_obj(fs)
+}
+
+// ---- PowerShell script generators (1:1 with station/src/elevation/elevation.ts) ----
+
+fn ps_quote(s : String) -> String { "'" + s.replace("'", "''") + "'" }
+
+fn ps_bom() -> String {
+  let b = Bytes::new(3)
+  b[0] = (0xEF).to_byte()
+  b[1] = (0xBB).to_byte()
+  b[2] = (0xBF).to_byte()
+  b.to_string()
+}
+
+pub fn elevation_ask_script(apply : String, elevate : Bool) -> String {
+  let verb = if elevate { " -Verb RunAs" } else { "" }
+  let args = "-ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', " + ps_quote("\"" + apply + "\"")
+  "$ps = (Get-Process -Id $PID).Path\r\n" +
+  "try {\r\n" +
+  "  Start-Process $ps " + args + " -WindowStyle Hidden" + verb + " -ErrorAction Stop | Out-Null\r\n" +
+  "  exit 0\r\n" +
+  "} catch {\r\n" +
+  "  $e = $_.Exception; while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }\r\n" +
+  "  if ($e -and $e.NativeErrorCode -eq 1223) { exit 4 }\r\n" +
+  "  exit 5\r\n" +
+  "}"
+}
+
+fn ps_notes(run_dir : String, data : String, on : Bool) -> String {
+  let bstr = if on { "true" } else { "false" }
+  "$state = " + ps_quote(elev_join(run_dir, "elevation.json")) + "\r\n" +
+  "$windowsJson = " + ps_quote(elev_join(data, "windows.json")) + "\r\n" +
+  "function WriteAtom([string]$path, [string]$content) {\r\n" +
+  "  $tmp = $path + '.tmp.' + $PID\r\n" +
+  "  [IO.File]::WriteAllText($tmp, $content, [Text.UTF8Encoding]::new($false))\r\n" +
+  "  Move-Item -LiteralPath $tmp -Destination $path -Force\r\n" +
+  "}\r\n" +
+  "function Note([hashtable]$s) {\r\n" +
+  "  $s.want = $" + bstr + "\r\n" +
+  "  $s.at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()\r\n" +
+  "  WriteAtom $state ($s | ConvertTo-Json -Compress)\r\n" +
+  "}\r\n" +
+  "function Keep([bool]$admin) {\r\n" +
+  "  $kept = [ordered]@{}\r\n" +
+  "  try { (Get-Content -Raw -LiteralPath $windowsJson | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $kept[$_.Name] = $_.Value } } catch {}\r\n" +
+  "  if ($admin) { $kept.admin = $true } else { $kept.Remove('admin') }\r\n" +
+  "  if ($kept.Count -gt 0) { WriteAtom $windowsJson ($kept | ConvertTo-Json) }\r\n" +
+  "  else { Remove-Item -LiteralPath $windowsJson -ErrorAction SilentlyContinue }\r\n" +
+  "}\r\n" +
+  "function Level([string]$task, [string]$level) {\r\n" +
+  "  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name\r\n" +
+  "  Set-ScheduledTask -TaskName $task -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel $level) -ErrorAction Stop | Out-Null\r\n" +
+  "}\r\n"
+}
+
+pub fn elevation_apply_script(run_dir : String, data : String, task : String, on : Bool, deadline : Int64, restart : Bool, runner : String) -> String {
+  let level = if on { "Highest" } else { "Limited" }
+  let own = task + " elevation"
+  let bstr = if on { "true" } else { "false" }
+  let tail = if restart {
+    "  $ps = (Get-Process -Id $PID).Path\r\n" +
+    "  $action = New-ScheduledTaskAction -Execute " + ps_quote(runner) + " -Argument ('--run \"' + $ps + '\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + " + ps_quote(elev_join(run_dir, "elevation-restart.ps1")) + " + '\"') -WorkingDirectory " + ps_quote(run_dir) + "\r\n" +
+    "  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew\r\n" +
+    "  $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest\r\n" +
+    "  Register-ScheduledTask -TaskName " + ps_quote(own) + " -Action $action -Settings $settings -Principal $principal -Force | Out-Null\r\n" +
+    "  Note @{ step = 'restarting' }\r\n" +
+    "  Start-ScheduledTask -TaskName " + ps_quote(own) + "\r\n"
+  } else {
+    "  Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue\r\n"
+  }
+  ps_bom() + "$ErrorActionPreference = 'Stop'\r\n" + ps_notes(run_dir, data, on) +
+  "if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt " + deadline.to_string() + ") { exit 3 }\r\n" +
+  "Note @{ step = 'applying' }\r\n$was = $null\r\ntry {\r\n" +
+  "  $was = [string](Get-ScheduledTask -TaskName " + ps_quote(task) + ").Principal.RunLevel\r\n" +
+  "  Level " + ps_quote(task) + " '" + level + "'\r\n" +
+  "  Keep $" + bstr + "\r\n" + tail +
+  "} catch {\r\n  $why = $_.Exception.Message\r\n" +
+  "  if ($was) { try { Level " + ps_quote(task) + " $was } catch {}; Keep ($was -eq 'Highest') }\r\n" +
+  "  Note @{ failed = 'error'; message = $why }\r\n  exit 1\r\n}\r\n"
+}
+
+pub fn elevation_restart_script(run_dir : String, data : String, app : String, task : String, on : Bool) -> String {
+  let back = if on { "Limited" } else { "Highest" }
+  let back_b = if on { "false" } else { "true" }
+  ps_bom() + "$ErrorActionPreference = 'Continue'\r\n" + ps_notes(run_dir, data, on) +
+  "$run = " + ps_quote(run_dir) + "\r\n$app = " + ps_quote(app) + "\r\n$task = " + ps_quote(task) + "\r\n" +
+  "function Said { try { Get-Content (Join-Path $run 'station.json') -Raw | ConvertFrom-Json } catch { $null } }\r\n" +
+  "function Ask([int]$launcher, [string]$op) {\r\n  try {\r\n    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', ('stillfail-launcher-' + $launcher), [System.IO.Pipes.PipeDirection]::Out)\r\n    $pipe.Connect(5000)\r\n    $line = [Text.Encoding]::UTF8.GetBytes('{\"op\":\"' + $op + '\"}' + [char]10)\r\n    $pipe.Write($line, 0, $line.Length); $pipe.Flush(); $pipe.Dispose(); return $true\r\n  } catch { return $false }\r\n}\r\n" +
+  "$ours = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($app) -and $_.Name -in 'node.exe', 'stillfail-station.exe', 'stillfail-station-w.exe' } }\r\n" +
+  "function Restart {\r\n  $said = Said; $station = $null\r\n  if ($said -and $said.pid) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$said.pid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -like 'stillfail-station*') { $station = $p } }\r\n" +
+  "  if ($station -and $said.drain -eq 1) { Remove-Item (Join-Path $run 'drained') -ErrorAction SilentlyContinue; if (Ask $station.ProcessId 'drain') { $deadline = (Get-Date).AddSeconds(630); while ((Get-Date) -lt $deadline -and -not (Test-Path (Join-Path $run 'drained')) -and (Get-Process -Id $station.ProcessId -ErrorAction SilentlyContinue)) { Start-Sleep 1 } } }\r\n" +
+  "  Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue\r\n  if ($station) { Stop-Process -Id $station.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
+  "  $deadline = (Get-Date).AddSeconds(30); while ((& $ours) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }\r\n" +
+  "  & $ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
+  "  $started = if ($said) { $said.startedAt } else { $null }\r\n  Start-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue\r\n" +
+  "  $deadline = (Get-Date).AddSeconds(" + ELEVATION_RESTART_S.to_string() + ")\r\n  while ((Get-Date) -lt $deadline) { Start-Sleep 1; $now = Said; if ($now -and $now.startedAt -ne $started -and (Get-Process -Id $now.pid -ErrorAction SilentlyContinue)) { return $true } }\r\n  return $false\r\n}\r\n" +
+  "if (-not (Restart)) { try { Level $task '" + back + "' } catch {}; Keep $" + back_b + "; Note @{ failed = 'notStarted' }; Restart | Out-Null }\r\n" +
+  "try { Unregister-ScheduledTask -TaskName " + ps_quote(task + " elevation") + " -Confirm:$false -ErrorAction Stop } catch {}\r\n"
+}
+
+/// Validates and stages `PUT /elevation`, writing scripts and `run/elevation.json` (`step: "asking"`).
+/// Returns `Ok((apply_path, elevate_uac))` on success, or `Err(key)` where `key` is `"busy"|"notAdmin"|"notInstalled"`.
+pub fn ElevationDoor::begin_change(self : ElevationDoor, now : Int64, on : Bool) -> Result[(String, Bool), String] {
+  let cell = self.state.lock()
+  let st = cell[0]
+  let busy = st.changing || match st.kept { Some(k) => k.step != ""; None => false }
+  let can = st.elevated || st.admin
+  let elevated = st.elevated
+  if busy { self.state.unlock(); return Err("busy") }
+  if !can { self.state.unlock(); return Err("notAdmin") }
+  cell[0] = ElevationSnap::{ ..st, changing: true }
+  self.state.unlock()
+  let run_dir = elev_join(self.data, "run")
+  let hidden = elev_join(elev_join(elev_join(self.app, "mesh"), "target"), elev_join("release", "stillfail-station-w.exe"))
+  if !elev_exists(hidden) {
+    let c2 = self.state.lock()
+    c2[0] = ElevationSnap::{ ..c2[0], changing: false }
+    self.state.unlock()
+    return Err("notInstalled")
+  }
+  let deadline = now + ELEVATION_ASK_MS
+  let win_j = elev_windows_json(elev_read_opt(elev_join(self.data, "windows.json")))
+  let task_raw = match base_codec::json_get(win_j, "task") { Some(Str(s)) => s; _ => "" }
+  let task = if task_raw != "" { task_raw } else { default_windows_task(self.data) }
+  let runner = elev_join(run_dir, "stillfail-elevation-w.exe")
+  let _ = station_sys::mkdir_p(run_dir)
+  let copied = match station_sys::read_file_strict(hidden) { Ok(bs) => station_sys::write_file_atomic(runner, bs); Err(_) => false }
+  if !copied {
+    let c2 = self.state.lock()
+    c2[0] = ElevationSnap::{ ..c2[0], changing: false }
+    self.state.unlock()
+    return Err("notInstalled")
+  }
+  let restart_path = elev_join(run_dir, "elevation-restart.ps1")
+  let apply_path = elev_join(run_dir, "elevation-apply.ps1")
+  let state_path = elev_join(run_dir, "elevation.json")
+  let asking = ElevationKept::{ want: on, at: now, step: "asking", failed: "", message: "" }
+  let w_restart = elev_write_str(restart_path, elevation_restart_script(run_dir, self.data, self.app, task, on))
+  let w_apply = w_restart && elev_write_str(apply_path, elevation_apply_script(run_dir, self.data, task, on, deadline, on != elevated, runner))
+  let w_state = w_apply && elev_write_str(state_path, elev_kept_json(asking))
+  if !w_state {
+    let _ = station_sys::unlink(restart_path)
+    let _ = station_sys::unlink(apply_path)
+    let _ = station_sys::unlink(state_path)
+    let c2 = self.state.lock()
+    c2[0] = ElevationSnap::{ ..c2[0], changing: false }
+    self.state.unlock()
+    return Err("error")
+  }
+  let c3 = self.state.lock()
+  let prev = c3[0].kept
+  c3[0] = ElevationSnap::{ ..c3[0], kept: Some(asking), prev_kept: prev, made: c3[0].made + 1L, changing: false }
+  self.state.unlock()
+  Ok((apply_path, !elevated))
+}
+
+/// Rolls back a staged `step: "asking"` state (e.g. when worker enqueue fails or the station stops before UAC runs).
+pub fn ElevationDoor::rollback_asking(self : ElevationDoor) -> Unit {
+  let state_path = elev_join(elev_join(self.data, "run"), "elevation.json")
+  let cell = self.state.lock()
+  let st = cell[0]
+  let is_asking = match st.kept { Some(k) => k.step == "asking"; None => false }
+  if !is_asking { self.state.unlock(); return }
+  let restore = st.prev_kept
+  cell[0] = ElevationSnap::{ ..st, kept: restore, prev_kept: None, made: st.made + 1L, changing: false }
+  self.state.unlock()
+  match restore {
+    Some(prev) => { let _ = elev_write_str(state_path, elev_kept_json(prev)) }
+    None => { let _ = station_sys::unlink(state_path) }
+  }
+}
+
+/// Runs the UAC PowerShell ask and follows `run/elevation.json` on a background worker thread.
+pub fn ElevationDoor::finish_change(self : ElevationDoor, w : World, stop : host_runtime::CancelToken, on : Bool, apply_path : String, elevate : Bool, on_changed : () -> Unit) -> Unit {
+  if station_sys::os_name() != "win32" { return }
+  let script = elevation_ask_script(apply_path, elevate)
+  let encoded = base64::encode(js_json::utf16le_bytes(js_json::utf16_units(script)))
+  let argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+  let code_cell : Mutex[Array[Int]] = Mutex::new([-1])
+  let _ = host_runtime::with_child(w, argv, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
+    proc::child_close_stdin(w, child)
+    let deadline = clock_now_ms(w) + ELEVATION_ASK_MS
+    let mut done = false
+    while !host_runtime::cancelled(stop) && clock_now_ms(w) < deadline {
+      match proc::child_read_stdout_timeout(w, child, 1024, 200) {
+        Ok(Eof) | Err(_) => { done = true; break }
+        Ok(_) => ()
+      }
+    }
+    if done {
+      let c = match proc::child_wait(w, child) { Ok(Exited(n)) => n; _ => 5 }
+      let m = code_cell.lock(); m[0] = c; code_cell.unlock()
+    }
+    Ok(())
+  })
+  let m0 = code_cell.lock()
+  let exit_code = m0[0]
+  code_cell.unlock()
+  let fail_if_asking = fn(reason : String) -> Unit {
+    self.reload()
+    let cell = self.state.lock()
+    let st = cell[0]
+    let still_asking = match st.kept { Some(k) => k.step == "asking"; None => false }
+    if still_asking {
+      let next = ElevationKept::{ want: on, at: clock_now_ms(w), step: "", failed: reason, message: "" }
+      cell[0] = ElevationSnap::{ ..st, kept: Some(next), made: st.made + 1L }
+      self.state.unlock()
+      let _ = elev_write_str(elev_join(elev_join(self.data, "run"), "elevation.json"), elev_kept_json(next))
+    } else {
+      self.state.unlock()
+    }
+    on_changed()
+  }
+  if exit_code == -1 { fail_if_asking("unanswered"); return }
+  if exit_code == 4 { fail_if_asking("declined"); return }
+  if exit_code != 0 { fail_if_asking("error"); return }
+  on_changed()
+  let until = clock_now_ms(w) + ELEVATION_APPLY_MS
+  while !host_runtime::cancelled(stop) {
+    sleep_ms(w, 1000) // timer: follow elevated PowerShell apply/restart progress in run/elevation.json
+    self.reload()
+    on_changed()
+    let cell = self.state.lock()
+    let step = match cell[0].kept { Some(k) => k.step; None => "" }
+    self.state.unlock()
+    if step != "asking" && step != "applying" { return }
+    if clock_now_ms(w) >= until {
+      let next = ElevationKept::{ want: on, at: clock_now_ms(w), step: "", failed: "error", message: "" }
+      let c2 = self.state.lock()
+      c2[0] = ElevationSnap::{ ..c2[0], kept: Some(next), made: c2[0].made + 1L }
+      self.state.unlock()
+      let _ = elev_write_str(elev_join(elev_join(self.data, "run"), "elevation.json"), elev_kept_json(next))
+      on_changed()
+      return
+    }
+  }
+}

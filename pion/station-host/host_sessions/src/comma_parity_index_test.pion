@@ -1,0 +1,401 @@
+import "base_codec"
+import "sql_db"
+import "station_jobs"
+
+// Parity tests for:
+// - station/test/comma-held-reconnect.test.ts
+// - station/test/comma-stats-keys.test.ts
+// - station/test/comma-tombstone-body.test.ts
+// - station/test/comma-home-index.test.ts
+// - station/test/comma-stats.test.ts (attention/url/card bounds)
+// - station/test/comma-stats-build-bounded.test.ts (old-day retention, unread station preservation)
+
+struct FakeCommaCopy {
+  mut held : IndexHeld
+  rows : Map[String, String]
+}
+
+fn FakeCommaCopy::new() -> FakeCommaCopy {
+  FakeCommaCopy::{ held: IndexHeld::{ epoch: None, through: 0L }, rows: Map::new() }
+}
+
+fn FakeCommaCopy::apply(self : FakeCommaCopy, page : base_codec::Json) -> IndexHeld {
+  let reset = prop(page, "reset") is Bool(true)
+  let epoch = field(page, "epoch")
+  let since = ad_num(page, "since")
+  let through = ad_num(page, "through")
+  if !reset && (self.held.epoch != Some(epoch) || since > self.held.through) { return self.held }
+  if reset { self.rows.clear() }
+  for r in ad_rows(page) {
+    let rev = ad_num(r, "rev")
+    if !reset && rev <= self.held.through { continue }
+    let k = field(r, "key")
+    if prop(r, "removed") is Bool(true) { let _ = self.rows.remove(k) } else { self.rows.set(k, base_codec::json_stringify(prop(r, "row"))) }
+  }
+  let next_through = if reset { through } else if through > self.held.through { through } else { self.held.through }
+  self.held = IndexHeld::{ epoch: Some(epoch), through: next_through }
+  self.held
+}
+
+fn ci_follow(index : RevIndex, sync : IndexSync, copy : FakeCommaCopy) -> Array[Bool] {
+  let mut held = copy.apply(ad_json(index_probe_page(index)))
+  let resets : Array[Bool] = []
+  while true {
+    let p = match ad_next(sync, index, held, index_stats_wire) { Some(p) => p; None => break }
+    debug_assert(resets.length() < 10, "reader must make progress")
+    resets.push(prop(p, "reset") is Bool(true))
+    held = copy.apply(p)
+  }
+  resets
+}
+
+test "comma-held-reconnect: pruned tombstone forces reset for stale reader, spares up-to-date reader, handles ahead-of-rev and clamped floor" {
+  // 1. Reconnecting Comma resets when another copy pruned a tombstone it missed.
+  let (db, index) = ad_open("stats_index")
+  let a = FakeCommaCopy::new()
+  let b = FakeCommaCopy::new()
+  let _ = index.write([("chat", "task", "{\"creator\":\"person1\"}")], fn(_j : base_codec::Json) -> Bool { true })
+  let first = IndexSync::new(index)
+  let second = IndexSync::new(index)
+  let _ = ci_follow(index, first, a)
+  let _ = ci_follow(index, second, b)
+  debug_assert(b.rows.length() == 1, "b has 1 row")
+  index.gone(second.token)
+  let _ = index.write([], fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index, first, a)
+  debug_assert(index.pruned() == index.rev(), "tombstone pruned once remaining reader holds it")
+  let reconnected = IndexSync::new(index)
+  let resets = ci_follow(index, reconnected, b)
+  debug_assert(resets.length() == 1 && resets[0] && b.rows.length() == 0, "stale reader resets to match a")
+  index.gone(first.token)
+  index.gone(reconnected.token)
+  db.close()
+
+  // 2. Reconnecting copy that already held the pruned deletion continues without reset.
+  let (db2, index2) = ad_open("stats_index")
+  let a2 = FakeCommaCopy::new()
+  let b2 = FakeCommaCopy::new()
+  let _ = index2.write([("chat", "task", "{\"creator\":\"person1\"}")], fn(_j : base_codec::Json) -> Bool { true })
+  let f2 = IndexSync::new(index2)
+  let s2 = IndexSync::new(index2)
+  let _ = ci_follow(index2, f2, a2)
+  let _ = ci_follow(index2, s2, b2)
+  let _ = index2.write([], fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index2, f2, a2)
+  let _ = ci_follow(index2, s2, b2)
+  debug_assert(index2.pruned() == b2.held.through, "b2 already held the pruned rev")
+  index2.gone(s2.token)
+  let _ = index2.write([("new", "task", "{\"creator\":\"person2\"}")], fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index2, f2, a2)
+  let resumed = IndexSync::new(index2)
+  let r2 = ci_follow(index2, resumed, b2)
+  debug_assert(r2.length() == 1 && !r2[0] && b2.rows.length() == 1, "resumes incrementally without reset")
+  index2.gone(f2.token)
+  index2.gone(resumed.token)
+  db2.close()
+
+  // 3. Receiver ahead of restored database resets even if epoch matches; prune floor ahead of rev cannot loop.
+  let (db3, index3) = ad_open("stats_index")
+  let c3 = FakeCommaCopy::new()
+  let _ = index3.write([("chat", "task", "{\"creator\":\"person1\"}")], fn(_j : base_codec::Json) -> Bool { true })
+  c3.held = IndexHeld::{ epoch: Some(index3.epoch()), through: index3.rev() + 10L }
+  c3.rows.set("stale", "{}")
+  let reader3 = IndexSync::new(index3)
+  let r3 = ci_follow(index3, reader3, c3)
+  debug_assert(r3.length() == 1 && r3[0] && !c3.rows.contains("stale") && c3.rows.length() == 1, "ahead receiver resets")
+  index3.gone(reader3.token)
+
+  let c4 = FakeCommaCopy::new()
+  c4.held = IndexHeld::{ epoch: Some(index3.epoch()), through: 0L }
+  let _ = index3.set_meta("pruned", "500")
+  let reader4 = IndexSync::new(index3)
+  let r4 = ci_follow(index3, reader4, c4)
+  debug_assert(r4.length() == 1 && r4[0] && c4.rows.length() == 1, "clamped prune floor resets once")
+  index3.gone(reader4.token)
+  db3.close()
+}
+
+test "comma-held-reconnect: multi-page reset clears once, replacing socket protects tombstones, and mid-reset prune restarts" {
+  // 1. Multi-page reset clears only on first page, even after interrupted reset.
+  let (db, index) = ad_open("stats_index")
+  let a = FakeCommaCopy::new()
+  let b = FakeCommaCopy::new()
+  let rows : Array[(String, String, String)] = []
+  for i in 0..<250 { rows.push(("chat" + i.to_string(), "task", "{\"creator\":\"p" + i.to_string() + "\"}")) }
+  let _ = index.write(rows, fn(_j : base_codec::Json) -> Bool { true })
+  let first = IndexSync::new(index)
+  let second = IndexSync::new(index)
+  let _ = ci_follow(index, first, a)
+  let _ = ci_follow(index, second, b)
+  index.gone(second.token)
+  let rows2 : Array[(String, String, String)] = []
+  for i in 0..<249 { rows2.push(("chat" + i.to_string(), "task", "{\"creator\":\"p" + i.to_string() + "\"}")) }
+  let _ = index.write(rows2, fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index, first, a)
+  debug_assert(index.pruned() > 200L, "pruned > 200")
+  let interrupted = IndexSync::new(index)
+  let h0 = b.apply(ad_json(index_probe_page(index)))
+  let p0 = match ad_next(interrupted, index, h0, index_stats_wire) { Some(p) => p; None => panic("p0") }
+  debug_assert(prop(p0, "reset") is Bool(true) && ad_rows(p0).length() == 200, "interrupted reset first page")
+  let _ = b.apply(p0)
+  index.gone(interrupted.token)
+  let resumed = IndexSync::new(index)
+  let resets = ci_follow(index, resumed, b)
+  debug_assert(resets.length() == 2 && resets[0] && !resets[1] && b.rows.length() == 249, "resumed multi-page reset clears once")
+  index.gone(first.token)
+  index.gone(resumed.token)
+  db.close()
+
+  // 2. Replacing socket protects unread tombstones when old socket closes.
+  let (db2, index2) = ad_open("stats_index")
+  let a2 = FakeCommaCopy::new()
+  let b2 = FakeCommaCopy::new()
+  let _ = index2.write([("chat", "task", "{\"creator\":\"p1\"}")], fn(_j : base_codec::Json) -> Bool { true })
+  let f2 = IndexSync::new(index2)
+  let old = IndexSync::new(index2)
+  let _ = ci_follow(index2, f2, a2)
+  let _ = ci_follow(index2, old, b2)
+  let replacing = IndexSync::new(index2)
+  index2.gone(old.token)
+  let _ = index2.write([], fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index2, f2, a2)
+  let rem_rows = match index2.since(0L, 10) { Ok(rs) => rs; Err(e) => panic(e) }
+  debug_assert(rem_rows.length() == 1 && rem_rows[0].removed, "tombstone preserved while replacing socket lags")
+  let r2 = ci_follow(index2, replacing, b2)
+  debug_assert(r2.length() == 1 && !r2[0] && b2.rows.length() == 0, "incremental delete delivered without reset")
+  index2.gone(f2.token)
+  index2.gone(replacing.token)
+  db2.close()
+
+  // 3. Mid-reset external prune restarts reset once and converges.
+  let (db3, index3) = ad_open("stats_index")
+  let a3 = FakeCommaCopy::new()
+  let b3 = FakeCommaCopy::new()
+  let _ = index3.write(rows, fn(_j : base_codec::Json) -> Bool { true })
+  let f3 = IndexSync::new(index3)
+  let s3 = IndexSync::new(index3)
+  let _ = ci_follow(index3, f3, a3)
+  let _ = ci_follow(index3, s3, b3)
+  index3.gone(s3.token)
+  let _ = index3.write(rows2, fn(_j : base_codec::Json) -> Bool { true })
+  let _ = ci_follow(index3, f3, a3)
+  let res3 = IndexSync::new(index3)
+  let page1 = match ad_next(res3, index3, b3.apply(ad_json(index_probe_page(index3))), index_stats_wire) { Some(p) => p; None => panic("page1") }
+  debug_assert(prop(page1, "reset") is Bool(true), "initial reset")
+  let h1 = b3.apply(page1)
+  let rows3 : Array[(String, String, String)] = []
+  for i in 1..<249 { rows3.push(("chat" + i.to_string(), "task", "{\"creator\":\"p" + i.to_string() + "\"}")) }
+  let _ = index3.write(rows3, fn(_j : base_codec::Json) -> Bool { true })
+  let _ = db3.exec("DELETE FROM stats_index WHERE removed = 1")
+  let restarted = match ad_next(res3, index3, h1, index_stats_wire) { Some(p) => p; None => panic("restarted") }
+  debug_assert(prop(restarted, "reset") is Bool(true), "mid-reset external prune restarts reset")
+  let _ = b3.apply(restarted)
+  while true {
+    let nxt = match ad_next(res3, index3, b3.held, index_stats_wire) { Some(p) => p; None => break }
+    let _ = b3.apply(nxt)
+  }
+  debug_assert(b3.rows.length() == 248, "converged to 248 rows")
+  index3.gone(f3.token)
+  index3.gone(res3.token)
+  db3.close()
+}
+
+test "comma-tombstone-body: built-in wire omits tombstone bodies, normal since/custom encoder keep them, and same-body write restores non-numeric tombstones" {
+  let big_body = "{\"task\":\"chat\",\"title\":\"" + ad_repeat("x", 4096) + "\"}"
+  for name in ["stats_index", "task_index"] {
+    let (db, index) = ad_open(name)
+    // Test integer -1, text 'other', blob X'00', and integer 1 as non-zero removed; '0' as active.
+    let _ = match db.exec(
+      "INSERT INTO " + name + " (key,source,kind,rev,json,removed) VALUES ('k1','stillfail','task',1,'" + big_body + "',-1);" +
+      "INSERT INTO " + name + " (key,source,kind,rev,json,removed) VALUES ('k2','stillfail','task',2,'" + big_body + "','other');" +
+      "INSERT INTO " + name + " (key,source,kind,rev,json,removed) VALUES ('k3','stillfail','task',3,'" + big_body + "',X'00');" +
+      "INSERT INTO " + name + " (key,source,kind,rev,json,removed) VALUES ('k4','stillfail','task',4,'" + big_body + "',1);" +
+      "INSERT INTO " + name + " (key,source,kind,rev,json,removed) VALUES ('active','stillfail','task',5,'{\"task\":\"active\",\"title\":\"kept\"}','0');",
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    ad_set_rev(db, name, 5L)
+
+    // 1. Built-in wire read (omit_tombstone_body=true) omits stored tombstone bodies from SQLite.
+    let wire_rows = match index.since(0L, 10, omit_tombstone_body=true) { Ok(rs) => rs; Err(e) => panic(e) }
+    debug_assert(wire_rows.length() == 5, "5 rows returned on wire read")
+    for i in 0..<4 {
+      debug_assert(wire_rows[i].removed && wire_rows[i].json == "", name + " built-in wire tombstone " + i.to_string() + " omits body")
+    }
+    debug_assert(!wire_rows[4].removed && wire_rows[4].key == "active", name + " active row kept")
+
+    // 2. Normal reader (index.since) retains the stored tombstone body (comma-tombstone-body.test.ts:60).
+    let normal_rows = match index.since(0L, 10) { Ok(rs) => rs; Err(e) => panic(e) }
+    debug_assert(normal_rows.length() == 5, "5 rows returned on normal read")
+    for i in 0..<4 {
+      debug_assert(normal_rows[i].removed && normal_rows[i].json == big_body, name + " normal since preserves tombstone body " + i.to_string())
+    }
+
+    // 3. Built-in wire page sends 4 tombstones + 1 active row while omitting tombstone bodies.
+    let wire = if name == "stats_index" { index_stats_wire } else { fn(r : IndexRow) -> Option[base_codec::Json] { comma_task_wire(r, "cm", "") } }
+    let sync = IndexSync::new(index)
+    match db.exec("CREATE TEMP VIEW " + name + " AS SELECT key, source, kind, rev, removed, CASE WHEN removed IS NOT 0 THEN abs(-9223372036854775808) ELSE json END AS json FROM main." + name) {
+      Ok(_) => (); Err(e) => panic(e.message)
+    }
+    let page = match sync.next(index, IndexHeld::{ epoch: None, through: 0L }, wire, omit_tombstone_body=true) {
+      Ok(Some(s)) => ad_json(s)
+      Err(e) => panic(e)
+      _ => panic("page")
+    }
+    let rs = ad_rows(page)
+    debug_assert(rs.length() == 5 && ad_num(page, "through") == 5L, "all 5 rows on wire")
+    let mut removed_count = 0
+    for r in rs { if prop(r, "removed") is Bool(true) { removed_count = removed_count + 1 } }
+    debug_assert(removed_count == 4, "4 tombstones and 1 active row on wire for " + name)
+
+    match db.exec("DROP VIEW temp." + name) { Ok(_) => (); Err(e) => panic(e.message) }
+
+    // 4. Custom page encoder (omit_tombstone_body=false) receives the stored tombstone body (comma-tombstone-body.test.ts:61).
+    let custom = fn(r : IndexRow) -> Option[base_codec::Json] {
+      let j = ad_json(r.json)
+      Some(base_codec::json_obj([("title", prop(j, "title"))]))
+    }
+    let no_reset = fn(_f : Int64, _r : Int64, _e : String) -> Bool { false }
+    let custom_page = match read_next_page(index, IndexHeld::{ epoch: None, through: 0L }, custom, no_reset, INDEX_PAGE_ROWS) {
+      Ok(np) => match np.page { Some(s) => ad_json(s); None => panic("custom page") }
+      Err(e) => panic(e)
+    }
+    let crs = ad_rows(custom_page)
+    debug_assert(crs.length() == 5 && field(crs[1], "title") == ad_repeat("x", 4096), name + " custom encoder receives stored body")
+
+    // 5. Re-writing the exact same body over a non-numeric tombstone ('other' / X'00') restores it (changed=1, removed=false).
+    let restored = match index.write([("k2", "task", big_body), ("k3", "task", big_body)], fn(_j : base_codec::Json) -> Bool { false }, scan=false) {
+      Ok(n) => n
+      Err(e) => panic(e)
+    }
+    debug_assert(restored == 2 && index.rev() == 7L, name + " same-body write restores non-numeric tombstones")
+    let after_restore = match index.since(5L, 10) { Ok(rs) => rs; Err(e) => panic(e) }
+    debug_assert(after_restore.length() == 2 && !after_restore[0].removed && !after_restore[1].removed, name + " restored rows are active")
+
+    index.gone(sync.token)
+    db.close()
+  }
+}
+
+test "comma-stats-keys: legacy epoch resets with NUL-free <=512B sf1 keys, multi-page reset, and handover continuity" {
+  let root = scratch("comma-stats-keys")
+  let path = root + "/comma-stats.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let stats = match RevIndex::open(db, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  let tasks = match RevIndex::open(db, "task_index") { Ok(i) => i; Err(e) => panic(e) }
+  let given = StationRows::{
+    station: None,
+    usage: Some(ad_json("{\"people\":{},\"rows\":[{\"day\":\"2026-11-02\",\"session\":\"a\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5},{\"day\":\"2026-11-02\",\"session\":\"b\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}]}")),
+    chats: [],
+  }
+  let _ = stats.write(comma_stats_rows_of(given, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true })
+  let _ = stats.set_meta("epoch", "legacy-epoch")
+  let _ = tasks.set_meta("epoch", "task-epoch")
+  debug_assert(stats.epoch() == "legacy-epoch.keys1.gc1", "stats epoch carries .keys1.gc1")
+  debug_assert(tasks.epoch() == "task-epoch.gc1", "task epoch carries .gc1")
+  let sync = IndexSync::new(stats)
+  let reset = match ad_next(sync, stats, IndexHeld::{ epoch: Some("legacy-epoch"), through: 2L }, index_stats_wire) { Some(p) => p; None => panic("reset") }
+  debug_assert(prop(reset, "reset") is Bool(true), "legacy epoch triggers reset")
+  let rs = ad_rows(reset)
+  debug_assert(rs.length() == 2, "2 rows sent")
+  let k0 = field(rs[0], "key")
+  let k1 = field(rs[1], "key")
+  debug_assert(k0 != k1 && k0.starts_with("sf1:") && !k0.contains("\u{0}") && k0.to_bytes().length() <= 512, "safe opaque sf1 keys")
+  // Remove session b and verify matching tombstone key.
+  let only_a = StationRows::{
+    station: None,
+    usage: Some(ad_json("{\"people\":{},\"rows\":[{\"day\":\"2026-11-02\",\"session\":\"a\",\"thread\":7,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":null,\"calls\":1,\"input\":10,\"output\":5}]}")),
+    chats: [],
+  }
+  let _ = stats.write(comma_stats_rows_of(only_a, "2026-11-01"), fn(_j : base_codec::Json) -> Bool { true })
+  let delta = match ad_next(sync, stats, IndexHeld::{ epoch: Some(field(reset, "epoch")), through: ad_num(reset, "through") }, index_stats_wire) { Some(p) => p; None => panic("delta") }
+  debug_assert(prop(delta, "reset") is Bool(false), "incremental tombstone")
+  let drs = ad_rows(delta)
+  debug_assert(drs.length() == 1 && field(drs[0], "key") == k1 && prop(drs[0], "removed") is Bool(true), "b tombstoned under same sf1 key")
+  stats.gone(sync.token)
+  db.close()
+
+  // Reopen preserves epoch and does not reset again.
+  let db2 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let stats2 = match RevIndex::open(db2, "stats_index") { Ok(i) => i; Err(e) => panic(e) }
+  debug_assert(stats2.epoch() == "legacy-epoch.keys1.gc1", "epoch preserved across reopen")
+  db2.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "comma-home-index & comma-stats: workspace paths isolated by sha256, attention/url bounds, and old-day retention" {
+  let p1 = comma_index_path("/data", "old-home")
+  let p2 = comma_index_path("/data", "new-home")
+  debug_assert(p1 != p2 && p1.starts_with("/data/comma-indexes/") && p1.ends_with(".db"), "per-workspace db path")
+
+  // Attention bounds: 300 code point note, max 8 waits_for, https-only url <=500, archived omits attention.
+  let long_note = ad_repeat("\u{1F600}", 400)
+  let long_url = "https://still.fail/" + ad_repeat("x", 500)
+  let waits : Array[String] = []
+  for i in 0..<12 { waits.push("\"P" + i.to_string() + "@X\"") }
+  let given = StationRows::{
+    station: None,
+    usage: None,
+    chats: [
+      ad_json("{\"thread\":7,\"surface\":\"app\",\"title\":\"Need\",\"state\":\"need_human\",\"createdAt\":1,\"lastActiveAt\":2,\"archived\":false,\"agents\":[],\"attention\":{\"kind\":\"need\",\"card\":\"login\",\"waitsFor\":[\"Bob@X\",\"bob@x\",\"not an email\"],\"note\":\"Ship?\"},\"url\":\"https://still.fail/o/ws/st/a\"}"),
+      ad_json("{\"thread\":8,\"surface\":\"app\",\"title\":\"Done\",\"state\":\"all_done\",\"createdAt\":1,\"lastActiveAt\":2,\"archived\":false,\"agents\":[],\"attention\":{\"kind\":\"done\",\"card\":\"options\",\"waitsFor\":[\"ann@x\"],\"note\":\"" + long_note + "\"}}"),
+      ad_json("{\"thread\":9,\"surface\":\"app\",\"title\":\"Fail\",\"state\":\"ended\",\"createdAt\":1,\"lastActiveAt\":2,\"archived\":false,\"agents\":[],\"attention\":{\"kind\":\"failed\",\"waitsFor\":[" + waits.join(",") + "],\"note\":null},\"url\":\"http://localhost/o/ws/st/c\"}"),
+      ad_json("{\"thread\":10,\"surface\":\"app\",\"title\":\"Arch\",\"state\":\"all_done\",\"createdAt\":1,\"lastActiveAt\":2,\"archived\":true,\"agents\":[],\"attention\":{\"kind\":\"done\",\"waitsFor\":[\"ann@x\"],\"note\":\"Merged\"},\"url\":\"https://still.fail/o/ws/st/d\"}"),
+      ad_json("{\"thread\":11,\"surface\":\"app\",\"title\":\"Odd\",\"state\":\"working\",\"createdAt\":1,\"lastActiveAt\":2,\"archived\":false,\"agents\":[],\"attention\":{\"kind\":\"nudge\",\"waitsFor\":[\"ann@x\"],\"note\":\"hi\"},\"url\":\"" + long_url + "\"}"),
+    ],
+  }
+  let trows = comma_task_rows_of(given)
+  debug_assert(trows.length() == 5, "5 task rows")
+  let wire_of = fn(idx : Int) -> base_codec::Json {
+    let (k, kind, body) = trows[idx]
+    match comma_task_wire(IndexRow::{ key_hex: "", key: k, kind: kind, rev: (idx + 1).to_int64(), removed: false, json: body }, "cm", "") {
+      Some(j) => j
+      None => panic("wire " + idx.to_string())
+    }
+  }
+  let w7 = wire_of(0)
+  debug_assert(field(w7, "attention") == "need" && field(w7, "url") == "https://still.fail/o/ws/st/a", "w7 attention & https url")
+  let w8 = wire_of(1)
+  debug_assert(field(w8, "attention") == "done" && field(w8, "note").to_bytes().length() == 300 * 4, "w8 note capped at 300 code points (4-byte emoji)")
+  let w9 = wire_of(2)
+  debug_assert(match base_codec::json_get(w9, "waits_for") { Some(Arr(xs)) => xs.length() == 8; _ => false }, "w9 waits_for capped at 8")
+  debug_assert(base_codec::json_get(w9, "url").is_none(), "w9 http url omitted")
+  let w10 = wire_of(3)
+  debug_assert(field(w10, "status") == "archived" && base_codec::json_get(w10, "attention").is_none() && field(w10, "url") == "https://still.fail/o/ws/st/d", "archived omits attention, keeps https url")
+  let w11 = wire_of(4)
+  debug_assert(base_codec::json_get(w11, "attention").is_none() && base_codec::json_get(w11, "url").is_none(), "unknown attention kind & >500 url omitted")
+
+  // Old-day retention & unread station preservation (comma-stats-build-bounded).
+  let (db, idx) = ad_open("stats_index")
+  let seed = StationRows::{
+    station: None,
+    usage: Some(ad_json("{\"people\":{},\"rows\":[{\"day\":\"1900-01-01\",\"session\":\"old\",\"runtime\":\"claude\",\"calls\":1},{\"day\":\"2026-12-01\",\"session\":\"keep\",\"runtime\":\"claude\",\"calls\":1},{\"day\":\"2026-12-01\",\"session\":\"gone\",\"runtime\":\"claude\",\"calls\":1}]}")),
+    chats: [],
+  }
+  let away = StationRows::{
+    station: Some("away"),
+    usage: Some(ad_json("{\"people\":{},\"rows\":[{\"day\":\"2026-12-01\",\"session\":\"unread\",\"runtime\":\"claude\",\"calls\":1}]}")),
+    chats: [],
+  }
+  let all_seed = comma_stats_rows_of(seed, "1900-01-01")
+  for r in comma_stats_rows_of(away, "1900-01-01") { all_seed.push(r) }
+  let _ = idx.write(all_seed, fn(_j : base_codec::Json) -> Bool { true })
+  let updated = StationRows::{
+    station: None,
+    usage: Some(ad_json("{\"people\":{},\"rows\":[{\"day\":\"2026-12-01\",\"session\":\"keep\",\"runtime\":\"claude\",\"calls\":2}]}")),
+    chats: [],
+  }
+  let unread = ["away"]
+  let _ = idx.write(comma_stats_rows_of(updated, "2026-11-01"), fn(j : base_codec::Json) -> Bool {
+    match prop(j, "day") { Str(d) => d >= "2026-11-01" && !unread.contains(field(j, "station")); _ => false }
+  })
+  let after = match idx.since(0L, 20) { Ok(rs) => rs; Err(e) => panic(e) }
+  let mut live_old = false
+  let mut live_away = false
+  let mut removed_gone = false
+  for r in after {
+    if r.key.contains("\u{0}old\u{0}") && !r.removed { live_old = true }
+    if r.key.contains("@away") && !r.removed { live_away = true }
+    if r.key.contains("\u{0}gone\u{0}") && r.removed { removed_gone = true }
+  }
+  debug_assert(live_old && live_away && removed_gone, "old day & unread station kept, missing in-window row tombstoned")
+  db.close()
+}

@@ -3,7 +3,7 @@
 import { Deferred, Effect, type Result, Semaphore } from "effect";
 import buddiesList from "../../../web/public/avatars/index.json" with { type: "json" };
 import { RELEASE_KEYS } from "../../../shared/release-keys.ts";
-import { type Deltas, deltaFrom, feedDeltas, winReleaseWords } from "./app-release.ts";
+import { type Deltas, type DesktopReleaseKind, SIGNED_DESKTOP_FROM_BUILD, deltaFrom, desktopReleaseWords, feedDeltas } from "./app-release.ts";
 import { encodeComponent } from "./accounts.ts";
 import type { AccountSessions } from "./account-provider.ts";
 import type { Ask } from "./asks-parse.ts";
@@ -48,8 +48,8 @@ export type Brings = (from: number, to: number) => Effect.Effect<string[]>;
 export class Asks {
   readonly #host: Host;
   readonly #brings: Brings;
-  /// The newest release of each feed as read (when, the release, its deltas), shared by every build asking.
-  readonly #releases = new Map<string, [number, J, Deltas | null]>();
+  /// The newest release of each feed as read (when, the release, its deltas, optional expiry ms), shared by every build asking.
+  readonly #releases = new Map<string, [number, J, Deltas | null, number | null]>();
   readonly #pictures = new Map<string, PictureEntry>();
   #pictureBytes = 0;
   /// Pictures that could not be fetched: when, and why.
@@ -121,15 +121,18 @@ export class Asks {
   #newest(platform: string, version: number, now: boolean, beta: boolean, keys: readonly string[]): Effect.Effect<[J, Deltas | null] | null, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const feed = beta ? `${platform}/beta` : platform;
-      const newer = (kept: [number, J, Deltas | null] | undefined): [J, Deltas | null] | null => {
-        const release = kept?.[1];
-        return release !== null && release !== undefined && typeof release.versionCode === "number" && release.versionCode > version ? [release, kept![2]] : null;
+      const newer = (kept: [number, J, Deltas | null, number | null] | undefined): [J, Deltas | null] | null => {
+        if (!kept) return null;
+        if (kept[3] !== null && time > kept[3]) return null;
+        const release = kept[1];
+        return release !== null && release !== undefined && typeof release.versionCode === "number" && release.versionCode > version ? [release, kept[2]] : null;
       };
       const time = this.#host.nowMs();
       const kept = this.#releases.get(feed);
-      // What was read is kept until still.fail cloud says a release is out (`released`); the person's own check asks.
-      if (kept && !now) return newer(kept);
-      this.#releases.set(feed, [time, kept?.[1] ?? null, kept?.[2] ?? null]);
+      // What was read is kept until still.fail cloud says a release is out (`released`), or its signed `expires` passes;
+      // the person's own check always asks anew.
+      if (kept && !now && (kept[3] === null || time <= kept[3])) return newer(kept);
+      this.#releases.set(feed, [time, kept?.[1] ?? null, kept?.[2] ?? null, kept?.[3] ?? null]);
       const url = `${this.#host.cloudOrigin()}/releases/${feed}/latest.json`;
       const response = yield* Effect.result(this.#host.fetch({ method: "GET", url, headers: [["cache-control", "no-cache"]], body: null }));
       if (response._tag === "Failure") {
@@ -143,16 +146,50 @@ export class Asks {
       // (`delta` is the answer's, picked for the build asking: never the feed's own)
       const shaped = raw !== undefined ? conform("AppRelease", isObject(raw) ? { ...raw, delta: null } : raw) : null;
       let release = shaped !== null && "ok" in shaped ? shaped.ok : null;
-      // the Windows app's installer taken only as its signed words say it (app-release.ts): else none is offered
-      const win = release !== null && platform.split("/")[0] === "win" ? winReleaseWords(raw, [...RELEASE_KEYS, ...keys]) : null;
-      if (win !== null && "why" in win) {
-        console.warn(`app.update: ${feed}: ${win.why}`);
+      // Desktop release Ed25519 verification (app-release.ts):
+      // - Windows: always required (unsigned feeds are always rejected).
+      // - macOS / Linux: required for all builds >= SIGNED_DESKTOP_FROM_BUILD (prevents signature-stripping
+      //   attacks on all new releases) AND whenever a feed carries a `signed` manifest.
+      const platHead = platform.split("/")[0];
+      // (a machine's own feed is its platform's: Windows on ARM64's win-arm64, as linux-arm64's is Linux's)
+      const win = platHead === "win" || platHead === "win-arm64";
+      const desktopKind: DesktopReleaseKind | null =
+        win ? "stillfail-desktop-win"
+        : platHead === "mac" ? "stillfail-desktop-mac"
+        : platHead === "linux" || platHead === "linux-arm64" ? "stillfail-desktop-linux"
+        : null;
+      const releaseBuild = isObject(release) && typeof release.versionCode === "number" ? release.versionCode : 0;
+      const mustVerify =
+        win ||
+        (desktopKind !== null &&
+          (releaseBuild >= SIGNED_DESKTOP_FROM_BUILD || (isObject(raw) && raw.signed !== undefined)));
+      const signed = release !== null && desktopKind !== null && mustVerify
+        ? desktopReleaseWords(raw, desktopKind, [...RELEASE_KEYS, ...keys], Math.floor(time / 1000))
+        : null;
+      // (one kind signs both Windows machines' installers: a feed of one taking the other's, signed and whole, is
+      // refused by the machine its signed file names, x64's `-x64-win.exe`, ARM64's `-arm64-win.exe`)
+      const machine = platHead === "win-arm64" ? "-arm64-win.exe" : "-x64-win.exe";
+      const verified = signed !== null && win && "words" in signed && !String(signed.words.file ?? "").endsWith(machine)
+        ? { why: `the signed installer ${String(signed.words.file ?? "")} is not this machine's (${machine})` }
+        : signed;
+      if (verified !== null && "why" in verified) {
+        console.warn(`app.update: ${feed}: ${verified.why}`);
         if (now) return yield* Effect.fail(new CoreError("app_update", t("core-misc.ask.update_unsigned")));
         release = null;
       }
       if (now && release === null) return yield* Effect.fail(new CoreError("app_update", t("core-misc.ask.update_retry")));
-      // (what a delta makes on Windows only as its signed words say: none there without their `raw`)
-      if (release !== null) this.#releases.set(feed, [time, release, feedDeltas(raw, release, win !== null && "words" in win ? (win.words.raw ?? null) : undefined)]);
+      // Whenever a desktop feed is Ed25519-verified (Windows always; macOS/Linux when signed), delta reconstruction MUST
+      // bind to the signed words' `raw` hash/size (never falling back to an unauthenticated outer `feed.raw`).
+      // If signed words omit `raw`, `signedRaw = null` disables deltas and falls back cleanly to the signed full package.
+      const signedRaw =
+        verified !== null && "words" in verified
+          ? (verified.words.raw ?? null)
+          : undefined;
+      const expiresAtMs =
+        verified !== null && "words" in verified && typeof verified.words.expires === "number"
+          ? verified.words.expires * 1000
+          : null;
+      if (release !== null) this.#releases.set(feed, [time, release, feedDeltas(raw, release, signedRaw), expiresAtMs]);
       return newer(this.#releases.get(feed));
     });
   }

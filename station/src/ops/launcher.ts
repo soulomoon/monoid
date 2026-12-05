@@ -31,11 +31,13 @@ export type Control = {
   carry(what: Record<string, unknown>): void;
   /// What the process before carried over, as it comes.
   carried(f: (what: Record<string, unknown>) => void): void;
+  /// Whether the launcher delivered a handover `carried` payload from a retiring predecessor.
+  handedOver?: () => boolean;
   /// This process's main thread runs: said every HELD_EVERY_MS from its loop (main.ts), where the launcher asks for it
   /// (`--launcher-heartbeat`; one from before would write each to its log as a line it does not know). Silent for its
   /// limit once it has taken over (lifecycle.rs `heartbeat`), it is killed and started again.
   heartbeat(): void;
-  /// Asks the launcher to end its front (the MoonBit program that keeps the station's endpoint, native/launcher's
+  /// Asks the launcher to end its front (the reader that keeps the station's endpoint, native/launcher's
   /// front.rs) and start it anew, then hand this process over to one linked to the new one (lifecycle.rs
   /// `restart_front`). Given where the launcher hands down its sockets (Unix's, which keeps a front) and asks for
   /// heartbeats: one from before would take the line for one it does not know, and nothing would be done.
@@ -56,6 +58,7 @@ export function launcher(args: string[]): Control {
   const on: Control["on"] = (op, f) => handlers.set(op, [...(handlers.get(op) ?? []), f]);
   // What came before anyone took it.
   let came: Record<string, unknown> | null = null;
+  let receivedCarried = false;
   let taker: ((what: Record<string, unknown>) => void) | null = null;
   const carried: Control["carried"] = (f) => {
     taker = f;
@@ -66,7 +69,7 @@ export function launcher(args: string[]): Control {
   if (!handed && pipe === undefined) {
     // On its own: SIGTERM and ^C stop it, as they would through a launcher.
     for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => handlers.get("stop")?.forEach((f) => f()));
-    return { ready() {}, serving() {}, taking() {}, failed() {}, drained() {}, on, carries: false, carry() {}, carried, heartbeat() {} };
+    return { ready() {}, serving() {}, taking() {}, failed() {}, drained() {}, on, carries: false, carry() {}, carried, handedOver: () => false, heartbeat() {} };
   }
   const given = flag(args, "--launcher-ports")?.split(",").map(Number);
   const ports = given && given.length === 2 && given.every((n) => Number.isInteger(n) && n > 0) ? { mcp: given[0]!, admin: given[1]! } : undefined;
@@ -83,6 +86,7 @@ export function launcher(args: string[]): Control {
       try {
         const said = JSON.parse(line);
         if (said.op === "carried") {
+          receivedCarried = true;
           if (taker !== null) taker(said.carried ?? {});
           else came = said.carried ?? {};
         } else handlers.get(said.op)?.forEach((f) => f());
@@ -123,6 +127,7 @@ export function launcher(args: string[]): Control {
     carries,
     carry: (what) => void (carries && say({ carry: what })),
     carried,
+    handedOver: () => receivedCarried,
     heartbeat: () => void (heartbeats && say({ heartbeat: true })),
     ...(handed && heartbeats ? { restartFront: () => void say({ restartFront: true }) } : {}),
     ...(args.includes("--launcher-installer") ? { runInstaller: (script: string, env: Record<string, string>) => void say({ installer: { script, env } }) } : {}),

@@ -464,15 +464,12 @@ test "sessions_actors: P1 live interrupted call emits cancellation returned and 
   let ctx = actors.current
   let a = ctx.actor("a", "codex")
   let b = ctx.actor("b", "codex")
-  ctx.set_max_concurrent_turns(1)
-  ctx.enqueue_turn_wait(a)
-  ctx.enqueue_turn_wait(b)
-  ctx.drain_turn_queue(true)
+  ctx.wake_queued(a)
+  ctx.wake_queued(b)
   host.tick()
   assert(!a.starting_turn)
   assert(b_woke)
-  assert(ctx.active_turn_slots() == 0)
-  assert(ctx.gen.resources.turn_wait_queue.length() == 0)
+  assert(!holds_turn_slot(a) && !holds_turn_slot(b))
   assert_rt_clean(host.rt)
 }
 
@@ -613,6 +610,7 @@ test "sessions_actors: close cancels timers & opening_rpc, settles queued items 
       _a : Actor,
       _id : Int,
       _why : Option[String],
+      _why_code : base_codec::Json,
       k : (effect::Exit[Unit]) -> Unit,
     ) -> Unit {
       codex_ran = true
@@ -668,7 +666,7 @@ test "sessions_actors: close cancels timers & opening_rpc, settles queued items 
   assert_rt_clean(host.rt)
 }
 
-test "sessions_actors: ActorRunHandlers fake covers routed/live_for_actor, codexUpdated, turn_wait & cap_wait queues, and pseudo-actors" {
+test "sessions_actors: ActorRunHandlers fake covers routed/live_for_actor, codexUpdated, queued wakes & cap_wait queue, and pseudo-actors" {
   let mem = sessions_core::MemHostTransport::new()
   let host = sessions_core::SessionHost::for_test(mem)
   let gen = sessions_core::HubGen::new(host, 0)
@@ -805,6 +803,7 @@ test "sessions_actors: ActorRunHandlers fake covers routed/live_for_actor, codex
       _a : Actor,
       id : Int,
       _why : Option[String],
+      _why_code : base_codec::Json,
       k : (effect::Exit[Unit]) -> Unit,
     ) -> Unit {
       codex_seen_id = id
@@ -853,12 +852,10 @@ test "sessions_actors: ActorRunHandlers fake covers routed/live_for_actor, codex
   assert(woken_cap[1] == "x1")
   assert(ctx.gen.resources.cap_wait_queue.length() == 2)
 
-  actors.heard("{\"maxConcurrentTurns\":1}", dispatch)
   let t1 = ctx.actor("t1", "claude")
   let t2 = ctx.actor("t2", "claude")
-  ctx.enqueue_turn_wait(t1)
-  ctx.enqueue_turn_wait(t2)
-  actors.heard("{\"maxConcurrentTurns\":2}", dispatch)
+  ctx.wake_queued(t1)
+  ctx.wake_queued(t2)
   host.tick()
   assert(woken_turn.length() == 2)
   assert(woken_turn[0] == "t1")
@@ -901,6 +898,21 @@ test "sessions_actors: actor_base pure predicates, turn_summary/session_of, and 
   ])
   assert(cut_off_by_restart(cut_turn))
   assert(retryable(cut_turn))
+
+  let quota_turn = base_codec::json_obj([
+    ("outcome", sessions_core::jstr("failed")),
+    ("detail", sessions_core::jstr("rate_limit: usage limit reached")),
+  ])
+  assert(!failed_again(quota_turn))
+  assert(failed_continue(quota_turn))
+  assert(retryable(quota_turn))
+
+  let auth_turn = base_codec::json_obj([
+    ("outcome", sessions_core::jstr("failed")),
+    ("detail", sessions_core::jstr("auth: 401")),
+  ])
+  assert(!failed_continue(auth_turn))
+  assert(!retryable(auth_turn))
 
   let d_wait = parse_declared("waiting", 45.0)
   let is_waiting_kind = match kind_of(d_wait) {
@@ -1383,7 +1395,6 @@ test "sessions_actors: 100 keys x 100 rounds churn (in-flight RPC+queued rotatio
   assert(actors.current.actor_timers.length() == 0)
   assert(host.hub_asked.length() == 0)
   assert(host.hub_timers.length() == 0)
-  assert(actors.current.gen.resources.turn_wait_queue.length() == 0)
   assert(actors.current.gen.resources.cap_wait_queue.length() == 0)
   assert(actors.current.gen.counters.active == 0)
   assert_rt_clean(host.rt)
@@ -1540,12 +1551,131 @@ test "sessions_actors: R3 pure-value ActorTimerAction dispatches via on_timer_k 
   actors.heard("{\"db\":null,\"now\":200}", disp)
   host.tick()
   let fresh = actors.actor("same", "new")
-  actors.current.enqueue_turn_wait(fresh)
+  fresh.paused_cap = true
+  actors.current.enqueue_cap_wait(fresh)
   mem.stdout_lines.clear()
   actors.close(old)
   actors.current.close(old)
-  assert(actors.current.gen.resources.turn_wait_queue.length() == 1)
+  assert(actors.current.gen.resources.cap_wait_queue.length() == 1)
   assert(fresh.phase != "closed")
   assert(count_msgs_with_key(mem, "mirror") == 0)
   assert_rt_clean(host.rt)
+}
+
+test "sessions_actors: store_k and store_direct_k retry SQLITE_BUSY with exponential backoff" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let st = MockTxState::{
+    in_tx: false,
+    tx_begins: 0,
+    tx_commits: 0,
+    tx_rollbacks: 0,
+    fail_begin_busy: true,
+    fail_run_at: 0,
+    run_calls: 0,
+    fail_commit: false,
+    run_count_return: 1,
+    active_watch_index_missing: false,
+  }
+  let sdb = make_mock_store_db(st)
+  let actors = Actors::new_with_store_provider(
+    host,
+    sessions_core::HubGen::new(host, 0),
+    "/",
+    ActorRunHandlers::stub(),
+    fn(_g : sessions_core::HubGen) -> Option[StoreDb] { Some(sdb) },
+  )
+  let a = actors.actor("busy-retry", "claude")
+  let mut settled_ok = false
+  actors.current.gen.spawn_work(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    actors.current.store_k(
+      a,
+      "markDelivered",
+      [
+        sessions_core::jstr("busy-retry"),
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("thread", sessions_core::jint(1)),
+            ("n", sessions_core::jint(1)),
+          ]),
+        ]),
+      ],
+      fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => settled_ok = true
+          _ => ()
+        }
+        k(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  host.tick()
+  // First attempt hit SQLITE_BUSY -> scheduled 10ms backoff sleep.
+  assert(!settled_ok)
+  mem.advance_now(10L)
+  host.tick()
+  // Second attempt still BUSY -> scheduled 20ms backoff sleep.
+  assert(!settled_ok)
+  // Clear contention, advance 20ms -> succeeds!
+  st.fail_begin_busy = false
+  mem.advance_now(20L)
+  host.tick()
+  assert(settled_ok)
+  assert(st.tx_commits == 1)
+  assert_rt_clean(host.rt)
+}
+
+test "sessions_actors: startTurnFor gives a turn nothing a person said started to AUTOMATED_PERSON, never the last person who spoke" {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 0)
+  let persons : Array[base_codec::Json] = []
+  let threads : Array[base_codec::Json] = []
+  let db = StoreDb::{
+    all: fn(_s : String, _p : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
+      Ok([])
+    },
+    run: fn(_s : String, p : Array[base_codec::Json]) -> Result[Int, sql_db::SqlError] {
+      persons.push(p[5])
+      threads.push(p[6])
+      Ok(1)
+    },
+    tx_err: fn(
+      _body : (StoreDb) -> Result[base_codec::Json, sql_db::SqlError],
+    ) -> Result[base_codec::Json, sql_db::SqlError] {
+      Err(sql_db::sql_error(1, "no tx here"))
+    },
+  }
+  let ctx = ActorsGen::new_with_store(host, gen, "/", ActorRunHandlers::stub(), Some(db))
+  let start = fn(id : String, kind : String, by : base_codec::Json) {
+    match ctx.local_store("startTurnFor", [sessions_core::jstr(id), sessions_core::jstr("s1"), sessions_core::jstr(kind), by]) {
+      Ok(Some(_)) => ()
+      _ => panic("startTurnFor failed")
+    }
+  }
+  let alice = base_codec::json_obj([
+    ("profile", base_codec::json_null()),
+    ("person", sessions_core::jstr("alice@example.com")),
+    ("thread", sessions_core::jint(7)),
+  ])
+  // Alice's message starts turn 1; a job ending starts turn 2; an agent's letter turn 3; a nudge goes on (4); a
+  // person's message whose person is not known goes on with the turn before as ever (5).
+  start("t1", "input", alice)
+  start("t2", "job", turn_for_nobody())
+  start("t3", "input", turn_for_nobody())
+  start("t4", "nudge", turn_for_nobody())
+  start("t5", "input", base_codec::json_obj([
+    ("profile", base_codec::json_null()),
+    ("person", base_codec::json_null()),
+    ("thread", sessions_core::jint(7)),
+  ]))
+  assert(persons.length() == 5)
+  assert(base_codec::json_eq(persons[0], sessions_core::jstr("alice@example.com")))
+  assert(base_codec::json_eq(persons[1], sessions_core::jstr(AUTOMATED_PERSON)))
+  assert(base_codec::json_eq(persons[2], sessions_core::jstr(AUTOMATED_PERSON)))
+  assert(base_codec::json_eq(persons[3], base_codec::json_null()))
+  assert(base_codec::json_eq(persons[4], base_codec::json_null()))
+  // (the thread is never made up: one not given is the turn before's)
+  assert(base_codec::json_eq(threads[1], base_codec::json_null()))
+  assert(AUTOMATED_PERSON == "system:auto")
 }

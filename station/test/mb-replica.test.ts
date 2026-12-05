@@ -1,4 +1,4 @@
-// The MoonBit program in the copies' export and restore threads' place (station/mb, src/replica; replica/runner.ts
+// The reader in the copies' export and restore threads' place (stillfail-pion; replica/runner.ts
 // `exportThread`, restore.ts `takeBackSoon`) does as the TypeScript of before (reference/replica-export.ts,
 // reference/replica-restore.ts) does: read the same station step by step, told the same, its answers, its state
 // (export.db), its batches line for line and its heads are the TypeScript exporter's (what is random, the time a batch
@@ -10,7 +10,7 @@ import { join, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { tell } from "../src/replica/copies.ts";
 import { Exporter, type Told, genDir, nothingTold, ownDir } from "./reference/replica-export.ts";
 import { type Head, decodeBatch } from "./reference/replica-format.ts";
@@ -21,8 +21,8 @@ import { HOME, ORIGIN, OTHER, attach, chat, dataDir, station } from "./replica-f
 import { testClock } from "./hub-fakes.ts";
 
 type Json = any;
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program is not built here (station/mb/build.sh)" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 const places = { home: HOME, workspaces: [{ workspace: HOME, name: "laptop" }, { workspace: OTHER, name: "laptop there" }] };
 const NOW = 1_700_000_000_000;
 /// The programs started, ended after the tests whatever came of them (one a failed assertion left running would keep
@@ -235,7 +235,7 @@ function work(made: ReturnType<typeof station>, round: number) {
   if (round === 8) s.deleteSession(made.deleted);
 }
 
-test("the MoonBit export writes what export.ts writes, pass by pass: answers, state, heads and batches", { skip }, async () => {
+test("the reader's export writes what export.ts writes, pass by pass: answers, state, heads and batches", { skip }, async () => {
   for (const options of [{}, { fold: false }, { batchBytes: 2048 }]) {
     const made = station();
     const both = new Both(made, options);
@@ -276,7 +276,7 @@ test("the MoonBit export writes what export.ts writes, pass by pass: answers, st
   }
 });
 
-test("the MoonBit export fails a pass as export.ts does, and takes up from the same place", { skip }, async () => {
+test("the reader's export fails a pass as export.ts does, and takes up from the same place", { skip }, async () => {
   const made = station();
   const both = new Both(made);
   await both.start();
@@ -305,7 +305,7 @@ test("the MoonBit export fails a pass as export.ts does, and takes up from the s
   made.store.close();
 });
 
-test("the MoonBit export finds a database rolled back under it as export.ts does: written again", { skip }, async () => {
+test("the reader's export finds a database rolled back under it as export.ts does: written again", { skip }, async () => {
   const made = station();
   const backup = join(made.data, "backup.db");
   made.store.close();
@@ -330,7 +330,7 @@ test("the MoonBit export finds a database rolled back under it as export.ts does
   made.store.close();
 });
 
-test("the export's runner runs the MoonBit program where it is built, its time the station's", { skip }, async () => {
+test("the export's runner runs the reader where it is built, its time the station's", { skip }, async () => {
   const made = station();
   const replica = join(made.data, "replica");
   const runner = new ProgramRunner({ db: made.db, replica, dataDir: made.data, origin: ORIGIN }, exportThread);
@@ -398,7 +398,7 @@ function leftBy(to: string): Json {
   }).replaceAll(to, "<to>"));
 }
 
-test("a copy taken back by the MoonBit program makes what restore.ts makes, from either's copy; refused and half placed alike", { skip }, async () => {
+test("a copy taken back by the reader makes what restore.ts makes, from either's copy; refused and half placed alike", { skip }, async () => {
   const made = station();
   // (a session copied while it ran: taken back at rest)
   made.store.setRunning("chat:a", true);
@@ -508,7 +508,7 @@ test("a chat whose entries a pass reads before its session is told of is copied 
 // not by a machine's milliseconds, which a CI runner running four test files at once more than quadruples: four times
 // the hashes take at most twice four times as long (on pvg-office-1 before, 12,500 took 0.73 s and 50,000 17 s, 23
 // times; now 0.16 s and 0.52 s).
-test("the MoonBit export says where 50,000 files are, as the TypeScript did, in time that grows with them", { skip }, async (t) => {
+test("the reader's export says where 50,000 files are, as the TypeScript did, in time that grows with them", { skip }, async (t) => {
   const data = dataDir("sources");
   const db = join(data, "stillfail.db");
   const store = Store.open(db, join(data, "archive"));

@@ -9,8 +9,8 @@
 // Antigravity CLI conversation the CLI keeps in a profile's home there (`cliKept`): the station's transcript alone does
 // not take it up.
 //
-// The gathering, the placing and the preview are the MoonBit program's (`--builder replica-carry`, station/mb's
-// src/replica/carry.mbt), a process of its own each, so none of their walking, hashing, git or linking is on the main
+// The gathering, the placing and the preview are the reader's (`--builder replica-carry`,
+// stillfail-pion), a process of its own each, so none of their walking, hashing, git or linking is on the main
 // thread; a cancel ends it at once. The program is built for every system a station runs on: there is no gathering in
 // TypeScript to fall back to (the one it replaced, station/test/carry-reference.ts, is the tests' only, which the
 // program is compared with: station/test/mb-replica-carry.test.ts).
@@ -19,11 +19,13 @@
 // own on disk (a line each), and what goes along is an index of the lists (`CarryIndex`); the main thread reads the
 // index and streams the lists, and what goes between the two stations is a list's piece at a time (retire.ts).
 import { createHash } from "node:crypto";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { claudeProject } from "../read/transcript.ts";
+import { HASH } from "./format.ts";
 import { wall } from "../ops/fibers.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, mbReaderBinary, pionBinary, resolveReaderSelectionAsync, resolveReaderSelectionOrPending } from "../read/mb-reader.ts";
-import { type ReaderSelectConfig, resolveReaderEngine } from "../read/reader-select.ts";
-import { type TelemetryEngine, readerTelemetry } from "../read/reader-telemetry.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
+import { readerTelemetry } from "../read/reader-telemetry.ts";
 import { BUILTIN_SKILLS, FEEDBACK_SKILL, RETIRED_SKILLS } from "../sessions/agent-home.ts";
 
 /// A file that goes along, a line of its session's list: where it is (under the station's data directory), its bytes'
@@ -66,12 +68,89 @@ export type Sizing = { most: number; places?: SizedPlaces[] };
 export type SizedPlaces = { key: string; room: string | null; transcripts: string[] };
 /// A session sized: its bytes, whether all of it was walked, and where its things are (here: what the other station is
 /// asked to size of its own).
-export type Sized = SizedPlaces & { bytes: number; files: number; complete: boolean };
+/// `transcriptBytes`: of `bytes`, what the runtimes ran by (its transcripts, an Antigravity CLI's own store), which a move
+/// asks about before taking a gigabyte of (move/chats.ts `HISTORY_ASK_BYTES`).
+export type Sized = SizedPlaces & { bytes: number; transcriptBytes?: number; files: number; complete: boolean };
 /// The most of a session's transcripts' places a sizing names (more are left out of the other station's sizing, which
 /// then says less there: the move is never refused for them).
 export const SIZED_TRANSCRIPTS = 64;
 /// What a retirement of a workspace would take of its sessions here (retire.ts `preview`).
 export type Counted = { chats: number; archived: number; outside: number };
+
+/// Whether `name` is a safe single filename (no path separators, `:`, NUL, `.`, `..`, or Windows device names).
+const WIN_DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+export function validSingleFilename(name: string): boolean {
+  if (name === "" || name === "." || name === "..") return false;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (c === 0 || c === 47 || c === 92 || c === 58) return false;
+  }
+  const base = name.split(".")[0]!.replace(/ +$/, "");
+  return !WIN_DEVICE.test(base);
+}
+
+/// Extract exact 2-level `<root>/sessions/<connect>/<id>` room for a path under `dataDir`, or null.
+export function sessionRoomOfPath(dataDir: string, path: string): string | null {
+  const root = resolve(dataDir);
+  const sessionsRoot = join(root, "sessions");
+  const rel = relative(sessionsRoot, resolve(path));
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  const parts = rel.split(sep);
+  if (parts.length < 2 || !parts[0] || !parts[1] || parts[0] === "." || parts[0] === ".." || parts[1] === "." || parts[1] === "..") return null;
+  return join(sessionsRoot, parts[0], parts[1]);
+}
+
+/// Verify `path` is strictly under `root`, has no empty/`.`/`..`/NUL segments, no existing intermediate symlink,
+/// and its real parent stays within `realpath(root)`. Returns resolved path or throws.
+export async function safePlaceUnder(root: string, path: string): Promise<string> {
+  if (root.includes("\0") || path.includes("\0")) throw new Error("unsafe path containing NUL byte");
+  const resolvedRoot = resolve(root);
+  const resolvedPath = resolve(path);
+  const rel = relative(resolvedRoot, resolvedPath);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`unsafe path outside root: ${resolvedPath}`);
+  const parts = rel.split(sep);
+  for (const seg of parts) {
+    if (seg === "" || seg === "." || seg === "..") throw new Error(`unsafe path segment in: ${resolvedPath}`);
+  }
+  let cur = resolvedRoot;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]!);
+    const st = await lstat(cur).catch(() => null);
+    if (st === null) break;
+    if (st.isSymbolicLink()) throw new Error(`unsafe path: intermediate directory is a symlink: ${cur}`);
+    if (!st.isDirectory()) throw new Error(`unsafe path: intermediate component is not a directory: ${cur}`);
+  }
+  const realRoot = await realpath(resolvedRoot).catch(() => resolvedRoot);
+  let realParent = dirname(resolvedPath);
+  const tail: string[] = [];
+  for (let at = realParent; ; at = dirname(at)) {
+    const r = await realpath(at).catch(() => null);
+    if (r !== null) {
+      realParent = join(r, ...tail.reverse());
+      break;
+    }
+    if (dirname(at) === at) break;
+    tail.push(at.slice(dirname(at).length + 1));
+  }
+  const relReal = relative(realRoot, realParent);
+  if (relReal.startsWith("..") || isAbsolute(relReal)) throw new Error(`unsafe path: resolved parent escapes root: ${resolvedPath}`);
+  return resolvedPath;
+}
+
+/// Verify `<dir>/<name>` is a single regular file strictly inside `dir` (no traversal, no symlink).
+export async function safeSingleFileIn(dir: string, name: string, requireHash = false): Promise<string | null> {
+  if (requireHash ? !HASH.test(name) : !validSingleFilename(name)) return null;
+  const resolvedDir = resolve(dir);
+  const candidate = join(resolvedDir, name);
+  const st = await lstat(candidate).catch(() => null);
+  if (st === null || !st.isFile()) return null;
+  const realDir = await realpath(resolvedDir).catch(() => resolvedDir);
+  const realFile = await realpath(candidate).catch(() => null);
+  if (realFile === null) return null;
+  const rel = relative(realDir, realFile);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return candidate;
+}
 
 /// Whether `path` is one that goes along, or is put: under `dataDir`'s `sessions/` or a `transcripts*/` of it, or what
 /// an Antigravity CLI keeps of its conversations in a profile's home there (`cliKept`).
@@ -111,27 +190,26 @@ export const listFile = (scratch: string, key: string) => join(scratch, "lists",
 const OWN_SKILLS = [...BUILTIN_SKILLS, FEEDBACK_SKILL, ...RETIRED_SKILLS];
 
 /// One ask of the program (`--builder replica-carry`): its answer, or its error; ended at once where `signal` says (a
-/// cancel: "called off"). `binary`: the program (mbReaderBinary unless a test says). Settled only once the program has
+/// cancel: "called off"). `binary`: the program (readerBinary unless a test says). Settled only once the program has
 /// ended (it ends as it answers; a cancel kills it): what asked never goes on while it still runs (a test file's end
 /// found one so on Linux, setup-env.mjs's leftover, and failed the file).
-const MISSING_CARRY_BINARY_ERROR = "the station's MoonBit program (stillfail-reader) is not here: its files cannot be gathered or placed";
+const MISSING_CARRY_BINARY_ERROR = "the station's reader (stillfail-pion) is not here: its files cannot be gathered or placed";
 
 export function inProgram<T>(
   asked: Record<string, unknown> & { dataDir: string },
   signal?: AbortSignal,
   binary?: string | null,
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig),
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("called off"));
     if (binary === null) return reject(new Error(MISSING_CARRY_BINARY_ERROR));
 
-    const spawnAndRun = (bin: string, engine?: TelemetryEngine, resolved?: ResolvedReaderSelection) => {
+    const spawnAndRun = (bin: string) => {
       if (signal?.aborted) return reject(new Error("called off"));
       const startedAt = wall.now();
       let p: MbProcess;
       try {
-        p = new MbProcess(bin, ["--builder", "replica-carry", "--sep", sep, "--shell-dir", join(asked.dataDir, "shell")], { engine, fallbackMode: resolved !== undefined ? fallbackModeOf(resolved.selection) : undefined, breaker: resolved !== undefined ? breakerOfSelection(resolved) : undefined });
+        p = new MbProcess(bin, ["--builder", "replica-carry", "--sep", sep, "--shell-dir", join(asked.dataDir, "shell")]);
       } catch (e) {
         return reject(e instanceof Error ? e : new Error(String(e)));
       }
@@ -177,37 +255,13 @@ export function inProgram<T>(
       return;
     }
 
-    // Preserve exact missing-binary error message when mb is unavailable and pion isn't selected/present.
-    // Pion-first check matches `usage/counter.ts:96`: when Pion is selected and present, skip `mbReaderBinary()`.
-    const cfg = typeof readers === "function" ? readers() : readers;
-    const intent = resolveReaderEngine("replica-carry", { config: cfg, hasPionBinary: true });
-    const hasPion = intent.engine === "pion" && pionBinary() !== null;
-    if (!hasPion && mbReaderBinary() === null) {
+    let resolved: string;
+    try {
+      resolved = readerBinary();
+    } catch {
       return reject(new Error(MISSING_CARRY_BINARY_ERROR));
     }
-
-    let sync;
-    try {
-      sync = resolveReaderSelectionOrPending("replica-carry", { config: readers, logAt: "replica" });
-    } catch (e) {
-      return reject(e instanceof Error ? e : new Error(String(e)));
-    }
-    if (!sync.pending) {
-      // Synchronous fast path: spawn in the same call stack as `inProgram()` (keeps mb-replica-carry.test.ts:495-502).
-      spawnAndRun(sync.primaryBinary, engineOfSelection(sync), sync);
-      return;
-    }
-
-    resolveReaderSelectionAsync("replica-carry", { config: readers, logAt: "replica" }, signal).then(
-      (resolved) => {
-        try {
-          spawnAndRun(resolved.primaryBinary, engineOfSelection(resolved), resolved);
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      },
-      (err) => reject(err instanceof Error ? err : new Error(String(err))),
-    );
+    spawnAndRun(resolved);
   });
 }
 
@@ -220,8 +274,16 @@ export const gatherSoon = (
   signal?: AbortSignal,
   agent: string | null = null,
   keys: readonly string[] | null = null,
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig),
-) => inProgram<Gathered>({ op: "gather", dataDir, db, ws, home, scratch, agent, keys, own: OWN_SKILLS }, signal, undefined, readers);
+  /// None of what the runtimes ran by (a chat moved alone, move/chats.ts `history`): it goes on afresh there.
+  noHistory = false,
+) => inProgram<Gathered>({ op: "gather", dataDir, db, ws, home, scratch, agent, keys, own: OWN_SKILLS, ...(noHistory ? { noHistory: true } : {}) }, signal);
+
+export type PlaceAuth = {
+  allowedRooms?: Record<string, string>;
+  allowedWorkspaces?: Record<string, string>;
+  allowedTranscripts?: readonly string[];
+  skipUnallowedTranscripts?: boolean;
+};
 
 export const placeSoon = (
   dataDir: string,
@@ -231,21 +293,100 @@ export const placeSoon = (
   aside: string | null = null,
   placed: string | null = null,
   projects = false,
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig),
-) => inProgram<Placed>({ op: "place", dataDir, index, from, made, aside, placed, projects }, undefined, undefined, readers);
+  auth?: PlaceAuth,
+) =>
+  inProgram<Placed>(
+    {
+      op: "place",
+      dataDir,
+      index,
+      from,
+      made,
+      aside,
+      placed,
+      projects,
+      ...(auth?.allowedRooms !== undefined ? { allowedRooms: auth.allowedRooms } : {}),
+      ...(auth?.allowedWorkspaces !== undefined ? { allowedWorkspaces: auth.allowedWorkspaces } : {}),
+      ...(auth?.allowedTranscripts !== undefined ? { allowedTranscripts: [...auth.allowedTranscripts] } : {}),
+      ...(auth?.skipUnallowedTranscripts === true ? { skipUnallowedTranscripts: true } : {}),
+    },
+  );
 
 export const sizesSoon = (
   dataDir: string,
   db: string,
   keys: readonly string[],
   sizing: Sizing,
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig),
-) => inProgram<Sized[]>({ op: "sizes", dataDir, db, keys, sizing, own: OWN_SKILLS }, undefined, undefined, readers);
+) => inProgram<Sized[]>({ op: "sizes", dataDir, db, keys, sizing, own: OWN_SKILLS });
 
 export const previewSoon = (
   dataDir: string,
   db: string,
   ws: string,
   home: boolean,
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig),
-) => inProgram<Counted>({ op: "preview", dataDir, db, ws, home }, undefined, undefined, readers);
+) => inProgram<Counted>({ op: "preview", dataDir, db, ws, home });
+
+export type RuntimeTranscriptEntry = { key: string; runtime: string; id: string; profile: string | null; oldWorkspace?: string | null };
+
+/// Derive authoritative allowed transcript target paths under `dataDir` from verified `(runtime, profile, id)` entries.
+/// Shared by Handover (`handover.ts`) and Retire (`retire.ts`) so carry lists never self-authorize transcript paths.
+export async function deriveAllowedTranscripts(
+  dataDir: string,
+  entries: readonly RuntimeTranscriptEntry[],
+  allowedWorkspacesMap: Readonly<Record<string, string>>,
+): Promise<{ allowedTranscripts: string[]; claudeNullProject: boolean }> {
+  const out = new Set<string>();
+  let claudeNullProject = false;
+  for (const e of entries) {
+    if (!validSingleFilename(e.runtime) || !validSingleFilename(e.id)) continue;
+    if (e.runtime === "claude") {
+      const wsCandidates: string[] = [];
+      const wsPath = allowedWorkspacesMap[e.key];
+      if (wsPath) {
+        wsCandidates.push(wsPath);
+        const realWs = await realpath(wsPath).catch(() => wsPath);
+        if (realWs !== wsPath) wsCandidates.push(realWs);
+      }
+      if (typeof e.oldWorkspace === "string" && e.oldWorkspace !== "") wsCandidates.push(e.oldWorkspace);
+      if (wsCandidates.length > 0) {
+        const projs = new Set(wsCandidates.map((w) => claudeProject(w)).filter((p): p is string => p !== null));
+        if (projs.size === 0) claudeNullProject = true;
+        for (const proj of projs) {
+          for (const base of ["transcripts", "transcripts-old"]) {
+            const dirP = join(dataDir, base, "claude", proj);
+            out.add(join(dirP, `${e.id}.jsonl`));
+            out.add(join(dirP, `${e.id}.jsonl.zst`));
+            out.add(join(dirP, e.id));
+          }
+        }
+      }
+    } else if (e.runtime === "agy") {
+      out.add(join(dataDir, "transcripts", "agy", `${e.id}.jsonl`));
+      out.add(join(dataDir, "transcripts", "agy", `${e.id}.jsonl.zst`));
+      if (e.profile !== null && validSingleFilename(e.profile)) {
+        const kept = cliKeptOf(dataDir, e.profile, e.id);
+        for (const f of kept.files) out.add(f);
+        for (const d of kept.dirs) out.add(d);
+      }
+    } else if (e.runtime === "codex") {
+      out.add(join(dataDir, "transcripts", "codex", `${e.id}.jsonl`));
+      out.add(join(dataDir, "transcripts", "codex", `${e.id}.jsonl.zst`));
+      out.add(join(dataDir, "transcripts", "codex", e.id));
+      out.add(`codex-id:${e.id}`);
+    } else if (e.runtime === "grok") {
+      out.add(join(dataDir, "transcripts", "grok", `${e.id}.jsonl`));
+      out.add(join(dataDir, "transcripts", "grok", `${e.id}.jsonl.zst`));
+      out.add(`grok-id:${e.id}`);
+    } else if (e.runtime === "dsh") {
+      out.add(join(dataDir, "transcripts", "dsh", `${e.id}.jsonl`));
+      out.add(join(dataDir, "transcripts", "dsh", `${e.id}.jsonl.zst`));
+      out.add(`dsh-id:${e.id}`);
+    } else {
+      out.add(join(dataDir, "transcripts", e.runtime, `${e.id}.jsonl`));
+      out.add(join(dataDir, "transcripts", e.runtime, `${e.id}.jsonl.zst`));
+      out.add(join(dataDir, "transcripts", e.runtime, `${e.id}.json`));
+      out.add(join(dataDir, "transcripts", e.runtime, e.id));
+    }
+  }
+  return { allowedTranscripts: [...out], claudeNullProject };
+}

@@ -1,0 +1,338 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "station_common"
+import "station_tools"
+
+// A CMFT v2 session's own MCP servers (comma/cmft.ts `validateConnectSessionMcp`, `syncSessionServers`;
+// tools/managed-mcp-client.ts `RemoteMcpClient`): declared by Cue with each dispatch, only on the connect's own origin
+// (no stdio, no station key), a bearer token put in its `Authorization`; spoken to over Streamable HTTP on the wait
+// pool (`CmftMcpConn`, shared with its threads), never on the sessions actor, which only keeps what came of it.
+
+let CMFT_MCP_PROTOCOL : String = "2025-06-18"
+let CMFT_MCP_HANDSHAKE_MS : Int = 30000
+let CMFT_MCP_CALL_MS : Int = 900000
+let CMFT_MCP_MOST_HEADER_VALUE : Int = 16384
+
+struct CmftMcpSpec {
+  name : String
+  kind : String
+  url : String
+  headers : Array[(String, String)]
+}
+
+/// `strictUrlOrigin`: `scheme://host[:port]` of an http(s) URL with no user, no blank or control character, no
+/// backslash; the default port left out.
+fn cmft_strict_origin(raw : String) -> Option[String] {
+  let u = raw.trim()
+  if u == "" { return None }
+  for i in 0..<u.length() { let c = u.code_unit_at(i); if c <= 32 || c == 127 || c == 92 { return None } }
+  let lower = station_common::ascii_lower(u)
+  let (scheme, rest) = if lower.starts_with("https://") { ("https", lower.slice(8, lower.length())) } else if lower.starts_with("http://") { ("http", lower.slice(7, lower.length())) } else { return None }
+  let mut end = rest.length()
+  for i in 0..<rest.length() { let c = rest.code_unit_at(i); if c == 47 || c == 63 || c == 35 { end = i; break } }
+  let auth = rest.slice(0, end)
+  if auth == "" || auth.contains("@") { return None }
+  let mut host = auth
+  let mut port : Option[String] = None
+  if auth.starts_with("[") {
+    let rb = auth.index_of("]")
+    if rb <= 1 { return None }
+    host = auth.slice(0, rb + 1)
+    let after = auth.slice(rb + 1, auth.length())
+    if after != "" { if after.starts_with(":") { port = Some(after.slice(1, after.length())) } else { return None } }
+  } else {
+    let colon = auth.index_of(":")
+    if colon >= 0 {
+      host = auth.slice(0, colon)
+      let p = auth.slice(colon + 1, auth.length())
+      if p.contains(":") { return None }
+      port = Some(p)
+    }
+  }
+  if host == "" { return None }
+  match port {
+    None => Some(scheme + "://" + host)
+    Some(p) => {
+      if p == "" || p.length() > 5 { return None }
+      for i in 0..<p.length() { let c = p.code_unit_at(i); if c < 48 || c > 57 { return None } }
+      let n = base_codec::parse_int64_str(p).unwrap_or(0L)
+      if n < 1L || n > 65535L { return None }
+      if (scheme == "https" && n == 443L) || (scheme == "http" && n == 80L) { Some(scheme + "://" + host) } else { Some(scheme + "://" + host + ":" + n.to_string()) }
+    }
+  }
+}
+
+fn header_name_ok(name : String) -> Bool {
+  if name == "" { return false }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let ok = station_common::is_ascii_alnum(c) || "!#$%&'*+-.^_`|~".contains(name.slice(i, i + 1))
+    if !ok { return false }
+  }
+  true
+}
+
+fn header_value_ok(v : String) -> Bool { v.length() <= CMFT_MCP_MOST_HEADER_VALUE && !v.contains("\u{0}") && !v.contains("\n") && !v.contains("\r") }
+
+/// `validateConnectSessionMcp`.
+fn cmft_validate_session_mcp(servers : base_codec::Json, server_url : String) -> Result[Array[CmftMcpSpec], String] {
+  let expected = match cmft_strict_origin(server_url) { Some(o) => o; None => return Err("session_mcp over /v1/connect requires a valid connect server origin") }
+  let entries = match servers { Obj(fs) => fs; _ => [] }
+  if entries.length() > station_tools::MOST_SERVERS { return Err("session_mcp: at most " + station_tools::MOST_SERVERS.to_string() + " servers") }
+  let out : Array[CmftMcpSpec] = []
+  for it__ in entries { let (name, entry) = it__;
+    station_tools::check_server_name(name)?
+    if !(entry is Obj(_)) { return Err("session_mcp." + name + ": must be an object") }
+    if prop(entry, "enabled") is Bool(false) { continue }
+    let kind = station_common::ascii_lower(field(entry, "type").trim())
+    if kind == "sse" { return Err("the SSE transport of MCP server " + name + " is not supported by this station: declare it as type \"http\"") }
+    if kind != "http" { return Err("session_mcp." + name + ": type must be \"http\"") }
+    let auth = station_common::ascii_lower(field(entry, "auth").trim())
+    if auth == "station_ed25519" { return Err("session_mcp '" + name + "' over /v1/connect cannot use auth 'station_ed25519'") }
+    if auth != "" && auth != "bearer" && auth != "none" { return Err("session_mcp." + name + ": unsupported auth '" + auth + "'") }
+    let url = field(entry, "url").trim()
+    if cmft_strict_origin(url) != Some(expected) { return Err("session_mcp '" + name + "' URL origin must strictly match the connect server origin") }
+    let headers : Array[(String, String)] = []
+    match prop(entry, "headers") {
+      Null => ()
+      Obj(hs) => {
+        if hs.length() > station_tools::MOST_ENTRIES { return Err("session_mcp." + name + ".headers: at most " + station_tools::MOST_ENTRIES.to_string() + " entries") }
+        for it__ in hs { let (hk, hv) = it__;
+          if !header_name_ok(hk) { return Err("session_mcp." + name + ".headers: invalid header name " + base_codec::json_stringify(base_codec::json_str(hk))) }
+          match hv { Str(v) if header_value_ok(v) => headers.push((hk, v)); _ => return Err("session_mcp." + name + ".headers." + hk + ": invalid header value") }
+        }
+      }
+      _ => return Err("session_mcp." + name + ".headers: must be an object")
+    }
+    if auth == "bearer" {
+      let token = field(entry, "token").trim()
+      let mut has_auth = false
+      for h in headers { if station_common::ascii_lower(h.0) == "authorization" { has_auth = true } }
+      if token != "" {
+        if !header_value_ok(token) { return Err("session_mcp." + name + ".token: invalid bearer token") }
+        let kept : Array[(String, String)] = []
+        for h in headers { if station_common::ascii_lower(h.0) != "authorization" { kept.push(h) } }
+        kept.push(("Authorization", "Bearer " + token))
+        out.push(CmftMcpSpec::{ name, kind, url, headers: kept })
+        continue
+      } else if !has_auth {
+        return Err("session_mcp." + name + ": bearer auth requires token or Authorization header")
+      }
+    }
+    out.push(CmftMcpSpec::{ name, kind, url, headers })
+  }
+  Ok(out)
+}
+
+// ── one server's connection, shared with the wait pool's threads ──
+
+struct CmftMcpConn {
+  name : String
+  kind : String
+  url : String
+  headers : Mutex[Array[(String, String)]]
+  session_id : Mutex[String]
+  next : AtomicInt
+  stop : host_runtime::CancelToken
+  station_stop : host_runtime::CancelToken
+  // What the handshake came to (the tools' JSON, or why not), until the sessions actor takes it.
+  outcome : Mutex[Option[Result[String, String]]]
+  // The server said its tools changed (`notifications/tools/list_changed`): listed again.
+  changed : AtomicInt
+}
+
+fn CmftMcpConn::new(spec : CmftMcpSpec, station_stop : host_runtime::CancelToken) -> CmftMcpConn {
+  let stop = host_runtime::CancelToken::new()
+  if host_runtime::cancelled(station_stop) { host_runtime::cancel(stop) }
+  CmftMcpConn::{ name: spec.name, kind: spec.kind, url: spec.url, headers: Mutex::new(spec.headers), session_id: Mutex::new(""), next: AtomicInt::new(1), stop, station_stop, outcome: Mutex::new(None), changed: AtomicInt::new(0) }
+}
+
+fn head_value(head : String, name : String) -> String {
+  for line in head.split("\n") {
+    let colon = line.index_of(":")
+    if colon > 0 && station_common::ascii_lower(line.slice(0, colon).trim()) == name { return line.slice(colon + 1, line.length()).trim() }
+  }
+  ""
+}
+
+/// The `data` of each event of an SSE body, in order (readSseStream).
+fn sse_datas(body : String) -> Array[String] {
+  let out : Array[String] = []
+  let lines : Array[String] = []
+  for raw in body.split("\n") {
+    let line = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
+    if line == "" {
+      if lines.length() > 0 { out.push(lines.join("\n")); lines.clear() }
+    } else if line.starts_with("data:") {
+      let d = line.slice(5, line.length())
+      lines.push(if d.starts_with(" ") { d.slice(1, d.length()) } else { d })
+    }
+  }
+  if lines.length() > 0 { out.push(lines.join("\n")) }
+  out
+}
+
+fn rpc_error_text(e : base_codec::Json) -> String { match prop(e, "message") { Str(m) => m; _ => base_codec::json_stringify(e) } }
+
+fn CmftMcpConn::send(self : CmftMcpConn, w : World, body : String, timeout_ms : Int, want_id : Option[Int64] = None) -> Result[(Int, String, String), String] {
+  if host_runtime::cancelled(self.station_stop) { host_runtime::cancel(self.stop) }
+  if host_runtime::cancelled(self.stop) { return Err("cancelled") }
+  let headers : Array[(String, String)] = [("accept", "application/json, text/event-stream"), ("content-type", "application/json")]
+  for h in self.headers.lock() { headers.push(h) }
+  self.headers.unlock()
+  let sid = self.session_id.lock()
+  self.session_id.unlock()
+  if sid != "" { headers.push(("mcp-session-id", sid)) }
+  match want_id {
+    Some(id) => host_connects::http_request_mcp_sse_cancel(w, self.stop, "POST", self.url, headers, body, timeout_ms, id)
+    None => host_connects::http_request_head_cancel(w, self.stop, "POST", self.url, headers, body, timeout_ms)
+  }
+}
+
+/// One request (`RemoteMcpClient.request`, Streamable HTTP): its result, or why not.
+fn CmftMcpConn::request(self : CmftMcpConn, w : World, method : String, params : base_codec::Json, timeout_ms : Int) -> Result[base_codec::Json, String] {
+  if self.kind != "http" { return Err("the SSE transport of MCP server " + self.name + " is not supported by this station: declare it as type \"http\"") }
+  let id = self.next.fetch_add(1)
+  let body = base_codec::json_stringify(base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(id)), ("method", base_codec::json_str(method)), ("params", params)]))
+  let (status, text, head) = self.send(w, body, timeout_ms, want_id=Some(id.to_int64()))?
+  let sid = head_value(head, "mcp-session-id")
+  if sid != "" { let _ = self.session_id.lock(); self.session_id.set(sid); self.session_id.unlock() }
+  if status < 200 || status >= 300 {
+    let snippet = if text.length() > 300 { text.slice(0, 300) } else { text }
+    return Err(if snippet != "" { "HTTP " + status.to_string() + ": " + snippet } else { "HTTP " + status.to_string() })
+  }
+  let replies : Array[base_codec::Json] = []
+  if station_common::ascii_lower(head_value(head, "content-type")).contains("text/event-stream") {
+    for d in sse_datas(text) {
+      match base_codec::json_parse(d) {
+        Ok(m) if field(m, "method") == "notifications/tools/list_changed" => self.changed.store(1)
+        Ok(m) if prop(m, "id") is Num(n, _) && n.to_int() == id => replies.push(m)
+        _ => ()
+      }
+    }
+    if replies.length() == 0 { return Err("no JSON-RPC response for id " + id.to_string() + " in SSE stream") }
+  } else {
+    match base_codec::json_parse(text) { Ok(m) => replies.push(m); Err(e) => return Err("invalid JSON from " + self.name + ": " + e) }
+  }
+  let m = replies[0]
+  match prop(m, "error") { Null => Ok(prop(m, "result")); e => Err(rpc_error_text(e)) }
+}
+
+fn CmftMcpConn::notify(self : CmftMcpConn, w : World, method : String) -> Unit {
+  let body = base_codec::json_stringify(base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("method", base_codec::json_str(method)), ("params", base_codec::json_obj([]))]))
+  let _ = self.send(w, body, CMFT_MCP_HANDSHAKE_MS)
+}
+
+/// `listTools`: 16 pages at most, MOST_TOOLS_PER_SERVER tools, each `{name, description, inputSchema}`.
+fn CmftMcpConn::list_tools(self : CmftMcpConn, w : World) -> Result[base_codec::Json, String] {
+  let all : Array[base_codec::Json] = []
+  let mut cursor = ""
+  for _ in 0..<16 {
+    let r = self.request(w, "tools/list", if cursor != "" { base_codec::json_obj([("cursor", base_codec::json_str(cursor))]) } else { base_codec::json_obj([]) }, CMFT_MCP_HANDSHAKE_MS)?
+    for t in values(prop(r, "tools")) {
+      let name = field(t, "name")
+      if name.trim() == "" { continue }
+      if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok(base_codec::json_arr(all)) }
+      let schema = match prop(t, "inputSchema") {
+        Obj(fs) => if base_codec::json_get(base_codec::json_obj(fs), "type").is_some() { base_codec::json_obj(fs) } else { let o = [("type", base_codec::json_str("object"))]; for f in fs { o.push(f) }; base_codec::json_obj(o) }
+        _ => base_codec::json_obj([("type", base_codec::json_str("object")), ("properties", base_codec::json_obj([]))])
+      }
+      all.push(base_codec::json_obj([("name", base_codec::json_str(name)), ("description", base_codec::json_str(field(t, "description"))), ("inputSchema", schema)]))
+    }
+    cursor = field(r, "nextCursor")
+    if cursor == "" { break }
+  }
+  Ok(base_codec::json_arr(all))
+}
+
+/// `connect`: initialize, initialized, the tools.
+fn CmftMcpConn::handshake(self : CmftMcpConn, w : World) -> Result[base_codec::Json, String] {
+  let _ = self.request(w, "initialize", base_codec::json_obj([
+    ("protocolVersion", base_codec::json_str(CMFT_MCP_PROTOCOL)), ("capabilities", base_codec::json_obj([])),
+    ("clientInfo", base_codec::json_obj([("name", base_codec::json_str("still.fail")), ("version", base_codec::json_str("0.0.0"))])),
+  ]), CMFT_MCP_HANDSHAKE_MS)?
+  self.notify(w, "notifications/initialized")
+  self.list_tools(w)
+}
+
+/// `callTool`, its reply bounded as every MCP server's (`truncateContent`).
+fn CmftMcpConn::call(self : CmftMcpConn, w : World, tool : String, args : base_codec::Json, meta : Option[base_codec::Json]) -> base_codec::Json {
+  let params = [("name", base_codec::json_str(tool)), ("arguments", args)]
+  match meta { Some(m) => params.push(("_meta", m)); None => () }
+  match self.request(w, "tools/call", base_codec::json_obj(params), CMFT_MCP_CALL_MS) {
+    Err(e) => text_result(e, true)
+    Ok(r) => {
+      let items : Array[station_tools::ContentItem] = []
+      match prop(r, "content") {
+        Arr(cs) => { for c in cs { if c is Obj(_) { items.push(station_tools::content_item_from_json(c)) } } }
+        _ => items.push(station_tools::ContentItem::Text(if r is Null { "" } else { base_codec::json_stringify(r) }))
+      }
+      let reply = station_tools::ToolReply::{ content: station_tools::truncate_content(items, station_tools::MAX_RESULT_BYTES), is_error: prop(r, "isError") is Bool(true), ends_turn: false }
+      station_tools::tool_result_json(reply, None)
+    }
+  }
+}
+
+/// `close`: the session let go of (`DELETE` with its id), two seconds at most.
+fn CmftMcpConn::close(self : CmftMcpConn, w : World) -> Unit {
+  let sid = self.session_id.lock()
+  self.session_id.unlock()
+  host_runtime::cancel(self.stop)
+  if self.kind != "http" || sid == "" || host_runtime::cancelled(self.station_stop) { return }
+  let headers : Array[(String, String)] = []
+  for h in self.headers.lock() { headers.push(h) }
+  self.headers.unlock()
+  headers.push(("mcp-session-id", sid))
+  let _ = host_connects::http_request_cancel(w, self.station_stop, "DELETE", self.url, headers, "", 2000)
+}
+
+fn cmft_answer(rid : String, result : base_codec::Json, done : host_http::Pending) -> Unit {
+  let rpc = RpcResult::{jsonrpc:"2.0",id:match base_codec::json_parse(rid) { Ok(v) => v; Err(_) => base_codec::json_null() },result:result}
+  let _ = done.send(reply(200,rpc.to_json()))
+}
+
+// ── the wait pool's side ──
+
+enum CmftMcpWork {
+  // A server mounted: its handshake, what came of it kept for the actor, which is woken.
+  Handshake
+  // A server's tools listed again.
+  Relist
+  // A tool called: (its name upstream, the arguments, the call's `_meta`, the agent's request id), answered to `done`.
+  Call(String, String, Option[String], String)
+  Close
+}
+
+struct CmftMcpJob {
+  conn : CmftMcpConn
+  work : CmftMcpWork
+  done : Option[host_http::Pending]
+}
+
+fn CmftMcpJob::run(self : CmftMcpJob, w : World) -> Unit {
+  match self.work {
+    Handshake | Relist => {
+      let got = match (if self.work is Handshake { self.conn.handshake(w) } else { self.conn.list_tools(w) }) { Ok(t) => Ok(base_codec::json_stringify(t)); Err(e) => Err(e) }
+      let _ = self.conn.outcome.lock()
+      self.conn.outcome.set(Some(got))
+      self.conn.outcome.unlock()
+      wake()
+    }
+    Call(tool, args, meta, id) => {
+      let a = match base_codec::json_parse(args) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+      let m = match meta { Some(raw) => match base_codec::json_parse(raw) { Ok(v) => Some(v); Err(_) => None }; None => None }
+      let result = self.conn.call(w, tool, a, m)
+      match self.done { Some(d) => cmft_answer(id, result, d); None => () }
+    }
+    Close => self.conn.close(w)
+  }
+}
+
+fn CmftMcpJob::refuse(self : CmftMcpJob) -> Unit {
+  match (self.work, self.done) {
+    (Call(_, _, _, id), Some(d)) => cmft_answer(id, text_result("the station is busy or stopping; try again shortly", true), d)
+    _ => ()
+  }
+}

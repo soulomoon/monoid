@@ -5,12 +5,12 @@
 // `prepare`): nothing of node:fs's synchronous calls (station/AGENTS.md, the main thread waits on nothing). Each looked
 // through every Claude project and every day of Codex's rollouts on the station's thread before, seconds of it.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Profile } from "../src/agents/runtime.ts";
-import { claudeProject, sharedTranscripts } from "../src/read/transcript.ts";
+import { claudeProject, resetTranscriptLocateCache, sharedTranscripts } from "../src/read/transcript.ts";
 import { rememberCodexRolloutSoon, transcriptPathsSoon, transcriptSourcesSoon } from "../src/read/transcript-soon.ts";
 import { carrySubagents } from "../src/sessions/afresh.ts";
 import { ColdRooms } from "../src/sessions/cold.ts";
@@ -147,4 +147,68 @@ test("a post's local links are made its attachments waiting on no file of the st
   assert.deepEqual(calls, []);
   assert.equal(text, "see [the report](report%2Epdf)");
   assert.deepEqual(paths, [join(dir, "report.pdf")]);
+});
+
+test("Claude project index finds newly added, moved, packed, and deleted transcripts without stale negatives", async () => {
+  const data = temp();
+  const home = join(data, "homes", "c");
+  const claude = sharedTranscripts(data, "claude");
+  const work = join(data, "work");
+  mkdirSync(work, { recursive: true });
+  for (let i = 0; i < 40; i++) mkdirSync(join(claude, `-proj-${i}`), { recursive: true });
+  const initialPath = join(claude, "-proj-17", "first.jsonl");
+  const packedPath = join(claude, "-proj-29", "packed.jsonl");
+  write(initialPath);
+  write(`${packedPath}.zst`);
+
+  resetTranscriptLocateCache();
+  // Initial lookup populates claudeDirIndex and matches the synchronous reference.
+  const first = await transcriptPathsSoon("claude", data, [home], ["first", "packed", "missing"], [work]);
+  assert.deepEqual(first, { paths: [initialPath, packedPath], current: false });
+  resetTranscriptLocateCache();
+  assert.deepEqual(transcriptPaths("claude", data, [home], ["first", "packed", "missing"], [work]), first);
+
+  // Prime index again, then write a brand-new transcript into an existing project dir and another into a brand-new
+  // project dir immediately (same FS mtime tick): lookups must see both without stale negative caching.
+  resetTranscriptLocateCache();
+  await transcriptPathsSoon("claude", data, [home], ["first"], [work]);
+  const addedExisting = join(claude, "-proj-17", "fresh-existing.jsonl");
+  const addedNewDir = join(claude, "-proj-brand-new", "fresh-dir.jsonl");
+  write(addedExisting);
+  write(addedNewDir);
+  const afterAdd = await transcriptPathsSoon("claude", data, [home], ["fresh-existing", "fresh-dir"], [work]);
+  assert.deepEqual(afterAdd, { paths: [addedExisting, addedNewDir], current: true });
+
+  // Also works when places is empty (as carrySubagents calls transcriptPathsSoon).
+  const unplaced = join(claude, "-proj-29", "carry-me.jsonl");
+  write(unplaced);
+  assert.deepEqual(await transcriptPathsSoon("claude", data, [home], ["carry-me"]), { paths: [unplaced], current: true });
+
+  // Deleting an indexed transcript and moving it to another project dir is picked up immediately WITHOUT clearing caches.
+  unlinkSync(addedExisting);
+  unlinkSync(initialPath);
+  const movedPath = join(claude, "-proj-35", "first.jsonl");
+  write(movedPath);
+  assert.deepEqual(await transcriptPathsSoon("claude", data, [home], ["fresh-existing"], [work]), { paths: [], current: false });
+  assert.deepEqual(await transcriptPathsSoon("claude", data, [home], ["first"], [work]), { paths: [movedPath], current: true });
+
+  // Old-mtime project dirs skip readdir on unchanged misses, yet still detect a later write when their mtime advances.
+  const oldProj = join(claude, "-proj-10");
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(oldProj, past, past);
+  resetTranscriptLocateCache();
+  assert.deepEqual(await transcriptPathsSoon("claude", data, [home], ["first"], [work]), { paths: [movedPath], current: true });
+  const laterInOld = join(oldProj, "after-old-mtime.jsonl");
+  write(laterInOld);
+  assert.deepEqual(await transcriptPathsSoon("claude", data, [home], ["after-old-mtime"], [work]), { paths: [laterInOld], current: true });
+
+  // Missing transcripts directory must not poison elsewhere when the directory is created later.
+  const emptyData = temp();
+  const emptyWork = join(emptyData, "work");
+  mkdirSync(emptyWork, { recursive: true });
+  resetTranscriptLocateCache();
+  assert.deepEqual(await transcriptPathsSoon("claude", emptyData, [], ["later"], [emptyWork]), { paths: [], current: false });
+  const laterPath = join(sharedTranscripts(emptyData, "claude"), "-old", "later.jsonl");
+  write(laterPath);
+  assert.deepEqual(await transcriptPathsSoon("claude", emptyData, [], ["later"], [emptyWork]), { paths: [laterPath], current: true });
 });

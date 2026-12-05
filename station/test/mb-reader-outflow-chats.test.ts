@@ -1,5 +1,5 @@
-// The chats a Comma connect sends of the workspace (`outflowChats`) by the MoonBit reader (station/mb
-// src/readops/outflowchats.mbt; read/pool.ts MOVED) as the worker reads them, on the same data: chats working, done
+// The chats a Comma connect sends of the workspace (`outflowChats`) by the reader (stillfail-pion
+// read/pool.ts MOVED) as the worker reads them, on the same data: chats working, done
 // and unread by who started them, needing a card's assignee or whoever started it, failed, archived, a Slack thread
 // named by its first line, one a Comma Router wrote in, one of another workspace; all since a time, or pages of them
 // by their cursor, with and without where the session pages are, of the home workspace and of another; before the
@@ -9,14 +9,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads the chats a Comma connect sends as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads the chats a Comma connect sends as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-outflow-chats-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "team", slack: { team: { id: "T1", name: "Team" } } }] }));
   writeFileSync(join(data, "slack-names.json"), JSON.stringify({ "u:T1:U1": { person: { name: "Ann", email: "Ann@X" } } }));

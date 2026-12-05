@@ -17,7 +17,7 @@ import type { Cloud } from "../cloud/state.ts";
 import { type Entry, admit, state4Moved } from "../../../shared/lock.ts";
 import { hashOf } from "../../../shared/log-keep.ts";
 import type { PeerCall } from "./bus.ts";
-import { subOf } from "./person-chains.ts";
+import { PersonFull, subOf } from "./person-chains.ts";
 import { personChainsOf } from "./serve.ts";
 
 /// The logs and bodies of workspace `ws` as station `peer` gives them to this one: each log heard there whole, and the
@@ -71,9 +71,29 @@ export async function pinMoved(cloud: Cloud, call: PeerCall, ws: string, peers: 
 function keep(cloud: Cloud, w: string | null, ws: string, entries: Entry[], logs: unknown[][], bodies: unknown[]): void {
   cloud.takeLock(entries, w);
   const chains = personChainsOf(cloud);
+  // (each log as any is, past CHAINS_A_PERSON refused, no room spent yet; then, the bodies taken, those the state is
+  // made of (`needs`) taken past it, the others as any is, room spent where granted, and the bodies they commit to:
+  // only the state's logs past the cap, never all that is listed, and no room spent on one that never counts)
+  const refused: unknown[][] = [];
   for (const log of logs) {
     const sub = subOf(log);
-    if (sub !== null) chains.take(hashOf(log[0] as Entry), sub, log as Entry[], ws, true);
+    if (sub === null) continue;
+    try {
+      chains.take(hashOf(log[0] as Entry), sub, log as Entry[], ws, true, false, false);
+    } catch (e) {
+      if (!(e instanceof PersonFull)) throw e;
+      refused.push(log);
+    }
+  }
+  cloud.takeBodies(w, bodies);
+  if (refused.length === 0) return;
+  const needed = cloud.needs(w);
+  for (const log of refused) {
+    try {
+      chains.take(hashOf(log[0] as Entry), subOf(log)!, log as Entry[], ws, true, needed.has(hashOf(log[0] as Entry)));
+    } catch (e) {
+      if (!(e instanceof PersonFull)) throw e;
+    }
   }
   cloud.takeBodies(w, bodies);
 }

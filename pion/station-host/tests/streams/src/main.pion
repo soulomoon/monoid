@@ -1,0 +1,140 @@
+import "host_runtime"
+import "proc"
+
+extern "C" fn contract_pair() -> Int64
+extern "C" fn contract_fin(fd : Int) -> Int
+extern "C" fn contract_wait_read(fd : Int) -> Int
+extern "C" fn contract_inherit(fd : Int) -> Int
+extern "C" fn contract_peer_eof(fd : Int) -> Int
+
+fn pair() -> (Int, Int) {
+  let both = contract_pair()
+  debug_assert(both >= 0L, "socketpair")
+  ((both >> 32).to_int(), both.to_int())
+}
+
+fn read_stream(w : World, fd : Int, max_bytes : Int) -> String {
+  debug_assert(contract_wait_read(fd) == 0, "wait read")
+  tcp_read(w, fd, max_bytes)
+}
+
+fn assert_ok(res : Result[Unit, String], label : String) -> Unit {
+  match res {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, label + ": " + e)
+  }
+}
+
+fn duplex(w : World) -> Unit {
+  let (writer, left) = pair()
+  let (right, reader) = pair()
+  let token = host_runtime::CancelToken::new()
+  let expected = StringBuilder()
+  for i in 0..<40000 { expected.write_string("abcdef0123456789") }
+  let bytes = expected.to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let copied = host_runtime::io_copy_duplex(w, token, host_runtime::Stream::new(left), host_runtime::Stream::new(right), 10000)
+      assert_ok(copied, "copy")
+      tcp_close(w, left)
+      tcp_close(w, right)
+    })
+    spawn(s, fn() -> Unit {
+      debug_assert(tcp_write(w, writer, bytes) == bytes.length(), "large write")
+      debug_assert(contract_fin(writer) == 0, "outgoing EOF")
+      debug_assert(read_stream(w, writer, 16) == "done", "reverse direction survived FIN")
+      debug_assert(read_stream(w, writer, 1) == "", "both directions closed")
+      tcp_close(w, writer)
+    })
+    let got = StringBuilder()
+    while true {
+      let part = read_stream(w, reader, 1024)
+      if part == "" { break }
+      got.write_string(part)
+    }
+    debug_assert(got.to_string() == bytes,"backpressure preserves every byte")
+    debug_assert(tcp_write(w,reader,"done") == 4 && contract_fin(reader) == 0,"reverse FIN")
+    tcp_close(w,reader)
+  })
+}
+
+fn queued_writes(w : World) -> Unit {
+  let (a,left) = pair()
+  let (right,b) = pair()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let l = host_runtime::Stream::new(left)
+      let r = host_runtime::Stream::new(right)
+      debug_assert(l.enqueue("L") && r.enqueue("R"),"initial queues")
+      assert_ok(host_runtime::io_copy_duplex(w, host_runtime::CancelToken::new(), l, r, 0), "unlimited copy")
+      tcp_close(w, left)
+      tcp_close(w, right)
+    })
+    debug_assert(read_stream(w, a, 1) == "L" && read_stream(w, b, 1) == "R", "writable before first read")
+    tcp_close(w,a)
+    tcp_close(w,b)
+  })
+}
+
+fn cancel_actor(w : World) -> Unit {
+  let token = host_runtime::CancelToken::new()
+  let ready : Channel[Bool] = Channel::new(1)
+  let joined = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,token)
+      match r {
+        Err(e) => debug_assert(false,e)
+        Ok(poll) => {
+          let _ = ready.send(true)
+          match poll.wait(w,-1) {
+            Ok(xs) => match xs[0] { Cancelled => joined.store(1); _ => debug_assert(false,"unexpected wake") }
+            Err(e) => debug_assert(false,e)
+          }
+          poll.close(w)
+        }
+      }
+    })
+    let _ = ready.recv()
+    host_runtime::cancel(token)
+  })
+  debug_assert(joined.load() == 1,"scope joined cancelled actor")
+}
+
+fn children(w : World) -> Unit {
+  let (reader, writer) = pair()
+  // Use a child and its grandchild holding the same pipe. EOF after cleanup
+  // proves that the grandchild also let go of its inherited writer.
+  debug_assert(contract_inherit(writer) == 0,"inherit writer")
+  let res = host_runtime::with_child(w, ["/bin/sh", "-c", "sleep 120 & echo ready; wait"], proc::spawn_options(), fn(child : proc::Child) -> Result[Unit,String] {
+    tcp_close(w,writer)
+    match proc::child_read_stdout_timeout(w,child,64,5000)? {
+      proc::ReadChunk::Data(bytes) => if bytes.to_string() == "ready\n" { Ok(()) } else { Err("unexpected child output") }
+      _ => Err("child did not start")
+    }
+  })
+  assert_ok(res, "group cleanup")
+  debug_assert(contract_peer_eof(reader) == 1, "grandchild released inherited writer")
+  tcp_close(w,reader)
+}
+
+fn exited_child(w : World) -> Unit {
+  // Fast-exiting child becomes a zombie before `use` returns: on macOS XNU,
+  // `kill(-pgid, SIGKILL)` on an exited leader's pgrp returns EPERM, which
+  // must not turn a clean exit into a failure.
+  let res = host_runtime::with_child(w, ["/bin/sh", "-c", "echo done"], proc::spawn_options(), fn(child : proc::Child) -> Result[Unit,String] {
+    let mut saw_done = false
+    let mut done = false
+    while !done {
+      match proc::child_read_stdout_timeout(w,child,64,5000)? {
+        proc::ReadChunk::Data(bytes) => if bytes.to_string().contains("done") { saw_done = true }
+        proc::ReadChunk::Eof => { done = true }
+        proc::ReadChunk::Timeout => return Err("timed out waiting for exited child eof")
+      }
+    }
+    if saw_done { Ok(()) } else { Err("missing exited child output") }
+  })
+  assert_ok(res, "exited child cleanup must succeed on macOS and Linux")
+}
+
+pub fn main(w : World) -> Int { duplex(w); queued_writes(w); cancel_actor(w); children(w); exited_child(w); http_contract(w,false); http_contract(w,true); no_authority(w); body_contract(w); 0 }

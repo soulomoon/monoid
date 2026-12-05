@@ -1,4 +1,4 @@
-// The front (station/mb's `--builder mesh`) bound again by a Node that takes another set of protocols keeps its
+// The front (stillfail-pion's `--builder mesh`) bound again by a Node that takes another set of protocols keeps its
 // endpoint and takes the new set on it (`iroh.setAlpns`), never an endpoint of its own beside it: 2026-11-18, as
 // 0.1.10002 (Node, six protocols) took over Office-Host-2 from 0.1.9996 (the MoonBit station, five), the front bound a
 // second endpoint of the same key and the first, closing, refused every station that dialed it ("the server refused to
@@ -11,10 +11,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { withFront } from "../src/mesh/front.ts";
 import type { Mesh } from "../src/mesh/native.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the station's MoonBit program is not built here" : false;
+const binary = pionBinary();
+const skip = binary === null ? "the station's reader is not built here" : false;
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];

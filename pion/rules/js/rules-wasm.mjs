@@ -347,7 +347,19 @@ function encodeLockView(lock) {
   for (const [id, had] of lock.signKeys) {
     signKeys.push([id, Array.from(had)]);
   }
-  return JSON.stringify({ ws: lock.ws, members, devices, signKeys });
+  const extraDevices = [];
+  if (Array.isArray(lock.extraDevices)) {
+    for (const row of lock.extraDevices) {
+      const d = row?.device;
+      if (!d || typeof d.id !== "string") continue;
+      const item = { id: d.id, sub: d.sub, kind: d.kind, own: d.own === true };
+      if (typeof d.sign_key === "string") item.sign_key = d.sign_key;
+      extraDevices.push({ device: item, signKeys: Array.isArray(row.signKeys) ? Array.from(row.signKeys) : [] });
+    }
+  }
+  return extraDevices.length > 0
+    ? JSON.stringify({ ws: lock.ws, members, devices, signKeys, extraDevices })
+    : JSON.stringify({ ws: lock.ws, members, devices, signKeys });
 }
 
 function setInput(payloadStr) {
@@ -573,6 +585,10 @@ export function browser_listing_ok_js(l) {
 
 export function signer_of_js(lock, key) {
   return callJson("wasm_signer_of", `{"lock":${encodeLockView(lock)},"key":${JSON.stringify(key)}}`);
+}
+
+export function signers_of_js(lock, key) {
+  return callJson("wasm_signers_of", `{"lock":${encodeLockView(lock)},"key":${JSON.stringify(key)}}`);
 }
 
 export function vault_supersedes_js(a, b) {

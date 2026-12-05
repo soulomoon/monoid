@@ -1,0 +1,757 @@
+import "base_codec"
+import "crypto"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// The mesh directory as two stations run it: each its own store made by station_store's schema, its own Ed25519
+// key, the plane's messages carried between them by hand (what the mesh carries), nothing faked but the endpoint's
+// descriptor, which a configure answers with as the shell's mesh would (signed by the station's key).
+
+fn md_seed(fill : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 { b[i] = ((fill * 7 + i) & 255) as Byte }
+  b
+}
+
+fn md_id(seed : Bytes) -> String {
+  match crypto::ed25519_public_key(seed) { Ok(p) => crypto::bytes_to_hex(p); Err(_) => panic("no key") }
+}
+
+fn md_db(name : String) -> sql_db::Db {
+  let path = "/tmp/stillfail-mesh-dir-" + name + "-" + host_shim::pid().to_string() + ".db"
+  let _ = station_sys::unlink(path)
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  match db.exec(station_store::core_schema_ddl()) { Ok(_) => (); Err(e) => panic(e.message) }
+  db
+}
+
+fn md_dir(seed : Bytes, db : sql_db::Db, plane : PlaneInbox) -> MeshDir {
+  MeshDir::{
+    db, seed, id: md_id(seed), plane, answers: ReplyQueue::new(), said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(),
+    known: [], jobs: Map::new(), asks: Map::new(), watchers: Map::new(), next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false,
+    rosters_again: false, last_rosters: base_codec::json_null(), roster_wait: 0L, roster_due: -1L, old_front: false, on_mesh: false,
+  }
+}
+
+let MD_ORIGIN : String = "https://app.still.fail"
+let MD_WS : String = "w1"
+
+fn md_rosters(ids : Array[String]) -> base_codec::Json {
+  let nodes : Array[base_codec::Json] = []
+  for id in ids { nodes.push(base_codec::json_str(id)) }
+  base_codec::json_obj([
+    ("station", base_codec::json_str(ids[0])), ("current", base_codec::json_bool(true)),
+    ("scopes", base_codec::json_arr([base_codec::json_obj([
+      ("workspace", base_codec::json_str(MD_WS)), ("scope", base_codec::json_str(workspace_scope(MD_ORIGIN, MD_WS))),
+      ("nodes", base_codec::json_arr(nodes)), ("relayUrls", base_codec::json_arr([])), ("off", base_codec::json_arr([])),
+      ("globals", base_codec::json_arr([])), ("endpoint", base_codec::json_obj([("id", base_codec::json_str(ids[0]))])),
+    ])])),
+  ])
+}
+
+fn md_bytes(b : Bytes) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<b.length() { out.push(base_codec::json_int(b[i].to_int())) }
+  base_codec::json_arr(out)
+}
+
+/// A descriptor as the endpoint's mesh makes it: the binding of `seed`'s endpoint to a neighbor key, signed by it.
+fn md_descriptor(seed : Bytes, sid : String, generation : Int64) -> base_codec::Json {
+  let scope_b = crypto::hex_to_bytes(sid).unwrap_or(Bytes::new(32))
+  let policy = Bytes::new(32)
+  let endpoint = crypto::hex_to_bytes(md_id(seed)).unwrap_or(Bytes::new(32))
+  let neighbor = crypto::hex_to_bytes(md_id(md_seed(seed[0].to_int() + 91))).unwrap_or(Bytes::new(32))
+  let message = station_common_concat([("mesh-neighbor-binding/v2\u{0}").to_bytes(), scope_b, policy, endpoint, neighbor, be64(generation), one_byte(1)])
+  let sig = match crypto::ed25519_sign(seed, message) { Ok(s) => s; Err(_) => panic("sign") }
+  base_codec::json_obj([
+    ("binding", base_codec::json_obj([
+      ("scope", md_bytes(scope_b)), ("policy", md_bytes(policy)), ("endpoint", md_bytes(endpoint)), ("neighbor", md_bytes(neighbor)),
+      ("generation", base_codec::json_int64(generation)), ("transit", base_codec::json_bool(true)), ("signature", md_bytes(sig)),
+    ])),
+    ("address", base_codec::json_obj([("id", base_codec::json_str(crypto::bytes_to_hex(neighbor))), ("addrs", base_codec::json_arr([base_codec::json_obj([("Ip", base_codec::json_str("10.0.0.2:4433"))])]))])),
+  ])
+}
+
+fn station_common_concat(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts { n += p.length() }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in parts { for i in 0..<p.length() { out[at + i] = p[i] }; at += p.length() }
+  out
+}
+
+// The answer a station's plane was handed for the request it served, what else it was handed kept for later.
+fn md_answered(plane : PlaneInbox) -> Result[PeerAnswer, String] {
+  let later : Array[PlaneMessage] = []
+  let mut got : Result[PeerAnswer, String] = Err("no answer")
+  while true {
+    match plane.input.try_recv() {
+      Ok(Some(Answered(_, result, _))) => { got = result; break }
+      Ok(Some(m)) => later.push(m)
+      _ => break
+    }
+  }
+  for m in later { let _ = plane.input.send(m) }
+  got
+}
+
+struct MdStation {
+  dir : MeshDir
+  plane : PlaneInbox
+  seed : Bytes
+  configures : Array[base_codec::Json]
+}
+
+/// The plane's messages of each station carried: an endpoint's configure answered with its descriptor, a peer's
+/// ask served by the station it names; then each station's answers taken in. Until nothing moves.
+fn md_carry(stations : Array[MdStation]) -> Unit {
+  let mut moved = true
+  let mut rounds = 0
+  while moved && rounds < 200 {
+    moved = false
+    rounds += 1
+    for st in stations {
+      while true {
+        match st.plane.input.try_recv() {
+          Ok(Some(MeshOp(op, args, reply))) => {
+            moved = true
+            let a = decoded(args)
+            st.configures.push(a)
+            if op == "iroh.meshConfigure" {
+              let sid = match base_codec::json_get(a, "scope") { Some(Str(s)) => s; _ => "" }
+              reply.tell(Ok(PeerAnswer::of(md_descriptor(st.seed, sid, 1L), None)))
+            } else { reply.tell(Ok(PeerAnswer::of(base_codec::json_obj([]), None))) }
+          }
+          Ok(Some(Ask(ws, peer, request, _, _, reply))) => {
+            moved = true
+            let mut served = false
+            for other in stations {
+              if other.dir.id == peer {
+                served = true
+                other.dir.serve(PeerRequest::local(ws.unwrap_or(""), st.dir.id, request, other.plane), 0L)
+                reply.tell(md_answered(other.plane))
+              }
+            }
+            if !served { reply.tell_unreached("not reached") }
+          }
+          Ok(Some(_)) => moved = true
+          _ => break
+        }
+      }
+      while true {
+        match st.dir.answers.try_recv() {
+          Ok(Some(r)) => {
+            moved = true
+            match st.dir.asks.get(r.token) { Some(a) => { let _ = st.dir.asks.remove(r.token); st.dir.heard(a, r, 0L) }; None => () }
+          }
+          _ => break
+        }
+      }
+      st.dir.pump(0L)
+    }
+  }
+}
+
+fn md_station(fill : Int, name : String) -> MdStation {
+  let plane = PlaneInbox::new()
+  let seed = md_seed(fill)
+  MdStation::{ dir: md_dir(seed, md_db(name), plane), plane, seed, configures: [] }
+}
+
+fn md_registration(db : sql_db::Db, issuer_seed : Bytes, sid : String, node : String, generation : Int64, revoked : Int) -> SignedRecord {
+  let r = RelayRegistration::{ sid, node, issuer: md_id(issuer_seed), generation, name: "edge", made_by: "relay chat", revoked }
+  let _ = db.run("INSERT OR REPLACE INTO mesh_relay_registrations(scope,node,issuer,generation,name,made_by,revoked) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    [base_codec::json_str(sid), base_codec::json_str(node), base_codec::json_str(r.issuer), base_codec::json_int64(generation), base_codec::json_str(r.name), base_codec::json_str(r.made_by), base_codec::json_int(revoked)])
+  match sign_relay_record(r, issuer_seed) { Ok(s) => s; Err(e) => panic(e) }
+}
+
+fn md_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) { Ok(Some(row)) => match sql_db::row_val(row, "n") { Num(n, _) => n.to_int64(); _ => -1L }; _ => -1L }
+}
+
+test "mesh directory: relay records and announcements brought level between two stations, a revocation through its issuer" {
+  let a = md_station(1, "a")
+  let b = md_station(2, "b")
+  let ids = [a.dir.id, b.dir.id]
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let relay = md_id(md_seed(40))
+  // (A registered relay R in the workspace, as enrollment.ts `redeem` leaves it, its record signed and kept)
+  let signed = md_registration(a.dir.db, a.seed, sid, relay, 1L, 0)
+  debug_assert(relay_take(a.dir.db, signed, sid, ids) == Ok(true), "the issuer's own record kept")
+  a.dir.last_rosters = md_rosters(ids)
+  b.dir.last_rosters = md_rosters([b.dir.id, a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok() && b.dir.apply_rosters().is_ok(), "rosters applied")
+  md_carry([a, b])
+  // Both endpoints configured with their scope; each announced itself; each keeps the other's announcement.
+  debug_assert(a.configures.length() >= 1 && b.configures.length() >= 1, "each endpoint configured")
+  debug_assert(md_count(b.dir.db, "SELECT COUNT(*) AS n FROM mesh_relay_records WHERE node='" + relay + "'") == 1L, "B keeps A's relay record")
+  debug_assert(md_count(a.dir.db, "SELECT COUNT(*) AS n FROM mesh_announcements") == 2L, "A keeps both announcements")
+  debug_assert(md_count(b.dir.db, "SELECT COUNT(*) AS n FROM mesh_announcements") == 2L, "B keeps both announcements")
+  let bs = b.dir.scopes[sid]
+  debug_assert(bs.nodes.contains(relay) && bs.generations.get(relay) == Some(1L), "the registered relay joins B's roster for the scope")
+  // B's endpoint was told A's descriptor as its peer.
+  let last = b.configures[b.configures.length() - 1]
+  debug_assert(base_codec::json_stringify(last).contains(md_id(md_seed(98))), "B's endpoint told A's neighbor key")
+  // B revokes R through A, its issuer: A signs the revocation, both keep it.
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  b.dir.tool("revoke", MD_WS, relay, "", "", reply)
+  md_carry([a, b])
+  let got = match reply.recv_timeout(0L) { Ok(Some(Ok(t))) => t; Ok(Some(Err(e))) => panic(e); _ => panic("no revoke answer") }
+  debug_assert(got.contains("revoked\\\":1"), "the revocation is A's signed record")
+  debug_assert(md_count(a.dir.db, "SELECT revoked AS n FROM mesh_relay_registrations WHERE node='" + relay + "'") == 1L, "A's registration revoked")
+  debug_assert(md_count(b.dir.db, "SELECT generation AS n FROM mesh_relay_records WHERE node='" + relay + "'") == 2L, "B keeps generation 2")
+  debug_assert(!b.dir.scopes[sid].nodes.contains(relay), "a revoked relay leaves the roster")
+  a.dir.db.close()
+  b.dir.db.close()
+}
+
+test "mesh directory: a forged or foreign record refused whole, a station off the roster answered nothing" {
+  let a = md_station(3, "c")
+  let b = md_station(4, "d")
+  let ids = [a.dir.id, b.dir.id]
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters(ids)
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  let relay = md_id(md_seed(41))
+  let good = md_registration(b.dir.db, b.seed, sid, relay, 1L, 0)
+  // (one byte of the body changed: the signature no longer holds)
+  let forged = SignedRecord::{ body: good.body.replace("\"edge\"", "\"edgf\""), signature: good.signature }
+  let give = base_codec::json_obj([("method", base_codec::json_str("meshRelays.exchange")), ("give", base_codec::json_arr([good.to_json(), forged.to_json()]))])
+  a.dir.serve(PeerRequest::local(MD_WS, b.dir.id, base_codec::json_stringify(give), a.plane), 0L)
+  match md_answered(a.plane) {
+    Err(e) => debug_assert(e.contains("signature"), "refused for its signature: " + e)
+    _ => debug_assert(false, "a forged record must be refused")
+  }
+  debug_assert(md_count(a.dir.db, "SELECT COUNT(*) AS n FROM mesh_relay_records") == 0L, "nothing of the page kept")
+  // A record signed by a station off the roster: not an issuer here.
+  let outsider = md_seed(77)
+  let foreign = md_registration(b.dir.db, outsider, sid, relay, 1L, 0)
+  debug_assert(relay_record_of(foreign, sid, ids).is_err(), "an outsider issues nothing")
+  // A station off the roster asks: nothing answered but the refusal.
+  let ask = base_codec::json_obj([("method", base_codec::json_str("meshScopes.exchange"))])
+  a.dir.serve(PeerRequest::local(MD_WS, md_id(outsider), base_codec::json_stringify(ask), a.plane), 0L)
+  match md_answered(a.plane) {
+    Err(e) => debug_assert(e == "mesh workspace membership required", e)
+    _ => debug_assert(false, "an outsider must be refused")
+  }
+  // A token issued for a relay: one use, hashed, a day.
+  let issued = relay_token_issue(a.dir.db, a.dir.id, sid, "edge", "relay chat", 1000L, md_seed(5))
+  debug_assert(issued.is_ok() && md_count(a.dir.db, "SELECT COUNT(*) AS n FROM mesh_relay_tokens WHERE expires=86401000") == 1L, "token kept by its hash")
+  a.dir.db.close()
+  b.dir.db.close()
+}
+
+test "mesh directory: an endpoint that refuses a configure is asked again only after a pause, never in a loop" {
+  let a = md_station(5, "e")
+  let b_id = md_id(md_seed(6))
+  a.dir.last_rosters = md_rosters([a.dir.id, b_id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  let mut asked = 0
+  while true {
+    match a.plane.input.try_recv() {
+      Ok(Some(MeshOp(_, _, reply))) => { asked += 1; reply.tell(Err("the endpoint is gone")) }
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(asked == 1, "one configure asked")
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) { Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 0L) }; None => () }
+    _ => debug_assert(false, "the refusal is heard")
+  }
+  debug_assert(!(a.plane.input.try_recv() is Ok(Some(_))), "nothing asked again at once")
+  debug_assert(a.dir.roster_due == 1000L, "asked again a second later")
+  // Same for Remove(sid): a refusal backs off instead of immediately re-entering reconcile.
+  a.dir.known.push("removed-scope")
+  a.dir.reconcile()
+  match a.plane.input.try_recv() {
+    Ok(Some(MeshOp(op, _, reply))) => { debug_assert(op == "iroh.meshRemove", "remove asked"); reply.tell(Err("the endpoint is gone")) }
+    _ => debug_assert(false, "remove op sent")
+  }
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) { Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 1000L) }; None => () }
+    _ => debug_assert(false, "the remove refusal is heard")
+  }
+  debug_assert(!(a.plane.input.try_recv() is Ok(Some(_))), "remove refusal does not re-enter reconcile at once")
+  debug_assert(a.dir.roster_due == 3000L, "remove refusal doubles backoff")
+  a.dir.db.close()
+}
+
+test "mesh plane: a scope configured before the endpoint is bound waits for it, then goes" {
+  let p = wr_plane(wr_cloud(""))
+  let queue = ReplyQueue::new()
+  p.mesh_op("iroh.meshConfigure", base_codec::json_obj([("scope", base_codec::json_str("s"))]), Reply::{ queue, token: 7L, wake: 0L })
+  debug_assert(!(queue.try_recv() is Ok(Some(_))), "no answer while unbound")
+  debug_assert(p.mesh_ops.held.length() == 1 && p.mesh_ops.calls.length() == 0, "held, not asked")
+  p.net.endpoint = 3L
+  p.mesh_ops_bound()
+  debug_assert(p.mesh_ops.held.length() == 0 && p.mesh_ops.calls.length() == 1, "asked once bound")
+}
+
+test "P1-1: launcher front_drain dispatches meshConfigure and meshRemove through shared SSOT helper" {
+  let plane = stream_test_plane("/tmp/front-mesh-op-ssot", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", true)
+  plane.net.endpoint = 7L
+  let queue = ReplyQueue::new()
+  let drain = fn() -> Unit {
+    plane.front_drain_with(fn(d, now, secs) -> Unit { let _ = plane.dispatch_endpoint_done(d, now, secs) })
+  }
+  // Issue meshConfigure over front_link
+  plane.mesh_op("iroh.meshConfigure", base_codec::json_obj([("scope", base_codec::json_str("s1"))]), Reply::{ queue, token: 11L, wake: 0L })
+  let cfg_serials = plane.mesh_ops.calls.keys()
+  debug_assert(cfg_serials.length() == 1, "one configure call in flight")
+  let cfg_serial = cfg_serials[0]
+  plane.deliver(cfg_serial, "", base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)
+  drain()
+  debug_assert(plane.mesh_ops.calls.length() == 0, "configure call cleared after front_drain")
+  match queue.try_recv() {
+    Ok(Some(r)) => debug_assert(r.token == 11L && r.result.is_ok(), "configure reply delivered via front_drain")
+    _ => debug_assert(false, "configure reply missing")
+  }
+  // Issue sequential meshRemove over front_link
+  plane.mesh_op("iroh.meshRemove", base_codec::json_obj([("scope", base_codec::json_str("s1"))]), Reply::{ queue, token: 12L, wake: 0L })
+  let rm_serials = plane.mesh_ops.calls.keys()
+  debug_assert(rm_serials.length() == 1, "one remove call in flight")
+  let rm_serial = rm_serials[0]
+  plane.deliver(rm_serial, "", base_codec::json_obj([]), None)
+  drain()
+  debug_assert(plane.mesh_ops.calls.length() == 0, "remove call cleared after front_drain")
+  match queue.try_recv() {
+    Ok(Some(r)) => debug_assert(r.token == 12L && r.result.is_ok(), "remove reply delivered via front_drain")
+    _ => debug_assert(false, "remove reply missing")
+  }
+}
+
+test "P1-2: relay enrollment redeems one-use token once, rejects replay, and supports resume" {
+  let a = md_station(11, "enroll")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  let issued = match relay_token_issue(a.dir.db, a.dir.id, sid, "edge-1", "lin", clock_now_ms_wall(), md_seed(19)) {
+    Ok(v) => v
+    Err(e) => { panic(e); base_codec::json_null() }
+  }
+  let token = station_common::json_str_field(issued, "token").unwrap_or("")
+  let relay_node = md_id(md_seed(23))
+  let req = base_codec::json_obj([
+    ("op", base_codec::json_str("enroll")), ("scope", base_codec::json_str(sid)), ("token", base_codec::json_str(token)),
+  ])
+  let (ok1, line1) = a.dir.enroll_answer(relay_node, req)
+  debug_assert(ok1, "first redeem succeeds: " + line1)
+  let parsed1 = match base_codec::json_parse(line1) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let ok_body = base_codec::json_get(parsed1, "ok").unwrap_or(base_codec::json_null())
+  let signed = match SignedRecord::of(ok_body) { Some(s) => s; None => { panic("signed record"); SignedRecord::{ body: "", signature: "" } } }
+  let rec = match relay_record_of(signed, sid, [a.dir.id]) { Ok(r) => r; Err(e) => { panic(e); RelayRegistration::{ sid: "", node: "", issuer: "", generation: 0L, name: "", made_by: "", revoked: 0 } } }
+  debug_assert(rec.node == relay_node && rec.generation == 1L && rec.revoked == 0, "valid signed registration")
+  // Second redeem of the same token MUST be rejected
+  let (ok2, line2) = a.dir.enroll_answer(relay_node, req)
+  debug_assert(!ok2 && line2.contains("already used"), "second redeem rejected: " + line2)
+  // Resume succeeds for the enrolled relay
+  let resume_req = base_codec::json_obj([
+    ("op", base_codec::json_str("resume")), ("scope", base_codec::json_str(sid)),
+  ])
+  let (ok3, line3) = a.dir.enroll_answer(relay_node, resume_req)
+  debug_assert(ok3, "resume succeeds: " + line3)
+  a.dir.db.close()
+}
+
+test "P2-1: hub-carried workspace exchanges mesh directory via HUB_PEER and reacts to HubChanged" {
+  let a = md_station(31, "hub_a")
+  let b_id = md_id(md_seed(32))
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let rosters = base_codec::json_obj([
+    ("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(true)),
+    ("scopes", base_codec::json_arr([base_codec::json_obj([
+      ("workspace", base_codec::json_str(MD_WS)), ("scope", base_codec::json_str(sid)),
+      ("nodes", base_codec::json_arr([base_codec::json_str(a.dir.id), base_codec::json_str(b_id)])),
+      ("relayUrls", base_codec::json_arr([])), ("off", base_codec::json_arr([])),
+      ("globals", base_codec::json_arr([])), ("viaHub", base_codec::json_bool(true)),
+      ("endpoint", base_codec::json_obj([("id", base_codec::json_str(a.dir.id))])),
+    ])])),
+  ])
+  a.dir.last_rosters = rosters
+  debug_assert(a.dir.apply_rosters().is_ok(), "hub rosters applied")
+  let hub_key = sid + ":" + station_mesh::HUB_PEER
+  debug_assert(a.dir.jobs.length() == 1 && a.dir.jobs.contains(hub_key), "single HUB_PEER job created")
+  let job = a.dir.jobs[hub_key]
+  job.done = Some("some-word")
+  job.wait = 5000L
+  job.due = 99999L
+  a.dir.hub_changed(MD_WS)
+  debug_assert(job.done.is_none() && job.wait == 0L && job.due == 0L, "hub_changed clears done and retry delay")
+  a.dir.db.close()
+}
+
+test "P2-2: front failure backoff grows across roster refreshes and resets only after apply succeeds" {
+  let a = md_station(41, "backoff")
+  let b_id = md_id(md_seed(42))
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let rosters = md_rosters([a.dir.id, b_id])
+  let step_roster_then_fail = fn(at : Int64) -> Unit {
+    a.dir.asking_rosters = true
+    a.dir.heard(AskedRosters, PeerReply::{ token: 0L, result: Ok(PeerAnswer::of(rosters, None)), unreached: false }, at)
+    match a.plane.input.try_recv() {
+      Ok(Some(MeshOp(_, _, reply))) => reply.tell(Err("front temporary failure"))
+      _ => debug_assert(false, "expected MeshOp")
+    }
+    match a.dir.answers.try_recv() {
+      Ok(Some(r)) => match a.dir.asks.get(r.token) {
+        Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, at) }
+        None => debug_assert(false, "expected ask")
+      }
+      _ => debug_assert(false, "expected failure answer")
+    }
+  }
+  step_roster_then_fail(0L)
+  debug_assert(a.dir.roster_wait == 1000L && a.dir.roster_due == 1000L, "first failure waits 1s")
+  step_roster_then_fail(1000L)
+  debug_assert(a.dir.roster_wait == 2000L && a.dir.roster_due == 3000L, "second failure doubles to 2s despite roster Ok")
+  step_roster_then_fail(3000L)
+  debug_assert(a.dir.roster_wait == 4000L && a.dir.roster_due == 7000L, "third failure doubles to 4s")
+  // Now roster + configure succeeds -> roster_wait resets to 0
+  a.dir.asking_rosters = true
+  a.dir.heard(AskedRosters, PeerReply::{ token: 0L, result: Ok(PeerAnswer::of(rosters, None)), unreached: false }, 7000L)
+  debug_assert(a.dir.roster_wait == 4000L, "still 4s until configure answers")
+  match a.plane.input.try_recv() {
+    Ok(Some(MeshOp(_, _, reply))) => reply.tell(Ok(PeerAnswer::of(md_descriptor(a.seed, sid, 0L), None)))
+    _ => debug_assert(false, "expected MeshOp")
+  }
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) {
+      Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 7000L) }
+      None => debug_assert(false, "expected ask")
+    }
+    _ => debug_assert(false, "expected success answer")
+  }
+  debug_assert(a.dir.roster_wait == 0L, "backoff resets to 0 once configure succeeds")
+  a.dir.db.close()
+}
+
+test "mesh directory: no peer is asked to exchange before the endpoint answered a configure" {
+  let a = md_station(7, "g")
+  let b_id = md_id(md_seed(8))
+  a.dir.last_rosters = md_rosters([a.dir.id, b_id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  a.dir.pump(0L)
+  let mut configure : Option[Reply] = None
+  let mut peers = 0
+  while true {
+    match a.plane.input.try_recv() {
+      Ok(Some(MeshOp(_, _, reply))) => configure = Some(reply)
+      Ok(Some(Ask(_, _, _, _, _, _))) => peers += 1
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(configure.is_some() && peers == 0, "the configure asked, no peer")
+  match configure { Some(r) => r.tell(Ok(PeerAnswer::of(md_descriptor(a.seed, workspace_scope(MD_ORIGIN, MD_WS), 1L), None))); None => () }
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) { Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 0L) }; None => () }
+    _ => debug_assert(false, "the configure is heard")
+  }
+  a.dir.pump(0L)
+  let mut asked = 0
+  while true { match a.plane.input.try_recv() { Ok(Some(Ask(_, _, _, _, _, _))) => asked += 1; Ok(Some(_)) => (); _ => break } }
+  debug_assert(a.dir.on_mesh && asked == 1, "the peer asked once on the mesh")
+  a.dir.db.close()
+}
+
+test "mesh directory: exchange_failed handles short peer ids like HUB_PEER and empty string without slice panic" {
+  let a = md_station(51, "short_peer")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  for peer in [station_mesh::HUB_PEER, "", "ab"] {
+    let j = DirJob::{
+      key: sid + ":" + peer, sid, workspace: MD_WS, peer, done: None, running: true, wait: 0L, due: 0L, word: "w",
+      phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], gives: [], asked: [], run: 1, hub_gen: 0, run_hub_gen: 0,
+    }
+    a.dir.active = 1
+    a.dir.exchange_failed(j, "the Hub is not connected", true, 1000L)
+    debug_assert(!j.running && a.dir.active == 0 && j.wait == PEER_RETRY_MS && j.due == 1000L + PEER_RETRY_MS, "backoff scheduled for short peer: " + peer)
+  }
+  debug_assert(a.dir.said.length() == 3 && a.dir.said[0].contains("(hub, w1)"), "hub peer logged safely")
+  a.dir.db.close()
+}
+
+test "P1-2: hub_dir_exchange waits for state.put.ok, never writes unconfirmed dir_state, and succeeds on retry" {
+  let p = wr_plane(wr_cloud(""))
+  p.hub.settings = Some(station_mesh::HubSettings::{ url: "wss://hub.example", mode: "resident", token: None, fallback: true })
+  p.hub.workspaces = [MD_WS]
+  p.hub.announced = [MD_WS]
+  p.hub.machine.welcomed = true
+  p.hub.handle = Some(1)
+  p.hub.sending = 1L
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let relay = md_id(md_seed(60))
+  let seed = md_seed(61)
+  let signed = match sign_relay_record(RelayRegistration::{ sid, node: relay, issuer: md_id(seed), generation: 1L, name: "r1", made_by: "t", revoked: 0 }, seed) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let req = base_codec::json_obj([("method", base_codec::json_str("meshRelays.exchange")), ("give", base_codec::json_arr([signed.to_json()]))])
+  let q1 = ReplyQueue::new()
+  let r1 = Reply::{ queue: q1, token: 1L, wake: 0L }
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req, r1, 100L, 0L), "exchange accepted")
+  // Must NOT answer before Hub acknowledges state.put.
+  debug_assert(!(q1.try_recv() is Ok(Some(_))), "exchange waits for state.put.ok")
+  debug_assert(p.hub.puts.length() == 1, "one state.put in flight")
+  let put_id1 = p.hub.puts.keys()[0]
+  // Hub rejects state.put while keeping connection open.
+  p.hub_state_put_answered(base_codec::json_obj([("id", base_codec::json_str(put_id1)), ("code", base_codec::json_str("busy")), ("error", base_codec::json_str("hub rejected write"))]), "state.put.err")
+  match q1.try_recv() {
+    Ok(Some(rep)) => match rep.result {
+      Err(e) => debug_assert(e == "hub rejected write", "error returned to MeshDir: " + e)
+      Ok(_) => debug_assert(false, "rejected put must not succeed")
+    }
+    _ => debug_assert(false, "expected error reply on state.put.err")
+  }
+  let map_key = MD_WS + "\nrelays\n" + relay
+  debug_assert(!p.hub.dir_state.contains(map_key), "dir_state rolled back on rejection")
+  // Retry on the same live connection: must send a new state.put and succeed on state.put.ok.
+  let q2 = ReplyQueue::new()
+  let r2 = Reply::{ queue: q2, token: 2L, wake: 0L }
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req, r2, 200L, 0L), "retry accepted")
+  debug_assert(!(q2.try_recv() is Ok(Some(_))), "retry waits for state.put.ok")
+  debug_assert(p.hub.puts.length() == 1, "retry sent new state.put")
+  let put_id2 = p.hub.puts.keys()[0]
+  p.hub_state_put_answered(base_codec::json_obj([("id", base_codec::json_str(put_id2)), ("seq", base_codec::json_int64(7L))]), "state.put.ok")
+  match q2.try_recv() {
+    Ok(Some(rep)) => match rep.result {
+      Ok(ans) => {
+        let versions = base_codec::json_get(ans.json(), "versions").unwrap_or(base_codec::json_null())
+        debug_assert(version_in(versions, relay) == 1L, "version 1 confirmed after state.put.ok")
+      }
+      Err(e) => debug_assert(false, "retry should succeed: " + e)
+    }
+    _ => debug_assert(false, "expected ok reply on state.put.ok")
+  }
+  debug_assert(p.hub.dir_state.contains(map_key), "dir_state kept after state.put.ok")
+}
+
+test "P2-1: hub_changed arriving during in-flight exchange triggers immediate follow-up round" {
+  let a = md_station(62, "hub_mid")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let rosters = base_codec::json_obj([
+    ("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(true)),
+    ("scopes", base_codec::json_arr([base_codec::json_obj([
+      ("workspace", base_codec::json_str(MD_WS)), ("scope", base_codec::json_str(sid)),
+      ("nodes", base_codec::json_arr([base_codec::json_str(a.dir.id)])),
+      ("relayUrls", base_codec::json_arr([])), ("off", base_codec::json_arr([])), ("globals", base_codec::json_arr([])),
+      ("viaHub", base_codec::json_bool(true)),
+      ("endpoint", base_codec::json_obj([("id", base_codec::json_str(a.dir.id)), ("relays", base_codec::json_arr([])), ("disabledRelays", base_codec::json_arr([]))])),
+    ])])),
+  ])
+  a.dir.last_rosters = rosters
+  debug_assert(a.dir.apply_rosters().is_ok(), "rosters applied")
+  a.dir.on_mesh = true
+  while true { match a.plane.input.try_recv() { Ok(Some(_)) => (); _ => break } }
+  // Start round 1 against HUB_PEER.
+  a.dir.pump(0L)
+  let job_key = sid + ":" + station_mesh::HUB_PEER
+  debug_assert(a.dir.jobs[job_key].running && a.dir.jobs[job_key].run_hub_gen == 0, "round 1 started")
+  // Phase 0 (meshRelays.exchange) answers empty.
+  match a.plane.input.try_recv() {
+    Ok(Some(Ask(_, peer, _, _, _, reply))) => {
+      debug_assert(peer == station_mesh::HUB_PEER, "asked hub phase 0")
+      reply.tell(Ok(PeerAnswer::of(base_codec::json_obj([("versions", base_codec::json_obj([])), ("records", base_codec::json_arr([]))]), None)))
+    }
+    _ => debug_assert(false, "expected phase 0 ask")
+  }
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) { Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 10L) }; None => () }
+    _ => debug_assert(false, "expected phase 0 reply")
+  }
+  // Inject hub_changed WHILE phase 1 is in flight!
+  a.dir.hub_changed(MD_WS)
+  debug_assert(a.dir.jobs[job_key].hub_gen == 1, "hub_gen bumped mid-exchange")
+  // Phase 1 (meshScopes.exchange) finishes.
+  match a.plane.input.try_recv() {
+    Ok(Some(Ask(_, peer, _, _, _, reply))) => {
+      debug_assert(peer == station_mesh::HUB_PEER, "asked hub phase 1")
+      reply.tell(Ok(PeerAnswer::of(base_codec::json_obj([("versions", base_codec::json_obj([])), ("records", base_codec::json_arr([]))]), None)))
+    }
+    _ => debug_assert(false, "expected phase 1 ask")
+  }
+  match a.dir.answers.try_recv() {
+    Ok(Some(r)) => match a.dir.asks.get(r.token) { Some(k) => { let _ = a.dir.asks.remove(r.token); a.dir.heard(k, r, 20L) }; None => () }
+    _ => debug_assert(false, "expected phase 1 reply")
+  }
+  // Must NOT mark j.done = Some(j.word); must immediately pump a follow-up round!
+  debug_assert(!a.dir.jobs[job_key].running && a.dir.jobs[job_key].done.is_none() && a.dir.jobs[job_key].due == 0L, "mid-flight hub_changed kept job dirty")
+  a.dir.pump(20L)
+  debug_assert(a.dir.jobs[job_key].running && a.dir.jobs[job_key].run_hub_gen == 1, "follow-up round started immediately")
+  match a.plane.input.try_recv() {
+    Ok(Some(Ask(_, peer, _, _, _, _))) => debug_assert(peer == station_mesh::HUB_PEER, "follow-up ask sent to hub")
+    _ => debug_assert(false, "expected follow-up ask")
+  }
+  a.dir.db.close()
+}
+
+test "R6 P1-1 & P1-2: unconfirmed sibling is retried immediately before timeout, outbox overflow leaves zero orphans, and 4096 cap fails fast" {
+  let p = wr_plane(wr_cloud(""))
+  p.hub.settings = Some(station_mesh::HubSettings::{ url: "wss://hub.example", mode: "resident", token: None, fallback: true })
+  p.hub.workspaces = [MD_WS]
+  p.hub.announced = [MD_WS]
+  p.hub.machine.welcomed = true
+  p.hub.handle = Some(1)
+  p.hub.sending = 1L
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let relay_a = md_id(md_seed(70))
+  let relay_b = md_id(md_seed(71))
+  let seed = md_seed(72)
+  let signed_a = match sign_relay_record(RelayRegistration::{ sid, node: relay_a, issuer: md_id(seed), generation: 1L, name: "ra", made_by: "t", revoked: 0 }, seed) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let signed_b = match sign_relay_record(RelayRegistration::{ sid, node: relay_b, issuer: md_id(seed), generation: 1L, name: "rb", made_by: "t", revoked: 0 }, seed) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let req_ab = base_codec::json_obj([
+    ("method", base_codec::json_str("meshRelays.exchange")),
+    ("give", base_codec::json_arr([signed_a.to_json(), signed_b.to_json()])),
+  ])
+  let q1 = ReplyQueue::new()
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req_ab, Reply::{ queue: q1, token: 1L, wake: 0L }, 100L, 0L), "ab accepted")
+  debug_assert(p.hub.puts.length() == 2 && p.hub.dir_state.length() == 0, "two puts in flight and zero optimistic dir_state")
+  let mut pid_a = ""
+  let mut pid_b = ""
+  for pid in p.hub.puts.keys() {
+    if p.hub.puts[pid].key.ends_with(relay_a) { pid_a = pid } else { pid_b = pid }
+  }
+  // A is rejected; B receives NO reply.
+  p.hub_state_put_answered(base_codec::json_obj([("id", base_codec::json_str(pid_a)), ("code", base_codec::json_str("busy")), ("error", base_codec::json_str("A rejected"))]), "state.put.err")
+  match q1.try_recv() {
+    Ok(Some(rep)) => debug_assert(rep.result.is_err(), "exchange failed on A rejection")
+    _ => debug_assert(false, "expected error reply")
+  }
+  // MeshDir retries at 5s (BEFORE pid_b's 30s timeout!): B is NOT in dir_state, so retry re-sends B!
+  let q2 = ReplyQueue::new()
+  let req_b = base_codec::json_obj([("method", base_codec::json_str("meshRelays.exchange")), ("give", base_codec::json_arr([signed_b.to_json()]))])
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req_b, Reply::{ queue: q2, token: 2L, wake: 0L }, 5100L, 0L), "5s retry B accepted")
+  debug_assert(p.hub.puts.length() == 2, "stale pid_b plus fresh retry pid_b2")
+  let mut pid_b2 = ""
+  for pid in p.hub.puts.keys() { if pid != pid_b { pid_b2 = pid } }
+  p.hub_state_put_answered(base_codec::json_obj([("id", base_codec::json_str(pid_b2)), ("seq", base_codec::json_int64(9L))]), "state.put.ok")
+  match q2.try_recv() {
+    Ok(Some(rep)) => debug_assert(rep.result.is_ok(), "5s retry B succeeded on ack")
+    _ => debug_assert(false, "expected ok reply")
+  }
+  debug_assert(p.hub.dir_state.contains(MD_WS + "\nrelays\n" + relay_b), "B confirmed in dir_state")
+  // When stale pid_b times out at 30s, it cleans h.puts[pid_b] without disturbing confirmed B in dir_state.
+  p.hub_answers_tick(100L + HUB_REQUEST_MS, 0L)
+  debug_assert(p.hub.puts.length() == 0 && p.hub.dir_state.contains(MD_WS + "\nrelays\n" + relay_b), "stale put cleaned and confirmed B intact")
+  // R6 P1-2: mid-loop outbox overflow synchronously disconnects and leaves zero orphans in puts & dir_exchanges.
+  p.hub.outbox.clear()
+  p.hub.out_at = 0
+  p.hub.out_bytes = 0
+  for _ in 0..<(HUB_OUTBOX_FRAMES - 1) { p.hub.outbox.push(HubText("x")) }
+  let relay_c = md_id(md_seed(73))
+  let signed_c = match sign_relay_record(RelayRegistration::{ sid, node: relay_c, issuer: md_id(seed), generation: 1L, name: "rc", made_by: "t", revoked: 0 }, seed) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let req_ac = base_codec::json_obj([("method", base_codec::json_str("meshRelays.exchange")), ("give", base_codec::json_arr([signed_a.to_json(), signed_c.to_json()]))])
+  let q_ovf = ReplyQueue::new()
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req_ac, Reply::{ queue: q_ovf, token: 4L, wake: 0L }, 40000L, 0L), "overflow handled")
+  match q_ovf.try_recv() {
+    Ok(Some(rep)) => debug_assert(rep.result.is_err() && rep.unreached, "outbox overflow immediately fails exchange once")
+    _ => debug_assert(false, "expected overflow failure")
+  }
+  debug_assert(!(q_ovf.try_recv() is Ok(Some(_))), "only one error delivered")
+  debug_assert(p.hub.puts.length() == 0 && p.hub.dir_exchanges.length() == 0, "zero orphans in puts and dir_exchanges after mid-loop disconnect")
+  // Capacity guard (4096 puts): fails fast before sending.
+  p.hub.machine.welcomed = true
+  p.hub.announced = [MD_WS]
+  p.hub.handle = Some(1)
+  p.hub.sending = 1L
+  for i in 0..<4096 { p.hub.puts.set("fill-" + i.to_string(), HubPendingPut::{ key: "k", deadline: 99999999L, ex_id: 0L, confirm: None }) }
+  let q3 = ReplyQueue::new()
+  let req_a = base_codec::json_obj([("method", base_codec::json_str("meshRelays.exchange")), ("give", base_codec::json_arr([signed_a.to_json()]))])
+  let outbox_before = p.hub.outbox.length()
+  debug_assert(p.hub_dir_exchange(MD_WS, "meshRelays.exchange", req_a, Reply::{ queue: q3, token: 3L, wake: 0L }, 60000L, 0L), "cap check handled")
+  match q3.try_recv() {
+    Ok(Some(rep)) => debug_assert(rep.result.is_err(), "full put queue fails fast")
+    _ => debug_assert(false, "expected immediate cap error")
+  }
+  debug_assert(p.hub.outbox.length() == outbox_before && p.hub.dir_exchanges.length() == 0, "no frame sent or exchange leaked at cap")
+}
+
+test "R5 P1-2: confirmed station removal (removed_at) evicts scopes, closes active relay watch, and rejects reopen" {
+  let a = md_station(75, "removed_issuer")
+  let sid = workspace_scope(MD_ORIGIN, MD_WS)
+  let relay_seed = md_seed(76)
+  let relay = md_id(relay_seed)
+  let signed_reg = md_registration(a.dir.db, a.seed, sid, relay, 1L, 0)
+  debug_assert(relay_take(a.dir.db, signed_reg, sid, [a.dir.id]) == Ok(true), "relay reg kept")
+  a.dir.last_rosters = md_rosters([a.dir.id])
+  debug_assert(a.dir.apply_rosters().is_ok(), "initial roster applied")
+  while true { match a.plane.input.try_recv() { Ok(Some(_)) => (); _ => break } }
+  // Open a watch for the registered relay.
+  let ann = match sign_announcement(sid, relay, 1L, md_descriptor(relay_seed, sid, 1L), relay_seed) { Ok(s) => s; Err(e) => panic(e) }
+  let watch_req = base_codec::json_obj([("op", base_codec::json_str("watch")), ("scope", base_codec::json_str(sid)), ("announcement", ann.to_json())])
+  a.dir.watch_open(101L, relay, watch_req)
+  debug_assert(a.dir.watchers.contains(101L), "watch registered")
+  while true { match a.plane.input.try_recv() { Ok(Some(_)) => (); _ => break } }
+  // Ordinary temporary offline (current: false, removed: false): keeps scope and active watch intact.
+  a.dir.last_rosters = base_codec::json_obj([("station", base_codec::json_str(a.dir.id)), ("current", base_codec::json_bool(false)), ("removed", base_codec::json_bool(false)), ("scopes", base_codec::json_arr([]))])
+  debug_assert(a.dir.apply_rosters().is_ok(), "offline roster ignored")
+  debug_assert(a.dir.scopes.contains(sid) && a.dir.watchers.contains(101L), "temporary offline preserves scope and watch")
+  // Confirmed removal via Plane::mesh_rosters when store.removed() is true (removed_at set, peers_current=false).
+  let p = wr_plane(wr_cloud(""))
+  match p.client.store.state {
+    Some(st) => { st.removed_at = Some(1700000000L); p.client.store.peers_current = false }
+    None => debug_assert(false, "expected cloud state")
+  }
+  let removed_rosters = p.mesh_rosters(1700000000L)
+  debug_assert(station_common::json_bool_field(removed_rosters, "current") == Some(true) && station_common::json_bool_field(removed_rosters, "removed") == Some(true), "mesh_rosters marks confirmed removal current=true with empty scopes")
+  a.dir.last_rosters = removed_rosters
+  debug_assert(a.dir.apply_rosters().is_ok(), "removed roster applied")
+  debug_assert(a.dir.scopes.length() == 0 && !a.dir.watchers.contains(101L), "scope evicted and watcher removed")
+  let mut closed_watch = false
+  while true {
+    match a.plane.input.try_recv() {
+      Ok(Some(EnrollWatchClose(eid, code, _))) if eid == 101L && code == 1 => closed_watch = true
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(closed_watch, "active watch connection closed immediately on removal")
+  // Reopening watch after removal must be rejected with relay_scope_unavailable.
+  a.dir.watch_open(102L, relay, watch_req)
+  debug_assert(!a.dir.watchers.contains(102L), "reopen refused")
+  let mut rejected = false
+  while true {
+    match a.plane.input.try_recv() {
+      Ok(Some(EnrollReply(eid, ok, line))) if eid == 102L && !ok && line.contains("relay_scope_unavailable") => rejected = true
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(rejected, "reopen answered with relay_scope_unavailable")
+  a.dir.db.close()
+}
+
+test "R6 P2: enroll_take_line scans multi-chunk lines incrementally and advances head_off without suffix copy" {
+  let ec = EnrollConn::{
+    id: 1L, conn: 1L, remote: "", stream: 1L, stage: ReadLine, deadline: 0L,
+    call_id: 0L, write_call_id: 0L, write_deadline: 0L, chunks: [], head_off: 0, bytes_len: 0, scan_ci: 0, scan_before: 0,
+  }
+  for part in ["{\"op\":", "\"watch\",", "\"x\":1}"] {
+    let b = part.to_bytes()
+    ec.chunks.push(b)
+    ec.bytes_len += b.length()
+    debug_assert(enroll_take_line(ec) == Ok(None), "incomplete line waits")
+  }
+  debug_assert(ec.scan_ci == 3 && ec.scan_before == ec.bytes_len, "scan cursor advanced past all 3 partial chunks")
+  let tail = "\n{\"a\":2}\n{\"b\":3}\npart".to_bytes()
+  ec.chunks.push(tail)
+  ec.bytes_len += tail.length()
+  debug_assert(enroll_take_line(ec) == Ok(Some("{\"op\":\"watch\",\"x\":1}")), "first line extracted across 4 chunks")
+  debug_assert(ec.chunks.length() == 1 && ec.head_off == 1 && ec.scan_ci == 0 && ec.scan_before == 0, "head_off advanced in-place")
+  debug_assert(enroll_take_line(ec) == Ok(Some("{\"a\":2}")), "pipelined second line extracted via head_off")
+  debug_assert(ec.chunks.length() == 1 && ec.head_off == 9, "head_off advanced without copying chunk")
+  debug_assert(enroll_take_line(ec) == Ok(Some("{\"b\":3}")), "pipelined third line extracted via head_off")
+  debug_assert(enroll_take_line(ec) == Ok(None) && ec.bytes_len == 4 && ec.head_off == 17 && ec.scan_ci == 1, "trailing partial preserved via head_off")
+}

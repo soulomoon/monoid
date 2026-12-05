@@ -6,7 +6,8 @@
 // On Windows the runner's socket is a named pipe (`\\.\pipe\…`, its `socket`), which is not a file: opening it, even
 // to see it is there, is a connection, and the runner keeps one at a time. So it is never looked at but to attach.
 import { spawn } from "node:child_process";
-import { access, lstat, readFile, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, lstat, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { niced } from "../ops/nice.ts";
@@ -63,13 +64,15 @@ const RUNNER_READY_MS = 30_000;
 
 /// Starts `program` under a runner, its environment `env` (the agent's whole environment), in `cwd`.
 /// `pty`: the program on a pseudo-terminal of that size (a person's terminal, terminals/), not on pipes.
-export async function startRunner(data: string, id: string, program: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, pty?: { cols: number; rows: number }): Promise<RunnerInfo> {
+/// `dir`: where its files are kept, for a runner that is not the hub's to take up (a model server's, model-servers.ts);
+/// default: the agents' runners (`runnersDir`).
+export async function startRunner(data: string, id: string, program: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, pty?: { cols: number; rows: number }, dir: string = runnersDir(data)): Promise<RunnerInfo> {
   // Looked for as the runner would (its PATH is `env`'s): one not there is told apart from a runner that failed.
   env = await withShellCommand(program, env);
   if (!/[\\/]/.test(program) && (await platform.findCommandSoon(program, env)) === null) return Promise.reject(new CommandMissing(program));
   return new Promise((resolve, reject) => {
     // Lower than the station (ops/nice.ts), the runtime it starts and what that starts too.
-    const [command, given] = niced(runnerBinary(), ["--dir", runnersDir(data), "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
+    const [command, given] = niced(runnerBinary(), ["--dir", dir, "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
     const child = spawn(command, given, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -113,8 +116,8 @@ export async function startRunner(data: string, id: string, program: string, arg
 /// Runners of before this station, alive now: their info files, those whose runner is alive, read without holding the
 /// station's thread: what is looked at every few seconds (jobs/memory.ts, resources/watch.ts). Their files are some 10 kB each (a command's arguments), and
 /// on a machine short of memory twenty runners took up to 5 s to read on the thread (2026-10-25).
-export async function liveRunners(data: string, options: { strict?: boolean } = {}): Promise<RunnerInfo[]> {
-  const dir = runnersDir(data);
+export async function liveRunners(data: string, options: { strict?: boolean; dir?: string } = {}): Promise<RunnerInfo[]> {
+  const dir = options.dir ?? runnersDir(data);
   let names: string[];
   try {
     names = await readdir(dir);
@@ -166,14 +169,35 @@ const RUNNER_FILES = [".json", ".out", ".err", ".sock"];
 /// A runner's files with no info file beside them this long are left over (one starting writes its info file last).
 export const RUNNER_LEFT_MS = 5 * 60_000;
 
+/// Conservative cap matching `station/native/runner/src/sys/unix.rs` (`MAX_DIRECT_SOCK_LEN`).
+const MAX_DIRECT_SOCK_BYTES = 96;
+
+/// Unlinks ONLY the deterministically derived out-of-dir short socket for `(dir, id)` inside
+/// `/tmp/sf-r-<euid>`, verifying the parent dir is a non-symlink `0700` dir owned by `euid`
+/// and the target is a Unix socket (`S_IFSOCK`). Never trusts `.json`'s `socket` field.
+async function unlinkDerivedShortSocket(dir: string, id: string): Promise<void> {
+  if (!platform.runnerSocketVisible || typeof process.geteuid !== "function" || id.length === 0) return;
+  const directSock = join(dir, `${id}.sock`);
+  if (Buffer.byteLength(directSock) < MAX_DIRECT_SOCK_BYTES) return;
+  const euid = process.geteuid();
+  const shortDir = `/tmp/sf-r-${euid}`;
+  const dirStat = await lstat(shortDir).catch(() => null);
+  if (dirStat === null || !dirStat.isDirectory() || dirStat.uid !== euid || (dirStat.mode & 0o777) !== 0o700) return;
+  const canonical = await realpath(dir).catch(() => dir);
+  const hash = createHash("sha256").update(canonical).update("\0").update(id).digest("hex").slice(0, 24);
+  const sock = join(shortDir, `${hash}.sock`);
+  const sockStat = await lstat(sock).catch(() => null);
+  if (sockStat === null || !sockStat.isSocket()) return;
+  await rm(sock, { force: true }).catch(() => undefined);
+}
+
 /// The files of runners gone (killed, crashed, the machine restarted: a runner removes its own only when it ends well)
 /// removed: an info file whose runner is not alive, with its output, errors and socket; and output, errors, sockets and
 /// half-written info files with no info file, unchanged for RUNNER_LEFT_MS. Chats' runners have ids of their own each
 /// time (`claude-chat_…-<random>`), so nothing ever started again under one of them to clear it: 1.1 GB of them on a
 /// station (2026-11-15). The ids removed. `orphan` ends a runner alive that nobody holds, saying whether it did (the
 /// hub's `endOrphan`: a runner left so went on for good), which then goes with its files.
-export async function sweepRunners(data: string, now: number, orphan?: (info: RunnerInfo) => Promise<boolean>): Promise<string[]> {
-  const dir = runnersDir(data);
+export async function sweepRunners(data: string, now: number, orphan?: (info: RunnerInfo) => Promise<boolean>, dir: string = runnersDir(data)): Promise<string[]> {
   let names: string[];
   try {
     names = await readdir(dir);
@@ -183,7 +207,8 @@ export async function sweepRunners(data: string, now: number, orphan?: (info: Ru
   const infos = new Set(names.filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)));
   const gone = new Set<string>();
   const remove = async (id: string) => {
-    for (const ext of RUNNER_FILES) await rm(join(dir, `${id}${ext}`), { force: true }).catch(() => undefined);
+    await unlinkDerivedShortSocket(dir, id);
+    for (const ext of [".out", ".err", ".sock", ".json"]) await rm(join(dir, `${id}${ext}`), { force: true }).catch(() => undefined);
     gone.add(id);
   };
   for (const id of infos) {
@@ -283,6 +308,11 @@ export class RunnerConnection {
   private left = false;
   readonly exited: Promise<Exit>;
   private exit!: (e: Exit) => void;
+  /// Once its socket closed (the runner gone, or another station attached to it); its errors are heard, so one never
+  /// goes unhandled.
+  readonly closed: Promise<void>;
+  /// Whether it reached its runner: true once connected, false where its socket closed first.
+  readonly opened: Promise<boolean>;
 
   /// `line` is called for each whole line in order, one at a time (a promise is waited for); once it is done, the line
   /// is acknowledged.
@@ -290,6 +320,12 @@ export class RunnerConnection {
     this.info = info;
     this.exited = new Promise((resolve) => (this.exit = resolve));
     this.socket = createConnection(info.socket);
+    this.closed = new Promise((resolve) => this.socket.once("close", () => resolve()));
+    this.opened = new Promise((resolve) => {
+      this.socket.once("connect", () => resolve(true));
+      this.socket.once("close", () => resolve(false));
+    });
+    this.socket.on("error", () => {});
     this.socket.on("connect", () => this.send({ op: "attach" }));
     this.socket.on("data", (chunk) => {
       if (this.left) return;

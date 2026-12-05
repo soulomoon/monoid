@@ -85,8 +85,8 @@ export class SlackSaidStore {
             if (was !== undefined && (s.out || was[0] !== s.user || was[1] !== s.who || was[2] !== s.at)) again.add(slackId(String(was[0])));
           }
           this.#env.sql.run(
-            "INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            [station, session, n, s.k, s.out ? 1 : 0, s.call, s.user, s.who, s.at, s.to, s.text],
+            "INSERT OR REPLACE INTO slack_said (station, session, i, k, out, call, user, who, at, dest, text, failed, agent_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            [station, session, n, s.k, s.out ? 1 : 0, s.call, s.user, s.who, s.at, s.to, s.text, s.agentIdentity !== null && s.agentIdentity !== undefined ? JSON.stringify(s.agentIdentity) : null],
           );
           if (this.#keepWho && !s.out && s.user && s.who) this.#heardWho(station, slackId(s.user), s.who, s.at);
           changed = true;
@@ -225,12 +225,16 @@ export class SlackSaidStore {
   /// What a session said in Slack and heard from it, in the order of its transcript.
   slackSaid(station: string, session: string): Said[] {
     if (!this.hasSlackSaid()) return [];
-    return this.#env.sql.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused FROM slack_said WHERE station = ? AND session = ? ORDER BY i, k", [station, session])
-      .map((r) => ({
-        i: r[0] as number, k: r[1] as number, out: r[2] === 1, call: (r[3] as string | null) ?? null, user: (r[4] as string | null) ?? null,
-        who: (r[5] as string | null) ?? null, at: r[6] as number, to: r[7] as string, text: r[8] as string, failed: r[9] === 1,
-        refused: r[10] === 1,
-      }));
+    return this.#env.sql.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ? ORDER BY i, k", [station, session])
+      .map((r) => {
+        const rawIdentity = typeof r[11] === "string" ? parse(r[11]) : null;
+        const agentIdentity = rawIdentity !== null && typeof rawIdentity === "object" && !Array.isArray(rawIdentity) ? rawIdentity : null;
+        return {
+          i: r[0] as number, k: r[1] as number, out: r[2] === 1, call: (r[3] as string | null) ?? null, user: (r[4] as string | null) ?? null,
+          who: (r[5] as string | null) ?? null, at: r[6] as number, to: r[7] as string, text: r[8] as string, failed: r[9] === 1,
+          refused: r[10] === 1, agentIdentity,
+        };
+      });
   }
 
   /// The Slack people a station's agents were given messages from, by Slack id: their names as last heard (a bot is said

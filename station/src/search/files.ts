@@ -139,30 +139,60 @@ export const WALK_ENTRIES = 200_000;
 
 /// The files and folders under `tops` whose name has every word, or (a small text file) whose name and words have them:
 /// a folder at a time, the nearest the top first, until `most` are found or `ms` is up (`left`: some were not reached).
+/// When `enoughNamed` is set (on a single-root breadth-first walk), once at least `enoughNamed` name-matching entries
+/// have been found, the walk finishes the current depth level (to preserve mtime ordering among peers at that depth)
+/// and stops before descending deeper, since deeper paths can never outrank shallower name matches. Only entries
+/// `kept` (those the caller's filters will list) count toward `enoughNamed`.
 /// Bounded as every walk of the station's (ops/walk.ts): on each top's own file system (a share or a disk mounted in the
 /// home is not gone into), no link followed, at most WALK_DEPTH deep and WALK_ENTRIES entries.
-export async function walk(tops: string[], words: string[], options: { skip: string[]; most: number; ms: number; now: () => number; signal?: AbortSignal }): Promise<{ paths: string[]; left: boolean }> {
+export async function walk(tops: string[], words: string[], options: { skip: string[]; most: number; ms: number; now: () => number; signal?: AbortSignal; enoughNamed?: number; kept?: (path: string) => boolean }): Promise<{ paths: string[]; left: boolean }> {
   const skipped = (p: string) => options.skip.some((d) => under(p, d));
   const has = (text: string) => {
     const lower = text.toLowerCase();
     return words.every((w) => lower.includes(w));
   };
+  const enoughNamed = options.enoughNamed;
   const paths: string[] = [];
+  let namedCount = 0;
+  let stopDepth: number | null = null;
+  let stoppedEarly = false;
+  const noteNamed = (path: string, name: string, depth: number) => {
+    if (NOISE.has(name) || name.endsWith(".app")) return;
+    if (options.kept && !options.kept(path)) return;
+    namedCount++;
+    if (enoughNamed !== undefined && stopDepth === null && namedCount >= enoughNamed) stopDepth = depth;
+  };
   const walked = await walkBounded(tops, async (d): Promise<Visit> => {
     if (d.depth === 0) return;
     if (paths.length >= options.most) return "stop";
+    if (stopDepth !== null && d.depth > stopDepth) {
+      stoppedEarly = true;
+      return "stop";
+    }
     if (d.name.startsWith(".")) return "skip";
     const path = d.path;
     if (skipped(path)) return "skip";
     if (d.directory) {
-      if (has(d.name)) paths.push(path);
-      return SKIPPED.has(d.name) ? "skip" : undefined;
+      if (has(d.name)) {
+        paths.push(path);
+        noteNamed(path, d.name, d.depth);
+      }
+      if (SKIPPED.has(d.name)) return "skip";
+      if (stopDepth !== null && d.depth >= stopDepth) {
+        stoppedEarly = true;
+        return "skip";
+      }
+      return undefined;
     }
     if (!d.file) return;
     if (has(d.name)) {
       paths.push(path);
+      noteNamed(path, d.name, d.depth);
       return;
     }
+    // Once enough name-matched paths exist at `stopDepth`, a content match ranks with them only when its name has the
+    // first word (FileSearch ranks by that alone): the others cannot outrank them and are not read.
+    if (stopDepth !== null && !d.name.toLowerCase().includes(words[0] ?? "")) return;
     if (!TEXTS.test(d.name)) return;
     try {
       if ((await stat(path)).size > TEXT_MAX) return;
@@ -171,7 +201,7 @@ export async function walk(tops: string[], words: string[], options: { skip: str
       // Gone, or not readable: not found.
     }
   }, { followRoot: true, maxDepth: WALK_DEPTH, maxEntries: WALK_ENTRIES, maxDurationMs: options.ms, now: options.now, ...(options.signal ? { signal: options.signal } : {}) });
-  return { paths, left: walked.truncated && walked.reason !== "depth" || paths.length >= options.most };
+  return { paths, left: walked.truncated && walked.reason !== "depth" || stoppedEarly || paths.length >= options.most };
 }
 
 export class FileSearch {
@@ -261,6 +291,16 @@ export class FileSearch {
     const home = this.#home;
     const spotlight = this.#deps.spotlight === undefined ? (platform.hasSpotlight ? mdfind : null) : this.#deps.spotlight;
     const protect = this.#deps.protect();
+    const own = PERSONAL.map((d) => join(home, d));
+    const personalOn = this.#deps.personal();
+    const personal = personalOn ? [] : own;
+    // What is listed of what was found: the person's own (under the home's Library) only where the station says so,
+    // the rest of that Library never; nothing protected; a read-only member's only under what is pinned.
+    const listable = (p: string) =>
+      ((personalOn && own.some((d) => under(p, d))) || !noisy(p, home)) &&
+      !protect.some((d) => under(p, d)) &&
+      !personal.some((d) => under(p, d)) &&
+      (writer || pinned.some((r) => under(p, r)));
     let asks: Promise<string[]>[];
     let left = false;
     if (spotlight !== null) {
@@ -280,16 +320,19 @@ export class FileSearch {
       const stopped = new Promise<string[]>((resolve) => signal.addEventListener("abort", () => resolve([]), { once: true }));
       for (const top of viaHelper) asks.push(Promise.race([helper!.search(top, said ?? spotlightQuery(words, false), MOST_SAID, protect).catch(() => []), stopped]));
     } else {
-      const walked = await walk(writer ? [home] : pinned, words, { skip: protect, most: MOST, ms: WALK_MS, now: this.#deps.now ?? (() => wall.now()), signal });
+      const tops = writer ? [home] : pinned;
+      const walked = await walk(tops, words, {
+        skip: protect,
+        most: MOST,
+        ms: WALK_MS,
+        now: this.#deps.now ?? (() => wall.now()),
+        signal,
+        ...(tops.length === 1 ? { enoughNamed: limit + 1, kept: listable } : {}),
+      });
       left = walked.left;
       asks = [Promise.resolve(walked.paths)];
     }
-    const own = PERSONAL.map((d) => join(home, d));
-    const personalOn = this.#deps.personal();
-    // The person's own (under the home's Library) only where the station says so; the rest of that Library never.
-    const found = [...new Set((await Promise.all(asks)).flat())].filter((p) => (personalOn && own.some((d) => under(p, d))) || !noisy(p, home));
-    const personal = personalOn ? [] : own;
-    const listed = found.filter((p) => !protect.some((d) => under(p, d)) && !personal.some((d) => under(p, d)) && (writer || pinned.some((r) => under(p, r))));
+    const listed = [...new Set((await Promise.all(asks)).flat())].filter(listable);
     const first = words[0]!;
     const named = (p: string) => basename(p).toLowerCase().includes(first);
     const known = await Promise.all(

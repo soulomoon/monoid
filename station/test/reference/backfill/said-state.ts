@@ -1,4 +1,4 @@
-// The steps src/store/said-state.ts built its lookup by before the MoonBit builder took them over, kept to compare the
+// The steps src/store/said-state.ts built its lookup by before the reader's builder took them over, kept to compare the
 // program with: the station has no step in TypeScript to fall back to. What it still runs is src/store/said-state.ts's.
 import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";

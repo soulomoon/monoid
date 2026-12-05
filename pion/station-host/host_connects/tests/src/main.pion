@@ -1,0 +1,776 @@
+import "base_codec"
+import "browser_proto"
+import "comma_proto"
+import "connects_proto"
+import "crypto"
+import "drive_io_proto"
+import "group_proto"
+import "host_connects"
+import "host_runtime"
+import "net"
+import "screens_proto"
+import "signin_proto"
+import "terminals_proto"
+
+extern "C" fn getpid() -> Int
+extern "C" fn chmod(path : Ptr, mode : Int) -> Int
+extern "C" fn hc_ignore_sigpipe() -> Unit
+
+fn fail(w : World, msg : String) -> Int {
+  io_eprintln(w, "FAIL: " + msg)
+  1
+}
+
+// ── 1. End-to-End Duplex Terminal Test: 403 Read-Only + 400ms Async PTY Push + Idle Cancel ──
+
+fn test_terminal_duplex_async_and_cancel(w : World, base : String) -> Result[Unit, String] {
+  let mut err_msg : Option[String] = None
+  let _ = host_connects::with_connects(w, base + "/actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    h.register_channel("sl-actor", connects_proto::ConnectKind::Slack, true, "xoxb-actor", "")
+    debug_assert(h.apply_socket_event("sl-actor", host_connects::SocketEvent::Opened("U_ACT")), "opened")
+    debug_assert(!h.apply_socket_event("sl-actor", host_connects::SocketEvent::AuthFailed("invalid_auth")), "invalid_auth")
+
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+
+    // (A) Read-only trusted TerminalViewer MUST be rejected immediately with 403
+    scope(w, fn(s : Scope) -> Unit {
+      let ro_tok = host_runtime::CancelToken::new()
+      let h_ro = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        if srv_fd >= 0 {
+          let ro_viewer = host_connects::TerminalViewer::{ name: "bob", email: "bob@example.com", workspace: "ws-1", read_only: true }
+          let _ = (move h_ro).serve_terminal_duplex(w, srv_fd, ro_viewer, "/bin/sh", ro_tok, 2000)
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_ro = tcp_connect(w, "127.0.0.1", port)
+      if fd_ro < 0 { err_msg = Some("connect ro failed"); return }
+      let ro_resp = tcp_read(w, fd_ro, 4096)
+      tcp_close(w, fd_ro)
+      if !ro_resp.contains("403") {
+        err_msg = Some("expected 403 for read-only viewer, got: " + ro_resp)
+      }
+    })
+    if err_msg.is_some() { tcp_close(w, listener); return }
+
+    // (B) Writable viewer sends `sleep 0.4; printf '%s%s\n' ASYNC _MARK\n` (echo does NOT contain
+    // contiguous `ASYNC_MARK`) and sends ZERO further bytes while reading for 2s -> MUST receive ASYNC_MARK!
+    scope(w, fn(s : Scope) -> Unit {
+      let rw_tok = host_runtime::CancelToken::new()
+      let h_rw = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        if srv_fd >= 0 {
+          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
+          let _ = (move h_rw).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", rw_tok, 3000)
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_rw = tcp_connect(w, "127.0.0.1", port)
+      if fd_rw < 0 { err_msg = Some("connect rw failed"); host_runtime::cancel(rw_tok); return }
+      let head = terminals_proto::TerminalHead::{
+        terminal: terminals_proto::TerminalHeadInner::{
+          cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+        },
+      }
+      let _ = tcp_write(w, fd_rw, head.to_json() + "\n")
+      let _ = tcp_set_nonblock(w, fd_rw, true)
+
+      let cli_tok = host_runtime::CancelToken::new()
+      let cli_opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, cli_tok)
+      let cli_reactor = match cli_opened {
+        Ok(r) => r
+        Err(_) => { tcp_close(w, fd_rw); host_runtime::cancel(rw_tok); return }
+      }
+      if !cli_reactor.add(w, fd_rw, 1, net::EV_READ) {
+        err_msg = Some("cli_reactor.add failed")
+        cli_reactor.close(w)
+        tcp_close(w, fd_rw)
+        host_runtime::cancel(rw_tok)
+        return
+      }
+      let mut rx = ""
+      let mut saw_200 = false
+      let mut saw_80 = false
+      let mut saw_120 = false
+      let mut saw_async = false
+      let mut sent_cmd = false
+      let mut rounds = 0
+      while rounds < 25 && (!saw_120 || !saw_async) {
+        rounds = rounds + 1
+        let batch = match cli_reactor.wait(w, 150) {
+          Ok(xs) => xs
+          Err(_) => break
+        }
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Source(_, _) => {
+              let sb = StringBuilder()
+              let n = tcp_read_nb(w, fd_rw, sb, 16384)
+              if n > 0 { rx = rx + sb.to_string() }
+            }
+            _ => ()
+          }
+        }
+        if !saw_200 {
+          let nl = rx.index_of("\n")
+          if nl >= 0 {
+            let line = rx.slice(0, nl)
+            rx = rx.slice(nl + 1, rx.length())
+            saw_200 = line.contains("\"status\":200")
+          }
+        }
+        if saw_200 {
+          while true {
+            match host_connects::decode_terminal_frame(rx) {
+              Ok(Some((kind, payload, rest))) => {
+                rx = rest
+                if kind == host_connects::TERM_KIND_STATE {
+                  if payload.contains("\"cols\":80") { saw_80 = true }
+                  if payload.contains("\"cols\":120") { saw_120 = true }
+                } else if kind == host_connects::TERM_KIND_OUT {
+                  if payload.contains("ASYNC_MARK") { saw_async = true }
+                }
+              }
+              _ => break
+            }
+          }
+        }
+        if saw_80 && !sent_cmd {
+          sent_cmd = true
+          let rsz = terminals_proto::TerminalSize::{ cols: 120, rows: 40 }
+          let payload = host_connects::encode_terminal_frame(host_connects::TERM_KIND_RESIZE, rsz.to_json()) +
+          host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "sleep 0.4; printf '%s%s\\n' ASYNC _MARK\n")
+          let _ = tcp_write(w, fd_rw, payload)
+        }
+      }
+      cli_reactor.close(w)
+      tcp_close(w, fd_rw)
+      host_runtime::cancel(rw_tok)
+      if !saw_200 || !saw_80 || !saw_120 || !saw_async {
+        err_msg = Some("async PTY duplex failed: 200=" + saw_200.to_string() + " s80=" + saw_80.to_string() + " s120=" + saw_120.to_string() + " async=" + saw_async.to_string())
+      }
+    })
+    if err_msg.is_some() { tcp_close(w, listener); return }
+
+    // (C) Idle client connects and sends ZERO bytes -> cancel() MUST exit serve_terminal_duplex immediately!
+    let idle_exited_ok = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      let idle_tok = host_runtime::CancelToken::new()
+      let accepted : Channel[Bool] = Channel::new(1)
+      let h_idle = h.clone()
+      spawn(s, fn() -> Unit {
+        let srv_fd = tcp_accept(w, listener)
+        let _ = accepted.send(srv_fd >= 0)
+        if srv_fd >= 0 {
+          let rw_viewer = host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-1", read_only: false }
+          let res = (move h_idle).serve_terminal_duplex(w, srv_fd, rw_viewer, "/bin/sh", idle_tok, 10000)
+          if res.is_ok() { idle_exited_ok.store(1) }
+          tcp_close(w, srv_fd)
+        }
+      })
+      let fd_idle = tcp_connect(w, "127.0.0.1", port)
+      if fd_idle < 0 { err_msg = Some("connect idle failed"); host_runtime::cancel(idle_tok); return }
+      let _ = accepted.recv()
+      host_runtime::cancel(idle_tok)
+      tcp_close(w, fd_idle)
+    })
+    if idle_exited_ok.load() != 1 {
+      err_msg = Some("idle client did not exit cleanly on cancel")
+    }
+
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}
+
+// ── 2. Farview FV_STATE_DIR Env Var + URL Pass-through + Real host.json Port ──
+
+fn test_farview_env_fv_state_dir(w : World, base : String) -> Result[Unit, String] {
+  let script_path = base + "/fake_farview.sh"
+  let url_record = base + "/captured_url.txt"
+  // Reads $FV_STATE_DIR directly from environment (matching Farview release 29078d90)!
+  let script = "#!/bin/sh\n" +
+  "URL=\"$3\"\n" +
+  "if [ \"$URL\" != 'about:blank' ]; then printf '%s' \"$URL\" > \"" + url_record + "\"; fi\n" +
+  "if [ -z \"$FV_STATE_DIR\" ]; then exit 2; fi\n" +
+  "printf '{\"pid\":%d,\"port\":24566,\"agent\":24567,\"frame\":24568}' \"$$\" > \"$FV_STATE_DIR/host.json\"\n" +
+  "exec sleep 60\n"
+  if fs_write(w, script_path, script).is_err() { return Err("write fake_farview.sh failed") }
+  if fs_write(w, base + "/agent.exe", "fixture").is_err() { return Err("write Farview agent fixture failed") }
+  let _ = chmod(script_path.as_cstr(), 493)
+  let mgr = host_connects::BrowserManager::new(base + "/fv", script_path, None)
+  let mut err_msg : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    match mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
+      session: "chat:c-alpha",
+      action: "open",
+      tab: None,
+      url: Some("https://example.org/login"),
+      engine: Some(browser_proto::BrowserEngine::Farview),
+    }) {
+      Ok(opened) => {
+        if !opened.ok || !opened.running || opened.tabs.length() != 2 || opened.tabs[1].agent_port != 24567 {
+          err_msg = Some("expected published agent_port 24567")
+        }
+      }
+      Err(e) => { err_msg = Some("farview start failed: " + e) }
+    }
+    let _ = mgr.handle_browser_tool(w, s, browser_proto::BrowserToolRequest::{
+      session: "chat:c-alpha", action: "stop", tab: None, url: None, engine: None,
+    })
+  })
+  match err_msg { Some(e) => return Err(e); None => () }
+  let captured = fs_read(w, url_record).unwrap_or("")
+  if captured != "https://example.org/login" {
+    return Err("farview did not receive requested URL, got: " + captured)
+  }
+  Ok(())
+}
+
+// ── 3. Injected SignInCardSink + Full DriveCaller Grant Pass-through via ConnectsActor ──
+
+fn test_signin_sink_and_drive_grant(w : World, base : String) -> Result[Unit, String] {
+  let posted_cnt = AtomicInt::new(0)
+  let withdrawn_cnt = AtomicInt::new(0)
+  let grant_root = base + "/grant_root"
+  if !fs_mkdir_p(w, grant_root + "/allowed") || !fs_mkdir_p(w, grant_root + "/denied") {
+    return Err("mkdir grant dirs failed")
+  }
+  let _ = fs_write(w, grant_root + "/allowed/ok.txt", "OK")
+  let _ = fs_write(w, grant_root + "/denied/no.txt", "NO")
+  let mut err_msg : Option[String] = None
+  let _ = host_connects::with_connects_with_sink(
+    w,
+    base + "/sink_actor",
+    "",
+    fn() -> Option[host_connects::SignInCardSink] {
+      Some(host_connects::SignInCardSink::{
+        post_card: fn(c : signin_proto::SignInCardState) -> Result[String, String] {
+          let _ = posted_cnt.fetch_add(1)
+          Ok("real-ts-" + c.id)
+        },
+        withdraw_card: fn(_ts : String, _c : signin_proto::SignInCardState) -> Result[Unit, String] {
+          let _ = withdrawn_cnt.fetch_add(1)
+          Ok(())
+        },
+      })
+    },
+    fn(h : host_connects::ConnectsHandle) -> Unit {
+      // sign_in create + cancel must hit real injected callbacks
+      let c1 = h.handle_sign_in(signin_proto::SignInRequest::{
+        session: "chat:c-1", site: "github.com", reason: Some("ci"), tab: None,
+        again: None, reask: None, done: None, stuck: None, cancel: None, name: None, about: None,
+      })
+      let c2 = h.handle_sign_in(signin_proto::SignInRequest::{
+        session: "chat:c-1", site: "github.com", reason: None, tab: None,
+        again: None, reask: None, done: None, stuck: None, cancel: Some(true), name: None, about: None,
+      })
+      if c1.is_err() || c2.is_err() || posted_cnt.load() != 1 || withdrawn_cnt.load() != 1 {
+        err_msg = Some("injected sign_in sink not invoked")
+        return
+      }
+      // Drive full grant pass-through via ConnectsHandle
+      if h.register_drive_root("r1", grant_root, true).is_err() {
+        err_msg = Some("register_drive_root failed")
+        return
+      }
+      let grant = host_connects::DriveCaller::grant("r1", "allowed", false)
+      let ok_read = h.drive_part(drive_io_proto::DrivePartRequest::{
+        root: "r1", path: "allowed/ok.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+      }, grant)
+      let bad_prefix = h.drive_part(drive_io_proto::DrivePartRequest::{
+        root: "r1", path: "denied/no.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+      }, grant)
+      let bad_release = h.drive_release(drive_io_proto::DriveReleaseRequest::{
+        root: "r1", path: "allowed", names: ["ok.txt"],
+      }, grant)
+      if ok_read.is_err() || bad_prefix.is_ok() || bad_release.is_ok() {
+        err_msg = Some("actor DriveCaller grant enforcement failed")
+      }
+    },
+  )
+  match err_msg { Some(e) => Err(e); None => Ok(()) }
+}
+
+// ── 4. Drive Real inotify Watch ──
+
+fn test_drive_inotify_watch(w : World, base : String) -> Result[Unit, String] {
+  let watch_dir = base + "/watch"
+  if !fs_mkdir_p(w, watch_dir) { return Err("mkdir watch_dir failed") }
+  let tok = host_runtime::CancelToken::new()
+  let ev_ch : Channel[drive_io_proto::DriveWatchEvent] = Channel::new(8)
+  let ready : Channel[Bool] = Channel::new(1)
+  let mut got_event = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = host_connects::watch_drive_dir(w, watch_dir, tok, ev_ch, ready, 2000)
+    })
+    if ready.recv() == Some(true) {
+      let _ = fs_write(w, watch_dir + "/created.txt", "ping")
+      match ev_ch.recv() {
+        Some(ev) => { if ev.changed && ev.seq >= 1L { got_event = true } }
+        None => ()
+      }
+    }
+    host_runtime::cancel(tok)
+  })
+  if got_event { Ok(()) } else { Err("inotify did not fire") }
+}
+
+// ── 4b. Terminal Dual-Workspace Isolation + 512 KiB Slow-Reader Backpressure Zero-Drop ──
+
+fn count_char_x(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 88 { n = n + 1 }
+  }
+  n
+}
+
+fn test_terminal_workspace_isolation_and_backpressure_512k(w : World, base : String) -> Result[Unit, String] {
+  let mut err_msg : Option[String] = None
+  let _ = host_connects::with_connects(w, base + "/bp_actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+
+    let tok_a = host_runtime::CancelToken::new()
+    let tok_b = host_runtime::CancelToken::new()
+    let head = terminals_proto::TerminalHead::{
+      terminal: terminals_proto::TerminalHeadInner::{
+        cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+      },
+    }
+    scope(w, fn(s : Scope) -> Unit {
+      let ha = h.clone()
+      let hb = h.clone()
+      spawn(s, fn() -> Unit {
+        let fd_a = tcp_accept(w, listener)
+        if fd_a >= 0 {
+          let va = host_connects::TerminalViewer::{ name: "alice-a", email: "a@example.com", workspace: "ws-A", read_only: false }
+          let _ = (move ha).serve_terminal_duplex(w, fd_a, va, "/bin/sh", tok_a, 5000)
+          tcp_close(w, fd_a)
+        }
+      })
+      let cli_a = tcp_connect(w, "127.0.0.1", port)
+      if cli_a < 0 { err_msg = Some("connect A failed"); host_runtime::cancel(tok_a); return }
+      let _ = tcp_write(w, cli_a, head.to_json() + "\n")
+      let _ = tcp_set_nonblock(w, cli_a, true)
+
+      spawn(s, fn() -> Unit {
+        let fd_b = tcp_accept(w, listener)
+        if fd_b >= 0 {
+          let vb = host_connects::TerminalViewer::{ name: "bob-b", email: "b@example.com", workspace: "ws-B", read_only: false }
+          let _ = (move hb).serve_terminal_duplex(w, fd_b, vb, "/bin/sh", tok_b, 5000)
+          tcp_close(w, fd_b)
+        }
+      })
+      let cli_b = tcp_connect(w, "127.0.0.1", port)
+      if cli_b < 0 { err_msg = Some("connect B failed"); tcp_close(w, cli_a); host_runtime::cancel(tok_a); host_runtime::cancel(tok_b); return }
+      let _ = tcp_write(w, cli_b, head.to_json() + "\n")
+      let _ = tcp_set_nonblock(w, cli_b, true)
+
+      let cli_tok = host_runtime::CancelToken::new()
+      let cli_opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, cli_tok)
+      let cli_reactor = match cli_opened {
+        Ok(r) => r
+        Err(_) => { tcp_close(w, cli_a); tcp_close(w, cli_b); host_runtime::cancel(tok_a); host_runtime::cancel(tok_b); return }
+      }
+      let _ = cli_reactor.add(w, cli_a, 1, net::EV_READ)
+      let _ = cli_reactor.add(w, cli_b, 2, net::EV_READ)
+      let mut rx_a = ""
+      let mut rx_b = ""
+      let mut ready_a = false
+      let mut ready_b = false
+      let mut boot_rounds = 0
+      while boot_rounds < 30 && (!ready_a || !ready_b) {
+        boot_rounds = boot_rounds + 1
+        match cli_reactor.wait(w, 100) {
+          Ok(xs) => {
+            for ev in xs {
+              match ev {
+                host_runtime::Ready::Source(1, _) => {
+                  let sb = StringBuilder()
+                  if tcp_read_nb(w, cli_a, sb, 16384) > 0 { rx_a = rx_a + sb.to_string() }
+                }
+                host_runtime::Ready::Source(2, _) => {
+                  let sb = StringBuilder()
+                  if tcp_read_nb(w, cli_b, sb, 16384) > 0 { rx_b = rx_b + sb.to_string() }
+                }
+                _ => ()
+              }
+            }
+          }
+          Err(_) => break
+        }
+        if !ready_a && rx_a.contains("\"cols\":80") { ready_a = true }
+        if !ready_b && rx_b.contains("\"cols\":80") { ready_b = true }
+      }
+
+      // (A) Verify both independent workspace duplex sessions booted cleanly
+      if !ready_a || !ready_b {
+        err_msg = Some("dual-workspace duplex boot failed: ready_a=" + ready_a.to_string() + " ready_b=" + ready_b.to_string())
+      }
+
+      // (B) 512 KiB slow-reader backpressure: send command, pause reading 350ms, then verify 524,288 'X' bytes (100%)!
+      cli_reactor.remove(w, cli_b)
+      if err_msg.is_none() {
+        let nl = rx_a.index_of("\n")
+        if nl >= 0 { rx_a = rx_a.slice(nl + 1, rx_a.length()) }
+        let mut x_count = 0
+        let mut saw_done = false
+        while true {
+          match host_connects::decode_terminal_frame(rx_a) {
+            Ok(Some((_, _, rest))) => { rx_a = rest }
+            _ => break
+          }
+        }
+        let cmd = "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'X'; printf '\\n%s%s\\n' BP_ DONE\n"
+        let _ = tcp_write(w, cli_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, cmd))
+        // Intentionally pause client reads for 350ms while PTY produces 512 KiB!
+        let pause_tok = host_runtime::CancelToken::new()
+        let pause_r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, pause_tok)
+        match pause_r {
+          Ok(pr) => { let _ = pr.wait(w, 350); pr.close(w) }
+          Err(_) => ()
+        }
+        let mut bp_rounds = 0
+        while bp_rounds < 200 && !saw_done {
+          bp_rounds = bp_rounds + 1
+          match cli_reactor.wait(w, 100) {
+            Ok(xs) => {
+              for ev in xs {
+                match ev {
+                  host_runtime::Ready::Source(1, _) => {
+                    let sb = StringBuilder()
+                    let n = tcp_read_nb(w, cli_a, sb, 8192)
+                    if n > 0 { rx_a = rx_a + sb.to_string() }
+                  }
+                  _ => ()
+                }
+              }
+            }
+            Err(_) => break
+          }
+          while true {
+            match host_connects::decode_terminal_frame(rx_a) {
+              Ok(Some((kind, payload, rest))) => {
+                rx_a = rest
+                if kind == host_connects::TERM_KIND_OUT {
+                  x_count = x_count + count_char_x(payload)
+                  if payload.contains("BP_DONE") { saw_done = true }
+                }
+              }
+              _ => break
+            }
+          }
+        }
+        // Subtract the single 'X' echoed in the command line `tr '\0' 'X'` if shell echoed it (524288 or 524289)
+        if !saw_done || x_count < 524288 {
+          err_msg = Some("512KiB backpressure dropped bytes: x_count=" + x_count.to_string() + " saw_done=" + saw_done.to_string())
+        } else {
+          // (C) PTY EOF 800ms BEFORE child exit: close all 3 stdio fds on PTY, sleep 0.8s,
+          // write completion marker file, then `exit 7` -> marker MUST exist AND ended.code == 7!
+          let marker_path = base + "/pty_eof_then_exit7.marker"
+          let _ = fs_remove(w, marker_path)
+          let exit_cmd = "printf '%s%s\\n' EXIT_ BODY; exec </dev/null >/dev/null 2>&1; sleep 0.8; printf DONE > \"" + marker_path + "\"; exit 7\n"
+          let _ = tcp_write(w, cli_a, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, exit_cmd))
+          let mut saw_exit_body = false
+          let mut ended_code : Option[Int] = None
+          let mut cli_eof = false
+          let mut exit_rounds = 0
+          while exit_rounds < 60 && !cli_eof {
+            exit_rounds = exit_rounds + 1
+            match cli_reactor.wait(w, 100) {
+              Ok(xs) => {
+                for ev in xs {
+                  match ev {
+                    host_runtime::Ready::Source(1, _) => {
+                      let sb = StringBuilder()
+                      let n = tcp_read_nb(w, cli_a, sb, 8192)
+                      if n == 0 {
+                        cli_eof = true
+                      } else if n > 0 {
+                        rx_a = rx_a + sb.to_string()
+                      }
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              Err(_) => break
+            }
+            while true {
+              match host_connects::decode_terminal_frame(rx_a) {
+                Ok(Some((kind, payload, rest))) => {
+                  rx_a = rest
+                  if kind == host_connects::TERM_KIND_OUT && payload.contains("EXIT_BODY") {
+                    saw_exit_body = true
+                  } else if kind == host_connects::TERM_KIND_STATE {
+                    match terminals_proto::TerminalStateMsg::from_json(payload) {
+                      Ok(st) => match st.ended {
+                        Some(ed) => { ended_code = ed.code }
+                        None => ()
+                      }
+                      Err(_) => ()
+                    }
+                  }
+                }
+                _ => break
+              }
+            }
+          }
+          let marker_val = fs_read(w, marker_path).unwrap_or("")
+          if !saw_exit_body || marker_val != "DONE" || ended_code != Some(7) {
+            err_msg = Some("pty-eof-before-exit failed: body=" + saw_exit_body.to_string() + " marker=" + marker_val + " code=" + ended_code.unwrap_or(-1).to_string())
+          }
+        }
+      }
+
+      cli_reactor.close(w)
+      tcp_close(w, cli_a)
+      tcp_close(w, cli_b)
+      host_runtime::cancel(tok_a)
+      host_runtime::cancel(tok_b)
+    })
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}
+
+// ── 5. Node Bidirectional Interop CLI Mode (via Formal ConnectsActor Outbound Path) ──
+
+fn extract_first_event_json(body : String) -> Result[String, String] {
+  let prefix = "{\"events\":["
+  if !body.starts_with(prefix) || !body.ends_with("]}") {
+    return Err("unexpected events wrapper: " + body)
+  }
+  Ok(body.slice(prefix.length(), body.length() - 2))
+}
+
+fn run_interop_emit(w : World) -> Int {
+  let base = "/tmp/host_connects_interop_" + getpid().to_string() + "_" + clock_monotonic_us().to_string()
+  let _ = fs_mkdir_p(w, base)
+  let mut err_msg : Option[String] = None
+  let mut post_ev_json = ""
+  let mut post_ev_id = ""
+  let mut edit_ev_json = ""
+  let mut edit_ev_id = ""
+  let mut post_url = ""
+  let _ = host_connects::with_connects(w, base, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let seed = crypto::sha256("interop-group-seed-v2".to_bytes())
+    match h.register_group_channel("grp-interop", true, "m_interop", seed) {
+      Ok(_) => ()
+      Err(e) => { err_msg = Some(e); return }
+    }
+    let b1 = match h.build_outbound(connects_proto::ConnectOutboundReq::{
+      connect_id: "grp-interop",
+      kind: connects_proto::ConnectKind::Group,
+      action: connects_proto::ConnectActionKind::Post,
+      channel: "s_0123456789abcdef01234567",
+      thread_ts: "lobby",
+      message_ts: None,
+      text: Some("hello from pion\nline2"),
+      card_end_reason: None,
+      file_id: None,
+      file_url: None,
+    }) {
+      Ok(v) => v
+      Err(e) => { err_msg = Some(e); return }
+    }
+    post_url = b1.url
+    post_ev_json = match extract_first_event_json(b1.body) {
+      Ok(s) => s
+      Err(e) => { err_msg = Some(e); return }
+    }
+    let post_frame = match group_proto::GroupEventFrame::from_json(post_ev_json) {
+      Ok(f) => f
+      Err(e) => { err_msg = Some(e); return }
+    }
+    post_ev_id = host_connects::group_event_id(post_frame)
+
+    let b2 = match h.build_outbound(connects_proto::ConnectOutboundReq::{
+      connect_id: "grp-interop",
+      kind: connects_proto::ConnectKind::Group,
+      action: connects_proto::ConnectActionKind::Edit,
+      channel: "s_0123456789abcdef01234567",
+      thread_ts: "lobby",
+      message_ts: Some(post_ev_id),
+      text: Some("edited from pion"),
+      card_end_reason: None,
+      file_id: None,
+      file_url: None,
+    }) {
+      Ok(v) => v
+      Err(e) => { err_msg = Some(e); return }
+    }
+    edit_ev_json = match extract_first_event_json(b2.body) {
+      Ok(s) => s
+      Err(e) => { err_msg = Some(e); return }
+    }
+    let edit_frame = match group_proto::GroupEventFrame::from_json(edit_ev_json) {
+      Ok(f) => f
+      Err(e) => { err_msg = Some(e); return }
+    }
+    edit_ev_id = host_connects::group_event_id(edit_frame)
+  })
+  match err_msg {
+    Some(e) => return fail(w, e)
+    None => ()
+  }
+  io_println(w, "GROUP_EVENT=" + post_ev_json)
+  io_println(w, "GROUP_EVENT_ID=" + post_ev_id)
+  io_println(w, "GROUP_EDIT_EVENT=" + edit_ev_json)
+  io_println(w, "GROUP_EDIT_ID=" + edit_ev_id)
+  io_println(w, "GROUP_POST_URL=" + post_url)
+  0
+}
+
+fn run_interop_verify(w : World, group_json : String, comma_reqs : Array[String]) -> Int {
+  let seed = crypto::sha256("interop-group-seed-v2".to_bytes())
+  let g = host_connects::GroupChannel::new("dev-1", seed)
+  let ev = match g.ingest_event_line(group_json) {
+    Ok(v) => v
+    Err(e) => return fail(w, "group ingest failed: " + e)
+  }
+  let ev_id = host_connects::group_event_id(ev)
+  let cm = host_connects::CommaChannel::new("c-1", "ws-interop", comma_proto::CommaToolsAccess::Full)
+  let store : Map[String, String] = Map::new()
+  let exec = host_connects::CommaToolExecutor::{
+    fs_read: fn(p : String, off : Int64, max_len : Int) -> Result[(Bytes, Int64, Bool), String] {
+      match store.get(p) {
+        Some(v) => {
+          let total = v.length().to_int64()
+          let start = if off < 0L { 0 } else if off > total { v.length() } else { off.to_int() }
+          let end = if start + max_len > v.length() { v.length() } else { start + max_len }
+          Ok((v.slice(start, end).to_bytes(), total, end >= v.length()))
+        }
+        None => Err("not found")
+      }
+    },
+    fs_write: fn(p : String, data : Bytes, append : Bool) -> Result[Int64, String] {
+      let prev = if append { store.get(p).unwrap_or("") } else { "" }
+      let next = prev + data.to_string()
+      store.set(p, next)
+      Ok(next.length().to_int64())
+    },
+    fs_list: fn(_p : String) -> Result[Array[host_connects::CommaFsListEntry], String] {
+      let out : Array[host_connects::CommaFsListEntry] = []
+      for name in store.keys() {
+        let sz = store.get(name).unwrap_or("").length().to_int64()
+        out.push(host_connects::CommaFsListEntry::{ name: name, entry_type: "file", size: sz, mtime_ms: 1796140000000L })
+      }
+      Ok(out)
+    },
+    exec_cmd: fn(_c : String) -> Result[String, String] { Ok("") },
+  }
+  io_println(w, "VERIFIED_GROUP_ID=" + ev_id)
+  let mut idx = 0
+  for raw in comma_reqs {
+    let req = match comma_proto::CommaToolRequest::from_json(raw) {
+      Ok(r) => r
+      Err(e) => return fail(w, "comma req parse failed: " + e)
+    }
+    let resp = cm.handle_tool_request(req, exec)
+    io_println(w, "COMMA_RESP_" + idx.to_string() + "=" + resp.to_json())
+    idx = idx + 1
+  }
+  0
+}
+
+pub fn main(w : World) -> Int {
+  hc_ignore_sigpipe()
+  let args = world_args(w)
+  if args.length() >= 2 && args[1] == "--interop-emit" {
+    return run_interop_emit(w)
+  }
+  if args.length() >= 3 && args[1] == "--interop-verify" {
+    let reqs : Array[String] = []
+    for i in 3..<args.length() { reqs.push(args[i]) }
+    return run_interop_verify(w, args[2], reqs)
+  }
+  if args.length() >= 2 && args[1] == "--screen-stream" {
+    match test_screen_stream_release_parity(w) {
+      Ok(_) => { io_println(w, "PASS: screen_stream_release_parity"); return 0 }
+      Err(e) => return fail(w, e)
+    }
+  }
+  let base = "/tmp/host_connects_int_" + getpid().to_string() + "_" + clock_monotonic_us().to_string()
+  if !fs_mkdir_p(w, base) { return fail(w, "mkdir base") }
+  let hub_only = args.length() >= 2 && args[1] == "--terminal-hub"
+  let shares_only = args.length() >= 2 && args[1] == "--shares"
+  if !hub_only {
+    match run_skills_share(w, base) {
+      Ok(_) => io_println(w, "PASS: skills_shared_between_stations")
+      Err(e) => return fail(w, e)
+    }
+    match run_profile_reset(w, base) {
+      Ok(_) => io_println(w, "PASS: profile_reset_codex_env_and_claude_renewal")
+      Err(e) => return fail(w, e)
+    }
+    if shares_only { return 0 }
+  }
+  if !hub_only {
+    match test_terminal_duplex_async_and_cancel(w, base) {
+      Ok(_) => io_println(w, "PASS: terminal_duplex_async_and_cancel")
+      Err(e) => return fail(w, e)
+    }
+    match test_terminal_workspace_isolation_and_backpressure_512k(w, base) {
+      Ok(_) => io_println(w, "PASS: terminal_workspace_isolation_and_backpressure_512k")
+      Err(e) => return fail(w, e)
+    }
+    match test_farview_env_fv_state_dir(w, base) {
+      Ok(_) => io_println(w, "PASS: farview_env_fv_state_dir")
+      Err(e) => return fail(w, e)
+    }
+    match test_signin_sink_and_drive_grant(w, base) {
+      Ok(_) => io_println(w, "PASS: signin_sink_and_drive_grant")
+      Err(e) => return fail(w, e)
+    }
+    match test_drive_inotify_watch(w, base) {
+      Ok(_) => io_println(w, "PASS: drive_inotify_watch")
+      Err(e) => return fail(w, e)
+    }
+    match test_drive_transfers(w, base) {
+      Ok(_) => io_println(w, "PASS: drive_transfers")
+      Err(e) => return fail(w, e)
+    }
+    match test_drive_trash(w, base) {
+      Ok(_) => io_println(w, "PASS: drive_trash")
+      Err(e) => return fail(w, e)
+    }
+  }
+  match test_http_hijack_terminal_e2e(w, base) {
+    Ok(_) => io_println(w, "PASS: http_hijack_terminal_e2e")
+    Err(e) => return fail(w, e)
+  }
+  match test_terminal_hub_channel_gate_spectate_and_reconnect(w, base) {
+    Ok(_) => io_println(w, "PASS: terminal_hub_channel_gate_spectate_and_reconnect")
+    Err(e) => return fail(w, e)
+  }
+  match test_terminal_hub_r4_vt_evict_order_and_cleanup(w, base) {
+    Ok(_) => io_println(w, "PASS: terminal_hub_r4_vt_evict_order_and_cleanup")
+    Err(e) => return fail(w, e)
+  }
+  match test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w, base) {
+    Ok(_) => io_println(w, "PASS: terminal_hub_r5_env_writer_adopt_resize_and_cwd")
+    Err(e) => return fail(w, e)
+  }
+  match test_group_fallback_late_ack_preserves_card_raw(w, base) {
+    Ok(_) => io_println(w, "PASS: group_fallback_late_ack_preserves_card_raw")
+    Err(e) => return fail(w, e)
+  }
+  match test_machine_sessions_concurrency(w, base) {
+    Ok(_) => io_println(w, "PASS: machine_sessions_concurrency")
+    Err(e) => return fail(w, e)
+  }
+  match test_screen_stream_release_parity(w) {
+    Ok(_) => io_println(w, "PASS: screen_stream_release_parity")
+    Err(e) => return fail(w, e)
+  }
+  0
+}

@@ -1,10 +1,11 @@
 // Files the station keeps: where its data directory is, and writing them whole (a reader never sees half a file).
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, open, opendir, rename, rm, stat, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { tr, type Lang } from "./i18n.ts";
+import type { Lang } from "./i18n.ts";
+import { code, type NoticeCode, render } from "./notice-code.ts";
 import { wall } from "./fibers.ts";
 import { platform } from "../platform/index.ts";
 
@@ -74,17 +75,58 @@ let privateWriteSeq = 0;
 /// process's and a number): another process writing the same file at once (`enroll` while the station runs), or another
 /// write of this one, has its own. On the caller's thread: a lock's state and key are written whole before what follows
 /// them goes on (one step that must not be split).
-export function writePrivate(path: string, data: string | Uint8Array) {
+/// A rename that waits out a transient Windows lock as `renameRetrying` does (`renameSyncRetrying`): the beside file
+/// is removed when it still fails, the target left as it was.
+export function writePrivate(path: string, data: string | Uint8Array, opts?: RenameSyncRetry) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${++privateWriteSeq}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, typeof data === "string" ? Buffer.from(data) : data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    const fd = openSync(tmp, "w", 0o600); // sync: a lock's state written whole before what follows it
+    try {
+      writeSync(fd, typeof data === "string" ? Buffer.from(data) : data); // sync: the same atomic step
+      fsyncSync(fd); // sync: the same atomic step
+    } finally {
+      closeSync(fd); // sync: the same atomic step
+    }
+    renameSyncRetrying(tmp, path, opts);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch {} // sync: remove failed private temp file beside target
+    throw error;
   }
-  renameSync(tmp, path);
+}
+
+/// The cell `sleepSync` waits on: nothing ever wakes it, so a wait lasts its whole time without spinning.
+const RENAME_SYNC_WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
+
+/// Waits on the caller's thread without using the CPU, for a rename that must not be split from what follows it.
+function sleepSync(ms: number): void {
+  if (ms > 0) Atomics.wait(RENAME_SYNC_WAIT_CELL, 0, 0, ms);
+}
+
+/// What a synchronous rename that retries is given in tests, as `RenameRetry`.
+export type RenameSyncRetry = {
+  rename?: (from: string, to: string) => void;
+  wait?: (ms: number) => void;
+  backoff?: readonly number[];
+};
+
+/// `renameRetrying` on the caller's thread, for the atomic steps that cannot wait (`writePrivate`, `Config.update`, a
+/// lock's handover): at most `RENAME_BACKOFF`'s 300 ms in all, only while a transient Windows lock holds the file.
+export function renameSyncRetrying(from: string, to: string, opts?: RenameSyncRetry): void {
+  const move = opts?.rename ?? renameSync;
+  const wait = opts?.wait ?? sleepSync;
+  const backoff = opts?.backoff ?? RENAME_BACKOFF;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      move(from, to);
+      return;
+    } catch (error) {
+      const delay = backoff[attempt];
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (delay === undefined || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      wait(delay);
+    }
+  }
 }
 
 /// How long a rename waits, attempt by attempt, for a lock that clears by itself (`renameRetrying`).
@@ -224,8 +266,13 @@ export async function unreadableDirAsync(dir: string): Promise<boolean> {
 /// The desktop app runs its station with --with-parent and is the one macOS asks about; an installed station is its
 /// stillfail-station.
 export function unreadableDirMessage(lang: Lang, dir: string, argv = process.argv): string {
-  if (!platform.hasFolderPermissions) return tr(lang, "station.session.cwdDenied", { cwd: dir });
+  return render(unreadableDirCode(dir, argv), lang);
+}
+
+/// `unreadableDirMessage` as a code (ops/notice-code.ts).
+export function unreadableDirCode(dir: string, argv = process.argv): NoticeCode {
+  if (!platform.hasFolderPermissions) return code("station.session.cwdDenied", { cwd: dir });
   const app = flag(argv, "--app");
   const program = argv.includes("--with-parent") || !app ? "still.fail" : join(app, "mesh", "target", "release", "stillfail-station");
-  return tr(lang, "station.session.cwdDeniedMac", { cwd: dir, program });
+  return code("station.session.cwdDeniedMac", { cwd: dir, program });
 }

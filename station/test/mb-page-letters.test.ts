@@ -1,4 +1,4 @@
-// The MoonBit builder of an old chat's letter-message keys (station/mb, src/letters) makes the shadow's tables and
+// The reader's builder of an old chat's letter-message keys (stillfail-pion) makes the shadow's tables and
 // triggers as `installPageLetterIndex` does and fills it as `pageLetterStep` does: the same entries, batch by batch,
 // with and without the letters' index, and changed in between, give the same answers and the same keys.
 import assert from "node:assert/strict";
@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { pageLetterReady, pageLetterStep } from "./reference/backfill/page-letter-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// Chats of 500 entries (messages with letters, messages without, and other entries with letters) and of 3.
 function old(lose = false) {
@@ -40,8 +40,8 @@ const shadow = (store: Store) => JSON.stringify([
 ]);
 
 for (const lose of [false, true]) {
-  test(`the MoonBit builder fills the letter keys batch by batch as pageLetterStep does${lose ? ", without the letters' index" : ""}`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's builder fills the letter keys batch by batch as pageLetterStep does${lose ? ", without the letters' index" : ""}`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(lose), mb = old(lose);
     const builder = new MbProcess(binary!, ["--builder", "page-letters", "--db", mb.path]);
     try {
@@ -73,7 +73,7 @@ for (const lose of [false, true]) {
   });
 }
 
-test("the station prepares the letter keys through the MoonBit builder", async () => {
+test("the station prepares the letter keys through the reader's builder", async () => {
   assert.notEqual(binary, null);
   const f = old();
   const readers = new Readers(f.dir, 1);

@@ -298,6 +298,22 @@ export function install(): void {
     const c = call as Extract<Call, { kind: "chatOutlineRows" }>;
     return Effect.andThen(parse(c.station), Effect.sync(() => inner.views.outlineRows(c.station, c.thread, c.seqs)));
   };
+  handlers.chatSaidMine = (inner, call) => {
+    const c = call as Extract<Call, { kind: "chatSaidMine" }>;
+    // (what is older than the log holds whole read onto the device a page at a time, till some of the viewer's is found
+    // or its first entry is reached; the station not reached, what is held said with `waiting`, never as the first)
+    const said = Effect.gen(function* () {
+      let ceiling = c.ceiling;
+      for (;;) {
+        const got = inner.views.saidMine(c.station, c.thread, c.before, ceiling);
+        ceiling = got.ceiling;
+        if (got.items.length > 0 || got.first) return { items: got.items, first: got.first, ceiling: got.ceiling };
+        const more = yield* Effect.orElseSucceed(inner.stationTopics.bringPage(c.station, c.thread), () => false);
+        if (!more) return { items: got.items, first: false, ceiling: got.ceiling, waiting: true };
+      }
+    });
+    return Effect.andThen(parse(c.station), said);
+  };
   handlers.historyOlder = (inner, call) => {
     const c = call as Extract<Call, { kind: "historyOlder" }>;
     return Effect.andThen(parse(c.station), Effect.map(inner.stationTopics.historyOlder(c.station, c.key), (more) => ({ more })));
@@ -774,8 +790,7 @@ export function install(): void {
       yield* parse(c.station);
       const login = logins.held(inner.stations.link(c.station)).logins.find((l) => l.id === c.id);
       if (login === undefined) return yield* Effect.fail(new CoreError("http_404", t("core-logic.machineLogin.gone"), 404));
-      const page = (v: unknown) => (typeof v === "string" && v.startsWith("https://") ? v : null);
-      const url = page(login.codeUrl) ?? page(login.url);
+      const url = logins.devicePage(login.codeUrl) ?? logins.devicePage(login.url);
       if (url === null) return yield* Effect.fail(CoreError.invalid(t("core-logic.machineLogin.noPage")));
       const expect = logins.expectOf(login);
       if (login.step === "loopback" && expect !== null && !c.here && typeof login.endedAt !== "number") yield* inner.stations.relays.start(c.station, c.id, expect);

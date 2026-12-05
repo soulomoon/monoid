@@ -22,7 +22,7 @@ use rsa::rand_core::CryptoRngCore;
 use rsa::sha2::{Digest, Sha256};
 use sha1::Sha1;
 use x509_cert::der::asn1::{BitString, Null, OctetString, UtcTime};
-use x509_cert::der::{Any, Encode};
+use x509_cert::der::{Any, Decode, Encode};
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages, SubjectKeyIdentifier};
 use x509_cert::ext::{AsExtension, Extension};
 use x509_cert::name::Name;
@@ -116,26 +116,90 @@ pub fn build_at<R: CryptoRngCore>(
     not_before: SystemTime,
 ) -> Result<Vec<u8>, CertError> {
     let name: Name = DISTINGUISHED_NAME.parse()?;
-    let algorithm = AlgorithmIdentifierOwned {
-        oid: SHA256_WITH_RSA,
-        // An explicit NULL, not an absent parameter: RFC 4055 section 5.
-        parameters: Some(Any::from(Null)),
-    };
-
-    let spki_der = key.private_key().to_public_key().to_public_key_der()?;
-    let spki = SubjectPublicKeyInfoOwned::try_from(spki_der.as_bytes())?;
-
+    let spki = subject_key(key)?;
     let not_after = not_before.checked_add(LIFETIME).ok_or(CertError::Clock)?;
     let validity = Validity {
         not_before: rfc5280_time(not_before)?,
         not_after: rfc5280_time(not_after)?,
     };
-
     let extensions = extensions(&name, &spki)?;
+    sign(
+        key,
+        rng,
+        name,
+        spki,
+        validity,
+        SerialNumber::new(&[0x01])?,
+        extensions,
+    )
+}
 
+// stillfail: Android TV Remote v2 has its own client identity, separate from ADB.
+pub fn build_remote_client<R: CryptoRngCore>(
+    key: &AdbKey,
+    rng: &mut R,
+    now: SystemTime,
+) -> Result<Vec<u8>, CertError> {
+    let name: Name = "CN=still.fail".parse()?;
+    let spki = subject_key(key)?;
+    let mut serial = [0u8; 16];
+    rng.fill_bytes(&mut serial);
+    serial[0] &= 0x7f;
+    if serial[0] == 0 {
+        serial[0] = 1;
+    }
+    let day = Duration::from_secs(86_400);
+    let validity = Validity {
+        not_before: rfc5280_time(now.checked_sub(day).ok_or(CertError::Clock)?)?,
+        not_after: rfc5280_time(now.checked_add(LIFETIME).ok_or(CertError::Clock)?)?,
+    };
+    let basic = BasicConstraints {
+        ca: false,
+        path_len_constraint: None,
+    };
+    let mut extension = basic.to_extension(&name, &[])?;
+    extension.critical = false;
+    sign(
+        key,
+        rng,
+        name,
+        spki,
+        validity,
+        SerialNumber::new(&serial)?,
+        alloc::vec![extension],
+    )
+}
+
+// stillfail: the Remote v2 pairing proof binds the RSA keys of the client and TV.
+pub fn rsa_public_key(der: &[u8]) -> Result<rsa::RsaPublicKey, CertError> {
+    let cert = Certificate::from_der(der)?;
+    let spki = cert.tbs_certificate.subject_public_key_info.to_der()?;
+    use rsa::pkcs8::DecodePublicKey;
+    Ok(rsa::RsaPublicKey::from_public_key_der(&spki)?)
+}
+
+fn subject_key(key: &AdbKey) -> Result<SubjectPublicKeyInfoOwned, CertError> {
+    let spki = key.private_key().to_public_key().to_public_key_der()?;
+    Ok(SubjectPublicKeyInfoOwned::try_from(spki.as_bytes())?)
+}
+
+fn sign<R: CryptoRngCore>(
+    key: &AdbKey,
+    rng: &mut R,
+    name: Name,
+    spki: SubjectPublicKeyInfoOwned,
+    validity: Validity,
+    serial_number: SerialNumber,
+    extensions: Vec<Extension>,
+) -> Result<Vec<u8>, CertError> {
+    let algorithm = AlgorithmIdentifierOwned {
+        oid: SHA256_WITH_RSA,
+        // An explicit NULL, not an absent parameter: RFC 4055 section 5.
+        parameters: Some(Any::from(Null)),
+    };
     let tbs = TbsCertificate {
         version: Version::V3,
-        serial_number: SerialNumber::new(&[0x01])?,
+        serial_number,
         signature: algorithm.clone(),
         issuer: name.clone(),
         validity,

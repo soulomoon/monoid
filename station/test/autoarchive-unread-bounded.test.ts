@@ -363,3 +363,21 @@ test("stopping the archive timer cancels its pending old-chat work", async () =>
     assert.equal(r.store.getThread(thread)?.hiddenAt, null);
   } finally { stop(); ready.resolve(); await r.close(); }
 });
+
+test("what a chat's starter has not read keeps it a week, and one starting in Slack or Feishu not at all", async () => {
+  const r = new Rig();
+  try {
+    const day = 86_400_000;
+    const put = r.store.db.prepare("INSERT INTO entries (thread,n,kind,author_kind,author,text,at) VALUES (?,?,'message','agent','a','answer',?)");
+    const mine = r.store.openThread("ember", "CHAT", "mine", null, "me").id;
+    const feishu = r.store.openThread("ember", "CHAT", "feishu", null, "st1:ou_1").id;
+    const slack = r.store.openThread("ember", "CHAT", "slack", null, "slack:U1").id;
+    for (const thread of [mine, feishu, slack]) put.run(thread, 1, 1);
+    autoArchive(r.hub, Date.now() + 3 * day);
+    assert.equal(r.store.getThread(mine)?.hiddenAt, null, "unread for three days: kept");
+    assert.notEqual(r.store.getThread(feishu)?.hiddenAt, null, "a Feishu starter never reads here");
+    assert.notEqual(r.store.getThread(slack)?.hiddenAt, null, "a Slack starter never reads here");
+    autoArchive(r.hub, Date.now() + 8 * day);
+    assert.notEqual(r.store.getThread(mine)?.hiddenAt, null, "unread past a week: put away");
+  } finally { await r.close(); }
+});

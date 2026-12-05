@@ -4,6 +4,11 @@ import { equal, isObject } from "../util.ts";
 import { type DbEnv, type J, K, OWN_IN, frozen, get, membersOf, num, parse, placesFor, str, u64 } from "./collection.ts";
 import { type SchemaSnapshot, ensureSessionDetail } from "./schema.ts";
 
+/// A thread the sync brings first (`threadIds`; `?`: the station, then how many): one of the station's latest listed
+/// threads, one with something unread, or one pinned to the top of the list (its chat's `pinned_at`). Every other is
+/// brought while its station's lane is idle (station/sync.ts `#history`).
+const FIRST = "(COALESCE(unread, 0) > 0 OR id IN (SELECT id FROM thread WHERE station = ? AND listed = 1 ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT ?) OR EXISTS (SELECT 1 FROM chat c WHERE c.station = thread.station AND c.thread = thread.id AND c.archived = 0 AND c.pinned_at IS NOT NULL))";
+
 export type SessionsThreadsHooks = {
   summaryCame(station: string, key: string, summary: J): void;
   readRows(station: string, thread: number, n: number): void;
@@ -254,10 +259,18 @@ export class SessionsThreadsStore {
     return this.#env.sql.all("SELECT 1 FROM session WHERE station = ? AND key = ? AND detail IS NOT NULL", [station, key]).length > 0;
   }
 
-  #detailThreads(station: string, key: string, ids: number[]): J[] {
-    const where = `station = ? AND (id IN (SELECT thread FROM thread_member WHERE station = ? AND session = ?)${ids.length > 0 ? ` OR id IN (${ids.map(() => "?").join(", ")})` : ""}) ORDER BY sort_at DESC, created_at DESC, id DESC`;
-    const found = this.#env.sql.all(`SELECT id FROM thread WHERE ${where}`, [station, station, key, ...ids]);
-    const made = this.threadsFound(station, found, () => this.#env.sql.all(`SELECT id, json, last, read, unread FROM thread WHERE ${where}`, [station, station, key, ...ids]));
+  /// A session's threads: those whose members it is among (`thread_member`, of its key alone) and those its detail named
+  /// (`ids`), each once, in the station's order. Their ids gathered first and each looked up by the primary key (CROSS
+  /// JOIN: the ids walked, never the station's threads): `id IN (subquery) OR id IN (...)` was planned as a walk of every
+  /// thread of the station (`sqlite_autoindex_thread_1 (station=?)`), 35–100 ms of a chat's open on a phone, 2026-11-29.
+  #detailThreads(station: string, key: string, ids: unknown[]): J[] {
+    const members = this.#env.sql.all("SELECT thread FROM thread_member WHERE station = ? AND session = ?", [station, key]).map((r) => r[0] as number);
+    const all = [...new Set([...members, ...ids.filter((id): id is number => typeof id === "number" && Number.isFinite(id))])];
+    if (all.length === 0) return [];
+    const asked = JSON.stringify(all);
+    const from = "json_each(?) AS k CROSS JOIN thread AS t WHERE t.station = ? AND t.id = k.value ORDER BY t.sort_at DESC, t.created_at DESC, t.id DESC";
+    const found = this.#env.sql.all(`SELECT t.id FROM ${from}`, [asked, station]);
+    const made = this.threadsFound(station, found, () => this.#env.sql.all(`SELECT t.id, t.json, t.last, t.read, t.unread FROM ${from}`, [asked, station]));
     return made.filter((t) => t !== undefined);
   }
 
@@ -305,8 +318,9 @@ export class SessionsThreadsStore {
   }
 
   /// The listed session keys, in order, so a sweep can inspect their details in bounded groups.
-  sessionKeys(station: string): string[] {
-    return this.#env.sql.all("SELECT key FROM session WHERE station = ? AND listed = 1 ORDER BY ord", [station]).map((r) => String(r[0]));
+  /// A station's `first` listed sessions at work last (`older`: every other), the latest at work first.
+  sessionKeys(station: string, first: number, older = false): string[] {
+    return this.#env.sql.all(`SELECT key FROM session WHERE station = ? AND listed = 1 ORDER BY COALESCE(last_active, 0) DESC, ord LIMIT ? OFFSET ?`, [station, older ? -1 : first, older ? first : 0]).map((r) => String(r[0]));
   }
 
   /// A station's sessions with whether each one's detail is to be read again (none held, or its turns changed).
@@ -375,15 +389,21 @@ export class SessionsThreadsStore {
     return r ? (r[0] as number) : null;
   }
 
-  /// A station's listed threads' ids.
-  threadIds(station: string): number[] {
-    return this.#env.sql.all("SELECT id FROM thread WHERE station = ? AND listed = 1 ORDER BY sort_at DESC, created_at DESC, id DESC", [station]).map((r) => r[0] as number);
+  /// A station's listed threads the sync brings first (FIRST: its `first` latest, and those with something unread;
+  /// `older`: every other), the latest first.
+  threadIds(station: string, first: number, older = false): number[] {
+    return this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND listed = 1 AND ${older ? "NOT " : ""}${FIRST} ORDER BY sort_at DESC, created_at DESC, id DESC`, [station, station, first]).map((r) => r[0] as number);
   }
 
-  /// A station's listed threads whose summary goes further than the entries held of them (none held, or fewer at the
-  /// end): what the device has yet to bring of each one's latest.
-  threadsBehind(station: string): number[] {
-    return this.#env.sql.all("SELECT id FROM thread WHERE station = ? AND listed = 1 AND last > COALESCE((SELECT max(n) FROM entry WHERE entry.station = thread.station AND entry.thread = thread.id), 0)", [station]).map((r) => r[0] as number);
+  /// Of those, the ones whose summary goes further than the entries held of them (none held, or fewer at the end): what
+  /// the device has yet to bring of each one's latest.
+  threadsBehind(station: string, first: number): number[] {
+    return this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND listed = 1 AND ${FIRST} AND last > COALESCE((SELECT max(n) FROM entry WHERE entry.station = thread.station AND entry.thread = thread.id), 0)`, [station, station, first]).map((r) => r[0] as number);
+  }
+
+  /// Whether a listed thread is one the sync brings first (`threadIds`).
+  threadFirst(station: string, id: number, first: number): boolean {
+    return this.#env.sql.all(`SELECT 1 FROM thread WHERE station = ? AND id = ? AND listed = 1 AND ${FIRST}`, [station, id, station, first]).length > 0;
   }
 
   /// How far a thread goes as its summary says (0 when none is held).

@@ -246,3 +246,72 @@ test("so are web requests' connections to another station", async () => {
   assert.ok(made[0].isClosed(), "closed with no request made: its relay turned off");
   http.close();
 });
+
+test("stationAddr forwards valid direct peer ips from shared workspaces and ignores malformed hints", () => {
+  const cloud: any = {
+    data: mkdtempSync(join(tmpdir(), "ways-relays-")),
+    state: { station: "me", stillfail_relays: [] },
+    relays: () => [],
+    memberships: () => [
+      {
+        workspace: "a",
+        peers: [
+          {
+            id: "p1",
+            ips: [
+              "127.0.0.1:23191",
+              "127.0.0.1:23191", // duplicate
+              "[::1]:23192",
+              "127.0.0.1", // missing port
+              "127.0.0.1:0",
+              "127.0.0.1:65536",
+              "127.0.0.1:02319",
+              "0.0.0.0:23191",
+              "[::]:23191",
+              "[::ffff:0.0.0.0]:23191",
+              "[fe80::1%en0]:23191",
+              "not-an-ip:23191",
+              42,
+            ],
+          },
+          { id: "p2", ips: ["not-valid", "127.0.0.1"] },
+        ],
+      },
+      {
+        workspace: "b",
+        peers: [{ id: "p1", ips: ["127.0.0.1:23193", "127.0.0.1:23191"] }],
+      },
+    ],
+    membership: (ws: string) => (ws === "a" || ws === "b" ? {} : null),
+    rigs: () => [],
+    waysSaid: () => ({ relays: [], off: [] }),
+  };
+
+  assert.deepEqual(stationAddr(cloud, "p1", "a").ips, ["127.0.0.1:23191", "[::1]:23192"], "workspace-scoped valid ips");
+  assert.deepEqual(stationAddr(cloud, "p1", null).ips, ["127.0.0.1:23191", "[::1]:23192", "127.0.0.1:23193"], "deduped across shared workspaces");
+  assert.equal("ips" in stationAddr(cloud, "p2", "a"), false, "invalid-only hints omit ips");
+  assert.equal("ips" in stationAddr(cloud, "unknown", null), false, "unknown peer omits ips");
+
+  // Cap at 8 distinct hints.
+  const many: any = {
+    ...cloud,
+    memberships: () => [{ workspace: "a", peers: [{ id: "p3", ips: Array.from({ length: 12 }, (_, i) => `127.0.0.1:${25000 + i}`) }] }],
+  };
+  assert.equal(stationAddr(many, "p3", "a").ips?.length, 8);
+});
+
+test("peerCall passes direct peer ips from the roster when dialing without relays", async () => {
+  const p = await pair({ relays: [], off: [] });
+  p.cloud.state.relay_url = "";
+  p.cloud.state.relay_urls = [];
+  p.cloud.state.stillfail_relays = [];
+  p.cloud.state.peers = [{ id: p.target.id(), name: "pion", ips: ["127.0.0.1:23191"] }];
+  const call = peerCall(p.source, p.cloud);
+  try {
+    assert.deepEqual(await call(p.target.id(), "ws", { method: "move.accounts" }), { ok: "move.accounts" });
+    assert.deepEqual(p.dialed[0]?.ips, ["127.0.0.1:23191"]);
+  } finally {
+    call.close?.();
+    await Promise.all([p.source.close(), p.target.close()]);
+  }
+});

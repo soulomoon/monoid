@@ -12,6 +12,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { hearLines } from "../src/ops/log.ts";
 import { Admin } from "../src/api/admin.ts";
 import { Events } from "../src/api/events.ts";
 import { screenSeen } from "../src/api/seen.ts";
@@ -38,8 +39,8 @@ import { WINDOWS } from "../src/platform/index.ts";
 import { unix } from "../src/platform/unix.ts";
 import { windows } from "../src/platform/windows.ts";
 import { settle, testClock } from "./hub-fakes.ts";
-import { LOSS_EVERY_MS, LOSS_WINDOW_MS, LinkLoss, type LinkPath, MAX_UNACKED, MOVING_SHARPEN_MS, QUEUE_MS, SEVERE_QUEUE_MS, SHARPEN_COOLDOWN_MS, START_RATE, START_UNACKED, STILL_MS, UP_AFTER_MS, UP_EVERY_MS, rateCeiling } from "../src/mesh/screen-pace.ts";
-import type { Clock } from "effect";
+import { ACK_LOST_MS, LOSS_EVERY_MS, LOSS_WINDOW_MS, LinkLoss, type LinkPath, MAX_UNACKED, MOVING_SHARPEN_MS, QUEUE_MS, SEVERE_QUEUE_MS, SHARPEN_COOLDOWN_MS, START_RATE, START_UNACKED, STILL_MS, UP_AFTER_MS, UP_EVERY_MS, rateCeiling } from "../src/mesh/screen-pace.ts";
+import { type Clock, Effect } from "effect";
 import { memoryMesh, vanish } from "./memory-mesh.ts";
 import { Superseded } from "../src/mesh/superseded.ts";
 
@@ -343,6 +344,95 @@ test("frames go unacknowledged while the link keeps up: two before its round tri
   assert.equal(view.keyframes, 1);
   await v.stream.finish();
   await v.served;
+});
+
+/// FB-101: a 4K view of a Windows desktop stood still after its first few frames, nothing said on the station, when the
+/// client's acknowledgements stopped coming (each an unreliable datagram, or dropped by the client): the pace held the
+/// next frame for an acknowledgement that never came, and nothing else woke it. Once the frames on the way go
+/// ACK_LOST_MS with none at all, they are taken as never to be acknowledged, said once, and frames go again.
+test("frames whose acknowledgements stop coming are taken as lost after ACK_LOST_MS, said, and the view goes on", async (t) => {
+  const lines: { level: string; message: string; fields: Record<string, unknown> }[] = [];
+  hearLines((l) => lines.push({ level: l.level, message: l.message, fields: l.fields as Record<string, unknown> }));
+  t.after(() => hearLines(null));
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  hub.add(source);
+  const time = testClock();
+  const v = await open(hub, member, undefined, undefined, time.clock);
+  await until(v.frames, KIND.video);
+  await until(v.frames, KIND.video);
+  await settle();
+  const view = source.views[0]!;
+  assert.equal(view.asked, START_UNACKED);
+  // The first is acknowledged (its round trip known): frames go while the link keeps up, then none is acknowledged.
+  await v.stream.write(frame(KIND.ack, ts8(1000)));
+  await settle();
+  const held = view.asked;
+  assert.equal(held, 1 + MAX_UNACKED);
+  const unacked = () => lines.filter((l) => l.message.startsWith("a view's frames went unacknowledged"));
+  // Short of the deadline: held, and nothing said.
+  await time.adjust(ACK_LOST_MS - 1);
+  await settle();
+  assert.equal(view.asked, held);
+  assert.equal(unacked().length, 0);
+  // Past it with no acknowledgement at all: taken as lost, said once as a warning with what was on the way, frames go.
+  await time.adjust(1);
+  await settle();
+  assert.ok(view.asked > held, `frames go again (${view.asked} asked, ${held} before)`);
+  assert.equal(unacked().length, 1);
+  assert.equal(unacked()[0]!.level, "WARN");
+  assert.equal(unacked()[0]!.fields.unacked, MAX_UNACKED);
+  assert.equal(unacked()[0]!.fields.quietMs, ACK_LOST_MS);
+  // Still none: again a deadline on, said as it goes on (not warned again).
+  const again = view.asked;
+  await time.adjust(ACK_LOST_MS);
+  await settle();
+  assert.ok(view.asked > again);
+  assert.equal(unacked().length, 2);
+  assert.equal(unacked()[1]!.level, "INFO");
+  // An acknowledgement comes: what it says is taken as before, and the next stop is warned of again.
+  await v.stream.write(frame(KIND.ack, ts8(view.asked * 1000)));
+  await settle();
+  const after = view.asked;
+  await time.adjust(ACK_LOST_MS);
+  await settle();
+  assert.ok(view.asked > after);
+  assert.equal(unacked().length, 3);
+  assert.equal(unacked()[2]!.level, "WARN");
+  await v.stream.finish();
+  await v.served;
+});
+
+/// The deadline a held pace sets is let go of as soon as an acknowledgement wakes it: at 60 frames a second the pace is
+/// held and woken tens of times a second, and a deadline left behind each time piled up timers for ACK_LOST_MS each.
+test("a held pace woken by acknowledgements lets go of each deadline it set", async () => {
+  const hub = new ScreenHub();
+  const source = new FakeSource();
+  hub.add(source);
+  const time = testClock();
+  // The sleeps begun on the view's clock and not yet over or let go of.
+  let live = 0;
+  const clock: Clock.Clock = { ...time.clock, sleep: (d) => Effect.suspend(() => (live++, Effect.ensuring(time.clock.sleep(d), Effect.sync(() => live--)))) };
+  const v = await open(hub, member, undefined, undefined, clock);
+  await until(v.frames, KIND.video);
+  await until(v.frames, KIND.video);
+  await v.stream.write(frame(KIND.ack, ts8(1000)));
+  await settle();
+  const view = source.views[0]!;
+  assert.equal(view.asked, 1 + MAX_UNACKED);
+  // Each acknowledgement lets one more go, and the pace is held again: forty times over.
+  for (let n = 2; n <= 41; n++) {
+    await v.stream.write(frame(KIND.ack, ts8(n * 1000)));
+    await settle();
+  }
+  assert.equal(view.asked, 1 + MAX_UNACKED + 40);
+  // The held pace's one deadline, and a still screen's one look a moment on: none left behind by the forty wakes.
+  assert.ok(live <= 2, `${live} sleeps still on the clock`);
+  await v.stream.finish();
+  await v.served;
+  await settle();
+  // The view ended: its deadline let go of (at most the still screen's look is left, over within STILL_MS).
+  assert.ok(live <= 1, `${live} sleeps still on the clock after the view ended`);
 });
 
 /// 2026-11-11: on a link of a few hundred kbit/s the computer's sound (1.5 Mbit/s of PCM) went on the stream as fast as
@@ -2262,7 +2352,7 @@ test("the desktop: unsupported, or without its helper, says so; a grant missing 
   // Its window up, in the station's words; the grants it asks for those it has.
   assert.equal(fake.shown.length, 1);
   assert.equal(fake.shown[0].title, "Let still.fail see and control this Mac");
-  assert.equal(fake.shown[0].panel["permission_flow.panel.title"], "Drag the app below into the list above to allow **%2$@**.");
+  assert.equal(fake.shown[0].panel["permission_flow.panel.title"], "Drag the app below into System Settings' list to allow **%2$@**.");
   assert.equal(fake.shown[0].panel["permission_flow.pane.screen_recording"], "Screen Recording");
   assert.deepEqual(desktop.access(), { capture: false, control: false, app: "still.fail Helper", path: join(dir, HELPER_APP), asking: true });
   assert.equal(desktop.size().width, 3024);
@@ -4026,4 +4116,64 @@ test("multi-workspace screen isolation: GET /screens, /screens/:id/*, answerScre
   } finally {
     rmSync(handoverDir, { recursive: true, force: true });
   }
+});
+
+test("same physical device switching mesh endpoints (same lockId, new viewer.device) keeps driving on seamless reopen and honors watchOnly hold", async () => {
+  const hub = new ScreenHub();
+  hub.add(new FakeSource());
+  const ask = { maxWidth: 1920, maxHeight: 1080, codecs: ["h264"], control: true };
+  const relayA = { ...member, device: "endpoint-relay-a", lockId: "base-device-1" };
+  const relayB = { ...member, device: "endpoint-relay-b", lockId: "base-device-1" };
+  const otherPhysical = { ...member, device: "endpoint-other-phone", lockId: "base-device-2" };
+
+  // Seamless link replacement: new stream opens on relay B while old stream on relay A is still open, without taken: true.
+  const first = await open(hub, relayA, ask);
+  await settle();
+  assert.deepEqual(hub.people("fake").views.map((v) => [v.device, v.control]), [["base-device-1", true]]);
+
+  const replaced = await open(hub, relayB, ask);
+  await settle();
+  assert.deepEqual(hub.people("fake").views.map((v) => [v.device, v.control]), [
+    ["base-device-1", true],
+    ["base-device-1", true],
+  ]);
+
+  // Closing the old stream leaves the replacement stream driving.
+  await first.stream.finish();
+  await first.served;
+  assert.deepEqual(hub.people("fake").views.map((v) => [v.device, v.control]), [["base-device-1", true]]);
+
+  // Another physical device of the same user (different lockId) still cannot steal control without taken: true.
+  const secondDevice = await open(hub, otherPhysical, ask);
+  await settle();
+  assert.deepEqual(hub.people("fake").views.map((v) => [v.device, v.control]), [
+    ["base-device-1", true],
+    ["base-device-2", false],
+  ]);
+  await secondDevice.stream.finish();
+  await secondDevice.served;
+
+  // Watch-only hold set on relay B still applies if the same physical device reopens on relay A without taken: true.
+  const activeView = hub.people("fake").views[0]!;
+  hub.watchOnly("fake", activeView.id);
+  await settle();
+  assert.equal(hub.people("fake").views[0]!.control, false);
+
+  const reopenHeld = await open(hub, relayA, ask);
+  await settle();
+  assert.equal(hub.people("fake").views.at(-1)!.control, false);
+
+  // Explicitly taking control on relay A clears the hold and drives again.
+  const takenBack = await open(hub, relayA, { ...ask, taken: true });
+  await settle();
+  assert.equal(hub.people("fake").views.at(-1)!.control, true);
+
+  // Another physical device taking control with taken: true demotes the first device.
+  const takeover = await open(hub, otherPhysical, { ...ask, taken: true });
+  await settle();
+  assert.equal(hub.people("fake").views.find((v) => v.device === "base-device-2")!.control, true);
+  assert.ok(hub.people("fake").views.filter((v) => v.device === "base-device-1").every((v) => !v.control));
+
+  for (const v of [replaced, reopenHeld, takenBack, takeover]) await v.stream.finish();
+  for (const v of [replaced, reopenHeld, takenBack, takeover]) await v.served;
 });

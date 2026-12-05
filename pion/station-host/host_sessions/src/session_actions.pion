@@ -1,0 +1,317 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_ops"
+import "station_sys"
+import "station_jobs"
+import "station_store"
+
+// What a person asks of a session's run from the pages (hub.ts `stop`, the actor's `stop`): its turn under way, its wait
+// and what it has yet to take stopped as `-stop` in a thread would stop them.
+
+// A station notice coded `key` (actor.ts `postNotice`: its words in the station's language, its code beside them) in the
+// session's chat: the thread of its last turn, else its own chat. False where it has none.
+fn post_session_notice(w : World, db : sql_db::Db, data : String, key : String, words_key : String, failed~ : Bool = false) -> Result[Bool,sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let thread = match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",[k])? {
+    Some(row) => row_id(row,"thread")?
+    None => match db.first("SELECT id FROM threads WHERE home = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?1), ?1) ORDER BY id LIMIT 1",[k])? {
+      Some(row) => row_id(row,"id")?
+      None => return Ok(false)
+    }
+  }
+  let said = host_upkeep::config_lang(w,data).tr(words_key,[])
+  let text = if failed { "⚠️ " + said } else { said }
+  let code = station_ops::notice_code(words_key,failed=failed)
+  let msg = station_store::NewMessage::{thread:thread,ts:None,author_kind:"station",author:"station",agent_identity:None,text:Some(text),attachments:None,quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:clock_now_ms(w)}
+  db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    let _ = station_store::insert_message_in_tx(t,msg,notice=Some(station_store::EntryNotice::coded(code)))?
+    Ok(())
+  })?
+  Ok(true)
+}
+
+// What a session has yet to take, taken as told (actor_store.ts `markDelivered`, the actor's `stop_pending`): a stop
+// leaves nothing for a turn to start on. Not of an archived session, whose messages wait for it to come back.
+fn drop_pending(db : sql_db::Db, key : String, at : Int64) -> Result[Bool,sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  match db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL",[k])? { Some(_) => (); None => return Ok(false) }
+  let now = sql_db::int64_to_json(at)
+  let n = db.tx(fn(t : sql_db::Db) -> Result[Int,sql_db::SqlError] {
+    let a = t.run("UPDATE deliveries SET delivered_at=?1 WHERE session=?2 AND delivered_at IS NULL",[now,k])?
+    let b = t.run("UPDATE letter_deliveries SET delivered_at=?1 WHERE session=?2 AND delivered_at IS NULL",[now,k])?
+    Ok(a + b)
+  })?
+  Ok(n > 0)
+}
+
+// The person's stop: the turn under way ends as stopped (told once it has: `Ended`), else a wait or what was yet to be
+// taken is let go, said in the chat where something was.
+fn stop_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Unit,(Int,String)] {
+  match db.first("SELECT 1 FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(_)) => ()
+    Ok(None) => return Err((404,"unknown session " + key))
+    Err(e) => return Err((500,e.message))
+  }
+  let stopped_wait = stop_waiting_session(db,owner,key)
+  let dropped = match drop_pending(db,key,clock_now_ms(w)) { Ok(b) => b; Err(e) => return Err((500,e.message)) }
+  let _ = owner.failed_input.remove(key)
+  let _ = owner.nudging.remove(key)
+  match owner.active.get(key) {
+    Some(run) => {
+      let again = match owner.stopping.get(key) { Some(t) => t == run.turn; None => false }
+      owner.stopping.set(key,run.turn)
+      host_runtime::cancel(run.stop)
+      // (asked again: its process ended now, not after STOP_GRACE_MS: own-process.ts `abort`)
+      if again { match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () } }
+    }
+    None => {
+      // (a wait stopped lets its process go too: the actor's `stop_waiting`, its agent disposed)
+      if stopped_wait { match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () } }
+      if dropped || stopped_wait {
+        match post_session_notice(w,db,owner.data,key,"station.notice.stopped") { Err(e) => return Err((500,e.message)); Ok(_) => () }
+      }
+    }
+  }
+  Ok(())
+}
+
+// A turn the person stopped, ended (the actor's `stop_requested`): not a failure, nothing nudged or waited on after it,
+// the session idle and its chat told it stopped.
+fn finish_stopped(w : World, e : SessionEngine, db : sql_db::Db, data : String, key : String, turn : String) -> Result[Unit,String] {
+  let id = base_codec::json_str(turn)
+  match db.first("SELECT 1 FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL",[id,base_codec::json_str(key)]) {
+    Ok(Some(_)) => {
+      e.app.gen().counters.now = clock_now_ms(w).to_double()
+      e.store("endTurn",[id,base_codec::json_str("aborted"),base_codec::json_str("other: stopped"),base_codec::json_null(),base_codec::json_null()])?
+    }
+    Ok(None) => ()
+    Err(err) => return Err(err.message)
+  }
+  e.store("setRunning",[base_codec::json_str(key),base_codec::json_bool(false)])?
+  match post_session_notice(w,db,data,key,"station.notice.stopped") { Err(err) => Err(err.message); Ok(_) => Ok(()) }
+}
+
+fn session_here(db : sql_db::Db, key : String) -> Bool {
+  match db.first("SELECT 1 FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(_)) => true; _ => false }
+}
+
+// The session's process ended if it is idle (hub.ts `evict`, the actor's `evict` not forced): a turn under way goes on,
+// and the next message starts it again.
+fn evict_idle(owner : TurnOwner, key : String) -> Unit {
+  if owner.active.contains(key) { return }
+  owner.notices.clear(key)
+  match owner.warm.get(key) { Some(r) if r.idle_at >= 0L => host_runtime::cancel(r.stop); _ => () }
+}
+
+// The retry a failed turn's notice stands for (its `about`: thread and entry), let go while it still waits (hub.ts
+// `cancelRetry`, the actor's `cancelRetry`): said so in its chat. A stale notice, or a turn under way, changes nothing.
+fn cancel_retry(w : World, db : sql_db::Db, owner : TurnOwner, key : String, body : String) -> Result[Unit,(Int,String)] {
+  let (thread,seq) = match notice_of(body) { Some(n) => n; None => return Err((400,"invalid retry notice")) }
+  if !session_here(db,key) { return Err((404,"unknown session " + key)) }
+  if owner.active.contains(key) { return Ok(()) }
+  let last = match db.first("SELECT outcome,detail,declared,about_thread,about_n FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Ok(())
+    Err(e) => return Err((500,e.message))
+  }
+  if !is_retrying_wait(last) || int_column(last,"about_thread") != thread || int_column(last,"about_n") != seq { return Ok(()) }
+  cancel_waiting(owner,key)
+  let _ = stop_wait_in_db(db,key)
+  match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+  match post_session_notice(w,db,owner.data,key,"station.notice.retryCanceled") { Err(e) => Err((500,e.message)); Ok(_) => Ok(()) }
+}
+
+// A failure notice's `{thread, seq}` (hub.ts: both whole numbers above 0).
+fn notice_of(body : String) -> Option[(Int64,Int64)] {
+  let j = match base_codec::json_parse(if body == "" { "{}" } else { body }) { Ok(j) => j; Err(_) => return None }
+  let whole = fn(v : base_codec::Json) -> Int64 { match v { Num(d,_) if d > 0.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => d.to_int64(); _ => -1L } }
+  let t = whole(prop(j,"thread"))
+  let s = whole(prop(j,"seq"))
+  if t < 0L || s < 0L { None } else { Some((t,s)) }
+}
+
+fn int_column(row : Map[String,base_codec::Json], name : String) -> Int64 {
+  match sql_db::row_val(row,name) { Num(d,_) => d.to_int64(); _ => -1L }
+}
+
+// A failure whose allowance showed a limit (actor.ts `LIMIT_SHOWN`, its notice's 重新分配账号) moved to another account
+// of its runtime that can run it now, going on there (hub.ts `reassign`, the actor's `reassign`); one kept to its
+// profile, or with none other, is told so. A stale notice, a turn under way or messages yet to take change nothing.
+fn reassign_session(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, key : String, body : String) -> Result[Unit,(Int,String)] {
+  let (thread,seq) = match notice_of(body) { Some(n) => n; None => return Err((400,"invalid failure notice")) }
+  let k = base_codec::json_str(key)
+  let srow = match db.first("SELECT * FROM sessions WHERE key=?1",[k]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err((404,"unknown session " + key))
+    Err(err) => return Err((500,err.message))
+  }
+  if owner.active.contains(key) || owner.rooms.held(key) || has_pending_delivery(db,key) { return Ok(()) }
+  let last = match db.first("SELECT outcome,detail,about_thread,about_n FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",[k]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Ok(())
+    Err(err) => return Err((500,err.message))
+  }
+  if text_column(last,"outcome") != "failed" || int_column(last,"about_thread") != thread || int_column(last,"about_n") != seq || !text_column(last,"detail").starts_with("limit:") { return Ok(()) }
+  let pinned = match sql_db::row_val(srow,"profile_pinned") { Num(n,_) => n != 0.0; _ => false }
+  let moved = if pinned { None } else {
+    let listed = match sql_db::row_val(srow,"profiles") { Str(t) => match base_codec::json_parse(t) { Ok(Arr(items)) => string_items(base_codec::json_arr(items)); _ => [] }; _ => [] }
+    match select_profile(w,db,owner,text_column(srow,"runtime"),optional(text_column(srow,"model")),optional(text_column(srow,"ws")),listed,[text_column(srow,"profile")],true) {
+      Ok(p) => Some(p.id)
+      Err(_) => None
+    }
+  }
+  match moved {
+    Some(id) => {
+      match db.run("UPDATE sessions SET profile=?1 WHERE key=?2",[base_codec::json_str(id),k]) { Err(err) => return Err((500,err.message)); Ok(_) => () }
+      // (its process ran on the account left: the next starts on the one taken)
+      match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+      cancel_waiting(owner,key)
+      let now_row = match db.first("SELECT * FROM sessions WHERE key=?1",[k]) { Ok(Some(r)) => r; _ => srow }
+      resume_turn(w,s,e,db,owner,now_row,key,thread,station_drivers::GO_ON_AFTER_SPENT)
+    }
+    None => match post_session_notice(w,db,owner.data,key,if pinned { "station.notice.reassignPinned" } else { "station.notice.reassignNone" },failed=true) {
+      Err(err) => Err((500,err.message))
+      Ok(_) => Ok(())
+    }
+  }
+}
+
+// A session's jobs that are over taken off its record, their logs with them (hub.ts `DELETE /sessions/:key/jobs`,
+// jobs.ts `clearEnded`, store.ts `clearEndedJobs`): the ids gone, each told removed.
+fn clear_ended_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, events : MemberEvents, key : String) -> Result[Array[String],(Int,String)] {
+  if !session_here(db,key) { return Err((404,"unknown session " + key)) }
+  let k = base_codec::json_str(key)
+  let gone = db.tx(fn(t : sql_db::Db) -> Result[Array[(String,String)],sql_db::SqlError] {
+    let rows = t.all("SELECT id, log FROM jobs WHERE session_key = ?1 AND (state IN ('stopped', 'failed') OR (state = 'exited' AND port IS NULL))",[k])?
+    let out : Array[(String,String)] = []
+    for r in rows {
+      let id = text_column(r,"id")
+      let _ = t.run("DELETE FROM job_notices WHERE job_id = ?1",[base_codec::json_str(id)])?
+      let _ = t.run("DELETE FROM jobs WHERE id = ?1",[base_codec::json_str(id)])?
+      out.push((id,text_column(r,"log")))
+    }
+    Ok(out)
+  })
+  let gone = match gone { Ok(g) => g; Err(e) => return Err((500,e.message)) }
+  let ids : Array[String] = []
+  let told : Array[base_codec::Json] = []
+  for g in gone {
+    let (id,log) = g
+    // (its log only where the station keeps logs; the exit file the job's wrapper wrote, whole or not)
+    if log.starts_with(jobs.jobs_dir + jobs.fs.sep) { let _ = station_sys::unlink(log) }
+    let _ = station_sys::unlink(jobs.exit_file(id))
+    let _ = station_sys::unlink(jobs.exit_file(id) + ".tmp")
+    ids.push(id)
+    told.push(base_codec::json_obj([("type",base_codec::json_str("jobRemoved")),("id",base_codec::json_str(id)),("session",k)]))
+  }
+  jobs.forget(ids)
+  // (as store.ts `clearEndedJobs` tells it: the session, each job gone and the workload, once any went)
+  if ids.length() > 0 {
+    let all = [base_codec::json_obj([("type",base_codec::json_str("session")),("key",k)])]
+    for t in told { all.push(t) }
+    all.push(base_codec::json_obj([("type",base_codec::json_str("workload"))]))
+    events.changed(all)
+  }
+  Ok(ids)
+}
+
+// The sessions a restart cut off that a viewer of workspace `ws` (`home`: the station's own) sees, newest active first
+// (hub.ts `interruptedIn`): none once each is running, archived, handed away or gone. None while there are none.
+fn interrupted_in(db : sql_db::Db, owner : TurnOwner, ws : String, home : Bool) -> Option[base_codec::Json] {
+  let rows : Array[(Int64,base_codec::Json)] = []
+  for key in owner.interrupted.keys() {
+    match interrupted_row(db,key) {
+      Some(row) if sees_ws_of(sql_db::row_val(row,"ws"),ws,home) => {
+        let thread = sql_db::row_val(row,"thread")
+        let title = text_column(row,"title")
+        rows.push((int_column(row,"last_active_at"),base_codec::json_obj([("key",base_codec::json_str(key)),("thread",thread),("title",base_codec::json_str(title))])))
+      }
+      _ => ()
+    }
+  }
+  if rows.length() == 0 { return None }
+  // (newest active first: insertion, they are few)
+  for i in 1..<rows.length() {
+    let mut j = i
+    while j > 0 && rows[j-1].0 < rows[j].0 { let t = rows[j-1]; rows[j-1] = rows[j]; rows[j] = t; j = j - 1 }
+  }
+  let items : Array[base_codec::Json] = []
+  for i in 0..<rows.length() { if i < 20 { items.push(rows[i].1) } }
+  Some(base_codec::json_obj([("count",base_codec::json_int(rows.length())),("items",base_codec::json_arr(items))]))
+}
+
+// A session cut off that may still be taken up: here, idle, not archived nor handed away; its chat and name as the
+// chat list names it (its own chat's, by hand or by its agent, else the session's), "" for none.
+fn interrupted_row(db : sql_db::Db, key : String) -> Option[Map[String,base_codec::Json]] {
+  let sql = "SELECT s.ws, s.last_active_at, t.id AS thread, COALESCE(NULLIF(t.title,''), NULLIF(t.auto_title,''), s.title, '') AS title FROM sessions s LEFT JOIN threads t ON t.id = (SELECT id FROM threads WHERE home = COALESCE(NULLIF(s.conv, ''), s.key) ORDER BY id LIMIT 1) WHERE s.key=?1 AND s.running=0 AND s.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key)"
+  match db.first(sql,[base_codec::json_str(key)]) { Ok(r) => r; Err(_) => None }
+}
+
+fn sees_ws_of(row_ws : base_codec::Json, ws : String, home : Bool) -> Bool {
+  match row_ws { Str(w) => w == ws; Null => home; _ => false }
+}
+
+// The keys a person asks of (`keys`: those named, none for all) that they see among those cut off (hub.ts), newest
+// active first.
+fn interrupted_asked(db : sql_db::Db, owner : TurnOwner, body : String, ws : String, home : Bool, gone_too~ : Bool = false) -> Array[String] {
+  let wanted : Array[String] = []
+  let named = match base_codec::json_parse(if body == "" { "{}" } else { body }) {
+    Ok(j) => match prop(j,"keys") { Arr(items) => { for x in items { match x { Str(k) if k != "" => wanted.push(k); _ => () } }; true }; _ => false }
+    Err(_) => false
+  }
+  let found : Array[(Int64,String)] = []
+  for key in owner.interrupted.keys() {
+    if named && !wanted.contains(key) { continue }
+    match interrupted_row(db,key) {
+      Some(row) => if sees_ws_of(sql_db::row_val(row,"ws"),ws,home) { found.push((int_column(row,"last_active_at"),key)) }
+      // (one that can no longer be taken up is let go: by a resume whoever asks; a dismissal lets go and counts one of
+      // the asker's workspace or gone from here, hub.ts `dismissInterrupted`)
+      None => if !gone_too { let _ = owner.interrupted.remove(key) } else {
+        match db.first("SELECT ws FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+          Ok(Some(row)) if !sees_ws_of(sql_db::row_val(row,"ws"),ws,home) => ()
+          Err(_) => ()
+          _ => found.push((0L,key))
+        }
+      }
+    }
+  }
+  // (newest active first, as hub.ts `resumeInterrupted` sorts them: insertion, they are few)
+  for i in 1..<found.length() {
+    let mut j = i
+    while j > 0 && found[j-1].0 < found[j].0 { let t = found[j-1]; found[j-1] = found[j]; found[j] = t; j = j - 1 }
+  }
+  let out : Array[String] = []
+  for f in found { out.push(f.1) }
+  out
+}
+
+// Those cut off taken up again (hub.ts `resumeInterrupted`, the actor's `recover`): each goes on with RESUME_AFTER_RESTART
+// in its last turn's chat, newest active first. How many were.
+fn resume_interrupted(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, body : String, ws : String, home : Bool) -> Int {
+  let keys = interrupted_asked(db,owner,body,ws,home)
+  let mut n = 0
+  for key in keys {
+    let _ = owner.interrupted.remove(key)
+    if owner.active.contains(key) || owner.rooms.held(key) { continue }
+    let srow = match db.first("SELECT * FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => continue }
+    let thread = match db.first("SELECT thread FROM turns WHERE session_key=?1 AND thread IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",[base_codec::json_str(key)]) {
+      Ok(Some(r)) => int_column(r,"thread")
+      _ => continue
+    }
+    match resume_turn(w,s,e,db,owner,srow,key,thread,station_drivers::RESUME_AFTER_RESTART) { Ok(_) => n = n + 1; Err(_) => () }
+  }
+  if keys.length() > 0 && owner.box.try_send(Request::PublishOverview) { wake() }
+  n
+}
+
+// Those cut off let be (hub.ts `dismissInterrupted`). How many.
+fn dismiss_interrupted(db : sql_db::Db, owner : TurnOwner, body : String, ws : String, home : Bool) -> Int {
+  let keys = interrupted_asked(db,owner,body,ws,home,gone_too=true)
+  for key in keys { let _ = owner.interrupted.remove(key) }
+  if keys.length() > 0 && owner.box.try_send(Request::PublishOverview) { wake() }
+  keys.length()
+}

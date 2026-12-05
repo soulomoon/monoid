@@ -1,0 +1,349 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "url"
+
+// GET /link-preview?url= (station/src/api/routes/links.ts, links/preview.ts, links/actions-run.ts): what a web link in a
+// message is, for its preview card: a GitHub Actions run, pull request or issue as GitHub says it (through `gh` where
+// it is signed in, so private repositories too, else GitHub's public API), a video as its site's oEmbed says it
+// (YouTube, Vimeo), any other page by its title, description, icon and picture; `{kind: "none"}` when there is nothing
+// to show. Only public addresses are fetched (link_fetch.pion), and what was found is kept KEEP_MS, so a card opened
+// again shows at once. All of it runs on the wait pool, never the sessions actor.
+
+/// How long a preview is kept; a pull request's state moves, so not long.
+let KEEP_MS : Int64 = 300000L
+let KEPT : Int = 300
+/// The most of a page read for its head (it ends at `</head>`, often long before).
+let PAGE_BYTES : Int = 2097152
+/// The most an icon or avatar may be (it goes across inline).
+let ICON_BYTES : Int = 49152
+/// The most a page's picture is fetched at, and the most it goes across inline (as its thumbnail when it is bigger).
+let PICTURE_BYTES : Int = 4194304
+let PICTURE_INLINE : Int = 196608
+let GH_MOST : Int = 4194304
+
+// What was found of each link lately (`kept`), oldest first: its time and preview (None: nothing to show).
+let LINKS_KEPT : Mutex[Array[(String, Int64, Option[base_codec::Json])]] = Mutex::new([])
+
+/// The answer to GET /link-preview: 400 unless `href` is an http(s) URL of at most 4096 characters.
+pub fn link_preview_answer(w : World, stop : host_runtime::CancelToken, href : String) -> (Int, String) {
+  if !(js_json::utf16_len(href) <= 4096 && (starts_ci(href, "http://") || starts_ci(href, "https://"))) {
+    return (400, "{\"error\":\"an http(s) url is required\"}")
+  }
+  let found = match link_preview(w, stop, href, host_shim::wall_ms()) { Some(p) => p; None => base_codec::json_obj([("kind", base_codec::json_str("none"))]) }
+  (200, base_codec::json_stringify(found))
+}
+
+fn starts_ci(s : String, prefix : String) -> Bool {
+  s.length() >= prefix.length() && jscase::ascii_lower(s.slice(0, prefix.length())) == prefix
+}
+
+/// `linkPreview`: the preview of `href`, None when there is none to give (not a page, not reachable, not allowed).
+pub fn link_preview(w : World, stop : host_runtime::CancelToken, href : String, now : Int64) -> Option[base_codec::Json] {
+  let kept = LINKS_KEPT.lock()
+  for k in kept {
+    if k.0 == href && now - k.1 < KEEP_MS { let v = k.2; LINKS_KEPT.unlock(); return v }
+  }
+  LINKS_KEPT.unlock()
+  let u = match url::Url::parse(href) { Ok(u) => u; Err(_) => return None }
+  if u.scheme() != "https" && u.scheme() != "http" { return None }
+  let run = actions_run_of(u)
+  let value = find(w, stop, href, u, run)
+  // (a run's preview is not kept: it changes as it runs)
+  let fresh : Array[(String, Int64, Option[base_codec::Json])] = []
+  let list = LINKS_KEPT.lock()
+  for k in list { if k.0 != href { fresh.push(k) } }
+  if run is None { fresh.push((href, now, value)) }
+  list.clear()
+  let from = if fresh.length() > KEPT { fresh.length() - KEPT } else { 0 }
+  for i in from..<fresh.length() { list.push(fresh[i]) }
+  LINKS_KEPT.unlock()
+  value
+}
+
+fn find(w : World, stop : host_runtime::CancelToken, href : String, u : url::Url, run : Option[RunAt]) -> Option[base_codec::Json] {
+  match run {
+    Some(r) => match actions_run(w, stop, u, r) { Ok(p) => return Some(p); Err(_) => () }
+    None => ()
+  }
+  match github_item_of(u) {
+    Some((owner, repo, pull, number)) => match github(w, stop, owner, repo, pull, number, href) { Ok(p) => return Some(p); Err(_) => () }
+    None => ()
+  }
+  match oembed_of(u) {
+    Some(endpoint) => match oembed(endpoint, u) { Ok(Some(p)) => return Some(p); _ => () }
+    None => ()
+  }
+  match page(u) { Ok(p) => p; Err(_) => None }
+}
+
+// ---- GitHub ----
+
+/// `githubApi`: a GitHub API path's answer, through `gh` (signed in, private repositories too), else the public API.
+fn github_api(w : World, stop : host_runtime::CancelToken, path : String) -> Result[base_codec::Json, String] {
+  match host_upkeep::run_output(w, stop, ["gh", "api", path], LINK_TIMEOUT_MS.to_int()) {
+    Ok(out) if out.to_bytes().length() <= GH_MOST => match base_codec::json_parse(out) { Ok(j) => return Ok(j); Err(_) => () }
+    _ => ()
+  }
+  let res = match fetch_public("https://api.github.com/" + path, "application/vnd.github+json", BodyLimit::{ most: PICTURE_BYTES * 2, until_head: false })? {
+    Some(r) => r
+    None => return Err("GitHub not reached")
+  }
+  if !res.ok() { return Err("GitHub answered " + res.status.to_string()) }
+  match base_codec::json_parse(host_shim::decode_utf8_lossy_bytes(res.body)) { Ok(j) => Ok(j); Err(e) => Err(e) }
+}
+
+fn str_of(j : base_codec::Json, key : String) -> Option[String] { match base_codec::json_get(j, key) { Some(Str(s)) => Some(s); _ => None } }
+
+// `when`: an ISO time as Date.parse reads it (ms), null when it does not.
+fn when(j : base_codec::Json, key : String) -> base_codec::Json {
+  match str_of(j, key) { Some(s) => match js_json::js_parse_iso(s) { Some(ms) => ms_json(ms); None => base_codec::json_null() }; None => base_codec::json_null() }
+}
+
+// A whole number of JS's as JSON writes it (an integer, never in exponent form).
+fn ms_json(d : Double) -> base_codec::Json {
+  if d == d && d >= -9007199254740991.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d { base_codec::json_int64(d.to_int64()) } else { base_codec::json_num(d) }
+}
+
+fn digits_value(s : String) -> Double {
+  let b = s.to_bytes()
+  let mut v = 0.0
+  for i in 0..<b.length() { v = v * 10.0 + ((b[i].to_int() & 0xFF) - 48).to_double() }
+  v
+}
+
+// `count`: a finite number as given, else null.
+fn count(j : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(j, key) { Some(Num(n, r)) => base_codec::Json::Num(n, r); _ => base_codec::json_null() }
+}
+
+// `String(x ?? "")`.
+fn json_text(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    None | Some(Null) => ""
+    Some(Str(s)) => s
+    Some(Num(_, r)) if r != "" => r
+    Some(Bool(b)) => if b { "true" } else { "false" }
+    Some(other) => base_codec::json_stringify(other)
+  }
+}
+
+fn person(j : base_codec::Json) -> base_codec::Json {
+  let user = match base_codec::json_get(j, "user") { Some(v) => v; None => return base_codec::json_null() }
+  let login = match str_of(user, "login") { Some(l) => l; None => return base_codec::json_null() }
+  let fields : Array[(String, base_codec::Json)] = [("login", base_codec::json_str(login))]
+  match str_of(user, "avatar_url") {
+    Some(a) => json_field(fields, "avatar", icon_of(a + (if a.contains("?") { "&" } else { "?" }) + "s=48"))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn github(w : World, stop : host_runtime::CancelToken, owner : String, repo : String, pull : Bool, number : String, href : String) -> Result[base_codec::Json, String] {
+  let repository = owner + "/" + repo
+  let n = ms_json(digits_value(number))
+  if pull {
+    let pr = github_api(w, stop, "repos/" + repository + "/pulls/" + number)?
+    let merged = match base_codec::json_get(pr, "merged_at") { None | Some(Null) | Some(Bool(false)) => false; Some(Str("")) => false; _ => true }
+    let state = if merged { "merged" } else if str_of(pr, "state") == Some("closed") { "closed" } else if truthy(pr, "draft") { "draft" } else { "open" }
+    let checks = match base_codec::json_get(pr, "head") { Some(h) => match str_of(h, "sha") { Some(sha) => checks_of(w, stop, repository, sha); None => None }; None => None }
+    let fields : Array[(String, base_codec::Json)] = [
+      ("kind", base_codec::json_str("github_pull_request")), ("url", base_codec::json_str(href)), ("repository", base_codec::json_str(repository)),
+      ("number", n), ("title", base_codec::json_str(json_text(pr, "title"))), ("state", base_codec::json_str(state)), ("author", person(pr)),
+      ("additions", count(pr, "additions")), ("deletions", count(pr, "deletions")), ("changedFiles", count(pr, "changed_files")),
+      ("updatedAt", when(pr, "updated_at")),
+    ]
+    match checks { Some(c) => fields.push(("checks", c)); None => () }
+    return Ok(base_codec::json_obj(fields))
+  }
+  let issue = github_api(w, stop, "repos/" + repository + "/issues/" + number)?
+  let reason = str_of(issue, "state_reason")
+  let state = if str_of(issue, "state") == Some("open") { "open" } else if reason == Some("completed") { "completed" } else if reason == Some("not_planned") { "not_planned" } else { "closed" }
+  let labels : Array[base_codec::Json] = []
+  match base_codec::json_get(issue, "labels") {
+    Some(Arr(items)) => { for l in items { match str_of(l, "name") { Some(name) if labels.length() < 3 => labels.push(base_codec::json_str(name)); _ => () } } }
+    _ => ()
+  }
+  Ok(base_codec::json_obj([
+    ("kind", base_codec::json_str("github_issue")), ("url", base_codec::json_str(href)), ("repository", base_codec::json_str(repository)),
+    ("number", n), ("title", base_codec::json_str(json_text(issue, "title"))), ("state", base_codec::json_str(state)), ("author", person(issue)),
+    ("comments", count(issue, "comments")), ("labels", base_codec::json_arr(labels)), ("updatedAt", when(issue, "updated_at")),
+  ]))
+}
+
+fn truthy(j : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(j, key) { None | Some(Null) | Some(Bool(false)) | Some(Str("")) => false; Some(Num(n, _)) => n != 0.0 && n == n; _ => true }
+}
+
+/// `checksOf`: a commit's checks, counted (passed, failed, still going); None when it has none or they cannot be read.
+fn checks_of(w : World, stop : host_runtime::CancelToken, repository : String, sha : String) -> Option[base_codec::Json] {
+  let got = match github_api(w, stop, "repos/" + repository + "/commits/" + sha + "/check-runs?per_page=100") { Ok(j) => j; Err(_) => return None }
+  let runs = match base_codec::json_get(got, "check_runs") { Some(Arr(r)) if r.length() > 0 => r; _ => return None }
+  let mut passed = 0
+  let mut failed = 0
+  let mut pending = 0
+  for run in runs {
+    if str_of(run, "status") != Some("completed") { pending = pending + 1 } else {
+      match str_of(run, "conclusion") { Some("success") | Some("neutral") | Some("skipped") => passed = passed + 1; _ => failed = failed + 1 }
+    }
+  }
+  Some(base_codec::json_obj([("passed", base_codec::json_int(passed)), ("failed", base_codec::json_int(failed)), ("pending", base_codec::json_int(pending))]))
+}
+
+// ---- a GitHub Actions run (actions-run.ts) ----
+
+fn run_group(status : String, conclusion : Option[String]) -> String {
+  if status != "completed" { return if status == "in_progress" { "running" } else { "queued" } }
+  match conclusion { Some("success") => "passed"; Some("neutral") => "neutral"; Some("skipped") => "skipped"; Some("cancelled") => "cancelled"; _ => "failed" }
+}
+
+fn iso_ms(j : base_codec::Json, key : String) -> base_codec::Json {
+  match js_json::js_parse_iso(json_text(j, key)) { Some(ms) => ms_json(ms); None => base_codec::json_null() }
+}
+
+fn actions_run(w : World, stop : host_runtime::CancelToken, u : url::Url, target : RunAt) -> Result[base_codec::Json, String] {
+  let base = "repos/" + target.repository + "/actions/runs/" + target.id
+  let run = github_api(w, stop, match target.attempt { Some(a) => base + "/attempts/" + a; None => base })?
+  let sha = match str_of(run, "head_sha") { Some(s) => s; None => return Err("a run without its commit") }
+  let status = json_text(run, "status")
+  let state = match base_codec::json_get(run, "conclusion") { None | Some(Null) => status; Some(_) => json_text(run, "conclusion") }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("kind", base_codec::json_str("github_actions_run")), ("url", base_codec::json_str(u.href())), ("repository", base_codec::json_str(target.repository)),
+    ("number", count(run, "run_number")), ("workflow", base_codec::json_str(json_text(run, "name"))), ("title", base_codec::json_str(json_text(run, "display_title"))),
+    ("state", base_codec::json_str(state)), ("branch", base_codec::json_str(json_text(run, "head_branch"))),
+    ("commit", base_codec::json_str(js_json::utf16_slice(sha, 0, 7))), ("startedAt", iso_ms(run, "run_started_at")),
+  ]
+  if status == "completed" { fields.push(("finishedAt", iso_ms(run, "updated_at"))) }
+  // (the jobs of the same attempt, a page at a time; the run is shown without them where they cannot be read)
+  let attempt = match target.attempt { Some(a) => a; None => json_text(run, "run_attempt") }
+  let counts : Array[(String, base_codec::Json)] = []
+  let failed : Array[base_codec::Json] = []
+  let active : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut read = true
+  let mut p = 1
+  while true {
+    let result = match github_api(w, stop, base + "/attempts/" + attempt + "/jobs?per_page=100&page=" + p.to_string()) { Ok(r) => r; Err(_) => { read = false; break } }
+    let jobs = match base_codec::json_get(result, "jobs") { Some(Arr(j)) => j; _ => { read = false; break } }
+    for job in jobs {
+      let id = json_text(job, "id")
+      if seen.contains(id) { continue }
+      seen.set(id, true)
+      let g = run_group(json_text(job, "status"), str_of(job, "conclusion"))
+      let before = match base_codec::json_obj_get(counts, g) { Some(Num(n, _)) => n.to_int(); _ => 0 }
+      base_codec::json_obj_set(counts, g, base_codec::json_int(before + 1))
+      if g == "failed" && failed.length() < 2 { failed.push(job) }
+      if g == "running" && active.length() < 2 { active.push(job) }
+    }
+    let total = match base_codec::json_get(result, "total_count") { Some(Num(n, _)) => n; _ => 0.0 }
+    if (p * 100).to_double() >= total || jobs.length() < 100 { break }
+    p = p + 1
+  }
+  if read {
+    fields.push(("counts", base_codec::json_obj(counts)))
+    let shown : Array[base_codec::Json] = []
+    for job in failed { if shown.length() < 2 { shown.push(job_line(target, job)) } }
+    for job in active { if shown.length() < 2 { shown.push(job_line(target, job)) } }
+    fields.push(("jobs", base_codec::json_arr(shown)))
+  }
+  Ok(base_codec::json_obj(fields))
+}
+
+fn job_line(target : RunAt, job : base_codec::Json) -> base_codec::Json {
+  let done = json_text(job, "status") == "completed"
+  let mut step : Option[base_codec::Json] = None
+  match base_codec::json_get(job, "steps") {
+    Some(Arr(steps)) => {
+      for s in steps {
+        let hit = if done { run_group(json_text(s, "status"), str_of(s, "conclusion")) == "failed" } else { json_text(s, "status") == "in_progress" }
+        if hit { step = Some(s); break }
+      }
+    }
+    _ => ()
+  }
+  let link = "https://github.com/" + target.repository + "/actions/runs/" + target.id + "/job/" + json_text(job, "id")
+  let (name, at) = match step {
+    Some(s) => (json_text(s, "name"), if truthy(s, "number") { link + "#step:" + json_text(s, "number") + ":1" } else { link })
+    None => ("", link)
+  }
+  base_codec::json_obj([("name", base_codec::json_str(json_text(job, "name"))), ("step", base_codec::json_str(name)), ("url", base_codec::json_str(at))])
+}
+
+// ---- videos, by oEmbed ----
+
+fn oembed(endpoint : String, u : url::Url) -> Result[Option[base_codec::Json], String] {
+  let res = match fetch_public(endpoint, "application/json", BodyLimit::{ most: 65536, until_head: false })? { Some(r) if r.ok() => r; _ => return Ok(None) }
+  let said = match base_codec::json_parse(host_shim::decode_utf8_lossy_bytes(res.body)) { Ok(j) => j; Err(e) => return Err(e) }
+  let title = match str_of(said, "title") { Some(t) => html_text(t); None => "" }
+  if title == "" { return Ok(None) }
+  let site = match str_of(said, "provider_name") { Some(s) => html_text(s); None => "" }
+  let icon = match str_of(said, "provider_url") {
+    Some(p) => match url_joined("/favicon.ico", p) { Some(at) => icon_of(at.href()); None => return Err("Invalid URL") }
+    None => None
+  }
+  let image = match str_of(said, "thumbnail_url") { Some(t) => picture(t); None => None }
+  let fields : Array[(String, base_codec::Json)] = [("kind", base_codec::json_str("page")), ("url", base_codec::json_str(u.href())), ("title", base_codec::json_str(cut(title, 200)))]
+  if site != "" { fields.push(("site", base_codec::json_str(cut(site, 60)))) }
+  json_field(fields, "icon", icon)
+  json_field(fields, "image", image)
+  Ok(Some(base_codec::json_obj(fields)))
+}
+
+// ---- any page ----
+
+/// `fetchImage`: an image's type and bytes; None when it is not an image, or is over `most`.
+fn fetch_image(href : String, most : Int) -> Option[(String, Bytes)] {
+  let res = match fetch_public(href, "image/*", BodyLimit::{ most: most + 1, until_head: false }) { Ok(Some(r)) => r; _ => return None }
+  let kind = match res.header("content-type") { Some(t) => jscase::ascii_lower(t.split(";")[0].trim()); None => "" }
+  if !res.ok() || !kind.starts_with("image/") { return None }
+  if res.body.length() > most || res.body.length() == 0 { None } else { Some((kind, res.body)) }
+}
+
+fn data_url(kind : String, bytes : Bytes) -> String { "data:" + kind + ";base64," + base_codec::base64_encode(bytes) }
+
+/// `iconOf`: an icon or an avatar as a data: URL (it goes across inline), small ones only.
+fn icon_of(href : String) -> Option[String] {
+  match fetch_image(href, ICON_BYTES) { Some((kind, bytes)) => Some(data_url(kind, bytes)); None => None }
+}
+
+/// `inlinePicture`: picture bytes as a data: URL, themselves when small, else a boxed 720×600 thumbnail made by the
+/// shell's `image.thumb`; None when neither fits within PICTURE_INLINE.
+fn inline_picture(kind : String, bytes : Bytes) -> Option[String] {
+  let thumbed = kind == "image/jpeg" || kind == "image/jpg" || kind == "image/png" || kind == "image/webp"
+  if thumbed && bytes.length() > PICTURE_INLINE {
+    match host_native::shell_run("image.thumb", "{\"mode\":\"box\"}", Some(bytes), -1, LINK_TIMEOUT_MS.to_int()) {
+      Ok((said, small)) => match base_codec::json_parse(said) {
+        Ok(j) if !truthy(j, "skipped") && small.length() > 0 => {
+          return if small.length() > PICTURE_INLINE { None } else { Some(data_url(json_text(j, "mime"), small)) }
+        }
+        _ => ()
+      }
+      Err(_) => ()
+    }
+  }
+  if bytes.length() > PICTURE_INLINE { None } else { Some(data_url(kind, bytes)) }
+}
+
+fn picture(href : String) -> Option[String] {
+  match fetch_image(href, PICTURE_BYTES) { Some((kind, bytes)) => inline_picture(kind, bytes); None => None }
+}
+
+fn page(u : url::Url) -> Result[Option[base_codec::Json], String] {
+  let res = match fetch_public(u.href(), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", BodyLimit::{ most: PAGE_BYTES, until_head: true })? {
+    Some(r) if r.ok() => r
+    _ => return Ok(None)
+  }
+  if !jscase::ascii_lower(res.header("content-type").unwrap_or("")).contains("html") { return Ok(None) }
+  let found = head_of(host_shim::decode_utf8_lossy_bytes(res.body), if res.url != "" { res.url } else { u.href() })
+  let title = match found.title { Some(t) => t; None => return Ok(None) }
+  let icon = match found.icon { Some(i) => icon_of(i); None => None }
+  let image = match found.image { Some(i) => picture(i); None => None }
+  let fields : Array[(String, base_codec::Json)] = [("kind", base_codec::json_str("page")), ("url", base_codec::json_str(u.href())), ("title", base_codec::json_str(title))]
+  json_field(fields, "description", found.description)
+  json_field(fields, "site", found.site)
+  json_field(fields, "icon", icon)
+  json_field(fields, "image", image)
+  Ok(Some(base_codec::json_obj(fields)))
+}

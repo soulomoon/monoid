@@ -201,6 +201,8 @@ function cutShort(json: string): Record<string, J> | null {
 }
 
 
+/// A phrase whose trailing detail may be absent (`{id}` empty): said without the space left behind.
+const phrase = (key: string, args: Record<string, string | number>) => t(key, args).trim();
 const firstLine = (s: string) => (s.split(/\r?\n/).find((l) => l.trim() !== "") ?? "").trim();
 
 /// What a call's words need beyond its input: the workspace's stations' names by id, what the tasks prepared on
@@ -341,77 +343,77 @@ export function told(tool: string, input: string, known: Known = {}): string | n
       return t(`core-logic.activity.remote.${a.direction === "download" ? "download" : "upload"}`, { station, what: path || key });
     }
     if (a.action === "list") return t("core-logic.activity.remote.list", { station });
-    if (a.action === "mirrors") return `在 ${station} 上查看同步目录`;
-    if (a.action === "clean") return `在 ${station} 上清理 ${typeof a.mirror === "string" && a.mirror ? a.mirror : "同步目录"}`;
-    if (a.action === "release") return `在 ${station} 上释放 ${key || "同步目录"}`;
+    if (a.action === "mirrors") return t("core-logic.activity.remote.mirrors", { station });
+    if (a.action === "clean") return t("core-logic.activity.remote.clean", { station, what: typeof a.mirror === "string" && a.mirror ? a.mirror : t("core-logic.activity.remote.mirror") });
+    if (a.action === "release") return t("core-logic.activity.remote.release", { station, what: key || t("core-logic.activity.remote.mirror") });
     if (!["prepare", "start", "get", "log", "stop"].includes(a.action)) return null;
     const what = (a.action === "prepare" ? taskOf(a) : "") || known.tasks?.get(`${id}/${key}`) || key;
     return t(`core-logic.activity.remote.${a.action}`, { station, what });
   }
   if (name === "station_list") {
-    return typeof a.station === "string" && a.station ? `查看 station ${a.station}` : "查看 station 列表";
+    return typeof a.station === "string" && a.station ? t("core-logic.activity.station.one", { name: a.station }) : t("core-logic.activity.station.list");
   }
   if (name === "skill_read") {
     const skill = typeof a.name === "string" ? a.name : "";
     const file = typeof a.file === "string" && a.file ? ` (${a.file})` : "";
-    return skill ? `读取技能 ${skill}${file}` : "读取技能";
+    return phrase("core-logic.activity.skill.read", { skill: skill ? `${skill}${file}` : "" });
   }
   if (name === "chat_post") {
-    if (typeof a.title === "string" && a.title && typeof a.text !== "string") return `设置对话标题「${a.title}」`;
-    if (typeof a.withdraw === "string" && a.withdraw) return "撤回选项卡片";
-    if (typeof a.send === "string" && a.send) return "发送暂存回复";
+    if (typeof a.title === "string" && a.title && typeof a.text !== "string") return t("core-logic.activity.chat.title", { title: a.title });
+    if (typeof a.withdraw === "string" && a.withdraw) return t("core-logic.activity.chat.withdraw");
+    if (typeof a.send === "string" && a.send) return t("core-logic.activity.chat.sendStaged");
     return null;
   }
   if (name === "chat_read" || name === "chat_history" || name === "session_history" || name === "session_send" || name === "chat_archive" || name === "chat_leave") {
     const ref = shortChatRef(typeof a.chat === "string" ? a.chat : typeof a.to === "string" ? a.to : "", known);
-    if (name === "chat_history") return ref ? `读取对话历史 ${ref}` : "读取对话历史";
-    if (name === "chat_read") return ref ? `读取对话 ${ref}` : "读取对话";
-    if (name === "session_history") return ref ? `读取执行历史 ${ref}` : "读取执行历史";
-    if (name === "session_send") return ref ? `向 ${ref} 发送消息` : "向其他会话发送消息";
-    if (name === "chat_archive") return ref ? `归档对话 ${ref}` : "归档对话";
-    return ref ? `停止关注 ${ref}` : "停止关注对话";
+    if (name === "chat_history") return phrase("core-logic.activity.chat.history", { ref });
+    if (name === "chat_read") return phrase("core-logic.activity.chat.read", { ref });
+    if (name === "session_history") return phrase("core-logic.activity.chat.execHistory", { ref });
+    if (name === "session_send") return ref ? t("core-logic.activity.chat.sendTo", { ref }) : t("core-logic.activity.chat.sendOther");
+    if (name === "chat_archive") return phrase("core-logic.activity.chat.archive", { ref });
+    return ref ? t("core-logic.activity.chat.leaveOf", { ref }) : t("core-logic.activity.chat.leave");
   }
   if (name === "chat_list") {
-    return typeof a.query === "string" && a.query ? `查找对话「${firstLine(a.query)}」` : "查看对话列表";
+    return typeof a.query === "string" && a.query ? t("core-logic.activity.chat.find", { query: firstLine(a.query) }) : t("core-logic.activity.chat.list");
   }
   if (name === "search") {
-    return typeof a.query === "string" && a.query ? `搜索工作区「${firstLine(a.query)}」` : "搜索工作区";
+    return typeof a.query === "string" && a.query ? t("core-logic.activity.search.workspaceFor", { query: firstLine(a.query) }) : t("core-logic.activity.search.workspace");
   }
   if (name === "job_start") {
     const jname = typeof a.name === "string" && a.name ? firstLine(a.name) : typeof a.command === "string" ? commandLine(a.command) : "";
-    if (a.watch === true) return jname ? `启动监控任务 ${jname}` : "启动监控任务";
-    if (typeof a.port === "number") return jname ? `启动服务 ${jname} (:${a.port})` : `启动服务 (:${a.port})`;
-    return jname ? `启动后台任务 ${jname}` : "启动后台任务";
+    if (a.watch === true) return phrase("core-logic.activity.job.watch", { name: jname });
+    if (typeof a.port === "number") return jname ? t("core-logic.activity.job.service", { name: jname, port: a.port }) : t("core-logic.activity.job.servicePort", { port: a.port });
+    return phrase("core-logic.activity.job.start", { name: jname });
   }
-  if (name === "job_list") return "查看后台任务列表";
-  if (name === "job_log") return typeof a.id === "string" && a.id ? `查看后台任务日志 ${a.id}` : "查看后台任务日志";
-  if (name === "job_stop") return typeof a.id === "string" && a.id ? `停止后台任务 ${a.id}` : "停止后台任务";
+  if (name === "job_list") return t("core-logic.activity.job.list");
+  if (name === "job_log") return phrase("core-logic.activity.job.log", { id: typeof a.id === "string" ? a.id : "" });
+  if (name === "job_stop") return phrase("core-logic.activity.job.stop", { id: typeof a.id === "string" ? a.id : "" });
   if (name === "screen") {
-    if (a.action === "take_control") return "接管屏幕控制";
-    return typeof a.id === "string" && a.id ? `查看屏幕 ${a.id}` : "查看屏幕列表";
+    if (a.action === "take_control") return t("core-logic.activity.screen.takeControl");
+    return typeof a.id === "string" && a.id ? t("core-logic.activity.screen.view", { id: a.id }) : t("core-logic.activity.screen.list");
   }
   if (name === "browser") {
-    return typeof a.action === "string" && a.action !== "endpoint" ? `浏览器 ${a.action}` : "启动会话浏览器";
+    return typeof a.action === "string" && a.action !== "endpoint" ? t("core-logic.activity.browser.action", { action: a.action }) : t("core-logic.activity.browser.start");
   }
-  if (name === "secret_list") return "查看密钥列表";
-  if (name === "secret_describe") return typeof a.item === "string" && a.item ? `更新密钥说明 ${a.item}` : "更新密钥说明";
-  if (name === "secret_reask") return "重新请求密钥授权";
-  if (name === "secret_delete") return typeof a.item === "string" && a.item ? `申请删除密钥 ${a.item}` : "申请删除密钥";
-  if (name === "secret_cancel") return "撤回密钥申请";
-  if (name === "phone_use") return a.done === true ? "归还手机调试权限" : "请求手机调试权限";
-  if (name === "phone_send") return typeof a.path === "string" && a.path ? `发送文件到手机 ${a.path.split(/[/\\]/).filter(Boolean).pop() ?? a.path}` : "发送文件到手机";
-  if (name === "adb_devices") return "查看已连接 Android 设备";
-  if (name === "device_list") return "查看工作区设备列表";
-  if (name === "permissions") return typeof a.request === "string" && a.request ? `请求系统权限 ${a.request}` : "查看系统权限";
+  if (name === "secret_list") return t("core-logic.activity.secret.list");
+  if (name === "secret_describe") return phrase("core-logic.activity.secret.describe", { item: typeof a.item === "string" ? a.item : "" });
+  if (name === "secret_reask") return t("core-logic.activity.secret.reask");
+  if (name === "secret_delete") return phrase("core-logic.activity.secret.delete", { item: typeof a.item === "string" ? a.item : "" });
+  if (name === "secret_cancel") return t("core-logic.activity.secret.cancel");
+  if (name === "phone_use") return t(a.done === true ? "core-logic.activity.phone.return" : "core-logic.activity.phone.request");
+  if (name === "phone_send") return phrase("core-logic.activity.phone.send", { file: typeof a.path === "string" && a.path ? (a.path.split(/[/\\]/).filter(Boolean).pop() ?? a.path) : "" });
+  if (name === "adb_devices") return t("core-logic.activity.adb.devices");
+  if (name === "device_list") return t("core-logic.activity.device.list");
+  if (name === "permissions") return typeof a.request === "string" && a.request ? t("core-logic.activity.permissions.request", { request: a.request }) : t("core-logic.activity.permissions.view");
   if (name === "relays") {
-    if (a.action === "add" || a.action === "remove") return `${a.action === "add" ? "添加" : "移除"}中继 ${typeof a.url === "string" ? a.url : ""}`.trim();
-    return "查看中继列表";
+    if (a.action === "add" || a.action === "remove") return phrase(`core-logic.activity.relays.${a.action}`, { url: typeof a.url === "string" ? a.url : "" });
+    return t("core-logic.activity.relays.list");
   }
-  if (name === "workspace_limit") return typeof a.limit_gib === "number" ? `设置工作区空间上限 ${a.limit_gib} GiB` : "查看工作区空间上限";
-  if (name === "feishu_api") return typeof a.method === "string" && a.method ? `飞书 API ${a.method}` : "调用飞书 API";
+  if (name === "workspace_limit") return typeof a.limit_gib === "number" ? t("core-logic.activity.limit.set", { gib: a.limit_gib }) : t("core-logic.activity.limit.view");
+  if (name === "feishu_api") return typeof a.method === "string" && a.method ? t("core-logic.activity.feishu.api", { method: a.method }) : t("core-logic.activity.feishu.call");
   if (name === "station_tool") {
     const sub = typeof a.name === "string" ? a.name : "";
-    return a.arguments ? `调用 ${sub}`.trim() : `查看工具说明 ${sub}`.trim();
+    return phrase(a.arguments ? "core-logic.activity.tool.call" : "core-logic.activity.tool.describe", { name: sub });
   }
   if (name === "ToolSearch" || name === "search_tool") {
     if (typeof a.query === "string" && a.query.startsWith("select:")) {
@@ -419,35 +421,34 @@ export function told(tool: string, input: string, known: Known = {}): string | n
       if (names.length > 0) return t("core-logic.activity.tools", { names: names.join(t("core-logic.history.did.sep")) });
     }
     if (name === "search_tool") {
-      return typeof a.query === "string" && a.query ? `查找工具「${firstLine(a.query)}」` : "查找工具";
+      return typeof a.query === "string" && a.query ? t("core-logic.activity.tool.find", { query: firstLine(a.query) }) : t("core-logic.activity.tool.findAny");
     }
     return null;
   }
-  if (name === "mcp_list_tools") return "查看可用 MCP 工具";
+  if (name === "mcp_list_tools") return t("core-logic.activity.mcp.list");
   if (name === "manage_task") {
     const act = typeof a.Action === "string" ? a.Action : typeof a.action === "string" ? a.action : "";
-    const rawId = typeof a.TaskId === "string" ? (a.TaskId.split("/").pop() ?? a.TaskId) : "";
-    const tid = rawId ? ` ${rawId}` : "";
-    if (act === "list") return "查看后台命令列表";
-    if (act === "status") return `查看后台命令状态${tid}`;
-    if (act === "kill") return `停止后台命令${tid}`;
-    if (act === "send_input") return `向后台命令发送输入${tid}`;
+    const id = typeof a.TaskId === "string" ? (a.TaskId.split("/").pop() ?? a.TaskId) : "";
+    if (act === "list") return t("core-logic.activity.task.list");
+    if (act === "status") return phrase("core-logic.activity.task.status", { id });
+    if (act === "kill") return phrase("core-logic.activity.task.kill", { id });
+    if (act === "send_input") return phrase("core-logic.activity.task.input", { id });
   }
-  if (name === "sleep") return typeof a.seconds === "number" ? `等待 ${a.seconds} 秒` : "等待";
-  if (name === "get_output") return typeof a.job_id === "string" && a.job_id ? `读取任务输出 ${a.job_id}` : "读取任务输出";
-  if (name === "job_output") return typeof a.job_id === "string" && a.job_id ? `查看命令输出 ${a.job_id}` : "查看命令输出";
+  if (name === "sleep") return typeof a.seconds === "number" ? t("core-logic.activity.sleep.seconds", { n: a.seconds }) : t("core-logic.activity.sleep.any");
+  if (name === "get_output") return phrase("core-logic.activity.output.task", { id: typeof a.job_id === "string" ? a.job_id : "" });
+  if (name === "job_output") return phrase("core-logic.activity.output.command", { id: typeof a.job_id === "string" ? a.job_id : "" });
   if (name === "wait") {
-    const cid = typeof a.cell_id === "string" && a.cell_id ? ` #${a.cell_id}` : "";
-    return `等待命令输出${cid}`;
+    return phrase("core-logic.activity.cmd.wait", { id: typeof a.cell_id === "string" && a.cell_id ? `#${a.cell_id}` : "" });
   }
   if (name === "write_stdin") {
-    const sid = a.session_id !== undefined ? ` #${a.session_id}` : "";
+    const id = a.session_id !== undefined ? `#${a.session_id}` : "";
     const chars = typeof a.chars === "string" ? firstLine(a.chars) : "";
-    return chars ? `向命令发送输入${sid}：${chars}` : `等待命令输出${sid}`;
+    if (!chars) return phrase("core-logic.activity.cmd.wait", { id });
+    return id ? t("core-logic.activity.cmd.inputOf", { id, chars }) : t("core-logic.activity.cmd.input", { chars });
   }
   if (name === "skill") {
     const skill = typeof a.name === "string" && a.name ? a.name : typeof a.skill === "string" && a.skill ? a.skill : "";
-    return skill ? `读取技能 ${skill}` : "读取技能";
+    return phrase("core-logic.activity.skill.read", { skill });
   }
   if (name === "web__run") {
     if (Array.isArray(a.search_query) && a.search_query.length > 0) {
@@ -463,9 +464,9 @@ export function told(tool: string, input: string, known: Known = {}): string | n
     }
     return t("core-logic.activity.web.operation");
   }
-  if (name === "clock__curr_time") return "查看当前时间";
-  if (name === "list_agents") return "查看子 agent 列表";
-  if (name === "wait_agent") return "等待子 agent 完成";
+  if (name === "clock__curr_time") return t("core-logic.activity.clock.now");
+  if (name === "list_agents") return t("core-logic.activity.agent.list");
+  if (name === "wait_agent") return t("core-logic.activity.agent.wait");
   if (name === "send_message" || name === "SendMessage") {
     if (typeof a.summary === "string" && a.summary.trim() !== "") return firstLine(a.summary);
     const to = typeof a.Recipient === "string" && a.Recipient
@@ -484,32 +485,31 @@ export function told(tool: string, input: string, known: Known = {}): string | n
       : typeof a.content === "string"
       ? firstLine(a.content)
       : "";
-    const snippet = msg ? `：${msg.length > 36 ? `${msg.slice(0, 36)}…` : msg}` : "";
-    if (!to || to === "main") return `向主 agent 发送结果${snippet}`;
+    const snippet = msg ? t("core-logic.activity.snippet", { msg: msg.length > 36 ? `${msg.slice(0, 36)}…` : msg }) : "";
+    if (!to || to === "main") return t("core-logic.activity.agent.sendMain", { snippet });
     const namedTo = known.agents?.get(to) ?? (isOpaqueId(to) ? "" : to);
-    return namedTo ? `向子 agent (${namedTo}) 发送消息${snippet}` : `向子 agent 发送消息${snippet}`;
+    return namedTo ? t("core-logic.activity.agent.sendNamed", { name: namedTo, snippet }) : t("core-logic.activity.agent.send", { snippet });
   }
   if (name === "followup_task") {
-    const tname = typeof a.task_name === "string" && a.task_name ? ` ${a.task_name}` : "";
-    return `继续子 agent 任务${tname}`;
+    return phrase("core-logic.activity.agent.followup", { name: typeof a.task_name === "string" ? a.task_name : "" });
   }
   if (name === "manage_subagents" || name === "swarm" || name === "Agent" || name === "Task" || name === "spawn_agent" || name === "subagent" || name === "invoke_subagent" || name === "define_subagent") {
     if (typeof a.Action === "string") {
-      if (a.Action === "list") return "查看子 agent 列表";
-      if (a.Action === "kill") return "停止子 agent";
-      if (a.Action === "kill_all") return "停止全部子 agent";
+      if (a.Action === "list") return t("core-logic.activity.agent.list");
+      if (a.Action === "kill") return t("core-logic.activity.agent.stop");
+      if (a.Action === "kill_all") return t("core-logic.activity.agent.stopAll");
     }
     if (typeof a.action === "string") {
-      if (a.action === "status") return "查看协作 agent 状态";
-      if (a.action === "models") return "查看可用模型列表";
-      if (a.action === "add") return typeof a.name === "string" && a.name ? `添加协作 agent ${a.name}` : "添加协作 agent";
-      if (a.action === "kill") return typeof a.name === "string" && a.name ? `停止协作 agent ${a.name}` : "停止协作 agent";
-      if (a.action === "model") return typeof a.name === "string" && a.name ? `切换协作 agent 模型 ${a.name}` : "切换模型";
-      if (a.action === "title") return typeof a.title === "string" && a.title ? `设置协作标题「${firstLine(a.title)}」` : "设置协作标题";
+      if (a.action === "status") return t("core-logic.activity.team.status");
+      if (a.action === "models") return t("core-logic.activity.team.models");
+      if (a.action === "add") return phrase("core-logic.activity.team.add", { name: typeof a.name === "string" ? a.name : "" });
+      if (a.action === "kill") return phrase("core-logic.activity.team.kill", { name: typeof a.name === "string" ? a.name : "" });
+      if (a.action === "model") return typeof a.name === "string" && a.name ? t("core-logic.activity.team.model", { name: a.name }) : t("core-logic.activity.team.modelAny");
+      if (a.action === "title") return typeof a.title === "string" && a.title ? t("core-logic.activity.team.title", { title: firstLine(a.title) }) : t("core-logic.activity.team.titleAny");
     }
-    if (typeof a.Role === "string" && a.Role) return `分派子 agent：${firstLine(a.Role)}`;
-    if (typeof a.task_name === "string" && a.task_name) return `分派子 agent：${firstLine(a.task_name)}`;
-    if (typeof a.Name === "string" && a.Name && name === "define_subagent") return `定义子 agent：${firstLine(a.Name)}`;
+    if (typeof a.Role === "string" && a.Role) return t("core-logic.activity.agent.dispatch", { task: firstLine(a.Role) });
+    if (typeof a.task_name === "string" && a.task_name) return t("core-logic.activity.agent.dispatch", { task: firstLine(a.task_name) });
+    if (typeof a.Name === "string" && a.Name && name === "define_subagent") return t("core-logic.activity.agent.define", { name: firstLine(a.Name) });
   }
   return null;
 }

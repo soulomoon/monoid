@@ -1,4 +1,4 @@
-// The usage counter's reads by the MoonBit program (station/mb src/usagecount, reader `--builder usage-counter`;
+// The usage counter's reads by the reader (stillfail-pion, reader `--builder usage-counter`;
 // src/usage/counter-mb.ts) against the TypeScript reads it replaced (test/usage-counter-reference.ts): the same scenarios
 // on two stores of the same transcripts, one read by the reference, one by the program, and every usage table of both compared row by row, each value as SQLite keeps
 // it (quote(): 1 is not 1.0 is not '1'). Then the program's own life: started at its first read, let go when trimmed,
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { iso, rememberCodexRollout } from "./reference/transcript-paths.ts";
 import { packFile } from "../src/sessions/archive.ts";
 import { Store } from "../src/store/store.ts";
@@ -22,8 +22,8 @@ import { HOUR_MS } from "../src/store/profile-hours.ts";
 import { keepUsage } from "../src/usage/module.ts";
 import { testClock } from "./hub-fakes.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null && "no MoonBit reader built (station/mb/build.sh)";
+const binary = pionBinary();
+const skip = binary === null && "stillfail-pion is not built here (pion/station/scripts/build.sh)";
 
 const dirs: string[] = [];
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -174,10 +174,13 @@ test("Codex, its rollout found by its id and the one a running thread said; dsh;
   const rolloutA = join(w.data, "transcripts/codex/2026/10/06", "rollout-2026-10-06T08-00-00-rid-a.jsonl");
   const count = (total: number, input: number, cached: number, output: number) => JSON.stringify({ timestamp: at, type: "event_msg", payload: {
     type: "token_count", info: { total_token_usage: { total_tokens: total }, last_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output }, model_context_window: 272000 } } });
+  // Its Fast as its turn's thread settings say it (Codex 0.171 writes "priority" for Fast, "default" otherwise).
+  const tier = (serviceTier: string) => JSON.stringify({ timestamp: at, type: "event_msg", payload: { type: "thread_settings_applied", thread_id: "rid-a", thread_settings: { model: "gpt-6", service_tier: serviceTier } } });
   append(rolloutA, [
     JSON.stringify({ timestamp: at, type: "session_meta", payload: { id: "rid-a", cwd: join(w.data, "wa") } }),
     JSON.stringify({ timestamp: at, type: "turn_context", payload: { model: "gpt-6" } }),
-    count(100, 80, 30, 20), count(100, 80, 30, 20), count(250, 120, 100, 30),
+    tier("priority"),
+    count(100, 80, 30, 20), count(100, 80, 30, 20), tier("default"), count(250, 120, 100, 30),
   ]);
   // A running thread's rollout as it said it, in a home of its own.
   session(w, "codex-b", join(w.data, "wb"), now - 1_000, "codex", "cx");
@@ -215,8 +218,11 @@ test("Codex, its rollout found by its id and the one a running thread said; dsh;
   const all = ["codex-a", "codex-b", "dsh-a", "grok-a", "cursor-a", "devin-a", "hermes-a", "agy-a", "copilot-a"];
   w.each((s) => all.forEach((key, i) => s.startTurn(`turn-${i}`, key, "input")));
   assert.equal(await w.read(undefined, "every runtime"), 2 + 1 + 1 + 1 + 5 * 2);
-  append(rolloutA, [count(400, 200, 150, 40)]);
+  const fastOf = (id: string) => (w.mb.db.prepare("SELECT fast FROM usage WHERE id = ?").get(id) as { fast: number }).fast;
+  assert.deepEqual([fastOf("codex:rid-a:100"), fastOf("codex:rid-a:250")], [1, 0], "Codex's Fast turn counted Fast, its default one not");
+  append(rolloutA, [tier("priority"), count(400, 200, 150, 40)]);
   assert.equal(await w.read(["codex-a"], "Codex read on"), 1);
+  assert.equal(fastOf("codex:rid-a:400"), 1);
 });
 
 test("how long each call took: Claude Code's from what asked it, Codex's to its last item, a response read in two parts", { skip }, async () => {
@@ -695,7 +701,7 @@ test("there is no counter without the program: in memory, or where it was not bu
   dirs.push(data);
   const file = Store.open(join(data, "stillfail.db"), null);
   cleanup.push(() => { try { file.close(); } catch {} });
-  assert.throws(() => new UsageCounter({ store: file, config: () => ({ dataDir: data, profiles: [] }), mb: null }), /MoonBit reader/);
+  assert.throws(() => new UsageCounter({ store: file, config: () => ({ dataDir: data, profiles: [] }), mb: null }), /station.s reader/);
   // Made, it starts nothing before its first read.
   const counter = new UsageCounter({ store: file, config: () => ({ dataDir: data, profiles: [] }), mb: "/bin/true" });
   assert.equal(counter.trimIdle(), 0);

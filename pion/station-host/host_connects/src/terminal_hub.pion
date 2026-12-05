@@ -1,0 +1,796 @@
+import "base_codec"
+import "host_runtime"
+import "json"
+import "net"
+import "terminals_proto"
+
+let TERM_VIEW_MAILBOX_CAP : Int = 1024
+let TERM_VIEW_MAX_BYTES : Int = 1048576
+let TERM_VIEW_PENDING_MAX : Int = 512
+pub let MAX_TERM_PENDING_IN_BYTES : Int = 262144
+
+// Unified per-terminal inbound backpressure credit: bytes <= 262,144 and items <= 64.
+struct TermInCredit {
+  bytes : Int
+  items : Int
+}
+
+fn new_in_credit() -> Mutex[TermInCredit] {
+  Mutex::new(TermInCredit::{ bytes: 0, items: 0 })
+}
+
+fn try_reserve_in_credit(pending_in : Mutex[TermInCredit], bytes : Int, items : Int) -> Bool {
+  let c = pending_in.lock()
+  if c.bytes + bytes > MAX_TERM_PENDING_IN_BYTES || c.items + items > term_max_tx_q_items {
+    pending_in.unlock()
+    return false
+  }
+  pending_in.set(TermInCredit::{ bytes: c.bytes + bytes, items: c.items + items })
+  pending_in.unlock()
+  true
+}
+
+fn release_in_credit(pending_in : Mutex[TermInCredit], bytes : Int, items : Int) -> Unit {
+  if bytes <= 0 && items <= 0 { return }
+  let c = pending_in.lock()
+  let nb = if c.bytes > bytes { c.bytes - bytes } else { 0 }
+  let ni = if c.items > items { c.items - items } else { 0 }
+  pending_in.set(TermInCredit::{ bytes: nb, items: ni })
+  pending_in.unlock()
+}
+
+fn read_in_bytes(pending_in : Mutex[TermInCredit]) -> Int {
+  let c = pending_in.lock()
+  let b = c.bytes
+  pending_in.unlock()
+  b
+}
+
+fn reset_in_credit(pending_in : Mutex[TermInCredit]) -> Unit {
+  let _ = pending_in.lock()
+  pending_in.set(TermInCredit::{ bytes: 0, items: 0 })
+  pending_in.unlock()
+}
+
+struct TermView {
+  id : Int
+  name : String
+  read_only : Bool
+  out_box : host_runtime::Mailbox[String]
+  queued_bytes : AtomicInt
+  evict_tok : host_runtime::CancelToken
+  mut want_screen_gen : Int
+  mut shown_at : Int64
+  pending : Array[(Int64, String)]
+}
+
+struct ManagedTerminal {
+  id : String
+  workspace : String
+  by : String
+  by_email : String
+  at : Int64
+  chat : Option[String]
+  mut cwd : String
+  mut osc_tail : String
+  tx_box : host_runtime::Mailbox[RunnerTx]
+  reader_stop : host_runtime::CancelToken
+  abort_flag : AtomicInt
+  pending_in : Mutex[TermInCredit]
+  mut detached : Bool
+  mut cols : Int
+  mut rows : Int
+  mut typing_view : Int
+  mut ended : Bool
+  mut ended_code : Option[Int]
+  mut ended_signal : Option[String]
+  mut screen_inflight : Bool
+  mut screen_gen : Int
+  mut screen_req_gen : Int
+  views : Array[TermView]
+}
+
+pub enum HubCmd {
+  ReserveNew(Channel[Result[String, (Int, String)]])
+  CancelReserve(String)
+  CommitNew(String, String, String, String, String, Option[String], Int, Int, Bool, Bool, Int, Int, Int, host_runtime::Mailbox[String], AtomicInt, host_runtime::CancelToken, Channel[Result[(Int, String, Mutex[TermInCredit]), (Int, String)]])
+  Attach(String, String, String, Int, Int, Bool, Bool, Bool, host_runtime::Mailbox[String], AtomicInt, host_runtime::CancelToken, Channel[Result[(Int, String, Mutex[TermInCredit]), (Int, String)]])
+  Detach(String, Int, Channel[Unit])
+  WritePty(String, Int, String, Channel[Bool])
+  Resize(String, Int, Int, Int, Channel[Bool])
+  Control(String, Int, Bool, Bool, Int, Int, Bool, Channel[Bool])
+  EndTerminal(String, String, Channel[Bool])
+  ListTerminals(String, Channel[String])
+  SetEventsSink(TerminalEventsQueue)
+  KillAll(Channel[Int])
+  LiveCount(Channel[Int])
+  PendingInBytes(String, Channel[Int])
+  RunnerOut(String, Int64, String)
+  RunnerScreen(String, Int64, String, Int, Int)
+  RunnerScreenErr(String, String)
+  RunnerDetached(String, Channel[Unit])
+  PtyEnded(String, Option[Int], Option[String], Channel[Unit])
+}
+
+pub struct TerminalsHub {
+  cmds : Channel[HubCmd]
+}
+
+fn TerminalsHub::new() -> TerminalsHub {
+  TerminalsHub::{ cmds: Channel::new(256) }
+}
+
+fn own_str(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(s)
+  sb.to_string()
+}
+
+// Trim a runner output chunk against the byte offset already covered by a VT screen snapshot
+// (1:1 with station/src/terminals/link.ts `pastScreen`).
+fn past_screen(at : Int64, data : String, shown_at : Int64) -> Option[String] {
+  let len = data.length().to_int64()
+  let end = at + len
+  if end <= shown_at { return None }
+  if at < shown_at {
+    let skip = (shown_at - at).to_int()
+    if skip >= data.length() { return None }
+    return Some(data.slice(skip, data.length()))
+  }
+  Some(data)
+}
+
+fn view_names_of(t : ManagedTerminal) -> (base_codec::Json, Array[base_codec::Json]) {
+  let mut typing_name : Option[String] = None
+  let looking_json : Array[base_codec::Json] = []
+  for v in t.views {
+    if t.typing_view != 0 && v.id == t.typing_view {
+      typing_name = Some(v.name)
+    } else {
+      looking_json.push(base_codec::json_str(v.name))
+    }
+  }
+  let typing_val = match typing_name {
+    Some(n) => base_codec::json_str(n)
+    None => base_codec::json_null()
+  }
+  (typing_val, looking_json)
+}
+
+fn state_frame_for(t : ManagedTerminal, view_id : Int) -> String {
+  let types = t.typing_view != 0 && t.typing_view == view_id
+  let (typing_val, looking_json) = view_names_of(t)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(t.id)),
+    ("types", base_codec::json_bool(types)),
+    ("typing", typing_val),
+    ("looking", base_codec::json_arr(looking_json)),
+    ("cols", base_codec::json_int(t.cols)),
+    ("rows", base_codec::json_int(t.rows)),
+    ("cwd", base_codec::json_str(t.cwd)),
+    ("inband", base_codec::json_bool(true)),
+  ]
+  if t.ended {
+    let ended = terminals_proto::TerminalEnded::{ code: t.ended_code, signal: t.ended_signal }
+    fields.push(("ended", ended.to_json_value()))
+  }
+  encode_terminal_frame(TERM_KIND_STATE, base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+// Single source of truth for GET /admin/api/terminals and SSE `terminals` events
+// (1:1 with `station/src/terminals/terminals.ts:105-109` & `client/core-ts/src/terminals.ts:221-225`).
+fn terminal_shown_json(t : ManagedTerminal) -> base_codec::Json {
+  let (typing_val, looking_json) = view_names_of(t)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(t.id)), ("by", base_codec::json_str(t.by)), ("at", base_codec::json_int64(t.at)),
+    ("cwd", base_codec::json_str(t.cwd)), ("cols", base_codec::json_int(t.cols)), ("rows", base_codec::json_int(t.rows)),
+    ("typing", typing_val), ("looking", base_codec::json_arr(looking_json)), ("active", base_codec::json_bool(!t.ended && !t.detached)),
+  ]
+  if t.by_email != "" { fields.push(("byEmail", base_codec::json_str(t.by_email))) }
+  match t.chat { Some(c) if c != "" => fields.push(("chat", base_codec::json_str(c))), _ => () }
+  if t.ended { fields.push(("ended", terminals_proto::TerminalEnded::{ code: t.ended_code, signal: t.ended_signal }.to_json_value())) }
+  base_codec::json_obj(fields)
+}
+
+fn terminals_list_json_for_ws(terms : Map[String, ManagedTerminal], workspace : String) -> String {
+  let arr : Array[base_codec::Json] = []
+  for k in terms.keys() {
+    match terms.get(k) { Some(t) if !t.detached && t.workspace == workspace => arr.push(terminal_shown_json(t)), _ => () }
+  }
+  base_codec::json_stringify(base_codec::json_obj([("terminals", base_codec::json_arr(arr))]))
+}
+
+fn notify_terminals_changed(terms : Map[String, ManagedTerminal], events_sink : Option[TerminalEventsQueue], workspace : String) -> Unit {
+  match events_sink {
+    Some(q) if workspace != "" => q.push(workspace, terminals_list_json_for_ws(terms, workspace))
+    _ => ()
+  }
+}
+
+// Non-blocking delivery: if a slow viewer's bounded mailbox is full, immediately cancel its
+// dedicated eviction token and stop its mailbox so it wakes and detaches even if client_overflow
+// has paused OutMail read interest.
+fn evict_view(v : TermView) -> Unit {
+  host_runtime::cancel(v.evict_tok)
+  v.out_box.stop()
+}
+
+fn send_view_nb(v : TermView, frame : String) -> Unit {
+  let n = frame.length()
+  if n > 0 && v.queued_bytes.load() + n > TERM_VIEW_MAX_BYTES {
+    evict_view(v)
+    return
+  }
+  if !v.out_box.try_send(frame) {
+    evict_view(v)
+    return
+  }
+  if n > 0 {
+    let _ = v.queued_bytes.fetch_add(n)
+  }
+}
+
+fn broadcast_state(t : ManagedTerminal, skip_view : Int = -1) -> Unit {
+  for v in t.views {
+    if v.id != skip_view {
+      send_view_nb(v, state_frame_for(t, v.id))
+    }
+  }
+}
+
+// Zero-blocking Hub -> runner enqueue: if the runner mailbox is full or closed, immediately
+// abort the wedged runner so the Hub actor never stalls on a single misbehaving terminal.
+fn send_runner_tx(t : ManagedTerminal, msg : RunnerTx) -> Bool {
+  if t.ended || t.detached { return false }
+  if t.tx_box.try_send(move msg) { return true }
+  t.abort_flag.store(1)
+  host_runtime::cancel(t.reader_stop)
+  t.tx_box.stop()
+  false
+}
+
+fn bump_screen_gen_and_resize(t : ManagedTerminal, cols : Int, rows : Int, credit_items : Int) -> Bool {
+  t.cols = cols
+  t.rows = rows
+  t.screen_gen += 1
+  send_runner_tx(t, RunnerTx::Resize(cols, rows, credit_items))
+}
+
+// Epoch-tracked screen refresh: preserves `v.pending` across back-to-back RESIZEs while a
+// `screen` request is already in flight, and re-requests once the stale snapshot returns.
+fn request_screen_for(t : ManagedTerminal, v : TermView) -> Unit {
+  if t.ended || t.detached { return }
+  if v.want_screen_gen < 0 {
+    v.pending.clear()
+  }
+  v.want_screen_gen = t.screen_gen
+  if !t.screen_inflight {
+    t.screen_inflight = true
+    t.screen_req_gen = t.screen_gen
+    if !send_runner_tx(t, RunnerTx::Screen) {
+      t.screen_inflight = false
+      v.want_screen_gen = -1
+    }
+  }
+}
+
+fn refresh_other_screens(t : ManagedTerminal, skip_view : Int) -> Unit {
+  for v in t.views {
+    if v.id != skip_view {
+      request_screen_for(t, v)
+    }
+  }
+}
+
+fn drop_terminal_entry(
+  data_dir : String,
+  terms : Map[String, ManagedTerminal],
+  term_id : String,
+) -> Unit {
+  let _ = terms.remove(term_id)
+  remove_terminal_meta(data_dir, term_id)
+}
+
+fn count_live_terminals(terms : Map[String, ManagedTerminal]) -> Int {
+  let mut live_count = 0
+  for k in terms.keys() {
+    match terms.get(k) {
+      Some(t) if !t.ended => { live_count += 1 }
+      _ => ()
+    }
+  }
+  live_count
+}
+
+fn spawn_runner_io(
+  w : World,
+  s : Scope,
+  cmds : Channel[HubCmd],
+  r_stop : host_runtime::CancelToken,
+  abort_flag : AtomicInt,
+  pending_in : Mutex[TermInCredit],
+  id : String,
+  sock_fd : Int,
+  runner_pid : Int,
+  tx_box : host_runtime::Mailbox[RunnerTx],
+) -> Unit {
+  let r_id = own_str(id)
+  spawn(s, fn() -> Unit {
+    run_term_runner_io(w, cmds, r_stop, abort_flag, pending_in, r_id, sock_fd, runner_pid, tx_box)
+  })
+}
+
+fn run_terminals_hub_pump(
+  w : World,
+  hub_cmds : Channel[HubCmd],
+  data_dir : String,
+  _connects_box : host_runtime::Mailbox[ConnectsCmd],
+  hub_ready : Channel[Unit],
+  open : AtomicInt,
+) -> Unit {
+  let terms : Map[String, ManagedTerminal] = Map::new()
+  let reserved : Map[String, Bool] = Map::new()
+  let mut events_sink : Option[TerminalEventsQueue] = None
+  let mut next_view = 1
+  scope(w, fn(s : Scope) -> Unit {
+    // Re-adopt live runners that survived a station restart / handover.
+    let adopted = adopt_live_runners(data_dir)
+    for ar in adopted {
+      let box_res : Result[host_runtime::Mailbox[RunnerTx], String] = host_runtime::Mailbox::new(256)
+      let tx_box = match box_res {
+        Ok(b) => b
+        Err(_) => {
+          let _ = hc_terminal_close(ar.sock_fd)
+          continue
+        }
+      }
+      let r_stop = host_runtime::CancelToken::new()
+      let abort_flag = AtomicInt::new(0)
+      let pending_in = new_in_credit()
+      let t = ManagedTerminal::{
+        id: own_str(ar.id),
+        workspace: own_str(ar.workspace),
+        by: own_str(ar.by),
+        by_email: own_str(ar.by_email),
+        at: ar.at,
+        chat: match ar.chat { Some(c) => Some(own_str(c)); None => None },
+        cwd: own_str(ar.cwd),
+        osc_tail: "",
+        tx_box: tx_box,
+        reader_stop: r_stop,
+        abort_flag: abort_flag,
+        pending_in: pending_in,
+        detached: false,
+        cols: ar.cols,
+        rows: ar.rows,
+        typing_view: 0,
+        ended: false,
+        ended_code: None,
+        ended_signal: None,
+        screen_inflight: false,
+        screen_gen: 0,
+        screen_req_gen: 0,
+        views: [],
+      }
+      terms.set(ar.id, t)
+      spawn_runner_io(w, s, hub_cmds, r_stop, abort_flag, pending_in, ar.id, ar.sock_fd, ar.runner_pid, tx_box)
+    }
+    let _ = hub_ready.send(())
+
+    while true {
+      // (what keeps a serverless station awake, terminals/module.ts `busy`: read by the sessions actor)
+      open.store(count_live_terminals(terms))
+      match hub_cmds.recv() {
+        None => {
+          for k in terms.keys() {
+            match terms.get(k) {
+              Some(t) => host_runtime::cancel(t.reader_stop)
+              None => ()
+            }
+          }
+          break
+        }
+        Some(cmd) => match cmd {
+          HubCmd::ReserveNew(reply) => {
+            let live_count = count_live_terminals(terms) + reserved.length()
+            if live_count >= TERM_MOST {
+              let _ = reply.send(Err((429, "a station keeps 16 terminals at most: end one first")))
+            } else {
+              let mut picked = ""
+              let mut rng_err = ""
+              for _ in 0..<8 {
+                match random_hex_result(8) {
+                  Ok(hex) => {
+                    let cand = "term-" + hex
+                    if !terms.contains(cand) && !reserved.contains(cand) {
+                      picked = cand
+                      break
+                    }
+                  }
+                  Err(e) => {
+                    rng_err = e
+                    break
+                  }
+                }
+              }
+              if picked == "" {
+                let msg = if rng_err != "" { rng_err } else { "cannot allocate unique terminal id" }
+                let _ = reply.send(Err((503, msg)))
+              } else {
+                reserved.set(picked, true)
+                let _ = reply.send(Ok(own_str(picked)))
+              }
+            }
+          }
+          HubCmd::CancelReserve(id) => {
+            let _ = reserved.remove(id)
+          }
+          HubCmd::CommitNew(id, workspace, by, by_email, cwd, chat, cols, rows, ask_control, read_only, sock_fd, runner_pid, pty_pgid, out_box, queued_bytes, evict_tok, reply) => {
+            let _ = reserved.remove(id)
+            let created_at = hc_wall_ms()
+            match save_terminal_meta(data_dir, id, workspace, by, by_email, cwd, chat, created_at) {
+              Err(e) => {
+                let sent_kill = runner_send_kill(sock_fd)
+                let _ = hc_terminal_close(sock_fd)
+                if !sent_kill { kill_spawned_runner(runner_pid, pty_pgid) }
+                let _ = reply.send(Err((503, e)))
+              }
+              Ok(()) => {
+                let box_res : Result[host_runtime::Mailbox[RunnerTx], String] = host_runtime::Mailbox::new(256)
+                match box_res {
+                  Err(e) => {
+                    remove_terminal_meta(data_dir, id)
+                    let sent_kill = runner_send_kill(sock_fd)
+                    let _ = hc_terminal_close(sock_fd)
+                    if !sent_kill { kill_spawned_runner(runner_pid, pty_pgid) }
+                    let _ = reply.send(Err((503, e)))
+                  }
+                  Ok(tx_box) => {
+                    let view_id = next_view
+                    next_view += 1
+                    let types = ask_control && !read_only
+                    let view = TermView::{
+                      id: view_id,
+                      name: own_str(by),
+                      read_only: read_only,
+                      out_box: out_box,
+                      queued_bytes: queued_bytes,
+                      evict_tok: evict_tok,
+                      want_screen_gen: -1,
+                      shown_at: 0L,
+                      pending: [],
+                    }
+                    let r_stop = host_runtime::CancelToken::new()
+                    let abort_flag = AtomicInt::new(0)
+                    let pending_in = new_in_credit()
+                    let t = ManagedTerminal::{
+                      id: own_str(id),
+                      workspace: own_str(workspace),
+                      by: own_str(by),
+                      by_email: own_str(by_email),
+                      at: created_at,
+                      chat: match chat { Some(c) => Some(own_str(c)); None => None },
+                      cwd: own_str(cwd),
+                      osc_tail: "",
+                      tx_box: tx_box,
+                      reader_stop: r_stop,
+                      abort_flag: abort_flag,
+                      pending_in: pending_in,
+                      detached: false,
+                      cols: cols,
+                      rows: rows,
+                      typing_view: if types { view_id } else { 0 },
+                      ended: false,
+                      ended_code: None,
+                      ended_signal: None,
+                      screen_inflight: false,
+                      screen_gen: 0,
+                      screen_req_gen: 0,
+                      views: [view],
+                    }
+                    let init_state = state_frame_for(t, view_id)
+                    let ws_key = own_str(workspace)
+                    terms.set(id, t)
+                    notify_terminals_changed(terms, events_sink, ws_key)
+                    let _ = reply.send(Ok((view_id, init_state, pending_in)))
+                    spawn_runner_io(w, s, hub_cmds, r_stop, abort_flag, pending_in, id, sock_fd, runner_pid, tx_box)
+                  }
+                }
+              }
+            }
+          }
+          HubCmd::Attach(term_id, workspace, viewer_name, cols, rows, ask_control, ask_taken, read_only, out_box, queued_bytes, evict_tok, reply) => {
+            match terms.get(term_id) {
+              Some(t) if !t.detached && !t.ended && t.workspace == workspace => {
+                let view_id = next_view
+                next_view += 1
+                let types = !read_only && ask_control && (ask_taken || t.typing_view == 0)
+                let new_view = TermView::{
+                  id: view_id,
+                  name: own_str(viewer_name),
+                  read_only: read_only,
+                  out_box: out_box,
+                  queued_bytes: queued_bytes,
+                  evict_tok: evict_tok,
+                  want_screen_gen: -1,
+                  shown_at: 0L,
+                  pending: [],
+                }
+                t.views.push(new_view)
+                let mut resized = false
+                if types {
+                  t.typing_view = view_id
+                  resized = cols != t.cols || rows != t.rows
+                  let _ = bump_screen_gen_and_resize(t, cols, rows, 0)
+                }
+                let init_state = state_frame_for(t, view_id)
+                broadcast_state(t, skip_view=view_id)
+                if resized {
+                  refresh_other_screens(t, view_id)
+                }
+                request_screen_for(t, new_view)
+                notify_terminals_changed(terms, events_sink, t.workspace)
+                let _ = reply.send(Ok((view_id, init_state, t.pending_in)))
+              }
+              _ => {
+                let _ = reply.send(Err((404, "no such terminal: it ended, or the station was set up anew")))
+              }
+            }
+          }
+          HubCmd::Detach(term_id, view_id, reply) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                let kept : Array[TermView] = []
+                for v in t.views { if v.id != view_id { kept.push(v) } }
+                t.views.clear()
+                for v in kept { t.views.push(v) }
+                if t.typing_view == view_id { t.typing_view = 0 }
+                let ws_key = t.workspace
+                if t.ended && t.views.length() == 0 {
+                  drop_terminal_entry(data_dir, terms, term_id)
+                } else if t.detached && t.views.length() == 0 {
+                  // Control socket detached while runner stays alive: drop in-memory entry
+                  // without deleting `<data>/run/terminals/<id>.json` so re-adoption works.
+                  let _ = terms.remove(term_id)
+                } else {
+                  broadcast_state(t)
+                }
+                notify_terminals_changed(terms, events_sink, ws_key)
+              }
+              None => ()
+            }
+            let _ = reply.send(())
+          }
+          HubCmd::WritePty(term_id, view_id, data, reply) => {
+            // Caller already atomically reserved `data.length()` in `t.pending_in` before sending.
+            let ok = match terms.get(term_id) {
+              Some(t) if !t.ended && !t.detached && t.typing_view == view_id => {
+                send_runner_tx(t, RunnerTx::Write(own_str(data)))
+              }
+              _ => false
+            }
+            let _ = reply.send(ok)
+          }
+          HubCmd::Resize(term_id, view_id, cols, rows, ack) => {
+            let sent = match terms.get(term_id) {
+              Some(t) if !t.ended && !t.detached && t.typing_view == view_id => {
+                let changed = cols != t.cols || rows != t.rows
+                let ok = bump_screen_gen_and_resize(t, cols, rows, 1)
+                broadcast_state(t)
+                if changed {
+                  refresh_other_screens(t, view_id)
+                  notify_terminals_changed(terms, events_sink, t.workspace)
+                }
+                ok
+              }
+              _ => false
+            }
+            let _ = ack.send(sent)
+          }
+          HubCmd::Control(term_id, view_id, want_ctrl, want_taken, opt_cols, opt_rows, read_only, ack) => {
+            let mut sent_resize = false
+            match terms.get(term_id) {
+              Some(t) => {
+                if !want_ctrl && t.typing_view == view_id {
+                  t.typing_view = 0
+                  broadcast_state(t)
+                  notify_terminals_changed(terms, events_sink, t.workspace)
+                } else if want_ctrl && !read_only && (want_taken || t.typing_view == 0 || t.typing_view == view_id) {
+                  t.typing_view = view_id
+                  let mut resized = false
+                  if valid_terminal_size(opt_cols, opt_rows) && (opt_cols != t.cols || opt_rows != t.rows) {
+                    sent_resize = bump_screen_gen_and_resize(t, opt_cols, opt_rows, 1)
+                    resized = true
+                  }
+                  broadcast_state(t)
+                  if resized {
+                    refresh_other_screens(t, view_id)
+                  }
+                  notify_terminals_changed(terms, events_sink, t.workspace)
+                }
+              }
+              None => ()
+            }
+            let _ = ack.send(sent_resize)
+          }
+          HubCmd::EndTerminal(term_id, workspace, reply) => {
+            let ok = match terms.get(term_id) {
+              Some(t) if t.workspace == workspace && !t.ended && !t.detached => {
+                send_runner_tx(t, RunnerTx::Kill)
+              }
+              Some(t) if t.workspace == workspace && t.ended => {
+                drop_terminal_entry(data_dir, terms, term_id)
+                notify_terminals_changed(terms, events_sink, workspace)
+                true
+              }
+              _ => false
+            }
+            let _ = reply.send(ok)
+          }
+          HubCmd::ListTerminals(workspace, reply) => {
+            let _ = reply.send(terminals_list_json_for_ws(terms, workspace))
+          }
+          HubCmd::SetEventsSink(sink) => {
+            events_sink = Some(sink)
+          }
+          HubCmd::KillAll(reply) => {
+            let mut killed = 0
+            for k in terms.keys() {
+              match terms.get(k) {
+                Some(t) if !t.ended && !t.detached => {
+                  let _ = send_runner_tx(t, RunnerTx::Kill)
+                  killed += 1
+                }
+                _ => ()
+              }
+            }
+            let _ = reply.send(killed)
+          }
+          HubCmd::LiveCount(reply) => {
+            let _ = reply.send(count_live_terminals(terms))
+          }
+          HubCmd::PendingInBytes(term_id, reply) => {
+            let n = match terms.get(term_id) {
+              Some(t) => read_in_bytes(t.pending_in)
+              None => 0
+            }
+            let _ = reply.send(n)
+          }
+          HubCmd::RunnerOut(term_id, at, data) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                let (parsed_cwd, next_tail) = parse_osc_cwd(t.osc_tail + data)
+                t.osc_tail = next_tail
+                match parsed_cwd {
+                  Some(new_cwd) if new_cwd != t.cwd => {
+                    t.cwd = own_str(new_cwd)
+                    let _ = save_terminal_meta(data_dir, t.id, t.workspace, t.by, t.by_email, t.cwd, t.chat, t.at)
+                    broadcast_state(t)
+                    notify_terminals_changed(terms, events_sink, t.workspace)
+                  }
+                  _ => ()
+                }
+                for v in t.views {
+                  if v.want_screen_gen >= 0 {
+                    if v.pending.length() >= TERM_VIEW_PENDING_MAX {
+                      evict_view(v)
+                    } else {
+                      v.pending.push((at, data))
+                    }
+                  } else {
+                    match past_screen(at, data, v.shown_at) {
+                      Some(chunk) if chunk.length() > 0 => {
+                        send_view_nb(v, encode_terminal_frame(TERM_KIND_OUT, chunk))
+                      }
+                      _ => ()
+                    }
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          HubCmd::RunnerScreen(term_id, at, data, cols, rows) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                t.screen_inflight = false
+                let resp_gen = t.screen_req_gen
+                // Sync actual PTY geometry from runner's screen snapshot (1:1 with
+                // `station/src/terminals/terminals.ts:269-272`), e.g. after station restart.
+                if resp_gen == t.screen_gen && valid_terminal_size(cols, rows) && (cols != t.cols || rows != t.rows) {
+                  t.cols = cols
+                  t.rows = rows
+                  broadcast_state(t)
+                  notify_terminals_changed(terms, events_sink, t.workspace)
+                }
+                let mut need_more = false
+                for v in t.views {
+                  if v.want_screen_gen >= 0 {
+                    if v.want_screen_gen <= resp_gen {
+                      v.want_screen_gen = -1
+                      v.shown_at = at
+                      send_view_nb(v, encode_terminal_frame(TERM_KIND_SCREEN, data))
+                      for item in v.pending {
+                        let (p_at, p_data) = item
+                        match past_screen(p_at, p_data, at) {
+                          Some(chunk) if chunk.length() > 0 => {
+                            send_view_nb(v, encode_terminal_frame(TERM_KIND_OUT, chunk))
+                          }
+                          _ => ()
+                        }
+                      }
+                      v.pending.clear()
+                    } else {
+                      need_more = true
+                    }
+                  }
+                }
+                if need_more && !t.ended && !t.detached {
+                  t.screen_inflight = true
+                  t.screen_req_gen = t.screen_gen
+                  if !send_runner_tx(t, RunnerTx::Screen) {
+                    t.screen_inflight = false
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          HubCmd::RunnerScreenErr(term_id, _err) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                t.screen_inflight = false
+                for v in t.views {
+                  if v.want_screen_gen >= 0 {
+                    v.want_screen_gen = -1
+                    for item in v.pending {
+                      let (_, p_data) = item
+                      if p_data.length() > 0 {
+                        send_view_nb(v, encode_terminal_frame(TERM_KIND_OUT, p_data))
+                      }
+                    }
+                    v.pending.clear()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          HubCmd::RunnerDetached(term_id, ack) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                let ws_key = t.workspace
+                t.detached = true
+                for v in t.views { send_view_nb(v, "") }
+                if t.views.length() == 0 {
+                  let _ = terms.remove(term_id)
+                }
+                notify_terminals_changed(terms, events_sink, ws_key)
+              }
+              None => ()
+            }
+            let _ = ack.send(())
+          }
+          HubCmd::PtyEnded(term_id, exit_code, exit_signal, ack) => {
+            match terms.get(term_id) {
+              Some(t) => {
+                let ws_key = t.workspace
+                t.ended = true
+                t.ended_code = exit_code
+                t.ended_signal = exit_signal
+                broadcast_state(t)
+                for v in t.views { send_view_nb(v, "") }
+                if t.views.length() == 0 {
+                  drop_terminal_entry(data_dir, terms, term_id)
+                }
+                notify_terminals_changed(terms, events_sink, ws_key)
+              }
+              None => ()
+            }
+            let _ = ack.send(())
+          }
+        }
+      }
+    }
+  })
+}

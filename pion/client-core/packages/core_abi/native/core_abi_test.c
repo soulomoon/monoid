@@ -30,6 +30,7 @@ typedef void (*mb_core_driver_start_fn)(const char *, const char *, int, void *)
 typedef void (*mb_core_driver_send_fn)(const char *, size_t, const uint8_t *, size_t, void *);
 typedef void (*mb_core_driver_stop_fn)(void *);
 typedef int (*mb_core_driver_screen_ack_fn)(double, double, void *);
+typedef int (*mb_core_driver_screen_ack_wait_fn)(double, double, uint32_t, void *);
 typedef int (*mb_core_driver_screen_input_fn)(double, const uint8_t *, size_t, void *);
 
 typedef struct mb_core_driver {
@@ -42,6 +43,7 @@ typedef struct mb_core_driver {
 } mb_core_driver_t;
 
 extern void mb_core_register_driver(const mb_core_driver_t *driver);
+extern void mb_core_register_screen_ack_wait(mb_core_driver_screen_ack_wait_fn on_screen_ack_wait, void *user_ctx);
 extern int mb_core_emit(const char *json, size_t len, const uint8_t *bytes, size_t blen);
 extern int mb_core_deliver_media(
     uint64_t call,
@@ -61,6 +63,7 @@ static void (*const k_chk_start)(const char *, const char *, int, mb_core_messag
 static void (*const k_chk_send)(const char *, size_t, const uint8_t *, size_t) = mb_core_send;
 static void (*const k_chk_stop)(void) = mb_core_stop;
 static int (*const k_chk_ack)(double, double) = mb_core_screen_ack;
+static int (*const k_chk_ack_wait)(double, double, uint32_t) = mb_core_screen_ack_wait;
 static int (*const k_chk_input)(double, const uint8_t *, size_t) = mb_core_screen_input;
 static void (*const k_chk_media)(mb_core_media_fn) = mb_core_route_media;
 
@@ -78,6 +81,9 @@ typedef struct test_state {
     _Atomic int post_stop_callbacks;
     double last_ack_call;
     double last_ack_ts;
+    double last_ack_wait_call;
+    double last_ack_wait_ts;
+    uint32_t last_ack_wait_us;
     size_t last_input_len;
     uint64_t last_media_seq;
 } test_state_t;
@@ -111,6 +117,14 @@ static int drv_screen_ack(double call, double ts, void *u) {
     test_state_t *st = (test_state_t *)u;
     st->last_ack_call = call;
     st->last_ack_ts = ts;
+    return 1;
+}
+
+static int drv_screen_ack_wait(double call, double ts, uint32_t wait_us, void *u) {
+    test_state_t *st = (test_state_t *)u;
+    st->last_ack_wait_call = call;
+    st->last_ack_wait_ts = ts;
+    st->last_ack_wait_us = wait_us;
     return 1;
 }
 
@@ -988,6 +1002,7 @@ int main(void) {
     (void)k_chk_send;
     (void)k_chk_stop;
     (void)k_chk_ack;
+    (void)k_chk_ack_wait;
     (void)k_chk_input;
     (void)k_chk_media;
 
@@ -1033,9 +1048,20 @@ int main(void) {
     assert(g_st.received_count == 201);
     assert(g_st.binary_count == 100);
 
-    // 2. screen_ack, screen_input, route_media
+    // 2. screen_ack, screen_ack_wait (fallback + dedicated hook), screen_input, route_media
     assert(mb_core_screen_ack(42.0, 9001.0) == 1);
     assert(g_st.last_ack_call == 42.0 && g_st.last_ack_ts == 9001.0);
+    // Unregistered wait hook falls back to on_screen_ack
+    assert(mb_core_screen_ack_wait(43.0, 9002.0, 1234u) == 1);
+    assert(g_st.last_ack_call == 43.0 && g_st.last_ack_ts == 9002.0 && g_st.last_ack_wait_us == 0u);
+    // Registered wait hook forwards wait_us directly
+    mb_core_register_screen_ack_wait(drv_screen_ack_wait, &g_st);
+    assert(mb_core_screen_ack_wait(44.0, 9003.0, 5678u) == 1);
+    assert(g_st.last_ack_wait_call == 44.0 && g_st.last_ack_wait_ts == 9003.0 && g_st.last_ack_wait_us == 5678u);
+    // Clearing driver symmetrically clears g_screen_ack_wait too
+    mb_core_register_driver(NULL);
+    assert(mb_core_screen_ack_wait(45.0, 9004.0, 9999u) == 0);
+    mb_core_register_driver(&drv);
 
     static const uint8_t inp[] = "{\"type\":\"key\",\"code\":\"Enter\"}";
     assert(mb_core_screen_input(42.0, inp, sizeof(inp) - 1) == 1);

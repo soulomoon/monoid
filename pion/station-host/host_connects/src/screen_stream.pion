@@ -1,0 +1,164 @@
+import "js_json"
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "station_common"
+import "station_sys"
+
+fn SocketStream::input(self : SocketStream, state : ScreenInput, pipe : ScreenCapture, view : Option[ScreenView]) -> Result[Bool,String] {
+  let mut keyframe = false
+  while self.received.length() >= 5 {
+    let data = self.received.to_bytes()
+    let kind = data[0].to_int()
+    let count = screen_u32(data,1)
+    if count > 65536L { return Err("oversized screen input") }
+    let end = count.to_int()+5
+    if data.length() < end { break }
+    let payload = self.received.slice(5,end)
+    self.received = self.received.slice(end,self.received.length())
+    if kind == 16 {
+      if let Some(reader) = view {
+        if reader.control.load() == 1 && reader.ended.load() == 0 { state.receive(pipe,payload)? }
+      }
+    }
+    if kind == 18 && count == 0L { keyframe = true }
+  }
+  Ok(keyframe)
+}
+
+fn screen_control(view : Option[ScreenView]) -> Bool {
+  match view { Some(v) => v.control.load() == 1; None => false }
+}
+
+fn screen_state(views : ScreenViews, capture : ScreenCapture, view : Option[ScreenView]) -> String {
+  let fields = views.people(capture.screen)
+  fields.push(("title",base_codec::json_str(capture.title)))
+  if capture.address != "" {
+    if let Some(site) = site_of_browser_url(capture.address) { fields.push(input_word("site",site)) }
+    // The address belongs to the open view. A longer URL still has a site.
+    if js_json::utf16_len(capture.address) <= 2048 {
+      fields.push(("address",base_codec::json_str(capture.address)))
+    }
+    if capture.owner == "" {
+      fields.push(("userTab",base_codec::json_bool(true)))
+      fields.push(("openUrl",base_codec::json_bool(true)))
+    }
+  }
+  if capture.owner != "" { fields.push(("openedBy",base_codec::json_str(capture.owner))) }
+  if capture.farview { fields.push(("farview",base_codec::json_bool(true))) }
+  fields.push(("control",base_codec::json_bool(screen_control(view))))
+  if let Some(v) = view {
+    let by = views.changed_by(v.id)
+    if by != "" { fields.push(("takenBy",base_codec::json_str(by))) }
+  }
+  screen_packet(3,base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+fn screen_ended(reason : String) -> String {
+  screen_packet(3,base_codec::json_stringify(base_codec::json_obj([("ended",base_codec::json_str(reason))])))
+}
+
+fn screen_failure(link : SocketStream, w : World, status : Int, message : String) -> Result[Unit,String] {
+  let body = base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(message))]))
+  link.write(w,"{\"status\":"+status.to_string()+",\"headers\":{\"content-type\":\"application/json\"}}\n"+body)
+}
+
+pub fn screen_stream_loop(w : World, link : SocketStream, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, first : ScreenVideo, ms : Int, words : host_upkeep::Words) -> Result[Unit,String] {
+  let input = ScreenInput::new()
+  let version = views.version()
+  let driving = screen_control(view)
+  link.write(w,screen_state(views,pipe,view)+screen_packet(1,first.config)+screen_packet(2,first.payload))?
+  let result = screen_frames_loop(w,link,views,view,pipe,input,version,driving,first.config,ms,words)
+  if pipe.screen == "desktop" { input.release_helper(pipe) } else { input.release(pipe) }
+  result
+}
+
+fn screen_frames_loop(w : World, link : SocketStream, views : ScreenViews, view : Option[ScreenView], pipe : ScreenCapture, input : ScreenInput, first_version : Int, first_driving : Bool, first_config : String, ms : Int, words : host_upkeep::Words) -> Result[Unit,String] {
+  let mut version = first_version
+  let mut driving = first_driving
+  let mut config = first_config
+  while !link.eof && !host_runtime::cancelled(link.stop) {
+    // timer: pace capture and let the client's input or FIN wake the view first.
+    link.wait_input(w,ms)?
+    if link.eof { break }
+    if let Some(v) = view {
+      if v.ended.load() == 1 {
+        let by = views.changed_by(v.id)
+        return link.write(w,screen_ended(if by == "" { "finished" } else { words.tr("station.screen.endedBy",[("by",by)]) }))
+      }
+    }
+    let current = views.version()
+    if current != version {
+      let control = screen_control(view)
+      if driving && !control { input.release(pipe) }
+      driving = control
+      link.write(w,screen_state(views,pipe,view))?
+      version = current
+    }
+    let force = link.input(input,pipe,view)?
+    let next = match (pipe.next)(false,force)? { Some(frame) => frame; None => continue }
+    if next.config != config {
+      link.write(w,screen_packet(1,next.config))?
+      config = next.config
+    }
+    link.write(w,screen_packet(2,next.payload))?
+  }
+  if host_runtime::cancelled(link.stop) { Ok(()) } else { link.write(w,screen_ended("finished")) }
+}
+
+pub fn serve_desktop_screen(w : World, stop : host_runtime::CancelToken, fd : Int, data : String, assets : String, views : ScreenViews, reader : ScreenReader, ask : String, read_only : Bool, simulator : String = "") -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  if let Ok(reactor) = opened {
+    if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+      let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false}
+      let _ = desktop_screen_link(w,link,data,assets,views,reader,ask,read_only,simulator)
+    }
+    reactor.close(w)
+  }
+  tcp_close(w,fd)
+}
+
+fn desktop_screen_link(w : World, link : SocketStream, data : String, assets : String, views : ScreenViews, reader : ScreenReader, ask : String, read_only : Bool, simulator : String) -> Result[Unit,String] {
+  let doc = match base_codec::json_parse(ask) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+  let options = desktop_video_options(doc)
+  if options.codecs.length() == 0 { return screen_failure(link,w,400,"screen.codecs: one of h265, h264, jpeg") }
+  let preview = options.peek
+  let asked = !read_only && !preview && station_common::json_bool_field(doc,"control").unwrap_or(false)
+  let taken = station_common::json_bool_field(doc,"taken").unwrap_or(false)
+  let helper = DesktopHelper::new(w,data,assets)
+  let device = if simulator == "" { None } else { simulator_screen(w,link.stop,simulator) }
+  if simulator != "" && device.is_none() { return screen_failure(link,w,404,"no such screen") }
+  let allowed = if asked {
+    if device.is_some() { true } else { match helper {
+      Some(helper) => desktop_grant_state(helper.status(w,link.stop).unwrap_or(base_codec::json_null()),"control") == "granted"
+      None => station_sys::os_name() == "linux"
+    } }
+  } else { false }
+  let title = match device { Some(sim) => sim.title; None => station_sys::hostname() }
+  let mut started = false
+  let words = host_upkeep::config_lang(w,data)
+  let use = fn(desktop : DesktopFrames) -> Result[Unit,String] {
+    let desktop_pipe = desktop_screen_capture(desktop,title)
+    let pipe = if simulator == "" { desktop_pipe } else { ScreenCapture::{..desktop_pipe,screen:simulator} }
+    let first = pipe.first_picture()?
+    link.write(w,"{\"status\":200,\"headers\":{\"content-type\":\"application/x-stillfail-screen\"}}\n")?
+    started = true
+    let view = if preview { None } else { Some(views.join(pipe.screen,reader,allowed,taken,hc_wall_ms())) }
+    let ms = if preview { 500 } else if options.fps > 0 { 1000/options.fps } else { 67 }
+    let run = screen_stream_loop(w,link,views,view,pipe,first,ms,words)
+    if let Some(v) = view { views.leave(v.id) }
+    run
+  }
+  let result = match device {
+    Some(device) => match helper { Some(helper) => with_simulator_frames(w,link.stop,helper,options,device,use); None => Err("still.fail Helper is not installed on this Mac") }
+    None => with_desktop_video(w,link.stop,helper,assets,options,use)
+  }
+  match result {
+    Ok(_) => Ok(())
+    Err(e) if !started && e == NO_DESKTOP_CODEC => screen_failure(link,w,415,words.tr("station.screen.codec",[("codec",if station_sys::os_name() == "darwin" { "H.265, H.264, JPEG" } else { "H.264, JPEG" })]))
+    Err(e) if !started && !host_runtime::cancelled(link.stop) => screen_failure(link,w,503,"The screen could not be opened: "+e)
+    Err(_) if started && !host_runtime::cancelled(link.stop) => link.write(w,screen_ended("gone"))
+    Err(e) => Err(e)
+  }
+}

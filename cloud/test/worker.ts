@@ -3,7 +3,8 @@ import worker, { Account as ProductionAccount, Directory as ProductionDirectory,
 import { probeLines, relaySamples, seedConsole, SEED_RELAYS } from "./console-seed.ts";
 import { clock, signToken, nowSeconds, reply, readJson } from "../src/auth";
 import { sockets, type Delivery } from "../src/directory";
-import { forgetEdgeChangelog } from "../src/changelog";
+import type { Role, WorkspaceView } from "../src/types";
+import { forgetEdgeChangelog, serveChangelog } from "../src/changelog";
 import { NOTES_HEADER, noted } from "../src/tracing";
 import type { Env } from "../src/env";
 import type { MailMessage } from "../src/mail";
@@ -47,6 +48,21 @@ export class TelemetryLimiter extends ProductionTelemetryLimiter {
 }
 
 export class RelayLoad extends ProductionRelayLoad {
+  hubRows() {
+    const sql = this.ctx.storage.sql;
+    return {
+      pods: sql.exec("SELECT COUNT(*) AS n FROM hub_pods").one().n,
+      slots: sql.exec("SELECT COUNT(*) AS n FROM hub_slots").one().n,
+    };
+  }
+  hubAlarmAt() {
+    return this.ctx.storage.getAlarm();
+  }
+  async runHubAlarm() {
+    await this.ctx.storage.deleteAlarm();
+    await this.alarm();
+  }
+
   /** A day of the console's seeded relays' counters and what the probes found of them (dev.ts SEED=console). */
   seedLoad(own: string) {
     const sql = this.ctx.storage.sql;
@@ -177,9 +193,91 @@ export class Directory extends ProductionDirectory {
   failTo(...targets: string[]) {
     this.#failing = new Set(targets);
   }
+  #holdingTarget: string | null = null;
+  #lateSend = new LateOpening();
+  #sentWaiting = new Map<string, ((said: { live: boolean }) => void)[]>();
+  #sentResults = new Map<string, { live: boolean }>();
+  #committed = new Map<string, number>();
+  #commitWaiters = new Map<string, { target: number; resolve: () => void }[]>();
+  #noteCommitted(key: string) {
+    const n = (this.#committed.get(key) ?? 0) + 1;
+    this.#committed.set(key, n);
+    const waiters = this.#commitWaiters.get(key);
+    if (!waiters) return;
+    const left: { target: number; resolve: () => void }[] = [];
+    for (const w of waiters) {
+      if (n >= w.target) w.resolve();
+      else left.push(w);
+    }
+    if (left.length > 0) this.#commitWaiters.set(key, left);
+    else this.#commitWaiters.delete(key);
+  }
+  commitCount(key: string): number {
+    return this.#committed.get(key) ?? 0;
+  }
+  waitCommitted(key: string, target: number): Promise<void> {
+    if ((this.#committed.get(key) ?? 0) >= target) return Promise.resolve();
+    return new Promise((resolve) => {
+      const list = this.#commitWaiters.get(key) ?? [];
+      list.push({ target, resolve });
+      this.#commitWaiters.set(key, list);
+    });
+  }
+  override removeStation(sub: string, workspace: string, station: string): Promise<void> {
+    const p = super.removeStation(sub, workspace, station);
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM station_members WHERE station = ? AND workspace = ?", station, workspace).toArray().length) {
+      this.#noteCommitted(`removeStation:${workspace}:${station}`);
+    }
+    return p;
+  }
+  override setRole(sub: string, workspace: string, target: string, role: Role): Promise<WorkspaceView> {
+    const p = super.setRole(sub, workspace, target, role);
+    const row = this.ctx.storage.sql.exec("SELECT role FROM members WHERE workspace = ? AND sub = ?", workspace, target).toArray()[0];
+    if (row?.role === role) {
+      this.#noteCommitted(`setRole:${workspace}:${target}:${role}`);
+    }
+    return p;
+  }
+  holdSend(target: string) {
+    this.#holdingTarget = target;
+    this.#lateSend.hold();
+  }
+  sendHeld() {
+    return this.#lateSend.held();
+  }
+  letSend() {
+    this.#holdingTarget = null;
+    this.#lateSend.go();
+  }
+  watchSend(target: string) {
+    this.#sentResults.delete(target);
+  }
+  sent(target: string): Promise<{ live: boolean }> {
+    const got = this.#sentResults.get(target);
+    if (got) {
+      this.#sentResults.delete(target);
+      return Promise.resolve(got);
+    }
+    return new Promise<{ live: boolean }>((resolve) => {
+      const list = this.#sentWaiting.get(target) ?? [];
+      list.push(resolve);
+      this.#sentWaiting.set(target, list);
+    });
+  }
   override send(kind: "account" | "station", key: string, body: Delivery) {
-    if (this.#failing.has(`${kind} ${key}`)) return Promise.reject(new Error("network down (test)"));
-    return super.send(kind, key, body);
+    const target = `${kind} ${key}`;
+    if (this.#failing.has(target)) return Promise.reject(new Error("network down (test)"));
+    const answer = super.send(kind, key, body).then((said) => {
+      const waiters = this.#sentWaiting.get(target);
+      if (waiters?.length) {
+        this.#sentWaiting.delete(target);
+        for (const w of waiters) w(said);
+      } else {
+        this.#sentResults.set(target, said);
+      }
+      return said;
+    });
+    return this.#holdingTarget === target ? this.#lateSend.through(answer) : answer;
   }
   /** How many socket openings the Directory has noted (an account's `seen`, a station's `stationConnected`). */
   openings(): number {
@@ -239,6 +337,10 @@ export class Directory extends ProductionDirectory {
   /** `n` stations more listed in a workspace (none of them a machine), to reach its limit without enrolling each. */
   fillStations(workspace: string, n: number) {
     for (let i = 0; i < n; i++) this.ctx.storage.sql.exec("INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by) VALUES (?, ?, ?, ?, ?)", workspace, String(i).padStart(64, "f"), `filler ${i}`, nowSeconds(), "test");
+  }
+  /** `n` rigs more listed in a workspace (none of them a machine), to reach its rig limit without enrolling each. */
+  fillRigs(workspace: string, n: number, by = "test") {
+    for (let i = 0; i < n; i++) this.ctx.storage.sql.exec("INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by, rig) VALUES (?, ?, ?, ?, ?, 1)", workspace, String(i).padStart(64, "e"), `filler-rig ${i}`, nowSeconds(), by);
   }
   /** A member-mail reservation made `secs` ago, against the fixed test clock. */
   ageAddedMail(workspace: string, email: string, secs: number) {
@@ -492,6 +594,36 @@ export class Account extends ProductionAccount {
     this.#losing.call();
     return super.signedIn(claims);
   }
+  #personLockLosing = new Losing();
+  losePersonLock(times: number, overloaded = false) {
+    this.#personLockLosing.lose(times, overloaded);
+  }
+  override personalLockState(root?: string, genesis?: string, after?: number) {
+    this.#personLockLosing.call();
+    return super.personalLockState(root, genesis, after);
+  }
+  #authLosing = new Losing();
+  #authLate = false;
+  /** The next calls of `refresh` and `logout` fail: before they do anything, or (`late`) once they did it, as an answer lost. */
+  loseAuth(times: number, overloaded?: boolean, late = false) {
+    this.#authLosing.lose(times, overloaded);
+    this.#authLate = late;
+  }
+  authAskedSince() {
+    return this.#authLosing.askedSince();
+  }
+  override async refresh(token: string, requestId: string): Promise<Response> {
+    if (!this.#authLate) this.#authLosing.call();
+    const answer = await super.refresh(token, requestId);
+    if (this.#authLate) this.#authLosing.call();
+    return answer;
+  }
+  override async logout(token: string, all: boolean): Promise<Response> {
+    if (!this.#authLate) this.#authLosing.call();
+    const answer = await super.logout(token, all);
+    if (this.#authLate) this.#authLosing.call();
+    return answer;
+  }
   /** What the constructor does as a deploy that rolls the sockets back starts it. */
   handBackNow() {
     this.handBack();
@@ -617,6 +749,27 @@ function withDynamicFailingBucket(env: Env): Env {
 const statusLosing = new Losing();
 let changelogStats = { calls: 0, notModified: 0, full: 0 };
 
+/**
+ * What the Worker left running after its answers (`waitUntil`: what this place keeps of the changelog, spans), for a
+ * test to wait on (`/__test/cold-changelog`), never a while: Miniflare answers before it is done.
+ */
+const after = new Set<Promise<unknown>>();
+function waitedOn(ctx: ExecutionContext): ExecutionContext {
+  return new Proxy(ctx, {
+    get(target, key) {
+      if (key !== "waitUntil") return Reflect.get(target, key, target);
+      return (promise: Promise<unknown>) => {
+        const tracked = promise.finally(() => after.delete(tracked));
+        after.add(tracked);
+        target.waitUntil(tracked);
+      };
+    },
+  });
+}
+async function waited(): Promise<void> {
+  while (after.size) await Promise.allSettled([...after]);
+}
+
 export class ServiceStatus extends ProductionServiceStatus {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, withDynamicFailingBucket(env));
@@ -658,6 +811,7 @@ export class ServiceStatus extends ProductionServiceStatus {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     env = withFailingBucket(withTestMail(env));
+    ctx = waitedOn(ctx);
     const path = new URL(request.url).pathname;
     if (path === "/__test/bucket") {
       // The next calls of the releases bucket fail, as many of each method as said; answers those asked since last set.
@@ -672,8 +826,42 @@ export default {
       return reply({ armed: Number(times ?? 0) });
     }
     if (path === "/__test/cold-changelog") {
-      // A request answered by an isolate that has not kept the changelog (what this place keeps stays).
+      // A request answered by an isolate that has not kept the changelog (what this place keeps stays, once put).
+      await waited();
       forgetEdgeChangelog();
+      return reply({ ok: true });
+    }
+    if (path === "/__test/serve-changelog") {
+      // serveChangelog called as the API's route calls it, its `waitUntil` held here and what this place keeps held
+      // until it has answered: { status, etag, notes (its span's, not taken off as index.ts does), waits, puts while
+      // answering, then the puts once let go with their cache-control }.
+      const { headers, cold } = (await readJson(request)) as { headers?: Record<string, string>; cold?: boolean };
+      if (cold) forgetEdgeChangelog();
+      const cache = (globalThis as unknown as { caches: { default: Cache } }).caches.default;
+      const put = cache.put;
+      const puts: { url: string; cacheControl: string | null }[] = [];
+      let letGo!: () => void;
+      const gate = new Promise<void>((resolve) => (letGo = resolve));
+      cache.put = async (key: RequestInfo | URL, value: Response) => {
+        puts.push({ url: String(key instanceof Request ? key.url : key), cacheControl: value.headers.get("cache-control") });
+        await gate;
+        return put.call(cache, key, value);
+      };
+      try {
+        const waits: Promise<unknown>[] = [];
+        const answer = await serveChangelog(new Request(`${new URL(request.url).origin}/v1/changelog`, { headers }), env, { waitUntil: (promise) => void waits.push(promise) });
+        const answered = { status: answer.status, etag: answer.headers.get("etag"), cacheControl: answer.headers.get("cache-control"), notes: JSON.parse(answer.headers.get(NOTES_HEADER) ?? "null"), waits: waits.length, putsWhileAnswering: puts.length };
+        await answer.body?.cancel();
+        letGo();
+        await Promise.all(waits);
+        return reply({ ...answered, puts });
+      } finally {
+        letGo();
+        cache.put = put;
+      }
+    }
+    if (path === "/__test/waited") {
+      await waited();
       return reply({ ok: true });
     }
     if (path === "/__test/changelog-stats") {

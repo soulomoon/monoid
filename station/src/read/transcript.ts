@@ -1,6 +1,6 @@
 // Where a runtime's own session transcripts are (each runtime's place in a home, the shared place, a session's places
 // and what was learned of where its files went), the shape of an entry of a timeline, and times as transcripts write
-// them. Reading a transcript into entries is the MoonBit program's (mb/src/history: the readers' pages, the live view's
+// them. Reading a transcript into entries is the reader's (stillfail-pion: the readers' pages, the live view's
 // `tailRead`); the TypeScript that read them before is the tests' (test/reference/transcript.ts), which the program is
 // compared with. Nothing here touches the file system: a transcript is looked for by a `Looking`, which
 // read/transcript-soon.ts answers off the station's thread.
@@ -10,9 +10,9 @@ import { runtimeKind, type RuntimeKind } from "../agents/runtime.ts";
 /// TimelineEntry as serde writes it: `tool`, `ok`, `callId`, `subagent` left out when none; `brief` when what it says is
 /// cut to what a history shows before it is opened (`brief`).
 /// `inScript`: a call's result that is in its script's output (said so by the client in its words, its text "").
-export type TimelineEntry = { at: string | null; kind: string; text: string; tool?: string; ok?: boolean; callId?: string; subagent?: boolean; brief?: boolean; inScript?: true };
+export type TimelineEntry = { at: string | null; kind: string; text: string; tool?: string; ok?: boolean; callId?: string; subagent?: boolean; brief?: boolean; inScript?: true; agentIdentity?: { model?: string | null; effort?: string | null; runtime?: string | null } | null };
 
-/// Where a transcript's reading stands (mb/src/history `Tail` `snapshot`): where its next read goes on from and what it
+/// Where a transcript's reading stands (stillfail-pion `Tail` `snapshot`): where its next read goes on from and what it
 /// keeps between reads, without the entries read; a read made from it reads on as the one it was taken of would.
 export type TailState = { path: string; runtime?: RuntimeKind; offset: number; partial: string; count: number; inner: [string, number][]; packedStamp: string | null };
 /// A transcript and the runtime that wrote it. A plain path uses the chain's default runtime.
@@ -24,14 +24,13 @@ export type TranscriptRef = string | { path: string; runtime: RuntimeKind };
 /// of `id` is (`rollout`, null: none). The station answers them off its thread (read/transcript-soon.ts `looked`); the
 /// tests' reference answers them with node:fs's synchronous calls (test/reference/transcript-paths.ts), the one way of
 /// looking both share, so the two find the same.
-export type Look = { ask: "there" | "file" | "names" | "real"; path: string } | { ask: "rollout"; path: string; id: string };
+export type Look =
+  | { ask: "there" | "file" | "names" | "real" | "stored"; path: string }
+  | { ask: "rollout" | "claudeProject"; path: string; id: string };
 export type Looking<T> = Generator<Look, T, unknown>;
 
 function* there(path: string): Looking<boolean> {
   return (yield { ask: "there", path }) as boolean;
-}
-function* isFile(path: string): Looking<boolean> {
-  return (yield { ask: "file", path }) as boolean;
 }
 function* entriesOf(path: string): Looking<string[] | null> {
   return (yield { ask: "names", path }) as string[] | null;
@@ -45,14 +44,14 @@ export function* storageLooking(path: string): Looking<string> {
 }
 /// Whether a transcript is there as a file, or put away beside it.
 function* stored(path: string): Looking<boolean> {
-  return yield* isFile(yield* storageLooking(path));
+  return (yield { ask: "stored", path }) as boolean;
 }
 
 /// Where in a home a runtime keeps its transcripts: Claude Code's projects/, Codex's sessions/, DeepSeek Harness's
 /// dsh-sessions/ as dsh.ts sets it, Grok Build's grok/sessions/, Cursor's and Devin's cursor/sessions/ and devin/sessions/
 /// as cursor.ts and devin.ts keep them, Pi's pi/sessions/ as pi.ts names them, Copilot's copilot/sessions/ as copilot.ts keeps them. In a home the station keeps it is a link
 /// to the runtime's shared place (`sharedTranscripts`, sessions/agent-home.ts `linkTranscripts`).
-export const transcriptDir = (runtime: string) => (runtime === "claude" ? "projects" : runtime === "codex" ? "sessions" : runtime === "grok" ? "grok/sessions" : runtime === "cursor" ? "cursor/sessions" : runtime === "devin" ? "devin/sessions" : runtime === "hermes" ? "hermes/sessions" : runtime === "agy" ? "agy/sessions" : runtime === "pi" ? "pi/sessions" : runtime === "copilot" ? "copilot/sessions" : runtime === "codebuddy" ? "codebuddy/sessions" : "dsh-sessions");
+export const transcriptDir = (runtime: string) => (runtime === "claude" ? "projects" : runtime === "codex" ? "sessions" : runtime === "grok" ? "grok/sessions" : runtime === "cursor" ? "cursor/sessions" : runtime === "devin" ? "devin/sessions" : runtime === "hermes" ? "hermes/sessions" : runtime === "agy" ? "agy/sessions" : runtime === "pi" ? "pi/sessions" : runtime === "copilot" ? "copilot/sessions" : runtime === "kiro" ? "kiro/sessions" : runtime === "codebuddy" ? "codebuddy/sessions" : "dsh-sessions");
 
 /// The one place a runtime's transcripts are kept on the station, whichever account's home wrote them.
 export const sharedTranscripts = (dataDir: string, runtime: string) => join(dataDir, "transcripts", runtime);
@@ -91,6 +90,7 @@ function* placedIn(runtime: RuntimeKind, dir: string, id: string, places: readon
 /// read until then, 25 seconds on the station's thread while memory was short.
 const elsewhere = new Map<string, string | null>();
 const hintListeners = new Set<(id: string) => void>();
+const resetListeners = new Set<() => void>();
 const hintChanged = (id: string) => { for (const listener of hintListeners) { try { listener(id); } catch {} } };
 
 /// A live locator can discard a result if a relevant in-process path hint changed after its batch was read.
@@ -99,10 +99,17 @@ export function onTranscriptHintsChanged(listener: (id: string) => void): () => 
   return () => { hintListeners.delete(listener); };
 }
 
+/// Runs `listener` whenever `resetTranscriptLocateCache()` clears in-process locate caches.
+export function onTranscriptLocateCacheReset(listener: () => void): () => void {
+  resetListeners.add(listener);
+  return () => { resetListeners.delete(listener); };
+}
+
 /// Clears in-process `elsewhere` and `rollouts` caches (for tests verifying fresh Finder directory scans).
 export function resetTranscriptLocateCache(): void {
   elsewhere.clear();
   rollouts.clear();
+  for (const listener of resetListeners) { try { listener(); } catch {} }
 }
 
 /// Where a session's transcript is in a directory of the runtime's transcripts (a home's, `transcriptDir`, or the shared
@@ -111,7 +118,7 @@ export function resetTranscriptLocateCache(): void {
 export function* transcriptInLooking(runtime: RuntimeKind, dir: string, id: string, placed = false, anywhere = true): Looking<string | null> {
   if (runtime === "dsh") return yield* dshTranscript(dir, id);
   if (runtime === "grok") return yield* grokTranscript(dir, id);
-  if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "pi" || runtime === "copilot" || runtime === "codebuddy") {
+  if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "pi" || runtime === "copilot" || runtime === "kiro" || runtime === "codebuddy") {
     const path = join(dir, `${id}.jsonl`);
     return (yield* stored(path)) ? path : null;
   }
@@ -121,14 +128,11 @@ export function* transcriptInLooking(runtime: RuntimeKind, dir: string, id: stri
     if (kept === null && placed) return null;
     if (kept != null && (yield* stored(kept))) return kept;
     if (!anywhere) return null;
-    const projects = yield* entriesOf(dir);
-    if (projects === null) return null; // readdir failure must not poison elsewhere negative cache
-    for (const project of projects) {
-      const path = join(dir, project, `${id}.jsonl`);
-      if (yield* stored(path)) {
-        if (elsewhere.get(at) !== path) { elsewhere.set(at, path); hintChanged(id); }
-        return path;
-      }
+    const found = (yield { ask: "claudeProject", path: dir, id }) as string | null | undefined;
+    if (found === undefined) return null; // readdir failure must not poison elsewhere negative cache
+    if (found !== null) {
+      if (elsewhere.get(at) !== found) { elsewhere.set(at, found); hintChanged(id); }
+      return found;
     }
     if (placed && (!elsewhere.has(at) || elsewhere.get(at) !== null)) { elsewhere.set(at, null); hintChanged(id); }
     return null;

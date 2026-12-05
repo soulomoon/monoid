@@ -34,9 +34,11 @@ export type Machine = Timed & { id: string; name: string; version: string | null
 export type WorkspacePage = Timed & {
   id: string; title: string; creator: { id: string; title: string } | null; people: string;
   /** Missing from a core from before. */
-  stationCount?: string; plan?: string | null; limits?: { members: number; stations: number | null } | null; enrollable?: boolean;
+  stationCount?: string; rigCount?: string; plan?: string | null; limits?: { members: number; stations: number | null } | null; enrollable?: boolean;
   /** Limits of its own (made for a company), which can be given back to its creator's plan. */
   customLimits?: boolean;
+  /** Whether this workspace is enabled on the Monoid Hub allowlist. */
+  hubEnabled?: boolean;
   members: (Timed & { id: string; title: string; person: PersonLike; role: string })[];
   /** Emails added that have not signed in yet. */
   added?: (Timed & { id: string; email: string; line: string })[];
@@ -89,4 +91,21 @@ export type Overview = {
   stats: { label: string; value: number; note: string; list: List; filter: string }[];
   weeks: { count: number; label: string }[];
   todo: { text: string; hint: string; tone: string; list: List; filter: string }[];
+};
+
+export type HubLoadView = {
+  range: Range;
+  ranges: { id: Range; label: string }[];
+  empty: boolean;
+  numbers: Relay["numbers"];
+  charts: RelayChart[];
+  ticks: Relay["ticks"];
+  pods: {
+    id: string;
+    state: Relay["state"];
+    status: string;
+    nats: string;
+    seen: string;
+    numbers: { label: string; value: number }[];
+  }[];
 };

@@ -1,0 +1,465 @@
+import "base_codec"
+import "host_http"
+import "host_upkeep"
+import "nodepath"
+import "proc"
+import "station_common"
+import "station_sys"
+
+// Background git clones into `<data>/repos` for presets (station/src/sessions/clones.ts,
+// POST /presets/clone, DELETE /presets/clones/:id, GET /presets `clones`).
+
+let CLONE_KEPT_MOST : Int = 20
+let CLONE_ERROR_MOST : Int = 300
+let CLONE_STDERR_HELD : Int = 8192
+let CLONE_TEMP_PREFIX : String = ".cloning-"
+let CLONE_TIMEOUT_MS : Int64 = 1800000L
+
+struct HeldClone {
+  id : String
+  ws : String
+  url : String
+  repo : String
+  name : String
+  state : String
+  error : Option[String]
+  by : String
+  started_at : Int64
+  dropped : Bool
+}
+
+struct PresetClones {
+  by_ws : Mutex[Map[String,Array[HeldClone]]]
+  sweep_lock : Mutex[Array[Bool]]
+}
+
+fn PresetClones::new() -> PresetClones {
+  PresetClones::{by_ws:Mutex::new(Map::new()),sweep_lock:Mutex::new([false])}
+}
+
+fn clone_shown(c : HeldClone) -> base_codec::Json {
+  let fs : Array[(String,base_codec::Json)] = [
+    ("id",base_codec::json_str(c.id)),
+    ("url",base_codec::json_str(c.url)),
+    ("repo",base_codec::json_str(c.repo)),
+    ("name",base_codec::json_str(c.name)),
+    ("state",base_codec::json_str(c.state)),
+  ]
+  match c.error { Some(e) => fs.push(("error",base_codec::json_str(e))); None => () }
+  fs.push(("by",base_codec::json_str(c.by)))
+  fs.push(("startedAt",base_codec::json_int64(c.started_at)))
+  base_codec::json_obj(fs)
+}
+
+fn is_part_char(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+}
+
+fn is_valid_part(s : String) -> Bool {
+  if s == "" { return false }
+  let mut all_dots = true
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !is_part_char(c) { return false }
+    if c != 46 { all_dots = false }
+  }
+  !all_dots
+}
+
+fn has_ws_or_ctrl(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 32 || c == 127 { return true }
+  }
+  false
+}
+
+fn is_valid_scp(url : String) -> Bool {
+  let at = url.index_of("@")
+  if at <= 0 { return false }
+  for i in 0..<at { if !is_part_char(url.code_unit_at(i)) { return false } }
+  let rest = url.slice(at + 1,url.length())
+  let colon = rest.index_of(":")
+  if colon <= 0 { return false }
+  let host = rest.slice(0,colon)
+  let c0 = host.code_unit_at(0)
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)) { return false }
+  for i in 0..<host.length() {
+    let c = host.code_unit_at(i)
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45) { return false }
+  }
+  let path = rest.slice(colon + 1,rest.length())
+  path != "" && !path.starts_with(":")
+}
+
+// Validates a git clone URL (`cloneUrl` in station/src/sessions/clones.ts).
+fn clone_url(given : base_codec::Json) -> Result[String,String] {
+  let url = match given { Str(s) => s.trim(); _ => "" }
+  if url == "" || url.starts_with("-") || has_ws_or_ctrl(url) { return Err("not a git address that can be cloned") }
+  let parts = url.split("/")
+  if parts.length() == 2 && is_valid_part(parts[0]) && is_valid_part(parts[1]) {
+    let repo_p = if parts[1].ends_with(".git") { parts[1].slice(0,parts[1].length() - 4) } else { parts[1] }
+    return Ok("https://github.com/" + parts[0] + "/" + repo_p + ".git")
+  }
+  let low = station_common::ascii_lower(url)
+  let scheme_len = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else if low.starts_with("ssh://") { 6 } else if low.starts_with("git://") { 6 } else { 0 }
+  if scheme_len > 0 {
+    let after = url.slice(scheme_len,url.length())
+    let slash = after.index_of("/")
+    if slash <= 0 || slash + 1 >= after.length() { return Err("not a git address that can be cloned") }
+    let authority = after.slice(0,slash)
+    if authority.contains("?") || authority.contains("#") { return Err("not a git address that can be cloned") }
+    let at = authority.index_of("@")
+    let host = if at >= 0 { authority.slice(at + 1,authority.length()) } else { authority }
+    if host == "" || host.starts_with("-") { return Err("not a git address that can be cloned") }
+    return Ok(url)
+  }
+  if is_valid_scp(url) { return Ok(url) }
+  Err("not a git address that can be cloned")
+}
+
+// Strips credentials from a URL (`safeUrl`).
+fn safe_clone_url(url : String) -> String {
+  let sep = url.index_of("://")
+  if sep < 0 { return url }
+  let scheme = url.slice(0,sep + 3)
+  let low = station_common::ascii_lower(scheme)
+  let rest = url.slice(sep + 3,url.length())
+  let slash = rest.index_of("/")
+  let auth = if slash >= 0 { rest.slice(0,slash) } else { rest }
+  let tail = if slash >= 0 { rest.slice(slash,rest.length()) } else { "" }
+  let at = auth.index_of("@")
+  if at < 0 { return url }
+  if low == "http://" || low == "https://" {
+    return scheme + auth.slice(at + 1,auth.length()) + tail
+  }
+  let user_pass = auth.slice(0,at)
+  let colon = user_pass.index_of(":")
+  if colon >= 0 {
+    return scheme + user_pass.slice(0,colon) + "@" + auth.slice(at + 1,auth.length()) + tail
+  }
+  url
+}
+
+fn scrub_clone_stderr(text : String) -> String {
+  let mut out = text
+  let mut search_from = 0
+  while search_from < out.length() {
+    let sub = out.slice(search_from,out.length())
+    let sep = sub.index_of("://")
+    if sep < 0 { break }
+    let after_idx = search_from + sep + 3
+    let mut end = after_idx
+    let mut at_pos = -1
+    while end < out.length() {
+      let c = out.code_unit_at(end)
+      if c <= 32 || c == 47 { break }
+      if c == 64 { at_pos = end; break }
+      end += 1
+    }
+    if at_pos >= 0 {
+      out = out.slice(0,after_idx) + out.slice(at_pos + 1,out.length())
+      search_from = after_idx
+    } else {
+      search_from = after_idx
+    }
+  }
+  out
+}
+
+fn clone_error_of(stderr : String) -> String {
+  let clean = scrub_clone_stderr(stderr).replace("\r","\n")
+  let lines : Array[String] = []
+  for l in clean.split("\n") {
+    let t = l.trim()
+    if t != "" { lines.push(t) }
+  }
+  let mut out = ""
+  let mut i = lines.length() - 1
+  while i >= 0 {
+    let next = if out == "" { lines[i] } else { lines[i] + "\n" + out }
+    if next.length() > CLONE_ERROR_MOST {
+      if out == "" {
+        let s = lines[i]
+        out = s.slice(s.length() - CLONE_ERROR_MOST,s.length())
+      }
+      break
+    }
+    out = next
+    i -= 1
+  }
+  if out == "" { "git clone failed" } else { out }
+}
+
+fn clone_dir_name(part : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<part.length() {
+    let c = part.code_unit_at(i)
+    if is_part_char(c) { sb.write_string(part.slice(i,i + 1)) } else { sb.write_string("-") }
+  }
+  let mut name = sb.to_string()
+  while name.starts_with(".") { name = name.slice(1,name.length()) }
+  if name == "" { "repo" } else { name }
+}
+
+fn clone_rm_rf(path : String) -> Unit {
+  // Never follow symlinks: lstat_raw identifies symlinks as "link|..."/"symlink|..." so they are unlinked directly.
+  match station_sys::lstat_raw(path) {
+    Some(st) if st.starts_with("dir|") => {
+      for entry in station_sys::read_dir(path).unwrap_or([]) {
+        clone_rm_rf(nodepath::join("/",[path,entry]))
+      }
+      let _ = station_sys::rmdir(path)
+    }
+    Some(_) => { let _ = station_sys::unlink(path) }
+    None => ()
+  }
+}
+
+fn clone_there(repos_dir : String, repo : String) -> Option[String] {
+  for name in station_sys::read_dir(repos_dir).unwrap_or([]) {
+    if name.starts_with(".") { continue }
+    let path = nodepath::join("/",[repos_dir,name])
+    if repo_origin_of(path) == Some(repo) { return Some(path) }
+  }
+  None
+}
+
+fn PresetClones::list(self : PresetClones, ws : String) -> Array[base_codec::Json] {
+  let g = self.by_ws.lock()
+  let out : Array[base_codec::Json] = []
+  match g.get(ws) {
+    Some(xs) => {
+      let mut i = xs.length() - 1
+      while i >= 0 { out.push(clone_shown(xs[i])); i -= 1 }
+    }
+    None => ()
+  }
+  self.by_ws.unlock()
+  out
+}
+
+fn PresetClones::drop(self : PresetClones, ws : String, id : String, events : Option[MemberEvents]) -> Bool {
+  let mut found = false
+  let g = self.by_ws.lock()
+  match g.get(ws) {
+    Some(all) => {
+      let kept : Array[HeldClone] = []
+      for c in all {
+        if c.id == id { found = true } else { kept.push(c) }
+      }
+      if found { g.set(ws,kept) }
+    }
+    None => ()
+  }
+  self.by_ws.unlock()
+  if found { match events { Some(ev) => tell_presets(ev); None => () } }
+  found
+}
+
+fn PresetClones::start(self : PresetClones, w : World, s : Scope, data : String, ws : String, given : base_codec::Json, by : String, now : Int64, events : Option[MemberEvents]) -> Result[base_codec::Json,String] {
+  let url = clone_url(given)?
+  let kept = safe_clone_url(url)
+  let repo = repo_name_of(kept)
+  let repos_dir = data + "/repos"
+  match clone_there(repos_dir,repo) {
+    Some(path) => {
+      return Ok(base_codec::json_obj([
+        ("state",base_codec::json_str("there")),
+        ("path",base_codec::json_str(path)),
+        ("repo",base_codec::json_str(repo)),
+        ("name",base_codec::json_str(nodepath::basename("/",path))),
+      ]))
+    }
+    None => ()
+  }
+  let mut existing_shown : Option[base_codec::Json] = None
+  let mut started_shown : Option[base_codec::Json] = None
+  let mut clone_id = ""
+  let mut clone_name = ""
+  let mut owner_part = ""
+  let mut id_err : Option[String] = None
+  let g = self.by_ws.lock()
+  let all = g.get(ws).unwrap_or([])
+  for c in all {
+    if c.repo == repo && c.state == "cloning" {
+      existing_shown = Some(clone_shown(c))
+      break
+    }
+  }
+  if existing_shown.is_none() {
+    let rest : Array[HeldClone] = []
+    for c in all { if c.repo != repo { rest.push(c) } }
+    while rest.length() >= CLONE_KEPT_MOST {
+      let mut drop_idx = -1
+      for i in 0..<rest.length() { if rest[i].state == "failed" { drop_idx = i; break } }
+      if drop_idx < 0 { break }
+      let next : Array[HeldClone] = []
+      for i in 0..<rest.length() { if i != drop_idx { next.push(rest[i]) } }
+      rest.clear()
+      for x in next { rest.push(x) }
+    }
+    let parts = repo.split("/")
+    let last_part = if parts.length() > 0 { parts[parts.length() - 1] } else { repo }
+    owner_part = if parts.length() >= 2 { clone_dir_name(parts[parts.length() - 2]) } else { "" }
+    match station_sys::random_hex(5) {
+      Ok(h) => {
+        clone_id = "c-" + h
+        clone_name = clone_dir_name(last_part)
+        let clone = HeldClone::{id:clone_id,ws,url:kept,repo,name:clone_name,state:"cloning",error:None,by,started_at:now,dropped:false}
+        rest.push(clone)
+        g.set(ws,rest)
+        started_shown = Some(clone_shown(clone))
+      }
+      Err(e) => id_err = Some(e)
+    }
+  }
+  self.by_ws.unlock()
+  match id_err { Some(e) => return Err(e); None => () }
+  match existing_shown { Some(v) => return Ok(v); None => () }
+  match events { Some(ev) => tell_presets(ev); None => () }
+  let by_ws = self.by_ws
+  let sweep_lock = self.sweep_lock
+  let cid = clone_id
+  let cname = clone_name
+  let cowner = owner_part
+  let cevents = events
+  spawn(s,fn() -> Unit {
+    run_preset_clone(w,move by_ws,move sweep_lock,repos_dir,ws,cid,cname,url,cowner,move cevents)
+  })
+  Ok(started_shown.unwrap_or(base_codec::json_obj([])))
+}
+
+fn is_clone_dropped_by_id(by_ws : Mutex[Map[String,Array[HeldClone]]], ws : String, id : String) -> Bool {
+  let g = by_ws.lock()
+  let mut dropped = true
+  match g.get(ws) {
+    Some(xs) => {
+      for c in xs { if c.id == id { dropped = c.dropped; break } }
+    }
+    None => ()
+  }
+  by_ws.unlock()
+  dropped
+}
+
+fn mark_clone_failed_by_id(by_ws : Mutex[Map[String,Array[HeldClone]]], ws : String, id : String, said : String, events : Option[MemberEvents]) -> Unit {
+  let mut changed = false
+  let g = by_ws.lock()
+  match g.get(ws) {
+    Some(xs) => {
+      for i in 0..<xs.length() {
+        let c = xs[i]
+        if c.id == id && !c.dropped && c.state != "failed" {
+          xs[i] = HeldClone::{id:c.id,ws:c.ws,url:c.url,repo:c.repo,name:c.name,state:"failed",error:Some(clone_error_of(said)),by:c.by,started_at:c.started_at,dropped:c.dropped}
+          changed = true
+        }
+      }
+    }
+    None => ()
+  }
+  by_ws.unlock()
+  if changed { match events { Some(ev) => tell_presets(ev); None => () } }
+}
+
+fn sweep_cloning_once(sweep_lock : Mutex[Array[Bool]], repos_dir : String) -> Unit {
+  let g = sweep_lock.lock()
+  if !g[0] {
+    for n in station_sys::read_dir(repos_dir).unwrap_or([]) {
+      if n.starts_with(CLONE_TEMP_PREFIX) { clone_rm_rf(nodepath::join("/",[repos_dir,n])) }
+    }
+    g[0] = true
+  }
+  sweep_lock.unlock()
+}
+
+fn clone_git_argv(url : String, temp : String) -> Array[String] {
+  [
+    "git","-c","protocol.ext.allow=never","-c","protocol.file.allow=never","clone","--quiet",
+    "--config","maintenance.auto=false","--config","gc.auto=0","--config","gc.autoDetach=false","--config","repack.writeBitmaps=false",
+    "--",url,temp,
+  ]
+}
+
+fn run_preset_clone(w : World, by_ws : Mutex[Map[String,Array[HeldClone]]], sweep_lock : Mutex[Array[Bool]], repos_dir : String, ws : String, clone_id : String, clone_name : String, url : String, owner : String, events : Option[MemberEvents]) -> Unit {
+  let _ = station_sys::mkdir_p(repos_dir)
+  sweep_cloning_once(sweep_lock,repos_dir)
+  if is_clone_dropped_by_id(by_ws,ws,clone_id) { return }
+  let temp = nodepath::join("/",[repos_dir,CLONE_TEMP_PREFIX + clone_id])
+  let env : Map[String,String] = Map::new()
+  env.set("GIT_TERMINAL_PROMPT","0")
+  env.set("GIT_SSH_COMMAND","ssh -oBatchMode=yes -oStrictHostKeyChecking=accept-new")
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: env }
+  let argv = clone_git_argv(url,temp)
+  let child = match proc::child_spawn(w,argv,opts) {
+    Ok(c) => c
+    Err(e) => { mark_clone_failed_by_id(by_ws,ws,clone_id,e.to_string(),events); return }
+  }
+  let mut stderr = ""
+  let deadline = clock_monotonic_us() / 1000L + CLONE_TIMEOUT_MS
+  let mut ok = false
+  let mut late = false
+  while true {
+    if is_clone_dropped_by_id(by_ws,ws,clone_id) {
+      let _ = proc::child_kill_tree(w,child)
+      let _ = proc::child_wait(w,child)
+      proc::child_close(w,child)
+      clone_rm_rf(temp)
+      return
+    }
+    match proc::child_read_stderr_timeout(w,child,4096,100) {
+      Ok(Data(bytes)) => {
+        stderr = stderr + bytes.to_string()
+        if stderr.length() > CLONE_STDERR_HELD { stderr = stderr.slice(stderr.length() - CLONE_STDERR_HELD,stderr.length()) }
+      }
+      _ => ()
+    }
+    match proc::child_try_wait(w,child) {
+      Ok(Some(st)) => {
+        ok = match st { proc::ExitStatus::Exited(0) => true; _ => false }
+        break
+      }
+      Ok(None) => ()
+      Err(_) => break
+    }
+    if clock_monotonic_us() / 1000L >= deadline {
+      late = true
+      let _ = proc::child_kill_tree(w,child)
+      let _ = proc::child_wait(w,child)
+      break
+    }
+  }
+  proc::child_close(w,child)
+  if !ok || is_clone_dropped_by_id(by_ws,ws,clone_id) {
+    clone_rm_rf(temp)
+    if !is_clone_dropped_by_id(by_ws,ws,clone_id) {
+      let msg = if late { stderr + "\ngit clone took longer than 30 minutes and was stopped" } else { stderr }
+      mark_clone_failed_by_id(by_ws,ws,clone_id,msg,events)
+    }
+    return
+  }
+  let base = if owner == "" { clone_name } else { owner + "-" + clone_name }
+  let mut placed = false
+  for i in 0..<100 {
+    let target_name = if i == 0 { clone_name } else if i == 1 { base } else { base + "-" + i.to_string() }
+    let to = nodepath::join("/",[repos_dir,target_name])
+    if station_sys::stat_raw(to).is_some() { continue }
+    if station_sys::rename(temp,to) { placed = true; break }
+  }
+  if !placed {
+    clone_rm_rf(temp)
+    mark_clone_failed_by_id(by_ws,ws,clone_id,"the clone could not be put in the repository cache",events)
+    return
+  }
+  let g = by_ws.lock()
+  match g.get(ws) {
+    Some(xs) => {
+      let next : Array[HeldClone] = []
+      for c in xs { if c.id != clone_id { next.push(c) } }
+      g.set(ws,next)
+    }
+    None => ()
+  }
+  by_ws.unlock()
+  match events { Some(ev) => tell_presets(ev); None => () }
+}

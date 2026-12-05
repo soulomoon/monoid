@@ -1,14 +1,19 @@
-// Lockless 2-generation immutable copy-on-write git worktree creation (`stillfail worktree add`).
-// Native Pion implementation in `station_cli` (primary Station engine): populates detached worktrees
-// by CoW-cloning a cached generation under `<common_git_dir>/cow/<oid>-<fp16>/` and running `git reset --hard -q`,
-// falling back transparently to native `git worktree` whenever any pre-flight safety gate does not pass.
+import "station_common"
 
 let WT_TMP_EXPIRE_MS : Int64 = 3600000L
 let WT_KEEP_GENERATIONS : Int = 2
 
+pub enum WorktreeAddMode {
+  Detach
+  Branch(String, Bool) // (branch_name, force: true for -B, false for -b)
+  Checkout
+}
+
 pub struct WorktreeFastPath {
   pub abs_path : String
   pub commitish : String
+  pub explicit_commitish : Bool
+  pub mode : WorktreeAddMode
 }
 
 pub struct ParsedWorktreeArgs {
@@ -56,7 +61,6 @@ fn wt_is_hex40(s : String) -> Bool {
   s.length() == 40 && wt_is_hex_lower_slice(s, 0, 40)
 }
 
-/// Matches `<40hex>-<16hex>` (57 chars).
 fn wt_is_gen_key(s : String) -> Bool {
   s.length() == 57 &&
   (s.code_unit_at(40) & 0xFF) == 45 &&
@@ -121,7 +125,6 @@ fn wt_resolve_path(sep : String, base : String, p : String) -> String {
   nodepath::join(sep, [base, p])
 }
 
-/// Normalize a POSIX-style relative path (replacing `\` with `/`) to detect `..` escapes.
 fn wt_posix_normalize(raw : String) -> String {
   let s = cli_replace_all(raw, "\\", "/")
   let is_abs = s.starts_with("/")
@@ -149,7 +152,7 @@ fn wt_posix_normalize(raw : String) -> String {
     }
     i = i + 1
   }
-  let joined = cli_join(parts, "/")
+  let joined = station_common::join_strings(parts, "/")
   if is_abs {
     "/" + joined
   } else if joined.length() == 0 {
@@ -159,7 +162,6 @@ fn wt_posix_normalize(raw : String) -> String {
   }
 }
 
-/// Parses `[-C <repo>] [worktree] <rest...>` or `[worktree] [-C <repo>] <rest...>`.
 pub fn parse_worktree_args(
   argv : Array[String],
   caller_cwd : String,
@@ -170,7 +172,6 @@ pub fn parse_worktree_args(
   let mut i = 0
   let mut seen_worktree = false
 
-  // Consume optional leading `-C <repo>` / `-C<repo>` and at most one `worktree` token.
   while i < argv.length() {
     let a = argv[i]
     if a == "-C" && i + 1 < argv.length() {
@@ -213,7 +214,7 @@ pub fn parse_worktree_args(
     return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
   }
 
-  let mut has_detach = false
+  let mut mode_opt : Option[WorktreeAddMode] = None
   let mut end_opts = false
   let positionals : Array[String] = []
   let mut j = 1
@@ -226,28 +227,65 @@ pub fn parse_worktree_args(
     }
     if !end_opts && a.starts_with("-") {
       if a == "--detach" || a == "-d" {
-        has_detach = true
+        match mode_opt {
+          Some(WorktreeAddMode::Branch(_, _)) =>
+          return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
+          _ => ()
+        }
+        mode_opt = Some(WorktreeAddMode::Detach)
         j = j + 1
         continue
       }
-      // Any other option (-b, -B, -f, --lock, --orphan, etc.) falls back to native git.
+      if a == "-b" || a == "-B" {
+        if mode_opt.is_some() || j + 1 >= worktree_args.length() {
+          return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
+        }
+        let bname = worktree_args[j + 1]
+        if bname.length() == 0 {
+          return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
+        }
+        mode_opt = Some(WorktreeAddMode::Branch(bname, a == "-B"))
+        j = j + 2
+        continue
+      }
+      if (a.starts_with("-b") || a.starts_with("-B")) && a.length() > 2 {
+        if mode_opt.is_some() {
+          return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
+        }
+        let bname = station_ops::ops_slice_str(a, 2, a.length())
+        mode_opt = Some(WorktreeAddMode::Branch(bname, a.starts_with("-B")))
+        j = j + 1
+        continue
+      }
       return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
     }
     positionals.push(a)
     j = j + 1
   }
 
-  if !has_detach || positionals.length() < 1 || positionals.length() > 2 {
+  let mode = match mode_opt {
+    Some(m) => m
+    None => WorktreeAddMode::Checkout
+  }
+  if positionals.length() < 1 || positionals.length() > 2 {
+    return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
+  }
+  let explicit_commitish = positionals.length() == 2
+  if explicit_commitish && positionals[1].starts_with("-") {
     return ParsedWorktreeArgs::{ repo: repo, worktree_args: worktree_args, fast_path: None }
   }
 
-  // `git -C <repo> worktree add <rel_path>` resolves relative paths against `<repo>`, not `caller_cwd`.
   let abs_path = wt_resolve_path(sep, repo, positionals[0])
-  let commitish = if positionals.length() == 2 { positionals[1] } else { "HEAD" }
+  let commitish = if explicit_commitish { positionals[1] } else { "HEAD" }
   ParsedWorktreeArgs::{
     repo: repo,
     worktree_args: worktree_args,
-    fast_path: Some(WorktreeFastPath::{ abs_path: abs_path, commitish: commitish }),
+    fast_path: Some(WorktreeFastPath::{
+      abs_path: abs_path,
+      commitish: commitish,
+      explicit_commitish: explicit_commitish,
+      mode: mode,
+    }),
   }
 }
 
@@ -266,7 +304,6 @@ pub fn wt_extract_filter_drivers(content : Option[String]) -> Array[String] {
       idx = idx + 1
       continue
     }
-    // Skip the pattern token (quoted or unquoted).
     let mut rest = ""
     if line.starts_with("\"") {
       let mut k = 1
@@ -292,7 +329,6 @@ pub fn wt_extract_filter_drivers(content : Option[String]) -> Array[String] {
         k = k + 1
       }
     }
-    // Scan whitespace-separated attribute tokens for `filter=<driver>`.
     let mut p = 0
     let rn = rest.length()
     while p < rn {
@@ -315,16 +351,12 @@ pub fn wt_extract_filter_drivers(content : Option[String]) -> Array[String] {
   out
 }
 
-pub fn wt_has_filter_rule(content : Option[String]) -> Bool {
-  wt_extract_filter_drivers(content).length() > 0
-}
-
 fn wt_parse_configured_filter_drivers(raw : String) -> Map[String, Bool] {
   let drivers : Map[String, Bool] = Map::new()
   let lines = cli_split_lines(raw)
   let mut i = 0
   while i < lines.length() {
-    let line = cli_trim(lines[i])
+    let line = station_common::trim_ascii(lines[i])
     if line.length() > 0 {
       let mut sp = 0
       while sp < line.length() && !wt_is_ws(line.code_unit_at(sp) & 0xFF) {
@@ -430,7 +462,7 @@ fn wt_git_config_get(ports : CliPorts, repo : String, key : String) -> Result[Op
 fn wt_git_var_path(ports : CliPorts, repo : String, name : String) -> Result[String, String] {
   match wt_exec_git(ports, repo, ["var", name]) {
     Ok(res) => if res.exit_code == 0 {
-      Ok(cli_trim(station_ops::ops_bytes_to_str(res.stdout)))
+      Ok(station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout)))
     } else {
       Err("git var failed")
     }
@@ -482,21 +514,6 @@ fn wt_read_attr_file(ports : CliPorts, file_path : String) -> Result[Option[Stri
   }
 }
 
-fn wt_ascii_lower(s : String) -> String {
-  let sb = StringBuilder::new()
-  let mut i = 0
-  while i < s.length() {
-    let c = s.code_unit_at(i) & 0xFF
-    if c >= 65 && c <= 90 {
-      sb.write_byte((c + 32) as Byte)
-    } else {
-      sb.write_byte(c as Byte)
-    }
-    i = i + 1
-  }
-  sb.to_string()
-}
-
 fn wt_has_dotdot_segment(raw_path : String) -> Bool {
   let n = raw_path.length()
   let mut start = 0
@@ -521,8 +538,6 @@ fn wt_has_dotdot_segment(raw_path : String) -> Bool {
   false
 }
 
-/// Returns `Ok(None)` if no post-checkout hook exists, `Ok(Some(tree_path))` if a relative
-/// in-tree path must be checked against `ls-tree -r -z`, or `Err(())` to bypass CoW.
 fn wt_check_post_checkout_hook(
   ports : CliPorts,
   repo : String,
@@ -554,13 +569,10 @@ fn wt_check_post_checkout_hook(
           Ok(None)
         }
       }
-      // Relative hooksPath:
-      // 1) Check on disk relative to the new worktree root (catches ../hooks/post-checkout).
       let disk_hook = wt_resolve_path(ports.sep, abs_path, nodepath::join(ports.sep, [hp, "post-checkout"]))
       if wt_is_hook_executable(ports, disk_hook) {
         return Err(())
       }
-      // 2) Bypass conservatively if any `..` segment is present (avoids lexical collapse across symlinks).
       if wt_has_dotdot_segment(hp) {
         return Err(())
       }
@@ -568,7 +580,6 @@ fn wt_check_post_checkout_hook(
       if norm == ".." || norm.starts_with("../") {
         return Err(())
       }
-      // 3) Return in-tree path to check directly in `ls-tree -r -z` (including tracked symlink prefixes).
       let mut clean_rel = norm
       while clean_rel.starts_with("./") {
         clean_rel = station_ops::ops_slice_str(clean_rel, 2, clean_rel.length())
@@ -620,17 +631,14 @@ fn wt_run_preflight(
   abs_path : String,
   commitish : String,
 ) -> Option[WtPreflightOk] {
-  let same_vol = match ports.same_cloneable_volume {
-    Some(f) => f
-    None => return None
-  }
+  let same_vol = ports.same_cloneable_volume?
   if ports.clone_tree is None {
     return None
   }
 
   let common_git_dir = match wt_exec_git(ports, repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
     Ok(res) => if res.exit_code == 0 {
-      cli_trim(station_ops::ops_bytes_to_str(res.stdout))
+      station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
     } else {
       return None
     }
@@ -647,7 +655,7 @@ fn wt_run_preflight(
     extra_env=wt_no_lazy_env(),
   ) {
     Ok(res) => if res.exit_code == 0 {
-      cli_trim(station_ops::ops_bytes_to_str(res.stdout))
+      station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
     } else {
       return None
     }
@@ -657,7 +665,6 @@ fn wt_run_preflight(
     return None
   }
 
-  // If absPath already exists and is non-empty (or not a directory), defer to native git error handling.
   match (ports.fs.lstat)(abs_path) {
     Ok(st) => {
       if !st.is_dir || st.is_link {
@@ -673,22 +680,16 @@ fn wt_run_preflight(
     Err(_) => ()
   }
 
-  // Check volume cloneability against nearest existing ancestor without mutating parent directories.
-  let ancestor = match wt_nearest_existing_ancestor(ports, abs_path) {
-    Some(a) => a
-    None => return None
-  }
+  let ancestor = wt_nearest_existing_ancestor(ports, abs_path)?
   if !same_vol(common_git_dir, ancestor) {
     return None
   }
 
-  // post-checkout hook gate.
   let in_tree_hook_path = match wt_check_post_checkout_hook(ports, repo, common_git_dir, abs_path) {
     Ok(p) => p
     Err(_) => return None
   }
 
-  // Check configured external filter drivers (`filter.<driver>.(clean|smudge|process)`).
   let filter_cfg_res = match wt_exec_git(ports, repo, ["config", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]) {
     Ok(r) => r
     Err(_) => return None
@@ -707,7 +708,6 @@ fn wt_run_preflight(
     Map::new()
   }
 
-  // Global/system/info attributes + submodule & in-tree hook / .gitattributes filter gate.
   let global_attr_path = match wt_git_var_path(ports, repo, "GIT_ATTR_GLOBAL") {
     Ok(p) => p
     Err(_) => return None
@@ -748,7 +748,7 @@ fn wt_run_preflight(
     Err(_) => return None
   }
   let hook_low_opt = match in_tree_hook_path {
-    Some(hp) => Some(wt_ascii_lower(hp))
+    Some(hp) => Some(station_common::ascii_lower(hp))
     None => None
   }
   let attr_blobs : Map[String, Bool] = Map::new()
@@ -765,11 +765,10 @@ fn wt_run_preflight(
       let path_part = station_ops::ops_slice_str(record, tab + 1, record.length())
       match hook_low_opt {
         Some(hp_low) => {
-          let p_low = wt_ascii_lower(path_part)
+          let p_low = station_common::ascii_lower(path_part)
           if p_low == hp_low {
             return None
           }
-          // Tracked symlink (`120000`) on any prefix of `core.hooksPath` (e.g. `hooks -> scripts`).
           if record.starts_with("120000 ") && hp_low.starts_with(p_low + "/") {
             return None
           }
@@ -858,8 +857,8 @@ fn wt_parse_meta(meta_text : String) -> Option[(String, String)] {
   match base_codec::json_parse(meta_text) {
     base_codec::JsonParseResult::Ok(j) => {
       let commit_key = "com" + "mit"
-      let oid_opt = cli_json_opt_str(base_codec::json_get(j, commit_key))
-      let fp_opt = cli_json_opt_str(base_codec::json_get(j, "checkoutFingerprint"))
+      let oid_opt = station_common::json_str_field(j, commit_key)
+      let fp_opt = station_common::json_str_field(j, "checkoutFingerprint")
       match (oid_opt, fp_opt) {
         (Some(oid), Some(fp)) => if wt_is_hex40(oid) && wt_is_hex64(fp) { Some((oid, fp)) } else { None }
         _ => None
@@ -869,8 +868,6 @@ fn wt_parse_meta(meta_text : String) -> Option[(String, String)] {
   }
 }
 
-/// Shared validator for both readers (`wt_list_matching_generations`) and GC (`wt_cleanup_cow_dir`):
-/// requires `tree/` dir, `index` file, valid `meta.json`, and `wt_make_gen_key(oid, fp) == name`.
 fn wt_validate_generation(
   ports : CliPorts,
   cow_dir : String,
@@ -973,7 +970,7 @@ fn wt_diff_touches_gitattributes(
 fn wt_default_base_commit(ports : CliPorts, repo : String) -> Option[String] {
   match wt_exec_git(ports, repo, ["rev-parse", "--verify", "origin/HEAD^{commit}"], extra_env=wt_no_lazy_env()) {
     Ok(res) => if res.exit_code == 0 {
-      let oid = cli_trim(station_ops::ops_bytes_to_str(res.stdout))
+      let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
       if wt_is_hex40(oid) {
         return Some(oid)
       }
@@ -982,7 +979,7 @@ fn wt_default_base_commit(ports : CliPorts, repo : String) -> Option[String] {
   }
   match wt_exec_git(ports, repo, ["rev-parse", "--verify", "HEAD^{commit}"], extra_env=wt_no_lazy_env()) {
     Ok(res) => if res.exit_code == 0 {
-      let oid = cli_trim(station_ops::ops_bytes_to_str(res.stdout))
+      let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
       if wt_is_hex40(oid) {
         return Some(oid)
       }
@@ -1028,6 +1025,16 @@ fn wt_copy_file(ports : CliPorts, src : String, dst : String) -> Bool {
   }
 }
 
+fn wt_clone_or_copy_file(ports : CliPorts, src : String, dst : String, excl : Bool) -> Bool {
+  match ports.clone_file {
+    Some(f) => match f(src, dst, excl) {
+      Ok(_) => true
+      Err(_) => false
+    }
+    None => wt_copy_file(ports, src, dst)
+  }
+}
+
 fn wt_strip_skip_worktree_bits(ports : CliPorts, abs_path : String, tmp_index : String) -> Bool {
   let env_map : Map[String, String] = Map::new()
   env_map.set("GIT_INDEX_FILE", tmp_index)
@@ -1054,11 +1061,9 @@ fn wt_strip_skip_worktree_bits(ports : CliPorts, abs_path : String, tmp_index : 
         if entry_len < 3 || (buf[start + 1].to_int() & 0xFF) != 0x20 {
           return false
         }
-        // Reject sparse directory entries (`index.sparse`) ending with '/'.
         if (buf[i - 1].to_int() & 0xFF) == 0x2F {
           return false
         }
-        // 'S' == 0x53: CE_SKIP_WORKTREE bit set.
         if (buf[start].to_int() & 0xFF) == 0x53 {
           let mut k = start + 2
           while k < i {
@@ -1130,7 +1135,7 @@ fn wt_promote_generation(
   }
   wt_remove_path(ports, nodepath::join(ports.sep, [tmp_tree, ".git"]))
   let tmp_index = nodepath::join(ports.sep, [tmp, "index"])
-  if !wt_copy_file(ports, nodepath::join(ports.sep, [wt_git_dir, "index"]), tmp_index) {
+  if !wt_clone_or_copy_file(ports, nodepath::join(ports.sep, [wt_git_dir, "index"]), tmp_index, true) {
     wt_remove_path(ports, tmp)
     return false
   }
@@ -1153,7 +1158,6 @@ fn wt_promote_generation(
     }
   }
 
-  // Immutable `<commit_oid>-<fp16>` directory: never delete an existing target (zero reader race).
   let target = nodepath::join(ports.sep, [cow_dir, wt_make_gen_key(commit_oid, checkout_fingerprint)])
   match (ports.fs.rename)(tmp, target) {
     Ok(_) => true
@@ -1223,7 +1227,6 @@ fn wt_cleanup_cow_dir(ports : CliPorts, cow_dir : String, keep_prefer_key : Opti
     i = i + 1
   }
 
-  // Insertion sort newest-first (at most a handful of generations).
   let mut a = 1
   while a < gens.length() {
     let cur = gens[a]
@@ -1243,7 +1246,220 @@ fn wt_cleanup_cow_dir(ports : CliPorts, cow_dir : String, keep_prefer_key : Opti
   }
 }
 
-/// Detailed CoW worktree execution returning metadata for unit tests and CLI dispatch.
+fn wt_branch_commit_oid(ports : CliPorts, repo : String, branch_name : String) -> Option[String] {
+  match wt_exec_git(
+    ports,
+    repo,
+    ["rev-parse", "--verify", "-q", "refs/heads/" + branch_name + "^{commit}"],
+    extra_env=wt_no_lazy_env(),
+  ) {
+    Ok(res) => if res.exit_code == 0 {
+      let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
+      if wt_is_hex40(oid) { Some(oid) } else { None }
+    } else {
+      None
+    }
+    Err(_) => None
+  }
+}
+
+enum WtRemoteGuess {
+  Unique(String)
+  NoneFound
+  Ambiguous
+}
+
+fn wt_has_glob_meta(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c == 42 || c == 63 || c == 91 || c == 92 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn wt_strip_trailing_seps(s : String) -> String {
+  let mut end = s.length()
+  while end > 1 {
+    let c = s.code_unit_at(end - 1) & 0xFF
+    if c == 47 || c == 92 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  station_ops::ops_slice_str(s, 0, end)
+}
+
+fn wt_guess_remote_commit_oid(ports : CliPorts, repo : String, branch_name : String) -> WtRemoteGuess {
+  if branch_name.length() == 0 || branch_name == "HEAD" || wt_has_glob_meta(branch_name) {
+    return WtRemoteGuess::NoneFound
+  }
+  match wt_exec_git(ports, repo, ["config", "--type=bool", "--get", "worktree.guessRemote"]) {
+    Ok(res) => {
+      if res.exit_code == 0 && station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout)) == "false" {
+        return WtRemoteGuess::NoneFound
+      }
+      if res.exit_code != 0 && res.exit_code != 1 {
+        return WtRemoteGuess::Ambiguous
+      }
+    }
+    Err(_) => return WtRemoteGuess::Ambiguous
+  }
+  let def_remote = match wt_git_config_get(ports, repo, "checkout.defaultRemote") {
+    Ok(v) => v
+    Err(_) => return WtRemoteGuess::Ambiguous
+  }
+  match def_remote {
+    Some(dr) => if dr.length() > 0 {
+      return match wt_exec_git(
+        ports,
+        repo,
+        ["rev-parse", "--verify", "-q", "refs/remotes/" + dr + "/" + branch_name + "^{commit}"],
+        extra_env=wt_no_lazy_env(),
+      ) {
+        Ok(res) => if res.exit_code == 0 {
+          let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
+          if wt_is_hex40(oid) { WtRemoteGuess::Unique(oid) } else { WtRemoteGuess::Ambiguous }
+        } else {
+          WtRemoteGuess::NoneFound
+        }
+        Err(_) => WtRemoteGuess::Ambiguous
+      }
+    }
+    None => ()
+  }
+  let refs_res = match wt_exec_git(
+    ports,
+    repo,
+    ["for-each-ref", "--format=%(refname)\t%(objectname)", "refs/remotes/*/" + branch_name],
+    extra_env=wt_no_lazy_env(),
+  ) {
+    Ok(r) => if r.exit_code == 0 { r } else { return WtRemoteGuess::Ambiguous }
+    Err(_) => return WtRemoteGuess::Ambiguous
+  }
+  let raw_lines = cli_split_lines(station_ops::ops_bytes_to_str(refs_res.stdout))
+  let non_empty : Array[String] = []
+  let mut i = 0
+  while i < raw_lines.length() {
+    let tr = station_common::trim_ascii(raw_lines[i])
+    if tr.length() > 0 {
+      non_empty.push(tr)
+    }
+    i = i + 1
+  }
+  if non_empty.length() == 0 {
+    return WtRemoteGuess::NoneFound
+  }
+  if non_empty.length() > 1 {
+    return WtRemoteGuess::Ambiguous
+  }
+  let line = non_empty[0]
+  let tab = line.index_of("\t")
+  if tab <= 0 {
+    return WtRemoteGuess::Ambiguous
+  }
+  let ref_name = station_ops::ops_slice_str(line, 0, tab)
+  match wt_exec_git(
+    ports,
+    repo,
+    ["rev-parse", "--verify", "-q", ref_name + "^{commit}"],
+    extra_env=wt_no_lazy_env(),
+  ) {
+    Ok(peeled) => if peeled.exit_code == 0 {
+      let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(peeled.stdout))
+      if wt_is_hex40(oid) { WtRemoteGuess::Unique(oid) } else { WtRemoteGuess::Ambiguous }
+    } else {
+      WtRemoteGuess::Ambiguous
+    }
+    Err(_) => WtRemoteGuess::Ambiguous
+  }
+}
+
+fn wt_resolve_checkout_target(
+  ports : CliPorts,
+  repo : String,
+  abs_path : String,
+  commitish : String,
+  explicit_commitish : Bool,
+) -> Option[(String, Option[String])] {
+  if explicit_commitish {
+    match wt_branch_commit_oid(ports, repo, commitish) {
+      Some(local_oid) => return Some((local_oid, None))
+      None => ()
+    }
+    match wt_exec_git(
+      ports,
+      repo,
+      ["rev-parse", "--verify", "-q", commitish + "^{commit}"],
+      extra_env=wt_no_lazy_env(),
+    ) {
+      Ok(res) => if res.exit_code == 0 {
+        let oid = station_common::trim_ascii(station_ops::ops_bytes_to_str(res.stdout))
+        if wt_is_hex40(oid) {
+          return Some((oid, Some(commitish)))
+        }
+      }
+      Err(_) => ()
+    }
+    return match wt_guess_remote_commit_oid(ports, repo, commitish) {
+      WtRemoteGuess::Unique(oid) => Some((oid, Some(commitish)))
+      _ => None
+    }
+  }
+
+  let guess_name = nodepath::basename(ports.sep, wt_strip_trailing_seps(abs_path))
+  if guess_name.length() == 0 || guess_name == "." || guess_name == ".." {
+    return None
+  }
+  if wt_branch_commit_oid(ports, repo, guess_name).is_some() {
+    return None
+  }
+  Some(("HEAD", Some(guess_name)))
+}
+
+fn wt_rollback_worktree_and_new_branch(
+  ports : CliPorts,
+  repo : String,
+  abs_path : String,
+  new_branch_name : Option[String],
+  expected_oid : Option[String],
+) -> Bool {
+  let rm_ok = match wt_exec_git(ports, repo, ["worktree", "remove", "--force", "--", abs_path]) {
+    Ok(r) => r.exit_code == 0
+    Err(_) => false
+  }
+  if !rm_ok {
+    return false
+  }
+  match (ports.fs.readdir)(abs_path) {
+    Ok(entries) => if entries.length() == 0 {
+      let _ = (ports.fs.remove)(abs_path)
+    }
+    Err(_) => ()
+  }
+  match new_branch_name {
+    Some(bname) => {
+      let exp = match expected_oid {
+        Some(oid) => if wt_is_hex40(oid) { oid } else { return false }
+        None => return false
+      }
+      let del_ok = match wt_exec_git(ports, repo, ["update-ref", "-d", "refs/heads/" + bname, exp]) {
+        Ok(r) => r.exit_code == 0
+        Err(_) => false
+      }
+      if !del_ok {
+        return false
+      }
+    }
+    None => ()
+  }
+  true
+}
+
 pub fn run_worktree_cow_detailed(
   argv : Array[String],
   env : Map[String, String],
@@ -1260,7 +1476,27 @@ pub fn run_worktree_cow_detailed(
     }
   }
 
-  let pre = match wt_run_preflight(ports, parsed.repo, fp.abs_path, fp.commitish) {
+  let mut pre_commitish = fp.commitish
+  let mut checkout_candidate_new_branch : Option[String] = None
+  match fp.mode {
+    WorktreeAddMode::Checkout => {
+      match wt_resolve_checkout_target(ports, parsed.repo, fp.abs_path, fp.commitish, fp.explicit_commitish) {
+        Some((pc, cand_nb)) => {
+          pre_commitish = pc
+          checkout_candidate_new_branch = cand_nb
+        }
+        None => return WorktreeCowOutcome::{
+          result: wt_passthrough_git(ports, parsed.repo, parsed.worktree_args),
+          used_cow: false,
+          promoted: false,
+          hit_gen: None,
+        }
+      }
+    }
+    _ => ()
+  }
+
+  let pre = match wt_run_preflight(ports, parsed.repo, fp.abs_path, pre_commitish) {
     Some(p) => p
     None => return WorktreeCowOutcome::{
       result: wt_passthrough_git(ports, parsed.repo, parsed.worktree_args),
@@ -1298,12 +1534,51 @@ pub fn run_worktree_cow_detailed(
     }
   }
 
-  // Step A: register detached worktree without checkout.
-  let add_res = match wt_exec_git(
-    ports,
-    parsed.repo,
-    ["worktree", "add", "--no-checkout", "--detach", fp.abs_path, pre.commit_oid],
-  ) {
+  let mut new_branch_for_rollback : Option[String] = None
+  let mut normalized_force_b = false
+  let step_a_args : Array[String] = ["worktree", "add", "--no-checkout"]
+  match fp.mode {
+    WorktreeAddMode::Detach => {
+      step_a_args.push("--detach")
+      step_a_args.push("--")
+      step_a_args.push(fp.abs_path)
+      step_a_args.push(pre.commit_oid)
+    }
+    WorktreeAddMode::Branch(bname, force) => {
+      if force {
+        match wt_branch_commit_oid(ports, parsed.repo, bname) {
+          Some(_) => {
+            step_a_args.push("-B")
+            step_a_args.push(bname)
+          }
+          None => {
+            normalized_force_b = true
+            new_branch_for_rollback = Some(bname)
+            step_a_args.push("-b")
+            step_a_args.push(bname)
+          }
+        }
+      } else {
+        new_branch_for_rollback = Some(bname)
+        step_a_args.push("-b")
+        step_a_args.push(bname)
+      }
+      step_a_args.push("--")
+      step_a_args.push(fp.abs_path)
+      if fp.explicit_commitish {
+        step_a_args.push(fp.commitish)
+      }
+    }
+    WorktreeAddMode::Checkout => {
+      step_a_args.push("--")
+      step_a_args.push(fp.abs_path)
+      if fp.explicit_commitish {
+        step_a_args.push(fp.commitish)
+      }
+    }
+  }
+
+  let add_res = match wt_exec_git(ports, parsed.repo, step_a_args) {
     Ok(r) => r
     Err(e) => return WorktreeCowOutcome::{
       result: CliResult::err(1, "stillfail worktree: failed to run git: " + e + "\n"),
@@ -1313,11 +1588,27 @@ pub fn run_worktree_cow_detailed(
     }
   }
   if add_res.exit_code != 0 {
+    let stderr_str = station_ops::ops_bytes_to_str(add_res.stderr)
+    if normalized_force_b && stderr_str.index_of("already exists") >= 0 && !(ports.fs.lstat)(fp.abs_path).is_ok() {
+      match fp.mode {
+        WorktreeAddMode::Branch(bname, true) => {
+          if wt_branch_commit_oid(ports, parsed.repo, bname).is_some() {
+            return WorktreeCowOutcome::{
+              result: wt_passthrough_git(ports, parsed.repo, parsed.worktree_args),
+              used_cow: false,
+              promoted: false,
+              hit_gen: None,
+            }
+          }
+        }
+        _ => ()
+      }
+    }
     return WorktreeCowOutcome::{
       result: CliResult::{
         exit_code: add_res.exit_code,
         stdout: station_ops::ops_bytes_to_str(add_res.stdout),
-        stderr: station_ops::ops_bytes_to_str(add_res.stderr),
+        stderr: stderr_str,
       },
       used_cow: true,
       promoted: false,
@@ -1325,11 +1616,100 @@ pub fn run_worktree_cow_detailed(
     }
   }
 
+  match fp.mode {
+    WorktreeAddMode::Checkout => match checkout_candidate_new_branch {
+      Some(cand_nb) => match wt_exec_git(ports, fp.abs_path, ["symbolic-ref", "-q", "HEAD"]) {
+        Ok(sr) => if sr.exit_code == 0 && station_common::trim_ascii(station_ops::ops_bytes_to_str(sr.stdout)) == "refs/heads/" + cand_nb {
+          new_branch_for_rollback = Some(cand_nb)
+        }
+        Err(_) => ()
+      }
+      None => ()
+    }
+    _ => ()
+  }
+
+  let mut actual_oid = pre.commit_oid
+  match fp.mode {
+    WorktreeAddMode::Detach => ()
+    _ => {
+      let head_oid_opt = match wt_exec_git(
+        ports,
+        fp.abs_path,
+        ["rev-parse", "--verify", "HEAD^{commit}"],
+        extra_env=wt_no_lazy_env(),
+      ) {
+        Ok(r) => if r.exit_code == 0 {
+          let s = station_common::trim_ascii(station_ops::ops_bytes_to_str(r.stdout))
+          if wt_is_hex40(s) { Some(s) } else { None }
+        } else {
+          None
+        }
+        Err(_) => None
+      }
+      match head_oid_opt {
+        Some(h_oid) => actual_oid = h_oid
+        None => {
+          let _ = wt_rollback_worktree_and_new_branch(ports, parsed.repo, fp.abs_path, None, None)
+          return WorktreeCowOutcome::{
+            result: CliResult::err(1, "stillfail worktree: failed to verify registered HEAD\n"),
+            used_cow: true,
+            promoted: false,
+            hit_gen: None,
+          }
+        }
+      }
+      if actual_oid != pre.commit_oid {
+        match wt_exec_git(ports, fp.abs_path, ["-c", "submodule.recurse=false", "checkout", "-f", "-q", "HEAD"]) {
+          Ok(co) => if co.exit_code == 0 {
+            return WorktreeCowOutcome::{
+              result: CliResult::{
+                exit_code: 0,
+                stdout: "",
+                stderr: station_ops::ops_bytes_to_str(add_res.stderr),
+              },
+              used_cow: false,
+              promoted: false,
+              hit_gen: None,
+            }
+          } else {
+            let _ = wt_rollback_worktree_and_new_branch(ports, parsed.repo, fp.abs_path, None, None)
+            return WorktreeCowOutcome::{
+              result: CliResult::{
+                exit_code: co.exit_code,
+                stdout: station_ops::ops_bytes_to_str(co.stdout),
+                stderr: station_ops::ops_bytes_to_str(co.stderr),
+              },
+              used_cow: false,
+              promoted: false,
+              hit_gen: None,
+            }
+          }
+          Err(e) => {
+            let _ = wt_rollback_worktree_and_new_branch(ports, parsed.repo, fp.abs_path, None, None)
+            return WorktreeCowOutcome::{
+              result: CliResult::err(1, e + "\n"),
+              used_cow: false,
+              promoted: false,
+              hit_gen: None,
+            }
+          }
+        }
+      }
+    }
+  }
+
   let wt_git_dir = match wt_exec_git(ports, fp.abs_path, ["rev-parse", "--absolute-git-dir"]) {
     Ok(r) => if r.exit_code == 0 {
-      cli_trim(station_ops::ops_bytes_to_str(r.stdout))
+      station_common::trim_ascii(station_ops::ops_bytes_to_str(r.stdout))
     } else {
-      let _ = wt_exec_git(ports, parsed.repo, ["worktree", "remove", "--force", fp.abs_path])
+      let _ = wt_rollback_worktree_and_new_branch(
+        ports,
+        parsed.repo,
+        fp.abs_path,
+        new_branch_for_rollback,
+        Some(actual_oid),
+      )
       return WorktreeCowOutcome::{
         result: CliResult::err(r.exit_code, station_ops::ops_bytes_to_str(r.stderr)),
         used_cow: true,
@@ -1338,7 +1718,13 @@ pub fn run_worktree_cow_detailed(
       }
     }
     Err(e) => {
-      let _ = wt_exec_git(ports, parsed.repo, ["worktree", "remove", "--force", fp.abs_path])
+      let _ = wt_rollback_worktree_and_new_branch(
+        ports,
+        parsed.repo,
+        fp.abs_path,
+        new_branch_for_rollback,
+        Some(actual_oid),
+      )
       return WorktreeCowOutcome::{
         result: CliResult::err(1, e + "\n"),
         used_cow: true,
@@ -1348,7 +1734,6 @@ pub fn run_worktree_cow_detailed(
     }
   }
 
-  // Step B: populate working tree and index from matched CoW generation.
   let mut hit_gen : Option[String] = None
   match selected_gen {
     Some(cand) => {
@@ -1360,10 +1745,11 @@ pub fn run_worktree_cow_detailed(
         None => false
       }
       let idx_ok = if clone_ok {
-        wt_copy_file(
+        wt_clone_or_copy_file(
           ports,
           nodepath::join(ports.sep, [cow_dir, cand.dir_name, "index"]),
           nodepath::join(ports.sep, [wt_git_dir, "index"]),
+          false,
         )
       } else {
         false
@@ -1387,11 +1773,16 @@ pub fn run_worktree_cow_detailed(
     None => ()
   }
 
-  // Step C: always finalize working tree and index against target commit (handles diffs and sparse checkout).
-  let reset_res = match wt_exec_git(ports, fp.abs_path, ["reset", "--hard", "-q"]) {
+  let reset_res = match wt_exec_git(ports, fp.abs_path, ["reset", "--hard", "-q", "--no-recurse-submodules", "HEAD"]) {
     Ok(r) => r
     Err(e) => {
-      let _ = wt_exec_git(ports, parsed.repo, ["worktree", "remove", "--force", fp.abs_path])
+      let _ = wt_rollback_worktree_and_new_branch(
+        ports,
+        parsed.repo,
+        fp.abs_path,
+        new_branch_for_rollback,
+        Some(actual_oid),
+      )
       return WorktreeCowOutcome::{
         result: CliResult::err(1, e + "\n"),
         used_cow: true,
@@ -1401,7 +1792,13 @@ pub fn run_worktree_cow_detailed(
     }
   }
   if reset_res.exit_code != 0 {
-    let _ = wt_exec_git(ports, parsed.repo, ["worktree", "remove", "--force", fp.abs_path])
+    let _ = wt_rollback_worktree_and_new_branch(
+      ports,
+      parsed.repo,
+      fp.abs_path,
+      new_branch_for_rollback,
+      Some(actual_oid),
+    )
     return WorktreeCowOutcome::{
       result: CliResult::{
         exit_code: reset_res.exit_code,
@@ -1414,7 +1811,6 @@ pub fn run_worktree_cow_detailed(
     }
   }
 
-  // Step D: opportunistic lockless promotion (best-effort; never fails the command).
   let mut promoted = false
   let mut should_promote = candidates.length() == 0
   if !should_promote && !has_valid_exact {
@@ -1426,21 +1822,32 @@ pub fn run_worktree_cow_detailed(
     }
   }
   if should_promote && !has_valid_exact {
-    promoted = wt_promote_generation(
+    let still_expected = match wt_exec_git(
       ports,
-      cow_dir,
       fp.abs_path,
-      wt_git_dir,
-      pre.commit_oid,
-      pre.checkout_fingerprint,
-    )
+      ["rev-parse", "--verify", "HEAD^{commit}"],
+      extra_env=wt_no_lazy_env(),
+    ) {
+      Ok(r) => r.exit_code == 0 && station_common::trim_ascii(station_ops::ops_bytes_to_str(r.stdout)) == pre.commit_oid
+      Err(_) => false
+    }
+    if still_expected {
+      promoted = wt_promote_generation(
+        ports,
+        cow_dir,
+        fp.abs_path,
+        wt_git_dir,
+        pre.commit_oid,
+        pre.checkout_fingerprint,
+      )
+    }
   }
   let keep_key = if promoted {
     Some(wt_make_gen_key(pre.commit_oid, pre.checkout_fingerprint))
   } else {
     None
   }
-  wt_cleanup_cow_dir(ports, cow_dir, keep_key)
+  wt_after_reset_hooks(ports, cow_dir, keep_key, pre.common_git_dir, fp.abs_path)
 
   WorktreeCowOutcome::{
     result: CliResult::{
@@ -1454,11 +1861,10 @@ pub fn run_worktree_cow_detailed(
   }
 }
 
-/// CLI entrypoint called from `dispatch_cli` (`stillfail [-C <repo>] worktree ...`).
 pub fn run_worktree_command(
   argv : Array[String],
   env : Map[String, String],
   ports : CliPorts,
 ) -> CliResult {
-  run_worktree_cow_detailed(argv, env, ports).result
+  wt_dispatch_worktree_command(argv, env, ports)
 }

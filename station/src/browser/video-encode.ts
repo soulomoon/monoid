@@ -607,6 +607,13 @@ export class HelperVideoEncoder implements BrowserVideoEncoder {
 let ffmpegProbeCache: Promise<boolean> | null = null;
 let ffmpegProbeOverride: (() => Promise<boolean>) | null = null;
 
+/** FFmpeg CLI args that print `-fps_mode` (omitted from short `-h` help). */
+export const FFMPEG_HELP_ARGS = ["-hide_banner", "-h", "long"] as const;
+
+export function ffmpegHelpSupportsFpsMode(helpOutput: string): boolean {
+  return /-fps_mode\b/.test(helpOutput);
+}
+
 /** For tests: override or clear ffmpeg availability probe. */
 export function setFfmpegProbeForTest(probe: (() => Promise<boolean>) | null): void {
   ffmpegProbeOverride = probe;
@@ -616,15 +623,95 @@ export function setFfmpegProbeForTest(probe: (() => Promise<boolean>) | null): v
 export function ffmpegAvailable(): Promise<boolean> {
   if (ffmpegProbeOverride !== null) return ffmpegProbeOverride();
   ffmpegProbeCache ??= new Promise<boolean>((resolve) => {
-    // Verify ffmpeg actually has libx264 AND supports -fps_mode (FFmpeg >= 5.1) so older/LGPL builds fall back to JPEG cleanly.
-    execFile("ffmpeg", ["-hide_banner", "-encoders"], { timeout: 3_000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
-      if (err || !/\blibx264\b/.test(String(stdout))) return resolve(false);
-      execFile("ffmpeg", ["-hide_banner", "-h"], { timeout: 3_000, maxBuffer: 2 * 1024 * 1024 }, (hErr, hOut) => {
-        resolve(!hErr && /-fps_mode\b/.test(String(hOut)));
+    // Verify ffmpeg has libx264 AND supports -fps_mode (FFmpeg >= 5.1) so older/LGPL builds fall back to JPEG cleanly.
+    // Note: `-fps_mode` only appears in `-h long` (or `-h full`), never in basic `-h`.
+    execFile("ffmpeg", ["-hide_banner", "-encoders"], { timeout: 5_000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+      if (err) {
+        if (err.killed) ffmpegProbeCache = null;
+        return resolve(false);
+      }
+      if (!/\blibx264\b/.test(String(stdout))) return resolve(false);
+      execFile("ffmpeg", [...FFMPEG_HELP_ARGS], { timeout: 5_000, maxBuffer: 2 * 1024 * 1024 }, (hErr, hOut) => {
+        if (hErr) {
+          if (hErr.killed) ffmpegProbeCache = null;
+          return resolve(false);
+        }
+        resolve(ffmpegHelpSupportsFpsMode(String(hOut)));
       });
     });
   });
   return ffmpegProbeCache;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal EBML / Matroska V_MJPEG packetizer for zero-lookahead ffmpeg stdin
+// ---------------------------------------------------------------------------
+// Feeding raw JPEGs via `-f image2pipe -vcodec mjpeg` goes through ffmpeg's `mjpeg_parser`, which holds
+// every frame until the next SOI (`0xFF 0xD8`) arrives — stalling the last frame indefinitely on static
+// or click-updated pages. Wrapping each JPEG in a known-size Matroska Cluster + SimpleBlock lets ffmpeg
+// emit every single frame (including frame 1 and static updates) immediately with zero lookahead.
+
+function ebmlVint(size: number): Uint8Array {
+  if (size < 0x7f) return Uint8Array.from([size | 0x80]);
+  if (size < 0x3fff) return Uint8Array.from([(size >> 8) | 0x40, size & 0xff]);
+  if (size < 0x1fffff) return Uint8Array.from([(size >> 16) | 0x20, (size >> 8) & 0xff, size & 0xff]);
+  return Uint8Array.from([((size >>> 24) & 0x0f) | 0x10, (size >>> 16) & 0xff, (size >>> 8) & 0xff, size & 0xff]);
+}
+
+function ebmlUint(value: number): Uint8Array {
+  let v = BigInt(Math.max(0, Math.floor(value)));
+  if (v === 0n) return Uint8Array.from([0]);
+  const bytes: number[] = [];
+  while (v > 0n) {
+    bytes.unshift(Number(v & 0xffn));
+    v >>= 8n;
+  }
+  return Uint8Array.from(bytes);
+}
+
+function ebmlElem(id: readonly number[], body: Uint8Array): Buffer {
+  return Buffer.concat([Buffer.from(id), ebmlVint(body.length), body]);
+}
+
+const EBML_SEGMENT_UNKNOWN = Buffer.from([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+const SIMPLE_BLOCK_HEAD = Buffer.from([0x81, 0x00, 0x00, 0x80]); // track 1, rel_ts=0, keyframe
+
+export function buildMkvMjpegHeader(width: number, height: number, fps: number): Buffer {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const defaultDurationNs = Math.round(1_000_000_000 / clampFps(fps));
+  const ebml = ebmlElem(
+    [0x1a, 0x45, 0xdf, 0xa3],
+    Buffer.concat([
+      ebmlElem([0x42, 0x86], ebmlUint(1)), // EBMLVersion
+      ebmlElem([0x42, 0xf7], ebmlUint(1)), // EBMLReadVersion
+      ebmlElem([0x42, 0xf2], ebmlUint(4)), // EBMLMaxIDLength
+      ebmlElem([0x42, 0xf3], ebmlUint(8)), // EBMLMaxSizeLength
+      ebmlElem([0x42, 0x82], Buffer.from("matroska")), // DocType
+      ebmlElem([0x42, 0x87], ebmlUint(2)), // DocTypeVersion
+      ebmlElem([0x42, 0x85], ebmlUint(2)), // DocTypeReadVersion
+    ]),
+  );
+  const info = ebmlElem([0x15, 0x49, 0xa9, 0x66], ebmlElem([0x2a, 0xd7, 0xb1], ebmlUint(1_000_000))); // TimecodeScale = 1 ms
+  const track = ebmlElem(
+    [0xae],
+    Buffer.concat([
+      ebmlElem([0xd7], ebmlUint(1)), // TrackNumber
+      ebmlElem([0x73, 0xc5], ebmlUint(1)), // TrackUID
+      ebmlElem([0x83], ebmlUint(1)), // TrackType = video
+      ebmlElem([0x23, 0xe3, 0x83], ebmlUint(defaultDurationNs)), // DefaultDuration
+      ebmlElem([0x86], Buffer.from("V_MJPEG")), // CodecID
+      ebmlElem([0xe0], Buffer.concat([ebmlElem([0xb0], ebmlUint(w)), ebmlElem([0xba], ebmlUint(h))])), // Video
+    ]),
+  );
+  const tracks = ebmlElem([0x16, 0x54, 0xae, 0x6b], track);
+  return Buffer.concat([ebml, EBML_SEGMENT_UNKNOWN, info, tracks]);
+}
+
+export function buildMkvMjpegFrame(tsMs: number, jpeg: Uint8Array): Buffer {
+  const tc = ebmlElem([0xe7], ebmlUint(tsMs));
+  const sb = ebmlElem([0xa3], Buffer.concat([SIMPLE_BLOCK_HEAD, jpeg]));
+  return ebmlElem([0x1f, 0x43, 0xb6, 0x75], Buffer.concat([tc, sb]));
 }
 
 export type FfmpegSpawn = (args: string[]) => ChildProcess;
@@ -639,6 +726,11 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
   #parser = new AnnexBParser();
   #width = 0;
   #height = 0;
+  #rawWidth = 0;
+  #rawHeight = 0;
+  #headerWritten = false;
+  #clusterBaseTs: number | null = null;
+  #lastClusterTs = -1;
   #tsQueue: number[] = [];
   #lastOutTs = 0;
   #lastInTs = 0;
@@ -647,7 +739,6 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
   #draining = false;
   #lastRestart = -Infinity;
   #flushTimer: (() => void) | null = null;
-  #primeTimer: (() => void) | null = null;
   #emittedForChild = false;
   readonly #out: H264FrameQueue;
   #closed = false;
@@ -657,13 +748,15 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
     this.#bitrate = clampBitrate(opts.bitrate);
     this.#activeBitrate = this.#bitrate;
     this.#fps = clampFps(opts.fps);
+    this.#rawWidth = Math.max(0, Math.round(opts.width ?? 0));
+    this.#rawHeight = Math.max(0, Math.round(opts.height ?? 0));
     this.#width = even(opts.width ?? 0);
     this.#height = even(opts.height ?? 0);
     this.#spawnFn = opts.spawn ?? ((args) => spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "ignore"] }));
     this.#out = new H264FrameQueue(() => this.requestKeyframe());
   }
 
-  static buildArgs(bitrate: number, fps: number): string[] {
+  static buildArgs(bitrate: number, _fps: number): string[] {
     const rate = clampBitrate(bitrate);
     const maxrate = Math.round(rate * 1.15);
     const bufsize = Math.max(65_536, Math.round(rate * 0.25));
@@ -671,8 +764,6 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
       "-hide_banner",
       "-loglevel",
       "error",
-      "-fflags",
-      "nobuffer",
       "-flags",
       "low_delay",
       "-probesize",
@@ -682,11 +773,7 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
       "-threads",
       "1",
       "-f",
-      "image2pipe",
-      "-vcodec",
-      "mjpeg",
-      "-framerate",
-      String(clampFps(fps)),
+      "matroska",
       "-i",
       "pipe:0",
       "-fps_mode",
@@ -728,6 +815,8 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
     const h = dims ? even(dims.height) : this.#height;
     const sizeChanged = dims !== null && (w !== this.#width || h !== this.#height);
     if (dims !== null) {
+      this.#rawWidth = dims.width;
+      this.#rawHeight = dims.height;
       this.#width = w;
       this.#height = h;
     }
@@ -774,20 +863,21 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
     if (this.#closed) return;
     this.#closed = true;
     this.#stopFlushTimer();
-    this.#stopPrimeTimer();
     this.#killChild();
     this.#out.close();
   }
 
   #restartProcess() {
     this.#stopFlushTimer();
-    this.#stopPrimeTimer();
     this.#killChild();
     this.#parser = new AnnexBParser();
     this.#tsQueue.length = 0;
     this.#pendingWrite = null;
     this.#draining = false;
     this.#emittedForChild = false;
+    this.#headerWritten = false;
+    this.#clusterBaseTs = null;
+    this.#lastClusterTs = -1;
     this.#activeBitrate = this.#bitrate;
     this.#lastRestart = this.#now();
 
@@ -798,7 +888,6 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
     child.stdout?.on("data", (chunk: Buffer) => {
       if (this.#closed || this.#child !== child) return;
       this.#emittedForChild = true;
-      this.#stopPrimeTimer();
       this.#stopFlushTimer();
       const aus = parser.push(chunk);
       for (const au of aus) this.#emitAu(au);
@@ -830,7 +919,6 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
     child.once("exit", (code) => {
       if (this.#child === child) {
         this.#stopFlushTimer();
-        this.#stopPrimeTimer();
         for (const au of parser.flush()) this.#emitAu(au);
         this.#child = null;
         if (!this.#emittedForChild && code !== 0) this.close();
@@ -845,22 +933,21 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
       this.#pendingWrite = data;
       return;
     }
-    this.#tsQueue.push(ts);
-    const ok = stdin.write(data);
-    if (!ok) this.#draining = true;
-    // ffmpeg image2pipe mjpeg_parser requires subsequent SOI boundaries to flush the first packet on static pages.
-    if (!this.#emittedForChild && this.#primeTimer === null) {
-      const child = this.#child;
-      // timer: prime ffmpeg image2pipe mjpeg_parser lookahead when a static page sends only one JPEG
-      this.#primeTimer = wall.after(20, () => {
-        this.#primeTimer = null;
-        if (this.#closed || this.#child !== child || this.#emittedForChild || this.#lastJpeg === null) return;
-        const s = child?.stdin;
-        if (!s || s.destroyed || !s.writable) return;
-        s.write(this.#lastJpeg);
-        s.write(this.#lastJpeg);
-      });
+    if (this.#clusterBaseTs === null) this.#clusterBaseTs = ts;
+    const relMs = Math.max(0, Math.floor((ts - this.#clusterBaseTs) / 1000));
+    const tsMs = this.#lastClusterTs < 0 ? 0 : Math.max(this.#lastClusterTs + 1, relMs);
+    this.#lastClusterTs = tsMs;
+
+    const cluster = buildMkvMjpegFrame(tsMs, data);
+    let payload: Buffer = cluster;
+    if (!this.#headerWritten) {
+      this.#headerWritten = true;
+      const header = buildMkvMjpegHeader(this.#rawWidth || this.#width || 1280, this.#rawHeight || this.#height || 720, this.#fps);
+      payload = Buffer.concat([header, cluster]);
     }
+    this.#tsQueue.push(ts);
+    const ok = stdin.write(payload);
+    if (!ok) this.#draining = true;
   }
 
   #emitAu(au: ParsedAccessUnit) {
@@ -887,11 +974,6 @@ export class FfmpegVideoEncoder implements BrowserVideoEncoder {
   #stopFlushTimer() {
     this.#flushTimer?.();
     this.#flushTimer = null;
-  }
-
-  #stopPrimeTimer() {
-    this.#primeTimer?.();
-    this.#primeTimer = null;
   }
 
   #killChild() {

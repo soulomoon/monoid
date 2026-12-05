@@ -16,7 +16,7 @@ import { PrivateFile } from "../ops/files.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { platform } from "../platform/index.ts";
-import { commandWords, domainOf, programOf, webPage } from "../ops/command-output.ts";
+import { commandWords, devicePage, domainOf, programOf, webPage } from "../ops/command-output.ts";
 import { type Answered, type Callback, Refused, relay } from "./relay.ts";
 import type { LoginPages } from "./pages.ts";
 import { type Key, KEYS, LoginRun, type Screen } from "./run.ts";
@@ -124,12 +124,12 @@ function stationPage(r: LoginRun): string | null {
 
 /// What a Slack login card shows of a login (sessions/hub.ts `logins.page`): the page a person opens and, for a device
 /// code, the code they enter there; `paste` when that page gives a code to enter back on the card. Null when its step
-/// cannot be taken from Slack (a loopback one, nothing to open yet) or it ended.
+/// cannot be taken from Slack (a loopback one, nothing to open yet, a page on the station's own loopback) or it ended.
 export type CardPage = { url: string; domain: string; code?: string; paste: boolean };
 export function slackPage(login: Login): CardPage | null {
   if (login.endedAt !== undefined || login.state === "verifying") return null;
   const url = login.step === "device" ? (login.codeUrl ?? login.url) : login.step === "open" && login.paste === true ? login.url : null;
-  if (!webPage(url)) return null;
+  if (!devicePage(url)) return null;
   const domain = domainOf(url) ?? url;
   if (login.step === "open") return { url, domain, paste: true };
   return login.code ? { url, domain, code: login.code, paste: false } : null;
@@ -492,7 +492,7 @@ export class Logins {
     if (!e.run.askPaste(on)) {
       throw new Refused(409, e.run.secret
         ? "it waits on a prompt read without echo (a password or token): nobody enters a secret here"
-        : "paste: only once it has given a page to open, with no device code or loopback (step open): the person opens it and enters what it gives");
+        : "paste: only once it has given a page to open (https, one a person's device opens), with no device code or loopback (step open): the person opens it and enters what it gives");
     }
     return this.#shown(e);
   }

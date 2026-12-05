@@ -20,6 +20,11 @@ import { SimNet, SimTime } from "./sim-iroh.ts";
 
 holdLanguage();
 
+test("the mesh member hello declares support for checked first admission", () => {
+  const credential = { credential: "member", issued_at: 1, expires_at: 100, relay_url: "https://relay.example" };
+  assert.deepEqual(presented(credential), { credential: "member", also: { admitCheck: true } });
+});
+
 for (const seed of [1, 2, 3, 4]) {
   for (const announcesRecovery of [false, true]) {
     test(`default mesh recovers from a silent credential request; network event=${announcesRecovery}; seed=${seed}`, async () => {

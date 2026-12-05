@@ -1,4 +1,4 @@
-// Every thread as chat_list has it (`threadList`) by the MoonBit reader (station/mb src/readops/threads.mbt;
+// Every thread as chat_list has it (`threadList`) by the reader (stillfail-pion;
 // read/pool.ts MOVED) as the worker reads it, on the same database: still.fail's chats and a platform's, of sessions
 // and of none, edited, with letters in their own log and among messages, a read mark of no one's, chats said in at
 // the same moment and never; with and without the edits' index.
@@ -7,14 +7,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads every thread as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads every thread as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-thread-list-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   for (const key of ["s1", "s2"]) store.insertSession({ key, connect: key === "s2" ? "team" : "ember", runtime: "claude", profile: "cc", workspace: "/w", token: key, createdAt: 1, lastActiveAt: 1 } as Parameters<Store["insertSession"]>[0]);

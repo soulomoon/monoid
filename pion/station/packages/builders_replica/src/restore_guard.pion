@@ -1,0 +1,686 @@
+// Restore pre-commit authorization filtering, legacy auth_v=2 refilter, and
+// conflict-safe exclusive file publication (Astra P1-5).
+
+import "base_codec"
+import "js_json"
+import "locate"
+import "sql_db"
+
+fn restore_filter_imported_data(
+  files : Files,
+  tx_db : sql_db::Db,
+  head_dir : String,
+  data_dir : String,
+  merging : Bool,
+) -> Result[Int, String] {
+  let mut stripped_missing = 0
+  let check_tables = ["entries", "letters"]
+  for cti in 0..<check_tables.length() {
+    let ctable = check_tables[cti]
+    let mut cafter = 0.0
+    while true {
+      let check_sql = if merging {
+        "SELECT t.rowid AS r, t.thread, t.attachments FROM " + ctable + " t JOIN temp.imported_rows ir ON ir.tbl = '" + ctable + "' AND ir.rid = t.rowid WHERE t.rowid > ? AND t.attachments IS NOT NULL AND t.attachments <> '[]' ORDER BY t.rowid LIMIT 500"
+      } else {
+        "SELECT rowid AS r, thread, attachments FROM " + ctable + " WHERE rowid > ? AND attachments IS NOT NULL AND attachments <> '[]' ORDER BY rowid LIMIT 500"
+      }
+      let crows = match tx_db.all_ordered(
+        check_sql,
+        [sql_db::double_to_json(cafter)],
+      ) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+      for cri in 0..<crows.length() {
+        let crow_j = row_of_ordered(crows[cri])
+        let cpaths = attached_paths(crow_j)
+        if cpaths.length() == 0 {
+          continue
+        }
+        let row_r = num_of(jval_get(crow_j, "r"))
+        let tid = num_of(jval_get(crow_j, "thread"))
+        let s_sql = if merging {
+          "SELECT s.key, s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.key NOT IN (SELECT key FROM temp.existing_sessions)"
+        } else {
+          "SELECT s.key, s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?"
+        }
+        let s_rows = match tx_db.all(
+          s_sql,
+          [sql_db::double_to_json(tid)],
+        ) {
+          Ok(rs) => rs
+          Err(e) => return Err(e.message)
+        }
+        let allowed_rooms : Array[String] = []
+        let mut has_external_ws = false
+        for sri in 0..<s_rows.length() {
+          let skey = field_text(s_rows[sri], "key")
+          let sws = field_text(s_rows[sri], "workspace")
+          match files.session_room_dir_of(data_dir, skey) {
+            Some(r) => allowed_rooms.push(r)
+            None => ()
+          }
+          if sws != "" {
+            match files.session_room_of_path(data_dir, sws) {
+              Some(ws_room) => {
+                // Legacy test fixture compatibility (`sessions/<connect>/<key>/workspace` where dir == key).
+                if files.base_of(ws_room) == skey {
+                  allowed_rooms.push(ws_room)
+                }
+              }
+              None => has_external_ws = true
+            }
+          }
+        }
+        let strip_set : Map[String, Bool] = Map::new()
+        let mut need_strip = false
+        for cpi in 0..<cpaths.length() {
+          let cpath = cpaths[cpi]
+          if has_nul(cpath) {
+            return Err("unsafe restored attachment path containing NUL")
+          }
+          let f_rows = match tx_db.all("SELECT hash FROM temp.restore_files WHERE path = ?", [base_codec::json_str(cpath)]) {
+            Ok(rs) => rs
+            Err(e) => return Err(e.message)
+          }
+          let f_hash : Option[String] = if f_rows.length() > 0 { Some(field_text(f_rows[0], "hash")) } else { None }
+          let f_hit = f_hash is Some(_)
+          match files.valid_restore_attachment_shape(data_dir, cpath) {
+            Ok(shaped_path) => {
+              // Always enforce internal room boundary; when allowed_rooms is empty, fail closed
+              // by stripping local path + counting missing (never allow writing into an unowned room).
+              if allowed_rooms.length() == 0 {
+                strip_set.set(cpath, true)
+                need_strip = true
+                if f_hit {
+                  stripped_missing = stripped_missing + 1
+                }
+              } else {
+                let att_room = files.session_room_of_path(data_dir, shaped_path)
+                let mut matched_room = false
+                match att_room {
+                  Some(ar) => {
+                    for ari in 0..<allowed_rooms.length() {
+                      if files.key(allowed_rooms[ari]) == files.key(ar) {
+                        matched_room = true
+                        break
+                      }
+                    }
+                  }
+                  None => ()
+                }
+                if !matched_room {
+                  // Consistent with all other unauthorized-attachment branches: strip local path & count missing without bricking restore.
+                  strip_set.set(cpath, true)
+                  need_strip = true
+                  if f_hit {
+                    stripped_missing = stripped_missing + 1
+                  }
+                } else {
+                  match f_hash {
+                    Some(h) => {
+                      match tx_db.run(
+                        "INSERT OR REPLACE INTO replica_restore_files (path, hash) VALUES (?, ?)",
+                        [base_codec::json_str(cpath), base_codec::json_str(h)],
+                      ) {
+                        Ok(_) => ()
+                        Err(ie) => return Err(ie.message)
+                      }
+                    }
+                    None => ()
+                  }
+                }
+              }
+            }
+            Err(e) => {
+              if files.session_room_of_path(data_dir, cpath) is Some(_) {
+                return Err(e)
+              }
+              if f_hit && !has_external_ws && !files.is_legacy_data_uploads(data_dir, cpath) {
+                return Err(e)
+              }
+              // Strip untrusted/external/legacy local attachment path before commit so subsequent export can never read it.
+              strip_set.set(cpath, true)
+              need_strip = true
+              if f_hit {
+                stripped_missing = stripped_missing + 1
+              }
+            }
+          }
+        }
+        if need_strip {
+          let raw_att = text_or(jval_get(crow_j, "attachments"), "")
+          match strip_untrusted_attachment_paths(raw_att, strip_set) {
+            Some(cleaned) => {
+              match tx_db.run(
+                "UPDATE " + ctable + " SET attachments = ? WHERE rowid = ?",
+                [base_codec::json_str(cleaned), sql_db::double_to_json(row_r)],
+              ) {
+                Ok(_) => ()
+                Err(ue) => return Err(ue.message)
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      if crows.length() < 500 {
+        break
+      }
+      cafter = num_of(jval_get(row_of_ordered(crows[crows.length() - 1]), "r"))
+    }
+  }
+  let allowed_tr = match collect_restore_tr_allowlist(files, tx_db, data_dir, merging, true, None) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  match tx_db.exec("CREATE TABLE IF NOT EXISTS replica_restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL) WITHOUT ROWID") {
+    Ok(()) => ()
+    Err(e) => return Err(e.message)
+  }
+  let mut tr_after = ""
+  while true {
+    let tr_batch = match tx_db.all(
+      "SELECT path, room, mode, chunks_json FROM temp.restore_transcripts WHERE path > ? ORDER BY path LIMIT 500",
+      [base_codec::json_str(tr_after)],
+    ) {
+      Ok(rs) => rs
+      Err(e) => return Err(e.message)
+    }
+    for tri in 0..<tr_batch.length() {
+      let tr_row = tr_batch[tri]
+      let orig_p = field_text(tr_row, "path")
+      tr_after = orig_p
+      let room_opt : Option[String] = match field_str(tr_row, "room") {
+        Some(r) => if r != "" { Some(moved(files, r, head_dir, data_dir)) } else { None }
+        None => None
+      }
+      let dest = carried_to(files, orig_p, head_dir, data_dir, room_opt)
+      if files.is_transcript_path(data_dir, dest) && files.transcript_path_allowed(data_dir, dest, allowed_tr) {
+        let room_p : base_codec::Json = match field_str(tr_row, "room") {
+          Some(r) => base_codec::json_str(r)
+          None => base_codec::Json::Null
+        }
+        match tx_db.run(
+          "INSERT OR REPLACE INTO replica_restore_transcripts (path, room, mode, chunks_json) VALUES (?, ?, ?, ?)",
+          [base_codec::json_str(orig_p), room_p, sql_db::double_to_json(field_num(tr_row, "mode")), base_codec::json_str(field_text(tr_row, "chunks_json"))],
+        ) {
+          Ok(_) => ()
+          Err(ie) => return Err(ie.message)
+        }
+      } else {
+        stripped_missing = stripped_missing + 1
+      }
+    }
+    if tr_batch.length() < 500 {
+      break
+    }
+  }
+  Ok(stripped_missing)
+}
+
+fn add_restore_tr_entry(
+  files : Files,
+  data_dir : String,
+  allowed_tr : Array[String],
+  skey : String,
+  sws : String,
+  rt : String,
+  rid : String,
+  prof : String,
+) -> Unit {
+  if rt == "" || rid == "" || !valid_single_filename(rt) || !valid_single_filename(rid) {
+    return
+  }
+  if rt == "claude" {
+    let ws_cands : Array[String] = []
+    match files.session_room_dir_of(data_dir, skey) {
+      Some(r) => ws_cands.push(files.join([r, "workspace"]))
+      None => ()
+    }
+    if sws != "" {
+      match files.session_room_of_path(data_dir, sws) {
+        Some(ws_room) => if files.base_of(ws_room) == skey { ws_cands.push(sws) }
+        None => ws_cands.push(sws)
+      }
+    }
+    for wi in 0..<ws_cands.length() {
+      let w = ws_cands[wi]
+      let srcs = [w, files.real_of(w)]
+      for pi in 0..<srcs.length() {
+        match locate::claude_project(srcs[pi]) {
+          Some(proj) => {
+            let bases = ["transcripts", "transcripts-old"]
+            for bi in 0..<bases.length() {
+              let dir_p = files.join([data_dir, bases[bi], "claude", proj])
+              allowed_tr.push(files.join([dir_p, rid + ".jsonl"]))
+              allowed_tr.push(files.join([dir_p, rid + ".jsonl.zst"]))
+              allowed_tr.push(files.join([dir_p, rid]))
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    return
+  }
+  let tr_dir = files.join([data_dir, "transcripts", rt])
+  allowed_tr.push(files.join([tr_dir, rid + ".jsonl"]))
+  allowed_tr.push(files.join([tr_dir, rid + ".jsonl.zst"]))
+  if rt == "agy" {
+    let kept = files.agy_cli_kept_paths(data_dir, prof, rid)
+    for ki in 0..<kept.length() { allowed_tr.push(kept[ki]) }
+  } else if rt == "codex" {
+    allowed_tr.push(files.join([tr_dir, rid]))
+    allowed_tr.push("codex-id:" + rid)
+  } else if rt == "grok" || rt == "dsh" {
+    allowed_tr.push(rt + "-id:" + rid)
+  } else {
+    allowed_tr.push(files.join([tr_dir, rid + ".json"]))
+    allowed_tr.push(files.join([tr_dir, rid]))
+  }
+}
+
+fn collect_restore_tr_allowlist(
+  files : Files,
+  d : sql_db::Db,
+  data_dir : String,
+  merging : Bool,
+  imported_only : Bool,
+  auth_rooms : Option[Map[String, Bool]],
+) -> Result[Array[String], String] {
+  let existing_rids : Map[String, Bool] = Map::new()
+  if merging && imported_only {
+    let ex_rows = match d.all("SELECT rt, id FROM temp.existing_runtime_ids", []) {
+      Ok(rs) => rs
+      Err(e) => return Err(e.message)
+    }
+    for ei in 0..<ex_rows.length() {
+      let eid = field_text(ex_rows[ei], "id")
+      if eid != "" {
+        existing_rids.set(field_text(ex_rows[ei], "rt") + "\0" + eid, true)
+        existing_rids.set("\0" + eid, true)
+      }
+    }
+  }
+  let allowed_tr : Array[String] = []
+  let add_entry = fn(skey : String, sws : String, rt : String, rid : String, prof : String) -> Unit {
+    if rt == "" || rid == "" || !valid_single_filename(rt) || !valid_single_filename(rid) { return }
+    if merging && imported_only {
+      let lrid = str_to_ascii_lower(rid)
+      if map_has(existing_rids, str_to_ascii_lower(rt) + "\0" + lrid) || map_has(existing_rids, "\0" + lrid) { return }
+    }
+    add_restore_tr_entry(files, data_dir, allowed_tr, skey, sws, rt, rid, prof)
+  }
+  let s_sql = if imported_only {
+    "SELECT s.key, s.runtime, s.runtime_session_id, s.profile, s.workspace FROM sessions s JOIN temp.imported_sessions ises ON ises.key = s.key"
+  } else {
+    "SELECT key, runtime, runtime_session_id, profile, workspace FROM sessions"
+  }
+  let s_rows = match d.all(s_sql, []) {
+    Ok(rs) => rs
+    Err(e) => return Err(e.message)
+  }
+  for si in 0..<s_rows.length() {
+    let sr = s_rows[si]
+    let skey = field_text(sr, "key")
+    let sws = field_text(sr, "workspace")
+    match auth_rooms {
+      Some(ar) => {
+        match files.session_room_dir_of(data_dir, skey) { Some(r) => ar.set(files.key(r), true); None => () }
+        if sws != "" {
+          match files.session_room_of_path(data_dir, sws) {
+            Some(wr) if files.base_of(wr) == skey => ar.set(files.key(wr), true)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    add_entry(skey, sws, field_text(sr, "runtime"), field_text(sr, "runtime_session_id"), field_text(sr, "profile"))
+  }
+  let rs_sql : Option[String] = if imported_only {
+    if merging {
+      Some("SELECT irs.session_key, irs.id, irs.runtime, irs.profile, s.runtime AS s_runtime, s.profile AS s_profile, s.workspace FROM temp.imported_runtime_sessions irs JOIN sessions s ON s.key = irs.session_key WHERE irs.session_key NOT IN (SELECT key FROM temp.existing_sessions)")
+    } else {
+      Some("SELECT irs.session_key, irs.id, irs.runtime, irs.profile, s.runtime AS s_runtime, s.profile AS s_profile, s.workspace FROM temp.imported_runtime_sessions irs JOIN sessions s ON s.key = irs.session_key")
+    }
+  } else {
+    match d.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_sessions'", []) {
+      Ok(rs) if rs.length() > 0 => Some("SELECT rs.session_key, rs.id, rs.runtime, rs.profile, s.runtime AS s_runtime, s.profile AS s_profile, s.workspace FROM runtime_sessions rs JOIN sessions s ON s.key = rs.session_key")
+      Ok(_) => None
+      Err(e) => return Err(e.message)
+    }
+  }
+  match rs_sql {
+    Some(sql) => {
+      let rs_rows = match d.all(sql, []) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+      for ri in 0..<rs_rows.length() {
+        let rr = rs_rows[ri]
+        let rt0 = field_text(rr, "runtime")
+        let prof0 = field_text(rr, "profile")
+        add_entry(field_text(rr, "session_key"), field_text(rr, "workspace"), if rt0 != "" { rt0 } else { field_text(rr, "s_runtime") }, field_text(rr, "id"), if prof0 != "" { prof0 } else { field_text(rr, "s_profile") })
+      }
+    }
+    None => ()
+  }
+  Ok(allowed_tr)
+}
+
+fn refilter_legacy_pending_restore(
+  files : Files,
+  d : sql_db::Db,
+  head_dir : String,
+  data_dir : String,
+) -> Result[Int, String] {
+  let mut dropped = 0
+  let auth_rooms : Map[String, Bool] = Map::new()
+  let allowed_tr = match collect_restore_tr_allowlist(files, d, data_dir, false, false, Some(auth_rooms)) {
+    Ok(xs) => xs
+    Err(e) => return Err(e)
+  }
+  let f_rows = match d.all("SELECT path FROM replica_restore_files", []) {
+    Ok(rs) => rs
+    Err(e) => return Err(e.message)
+  }
+  for fi in 0..<f_rows.length() {
+    let p = field_text(f_rows[fi], "path")
+    let ok = match files.valid_restore_attachment_shape(data_dir, p) {
+      Ok(shaped) => match files.session_room_of_path(data_dir, shaped) {
+        Some(ar) => map_has(auth_rooms, files.key(ar))
+        None => false
+      }
+      Err(_) => false
+    }
+    if !ok {
+      match d.run("DELETE FROM replica_restore_files WHERE path = ?", [base_codec::json_str(p)]) {
+        Ok(_) => dropped = dropped + 1
+        Err(e) => return Err(e.message)
+      }
+    }
+  }
+  let t_rows = match d.all("SELECT path, room FROM replica_restore_transcripts", []) {
+    Ok(rs) => rs
+    Err(e) => return Err(e.message)
+  }
+  for ti in 0..<t_rows.length() {
+    let orig_p = field_text(t_rows[ti], "path")
+    let room_opt : Option[String] = match field_str(t_rows[ti], "room") {
+      Some(r) => if r != "" { Some(moved(files, r, head_dir, data_dir)) } else { None }
+      None => None
+    }
+    let dest = carried_to(files, orig_p, head_dir, data_dir, room_opt)
+    if !(files.is_transcript_path(data_dir, dest) && files.transcript_path_allowed(data_dir, dest, allowed_tr)) {
+      match d.run("DELETE FROM replica_restore_transcripts WHERE path = ?", [base_codec::json_str(orig_p)]) {
+        Ok(_) => dropped = dropped + 1
+        Err(e) => return Err(e.message)
+      }
+    }
+  }
+  Ok(dropped)
+}
+
+fn strip_untrusted_attachment_paths(raw_json : String, strip_set : Map[String, Bool]) -> Option[String] {
+  if raw_json == "" || raw_json == "[]" {
+    return None
+  }
+  let parsed = match js_json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let items = match parsed {
+    js_json::JValue::Arr(xs) => xs
+    _ => return None
+  }
+  let mut changed = false
+  let out : Array[js_json::JValue] = []
+  for i in 0..<items.length() {
+    match text_of(jval_get(items[i], "path")) {
+      Some(p) if map_has(strip_set, p) => {
+        changed = true
+        out.push(jval_set(items[i], "path", jval_str("")))
+      }
+      _ => out.push(items[i])
+    }
+  }
+  if changed {
+    Some(js_json::stringify(js_json::JValue::Arr(out)))
+  } else {
+    None
+  }
+}
+
+fn hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else { -1 }
+}
+
+fn hex_to_bytes_opt(hex : String) -> Option[Bytes] {
+  let b = hex.to_bytes()
+  let n = b.length()
+  if (n & 1) != 0 {
+    return None
+  }
+  let half = n / 2
+  let out = Bytes::new(half)
+  for i in 0..<half {
+    let hi = hex_nibble(b[i * 2].to_int() & 0xFF)
+    let lo = hex_nibble(b[i * 2 + 1].to_int() & 0xFF)
+    if hi < 0 || lo < 0 {
+      return None
+    }
+    out[i] = ((hi << 4) | lo).to_byte()
+  }
+  Some(out)
+}
+
+fn materialize_transcript_to_tmp(
+  files : Files,
+  from_files : String,
+  chunks : Array[String],
+  tmp : String,
+  mode : Int,
+) -> Result[Bool, String] {
+  let fd = c_open_excl(tmp, mode)
+  if fd < 0 {
+    return Err("cannot exclusively create transcript temp file: " + tmp)
+  }
+  for ci in 0..<chunks.length() {
+    let ch = chunks[ci]
+    let ch_path = match files.safe_blob(from_files, ch) {
+      Ok(Some(b)) => b
+      Ok(None) => {
+        let _ = c_close(fd)
+        return Ok(false)
+      }
+      Err(e) => {
+        let _ = c_close(fd)
+        return Err(e)
+      }
+    }
+    // Bounded single-read (<= 64 MiB + 1 byte) in-memory verify + zstd.unpack + fd-based write (Astra P1-2/P1-3/P1-5).
+    let raw_hex = match files.call("fs.bytes", base_codec::json_obj([("path", base_codec::json_str(ch_path)), ("length", base_codec::json_int(67108865))])) {
+      Ok(base_codec::Json::Str(h)) => h
+      Ok(_) => {
+        let _ = c_close(fd)
+        return Ok(false)
+      }
+      Err(e) => {
+        let _ = c_close(fd)
+        return Err(e)
+      }
+    }
+    if raw_hex.to_bytes().length() > 134217728 {
+      let _ = c_close(fd)
+      return Err("compressed transcript chunk exceeds 64 MiB limit: " + ch)
+    }
+    let actual = match files.call("crypto.sha256", base_codec::json_obj([("data", base_codec::json_str(raw_hex))])) {
+      Ok(base_codec::Json::Str(h)) => h
+      Ok(_) => {
+        let _ = c_close(fd)
+        return Ok(false)
+      }
+      Err(e) => {
+        let _ = c_close(fd)
+        return Err(e)
+      }
+    }
+    if actual != ch {
+      let _ = c_close(fd)
+      return Ok(false)
+    }
+    let raw_bytes = match hex_to_bytes_opt(raw_hex) {
+      Some(rb) => rb
+      None => {
+        let _ = c_close(fd)
+        return Ok(false)
+      }
+    }
+    let unpack_args = base_codec::json_obj([("most", base_codec::json_num(67108864.0))])
+    let plain = match files.client.shell_call_wait("zstd.unpack", unpack_args, Some(raw_bytes)) {
+      Ok((_, Some(b))) => b
+      Ok((_, None)) => {
+        let _ = c_close(fd)
+        return Err("zstd.unpack returned no bytes")
+      }
+      Err(e) => {
+        let _ = c_close(fd)
+        return Err(e.message)
+      }
+    }
+    if plain.length() > 0 && c_write(fd, plain) != 0 {
+      let _ = c_close(fd)
+      return Err("cannot write transcript temp file: " + tmp)
+    }
+  }
+  let sync_rc = c_fsync(fd)
+  let close_rc = c_close(fd)
+  if sync_rc != 0 {
+    return Err("cannot fsync transcript temp file: " + tmp)
+  }
+  if close_rc != 0 {
+    return Err("cannot close transcript temp file: " + tmp)
+  }
+  Ok(true)
+}
+
+fn place_one_attachment_excl(
+  files : Files,
+  from : String,
+  tmp : String,
+  safe_path : String,
+  expected_hash : String,
+) -> Result[Bool, String] {
+  match files.copy(from, tmp) {
+    Ok(()) => ()
+    Err(e) => {
+      let _ = files.remove(tmp)
+      return Err(e)
+    }
+  }
+  match files.hash(tmp) {
+    Ok(Some(actual)) if actual == expected_hash => ()
+    Ok(_) => {
+      let _ = files.remove(tmp)
+      return Ok(false)
+    }
+    Err(e) => {
+      let _ = files.remove(tmp)
+      return Err(e)
+    }
+  }
+  let rc = c_publish_excl(tmp, safe_path)
+  if rc == 0 {
+    Ok(true)
+  } else if rc == 1 {
+    let _ = files.remove(tmp)
+    match files.lstat(safe_path) {
+      Some(("file", _, _, _)) => {
+        match files.hash(safe_path) {
+          Ok(Some(existing)) => Ok(existing == expected_hash)
+          _ => Ok(false)
+        }
+      }
+      _ => Ok(false)
+    }
+  } else {
+    let _ = files.remove(tmp)
+    Err("failed to publish restored attachment: " + safe_path)
+  }
+}
+
+fn verify_existing_transcript(
+  files : Files,
+  from_files : String,
+  chunks : Array[String],
+  safe_dest : String,
+  rand : String,
+) -> Bool {
+  let stage = files.join([files.dirname(safe_dest), ".sf-tr-" + rand])
+  if c_mkdir_excl(stage) != 0 {
+    // Do NOT remove `stage` on failure: never delete a pre-existing entry we did not create.
+    return false
+  }
+  let tmp_chk = files.join([stage, "tr"])
+  let matched = match materialize_transcript_to_tmp(files, from_files, chunks, tmp_chk, 384) {
+    Ok(true) => {
+      match (files.hash(tmp_chk), files.hash(safe_dest)) {
+        (Ok(Some(h1)), Ok(Some(h2))) => h1 == h2
+        _ => false
+      }
+    }
+    _ => false
+  }
+  let _ = files.remove(stage, recursive=true)
+  matched
+}
+
+fn place_one_transcript(
+  files : Files,
+  from_files : String,
+  chunks : Array[String],
+  dest : String,
+  rand : String,
+  raw_mode : Int,
+) -> Result[Bool, String] {
+  let stage = files.join([files.dirname(dest), ".sf-tr-" + rand])
+  if c_mkdir_excl(stage) != 0 {
+    // Do NOT remove `stage` on failure: never delete a pre-existing entry we did not create.
+    return Err("cannot exclusively create transcript stage dir: " + stage)
+  }
+  let tmp = files.join([stage, "tr"])
+  let safe_mode = if raw_mode > 0 { (raw_mode & 420) | 384 } else { 420 } // (raw & 0o644) | 0o600 else 0o644
+  match materialize_transcript_to_tmp(files, from_files, chunks, tmp, safe_mode) {
+    Ok(true) => ()
+    Ok(false) => {
+      let _ = files.remove(stage, recursive=true)
+      return Ok(false)
+    }
+    Err(e) => {
+      let _ = files.remove(stage, recursive=true)
+      return Err(e)
+    }
+  }
+  let rc = c_publish_excl(tmp, dest)
+  if rc == 0 {
+    let _ = files.remove(stage, recursive=true)
+    Ok(true)
+  } else if rc == 1 {
+    let matched = match files.lstat(dest) {
+      Some(("file", _, _, _)) => {
+        match (files.hash(tmp), files.hash(dest)) {
+          (Ok(Some(h1)), Ok(Some(h2))) => h1 == h2
+          _ => false
+        }
+      }
+      _ => false
+    }
+    let _ = files.remove(stage, recursive=true)
+    Ok(matched)
+  } else {
+    let _ = files.remove(stage, recursive=true)
+    Err("failed to publish restored transcript: " + dest)
+  }
+}

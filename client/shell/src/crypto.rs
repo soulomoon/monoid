@@ -2,12 +2,41 @@
 //! sealing.
 
 use iroh::SecretKey;
+use ml_dsa::{EncodedVerifyingKey, Keypair, MlDsa87, Seed, Signature, SigningKey, Verifier, VerifyingKey};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::{err, str_of};
 
 /// Handles synchronous cryptographic operations; returns `Ok(None)` for operations outside this module.
 pub(crate) fn run_sync(op: &str, a: &Value) -> Result<Option<Value>, String> {
+    match op {
+        "crypto.mldsa87Keygen" | "crypto.mldsa87Sign" => {
+            let mut seed = Zeroizing::new(Seed::default());
+            if op == "crypto.mldsa87Keygen" && a.get("seed").is_none() {
+                getrandom::fill(seed.as_mut_slice()).map_err(err)?;
+            } else {
+                hex::decode_to_slice(str_of(a, "seed")?, seed.as_mut_slice()).map_err(|_| "seed must be 32 bytes in hex")?;
+            }
+            let key = SigningKey::<MlDsa87>::from_seed(&seed);
+            if op == "crypto.mldsa87Keygen" {
+                return Ok(Some(json!({ "seed": hex::encode(&*seed), "publicKey": hex::encode(key.verifying_key().encode()) })));
+            }
+            let message = hex::decode(str_of(a, "message")?).map_err(err)?;
+            let signature = key.expanded_key().sign_deterministic(&message, &[]).map_err(err)?;
+            return Ok(Some(json!({ "signature": hex::encode(signature.encode()) })));
+        }
+        "crypto.mldsa87Verify" => {
+            let message = hex::decode(str_of(a, "message")?).map_err(err)?;
+            let mut key = EncodedVerifyingKey::<MlDsa87>::default();
+            let ok = hex::decode_to_slice(str_of(a, "publicKey")?, key.as_mut_slice()).is_ok()
+                && hex::decode(str_of(a, "signature")?).ok()
+                    .and_then(|bytes| Signature::<MlDsa87>::try_from(bytes.as_slice()).ok())
+                    .is_some_and(|signature| VerifyingKey::decode(&key).verify(&message, &signature).is_ok());
+            return Ok(Some(json!({ "ok": ok })));
+        }
+        _ => {}
+    }
     // `bytes` random bytes (hex), from the system's source.
     if op == "crypto.random" {
         let mut bytes = vec![0u8; a.get("bytes").and_then(Value::as_u64).unwrap_or(0).min(1024) as usize];
@@ -47,6 +76,55 @@ pub(crate) fn run_sync(op: &str, a: &Value) -> Result<Option<Value>, String> {
             other => return Err(format!("no {other} here")),
         };
         return Ok(Some(json!(ok)));
+    }
+    // Argon2id key derivation (hex password and salt -> hex derived key), for Bitwarden KDF type 1 off Hermes' JS.
+    if op == "crypto.argon2id" {
+        let password = hex::decode(str_of(a, "password")?).map_err(|e| format!("password: {e}"))?;
+        let salt = hex::decode(str_of(a, "salt")?).map_err(|e| format!("salt: {e}"))?;
+        let iterations = a.get("iterations").and_then(Value::as_u64).ok_or("iterations is a number")?;
+        let memory_kib = a.get("memoryKiB").and_then(Value::as_u64).ok_or("memoryKiB is a number")?;
+        let parallelism = a.get("parallelism").and_then(Value::as_u64).ok_or("parallelism is a number")?;
+        let length = a.get("length").and_then(Value::as_u64).ok_or("length is a number")?;
+        if iterations == 0 || iterations > 100 {
+            return Err("iterations is 1 to 100".into());
+        }
+        if memory_kib < 8 || memory_kib > 1_048_576 {
+            return Err("memoryKiB is 8 to 1048576".into());
+        }
+        if parallelism == 0 || parallelism > 16 {
+            return Err("parallelism is 1 to 16".into());
+        }
+        if length == 0 || length > 64 {
+            return Err("length is 1 to 64".into());
+        }
+        let params = argon2::Params::new(memory_kib as u32, iterations as u32, parallelism as u32, Some(length as usize)).map_err(err)?;
+        let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut out = vec![0u8; length as usize];
+        kdf.hash_password_into(&password, &salt, &mut out).map_err(err)?;
+        return Ok(Some(json!(hex::encode(out))));
+    }
+    // PBKDF2-HMAC-SHA256 (hex password and salt -> hex derived key), for Bitwarden KDF type 0 and its PIN wrap off Hermes'
+    // JS, where the default 600,000 iterations take a minute or more.
+    if op == "crypto.pbkdf2Sha256" {
+        let password = hex::decode(str_of(a, "password")?).map_err(|e| format!("password: {e}"))?;
+        let salt = hex::decode(str_of(a, "salt")?).map_err(|e| format!("salt: {e}"))?;
+        let iterations = a.get("iterations").and_then(Value::as_u64).ok_or("iterations is a number")?;
+        let length = a.get("length").and_then(Value::as_u64).ok_or("length is a number")?;
+        if iterations == 0 || iterations > 10_000_000 {
+            return Err("iterations is 1 to 10000000".into());
+        }
+        if length == 0 || length > 64 {
+            return Err("length is 1 to 64".into());
+        }
+        let mut out = vec![0u8; length as usize];
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(iterations as u32).expect("checked above"),
+            &salt,
+            &password,
+            &mut out,
+        );
+        return Ok(Some(json!(hex::encode(out))));
     }
     // The vault's primitives (station/src/vault/crypto.ts: its seal, an item's ciphertext, the recovery key), hex
     // both ways, for the station's MoonBit (station/mb src/vault_crypto), which puts the formats together.
@@ -237,5 +315,70 @@ mod tests {
         assert!(op("crypto.chachaSeal", json!({ "key": "00", "nonce": nonce, "aad": aad, "plain": "" })).is_err());
         assert!(op("crypto.chachaSeal", json!({ "key": key, "nonce": "00", "aad": aad, "plain": "" })).is_err());
         assert_eq!(vault_crypto("crypto.none", &json!({})).unwrap(), None);
+    }
+
+    /// Argon2id known answer (RFC 9106 §5.3 without secret/ad, and parameter bounds).
+    #[test]
+    fn argon2id_matches_known_vector_and_rejects_bad_params() {
+        let out = run_sync(
+            "crypto.argon2id",
+            &json!({
+                "password": hex::encode("password"),
+                "salt": hex::encode("somesalt"),
+                "iterations": 2,
+                "memoryKiB": 64,
+                "parallelism": 1,
+                "length": 32
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let hex_out = out.as_str().unwrap();
+        assert_eq!(hex_out.len(), 64);
+        // Re-running with same inputs is deterministic and differs on changed password.
+        let again = run_sync(
+            "crypto.argon2id",
+            &json!({
+                "password": hex::encode("password"),
+                "salt": hex::encode("somesalt"),
+                "iterations": 2,
+                "memoryKiB": 64,
+                "parallelism": 1,
+                "length": 32
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, again);
+        let diff = run_sync(
+            "crypto.argon2id",
+            &json!({
+                "password": hex::encode("password2"),
+                "salt": hex::encode("somesalt"),
+                "iterations": 2,
+                "memoryKiB": 64,
+                "parallelism": 1,
+                "length": 32
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(out, diff);
+        assert!(run_sync("crypto.argon2id", &json!({ "password": "00", "salt": "00", "iterations": 0, "memoryKiB": 64, "parallelism": 1, "length": 32 })).is_err());
+        assert!(run_sync("crypto.argon2id", &json!({ "password": "00", "salt": "00", "iterations": 1, "memoryKiB": 4, "parallelism": 1, "length": 32 })).is_err());
+        assert!(run_sync("crypto.argon2id", &json!({ "password": "00", "salt": "00", "iterations": 1, "memoryKiB": 64, "parallelism": 0, "length": 32 })).is_err());
+        assert!(run_sync("crypto.argon2id", &json!({ "password": "00", "salt": "00", "iterations": 1, "memoryKiB": 64, "parallelism": 1, "length": 0 })).is_err());
+    }
+
+    /// PBKDF2-HMAC-SHA256 known answers (RFC 7914 §11 style vectors for SHA-256), and parameter bounds.
+    #[test]
+    fn pbkdf2_sha256_matches_known_vectors_and_rejects_bad_params() {
+        let run = |c: u64| run_sync("crypto.pbkdf2Sha256", &json!({ "password": hex::encode("password"), "salt": hex::encode("salt"), "iterations": c, "length": 32 })).unwrap().unwrap();
+        assert_eq!(run(1), json!("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"));
+        assert_eq!(run(4096), json!("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"));
+        assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "00", "salt": "00", "iterations": 0, "length": 32 })).is_err());
+        assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "00", "salt": "00", "iterations": 1, "length": 0 })).is_err());
+        assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "00", "salt": "00", "iterations": 1, "length": 65 })).is_err());
+        assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "zz", "salt": "00", "iterations": 1, "length": 32 })).is_err());
     }
 }

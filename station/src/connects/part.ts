@@ -61,6 +61,8 @@ export const connectsPart = <P extends Connects>(make: (options: ConnectsOptions
         make({
           data, store, config, receive: (connect, event) => agents.receive(connect, event), models: (connect) => hub.modelsFor(connect), modelsFirst: (connect, user) => hub.modelsFirst(connect, user), bound: () => agents.taken() && agents.bound(),
           inWorkspace: (ws) => ws === null || cloud.membership(ws) !== null,
+          // (a Feishu connect whose move is under way is not connected until it is settled: it moves only stopped)
+          ...(own.kind === "feishu" ? { moving: (id: string) => agents.workspaceConnects?.isMoving(id) ?? false } : {}),
         }),
       ),
       (c) => Effect.promise(() => c.close()),

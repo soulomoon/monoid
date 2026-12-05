@@ -1,0 +1,756 @@
+import "host_runtime"
+import "net"
+import "proc"
+import "sqlite_ffi"
+
+extern "C" fn socket(domain : Int, socktype : Int, protocol : Int) -> Int
+extern "C" fn connect(fd : Int, addr : Ptr, addrlen : Int) -> Int
+extern "C" fn mkdir(path : Ptr, mode : Int) -> Int
+extern "C" fn unlink(path : Ptr) -> Int
+extern "C" fn rmdir(path : Ptr) -> Int
+
+let STREAM_HIGH_WATER : Int = 65536
+let STREAM_LOW_WATER : Int = 32768
+
+// Pure-Pion POSIX `AF_UNIX` client connect (zero C shim; supports Linux & macOS `sockaddr_un`).
+pub fn unix_connect_path(sock_path : String) -> Int {
+  let raw = sock_path.to_bytes()
+  if raw.length() == 0 || raw.length() >= 100 { return -1 }
+  let fd = socket(1, 1, 0) // AF_UNIX = 1, SOCK_STREAM = 1
+  if fd < 0 { return -1 }
+  let addr_len = 2 + raw.length() + 1
+  let buf = ptr_alloc(112L)
+  for i in 0..<112 {
+    ptr_write_u8(buf, i.to_int64(), 0)
+  }
+  let is_linux = path_is_file("/proc/self/stat")
+  if is_linux {
+    ptr_write_u8(buf, 0L, 1) // sun_family = AF_UNIX (LE u16)
+    ptr_write_u8(buf, 1L, 0)
+  } else {
+    ptr_write_u8(buf, 0L, addr_len) // BSD/macOS sun_len
+    ptr_write_u8(buf, 1L, 1) // sun_family = AF_UNIX
+  }
+  for i in 0..<raw.length() {
+    ptr_write_u8(buf, (2 + i).to_int64(), raw[i].to_int() & 255)
+  }
+  let rc = connect(fd, buf, addr_len)
+  sqlite_ffi::free_ptr(buf)
+  if rc < 0 {
+    let _ = close(fd)
+    return -1
+  }
+  fd
+}
+
+fn make_private_adb_dir(tag : String) -> Option[String] {
+  let dir = "/tmp/sf-adb-" + tag + "-" + os_self_pid().to_string() + "-" + clock_monotonic_us().to_string()
+  let rc = mkdir(dir.as_cstr(), 448) // 0700 owner-only private directory
+  let _ = dir.length()
+  if rc == 0 { Some(dir) } else { None }
+}
+
+fn cleanup_private_adb_dir(dir : String, sock_path : String) -> Unit {
+  let _ = unlink(sock_path.as_cstr())
+  let _ = sock_path.length()
+  let _ = rmdir(dir.as_cstr())
+  let _ = dir.length()
+}
+
+fn run_adb_cli_with_socket(
+  w : World,
+  bin : String,
+  args : Array[String],
+  sock_path : String,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  let argv : Array[String] = [bin]
+  for a in args { argv.push(a) }
+  let env_set : Map[String, String] = Map::new()
+  env_set.set("ADB_SERVER_SOCKET", "localfilesystem:" + sock_path)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: env_set, clear_env: false }
+  let child = proc::child_spawn(w, move argv, opts)?
+  proc::child_close_stdin(w, child)
+  let out = StringBuilder()
+  let err_buf = StringBuilder()
+  let deadline = clock_monotonic_us() + timeout_ms * 1000L
+  let mut timed_out = false
+  let mut was_cancelled = false
+  let mut exited = false
+  while true {
+    if host_runtime::cancelled(token) {
+      was_cancelled = true
+      break
+    }
+    let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
+    if rem_ms <= 0L {
+      timed_out = true
+      break
+    }
+    let step = if rem_ms > 50L { 50 } else { rem_ms.to_int() }
+    match proc::child_read_stdout_timeout(w, child, 4096, step) {
+      Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+      _ => ()
+    }
+    match proc::child_read_stderr_timeout(w, child, 4096, 5) {
+      Ok(Data(bs)) if bs.length() > 0 => err_buf.write_string(bs.to_string())
+      _ => ()
+    }
+    match proc::child_try_wait(w, child) {
+      Ok(Some(_)) => {
+        exited = true
+        break
+      }
+      _ => ()
+    }
+  }
+  if !exited {
+    let _ = proc::child_kill_tree(w, child)
+  }
+  let _ = proc::child_wait(w, child)
+  while true {
+    match proc::child_read_stdout_timeout(w, child, 4096, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+      _ => break
+    }
+  }
+  while true {
+    match proc::child_read_stderr_timeout(w, child, 4096, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => err_buf.write_string(bs.to_string())
+      _ => break
+    }
+  }
+  proc::child_close(w, child)
+  if was_cancelled { return Err("cancelled") }
+  if timed_out { return Err("adb did not answer in time") }
+  Ok((out.to_string() + err_buf.to_string()).trim())
+}
+
+// Mirrors Node `station/src/adb/activity.ts`: observes client->phone unencrypted ADB frames
+// to keep `lastUsedAt` renewed during real commands/data without counting CNXN, maintenance,
+// or unrecognizable opaque/STLS encrypted traffic.
+struct AdbActivityTracker {
+  grant_id : String
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand]
+  header : Bytes
+  mut header_len : Int
+  mut remaining : Int
+  mut opaque : Bool
+  mut last_touch_us : Int64
+  active_ids : Map[Int, Bool]
+  mut service_buf : Array[Byte]
+  mut capturing_service : Bool
+  mut service_id : Int
+}
+
+fn AdbActivityTracker::new(grant_id : String, actor_mailbox : host_runtime::Mailbox[DeviceCommand]) -> AdbActivityTracker {
+  AdbActivityTracker::{
+    grant_id: grant_id,
+    actor_mailbox: actor_mailbox,
+    header: Bytes::new(24),
+    header_len: 0,
+    remaining: 0,
+    opaque: false,
+    last_touch_us: 0L,
+    active_ids: Map::new(),
+    service_buf: [],
+    capturing_service: false,
+    service_id: 0,
+  }
+}
+
+fn AdbActivityTracker::touch(self : AdbActivityTracker, force : Bool) -> Unit {
+  let now_us = clock_monotonic_us()
+  if !force && self.last_touch_us != 0L && now_us - self.last_touch_us < 1000000L {
+    return
+  }
+  self.last_touch_us = now_us
+  let _ = self.actor_mailbox.send(DeviceCommand::TouchPhoneGrant(own_str(self.grant_id)))
+}
+
+fn AdbActivityTracker::finish_service(self : AdbActivityTracker) -> Unit {
+  if !self.capturing_service { return }
+  self.capturing_service = false
+  let mut n = self.service_buf.length()
+  while n > 0 && self.service_buf[n - 1].to_int() == 0 {
+    n = n - 1
+  }
+  let bs = Bytes::new(n)
+  for i in 0..<n { bs[i] = self.service_buf[i] }
+  self.service_buf.clear()
+  let svc = bs.to_string()
+  if svc.contains("STILLFAIL_ADB_KEEP=1") || svc == "tcpip:5555" {
+    return
+  }
+  self.active_ids.set(self.service_id, true)
+  self.touch(true)
+}
+
+fn AdbActivityTracker::take(self : AdbActivityTracker, data : Bytes) -> Unit {
+  if data.length() == 0 || self.opaque { return }
+  let mut at = 0
+  let total = data.length()
+  while at < total && !self.opaque {
+    if self.remaining > 0 {
+      let take_n = if self.remaining < total - at { self.remaining } else { total - at }
+      if self.capturing_service {
+        for i in 0..<take_n { self.service_buf.push(data[at + i]) }
+      }
+      self.remaining = self.remaining - take_n
+      at = at + take_n
+      if self.remaining == 0 { self.finish_service() }
+      continue
+    }
+    let need = 24 - self.header_len
+    let take_n = if need < total - at { need } else { total - at }
+    for i in 0..<take_n {
+      self.header[self.header_len + i] = data[at + i]
+    }
+    self.header_len = self.header_len + take_n
+    at = at + take_n
+    if self.header_len < 24 { continue }
+    self.header_len = 0
+    let cmd = get_u32_le(self.header, 0)
+    let id = get_u32_le(self.header, 4)
+    let size = get_u32_le(self.header, 12)
+    let magic = get_u32_le(self.header, 20)
+    if (cmd ^ -1) != magic || size < 0 || size > 16777216 || cmd == ADB_CMD_STLS {
+      self.opaque = true
+      break
+    }
+    self.remaining = size
+    if cmd == ADB_CMD_OPEN {
+      self.service_id = id
+      self.service_buf.clear()
+      if size <= 8192 {
+        self.capturing_service = true
+        if size == 0 { self.finish_service() }
+      } else {
+        self.active_ids.set(id, true)
+        self.touch(true)
+      }
+    } else if self.active_ids.get(id) == Some(true) {
+      if cmd == ADB_CMD_CLSE {
+        let _ = self.active_ids.remove(id)
+        self.touch(true)
+      } else if cmd == ADB_CMD_WRTE || cmd == ADB_CMD_OKAY {
+        self.touch(false)
+      }
+    }
+  }
+}
+
+enum AdbBridgeSide {
+  Local
+  Remote
+}
+
+// Non-blocking full-duplex bridge with strict `Stream` 64 KiB backpressure pause/resume
+// (never truncating fast-writer / slow-reader transfers), proper dual-FIN (`shutdown_write`),
+// and live ADB activity renewal. Returns `Ok(())` ONLY when both directions cleanly reach EOF and drain.
+fn pump_adb_grant_duplex(
+  w : World,
+  token : host_runtime::CancelToken,
+  client_fd : Int,
+  rfd : Int,
+  grant_id : String,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  idle_timeout_ms : Int,
+) -> Result[Unit, String] {
+  if !tcp_set_nonblock(w, client_fd, true) || !tcp_set_nonblock(w, rfd, true) {
+    return Err("cannot set adb bridge nonblocking")
+  }
+  let opened : Result[host_runtime::Reactor[AdbBridgeSide], String] = host_runtime::Reactor::open(w, token)
+  let reactor = opened?
+  if !reactor.add(w, client_fd, AdbBridgeSide::Local, net::EV_READ) ||
+  !reactor.add(w, rfd, AdbBridgeSide::Remote, net::EV_READ) {
+    reactor.close(w)
+    return Err("cannot watch adb bridge sockets")
+  }
+  let local_s = host_runtime::Stream::new(client_fd)
+  let remote_s = host_runtime::Stream::new(rfd)
+  let tracker = AdbActivityTracker::new(grant_id, actor_mailbox)
+  let mut local_eof = false
+  let mut remote_eof = false
+  let mut remote_wr_shut = false
+  let mut local_wr_shut = false
+  let mut remote_paused = false
+  let mut local_paused = false
+  let mut last_io_us = clock_monotonic_us()
+  let mut err_msg = ""
+
+  while !host_runtime::cancelled(token) {
+    if remote_s.pending() > 0 {
+      if !remote_s.drain(w) {
+        err_msg = "remote adb write failed"
+        break
+      }
+      if remote_s.pending() <= STREAM_LOW_WATER { remote_paused = false }
+    }
+    if local_s.pending() > 0 {
+      if !local_s.drain(w) {
+        err_msg = "local adb write failed"
+        break
+      }
+      if local_s.pending() <= STREAM_LOW_WATER { local_paused = false }
+    }
+    if local_eof && remote_s.pending() == 0 && !remote_wr_shut {
+      let _ = host_runtime::shutdown_write(rfd)
+      remote_wr_shut = true
+    }
+    if remote_eof && local_s.pending() == 0 && !local_wr_shut {
+      let _ = host_runtime::shutdown_write(client_fd)
+      local_wr_shut = true
+    }
+    if remote_wr_shut && local_wr_shut {
+      break
+    }
+    let want_local_r = !local_eof && !remote_paused && remote_s.pending() < STREAM_HIGH_WATER
+    let want_local_w = local_s.pending() > 0
+    let want_remote_r = !remote_eof && !local_paused && local_s.pending() < STREAM_HIGH_WATER
+    let want_remote_w = remote_s.pending() > 0
+    if !reactor.interest(w, client_fd, want_local_r, want_local_w) ||
+    !reactor.interest(w, rfd, want_remote_r, want_remote_w) {
+      err_msg = "cannot update adb bridge interest"
+      break
+    }
+    let idle_rem_ms = ((last_io_us + idle_timeout_ms.to_int64() * 1000L - clock_monotonic_us() + 999L) / 1000L).to_int()
+    if idle_rem_ms <= 0 {
+      err_msg = "adb bridge idle timed out"
+      break
+    }
+    let step = if idle_rem_ms > 250 { 250 } else { idle_rem_ms }
+    let batch = match reactor.wait(w, step) {
+      Ok(b) => b
+      Err(e) => { err_msg = e; break }
+    }
+    let mut stop = false
+    for ev in batch {
+      match ev {
+        host_runtime::Ready::Cancelled => { err_msg = "cancelled"; stop = true }
+        host_runtime::Ready::Timeout => ()
+        host_runtime::Ready::Source(AdbBridgeSide::Local, mask) => {
+          if !local_eof && !remote_paused && (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let room = STREAM_HIGH_WATER - remote_s.pending()
+            if room > 0 {
+              let cap = if room > 16384 { 16384 } else { room }
+              let sb = StringBuilder()
+              let n = tcp_read_nb(w, client_fd, sb, cap)
+              if n > 0 {
+                last_io_us = clock_monotonic_us()
+                let chunk = sb.to_string()
+                tracker.take(chunk.to_bytes())
+                if !remote_s.enqueue(chunk) {
+                  err_msg = "remote adb write buffer full"
+                  stop = true
+                } else if remote_s.pending() >= STREAM_HIGH_WATER {
+                  remote_paused = true
+                }
+              } else if n == 0 {
+                local_eof = true
+              } else if n != net::IO_AGAIN {
+                err_msg = "local adb read failed"
+                stop = true
+              }
+            } else {
+              remote_paused = true
+            }
+          }
+          if !stop && local_s.pending() > 0 && (mask & (net::EV_WRITE | net::EV_ERR)) != 0 {
+            let before = local_s.pending()
+            if !local_s.drain(w) { err_msg = "local adb write failed"; stop = true }
+            if local_s.pending() < before { last_io_us = clock_monotonic_us() }
+            if local_s.pending() <= STREAM_LOW_WATER { local_paused = false }
+          }
+        }
+        host_runtime::Ready::Source(AdbBridgeSide::Remote, mask) => {
+          if !remote_eof && !local_paused && (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let room = STREAM_HIGH_WATER - local_s.pending()
+            if room > 0 {
+              let cap = if room > 16384 { 16384 } else { room }
+              let sb = StringBuilder()
+              let n = tcp_read_nb(w, rfd, sb, cap)
+              if n > 0 {
+                last_io_us = clock_monotonic_us()
+                let chunk = sb.to_string()
+                if !local_s.enqueue(chunk) {
+                  err_msg = "local adb write buffer full"
+                  stop = true
+                } else if local_s.pending() >= STREAM_HIGH_WATER {
+                  local_paused = true
+                }
+              } else if n == 0 {
+                remote_eof = true
+              } else if n != net::IO_AGAIN {
+                err_msg = "remote adb read failed"
+                stop = true
+              }
+            } else {
+              local_paused = true
+            }
+          }
+          if !stop && remote_s.pending() > 0 && (mask & (net::EV_WRITE | net::EV_ERR)) != 0 {
+            let before = remote_s.pending()
+            if !remote_s.drain(w) { err_msg = "remote adb write failed"; stop = true }
+            if remote_s.pending() < before { last_io_us = clock_monotonic_us() }
+            if remote_s.pending() <= STREAM_LOW_WATER { remote_paused = false }
+          }
+        }
+      }
+      if stop { break }
+    }
+    if stop { break }
+  }
+  reactor.close(w)
+  if err_msg != "" { return Err(err_msg) }
+  if host_runtime::cancelled(token) && !(remote_wr_shut && local_wr_shut) {
+    return Err("cancelled")
+  }
+  Ok(())
+}
+
+// P0 + P1-4 + P2-1: Every accepted loopback connection on a reverse grant door MUST pass
+// `AdmitGrantDoorConn` (`gate_check` 4-tuple process ownership + revocation check) BEFORE
+// opening a reverse tunnel to the phone. On clean dual-FIN EOF, closes sockets cleanly
+// without prematurely cancelling the shared token; releases `admit_tok` from `door.tunnel_tokens`.
+fn run_reverse_grant_door_loop(
+  w : World,
+  listen_fd : Int,
+  phone_key : String,
+  workspace : String,
+  session_key : String,
+  grant_id : String,
+  runners_csv : String,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  door_token : host_runtime::CancelToken,
+) -> Unit {
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, door_token)
+  let reactor = match opened {
+    Ok(r) => r
+    Err(_) => { tcp_close(w, listen_fd); return }
+  }
+  if !reactor.add(w, listen_fd, 1, net::EV_READ) {
+    reactor.close(w)
+    tcp_close(w, listen_fd)
+    return
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    while !host_runtime::cancelled(door_token) {
+      let batch = match reactor.wait(w, 250) {
+        Ok(b) => b
+        Err(_) => break
+      }
+      let mut stop = false
+      for ev in batch {
+        match ev {
+          host_runtime::Ready::Cancelled => stop = true
+          host_runtime::Ready::Timeout => ()
+          host_runtime::Ready::Source(_, _) => {
+            while !host_runtime::cancelled(door_token) {
+              let client_fd = tcp_accept(w, listen_fd)
+              if client_fd < 0 { break }
+              let admit_rep : Channel[Result[host_runtime::CancelToken, String]] = Channel::new(1)
+              let sent_admit = actor_mailbox.send(
+                DeviceCommand::AdmitGrantDoorConn(
+                  own_str(grant_id),
+                  own_str(workspace),
+                  own_str(runners_csv),
+                  client_fd,
+                  admit_rep,
+                ),
+              )
+              if !sent_admit {
+                tcp_close(w, client_fd)
+                stop = true
+                break
+              }
+              let admit_tok = match admit_rep.recv() {
+                Some(Ok(tok)) => tok
+                _ => {
+                  tcp_close(w, client_fd)
+                  continue
+                }
+              }
+              let pk = own_str(phone_key)
+              let ws = own_str(workspace)
+              let sk = own_str(session_key)
+              let gid = own_str(grant_id)
+              spawn(s, fn() -> Unit {
+                let rep : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]] = Channel::new(1)
+                let cmd = DeviceCommand::OpenPhoneReverseTunnel(pk, ws, sk, gid, "connect", false, Some(admit_tok), 10000L, rep)
+                if !actor_mailbox.send(cmd) {
+                  let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(own_str(gid), admit_tok))
+                  tcp_close(w, client_fd)
+                  return
+                }
+                let (local_fd, child_tok, ready) = match rep.recv().unwrap_or(Err("devices actor stopped")) {
+                  Ok(v) => v
+                  Err(_) => {
+                    let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(own_str(gid), admit_tok))
+                    tcp_close(w, client_fd)
+                    return
+                  }
+                }
+                match await_reverse_tunnel_ready(w, local_fd, child_tok, ready, 10000L) {
+                  Ok((rfd, rtok)) => {
+                    let res = pump_adb_grant_duplex(w, rtok, client_fd, rfd, gid, actor_mailbox, 300000)
+                    if res.is_err() {
+                      host_runtime::cancel(rtok)
+                    }
+                    tcp_close(w, rfd)
+                    tcp_close(w, client_fd)
+                    // Release admit_tok from door.tunnel_tokens only after rtok is no longer shared on clean EOF
+                    // (or immediately on error): wait briefly for rev.pump_socket to cancel rtok on clean EOF.
+                    if res.is_ok() {
+                      let wait_dl = clock_monotonic_us() + 2000000L
+                      while !host_runtime::cancelled(rtok) && clock_monotonic_us() < wait_dl {
+                        sleep_ms(w, 5)
+                      }
+                    }
+                    let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(own_str(gid), admit_tok))
+                  }
+                  Err(_) => {
+                    let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(own_str(gid), admit_tok))
+                    tcp_close(w, client_fd)
+                  }
+                }
+              })
+            }
+          }
+        }
+        if stop { break }
+      }
+      if stop { break }
+    }
+  })
+  reactor.close(w)
+  tcp_close(w, listen_fd)
+}
+
+// Gated loopback door (`adb -P <doorPort>`) forwarding admitted connections to a private `0700` `AF_UNIX` adb server socket.
+fn run_grant_door_loop_unix(
+  w : World,
+  listen_fd : Int,
+  grant_id : String,
+  expected_workspace : String,
+  backend_sock : String,
+  runners_csv : String,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  grant_token : host_runtime::CancelToken,
+) -> Unit {
+  if !tcp_set_nonblock(w, listen_fd, true) {
+    tcp_close(w, listen_fd)
+    return
+  }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, grant_token)
+  let reactor = match opened {
+    Ok(r) => r
+    Err(_) => { tcp_close(w, listen_fd); return }
+  }
+  let _ = reactor.add(w, listen_fd, 1, net::EV_READ)
+  let child_tokens : Array[host_runtime::CancelToken] = []
+  scope(w, fn(s : Scope) -> Unit {
+    while !host_runtime::cancelled(grant_token) {
+      let batch = match reactor.wait(w, 500) {
+        Ok(b) => b
+        Err(_) => break
+      }
+      let mut stop = false
+      for ready in batch {
+        match ready {
+          host_runtime::Ready::Cancelled => stop = true
+          host_runtime::Ready::Timeout => ()
+          host_runtime::Ready::Source(_, _) => {
+            while !host_runtime::cancelled(grant_token) {
+              let client_fd = tcp_accept(w, listen_fd)
+              if client_fd < 0 { break }
+              let reply : Channel[Result[host_runtime::CancelToken, String]] = Channel::new(1)
+              let sent = actor_mailbox.send(
+                DeviceCommand::AdmitGrantDoorConn(
+                  own_str(grant_id),
+                  own_str(expected_workspace),
+                  own_str(runners_csv),
+                  client_fd,
+                  reply,
+                ),
+              )
+              if !sent {
+                tcp_close(w, client_fd)
+                stop = true
+                break
+              }
+              match reply.recv() {
+                Some(Ok(child_tok)) => {
+                  let kept_toks : Array[host_runtime::CancelToken] = []
+                  for ct in child_tokens {
+                    if !host_runtime::cancelled(ct) { kept_toks.push(ct) }
+                  }
+                  child_tokens.clear()
+                  for ct in kept_toks { child_tokens.push(ct) }
+                  child_tokens.push(child_tok)
+                  let sp = own_str(backend_sock)
+                  let gid_c = own_str(grant_id)
+                  spawn(s, fn() -> Unit {
+                    let backend_fd = unix_connect_path(sp)
+                    if backend_fd < 0 {
+                      let frame = adb_failure_frame("this chat's adb server is gone: call phone_use again")
+                      let _ = write_all_nosig(w, client_fd, frame, child_tok, 2000)
+                      tcp_close(w, client_fd)
+                      let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(gid_c, child_tok))
+                      return
+                    }
+                    let _ = host_runtime::io_copy_duplex(
+                      w,
+                      child_tok,
+                      host_runtime::Stream::new(client_fd),
+                      host_runtime::Stream::new(backend_fd),
+                      60000,
+                    )
+                    tcp_close(w, client_fd)
+                    tcp_close(w, backend_fd)
+                    let _ = actor_mailbox.send(DeviceCommand::ReleaseDoorTunnel(gid_c, child_tok))
+                  })
+                }
+                Some(Err(why)) => {
+                  let frame = adb_failure_frame(why)
+                  let _ = write_all_nosig(w, client_fd, frame, grant_token, 2000)
+                  tcp_close(w, client_fd)
+                }
+                None => {
+                  tcp_close(w, client_fd)
+                  stop = true
+                  break
+                }
+              }
+            }
+          }
+        }
+        if stop { break }
+      }
+      if stop { break }
+    }
+    for ct in child_tokens { host_runtime::cancel(ct) }
+  })
+  reactor.close(w)
+  tcp_close(w, listen_fd)
+}
+
+// P0-1 + P2-2: Starts a dedicated per-grant `adb server nodaemon` listening ONLY on a private
+// `0700` Unix domain socket (`ADB_SERVER_SOCKET=localfilesystem:<dir>/s`, zero unauthenticated TCP backend),
+// fronted by the gated loopback door (`run_grant_door_loop_unix`). On daemon exit or revoke,
+// kills/reaps child, unlinks socket + dir, removes PID, and invalidates cached `serverPort`.
+fn start_dedicated_grant_adb_server(
+  w : World,
+  s : Scope,
+  adb_bin : String,
+  grant_id : String,
+  workspace : String,
+  serial : String,
+  runners_csv : String,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  grant_server_pids : Mutex[Map[String, Int]],
+  parent_door_token : host_runtime::CancelToken,
+) -> Option[(Int, Int, host_runtime::CancelToken)] {
+  let priv_dir = match make_private_adb_dir("g") {
+    Some(d) => d
+    None => return None
+  }
+  let sock_path = priv_dir + "/s"
+  let argv : Array[String] = [adb_bin, "server", "nodaemon"]
+  let env_set : Map[String, String] = Map::new()
+  env_set.set("ADB_SERVER_SOCKET", "localfilesystem:" + sock_path)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: env_set, clear_env: false }
+  let child = match proc::child_spawn(w, move argv, opts) {
+    Ok(c) => c
+    Err(_) => { cleanup_private_adb_dir(priv_dir, sock_path); return None }
+  }
+  proc::child_close_stdin(w, child)
+  let cpid = child.pid
+
+  let deadline = clock_monotonic_us() + 600000L
+  let mut up = false
+  while clock_monotonic_us() < deadline {
+    match proc::child_try_wait(w, child) {
+      Ok(Some(_)) => break
+      _ => ()
+    }
+    let probe = unix_connect_path(sock_path)
+    if probe >= 0 {
+      tcp_close(w, probe)
+      up = true
+      break
+    }
+    let _ = sleep_ms(w, 15)
+  }
+  if !up {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    cleanup_private_adb_dir(priv_dir, sock_path)
+    return None
+  }
+
+  let adb_lfd = tcp_listen(w, "127.0.0.1", 0)
+  if adb_lfd < 0 {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    cleanup_private_adb_dir(priv_dir, sock_path)
+    return None
+  }
+  let adb_door_port = tcp_local_port(w, adb_lfd)
+  let adb_door_tok = host_runtime::CancelToken::new()
+  link_parent_cancel(w, s, Some(parent_door_token), adb_door_tok)
+
+  let m = grant_server_pids.lock()
+  m.set(own_str(grant_id), cpid)
+  grant_server_pids.unlock()
+
+  let gid_loop = own_str(grant_id)
+  let ws_loop = own_str(workspace)
+  let rc_loop = own_str(runners_csv)
+  let sock_loop = own_str(sock_path)
+  spawn(s, fn() -> Unit {
+    run_grant_door_loop_unix(w, adb_lfd, gid_loop, ws_loop, sock_loop, rc_loop, actor_mailbox, adb_door_tok)
+  })
+
+  // Watch daemon lifecycle: on cancel OR unexpected daemon exit, clean up & invalidate cached serverPort/PID!
+  let gid_watch = own_str(grant_id)
+  let dir_watch = own_str(priv_dir)
+  let sock_watch = own_str(sock_path)
+  spawn(s, fn() -> Unit {
+    let owned_child = move child
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, adb_door_tok)
+    match opened {
+      Ok(r) => {
+        while !host_runtime::cancelled(adb_door_tok) {
+          match proc::child_try_wait(w, owned_child) {
+            Ok(Some(_)) => break
+            _ => ()
+          }
+          let _ = r.wait(w, 250)
+        }
+        r.close(w)
+      }
+      Err(_) => ()
+    }
+    let _ = proc::child_kill_tree(w, owned_child)
+    let _ = proc::child_wait(w, owned_child)
+    proc::child_close(w, owned_child)
+    cleanup_private_adb_dir(dir_watch, sock_watch)
+    host_runtime::cancel(adb_door_tok)
+    let _ = actor_mailbox.send(DeviceCommand::ClearGrantAdbServer(gid_watch, cpid))
+  })
+
+  // Connect this grant's dedicated private adb server to the phone serial in background.
+  let bin_copy = own_str(adb_bin)
+  let ser_copy = own_str(serial)
+  let sock_conn = own_str(sock_path)
+  spawn(s, fn() -> Unit {
+    let _ = run_adb_cli_with_socket(w, bin_copy, ["connect", ser_copy], sock_conn, adb_door_tok, 5000L)
+  })
+
+  Some((adb_door_port, cpid, adb_door_tok))
+}

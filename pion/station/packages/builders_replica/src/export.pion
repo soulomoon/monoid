@@ -8,6 +8,7 @@
 
 import "base_codec"
 import "builders_core"
+import "host_shim"
 import "js_json"
 import "locate"
 import "sql_db"
@@ -260,7 +261,18 @@ pub struct Exporter {
   mut places : Places
   mut known : Bool
   mut transcripts_pending : Bool
-  mut tf_cache : Map[String, Array[(String, js_json::JValue)]]
+  /// No place wants the transcripts (the told `noTranscripts`, the last word said): none packed, what was packed let go of.
+  mut no_transcripts : Bool
+  // Each workspace's head `transcriptFiles`, made of `refs` at its version (`Exporter::transcript_files`).
+  mut tf_cache : Map[String, (Int, js_json::JValue)]
+  // The chunks the rows of `transcript_files` name, kept as rows change (`Exporter::chunk_refs`); None until read.
+  mut refs : Option[ChunkRefs]
+  // Chunks no row names any more since the last chunk GC; with `gc_whole` the next GC looks at every chunk instead.
+  mut gc_gone : Array[String]
+  mut gc_whole : Bool
+  // `export.db`'s `PRAGMA data_version` as this connection last saw it: another changes when another exporter of this
+  // replica committed (a station handing over), and then the refs are read again.
+  mut data_version : Option[Double]
   mut transcript_cursor : Map[String, String]
   mut transcript_cursor_keys : Array[String]
   mut transcript_scan_done : Map[String, Bool]
@@ -271,7 +283,7 @@ pub struct Exporter {
   mut seen_head : Map[String, (String, Double)]
   mut seen_head_keys : Array[String]
   mut head_cache : Map[String, (String, Int64, Bool, js_json::JValue)]
-  mut manifest_cache : Map[String, (String, String, Array[String])]
+  mut manifest_cache : Map[String, (Array[(Array[Int], js_json::JValue)], String, Array[String])]
   mut manifest_live : Map[String, Bool]
   mut manifest_live_keys : Array[String]
   mut manifest_superseded_at : Map[String, Double]
@@ -361,7 +373,12 @@ pub fn Exporter::new(
     places: Places::{ home: None, workspaces: [] },
     known: false,
     transcripts_pending: false,
+    no_transcripts: false,
     tf_cache: Map::new(),
+    refs: None,
+    gc_gone: [],
+    gc_whole: true,
+    data_version: None,
     transcript_cursor: Map::new(),
     transcript_cursor_keys: [],
     transcript_scan_done: Map::new(),
@@ -461,6 +478,7 @@ fn Exporter::forget(self : Exporter) -> Result[Unit, String] {
   self.seen_head = Map::new()
   self.seen_head_keys = []
   self.tf_cache = Map::new()
+  self.forget_refs()
   self.head_cache = Map::new()
   self.manifest_cache = Map::new()
   self.manifest_live = Map::new()
@@ -468,6 +486,30 @@ fn Exporter::forget(self : Exporter) -> Result[Unit, String] {
   self.manifest_superseded_at = Map::new()
   self.manifest_superseded_keys = []
   Ok(())
+}
+
+/// Inside the pass's write transaction: when another connection committed to `export.db` since this one last looked
+/// (another exporter of this replica wrote rows of `transcript_files`, of any workspace), the refs are read again.
+fn Exporter::note_data_version(self : Exporter) -> Result[Unit, String] {
+  let dv = match self.state.all("PRAGMA data_version", []) {
+    Ok(rows) => if rows.length() > 0 { field_num(rows[0], "data_version") } else { -1.0 }
+    Err(e) => return Err(e.message)
+  }
+  match self.data_version {
+    Some(seen) => if seen != dv { self.forget_refs() }
+    None => ()
+  }
+  self.data_version = Some(dv)
+  Ok(())
+}
+
+/// The chunk references are read again from `transcript_files` and the next chunk GC looks at every chunk.
+fn Exporter::forget_refs(self : Exporter) -> Unit {
+  self.refs = None
+  // Made of the refs at their versions, which start again.
+  self.tf_cache = Map::new()
+  self.gc_gone = []
+  self.gc_whole = true
 }
 
 fn Exporter::forget_sweep(self : Exporter) -> Unit {
@@ -538,13 +580,6 @@ fn Exporter::root(self : Exporter) -> String {
 
 fn Exporter::gen_dir(self : Exporter, ws : String, gen : String) -> String {
   self.files.join([self.root(), ws, gen])
-}
-
-fn Exporter::head_identity_of(self : Exporter, ws : String, gen : String) -> String {
-  match self.head_cache.get(self.gen_dir(ws, gen)) {
-    Some((stamp, hash, _, _)) => if stamp != "" { stamp + ":" + hash.to_string() } else { "" }
-    None => ""
-  }
 }
 
 fn Exporter::read_head(self : Exporter, dir : String) -> Option[js_json::JValue] {
@@ -944,6 +979,7 @@ fn Exporter::gen_of(self : Exporter, ws : String) -> Result[String, String] {
   let _ = self.transcript_ws_done.remove(ws)
   if dropped > 0 {
     self.transcripts_pending = true
+    self.forget_refs()
   }
   Ok(gen)
 }
@@ -1001,6 +1037,7 @@ pub fn Exporter::pass(self : Exporter, told : js_json::JValue) -> Result[js_json
   }
   let prev_known = self.known
   let prev_transcripts_pending = self.transcripts_pending
+  let prev_no_transcripts = self.no_transcripts
   let prev_seen_head : Map[String, (String, Double)] = Map::new()
   let prev_seen_head_keys : Array[String] = []
   for i in 0..<self.seen_head_keys.length() {
@@ -1018,6 +1055,10 @@ pub fn Exporter::pass(self : Exporter, told : js_json::JValue) -> Result[js_json
   }
   let passed = match self.state.tx_err(
     fn(_st : sql_db::Db) -> Result[js_json::JValue, String] {
+      match self.note_data_version() {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
       self.pass_in(told, home)
     },
     fn(e : sql_db::SqlError) -> String { e.message },
@@ -1026,10 +1067,12 @@ pub fn Exporter::pass(self : Exporter, told : js_json::JValue) -> Result[js_json
     Err(e) => {
       self.known = prev_known
       self.transcripts_pending = prev_transcripts_pending
+      self.no_transcripts = prev_no_transcripts
       self.forget_sweep()
       self.seen_head = prev_seen_head
       self.seen_head_keys = prev_seen_head_keys
       self.tf_cache = Map::new()
+      self.forget_refs()
       self.head_cache = Map::new()
       self.manifest_cache = Map::new()
       return Err(e)
@@ -1325,23 +1368,10 @@ fn Exporter::pass_in(self : Exporter, told : js_json::JValue, home : String) -> 
     Ok(kept)
   }
   let files_said : Array[(String, Array[String])] = []
+  let files_said_roots : Map[String, Array[String]] = Map::new()
+  let thread_roots : Map[String, Array[String]] = Map::new()
   let attached = fn(ws : String, row : js_json::JValue) -> Unit {
-    let paths = attached_paths(row)
-    for pi in 0..<paths.length() {
-      let path = paths[pi]
-      let mut found_idx = -1
-      for i in 0..<files_said.length() {
-        if files_said[i].0 == ws {
-          found_idx = i
-          break
-        }
-      }
-      if found_idx >= 0 {
-        arr_push_unique_str(files_said[found_idx].1, path)
-      } else {
-        files_said.push((ws, [path]))
-      }
-    }
+    record_export_attached(self.db, self.files, self.data_dir, thread_roots, files_said, files_said_roots, ws, row)
   }
   let cursor_entries = match self.meta("entries") {
     Ok(Some(v)) => parse_double_or(v, 0.0)
@@ -1672,6 +1702,15 @@ fn Exporter::pass_in(self : Exporter, told : js_json::JValue, home : String) -> 
   let want_transcripts = match jval_get(told, "transcripts") {
     Some(js_json::JValue::Bool(true)) => true
     _ => false
+  }
+  match jval_get(told, "noTranscripts") {
+    Some(js_json::JValue::Bool(b)) => if b != self.no_transcripts {
+      // (a sweep of their own: every transcript packed again, or every one let go of)
+      self.no_transcripts = b
+      self.forget_sweep()
+      self.transcripts_pending = true
+    }
+    _ => ()
   }
   let scan_transcripts = !self.known || want_transcripts || self.transcripts_pending
   let sess_rows : Array[js_json::JValue] = []
@@ -2125,6 +2164,13 @@ fn Exporter::pass_in(self : Exporter, told : js_json::JValue, home : String) -> 
       if already {
         continue
       }
+      let allowed_roots = match files_said_roots.get(ws + "\u{0}" + path) {
+        Some(rs) => rs
+        None => []
+      }
+      if !self.files.export_attachment_allowed(self.data_dir, path, allowed_roots) {
+        continue
+      }
       let hashed_opt = match self.hashed(path) {
         Ok(v) => v
         Err(e) => return Err(e)
@@ -2151,13 +2197,16 @@ fn Exporter::pass_in(self : Exporter, told : js_json::JValue, home : String) -> 
     if more {
       self.transcripts_pending = true
     } else {
-      if !loaded_transcript_sessions {
+      if !loaded_transcript_sessions && !self.no_transcripts {
         match self.transcript_sessions(sess_rows, run_rows) {
           Ok(()) => ()
           Err(e) => return Err(e)
         }
       }
-      let tr_more = match self.export_transcripts(out_keys, sess_rows, run_rows, ws_of_session, say) {
+      // (none wanted: a sweep that finds nothing, so every one packed is let go of, as many a pass as ever)
+      let tr_sess : Array[js_json::JValue] = if self.no_transcripts { [] } else { sess_rows }
+      let tr_runs : Map[String, Array[js_json::JValue]] = if self.no_transcripts { Map::new() } else { run_rows }
+      let tr_more = match self.export_transcripts(out_keys, tr_sess, tr_runs, ws_of_session, say) {
         Ok(b) => b
         Err(e) => return Err(e)
       }
@@ -2263,8 +2312,11 @@ fn Exporter::session_ws(
 }
 
 fn Exporter::hashed(self : Exporter, path : String) -> Result[Option[(String, Double)], String] {
-  if !opt_str_is(self.files.kind(path), "file") {
-    return Ok(None)
+  // Reject final-component symlinks/non-regular files (path ancestry & cross-disk uploads symlink
+  // are already validated by `export_attachment_allowed` before calling `hashed`).
+  match self.files.lstat(path) {
+    Some(("file", _, _, _)) => ()
+    _ => return Ok(None)
   }
   let (size, mtime) = match self.files.meta(path) {
     Some(pair) => pair
@@ -2386,21 +2438,10 @@ fn Exporter::write(self : Exporter, ws : String, out : Out) -> Result[Unit, Stri
   next = jval_set(next, "batches", strs_jval(all_batches))
   next = jval_set(next, "runs", jval_arr(kept))
   next = jval_set(next, "files", files_obj)
-  let tf_entries = match self.tf_cache.get(ws) {
-    Some(cached) => cached
-    None => {
-      let entries = match self.transcript_files_map(ws) {
-        Ok(es) => es
-        Err(e) => return Err(e)
-      }
-      self.tf_cache.set(ws, entries)
-      entries
-    }
-  }
-  if tf_entries.length() > 0 {
-    next = jval_set(next, "transcriptFiles", jval_obj(tf_entries))
-  } else {
-    next = jval_without(next, "transcriptFiles")
+  match self.transcript_files(ws) {
+    Ok(Some(tf)) => next = jval_set(next, "transcriptFiles", tf)
+    Ok(None) => next = jval_without(next, "transcriptFiles")
+    Err(e) => return Err(e)
   }
   next = jval_set(next, "chats", jval_num(chats))
   next = jval_set(next, "messages", jval_num(num_of(jval_get(head, "messages")) + out.messages))
@@ -2695,7 +2736,7 @@ fn Exporter::bytes(self : Exporter, dir : String, h : js_json::JValue) -> Double
   match jval_get(h, "files") {
     Some(js_json::JValue::Obj(entries)) => {
       for i in 0..<entries.length() {
-        let k = js_json::sanitize_str(entries[i].0)
+        let k = units_text(entries[i].0)
         seen.set(k, true)
         n = n + num_of(Some(entries[i].1))
       }
@@ -2705,7 +2746,7 @@ fn Exporter::bytes(self : Exporter, dir : String, h : js_json::JValue) -> Double
   match jval_get(h, "transcriptFiles") {
     Some(js_json::JValue::Obj(entries)) => {
       for i in 0..<entries.length() {
-        let k = js_json::sanitize_str(entries[i].0)
+        let k = units_text(entries[i].0)
         if !map_has(seen, k) {
           seen.set(k, true)
           n = n + num_of(Some(entries[i].1))
@@ -2991,6 +3032,10 @@ fn Exporter::export_transcripts(
   }
   // One finder for the pass, keeping what each directory holds: each session's look through every Claude project or
   // Codex day reads them once in the pass, not once a session.
+  match self.chunk_refs() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   let finder = locate::Finder::new(self.files.client, self.files.sep, cache_dirs=true)
   finder.enable_failed_dir_tracking(finder_readdir_err)
 
@@ -3222,18 +3267,14 @@ fn Exporter::export_transcripts(
     // Batch-load `transcript_files` for this workspace once instead of querying per path.
     let existing_by_path : Map[String, (Option[String], Double, Double)] = Map::new()
     let old_paths : Array[String] = []
-    let existing_rows = match self.state.all("SELECT path, room, size, mtime FROM transcript_files WHERE ws = ?", [base_codec::json_str(ws)]) {
-      Ok(rs) => rs
+    match self.state.each_row("SELECT path, room, size, mtime FROM transcript_files WHERE ws = ?", [base_codec::json_str(ws)], fn(c : sql_db::RowCursor) -> Unit {
+      let p = c.str(0)
+      existing_by_path.set(p, (cursor_text(c, 1), cursor_num(c, 2), cursor_num(c, 3)))
+      old_paths.push(p)
+    }) {
+      Ok(()) => ()
       Err(e) => return Err(e.message)
     }
-    for ri in 0..<existing_rows.length() {
-      let row = existing_rows[ri]
-      let p = field_text(row, "path")
-      let prev_room = field_str(row, "room")
-      existing_by_path.set(p, (prev_room, field_num(row, "size"), field_num(row, "mtime")))
-      old_paths.push(p)
-    }
-    sort_strings_utf16(old_paths)
     let active : Map[String, Bool] = Map::new()
     let mut ws_truncated = false
     let scan_done = map_has(self.transcript_scan_done, ws)
@@ -3253,7 +3294,7 @@ fn Exporter::export_transcripts(
       }
       // Already scanned earlier in this sweep: keep as active without re-reading until next sweep.
       let behind_cursor = match cursor {
-        Some(c) => js_json::js_compare(path, c) < 0
+        Some(c) => utf16_compare(path, c) < 0
         None => false
       }
       if scan_done || behind_cursor {
@@ -3301,10 +3342,7 @@ fn Exporter::export_transcripts(
         let plain_opt = if injected_short {
           None
         } else {
-          match self.files.client.read_bytes_range(path, from=offset, length=want) {
-            Ok(v) => v
-            Err(_) => None
-          }
+          self.read_chunk(path, offset, want)
         }
         let plain = match plain_opt {
           Some(p) => {
@@ -3319,7 +3357,7 @@ fn Exporter::export_transcripts(
             break
           }
         }
-        let plain_hash = transcript_io::sha256_bytes_hex(plain)
+        let plain_hash = host_shim::sha256_hex(plain)
         let cached_ch = match self.state.all("SELECT chunk_hash FROM transcript_chunks WHERE plain_hash = ?", [base_codec::json_str(plain_hash)]) {
           Ok(rows) => {
             if rows.length() > 0 {
@@ -3347,7 +3385,7 @@ fn Exporter::export_transcripts(
               Ok((_, None)) => return Err("zstd.compress returned no bytes")
               Err(e) => return Err(e.message)
             }
-            let h = transcript_io::sha256_bytes_hex(zst)
+            let h = host_shim::sha256_hex(zst)
             let comp_size = zst.length().to_double()
             let chunk_path = self.files.join([self.replica, "chunks", h])
             if !opt_str_is(self.files.kind(chunk_path), "file") {
@@ -3363,6 +3401,7 @@ fn Exporter::export_transcripts(
               Ok(_) => ()
               Err(e) => return Err(e.message)
             }
+            self.chunk_sized(h, comp_size)
             h
           }
         }
@@ -3371,6 +3410,10 @@ fn Exporter::export_transcripts(
       }
       if read_failed || offset != total {
         ws_st.unreadable_paths.set(path, true)
+        // Chunks written for it that no row names go at the next GC.
+        for ci in 0..<chunks.length() {
+          self.chunk_unnamed(chunks[ci])
+        }
         continue
       }
       active.set(path, true)
@@ -3378,6 +3421,10 @@ fn Exporter::export_transcripts(
       let room_param = match room {
         Some(r) => base_codec::json_str(r)
         None => base_codec::json_null()
+      }
+      let old_chunks = match self.row_chunks(ws, path) {
+        Ok(cs) => cs
+        Err(e) => return Err(e)
       }
       match self.state.run(
         "INSERT OR REPLACE INTO transcript_files (ws, path, room, size, mtime, mode, chunks_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -3394,6 +3441,7 @@ fn Exporter::export_transcripts(
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
+      self.row_chunks_now(ws, old_chunks, chunks)
       let _ = self.tf_cache.remove(ws)
       let _ = self.manifest_cache.remove(ws)
       say(
@@ -3410,21 +3458,34 @@ fn Exporter::export_transcripts(
       done_files = done_files + 1
       done_bytes = done_bytes + offset
     }
+    // The rows of files not seen this pass, in order: the only ones looked at below.
+    let gone_paths : Array[String] = []
+    for ri in 0..<old_paths.length() {
+      if !map_has(active, old_paths[ri]) {
+        gone_paths.push(old_paths[ri])
+      }
+    }
+    sort_strings_utf16(gone_paths)
     if ws_truncated {
       // Drain pruned brain derived caches even when the sweep is cut short by pass budget.
       let mut deleted_in_ws = false
-      for ri in 0..<old_paths.length() {
-        let old_path = old_paths[ri]
-        if map_has(active, old_path) || !self.files.is_pruned_brain_path(self.data_dir, old_path) {
+      for ri in 0..<gone_paths.length() {
+        let old_path = gone_paths[ri]
+        if !self.files.is_pruned_brain_path(self.data_dir, old_path) {
           continue
         }
         if done_deletes >= self.transcript_pass_deletes {
           break
         }
+        let gone_chunks = match self.row_chunks(ws, old_path) {
+          Ok(cs) => cs
+          Err(e) => return Err(e)
+        }
         match self.state.run("DELETE FROM transcript_files WHERE ws = ? AND path = ?", [base_codec::json_str(ws), base_codec::json_str(old_path)]) {
           Ok(_) => ()
           Err(e) => return Err(e.message)
         }
+        self.row_chunks_now(ws, gone_chunks, [])
         deleted_in_ws = true
         say(ws, jval_obj([("tr_del", jval_str(old_path))]))
         done_deletes = done_deletes + 1
@@ -3439,9 +3500,9 @@ fn Exporter::export_transcripts(
       self.transcript_scan_done_keys.push(ws)
       let mut deleted_in_ws = false
       let mut deletes_cut = false
-      for ri in 0..<old_paths.length() {
-        let old_path = old_paths[ri]
-        if map_has(active, old_path) || map_has(ws_st.unreadable_paths, old_path) || path_under_any_dir(old_path, ws_st.unreadable_dirs, self.files.sep) {
+      for ri in 0..<gone_paths.length() {
+        let old_path = gone_paths[ri]
+        if map_has(ws_st.unreadable_paths, old_path) || path_under_any_dir(old_path, ws_st.unreadable_dirs, self.files.sep) {
           continue
         }
         if !self.files.is_pruned_brain_path(self.data_dir, old_path) {
@@ -3534,10 +3595,15 @@ fn Exporter::export_transcripts(
           deletes_cut = true
           break
         }
+        let gone_chunks = match self.row_chunks(ws, old_path) {
+          Ok(cs) => cs
+          Err(e) => return Err(e)
+        }
         match self.state.run("DELETE FROM transcript_files WHERE ws = ? AND path = ?", [base_codec::json_str(ws), base_codec::json_str(old_path)]) {
           Ok(_) => ()
           Err(e) => return Err(e.message)
         }
+        self.row_chunks_now(ws, gone_chunks, [])
         deleted_in_ws = true
         say(ws, jval_obj([("tr_del", jval_str(old_path))]))
         done_deletes = done_deletes + 1
@@ -3558,86 +3624,333 @@ fn Exporter::export_transcripts(
   Ok(truncated)
 }
 
-fn Exporter::transcript_files_map(self : Exporter, ws : String) -> Result[Array[(String, js_json::JValue)], String] {
-  let rows = match self.state.all("SELECT chunks_json FROM transcript_files WHERE ws = ?", [base_codec::json_str(ws)]) {
-    Ok(rs) => rs
-    Err(e) => return Err(e.message)
-  }
-  if rows.length() == 0 {
-    return Ok([])
-  }
-  let chunk_sizes : Map[String, Double] = Map::new()
-  let all_chunks = match self.state.all("SELECT chunk_hash, comp_size FROM transcript_chunks", []) {
-    Ok(rs) => rs
-    Err(e) => return Err(e.message)
-  }
-  for i in 0..<all_chunks.length() {
-    let ch = field_text(all_chunks[i], "chunk_hash")
-    match chunk_sizes.get(ch) {
-      Some(_) => ()
-      None => chunk_sizes.set(ch, field_num(all_chunks[i], "comp_size"))
+/// `want` bytes of `path` from `offset`: read here straight from the file when the shell is this process's own and no
+/// faults are injected (the shell's `fs.bytes` sends them as hex in JSON), else through the shell.
+fn Exporter::read_chunk(self : Exporter, path : String, offset : Int, want : Int) -> Option[Bytes] {
+  if self.files.client.is_local() && self.test_faults.is_none() {
+    match host_shim::read_file_slice(path, offset.to_int64(), Some(want.to_int64())) {
+      host_shim::FileSlice::Ok(b) => return Some(b)
+      host_shim::FileSlice::Missing => return None
+      host_shim::FileSlice::Fallback => ()
     }
   }
-  let sizes : Map[String, Double] = Map::new()
-  let keys : Array[String] = []
-  for ri in 0..<rows.length() {
-    let parsed = match js_json::parse(field_text(rows[ri], "chunks_json")) {
-      Ok(v) => v
-      Err(_) => jval_arr([])
-    }
-    let chs = strings_of(Some(parsed))
-    for ci in 0..<chs.length() {
-      let ch = chs[ci]
-      match sizes.get(ch) {
-        Some(_) => continue
-        None => ()
-      }
-      let sz = match chunk_sizes.get(ch) {
-        Some(s) => s
-        None => {
-          match self.files.meta(self.files.join([self.replica, "chunks", ch])) {
-            Some((s, _)) => s
-            None => 0.0
-          }
-        }
-      }
-      sizes.set(ch, sz)
-      keys.push(ch)
-    }
+  match self.files.client.read_bytes_range(path, from=offset, length=want) {
+    Ok(v) => v
+    Err(_) => None
   }
-  sort_strings_utf16(keys)
-  let out : Array[(String, js_json::JValue)] = []
-  for i in 0..<keys.length() {
-    let k = keys[i]
-    let sz = match sizes.get(k) {
-      Some(s) => s
-      None => 0.0
-    }
-    out.push((k, jval_num(sz)))
-  }
-  Ok(out)
 }
 
-fn Exporter::gc_transcript_chunks(self : Exporter) -> Result[Unit, String] {
-  let now = (self.now)()
-  let chunks_dir = self.files.join([self.replica, "chunks"])
-  let live : Map[String, Bool] = Map::new()
-  let tf_rows = match self.state.all("SELECT chunks_json FROM transcript_files", []) {
-    Ok(rs) => rs
+/// The chunks the rows of one workspace name: how many times each is named, and the head's `transcriptFiles` entries
+/// (chunk, compressed size) in UTF-16 order, kept as rows change rather than made again of every row.
+struct WsChunks {
+  named : Map[String, Int]
+  keys : Array[String]
+  entries : Array[(Array[Int], js_json::JValue)]
+  mut version : Int
+}
+
+/// What every row of `transcript_files` names, read once (`Exporter::chunk_refs`) and then kept by
+/// `Exporter::row_chunks_now`: per workspace, over all of them, and each chunk's compressed size.
+struct ChunkRefs {
+  ws : Map[String, WsChunks]
+  total : Map[String, Int]
+  sizes : Map[String, Double]
+}
+
+fn sorted_at(keys : Array[String], k : String) -> Int {
+  let mut lo = 0
+  let mut hi = keys.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if utf16_compare(keys[mid], k) < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+fn WsChunks::put(self : WsChunks, ch : String, size : Double) -> Unit {
+  let at = sorted_at(self.keys, ch)
+  let entry = (js_json::utf16_units(ch), jval_num(size))
+  self.keys.push(ch)
+  self.entries.push(entry)
+  let mut i = self.keys.length() - 1
+  while i > at {
+    self.keys[i] = self.keys[i - 1]
+    self.entries[i] = self.entries[i - 1]
+    i = i - 1
+  }
+  self.keys[at] = ch
+  self.entries[at] = entry
+  self.version = self.version + 1
+}
+
+fn WsChunks::take(self : WsChunks, ch : String) -> Unit {
+  let at = sorted_at(self.keys, ch)
+  if at >= self.keys.length() || self.keys[at] != ch {
+    return
+  }
+  for i in at..<(self.keys.length() - 1) {
+    self.keys[i] = self.keys[i + 1]
+    self.entries[i] = self.entries[i + 1]
+  }
+  let _ = self.keys.pop()
+  let _ = self.entries.pop()
+  self.version = self.version + 1
+}
+
+fn count_of(m : Map[String, Int], k : String) -> Int {
+  match m.get(k) {
+    Some(n) => n
+    None => 0
+  }
+}
+
+/// A column as `field_num` reads it of a row (integers; 0 for none).
+fn cursor_num(c : sql_db::RowCursor, i : Int) -> Double {
+  match c.opt_i64(i) {
+    Some(v) => v.to_double()
+    None => 0.0
+  }
+}
+
+/// A text column, None for NULL.
+fn cursor_text(c : sql_db::RowCursor, i : Int) -> Option[String] {
+  if c.is_null(i) {
+    None
+  } else {
+    Some(c.str(i))
+  }
+}
+
+fn chunks_of_json(raw : String) -> Array[String] {
+  match js_json::parse(raw) {
+    Ok(v) => strings_of(Some(v))
+    Err(_) => []
+  }
+}
+
+/// A chunk's compressed size as `transcript_chunks` says it, else as its file is (0 without one).
+fn Exporter::chunk_size(self : Exporter, refs : ChunkRefs, ch : String) -> Double {
+  match refs.sizes.get(ch) {
+    Some(s) => s
+    None => {
+      let sz = match self.files.meta(self.files.join([self.replica, "chunks", ch])) {
+        Some((s, _)) => s
+        None => 0.0
+      }
+      refs.sizes.set(ch, sz)
+      sz
+    }
+  }
+}
+
+/// The chunk references, read from `transcript_files` and `transcript_chunks` the first time they are needed.
+fn Exporter::chunk_refs(self : Exporter) -> Result[ChunkRefs, String] {
+  match self.refs {
+    Some(r) => return Ok(r)
+    None => ()
+  }
+  let refs = ChunkRefs::{ ws: Map::new(), total: Map::new(), sizes: Map::new() }
+  match self.state.each_row("SELECT chunk_hash, comp_size FROM transcript_chunks", [], fn(c : sql_db::RowCursor) -> Unit {
+    let ch = c.str(0)
+    match refs.sizes.get(ch) {
+      Some(_) => ()
+      None => refs.sizes.set(ch, cursor_num(c, 1))
+    }
+  }) {
+    Ok(()) => ()
     Err(e) => return Err(e.message)
   }
-  for ri in 0..<tf_rows.length() {
-    let parsed = match js_json::parse(field_text(tf_rows[ri], "chunks_json")) {
-      Ok(v) => v
-      Err(_) => jval_arr([])
+  let firsts : Map[String, Array[String]] = Map::new()
+  let order : Array[String] = []
+  match self.state.each_row("SELECT ws, chunks_json FROM transcript_files", [], fn(c : sql_db::RowCursor) -> Unit {
+    let ws = c.str(0)
+    let wc = match refs.ws.get(ws) {
+      Some(w) => w
+      None => {
+        let w = WsChunks::{ named: Map::new(), keys: [], entries: [], version: 0 }
+        refs.ws.set(ws, w)
+        firsts.set(ws, [])
+        order.push(ws)
+        w
+      }
     }
-    let chs = strings_of(Some(parsed))
+    let chs = chunks_of_json(c.str(1))
     for ci in 0..<chs.length() {
-      live.set(chs[ci], true)
+      let ch = chs[ci]
+      let n = count_of(wc.named, ch)
+      if n == 0 {
+        match firsts.get(ws) {
+          Some(f) => f.push(ch)
+          None => ()
+        }
+      }
+      wc.named.set(ch, n + 1)
+      refs.total.set(ch, count_of(refs.total, ch) + 1)
+    }
+  }) {
+    Ok(()) => ()
+    Err(e) => return Err(e.message)
+  }
+  for oi in 0..<order.length() {
+    match (refs.ws.get(order[oi]), firsts.get(order[oi])) {
+      (Some(wc), Some(keys)) => {
+        sort_strings_utf16(keys)
+        for i in 0..<keys.length() {
+          wc.keys.push(keys[i])
+          wc.entries.push((js_json::utf16_units(keys[i]), jval_num(self.chunk_size(refs, keys[i]))))
+        }
+      }
+      _ => ()
     }
   }
+  self.refs = Some(refs)
+  Ok(refs)
+}
+
+/// The chunks the row of `ws`'s `path` names now (none without one).
+fn Exporter::row_chunks(self : Exporter, ws : String, path : String) -> Result[Array[String], String] {
+  match self.state.all("SELECT chunks_json FROM transcript_files WHERE ws = ? AND path = ?", [base_codec::json_str(ws), base_codec::json_str(path)]) {
+    Ok(rows) => Ok(if rows.length() > 0 { chunks_of_json(field_text(rows[0], "chunks_json")) } else { [] })
+    Err(e) => Err(e.message)
+  }
+}
+
+/// A row of `ws` that named `was` names `now` (a new row: `was` empty; a row deleted: `now` empty).
+fn Exporter::row_chunks_now(self : Exporter, ws : String, was : Array[String], now : Array[String]) -> Unit {
+  let refs = match self.refs {
+    Some(r) => r
+    None => return
+  }
+  let wc = match refs.ws.get(ws) {
+    Some(w) => w
+    None => {
+      let w = WsChunks::{ named: Map::new(), keys: [], entries: [], version: 0 }
+      refs.ws.set(ws, w)
+      w
+    }
+  }
+  for i in 0..<now.length() {
+    let ch = now[i]
+    let n = count_of(wc.named, ch)
+    if n == 0 {
+      wc.put(ch, self.chunk_size(refs, ch))
+    }
+    wc.named.set(ch, n + 1)
+    refs.total.set(ch, count_of(refs.total, ch) + 1)
+  }
+  for i in 0..<was.length() {
+    let ch = was[i]
+    let n = count_of(wc.named, ch)
+    if n <= 1 {
+      let _ = wc.named.remove(ch)
+      wc.take(ch)
+    } else {
+      wc.named.set(ch, n - 1)
+    }
+    let t = count_of(refs.total, ch)
+    if t <= 1 {
+      let _ = refs.total.remove(ch)
+      self.gc_gone.push(ch)
+    } else {
+      refs.total.set(ch, t - 1)
+    }
+  }
+}
+
+/// A chunk just written is `size` bytes compressed.
+fn Exporter::chunk_sized(self : Exporter, ch : String, size : Double) -> Unit {
+  match self.refs {
+    Some(r) => r.sizes.set(ch, size)
+    None => ()
+  }
+}
+
+/// A chunk was written that a row may not name: the next chunk GC looks at it.
+fn Exporter::chunk_unnamed(self : Exporter, ch : String) -> Unit {
+  match self.refs {
+    Some(r) => if count_of(r.total, ch) == 0 { self.gc_gone.push(ch) }
+    None => self.gc_whole = true
+  }
+}
+
+/// `ws`'s head `transcriptFiles` (None when its rows name no chunk): the same value while what they name stays, so a
+/// head written again does not make it again and its manifest is known (`compact_head`).
+fn Exporter::transcript_files(self : Exporter, ws : String) -> Result[Option[js_json::JValue], String] {
+  let refs = match self.chunk_refs() {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let wc = match refs.ws.get(ws) {
+    Some(w) => w
+    None => return Ok(None)
+  }
+  if wc.entries.length() == 0 {
+    return Ok(None)
+  }
+  match self.tf_cache.get(ws) {
+    Some((v, tf)) => if v == wc.version { return Ok(Some(tf)) }
+    None => ()
+  }
+  let tf = js_json::JValue::Obj(wc.entries.copy())
+  self.tf_cache.set(ws, (wc.version, tf))
+  Ok(Some(tf))
+}
+
+/// What the chunk GC does with a chunk no row names, by what a look at its file said (`there`), the grace and when it
+/// was marked unnamed (`gone_at`).
+enum ChunkFate {
+  /// Its file is gone: its mark and row go.
+  Drop
+  /// Not known to be gone (`chunks/` refused the look): mark and row stay, it is looked at again at the next GC.
+  Again
+  /// Unnamed from now on: marked, its file kept for the grace.
+  Mark
+  /// Within the grace: kept, marked.
+  Hold
+  /// Its file goes now; one that cannot be removed keeps its mark and row and is looked at again.
+  Remove
+}
+
+fn chunk_fate(there : Option[Bool], grace_ms : Double, gone_at : Option[Double], now : Double) -> ChunkFate {
+  match there {
+    Some(false) => ChunkFate::Drop
+    None => ChunkFate::Again
+    Some(true) => {
+      if grace_ms <= 0.0 {
+        ChunkFate::Remove
+      } else {
+        match gone_at {
+          None => ChunkFate::Mark
+          Some(at) => if now - at >= grace_ms { ChunkFate::Remove } else { ChunkFate::Hold }
+        }
+      }
+    }
+  }
+}
+
+/// Chunk files no row names go once unnamed for `chunk_gc_grace_ms` (marked in `transcript_chunk_gc`), with their
+/// `transcript_chunks` rows. After a whole sweep; every chunk file is looked at when `gc_whole` (as the export starts,
+/// after a failed pass or rows dropped wholesale), else only those unnamed since the last one and those marked.
+fn Exporter::gc_transcript_chunks(self : Exporter) -> Result[Unit, String] {
+  let refs = match self.chunk_refs() {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let now = (self.now)()
+  let chunks_dir = self.files.join([self.replica, "chunks"])
   let pending : Map[String, Double] = Map::new()
-  let pending_keys : Array[String] = []
+  let looked : Array[String] = []
+  let looked_at : Map[String, Bool] = Map::new()
+  let look = fn(ch : String) -> Unit {
+    if !map_has(looked_at, ch) {
+      looked_at.set(ch, true)
+      looked.push(ch)
+    }
+  }
   let gc_rows = match self.state.all("SELECT chunk_hash, gone_at FROM transcript_chunk_gc", []) {
     Ok(rs) => rs
     Err(e) => return Err(e.message)
@@ -3645,88 +3958,124 @@ fn Exporter::gc_transcript_chunks(self : Exporter) -> Result[Unit, String] {
   for ri in 0..<gc_rows.length() {
     let ch = field_text(gc_rows[ri], "chunk_hash")
     pending.set(ch, field_num(gc_rows[ri], "gone_at"))
-    pending_keys.push(ch)
+    look(ch)
   }
-  for i in 0..<pending_keys.length() {
-    let ch = pending_keys[i]
-    if map_has(live, ch) {
-      match self.state.run("DELETE FROM transcript_chunk_gc WHERE chunk_hash = ?", [base_codec::json_str(ch)]) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
-      }
-    }
-  }
+  let whole = self.gc_whole
+  let on_disk : Map[String, Bool] = Map::new()
   let kept_on_disk : Map[String, Bool] = Map::new()
-  match self.files.names(chunks_dir) {
-    Some(names) => {
-      for i in 0..<names.length() {
-        let name = names[i]
-        if map_has(live, name) {
-          continue
+  // Chunks to look at again at the next GC: their file could not be removed.
+  let again : Array[String] = []
+  let mut listed = true
+  if whole {
+    match self.files.names(chunks_dir) {
+      Some(names) => {
+        for i in 0..<names.length() {
+          on_disk.set(names[i], true)
+          look(names[i])
         }
-        if self.chunk_gc_grace_ms <= 0.0 {
-          let _ = self.files.remove(self.files.join([chunks_dir, name]))
-          match pending.get(name) {
-            Some(_) => {
-              match self.state.run("DELETE FROM transcript_chunk_gc WHERE chunk_hash = ?", [base_codec::json_str(name)]) {
-                Ok(_) => ()
-                Err(e) => return Err(e.message)
-              }
-            }
-            None => ()
-          }
-          continue
+      }
+      None => listed = c_dir_missing(chunks_dir)
+    }
+  } else {
+    for i in 0..<self.gc_gone.length() {
+      look(self.gc_gone[i])
+    }
+  }
+  let unmark = fn(ch : String) -> Result[Unit, String] {
+    match pending.get(ch) {
+      Some(_) => {
+        match self.state.run("DELETE FROM transcript_chunk_gc WHERE chunk_hash = ?", [base_codec::json_str(ch)]) {
+          Ok(_) => Ok(())
+          Err(e) => Err(e.message)
         }
-        match pending.get(name) {
-          None => {
-            match self.state.run(
-              "INSERT OR REPLACE INTO transcript_chunk_gc (chunk_hash, gone_at) VALUES (?, ?)",
-              [base_codec::json_str(name), sql_db::double_to_json(now)],
-            ) {
-              Ok(_) => ()
-              Err(e) => return Err(e.message)
-            }
-            kept_on_disk.set(name, true)
-          }
-          Some(gone_at) => {
-            if now - gone_at >= self.chunk_gc_grace_ms {
-              let _ = self.files.remove(self.files.join([chunks_dir, name]))
-              match self.state.run("DELETE FROM transcript_chunk_gc WHERE chunk_hash = ?", [base_codec::json_str(name)]) {
-                Ok(_) => ()
-                Err(e) => return Err(e.message)
-              }
-            } else {
-              kept_on_disk.set(name, true)
-            }
-          }
+      }
+      None => Ok(())
+    }
+  }
+  for i in 0..<looked.length() {
+    let ch = looked[i]
+    if count_of(refs.total, ch) > 0 {
+      match unmark(ch) {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
+      continue
+    }
+    let there = if whole && listed { Some(map_has(on_disk, ch)) } else { self.files.there(self.files.join([chunks_dir, ch])) }
+    let kept = match chunk_fate(there, self.chunk_gc_grace_ms, pending.get(ch), now) {
+      ChunkFate::Drop => false
+      ChunkFate::Again => {
+        again.push(ch)
+        true
+      }
+      ChunkFate::Mark => {
+        match self.state.run(
+          "INSERT OR REPLACE INTO transcript_chunk_gc (chunk_hash, gone_at) VALUES (?, ?)",
+          [base_codec::json_str(ch), sql_db::double_to_json(now)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        true
+      }
+      ChunkFate::Hold => true
+      ChunkFate::Remove => {
+        if self.removed(self.files.join([chunks_dir, ch])) {
+          false
+        } else {
+          again.push(ch)
+          true
         }
       }
     }
-    None => ()
-  }
-  for i in 0..<pending_keys.length() {
-    let ch = pending_keys[i]
-    if !map_has(live, ch) && !map_has(kept_on_disk, ch) {
-      match self.state.run("DELETE FROM transcript_chunk_gc WHERE chunk_hash = ?", [base_codec::json_str(ch)]) {
+    if kept {
+      kept_on_disk.set(ch, true)
+      continue
+    }
+    match unmark(ch) {
+      Ok(()) => ()
+      Err(e) => return Err(e)
+    }
+    if !whole {
+      match self.state.run("DELETE FROM transcript_chunks WHERE chunk_hash = ?", [base_codec::json_str(ch)]) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
+      let _ = refs.sizes.remove(ch)
     }
   }
-  let tc_rows = match self.state.all("SELECT plain_hash, chunk_hash FROM transcript_chunks", []) {
-    Ok(rs) => rs
-    Err(e) => return Err(e.message)
-  }
-  for ri in 0..<tc_rows.length() {
-    let ch = field_text(tc_rows[ri], "chunk_hash")
-    if !map_has(live, ch) && !map_has(kept_on_disk, ch) {
-      match self.state.run("DELETE FROM transcript_chunks WHERE plain_hash = ?", [base_codec::json_str(field_text(tc_rows[ri], "plain_hash"))]) {
+  if whole {
+    // Rows of chunks neither named nor kept on disk, however they came to be left.
+    let dropped : Array[(String, String)] = []
+    match self.state.each_row("SELECT plain_hash, chunk_hash FROM transcript_chunks", [], fn(c : sql_db::RowCursor) -> Unit {
+      let ch = c.str(1)
+      if count_of(refs.total, ch) == 0 && !map_has(kept_on_disk, ch) {
+        dropped.push((c.str(0), ch))
+      }
+    }) {
+      Ok(()) => ()
+      Err(e) => return Err(e.message)
+    }
+    for di in 0..<dropped.length() {
+      match self.state.run("DELETE FROM transcript_chunks WHERE plain_hash = ?", [base_codec::json_str(dropped[di].0)]) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
+      let _ = refs.sizes.remove(dropped[di].1)
     }
   }
+  self.gc_gone = again
+  // A chunks directory that could not be listed is listed again at the next GC.
+  self.gc_whole = !listed
   Ok(())
+}
+
+/// Whether the file at `path` is gone: removed now, or not there to remove.
+fn Exporter::removed(self : Exporter, path : String) -> Bool {
+  match self.files.remove(path) {
+    Ok(()) => true
+    Err(_) => self.files.there(path) == Some(false)
+  }
 }
 
 /// Writes the canonical 2-level transcript manifest for `head` under `<replica>/manifests/<hash>`
@@ -3741,11 +4090,10 @@ fn Exporter::compact_head(self : Exporter, ws : String, head : js_json::JValue) 
         return Ok(jval_without(head, "transcriptManifest"))
       }
       let manifests_dir = self.files.join([self.replica, "manifests"])
-      let gen = text_or(jval_get(head, "gen"), "")
-      let head_id = self.head_identity_of(ws, gen)
+      // Known for this very `transcriptFiles` (the same value while the chunks the rows name stay).
       let cached_rh : Option[String] = match self.manifest_cache.get(ws) {
-        Some((cached_id, rh, _)) => {
-          if head_id != "" && cached_id == head_id {
+        Some((cached_tf, rh, _)) => {
+          if physical_equal(cached_tf, entries) {
             match self.files.kind(self.files.join([manifests_dir, rh])) {
               Some("file") => Some(rh)
               _ => None
@@ -3761,9 +4109,9 @@ fn Exporter::compact_head(self : Exporter, ws : String, head : js_json::JValue) 
         None => {
           let pairs : Array[(String, Double)] = []
           for i in 0..<entries.length() {
-            pairs.push((js_json::sanitize_str(entries[i].0), num_of(Some(entries[i].1))))
+            pairs.push((units_text(entries[i].0), num_of(Some(entries[i].1))))
           }
-          let enc = match encode_transcript_manifest(pairs) {
+          let enc = match encode_transcript_manifest(pairs, sha256=host_shim::sha256_hex) {
             Ok(v) => v
             Err(e) => return Err(e)
           }
@@ -3794,7 +4142,7 @@ fn Exporter::compact_head(self : Exporter, ws : String, head : js_json::JValue) 
               Err(e) => return Err(e.message)
             }
           }
-          self.manifest_cache.set(ws, (head_id, enc.root_hash, leaf_hashes))
+          self.manifest_cache.set(ws, (entries, enc.root_hash, leaf_hashes))
           enc.root_hash
         }
       }
@@ -3827,12 +4175,10 @@ fn Exporter::gc_manifests(self : Exporter, outs : Map[String, Out], out_keys : A
       Some(o) => o
       None => continue
     }
-    let gen = text_or(jval_get(out.head, "gen"), "")
-    let head_id = self.head_identity_of(ws, gen)
     let mut used_cache = false
-    match self.manifest_cache.get(ws) {
-      Some((cached_id, rh, leaves)) => {
-        if head_id != "" && cached_id == head_id {
+    match (self.manifest_cache.get(ws), jval_get(out.head, "transcriptFiles")) {
+      (Some((cached_tf, rh, leaves)), Some(js_json::JValue::Obj(entries))) => {
+        if physical_equal(cached_tf, entries) {
           add_live(rh)
           for li in 0..<leaves.length() {
             add_live(leaves[li])
@@ -3840,7 +4186,7 @@ fn Exporter::gc_manifests(self : Exporter, outs : Map[String, Out], out_keys : A
           used_cache = true
         }
       }
-      None => ()
+      _ => ()
     }
     if !used_cache {
       match jval_get(out.head, "transcriptFiles") {
@@ -3848,9 +4194,9 @@ fn Exporter::gc_manifests(self : Exporter, outs : Map[String, Out], out_keys : A
           if entries.length() > 0 {
             let pairs : Array[(String, Double)] = []
             for ei in 0..<entries.length() {
-              pairs.push((js_json::sanitize_str(entries[ei].0), num_of(Some(entries[ei].1))))
+              pairs.push((units_text(entries[ei].0), num_of(Some(entries[ei].1))))
             }
-            let enc = match encode_transcript_manifest(pairs) {
+            let enc = match encode_transcript_manifest(pairs, sha256=host_shim::sha256_hex) {
               Ok(v) => v
               Err(e) => return Err(e)
             }

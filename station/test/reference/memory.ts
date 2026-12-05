@@ -1,5 +1,5 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
-// to compare the program with: GET /memory and `skill_read` are the readers' (mb/src/readops `memory`).
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
+// to compare the program with: GET /memory and `skill_read` are the readers' (stillfail-pion `memory`).
 //
 // The agents' memory, for the pages to show (GET /memory; the agents write it): the global one, and the shared skills
 // (projects' memories among them). admin/mod.rs's route over agent_home.rs `agent_home_paths` and `list_skills`. A

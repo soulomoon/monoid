@@ -8,13 +8,14 @@ import { PeerGone, PeerStopped } from "../mesh/peer.ts";
 import type { Fibers } from "../ops/fibers.ts";
 import { type CarriedJob, SIZED_TRANSCRIPTS, type Sized, type SizedPlaces, type Sizing, sizesSoon } from "../replica/carry.ts";
 import { type AccountOf, Handover, type HandoverDeps, floorOf, roomHere } from "../replica/handover.ts";
+import { HEADROOM } from "../replica/retire.ts";
 import { carriedTo, moved } from "../replica/restore.ts";
 import { SIZE_MOST, SIZES_BATCH, Sizes } from "./sizes.ts";
 import type { Ask } from "../replica/peers.ts";
 import type { Store } from "../store/store.ts";
 import type { SessionPage } from "../store/store.ts";
 import { type ShareMoves, accountItemId, accountsModule } from "./accounts.ts";
-import { PLAN_PAGE, chatsModule, giveBack } from "./chats.ts";
+import { HISTORY_ASK_BYTES, PLAN_PAGE, chatsModule, giveBack, historyAsked } from "./chats.ts";
 import { connectsModule } from "./connects.ts";
 import { JobsModule } from "./jobs.ts";
 import { AskAgain, Gone, type Module, type PlanReads, Said } from "./module.ts";
@@ -27,6 +28,7 @@ import { Scheduler } from "./scheduler.ts";
 import { KeptSet, replaceFile } from "./kept.ts";
 import { Told } from "./told.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
+import { code, type NoticeCode, render } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { hold as holdUpdates } from "../updates/holds.ts";
 import { profileRuntimes } from "../agents/profiles.ts";
@@ -63,6 +65,9 @@ export type MovesDeps = {
   jobs: { up(keys: string[] | null, ws?: string): (CarriedJob & { id: string })[]; stop(id: string, why: string): Promise<void>; start(job: CarriedJob): Promise<void> | void; stopNamed(session: string, name: string): Promise<void> };
   /// config.json's profiles as written; one's login moved to another station (share/index.ts `moveProfile`).
   profiles: () => Json[];
+  /// Whether this machine's own login of `runtime` is signed in (accounts/machine.ts); none: as its profile says (a
+  /// test's).
+  machineSignedIn?: (runtime: string) => boolean;
   moveProfile: (id: string, to: string) => Promise<unknown>;
   /// A login not shared that can be, shared as it moves and that share undone once it is back (accounts.ts; none: one
   /// not shared moves as it is, a test's).
@@ -80,7 +85,6 @@ export type MovesDeps = {
   hashMost?: number;
   packMost?: HandoverDeps["packMost"];
   work?: HandoverDeps["work"];
-  readers?: HandoverDeps["readers"];
   /// A test's: what takes a directory away here (a clone a move back removes); none: rm.
   remove?: (dir: string) => Promise<void>;
   fail?: HandoverDeps["fail"];
@@ -88,6 +92,7 @@ export type MovesDeps = {
   previous?: Promise<void>;
   previousPid?: number | null;
   changed?: () => void;
+  overviewChanged?: () => void;
   /// config.json as written, for the settings that move (settings.ts).
   config?: { raw(): Json; updateSoon(f: (raw: Json) => void): Promise<unknown> };
   /// This station's vault stores and the owners with secrets of a workspace here, the owners whose plain grants
@@ -140,11 +145,16 @@ export class Moves {
   readonly #d: MovesDeps;
   /// Whether a busy chat's turn is waited for as it moves (station_move `wait`, for the request under way).
   wait = true;
+  /// What a chat's history may weigh before station_move asks the person (move/chats.ts `HISTORY_ASK_BYTES`; a test's
+  /// less).
+  historyAskBytes = HISTORY_ASK_BYTES;
   /// What each profile here was known by, kept as it moves away (`move/accounts-known.json`, with the accounts
   /// module's state): a chat stopped for one names it so after a start too.
   readonly #known: Map<string, AccountOf>;
   /// The last write of `#known`, each after the one before; `close` waits for it.
   #knownWrite: Promise<void> = Promise.resolve();
+  readonly #unsub: (() => void) | null;
+  #closed = false;
 
   /// In a turn, the stations it found gone (by id: what each later ask of one fails with at once) and those whose
   /// connection was found gone once (`PeerGone`: the next ask dials anew). Out of a turn, asks go as they are.
@@ -184,7 +194,7 @@ export class Moves {
       // stopped took it is not known; one with bytes by its caller from its start (`AskAgain`))
       if (e instanceof PeerStopped && !again) {
         log.info("move", "a request met the other station's process stopping or handing over: asked again once, dialed anew", { station: station.slice(0, 12), method: String(request?.method ?? "") });
-        if (bytesOf(request) !== null) throw new AskAgain(tr(stationLang(), "station.move.noAnswer", { station: this.#d.roster(this.#d.home() ?? "")?.find((r) => r.id === station)?.name || station.slice(0, 12) }));
+        if (bytesOf(request) !== null) throw new AskAgain(code("station.move.noAnswer", { station: this.#d.roster(this.#d.home() ?? "")?.find((r) => r.id === station)?.name || station.slice(0, 12) }));
         return await this.#asked(station, request, true);
       }
       // (its connection found gone: a stream ended with no answer is that too, mesh/peer.ts having let the connection go,
@@ -197,11 +207,11 @@ export class Moves {
         this.#sentAgain.add(station);
         this.#suspect.add(station);
         log.info("move", "a request met the other station's connection gone: sent again once, dialed anew", { station: station.slice(0, 12), error: (e as Error).message });
-        if (bytesOf(request) !== null) throw new AskAgain(tr(stationLang(), "station.move.noAnswer", { station: name }));
+        if (bytesOf(request) !== null) throw new AskAgain(code("station.move.noAnswer", { station: name }));
         return await this.#asked(station, request, again);
       }
       if (unanswered || timedOut || this.#suspect.has(station)) {
-        const gone = new Gone(tr(stationLang(), "station.move.gone", { station: name }));
+        const gone = new Gone(code("station.move.gone", { station: name }));
         this.#gone.set(station, gone);
         log.warn("move", "a station found gone in a turn: asked nothing more of it till it ends", { station: station.slice(0, 12), error: (e as Error).message });
         throw gone;
@@ -215,7 +225,7 @@ export class Moves {
     this.#unusedOwed = new KeptSet(join(d.data, "move", "unused-owed.json"));
     // (a borrowed login's last use here may end with any change of a session: tracked per changed session key via PK
     // seek + witness key so routine message/turn/job updates never scan `sessions_live`)
-    d.store.subscribe?.((c) => {
+    this.#unsub = d.store.subscribe?.((c) => {
       if (c.type === "session") {
         // Only Store.markDelivered emits `pending` (updates deliveries/letter_deliveries only, never archived_at/profile/handed_over).
         if (c.pending !== undefined) return;
@@ -223,7 +233,7 @@ export class Moves {
       } else if (c.type === "sessionRemoved" || c.type === "moved") {
         this.#usesMayEnd(c.key);
       }
-    });
+    }) ?? null;
     this.sizes = new Sizes({ data: d.data, measure: (keys) => this.#sized(keys, { most: SIZE_MOST }), gone: (key) => d.store.handedTo(key) !== null });
     let known: Record<string, AccountOf> = {};
     try {
@@ -273,8 +283,13 @@ export class Moves {
         },
         here: (a) => this.accountHere(a),
         present: (id) => d.profiles().some((p) => p?.id === id),
+        machineOf: (id) => {
+          const p = d.profiles().find((x) => x?.id === id);
+          return p?.machine === true && typeof p.runtime === "string" ? p.runtime : null;
+        },
+        machineHere: (runtime) => this.machineHere(runtime),
       },
-      reposDir: d.reposDir, room: d.room, hasGit: d.hasGit, flush: d.flush, boot: d.boot, git: d.git, lackMost: d.lackMost, hashMost: d.hashMost, packMost: d.packMost, work: d.work, readers: d.readers, told: this.told, fail: d.fail, previous: d.previous, previousPid: d.previousPid,
+      reposDir: d.reposDir, room: d.room, hasGit: d.hasGit, flush: d.flush, boot: d.boot, git: d.git, lackMost: d.lackMost, hashMost: d.hashMost, packMost: d.packMost, work: d.work, told: this.told, fail: d.fail, previous: d.previous, previousPid: d.previousPid,
       changed: () => d.changed?.(),
       arrivedStopped: (keys, need, ws) => this.scheduler.noteStopped({ module: "chats", id: keys[0]! }, need, ws),
       // (a chat here again by any route: what was lent for it alone is taken back)
@@ -336,7 +351,7 @@ export class Moves {
       this.#accounts,
       chatsModule({
         store: d.store, handover: this.handover, hub: d.hub, ask: this.#ask, told: this.told, here, reads: (ws) => this.reads(ws),
-        kindOf: (id) => d.connects?.kindOf(id) ?? null, wait: () => this.wait, sizes: this.sizes,
+        kindOf: (id) => d.connects?.kindOf(id) ?? null, wait: () => this.wait, sizes: this.sizes, historyAskBytes: () => this.historyAskBytes,
         name: (id) => d.roster(d.home() ?? "")?.find((r) => r.id === id)?.name || id.slice(0, 12),
         vaultsOf: (keys, ws) => new Map([...v.grantOwners(keys)].map(([k, owners]) => [k, owners.map((o) => `${vaultItemId(o)}@${ws}`)])),
         jobs: { keep: async (keys, why) => void (await this.jobs.keep(keys, why)), startKept: (keys) => this.jobs.startKept(keys) },
@@ -359,10 +374,10 @@ export class Moves {
       this.settings,
     ];
     this.scheduler = new Scheduler({
-      data: d.data, modules: this.modules, changed: () => d.changed?.(), progress: () => d.changed?.(),
+      data: d.data, modules: this.modules, changed: () => d.changed?.(), overviewChanged: () => d.overviewChanged?.(), progress: () => d.changed?.(),
       tellArrived: async (to, item) => void (await this.#ask(to, { method: "move.arrived", item })),
       now: () => d.fibers.now(),
-      refusal: (ws, station) => this.refusal(ws, station),
+      refusal: async (ws, station) => (await this.refusalCode(ws, station))?.code ?? null,
       roomForAll: (ws, station, plan) => this.roomForAll(ws, station, plan),
       hold: () => this.#hold(),
       restarted: () => tr(stationLang(), "station.move.restarted"),
@@ -388,6 +403,8 @@ export class Moves {
   /// down: told as it is heard from), and those told since their last use ended (told once).
   readonly #unusedOwed: KeptSet;
   readonly #unusedTold = new Set<string>();
+  /// Owed `share\nhost` notifications currently in flight so repeated `bus.heard` callbacks never stack or recurse.
+  readonly #unusedTelling = new Set<string>();
   /// Per borrowed profile id, one known live (unarchived, non-handed-over) witness session key, or null when none.
   /// Seeded once per borrowed profile via a single batched scan, then maintained in O(1) via `liveProfileOf(key)`;
   /// only a profile whose witness session actually leaves triggers a re-query.
@@ -407,6 +424,7 @@ export class Moves {
 
   /// A session changed here: the borrowed logins looked at, once a turn of the loop, where there are any.
   #usesMayEnd(sessionKey: string): void {
+    if (this.#closed) return;
     const borrowedNow = this.#borrowedProfiles();
     if (borrowedNow.size === 0) {
       this.#borrowedWitness.clear();
@@ -417,6 +435,7 @@ export class Moves {
     this.#lookingUses = true;
     setImmediate(() => {
       this.#lookingUses = false;
+      if (this.#closed) return;
       const dirty = [...this.#dirtyUseKeys];
       this.#dirtyUseKeys.clear();
       const borrowed = this.#borrowedProfiles();
@@ -480,15 +499,19 @@ export class Moves {
 
   /// What is owed to `host` of the borrowed logins' last uses told.
   #tellUnused(host: string): void {
+    if (this.#closed) return;
     for (const key of this.#unusedOwed.values()) {
       const [share, to] = key.split("\n");
-      if (to !== host) continue;
+      if (to !== host || this.#unusedTelling.has(key)) continue;
+      this.#unusedTelling.add(key);
       void this.#ask(host, { method: "move.unused", share })
         .then(async () => {
+          if (!this.#unusedOwed.has(key)) return;
           this.#unusedTold.add(key);
           await this.#unusedOwed.delete(key);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => void this.#unusedTelling.delete(key));
     }
   }
 
@@ -560,6 +583,13 @@ export class Moves {
     return [...out];
   }
 
+  /// This station's own login of `runtime` (a profile on this machine's login, signed in): its profile's id; null: none.
+  machineHere(runtime: string): string | null {
+    const p = this.#d.profiles().find((x) => x?.machine === true && x.runtime === runtime && typeof x.id === "string");
+    if (p === undefined || this.#d.machineSignedIn?.(runtime) === false) return null;
+    return p.id;
+  }
+
   /// The profile here of an account known so (handover.ts `AccountOf`; null: none).
   accountHere(a: AccountOf): string | null {
     for (const p of this.#d.profiles()) {
@@ -579,6 +609,8 @@ export class Moves {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
+    this.#unsub?.();
     this.told.close();
     await this.handover.close();
     await this.#knownWrite;
@@ -595,6 +627,25 @@ export class Moves {
     return this.#d.moveOn?.() ?? true;
   }
 
+  /// Recent single-chat migration failures/refusals in `ws` (excluding any currently moving or already handed over),
+  /// capped at 20 entries, for `overview.move.failed`.
+  failedChats(ws: string): { sessions: string[]; to: string; toName: string; error: string; at: number }[] {
+    const failures = this.scheduler.chatFailures(ws);
+    if (failures.length === 0) return [];
+    const moving = new Set(this.handover.moving().filter((c) => c.ws === ws).flatMap((c) => c.sessions));
+    const roster = this.#d.roster(ws);
+    const out: { sessions: string[]; to: string; toName: string; error: string; at: number }[] = [];
+    for (const f of failures) {
+      if (this.#d.store.handedTo(f.id) !== null) continue;
+      const sessions = this.handover.together(f.id);
+      if (sessions.some((s) => moving.has(s) || this.#d.store.handedTo(s) !== null)) continue;
+      const toName = roster?.find((r) => r.id === f.to)?.name || f.to.slice(0, 12);
+      out.push({ sessions, to: f.to, toName, error: f.error, at: f.at });
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
   /// The chats handed from here to station `to` whose login is profile `pid` (read a page at a time, once, as a start
   /// mends what it kept lent).
   #handedOn(to: string, pid: string): string[] {
@@ -607,7 +658,7 @@ export class Moves {
 
   /// Sessions sized as a move would gather them (in the sizing's thread, unless a test's).
   #sized(keys: string[], sizing: Sizing): Promise<Sized[]> {
-    return (this.#d.sizes ?? ((k, z) => sizesSoon(this.#d.data, join(this.#d.data, "stillfail.db"), k, z, this.#d.readers)))(keys, sizing);
+    return (this.#d.sizes ?? ((k, z) => sizesSoon(this.#d.data, join(this.#d.data, "stillfail.db"), k, z)))(keys, sizing);
   }
 
   /// What station `to` says of its disk (`move.open`: its free bytes and its volume's): null where it says none (one
@@ -648,8 +699,9 @@ export class Moves {
   }
 
   /// Why moving all of `plan` to `to` does not fit there (null: it fits, or it cannot be known): what it adds there and
-  /// a twentieth more, leaving less than `floorOf` that disk free. Asked before anything is held.
-  async roomForAll(ws: string, to: string, plan: { items: { module: string; id: string; state: string; cannot?: string }[] }): Promise<string | null> {
+  /// a twentieth more, leaving less than HEADROOM that disk free (a full disk). Leaving less than `floorOf` is only a
+  /// reminder (handover.ts `floorOf`): logged, and said by `room`. Asked before anything is held.
+  async roomForAll(ws: string, to: string, plan: { items: { module: string; id: string; state: string; cannot?: string }[] }): Promise<NoticeCode | null> {
     const ids = plan.items.filter((x) => x.module === "chats" && x.state !== "there" && x.cannot === undefined).map((x) => x.id);
     if (ids.length === 0) return null;
     const there = await this.roomThere(ws, to);
@@ -660,9 +712,12 @@ export class Moves {
     const floor = floorOf(there.total);
     const left = there.free - need;
     log.info("move", "a whole move's room there", { station: to.slice(0, 12), chats: sum.chats, adds: sum.adds, free: there.free, floor });
-    if (left >= floor) return null;
+    if (left >= HEADROOM) {
+      if (left < floor) log.warn("move", "a whole move goes below the room kept free there: a reminder, not a limit", { station: to.slice(0, 12), left, floor });
+      return null;
+    }
     const name = this.#d.roster(ws)?.find((r) => r.id === to)?.name || to.slice(0, 12);
-    return tr(stationLang(), "station.move.why.allNoRoom", { station: name, free: gb(there.free), adds: gb(need), floor: gb(floor), short: gb(floor - left), n: String(ids.length) });
+    return code("station.move.why.allNoRoom", { station: name, free: gb(there.free), adds: gb(need), floor: gb(HEADROOM), short: gb(HEADROOM - left), n: ids.length });
   }
 
   /// What a move to `to` would send of chats `ids` here and what is free there, as far as it is known (the tool's
@@ -672,7 +727,7 @@ export class Moves {
     const there = to === "" ? null : await this.roomThere(ws, to);
     return {
       sends: `${sum.atLeast ? "at least " : ""}${gb(sum.bytes)}`, sendsBytes: sum.bytes, known: sum.known, of: sum.of, measuring: sum.measuring,
-      ...(there !== null ? { freeThere: gb(there.free), floorThere: gb(floorOf(there.total)) } : {}),
+      ...(there !== null ? { freeThere: gb(there.free), floorThere: gb(floorOf(there.total)), ...(there.free - sum.bytes < floorOf(there.total) ? { belowFloor: true } : {}) } : {}),
     };
   }
 
@@ -680,14 +735,21 @@ export class Moves {
   /// station that answers `move.open` with a refusal is from before moving, and is taken as off); one that does not
   /// answer at all is said to be out of reach, which is what is known of it. Nothing is held either way.
   async refusal(ws: string, station: string, lang: Lang = stationLang()): Promise<string | null> {
-    if (!this.on()) return tr(lang, "station.move.off");
+    return (await this.refusalCode(ws, station, lang))?.text ?? null;
+  }
+
+  /// `refusal`, with its code (ops/notice-code.ts): what a turn refused for it says.
+  async refusalCode(ws: string, station: string, lang: Lang = stationLang()): Promise<{ text: string; code: NoticeCode } | null> {
+    const said = (c: NoticeCode) => ({ text: render(c, lang), code: c });
+    if (!this.on()) return said(code("station.move.off"));
     // (every turn asks this first: begun only once the station process before this one is gone, so that two processes
     // of this station never act on one move; meanwhile it waits the seconds that takes)
     // (refused in words past PREVIOUS_LIMIT_MS: the station still switching to its new process, ask again)
     try {
       await this.handover.loadedWithin();
     } catch (e) {
-      if (e instanceof Refused) return e.message;
+      // (handover.ts `loadedWithin`'s only refusal, in the station's language as it said it)
+      if (e instanceof Refused) return { text: e.message, code: code("station.move.previousStill") };
       throw e;
     }
     const name = () => this.#d.roster(ws)?.find((r) => r.id === station)?.name || station.slice(0, 12);
@@ -699,11 +761,11 @@ export class Moves {
     try {
       open = await ask().catch((e) => (e instanceof PeerGone ? ask() : Promise.reject(e)));
     } catch (e) {
-      if (!(e instanceof Refused)) return tr(lang, "station.move.unreachable", { station: name() });
+      if (!(e instanceof Refused)) return said(code("station.move.unreachable", { station: name() }));
       open = null;
     }
     if (open?.on === true) return null;
-    return tr(lang, "station.move.offThere", { station: name() });
+    return said(code("station.move.offThere", { station: name() }));
   }
 
   answers(inWorkspace: (peer: string) => boolean) {
@@ -827,7 +889,13 @@ export class Moves {
             const pid = (out[id] = this.accountHere(a));
             if (pid !== null) hosts[id] = this.#d.profiles().find((p) => p?.id === pid)?.share?.borrowed !== true;
           }
-          return { here: out, hosts };
+          // (the asker's own machine logins, by their tool: this station's own login of it, which a chat on one goes on)
+          const machines: Record<string, string> = {};
+          for (const [id, runtime] of Object.entries((request.machines ?? {}) as Record<string, unknown>)) {
+            const pid = typeof runtime === "string" ? this.machineHere(runtime) : null;
+            if (pid !== null) machines[id] = pid;
+          }
+          return { here: out, hosts, machines };
         }
         case "move.back": {
           // (an item moved here from the station asking, moved back to it)
@@ -840,7 +908,10 @@ export class Moves {
               // (asked again after this station's process was replaced as it went: one that went already went)
               const o = this.handover.outOf(id);
               if (o !== null && o.to === peer && o.ended !== true && (o.step === "gone" || o.step === "done")) return { ok: true };
-              await this.handover.handOver(id, peer, { wait: true, stoppedFor });
+              const history = request.history === "with" || request.history === "without" ? request.history : undefined;
+              const asked = await historyAsked(this.sizes, this.handover.together(id), this.#d.store.getSession(id)?.title ?? id.replace(/^chat:/, ""), this.historyAskBytes, { history, askHistory: request.askHistory === true }, true);
+              if (asked !== null) throw new Refused(render(asked));
+              await this.handover.handOver(id, peer, { wait: true, stoppedFor, ...(history === "without" ? { noHistory: true } : {}) });
               return { ok: true };
             };
             // (a told step: the hand-over back is the whole chat's, told back as it goes and as it ends; an asker from

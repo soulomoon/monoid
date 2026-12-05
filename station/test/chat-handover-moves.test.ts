@@ -4,8 +4,8 @@
 // its stations are move-world.ts's.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { newSession, say } from "../src/sessions/lifecycle.ts";
 import { Moves } from "../src/move/station.ts";
@@ -18,6 +18,8 @@ import { stationLang, tr } from "../src/ops/i18n.ts";
 import { hearLines } from "../src/ops/log.ts";
 import { PREVIOUS_LIMIT_MS } from "../src/ops/previous.ts";
 import { WS, A, B, C, type Station, world, endTurn, stillfailChat, gitEnv, homeThread, entries, retiredCopy } from "./move-world.ts";
+import { code } from "../src/ops/notice-code.ts";
+import { codeProblems } from "./notice-code-check.ts";
 
 type Json = any;
 
@@ -319,7 +321,7 @@ test("a chat held as what it needs moved away says so as its process ends, not t
   const lines: string[] = [];
   hearLines((l) => void lines.push(l.message));
   try {
-    await a.rig.hub.holdChat(key, "stopped: waits for accounts own:solo@A, moved away", () => "waits for its account");
+    await a.rig.hub.holdChat(key, "stopped: waits for accounts own:solo@A, moved away", () => code("station.move.stoppedChatHere", { here: "A", item: "waits for its account" }));
     await a.rig.quiet();
   } finally {
     hearLines(null);
@@ -330,6 +332,12 @@ test("a chat held as what it needs moved away says so as its process ends, not t
   // (what it waits for is said as a person next speaks in it, never as its turn is cut: move-accounts.test.ts)
   const said = (a.rig.store.db.prepare("SELECT text FROM entries WHERE thread = ? AND author_kind = 'station'").all(t.id) as { text: string }[]).map((r) => r.text);
   assert.ok(!said.some((x) => x.includes("waits for its account")), `nothing said by the stop itself: ${JSON.stringify(said)}`);
+  // As a person speaks in it, the held chat answers with the code it was held with, "⚠️ " first so a failed one.
+  say(a.rig.hub, t.id, "p@x", "are you there?");
+  await a.rig.quiet();
+  const here = a.rig.store.entriesBefore(t.id, null, 5).find((e) => e.authorKind === "station")!;
+  assert.deepEqual(here.noticeCode, { key: "station.move.stoppedChatHere", args: { here: "A", item: "waits for its account" }, failed: true });
+  assert.deepEqual(codeProblems(here.noticeCode, here.text!), []);
 });
 
 test("an account that cannot be borrowed moved first: its chats here stop, naming it; a message to one is delivered once after it moved; moved back, the others go on here", async () => {
@@ -389,6 +397,9 @@ test("a chat stopped as its account moved away says once what it waits for, as a
   await w.quiet();
   assert.equal(said().length, 1, `said once as a person spoke: ${JSON.stringify(said())}`);
   assert.match(said()[0]!, shape, "what it waits for, in the station's words");
+  const stopped = a.rig.store.entriesBefore(t.id, null, 5).find((e) => e.authorKind === "station")!;
+  assert.deepEqual(stopped.noticeCode, { key: "station.move.stoppedChat", args: { here: "A", item: "solo", there: "B" }, failed: true });
+  assert.deepEqual(codeProblems(stopped.noticeCode, stopped.text!), []);
   say(a.rig.hub, t.id, "p@x", "still there?");
   await w.quiet();
   assert.equal(said().length, 1, "not a second time in this stop");
@@ -540,7 +551,7 @@ test("a linked worktree with commits no remote has: its repository moves first, 
   // (the clone made there keeps git from starting gc or maintenance by itself in it, ops/repo-branches.ts)
   const madeThere = readdirSync(join(b.rig.dir, "repos")).filter((n) => !n.startsWith("."));
   assert.equal(madeThere.length, 1, madeThere.join(", "));
-  for (const [k, v] of [["gc.auto", "0"], ["gc.autodetach", "false"], ["maintenance.auto", "false"]]) assert.equal(run(join(b.rig.dir, "repos", madeThere[0]!), "config", "--local", "--get", k!), v);
+  for (const [k, v] of [["gc.auto", "0"], ["gc.autodetach", "false"], ["maintenance.auto", "false"], ["repack.writebitmaps", "false"]]) assert.equal(run(join(b.rig.dir, "repos", madeThere[0]!), "config", "--local", "--get", k!), v);
   assert.equal(run(there, "rev-parse", "HEAD"), head);
   assert.equal(run(there, "log", "-1", "--format=%s"), "not pushed anywhere");
   assert.equal(readFileSync(join(there, "a.txt"), "utf8"), "pushed\nnot pushed\nnot committed\n");
@@ -1064,7 +1075,11 @@ test("a chat that only ran before on a login of this machine's own (which cannot
   w.tamper(null);
   assert.equal(out.failed, null, JSON.stringify(out.failed));
   assert.ok(!out.done.some((d) => d.id === "machine:mine"), "the past login not moved");
-  assert.ok(!asked.some((r) => r.includes("move.accounts") && r.includes("mine")), "the past login asked of B as no account");
+  // (the plan asks B of this machine's own logins, by their tool, for the chat that runs on one now: never as an
+  // account, and the chat that only ran on it before goes on no login of B's for it)
+  const sent = asked.map((r) => JSON.parse(r));
+  assert.ok(!sent.some((r) => r.method === "move.accounts" && Object.keys(r.accounts ?? {}).some((id) => id.includes("mine"))), "the past login asked of B as no account");
+  assert.ok(!sent.some((r) => r.method === "handover.begin" && "mine" in (r.machines ?? {})), "nor taken there as this machine's own");
   assert.equal(b.rig.session(key).ws, null, "it went");
   // A turn there: on its current login, its runtime session taken up.
   say(b.rig.hub, homeThread(b, key), "p@x", "and there?");
@@ -1077,4 +1092,101 @@ test("a chat that only ran before on a login of this machine's own (which cannot
   assert.equal(back.failed, null, JSON.stringify(back.failed));
   const rows = a.rig.store.db.prepare("SELECT id, profile FROM runtime_sessions WHERE session_key = ? ORDER BY id").all(key) as { id: string; profile: string }[];
   assert.ok(rows.some((r) => r.id === "run-mine" && r.profile === "mine"), `the past login's runtime session kept here: ${JSON.stringify(rows)}`);
+});
+
+test("a chat running on this machine's own login goes to a station with its own login of the same tool, signed in, and goes on that one there, its runtime session taken up, the login itself staying; to one without such a login, or with it signed out, it is refused as before; back, it goes on this machine's own again", async () => {
+  const w = world();
+  const a = w.get(A);
+  const b = w.get(B);
+  const [key, thread] = await newSession(a.rig.hub, { runtime: "claude", profile: "mine", createdBy: "p@x" });
+  say(a.rig.hub, thread.id, "p@x", "redraw the figures");
+  await a.rig.quiet();
+  await endTurn(a, key);
+  const refused = async () => (await a.moves.scheduler.move(WS, B, { module: "chats", item: key })).refused.find((r) => r.item.id === key)?.why ?? "";
+  // B with no login of its own of the tool: refused, saying to sign in there.
+  assert.match(await refused(), /this machine's own login|本机自己的登录/);
+  // B with one, signed out: refused all the same.
+  b.rig.raw.profiles.push({ id: "machine-claude", runtime: "claude", home: "homes/machine-claude", machine: true });
+  b.machineSignedIn = false;
+  assert.match(await refused(), /this machine's own login|本机自己的登录/);
+  assert.equal(b.rig.store.getSession(key), null, "nothing of it there");
+  // Signed in: usable there, the login itself never going.
+  b.machineSignedIn = true;
+  const plan = await a.moves.scheduler.plan(WS, B);
+  const login = plan.items.find((x) => x.id === "machine:mine")!;
+  assert.notEqual(login.cannot, undefined, "this machine's own login stays");
+  assert.equal(a.moves.modules.find((m) => m.id === "accounts")!.usableThere!(login), true, "B has its own");
+  const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+  await w.quiet();
+  assert.equal(out.failed, null, JSON.stringify(out.failed));
+  assert.deepEqual(out.done, [{ module: "chats", id: key }]);
+  assert.equal(b.rig.session(key).profile, "machine-claude", "on B's own login");
+  assert.ok(a.rig.raw.profiles.some((p: Json) => p.id === "mine"), "A's own login stays");
+  // A turn there: on B's own login, its runtime session taken up.
+  say(b.rig.hub, homeThread(b, key), "p@x", "and there?");
+  await w.quiet();
+  assert.equal(b.rig.claude.last().options.resume, "claude-1", "its runtime session taken up");
+  await endTurn(b, key);
+  // Back: on A's own login again.
+  const back = await a.moves.scheduler.back(WS, B, { module: "chats", item: key });
+  await w.quiet();
+  assert.equal(back.failed, null, JSON.stringify(back.failed));
+  assert.equal(a.rig.session(key).profile, "mine");
+});
+
+test("a chat whose room is this station's by another name of its data directory (a link to it) is not refused as outside it: it goes with its files, its workspace said under the other station's data directory there", async () => {
+  const w = world();
+  const a = w.get(A);
+  const b = w.get(B);
+  const { key } = await stillfailChat(a);
+  // (its workspace named through a link to A's data directory, as a station's once named /home/yf → /home/YF)
+  const alias = `${a.rig.dir}-link`;
+  symlinkSync(a.rig.dir, alias);
+  try {
+    const named = join(alias, relative(a.rig.dir, a.rig.session(key).workspace));
+    a.rig.store.db.prepare("UPDATE sessions SET workspace = ?, cwd = ? WHERE key = ?").run(named, named, key);
+    const item = (await a.moves.scheduler.plan(WS, B)).items.find((x) => x.module === "chats" && x.id === key)!;
+    assert.equal(item.cannot, undefined, `its own room: ${item.cannot}`);
+    const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+    await w.quiet();
+    assert.equal(out.failed, null, JSON.stringify(out.failed));
+    assert.deepEqual(out.done, [{ module: "chats", id: key }]);
+    const there = b.rig.session(key);
+    assert.ok(there.workspace.startsWith(join(b.rig.dir, "sessions")), `under B's data directory: ${there.workspace}`);
+    assert.equal(readFileSync(join(there.workspace, "notes.md"), "utf8"), "what I was doing", "its files with it");
+  } finally {
+    rmSync(alias, { force: true });
+  }
+});
+
+test("Moves.failedChats reports failed/refused chat moves with sessions and toName, ignores all:true batch moves, and clears once moved", async () => {
+  const w = world();
+  const a = w.get(A);
+  const { key } = await stillfailChat(a);
+  const { key: key2 } = await stillfailChat(a);
+  assert.deepEqual(a.moves.failedChats(WS), []);
+  // Batch move (all: true) refusal does not populate per-chat failedChats.
+  const b = w.get(B);
+  b.on = false;
+  await assert.rejects(() => a.moves.scheduler.move(WS, B, { all: true }));
+  assert.deepEqual(a.moves.failedChats(WS), []);
+  // Single-chat move refusal populates failedChats for that chat.
+  await assert.rejects(() => a.moves.scheduler.move(WS, B, { module: "chats", item: key, withNeeds: true }));
+  const failed = a.moves.failedChats(WS);
+  assert.equal(failed.length, 1);
+  assert.deepEqual(failed[0]!.sessions, [key]);
+  assert.equal(failed[0]!.to, B);
+  assert.ok(failed[0]!.error.length > 0);
+  // Moving another chat succeeds without erasing the first chat's failure.
+  b.on = true;
+  const out2 = await a.moves.scheduler.move(WS, B, { module: "chats", item: key2, withNeeds: true });
+  await w.quiet();
+  assert.equal(out2.failed, null, JSON.stringify(out2.failed));
+  assert.equal(a.moves.failedChats(WS).length, 1);
+  assert.deepEqual(a.moves.failedChats(WS)[0]!.sessions, [key]);
+  // Once the first chat moves, failedChats clears for it.
+  const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key, withNeeds: true });
+  await w.quiet();
+  assert.equal(out.failed, null, JSON.stringify(out.failed));
+  assert.deepEqual(a.moves.failedChats(WS), []);
 });

@@ -21,7 +21,7 @@
 // "finished"`), the source goes (`"gone"`, also when it has no more frames), the station stops (`"stopping"`), or the
 // stream or its connection breaks (nothing more is written then); its source's capture stops with it.
 import { realpath } from "node:fs/promises";
-import { type Clock, Duration, Effect } from "effect";
+import { type Clock, Duration, Effect, Fiber } from "effect";
 import { langOfCore } from "../api/request.ts";
 import { liveClock } from "../ops/fibers.ts";
 import { type Lang, tr } from "../ops/i18n.ts";
@@ -32,7 +32,7 @@ import { type Clip, type ClipType, type Codec, type Frame, type FrameConfig, typ
 import { type Viewer, readOnly } from "./credential.ts";
 import type { Connection } from "./endpoint.ts";
 import type { Stream } from "./native.ts";
-import { type Fps, FrameLatency, LOSS_EVERY_MS, LinkLoss, MAX_USER_BITRATE, MIN_USER_BITRATE, Pacer, QUALITIES, type Quality, STILL_MS, START_RATE, Sharpener, Sizer, isFps, loopStall, ownRate, rateCeiling, startRate } from "./screen-pace.ts";
+import { type Fps, FrameLatency, LOSS_EVERY_MS, LinkLoss, MAX_USER_BITRATE, MIN_USER_BITRATE, Pacer, QUALITIES, type Quality, STILL_MS, START_RATE, Sharpener, Sizer, ackLostMs, isFps, loopStall, ownRate, rateCeiling, startRate } from "./screen-pace.ts";
 import { writeLine } from "./serve.ts";
 
 export const SCREEN_TYPE = "application/x-stillfail-screen";
@@ -426,8 +426,11 @@ export async function answerScreen(hub: ScreenHub, stream: Stream, carry: Buffer
   // take input (a Mac without the Accessibility grant): said once it is open, when the source has looked again (what it
   // said before may be from before the grant was given).
   const name = viewer.name || viewer.email;
+  // Canonical device identity across mesh paths (main, LAN, tailnet, pinned relays each have a distinct endpoint ID
+  // `viewer.device`, while `viewer.lockId` is the verified base/lock device ID shared across all of them).
+  const device = viewer.lockId || viewer.device;
   const drives = ask.control && !readOnly(viewer);
-  const driven = drives ? hub.drive(id, viewer.device, ask.taken === true, name) : { control: false, took: [], release: () => {} };
+  const driven = drives ? hub.drive(id, device, ask.taken === true, name) : { control: false, took: [], release: () => {} };
   try {
     // Asked once before the view opens: a front's connection reads its paths anew as it is asked, so what the view's loss
     // is counted from is the link's as the view begins, not as it was when last asked.
@@ -473,7 +476,13 @@ export async function answerScreen(hub: ScreenHub, stream: Stream, carry: Buffer
     const pacer = new Pacer(now, initialRate, ask.fps, stall.stalled);
     const sizer = new Sizer(now, { maxWidth: ask.maxWidth, maxHeight: ask.maxHeight }, ask.quality);
     const sleep = (ms: number) => Effect.runPromise(clock.sleep(Duration.millis(ms)));
-    await new ViewSession({ hub, id, source, view, stream, frames: new FrameIn(stream, carry), name, device: viewer.device, ...(ask.self ? { self: ask.self } : {}), ...(ask.client ? { client: ask.client } : {}), ...(ask.app ? { app: ask.app } : {}), control, took, ...(driven.takenToken !== undefined ? { takenToken: driven.takenToken } : {}), peek: ask.peek, audio: ask.audio, access, lang, pacer, sizer, bounds: { maxWidth: ask.maxWidth, maxHeight: ask.maxHeight }, ...(ask.quality ? { quality: ask.quality } : {}), ...(ask.bitrate !== undefined ? { bitrate: ask.bitrate } : {}), ...(ask.fps ? { fps: ask.fps } : {}), now, sleep, ...(conn?.paths ? { conn } : {}), startRate: initialRate, binaryCursor: ask.binaryCursor === true, customCursor: ask.customCursor === true, privateClip: ask.privateClip === true })
+    // (`f` once `ms` went on the view's clock, unless the returned function is called first: a deadline let go of as
+    // soon as what it waits for comes)
+    const after = (ms: number, f: () => void) => {
+      const fiber = Effect.runFork(Effect.andThen(clock.sleep(Duration.millis(ms)), Effect.sync(f)));
+      return () => void Effect.runFork(Fiber.interrupt(fiber));
+    };
+    await new ViewSession({ hub, id, source, view, stream, frames: new FrameIn(stream, carry), name, device, ...(ask.self ? { self: ask.self } : {}), ...(ask.client ? { client: ask.client } : {}), ...(ask.app ? { app: ask.app } : {}), control, took, ...(driven.takenToken !== undefined ? { takenToken: driven.takenToken } : {}), peek: ask.peek, audio: ask.audio, access, lang, pacer, sizer, bounds: { maxWidth: ask.maxWidth, maxHeight: ask.maxHeight }, ...(ask.quality ? { quality: ask.quality } : {}), ...(ask.bitrate !== undefined ? { bitrate: ask.bitrate } : {}), ...(ask.fps ? { fps: ask.fps } : {}), now, sleep, after, ...(conn?.paths ? { conn } : {}), startRate: initialRate, binaryCursor: ask.binaryCursor === true, customCursor: ask.customCursor === true, privateClip: ask.privateClip === true })
       .run()
       .finally(stall.done);
   } finally {
@@ -492,6 +501,10 @@ class ViewSession {
   #inputs: Promise<void> = Promise.resolve();
   #pendingMove: { buttons: number; run: () => Promise<void> } | null = null;
   #wake: () => void = () => {};
+  /// When the client's last acknowledgement came (`now`), and how many times in a row the frames on the way were taken
+  /// as never to be acknowledged (`#unheard`) with none coming between.
+  #ackedAt = -Infinity;
+  #unheardRun = 0;
   /// The source's next frame, asked while the last one was being written (`#pump`): at most one.
   #ahead: Promise<Frame | null> | null = null;
   /// Whether the link's round trip is known (the first frame acknowledged): the sound waits for it.
@@ -541,6 +554,7 @@ class ViewSession {
   #stillWait = false;
   readonly #now: () => number;
   readonly #sleep: (ms: number) => Promise<void>;
+  readonly #after: (ms: number, f: () => void) => () => void;
   readonly #lang: Lang;
 
   readonly hub: ScreenHub;
@@ -586,7 +600,7 @@ class ViewSession {
   readonly #own: { maxWidth: number; maxHeight: number };
   #region: Region | null = null;
 
-  constructor(o: { hub: ScreenHub; id: string; source: ScreenSource; view: ScreenView; stream: Stream; frames: FrameIn; name: string; device: string; self?: string; client?: string; app?: string; control: boolean; took?: string[]; takenToken?: symbol; peek?: boolean; audio?: boolean; access: AccessShown | undefined; lang: Lang; pacer: Pacer; sizer: Sizer; bounds: { maxWidth: number; maxHeight: number }; quality?: Quality; bitrate?: number; fps?: number; now: () => number; sleep: (ms: number) => Promise<void>; conn?: Pick<Connection, "paths">; startRate?: number; binaryCursor?: boolean; customCursor?: boolean; privateClip?: boolean }) {
+  constructor(o: { hub: ScreenHub; id: string; source: ScreenSource; view: ScreenView; stream: Stream; frames: FrameIn; name: string; device: string; self?: string; client?: string; app?: string; control: boolean; took?: string[]; takenToken?: symbol; peek?: boolean; audio?: boolean; access: AccessShown | undefined; lang: Lang; pacer: Pacer; sizer: Sizer; bounds: { maxWidth: number; maxHeight: number }; quality?: Quality; bitrate?: number; fps?: number; now: () => number; sleep: (ms: number) => Promise<void>; after: (ms: number, f: () => void) => () => void; conn?: Pick<Connection, "paths">; startRate?: number; binaryCursor?: boolean; customCursor?: boolean; privateClip?: boolean }) {
     this.hub = o.hub;
     this.id = o.id;
     this.source = o.source;
@@ -612,6 +626,7 @@ class ViewSession {
     this.#own = o.bounds;
     this.#now = o.now;
     this.#sleep = o.sleep;
+    this.#after = o.after;
     this.#lang = o.lang;
     this.#conn = o.conn;
     this.#startRate = o.startRate ?? START_RATE;
@@ -956,7 +971,23 @@ class ViewSession {
     while (!this.#closed) {
       if (!this.pacer.may()) {
         this.#pace();
-        await new Promise<void>((resolve) => (this.#wake = resolve));
+        // Woken by an acknowledgement, a key frame asked, the view ending; or, none of them coming, once the frames on
+        // the way have gone `ackLostMs` with no acknowledgement at all: never held for good on acknowledgements that
+        // will not come (FB-101).
+        const quiet = Math.min(this.pacer.oldestWaited(), this.#now() - this.#ackedAt);
+        const lost = ackLostMs(this.pacer.rtt());
+        if (quiet >= lost) {
+          this.#unheard(quiet);
+          continue;
+        }
+        // (the deadline let go of as soon as anything else wakes it: at 60 frames a second the pace holds and is woken
+        // tens of times a second, and a deadline left behind each time piled up)
+        let cancel = () => {};
+        await new Promise<void>((resolve) => {
+          this.#wake = resolve;
+          cancel = this.#after(lost - quiet, resolve); // timer: a deadline (the acknowledgements of the frames on the way stopped)
+        });
+        cancel();
         continue;
       }
       // No sooner than the 帧率 asked lets it (the source asked it too, where it captures at a rate).
@@ -1023,6 +1054,18 @@ class ViewSession {
     }
   }
 
+  /// The frames on the way went `quiet` ms with no acknowledgement: taken as never to be acknowledged, said, and the
+  /// next frames let go. A link that carries them slowly still acknowledges some; one whose acknowledgements stopped
+  /// (lost datagrams, a client that drops them) goes on a burst at a time instead of standing still with nothing said.
+  #unheard(quiet: number) {
+    const unacked = this.pacer.unheard();
+    this.latency.lost();
+    this.#unheardRun++;
+    const fields = { screen: this.id, unacked, quietMs: Math.round(quiet), rttMs: this.pacer.rtt(), times: this.#unheardRun };
+    if (this.#unheardRun === 1) log.warn("screens", "a view's frames went unacknowledged; going on without their acknowledgements", fields);
+    else log.info("screens", "a view's frames went unacknowledged again", fields);
+  }
+
   /// What the client asks of the source, after what it asked before (a paste comes after the keys before it); unsent
   /// pointer moves of the same buttons coalesce to the latest so a slow dispatch never builds a move backlog ahead of a click.
   #then(f: () => Promise<void>, move: number | null = null) {
@@ -1062,6 +1105,8 @@ class ViewSession {
             if (got.payload.length < 8) break;
             const acked = Number(got.payload.readBigUInt64BE(0));
             const waitUs = got.payload.length >= 12 ? got.payload.readUInt32BE(8) : 0;
+            this.#ackedAt = this.#now();
+            this.#unheardRun = 0;
             this.pacer.acked(acked, waitUs / 1000);
             if (this.pacer.rtt() !== null) this.#timed = true;
             this.latency.acked(acked, this.pacer.rtt() ?? 0);

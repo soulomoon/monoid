@@ -155,7 +155,8 @@ class Tab implements ScreenSource {
 
 export class Tabs {
   readonly #p: TabsParts;
-  readonly #tabs = new Map<string, { tab: Tab; remove: () => void }>();
+  readonly #tabs = new Map<string, { tab: Tab; remove: () => void; attached: boolean }>();
+  readonly #isolatedContexts = new Set<string>();
   readonly #liveTargets = new Set<string>();
   /// The browser context of every target told of (pages, frames, workers): whose chat's it is (gate.ts).
   readonly #contexts = new Map<string, string>();
@@ -271,8 +272,42 @@ export class Tabs {
     }
   }
 
+  /// Fail-closed isolation: detaches every screen belonging to Chrome `browserContextId` `ctx`, closes active views,
+  /// and suppresses screen publication for new targets in `ctx` until `restoreContext(ctx)` is called.
+  isolateContext(ctx: string) {
+    this.#isolatedContexts.add(ctx);
+    for (const [targetId, known] of this.#tabs) {
+      if (this.#contexts.get(targetId) !== ctx) continue;
+      this.closeViewsOf(targetId);
+      if (known.attached) {
+        known.attached = false;
+        known.remove();
+        known.remove = () => {};
+      }
+    }
+  }
+
+  /// Re-publishes live tabs in Chrome `browserContextId` `ctx` once revoked sign-ins have been cleared.
+  restoreContext(ctx: string) {
+    if (!this.#isolatedContexts.delete(ctx)) return;
+    if (this.#closed) return;
+    for (const [targetId, known] of this.#tabs) {
+      if (this.#contexts.get(targetId) !== ctx || known.attached) continue;
+      known.remove = this.#p.screens?.add(known.tab) ?? (() => {});
+      known.attached = true;
+    }
+  }
+
+  #assertNotIsolated(targetId: string) {
+    const ctx = this.#contexts.get(targetId);
+    if (ctx !== undefined && this.#isolatedContexts.has(ctx)) {
+      throw new ScreenRefused(503, "station.screen.isolated");
+    }
+  }
+
   /// Navigates a live target to `url`.
   async navigateTarget(targetId: string, url: string): Promise<void> {
+    this.#assertNotIsolated(targetId);
     if (this.#closed || (!this.#tabs.has(targetId) && !this.#liveTargets.has(targetId))) {
       throw new ScreenRefused(404, "station.screen.notFound");
     }
@@ -289,6 +324,7 @@ export class Tabs {
 
   /// Reloads a live target.
   async reloadTarget(targetId: string): Promise<void> {
+    this.#assertNotIsolated(targetId);
     if (this.#closed || (!this.#tabs.has(targetId) && !this.#liveTargets.has(targetId))) {
       throw new ScreenRefused(404, "station.screen.notFound");
     }
@@ -306,6 +342,7 @@ export class Tabs {
   /// Goes `delta` steps through a live target's history (-1 back, 1 forward), as a browser's arrows do; nothing where
   /// its history has no page there.
   async historyTarget(targetId: string, delta: number): Promise<void> {
+    this.#assertNotIsolated(targetId);
     if (this.#closed || (!this.#tabs.has(targetId) && !this.#liveTargets.has(targetId))) {
       throw new ScreenRefused(404, "station.screen.notFound");
     }
@@ -345,6 +382,8 @@ export class Tabs {
 
   open(tab: Tab, options: ViewOptions): Promise<ScreenView> {
     if (this.#closed || !this.#tabs.has(tab.info.targetId)) return Promise.reject(new Error("This tab is closed."));
+    const ctx = this.#contexts.get(tab.info.targetId);
+    if (ctx !== undefined && this.#isolatedContexts.has(ctx)) return Promise.reject(new ScreenRefused(503, "station.screen.isolated"));
     return this.openTarget(tab.info.targetId, options, {
       sized: (size) => tab.sized(size),
       used: () => {
@@ -361,9 +400,11 @@ export class Tabs {
   ): Promise<ScreenView> {
     if (!options.codecs.includes("jpeg") && !options.codecs.includes("h264")) throw new Error("A tab of the station's browser is seen as H.264 or JPEG frames, which this viewer does not take.");
     if (this.#closed) throw new Error("This tab is closed.");
+    this.#assertNotIsolated(targetId);
     const cdp = await this.#p.connect();
     try {
       const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+      this.#assertNotIsolated(targetId);
       const children = new Set<(screenId: string) => void>();
       let active: ActiveView | null = null;
       const view: TabView = new TabView({
@@ -425,8 +466,9 @@ export class Tabs {
             if (openerWs !== undefined) this.#inheritedWorkspaces.set(info.targetId, openerWs);
           }
           const tab = new Tab(this, { targetId: info.targetId, title: info.title ?? "", url: info.url ?? "", attached: Boolean(info.attached) });
-          const remove = this.#p.screens?.add(tab) ?? (() => {});
-          this.#tabs.set(info.targetId, { tab, remove });
+          const isolated = typeof info.browserContextId === "string" && this.#isolatedContexts.has(info.browserContextId);
+          const remove = isolated ? (() => {}) : (this.#p.screens?.add(tab) ?? (() => {}));
+          this.#tabs.set(info.targetId, { tab, remove, attached: !isolated });
           void this.measureTarget(info.targetId, (s) => tab.sized(s), () => tab.size().width);
           for (const done of this.#awaited.get(info.targetId) ?? []) done();
           if (typeof info.openerId === "string") this.#notifyChild(info.openerId, tab.id);

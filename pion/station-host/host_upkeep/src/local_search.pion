@@ -1,0 +1,246 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "host_runtime"
+import "host_shim"
+import "station_sys"
+import "sql_db"
+import "station_common"
+import "upkeep_routes_wire"
+
+fn index_error(e : builders_core::StepError) -> String {
+  match e { Sql(s) => s.message; App(message) => message; Fallback => "search index unavailable" }
+}
+
+fn is_text_ext(name : String) -> Bool {
+  let lower = station_common::ascii_lower(name)
+  for ext in [".txt", ".md", ".json", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".pion", ".mbt", ".rs", ".py", ".go", ".c", ".h", ".cpp", ".hpp", ".sh", ".toml", ".yaml", ".yml", ".html", ".css", ".sql", ".log", ".csv", ".xml", ".ini", ".conf", ".cfg"] {
+    if lower.ends_with(ext) { return true }
+  }
+  false
+}
+
+fn contains_all_words(haystack_lower : String, words : Array[String]) -> Bool {
+  for w in words {
+    if !haystack_lower.contains(w) { return false }
+  }
+  true
+}
+
+fn drive_roots_for_viewer(w : World, data : String, viewer : UpkeepViewer) -> Array[String] {
+  let roots : Array[String] = []
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(cfg) => match base_codec::json_get(cfg, "drive") {
+        Some(drv) => {
+          let list = if viewer.home {
+            base_codec::json_get(drv, "roots")
+          } else {
+            match base_codec::json_get(drv, "workspaces") {
+              Some(ws_map) => base_codec::json_get(ws_map, viewer.workspace)
+              None => None
+            }
+          }
+          match list {
+            Some(Arr(xs)) => {
+              for x in xs {
+                match x { Str(p) if p.starts_with("/") => roots.push(p); _ => () }
+              }
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  roots
+}
+
+fn protected_search_dirs(w : World, data : String) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(p : String) -> Unit {
+    if p == "" { return }
+    if !out.contains(p) { out.push(p) }
+    match real(p) { Some(r) if r != "" && !out.contains(r) => out.push(r); _ => () }
+  }
+  add(data)
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(cfg) => match station_common::json_str_field(cfg, "agentHome") {
+        Some(ah) if ah.trim() != "" => {
+          let a = ah.trim()
+          add(if a.starts_with("/") { a } else { data + "/" + a })
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+fn is_protected_path(p : String, protect : Array[String]) -> Bool {
+  for d in protect {
+    if within(p, d) { return true }
+  }
+  match real(p) {
+    Some(rp) => {
+      for d in protect {
+        if within(rp, d) { return true }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+let SEARCH_SKIPPED_DIRS : Array[String] = ["node_modules","target","dist","build","__pycache__","venv","Pods","DerivedData","Library","AppData"]
+
+struct SearchWalk {
+  until : Int64
+  stop : host_runtime::CancelToken
+  limit : Int
+  words : Array[String]
+  protected : Array[String]
+  hits : Array[base_codec::Json]
+  mut visited : Int
+  mut more : Bool
+}
+
+fn SearchWalk::room(self : SearchWalk) -> Bool {
+  if self.hits.length() >= self.limit || self.visited >= 200000 || host_shim::now_ms() >= self.until || host_runtime::cancelled(self.stop) {
+    self.more = true
+    return false
+  }
+  true
+}
+
+fn SearchWalk::read_dir(self : SearchWalk, w : World, dir : String, dev : Int64, depth : Int) -> Unit {
+  if depth > 16 || !self.room() { return }
+  let entries = fs_list_dir(w,dir)
+  entries.sort()
+  for entry in entries {
+    if !self.room() { break }
+    self.visited += 1
+    if entry.starts_with(".") || entry.ends_with(".app") || SEARCH_SKIPPED_DIRS.contains(entry) { continue }
+    let path = dir+"/"+entry
+    if is_protected_path(path,self.protected) { continue }
+    let status = stat(path)
+    if status.dev != dev { continue }
+    if status.kind == 1 {
+      self.read_dir(w,path,dev,depth+1)
+    } else if status.kind == 2 {
+      let mut matched = contains_all_words(station_common::ascii_lower(entry),self.words)
+      if !matched && is_text_ext(entry) {
+        match station_sys::read_under_nofollow(dir,entry,0L,262144L) {
+          Some((bytes,n)) if n <= 262144L => matched = contains_all_words(station_common::ascii_lower(entry+"\n"+bytes.to_string()),self.words)
+          _ => ()
+        }
+      }
+      if matched {
+        self.hits.push(base_codec::json_obj([
+          ("path",base_codec::json_str(path)),("name",base_codec::json_str(entry)),("mtime",base_codec::json_int64(status.mtime)),
+        ]))
+      }
+    }
+  }
+}
+
+fn search_files_group(w : World, data : String, viewer : UpkeepViewer, words : Array[String], limit : Int, stop : host_runtime::CancelToken, deadline : Int64) -> Result[Option[base_codec::Json], String] {
+  let scopes = viewer.scopes.to_array()
+  let can_write = scopes.contains("write")
+  let pinned = drive_roots_for_viewer(w, data, viewer)
+  let roots : Array[String] = if can_write {
+    match env_get(w, "HOME") {
+      Some(h) if h != "" => [h]
+      _ => pinned
+    }
+  } else {
+    if pinned.length() == 0 { return Ok(None) }
+    pinned
+  }
+  let now = host_shim::now_ms()
+  let file_until = if now+FILE_SEARCH_MS < deadline { now+FILE_SEARCH_MS } else { deadline }
+  let walk = SearchWalk::{until:file_until,stop:stop,limit:limit,words:words,protected:protected_search_dirs(w,data),hits:[],visited:0,more:false}
+  for top in roots {
+    if !walk.room() { break }
+    let root = real(top).unwrap_or(top)
+    let st = stat(root)
+    if st.kind == 1 && !is_protected_path(root,walk.protected) { walk.read_dir(w,root,st.dev,0) }
+  }
+  if walk.hits.length() == 0 && !walk.more { return Ok(None) }
+  Ok(Some(base_codec::json_obj([
+    ("kind",base_codec::json_str("file")),("hits",base_codec::json_arr(walk.hits)),("more",base_codec::json_bool(walk.more)),
+  ])))
+}
+
+// Take bounded preparation steps for each dirty index so search_scope_meta
+// finishes promptly without monopolizing the actor.
+pub fn run_local_search(w : World, db : sql_db::Db, data : String, stop : host_runtime::CancelToken, viewer : UpkeepViewer, raw : String) -> Result[String, String] {
+  let ask = upkeep_routes_wire::SearchQuery::from_json(raw)?
+  if ask.query.trim() == "" { return Err("search requires a query") }
+  let raw_json = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let archived : Option[Bool] = match base_codec::json_get(raw_json, "archived") { Some(Bool(b)) => Some(b); _ => None }
+  let offset = match base_codec::json_get(raw_json, "offset") { Some(Num(d, _)) if d > 0.0 => d.to_int(); _ => 0 }
+  let cloud = match fs_read(w, data + "/mesh/cloud.json") {
+    Ok(text) => match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() }
+    Err(_) => base_codec::json_null()
+  }
+  let origin = station_common::json_str_field(cloud, "origin").unwrap_or("")
+  let id = station_common::json_str_field(cloud, "station").unwrap_or("")
+  let deadline = host_shim::now_ms()+HOST_SEARCH_MS
+  let flags = AtomicInt::new(0)
+  let catalog = SearchCatalog::{
+    files: Some(fn(v : UpkeepViewer, words : Array[String], limit : Int, t : host_runtime::CancelToken) -> Result[Option[base_codec::Json], String] {
+      search_files_group(w, data, v, words, limit, t, deadline)
+    }),
+    index_pending: fn(scope_pending : Bool, list_pending : Bool) -> Unit {
+      flags.store(flags.load() | (if scope_pending { 1 } else { 0 }) | (if list_pending { 2 } else { 0 }))
+    },
+    chat_link: fn(v : UpkeepViewer, chat : String) -> Option[String] {
+      if origin == "" || id == "" { return None }
+      Some(origin + "/o/" + station_common::encode_uri_component(v.workspace) + "/" + station_common::encode_uri_component(id) + "/" + station_common::encode_uri_component(chat))
+    },
+  }
+  let found = search_query(db, data, stop, viewer, ask, catalog, archived=archived, offset=offset, until_ms=Some(deadline))?
+  let pending = flags.load()
+  if host_shim::now_ms() >= deadline {
+    return Ok(upkeep_routes_wire::SearchResult::{groups:found.groups,building:pending != 0}.to_json())
+  }
+  let mut still_pending = false
+  if (pending & 1) != 0 {
+    let mut turn = 0
+    for _ in 0..<64 {
+      if host_shim::now_ms() >= deadline { still_pending = true; break }
+      match builders_index::search_scope_step(db, turn) {
+        Err(e) => { io_eprintln(w,"search index: "+index_error(e)); still_pending = true; break }
+        Ok((done, next_turn)) => {
+          turn = next_turn
+          if done { break }
+          still_pending = true
+        }
+      }
+    }
+  }
+  if (pending & 2) != 0 {
+    if host_shim::now_ms() >= deadline { still_pending = true } else {
+      match builders_index::session_list_step(db) {
+        Err(e) => { io_eprintln(w,"search session list: "+index_error(e)); still_pending = true }
+        Ok(true) => match builders_index::session_list_audit(db) {
+          Err(e) => { io_eprintln(w,"search session list: "+index_error(e)); still_pending = true }
+          Ok(_) => ()
+        }
+        Ok(false) => { still_pending = true }
+      }
+    }
+  }
+  Ok(upkeep_routes_wire::SearchResult::{ groups: found.groups, building: still_pending }.to_json())
+}
+
+fn local_search(w : World, db : sql_db::Db, data : String, stop : host_runtime::CancelToken, viewer : UpkeepViewer, raw : String) -> Result[String, String] {
+  run_local_search(w, db, data, stop, viewer, raw)
+}

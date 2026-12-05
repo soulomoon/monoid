@@ -1,4 +1,4 @@
-// How a thread kept the vault's use pages and their resumable backfill before the MoonBit program (`--builder
+// How a thread kept the vault's use pages and their resumable backfill before the reader (`--builder
 // vault-uses`, vault/use-reader-mb.ts) took them: the reference its tests hold (test/vault-uses-index.test.ts).
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, threadId, workerData } from "node:worker_threads";

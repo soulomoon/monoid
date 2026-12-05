@@ -126,7 +126,7 @@ export class TestTime implements HostTime {
 /// that no sleep of the clock shows, which `pass` gives its turns rather than skip them.
 const busy = () => process.getActiveResourcesInfo().some((r) => r === "Immediate" || r === "Timeout");
 
-/// Out-of-process test harnesses (test/mb-harness.ts) register here so `flush` waits for in-flight RPCs before
+/// Out-of-process test harnesses (test/harness.ts) register here so `flush` waits for in-flight RPCs before
 /// `TestTime` advances the virtual clock. Each returns true when it waited, so continuations run before checking again.
 const flushWaiters = new Set<() => Promise<boolean>>();
 export function onFlush(wait: () => Promise<boolean>): () => void {

@@ -1,13 +1,21 @@
 // Reclaiming unneeded worktree registrations, exclusive transcripts, and unreferenced shared clones
 // on session deletion, workspace emptying, upkeep, and low disk space.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
-import { DISK_LOW_BYTES } from "../src/ops/disk.ts";
-import { Upkeep, pruneRepoWorktrees, storageEntry } from "../src/ops/storage.ts";
+import { checkConfig } from "../src/accounts/check.ts";
+import { DISK_LOW_BYTES, resolveMachineRole, resolveMachineRolePure } from "../src/ops/disk.ts";
+import {
+  EXTERNAL_NO_GAIN_BACKOFF_MS,
+  MBC_IDLE_OK_MS,
+  Upkeep,
+  cleanDedicatedCaches,
+  pruneRepoWorktrees,
+  storageEntry,
+} from "../src/ops/storage.ts";
 import { emptyWorkspace, packWorkspace, packed } from "../src/sessions/archive.ts";
 import { ColdRooms } from "../src/sessions/cold.ts";
 import { REPO_IDLE_MS, archive, deleteSession, relieveRepos } from "../src/sessions/lifecycle.ts";
@@ -616,6 +624,216 @@ describe("Item 5: deleteSession never removes directories outside <data>/session
       assert.ok(existsSync(userFile), "target of symlinked workspace outside <data>/sessions MUST NOT be deleted");
     } finally {
       await rig.close();
+    }
+  });
+});
+
+describe("Module 1 & P0: nested relieveRepos empty-parent rmdir, resolveMachineRole, and cleanDedicatedCaches", () => {
+  test("relieveRepos reclaims nested clones and cleans empty namespace dirs up to <data>/repos without touching siblings", async () => {
+    const baseNow = 1_800_000_000_000;
+    const { clock, adjust } = testClock();
+    await adjust(baseNow);
+    const rig = new Rig({ clock });
+    const remotes = tempDir(join(tmpdir(), "nested-relieve-rem-"));
+    try {
+      const olderSec = Math.floor((baseNow - REPO_IDLE_MS - 120_000) / 1000);
+      const freshSec = Math.floor((baseNow - 60_000) / 1000);
+
+      const deepOnly = initRepo(
+        join(rig.dir, "repos", "gh", "org", "sub", "only-clone"),
+        join(remotes, "only.git"),
+        "https://github.com/org/only.git",
+      );
+      const sharedGone = initRepo(
+        join(rig.dir, "repos", "AFK-surf", "idle-clone"),
+        join(remotes, "idle.git"),
+        "https://github.com/AFK-surf/idle.git",
+      );
+      const sharedKeep = initRepo(
+        join(rig.dir, "repos", "AFK-surf", "active-clone"),
+        join(remotes, "active.git"),
+        "https://github.com/AFK-surf/active.git",
+      );
+      for (const rel of [".git/HEAD", ".git/index", ".git/logs/HEAD"]) {
+        if (existsSync(join(deepOnly, rel))) utimesSync(join(deepOnly, rel), olderSec, olderSec);
+        if (existsSync(join(sharedGone, rel))) utimesSync(join(sharedGone, rel), olderSec, olderSec);
+        if (existsSync(join(sharedKeep, rel))) utimesSync(join(sharedKeep, rel), freshSec, freshSec);
+      }
+
+      const removed = await relieveRepos(rig.hub, () => DISK_LOW_BYTES - 1, DISK_LOW_BYTES, { full: true });
+      assert.deepEqual(removed.sort(), ["AFK-surf/idle-clone", "gh/org/sub/only-clone"]);
+      assert.equal(existsSync(join(rig.dir, "repos", "gh")), false, "all empty intermediate namespace dirs removed");
+      assert.equal(existsSync(join(rig.dir, "repos")), true, "root <data>/repos preserved");
+      assert.equal(existsSync(sharedGone), false, "idle sibling clone removed");
+      assert.equal(existsSync(sharedKeep), true, "active sibling clone and non-empty AFK-surf parent preserved");
+    } finally {
+      await rig.close();
+    }
+  });
+
+  test("checkConfig & resolveMachineRole enforce personal default and reject mounted-disk false positives", async () => {
+    checkConfig({ machine: "personal" }, "/tmp");
+    checkConfig({ machine: "dedicated" }, "/tmp");
+    assert.throws(() => checkConfig({ machine: "managed" }, "/tmp"), /unknown variant `managed`/);
+
+    assert.deepEqual(
+      resolveMachineRolePure({
+        rawConfig: {},
+        isLinux: true,
+        procCmdline: "BOOT_IMAGE=/vmlinuz monoid.vm=1 quiet",
+        monoidSystemRegularFile: true,
+        realData: "/data/persist/.stillfail",
+      }),
+      { machine: "dedicated", source: "monoid-vm" },
+    );
+    // Mounted old `/data` disk on a personal Linux workstation (no `monoid.vm=` kernel arg) -> MUST stay `"personal"`!
+    assert.deepEqual(
+      resolveMachineRolePure({
+        rawConfig: {},
+        isLinux: true,
+        procCmdline: "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 quiet",
+        monoidSystemRegularFile: true,
+        realData: "/data/persist/.stillfail",
+      }),
+      { machine: "personal", source: "default" },
+    );
+    // Live probe test with symlinked marker -> MUST stay `"personal"`!
+    const tmp = tempDir(join(tmpdir(), "role-probe-"));
+    writeFileSync(join(tmp, "real-marker"), "1\n");
+    symlinkSync(join(tmp, "real-marker"), join(tmp, "sym-marker"));
+    writeFileSync(join(tmp, "cmdline"), "monoid.vm=1\n");
+    const symRes = await resolveMachineRole({}, tmp, {
+      os: "linux",
+      monoidSystemPath: join(tmp, "sym-marker"),
+      procCmdlinePath: join(tmp, "cmdline"),
+    });
+    assert.deepEqual(symRes, { machine: "personal", source: "default" });
+  });
+
+  test("cleanDedicatedCaches enforces personal 0-touch invariant, real OS flock contention, .lock inode preservation, and 6h no-gain backoff", async () => {
+    const root = tempDir(join(tmpdir(), "host-caches-"));
+    const dataDir = join(root, "data");
+    const homeDir = join(root, "home");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    const now = 1_800_000_000_000;
+    const oldMbcSec = Math.floor((now - MBC_IDLE_OK_MS - 3_600_000) / 1000);
+    const softMbcSec = Math.floor((now - 2 * 3_600_000) / 1000);
+    const oldCacheSec = Math.floor((now - 5 * 86_400_000) / 1000);
+
+    const uIdle = "aa0123456789abcdef0123456789abcdef012345";
+    const uLocked = "aa11111111111111111111111111111111111111";
+    const uSoft = "aa22222222222222222222222222222222222222";
+    const bucketAa = join(homeDir, "stillfail-ci", "mbui", "mbc", "aa");
+    mkdirSync(join(bucketAa, uIdle), { recursive: true });
+    writeFileSync(join(bucketAa, uIdle, "obj"), Buffer.alloc(1024, 0x41));
+    writeFileSync(join(bucketAa, `${uIdle}.lock`), "");
+    utimesSync(join(bucketAa, uIdle), oldMbcSec, oldMbcSec);
+    utimesSync(join(bucketAa, `${uIdle}.lock`), oldMbcSec, oldMbcSec);
+
+    mkdirSync(join(bucketAa, uLocked), { recursive: true });
+    writeFileSync(join(bucketAa, uLocked, "obj"), Buffer.alloc(1024, 0x42));
+    const heldMbcLock = join(bucketAa, `${uLocked}.lock`);
+    writeFileSync(heldMbcLock, "");
+    utimesSync(join(bucketAa, uLocked), oldMbcSec, oldMbcSec);
+    utimesSync(heldMbcLock, oldMbcSec - 86_400 * 5, oldMbcSec - 86_400 * 5);
+
+    mkdirSync(join(bucketAa, uSoft), { recursive: true });
+    writeFileSync(join(bucketAa, uSoft, "obj"), Buffer.alloc(68 * 1024 * 1024, 0x43));
+    utimesSync(join(bucketAa, uSoft), softMbcSec, softMbcSec);
+
+    // Uncontracted `~/.cache/*-target` and `~/.cache/pion/cas` MUST NOT be touched!
+    const idleTarget = join(homeDir, ".cache", "idle-target");
+    mkdirSync(join(idleTarget, "debug"), { recursive: true });
+    writeFileSync(join(idleTarget, ".rustc_info.json"), "{}");
+    utimesSync(idleTarget, oldCacheSec, oldCacheSec);
+
+    const pionCas = join(homeDir, ".cache", "pion", "cas");
+    mkdirSync(pionCas, { recursive: true });
+    writeFileSync(join(pionCas, "index.tsv"), "entry\n");
+    utimesSync(join(pionCas, "index.tsv"), oldCacheSec, oldCacheSec);
+    utimesSync(pionCas, oldCacheSec, oldCacheSec);
+
+    // 1. `"personal"` role: strictly 0 syscalls/deletions under `homeDir`!
+    let lockCalls = 0;
+    const rPersonal = await cleanDedicatedCaches(dataDir, "personal", "low", now, {
+      homeDir,
+      tryLock: async () => {
+        lockCalls++;
+        return { status: "acquired", release: async () => {} };
+      },
+    });
+    assert.equal(rPersonal.mbcUnitsRemoved, 0);
+    assert.equal(lockCalls, 0);
+    assert.equal(existsSync(join(bucketAa, uIdle)), true);
+    assert.equal(existsSync(idleTarget), true);
+
+    // 2. `"dedicated"` role with REAL cross-process `flock` held by a child `python3` process!
+    const locker = spawn(
+      "python3",
+      [
+        "-I",
+        "-u",
+        "-c",
+        `import fcntl, os, sys
+fds = [os.open(p, os.O_RDWR) for p in sys.argv[1:]]
+for fd in fds:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+sys.stdout.write("LOCKED\\n")
+sys.stdout.flush()
+sys.stdin.readline()`,
+        heldMbcLock,
+      ],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        locker.once("error", reject);
+        locker.stdout!.once("data", () => resolve());
+      });
+
+      const noGain = { until: 0 };
+      const rOk = await cleanDedicatedCaches(dataDir, "dedicated", "ok", now, {
+        homeDir,
+        noGain,
+      });
+      assert.equal(rOk.mbcUnitsRemoved, 1, "evicted unlocked idle mbc unit");
+      assert.equal(existsSync(join(bucketAa, uIdle)), false);
+      assert.equal(existsSync(join(bucketAa, `${uIdle}.lock`)), true, ".lock inode preserved for concurrent mbc_lock waiters");
+      assert.equal(existsSync(join(bucketAa, uLocked)), true, "contended OS flock protected active mbc unit");
+      assert.equal(existsSync(heldMbcLock), true, "contended .lock preserved despite 5d old mtime");
+      assert.equal(existsSync(idleTarget), true, "uncontracted ~/.cache/*-target preserved");
+      assert.equal(existsSync(join(pionCas, "index.tsv")), true, "pion/cas preserved");
+
+      // 3. `"low"` tier with pinned free disk (`freeBytes` unchanged despite 68 MiB `uSoft` deleted) triggers 6h backoff!
+      const rLow = await cleanDedicatedCaches(dataDir, "dedicated", "low", now, {
+        homeDir,
+        noGain,
+        freeBytes: async () => 5 * 1024 ** 3,
+      });
+      assert.equal(rLow.mbcUnitsRemoved, 1, "evicted 2h uSoft on low tier");
+      assert.equal(rLow.noGainBackoffTriggered, true, "68 MiB removed with 0 free gain triggered 6h backoff");
+      assert.equal(noGain.until, now + EXTERNAL_NO_GAIN_BACKOFF_MS);
+
+      // Subsequent `"low"` pass within 6h clamps to `"ok"` (12h) and preserves a newly created 2h unit!
+      const uNext2h = "bb33333333333333333333333333333333333333";
+      const bucketBb = join(homeDir, "stillfail-ci", "mbui", "mbc", "bb");
+      mkdirSync(join(bucketBb, uNext2h), { recursive: true });
+      writeFileSync(join(bucketBb, uNext2h, "obj"), "keep");
+      utimesSync(join(bucketBb, uNext2h), softMbcSec, softMbcSec);
+      const rClamped = await cleanDedicatedCaches(dataDir, "dedicated", "low", now + 1_800_000, {
+        homeDir,
+        noGain,
+        freeBytes: async () => 5 * 1024 ** 3,
+      });
+      assert.equal(rClamped.mbcUnitsRemoved, 0, "clamped to ok threshold during 6h no-gain backoff");
+      assert.equal(existsSync(join(bucketBb, uNext2h)), true);
+    } finally {
+      try {
+        locker.stdin?.end("\n");
+      } catch {}
+      locker.kill("SIGTERM");
     }
   });
 });

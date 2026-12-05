@@ -1,0 +1,428 @@
+///| Real-SQLite parity tests for legacy-agent-build, legacy-edits-*, legacy-login-*, and legacy-said-*.
+
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "builders_requested"
+import "sql_db"
+import "station_store"
+
+fn lpe_step_err(e : builders_core::StepError) -> String {
+  match e {
+    builders_core::StepError::Sql(s) => s.message
+    builders_core::StepError::App(m) => m
+    builders_core::StepError::Fallback => "fallback"
+  }
+}
+
+fn lpe_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("legacy entries parity failed: " + msg)
+  }
+}
+
+fn lpe_open() -> station_store::Store {
+  match station_store::Store::open("") {
+    Ok(s) => s
+    Err(e) => panic("Store::open failed: " + e.message)
+  }
+}
+
+fn lpe_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic("exec failed: " + e.message + " sql=" + sql)
+  }
+}
+
+fn lpe_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int {
+  match db.first(sql, args) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(), _ => -1 }
+    _ => -1
+  }
+}
+
+fn lpe_plan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(r) => r
+    Err(e) => panic("EXPLAIN QUERY PLAN failed: " + e.message)
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<rows.length() {
+    if i > 0 {
+      sb.write_string(" | ")
+    }
+    match rows[i].get("detail") {
+      Some(Str(s)) => sb.write_string(s)
+      _ => ()
+    }
+  }
+  sb.to_string()
+}
+
+test "legacy-agent-build parity: bounded scan, i64 keys, dirty drain, and EXPLAIN QUERY PLAN" {
+  let st = lpe_open()
+  let db = st.db
+  lpe_exec(
+    db,
+    "DROP TRIGGER IF EXISTS thread_state_add; DROP TRIGGER IF EXISTS said_state_before_insert; DROP TRIGGER IF EXISTS said_state_after_update; DROP TRIGGER IF EXISTS said_state_after_delete; DROP INDEX IF EXISTS entries_said;" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'web','CHAT','t1',1);" +
+    "CREATE TABLE legacy_agent_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_agent_build(thread INTEGER NOT NULL,at INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,at,n)) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_agent_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,old_at INTEGER,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_agent_times(thread INTEGER NOT NULL,at INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,at,n)) WITHOUT ROWID;" +
+    "CREATE INDEX legacy_agent_times_by_key ON legacy_agent_times(thread,n,at);",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<81 {
+      let ak = if i % 2 == 0 { "agent" } else { "person" }
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message',?2,'a','hi',?3)",
+        [sql_db::int64_to_json(i.to_int64()), base_codec::json_str(ak), sql_db::int64_to_json((i * 10).to_int64())],
+      )?
+    }
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,9007199254740993,'message','agent','a','big',9007199254740995);")?
+    let _ = t.exec("INSERT INTO legacy_agent_meta VALUES(1,1,0,NULL,NULL,1,9007199254740993);")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed agent entries: " + e.message)
+  }
+  lpe_must(match builders_legacy::has_legacy_agent(db) { Ok(v) => v, Err(e) => panic("has_legacy_agent: " + lpe_step_err(e)) }, "has_legacy_agent true")
+  let mut steps = 0
+  let mut done = false
+  while !done {
+    steps = steps + 1
+    match builders_legacy::agent_maintenance(db) {
+      Ok(d) => done = d
+      Err(e) => panic("agent_maintenance: " + lpe_step_err(e))
+    }
+    lpe_must(steps <= 6, "bounded agent_maintenance steps")
+  }
+  lpe_must(steps >= 2, "81 rows requires >= 2 bounded batches, got " + steps.to_string())
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_agent_build WHERE thread=1", []) == 41, "40 even + 1 big agent rows indexed")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_agent_build WHERE thread=1 AND CAST(n AS TEXT)='9007199254740993' AND CAST(at AS TEXT)='9007199254740995'", []) == 1, "64-bit agent key/time preserved")
+  // Dirty drain after scan completes: update at for n=2 and delete n=4
+  lpe_exec(
+    db,
+    "UPDATE entries SET at=777 WHERE thread=1 AND n=2; DELETE FROM entries WHERE thread=1 AND n=4;" +
+    "INSERT INTO legacy_agent_dirty(thread,n,old_at) VALUES(1,2,20),(1,4,40);",
+  )
+  match builders_legacy::agent_maintenance(db) {
+    Ok(d) => lpe_must(d, "dirty drain finishes")
+    Err(e) => panic("agent_maintenance dirty: " + lpe_step_err(e))
+  }
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_agent_dirty", []) == 0, "dirty table drained")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_agent_build WHERE thread=1 AND n=2 AND at=777", []) == 1, "updated at=777 folded")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_agent_build WHERE thread=1 AND n=4", []) == 0, "deleted n=4 removed")
+  let plan = lpe_plan(db, "SELECT n, at FROM legacy_agent_build WHERE thread=?1 AND at>=?2 AND at<?3", [sql_db::int64_to_json(1L), sql_db::int64_to_json(100L), sql_db::int64_to_json(500L)])
+  lpe_must(plan.contains("PRIMARY KEY (thread=? AND at>? AND at<?)"), "legacy_agent_build plan: " + plan)
+  db.close()
+}
+
+test "legacy-edits parity: bounded scan, bounded_edit_key largest n, merged_read_ready, dirty drain, i64 keys" {
+  let st = lpe_open()
+  let db = st.db
+  lpe_exec(
+    db,
+    "DROP INDEX IF EXISTS entries_edits;" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'web','CHAT','t1',1);" +
+    "CREATE TABLE legacy_edit_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,old_index INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_edit_build(thread INTEGER NOT NULL,target INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,target,n)) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_edit_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,old_target INTEGER,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_edit_targets(thread INTEGER NOT NULL,target INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,target,n)) WITHOUT ROWID;" +
+    "CREATE INDEX legacy_edit_targets_by_key ON legacy_edit_targets(thread,n,target);",
+  )
+  // Native merged view without entries_edits reports merged_needs_repair = true
+  lpe_must(match builders_legacy::merged_needs_repair(db) { Ok(v) => v, Err(e) => panic("merged_needs_repair: " + lpe_step_err(e)) }, "native merged without entries_edits needs repair")
+  lpe_exec(
+    db,
+    "DROP VIEW IF EXISTS merged;" +
+    "CREATE VIEW merged AS SELECT m.thread, m.n, m.ts, m.author_kind, m.author, m.text, m.attachments, m.quotes, m.declared, m.client, m.agent_identity, m.at AS created_at, NULL AS edited_at, m.letter FROM entries m CROSS JOIN legacy_edit_meta lm WHERE lm.id=1 AND m.kind='message';",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','u','orig',1);")?
+    // Insert edit with larger n=50 FIRST, then edit with smaller n=20 (newer rowid) SECOND — must pick n=50!
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,50,'edit',1,'person','u','v50',50);")?
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,20,'edit',1,'person','u','v20',20);")?
+    for i in 100..<170 {
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,?1,'edit',2,'person','u','e',?1)",
+        [sql_db::int64_to_json(i.to_int64())],
+      )?
+    }
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,9007199254740993,'edit',3,'person','u','big',900);")?
+    let _ = t.exec("INSERT INTO legacy_edit_meta VALUES(1,1,0,0,NULL,NULL,1,9007199254740993);")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed edits: " + e.message)
+  }
+  lpe_must(!(match builders_legacy::merged_read_ready(db) { Ok(v) => v, Err(e) => panic("merged_read_ready: " + lpe_step_err(e)) }), "not ready before scan")
+  let mut steps = 0
+  let mut done = false
+  while !done {
+    steps = steps + 1
+    match builders_legacy::edits_maintenance(db) {
+      Ok(d) => done = d
+      Err(e) => panic("edits_maintenance: " + lpe_step_err(e))
+    }
+    lpe_must(steps <= 6, "bounded edits_maintenance steps")
+  }
+  lpe_must(steps >= 2, "74 rows requires >= 2 batches")
+  lpe_must(match builders_legacy::merged_read_ready(db) { Ok(v) => v, Err(e) => panic("merged_read_ready after: " + lpe_step_err(e)) }, "ready after scan")
+  // 1. legacy_edit_build chooses largest n (50), NOT newest rowid (20)
+  let top_edit = match db.first("SELECT CAST(n AS TEXT) AS n FROM legacy_edit_build WHERE thread=1 AND target=1 ORDER BY n DESC LIMIT 1", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Str(s)) => s, _ => "" }
+    _ => ""
+  }
+  lpe_must(top_edit == "50", "legacy_edit_build picks largest n=50 over newer rowid n=20, got " + top_edit)
+  // 2. bounded_edit_key returns Unprepared when target=1's edit is > 65 entries behind tail
+  match builders_legacy::bounded_edit_key(db, sql_db::int64_to_json(1L), sql_db::int64_to_json(1L)) {
+    Ok(builders_legacy::EditKey::Unprepared) => ()
+    Ok(_) => panic("expected Unprepared when > 65 entries behind tail")
+    Err(e) => panic("bounded_edit_key unprepared: " + lpe_step_err(e))
+  }
+  // 3. bounded_edit_key on a short thread (thread 2) picks largest n (50) over newer rowid (20)
+  lpe_exec(
+    db,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'web','CHAT','t2',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(2,1,'message','person','u','orig',1);" +
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,50,'edit',1,'person','u','v50',50);" +
+    "INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(2,20,'edit',1,'person','u','v20',20);",
+  )
+  match builders_legacy::bounded_edit_key(db, sql_db::int64_to_json(2L), sql_db::int64_to_json(1L)) {
+    Ok(builders_legacy::EditKey::Key(Some(k))) => lpe_must(k == "50", "expected largest edit n=50, got " + k)
+    Ok(_) => panic("expected Key(Some(50)) on short thread")
+    Err(e) => panic("bounded_edit_key short: " + lpe_step_err(e))
+  }
+  // 64-bit edit key preserved
+  match builders_legacy::bounded_edit_key(db, sql_db::int64_to_json(1L), sql_db::int64_to_json(3L)) {
+    Ok(builders_legacy::EditKey::Key(Some(k))) => lpe_must(k == "9007199254740993", "expected 64-bit edit key, got " + k)
+    Ok(_) => panic("expected Key(Some(9007199254740993))")
+    Err(e) => panic("bounded_edit_key i64: " + lpe_step_err(e))
+  }
+  // EXPLAIN QUERY PLAN on legacy_edit_build seeks (thread, target) without table scan
+  let plan = lpe_plan(db, "SELECT n FROM legacy_edit_build WHERE thread=?1 AND target=?2 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(1L), sql_db::int64_to_json(1L)])
+  lpe_must(plan.contains("PRIMARY KEY (thread=? AND target=?)"), "legacy_edit_build plan: " + plan)
+  db.close()
+}
+
+test "legacy-login parity: bounded scan, multi-key card staging, i64 keys, token extraction, and EXPLAIN QUERY PLAN" {
+  // 1. Token extraction parity (legacy-login-tokens.test.ts): [0-9a-z]{1,40} accepted, LIKE wildcards (_ / %) rejected
+  let card = "{\"type\":\"login\",\"login\":\"lgabc123\"}"
+  let units = builders_legacy::like_text_utf16(card)
+  let needle = builders_legacy::like_text_utf16("\"login\":\"")
+  match builders_legacy::utf16_units_find_from(units, needle, 0) {
+    Some(pos) => {
+      let start = pos + needle.length()
+      let quote = builders_legacy::like_text_utf16("\"")
+      match builders_legacy::utf16_units_find_from(units, quote, start) {
+        Some(end) => {
+          match builders_legacy::extract_login_ok(units, start, end) {
+            Some(tok) => lpe_must(tok == "lgabc123", "extracted login token: " + tok)
+            None => panic("expected Some(lgabc123)")
+          }
+        }
+        None => panic("closing quote not found")
+      }
+    }
+    None => panic("needle not found")
+  }
+  let bad_u = builders_legacy::like_text_utf16("lg_abc123")
+  lpe_must(builders_legacy::extract_login_ok(bad_u, 0, bad_u.length()).is_none(), "underscore rejected as LIKE wildcard")
+
+  // 2. Bounded login_cards_maintenance scan on real SQLite
+  let st = lpe_open()
+  let db = st.db
+  lpe_exec(
+    db,
+    "DROP TRIGGER IF EXISTS thread_state_add; DROP TRIGGER IF EXISTS said_state_before_insert; DROP TRIGGER IF EXISTS said_state_after_update; DROP TRIGGER IF EXISTS said_state_after_delete; DROP INDEX IF EXISTS entries_said;" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'web','CHAT','t1',1);" +
+    "CREATE TABLE login_card_keys(login TEXT NOT NULL,thread INTEGER NOT NULL,n INTEGER NOT NULL,entry_rowid INTEGER NOT NULL,ts TEXT,PRIMARY KEY(login,thread,n)) WITHOUT ROWID;" +
+    "CREATE INDEX login_card_keys_by_entry ON login_card_keys(thread,n,login);" +
+    "CREATE INDEX login_card_keys_by_rowid ON login_card_keys(entry_rowid,login);" +
+    "CREATE INDEX login_card_keys_by_ts ON login_card_keys(thread,ts,login) WHERE ts IS NOT NULL;" +
+    "CREATE TABLE login_card_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,end_thread INTEGER,end_n INTEGER,cursor_thread INTEGER,cursor_n INTEGER,offset INTEGER) WITHOUT ROWID;",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<75 {
+      let c = "{\"type\":\"login\",\"login\":\"lg" + i.to_string() + "\"}"
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,?1,'message','agent','a','login',?2,?1)",
+        [sql_db::int64_to_json(i.to_int64()), base_codec::json_str(c)],
+      )?
+    }
+    // 64-bit key login card
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,9007199254740993,'message','agent','a','login','{\"type\":\"login\",\"login\":\"lgbig\"}',900);")?
+    let _ = t.exec("INSERT INTO login_card_meta VALUES(1,1,0,1,9007199254740993,NULL,NULL,NULL);")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed login cards: " + e.message)
+  }
+  let mut steps = 0
+  let mut done = false
+  while !done {
+    steps = steps + 1
+    match builders_legacy::login_cards_maintenance(db) {
+      Ok(d) => done = d
+      Err(e) => panic("login_cards_maintenance: " + lpe_step_err(e))
+    }
+    lpe_must(steps <= 6, "bounded login_cards_maintenance steps")
+  }
+  lpe_must(steps >= 2, "75 login cards requires >= 2 batches, got " + steps.to_string())
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM login_card_keys", []) == 75, "all 75 login keys indexed")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='lgbig' AND CAST(n AS TEXT)='9007199254740993'", []) == 1, "64-bit login card key preserved")
+  let plan = lpe_plan(db, "SELECT thread, n FROM login_card_keys WHERE login=?1", [base_codec::json_str("lgbig")])
+  lpe_must(plan.contains("PRIMARY KEY (login=?)"), "login_card_keys plan: " + plan)
+  // 3. Exact 1:1 port of legacy-login-tokens.test.ts: all 13 cards x 5 queries SQLite LIKE cross-check + 400-token card
+  let multi_st = lpe_open()
+  let mdb = multi_st.db
+  lpe_exec(
+    mdb,
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'web','CHAT','t1',1);" +
+    "CREATE TABLE login_card_keys(login TEXT NOT NULL,thread INTEGER NOT NULL,n INTEGER NOT NULL,entry_rowid INTEGER NOT NULL,ts TEXT,PRIMARY KEY(login,thread,n)) WITHOUT ROWID;" +
+    "CREATE INDEX login_card_keys_by_entry ON login_card_keys(thread,n,login);" +
+    "CREATE INDEX login_card_keys_by_rowid ON login_card_keys(entry_rowid,login);" +
+    "CREATE INDEX login_card_keys_by_ts ON login_card_keys(thread,ts,login) WHERE ts IS NOT NULL;" +
+    "CREATE TABLE login_card_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,end_thread INTEGER,end_n INTEGER,cursor_thread INTEGER,cursor_n INTEGER,offset INTEGER) WITHOUT ROWID;",
+  )
+  let nul_sb = StringBuilder::new()
+  nul_sb.write_byte(0 as Byte)
+  let nul = nul_sb.to_string()
+  let cards13 : Array[Option[String]] = [
+    None,
+    Some(""),
+    Some("{\"type\":\"login\",\"login\":\"abc123\"}"),
+    Some("{\"type\":\"login\",\"login\":\"other\",\"text\":\"\\\"login\\\":\\\"abc123\\\"\"}"),
+    Some("{\"LOGIN\":\"ABC123\",\"nested\":{\"login\":\"second\"}}"),
+    Some("{\"login\":\"abc123\",\"login\":\"second\"}"),
+    Some("broken \"login\":\"abc123\" and \"login\":\"second\""),
+    Some("{\"login\":\"abc123"),
+    Some("{\"login\" : \"abc123\"}"),
+    Some("{\"login\":\"abc1234\"}"),
+    Some("{\"login\":\"a\\\"b\",\"login\":\"abc123\"}"),
+    Some("before" + nul + "\"login\":\"abc123\""),
+    Some("\"login\":\"abc123\"" + nul + "\"login\":\"second\""),
+  ]
+  for ci in 0..<cards13.length() {
+    let cv = match cards13[ci] {
+      Some(s) => base_codec::json_str(s)
+      None => base_codec::json_null()
+    }
+    let _ = mdb.run(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,?1,'message','agent','a','m',?2,?1)",
+      [sql_db::int64_to_json((ci + 1).to_int64()), cv],
+    )
+  }
+  let big_sb = StringBuilder::new()
+  for i in 0..<400 {
+    if i > 0 {
+      big_sb.write_string(",")
+    }
+    big_sb.write_string("\"login\":\"old" + i.to_string() + "\"")
+  }
+  let _ = mdb.run(
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,14,'message','agent','a','m',?1,14)",
+    [base_codec::json_str(big_sb.to_string())],
+  )
+  lpe_exec(mdb, "INSERT INTO login_card_meta VALUES(1,1,0,1,14,NULL,NULL,NULL);")
+  let mut msteps = 0
+  let mut mdone = false
+  while !mdone {
+    msteps = msteps + 1
+    match builders_legacy::login_cards_maintenance(mdb) {
+      Ok(d) => mdone = d
+      Err(e) => panic("multi-token login_cards_maintenance: " + lpe_step_err(e))
+    }
+    lpe_must(msteps <= 20, "bounded multi-token steps")
+  }
+  lpe_must(msteps >= 6, "400 tokens in one card must span multiple bounded batches, got " + msteps.to_string())
+  lpe_must(lpe_count(mdb, "SELECT COUNT(*) AS n FROM login_card_keys WHERE thread=1 AND n=14", []) == 400, "all 400 tokens extracted from single card")
+  lpe_must(lpe_count(mdb, "SELECT COUNT(*) AS n FROM login_card_keys WHERE login='old399' AND thread=1 AND n=14", []) == 1, "last token old399 indexed")
+  // All 13 cards x 5 queries SQLite LIKE parity
+  let qpairs : Array[(String, String)] = [("abc123", "abc123"), ("ABC123", "abc123"), ("second", "second"), ("missing", "missing"), ("abc12", "abc12")]
+  for ci in 0..<cards13.length() {
+    let n_idx = (ci + 1).to_int64()
+    for qi in 0..<qpairs.length() {
+      let (q_raw, q_low) = qpairs[qi]
+      let like_ok = lpe_count(
+        mdb,
+        "SELECT COUNT(*) AS n FROM entries WHERE thread=1 AND n=?1 AND card LIKE '%\"login\"%' AND card LIKE ?2",
+        [sql_db::int64_to_json(n_idx), base_codec::json_str("%\"login\":\"" + q_raw + "\"%")],
+      ) == 1
+      let idx_ok = lpe_count(
+        mdb,
+        "SELECT COUNT(*) AS n FROM login_card_keys WHERE thread=1 AND n=?1 AND login=?2",
+        [sql_db::int64_to_json(n_idx), base_codec::json_str(q_low)],
+      ) == 1
+      lpe_must(like_ok == idx_ok, "13x5 SQLite LIKE mismatch at card#" + (ci + 1).to_string() + " query=" + q_raw)
+    }
+  }
+  mdb.close()
+  db.close()
+}
+
+test "legacy-said parity: bounded scan, dirty drain, legacy_said_head, and said_state triggers" {
+  let st = lpe_open()
+  let db = st.db
+  lpe_exec(
+    db,
+    "DROP TRIGGER IF EXISTS thread_state_add; DROP TRIGGER IF EXISTS said_state_before_insert; DROP TRIGGER IF EXISTS said_state_after_update; DROP TRIGGER IF EXISTS said_state_after_delete; DROP INDEX IF EXISTS entries_said;" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'web','CHAT','t1',1);" +
+    "CREATE TABLE legacy_said_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_said_build(thread INTEGER NOT NULL,n INTEGER NOT NULL,author_kind TEXT NOT NULL,author TEXT NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE TABLE legacy_said_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE VIEW legacy_said AS SELECT e.thread,e.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN entries e WHERE m.id=1 AND m.scanned=0 AND e.kind='message' AND e.letter IS NULL UNION ALL SELECT s.thread,s.n,s.author_kind,s.author FROM legacy_said_meta m CROSS JOIN legacy_said_build s WHERE m.id=1 AND m.scanned=1 AND NOT EXISTS (SELECT 1 FROM legacy_said_dirty d WHERE d.thread=s.thread AND d.n=s.n) UNION ALL SELECT d.thread,d.n,e.author_kind,e.author FROM legacy_said_meta m CROSS JOIN legacy_said_dirty d CROSS JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE m.id=1 AND m.scanned=1 AND e.kind='message' AND e.letter IS NULL;",
+  )
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..<81 {
+      let ak = if i % 3 == 0 { "person" } else { "agent" }
+      let _ = t.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'message',?2,'u','m',?1)",
+        [sql_db::int64_to_json(i.to_int64()), base_codec::json_str(ak)],
+      )?
+    }
+    // Letter message must be excluded from legacy_said_build
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,letter,at) VALUES(1,81,'message','agent','other','ltr','{\"way\":\"in\",\"title\":\"X\"}',81);")?
+    // 64-bit message key
+    let _ = t.exec("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,9007199254740993,'message','person','lin@example.com','big',900);")?
+    let _ = t.exec("INSERT INTO legacy_said_meta VALUES(1,1,0,NULL,NULL,1,9007199254740993);")?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("seed said entries: " + e.message)
+  }
+  let mut steps = 0
+  let mut done = false
+  while !done {
+    steps = steps + 1
+    match builders_legacy::said_maintenance(db) {
+      Ok(d) => done = d
+      Err(e) => panic("said_maintenance: " + lpe_step_err(e))
+    }
+    lpe_must(steps <= 6, "bounded said_maintenance steps")
+  }
+  lpe_must(steps >= 2, "82 rows requires >= 2 batches")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_said_build WHERE thread=1", []) == 81, "80 ordinary + 1 big message indexed (letter excluded)")
+  lpe_must(lpe_count(db, "SELECT COUNT(*) AS n FROM legacy_said_build WHERE thread=1 AND CAST(n AS TEXT)='9007199254740993'", []) == 1, "64-bit said key preserved")
+  // Install said_state_triggers_ddl(true) in legacy mode and verify legacy_said_head returns exact latest ordinary message
+  match station_store::install_said_state_index(db) {
+    Ok(_) => ()
+    Err(msg) => panic("install_said_state_index: " + msg)
+  }
+  match builders_requested::legacy_said_head(db, sql_db::int64_to_json(1L)) {
+    Ok((ready, Some(row))) => {
+      lpe_must(ready, "legacy_said_head ready=true")
+      let ak = match row.get("author_kind") { Some(Str(s)) => s, _ => "" }
+      let auth = match row.get("author") { Some(Str(s)) => s, _ => "" }
+      lpe_must(ak == "person" && auth == "lin@example.com", "legacy_said_head author: " + ak + "/" + auth)
+    }
+    Ok((_, None)) => panic("expected Some row from legacy_said_head")
+    Err(e) => panic("legacy_said_head: " + lpe_step_err(e))
+  }
+  let plan = lpe_plan(db, "SELECT n, author_kind, author FROM legacy_said_build WHERE thread=?1 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(1L)])
+  lpe_must(plan.contains("PRIMARY KEY (thread=?)"), "legacy_said_build plan: " + plan)
+  db.close()
+}

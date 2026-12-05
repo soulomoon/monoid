@@ -1,0 +1,418 @@
+test "r2 p1-1: sandbox job target persists in SQLite and fails closed when sandbox config is missing" {
+  let root = "/tmp/sf-r2-p1-1-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root)
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  let j = station_jobs::JobRecord::{
+    id: "job_sbx1",
+    session: "s1",
+    name: "sbx",
+    command: "echo SHOULD_NOT_RUN_ON_HOST",
+    cwd: root,
+    port: None,
+    token: "tok1",
+    state: station_jobs::JobState::Running,
+    pgid: None,
+    start_time_ms: None,
+    exit_code: None,
+    started_at: 1000L,
+    ended_at: None,
+    restarts: 0,
+    log_path: root + "/job.log",
+    watch: false,
+    queued: true,
+    screen: false,
+    small: false,
+    ran_at: None,
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  }
+  let place = base_codec::json_obj([
+    ("sandbox", base_codec::json_str("missing-sbx")),
+    ("workspace", base_codec::json_str("ws1")),
+  ])
+  // Its row and where it runs in one write: read straight back, never a row without its place.
+  match insert_job_with_sandbox(db, j, Some(place)) { Ok(_) => (); Err(e) => panic(e) }
+  match db.first("SELECT size FROM jobs WHERE id=?1", [base_codec::json_str(j.id)]) {
+    Ok(Some(row)) => debug_assert(text_column(row, "size") == base_codec::json_stringify(place), "sandbox place written with the row")
+    _ => panic("job row missing")
+  }
+  // A write that fails (the id taken) leaves nothing of it: the row there keeps its place.
+  match insert_job_with_sandbox(db, j, None) { Ok(_) => panic("duplicate job inserted"); Err(_) => () }
+  match db.first("SELECT size FROM jobs WHERE id=?1", [base_codec::json_str(j.id)]) {
+    Ok(Some(row)) => debug_assert(text_column(row, "size") == base_codec::json_stringify(place), "failed insert changed nothing")
+    _ => panic("job row missing")
+  }
+  // Fresh empty in-memory cache (simulating restart / recovery / retry):
+  let cache : Map[String, base_codec::Json] = Map::new()
+  let loaded = match load_job_sandbox(db, cache, j.id) {
+    Ok(Some(v)) => v
+    Ok(None) => panic("expected persisted sandbox target")
+    Err(e) => panic(e)
+  }
+  debug_assert(field(loaded, "sandbox") == "missing-sbx", "sandbox name recovered from SQLite")
+  // Missing sandbox in config.json must fail closed, never returning j.command:
+  match resolve_job_spawn_command(root, "/bin/false", root + "/sandbox-bridge.mjs", 0, root + "/exit", j, Some(loaded)) {
+    Ok(cmd) => panic("expected fail-closed refusal, got command: " + cmd)
+    Err(e) => debug_assert(e.contains("missing-sbx"), "refusal names missing sandbox: " + e)
+  }
+  // Corrupt JSON in jobs.size must also fail closed:
+  match db.run("UPDATE jobs SET size=?1 WHERE id=?2", [base_codec::json_str("{not-json"), base_codec::json_str(j.id)]) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let cache2 : Map[String, base_codec::Json] = Map::new()
+  match load_job_sandbox(db, cache2, j.id) {
+    Ok(_) => panic("corrupt sandbox JSON must fail closed")
+    Err(_) => ()
+  }
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r2 p1-2: bring_back_target_path rejects symlinked station-back without creating dirs" {
+  let root = "/tmp/sf-r2-p1-2-" + station_sys::random_hex(6).unwrap_or("t")
+  let work = root + "/ws"
+  let outside = root + "/outside"
+  let _ = station_sys::mkdir_p(work)
+  let _ = station_sys::mkdir_p(outside)
+  debug_assert(station_sys::symlink(outside, work + "/station-back"), "create symlinked station-back")
+  match bring_back_target_path(work, "k1", "out.txt") {
+    Ok(p) => panic("symlinked station-back must be rejected, got: " + p)
+    Err(e) => debug_assert(e.contains("symbolic link"), "symlink error: " + e)
+  }
+  match bring_back_target_path(work, "k1", "changes.patch") {
+    Ok(p) => panic("symlinked station-back for patch must be rejected, got: " + p)
+    Err(e) => debug_assert(e.contains("symbolic link"), "symlink error: " + e)
+  }
+  debug_assert(station_sys::lstat_raw(outside + "/k1").is_none(), "no directory created through symlink")
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r2 p1-3: local ?live= streams: repeated keys, Node's {type,event,key}, the rest beside, a slow reader cut" {
+  let root = "/tmp/sf-r2-p1-3-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root)
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  for k in ["sess-a", "sess-b", "sess-c"] {
+    let _ = db.run("INSERT INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at) VALUES (?1,'ember','',?2,'cc','/w',?1,1,1)", [base_codec::json_str(k), base_codec::json_str("claude")])
+  }
+  let ev = open_member_events(root, db, None)
+  let m1_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m1 = match m1_r { Ok(m) => m; Err(e) => panic(e) }
+  let m2_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m2 = match m2_r { Ok(m) => m; Err(e) => panic(e) }
+  let m3_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let m3 = match m3_r { Ok(m) => m; Err(e) => panic(e) }
+  // (a key with no session is not followed: routes/events.ts `sessionExists`)
+  let t1 = ev.open_local("live=sess-a&live=sess-c&live=gone", None, m1)
+  let t2 = ev.open_local("live=sess-b", None, m2)
+  let t3 = ev.open_local("", None, m3)
+  debug_assert(t1 > 0L && t2 > 0L && t3 > 0L, "all three local SSE clients opened")
+  let _ = m1.try_recv()
+  let _ = m2.try_recv()
+  let _ = m3.try_recv()
+  let step = "{\"type\":\"step\",\"event\":{\"type\":\"delta\",\"text\":\"hello\"},\"key\":\"sess-a\"}"
+  ev.tell_live("sess-a", step)
+  ev.tell_live("sess-c", step)
+  ev.tell_live("gone", step)
+  for i in 0..<2 {
+    match m1.try_recv() {
+      Ok(Some(chunk)) => debug_assert(chunk == "event: live\ndata: " + step + "\n\n", "followed session's step told whole")
+      _ => panic("expected live event " + i.to_string() + " on the stream following sess-a and sess-c")
+    }
+  }
+  match m1.try_recv() { Ok(Some(chunk)) => panic("a key with no session is not followed: " + chunk); _ => () }
+  match m2.try_recv() { Ok(Some(chunk)) => panic("sess-b should not receive sess-a live event: " + chunk); _ => () }
+  match m3.try_recv() { Ok(Some(chunk)) => panic("non-live stream should not receive live event: " + chunk); _ => () }
+  // What the log tells reaches a stream following sessions too, as on Node's one stream.
+  ev.tell("chat-changed", base_codec::json_obj([("thread", base_codec::json_int(1))]), base_codec::json_obj([]), None)
+  match m1.try_recv() { Ok(Some(chunk)) => debug_assert(chunk.contains("event: chat-changed\n"), "live stream hears the log"); _ => panic("live stream missed chat-changed") }
+  let _ = m2.try_recv()
+  let _ = m3.try_recv()
+  // A reader that does not read is cut once its mailbox is full, never waited on.
+  ev.tell_overview("{\"n\":1}")
+  ev.tell_overview("{\"n\":2}")
+  ev.tell_overview("{\"n\":3}")
+  debug_assert(!ev.local_clients.contains(t3), "the stream that did not read was ended")
+  debug_assert(ev.local_clients.contains(t1), "a stream that keeps up stays")
+  ev.gone_local(t1)
+  ev.gone_local(t2)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r2 p1-2: a local stream coming back from before the overview changed is told it again" {
+  let root = "/tmp/sf-r2-p1-2-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root)
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  let ev = open_member_events(root, db, None)
+  let initial_head = ev.log.at()
+  ev.tell_overview("{\"logins\":[]}")
+  debug_assert(ev.log.at() == initial_head, "tell_overview before any local stream does not advance shared event log seq")
+  let m_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m = match m_r { Ok(x) => x; Err(e) => panic(e) }
+  let t = ev.open_local("", None, m)
+  let first = match m.try_recv() { Ok(Some(c)) => c; _ => panic("no first chunk") }
+  debug_assert(first.contains("event: overview\ndata: {\"logins\":[]}"), "a fresh stream is told the overview")
+  let cursor = ev.log.at()
+  ev.gone_local(t)
+  // Away: a login comes to need its code, nothing else told.
+  ev.tell_overview("{\"logins\":[{\"state\":\"needs_code\"}]}")
+  let back_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let back = match back_r { Ok(x) => x; Err(e) => panic(e) }
+  let t2 = ev.open_local("since=" + cursor, None, back)
+  let again = match back.try_recv() { Ok(Some(c)) => c; _ => panic("no chunk on coming back") }
+  debug_assert(again.contains("stillfail-resumed: 1"), "resumed")
+  debug_assert(again.contains("event: overview\ndata: {\"logins\":[{\"state\":\"needs_code\"}]}"), "told the overview it missed")
+  ev.gone_local(t2)
+  // Coming back with nothing missed: not told it again.
+  let cursor2 = ev.log.at()
+  let quiet_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let quiet = match quiet_r { Ok(x) => x; Err(e) => panic(e) }
+  let t3 = ev.open_local("since=" + cursor2, None, quiet)
+  let none = match quiet.try_recv() { Ok(Some(c)) => c; _ => panic("no chunk") }
+  debug_assert(!none.contains("event: overview"), "nothing missed, nothing told again")
+  ev.gone_local(t3)
+  // New handover snapshot with `local_listened: false` preserves false across restart;
+  // legacy snapshot without `local_listened` defaults to true for backward compatibility.
+  let _ = station_sys::mkdir_p(root + "/run")
+  let now = events_now()
+  let kept = ev.log.kept_json()
+  let snap_false = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("at", base_codec::json_int64(now)),
+    ("log", kept),
+    ("local_listened", base_codec::json_bool(false)),
+  ])
+  let _ = station_sys::write_file_atomic(root + "/run/events.json", base_codec::json_stringify(snap_false).to_bytes())
+  let ev_false = open_member_events(root, db, None)
+  debug_assert(!ev_false.local_listened, "handover with local_listened:false stays false")
+  let head_false = ev_false.log.at()
+  ev_false.tell_overview("{\"n\":10}")
+  debug_assert(ev_false.log.at() == head_false, "member-only handover does not bump seq on tell_overview")
+  let snap_legacy = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("at", base_codec::json_int64(now)),
+    ("log", ev_false.log.kept_json()),
+  ])
+  let _ = station_sys::write_file_atomic(root + "/run/events.json", base_codec::json_stringify(snap_legacy).to_bytes())
+  let ev_legacy = open_member_events(root, db, None)
+  debug_assert(ev_legacy.local_listened, "legacy handover without local_listened defaults to true")
+  let head_legacy = ev_legacy.log.at()
+  ev_legacy.tell_overview("{\"n\":11}")
+  debug_assert(ev_legacy.log.at() != head_legacy, "legacy handover still advances seq on tell_overview")
+  ev.gone_local(t3)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r2 p1-4 & p2-2: claude auth URL, claude_code_of, output cap, and 15m timeout expiry" {
+  let raw_out = "\x1b[32mOpen https://claude.ai/oauth/authorize?client_id=c1&state=st42\x1b[0m\nPaste code here if prompted > "
+  let clean = strip_ansi_csi(raw_out)
+  debug_assert(
+    find_claude_auth_url(clean) == Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42"),
+    "extracts Claude OAuth authorize URL",
+  )
+  debug_assert(
+    claude_code_of("abc123#st42", Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42")) == Ok("abc123#st42"),
+    "accepts code#state",
+  )
+  debug_assert(
+    claude_code_of("https://console.anthropic.com/oauth/code/callback?code=xyz9&state=st42", Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42")) == Ok("xyz9#st42"),
+    "accepts callback URL",
+  )
+  debug_assert(
+    claude_code_of("https://claude.ai/oauth/authorize?code=true&state=st42", Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42")).is_err(),
+    "rejects authorize URL pasted back",
+  )
+  debug_assert(
+    claude_code_of("abc123#wrong", Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42")).is_err(),
+    "rejects mismatched state",
+  )
+  debug_assert(
+    claude_code_of("nohash", Some("https://claude.ai/oauth/authorize?client_id=c1&state=st42")).is_err(),
+    "rejects incomplete code",
+  )
+  // P2-2: output cap preserves valid UTF-8 tail <= 16384 bytes
+  let sb = StringBuilder::new()
+  for _ in 0..<7000 { sb.write_string("汉") }
+  let capped = tail_utf8_bytes(sb.to_string(), PROFILE_LOGIN_OUTPUT_MAX)
+  debug_assert(capped.length() <= PROFILE_LOGIN_OUTPUT_MAX && capped.length() > 16000, "capped near 16KiB")
+  debug_assert((capped.code_unit_at(0) & 0xC0) != 0x80, "does not split leading UTF-8 char")
+  // P2-2: 15-minute expiry timer
+  let pl = open_profile_logins("/tmp/sf-r2-p2-2-unused")
+  let p = ProfileLogin::{
+    id: "login-exp",
+    runtime: "claude",
+    home: "/tmp/sf-r2-p2-2-unused/homes/login-exp",
+    fresh:true,
+    workspace: "",
+    state: "needs_code",
+    url: Some("https://claude.ai/oauth/authorize?state=s1"),
+    user_code: None,
+    error: None,
+    started_at: 1000L,
+    expires_at: 1000L + PROFILE_LOGIN_TIMEOUT_MS,
+    created: None,
+    create_error: None,
+    child: None,
+    event_id: PROFILE_LOGIN_EVENTS,
+    out_eof: false,
+    err_eof: false,
+    exited: false,
+    exit_code: None,
+    output: "",
+    opened: "",
+    page: host_connects::LoginPageLife::new(),
+    browser: false,
+    screen: None,
+  }
+  pl.pending.set(p.id, p)
+  debug_assert(pl.delay(1000L) == PROFILE_LOGIN_TIMEOUT_MS, "delay reports 15m remaining")
+  debug_assert(!pl.tick(1000L + PROFILE_LOGIN_TIMEOUT_MS - 1L), "not expired 1ms before deadline")
+  debug_assert(pl.tick(1000L + PROFILE_LOGIN_TIMEOUT_MS), "expires at deadline")
+  debug_assert(p.state == "failed" && p.error == Some("sign-in timed out"), "marked failed on timeout")
+  debug_assert(pl.delay(2000000L) == -1L, "no active delay after timeout")
+}
+
+test "r2 p1-7: git_blob_sha1 matches canonical Git blob object hash" {
+  // Known git hash-object for "hello\n": ce013625030ba8dba906f756967f9e9ca394464a
+  debug_assert(
+    git_blob_sha1("hello\n".to_bytes()) == "ce013625030ba8dba906f756967f9e9ca394464a",
+    "git blob sha1 matches git hash-object",
+  )
+}
+
+test "r2 p2-3: PUT thread title truncates at 80 Unicode code points (81 Chinese chars)" {
+  let sb = StringBuilder::new()
+  for _ in 0..<81 { sb.write_string("汉") }
+  let eighty_one = sb.to_string()
+  let cut = head_chars(eighty_one, 80)
+  debug_assert(cut.length() == 240, "80 Chinese chars = 240 UTF-8 bytes, got " + cut.length().to_string())
+  debug_assert(eighty_one.starts_with(cut), "prefix matches")
+}
+
+test "r2 p1-7: a Claude sign-in on a Mac runs with the security stand-in first on its PATH" {
+  debug_assert(login_path("/usr/bin:/bin", "/d/run/login-shims", None) == "/d/run/login-shims:/usr/bin:/bin", "shims first")
+  debug_assert(login_path("", "/d/run/login-shims", None) == "/d/run/login-shims", "no PATH: shims alone")
+  debug_assert(
+    login_path("/usr/bin", "/d/run/login-shims", Some("/d/run/no-keychain")) == "/d/run/no-keychain:/d/run/login-shims:/usr/bin",
+    "the security stand-in before everything",
+  )
+  let root = "/tmp/sf-r2-p1-7-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root)
+  let dir = match no_keychain_dir(root) { Some(d) => d; None => panic("stand-in not written") }
+  debug_assert(dir == root + "/run/no-keychain", "under the data directory")
+  match station_sys::read_file_strict(dir + "/security") {
+    Ok(b) => debug_assert(b.to_string() == station_drivers::NO_KEYCHAIN_STUB, "the stand-in's script")
+    Err(_) => panic("stand-in missing")
+  }
+  match station_sys::stat_raw(dir + "/security") {
+    Some(raw) => match station_jobs::parse_lstat_str(raw) { Some(st) => debug_assert((st.mode & 511) == 493, "executable"); None => panic("no stat") }
+    None => panic("no stat")
+  }
+  // A stale one is made again.
+  let _ = station_sys::write_file_atomic(dir + "/security", "old".to_bytes(), mode=420)
+  let _ = no_keychain_dir(root)
+  match station_sys::read_file_strict(dir + "/security") {
+    Ok(b) => debug_assert(b.to_string() == station_drivers::NO_KEYCHAIN_STUB, "made again")
+    Err(_) => panic("stand-in missing")
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r2 p1-5: a file copied back keeps the other side's executable bit and time" {
+  debug_assert(sbx_exec_mode(420, true) == 493, "0644 + exec = 0755")
+  debug_assert(sbx_exec_mode(384, true) == 448, "0600 + exec = 0700")
+  debug_assert(sbx_exec_mode(493, false) == 420, "0755 - exec = 0644")
+  let root = "/tmp/sf-r2-p1-5-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root)
+  let hdr = base_codec::json_obj([("path", base_codec::json_str("x")), ("mtime", base_codec::json_int64(1700000000000L)), ("exec", base_codec::json_bool(true))])
+  match sbx_receive(root + "/sub/run.sh", hdr, "#!/bin/sh\n".to_bytes()) { Ok(_) => (); Err(e) => panic(e) }
+  match station_sys::stat_raw(root + "/sub/run.sh") {
+    Some(raw) => match station_jobs::parse_lstat_str(raw) {
+      Some(st) => {
+        // (0666 less the umask, each read bit's execute bit added: 0755 under the usual 022)
+        debug_assert((st.mode & 73) != 0 && (st.mode & 438) != 0, "executable bits added to what the umask gave")
+        debug_assert(st.mtime_ms == 1700000000000L, "the other side's time kept")
+      }
+      None => panic("no stat")
+    }
+    None => panic("not copied back")
+  }
+  // An "append" file from its offset, what is beyond dropped.
+  let _ = station_sys::write_file_atomic(root + "/log.txt", "abcdefgh".to_bytes())
+  let more = base_codec::json_obj([("path", base_codec::json_str("y")), ("offset", base_codec::json_int(3))])
+  match sbx_receive(root + "/log.txt", more, "XY".to_bytes()) { Ok(_) => (); Err(e) => panic(e) }
+  match station_sys::read_file_strict(root + "/log.txt") { Ok(b) => debug_assert(b.to_string() == "abcXY", "appended from its offset"); Err(_) => panic("gone") }
+  // A link copied back as a link.
+  let link = base_codec::json_obj([("path", base_codec::json_str("z")), ("link", base_codec::json_str("log.txt"))])
+  match sbx_receive(root + "/ln", link, Bytes::new(0)) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(station_sys::readlink(root + "/ln") == Some("log.txt"), "link kept")
+  // What cannot be written is said, never let go.
+  let _ = station_sys::write_file_atomic(root + "/file", "f".to_bytes())
+  match sbx_receive(root + "/file/under", base_codec::json_obj([("path", base_codec::json_str("w"))]), "x".to_bytes()) {
+    Ok(_) => panic("a write under a file must fail")
+    Err(_) => ()
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "r3: a stream that comes to follow a session at work is told its steps in flight first, and only a session it sees" {
+  let root = "/tmp/sf-r3-live-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_p(root + "/mesh")
+  let _ = station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"workspace\":\"w1\"}".to_bytes())
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = db.run("INSERT INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('here','ember','','claude','cc','/w','t1',1,1,'w1')", [])
+  let _ = db.run("INSERT INTO sessions (key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES ('there','ember','','claude','cc','/w','t2',1,1,'w2')", [])
+  let ev = open_member_events(root, db, None)
+  let step = fn(key : String, event : String) -> String { "{\"type\":\"step\",\"event\":" + event + ",\"key\":\"" + key + "\"}" }
+  ev.tell_live("here", step("here", "{\"kind\":\"phase\",\"phase\":\"responding\"}"))
+  ev.tell_live("here", step("here", "{\"kind\":\"start\",\"id\":\"a\",\"step\":\"tool\",\"tool\":\"Bash\",\"input\":\"ls\"}"))
+  ev.tell_live("here", step("here", "{\"kind\":\"start\",\"id\":\"b\",\"step\":\"text\"}"))
+  ev.tell_live("here", step("here", "{\"kind\":\"end\",\"id\":\"b\"}"))
+  ev.tell_live("there", step("there", "{\"kind\":\"start\",\"id\":\"c\",\"step\":\"text\"}"))
+  let m_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m = match m_r { Ok(x) => x; Err(e) => panic(e) }
+  let t = ev.open_local("live=here&live=there", None, m)
+  let first = match m.try_recv() { Ok(Some(c)) => c; _ => panic("no first chunk") }
+  debug_assert(first.contains("event: live\ndata: {\"type\":\"steps\",\"steps\":[{\"id\":\"a\",\"step\":\"tool\",\"tool\":\"Bash\",\"input\":\"ls\",\"startedAt\":"), "the step in flight told first: " + first)
+  debug_assert(first.contains("\"phase\":{\"phase\":\"responding\",\"elapsedMs\":") && first.contains(",\"key\":\"here\"}"), "with its phase and key")
+  debug_assert(!first.contains("\"id\":\"b\""), "an ended step is not in flight")
+  debug_assert(!first.contains("\"key\":\"there\""), "a session of another workspace is not followed")
+  ev.tell_live("there", step("there", "{\"kind\":\"end\",\"id\":\"c\"}"))
+  match m.try_recv() { Ok(Some(c)) => panic("told a session it does not see: " + c); _ => () }
+  ev.tell_live("here", step("here", "{\"kind\":\"end\",\"id\":\"a\"}"))
+  match m.try_recv() { Ok(Some(c)) => debug_assert(c.contains("\"kind\":\"end\""), "its own told"); _ => panic("missed its own step") }
+  // The turn over as the sessions actor ends it (whatever the runtime said last): its followers told to clear, nothing
+  // of it in flight for one that comes after.
+  ev.tell_live("here", step("here", "{\"kind\":\"start\",\"id\":\"d\",\"step\":\"text\"}"))
+  let _ = m.try_recv()
+  ev.end_live("here")
+  match m.try_recv() { Ok(Some(c)) => debug_assert(c == "event: live\ndata: {\"type\":\"clear\",\"key\":\"here\"}\n\n", "told to clear: " + c); _ => panic("not told the turn ended") }
+  debug_assert(!ev.live_now.contains("here"), "forgotten once its turn is over")
+  let m2_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m2 = match m2_r { Ok(x) => x; Err(e) => panic(e) }
+  let t2 = ev.open_local("live=here", None, m2)
+  match m2.try_recv() { Ok(Some(c)) => debug_assert(!c.contains("\"type\":\"steps\"") && !c.contains("\"type\":\"clear\""), "nothing in flight told after the turn"); _ => panic("no first chunk") }
+  ev.gone_local(t2)
+  // Gone while a turn ran, back from where it left once the turn ended: told to clear what it held of it.
+  let away = ev.log.at()
+  ev.gone_local(t)
+  ev.tell_live("here", step("here", "{\"kind\":\"start\",\"id\":\"e\",\"step\":\"text\"}"))
+  ev.end_live("here")
+  let m3_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(8)
+  let m3 = match m3_r { Ok(x) => x; Err(e) => panic(e) }
+  let t3 = ev.open_local("live=here&since=" + away, None, m3)
+  match m3.try_recv() {
+    Ok(Some(c)) => debug_assert(c.contains("stillfail-resumed: 1") && c.contains("event: live\ndata: {\"type\":\"clear\",\"key\":\"here\"}\n\n"), "a stream back after its turn ended is told to clear: " + c)
+    _ => panic("no first chunk on coming back")
+  }
+  ev.gone_local(t3)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

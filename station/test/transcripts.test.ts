@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import { SEGMENT, framesOf, seekTable, segmented, segmentedSoon, unpackedWhole } from "./reference/packed.ts";
 import { ChainTail, MARK_EVERY, PIECE, TranscriptTail } from "./reference/tail.ts";
-import { READING, brief, readTimeline, scriptCalls } from "./reference/transcript.ts";
+import { READING, brief, readTimeline, scriptCalls, timelineOf } from "./reference/transcript.ts";
+import type { TimelineEntry } from "../src/read/transcript.ts";
 import { chainOf, entriesOf, forgetKept, lengthOf } from "./reference/transcripts.ts";
 import { packFile, segmentFile } from "../src/sessions/archive.ts";
 
@@ -370,6 +371,9 @@ function corpus(): { claude: string; codex: string } {
     item({ type: "custom_tool_call_output", call_id: "x1", output: "done" }),
     item({ type: "custom_tool_call", name: "exec", call_id: "x2", input: 'await tools.exec_command({"cmd":"pwd"})' }),
     item({ type: "custom_tool_call_output", call_id: "x2", output: "/w" }),
+    // A script that is nothing but two calls: a step of its own (READING 4).
+    item({ type: "custom_tool_call", name: "exec", call_id: "x3", input: 'text(await tools.exec_command({"cmd":"ls"})); text(await tools.exec_command({"cmd":"false"}))' }),
+    item({ type: "custom_tool_call_output", call_id: "x3", output: "Script failed\nWall time 0.1 seconds\nOutput:\n" }),
     item({ type: "custom_tool_call", name: "apply_patch", call_id: "p1", input: "*** Begin Patch" }),
     { type: "event_msg", timestamp: at, payload: { type: "token_count", info: null } },
   ];
@@ -379,7 +383,7 @@ function corpus(): { claude: string; codex: string } {
 
 /// What lines gave when READING was each: a reading kept on disk (read/transcripts.ts) counts and marks entries as lines
 /// gave them then.
-const READ_AS: Record<number, string> = { 2: "8a08a82d23cb7c00", 3: "a566fc514beb28bf" };
+const READ_AS: Record<number, string> = { 2: "8a08a82d23cb7c00", 3: "a566fc514beb28bf", 4: "6fdd96a3144f4e3d" };
 
 test("a prompt that came while a Claude agent worked is read as one that began a turn, where it was given", () => {
   const dir = temp();
@@ -573,3 +577,85 @@ test("ACP/AGY tool calls keep toolSummary, Path, line numbers and timestamps in 
   });
   rmSync(dir, { recursive: true, force: true });
 });
+
+/// Codex's tool outputs and whether each says the call failed, read alike by stillfail-pion (`codex_failed`, its
+/// builders_search_test.pion has these cases too): what Codex itself writes of a call, never words a command printed.
+export const CODEX_FAILED: [string, string, boolean][] = [
+    ["a failed script", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script failed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"Script error:\\nboom\"}]}}", true],
+    ["a script out of time", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":\"Script timed out\\nWall time 30 seconds\\nOutput:\\n\"}}", true],
+    ["a call Codex could not make", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"tool call error: tool call failed\"}}", true],
+    ["a command that exited 127, printed whole", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"chunk_id\\\":\\\"c1\\\",\\\"wall_time_seconds\\\":0.1,\\\"exit_code\\\":127,\\\"output\\\":\\\"sh: x: not found\\\"}\"}]}}", true],
+    ["a settled command that exited 1", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"chunk_id\\\":\\\"c2\\\",\\\"exit_code\\\":1,\\\"output\\\":\\\"\\\"}}\"}]}}", true],
+    ["an MCP tool's error", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"unknown task\\\"}],\\\"isError\\\":true}}\"}]}}", true],
+    ["a rejected call", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":{}}\"}]}}", true],
+    ["a command's exit code", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"a b\\nProcess exited with code 2\"}}", true],
+    ["a command that exited 0", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"chunk_id\\\":\\\"c3\\\",\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}\"}]}}", false],
+    ["words a command printed", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"src/a.ts:1: {\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1} \\\"isError\\\":true Script failed\\ntool call error: x\"}]}}", false],
+    ["an exit code with no chunk", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"exit_code\\\":1}\"}]}}", false],
+    ["isError with no content", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"isError\\\":true,\\\"content\\\":\\\"x\\\"}\"}]}}", false],
+    ["a result cut short", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"Warning: truncated output (original token count: 9)\\n{\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1}\"}]}}", false],
+    ["Script failed not heading it", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":\"ok\\nScript failed\\n\"}}", false],
+    ["items not a script's", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"hello\"},{\"type\":\"input_text\",\"text\":\"{\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1}\"}]}}", false],
+    ["a name given twice", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1,\\\"exit_code\\\":0}\"}]}}", false],
+    ["exited 0", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"Process exited with code 0\\nOutput:\\n\"}}", false],
+    ["a settled batch with a rejected call", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"chunk_id\\\":\\\"a\\\",\\\"exit_code\\\":0,\\\"output\\\":\\\"\\\"}},{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":{}}]\"}]}}", true],
+    ["a settled batch with a command that exited 2", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"chunk_id\\\":\\\"a\\\",\\\"exit_code\\\":0}},{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"chunk_id\\\":\\\"b\\\",\\\"exit_code\\\":2}}]\"}]}}", true],
+    ["a settled batch all well", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"chunk_id\\\":\\\"a\\\",\\\"exit_code\\\":0}},{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"content\\\":[],\\\"isError\\\":false}}]\"}]}}", false],
+    ["a plain array", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[{\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1}]\"}]}}", false],
+    ["an array not all settled", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":{}},{\\\"chunk_id\\\":\\\"c\\\",\\\"exit_code\\\":1}]\"}]}}", false],
+    ["an empty array", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"[]\"}]}}", false],
+    ["a command that exited 0 printing an exit code", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"chunk_id\\\":\\\"c1\\\",\\\"exit_code\\\":0,\\\"output\\\":\\\"log: Process exited with code 2\\\"}\"}]}}", false],
+    ["a script's words with an exit code", "{\"type\":\"response_item\",\"timestamp\":\"2026-10-24T00:00:00Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"x\",\"output\":\"Script completed\\nWall time 1 seconds\\nOutput:\\nProcess exited with code 2\"}}", false],
+];
+
+test("a Codex call failed by what Codex writes of it: a script failed or out of time, a call it could not make, a call's result printed whole", () => {
+  for (const [label, line, failed] of CODEX_FAILED) {
+    const out: TimelineEntry[] = [];
+    timelineOf("codex", JSON.parse(line), { inner: new Map() }, out);
+    assert.equal(out.length, 1, label);
+    assert.equal(out[0]?.ok, !failed, label);
+  }
+});
+
+test("a Codex script's failure is its call's only when the script made one call and printed no result done well", () => {
+  const item = (payload: object) => ({ type: "response_item", timestamp: "2026-10-24T00:00:00Z", payload });
+  const head = (h: string) => ({ type: "input_text", text: `${h}\nWall time 0.1 seconds\nOutput:\n` });
+  const printed = (o: object) => ({ type: "input_text", text: JSON.stringify(o) });
+  const read = (script: string, output: object[]) => {
+    const state = { inner: new Map<string, number>() };
+    const calls: TimelineEntry[] = [];
+    timelineOf("codex", item({ type: "custom_tool_call", name: "exec", call_id: "x", input: script }), state, calls);
+    const given: TimelineEntry[] = [];
+    timelineOf("codex", item({ type: "custom_tool_call_output", call_id: "x", output }), state, given);
+    return { calls: calls.map((e) => [e.tool, e.callId]), oks: given.map((e) => [e.callId, e.ok]) };
+  };
+  const two = 'const a = await tools.exec_command({"cmd":"ls"}); const b = await tools.exec_command({"cmd":"false"}); text(a, b)';
+  const one = 'const a = await tools.exec_command({"cmd":"false"}); text(a.output.trim().split("x")[9].y)';
+  // Two calls: which one failed is not said.
+  assert.deepEqual(read(two, [head("Script failed")]).oks, [["x", false], ["x#0", true], ["x#1", true]]);
+  // Nothing but two calls: the script is still a step of its own, its calls inside it.
+  const only = read('text(await tools.exec_command({"cmd":"ls"})); text(await tools.exec_command({"cmd":"false"}))', [
+    head("Script completed"),
+    printed({ chunk_id: "a", exit_code: 0, output: "" }),
+    printed({ chunk_id: "b", exit_code: 1, output: "" }),
+  ]);
+  assert.deepEqual(only.calls, [["exec", "x"], ["exec_command", "x#0"], ["exec_command", "x#1"]]);
+  assert.deepEqual(only.oks, [["x", false], ["x#0", true], ["x#1", true]]);
+  // Nothing but one call: the script's output answers it.
+  assert.deepEqual(read('text(await tools.exec_command({"cmd":"false"}))', [head("Script completed"), printed({ chunk_id: "a", exit_code: 1, output: "" })]), {
+    calls: [["exec_command", "x"]],
+    oks: [["x", false]],
+  });
+  // One call: its failure, unless it printed its result done well and the script failed after it.
+  assert.deepEqual(read(one, [head("Script failed")]).oks, [["x", false], ["x#0", false]]);
+  assert.deepEqual(read(one, [head("Script completed"), printed({ chunk_id: "a", exit_code: 1, output: "" })]).oks, [["x", false], ["x#0", false]]);
+  assert.deepEqual(read(one, [head("Script failed"), printed({ chunk_id: "a", exit_code: 0, output: "" }), { type: "input_text", text: "Script error:\nTypeError" }]).oks, [["x", false], ["x#0", true]]);
+  assert.deepEqual(read(one, [head("Script failed"), printed({ status: "fulfilled", value: { content: [], isError: false } })]).oks, [["x", false], ["x#0", true]]);
+  // An MCP answer saying no isError, its content typed items; a settled batch with a command that exited 0.
+  assert.deepEqual(read(one, [head("Script failed"), printed({ content: [{ type: "text", text: "ok" }] })]).oks, [["x", false], ["x#0", true]]);
+  assert.deepEqual(read(one, [head("Script failed"), printed([{ status: "fulfilled", value: { chunk_id: "a", exit_code: 0, output: "" } }])]).oks, [["x", false], ["x#0", true]]);
+  // Not well: empty content saying no isError, a plain array.
+  assert.deepEqual(read(one, [head("Script failed"), printed({ content: [] })]).oks, [["x", false], ["x#0", false]]);
+  assert.deepEqual(read(one, [head("Script failed"), printed([{ chunk_id: "a", exit_code: 0 }])]).oks, [["x", false], ["x#0", false]]);
+});
+

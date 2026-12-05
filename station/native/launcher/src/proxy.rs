@@ -40,7 +40,7 @@ impl Entrance {
         let target: Target = Arc::new((Mutex::new(None), Condvar::new()));
         let (stopped, carrying) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
         #[cfg(windows)]
-        let socket = std::os::windows::io::AsRawSocket::as_raw_socket(&listener) as u64;
+        let socket = std::os::windows::io::AsRawSocket::as_raw_socket(&listener);
         #[cfg(unix)]
         let socket = std::os::fd::AsRawFd::as_raw_fd(&listener) as u64;
         // (closed by `stop` alone, where it is closed at all: the thread never closes it under a copy handed on)

@@ -8,8 +8,8 @@ import { constants, DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import {
-  ANY_RUNNING, AUTO, type AuthorKind, CARD_BEFORE, CLOSED_CARD_AFTER_POSTS, CLOSED_THREAD_SINCE, DELIVERY_INSERT_IF_ABSENT, DELIVERY_INSERT_IF_MEMBER, type EntryRow, HEARD_IN, JOBS_ENDS, JOBS_RUNNING, JOBS_UP, JOB_AT_PORT, type JobRow, LATEST_DECISIONS, LATEST_DECISIONS_SCOPED_NO_TIME, LEGACY_LATEST_DECISIONS, LEGACY_LATEST_DECISIONS_SCOPED, LEGACY_LATEST_DECISIONS_SCOPED_FALLBACK, LIVE_SESSIONS, LOGIN_CARDS, MODELS_USED_BY,
-  MANUAL, MEMBER_JOIN_IF_NEEDED, type NewMessage, OPTIONS_BEFORE, PEOPLE_SAID_AFTER, POST_AFTER_FIRST, POST_AFTER_INDEXED, POST_BLOCKS_READY, ROUTER_WORKSPACE_MISMATCH, RUNNING_SESSIONS, SAID_SINCE, SCHEMA_VERSION, SESSION_JOBS, SESSION_OF_RUNTIME, SESSION_THREAD_BY_ID, STATS_OF, Store, type StoreChange, THREAD_INSERT_IF_ABSENT, decisionScopedWithSession, newMessage,
+  ANY_RUNNING, AUTO, type AuthorKind, CARD_BEFORE, CLOSED_CARD_AFTER_POSTS, CLOSED_THREAD_SINCE, DELIVERY_INSERT_IF_ABSENT, DELIVERY_INSERT_IF_MEMBER, type EntryRow, HEARD_IN, IN_USE_SESSION_PATHS, JOBS_ENDS, JOBS_RUNNING, JOBS_UP, JOB_AT_PORT, type JobRow, LATEST_DECISIONS, LATEST_DECISIONS_SCOPED_NO_TIME, LEGACY_LATEST_DECISIONS, LEGACY_LATEST_DECISIONS_SCOPED, LEGACY_LATEST_DECISIONS_SCOPED_FALLBACK, LIVE_SESSIONS, LOGIN_CARDS, MODELS_USED_BY,
+  MANUAL, MEMBER_JOIN_IF_NEEDED, MESSAGE_COUNT, type NewMessage, OPTIONS_BEFORE, PEOPLE_SAID_AFTER, POST_AFTER_FIRST, POST_AFTER_INDEXED, POST_BLOCKS_READY, ROUTER_WORKSPACE_MISMATCH, RUNNING_SESSIONS, SAID_SINCE, SCHEMA_VERSION, SESSION_JOBS, SESSION_OF_RUNTIME, SESSION_THREAD_BY_ID, STATS_OF, Store, type StoreChange, THREAD_INSERT_IF_ABSENT, UNREAD_COUNT, decisionScopedWithSession, newMessage,
 } from "../src/store/store.ts";
 import { addClientColumn, addListState, firstDelivery, MERGED, SCHEMA } from "../src/store/schema.ts";
 import { ARCHIVE_POLICY, LEGACY_ARCHIVE_POLICY, installArchivePolicyIndex } from "../src/store/archive-policy-index.ts";
@@ -20,7 +20,7 @@ import { installLegacySaid, LEGACY_SAID_BOUNDARY_TAIL, LEGACY_SAID_DRAIN, LEGACY
   LEGACY_SAID_HEAD_FIRST, LEGACY_SAID_HEAD_TAIL, LEGACY_SAID_NEEDS_DRAIN } from "../src/store/legacy-said-build.ts";
 import { ARCHIVE_LAST_FIRST, ARCHIVE_LAST_GUARD, ARCHIVE_LAST_LETTER_AFTER, ARCHIVE_LAST_LETTER_ANY,
   ARCHIVE_LAST_SAID_KEY, ARCHIVE_LAST_SLICE_BEFORE, ARCHIVE_LAST_SLICE_FIRST, ARCHIVE_LAST_TAIL } from "./reference/backfill/archive-last.ts";
-import { CC_THREADS_SQL } from "../src/store/rows.ts";
+import { AUTOMATED_PERSON, CC_THREADS_SQL } from "../src/store/rows.ts";
 import { LATEST_THREAD_ATTEMPT, LATEST_THREAD_SCOPE } from "./reference/backfill/latest-thread-index.ts";
 import { CARD_POST_AFTER, CARD_POST_BEFORE, CARD_POST_LATEST, CARD_POST_NEXT, CARD_POST_SAMPLE } from "./reference/backfill/card-post-index.ts";
 import { SESSION_COUNT_FIRST, SESSION_COUNT_NEXT, SESSION_COUNT_TOTAL, SESSION_COUNT_CONNECT, SESSION_COUNT_DISPLACED } from "./reference/backfill/session-counts.ts";
@@ -1162,6 +1162,40 @@ test("a database made before clients gains the column and a message keeps its ap
   open(path);
 });
 
+test("a database made before deferred_files metadata gains its columns, indexes, and upload_name backfill", () => {
+  const path = join(tempdir(), "ember.db");
+  const db = new DatabaseSync(path);
+  const old = SCHEMA.replace(
+    "  thumb_url TEXT,\n  width INTEGER,\n  height INTEGER,\n  upload_name TEXT,\n",
+    "",
+  );
+  assert.notEqual(old, SCHEMA);
+  db.exec(old);
+  assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('deferred_files') WHERE name = 'upload_name'").get(), undefined);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  db.exec(`INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at)
+             VALUES ('a', 'chat', 'all', 'claude', 'cc', '/w/a', 'tok-a', 1, 1);
+           INSERT INTO threads (id, surface, channel, thread_ts, created_at) VALUES (1, 'slack', 'C1', '1.1', 1);
+           INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'a', 'slack', 1);
+           INSERT INTO deferred_files (thread, n, file_id, name, size, url, ord, resolved_at)
+             VALUES (1, 1, 'F123', 'photo.png', 2048, 'https://files.example/photo.png', 0, NULL);`);
+  db.close();
+  const store = open(path);
+  const found = store.deferredFileForSession("a", "F123-photo.png");
+  assert.ok(found !== null, "backfilled deferred_files row should be found via deferred_files_by_upload_name");
+  assert.equal(found.file.id, "F123");
+  assert.equal(found.file.name, "photo.png");
+  assert.equal(found.file.uploadName, "F123-photo.png");
+  const idx = store.db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('deferred_files_by_upload_name', 'deferred_files_by_file_id') ORDER BY name")
+    .all()
+    .map((r) => String(r.name));
+  assert.deepEqual(idx, ["deferred_files_by_file_id", "deferred_files_by_upload_name"]);
+  store.close();
+  // Reopening an already-migrated DB stays idempotent.
+  open(path).close();
+});
+
 test("a widget's state is kept by session and path, its model told once until it changes", () => {
   const store = memory();
   session(store, "a");
@@ -1470,6 +1504,35 @@ test("an agent restates its card on its post: an edit with the same words and th
   assert.equal(store.pendingCard(thread.id)?.[1].vault.request, "r_1", "the post's card still asks: restating it decides nothing");
 });
 
+test("a turn nothing a person said started is AUTOMATED_PERSON's, not the last person who spoke; one going on with work is theirs", () => {
+  const store = memory();
+  session(store, "a");
+  const row = (id: string) => ({ ...(store.db.prepare("SELECT person, thread FROM turns WHERE id = ?").get(id) as any) });
+  // Alice's message starts turn 1; a job ending starts turn 2: Alice's work goes on no more, so it is no one's.
+  store.startTurnFor("t1", "a", "input", { profile: "cc", person: "alice@example.com", thread: 7 });
+  store.db.exec("UPDATE turns SET started_at = started_at - 4000 WHERE id = 't1'");
+  store.startTurnFor("t2", "a", "job", { profile: null, person: null, thread: null });
+  store.db.exec("UPDATE turns SET started_at = started_at - 3000 WHERE id = 't2'");
+  assert.deepEqual(row("t1"), { person: "alice@example.com", thread: 7 });
+  assert.deepEqual(row("t2"), { person: AUTOMATED_PERSON, thread: 7 }, "in Alice's chat, not on Alice");
+  // A watch or another agent's letter (input with no person) is too; a nudge after it goes on with it.
+  store.startTurnFor("t3", "a", "input", { profile: null, person: null, thread: null });
+  store.db.exec("UPDATE turns SET started_at = started_at - 2000 WHERE id = 't3'");
+  store.startTurn("t4", "a", "nudge");
+  store.db.exec("UPDATE turns SET started_at = started_at - 1000 WHERE id = 't4'");
+  assert.equal(row("t3").person, AUTOMATED_PERSON);
+  assert.equal(row("t4").person, AUTOMATED_PERSON);
+  // Bob's message: his; a resume after it goes on with his.
+  store.startTurnFor("t5", "a", "input", { profile: null, person: "bob@example.com", thread: 7 });
+  store.db.exec("UPDATE turns SET started_at = started_at - 500 WHERE id = 't5'");
+  store.startTurn("t6", "a", "resume");
+  assert.equal(row("t6").person, "bob@example.com");
+  // How usage reads them: each as said.
+  assert.deepEqual(store.usageTurns("a", 0, Number.MAX_SAFE_INTEGER).map((t) => [t.id, t.of.person]), [
+    ["t1", "alice@example.com"], ["t2", AUTOMATED_PERSON], ["t3", AUTOMATED_PERSON], ["t4", AUTOMATED_PERSON], ["t5", "bob@example.com"], ["t6", "bob@example.com"],
+  ]);
+});
+
 test("a turn nobody's message started goes on with the work of the one before; a wait stopped is aborted", () => {
   const store = memory();
   session(store, "a");
@@ -1493,6 +1556,16 @@ test("a turn nobody's message started goes on with the work of the one before; a
   assert.equal(store.toldNotes("a"), 3);
   const stats = store.sessionStats(null).get("a")!;
   assert.deepEqual([stats.turns, stats.lastTurn!.outcome], [2, "aborted"]);
+
+  // A session paused at its account's concurrency cap is also aborted by stopWait; unrelated failures stay failed.
+  store.startTurn("t3", "a", "input");
+  store.endTurn("t3", "failed", "other: session_cap", null, null);
+  assert.equal(store.stopWait("a"), true);
+  assert.deepEqual([store.lastTurn("a")!.outcome, store.lastTurn("a")!.detail], ["aborted", "other: stopped while waiting"]);
+  store.startTurn("t4", "a", "input");
+  store.endTurn("t4", "failed", "other: unexpected", null, null);
+  assert.equal(store.stopWait("a"), false, "unrelated failed turn is not aborted by stopWait");
+  assert.equal(store.lastTurn("a")!.outcome, "failed");
 });
 
 test("bindings tell both sessions; delivered can be taken back", () => {
@@ -1656,7 +1729,7 @@ test("jobs: started, said, ended and cleared", () => {
   store.jobEnded("j1", "exited", 0);
   assert.deepEqual(store.clearEndedJobs("a"), [["j1", "/w/a/j1.log"]]);
   assert.deepEqual(store.listJobs(null), []);
-  assert.deepEqual(h.changes.slice(-2), [{ type: "session", key: "a" }, { type: "jobRemoved", id: "j1", session: "a" }]);
+  assert.deepEqual(h.changes.slice(-3), [{ type: "session", key: "a" }, { type: "jobRemoved", id: "j1", session: "a" }, { type: "workload" }]);
   h.stop();
 });
 
@@ -1790,7 +1863,7 @@ test("what the station asks again and again is planned by an index, never a scan
   // turn, job or entry, never.
   const planned: [string, unknown[]][] = [
     [read.ORIGINAL_RUNTIME, ["a"]],
-    [ACTIVE_SESSIONS, [0]], [LIVE_SESSIONS, []], [ANY_RUNNING, []], [RUNNING_SESSIONS, []], [JOBS_RUNNING, []], [JOBS_UP, []], [JOB_AT_PORT, [5100]], [SESSION_JOBS, ["a"]],
+    [ACTIVE_SESSIONS, [0]], [LIVE_SESSIONS, []], [ANY_RUNNING, []], [RUNNING_SESSIONS, []], [IN_USE_SESSION_PATHS, []], [JOBS_RUNNING, []], [JOBS_UP, []], [JOB_AT_PORT, [5100]], [SESSION_JOBS, ["a"]],
     [HAS_SESSION_ACTIVE_WATCH, ["a"]], [RUNNING_WAIT_JOBS, ["a"]], [SESSION_THREAD_BY_ID, [1, "a"]],
     [LATEST_THREAD_ATTEMPT, ["a"]], [LATEST_THREAD_SCOPE, ["a"]],
     [THREAD_INSERT_IF_ABSENT, ["slack", "C", "1", null, null, 1, null]],
@@ -1950,11 +2023,14 @@ test("what the station asks again and again is planned by an index, never a scan
   assert.equal(stats.get("a")!.lastTurn?.kind, "input");
   // In use: shown, or at work though archived.
   assert.deepEqual(store.sessionsInUse().map((s) => s.key), ["a"]);
+  assert.deepEqual(store.inUseSessionPaths().map((s) => s.key), ["a"]);
   store.setRunning("b", true);
   assert.deepEqual(store.runningSessions().map((s) => s.key), ["b"]);
   assert.deepEqual(store.sessionsInUse().map((s) => s.key), ["a", "b"]);
+  assert.deepEqual(store.inUseSessionPaths().map((s) => s.key), ["a", "b"]);
   store.setRunning("a", true);
   assert.deepEqual(store.sessionsInUse().map((s) => s.key).sort(), ["a", "b"], "each once");
+  assert.deepEqual(store.inUseSessionPaths().map((s) => s.key).sort(), ["a", "b"], "each once");
   // The session that went on with a runtime's session: by its current one, or one it ran in before.
   store.setRuntimeSessionId("a", "r2");
   store.ranIn("b", "r1", null);
@@ -1962,6 +2038,46 @@ test("what the station asks again and again is planned by an index, never a scan
   assert.equal(store.sessionOfRuntime("claude", "r1")?.key, "b");
   assert.equal(store.sessionOfRuntime("codex", "r1"), null, "another runtime's");
   assert.equal(store.sessionOfRuntime("claude", "r9"), null);
+});
+
+test("inUseSessionPaths caches across reads, retains identity across unrelated writes, and invalidates on local or cross-connection session changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "store-inuse-"));
+  const dbPath = join(dir, "stillfail.db");
+  const store = Store.open(dbPath);
+  const ext = new DatabaseSync(dbPath);
+  try {
+    session(store, "a");
+    session(store, "b");
+    store.setArchived("b", true, MANUAL);
+
+    const first = store.inUseSessionPaths();
+    assert.deepEqual(first.map((s) => s.key), ["a"]);
+    assert.equal(store.inUseSessionPaths(), first, "unchanged DB returns cached array reference");
+
+    // Unrelated write bumps total_changes() but preserves array identity when in-use paths are unchanged.
+    store.insertJob({
+      id: "j1", sessionKey: "a", name: "n", command: "true", cwd: "/tmp",
+      port: null, watch: false, token: "jt1", state: "running", pgid: 1, exitCode: null,
+      startedAt: 1, endedAt: null, restarts: 0, log: "/tmp/j1.log",
+    });
+    assert.equal(store.inUseSessionPaths(), first, "unrelated write preserves reference equality");
+
+    // Local session mutation invalidates immediately.
+    store.setRunning("b", true);
+    const second = store.inUseSessionPaths();
+    assert.notEqual(second, first);
+    assert.deepEqual(second.map((s) => s.key).sort(), ["a", "b"]);
+
+    // Cross-connection mutation (as in --sessions actor_store) bumps PRAGMA data_version and invalidates immediately.
+    ext.prepare("UPDATE sessions SET running = 0 WHERE key = ?").run("b");
+    const third = store.inUseSessionPaths();
+    assert.notEqual(third, second);
+    assert.deepEqual(third.map((s) => s.key), ["a"]);
+  } finally {
+    ext.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("what is told as chats change is planned by the size of what it finds, not by a chat's or a session's history", () => {
@@ -2377,4 +2493,42 @@ test("jobsEnds reads state and endedAt from job_ends alone, by its key, leaving 
   });
   assert.deepEqual(ids, ["run1", "fail1", "missing", "done1", "run1"]);
   assert.deepEqual(store.jobsEnds(["done1"]), { done1: { state: "exited", endedAt: 2500 } });
+});
+
+test("unreadCount and messageCount use covering index entries_said and skip letters and edits", () => {
+  const store = memory();
+  const unreadPlan = (store.db.prepare(`EXPLAIN QUERY PLAN ${UNREAD_COUNT}`).all(1, 0, '["me@x"]') as { detail: string }[])
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(unreadPlan, /USING COVERING INDEX entries_said/);
+  assert.doesNotMatch(unreadPlan, /sqlite_autoindex_entries_1/);
+
+  const messagePlan = (store.db.prepare(`EXPLAIN QUERY PLAN ${MESSAGE_COUNT}`).all(1) as { detail: string }[])
+    .map((r) => r.detail)
+    .join(" | ");
+  assert.match(messagePlan, /USING COVERING INDEX entries_said/);
+  assert.doesNotMatch(messagePlan, /sqlite_autoindex_entries_1/);
+
+  session(store, "a");
+  const thread = store.openThread("slack:T1", "C1", "9.1", null, null);
+  store.joinThread(thread.id, "a", "ds");
+  say(store, thread.id, "9.2", "person", "me@x", "first");
+  say(store, thread.id, "9.3", "agent", "a", "reply");
+  say(store, thread.id, "9.4", "person", "you@x", "follow-up");
+  store.editMessage("slack:T1", "C1", "9.1", "9.3", "reply, edited");
+  store.insertMessage({
+    ...newMessage(thread.id, "9.5", "agent", "peer", "From peer: note"),
+    letter: { way: "in", title: "peer", link: null },
+  });
+  store.insertLetter({ thread: thread.id, ts: "9.6", authorKind: "agent", author: "peer", text: "From peer: apart", letter: { way: "in", title: "peer", link: null } });
+  const legacySql = `SELECT COUNT(*) AS c FROM entries WHERE thread = ? AND n > ? AND kind = 'message'
+    AND NOT (author_kind = 'person' AND author IN (SELECT value FROM json_each(?))) AND NOT (letter IS NOT NULL)`;
+  assert.deepEqual(store.slackIdentities(""), []);
+  const oldMessageCount = (store.db.prepare(legacySql).get(thread.id, -1, '[""]') as { c: number }).c;
+  const oldUnreadMe = (store.db.prepare(legacySql).get(thread.id, 0, '["me@x"]') as { c: number }).c;
+  assert.equal(store.messageCount(thread.id), 3, "counts everyone's non-letter messages, excluding edits and letters");
+  assert.equal(store.messageCount(thread.id), oldMessageCount, "matches the previous messageCount query on the same data");
+  assert.equal(store.unreadCount("me@x", thread.id), 2, "skips the viewer's own, edits, and letters");
+  assert.equal(store.unreadCount("me@x", thread.id), oldUnreadMe, "matches the previous unreadCount query on the same data");
+  assert.equal(store.unreadCount("you@x", thread.id), 2);
 });

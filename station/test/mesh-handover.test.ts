@@ -8,7 +8,7 @@ import { Clock, Effect, Fiber, Layer, Stream, SubscriptionRef } from "effect";
 import { MeshLive } from "../src/mesh/mesh.ts";
 import { StationKey } from "../src/cloud/key.ts";
 import { Net } from "../src/jobs/load.ts";
-import { AdminApi, ControlPlane, Events, Key, MeshNative, MeshSide, Own, Parts, Paths, Peers, Previous, ReaderConfig, RigSide, ScreenRegistry, StationConfig, Store, Up } from "../src/services.ts";
+import { AdminApi, ControlPlane, Events, Key, MeshNative, MeshSide, Own, Parts, Paths, Peers, Previous, RigSide, ScreenRegistry, StationConfig, Store, Up } from "../src/services.ts";
 import type { Endpoint, Mesh } from "../src/mesh/native.ts";
 import { ALPN } from "../src/mesh/serve.ts";
 import { hearLines, type Line } from "../src/ops/log.ts";
@@ -55,7 +55,6 @@ function startup(t: TestContext, bindAddr: string | undefined, congestion?: "cub
     Layer.succeed(Parts)(new StationParts()),
     Layer.succeed(Paths)({ data: "", app: "" }),
     Layer.succeed(StationConfig)({ raw: () => ({ network: { congestion } }), listen: () => () => {} } as never),
-    Layer.succeed(ReaderConfig)(() => undefined),
     Layer.succeed(ControlPlane)({
       state: cloud,
       changes: Stream.never,
@@ -179,12 +178,12 @@ test("stopping the station during mesh backoff does not bind it again", async (t
   }
 });
 
-test("the mesh starts with its saved controller, cubic when no choice was made", async (t) => {
+test("the mesh starts with its saved controller, bbr when no choice was made", async (t) => {
   for (const choice of [undefined, "bbr", "cubic"] as const) {
     const s = startup(t, undefined, choice);
     try {
       await given(s.accepting.promise, "mesh accepts connections");
-      assert.equal(s.congestion(), choice ?? "cubic");
+      assert.equal(s.congestion(), choice ?? "bbr");
     } finally { await Effect.runPromise(Fiber.interrupt(s.running)); }
   }
 });

@@ -4,23 +4,26 @@
 // checks against, then the newest); its devices let in by their own proof alone; a secret to keep for someone whose own
 // lock is not heard here yet waiting, sealed to their device as it comes; turned down from their app before any vault.
 import assert from "node:assert/strict";
-import { createPublicKey, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { type Entry, LockRefusal, admit, endpointBytes, entryHash, genesis as makeGenesis, memberWithEmail, signedBytes as lockBytes } from "../../shared/lock.ts";
+import { type Entry, LockRefusal, admit, deviceEntriesFor, endpointBytes, entryHash, genesis as makeGenesis, memberWithEmail, signedBytes as lockBytes, stateWord } from "../../shared/lock.ts";
+import { signedBytes as rigSignedBytes } from "../../client/core-ts/src/rig-form.ts";
+import { addRefusal } from "../src/rigs/adds.ts";
 import { personalVaultChains, personalVaultLock } from "../src/cloud/vault-lock.ts";
 import { Cloud, personChainsOf, seenDevicesOf, writeState } from "../src/cloud/state.ts";
 import { routes as requestRoutes } from "../src/api/routes/vault-requests.ts";
 import { routes as vaultRoutes } from "../src/api/routes/vault.ts";
-import { type BoxCert, type Grant, type Item, type Sig, type Vault, TAG, certOk, grantContext, keyContext, newBoxPair, openSeal, saveContext, seal, signedBytes } from "../src/vault/crypto.ts";
+import { type BoxCert, type Deny, type Grant, type Item, type Sig, type Vault, TAG, certOk, grantContext, keyContext, newBoxPair, openSeal, saveContext, seal, signedBytes, vaultOk } from "../src/vault/crypto.ts";
 import { PlainStore } from "../src/vault/plain.ts";
 import { Secrets } from "../src/vault/secrets.ts";
 import { VaultStore } from "../src/vault/store.ts";
 import { vaultTools } from "../src/vault/tool.ts";
 import { STILLFAIL_SURFACE } from "../src/store/store.ts";
+import { bring, handover, station as movedStation, world as movedWorld } from "./lock-moved-world.ts";
 import { withoutUseReader } from "./vault-no-reader.ts";
 
 const WS = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -548,4 +551,631 @@ test("non-security mode PUT /vault/vaults: owner/admin creates & copies workspac
   } as never, []);
   assert.equal(safeRes.status, 400);
   assert.match(JSON.parse(String(safeRes.body)).error, /member carol is not in the lock/);
+});
+
+test("FB-85: non-security mode personalVaultLock scopes chains to the workspace so another workspace's account on the same device cannot overwrite the signer", async () => {
+  const WS_B = "01HYYYYYYYYYYYYYYYYYYYYYYY";
+  const data = mkdtempSync(join(tmpdir(), "vault-lock-fb85-"));
+  const hDir = mkdtempSync(join(tmpdir(), "vault-fb85-run-"));
+  try {
+    writeState(data, {
+      origin: "https://stillfail.test", station: "st", workspace: WS, workspace_name: "W-A", name: "studio",
+      relay_url: "", relay_urls: [], grant_keys: { keys: [] }, peers: [], revocations: [],
+      joined: [{ workspace: WS_B, workspace_name: "W-B", name: "studio", peers: [], revocations: [] }],
+    } as never);
+    const c = new Cloud(data, false);
+    // Two accounts signed in on the same desktop app: identical device base id and signing key.
+    const sharedBase = ed();
+    const sharedSigner = ed();
+    const makeOnShared = (sub: string, at: number) => {
+      const logKey = ed();
+      const box = newBoxPair();
+      const e = { v: 1, ws: `person:${sub}`, seq: 0, prev: null, at, kind: "genesis", body: { sub, device: { key: logKey.id, id: sharedBase.hex, label: "MacBook Pro", sign_key: sharedSigner.id } } } as Omit<Entry, "sig">;
+      const chain = [{ ...e, sig: { key: logKey.id, alg: "Ed25519" as const, sig: logKey.sign(lockBytes(entryHash(e as Entry))) } } as Entry];
+      return { sub, log: logKey, base: sharedBase, signer: sharedSigner, box, chain, genesis: entryHash(chain[0]!), cert: (ws: string, boxAt = at): BoxCert => signed({ v: 1 as const, ws, device: sharedBase.hex, box: box.pub, at: boxAt }, TAG.box, sharedSigner) };
+    };
+    const accountA = makeOnShared("account-a", 1000);
+    const accountB = makeOnShared("account-b", 2000);
+    // Account A heard in WS, Account B written later in WS_B.
+    personChainsOf(c).keep(accountA.genesis, accountA.chain, WS);
+    personChainsOf(c).keep(accountB.genesis, accountB.chain, WS_B);
+    seenDevicesOf(c).saw(1000, { workspace: WS, sub: "account-a", email: "a@x.com", role: "owner" }, sharedBase.hex, sharedBase.hex, { kind: "app" });
+    seenDevicesOf(c).saw(2000, { workspace: WS_B, sub: "account-b", email: "b@x.com", role: "owner" }, sharedBase.hex, sharedBase.hex, { kind: "app" });
+
+    const lockA = c.vaultLock(WS)!;
+    assert.equal(lockA.devices.get(sharedBase.hex)?.sub, "account-a", "WS must keep account-a as the shared device owner");
+    assert.equal(lockA.members.has("account-b"), false, "WS lock must not include WS_B member account-b");
+    assert.equal(lockA.persons.has("account-b"), false);
+    assert.deepEqual(Object.keys(c.vaultChains(WS)), ["account-a"], "GET /vault/boxes chains in WS must not leak WS_B");
+
+    const lockB = c.vaultLock(WS_B)!;
+    assert.equal(lockB.devices.get(sharedBase.hex)?.sub, "account-b", "WS_B must keep account-b as the shared device owner");
+    assert.equal(lockB.members.has("account-a"), false, "WS_B lock must not include WS member account-a");
+    assert.deepEqual(Object.keys(c.vaultChains(WS_B)), ["account-b"]);
+
+    // End-to-end grant approval in WS signed by the shared desktop key succeeds (previously failed with
+    // "a grant is signed by a vault member's device in the lock").
+    const db = new DatabaseSync(":memory:");
+    const vaults = new VaultStore(db);
+    const plain = new PlainStore(db);
+    const hub = {
+      store: {
+        getSession: (k: string) => (k === "s-a" ? { key: "s-a", ws: null, workspace: hDir, archivedAt: null } : null),
+        starter: () => "a@x.com",
+        participants: (k: string) => new Map(k === "s-a" ? [["s-a", ["a@x.com"]]] : []),
+        latestThread: () => ({ connect: "c", thread: { id: 1, channel: "CHAT", threadTs: "1.0", surface: STILLFAIL_SURFACE } }),
+        sessionThreadById: () => ({ connect: "c", thread: { id: 1, channel: "CHAT", threadTs: "1.0", surface: STILLFAIL_SURFACE } }),
+        withdrawCard: () => true,
+        restateCard: () => true,
+        insertMessage: () => [1],
+        pendingCardHeader: () => null,
+        subscribe: () => () => {},
+      },
+      chat: () => ({ post: async () => "1" }),
+      shared: () => {},
+      notify: () => {},
+    };
+    const getLock = (ws: string) => c.vaultLock(ws, heldBy(vaults))!;
+    const secrets = new Secrets({ db: withoutUseReader(db), vaults, plain, home: () => WS, hub: hub as never, data: hDir, lock: (ws) => getLock(ws ?? WS), now: () => 1_000_000 });
+    const itemId = "i_01HZZZZZZZZZZZZZZZZZZZZZAA";
+    const vaultA: Vault = signed(
+      { v: 1 as const, ws: WS, id: VAULT, seq: 0, owner: "account-a", name: "Personal", members: ["account-a"], epoch: 0, keys: [{ cert: accountA.cert(WS), wrapped: seal(accountA.box.pub, fill(3), keyContext(WS, VAULT, 0)) }], at: 1000 },
+      TAG.vault, sharedSigner,
+    );
+    const itemA: Item = signed(
+      { v: 1 as const, ws: WS, vault: VAULT, id: itemId, version: 0, epoch: 0, ct: "A".repeat(48), listing: { name: "Router Password", kind: "login" as const, modes: ["env" as const], hosts: [] }, at: 1000 },
+      TAG.item, sharedSigner,
+    );
+    vaults.putBox(accountA.cert(WS));
+    vaults.putVault(vaultA);
+    vaults.putItem(itemA);
+
+    await secrets.ask("s-a", { item: itemId, reason: "check qos", command: "python3 check.py" });
+    const [req] = secrets.pending(WS, getLock(WS), { sub: "account-a", email: "a@x.com" });
+    assert.ok(req !== undefined && req.box !== "");
+    const grant: Grant = signed(
+      { v: 1 as const, ws: WS, request: req.id, vault: VAULT, item: itemId, mode: "env" as const, hosts: [], scope: "hour" as const, timeout: { kind: "idle" as const, seconds: 3600 }, exp: 1000 + 3600, secret: seal(req.box, Buffer.from(JSON.stringify({ kind: "login", name: "Router Password", fields: { password: "pw" } })), grantContext(WS, req.id)), at: 1000 },
+      TAG.grant, sharedSigner,
+    );
+    const postGrant = requestRoutes({ secrets, plain, lock: (ws) => getLock(ws) }).find((x) => x.method === "POST" && x.pattern.test("/vault/grants"))!;
+    const ans = await postGrant.handle({ method: "POST", path: "/vault/grants", query: [], headers: {}, body: Buffer.from(JSON.stringify(grant)), viewer: { sub: "account-a", email: "a@x.com", workspace: WS, device: sharedBase.hex }, lang: "en" } as never, []);
+    assert.equal(ans.status, 200, `expected grant approval in WS to succeed, got ${ans.status}: ${ans.body}`);
+    await secrets.close();
+
+    // Cache invalidation: a chain first heard only in WS_B becomes visible in WS once newly heard in WS.
+    const carol = person("carol", 3000);
+    personChainsOf(c).keep(carol.genesis, carol.chain, WS_B);
+    const beforeHeard = c.vaultLock(WS)!;
+    assert.equal(beforeHeard.persons.has("carol"), false);
+    const verBefore = personChainsOf(c).version();
+    personChainsOf(c).keep(carol.genesis, carol.chain, WS);
+    assert.ok(personChainsOf(c).version() > verBefore, "hearing an existing chain in a new workspace must bump version");
+    const afterHeard = c.vaultLock(WS)!;
+    assert.notEqual(afterHeard, beforeHeard);
+    assert.equal(afterHeard.devices.get(carol.base.hex)?.sub, "carol");
+
+    // Same member in both workspaces: a member known in WS via seenDevices still gets their chain even if heard only in WS_B.
+    const dave = person("dave", 4000);
+    personChainsOf(c).keep(dave.genesis, dave.chain, WS_B);
+    assert.equal(c.vaultLock(WS)!.persons.has("dave"), false);
+    seenDevicesOf(c).remember(WS, "dave", "dave@x.com", "member");
+    assert.equal(c.vaultLock(WS)!.devices.get(dave.base.hex)?.sub, "dave");
+
+    await Promise.all([personChainsOf(c).written(), seenDevicesOf(c).written()]);
+    c.close();
+  } finally {
+    rmSync(data, { recursive: true, force: true });
+    rmSync(hDir, { recursive: true, force: true });
+  }
+});
+
+test("personalVaultLock preserves sign_key across duplicate device ids of the same person and does not bleed signKeys across different accounts", () => {
+  // Same person with two entries sharing one base device id: first sets sign_key, second omits sign_key.
+  const base = ed();
+  const log1 = ed(), log2 = ed(), signer1 = ed();
+  const e0 = { v: 1, ws: "person:alice", seq: 0, prev: null, at: 1000, kind: "genesis", body: { sub: "alice", device: { key: log1.id, id: base.hex, label: "Mac", sign_key: signer1.id } } } as Omit<Entry, "sig">;
+  const s0 = { ...e0, sig: { key: log1.id, alg: "Ed25519" as const, sig: log1.sign(lockBytes(entryHash(e0 as Entry))) } } as Entry;
+  const e1 = { v: 1, ws: "person:alice", seq: 1, prev: entryHash(s0), at: 1001, kind: "device", body: { key: log2.id, id: base.hex, label: "Mac" } } as Omit<Entry, "sig">;
+  const s1 = { ...e1, sig: { key: log1.id, alg: "Ed25519" as const, sig: log1.sign(lockBytes(entryHash(e1 as Entry))) } } as Entry;
+  const aliceDup = { genesis: entryHash(s0), chain: [s0, s1] };
+
+  const sSame = {
+    chains: { version: () => 0, every: () => [[aliceDup.genesis, aliceDup.chain]] as [string, unknown[]][] },
+    members: { version: () => 0, members: () => new Map([["alice", "alice@x.com"]]) },
+  };
+  const lockSame = personalVaultLock({}, WS, sSame);
+  assert.equal(lockSame.devices.get(base.hex)?.sign_key, signer1.id);
+  assert.deepEqual(lockSame.signKeys.get(base.hex), [signer1.id]);
+
+  // Two distinct members in the same workspace sharing one base device id: signKeys must not mix accounts.
+  const signer2 = ed(), logB = ed();
+  const b0 = { v: 1, ws: "person:bob", seq: 0, prev: null, at: 1002, kind: "genesis", body: { sub: "bob", device: { key: logB.id, id: base.hex, label: "Mac", sign_key: signer2.id } } } as Omit<Entry, "sig">;
+  const sb0 = { ...b0, sig: { key: logB.id, alg: "Ed25519" as const, sig: logB.sign(lockBytes(entryHash(b0 as Entry))) } } as Entry;
+  const sTwo = {
+    chains: { version: () => 0, every: () => [[aliceDup.genesis, aliceDup.chain], [entryHash(sb0), [sb0]]] as [string, unknown[]][] },
+    members: { version: () => 0, members: () => new Map([["alice", "alice@x.com"], ["bob", "bob@x.com"]]) },
+  };
+  const lockTwo = personalVaultLock({}, WS, sTwo);
+  const entries = deviceEntriesFor(lockTwo, base.hex);
+  assert.equal(entries.length, 2, "both alice and bob must be retained without overwriting each other");
+  assert.deepEqual(entries.find((e) => e.device.sub === "alice")?.signKeys, [signer1.id]);
+  assert.deepEqual(entries.find((e) => e.device.sub === "bob")?.signKeys, [signer2.id]);
+});
+
+test("non-security mode allows an owner/member's untrusted app device to deny pending save and use requests even after their personal lock exists elsewhere, while keeping security mode strict", async () => {
+  const aliceOffice = person("alice");
+  const bob = person("bob");
+  const s = sources([aliceOffice, bob], { alice: "alice@x.com", bob: "bob@x.com" });
+  const owner = {};
+  const lock = () => personalVaultLock(owner, WS, s, heldBy(h.vaults));
+  const h = harness(lock);
+  try {
+    // Alice already has her personal lock + personal vault on her office computer.
+    const vid = "v_01ARZ3NDEKTSV4RRFFQ69G5V99";
+    const key = fill(7);
+    const v: Vault = signed(
+      {
+        v: 1 as const, ws: WS, id: vid, seq: 0, owner: "alice", name: "Personal",
+        members: ["alice"], epoch: 0,
+        keys: [{ cert: aliceOffice.cert(), wrapped: seal(aliceOffice.box.pub, key, keyContext(WS, vid, 0)) }],
+        at: 1000,
+      },
+      TAG.vault, aliceOffice.signer,
+    );
+    h.vaults.putBox(aliceOffice.cert());
+    h.vaults.putVault(v);
+    const item = signed(
+      {
+        v: 1 as const, ws: WS, vault: vid, id: "i_01ARZ3NDEKTSV4RRFFQ69G5I99", version: 0, epoch: 0,
+        ct: "deadbeef", listing: { name: "API Token", kind: "token" as const, modes: ["env" as const], hosts: [] }, at: 1000,
+      },
+      TAG.item, aliceOffice.signer,
+    );
+    h.vaults.putItem(item);
+
+    // 1. Agent posts a secret_save request while Alice is on an unenrolled home device (`homeKey` not in lock).
+    void h.secrets.save("s1", { name: "Home Token", kind: "token", reason: "need", cwd: h.dir });
+    await tick();
+    const [saveReq] = h.secrets.pending(WS, lock(), { sub: "alice", email: "alice@x.com" });
+    assert.ok(saveReq);
+    const homeKey = ed();
+    const route = requestRoutes({ secrets: h.secrets, plain: h.plain, lock })
+      .find((x) => x.method === "POST" && x.pattern.test("/vault/denials"))!;
+    const sendDeny = (denyBody: Deny, sub: string, email: string) =>
+      route.handle({
+        method: "POST", path: "/vault/denials", query: [], headers: {},
+        body: Buffer.from(JSON.stringify(denyBody)),
+        viewer: { sub, email, workspace: WS, device: homeKey.hex }, lang: "en",
+      } as never, []);
+
+    const homeSaveDeny = signed({ v: 1 as const, ws: WS, request: saveReq.id, at: 1001 }, TAG.deny, homeKey);
+    const bobSignedSaveDeny = signed({ v: 1 as const, ws: WS, request: saveReq.id, at: 1001 }, TAG.deny, bob.signer);
+    // Another member cannot deny Alice's save request.
+    assert.equal((await sendDeny(homeSaveDeny, "bob", "bob@x.com")).status, 409);
+    // Alice cannot submit a denial signed by Bob's lock key.
+    assert.equal((await sendDeny(bobSignedSaveDeny, "alice", "alice@x.com")).status, 409);
+    // Alice's unenrolled home app device CAN deny her save request.
+    assert.equal((await sendDeny(homeSaveDeny, "alice", "alice@x.com")).status, 200);
+    assert.deepEqual(h.secrets.pending(WS, lock(), { sub: "alice", email: "alice@x.com" }), []);
+
+    // 2. Agent posts a secret_use request for Alice's personal vault; Alice's unenrolled home device can deny it too.
+    void h.secrets.ask("s1", { item: item.id, mode: "env", reason: "use" });
+    await tick();
+    const [useReq] = h.secrets.pending(WS, lock(), { sub: "alice", email: "alice@x.com" });
+    assert.ok(useReq);
+    const homeUseDeny = signed({ v: 1 as const, ws: WS, request: useReq.id, at: 1002 }, TAG.deny, homeKey);
+    const bobSignedUseDeny = signed({ v: 1 as const, ws: WS, request: useReq.id, at: 1002 }, TAG.deny, bob.signer);
+    // Non-member Bob cannot deny; Alice with Bob's non-member lock key cannot deny.
+    assert.equal((await sendDeny(homeUseDeny, "bob", "bob@x.com")).status, 409);
+    assert.equal((await sendDeny(bobSignedUseDeny, "alice", "alice@x.com")).status, 409);
+    // Alice's unenrolled home device succeeds.
+    assert.equal((await sendDeny(homeUseDeny, "alice", "alice@x.com")).status, 200);
+    assert.deepEqual(h.secrets.pending(WS, lock(), { sub: "alice", email: "alice@x.com" }), []);
+
+    // 2b. An ownerless ownerOnly request (e.g., browse with empty owner) cannot be denied even if viewer email is empty.
+    const ownerlessId = "r_01ARZ3NDEKTSV4RRFFQ69G5OL";
+    const ownerlessBody = JSON.stringify({
+      v: 1, ws: WS, id: ownerlessId, session: "s1", vault: "", item: "",
+      mode: "env", hosts: [], reason: "list", box: "", at: 1002, status: "pending",
+      owner: "", browse: {},
+    });
+    h.db.prepare("INSERT INTO vault_requests (ws, id, session, status, body, thread, card_ts) VALUES (?, ?, ?, ?, ?, NULL, NULL)")
+      .run(WS, ownerlessId, "s1", "pending", ownerlessBody);
+    const ownerlessDeny = signed({ v: 1 as const, ws: WS, request: ownerlessId, at: 1002 }, TAG.deny, homeKey);
+    assert.equal((await sendDeny(ownerlessDeny, "alice", "")).status, 409);
+    assert.equal((await sendDeny(ownerlessDeny, "alice", "alice@x.com")).status, 409);
+    assert.match(h.secrets.deny(lock(), "alice", ownerlessDeny, "")!, /only the person it is kept for decides it/);
+    h.db.prepare("DELETE FROM vault_requests WHERE ws = ? AND id = ?").run(WS, ownerlessId);
+
+    // 3. In security mode (genesis !== ""), an unenrolled device is STILL strictly rejected for both save and use.
+    const gEntry: Omit<Entry, "sig"> = {
+      v: 1, ws: WS, seq: 0, prev: null, at: 1000, kind: "genesis",
+      body: {
+        ws: WS, owner: "alice", origins: ["https://app.still.fail"], rp_id: "still.fail", cloud_keys: { keys: [] },
+        members: [{ sub: "alice", email: "alice@x.com", role: "owner" }],
+        devices: [{ id: aliceOffice.base.hex, sub: "alice", kind: "app", label: "office", sign_key: aliceOffice.signer.id }],
+        passkeys: [], stations: [], gateways: [],
+      },
+    };
+    const safeLock = makeGenesis({ ...gEntry, sig: { key: aliceOffice.signer.id, alg: "Ed25519", sig: aliceOffice.signer.sign(lockBytes(entryHash(gEntry as Entry))) } });
+    assert.notEqual(safeLock.genesis, "");
+    void h.secrets.save("s1", { name: "Safe Token", kind: "token", reason: "need", cwd: h.dir });
+    await tick();
+    const [safeSaveReq] = h.secrets.pending(WS, safeLock, { sub: "alice", email: "alice@x.com" });
+    assert.ok(safeSaveReq);
+    const safeHomeDeny = signed({ v: 1 as const, ws: WS, request: safeSaveReq.id, at: 1003 }, TAG.deny, homeKey);
+    assert.match(h.secrets.deny(safeLock, "alice", safeHomeDeny, "alice@x.com")!, /one of their devices in the lock/);
+  } finally {
+    rmSync(h.dir, { recursive: true, force: true });
+  }
+});
+
+test("cross-member device id and sign_key spoofing on person:bob never DoS Alice in non-safe mode (both orders) or moved state4", async () => {
+  const alice = person("alice", 1000);
+  // Malicious Bob copies Alice's public mesh device id onto his genesis AND copies Alice's public sign_key onto another device of his.
+  const bobLog1 = ed(), bobLog2 = ed(), bobBase2 = ed(), bobSigner = ed();
+  const b0: Omit<Entry, "sig"> = {
+    v: 1, ws: "person:bob", seq: 0, prev: null, at: 1001, kind: "genesis",
+    body: { sub: "bob", device: { key: bobLog1.id, id: alice.base.hex, label: "spoof-id", sign_key: bobSigner.id } },
+  };
+  const b0Signed = { ...b0, sig: { key: bobLog1.id, alg: "Ed25519" as const, sig: bobLog1.sign(lockBytes(entryHash(b0 as Entry))) } } as Entry;
+  const b1: Omit<Entry, "sig"> = {
+    v: 1, ws: "person:bob", seq: 1, prev: entryHash(b0Signed), at: 1002, kind: "device",
+    body: { key: bobLog2.id, id: bobBase2.hex, label: "spoof-sign-key", sign_key: alice.signer.id },
+  };
+  const b1Signed = { ...b1, sig: { key: bobLog1.id, alg: "Ed25519" as const, sig: bobLog1.sign(lockBytes(entryHash(b1 as Entry))) } } as Entry;
+  const bobSpoof: Person = {
+    sub: "bob", log: bobLog1, base: bobBase2, signer: bobSigner, box: newBoxPair(),
+    chain: [b0Signed, b1Signed], genesis: entryHash(b0Signed),
+    cert: (boxAt = 1000): BoxCert => signed({ v: 1 as const, ws: WS, device: alice.base.hex, box: newBoxPair().pub, at: boxAt }, TAG.box, bobSigner),
+  };
+
+  for (const order of [[alice, bobSpoof], [bobSpoof, alice]]) {
+    const s = sources(order, { alice: "alice@x.com", bob: "bob@x.com" });
+    const owner = {};
+    const db = new DatabaseSync(":memory:");
+    const vaults = new VaultStore(db);
+    const getLock = () => personalVaultLock(owner, WS, s, heldBy(vaults));
+    const lock = getLock();
+
+    // 1. Alice is still admitted on her device id; Bob cannot admit as Alice's endpoint without Alice's mesh key,
+    //    and Bob's spoofed entry on person:bob never kicks Alice out.
+    const admittedAlice = admit(lock, { sub: "alice", endpoint: alice.base.hex }, 2000);
+    assert.equal(admittedAlice.device.sub, "alice");
+    assert.equal(admittedAlice.device.id, alice.base.hex);
+    assert.equal(admittedAlice.device.sign_key, alice.signer.id);
+
+    // 2. Alice publishes her BoxCert via PUT /vault/boxes and reads it back via GET /vault/boxes.
+    const routes = vaultRoutes({ vaults, lock: () => getLock() });
+    const putBox = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/boxes"))!;
+    const getBoxes = routes.find((r) => r.method === "GET" && r.pattern.test("/vault/boxes"))!;
+    const putVault = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/vaults"))!;
+    const putItem = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/items"))!;
+    const putAsk = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/asks"))!;
+    const getAsks = routes.find((r) => r.method === "GET" && r.pattern.test("/vault/asks"))!;
+
+    const aliceCert = alice.cert(1010);
+    const aliceViewer = { sub: "alice", email: "alice@x.com", workspace: WS, device: alice.base.hex, role: "owner" };
+    const bobViewer = { sub: "bob", email: "bob@x.com", workspace: WS, device: bobBase2.hex, role: "member" };
+    assert.equal((await putBox.handle({ method: "PUT", path: "/vault/boxes", query: [], headers: {}, body: Buffer.from(JSON.stringify(aliceCert)), viewer: aliceViewer, lang: "en" } as never, [])).status, 200);
+    // Bob cannot overwrite Alice's box cert using bobBase2 as his mesh identity.
+    assert.equal((await putBox.handle({ method: "PUT", path: "/vault/boxes", query: [], headers: {}, body: Buffer.from(JSON.stringify(bobSpoof.cert(9999))), viewer: bobViewer, lang: "en" } as never, [])).status, 403);
+    const boxesAns = await getBoxes.handle({ method: "GET", path: "/vault/boxes", query: [], headers: {}, body: Buffer.alloc(0), viewer: aliceViewer, lang: "en" } as never, []);
+    assert.equal(boxesAns.status, 200);
+    assert.equal(JSON.parse(String(boxesAns.body)).boxes.length, 1);
+
+    // 3. Alice creates her personal vault and writes an item despite Bob claiming both alice.base.hex AND alice.signer.id.
+    const dek = fill(7);
+    const v0: Vault = signed({
+      v: 1 as const, ws: WS, id: VAULT, seq: 0, owner: "alice", name: "Personal", members: ["alice"], epoch: 0,
+      keys: [{ cert: aliceCert, wrapped: seal(alice.box.pub, dek, keyContext(WS, VAULT, 0)) }], at: 1020,
+    }, TAG.vault, alice.signer);
+    assert.equal((await putVault.handle({ method: "PUT", path: "/vault/vaults", query: [], headers: {}, body: Buffer.from(JSON.stringify(v0)), viewer: aliceViewer, lang: "en" } as never, [])).status, 200);
+
+    const i0: Item = signed({
+      v: 1 as const, ws: WS, vault: VAULT, id: "i_01HZZZZZZZZZZZZZZZZZZZZZZZ", version: 0, epoch: 0,
+      ct: "B".repeat(48), listing: { name: "API", kind: "token" as const, modes: ["env" as const], hosts: [] }, at: 1021,
+    }, TAG.item, alice.signer);
+    assert.equal((await putItem.handle({ method: "PUT", path: "/vault/items", query: [], headers: {}, body: Buffer.from(JSON.stringify(i0)), viewer: aliceViewer, lang: "en" } as never, [])).status, 200);
+
+    // 4. Alice's KeyAsk for a fresh box key passes PUT/GET /vault/asks.
+    const freshBox = newBoxPair();
+    const ask = signed({ v: 1 as const, ws: WS, vault: VAULT, device: alice.base.hex, box: freshBox.pub, at: 1022 }, TAG.ask, alice.signer);
+    assert.equal((await putAsk.handle({ method: "PUT", path: "/vault/asks", query: [], headers: {}, body: Buffer.from(JSON.stringify(ask)), viewer: aliceViewer, lang: "en" } as never, [])).status, 200);
+    const asksAns = await getAsks.handle({ method: "GET", path: "/vault/asks", query: [], headers: {}, body: Buffer.alloc(0), viewer: aliceViewer, lang: "en" } as never, []);
+    assert.equal(asksAns.status, 200);
+    assert.equal(JSON.parse(String(asksAns.body)).asks.length, 1);
+
+    // 5. Alice's secret_save seals to Alice's device and Alice's Grant/Deny succeed even with Bob claiming alice.signer.id.
+    const h = harness(() => getLock());
+    try {
+      h.vaults.putBox(aliceCert);
+      h.vaults.putVault(v0);
+      h.vaults.putItem(i0);
+      void h.secrets.save("s1", { name: "Tok", kind: "token", reason: "need", value: "sec", cwd: h.dir });
+      await tick();
+      const [saveReq] = h.secrets.pending(WS, getLock(), { sub: "alice", email: "alice@x.com" });
+      assert.ok(saveReq && (saveReq.sealed?.length ?? 0) === 1 && saveReq.sealed![0]!.device === alice.base.hex, "save sealed to Alice's device");
+      const denySave: Deny = signed({ v: 1 as const, ws: WS, request: saveReq.id, at: 1030 }, TAG.deny, alice.signer);
+      assert.equal(h.secrets.deny(getLock(), "alice", denySave, "alice@x.com"), null);
+
+      const usePromise = h.secrets.ask("s1", { item: i0.id, mode: "env", reason: "run" });
+      await tick();
+      const [useReq] = h.secrets.pending(WS, getLock(), { sub: "alice", email: "alice@x.com" });
+      assert.ok(useReq);
+      const grant: Grant = signed({
+        v: 1 as const, ws: WS, request: useReq.id, vault: VAULT, item: i0.id, mode: "env" as const, hosts: [],
+        scope: "hour" as const, timeout: { kind: "idle" as const, seconds: 3600 }, exp: 1000 + 3600,
+        secret: seal(useReq.box, Buffer.from(JSON.stringify({ kind: "token", name: "API", fields: { value: "sec" } })), grantContext(WS, useReq.id)), at: 1000,
+      }, TAG.grant, alice.signer);
+      assert.equal(h.secrets.grant(getLock(), "alice", grant), null);
+      await usePromise.catch(() => {});
+    } finally {
+      rmSync(h.dir, { recursive: true, force: true });
+    }
+  }
+
+  // 6. Moved-workspace state4 (security mode): Bob spoofing Alice's device id AND sign_key on person:bob never DoS
+  //    Alice's admit, BoxCert, or personal vault regardless of bring order.
+  for (const bobFirst of [false, true]) {
+    const mw = movedWorld(WS);
+    handover(mw);
+    mw.bob.add("device", { key: ed().id, id: mw.alice.app.base.hex, label: "bob-spoof-id", sign_key: ed().id });
+    mw.bob.add("device", { key: ed().id, id: ed().hex, label: "bob-spoof-sign-key", sign_key: mw.alice.app.signer.id });
+    const c = movedStation(mw);
+    const logs = bobFirst ? [mw.bob, mw.alice, mw.carol] : [mw.alice, mw.bob, mw.carol];
+    for (const l of logs) bring(c, l, true, WS);
+    const st = c.locked()!.state!;
+    assert.equal(admit(st, { sub: "alice", endpoint: mw.alice.app.base.hex }, 2000).device.sub, "alice");
+    const aliceBox = newBoxPair();
+    const mwAliceSigner: Key = { ...mw.alice.app.signer, sign: (b) => mw.alice.app.signer.sign(Buffer.from(b)) };
+    const movedCert: BoxCert = signed({ v: 1 as const, ws: WS, device: mw.alice.app.base.hex, box: aliceBox.pub, at: 1050 }, TAG.box, mwAliceSigner);
+    const movedVault: Vault = signed({
+      v: 1 as const, ws: WS, id: VAULT, seq: 0, owner: "alice", name: "Safe Personal", members: ["alice"], epoch: 0,
+      keys: [{ cert: movedCert, wrapped: seal(aliceBox.pub, fill(9), keyContext(WS, VAULT, 0)) }], at: 1051,
+    }, TAG.vault, mwAliceSigner);
+    assert.equal(certOk(st, movedCert), null);
+    assert.equal(vaultOk(st, null, movedVault), null);
+    c.close();
+  }
+});
+
+test("R2 (Astra P1-2 & P2-4): moved forceOf digest word reacts to extraDevices revocation and addRefusal admits rig when another member copies sign_key", () => {
+  const mw = movedWorld(WS);
+  handover(mw);
+  // Add a second app device for Alice so she can remove her first app device while keeping her personal lock alive.
+  const aliceApp2Log = ed(), aliceApp2Base = ed(), aliceApp2Signer = ed();
+  mw.alice.add("device", { key: aliceApp2Log.id, id: aliceApp2Base.hex, label: "alice-2", sign_key: aliceApp2Signer.id });
+  // Bob claims BOTH Alice's app base id AND Alice's sign_key ahead of Alice in bring order!
+  mw.bob.add("device", { key: ed().id, id: mw.alice.app.base.hex, label: "bob-spoof-both", sign_key: mw.alice.app.signer.id });
+
+  const c = movedStation(mw);
+  try {
+    for (const l of [mw.bob, mw.alice, mw.carol]) bring(c, l, true, WS);
+    const stBefore = c.locked()!.state!;
+    assert.ok((stBefore.extraDevices?.length ?? 0) >= 1, "Alice's colliding device sits in extraDevices");
+    const wordBefore = stateWord(stBefore);
+
+    // P2-4: Rig add signed by Alice's app sign_key MUST be admitted even though Bob also claims Alice's sign_key
+    // (and even when `personKeys` returns empty, exercising the workspace-lock device check).
+    const rigId = ed().hex;
+    const addBody = { v: 1 as const, sub: "alice", ws: WS, rig: rigId, at: 2000 };
+    const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest();
+    const addSig = mw.alice.app.signer.sign(Buffer.from(rigSignedBytes("add", addBody, sha256)));
+    const rigAdd = { body: addBody, sig: { key: mw.alice.app.signer.id, sig: addSig } };
+    const rigInfo = { id: rigId, name: "r1", owner: "alice", owner_email: "alice@x", owner_name: "Alice" };
+    assert.equal(addRefusal(rigAdd, WS, rigInfo, stBefore, () => new Set(), 2000), null, "addRefusal must accept Alice's own sign_key across extraDevices");
+
+    // P1-2: Alice removes her first app device (which sits in `extraDevices`).
+    // `stateWord` MUST change and `Cloud.listen` (via `forceChanged`) MUST fire!
+    let fired = 0;
+    const stop = c.listen(() => { fired += 1; });
+    mw.alice.add("device.remove", { key: mw.alice.app.key.id }, aliceApp2Log);
+    bring(c, mw.alice, true, WS);
+    stop();
+    const stAfter = c.locked()!.state!;
+    const wordAfter = stateWord(stAfter);
+    assert.notEqual(wordAfter, wordBefore, "moved forceOf digest word must change when an extraDevices entry is removed");
+    assert.ok(fired >= 1, "Cloud listener must fire via forceChanged when an extraDevices entry is removed");
+  } finally {
+    c.close();
+  }
+});
+
+test("R4 (Astra P1-1 & P1-3): signer-isolated vault_box_signers/vault_ask_signers with legacy fallback, and same-epoch cross-member box swap rejected", async () => {
+  const makePersonWithDev = (sub: string, devId: string, at: number): Person => {
+    const log = ed(), signer = ed(), box = newBoxPair();
+    const g: Omit<Entry, "sig"> = {
+      v: 1, ws: `person:${sub}`, seq: 0, prev: null, at, kind: "genesis",
+      body: { sub, device: { key: log.id, id: devId, label: `${sub}-dev`, sign_key: signer.id } },
+    };
+    const signedG = { ...g, sig: { key: log.id, alg: "Ed25519" as const, sig: log.sign(lockBytes(entryHash(g as Entry))) } } as Entry;
+    return {
+      sub, log, base: { ...ed(), hex: devId }, signer, box,
+      chain: [signedG], genesis: entryHash(signedG),
+      cert: (boxAt = 2000): BoxCert => signed({ v: 1 as const, ws: WS, device: devId, box: box.pub, at: boxAt }, TAG.box, signer),
+    };
+  };
+
+  // 1. P1-1: Two valid members sharing the same device id (Alice & Bob) each publish via PUT /vault/boxes and PUT /vault/asks;
+  //    neither overwrites the other nor receives the other's record.
+  const alice = person("alice", 1000);
+  const sharedDev = alice.base.hex;
+  const bobPerson = makePersonWithDev("bob", sharedDev, 1001);
+  const bobSigner = bobPerson.signer;
+  const bobBox = bobPerson.box;
+  const s = sources([bobPerson, alice], { alice: "alice@x.com", bob: "bob@x.com" });
+  (s.members as any).roles = () => new Map([["alice", "owner"], ["bob", "member"]]);
+  const owner = {};
+  const db = new DatabaseSync(":memory:");
+  try {
+    const vaults = new VaultStore(db);
+    const getLock = () => personalVaultLock(owner, WS, s, heldBy(vaults));
+    const events: { event: string; of: string }[] = [];
+    const routes = vaultRoutes({
+      vaults,
+      lock: () => getLock(),
+      events: { tell: (event: string, _data: unknown, of: string) => { events.push({ event, of }); } } as never,
+    });
+    const putBox = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/boxes"))!;
+    const getBoxes = routes.find((r) => r.method === "GET" && r.pattern.test("/vault/boxes"))!;
+    const putAsk = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/asks"))!;
+    const getAsks = routes.find((r) => r.method === "GET" && r.pattern.test("/vault/asks"))!;
+    const putVault = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/vaults"))!;
+    const putJoin = routes.find((r) => r.method === "PUT" && r.pattern.test("/vault/joins"))!;
+
+    const aliceViewer = { sub: "alice", email: "alice@x.com", workspace: WS, device: sharedDev, role: "owner" };
+    const bobViewer = { sub: "bob", email: "bob@x.com", workspace: WS, device: sharedDev, role: "member" };
+
+    // Legacy pre-upgrade row in `vault_boxes` ONLY (empty `vault_box_signers`) belonging to Bob with higher `at: 5000`.
+    const bobCertLegacy = bobPerson.cert(5000);
+    db.prepare("INSERT INTO vault_boxes (ws, device, body) VALUES (?, ?, ?)").run(WS, sharedDev, JSON.stringify(bobCertLegacy));
+
+    // Alice publishes her cert with LOWER `at: 1000` -> MUST NOT get Bob's cert back and MUST store both!
+    const aliceCert = alice.cert(1000);
+    const aliceBoxAns = await putBox.handle({
+      method: "PUT", path: "/vault/boxes", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(aliceCert)), viewer: aliceViewer, lang: "en",
+    } as never, []);
+    assert.equal(aliceBoxAns.status, 200);
+    assert.deepEqual(JSON.parse(String(aliceBoxAns.body)).box, aliceCert, "Alice PUT /vault/boxes must return Alice's cert, not Bob's higher-at cert");
+
+    // Bob updates his own cert to `at: 6000` -> migrates cleanly into `vault_box_signers` without clobbering Alice!
+    const bobCertNew = bobPerson.cert(6000);
+    const bobBoxAns = await putBox.handle({
+      method: "PUT", path: "/vault/boxes", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(bobCertNew)), viewer: bobViewer, lang: "en",
+    } as never, []);
+    assert.equal(bobBoxAns.status, 200);
+    assert.deepEqual(JSON.parse(String(bobBoxAns.body)).box, bobCertNew);
+
+    // GET /vault/boxes MUST return BOTH Alice's and Bob's certs!
+    const boxesBody = JSON.parse(String((await getBoxes.handle({
+      method: "GET", path: "/vault/boxes", query: [], headers: {}, body: Buffer.alloc(0), viewer: aliceViewer, lang: "en",
+    } as never, [])).body));
+    assert.equal(boxesBody.boxes.length, 2, "GET /vault/boxes must return both colliding members' certs");
+    assert.ok(boxesBody.boxes.some((c: BoxCert) => c.sig.key === alice.signer.id && c.box === aliceCert.box));
+    assert.ok(boxesBody.boxes.some((c: BoxCert) => c.sig.key === bobSigner.id && c.box === bobCertNew.box));
+
+    // SSE dedup keys for vault-box must include signer key so Alice and Bob don't coalesce into one slot.
+    const boxEventKeys = events.filter((e) => e.event === "vault-box").map((e) => e.of);
+    assert.equal(new Set(boxEventKeys).size, 2, "vault-box SSE dedup keys must isolate colliding signers");
+
+    // Cross-member submission check: Alice cannot submit Bob's signed BoxCert as her own.
+    assert.equal((await putBox.handle({
+      method: "PUT", path: "/vault/boxes", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(bobCertNew)), viewer: aliceViewer, lang: "en",
+    } as never, [])).status, 403);
+
+    // Shared workspace vault with both Alice and Bob -> both publish KeyAsks on `sharedDev` (Bob higher `at` first).
+    const wsVaultId = "v_01HZZZZZZZZZZZZZZZZZZZZZZ2";
+    const dek = fill(13);
+    const wv0: Vault = signed({
+      v: 1 as const, ws: WS, id: wsVaultId, seq: 0, owner: "alice", name: "Team", scope: "workspace" as const,
+      members: ["alice", "bob"], epoch: 0,
+      keys: [{ cert: aliceCert, wrapped: seal(alice.box.pub, dek, keyContext(WS, wsVaultId, 0)) }], at: 1020,
+    }, TAG.vault, alice.signer);
+    assert.equal((await putVault.handle({
+      method: "PUT", path: "/vault/vaults", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(wv0)), viewer: aliceViewer, lang: "en",
+    } as never, [])).status, 200);
+
+    const bobAsk = signed({ v: 1 as const, ws: WS, vault: wsVaultId, device: sharedDev, box: newBoxPair().pub, at: 5000 }, TAG.ask, bobSigner);
+    const aliceAsk = signed({ v: 1 as const, ws: WS, vault: wsVaultId, device: sharedDev, box: newBoxPair().pub, at: 1000 }, TAG.ask, alice.signer);
+    assert.equal((await putAsk.handle({
+      method: "PUT", path: "/vault/asks", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(bobAsk)), viewer: bobViewer, lang: "en",
+    } as never, [])).status, 200);
+    const aliceAskAns = await putAsk.handle({
+      method: "PUT", path: "/vault/asks", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(aliceAsk)), viewer: aliceViewer, lang: "en",
+    } as never, []);
+    assert.equal(aliceAskAns.status, 200);
+    assert.deepEqual(JSON.parse(String(aliceAskAns.body)).ask, aliceAsk, "Alice PUT /vault/asks must return Alice's ask, not Bob's higher-at ask");
+
+    const asksBody = JSON.parse(String((await getAsks.handle({
+      method: "GET", path: "/vault/asks", query: [], headers: {}, body: Buffer.alloc(0), viewer: aliceViewer, lang: "en",
+    } as never, [])).body));
+    assert.equal(asksBody.asks.length, 2, "GET /vault/asks must return both colliding members' asks");
+    assert.ok(asksBody.asks.some((a: { sig: { key: string } }) => a.sig.key === alice.signer.id));
+    assert.ok(asksBody.asks.some((a: { sig: { key: string } }) => a.sig.key === bobSigner.id));
+
+    // PUT /vault/joins: Alice's join request for a Bob-created workspace vault still finds Alice's box cert even when
+    // Bob occupies legacy `vault_boxes` for `sharedDev`!
+    const bobOnlyVaultId = "v_01HZZZZZZZZZZZZZZZZZZZZZZ3";
+    const wvBobOnly: Vault = signed({
+      v: 1 as const, ws: WS, id: bobOnlyVaultId, seq: 0, owner: "alice", name: "JoinMe", scope: "workspace" as const,
+      members: ["bob"], epoch: 0,
+      keys: [{ cert: bobCertNew, wrapped: seal(bobBox.pub, dek, keyContext(WS, bobOnlyVaultId, 0)) }], at: 1025,
+    }, TAG.vault, alice.signer);
+    vaults.putVault(wvBobOnly);
+    const aliceJoin = signed({
+      v: 1 as const, ws: WS, vault: bobOnlyVaultId, sub: "alice", device: sharedDev, box: aliceCert.box, state: "pending" as const, at: 1030,
+    }, TAG.join, alice.signer);
+    assert.equal((await putJoin.handle({
+      method: "PUT", path: "/vault/joins", query: [], headers: {},
+      body: Buffer.from(JSON.stringify(aliceJoin)), viewer: aliceViewer, lang: "en",
+    } as never, [])).status, 200, "PUT /vault/joins must find Alice's colliding-device BoxCert");
+
+    // 2. P1-3: Rules epoch-bump enforcement when replacing a revoked/removed member's key with another member's
+    //    colliding `device` ID and DIFFERENT `box` at the SAME epoch!
+    const carol = person("carol", 1002);
+    const carolCert = carol.cert(1050);
+    const bobCollideCarol = makePersonWithDev("bob", carol.base.hex, 1003);
+    const bobCollideCarolCert = bobCollideCarol.cert(1060);
+    const s3 = sources([alice, carol, bobCollideCarol], { alice: "alice@x.com", bob: "bob@x.com", carol: "carol@x.com" });
+    (s3.members as any).roles = () => new Map([["alice", "owner"], ["bob", "member"], ["carol", "member"]]);
+    const lock3 = personalVaultLock({}, WS, s3, heldBy(vaults));
+    const epochVaultId = "v_01HZZZZZZZZZZZZZZZZZZZZZZ4";
+    const prevV: Vault = signed({
+      v: 1 as const, ws: WS, id: epochVaultId, seq: 0, owner: "alice", name: "EpochCheck", scope: "workspace" as const,
+      members: ["alice", "bob", "carol"], epoch: 0,
+      keys: [
+        { cert: aliceCert, wrapped: seal(alice.box.pub, dek, keyContext(WS, epochVaultId, 0)) },
+        { cert: carolCert, wrapped: seal(carol.box.pub, dek, keyContext(WS, epochVaultId, 0)) },
+      ],
+      at: 1100,
+    }, TAG.vault, alice.signer);
+    assert.equal(vaultOk(lock3, null, prevV), null);
+
+    // Swap Carol's `carol.base.hex` key for Bob's colliding `carol.base.hex` key with a DIFFERENT `box` at SAME epoch 0 -> MUST FAIL!
+    const badSwapSameEpoch: Vault = signed({
+      v: 1 as const, ws: WS, id: epochVaultId, seq: 1, owner: "alice", name: "EpochCheck", scope: "workspace" as const,
+      members: ["alice", "bob", "carol"], epoch: 0,
+      keys: [
+        { cert: aliceCert, wrapped: seal(alice.box.pub, dek, keyContext(WS, epochVaultId, 0)) },
+        { cert: bobCollideCarolCert, wrapped: seal(bobCollideCarol.box.pub, dek, keyContext(WS, epochVaultId, 0)) },
+      ],
+      at: 1101,
+    }, TAG.vault, alice.signer);
+    assert.notEqual(vaultOk(lock3, prevV, badSwapSameEpoch), null, "swapping another member's colliding device to a different box at the same epoch MUST be rejected");
+
+    // Same swap with epoch + 1 -> MUST PASS!
+    const okSwapNextEpoch: Vault = signed({
+      v: 1 as const, ws: WS, id: epochVaultId, seq: 1, owner: "alice", name: "EpochCheck", scope: "workspace" as const,
+      members: ["alice", "bob", "carol"], epoch: 1,
+      keys: [
+        { cert: aliceCert, wrapped: seal(alice.box.pub, dek, keyContext(WS, epochVaultId, 1)) },
+        { cert: bobCollideCarolCert, wrapped: seal(bobCollideCarol.box.pub, dek, keyContext(WS, epochVaultId, 1)) },
+      ],
+      at: 1102,
+    }, TAG.vault, alice.signer);
+    assert.equal(vaultOk(lock3, prevV, okSwapNextEpoch), null, "swapping colliding device with epoch + 1 must be accepted");
+
+    // Legitimate same-member box rotation at the SAME epoch 0 (Alice rotates her own box key) -> MUST PASS!
+    const aliceNewBox = newBoxPair();
+    const aliceRotatedCert: BoxCert = signed({ v: 1 as const, ws: WS, device: alice.base.hex, box: aliceNewBox.pub, at: 1103 }, TAG.box, alice.signer);
+    const okSelfRotateSameEpoch: Vault = signed({
+      v: 1 as const, ws: WS, id: epochVaultId, seq: 1, owner: "alice", name: "EpochCheck", scope: "workspace" as const,
+      members: ["alice", "bob", "carol"], epoch: 0,
+      keys: [
+        { cert: aliceRotatedCert, wrapped: seal(aliceNewBox.pub, dek, keyContext(WS, epochVaultId, 0)) },
+        { cert: carolCert, wrapped: seal(carol.box.pub, dek, keyContext(WS, epochVaultId, 0)) },
+      ],
+      at: 1104,
+    }, TAG.vault, alice.signer);
+    assert.equal(vaultOk(lock3, prevV, okSelfRotateSameEpoch), null, "same active member rotating own box key at same epoch must remain accepted");
+  } finally {
+    db.close();
+  }
 });

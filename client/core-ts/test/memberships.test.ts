@@ -3,7 +3,7 @@
 // join with it over its home link) and what it says when it cannot, and the workspaces a station is in.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Effect } from "effect";
+import { Deferred, Effect } from "effect";
 import { CoreError } from "../src/error.ts";
 import type { HttpRequest } from "../src/host.ts";
 import type { StationAddr } from "../src/station/addr.ts";
@@ -184,7 +184,12 @@ test("a_station_joins_with_an_enrollment_of_the_workspace_over_its_home_link", a
     manages: true,
     loading: false,
     canJoin: true,
+    unavailable: "当前云端版本暂不支持查看完整的所属 workspace 与 owner 信息",
     workspaces: [
+      { workspace: "wa", name: "甲", stationName: "A1", home: true, here: true, mode: "full", line: "主 workspace" },
+      { workspace: "ws", name: "W", stationName: "A1", home: false, here: false, mode: "full", line: "加入的 workspace" },
+    ],
+    stationWorkspaces: [
       { workspace: "wa", name: "甲", stationName: "A1", home: true, here: true, mode: "full", line: "主 workspace" },
       { workspace: "ws", name: "W", stationName: "A1", home: false, here: false, mode: "full", line: "加入的 workspace" },
     ],
@@ -202,6 +207,8 @@ test("a_station_that_cannot_join_says_why_in_words", async () => {
     [[409, { error: "still.fail answered 409: {\"error\":\"locked_workspace\"}" }], "此 station 所在的 workspace 已开启安全模式，只能加入同样开启安全模式的 workspace"],
     [[409, { error: "still.fail answered 409: {\"error\":\"rig_enrollment\"}" }], "此登记码仅适用于只执行任务的 station，请重试"],
     [[409, { error: "still.fail answered 409: {\"error\":\"station_enrollment\"}" }], "此登记码仅适用于完整 station，请重试"],
+    [[429, { error: "still.fail answered 429: {\"error\":\"too_many_stations\"}" }], "此 workspace 的 station 数量已达上限"],
+    [[429, { error: "still.fail answered 429: {\"error\":\"too_many_rigs\"}" }], "此 workspace 的只执行任务 station 数量已达上限"],
     [[409, { error: "something else" }], "无法加入：something else"],
   ];
   for (const [said, words] of cases) {
@@ -239,7 +246,7 @@ test("only_the_managers_of_a_workspace_a_station_is_in_see_its_workspaces", asyn
   subscribe(core, ui, 3, { topic: "memberships", station: "wa/a1" });
   await host.settle();
   apply(host, values);
-  assert.deepEqual(v(values, 3), { manages: true, loading: false, canJoin: false, workspaces: [], error: "此 station 尚不支持加入多个 workspace，请先更新" });
+  assert.deepEqual(v(values, 3), { manages: true, loading: false, canJoin: false, unavailable: "当前云端版本暂不支持查看完整的所属 workspace 与 owner 信息", workspaces: [], error: "此 station 尚不支持加入多个 workspace，请先更新" });
   core.close();
 });
 
@@ -440,6 +447,730 @@ test("station.join supports mixed mode (full station joining as tasks-only) and 
   await s.host.settle();
   const r4 = answerOf(s.host, values, 4);
   assert.ok("error" in r4);
+
+  s.core.close();
+});
+
+test("memberships reads minimal cloud station_memberships with workspace owners for offline stations and rigs without mesh RPC", async () => {
+  const RIG = "aa".repeat(32);
+  let wire: Wire | null = null;
+  const s = await started(base(), 0, (host) => {
+    wire = new Wire(host);
+    return wire;
+  }, ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role: "owner" }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: [{ id: "off1", name: "OfflineBox", last_seen: null }],
+          rigs: [{ id: RIG, name: "RigBox", owner: "u1", owner_email: "alice@example.com", owner_name: "Alice" }],
+          station_memberships: [
+            {
+              id: "off1",
+              workspaces: [
+                { workspace_name: "W", home: true, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                { workspace_name: "External Lab", workspace_emoji: "🧪", workspace_icon: "https://stillfail.test/v1/icons/deadbeef.png", home: false, owners: [{ name: "", email: "bob@example.com" }, { name: "Carol", email: "carol@example.com" }] },
+              ],
+            },
+            {
+              id: RIG,
+              workspaces: [
+                { workspace_name: "External Lab", home: true, owners: [{ name: "Bob", email: "bob@example.com" }] },
+                { workspace_name: "W", home: false, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+              ],
+            },
+          ],
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/off1" });
+  subscribe(s.core, ui, 2, { topic: "memberships", station: `ws/${RIG}` });
+  await s.host.settle();
+  apply(s.host, values);
+
+  assert.deepEqual(wire!.asked.filter((a) => a.path === "/workspaces"), [], "cloud station_memberships requires zero mesh RPCs");
+  assert.deepEqual(v(values, 1), {
+    manages: true,
+    loading: false,
+    canJoin: true,
+    workspaces: [
+      {
+        workspace: "ws",
+        name: "W",
+        stationName: "",
+        home: true,
+        here: true,
+        mode: "full",
+        line: "主 workspace",
+        owners: [{ name: "Alice", email: "alice@example.com" }],
+        ownersText: "Alice (alice@example.com)",
+      },
+      {
+        workspace: "",
+        name: "External Lab",
+        stationName: "",
+        home: false,
+        here: false,
+        line: "加入的 workspace",
+        owners: [
+          { name: "", email: "bob@example.com" },
+          { name: "Carol", email: "carol@example.com" },
+        ],
+        ownersText: "bob@example.com, Carol (carol@example.com)",
+      },
+    ],
+  });
+  assert.deepEqual(v(values, 2), {
+    manages: true,
+    loading: false,
+    canJoin: false,
+    workspaces: [
+      {
+        workspace: "",
+        name: "External Lab",
+        stationName: "",
+        home: true,
+        here: false,
+        line: "主 workspace",
+        owners: [{ name: "Bob", email: "bob@example.com" }],
+        ownersText: "Bob (bob@example.com)",
+      },
+      {
+        workspace: "ws",
+        name: "W",
+        stationName: "",
+        home: false,
+        here: true,
+        mode: "tasks",
+        line: "加入的 workspace · 只执行任务",
+        owners: [{ name: "Alice", email: "alice@example.com" }],
+        ownersText: "Alice (alice@example.com)",
+      },
+    ],
+  });
+
+  s.core.close();
+});
+
+test("older cloud without station_memberships marks full membership unavailable, rejects station-invented owners, and never fabricates a rig home", async () => {
+  const RIG = "bb".repeat(32);
+  let wire: Wire | null = null;
+  const s = await started(base(), 0, (host) => {
+    wire = new Wire(host);
+    wire.up.add("ws/st1");
+    wire.table["ws/st1 GET /workspaces"] = {
+      workspaces: [
+        { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full", owners: [{ name: "Spoofed", email: "spoof@evil.test" }] },
+      ],
+      canJoin: true,
+    };
+    return wire;
+  }, ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role: "owner" }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        // Older cloud: no `station_memberships` field.
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: [{ id: "st1", name: "Box", last_seen: null }],
+          rigs: [{ id: RIG, name: "ForeignRig", owner: "u2", owner_email: "bob@example.com", owner_name: "Bob" }],
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  subscribe(s.core, ui, 2, { topic: "memberships", station: `ws/${RIG}` });
+  await s.host.settle();
+  apply(s.host, values);
+
+  const stView = v(values, 1) as J;
+  assert.equal(stView.unavailable, "当前云端版本暂不支持查看完整的所属 workspace 与 owner 信息");
+  assert.equal(stView.workspaces[0].owners, undefined, "station-reported owners are never trusted");
+  assert.equal(stView.workspaces[0].ownersText, undefined, "station-reported ownersText is never synthesized");
+
+  const rigView = v(values, 2) as J;
+  assert.deepEqual(rigView, {
+    manages: true,
+    loading: false,
+    canJoin: false,
+    unavailable: "当前云端版本暂不支持查看完整的所属 workspace 与 owner 信息",
+    workspaces: [],
+  }, "older cloud rig never fabricates a one-row list with current workspace promoted to home");
+
+  s.core.close();
+});
+
+test("online full station keeps stationWorkspaces with real peer IDs and modes while display workspaces stay minimal; cached old 404 yields canJoin false", async () => {
+  let wire: Wire | null = null;
+  const s = await started(base(), 0, (host) => {
+    wire = new Wire(host);
+    wire.up.add("ws/st1");
+    wire.up.add("ws/old1");
+    wire.table["ws/st1 GET /workspaces"] = {
+      workspaces: [
+        { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full" },
+        { workspace: "peer-ws", workspaceName: "External Lab", name: "lab-box", home: false, mode: "full" },
+        { workspace: "tasks-ws", workspaceName: "Tasks Lab", name: "tasks-box", home: false, mode: "tasks" },
+      ],
+      canJoin: true,
+    };
+    wire.table["ws/old1 GET /workspaces"] = [404, { error: "no route GET /workspaces" }];
+    return wire;
+  }, ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role: "owner" }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          name: "W",
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: [
+            { id: "st1", name: "Box", last_seen: null },
+            { id: "old1", name: "LegacyBox", last_seen: null },
+            { id: "solo", name: "SoloBox", last_seen: null },
+          ],
+          station_memberships: [
+            {
+              id: "st1",
+              workspaces: [
+                { workspace_name: "W", home: true, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                { workspace_name: "External Lab", home: false, owners: [{ name: "Bob", email: "bob@example.com" }] },
+                { workspace_name: "Tasks Lab", home: false, owners: [{ name: "Carol", email: "carol@example.com" }] },
+              ],
+            },
+          ],
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  subscribe(s.core, ui, 2, { topic: "memberships", station: "ws/old1" });
+  subscribe(s.core, ui, 3, { topic: "memberships", station: "ws/solo" });
+  await s.host.settle();
+  apply(s.host, values);
+
+  // Online full station: display `workspaces` is minimal cloud projection, while `stationWorkspaces` keeps real peer IDs and modes for the profile editor.
+  const st1 = v(values, 1) as J;
+  assert.equal(st1.canJoin, true);
+  assert.deepEqual(st1.workspaces.map((w: J) => [w.workspace, w.name, w.mode ?? null, w.ownersText ?? null]), [
+    ["ws", "W", "full", "Alice (alice@example.com)"],
+    ["", "External Lab", null, "Bob (bob@example.com)"],
+    ["", "Tasks Lab", null, "Carol (carol@example.com)"],
+  ]);
+  assert.deepEqual(st1.stationWorkspaces.map((w: J) => [w.workspace, w.name, w.mode, w.owners ?? null]), [
+    ["ws", "W", "full", null],
+    ["peer-ws", "External Lab", "full", null],
+    ["tasks-ws", "Tasks Lab", "tasks", null],
+  ]);
+
+  // Station returning 404 for GET /workspaces caches `{ old: true }`: `canJoin` must be false even when cloud supplies `station_memberships`.
+  const old1 = v(values, 2) as J;
+  assert.equal(old1.canJoin, false, "cached {old: true} from 404 must not claim canJoin: true");
+  assert.equal(old1.stationWorkspaces, undefined);
+
+  // Single-workspace station omitted from compact `station_memberships`: synthesizes authoritative single-workspace display entry.
+  const solo = v(values, 3) as J;
+  assert.deepEqual(solo.workspaces, [
+    {
+      workspace: "ws",
+      name: "W",
+      stationName: "",
+      home: true,
+      here: true,
+      mode: "full",
+      line: "主 workspace",
+      owners: [{ name: "Alice", email: "alice@example.com" }],
+      ownersText: "Alice (alice@example.com)",
+    },
+  ]);
+
+  s.core.close();
+});
+
+test("open memberships subscription refreshes stationWorkspaces on mode changes (held peer mode flip and no-diff cloud notification) without spurious reads", async () => {
+  let wire: Wire | null = null;
+  let peerIsFull = false;
+  let extIsFull = false;
+  let wsRev = 1;
+  const s = await started(base(), 0, (host) => {
+    wire = new Wire(host);
+    wire.up.add("ws/st1");
+    wire.table["ws/st1 GET /workspaces"] = {
+      workspaces: [
+        { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full" },
+        { workspace: "peer", workspaceName: "Peer", name: "peer-box", home: false, mode: "tasks" },
+        { workspace: "ext", workspaceName: "External", name: "ext-box", home: false, mode: "tasks" },
+      ],
+      canJoin: true,
+    };
+    return wire;
+  }, ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [
+            { id: "ws", name: "W", role: "owner" },
+            { id: "peer", name: "Peer", role: "owner" },
+          ],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          name: "W",
+          rev: wsRev,
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: [{ id: "st1", name: "Box", last_seen: null }],
+          station_memberships: [
+            {
+              id: "st1",
+              workspaces: [
+                { workspace_name: "W", home: true, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                { workspace_name: "Peer", home: false, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                { workspace_name: "External", home: false, owners: [{ name: "Bob", email: "bob@example.com" }] },
+              ],
+            },
+          ],
+        }));
+      }
+      if (path === "/v1/workspaces/peer") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "peer",
+          name: "Peer",
+          rev: 1,
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: peerIsFull ? [{ id: "st1", name: "peer-box", last_seen: null, joined: true }] : [],
+          rigs: peerIsFull ? [] : [{ id: "st1", name: "peer-box", owner: "u1", owner_email: "alice@example.com", owner_name: "Alice" }],
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  await s.host.settle();
+  apply(s.host, values);
+
+  const countReads = () => wire!.asked.filter((a) => a.station === "ws/st1" && a.path === "/workspaces").length;
+  assert.equal(countReads(), 1);
+  assert.deepEqual((v(values, 1) as J).stationWorkspaces.map((w: J) => [w.workspace, w.mode]), [
+    ["ws", "full"],
+    ["peer", "tasks"],
+    ["ext", "tasks"],
+  ]);
+
+  // 1) Unrelated workspace edit (member added in `ws`, rev 1 -> 2): must NOT re-read `GET /workspaces`.
+  wsRev = 2;
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws", rev: [1, 2], put: { members: [{ sub: "u2", name: "Carol", email: "carol@example.com", role: "member" }] } }));
+  await s.host.settle();
+  apply(s.host, values);
+  assert.equal(countReads(), 1, "unrelated workspace diff must not trigger GET /workspaces");
+
+  // 2) Held peer workspace changes st1 from tasks-only to full (membership count stays 3): refreshes stationWorkspaces!
+  peerIsFull = true;
+  wire!.table["ws/st1 GET /workspaces"] = {
+    workspaces: [
+      { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full" },
+      { workspace: "peer", workspaceName: "Peer", name: "peer-box", home: false, mode: "full" },
+      { workspace: "ext", workspaceName: "External", name: "ext-box", home: false, mode: "tasks" },
+    ],
+    canJoin: true,
+  };
+  s.host.socketSend("/v1/events", JSON.stringify({
+    type: "workspace",
+    id: "peer",
+    rev: [1, 2],
+    put: { stations: [{ id: "st1", name: "peer-box", last_seen: null, joined: true }] },
+    gone: { rigs: ["st1"] },
+  }));
+  await s.host.settle();
+  apply(s.host, values);
+  assert.equal(countReads(), 2, "held peer mode change refreshes GET /workspaces even when membership count is unchanged");
+  assert.deepEqual((v(values, 1) as J).stationWorkspaces.map((w: J) => [w.workspace, w.mode]), [
+    ["ws", "full"],
+    ["peer", "full"],
+    ["ext", "tasks"],
+  ]);
+
+  // 3) External peer workspace (viewer not a member) switches from tasks-only to full:
+  //    cloud delivers urgent state to the station first, then notifies `ws` with a plain `{ type: "workspace", id: "ws" }`
+  //    refresh hint (no `rev`, no `station_memberships`). Client reads fresh `GET /v1/workspaces/ws` AND refreshes `GET /workspaces`.
+  let wsGetCount = 0;
+  const prevFetch = s.host.fetch.bind(s.host);
+  s.host.fetch = (req: HttpRequest) => {
+    if (req.url.replace(ORIGIN, "") === "/v1/workspaces/ws") wsGetCount++;
+    return prevFetch(req);
+  };
+  extIsFull = true;
+  wsRev = 3;
+  wire!.table["ws/st1 GET /workspaces"] = {
+    workspaces: [
+      { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full" },
+      { workspace: "peer", workspaceName: "Peer", name: "peer-box", home: false, mode: "full" },
+      { workspace: "ext", workspaceName: "External", name: "ext-box", home: false, mode: extIsFull ? "full" : "tasks" },
+    ],
+    canJoin: true,
+  };
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws" }));
+  await s.host.settle();
+  apply(s.host, values);
+  assert.equal(wsGetCount, 1, "plain workspace refresh hint triggers fresh GET /v1/workspaces/ws");
+  assert.equal(countReads(), 3, "plain workspace refresh hint refreshes GET /workspaces after fresh workspace GET");
+  assert.deepEqual((v(values, 1) as J).stationWorkspaces.map((w: J) => [w.workspace, w.mode]), [
+    ["ws", "full"],
+    ["peer", "full"],
+    ["ext", "full"],
+  ]);
+
+  s.core.close();
+});
+
+test("full station converted to rig suppresses cached stationWorkspaces (peer IDs/modes) and canJoin until converted back", async () => {
+  let wire: Wire | null = null;
+  let isRig = false;
+  let wsRev = 1;
+  const s = await started(base(), 0, (host) => {
+    wire = new Wire(host);
+    wire.up.add("ws/st1");
+    wire.table["ws/st1 GET /workspaces"] = {
+      workspaces: [
+        { workspace: "ws", workspaceName: "W", name: "Box", home: true, mode: "full" },
+        { workspace: "peer-ws", workspaceName: "External Lab", name: "lab-box", home: false, mode: "full" },
+      ],
+      canJoin: true,
+    };
+    return wire;
+  }, ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role: "owner" }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          name: "W",
+          rev: wsRev,
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+          stations: isRig ? [] : [{ id: "st1", name: "Box", last_seen: null }],
+          rigs: isRig ? [{ id: "st1", name: "Box", owner: "u1", owner_email: "alice@example.com", owner_name: "Alice" }] : [],
+          station_memberships: [
+            {
+              id: "st1",
+              workspaces: [
+                { workspace_name: "W", home: !isRig, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                { workspace_name: "External Lab", home: isRig, owners: [{ name: "Bob", email: "bob@example.com" }] },
+              ],
+            },
+          ],
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  await s.host.settle();
+  apply(s.host, values);
+
+  const countReads = () => wire!.asked.filter((a) => a.station === "ws/st1" && a.path === "/workspaces").length;
+  assert.equal(countReads(), 1);
+  const fullView = v(values, 1) as J;
+  assert.equal(fullView.canJoin, true);
+  assert.deepEqual(fullView.stationWorkspaces.map((w: J) => [w.workspace, w.mode]), [
+    ["ws", "full"],
+    ["peer-ws", "full"],
+  ]);
+
+  // Convert full station to rig-only in `ws`: cloud pushes a plain `{ type: "workspace", id: "ws" }` refresh hint
+  // (never carrying `station_memberships`), client performs a fresh GET, and cached `held` must NOT keep old peer IDs,
+  // modes, or `canJoin: true`, nor dial `GET /workspaces` once the fresh GET shows rig-only.
+  isRig = true;
+  wsRev = 2;
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws" }));
+  await s.host.settle();
+  apply(s.host, values);
+
+  const rigView = v(values, 1) as J;
+  assert.equal(rigView.manages, true);
+  assert.equal(rigView.canJoin, false, "rig-only station must suppress cached canJoin: true");
+  assert.equal(rigView.stationWorkspaces, undefined, "rig-only station must suppress cached stationWorkspaces (old peer IDs/modes)");
+  assert.deepEqual(rigView.workspaces.map((w: J) => [w.workspace, w.name, w.home, w.mode ?? null]), [
+    ["", "External Lab", true, null],
+    ["ws", "W", false, "tasks"],
+  ]);
+  assert.equal(countReads(), 1, "must not dial GET /workspaces while station is rig-only");
+
+  // Convert back to full: plain refresh hint -> fresh GET -> refreshes stationWorkspaces from station.
+  isRig = false;
+  wsRev = 3;
+  wire!.table["ws/st1 GET /workspaces"] = {
+    workspaces: [
+      { workspace: "peer-ws", workspaceName: "External Lab", name: "lab-box", home: true, mode: "full" },
+      { workspace: "ws", workspaceName: "W", name: "Box", home: false, mode: "full" },
+    ],
+    canJoin: true,
+  };
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws" }));
+  await s.host.settle();
+  apply(s.host, values);
+
+  const restoredView = v(values, 1) as J;
+  assert.ok(countReads() >= 2, "converting rig back to full refreshes GET /workspaces");
+  assert.equal(restoredView.canJoin, true);
+  assert.deepEqual(restoredView.stationWorkspaces.map((w: J) => [w.workspace, w.home, w.mode]), [
+    ["peer-ws", true, "full"],
+    ["ws", false, "full"],
+  ]);
+
+  s.core.close();
+});
+
+test("mutation response omitting station_memberships preserves manager cache; demotion GET clears memory and SQLite", async () => {
+  let role: "owner" | "member" = "owner";
+  let wsRev = 1;
+  const s = await started(base(), 0, (host) => new Wire(host), ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        return Effect.succeed(jsonResponse(200, {
+          id: "ws",
+          name: "W",
+          rev: wsRev,
+          role,
+          members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role }],
+          stations: [{ id: "st1", name: "Box", last_seen: null }],
+          ...(role === "owner"
+            ? {
+                station_memberships: [
+                  {
+                    id: "st1",
+                    workspaces: [
+                      { workspace_name: "W", home: true, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+                      { workspace_name: "External Lab", home: false, owners: [{ name: "Bob", email: "bob@example.com" }] },
+                    ],
+                  },
+                ],
+              }
+            : {}),
+        }));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  await s.host.settle();
+  apply(s.host, values);
+
+  assert.equal((v(values, 1) as J).workspaces.length, 2);
+  assert.equal((v(values, 1) as J).workspaces[1].ownersText, "Bob (bob@example.com)");
+
+  // Mutation response omits `station_memberships`: must preserve cached memberships for a manager (never treat as older cloud).
+  const ownerSub = s.core.inner.workspaces.owner("ws")!;
+  await Effect.runPromise(
+    s.core.inner.cloudSync.afterWrite(ownerSub, "PATCH", "/v1/workspaces/ws/stations/st1", {
+      id: "ws",
+      name: "W",
+      rev: 2,
+      role: "owner",
+      members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+      stations: [{ id: "st1", name: "Box Renamed", last_seen: null }],
+    }),
+  );
+  await s.host.settle();
+  apply(s.host, values);
+  const afterMut = v(values, 1) as J;
+  assert.equal(afterMut.unavailable, undefined, "mutation response omitting station_memberships must not degrade to unavailable");
+  assert.equal(afterMut.workspaces.length, 2);
+  assert.equal(afterMut.workspaces[1].ownersText, "Bob (bob@example.com)");
+  assert.ok(Array.isArray(s.core.inner.data.workspaceMemberships("ws")));
+
+  // Demotion to ordinary member: fresh GET omits `station_memberships` and must clear both cache and SQLite.
+  role = "member";
+  wsRev = 3;
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspaces" }));
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws" }));
+  await s.host.settle();
+  apply(s.host, values);
+  assert.equal((v(values, 1) as J).manages, false);
+  assert.equal(s.core.inner.data.workspaceMemberships("ws"), undefined, "demotion GET must clear cached station_memberships");
+  const heldAfterDemote = s.core.inner.data.held({ topic: "workspace", workspace: "ws" }) as J;
+  assert.equal(heldAfterDemote.station_memberships, undefined);
+
+  s.core.close();
+});
+
+test("late revision-N GET response is rejected and cannot restore former peer owners after revision-N+1 unshare in memory or SQLite", async () => {
+  let getMode: "rev1-shared" | "rev2-unshared" | "rev1-held" = "rev1-shared";
+  let heldGate: Deferred.Deferred<void> | null = null;
+  let heldStarted: Deferred.Deferred<void> | null = null;
+  const rev1Payload = {
+    id: "ws",
+    name: "W",
+    rev: 1,
+    role: "owner",
+    members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+    stations: [{ id: "st1", name: "Box", last_seen: null }],
+    station_memberships: [
+      {
+        id: "st1",
+        workspaces: [
+          { workspace_name: "W", home: true, here: true, owners: [{ name: "Alice", email: "alice@example.com" }] },
+          { workspace_name: "External Lab", home: false, owners: [{ name: "Bob", email: "bob@example.com" }] },
+        ],
+      },
+    ],
+  };
+  const rev2Payload = {
+    id: "ws",
+    name: "W",
+    rev: 2,
+    role: "owner",
+    members: [{ sub: "u1", name: "Alice", email: "alice@example.com", role: "owner" }],
+    stations: [{ id: "st1", name: "Box", last_seen: null }],
+    station_memberships: [],
+  };
+
+  const s = await started(base(), 0, (host) => new Wire(host), ({ host }) => {
+    const fetch = host.fetch.bind(host);
+    host.fetch = (req: HttpRequest) => {
+      const path = req.url.replace(ORIGIN, "");
+      if (path === "/v1/me") {
+        return Effect.succeed(jsonResponse(200, {
+          workspaces: [{ id: "ws", name: "W", role: "owner" }],
+          invitations: [],
+          relay_url: null,
+        }));
+      }
+      if (path === "/v1/workspaces/ws") {
+        if (getMode === "rev1-held") {
+          const gate = heldGate!;
+          const startedDef = heldStarted!;
+          return Effect.gen(function* () {
+            Deferred.doneUnsafe(startedDef, Effect.succeed(undefined));
+            yield* Deferred.await(gate);
+            return jsonResponse(200, rev1Payload);
+          });
+        }
+        return Effect.succeed(jsonResponse(200, getMode === "rev1-shared" ? rev1Payload : rev2Payload));
+      }
+      return fetch(req);
+    };
+  });
+  await s.host.time.pass(500);
+
+  const ui = s.core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(s.core, ui, 1, { topic: "memberships", station: "ws/st1" });
+  await s.host.settle();
+  apply(s.host, values);
+
+  // Initial state at rev 1 shows External Lab and Bob.
+  assert.equal((v(values, 1) as J).workspaces.length, 2);
+  assert.equal((v(values, 1) as J).workspaces[1].ownersText, "Bob (bob@example.com)");
+
+  // Unshare occurs on cloud (rev 2, station_memberships: []): plain refresh hint fetches rev 2.
+  getMode = "rev2-unshared";
+  s.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "ws" }));
+  await s.host.settle();
+  apply(s.host, values);
+  assert.deepEqual((v(values, 1) as J).workspaces.map((w: J) => w.name), ["W"]);
+  assert.deepEqual(s.core.inner.data.workspaceMemberships("ws"), []);
+  assert.equal((s.core.inner.data.held({ topic: "workspace", workspace: "ws" }) as J).rev, 2);
+
+  // Now a late/stale revision-1 GET response arrives (carrying Bob's former peer ownership).
+  getMode = "rev1-held";
+  heldGate = Deferred.makeUnsafe<void>();
+  heldStarted = Deferred.makeUnsafe<void>();
+  s.core.inner.cloudSync.refreshWorkspace("ws");
+  await s.host.settle();
+  assert.equal(Deferred.isDoneUnsafe(heldStarted), true, "stale rev-1 GET started");
+  Deferred.doneUnsafe(heldGate, Effect.succeed(undefined));
+  await s.host.settle();
+  apply(s.host, values);
+
+  // Memory cache, memberships topic, AND SQLite MUST stay at rev 2 with empty station_memberships (Bob never restored).
+  const heldAfter = s.core.inner.data.held({ topic: "workspace", workspace: "ws" }) as J;
+  assert.equal(heldAfter.rev, 2, "stale rev-1 GET must not regress held rev from 2 to 1");
+  assert.deepEqual(heldAfter.station_memberships, [], "stale rev-1 GET must not restore former peer owners in cache");
+  assert.deepEqual(s.core.inner.data.workspaceMemberships("ws"), []);
+  assert.deepEqual((v(values, 1) as J).workspaces.map((w: J) => w.name), ["W"]);
+  assert.equal(JSON.stringify(v(values, 1)).includes("bob@example.com"), false);
+  // Confirm persisted SQLite rows directly.
+  const db = s.core.inner.data.db(s.core.inner.workspaces.owner("ws")!)!;
+  const wsRow = db.workspace("ws") as J;
+  assert.equal(wsRow.rev, 2, "SQLite workspace row must keep rev 2");
+  assert.deepEqual(db.workspaceMemberships("ws"), [], "SQLite workspace_pref must not restore former peer owners");
 
   s.core.close();
 });

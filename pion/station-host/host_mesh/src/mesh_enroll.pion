@@ -1,0 +1,547 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "station_common"
+
+// The relay enrollment and directory watch door (`stillfail/mesh-enrollment/1`,
+// station/src/mesh/enrollment-door.ts `EnrollmentDoor` and station/src/mesh/relay-watch.ts `watchRelay`):
+// accepts a single bidirectional stream, reads one newline-delimited JSON request (`enroll`, `resume`, or `watch`,
+// up to 64 KiB). `enroll` / `resume` return a one-shot signed registration reply; `watch` authenticates the
+// registered relay, verifies its initial transit announcement, and streams coalesced atomic directory snapshots
+// (`begin` / `record` / `end`) while reading address updates, closing immediately on revocation.
+
+let ENROLL_MAX_CONNS : Int = 32
+let ENROLL_MAX_LINE : Int = 65536
+let ENROLL_DEADLINE_MS : Int64 = 10000L
+let ENROLL_ERR_DEADLINE_MS : Int64 = 1000L
+let WATCH_WRITE_DEADLINE_MS : Int64 = 15000L
+
+enum EnrollStage {
+  AcceptBi
+  ReadLine
+  WaitAnswer
+  WriteReply(Bool)
+  FinishStream(Bool)
+  WaitClosed
+  Watching
+}
+
+struct EnrollConn {
+  id : Int64
+  conn : Int64
+  remote : String
+  mut stream : Int64
+  mut stage : EnrollStage
+  mut deadline : Int64
+  mut call_id : Int64
+  mut write_call_id : Int64
+  mut write_deadline : Int64
+  chunks : Array[Bytes]
+  mut head_off : Int
+  mut bytes_len : Int
+  mut scan_ci : Int
+  mut scan_before : Int
+}
+
+struct EnrollState {
+  conns : Map[Int64, EnrollConn]
+  by_call : Map[Int64, Int64]
+  mut next : Int64
+}
+
+struct RelayWatcher {
+  eid : Int64
+  sid : String
+  node : String
+  mut revision : Int64
+  mut in_flight : Bool
+  mut dirty : Bool
+}
+
+fn EnrollState::new() -> EnrollState {
+  EnrollState::{ conns: Map::new(), by_call: Map::new(), next: 0L }
+}
+
+fn Plane::enroll_issue(self : Plane, ec : EnrollConn, stage : EnrollStage, op : mesh_door::ShellEnvelope) -> Unit {
+  ec.stage = stage
+  let serial = self.issue(op)
+  ec.call_id = serial
+  self.mesh_ops.enroll.by_call.set(serial, ec.id)
+}
+
+fn Plane::enroll_issue_read(self : Plane, ec : EnrollConn) -> Unit {
+  let serial = self.issue(mesh_door::direct_istream_read(ec.stream))
+  ec.call_id = serial
+  self.mesh_ops.enroll.by_call.set(serial, ec.id)
+}
+
+fn Plane::enroll_issue_write(self : Plane, ec : EnrollConn, payload : Bytes, now : Int64) -> Unit {
+  let serial = self.issue(mesh_door::direct_istream_write(ec.stream, payload))
+  ec.write_call_id = serial
+  ec.write_deadline = now + WATCH_WRITE_DEADLINE_MS
+  self.mesh_ops.enroll.by_call.set(serial, ec.id)
+}
+
+fn Plane::enroll_send_dir(self : Plane, msg : MeshDirMsg) -> Bool {
+  let dir = match self.inbox.mesh_dir.lock() { Some(ch) => Some(ch); None => None }
+  self.inbox.mesh_dir.unlock()
+  match dir { Some(ch) => ch.send(msg); None => false }
+}
+
+fn Plane::enroll_drop_with(self : Plane, ec : EnrollConn, code : Int, reason : String, notify_dir : Bool) -> Unit {
+  if ec.call_id != 0L {
+    let _ = self.mesh_ops.enroll.by_call.remove(ec.call_id)
+    ec.call_id = 0L
+  }
+  if ec.write_call_id != 0L {
+    let _ = self.mesh_ops.enroll.by_call.remove(ec.write_call_id)
+    ec.write_call_id = 0L
+  }
+  let _ = self.mesh_ops.enroll.conns.remove(ec.id)
+  let _ = self.issue(mesh_door::direct_conn_close(ec.conn, code, reason))
+  if notify_dir { let _ = self.enroll_send_dir(MeshDirMsg::WatchClosed(ec.id)) }
+}
+
+fn Plane::enroll_drop(self : Plane, ec : EnrollConn) -> Unit {
+  self.enroll_drop_with(ec, 0, "relay enrollment ended", false)
+}
+
+fn enroll_err_json(why : String, code : String) -> String {
+  let fields : Array[(String, base_codec::Json)] = [("error", base_codec::json_str(why))]
+  if code != "" { fields.push(("code", base_codec::json_str(code))) }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn Plane::enroll_send_reply(self : Plane, ec : EnrollConn, is_err : Bool, line : String, now : Int64) -> Unit {
+  if ec.stream < 0L { self.enroll_drop(ec); return }
+  ec.deadline = now + (if is_err { ENROLL_ERR_DEADLINE_MS } else { ENROLL_DEADLINE_MS })
+  self.enroll_issue(ec, WriteReply(is_err), mesh_door::direct_istream_write(ec.stream, (line + "\n").to_bytes()))
+}
+
+// Extracts one `\n`-delimited line from `ec.chunks` in O(N) using `head_off` and `scan_ci`/`scan_before`,
+// advancing `head_off` in place without copying the trailing suffix on pipelined lines.
+// Returns: Ok(Some(line)) if a complete line was extracted, Ok(None) if more bytes are needed, Err(why) if > limit.
+fn enroll_take_line(ec : EnrollConn) -> Result[Option[String], String] {
+  let mut found_ci = -1
+  let mut found_bi = -1
+  let mut ci = ec.scan_ci
+  while ci < ec.chunks.length() {
+    let c = ec.chunks[ci]
+    let start = if ci == 0 { ec.head_off } else { 0 }
+    for bi in start..<c.length() {
+      if c[bi].to_int() == 10 { found_ci = ci; found_bi = bi; break }
+    }
+    if found_ci >= 0 { break }
+    ec.scan_before += c.length() - start
+    ci += 1
+    ec.scan_ci = ci
+  }
+  if found_ci < 0 {
+    if ec.bytes_len > ENROLL_MAX_LINE { return Err("head too large") }
+    return Ok(None)
+  }
+  let line_len = ec.scan_before + (if found_ci == 0 { found_bi - ec.head_off } else { found_bi })
+  if line_len > ENROLL_MAX_LINE { return Err("head too large") }
+  let buf = Bytes::new(line_len)
+  let mut at = 0
+  for i in 0..<(found_ci + 1) {
+    let c = ec.chunks[i]
+    let start = if i == 0 { ec.head_off } else { 0 }
+    let end = if i == found_ci { found_bi } else { c.length() }
+    for j in start..<end { buf[at] = c[j]; at += 1 }
+  }
+  let next_off = found_bi + 1
+  let drop_count = if next_off >= ec.chunks[found_ci].length() { found_ci + 1 } else { found_ci }
+  if drop_count > 0 {
+    let rest : Array[Bytes] = []
+    for i in drop_count..<ec.chunks.length() { rest.push(ec.chunks[i]) }
+    ec.chunks.clear()
+    for r in rest { ec.chunks.push(r) }
+  }
+  ec.head_off = if drop_count > found_ci { 0 } else { next_off }
+  ec.bytes_len -= line_len + 1
+  ec.scan_ci = 0
+  ec.scan_before = 0
+  Ok(Some(buf.to_string()))
+}
+
+fn Plane::enroll_drain_watch_lines(self : Plane, ec : EnrollConn) -> Bool {
+  while true {
+    match enroll_take_line(ec) {
+      Ok(Some(line)) => {
+        if !self.enroll_send_dir(MeshDirMsg::WatchUpdate(ec.id, line)) {
+          self.enroll_drop_with(ec, 0, "relay directory ended", true)
+          return false
+        }
+      }
+      Ok(None) => return true
+      Err(why) => {
+        self.enroll_drop_with(ec, 0, why, true)
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn Plane::enroll_accepted(self : Plane, handle : Int64, remote : String, now : Int64) -> Unit {
+  let st = self.mesh_ops.enroll
+  if st.conns.length() >= ENROLL_MAX_CONNS {
+    let _ = self.issue(mesh_door::direct_conn_close(handle, 1, "relay enrollment busy"))
+    return
+  }
+  st.next += 1L
+  let id = st.next
+  let ec = EnrollConn::{
+    id, conn: handle, remote, stream: -1L, stage: AcceptBi,
+    deadline: now + ENROLL_DEADLINE_MS, call_id: 0L, write_call_id: 0L, write_deadline: 0L,
+    chunks: [], head_off: 0, bytes_len: 0, scan_ci: 0, scan_before: 0,
+  }
+  st.conns.set(id, ec)
+  self.enroll_issue(ec, AcceptBi, mesh_door::direct_conn_accept_bi(handle))
+}
+
+fn Plane::enroll_completed(self : Plane, d : host_shim::ShellDone, now : Int64) -> Bool {
+  let st = self.mesh_ops.enroll
+  let eid = match st.by_call.get(d.id) { Some(id) => id; None => return false }
+  let _ = st.by_call.remove(d.id)
+  let ec = match st.conns.get(eid) { Some(c) => c; None => return true }
+  match ec.stage {
+    Watching => {
+      if d.id == ec.write_call_id {
+        ec.write_call_id = 0L
+        ec.write_deadline = 0L
+        if d.error != "" {
+          self.enroll_drop_with(ec, 0, "relay directory write failed", true)
+          return true
+        }
+        let _ = self.enroll_send_dir(MeshDirMsg::WatchFlushed(ec.id))
+        return true
+      }
+      if d.id == ec.call_id {
+        ec.call_id = 0L
+        if d.error != "" {
+          self.enroll_drop_with(ec, 0, "relay directory ended", true)
+          return true
+        }
+        let chunk = d.bytes.unwrap_or(Bytes::new(0))
+        if chunk.length() == 0 {
+          self.enroll_drop_with(ec, 0, "relay directory ended", true)
+          return true
+        }
+        ec.chunks.push(chunk)
+        ec.bytes_len += chunk.length()
+        if !self.enroll_drain_watch_lines(ec) { return true }
+        self.enroll_issue_read(ec)
+        return true
+      }
+      return true
+    }
+    _ => ()
+  }
+  ec.call_id = 0L
+  match ec.stage {
+    AcceptBi => {
+      if d.error != "" { self.enroll_drop(ec); return true }
+      let sid = station_common::json_int64_field(decoded(d.json), "id").unwrap_or(-1L)
+      if sid < 0L { self.enroll_drop(ec); return true }
+      ec.stream = sid
+      ec.deadline = now + ENROLL_DEADLINE_MS
+      self.enroll_issue(ec, ReadLine, mesh_door::direct_istream_read(sid))
+    }
+    ReadLine => {
+      if d.error != "" { self.enroll_drop(ec); return true }
+      let chunk = d.bytes.unwrap_or(Bytes::new(0))
+      if chunk.length() == 0 {
+        if ec.bytes_len == 0 { self.enroll_drop(ec) }
+        else { self.enroll_send_reply(ec, true, enroll_err_json("stream ended mid-line", ""), now) }
+        return true
+      }
+      ec.chunks.push(chunk)
+      ec.bytes_len += chunk.length()
+      match enroll_take_line(ec) {
+        Err(why) => { self.enroll_send_reply(ec, true, enroll_err_json(why, ""), now); return true }
+        Ok(None) => { self.enroll_issue(ec, ReadLine, mesh_door::direct_istream_read(ec.stream)); return true }
+        Ok(Some(line)) => {
+          ec.stage = WaitAnswer
+          ec.deadline = now + ENROLL_DEADLINE_MS
+          if !self.enroll_send_dir(MeshDirMsg::Enroll(ec.id, ec.remote, line)) {
+            self.enroll_send_reply(ec, true, enroll_err_json("relay enrollment is not available for this scope", "relay_scope_unavailable"), now)
+          }
+        }
+      }
+    }
+    WaitAnswer => ()
+    WriteReply(is_err) => {
+      if d.error != "" { self.enroll_drop(ec); return true }
+      self.enroll_issue(ec, FinishStream(is_err), mesh_door::direct_istream_finish(ec.stream))
+    }
+    FinishStream(is_err) => {
+      if d.error != "" { self.enroll_drop(ec); return true }
+      ec.deadline = now + (if is_err { ENROLL_ERR_DEADLINE_MS } else { ENROLL_DEADLINE_MS })
+      self.enroll_issue(ec, WaitClosed, mesh_door::ShellEnvelope::{ op: "conn.closed", args: base_codec::json_obj([("id", base_codec::json_int64(ec.conn))]), bytes: None })
+    }
+    WaitClosed => self.enroll_drop(ec)
+    Watching => ()
+  }
+  true
+}
+
+fn Plane::enroll_reply(self : Plane, eid : Int64, ok : Bool, line : String, now : Int64) -> Unit {
+  let ec = match self.mesh_ops.enroll.conns.get(eid) { Some(c) => c; None => return }
+  match ec.stage {
+    WaitAnswer => self.enroll_send_reply(ec, !ok, line, now)
+    _ => ()
+  }
+}
+
+fn Plane::enroll_watch_push(self : Plane, eid : Int64, payload : String, now : Int64) -> Unit {
+  let ec = match self.mesh_ops.enroll.conns.get(eid) {
+    Some(c) => c
+    None => { let _ = self.enroll_send_dir(MeshDirMsg::WatchClosed(eid)); return }
+  }
+  if ec.stream < 0L { self.enroll_drop_with(ec, 0, "relay directory ended", true); return }
+  match ec.stage {
+    WaitAnswer => {
+      ec.stage = Watching
+      ec.deadline = 0L
+      if !self.enroll_drain_watch_lines(ec) { return }
+      self.enroll_issue_read(ec)
+      self.enroll_issue_write(ec, payload.to_bytes(), now)
+    }
+    Watching => self.enroll_issue_write(ec, payload.to_bytes(), now)
+    _ => ()
+  }
+}
+
+fn Plane::enroll_watch_close(self : Plane, eid : Int64, code : Int, reason : String) -> Unit {
+  let ec = match self.mesh_ops.enroll.conns.get(eid) { Some(c) => c; None => return }
+  self.enroll_drop_with(ec, code, reason, false)
+}
+
+fn Plane::enroll_tick(self : Plane, now : Int64) -> Unit {
+  let expired : Array[EnrollConn] = []
+  let stalled : Array[EnrollConn] = []
+  for id in self.mesh_ops.enroll.conns.keys() {
+    let ec = self.mesh_ops.enroll.conns[id]
+    match ec.stage {
+      Watching => if ec.write_call_id != 0L && ec.write_deadline > 0L && now >= ec.write_deadline { stalled.push(ec) }
+      _ => if ec.deadline > 0L && now >= ec.deadline { expired.push(ec) }
+    }
+  }
+  for ec in expired { self.enroll_drop(ec) }
+  for ec in stalled { self.enroll_drop_with(ec, 0, "relay directory consumer stalled", true) }
+}
+
+/// Answers an enrollment or watch request on `MeshDir`'s thread (enrollment-door.ts `EnrollmentDoor.serve`).
+fn MeshDir::enroll(self : MeshDir, eid : Int64, remote : String, line : String) -> Unit {
+  let req = match base_codec::json_parse(line) {
+    Ok(v) => v
+    Err(_) => { let _ = self.plane.enroll_reply_to(eid, false, enroll_err_json("invalid relay enrollment request", "")); return }
+  }
+  let op = station_common::json_str_field(req, "op").unwrap_or("")
+  if op == "watch" {
+    self.watch_open(eid, remote, req)
+    return
+  }
+  let (ok, reply) = self.enroll_answer(remote, req)
+  let _ = self.plane.enroll_reply_to(eid, ok, reply)
+}
+
+fn MeshDir::enroll_resume_or_redeem(self : MeshDir, op : String, sid : String, token : Option[String], remote : String) -> Result[SignedRecord, (String, String)] {
+  if (op != "enroll" && op != "resume") || sid == "" || (op == "enroll" && token.is_none()) || !self.scopes.contains(sid) {
+    return Err(("relay enrollment is not available for this scope", "relay_scope_unavailable"))
+  }
+  let reg = if op == "resume" {
+    match relay_registration_read(self.db, self.id, sid, remote) {
+      Ok(Some(r)) => r
+      Ok(None) => return Err(("relay identity is not registered in this scope", "relay_not_registered"))
+      Err(e) => return Err((e, ""))
+    }
+  } else {
+    match relay_token_redeem(self.db, self.id, sid, token.unwrap_or(""), remote, clock_now_ms_wall()) {
+      Ok(r) => r
+      Err(e) => return Err((e, ""))
+    }
+  }
+  if reg.revoked != 0 || reg.node != remote || reg.sid != sid || reg.issuer != self.id {
+    return Err(("relay identity is not registered in this scope", "relay_not_registered"))
+  }
+  if !self.scopes.contains(sid) {
+    return Err(("relay enrollment is not available for this scope", "relay_scope_unavailable"))
+  }
+  let signed = match sign_relay_record(reg, self.seed) {
+    Ok(s) => s
+    Err(e) => return Err((e, ""))
+  }
+  match relay_take(self.db, signed, sid, [self.id]) {
+    Ok(_) => ()
+    Err(e) => return Err((e, ""))
+  }
+  match self.take_registrations(sid, [signed]) {
+    Ok(_) => ()
+    Err(e) => return Err((e, ""))
+  }
+  Ok(signed)
+}
+
+fn MeshDir::enroll_answer(self : MeshDir, remote : String, req : base_codec::Json) -> (Bool, String) {
+  let op = station_common::json_str_field(req, "op").unwrap_or("")
+  let sid = station_common::json_str_field(req, "scope").unwrap_or("")
+  let token = station_common::json_str_field(req, "token")
+  match self.enroll_resume_or_redeem(op, sid, token, remote) {
+    Ok(signed) => {
+      let record_json = match base_codec::json_parse(signed.body) { Ok(v) => v; Err(_) => base_codec::json_null() }
+      let ok_obj = base_codec::json_obj([
+        ("record", record_json), ("body", base_codec::json_str(signed.body)), ("signature", base_codec::json_str(signed.signature)),
+      ])
+      (true, base_codec::json_stringify(base_codec::json_obj([("ok", ok_obj)])))
+    }
+    Err((why, code)) => (false, enroll_err_json(why, code))
+  }
+}
+
+/// scope-sync.ts `relayView`: returns the relay's active generation in `sid` if still registered and unrevoked.
+fn MeshDir::relay_view_gen(self : MeshDir, sid : String, node : String) -> Result[Int64, String] {
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return Err("relay registration removed") }
+  for r in s.records {
+    let v = match base_codec::json_parse(r.body) { Ok(v) => v; Err(_) => continue }
+    if station_common::json_str_field(v, "node") == Some(node) && station_common::json_int64_field(v, "revoked") == Some(0L) {
+      let gen = station_common::json_int64_field(v, "generation").unwrap_or(0L)
+      if gen >= 1L && s.nodes.contains(node) && s.generations.get(node) == Some(gen) { return Ok(gen) }
+    }
+  }
+  Err("relay registration removed")
+}
+
+/// scope-sync.ts `relayAnnouncement`: validates and stores a relay's signed transit announcement.
+fn MeshDir::relay_announcement(self : MeshDir, sid : String, node : String, raw : base_codec::Json) -> Result[Unit, String] {
+  let gen = self.relay_view_gen(sid, node)?
+  let signed = match SignedRecord::of(raw) { Some(s) => s; None => return Err("invalid relay announcement") }
+  let ann = announcement_of(signed, sid, [node], minimum_generation=gen)?
+  if !ann.transit { return Err("a relay must advertise forwarding capability") }
+  self.take_announcements(sid, [signed])
+}
+
+/// Builds a newline-delimited `begin` / `record`* / `end` snapshot matching `libs/mesh-transport/src/directory.rs`.
+fn MeshDir::relay_snapshot_payload(self : MeshDir, sid : String, node : String, version : Int64) -> Result[String, String] {
+  let gen = self.relay_view_gen(sid, node)?
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return Err("relay registration removed") }
+  let recs = self.records(sid)
+  let gens : Array[(String, base_codec::Json)] = []
+  for k in s.generations.keys() { gens.push((k, base_codec::json_int64(s.generations[k]))) }
+  let begin = base_codec::json_obj([
+    ("begin", base_codec::json_int64(version)),
+    ("scope", base_codec::json_str(s.sid)),
+    ("generation", base_codec::json_int64(gen)),
+    ("nodes", strs_json(s.nodes)),
+    ("generations", base_codec::json_obj(gens)),
+    ("relayUrls", strs_json(s.relay_urls)),
+    ("globalRelays", s.globals),
+    ("count", base_codec::json_int(recs.length())),
+  ])
+  let lines : Array[String] = [base_codec::json_stringify(begin)]
+  for r in recs {
+    lines.push(base_codec::json_stringify(base_codec::json_obj([("record", r.to_json())])))
+  }
+  lines.push(base_codec::json_stringify(base_codec::json_obj([("end", base_codec::json_int64(version))])))
+  Ok(lines.join("\n") + "\n")
+}
+
+fn MeshDir::watch_open(self : MeshDir, eid : Int64, remote : String, req : base_codec::Json) -> Unit {
+  let sid = station_common::json_str_field(req, "scope").unwrap_or("")
+  match self.enroll_resume_or_redeem("resume", sid, None, remote) {
+    Ok(_) => ()
+    Err((why, code)) => { let _ = self.plane.enroll_reply_to(eid, false, enroll_err_json(why, code)); return }
+  }
+  let ann = base_codec::json_get(req, "announcement").unwrap_or(base_codec::json_null())
+  match self.relay_announcement(sid, remote, ann) {
+    Ok(_) => ()
+    Err(why) => { let _ = self.plane.enroll_reply_to(eid, false, enroll_err_json(why, "")); return }
+  }
+  self.watchers.set(eid, RelayWatcher::{ eid, sid, node: remote, revision: 0L, in_flight: false, dirty: true })
+  self.watcher_pump(eid)
+}
+
+fn MeshDir::watcher_pump(self : MeshDir, eid : Int64) -> Unit {
+  let w = match self.watchers.get(eid) { Some(w) => w; None => return }
+  if w.in_flight || !w.dirty { return }
+  match self.relay_snapshot_payload(w.sid, w.node, w.revision + 1L) {
+    Ok(payload) => {
+      w.revision += 1L
+      w.dirty = false
+      w.in_flight = true
+      let _ = self.plane.enroll_watch_push_to(eid, payload)
+    }
+    Err(_) => {
+      let _ = self.watchers.remove(eid)
+      let _ = self.plane.enroll_watch_close_to(eid, 1, "relay registration removed")
+    }
+  }
+}
+
+fn MeshDir::watchers_notify(self : MeshDir, sid : String) -> Unit {
+  let eids : Array[Int64] = []
+  for eid in self.watchers.keys() { eids.push(eid) }
+  for eid in eids {
+    let w = match self.watchers.get(eid) { Some(w) => w; None => continue }
+    if sid != "" && w.sid != sid { continue }
+    match self.relay_view_gen(w.sid, w.node) {
+      Ok(_) => {
+        w.dirty = true
+        if !w.in_flight { self.watcher_pump(eid) }
+      }
+      Err(_) => {
+        // Revocation closes the transport immediately, even if a snapshot write waits (relay-watch.ts:12-14).
+        let _ = self.watchers.remove(eid)
+        let _ = self.plane.enroll_watch_close_to(eid, 1, "relay registration removed")
+      }
+    }
+  }
+}
+
+fn MeshDir::watch_update(self : MeshDir, eid : Int64, line : String) -> Unit {
+  let w = match self.watchers.get(eid) { Some(w) => w; None => return }
+  let msg = match base_codec::json_parse(line) {
+    Ok(v) => v
+    Err(_) => {
+      let _ = self.watchers.remove(eid)
+      let _ = self.plane.enroll_watch_close_to(eid, 0, "invalid relay address update")
+      return
+    }
+  }
+  let ann = match base_codec::json_get(msg, "announcement") {
+    Some(a) => a
+    None => {
+      let _ = self.watchers.remove(eid)
+      let _ = self.plane.enroll_watch_close_to(eid, 0, "invalid relay address update")
+      return
+    }
+  }
+  match self.relay_announcement(w.sid, w.node, ann) {
+    Ok(_) => ()
+    Err(why) => {
+      let _ = self.watchers.remove(eid)
+      let _ = self.plane.enroll_watch_close_to(eid, 0, why)
+    }
+  }
+}
+
+fn MeshDir::watch_flushed(self : MeshDir, eid : Int64) -> Unit {
+  let w = match self.watchers.get(eid) { Some(w) => w; None => return }
+  w.in_flight = false
+  if w.dirty { self.watcher_pump(eid) }
+}
+
+fn MeshDir::watch_closed(self : MeshDir, eid : Int64) -> Unit {
+  let _ = self.watchers.remove(eid)
+}
+
+fn MeshDir::watchers_close_all(self : MeshDir) -> Unit {
+  let eids : Array[Int64] = []
+  for eid in self.watchers.keys() { eids.push(eid) }
+  for eid in eids {
+    let _ = self.watchers.remove(eid)
+    let _ = self.plane.enroll_watch_close_to(eid, 0, "relay directory ended")
+  }
+}

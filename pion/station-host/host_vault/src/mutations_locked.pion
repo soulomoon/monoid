@@ -1,0 +1,337 @@
+import "base_codec"
+import "jscase"
+import "sql_db"
+import "station_vault"
+import "vault"
+
+// Encrypted-vault member settlement handlers for:
+//   POST /vault/saves      (secrets.ts `saved`)
+//   POST /vault/described  (secrets.ts `described`)
+//   POST /vault/removed    (secrets.ts `removed`)
+
+fn close_vault_card_in_tx(tx : sql_db::Db, now_ms : Int64, session : String, req_id : String, outcome_status : String) -> Result[Unit, GrantError] {
+  let rows = match tx.all(
+    "SELECT e.thread, e.n, e.card FROM entries e JOIN thread_sessions m ON m.thread=e.thread WHERE m.session=?1 AND e.kind='message' AND e.card IS NOT NULL AND (json_extract(e.card,'$.vault.id')=?2 OR json_extract(e.card,'$.vault.request')=?2)",
+    [text(session), text(req_id)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return Err(Storage)
+  }
+  for r in rows {
+    let tid = match r.get("thread") {
+      Some(Num(d, repr)) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64())
+      _ => continue
+    }
+    let n = match r.get("n") {
+      Some(Num(d, repr)) => sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64())
+      _ => continue
+    }
+    match tx.run(
+      "INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) VALUES(?1,?2,'',?3)",
+      [base_codec::json_int64(tid), base_codec::json_int64(n), base_codec::json_int64(now_ms)],
+    ) {
+      Ok(_) => ()
+      Err(_) => return Err(Storage)
+    }
+    match base_codec::json_parse(row_text(r, "card")) {
+      Ok(Obj(cfs)) => {
+        let card_copy : Array[(String, base_codec::Json)] = []
+        for kv in cfs { card_copy.push(kv) }
+        match base_codec::json_get(base_codec::json_obj(card_copy), "vault") {
+          Some(Obj(vfs)) => {
+            let vcopy : Array[(String, base_codec::Json)] = []
+            for kv in vfs { vcopy.push(kv) }
+            base_codec::json_obj_set(vcopy, "outcome", base_codec::json_obj([("status", text(outcome_status))]))
+            base_codec::json_obj_set(card_copy, "vault", base_codec::json_obj(vcopy))
+            match tx.run(
+              "UPDATE entries SET card=?1 WHERE thread=?2 AND n=?3",
+              [text(base_codec::json_stringify(base_codec::json_obj(card_copy))), base_codec::json_int64(tid), base_codec::json_int64(n)],
+            ) {
+              Ok(_) => ()
+              Err(_) => return Err(Storage)
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+fn json_with_vault(r : base_codec::Json, vault_id : String) -> base_codec::Json {
+  match r {
+    Obj(fs) => {
+      let copy : Array[(String, base_codec::Json)] = []
+      for kv in fs { copy.push(kv) }
+      base_codec::json_obj_set(copy, "vault", text(vault_id))
+      base_codec::json_obj(copy)
+    }
+    _ => r
+  }
+}
+
+pub fn VaultActor::settle_locked_save(
+  self : VaultActor,
+  ws : String,
+  home : String,
+  viewer_sub : String,
+  viewer_email : String,
+  lock : vault::LockView,
+  body : base_codec::Json,
+  now : Int64,
+) -> Result[String, GrantError] {
+  if !valid_workspace(ws) || lock.ws != ws || !lock.members.contains(viewer_sub) {
+    return Err(Refused(403, "workspace membership required"))
+  }
+  let req_id = field(body, "request").trim()
+  let vault_id = field(body, "vault").trim()
+  if req_id == "" || vault_id == "" || vault_id == "plain" {
+    return Err(Refused(400, "request and encrypted vault id are required"))
+  }
+  let email_lc = jscase::lower(viewer_email.trim())
+  let res = with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[String, GrantError] {
+    let key = held_key(ws, req_id)
+    let box_opt : Option[Bytes] = match entries.get(key) {
+      Some(Pending(b, until)) if until > now => Some(b.to_bytes())
+      _ => None
+    }
+    let grant_opt : Option[base_codec::Json] = match base_codec::json_get(body, "grant") {
+      Some(Obj(gfs)) => Some(base_codec::json_obj(gfs))
+      _ => None
+    }
+    let (item_id, maybe_lease) = db.tx_err(fn(tx : sql_db::Db) -> Result[(String, Option[(Lease, Int64)]), GrantError] {
+      let row = match tx.first(
+        "SELECT r.body,r.session FROM vault_requests r JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=? AND r.status='pending' AND s.archived_at IS NULL AND COALESCE(s.ws,?)=r.ws",
+        [text(ws), text(req_id), text(home)],
+      ) {
+        Ok(Some(r)) => r
+        Ok(None) => return Err(Refused(409, "request is no longer pending"))
+        Err(_) => return Err(Storage)
+      }
+      let r = from_row(row, "body")?
+      let session = row_text(row, "session")
+      if field(r, "vault") == "plain" {
+        return Err(Refused(409, "no such request to keep a secret in a vault"))
+      }
+      let save = match base_codec::json_get(r, "save") {
+        Some(Obj(sfs)) => base_codec::json_obj(sfs)
+        _ => return Err(Refused(409, "no such request to keep a secret in a vault"))
+      }
+      if email_lc == "" || jscase::lower(field(r, "owner")) != email_lc {
+        return Err(Refused(403, "only the person it is kept for decides it"))
+      }
+      if integer(r, "at").unwrap_or(0L) + 86400L <= now {
+        return Err(Refused(409, "request expired"))
+      }
+      let iid = field(r, "item")
+      let (item, members) = locked_item(tx, ws, vault_id, iid)?
+      if !members.contains(viewer_sub) {
+        return Err(Refused(403, "no such vault of theirs here"))
+      }
+      if field(item.listing, "name") != field(save, "name") {
+        return Err(Refused(409, "the item is not in that vault here: bring its copy first"))
+      }
+      let mut built_lease : Option[(Lease, Int64)] = None
+      match (grant_opt, box_opt) {
+        (Some(g), Some(box)) => {
+          if signer_allowed(lock, members, g, station_vault::TAG_GRANT, viewer=Some(viewer_sub)) {
+            let r_eff = json_with_vault(r, vault_id)
+            match verify_grant(g, r_eff, box, item, now) {
+              Ok(checked) => {
+                let sign_key = field(base_codec::json_get(g, "sig").unwrap_or(base_codec::json_null()), "key")
+                match member_signer_of(lock, members, sign_key, viewer=Some(viewer_sub)) {
+                  Some((signer, device)) => {
+                    let lease = Lease::{
+                      signer: signer,
+                      device: device,
+                      sign_key: sign_key,
+                      vault: vault_id,
+                      item: iid,
+                      scope_name: field(g, "scope"),
+                      session: checked.session,
+                      mode: field(g, "mode"),
+                      hosts: checked.hosts.to_imm(),
+                      filename: checked.secret.fields.get("filename").unwrap_or(""),
+                      username: checked.secret.fields.get("username").unwrap_or(""),
+                      secret: checked.secret.value().unwrap_or(""),
+                      once: field(g, "scope") == "once",
+                      idle_sec: checked.idle_sec,
+                    }
+                    built_lease = Some((lease, checked.expires_sec))
+                  }
+                  None => ()
+                }
+              }
+              Err(_) => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      match write_request(
+        tx,
+        "UPDATE vault_requests SET status='granted',body=json_set(body,'$.status','granted','$.vault',?3) WHERE ws=?1 AND id=?2 AND status='pending'",
+        [text(ws), text(req_id), text(vault_id)],
+      ) {
+        Ok(1) => ()
+        _ => return Err(Storage)
+      }
+      close_vault_card_in_tx(tx, now * 1000L, session, req_id, "granted")?
+      Ok((iid, built_lease))
+    }, storage)?
+    match maybe_lease {
+      Some((lease, exp)) => entries.set(key, Held::Granted(lease, exp, 0))
+      None => { let _ = entries.remove(key) }
+    }
+    Ok(base_codec::json_stringify(base_codec::json_obj([
+      ("ok", base_codec::json_bool(true)),
+      ("vault", text(vault_id)),
+      ("item", text(item_id)),
+    ])))
+  })
+  if res.is_ok() { unsaved_drop(Some(self.unsaved), ws, req_id) }
+  res
+}
+
+pub fn VaultActor::settle_locked_describe(
+  self : VaultActor,
+  ws : String,
+  home : String,
+  viewer_sub : String,
+  lock : vault::LockView,
+  body : base_codec::Json,
+  now : Int64,
+) -> Result[String, GrantError] {
+  if !valid_workspace(ws) || lock.ws != ws || !lock.members.contains(viewer_sub) {
+    return Err(Refused(403, "workspace membership required"))
+  }
+  let req_id = field(body, "request").trim()
+  if req_id == "" { return Err(Refused(400, "request is required")) }
+  let db = match sql_db::Db::attach(self.path, wait_ms=2000) { Ok(d) => d; Err(_) => return Err(Storage) }
+  let res = db.tx_err(fn(tx : sql_db::Db) -> Result[String, GrantError] {
+    let row = match tx.first(
+      "SELECT r.body,r.session FROM vault_requests r JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=? AND r.status='pending' AND s.archived_at IS NULL AND COALESCE(s.ws,?)=r.ws",
+      [text(ws), text(req_id), text(home)],
+    ) {
+      Ok(Some(r)) => r
+      Ok(None) => return Err(Refused(409, "request is no longer pending"))
+      Err(_) => return Err(Storage)
+    }
+    let r = from_row(row, "body")?
+    let session = row_text(row, "session")
+    let vault_id = field(r, "vault")
+    if vault_id == "" || vault_id == "plain" {
+      return Err(Refused(409, "no such request to rename an item of a vault"))
+    }
+    let want = match base_codec::json_get(r, "describe") {
+      Some(Obj(dfs)) => base_codec::json_obj(dfs)
+      _ => return Err(Refused(409, "no such request to rename an item of a vault"))
+    }
+    if integer(r, "at").unwrap_or(0L) + 86400L <= now {
+      return Err(Refused(409, "request expired"))
+    }
+    let (item, members) = locked_item(tx, ws, vault_id, field(r, "item"))?
+    if !members.contains(viewer_sub) {
+      return Err(Refused(403, "only the vault's members decide its requests"))
+    }
+    if field(item.listing, "name") != field(want, "name") || field(item.listing, "about") != field(want, "about") {
+      return Err(Refused(409, "the item does not say so here: bring its copy first"))
+    }
+    match write_request(
+      tx,
+      "UPDATE vault_requests SET status='granted',body=json_set(body,'$.status','granted') WHERE ws=?1 AND id=?2 AND status='pending'",
+      [text(ws), text(req_id)],
+    ) {
+      Ok(1) => ()
+      _ => return Err(Storage)
+    }
+    close_vault_card_in_tx(tx, now * 1000L, session, req_id, "granted")?
+    Ok("{\"ok\":true}")
+  }, storage)
+  db.close()
+  res
+}
+
+pub fn VaultActor::settle_locked_remove(
+  self : VaultActor,
+  ws : String,
+  home : String,
+  viewer_sub : String,
+  lock : vault::LockView,
+  body : base_codec::Json,
+  now : Int64,
+) -> Result[String, GrantError] {
+  if !valid_workspace(ws) || lock.ws != ws || !lock.members.contains(viewer_sub) {
+    return Err(Refused(403, "workspace membership required"))
+  }
+  let req_id = field(body, "request").trim()
+  if req_id == "" { return Err(Refused(400, "request is required")) }
+  with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[String, GrantError] {
+    let (vault_id, item_id) = db.tx_err(fn(tx : sql_db::Db) -> Result[(String, String), GrantError] {
+      let row = match tx.first(
+        "SELECT r.body,r.session FROM vault_requests r JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=? AND r.status='pending' AND s.archived_at IS NULL AND COALESCE(s.ws,?)=r.ws",
+        [text(ws), text(req_id), text(home)],
+      ) {
+        Ok(Some(r)) => r
+        Ok(None) => return Err(Refused(409, "request is no longer pending"))
+        Err(_) => return Err(Storage)
+      }
+      let r = from_row(row, "body")?
+      let session = row_text(row, "session")
+      let vid = field(r, "vault")
+      if vid == "" || vid == "plain" {
+        return Err(Refused(409, "no such request to delete an item of a vault"))
+      }
+      match base_codec::json_get(r, "remove") {
+        Some(Obj(_)) => ()
+        _ => return Err(Refused(409, "no such request to delete an item of a vault"))
+      }
+      if integer(r, "at").unwrap_or(0L) + 86400L <= now {
+        return Err(Refused(409, "request expired"))
+      }
+      let vrow = match tx.first("SELECT body FROM vaults WHERE ws=? AND id=?", [text(ws), text(vid)]) {
+        Ok(Some(vr)) => vr
+        Ok(None) => return Err(Refused(403, "only the vault's members decide its requests"))
+        Err(_) => return Err(Storage)
+      }
+      let vbody = from_row(vrow, "body")?
+      if !arr(vbody, "members").contains(viewer_sub) {
+        return Err(Refused(403, "only the vault's members decide its requests"))
+      }
+      let iid = field(r, "item")
+      match tx.first("SELECT body FROM vault_items WHERE ws=? AND vault=? AND id=?", [text(ws), text(vid), text(iid)]) {
+        Ok(Some(ir)) => {
+          let ibody = from_row(ir, "body")?
+          if !(base_codec::json_get(ibody, "deleted") is Some(Bool(true))) {
+            return Err(Refused(409, "the item is not deleted here: bring its copy first"))
+          }
+        }
+        Ok(None) => ()
+        Err(_) => return Err(Storage)
+      }
+      match write_request(
+        tx,
+        "UPDATE vault_requests SET status='granted',body=json_set(body,'$.status','granted') WHERE ws=?1 AND id=?2 AND status='pending'",
+        [text(ws), text(req_id)],
+      ) {
+        Ok(1) => ()
+        _ => return Err(Storage)
+      }
+      close_vault_card_in_tx(tx, now * 1000L, session, req_id, "granted")?
+      Ok((vid, iid))
+    }, storage)?
+    let prefix = ws + ":"
+    for k in entries.keys() {
+      if !k.starts_with(prefix) { continue }
+      match entries.get(k) {
+        Some(Granted(lease, _, _)) if lease.vault == vault_id && lease.item == item_id => {
+          let _ = entries.remove(k)
+        }
+        _ => ()
+      }
+    }
+    Ok("{\"ok\":true}")
+  })
+}

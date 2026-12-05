@@ -1,4 +1,4 @@
-// The MoonBit builder of the archive marks (station/mb, src/marks) prepares them as `archiveMarksStep` does: the same
+// The reader's builder of the archive marks (stillfail-pion) prepares them as `archiveMarksStep` does: the same
 // old pins and kept chats, batch by batch, give the same answers and the same tables.
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ArchiveMarkBuilder } from "../src/read/archive-mark-builder.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { archiveMarksReady, archiveMarksStep, installArchiveMarkIndex } from "./reference/backfill/archive-mark-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose marks are from before their index: 600 pins (some gone again, leaving gaps) and 300
 /// kept chats, the index installed over them, nothing of them prepared.
@@ -39,8 +39,8 @@ function tables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder prepares the archive marks batch by batch as archiveMarksStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder prepares the archive marks batch by batch as archiveMarksStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "archive-marks", "--db", mb.path]);
   try {
@@ -95,7 +95,7 @@ test("a batch asked while the station writes waits its turn, and what it was ask
   }
 });
 
-test("a MoonBit builder that stopped is started again and finishes the request", { skip: process.platform === "win32" }, async () => {
+test("a reader's builder that stopped is started again and finishes the request", { skip: process.platform === "win32" }, async () => {
   assert.notEqual(binary, null);
   const f = old(), program = join(f.dir, "builder.sh"), marker = join(f.dir, "exited");
   // the first process ends at once, as one the system stopped; the next is the builder

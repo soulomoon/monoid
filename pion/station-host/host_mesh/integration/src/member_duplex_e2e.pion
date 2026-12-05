@@ -1,0 +1,593 @@
+import "host_mesh"
+import "host_runtime"
+
+fn duplex_it_viewer(role : String, ws : String) -> host_mesh::Viewer {
+  host_mesh::Viewer::{
+    sub: "alice",
+    email: "alice@example.com",
+    name: "Alice",
+    role: role,
+    workspace: ws,
+    device: "dev-alice-1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+fn test_member_duplex_bidir_and_fin_half_close(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+    host_mesh::MemberDuplexKind::Terminal,
+    viewer,
+    "POST",
+    "/admin/api/terminals/new/view",
+    "{\"terminal\":{\"cols\":80,\"rows\":24}}",
+    "CARRY-",
+    false,
+    -101L,
+  ) {
+    Ok(q) => q
+    Err(e) => panic(e)
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let pump_res : Channel[Result[Unit, String]] = Channel::new(1)
+  let app_got : Channel[String] = Channel::new(1)
+  let client_got : Channel[(String, Bool, Bool)] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r = open.pump_socket(w, mesh_fd, prefix_to_app=open.carry, prefix_to_client="HEAD\n", close_on_app_eof=false)
+      let _ = pump_res.send(r)
+    })
+    spawn(s, fn() -> Unit {
+      let mut got = ""
+      while true {
+        let chunk = tcp_read(w, app_fd, 4096)
+        if chunk == "" { break }
+        got = got + chunk
+      }
+      let _ = tcp_write(w, app_fd, "APP-REPLY-1:")
+      let _ = tcp_write(w, app_fd, "APP-REPLY-2")
+      let _ = host_runtime::shutdown_write(app_fd)
+      tcp_close(w, app_fd)
+      let _ = app_got.send(got)
+    })
+    spawn(s, fn() -> Unit {
+      let _ = in_box.send(host_mesh::DuplexIn::Data("PART1-"))
+      let _ = in_box.send(host_mesh::DuplexIn::Data("PART2"))
+      let _ = in_box.send(host_mesh::DuplexIn::Fin)
+      let mut out = ""
+      let mut saw_finish = false
+      let mut saw_reset = false
+      while true {
+        match inbox.input.recv_timeout(5000L) {
+          Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+            out = out + chunk
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexFinish(_))) => {
+            saw_finish = true
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReset(_, _))) => {
+            saw_reset = true
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReadAck(_))) => ()
+          Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+            in_box.stop()
+            let _ = plane_done.send(true)
+            break
+          }
+          _ => break
+        }
+      }
+      let _ = client_got.send((out, saw_finish, saw_reset))
+    })
+  })
+  debug_assert(app_got.recv() == Some("CARRY-PART1-PART2"), "app must receive carry + all client chunks before FIN")
+  match client_got.recv() {
+    Some((out, fin, rst)) => {
+      debug_assert(out == "HEAD\nAPP-REPLY-1:APP-REPLY-2", "client must receive prefix + all app chunks, got: " + out)
+      debug_assert(fin && !rst, "clean FIN must emit DuplexFinish and never DuplexReset")
+    }
+    None => panic("missing client_got")
+  }
+  match pump_res.recv() {
+    Some(Ok(_)) => ()
+    Some(Err(e)) => panic("pump failed: " + e)
+    None => panic("missing pump_res")
+  }
+}
+
+fn test_member_duplex_slow_reader_backpressure(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+    host_mesh::MemberDuplexKind::Terminal,
+    viewer,
+    "POST",
+    "/admin/api/terminals/new/view",
+    "{\"terminal\":{\"cols\":80,\"rows\":24}}",
+    "",
+    true,
+    -102L,
+  ) {
+    Ok(q) => q
+    Err(e) => panic(e)
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let total_bytes = 262144
+  let sb = StringBuilder::new()
+  for _ in 0..<total_bytes { sb.write_string("Z") }
+  let payload = sb.to_string()
+  let max_seen = AtomicInt::new(0)
+  let plane_ping_ok = AtomicInt::new(0)
+  let got_len = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let _ = open.pump_socket(w, mesh_fd, close_on_app_eof=true)
+    })
+    spawn(s, fn() -> Unit {
+      let mut off = 0
+      while off < payload.length() {
+        let end = if off + 16384 < payload.length() { off + 16384 } else { payload.length() }
+        let n = tcp_write(w, app_fd, payload.slice(off, end))
+        if n <= 0 { break }
+        off += n
+      }
+      let _ = host_runtime::shutdown_write(app_fd)
+      tcp_close(w, app_fd)
+    })
+    spawn(s, fn() -> Unit {
+      let mut pending_acks = 0
+      let mut released = false
+      let mut total = 0
+      let mut sent_ping = false
+      while true {
+        match inbox.input.recv_timeout(5000L) {
+          Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+            total += chunk.length()
+            pending_acks += 1
+            if pending_acks > max_seen.load() { max_seen.store(pending_acks) }
+            if !released && pending_acks >= 8 {
+              if !sent_ping {
+                sent_ping = true
+                let _ = inbox.own_ports([4100])
+              }
+            } else if released {
+              pending_acks -= 1
+              let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+            }
+          }
+          Ok(Some(host_mesh::PlaneMessage::Own(_))) => {
+            plane_ping_ok.store(1)
+            released = true
+            while pending_acks > 0 {
+              pending_acks -= 1
+              let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+            }
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexFinish(_))) => {
+            if !released {
+              released = true
+              while pending_acks > 0 {
+                pending_acks -= 1
+                let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+              }
+            }
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+            in_box.stop()
+            let _ = plane_done.send(true)
+            break
+          }
+          _ => break
+        }
+      }
+      got_len.store(total)
+    })
+  })
+  debug_assert(plane_ping_ok.load() == 1, "Plane control message must be served while slow reader backpressures stream")
+  debug_assert(max_seen.load() <= 8, "inflight outbound chunks must never exceed window 8")
+  debug_assert(got_len.load() == total_bytes, "slow reader must receive all 256 KiB with zero loss, got: " + got_len.load().to_string())
+}
+
+fn test_member_duplex_role_downgrade_cut(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+    host_mesh::MemberDuplexKind::Terminal,
+    viewer,
+    "POST",
+    "/admin/api/terminals/new/view",
+    "{\"terminal\":{\"cols\":80,\"rows\":24}}",
+    "",
+    false,
+    -103L,
+  ) {
+    Ok(q) => q
+    Err(e) => panic(e)
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let cancel_tok = open.cancel
+  let got_first : Channel[Bool] = Channel::new(1)
+  let pump_res : Channel[Result[Unit, String]] = Channel::new(1)
+  let saw_reset = AtomicInt::new(0)
+  let leaked_after_cut = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r = open.pump_socket(w, mesh_fd, close_on_app_eof=false)
+      let _ = pump_res.send(r)
+    })
+    spawn(s, fn() -> Unit {
+      let _ = tcp_write(w, app_fd, "BEFORE")
+      let _ = got_first.recv()
+      host_runtime::cancel(cancel_tok)
+      let _ = tcp_write(w, app_fd, "SECRET_AFTER_REVOKE")
+      tcp_close(w, app_fd)
+    })
+    spawn(s, fn() -> Unit {
+      while true {
+        match inbox.input.recv_timeout(5000L) {
+          Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+            if chunk.contains("BEFORE") { let _ = got_first.send(true) }
+            if chunk.contains("SECRET_AFTER_REVOKE") { leaked_after_cut.store(1) }
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReset(_, _))) => {
+            saw_reset.store(1)
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+            in_box.stop()
+            let _ = plane_done.send(true)
+            break
+          }
+          _ => break
+        }
+      }
+    })
+  })
+  debug_assert(saw_reset.load() == 1, "cancelled duplex must signal DuplexReset")
+  debug_assert(leaked_after_cut.load() == 0, "no bytes may be forwarded after role downgrade cancel")
+  match pump_res.recv() {
+    Some(Err(_)) => ()
+    _ => panic("cancelled pump must return Err")
+  }
+}
+
+fn test_member_duplex_concurrent_streams(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let completed = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    for idx in 0..<4 {
+      let tok = -200L - idx.to_int64()
+      let tag = "STREAM-" + idx.to_string() + "-OK"
+      let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+        host_mesh::MemberDuplexKind::Terminal,
+        viewer,
+        "POST",
+        "/admin/api/terminals/new/view",
+        "{\"terminal\":{\"cols\":80,\"rows\":24}}",
+        "",
+        false,
+        tok,
+      ) {
+        Ok(q) => q
+        Err(e) => panic(e)
+      }
+      let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+        Ok(p) => p
+        Err(e) => panic(e)
+      }
+      spawn(s, fn() -> Unit {
+        scope(w, fn(inner : Scope) -> Unit {
+          spawn(inner, fn() -> Unit {
+            let _ = open.pump_socket(w, mesh_fd, close_on_app_eof=false)
+          })
+          spawn(inner, fn() -> Unit {
+            let mut buf = ""
+            while true {
+              let c = tcp_read(w, app_fd, 1024)
+              if c == "" { break }
+              buf = buf + c
+            }
+            let _ = tcp_write(w, app_fd, buf)
+            let _ = host_runtime::shutdown_write(app_fd)
+            tcp_close(w, app_fd)
+          })
+          spawn(inner, fn() -> Unit {
+            let _ = in_box.send(host_mesh::DuplexIn::Data(tag))
+            let _ = in_box.send(host_mesh::DuplexIn::Fin)
+            let mut echoed = ""
+            while true {
+              match inbox.input.recv_timeout(5000L) {
+                Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+                  echoed = echoed + chunk
+                  let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+                }
+                Ok(Some(host_mesh::PlaneMessage::DuplexFinish(_))) => {
+                  let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+                }
+                Ok(Some(host_mesh::PlaneMessage::DuplexReadAck(_))) => ()
+                Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+                  in_box.stop()
+                  let _ = plane_done.send(true)
+                  break
+                }
+                _ => break
+              }
+            }
+            if echoed == tag {
+              let _ = completed.fetch_add(1)
+            }
+          })
+        })
+      })
+    }
+  })
+  debug_assert(completed.load() == 4, "all 4 concurrent duplex streams must echo cleanly")
+}
+
+fn test_member_duplex_app_fin_trailing_peer_data(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+    host_mesh::MemberDuplexKind::Terminal,
+    viewer,
+    "POST",
+    "/admin/api/terminals/new/view",
+    "{\"terminal\":{\"cols\":80,\"rows\":24}}",
+    "",
+    false,
+    -109L,
+  ) {
+    Ok(q) => q
+    Err(e) => panic(e)
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  let got_app_tail = AtomicInt::new(0)
+  let got_fin = AtomicInt::new(0)
+  let saw_reset = AtomicInt::new(0)
+  let saw_closed = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let r = open.pump_socket(w, mesh_fd, close_on_app_eof=true)
+      debug_assert(r.is_ok(), "close_on_app_eof pump must succeed cleanly")
+    })
+    spawn(s, fn() -> Unit {
+      // App writes trailing response bytes and closes its socket BEFORE peer sends FIN.
+      let _ = tcp_write(w, app_fd, "APP_TRAILING_PAYLOAD_OK")
+      let _ = host_runtime::shutdown_write(app_fd)
+      tcp_close(w, app_fd)
+    })
+    spawn(s, fn() -> Unit {
+      let mut out = ""
+      while true {
+        match inbox.input.recv_timeout(5000L) {
+          Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+            out = out + chunk
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexFinish(_))) => {
+            got_fin.store(1)
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReset(_, _))) => {
+            saw_reset.store(1)
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+            saw_closed.store(1)
+            in_box.stop()
+            let _ = plane_done.send(true)
+            break
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReadAck(_))) => ()
+          _ => break
+        }
+      }
+      if out == "APP_TRAILING_PAYLOAD_OK" {
+        got_app_tail.store(1)
+      }
+    })
+  })
+  debug_assert(got_app_tail.load() == 1, "client must receive full app trailing payload")
+  debug_assert(got_fin.load() == 1, "app must send clean DuplexFinish")
+  debug_assert(saw_reset.load() == 0, "clean close_on_app_eof must NOT send DuplexReset")
+  debug_assert(saw_closed.load() == 1, "app must notify Plane via DuplexClosed")
+}
+
+fn test_member_duplex_phone_reverse_handshake_and_fin(w : World) -> Unit {
+  let viewer = duplex_it_viewer("member", "w1")
+  let mock_ch : Channel[(host_runtime::CancelToken, Channel[Result[(Int64, host_runtime::Mailbox[host_mesh::DuplexIn], Channel[Bool], host_mesh::PlaneInbox), String]])] = Channel::new(4)
+  let opener = host_mesh::ReverseBiOpener::from_mock(viewer, mock_ch)
+  let cancel = host_runtime::CancelToken::new()
+  let phone_got : Channel[(String, Bool, Bool)] = Channel::new(1)
+  let app_got : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (_tok, reply) = match mock_ch.recv() {
+        Some(p) => p
+        None => return
+      }
+      let opened_box : Result[host_runtime::Mailbox[host_mesh::DuplexIn], String] = host_runtime::Mailbox::new(32)
+      let in_box = match opened_box {
+        Ok(b) => b
+        Err(e) => { let _ = reply.send(Err(e)); return }
+      }
+      let plane_done : Channel[Bool] = Channel::new(1)
+      let inbox = host_mesh::PlaneInbox::new()
+      let _ = reply.send(Ok((-201L, in_box, plane_done, inbox)))
+      let mut out = ""
+      let mut saw_finish = false
+      let mut saw_reset = false
+      let mut answered = false
+      while true {
+        match inbox.input.recv_timeout(5000L) {
+          Ok(Some(host_mesh::PlaneMessage::DuplexWrite(_, chunk))) => {
+            out = out + chunk
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+            if !answered && out.contains("\"tunnel\":\"connect\"") {
+              answered = true
+              let _ = in_box.send(host_mesh::DuplexIn::Data("{\"ok\":true}\nCARRY:"))
+            }
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexFinish(_))) => {
+            saw_finish = true
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+            let _ = in_box.send(host_mesh::DuplexIn::Data("PHONE-DONE"))
+            let _ = in_box.send(host_mesh::DuplexIn::Fin)
+          }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReset(_, _))) => { saw_reset = true }
+          Ok(Some(host_mesh::PlaneMessage::DuplexReadAck(_))) => ()
+          Ok(Some(host_mesh::PlaneMessage::DuplexClosed(_))) => {
+            in_box.stop()
+            let _ = plane_done.send(true)
+            break
+          }
+          _ => break
+        }
+      }
+      let _ = phone_got.send((out, saw_finish, saw_reset))
+    })
+    let rev = match opener.open(cancel, 2000L) {
+      Ok(v) => v
+      Err(e) => panic("reverse open failed: " + e)
+    }
+    let (ans, carry, peer_fin) = match rev.exchange_ndjson_line(w, "{\"tunnel\":\"connect\"}\n", 2000L) {
+      Ok(p) => p
+      Err(e) => panic("exchange_ndjson_line failed: " + e)
+    }
+    debug_assert(ans == "{\"ok\":true}", "phone ok answer: " + ans)
+    debug_assert(carry == "CARRY:", "carry preserved: " + carry)
+    debug_assert(!peer_fin, "peer has not sent FIN yet")
+    let (mesh_fd, local_fd) = match host_mesh::open_duplex_socketpair() {
+      Ok(p) => p
+      Err(e) => panic(e)
+    }
+    spawn(s, fn() -> Unit {
+      let _ = tcp_write(w, local_fd, "ADB-REQ")
+      let _ = host_runtime::shutdown_write(local_fd)
+      let mut got = ""
+      while true {
+        let ch = tcp_read(w, local_fd, 4096)
+        if ch == "" { break }
+        got = got + ch
+      }
+      tcp_close(w, local_fd)
+      let _ = app_got.send(got)
+    })
+    let _ = rev.pump_socket(w, mesh_fd, prefix_to_app=carry, close_on_app_eof=false, initial_peer_fin=peer_fin)
+  })
+  debug_assert(app_got.recv() == Some("CARRY:PHONE-DONE"), "reverse tunnel carry + dual-FIN data intact")
+  match phone_got.recv() {
+    Some((out, fin, rst)) => {
+      debug_assert(out == "{\"tunnel\":\"connect\"}\nADB-REQ", "phone got handshake + ADB-REQ: " + out)
+      debug_assert(fin && !rst, "clean dual-FIN without reset")
+    }
+    None => panic("missing phone_got")
+  }
+}
+
+fn test_member_duplex_same_batch_fin_handoff(w : World) -> Unit {
+  let viewer = host_mesh::Viewer::{
+    workspace: "ws-1",
+    home: true,
+    email: "lin@example.com",
+    name: "Lin",
+    sub: "u1",
+    device: "dev1",
+    role: "member",
+    lock_base: None,
+    lock_proof: None,
+  }
+  let (open, in_box, plane_done, inbox) = match host_mesh::open_member_duplex_channel(
+    host_mesh::MemberDuplexKind::Phone,
+    viewer,
+    "POST",
+    "/adb",
+    "{}",
+    "",
+    false,
+    -99L,
+  ) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let app_got : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match inbox.input.recv() {
+          None => break
+          Some(host_mesh::PlaneMessage::DuplexWrite(_, _)) => {
+            // Queue Data + FIN BEFORE OutAck so `exchange_ndjson_line` cannot observe `wrote_ok`
+            // before FIN is already in the FIFO mailbox (deterministic same-batch FIN delivery).
+            let _ = in_box.send(host_mesh::DuplexIn::Data("{\"ok\":true}\nTAIL-BEFORE-FIN"))
+            let _ = in_box.send(host_mesh::DuplexIn::Fin)
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Some(host_mesh::PlaneMessage::DuplexFinish(_)) => {
+            let _ = in_box.send(host_mesh::DuplexIn::OutAck(true))
+          }
+          Some(host_mesh::PlaneMessage::DuplexClosed(_)) => {
+            let _ = plane_done.send(true)
+            break
+          }
+          Some(_) => ()
+        }
+      }
+    })
+    let (ans, carry, peer_fin) = match open.exchange_ndjson_line(w, "{\"tunnel\":\"connect\"}\n", 2000L) {
+      Ok(v) => v
+      Err(e) => panic("exchange_ndjson_line failed: " + e)
+    }
+    debug_assert(ans == "{\"ok\":true}", "answer line matched: " + ans)
+    debug_assert(carry == "TAIL-BEFORE-FIN", "carry preserved: " + carry)
+    debug_assert(peer_fin, "same-batch FIN must be preserved by exchange_ndjson_line")
+    let (mesh_fd, local_fd) = match host_mesh::open_duplex_socketpair() {
+      Ok(p) => p
+      Err(e) => panic(e)
+    }
+    spawn(s, fn() -> Unit {
+      let mut got = ""
+      while true {
+        let ch = tcp_read(w, local_fd, 4096)
+        if ch == "" { break }
+        got = got + ch
+      }
+      let _ = host_runtime::shutdown_write(local_fd)
+      tcp_close(w, local_fd)
+      let _ = app_got.send(got)
+    })
+    let res = open.pump_socket(w, mesh_fd, prefix_to_app=carry, close_on_app_eof=false, initial_peer_fin=peer_fin)
+    debug_assert(res.is_ok(), "pump_socket must complete cleanly on same-batch FIN without hanging")
+  })
+  debug_assert(app_got.recv() == Some("TAIL-BEFORE-FIN"), "local reader received carry + immediate EOF")
+}
+
+fn test_member_duplex_all(w : World) -> Unit {
+  test_member_duplex_bidir_and_fin_half_close(w)
+  io_println(w, "    [ok] bidir + FIN half-close")
+  test_member_duplex_slow_reader_backpressure(w)
+  io_println(w, "    [ok] slow-reader backpressure")
+  test_member_duplex_role_downgrade_cut(w)
+  io_println(w, "    [ok] role-downgrade cut")
+  test_member_duplex_concurrent_streams(w)
+  io_println(w, "    [ok] 4 concurrent streams")
+  test_member_duplex_app_fin_trailing_peer_data(w)
+  io_println(w, "    [ok] close_on_app_eof trailing payload + no reset")
+  test_member_duplex_phone_reverse_handshake_and_fin(w)
+  io_println(w, "    [ok] phone reverse openBi handshake + carry + dual-FIN")
+  test_member_duplex_same_batch_fin_handoff(w)
+  io_println(w, "    [ok] P1-3 same-batch handshake answer + FIN handoff")
+}

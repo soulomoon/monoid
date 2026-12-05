@@ -63,7 +63,7 @@ export class EnrollmentDoor {
     } catch (error) {
       if (stream && !conn.isClosed()) {
         try {
-          await wall.within(1000, writeLine(stream, { error: (error as Error).message, code: (error as any).code }), "relay error reply deadline");
+          await wall.within(1000, writeLine(stream, { error: (error as Error).message, code: typeof (error as any).code === "string" ? (error as any).code : undefined }), "relay error reply deadline");
           await stream.finish();
           // The client must receive FIN before the connection is closed. It
           // acknowledges the reply by closing; the timeout bounds absent clients.

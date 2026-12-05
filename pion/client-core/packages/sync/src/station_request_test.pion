@@ -1,0 +1,474 @@
+// A station request cut short (`RequestHandle`), a read as it comes bounded by its silence (`read_within_k`) and
+// the builds said both ways (`station_build.pion`), each on the runtime's own clock.
+
+import "effect"
+import "base_codec"
+import "i18n"
+import "present"
+import "protocol"
+
+fn rq_must(ok : Bool, why : String) -> Unit {
+  if !ok {
+    panic(why)
+  }
+}
+
+/// A transport whose requests wait until interrupted (counted in `cut`) or answered by `held`.
+fn rq_waiting(cut : Array[Int], held : Array[(effect::Exit[HttpReply]) -> Unit]) -> StationTransport {
+  StationTransport::{
+    request_k: fn(_m : String, _p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      held.push(k)
+      effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => {
+            cut[0] = cut[0] + 1
+            k(effect::Exit::Interrupted)
+          }
+          _ => ()
+        }
+      })
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+fn rq_ok(status : Int) -> effect::Exit[HttpReply] {
+  effect::Exit::Succeeded(HttpReply::{ status: status, headers: [], body: Bytes::new(0) })
+}
+
+test "4H-24 request cut short: cancel interrupts its task once, answers Interrupted once, and drops what comes after" {
+  let rt = effect::Runtime::new()
+  let cut = [0]
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let said : Array[String] = []
+  let tr = rq_waiting(cut, held)
+  let h = tr.request_cancelable_k(rt, "sr", "GET", "/x", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+    said.push(match ex {
+      effect::Exit::Succeeded(r) => "ok " + r.status.to_string()
+      effect::Exit::Failed(_) => "failed"
+      effect::Exit::Interrupted => "interrupted"
+    })
+  })
+  let _ = rt.run_ready()
+  rq_must(held.length() == 1 && said.length() == 0 && !h.is_over(), "on its way")
+  h.cancel()
+  let _ = rt.run_ready()
+  rq_must(said == ["interrupted"], "answered Interrupted once: " + said.join(","))
+  rq_must(cut[0] == 1, "its task interrupted, what the transport holds let go of")
+  h.cancel()
+  held[0](rq_ok(200))
+  let _ = rt.run_ready()
+  rq_must(said.length() == 1 && cut[0] == 1, "again, or a late answer: nothing")
+  // (answered first: cancel after it does nothing)
+  let h2 = tr.request_cancelable_k(rt, "sr2", "GET", "/y", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+    said.push(match ex {
+      effect::Exit::Succeeded(r) => "ok " + r.status.to_string()
+      _ => "other"
+    })
+  })
+  let _ = rt.run_ready()
+  held[1](rq_ok(204))
+  let _ = rt.run_ready()
+  h2.cancel()
+  let _ = rt.run_ready()
+  rq_must(said == ["interrupted", "ok 204"] && h2.is_over() && cut[0] == 1, "answered, then cancel: nothing more")
+  // (cancelled before its task ran: never sent)
+  let h3 = tr.request_cancelable_k(rt, "sr3", "GET", "/z", [], Bytes::new(0), fn(_ex : effect::Exit[HttpReply]) -> Unit { said.push("third") })
+  h3.cancel()
+  let _ = rt.run_ready()
+  rq_must(held.length() == 2 && said.length() == 3 && said[2] == "third", "let go of before it went: not sent")
+}
+
+/// Streams whose read gives its head once `head_at` ms passed (never where negative), then a piece at each of
+/// `pieces_at` (ms after the head), then its end; an interruption counted in `cut`.
+fn rq_streams(head_at : Int, pieces_at : Array[Int], cut : Array[Int]) -> StationStreams {
+  StationStreams::{
+    read_k: fn(
+      _m : String,
+      _p : String,
+      _h : Array[(String, String)],
+      _b : Bytes,
+      on_head : (Int, Array[(String, String)]) -> Unit,
+      on_piece : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      let interrupted = fn() -> Unit {
+        cut[0] = cut[0] + 1
+        k(effect::Exit::Interrupted)
+      }
+      if head_at < 0 {
+        effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Interrupted => interrupted()
+            _ => ()
+          }
+        })
+        return
+      }
+      effect::sleep_k(head_at, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => {
+            on_head(200, [])
+            rq_pieces(pieces_at, 0, 0, on_piece, interrupted, k)
+          }
+          _ => interrupted()
+        }
+      })
+    },
+    duplex_k: None,
+    screen_k: None,
+  }
+}
+
+fn rq_pieces(at : Array[Int], i : Int, was : Int, on_piece : (Bytes) -> Unit, interrupted : () -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if i >= at.length() {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::sleep_k(at[i] - was, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => {
+        on_piece("x".to_bytes())
+        rq_pieces(at, i + 1, at[i], on_piece, interrupted, k)
+      }
+      _ => interrupted()
+    }
+  })
+}
+
+/// Runs `read_within_k` over `s` in a task of its own; what it ended with said in `out`.
+fn rq_read(rt : effect::Runtime, s : StationStreams, method : String, path : String, json : Bool, out : Array[String], pieces : Array[Int]) -> Unit {
+  let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(s, method, path, [], Bytes::new(0), fn(_s : Int, _h : Array[(String, String)]) -> Unit { () }, fn(_p : Bytes) -> Unit {
+      pieces[0] = pieces[0] + 1
+    }, fn(ex : effect::Exit[Unit]) -> Unit {
+      out.push(match ex {
+        effect::Exit::Succeeded(_) => "done"
+        effect::Exit::Failed(effect::EffectError::Custom(m)) => m
+        effect::Exit::Failed(_) => "failed"
+        effect::Exit::Interrupted => "interrupted"
+      })
+      fk(effect::Exit::Succeeded(()))
+    }, json=json)
+  })
+}
+
+fn rq_step(rt : effect::Runtime, ms : Int) -> Unit {
+  rt.advance(ms)
+  let _ = rt.run_ready()
+}
+
+test "4H-24 read within: a read silent BODY_IDLE_MS between pieces fails idle_timeout and lets go of its request" {
+  let rt = effect::Runtime::new()
+  let cut = [0]
+  let out : Array[String] = []
+  let pieces = [0]
+  // (pieces 15 s apart keep it going; then 20 s of nothing ends it)
+  rq_read(rt, rq_streams(1000, [15000, 30000, 45000, 90000], cut), "GET", "/files/a", false, out, pieces)
+  let _ = rt.run_ready()
+  rq_step(rt, 46000)
+  rq_must(out.length() == 0 && pieces[0] == 3, "pieces within its bound keep it going")
+  rq_step(rt, 19000)
+  rq_must(out.length() == 0, "not before BODY_IDLE_MS of silence")
+  rq_step(rt, 1500)
+  rq_must(out == [IDLE_TIMEOUT], "silent BODY_IDLE_MS: " + out.join(","))
+  rq_must(cut[0] == 1, "its request let go of as its task is interrupted")
+  rq_step(rt, 60000)
+  rq_must(out.length() == 1 && pieces[0] == 3, "nothing after")
+  // (a read whose head never comes: BODY_IDLE_MS for a GET)
+  let out2 : Array[String] = []
+  rq_read(rt, rq_streams(-1, [], cut), "GET", "/files/b", false, out2, pieces)
+  let _ = rt.run_ready()
+  rq_step(rt, BODY_IDLE_MS - 1)
+  rq_must(out2.length() == 0, "a GET waits BODY_IDLE_MS for its head")
+  rq_step(rt, 2)
+  rq_must(out2 == [IDLE_TIMEOUT] && cut[0] == 2, "no head in BODY_IDLE_MS")
+  // (a read that ends well: done, nothing failed after)
+  let out3 : Array[String] = []
+  rq_read(rt, rq_streams(10, [10, 20], cut), "GET", "/files/c", false, out3, pieces)
+  let _ = rt.run_ready()
+  rq_step(rt, 100)
+  rq_step(rt, 120000)
+  rq_must(out3 == ["done"] && cut[0] == 2, "a read that ended: done once")
+}
+
+test "4H-24 read within: a write waits for its head as long as it takes, a JSON answer JSON_IDLE_MS each way" {
+  let rt = effect::Runtime::new()
+  let cut = [0]
+  let pieces = [0]
+  let out : Array[String] = []
+  // (a POST's head may be slow: its body bound holds once it came)
+  rq_read(rt, rq_streams(300000, [10000, 40000], cut), "POST", "/drive/stage", false, out, pieces)
+  let _ = rt.run_ready()
+  rq_step(rt, 300000)
+  rq_step(rt, 10000)
+  rq_must(out.length() == 0 && pieces[0] == 1, "a write's head waited for as long as it took")
+  rq_step(rt, 20500)
+  rq_must(out == [IDLE_TIMEOUT] && cut[0] == 1, "then BODY_IDLE_MS between pieces")
+  let out2 : Array[String] = []
+  rq_read(rt, rq_streams(59000, [50000, 120000], cut), "POST", "/batch", true, out2, pieces)
+  let _ = rt.run_ready()
+  rq_step(rt, 59000)
+  rq_step(rt, 50000)
+  rq_must(out2.length() == 0, "a JSON answer: its head within JSON_IDLE_MS, a piece within it")
+  rq_step(rt, 60500)
+  rq_must(out2 == [IDLE_TIMEOUT] && cut[0] == 2, "silent JSON_IDLE_MS")
+  // (a preview's page: no bound on its head)
+  rq_must(read_idle_bounds("GET", "/preview/3000/", false) == (0, BODY_IDLE_MS), "a preview's head waits")
+  rq_must(read_idle_bounds("head", "/files", false) == (BODY_IDLE_MS, BODY_IDLE_MS), "HEAD is a read")
+  rq_must(read_idle_bounds("PUT", "/x", true) == (JSON_IDLE_MS, JSON_IDLE_MS), "JSON either way")
+}
+
+test "4H-24 builds: what oldest.ts buildOf reads, and which station is too old" {
+  rq_must(build_of(Some("0.1.7143")) == Some(7143), "0.1.<n>")
+  rq_must(build_of(Some(" 0.12.9000\n")) == Some(9000), "trimmed, any m")
+  rq_must(build_of(Some("8001")) == Some(8001), "<n> alone")
+  rq_must(build_of(Some("1.1.7143")).is_none() && build_of(Some("0.x.1")).is_none() && build_of(Some("0.1.")).is_none(), "not of the form")
+  rq_must(build_of(Some("")).is_none() && build_of(None).is_none() && build_of(Some("0.1.7a")).is_none(), "none")
+  rq_must(build_of(Some("99999999999")) == Some(2147483647), "past any floor")
+  let said = fn(b : String) -> Array[(String, String)] { [("Stillfail-Build", b)] }
+  rq_must(station_too_old(said("0.1.7142"), "/chats"), "under the floor")
+  rq_must(!station_too_old(said("0.1.7143"), "/chats"), "at the floor")
+  rq_must(!station_too_old(said("0.1.0"), "/chats") && !station_too_old(said("0.1.999"), "/chats"), "a build from the sources is held to none")
+  rq_must(!station_too_old([], "/chats"), "saying nothing: no station's (a test's own)")
+  rq_must(station_too_old([("stillfail-idempotent", "1")], "/chats"), "keeps writes once but says no build: from before")
+  rq_must(!station_too_old(said("garbage"), "/chats") && station_too_old([("stillfail-build", "garbage"), ("stillfail-idempotent", "1")], "/x"), "unreadable build as none")
+  for p in ["/overview", "/overview?x=1", "/updates", "/updates/apply", "/admin/api/overview"] {
+    rq_must(!station_too_old(said("0.1.5000"), p), "asked of any: " + p)
+  }
+  rq_must(station_too_old(said("0.1.5000"), "/overviews") && station_too_old(said("0.1.5000"), "/updatesx"), "only those routes")
+  rq_must(!station_too_old(said("0.1.5000"), "/chats", oldest=0), "0: any")
+  let h = with_build_header([("Stillfail-Build", "old"), ("accept", "x")], "")
+  rq_must(h.length() == 2 && h[0] == ("accept", "x") && h[1] == ("stillfail-build", "0.1.0"), "said once, 0.1.0 where the host said none")
+  rq_must(with_build_header([], "0.1.9100")[0] == ("stillfail-build", "0.1.9100"), "the host's build")
+}
+
+test "4H-24 builds: every request says this core's build, a station too old is refused in the person's words, overview asked all the same" {
+  let rt = effect::Runtime::new()
+  let heads : Array[Array[(String, String)]] = []
+  let answer_build = ["0.1.7000"]
+  let inner = StationTransport::{
+    request_k: fn(_m : String, _p : String, h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      heads.push(h)
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("stillfail-build", answer_build[0])], body: "{}".to_bytes() }))
+    },
+    stream_k: fn(_p : String, h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      heads.push(h)
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let own = BuildSaid::new()
+  let tr = inner.with_build(own)
+  let got : Array[HttpReply] = []
+  let ask = fn(path : String) -> Unit {
+    (tr.request_k)("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(r) => got.push(r)
+        _ => panic("no answer")
+      }
+    })
+  }
+  ask("/chats")
+  rq_must(heads[0] == [("stillfail-build", "0.1.0")], "a host that said none: 0.1.0")
+  rq_must(got[0].status == 426, "a station too old refused")
+  let e = station_http_error("en", got[0].status, got[0].body)
+  rq_must(e.code == "station_too_old" && e.message == i18n::tr("en", "station.core.stationTooOld"), "in the person's words")
+  let zh = station_http_error("zh", got[0].status, got[0].body)
+  rq_must(zh.message == i18n::tr("zh", "station.core.stationTooOld") && zh.message != e.message, "each language its own")
+  own.build = "0.1.9100"
+  ask("/overview")
+  rq_must(heads[1] == [("stillfail-build", "0.1.9100")] && got[1].status == 200, "its overview asked all the same, the build said as the host said it")
+  answer_build[0] = "0.1.7143"
+  ask("/chats")
+  rq_must(got[2].status == 200 && bytes_to_str(got[2].body) == "{}", "new enough: as it said")
+  (tr.stream_k)("/events", [("accept", "text/event-stream")], fn(_c : Bytes) -> Unit { () }, fn(_ex : effect::Exit[Unit]) -> Unit { () })
+  rq_must(heads[3] == [("accept", "text/event-stream"), ("stillfail-build", "0.1.9100")], "a stream says it too")
+  // (read as it comes: its head and body the refusal's, nothing of the station's own body, the read let go of at
+  // once though its body would go on for good)
+  let cut = [0]
+  let plain = StationStreams::{
+    read_k: fn(_m : String, _p : String, _h : Array[(String, String)], _b : Bytes, on_head : (Int, Array[(String, String)]) -> Unit, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      on_head(200, [("stillfail-build", "0.1.7100")])
+      on_piece("secret".to_bytes())
+      effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => {
+            cut[0] = cut[0] + 1
+            k(effect::Exit::Interrupted)
+          }
+          _ => ()
+        }
+      })
+    },
+    duplex_k: None,
+    screen_k: None,
+  }
+  let streams = plain.with_build(own)
+  let status = [0]
+  let body : Array[Bytes] = []
+  let ended : Array[String] = []
+  let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(streams, "GET", "/files/x", [], Bytes::new(0), fn(s : Int, _h : Array[(String, String)]) -> Unit { status[0] = s }, fn(p : Bytes) -> Unit { body.push(p) }, fn(ex : effect::Exit[Unit]) -> Unit {
+      ended.push(match ex {
+        effect::Exit::Succeeded(_) => "done"
+        effect::Exit::Failed(effect::EffectError::Custom(m)) => m
+        _ => "other"
+      })
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  rq_must(status[0] == 426 && body.length() == 1 && station_http_error("en", 426, body[0]).code == "station_too_old", "a read as it comes refused the same")
+  rq_must(ended == ["done"] && cut[0] == 1, "ended at its head, the station's read let go of, never an idle_timeout: " + ended.join(","))
+  rt.advance(BODY_IDLE_MS * 3)
+  let _ = rt.run_ready()
+  rq_must(ended.length() == 1 && body.length() == 1, "nothing after")
+}
+
+test "4H-24 R1 read within: a preview handed on as it comes (stream: true) waits as long as it is open" {
+  let rt = effect::Runtime::new()
+  let cut = [0]
+  let pieces = [0]
+  let out : Array[String] = []
+  let s = rq_streams(10, [10, 90000, 200000], cut)
+  let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(s, "GET", "/preview/3000/events", [], Bytes::new(0), fn(_s : Int, _h : Array[(String, String)]) -> Unit { () }, fn(_p : Bytes) -> Unit {
+      pieces[0] = pieces[0] + 1
+    }, fn(ex : effect::Exit[Unit]) -> Unit {
+      out.push(match ex {
+        effect::Exit::Succeeded(_) => "done"
+        effect::Exit::Failed(effect::EffectError::Custom(m)) => m
+        _ => "other"
+      })
+      fk(effect::Exit::Succeeded(()))
+    }, bounded=false)
+  })
+  let _ = rt.run_ready()
+  rq_step(rt, 100)
+  rq_step(rt, 90000)
+  rq_must(out.length() == 0 && pieces[0] == 2 && cut[0] == 0, "silent 90 s: still open")
+  rq_step(rt, 120000)
+  rq_must(out == ["done"] && pieces[0] == 3 && cut[0] == 0, "ended as it ended: " + out.join(","))
+}
+
+/// A station.preview call of `preview_core` answered by its station's streams `s`.
+fn rq_preview_core(rt : effect::Runtime, s : StationStreams) -> ClientCore {
+  let st = LwStation::new(rt)
+  let (core, _, _) = rg_core(rt, "rq-preview", lw_seed(243), st)
+  core.attach_station_transport(LW_WS + "/" + LW_ST, st.transport(), workspace=LW_WS, streams=Some(s))
+  core
+}
+
+test "4H-24 R1 station.preview: stream: true is never cut for its silence, a whole one is after BODY_IDLE_MS" {
+  let rt = effect::Runtime::new()
+  let cut = [0]
+  let core = rq_preview_core(rt, rq_streams(10, [10, 60000], cut))
+  let _ = lw_call(core, 1, "station.preview", "{\"station\":\"" + LW_WS + "/" + LW_ST + "\",\"port\":3000,\"method\":\"GET\",\"path\":\"/events\",\"stream\":true}")
+  let _ = rt.run_ready()
+  rq_step(rt, 100)
+  rq_step(rt, 59000)
+  rq_must(cut[0] == 0, "stream: still open past BODY_IDLE_MS")
+  rq_step(rt, 2000)
+  rq_must(cut[0] == 0, "stream: ended as it ended")
+  let core2 = rq_preview_core(rt, rq_streams(10, [10, 60000], cut))
+  let _ = lw_call(core2, 2, "station.preview", "{\"station\":\"" + LW_WS + "/" + LW_ST + "\",\"port\":3000,\"method\":\"GET\",\"path\":\"/page\"}")
+  let _ = rt.run_ready()
+  rq_step(rt, 100)
+  rq_step(rt, BODY_IDLE_MS + 1000)
+  rq_must(cut[0] == 1, "whole: let go of after BODY_IDLE_MS of silence")
+}
+
+/// LwStation's transport, each request also waiting until interrupted (counted in `cut`).
+fn rq_cut_transport(st : LwStation, cut : Array[Int]) -> StationTransport {
+  let inner = st.transport()
+  StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      (inner.request_k)(m, p, h, b, k)
+      effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => cut[0] = cut[0] + 1
+          _ => ()
+        }
+      })
+    },
+    stream_k: inner.stream_k,
+  }
+}
+
+test "4H-24 rig call: a station silent RIG_CALL_MS has its request cut short, one answered first none" {
+  let rt = effect::Runtime::new()
+  let st = LwStation::new(rt)
+  let (core, _, _) = rg_core(rt, "rq-rig", lw_seed(241), st)
+  let cut = [0]
+  core.attach_station_transport(LW_WS + "/" + LW_ST, rq_cut_transport(st, cut), workspace=LW_WS)
+  let finish = "{\"workspace\":\"" + LW_WS + "\",\"station\":\"" + LW_ST + "\",\"pairId\":\"p1\"}"
+  let _ = lw_call(core, 1, "device.pairFinish", finish)
+  let _ = rt.run_ready()
+  rt.advance(60500)
+  let _ = rt.run_ready()
+  rq_must(rg_err(rg_frame(core, 1)).0 == "timeout", "timed out")
+  rq_must(cut[0] == 1, "its request let go of, not left to the station: " + cut[0].to_string())
+  let _ = rg_answer(st, "POST /devices/pair/finish", 200, "{}")
+  rq_must(lw_frame(lw_frames(core), 1).is_none() && cut[0] == 1, "its late answer taken by nobody")
+  let _ = lw_call(core, 2, "device.pairFinish", finish)
+  let _ = rt.run_ready()
+  let _ = rg_answer(st, "POST /devices/pair/finish", 204, "")
+  rt.advance(120000)
+  let _ = rt.run_ready()
+  rq_must(cut[0] == 1, "one answered is not cut after")
+}
+
+test "4H-24 station.join: answered only once the workspaces it changed were read again (cloudSync.refreshAll waited on)" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = pr_core(rt, st1)
+  core.set_cloud_op_executor(fn(_sub : String, _m : String, _path : String, _body : Option[base_codec::Json], _after : Bool, _may : () -> Bool, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+    k(Ok(base_codec::json_obj([("token", base_codec::json_str("t-1"))])))
+  })
+  let asked : Array[String] = []
+  let dones : Array[() -> Unit] = []
+  core.set_on_workspace_refresh_k(fn(ws : String, done : () -> Unit) -> Unit {
+    asked.push(ws)
+    dones.push(done)
+  })
+  let st = ch_st("st1")
+  let _ = ch_call(core, 1, "station.join", "{\"workspace\":\"" + PR_WS2 + "\",\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  st1.answer("POST", "/workspaces/join", 200, "{\"workspaces\":[],\"canJoin\":true,\"joined\":{\"workspace\":\"" + PR_WS2 + "\"}}")
+  let _ = rt.run_ready()
+  rq_must(asked == [PR_WS2, CH_WS], "the workspace joined and its home read again: " + asked.join(","))
+  rq_must(sp_answers(core).get(1).is_none(), "not answered while they are read")
+  dones[0]()
+  let _ = rt.run_ready()
+  rq_must(sp_answers(core).get(1).is_none(), "nor while one is")
+  dones[1]()
+  let _ = rt.run_ready()
+  rq_must(pr_s(present::cj_at(sp_of(sp_answers(core), 1), "ok")) == "{\"joined\":{\"workspace\":\"" + PR_WS2 + "\"}}", "answered once both ended")
+}
+
+test "4H-24 R1 station.join: an account let go of while its workspaces are read again is answered signed out, nothing said under the next" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = pr_core(rt, st1)
+  core.set_cloud_op_executor(fn(_sub : String, _m : String, _path : String, _body : Option[base_codec::Json], _after : Bool, _may : () -> Bool, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+    k(Ok(base_codec::json_obj([("token", base_codec::json_str("t-1"))])))
+  })
+  let dones : Array[() -> Unit] = []
+  core.set_on_workspace_refresh_k(fn(_ws : String, done : () -> Unit) -> Unit { dones.push(done) })
+  let st = ch_st("st1")
+  let _ = ch_call(core, 1, "station.join", "{\"workspace\":\"" + PR_WS2 + "\",\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  st1.answer("POST", "/workspaces/join", 200, "{\"workspaces\":[],\"canJoin\":true,\"joined\":{\"workspace\":\"" + PR_WS2 + "\"}}")
+  let _ = rt.run_ready()
+  rq_must(dones.length() == 2, "both read again")
+  core.account_epoch = core.account_epoch + 1L
+  dones[0]()
+  dones[1]()
+  let _ = rt.run_ready()
+  let a = sp_answers(core)
+  let e = present::cj_at(sp_of(a, 1), "error")
+  rq_must(present::cj_text(e, "code") == Some(signed_out_error("zh").code), "signed out: " + pr_s(sp_of(a, 1)))
+  rq_must(present::cj_get(sp_of(a, 1), "ok").is_none(), "no joined said")
+}

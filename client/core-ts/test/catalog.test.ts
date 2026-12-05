@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { has, tr } from "../src/i18n.ts";
+import { LANGS, has, tr } from "../src/i18n.ts";
 
 const CATALOG = new URL("../../i18n/catalog/", import.meta.url);
 type Value = string | Record<string, string>;
@@ -22,23 +22,27 @@ function names(value: Value): string[] {
 }
 
 test("the languages agree, key for key and name for name", () => {
-  assert.deepEqual(parts("en"), parts("zh"));
+  const zhParts = parts("zh");
+  for (const lang of LANGS) if (lang !== "zh") assert.deepEqual(parts(lang), zhParts, lang);
   const wrong: string[] = [];
-  for (const file of parts("zh")) {
+  for (const file of zhParts) {
     const zh = part("zh", file);
-    const en = part("en", file);
-    for (const [key, value] of Object.entries(zh)) {
-      if (!(key in en)) wrong.push(`${key}: no English`);
-      else if (names(en[key]!).join() !== names(value).join()) wrong.push(`${key}: ${names(value)} vs ${names(en[key]!)}`);
+    for (const lang of LANGS) {
+      if (lang === "zh") continue;
+      const other = part(lang, file);
+      for (const [key, value] of Object.entries(zh)) {
+        if (!(key in other)) wrong.push(`${key}: no ${lang}`);
+        else if (names(other[key]!).join() !== names(value).join()) wrong.push(`${key} (${lang}): ${names(value)} vs ${names(other[key]!)}`);
+      }
+      for (const key of Object.keys(other)) if (!(key in zh)) wrong.push(`${key}: in ${lang} but no Chinese`);
     }
-    for (const key of Object.keys(en)) if (!(key in zh)) wrong.push(`${key}: no Chinese`);
   }
   assert.deepEqual(wrong.sort(), []);
 });
 
 test("a key is in the part its name starts with", () => {
   const wrong: string[] = [];
-  for (const lang of ["zh", "en"]) {
+  for (const lang of LANGS) {
     for (const file of parts(lang)) {
       const prefix = `${file.slice(0, -".json".length)}.`;
       for (const key of Object.keys(part(lang, file))) if (!key.startsWith(prefix)) wrong.push(`${lang}/${file}: ${key}`);
@@ -50,7 +54,7 @@ test("a key is in the part its name starts with", () => {
 test("a key is in one part alone", () => {
   // (the readers put the parts together, a later part's key over an earlier one's: the app's tables, the core)
   const wrong: string[] = [];
-  for (const lang of ["zh", "en"]) {
+  for (const lang of LANGS) {
     const where = new Map<string, string>();
     for (const file of parts(lang)) {
       for (const key of Object.keys(part(lang, file))) {
@@ -63,11 +67,12 @@ test("a key is in one part alone", () => {
 });
 
 test("the core says every key of the parts it carries as it is written", () => {
-  // (the login page's words are that page's alone: web/src/login/page.tsx)
-  const carried = (lang: string) => parts(lang).filter((file) => file !== "web-login.json");
+  // (the login page's words are that page's alone: web/src/login/page.tsx; so are the words mbui's web host says
+  // before the app is there, its load and its WebGL 2 guide: web/src/mbui/gpu.ts)
+  const carried = (lang: string) => parts(lang).filter((file) => file !== "web-login.json" && file !== "web-boot.json");
   const wrong: string[] = [];
   let n = 0;
-  for (const lang of ["zh", "en"] as const) {
+  for (const lang of LANGS) {
     for (const file of carried(lang)) {
       for (const [key, value] of Object.entries(part(lang, file))) {
         n += 1;
@@ -89,7 +94,7 @@ test("a key is written once in its part", () => {
   // (JSON.parse keeps a key's last value: the screen's keys row heading, 常用键, put under the key the web's box of
   // keys sent to the screen was named by, 发给屏幕的按键, took its name from it, 2026-10-29, #2651)
   const wrong: string[] = [];
-  for (const lang of ["zh", "en"]) {
+  for (const lang of LANGS) {
     for (const file of parts(lang)) {
       const text = readFileSync(new URL(`${lang}/${file}`, CATALOG), "utf8");
       const seen = new Set<string>();

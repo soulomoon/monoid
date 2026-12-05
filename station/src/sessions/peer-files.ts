@@ -10,23 +10,48 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { anyBaseName, clean, samePath } from "../ops/paths.ts";
 import type { Attachment } from "../store/store.ts";
 import { CHUNK, hash, Refused } from "../jobs/remote.ts";
-import { NoBytes, bytesOf, withBytes } from "../mesh/bus.ts";
+import { type Bytes, NoBytes, bytesOf, withBytes } from "../mesh/bus.ts";
 import { fileBytes, writeBytes } from "../mesh/files.ts";
 import { withLock, workspaceFile } from "./archive.ts";
 import { roomOfSoon } from "./footprint.ts";
 import type { PackedProgram } from "./packed-mb.ts";
 import type { Hub } from "./hub.ts";
 import { shownFactsSoon } from "./image-size.ts";
-import { fromBefore, named, reachable } from "./others.ts";
+import { assertDeliveryTargetAllowed, type DeliverySender, type DeliveryTarget, fromBefore, named, resolveHandoverDelivery, sessionWorkspace, shareThreadOf, validateWirePeerRequest } from "./others.ts";
 import { copyAttachment } from "./attachment-copy.ts";
 
 type Json = any;
-type Call = (station: string, request: Json) => Promise<Json>;
+type Call = (station: string, request: any) => Promise<Json>;
+export type PutCall = DeliverySender;
 
 /// The method a chat's attachment is read by, a chunk at a time (`fileForPeer`).
 export const FILE = "session.file";
 /// The method a file sent along with a message comes by, a chunk at a time, before the message (`putForPeer`).
 export const PUT = "session.put";
+
+/// A `session.put` file-staging request (whole-stream or chunked) sent to another station:
+/// `toWorkspace` is required so neither direct nor handover paths can omit the addressed workspace.
+export type PeerPutRequest =
+  | {
+      method: typeof PUT;
+      session: string;
+      to: string;
+      toWorkspace: string;
+      id: string;
+      name: string;
+      size: number;
+    }
+  | {
+      method: typeof PUT;
+      session: string;
+      to: string;
+      toWorkspace: string;
+      id: string;
+      name: string;
+      offset: number;
+      data: string;
+      final: boolean;
+    };
 
 /// Attachments up to this size come with a read of their chat by themselves; larger ones when asked for.
 export const FETCHED = 16 * 1024 * 1024;
@@ -79,11 +104,16 @@ export async function fileForPeer(hub: Hub, request: Json, ws: string | null = n
   const offset = typeof request?.offset === "number" && Number.isSafeInteger(request.offset) && request.offset >= 0 ? request.offset : 0;
   if (chat.trim() === "" || given === "") throw new Error("chat and path are required");
   const what = named(hub, chat, ws);
-  const sessions = what.type === "session" ? [what.key] : hub.store.threadSessions(what.thread.id).map((m) => m.session);
+  // One of another workspace fetches only what is attached in the chat a share gives it (shareThreadOf), never the
+  // other files of the sessions of that chat.
+  const shared = what.type === "session" && ws !== null && !hub.inWorkspace(what.key, ws) ? shareThreadOf(hub, what.key) : undefined;
+  if (shared === null) throw new Error(`${given} is not a file of that chat`);
+  const sessions = shared !== undefined ? hub.store.threadSessions(shared.id).map((m) => m.session) : what.type === "session" ? [what.key] : hub.store.threadSessions(what.thread.id).map((m) => m.session);
   const path = clean(given);
   const base = basename(path);
   const row = sessions.map((k) => hub.store.getSession(k)).find((s) => s !== null && samePath(clean(join(s.workspace, "uploads")), dirname(path)));
   if (!row || base === "" || base === "." || base === "..") throw new Error(`${given} is not a file of that chat`);
+  if (shared !== undefined && !hub.store.threadHasAttachment(shared.id, given) && !hub.store.threadHasAttachment(shared.id, path)) throw new Error(`${given} is not a file of that chat`);
   const whole = request?.whole === true;
   if ((await statOf(path)) !== null) return chunkOf(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, offset, whole, () => new Error(`${given} is not a file of that chat`));
   // Packed with its archived workspace: read out of the archive once, under its lock (as the pages read it), and kept
@@ -208,9 +238,10 @@ export async function sendable(hub: Hub, key: string, given: string[]): Promise<
   return out;
 }
 
-/// Sends `files` ahead of a message from session `key` to session `to` on station `station`, each whole after one
-/// request (to a station from before, in chunks): what the message names them by.
-export async function sendAlong(call: Call, station: string, key: string, to: string, files: { path: string; name: string }[]): Promise<{ id: string; name: string }[]> {
+/// Sends `files` ahead of a message from session `key` to `target` (carrying its required `toWorkspace`), each whole
+/// after one request (to a station from before, in chunks): what the message names them by.
+export async function sendAlong(call: PutCall, target: DeliveryTarget, key: string, files: { path: string; name: string }[]): Promise<{ id: string; name: string }[]> {
+  if (target.toWorkspace === "") throw new Error("target workspace is required");
   const sent: { id: string; name: string }[] = [];
   let after = true;
   for (const file of files) {
@@ -218,7 +249,8 @@ export async function sendAlong(call: Call, station: string, key: string, to: st
     if (after) {
       try {
         const size = (await stat(file.path)).size;
-        await call(station, withBytes({ method: PUT, session: key, to, id, name: file.name, size }, fileBytes(file.path, 0, size)));
+        const req: PeerPutRequest = { method: PUT, session: key, to: target.session, toWorkspace: target.toWorkspace, id, name: file.name, size };
+        await call(target.station, withBytes(req, fileBytes(file.path, 0, size)));
         sent.push({ id, name: file.name });
         continue;
       } catch (error) {
@@ -233,7 +265,8 @@ export async function sendAlong(call: Call, station: string, key: string, to: st
       for (let offset = 0; ; ) {
         const { bytesRead: n } = await fd.read(buffer, 0, CHUNK, offset);
         const final = n === 0 || offset + n >= size;
-        await call(station, { method: PUT, session: key, to, id, name: file.name, offset, data: buffer.subarray(0, n).toString("base64"), final });
+        const req: PeerPutRequest = { method: PUT, session: key, to: target.session, toWorkspace: target.toWorkspace, id, name: file.name, offset, data: buffer.subarray(0, n).toString("base64"), final };
+        await call(target.station, req);
         offset += n;
         if (final) break;
       }
@@ -245,53 +278,131 @@ export async function sendAlong(call: Call, station: string, key: string, to: st
   return sent;
 }
 
-/// Where files sent along wait for their message.
+/// Where files sent along wait for their message, bound to `(peer, from, to, destWs, id)` so a staged file
+/// can never be claimed by another destination session or after the session moves to another workspace.
 const stagedDir = (hub: Hub) => join(hub.config().dataDir, "remote", "staged");
-const staged = (hub: Hub, peer: string, from: string, id: string) => join(stagedDir(hub), hash([peer, from, id]));
+const staged = (hub: Hub, peer: string, from: string, to: string, destWs: string, id: string) =>
+  join(stagedDir(hub), hash([peer, from, to, destWs, id]));
+
+type DecodedPeerPut =
+  | {
+      kind: "stream";
+      from: string;
+      to: string;
+      id: string;
+      name: string;
+      toWorkspace: string | null;
+      as: string | null;
+      size: number;
+      incoming: Bytes;
+    }
+  | {
+      kind: "chunk";
+      from: string;
+      to: string;
+      id: string;
+      name: string;
+      toWorkspace: string | null;
+      as: string | null;
+      offset: number;
+      data: string;
+      bytes: Buffer;
+      final: boolean;
+    };
+
+function decodeWirePutRequest(raw: unknown): DecodedPeerPut {
+  const request = validateWirePeerRequest(raw);
+  const from = typeof request.session === "string" ? request.session : "";
+  const to = typeof request.to === "string" ? request.to : "";
+  const id = typeof request.id === "string" ? request.id : "";
+  const name = typeof request.name === "string" && request.name.trim() !== "" ? request.name : "file";
+  const toWorkspace = typeof request.toWorkspace === "string" && request.toWorkspace !== "" ? request.toWorkspace : null;
+  const callerAs = typeof request.as === "string" && request.as !== "" ? request.as : null;
+  const incoming = bytesOf(request);
+  if (incoming !== null) {
+    const size = typeof request.size === "number" && Number.isSafeInteger(request.size) && request.size >= 0 ? request.size : null;
+    if (from === "" || id === "" || id.length > 64 || size === null) throw new Error("a file needs session, id and size");
+    if (size > MAX_SENT) throw new Error("too large (over 50 MB)");
+    return { kind: "stream", from, to, id, name, toWorkspace, as: callerAs, size, incoming };
+  }
+  const offset = typeof request.offset === "number" && Number.isSafeInteger(request.offset) && request.offset >= 0 ? request.offset : null;
+  if (from === "" || id === "" || id.length > 64 || offset === null) throw new Error("a file needs session, id and offset");
+  const rawData = typeof request.data === "string" ? request.data : "";
+  const bytes = Buffer.from(rawData, "base64");
+  if (bytes.length > CHUNK || offset + bytes.length > MAX_SENT) throw new Error("too large (over 50 MB)");
+  return { kind: "chunk", from, to, id, name, toWorkspace, as: callerAs, offset, data: rawData, bytes, final: request.final === true };
+}
 
 /// A file another station's session sends along with a message to a session here (`sendAlong` there), in workspace
 /// `ws` (null: any, as xshare/index.ts checked): whole after the request, or (from a station from before) a chunk of it.
-export async function putForPeer(hub: Hub, peer: string, request: Json, ws: string | null = null): Promise<Json> {
-  const from = typeof request?.session === "string" ? request.session : "";
-  const to = typeof request?.to === "string" ? request.to : "";
-  const id = typeof request?.id === "string" ? request.id : "";
-  const incoming = bytesOf(request);
-  if (incoming !== null) {
-    const size = typeof request?.size === "number" && Number.isSafeInteger(request.size) && request.size >= 0 ? request.size : null;
-    if (from === "" || id === "" || id.length > 64 || size === null) throw new Error("a file needs session, id and size");
-    if (size > MAX_SENT) throw new Error("too large (over 50 MB)");
-    if (hub.store.getSession(to) === null || !reachable(hub, to, ws, true)) throw new Error(`no session ${to} on this station (it may have been deleted)`);
+/// `targetWs`: when given (or present as `request.toWorkspace`), the destination session must actually belong to it.
+export async function putForPeer(hub: Hub, peer: string, rawRequest: unknown, ws: string | null = null, targetWs: string | null = null, outside = false): Promise<Json> {
+  const decoded = decodeWirePutRequest(rawRequest);
+  const { from, to, id, toWorkspace: reqTargetWs, as: callerAs } = decoded;
+  if (reqTargetWs !== null && targetWs !== null && reqTargetWs !== targetWs) {
+    throw new Error(`no session ${to} on this station (it may have been deleted)`);
+  }
+  const wantWs = reqTargetWs ?? targetWs;
+  // Same-workspace uploads to a handed-over chat forward to the new owner (matching `fromPeer` in messages.ts);
+  // cross-workspace uploads are never forwarded across a handover and never staged locally.
+  const handed = typeof hub.store.handedTo === "function" ? hub.store.handedTo(to) : null;
+  if (handed !== null) {
+    const forwardWs = resolveHandoverDelivery(hub, peer, to, handed, ws, wantWs, callerAs, outside);
+    if (decoded.kind === "stream") {
+      const forwarded: PeerPutRequest & { workspace?: string } = {
+        method: PUT,
+        session: from,
+        to,
+        toWorkspace: forwardWs,
+        id,
+        name: decoded.name,
+        size: decoded.size,
+        ...(ws !== null ? { workspace: ws } : {}),
+      };
+      return await hub.sendDelivery(handed.station, withBytes(forwarded, decoded.incoming));
+    }
+    const forwarded: PeerPutRequest & { workspace?: string } = {
+      method: PUT,
+      session: from,
+      to,
+      toWorkspace: forwardWs,
+      id,
+      name: decoded.name,
+      offset: decoded.offset,
+      data: decoded.data,
+      final: decoded.final,
+      ...(ws !== null ? { workspace: ws } : {}),
+    };
+    return await hub.sendDelivery(handed.station, forwarded);
+  }
+  const destWs = assertDeliveryTargetAllowed(hub, to, ws, wantWs, callerAs);
+  if (decoded.kind === "stream") {
     const dir = stagedDir(hub);
     await mkdir(dir, { recursive: true });
     await sweep(hub, dir);
-    const path = staged(hub, peer, from, id);
+    const path = staged(hub, peer, from, to, destWs, id);
     const file = await open(`${path}.part`, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o644);
     try {
-      if ((await writeBytes(file, incoming, 0, size)) !== size) throw new Error("the file did not all come");
+      if ((await writeBytes(file, decoded.incoming, 0, decoded.size)) !== decoded.size) throw new Error("the file did not all come");
     } finally {
       await file.close();
     }
     await rename(`${path}.part`, path);
-    return { bytes: size };
+    return { bytes: decoded.size };
   }
-  const offset = typeof request?.offset === "number" && Number.isSafeInteger(request.offset) && request.offset >= 0 ? request.offset : null;
-  if (from === "" || id === "" || id.length > 64 || offset === null) throw new Error("a file needs session, id and offset");
-  if (hub.store.getSession(to) === null || !reachable(hub, to, ws, true)) throw new Error(`no session ${to} on this station (it may have been deleted)`);
-  const data = Buffer.from(typeof request?.data === "string" ? request.data : "", "base64");
-  if (data.length > CHUNK || offset + data.length > MAX_SENT) throw new Error("too large (over 50 MB)");
   const dir = stagedDir(hub);
   await mkdir(dir, { recursive: true });
-  if (offset === 0) await sweep(hub, dir);
-  const path = staged(hub, peer, from, id);
+  if (decoded.offset === 0) await sweep(hub, dir);
+  const path = staged(hub, peer, from, to, destWs, id);
   const fd = await open(`${path}.part`, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o644);
   try {
-    if (offset > (await fd.stat()).size) throw new Error("file offset leaves a gap");
-    for (let at = 0; at < data.length; ) at += (await fd.write(data, at, data.length - at, offset + at)).bytesWritten;
+    if (decoded.offset > (await fd.stat()).size) throw new Error("file offset leaves a gap");
+    for (let at = 0; at < decoded.bytes.length; ) at += (await fd.write(decoded.bytes, at, decoded.bytes.length - at, decoded.offset + at)).bytesWritten;
   } finally {
     await fd.close();
   }
-  if (request?.final === true) await rename(`${path}.part`, path);
-  return { bytes: data.length };
+  if (decoded.final) await rename(`${path}.part`, path);
+  return { bytes: decoded.bytes.length };
 }
 
 /// Files sent along that no message claimed in a day; archived attachments read out a day ago.
@@ -305,17 +416,26 @@ async function sweep(hub: Hub, dir: string) {
 }
 
 /// The files a message from another station's session `from` names (`sendAlong` there), moved into session `to`'s
-/// uploads.
-export async function claim(hub: Hub, peer: string, from: string, to: string, given: Json): Promise<Attachment[]> {
+/// uploads. Staging lookup is bound to `(peer, from, addressedTo, destWs, id)`.
+export async function claim(
+  hub: Hub,
+  peer: string,
+  from: string,
+  to: string,
+  given: unknown,
+  addressedTo: string = to,
+  destWs?: string | null,
+): Promise<Attachment[]> {
   if (given === undefined || given === null) return [];
   if (!Array.isArray(given) || given.length > MAX_FILES) throw new Error(`files: at most ${MAX_FILES}, each {id, name}`);
   const row = hub.store.getSession(to);
   if (!row) throw new Error(`no session ${to} on this station (it may have been deleted)`);
+  const resolvedWs = destWs ?? sessionWorkspace(hub, addressedTo);
   const found: { path: string; name: string }[] = [];
   for (const f of given as Json[]) {
     const id = typeof f?.id === "string" ? f.id : "";
     const name = typeof f?.name === "string" && f.name.trim() !== "" ? f.name : "file";
-    const path = staged(hub, peer, from, id);
+    const path = staged(hub, peer, from, addressedTo, resolvedWs, id);
     if (id === "" || (await statOf(path)) === null) throw new Error(`file ${name} did not all arrive: send it again`);
     found.push({ path, name });
   }

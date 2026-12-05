@@ -1,0 +1,416 @@
+// Cloud operations (`ops.ts` `OpTarget::Cloud`) run for `sess.core` (`ClientCore::set_cloud_op_executor`):
+// as the account named, with its stored token (refreshed first when about to end, and once after a `401`),
+// fenced by the runtime session they were asked in; a write's answer waits for what it changed to be held,
+// `REREAD_WAIT_MS` at most (`client/core-ts/src/core/execute.ts` `rereadAfterWrite`): the workspace's view it
+// answered with held at once, what it answered otherwise read again (`sync/cloud.ts` `afterWrite`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sync"
+
+/// How long a cloud write that went through waits for what it changed to be read again before it answers
+/// (`execute.ts` `REREAD_WAIT_MS`); the reading goes on after.
+let REREAD_WAIT_MS : Int = 3000
+
+/// The access token of account `sub` and when it ends (epoch seconds), as the core holds it.
+fn stored_access_of(sess : RuntimeSession, sub : String) -> Option[(String, Int64)] {
+  for i in 0..<sess.core.auth_store.accounts.length() {
+    let a = sess.core.auth_store.accounts[i]
+    if a.sub == sub && a.access.length() > 0 {
+      return Some((a.access, a.access_expires))
+    }
+  }
+  None
+}
+
+/// A refreshed token of account `sub`, or why there is none as `accounts.ts` `#refresh` says it: the session
+/// ended (`signed_out`, `session_expired` with the account's email), another sign-in took it (`signed_out`), or
+/// the refresh did not get through (`host`).
+fn refreshed_token_k(sess : RuntimeSession, sub : String, k : (Result[String, protocol::CoreError]) -> Unit) -> Unit {
+  let lang = sess_lang(sess)
+  // (read before: a 401 takes the account out of the store before its outcome is told)
+  let mut email = ""
+  for i in 0..<sess.core.auth_store.accounts.length() {
+    if sess.core.auth_store.accounts[i].sub == sub {
+      email = sess.core.auth_store.accounts[i].email
+    }
+  }
+  runtime_refresh_account_outcome(sess, sub, fn(outcome : sync::AccountRefreshOutcome) -> Unit {
+    match outcome {
+      sync::AccountRefreshOutcome::Ok(access, _) => k(Ok(access))
+      sync::AccountRefreshOutcome::InvalidSession(_, _, _) => {
+        k(Err(protocol::CoreError::{ code: "signed_out", message: i18n::tr(lang, "core-logic.accounts.session_expired", [("email", email)]) }))
+      }
+      sync::AccountRefreshOutcome::Stale(_) => k(Err(sync::signed_out_error(lang)))
+      sync::AccountRefreshOutcome::Transient(msg) => k(Err(sync::host_failure(lang, msg)))
+    }
+  })
+}
+
+/// What a cloud request as `sub` asked now stands by: the session's turn for the account mounted (a switch or a
+/// session ended drops it), else that account's own sign-in (`session_now`, the one it was asked in), so another
+/// account's request goes on whichever account is mounted meanwhile and ends with its own sign-out.
+fn cloud_fence_of(sess : RuntimeSession, sub : String) -> () -> Bool {
+  if sub.length() > 0 && sub == sess.core.membership.effective_sub() {
+    let req_gen = sess.session_gen
+    return fn() -> Bool { !sess.stopped && sess.session_gen == req_gen && !sess.core.membership.is_session_invalidated() }
+  }
+  let sign_in = session_now(sess, sub)
+  fn() -> Bool { !sess.stopped && sign_in.is_some() && session_now(sess, sub) == sign_in }
+}
+
+/// The cloud origin, the fence and the account's token for a cloud request as `sub` asked now (`cloud_fence_of`
+/// where no `fence` is given): None where no cloud origin is known (`k` told so).
+fn runtime_cloud_auth(sess : RuntimeSession, sub : String, fence : Option[() -> Bool] = None) -> Option[(String, () -> Bool, sync::CloudOpAuth)] {
+  let lang = sess_lang(sess)
+  let origin = match sess.cloud {
+    Some(c) => if c.origin().length() > 0 { c.origin() } else { sess.origin }
+    None => sess.origin
+  }
+  if origin.length() == 0 {
+    return None
+  }
+  let still_current = match fence {
+    Some(f) => f
+    None => cloud_fence_of(sess, sub)
+  }
+  let auth = sync::CloudOpAuth::{
+    token_k: fn(tk : (Result[String, protocol::CoreError]) -> Unit) -> Unit {
+      match stored_access_of(sess, sub) {
+        None => tk(Err(sync::signed_out_error(lang)))
+        Some((access, expires)) => {
+          // (`accounts.ts` `accessToken`: refreshed first when it ends within a minute)
+          let now_sec = pion_core_wall_now_ms() / 1000L
+          if expires > 0L && expires - 60L <= now_sec {
+            refreshed_token_k(sess, sub, tk)
+          } else {
+            tk(Ok(access))
+          }
+        }
+      }
+    },
+    refresh_k: fn(rk : (Result[String, protocol::CoreError]) -> Unit) -> Unit { refreshed_token_k(sess, sub, rk) },
+    still_current: still_current,
+  }
+  Some((origin, still_current, auth))
+}
+
+/// Run one cloud operation as `sub` and answer `k` once (`ClientCore::set_cloud_op_executor`): `may_send` asked
+/// before each request goes (after a token refreshed, and before the one sent again after a `401`); a write's answer
+/// waits on `afterWrite` only where `after_write` says (else answered as it came, as `provider.request` is), what
+/// it was asked under (`CloudWriteFence`) taken before it goes.
+fn runtime_cloud_op_k(
+  sess : RuntimeSession,
+  sub : String,
+  method : String,
+  path : String,
+  body : Option[base_codec::Json],
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+  after_write : Bool = true,
+  may_send : () -> Bool = fn() -> Bool { true },
+  fence : Option[() -> Bool] = None,
+) -> Unit {
+  match sess.comma {
+    Some(comma) => { comma_cloud_op_k(sess, comma, sub, method, path, body, k, after_write, may_send); return }
+    None => ()
+  }
+  let lang = sess_lang(sess)
+  let (origin, still_current, auth) = match runtime_cloud_auth(sess, sub, fence=fence) {
+    Some(x) => x
+    None => {
+      k(Err(sync::host_failure(lang, "missing cloud origin")))
+      return
+    }
+  }
+  // (taken only for a write whose answer waits on what it changed: none else is held as answered)
+  let fence = if method != "GET" && after_write {
+    sess.core.cloud_write_fence(path)
+  } else {
+    sync::CloudWriteFence::{ ws: "", read_gen: 0, cred_epoch: 0L, req_seq: 0L, account_epoch: sess.core.account_epoch }
+  }
+  let _ = sess.core.rt.fork_quiet_named("cloud-op:" + method + " " + path, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sync::cloud_op_k(sess.sh, origin, lang, method, path, body, auth, may_send=may_send, fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      match res {
+        Err(e) => {
+          k(Err(e))
+          let _ = drain_and_emit(sess)
+        }
+        Ok(answer) => if method == "GET" || !after_write || !still_current() {
+          k(Ok(answer))
+          let _ = drain_and_emit(sess)
+        } else if sub != sess.core.membership.effective_sub() {
+          // (another account signed in here: only its own sign-ins are its to read again, `afterWrite`'s
+          // `/v1/auth/`; its `/v1/me` and workspaces are the mounted account's reads')
+          if sync::cloud_op_rereads(sub, method, path, answer, fn(_ : String) -> String { "" }).sessions {
+            answer_within_reread(sess, answer, k, fn(done : () -> Unit) -> Unit { read_login_sessions_k(sess, sub, done) })
+          } else {
+            k(Ok(answer))
+            let _ = drain_and_emit(sess)
+          }
+        } else {
+          answer_after_reread(sess, sub, method, path, answer, fence, k)
+        }
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+/// Run one lock request to the cloud as `sub` (`ClientCore::set_cloud_lock_exec`): the reply as it came, any
+/// status, in a task of its own; what it changed told once the core took it.
+fn runtime_cloud_lock_k(
+  sess : RuntimeSession,
+  sub : String,
+  method : String,
+  path : String,
+  body : Option[base_codec::Json],
+  may_send : () -> Bool,
+  k : (Result[sync::CloudReply, protocol::CoreError]) -> Unit,
+) -> Unit {
+  let lang = sess_lang(sess)
+  let (origin, _, auth) = match runtime_cloud_auth(sess, sub) {
+    Some(x) => x
+    None => {
+      k(Err(sync::host_failure(lang, "missing cloud origin")))
+      return
+    }
+  }
+  let _ = sess.core.rt.fork_quiet_named("cloud-lock:" + method + " " + path, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sync::cloud_raw_k(
+      sess.sh,
+      origin,
+      lang,
+      method,
+      path,
+      body,
+      auth,
+      fn(res : Result[sync::CloudReply, protocol::CoreError]) -> Unit {
+        k(res)
+        let _ = drain_and_emit(sess)
+        fk(effect::Exit::Succeeded(()))
+      },
+      may_send=may_send,
+    )
+  })
+}
+
+/// Answer `k` with a write's `answer` once what it changed was held or read again (`reread_after_write_k`), or
+/// after `REREAD_WAIT_MS`, whichever is first; the reading goes on after.
+fn answer_after_reread(
+  sess : RuntimeSession,
+  sub : String,
+  method : String,
+  path : String,
+  answer : base_codec::Json,
+  fence : sync::CloudWriteFence,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+) -> Unit {
+  answer_within_reread(sess, answer, k, fn(done : () -> Unit) -> Unit {
+    reread_after_write_k(sess, sub, method, path, answer, fence, done)
+  })
+}
+
+/// Answer `k` with `answer` once `reread` says it is done, or after `REREAD_WAIT_MS`, whichever is first
+/// (`execute.ts` `rereadAfterWrite`); the reading goes on after.
+fn answer_within_reread(
+  sess : RuntimeSession,
+  answer : base_codec::Json,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+  reread : (() -> Unit) -> Unit,
+) -> Unit {
+  let answered = [false]
+  let deadline : Array[Option[effect::Fiber[Unit]]] = [None]
+  let answer_once = fn() -> Unit {
+    if answered[0] {
+      return
+    }
+    answered[0] = true
+    match deadline[0] {
+      Some(f) => f.interrupt()
+      None => ()
+    }
+    k(Ok(answer))
+    let _ = drain_and_emit(sess)
+  }
+  deadline[0] = Some(sess.core.rt.fork_quiet_named("cloud-op-reread-wait", fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a deadline on what a call waits for (`execute.ts` `REREAD_WAIT_MS`)
+    effect::sleep_k(REREAD_WAIT_MS, fn(sex : effect::Exit[Unit]) -> Unit {
+      match sex {
+        effect::Exit::Succeeded(_) => answer_once()
+        _ => ()
+      }
+      dk(effect::Exit::Succeeded(()))
+    })
+  }))
+  reread(answer_once)
+}
+
+/// The account a workspace is, as the mounted account's `/v1/me` lists it (`core.workspaces.owner`): the
+/// mounted account's for a workspace it reads, else none.
+fn workspace_owner_of(sess : RuntimeSession, ws : String) -> String {
+  if ws.length() > 0 && sess.core.can_read_workspace(ws) && sess.core.membership.role_of(ws).is_some() {
+    sess.core.membership.effective_sub()
+  } else {
+    ""
+  }
+}
+
+/// What a cloud write as `sub` changed (`sync/cloud.ts` `afterWrite`): its `/v1/me` read first when the write
+/// reaches the account, then the view of the workspace written in that it answered with held at once under `fence`
+/// (`#took`: no request, so a read that fails after it, or none, leaves it held), then the workspaces still the
+/// account's that it changed otherwise and, a write of its sign-ins, its `loginSessions` read again; `done` once all
+/// ended, held, read or not.
+fn reread_after_write_k(
+  sess : RuntimeSession,
+  sub : String,
+  method : String,
+  path : String,
+  answer : base_codec::Json,
+  fence : sync::CloudWriteFence,
+  done : () -> Unit,
+) -> Unit {
+  let first = sync::cloud_op_rereads(sub, method, path, answer, fn(ws : String) -> String { workspace_owner_of(sess, ws) })
+  let req_gen = sess.session_gen
+  let then_workspaces = fn() -> Unit {
+    // (a session stopped or switched meanwhile reads nothing more)
+    if sess.stopped || sess.session_gen != req_gen || sess.core.membership.is_session_invalidated() {
+      done()
+      return
+    }
+    // (asked again after `/v1/me`: a workspace made or joined is the account's once it lists it)
+    let plan = sync::cloud_op_rereads(sub, method, path, answer, fn(ws : String) -> String { workspace_owner_of(sess, ws) })
+    match plan.took {
+      Some((ws, view)) => if ws == fence.ws {
+        match sess.core.took_cloud_write(fence, view, now_ms=pion_core_wall_now_ms()) {
+          Ok(true) => {
+            sess.core.memberships_workspace_committed(ws, from_full_read=false)
+            emit_refresh_for(sess, sync::RefreshCause::CloudCommit)
+            let _ = reconcile_station_autodial(sess)
+          }
+          Err(msg) => if msg == "reentrant_membership_commit" {
+            match sess.cloud {
+              Some(cs) => schedule_deferred_me_reconcile(sess, cs)
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    let left = [plan.workspaces.length() + (if plan.sessions { 1 } else { 0 })]
+    if left[0] == 0 {
+      done()
+      return
+    }
+    let one_done = fn() -> Unit {
+      left[0] = left[0] - 1
+      if left[0] == 0 {
+        done()
+      }
+    }
+    for i in 0..<plan.workspaces.length() {
+      runtime_reread_workspace_k(sess, plan.workspaces[i], one_done)
+    }
+    // (the account's sign-ins, where the write was of them: `afterWrite`'s `/v1/auth/`)
+    if plan.sessions {
+      read_login_sessions_k(sess, sub, one_done)
+    }
+  }
+  if first.me {
+    runtime_reread_me_k(sess, then_workspaces)
+  } else {
+    then_workspaces()
+  }
+}
+
+/// `/v1/me` read again and committed as `cloud.sync` commits it; `done` once it ended.
+fn runtime_reread_me_k(sess : RuntimeSession, done : () -> Unit) -> Unit {
+  let cs = match sess.cloud {
+    Some(c) => c
+    None => {
+      done()
+      return
+    }
+  }
+  let req_gen = sess.session_gen
+  let me_seq = sess.core.membership.next_cloud_seq()
+  let bearer_gen = sess.bearer_gen
+  let token = cs.token()
+  sync::fetch_me_structured_k(sess.sh, cs.origin(), token, fn(ex : effect::Exit[Result[sync::CloudMe, sync::CloudHttpError]]) -> Unit {
+    if sess.session_gen == req_gen && !sess.core.membership.is_session_invalidated() {
+      match ex {
+        effect::Exit::Succeeded(Ok(me)) =>
+        match sess.core.accept_account_me(me, session_now(sess, me.sub).unwrap_or(""), req_seq=me_seq, now_ms=pion_core_wall_now_ms()) {
+          Ok(true) => {
+            emit_refresh_for(sess, sync::RefreshCause::MeReread)
+            let _ = reconcile_station_autodial(sess)
+            read_linked_workspaces(sess)
+            login_sessions_me_came(sess)
+          }
+          Err(msg) => if msg == "reentrant_membership_commit" {
+            schedule_deferred_me_reconcile(sess, cs)
+          }
+          _ => ()
+        }
+        effect::Exit::Succeeded(Err(herr)) => if herr.status == 403 && herr.code == "not_beta" && cs.bearer_matches(bearer_gen,token) {
+          runtime_not_beta(sess, sess.core.membership.effective_sub(), me_seq)
+        } else if herr.status == 401 {
+          let active_sub = sess.core.membership.effective_sub()
+          if active_sub.length() > 0 {
+            runtime_refresh_account_token(sess, active_sub, fn(_ : Result[String, String]) -> Unit {})
+          }
+        }
+        _ => ()
+      }
+    }
+    done()
+  })
+}
+
+/// `/v1/workspaces/<ws>` read again and committed as `cloud.sync` commits it; `done` once it ended.
+fn runtime_reread_workspace_k(sess : RuntimeSession, ws : String, done : () -> Unit) -> Unit {
+  let cs = match sess.cloud {
+    Some(c) => c
+    None => {
+      done()
+      return
+    }
+  }
+  let req_gen = sess.session_gen
+  let ws_seq = sess.core.membership.next_cloud_seq()
+  let ws_cred_ep = sess.core.membership.cred_epoch_of(ws)
+  let ws_boundary_id = sess.core.membership.pending_auth_boundary_id(ws)
+  let ws_bearer_gen = sess.bearer_gen
+  sync::fetch_workspace_structured_k(sess.sh, cs.origin(), cs.token(), ws, fn(wex : effect::Exit[Result[sync::CloudWorkspace, sync::CloudHttpError]]) -> Unit {
+    if sess.session_gen == req_gen && !sess.core.membership.is_session_invalidated() {
+      match wex {
+        effect::Exit::Succeeded(Ok(w)) =>
+        match sess.core.commit_cloud_workspace(w, req_seq=ws_seq, now_ms=pion_core_wall_now_ms(), captured_cred_epoch=ws_cred_ep) {
+          Ok(true) => {
+            clear_ws_confirm_401_state(sess, w.id, committed_req_seq=ws_seq)
+            sess.core.memberships_workspace_committed(w.id)
+            emit_refresh_for(sess, sync::RefreshCause::CloudCommit)
+            let _ = reconcile_station_autodial(sess)
+          }
+          Ok(false) => if needs_workspace_cloud_confirm(sess, w.id) || sess.pending_live_ws_replay_seq.get(w.id).is_some() {
+            trigger_workspace_confirm_fetch(sess, w.id)
+          }
+          Err(msg) => if msg == "reentrant_membership_commit" {
+            schedule_deferred_me_reconcile(sess, cs)
+          }
+        }
+        effect::Exit::Succeeded(Err(herr)) => if herr.status == 403 || herr.status == 404 {
+          // Reconcile through `/v1/me`, never dropping the workspace here (as `cloud.sync`).
+          cs.trigger_me_reconcile()
+        } else if herr.status == 401 {
+          handle_workspace_confirm_401(sess, ws, ws_boundary_id, ws_bearer_gen, req_gen, ws_seq)
+        }
+        _ => ()
+      }
+    }
+    done()
+  })
+}

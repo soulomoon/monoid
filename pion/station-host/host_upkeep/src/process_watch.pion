@@ -1,0 +1,323 @@
+import "base_codec"
+
+// What of this machine still.fail uses (station/src/resources/watch.ts `ResourceWatch`, as the MoonBit station's
+// live_p5_3_resources.mbt composed it, which tests/e2e/live-p5-3.test.ts holds): each look every process's CPU time,
+// memory footprint and bytes read from and written to disk (station_sys `process_usage`: macOS's counts, Linux's
+// /proc), what each used since the last look put to whose it is (`whose_of`), and the bytes the machine took in and
+// sent out on its networks. A process that began since the last look counts whole; one that ended meanwhile loses what
+// it used after the last look. Kept: the last look by process and the totals of the last HISTORY_MS.
+
+pub let LOOK_MS : Int64 = 5000L
+// A page asked this recently: looked at every LOOK_MS.
+pub let WANTED_MS : Int64 = 30000L
+let HISTORY_MS : Int64 = 600000L
+// Woken, how long after the first look (what the next is counted from) the second is, for figures at once.
+pub let FIRST_MS : Int64 = 1000L
+
+// A process of the machine's table (`ps -axo pid=,ppid=,pgid=,rss=,comm=`).
+pub struct WatchedProc { pub pid : Int; pub ppid : Int; pub pgid : Int; pub bytes : Int64; pub command : String }
+
+// Whose a process is: a chat's, the agents', the station's.
+pub struct Whose { pub key : String; pub kind : String; pub session : Option[String] }
+
+// An agent's runner (its file in <data>/run/runners) and the runtime it runs, with the chat it is of, if one.
+pub struct RunnerSeen { pub runner : Int; pub pid : Int; pub session : Option[String] }
+
+// What a process had used so far at a look.
+pub struct ProcUse { pub cpu_ns : Double; pub footprint : Double; pub disk_read : Option[Double]; pub disk_written : Option[Double] }
+
+// What was used a second: CPU (100 a whole core), memory (bytes), network and disk bytes.
+struct Use { mut cpu : Double; mut memory : Double; mut net_in : Double; mut net_out : Double; mut disk_read : Double; mut disk_write : Double }
+
+fn no_use() -> Use { Use::{cpu:0.0,memory:0.0,net_in:0.0,net_out:0.0,disk_read:0.0,disk_write:0.0} }
+
+fn Use::add(self : Use, u : Use) -> Unit {
+  self.cpu = self.cpu + u.cpu
+  self.memory = self.memory + u.memory
+  self.net_in = self.net_in + u.net_in
+  self.net_out = self.net_out + u.net_out
+  self.disk_read = self.disk_read + u.disk_read
+  self.disk_write = self.disk_write + u.disk_write
+}
+
+fn Use::fields(self : Use) -> Array[(String, base_codec::Json)] {
+  [("cpu",base_codec::json_num(self.cpu)),("memory",base_codec::json_num(self.memory)),("netIn",base_codec::json_num(self.net_in)),("netOut",base_codec::json_num(self.net_out)),("diskRead",base_codec::json_num(self.disk_read)),("diskWrite",base_codec::json_num(self.disk_write))]
+}
+
+fn words_of(line : String) -> Array[String] {
+  let out : Array[String] = []
+  for w in line.split(" ") { if w != "" && w != "\t" { out.push(w) } }
+  out
+}
+
+fn int_of(s : String) -> Option[Int] {
+  match base_codec::parse_int64_str(s) { Some(n) if n >= 0L && n <= 2147483647L => Some(n.to_int()); _ => None }
+}
+
+// `ps -axo pid=,ppid=,pgid=,rss=,comm=`'s lines (resident kilobytes; a command's name may hold spaces).
+pub fn parse_ps_table(text : String) -> Array[WatchedProc] {
+  let out : Array[WatchedProc] = []
+  for line in text.split("\n") {
+    let w = words_of(line)
+    if w.length() < 5 { continue }
+    match (int_of(w[0]), int_of(w[1]), int_of(w[2]), base_codec::parse_int64_str(w[3])) {
+      (Some(pid), Some(ppid), Some(pgid), Some(rss)) => {
+        let sb = StringBuilder()
+        for i in 4..<w.length() { if i > 4 { sb.write_string(" ") }; sb.write_string(w[i]) }
+        out.push(WatchedProc::{pid:pid,ppid:ppid,pgid:pgid,bytes:rss * 1024L,command:sb.to_string()})
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+// `ps -axo pid=,args=`: each pid's command line.
+pub fn parse_ps_args(text : String) -> Map[Int, String] {
+  let out : Map[Int, String] = Map::new()
+  for line in text.split("\n") {
+    let mut i = 0
+    while i < line.length() && line.code_unit_at(i) == 32 { i += 1 }
+    let mut e = i
+    while e < line.length() && line.code_unit_at(e) >= 48 && line.code_unit_at(e) <= 57 { e += 1 }
+    if e == i || e >= line.length() || line.code_unit_at(e) != 32 { continue }
+    match int_of(line.slice(i, e)) { Some(pid) => out.set(pid, line.slice(e + 1, line.length())); None => () }
+  }
+  out
+}
+
+// A program as people know it: its executable's name.
+pub fn program_of(command : String) -> String {
+  let mut i = command.length()
+  while i > 0 && command.code_unit_at(i - 1) != 47 { i -= 1 }
+  let name = command.slice(i, command.length())
+  if name == "" { "?" } else { name }
+}
+
+fn insert_at[T](items : Array[T], at : Int, x : T) -> Unit {
+  items.push(x)
+  let mut i = items.length() - 1
+  while i > at { items[i] = items[i - 1]; i -= 1 }
+  items[at] = x
+}
+
+fn give(out : Map[Int, Whose], by_pid : Map[Int, WatchedProc], children : Map[Int, Array[Int]], roots : Array[Int], whose : Whose) -> Unit {
+  let queue : Array[Int] = []
+  for r in roots { queue.push(r) }
+  while queue.length() > 0 {
+    let pid = match queue.pop() { Some(p) => p; None => break }
+    if out.contains(pid) || !by_pid.contains(pid) { continue }
+    out.set(pid, whose)
+    match children.get(pid) { Some(cs) => { for c in cs { queue.push(c) } }; None => () }
+  }
+}
+
+fn chat_of(session : String) -> Whose { Whose::{key:"chat:" + session,kind:"chat",session:Some(session)} }
+
+// Each process's whose (watch.ts `whoseOf`): the jobs' groups first (`jobs`: each running job's chat and group), then
+// the runners, the station (`station`: this process and its launcher), each with all under it; then what is left that
+// names a chat's directory (`places`: each live chat's own directory, `args`: each process's command line), the
+// longest it names, from the top: a script and all it runs.
+pub fn whose_of(table : Array[WatchedProc], jobs : Array[(String, Int)], runners : Array[RunnerSeen], station : Array[Int], places : Array[(String, String)], args : Map[Int, String]) -> Map[Int, Whose] {
+  let by_pid : Map[Int, WatchedProc] = Map::new()
+  let children : Map[Int, Array[Int]] = Map::new()
+  for p in table {
+    by_pid.set(p.pid, p)
+    if p.pid == p.ppid { continue }
+    match children.get(p.ppid) { Some(cs) => cs.push(p.pid); None => children.set(p.ppid, [p.pid]) }
+  }
+  let out : Map[Int, Whose] = Map::new()
+  for j in jobs {
+    let roots : Array[Int] = []
+    for p in table { if p.pgid == j.1 { roots.push(p.pid) } }
+    give(out, by_pid, children, roots, chat_of(j.0))
+  }
+  for r in runners {
+    let w = match r.session { Some(s) => chat_of(s); None => Whose::{key:"agents",kind:"agents",session:None} }
+    give(out, by_pid, children, [r.runner, r.pid], w)
+  }
+  give(out, by_pid, children, station, Whose::{key:"station",kind:"station",session:None})
+  // (the longest directory first, each ending in a slash: one never taken for another that begins like it)
+  let dirs : Array[(String, String)] = []
+  for d in places {
+    let dir = if d.0.ends_with("/") { d.0 } else { d.0 + "/" }
+    let mut at = dirs.length()
+    while at > 0 && dirs[at - 1].0.length() < dir.length() { at -= 1 }
+    insert_at(dirs, at, (dir, d.1))
+  }
+  if dirs.length() == 0 { return out }
+  for p in table {
+    if out.contains(p.pid) || out.contains(p.ppid) { continue }
+    let line = match args.get(p.pid) { Some(l) => l; None => continue }
+    for d in dirs {
+      if line.contains(d.0) { give(out, by_pid, children, [p.pid], chat_of(d.1)); break }
+    }
+  }
+  out
+}
+
+struct Group { whose : Whose; total : Use; processes : Array[(Use, Base)] }
+
+// A process as a group lists it: its pid, name and whether the page may end it.
+struct Base { pid : Int; name : String; endable : Bool }
+
+pub struct ProcessWatch {
+  mut last : Map[Int, (ProcUse, String)]
+  mut last_at : Option[Int64]
+  mut seen : Map[Int, String]
+  mut now : Option[(Int64, Use, Array[Group])]
+  mut history : Array[(Int64, Use)]
+  mut counted : Bool
+  mut disk : Bool
+  mut net_read : Bool
+  mut net_last : Option[(Double, Double)]
+  mut net_now : (Double, Double)
+}
+
+pub fn ProcessWatch::new() -> ProcessWatch {
+  ProcessWatch::{last:Map::new(),last_at:None,seen:Map::new(),now:None,history:[],counted:false,disk:false,net_read:false,net_last:None,net_now:(0.0, 0.0)}
+}
+
+// Whether the last look is recent enough to count from: else what was used since is a long while's average.
+pub fn ProcessWatch::fresh(self : ProcessWatch, at : Int64) -> Bool {
+  match self.last_at { Some(t) => at - t <= 3L * LOOK_MS; None => false }
+}
+
+fn rate(now : Double, then : Double, seconds : Double) -> Double {
+  let v = (now - then) / seconds
+  if v < 0.0 { 0.0 } else { v }
+}
+
+// Sorted by CPU, the most first (a stable insertion: a few dozen at most).
+fn by_cpu[T](items : Array[T], cpu : (T) -> Double) -> Array[T] {
+  let out : Array[T] = []
+  for x in items {
+    let mut at = out.length()
+    while at > 0 && cpu(out[at - 1]) < cpu(x) { at -= 1 }
+    insert_at(out, at, x)
+  }
+  out
+}
+
+// One look (watch.ts `look`) at `at`: the table, whose each of its processes is (`whose`), the agents' own processes
+// (`own`: never the page's to end), what each of `mine` (those someone's, in the table's order) has used so far (None
+// where not read) and the machine's network bytes so far (None where not read).
+pub fn ProcessWatch::look(self : ProcessWatch, at : Int64, table : Array[WatchedProc], whose : Map[Int, Whose], own : Map[Int, Bool], mine : Array[WatchedProc], used : Array[Option[ProcUse]], net : Option[(Double, Double)]) -> Unit {
+  let since = if self.fresh(at) { self.last_at } else { None }
+  let seconds = match since { Some(s) => (at - s).to_double() / 1000.0; None => 0.0 }
+  let groups : Map[String, Group] = Map::new()
+  let order : Array[String] = []
+  let last : Map[Int, (ProcUse, String)] = Map::new()
+  for i in 0..<mine.length() {
+    let p = mine[i]
+    let u = match (if i < used.length() { used[i] } else { None }) { Some(u) => u; None => continue }
+    self.counted = true
+    if u.disk_read is Some(_) { self.disk = true }
+    last.set(p.pid, (u, p.command))
+    if since is None || seconds <= 0.0 { continue }
+    let w = match whose.get(p.pid) { Some(w) => w; None => continue }
+    let before = match self.last.get(p.pid) { Some((b, c)) if c == p.command && b.cpu_ns <= u.cpu_ns => Some(b); _ => None }
+    // (there before but no one's then, its chat begun since: from the next look on)
+    if before is None && self.seen.get(p.pid) == Some(p.command) { continue }
+    let use_ = Use::{
+      cpu: rate(u.cpu_ns, match before { Some(b) => b.cpu_ns; None => 0.0 }, seconds) / 1.0e9 * 100.0,
+      memory: u.footprint,
+      net_in: 0.0,
+      net_out: 0.0,
+      disk_read: rate(u.disk_read.unwrap_or(0.0), match before { Some(b) => b.disk_read.unwrap_or(0.0); None => 0.0 }, seconds),
+      disk_write: rate(u.disk_written.unwrap_or(0.0), match before { Some(b) => b.disk_written.unwrap_or(0.0); None => 0.0 }, seconds),
+    }
+    let g = match groups.get(w.key) {
+      Some(g) => g
+      None => { let g = Group::{whose:w,total:no_use(),processes:[]}; groups.set(w.key, g); order.push(w.key); g }
+    }
+    g.total.add(use_)
+    g.processes.push((use_, Base::{pid:p.pid,name:program_of(p.command),endable:w.kind == "chat" && !own.contains(p.pid)}))
+  }
+  self.last = last
+  self.last_at = Some(at)
+  let seen : Map[Int, String] = Map::new()
+  for p in table { seen.set(p.pid, p.command) }
+  self.seen = seen
+  // (the machine's bytes so far kept each look, the first's too: what went a second is told from the next on)
+  match net {
+    Some((i, o)) => {
+      self.net_read = true
+      match self.net_last {
+        Some((li, lo)) if since is Some(_) && seconds > 0.0 => self.net_now = (rate(i, li, seconds), rate(o, lo, seconds))
+        _ => ()
+      }
+      self.net_last = Some((i, o))
+    }
+    None => { self.net_read = false; self.net_last = None; self.net_now = (0.0, 0.0) }
+  }
+  if since is None { return }
+  let total = no_use()
+  total.net_in = self.net_now.0
+  total.net_out = self.net_now.1
+  let list : Array[Group] = []
+  for k in order {
+    match groups.get(k) {
+      Some(g) => { total.add(g.total); list.push(Group::{whose:g.whose,total:g.total,processes:by_cpu(g.processes, fn(x : (Use, Base)) -> Double { x.0.cpu })}) }
+      None => ()
+    }
+  }
+  self.now = Some((at, total, by_cpu(list, fn(g : Group) -> Double { g.total.cpu })))
+  self.history.push((at, total))
+  let kept : Array[(Int64, Use)] = []
+  for h in self.history { if h.0 > at - HISTORY_MS { kept.push(h) } }
+  self.history = kept
+}
+
+// The last look and the history, the oldest first (watch.ts `snapshot`).
+pub fn ProcessWatch::snapshot(self : ProcessWatch) -> base_codec::Json {
+  let (at, total, groups) = match self.now {
+    Some((a, t, g)) => (base_codec::json_int64(a), t, g)
+    None => (base_codec::json_null(), no_use(), [])
+  }
+  let shown : Array[base_codec::Json] = []
+  for g in groups {
+    let procs : Array[base_codec::Json] = []
+    for x in g.processes {
+      let (u, b) = x
+      let f : Array[(String, base_codec::Json)] = [("pid",base_codec::json_int(b.pid)),("name",base_codec::json_str(b.name))]
+      for x in u.fields() { f.push(x) }
+      f.push(("endable",base_codec::json_bool(b.endable)))
+      procs.push(base_codec::json_obj(f))
+    }
+    let f : Array[(String, base_codec::Json)] = [
+      ("key",base_codec::json_str(g.whose.key)),
+      ("kind",base_codec::json_str(g.whose.kind)),
+      ("session",match g.whose.session { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }),
+    ]
+    for x in g.total.fields() { f.push(x) }
+    f.push(("processes",base_codec::json_arr(procs)))
+    shown.push(base_codec::json_obj(f))
+  }
+  let history : Array[base_codec::Json] = []
+  for h in self.history {
+    let (t, u) = h
+    let f : Array[(String, base_codec::Json)] = [("at",base_codec::json_int64(t))]
+    for x in u.fields() { f.push(x) }
+    history.push(base_codec::json_obj(f))
+  }
+  base_codec::json_obj([
+    ("at",at),
+    ("everyMs",base_codec::json_int64(LOOK_MS)),
+    ("counted",base_codec::json_bool(self.counted)),
+    ("net",base_codec::json_bool(self.net_read)),
+    ("disk",base_codec::json_bool(self.disk)),
+    ("total",base_codec::json_obj(total.fields())),
+    ("groups",base_codec::json_arr(shown)),
+    ("history",base_codec::json_arr(history)),
+  ])
+}
+
+// One element of station_sys `process_usage_json`: None where it was not read.
+pub fn proc_use_of(j : base_codec::Json) -> Option[ProcUse] {
+  let num = fn(k : String) -> Option[Double] { match base_codec::json_get(j, k) { Some(Num(d, _)) => Some(d); _ => None } }
+  match (num("cpuNs"), num("footprint")) {
+    (Some(c), Some(f)) => Some(ProcUse::{cpu_ns:c,footprint:f,disk_read:num("diskRead"),disk_written:num("diskWritten")})
+    _ => None
+  }
+}

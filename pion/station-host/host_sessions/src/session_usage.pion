@@ -1,0 +1,117 @@
+import "base_codec"
+import "builders_core"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+
+// What `session_usage` says of the calls behind it (tools/chat.ts `USAGE_ESTIMATE`).
+let USAGE_ESTIMATE : String = "cost: estimated at the models' API list prices (a Fast call twice its model's), not a bill; a subscription account pays none of it per call. unpricedCalls: calls of a model with no list price, counted in tokens only. person \"system:auto\": automated / unattended turns no person's message started (a job ending, a watch or notice waking the chat, another agent's letter), never put on whoever spoke last."
+// The people a session's calls worked for, at most (store/usage.ts `SESSION_PEOPLE_MOST`).
+let SESSION_PEOPLE_MOST : Int = 200
+
+fn usage_number(r : Map[String,base_codec::Json], k : String) -> Double {
+  match sql_db::row_val(r,k) { Num(n,_) => n; _ => 0.0 }
+}
+
+fn usage_group(r : Map[String,base_codec::Json], session : String) -> readops_local::Group {
+  readops_local::Group::{
+    day:"",session:base_codec::json_str(session),thread:base_codec::json_null(),person:sql_db::row_val(r,"person"),profile:base_codec::json_null(),
+    runtime:sql_db::row_val(r,"runtime"),model:sql_db::row_val(r,"model"),fast:usage_number(r,"fast") != 0.0,calls:usage_number(r,"calls"),
+    input:usage_number(r,"input"),cache_read:usage_number(r,"cache_read"),cache_write:usage_number(r,"cache_write"),
+    cache_write_long:usage_number(r,"cache_write_long"),output:usage_number(r,"output"),
+  }
+}
+
+// A session's calls added up (read/usage.ts `sessionUsage`).
+struct Counted {
+  mut calls : Double
+  mut input : Double
+  mut cached : Double
+  mut output : Double
+  mut cost : Double
+  mut unpriced : Double
+}
+
+fn counted_of(state : readops_core::ReaderState, groups : Array[readops_local::Group]) -> Counted {
+  let out = Counted::{calls:0.0,input:0.0,cached:0.0,output:0.0,cost:0.0,unpriced:0.0}
+  for g in groups {
+    out.calls += g.calls
+    out.input += g.input + g.cache_read + g.cache_write + g.cache_write_long
+    out.cached += g.cache_read
+    out.output += g.output
+    match readops_local::cost(state,g) { Num(c,_) => out.cost += c; _ => out.unpriced += g.calls }
+  }
+  out
+}
+
+fn counted_fields(c : Counted) -> Array[(String,base_codec::Json)] {
+  [
+    ("modelCalls",base_codec::json_num(c.calls)),("inputTokens",base_codec::json_num(c.input)),("cachedTokens",base_codec::json_num(c.cached)),
+    ("outputTokens",base_codec::json_num(c.output)),("cost",base_codec::json_num(c.cost)),("unpricedCalls",base_codec::json_num(c.unpriced)),
+  ]
+}
+
+// store/usage.ts `usageOfSession`: by model, as the database keeps them added up; none while its totals are still made.
+fn usage_of_session(db : sql_db::Db, key : String) -> Result[Array[readops_local::Group],sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let incremental = db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_totals_incremental'",[])?.is_some()
+  if incremental {
+    match db.first("SELECT done FROM usage_totals_source_sessions WHERE session=?",[k])? {
+      Some(r) if usage_number(r,"done") == 1.0 => ()
+      _ => return Ok([])
+    }
+  }
+  let out : Array[readops_local::Group] = []
+  for r in db.all("SELECT runtime, NULLIF(model, '') AS model, fast, calls, input, cache_read, cache_write, cache_write_long, output FROM usage_totals WHERE session = ?1 AND calls > 0 ORDER BY runtime, model, fast",[k])? {
+    out.push(usage_group(r,key))
+  }
+  Ok(out)
+}
+
+// session_usage (tools/chat.ts `sessionUsageOf`): the session's calls in all and by whom each turn worked for.
+fn session_usage_text(db : sql_db::Db, state : readops_core::ReaderState, key : String) -> Result[String,sql_db::SqlError] {
+  let by_person : Map[String,Array[readops_local::Group]] = Map::new()
+  let order : Array[String] = []
+  let nobody = "\u{0}"
+  for r in db.all("SELECT NULLIF(person, '') AS person, runtime, NULLIF(model, '') AS model, fast, SUM(calls) AS calls, SUM(input) AS input, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(cache_write_long) AS cache_write_long, SUM(output) AS output FROM usage_15m INDEXED BY usage_15m_session WHERE session = ?1 GROUP BY person, runtime, model, fast ORDER BY person, runtime, model, fast LIMIT ?2",[base_codec::json_str(key),base_codec::json_int(SESSION_PEOPLE_MOST*8)])? {
+    let person = match sql_db::row_val(r,"person") { Str(p) => p; _ => nobody }
+    if !by_person.contains(person) { by_person.set(person,[]); order.push(person) }
+    by_person[person].push(usage_group(r,key))
+  }
+  let people : Array[(String,Counted)] = []
+  for p in order { people.push((p,counted_of(state,by_person[p]))) }
+  // (dearest first, then by calls; as they came where both are even: Array.prototype.sort is stable)
+  let mut sorted : Array[(String,Counted)] = []
+  for item in people {
+    let (_,mine) = item
+    let next : Array[(String,Counted)] = []
+    let mut placed = false
+    for other in sorted {
+      let (_,c) = other
+      if !placed && (mine.cost > c.cost || (mine.cost == c.cost && mine.calls > c.calls)) { next.push(item); placed = true }
+      next.push(other)
+    }
+    if !placed { next.push(item) }
+    sorted = next
+  }
+  let rows : Array[base_codec::Json] = []
+  for item in sorted {
+    let (p,c) = item
+    let fields : Array[(String,base_codec::Json)] = [("person",if p == nobody { base_codec::json_null() } else { base_codec::json_str(p) })]
+    for f in counted_fields(c) { fields.push(f) }
+    rows.push(base_codec::json_obj(fields))
+  }
+  let total = counted_of(state,usage_of_session(db,key)?)
+  Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("session",base_codec::json_str(key)),("total",base_codec::json_obj(counted_fields(total))),
+    ("byPerson",base_codec::json_arr(rows)),("note",base_codec::json_str(USAGE_ESTIMATE)),
+  ])))
+}
+
+// session_usage on a wait pool thread: the reads are bounded, the price catalog may be read from disk.
+fn session_usage_tool(data : String, key : String) -> Result[String,String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let out = session_usage_text(db,readops_core::ReaderState::new(builders_core::ShellClient::new(),"/"),key)
+  db.close()
+  match out { Ok(t) => Ok(t); Err(e) => Err(e.message) }
+}

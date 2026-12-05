@@ -1,0 +1,260 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "sql_db"
+import "station_connects"
+import "station_tools"
+
+// What the sessions actor keeps of CMFT v2 sessions (comma/cmft.ts `CmftConnectRuntime`): each one's own MCP servers
+// (`sessionServers`), the deliveries held until they are mounted (five seconds at most, then the turn starts without
+// them: `CMFT_MCP_WAKE_TIMEOUT_MS`), and the turns under way (cmft_turns.pion).
+
+let CMFT_MCP_WAKE_MS : Int64 = 5000L
+
+struct CmftServer {
+  conn : CmftMcpConn
+  mut tools : Array[base_codec::Json]
+  mut settled : Bool
+  mut failed : Bool
+}
+
+struct CmftState {
+  servers : Map[String, Map[String, CmftServer]]
+  // Sessions whose turn waits for their servers: until when (monotonic ms).
+  waking : Map[String, Int64]
+  turns : Map[String, CmftTurn]
+  // Finished turns waiting for UsageCounter to flush before emitting `cmft.usage`.
+  settling : Array[CmftSettling]
+  // `cmft.usage` payloads buffered per connect_id when CommaBridge worker is unregistered or closed.
+  pending_usage : Map[String, Array[String]]
+  // What each session's turns told Comma they spent so far (`lastReportedUsage`) and per-bucket high-water marks.
+  reported : Map[String, CmftUsage]
+  reported_buckets : Map[String, Map[String, (String, Bool, Int64)]]
+  // High-water (delivered_at, rowid) of deliveries already consumed by finished turns, for back-to-back turn watermarks.
+  last_delivered : Map[String, (Int64, Int64)]
+  // (the wait pool the servers are spoken to on: the actor's connect pool, set as it starts)
+  mut pool : Option[WaitPool]
+  mut counter : Option[UsageCounter]
+  mut station_stop : host_runtime::CancelToken
+  // Monotonic deadline (ms) to retry `deliver_pending` after a transient CMFT start-baseline SQL read error (0: none).
+  mut baseline_retry_mono : Int64
+  mut seq : Int64
+}
+
+fn CmftState::new() -> CmftState { CmftState::{ servers: Map::new(), waking: Map::new(), turns: Map::new(), settling: [], pending_usage: Map::new(), reported: Map::new(), reported_buckets: Map::new(), last_delivered: Map::new(), pool: None, counter: None, station_stop: host_runtime::CancelToken::new(), baseline_retry_mono: 0L, seq: 0L } }
+
+fn CmftState::submit(self : CmftState, conn : CmftMcpConn, work : CmftMcpWork, done : Option[host_http::Pending]) -> Bool {
+  let job = CmftMcpJob::{ conn, work, done }
+  match self.pool { Some(p) => p.submit(Job::CmftMcp(job)); None => { job.refuse(); false } }
+}
+
+fn CmftState::mounted(self : CmftState, key : String) -> Bool { self.servers.contains(key) }
+
+/// `syncSessionServers`: those no longer declared let go; one of the same type and URL whose handshake did not fail
+/// kept with its new headers (a refreshed token); any other (or previously failed) mounted anew after cancelling the
+/// old connection; the session's turn held until each new one answered or five seconds.
+fn CmftState::mount(self : CmftState, key : String, specs : Array[CmftMcpSpec], now_mono : Int64) -> Unit {
+  let had = match self.servers.get(key) { Some(m) => m; None => Map::new() }
+  let next : Map[String, CmftServer] = Map::new()
+  let mut waits = false
+  for spec in specs {
+    match had.get(spec.name) {
+      Some(old) if old.conn.kind == spec.kind && old.conn.url == spec.url && !old.failed => {
+        let _ = old.conn.headers.lock()
+        old.conn.headers.set(spec.headers)
+        old.conn.headers.unlock()
+        if !old.settled { waits = true }
+        next.set(spec.name, old)
+        continue
+      }
+      Some(old) => {
+        host_runtime::cancel(old.conn.stop)
+        let _ = self.submit(old.conn, CmftMcpWork::Close, None)
+      }
+      None => ()
+    }
+    let conn = CmftMcpConn::new(spec, self.station_stop)
+    next.set(spec.name, CmftServer::{ conn, tools: [], settled: false, failed: false })
+    if self.submit(conn, CmftMcpWork::Handshake, None) { waits = true } else { next[spec.name].settled = true; next[spec.name].failed = true }
+  }
+  for name in had.keys() {
+    if !next.contains(name) {
+      host_runtime::cancel(had[name].conn.stop)
+      let _ = self.submit(had[name].conn, CmftMcpWork::Close, None)
+    }
+  }
+  if next.length() == 0 { let _ = self.servers.remove(key) } else { self.servers.set(key, next) }
+  if waits { self.waking.set(key, now_mono + CMFT_MCP_WAKE_MS) } else { let _ = self.waking.remove(key) }
+}
+
+/// `removeSessionServers`: a session closed/archived synchronously cancels all live MCP connections before bounded cleanup.
+fn CmftState::drop(self : CmftState, key : String) -> Unit {
+  match self.servers.get(key) {
+    Some(m) => {
+      for name in m.keys() {
+        host_runtime::cancel(m[name].conn.stop)
+        let _ = self.submit(m[name].conn, CmftMcpWork::Close, None)
+      }
+    }
+    None => ()
+  }
+  let _ = self.servers.remove(key)
+  let _ = self.waking.remove(key)
+  let _ = self.turns.remove(key)
+}
+
+/// Station shutdown: synchronously cancel every live MCP connection across all sessions so in-flight 900s calls abort at once.
+fn CmftState::stop_all(self : CmftState) -> Unit {
+  for key in self.servers.keys() {
+    let m = self.servers[key]
+    for name in m.keys() { host_runtime::cancel(m[name].conn.stop) }
+  }
+  self.servers.clear()
+  self.waking.clear()
+  self.settling.clear()
+}
+
+/// Whether session `key` still has a finished turn waiting for `UsageCounter` to flush its final usage.
+fn CmftState::has_settling(self : CmftState, key : String) -> Bool {
+  for st in self.settling { if st.turn.key == key { return true } }
+  false
+}
+
+/// Whether session `key`'s next turn waits for its servers.
+fn CmftState::holds(self : CmftState, key : String, now_mono : Int64) -> Bool {
+  match self.waking.get(key) { Some(until) => now_mono < until; None => false }
+}
+
+/// What the pool's threads came to taken in: true when a held session may go on (its servers all answered, or its
+/// five seconds passed).
+fn CmftState::settle(self : CmftState, w : World, now_mono : Int64) -> Bool {
+  let mut freed = false
+  for key in self.servers.keys() {
+    let m = self.servers[key]
+    for name in m.keys() {
+      let srv = m[name]
+      if srv.conn.changed.load() != 0 && srv.settled {
+        srv.conn.changed.store(0)
+        let _ = self.submit(srv.conn, CmftMcpWork::Relist, None)
+      }
+      let got = srv.conn.outcome.lock()
+      srv.conn.outcome.set(None)
+      srv.conn.outcome.unlock()
+      match got {
+        Some(Ok(tools)) => { srv.tools = match base_codec::json_parse(tools) { Ok(Arr(xs)) => xs; _ => [] }; srv.settled = true; srv.failed = false }
+        Some(Err(e)) => { srv.settled = true; srv.failed = true; io_eprintln(w, "comma: a session's MCP server " + name + " did not answer (" + key + "): " + e) }
+        None => ()
+      }
+    }
+  }
+  for key in self.waking.keys() {
+    let mut all = true
+    match self.servers.get(key) { Some(m) => { for name in m.keys() { if !m[name].settled { all = false } } }; None => () }
+    if all || now_mono >= self.waking[key] { let _ = self.waking.remove(key); freed = true }
+  }
+  freed
+}
+
+/// How long until a held session goes on whatever its servers say (-1: none held).
+fn CmftState::delay(self : CmftState, now_mono : Int64) -> Int64 {
+  let mut best = -1L
+  for key in self.waking.keys() {
+    let left = self.waking[key] - now_mono
+    let d = if left > 0L { left } else { 0L }
+    if best < 0L || d < best { best = d }
+  }
+  best
+}
+
+/// The tools of session `key`'s own servers as it is told them (`sessionToolsFor`): `<server>__<tool>`, its
+/// description named for its server.
+fn CmftState::tools(self : CmftState, key : String) -> Array[(String, String, String, base_codec::Json)] {
+  let out : Array[(String, String, String, base_codec::Json)] = []
+  let m = match self.servers.get(key) { Some(m) => m; None => return out }
+  for name in m.keys() {
+    let srv = m[name]
+    let names : Array[String] = []
+    for t in srv.tools { names.push(field(t, "name")) }
+    for it__ in station_tools::exported_tool_names(name, names) { let (orig, exported) = it__;
+      if exported.length() > station_tools::MAX_TOOL_NAME_LEN { continue }
+      for t in srv.tools {
+        if field(t, "name") != orig { continue }
+        let d = field(t, "description")
+        let decl = base_codec::json_obj([
+          ("name", base_codec::json_str(exported)),
+          ("description", base_codec::json_str("[" + name + "] " + (if d != "" { d } else { orig }))),
+          ("inputSchema", prop(t, "inputSchema")),
+        ])
+        out.push((exported, name, orig, decl))
+      }
+    }
+  }
+  out
+}
+
+/// Whether CMFT session `key` is host-isolated (`hostIsolated`: an `mcp_only` one).
+fn cmft_host_isolated(db : sql_db::Db, key : String) -> Bool {
+  if !key.starts_with(station_connects::CLOUD_CHANNEL_PREFIX) { return false }
+  match db.first("SELECT outbound_mode FROM cloud_channel_sessions WHERE chat_key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "outbound_mode") == "mcp_only"
+    _ => false
+  }
+}
+
+/// `buildCallMeta`: the call's `_meta`, the source messages of every delivery the turn took (else the last delivered).
+fn cmft_call_meta(db : sql_db::Db, owner : TurnOwner, key : String) -> Option[base_codec::Json] {
+  let thread_key = station_connects::cloud_channel_thread_key(key)?
+  let k = base_codec::json_str(key)
+  let join = "SELECT ci.metadata_json FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n JOIN cloud_channel_inbound ci ON ci.id = e.ts AND ci.chat_key = d.session WHERE d.session = ?1 AND d.delivered_at IS NOT NULL"
+  let rows = match owner.cmft.turns.get(key) {
+    Some(t) => db.all(join + " AND (d.delivered_at > ?2 OR (d.delivered_at = ?2 AND d.rowid > ?3)) ORDER BY d.delivered_at ASC, d.rowid ASC LIMIT 64", [k, sql_db::int64_to_json(t.after_at), sql_db::int64_to_json(t.after_rowid)]).unwrap_or([])
+    None => []
+  }
+  let picked = if rows.length() > 0 { rows } else { db.all(join + " ORDER BY d.delivered_at DESC, d.rowid DESC LIMIT 1", [k]).unwrap_or([]) }
+  if picked.length() == 0 { return None }
+  let metas : Array[base_codec::Json] = []
+  for r in picked { match base_codec::json_parse(text_column(r, "metadata_json")) { Ok(Obj(fs)) => metas.push(base_codec::json_obj(fs)); _ => () } }
+  match station_connects::cloud_channel_merge_batch_meta(metas) {
+    Some(b) => Some(station_connects::build_channel_mcp_meta(thread_key, b.latest_metadata, source_message_ids=b.source_message_ids))
+    None => Some(station_connects::build_channel_mcp_meta(thread_key, base_codec::json_obj([])))
+  }
+}
+
+/// A call of one of session `key`'s own tools (`content`): on the wait pool, answered to `done`; None where `tool` is
+/// none of them.
+fn cmft_call(db : sql_db::Db, owner : TurnOwner, key : String, rid : String, tool : String, args : base_codec::Json, done : host_http::Pending) -> Option[Option[base_codec::Json]] {
+  if !key.starts_with(station_connects::CLOUD_CHANNEL_CONNECT_PREFIX) { return None }
+  for it__ in owner.cmft.tools(key) { let (exported, server, orig, _) = it__;
+    if exported != tool { continue }
+    let srv = owner.cmft.servers[key][server]
+    match owner.cmft.turns.get(key) { Some(t) => t.tool_calls = t.tool_calls + 1; None => () }
+    let meta = match cmft_call_meta(db, owner, key) { Some(m) => Some(base_codec::json_stringify(m)); None => None }
+    if owner.cmft.submit(srv.conn, CmftMcpWork::Call(orig, base_codec::json_stringify(args), meta, rid), Some(done)) { return Some(None) }
+    return Some(Some(text_result("the station is busy; try again shortly", true)))
+  }
+  None
+}
+
+/// A delivery to a CMFT session whose servers are not mounted here (a station that took it over): mounted from what
+/// Cue said last, its turn held for them (`hydrateRunningSessionMcps`). Whether its turn may start now.
+fn cmft_ready(w : World, db : sql_db::Db, owner : TurnOwner, key : String, now_mono : Int64) -> Bool {
+  if !key.starts_with(station_connects::CLOUD_CHANNEL_CONNECT_PREFIX) { return true }
+  if owner.cmft.has_settling(key) { return false }
+  if owner.cmft.holds(key, now_mono) { return false }
+  if owner.cmft.mounted(key) { return true }
+  let row = match db.first("SELECT session_mcp_json, connect_id FROM cloud_channel_sessions WHERE chat_key=?1 AND transport='connect' LIMIT 1", [base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return true }
+  let servers = match base_codec::json_parse(text_column(row, "session_mcp_json")) { Ok(Obj(fs)) if fs.length() > 0 => base_codec::json_obj(fs); _ => return true }
+  let mut server_url = ""
+  for c in host_connects::read_connects_config(w, owner.data) { if c.id == text_column(row, "connect_id") { server_url = c.comma_server } }
+  if server_url == "" { return true }
+  match cmft_validate_session_mcp(servers, server_url) {
+    Ok(specs) if specs.length() > 0 => { owner.cmft.mount(key, specs, now_mono); !owner.cmft.holds(key, now_mono) }
+    _ => true
+  }
+}
+
+fn CmftState::has_tool(self : CmftState, key : String, name : String) -> Bool {
+  for it in self.tools(key) { if it.0 == name { return true } }
+  false
+}

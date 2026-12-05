@@ -1,0 +1,194 @@
+import "base_codec"
+import "host_http"
+import "host_shim"
+import "station_sys"
+
+fn once_dir(name : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-mesh-once-" + name + "-" + host_shim::pid().to_string()
+  let _ = station_sys::mkdir_p(dir + "/run")
+  dir
+}
+
+test "a keyed write is kept by viewer, workspace, method, path and key; reads and unkeyed writes are not" {
+  let h = "{\"Idempotency-Key\":\"k1\"}"
+  let slot = once_slot_of("a@example.com", "w1", "POST", h, "/threads/7/messages")
+  debug_assert(slot != "", "a keyed POST is kept")
+  debug_assert(once_slot_of("a@example.com", "w1", "GET", h, "/chats") == "", "a read is never kept")
+  debug_assert(once_slot_of("a@example.com", "w1", "POST", "{}", "/threads/7/messages") == "", "no key: not kept")
+  debug_assert(once_slot_of("b@example.com", "w1", "POST", h, "/threads/7/messages") != slot, "another viewer's key is another slot")
+  debug_assert(once_slot_of("a@example.com", "w2", "POST", h, "/threads/7/messages") != slot, "another workspace's key is another slot")
+  let once = MemberOnce::new()
+  once.keep(slot, host_http::Reply::{ status: 200, body: "{\"n\":3}" }, 1000L)
+  match once.kept(slot, 2000L) { Some(r) => debug_assert(r.status == 200 && r.body == "{\"n\":3}", "the first answer is given again"); None => debug_assert(false, "kept") }
+  debug_assert(once.kept(slot, 1000L + ONCE_KEEP_MS).is_none(), "kept ten minutes, no longer")
+  let failed = once_slot_of("a@example.com", "w1", "POST", h, "/threads/8/messages")
+  once.keep(failed, host_http::Reply::{ status: 503, body: "{}" }, 1000L)
+  debug_assert(once.kept(failed, 1000L).is_none(), "a 5xx is not kept: the write may not have happened")
+}
+
+test "kept messages go to the next process in Node's kept-sends.json and come back the same" {
+  let dir = once_dir("roundtrip")
+  let once = MemberOnce::new()
+  let slot = once_slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k2\"}", "/threads/101/messages")
+  once.keep(slot, host_http::Reply::{ status: 200, body: "{\"n\":1}" }, 5000L)
+  // (a write that is no message to a thread is kept here but never handed over: Node's keptSendsAll)
+  once.keep(once_slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k3\"}", "/sessions"), host_http::Reply::{ status: 200, body: "{}" }, 5000L)
+  once.hand_over(dir, 6000L)
+  let text = match station_sys::read_file_strict(dir + "/run/kept-sends.json") { Ok(b) => b.to_string(); Err(_) => "" }
+  let sends = match base_codec::json_parse(text) { Ok(j) => match base_codec::json_get(j, "keptSends") { Some(Arr(xs)) => xs; _ => [] }; Err(_) => [] }
+  debug_assert(sends.length() == 1, "only the message is handed over")
+  debug_assert(once_field(sends[0], "viewer") == "a@example.com" && once_field(sends[0], "workspace") == "w1" && once_field(sends[0], "key") == "k2", "in Node's shape")
+  debug_assert(base_codec::base64_decode(once_field(sends[0], "body")).unwrap_or(Bytes::new(0)).to_string() == "{\"n\":1}", "its answer as base64")
+  let next = MemberOnce::new()
+  debug_assert(next.take_up(dir).is_none(), "it reads")
+  match next.kept(slot, 7000L) { Some(r) => debug_assert(r.body == "{\"n\":1}", "the next process answers the retry the same"); None => debug_assert(false, "taken up") }
+  debug_assert(station_sys::read_file_strict(dir + "/run/kept-sends.json").is_err(), "the file is removed once taken up")
+  let empty = MemberOnce::new()
+  empty.hand_over(dir, 7000L)
+  debug_assert(station_sys::read_file_strict(dir + "/run/kept-sends.json").is_err(), "none kept: no file left")
+  // (once its directory is known, a message's answer is written for the next process as it is kept)
+  let live = MemberOnce::new(data=dir)
+  debug_assert(live.take_up(dir).is_none(), "nothing to take up")
+  live.keep(once_slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k5\"}", "/threads/9/messages"), host_http::Reply::{ status: 200, body: "{\"n\":2}" }, 8000L)
+  debug_assert(station_sys::read_file_strict(dir + "/run/kept-sends.json").is_ok(), "written as it was kept")
+}
+
+test "a message handed over with no workspace is the viewer's whatever workspace asks again (admin.ts legacySendKey)" {
+  let dir = once_dir("legacy")
+  let body = base_codec::base64_encode("{\"n\":4}".to_bytes())
+  let file = "{\"keptSends\":[{\"viewer\":\"a@example.com\",\"thread\":101,\"key\":\"k9\",\"at\":5000,\"status\":200,\"headers\":{},\"body\":\"" + body + "\"}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/run/kept-sends.json", file.to_bytes()), "write the file")
+  let once = MemberOnce::new()
+  debug_assert(once.take_up(dir).is_none(), "it reads")
+  let slot = once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k9\"}", "/threads/101/messages")
+  match once.kept(slot, 6000L) { Some(r) => debug_assert(r.body == "{\"n\":4}", "answered as it was there"); None => debug_assert(false, "the old key is found") }
+  debug_assert(once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k9\"}", "/sessions") != slot, "only a message's write goes by the old key")
+  // (a joined workspace's member too: the thread was checked theirs before, `member_refused`)
+  debug_assert(once.slot_of("a@example.com", "w2", "POST", "{\"idempotency-key\":\"k9\"}", "/threads/101/messages") == slot, "whichever workspace asks")
+}
+
+test "a keyed write under way holds its retries until its own answer comes, however late, and gives it to them" {
+  let once = MemberOnce::new()
+  let slot = once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k7\"}", "/vault/items")
+  once.under.set(slot, [])
+  // (retries past the door's own wait for the first: still under way, never a second write)
+  match once.under.get(slot) { Some(w) => { w.push(-6L); w.push(-7L) }; None => debug_assert(false, "under way") }
+  debug_assert(once.kept(slot, 1000L + 300000L).is_none() && once.under.contains(slot), "still under way 5 minutes on")
+  let waiting = once.settle(slot, 201, "application/json", "{\"id\":\"x\"}", 1000L + 300000L)
+  debug_assert(waiting.length() == 2 && waiting[0] == -6L && waiting[1] == -7L, "its own waiters, in order")
+  debug_assert(!once.under.contains(slot), "no longer under way")
+  match once.kept(slot, 1000L + 300001L) { Some(r) => debug_assert(r.status == 201 && r.body == "{\"id\":\"x\"}", "kept for the next retry"); None => debug_assert(false, "kept") }
+  let failed = once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k8\"}", "/vault/items")
+  once.under.set(failed, [-9L])
+  debug_assert(once.settle(failed, 502, "application/json", "{}", 2000L).length() == 1 && once.kept(failed, 2000L).is_none(), "a 5xx is given to its waiters, not kept")
+  debug_assert(once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k8\"}", "/batch") == "", "a read sent as a write keeps no key")
+}
+
+test "a write the door answers after its asker went is settled all the same, and its retry has it (a join's redemption)" {
+  let p = wr_plane(wr_cloud(""))
+  let slot = p.members.once.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"j1\"}", "/workspaces/join")
+  p.members.once.under.set(slot, [])
+  p.members.once.by_stream.set(stream_key(5L, 9L), slot)
+  p.member_reply_stream(5L, 9L, 200, "application/json", "{\"joined\":{}}")
+  debug_assert(!p.members.once.under.contains(slot) && !p.members.once.by_stream.contains(stream_key(5L, 9L)), "no longer under way")
+  match p.members.once.kept(slot, clock_now_ms_host()) { Some(r) => debug_assert(r.body == "{\"joined\":{}}", "kept for its retry"); None => debug_assert(false, "kept") }
+}
+
+test "what was taken up from the process before goes to the next one as this one stops, no message written since" {
+  let dir = once_dir("again")
+  let body = base_codec::base64_encode("{\"n\":6}".to_bytes())
+  let file = "{\"keptSends\":[{\"viewer\":\"a@example.com\",\"workspace\":\"w1\",\"thread\":7,\"key\":\"k6\",\"at\":5000,\"status\":200,\"headers\":{},\"body\":\"" + body + "\"}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/run/kept-sends.json", file.to_bytes()), "write the file")
+  let once = MemberOnce::new(data=dir)
+  debug_assert(once.take_up(dir).is_none() && station_sys::read_file_strict(dir + "/run/kept-sends.json").is_err(), "taken up, the file removed")
+  once.stopping(6000L)
+  let next = MemberOnce::new()
+  debug_assert(next.take_up(dir).is_none(), "it reads")
+  match next.kept(next.slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"k6\"}", "/threads/7/messages"), 7000L) {
+    Some(r) => debug_assert(r.body == "{\"n\":6}", "the process after the next answers the retry the same")
+    None => debug_assert(false, "handed on again")
+  }
+}
+
+test "a part's book keeps what it took up for the next process, and lets a write answered as it goes go" {
+  let dir = once_dir("book")
+  let body = base_codec::base64_encode("{\"n\":1}".to_bytes())
+  let file = "{\"keptSends\":[{\"viewer\":\"a@example.com\",\"thread\":7,\"key\":\"k1\",\"at\":" + clock_now_ms_host().to_string() + ",\"status\":200,\"headers\":{},\"body\":\"" + body + "\"}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/run/kept-sends.json", file.to_bytes()), "write the file")
+  let book = OnceBook::new(data=dir)
+  debug_assert(book.take_up().is_none(), "it reads")
+  book.stopping()
+  let next = OnceBook::new(data=dir)
+  debug_assert(next.take_up().is_none(), "the next process reads it")
+  let m = next.slots.lock()
+  let o = next.held(m)
+  let kept = o.kept(o.slot_of("a@example.com", "w2", "POST", "{\"idempotency-key\":\"k1\"}", "/threads/7/messages"), clock_now_ms_host())
+  next.slots.unlock()
+  match kept { Some(r) => debug_assert(r.body == "{\"n\":1}", "handed on again, for a joined workspace's member too"); None => debug_assert(false, "handed on") }
+  let u = next.under.lock()
+  u.set("s", 1)
+  next.under.unlock()
+  let w = next.waiting.lock()
+  w.set(-3L, "s")
+  w.set(-4L, "t")
+  next.waiting.unlock()
+  next.let_go("s")
+  let u2 = next.under.lock()
+  let still = u2.contains("s")
+  next.under.unlock()
+  let w2 = next.waiting.lock()
+  let theirs = w2.contains(-4L) && !w2.contains(-3L)
+  next.waiting.unlock()
+  debug_assert(theirs, "its own waiters alone let go")
+  debug_assert(!still, "no longer under way")
+}
+
+test "a request's key in one step: kept, waiting, or now under way; an old message's key gone first" {
+  let once = MemberOnce::new()
+  let v = Viewer::{ sub: "u", email: "a@example.com", name: "", role: "member", workspace: "w1", home: true, device: "", lock_base: None, lock_proof: None }
+  let h = "{\"idempotency-key\":\"k\"}"
+  let (s1, k1, w1) = once.take_slot(v, "POST", h, "/threads/7/messages", -1L, 1000L)
+  debug_assert(s1 != "" && k1.is_none() && !w1, "the first: under way")
+  let (s2, _, w2) = once.take_slot(v, "POST", h, "/threads/7/messages", -2L, 1001L)
+  debug_assert(s2 == s1 && w2, "the second waits")
+  debug_assert(once.settle(s1, 200, "application/json", "{}", 1002L) == [-2L], "its waiter answered")
+  let (_, k3, _) = once.take_slot(v, "POST", h, "/threads/7/messages", -3L, 1003L)
+  debug_assert(k3.is_some(), "kept")
+  // (an old message's key with no workspace, past its ten minutes: the new write goes by the workspace's)
+  let legacy = once_slot_of("a@example.com", "", "POST", h, "/threads/8/messages")
+  once.keep(legacy, host_http::Reply::{ status: 200, body: "{}" }, 1000L)
+  let (s4, k4, _) = once.take_slot(v, "POST", h, "/threads/8/messages", -4L, 1000L + ONCE_KEEP_MS)
+  debug_assert(k4.is_none() && s4 == once_slot_of("a@example.com", "w1", "POST", h, "/threads/8/messages"), "the workspace's key")
+}
+
+test "home and joined messages use Node's kept-sends workspace keys" {
+  let dir = once_dir("workspace-keys")
+  let file = kept_sends_file(dir)
+  let home = Viewer::{ sub: "u", email: "a@example.com", name: "", role: "member", workspace: "home", home: true, device: "", lock_base: None, lock_proof: None }
+  let joined = Viewer::{ ..home, workspace: "joined", home: false }
+  let once = MemberOnce::new(data=dir)
+  let msg = "/threads/7/messages"
+  let headers = "{\"idempotency-key\":\"k\"}"
+  let home_key = once_slot_of(home.email, "home", "POST", headers, msg)
+  let joined_key = once_slot_of(joined.email, "joined", "POST", headers, msg)
+  debug_assert(once.slot(home, "POST", headers, msg) == home_key, "home slot uses the workspace in the signed credential")
+  debug_assert(once.slot(joined, "POST", headers, msg) == joined_key, "joined slot names its workspace")
+  once.keep(home_key, host_http::Reply::{ status: 200, body: "home" }, 1000L)
+  once.keep(joined_key, host_http::Reply::{ status: 200, body: "joined" }, 1000L)
+  let raw = station_sys::read_file_strict(file).unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(raw.contains("\"workspace\":\"home\"") && raw.contains("\"workspace\":\"joined\""), "Pion writes Node's workspace fields")
+  let fixture = "{\"keptSends\":[{\"viewer\":\"a@example.com\",\"workspace\":\"home\",\"thread\":7,\"key\":\"k\",\"at\":1000,\"status\":200,\"headers\":{},\"body\":\"aG9tZQ==\"},{\"viewer\":\"a@example.com\",\"workspace\":\"joined\",\"thread\":7,\"key\":\"k\",\"at\":1000,\"status\":200,\"headers\":{},\"body\":\"am9pbmVk\"}]}"
+  debug_assert(station_sys::write_file_atomic(file, fixture.to_bytes()), "write fixture")
+  let next = MemberOnce::new(data=dir)
+  debug_assert(next.take_up(dir).is_none(), "read fixture")
+  match next.kept_write(next.slot(home, "POST", headers, msg), 2000L) { Some(k) => debug_assert(k.body == "home", "home key survives handover"); None => panic("missing home slot") }
+  match next.kept_write(next.slot(joined, "POST", headers, msg), 2000L) { Some(k) => debug_assert(k.body == "joined", "joined key survives handover"); None => panic("missing joined slot") }
+  debug_assert(next.kept_write(once_slot_of(home.email, "", "POST", headers, msg), 2000L).is_none(), "mesh requests do not depend on the legacy slot")
+}
+test "kept answers age by the wall clock: one of eleven minutes ago is no longer given" {
+  let once = MemberOnce::new()
+  let slot = once_slot_of("a@example.com", "w1", "POST", "{\"idempotency-key\":\"old\"}", "/threads/7/messages")
+  let now = clock_now_ms_host()
+  once.keep(slot, host_http::Reply::{ status: 200, body: "{}" }, now - 11L * 60000L)
+  debug_assert(once.kept(slot, now).is_none(), "gone")
+}

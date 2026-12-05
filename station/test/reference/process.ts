@@ -1,4 +1,4 @@
-// What a runtime's process was to its driver before the station's MoonBit program read every one (src/agents/mb-agents.ts
+// What a runtime's process was to its driver before the station's reader read every one (src/agents/mb-agents.ts
 // `HostedProcess`): its runner's connection read on the station's thread, a line at a time (src/agents/runner.ts
 // `RunnerConnection`), and what a crash read again of its output, decoded here. The tests that compare the two, or that
 // need a runner's process with no program, use it.
@@ -164,7 +164,7 @@ export class AgentProcess {
     this.conn.signal("TERM", true);
     // The leader's exit is the signal the group is done; what outlives it, or a leader that ignores SIGTERM, is killed.
     await Promise.race([this.exited, sleep(graceMs)]);
-    if (groupAlive(this.pgid)) {
+    if (this.said === null || groupAlive(this.pgid)) {
       this.conn.signal("KILL", true);
       // Gone once the system has taken them away, a moment after.
       for (let i = 0; i < 100 && groupAlive(this.pgid); i++) await sleep(10);

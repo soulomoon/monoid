@@ -1,0 +1,367 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "sql_db"
+import "station_sys"
+
+// Member door routes aligned 1:1 with Node `accounts.ts` (`PUT /archiving`) and `usage.ts`
+// (`GET /usage`, `GET /resources`).
+
+// Check if request headers ask for SSE (`accept: text/event-stream`).
+fn wants_sse(headers : String) -> Bool {
+  match base_codec::json_parse(headers) {
+    Ok(Obj(fs)) => {
+      for kv in fs {
+        if http::ascii_lower(kv.0) == "accept" {
+          match kv.1 { Str(v) => if v.contains("text/event-stream") { return true }; _ => () }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn answer_sse_once(ask : host_mesh::MemberAsk, event_name : String, rep : host_http::Reply) -> Unit {
+  let payload = if rep.status == 200 {
+    "event: " + event_name + "\ndata: " + rep.body + "\n\n"
+  } else {
+    let body_json = match base_codec::json_parse(rep.body) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+    let err = base_codec::json_obj([("status", base_codec::json_int(rep.status)), ("body", body_json)])
+    "event: error\ndata: " + base_codec::json_stringify(err) + "\n\n"
+  }
+  ask.answer_headers(
+    200,
+    [("content-type", "text/event-stream"), ("cache-control", "no-store"), ("x-accel-buffering", "no")],
+    payload,
+  )
+}
+
+// PUT /archiving (accounts/index.ts `putArchiving`): workspace managers only; returns updated overview.
+fn put_archiving(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild, changed : () -> Unit, pending : PendingOverviews) -> Option[host_http::Reply] {
+  let words = member_words(w, owner.data, ask.headers)
+  if !ask.viewer.manages() { return Some(said(403, words.tr("station.archiving.managersOnly", []))) }
+  let body = match input_of(ask.body) { Some(b) => b; None => return Some(said(400, "invalid JSON")) }
+  let valid_days = fn(v : Option[base_codec::Json]) -> Option[Double] {
+    match v { Some(Num(d, _)) if d == d && d >= 0.0 && d <= 365.0 => Some(d); _ => None }
+  }
+  let (days, slack_days, reviewed) = match (valid_days(base_codec::json_get(body, "days")), valid_days(base_codec::json_get(body, "slackDays")), base_codec::json_get(body, "reviewed")) {
+    (Some(d), Some(sd), Some(Bool(rev))) => (d, sd, rev)
+    _ => return Some(said(400, words.tr("station.archiving.badSettings", [])))
+  }
+  saved_view(w, db, owner, ask, fn(fields : Array[(String, base_codec::Json)]) -> Unit {
+    base_codec::json_obj_set(fields, "autoArchiveDays", base_codec::json_num(days))
+    base_codec::json_obj_set(fields, "slackArchiveDays", base_codec::json_num(slack_days))
+    base_codec::json_obj_set(fields, "autoArchiveReviewed", base_codec::json_bool(reviewed))
+  }, overview, changed, pending)
+}
+
+// GET /usage (api/routes/usage.ts `usageRoutes`): reads `usage` readop with cursor & history range checks.
+fn get_usage(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, pairs : Array[(String, String)]) -> Option[host_http::Reply] {
+  let to = number_param(pairs, "to").unwrap_or(I64_MAX)
+  let from = number_param(pairs, "from").unwrap_or(0L)
+  let tz0 = number_param(pairs, "tz").unwrap_or(0L)
+  let tz = if tz0 < -1440L { -1440L } else if tz0 > 1440L { 1440L } else { tz0 }
+  let remote_from = match cursor_integer(pairs, "remoteFrom") { Ok(v) => v; Err(e) => return Some(said(400, e)) }
+  let history_from = match cursor_integer(pairs, "historyFrom") { Ok(v) => v; Err(e) => return Some(said(400, e)) }
+  let history_to = match cursor_integer(pairs, "historyTo") { Ok(v) => v; Err(e) => return Some(said(400, e)) }
+  if history_from.is_some() != history_to.is_some() { return Some(said(400, "history range needs both bounds")) }
+  match (history_from, history_to) {
+    (Some(hf), Some(ht)) => {
+      let tz_ms = tz * 60000L
+      let max_span : Int64 = 370L * 86400000L
+      let date_bound : Int64 = 8640000000000000L
+      if hf > ht { return Some(said(400, "invalid history range")) }
+      if (tz_ms > 0L && ht > I64_MAX - tz_ms) || (tz_ms < 0L && ht < I64_MIN - tz_ms) { return Some(said(400, "invalid history range")) }
+      let local_end = ht + tz_ms
+      let span_too_big = (hf < 0L && ht > I64_MAX + hf) || (ht - hf > max_span)
+      if span_too_big || hf % 60000L != 0L || ht % 60000L != 0L || local_end % 86400000L != 0L || local_end < -date_bound || local_end > date_bound {
+        return Some(said(400, "invalid history range"))
+      }
+    }
+    _ => ()
+  }
+  let history = find_param(pairs, "history") == Some("1")
+  let lang = reader_lang(ask.headers)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("lang", base_codec::json_str(lang)),
+    ("from", int_text(from)),
+    ("to", int_text(to)),
+    ("tz", int_text(tz)),
+    ("reading", base_codec::json_bool(false)),
+    ("viewer", viewer_json(ask.viewer)),
+    ("history", base_codec::json_bool(history)),
+  ]
+  match remote_from { Some(rf) => fields.push(("remoteFrom", int_text(rf))); None => () }
+  match (history_from, history_to) {
+    (Some(hf), Some(ht)) => fields.push(("historyRange", base_codec::json_obj([("from", int_text(hf)), ("to", int_text(ht))])))
+    _ => ()
+  }
+  let rep = answer_read(w, db, owner.data, owner.names, lang, "usage", fields)
+  if wants_sse(ask.headers) {
+    answer_sse_once(ask, "usage", rep)
+    return None
+  }
+  Some(rep)
+}
+
+fn default_resources_snapshot() -> base_codec::Json {
+  base_codec::json_obj([
+    ("at", base_codec::json_null()),
+    ("everyMs", base_codec::json_int(0)),
+    ("counted", base_codec::json_bool(false)),
+    ("net", base_codec::json_bool(false)),
+    ("disk", base_codec::json_bool(false)),
+    ("total", base_codec::json_obj([
+      ("cpu", base_codec::json_num(0.0)), ("memory", base_codec::json_num(0.0)),
+      ("netIn", base_codec::json_num(0.0)), ("netOut", base_codec::json_num(0.0)),
+      ("diskRead", base_codec::json_num(0.0)), ("diskWrite", base_codec::json_num(0.0)),
+    ])),
+    ("groups", base_codec::json_arr([])),
+    ("history", base_codec::json_arr([])),
+  ])
+}
+
+fn res_num_field(j : base_codec::Json, k : String) -> Double {
+  match base_codec::json_get(j, k) { Some(Num(d, _)) => d; _ => 0.0 }
+}
+
+fn mark_procs_unendable(procs : base_codec::Json) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  match procs {
+    Arr(ps) => {
+      for p in ps {
+        match p {
+          Obj(fs) => {
+            let nfs : Array[(String, base_codec::Json)] = []
+            for kv in fs { if kv.0 != "endable" { nfs.push(kv) } }
+            nfs.push(("endable", base_codec::json_bool(false)))
+            out.push(base_codec::json_obj(nfs))
+          }
+          _ => out.push(p)
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// Format one resource watch snapshot as `shownTo` JSON for `ask.viewer` (api/routes/usage.ts `shownTo`).
+fn format_resources_snapshot(w : World, data : String, names : Map[String, String], shot : base_codec::Json, ask : host_mesh::MemberAsk) -> host_http::Reply {
+  let sessions_arr : Array[base_codec::Json] = []
+  let seen_keys : Array[String] = []
+  let raw_groups = match base_codec::json_get(shot, "groups") { Some(Arr(gs)) => gs; _ => [] }
+  for g in raw_groups {
+    let s = field(g, "session")
+    if s != "" && !seen_keys.contains(s) { seen_keys.push(s); sessions_arr.push(base_codec::json_str(s)) }
+  }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => return said(503, e.message)
+  }
+  let named = answer_read(w, db, data, names, reader_lang(ask.headers), "resourceChats", [
+    ("sessions", base_codec::json_arr(sessions_arr)),
+    ("viewer", viewer_json(ask.viewer)),
+  ])
+  db.close()
+  if named.status != 200 { return named }
+  let chats_json = match base_codec::json_parse(named.body) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  let shown_chats : Array[(String, base_codec::Json)] = []
+  match chats_json {
+    Obj(fs) => { for kv in fs { if !(kv.1 is Null) { shown_chats.push(kv) } } }
+    _ => ()
+  }
+  let is_seen = fn(k : String) -> Bool {
+    if !k.starts_with("chat:") { return true }
+    let sk = k.slice(5, k.length())
+    match base_codec::json_get(chats_json, sk) { Some(Null) | None => false; Some(_) => true }
+  }
+  let out_groups : Array[base_codec::Json] = []
+  let mut agents_idx = -1
+  for g in raw_groups {
+    let gk = field(g, "key")
+    if is_seen(gk) {
+      if gk == "agents" { agents_idx = out_groups.length() }
+      out_groups.push(g)
+      continue
+    }
+    let hidden_procs = mark_procs_unendable(prop(g, "processes"))
+    if agents_idx >= 0 {
+      let cur = out_groups[agents_idx]
+      let merged_procs : Array[base_codec::Json] = []
+      match prop(cur, "processes") { Arr(ps) => { for p in ps { merged_procs.push(p) } }; _ => () }
+      for p in hidden_procs { merged_procs.push(p) }
+      let nfs : Array[(String, base_codec::Json)] = []
+      match cur {
+        Obj(fs) => {
+          for kv in fs {
+            match kv.0 {
+              "cpu" => nfs.push(("cpu", base_codec::json_num(res_num_field(cur, "cpu") + res_num_field(g, "cpu"))))
+              "memory" => nfs.push(("memory", base_codec::json_num(res_num_field(cur, "memory") + res_num_field(g, "memory"))))
+              "netIn" => nfs.push(("netIn", base_codec::json_num(res_num_field(cur, "netIn") + res_num_field(g, "netIn"))))
+              "netOut" => nfs.push(("netOut", base_codec::json_num(res_num_field(cur, "netOut") + res_num_field(g, "netOut"))))
+              "diskRead" => nfs.push(("diskRead", base_codec::json_num(res_num_field(cur, "diskRead") + res_num_field(g, "diskRead"))))
+              "diskWrite" => nfs.push(("diskWrite", base_codec::json_num(res_num_field(cur, "diskWrite") + res_num_field(g, "diskWrite"))))
+              "processes" => nfs.push(("processes", base_codec::json_arr(merged_procs)))
+              _ => nfs.push(kv)
+            }
+          }
+        }
+        _ => ()
+      }
+      out_groups[agents_idx] = base_codec::json_obj(nfs)
+    } else {
+      agents_idx = out_groups.length()
+      let nfs : Array[(String, base_codec::Json)] = []
+      match g {
+        Obj(fs) => {
+          for kv in fs {
+            match kv.0 {
+              "key" => nfs.push(("key", base_codec::json_str("agents")))
+              "kind" => nfs.push(("kind", base_codec::json_str("agents")))
+              "session" => nfs.push(("session", base_codec::json_null()))
+              "processes" => nfs.push(("processes", base_codec::json_arr(hidden_procs)))
+              _ => nfs.push(kv)
+            }
+          }
+        }
+        _ => ()
+      }
+      out_groups.push(base_codec::json_obj(nfs))
+    }
+  }
+  let stats = match base_codec::json_parse(station_sys::machine_stats_json()) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let cores = match base_codec::json_get(stats, "cpus") { Some(Arr(cs)) if cs.length() > 0 => cs.length(); _ => 1 }
+  let mem_total = match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let out_fields : Array[(String, base_codec::Json)] = []
+  match shot {
+    Obj(fs) => {
+      for kv in fs {
+        if kv.0 == "groups" { out_fields.push(("groups", base_codec::json_arr(out_groups))) } else { out_fields.push(kv) }
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_obj_set(out_fields, "chats", base_codec::json_obj(shown_chats))
+  base_codec::json_obj_set(out_fields, "machine", base_codec::json_obj([("cores", base_codec::json_int(cores)), ("memory", sql_db::int64_to_json(mem_total))]))
+  reply(200, base_codec::json_stringify(base_codec::json_obj(out_fields)))
+}
+
+// Run one-shot GET /resources off the sessions actor (api/routes/usage.ts `shownTo`).
+fn run_get_resources(w : World, stop : host_runtime::CancelToken, data : String, names : Map[String, String], watch : Option[host_upkeep::ProcessWatchHandle], ask : host_mesh::MemberAsk) -> Unit {
+  if host_runtime::cancelled(stop) {
+    ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let shot = match watch {
+    Some(h) if station_sys::os_name() != "win32" => {
+      let ch : Channel[host_http::Reply] = Channel::new(1)
+      h.want(host_http::Pending::waiting(ch))
+      match ch.recv_timeout(30000L) {
+        Ok(Some(r)) if r.status == 200 => match base_codec::json_parse(r.body) { Ok(j) => j; Err(_) => default_resources_snapshot() }
+        _ => default_resources_snapshot()
+      }
+    }
+    _ => default_resources_snapshot()
+  }
+  let rep = format_resources_snapshot(w, data, names, shot, ask)
+  ask.answer(rep.status, "application/json", rep.body)
+}
+
+// Continuous SSE GET /resources stream (api/routes/usage.ts `followed`): emits `event: resources` after every watch
+// look until the client disconnects (`MemberNote::Gone` -> `watch.unfollow(token)`) or the station stops.
+fn start_resources_sse(w : World, s : Scope, stop : host_runtime::CancelToken, data : String, names : Map[String, String], watch : Option[host_upkeep::ProcessWatchHandle], sse_cancels : Mutex[Map[Int64, Channel[Bool]]], ask : host_mesh::MemberAsk) -> Unit {
+  let pairs : Array[(String, base_codec::Json)] = []
+  for k in names.keys() {
+    match names.get(k) { Some(v) => pairs.push((k, base_codec::json_str(v))); None => () }
+  }
+  let names_json = base_codec::json_stringify(base_codec::json_obj(pairs))
+  match watch {
+    Some(h) if station_sys::os_name() != "win32" => {
+      let tok = ask.token()
+      let ch = match h.follow(tok) {
+        Some(c) => c
+        None => {
+          ask.answer(503, "application/json", "{\"error\":\"the station is stopping or busy: ask again\"}")
+          return
+        }
+      }
+      spawn(s, fn() -> Unit {
+        let hdrs : Array[(String, String)] = [
+          ("content-type", "text/event-stream; charset=utf-8"),
+          ("cache-control", "no-store"),
+          ("x-accel-buffering", "no"),
+        ]
+        let nm : Map[String, String] = Map::new()
+        match base_codec::json_parse(names_json) {
+          Ok(Obj(fs)) => { for kv in fs { let (k, v) = kv; match v { Str(sv) => nm.set(k, sv); _ => () } } }
+          _ => ()
+        }
+        let mut opened = false
+        let mut last_at = -1L
+        while !host_runtime::cancelled(stop) {
+          let raw = match ch.recv() {
+            Some(t) => t
+            None => break
+          }
+          let shot = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => continue }
+          let shot_at = match prop(shot, "at") { Num(d, _) => d.to_int64(); _ => -1L }
+          if shot_at > 0L && shot_at == last_at { continue }
+          last_at = shot_at
+          let rep = format_resources_snapshot(w, data, nm, shot, ask)
+          if rep.status != 200 { continue }
+          let frame = "event: resources\ndata: " + rep.body + "\n\n"
+          if !opened {
+            opened = true
+            if !ask.stream(200, hdrs, frame) { break }
+          } else if !ask.more(frame, false) {
+            break
+          }
+        }
+        h.unfollow(tok)
+        if opened { let _ = ask.more("", true) }
+      })
+    }
+    _ => {
+      let tok = ask.token()
+      let gone_ch : Channel[Bool] = Channel::new(1)
+      let m = sse_cancels.lock()
+      m.set(tok, gone_ch)
+      sse_cancels.unlock()
+      spawn(s, fn() -> Unit {
+        let hdrs : Array[(String, String)] = [
+          ("content-type", "text/event-stream; charset=utf-8"),
+          ("cache-control", "no-store"),
+          ("x-accel-buffering", "no"),
+        ]
+        let nm : Map[String, String] = Map::new()
+        match base_codec::json_parse(names_json) {
+          Ok(Obj(fs)) => { for kv in fs { let (k, v) = kv; match v { Str(sv) => nm.set(k, sv); _ => () } } }
+          _ => ()
+        }
+        let rep = format_resources_snapshot(w, data, nm, default_resources_snapshot(), ask)
+        if rep.status == 200 {
+          if ask.stream(200, hdrs, "event: resources\ndata: " + rep.body + "\n\n") {
+            // Keep open until client disconnects (`MemberNote::Gone` closes `gone_ch`) or station stops (Node `usage.ts:294-315`).
+            while !host_runtime::cancelled(stop) {
+              match gone_ch.recv_timeout(250L) {
+                Ok(_) => break
+                Err(_) => ()
+              }
+            }
+            let _ = ask.more("", true)
+          }
+        } else {
+          ask.answer(rep.status, "application/json", rep.body)
+        }
+        let m2 = sse_cancels.lock()
+        let _ = m2.remove(tok)
+        sse_cancels.unlock()
+      })
+    }
+  }
+}

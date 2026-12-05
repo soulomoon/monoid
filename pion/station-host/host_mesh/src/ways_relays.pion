@@ -1,0 +1,279 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+
+// The workspaces' ways where they take effect (station/src/mesh/relays.ts, ways.ts, cloud/presence.ts `waysTeller`):
+// the relays the endpoint keeps (`wantedRelays`), the relays a peer is dialed through and those it never is
+// (`stationAddr`, `disabledRelays`), what still.fail's cloud is told of each workspace's record (`ways.put` on the
+// presence socket), and the `ways` event members' devices are told as a workspace's ways change (`tellWays`).
+
+/// The control plane's relays (cloud/state.ts `relays`): its list, else the one it named first.
+fn cloud_relays(store : station_cloud::CloudStore) -> Array[String] {
+  match store.state {
+    Some(s) => if s.relay_urls.length() > 0 { s.relay_urls } else if s.relay_url.length() > 0 { [s.relay_url] } else { [] }
+    None => []
+  }
+}
+
+/// still.fail's own relays, every workspace's (ways.ts `stillFails`): as the control plane says them apart, else its
+/// relays but those its workspaces keep as their own.
+fn still_fails(store : station_cloud::CloudStore, secs : Int64) -> Array[String] {
+  match store.state {
+    Some(s) => match s.stillfail_relays { Some(said) if said.length() > 0 => return said; _ => () }
+    None => return []
+  }
+  let theirs : Array[String] = []
+  for m in store.memberships(secs.to_double()) {
+    match m.ways { Some(w) => { for u in w.relays { theirs.push(station_mesh::same_url(u)) } }; None => () }
+  }
+  let out : Array[String] = []
+  for u in cloud_relays(store) { if !station_common::str_array_contains(theirs, station_mesh::same_url(u)) { out.push(u) } }
+  out
+}
+
+/// `ws`'s ways as still.fail's cloud kept them, for a workspace whose stations keep no record yet (ways.ts `view`).
+fn said_record(m : station_cloud::Membership) -> Option[station_mesh::WaysRecord] {
+  let said = match m.ways { Some(w) => w; None => return None }
+  let relays : Array[station_mesh::OwnRelay] = []
+  for u in said.relays {
+    match station_mesh::validate_relay_url(u, insecure=true) { Some(url) => relays.push(station_mesh::OwnRelay::{ url: url, by: None }); None => () }
+  }
+  if relays.length() == 0 && said.off.length() == 0 { return None }
+  Some(station_mesh::WaysRecord::{ relays: relays, off: said.off, at: 0L, station: "" })
+}
+
+/// The ways this station goes by: its records, else still.fail's cloud's word of a workspace (ways.ts `view`).
+fn Plane::effective_ways(self : Plane, secs : Int64) -> station_mesh::WaysStore {
+  let out = station_mesh::WaysStore::new(self.ways.station_id, self.ways.stillfail_relays, insecure=self.ways.insecure)
+  for m in self.client.store.memberships(secs.to_double()) {
+    match self.ways.record(m.workspace) {
+      Some(r) => { let _ = out.take(m.workspace, r) }
+      None => match said_record(m) { Some(r) => { let _ = out.take(m.workspace, r) }; None => () }
+    }
+  }
+  out
+}
+
+/// The station's memberships as relays.ts reads them: each workspace's peers and rigs.
+fn Plane::ways_roster(self : Plane, secs : Int64) -> station_mesh::CloudRoster {
+  let store = self.client.store
+  let out : Array[station_mesh::WorkspaceMembership] = []
+  for m in store.memberships(secs.to_double()) {
+    let peers : Array[station_mesh::PeerInfo] = []
+    for p in m.peers {
+      match station_common::json_str_field(p, "id") { Some(id) if id != "" => peers.push(station_mesh::PeerInfo::{ id: id, name: station_common::json_str_field(p, "name").unwrap_or("") }); _ => () }
+    }
+    let rigs : Array[station_mesh::RigInfo] = []
+    for id in rigs_of(store, m.workspace, secs) {
+      rigs.push(station_mesh::RigInfo::{ id: id, name: "", workspace: m.workspace, owner: "", owner_email: "", owner_name: "", version: None })
+    }
+    out.push(station_mesh::WorkspaceMembership::{ workspace: m.workspace, name: m.name, home: m.home, is_rig_here: m.rig.is_some(), waiting: false, peers: peers, unprotected: [], rigs: rigs, rigs_named: rigs })
+  }
+  let st = store.state
+  station_mesh::CloudRoster::{
+    origin: match st { Some(s) => s.origin; None => "" },
+    station_id: self.client.key.id,
+    peers_current: store.peers_current,
+    // (what `wantedRelays` falls back to where the workspaces name none: the control plane's own)
+    stillfail_relays: cloud_relays(store),
+    memberships: out,
+    moved_offered: Map::new(),
+    rig_pinning_peers: Map::new(),
+    syncing_moved_ws: Map::new(),
+  }
+}
+
+/// The relays the endpoint keeps (relays.ts `wantedRelays`): each workspace's that it keeps on, else the control
+/// plane's.
+fn Plane::bind_relays(self : Plane, secs : Int64) -> Array[String] {
+  station_mesh::wanted_relays(self.ways_roster(secs), self.effective_ways(secs))
+}
+
+/// How `id` is dialed in `ws` (relays.ts `stationAddr`): through the relays their shared workspaces keep on, never
+/// through one every one of them turned off.
+fn Plane::dial_addr(self : Plane, ws : String, id : String, secs : Int64) -> station_mesh::StationDialAddr {
+  station_mesh::station_addr(self.ways_roster(secs), self.effective_ways(secs), id, workspace=Some(ws))
+}
+
+fn among(urls : Array[String], url : String) -> Bool {
+  let want = station_mesh::same_url(url)
+  for u in urls { if station_mesh::same_url(u) == want { return true } }
+  false
+}
+
+// The same relays, in any order.
+fn same_relays(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for u in a { if !among(b, u) { return false } }
+  true
+}
+
+/// The endpoint bound anew: to the relays the ways want now, no call to the one before still awaited.
+fn Plane::bind_anew(self : Plane, secs : Int64) -> Unit {
+  self.ways_sync.bound = self.bind_relays(secs)
+  self.ways_sync.kept = []
+  self.ways_sync.relay_calls.clear()
+  self.ways_sync.relay_failed = false
+  self.ways_sync.relay_retry = 0L
+  self.ways_sync.relay.binding = self.ways_sync.relay.token
+  self.ways_sync.relay.giving = ""
+}
+
+fn Plane::relay_call(self : Plane, op : String, ep : base_codec::Json, url : String, urls : Array[String]) -> Unit {
+  let fields = [("id", ep)]
+  if op == "iroh.keep" {
+    let arr : Array[base_codec::Json] = []
+    for u in urls { arr.push(base_codec::json_str(u)) }
+    fields.push(("urls", base_codec::json_arr(arr)))
+  } else {
+    fields.push(("url", base_codec::json_str(url)))
+    // (each relay put in carries the endpoint's relay token: relays.ts `keepRelays`)
+    let token = self.ways_sync.relay.token
+    if op == "iroh.insertRelay" && token != "" { fields.push(("token", base_codec::json_str(token))) }
+  }
+  let serial = self.issue(mesh_door::ShellEnvelope::{ op: op, args: base_codec::json_obj(fields), bytes: None })
+  self.ways_sync.relay_calls.set(serial, (op, if op == "iroh.keep" { urls.join("\n") } else { url }))
+}
+
+/// The endpoint kept on the relays the ways want now (relays.ts `keepRelays`): those added put in, those turned off
+/// or gone taken out, and the whole set kept. What the endpoint took is kept as it answers (`relay_completed`: the
+/// relays bound by each insert and removal, those kept by the keep, apart, as the front answers them in any order), so
+/// a call that failed is made again alone, and a change while the endpoint binds or answers is made once it is done.
+/// A relay token the endpoint does not hold yet (one come since it was bound, or a front kept across a handover, which
+/// may hold its relays without it) is given every relay it keeps, and the keepers asked for only once that is done:
+/// they hand on the token the endpoint holds as they start (the full station's `give_relay_token`).
+fn Plane::sync_bound_relays(self : Plane, secs : Int64) -> Unit {
+  if self.net.endpoint < 0L || self.ways_sync.relay_calls.length() > 0 { return }
+  let next = self.bind_relays(secs)
+  let was = self.ways_sync.bound
+  let relay = self.ways_sync.relay
+  let give = station_cloud::relay_token_owed(relay.given, relay.token)
+  if next.length() == 0 || (!give && same_relays(was, next) && same_relays(self.ways_sync.kept, next)) { return }
+  let ep = base_codec::json_int64(self.net.endpoint)
+  for u in next { if give || !among(was, u) { self.relay_call("iroh.insertRelay", ep, u, []) } }
+  for u in was { if !among(next, u) { self.relay_call("iroh.removeRelay", ep, u, []) } }
+  if give {
+    relay.giving = relay.token
+    return
+  }
+  if !same_relays(self.ways_sync.kept, next) { self.relay_call("iroh.keep", ep, "", next) }
+}
+
+/// An answer to a relay call (`sync_bound_relays`), else false. Once all are answered: kept again as the ways want
+/// now, or tried again a while after one failed.
+fn Plane::relay_completed(self : Plane, d : host_shim::ShellDone, now : Int64) -> Bool {
+  let (op, url) = match self.ways_sync.relay_calls.get(d.id) { Some(c) => c; None => return false }
+  let _ = self.ways_sync.relay_calls.remove(d.id)
+  if d.error != "" {
+    self.ways_sync.relay_failed = true
+  } else if op == "iroh.insertRelay" {
+    if !among(self.ways_sync.bound, url) { self.ways_sync.bound.push(url) }
+  } else if op == "iroh.removeRelay" {
+    let kept : Array[String] = []
+    for u in self.ways_sync.bound { if station_mesh::same_url(u) != station_mesh::same_url(url) { kept.push(u) } }
+    self.ways_sync.bound = kept
+  } else {
+    self.ways_sync.kept = url.split("\n")
+  }
+  if self.ways_sync.relay_calls.length() > 0 { return true }
+  let relay = self.ways_sync.relay
+  if self.ways_sync.relay_failed {
+    self.ways_sync.relay_failed = false
+    // (a token not taken by every relay is given again with them)
+    relay.giving = ""
+    // timer: a relay call that failed made again after a while (the endpoint's own failure, retried with a pause)
+    self.ways_sync.relay_retry = now + RELAY_RETRY_MS
+  } else {
+    if relay.giving != "" {
+      relay.given = relay.giving
+      relay.giving = ""
+    }
+    self.sync_bound_relays(host_shim::wall_ms() / 1000L)
+  }
+  true
+}
+
+// How long after a failed relay call the endpoint is asked again.
+let RELAY_RETRY_MS : Int64 = 5000L
+
+/// Each workspace's record told to still.fail's cloud on the presence socket (presence.ts `waysTeller`): as it opens
+/// and as one changes, each record once a socket. Only told, never waited on; Comma's plane and a rig's memberships
+/// are told none.
+fn Plane::tell_ways_cloud(self : Plane, secs : Int64) -> Unit {
+  let id = match self.client.ws_handle { Some(id) => id; None => return }
+  let store = self.client.store
+  if !station_cloud::provider_eq(store.provider(), station_cloud::Provider::Stillfail) { return }
+  let mut any = false
+  for m in store.full_memberships(secs.to_double()) {
+    let r = match self.ways.record(m.workspace) { Some(r) => r; None => continue }
+    let word = r.at.to_string() + ":" + r.station
+    if self.ways_sync.told.get(m.workspace) == Some(word) { continue }
+    self.ways_sync.told.set(m.workspace, word)
+    let urls : Array[base_codec::Json] = []
+    for x in r.relays { urls.push(base_codec::json_str(x.url)) }
+    let off : Array[base_codec::Json] = []
+    for w in r.off { off.push(base_codec::json_str(w)) }
+    self.queued.push(base_codec::json_stringify(base_codec::json_obj([
+      ("type", base_codec::json_str("ways.put")),
+      ("workspace", base_codec::json_str(m.workspace)),
+      ("relays", base_codec::json_arr(urls)),
+      ("off", base_codec::json_arr(off)),
+      ("at", base_codec::json_int64(r.at)),
+      ("station", base_codec::json_str(r.station)),
+    ])))
+    any = true
+  }
+  if any { self.send_next(id) }
+}
+
+/// `ws`'s ways changed: its members' devices told to read `GET /ways` again (ways.ts `tellWays`).
+fn Plane::tell_ways_members(self : Plane, ws : String) -> Unit {
+  match self.members.sink {
+    Some((queue, wake)) => {
+      let note = MemberNote::Told("ways", base_codec::json_stringify(base_codec::json_obj([("workspace", base_codec::json_str(ws))])), ws, "ways\u{0}" + ws)
+      if queue.put(note) && wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+    }
+    None => ()
+  }
+}
+
+/// What still.fail's cloud says of the ways of a workspace this station keeps none of, changed there (an app from
+/// before the stations kept them): its devices told too (ways.ts `tellWays`, `look`).
+fn Plane::look_ways_said(self : Plane, secs : Int64) -> Unit {
+  for m in self.client.store.memberships(secs.to_double()) {
+    let now = match m.ways {
+      Some(w) => w.relays.join("\u{0}") + "\u{1}" + w.off.join("\u{0}")
+      None => ""
+    }
+    let was = self.ways_sync.said.get(m.workspace)
+    self.ways_sync.said.set(m.workspace, now)
+    match was { Some(before) if before != now && self.ways.record(m.workspace).is_none() => self.tell_ways_members(m.workspace); _ => () }
+  }
+}
+
+/// A workspace's ways changed here (a member's or agent's change, a peer's newer record): kept level with its other
+/// stations, told to the cloud and its devices, and taking effect on the relays kept and dialed.
+fn Plane::ways_changed(self : Plane, ws : String, now : Int64, secs : Int64) -> Unit {
+  self.clear_ways_sync_retries(ws)
+  self.mark_ways_sync_dirty()
+  self.sync_ways_look(now, secs)
+  self.tell_ways_cloud(secs)
+  self.tell_ways_members(ws)
+  self.hub_publish_ways(ws)
+  self.sync_bound_relays(secs)
+  self.rescue_trust_changed(now)
+}
+
+/// The control plane's word changed (a frame, `cloud.json` read again): still.fail's relays and the rosters taken
+/// again, and the ways' effects with them.
+fn Plane::ways_cloud_changed(self : Plane, now : Int64, secs : Int64) -> Unit {
+  self.sync_ways_cloud_relays(secs)
+  self.mark_ways_sync_dirty()
+  self.sync_ways_look(now, secs)
+  self.tell_ways_cloud(secs)
+  self.look_ways_said(secs)
+  self.sync_bound_relays(secs)
+}

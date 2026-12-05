@@ -11,6 +11,7 @@ import { changedKeysFromMemos, Events, type EventsDeps, OVERVIEW_COUNTS_ONLY_LEG
 import { log } from "../src/ops/log.ts";
 import { KEPT_MS } from "../src/api/event-log.ts";
 import type { StoreChange } from "../src/store/rows.ts";
+import { Store } from "../src/store/store.ts";
 import { given, settle, testClock } from "./hub-fakes.ts";
 
 const viewer = (email: string) => ({ sub: email, email, name: email, role: "member", workspace: "w", device: "d" });
@@ -298,6 +299,55 @@ test("a shared stream coming back after station handover is told a chat created 
   await back.close();
 });
 
+test("station handover preserves viewer display names so shared chats do not replay", async () => {
+  const time = testClock();
+  const dir = mkdtempSync(join(tmpdir(), "events-handover-names-"));
+  const file = join(dir, "events.json");
+  const make = (handover: EventsDeps["handover"], initialNames?: Map<string, string>) => {
+    let listener: (c: StoreChange) => void = () => {};
+    const names = initialNames ?? new Map<string, string>();
+    const readers: any = {
+      names,
+      read: async (op: string, args: any) => {
+        if (op === "summary") return JSON.stringify({ key: args.key });
+        if (op === "sharedOf") {
+          const all = [{ id: "1", title: "one", ws: "w", author: names.get("a@x") ?? "a@x" }];
+          return JSON.stringify({ rows: all, scope: args.sessions === null ? null : [...args.sessions, "1"] });
+        }
+        throw new Error(op);
+      },
+    };
+    const events = new Events({
+      readers,
+      said: () => [],
+      subscribe: (l) => ((listener = l), () => {}),
+      host: async () => ({ cpu: 1 }),
+      jobLog: () => null,
+      logNow: async () => null,
+      sessionExists: () => true,
+      clock: time.clock,
+      handover,
+    });
+    events.follow({ overview: async () => ({ running: 0 }) });
+    return { events, readers, change: (c: StoreChange) => listener(c) };
+  };
+  const before = make({ file, previous: { pid: null, gone: Promise.resolve() } }, new Map([["a@x", "Alice"]]));
+  const stream = await opened(before.events);
+  before.change({ type: "session", key: "1" });
+  await settle();
+  const heard = stream.got.findLast((e) => e.id)!.id!;
+  await before.events.handOver();
+  await stream.close();
+  const after = make({ file, previous: previous() });
+  await settle();
+  assert.equal(after.readers.names.get("a@x"), "Alice");
+  const back = await opened(after.events, heard);
+  await settle();
+  assert.equal(back.resumed, true);
+  assert.deepEqual(back.got.filter((e) => e.event === "chat-shared"), []);
+  await back.close();
+});
+
 test("changes are told as events, read only to its viewer, shared chat list once for everyone", async () => {
   const { events, rows, change, reads } = setup(testClock().clock);
   const a = reader((await events.open(viewer("a@x"), "zh", false, [], [])).body as AsyncIterable<Buffer>);
@@ -402,8 +452,8 @@ test("a stream that takes over from what is not kept any more, or another run's,
     return s.got.filter((e) => e.event === "thread" || e.event === "missed").map((e) => (e.event === "thread" ? e.data.id : e.event));
   };
   assert.deepEqual(await told(`${"0a0a0a0a"}.1`), ["missed"], "another run's");
-  // An hour on, more told: 3 and 4 are let go.
-  await time.adjust(3_601_000);
+  // Past KEPT_MS, more told: 3 and 4 are let go.
+  await time.adjust(KEPT_MS + 1_000);
   change({ type: "thread", id: 5, entries: [{ n: 1 } as any] });
   await settle();
   change({ type: "thread", id: 6, entries: [{ n: 1 } as any] });
@@ -454,7 +504,7 @@ test("a stream that comes back after its link went is told what was told meanwhi
   assert.equal(back.got.filter((e) => e.event === "overview").length, 1);
   await back.close();
   // Past KEPT_MS with nobody: what was told is let go, and one coming back from before reads the station again.
-  await time.adjust(3_601_000);
+  await time.adjust(KEPT_MS + 1_000);
   const late = await open(back.got.findLast((e) => e.id)!.id!);
   await settle();
   assert.equal(late.resumed, false);
@@ -1914,10 +1964,14 @@ test("a handover while an overview is told to many viewers waits for all of them
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
   let holding = false;
+  let started = 0;
+  let built = 0;
   before.events.follow({
     overview: async (v) => {
+      if (holding) started++;
       // The second few wait: the round is under way as the handover begins.
       if (holding && v.email === `v${OVERVIEW_VIEWER_BATCH}@x`) await held;
+      if (holding) built++;
       return { who: v.email };
     },
   });
@@ -1927,8 +1981,10 @@ test("a handover while an overview is told to many viewers waits for all of them
   before.events.overviewChanged();
   await settle();
   const toldBy = () => streams.filter((s) => s.got.some((e) => e.event === "overview")).length;
-  // The held one's few are told but for it; the next few are not begun.
-  assert.equal(toldBy(), 2 * OVERVIEW_VIEWER_BATCH - 1, "the first few are told, the rest wait");
+  // The held one's few are built but for it; the next few are not begun, and emission coalesces at the end of the round.
+  assert.equal(started, 2 * OVERVIEW_VIEWER_BATCH, "only the first two batches have started");
+  assert.equal(built, 2 * OVERVIEW_VIEWER_BATCH - 1, "the first few are built, the rest wait");
+  assert.equal(toldBy(), 0, "coalesced emission waits for the round to finish");
   let handed = false;
   const handing = before.events.handOver().then(() => void (handed = true));
   await settle();
@@ -2339,7 +2395,7 @@ test("resuming overviewPatch stream gets full overview first (never replayed pat
   await sibling.close();
 });
 
-test("GET /events route enables overviewPatch only for clients advertising full runtimes and profile services", async () => {
+test("GET /events route enables overviewPatch for any client passing overviewPatch=1 (runtime-compat projects patches)", async () => {
   const { routes } = await import("../src/api/routes/events.ts");
   const { RUNTIME_KINDS } = await import("../src/agents/runtime.ts");
   const calls: boolean[] = [];
@@ -2358,15 +2414,18 @@ test("GET /events route enables overviewPatch only for clients advertising full 
     lang: "zh" as const,
     body: Buffer.from(""),
   };
-  // Legacy core (no runtime/profile-services headers): stays full overview.
+  const preKiroRuntimes = RUNTIME_KINDS.filter((k) => k !== "kiro").join(",");
+  // Legacy core (no runtime/profile-services headers) opting into overviewPatch=1: enabled (projected by runtime-compat).
   await route.handle({ ...baseReq, headers: {} }, []);
-  // Core missing profile-services header: stays full overview.
+  // Pre-Kiro client opting into overviewPatch=1: enabled (projected by runtime-compat).
+  await route.handle({ ...baseReq, headers: { "stillfail-runtimes": preKiroRuntimes, "stillfail-profile-services": "1" } }, []);
+  // Core missing profile-services header opting into overviewPatch=1: enabled (projected by runtime-compat).
   await route.handle({ ...baseReq, headers: { "stillfail-runtimes": RUNTIME_KINDS.join(",") } }, []);
   // Full modern core without overviewPatch=1: stays full overview.
   await route.handle({ ...baseReq, query: [], headers: { "stillfail-runtimes": RUNTIME_KINDS.join(","), "stillfail-profile-services": "1" } }, []);
   // Full modern core with overviewPatch=1: enabled.
   await route.handle({ ...baseReq, headers: { "stillfail-runtimes": RUNTIME_KINDS.join(","), "stillfail-profile-services": "1" } }, []);
-  assert.deepEqual(calls, [false, false, false, true]);
+  assert.deepEqual(calls, [true, true, true, false, true]);
 });
 
 test("legacy streams coalesce counts-only overview updates to 30s without resetting window on suppressed compares", async () => {
@@ -2547,4 +2606,416 @@ test("overviewPatch=1 streams receive counts-only patches immediately while lega
 
   await patchStream.close();
   await legacyStream.close();
+});
+
+test("overview broadcast shares one EventLog seq across devices with identical payloads, keeps distinct seqs for distinct payloads, and preserves Last-Event-ID resume", async () => {
+  const { events, change } = setup(testClock().clock);
+  let profiles = [{ id: "p1" }];
+  let extraForC = 0;
+  events.follow({
+    overview: async (v) => ({
+      device: v.device,
+      counts: { running: v.device === "dev-c" ? extraForC : 1 },
+      profiles: structuredClone(profiles),
+    }),
+  });
+
+  const va = { ...viewer("a@x"), device: "dev-a" };
+  const vb = { ...viewer("a@x"), device: "dev-b" };
+  const vc = { ...viewer("a@x"), device: "dev-c" };
+
+  const sa = reader((await events.open(va, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  const sb = reader((await events.open(vb, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  const sc = reader((await events.open(vc, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+
+  // Round 1: initial full overviews differ by `device` field -> 3 distinct seq ids.
+  events.overviewChanged();
+  await settle();
+  const baseA = sa.got.find((e) => e.event === "overview")!;
+  const baseB = sb.got.find((e) => e.event === "overview")!;
+  const baseC = sc.got.find((e) => e.event === "overview")!;
+  assert.notEqual(baseA.id, baseB.id, "distinct full overview payloads get distinct seq ids");
+  assert.notEqual(baseA.id, baseC.id);
+  assert.notEqual(baseB.id, baseC.id);
+
+  // Round 2: profiles changes identically for dev-a and dev-b, while dev-c also changes counts ->
+  // dev-a and dev-b share ONE seq id; dev-c gets a distinct seq id.
+  profiles = [{ id: "p1" }, { id: "p2" }];
+  extraForC = 7;
+  events.overviewChanged();
+  await settle();
+  const patchA = sa.got.find((e) => e.event === "overview-patch")!;
+  const patchB = sb.got.find((e) => e.event === "overview-patch")!;
+  const patchC = sc.got.find((e) => e.event === "overview-patch")!;
+  assert.equal(patchA.id, patchB.id, "byte-identical overview-patch payloads share one EventLog seq");
+  assert.deepEqual(patchA.data, patchB.data);
+  assert.notEqual(patchA.id, patchC.id, "distinct overview-patch payload allocates its own seq");
+
+  // Resume dev-a from the shared seq after a subsequent logged thread event:
+  // only the subsequent thread event is replayed (no duplicate prior events, no missed events, strictly monotonic).
+  const sharedId = patchA.id!;
+  await sa.close();
+  change({ type: "thread", id: 42, entries: [{ n: 1 } as any] });
+  await settle();
+  const sa2 = reader((await events.open(va, "zh", false, [], [], sharedId, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  await settle();
+  assert.equal(sa2.got.filter((e) => e.event === "thread").length, 1);
+  assert.equal(sa2.got.filter((e) => e.event === "overview" || e.event === "overview-patch").length, 0, "overview unchanged since sharedId");
+  const seqs1 = sa2.got.filter((e) => e.id).map((e) => Number(e.id!.split(".")[1]));
+  assert.ok(seqs1[0]! > Number(sharedId.split(".")[1]));
+
+  // Keep a second tab on dev-a so dev-a's overviewToldSeq advances while sa is disconnected.
+  const saSibling = reader((await events.open(va, "zh", false, [], [], sharedId, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  await settle();
+
+  // Disconnect sa2, advance overview (seen by saSibling, raising dev-a's overviewToldSeq > sharedId) + another thread event,
+  // then resume from sharedId -> replays both thread events and sends a full overview catch-up with id strictly above replayed events.
+  await sa2.close();
+  profiles = [{ id: "p1" }, { id: "p2" }, { id: "p3" }];
+  events.overviewChanged();
+  await settle();
+  change({ type: "thread", id: 42, entries: [{ n: 2 } as any] });
+  await settle();
+  const sa3 = reader((await events.open(va, "zh", false, [], [], sharedId, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  await settle();
+  assert.equal(sa3.got.filter((e) => e.event === "thread").length, 2);
+  const catchUp = sa3.got.filter((e) => e.event === "overview" || e.event === "overview-patch");
+  assert.equal(catchUp.length, 1);
+  assert.equal(catchUp[0]!.event, "overview", "missed overview after sharedId triggers full catch-up");
+  assert.equal(catchUp[0]!.data.profiles.length, 3);
+  const seqs2 = sa3.got.filter((e) => e.id).map((e) => Number(e.id!.split(".")[1]));
+  for (let i = 1; i < seqs2.length; i++) {
+    assert.ok(seqs2[i]! > seqs2[i - 1]!, `expected strictly increasing ids, got ${JSON.stringify(seqs2)}`);
+  }
+
+  await sa3.close();
+  await saSibling.close();
+  await sb.close();
+  await sc.close();
+});
+
+test("afresh stream opening mid-round across overview batch yields forces full overview instead of stale patch", async () => {
+  const { events } = setup(testClock().clock);
+  let rev = 1;
+  let releaseChunk1!: () => void;
+  const chunk1Gate = new Promise<void>((r) => (releaseChunk1 = r));
+  let hitChunk1 = false;
+  events.follow({
+    overview: async (v) => {
+      if (rev === 2 && v.device === "dev-4") {
+        hitChunk1 = true;
+        await chunk1Gate;
+      }
+      return { device: v.device, counts: { running: rev } };
+    },
+  });
+
+  // 5 devices so flush spans 2 batches (OVERVIEW_VIEWER_BATCH = 4).
+  const devs = ["dev-0", "dev-1", "dev-2", "dev-3", "dev-4"].map((device) => ({ ...viewer("a@x"), device }));
+  const streams = await Promise.all(
+    devs.map(async (v) => reader((await events.open(v, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>)),
+  );
+  events.overviewChanged();
+  await settle();
+
+  // Start round 2; dev-0 is prepared in chunk 0, then chunk 1 pauses at dev-4.
+  rev = 2;
+  events.overviewChanged();
+  while (!hitChunk1) await new Promise<void>((r) => setImmediate(r));
+
+  // While round 2 is mid-flight, a fresh (`since = null`) stream opens for dev-0, clearing its overviewMemo.
+  const freshDev0 = reader((await events.open(devs[0]!, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>);
+  releaseChunk1();
+  await settle();
+
+  assert.equal(freshDev0.got.filter((e) => e.event === "overview-patch").length, 0, "fresh mid-round stream must not get patch");
+  assert.equal(freshDev0.got.filter((e) => e.event === "overview").length, 1, "fresh mid-round stream falls back to full overview");
+  assert.equal(streams[0]!.got.filter((e) => e.event === "overview").length, 2, "existing dev-0 stream also gets full overview");
+  assert.equal(streams[1]!.got.filter((e) => e.event === "overview-patch").length, 1, "unaffected device still gets overview-patch");
+
+  await freshDev0.close();
+  await Promise.all(streams.map((s) => s.close()));
+});
+
+test("slow client coalesces 100 consecutive overview changes into at most 1-2 snapshots ending on the latest state", async () => {
+  const { events, change } = setup(testClock().clock);
+  let rev = 1;
+  events.follow({
+    overview: async (v) => ({
+      device: v.device,
+      counts: { running: rev },
+      profiles: [{ id: `p-${rev}` }],
+    }),
+  });
+
+  const parseBlock = (raw: string) => {
+    let id: string | undefined;
+    let event = "";
+    let data = "";
+    for (const line of raw.trimEnd().split("\n")) {
+      if (line.startsWith("id: ")) id = line.slice(4);
+      else if (line.startsWith("event: ")) event = line.slice(7);
+      else if (line.startsWith("data: ")) data = line.slice(6);
+    }
+    return { id, event, data: data ? JSON.parse(data) : undefined };
+  };
+
+  const drainAvailable = async (it: AsyncIterator<Buffer>, count: number) => {
+    const out: { id?: string; event: string; data: any }[] = [];
+    for (let i = 0; i < count; i++) {
+      const next = await it.next();
+      if (next.done) break;
+      out.push(parseBlock(next.value.toString("utf8")));
+    }
+    return out;
+  };
+
+  // Three slow clients:
+  // - slowLegacy (overviewPatch=false): reads baseline #1, then stalls across 100 changes -> receives 2 snapshots (#1, #101).
+  // - slowPatch  (overviewPatch=true):  reads baseline #1, then stalls across 100 changes -> merges into 1 overview-patch (#101), never amplifying to full.
+  // - stalledFromStart (overviewPatch=true): never reads before 101 rounds finish -> pending full stays full, receives 1 full snapshot (#101).
+  const vLegacy = { ...viewer("a@x"), device: "dev-slow-legacy" };
+  const vPatch = { ...viewer("a@x"), device: "dev-slow-patch" };
+  const vStalled = { ...viewer("a@x"), device: "dev-stalled-start" };
+
+  const itLegacy = ((await events.open(vLegacy, "zh", false, [], [], null, false, [], false, null, false)).body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const itPatch = ((await events.open(vPatch, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const itStalled = ((await events.open(vStalled, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+
+  // Baseline round 1.
+  events.overviewChanged();
+  await settle();
+
+  // slowLegacy and slowPatch read retry + made + id + baseline overview (4 pieces), then stall.
+  const initLegacy = await drainAvailable(itLegacy, 4);
+  const initPatch = await drainAvailable(itPatch, 4);
+  assert.equal(initLegacy[3]!.event, "overview");
+  assert.equal(initLegacy[3]!.data.counts.running, 1);
+  assert.equal(initPatch[3]!.event, "overview");
+  assert.equal(initPatch[3]!.data.counts.running, 1);
+
+  // Fire 100 consecutive overview changes while all three slow streams do NOT read,
+  // interleaving 3 thread events to verify order & Last-Event-ID monotonicity.
+  for (let i = 2; i <= 101; i++) {
+    rev = i;
+    events.overviewChanged();
+    await settle();
+    if (i === 25 || i === 50 || i === 75) {
+      change({ type: "thread", id: 7, entries: [{ n: i } as any] });
+      await settle();
+    }
+  }
+
+  // Drain slowLegacy: 3 thread events + 1 latest overview snapshot (#101) = 4 frames.
+  const afterLegacy = await drainAvailable(itLegacy, 4);
+  assert.deepEqual(
+    afterLegacy.map((e) => e.event),
+    ["thread", "thread", "thread", "overview"],
+    "slow legacy client gets only 1 coalesced overview snapshot at the tail after interleaved threads",
+  );
+  assert.equal(afterLegacy[3]!.data.counts.running, 101);
+  assert.equal(afterLegacy[3]!.data.profiles[0].id, "p-101");
+
+  // Drain slowPatch: 3 thread events + 1 merged overview-patch (#101) = 4 frames (never amplified to full).
+  const afterPatch = await drainAvailable(itPatch, 4);
+  assert.deepEqual(
+    afterPatch.map((e) => e.event),
+    ["thread", "thread", "thread", "overview-patch"],
+    "slow overviewPatch client merges queued patches into 1 overview-patch instead of amplifying to full",
+  );
+  assert.equal(afterPatch[3]!.data.set.counts.running, 101);
+  assert.equal(afterPatch[3]!.data.set.profiles[0].id, "p-101");
+
+  // Verify strictly increasing Last-Event-ID across baseline + interleaved threads + coalesced overview.
+  for (const [label, seqEvents] of [
+    ["legacy", [...initLegacy, ...afterLegacy]],
+    ["patch", [...initPatch, ...afterPatch]],
+  ] as const) {
+    const seqs = seqEvents.filter((e) => e.id).map((e) => Number(e.id!.split(".")[1]));
+    for (let i = 1; i < seqs.length; i++) {
+      assert.ok(seqs[i]! > seqs[i - 1]!, `${label}: expected strictly increasing ids, got ${JSON.stringify(seqs)}`);
+    }
+  }
+
+  // Drain stalledFromStart: retry + made + id + 3 threads + 1 latest full overview (#101) = 7 frames (only 1 snapshot total!).
+  const allStalled = await drainAvailable(itStalled, 7);
+  const stalledOvs = allStalled.filter((e) => e.event === "overview" || e.event === "overview-patch");
+  assert.equal(stalledOvs.length, 1, "client stalled before baseline receives only 1 snapshot total");
+  assert.equal(stalledOvs[0]!.event, "overview");
+  assert.equal(stalledOvs[0]!.data.counts.running, 101);
+
+  // Once stalledFromStart and slowPatch drain, round 102 delivers incremental overview-patch to both.
+  rev = 102;
+  events.overviewChanged();
+  await settle();
+  const resumedPatch = await drainAvailable(itPatch, 1);
+  const resumedStalled = await drainAvailable(itStalled, 1);
+  assert.equal(resumedPatch[0]!.event, "overview-patch");
+  assert.equal(resumedPatch[0]!.data.set.counts.running, 102);
+  assert.equal(resumedStalled[0]!.event, "overview-patch");
+  assert.equal(resumedStalled[0]!.data.set.counts.running, 102);
+
+  await itLegacy.return?.();
+  await itPatch.return?.();
+  await itStalled.return?.();
+});
+
+test("two back-to-back overview-patches merge set/del into one patch matching step-by-step application", async () => {
+  const { events } = setup(testClock().clock);
+  let snap: Record<string, unknown> = {
+    keep: "v0",
+    a: 1,
+    b: 2,
+    gone: "bye",
+  };
+  events.follow({
+    overview: async (v) => ({ device: v.device, ...snap }),
+  });
+
+  const parseBlock = (raw: string) => {
+    let id: string | undefined;
+    let event = "";
+    let data = "";
+    for (const line of raw.trimEnd().split("\n")) {
+      if (line.startsWith("id: ")) id = line.slice(4);
+      else if (line.startsWith("event: ")) event = line.slice(7);
+      else if (line.startsWith("data: ")) data = line.slice(6);
+    }
+    return { id, event, data: data ? JSON.parse(data) : undefined };
+  };
+
+  const applyPatch = (base: Record<string, unknown>, patch: { set?: Record<string, unknown>; del?: string[] }) => {
+    const out = { ...base };
+    for (const k of patch.del ?? []) delete out[k];
+    if (patch.set) Object.assign(out, patch.set);
+    return out;
+  };
+
+  const vFast = { ...viewer("a@x"), device: "dev-fast-ref" };
+  const vBurst = { ...viewer("a@x"), device: "dev-burst-merge" };
+  const itFast = ((await events.open(vFast, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const itBurst = ((await events.open(vBurst, "zh", false, [], [], null, false, [], false, null, true)).body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+
+  // Baseline round 0.
+  events.overviewChanged();
+  await settle();
+  let baseFast: Record<string, unknown> = {};
+  let baseBurst: Record<string, unknown> = {};
+  for (let i = 0; i < 4; i++) {
+    const f = parseBlock((await itFast.next()).value.toString("utf8"));
+    const b = parseBlock((await itBurst.next()).value.toString("utf8"));
+    if (f.event === "overview") baseFast = f.data;
+    if (b.event === "overview") baseBurst = b.data;
+  }
+
+  // Round 1: set a=10, add c="r1", del b and gone. Fast reads it; burst does NOT read yet.
+  snap = { keep: "v0", a: 10, c: "r1" };
+  events.overviewChanged();
+  await settle();
+  const fastP1 = parseBlock((await itFast.next()).value.toString("utf8"));
+  assert.equal(fastP1.event, "overview-patch");
+
+  // Round 2 arrives back-to-back before burst reads:
+  // del a (removes from set), set b=20 (removes from del), set c="r2" (overrides set), add d=4.
+  snap = { keep: "v0", b: 20, c: "r2", d: 4 };
+  events.overviewChanged();
+  await settle();
+  const fastP2 = parseBlock((await itFast.next()).value.toString("utf8"));
+  assert.equal(fastP2.event, "overview-patch");
+
+  // Burst reads a single merged overview-patch (NOT full overview) with round 2's id.
+  const burstMerged = parseBlock((await itBurst.next()).value.toString("utf8"));
+  assert.equal(burstMerged.event, "overview-patch", "back-to-back patches must merge instead of upgrading to full overview");
+  const seq1 = Number(fastP1.id!.split(".")[1]);
+  const seq2 = Number(fastP2.id!.split(".")[1]);
+  const seqBurst = Number(burstMerged.id!.split(".")[1]);
+  assert.ok(seq2 > seq1 && seqBurst >= seq2, `expected merged patch to carry round 2 id (${seqBurst} vs ${seq1}/${seq2})`);
+
+  // Applying merged patch to baseline must equal applying P1 then P2 step-by-step (ignoring device tag).
+  const stepped = applyPatch(applyPatch(baseFast, fastP1.data), fastP2.data);
+  const merged = applyPatch(baseBurst, burstMerged.data);
+  delete stepped.device;
+  delete merged.device;
+  assert.deepEqual(merged, stepped);
+  assert.deepEqual(merged, { keep: "v0", b: 20, c: "r2", d: 4 });
+  assert.deepEqual(burstMerged.data.del, ["a", "gone"]);
+  assert.deepEqual(burstMerged.data.set, { b: 20, c: "r2", d: 4 });
+
+  await itFast.return?.();
+  await itBurst.return?.();
+});
+
+test("workload SSE emits on real running/turn/job transitions coalesced to 60s and ignores non-running mutations", async () => {
+  const time = testClock();
+  const store = Store.open(":memory:");
+  try {
+    const readers: any = {
+      read: async (op: string, args: any) => {
+        if (op === "summary") return JSON.stringify({ key: args.key });
+        if (op === "sharedOf") return JSON.stringify({ rows: [], scope: null });
+        if (op === "job") return JSON.stringify({ id: args.id, session: "k1", state: "running" });
+        throw new Error(op);
+      },
+    };
+    const events = new Events({
+      readers,
+      said: (_thread, entries) => entries.map((e) => ({ n: e.n, text: "hi" })),
+      subscribe: (l) => store.subscribe(l),
+      host: async () => ({ cpu: 1 }),
+      jobLog: () => null,
+      logNow: async () => null,
+      sessionExists: () => true,
+      clock: time.clock,
+    });
+    const stream = await opened(events);
+    const workloads = () => stream.got.filter((e) => e.event === "workload").length;
+    try {
+      store.insertSession({ key: "k1", connect: "chat", runtime: "claude", profile: "cc", workspace: "/w/k1", token: "k1", createdAt: 1, lastActiveAt: 1 });
+
+      // Non-running mutations must not emit workload events.
+      store.setRunning("k1", false); // idempotent (already false)
+      store.startTurn("t-title", "k1", "title");
+      store.endTurn("t-title", "ok", null, null, null);
+      store.insertJob({ id: "j-idle", sessionKey: "k1", name: "idle", command: "true", cwd: "/w", port: null, token: "tok-idle", state: "exited", pgid: null, exitCode: 0, startedAt: 1, endedAt: 2, restarts: 0, log: "/tmp/j-idle.log", watch: false });
+      store.addJobNotice("j-idle", "still thinking");
+      store.jobEnded("j-idle", "exited", 0); // already exited
+      await settle();
+      assert.equal(workloads(), 0, "idempotent/title/notice mutations must not emit workload SSE");
+
+      // First real transition emits immediately; subsequent burst within 60s coalesces into one trailing event at +60s.
+      store.setRunning("k1", true);
+      await settle();
+      assert.equal(workloads(), 1, "first running transition emits workload SSE immediately");
+
+      store.startTurn("t-1", "k1", "message");
+      store.endTurn("t-1", "ok", null, null, null);
+      store.setRunning("k1", false);
+      store.insertJob({ id: "j-run", sessionKey: "k1", name: "run", command: "sleep 1", cwd: "/w", port: null, token: "tok-run", state: "running", pgid: 42, exitCode: null, startedAt: 10, endedAt: null, restarts: 0, log: "/tmp/j-run.log", watch: false });
+      store.jobEnded("j-run", "exited", 0);
+      store.clearEndedJobs("k1");
+      await settle();
+      assert.equal(workloads(), 1, "burst of transitions within 60s must stay coalesced");
+
+      await time.adjust(59_000);
+      await settle();
+      assert.equal(workloads(), 1, "coalesced trailing workload SSE must not fire before 60s");
+
+      await time.adjust(1_000);
+      await settle();
+      assert.equal(workloads(), 2, "coalesced trailing workload SSE fires at +60s");
+
+      await time.adjust(61_000);
+      await settle();
+      assert.equal(workloads(), 2, "quiet interval emits no extra workload SSE");
+
+      store.setRunning("k1", true);
+      await settle();
+      assert.equal(workloads(), 3, "transition after 60s quiet emits immediately again");
+    } finally {
+      await stream.close();
+      await events.handOver();
+    }
+  } finally {
+    store.close();
+  }
 });

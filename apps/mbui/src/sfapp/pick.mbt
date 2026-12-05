@@ -1,8 +1,0 @@
-// Picking a passage of a message where it is, in the phone's chat: sfbase's pick.mbt (a finger's hold, the handles,
-// the bar; a mouse's pill on the desktop), round the phone's message words, quoted into the phone composer's draft.
-
-///|
-/// As at the start (tests): nothing picked, no press remembered (a link's menu is the presenters', put back with them).
-fn pick_reset() -> Unit {
-  @sfbase.pick_reset()
-}

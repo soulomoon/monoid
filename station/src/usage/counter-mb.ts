@@ -1,4 +1,4 @@
-// The usage counter's reads in the MoonBit program (station/mb src/usagecount, reader `--builder usage-counter`), in
+// The usage counter's reads in the reader (stillfail-pion, reader `--builder usage-counter`), in
 // place of counter.ts's own where the program is there and the store is a file: the transcripts read, their lines
 // parsed and their calls written to the database there, none of it on the station's thread. Started at its first read,
 // it goes after IDLE_MS with nothing asked of it (or at once: `trimIdle`) and is started again by the next: what it keeps
@@ -6,15 +6,14 @@
 import { sep } from "node:path";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelectionAsync, resolveReaderSelectionOrPending } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { type TelemetryEngine, readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import type { TranscriptLocationHints } from "../read/transcript.ts";
 
 /// How long a program with nothing asked of it is kept.
 export const IDLE_MS = 60_000;
 
-/// A read asked of the program (mb/src/usagecount `Counter::read`): of `only`'s sessions, or (null) of those that ran
+/// A read asked of the program (stillfail-pion `Counter::read`): of `only`'s sessions, or (null) of those that ran
 /// since the last sweep (`last`, 0 before the first), begun at `started`.
 export type MbRead = {
   only: string[] | null; started: number; last: number; dataDir: string; homes: string[]; hints: TranscriptLocationHints;
@@ -34,9 +33,7 @@ export class MbUsageCounter {
   readonly #binary: string | undefined;
   readonly #db: string;
   readonly #after: (ms: number, f: () => void) => () => void;
-  readonly #readers: ReaderSelectConfig | (() => ReaderSelectConfig) | undefined;
   #process: MbProcess | null = null;
-  #starting: Promise<MbProcess> | null = null;
   #termination: Promise<number> | null = null;
   #next = 0;
   #waiting = new Map<number, Waiting>();
@@ -49,12 +46,11 @@ export class MbUsageCounter {
   constructor(
     binary: string | undefined,
     db: string,
-    options: { after?: (ms: number, f: () => void) => () => void; readers?: ReaderSelectConfig | (() => ReaderSelectConfig) } = {},
+    options: { after?: (ms: number, f: () => void) => () => void } = {},
   ) {
     this.#binary = binary;
     this.#db = db;
     this.#after = options.after ?? wall.after;
-    this.#readers = options.readers;
   }
 
   /// Whether a program runs now.
@@ -84,13 +80,6 @@ export class MbUsageCounter {
         send(this.#process);
         return;
       }
-      if (this.#starting !== null) {
-        this.#starting.then(send, (error) => {
-          this.#waiting.delete(id);
-          reject(error as Error);
-        });
-        return;
-      }
       if (this.#binary !== undefined) {
         try {
           send(this.#startWith(this.#binary));
@@ -102,40 +91,24 @@ export class MbUsageCounter {
       }
       let syncSel;
       try {
-        syncSel = resolveReaderSelectionOrPending("usage-counter", { config: this.#readers, logAt: "usage" });
+        syncSel = readerBinary();
       } catch (error) {
         this.#waiting.delete(id);
         reject(error as Error);
         return;
       }
-      if (!syncSel.pending) {
-        try {
-          send(this.#startWith(syncSel.primaryBinary, engineOfSelection(syncSel), syncSel));
-        } catch (error) {
-          this.#waiting.delete(id);
-          reject(error as Error);
-        }
-        return;
-      }
-      const pending = resolveReaderSelectionAsync("usage-counter", { config: this.#readers, logAt: "usage" }).then(
-        (resolved) => {
-          if (this.#closed) throw new MbCounterStopped("station stopping");
-          return this.#startWith(resolved.primaryBinary, engineOfSelection(resolved), resolved);
-        },
-      ).finally(() => {
-        if (this.#starting === pending) this.#starting = null;
-      });
-      this.#starting = pending;
-      pending.then(send, (error) => {
+      try {
+        send(this.#startWith(syncSel));
+      } catch (error) {
         this.#waiting.delete(id);
         reject(error as Error);
-      });
+      }
     });
   }
 
-  #startWith(binary: string, engine?: TelemetryEngine, resolved?: ResolvedReaderSelection): MbProcess {
+  #startWith(binary: string, engine?: TelemetryEngine): MbProcess {
     if (this.#process !== null) return this.#process;
-    const child = new MbProcess(binary, ["--builder", "usage-counter", "--db", this.#db, "--sep", sep], { engine, fallbackMode: resolved !== undefined ? fallbackModeOf(resolved.selection) : undefined, breaker: resolved !== undefined ? breakerOfSelection(resolved) : undefined });
+    const child = new MbProcess(binary, ["--builder", "usage-counter", "--db", this.#db, "--sep", sep], { engine });
     this.started++;
     this.#process = child;
     child.on("message", (answer: MbReadAnswer & { id?: number; error?: string }) => {

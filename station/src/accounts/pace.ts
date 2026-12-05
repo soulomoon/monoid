@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { HOUR_MS, PACE_HOURS, type HourWindow, type QuotaHour, type SpeedQuarter, type SpendHour } from "../store/profile-hours.ts";
 import { price } from "../read/usage.ts";
+import type { QuotaWindowKind } from "./profiles.ts";
 
 export type PaceQuota = { hour: number; at: number; windows: HourWindow[] };
 export type PaceSpend = { hour: number; scope: string; weight: number };
@@ -18,6 +19,8 @@ export type PaceView = {
 
 export type PaceHourWindowV2 = {
   label?: string;
+  kind?: QuotaWindowKind;
+  group?: string;
   scope: string | null;
   usedPercent: number;
   resetsAt: number | null;
@@ -52,9 +55,11 @@ export function compactWindow(w: HourWindow): PaceHourWindowV2 {
     w.minutes !== null &&
     ((typeof w.scope === "string" && w.scope.trim() !== "") ||
       (typeof w.label === "string" && !w.label.includes(" · ")));
+  // (what it is and whose, only where its hour kept them: a window of an hour from before stays as it was)
+  const told = { ...(w.kind !== undefined ? { kind: w.kind } : {}), ...(w.group !== undefined ? { group: w.group } : {}) };
   return omitLabel
-    ? { scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, minutes: w.minutes }
-    : { label: w.label, scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, minutes: w.minutes };
+    ? { ...told, scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, minutes: w.minutes }
+    : { label: w.label, ...told, scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, minutes: w.minutes };
 }
 
 export function paceViewV2(v1: PaceView, rev: string): PaceViewV2 {
@@ -101,7 +106,10 @@ export function sameQuotaHours(a: readonly QuotaHour[], b: readonly QuotaHour[])
     for (let j = 0; j < x.windows.length; j++) {
       const wx = x.windows[j]!;
       const wy = y.windows[j]!;
-      if (wx.label !== wy.label || wx.scope !== wy.scope || wx.usedPercent !== wy.usedPercent || wx.resetsAt !== wy.resetsAt || wx.minutes !== wy.minutes) return false;
+      if (
+        wx.label !== wy.label || wx.kind !== wy.kind || wx.group !== wy.group || wx.scope !== wy.scope ||
+        wx.usedPercent !== wy.usedPercent || wx.resetsAt !== wy.resetsAt || wx.minutes !== wy.minutes
+      ) return false;
     }
   }
   return true;

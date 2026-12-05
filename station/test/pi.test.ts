@@ -1,5 +1,5 @@
 // The Pi driver (src/agents/pi.ts) against a fake pi (test/fake/pi: Pi's RPC as Pi 1.5 speaks it) under the real runner,
-// its lines read by the station's program (mb/src/pi): turns and their steps, what it is started with (its arguments,
+// its lines read by the station's program (pion/station/packages/parse_pi): turns and their steps, what it is started with (its arguments,
 // environment, the provider and the station's tools its extension is given), failures, a steer in the running turn,
 // abort, an extension's dialog, the process exiting, resuming, the session kept where the station reads it, and a
 // session taken up by a next driver (with a snapshot, and after a crash) with its turn's end told once.

@@ -1,0 +1,942 @@
+// Remote task queries/control, mirror cleanup, cooperative disk budget sweep, and room closure.
+
+import "base_codec"
+
+import "nodepath"
+
+import "station_common"
+
+fn RemoteManager::log(
+  self : RemoteManager,
+  key : String,
+  lines : Int = JOB_LOG_LINES_DEFAULT,
+) -> Result[String, String] {
+  let task = match self.tasks.get(key) {
+    Some(t) => t
+    None => return Err("unknown remote task: " + key)
+  }
+  match task.job_id {
+    Some(jid) => {
+      if self.jobs.get(jid) is Some(_) {
+        return self.jobs.log(jid, lines)
+      }
+      match self.adopted_log_paths.get(task.task_id) {
+        Some(lp) => return self.jobs.read_log_file(lp, lines=lines)
+        None => ()
+      }
+      if is_safe_adopt_component(jid) {
+        let fallback = nodepath::join(self.fs.sep, [self.jobs.jobs_dir, "logs", jid + ".log"])
+        return self.jobs.read_log_file(fallback, lines=lines)
+      }
+      Ok("")
+    }
+    None => match self.adopted_log_paths.get(task.task_id) {
+      Some(lp) => self.jobs.read_log_file(lp, lines=lines)
+      None => Ok("")
+    }
+  }
+}
+
+/// Stops a remote task. If an underlying job process is still alive (`JobState::Stopping`),
+/// transitions task to `Stopping` and keeps its mirror locked (`InUse`) until `on_job_event`
+/// confirms actual process exit so no concurrent task can corrupt the mirror.
+fn RemoteManager::stop(
+  self : RemoteManager,
+  key : String,
+  now_ms : Int64,
+) -> Result[RemoteTaskRecord, String] {
+  let task = match self.tasks.get(key) {
+    Some(t) => t
+    None => return Err("unknown remote task: " + key)
+  }
+  if remote_task_is_done(task.state) {
+    return Ok(task)
+  }
+  let mut still_stopping = false
+  match task.job_id {
+    Some(jid) => {
+      match self.jobs.stop(jid, now_ms) {
+        Ok(j) => {
+          match j.state {
+            JobState::Stopping => still_stopping = true
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  if still_stopping {
+    task.state = RemoteTaskState::Stopping
+    (self.callbacks.on_task_changed)(task)
+    return Ok(task)
+  }
+  task.state = RemoteTaskState::Stopped
+  task.ended_at = Some(now_ms)
+  match task.mirror_name {
+    Some(mname) => {
+      let mk = mirror_compound_key(task.room_id, mname)
+      match self.mirrors_map.get(mk) {
+        Some(m) => {
+          if match m.active_task {
+            Some(ak) => ak == task.task_id
+            None => false
+          } {
+            self.invalidate_mirror_sync(task.room_id, mname)
+            m.state = MirrorState::Idle
+            m.active_task = None
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let _ = self.persist_incoming_task(task)
+  (self.callbacks.on_task_changed)(task)
+  Ok(task)
+}
+
+/// Releases a mirror held in `PendingRelease` after partial result download.
+fn RemoteManager::release(self : RemoteManager, key : String) -> Result[RemoteTaskRecord, String] {
+  let task = match self.tasks.get(key) {
+    Some(t) => t
+    None => return Err("unknown remote task: " + key)
+  }
+  task.pending_results = false
+  if remote_task_is_done(task.state) {
+    task.state = RemoteTaskState::Released
+  }
+  match task.mirror_name {
+    Some(mname) => {
+      let mk = mirror_compound_key(task.room_id, mname)
+      match self.mirrors_map.get(mk) {
+        Some(m) => {
+          match m.state {
+            MirrorState::PendingRelease => {
+              if match m.active_task { Some(at) => at == task.task_id; None => true } {
+                m.state = MirrorState::Idle
+                m.active_task = None
+              }
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  (self.callbacks.on_task_changed)(task)
+  Ok(task)
+}
+
+pub fn RemoteManager::list(
+  self : RemoteManager,
+  room_id_opt : Option[String] = None,
+) -> Array[RemoteTaskRecord] {
+  let out : Array[RemoteTaskRecord] = []
+  for i in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[i]) {
+      Some(t) => {
+        let keep = match room_id_opt {
+          Some(rid) => t.room_id == rid
+          None => true
+        }
+        if keep {
+          out.push(t)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn RemoteManager::mirrors(
+  self : RemoteManager,
+  room_id_opt : Option[String] = None,
+) -> Array[MirrorRecord] {
+  let out : Array[MirrorRecord] = []
+  for i in 0..<self.mirror_keys.length() {
+    match self.mirrors_map.get(self.mirror_keys[i]) {
+      Some(m) => {
+        let keep = match room_id_opt {
+          Some(rid) => m.room_id == rid
+          None => true
+        }
+        if keep {
+          match m.state {
+            MirrorState::Cleaned => ()
+            _ => out.push(m)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn RemoteManager::remove_mirror_metadata(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+) -> Unit {
+  let manifest_path = nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "mirrors", mirror_name + ".json"])
+  let _ = (self.fs.remove_file)(manifest_path)
+  self.remove_slot(room_id, mirror_name)
+  let sdir = self.mirror_sync_dir(room_id, mirror_name)
+  self.evict_sync_entries_cache(sdir)
+  let _ = (self.fs.remove_dir_all)(sdir)
+}
+
+fn RemoteManager::reset_mirror_tasks_synced(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+) -> Unit {
+  for i in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[i]) {
+      Some(t) => {
+        if t.room_id != room_id { continue }
+        let is_running = match t.state {
+          RemoteTaskState::Running | RemoteTaskState::Stopping => true
+          _ => false
+        }
+        if is_running { continue }
+        let mut changed = false
+        match t.mirror_name {
+          Some(tm) if tm == mirror_name => {
+            if t.synced { t.synced = false; changed = true }
+            if t.slot_gen > 0 { t.slot_gen = 0; changed = true }
+          }
+          _ => ()
+        }
+        let ukeys = t.uploads.keys()
+        let mut dropped_u = false
+        for ui in 0..<ukeys.length() {
+          if rel_subpath_in_mirror(ukeys[ui], mirror_name) is Some(_) {
+            t.uploads.remove(ukeys[ui])
+            dropped_u = true
+          }
+        }
+        if dropped_u {
+          t.uploads_invalidated = true
+          changed = true
+        }
+        if changed { let _ = self.persist_incoming_task(t) }
+      }
+      None => ()
+    }
+  }
+}
+
+/// Removes an idle mirror directory and marks it cleaned. Refuses if busy or pending release.
+fn RemoteManager::clean_mirror(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+) -> Result[Bool, String] {
+  let mk = mirror_compound_key(room_id, mirror_name)
+  let m = match self.mirrors_map.get(mk) {
+    Some(rec) => rec
+    None => return Err("unknown mirror: " + mirror_name)
+  }
+  match m.state {
+    MirrorState::Idle => ()
+    MirrorState::Cleaned => return Ok(false)
+    MirrorState::Syncing => {
+      if self.has_live_sync(room_id, mirror_name) {
+        return Err("cannot clean mirror while syncing")
+      }
+      self.invalidate_mirror_sync(room_id, mirror_name)
+    }
+    _ => return Err("cannot clean mirror while " + mirror_state_str(m.state))
+  }
+  let _ = (self.fs.remove_dir_all)(m.path)
+  if (self.fs.exists)(m.path) {
+    return Err("mirror could not be removed completely")
+  }
+  self.remove_mirror_metadata(room_id, mirror_name)
+  m.state = MirrorState::Cleaned
+  m.bytes = 0.to_int64()
+  self.reset_mirror_tasks_synced(room_id, mirror_name)
+  Ok(true)
+}
+
+fn RemoteManager::room_has_active_tasks(self : RemoteManager, rid : String) -> Bool {
+  if self.room_has_live_job(rid) {
+    return true
+  }
+  for ti in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[ti]) {
+      Some(t) => {
+        if t.room_id == rid && (!remote_task_is_done(t.state) || t.pending_results) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+struct RoomUsage {
+  room_id : String
+  last_used_at : Int64
+  bytes : Int64
+}
+
+pub enum SweepStep {
+  Yielded(Int)
+  Done(RemoteSweepReport)
+}
+
+fn is_hex_lower_byte(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+fn is_ascii_digits_slice(bytes : Bytes, start : Int, end : Int) -> Bool {
+  if end <= start {
+    return false
+  }
+  for i in start..<end {
+    let b = bytes[i].to_int() & 0xFF
+    if b < 48 || b > 57 {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns true for legacy tombstone directory names in `remote/sessions/` or `mirrors/`:
+/// - `<64hex>(.gone-<8hex>)+` (Node/MB/Pion reader `closeRoom` format), or
+/// - `.gone-<prefix>-<ts_digits>-<seq_digits>` / `.gone-<ts_digits>-<seq_digits>` (legacy sibling `tombstone_dir` format).
+/// Never matches `<name>.json` manifests or arbitrary dot-prefixed names like `.gone-project`.
+fn is_stray_tombstone_name(name : String) -> Bool {
+  let bytes = name.to_bytes()
+  let len = bytes.length()
+  if name.starts_with(".gone-") {
+    if len <= 8 {
+      return false
+    }
+    let mut dash2 = -1
+    let mut k = len - 1
+    while k >= 6 {
+      if (bytes[k].to_int() & 0xFF) == 45 {
+        dash2 = k
+        break
+      }
+      k = k - 1
+    }
+    if dash2 <= 6 || !is_ascii_digits_slice(bytes, dash2 + 1, len) {
+      return false
+    }
+    let mut dash1 = -1
+    let mut m = dash2 - 1
+    while m >= 5 {
+      if (bytes[m].to_int() & 0xFF) == 45 {
+        dash1 = m
+        break
+      }
+      m = m - 1
+    }
+    if dash1 < 5 || !is_ascii_digits_slice(bytes, dash1 + 1, dash2) {
+      return false
+    }
+    return true
+  }
+  if len <= 64 || (len - 64) % 14 != 0 {
+    return false
+  }
+  for i in 0..<64 {
+    if !is_hex_lower_byte(bytes[i].to_int()) {
+      return false
+    }
+  }
+  let mut i = 64
+  while i < len {
+    if bytes[i] != (46 as Byte) || bytes[i + 1] != (103 as Byte) || bytes[i + 2] != (111 as Byte) || bytes[i + 3] != (110 as Byte) || bytes[i + 4] != (101 as Byte) || bytes[i + 5] != (45 as Byte) {
+      return false
+    }
+    for j in (i + 6)..<(i + 14) {
+      if !is_hex_lower_byte(bytes[j].to_int()) {
+        return false
+      }
+    }
+    i = i + 14
+  }
+  true
+}
+
+/// Resumable cooperative cursor for `RemoteManager::step_sweep` so directory traversal and
+/// recursive deletion yield back to the single-threaded event loop every `budget` entries (default 256).
+pub struct RemoteSweepCursor {
+  now_ms : Int64
+  low_disk : Bool
+  disk_total : Option[Int64]
+  disk_still_low : Option[() -> Bool]
+  mirror_order : Array[String]
+  pool_excess : Map[String, Bool]
+  mut phase : Int // 0=mirrors, 1=idle_rooms, 2=measure_rooms, 3=budget_evict, 4=expire_tasks, 5=stray_tombstones, 6=done
+  mut idx : Int
+  mut rm_cursor : Option[RemoveTreeCursor]
+  mut walk_cursor : Option[WalkCursor]
+  mut cur_room_bytes : Int64
+  mut pending_evict_bytes : Int64
+  usages : Array[RoomUsage]
+  mut total_bytes : Int64
+  budget : Int64
+  rooms_removed : Array[String]
+  mirrors_removed : Array[String]
+  tasks_expired : Array[String]
+  budget_evicted_rooms : Array[String]
+  stray_tombstones : Array[String]
+  pub mut processed : Int
+  mut finished : Option[RemoteSweepReport]
+}
+
+pub fn RemoteManager::begin_sweep(
+  self : RemoteManager,
+  now_ms : Int64,
+  low_disk : Bool = false,
+  disk_total : Option[Int64] = None,
+  disk_still_low : Option[() -> Bool] = None,
+) -> RemoteSweepCursor {
+  let _ = self.root.length()
+  let mirror_order : Array[String] = []
+  for i in 0..<self.mirror_keys.length() {
+    mirror_order.push(self.mirror_keys[i])
+  }
+  // Sort mirrors oldest-last_used_at-first so low-disk reclamation drops the stalest idle mirrors first.
+  for i in 1..<mirror_order.length() {
+    let cur_k = mirror_order[i]
+    let cur_u = match self.mirrors_map.get(cur_k) {
+      Some(m) => m.last_used_at
+      None => 0.to_int64()
+    }
+    let mut j = i - 1
+    while j >= 0 {
+      let prev_u = match self.mirrors_map.get(mirror_order[j]) {
+        Some(m) => m.last_used_at
+        None => 0.to_int64()
+      }
+      if cur_u < prev_u {
+        mirror_order[j + 1] = mirror_order[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    mirror_order[j + 1] = cur_k
+  }
+  let pool_excess = self.pool_idle_excess_keys(now_ms)
+  RemoteSweepCursor::{
+    now_ms: now_ms,
+    low_disk: low_disk,
+    disk_total: disk_total,
+    disk_still_low: disk_still_low,
+    mirror_order: mirror_order,
+    pool_excess: pool_excess,
+    phase: 0,
+    idx: 0,
+    rm_cursor: None,
+    walk_cursor: None,
+    cur_room_bytes: 0.to_int64(),
+    pending_evict_bytes: 0.to_int64(),
+    usages: [],
+    total_bytes: 0.to_int64(),
+    budget: remote_budget(disk_total),
+    rooms_removed: [],
+    mirrors_removed: [],
+    tasks_expired: [],
+    budget_evicted_rooms: [],
+    stray_tombstones: [],
+    processed: 0,
+    finished: None,
+  }
+}
+
+/// Advances a remote sweep by at most `budget` filesystem entries (default `WALK_YIELD_EVERY = 256`)
+/// before returning `SweepStep::Yielded` so the main event loop is never blocked.
+pub fn RemoteManager::step_sweep(
+  self : RemoteManager,
+  cur : RemoteSweepCursor,
+  budget : Int = WALK_YIELD_EVERY,
+) -> SweepStep {
+  match cur.finished {
+    Some(rep) => return SweepStep::Done(rep)
+    None => ()
+  }
+  let limit = if budget > 0 { budget } else { WALK_YIELD_EVERY }
+  let mut used = 0
+
+  while true {
+    if used >= limit {
+      return SweepStep::Yielded(cur.processed)
+    }
+    // Finish the active tombstone before advancing the phase that queued it.
+    match cur.rm_cursor {
+      Some(rmc) => {
+        let before = rmc.visited
+        let step = rmc.step(limit - used)
+        let delta = rmc.visited - before
+        let inc = if delta > 0 { delta } else { 1 }
+        used = used + inc
+        cur.processed = cur.processed + inc
+        match step {
+          RemoveTreeStep::Yielded(_) => return SweepStep::Yielded(cur.processed)
+          RemoveTreeStep::Done(ok) => {
+            cur.rm_cursor = None
+            if cur.phase == 3 {
+              if ok {
+                cur.total_bytes = cur.total_bytes - cur.pending_evict_bytes
+              }
+              cur.pending_evict_bytes = 0.to_int64()
+            }
+          }
+        }
+        continue
+      }
+      None => ()
+    }
+    if cur.phase == 0 {
+      // Phase 0: atomically tombstone idle mirrors past mirror_age (oldest-used first), mark Cleaned immediately,
+      // then cooperatively delete the tombstone via RemoveTreeCursor.
+      if cur.idx >= cur.mirror_order.length() {
+        cur.phase = 1
+        cur.idx = 0
+        continue
+      }
+      let still_low = if cur.low_disk {
+        match cur.disk_still_low {
+          Some(f) => f()
+          None => true
+        }
+      } else {
+        false
+      }
+      let mirror_age = if still_low {
+        MIRROR_LOW_RECENT_MS
+      } else if cur.low_disk {
+        MIRROR_RECENT_MS
+      } else {
+        MIRROR_IDLE_MS
+      }
+      let mk = cur.mirror_order[cur.idx]
+      cur.idx = cur.idx + 1
+      match self.mirrors_map.get(mk) {
+        Some(m) => {
+          let can_clean = match m.state {
+            MirrorState::Idle => {
+              (cur.now_ms - m.last_used_at >= mirror_age || cur.pool_excess.contains(mk))
+              && !self.path_has_live_remote_job(m.path)
+              && self.slot_busy_reason(m.room_id, m.name, "", "", cur.now_ms, for_prepare=false) is None
+            }
+            _ => false
+          }
+          if can_clean {
+            match self.tombstone_dir(m.path, cur.now_ms) {
+              TombstoneOutcome::Renamed(tomb) => {
+                self.remove_mirror_metadata(m.room_id, m.name)
+                m.state = MirrorState::Cleaned
+                m.bytes = 0.to_int64()
+                self.reset_mirror_tasks_synced(m.room_id, m.name)
+                cur.mirrors_removed.push(mk)
+                cur.rm_cursor = Some(RemoveTreeCursor::new(self.fs, tomb))
+              }
+              TombstoneOutcome::Missing => {
+                self.remove_mirror_metadata(m.room_id, m.name)
+                m.state = MirrorState::Cleaned
+                m.bytes = 0.to_int64()
+                self.reset_mirror_tasks_synced(m.room_id, m.name)
+                cur.mirrors_removed.push(mk)
+              }
+              TombstoneOutcome::Failed => ()
+            }
+          }
+          used = used + 1
+          cur.processed = cur.processed + 1
+        }
+        None => {
+          used = used + 1
+          cur.processed = cur.processed + 1
+        }
+      }
+    } else if cur.phase == 1 {
+      // Phase 1: atomically tombstone expired idle rooms past REMOTE_IDLE_MS, mark closed immediately,
+      // then cooperatively delete the tombstone via RemoveTreeCursor.
+      if cur.idx >= self.room_ids.length() {
+        cur.phase = 2
+        cur.idx = 0
+        continue
+      }
+      let rid = self.room_ids[cur.idx]
+      cur.idx = cur.idx + 1
+      match self.rooms.get(rid) {
+        Some(r) => {
+          if !r.closed && cur.now_ms - r.last_used_at >= REMOTE_IDLE_MS && !self.room_has_exclusive_lease(rid, cur.now_ms) {
+            let room_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid])
+            match self.tombstone_dir(room_dir, cur.now_ms) {
+              TombstoneOutcome::Renamed(tomb) => {
+                self.evict_sync_entries_cache_prefix(room_dir)
+                r.closed = true
+                cur.rooms_removed.push(rid)
+                cur.rm_cursor = Some(RemoveTreeCursor::new(self.fs, tomb))
+              }
+              TombstoneOutcome::Missing => {
+                self.evict_sync_entries_cache_prefix(room_dir)
+                r.closed = true
+                cur.rooms_removed.push(rid)
+              }
+              TombstoneOutcome::Failed => ()
+            }
+          }
+          used = used + 1
+          cur.processed = cur.processed + 1
+        }
+        None => {
+          used = used + 1
+          cur.processed = cur.processed + 1
+        }
+      }
+    } else if cur.phase == 2 {
+      // Phase 2: measure remaining open rooms cooperatively via WalkCursor
+      match cur.walk_cursor {
+        Some(wc) => {
+          let before = wc.visited
+          let rem = limit - used
+          match wc.step(fn(e : WalkEntry) -> VisitAction {
+            match e.stats {
+              Some(st) => {
+                if st.size > 0.to_int64() {
+                  cur.cur_room_bytes = cur.cur_room_bytes + st.size
+                }
+              }
+              None => ()
+            }
+            VisitAction::Continue
+          }, rem, false) {
+            WalkStep::Yielded(_) => {
+              let delta = wc.visited - before
+              let inc = if delta > 0 { delta } else { 1 }
+              used = used + inc
+              cur.processed = cur.processed + inc
+              return SweepStep::Yielded(cur.processed)
+            }
+            WalkStep::Done(_) => {
+              let delta = wc.visited - before
+              let inc = if delta > 0 { delta } else { 1 }
+              used = used + inc
+              cur.processed = cur.processed + inc
+              cur.walk_cursor = None
+              let rid = self.room_ids[cur.idx]
+              match self.rooms.get(rid) {
+                Some(r) => {
+                  cur.total_bytes = cur.total_bytes + cur.cur_room_bytes
+                  cur.usages.push(RoomUsage::{
+                    room_id: rid,
+                    last_used_at: r.last_used_at,
+                    bytes: cur.cur_room_bytes,
+                  })
+                }
+                None => ()
+              }
+              cur.cur_room_bytes = 0.to_int64()
+              cur.idx = cur.idx + 1
+            }
+          }
+          continue
+        }
+        None => ()
+      }
+      if cur.idx >= self.room_ids.length() {
+        // Sort oldest last_used_at first for phase 3 budget eviction.
+        for i in 1..<cur.usages.length() {
+          let item = cur.usages[i]
+          let mut j = i - 1
+          while j >= 0 && cur.usages[j].last_used_at > item.last_used_at {
+            cur.usages[j + 1] = cur.usages[j]
+            j = j - 1
+          }
+          cur.usages[j + 1] = item
+        }
+        cur.phase = 3
+        cur.idx = 0
+        continue
+      }
+      let rid = self.room_ids[cur.idx]
+      match self.rooms.get(rid) {
+        Some(r) => {
+          if r.closed {
+            cur.idx = cur.idx + 1
+            used = used + 1
+            cur.processed = cur.processed + 1
+          } else {
+            let room_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid])
+            let opts = WalkOptions::{
+              same_device: true,
+              max_entries: 200000,
+              max_depth: 256,
+              max_duration_ms: 60000.to_int64(),
+              yield_every: limit,
+              need_stat: true,
+              follow_root: false,
+              follow_links: false,
+            }
+            cur.cur_room_bytes = 0.to_int64()
+            cur.walk_cursor = Some(WalkCursor::new(self.fs, [room_dir], opts))
+          }
+        }
+        None => {
+          cur.idx = cur.idx + 1
+          used = used + 1
+          cur.processed = cur.processed + 1
+        }
+      }
+    } else if cur.phase == 3 {
+      // Phase 3: atomically tombstone oldest idle rooms exceeding remote_budget(disk_total) or while disk is still
+      // critically low, mark closed immediately, then cooperatively delete the tombstone via RemoveTreeCursor.
+      let still_low = if cur.low_disk {
+        match cur.disk_still_low {
+          Some(f) => f()
+          None => false
+        }
+      } else {
+        false
+      }
+      if (cur.total_bytes <= cur.budget && !still_low) || cur.idx >= cur.usages.length() {
+        cur.phase = 4
+        cur.idx = 0
+        continue
+      }
+      let u = cur.usages[cur.idx]
+      cur.idx = cur.idx + 1
+      let room_age = if still_low { MIRROR_LOW_RECENT_MS } else { ROOM_RECENT_MS }
+      if cur.now_ms - u.last_used_at >= room_age && !self.room_has_exclusive_lease(u.room_id, cur.now_ms) {
+        match self.rooms.get(u.room_id) {
+          Some(r) => {
+            if !r.closed {
+              let room_dir = nodepath::join(self.fs.sep, [self.root, "sessions", u.room_id])
+              match self.tombstone_dir(room_dir, cur.now_ms) {
+                TombstoneOutcome::Renamed(tomb) => {
+                  self.evict_sync_entries_cache_prefix(room_dir)
+                  r.closed = true
+                  cur.budget_evicted_rooms.push(u.room_id)
+                  cur.pending_evict_bytes = u.bytes
+                  cur.rm_cursor = Some(RemoveTreeCursor::new(self.fs, tomb))
+                }
+                TombstoneOutcome::Missing => {
+                  self.evict_sync_entries_cache_prefix(room_dir)
+                  r.closed = true
+                  cur.budget_evicted_rooms.push(u.room_id)
+                  cur.total_bytes = cur.total_bytes - u.bytes
+                }
+                TombstoneOutcome::Failed => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      used = used + 1
+      cur.processed = cur.processed + 1
+    } else if cur.phase == 4 {
+      // Phase 4: expire old finished tasks and compact `task_keys` + `job_to_task`
+      let kept_keys : Array[String] = []
+      for i in 0..<self.task_keys.length() {
+        let k = self.task_keys[i]
+        match self.tasks.get(k) {
+          Some(t) => {
+            let expired = if remote_task_is_done(t.state) && !t.pending_results {
+              match t.ended_at {
+                Some(ended) => cur.now_ms - ended >= TASKS_KEPT_MS
+                None => false
+              }
+            } else {
+              false
+            }
+            if expired {
+              match t.job_id {
+                Some(jid) => self.job_to_task.remove(jid)
+                None => ()
+              }
+              self.tasks.remove(k)
+              cur.tasks_expired.push(k)
+            } else {
+              kept_keys.push(k)
+            }
+          }
+          None => ()
+        }
+      }
+      self.task_keys = kept_keys
+      let tomb_root = nodepath::join(self.fs.sep, [self.root, "tombstones"])
+      match (self.fs.read_dir)(tomb_root) {
+        Some(tnames) => {
+          for ti in 0..<tnames.length() {
+            if tnames[ti] != "." && tnames[ti] != ".." {
+              cur.stray_tombstones.push(nodepath::join(self.fs.sep, [tomb_root, tnames[ti]]))
+            }
+          }
+        }
+        None => ()
+      }
+      let sessions_dir = nodepath::join(self.fs.sep, [self.root, "sessions"])
+      match (self.fs.read_dir)(sessions_dir) {
+        Some(names) => {
+          for i in 0..<names.length() {
+            if is_stray_tombstone_name(names[i]) {
+              let cand = nodepath::join(self.fs.sep, [sessions_dir, names[i]])
+              match (self.fs.lstat)(cand) {
+                Some(st) => if st.is_dir() && !st.is_symlink() {
+                  cur.stray_tombstones.push(cand)
+                }
+                None => ()
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      cur.phase = 5
+      cur.idx = 0
+      continue
+    } else {
+      // Phase 5: cooperatively remove stray `.gone-*` / `<64hex>.gone-<8hex>` tombstones left across restarts.
+      if cur.idx < cur.stray_tombstones.length() {
+        let tomb = cur.stray_tombstones[cur.idx]
+        cur.idx = cur.idx + 1
+        cur.rm_cursor = Some(RemoveTreeCursor::new(self.fs, tomb))
+        used = used + 1
+        cur.processed = cur.processed + 1
+        continue
+      }
+      let rep = RemoteSweepReport::{
+        rooms_removed: cur.rooms_removed,
+        mirrors_removed: cur.mirrors_removed,
+        tasks_expired: cur.tasks_expired,
+        budget_evicted_rooms: cur.budget_evicted_rooms,
+      }
+      cur.phase = 6
+      cur.finished = Some(rep)
+      return SweepStep::Done(rep)
+    }
+  }
+  SweepStep::Yielded(cur.processed)
+}
+
+/// Convenience wrapper driving `begin_sweep` + `step_sweep` to completion.
+/// Main event-loop callers should drive `step_sweep(cursor, WALK_YIELD_EVERY)` per tick.
+pub fn RemoteManager::sweep(
+  self : RemoteManager,
+  now_ms : Int64,
+  low_disk : Bool = false,
+  disk_total : Option[Int64] = None,
+  disk_still_low : Option[() -> Bool] = None,
+) -> RemoteSweepReport {
+  let cur = self.begin_sweep(now_ms, low_disk, disk_total, disk_still_low=disk_still_low)
+  while true {
+    match self.step_sweep(cur, WALK_YIELD_EVERY) {
+      SweepStep::Yielded(_) => ()
+      SweepStep::Done(rep) => return rep
+    }
+  }
+  RemoteSweepReport::{
+    rooms_removed: [],
+    mirrors_removed: [],
+    tasks_expired: [],
+    budget_evicted_rooms: [],
+  }
+}
+
+pub let DEDUP_QUIET_MS : Int64 = 300000L // 5 minutes
+
+/// Collects quiet idle mirror worktree roots grouped by workspace (`>= 2` roots per workspace)
+/// eligible for off-lane background `FIDEDUPERANGE` CoW deduplication.
+/// Returns empty when any remote task is currently running.
+pub fn RemoteManager::quiet_dedup_roots_by_workspace(
+  self : RemoteManager,
+  now_ms : Int64,
+) -> Array[(String, Array[String])] {
+  let out : Array[(String, Array[String])] = []
+  if self.jobs.running_counts().remote_tasks > 0 {
+    return out
+  }
+  let by_ws : Map[String, Array[String]] = Map::new()
+  let ws_order : Array[String] = []
+  for i in 0..<self.mirror_keys.length() {
+    match self.mirrors_map.get(self.mirror_keys[i]) {
+      Some(m) => {
+        let is_idle = match m.state { MirrorState::Idle => true; _ => false }
+        if !is_idle || m.active_task is Some(_) || now_ms - m.last_used_at < DEDUP_QUIET_MS {
+          continue
+        }
+        let room = match self.rooms.get(m.room_id) { Some(r) => r; None => continue }
+        if room.closed || room.workspace.length() == 0 { continue }
+        if self.slot_busy_reason(m.room_id, m.name, "", "", now_ms, for_prepare=false) is Some(_) {
+          continue
+        }
+        match (self.fs.lstat)(m.path) {
+          Some(st) => if !st.is_dir() || st.is_symlink() { continue }
+          None => continue
+        }
+        match by_ws.get(room.workspace) {
+          Some(arr) => arr.push(m.path)
+          None => {
+            by_ws.set(room.workspace, [m.path])
+            ws_order.push(room.workspace)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  sort_strings_asc(ws_order)
+  for wi in 0..<ws_order.length() {
+    let ws = ws_order[wi]
+    match by_ws.get(ws) {
+      Some(roots) => {
+        if roots.length() >= 2 {
+          sort_strings_asc(roots)
+          out.push((ws, roots))
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+pub fn RemoteManager::close_session_room(
+  self : RemoteManager,
+  workspace : String,
+  source_station : String,
+  source_session : String,
+  now_ms : Int64,
+) -> Bool {
+  let _ = self.cancel_session_tasks(workspace, source_station, source_session, now_ms)
+  let rid = remote_room_id_v2(workspace, source_station, source_session)
+  let room_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid])
+  self.evict_sync_entries_cache_prefix(room_dir)
+  match self.tombstone_dir(room_dir, now_ms) {
+    TombstoneOutcome::Renamed(tomb) => {
+      match self.rooms.get(rid) {
+        Some(r) => r.closed = true
+        None => ()
+      }
+      let _ = (self.fs.remove_dir_all)(tomb)
+      true
+    }
+    TombstoneOutcome::Missing => {
+      match self.rooms.get(rid) {
+        Some(r) => r.closed = true
+        None => ()
+      }
+      true
+    }
+    TombstoneOutcome::Failed => false
+  }
+}

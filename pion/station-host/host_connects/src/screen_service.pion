@@ -1,0 +1,178 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "station_sys"
+
+let SCREEN_SERVICE_NAME : String = "stillfail-screen-svc.exe"
+let SCREEN_SERVICE_TIMEOUT : Int = 120000
+
+struct ScreenServiceProbe {
+  binary : String
+  elevated : Bool
+  admin : Bool
+  sid : String
+  installed : Bool
+  running : Bool
+}
+
+struct ScreenServiceState {
+  probe : ScreenServiceProbe
+  queued : Bool
+  want : Bool
+  step : String
+  failed : String
+}
+
+pub struct ScreenService {
+  state : Mutex[ScreenServiceState]
+  commands : Channel[(Bool, Channel[Result[String,String]])]
+  notices : Mutex[Option[Channel[Bool]]]
+}
+
+fn ScreenService::new() -> ScreenService {
+  let probe = ScreenServiceProbe::{binary:"",elevated:false,admin:false,sid:"",installed:false,running:false}
+  ScreenService::{state:Mutex::new(ScreenServiceState::{probe,queued:false,want:false,step:"",failed:""}),commands:Channel::new(1),notices:Mutex::new(None)}
+}
+
+pub fn ScreenService::notify_overview(self : ScreenService, dirty : Channel[Bool]) -> Unit {
+  let _ = self.notices.lock()
+  self.notices.set(Some(dirty))
+  self.notices.unlock()
+}
+
+fn ScreenService::changed(self : ScreenService) -> Unit {
+  let notices = self.notices.lock()
+  self.notices.unlock()
+  if let Some(channel) = notices { let _ = channel.send(true) }
+}
+
+fn screen_service_view(state : ScreenServiceState, manages : Bool) -> base_codec::Json {
+  let p = state.probe
+  let fields = [
+    ("on",base_codec::json_bool(p.installed)),("running",base_codec::json_bool(p.running)),
+    ("canChange",base_codec::json_bool(p.binary != "" && (p.admin || p.elevated))),
+    ("available",base_codec::json_bool(p.binary != "")),("manage",base_codec::json_bool(manages)),
+  ]
+  if state.step != "" { fields.push(input_word("step",state.step)) }
+  if state.failed != "" { fields.push(input_word("failed",state.failed)) }
+  if state.step != "" || state.failed != "" { fields.push(("want",base_codec::json_bool(state.want))) }
+  base_codec::json_obj(fields)
+}
+
+pub fn ScreenService::view(self : ScreenService, manages : Bool) -> base_codec::Json {
+  let state = self.state.lock()
+  self.state.unlock()
+  screen_service_view(state,manages)
+}
+
+pub fn ScreenService::request(self : ScreenService, raw : String, manages : Bool, words : host_upkeep::Words) -> host_http::Reply {
+  if !manages { return screen_admin_error(403,words.tr("station.screenService.managersOnly",[])) }
+  let doc = match base_codec::json_parse(if raw == "" { "{}" } else { raw }) {
+    Ok(doc) => doc
+    Err(_) => return screen_admin_error(400,"invalid JSON")
+  }
+  let on = match base_codec::json_get(doc,"on") {
+    Some(Bool(x)) => x
+    _ => return screen_admin_error(400,"on is true or false")
+  }
+  let state = self.state.lock()
+  if state.queued {
+    self.state.unlock()
+    return screen_admin_error(409,words.tr("station.screenService.busy",[]))
+  }
+  self.state.set(ScreenServiceState::{..state,queued:true})
+  self.state.unlock()
+  let channel : Channel[Result[String,String]] = Channel::new(1)
+  if !(self.commands.send((on,channel))) { return screen_admin_error(503,"station stopping") }
+  match channel.recv() {
+    Some(Ok(body)) => host_http::Reply::{status:200,body}
+    Some(Err(key)) if key != "" => screen_admin_error(409,words.tr("station.screenService."+key,[]))
+    _ => screen_admin_error(503,"station stopping")
+  }
+}
+
+fn service_binary(w : World, app : String) -> String {
+  let given = env_get(w,"STILLFAIL_SCREEN_SVC").unwrap_or("")
+  for path in [given,app+"/station/"+SCREEN_SERVICE_NAME,app+"/native/screen/target/release/"+SCREEN_SERVICE_NAME] {
+    if path != "" && station_sys::stat_raw(path).is_some() { return path }
+  }
+  ""
+}
+
+fn service_ps(w : World, stop : host_runtime::CancelToken, script : String, timeout : Int) -> Result[String,String] {
+  let root = env_get(w,"SystemRoot").unwrap_or("")
+  if root == "" { return Err("Windows system directory is unavailable") }
+  let powershell = root+"/System32/WindowsPowerShell/v1.0/powershell.exe"
+  let command = base_codec::base64_encode(js_json::utf16le_bytes(js_json::utf16_units(script)))
+  host_upkeep::command(w,stop,[powershell,"-NoProfile","-NonInteractive","-EncodedCommand",command],timeout)
+}
+
+fn screen_service_probe(w : World, stop : host_runtime::CancelToken, app : String) -> ScreenServiceProbe {
+  let binary = service_binary(w,app)
+  let script = [
+    "$id = [Security.Principal.WindowsIdentity]::GetCurrent()",
+    "$e = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    "$a = [bool](& (Join-Path $env:SystemRoot 'System32\\whoami.exe') /groups /fo csv | Select-String -SimpleMatch 'S-1-5-32-544')",
+    "Write-Output ([string]$e + ' ' + [string]$a + ' ' + $id.User.Value)",
+  ].join("\r\n")
+  let identity = service_ps(w,stop,script,10000).unwrap_or("").trim().split(" ")
+  let sid = if identity.length() == 3 && identity[2].starts_with("S-1-5-") { identity[2] } else { "" }
+  let status = if binary == "" { "" } else { host_upkeep::command(w,stop,[binary,"status"],10000).unwrap_or("") }
+  let doc = match base_codec::json_parse(status) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+  let on = base_codec::json_get(doc,"installed") is Some(Bool(true))
+  let running = base_codec::json_get(doc,"running") is Some(Bool(true)) || base_codec::json_get(doc,"connected") is Some(Bool(true))
+  ScreenServiceProbe::{binary,installed:on,running,elevated:identity.length() == 3 && identity[0] == "True",admin:identity.length() == 3 && identity[1] == "True",sid}
+}
+
+fn ps_quoted(value : String) -> String { "'"+value.replace("'","''")+"'" }
+
+fn screen_service_script(binary : String, on : Bool, sid : String, elevate : Bool) -> String {
+  let args = if !on { "@('uninstall')" } else if sid == "" { "@('install')" } else { "@('install', '--user-sid', "+ps_quoted(sid)+")" }
+  let run = "  $p = Start-Process -FilePath "+ps_quoted(binary)+" -ArgumentList "+args+" -WindowStyle Hidden -PassThru -Wait"+(if elevate { " -Verb RunAs" } else { "" })+" -ErrorAction Stop"
+  ["try {",run,"  Write-Output $p.ExitCode","} catch {",
+    "  $e = $_.Exception; while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }",
+    "  if ($e -and $e.NativeErrorCode -eq 1223) { Write-Output 4 } else { Write-Output 5 }","}",
+  ].join("\r\n")
+}
+
+fn ScreenService::run(self : ScreenService, w : World, stop : host_runtime::CancelToken, app : String) -> Unit {
+  self.set_probe(screen_service_probe(w,stop,app),"")
+  while let Some((on,answer)) = self.commands.recv() {
+    if host_runtime::cancelled(stop) { let _ = answer.send(Err("")); continue }
+    let prior = self.state.lock()
+    let p = prior.probe
+    let refused = if p.binary == "" { "notAvailable" } else if !(p.admin || p.elevated) { "notAdmin" } else { "" }
+    if refused != "" {
+      self.state.set(ScreenServiceState::{..prior,queued:false})
+      self.state.unlock()
+      let _ = answer.send(Err(refused))
+      continue
+    }
+    let active = ScreenServiceState::{..prior,want:on,step:if p.elevated { "applying" } else { "asking" },failed:""}
+    self.state.set(active)
+    self.state.unlock()
+    let _ = answer.send(Ok(base_codec::json_stringify(screen_service_view(active,true))))
+    self.changed()
+    let started = clock_monotonic_us()
+    let result = service_ps(w,stop,screen_service_script(p.binary,on,p.sid,!p.elevated),SCREEN_SERVICE_TIMEOUT)
+    if host_runtime::cancelled(stop) { continue }
+    let timed_out = clock_monotonic_us()-started >= SCREEN_SERVICE_TIMEOUT.to_int64()*1000L
+    let after = screen_service_probe(w,stop,app)
+    let failed = match result {
+      Ok(raw) if raw.trim() == "4" => "declined"
+      Ok(raw) if raw.trim() == "0" && after.installed == on => ""
+      Err(_) if timed_out => "unanswered"
+      _ => "error"
+    }
+    self.set_probe(after,failed,done=true)
+  }
+}
+
+fn ScreenService::set_probe(self : ScreenService, probe : ScreenServiceProbe, failed : String, done : Bool = false) -> Unit {
+  let old = self.state.lock()
+  self.state.set(ScreenServiceState::{..old,probe,failed,step:"",queued:!done && old.queued})
+  self.state.unlock()
+  self.changed()
+}

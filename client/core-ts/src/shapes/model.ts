@@ -1,11 +1,22 @@
-// Models by what they are rather than how a provider spells them (the station reads them alike).
+// Models by what they are rather than how a provider spells them. What the station reads of them (a model id's shape)
+// is model-key.ts, which imports nothing: this file says worded names, so it carries the catalog with it.
+import { current, t } from "../i18n.ts";
+import { isDigits, key, splitDevinFusion } from "./model-key.ts";
+
+export * from "./model-key.ts";
 
 /// What a model's id says, worked out once per id: lists sort and name their models on every change they make (a
 /// station's card, its profiles' series), each comparison reading both ids again, much of what the core did on a phone
 /// (2026-10-19). Kept for as many ids as a workspace has, then started over.
+/// Names and series say words of the viewer's language, so what is kept is started over when it changes.
 function remembered<T>(of: (id: string) => T): (id: string) => T {
   const kept = new Map<string, T>();
+  let lang = current();
   return (id) => {
+    if (lang !== current()) {
+      kept.clear();
+      lang = current();
+    }
     let v = kept.get(id);
     if (v === undefined && !kept.has(id)) {
       if (kept.size >= 2048) kept.clear();
@@ -14,85 +25,6 @@ function remembered<T>(of: (id: string) => T): (id: string) => T {
     }
     return v as T;
   };
-}
-
-const isDigits = (s: string) => s.length > 0 && /^[0-9]+$/.test(s);
-const isAlpha = (s: string) => s.length > 0 && /^[A-Za-z]+$/.test(s);
-
-/// What a model is, however it is spelled: lower case, without its provider's prefix, region, version stamp or date.
-export function key(id: string): string {
-  const lower = id.trim().toLowerCase();
-  const at = lower.indexOf("[");
-  const [base, context] = at >= 0 ? [lower.slice(0, at), lower.slice(at)] : [lower, ""];
-  let m = base.split("/").pop() ?? base;
-  m = m.split("@")[0]!;
-  for (;;) {
-    const dot = m.indexOf(".");
-    if (dot < 0) break;
-    const head = m.slice(0, dot);
-    const rest = m.slice(dot + 1);
-    if (!isAlpha(head) || rest === "") break;
-    m = rest;
-  }
-  // Claude's version said with a dot (OpenRouter's anthropic/claude-opus-5.5) is Anthropic's claude-opus-5-5: apart,
-  // a session's model was found on no gateway account, and none took it on once its subscriptions ran out.
-  if (m.startsWith("claude-")) m = m.replace(/(\d)\.(?=\d)/g, "$1-");
-  const v = m.lastIndexOf("-v");
-  if (v >= 0 && stamp(m.slice(v + 2))) m = m.slice(0, v);
-  const parts = m.split("-");
-  const n = parts.length;
-  const digits = (s: string, k: number) => s.length === k && isDigits(s);
-  if (n > 1 && digits(parts[n - 1]!, 8)) m = parts.slice(0, n - 1).join("-");
-  else if (n > 3 && digits(parts[n - 3]!, 4) && digits(parts[n - 2]!, 2) && digits(parts[n - 1]!, 2)) m = parts.slice(0, n - 3).join("-");
-  if (m.startsWith("fusion-") && m.includes("-sidekick-")) {
-    const split = splitDevinFusion(m);
-    if (split !== null) m = split.model;
-  }
-  return m + context;
-}
-
-function stamp(s: string): boolean {
-  const colon = s.indexOf(":");
-  if (colon < 0) return false;
-  return isDigits(s.slice(0, colon)) && isDigits(s.slice(colon + 1));
-}
-
-/// Whether two spellings are one model.
-export function same(a: string, b: string): boolean {
-  return a === b || key(a) === key(b);
-}
-
-const AGY_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const DEVIN_LEVELS = ["low", "medium", "high", "xhigh", "max"];
-
-/// An Antigravity ACP tiered `modelId` (`gemini-4-carbon-high`, `claude-opus-5-5-medium`, `gpt-oss-120b-medium`) split
-/// into its base model and thinking level; null when `id` carries no trailing level.
-export function splitAgyTier(id: string): { model: string; effort: string } | null {
-  const trimmed = id.trim();
-  const effort = AGY_LEVELS.find((l) => trimmed.endsWith(`-${l}`) && trimmed.length > l.length + 1);
-  return effort === undefined ? null : { model: trimmed.slice(0, -effort.length - 1), effort };
-}
-
-/// A Devin Fusion model (`fusion-<lead>-sidekick-<side>` or legacy `fusion-<lead>-<effort>-sidekick-<side>`) split
-/// into its normalized `model` (`fusion-<lead>-sidekick-<side>`), `lead`, `side` and optional legacy `leadEffort`.
-export function splitDevinFusion(id: string): { model: string; lead: string; side: string; leadEffort: string | null } | null {
-  const trimmed = id.trim();
-  if (!trimmed.startsWith("fusion-")) return null;
-  const mark = "-sidekick-";
-  const at = trimmed.indexOf(mark, 7);
-  if (at <= 7 || at + mark.length >= trimmed.length) return null;
-  const rawLead = trimmed.slice(7, at);
-  const side = trimmed.slice(at + mark.length);
-  const leadEffort = DEVIN_LEVELS.find((l) => rawLead.endsWith(`-${l}`) && rawLead.length > l.length + 1) ?? null;
-  const lead = leadEffort === null ? rawLead : rawLead.slice(0, -leadEffort.length - 1);
-  return { model: `fusion-${lead}-sidekick-${side}`, lead, side, leadEffort };
-}
-
-/// A Devin Fusion lead id normalized by stripping any trailing thinking level (`gpt-6-sol-max` -> `gpt-6-sol`).
-export function devinFusionLead(lead: string): string {
-  const trimmed = lead.trim();
-  const eff = DEVIN_LEVELS.find((l) => trimmed.endsWith(`-${l}`) && trimmed.length > l.length + 1);
-  return eff === undefined ? trimmed : trimmed.slice(0, -eff.length - 1);
 }
 
 export const DEVIN_FUSION_LEADS: readonly string[] = [
@@ -129,21 +61,16 @@ export function devinFusionSidesFor(lead: string): readonly string[] | null {
   return DEVIN_FUSION_SIDES;
 }
 
-const SIDE_EFFORTS: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最高",
-};
+const SIDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const sideEffortName = (eff: string) => t(`core-views.model.side_effort.${eff}`);
 
 /// A Devin sidekick (`swe-2-medium`, `swe-2-flash-xhigh`, `glm-5-2`) formatted for a sidekick picker: `SWE-2 · 中`.
 export function sidekickName(side: string): string {
   const k = key(side);
-  const eff = Object.keys(SIDE_EFFORTS).find((l) => k.endsWith(`-${l}`) && k.length > l.length + 1);
+  const eff = SIDE_EFFORTS.find((l) => k.endsWith(`-${l}`) && k.length > l.length + 1);
   const core = eff === undefined ? k : k.slice(0, -eff.length - 1);
   const coreName = namedOf(core) ?? side;
-  return eff === undefined ? coreName : `${coreName} · ${SIDE_EFFORTS[eff]!}`;
+  return eff === undefined ? coreName : `${coreName} · ${sideEffortName(eff)}`;
 }
 
 /// A model as people call it: Opus 5.5, GPT-6 Astra, o4 Mini; one whose family is not known here reads as spelled.
@@ -171,7 +98,7 @@ function shortNameOf(id: string): string {
   if (base.startsWith("fusion-")) {
     const split = splitDevinFusion(base);
     if (split !== null) {
-      const sideEff = Object.keys(SIDE_EFFORTS).find((l) => split.side.endsWith(`-${l}`) && split.side.length > l.length + 1);
+      const sideEff = SIDE_EFFORTS.find((l) => split.side.endsWith(`-${l}`) && split.side.length > l.length + 1);
       const sideCore = sideEff === undefined ? split.side : split.side.slice(0, -sideEff.length - 1);
       return `${shortNameOf(split.lead)} + ${shortNameOf(sideCore)}`;
     }
@@ -233,7 +160,13 @@ function oSeries(first: string): boolean {
 }
 
 /// The series a model is of (Opus, Sol, GPT, o 系列, DeepSeek…); null when its family is not known here.
-export const family = remembered(familyOf);
+export function family(id: string): string | null {
+  const f = seriesOf(id);
+  return f === O_SERIES ? t("core-views.present.models_o_series") : f;
+}
+/// The series as family() says it, with o-series kept apart from its words so models sort the same in every language.
+const O_SERIES = "o series";
+const seriesOf = remembered(familyOf);
 function familyOf(id: string): string | null {
   const k = key(id);
   const rawBase = k.split("[")[0]!;
@@ -251,7 +184,7 @@ function familyOf(id: string): string | null {
     const f = words.slice(2).find((w) => ["sol", "astra", "luna"].includes(w.split(":")[0]!));
     if (f !== undefined) return word(f.split(":")[0]!);
   }
-  if (oSeries(first)) return "o 系列";
+  if (oSeries(first)) return O_SERIES;
   return word(first.replace(/[0-9.]+$/, ""));
 }
 
@@ -274,7 +207,7 @@ export function compareOrder(a: string, b: string): number {
 
 const orderKey = remembered(orderKeyOf);
 function orderKeyOf(id: string): Readonly<{ rank: number; family: string; version: readonly number[]; key: string }> {
-  const f = family(id);
+  const f = seriesOf(id);
   const rank = f === null ? CLAUDE.length + 1 : (() => {
     const i = CLAUDE.indexOf(f.toLowerCase());
     return i >= 0 ? i : CLAUDE.length;
@@ -292,10 +225,10 @@ function namedOf(base: string): string | null {
     const split = splitDevinFusion(base);
     if (split !== null) {
       const leadName = namedOf(split.lead) ?? split.lead;
-      const sideEff = Object.keys(SIDE_EFFORTS).find((l) => split.side.endsWith(`-${l}`) && split.side.length > l.length + 1);
+      const sideEff = SIDE_EFFORTS.find((l) => split.side.endsWith(`-${l}`) && split.side.length > l.length + 1);
       const sideCore = sideEff === undefined ? split.side : split.side.slice(0, -sideEff.length - 1);
       const sideName = namedOf(sideCore) ?? sideCore;
-      const sideDisplay = sideEff === undefined ? sideName : `${sideName} (${SIDE_EFFORTS[sideEff]!})`;
+      const sideDisplay = sideEff === undefined ? sideName : `${sideName} (${sideEffortName(sideEff)})`;
       return `${leadName} + ${sideDisplay}`;
     }
   }

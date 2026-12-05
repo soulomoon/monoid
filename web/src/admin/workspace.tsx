@@ -9,10 +9,10 @@ import { stamp } from "../api.ts";
 import type { Account } from "../cloud/accounts.ts";
 import { admin, useAction } from "../cloud/api.ts";
 import { Avatar } from "../cloud/gate.tsx";
-import { Button, Confirm, CopyCommand, Dialog, Field, ICON, IconButton, Segmented, StatusDot, Time, ErrorLine, TextInput } from "../ui.tsx";
+import { Button, Confirm, CopyCommand, Dialog, Field, ICON, IconButton, Segmented, StatusDot, SwitchRow, Time, ErrorLine, TextInput } from "../ui.tsx";
 import * as shellCss from "../styles/shell.css.ts";
 import { t } from "../i18n.ts";
-import { STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
+import { RIGS_PER_WORKSPACE, STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import * as css from "./console.css.ts";
 import { Detail, Failed, PATH, SAMPLE_WORKSPACE, useKept } from "./shared.tsx";
 import type { Machine, WorkspacePage } from "./types.ts";
@@ -48,6 +48,7 @@ function WorkspaceShown({ account, id, close, w, bones = false }: { account: Acc
   const [unadding, setUnadding] = useState<string | null>(null);
   const remove = useAction(() => admin.deleteWorkspace(account.sub, id), () => toast(t("web-pages.settings.workspace.deleted")));
   const unadd = useAction((email: string) => admin.removeAdded(account.sub, id, email), () => toast(t("web-pages.admin.ws.addedRemoved")));
+  const setHub = useAction((enabled: boolean) => admin.workspaceSetHub(account.sub, id, enabled), (_r, enabled) => toast(t(enabled ? "web-pages.admin.ws.hubOn" : "web-pages.admin.ws.hubOff")));
   const rigs = w.rigs ?? [];
   return (
     <Detail close={close} bones={bones} head={<>
@@ -59,7 +60,12 @@ function WorkspaceShown({ account, id, close, w, bones = false }: { account: Acc
         {w.plan && <><dt>{t("web-pages.admin.ws.plan")}</dt><dd>{w.plan}</dd></>}
         <dt>{t("web-pages.admin.ws.people")}</dt><dd>{w.people}</dd>
         {w.stationCount !== undefined && <><dt>Station</dt><dd>{w.stationCount}</dd></>}
+        {w.rigCount !== undefined && <><dt>Rig</dt><dd>{w.rigCount}</dd></>}
       </dl>
+      {w.hubEnabled !== undefined && (
+        <SwitchRow compact title={t("web-pages.admin.ws.hub")} description={t("web-pages.admin.ws.hubHint")} label={t("web-pages.admin.ws.hub")}
+          checked={setHub.busy ? Boolean(setHub.arg) : w.hubEnabled} disabled={setHub.busy} onChange={(on) => setHub.run(on)} />
+      )}
       <div className={css.group}>{t("web-pages.admin.ws.members", { n: w.members.length })}</div>
       {w.members.map((m) => (
         <Link key={m.id} className={css.line} to={`${PATH.users}/${encodeURIComponent(m.id)}`}>
@@ -117,7 +123,7 @@ function WorkspaceShown({ account, id, close, w, bones = false }: { account: Acc
 }
 
 /** Emails as typed: split at commas, semicolons and spaces. */
-const emailsIn = (text: string) => text.split(/[\s,，;；]+/).filter(Boolean);
+const emailsIn = (text: string) => text.split(/[\s,，;；]+/).filter(Boolean); // non-ui: split input emails on ASCII and fullwidth commas/semicolons
 
 /** Whole numbers from 1 to the most the cloud takes (directory.ts LIMITS_MAX), or null. */
 const limit = (text: string, max: number): number | null => (/^[0-9]{1,4}$/.test(text.trim()) && Number(text) >= 1 && Number(text) <= max ? Number(text) : null);
@@ -132,6 +138,9 @@ function LimitFields({ members, setMembers, submit }: { members: string; setMemb
       </Field>
       <Field label={t("web-pages.admin.ws.stationLimit")} htmlFor="limit-stations" hint={t("web-pages.admin.ws.stationFixed", { n: STATIONS_PER_WORKSPACE })}>
         <TextInput id="limit-stations" value={STATIONS_PER_WORKSPACE} readOnly />
+      </Field>
+      <Field label={t("web-pages.admin.ws.rigLimit")} htmlFor="limit-rigs" hint={t("web-pages.admin.ws.rigFixed", { n: RIGS_PER_WORKSPACE })}>
+        <TextInput id="limit-rigs" value={RIGS_PER_WORKSPACE} readOnly />
       </Field>
     </>
   );
@@ -154,7 +163,7 @@ export function NewWorkspaceDialog({ account, search, onClose }: { account: Acco
   const ready = name.trim() !== "" && emails.length > 0 && cap !== null && !create.busy;
   const submit = () => { if (ready) create.run(); };
   return (
-    <Dialog open onClose={onClose} title={t("web-pages.admin.ws.new")} description={t("web-pages.admin.ws.newLead")}
+    <Dialog open onClose={onClose} title={t("web-pages.admin.ws.new")} description={t("web-pages.admin.ws.newLead", { stations: STATIONS_PER_WORKSPACE, rigs: RIGS_PER_WORKSPACE })}
       footer={<>
         <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
         <Button variant="primary" busy={create.busy} disabled={!ready} onClick={submit}>{t("web-pages.admin.ws.create")}</Button>

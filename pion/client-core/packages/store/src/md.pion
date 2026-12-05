@@ -7,7 +7,7 @@ import "base_codec"
 import "sql"
 
 /// Markdown reading version (markdown.ts `MD_READING`).
-pub fn md_reading() -> Int { 14 }
+pub fn md_reading() -> Int { 15 }
 
 /// Earliest drawable reading version (markdown.ts `MD_DRAWABLE_FROM`).
 pub fn md_drawable_from() -> Int { 1 }
@@ -129,6 +129,14 @@ pub fn sql_md_many_head() -> String {
   "SELECT key, used, json FROM md_kept WHERE station = ? AND key IN ("
 }
 
+/// How many keys one statement of `MdStore::has_many` looks for (`kept-cache.ts` `MD_MANY`).
+pub let MD_MANY : Int = 200
+
+/// Which of a JSON list of keys are kept for a station, of the keys alone (`kept-cache.ts` `hasMdMany`).
+pub fn sql_md_has_many() -> String {
+  "SELECT m.key FROM json_each(?) AS k CROSS JOIN md_kept AS m WHERE m.station = ? AND m.key = k.value"
+}
+
 pub fn sql_opened() -> String {
   "SELECT opened FROM log_use WHERE kind = ? AND station = ? AND id = ?"
 }
@@ -184,6 +192,17 @@ struct LogUsePending {
   at : Int64
 }
 
+/// Account-level shared byte budget across all per-station `MdStore`s of one DB.
+/// Holds pure data only (no back-references to `MdStore`) to avoid RC reference cycles.
+pub struct MdBudget {
+  mut size : Option[Int]
+  evicted : Map[String, Array[String]]
+}
+
+pub fn MdBudget::new() -> MdBudget {
+  MdBudget::{ size: None, evicted: Map::new() }
+}
+
 pub struct MdStore {
   pub mut db : sql::Sql
   pub mut station : String
@@ -196,7 +215,8 @@ pub struct MdStore {
   uses : Map[String, LogUsePending]
   mut use_order : Array[String]
   mut kept_there : Bool
-  mut size : Option[Int]
+  budget : MdBudget
+  pub on_stale : Option[(String, Int, String, String, String) -> Unit]
   later_fn : () -> Unit
   mut asked_later : Bool
 }
@@ -205,7 +225,13 @@ pub fn MdStore::new(
   db : sql::Sql,
   station : String,
   later : () -> Unit = fn() -> Unit {},
+  budget : Option[MdBudget] = None,
+  on_stale : Option[(String, Int, String, String, String) -> Unit] = None,
 ) -> MdStore {
+  let b = match budget {
+    Some(existing) => existing
+    None => MdBudget::new()
+  }
   MdStore::{
     db: db,
     station: station,
@@ -218,10 +244,148 @@ pub fn MdStore::new(
     uses: Map::new(),
     use_order: [],
     kept_there: true,
-    size: None,
+    budget: b,
+    on_stale,
     later_fn: later,
     asked_later: false,
   }
+}
+
+/// Account-level single-source-of-truth registry of per-station `MdStore` instances sharing
+/// one SQLite handle and one 32 MiB `md_kept` byte budget.
+pub struct MdStores {
+  pub mut db : sql::Sql
+  budget : MdBudget
+  stores : Map[String, MdStore]
+  pub default_store : MdStore
+}
+
+pub fn MdStores::new(
+  db : sql::Sql,
+  default_station : String,
+  later : () -> Unit = fn() -> Unit {},
+  on_stale : Option[(String, Int, String, String, String) -> Unit] = None,
+) -> MdStores {
+  let budget = MdBudget::new()
+  let default_store = MdStore::new(db, default_station, later=later, budget=Some(budget), on_stale=on_stale)
+  let stores : Map[String, MdStore] = Map::new()
+  stores.set(default_station, default_store)
+  MdStores::{ db, budget, stores, default_store }
+}
+
+pub fn MdStores::from_default(db : sql::Sql, default_store : MdStore) -> MdStores {
+  let stores : Map[String, MdStore] = Map::new()
+  stores.set(default_store.station, default_store)
+  MdStores::{ db, budget: default_store.budget, stores, default_store }
+}
+
+/// Return the canonical `MdStore` for `station` (reusing `default_store` for empty or default station).
+pub fn MdStores::for_station(self : MdStores, station : String) -> MdStore {
+  if station.length() == 0 || station == self.default_store.station {
+    return self.default_store
+  }
+  match self.stores.get(station) {
+    Some(ms) => ms
+    None => {
+      let ms = MdStore::new(self.db, station, budget=Some(self.budget), on_stale=self.default_store.on_stale)
+      self.stores.set(station, ms)
+      ms
+    }
+  }
+}
+
+/// Flush pending `md_kept` / `log_use` writes across every registered station `MdStore`.
+pub fn MdStores::flush_all(self : MdStores) -> Unit {
+  let _ = self.default_store.flush_turn()
+  let ks = self.stores.keys()
+  for i in 0..<ks.length() {
+    let st = ks[i]
+    if st == self.default_store.station {
+      continue
+    }
+    match self.stores.get(st) {
+      Some(ms) => { let _ = ms.flush_turn() }
+      None => ()
+    }
+  }
+}
+
+/// Clear all in-memory caches and drop non-default station stores (account switch / sign-out).
+pub fn MdStores::clear_all(self : MdStores) -> Unit {
+  let ks = self.stores.keys()
+  for i in 0..<ks.length() {
+    match self.stores.get(ks[i]) {
+      Some(ms) => ms.clear()
+      None => ()
+    }
+  }
+  self.default_store.clear()
+  self.stores.clear()
+  self.stores.set(self.default_store.station, self.default_store)
+  self.budget.size = None
+  self.budget.evicted.clear()
+}
+
+/// Clear in-memory caches for one station and invalidate the shared byte counter (e.g. `cache.clear`).
+pub fn MdStores::clear_station(self : MdStores, station : String) -> Unit {
+  if station.length() == 0 || station == self.default_store.station {
+    self.default_store.clear()
+  }
+  match self.stores.get(station) {
+    Some(ms) => ms.clear()
+    None => ()
+  }
+  self.budget.size = None
+  self.budget.evicted.remove(station)
+}
+
+/// Drop caches for a list of stations (workspace drop).
+pub fn MdStores::drop_stations(self : MdStores, stations : Array[String]) -> Unit {
+  self.default_store.clear()
+  for i in 0..<stations.length() {
+    let st = stations[i]
+    match self.stores.get(st) {
+      Some(ms) => {
+        ms.clear()
+        if st != self.default_store.station {
+          self.stores.remove(st)
+        }
+      }
+      None => ()
+    }
+    self.budget.evicted.remove(st)
+  }
+  self.budget.size = None
+}
+
+/// Atomically switch the backing SQLite handle across the registry.
+pub fn MdStores::switch_db(self : MdStores, new_db : sql::Sql) -> Unit {
+  self.clear_all()
+  self.db = new_db
+  self.default_store.switch_db(new_db)
+  self.stores.set(self.default_store.station, self.default_store)
+}
+
+/// Rebind the default station key across the registry.
+pub fn MdStores::set_default_station(self : MdStores, new_station : String) -> Unit {
+  let old = self.default_store.station
+  self.stores.remove(old)
+  self.budget.evicted.remove(old)
+  self.default_store.set_station(new_station)
+  self.stores.set(new_station, self.default_store)
+  self.budget.size = None
+}
+
+/// Number of extra (non-default) station stores currently registered.
+pub fn MdStores::extra_count(self : MdStores) -> Int {
+  let ks = self.stores.keys()
+  let mut n = 0
+  for i in 0..<ks.length() {
+    if ks[i] != self.default_store.station {
+      n += 1
+    }
+  }
+  n
 }
 
 fn MdStore::pending_now(self : MdStore) -> Unit {
@@ -237,6 +401,22 @@ pub fn MdStore::pending(self : MdStore) -> Bool {
   self.put_order.length() > 0 || self.touch_order.length() > 0 || self.use_order.length() > 0
 }
 
+/// Apply any cross-station LRU evictions recorded for `self.station` on the shared `MdBudget`.
+fn MdStore::drain_evicted(self : MdStore) -> Unit {
+  if self.budget.evicted.length() == 0 {
+    return
+  }
+  match self.budget.evicted.get(self.station) {
+    Some(keys) => {
+      for i in 0..<keys.length() {
+        self.read.remove(keys[i])
+      }
+      self.budget.evicted.remove(self.station)
+    }
+    None => ()
+  }
+}
+
 /// Clear all in-memory read caches and pending write queues (`drop_workspace` / DB switch).
 pub fn MdStore::clear(self : MdStore) -> Unit {
   self.read.clear()
@@ -247,7 +427,8 @@ pub fn MdStore::clear(self : MdStore) -> Unit {
   self.opened_at.clear()
   self.uses.clear()
   self.use_order.clear()
-  self.size = None
+  self.budget.size = None
+  self.budget.evicted.remove(self.station)
   self.asked_later = false
 }
 
@@ -312,6 +493,7 @@ fn MdStore::kept_many(self : MdStore, keys : Array[String]) -> Map[String, Kept]
 
 /// Preload trees for `keys` in a single chunked statement (and one more for older readings if any miss).
 pub fn MdStore::preload(self : MdStore, keys : Array[String], older : Bool = true) -> Unit {
+  self.drain_evicted()
   let rest : Array[String] = []
   for i in 0..<keys.length() {
     let k = keys[i]
@@ -354,6 +536,7 @@ pub fn MdStore::preload(self : MdStore, keys : Array[String], older : Bool = tru
 }
 
 pub fn MdStore::has(self : MdStore, key : String) -> Bool {
+  self.drain_evicted()
   if self.puts.get(key).is_some() {
     return true
   }
@@ -367,8 +550,66 @@ pub fn MdStore::has(self : MdStore, key : String) -> Bool {
   }
 }
 
+/// Which of `keys` are kept here (`data.ts` `mdStore`'s `hasMany`, `kept-cache.ts` `hasMdMany`): those put and not
+/// written yet, those read already as they were read, the rest in one statement for each `MD_MANY` of them, read-only,
+/// of their keys alone (no tree read, nothing remembered of them); a statement that fails says none of them, and
+/// none here again (`#mdKept = false`).
+pub fn MdStore::has_many(self : MdStore, keys : Array[String]) -> Map[String, Bool] {
+  self.drain_evicted()
+  let out : Map[String, Bool] = Map::new()
+  let rest : Array[String] = []
+  for k in keys {
+    if self.puts.get(k).is_some() {
+      out.set(k, true)
+    } else {
+      match self.read.get(k) {
+        Some(found) => if found.is_some() { out.set(k, true) }
+        None => rest.push(k)
+      }
+    }
+  }
+  if rest.length() == 0 || !self.kept_there {
+    return out
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let unique : Array[String] = []
+  for k in rest {
+    if seen.get(k).is_none() {
+      seen.set(k, true)
+      unique.push(k)
+    }
+  }
+  let found : Array[String] = []
+  let mut i = 0
+  while i < unique.length() {
+    let end = if i + MD_MANY < unique.length() { i + MD_MANY } else { unique.length() }
+    let some : Array[base_codec::Json] = []
+    for j in i..<end {
+      some.push(base_codec::json_str(unique[j]))
+    }
+    let list = base_codec::json_stringify(base_codec::json_arr(some))
+    match self.db.all(sql_md_has_many(), params=[base_codec::json_str(list), base_codec::json_str(self.station)]) {
+      sql::SqlResult::Err(_) => {
+        self.kept_there = false
+        return out
+      }
+      sql::SqlResult::Ok(rows) => {
+        for r in rows {
+          found.push(sql::col_text(r, 0))
+        }
+      }
+    }
+    i = end
+  }
+  for k in found {
+    out.set(k, true)
+  }
+  out
+}
+
 pub fn MdStore::older_kept(self : MdStore, key : String) -> Option[String] {
   let cand = older_md_keys(key)
+  self.preload(cand, older=false)
   for i in 0..<cand.length() {
     let o = cand[i]
     if self.has(o) {
@@ -379,6 +620,7 @@ pub fn MdStore::older_kept(self : MdStore, key : String) -> Option[String] {
 }
 
 pub fn MdStore::get(self : MdStore, key : String, now : Int64) -> Option[String] {
+  self.drain_evicted()
   match self.puts.get(key) {
     Some(p) => return Some(p.json)
     None => ()
@@ -483,6 +725,7 @@ fn read_size_of(b : sql::Burst, station : base_codec::Json, key : String) -> sql
 
 /// Flush all pending `log_use`, touch, and `md_kept` writes in a single `Burst` transaction.
 pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) -> sql::SqlResult[Bool] {
+  self.drain_evicted()
   self.asked_later = false
   if !self.pending() {
     return sql::SqlResult::Ok(false)
@@ -570,7 +813,7 @@ pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) ->
     if puts.length() == 0 {
       return sql::SqlResult::Ok(())
     }
-    let mut size = match self.size {
+    let mut size = match self.budget.size {
       Some(s) => s
       None =>
       match b.all(sql_md_total()) {
@@ -630,12 +873,19 @@ pub fn MdStore::flush_turn(self : MdStore, burst : Option[sql::Burst] = None) ->
           sql::SqlResult::Ok(_) => ()
         }
         size -= sql::col_int(r, 2)
-        if sql::col_text(r, 0) == self.station {
-          self.read.remove(sql::col_text(r, 1))
+        let ev_st = sql::col_text(r, 0)
+        let ev_key = sql::col_text(r, 1)
+        if ev_st == self.station {
+          self.read.remove(ev_key)
+        } else {
+          match self.budget.evicted.get(ev_st) {
+            Some(xs) => xs.push(ev_key)
+            None => self.budget.evicted.set(ev_st, [ev_key])
+          }
         }
       }
     }
-    self.size = Some(size)
+    self.budget.size = Some(size)
     sql::SqlResult::Ok(())
   })
   match res {

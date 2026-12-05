@@ -180,7 +180,7 @@ export class Requests {
   readonly #chatParts: FileRanges<{ type: string; total: number }>;
   readonly #driveParts: FileRanges<{ type: string; total: number; mtime: number | null }>;
   /// Told of a station that answered a request whole and well (2xx): it is reached, whatever its stream found.
-  onAnswered: (station: StationAddr) => void = () => {};
+  onAnswered: (station: StationAddr, requests?: number, bytes?: number) => void = () => {};
   /// Told of a station's answer that the chat asked of went to another station (`409 {error, moved}`: station/src/api/
   /// routes/hub.ts `Moved`), before the request fails (`chat_moved`), so what fails of it is aimed there (views/moved.ts).
   onMoved: (station: StationAddr, moved: unknown) => void = () => {};
@@ -297,7 +297,8 @@ export class Requests {
             if (json && parsed === undefined && reply.status >= 200 && reply.status < 300 && reply.status !== 204 && reply.status !== 205) {
               return yield* Effect.fail(new CoreError("bad_response", t("station.core.invalidReply")));
             }
-            if (reply.status >= 200 && reply.status < 300) this.onAnswered(station);
+            // (unchanged, 304, is an answer too: the station is there)
+            if ((reply.status >= 200 && reply.status < 300) || reply.status === 304) this.onAnswered(station, 1, came);
             return { status: reply.status, headers: reply.headers, body: bytes, ...(json ? { json: parsed } : {}) };
           }).pipe(
             Effect.onInterrupt(() =>
@@ -326,15 +327,27 @@ export class Requests {
 
   /// A JSON request; a non-2xx answer is an error. `noHedge`: kept current in the background, never asked twice at once
   /// (NO_HEDGE).
-  call(station: StationAddr, method: string, path: string, body: unknown, options: { quiet?: boolean; ctx?: SpanContext | null; headers?: [string, string][]; noHedge?: boolean; guard?: () => boolean } = {}): Effect.Effect<unknown, CoreError> {
+  /// `held`: what the station answered this read with last and its tag (`etag`), asked again only if changed
+  /// (`if-none-match`): unchanged (304, no body), it is that answer again. `tagged`: told the tag of what it answers (none
+  /// from a station from before tags, which answers whole every time).
+  call(station: StationAddr, method: string, path: string, body: unknown, options: { quiet?: boolean; ctx?: SpanContext | null; headers?: [string, string][]; noHedge?: boolean; guard?: () => boolean; held?: { tag: string; answer: unknown } | null; tagged?: (tag: string | null) => void } = {}): Effect.Effect<unknown, CoreError> {
     const bytes = body === undefined || body === null ? empty : toJsonBytes(body);
     const headers: [string, string][] = body === undefined || body === null ? [] : [["content-type", "application/json"]];
     if (options.headers) headers.push(...options.headers);
     if (options.noHedge) headers.push([NO_HEDGE, "1"]);
+    const held = options.held ?? null;
+    if (held !== null) headers.push(["if-none-match", held.tag]);
     return Effect.flatMap(this.exchange(station, method, path, headers, bytes, options.quiet ?? false, options.ctx ?? null, undefined, undefined, undefined, undefined, true, false, options.guard), (r) => {
+      if (r.status === 304 && held !== null) {
+        options.tagged?.(held.tag);
+        return Effect.succeed(held.answer);
+      }
       // Parsed inside the exchange: invalid JSON also fails its request span.
       const data = r.json === undefined ? {} : r.json;
-      if (r.status >= 200 && r.status < 300) return Effect.succeed(data as unknown);
+      if (r.status >= 200 && r.status < 300) {
+        options.tagged?.(headerOf(r.headers, "etag") ?? null);
+        return Effect.succeed(data as unknown);
+      }
       const error = httpError(r.status, data);
       if (r.status === 409 && isObject(get(data, "moved"))) {
         this.onMoved(station, get(data, "moved"));
@@ -414,7 +427,7 @@ export class Requests {
             span.set("http.response.body.size", came);
             if (recording(this.#core.host)) recordInbound(this.#core.host, `${stationTag(station.toString())} req:/batch`, loaded || came, gets.length);
             if (index !== gets.length) return yield* Effect.fail(bad());
-            this.onAnswered(station);
+            this.onAnswered(station, gets.length, came);
             return out;
           }),
         );

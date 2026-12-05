@@ -3,24 +3,52 @@
 // is the request's: a `lang` it names, else its Accept-Language; Chinese when it says neither (as before there were
 // languages).
 import zhCommon from "../../client/i18n/catalog/zh/common.json" with { type: "json" };
+import zhTwCommon from "../../client/i18n/catalog/zh-TW/common.json" with { type: "json" };
 import enCommon from "../../client/i18n/catalog/en/common.json" with { type: "json" };
+import jaCommon from "../../client/i18n/catalog/ja/common.json" with { type: "json" };
+import koCommon from "../../client/i18n/catalog/ko/common.json" with { type: "json" };
 import zhCloud from "../../client/i18n/catalog/zh/cloud.json" with { type: "json" };
+import zhTwCloud from "../../client/i18n/catalog/zh-TW/cloud.json" with { type: "json" };
 import enCloud from "../../client/i18n/catalog/en/cloud.json" with { type: "json" };
+import jaCloud from "../../client/i18n/catalog/ja/cloud.json" with { type: "json" };
+import koCloud from "../../client/i18n/catalog/ko/cloud.json" with { type: "json" };
 import { branded, productOf, STILLFAIL, type Product } from "../../client/i18n/brand.ts";
 import { productHere } from "./here.ts";
 
-export type Lang = "zh" | "en";
+export const LANGS = ["zh", "zh-TW", "en", "ja", "ko"] as const;
+export type Lang = (typeof LANGS)[number];
 type Words = Record<string, string | { one?: string; other: string }>;
 
 const CATALOG: Record<Lang, Words> = {
   zh: { ...zhCommon, ...zhCloud } as Words,
+  "zh-TW": { ...zhTwCommon, ...zhTwCloud } as Words,
   en: { ...enCommon, ...enCloud } as Words,
+  ja: { ...jaCommon, ...jaCloud } as Words,
+  ko: { ...koCommon, ...koCloud } as Words,
 };
 
-/** Chinese for Chinese, English for any other; Chinese when nothing is said (as the core decides, i18n/src/lib.rs). */
+export function isLang(v: unknown): v is Lang {
+  return typeof v === "string" && (LANGS as readonly string[]).includes(v);
+}
+
+export function htmlLang(lang: Lang): string {
+  return lang === "zh" ? "zh-CN" : lang;
+}
+
+export function legalPrefix(lang: Lang): string {
+  return lang === "zh" || lang === "zh-TW" ? "" : "en/";
+}
+
+/** Traditional Chinese for zh-Hant/TW/HK/MO, Simplified Chinese for other Chinese or empty, Japanese for ja, Korean for ko, English for any other. */
 export function langOf(locale: string | undefined | null): Lang {
-  const l = (locale ?? "").trim().toLowerCase();
-  return !l || l.startsWith("zh") ? "zh" : "en";
+  const l = (locale ?? "").trim().toLowerCase().replaceAll("_", "-");
+  if (!l) return "zh";
+  if (l.startsWith("zh-hans")) return "zh";
+  if (l.startsWith("zh-hant") || l === "zh-tw" || l === "zh-hk" || l === "zh-mo" || l.startsWith("zh-tw-") || l.startsWith("zh-hk-") || l.startsWith("zh-mo-")) return "zh-TW";
+  if (l.startsWith("zh")) return "zh";
+  if (l === "ja" || l.startsWith("ja-")) return "ja";
+  if (l === "ko" || l.startsWith("ko-")) return "ko";
+  return "en";
 }
 
 /** The language a request is answered in: its `?lang=`, else its Accept-Language (the first named; `*` names none). */
@@ -47,7 +75,8 @@ export function cloudProduct(): Product {
 
 /** The words for `key` in a language, with `args` put in for `{name}`; `n` chooses between `one` and `other`. */
 export function tr(language: Lang, key: string, args?: Args): string {
-  const found = CATALOG[language][key] ?? CATALOG.zh[key];
+  const fallback = language === "ja" || language === "ko" ? (CATALOG.en[key] ?? CATALOG.zh[key]) : CATALOG.zh[key];
+  const found = CATALOG[language][key] ?? fallback;
   let text: string;
   if (found === undefined) text = key;
   else if (typeof found === "string") text = found;
@@ -68,5 +97,5 @@ export function browserWords(key: string, args: Record<string, string> = {}): st
       .map((part, i) => (i % 2 ? (part in args ? `(${args[part]})` : JSON.stringify(`{${part}}`)) : JSON.stringify(part)))
       .filter((part) => part !== '""')
       .join(" + ") || '""';
-  return `(/^zh/i.test(navigator.language || "zh") ? ${said("zh")} : ${said("en")})`;
+  return `((function(l){l=(l||"zh").toLowerCase();return /^zh[-_](tw|hk|mo|hant)/i.test(l)?${said("zh-TW")}:/^zh/.test(l)?${said("zh")}:/^ja/.test(l)?${said("ja")}:/^ko/.test(l)?${said("ko")}:${said("en")}})(navigator.language))`;
 }

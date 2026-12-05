@@ -44,8 +44,15 @@ static void sth_cond_wait(sth_cond_t *c, sth_lock_t *l) { SleepConditionVariable
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
 #include <crt_externs.h>
 #include <mach/mach.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #endif
 typedef pthread_mutex_t sth_lock_t;
 typedef pthread_cond_t sth_cond_t;
@@ -133,6 +140,13 @@ static void ensure_queue_init(void) {}
 
 static sth_event_t *g_head = NULL;
 static sth_event_t *g_tail = NULL;
+// The side lane: shell completions whose id is in [g_side_lo, g_side_hi] (none while lo > hi), waited on apart
+// (`sth_wait_side`) by a thread of their own, so one that waits on the main queue never holds them up and its
+// stdin and system-event byte limits stay as they are. Shell completions only.
+static sth_event_t *g_side_head = NULL;
+static sth_event_t *g_side_tail = NULL;
+static int64_t g_side_lo = 1;
+static int64_t g_side_hi = 0;
 static size_t g_stdin_queued = 0;
 static size_t g_stdin_peak = 0;
 static size_t g_stdin_waiters = 0;
@@ -174,7 +188,18 @@ static void enqueue_locked(sth_event_t *e) {
         g_head = e;
     }
     g_tail = e;
-    sth_signal(&g_queue_cond);
+    // (a waiter on either lane may be asleep on the one condition: each looks at its own lane)
+    sth_broadcast(&g_queue_cond);
+}
+
+static void enqueue_side_locked(sth_event_t *e) {
+    if (g_side_tail != NULL) {
+        g_side_tail->next = e;
+    } else {
+        g_side_head = e;
+    }
+    g_side_tail = e;
+    sth_broadcast(&g_queue_cond);
 }
 
 static void free_events(sth_event_t *list) {
@@ -252,7 +277,32 @@ static void shell_completed(
         free(e);
         return;
     }
-    enqueue_locked(e);
+    if ((int64_t)id >= g_side_lo && (int64_t)id <= g_side_hi) {
+        enqueue_side_locked(e);
+    } else {
+        enqueue_locked(e);
+    }
+    sth_unlock(&g_lock);
+}
+
+void sth_set_side_range(int64_t lo, int64_t hi) {
+    ensure_queue_init();
+    sth_lock(&g_lock);
+    g_side_lo = lo;
+    g_side_hi = hi;
+    // (what the side lane held when it is closed goes on the main queue, in order: never lost)
+    if (lo > hi && g_side_head != NULL) {
+        sth_event_t *e = g_side_head;
+        g_side_head = NULL;
+        g_side_tail = NULL;
+        while (e != NULL) {
+            sth_event_t *next = e->next;
+            e->next = NULL;
+            enqueue_locked(e);
+            e = next;
+        }
+    }
+    sth_broadcast(&g_queue_cond);
     sth_unlock(&g_lock);
 }
 
@@ -508,6 +558,13 @@ static sth_event_t *drop_shell_events_locked(void) {
         cur = next;
     }
     g_tail = prev;
+    while (g_side_head != NULL) {
+        sth_event_t *next = g_side_head->next;
+        g_side_head->next = dropped;
+        dropped = g_side_head;
+        g_side_head = next;
+    }
+    g_side_tail = NULL;
     return dropped;
 }
 
@@ -622,22 +679,26 @@ int32_t sth_shell_active(void) {
     return active;
 }
 
-void *sth_wait(int64_t ms, int64_t *out_len) {
+static void *wait_lane(int side, int64_t ms, int64_t *out_len) {
+    sth_event_t **head = side ? &g_side_head : &g_head;
+    sth_event_t **tail = side ? &g_side_tail : &g_tail;
     ensure_queue_init();
     sth_lock(&g_lock);
     uint64_t stop_gen = g_stop_gen;
-    if (g_head == NULL && ms != 0) {
-        g_queue_waiters += 1;
-        sth_broadcast(&g_test_waiter_cond);
+    if (*head == NULL && ms != 0) {
+        if (!side) {
+            g_queue_waiters += 1;
+            sth_broadcast(&g_test_waiter_cond);
+        }
 #ifdef _WIN32
         if (ms < 0) {
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 SleepConditionVariableSRW(&g_queue_cond, &g_lock, INFINITE, 0);
             }
         } else {
             int64_t capped = ms > 86400000LL ? 86400000LL : ms;
             int64_t deadline = sth_now_ms() + capped;
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 int64_t left = deadline - sth_now_ms();
                 if (left <= 0) {
                     break;
@@ -649,13 +710,13 @@ void *sth_wait(int64_t ms, int64_t *out_len) {
         }
 #elif defined(__APPLE__)
         if (ms < 0) {
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 pthread_cond_wait(&g_queue_cond, &g_lock);
             }
         } else {
             int64_t capped = ms > 86400000LL ? 86400000LL : ms;
             int64_t deadline = sth_now_ms() + capped;
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 int64_t left = deadline - sth_now_ms();
                 if (left <= 0) {
                     break;
@@ -670,7 +731,7 @@ void *sth_wait(int64_t ms, int64_t *out_len) {
         }
 #else
         if (ms < 0) {
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 pthread_cond_wait(&g_queue_cond, &g_lock);
             }
         } else {
@@ -683,22 +744,24 @@ void *sth_wait(int64_t ms, int64_t *out_len) {
                 at.tv_sec += 1;
                 at.tv_nsec -= 1000000000L;
             }
-            while (g_head == NULL && g_stop_gen == stop_gen) {
+            while (*head == NULL && g_stop_gen == stop_gen) {
                 if (pthread_cond_timedwait(&g_queue_cond, &g_lock, &at) != 0) {
                     break;
                 }
             }
         }
 #endif
-        g_queue_waiters -= 1;
+        if (!side) {
+            g_queue_waiters -= 1;
+        }
     }
     // Always prioritize delivering any retained event (e.g., stdin/EOF); only return NULL
     // when the queue is actually empty (timed out or woken by sth_stop()).
-    sth_event_t *e = g_head;
+    sth_event_t *e = *head;
     if (e != NULL) {
-        g_head = e->next;
-        if (g_head == NULL) {
-            g_tail = NULL;
+        *head = e->next;
+        if (*head == NULL) {
+            *tail = NULL;
         }
         if (e->kind == STH_EV_STDIN_DATA) {
             g_stdin_queued -= e->len;
@@ -738,6 +801,10 @@ void *sth_wait(int64_t ms, int64_t *out_len) {
     }
     return out;
 }
+
+void *sth_wait(int64_t ms, int64_t *out_len) { return wait_lane(0, ms, out_len); }
+
+void *sth_wait_side(int64_t ms, int64_t *out_len) { return wait_lane(1, ms, out_len); }
 
 static int32_t write_fd_all(
 #ifdef _WIN32
@@ -1340,6 +1407,118 @@ void *sth_build_info(int64_t *out_len) {
     return out;
 }
 
+// Opt-in for leaf processes that never spawn user child processes (e.g. mesh front):
+// PR_SET_THP_DISABLE is inherited across fork/exec, so it must NOT be enabled globally in sth_start.
+void sth_disable_thp(void) {
+#if defined(__linux__) && defined(PR_SET_THP_DISABLE)
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+#endif
+}
+
+void sth_malloc_trim(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
+}
+
 void sth_free(void *ptr) {
     free(ptr);
+}
+
+#ifndef __APPLE__
+static const uint32_t sth_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+#define STH_ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sth_sha256_block(uint32_t st[8], const uint8_t *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) | (uint32_t)p[4 * i + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = STH_ROTR(w[i - 15], 7) ^ STH_ROTR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = STH_ROTR(w[i - 2], 17) ^ STH_ROTR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t t1 = h + (STH_ROTR(e, 6) ^ STH_ROTR(e, 11) ^ STH_ROTR(e, 25)) + ((e & f) ^ (~e & g)) + sth_sha256_k[i] + w[i];
+        uint32_t t2 = (STH_ROTR(a, 2) ^ STH_ROTR(a, 13) ^ STH_ROTR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    st[0] += a;
+    st[1] += b;
+    st[2] += c;
+    st[3] += d;
+    st[4] += e;
+    st[5] += f;
+    st[6] += g;
+    st[7] += h;
+}
+#endif
+
+void sth_sha256_hex(const uint8_t *data, int64_t len, char *out_hex) {
+    static const char digits[] = "0123456789abcdef";
+    uint8_t md[32];
+    size_t n = len > 0 ? (size_t)len : 0;
+#ifdef __APPLE__
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    while (n > 0) {
+        CC_LONG take = n > 0x40000000u ? (CC_LONG)0x40000000u : (CC_LONG)n;
+        CC_SHA256_Update(&ctx, data, take);
+        data += take;
+        n -= take;
+    }
+    CC_SHA256_Final(md, &ctx);
+#else
+    uint32_t st[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint64_t bits = (uint64_t)n * 8u;
+    while (n >= 64) {
+        sth_sha256_block(st, data);
+        data += 64;
+        n -= 64;
+    }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    if (n > 0) {
+        memcpy(tail, data, n);
+    }
+    tail[n] = 0x80;
+    size_t tail_len = n + 1 + 8 <= 64 ? 64 : 128;
+    for (int i = 0; i < 8; i++) {
+        tail[tail_len - 1 - i] = (uint8_t)(bits >> (8 * i));
+    }
+    sth_sha256_block(st, tail);
+    if (tail_len == 128) {
+        sth_sha256_block(st, tail + 64);
+    }
+    for (int i = 0; i < 8; i++) {
+        md[4 * i] = (uint8_t)(st[i] >> 24);
+        md[4 * i + 1] = (uint8_t)(st[i] >> 16);
+        md[4 * i + 2] = (uint8_t)(st[i] >> 8);
+        md[4 * i + 3] = (uint8_t)st[i];
+    }
+#endif
+    for (int i = 0; i < 32; i++) {
+        out_hex[2 * i] = digits[md[i] >> 4];
+        out_hex[2 * i + 1] = digits[md[i] & 15];
+    }
+    out_hex[64] = '\0';
 }

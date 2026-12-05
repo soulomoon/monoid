@@ -1,5 +1,5 @@
 // The TypeScript that read a session's transcripts as they grew, for the live view (sessions/live.ts) and the pages of a
-// history (read/transcripts.ts), before the MoonBit program did (mb/src/history `Tail`, `tail_read`): kept for the tests
+// history (read/transcripts.ts), before the reader did (stillfail-pion `Tail`, `tail_read`): kept for the tests
 // to compare the program with. Each read goes on from where the last left off.
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { access, open, readFile, stat } from "node:fs/promises";

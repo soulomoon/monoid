@@ -1,7 +1,7 @@
-// Advanced mesh settings, read when the station starts. An absent choice keeps the stable default.
+// Advanced mesh settings, read when the station starts. An absent choice uses the default BBRv3 controller.
 export type Congestion = "cubic" | "bbr";
 export function congestionOf(raw: any): Congestion {
-  return raw?.network?.congestion === "bbr" ? "bbr" : "cubic";
+  return raw?.network?.congestion === "cubic" ? "cubic" : "bbr";
 }
 export function checkNetwork(raw: any): void {
   if (raw === undefined || raw === null) return;

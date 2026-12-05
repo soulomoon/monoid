@@ -1,0 +1,216 @@
+// Exhaustive state machine, invariant, crash-recovery, and JSON round-trip tests.
+
+test "happy path: idle -> staged -> swapping -> trial -> committed and GC never touches active/previous" {
+  let s0 = initial_state(12640L, now_unix=1000L)
+  let s1 = match mark_staged(s0, 12646L, "/app-support/staged/12646", 1010L) {
+    Ok(s) => s
+    Err(e) => panic("mark_staged failed: " + e)
+  }
+  debug_assert(phase_eq(s1.phase, Phase::Staged), "phase is staged")
+  debug_assert(s1.pending_build == 12646L, "pending_build set")
+
+  let s2 = match begin_swap(s1, "/Applications/still.fail.app", "/app-support/backup/12640", 1020L) {
+    Ok(s) => s
+    Err(e) => panic("begin_swap failed: " + e)
+  }
+  debug_assert(phase_eq(s2.phase, Phase::Swapping), "phase is swapping")
+  debug_assert(s2.previous_build == 12640L, "previous_build pinned")
+  // Hard invariant: NEVER GC anything while Swapping
+  let gc_swapping = gc_deletable_builds(s2, [12630L, 12640L, 12646L])
+  debug_assert(gc_swapping.length() == 0, "no GC during Swapping")
+
+  let s3 = match enter_trial(s2, "nonce-abc-123", 1030L) {
+    Ok(s) => s
+    Err(e) => panic("enter_trial failed: " + e)
+  }
+  debug_assert(phase_eq(s3.phase, Phase::Trial), "phase is trial")
+  debug_assert(active_build(s3) == 12646L, "active build is trial build")
+  // Hard invariant: NEVER GC anything while Trial
+  let gc_trial = gc_deletable_builds(s3, [12630L, 12640L, 12646L])
+  debug_assert(gc_trial.length() == 0, "no GC during Trial")
+
+  // Wrong nonce / wrong build / wrong trial_pid must be refused
+  let s3_pid = set_trial_pid(s3, 4242L)
+  let bad_nonce = HealthReceipt::{ build: 12646L, pid: 4242L, nonce: "wrong", recorded_at: 1035L }
+  debug_assert(confirm_health(s3_pid, bad_nonce, 1035L).is_err(), "wrong nonce refused")
+  let bad_build = HealthReceipt::{ build: 12640L, pid: 4242L, nonce: "nonce-abc-123", recorded_at: 1035L }
+  debug_assert(confirm_health(s3_pid, bad_build, 1035L).is_err(), "wrong build refused")
+  let bad_pid = HealthReceipt::{ build: 12646L, pid: 9999L, nonce: "nonce-abc-123", recorded_at: 1035L }
+  debug_assert(confirm_health(s3_pid, bad_pid, 1035L).is_err(), "wrong pid refused")
+
+  // Valid health receipt commits the update
+  let ok_receipt = HealthReceipt::{ build: 12646L, pid: 4242L, nonce: "nonce-abc-123", recorded_at: 1036L }
+  let s4 = match confirm_health(s3_pid, ok_receipt, 1036L) {
+    Ok(s) => s
+    Err(e) => panic("confirm_health failed: " + e)
+  }
+  debug_assert(phase_eq(s4.phase, Phase::Committed), "phase is committed")
+  debug_assert(s4.current_build == 12646L, "current_build updated")
+  debug_assert(s4.previous_build == 12640L, "previous_build preserved")
+  debug_assert(s4.trial_nonce == "", "nonce cleared")
+
+  // After commit, only builds older than {current, previous} are deletable
+  let gc_committed = gc_deletable_builds(s4, [12620L, 12630L, 12640L, 12646L])
+  debug_assert(gc_committed.length() == 2, "two old builds deletable")
+  debug_assert(gc_committed[0] == 12620L && gc_committed[1] == 12630L, "current and previous protected from GC")
+}
+
+test "trial failure quarantines bad build and blocks infinite redownload loop" {
+  let s0 = initial_state(12640L, now_unix=1000L)
+  let s1 = mark_staged(s0, 12650L, "/releases/12650", 1010L).unwrap_or(s0)
+  let s2 = enter_trial(s1, "n1", 1020L).unwrap_or(s1)
+  debug_assert(s2.trial_attempts == 1, "first attempt")
+
+  // First failure -> retry (max_trial_attempts == 2)
+  let s3 = match next_trial_attempt(s2, "n2", "exited 139", 1025L) {
+    TrialDecision::Retry(ns) => ns
+    TrialDecision::Rollback(_) => panic("expected retry on attempt 1")
+  }
+  debug_assert(s3.trial_attempts == 2, "second attempt")
+  debug_assert(s3.trial_nonce == "n2", "nonce rotated on retry")
+
+  // Second failure -> rollback & quarantine
+  let s4 = match next_trial_attempt(s3, "n3", "exited 139 again", 1030L) {
+    TrialDecision::Rollback(ns) => ns
+    TrialDecision::Retry(_) => panic("expected rollback after max attempts")
+  }
+  debug_assert(phase_eq(s4.phase, Phase::RollingBack), "phase is rolling_back")
+  debug_assert(is_bad_build(s4, 12650L), "12650 quarantined in bad_builds")
+  debug_assert(active_build(s4) == 12640L, "active build reverts to previous during rollback")
+  debug_assert(gc_deletable_builds(s4, [12630L, 12640L, 12650L]).length() == 0, "no GC while rolling back")
+
+  let s5 = finish_rollback(s4, "rolled back to 12640", 1035L)
+  debug_assert(phase_eq(s5.phase, Phase::Idle), "phase returns to idle")
+  debug_assert(s5.current_build == 12640L, "current restored to 12640")
+  debug_assert(is_bad_build(s5, 12650L), "12650 stays quarantined")
+
+  // Attempting to stage the quarantined build again MUST be rejected
+  debug_assert(mark_staged(s5, 12650L, "/releases/12650", 1040L).is_err(), "cannot restage bad build")
+  // Newer build 12651 is accepted
+  debug_assert(mark_staged(s5, 12651L, "/releases/12651", 1041L).is_ok(), "newer fixed build accepted")
+}
+
+test "crash recovery decisions cover every intermediate phase" {
+  let s0 = initial_state(100L, now_unix=1L)
+  let staged = mark_staged(s0, 101L, "/stage/101", 2L).unwrap_or(s0)
+  match decide_recovery(staged, true, false, false) {
+    RecoveryAction::ClearStaleStage => ()
+    _ => debug_assert(false, "missing staged dir must trigger ClearStaleStage")
+  }
+  match decide_recovery(staged, true, true, false) {
+    RecoveryAction::NoOp => ()
+    _ => debug_assert(false, "present staged dir needs no recovery")
+  }
+
+  let swapping = begin_swap(staged, "/Applications/app", "/backup/100", 3L).unwrap_or(staged)
+  match decide_recovery(swapping, false, false, true) {
+    RecoveryAction::RestoreFromBackup => ()
+    _ => debug_assert(false, "crashed Swapping with backup must RestoreFromBackup")
+  }
+  // Post-swap / pre-rename crash: target=NEW, staged=OLD, backup missing
+  match decide_recovery(swapping, true, true, false) {
+    RecoveryAction::RestoreFromBackup => ()
+    _ => debug_assert(false, "crashed Swapping with staged dir must inspect and RestoreFromBackup")
+  }
+  // Aborting an interrupted swap restores current_build WITHOUT blacklisting trial_build
+  let aborted = abort_swap_rollback(swapping, "interrupted swap", 4L)
+  debug_assert(phase_eq(aborted.phase, Phase::Idle), "abort_swap returns to Idle")
+  debug_assert(aborted.current_build == 100L, "abort_swap restores current_build")
+  debug_assert(!is_bad_build(aborted, 101L), "abort_swap must NOT quarantine candidate build")
+
+  let trial = enter_trial(swapping, "tok", 4L).unwrap_or(swapping)
+  match decide_recovery(trial, true, false, true) {
+    RecoveryAction::CommitOrRollbackTrial => ()
+    _ => debug_assert(false, "crashed Trial must CommitOrRollbackTrial")
+  }
+
+  let rb = begin_rollback(trial, "crashed", 5L)
+  match decide_recovery(rb, true, false, true) {
+    RecoveryAction::FinishRollback => ()
+    _ => debug_assert(false, "crashed RollingBack must FinishRollback")
+  }
+}
+
+test "state and health receipt JSON round-trip preserves 64-bit builds and bad_builds" {
+  let s0 = initial_state(70000L, now_unix=1796230000L)
+  let s1 = mark_staged(s0, 70005L, "/var/data/staged", 1796230010L).unwrap_or(s0)
+  let s2 = begin_swap(s1, "/Applications/still.fail.app", "/var/data/backup", 1796230020L).unwrap_or(s1)
+  let s3 = set_trial_pid(enter_trial(s2, "nonce-999", 1796230030L).unwrap_or(s2), 42424L)
+  let encoded = state_to_json_string(s3)
+  match state_from_json_string(encoded) {
+    Ok(decoded) => {
+      debug_assert(phase_eq(decoded.phase, Phase::Trial), "phase round-tripped")
+      debug_assert(decoded.current_build == 70000L, "current_build round-tripped")
+      debug_assert(decoded.previous_build == 70000L, "previous_build round-tripped")
+      debug_assert(decoded.trial_build == 70005L, "trial_build round-tripped")
+      debug_assert(decoded.trial_nonce == "nonce-999", "nonce round-tripped")
+      debug_assert(decoded.trial_pid == 42424L, "trial_pid round-tripped")
+      debug_assert(decoded.backup_path == "/var/data/backup", "backup_path round-tripped")
+    }
+    Err(e) => debug_assert(false, "state decode failed: " + e)
+  }
+
+  let lkg = LkgRecord::{ build: 70000L, updated_at: 1796230000L }
+  match lkg_from_json_string(lkg_to_json_string(lkg)) {
+    Ok(d) => debug_assert(d.build == 70000L && d.updated_at == 1796230000L, "lkg round-tripped")
+    Err(e) => debug_assert(false, "lkg decode failed: " + e)
+  }
+
+  let hr = HealthReceipt::{ build: 70005L, pid: 12345L, nonce: "nonce-999", recorded_at: 1796230035L }
+  let hjson = health_to_json_string(hr)
+  match health_from_json_string(hjson) {
+    Ok(d) => {
+      debug_assert(d.build == 70005L && d.pid == 12345L && d.nonce == "nonce-999", "health round-tripped")
+    }
+    Err(e) => debug_assert(false, "health decode failed: " + e)
+  }
+}
+
+test "bad_builds ring caps at MAX_BAD_BUILDS and deduplicates" {
+  let mut arr : Array[Int64] = []
+  for i in 1..<41 {
+    arr = add_bad_build(arr, i.to_int64())
+  }
+  arr = add_bad_build(arr, 40L) // duplicate
+  debug_assert(arr.length() == MAX_BAD_BUILDS, "capped at MAX_BAD_BUILDS")
+  debug_assert(arr[0] == 9L, "oldest entries evicted FIFO")
+  debug_assert(arr[arr.length() - 1] == 40L, "latest preserved without duplicate")
+}
+
+test "confirm_health rejects unverified negative trial_pid" {
+  let s0 = initial_state(1000L, now_unix=100L)
+  let s1 = match mark_staged(s0, 1001L, "/staged", 101L) {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, "mark_staged failed: " + e)
+      s0
+    }
+  }
+  let s2 = match begin_swap(s1, "/Applications/App.app", "/backup", 102L) {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, "begin_swap failed: " + e)
+      s1
+    }
+  }
+  let s3 = match enter_trial(s2, "nonce-neg", 103L) {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, "enter_trial failed: " + e)
+      s2
+    }
+  }
+  let s_pending = set_trial_pid(s3, -1L)
+  let r = HealthReceipt::{ build: 1001L, pid: 5555L, nonce: "nonce-neg", recorded_at: 104L }
+  let neg_rejected = match confirm_health(s_pending, r, 104L) {
+    Ok(_) => false
+    Err(_) => true
+  }
+  debug_assert(neg_rejected, "negative trial_pid must be rejected until verified")
+  let s_bound = set_trial_pid(s_pending, 5555L)
+  let bound_ok = match confirm_health(s_bound, r, 104L) {
+    Ok(_) => true
+    Err(_) => false
+  }
+  debug_assert(bound_ok, "bound trial_pid succeeds")
+}

@@ -1,4 +1,4 @@
-// A job's reads (`job`, `jobLog`) answered by the MoonBit reader (station/mb src/readops; read/pool.ts MOVED) as the
+// A job's reads (`job`, `jobLog`) answered by the reader (stillfail-pion; read/pool.ts MOVED) as the
 // worker answers them: jobs with and without notices, logs missing, empty, with CRLF, a byte order mark, bytes not
 // UTF-8 and more than the 64 KB read, every kind of `lines`, and a job that is not there.
 import assert from "node:assert/strict";
@@ -6,14 +6,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader answers a job's reads as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader answers a job's reads as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-jobs-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const logs: Record<string, string | Buffer | null> = {

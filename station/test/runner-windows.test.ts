@@ -1,19 +1,19 @@
 // runner.test.ts's case on Windows, where the runner's socket is a named pipe: agents are Node scripts (no sh, no
 // fifos); a station lets go (`leave`, a pipe having no one-way close) and the next reads on where it acknowledged; and
-// ending an agent takes what it started with it (its job); the same read by the MoonBit program (mb-agents.ts), its
+// ending an agent takes what it started with it (its job); the same read by the reader (mb-agents.ts), its
 // pipe opened by the shell.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { findRunner } from "../src/agents/process.ts";
 import { AgentProcess } from "./reference/process.ts";
 import { AgentsHost, HostedProcess, type HostedOptions } from "../src/agents/mb-agents.ts";
 import { RunnerConnection, allLeft, runnerBinary, startRunner } from "../src/agents/runner.ts";
 import { existingRunners } from "./runners-kept.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { keepRunnerIn } from "../src/platform/processes.ts";
 
 const skip = process.platform !== "win32" && "Windows only";
@@ -77,7 +77,7 @@ test("lines in order; a station that lets go and comes back reads on where it ac
   await until(() => existingRunners(data).length === 0);
 });
 
-test("read by the MoonBit program: a station that lets go (leave) and comes back reads on where it acknowledged", { skip: skip || (mbReaderBinary() === null && "no stillfail-reader built") }, async () => {
+test("read by the reader: a station that lets go (leave) and comes back reads on where it acknowledged", { skip: skip || (pionBinary() === null && "no stillfail-pion built") }, async () => {
   const data = mkdtempSync(join(tmpdir(), "runner-test-"));
   const go = join(data, "go");
   const said = join(data, "said");
@@ -160,6 +160,10 @@ test("runners run from a copy beside the data, which the desktop installer's swe
   mkdirSync(release);
   const shipped = join(release, "stillfail-runner.exe");
   copyFileSync(runnerBinary(), shipped);
+  // Windows on ARM64's runner links ghostty-vt.dll beside it, as its release has it (scripts/station-bundle.sh)
+  const dll = join(dirname(runnerBinary()), "ghostty-vt.dll");
+  const withDll = existsSync(dll);
+  if (withDll) copyFileSync(dll, join(release, "ghostty-vt.dll"));
   const before = process.env.STILLFAIL_RUNNER;
   process.env.STILLFAIL_RUNNER = shipped;
   const bin = join(data, "bin");
@@ -168,6 +172,8 @@ test("runners run from a copy beside the data, which the desktop installer's swe
     const [program, args] = node("setInterval(() => {}, 1000)");
     const info = await startRunner(data, "c1", program, [...args], process.env, data);
     assert.ok(exeOf(info.runner).toLowerCase().startsWith(bin.toLowerCase()), "the runner runs from its copy");
+    // (with its DLL, in a directory of its own)
+    if (withDll) assert.ok(existsSync(join(dirname(exeOf(info.runner)), "ghostty-vt.dll")), "the runner's DLL is beside its copy");
 
     // electron-builder's NSIS installer before it replaces the app (allowOnlyOneInstallerInstance.nsh, KILL_PROCESS).
     powershell(`Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith('${release}', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $_.ProcessId }`);
@@ -177,8 +183,13 @@ test("runners run from a copy beside the data, which the desktop installer's swe
     // Another release's copy no runner runs from goes; the one running stays.
     const stale = join(bin, "stillfail-runner-0123456789abcdef.exe");
     copyFileSync(shipped, stale);
+    const staleHome = join(bin, "stillfail-runner-fedcba9876543210");
+    mkdirSync(staleHome);
+    copyFileSync(shipped, join(staleHome, "stillfail-runner.exe"));
+    if (withDll) copyFileSync(dll, join(staleHome, "ghostty-vt.dll"));
     keepRunnerIn(bin);
     assert.ok(!existsSync(stale));
+    assert.ok(!existsSync(staleHome), "another release's directory goes too");
     assert.ok(existsSync(exeOf(info.runner)));
 
     const c = new RunnerConnection(info, () => {});

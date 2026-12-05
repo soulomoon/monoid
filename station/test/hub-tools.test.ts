@@ -18,6 +18,7 @@ import { DecisionSessionsUnavailable } from "../src/store/legacy-decision-sessio
 import { CREATE, CREATE_PRESET, CREATE_SPEED, CREATE_PRESET_SPEED, NOTICE, createForPeer, noticeForPeer } from "../src/sessions/opened.ts";
 import { presetCopyOf } from "../src/sessions/presets.ts";
 import { stationLang, tr } from "../src/ops/i18n.ts";
+import { codeProblems } from "./notice-code-check.ts";
 import { forPeer } from "../src/sessions/others.ts";
 import { makeStore } from "./reference/store.ts";
 import { chats, untitled } from "./reference/views.ts";
@@ -35,7 +36,7 @@ import { chatTools } from "../src/tools/chat.ts";
 import { feedbackTools } from "../src/tools/feedback.ts";
 import { remoteTools } from "../src/tools/remote.ts";
 import type { Remote } from "../src/jobs/remote.ts";
-import { DEFAULT_POLICY } from "../src/sessions/archive-policy.ts";
+import { defaultPolicy } from "../src/sessions/archive-policy.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { Rig, matches, message, reply, say, settle } from "./hub-fakes.ts";
 
@@ -48,7 +49,7 @@ test("every tool has a name, a description and an object's input schema; the cha
   const ours = [...chatTools(r.hub), ...archiveTools(r.hub), ...remoteTools({} as Remote), ...adbTools(() => []), ...feedbackTools(r.store, () => null, () => null)];
   assert.deepEqual(
     chatTools(r.hub).map((t) => t.name),
-    ["chat_post", "slack_api", "chat_state", "chat_leave", "chat_history", "chat_list", "chat_read", "session_send", "chat_create", "chat_archive", "chat_configure", "session_history"],
+    ["chat_post", "slack_api", "chat_state", "chat_leave", "chat_history", "chat_list", "chat_read", "session_send", "chat_create", "chat_archive", "chat_configure", "session_history", "session_usage"],
   );
   assert.equal(new Set(ours.map((t) => t.name)).size, ours.length, "no name twice");
   for (const tool of ours) {
@@ -166,6 +167,7 @@ test("an agent reads another session's chat by its link or address, and finds it
   assert.equal(await r.call(keyB, "chat_list", {}), mine);
   r.hub.store.listThreads = listThreads;
   assert.equal(await r.call(keyB, "session_history", { chat: toA }), `Session ${keyA} has no execution history yet.`);
+  assert.equal(await r.call(keyB, "session_history", { session: toA }), `Session ${keyA} has no execution history yet.`, "session for chat");
   assert.ok((await r.refused(keyB, "chat_read", { chat: "https://ember.test/o/ws/st/nope" })).includes("not on this station"));
   assert.ok((await r.refused(keyB, "chat_read", { chat: "C9/1.000001" })).includes("no conversation C9/1.000001"));
   await r.close();
@@ -729,6 +731,27 @@ test("a post that says what was started ends the turn waiting by itself, and a n
   await r.close();
 });
 
+test("waiting on a watch needs no seconds, and anything else still does", async () => {
+  const r = new Rig();
+  try {
+    const [key, thread] = await newSession(r.hub, web());
+    const to = `CHAT/${thread.threadTs}`;
+    sayIn(r.hub, thread.id, "ada@x.com", "盯一下 CI");
+    await settle();
+    assert.ok((await r.refused(key, "chat_state", { kind: "waiting", for: "盯 CI" })).includes("seconds is required"));
+    assert.ok((await r.refused(key, "chat_state", { kind: "waiting", for: "盯 CI", watch: true })).includes("none does"));
+    // However large, seconds are held to 3600, never refused.
+    assert.equal(await r.call(key, "chat_state", { kind: "waiting", for: "盯 CI", seconds: 1000000001 }), "Recorded state waiting: you are asked again in 3600 seconds unless something brings you back first.");
+    r.store.insertJob({ id: "job_w", sessionKey: key, name: "盯 CI", command: "sleep 600", cwd: "/", port: null, token: "tw", state: "running", pgid: null, exitCode: null, startedAt: Date.now(), endedAt: null, restarts: 0, log: "/dev/null", watch: true });
+    assert.equal(await r.call(key, "chat_post", { to, text: "在盯 CI", kind: "waiting", for: "盯 CI", watch: true }), `Posted to ${to}, and recorded state waiting on your watch: its notices, its end or a message bring you back.`);
+    assert.equal(await r.call(key, "chat_state", { kind: "waiting", for: "盯 CI", watch: true }), "Recorded state waiting on your watch: its notices, its end or a message bring you back.");
+    r.claude.last().complete();
+    await settle();
+    const turn = r.store.lastTurn(key)!;
+    assert.deepEqual([turn.ending, turn.waitFor, turn.waitSeconds, turn.waitWatch], ["waiting", "盯 CI", 60, true]);
+  } finally { await r.close(); }
+});
+
 test("a login card names its login, and closes for everyone as the login ends", async () => {
   const r = new Rig();
   const [key, thread] = await newSession(r.hub, web("local"));
@@ -1123,6 +1146,10 @@ test("an agent writes to another session's chat, which sees whom it is from", as
   assert.deepEqual([summary.letters, summary.lettersLast], [1, 1]);
   // By session key too; not to itself, nor into a conversation it is in.
   await r.call(keyB, "session_send", { to: keyA, text: "tests pass" });
+  // Named as agents often name them, chat for to and message for text.
+  await r.call(keyB, "session_send", { chat: keyA, message: "lint passes" });
+  assert.ok(r.letters(threadA).at(-1)!.text.endsWith("\n\nlint passes"));
+  assert.ok((await r.refused(keyB, "session_send", { chat: keyA })).includes("text"));
   assert.ok((await r.refused(keyA, "session_send", { to: keyA, text: "hi" })).includes("chat_post"));
   assert.ok((await r.refused(keyA, "session_send", { to: `C1/${a.threadTs}`, text: "hi" })).includes("chat_post"));
   await r.close();
@@ -1456,6 +1483,10 @@ test("chat_create says whose the chat is: one led reports and asks its leader, o
   await settle();
   assert.ok(ledSaid.includes("goal ledger"), ledSaid);
   const led = r.store.openedBy(keyA)[0]!.child;
+  const openerHead = r.store.latestThread(keyA)!.thread;
+  const ledNote = r.store.entriesBefore(openerHead.id, null, 1)[0]!;
+  assert.deepEqual(ledNote.noticeCode, { key: "station.session.opened", args: { chat: `<${r.hub.link(led)}|profile the chat page>` } });
+  assert.deepEqual(codeProblems(ledNote.noticeCode, ledNote.text!), []);
   assert.equal(r.store.openerOf(led)!.led, true);
   const ledThread = r.store.homeChat(led)!;
   assert.ok(r.said(ledThread.id)[0]!.text.startsWith(opening("station.session.ledBy")), r.said(ledThread.id)[0]!.text);
@@ -1471,6 +1502,9 @@ test("chat_create says whose the chat is: one led reports and asks its leader, o
   await settle();
   assert.ok(forSaid.includes("your person's chat"), forSaid);
   const theirs = r.store.openedBy(keyA)[1]!.child;
+  const forNote = r.store.entriesBefore(openerHead.id, null, 1)[0]!;
+  assert.deepEqual(forNote.noticeCode, { key: "station.session.openedForPerson", args: { chat: `<${r.hub.link(theirs)}|a chat of its own for this>` } });
+  assert.deepEqual(codeProblems(forNote.noticeCode, forNote.text!), []);
   assert.equal(r.store.openerOf(theirs)!.led, false);
   const theirThread = r.store.homeChat(theirs)!;
   assert.ok(r.said(theirThread.id)[0]!.text.startsWith(opening("station.session.openedForYou")), r.said(theirThread.id)[0]!.text);
@@ -1650,6 +1684,9 @@ test("an agent opens a chat on another station: made there once per key, its fir
   await settle();
   const last = far.said(thread.id).at(-1)!;
   assert.ok(last.authorKind === "station" && last.text.includes("peer unavailable"), last.text);
+  const unTold = far.store.entriesBefore(thread.id, null, 1)[0]!;
+  assert.deepEqual(unTold.noticeCode, { key: "station.session.openerNotTold", args: { error: "peer unavailable" } });
+  assert.deepEqual(codeProblems(unTold.noticeCode, unTold.text!), []);
   // A station that cannot be reached: not opened, and it says how to go on.
   farDown = true;
   const down = await near.refused(keyA, "chat_create", { for: "me", key: "again", station: "far", text: "x" });
@@ -1904,7 +1941,7 @@ async function provider(complete: boolean) {
     req.on("end", () => {
       // The default policy's options: answered (archive) or awaiting_review (not), the rest hardly.
       const [done, human] = complete ? [0.96, 0.01] : [0.01, 0.96];
-      const probabilities = { ...Object.fromEntries(DEFAULT_POLICY.options.map((o) => [o.id, 0.005])), answered: done, awaiting_review: human };
+      const probabilities = { ...Object.fromEntries(defaultPolicy().options.map((o) => [o.id, 0.005])), answered: done, awaiting_review: human };
       const body = JSON.stringify({ model: "test-jev", answers: { decision: { type: "choice", probabilities } } });
       res.writeHead(200, { "content-type": "application/json" }).end(body);
     });
@@ -2101,7 +2138,7 @@ test("the archive policy decides by the option picked; an agent changing it is k
   assert.equal(decided.policyAt, 0);
   const [tool] = archiveTools(r.hub);
   const read = JSON.parse(await tool!.run(key, {}));
-  assert.deepEqual(read, DEFAULT_POLICY);
+  assert.deepEqual(read, defaultPolicy());
   await assert.rejects(tool!.run(key, { options: [{ name: "只有一个", rubric: "", archive: true }] }), /2 到 20/);
   const options = read.options.map((o: Json) => (o.id === "awaiting_review" ? { ...o, archive: true } : o));
   const said = await tool!.run(key, { options });
@@ -2140,6 +2177,76 @@ test("station_* reach the transport, pretty-printed; adb_devices and feedback_se
   assert.deepEqual([sent[0].area, sent[0].context.session, sent[0].context.thread, sent[0].context.link], ["station", key, "CHAT/1.1", "https://x/o/1"]);
   await assert.rejects(feedbackTools(r.store, () => null, () => null)[0]!.run(key, { title: "a", body: "b" }), /not connected to still.fail cloud/);
   await r.close();
+});
+
+/// A target station as station_task's run meets it: a key prepared again with the same inputs is nothing new, with
+/// others refused; a key starts once (`launched` counts what really began); `syncing` starts answer that the directory
+/// is still syncing first.
+function taskTarget(syncing = 0) {
+  const calls: string[] = [];
+  const specs = new Map<string, string>();
+  const started = new Set<string>();
+  let launched = 0;
+  const remote = {
+    tool: async (_name: string, _session: string, given: Json) => {
+      const args = given as Record<string, unknown>;
+      calls.push(`${String(args.action)}:${String(args.key)}`);
+      const key = String(args.key);
+      if (args.action === "prepare") {
+        const spec = JSON.stringify([args.command, args.name ?? null, args.dir ?? null]);
+        if (specs.has(key) && specs.get(key) !== spec) throw new Error("task key already used with different inputs; choose a new key for new work");
+        specs.set(key, spec);
+        return { key, prepared: true };
+      }
+      if (args.action === "start") {
+        if (!specs.has(key)) throw new Error("unknown task");
+        if (syncing > 0) {
+          syncing--;
+          return { key, syncing: true, note: "call start again with the same key" };
+        }
+        if (!started.has(key)) launched++;
+        started.add(key);
+        return { key, started: true };
+      }
+      return { key, state: "running" };
+    },
+  } as unknown as Remote;
+  return { remote, calls, launched: () => launched };
+}
+
+test("station_task run prepares then starts one key, once however often it is run", async () => {
+  const t = taskTarget();
+  const task = remoteTools(t.remote).find((x) => x.name === "station_task")!;
+  const args = { station: "b", key: "build", action: "run", command: "make", name: "build" };
+  assert.deepEqual(JSON.parse(await task.run("s", args)), { key: "build", started: true });
+  assert.deepEqual(t.calls, ["prepare:build", "start:build"]);
+  // Run again with the same inputs (an uncertain answer): nothing new, and the task does not begin twice.
+  await task.run("s", args);
+  assert.deepEqual(t.calls, ["prepare:build", "start:build", "prepare:build", "start:build"]);
+  assert.equal(t.launched(), 1);
+  // Another command under the same key is refused at prepare, and nothing is started.
+  await assert.rejects(task.run("s", { ...args, command: "make clean" }), /task key already used with different inputs/);
+  assert.deepEqual(t.calls.slice(4), ["prepare:build"]);
+  assert.equal(t.launched(), 1);
+  // prepare and start go to the program as they did.
+  await task.run("s", { ...args, key: "two", action: "prepare" });
+  assert.deepEqual(JSON.parse(await task.run("s", { ...args, key: "two", action: "start" })), { key: "two", started: true });
+  assert.deepEqual(t.calls.slice(5), ["prepare:two", "start:two"]);
+  // run needs a key and a command, asked before anything.
+  await assert.rejects(task.run("s", { ...args, key: "" }), /key is required for run/);
+  await assert.rejects(task.run("s", { ...args, command: " " }), /command is required for run/);
+  assert.equal(t.calls.length, 7);
+});
+
+test("station_task run gives back that its directory still syncs, and run again with the key starts it once", async () => {
+  const t = taskTarget(1);
+  const task = remoteTools(t.remote).find((x) => x.name === "station_task")!;
+  const args = { station: "b", key: "test", action: "run", command: "pnpm test", name: "test", dir: "/work" };
+  assert.deepEqual(JSON.parse(await task.run("s", args)), { key: "test", syncing: true, note: "call start again with the same key" });
+  assert.equal(t.launched(), 0);
+  assert.deepEqual(JSON.parse(await task.run("s", args)), { key: "test", started: true });
+  assert.deepEqual(t.calls, ["prepare:test", "start:test", "prepare:test", "start:test"]);
+  assert.equal(t.launched(), 1);
 });
 
 test("a sender's first line does not construct a summary or count the chat's growing history", async () => {

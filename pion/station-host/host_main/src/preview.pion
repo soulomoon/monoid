@@ -1,0 +1,403 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "http"
+import "http1"
+import "station_common"
+
+extern "C" fn host_fd_set_nonblocking(fd : Int) -> Int
+extern "C" fn host_tcp_connect_cancellable(port : Int, cancel_fd : Int, timeout_ms : Int) -> Int
+extern "C" fn host_fd_write_cancellable(fd : Int, buf : Ptr, len : Int, cancel_fd : Int, timeout_ms : Int) -> Int
+extern "C" fn host_fd_read_cancellable(fd : Int, buf : Ptr, cap : Int, cancel_fd : Int, timeout_ms : Int) -> Int
+extern "C" fn host_fd_pump(upstream_fd : Int, client_fd : Int, cancel_fd : Int) -> Int
+
+let MAX_PREVIEW_REQ_BODY : Int64 = 16777216L
+
+enum ReadOutcome {
+  Got(Bytes)
+  Eof
+  TimedOut
+  Cancelled
+  Failed
+}
+
+fn write_bytes_fd(fd : Int, data : Bytes, cancel_fd : Int, timeout_ms : Int) -> Bool {
+  let n = data.length()
+  if n == 0 { return true }
+  let buf = ptr_alloc(n.to_int64())
+  for i in 0..<n { ptr_write_u8(buf, i.to_int64(), data[i].to_int()) }
+  let rc = host_fd_write_cancellable(fd, buf, n, cancel_fd, timeout_ms)
+  ptr_free(buf)
+  rc == 0
+}
+
+fn read_chunk_fd(fd : Int, cap : Int, cancel_fd : Int, timeout_ms : Int) -> ReadOutcome {
+  let buf = ptr_alloc(cap.to_int64())
+  let n = host_fd_read_cancellable(fd, buf, cap, cancel_fd, timeout_ms)
+  let out = if n > 0 {
+    ReadOutcome::Got(bytes_from_ptr(buf, n))
+  } else if n == 0 {
+    ReadOutcome::Eof
+  } else if n == -2 {
+    ReadOutcome::TimedOut
+  } else if n == -3 {
+    ReadOutcome::Cancelled
+  } else {
+    ReadOutcome::Failed
+  }
+  ptr_free(buf)
+  out
+}
+
+fn send_plain_error(fd : Int, status : String, msg : String, cancel_fd : Int) -> Unit {
+  let body_b = msg.to_bytes()
+  let resp = "HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: " + body_b.length().to_string() + "\r\n\r\n" + msg
+  let _ = write_bytes_fd(fd, resp.to_bytes(), cancel_fd, 2000)
+}
+
+fn parse_preview_target(raw_path : String, prefix : String) -> Option[(Int, String)] {
+  if !raw_path.starts_with(prefix) { return None }
+  let rest = raw_path.slice(prefix.length(), raw_path.length())
+  let mut end_port = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 { end_port = i; break }
+  }
+  let port_str = rest.slice(0, end_port)
+  if port_str.length() == 0 || port_str.length() > 5 { return None }
+  let mut port = 0
+  for i in 0..<port_str.length() {
+    let d = port_str.code_unit_at(i) - 48
+    if d < 0 || d > 9 { return None }
+    port = port * 10 + d
+  }
+  if port < 1 || port > 65535 { return None }
+  let tail = rest.slice(end_port, rest.length())
+  let upstream = if tail == "" {
+    "/"
+  } else if tail.starts_with("?") {
+    "/" + tail
+  } else {
+    tail
+  }
+  Some((port, upstream))
+}
+
+fn rewrite_preview_location(loc : String, port : Int) -> String {
+  let p = port.to_string()
+  let origins = [
+    "http://localhost:" + p,
+    "https://localhost:" + p,
+    "http://127.0.0.1:" + p,
+    "https://127.0.0.1:" + p,
+    "http://[::1]:" + p,
+    "https://[::1]:" + p,
+  ]
+  let lower = station_common::ascii_lower(loc)
+  for orig in origins {
+    if lower.starts_with(orig) {
+      let rest = loc.slice(orig.length(), loc.length())
+      if rest == "" { return "/" }
+      let c = rest.code_unit_at(0)
+      if c == 47 { return rest }
+      if c == 63 || c == 35 { return "/" + rest }
+      return loc
+    }
+  }
+  loc
+}
+
+fn preview_is_zh(w : World, data : String, accept_lang : String) -> Bool {
+  match fs_read(w, data + "/config.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(cfg) => match station_common::json_str_field(cfg, "language") {
+        Some(l) if station_common::ascii_lower(l).starts_with("zh") => return true
+        Some(l) if l != "" => return false
+        _ => ()
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  station_common::ascii_lower(accept_lang).starts_with("zh")
+}
+
+fn find_header_end(buf : Bytes) -> Int {
+  let n = buf.length()
+  if n < 4 { return -1 }
+  let mut i = 0
+  while i <= n - 4 {
+    if buf[i].to_int() == 13 && buf[i + 1].to_int() == 10 && buf[i + 2].to_int() == 13 && buf[i + 3].to_int() == 10 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// Aligned with station/src/jobs/preview.ts:16,53 — strip hop headers, Authorization, and Accept-Encoding.
+fn is_stripped_preview_req_header(kl : String) -> Bool {
+  kl == "host" || kl == "connection" || kl == "keep-alive" || kl == "proxy-connection" || kl == "proxy-authorization" || kl == "transfer-encoding" || kl == "upgrade" || kl == "te" || kl == "trailer" || kl == "authorization" || kl == "traceparent" || kl == "tracestate" || kl == "stillfail-lang" || kl == "accept-encoding" || kl.starts_with("x-stillfail-")
+}
+
+fn build_upstream_preview_head(
+  method : String,
+  upstream_path : String,
+  port : Int,
+  req_headers : Array[(String, String)],
+  body_len : Int,
+) -> String {
+  let head_sb = StringBuilder()
+  head_sb.write_string(method + " " + upstream_path + " HTTP/1.1\r\n")
+  head_sb.write_string("Host: localhost:" + port.to_string() + "\r\n")
+  head_sb.write_string("Connection: close\r\n")
+  head_sb.write_string("Accept-Encoding: identity\r\n")
+  let mut has_cl = false
+  for pair in req_headers {
+    let (k, v) = pair
+    let kl = station_common::ascii_lower(k)
+    if is_stripped_preview_req_header(kl) { continue }
+    if kl == "content-length" {
+      has_cl = true
+      continue
+    }
+    head_sb.write_string(k + ": " + v + "\r\n")
+  }
+  if body_len > 0 || has_cl {
+    head_sb.write_string("Content-Length: " + body_len.to_string() + "\r\n")
+  }
+  head_sb.write_string("\r\n")
+  head_sb.to_string()
+}
+
+fn read_preview_req_body(
+  client_fd : Int,
+  leftover : Bytes,
+  content_len : Int64,
+  is_chunked : Bool,
+  cfd : Int,
+) -> Result[Bytes, (String, String)] {
+  if !is_chunked {
+    if content_len < 0L { return Err(("400 Bad Request", "invalid content length\n")) }
+    if content_len > MAX_PREVIEW_REQ_BODY { return Err(("413 Payload Too Large", "request body too large\n")) }
+    if content_len == 0L { return Ok(Bytes::new(0)) }
+    let pieces : Array[Bytes] = []
+    let mut got = 0L
+    if leftover.length() > 0 {
+      let take = if leftover.length().to_int64() > content_len { content_len.to_int() } else { leftover.length() }
+      pieces.push(if take < leftover.length() { leftover.slice(0, take) } else { leftover })
+      got += take.to_int64()
+    }
+    while got < content_len {
+      let rem = content_len - got
+      let ask = if rem > 65536L { 65536 } else { rem.to_int() }
+      match read_chunk_fd(client_fd, ask, cfd, 15000) {
+        Got(chunk) => {
+          pieces.push(chunk)
+          got += chunk.length().to_int64()
+        }
+        TimedOut => return Err(("408 Request Timeout", "request body timed out\n"))
+        Cancelled => return Err(("", ""))
+        Eof | Failed => return Err(("400 Bad Request", "incomplete request body\n"))
+      }
+    }
+    return Ok(station_common::bytes_concat_all(pieces))
+  }
+  let dec = http1::ChunkedDecoder::new()
+  let pieces : Array[Bytes] = []
+  let mut total = 0L
+  let mut cur = leftover
+  let mut done = false
+  while !done {
+    if cur.length() > 0 {
+      dec.feed(cur)
+      cur = Bytes::new(0)
+      while true {
+        match dec.next() {
+          Ok(Data(b)) => {
+            total += b.length().to_int64()
+            if total > MAX_PREVIEW_REQ_BODY { return Err(("413 Payload Too Large", "request body too large\n")) }
+            pieces.push(b)
+          }
+          Ok(NeedMore) => break
+          Ok(Done(_)) => { done = true; break }
+          Err(_) => return Err(("400 Bad Request", "invalid chunked request body\n"))
+        }
+      }
+    }
+    if !done {
+      match read_chunk_fd(client_fd, 65536, cfd, 15000) {
+        Got(chunk) => cur = chunk
+        TimedOut => return Err(("408 Request Timeout", "request body timed out\n"))
+        Cancelled => return Err(("", ""))
+        Eof | Failed => return Err(("400 Bad Request", "incomplete chunked request body\n"))
+      }
+    }
+  }
+  Ok(station_common::bytes_concat_all(pieces))
+}
+
+fn proxy_one(
+  w : World,
+  client_fd : Int,
+  leftover : Bytes,
+  stop : host_runtime::CancelToken,
+  data : String,
+  port : Int,
+  upstream_path : String,
+  method : String,
+  req_headers : Array[(String, String)],
+  content_len : Int64,
+  is_chunked : Bool,
+  accept_lang : String,
+) -> Unit {
+  let _ = host_fd_set_nonblocking(client_fd)
+  let cfd = host_runtime::subscribe(stop)
+  proxy_one_cancellable(w, client_fd, leftover, cfd, data, port, upstream_path, method, req_headers, content_len, is_chunked, accept_lang)
+  if cfd >= 0 { host_runtime::unsubscribe(w, stop, cfd) }
+}
+
+fn proxy_one_cancellable(
+  w : World,
+  client_fd : Int,
+  leftover : Bytes,
+  cfd : Int,
+  data : String,
+  port : Int,
+  upstream_path : String,
+  method : String,
+  req_headers : Array[(String, String)],
+  content_len : Int64,
+  is_chunked : Bool,
+  accept_lang : String,
+) -> Unit {
+  let req_body = match read_preview_req_body(client_fd, leftover, content_len, is_chunked, cfd) {
+    Ok(b) => b
+    Err((status, msg)) => {
+      if status != "" { send_plain_error(client_fd, status, msg, cfd) }
+      return
+    }
+  }
+
+  let send_502 = fn() -> Unit {
+    let zh = preview_is_zh(w, data, accept_lang)
+    let msg = if zh {
+      "localhost:" + port.to_string() + " 无响应\n"
+    } else {
+      "localhost:" + port.to_string() + " did not respond\n"
+    }
+    send_plain_error(client_fd, "502 Bad Gateway", msg, cfd)
+  }
+
+  let up = host_tcp_connect_cancellable(port, cfd, 15000)
+  if up == -2 {
+    return
+  }
+  if up < 0 {
+    send_502()
+    return
+  }
+
+  let head_text = build_upstream_preview_head(method, upstream_path, port, req_headers, req_body.length())
+  if !write_bytes_fd(up, head_text.to_bytes(), cfd, 15000) || (req_body.length() > 0 && !write_bytes_fd(up, req_body, cfd, 15000)) {
+    tcp_close(w, up)
+    send_502()
+    return
+  }
+
+  // Read upstream response head up to \r\n\r\n
+  let head_chunks : Array[Bytes] = []
+  let mut rx_len = 0
+  let mut split = -1
+  let mut rx = Bytes::new(0)
+  while split < 0 && rx_len < 65536 {
+    match read_chunk_fd(up, 16384, cfd, 30000) {
+      Got(chunk) => {
+        head_chunks.push(chunk)
+        rx_len += chunk.length()
+        rx = station_common::bytes_concat_all(head_chunks)
+        split = find_header_end(rx)
+      }
+      Cancelled => {
+        tcp_close(w, up)
+        return
+      }
+      _ => break
+    }
+  }
+  if split < 0 {
+    tcp_close(w, up)
+    send_502()
+    return
+  }
+
+  let raw_head = rx.slice(0, split).to_string()
+  let tail_bytes = rx.slice(split + 4, rx.length())
+  let lines = raw_head.split("\r\n")
+  if lines.length() == 0 {
+    tcp_close(w, up)
+    send_502()
+    return
+  }
+
+  let out_sb = StringBuilder()
+  out_sb.write_string(lines[0] + "\r\n")
+  let mut saw_conn = false
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    let colon = line.index_of(":")
+    if colon <= 0 { continue }
+    let name = line.slice(0, colon).trim()
+    let value = line.slice(colon + 1, line.length()).trim()
+    let nl = station_common::ascii_lower(name)
+    if nl == "x-frame-options" || nl == "content-security-policy" || nl == "content-security-policy-report-only" || nl == "keep-alive" {
+      continue
+    }
+    if nl == "connection" {
+      saw_conn = true
+      out_sb.write_string("Connection: close\r\n")
+      continue
+    }
+    if nl == "location" {
+      out_sb.write_string(name + ": " + rewrite_preview_location(value, port) + "\r\n")
+      continue
+    }
+    out_sb.write_string(name + ": " + value + "\r\n")
+  }
+  if !saw_conn { out_sb.write_string("Connection: close\r\n") }
+  out_sb.write_string("\r\n")
+
+  if !write_bytes_fd(client_fd, out_sb.to_string().to_bytes(), cfd, 5000) {
+    tcp_close(w, up)
+    return
+  }
+  if tail_bytes.length() > 0 && !write_bytes_fd(client_fd, tail_bytes, cfd, 5000) {
+    tcp_close(w, up)
+    return
+  }
+
+  let _ = host_fd_pump(up, client_fd, cfd)
+  tcp_close(w, up)
+}
+
+fn register_preview(w : World, routes : host_http::Routes, data : String, local_admin : Bool) -> Unit {
+  let mount = fn(prefix : String) -> Unit {
+    routes.prefix_any(prefix, host_http::Route::Hijack(fn(req : host_http::Request) -> host_http::HijackDecision {
+      let (port, upstream_path) = match parse_preview_target(req.raw_path, prefix) {
+        Some(t) => t
+        None => return host_http::HijackDecision::Reject(host_http::Reply::{ status: 400, body: "invalid preview port\n" })
+      }
+      let method = req.head.method
+      let hdrs : Array[(String, String)] = []
+      for h in req.head.headers { hdrs.push((h.name, h.value)) }
+      let cl = req.head.content_length().unwrap_or(0L)
+      let chunked = req.head.is_chunked()
+      let lang = req.head.header("accept-language").unwrap_or("")
+      host_http::HijackDecision::Accept(fn(hw : World, fd : Int, leftover : Bytes, stop : host_runtime::CancelToken) -> Unit {
+        proxy_one(hw, fd, leftover, stop, data, port, upstream_path, method, hdrs, cl, chunked, lang)
+      })
+    }))
+  }
+  mount("/preview/")
+  if local_admin { mount("/admin-api/preview/") }
+}

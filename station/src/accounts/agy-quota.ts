@@ -9,10 +9,11 @@ import { AGY_FILE_TOKENS, agyCompany, agyHome, agyPlan, agyTakeBack, agyToken, g
 import { type Env, platform } from "../platform/index.ts";
 import { profileFetch } from "../ops/agent-env.ts";
 import { type Lang, Said, stationLang, tr } from "../ops/i18n.ts";
+import { code as noticeCode } from "../ops/notice-code.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
 import { RenewRefused } from "./console.ts";
-import type { ProfileQuota, QuotaWindow, Urls } from "./profiles.ts";
-import { at, okOrUnavailable, percent, windowLabel } from "./quota.ts";
+import type { ProfileQuota, QuotaWindow, QuotaWindowKind, Urls } from "./profiles.ts";
+import { at, okOrUnavailable, percent, windowKind, windowLabel } from "./quota.ts";
 
 type Json = any;
 
@@ -66,18 +67,19 @@ function groupMeta(groupName: string, bucketId: string): { suffix: string; scope
   return own !== "" ? { suffix: own, scope: own, modelScoped: true } : { suffix: groupName.trim() };
 }
 
-function windowDuration(rawWindow: string, bucketId: string): [number | null, string] {
+/// A bucket's window: its length, its label, and what it is (none for one the provider names in its own words).
+function windowDuration(rawWindow: string, bucketId: string): [number | null, string, QuotaWindowKind | undefined] {
   const w = rawWindow.trim().toLowerCase();
   const id = bucketId.trim().toLowerCase();
   const hours = /^(\d+)\s*h$/.exec(w) ?? /-(\d+)h$/.exec(id);
   if (hours) {
     const mins = Number(hours[1]) * 60;
-    return [mins, windowLabel(mins, `${hours[1]} 小时`)];
+    return [mins, windowLabel(mins, `${hours[1]} 小时`), windowKind(mins, "rolling")];
   }
-  if (w === "weekly" || id.endsWith("-weekly")) return [WEEK_MINUTES, "每周"];
-  if (w === "monthly" || id.endsWith("-monthly")) return [30 * DAY_MINUTES, "每月"];
-  if (w === "daily" || id.endsWith("-daily")) return [DAY_MINUTES, "1 天"];
-  return [null, rawWindow.trim() || "限额"];
+  if (w === "weekly" || id.endsWith("-weekly")) return [WEEK_MINUTES, "每周", "weekly"];
+  if (w === "monthly" || id.endsWith("-monthly")) return [30 * DAY_MINUTES, "每月", "monthly"];
+  if (w === "daily" || id.endsWith("-daily")) return [DAY_MINUTES, "1 天", "rolling"];
+  return rawWindow.trim() !== "" ? [null, rawWindow.trim(), undefined] : [null, "限额", "limit"];
 }
 
 export function agyAllowance(body: Json): { windows: QuotaWindow[]; scoped: QuotaWindow[] } {
@@ -101,11 +103,20 @@ export function agyAllowance(body: Json): { windows: QuotaWindow[]; scoped: Quot
       const used = b.disabled === true ? 100 : percent((1 - frac!) * 100);
       const bucketId = typeof b.bucketId === "string" ? b.bucketId : typeof b.id === "string" ? b.id : "";
       const rawWin = typeof b.refreshWindowLabel === "string" ? b.refreshWindowLabel : typeof b.window === "string" ? b.window : "";
-      const [minutes, base] = windowDuration(rawWin, bucketId);
+      const [minutes, base, kind] = windowDuration(rawWin, bucketId);
       const { suffix, scope, modelScoped } = groupMeta(groupName, bucketId);
-      const label = (multiGroup || scope !== undefined) && suffix !== "" ? `${base} · ${suffix}` : base;
+      const hasGroup = (multiGroup || scope !== undefined) && suffix !== "";
+      const label = hasGroup ? `${base} · ${suffix}` : base;
       const resetsAt = at(b.resetTime ?? b.reset_time);
-      const win: QuotaWindow = { label, usedPercent: used, resetsAt, minutes, ...(scope !== undefined ? { scope } : {}) };
+      const win: QuotaWindow = {
+        label,
+        ...(kind !== undefined ? { kind } : {}),
+        ...(hasGroup ? { group: suffix } : {}),
+        usedPercent: used,
+        resetsAt,
+        minutes,
+        ...(scope !== undefined ? { scope } : {}),
+      };
       if (modelScoped) scoped.push(win);
       else windows.push(win);
     }
@@ -138,6 +149,14 @@ function networkFailure(text: string): boolean {
     "network is unreachable",
     "no route to host",
     "temporary failure in name resolution",
+    "fetch failed",
+    "econnrefused",
+    "econnreset",
+    "etimedout",
+    "enotfound",
+    "eai_again",
+    "socket hang up",
+    "timed out",
   ].some((w) => lower.includes(w));
 }
 
@@ -203,6 +222,8 @@ export function agyModelWindows(body: Json): QuotaWindow[] {
     if (p === null) continue;
     out.push({
       label: `${windowLabel(300, "5 小时")} · ${suffix}`,
+      kind: "rolling",
+      group: suffix,
       usedPercent: percent((1 - p.frac) * 100),
       resetsAt: p.resetsAt,
       minutes: 300,
@@ -384,7 +405,7 @@ export async function agyQuota(home: string, sourceEnv: Env, urls: Urls, lang: L
   // Before sign-in (no token file in the profile's, none to take back from the keychain: agents/agy.ts `agyTakeBack`),
   // return signed out immediately without spawning `agy`.
   if (!(await agyTakeBack(home))) {
-    throw new Said(tr(lang, "station.quota.signInExpired"));
+    throw new Said(noticeCode("station.quota.signInExpired"), lang);
   }
   const baseEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(sourceEnv)) {
@@ -401,7 +422,7 @@ export async function agyQuota(home: string, sourceEnv: Env, urls: Urls, lang: L
   await mkdir(home, { recursive: true });
   const { code, stdout, stderr, authPrompted } = await runAgyUsage(command, runEnv, home);
   if (authPrompted) {
-    throw new RenewRefused(401, tr(lang, "station.quota.signInExpired"));
+    throw new RenewRefused(401, noticeCode("station.quota.signInExpired"), lang);
   }
   const parsed = parseJsonLine(stdout);
   if (parsed !== null && parsed.status === "SUCCESS") {
@@ -444,10 +465,10 @@ export async function agyQuota(home: string, sourceEnv: Env, urls: Urls, lang: L
   }
   // Google's words are of the account's free tier alone and come for paid accounts too, so they would send people
   // to the wrong cause: said as what they mean and where to look.
-  if (location) throw new Said(tr(lang, "station.quota.agyLocation"));
+  if (location) throw new Said(noticeCode("station.quota.agyLocation"), lang);
   const detail = clipKeepingLinks(said, 300);
   if (authFailure(detail)) {
-    throw new RenewRefused(401, tr(lang, "station.quota.signInExpired"));
+    throw new RenewRefused(401, noticeCode("station.quota.signInExpired"), lang);
   }
   if (networkFailure(detail)) {
     const err: NodeJS.ErrnoException = new Error(detail || "agy /usage network error");

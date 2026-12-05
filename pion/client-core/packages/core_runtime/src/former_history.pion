@@ -1,0 +1,258 @@
+// Copy history after the first frame, in primary-key order. A newer entry that the
+// station has already sent wins. Closing or switching a handle stops its import.
+import "base_codec"
+import "sync"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+enum FormerStep {
+  Page(String, String)
+  Check
+  Directory
+  NextLog
+  Chunk(FormerChunk)
+  Save(FormerChunk, Int)
+  Waiting
+  Finish
+  Checkpoint
+  Done
+}
+
+struct FormerChunk {
+  key : String
+  station : String
+  id : String
+  thread : Bool
+  first : Int
+  last : Int
+  items : Array[base_codec::Json]
+}
+
+struct FormerHistory {
+  source : sql::Sql
+  target : sql::Sql
+  sh : shell::Shell
+  owned : Array[String]
+  key : String
+  mut reading : Option[Int64]
+  mut next : FormerStep
+  mut logs : Array[(String,base_codec::Json)]
+  mut position : Int
+}
+
+fn FormerHistory::stop(self : FormerHistory) -> Unit {
+  self.next = FormerStep::Done
+  match self.reading {
+    Some(id) => { self.reading = None; self.sh.refuse(id, "account history closed") }
+    None => ()
+  }
+  if !self.source.is_closed() { self.source.close() }
+}
+
+fn FormerHistory::drop_workspace(self : FormerHistory, ws : String) -> Unit {
+  for i in 0..<self.owned.length() {
+    if self.owned[i] == ws {
+      self.owned[i] = self.owned[self.owned.length() - 1]
+      let _ = self.owned.pop()
+      break
+    }
+  }
+  match self.next {
+    FormerStep::Chunk(log) | FormerStep::Save(log, _) if former_workspace(log.station) == ws =>
+    self.next = FormerStep::NextLog
+    _ => ()
+  }
+}
+
+fn FormerHistory::sync_revoked(self : FormerHistory) -> Bool {
+  let kept = match filter_revoked_workspaces(self.target, self.owned) {
+    Ok(ids) => ids
+    Err(e) => { self.fail(e); return false }
+  }
+  if kept.length() < self.owned.length() {
+    for ws in self.owned.copy() { if !kept.contains(ws) { self.drop_workspace(ws) } }
+  }
+  true
+}
+
+fn FormerHistory::fail(self : FormerHistory,e : String) -> Unit {
+  log_runtime_warn("former history import: " + e)
+  self.stop()
+}
+
+// One page, host read or log per wake. Even an immediate shell answer cannot start the next chunk here.
+fn former_history_turn(pool : AccountDbPool, changed : (String,String,Map[String,Bool]) -> Unit = fn(_sub,_table,_owners) { () }) -> Bool {
+  let mut advanced = false
+  for sub in pool.histories.keys() {
+    let job = match pool.histories.get(sub) { Some(h) => h; None => continue }
+    if job.target.is_closed() { job.stop() }
+    match job.next {
+      FormerStep::Done => { pool.histories.remove(sub); continue }
+      FormerStep::Waiting => ()
+      _ => if !advanced {
+        job.turn(pool.publishing_import,fn(table : String, owners : Map[String,Bool]) -> Unit { changed(sub,table,owners) })
+        advanced = true
+      }
+    }
+  }
+  advanced
+}
+
+fn FormerHistory::read(self : FormerHistory,key : String,k : (Option[base_codec::Json]) -> Unit, station : String = "") -> Unit {
+  self.next = FormerStep::Waiting
+  let _ = self.sh.rt.fork_quiet_named("former-history:read", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    match self.next {
+      FormerStep::Waiting => ()
+      _ => { done(effect::Exit::Succeeded(())); return }
+    }
+    read_storage_json_state_k(self.sh, key, fn(read : sync::HostStorageRead) -> Unit {
+      self.reading = None
+      done(effect::Exit::Succeeded(()))
+      if self.target.is_closed() { self.stop(); return }
+      match self.next { FormerStep::Waiting => (); _ => return }
+      if station != "" && !self.owned.contains(former_workspace(station)) { self.next = FormerStep::NextLog; return }
+      match read {
+        sync::HostStorageRead::Found(value) => k(Some(value))
+        sync::HostStorageRead::Absent => k(None)
+        sync::HostStorageRead::ReadError(e) => self.fail(e)
+      }
+    }, called=fn(id : Int64) -> Unit { self.reading = Some(id) })
+  })
+}
+
+fn FormerHistory::turn(self : FormerHistory, publishing : Map[String,Bool], changed : (String,Map[String,Bool]) -> Unit) -> Unit {
+  // A mount can replay pendingMe before the session installs its removal hook. Save checks at its write.
+  if !(self.next is FormerStep::Save(_, _)) && !self.sync_revoked() { return }
+  match self.next {
+    FormerStep::Page(table,after) => match self.page(table,after,changed) {
+      Err(e) => self.fail(e)
+      Ok(Some(last)) => self.next = FormerStep::Page(table,last)
+      Ok(None) if table == "entry" => self.next = FormerStep::Page("transcript","")
+      Ok(None) => { self.source.close(); self.next = FormerStep::Check }
+    }
+    FormerStep::Check => self.read("kept-read",fn(v : Option[base_codec::Json]) -> Unit {
+      self.next = if v.is_some() { FormerStep::Finish } else { FormerStep::Directory }
+    })
+    FormerStep::Directory => self.read("kept",fn(v : Option[base_codec::Json]) -> Unit {
+      match v { Some(base_codec::Json::Obj(logs)) => { self.logs = logs; self.next = FormerStep::NextLog }; _ => self.next = FormerStep::Finish }
+    })
+    FormerStep::NextLog => self.next_log()
+    FormerStep::Chunk(chunk) => self.read_chunk(chunk)
+    FormerStep::Save(chunk, offset) => self.save_page(chunk, offset,changed)
+    FormerStep::Finish => match store::put_meta(self.target,"imported","former records") {
+      sql::SqlResult::Err(e) => self.fail(e.message)
+      sql::SqlResult::Ok(_) => self.next = FormerStep::Checkpoint
+    }
+    FormerStep::Checkpoint => match account_checkpoint(self.target) {
+      Err(e) => self.fail(e)
+      Ok(false) => ()
+      Ok(true) => {
+        self.next = FormerStep::Waiting
+        publishing.set(self.key,true)
+        write_storage_json_k(self.sh,self.key,former_mark("imported"),fn(r : Result[Unit,String]) -> Unit {
+          publishing.remove(self.key)
+          match r { Err(e) => self.fail(e); Ok(_) => self.stop() }
+        })
+      }
+    }
+    _ => ()
+  }
+}
+
+fn former_log_insert(table : String) -> String {
+  if table == "entry" { "INSERT OR IGNORE INTO entry(station,thread,n,json) VALUES (?,?,?,?)" }
+  else { "INSERT OR IGNORE INTO transcript(station,session,i,json) VALUES (?,?,?,?)" }
+}
+
+fn FormerHistory::page(self : FormerHistory, table : String, after : String, changed : (String,Map[String,Bool]) -> Unit) -> Result[Option[String], String] {
+  let rows = match self.source.all("SELECT key, CAST(value AS TEXT) FROM records WHERE tbl=? AND key>? ORDER BY key LIMIT 128", params=[base_codec::json_str(table),base_codec::json_str(after)]) { sql::SqlResult::Ok(rs) => rs; sql::SqlResult::Err(e) => return Err(e.message) }
+  let owners : Map[String,Bool] = Map::new()
+  let batch = sql::Burst::new(self.target)
+  match batch.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for row in rows {
+      let parts = sql::col_text(row, 0).split("\u{1}")
+      if parts.length() != 3 || !self.owned.contains(former_workspace(parts[0])) { continue }
+      let n = match base_codec::parse_int64_str(parts[2]) { Some(v) => v; None => continue }
+      let raw = sql::col_text(row,1)
+      match base_codec::json_parse(raw) { base_codec::JsonParseResult::Err(_) => continue; _ => () }
+      match b.run(former_log_insert(table), params=[base_codec::json_str(parts[0]), base_codec::json_str(parts[1]), base_codec::json_int64(n),base_codec::json_str(raw)]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(count) => if count > 0 { owners.set(parts[0] + "\u{01}" + parts[1],true) }
+      }
+    }
+    sql::SqlResult::Ok(())
+  }) { sql::SqlResult::Err(e) => return Err(e.message); _ => () }
+  if owners.length() > 0 { changed(table,owners) }
+  if rows.length() < 128 { Ok(None) } else { Ok(Some(sql::col_text(rows[rows.length()-1],0))) }
+}
+
+fn FormerHistory::next_log(self : FormerHistory) -> Unit {
+  if self.position >= self.logs.length() { self.next = FormerStep::Finish; return }
+  let (key,doc) = self.logs[self.position]
+  self.position += 1
+  let station = match base_codec::json_get(doc,"station") { Some(base_codec::Json::Str(s)) => s; _ => return }
+  if !self.owned.contains(former_workspace(station)) { return }
+  let thread = key.starts_with("thread/" + station + "/")
+  if !thread && !key.starts_with("transcript/" + station + "/") { return }
+  let prefix = if thread { "thread/" } else { "transcript/" }
+  let id = key.slice(prefix.length()+station.length()+1,key.length())
+  self.read(key + "/meta",fn(value : Option[base_codec::Json]) -> Unit {
+    self.next = FormerStep::NextLog
+    let meta = match value { Some(m) => m; None => return }
+    let first = former_log_number(meta,"first")
+    let last = former_log_number(meta,"last")
+    if first < (if thread { 1 } else { 0 }) || last < first { return }
+    self.next = FormerStep::Chunk(FormerChunk::{key,station,id,thread,first,last,items:[]})
+  }, station=station)
+}
+
+fn FormerHistory::read_chunk(self : FormerHistory, log : FormerChunk) -> Unit {
+  let base = if log.thread { 1 } else { 0 }
+  let start = log.first + log.items.length()
+  let c = (start-base)/256
+  let end = (c+1)*256+base-1
+  let last = if end < log.last { end } else { log.last }
+  self.read(log.key + "/" + c.to_string(), fn(value : Option[base_codec::Json]) -> Unit {
+    self.next = FormerStep::NextLog
+    let items = match value { Some(base_codec::Json::Arr(xs)) if xs.length() == last-start+1 => xs; _ => return }
+    for i in 0..<items.length() {
+      if log.thread && former_log_number(items[i],"n") != start+i { return }
+      log.items.push(items[i])
+    }
+    if last < log.last { self.next = FormerStep::Chunk(log); return }
+    self.next = FormerStep::Save(log, 0)
+  }, station=log.station)
+}
+
+fn FormerHistory::save_page(self : FormerHistory, log : FormerChunk, offset : Int, changed : (String,Map[String,Bool]) -> Unit) -> Unit {
+  if !self.sync_revoked() { return }
+  if !self.owned.contains(former_workspace(log.station)) { self.next = FormerStep::NextLog; return }
+  let end = if log.items.length()-offset > 128 { offset+128 } else { log.items.length() }
+  let table = if log.thread { "entry" } else { "transcript" }
+  let wrote = [false]
+  match sql::Burst::new(self.target).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for i in offset..<end {
+      match b.run(former_log_insert(table),params=[base_codec::json_str(log.station),base_codec::json_str(log.id),base_codec::json_int(log.first+i),base_codec::json_str(base_codec::json_stringify(log.items[i]))]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(count) => if count > 0 { wrote[0] = true }
+      }
+    }
+    sql::SqlResult::Ok(())
+  }) {
+    sql::SqlResult::Err(e) => self.fail(e.message)
+    _ => {
+      self.next = if end < log.items.length() { FormerStep::Save(log,end) } else { FormerStep::NextLog }
+      if wrote[0] {
+        let owners : Map[String,Bool] = Map::new()
+        owners.set(log.station + "\u{01}" + log.id,true)
+        changed(table,owners)
+      }
+    }
+  }
+}
+
+fn former_log_number(doc : base_codec::Json, key : String) -> Int {
+  match base_codec::json_get(doc,key) { Some(base_codec::Json::Num(v,_)) if v >= 0.0 && v <= 2147483391.0 && v.to_int().to_double() == v => v.to_int(); _ => -1 }
+}

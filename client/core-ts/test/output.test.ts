@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { specOf, type Spec } from "../src/collections.ts";
 import { markdown } from "../src/markdown.ts";
+import { conformTy } from "../src/conform.ts";
 import { Output } from "../src/output.ts";
 import * as present from "../src/present.ts";
 import { deepFreeze, isObject, shaped } from "../src/util.ts";
@@ -267,4 +268,36 @@ test("the_very_object_sent_by_two_topics_of_two_shapes_goes_out_in_each_ones_sha
     assert.equal(sr.id, "a");
     assert.equal(lr.id, "a");
   }
+});
+
+test("tolerant_shape_degrades_bad_optional_fields_and_drops_bad_list_items_while_strict_fails", () => {
+  const c = { now: Date.UTC(2026, 10, 12, 4, 30, 10), offsetMin: 480 };
+  const badCardMsg = Object.freeze({
+    thread: 1, seq: 1, ts: "1.0", authorKind: "agent", author: "chat:1",
+    attachments: [], quotes: [], createdAt: 1000, mine: false, system: false,
+    text: "hello", waiting: false, by: { name: "Claude" }, card: { assignee: "a@b.com" },
+  });
+  const strictMsg = conformTy("ChatMessage", badCardMsg, "messages[0]");
+  assert.ok("error" in strictMsg);
+
+  const dropped: [string, string][] = [];
+  const tolerantMsg = conformTy("ChatMessage", badCardMsg, "messages[0]", (path, err) => dropped.push([path, err]));
+  assert.ok("ok" in tolerantMsg, JSON.stringify(tolerantMsg));
+  assert.equal((tolerantMsg.ok as { seq: number; card?: unknown }).card, undefined);
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0]![0], "messages[0].card");
+
+  const goodRow = Object.freeze({ id: "a", session: "s-a", title: "a", agents: [], unread: false, station: "w/s", stationName: "S" });
+  const badRow = Object.freeze({ id: 123, session: "s-bad" });
+  const chatsTopic = { topic: "chats", scope: "w" } as const;
+  const chatsRaw = { stations: [], days: [{ daysAgo: 0, label: "今天", items: [badRow, goodRow] }] };
+  const strictChats = new Output().shape(chatsTopic, chatsRaw, c, true);
+  assert.ok("error" in strictChats);
+
+  const droppedRows: [string, string][] = [];
+  const tolerantChats = new Output().shape(chatsTopic, chatsRaw, c, true, (path, err) => droppedRows.push([path, err]));
+  assert.ok("ok" in tolerantChats, JSON.stringify(tolerantChats));
+  const items = (tolerantChats.ok as { days: { items: { id: string }[] }[] }).days[0]!.items;
+  assert.deepEqual(items.map((x) => x.id), ["a"]);
+  assert.equal(droppedRows.length, 1);
 });

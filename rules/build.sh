@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the rules for JS (rules/js/rules.js, committed: station, cloud and the core take it as it is, with no MoonBit
-# to build it). MBUI_TOOLS, as apps/mbui's scripts have it, says where moon is.
+# to build it). MBUI_TOOLS, as pion/app/scripts/beta.sh tools sets it, says where moon is.
 set -e
 cd "$(dirname "$0")"
 [ -n "$MBUI_TOOLS" ] && export MOON_HOME=$MBUI_TOOLS/moon PATH=$MBUI_TOOLS/moon/bin:$PATH

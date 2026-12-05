@@ -41,14 +41,16 @@ existing relay and proxy still work. Restore the saved anchor if validation fail
 
 # Marking the mesh's packets (DSCP)
 
-Set `STILLFAIL_MESH_DSCP=<1–63>` (a Monoid Machine's station image sets `43`) to mark every iroh packet of the station
-with that DSCP: its QUIC datagrams, and its connections to the relays (the TCP dial, its first SYN included, and the
-relays' UDP way). A router that expects the mark can then send them their own way, e.g. a Monoid Machine's `edge` lets
-them past its proxy and clears the mark on the way out. Unset, nothing is marked. A value outside 1–63, or one on a
-system where packets cannot be marked (Linux and macOS can), fails the bind; it is never silently ignored. It is read
-when the station binds its endpoint, so a change needs the station's service restarted, as for
+Set `STILLFAIL_MESH_DSCP=<1–63>` (a Monoid Machine's station image sets `43`) to mark every iroh and Monoid Hub packet
+of the station with that DSCP: its QUIC datagrams, its connections to the relays (the TCP dial, its first SYN included,
+and the relays' UDP way), and its outbound WebSocket connection to Monoid Hub (the TCP dial, its first SYN included).
+A router that expects the mark can then send them their own way, e.g. a Monoid Machine's `edge` lets them past its proxy
+and clears the mark on the way out. Unset, nothing is marked. A value outside 1–63, or one on a system where packets
+cannot be marked (Linux and macOS can), fails the bind and refuses to open the Hub connection; it is never silently
+ignored. It is read when the station starts, so a change needs the station's service restarted, as for
 `STILLFAIL_MESH_BIND_ADDR`.
 
 Set it only for a router that expects it. Any network that honours DSCP (a provider's, an office's QoS) may queue,
 reprioritise, re-mark or drop marked packets differently from the rest. The station's other traffic (still.fail cloud,
-DNS, the relays' HTTPS latency probes) is not marked.
+including Hub JWT requests to `POST /v1/stations/hub/token`, DNS lookups including Hub hostnames, and the relays' HTTPS
+latency probes) is not marked.

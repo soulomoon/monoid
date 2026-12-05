@@ -84,7 +84,8 @@ function postText(content: Json, message: string, bot: string): [string, Inbound
         if (key !== "") files.push({ id: key, name: `${key}.png`, size: 0, url: resourceUrl(message, key, "image") });
       } else if (tag === "media") {
         const key = text(el.file_key);
-        if (key !== "") files.push({ id: key, name: text(el.file_name) || `${key}.mp4`, size: 0, url: resourceUrl(message, key, "file") });
+        const cover = text(el.image_key);
+        if (key !== "") files.push({ id: key, name: text(el.file_name) || `${key}.mp4`, size: 0, url: resourceUrl(message, key, "file"), ...(cover !== "" ? { thumbUrl: resourceUrl(message, cover, "image") } : {}) });
       } else if (tag === "code_block") line += `\n\`\`\`${text(el.language).toLowerCase()}\n${text(el.text).replace(/\n$/, "")}\n\`\`\`\n`;
       else if (tag === "md") line += text(el.text);
       else if (tag === "emotion") line += `[${text(el.emoji_type)}]`;
@@ -126,8 +127,9 @@ export function messageOf(event: Json, bot: string): FeishuMessage | null {
     if (key !== "") files.push({ id: key, name: `${key}.png`, size: 0, url: resourceUrl(id, key, "image") });
   } else if (kind === "file" || kind === "audio" || kind === "media") {
     const key = text(content?.file_key);
+    const cover = kind === "media" ? text(content?.image_key) : "";
     const fallback = kind === "audio" ? `${key}.opus` : kind === "media" ? `${key}.mp4` : key;
-    if (key !== "") files.push({ id: key, name: text(content?.file_name) || fallback, size: 0, url: resourceUrl(id, key, "file") });
+    if (key !== "") files.push({ id: key, name: text(content?.file_name) || fallback, size: 0, url: resourceUrl(id, key, "file"), ...(cover !== "" ? { thumbUrl: resourceUrl(id, cover, "image") } : {}) });
   } else said = `[${kind || "message"}]`;
   if (kind !== "text" && kind !== "post") addressed = mentions.some((x) => text(x?.id?.open_id) === bot);
   const p2p = text(m?.chat_type) === "p2p";

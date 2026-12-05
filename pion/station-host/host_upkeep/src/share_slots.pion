@@ -1,0 +1,724 @@
+import "base_codec"
+import "host_mesh"
+
+// Cross-station account concurrency limits (station/src/share/index.ts):
+// A shared subscription profile's `maxConcurrentSessions` applies across every station sharing
+// that account, coordinated by its host over `share.slotClaim`, `share.slotRelease`,
+// `share.slotRenew`, and `share.slots` deltas.
+
+let SLOT_LEASE_MS : Int64 = 300000L
+let SLOT_RENEW_MS : Int64 = 120000L
+let SLOT_CLAIM_WAIT_MS : Int64 = 3000L
+
+struct PendingSlotClaim {
+  host : String
+  share_id : String
+  profile_id : String
+  session : String
+  deadline : Int64
+  mut replied : Bool
+  reply : Channel[Result[String, String]]
+}
+
+struct HostedSlot {
+  peer : String
+  session : String
+  mut share_id : String
+  mut profile_id : String
+  account_key : String
+  mut expires_at : Int64
+}
+
+struct HeldSlot {
+  host : String
+  share_id : String
+  profile_id : String
+}
+
+pub struct SlotBook {
+  epoch : String
+  hosted : Map[String, HostedSlot]
+  last_told : Map[String, String]
+  borrowed_other_active : Map[String, Int]
+  borrowed_host_cap : Map[String, Option[Int]]
+  borrowed_held : Map[String, HeldSlot]
+  host_epoch : Map[String, String]
+  unsupported_hosts : Map[String, Bool]
+  pending_claims : Map[Int64, PendingSlotClaim]
+  mut next_renew_at : Int64
+}
+
+fn SlotBook::new() -> SlotBook {
+  let epoch = match new_share_id() { Ok(s) => s; Err(_) => "ep-0" }
+  SlotBook::{
+    epoch: epoch,
+    hosted: Map::new(),
+    last_told: Map::new(),
+    borrowed_other_active: Map::new(),
+    borrowed_host_cap: Map::new(),
+    borrowed_held: Map::new(),
+    host_epoch: Map::new(),
+    unsupported_hosts: Map::new(),
+    pending_claims: Map::new(),
+    next_renew_at: -1L,
+  }
+}
+
+/// Single canonical account key across claim, renew, broadcast, and selection (`sessions/accounts.ts:260-266`):
+/// `account:<email>` when subscription email or `share.email` is known, else `profile:<id>`.
+pub fn resolve_account_key(data : String, p : base_codec::Json) -> String {
+  match email_of_disk(data, p) {
+    Some(e) if e != "" => "account:" + e
+    _ => "profile:" + jstr(p, "id")
+  }
+}
+
+/// Effective concurrency cap for an account (`sessions/accounts.ts:494-505`): minimum positive
+/// `maxConcurrentSessions` across all profiles sharing the same account key (including host-reported
+/// `remoteCap` for borrowed copies).
+fn resolve_account_cap(data : String, p : base_codec::Json, slots : SlotBook) -> Option[Int] {
+  let ak = resolve_account_key(data, p)
+  let mut best : Option[Int] = None
+  let consider = fn(c : Int) -> Unit {
+    if c <= 0 { return }
+    match best {
+      Some(b) if c >= b => ()
+      _ => best = Some(c)
+    }
+  }
+  match jget(p, "maxConcurrentSessions") { Num(n, _) => consider(n.to_int()); _ => () }
+  let sid = jstr(jget(p, "share"), "id")
+  if sid != "" {
+    match slots.borrowed_host_cap.get(sid) { Some(Some(c)) => consider(c); _ => () }
+  }
+  for other in config_profiles_disk(data) {
+    if resolve_account_key(data, other) != ak { continue }
+    match jget(other, "maxConcurrentSessions") { Num(n, _) => consider(n.to_int()); _ => () }
+    let osid = jstr(jget(other, "share"), "id")
+    if osid != "" {
+      match slots.borrowed_host_cap.get(osid) { Some(Some(c)) => consider(c); _ => () }
+    }
+  }
+  best
+}
+
+fn resolve_account_protection(p : base_codec::Json, cap : Option[Int]) -> Bool {
+  cap.is_some() && jtrue(p, "newAccountProtection")
+}
+
+fn SlotBook::prune_expired(self : SlotBook, now : Int64) -> Array[String] {
+  let freed : Array[String] = []
+  let gone : Array[String] = []
+  for k in self.hosted.keys() {
+    let e = self.hosted[k]
+    if e.expires_at <= now {
+      gone.push(k)
+      if !freed.contains(e.account_key) { freed.push(e.account_key) }
+    }
+  }
+  for k in gone { let _ = self.hosted.remove(k) }
+  freed
+}
+
+fn SlotBook::delay(self : SlotBook, now : Int64) -> Int64 {
+  let mut best = -1L
+  for k in self.hosted.keys() {
+    let e = self.hosted[k]
+    let left = if e.expires_at > now { e.expires_at - now } else { 0L }
+    if best < 0L || left < best { best = left }
+  }
+  if self.next_renew_at >= 0L && self.borrowed_held.length() > 0 {
+    let left = if self.next_renew_at > now { self.next_renew_at - now } else { 0L }
+    if best < 0L || left < best { best = left }
+  }
+  for tok in self.pending_claims.keys() {
+    let p = self.pending_claims[tok]
+    if p.replied { continue }
+    let left = if p.deadline > now { p.deadline - now } else { 0L }
+    if best < 0L || left < best { best = left }
+  }
+  best
+}
+
+fn SlotBook::hosted_remote_active(self : SlotBook, account_key : String, exclude_peer : String, now : Int64) -> Int {
+  let mut count = 0
+  for k in self.hosted.keys() {
+    let e = self.hosted[k]
+    if e.account_key == account_key && e.expires_at > now && (exclude_peer == "" || e.peer != exclude_peer) {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn slot_sig(other_active : Int, cap : Option[Int]) -> String {
+  other_active.to_string() + ":" + match cap { Some(c) => c.to_string(); None => "" }
+}
+
+/// Counts local active sessions on this station for `account_key` (`local_active` holds `profile_id -> count`).
+fn Sharing::local_active_for(self : Sharing, account_key : String) -> Int {
+  let snap : Map[String, Int] = Map::new()
+  let m = self.local_active.lock()
+  for k in m.keys() { snap.set(k, m[k]) }
+  self.local_active.unlock()
+  let mut total = 0
+  for p in config_profiles_disk(self.data) {
+    let pid = jstr(p, "id")
+    match snap.get(pid) {
+      Some(c) if c > 0 && resolve_account_key(self.data, p) == account_key => total = total + c
+      _ => ()
+    }
+  }
+  total
+}
+
+fn Sharing::host_other_active_for(self : Sharing, account_key : String, peer : String, now : Int64) -> Int {
+  self.local_active_for(account_key) + self.slots.hosted_remote_active(account_key, peer, now)
+}
+
+fn Sharing::sync_borrowed_view(self : Sharing, share_id : String) -> Unit {
+  let active = self.slots.borrowed_other_active.get(share_id).unwrap_or(0)
+  let cap = match self.slots.borrowed_host_cap.get(share_id) { Some(Some(c)) => c; _ => 0 }
+  let view = self.slots_view.lock()
+  view.set(share_id, active.to_string() + ":" + cap.to_string())
+  self.slots_view.unlock()
+}
+
+fn Sharing::wake_sessions(self : Sharing) -> Unit {
+  match self.sessions {
+    Some((_, _, wake)) if wake != 0L => sth_push_sys(wake, ptr_null(), 0L)
+    _ => ()
+  }
+}
+
+fn Sharing::wake_slot_freed(self : Sharing) -> Unit {
+  self.slot_freed.store(1)
+  self.wake_sessions()
+}
+
+/// Consumes and reports whether any remote/host slot freed since last check.
+pub fn ShareHandle::take_slot_freed(self : ShareHandle) -> Bool {
+  if self.slot_freed.load() != 0 {
+    self.slot_freed.store(0)
+    true
+  } else {
+    false
+  }
+}
+
+/// Updates local active session counts per profile id and wakes the share actor to broadcast slot deltas.
+pub fn ShareHandle::set_local_active(self : ShareHandle, counts : Map[String, Int]) -> Unit {
+  let m = self.local_active.lock()
+  let mut changed = m.length() != counts.length()
+  if !changed {
+    for k in counts.keys() {
+      if m.get(k) != Some(counts[k]) { changed = true; break }
+    }
+  }
+  if changed {
+    m.clear()
+    for k in counts.keys() { m.set(k, counts[k]) }
+  }
+  self.local_active.unlock()
+  if changed { let _ = self.input.send(ShareMsg::LocalActiveChanged) }
+}
+
+/// Active sessions on other stations sharing `profile_id`'s account (`share/index.ts` `remoteActive`).
+pub fn ShareHandle::remote_active(self : ShareHandle, w : World, data : String, profile_id : String) -> Int {
+  let _ = w
+  let p = match profile_by_id_disk(data, profile_id) { Some(p) => p; None => return 0 }
+  let sid = jstr(jget(p, "share"), "id")
+  if sid == "" { return 0 }
+  let view = self.slots_view.lock()
+  let raw = view.get(sid).unwrap_or("")
+  self.slots_view.unlock()
+  let colon = raw.index_of(":")
+  if colon <= 0 { return 0 }
+  match sql_db::parse_int64_strict(raw.slice(0, colon)) { Some(n) => n.to_int(); None => 0 }
+}
+
+/// Host-reported concurrency cap for a borrowed profile (`share/index.ts` `remoteCap`).
+pub fn ShareHandle::remote_cap(self : ShareHandle, w : World, data : String, profile_id : String) -> Option[Int] {
+  let _ = w
+  let p = match profile_by_id_disk(data, profile_id) { Some(p) => p; None => return None }
+  if !borrowed_profile(p) || !subscription(p) { return None }
+  let sid = jstr(jget(p, "share"), "id")
+  if sid == "" { return None }
+  let view = self.slots_view.lock()
+  let raw = view.get(sid).unwrap_or("")
+  self.slots_view.unlock()
+  let colon = raw.index_of(":")
+  if colon < 0 { return None }
+  match sql_db::parse_int64_strict(raw.slice(colon + 1, raw.length())) {
+    Some(n) if n > 0L => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn Sharing::broadcast_slots_for_account(self : Sharing, now : Int64, account_key : String, skip_peer : String) -> Unit {
+  let own = hosted_shares_disk(self.data)
+  let local_active = self.local_active_for(account_key)
+  for id in own.keys() {
+    let p = own[id]
+    if resolve_account_key(self.data, p) != account_key { continue }
+    let hosted = match self.state.hosted.get(id) { Some(h) => h; None => continue }
+    let cap = resolve_account_cap(self.data, p, self.slots)
+    let remote_total = self.slots.hosted_remote_active(account_key, "", now)
+    let view = self.slots_view.lock()
+    view.set(id, remote_total.to_string() + ":" + match cap { Some(c) => c.to_string(); None => "0" })
+    self.slots_view.unlock()
+    let told = told_of(hosted)
+    for peer in keys_of(told) {
+      if peer == skip_peer || peer == self.rosters.station { continue }
+      let other_active = local_active + self.slots.hosted_remote_active(account_key, peer, now)
+      let sig = slot_sig(other_active, cap)
+      let tkey = id + "\x00" + peer
+      if self.slots.last_told.get(tkey) == Some(sig) { continue }
+      self.slots.last_told.set(tkey, sig)
+      let cap_j = match cap { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("share.slots")),
+        ("id", base_codec::json_str(id)),
+        ("active", base_codec::json_int(other_active)),
+        ("cap", cap_j),
+        ("slotEpoch", base_codec::json_str(self.slots.epoch)),
+      ])
+      self.ask(peer, None, req, SlotPushed(tkey, sig))
+    }
+  }
+}
+
+fn Sharing::local_active_changed(self : Sharing, now : Int64) -> Unit {
+  let seen_accounts : Map[String, Bool] = Map::new()
+  let own = hosted_shares_disk(self.data)
+  for id in own.keys() {
+    let p = own[id]
+    let ak = resolve_account_key(self.data, p)
+    if !seen_accounts.contains(ak) {
+      seen_accounts.set(ak, true)
+      self.broadcast_slots_for_account(now, ak, "")
+    }
+  }
+}
+
+/// Unified `share.slotClaim` handler using `resolve_account_key` consistently with `handle_slot_renew`.
+fn Sharing::handle_slot_claim(self : Sharing, now : Int64, peer : String, share_id : String, p : base_codec::Json, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let session = jstr(request, "session")
+  if session == "" { return Err("missing session") }
+  let force = jtrue(request, "force")
+  let expired = self.slots.prune_expired(now)
+  if expired.length() > 0 {
+    for k in expired { self.broadcast_slots_for_account(now, k, "") }
+    self.wake_slot_freed()
+  }
+  let account_key = resolve_account_key(self.data, p)
+  let cap = resolve_account_cap(self.data, p, self.slots)
+  let protection = resolve_account_protection(p, cap)
+  let cap_j = match cap { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }
+  let slot_key = peer + "\x00" + session
+  match self.slots.hosted.get(slot_key) {
+    Some(existing) if existing.account_key == account_key => {
+      existing.share_id = share_id
+      existing.profile_id = jstr(p, "id")
+      existing.expires_at = now + SLOT_LEASE_MS
+      let other_active = self.host_other_active_for(account_key, peer, now)
+      self.slots.last_told.set(share_id + "\x00" + peer, slot_sig(other_active, cap))
+      return Ok(base_codec::json_obj([
+        ("ok", base_codec::json_bool(true)),
+        ("otherActive", base_codec::json_int(other_active)),
+        ("cap", cap_j),
+        ("protection", base_codec::json_bool(protection)),
+        ("slotEpoch", base_codec::json_str(self.slots.epoch)),
+      ]))
+    }
+    _ => ()
+  }
+  let total_active = self.local_active_for(account_key) + self.slots.hosted_remote_active(account_key, "", now)
+  match cap {
+    Some(c) if !force && c > 0 && total_active >= c => {
+      let other_active = self.host_other_active_for(account_key, peer, now)
+      self.slots.last_told.set(share_id + "\x00" + peer, slot_sig(other_active, cap))
+      return Ok(base_codec::json_obj([
+        ("ok", base_codec::json_bool(false)),
+        ("capped", base_codec::json_bool(true)),
+        ("active", base_codec::json_int(total_active)),
+        ("otherActive", base_codec::json_int(other_active)),
+        ("cap", base_codec::json_int(c)),
+        ("protection", base_codec::json_bool(protection)),
+        ("slotEpoch", base_codec::json_str(self.slots.epoch)),
+      ]))
+    }
+    _ => ()
+  }
+  match self.slots.hosted.get(slot_key) {
+    Some(prev) => {
+      let _ = self.slots.hosted.remove(slot_key)
+      self.broadcast_slots_for_account(now, prev.account_key, "")
+      self.wake_slot_freed()
+    }
+    None => ()
+  }
+  self.slots.hosted.set(slot_key, HostedSlot::{
+    peer: peer,
+    session: session,
+    share_id: share_id,
+    profile_id: jstr(p, "id"),
+    account_key: account_key,
+    expires_at: now + SLOT_LEASE_MS,
+  })
+  let other_active = self.host_other_active_for(account_key, peer, now)
+  self.slots.last_told.set(share_id + "\x00" + peer, slot_sig(other_active, cap))
+  self.broadcast_slots_for_account(now, account_key, peer)
+  Ok(base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("otherActive", base_codec::json_int(other_active)),
+    ("cap", cap_j),
+    ("protection", base_codec::json_bool(protection)),
+    ("slotEpoch", base_codec::json_str(self.slots.epoch)),
+  ]))
+}
+
+fn Sharing::handle_slot_release(self : Sharing, now : Int64, peer : String, share_id : String, request : base_codec::Json) -> base_codec::Json {
+  let session = jstr(request, "session")
+  if session == "" { return base_codec::json_obj([("released", base_codec::json_bool(false))]) }
+  let slot_key = peer + "\x00" + session
+  match self.slots.hosted.get(slot_key) {
+    Some(existing) if share_id == "" || existing.share_id == share_id => {
+      let _ = self.slots.hosted.remove(slot_key)
+      self.broadcast_slots_for_account(now, existing.account_key, "")
+      self.wake_slot_freed()
+      base_codec::json_obj([("released", base_codec::json_bool(true))])
+    }
+    _ => base_codec::json_obj([("released", base_codec::json_bool(false))])
+  }
+}
+
+fn Sharing::handle_slot_renew(self : Sharing, now : Int64, peer : String, request : base_codec::Json) -> base_codec::Json {
+  let affected : Map[String, Bool] = Map::new()
+  let mut freed = false
+  for k in self.slots.prune_expired(now) { affected.set(k, true); freed = true }
+  let own = hosted_shares_disk(self.data)
+  let wanted : Map[String, (String, String, String)] = Map::new()
+  match jget(request, "active") {
+    Arr(items) => {
+      for item in items {
+        let id = jstr(item, "id")
+        let session = jstr(item, "session")
+        if id == "" || session == "" { continue }
+        match own.get(id) {
+          Some(p) if may_use(self.allow_now(p), peer) && (!self.rosters.known || self.reach(p, peer).is_some()) => {
+            wanted.set(peer + "\x00" + session, (id, jstr(p, "id"), resolve_account_key(self.data, p)))
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let drop : Array[String] = []
+  for slot_key in self.slots.hosted.keys() {
+    let entry = self.slots.hosted[slot_key]
+    if entry.peer != peer { continue }
+    match wanted.get(slot_key) {
+      Some((_, _, ak)) if ak == entry.account_key => ()
+      _ => {
+        drop.push(slot_key)
+        affected.set(entry.account_key, true)
+        freed = true
+      }
+    }
+  }
+  for k in drop { let _ = self.slots.hosted.remove(k) }
+  for slot_key in wanted.keys() {
+    let (share_id, pid, ak) = wanted[slot_key]
+    let prev_ak = match self.slots.hosted.get(slot_key) { Some(e) => e.account_key; None => "" }
+    let sep = slot_key.index_of("\x00")
+    let session = if sep >= 0 { slot_key.slice(sep + 1, slot_key.length()) } else { "" }
+    self.slots.hosted.set(slot_key, HostedSlot::{
+      peer: peer,
+      session: session,
+      share_id: share_id,
+      profile_id: pid,
+      account_key: ak,
+      expires_at: now + SLOT_LEASE_MS,
+    })
+    if prev_ak != ak { affected.set(ak, true) }
+  }
+  for k in affected.keys() { self.broadcast_slots_for_account(now, k, peer) }
+  if freed { self.wake_slot_freed() }
+  let slots_out : Array[(String, base_codec::Json)] = []
+  for id in own.keys() {
+    let p = own[id]
+    if !may_use(self.allow_now(p), peer) { continue }
+    if self.rosters.known && self.reach(p, peer).is_none() { continue }
+    let ak = resolve_account_key(self.data, p)
+    let cap = resolve_account_cap(self.data, p, self.slots)
+    let other_active = self.host_other_active_for(ak, peer, now)
+    self.slots.last_told.set(id + "\x00" + peer, slot_sig(other_active, cap))
+    let cap_j = match cap { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }
+    slots_out.push((id, base_codec::json_obj([
+      ("otherActive", base_codec::json_int(other_active)),
+      ("cap", cap_j),
+    ])))
+  }
+  base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("slots", base_codec::json_obj(slots_out)),
+    ("slotEpoch", base_codec::json_str(self.slots.epoch)),
+  ])
+}
+
+fn SlotBook::apply_borrowed_snapshot(self : SlotBook, share_id : String, active : base_codec::Json, cap : base_codec::Json) -> Bool {
+  let prev_active = self.borrowed_other_active.get(share_id).unwrap_or(0)
+  let prev_cap = self.borrowed_host_cap.get(share_id).unwrap_or(None)
+  let mut opened = false
+  match active {
+    Num(n, _) if n.to_int() >= 0 => {
+      let a = n.to_int()
+      self.borrowed_other_active.set(share_id, a)
+      if a < prev_active { opened = true }
+    }
+    _ => ()
+  }
+  match cap {
+    Null => {
+      self.borrowed_host_cap.set(share_id, None)
+      if prev_cap.is_some() { opened = true }
+    }
+    Num(n, _) if n.to_int() > 0 => {
+      let c = n.to_int()
+      self.borrowed_host_cap.set(share_id, Some(c))
+      match prev_cap { Some(pc) if c > pc => opened = true; _ => () }
+    }
+    _ => ()
+  }
+  opened
+}
+
+fn Sharing::heard_slots(self : Sharing, peer : String, id : String, request : base_codec::Json) -> base_codec::Json {
+  let is_host = match self.state.borrowed.get(id) {
+    Some(h) if jstr(base_codec::json_obj(h), "host") == peer => true
+    _ => {
+      let mut ok = false
+      for p in config_profiles_disk(self.data) {
+        let s = jget(p, "share")
+        if jstr(s, "id") == id && jtrue(s, "borrowed") && jstr(s, "host") == peer { ok = true; break }
+      }
+      ok
+    }
+  }
+  if !is_host { return base_codec::json_obj([("heard", base_codec::json_bool(false))]) }
+  let epoch = jstr(request, "slotEpoch")
+  if epoch != "" { self.note_host_slot_epoch(peer, epoch) }
+  let opened = self.slots.apply_borrowed_snapshot(id, jget(request, "active"), jget(request, "cap"))
+  self.sync_borrowed_view(id)
+  if opened { self.wake_slot_freed() }
+  base_codec::json_obj([("heard", base_codec::json_bool(true))])
+}
+
+fn Sharing::note_host_slot_epoch(self : Sharing, host : String, epoch : String) -> Unit {
+  let prev = self.slots.host_epoch.get(host)
+  self.slots.host_epoch.set(host, epoch)
+  let _ = self.slots.unsupported_hosts.remove(host)
+  match prev {
+    Some(p) if p != epoch => {
+      let mut has_held = false
+      for s in self.slots.borrowed_held.keys() {
+        if self.slots.borrowed_held[s].host == host { has_held = true; break }
+      }
+      if has_held { self.renew_borrowed_slots_for_host(host) }
+    }
+    _ => ()
+  }
+}
+
+fn Sharing::renew_borrowed_slots_for_host(self : Sharing, host : String) -> Unit {
+  if self.slots.unsupported_hosts.contains(host) { return }
+  let active : Array[base_codec::Json] = []
+  for session in self.slots.borrowed_held.keys() {
+    let h = self.slots.borrowed_held[session]
+    if h.host == host {
+      active.push(base_codec::json_obj([
+        ("id", base_codec::json_str(h.share_id)),
+        ("session", base_codec::json_str(session)),
+      ]))
+    }
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("share.slotRenew")),
+    ("active", base_codec::json_arr(active)),
+  ])
+  self.ask(host, None, req, SlotRenewed(host))
+}
+
+fn Sharing::claim_borrowed_slot(self : Sharing, now : Int64, profile_id : String, session : String, force : Bool, reply : Channel[Result[String, String]]) -> Unit {
+  let (host, share_id) = match profile_by_id_disk(self.data, profile_id) {
+    Some(p) if borrowed_profile(p) && subscription(p) => {
+      let s = jget(p, "share")
+      let h = jstr(s, "host")
+      let id = jstr(s, "id")
+      if h != "" && id != "" { (h, id) } else { let _ = reply.send(Ok("{\"ok\":true,\"fallback\":true}")); self.wake_sessions(); return }
+    }
+    _ => { let _ = reply.send(Ok("{\"ok\":true,\"fallback\":true}")); self.wake_sessions(); return }
+  }
+  if self.slots.unsupported_hosts.contains(host) {
+    let _ = reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
+    self.wake_sessions()
+    return
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("method", base_codec::json_str("share.slotClaim")),
+    ("id", base_codec::json_str(share_id)),
+    ("session", base_codec::json_str(session)),
+  ]
+  if force { fields.push(("force", base_codec::json_bool(true))) }
+  self.next += 1L
+  let tok = self.next
+  self.slots.pending_claims.set(tok, PendingSlotClaim::{
+    host: host,
+    share_id: share_id,
+    profile_id: profile_id,
+    session: session,
+    deadline: now + SLOT_CLAIM_WAIT_MS,
+    replied: false,
+    reply: reply,
+  })
+  self.asks.set(tok, SlotClaimed(tok))
+  let _ = self.plane.ask_to(None, host, base_codec::json_obj(fields), None, host_mesh::Reply::{ queue: self.answers, token: tok, wake: 0L })
+}
+
+/// Re-registers a borrowed slot for an adopted/reconnected running turn (`adoptBorrowedSlot`) so the 120s
+/// `share.slotRenew` heartbeat keeps its lease alive on the host.
+fn Sharing::adopt_borrowed_slot(self : Sharing, now : Int64, profile_id : String, session : String) -> Unit {
+  match profile_by_id_disk(self.data, profile_id) {
+    Some(p) if borrowed_profile(p) && subscription(p) => {
+      let s = jget(p, "share")
+      let host = jstr(s, "host")
+      let share_id = jstr(s, "id")
+      if host == "" || share_id == "" || self.slots.unsupported_hosts.contains(host) { return }
+      self.slots.borrowed_held.set(session, HeldSlot::{ host: host, share_id: share_id, profile_id: profile_id })
+      if self.slots.next_renew_at < 0L { self.slots.next_renew_at = now + SLOT_RENEW_MS }
+      self.renew_borrowed_slots_for_host(host)
+    }
+    _ => ()
+  }
+}
+
+fn Sharing::slot_claim_answered_ok(self : Sharing, now : Int64, tok : Int64, got : base_codec::Json) -> Unit {
+  let p = match self.slots.pending_claims.get(tok) {
+    Some(x) => { let _ = self.slots.pending_claims.remove(tok); x }
+    None => return
+  }
+  let late = p.replied
+  let opened = self.slots.apply_borrowed_snapshot(p.share_id, jget(got, "otherActive"), jget(got, "cap"))
+  self.sync_borrowed_view(p.share_id)
+  if opened { self.wake_slot_freed() }
+  let epoch = jstr(got, "slotEpoch")
+  if epoch != "" { self.note_host_slot_epoch(p.host, epoch) }
+  if (jget(got, "ok") is Bool(false)) && jtrue(got, "capped") {
+    if !late {
+      let _ = p.reply.send(Ok(base_codec::json_stringify(got)))
+      self.wake_sessions()
+    }
+    return
+  }
+  let still_held = match self.slots.borrowed_held.get(p.session) {
+    Some(h) => h.share_id == p.share_id
+    None => false
+  }
+  if late && !still_held {
+    let req = base_codec::json_obj([
+      ("method", base_codec::json_str("share.slotRelease")),
+      ("id", base_codec::json_str(p.share_id)),
+      ("session", base_codec::json_str(p.session)),
+    ])
+    self.ask(p.host, None, req, SlotReleased)
+  } else {
+    self.slots.borrowed_held.set(p.session, HeldSlot::{ host: p.host, share_id: p.share_id, profile_id: p.profile_id })
+    if self.slots.next_renew_at < 0L { self.slots.next_renew_at = now + SLOT_RENEW_MS }
+    if !late {
+      let _ = p.reply.send(Ok("{\"ok\":true}"))
+      self.wake_sessions()
+    }
+  }
+}
+
+fn Sharing::slot_claim_answered(self : Sharing, w : World, tok : Int64, result : Result[host_mesh::PeerAnswer, String], unreached : Bool) -> Unit {
+  match result {
+    Ok(a) => { self.slot_claim_answered_ok(clock_now_ms(w), tok, a.json()); return }
+    Err(_) => ()
+  }
+  let p = match self.slots.pending_claims.get(tok) {
+    Some(x) => { let _ = self.slots.pending_claims.remove(tok); x }
+    None => return
+  }
+  let late = p.replied
+  match result {
+    Ok(_) => ()
+    Err(e) if !unreached && (e == NOT_FOR_IT || e == HOST_DISABLED) => {
+      let _ = self.checked.remove(p.share_id)
+      self.pass(w)
+      if !late {
+        let _ = p.reply.send(Err(e))
+        self.wake_sessions()
+      }
+    }
+    Err(e) if e.contains("unknown share request") => {
+      self.slots.unsupported_hosts.set(p.host, true)
+      if !late {
+        let _ = p.reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
+        self.wake_sessions()
+      }
+    }
+    Err(_) => {
+      if !late {
+        self.slots.borrowed_held.set(p.session, HeldSlot::{ host: p.host, share_id: p.share_id, profile_id: p.profile_id })
+        if self.slots.next_renew_at < 0L { self.slots.next_renew_at = clock_now_ms(w) + SLOT_RENEW_MS }
+        let _ = p.reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
+        self.wake_sessions()
+      }
+    }
+  }
+}
+
+fn Sharing::release_borrowed_slot(self : Sharing, session : String) -> Unit {
+  match self.slots.borrowed_held.get(session) {
+    Some(held) => {
+      let _ = self.slots.borrowed_held.remove(session)
+      if self.slots.borrowed_held.length() == 0 { self.slots.next_renew_at = -1L }
+      if !self.slots.unsupported_hosts.contains(held.host) {
+        let req = base_codec::json_obj([
+          ("method", base_codec::json_str("share.slotRelease")),
+          ("id", base_codec::json_str(held.share_id)),
+          ("session", base_codec::json_str(session)),
+        ])
+        self.ask(held.host, None, req, SlotReleased)
+      }
+    }
+    None => ()
+  }
+}
+
+fn Sharing::slots_due(self : Sharing, now : Int64) -> Unit {
+  let freed = self.slots.prune_expired(now)
+  if freed.length() > 0 {
+    for ak in freed { self.broadcast_slots_for_account(now, ak, "") }
+    self.wake_slot_freed()
+  }
+  for tok in self.slots.pending_claims.keys() {
+    let p = self.slots.pending_claims[tok]
+    if !p.replied && p.deadline <= now {
+      p.replied = true
+      self.slots.borrowed_held.set(p.session, HeldSlot::{ host: p.host, share_id: p.share_id, profile_id: p.profile_id })
+      if self.slots.next_renew_at < 0L { self.slots.next_renew_at = now + SLOT_RENEW_MS }
+      let _ = p.reply.send(Ok("{\"ok\":true,\"fallback\":true}"))
+      self.wake_sessions()
+    }
+  }
+  if self.slots.next_renew_at >= 0L && self.slots.next_renew_at <= now && self.slots.borrowed_held.length() > 0 {
+    self.slots.next_renew_at = now + SLOT_RENEW_MS
+    let hosts : Map[String, Bool] = Map::new()
+    for s in self.slots.borrowed_held.keys() { hosts.set(self.slots.borrowed_held[s].host, true) }
+    for host in hosts.keys() { self.renew_borrowed_slots_for_host(host) }
+  }
+}

@@ -1,0 +1,608 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "json"
+import "net"
+import "nodepath"
+import "proc"
+import "station_cli"
+import "station_common"
+import "station_ops"
+import "station_sys"
+
+extern "C" fn usleep(us : Int) -> Int
+extern "C" fn host_touch_file(path : Ptr, mtime_ms : Int64) -> Int
+extern "C" fn host_proc_exe_basename(pid : Int, buf : Ptr, cap : Int) -> Int
+extern "C" fn host_cli_fetch(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int64, timeout_ms : Int, follow : Int, proxy : Ptr, ca_pem : Ptr, connect_to : Ptr, wake : Int, most : Int64, len : Ptr, code : Ptr, head : Ptr, head_len : Ptr) -> Ptr
+
+// The largest answer the command takes whole where station_cli names no bound of its own (`max_bytes`: a feed's
+// 16 MiB, a delta's own size): a delta's most (station_cli `MAX_DELTA_OUTPUT`), never the admin requests' 16 MiB.
+let CLI_FETCH_MOST : Int64 = 536870912L
+
+fn sleep_ms_posix(ms : Int64) -> Unit {
+  let mut left = ms
+  while left > 0L {
+    let step = if left > 100L { 100L } else { left }
+    let _ = usleep((step * 1000L).to_int())
+    left = left - step
+  }
+}
+
+fn ops_fs_err(code : Int, msg : String) -> station_ops::FsErr {
+  if code == -2 {
+    station_ops::FsErr::NotFound
+  } else if code == -3 {
+    station_ops::FsErr::PermissionDenied(msg)
+  } else {
+    station_ops::FsErr::Other(msg)
+  }
+}
+
+fn parse_stat_meta(raw : String) -> Result[station_ops::FileMeta, station_ops::FsErr] {
+  let parts = raw.split("|")
+  if parts.length() < 7 {
+    return Err(station_ops::FsErr::Other("invalid stat: " + raw))
+  }
+  let kind = parts[0]
+  let size = base_codec::parse_int64_str(parts[1]).unwrap_or(0L)
+  let mtime = base_codec::parse_int64_str(parts[3]).unwrap_or(0L)
+  let ino = base_codec::parse_int64_str(parts[5]).unwrap_or(0L)
+  let mode = base_codec::parse_int64_str(parts[6]).unwrap_or(0L).to_int()
+  Ok(station_ops::FileMeta::{
+    size: size,
+    mtime_ms: mtime,
+    mtime_exact: parts[3],
+    ino: ino,
+    mode: mode,
+    is_dir: kind == "dir",
+    is_file: kind == "file",
+    is_link: kind == "link",
+  })
+}
+
+fn build_host_ops_fs(w : World) -> station_ops::OpsFs {
+  station_ops::OpsFs::{
+    read_bytes: fn(p : String) -> Result[Bytes, station_ops::FsErr] {
+      match station_sys::read_file_strict(p) {
+        Ok(b) => Ok(b)
+        Err(station_sys::StrictReadErr::NotFound) if p.ends_with("/run/station.json") => {
+          let health = p.slice(0, p.length() - 12) + "health.json"
+          match station_sys::read_file_strict(health) {
+            Ok(b) => Ok(b)
+            _ => Err(station_ops::FsErr::NotFound)
+          }
+        }
+        Err(station_sys::StrictReadErr::NotFound) => Err(station_ops::FsErr::NotFound)
+        Err(station_sys::StrictReadErr::PermissionDenied) => Err(station_ops::FsErr::PermissionDenied("EACCES: " + p))
+        Err(station_sys::StrictReadErr::TooLarge) => Err(station_ops::FsErr::Other("file too large: " + p))
+        Err(_) => Err(station_ops::FsErr::Other("read failed: " + p))
+      }
+    },
+    write_bytes: fn(p : String, data : Bytes, mode : Int) -> Result[Unit, station_ops::FsErr] {
+      let dir = nodepath::dirname("/", p)
+      if dir != "" && dir != "." && dir != p {
+        let _ = fs_mkdir_p(w, dir)
+      }
+      if station_sys::write_file_atomic(p, data, mode=mode) {
+        Ok(())
+      } else {
+        Err(station_ops::FsErr::Other("write failed: " + p))
+      }
+    },
+    stat: fn(p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] {
+      match station_sys::stat_raw_err(p) {
+        Ok(raw) => parse_stat_meta(raw)
+        Err(c) => Err(ops_fs_err(c, "stat failed: " + p))
+      }
+    },
+    lstat: fn(p : String) -> Result[station_ops::FileMeta, station_ops::FsErr] {
+      match station_sys::lstat_raw_err(p) {
+        Ok(raw) => parse_stat_meta(raw)
+        Err(c) => Err(ops_fs_err(c, "lstat failed: " + p))
+      }
+    },
+    readlink: fn(p : String) -> Result[String, station_ops::FsErr] {
+      match station_sys::readlink(p) {
+        Some(t) => Ok(t)
+        None => Err(station_ops::FsErr::Other("readlink failed: " + p))
+      }
+    },
+    realpath: fn(p : String) -> Result[String, station_ops::FsErr] {
+      match station_sys::realpath_err(p) {
+        Ok(t) => Ok(t)
+        Err(c) => Err(ops_fs_err(c, "realpath failed: " + p))
+      }
+    },
+    mkdir_p: fn(p : String) -> Result[Unit, station_ops::FsErr] {
+      if fs_mkdir_p(w, p) { Ok(()) } else { Err(station_ops::FsErr::Other("mkdir failed: " + p)) }
+    },
+    rename: fn(src : String, dst : String) -> Result[Unit, station_ops::FsErr] {
+      if fs_rename(w, src, dst) { Ok(()) } else { Err(station_ops::FsErr::Other("rename failed: " + src)) }
+    },
+    remove: fn(p : String) -> Result[Unit, station_ops::FsErr] {
+      if station_sys::unlink(p) || station_sys::rmdir(p) || !fs_exists(w, p) {
+        Ok(())
+      } else {
+        Err(station_ops::FsErr::Other("remove failed: " + p))
+      }
+    },
+    truncate: fn(p : String, size : Int64) -> Result[Unit, station_ops::FsErr] {
+      if station_sys::truncate_in_place(p, size=size) {
+        Ok(())
+      } else {
+        Err(station_ops::FsErr::Other("truncate failed: " + p))
+      }
+    },
+    readdir: fn(p : String) -> Result[Array[String], station_ops::FsErr] {
+      if !fs_exists(w, p) { return Err(station_ops::FsErr::NotFound) }
+      Ok(fs_list_dir(w, p))
+    },
+    rotate_in_place_native: None,
+  }
+}
+
+fn cli_http_via_curl(w : World, entry : Result[Option[host_mesh::CloudEntry], String], req : station_cli::CliHttpRequest, stop : Option[host_runtime::CancelToken] = None) -> Result[station_cli::CliHttpResponse, String] {
+  match stop { Some(tok) if host_runtime::cancelled(tok) => return Err(req.url + ": cancelled"); _ => () }
+  let connect_to = host_mesh::connect_to_for(entry, req.url)?
+  let hb = StringBuilder::new()
+  for i in 0..<req.headers.length() {
+    let (k, v) = req.headers[i]
+    if k.contains("\n") || k.contains("\r") || v.contains("\n") || v.contains("\r") { return Err(req.url + ": a header with a line break") }
+    if i > 0 { hb.write_string("\n") }
+    hb.write_string(k + ": " + v)
+  }
+  let body = match req.body { Some(b) => b; None => Bytes::new(0) }
+  let out = ptr_alloc(24L)
+  for at in [0L, 4L, 16L] { ptr_write_i32(out, at, 0) }
+  ptr_write_ptr(out, 8L, ptr_null())
+  let timeout = match req.timeout_ms { Some(ms) if ms > 0L && ms < 2147483647L => ms.to_int(); _ => 30000 }
+  let follow = if req.redirect == "manual" { 0 } else if req.redirect == "follow" || req.redirect == "" { 1 } else { 0 }
+  let wake = match stop { Some(tok) => host_runtime::subscribe(tok); None => -1 }
+  let p = host_cli_fetch(req.method.as_cstr(), req.url.as_cstr(), hb.to_string().as_cstr(), bytes_data_ptr(body), body.length().to_int64(), timeout, follow, req.proxy.unwrap_or("").as_cstr(), req.ca_pem.unwrap_or("").as_cstr(), connect_to.as_cstr(), wake, match req.max_bytes { Some(n) if n > 0L && n < CLI_FETCH_MOST => n; _ => CLI_FETCH_MOST }, out, ptr_offset(out, 4L), ptr_offset(out, 8L), ptr_offset(out, 16L))
+  match stop { Some(tok) if wake >= 0 => host_runtime::unsubscribe(w, tok, wake); _ => () }
+  let _ = body.length()
+  let n = ptr_read_i32(out, 0L)
+  let status = ptr_read_i32(out, 4L)
+  let head_ptr = ptr_read_ptr(out, 8L)
+  let head_n = ptr_read_i32(out, 16L)
+  ptr_free(out)
+  let headers : Array[(String, String)] = []
+  if !ptr_is_null(head_ptr) {
+    for line in bytes_from_ptr(head_ptr, head_n).to_string().split("\n") {
+      let colon = line.index_of(":")
+      if colon > 0 { headers.push((station_common::ascii_lower(line.slice(0, colon).trim()), line.slice(colon + 1, line.length()).trim())) }
+    }
+    ptr_free(head_ptr)
+  }
+  if ptr_is_null(p) { return Err(req.url + ": network error") }
+  let raw = bytes_from_ptr(p, n)
+  ptr_free(p)
+  Ok(station_cli::CliHttpResponse::{ status: status, headers: headers, body: raw })
+}
+
+fn host_parse_process_usage_entry(usage_json : String, fallback_rss : Int64) -> (Int64, Int64) {
+  let mut rss = fallback_rss
+  let mut cpu_ns = 0L
+  match base_codec::json_parse(usage_json) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(arr)) if arr.length() > 0 => {
+      let item = arr[0]
+      match base_codec::json_get(item, "footprint") {
+        Some(base_codec::Json::Num(d, _)) if d.to_int64() > 0L => rss = d.to_int64()
+        _ => ()
+      }
+      match base_codec::json_get(item, "cpuNs") {
+        Some(base_codec::Json::Num(d, _)) if d.to_int64() >= 0L => cpu_ns = d.to_int64()
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  (rss, cpu_ns)
+}
+
+fn host_wait_for_file(w : World, ops_fs : station_ops::OpsFs, path : String, wait_ms : Int64) -> Option[String] {
+  match ops_fs.read_text(path) {
+    Ok(t) => return Some(t)
+    Err(_) => ()
+  }
+  if wait_ms <= 0L { return None }
+  let dir = nodepath::dirname("/", path)
+  let watch = host_watch_dir(dir.as_cstr())
+  let deadline = clock_monotonic_us() + wait_ms * 1000L
+  if watch >= 0 {
+    let r : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, host_runtime::CancelToken::new())
+    match r {
+      Ok(poll) => {
+        if poll.add(w, watch, 0, net::EV_READ) {
+          let mut found : Option[String] = None
+          while true {
+            match ops_fs.read_text(path) {
+              Ok(t) => { found = Some(t); break }
+              Err(_) => ()
+            }
+            let rem_us = deadline - clock_monotonic_us()
+            if rem_us <= 0L { break }
+            let step = ((rem_us + 999L) / 1000L).to_int()
+            let wait_step = if step > 100 { 100 } else if step < 1 { 1 } else { step }
+            let _ = poll.wait(w, wait_step)
+            host_clear_watch(watch)
+          }
+          poll.close(w)
+          tcp_close(w, watch)
+          return match found {
+            Some(t) => Some(t)
+            None => match ops_fs.read_text(path) { Ok(t) => Some(t); Err(_) => None }
+          }
+        }
+        poll.close(w)
+      }
+      Err(_) => ()
+    }
+    tcp_close(w, watch)
+  }
+  while clock_monotonic_us() < deadline {
+    match ops_fs.read_text(path) {
+      Ok(t) => return Some(t)
+      Err(_) => ()
+    }
+    sleep_ms_posix(20L)
+  }
+  match ops_fs.read_text(path) {
+    Ok(t) => Some(t)
+    Err(_) => None
+  }
+}
+
+fn build_host_cli_ports(w : World, data : String, default_app : String, process_start_ms : Int64 = 0L, create_identity : Bool = false, stop : Option[host_runtime::CancelToken] = None) -> station_cli::CliPorts {
+  let ops_fs = build_host_ops_fs(w)
+  let cloud_fs = station_cli::cloud_fs_from_ops(ops_fs)
+  let base_key_fs = station_cli::key_fs_from_ops(ops_fs, fn(n : Int) -> Result[Bytes, String] { station_sys::random_bytes(n) })
+  let key_fs = station_cloud::KeyFs::{
+    read_bytes: fn(p : String) -> Result[Option[Bytes], String] {
+      match (ops_fs.read_bytes)(p) {
+        Ok(b) => Ok(Some(b))
+        Err(station_ops::FsErr::NotFound) if create_identity && p.ends_with("/secret.key") => {
+          let dir = nodepath::dirname("/", p)
+          match seed(w, dir) {
+            Ok(b) => Ok(Some(b))
+            Err(e) => Err(e)
+          }
+        }
+        Err(station_ops::FsErr::NotFound) => Ok(None)
+        Err(e) => Err(station_ops::fs_err_msg(e))
+      }
+    },
+    write_private: base_key_fs.write_private,
+    random_bytes: base_key_fs.random_bytes,
+  }
+  let os = match station_sys::os_name() {
+    "darwin" => station_ops::PlatformOs::Macos
+    "win32" => station_ops::PlatformOs::Windows
+    _ => station_ops::PlatformOs::Linux
+  }
+  let arch = station_sys::arch_name()
+  let tmp = station_sys::tmpdir()
+  let entry = host_mesh::cloud_entry_in(w, data)
+  let start_ms = if process_start_ms > 0L { process_start_ms } else { clock_now_ms(w) }
+  station_cli::CliPorts::{
+    fs: ops_fs,
+    cloud_fs: cloud_fs,
+    key_fs: key_fs,
+    http: fn(req : station_cli::CliHttpRequest) -> Result[station_cli::CliHttpResponse, String] {
+      cli_http_via_curl(w, entry, req, stop=stop)
+    },
+    now_ms: fn() -> Int64 { clock_now_ms(w) },
+    pid_alive: fn(pid : Int) -> Bool {
+      if pid <= 0 { return false }
+      let rc = station_sys::proc_kill(pid, station_sys::SIG_PROBE, false)
+      rc == 0 || rc == -1
+    },
+    is_launcher: fn(pid : Int) -> Bool {
+      if pid <= 0 { return false }
+      let cap = 512
+      let buf = ptr_alloc(cap.to_int64())
+      let n = host_proc_exe_basename(pid, buf, cap)
+      let ok = if n > 0 {
+        let base = bytes_from_ptr(buf, n).to_string()
+        is_launcher_exe_basename(base)
+      } else {
+        false
+      }
+      ptr_free(buf)
+      ok
+    },
+    ask_launcher_hup: fn(pid : Int) -> Result[Unit, String] {
+      if pid <= 0 { return Err("invalid pid") }
+      let rc = station_sys::proc_kill(pid, station_sys::SIG_HUP, false)
+      if rc == 0 { Ok(()) } else { Err("kill(SIGHUP) failed (errno=" + (-rc).to_string() + ")") }
+    },
+    wait_for_file: fn(p : String, ms : Int64) -> Option[String] { host_wait_for_file(w, ops_fs, p, ms) },
+    touch_file: fn(p : String, ms : Int64) -> Unit { let _ = host_touch_file(p.as_cstr(), ms) },
+    sleep_ms: sleep_ms_posix,
+    self_pid: getpid(),
+    platform_os: os,
+    arch: arch,
+    sep: "/",
+    default_app: default_app,
+    verify_fn: None,
+    random_hex: fn(n : Int) -> String {
+      match station_sys::random_hex(n) {
+        Ok(h) => h
+        Err(e) => panic("OS CSPRNG failed: " + e)
+      }
+    },
+    tmpdir: tmp,
+    copy_dir: Some(fn(src : String, dst : String) -> Result[Unit, String] {
+      host_copy_dir_verbatim(ops_fs, src, dst, 0)
+    }),
+    extract_archive: Some(fn(src : String, dst : String) -> Result[Unit, String] {
+      let abs_src = if nodepath::is_absolute("/", src) {
+        src
+      } else {
+        match station_sys::getcwd() {
+          Some(cwd) => nodepath::join("/", [cwd, src])
+          None => return Err("failed to resolve working directory for archive: " + src)
+        }
+      }
+      let low = station_common::ascii_lower(abs_src)
+      let res = if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        host_run_child_capture(w, ["tar", "-xzf", abs_src, "-C", dst], dst, Map::new(), false, None, 120000L)
+      } else if low.ends_with(".zip") {
+        host_run_child_capture(w, ["unzip", "-q", abs_src, "-d", dst], dst, Map::new(), false, None, 120000L)
+      } else {
+        return Err("unsupported archive format: " + abs_src)
+      }
+      match res {
+        Ok((code, _, err_b)) => {
+          if code == 0 {
+            Ok(())
+          } else {
+            let detail = station_common::trim_ascii(err_b.to_string())
+            Err("archive extraction failed (exit " + code.to_string() + ")" + (if detail.length() > 0 { ": " + detail } else { "" }))
+          }
+        }
+        Err(e) => Err(e)
+      }
+    }),
+    remove_tree: Some(host_remove_tree_force),
+    mkdir_exclusive: Some(fn(dir : String, mode : Int) -> Result[Unit, String] {
+      match station_sys::mkdir_mode(dir, mode) {
+        station_sys::MkdirModeResult::Ok => Ok(())
+        station_sys::MkdirModeResult::AlreadyExists => Err("EEXIST: " + dir)
+        station_sys::MkdirModeResult::PermissionDenied => Err("EACCES: " + dir)
+        station_sys::MkdirModeResult::NotFound => Err("ENOENT: " + dir)
+        station_sys::MkdirModeResult::Error => Err("mkdir failed: " + dir)
+      }
+    }),
+    symlink_dir: Some(fn(target : String, link_path : String) -> Result[Unit, String] {
+      let parent = nodepath::dirname("/", link_path)
+      if parent != "" && parent != "." && parent != link_path { let _ = (ops_fs.mkdir_p)(parent) }
+      let _ = (ops_fs.remove)(link_path)
+      if station_sys::symlink(target, link_path, true) { Ok(()) } else { Err("symlink_dir failed for " + link_path) }
+    }),
+    heap_stats: Some(fn() -> station_cli::HeapDiagSnapshot {
+      let pid = getpid()
+      let (rss, cpu_ns) = host_parse_process_usage_entry(station_sys::process_usage_json([pid]), host_rss_bytes())
+      let up = clock_now_ms(w) - start_ms
+      station_cli::HeapDiagSnapshot::{
+        pid: pid,
+        rss_bytes: rss,
+        open_fds: host_open_fds(),
+        cpu_ns: cpu_ns,
+        uptime_ms: if up < 0L { 0L } else { up },
+        objects: 0L,
+      }
+    }),
+    caller_cwd: station_sys::getcwd().unwrap_or("."),
+    run_git: Some(fn(cwd : String, args : Array[String], extra_env : Option[Map[String, String]], stdin_bytes : Option[Bytes]) -> Result[station_cli::GitExecResult, String] {
+      let argv : Array[String] = ["git"]
+      for a in args { argv.push(a) }
+      let (code, out_b, err_b) = host_run_child_capture(w, move argv, cwd, host_build_clean_git_env(extra_env), true, stdin_bytes, 0L)?
+      Ok(station_cli::GitExecResult::{ exit_code: code, stdout: out_b, stderr: err_b })
+    }),
+    same_cloneable_volume: Some(fn(a : String, b : String) -> Bool { station_sys::same_cloneable_volume(a, b) }),
+    clone_file: Some(fn(src : String, dst : String, excl : Bool) -> Result[Unit, String] {
+      match station_sys::clone_file(src, dst, excl) {
+        Ok(_) => Ok(())
+        Err(rc) => Err("clone_file failed: rc=" + rc.to_string())
+      }
+    }),
+    clone_tree: Some(fn(src : String, dst : String) -> Result[Unit, String] {
+      match station_sys::clone_tree(src, dst) {
+        Ok(_) => Ok(())
+        Err(rc) => Err("clone_tree failed: rc=" + rc.to_string())
+      }
+    }),
+    is_executable: Some(station_sys::is_executable),
+    warm_os: Some(station_cli::WarmOsOps::{
+      run_warm: fn(repo : String, from : String, clear : Bool) -> (Int, String, String) {
+        let req = base_codec::json_stringify(base_codec::json_obj([("repo", base_codec::json_str(repo)), ("from", base_codec::json_str(from)), ("clear", base_codec::json_bool(clear))]))
+        match station_sys::worktree_warm_json(req) {
+          Some(raw) => match base_codec::json_parse(raw) {
+            base_codec::JsonParseResult::Ok(j) => (station_common::json_int_field(j, "code").unwrap_or(1), station_common::json_str_field(j, "stdout").unwrap_or(""), station_common::json_str_field(j, "stderr").unwrap_or(""))
+            _ => (1, "", "stillfail worktree warm: bad native response\n")
+          }
+          None => (1, "", "stillfail worktree warm: native call failed\n")
+        }
+      },
+      apply_warm: fn(common_dir : String, abs_path : String) -> (Int, String) {
+        let req = base_codec::json_stringify(base_codec::json_obj([("commonDir", base_codec::json_str(common_dir)), ("absPath", base_codec::json_str(abs_path))]))
+        match station_sys::worktree_warm_apply_json(req) {
+          Some(raw) => match base_codec::json_parse(raw) {
+            base_codec::JsonParseResult::Ok(j) => (station_common::json_int_field(j, "applied").unwrap_or(0), station_common::json_str_field(j, "stderr").unwrap_or(""))
+            _ => (0, "")
+          }
+          None => (0, "")
+        }
+      },
+    }),
+  }
+}
+
+fn collect_full_env() -> Map[String, String] {
+  let env : Map[String, String] = Map::new()
+  for entry in station_sys::env_all() {
+    let eq = entry.index_of("=")
+    if eq > 0 { env.set(entry.slice(0, eq), entry.slice(eq + 1, entry.length())) }
+  }
+  let has_home = match env.get("HOME") { Some(h) => h.length() > 0; None => false }
+  if !has_home {
+    let h = station_sys::homedir()
+    if h.length() > 0 { env.set("HOME", h) }
+  }
+  env
+}
+
+fn is_cli_command(cmd : String) -> Bool {
+  cmd == "id" || cmd == "status" || cmd == "lock" || cmd == "channel" ||
+  cmd == "enroll" || cmd == "update" || cmd == "heap" || cmd == "admin" || cmd == "worktree"
+}
+
+fn is_launcher_exe_basename(base : String) -> Bool {
+  let b = station_common::ascii_lower(station_common::trim_ascii(base))
+  b == "stillfail-station" || b == "stillfail-station-w" || b == "stillfail-station.exe"
+}
+
+fn is_launcher_command_line(out : String) -> Bool {
+  let trimmed = station_common::trim_ascii(out)
+  if trimmed.length() == 0 { return false }
+  let mut end = trimmed.length()
+  for i in 0..<trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 { end = i; break }
+  }
+  let argv0 = trimmed.slice(0, end)
+  let mut last_sep = -1
+  for i in 0..<argv0.length() {
+    let c = argv0.code_unit_at(i)
+    if c == 47 || c == 92 { last_sep = i }
+  }
+  is_launcher_exe_basename(if last_sep >= 0 { argv0.slice(last_sep + 1, argv0.length()) } else { argv0 })
+}
+
+fn is_value_flag(flag : String) -> Bool {
+  flag == "-C" ||
+  flag == "--data" ||
+  flag == "--data-dir" ||
+  flag == "--app" ||
+  flag == "--port" ||
+  flag == "--launcher-fds" ||
+  flag == "--control-fd" ||
+  flag == "--workspace" ||
+  flag == "--person" ||
+  flag == "--provider" ||
+  flag == "--lock" ||
+  flag == "--rig" ||
+  flag == "--origin" ||
+  flag == "--key" ||
+  flag == "--stage" ||
+  flag == "--source" ||
+  flag == "--note" ||
+  flag == "--filter" ||
+  flag == "--target" ||
+  flag == "--db" ||
+  flag == "--sep" ||
+  flag == "--now"
+}
+
+fn find_main_subcommand_index(cli_args : Array[String]) -> Option[(String, Int)] {
+  if cli_args.length() >= 3 && cli_args[0] == "-C" && cli_args[2] == "worktree" { return Some(("worktree", 2)) }
+  if cli_args.length() >= 2 && cli_args[0].starts_with("-C") && cli_args[0].length() > 2 && cli_args[1] == "worktree" { return Some(("worktree", 1)) }
+  let mut i = 0
+  while i < cli_args.length() {
+    let a = cli_args[i]
+    if a == "--" { return None }
+    if is_value_flag(a) {
+      i = i + 2
+      continue
+    }
+    if a.starts_with("-") {
+      i = i + 1
+      continue
+    }
+    return Some((a, i))
+  }
+  None
+}
+
+fn find_main_subcommand(cli_args : Array[String]) -> Option[String] {
+  match find_main_subcommand_index(cli_args) {
+    Some((cmd, _)) => Some(cmd)
+    None => None
+  }
+}
+
+/// Normalize `--data-dir` / `--data-dir=X` / `--data=X` to two-arg `["--data", "X"]` before `--`,
+/// and hoist a non-worktree subcommand to index 0 so `host_main` and `station_cli` consume identical argv.
+fn normalize_cli_args(raw : Array[String]) -> Array[String] {
+  let rewritten : Array[String] = []
+  let mut after_sep = false
+  for a in raw {
+    if !after_sep && a == "--" {
+      after_sep = true
+      rewritten.push(a)
+    } else if !after_sep && a == "--data-dir" {
+      rewritten.push("--data")
+    } else if !after_sep && a.starts_with("--data-dir=") {
+      rewritten.push("--data")
+      rewritten.push(a.slice(11, a.length()))
+    } else if !after_sep && a.starts_with("--data=") {
+      rewritten.push("--data")
+      rewritten.push(a.slice(7, a.length()))
+    } else {
+      rewritten.push(a)
+    }
+  }
+  match find_main_subcommand_index(rewritten) {
+    Some((cmd, idx)) if idx > 0 && cmd != "worktree" => {
+      let out : Array[String] = [cmd]
+      for i in 0..<rewritten.length() {
+        if i != idx { out.push(rewritten[i]) }
+      }
+      out
+    }
+    _ => rewritten
+  }
+}
+
+fn strip_trailing_nl(s : String) -> String {
+  if s.ends_with("\n") { s.slice(0, s.length() - 1) } else { s }
+}
+
+fn resolve_default_app(args : Array[String]) -> String {
+  if args.length() == 0 || args[0].length() == 0 { return "" }
+  let resolved = station_sys::realpath(args[0]).unwrap_or(args[0])
+  let station_dir = nodepath::dirname("/", resolved)
+  if station_dir != "" && station_dir != "." { nodepath::dirname("/", station_dir) } else { "" }
+}
+
+/// Dispatch all 9 CLI subcommands (`id`, `status`, `lock`, `channel`, `enroll`, `update`, `heap`,
+/// `admin`, `worktree`) directly through `station_cli::dispatch_cli` with full production `CliPorts`.
+fn run_station_cli(w : World, args : Array[String], cmd : String, cli_args : Array[String]) -> Int {
+  let process_start_ms = clock_now_ms(w)
+  if cmd != "update" && cmd != "worktree" {
+    let _ = host_local_mode()
+  }
+  let env = collect_full_env()
+  let home = env.get("HOME").unwrap_or("")
+  let data = station_ops::data_dir(cli_args, env.get("STILLFAIL_DATA"), home, sep="/")
+  let default_app = opt(args, "--app").unwrap_or(resolve_default_app(args))
+  let create_identity = cmd == "id" || cmd == "enroll"
+  let ports = build_host_cli_ports(w, data, default_app, process_start_ms=process_start_ms, create_identity=create_identity)
+  let res = station_cli::dispatch_cli(cli_args, env, ports)
+  if res.stdout.length() > 0 { io_println(w, strip_trailing_nl(res.stdout)) }
+  if res.stderr.length() > 0 { io_eprintln(w, strip_trailing_nl(res.stderr)) }
+  res.exit_code
+}
+
+/// The local admin's `POST /admin-api/updates/check`, answered later from the admin pool (`AdminTask::CheckUpdates`).
+fn register_updates_check(routes : host_http::Routes, app : String, pool : AdminPool, local_admin : Bool, updates : host_upkeep::UpdatesDoor) -> Unit {
+  if !local_admin { return }
+  routes.add("POST", "/admin-api/updates/check", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::CheckUpdates(app, updates, done), done)
+    })
+  }))
+}

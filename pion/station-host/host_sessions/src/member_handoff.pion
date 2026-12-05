@@ -1,0 +1,323 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "jscase"
+import "sql_db"
+import "station_drivers"
+import "station_replica"
+
+// One chat of a station that does not answer gone on with here, from its copy (station/src/replica/handoff.ts,
+// POST /copies/handoff, replica/AGENTS.md "One chat from a copy"). Refused while that station answers `replica.hello`;
+// else every station that may keep its copy is asked what it keeps (`replica.held`) and the chat is read where the newest
+// copy is, then the others (this station first among equals, then `ranked`). The chat is opened here as the member opens
+// one, its first message a handoff prompt, on the sessions actor (the store's one writer: `Request::HandoffOpen`), its
+// session's key made of the client's key so a retry finds the chat it opened. It is a fork: nothing goes back.
+
+// handoff.ts HANDOFFS_KEPT: the newest answered, by workspace, asker and key.
+let HANDOFFS_KEPT : Int = 64
+let HANDOFFS : Mutex[Array[(String, String)]] = Mutex::new([])
+
+fn handoff_err(status : Int, why : String) -> host_http::Reply { said(status, why) }
+
+fn kept_handoff(k : String) -> Option[String] {
+  let m = HANDOFFS.lock()
+  let mut out : Option[String] = None
+  for kv in m { if kv.0 == k { out = Some(kv.1) } }
+  HANDOFFS.unlock()
+  out
+}
+
+fn keep_handoff(k : String, v : String) -> Unit {
+  let m = HANDOFFS.lock()
+  let next : Array[(String, String)] = []
+  for kv in m { if kv.0 != k { next.push(kv) } }
+  next.push((k, v))
+  m.clear()
+  for i in 0..<next.length() { if i >= next.length() - HANDOFFS_KEPT { m.push(next[i]) } }
+  HANDOFFS.unlock()
+}
+
+// What a body names, trimmed and cut to 200 (copies.ts `named`), None where nothing.
+fn body_named(j : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(j, k) {
+    Some(Str(s)) if s.trim() != "" => { let t = s.trim(); Some(if t.length() > 200 { t.slice(0, 200) } else { t }) }
+    _ => None
+  }
+}
+
+fn iso(ms : Int64) -> String { js_json::format_iso_ms(ms) }
+
+fn num_of_j(j : base_codec::Json, k : String) -> Int64 { match base_codec::json_get(j, k) { Some(Num(d, _)) => d.to_int64(); _ => 0L } }
+
+fn opt_str(j : base_codec::Json, k : String) -> Option[String] { match base_codec::json_get(j, k) { Some(Str(s)) => Some(s); _ => None } }
+
+fn arr_j(j : base_codec::Json, k : String) -> Array[base_codec::Json] { match base_codec::json_get(j, k) { Some(Arr(xs)) => xs; _ => [] } }
+
+// handoff.ts `messagesOf`: the messages, each edit put in the message it edits.
+fn messages_of(entries : Array[base_codec::Json]) -> Array[(base_codec::Json, String, Bool, Array[base_codec::Json])] {
+  let out : Array[(base_codec::Json, String, Bool, Array[base_codec::Json])] = []
+  for e in entries { if field(e, "kind") != "edit" { out.push((e, field(e, "text") + (if base_codec::json_get(e, "cut") is Some(Bool(true)) { " [cut short]" } else { "" }), false, arr_j(e, "files"))) } }
+  for e in entries {
+    if field(e, "kind") != "edit" { continue }
+    let target = match base_codec::json_get(e, "target") { Some(Num(d, _)) => d.to_int64(); _ => continue }
+    for i in 0..<out.length() {
+      if num_of_j(out[i].0, "n") == target {
+        let files = arr_j(e, "files")
+        out[i] = (out[i].0, field(e, "text") + (if base_codec::json_get(e, "cut") is Some(Bool(true)) { " [cut short]" } else { "" }), true, if files.length() > 0 { files } else { out[i].3 })
+      }
+    }
+  }
+  out
+}
+
+fn chat_title(t : base_codec::Json) -> String {
+  match opt_str(t, "title") { Some(s) => s; None => match opt_str(t, "auto_title") { Some(s) => s; None => "chat " + num_of_j(t, "id").to_string() } }
+}
+
+// handoff.ts `handoffPrompt`: the first message of the chat a handoff opens.
+fn handoff_prompt(chat : base_codec::Json, origin_name : String, here_name : String, kept_by : String) -> String {
+  let t = prop(chat, "thread")
+  let title = chat_title(t)
+  let a = origin_name
+  let lines : Array[String] = [
+    "This chat continues the chat \"" + title + "\" of station " + a + " (chat " + num_of_j(t, "id").to_string() + " there). Station " + a + " does not answer now, so the chat goes on here, on station " + here_name + ", from the backup of it that station " + kept_by + " keeps.",
+    "",
+    "- The messages below come from that backup, which goes up to " + iso(num_of_j(chat, "made")) + ". What was said in that chat after that time is not here.",
+    "- Station " + a + " may still be running. This chat and that one go on apart from here: nothing done here reaches that chat, and nothing said there comes here.",
+    "- The working directory stayed on station " + a + ": its files, its branches and the commits it did not push are not on this station. Get the code again (clone it, or fetch it from its remote) before you change it, and say what is missing.",
+  ]
+  let sessions = arr_j(chat, "sessions")
+  if sessions.length() > 0 {
+    lines.push("")
+    lines.push("The chat's agents on station " + a + ":")
+    for s in sessions {
+      let on = match opt_str(s, "model") { Some(m) => (match opt_str(s, "runtime") { Some(r) => r; None => "an agent" }) + " (" + m + ")"; None => match opt_str(s, "runtime") { Some(r) => r; None => "an agent" } }
+      let where = match opt_str(s, "cwd") { Some(c) => Some(c); None => opt_str(s, "workspace") }
+      let named = match opt_str(s, "title") { Some(st) if st != title => ", named \"" + st + "\""; _ => "" }
+      let left = match base_codec::json_get(s, "left_at") { Some(Num(_, _)) => ", which left the chat"; _ => "" }
+      lines.push("- " + on + (match where { Some(x) => ", working in " + x; None => "" }) + named + left)
+    }
+  }
+  let messages = messages_of(arr_j(chat, "entries"))
+  let earlier = num_of_j(chat, "earlier")
+  lines.push("")
+  lines.push(if messages.length() == 0 { "The backup holds no message of the chat." } else if earlier > 0L { "The last " + messages.length().to_string() + " messages of the chat (" + earlier.to_string() + " earlier entries are left out):" } else { "The messages of the chat:" })
+  for m in messages {
+    let (e, text, edited, files) = m
+    let who = if field(e, "author_kind") == "agent" { "agent " + field(e, "author") } else { field(e, "author") }
+    lines.push("")
+    lines.push("[" + iso(num_of_j(e, "at")) + "] " + who + (if edited { " (edited)" } else { "" }) + ":")
+    lines.push(text)
+    if files.length() > 0 {
+      let names : Array[String] = []
+      for f in files { match f { Str(n) => names.push(n); _ => () } }
+      lines.push("(files attached there, not on this station: " + names.join(", ") + ")")
+    }
+  }
+  lines.push("")
+  lines.push("Read these messages. Then say in this chat where the work stands and what you will do next.")
+  lines.join("\n")
+}
+
+// POST /copies/handoff (copies.ts, handoff.ts `handoff`), on the wait pool.
+fn MemberCopies::handoff(self : MemberCopies, w : World) -> host_http::Reply {
+  let viewer = self.ask.viewer
+  let ws = viewer.workspace
+  let lang = host_upkeep::config_lang(w, self.data).in_lang(self.lang())
+  let b = self.ask_json()
+  let origin = match base_codec::json_get(b, "origin") { Some(Str(s)) => s; _ => "" }
+  let thread_j = base_codec::json_get(b, "thread")
+  let thread = match thread_j { Some(Num(d, _)) => d; _ => return handoff_err(400, "origin (the station's id) and thread (its chat's id) are needed") }
+  if base_codec::json_get(b, "origin") is None || !(base_codec::json_get(b, "origin") is Some(Str(_))) { return handoff_err(400, "origin (the station's id) and thread (its chat's id) are needed") }
+  let runtime = body_named(b, "runtime")
+  let model = body_named(b, "model")
+  let key = body_named(b, "key")
+  let by = if viewer.email != "" { viewer.email } else { viewer.sub }
+  // (asked again with the same key: the chat it opened)
+  let kept_key = base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(ws), base_codec::json_str(by), match key { Some(k) => base_codec::json_str(k); None => base_codec::json_null() }]))
+  match key { Some(_) => match kept_handoff(kept_key) { Some(v) => return reply(200, v); None => () }; None => () }
+  if !station_replica::is_station(origin) || thread <= 0.0 || thread > 9007199254740991.0 || thread.to_int64().to_double() != thread {
+    return handoff_err(400, "origin (the station's id) and thread (its chat's id) are needed")
+  }
+  let thread_id = thread.to_int64()
+  match runtime { Some(r) if station_drivers::runtime_kind_from_str(r).is_none() => return handoff_err(400, lang.tr("station.admin.badRuntime", [])); _ => () }
+  if model.is_some() && runtime.is_none() { return handoff_err(400, lang.tr("station.copies.handoff.modelAlone", [])) }
+  let plane = match self.plane { Some(p) => p; None => return handoff_err(503, lang.tr("station.copies.handoff.offline", [])) }
+  let (here, _) = here_of(plane)
+  if here == "" { return handoff_err(503, lang.tr("station.copies.handoff.offline", [])) }
+  let roster : Array[(String, String)] = []
+  match base_codec::json_get(plane_answer(plane, true, ws), "stations") {
+    Some(Arr(xs)) => { for x in xs { if field(x, "id") != "" { roster.push((field(x, "id"), field(x, "name"))) } } }
+    _ => ()
+  }
+  let name_of = fn(id : String) -> String {
+    for r in roster { if r.0 == id && r.1 != "" { return r.1 } }
+    id.slice(0, if id.length() < 8 { id.length() } else { 8 })
+  }
+  if origin == here { return handoff_err(400, lang.tr("station.copies.handoff.here", [])) }
+  // (it answers: its chat goes on there, or comes here by a hand-over, which takes the chat whole)
+  // (one no roster of the workspace names is reached by nothing here: it answers nothing, peers.ts `ask`)
+  let mut on_roster = false
+  for r in roster { if r.0 == origin { on_roster = true } }
+  if on_roster && self.copies.answering(w, self.data, plane, ws, origin) { return handoff_err(409, lang.tr("station.copies.handoff.up", [("name", name_of(origin))])) }
+  let ids : Array[String] = []
+  for r in roster { ids.push(r.0) }
+  let stations = [here]
+  for s in station_replica::ranked(ws, origin, ids) { if s != here { stations.push(s) } }
+  // (the newest copy read first, then by how far it goes, then in that order; one that says nothing last)
+  let order : Array[(String, Int64, Int64, Int)] = []
+  for i in 0..<stations.length() {
+    let (made, to) = match self.copies.newest_kept(self.data, plane, here, ws, stations[i], origin) { Some(m) => m; None => (-1L, -1L) }
+    let mut at = order.length()
+    for j in 0..<order.length() {
+      let o = order[j]
+      if at == order.length() && (made > o.1 || (made == o.1 && to > o.2)) { at = j }
+    }
+    order.push((stations[i], made, to, i))
+    let mut k = order.length() - 1
+    while k > at { let t = order[k]; order[k] = order[k - 1]; order[k - 1] = t; k -= 1 }
+  }
+  let mut kept = false
+  let mut unreached = false
+  let mut newer = ""
+  for o in order {
+    let station = o.0
+    let text = match self.copies.chat_of(self.data, plane, here, ws, station, origin, thread_id) {
+      Unreached(e) => { unreached = true; io_eprintln(w, "copies: a chat not read from a copy (" + station + "): " + e); continue }
+      NoCopy => continue
+      Newer => { if newer == "" { newer = station }; continue }
+      Copy(t) => t
+    }
+    kept = true
+    let chat = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => continue }
+    match prop(chat, "thread") { Obj(_) => (); _ => continue }
+    let origin_name = { let mut n = ""; for r in roster { if r.0 == origin { n = r.1 } }; if n != "" { n } else if field(chat, "name") != "" { field(chat, "name") } else { origin.slice(0, 8) } }
+    let title = first_chars(chat_title(prop(chat, "thread")), 120)
+    let prompt = handoff_prompt(chat, origin_name, name_of(here), name_of(station))
+    let was : Array[base_codec::Json] = []
+    for s in arr_j(chat, "sessions") {
+      match base_codec::json_get(s, "left_at") {
+        Some(Num(_, _)) => ()
+        _ => was.push(base_codec::json_obj([("runtime", prop(s, "runtime")), ("model", prop(s, "model"))]))
+      }
+    }
+    let open = base_codec::json_obj([
+      ("ws", if ws == "" { base_codec::json_null() } else { base_codec::json_str(ws) }), ("by", base_codec::json_str(by)), ("title", base_codec::json_str(title)),
+      ("text", base_codec::json_str(prompt)), ("runtime", match runtime { Some(r) => base_codec::json_str(r); None => base_codec::json_null() }),
+      ("model", match model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }), ("was", base_codec::json_arr(was)),
+      ("key", match key { Some(k) => base_codec::json_str(k); None => base_codec::json_null() }), ("lang", base_codec::json_str(self.lang())),
+    ])
+    let back : Channel[String] = Channel::new(1)
+    if !self.box.send(Request::HandoffOpen(base_codec::json_stringify(open), back)) { return handoff_err(503, "the station is busy or stopping; try again shortly") }
+    wake()
+    let opened = match back.recv() { Some(t) => match base_codec::json_parse(t) { Ok(j) => j; Err(_) => base_codec::json_null() }; None => return handoff_err(503, "station is stopping") }
+    if field(opened, "error") != "" {
+      let status = num_of_j(opened, "status").to_int()
+      return handoff_err(if status == 0 { 409 } else { status }, if status == 0 { lang.tr("station.copies.handoff.failed", [("error", field(opened, "error"))]) } else { field(opened, "error") })
+    }
+    let answer = base_codec::json_stringify(base_codec::json_obj([
+      ("session", prop(opened, "session")), ("thread", prop(opened, "thread")), ("title", base_codec::json_str(title)),
+      ("keptBy", base_codec::json_str(station)), ("until", prop(chat, "made")),
+    ]))
+    match key { Some(_) => keep_handoff(kept_key, answer); None => () }
+    return reply(200, answer)
+  }
+  let name = name_of(origin)
+  if unreached { return handoff_err(503, lang.tr("station.copies.handoff.unreached", [("name", name)])) }
+  if newer != "" { return handoff_err(409, lang.tr("station.copies.handoff.newer", [("name", name), ("keeper", name_of(newer))])) }
+  if kept { return handoff_err(404, lang.tr("station.copies.handoff.noChat", [("name", name)])) }
+  handoff_err(404, lang.tr("station.copies.handoff.none", [("name", name)]))
+}
+
+// handoff.ts `runtimeFor`: what was asked; else what the chat ran on its station, its model or its runtime; else the
+// first of what this station runs (no chats started lately to count here: model-choice.ts `choose` with none used).
+fn runtime_for(cands : Array[(String, Option[String])], runtime : Option[String], model : Option[String], was : Array[(String, Option[String])]) -> Option[(String, Option[String])] {
+  if cands.length() == 0 { return None }
+  let same = fn(c : Option[String], m : Option[String]) -> Bool { match (c, m) { (Some(a), Some(b)) => jscase::lower(a) == jscase::lower(b); _ => false } }
+  match runtime {
+    Some(r) => {
+      let of : Array[(String, Option[String])] = []
+      for c in cands { if c.0 == r { of.push(c) } }
+      if of.length() == 0 { return None }
+      for c in of { if same(c.1, model) { return Some(c) } }
+      if model.is_some() { return Some((of[0].0, model)) }
+      for c in of { if c.1.is_none() { return Some(c) } }
+      return Some(of[0])
+    }
+    None => ()
+  }
+  for w in was { for c in cands { if c.0 == w.0 && same(c.1, w.1) { return Some(c) } } }
+  for w in was { for c in cands { if c.0 == w.0 { return Some((c.0, None)) } } }
+  Some(cands[0])
+}
+
+// The chat a handoff opens (handoff.ts `openHandoffChat`), on the sessions actor: its runtime picked of what this station
+// runs in the workspace, its session's key the client's key's own (lifecycle.ts `newSession`), so a retry finds the
+// chat it made; the prompt said in it by the member only where nothing is said yet. Answered as JSON: `{session,
+// thread}`, or `{error, status}` (status 0: not opened, said in the asker's words by the pool).
+fn handoff_open(w : World, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, raw : String) -> String {
+  let o = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let fail = fn(status : Int, why : String) -> String { base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(why)), ("status", base_codec::json_int(status))])) }
+  let lang = host_upkeep::config_lang(w, owner.data).in_lang(field(o, "lang"))
+  let ws = opt_str(o, "ws")
+  let home = home_workspace(w, owner.data)
+  let cfg = match disk_json(w, owner.data + "/config.json") { Ok(c) => c; Err(e) => return fail(0, e) }
+  let cands : Array[(String, Option[String])] = []
+  match prop(cfg, "profiles") {
+    Arr(entries) => {
+      for entry in entries {
+        let id = field(entry, "id")
+        let rts = string_items(prop(entry, "runtimes"))
+        if rts.length() == 0 && field(entry, "runtime") != "" { rts.push(field(entry, "runtime")) }
+        for rt in rts {
+          let prof = match profile_config(w, owner.data, id, rt) { Ok(p) => p; Err(_) => continue }
+          if !profile_allowed_in(entry, prof, ws, home) || !borrowed_serves(w, owner.data, id, ws, home) { continue }
+          let push = fn(c : (String, Option[String])) -> Unit { let mut seen = false; for x in cands { if x.0 == c.0 && x.1 == c.1 { seen = true } }; if !seen { cands.push(c) } }
+          if prof.models.length() > 0 { for m in prof.models { push((rt, Some(m))) } } else { push((rt, None)) }
+        }
+      }
+    }
+    _ => ()
+  }
+  let was : Array[(String, Option[String])] = []
+  for x in arr_j(o, "was") { match opt_str(x, "runtime") { Some(r) => was.push((r, opt_str(x, "model"))); None => () } }
+  let pick = match runtime_for(cands, opt_str(o, "runtime"), opt_str(o, "model"), was) { Some(p) => p; None => return fail(409, lang.tr("station.copies.handoff.noProfile", [])) }
+  let by = field(o, "by")
+  // (the client's key: the same chat for the same ask, lifecycle.ts `newSession`'s key)
+  let id = match opt_str(o, "key") {
+    Some(k) => Some("c-" + crypto::sha256_hex(base_codec::json_stringify(base_codec::json_arr([match ws { Some(x) => base_codec::json_str(x); None => base_codec::json_null() }, base_codec::json_str(by), base_codec::json_str("handoff:" + k)])).to_bytes()).slice(0, 32))
+    None => None
+  }
+  let existing = match id { Some(i) => match db.first("SELECT t.id FROM sessions s JOIN threads t ON t.home=s.key WHERE s.key=?1", [base_codec::json_str("chat:" + i)]) { Ok(Some(r)) => Some(("chat:" + i, num_of_row(r, "id"))); _ => None }; None => None }
+  let (key, thread) = match existing {
+    Some(p) => p
+    None => {
+      let profile = match select_profile(w, db, owner, pick.0, pick.1, ws, [], [], false) {
+        Ok(p) => Ok((p, pick.1))
+        Err(e) => if pick.1.is_some() { match select_profile(w, db, owner, pick.0, None, ws, [], [], false) { Ok(p) => Ok((p, None)); Err(e2) => Err(e2) } } else { Err(e) }
+      }
+      let (prof, model) = match profile { Ok(p) => p; Err(e) => return fail(0, e) }
+      let model_j = match model { Some(m) => base_codec::json_str(m); None => match prof.model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() } }
+      let made = db.tx(fn(t : sql_db::Db) -> Result[(String, Int64), sql_db::SqlError] {
+        new_chat(w, t, owner.data, field(o, "title"), base_codec::json_str(by), base_codec::json_str(pick.0), base_codec::json_str(prof.id), model_j, base_codec::json_null(), match ws { Some(x) => base_codec::json_str(x); None => base_codec::json_null() }, clock_now_ms(w), fixed_id=id)
+      })
+      match made { Ok(p) => { told_session(owner, p.0); p }; Err(e) => return fail(0, e.message) }
+    }
+  }
+  // (said by the member only into a chat with nothing said yet: a retry says it once)
+  let said_any = match db.first("SELECT 1 FROM entries WHERE thread=?1 LIMIT 1", [sql_db::int64_to_json(thread)]) { Ok(Some(_)) => true; _ => false }
+  if !said_any {
+    let sent = message(w, db, owner.data, thread.to_string(), base_codec::json_stringify(base_codec::json_obj([("text", base_codec::json_str(field(o, "text")))])), by, events=Some(events))
+    if sent.status < 200 || sent.status >= 300 {
+      let why = match base_codec::json_parse(sent.body) { Ok(j) if field(j, "error") != "" => field(j, "error"); _ => sent.body }
+      return fail(sent.status, if why != "" { why } else { "failed to post handoff prompt" })
+    }
+  }
+  base_codec::json_stringify(base_codec::json_obj([("session", base_codec::json_str(key)), ("thread", base_codec::json_int64(thread))]))
+}
+
+fn num_of_row(r : Map[String, base_codec::Json], k : String) -> Int64 { match sql_db::row_val(r, k) { Num(d, _) => d.to_int64(); _ => 0L } }

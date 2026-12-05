@@ -20,14 +20,15 @@ import type { Profile } from "../sessions/config.ts";
 import { accessKind, KIMI_CODE, kimiSignedIn } from "../agents/profiles.ts";
 import { readKimi } from "./kimi.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
-import { claudeOAuthToken } from "./oauth.ts";
+import { claudeOAuthToken, claudeTokenLoginIn } from "./oauth.ts";
 import { RenewRefused } from "./console.ts";
-import { claudeAuthStatus, type ProfileQuota, type QuotaWindow, URLS, type Urls } from "./profiles.ts";
+import { claudeAuthStatus, type ProfileQuota, type QuotaWindow, type QuotaWindowKind, URLS, type Urls } from "./profiles.ts";
 import { profileFetch } from "../ops/agent-env.ts";
 import { codexQuotaFailure } from "../../../client/core-ts/src/codex-quota.ts";
 import { claudeHeaders, claudeResets, type QuotaReset, USAGE_PATH } from "./claude-reset.ts";
 import { unanswered } from "../ops/unanswered.ts";
 import { agyQuota } from "./agy-quota.ts";
+import { kiroQuota } from "./kiro-quota.ts";
 import { copilotToken } from "../agents/copilot.ts";
 import { DEFAULT_SERVICES, serviceOf, type ServiceRegistry } from "./services.ts";
 
@@ -68,16 +69,29 @@ export function percent(value: unknown): number {
 
 const DAY_MINUTES = 24 * 60;
 const WEEK_MINUTES = 7 * DAY_MINUTES;
+const SHORT_WINDOW_MAX_MINUTES = 60 * 6;
+const WEEK_MIN_MINUTES = 6 * DAY_MINUTES;
+const WEEK_MAX_MINUTES = 8 * DAY_MINUTES;
+const MONTH_MIN_MINUTES = 27 * DAY_MINUTES;
 
 const roundHalfAway = (n: number) => Math.sign(n) * Math.round(Math.abs(n));
 
 /// A window's label. Labels are not translated: cores read them (client/core-ts/src/format.ts `window_mark`).
 export function windowLabel(minutes: number | null | undefined, fallback: string): string {
   if (typeof minutes !== "number" || !(minutes > 0)) return fallback;
-  if (minutes <= 60 * 6) return `${roundHalfAway(minutes / 60)} 小时`;
-  if (minutes >= 60 * 24 * 6 && minutes <= 60 * 24 * 8) return "每周";
-  if (minutes >= 60 * 24 * 27) return "每月";
+  if (minutes <= SHORT_WINDOW_MAX_MINUTES) return `${roundHalfAway(minutes / 60)} 小时`;
+  if (minutes >= WEEK_MIN_MINUTES && minutes <= WEEK_MAX_MINUTES) return "每周";
+  if (minutes >= MONTH_MIN_MINUTES) return "每月";
   return `${roundHalfAway(minutes / 60 / 24)} 天`;
+}
+
+/// What a window of `minutes` is (its `kind`), by the same lengths as `windowLabel`; `fallback` where none is known.
+export function windowKind(minutes: number | null | undefined, fallback: QuotaWindowKind): QuotaWindowKind {
+  if (typeof minutes !== "number" || !(minutes > 0)) return fallback;
+  if (minutes <= SHORT_WINDOW_MAX_MINUTES) return "rolling";
+  if (minutes >= WEEK_MIN_MINUTES && minutes <= WEEK_MAX_MINUTES) return "weekly";
+  if (minutes >= MONTH_MIN_MINUTES) return "monthly";
+  return "rolling";
 }
 
 /// Whether a provider's words refuse an account itself, not a token or a request.
@@ -139,10 +153,17 @@ async function opencode(urls: Urls, key: string, lang: Lang): Promise<ProfileQuo
   const usage = body?.usage;
   const labels: Record<string, string> = { rolling: "5 小时", weekly: "每周", monthly: "每月" };
   const lengths: Record<string, number> = { rolling: 300, weekly: WEEK_MINUTES, monthly: 30 * DAY_MINUTES };
-  // In the order the provider gave them (serde_json keeps it).
+  const kinds: Record<string, QuotaWindowKind> = { rolling: "rolling", weekly: "weekly", monthly: "monthly" };
+  // In the order the provider gave them (serde_json keeps it); one of a name it has not said before keeps no kind.
   const windows: QuotaWindow[] =
     usage !== null && typeof usage === "object" && !Array.isArray(usage)
-      ? Object.keys(usage).map((k) => ({ label: labels[k] ?? k, usedPercent: percent(usage[k]?.percent), resetsAt: at(usage[k]?.resetsAt), minutes: lengths[k] ?? null }))
+      ? Object.keys(usage).map((k) => ({
+          label: labels[k] ?? k,
+          ...(Object.hasOwn(kinds, k) ? { kind: kinds[k] } : {}),
+          usedPercent: percent(usage[k]?.percent),
+          resetsAt: at(usage[k]?.resetsAt),
+          minutes: lengths[k] ?? null,
+        }))
       : [];
   return quota("ok", windows, null);
 }
@@ -151,6 +172,8 @@ async function opencode(urls: Urls, key: string, lang: Lang): Promise<ProfileQuo
 /// token is not good. `home`: the profile's (null: the machine's own login). `version`: the installed Claude Code's,
 /// which its limit resets are offered to (none: they are not asked).
 export async function claudeWithRefresh(env: Env, home: string | null, urls: Urls = URLS, lang: Lang = stationLang(), version: string | null = null): Promise<ProfileQuota> {
+  // A token `claude setup-token` made may not read the account's allowance (claude-token.ts): not asked.
+  if (home !== null && (await claudeTokenLoginIn(home))) return quota("unsupported", [], tr(lang, "station.quota.claudeTokenUnsupported"));
   const [token] = await claudeOAuthToken(env, home, null, urls.claudeToken, lang, undefined, undefined, version);
   const [first, unauthorized] = await claudeUsageResponse(urls.anthropic, token, lang, version);
   if (!unauthorized) return first;
@@ -168,26 +191,93 @@ async function claudeUsageResponse(base: string, token: string, lang: Lang, vers
   const response = await get(`${base}${version !== null ? USAGE_PATH : "/api/oauth/usage"}`, claudeHeaders(token, version));
   if (!response.ok) {
     const text = await refusalText(response);
+    // A token with no leave to read the account (`claude setup-token`'s, one asked of before it was known for one) is
+    // not refused: its allowance is only not told.
+    if (response.status === 403 && text.includes("oauth_scope_insufficient")) return [quota("unsupported", [], tr(lang, "station.quota.claudeTokenUnsupported")), false];
     // An account the provider refuses stays blocked; otherwise a 401 or a 403 is the OAuth token refused (one revoked is
     // answered 403, FB-44): renewed and asked again, then the login is over.
     if (!blocked(text) && claudeAuthStatus(response.status)) return [quota("unavailable", [], tr(lang, "station.quota.signInExpired")), true];
     return [refusedSaying("Anthropic ", response.status, text, lang), false];
   }
   const body: Json = await response.json();
-  const labels: Record<string, string> = { five_hour: "5 小时", seven_day: "每周", seven_day_opus: "每周 · Opus", seven_day_sonnet: "每周 · Sonnet" };
   const windows: QuotaWindow[] =
     body !== null && typeof body === "object" && !Array.isArray(body)
       ? Object.keys(body)
-          .filter((k) => body[k] !== null && typeof body[k] === "object" && !Array.isArray(body[k]) && labels[k] !== undefined)
-          .map((k) => ({ label: labels[k]!, usedPercent: percent(body[k].utilization), resetsAt: at(body[k].resets_at), minutes: k === "five_hour" ? 300 : WEEK_MINUTES }))
+          .filter((k) => body[k] !== null && typeof body[k] === "object" && !Array.isArray(body[k]) && CLAUDE_WINDOWS.has(k))
+          .map((k) => claudeWindow(CLAUDE_WINDOWS.get(k)!, percent(body[k].utilization), at(body[k].resets_at)))
       : [];
   const q = quota("ok", windows, null);
-  const scoped = claudeScoped(body?.limits).filter((s) => !windows.some((w) => w.label === s.label));
+  // (a model's week the account's windows already say: by its label, or by what it is and whose)
+  const scoped = claudeScoped(body?.limits).filter(
+    (s) => !windows.some((w) => w.label === s.label || (w.kind !== undefined && s.kind !== undefined && w.kind === s.kind && w.group === s.group && w.minutes === s.minutes)),
+  );
   if (scoped.length > 0) q.scoped = scoped;
   if (typeof body?.extra_usage?.is_enabled === "boolean") q.extraUsage = body.extra_usage.is_enabled;
   const resets = version !== null ? claudeResets(body, scoped.length === 1 ? (scoped[0]!.scope ?? null) : null) : [];
   if (resets.length > 0) withResets(q, resets);
   return [q, false];
+}
+
+type ClaudeWindow = { label: string; minutes: number; kind: QuotaWindowKind; group?: string };
+
+/// The windows `/api/oauth/usage` and `claude -p`'s `rate_limit_event` name, as the pages show them. Opus's and Sonnet's
+/// weeks are the account's, of a group, with no `scope`: no call is weighed against them alone (pace.ts `spendScopes`).
+const CLAUDE_WINDOWS = new Map<string, ClaudeWindow>([
+  ["five_hour", { label: "5 小时", minutes: 300, kind: "rolling" }],
+  ["seven_day", { label: "每周", minutes: WEEK_MINUTES, kind: "weekly" }],
+  ["seven_day_opus", { label: "每周 · Opus", minutes: WEEK_MINUTES, kind: "weekly", group: "Opus" }],
+  ["seven_day_sonnet", { label: "每周 · Sonnet", minutes: WEEK_MINUTES, kind: "weekly", group: "Sonnet" }],
+]);
+
+const claudeWindow = (known: ClaudeWindow, usedPercent: number, resetsAt: number | null): QuotaWindow => ({
+  label: known.label,
+  kind: known.kind,
+  ...(known.group !== undefined ? { group: known.group } : {}),
+  usedPercent,
+  resetsAt,
+  minutes: known.minutes,
+});
+
+/// The allowance `claude -p` told as a turn ran, or as a probe of it did (claude-probe.ts: its `rate_limit_event`'s
+/// `rate_limit_info`), over `before` (what was told last of the same `claude setup-token` login; never what was read of
+/// /api/oauth/usage): the windows it names replaced, the others kept. Its `utilization` is a fraction (0.08: 8%, where
+/// /api/oauth/usage says 8) and its `resetsAt` epoch seconds. A window it says `rejected` is used up. Null where it
+/// names no window it can be read for.
+export function claudeRateLimitQuota(info: Json, before: ProfileQuota | null): ProfileQuota | null {
+  if (!isObject(info)) return null;
+  const told = new Map<string, QuotaWindow>();
+  const windowOf = (kind: string, w: Json): void => {
+    const known = CLAUDE_WINDOWS.get(kind);
+    if (known === undefined || !isObject(w)) return;
+    const rejected = w.status === "rejected";
+    const fraction = typeof w.utilization === "number" && Number.isFinite(w.utilization) ? w.utilization : null;
+    if (fraction === null && !rejected) return;
+    const resetsAt = typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt) ? at(w.resetsAt) : null;
+    told.set(known.label, claudeWindow(known, rejected ? 100 : percent((fraction ?? 0) * 100), resetsAt));
+  };
+  if (isObject(info.unifiedWindows)) for (const [kind, w] of Object.entries(info.unifiedWindows)) windowOf(kind, w);
+  // (a Claude Code from before `unifiedWindows` says one window, the one it names)
+  const named = typeof info.rateLimitType === "string" ? CLAUDE_WINDOWS.get(info.rateLimitType) : undefined;
+  if (named !== undefined && !told.has(named.label)) windowOf(info.rateLimitType, info);
+  // The window it names refused: used up, though its fraction said less.
+  if (info.status === "rejected" && named !== undefined) {
+    const w = told.get(named.label);
+    if (w !== undefined) told.set(named.label, { ...w, usedPercent: 100 });
+  }
+  if (told.size === 0) return null;
+  const seen = before?.state === "ok" ? before : null;
+  const kept = seen !== null ? seen.windows.filter((w) => !told.has(w.label)) : [];
+  const order = [...CLAUDE_WINDOWS.values()].map((w) => w.label);
+  const windows = [...kept, ...told.values()].sort((a, b) => order.indexOf(a.label) - order.indexOf(b.label));
+  const q = quota("ok", windows, null);
+  // Extra usage only where it says: on (in use, or allowed), off (a reason it is not), else as before.
+  const overage = info.isUsingOverage === true || info.overageStatus === "allowed" || info.overageStatus === "allowed_warning"
+    ? true
+    : typeof info.overageDisabledReason === "string" && info.overageDisabledReason !== ""
+      ? false
+      : seen?.extraUsage;
+  if (overage !== undefined) q.extraUsage = overage;
+  return q;
 }
 
 /// The resets of each kind, and their count and expiries all together as a core from before kinds reads them.
@@ -205,7 +295,8 @@ function claudeScoped(limits: Json): QuotaWindow[] {
   return limits.flatMap((l) => {
     const name = l?.scope?.model?.display_name;
     if (l?.group !== "weekly" || typeof name !== "string" || name.trim() === "") return [];
-    return [{ label: `每周 · ${name.trim()}`, usedPercent: percent(l.percent), resetsAt: at(l.resets_at), minutes: WEEK_MINUTES, scope: name.trim() }];
+    const model = name.trim();
+    return [{ label: `每周 · ${model}`, kind: "weekly", group: model, usedPercent: percent(l.percent), resetsAt: at(l.resets_at), minutes: WEEK_MINUTES, scope: model }];
   });
 }
 
@@ -223,14 +314,22 @@ export function codexWindows(result: Json): QuotaWindow[] {
     const w = limits?.[key];
     if (!isObject(w)) return [];
     const minutes = typeof w.windowDurationMins === "number" && w.windowDurationMins > 0 ? w.windowDurationMins : key === "primary" ? 300 : WEEK_MINUTES;
-    return [{ label: windowLabel(minutes, fallback), usedPercent: percent(w.usedPercent), resetsAt: at(w.resetsAt), minutes }];
+    return [{ label: windowLabel(minutes, fallback), kind: windowKind(minutes, key === "primary" ? "rolling" : "weekly"), usedPercent: percent(w.usedPercent), resetsAt: at(w.resetsAt), minutes }];
   });
+}
+
+function codexCreditsBlocked(limits: Json, c: Json): boolean {
+  if (c?.overage_limit_reached === true || c?.overageLimitReached === true) return true;
+  if (limits?.spendControlReached === true || limits?.spend_control_reached === true || limits?.spend_control?.reached === true) return true;
+  const reachedType = limits?.rateLimitReachedType ?? limits?.rate_limit_reached_type;
+  return typeof reachedType === "string" && reachedType.trim() !== "";
 }
 
 function withCodexCredits(q: ProfileQuota, limits: Json, resets: Json): ProfileQuota {
   const c = limits?.credits;
   if (isObject(c)) {
-    const has = typeof c.hasCredits === "boolean" ? c.hasCredits : typeof c.has_credits === "boolean" ? c.has_credits : false;
+    const rawHas = typeof c.hasCredits === "boolean" ? c.hasCredits : typeof c.has_credits === "boolean" ? c.has_credits : false;
+    const has = rawHas && !codexCreditsBlocked(limits, c);
     const balance = typeof c.balance === "string" ? c.balance : typeof c.balance === "number" ? String(c.balance) : null;
     q.credits = { hasCredits: has, unlimited: c.unlimited === true, balance };
   }
@@ -316,6 +415,7 @@ export async function checkQuota(profile: Profile, env: Env, codexRateLimits: Co
     if (kind === "subscription" && profile.runtime === "cursor") return quota("unsupported", [], tr(lang, "station.quota.cursorUnsupported"));
     // Nor does the Devin CLI say its account's quota to a program (only its own /usage shows it).
     if (kind === "subscription" && profile.runtime === "devin") return quota("unsupported", [], tr(lang, "station.quota.devinUnsupported"));
+    if (kind === "subscription" && profile.runtime === "kiro") return await kiroQuota(profile, env, urls, lang);
     if (kind === "subscription" && profile.runtime === "agy") return await agyQuota(profile.home, { ...env, ...(isObject(profile.env) ? profile.env : {}) }, urls, lang, "agy", profile.directQuota === true);
     if (kind === "subscription" && profile.runtime === "copilot") return await copilotQuota(profile, lang);
     if (kind === "subscription" && profile.runtime === "claude") {
@@ -350,6 +450,33 @@ export async function checkQuota(profile: Profile, env: Env, codexRateLimits: Co
 }
 
 
+/// Parsed GitHub Copilot allowance response (`quota_snapshots.premium_interactions`).
+export function copilotQuotaOf(body: Json, lang: Lang = stationLang()): ProfileQuota {
+  const snap = body?.quota_snapshots?.premium_interactions;
+  if (snap === undefined || snap === null) return quota("unsupported", [], null);
+  const left = typeof snap.percent_remaining === "number" ? Math.max(0, Math.min(100, snap.percent_remaining)) : null;
+  if (left === null) return quota("unsupported", [], null);
+  const date = typeof body.quota_reset_date === "string" ? Date.parse(`${body.quota_reset_date}T23:59:59Z`) : NaN;
+  const q = quota("ok", [{ label: tr(lang, "station.quota.copilotPremium"), kind: "premium", usedPercent: 100 - left, resetsAt: Number.isFinite(date) ? date : null }], null);
+  if (typeof body.copilot_plan === "string" && body.copilot_plan !== "") {
+    const names: Record<string, string> = { individual_max: "Copilot Max", individual_pro: "Copilot Pro", business: "Copilot Business", enterprise: "Copilot Enterprise" };
+    q.plan = names[body.copilot_plan] ?? body.copilot_plan;
+  }
+  const remaining = typeof snap.quota_remaining === "number" ? snap.quota_remaining : typeof snap.remaining === "number" ? snap.remaining : null;
+  const entitlement = typeof snap.entitlement === "number" ? snap.entitlement : typeof snap.overage_entitlement === "number" ? snap.overage_entitlement : null;
+  // (`overage_permitted`: the account's additional budget is on, so premium requests go on past the included ones)
+  const overage = snap.overage_permitted === true;
+  if (remaining !== null || overage) {
+    q.credits = {
+      hasCredits: snap.unlimited === true || (remaining ?? 0) > 0 || overage,
+      unlimited: snap.unlimited === true,
+      balance: remaining === null ? null : entitlement !== null ? `${remaining} / ${entitlement}` : String(remaining),
+      ...(overage ? { overage: true } : {}),
+    };
+  }
+  return q;
+}
+
 /// GitHub Copilot's allowance: the premium-request window its account reports (chat and completions may be unlimited,
 /// which no window shows). `quota_reset_date` is a date, not a time: its end is when the month's requests come back.
 async function copilotQuota(profile: Profile, lang: Lang): Promise<ProfileQuota> {
@@ -360,20 +487,7 @@ async function copilotQuota(profile: Profile, lang: Lang): Promise<ProfileQuota>
   });
   if (!answer.ok) return refused("GitHub Copilot", answer, lang);
   const body = (await answer.json().catch(() => null)) as Json;
-  const snap = body?.quota_snapshots?.premium_interactions;
-  if (snap === undefined || snap === null) return quota("unsupported", [], null);
-  const left = typeof snap.percent_remaining === "number" ? Math.max(0, Math.min(100, snap.percent_remaining)) : null;
-  if (left === null) return quota("unsupported", [], null);
-  const date = typeof body.quota_reset_date === "string" ? Date.parse(`${body.quota_reset_date}T23:59:59Z`) : NaN;
-  const q = quota("ok", [{ label: tr(lang, "station.quota.copilotPremium"), usedPercent: 100 - left, resetsAt: Number.isFinite(date) ? date : null }], null);
-  if (typeof body.copilot_plan === "string" && body.copilot_plan !== "") {
-    const names: Record<string, string> = { individual_max: "Copilot Max", individual_pro: "Copilot Pro", business: "Copilot Business", enterprise: "Copilot Enterprise" };
-    q.plan = names[body.copilot_plan] ?? body.copilot_plan;
-  }
-  const remaining = typeof snap.quota_remaining === "number" ? snap.quota_remaining : typeof snap.remaining === "number" ? snap.remaining : null;
-  const entitlement = typeof snap.entitlement === "number" ? snap.entitlement : typeof snap.overage_entitlement === "number" ? snap.overage_entitlement : null;
-  if (remaining !== null) q.credits = { hasCredits: true, unlimited: snap.unlimited === true, balance: entitlement !== null ? `${remaining} / ${entitlement}` : String(remaining) };
-  return q;
+  return copilotQuotaOf(body, lang);
 }
 
 async function planQuota(url: string, key: string, windowsOf: (body: unknown) => QuotaWindow[], lang: Lang): Promise<ProfileQuota> {
@@ -400,7 +514,7 @@ function miniMaxWindows(body: unknown): QuotaWindow[] {
   ]) {
     if (!isPercentage(remaining) || start === null || end === null || end <= start) continue;
     const minutes = (end - start) / 60_000;
-    windows.push({ label: windowLabel(minutes, "限额"), usedPercent: percent(100 - remaining), resetsAt: end, minutes });
+    windows.push({ label: windowLabel(minutes, "限额"), kind: windowKind(minutes, "limit"), usedPercent: percent(100 - remaining), resetsAt: end, minutes });
   }
   return windows;
 }
@@ -414,7 +528,7 @@ function glmCodingWindows(body: unknown): QuotaWindow[] {
     const unitMinutes = entry.unit === 3 ? 60 : entry.unit === 6 ? WEEK_MINUTES : null;
     if (unitMinutes === null) continue;
     const minutes = entry.number * unitMinutes;
-    windows.push({ label: windowLabel(minutes, "限额"), usedPercent: percent(entry.percentage), resetsAt: at(entry.nextResetTime), minutes });
+    windows.push({ label: windowLabel(minutes, "限额"), kind: windowKind(minutes, "limit"), usedPercent: percent(entry.percentage), resetsAt: at(entry.nextResetTime), minutes });
   }
   return windows.sort((a, b) => (a.minutes ?? 0) - (b.minutes ?? 0));
 }
@@ -441,13 +555,13 @@ const KIMI_API = "https://api.kimi.com/coding/v1";
 /// The windows of a Kimi Code usage answer.
 export function kimiWindows(body: Json): QuotaWindow[] {
   const num = (v: unknown): number | null => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : null);
-  const one = (d: Json, minutes: number | null, fallback: string): QuotaWindow | null => {
+  const one = (d: Json, minutes: number | null, fallback: string, fallbackKind: QuotaWindowKind): QuotaWindow | null => {
     const limit = num(d?.limit);
     if (limit === null || limit <= 0) return null;
     const used = num(d?.used) ?? (num(d?.remaining) !== null ? limit - num(d?.remaining)! : null);
     if (used === null) return null;
     const resetsAt = at(d?.resetTime ?? d?.reset_time ?? d?.resetAt ?? d?.reset_at);
-    return { label: windowLabel(minutes, fallback), usedPercent: percent((used / limit) * 100), resetsAt, minutes };
+    return { label: windowLabel(minutes, fallback), kind: windowKind(minutes, fallbackKind), usedPercent: percent((used / limit) * 100), resetsAt, minutes };
   };
   const out: QuotaWindow[] = [];
   for (const item of Array.isArray(body?.limits) ? body.limits : []) {
@@ -455,10 +569,10 @@ export function kimiWindows(body: Json): QuotaWindow[] {
     const duration = num(window?.duration);
     const unit = String(window?.timeUnit ?? "");
     const minutes = duration === null ? null : unit.includes("MINUTE") ? duration : unit.includes("HOUR") ? duration * 60 : unit.includes("DAY") ? duration * DAY_MINUTES : duration / 60;
-    const w = one(isObject(item?.detail) ? item.detail : item, minutes, "限额");
+    const w = one(isObject(item?.detail) ? item.detail : item, minutes, "限额", "limit");
     if (w) out.push(w);
   }
-  const week = one(body?.usage, WEEK_MINUTES, "每周");
+  const week = one(body?.usage, WEEK_MINUTES, "每周", "weekly");
   if (week) out.push(week);
   return out;
 }
@@ -482,7 +596,13 @@ export function grokQuotaOf(said: Json, lang: Lang = stationLang()): ProfileQuot
   const end = at(period?.end ?? config?.billingPeriodEnd);
   const type = String(period?.type ?? "");
   const minutes = start !== null && end !== null && end > start ? (end - start) / 60_000 : type.includes("WEEKLY") ? WEEK_MINUTES : type.includes("MONTHLY") ? 30 * DAY_MINUTES : null;
-  const window: QuotaWindow = { label: windowLabel(minutes, type.includes("WEEKLY") ? "每周" : "每月"), usedPercent: percent(used), resetsAt: end, minutes };
+  const window: QuotaWindow = {
+    label: windowLabel(minutes, type.includes("WEEKLY") ? "每周" : "每月"),
+    kind: windowKind(minutes, type.includes("WEEKLY") ? "weekly" : "monthly"),
+    usedPercent: percent(used),
+    resetsAt: end,
+    minutes,
+  };
   const q = quota("ok", [window], typeof said?.subscription_tier === "string" ? said.subscription_tier : null);
   if (plan !== "") q.plan = plan;
   return q;
@@ -584,7 +704,7 @@ export async function codexUsage(authFile: string, urls: Urls = URLS, lang: Lang
     if (!isObject(w)) return [];
     const seconds = typeof w.limit_window_seconds === "number" && w.limit_window_seconds > 0 ? w.limit_window_seconds : null;
     const minutes = seconds !== null ? seconds / 60 : key === "primary_window" ? 300 : WEEK_MINUTES;
-    return [{ label: windowLabel(minutes, fallback), usedPercent: percent(w.used_percent), resetsAt: at(w.reset_at), minutes }];
+    return [{ label: windowLabel(minutes, fallback), kind: windowKind(minutes, key === "primary_window" ? "rolling" : "weekly"), usedPercent: percent(w.used_percent), resetsAt: at(w.reset_at), minutes }];
   });
   const q = withCodexCredits(okOrUnavailable(windows, tr(lang, "station.quota.chatgptNoWindows")), body, body?.rate_limit_reset_credits);
   // The usage endpoint usually gives only the count, for both machine and borrowed logins.

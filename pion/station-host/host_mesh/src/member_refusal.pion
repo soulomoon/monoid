@@ -1,0 +1,383 @@
+import "base_codec"
+import "form"
+import "lock"
+import "mesh_door"
+import "station_cloud"
+import "station_mesh"
+import "station_rules_bridge"
+
+// Lock refusal payload builder for `stillfail/admin/1` hello refusals (1:1 with
+// `station/src/mesh/serve.ts` `refusalOf` / `leftOf` / `toldOut`):
+// always includes `code: "lock_unconfirmed"`, `lock` head, bounded `entries`/`person`,
+// and for moved workspaces `left: { approvers, apps, first, v: 2 }` and `out: { bodies, logs }`.
+
+let REFUSAL_PERSON_BYTES : Int = 32768
+let REFUSAL_ENTRIES_BYTES : Int = 16384
+let REFUSAL_OUT_BYTES : Int = 32768
+let REFUSAL_APPROVERS_MOST : Int = 16
+
+enum LockGivenTo {
+  All
+  Hashes(Array[String])
+}
+
+fn lock_removal_subject(b : form::Json) -> Option[String] {
+  match form::json_field(Some(b), "kind") {
+    Some(form::Json::Str("member.remove")) => match form::json_field(Some(b), "sub") {
+      Some(form::Json::Str(s)) => Some("m|" + s)
+      _ => None
+    }
+    Some(form::Json::Str("station.remove")) => match form::json_field(Some(b), "key") {
+      Some(form::Json::Str(k)) => Some("s|" + k)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn own_person_chains(store : station_cloud::CloudStore, sub : String, ws_opt : Option[String], now_d : Double) -> Array[(String, Array[form::Json])] {
+  let root_opt : Option[String] = match store.chain(ws=ws_opt) {
+    Some(kl) => match kl.state { Some(s) => s.moved; None => None }
+    None => None
+  }
+  let bound_opt : Option[String] = match root_opt {
+    Some(_) => match store.locked(now_d, ws=ws_opt) {
+      Some(eff) => match eff.state { Some(s) => s.persons.get(sub); None => None }
+      None => None
+    }
+    None => None
+  }
+  let out : Array[(String, Array[form::Json])] = []
+  for kv in store.person_chains {
+    let (g, entries) = kv
+    if entries.length() == 0 { continue }
+    let is_mine = match form::json_field(form::json_field(Some(entries[0]), "body"), "sub") {
+      Some(form::Json::Str(s)) => s == sub
+      _ => false
+    }
+    if !is_mine { continue }
+    let skip_root = match (root_opt, bound_opt) {
+      (Some(root), Some(bound)) => bound != root && g == root
+      _ => false
+    }
+    if !skip_root { out.push((g, entries)) }
+  }
+  out
+}
+
+fn lock_given_to(store : station_cloud::CloudStore, ws : String, ws_opt : Option[String], key : String, now_d : Double) -> LockGivenTo {
+  if key.length() == 0 { return LockGivenTo::Hashes([]) }
+  let st = match store.list(now_d, ws=ws_opt) {
+    Some(eff) if !eff.waiting => match eff.state { Some(s) => s; None => return LockGivenTo::Hashes([]) }
+    _ => return LockGivenTo::Hashes([])
+  }
+  if st.stations.contains(key) || st.devices.contains(key) { return LockGivenTo::All }
+  for dk in st.devices.keys() {
+    match st.devices.get(dk) {
+      Some(d) => match d.sign_key { Some(sk) if sk == key => return LockGivenTo::All; _ => () }
+      None => ()
+    }
+  }
+  for ed in st.extra_devices {
+    let d = ed.0
+    if d.id == key { return LockGivenTo::All }
+    match d.sign_key { Some(sk) if sk == key => return LockGivenTo::All; _ => () }
+  }
+  let kl = match store.chain(ws=ws_opt) {
+    Some(l) => match l.state { Some(s) if s.moved is Some(_) => l; _ => return LockGivenTo::Hashes([]) }
+    None => return LockGivenTo::Hashes([])
+  }
+  let chains : Array[Array[form::Json]] = []
+  for kv in store.person_chains { chains.push(kv.1) }
+  let kept_entries = store.bodies(ws=ws_opt).all_entries()
+  let kept_map : Map[String, form::Json] = Map::new()
+  let bodies : Array[form::Json] = []
+  for ke in kept_entries {
+    kept_map.set(ke.0, ke.1)
+    bodies.push(ke.1)
+  }
+  let lc = mesh_lock_crypto()
+  let base_roster = lock::roster_moved(ws, kl.entries, chains, bodies, [], lc)
+  let subjects : Map[String, Array[String]] = Map::new()
+  let seen_inf : Map[String, Bool] = Map::new()
+  for inf in base_roster.in_force {
+    let h = inf.1
+    if seen_inf.contains(h) { continue }
+    seen_inf.set(h, true)
+    match kept_map.get(h) {
+      Some(b) => match lock_removal_subject(b) {
+        Some(subj) => match subjects.get(subj) {
+          Some(arr) => arr.push(h)
+          None => subjects.set(subj, [h])
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let named : Map[String, Bool] = Map::new()
+  for sk in st.stations.keys() { named.set(sk, true) }
+  for dk in st.devices.keys() {
+    match st.devices.get(dk) {
+      Some(d) => {
+        named.set(d.id, true)
+        match d.sign_key { Some(sk) => named.set(sk, true); None => () }
+      }
+      None => ()
+    }
+  }
+  for ed in st.extra_devices {
+    let d = ed.0
+    named.set(d.id, true)
+    match d.sign_key { Some(sk) => named.set(sk, true); None => () }
+  }
+  let out_hashes : Array[String] = []
+  let out_seen : Map[String, Bool] = Map::new()
+  for subj in subjects.keys() {
+    let removals = match subjects.get(subj) { Some(r) => r; None => continue }
+    let r = lock::roster_moved(ws, kl.entries, chains, bodies, removals, lc)
+    let mut matches_key = false
+    for st_k in r.stations { if st_k == key && !named.contains(st_k) { matches_key = true; break } }
+    if !matches_key {
+      for m in r.members {
+        match m.keys {
+          Some(mks) => { for mk in mks { if mk == key && !named.contains(mk) { matches_key = true; break } } }
+          None => ()
+        }
+        if matches_key { break }
+      }
+    }
+    if !matches_key {
+      for ck in r.carried_keys { if ck.0 == key && !named.contains(ck.0) { matches_key = true; break } }
+    }
+    if !matches_key { continue }
+    for ke in kept_entries {
+      let (h, b) = ke
+      match lock_removal_subject(b) {
+        Some(s) if s == subj => {
+          let mut cur : Option[String] = Some(h)
+          let mut steps = 0
+          while steps < 10000 {
+            let p = match cur { Some(x) => x; None => break }
+            match kept_map.get(p) {
+              Some(q) => {
+                if !out_seen.contains(p) {
+                  out_seen.set(p, true)
+                  out_hashes.push(p)
+                }
+                cur = match form::json_field(Some(q), "prev") { Some(form::Json::Str(ph)) => Some(ph); _ => None }
+              }
+              None => break
+            }
+            steps = steps + 1
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  LockGivenTo::Hashes(out_hashes)
+}
+
+fn build_moved_left(state : lock::LockState, sub : String, ids : Array[String]) -> Option[base_codec::Json] {
+  for id in ids {
+    if state.devices.get(id) is Some(d) && d.sub == sub { return None }
+    for ed in state.extra_devices {
+      if ed.0.id == id && ed.0.sub == sub { return None }
+    }
+  }
+  let bound = state.members.contains(sub) && state.persons.contains(sub)
+  let need_owner = match state.members.get(sub) { Some(m) => m.role == "owner"; None => false }
+  let own : Array[base_codec::Json] = []
+  let owners : Array[base_codec::Json] = []
+  let admins : Array[base_codec::Json] = []
+  let all_devs : Array[lock::Device] = []
+  for dk in state.devices.keys() {
+    if state.devices.get(dk) is Some(d) { all_devs.push(d) }
+  }
+  for ed in state.extra_devices { all_devs.push(ed.0) }
+  for d in all_devs {
+    if d.kind != "app" { continue }
+    if d.sub == sub {
+      if own.length() < REFUSAL_APPROVERS_MOST { own.push(base_codec::json_str(d.id)) }
+    } else if !bound && state.members.get(d.sub) is Some(m) {
+      if m.role == "owner" && owners.length() < REFUSAL_APPROVERS_MOST { owners.push(base_codec::json_str(d.id)) }
+      else if !need_owner && m.role == "admin" && admins.length() < REFUSAL_APPROVERS_MOST { admins.push(base_codec::json_str(d.id)) }
+    }
+  }
+  let apps = own.length() > 0
+  let approvers = if bound || apps { own } else if need_owner { owners } else {
+    let out : Array[base_codec::Json] = []
+    let a_res = if admins.length() < REFUSAL_APPROVERS_MOST / 2 { admins.length() } else { REFUSAL_APPROVERS_MOST / 2 }
+    let o_cap = if owners.length() < REFUSAL_APPROVERS_MOST - a_res { owners.length() } else { REFUSAL_APPROVERS_MOST - a_res }
+    for oi in 0..<o_cap { out.push(owners[oi]) }
+    for ai in 0..<admins.length() {
+      if out.length() >= REFUSAL_APPROVERS_MOST { break }
+      out.push(admins[ai])
+    }
+    out
+  }
+  Some(base_codec::json_obj([
+    ("approvers", base_codec::json_arr(approvers)),
+    ("apps", base_codec::json_bool(apps)),
+    ("first", base_codec::json_bool(state.members.contains(sub) && !bound && !apps)),
+    ("v", base_codec::json_num(2.0)),
+  ]))
+}
+
+fn build_moved_out(store : station_cloud::CloudStore, ws : String, ws_opt : Option[String], ids : Array[String], now_d : Double) -> Option[base_codec::Json] {
+  let keys : Array[String] = []
+  let seen_k : Map[String, Bool] = Map::new()
+  let push_k = fn(k : String) -> Unit {
+    if k.length() > 0 && !seen_k.contains(k) { seen_k.set(k, true); keys.push(k) }
+  }
+  for id in ids { push_k(id) }
+  match store.chain(ws=ws_opt) {
+    Some(kl) => match kl.state {
+      Some(cs) => {
+        for id in ids {
+          match cs.devices.get(id) { Some(d) => match d.sign_key { Some(sk) => push_k(sk); None => () }; None => () }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let id_set : Map[String, Bool] = Map::new()
+  for id in ids { id_set.set(id, true) }
+  for kv in store.person_chains {
+    for e in kv.1 {
+      let k_str = station_cloud::entry_kind(e)
+      let d_obj = if k_str == "genesis" { form::json_field(form::json_field(Some(e), "body"), "device") }
+      else if k_str == "device" { form::json_field(Some(e), "body") }
+      else { None }
+      match (form::json_field(d_obj, "id"), form::json_field(d_obj, "key")) {
+        (Some(form::Json::Str(did)), Some(form::Json::Str(dk))) if id_set.contains(did) => push_k(dk)
+        _ => ()
+      }
+    }
+  }
+  let hash_set : Map[String, Bool] = Map::new()
+  let hash_list : Array[String] = []
+  for k in keys {
+    match lock_given_to(store, ws, ws_opt, k, now_d) {
+      LockGivenTo::All => return None
+      LockGivenTo::Hashes(hs) => {
+        for h in hs {
+          if !hash_set.contains(h) { hash_set.set(h, true); hash_list.push(h) }
+        }
+      }
+    }
+  }
+  if hash_list.length() == 0 { return None }
+  let kept_entries = store.bodies(ws=ws_opt).all_entries()
+  let kept_map : Map[String, form::Json] = Map::new()
+  for ke in kept_entries { kept_map.set(ke.0, ke.1) }
+  let bodies_arr : Array[base_codec::Json] = []
+  for h in hash_list {
+    match kept_map.get(h) { Some(bv) => bodies_arr.push(station_rules_bridge::form_to_base(bv)); None => () }
+  }
+  let logs_arr : Array[base_codec::Json] = []
+  for kv in store.person_chains {
+    let (genesis, entries) = kv
+    let mut last = -1
+    for ei in 0..<entries.length() {
+      let e = entries[ei]
+      if station_cloud::entry_kind(e) == "ws" {
+        match form::json_field(form::json_field(Some(e), "body"), "h") {
+          Some(form::Json::Str(h)) if hash_set.contains(h) => last = ei
+          _ => ()
+        }
+      }
+    }
+    if last >= 0 {
+      let pref : Array[base_codec::Json] = []
+      for pi in 0..<(last + 1) { pref.push(station_rules_bridge::form_to_base(entries[pi])) }
+      logs_arr.push(base_codec::json_obj([("genesis", base_codec::json_str(genesis)), ("entries", base_codec::json_arr(pref))]))
+    }
+  }
+  let out_j = base_codec::json_obj([("bodies", base_codec::json_arr(bodies_arr)), ("logs", base_codec::json_arr(logs_arr))])
+  if base_codec::json_stringify(out_j).length() <= REFUSAL_OUT_BYTES { Some(out_j) } else { None }
+}
+
+fn build_lock_refusal(
+  store : station_cloud::CloudStore,
+  viewer_opt : Option[Viewer],
+  why : String,
+  reason : String,
+  hello : base_codec::Json,
+  secs : Int64,
+) -> mesh_door::Refusal {
+  if reason == "lock_station" {
+    return station_mesh::refusal_of_lock(station_mesh::RefusalKind::LockRefusal(station_mesh::NOT_GIVEN_WAITING))
+  }
+  if reason != "lock_unconfirmed" {
+    return station_mesh::refusal_of_lock(station_mesh::RefusalKind::CredentialError(why))
+  }
+  let extras : Array[(String, base_codec::Json)] = []
+  match viewer_opt {
+    Some(v) => {
+      let ws_opt = if v.home { None } else { Some(v.workspace) }
+      let now_d = secs.to_double()
+      extras.push(("lock", station_rules_bridge::form_to_base(head_of(store, ws_opt))))
+      let own_chains = own_person_chains(store, v.sub, ws_opt, now_d)
+      if own_chains.length() > 0 {
+        let chains_f : Array[form::Json] = []
+        for oc in own_chains {
+          chains_f.push(form::Json::Obj([("genesis", form::Json::Str(oc.0)), ("entries", form::Json::Arr(oc.1))]))
+        }
+        let person_f = form::Json::Arr(chains_f)
+        if form::json_stringify(person_f).length() <= REFUSAL_PERSON_BYTES {
+          extras.push(("person", station_rules_bridge::form_to_base(person_f)))
+        }
+      }
+      let all_entries = store.lock_after(-1L, ws=ws_opt)
+      if all_entries.length() > 0 {
+        let rev_tail : Array[form::Json] = []
+        let mut bytes = 0
+        let mut idx = all_entries.length() - 1
+        while idx >= 0 {
+          let e = all_entries[idx]
+          let sz = form::json_stringify(e).length()
+          if bytes + sz > REFUSAL_ENTRIES_BYTES { break }
+          bytes = bytes + sz
+          rev_tail.push(e)
+          idx = idx - 1
+        }
+        if rev_tail.length() > 0 {
+          let tail : Array[form::Json] = []
+          let mut ti = rev_tail.length() - 1
+          while ti >= 0 { tail.push(rev_tail[ti]); ti = ti - 1 }
+          extras.push(("entries", station_rules_bridge::form_to_base(form::Json::Arr(tail))))
+        }
+      }
+      let is_moved = match store.chain(ws=ws_opt) {
+        Some(kl) => match kl.state { Some(s) => s.moved is Some(_); None => false }
+        None => false
+      }
+      if is_moved {
+        let ids : Array[String] = [v.device]
+        match (v.lock_base, v.lock_proof) {
+          (Some(b), Some(p)) if verify_endpoint_proof(v.workspace, b, v.device, p) => {
+            if b != v.device { ids.push(b) }
+          }
+          _ => ()
+        }
+        match store.locked(now_d, ws=ws_opt) {
+          Some(eff) if !eff.waiting => match eff.state {
+            Some(st) => match build_moved_left(st, v.sub, ids) { Some(lj) => extras.push(("left", lj)); None => () }
+            None => ()
+          }
+          _ => ()
+        }
+        match build_moved_out(store, v.workspace, ws_opt, ids, now_d) {
+          Some(oj) => extras.push(("out", oj))
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  let checked = base_codec::json_get(hello, "admitCheck") is Some(base_codec::Json::Bool(true))
+  station_mesh::refusal_of_lock(station_mesh::RefusalKind::LockRefusal(why), extra_fields=extras, checked_first_admission=checked)
+}

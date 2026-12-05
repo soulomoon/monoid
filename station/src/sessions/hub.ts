@@ -21,34 +21,38 @@
 // running that nothing took up.
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { copyFile, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { Clock, Effect, Fiber } from "effect";
 import { liveClock, wall, within } from "../ops/fibers.ts";
 import { recordTracePayload, type Traces } from "../mesh/traces.ts";
 import { RUNTIME_KINDS, type AgentDriver, type AgentSession, type RuntimeKind } from "../agents/runtime.ts";
-import { billedPerUse } from "../agents/profiles.ts";
+import { billedPerUse, servedAt, servedBy } from "../agents/profiles.ts";
 import { latest as latestNote } from "../agents/migrations.ts";
 import { formatWorkspaceProjectsDelta, hasProposalMarker, type ProjectsToldState } from "./projects.ts";
 import { endRunner, runnerId } from "../agents/process.ts";
+import type { ModelServers } from "../agents/model-servers.ts";
 import { RUNNER_LEFT_MS, allLeft, isTerminalRunner, liveRunners, type RunnerInfo } from "../agents/runner.ts";
 import { log } from "../ops/log.ts";
+import { normalizeMemberEmail, resolveMemberEmail, resolveSessionGitIdentity } from "../ops/git-identity.ts";
 import { samePath } from "../ops/paths.ts";
 import { type UpkeepState, readUpkeepState as defaultReadUpkeepState } from "../ops/upkeep-state.ts";
 import { tr, stationLang } from "../ops/i18n.ts";
+import { type Coded, code, coded, failedCode, type NoticeCode, render } from "../ops/notice-code.ts";
 import { iso, sessionPlaces } from "../read/transcript.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import * as titles from "../../../client/core-ts/src/titles.ts";
 import { transcriptSourcesSoon } from "../read/transcript-soon.ts";
-import { type ArchivedWorkspace, type Attachment, deferredFileId, MANUAL, type SessionRow, type Store, STILLFAIL_SURFACE, feishuSurface, commaSurface, groupSurface, slackSurface, type MessageRow, type ThreadRow, type ThreadSummary } from "../store/store.ts";
+import { type ArchivedWorkspace, type Attachment, AUTO, type DeferredFileRow, deferredFileId, MANUAL, MessageWriteBusy, safeUploadName, type SessionRow, type Store, STILLFAIL_SURFACE, feishuSurface, commaSurface, groupSurface, slackSurface, type MessageRow, type ThreadRow, type ThreadSummary } from "../store/store.ts";
+import { dir as thumbsDir } from "../drive/thumbs.ts";
+import type { KeptSend } from "../api/admin.ts";
 import type { DeliveryCardState, InWorkspace, PendingMessage } from "../store/rows.ts";
 import { comingWs, handedWs, sees } from "../store/rows.ts";
 import { isNotice, markNotice } from "./chat.ts";
-import { runShown } from "./run-change.ts";
+import { runChanged, runShown } from "./run-change.ts";
 import type { PolicyChecks } from "./archive-policy.ts";
 import type { ChatListFilter, RecentChatList } from "../store/chat-list.ts";
-import { AccountCapError, Accounts, type RunOn } from "./accounts.ts";
+import { AccountCapError, Accounts, overageCreditsCode, type RunOn } from "./accounts.ts";
 import type { SlotClaimResult } from "../share/index.ts";
 
 /// Cross-station concurrency coordinator (`Sharing`) wired into `Hub`.
@@ -63,6 +67,7 @@ export type SlotCoordinator = {
   /// Local active sessions changed for these accounts (`Accounts.accountKeyOf`), or for any when none are given.
   localActiveChanged(accountKeys?: Iterable<string>): void;
 };
+import type { CommaMemory } from "../agents/instructions.ts";
 import { type Actor, type SessionDeps, type Snapshot, linkSkills, openOptions, personOf, postNotice } from "./actor.ts";
 import { ActorsProgram } from "./mb-actor.ts";
 import { Places } from "../ops/places.ts";
@@ -70,9 +75,10 @@ import { threadCommand, type Args } from "./args.ts";
 import type { CardPage } from "../logins/index.ts";
 import type { ChatEvent, ChatSurface, InboundFile, InboundMessage, ModelChoice, Person, ThreadRef } from "./chat.ts";
 import { toolStatus } from "./chat.ts";
-import { type Connect, type HubConfig, type Profile, allowedIn, profilesFor, runtimeNamed, runtimeTitle, sameModel } from "./config.ts";
+import { type Connect, type HubConfig, type Profile, allowedIn, profilesFor, runtimeNamed, runtimeTitle } from "./config.ts";
+import { modelKey } from "../read/usage.ts";
 import { FEW_MOST, USED_WITHIN_MS, candidates as modelsRun, few } from "./model-choice.ts";
-import { CHAT_KEY, INTERNAL_CONNECT, type InternalChat, nextTsAt } from "./internal.ts";
+import { CHAT_KEY, INTERNAL_CONNECT, type InternalChat, nextTsAt, sessionRoomDirOf } from "./internal.ts";
 import { LiveHub } from "./live.ts";
 import type { Jobs } from "./neighbours.ts";
 import { agentHomePaths, workspaceAgentHome, workspaceAgentHomePath } from "./agent-home.ts";
@@ -83,10 +89,11 @@ import { Clones } from "./clones.ts";
 import { type Roots, roots as machineRoots } from "../read/machine.ts";
 import { carrySubagents, goesAfresh, startsAfresh, toldCleared, toldLongChat, toldResumeLost } from "./afresh.ts";
 import { serves } from "./pool.ts";
-import { archive } from "./lifecycle.ts";
+import { archive, archiveBy } from "./lifecycle.ts";
 import { settled } from "./opened.ts";
+import { type PeerDeliveryRequest, type PeerSender, sendDelivery } from "./others.ts";
 import { untitledChat } from "./titles.ts";
-import { shownFactsSoon } from "./image-size.ts";
+import { type Facts, shownFactsSoon } from "./image-size.ts";
 import { sandboxIndexEnabled } from "../store/sandbox-index.ts";
 import { SandboxNameBuilder } from "./sandbox-name-builder.ts";
 import { SessionDirectoryBuilder } from "./session-directory-builder.ts";
@@ -137,29 +144,26 @@ export interface ColdStorage {
   /// Packs the transcripts of runtime session `id` that unarchived session `key` went on from, once untouched long
   /// enough. Returns the bytes let go.
   packLeft?(key: string, id: string, now: number): Promise<number>;
+  /// Lets go of the temporary files of Claude runtime session `id` that unarchived session `key` went on from, once
+  /// long enough ago. Returns the bytes let go.
+  dropLeftTmp?(key: string, id: string, now: number): Promise<number>;
 }
 
 /// The most of a shared file the station fetches, as much as an agent may attach.
 export const MAX_INBOUND_FILE = 50 * 1024 * 1024;
 
-/// Deterministic, path-safe filename inside `<workspace>/uploads` for a platform file `(id, name)`.
-function safeUploadName(id: string, name: string): string {
-  const clean = (s: string) => Array.from(s).map((c) => (c === "\\" || c === "/" || c.codePointAt(0)! < 0x20 ? "_" : c)).join("");
-  const stem = clean(id) || "file";
-  const safeName = clean(name) || "attachment";
-  const full = `${stem}-${safeName}`;
-  if (Buffer.byteLength(full, "utf8") <= 200) return full;
-  const dot = safeName.lastIndexOf(".");
-  const ext = dot > 0 && Buffer.byteLength(safeName.slice(dot), "utf8") <= 24 ? safeName.slice(dot) : "";
-  const hashTag = createHash("sha256").update(full).digest("hex").slice(0, 12);
-  const prefix = `${stem.slice(0, 48)}-${hashTag}`;
-  const room = Math.max(0, 196 - Buffer.byteLength(prefix + ext, "utf8"));
-  let cut = "";
-  for (const ch of safeName.slice(0, dot > 0 ? dot : safeName.length)) {
-    if (Buffer.byteLength(cut + ch, "utf8") > room) break;
-    cut += ch;
+/// Detects image format from magic bytes for cached platform thumbnails/video covers.
+function sniffImageFormat(bytes: Uint8Array): { ext: string; type: string } {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { ext: "png", type: "image/png" };
   }
-  return cut ? `${prefix}-${cut}${ext}` : `${prefix}${ext}`;
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return { ext: "webp", type: "image/webp" };
+  }
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return { ext: "gif", type: "image/gif" };
+  }
+  return { ext: "jpg", type: "image/jpeg" };
 }
 
 /// Ephemeral end-to-end secrets (`group/surface.ts` `secret:<id>`) live only in RAM for a single immediate read and
@@ -194,15 +198,14 @@ export const LENGTHS_GATHER_MS = 5_000;
 
 const NOTHING_COLD: ColdStorage = { isCold: async () => false, restore: () => {}, pack: () => {} };
 
-/// What the hub hands to the next station: each actor's snapshot (handover.json).
-export type Handover = { sessions: Snapshot[] };
+/// What the hub hands to the next station: each actor's snapshot and kept idempotent sends (handover.json).
+export type Handover = { sessions: Snapshot[]; keptSends?: KeptSend[] };
 
 export type BilledFallback = { session: string; workspace: string | null; runtime: RuntimeKind; profile: Profile };
 
 export type HubOptions = {
   /// Read on every use, so edits apply to the next decision.
   config: () => HubConfig;
-  readers?: () => ReaderSelectConfig;
   store: Store;
   /// The connected connects by id; configured connects without one are offline.
   chats: (connect: string) => ChatSurface | undefined;
@@ -218,6 +221,8 @@ export type HubOptions = {
   places?: Places;
   /// A session's page in still.fail (its /o/ link), when the station is in a workspace.
   link?: (key: string) => string | undefined;
+  /// A chat's page on another station of workspace `ws` (where one of this station's chats was handed over to).
+  linkAt?: (station: string, ws: string, key: string) => string | undefined;
   /// The workspaces the station is in now, its home one first; none outside any.
   workspaces?: () => string[];
   /// This station's id in its workspaces (null: none yet, outside any).
@@ -245,7 +250,7 @@ export type HubOptions = {
   siteInstructions?: string;
   /// Whether moving to another station is on here (every station's; a test's may say not); on where none is said.
   moveOn?: () => boolean;
-  /// Whether workspace project classification (`FEATURES.projects`) is on here; off by default in tests unless enabled.
+  /// Whether workspace project classification is on here (on on every station since 2026-12-04; tests may override to false).
   projectsOn?: () => boolean;
   /// Home workspace id from `cloud.home()` (falls back to `workspaces()[0]`).
   homeWorkspace?: () => string | null;
@@ -261,10 +266,153 @@ export type HubOptions = {
   onBilledFallback?: (info: BilledFallback) => void;
   /// Active OTLP traces batcher for internal spans (`agent.open`, `turn.run`).
   traces?: () => Traces | null;
+  /// Optional Admin API idempotency hooks for cross-engine handover (`handover.json` `keptSends`).
+  keptSends?: () => KeptSend[];
+  keepSends?: (sends: readonly KeptSend[]) => void;
+  /// Whether this station process started via a launcher handover (e.g. received `carried` from a retiring predecessor).
+  handedOver?: () => boolean;
 };
 
 /// The handover file, in the data directory.
 export const handoverFile = (dataDir: string) => join(dataDir, "run", "handover.json");
+/// The most of a handover file a Pion station reads or writes (`station_sessions_host::HANDOVER_MAX_BYTES`): one over
+/// it is still written and read here, told in the log, the Pion side taking its sessions up cold instead.
+export const HANDOVER_MAX_BYTES = 256 * 1024 * 1024;
+/// The handed-over idempotent sends (`keptSends`) in a small file of their own, published before handover.json, so a
+/// successor that cannot read the snapshot (a Pion station sets one over HANDOVER_MAX_BYTES aside) still answers a
+/// retried keyed write with its first answer (`whole_daemon_sessions_host.pion` `KEPT_SENDS_FILE`).
+export const keptSendsFile = (dataDir: string) => join(dataDir, "run", "kept-sends.json");
+
+/// The file system calls `writeFileAtomic` makes (a test fails one of them).
+function parseClaimedHandoverMeta(name: string): { pid: number; startMs: number | null } | null {
+  const prefix = "handover.claimed-";
+  const suffix = ".json";
+  if (!name.startsWith(prefix) || !name.endsWith(suffix)) return null;
+  const mid = name.slice(prefix.length, name.length - suffix.length);
+  if (!mid) return null;
+  const dash = mid.indexOf("-");
+  if (dash >= 0) {
+    const pidStr = mid.slice(0, dash);
+    const startStr = mid.slice(dash + 1);
+    if (!/^\d+$/.test(pidStr) || !/^\d+$/.test(startStr)) return null;
+    const pid = Number(pidStr);
+    const startMs = Number(startStr);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(startMs) || startMs <= 0) return null;
+    return { pid, startMs };
+  }
+  if (!/^\d+$/.test(mid)) return null;
+  const pid = Number(mid);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  return { pid, startMs: null };
+}
+
+async function liveProcStartTimeMsLinux(pid: number): Promise<number | null> {
+  try {
+    const [statText, procStat] = await Promise.all([
+      readFile(`/proc/${pid}/stat`, "utf8"),
+      readFile("/proc/stat", "utf8"),
+    ]);
+    const rp = statText.lastIndexOf(")");
+    if (rp < 0) return null;
+    const fields = statText.slice(rp + 2).trim().split(/\s+/);
+    const startTicks = Number(fields[19]);
+    const btimeMatch = procStat.match(/^btime\s+(\d+)/m);
+    if (!Number.isFinite(startTicks) || !btimeMatch) return null;
+    const btimeSec = Number(btimeMatch[1]);
+    // Linux USER_HZ is 100 on all supported x64/arm64 targets.
+    return btimeSec * 1000 + Math.round((startTicks / 100) * 1000);
+  } catch {
+    return null;
+  }
+}
+
+async function isPidAliveForHandover(pid: number, startMs: number | null): Promise<boolean> {
+  if (pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+  }
+  if (startMs !== null) {
+    const liveStart = await liveProcStartTimeMsLinux(pid);
+    if (liveStart !== null && Math.abs(liveStart - startMs) > 5_000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function discoverHandoverCandidates(
+  runDir: string,
+): Promise<{ winner: string; supersededDeadClaims: string[] } | null> {
+  let entries: string[];
+  try {
+    entries = await readdir(runDir);
+  } catch {
+    return null;
+  }
+  type Candidate = { name: string; canonical: boolean; pid: number; startMs: number; mtimeMs: number };
+  const candidates: Candidate[] = [];
+  for (const name of entries) {
+    if (name === "handover.json") {
+      candidates.push({ name, canonical: true, pid: 0, startMs: -1, mtimeMs: -1 });
+    } else {
+      const meta = parseClaimedHandoverMeta(name);
+      if (meta && !(await isPidAliveForHandover(meta.pid, meta.startMs))) {
+        candidates.push({ name, canonical: false, pid: meta.pid, startMs: meta.startMs ?? -1, mtimeMs: -1 });
+      }
+    }
+  }
+  if (candidates.length === 0) return null;
+  if (candidates.length > 1) {
+    await Promise.all(
+      candidates.map(async (c) => {
+        try {
+          const st = await lstat(join(runDir, c.name));
+          c.mtimeMs = st.mtimeMs;
+        } catch {
+          c.mtimeMs = -1;
+        }
+      }),
+    );
+    candidates.sort((a, b) => {
+      if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      if (a.canonical !== b.canonical) return a.canonical ? -1 : 1;
+      if (a.startMs !== b.startMs) return b.startMs - a.startMs;
+      if (a.pid !== b.pid) return b.pid - a.pid;
+      return b.name.localeCompare(a.name);
+    });
+  }
+  const winner = candidates[0]!.name;
+  return {
+    winner,
+    supersededDeadClaims: candidates.map((c) => c.name).filter((n) => n !== winner),
+  };
+}
+
+export type AtomicWriteIo = { open: typeof open; rename: typeof rename; rm: typeof rm };
+const atomicIo: AtomicWriteIo = { open, rename, rm };
+
+/// Writes `text` to `file` whole or not at all: into a new temporary file beside it (`O_EXCL`), synced, then renamed
+/// over it. Whatever fails, the temporary file is removed and `file` is left as it was (absent or its old content).
+export async function writeFileAtomic(file: string, text: string, io: AtomicWriteIo = atomicIo): Promise<void> {
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  let created = false;
+  try {
+    const handle = await io.open(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+    created = true;
+    try {
+      await handle.writeFile(text);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await io.rename(tmp, file);
+  } catch (error) {
+    if (created) await io.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
 
 /// A message refused, unrecorded, by a station handing its chats of that workspace to another (Hub `quiet`).
 export class Retiring extends Error {
@@ -301,6 +449,7 @@ export class Hub {
   readonly internal: InternalChat | null;
   readonly drivers: Map<string, AgentDriver>;
   readonly link: (key: string) => string | undefined;
+  readonly linkAt: (station: string, ws: string, key: string) => string | undefined;
   readonly workspaces: () => string[];
   readonly station: () => string | null;
   readonly cold: ColdStorage;
@@ -308,7 +457,22 @@ export class Hub {
   readonly accounts: Accounts;
   /// The last profile access scopes seen by `profilesChanged`, kept apart from config.json's mutable objects.
   private profileScopes: Profile[] | null = null;
+  /// Idempotency hooks bound by `AdminApi.layer` once constructed; `pendingKeptSends` buffers any
+  /// `keptSends` read during `takeUp()` before `AdminApi` attaches.
+  #exportKeptSends: (() => KeptSend[]) | null = null;
+  #restoreKeptSends: ((sends: readonly KeptSend[]) => void) | null = null;
+  #pendingKeptSends: KeptSend[] = [];
   readonly clock: Clock.Clock;
+
+  attachKeptSends(exportFn: () => KeptSend[], restoreFn: (sends: readonly KeptSend[]) => void): void {
+    this.#exportKeptSends = exportFn;
+    this.#restoreKeptSends = restoreFn;
+    if (this.#pendingKeptSends.length > 0) {
+      const pending = this.#pendingKeptSends;
+      this.#pendingKeptSends = [];
+      restoreFn(pending);
+    }
+  }
   readonly places: Places;
   readonly machineRoots: () => Roots;
   /// Told when a session's runtime was not found on PATH as it started (the pages read it again).
@@ -357,10 +521,9 @@ export class Hub {
   /// Stops following the store's sessions starting and stopping (live.ts `running`).
   private unlistenRunning: () => void = () => {};
   readonly actors = new Map<string, Actor>();
-  /// The MoonBit program its actors run in (mb-actor.ts), where it is built: opened with the first.
+  /// The reader its actors run in (mb-actor.ts), where it is built: opened with the first.
   private actorsProgram: ActorsProgram | null | undefined;
   /// Latest concurrency limit set on this hub (null: read from config() when actorsProgram opens).
-  private maxConcurrentTurnsOverride: number | null = null;
   /// Installed by the agents' side: older stores finish indexing active keys without holding the station thread.
   waitForWorkspaceActivity: (() => Promise<boolean>) | null = null;
   /// An older store's session totals are built in bounded batches after handover.
@@ -397,6 +560,51 @@ export class Hub {
   /// `<data>/upkeep-state.json`.
   lastFullRelieveAt: number | null = null;
 
+  private taskMemoryReader: ((key: string) => CommaMemory | null) | null = null;
+  private extraInstructionsReader: ((key: string) => string) | null = null;
+  private hostIsolatedReader: ((key: string) => boolean) | null = null;
+
+  /// Installs the persistent Comma task-memory lookup (`comma/module.ts`), surviving socket reconnects.
+  setTaskMemory(reader: ((key: string) => CommaMemory | null) | null): void {
+    this.taskMemoryReader = reader;
+  }
+
+  /// Installs a per-session extra-instructions lookup (e.g. CMFT v2 `system_instructions`).
+  setExtraInstructions(reader: ((key: string) => string) | null): void {
+    this.extraInstructionsReader = reader;
+  }
+
+  /// Installs the lookup of which sessions are host-isolated (CMFT `mcp_only`, actor.ts `SessionDeps.hostIsolated`).
+  setHostIsolated(reader: ((key: string) => boolean) | null): void {
+    this.hostIsolatedReader = reader;
+  }
+
+  /// Signals a live actor that its session configuration or instructions changed (`restart`: reopen process cleanly).
+  notifySessionChanged(key: string, restart = true): Promise<void> {
+    return this.actors.get(key)?.changed(restart) ?? Promise.resolve();
+  }
+
+  /// Unarchives a session through `lifecycle.archiveBy` so in-flight cold-storage packs cancel and files restore.
+  unarchiveSession(key: string, by: string = AUTO): void {
+    archiveBy(this, key, false, by);
+  }
+
+  /// Comma-managed memory for session `key` (`task.invite` `start.memory`), or null when the station owns memory.
+  /// Any Comma Task session (`<connect>:TASK:<threadTs>`) defaults to empty read-only overlay mode even when
+  /// `start.memory` was omitted or the Comma connector is currently offline.
+  commaMemory(key: string): CommaMemory | null {
+    const persisted = this.taskMemoryReader?.(key) ?? null;
+    if (persisted !== null) return persisted;
+    // Comma Task session keys use "<connect>:TASK:<threadTs>" (avoid importing the comma/ part from sessions/).
+    const marker = ":TASK:";
+    const idx = key.indexOf(marker);
+    if (idx <= 0) return null;
+    const connect = key.slice(0, idx);
+    const threadTs = key.slice(idx + marker.length);
+    if (threadTs === "") return null;
+    return this.chatOf(connect)?.taskMemory?.(threadTs) ?? { mode: "comma", content: "" };
+  }
+
   /// Drops a session's cached idle-rebuildable measurement (called on archive or delete).
   forgetIdleMeasured(key: string): void {
     if (this.idleMeasured.delete(key)) this.idleMeasuredDirty = true;
@@ -413,8 +621,12 @@ export class Hub {
   private holdsNow = new Set<Hold>();
   /// Sessions taken up from the previous station: their turns run on, not cut off.
   private adopted = new Set<string>();
-  /// Whether `takeUp` found no handover.json (crash / OOM / machine reboot, not an update handover).
+  /// Whether `takeUp` found neither a handover file nor a launcher handover (crash / OOM / reboot, not an update).
   private nonUpdateRestart = false;
+  /// Whether `handOver` is actively draining actors (propagated to newly created actors so they abort `node.open` too).
+  #drainingForHandover = false;
+  /// Turn opens aborted specifically because `handOver` started draining; restored as `running` for the next station.
+  private readonly abortedHandoverOpens = new Set<string>();
   /// Sessions whose turns were cut off by a non-update restart and still await manual resume or dismissal.
   private readonly interruptedByRestart = new Set<string>();
   private interruptedHook: (() => void) | null = null;
@@ -426,8 +638,9 @@ export class Hub {
   /// Chats made lately by session key: the key their client gave them, and when (NewChat.clientKey).
   readonly clientKeysMade = new Map<string, [string, number]>();
   /// Conversations a chat was relayed to whose agent has not posted there yet, by thread: the session and the station's
-  /// first message there, which that post goes into (relay.ts). Kept in memory: after a restart it is a reply.
-  readonly openings = new Map<number, { session: string; ts: string; claimed?: boolean }>();
+  /// first message there, which that post goes into (relay.ts), with its words and their code. Kept in memory: after a
+  /// restart it is a reply.
+  readonly openings = new Map<number, { session: string; ts: string; text: string; notice: NoticeCode; claimed?: boolean }>();
   /// Posts chat_post held back because messages the agent had not read came in their thread first (conversations.ts),
   /// by session and then by id, until it sends them with send or the station restarts.
   readonly heldPosts = new Map<string, Map<string, Args>>();
@@ -457,13 +670,22 @@ export class Hub {
   /// Repositories cloned from git into the repository cache, for presets to name (clones.ts).
   readonly clones = new Clones({ reposDir: () => this.reposDir(), now: () => this.now(), index: this.repoIndex });
   private closedHook: ((key: string) => void) | null = null;
-  private peersHook: ((station: string, request: Json) => Promise<Json>) | null = null;
+  private peersHook: PeerSender | null = null;
   private outsideHook: ((ws: string | null) => OutsideChat[]) | null = null;
   private slotCoordinator: SlotCoordinator | null = null;
+  /// The model servers this station starts for the sessions on them (agents/model-servers.ts); none: none run here.
+  private modelServers: ModelServers | null = null;
+  /// The model server each session's process was started on (given its address as it opened, or taken up on it), until
+  /// that process is gone: who uses a server is these whose process is up or opening (`modelServerUsers`), never counted.
+  private servedSessions = new Map<string, string>();
   /// In-flight turn opens/starts reserving a local concurrency slot before `processState()` becomes `"running"`.
   private inFlightClaims = new Map<string, string>();
   /// Profile of each session whose actor runs now, as last synced (`syncActiveSlots`): counted without a store read.
   private runningProfiles = new Map<string, string>();
+  /// Last overage-credit epoch (`${accountKey}\0${epochKey}`) already announced in each session's chat.
+  #overageTold = new Map<string, string>();
+  /// In-flight `runChanged` notice per session so an overage-credits notice always orders after `已切换账号`.
+  #pendingMoveNotice = new Map<string, Promise<void>>();
   onBilledFallback: ((info: BilledFallback) => void) | null = null;
   readonly deps: SessionDeps;
 
@@ -476,6 +698,7 @@ export class Hub {
     this.internal = options.internal ?? null;
     this.drivers = new Map(options.drivers.map((d) => [d.runtime(), d]));
     this.link = options.link ?? (() => undefined);
+    this.linkAt = options.linkAt ?? (() => undefined);
     this.workspaces = options.workspaces ?? (() => []);
     this.station = options.station ?? (() => null);
     this.cold = options.cold ?? NOTHING_COLD;
@@ -513,6 +736,7 @@ export class Hub {
     // stops, and those at work now. Each transcript's length goes where its summary reads it (its usage, the usage
     // part keeps: usage/module.ts), gathered (`noteLength`).
     this.live.lengths = (key, n) => this.noteLength(key, n);
+    this.live.identityOf = (key) => this.actors.get(key)?.messageIdentity() ?? null;
     this.unlistenRunning = this.store.subscribe((change) => {
       // Its summary is told now: with its transcript's length as read.
       if (change.type === "session" && this.lengths.has(change.key)) this.writeLengths([change.key]);
@@ -535,6 +759,8 @@ export class Hub {
         this.live.running(change.key, false);
         if (this.interruptedByRestart.delete(change.key)) this.interruptedHook?.();
         this.sessionProjectSig.delete(change.key);
+        this.#overageTold.delete(change.key);
+        this.#pendingMoveNotice.delete(change.key);
         this.localProjectsCache.clear();
         this.syncActiveSlots(change.key, null);
       } else if (change.type === "thread" && change.entries.length === 0) {
@@ -561,6 +787,60 @@ export class Hub {
   #knownStarterEmail(key: string): string | null {
     const by = this.store.getSession(key)?.createdBy ?? "";
     return by.startsWith("slack:") ? (this.#emails.get(by) ?? null) : null;
+  }
+
+  /// Asks the platform who started session `key` (`slack:<connect>:<user>`) for their email: kept in `#emails`; a
+  /// miss kept for STARTER_EMAIL_MISS_TTL_MS; one ask shared by everyone who wants it meanwhile.
+  async #askStarterEmail(key: string): Promise<string | null> {
+    // (`slack:<connect>:<user>`: a platform's person, each platform's the same)
+    const by = this.store.getSession(key)?.createdBy ?? "";
+    const on = /^slack:([^:]+):(.+)$/.exec(by);
+    if (on === null) return null;
+    const known = this.#emails.get(by);
+    if (known !== undefined) return known;
+    const missed = this.#emailMisses.get(by);
+    if (missed !== undefined && this.now() < missed) return null;
+    const asking = this.#emailAsks.get(by);
+    if (asking !== undefined) return asking;
+    let asked: Promise<string | null> | undefined;
+    try {
+      asked = this.chatOf(on[1]!)?.userEmail?.(on[2]!);
+    } catch {
+      asked = Promise.resolve(null);
+    }
+    if (asked === undefined) return null;
+    // (a wake waits on it: not on a platform, or a station its connect is on, that does not answer)
+    const ask = within(this.clock, STARTER_EMAIL_MS, asked, () => new Error("the platform did not say who started the chat"))
+      .catch(() => null)
+      .then((email) => {
+        if (email !== null) this.#emails.set(by, email);
+        else this.#emailMisses.set(by, this.now() + STARTER_EMAIL_MISS_TTL_MS);
+        return email;
+      })
+      .finally(() => this.#emailAsks.delete(by));
+    this.#emailAsks.set(by, ask);
+    return ask;
+  }
+
+  /// The member email associated with session `key` (direct starter email or cached platform identity), or null.
+  memberEmailOf(key: string): string | null {
+    const by = this.store.getSession(key)?.createdBy ?? "";
+    const email = resolveMemberEmail(by, () => this.#knownStarterEmail(key));
+    // (not known here: a station that started since, or took the chat over, has not asked; asked now, one ask shared
+    // and a miss kept as `starterEmail` keeps it, so the next look finds it)
+    if (email === null && by.startsWith("slack:")) void this.#askStarterEmail(key).catch(() => null);
+    return email;
+  }
+
+  /// Refreshes live runtime sessions owned by `email` (in `workspace` when given) after their Git commit identity changes.
+  refreshMemberGitIdentity(email: string, workspace?: string | null): void {
+    const normalized = normalizeMemberEmail(email);
+    if (normalized === null) return;
+    for (const [key, actor] of [...this.actors.entries()]) {
+      if (this.memberEmailOf(key) !== normalized) continue;
+      if (workspace != null && this.wsOf(key) !== workspace) continue;
+      void actor.changed(true).catch(() => {});
+    }
   }
 
   now(): number {
@@ -650,7 +930,7 @@ export class Hub {
 
   /// Whether workspace project classification is enabled on this station.
   projectsOn(): boolean {
-    return this.options.projectsOn?.() ?? false;
+    return this.options.projectsOn?.() ?? true;
   }
 
   /// Whether this station is a rig-only node in workspace `ws`.
@@ -668,11 +948,11 @@ export class Hub {
   }
 
   /// Peer RPC caller scoped to workspace `ws` without requiring a local session key (for `classifyForPeer` & background cache refresh).
-  peersInWorkspace(ws: string | null): ((station: string, request: Json) => Promise<Json>) | null {
+  peersInWorkspace(ws: string | null): PeerSender | null {
     const call = this.peersHook;
     if (!call) return null;
     const effective = ws ?? this.homeWorkspace();
-    return (station, request) => call(station, { ...(effective !== null ? { workspace: effective } : {}), ...request });
+    return (station, request) => call(station, effective !== null ? { workspace: effective, ...request } : request);
   }
 
   /// Triggers a deduplicated background refresh of peer project names for `wsKey` without blocking the caller.
@@ -794,11 +1074,19 @@ export class Hub {
   /// What a chat stopped by a move says once, as a person next speaks in it (`stoppedNotice`): its words, made as it
   /// is said, and whether they were said in this stop. Nothing is said by the stop itself: a login moved away never posts
   /// into every chat that used it.
-  private readonly stopNotices = new Map<string, { words: () => string; told: boolean }>();
+  private readonly stopNotices = new Map<string, { words: () => NoticeCode; told: boolean }>();
+
+  /// What chat `key` stopped by a move says, once in its stop (`stopNotices`): its words and their code; null: nothing.
+  private stoppedNotice(key: string): Coded | null {
+    const n = this.stopNotices.get(key);
+    if (n === undefined || n.told || !this.heldChats.has(key)) return null;
+    n.told = true;
+    return coded(n.words());
+  }
 
   /// Holds session `key` (`why`: for the status), at once: none of its turns starts from now on. `notice`: what it
   /// answers, once in this hold, as a person speaks in it (a chat stopped by a move: what it waits for and where).
-  async holdChat(key: string, why: string, notice?: () => string): Promise<void> {
+  async holdChat(key: string, why: string, notice?: () => NoticeCode): Promise<void> {
     this.heldChats.set(key, why);
     // (a stop anew, or what it waits for now: said once in it)
     if (notice !== undefined) this.stopNotices.set(key, { words: notice, told: false });
@@ -920,32 +1208,41 @@ export class Hub {
 
   // ── handover ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /// Hands the sessions to the next station: turns held, every queue run out, each actor's snapshot written to
-  /// <data>/run/handover.json, and the drivers let go of their processes (the runners keep them). Until the snapshot
-  /// is taken it can fail (the queues did not settle within `limitMs`) and turns are released again; after, this hub
-  /// does nothing more.
-  async handOver(limitMs = 30_000): Promise<Handover> {
+  /// Hands the sessions to the next station: turns held, in-flight runtime opens aborted, every queue run out, optional
+  /// `beforeFreeze` (closing the `/mcp` door after actors drain), each actor's snapshot written to
+  /// `<data>/run/handover.json`, and the drivers let go of their processes (the runners keep them). Once started,
+  /// handover drain stays held; if settling, `beforeFreeze`, or freezing fails, the caller tears down with
+  /// `abandonHandover()`.
+  async handOver(limitMs = 30_000, beforeFreeze?: () => Promise<void>): Promise<Handover> {
     this.hold("drain");
     // (what its drivers let go is the next station's)
     this.holdsRunners = false;
-    try {
-      await this.settled(limitMs);
-    } catch (error) {
-      this.release("drain");
-      throw error;
+    this.#drainingForHandover = true;
+    this.abortedHandoverOpens.clear();
+    for (const actor of this.actors.values()) {
+      actor.beginHandover(() => this.abortedHandoverOpens.add(actor.key));
     }
-    // What the MoonBit program reads of the processes (agents/mb-agents.ts) held from here: what it said before is
+    let settledSpentMs = 0;
+    const settleWithinBudget = async () => {
+      const remaining = Math.max(1, limitMs - settledSpentMs);
+      const start = this.now();
+      try {
+        await this.settled(remaining);
+      } finally {
+        settledSpentMs += Math.max(0, this.now() - start);
+      }
+    };
+    await settleWithinBudget();
+    if (beforeFreeze) {
+      await beforeFreeze();
+      await settleWithinBudget();
+    }
+    // What the reader reads of the processes (agents/mb-agents.ts) held from here: what it said before is
     // taken in too, and the snapshots say where each stands then.
     const frozen = [...this.drivers.values()].filter((d) => d.freeze !== undefined);
     if (frozen.length > 0) {
-      try {
-        await Promise.all(frozen.map((d) => d.freeze!()));
-        await this.settled(limitMs);
-      } catch (error) {
-        for (const d of frozen) d.thaw?.();
-        this.release("drain");
-        throw error;
-      }
+      await Promise.all(frozen.map((d) => d.freeze!()));
+      await settleWithinBudget();
     }
     // Settled: leave incoming events waiting for old preparation unacknowledged for the next station.
     this.incoming.abort();
@@ -955,23 +1252,96 @@ export class Hub {
       if (actor.processState() !== "cold" || actor.holdsState()) taking.push(actor.snapshot());
       else actor.close();
     }
-    const sessions: Snapshot[] = await Promise.all(taking);
+    // Taking a snapshot closes its actor, so from here the handover cannot be undone by thawing: a snapshot, the kept
+    // sends or the file that fails lets go of the runners (they run on) and fails, and the next station takes the
+    // sessions up cold.
+    let sessions: Snapshot[];
+    let keptSends: KeptSend[];
+    let handed: Handover;
+    let text: string;
+    try {
+      sessions = (await Promise.all(taking)).map((s) =>
+        s.notices.length > 0 ? { ...s, notices: s.notices.map(redactPasswordNoticeForHandover) } : s,
+      );
+      const snapped = new Map(sessions.map((s) => [s.key, s]));
+      for (const key of this.abortedHandoverOpens) {
+        const row = this.store.getSession(key);
+        if (!row || row.archivedAt !== null || row.running || this.store.hasPending(key)) continue;
+        const snap = snapped.get(key);
+        if (snap && (snap.agent !== null || snap.turn !== null || snap.notices.length > 0 || snap.deferredEnd != null || snap.waitingMs !== null || snap.refillMs !== null || snap.toolsRetryMs !== null)) continue;
+        this.store.setRunning(key, true);
+      }
+      this.abortedHandoverOpens.clear();
+      keptSends = (this.#exportKeptSends ?? this.options.keptSends)?.() ?? [];
+      handed = keptSends.length > 0 ? { sessions, keptSends } : { sessions };
+      text = JSON.stringify(handed);
+    } catch (error) {
+      await this.actorsProgram?.close();
+      for (const driver of this.drivers.values()) driver.detach();
+      this.stopTimers();
+      throw error;
+    }
+    const bytes = Buffer.byteLength(text);
+    // Node reads any size back; a Pion station sets a file over HANDOVER_MAX_BYTES aside (`.oversized`) and takes
+    // every live runner up cold in the same start, so it is still written.
+    if (bytes > HANDOVER_MAX_BYTES) log.warn("hub", "the handover file is over what a Pion station reads; it takes the sessions up cold", { bytes, most: HANDOVER_MAX_BYTES });
     await this.actorsProgram?.close();
     for (const driver of this.drivers.values()) driver.detach();
     // The next station attaches to their runners once this file is there: every ack is in by then.
     await allLeft();
     this.stopTimers();
-    const handed: Handover = { sessions };
     const file = handoverFile(this.config().dataDir);
     await mkdir(join(file, ".."), { recursive: true });
-    await writeFile(file, JSON.stringify(handed));
-    log.info("hub", "handed over", { sessions: sessions.length });
+    // The kept sends first, on their own: the successor answers a retried keyed write whatever becomes of the snapshot.
+    const keptFile = keptSendsFile(this.config().dataDir);
+    if (keptSends.length > 0) await writeFileAtomic(keptFile, JSON.stringify({ keptSends }));
+    else await rm(keptFile, { force: true });
+    log.info("hub", "writing the handover file", { bytes });
+    await writeFileAtomic(file, text);
+    log.info("hub", "handed over", { sessions: sessions.length, keptSends: keptSends.length });
     return handed;
+  }
+
+  /// Fallback teardown when `handOver()` fails during a station stop or handover: detaches all drivers without killing
+  /// live agent runners so the successor station can take them up cold, flushes kept sends best-effort, and exits
+  /// promptly inside the launcher's exit timeout.
+  async abandonHandover(leftLimitMs = 2_000): Promise<void> {
+    this.holdsRunners = false;
+    this.#drainingForHandover = false;
+    this.incoming.abort();
+    this.stopTimers();
+    this.unlistenRunning();
+    for (const actor of this.actors.values()) actor.close();
+    try {
+      const keptSends = (this.#exportKeptSends ?? this.options.keptSends)?.() ?? [];
+      if (keptSends.length > 0) {
+        const keptFile = keptSendsFile(this.config().dataDir);
+        await mkdir(join(keptFile, ".."), { recursive: true });
+        await writeFileAtomic(keptFile, JSON.stringify({ keptSends }));
+      }
+    } catch (error) {
+      log.warn("hub", "kept sends not written while abandoning handover", { error: (error as Error).message });
+    }
+    await this.actorsProgram?.close().catch(() => {});
+    // Restore after actorsProgram closes so a late set_running(false) from an aborted open cannot overwrite it.
+    for (const key of this.abortedHandoverOpens) {
+      const row = this.store.getSession(key);
+      if (!row || row.archivedAt !== null || row.running || this.store.hasPending(key)) continue;
+      this.store.setRunning(key, true);
+    }
+    this.abortedHandoverOpens.clear();
+    for (const driver of this.drivers.values()) driver.detach();
+    await within(this.clock, leftLimitMs, allLeft(), () => new Error("runner detach timed out")).catch(() => {});
+    await this.live.close().catch(() => {});
+    await this.sandboxNames?.close().catch(() => {});
+    await this.sessionDirectories?.close().catch(() => {});
+    await this.processJobs?.close().catch(() => {});
   }
 
   /// Resolves once no actor has a task queued or running: each queue is run out, and again while new tasks came
   /// meanwhile (a runtime's events). Fails after `limitMs`.
   private async settled(limitMs: number) {
+    if ([...this.actors.values()].every((a) => a.settled())) return;
     const runOut = async () => {
       for (;;) {
         await Promise.all([...this.actors.values()].map((a) => a.flushed()));
@@ -981,26 +1351,111 @@ export class Hub {
     await within(this.clock, limitMs, runOut(), () => new Error(`sessions did not settle within ${Math.round(limitMs / 1000)} s`));
   }
 
+  /// Gives handed-over kept sends to the admin API (or keeps them for it until it attaches).
+  private keepSendsNow(sends: KeptSend[]) {
+    if (sends.length === 0) return;
+    const restore = this.#restoreKeptSends ?? this.options.keepSends;
+    if (restore) restore(sends);
+    else this.#pendingKeptSends.push(...sends);
+  }
+
+  /// Takes up <data>/run/kept-sends.json, the kept sends a station handing over wrote apart from its snapshot: given
+  /// back at once, then the file removed (one that does not read is told in the log and removed).
+  private async takeUpKeptSends(): Promise<void> {
+    const keptFile = keptSendsFile(this.config().dataDir);
+    const text = await readFile(keptFile, "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : error));
+    if (text === null) return;
+    try {
+      if (text instanceof Error) throw text;
+      const sends = (JSON.parse(text) as { keptSends?: unknown }).keptSends;
+      if (Array.isArray(sends)) this.keepSendsNow(sends as KeptSend[]);
+    } catch (error) {
+      log.warn("hub", "the kept sends file does not read", { error: (error as Error).message });
+    }
+    await rm(keptFile, { force: true }).catch(() => {});
+  }
+
   /// Takes up what the previous station left: the snapshots of its handover, then the runners it left without one (it
   /// crashed). Sessions taken up with their runtime run on; a turn marked running whose runtime is gone is `recover`'s.
   async takeUp() {
     const file = handoverFile(this.config().dataDir);
+    const runDir = dirname(file);
     let handed: Handover = { sessions: [] };
-    const text = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : error));
-    this.nonUpdateRestart = text === null;
-    if (text !== null) {
-      try {
-        if (text instanceof Error) throw text;
-        handed = JSON.parse(text);
-      } catch (error) {
-        log.warn("hub", "the handover file does not read; sessions resume the usual way", { error: (error as Error).message });
+    // The kept sends' own file first, given back at once, whatever becomes of the snapshot (a retried keyed write
+    // may come in while the rest is taken up); an older station's in the snapshot are merged in below.
+    await this.takeUpKeptSends();
+
+    const discovered = await discoverHandoverCandidates(runDir);
+    let claimedPath: string | null = null;
+    let preserveClaimedOnDisk = false;
+    let corruptClaimed = false;
+    const supersededDeadClaims = discovered?.supersededDeadClaims ?? [];
+    const handedOverByLauncher = this.options.handedOver?.() === true;
+    this.nonUpdateRestart = discovered === null && !handedOverByLauncher;
+    if (discovered === null && handedOverByLauncher) {
+      log.info("hub", "no handover file on launcher handover; resuming cut-off turns");
+    }
+
+    if (discovered !== null) {
+      const srcPath = join(runDir, discovered.winner);
+      const claimName = `handover.claimed-${process.pid}.json`;
+      const targetClaim = join(runDir, claimName);
+      let claimReady = false;
+      if (srcPath === targetClaim) {
+        claimReady = true;
+      } else {
+        try {
+          await rename(srcPath, targetClaim);
+          claimReady = true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT") {
+            this.nonUpdateRestart = !handedOverByLauncher;
+          } else {
+            // Preserve the original file on non-ENOENT I/O errors so a transient error never drops the snapshot.
+            log.warn("hub", "could not claim the handover file; preserving original", { file: discovered.winner, error: (error as Error).message });
+          }
+        }
       }
-      await rm(file, { force: true });
+      if (claimReady) {
+        claimedPath = targetClaim;
+        const text = await readFile(claimedPath, "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : error));
+        if (text === null) {
+          claimedPath = null;
+          this.nonUpdateRestart = !handedOverByLauncher;
+        } else if (text instanceof Error) {
+          // Non-ENOENT I/O error: preserve the claimed file on disk.
+          preserveClaimedOnDisk = true;
+          log.warn("hub", "the handover file does not read; preserving snapshot", { error: text.message });
+        } else {
+          try {
+            const bytes = Buffer.byteLength(text);
+            log.info("hub", "reading the handover file", { bytes, source: discovered.winner });
+            if (bytes > HANDOVER_MAX_BYTES) log.warn("hub", "the handover file is over what a Pion station writes", { bytes, most: HANDOVER_MAX_BYTES });
+            handed = JSON.parse(text);
+            if (Array.isArray(handed.keptSends)) this.keepSendsNow(handed.keptSends);
+          } catch (error) {
+            corruptClaimed = true;
+            log.warn("hub", "the handover file is corrupt; quarantining after cold resume", { error: (error as Error).message });
+          }
+        }
+      }
     }
     // Found before anything is taken up or started: what nobody takes up of these is ended, nothing started meanwhile.
     const before = (this.options.runners ? this.options.runners().map((id) => ({ id }) as RunnerInfo) : await liveRunners(this.config().dataDir, { strict: true })).filter((r) => !isTerminalRunner(r.id));
     this.options.taking?.();
-    await this.adopt(handed);
+    await this.adopt(handed, new Set(before.map((r) => r.id)));
+    // Only remove/quarantine the claimed snapshot and superseded dead claims AFTER adopt() succeeds.
+    if (claimedPath !== null && !preserveClaimedOnDisk) {
+      if (corruptClaimed) {
+        await rename(claimedPath, join(runDir, "handover.json.corrupt")).catch(() => {});
+      } else {
+        await rm(claimedPath, { force: true }).catch(() => {});
+      }
+    }
+    for (const stale of supersededDeadClaims) {
+      await rm(join(runDir, stale), { force: true }).catch(() => {});
+    }
     // A crash left runners without a snapshot: what they keep is taken up as it stands.
     const runners = new Set(before.map((r) => r.id));
     const taken = new Set(handed.sessions.map((s) => s.key));
@@ -1081,14 +1536,17 @@ export class Hub {
   }
 
   /// Takes up a handover's snapshots (sessions handed over by the previous station).
-  async adopt(handed: Handover) {
+  async adopt(handed: Handover, runners: ReadonlySet<string> = new Set()) {
     for (const snap of handed.sessions) {
       const row = this.store.getSession(snap.key);
       if (!row) {
         log.warn("hub", "session handed over is gone", { session: snap.key });
         continue;
       }
-      await this.adoptOne(row, snap, snap.agent !== null);
+      // One handed over with no agent whose runner is left running (the Pion station host keeps no driver state to hand
+      // on) is taken up as one found after a crash, its runner's output read again: never ended as nobody's.
+      const left = snap.agent === null && (snap.runtime !== "codex" ? runners.has(runnerId(snap.runtime, row.key)) : row.running);
+      await this.adoptOne(row, snap, snap.agent !== null || left);
     }
   }
 
@@ -1113,7 +1571,11 @@ export class Hub {
         // (taken up as the station starts, one after another: what is known here alone, never a platform asked)
         const person = await personOf(row, { starterEmail: async (key) => this.#knownStarterEmail(key) });
         const memory = await this.deps.linkSkills(row, person);
-        const options = await openOptions(row, this.accounts.profile(ranOn) ?? this.accounts.runOn(row.key), this.deps, memory, person);
+        const on = this.accounts.profile(ranOn) ?? this.accounts.runOn(row.key);
+        // (one on a model server of this station's: its server was taken up before it, agents.ts, and is its still)
+        const server = servedBy(on);
+        if (server !== undefined) this.servedSessions.set(row.key, server);
+        const options = await openOptions(row, this.servedNow(on), this.deps, memory, person);
         // (a Codex thread by its id, for the driver taking it up with no snapshot: a station that crashed left none, and
         // only the store knows which thread of the app-server's it is. Not for the others: their own output says whether
         // their session was open, and an id given here would take one stuck before it opened as open, own-process.ts)
@@ -1137,6 +1599,7 @@ export class Hub {
       if (!snap.turn) this.idleNow(row.key);
     }
     this.syncActiveSlots(row.key);
+    this.modelServerChange(row.key);
     if (snap.notices.length > 0) void actor.release();
   }
 
@@ -1418,6 +1881,8 @@ export class Hub {
     // those restored with it. The thread itself archived by hand, no one is given it.
     const everyone = restored || (fresh && (wanted || !threadHiddenByHand));
     const targets = everyone ? this.store.threadSessions(thread.id).map((m) => m.session) : wanted ? [key] : [];
+    // Deliver any proactive cross-session notes inserted into this Feishu thread before the person replied (FB-87).
+    if (targets.length > 0 && thread.surface.startsWith("feishu:")) this.store.deliverUndeliveredIncomingLetters(thread.id, targets);
     // Its own words, never the quote's: a quoted `-stop` is no command.
     this.deliver(thread.id, n, targets, words);
   }
@@ -1430,7 +1895,9 @@ export class Hub {
   private readonly quotedIn = new Set<string>();
 
   /// In-flight platform downloads keyed by `${scope}\0${file.id}`, coalescing concurrent fetches on this station.
-  private readonly downloading = new Map<string, Promise<{ name: string; size: number; path: string }>>();
+  private readonly downloading = new Map<string, Promise<{ name: string; size: number; path: string; facts: Facts | null }>>();
+  /// In-flight platform thumbnail/poster downloads keyed by `${scope}\0${fileId}\0${thumbUrl}`.
+  private readonly downloadingThumbs = new Map<string, Promise<{ path: string; type: string }>>();
 
   /// A message that quotes one the conversation does not have (Feishu's 回复, `InboundMessage.quoted`) brings it in:
   /// its words as a blockquote before the message's, its files deferred before the message's own.
@@ -1519,7 +1986,8 @@ export class Hub {
         if (readyStat?.isFile()) {
           try {
             await placeDownloadedCopy(ready.path, destPath);
-            return { name: file.name, path: destPath, size: readyStat.size, ...(await shownFactsSoon(destPath)) };
+            const facts = readyStat.size === ready.size ? ready.facts : await shownFactsSoon(destPath);
+            return { name: file.name, path: destPath, size: readyStat.size, ...facts };
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
@@ -1541,13 +2009,16 @@ export class Hub {
         await rm(part, { force: true }).catch(() => {});
         throw error;
       }
+      // Probe media facts inside the single-flight work before publishing to `downloaded_files` or waking waiters,
+      // so coalesced callers avoid redundant header probes and cannot beat the leader to `resolveDeferredFile`.
+      const facts = await shownFactsSoon(destPath);
       if (cacheable) this.store.recordDownloadedFile(scope, fileId, file.name, bytes.length, destPath);
-      return { name: file.name, size: bytes.length, path: destPath };
+      return { name: file.name, size: bytes.length, path: destPath, facts };
     })();
     if (cacheable) this.downloading.set(flightKey, work);
     try {
       const done = await work;
-      return { name: file.name, path: done.path, size: done.size, ...(await shownFactsSoon(done.path)) };
+      return { name: file.name, path: done.path, size: done.size, ...done.facts };
     } finally {
       if (cacheable && this.downloading.get(flightKey) === work) this.downloading.delete(flightKey);
     }
@@ -1572,6 +2043,59 @@ export class Hub {
       this.store.resolveDeferredFile(thread.id, id, attachment);
     }
     return attachment;
+  }
+
+  /// Session-scoped lookup of a deferred platform file by its deterministic upload basename (`safeUploadName`).
+  deferredFileForSession(key: string, uploadName: string): { thread: ThreadRow; connect: string; file: DeferredFileRow } | null {
+    return this.store.deferredFileForSession(key, uploadName);
+  }
+
+  /// Fetches only a platform-hosted thumbnail or video cover (`file.thumbUrl`) into `<data>/thumbs` without
+  /// downloading the original file or resolving `deferred_files`. Deduplicated on disk and single-flight in memory.
+  async downloadDeferredThumb(key: string, thread: ThreadRow, connect: string, file: DeferredFileRow): Promise<{ path: string; type: string } | null> {
+    const thumbUrl = typeof file.thumbUrl === "string" ? file.thumbUrl : "";
+    if (thumbUrl === "") return null;
+    const fileId = deferredFileId(file);
+    const scope = this.downloadScope(key, thread.surface);
+    const thumbs = thumbsDir(this.config().dataDir);
+    const hash = createHash("sha256").update(`${scope}\0${fileId}\0${thumbUrl}`).digest("hex").slice(0, 32);
+    const base = join(thumbs, `deferred-${hash}`);
+    for (const [ext, type] of [
+      ["jpg", "image/jpeg"],
+      ["png", "image/png"],
+      ["webp", "image/webp"],
+      ["gif", "image/gif"],
+    ] as const) {
+      const p = `${base}.${ext}`;
+      if ((await stat(p).catch(() => null))?.isFile()) return { path: p, type };
+    }
+    const flightKey = `${scope}\0${fileId}\0${thumbUrl}`;
+    const existing = this.downloadingThumbs.get(flightKey);
+    if (existing !== undefined) return existing;
+    const chat = this.chat(connect);
+    const work = (async () => {
+      if (!chat.download) throw new Error("this platform does not give files");
+      const bytes = await chat.download({ id: `${fileId}:thumb`, name: file.name, size: 0, url: thumbUrl });
+      if (bytes.length === 0 || bytes.length > MAX_INBOUND_FILE) throw new Error("invalid thumbnail size");
+      const fmt = sniffImageFormat(bytes);
+      const destPath = `${base}.${fmt.ext}`;
+      await mkdir(thumbs, { recursive: true });
+      const part = `${destPath}.part-${randomBytes(4).toString("hex")}`;
+      try {
+        await writeFile(part, bytes);
+        await rename(part, destPath);
+      } catch (error) {
+        await rm(part, { force: true }).catch(() => {});
+        throw error;
+      }
+      return { path: destPath, type: fmt.type };
+    })();
+    this.downloadingThumbs.set(flightKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.downloadingThumbs.get(flightKey) === work) this.downloadingThumbs.delete(flightKey);
+    }
   }
 
   /// Fetches explicit files (e.g. `slack_api save_files`) into the session's uploads with station-level deduplication.
@@ -1652,7 +2176,7 @@ export class Hub {
   }
 
   /// The station's tools are open at `url`: a process taken up that was told another address (the station before had
-  /// them elsewhere) starts again, as it can (actor_run.mbt `tools_at`).
+  /// them elsewhere) starts again, as it can (stillfail-pion `tools_at`).
   toolsAt(url: string) {
     for (const actor of this.actors.values()) void actor.toolsAt(url);
   }
@@ -1829,6 +2353,15 @@ export class Hub {
       return JSON.stringify([p.runtimes, p.enabled !== false, p.withheld ?? [], share?.borrowed, share?.workspaces]);
     };
     const previous = new Map(before.map((p) => [p.id, p]));
+    for (const p of after) {
+      const prev = previous.get(p.id);
+      if (prev && (prev.claudeArtifacts !== false) !== (p.claudeArtifacts !== false)) {
+        for (const row of this.store.listSessions()) {
+          if (row.profile !== p.id || row.runtime !== "claude" || this.handedOver(row.key)) continue;
+          void this.actors.get(row.key)?.changed(true).catch(() => {});
+        }
+      }
+    }
     const changed = after.filter((p) => !previous.has(p.id) || scope(previous.get(p.id)!) !== scope(p));
     if (changed.length === 0) return;
     const home = this.workspaces()[0] ?? null;
@@ -1883,7 +2416,7 @@ export class Hub {
   /// The session-name lookup of runners, whose ids use the session-key part (it served sessions' sandboxes before
   /// sandboxes as station_task's targets took their place: no longer prepared).
   private sandboxNameLookup(): SandboxNameBuilder {
-    return this.sandboxNames ??= new SandboxNameBuilder(this.store, this.options?.previous ?? Promise.resolve(), () => false, undefined, this.options?.readers);
+    return this.sandboxNames ??= new SandboxNameBuilder(this.store, this.options?.previous ?? Promise.resolve(), () => false);
   }
 
   runnerNameSessions(runners: readonly { id: string; part: string }[]): Map<string, string> | "fallback" {
@@ -1891,15 +2424,15 @@ export class Hub {
   }
 
   sessionInDirectory(dir: string) {
-    return (this.sessionDirectories ??= new SessionDirectoryBuilder(this.store, this.options?.previous ?? Promise.resolve(), undefined, this.options?.readers)).find(dir);
+    return (this.sessionDirectories ??= new SessionDirectoryBuilder(this.store, this.options?.previous ?? Promise.resolve())).find(dir);
   }
 
   sessionsInArguments(lines: readonly string[], home: string) {
-    return (this.sessionDirectories ??= new SessionDirectoryBuilder(this.store, this.options?.previous ?? Promise.resolve(), undefined, this.options?.readers)).findArguments(lines, home);
+    return (this.sessionDirectories ??= new SessionDirectoryBuilder(this.store, this.options?.previous ?? Promise.resolve())).findArguments(lines, home);
   }
 
   processJobLookup(): ProcessJobsBuilder {
-    return this.processJobs ??= new ProcessJobsBuilder(this.store, this.options?.previous ?? Promise.resolve(), undefined, this.options?.readers);
+    return this.processJobs ??= new ProcessJobsBuilder(this.store, this.options?.previous ?? Promise.resolve());
   }
 
   /// The lookup of sessions by their sandbox's name a station kept while sessions ran in sandboxes, taken down (its
@@ -1942,20 +2475,29 @@ export class Hub {
   /// The machine short of memory (high, critical: ops/self-memory.ts): every idle claude and dsh process let go now,
   /// whatever the warm limit and however briefly idle; then what the drivers keep running with no turn on it (Codex's
   /// app-servers: `evictIdle`); how many were asked to end. Each session's ends only if still idle as its queue reaches
-  /// it, and keeps what it runs in the background (`holding`); its conversation resumes on its next message.
+  /// it, and keeps what it runs in the background (`holding`); its conversation resumes on its next message. Last, a
+  /// model server the station started that no session is left on (agents/model-servers.ts `evictIdle`).
   async evictAllIdle(): Promise<number> {
     const now = this.now();
     let asked = 0;
+    const evicted: Promise<void>[] = [];
     for (const actor of this.actors.values()) {
       if (actor.runtime === "codex" || actor.idleMs(now) === null) continue;
-      void actor.evict();
+      evicted.push(actor.evict().catch(() => undefined));
       asked++;
     }
     const ended = await Promise.all([...this.drivers.values()].map((d) => d.evictIdle?.().catch((error) => {
       log.warn("hub", "what a driver keeps idle was not ended", { runtime: d.runtime(), error: (error as Error).message });
       return 0;
     }) ?? 0));
-    return ended.reduce((a, b) => a + b, asked);
+    // A model server no session is left on is ended too, once the sessions let go here have ended (each as its queue
+    // reaches it); one a session still uses is never ended.
+    const servers = this.modelServers;
+    const serversEnded = servers === null ? 0 : await Promise.all(evicted).then(() => servers.evictIdle()).catch((error) => {
+      log.warn("hub", "an idle model server was not ended", { error: (error as Error).message });
+      return 0;
+    });
+    return ended.reduce((a, b) => a + b, asked) + serversEnded;
   }
 
   /// Ends the session's runtime process if it is idle; the conversation resumes on the next message.
@@ -1972,6 +2514,10 @@ export class Hub {
   /// A manual allowance reset lets every waiting session on the same account, or left to the station and able to move
   /// to it, go on now.
   allowanceReset(profile: string) {
+    const resetAccountKey = this.accounts.accountKeyOf(profile);
+    for (const [k, sig] of this.#overageTold) {
+      if (sig.startsWith(`${resetAccountKey}\0`)) this.#overageTold.delete(k);
+    }
     this.accounts.resetAllowance(profile);
     const waiting = [...this.actors.values()].filter((actor) => {
       const row = this.store.getSession(actor.key);
@@ -1981,6 +2527,22 @@ export class Hub {
       log.warn("hub", "could not resume a session after its allowance was reset", { session: actor.key, error: (error as Error).message });
     });
     this.drainCapQueue();
+  }
+
+  /// A profile's allowance was updated: clears overage-credit memory when its windows refill, or notifies sessions
+  /// actively running a turn on it when its windows just crossed 100% into overage credits.
+  quotaUpdated(profile: string) {
+    const acctKey = this.accounts.accountKeyOf(profile);
+    if (this.accounts.isWithinWindows(profile)) {
+      for (const [k, sig] of this.#overageTold) {
+        if (sig.startsWith(`${acctKey}\0`)) this.#overageTold.delete(k);
+      }
+      return;
+    }
+    for (const [sessionKey, runningProfile] of this.activeProfileEntries()) {
+      if (this.accounts.accountKeyOf(runningProfile) !== acctKey) continue;
+      void this.noteOverageCredits(sessionKey).catch(() => {});
+    }
   }
 
   /// What every runtime process starts with changed (the station's variables for its agents, ops/agent-env.ts): each
@@ -2016,9 +2578,15 @@ export class Hub {
   /// Slack and group threads among them).
   /// A chat handed to another station as this one is retired is left as it is: it goes on there, and its account moving
   /// away from here (share/index.ts `moveProfile`) says nothing in it.
-  async profileGone(id: string) {
+  async profileGone(id: string, workspaces?: readonly string[]) {
+    const wsSet = workspaces ? new Set(workspaces) : null;
+    const home = this.workspaces()[0] ?? null;
     for (const row of this.store.listSessions()) {
       if (row.profile !== id || this.handedOver(row.key)) continue;
+      if (wsSet !== null) {
+        const ws = this.wsOf(row.key) ?? home;
+        if (ws === null || !wsSet.has(ws)) continue;
+      }
       const actor = this.actors.get(row.key);
       const state = actor?.processState() ?? "cold";
       if (!actor || state === "cold") continue;
@@ -2157,12 +2725,18 @@ export class Hub {
   }
 
   /// Hooks session_send up to the other stations of the workspace.
-  onPeer(call: (station: string, request: Json) => Promise<Json>) {
+  onPeer(call: PeerSender) {
     this.peersHook = call;
   }
 
-  peers() {
+  peers(): PeerSender | null {
     return this.peersHook;
+  }
+
+  /// Sends a typed delivery request (`session.message` / `session.put`) to another station via the registered peer hook.
+  sendDelivery(station: string, request: PeerDeliveryRequest): Promise<Json> {
+    if (!this.peersHook) throw new Error("other stations cannot be reached from this one yet");
+    return sendDelivery(this.peersHook, station, request);
   }
 
   /// Hooks chat_list up to the chats other workspaces share with this one (xshare/index.ts).
@@ -2239,26 +2813,37 @@ export class Hub {
       this.writeLengths([key]);
       return;
     }
+    this.scheduleLengths();
+  }
+
+  private scheduleLengths() {
     if (this.lengthsDue) return;
     this.lengthsDue = true;
     this.fork(Effect.sleep(LENGTHS_GATHER_MS).pipe(Effect.andThen(Effect.sync(() => this.writeLengths()))));
   }
 
-  private writeLengths(only?: string[]) {
+  private writeLengths(only?: string[], blocking = false) {
     if (only === undefined) this.lengthsDue = false;
     const lengths = only === undefined ? this.lengths : new Map(only.flatMap((key) => this.lengths.has(key) ? [[key, this.lengths.get(key)!] as const] : []));
     if (only === undefined) this.lengths = new Map();
     else for (const key of only) this.lengths.delete(key);
     if (lengths.size === 0) return;
     try {
-      this.store.setTranscriptLengths(lengths);
+      this.store.setTranscriptLengths(lengths, !blocking);
     } catch (error) {
+      if (error instanceof MessageWriteBusy) {
+        // Another process holds the SQLite write lock: put back anything not superseded and retry on the next gather
+        // tick instead of stalling the main thread behind SQLite's busy_timeout.
+        for (const [key, n] of lengths) if (!this.lengths.has(key)) this.lengths.set(key, n);
+        if (!blocking) this.scheduleLengths();
+        return;
+      }
       log.warn("hub", "transcripts' lengths not written", { error: (error as Error).message });
     }
   }
 
   private stopTimers() {
-    this.writeLengths();
+    this.writeLengths(undefined, true);
     for (const fiber of [...this.deadlines.values(), ...this.fibers]) this.interrupt(fiber);
     this.deadlines.clear();
     this.fibers.clear();
@@ -2376,7 +2961,8 @@ export class Hub {
     const connect = connectOf(config, connectId);
     const own: ModelChoice = { runtime: connect.bind.runtime, model: connect.bind.model ?? null };
     const profiles = config.profiles.filter((p) => p.enabled !== false && allowedIn(p, connect.workspace ?? null, this.workspaces()[0] ?? null));
-    const same = (c: ModelChoice) => c.runtime === own.runtime && (c.model === null || own.model === null ? c.model === own.model : sameModel(c.model, own.model));
+    const ownKey = own.model === null ? null : modelKey(own.model);
+    const same = (c: ModelChoice) => c.runtime === own.runtime && (c.model === null || ownKey === null ? c.model === own.model : modelKey(c.model) === ownKey);
     return [own, ...modelsRun(profiles, null).filter((c) => !same(c))];
   }
 
@@ -2414,8 +3000,13 @@ export class Hub {
     const boundFits = boundIds !== null ? fits.filter((p) => boundIds.includes(p.id) && serves(p, model)) : [];
     const savedProfiles = boundFits.length > 0 ? boundFits.map((p) => p.id) : null;
     const profile = boundFits.length === 1 ? boundFits[0]! : this.accounts.pick(boundFits.length > 0 ? boundFits : fits, model, false);
-    const dir = scope === "thread" && message ? `${message.channel}-${message.threadTs.replace(".", "-")}` : key.slice(connect.id.length + 1);
-    const workspace = join(config.dataDir, "sessions", connect.id, dir, "workspace");
+    const roomDir = sessionRoomDirOf(
+      config.dataDir,
+      key,
+      scope === "thread" && message ? { connect: connect.id, channel: message.channel, threadTs: message.threadTs } : null,
+    );
+    if (roomDir === null) throw new Error(`unsafe session room directory for key ${key}`);
+    const workspace = join(roomDir, "workspace");
     await Promise.all([mkdir(workspace, { recursive: true }), mkdir(join(config.dataDir, "repos"), { recursive: true })]);
     // (made meanwhile by what was waiting on the same key: as it is)
     if (this.store.getSession(key) !== null) return;
@@ -2440,7 +3031,7 @@ export class Hub {
       createdAt: now,
       lastActiveAt: now,
       ws: connect.workspace ?? null,
-      toldNotes: latestNote({ projectsOn: this.deps.projectsOn?.() ?? false }),
+      toldNotes: latestNote({ projectsOn: this.deps.projectsOn?.() ?? true }),
     });
     log.info("hub", "session created", { session: key, connect: connect.id, scope, runtime, model: model ?? "", profile: profile.id });
     const pool = boundFits.length > 0 ? boundFits : fits;
@@ -2454,19 +3045,73 @@ export class Hub {
     if (!this.handedOver(info.session)) this.onBilledFallback?.(info);
   }
 
-  /// Updates the maximum concurrent running turns without restarting the station.
-  setMaxConcurrentTurns(n: number) {
-    const limit = typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-    this.maxConcurrentTurnsOverride = limit;
-    if (this.actorsProgram) this.actorsProgram.setMaxConcurrentTurns(limit);
-  }
-
   /// Wakes queued sessions waiting on per-account concurrency caps.
   drainCapQueue() {
     this.actorsProgram?.drainCapQueue();
   }
 
   /// Wires cross-station account concurrency coordination (`Sharing`).
+  setModelServers(servers: ModelServers | null) {
+    this.modelServers = servers;
+  }
+
+  /// How many sessions have a process on model server `id` now: those started on it (or opening on it) whose process
+  /// is not cold. A warm one counts: its process may ask its model with no turn of the station's (a background task
+  /// ending), and the server lets go of its model's memory by itself while nothing asks.
+  modelServerUsers(id: string): number {
+    let users = 0;
+    for (const [key, server] of this.servedSessions) {
+      if (server !== id) continue;
+      const actor = this.actors.get(key);
+      if (actor !== undefined && (actor.processState() !== "cold" || actor.isOpening())) users++;
+    }
+    return users;
+  }
+
+  /// Model server `id` listens at another address than the sessions on it were started with: each one's process ends now
+  /// if idle, else before its next turn, and starts again with the new one.
+  modelServerMoved(id: string) {
+    for (const [key, server] of this.servedSessions) {
+      if (server === id) void this.changed(key, true).catch((error) => log.warn("hub", "a session on a model server that moved was not started again", { session: key, error: (error as Error).message }));
+    }
+  }
+
+  /// A session's process changed (started, went idle, ended): the servers look again at who uses them (a session whose
+  /// process is gone stays its server's by name until it opens elsewhere, counting for nothing meanwhile). Nothing for a
+  /// station with no session on a model server.
+  private modelServerChange(key: string) {
+    if (this.modelServers === null || this.servedSessions.size === 0) return;
+    if (!this.actors.has(key)) this.servedSessions.delete(key);
+    this.modelServers.used();
+  }
+
+  /// `profile` for a session opening on it: one on a model server of this station's waits for the server (started if
+  /// it is not running) and is given its address; what the server says of a start that failed is the open's failure.
+  private async served<P extends RunOn>(key: string, profile: P): Promise<P> {
+    const server = servedBy(profile);
+    if (server === undefined) {
+      if (this.servedSessions.delete(key)) this.modelServers?.used();
+      return profile;
+    }
+    if (this.modelServers === null) throw new Error(`session ${key}: this station runs no model server`);
+    this.servedSessions.set(key, server);
+    try {
+      return servedAt(profile, await this.modelServers.ensure(server));
+    } catch (error) {
+      this.servedSessions.delete(key);
+      this.releaseClaim(key);
+      this.modelServers.used();
+      throw error;
+    }
+  }
+
+  /// `profile` for a process already on it (taken up, or taking a change in place): its server's address as it is.
+  private servedNow<P extends Profile>(profile: P): P {
+    const server = servedBy(profile);
+    const address = server === undefined ? undefined : this.modelServers?.address(server);
+    return address === undefined ? profile : servedAt(profile, address);
+  }
+
   setSlotCoordinator(coordinator: SlotCoordinator | null) {
     this.slotCoordinator = coordinator;
   }
@@ -2512,8 +3157,8 @@ export class Hub {
     const row = this.store.getSession(key);
     const profile = row ? (this.accounts.profile(row.profile)?.name ?? row.profile) : (ranOn ?? "");
     const kind = runtimeNamed(runtime);
-    const words = tr(stationLang(), "station.notice.toolsOutOfReach", { runtime: kind ? runtimeTitle(kind) : runtime, profile });
-    await postNotice(this.deps, key, `⚠️ ${words}`);
+    const said = code("station.notice.toolsOutOfReach", { runtime: kind ? runtimeTitle(kind) : runtime, profile });
+    await postNotice(this.deps, key, `⚠️ ${render(said)}`, null, null, undefined, undefined, failedCode(said));
     return null;
   }
 
@@ -2521,11 +3166,75 @@ export class Hub {
     const now = this.store.getSession(key);
     // (one handed to another station as this one was retired says nothing here: it goes on there)
     if (!now || this.handedOver(key)) return;
+    if (now.profile !== was.profile && !this.accounts.sameAccount(was.profile, now.profile)) {
+      this.#overageTold.delete(key);
+    }
     const named = (id: string) => {
       const name = this.accounts.profile(id)?.name;
       return typeof name === "string" ? name : null;
     };
-    void this.actor(now).runChanged({ was: runShown(was, named), now: runShown(now, named) }).catch(() => {});
+    const change = { was: runShown(was, named), now: runShown(now, named) };
+    // Before a brand-new session has ever opened a runtime process, falling back to another auto-picked account on the
+    // same runtime/model is still initial account selection, not a mid-conversation switch.
+    if (
+      !was.profilePinned &&
+      !runChanged(change) &&
+      was.runtimeSessionId === null &&
+      this.store.runtimeSessions(key).length === 0
+    ) {
+      return;
+    }
+    const p: Promise<void> = this.actor(now)
+      .runChanged(change)
+      .catch(() => {})
+      .finally(() => {
+        if (this.#pendingMoveNotice.get(key) === p) this.#pendingMoveNotice.delete(key);
+      });
+    this.#pendingMoveNotice.set(key, p);
+  }
+
+  /// Posts a one-time notice in `key`'s chat when its subscription profile enters overage-credit spending.
+  async noteOverageCredits(key: string, knownRow?: SessionRow | null): Promise<void> {
+    const row = knownRow !== undefined ? knownRow : this.store.getSession(key);
+    if (!row || !row.profile) return;
+    if (this.#overageTold.has(key)) {
+      const curAcct = this.accounts.accountKeyOf(row.profile);
+      const prev = this.#overageTold.get(key);
+      if (prev !== undefined && !prev.startsWith(`${curAcct}\0`)) {
+        this.#overageTold.delete(key);
+      }
+    }
+    const info = this.accounts.overageNoticeOf(row);
+    if (!info) {
+      if (this.#overageTold.has(key) && this.accounts.isWithinWindows(row.profile)) this.#overageTold.delete(key);
+      return;
+    }
+    const sig = `${info.accountKey}\0${info.epochKey}`;
+    if (this.#overageTold.get(key) === sig) return;
+    if (this.handedOver(key)) return;
+    const latest = this.store.latestThread(key);
+    if (!latest) return;
+    // Wait for any in-flight `已切换账号` notice so account switch always precedes the overage-credits notice.
+    const pendingMove = this.#pendingMoveNotice.get(key);
+    if (pendingMove) {
+      if (this.#overageTold.get(key) === sig) return;
+      this.#overageTold.set(key, sig);
+      await pendingMove;
+      if (this.handedOver(key)) return;
+      if (this.store.hasOverageNoticeSince(key, latest.thread.id, info.sameAccountIds, info.sinceMs)) return;
+      const said = overageCreditsCode(info.profileName, info.credits);
+      const posted = await postNotice(this.deps, key, render(said), info.profileId, null, undefined, undefined, said);
+      if (!posted && this.#overageTold.get(key) === sig) this.#overageTold.delete(key);
+      return;
+    }
+    if (this.store.hasOverageNoticeSince(key, latest.thread.id, info.sameAccountIds, info.sinceMs)) {
+      this.#overageTold.set(key, sig);
+      return;
+    }
+    this.#overageTold.set(key, sig);
+    const said = overageCreditsCode(info.profileName, info.credits);
+    const posted = await postNotice(this.deps, key, render(said), info.profileId, null, undefined, undefined, said);
+    if (!posted && this.#overageTold.get(key) === sig) this.#overageTold.delete(key);
   }
 
   /// The profile `key` counts against now (running, else holding an in-flight claim).
@@ -2681,7 +3390,7 @@ export class Hub {
   /// here).
   program(): ActorsProgram | null {
     if (this.actorsProgram === undefined) {
-      this.actorsProgram = ActorsProgram.open(this.config().dataDir, this.clock, this.store, this.maxConcurrentTurnsOverride ?? this.config().maxConcurrentTurns);
+      this.actorsProgram = ActorsProgram.open(this.config().dataDir, this.clock, this.store);
     }
     return this.actorsProgram;
   }
@@ -2694,8 +3403,12 @@ export class Hub {
     if (!runtime) throw new Error(`session ${row.key} runs an unknown runtime ${row.runtime}`);
     const program = this.program();
     // (the program is built for every system the station runs on: a checkout that did not build it cannot run a session)
-    if (program === null) throw new Error("the station's MoonBit program is not built here (station/mb: build.sh): no session can run");
-    const actor = program.actor(row.key, runtime, this.deps, () => this.syncActiveSlots(row.key));
+    if (program === null) throw new Error("the station's reader is not built here (pion/station/scripts/build.sh): no session can run");
+    const actor = program.actor(row.key, runtime, this.deps, () => {
+      this.syncActiveSlots(row.key);
+      this.modelServerChange(row.key);
+    });
+    if (this.#drainingForHandover) actor.beginHandover(() => this.abortedHandoverOpens.add(actor.key));
     this.actors.set(row.key, actor);
     return actor;
   }
@@ -2752,58 +3465,49 @@ export class Hub {
       },
       chat: (connect) => this.chatOf(connect),
       driver: (runtime) => this.sessionDriver(runtime),
-      runOn: (key, holding, across, forceCap) => this.accounts.runOn(key, holding, false, across, forceCap),
-      acquireRunOn: (key, holding, across, forceCap) => this.acquireRunOn(key, holding, across, forceCap),
+      runOn: (key, holding, across, forceCap) => this.servedNow(this.accounts.runOn(key, holding, false, across, forceCap)),
+      acquireRunOn: async (key, holding, across, forceCap) => this.served(key, await this.acquireRunOn(key, holding, across, forceCap)),
       releaseClaim: (key) => this.releaseClaim(key),
-      spend: (key, ranOn, model) => this.accounts.spend(key, ranOn, model),
+      spend: (key, ranOn, model, message, reason, tried) =>
+        reason === "model_unsupported"
+          ? this.accounts.modelUnsupported(key, ranOn, Array.isArray(tried) ? tried.filter((t): t is string => typeof t === "string") : [])
+          : this.accounts.spend(key, ranOn, model, typeof message === "string" ? message : ""),
+      turnSucceeded: (key) => this.accounts.noteTurnSucceeded(key),
       refillsAt: (key) => this.accounts.refillsAt(key),
       recheck: (profile, force, reason) => this.accounts.recheck(profile, force === true, typeof reason === "string" ? reason : undefined),
       canAuthRetry: (key, failedProfile, tried) => this.accounts.canAuthRetry(key, failedProfile, Array.isArray(tried) ? tried.filter((t): t is string => typeof t === "string") : []),
       limitAfter: (profile, model) => this.accounts.limitAfter(profile, model),
       toolsUnreachable: (key, ranOn, runtime) => this.toolsUnreachable(key, ranOn, runtime),
+      noteOverageCredits: (key, knownRow) => this.noteOverageCredits(key, knownRow),
       mcpUrl: () => (typeof this.options.mcpUrl === "string" ? this.options.mcpUrl : this.options.mcpUrl()),
       ...(this.options.toolsHeard ? { toolsHeard: this.options.toolsHeard } : {}),
       reposDir: () => this.reposDir(),
       siteInstructions: () => this.options.siteInstructions ?? "",
+      extraInstructions: (key) => this.extraInstructionsReader?.(key) ?? "",
+      hostIsolated: (key) => this.hostIsolatedReader?.(key) ?? false,
+      channelPromptText: (key, msgId) => {
+        if (!key.startsWith("channel:") || msgId === "") return null;
+        try {
+          const row = this.store.db
+            .prepare("SELECT prompt_text FROM cloud_channel_inbound WHERE id = ?1 AND chat_key = ?2 LIMIT 1")
+            .get(msgId, key) as { prompt_text?: string } | undefined;
+          return typeof row?.prompt_text === "string" && row.prompt_text !== "" ? row.prompt_text : null;
+        } catch {
+          return null;
+        }
+      },
       moveOn: () => this.options.moveOn?.() ?? true,
       projectsOn: () => this.projectsOn(),
       homeWorkspace: () => this.homeWorkspace(),
-      starterEmail: async (key) => {
-        // (`slack:<connect>:<user>`: a platform's person, each platform's the same)
-        const by = this.store.getSession(key)?.createdBy ?? "";
-        const on = /^slack:([^:]+):(.+)$/.exec(by);
-        if (on === null) return null;
-        const known = this.#emails.get(by);
-        if (known !== undefined) return known;
-        const missed = this.#emailMisses.get(by);
-        if (missed !== undefined && this.now() < missed) return null;
-        const asking = this.#emailAsks.get(by);
-        if (asking !== undefined) return asking;
-        let asked: Promise<string | null> | undefined;
-        try {
-          asked = this.chatOf(on[1]!)?.userEmail?.(on[2]!);
-        } catch {
-          asked = Promise.resolve(null);
-        }
-        if (asked === undefined) return null;
-        // (a wake waits on it: not on a platform, or a station its connect is on, that does not answer)
-        const ask = within(this.clock, STARTER_EMAIL_MS, asked, () => new Error("the platform did not say who started the chat"))
-          .catch(() => null)
-          .then((email) => {
-            if (email !== null) this.#emails.set(by, email);
-            else this.#emailMisses.set(by, this.now() + STARTER_EMAIL_MISS_TTL_MS);
-            return email;
-          })
-          .finally(() => this.#emailAsks.delete(by));
-        this.#emailAsks.set(by, ask);
-        return ask;
-      },
+      starterEmail: (key) => this.#askStarterEmail(key),
+      gitIdentity: (person, key) => resolveSessionGitIdentity(this.config().dataDir, this.wsOf(key ?? null), person),
       untoldProjects: (key) => formatWorkspaceProjectsDelta(this, key, this.projectsTold),
       ownName: () => {
         const me = this.options.station?.() ?? null;
         return me === null ? "" : (this.options.stationName?.(me) ?? "");
       },
       memoryPath: (key) => agentHomePaths(workspaceAgentHomePath(this.config().agentHome, this.wsOf(key), this.workspaces()[0] ?? null))[0],
+      commaMemory: (key) => this.commaMemory(key),
       maxNudges: () => this.config().maxNudges,
       untitled: (key) => (this.config().askToName ? untitledChat(this, key) : null),
       backgroundOnMessage: (key) => {
@@ -2827,11 +3531,9 @@ export class Hub {
       },
       cleanArchive: (key) => this.cold.pack(key),
       held: (key) => this.holdsNow.size > 0 || this.heldChats.has(key) || !this.inAWorkspace(key),
-      stoppedNotice: (key) => {
-        const n = this.stopNotices.get(key);
-        if (n === undefined || n.told || !this.heldChats.has(key)) return null;
-        n.told = true;
-        return n.words();
+      stoppedNotice: (key, coded) => {
+        const n = this.stoppedNotice(key);
+        return n === null ? null : coded === true ? n : n.text;
       },
       stopJobs: async (key) => {
         const jobs = this.jobs;
@@ -2888,4 +3590,27 @@ export function connectOf(config: HubConfig, id: string): Connect {
   const connect = config.connects.find((c) => c.id === id);
   if (!connect) throw new Error(`unknown connect ${id}`);
   return connect;
+}
+
+/// Strip item field values and usernames from an undelivered password-manager approval notice
+/// before writing `run/handover.json`, so no password item values touch disk across restart.
+export function redactPasswordNoticeForHandover(text: string): string {
+  const lines = text.split("\n");
+  const head = lines[0] ?? "";
+  if (!head.startsWith("Password manager request ") || !head.includes(" was approved")) {
+    return text;
+  }
+  let stripped = false;
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith("Field ") || line.startsWith("Username in ")) {
+      stripped = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  if (stripped) {
+    kept.push("Note: item username and custom field values were omitted from this handover notice across station restart.");
+  }
+  return kept.join("\n");
 }

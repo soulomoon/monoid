@@ -1424,3 +1424,273 @@ test("what_a_new_chat_took_to_send_goes_with_its_draft_and_comes_back_where_the_
   assert.equal(typeof created?.runtime, "string");
   t.core.close();
 });
+
+test("a_large_video_file_source_measures_before_hash_or_keep_whole_starves_a_single_threaded_host_queue", async () => {
+  const { film } = await import("./media-bytes.ts");
+  const mp4 = film(720, 1652, { at: "end" });
+  const t = await setupBare();
+  const uploadGate = Deferred.makeUnsafe<J, CoreError>();
+  const hashGate = Deferred.makeUnsafe<void, never>();
+  (t.core.inner.stations.requests as J).uploadPart = () => Deferred.await(uploadGate);
+  (t.core.inner.stations as J).post = () => Effect.succeed(1);
+  await t.watch(1, "ws/st:k");
+
+  // Single-threaded FIFO queue matching Android CoreHost.pickedCalls: the first read is real async host I/O, so
+  // without sequencing #measure ahead of #keepWhole / uploadName, #keepWhole and picked.hash enqueue before
+  // #measure's second read (moov at EOF) can even be issued, starving width/height behind the whole-file hash!
+  let tail: Promise<unknown> = Promise.resolve();
+  const order: string[] = [];
+  const firstReadGate = Deferred.makeUnsafe<void, never>();
+  let gatedFirst = false;
+  const enqueue = <A>(label: string, run: () => Promise<A>): Promise<A> => {
+    const next = tail.then(async () => {
+      order.push(label);
+      if (!gatedFirst && label.startsWith("read:")) {
+        gatedFirst = true;
+        await Effect.runPromise(Deferred.await(firstReadGate));
+      }
+      return await run();
+    });
+    tail = next.catch(() => {});
+    return next;
+  };
+  const blob = new FileSource(
+    mp4.length,
+    "video/mp4",
+    (start, end) => enqueue(`read:${start}:${end}`, async () => mp4.slice(start, end).buffer as ArrayBuffer),
+    () => {},
+    () => enqueue("hash", async () => {
+      await Effect.runPromise(Deferred.await(hashGate));
+      return "a".repeat(64);
+    }),
+  );
+
+  await t.ask("add", { key: "ws/st:k", station: "ws/st", files: [{ id: "vid1", name: "Record.mp4", size: mp4.length, blob }] });
+  await t.settle();
+  // Release the first async host read; #measure's moov read must complete without waiting behind picked.hash.
+  Deferred.doneUnsafe(firstReadGate, Effect.succeed(undefined));
+  await t.settle();
+
+  // Even while hash is still blocked on the single-threaded host queue, width/height must already be known.
+  const f = v(t.values, 1).files.find((x: J) => x.id === "vid1");
+  assert.deepEqual([f?.width, f?.height], [720, 1652], `queue order was ${JSON.stringify(order)}`);
+
+  // Sending while uploading carries the real video dimensions immediately in the outbox.
+  call(t.core, t.ui, 901, "chat.send", { station: "ws/st", thread: 7, text: "hi", uploads: [{ id: "vid1", name: "Record.mp4", size: mp4.length }] });
+  await t.settle();
+  const up = t.core.inner.views.local.outbox("ws/st", 7)[0].uploads[0];
+  assert.deepEqual([up.width, up.height], [720, 1652]);
+
+  Deferred.doneUnsafe(hashGate, Effect.succeed(undefined));
+  Deferred.doneUnsafe(uploadGate, Effect.succeed({ have: mp4.length, file: { name: "Record.mp4", path: "/u/Record.mp4", size: mp4.length } }));
+  await t.settle();
+  t.core.close();
+});
+
+test("remote_drive_video_and_staged_drive_video_keep_their_dimensions_before_sending", async () => {
+  const { film } = await import("./media-bytes.ts");
+  const mp4 = film(720, 1652, { at: "end" });
+  const t = await setup();
+  const uploadGate = Deferred.makeUnsafe<J, CoreError>();
+  const requests = t.core.inner.stations.requests as J;
+  requests.driveStage = () => Effect.succeed({ name: "local.mp4", path: "/data/uploads/local.mp4", size: mp4.length, width: 720, height: 1652 });
+  requests.driveRead = (_addr: J, _root: string, _path: string, offset: number, length: number) =>
+    Effect.succeed({ type: "", total: mp4.length, mtime: null, bytes: mp4.slice(offset, offset + length) });
+  requests.uploadPart = () => Deferred.await(uploadGate);
+  await t.watch(1, "ws/st:k");
+
+  await t.ask("add", {
+    key: "ws/st:k",
+    station: "ws/st",
+    files: [
+      { id: "d1", name: "local.mp4", size: mp4.length, drive: { root: "/r", path: "local.mp4" } },
+      { id: "r1", name: "remote.mp4", size: mp4.length, drive: { station: "ws/other", root: "/r", path: "remote.mp4" } },
+    ],
+  });
+  await t.settle();
+
+  const d1 = v(t.values, 1).files.find((x: J) => x.id === "d1");
+  const r1 = v(t.values, 1).files.find((x: J) => x.id === "r1");
+  assert.deepEqual([d1?.width, d1?.height, d1?.done?.width, d1?.done?.height], [720, 1652, 720, 1652]);
+  assert.deepEqual([r1?.width, r1?.height], [720, 1652]);
+
+  Deferred.doneUnsafe(uploadGate, Effect.succeed({ have: mp4.length, file: { name: "remote.mp4", path: "/data/uploads/remote.mp4", size: mp4.length } }));
+  await t.settle();
+  t.core.close();
+});
+
+test("new_chat_video_taken_while_measuring_reuses_the_in_flight_probe_and_keeps_dimensions", async () => {
+  const { film } = await import("./media-bytes.ts");
+  const mp4 = film(720, 1652, { at: "end" });
+  const t = await setup();
+  const gate = Deferred.makeUnsafe<void>();
+  let headReads = 0;
+  let moovReads = 0;
+  const requests = t.core.inner.stations.requests as J;
+  requests.uploadPart = (_addr: unknown, q: J) => Effect.succeed({ have: q.size, file: { name: q.name, path: "/u/clip.mp4", size: q.size } });
+  const blob = new FileSource(mp4.length, "video/mp4", async (start, end) => {
+    if (start === 0 && end <= 64 * 1024) {
+      headReads++;
+      await Effect.runPromise(Deferred.await(gate));
+    } else if (start > 0) {
+      moovReads++;
+    }
+    return mp4.slice(start, end).buffer as ArrayBuffer;
+  }, () => {});
+  await t.watch(1, "new:ws");
+  await t.ask("add", { key: "new:ws", station: "ws/st", files: [{ id: "v1", name: "clip.mp4", size: mp4.length, blob }] });
+  // Take immediately while #wait's header probe is still in flight.
+  const taken = t.core.inner.composers.take("new:ws", "ws/st");
+  assert.equal(taken.uploads.length, 1);
+  Deferred.doneUnsafe(gate, Effect.succeed(undefined));
+  const up = await Effect.runPromise(t.core.inner.composers.uploaded("ws/st", taken.uploads));
+  assert.deepEqual([headReads, moovReads], [1, 1]);
+  assert.deepEqual([up[0].width, up[0].height], [720, 1652]);
+  t.core.inner.composers.release(taken.uploads);
+  t.core.close();
+});
+
+test("sending_a_large_video_before_header_probe_finishes_followed_by_text_preserves_fifo_order_and_updates_dimensions", async () => {
+  const { film } = await import("./media-bytes.ts");
+  // Build a virtual 17 MiB MP4 (ftyp + 17 MiB mdat + moov at EOF) without allocating 17 MiB in JS.
+  const base = film(720, 1652, { at: "end" });
+  const dv = new DataView(base.buffer, base.byteOffset, base.byteLength);
+  const ftypLen = dv.getUint32(0);
+  const oldMdatLen = dv.getUint32(ftypLen);
+  const moov = base.subarray(ftypLen + oldMdatLen);
+  const bigMdatLen = 17 * 1024 * 1024;
+  const totalSize = ftypLen + bigMdatLen + moov.length;
+  const headBuf = new Uint8Array(ftypLen + 8);
+  headBuf.set(base.subarray(0, ftypLen), 0);
+  new DataView(headBuf.buffer).setUint32(ftypLen, bigMdatLen);
+  headBuf.set([0x6d, 0x64, 0x61, 0x74], ftypLen + 4);
+  const readVirtual = (start: number, end: number): ArrayBuffer => {
+    const out = new Uint8Array(Math.max(0, Math.min(end, totalSize) - start));
+    for (let i = 0; i < out.length; i++) {
+      const pos = start + i;
+      if (pos < headBuf.length) out[i] = headBuf[pos]!;
+      else if (pos >= ftypLen + bigMdatLen) out[i] = moov[pos - (ftypLen + bigMdatLen)]!;
+    }
+    return out.buffer;
+  };
+
+  const t = await setupBare();
+  const firstReadGate = Deferred.makeUnsafe<void>();
+  const uploadGate = Deferred.makeUnsafe<J, CoreError>();
+  const requests = t.core.inner.stations.requests as J;
+  requests.uploadHave = () => Effect.succeed(null);
+  requests.uploadPart = () => Deferred.await(uploadGate);
+  await t.watch(1, "ws/st:k");
+
+  // Single-threaded host queue like Android CoreHost.pickedCalls.
+  let chain: Promise<unknown> = Promise.resolve();
+  const enqueue = <A>(fn: () => Promise<A>): Promise<A> => {
+    const next = chain.then(fn, fn);
+    chain = next.then(() => {}, () => {});
+    return next;
+  };
+  let gated = true;
+  const blob = new FileSource(
+    totalSize,
+    "video/mp4",
+    (start, end) => enqueue(async () => {
+      if (gated) {
+        gated = false;
+        await Effect.runPromise(Deferred.await(firstReadGate));
+      }
+      return readVirtual(start, end);
+    }),
+    () => {},
+    () => enqueue(async () => "b".repeat(64)),
+  );
+
+  const local = t.core.inner.views.local;
+  await t.ask("add", { key: "ws/st:k", station: "ws/st", files: [{ id: "big1", name: "Record.mp4", size: totalSize, blob }] });
+  // Immediately send the video BEFORE the first host read finishes, then send a follow-up text message.
+  const taken = t.core.inner.composers.take("ws/st:k");
+  call(t.core, t.ui, 902, "chat.send", { station: "ws/st", thread: 7, text: "first-video", uploads: taken.uploads });
+  call(t.core, t.ui, 903, "chat.send", { station: "ws/st", thread: 7, text: "second-text" });
+  await t.settle();
+
+  // FIFO outbox order must never be inverted while header probing is pending.
+  assert.deepEqual(local.outbox("ws/st", 7).map((m: J) => m.text), ["first-video", "second-text"]);
+
+  // Releasing the first host read lets #measure finish ahead of hash/keepWhole and patches dimensions onto the first row.
+  Deferred.doneUnsafe(firstReadGate, Effect.succeed(undefined));
+  await t.settle();
+  const up = local.outbox("ws/st", 7)[0].uploads[0];
+  assert.deepEqual([up.width, up.height], [720, 1652]);
+
+  Deferred.doneUnsafe(uploadGate, Effect.succeed({ have: totalSize, file: { name: "Record.mp4", path: "/u/Record.mp4", size: totalSize } }));
+  await t.settle();
+  t.core.close();
+});
+
+test("remote_drive_bmp_does_not_download_whole_file_for_createImageBitmap_before_uploading", async () => {
+  const size = 9 * 1024 * 1024;
+  const t = await setup();
+  const reads: [number, number][] = [];
+  let decodedCalls = 0;
+  const origBitmap = (globalThis as J).createImageBitmap;
+  (globalThis as J).createImageBitmap = async () => {
+    decodedCalls++;
+    return { width: 100, height: 100, close() {} };
+  };
+  try {
+    const requests = t.core.inner.stations.requests as J;
+    const uploadGate = Deferred.makeUnsafe<J, CoreError>();
+    requests.driveRead = (_addr: J, _root: string, _path: string, offset: number, length: number) => {
+      reads.push([offset, length]);
+      const n = Math.min(length, Math.max(0, size - offset));
+      const out = new Uint8Array(n);
+      if (offset === 0 && n >= 2) { out[0] = 0x42; out[1] = 0x4d; } // "BM" BMP header
+      return Effect.succeed({ type: "", total: size, mtime: null, bytes: out });
+    };
+    requests.uploadPart = () => Deferred.await(uploadGate);
+    await t.watch(1, "ws/st:k");
+    await t.ask("add", {
+      key: "ws/st:k",
+      station: "ws/st",
+      files: [{ id: "bmp1", name: "huge.bmp", size, drive: { station: "ws/other", root: "/r", path: "huge.bmp" } }],
+    });
+    await t.settle();
+    // Probe reads at most 64 KiB at offset 0; uploadPart reads first 4 MiB chunk once; createImageBitmap is never called.
+    assert.equal(decodedCalls, 0);
+    assert.deepEqual(reads, [[0, 65536], [0, 4 * 1024 * 1024]]);
+    Deferred.doneUnsafe(uploadGate, Effect.succeed({ have: size, file: { name: "huge.bmp", path: "/u/huge.bmp", size } }));
+    await t.settle();
+  } finally {
+    (globalThis as J).createImageBitmap = origBitmap;
+    t.core.close();
+  }
+});
+
+test("real_avif_image_measured_from_ispe_carries_dimensions_into_take_and_sent_attachment", async () => {
+  const t = await setup();
+  const requests = t.core.inner.stations.requests as J;
+  const uploadGate = Deferred.makeUnsafe<J, CoreError>();
+  requests.uploadPart = () => Deferred.await(uploadGate);
+  await t.watch(1, "ws/st:k");
+  const be32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+  const box = (kind: string, body: number[]) => [...be32(8 + body.length), ...[...kind].map((c) => c.charCodeAt(0)), ...body];
+  const ispe = box("ispe", [0, 0, 0, 0, ...be32(160), ...be32(240)]);
+  const meta = box("meta", [0, 0, 0, 0, ...box("iprp", box("ipco", ispe))]);
+  const avif = new Uint8Array([...box("ftyp", [0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0]), ...meta]);
+  const blob = new FileSource(avif.length, "image/avif", async (s, e) => avif.slice(s, e).buffer as ArrayBuffer, () => {});
+  // Exact production composer.add shape: no width/height passed on wire.
+  await t.ask("add", {
+    key: "ws/st:k",
+    station: "ws/st",
+    files: [{ id: "av1", name: "photo.avif", size: avif.length, blob }],
+  });
+  await t.settle();
+  const f = v(t.values, 1).files.find((x: J) => x.id === "av1");
+  assert.deepEqual([f?.width, f?.height], [160, 240]);
+  // Upload finishes before sending: composer.take().attachments carries 160x240 directly to chat.send.
+  Deferred.doneUnsafe(uploadGate, Effect.succeed({ have: avif.length, file: { name: "photo.avif", path: "/u/photo.avif", size: avif.length } }));
+  await t.settle();
+  const taken = t.core.inner.composers.take("ws/st:k");
+  assert.equal(taken.uploads.length, 0);
+  assert.deepEqual([taken.attachments[0]?.width, taken.attachments[0]?.height], [160, 240]);
+  t.core.close();
+});

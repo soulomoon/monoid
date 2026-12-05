@@ -1,0 +1,574 @@
+// Station transports: mesh attach and admission, member-credential refresh, dropped-workspace cleanup,
+// and `station.connect` / `station.disconnect` (stations linked as the cloud lists them: `station_autodial.pion`).
+
+import "base_codec"
+import "effect"
+import "mesh"
+import "protocol"
+import "sync"
+
+fn drive_mesh_admission(
+  sess : RuntimeSession,
+  ws : String,
+  st : String,
+  ctrl : sync::MeshStationTransport,
+  req_session_gen : Int64,
+) -> Unit {
+  if sess.stopped || sess.session_gen != req_session_gen || !sess.live_sync_enabled || !sess.core.can_read_workspace(ws) {
+    return
+  }
+  let req_ep = match sess.core.membership.required_cred_epoch_of(ws) {
+    Some(ep) => ep
+    None => sess.core.membership.cred_epoch_of(ws)
+  }
+  ctrl.ensure_admitted_for_epoch(
+    sess.core.rt,
+    req_ep,
+    fn() -> Bool {
+      !sess.stopped &&
+      sess.session_gen == req_session_gen &&
+      sess.live_sync_enabled &&
+      sess.core.can_read_workspace(ws) &&
+      sess.mesh_transports.get(st).is_some()
+    },
+  )
+}
+
+/// A station's answer as its link opened (`MeshAdmission`): what its refusal told of the workspace's lock and of the
+/// person's own taken (that station's own word of it, by its id, `heardRefused`), the `lock` topic told where it moved.
+fn runtime_mesh_admitted(sess : RuntimeSession, target_ws : String, target_st : String, adm : sync::MeshAdmission) -> Unit {
+  let st_id = if target_st.starts_with(target_ws + "/") { target_st.slice(target_ws.length() + 1, target_st.length()) } else { target_st }
+  if sess.core.absorb_mesh_admission_lock(target_ws, adm, station=st_id) {
+    emit_topic_refresh(sess, "lock")
+  }
+}
+
+/// The relay token a credential for `dev_id` brought, given the session's one mesh once (the stations' and the pairing
+/// endpoint), whichever credential brought it, kept for a mesh still coming up
+/// (`client/core-ts/src/station/mesh-wire.ts` `credentialsFor`).
+fn give_relay_token(sess : RuntimeSession, dev_id : String, mc : sync::MemberCredential) -> Unit {
+  // (never a mesh made again for a credential landing after the session stopped)
+  if sess.stopped || mc.relay_token.length() == 0 {
+    return
+  }
+  station_mesh_of(sess).relay_token(dev_id, mc.relay_token, mc.relay_token_expires_at)
+}
+
+fn relay_among(relays : Array[String], r : String) -> Bool {
+  for m in relays {
+    if sync::same_relay(m, r) {
+      return true
+    }
+  }
+  false
+}
+
+/// The session's one mesh to its stations (`mesh-wire.ts` `meshWire`), made as it is first needed (and again after it
+/// was closed with the account it was made under).
+fn station_mesh_of(sess : RuntimeSession) -> sync::StationMesh {
+  match sess.station_mesh {
+    Some(sm) => if !sm.is_closed() {
+      return sm
+    }
+    None => ()
+  }
+  // (an app's takes a new device met face to face: `mesh-wire.ts` `takes`)
+  let app = sess.core.device_kind == "app"
+  sess.station_mesh_gen += 1
+  let gen = sess.station_mesh_gen
+  let sm = sync::StationMesh::new(sess.sh, runtime_mesh_store(sess), takes=if app { [sync::pair_alpn_text()] } else { [] })
+  sm.set_on_made(fn(m : mesh::Mesh) -> Unit {
+    // (its id is this device's base key: known now even before a station is linked)
+    publish_mesh_device_id(sess, m.device_id())
+    if app {
+      // (taken while this mesh is the session's still: never by the mesh itself, which would keep it for good)
+      sess.core.pair_take_loop(m, fn() -> Bool { !sess.stopped && sess.station_mesh_gen == gen && sess.station_mesh.is_some() }, fn() -> Unit {
+        let _ = drain_and_emit(sess)
+      })
+    }
+  })
+  // (an idle station: nothing the pages hold shows it, the router's subscriptions or this runtime's own)
+  sm.set_shown(fn(addr : String) -> Bool { sess.core.station_shown(addr) })
+  // (let go of as the mesh is closed, `close_station_mesh`: nothing of the session held by its core then)
+  sess.core.set_runtime_topics(Some(fn(addr : String) -> Bool { runtime_station_topics_in_use(sess, addr) }))
+  sess.core.set_on_station_shown(Some(fn(addr : Option[String]) -> Unit {
+    match sess.station_mesh {
+      Some(m) => m.refresh_idle(addr)
+      None => ()
+    }
+  }))
+  sess.station_mesh = Some(sm)
+  sm
+}
+
+/// Whether one of this runtime's own subscriptions shows station `addr` in a way that keeps it active
+/// (`sync::ACTIVE_STATION_TOPICS`).
+fn runtime_station_topics_in_use(sess : RuntimeSession, addr : String) -> Bool {
+  for s in sess.runtime_subs {
+    if sync::ACTIVE_STATION_TOPICS.contains(s.topic.name) {
+      match s.topic.param("station") {
+        Some(base_codec::Json::Str(st)) => if st == addr { return true }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+/// The stations' one mesh closed (the session stopping, its account let go of): its links with it, made again by the
+/// next station attached.
+fn close_station_mesh(sess : RuntimeSession) -> Unit {
+  sess.core.set_runtime_topics(None)
+  sess.core.set_on_station_shown(None)
+  match sess.station_mesh {
+    Some(sm) => {
+      sess.station_mesh = None
+      sess.station_mesh_gen += 1
+      sm.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
+    }
+    None => ()
+  }
+}
+
+/// The session's one mesh told the relays and relay entries the mounted account's `/v1/me` names now (`cloud.ts`
+/// `onRelays` -> `Mesh.retune`: fewer or others as well as more); the endpoint homes on those alone (`mesh.ts`
+/// `relaysFor`: a workspace's own relays are each station's ways, a pairing try's its dial's). Where `/v1/me` names
+/// none: the relays a host connected a station with (`fallback`) only as its first home, never in place of one; else,
+/// on an app, its followed workspaces' steady relays (`pair_relays` with no try's) so that it has a home to be dialled
+/// at for a new device's approval, retuned as they move; none of them, as it is.
+fn retune_station_mesh(sess : RuntimeSession, fallback : Array[String] = []) -> Unit {
+  let (me_relays, entries) = sess.core.station_mesh_ways()
+  let sm = station_mesh_of(sess)
+  if me_relays.length() > 0 {
+    sm.retune(me_relays, entries)
+    return
+  }
+  if fallback.length() > 0 {
+    if sm.relays().length() == 0 {
+      sm.retune(fallback, [])
+    }
+    return
+  }
+  if sess.core.device_kind == "app" {
+    let home = pair_relays(sess, trying=false)
+    if home.length() > 0 && home != sm.relays() {
+      sm.retune(home, [])
+    }
+  }
+}
+
+/// The ways a station is dialled through beside the mesh's home, the one rule its attaching and every retune of its
+/// workspace's ways go by: its workspace's own relays and the ways it turned off (`workspace_ways`), and the relays it
+/// was connected with (`station.connect`'s, or those the cloud lists it with), always, as the home may move off them.
+fn station_dial_ways(sess : RuntimeSession, ws : String, relays : Array[String]) -> (Array[String], Array[String]) {
+  let (ws_theirs, off) = workspace_ways(sess, ws)
+  let theirs : Array[String] = []
+  for r in ws_theirs {
+    theirs.push(r)
+  }
+  for r in relays {
+    if r.length() > 0 && !theirs.contains(r) {
+      theirs.push(r)
+    }
+  }
+  (theirs, off)
+}
+
+fn runtime_attach_mesh_station(
+  sess : RuntimeSession,
+  target_ws : String,
+  target_st : String,
+  peer_id : String,
+  relays : Array[String],
+  // (the relays a host connected it with, the mesh's home while `/v1/me` names none: `station.connect` alone; a
+  // reconcile retuned the mesh once before its stations)
+  home_on_relays : Bool = false,
+) -> Unit {
+  let core_ref = sess.core
+  let get_cred = fn(dev_id : String, fresh : Bool, claim : sync::EndpointClaim, ck : (effect::Exit[String]) -> Unit) -> Unit {
+    // (the mesh asks for a credential once it holds this device's key: its id is known from here)
+    publish_mesh_device_id(sess, dev_id)
+    if !core_ref.can_read_workspace(target_ws) {
+      ck(effect::Exit::Failed(effect::EffectError::Custom("workspace access revoked")))
+      return
+    }
+    if fresh {
+      let _ = core_ref.membership.bump_cred_epoch(target_ws)
+    } else {
+      match core_ref.membership.get_valid_static_credential(target_ws) {
+        Some(sc) => {
+          ck(effect::Exit::Succeeded(sc))
+          return
+        }
+        None => ()
+      }
+    }
+    let captured_epoch = core_ref.membership.cred_epoch_of(target_ws)
+    match sess.comma {
+      Some(comma) => {
+        runtime_comma_credential_k(sess, comma, target_ws, dev_id, fresh, fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(c) => {
+              give_relay_token(sess, dev_id, c)
+              ck(effect::Exit::Succeeded(c.credential))
+            }
+            effect::Exit::Failed(e) => ck(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => ck(effect::Exit::Interrupted)
+          }
+        })
+        return
+      }
+      None => ()
+    }
+    match sess.cloud {
+      Some(cs) => cs.fetch_member_credential_k(
+        target_ws,
+        dev_id,
+        pion_core_wall_now_ms() / 1000.to_int64(),
+        fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+          if core_ref.membership.cred_epoch_of(target_ws) != captured_epoch || !core_ref.can_read_workspace(target_ws) {
+            ck(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+            return
+          }
+          match ex {
+            effect::Exit::Succeeded(mc) => {
+              give_relay_token(sess, dev_id, mc)
+              ck(effect::Exit::Succeeded(mc.credential))
+            }
+            effect::Exit::Failed(e) => ck(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => ck(effect::Exit::Interrupted)
+          }
+        },
+        fresh=fresh,
+        said=Some(core_ref.credential_said(claim)),
+      )
+      None => ck(effect::Exit::Failed(effect::EffectError::Custom("missing cloud client for credential")))
+    }
+  }
+  // (on the session's one mesh, its links to this workspace's stations kept apart from another workspace's: `mesh.link`
+  // by the station's address)
+  if home_on_relays {
+    retune_station_mesh(sess, fallback=relays)
+  }
+  let sm = station_mesh_of(sess)
+  let (theirs, off) = station_dial_ways(sess, target_ws, relays)
+  let cfg = sync::MeshStationConfig::new(
+    target_ws,
+    peer_id,
+    relays,
+    get_cred,
+    theirs=Some(theirs),
+    off=Some(off),
+    on_admission=Some(fn(adm : sync::MeshAdmission) -> Unit { runtime_mesh_admitted(sess, target_ws, target_st, adm) }),
+    get_lock_carry=Some(fn() -> sync::MeshLockCarry {
+      sync::mesh_lock_carry_for_core(core_ref, workspace=target_ws)
+    }),
+    get_cred_epoch=Some(fn() -> Int64 {
+      core_ref.membership.cred_epoch_of(target_ws)
+    }),
+    on_admitted_epoch=Some(fn(ep : Int64) -> Unit {
+      core_ref.on_station_admitted_cred_epoch(target_st, ep)
+    }),
+    // (one base key for every endpoint of this device: drawn once, never by each link on a first start)
+    store=Some(runtime_mesh_store(sess)),
+    link_scope=target_ws,
+    get_mesh_k=Some(fn(k : (effect::Exit[mesh::Mesh]) -> Unit) -> Unit { sm.get_k(k) }),
+    // (its requests and streams keep it active: an idle station is on fewer relays and pinged less)
+    activity=Some(sm.activity()),
+  )
+  // (a workspace's stations behind one that admitted this device asked through it saying this core's build)
+  sm.leaf().set_build(sess.core.device_build)
+  match sess.mesh_transports.get(target_st) {
+    Some(old_ctrl) => {
+      sess.core.detach_station_transport(target_st)
+      old_ctrl.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
+    }
+    None => ()
+  }
+  let (ctrl, tr) = sync::shell_mesh_transport(sess.sh, cfg)
+  sess.mesh_transports.set(target_st, ctrl)
+  let station = target_st.slice(target_ws.length() + 1, target_st.length())
+  let wrapped = wrap_hub_station(sess, sm, ctrl, target_ws, target_st, station, tr, get_cred)
+  sess.core.attach_station_transport(
+    target_st,
+    wrapped.transport(),
+    workspace=target_ws,
+    admitted_cred_epoch_getter=Some(fn() -> Int64 { ctrl.live_admitted_cred_epoch() }),
+    serving_link_getter=Some(fn() -> (Int, Int64) { ctrl.live_link_identity() }),
+    // (a part of a file read as it comes, a view's stream both ways: over the same link)
+    streams=Some(wrapped.streams()),
+    event_stream=Some(wrapped.event_stream()),
+    mesh_health_k=Some(fn(was : Bool, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+      match sm.now() {
+        Some(m) => m.health_change_k(peer_id, was, k, link_scope=target_ws)
+        None => k(effect::Exit::Failed(effect::EffectError::Custom("mesh_not_started")))
+      }
+    }),
+  )
+  // (how it is reached: the current link's way, read while what shows it is shown, `topics.ts` `#sampleNet`)
+  sess.core.set_station_way_reader(target_st, fn() -> Option[(Option[String], Option[String])] { wrapped.way() })
+  // (its figures, sampled while its connection's card is shown: `#sampleNet`'s `net`)
+  sess.core.set_station_net_reader(target_st, fn() -> Option[base_codec::Json] { wrapped.net() })
+  // (warm P2P on Hub-routed stations when their single-station detail page opens)
+  sess.core.set_station_p2p_warmer(target_st, fn() -> Unit { wrapped.warm_p2p() })
+  // (its ways dialled and pinged again as a person asks, `station.measure`: `mesh.ts` `remeasure`)
+  sess.core.set_station_measurer(target_st, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { wrapped.measure_k(k) })
+  sess.core.host_wants_again_all()
+}
+
+/// Answer `station.connect`: bind the station to its workspace, attach it over the mesh (`peerId`)
+/// or the loopback test HTTP station, and start live sync.
+fn handle_station_connect_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  if sess.core.membership.is_unauthenticated() || sess.core.membership.is_session_invalidated() {
+    let err_code = if sess.core.membership.is_unauthenticated() { "unauthenticated" } else { "access_revoked" }
+    let err_msg = if sess.core.membership.is_unauthenticated() { "account not signed in" } else { "workspace access revoked" }
+    emit_call_err(id, err_code, err_msg)
+    return
+  }
+  let raw_target_st = match opt_str_param(params, "station") {
+    Some(s) => if s.length() > 0 { s } else { sess.core.station }
+    None => sess.core.station
+  }
+  let explicit_ws = match opt_str_param(params, "workspace") {
+    Some(w) => w
+    None => ""
+  }
+  if explicit_ws.length() == 0 && sess.core.membership.is_ambiguous_bare_station(raw_target_st) {
+    emit_call_err(id, "station_workspace_mismatch", "ambiguous bare station requires explicit workspace")
+    return
+  }
+  let target_ws = if explicit_ws.length() > 0 {
+    explicit_ws
+  } else {
+    sess.core.membership.station_workspace(raw_target_st, fallback_ws=sess.core.workspace)
+  }
+  if target_ws.length() == 0 {
+    emit_call_err(id, "station_workspace_mismatch", "unresolved workspace for station")
+    return
+  }
+  if !sess.core.can_read_workspace(target_ws) || (explicit_ws.length() == 0 && !sess.core.can_read_station(raw_target_st)) {
+    emit_call_err(id, "access_revoked", "workspace access revoked")
+    return
+  }
+  let target_st = match sess.core.membership.bind_station_checked(target_ws, raw_target_st) {
+    Ok(canon) => canon
+    Err(msg) => {
+      emit_call_err(id, "station_workspace_mismatch", msg)
+      return
+    }
+  }
+  let _ = sess.core.membership.persist_station_bindings(sess.db)
+  let peer_opt = match opt_str_param(params, "peerId") {
+    Some(p) => if p.length() > 0 { Some(p) } else { None }
+    None => match opt_str_param(params, "endpointId") {
+      Some(p) => if p.length() > 0 { Some(p) } else { None }
+      None => None
+    }
+  }
+  let mut mode = "offline"
+  match peer_opt {
+    Some(peer_id) => {
+      let relays : Array[String] = []
+      match base_codec::json_get(params, "relays") {
+        Some(base_codec::Json::Arr(xs)) => {
+          for i in 0..<xs.length() {
+            match xs[i] {
+              base_codec::Json::Str(r) => if r.length() > 0 { relays.push(r) }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let static_cred = match opt_str_param(params, "credential") {
+        Some(c) => c
+        None => ""
+      }
+      if static_cred.length() > 0 {
+        // Only arms at initial `cred_epoch == 1`; NEVER re-arms stale static creds after epoch advance!
+        sess.core.membership.set_static_credential(target_ws, static_cred)
+      }
+      // (the host's from now on: no wait behind the workspace in view dials it)
+      sess.autodial_waiting.remove(target_st)
+      sess.desired_mesh_stations.set(target_st, DesiredMeshStation::{
+        workspace: target_ws,
+        peer_id: peer_id,
+        relays: relays,
+      })
+      runtime_attach_mesh_station(sess, target_ws, target_st, peer_id, relays, home_on_relays=true)
+      mode = "mesh"
+    }
+    None => if attach_loopback_transport(sess) {
+      mode = "loopback_http"
+    }
+  }
+  sess.desired_live_sync = true
+  if !sess.live_sync_enabled {
+    sess.live_sync_enabled = true
+    sess.core.start()
+  }
+  let ok_ev = protocol::CoreEvent::Ok(id, base_codec::json_obj([
+    ("connecting", base_codec::json_bool(true)),
+    ("station", base_codec::json_str(target_st)),
+    ("transport", base_codec::json_str(mode)),
+  ]), None)
+  emit_reply(ok_ev)
+  let _ = drain_and_emit(sess)
+}
+
+/// Answer `station.disconnect`: forget the station and close its mesh transport.
+fn handle_station_disconnect_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let raw_target_st = match opt_str_param(params, "station") {
+    Some(s) => if s.length() > 0 { s } else { sess.core.station }
+    None => sess.core.station
+  }
+  let target_st = sess.core.membership.canonicalize(raw_target_st, fallback_ws=sess.core.workspace)
+  let lookup_st = if sess.mesh_transports.get(target_st).is_some() { target_st } else { raw_target_st }
+  sess.desired_mesh_stations.remove(lookup_st)
+  sess.desired_mesh_stations.remove(target_st)
+  sess.autodialed.remove(lookup_st)
+  sess.autodialed.remove(target_st)
+  sess.autodial_waiting.remove(lookup_st)
+  sess.autodial_waiting.remove(target_st)
+  match sess.mesh_transports.get(lookup_st) {
+    Some(ctrl) => {
+      sess.core.detach_station_transport(lookup_st)
+      sess.mesh_transports.remove(lookup_st)
+      ctrl.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
+    }
+    None => ()
+  }
+  let ok_ev = protocol::CoreEvent::Ok(id, base_codec::json_obj([
+    ("disconnected", base_codec::json_bool(true)),
+    ("station", base_codec::json_str(lookup_st)),
+  ]), None)
+  emit_reply(ok_ev)
+  let _ = drain_and_emit(sess)
+}
+
+/// Close and forget the mesh transports, Markdown stores and online marks of a dropped workspace's stations.
+fn forget_dropped_stations(sess : RuntimeSession, stations : Array[String]) -> Unit {
+  for i in 0..<stations.length() {
+    let st = stations[i]
+    sess.autodialed.remove(st)
+    sess.autodial_waiting.remove(st)
+    sess.desired_mesh_stations.remove(st)
+    match sess.mesh_transports.get(st) {
+      Some(ctrl) => {
+        sess.mesh_transports.remove(st)
+        ctrl.close_k(fn(_ : effect::Exit[Unit]) -> Unit {})
+      }
+      None => ()
+    }
+    match sess.md_stores.get(st) {
+      Some(ms) => {
+        ms.clear()
+        sess.md_stores.remove(st)
+      }
+      None => ()
+    }
+    sess.station_online.remove(st)
+  }
+}
+
+/// Re-fetch the member credential of every live mesh link of `ws` after the cloud asked for a refresh,
+/// dropping and re-admitting the link when the credential, its epoch or the workspace changed meanwhile.
+fn refresh_workspace_mesh_credentials(sess : RuntimeSession, ws : String) -> Unit {
+  reconcile_hub_routes(sess)
+  match sess.cloud {
+    Some(cs) => {
+      cs.invalidate_workspace_credential(ws)
+      let mkeys = sess.mesh_transports.keys()
+      for i in 0..<mkeys.length() {
+        let st = mkeys[i]
+        if sess.core.membership.station_workspace(st, fallback_ws=sess.core.workspace) == ws {
+          match sess.mesh_transports.get(st) {
+            Some(ctrl) => {
+              let req_session_gen = sess.session_gen
+              let dev_id = match ctrl.device_id() { Some(d) => d; None => "" }
+              if dev_id.length() > 0 && ctrl.link().is_some() {
+                let captured_epoch = sess.core.membership.cred_epoch_of(ws)
+                let _ = sess.core.rt.fork_quiet_named("cred-refresh:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                  cs.fetch_member_credential_k(
+                    ws,
+                    dev_id,
+                    pion_core_wall_now_ms() / 1000L,
+                    fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+                      if sess.session_gen != req_session_gen || sess.core.membership.cred_epoch_of(ws) != captured_epoch || !sess.core.can_read_workspace(ws) {
+                        ctrl.drop_link(reason="cred_epoch_changed")
+                        drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+                        fk(effect::Exit::Succeeded(()))
+                        return
+                      }
+                      match ex {
+                        effect::Exit::Succeeded(mc) => {
+                          give_relay_token(sess, dev_id, mc)
+                          ctrl.refresh_credential_k(
+                            mc.credential,
+                            fn(rex : effect::Exit[sync::MeshAdmission]) -> Unit {
+                              if sess.session_gen != req_session_gen || sess.core.membership.cred_epoch_of(ws) != captured_epoch || !sess.core.can_read_workspace(ws) {
+                                ctrl.drop_link(reason="cred_epoch_changed")
+                                drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+                                fk(effect::Exit::Succeeded(()))
+                                return
+                              }
+                              match rex {
+                                effect::Exit::Succeeded(adm) => {
+                                  if adm.error_code.is_some() || adm.lock_unconfirmed {
+                                    ctrl.drop_link(reason="cred_refresh_unadmitted")
+                                    drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+                                  }
+                                }
+                                _ => {
+                                  ctrl.drop_link(reason="cred_refresh")
+                                  drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+                                }
+                              }
+                              fk(effect::Exit::Succeeded(()))
+                            },
+                            cred_epoch=Some(captured_epoch),
+                          )
+                        }
+                        _ => {
+                          ctrl.drop_link(reason="cred_refresh_failed")
+                          drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+                          fk(effect::Exit::Succeeded(()))
+                        }
+                      }
+                    },
+                    fresh=true,
+                    said=match ctrl.endpoint_claim() {
+                      Some(c) => Some(sess.core.credential_said(c))
+                      None => None
+                    },
+                  )
+                })
+              } else {
+                ctrl.drop_link(reason="cred_refresh")
+                drive_mesh_admission(sess, ws, st, ctrl, req_session_gen)
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+/// Attach again every station `station.connect` asked for whose workspace the mounted account can read.
+fn reattach_desired_mesh_stations(sess : RuntimeSession) -> Unit {
+  let dkeys = sess.desired_mesh_stations.keys()
+  for i in 0..<dkeys.length() {
+    let st_addr = dkeys[i]
+    match sess.desired_mesh_stations.get(st_addr) {
+      Some(dm) => {
+        if sess.core.can_read_workspace(dm.workspace) {
+          runtime_attach_mesh_station(sess, dm.workspace, st_addr, dm.peer_id, dm.relays, home_on_relays=true)
+        }
+      }
+      None => ()
+    }
+  }
+}

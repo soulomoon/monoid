@@ -1,4 +1,4 @@
-// A stand-in for the front (front.rs) that answers on its socket as the MoonBit front does: each line asked is answered
+// A stand-in for the front (front.rs) that answers on its socket as the Pion front does: each line asked is answered
 // `{"id":…,"error":…}` (it has no operation of the launcher's asks). Run as `front.cjs --builder mesh --socket S
 // --shell-dir D`; its pid appended to <data>/fronts, each ask to <data>/front-asks; it ends with its stdin.
 "use strict";

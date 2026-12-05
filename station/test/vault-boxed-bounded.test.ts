@@ -1,9 +1,27 @@
 import assert from "node:assert/strict";
+import { createPublicKey, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { newBoxPair, openSeal, saveContext, type BoxCert } from "../src/vault/crypto.ts";
+import { TAG, newBoxPair, openSeal, saveContext, signedBytes, type BoxCert } from "../src/vault/crypto.ts";
 import { Secrets } from "../src/vault/secrets.ts";
 import { VaultStore } from "../src/vault/store.ts";
+
+function aliceBoxLock() {
+  const key = generateKeyPairSync("ed25519").privateKey;
+  const hex = Buffer.from(createPublicKey(key).export({ format: "jwk" }).x as string, "base64url").toString("hex");
+  const signKey = `ed25519:${hex}`;
+  const devId = "a".repeat(64);
+  const box = newBoxPair();
+  const raw = { v: 1 as const, ws: "w", device: devId, box: box.pub, at: 1000 };
+  const cert: BoxCert = { ...raw, sig: { key: signKey, alg: "Ed25519", sig: nodeSign(null, signedBytes(raw, TAG.box), key).toString("hex") } };
+  const lock = {
+    ws: "w",
+    devices: new Map([[devId, { id: devId, sub: "alice", kind: "app", label: "mac", sign_key: signKey, own: true }]]),
+    signKeys: new Map([[devId, [signKey]]]),
+    members: new Map([["alice", { sub: "alice", email: "alice@example.test", role: "owner" }]]),
+  };
+  return { box, cert, lock };
+}
 
 test("a newly published device reads only its owner's waiting secrets", () => {
   const visits: number[] = [];
@@ -40,11 +58,8 @@ test("a newly published device reads only its owner's waiting secrets", () => {
       }
       secrets.carry({ keeper: { boxes: [], held: [] }, unsaved });
       secrets.reboxed();
-      const box = newBoxPair();
-      const cert = { device: "alice-device", box: box.pub } as BoxCert;
+      const { box, cert, lock } = aliceBoxLock();
       db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
-      const lock = { ws: "w", devices: new Map([[cert.device, { sub: "alice" }]]),
-        members: new Map([["alice", { email: "alice@example.test" }]]) };
       tracing = true;
       secrets.boxed(lock as never, cert);
       tracing = false;
@@ -70,11 +85,8 @@ test("an older handover can write its pending save after reboxing", () => {
       ws: "w", id: "mine", session: "s", vault: "v", owner: "alice@example.test", at: 0, item: "i", mode: "env", status: "pending",
       box: "", save: { kind: "token", name: "mine", modes: ["env"], hosts: [] }, sealed: [],
     }));
-    const box = newBoxPair();
-    const cert = { device: "alice-device", box: box.pub } as BoxCert;
+    const { box, cert, lock } = aliceBoxLock();
     db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
-    const lock = { ws: "w", devices: new Map([[cert.device, { sub: "alice" }]]),
-      members: new Map([["alice", { email: "alice@example.test" }]]) };
     secrets.boxed(lock as never, cert);
     const saved = JSON.parse((db.prepare("SELECT body FROM vault_requests WHERE ws = 'w' AND id = 'mine'").get() as { body: string }).body);
     assert.deepEqual(JSON.parse(Buffer.from(openSeal(box.priv, saved.sealed[0].secret, saveContext("w", "mine"))).toString()), { value: "test-secret" });
@@ -112,11 +124,8 @@ test("a newly registered device looks up only the older handover's save ids", as
       put("mine", "pending", "alice@example.test");
       for (let i = 0; i < others; i++) put(`other-${i}`, i % 2 ? "denied" : "pending", "bob@example.test");
       secrets.carry({ keeper: { boxes: [], held: [] }, unsaved: [["mine", { value: "test-secret" }]] });
-      const box = newBoxPair();
-      const cert = { device: "alice-device", box: box.pub } as BoxCert;
+      const { box, cert, lock } = aliceBoxLock();
       db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
-      const lock = { ws: "w", devices: new Map([[cert.device, { sub: "alice" }]]),
-        members: new Map([["alice", { email: "alice@example.test" }]]) };
       tracing = true;
       secrets.boxed(lock as never, cert);
       tracing = false;
@@ -146,11 +155,8 @@ test("a device tells its owner's waiting requests in their existing order", () =
     secrets.carry({ keeper: { boxes: [], held: [] }, unsaved });
     const told: string[] = [];
     secrets.listen((r) => told.push(r.id));
-    const box = newBoxPair();
-    const cert = { device: "alice-device", box: box.pub } as BoxCert;
+    const { box, cert, lock } = aliceBoxLock();
     db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
-    const lock = { ws: "w", devices: new Map([[cert.device, { sub: "alice" }]]),
-      members: new Map([["alice", { email: "alice@example.test" }]]) };
     secrets.boxed(lock as never, cert);
     assert.deepEqual(told, ["a", "z"]);
     const before = db.prepare("SELECT total_changes() AS n").get() as { n: number };

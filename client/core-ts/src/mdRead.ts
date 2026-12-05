@@ -4,7 +4,7 @@
 // micromark's GFM did, save one thing: tables, strikethrough with two tildes (GFM's one tilde is words here: a
 // range written "12~20" next to "100~300" struck everything between them), task lists; raw HTML left out; links as
 // written (not encoded, none refused: a client keeps what it may open);
-// formulas in `$$` fences and `\[ \]` blocks, `\( \)` in a line (a `$` in prose is a dollar).
+// formulas in `$$` fences and `\[ \]` blocks, `\( \)` and `$ $` in a line (a `$` before an amount or a variable a dollar).
 //
 // The nodes say where in the text they stand where markdown.ts reads its runs from (`position`): a block by its lines,
 // words by where they are found in turn in the text (they are the same characters wherever found).
@@ -29,6 +29,7 @@ reader.validateLink = () => true;
 reader.inline.ruler.before("emphasis", "tilde", tilde);
 reader.inline.ruler2.before("emphasis", "tilde", tildePairs);
 reader.inline.ruler.before("escape", "math_paren", mathParen);
+reader.inline.ruler.before("escape", "math_dollar", mathDollar);
 const interrupts = { alt: ["paragraph", "reference", "blockquote", "list"] };
 reader.block.ruler.before("fence", "math_fence", mathFence, interrupts);
 reader.block.ruler.before("fence", "math_bracket", mathBracket, interrupts);
@@ -196,9 +197,62 @@ function mathParen(state: J, silent: boolean): boolean {
   return false;
 }
 
+/// `$` to `$` in a line's words, as agents write a formula mid-line (`$B$-bit 整数 $q$`), read so only where neither
+/// `$` can be a dollar (`$5 and $10`, `$HOME/$PATH`): dollarClose.
+function mathDollar(state: J, silent: boolean): boolean {
+  const src: string = state.src;
+  const start = state.pos;
+  const close = dollarClose(src, start, state.posMax);
+  if (close < 0) return false;
+  if (!silent) {
+    const token = state.push("math_inline", "math", 0);
+    // (a line's leading spaces are not the formula's, as they are no paragraph's words)
+    token.content = src.slice(start + 1, close).replace(/\n[ \t]+/g, "\n");
+    token.markup = "$";
+  }
+  state.pos = close + 1;
+  return true;
+}
+
+const isWord = (c: number) => (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+const isBlank = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+
+/// Where the `$` closing a formula opened by the `$` at `start` stands in `[start, max)`, or -1: the opening one has no
+/// word character or `$` before it and no space or `$` after it (`$$` is no opening, nor `foo$bar`), the closing one is
+/// the first `$` after it that no backslash takes (a backslash takes the character after it with it, as in `\(…\)`),
+/// with no space before it and no word character or `$` after it (`$5 and $10`, `$HOME/$PATH`, `$a$2`: none). A code
+/// span on the way (`` costs $5, run `echo x$` ``) is code: no formula.
+function dollarClose(src: string, start: number, max: number): number {
+  if (src.charCodeAt(start) !== 0x24 || start + 1 >= max) return -1;
+  const before = start > 0 ? src.charCodeAt(start - 1) : -1;
+  const after = src.charCodeAt(start + 1);
+  if (isWord(before) || before === 0x24 || isBlank(after) || after === 0x24) return -1;
+  for (let at = start + 1; at < max; ) {
+    const c = src.charCodeAt(at);
+    if (c === 0x5c) {
+      at += at + 1 < max && src.charCodeAt(at + 1) !== 0x0a ? 2 : 1;
+      continue;
+    }
+    if (c === 0x60) {
+      let ticks = 1;
+      while (at + ticks < max && src.charCodeAt(at + ticks) === 0x60) ticks++;
+      if (closingTicks(src, at + ticks, max, ticks) >= 0) return -1;
+      at += ticks;
+      continue;
+    }
+    if (c !== 0x24) {
+      at++;
+      continue;
+    }
+    const next = at + 1 < max ? src.charCodeAt(at + 1) : -1;
+    return isBlank(src.charCodeAt(at - 1)) || isWord(next) || next === 0x24 ? -1 : at;
+  }
+  return -1;
+}
+
 /// A table, its cells split at bars outside formulas and code: `| \(|x| \le 1\) | 2 |` and ``| `a | b` | 2 |`` are two
 /// cells each, not four and three (GFM splits a row at its bars before it reads code in it, so an agent's union type,
-/// `a || b` or a pipe in a command broke its row up). Its rows' bars within a `\(…\)`, and within a code span closed on
+/// `a || b` or a pipe in a command broke its row up). Its rows' bars within a `\(…\)` or `$…$`, and within a code span closed on
 /// its line but one escaped (GFM's own escape, which GFM undoes), are hidden from GFM's own rule (as NUL, which no text
 /// read has: markdown-it reads it as U+FFFD), and its cells given them back. Each row's `tr_open` says where its cells
 /// stand in their line (`meta.cells`, from the line's start), for their words to be found there and not in another.
@@ -244,7 +298,7 @@ function mathTable(state: J, startLine: number, endLine: number, silent: boolean
 }
 
 /// The bars of a table's line `[from, to)` (its line's end not in it) that split no cell, pushed on `out` in order: those
-/// within a `\(…\)` closed on the line, and those within a code span closed on it but one after an odd number of
+/// within a `\(…\)` closed on the line, or a `$…$` (dollarClose), and those within a code span closed on it but one after an odd number of
 /// backslashes (GFM reads `\|` as a bar in a cell, in code too, and drops its backslash). Outside code a backslash takes
 /// the character after it with it (an escaped backtick opens no code); in code it escapes nothing, and a run of backticks
 /// is closed only by a run as long. A run of backticks not closed on its line is words, all of it.
@@ -264,6 +318,16 @@ function hiddenBars(src: string, from: number, to: number, out: number[]): void 
       }
       for (let k = at + 2; k < close; k++) if (src.charCodeAt(k) === 0x7c) out.push(k);
       at = close + 2;
+      continue;
+    }
+    if (c === 0x24) {
+      const close = dollarClose(src, at, to);
+      if (close < 0) {
+        at++;
+        continue;
+      }
+      for (let k = at + 1; k < close; k++) if (src.charCodeAt(k) === 0x7c) out.push(k);
+      at = close + 1;
       continue;
     }
     if (c !== 0x60) {
@@ -538,9 +602,11 @@ function inlinesOf(w: Walk, tokens: J[], [from, to]: [number, number]): Node[] {
       case "math_inline": {
         const k = w.source.indexOf(t.markup, cursor.at);
         const start = k >= 0 && k < cursor.to ? k : undefined;
-        if (start !== undefined) cursor.at = start + 2;
+        // (`$` one character, `\(` and `\[` two)
+        const marks = String(t.markup).length;
+        if (start !== undefined) cursor.at = start + marks;
         const inside = found(t.content);
-        if (inside) cursor.at += 2;
+        if (inside) cursor.at += marks;
         return { type: "inlineMath", value: t.content, ...(start !== undefined ? { position: at(start, cursor.to) } : {}) };
       }
       case "em_open":

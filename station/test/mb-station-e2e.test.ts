@@ -1,11 +1,8 @@
-// The whole station as the MoonBit program runs it itself, with no Node and no main.js (station/mb/src/station_main,
-// run by stillfail-reader as `stillfail-reader <command>`). station_main is frozen for new TypeScript features
-// (station/AGENTS.md), so nothing here holds it to the living TypeScript, its hooks, the mesh addon or the catalog:
-// only to itself and to what does not move (node:os, Date). Its parts' registry, its channel, its previews, what
-// sys.c says of the machine, its children and locks, and `run` under a launcher of the test's (ops/launcher.ts's channel
-// on a descriptor): ready, serving, its heartbeat, the loopback port, the status socket, the agents' door, a handover to
-// a second process with what it carries, and a stop that leaves no process behind. Every program is run with a PATH
-// that names no directory with a Node in it.
+// The whole station as the full Pion station runs it itself (`stillfail-station-pion`, pion/station-host, given by
+// STILLFAIL_MB_STATION_BIN: test/mb-harness.ts), with no Node and no main.js: enroll and --join, its channel, and `run`
+// under a launcher of the test's (ops/launcher.ts's channel on a descriptor): ready, serving, its heartbeat, the loopback
+// port, the status socket, the agents' door, a handover to a second process with what it carries, and a stop that leaves
+// no process behind. Every program is run with a PATH that names no directory with a Node in it.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -18,13 +15,11 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { mbHarnessBinary, mbStationBinary } from "./mb-harness.ts";
+import { NO_STATION, mbStationBinary, readerEnv } from "./mb-harness.ts";
 import { Store } from "../src/store/store.ts";
 
 const binary = mbStationBinary();
-/// (the tests' program, its harness: the station's own commands are the reader's)
-const harnessProgram = mbHarnessBinary();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here" : harnessProgram === null ? "the tests' MoonBit program (stillfail-reader-harness) is not built here" : process.platform === "win32" ? "the launcher's descriptors are Unix's" : false;
+const skip = binary === null ? NO_STATION : process.platform === "win32" ? "the launcher's descriptors are Unix's" : false;
 
 const dirs: string[] = [];
 // (short: a Unix socket's path is at most 104 bytes on macOS)
@@ -45,48 +40,13 @@ after(async () => {
 const controlPipe = (c: ChildProcess) => (c.stdio as readonly unknown[])[5] as import("node:net").Socket;
 
 /// An environment with no Node: an empty PATH of its own, HOME and TMPDIR as given.
-const noNode = (more: Record<string, string> = {}) => ({ PATH: fresh("path"), HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir(), ...more });
+const noNode = (more: Record<string, string> = {}) => ({ PATH: fresh("path"), HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir(), ...readerEnv(), ...more });
 
 /// The program run to its end.
 function run(args: string[], o: { env?: Record<string, string>; input?: string } = {}) {
   const r = spawnSync(binary!, args, { env: o.env ?? noNode(), input: o.input ?? "", encoding: "utf8", timeout: 60_000 });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
-
-// ── the harness ──
-
-let harnessProc: { send: (op: string, a?: Record<string, unknown>) => Promise<any> } | null = null;
-function harness() {
-  if (harnessProc !== null) return harnessProc;
-  const child = spawn(harnessProgram!, ["--builder", "harness-station-main", "--shell-dir", fresh("shell")], { stdio: ["pipe", "pipe", "pipe"], env: noNode() });
-  children.push(child);
-  let seq = 0;
-  const waiting = new Map<number, (v: any) => void>();
-  let stderr = "";
-  child.stderr!.on("data", (d) => (stderr += d));
-  createInterface({ input: child.stdout! }).on("line", (line) => {
-    const m = JSON.parse(line);
-    waiting.get(m.id)?.(m);
-    waiting.delete(m.id);
-  });
-  child.on("exit", (code) => {
-    for (const w of waiting.values()) w({ error: `the harness ended (${code}): ${stderr}` });
-  });
-  harnessProc = {
-    send: (op, a = {}) =>
-      new Promise((resolve) => {
-        seq += 1;
-        waiting.set(seq, resolve);
-        child.stdin!.write(`${JSON.stringify({ id: seq, op, ...a })}\n`);
-      }),
-  };
-  return harnessProc;
-}
-const ok = async (op: string, a: Record<string, unknown> = {}) => {
-  const said = await harness().send(op, a);
-  assert.equal(said.error, undefined, `${op}: ${said.error}`);
-  return said.ok;
-};
 
 // ── the commands ──
 
@@ -151,25 +111,6 @@ test("enroll and --join: the proof the plane is asked for is the station's own E
   assert.ok(signedBy(id, `stillfail-station-enroll-v1:${p.origin}:t2:${id}`, join_.body.signature), "its join's proof is the station's");
 });
 
-test("the parts' registry (parts.mbt): tools offered, what is carried over and taken up, door places, cards, streams", { skip }, async () => {
-  assert.deepEqual(await ok("parts"), {
-    tools: ["always", "offered"],
-    toolsOff: ["always"],
-    carried: { a: { n: 1 }, b: "two" },
-    tookEarly: { late: { kept: true } },
-    tookNow: { a: { n: 2 } },
-    door: ["/peer", "/peer/x", null, null],
-    card: ["retire", null],
-    stream: [true, false],
-    twice: ["a is carried over twice", "the overview's f is said twice"],
-    mayView: [true, false],
-    overview: { f: "zh:me" },
-    ended: ["s1"],
-    connected: 2,
-    doorUrl: "http://127.0.0.1:1/mcp",
-  });
-});
-
 test("channel: said, set on the config when no station takes the ask, said again", { skip }, () => {
   const data = fresh("data");
   const app = fresh("app");
@@ -188,10 +129,6 @@ test("channel: said, set on the config when no station takes the ask, said again
   assert.equal(update.code, 1);
   assert.match(update.err, /^Error: \S/);
   assert.equal(run(["update", "--data", data]).code, 2);
-});
-
-test("the program's times in ISO 8601, as Date says them", { skip }, async () => {
-  for (const ms of [0, 1_794_925_142_744, 951_782_400_000, -86_400_001]) assert.equal(await ok("iso", { ms }), new Date(ms).toISOString());
 });
 
 // ── the images ──
@@ -233,37 +170,6 @@ function png(w: number, h: number, clear = false): Buffer {
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw, { level: 0 })), chunk("IEND", Buffer.alloc(0))]);
 }
 
-test("the program's previews: none for a small image, a JPEG of a large one kept and asked again, a kept WebP taken", { skip }, async () => {
-  const dir = fresh("thumbs");
-  const size = (b: Buffer) => (b[0] === 0x89 ? [b.readUInt32BE(16), b.readUInt32BE(20)] : jpegSize(b));
-  // preview: <= 300 KiB returns null; large PNG makes <id>.p.jpg and hits cache; pre-existing <id>.p.webp hits cache
-  const smallPreview = join(dir, "small-preview.png");
-  writeFileSync(smallPreview, png(200, 200));
-  assert.ok(readFileSync(smallPreview).length <= 300 * 1024);
-  assert.equal(await ok("preview", { image: smallPreview, dir: join(dir, "mb-preview") }), null);
-
-  const bigPreview = join(dir, "big-preview.png");
-  writeFileSync(bigPreview, png(2400, 1400));
-  assert.ok(readFileSync(bigPreview).length > 300 * 1024);
-  const previewDir = join(dir, "mb-preview");
-  const bigId = createHash("sha256").update(bigPreview).digest("hex").slice(0, 32);
-  const prev1 = await ok("preview", { image: bigPreview, dir: previewDir });
-  assert.ok(prev1 !== null);
-  assert.equal(prev1.type, "image/jpeg");
-  assert.equal(prev1.path, join(previewDir, `${bigId}.p.jpg`));
-  assert.ok(readFileSync(prev1.path).length * 2 < readFileSync(bigPreview).length);
-  const [pw, ph] = size(readFileSync(prev1.path));
-  assert.ok(pw <= 2048 && ph <= 2048);
-  assert.deepEqual(await ok("preview", { image: bigPreview, dir: previewDir }), prev1);
-
-  const webpCached = join(dir, "webp-cached.png");
-  writeFileSync(webpCached, png(2400, 1400));
-  const webpId = createHash("sha256").update(webpCached).digest("hex").slice(0, 32);
-  const webpPath = join(previewDir, `${webpId}.p.webp`);
-  writeFileSync(webpPath, Buffer.from("RIFF0000WEBP"));
-  assert.deepEqual(await ok("preview", { image: webpCached, dir: previewDir }), { path: webpPath, type: "image/webp" });
-});
-
 function jpegSize(b: Buffer): [number, number] {
   let i = 2;
   while (i < b.length) {
@@ -276,113 +182,6 @@ function jpegSize(b: Buffer): [number, number] {
 }
 
 // ── the machine ──
-
-test("what sys.c says of the machine, as node:os says it", { skip }, async () => {
-  const m = await ok("machine");
-  assert.equal(m.cpus.length, os.cpus().length);
-  assert.equal(m.totalmem, os.totalmem());
-  assert.ok(m.freemem > 0 && m.freemem <= m.totalmem);
-  assert.ok(m.rss > 0);
-  assert.ok(m.cpus.every((c: any) => c.times.user >= 0 && c.times.idle > 0) && m.cpus.some((c: any) => c.times.user > 0));
-  assert.equal(m.loadavg.length, 3);
-  assert.ok(Math.abs(m.uptime - os.uptime()) < 5);
-  assert.equal(await ok("hostname"), os.hostname());
-  assert.equal(await ok("homedir"), os.homedir());
-  assert.equal(await ok("tmpdir"), os.tmpdir());
-  assert.deepEqual(await ok("platform"), { platform: process.platform, arch: process.arch });
-  assert.ok(Math.abs((await ok("wallMs")) - Date.now()) < 5_000);
-  const lan = await ok("lanAddrs");
-  const nodeLan = Object.values(os.networkInterfaces()).flat().filter((a) => a !== undefined && !a.internal).map((a) => a!.address);
-  for (const a of lan) assert.ok(nodeLan.some((n) => n.split("%")[0] === a.address.split("%")[0]), `${a.address} is one node:os names`);
-  const disk = await ok("diskOf", { path: tmpdir() });
-  assert.ok(disk.total > 0 && disk.free > 0 && disk.free <= disk.total);
-  assert.equal(await ok("diskOf", { path: "/no/such/place" }), null);
-  await ok("envSet", { name: "SF_E2E", value: "值 1" });
-  assert.equal(await ok("env", { name: "SF_E2E" }), "值 1");
-  assert.equal(await ok("env", { name: "SF_NONE" }), null);
-  const usage = await ok("processUsage", { pids: [process.pid, 999_999_9] });
-  if (process.platform === "darwin") assert.ok(usage[0].cpuNs > 0 && usage[0].footprint > 0);
-  else assert.equal(usage[0], null);
-  assert.equal(usage[1], null);
-});
-
-test("children started, followed to their end, given input and signals; a lock of a file held between two processes", { skip }, async () => {
-  const dir = fresh("procs");
-  const echo = await ok("spawn", { program: "/bin/sh", args: ["-c", 'printf "%s|%s" "$SF_X" "$(pwd)"; printf err >&2; exit 3'], env: { SF_X: "x 值" }, cwd: dir });
-  assert.deepEqual([echo.code, echo.signal, echo.stdout, echo.stderr], [3, null, `x 值|${(await import("node:fs")).realpathSync(dir)}`, "err"]);
-  const cat = await ok("spawn", { program: "cat", args: [], env: { PATH: "/bin:/usr/bin" }, input: "given on stdin\n" });
-  assert.equal(cat.stdout, "given on stdin\n");
-  const appended = join(dir, "out.log");
-  await ok("spawn", { program: "/bin/sh", args: ["-c", "echo one"], stdout: appended });
-  await ok("spawn", { program: "/bin/sh", args: ["-c", "echo two"], stdout: appended });
-  assert.equal(readFileSync(appended, "utf8"), "one\ntwo\n");
-  const missing = await harness().send("spawn", { program: "/no/such/program", args: [] });
-  assert.match(missing.error, /^ENOENT/);
-  // a group of its own, ended with its children
-  const sleeper = await ok("spawn", { program: "/bin/sh", args: ["-c", "sleep 30 & sleep 30 & wait"], env: { PATH: "/bin:/usr/bin" }, group: true, detach: true });
-  const group = () => spawnSync("pgrep", ["-g", String(sleeper.pid)], { encoding: "utf8" }).stdout.trim().split("\n").filter((p) => p !== "");
-  try {
-    assert.equal(await ok("pidAlive", { pid: sleeper.pid }), true);
-    // (both children in its group before the group is signalled: a child the shell forks as the signal walks the group
-    // is not in it yet, takes no signal pending on the shell, and is left sleeping in the group once the shell ends)
-    for (let i = 0; i < 100 && group().length < 3; i++) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(group().length, 3, "the shell and both its children in its group");
-    assert.equal(await ok("kill", { pid: sleeper.pid, signal: "SIGTERM", group: true }), true);
-    for (let i = 0; i < 100 && (await ok("pidAlive", { pid: sleeper.pid })); i++) await new Promise((r) => setTimeout(r, 20));
-    // (a zombie until it is waited for: the program's thread waits for it)
-    // (its children, orphaned as it ended, reaped by the system a moment after)
-    for (let i = 0; i < 100 && group().length > 0; i++) await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(group(), [], "nothing of its group left");
-  } finally {
-    // (what a failed assertion leaves of the group, not left sleeping past the test)
-    try {
-      process.kill(-sleeper.pid, "SIGKILL");
-    } catch {}
-  }
-  assert.equal(await ok("parentPid"), process.pid);
-  // the lock: taken, then a second process waits for it until it is let go
-  const lock = join(dir, "pack.lock");
-  const held = await ok("fileLock", { path: lock });
-  const other = spawn(harnessProgram!, ["--builder", "harness-station-main", "--shell-dir", fresh("shell")], { stdio: ["pipe", "pipe", "inherit"], env: noNode() });
-  children.push(other);
-  const lines = createInterface({ input: other.stdout! });
-  const got: string[] = [];
-  lines.on("line", (l) => got.push(l));
-  other.stdin!.write(`${JSON.stringify({ id: 1, op: "fileLock", path: lock })}\n`);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.deepEqual(got, [], "the second waits while the first holds it");
-  assert.equal(await ok("fileUnlock", held), true);
-  for (let i = 0; i < 200 && got.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(JSON.parse(got[0]!), { id: 1, ok: { handle: 1 } });
-  other.stdin!.end();
-  if (other.exitCode === null && other.signalCode === null) await new Promise<void>((r) => other.once("exit", () => r()));
-  assert.equal((readFileSync(lock).length), 0, "never written");
-});
-
-test("stdin writes are non-blocking, drain multi-chunk input, and kill stalled children past STILLFAIL_STDIN_MOST", { skip }, async () => {
-  const r = await ok("stdinBackpressure");
-  assert.equal(r.catOk, true, "multi-chunk write to cat drains cleanly and closes with EOF");
-  assert.equal(r.rejected, true, "writing past STILLFAIL_STDIN_MOST returns false");
-  assert.ok(r.writeMs < 2_000, `writes must not block the event loop (took ${r.writeMs}ms)`);
-  assert.ok(r.totalMs < 5_000, `stalled child must be killed promptly (took ${r.totalMs}ms)`);
-  assert.equal(r.stalledCode, null);
-  assert.equal(r.stalledSignal, "SIGKILL");
-  assert.equal(r.stalledAlive, false, "no orphan process left alive");
-  assert.equal(r.quickCode, 0);
-  assert.equal(r.quickSignal, null);
-  assert.equal(r.lateWrite, false, "exited child without end_input cleans up stdin handle");
-});
-
-test("flooding child stdout stays backpressured and respects @effect.timeout", { skip }, async () => {
-  const r = await ok("stdoutBackpressure");
-  assert.equal(r.timedOut, true, `expected timeout, got ${JSON.stringify(r)}`);
-  assert.equal(r.truncated, true, `expected truncated output, got ${JSON.stringify(r)}`);
-  assert.equal(r.keptBytes, 1048576, `expected 1 MiB kept, got ${JSON.stringify(r)}`);
-  assert.ok(r.elapsedMs >= 1200 && r.elapsedMs < 5000, `expected timeout near 1500ms, took ${r.elapsedMs}ms`);
-  assert.ok(r.rssBefore > 0, `expected rssBefore > 0, got ${r.rssBefore}`);
-  assert.ok(r.rssPeak - r.rssBefore < 128 * 1024 * 1024, `RSS grew too much: before=${r.rssBefore} peak=${r.rssPeak} after=${r.rssAfter}`);
-  assert.equal(r.alive, false, "child process group must be killed and reaped");
-});
 
 // ── run, under a launcher of the test's ──
 

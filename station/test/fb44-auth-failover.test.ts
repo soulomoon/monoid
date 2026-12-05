@@ -4,8 +4,10 @@
 // process could not open; with none left it stops once, saying so; and the pool picks none of them again.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ProfileLoginOver, RenewRefused } from "../src/accounts/console.ts";
+import { ProfileLoginOver, RenewRefused, ShareNotLent } from "../src/accounts/console.ts";
+import { pickProfile } from "../src/sessions/pool.ts";
 import { Rig, message, settle } from "./hub-fakes.ts";
+import { code } from "../src/ops/notice-code.ts";
 
 type Said = { state: string; used: number };
 
@@ -45,7 +47,7 @@ for (const how of ["refused in its turn", "refused as its process opens"] as con
       if (how === "refused as its process opens") {
         const open = r.claude.open.bind(r.claude);
         r.claude.open = async (options, events) => {
-          if (options.profile.id === "sh-revoked-2") throw new ProfileLoginOver("sh-revoked-2", "Claude sign-in expired; sign in again");
+          if (options.profile.id === "sh-revoked-2") throw new ProfileLoginOver("sh-revoked-2", code("station.claudeAuth.expiredNoRefresh"));
           return open(options, events);
         };
       }
@@ -185,7 +187,7 @@ for (const when of ["its first turn", "a move off a spent profile"] as const) {
       // (a local login, not a borrowed one: its renewal refused as the driver opens it)
       const open = r.claude.open.bind(r.claude);
       r.claude.open = async (options, events) => {
-        if (options.profile.id === "local-revoked") throw new RenewRefused(400, "Claude sign-in renewal was refused (400); sign in again");
+        if (options.profile.id === "local-revoked") throw new RenewRefused(400, code("station.claudeAuth.refreshRefused", { status: 400 }));
         return open(options, events);
       };
       const m = message();
@@ -213,3 +215,85 @@ for (const when of ["its first turn", "a move off a spent profile"] as const) {
     }
   });
 }
+
+test("borrowed profile whose host cannot lend (ShareNotLent) fails over to a healthy profile without revoking login", async () => {
+  const r = new Rig();
+  try {
+    const said: Record<string, Said> = {
+      borrowedOffline: { state: "ok", used: 0 },
+      healthy: { state: "ok", used: 40 },
+    };
+    pool(r, ["borrowedOffline", "healthy"], said);
+    const rechecked: string[] = [];
+    r.hub.accounts.setRecheck(async (id) => {
+      rechecked.push(id);
+    });
+    const open = r.claude.open.bind(r.claude);
+    r.claude.open = async (options, events) => {
+      if (options.profile.id === "borrowedOffline") {
+        // Simulates Sharing.notLent -> Accounts.markBorrowUnavailable setting check.state = "failed"
+        said.borrowedOffline!.state = "failed";
+        throw new ShareNotLent("borrowedOffline");
+      }
+      return open(options, events);
+    };
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const on = r.claude.last();
+    assert.equal(on.options.profile.id, "healthy", "session fails over to the healthy profile");
+    assert.deepEqual(rechecked, ["borrowedOffline"]);
+    assert.equal(said.borrowedOffline!.state, "failed", "marked failed, not login revoked");
+    const key = on.options.route;
+    await r.call(key, "chat_post", { to: `C1/${m.threadTs}`, text: "done", kind: "all_done", done: "Finished on healthy profile." });
+    on.complete();
+    await settle();
+    assert.equal(r.session(key).profile, "healthy");
+  } finally {
+    await r.close();
+  }
+});
+
+test("ShareNotLent stops cleanly once when no healthy fallback profile remains", async () => {
+  const r = new Rig();
+  try {
+    const said: Record<string, Said> = { borrowedOffline: { state: "ok", used: 0 } };
+    pool(r, ["borrowedOffline"], said);
+    let opens = 0;
+    r.claude.open = async () => {
+      opens++;
+      said.borrowedOffline!.state = "failed";
+      throw new ShareNotLent("borrowedOffline");
+    };
+    await r.accept(message());
+    await settle();
+    assert.equal(opens, 1, "does not retry in a loop when no fallback is available");
+  } finally {
+    await r.close();
+  }
+});
+
+test("pickProfile prefers reachable host profiles over hostUnreachable ones and falls back when all are unreachable", () => {
+  const mk = (id: string) => ({ id, runtime: "claude" as const, runtimes: ["claude" as const], models: ["claude-opus-5-5"], named: [], backgroundOnMessage: false, home: `homes/${id}`, name: id, access: { kind: "subscription" as const } });
+  const a = mk("host-down");
+  const b = mk("host-up");
+  const healths: Record<string, { check: { state: string }; quota: { state: string; windows: { label: string; usedPercent: number; resetsAt: null }[] }; hostUnreachable?: boolean }> = {
+    "host-down": { check: { state: "ok" }, quota: { state: "ok", windows: [{ label: "5h", usedPercent: 0, resetsAt: null }] }, hostUnreachable: true },
+    "host-up": { check: { state: "ok" }, quota: { state: "ok", windows: [{ label: "5h", usedPercent: 50, resetsAt: null }] }, hostUnreachable: false },
+  };
+  const signals = {
+    health: (id: string) => healths[id]!,
+    load: () => 0,
+    lastPicked: () => 0,
+    now: () => 1_000,
+  };
+  assert.equal(pickProfile([a, b], "claude-opus-5-5", signals, true).id, "host-up", "skips unreachable host even with better stale headroom");
+
+  // Even when the reachable profile has unavailable quota, prefer reachable over hostUnreachable.
+  healths["host-up"] = { check: { state: "ok" }, quota: { state: "unavailable", windows: [] }, hostUnreachable: false };
+  assert.equal(pickProfile([a, b], "claude-opus-5-5", signals, true).id, "host-up", "reachable host beats hostUnreachable even with unavailable quota");
+
+  // When all profiles are hostUnreachable, still fall back to picking one.
+  healths["host-up"] = { check: { state: "ok" }, quota: { state: "ok", windows: [{ label: "5h", usedPercent: 50, resetsAt: null }] }, hostUnreachable: true };
+  assert.equal(pickProfile([a, b], "claude-opus-5-5", signals, true).id, "host-down", "falls back when every host is unreachable");
+});

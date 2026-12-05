@@ -2,16 +2,8 @@
 // single-flight connection pool, and `serve_peer` request routing (mirrors `station/src/mesh/peer.ts`).
 
 import "base_codec"
+import "station_common"
 import "mesh_wire"
-
-pub let PEER_ANSWER_MS : Int64 = 30000.to_int64()
-pub let PEER_HEARD_MS : Int64 = 3000.to_int64()
-pub let PEER_CHECK_MS : Int64 = 2000.to_int64()
-pub let PEER_IDLE_MS : Int64 = 30000.to_int64()
-pub let PEER_SLOW_MS : Int64 = 10000.to_int64()
-pub let PEER_SLOW_PUT_MS : Int64 = 60000.to_int64()
-pub let PEER_STOPPED_CODE : Int = 1
-pub let PEER_FAILED_CODE : Int = 2
 
 pub fn is_rig_tell(method : String) -> Bool {
   method == "task.changed" || method == "rig.hello" || method == "rig.changed" ||
@@ -19,16 +11,34 @@ pub fn is_rig_tell(method : String) -> Bool {
 }
 
 pub fn heard_waiting(cloud : CloudRoster, method : String, ws : Option[String]) -> Bool {
-  if str_starts_with(method, "lock.") {
+  if station_common::str_has_prefix(method, "lock.") {
     return true
   }
   let target_ws = match ws {
     Some(w) => w
     None => {
-      match cloud.home() {
-        Some(h) => h
-        None => ""
-      }
+      cloud.home().unwrap_or("")
+    }
+  }
+  target_ws.length() > 0 && cloud.rig_in(target_ws) && (method == "rig.added" || method == "rig.proof")
+}
+
+/// Subset of `heard_waiting` allowed from an unverified control-plane peer during moved-lock bootstrap:
+/// head-only personal-log and commitment-verified body sync (no local reads, no workspace-chain writes, no fork
+/// switching), plus owner-verified `rig.added`/`rig.proof` on a rig.
+pub fn heard_bootstrap_waiting(cloud : CloudRoster, method : String, ws : Option[String]) -> Bool {
+  if method == "lock.person.kept" ||
+  method == "lock.person.heads" ||
+  method == "lock.person.offer" ||
+  method == "lock.person.put" ||
+  method == "lock.bodies.kept" ||
+  method == "lock.bodies.offer" {
+    return true
+  }
+  let target_ws = match ws {
+    Some(w) => w
+    None => {
+      cloud.home().unwrap_or("")
     }
   }
   target_ws.length() > 0 && cloud.rig_in(target_ws) && (method == "rig.added" || method == "rig.proof")
@@ -135,6 +145,52 @@ pub fn workspace_for(
   }
 }
 
+/// Resolve and authorize the workspace for an outbound peer RPC to `target` (1:1 with Node
+/// `station/src/mesh/peer.ts:443-450`):
+/// - `rig.proof` (strictly WITHOUT attached body bytes) is allowed to any rig in `rigs_named(ws)`
+///   when `workspace` is explicit and `peers_current`, so security-mode vouching can fetch its
+///   owner-signed add proof before admitting it;
+/// - `lock.*` (strictly WITHOUT attached body bytes) is allowed ONLY to a control-plane listed peer
+///   in `moved_offered[ws]` (excluding self) when `workspace` is explicit and `peers_current`;
+/// - every other method must pass `workspace_for` (admitted `peers`, vouched `rigs`, or authorized outside chat).
+pub fn outbound_workspace_for(
+  cloud : CloudRoster,
+  target : String,
+  workspace : Option[String],
+  method : String,
+  outside_reaches : Option[(String, String) -> Bool] = None,
+  has_bytes : Bool = false,
+) -> Result[String, String] {
+  if !has_bytes && method == "rig.proof" && cloud.peers_current {
+    match workspace {
+      Some(ws) => {
+        if cloud.has_rig_named(ws, target) {
+          return Ok(ws)
+        }
+      }
+      None => ()
+    }
+  }
+  if !has_bytes && station_common::str_has_prefix(method, "lock.") && cloud.peers_current && target.length() > 0 && target != cloud.station_id {
+    match workspace {
+      Some(ws) => {
+        match cloud.moved_offered.get(ws) {
+          Some(offered_peers) => {
+            for i in 0..<offered_peers.length() {
+              if offered_peers[i] == target {
+                return Ok(ws)
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  workspace_for(cloud, target, workspace, outside_reaches=outside_reaches)
+}
+
 /// Build the `peers` roster JSON view for `workspace`.
 pub fn roster_json(cloud : CloudRoster, workspace : Option[String]) -> base_codec::Json {
   let of = match workspace {
@@ -221,10 +277,7 @@ pub fn decode_peer_request(j : base_codec::Json) -> Result[PeerRequestEnvelope, 
     Some(r) => r
     None => base_codec::json_null()
   }
-  let has_bytes = match base_codec::json_get(j, "bytes") {
-    Some(base_codec::Json::Bool(true)) => true
-    _ => false
-  }
+  let has_bytes = station_common::json_bool_field(j, "bytes").unwrap_or(false)
   Ok(PeerRequestEnvelope::{ workspace: ws, request: req, has_bytes: has_bytes })
 }
 
@@ -253,15 +306,97 @@ pub fn encode_peer_answer_err(error : String, v2_bytes_alpn : Bool) -> Bytes {
   }
 }
 
+pub fn encode_peer_answer_timeout(error : String, v2_bytes_alpn : Bool) -> Bytes {
+  let obj = base_codec::json_obj([
+    ("error", base_codec::json_str(error)),
+    ("timeout", base_codec::json_bool(true)),
+  ])
+  if v2_bytes_alpn {
+    mesh_wire::encode_line(obj)
+  } else {
+    base_codec::json_stringify(obj).to_bytes()
+  }
+}
+
 // ── Incoming peer RPC router (mirrors `servePeer` authorization & dispatch) ──
 
 pub enum PeerRouteTarget {
   LockSync(String)
+  LockSyncBootstrap(String)
   WaysSync(String)
   StationMarksSync(String)
   MeshDirectory(String)
   BusLocal(String)
+  BusBootstrap(String)
   BusOutside(String)
+}
+
+/// Whether `peer` (listed by the control plane, not yet in the lock-filtered roster) may reach this station in
+/// `workspace` (or any workspace when `None`) solely to bootstrap safe-mode state (1:1 with Node `Cloud.bootstrapPeer`):
+/// - `Some("waiting")`: moved chain pinned, waiting for root log + bodies (`m.waiting` or non-removed peer in
+///   `syncing_moved_ws`), so post-move peers can send `heard_bootstrap_waiting` (`lock.person.{kept,heads,offer,put}`,
+///   `lock.bodies.{kept,offer}`, plus owner-verified `rig.added`/`rig.proof` on a rig);
+/// - `Some("rig-pinning")`: joined rig workspace awaiting its workspace lock (`unpinned`/`pending`), so workspace peers
+///   can deliver owner-verified `rig.added` and read `rig.proof`.
+pub fn bootstrap_peer(
+  cloud : CloudRoster,
+  peer : String,
+  workspace : Option[String],
+) -> Option[String] {
+  if !cloud.peers_current || peer.length() == 0 || peer == cloud.station_id {
+    return None
+  }
+  let waiting_allows = fn(m : WorkspaceMembership) -> Bool {
+    if m.waiting && (CloudRoster::has_peer(m, peer) || CloudRoster::has_unprotected(m, peer)) {
+      return true
+    }
+    match cloud.syncing_moved_ws.get(m.workspace) {
+      Some(allowed) => station_common::str_array_contains(allowed, peer)
+      None => false
+    }
+  }
+  match workspace {
+    Some(ws) => {
+      match cloud.membership(ws) {
+        Some(m) => {
+          if waiting_allows(m) {
+            return Some("waiting")
+          }
+          None
+        }
+        None => {
+          match cloud.rig_pinning_peers.get(ws) {
+            Some(peers) => {
+              if station_common::str_array_contains(peers, peer) {
+                return Some("rig-pinning")
+              }
+              None
+            }
+            None => None
+          }
+        }
+      }
+    }
+    None => {
+      for i in 0..<cloud.memberships.length() {
+        if waiting_allows(cloud.memberships[i]) {
+          return Some("waiting")
+        }
+      }
+      let keys = cloud.rig_pinning_peers.keys()
+      for ki in 0..<keys.length() {
+        match cloud.rig_pinning_peers.get(keys[ki]) {
+          Some(peers) => {
+            if station_common::str_array_contains(peers, peer) {
+              return Some("rig-pinning")
+            }
+          }
+          None => ()
+        }
+      }
+      None
+    }
+  }
 }
 
 /// Authorize and classify an incoming peer RPC envelope on `stillfail/station/1|2`.
@@ -272,10 +407,7 @@ pub fn route_incoming_peer(
   hears_outside : Bool,
   has_mesh_directory : Bool,
 ) -> Result[PeerRouteTarget, String] {
-  let method = match base_codec::json_get(env.request, "method") {
-    Some(base_codec::Json::Str(m)) => m
-    _ => ""
-  }
+  let method = station_common::json_str_field(env.request, "method").unwrap_or("")
   let local_is_rig = cloud.rig_in(env.workspace)
   let in_peers = if cloud.peers_current {
     match cloud.membership(env.workspace) {
@@ -299,6 +431,30 @@ pub fn route_incoming_peer(
     }
     None => ()
   }
+  let bootstrap = if !in_peers && cloud.peers_current {
+    bootstrap_peer(cloud, peer, Some(env.workspace))
+  } else {
+    None
+  }
+  match bootstrap {
+    Some(kind) => {
+      if kind == "waiting" {
+        if !heard_bootstrap_waiting(cloud, method, Some(env.workspace)) {
+          return Err(NOT_GIVEN)
+        }
+        if station_common::str_has_prefix(method, "lock.") {
+          return Ok(PeerRouteTarget::LockSyncBootstrap(env.workspace))
+        }
+        return Ok(PeerRouteTarget::BusBootstrap(env.workspace))
+      } else {
+        if method != "rig.added" && method != "rig.proof" {
+          return Err(NOT_GIVEN)
+        }
+        return Ok(PeerRouteTarget::BusBootstrap(env.workspace))
+      }
+    }
+    None => ()
+  }
   let any_rig = cloud.peers_current && (cloud.rig_of(peer, None) is Some(_))
   if !in_peers && any_rig && !hears_outside {
     return Err("a rig asks nothing of a station")
@@ -308,10 +464,7 @@ pub fn route_incoming_peer(
     Err(_) => false
   }
   if in_peers || (is_ours && !hears_outside) {
-    match member(cloud, peer, Some(env.workspace)) {
-      Ok(_) => ()
-      Err(e) => return Err(e)
-    }
+    let _ = member(cloud, peer, Some(env.workspace))?
     let waiting_ws : Option[String] = match cloud.home() {
       Some(h) => if env.workspace == h { None } else { Some(env.workspace) }
       None => Some(env.workspace)
@@ -319,13 +472,13 @@ pub fn route_incoming_peer(
     if cloud.is_waiting(waiting_ws) && !heard_waiting(cloud, method, Some(env.workspace)) {
       return Err(NOT_GIVEN)
     }
-    if str_starts_with(method, "lock.") {
+    if station_common::str_has_prefix(method, "lock.") {
       return Ok(PeerRouteTarget::LockSync(env.workspace))
     }
-    if str_starts_with(method, "ways.") {
+    if station_common::str_has_prefix(method, "ways.") {
       return Ok(PeerRouteTarget::WaysSync(env.workspace))
     }
-    if !local_is_rig && str_starts_with(method, "stationMarks.") {
+    if !local_is_rig && station_common::str_has_prefix(method, "stationMarks.") {
       return Ok(PeerRouteTarget::StationMarksSync(env.workspace))
     }
     if !local_is_rig && has_mesh_directory &&
@@ -362,89 +515,3 @@ pub fn route_incoming_peer(
 }
 
 // ── Single-flight peer connection pool state (zero RC cycles) ──
-
-pub struct PooledPeerConn {
-  pub conn_id : Int64
-  pub alpn : String
-  pub via_relay : Option[String]
-  pub rtt_ms : Double
-  pub closed : Bool
-}
-
-pub struct PeerPool {
-  mut conns : Map[String, PooledPeerConn]
-  mut dialing_waiters : Map[String, Int]
-}
-
-pub fn PeerPool::new() -> PeerPool {
-  PeerPool::{ conns: Map::new(), dialing_waiters: Map::new() }
-}
-
-pub fn PeerPool::get_open(self : PeerPool, peer : String) -> Option[PooledPeerConn] {
-  match self.conns.get(peer) {
-    Some(c) => if c.closed { None } else { Some(c) }
-    None => None
-  }
-}
-
-pub fn PeerPool::put(self : PeerPool, peer : String, conn : PooledPeerConn) -> Unit {
-  self.conns.set(peer, conn)
-  self.dialing_waiters.remove(peer)
-}
-
-pub fn PeerPool::drop(self : PeerPool, peer : String) -> Option[Int64] {
-  match self.conns.get(peer) {
-    Some(c) => {
-      self.conns.remove(peer)
-      Some(c.conn_id)
-    }
-    None => None
-  }
-}
-
-/// Register a waiter on a single-flight dial to `peer`. Returns `true` if caller should initiate dial.
-pub fn PeerPool::begin_dial_wait(self : PeerPool, peer : String) -> Bool {
-  match self.dialing_waiters.get(peer) {
-    Some(n) => {
-      self.dialing_waiters.set(peer, n + 1)
-      false
-    }
-    None => {
-      self.dialing_waiters.set(peer, 1)
-      true
-    }
-  }
-}
-
-/// Release a dial waiter. Returns `true` when the last waiter left (caller should cancel dial).
-pub fn PeerPool::leave_dial_wait(self : PeerPool, peer : String) -> Bool {
-  match self.dialing_waiters.get(peer) {
-    None => false
-    Some(n) => {
-      if n <= 1 {
-        self.dialing_waiters.remove(peer)
-        true
-      } else {
-        self.dialing_waiters.set(peer, n - 1)
-        false
-      }
-    }
-  }
-}
-
-pub fn PeerPool::rtts(self : PeerPool) -> Array[Rtt] {
-  let out : Array[Rtt] = []
-  let keys = self.conns.keys()
-  for i in 0..<keys.length() {
-    let k = keys[i]
-    match self.conns.get(k) {
-      Some(c) => {
-        if !c.closed && c.rtt_ms > 0.0 {
-          out.push(Rtt::{ key: k, ms: c.rtt_ms })
-        }
-      }
-      None => ()
-    }
-  }
-  out
-}

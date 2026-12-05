@@ -120,6 +120,8 @@ fn Mesh::tell_health(self : Mesh, place : Place) -> Unit {
   }
 }
 
+pub let wake_probe_head_start_ms : Int = 200
+
 struct Race {
   old : Link
   mut fiber : Option[effect::Fiber[Unit]]
@@ -127,6 +129,9 @@ struct Race {
   mut next : Option[Link]
   mut probing : Bool
   missed : Bool
+  // begun by a wake (`#race`'s `wakeTriggered`): its dial hedged as a wake-triggered one, away from the old link's relay
+  wake : Bool
+  probe_head_start_ms : Int
   span : Span
 }
 
@@ -145,6 +150,11 @@ enum Grace {
   OldAnswered
   SwitchNow
   CandidateGone
+}
+
+enum HeadStart {
+  OldAnswered
+  DialNow
 }
 
 fn Mesh::suspect(self : Mesh, place : Place, opening : Opening, link : Link) -> Unit {
@@ -170,7 +180,15 @@ fn Mesh::suspect(self : Mesh, place : Place, opening : Opening, link : Link) -> 
   self.begin_race(place, opening, link, true)
 }
 
-fn Mesh::begin_race(self : Mesh, place : Place, opening : Opening, link : Link, missed : Bool) -> Unit {
+fn Mesh::begin_race(
+  self : Mesh,
+  place : Place,
+  opening : Opening,
+  link : Link,
+  missed : Bool,
+  wake : Bool = false,
+  probe_head_start_ms : Int = 0,
+) -> Unit {
   let race = Race::{
     old: link,
     fiber: None,
@@ -178,6 +196,8 @@ fn Mesh::begin_race(self : Mesh, place : Place, opening : Opening, link : Link, 
     next: None,
     probing: true,
     missed: missed,
+    wake: wake,
+    probe_head_start_ms: probe_head_start_ms,
     span: self.span("mesh.race", place.peer),
   }
   self.racing.set(place.map_key(), race)
@@ -196,63 +216,53 @@ fn Mesh::race_k(
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
   let old = race.old
+  let endpoint = self.endpoint
+  let wake_gen = self.woke.gen
+  let main_timed_out = [false]
   let before = old.control.answers
   let recovered = fn() -> Bool { race.missed && old.usable() && old.control.answers > before }
   let dialled : effect::Deferred[Option[Link]] = effect::Deferred::new()
-  race.dial = Some(
-    self.fibers.fork_named("mesh race dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      let tp = match race.span.traceparent {
-        Some(s) => s
-        None => ""
-      }
-      self.dial_all_k(
-        place,
-        old.credentials,
-        false,
-        fn(ex : effect::Exit[Link]) -> Unit {
-          match ex {
-            effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-            effect::Exit::Succeeded(link) => {
-              race.next = Some(link)
-              let _ = dialled.succeed(Some(link))
-              fk(effect::Exit::Succeeded(()))
+  let start_dial = fn() -> Unit {
+    race.dial = Some(
+      self.fibers.fork_named("mesh race dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        let tp = match race.span.traceparent {
+          Some(s) => s
+          None => ""
+        }
+        self.dial_all_k(
+          place,
+          old.credentials,
+          false,
+          fn(ex : effect::Exit[Link]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+              effect::Exit::Succeeded(link) => {
+                race.next = Some(link)
+                let _ = dialled.succeed(Some(link))
+                fk(effect::Exit::Succeeded(()))
+              }
+              effect::Exit::Failed(e) => {
+                main_timed_out[0] = match opening_timeout_of(e) {
+                  Some(connected) => !connected
+                  None => false
+                }
+                let _ = dialled.succeed(None)
+                fk(effect::Exit::Succeeded(()))
+              }
             }
-            effect::Exit::Failed(_) => {
-              let _ = dialled.succeed(None)
-              fk(effect::Exit::Succeeded(()))
-            }
-          }
-        },
-        traceparent=tp,
-      )
-    }),
-  )
+          },
+          traceparent=tp,
+          wake=race.wake,
+          suspect=suspect_of(old),
+        )
+      }),
+    )
+  }
   let answered : effect::Deferred[Bool] = effect::Deferred::new()
   let _ = self.fibers.fork_named("mesh probe", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    old.lock.with_permit_k(
-      fn(pk : (effect::Exit[Bool]) -> Unit) -> Unit {
-        if !race.probing {
-          pk(effect::Exit::Succeeded(false))
-          return
-        }
-        old.control.send_k(old.credential, fn(sex : effect::Exit[Unit]) -> Unit {
-          match sex {
-            effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => pk(effect::Exit::Failed(e))
-            effect::Exit::Succeeded(_) =>
-            old.control.answer_k(fn(aex : effect::Exit[base_codec::Json]) -> Unit {
-              match aex {
-                effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
-                effect::Exit::Failed(e) => pk(effect::Exit::Failed(e))
-                effect::Exit::Succeeded(_) => {
-                  old.control.noted()
-                  pk(effect::Exit::Succeeded(true))
-                }
-              }
-            })
-          }
-        })
-      },
+    link_answers_k(
+      old,
+      fn() -> Bool { race.probing },
       fn(ex : effect::Exit[Bool]) -> Unit {
         match ex {
           effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
@@ -300,7 +310,17 @@ fn Mesh::race_k(
       Won::Neither => "neither"
       Won::New(_) => "new"
     }
+    let pinned = match won {
+      Won::New(next) => next.pin.is_some()
+      _ => old.pin.is_some()
+    }
     own("race", SpanValue::Str(label))
+    own("pinned", SpanValue::Flag(pinned))
+    own("main_timed_out", SpanValue::Flag(main_timed_out[0]))
+    own("wake", SpanValue::Flag(race.wake))
+    if label != "old" && main_timed_out[0] && self.woke.gen == wake_gen && base_codec::json_eq(endpoint, self.endpoint) {
+      self.stuck = true
+    }
     end()
     match won {
       Won::Old => race.let_go()
@@ -323,138 +343,129 @@ fn Mesh::race_k(
     self.eased()
     k(effect::Exit::Succeeded(()))
   }
-  effect::race_first_k(
-    fn(rk : (effect::Exit[First]) -> Unit) -> Unit {
-      probed.wait_k(fn(ex : effect::Exit[Bool]) -> Unit {
-        match ex {
-          effect::Exit::Succeeded(b) => rk(effect::Exit::Succeeded(First::Probed(b)))
-          effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
-          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
-        }
-      })
-    },
-    fn(rk : (effect::Exit[First]) -> Unit) -> Unit {
-      dialled.wait_k(fn(ex : effect::Exit[Option[Link]]) -> Unit {
-        match ex {
-          effect::Exit::Succeeded(l) => rk(effect::Exit::Succeeded(First::Dialled(l)))
-          effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
-          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
-        }
-      })
-    },
-    fn(fex : effect::Exit[First]) -> Unit {
-      match fex {
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-        effect::Exit::Succeeded(first) =>
-        match first {
-          First::Probed(true) => finish_won(Won::Old)
-          First::Probed(false) =>
-          dialled.wait_k(fn(dex : effect::Exit[Option[Link]]) -> Unit {
-            match dex {
-              effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(Some(link)) => finish_won(if recovered() { Won::Old } else { Won::New(link) })
-              effect::Exit::Succeeded(None) => finish_won(if recovered() { Won::Old } else { Won::Neither })
-            }
-          })
-          First::Dialled(None) =>
-          probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
-            match pex {
-              effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(ok) => finish_won(if ok || recovered() { Won::Old } else { Won::Neither })
-            }
-          })
-          First::Dialled(Some(link)) =>
-          if recovered() {
-            finish_won(Won::Old)
-          } else if !race.missed || !old.usable() {
-            finish_won(Won::New(link))
-          } else {
-            effect::race_first_k(
-              fn(gk : (effect::Exit[Grace]) -> Unit) -> Unit {
-                probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
-                  match pex {
-                    effect::Exit::Interrupted => gk(effect::Exit::Interrupted)
-                    effect::Exit::Failed(e) => gk(effect::Exit::Failed(e))
-                    effect::Exit::Succeeded(ok) =>
-                    gk(effect::Exit::Succeeded(if ok || recovered() { Grace::OldAnswered } else { Grace::SwitchNow }))
-                  }
-                })
-              },
-              fn(gk : (effect::Exit[Grace]) -> Unit) -> Unit {
-                effect::race_first_k(
-                  fn(gk2 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                    old.control.next_answer_k(before, fn(nex : effect::Exit[Unit]) -> Unit {
-                      match nex {
-                        effect::Exit::Interrupted => gk2(effect::Exit::Interrupted)
-                        effect::Exit::Failed(e) => gk2(effect::Exit::Failed(e))
-                        effect::Exit::Succeeded(_) => gk2(effect::Exit::Succeeded(Grace::OldAnswered))
-                      }
-                    })
-                  },
-                  fn(gk2 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                    effect::race_first_k(
-                      fn(gk3 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                        old.gone.wait_k(fn(gex : effect::Exit[Closed]) -> Unit {
-                          match gex {
-                            effect::Exit::Interrupted => gk3(effect::Exit::Interrupted)
-                            _ => gk3(effect::Exit::Succeeded(Grace::SwitchNow))
-                          }
-                        })
-                      },
-                      fn(gk3 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                        effect::race_first_k(
-                          fn(gk4 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                            link.gone.wait_k(fn(gex : effect::Exit[Closed]) -> Unit {
-                              match gex {
-                                effect::Exit::Interrupted => gk4(effect::Exit::Interrupted)
-                                _ => gk4(effect::Exit::Succeeded(Grace::CandidateGone))
-                              }
-                            })
-                          },
-                          fn(gk4 : (effect::Exit[Grace]) -> Unit) -> Unit {
-                            effect::sleep_k(race_grace_ms, fn(sex : effect::Exit[Unit]) -> Unit {
-                              match sex {
-                                effect::Exit::Interrupted => gk4(effect::Exit::Interrupted)
-                                _ => gk4(effect::Exit::Succeeded(Grace::SwitchNow))
-                              }
-                            })
-                          },
-                          gk3,
-                        )
-                      },
-                      gk2,
-                    )
-                  },
-                  gk,
-                )
-              },
-              fn(gex : effect::Exit[Grace]) -> Unit {
-                match gex {
-                  effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-                  effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-                  effect::Exit::Succeeded(Grace::OldAnswered) =>
-                  if old.usable() {
-                    finish_won(Won::Old)
-                  } else if link.usable() {
-                    finish_won(Won::New(link))
-                  } else {
-                    finish_won(Won::Neither)
-                  }
-                  effect::Exit::Succeeded(Grace::CandidateGone) =>
+  let run_race = fn() -> Unit {
+    start_dial()
+    effect::race_first_k(
+      fn(rk : (effect::Exit[First]) -> Unit) -> Unit {
+        probed.wait_k(fn(ex : effect::Exit[Bool]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(b) => rk(effect::Exit::Succeeded(First::Probed(b)))
+            effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          }
+        })
+      },
+      fn(rk : (effect::Exit[First]) -> Unit) -> Unit {
+        dialled.wait_k(fn(ex : effect::Exit[Option[Link]]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(l) => rk(effect::Exit::Succeeded(First::Dialled(l)))
+            effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          }
+        })
+      },
+      fn(fex : effect::Exit[First]) -> Unit {
+        match fex {
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Succeeded(first) =>
+          match first {
+            First::Probed(true) => finish_won(Won::Old)
+            First::Probed(false) =>
+            dialled.wait_k(fn(dex : effect::Exit[Option[Link]]) -> Unit {
+              match dex {
+                effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(Some(link)) => finish_won(if recovered() { Won::Old } else { Won::New(link) })
+                effect::Exit::Succeeded(None) => finish_won(if recovered() { Won::Old } else { Won::Neither })
+              }
+            })
+            First::Dialled(None) =>
+            probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
+              match pex {
+                effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(ok) => finish_won(if ok || recovered() { Won::Old } else { Won::Neither })
+              }
+            })
+            First::Dialled(Some(link)) =>
+            if recovered() {
+              finish_won(Won::Old)
+            } else if !race.missed || !old.usable() {
+              finish_won(Won::New(link))
+            } else {
+              effect::race_first_k(
+                fn(gk : (effect::Exit[Grace]) -> Unit) -> Unit {
                   probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
                     match pex {
-                      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-                      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-                      effect::Exit::Succeeded(ok) => finish_won(if ok || recovered() { Won::Old } else { Won::Neither })
+                      effect::Exit::Interrupted => gk(effect::Exit::Interrupted)
+                      effect::Exit::Failed(e) => gk(effect::Exit::Failed(e))
+                      effect::Exit::Succeeded(ok) =>
+                      gk(effect::Exit::Succeeded(if ok || recovered() { Grace::OldAnswered } else { Grace::SwitchNow }))
                     }
                   })
-                  effect::Exit::Succeeded(Grace::SwitchNow) =>
-                  if link.usable() {
-                    finish_won(Won::New(link))
-                  } else {
+                },
+                fn(gk : (effect::Exit[Grace]) -> Unit) -> Unit {
+                  effect::race_first_k(
+                    fn(gk2 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                      old.control.next_answer_k(before, fn(nex : effect::Exit[Unit]) -> Unit {
+                        match nex {
+                          effect::Exit::Interrupted => gk2(effect::Exit::Interrupted)
+                          effect::Exit::Failed(e) => gk2(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(_) => gk2(effect::Exit::Succeeded(Grace::OldAnswered))
+                        }
+                      })
+                    },
+                    fn(gk2 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                      effect::race_first_k(
+                        fn(gk3 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                          old.gone.wait_k(fn(gex : effect::Exit[Closed]) -> Unit {
+                            match gex {
+                              effect::Exit::Interrupted => gk3(effect::Exit::Interrupted)
+                              _ => gk3(effect::Exit::Succeeded(Grace::SwitchNow))
+                            }
+                          })
+                        },
+                        fn(gk3 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                          effect::race_first_k(
+                            fn(gk4 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                              link.gone.wait_k(fn(gex : effect::Exit[Closed]) -> Unit {
+                                match gex {
+                                  effect::Exit::Interrupted => gk4(effect::Exit::Interrupted)
+                                  _ => gk4(effect::Exit::Succeeded(Grace::CandidateGone))
+                                }
+                              })
+                            },
+                            fn(gk4 : (effect::Exit[Grace]) -> Unit) -> Unit {
+                              effect::sleep_k(race_grace_ms, fn(sex : effect::Exit[Unit]) -> Unit {
+                                match sex {
+                                  effect::Exit::Interrupted => gk4(effect::Exit::Interrupted)
+                                  _ => gk4(effect::Exit::Succeeded(Grace::SwitchNow))
+                                }
+                              })
+                            },
+                            gk3,
+                          )
+                        },
+                        gk2,
+                      )
+                    },
+                    gk,
+                  )
+                },
+                fn(gex : effect::Exit[Grace]) -> Unit {
+                  match gex {
+                    effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                    effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                    effect::Exit::Succeeded(Grace::OldAnswered) =>
+                    if old.usable() {
+                      finish_won(Won::Old)
+                    } else if link.usable() {
+                      finish_won(Won::New(link))
+                    } else {
+                      finish_won(Won::Neither)
+                    }
+                    effect::Exit::Succeeded(Grace::CandidateGone) =>
                     probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
                       match pex {
                         effect::Exit::Interrupted => k(effect::Exit::Interrupted)
@@ -462,15 +473,101 @@ fn Mesh::race_k(
                         effect::Exit::Succeeded(ok) => finish_won(if ok || recovered() { Won::Old } else { Won::Neither })
                       }
                     })
+                    effect::Exit::Succeeded(Grace::SwitchNow) =>
+                    if link.usable() {
+                      finish_won(Won::New(link))
+                    } else {
+                      probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
+                        match pex {
+                          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(ok) => finish_won(if ok || recovered() { Won::Old } else { Won::Neither })
+                        }
+                      })
+                    }
                   }
-                }
-              },
-            )
+                },
+              )
+            }
           }
         }
-      }
-    },
-  )
+      },
+    )
+  }
+  if race.probe_head_start_ms > 0 && old.usable() {
+    effect::race_first_k(
+      fn(hk : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+        probed.wait_k(fn(pex : effect::Exit[Bool]) -> Unit {
+          match pex {
+            effect::Exit::Interrupted => hk(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => hk(effect::Exit::Failed(e))
+            effect::Exit::Succeeded(ok) =>
+            hk(effect::Exit::Succeeded(if ok || (old.usable() && old.control.answers > before) { HeadStart::OldAnswered } else { HeadStart::DialNow }))
+          }
+        })
+      },
+      fn(hk : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+        effect::race_first_k(
+          fn(hk2 : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+            old.control.next_answer_k(before, fn(nex : effect::Exit[Unit]) -> Unit {
+              match nex {
+                effect::Exit::Interrupted => hk2(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => hk2(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(_) => hk2(effect::Exit::Succeeded(HeadStart::OldAnswered))
+              }
+            })
+          },
+          fn(hk2 : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+            effect::race_first_k(
+              fn(hk3 : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+                old.gone.wait_k(fn(gex : effect::Exit[Closed]) -> Unit {
+                  match gex {
+                    effect::Exit::Interrupted => hk3(effect::Exit::Interrupted)
+                    _ => hk3(effect::Exit::Succeeded(HeadStart::DialNow))
+                  }
+                })
+              },
+              fn(hk3 : (effect::Exit[HeadStart]) -> Unit) -> Unit {
+                effect::sleep_k(race.probe_head_start_ms, fn(sex : effect::Exit[Unit]) -> Unit {
+                  match sex {
+                    effect::Exit::Interrupted => hk3(effect::Exit::Interrupted)
+                    _ => hk3(effect::Exit::Succeeded(HeadStart::DialNow))
+                  }
+                })
+              },
+              hk2,
+            )
+          },
+          hk,
+        )
+      },
+      fn(hex : effect::Exit[HeadStart]) -> Unit {
+        match hex {
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Succeeded(HeadStart::OldAnswered) =>
+          if old.usable() {
+            finish_won(Won::Old)
+          } else {
+            run_race()
+          }
+          effect::Exit::Succeeded(HeadStart::DialNow) => {
+            let still_cur = !self.closed && match self.links.get(place.map_key()) {
+              Some(cur) => cur.uid == opening.uid
+              None => false
+            }
+            if still_cur {
+              run_race()
+            } else {
+              finish_won(Won::Old)
+            }
+          }
+        }
+      },
+    )
+  } else {
+    run_race()
+  }
 }
 
 fn Race::let_go(self : Race) -> Unit {
@@ -510,8 +607,9 @@ fn Mesh::switch(self : Mesh, place : Place, opening : Opening, old : Link, next 
     Some(cur) => cur.uid == opening.uid
     None => false
   }
-  if self.closed || !still {
+  if self.closed || !still || self.way_off(place, next) {
     next.close()
+    self.release_pinned()
     return
   }
   let taken = Opening::new(place, next.credentials, false)

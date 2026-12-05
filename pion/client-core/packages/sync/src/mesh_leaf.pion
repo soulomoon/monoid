@@ -1,0 +1,612 @@
+// A leaf scope learnt from a station that admitted this device (`client/core-ts/src/station/mesh-leaf.ts`
+// `LeafLinks`): each workspace's stations behind one that admitted this device are reached through its authenticated
+// inner route (`/admin/api/mesh/leaf`). That station's stream (`GET /events`) pushes the workspace's policy as it
+// changes; only a target actually dialled gets an attachment (`POST`), coalesced per target and taken up by the
+// endpoint (`iroh.meshConfigure`, `iroh.meshUseLeaf`, `iroh.meshDetachLeaf`, `iroh.meshRemove`). One link at a time
+// owns a workspace's ingress; another waits and takes over as it goes, stalls or retires (`linked`), and a dial in the
+// active policy lane waits for that handover rather than going unscoped (`prepare`). Every step is a call of its own
+// over the slot's state, never a closure kept where it reads itself back.
+
+import "base_codec"
+import "effect"
+import "mesh"
+import "shell"
+
+pub let LEAF_LIMIT : Int = 1048576
+pub let ATTACH_TIMEOUT_MS : Int = 2500
+pub let FOLLOW_INIT_TIMEOUT_MS : Int = 2500
+pub let MAX_FOLLOW_INIT_FAILURES : Int = 2
+/// How long a failed policy stream waits before it is opened again on the same link (`Schedule.spaced("2 seconds")`).
+pub let LEAF_RETRY_MS : Int = 2000
+
+fn leaf_error(message : String) -> effect::EffectError {
+  mesh::MeshError::new("mesh", message, "").to_effect_error()
+}
+
+/// A link owning a workspace's ingress (`State`).
+struct LeafState {
+  link : mesh::Link
+  endpoint : base_codec::Json
+  mut config : Option[base_codec::Json]
+  done : effect::Deferred[Unit]
+  abort : effect::Deferred[Unit]
+  mut aborted : Bool
+  mut stalled : Bool
+  started_at : Int64
+  gen : Int
+}
+
+/// What a POST of a target came to: its scope attached, or to be asked again (`"retry"`).
+pub enum PostEnd {
+  Scope(String)
+  Retry
+}
+
+struct InFlightPost {
+  uid : Int
+  epoch : Int
+  done : effect::Deferred[PostEnd]
+}
+
+struct PostJob {
+  entry : InFlightPost
+  epoch : Int
+  epoch_abort : effect::Deferred[Unit]
+  sc : String
+  descriptor : base_codec::Json
+}
+
+struct HandoverPolicy {
+  sc : String
+  policy : base_codec::Json
+  targets : Array[String]
+}
+
+struct PendingDetach {
+  sc : String
+  target : String
+  attachment_id : base_codec::Json
+}
+
+struct LeafSlot {
+  uid : Int
+  endpoint : base_codec::Json
+  workspace : String
+  lock : effect::Semaphore
+  mut lock_holder : String
+  mut owner : Option[LeafState]
+  mut owner_gen : Int
+  mut config_epoch : Int
+  mut epoch_abort : effect::Deferred[Unit]
+  in_flight : Map[String, InFlightPost]
+  mut waiters : Int
+  mut active_links : Int
+  mut removing : Option[effect::Deferred[Unit]]
+  // which removal `removing` is (`removing === done`)
+  mut removing_n : Int
+  mut owner_changed : effect::Deferred[Unit]
+  mut sc : Option[String]
+  mut descriptor : Option[base_codec::Json]
+  attachments : Map[String, base_codec::Json]
+  pending_detach : Map[String, PendingDetach]
+  mut handover_policy : Option[HandoverPolicy]
+}
+
+/// The leaf links of the session's mesh, by endpoint and workspace.
+pub struct LeafLinks {
+  sh : shell::Shell
+  slots : Map[String, Map[String, LeafSlot]]
+  /// The build every request says (`BUILD_HEADER`, `ownBuild()` else `0.1.0`).
+  mut build : String
+  mut uids : Int
+}
+
+pub fn LeafLinks::new(sh : shell::Shell) -> LeafLinks {
+  LeafLinks::{ sh, slots: Map::new(), build: "", uids: 0 }
+}
+
+pub fn LeafLinks::set_build(self : LeafLinks, build : String) -> Unit {
+  self.build = build
+}
+
+/// The workspaces of `endpoint` a slot is kept for (tests).
+pub fn LeafLinks::workspaces(self : LeafLinks, endpoint : base_codec::Json) -> Array[String] {
+  match self.slots.get(base_codec::json_stringify(endpoint)) {
+    Some(m) => m.keys()
+    None => []
+  }
+}
+
+/// What the slot of `endpoint` and `workspace` holds now (tests): its scope, its attachments' targets, its owner's
+/// link (uid), its links following, and the targets of its handover lane.
+pub fn LeafLinks::peek(self : LeafLinks, endpoint : base_codec::Json, workspace : String) -> Option[(Option[String], Array[String], Option[Int], Int, Array[String])] {
+  match self.slot_of(endpoint, workspace, false) {
+    Some(s) => {
+      let owner = match s.owner {
+        Some(o) => Some(o.link.uid)
+        None => None
+      }
+      let lane = match s.handover_policy {
+        Some(h) => h.targets
+        None => []
+      }
+      Some((s.sc, s.attachments.keys(), owner, s.active_links, lane))
+    }
+    None => None
+  }
+}
+
+fn LeafLinks::slot_of(self : LeafLinks, endpoint : base_codec::Json, workspace : String, create : Bool) -> Option[LeafSlot] {
+  let ek = base_codec::json_stringify(endpoint)
+  let by_ws = match self.slots.get(ek) {
+    Some(m) => m
+    None => {
+      if !create {
+        return None
+      }
+      let m : Map[String, LeafSlot] = Map::new()
+      self.slots.set(ek, m)
+      m
+    }
+  }
+  match by_ws.get(workspace) {
+    Some(s) => Some(s)
+    None => {
+      if !create {
+        return None
+      }
+      self.uids += 1
+      let s = LeafSlot::{
+        uid: self.uids,
+        endpoint,
+        workspace,
+        lock: effect::Semaphore::new(1),
+        lock_holder: "",
+        owner: None,
+        owner_gen: 0,
+        config_epoch: 0,
+        epoch_abort: effect::Deferred::new(),
+        in_flight: Map::new(),
+        waiters: 0,
+        active_links: 0,
+        removing: None,
+        removing_n: 0,
+        owner_changed: effect::Deferred::new(),
+        sc: None,
+        descriptor: None,
+        attachments: Map::new(),
+        pending_detach: Map::new(),
+        handover_policy: None,
+      }
+      by_ws.set(workspace, s)
+      Some(s)
+    }
+  }
+}
+
+// ── what a config says ──
+
+fn leaf_bytes_hex(j : Option[base_codec::Json]) -> String {
+  match j {
+    Some(base_codec::Json::Arr(xs)) => {
+      let b = Bytes::new(xs.length())
+      for i in 0..<xs.length() {
+        match xs[i] {
+          base_codec::Json::Num(n, _) => b[i] = (n.to_int() & 255).to_byte()
+          _ => ()
+        }
+      }
+      base_codec::hex_encode(b)
+    }
+    _ => ""
+  }
+}
+
+fn leaf_same_bytes(a : Option[base_codec::Json], b : Option[base_codec::Json]) -> Bool {
+  match (a, b) {
+    (Some(base_codec::Json::Arr(xs)), Some(base_codec::Json::Arr(ys))) => {
+      if xs.length() != ys.length() {
+        return false
+      }
+      for i in 0..<xs.length() {
+        if !base_codec::json_eq(xs[i], ys[i]) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn leaf_binding(peer : base_codec::Json) -> Option[base_codec::Json] {
+  base_codec::json_get(peer, "binding")
+}
+
+fn leaf_field(j : Option[base_codec::Json], k : String) -> Option[base_codec::Json] {
+  match j {
+    Some(x) => base_codec::json_get(x, k)
+    None => None
+  }
+}
+
+fn leaf_truthy(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Bool(b)) => b
+    Some(base_codec::Json::Num(n, _)) => n != 0.0 && !n.is_nan()
+    Some(base_codec::Json::Str(s)) => s.length() > 0
+    Some(base_codec::Json::Arr(_)) | Some(base_codec::Json::Obj(_)) => true
+    _ => false
+  }
+}
+
+fn leaf_peers(config : base_codec::Json) -> Array[base_codec::Json] {
+  match base_codec::json_get(config, "peers") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+}
+
+fn leaf_scope_of(config : base_codec::Json) -> String {
+  match base_codec::json_get(config, "scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// The peer of `config` whose endpoint is `id` (hex), its binding.
+fn leaf_peer_binding(config : base_codec::Json, id : String) -> Option[base_codec::Json] {
+  let ps = leaf_peers(config)
+  for i in 0..<ps.length() {
+    let b = leaf_binding(ps[i])
+    if leaf_bytes_hex(leaf_field(b, "endpoint")) == id {
+      return b
+    }
+  }
+  None
+}
+
+fn leaf_hex_is(s : String, lower_only : Bool) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (!lower_only && c >= 65 && c <= 70)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn leaf_byte_array_32(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Arr(xs)) => {
+      if xs.length() != 32 {
+        return false
+      }
+      for x in xs {
+        match x {
+          base_codec::Json::Num(n, _) => if n.is_nan() || n != n.floor() || n < 0.0 || n > 255.0 { return false }
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Why a config line is refused (`#follow`'s checks before `prepare` reads its peers' keys; the endpoint still checks
+/// signatures and policy before any route), else none.
+pub fn leaf_config_refusal(config : base_codec::Json) -> Option[String] {
+  let invalid = Some("invalid leaf config")
+  match config {
+    base_codec::Json::Obj(_) => ()
+    _ => return invalid
+  }
+  match base_codec::json_get(config, "scope") {
+    Some(base_codec::Json::Str(s)) => if !leaf_hex_is(s, false) { return invalid }
+    _ => return invalid
+  }
+  match base_codec::json_get(config, "peers") {
+    Some(base_codec::Json::Arr(ps)) => {
+      if ps.length() >= 256 {
+        return invalid
+      }
+      for p in ps {
+        let b = leaf_binding(p)
+        if !leaf_byte_array_32(leaf_field(b, "endpoint")) || !leaf_byte_array_32(leaf_field(b, "policy")) {
+          return invalid
+        }
+      }
+    }
+    _ => return invalid
+  }
+  match base_codec::json_get(config, "relayUrls") {
+    Some(base_codec::Json::Arr(us)) => {
+      if us.length() > 32 {
+        return invalid
+      }
+      for u in us {
+        match u {
+          base_codec::Json::Str(_) => ()
+          _ => return invalid
+        }
+      }
+    }
+    _ => return invalid
+  }
+  match base_codec::json_get(config, "stations") {
+    None => ()
+    Some(base_codec::Json::Arr(ns)) => {
+      if ns.length() > 256 {
+        return Some("invalid leaf station roster")
+      }
+      for n in ns {
+        match n {
+          base_codec::Json::Str(s) => if !leaf_hex_is(s, true) { return Some("invalid leaf station roster") }
+          _ => return Some("invalid leaf station roster")
+        }
+      }
+    }
+    Some(_) => return Some("invalid leaf station roster")
+  }
+  None
+}
+
+/// The config as the endpoint is given it (`{...config, transit: false}`).
+fn leaf_untransited(config : base_codec::Json) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  match config {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if f.0 != "transit" {
+          out.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  out.push(("transit", base_codec::json_bool(false)))
+  base_codec::json_obj(out)
+}
+
+/// The targets in the policy lane `ingress` issues, kept for a handover (`activePolicyTargets`).
+fn leaf_policy_targets(config : base_codec::Json, ingress : String, descriptor : Option[base_codec::Json]) -> Option[HandoverPolicy] {
+  let issuer = leaf_peer_binding(config, ingress)
+  if !leaf_truthy(leaf_field(issuer, "transit")) {
+    return None
+  }
+  let policy = match leaf_field(leaf_field(descriptor, "binding"), "policy") {
+    Some(p) => p
+    None =>
+    match leaf_field(issuer, "policy") {
+      Some(p) => p
+      None => return None
+    }
+  }
+  if !leaf_same_bytes(leaf_field(issuer, "policy"), Some(policy)) {
+    return None
+  }
+  let targets : Array[String] = []
+  let ps = leaf_peers(config)
+  for i in 0..<ps.length() {
+    let b = leaf_binding(ps[i])
+    if leaf_same_bytes(leaf_field(b, "policy"), Some(policy)) {
+      targets.push(leaf_bytes_hex(leaf_field(b, "endpoint")))
+    }
+  }
+  Some(HandoverPolicy::{ sc: leaf_scope_of(config), policy, targets })
+}
+
+fn leaf_detach_key(sc : String, id : Option[base_codec::Json]) -> String {
+  sc + ":" + leaf_bytes_hex(id)
+}
+
+// ── the slot's moves ──
+
+fn abort_state(state : LeafState) -> Unit {
+  if state.aborted {
+    return
+  }
+  state.aborted = true
+  let _ = state.abort.succeed(())
+}
+
+fn notify_slot(slot : LeafSlot) -> Unit {
+  let prev = slot.owner_changed
+  slot.owner_changed = effect::Deferred::new()
+  let _ = prev.succeed(())
+}
+
+fn advance_epoch(slot : LeafSlot) -> Unit {
+  slot.config_epoch += 1
+  let prev = slot.epoch_abort
+  slot.epoch_abort = effect::Deferred::new()
+  let _ = prev.succeed(())
+  let keys = slot.in_flight.keys()
+  for i in 0..<keys.length() {
+    match slot.in_flight.get(keys[i]) {
+      Some(e) => {
+        let _ = e.done.succeed(PostEnd::Retry)
+      }
+      None => ()
+    }
+  }
+  slot.in_flight.clear()
+}
+
+fn leaf_state_is(a : Option[LeafState], b : LeafState) -> Bool {
+  match a {
+    Some(x) => x.gen == b.gen && x.link.uid == b.link.uid
+    None => false
+  }
+}
+
+fn leaf_ended(state : LeafState) -> Bool {
+  state.link.ended().is_some()
+}
+
+// ── the endpoint's ops ──
+
+/// An op of the endpoint's leaf scopes, waited for whole however its dial ends: once sent it may take effect, so what
+/// it did is put on the slot as it answers (`commit`), even where the dial was cut short meanwhile, and the slot never
+/// parts from what the endpoint holds.
+fn LeafLinks::native_k(
+  self : LeafLinks,
+  op : String,
+  args : Array[(String, base_codec::Json)],
+  endpoint : base_codec::Json,
+  k : (effect::Exit[base_codec::Json]) -> Unit,
+  commit : (base_codec::Json) -> Unit = fn(_j : base_codec::Json) -> Unit { () },
+) -> Unit {
+  let fields : Array[(String, base_codec::Json)] = [("id", endpoint)]
+  for a in args {
+    fields.push(a)
+  }
+  effect::uninterruptible_k(
+    fn(uk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+      self.sh.call_k(op, base_codec::json_obj(fields), fn(ex : effect::Exit[shell::Answer]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(ans) => {
+            commit(ans.json)
+            uk(effect::Exit::Succeeded(ans.json))
+          }
+          effect::Exit::Failed(e) => uk(effect::Exit::Failed(leaf_error(effect_error_text(e))))
+          effect::Exit::Interrupted => uk(effect::Exit::Interrupted)
+        }
+      })
+    },
+    k,
+  )
+}
+
+/// The workspace's policy configured on the endpoint, the slot holding its scope and descriptor as it answers.
+fn LeafLinks::configure_k(self : LeafLinks, slot : LeafSlot, config : base_codec::Json, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+  let fields : Array[(String, base_codec::Json)] = []
+  match leaf_untransited(config) {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if f.0 != "id" {
+          fields.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  let sc = leaf_scope_of(config)
+  self.native_k("iroh.meshConfigure", fields, slot.endpoint, k, commit=fn(d : base_codec::Json) -> Unit {
+    slot.descriptor = Some(d)
+    slot.sc = Some(sc)
+  })
+}
+
+/// A scope removed from the endpoint, the slot let go of what it held of it as it answers (`clear`: the scope taken
+/// off for another or the last link gone; else the slot left as it is, for the caller to say).
+fn LeafLinks::remove_k(self : LeafLinks, slot : LeafSlot, sc : String, k : (effect::Exit[base_codec::Json]) -> Unit, clear : Bool = true) -> Unit {
+  self.native_k("iroh.meshRemove", [("scope", base_codec::json_str(sc))], slot.endpoint, k, commit=fn(_j : base_codec::Json) -> Unit {
+    if clear && slot.sc == Some(sc) {
+      slot.descriptor = None
+      slot.sc = None
+      slot.attachments.clear()
+      slot.pending_detach.clear()
+    }
+  })
+}
+
+fn leaf_unit[X](ex : effect::Exit[X], k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  match ex {
+    effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(()))
+    effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+    effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+  }
+}
+
+/// Every detach left for this scope sent, in order, one at a time (`#drainDetaches`): one of another scope let go.
+fn LeafLinks::drain_detaches_k(self : LeafLinks, slot : LeafSlot, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let keys = slot.pending_detach.keys()
+  self.drain_from(slot, keys, 0, k)
+}
+
+fn LeafLinks::drain_from(self : LeafLinks, slot : LeafSlot, keys : Array[String], i : Int, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if i >= keys.length() {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  let key = keys[i]
+  let item = match slot.pending_detach.get(key) {
+    Some(it) => it
+    None => {
+      self.drain_from(slot, keys, i + 1, k)
+      return
+    }
+  }
+  if slot.sc != Some(item.sc) {
+    slot.pending_detach.remove(key)
+    self.drain_from(slot, keys, i + 1, k)
+    return
+  }
+  slot.lock_holder = "detach:" + leaf_short(item.target)
+  self.native_k(
+    "iroh.meshDetachLeaf",
+    [("scope", base_codec::json_str(item.sc)), ("attachmentId", item.attachment_id)],
+    slot.endpoint,
+    fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => self.drain_from(slot, keys, i + 1, k)
+        other => leaf_unit(other, k)
+      }
+    },
+    commit=fn(_j : base_codec::Json) -> Unit { slot.pending_detach.remove(key) },
+  )
+}
+
+fn leaf_short(s : String) -> String {
+  if s.length() <= 8 {
+    s
+  } else {
+    s.slice(0, 8)
+  }
+}
+
+/// A request on the ingress's inner route (`head`): `/admin/api/mesh/leaf<path>`, saying this core's build.
+fn LeafLinks::request_k(self : LeafLinks, link : mesh::Link, method_name : String, path : String, body : Bytes, k : (effect::Exit[mesh::Reply]) -> Unit) -> Unit {
+  link.request_k(
+    method_name,
+    "/admin/api/mesh/leaf" + path,
+    k,
+    headers=[(BUILD_HEADER, if self.build.length() > 0 { self.build } else { "0.1.0" })],
+    body=body,
+  )
+}
+
+/// A reply read whole within `LEAF_LIMIT`, taken only of a 200, as JSON (`json`); let go of however it ends.
+fn leaf_json_k(reply : mesh::Reply, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+  reply.rest_k(
+    fn(ex : effect::Exit[Bytes]) -> Unit {
+      reply.cancel()
+      match ex {
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        effect::Exit::Failed(e) =>
+        if mesh::code_of(e) == "too_long" {
+          k(effect::Exit::Failed(leaf_error("leaf response exceeds bound")))
+        } else {
+          k(effect::Exit::Failed(leaf_error(effect_error_text(e))))
+        }
+        effect::Exit::Succeeded(bytes) => {
+          if reply.status != 200 {
+            k(effect::Exit::Failed(leaf_error("leaf admission refused (" + reply.status.to_string() + ")")))
+            return
+          }
+          match base_codec::json_parse(bytes_to_str(bytes)) {
+            base_codec::JsonParseResult::Ok(j) => k(effect::Exit::Succeeded(j))
+            base_codec::JsonParseResult::Err(e) => k(effect::Exit::Failed(leaf_error(e)))
+          }
+        }
+      }
+    },
+    most=LEAF_LIMIT,
+  )
+}

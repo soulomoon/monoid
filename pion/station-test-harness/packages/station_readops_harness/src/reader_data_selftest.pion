@@ -1,0 +1,291 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+
+fn rd_pragma_busy_timeout(db : sql_db::Db) -> Result[Int, String] {
+  match db.all("PRAGMA busy_timeout", []) {
+    Ok(rows) => {
+      if rows.length() == 0 {
+        return Err("PRAGMA busy_timeout returned 0 rows")
+      }
+      match rows[0].get("timeout") {
+        Some(base_codec::Json::Num(d, _)) => Ok(d.to_int())
+        _ => Err("PRAGMA busy_timeout unexpected value")
+      }
+    }
+    Err(e) => Err("PRAGMA busy_timeout query failed: " + e.message)
+  }
+}
+
+fn rd_count_sessions_rows(db : sql_db::Db) -> Result[Int, String] {
+  match db.all("SELECT COUNT(*) AS c FROM sessions", []) {
+    Ok(rows) => {
+      if rows.length() == 0 {
+        return Err("COUNT(*) returned 0 rows")
+      }
+      match rows[0].get("c") {
+        Some(base_codec::Json::Num(d, _)) => Ok(d.to_int())
+        _ => Err("COUNT(*) returned non-number")
+      }
+    }
+    Err(e) => Err("SELECT COUNT(*) failed: " + e.message)
+  }
+}
+
+fn rd_run_selftest_in(client : builders_core::ShellClient, sub_dir : String) -> Result[Int, String] {
+  let db_path = sub_dir + "/stillfail.db"
+  let init_db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => return Err("reader_data selftest create db: " + e.message)
+  }
+  let schema_sql = "PRAGMA journal_mode = WAL;" +
+  "CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, connect TEXT, ws TEXT);" +
+  "CREATE TABLE IF NOT EXISTS decision_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);" +
+  "CREATE INDEX IF NOT EXISTS decision_checks_lately ON decision_checks(created_at);" +
+  "CREATE INDEX IF NOT EXISTS decision_checks_session ON decision_checks(session, id);" +
+  "INSERT INTO sessions(key, connect, ws) VALUES ('s1', 'c1', 'ws1'), ('s2', 'c1', 'ws1'), ('sl', 'c1', 'ws1'), ('sf', 'c1', 'ws1'), ('s10', 'c1', 'ws1');" +
+  "INSERT INTO decision_checks(session, created_at, result) VALUES ('s1', 1, '{\"result\":{\"selected\":\"1\"},\"accepted\":true}');" +
+  "INSERT INTO decision_checks(session, created_at, result) VALUES ('s2', 2, '{\"result\":{\"selected\":\"2\"},\"accepted\":false}');" +
+  "INSERT INTO decision_checks(session, created_at, result) VALUES ('sl', 3, '{\"result\":{\"selected\":\"\\ud800\"},\"accepted\":false}');" +
+  "INSERT INTO decision_checks(session, created_at, result) VALUES ('sf', 4, '{\"result\":{\"selected\":\"\\ufffd\"},\"accepted\":true}');" +
+  "INSERT INTO decision_checks(session, created_at, result) VALUES ('s10', 9007199254740993, '{\"result\":{\"selected\":\"10\"},\"accepted\":true}');"
+  match init_db.exec(schema_sql) {
+    Ok(_) => ()
+    Err(e) => {
+      init_db.close()
+      return Err("reader_data selftest schema: " + e.message)
+    }
+  }
+  init_db.close()
+
+  let reader = reader_data::Reader::new(client, sub_dir, "/")
+  // 1. Reader::db_now
+  let read_db = match reader.db_now() {
+    Ok(d) => d
+    Err(e) => {
+      reader.close()
+      return Err("reader_data selftest db_now: " + readops_core::read_error_message(e))
+    }
+  }
+  // 2. Reader::read_text_for_serve("policyChecks", ...) lossless wire parity
+  let ask = base_codec::json_obj([
+    ("lang", base_codec::json_str("en")),
+    ("now", base_codec::json_num(1795580000000.0)),
+    (
+      "args",
+      base_codec::json_obj([
+        ("since", base_codec::json_int(0)),
+        (
+          "viewer",
+          base_codec::json_obj([
+            ("workspace", base_codec::json_str("ws1")),
+            ("home", base_codec::json_bool(true)),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  let wire = match reader.read_text_for_serve("policyChecks", ask) {
+    Ok(s) => s
+    Err(e) => {
+      reader.close()
+      return Err(
+        "reader_data selftest read_text_for_serve(policyChecks): " + readops_core::read_error_message(e),
+      )
+    }
+  }
+  let expected = "{\"checked\":5,\"failed\":0,\"options\":{\"10\":{\"count\":1,\"chats\":[{\"session\":\"s10\",\"at\":9007199254740993,\"recommended\":true}]},\"\u{FFFD}\":{\"count\":1,\"chats\":[{\"session\":\"sf\",\"at\":4,\"recommended\":true}]},\"\\ud800\":{\"count\":1,\"chats\":[{\"session\":\"sl\",\"at\":3,\"recommended\":false}]},\"2\":{\"count\":1,\"chats\":[{\"session\":\"s2\",\"at\":2,\"recommended\":false}]},\"1\":{\"count\":1,\"chats\":[{\"session\":\"s1\",\"at\":1,\"recommended\":true}]}}}"
+  if wire != expected {
+    reader.close()
+    return Err("reader_data selftest read_text_for_serve(policyChecks) mismatch: " + wire)
+  }
+
+  // 3. checkpoint(hard=true) Ok path restores PRAGMA busy_timeout === 0 on reader.writer
+  match reader.checkpoint(hard=true) {
+    Ok(_) => ()
+    Err(e) => {
+      reader.close()
+      return Err("reader_data selftest checkpoint(hard) ok path: " + readops_core::read_error_message(e))
+    }
+  }
+  let writer_db = match reader.writer {
+    Some(w) => w
+    None => {
+      reader.close()
+      return Err("reader_data selftest writer connection missing after checkpoint(hard)")
+    }
+  }
+  match rd_pragma_busy_timeout(writer_db) {
+    Ok(0) => ()
+    Ok(t) => {
+      reader.close()
+      return Err("reader_data selftest busy_timeout after hard ok expected 0, got " + t.to_string())
+    }
+    Err(e) => {
+      reader.close()
+      return Err(e)
+    }
+  }
+
+  // 4. checkpoint(hard=true) SQLite error path (read txn active on writer -> SQLITE_LOCKED)
+  //    MUST still restore PRAGMA busy_timeout === 0 on reader.writer.
+  let err_check : Result[Unit, readops_core::ReadError] = writer_db.read_snapshot_err(
+    readops_core::map_sql_err,
+    fn() -> Result[Unit, readops_core::ReadError] {
+      match writer_db.all("SELECT 1 FROM sessions LIMIT 1", []) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::ReadError::Sql(e))
+      }
+      match reader.checkpoint(hard=true) {
+        Ok(_) => Err(readops_core::ReadError::App("expected checkpoint(hard) error inside active read txn"))
+        Err(_) => Ok(())
+      }
+    },
+  )
+  match err_check {
+    Ok(_) => ()
+    Err(e) => {
+      reader.close()
+      return Err("reader_data selftest checkpoint(hard) err path: " + readops_core::read_error_message(e))
+    }
+  }
+  match rd_pragma_busy_timeout(writer_db) {
+    Ok(0) => ()
+    Ok(t) => {
+      reader.close()
+      return Err("reader_data selftest busy_timeout after hard err expected 0, got " + t.to_string())
+    }
+    Err(e) => {
+      reader.close()
+      return Err(e)
+    }
+  }
+
+  // 5. True read snapshot isolation: SELECT inside read_snapshot_err -> external writer commits
+  //    INSERT -> second SELECT inside SAME snapshot still sees old count (5) -> new snapshot sees 6.
+  let ext_w = match sql_db::Db::attach(db_path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => {
+      reader.close()
+      return Err("reader_data selftest attach ext_w: " + e.message)
+    }
+  }
+  let iso_res : Result[Unit, readops_core::ReadError] = read_db.read_snapshot_err(
+    readops_core::map_sql_err,
+    fn() -> Result[Unit, readops_core::ReadError] {
+      match rd_count_sessions_rows(read_db) {
+        Ok(5) => ()
+        Ok(n) => return Err(readops_core::ReadError::App("snapshot before expected 5, got " + n.to_string()))
+        Err(m) => return Err(readops_core::ReadError::App(m))
+      }
+      match ext_w.tx(fn(tx_db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        tx_db.exec("INSERT INTO sessions(key, connect, ws) VALUES ('s_iso', 'c1', 'ws1')")
+      }) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::ReadError::App("ext_w insert failed: " + e.message))
+      }
+      match rd_count_sessions_rows(read_db) {
+        Ok(5) => Ok(())
+        Ok(n) => Err(readops_core::ReadError::App("same snapshot saw uncommitted/new count " + n.to_string()))
+        Err(m) => Err(readops_core::ReadError::App(m))
+      }
+    },
+  )
+  ext_w.close()
+  match iso_res {
+    Ok(_) => ()
+    Err(e) => {
+      reader.close()
+      return Err("reader_data selftest snapshot isolation: " + readops_core::read_error_message(e))
+    }
+  }
+  let after_res : Result[Int, readops_core::ReadError] = read_db.read_snapshot_err(
+    readops_core::map_sql_err,
+    fn() -> Result[Int, readops_core::ReadError] {
+      match rd_count_sessions_rows(read_db) {
+        Ok(n) => Ok(n)
+        Err(m) => Err(readops_core::ReadError::App(m))
+      }
+    },
+  )
+  reader.close()
+  match after_res {
+    Ok(6) => Ok(5)
+    Ok(n) => Err("reader_data selftest new snapshot expected 6, got " + n.to_string())
+    Err(e) => Err("reader_data selftest new snapshot: " + readops_core::read_error_message(e))
+  }
+}
+
+/// Native-linked selftest exercised by `--smoke-readops`: allocates a unique non-existent
+/// `<temp_dir>/reader_data_selftest-<pid>-<wall_ms>-<seq>` subdir (never deleting or touching any
+/// existing `<temp_dir>/stillfail.db` or `<temp_dir>/reader_data_selftest`), verifies `Reader::db_now`,
+/// lossless `Reader::read_text_for_serve("policyChecks")`, `checkpoint(hard)` `busy_timeout === 0`
+/// restoration on both Ok and SQLite-error paths, and true same-snapshot read isolation, then removes
+/// only the unique subdir it created.
+pub fn run_reader_data_selftest(temp_dir : String) -> Result[Int, String] {
+  let started_shell = if !host_shim::shell_active() {
+    if !host_shim::start(temp_dir, false) {
+      return Err("reader_data selftest host_shim::start failed")
+    }
+    true
+  } else {
+    false
+  }
+  let client = builders_core::ShellClient::new()
+  let pid_str = host_shim::pid().to_string()
+  let wall_str = host_shim::wall_ms().to_string()
+  let mut sub_dir = ""
+  let mut created = false
+  let mut seq = 0
+  while seq < 100 {
+    let candidate = temp_dir + "/reader_data_selftest-" + pid_str + "-" + wall_str + "-" + seq.to_string()
+    match client.shell_sync_json(
+      "fs.mkdir",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(candidate)),
+        ("recursive", base_codec::json_bool(false)),
+      ]),
+    ) {
+      Ok(_) => {
+        sub_dir = candidate
+        created = true
+        break
+      }
+      Err(e) => {
+        match client.shell_sync_json("fs.stat", base_codec::json_obj([("path", base_codec::json_str(candidate))])) {
+          Ok(base_codec::Json::Null) => {
+            if started_shell {
+              host_shim::stop()
+            }
+            return Err("reader_data selftest fs.mkdir failed: " + e.message)
+          }
+          Ok(_) => seq = seq + 1
+          Err(_) => {
+            if started_shell {
+              host_shim::stop()
+            }
+            return Err("reader_data selftest fs.mkdir failed: " + e.message)
+          }
+        }
+      }
+    }
+  }
+  let res = if created {
+    rd_run_selftest_in(client, sub_dir)
+  } else {
+    Err("reader_data selftest could not allocate unique subdir")
+  }
+  if created {
+    let _ = client.shell_sync_json(
+      "fs.remove",
+      base_codec::json_obj([("path", base_codec::json_str(sub_dir)), ("recursive", base_codec::json_bool(true))]),
+    )
+  }
+  if started_shell {
+    host_shim::stop()
+  }
+  res
+}

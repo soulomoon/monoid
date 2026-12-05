@@ -1,0 +1,198 @@
+import "base_codec"
+import "host_mesh"
+import "nodepath"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// A chat on another station: its workspace there, the station, its key; the sender's workspace (`as_ws`: another than
+// the chat's for one shared with it, xshare.pion) and the shares' part that sends it the shared way.
+struct PeerChatTarget { workspace : String; station : String; key : String; as_ws : String; xshare : Option[XshareHandle] }
+
+fn send_peer_message(plane : host_mesh::PlaneInbox, target : PeerChatTarget, sender : String, origin : base_codec::Json, room : String, args : base_codec::Json, opened : Bool) -> Result[base_codec::Json,String] {
+  let text = field(args,"text").trim()
+  let attached = values(prop(args,"files"))
+  if text=="" && attached.length()==0 { return Err("a letter needs text or files") }
+  if attached.length()>10 { return Err("at most 10 files per message") }
+  let files : Array[base_codec::Json] = []
+  for file in attached {
+    let given = match file { Str(s) if s!="" => s; _ => return Err("give files by path") }
+    files.push(send_peer_file(plane,target,sender,room,given)?)
+  }
+  let ask = base_codec::json_obj([
+    ("method",base_codec::json_str("session.message")),("session",base_codec::json_str(sender)),
+    ("to",base_codec::json_str(target.key)),("toWorkspace",base_codec::json_str(target.workspace)),
+    ("text",base_codec::json_str(text)),("from",origin),("opened",base_codec::json_bool(opened)),("files",base_codec::json_arr(files)),
+  ])
+  Ok(peer_ask(plane,target.xshare,target.as_ws,target.station,ask)?.json())
+}
+
+fn send_peer_file(plane : host_mesh::PlaneInbox, target : PeerChatTarget, sender : String, room : String, given : String) -> Result[base_codec::Json,String] {
+  let sep = peer_path_sep()
+  let path = if nodepath::is_absolute(sep,given) { given } else { nodepath::join(sep,[room,given]) }
+  let source = match station_sys::realpath(path) { Some(p) => p; None => return Err("no such file: "+given) }
+  let name = nodepath::basename(sep,path)
+  let id = match station_sys::random_hex(16) { Ok(s) => s; Err(e) => return Err(e) }
+  let file = match station_sys::file_open_ro_under_nofollow(nodepath::dirname(sep,source),nodepath::basename(sep,source)) {
+    Ok(f) => f
+    Err(_) => return Err("not a file: "+given)
+  }
+  if file.size > MAX_UPLOAD.to_int64() { let _ = file.close(); return Err("too large (over 50 MB): "+given) }
+  let ask : Array[(String,base_codec::Json)] = [
+    ("method",base_codec::json_str("session.put")),("session",base_codec::json_str(sender)),
+    ("to",base_codec::json_str(target.key)),("toWorkspace",base_codec::json_str(target.workspace)),
+    ("id",base_codec::json_str(id)),("name",base_codec::json_str(name)),("size",base_codec::json_int64(file.size)),
+  ]
+  let size = file.size
+  // (to a chat of another workspace, the shared way: index.ts `address`)
+  let (asked,ws) = match target.xshare {
+    Some(x) if target.as_ws != target.workspace => {
+      ask.push(("workspace",base_codec::json_str(target.as_ws)))
+      x.address(target.station,base_codec::json_obj(ask))
+    }
+    _ => (base_codec::json_obj(ask),None)
+  }
+  let sent = plane.ask_file(Some(ws.unwrap_or(target.workspace)),target.station,asked,file)
+  match sent.result {
+    Ok(answer) if station_common::json_strict_int64_field(answer.json(),"bytes")==Some(size) => ()
+    Ok(_) => return Err("the file did not all come: "+given)
+    Err(e) => return Err(e)
+  }
+  Ok(base_codec::json_obj([("id",base_codec::json_str(id)),("name",base_codec::json_str(name))]))
+}
+
+fn peer_sender(db : sql_db::Db, key : String, cloud : base_codec::Json, ws : String) -> Result[Map[String,base_codec::Json],String] {
+  let args = [base_codec::json_str(key),base_codec::json_str(field(cloud,"workspace")),base_codec::json_str(ws)]
+  match db.first("SELECT s.*,COALESCE(NULLIF(t.title,''),NULLIF(t.auto_title,''),NULLIF(s.title,''),s.key) sender_title FROM sessions s LEFT JOIN threads t ON t.home=s.key WHERE s.key=?1 AND s.archived_at IS NULL AND COALESCE(s.ws,?2)=?3 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key) ORDER BY t.id DESC LIMIT 1",args) {
+    Ok(Some(r)) => Ok(r)
+    Ok(None) => Err("unknown session")
+    Err(e) => Err(e.message)
+  }
+}
+
+fn peer_sender_book(row : Map[String,base_codec::Json], key : String, cloud : base_codec::Json, ws : String) -> base_codec::Json {
+  base_codec::json_obj([
+    ("title",base_codec::json_str(text_column(row,"sender_title"))),("link",nullable_text(peer_chat_link(cloud,ws,key))),
+  ])
+}
+
+fn send_a_peer_letter(call : StationTool, plane : host_mesh::PlaneInbox, cloud : base_codec::Json, ws : String, args : base_codec::Json) -> Result[String,String] {
+  let to = field(args,"to").trim()
+  let db = match sql_db::Db::attach(call.data+"/stillfail.db",wait_ms=500) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let sender = peer_sender(db,call.session,cloud,ws)
+  let target = match peer_chat_location(to) {
+    Some((where,station,key)) if where==ws => Ok(PeerChatTarget::{workspace:ws,station:station,key:key,as_ws:ws,xshare:call.xshare})
+    // (a chat of another workspace shared with this one, or a session of one that wrote here: index.ts `send`)
+    Some((where,station,key)) if call.xshare.is_some() => Ok(PeerChatTarget::{workspace:where,station:station,key:key,as_ws:ws,xshare:call.xshare})
+    Some(_) => Err("that chat is not shared with your workspace")
+    None => match handed_to(db,call.session,field(cloud,"workspace"),to) {
+      Some((station,where)) if where==ws => Ok(PeerChatTarget::{workspace:ws,station:station,key:to,as_ws:ws,xshare:call.xshare})
+      _ => Err("give the link to a chat on another station")
+    }
+  }
+  db.close()
+  let row = sender?
+  let there = target?
+  let _ = send_peer_message(plane,there,call.session,peer_sender_book(row,call.session,cloud,ws),text_column(row,"workspace"),args,false)?
+  Ok("Sent to "+to+".")
+}
+
+fn create_peer_chat(w : World, call : StationTool, plane : host_mesh::PlaneInbox, cloud : base_codec::Json, ws : String, args : base_codec::Json) -> Result[String,String] {
+  let named = field(args,"station").trim()
+  let station = workspace_station(Some(plane),Some(ws),named)?
+  if station=="" { return Err("leave station empty to open a chat here") }
+  let mode = field(args,"for")
+  if mode!="person" && mode!="me" { return Err("for must be me or person") }
+  let key = field(args,"key").trim()
+  if key=="" || key.length()>120 { return Err("give a key of at most 120 characters for the chat") }
+  if field(args,"text").trim()=="" { return Err("give the new chat an opening message") }
+  let db = match sql_db::Db::attach(call.data+"/stillfail.db",wait_ms=500) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let source = peer_sender(db,call.session,cloud,ws)
+  let lead = db.first("SELECT 1 FROM opened_chats WHERE child_station='' AND child=?1 AND (led IS NULL OR led!=0)",[base_codec::json_str(call.session)])
+  let resolved_opener = match source {
+    Ok(r) => match resolve_chat_opener(db,call.session,sql_db::row_val(r,"created_by")) { Ok(p) => Ok(p); Err(e) => Err(e.message) }
+    Err(e) => Err(e)
+  }
+  db.close()
+  match lead { Ok(Some(_)) => return Err("ask your opener to open more chats"); Err(e) => return Err(e.message); _ => () }
+  let row = source?
+  let opener_by = resolved_opener?
+  let preset = field(args,"preset").trim()
+  let copy = if preset=="" { base_codec::json_null() } else {
+    match find_preset_by_name_or_id(w,call.data,preset,ws=Some(ws)) { Some(p) => peer_preset_copy(p,field(cloud,"station")); None => return Err("unknown preset: "+preset) }
+  }
+  let speed = field(args,"speed")
+  let method = if copy is Null {
+    if speed=="" { "session.create" } else { "session.create.speed" }
+  } else if speed!="" || field(prop(copy,"model"),"speed")!="" {
+    "session.create.preset.speed"
+  } else if prop(prop(copy,"model"),"tui") is Bool(true) { "session.create.preset.tui" }
+  else { "session.create.preset" }
+  let runtime = field(args,"runtime").trim()
+  let from = peer_sender_book(row,call.session,cloud,ws)
+  let settings : Array[(String,base_codec::Json)] = [
+    ("method",base_codec::json_str(method)),("session",base_codec::json_str(call.session)),
+    ("key",base_codec::json_str(key)),("led",base_codec::json_bool(mode=="me")),
+    ("runtime",base_codec::json_str(optional(runtime).unwrap_or(text_column(row,"runtime")))),
+    ("choose",base_codec::json_bool(field(args,"model")=="")),("runtimeGiven",base_codec::json_bool(runtime!="")),
+    ("createdBy",base_codec::json_str(opener_by)),("from",from),
+  ]
+  for k in ["title","model","effort","speed","fast","context"] {
+    match base_codec::json_get(args,k) { Some(v) => settings.push((k,v)); None => () }
+  }
+  if !(copy is Null) { settings.push(("presetCopy",copy)) }
+  let got = plane.ask(Some(ws),station,base_codec::json_obj(settings),None)?.json()
+  let child = field(got,"session")
+  if child=="" { return Err("the station returned no session") }
+  let link = field(got,"link")
+  let local = match sql_db::Db::attach(call.data+"/stillfail.db",wait_ms=500) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let stored = local.run("INSERT OR IGNORE INTO opened_chats(child_station,child,parent_station,parent,key,title,link,led,created_at) VALUES(?1,?2,'',?3,?4,?5,?6,?7,?8)",[
+    base_codec::json_str(station),base_codec::json_str(child),base_codec::json_str(call.session),base_codec::json_str(key),
+    prop(args,"title"),nullable_text(link),base_codec::json_int(if mode=="me" { 1 } else { 0 }),base_codec::json_int64(clock_now_ms(w)),
+  ])
+  local.close()
+  match stored { Err(e) => return Err(e.message); _ => () }
+  if !(prop(got,"said") is Bool(true)) {
+    let there = PeerChatTarget::{workspace:ws,station:station,key:child,as_ws:ws,xshare:None}
+    match send_peer_message(plane,there,call.session,from,text_column(row,"workspace"),args,true) {
+      Ok(_) => ()
+      Err(e) => return Err("opened "+optional(link).unwrap_or(child)+", but its first message was not sent: "+e+". Call chat_create again with the same key.")
+    }
+  }
+  Ok("Opened "+optional(link).unwrap_or(child)+"; its agent is "+child+".")
+}
+
+fn opener_ancestors(db : sql_db::Db, child : String, own : String) -> Result[Array[base_codec::Json],String] {
+  let nodes : Array[base_codec::Json] = []
+  let mut key = child
+  let mut station = own
+  for _ in 0..<32 {
+    nodes.push(base_codec::json_obj([("session",base_codec::json_str(key)),("station",base_codec::json_str(station))]))
+    if station!=own { return Ok(nodes) }
+    match db.first("SELECT parent,parent_station FROM opened_chats WHERE child_station='' AND child=?1 AND (led IS NULL OR led!=0)",[base_codec::json_str(key)]) {
+      Ok(Some(row)) => {
+        key = text_column(row,"parent")
+        station = optional(text_column(row,"parent_station")).unwrap_or(own)
+      }
+      Ok(None) => return Ok(nodes)
+      Err(e) => return Err(e.message)
+    }
+  }
+  Err("the chain of leaders is too long")
+}
+
+fn remember_peer_leader(call : StationTool, station : String, mode : String, answer : base_codec::Json) -> Result[Unit,String] {
+  let child = field(answer,"target")
+  if child=="" { return Err("the station did not return the configured session") }
+  let db = match sql_db::Db::attach(call.data+"/stillfail.db",wait_ms=500) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let id = [base_codec::json_str(station),base_codec::json_str(child)]
+  let result = if mode=="person" {
+    db.run("UPDATE opened_chats SET led=0 WHERE child_station=?1 AND child=?2",id)
+  } else {
+    db.run("INSERT INTO opened_chats(child_station,child,parent_station,parent,key,title,link,created_at,led) VALUES(?1,?2,'',?3,'adopt:'||?2,?4,?5,?6,1) ON CONFLICT(child_station,child) DO UPDATE SET parent_station='',parent=excluded.parent,title=COALESCE(excluded.title,title),link=COALESCE(excluded.link,link),led=1",[
+      id[0],id[1],base_codec::json_str(call.session),prop(answer,"title"),prop(answer,"link"),base_codec::json_int64(remote_now()),
+    ])
+  }
+  db.close()
+  match result { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+}

@@ -9,12 +9,13 @@
 // with each one's stations, asked in it.
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import type { Cloud } from "../cloud/state.ts";
+import { type Cloud, NOT_GIVEN } from "../cloud/state.ts";
 import { asEntry, type Entry, fold } from "../../../shared/lock.ts";
-import { type Kept, hashOf } from "../../../shared/log-keep.ts";
+import { ASIDE_MOST, type Kept, hashOf } from "../../../shared/log-keep.ts";
 import type { PeerCall } from "./bus.ts";
 import { pinMoved } from "./moved-pin.ts";
-import { answerBodies, answerPerson } from "./person-sync.ts";
+import { CHAIN_MOST } from "./person-chains.ts";
+import { answerBodies, answerPerson, foldChain } from "./person-sync.ts";
 import { personChainsOf } from "./serve.ts";
 
 /// Whether a peer refused a request as one from before that does not know its method.
@@ -77,6 +78,113 @@ export function answerLock(cloud: Cloud, request: any, workspace: string | null 
   throw new Error("unknown lock method");
 }
 
+/// Bounded ephemeral staging per workspace (stored on `Cloud`, never a module global) for personal logs offered during
+/// unverified bootstrap BEFORE the root log's statement bodies arrive and bind them (e.g. an admin bound by `root`'s
+/// handover body who added a post-move station). Never touches shared `PersonChains` or `#heard` until
+/// `allowedBootstrapGeneses` names the genesis; cleared as soon as bootstrap finishes or capped at
+/// `BOOTSTRAP_STAGE_MAX` logs per workspace.
+const BOOTSTRAP_STAGE_MAX = 256;
+
+function stageFor(cloud: Cloud, ws: string): Map<string, Entry[]> {
+  let staged = cloud.bootstrapStaged.get(ws);
+  if (staged === undefined) {
+    staged = new Map();
+    cloud.bootstrapStaged.set(ws, staged);
+  }
+  return staged;
+}
+
+/// Personal-log geneses already named or bound by workspace `workspace`'s pinned lock (root + pre-move/effective
+/// bound persons + `needs`): during unverified bootstrap, only these geneses may touch shared `PersonChains` or
+/// `heard` for this workspace.
+function allowedBootstrapGeneses(cloud: Cloud, workspace: string | null): Set<string> {
+  const w = workspace && workspace !== cloud.home() ? workspace : null;
+  const out = new Set<string>();
+  const l = cloud.chain(w);
+  if (l?.state?.moved) out.add(l.state.moved);
+  for (const g of l?.state?.persons.values() ?? []) out.add(g);
+  const locked = cloud.locked(w);
+  for (const g of locked?.state?.persons.values() ?? []) out.add(g);
+  for (const g of cloud.needs(w)) out.add(g);
+  return out;
+}
+
+/// Promote any staged bootstrap logs whose genesis is now named/bound by `workspace`'s pinned lock into shared
+/// `PersonChains` (strictly `fork: false`), returning how many geneses were promoted.
+function promoteStagedBootstrap(cloud: Cloud, workspace: string | null, ws: string): number {
+  const staged = cloud.bootstrapStaged.get(ws);
+  if (staged === undefined || staged.size === 0) return 0;
+  const allowed = allowedBootstrapGeneses(cloud, workspace);
+  const chains = personChainsOf(cloud);
+  let promoted = 0;
+  for (const [genesis, entries] of [...staged]) {
+    if (!allowed.has(genesis)) continue;
+    staged.delete(genesis);
+    try {
+      answerPerson(chains, { method: "lock.person.offer", genesis, entries }, ws, { fork: false, reveal: false });
+      promoted++;
+    } catch {
+      // malformed or refused entries stay out of PersonChains
+    }
+  }
+  return promoted;
+}
+
+/// Least-privilege lock handler for an unverified control-plane peer during moved-lock bootstrap (`Cloud.bootstrapPeer`
+/// `"waiting"`): accepts only head-only personal-log extensions (`fork: false`) for geneses already named/bound by
+/// this workspace's pinned lock (ephemerally staging pre-binding offers until bodies bind them, never mutating shared
+/// `PersonChains` or `#heard` for unrelated logs) and commitment-verified statement bodies, never revealing local
+/// logs/bodies and never admitting workspace-chain writes or keeper fork-switching.
+export function answerLockBootstrap(cloud: Cloud, request: any, workspace: string | null = null, peer: string | null = null): unknown {
+  const method = request?.method;
+  const ws = workspace ?? cloud.home() ?? "";
+  if (method === "lock.person.kept" || method === "lock.person.heads") {
+    return answerPerson(personChainsOf(cloud), request, ws, { fork: false, reveal: false });
+  }
+  if (method === "lock.person.offer") {
+    const genesis = typeof request?.genesis === "string" ? request.genesis : "";
+    if (genesis === "") return { taken: 0, head: { seq: -1, hash: null } };
+    if (!allowedBootstrapGeneses(cloud, workspace).has(genesis)) {
+      const raw = Array.isArray(request?.entries) ? request.entries : [];
+      if (raw.length > 0 && raw.length <= CHAIN_MOST + ASIDE_MOST) {
+        const entries = raw.map(asEntry);
+        if (entries.every((e: Entry | null) => e !== null)) {
+          const staged = stageFor(cloud, ws);
+          if (staged.has(genesis) || staged.size < BOOTSTRAP_STAGE_MAX) staged.set(genesis, entries as Entry[]);
+        }
+      }
+      return { taken: 0, head: { seq: -1, hash: null } };
+    }
+    return answerPerson(personChainsOf(cloud), request, ws, { fork: false, reveal: false });
+  }
+  if (method === "lock.person.put") {
+    const { genesis } = foldChain(request?.chain, null);
+    if (!allowedBootstrapGeneses(cloud, workspace).has(genesis)) throw new Error(NOT_GIVEN);
+    return answerPerson(personChainsOf(cloud), request, ws, { fork: false, reveal: false });
+  }
+  if (method === "lock.bodies.kept") {
+    return answerBodies(cloud, request, ws, peer, { reveal: false });
+  }
+  if (method === "lock.bodies.offer") {
+    const res = answerBodies(cloud, request, ws, peer, { reveal: false }) as { taken: number };
+    let totalTaken = res.taken;
+    // Newly accepted root/admin bodies may bind additional admin logs staged earlier in this same bootstrap pass;
+    // promote newly bound geneses and re-apply the offered bodies until fixed point (each hop strictly removes >= 1
+    // genesis from `staged`, so bounded by `BOOTSTRAP_STAGE_MAX`).
+    for (let hop = 0; hop < BOOTSTRAP_STAGE_MAX; hop++) {
+      if (promoteStagedBootstrap(cloud, workspace, ws) === 0) break;
+      const again = answerBodies(cloud, request, ws, peer, { reveal: false }) as { taken: number };
+      totalTaken += again.taken;
+    }
+    const w = workspace && workspace !== cloud.home() ? workspace : null;
+    if (cloud.waiting(w) === false && cloud.lacking(w).length === 0) {
+      cloud.bootstrapStaged.delete(ws);
+    }
+    return { taken: totalTaken };
+  }
+  throw new Error(NOT_GIVEN);
+}
+
 /// Brings one peer and this station level in workspace `ws` (null: the home one): gives it every entry it lacks, takes
 /// every one it has more; with a station from before, gives it what follows its head and takes what goes further.
 export async function syncWith(cloud: Cloud, call: PeerCall, peer: string, ws: string | null = null): Promise<void> {
@@ -104,7 +212,7 @@ export async function syncWith(cloud: Cloud, call: PeerCall, peer: string, ws: s
 
 /// A lock turned off here (`off`, what was kept of it) and a peer that keeps it on: gives it what it lacks (the
 /// `disable` among it) and takes what it has more (an entry that beats the `disable`, which puts it on again here).
-async function offerOff(cloud: Cloud, call: PeerCall, peer: string, ws: string | null, off: Kept): Promise<void> {
+export async function offerOff(cloud: Cloud, call: PeerCall, peer: string, ws: string | null, off: Kept): Promise<void> {
   let kept: any;
   try {
     kept = await call(peer, ws, { method: "lock.kept" });
@@ -147,22 +255,28 @@ async function asBefore(cloud: Cloud, call: PeerCall, peer: string, ws: string |
 /// doubles it, up to RETRY_MOST_MS.
 export const RETRY_MS = 5_000;
 export const RETRY_MOST_MS = 10 * 60_000;
+/// Maximum concurrent lock-sync RPCs fanned out to tasks-only rigs so large rig rosters do not starve full peers.
+export const RIG_SYNC_CONCURRENCY = 8;
 
 /// Whenever what this station keeps of its lock changes, or a roster comes, each station of the lock is brought level
 /// with it; one that could not be (offline, the line between them down) is tried again, sooner at first, until it is:
 /// nothing else may bring it level when the control plane holds entries back from it.
-export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: () => void) => () => void = wall.after): () => void {
+/// `rigsOnly`: the workspaces' stations are brought level through the hub (mesh/hub-sync.ts), its rigs alone here.
+export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: () => void) => () => void = wall.after, rigsOnly: boolean | ((workspace: string) => boolean) = false, watchHub?: (f: () => void) => () => void): () => void {
   // Each peer of each workspace: what this station kept of its lock when last brought level with it; one being brought
   // level now; one that failed, how long it waits and whether that wait is over.
   const level = new Map<string, string>();
   const going = new Set<string>();
+  const goingRigs = new Set<string>();
   const retries = new Map<string, { wait: number; due: boolean; cancel: () => void }>();
   let stopped = false;
-  const bring = (peer: string, ws: string | null, workspace: string, kept: string, off: Kept | null = null) => {
+  const bring = (peer: string, ws: string | null, workspace: string, kept: string, off: Kept | null = null, isRig = false) => {
     const key = `${workspace}|${peer}`;
     const retry = retries.get(key);
     if (level.get(key) === kept || going.has(key) || (retry !== undefined && !retry.due)) return;
+    if (isRig && goingRigs.size >= RIG_SYNC_CONCURRENCY) return;
     going.add(key);
+    if (isRig) goingRigs.add(key);
     (off === null ? syncWith(cloud, call, peer, ws) : offerOff(cloud, call, peer, ws, off)).then(
       () => {
         // (what it kept as this began: what it took meanwhile, from a device or this very peer, brings it again)
@@ -182,6 +296,7 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
       },
     ).finally(() => {
       going.delete(key);
+      goingRigs.delete(key);
       if (!stopped) look();
     });
   };
@@ -196,21 +311,22 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
       const ws = m.home ? null : m.workspace;
       const s = cloud.chain(ws)?.state;
       const off = s === undefined ? cloud.lockOff(ws) : null;
+      const skipFull = typeof rigsOnly === "function" ? rigsOnly(m.workspace) : rigsOnly;
       if (off !== null) {
         // Turned off here: the stations it named hear the `disable`, or bring the entry that beat it.
         const named = stationsOf(off);
         if (!named.has(st.station)) continue;
         const word = `off:${hashOf(off.entries.at(-1)!)}:${off.aside.length}`;
-        for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station && named.has(p.id)) bring(p.id, ws, m.workspace, word, off);
+        if (!skipFull) for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station && named.has(p.id)) bring(p.id, ws, m.workspace, word, off);
         continue;
       }
       // Taken out of the lock itself: the others take nothing from it (their mesh refuses it), however long it tries.
       if (!s || !s.stations.has(st.station)) continue;
       const kept = keptWord(cloud, ws);
-      for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station) bring(p.id, ws, m.workspace, kept);
+      if (!skipFull) for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station) bring(p.id, ws, m.workspace, kept);
       // The workspace's rigs too (a station that only runs tasks): each pinned the lock as it joined, to know which stations may ask it, and
       // no station is in the lock's roster for it to ask.
-      for (const r of cloud.rigs(m.workspace)) bring(r.id, ws, m.workspace, kept);
+      for (const r of cloud.rigs(m.workspace)) bring(r.id, ws, m.workspace, kept, null, true);
     }
     // A joined workspace this station pins no lock of, whose chain the plane brought moved: pinned once a station of it
     // gives what makes a state naming this one (mesh/moved-pin.ts), tried again as a failure is, till it does.
@@ -239,9 +355,14 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
   };
   look();
   const unlisten = cloud.listen(look);
+  const unlistenHub = watchHub?.(() => {
+    level.clear();
+    look();
+  });
   return () => {
     stopped = true;
     unlisten();
+    unlistenHub?.();
     for (const r of retries.values()) r.cancel();
     retries.clear();
   };

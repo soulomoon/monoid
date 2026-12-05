@@ -18,6 +18,8 @@ export class Back {
   #opened = false;
   #heard = false;
   #ended = false;
+  #requests = 0;
+  #bytes = 0;
 
   constructor(span: Span, now: () => number, away: number, network: boolean, streamOpen: boolean) {
     this.#span = span;
@@ -33,11 +35,20 @@ export class Back {
   }
 
   /// A stream opened after the return (the first only).
-  opened(resumed: boolean): void {
+  opened(resumed: boolean, path?: string | null, via?: string | null): void {
     if (this.#ended || this.#opened) return;
     this.#opened = true;
     this.#span.set("stillfail.back.opened_ms", this.#since());
     this.#span.set("stillfail.back.resumed", resumed);
+    if (path) this.#span.set("stillfail.back.path", path);
+    if (via) this.#span.set("stillfail.back.via", via);
+  }
+
+  /// HTTP replies completed during the wake recovery window (fanout count and wire bytes).
+  reply(requests: number, bytes: number): void {
+    if (this.#ended) return;
+    this.#requests += requests;
+    this.#bytes += bytes;
   }
 
   /// Anything came on a stream, its keepalive too (the first only).
@@ -51,6 +62,8 @@ export class Back {
     if (this.#ended) return;
     this.#ended = true;
     if (how === "event") this.#span.set("stillfail.back.event_ms", this.#since());
+    this.#span.set("stillfail.back.requests", this.#requests);
+    this.#span.set("stillfail.back.bytes", this.#bytes);
     this.#span.set("stillfail.back.end", how);
     this.#span.end();
   }

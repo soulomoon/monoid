@@ -1,0 +1,649 @@
+import "host_runtime"
+import "net"
+import "proc"
+import "sqlite_ffi"
+import "station_sys"
+
+// Real ADB wire protocol constants (little-endian 4-byte ASCII magic).
+pub let ADB_CMD_CNXN : Int = 0x4e584e43 // "CNXN"
+pub let ADB_CMD_AUTH : Int = 0x48545541 // "AUTH"
+pub let ADB_CMD_OPEN : Int = 0x4e45504f // "OPEN"
+pub let ADB_CMD_OKAY : Int = 0x59414b4f // "OKAY"
+pub let ADB_CMD_CLSE : Int = 0x45534c43 // "CLSE"
+pub let ADB_CMD_WRTE : Int = 0x45545257 // "WRTE"
+pub let ADB_VERSION : Int = 0x01000001
+pub let ADB_MAXDATA : Int = 0x00100000
+
+fn put_u32_le(b : Bytes, off : Int, v : Int) -> Unit {
+  b[off] = (v & 255).to_byte()
+  b[off + 1] = ((v >> 8) & 255).to_byte()
+  b[off + 2] = ((v >> 16) & 255).to_byte()
+  b[off + 3] = ((v >> 24) & 255).to_byte()
+}
+
+fn get_u32_le(b : Bytes, off : Int) -> Int {
+  let b0 = b[off].to_int() & 255
+  let b1 = b[off + 1].to_int() & 255
+  let b2 = b[off + 2].to_int() & 255
+  let b3 = b[off + 3].to_int() & 255
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn adb_pack_msg(cmd : Int, arg0 : Int, arg1 : Int, payload : Bytes) -> Bytes {
+  let plen = payload.length()
+  let mut sum = 0
+  for i in 0..<plen {
+    sum = (sum + (payload[i].to_int() & 255)) & 0xffffffff
+  }
+  let out = Bytes::new(24 + plen)
+  put_u32_le(out, 0, cmd)
+  put_u32_le(out, 4, arg0)
+  put_u32_le(out, 8, arg1)
+  put_u32_le(out, 12, plen)
+  put_u32_le(out, 16, sum)
+  put_u32_le(out, 20, cmd ^ -1)
+  for i in 0..<plen {
+    out[24 + i] = payload[i]
+  }
+  out
+}
+
+pub fn adb_cstr_bytes(s : String) -> Bytes {
+  let raw = s.to_bytes()
+  let out = Bytes::new(raw.length() + 1)
+  for i in 0..<raw.length() { out[i] = raw[i] }
+  out[raw.length()] = 0.to_byte()
+  out
+}
+
+pub fn write_raw_bytes_nosig(
+  w : World,
+  fd : Int,
+  data : Bytes,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[Unit, String] {
+  let total = data.length()
+  if total == 0 { return Ok(()) }
+  if !tcp_set_nonblock(w, fd, true) { return Err("cannot set socket nonblocking") }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let reactor = opened?
+  if !reactor.add(w, fd, 1, net::EV_WRITE) {
+    reactor.close(w)
+    return Err("cannot watch socket for write")
+  }
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let mut offset = 0
+  while offset < total {
+    if host_runtime::cancelled(token) {
+      reactor.close(w)
+      return Err("write cancelled")
+    }
+    let slice = if offset == 0 {
+      data
+    } else {
+      let rem = total - offset
+      let tmp = Bytes::new(rem)
+      for i in 0..<rem { tmp[i] = data[offset + i] }
+      tmp
+    }
+    let n = hd_tcp_write_nosig(fd, bytes_data_ptr(slice), slice.length())
+    let _ = slice.length()
+    if n > 0 {
+      offset = offset + n
+      continue
+    }
+    if n == -1 {
+      reactor.close(w)
+      return Err("peer closed during write")
+    }
+    let remaining = deadline - clock_monotonic_us()
+    if remaining <= 0L {
+      reactor.close(w)
+      return Err("write timed out")
+    }
+    match reactor.wait(w, ((remaining + 999L) / 1000L).to_int()) {
+      Ok(batch) => {
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Cancelled => { reactor.close(w); return Err("write cancelled") }
+            host_runtime::Ready::Timeout => { reactor.close(w); return Err("write timed out") }
+            host_runtime::Ready::Source(_, mask) => {
+              if (mask & net::EV_ERR) != 0 {
+                reactor.close(w)
+                return Err("socket error during write")
+              }
+            }
+          }
+        }
+      }
+      Err(e) => { reactor.close(w); return Err(e) }
+    }
+  }
+  reactor.close(w)
+  Ok(())
+}
+
+pub fn read_exact_bytes(
+  w : World,
+  fd : Int,
+  want : Int,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[Bytes, String] {
+  if want == 0 { return Ok(Bytes::new(0)) }
+  if !tcp_set_nonblock(w, fd, true) { return Err("cannot set socket nonblocking") }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let reactor = opened?
+  if !reactor.add(w, fd, 1, net::EV_READ) {
+    reactor.close(w)
+    return Err("cannot watch socket for read")
+  }
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let out = Bytes::new(want)
+  let tmp = ptr_alloc(4096L)
+  let mut got = 0
+  let mut err_msg = ""
+  while got < want && !host_runtime::cancelled(token) {
+    let ask = if want - got > 4096 { 4096 } else { want - got }
+    let n = hd_tcp_read_nb(fd, tmp, ask)
+    if n > 0 {
+      let chunk = bytes_from_ptr(tmp, n)
+      for i in 0..<n { out[got + i] = chunk[i] }
+      got = got + n
+      continue
+    }
+    if n == 0 {
+      err_msg = "peer closed adb stream"
+      break
+    }
+    if n != -2 {
+      err_msg = "adb socket read failed"
+      break
+    }
+    let rem = deadline - clock_monotonic_us()
+    if rem <= 0L {
+      err_msg = "adb read timed out"
+      break
+    }
+    match reactor.wait(w, ((rem + 999L) / 1000L).to_int()) {
+      Ok(batch) => {
+        for ev in batch {
+          match ev {
+            host_runtime::Ready::Cancelled => { err_msg = "cancelled" }
+            host_runtime::Ready::Timeout => { err_msg = "adb read timed out" }
+            host_runtime::Ready::Source(_, _) => ()
+          }
+        }
+        if err_msg != "" { break }
+      }
+      Err(e) => { err_msg = e; break }
+    }
+  }
+  sqlite_ffi::free_ptr(tmp)
+  reactor.close(w)
+  if got < want {
+    return Err(if err_msg != "" { err_msg } else { "cancelled" })
+  }
+  Ok(out)
+}
+
+pub fn adb_read_msg(
+  w : World,
+  fd : Int,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[(Int, Int, Int, Bytes), String] {
+  let hdr = read_exact_bytes(w, fd, 24, token, timeout_ms)?
+  let cmd = get_u32_le(hdr, 0)
+  let arg0 = get_u32_le(hdr, 4)
+  let arg1 = get_u32_le(hdr, 8)
+  let dlen = get_u32_le(hdr, 12)
+  let magic = get_u32_le(hdr, 20)
+  if (cmd ^ -1) != magic {
+    return Err("invalid adb frame magic")
+  }
+  if dlen < 0 || dlen > 1048576 {
+    return Err("adb frame payload too large")
+  }
+  let payload = read_exact_bytes(w, fd, dlen, token, timeout_ms)?
+  Ok((cmd, arg0, arg1, payload))
+}
+
+// Performs a real ADB `CNXN` + `AUTH` handshake on an established `tunnel: "connect"` reverse stream.
+// Returns `(adb_state, message)` where `adb_state` is `"connected"`, `"unauthorized"`, `"stls_required"`, or `"failed"`.
+pub fn adb_wire_connect_probe(
+  w : World,
+  fd : Int,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> (String, String) {
+  match adb_wire_authenticate(w, fd, token, timeout_ms) {
+    Ok(_) => ("connected", "")
+    Err(e) => {
+      if e == "stls_required" {
+        ("stls_required", "")
+      } else if e.starts_with("unauthorized:") {
+        ("unauthorized", e.slice(13, e.length()).trim())
+      } else {
+        ("failed", e)
+      }
+    }
+  }
+}
+
+// Executes an ADB shell command (`shell:<cmd>`) over a real `tunnel: "connect"` ADB stream,
+// completing `CNXN` + `AUTH` authentication when challenged by raw `adbd`.
+pub fn adb_wire_shell_command(
+  w : World,
+  fd : Int,
+  shell_cmd : String,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[String, String] {
+  adb_wire_authenticate(w, fd, token, timeout_ms)?
+  let local_id = 1
+  let open_pkt = adb_pack_msg(ADB_CMD_OPEN, local_id, 0, adb_cstr_bytes("shell:" + shell_cmd))
+  write_raw_bytes_nosig(w, fd, open_pkt, token, timeout_ms)?
+  let out = StringBuilder()
+  let mut remote_id = 0
+  let mut opened = false
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  while !host_runtime::cancelled(token) {
+    let rem_ms = ((deadline - clock_monotonic_us() + 999L) / 1000L).to_int()
+    if rem_ms <= 0 { return Err("adb shell timed out") }
+    let (cmd, a0, a1, payload) = match adb_read_msg(w, fd, token, rem_ms) {
+      Ok(v) => v
+      Err(e) => {
+        if opened && out.to_string().length() > 0 { break }
+        return Err(e)
+      }
+    }
+    if cmd == ADB_CMD_OKAY {
+      if a1 == local_id {
+        remote_id = a0
+        opened = true
+      }
+    } else if cmd == ADB_CMD_WRTE {
+      if a1 == local_id {
+        if remote_id == 0 { remote_id = a0 }
+        opened = true
+        if payload.length() > 0 {
+          out.write_string(payload.to_string())
+        }
+        let ack = adb_pack_msg(ADB_CMD_OKAY, local_id, remote_id, Bytes::new(0))
+        write_raw_bytes_nosig(w, fd, ack, token, rem_ms)?
+      }
+    } else if cmd == ADB_CMD_CLSE {
+      if a1 == local_id || a0 == remote_id {
+        let clse = adb_pack_msg(ADB_CMD_CLSE, local_id, remote_id, Bytes::new(0))
+        let _ = write_raw_bytes_nosig(w, fd, clse, token, 500)
+        break
+      }
+    }
+  }
+  if !opened {
+    return Err("adb shell stream refused by phone")
+  }
+  Ok(out.to_string().trim())
+}
+
+fn path_is_file(p : String) -> Bool {
+  if p == "" { return false }
+  let sz = hd_file_size(p.as_cstr())
+  let _ = p.length()
+  sz >= 0L
+}
+
+fn adb_windows(os : String) -> Bool { os == "win32" }
+
+fn adb_path_binary(path : String, windows : Bool, exists : (String) -> Bool) -> Option[String] {
+  let binary = if windows { "adb.exe" } else { "adb" }
+  for dir in path.split(if windows { ";" } else { ":" }) {
+    let raw = dir.trim()
+    let folder = if windows && raw.length() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+      raw.slice(1,raw.length()-1)
+    } else { raw }
+    if folder != "" {
+      let file = folder+"/"+binary
+      if exists(file) { return Some(file) }
+    }
+  }
+  None
+}
+
+// Finds the station's `adb` binary (`STILLFAIL_ADB` override -> PATH -> Android SDK paths -> system paths),
+// matching Node `station/src/adb/link.ts:859`.
+pub fn find_adb_bin(w : World) -> Option[String] {
+  let windows = adb_windows(station_sys::os_name())
+  let name = if windows { "adb.exe" } else { "adb" }
+  match env_get(w, "STILLFAIL_ADB") {
+    Some(p) if p.trim() != "" && path_is_file(p.trim()) => return Some(p.trim())
+    _ => ()
+  }
+  if let Some(file) = adb_path_binary(env_get(w,"PATH").unwrap_or(""),windows,path_is_file) { return Some(file) }
+  for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+    match env_get(w, env_key) {
+      Some(root) if root.trim() != "" => {
+        let cand = root.trim() + "/platform-tools/" + name
+        if path_is_file(cand) { return Some(cand) }
+      }
+      _ => ()
+    }
+  }
+  if windows {
+    if let Some(local) = env_get(w,"LOCALAPPDATA") {
+      let candidate = local + "/Android/Sdk/platform-tools/" + name
+      if path_is_file(candidate) { return Some(candidate) }
+    }
+    return None
+  }
+  match env_get(w, "HOME") {
+    Some(home) if home.trim() != "" => {
+      for rel in ["/Library/Android/sdk/platform-tools/adb", "/Android/Sdk/platform-tools/adb"] {
+        let cand = home.trim() + rel
+        if path_is_file(cand) { return Some(cand) }
+      }
+    }
+    _ => ()
+  }
+  for fixed in ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb"] {
+    if path_is_file(fixed) { return Some(fixed) }
+  }
+  None
+}
+
+// Runs `adb` CLI with bounded timeout & CancelToken, collecting stdout + stderr.
+pub fn run_adb_cli(
+  w : World,
+  bin : String,
+  args : Array[String],
+  token : host_runtime::CancelToken,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  let argv : Array[String] = [bin]
+  for a in args { argv.push(a) }
+  let child = proc::child_spawn(w, move argv, proc::spawn_options())?
+  proc::child_close_stdin(w, child)
+  let out = StringBuilder()
+  let err_buf = StringBuilder()
+  let deadline = clock_monotonic_us() + timeout_ms * 1000L
+  let mut timed_out = false
+  let mut was_cancelled = false
+  let mut exited = false
+  while true {
+    if host_runtime::cancelled(token) {
+      was_cancelled = true
+      break
+    }
+    let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
+    if rem_ms <= 0L {
+      timed_out = true
+      break
+    }
+    let step = if rem_ms > 50L { 50 } else { rem_ms.to_int() }
+    match proc::child_read_stdout_timeout(w, child, 4096, step) {
+      Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+      _ => ()
+    }
+    match proc::child_read_stderr_timeout(w, child, 4096, 5) {
+      Ok(Data(bs)) if bs.length() > 0 => err_buf.write_string(bs.to_string())
+      _ => ()
+    }
+    match proc::child_try_wait(w, child) {
+      Ok(Some(_)) => {
+        exited = true
+        break
+      }
+      _ => ()
+    }
+  }
+  if !exited {
+    let _ = proc::child_kill_tree(w, child)
+  }
+  let _ = proc::child_wait(w, child)
+  while true {
+    match proc::child_read_stdout_timeout(w, child, 4096, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => out.write_string(bs.to_string())
+      _ => break
+    }
+  }
+  while true {
+    match proc::child_read_stderr_timeout(w, child, 4096, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => err_buf.write_string(bs.to_string())
+      _ => break
+    }
+  }
+  proc::child_close(w, child)
+  if was_cancelled { return Err("cancelled") }
+  if timed_out { return Err("adb did not answer in time") }
+  let combined = (out.to_string() + err_buf.to_string()).trim()
+  Ok(combined)
+}
+
+// 1:1 with Node `station/src/adb/link.ts:760`:
+// opens a single-shot loopback socket, runs real `adb pair 127.0.0.1:<port> <code>`,
+// bridges that single connection over `tunnel: "pair"` (raw ADB pairing bytes, no fake JSON),
+// waits for the trailing `PEER` frame to flush, and triggers real ADB connect probe on success.
+fn DevicesService::run_phone_pair_op(
+  self : DevicesService,
+  w : World,
+  phone_key : String,
+  workspace : String,
+  code : String,
+  cancel : host_runtime::CancelToken,
+) -> PhoneControlReply {
+  let info_reply : Channel[Result[(Bool, String), String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::QueryPhoneControlMeta(phone_key, workspace, info_reply)) {
+    return PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") }
+  }
+  let (pair_open, _pkg) = match info_reply.recv().unwrap_or(Err("devices actor stopped")) {
+    Ok(v) => v
+    Err(e) => return PhoneControlReply::{ status: 409, body: phone_msg_json(e) }
+  }
+  if !pair_open {
+    return PhoneControlReply::{ status: 422, body: phone_msg_json("pairing port is not open on the phone") }
+  }
+  let adb_bin = match find_adb_bin(w) {
+    Some(b) => b
+    None => return PhoneControlReply::{ status: 422, body: phone_msg_json("adb is not installed on this station") }
+  }
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  if listen_fd < 0 {
+    return PhoneControlReply::{ status: 500, body: phone_msg_json("cannot bind pairing loopback socket") }
+  }
+  let pair_port = tcp_local_port(w, listen_fd)
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+  let accept_stop = host_runtime::CancelToken::new()
+  let tunnel_done = host_runtime::CancelToken::new()
+  let tunnel_finished : Channel[Bool] = Channel::new(1)
+  let mbox = self.mailbox
+  let pk = own_str(phone_key)
+  let ws = own_str(workspace)
+  let mut cli_res : Result[String, String] = Err("pair not run")
+  scope(w, fn(s : Scope) -> Unit {
+    link_parent_cancel(w, s, Some(cancel), accept_stop)
+    link_parent_cancel(w, s, Some(cancel), tunnel_done)
+    spawn(s, fn() -> Unit {
+      let mut accepted = -1
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, accept_stop)
+      match opened {
+        Ok(r) => {
+          if r.add(w, listen_fd, 1, net::EV_READ) {
+            let deadline = clock_monotonic_us() + 15000000L
+            while accepted < 0 && !host_runtime::cancelled(accept_stop) {
+              let rem = (deadline - clock_monotonic_us() + 999L) / 1000L
+              if rem <= 0L { break }
+              let step = if rem > 200L { 200 } else { rem.to_int() }
+              match r.wait(w, step) {
+                Ok(xs) => {
+                  for ev in xs {
+                    match ev {
+                      host_runtime::Ready::Source(1, _) => {
+                        let fd = tcp_accept(w, listen_fd)
+                        if fd >= 0 { accepted = fd; break }
+                      }
+                      host_runtime::Ready::Cancelled => break
+                      _ => ()
+                    }
+                  }
+                }
+                Err(_) => break
+              }
+            }
+          }
+          r.close(w)
+        }
+        Err(_) => ()
+      }
+      tcp_close(w, listen_fd)
+      if accepted >= 0 {
+        match open_phone_reverse_tunnel_internal(mbox, w, pk, ws, "pair", Some(tunnel_done), 10000L) {
+          Ok((local_fd, child_tok)) => {
+            let _ = tcp_set_nonblock(w, accepted, true)
+            let _ = tcp_set_nonblock(w, local_fd, true)
+            let copy_res = host_runtime::io_copy_duplex(w, child_tok, host_runtime::Stream::new(accepted), host_runtime::Stream::new(local_fd), 5000)
+            if copy_res.is_err() {
+              host_runtime::cancel(child_tok)
+            }
+            tcp_close(w, accepted)
+            tcp_close(w, local_fd)
+          }
+          Err(_) => tcp_close(w, accepted)
+        }
+      }
+      let _ = tunnel_finished.send(true)
+    })
+    cli_res = run_adb_cli(w, adb_bin, ["pair", "127.0.0.1:" + pair_port.to_string(), code], cancel, 15000L)
+    host_runtime::cancel(accept_stop)
+    // Allow trailing PEER bytes to flush to the phone before aborting (`link.ts:788`).
+    let _ = tunnel_finished.recv_timeout(2000L)
+    host_runtime::cancel(tunnel_done)
+  })
+  match cli_res {
+    Err(e) => PhoneControlReply::{ status: 422, body: phone_msg_json(e) }
+    Ok(said) => {
+      if said.contains("Successfully paired") {
+        let _ = run_phone_connect_probe_sync(self.mailbox, w, phone_key, workspace, cancel)
+        PhoneControlReply::{ status: 200, body: phone_msg_json("Successfully paired") }
+      } else {
+        PhoneControlReply::{ status: 422, body: phone_msg_json("pair failed: " + first_line_trimmed(said)) }
+      }
+    }
+  }
+}
+
+// 1:1 with Node `station/src/adb/link.ts:842` + `client/core-ts/src/adb.ts:454`:
+// reuses real `tunnel: "connect"` (NEVER `tunnel: "grant"`!) and executes
+// `shell:pm grant <pkg> android.permission.WRITE_SECURE_SETTINGS` over ADB wire protocol.
+fn DevicesService::run_phone_grant_op(
+  self : DevicesService,
+  w : World,
+  phone_key : String,
+  workspace : String,
+  cancel : host_runtime::CancelToken,
+) -> PhoneControlReply {
+  let info_reply : Channel[Result[(Bool, String), String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::QueryPhoneControlMeta(phone_key, workspace, info_reply)) {
+    return PhoneControlReply::{ status: 503, body: phone_msg_json("devices actor stopped") }
+  }
+  let (_pair_open, pkg) = match info_reply.recv().unwrap_or(Err("devices actor stopped")) {
+    Ok(v) => v
+    Err(e) => return PhoneControlReply::{ status: 409, body: phone_msg_json(e) }
+  }
+  if !is_valid_android_package(pkg) {
+    return PhoneControlReply::{ status: 422, body: phone_msg_json("phone did not report a valid Android package") }
+  }
+  let (local_fd, child_tok) = match open_phone_reverse_tunnel_internal(self.mailbox, w, phone_key, workspace, "connect", Some(cancel), 10000L) {
+    Ok(pair) => pair
+    Err(e) => return PhoneControlReply::{ status: 422, body: phone_msg_json(e) }
+  }
+  let cmd = "pm grant " + pkg + " android.permission.WRITE_SECURE_SETTINGS"
+  let mut said_res = adb_wire_shell_command(w, local_fd, cmd, child_tok, 10000)
+  if said_res.is_ok() {
+    let _ = host_runtime::shutdown_write(local_fd)
+  } else {
+    host_runtime::cancel(child_tok)
+  }
+  tcp_close(w, local_fd)
+  match said_res {
+    Err(e) if e == "stls_required" => {
+      match find_adb_bin(w) {
+        Some(bin) => {
+          said_res = run_adb_stls_fallback(w, self.mailbox, phone_key, workspace, bin, ["shell", "pm", "grant", pkg, "android.permission.WRITE_SECURE_SETTINGS"], cancel, 10000L)
+        }
+        None => { said_res = Err("adb is not installed on this station for STLS") }
+      }
+    }
+    _ => ()
+  }
+  let said = match said_res {
+    Ok(s) => s
+    Err(e) => return PhoneControlReply::{ status: 422, body: phone_msg_json(e) }
+  }
+  if said.contains("GRANT_RUNTIME_PERMISSIONS") {
+    return PhoneControlReply::{
+      status: 422,
+      body: phone_msg_json("phone refused WRITE_SECURE_SETTINGS grant", code=Some(GRANT_REFUSED_CODE)),
+    }
+  }
+  if said == "" {
+    PhoneControlReply::{ status: 200, body: phone_msg_json("granted") }
+  } else {
+    PhoneControlReply::{ status: 422, body: phone_msg_json(first_line_trimmed(said)) }
+  }
+}
+
+// Runs a real ADB `CNXN` handshake over `tunnel: "connect"` and updates the phone's `adb` state truthfully.
+fn run_phone_connect_probe_sync(
+  mailbox : host_runtime::Mailbox[DeviceCommand],
+  w : World,
+  phone_key : String,
+  workspace : String,
+  share_token : host_runtime::CancelToken,
+) -> Unit {
+  if host_runtime::cancelled(share_token) { return }
+  let (next_adb, next_msg) = match open_phone_reverse_tunnel_internal(mailbox, w, phone_key, workspace, "connect", Some(share_token), 5000L) {
+    Ok((local_fd, child_tok)) => {
+      let res = adb_wire_connect_probe(w, local_fd, child_tok, 5000)
+      if res.0 == "connected" {
+        let _ = host_runtime::shutdown_write(local_fd)
+      } else {
+        host_runtime::cancel(child_tok)
+      }
+      tcp_close(w, local_fd)
+      if res.0 == "stls_required" {
+        match find_adb_bin(w) {
+          Some(bin) => match run_adb_stls_fallback(w, mailbox, phone_key, workspace, bin, ["get-state"], share_token, 8000L) {
+            Ok(st) => {
+              let line = first_line_trimmed(st)
+              if line == "device" {
+                ("connected", "")
+              } else if line == "unauthorized" {
+                ("unauthorized", "allow debugging prompt on the phone")
+              } else {
+                ("unpaired", "wireless debugging needs pairing")
+              }
+            }
+            Err(e) => ("failed", e)
+          }
+          None => ("unpaired", "adb is not installed on this station for STLS")
+        }
+      } else {
+        res
+      }
+    }
+    Err(e) => {
+      if e.starts_with("unpaired:") {
+        ("unpaired", e.slice(9, e.length()))
+      } else {
+        ("failed", e)
+      }
+    }
+  }
+  if !host_runtime::cancelled(share_token) {
+    let reply : Channel[Result[Unit, String]] = Channel::new(1)
+    let _ = mailbox.send(DeviceCommand::PushPhoneState(own_str(phone_key), next_adb, next_msg, reply))
+    let _ = reply.recv_timeout(1000L)
+  }
+}

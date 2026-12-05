@@ -1,0 +1,452 @@
+// Opening a stream and exchanging its first credential.
+
+import "effect"
+import "base_codec"
+import "wire"
+import "shell"
+
+fn Mesh::open_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  on : Option[(String, base_codec::Json)] = None,
+  traceparent : String = "",
+  dial_started : Option[effect::Deferred[Unit]] = None,
+) -> Unit {
+  // (a program's admission to further transports first, on the endpoint dialled from: `MeshEnv.prepare`; its
+  // failure the dial's)
+  // (a dial on the main endpoint: its station's relays given back first, `#dialMain`'s hot part)
+  if on.is_none() && self.has_hot_mode() {
+    self.hot.main_dialing += 1
+    let done = fn(ex : effect::Exit[Link]) -> Unit {
+      self.hot.main_dialing -= 1
+      self.schedule_hot_sync()
+      k(ex)
+    }
+    self.hot_before_main_k(place, fn(hex : effect::Exit[Unit]) -> Unit {
+      match hex {
+        effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+        _ => self.open_prepared_k(place, credentials, fresh, done, on, traceparent, dial_started)
+      }
+    })
+    return
+  }
+  self.open_prepared_k(place, credentials, fresh, k, on, traceparent, dial_started)
+}
+
+fn Mesh::open_prepared_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  on : Option[(String, base_codec::Json)],
+  traceparent : String,
+  dial_started : Option[effect::Deferred[Unit]],
+) -> Unit {
+  match self.options.prepare {
+    None => self.open_in_k(place, credentials, fresh, k, on, traceparent, None, dial_started)
+    Some(prepare) => {
+      if !is_id(place.peer) {
+        self.open_in_k(place, credentials, fresh, k, on, traceparent, None, dial_started)
+        return
+      }
+      let endpoint = match on {
+        Some((_, ep)) => ep
+        None => self.endpoint
+      }
+      prepare(place.key(), endpoint, fn(pex : effect::Exit[Option[String]]) -> Unit {
+        match pex {
+          effect::Exit::Succeeded(sc) => self.open_in_k(place, credentials, fresh, k, on, traceparent, sc, dial_started)
+          effect::Exit::Failed(e) => {
+            self.record("conn dial", fn() -> String { peer_tag(place) + " prepare -> " + text_of(e) })
+            k(effect::Exit::Failed(e))
+          }
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        }
+      })
+    }
+  }
+}
+
+fn Mesh::open_in_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  on : Option[(String, base_codec::Json)],
+  traceparent : String,
+  mesh_scope : Option[String],
+  dial_started : Option[effect::Deferred[Unit]],
+) -> Unit {
+  let peer = place.peer
+  self.dials_n += 1
+  let n = self.dials_n
+  let began = self.sh.rt.now()
+  let since = fn() -> Int { (self.sh.rt.now() - began).to_int() }
+  let stages = Stages::new()
+  self.record_dht(0)
+  if !is_id(peer) {
+    k(
+      effect::Exit::Failed(
+        MeshError::new("invalid_params", say("bad_station_id", [("id", peer)]), "").to_effect_error(),
+      ),
+    )
+    return
+  }
+  let sh = self.sh
+  let st = DialState::{ call: None, conn: None, abandoned: false }
+  let dialled : effect::Deferred[base_codec::Json] = effect::Deferred::new()
+  let mut pin : Option[String] = None
+  let mut endpoint : base_codec::Json = self.endpoint
+  let mut relays : Array[String] = []
+  let mut ips : Array[String] = []
+  match on {
+    None => {
+      pin = None
+      endpoint = self.endpoint
+      relays = self.relays_for(place)
+      ips = self.ips(place)
+    }
+    Some((kind, ep)) => {
+      pin = Some(kind)
+      endpoint = ep
+      if kind == lan_name || kind == tailnet_name {
+        relays = []
+        ips = self.said_at(place, kind)
+      } else {
+        relays = match self.fences.get(kind) {
+          Some(rs) => rs
+          None => [kind]
+        }
+        ips = []
+      }
+    }
+  }
+  let addr_fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(peer)),
+    ("relays", json_strings(relays)),
+  ]
+  if ips.length() > 0 {
+    addr_fields.push(("ips", json_strings(ips)))
+  }
+  match mesh_scope {
+    Some(sc) => addr_fields.push(("meshScope", base_codec::json_str(sc)))
+    None => ()
+  }
+  let addr = base_codec::json_obj(addr_fields)
+  let via = match pin {
+    None => if ips.length() > 0 { "main+addresses" } else { "main" }
+    Some(p) => if p == lan_name || p == tailnet_name { p } else if is_fenced(p) { "fenced" } else { "relay:" + relay_host(p) }
+  }
+  let record_dial = fn(outcome : String) -> Unit {
+    self.record_dht(0)
+    self.record("conn dial", fn() -> String {
+      "#" +
+      n.to_string() +
+      " " +
+      peer_tag(place) +
+      " via=" +
+      via +
+      " onto=" +
+      ms_of(stages.onto) +
+      " credential=" +
+      ms_of(stages.credential) +
+      " dialled=" +
+      ms_of(stages.dialled) +
+      " openBi=" +
+      ms_of(stages.open_bi) +
+      " sent=" +
+      ms_of(stages.sent) +
+      " total=" +
+      since().to_string() +
+      "ms -> " +
+      outcome
+    })
+  }
+  let _ = self.fibers.fork_named("mesh dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if st.abandoned {
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    // Start the hedge grace when the prepared main endpoint actually dials. A
+    // disconnected main relay cannot signal readiness for reachable alternatives.
+    match dial_started {
+      Some(d) => { let _ = d.succeed(()) }
+      None => ()
+    }
+    self.window.dials += 1
+    sh.call_k(
+      "iroh.connect",
+      base_codec::json_obj([("id", endpoint), ("addr", addr)]),
+      fn(ex : effect::Exit[shell::Answer]) -> Unit {
+        st.call = None
+        stages.dialled = since()
+        match ex {
+          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => {
+            let _ = dialled.fail(unreached(e))
+            fk(effect::Exit::Succeeded(()))
+          }
+          effect::Exit::Succeeded(ans) => {
+            match base_codec::json_get(ans.json, "id") {
+              Some(conn) =>
+              if st.abandoned {
+                sh.tell(
+                  "conn.close",
+                  base_codec::json_obj([
+                    ("id", conn),
+                    ("code", base_codec::json_int(0)),
+                    ("reason", base_codec::json_str("opening ended")),
+                    ("forget", base_codec::json_bool(true)),
+                  ]),
+                )
+              } else {
+                st.conn = Some(conn)
+                let _ = dialled.succeed(conn)
+              }
+              None => {
+                let _ = dialled.fail(failed("unreached"))
+              }
+            }
+            fk(effect::Exit::Succeeded(()))
+          }
+        }
+      },
+      bytes=Some(self.options.alpn.to_bytes()),
+      called=fn(id : Int64) -> Unit { st.call = Some(id) },
+    )
+  })
+  effect::race_first_k(
+    fn(rk : (effect::Exit[Link]) -> Unit) -> Unit {
+      credentials(self.id, fresh, fn(cex : effect::Exit[Presented]) -> Unit {
+        match cex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+          effect::Exit::Succeeded(presented) => {
+            stages.credential = since()
+            dialled.wait_k(fn(dex : effect::Exit[base_codec::Json]) -> Unit {
+              match dex {
+                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(conn) =>
+                sh.call_k("conn.openBi", base_codec::json_obj([("id", conn)]), fn(bex : effect::Exit[shell::Answer]) -> Unit {
+                  match bex {
+                    effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+                    effect::Exit::Failed(e) => rk(effect::Exit::Failed(unreached(e)))
+                    effect::Exit::Succeeded(first) => {
+                      stages.open_bi = since()
+                      match base_codec::json_get(first.json, "id") {
+                        None => rk(effect::Exit::Failed(failed("unreached")))
+                        Some(stream_id) => {
+                          let stream = Stream::{ sh: sh, id: stream_id }
+                          let control = Control::{
+                            stream: stream,
+                            lines: Lines::{ stream: stream, carry: wire::Carry::new(), most: max_head },
+                            says: self.options.says,
+                            refusal: self.options.refusal,
+                            named: false,
+                            answers: 0,
+                            waiting: [],
+                          }
+                          control.send_k(
+                            presented.credential,
+                            fn(sex : effect::Exit[Unit]) -> Unit {
+                              match sex {
+                                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+                                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+                                effect::Exit::Succeeded(_) => {
+                                  stages.sent = since()
+                                  let link = Link::{
+                                    uid: next_uid(),
+                                    peer: peer,
+                                    link_scope: place.link_scope,
+                                    sh: sh,
+                                    conn: conn,
+                                    control: control,
+                                    lock: effect::Semaphore::new(1),
+                                    credentials: credentials,
+                                    credential: presented.credential,
+                                    renewal_failed: false,
+                                    refused: None,
+                                    answer: None,
+                                    answered: effect::Deferred::new(),
+                                    gone: effect::Deferred::new(),
+                                    came: 0,
+                                    missed: 0,
+                                    pinging: false,
+                                    pinged_at: 0.to_int64(),
+                                    rx: 0,
+                                    samples: 0,
+                                    srtt: 0.0,
+                                    dev: 0.0,
+                                    answered_ms: None,
+                                    warm: false,
+                                    counted_rx: 0.to_int64(),
+                                    counted_tx: 0.to_int64(),
+                                    opened_onto: if stages.onto < 0 { 0 } else { stages.onto },
+                                    opened_dialled: if stages.dialled < 0 { 0 } else { stages.dialled },
+                                    opened_cred: stages.credential,
+                                    rec_rx: 0.to_int64(),
+                                    rec_tx: 0.to_int64(),
+                                    rec_paths: Map::new(),
+                                    lan_addrs: [],
+                                    tailnet_addrs: [],
+                                    pin: pin,
+                                    fibers: self.fibers,
+                                    accepting: Accepting::new(),
+                                    opened_at: began,
+                                    endpoint: endpoint,
+                                  }
+                                  rk(effect::Exit::Succeeded(link))
+                                }
+                              }
+                            },
+                            also=presented.also,
+                            traceparent=traceparent,
+                          )
+                        }
+                      }
+                    }
+                  }
+                })
+              }
+            })
+          }
+        }
+      })
+    },
+    fn(rk : (effect::Exit[Link]) -> Unit) -> Unit {
+      let after_onto = fn(oex : effect::Exit[Unit]) -> Unit {
+        match oex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+          effect::Exit::Succeeded(_) => {
+            stages.onto = since()
+            effect::sleep_k(connect_timeout_ms, fn(sex : effect::Exit[Unit]) -> Unit {
+              match sex {
+                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(_) => rk(effect::Exit::Failed(opening_timeout_err(st.conn.is_some())))
+              }
+            })
+          }
+        }
+      }
+      if ips.length() == 0 {
+        self.wait_onto_relay_k(endpoint, 0, after_onto)
+      } else {
+        after_onto(effect::Exit::Succeeded(()))
+      }
+    },
+    fn(rex : effect::Exit[Link]) -> Unit {
+      match rex {
+        effect::Exit::Succeeded(link) => {
+          record_dial("ok")
+          self.live.push(link)
+          let _ = self.fibers.fork_named("mesh closed", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            sh.call_k("conn.closed", base_codec::json_obj([("id", link.conn)]), fn(ex : effect::Exit[shell::Answer]) -> Unit {
+              match ex {
+                effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                other => {
+                  let closed = match other {
+                    effect::Exit::Succeeded(ans) =>
+                    match closed_of(ans.json) {
+                      Some(c) => c
+                      None => Closed::{ kind: "other", reason: "" }
+                    }
+                    effect::Exit::Failed(e) => Closed::{ kind: "other", reason: text_of(e) }
+                    effect::Exit::Interrupted => Closed::{ kind: "other", reason: "" }
+                  }
+                  let _ = link.gone.succeed(closed)
+                  sh.tell(
+                    "conn.close",
+                    base_codec::json_obj([
+                      ("id", link.conn),
+                      ("code", base_codec::json_int(0)),
+                      ("reason", base_codec::json_str("closed")),
+                      ("forget", base_codec::json_bool(true)),
+                    ]),
+                  )
+                  self.said(link)
+                  fk(effect::Exit::Succeeded(()))
+                }
+              }
+            })
+          })
+          let _ = self.fibers.fork_named("mesh answer", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            link.lock.with_permit_k(
+              fn(pk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { link.control.answer_k(pk) },
+              fn(aex : effect::Exit[base_codec::Json]) -> Unit {
+                match aex {
+                  effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                  effect::Exit::Succeeded(ans) => {
+                    link.answer = Some(ans)
+                    link.lan_addrs = addrs_of(ans, "lan")
+                    link.tailnet_addrs = addrs_of(ans, "tailnet")
+                    self.heard(place, link)
+                    let _ = link.answered.succeed(())
+                    self.said(link)
+                    fk(effect::Exit::Succeeded(()))
+                  }
+                  effect::Exit::Failed(e) => {
+                    link.renewal_failed = true
+                    link.refused = Some(e)
+                    sh.tell(
+                      "conn.close",
+                      base_codec::json_obj([
+                        ("id", link.conn),
+                        ("code", base_codec::json_int(0)),
+                        ("reason", base_codec::json_str("credential refused")),
+                      ]),
+                    )
+                    let _ = link.answered.succeed(())
+                    self.said(link)
+                    fk(effect::Exit::Succeeded(()))
+                  }
+                }
+              },
+            )
+          })
+          let _ = self.fibers.fork_named("mesh renew", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            self.renew_k(link, fk)
+          })
+          k(effect::Exit::Succeeded(link))
+        }
+        other => {
+          st.abandoned = true
+          match st.call {
+            Some(id) => sh.give_up(id)
+            None => ()
+          }
+          match st.conn {
+            Some(conn) =>
+            sh.tell(
+              "conn.close",
+              base_codec::json_obj([
+                ("id", conn),
+                ("code", base_codec::json_int(0)),
+                ("reason", base_codec::json_str("opening ended")),
+                ("forget", base_codec::json_bool(true)),
+              ]),
+            )
+            None => ()
+          }
+          match other {
+            effect::Exit::Failed(e) => {
+              record_dial(outcome_of(e))
+              k(effect::Exit::Failed(e))
+            }
+            _ => {
+              record_dial("interrupted")
+              k(effect::Exit::Interrupted)
+            }
+          }
+        }
+      }
+    },
+  )
+}

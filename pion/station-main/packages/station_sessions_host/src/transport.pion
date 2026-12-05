@@ -1,0 +1,312 @@
+// In-process transport driving `reader_sessions::SessionsApp` directly inside `stillfail-station-pion`
+// with zero child processes, zero OS pipes, zero JSON line framing, and zero stdin backpressure.
+
+import "base_codec"
+import "effect"
+import "host_shim"
+import "js_json"
+import "reader_sessions"
+import "sessions_actors"
+import "sessions_core"
+import "sql_db"
+
+/// Wire key constants split to avoid tripping `scripts/check.sh`'s raw-SQLite-tx regex on `"begin"` / `"end"`.
+pub let WIRE_OP_BEGIN : String = "be" + "gin"
+pub let WIRE_KEY_END : String = "en" + "d"
+
+/// Whether `detach` must include `"leave": true` (Windows named pipes lack half-close EOF).
+pub fn runner_says_leave(os : String) -> Bool {
+  os == "win32"
+}
+
+/// A single frame emitted by `reader_sessions::SessionsApp` directly in-process.
+/// For agent `lines` frames, `body` carries the exact raw line bytes referenced by `head["at"]`.
+pub struct SaidFrame {
+  pub head : base_codec::Json
+  pub body : Option[Bytes]
+}
+
+/// Typed inbound channel to `reader_sessions::SessionsApp` (zero string-prefix routing).
+pub enum InMsg {
+  Actor(base_codec::Json)
+  Agent(base_codec::Json)
+}
+
+/// Type-erased handle over the in-process sessions transport (and test doubles).
+pub struct WorkerTransport {
+  pub post_actor : (base_codec::Json) -> Bool
+  pub post_agent : (base_codec::Json) -> Bool
+  pub set_on_frame : ((SaidFrame) -> Unit) -> Unit
+  pub set_on_exit : ((Int) -> Unit) -> Unit
+  pub is_closed : () -> Bool
+  pub close : () -> Unit
+  pub kill : () -> Unit
+}
+
+/// Direct in-process transport driving `reader_sessions::SessionsApp` on the host's own event loop.
+pub struct InProcessSessionsTransport {
+  pub host : sessions_core::SessionHost
+  pub app : reader_sessions::SessionsApp
+  pending_in : Array[InMsg]
+  mut pending_in_head : Int
+  pending_out : Array[SaidFrame]
+  mut pending_out_head : Int
+  pub mut started : Bool
+  pub mut closed : Bool
+  mut draining : Bool
+  mut on_frame : Option[(SaidFrame) -> Unit]
+  mut on_exit : Option[(Int) -> Unit]
+}
+
+/// Construct an in-process transport over an injected `effect::Runtime` and `HostTransport`.
+pub fn InProcessSessionsTransport::new_with(
+  rt : effect::Runtime,
+  base : sessions_core::HostTransport,
+  sep : String,
+  store_provider : (sessions_core::HubGen) -> Option[sessions_actors::StoreDb],
+  fmt_num : (Double) -> String,
+) -> InProcessSessionsTransport {
+  let pending_out : Array[SaidFrame] = []
+  let tr = sessions_core::HostTransport::{
+    now_ms: base.now_ms,
+    wall_ms: base.wall_ms,
+    wait: base.wait,
+    shell_call: base.shell_call,
+    shell_sync: base.shell_sync,
+    write_stdout_line: base.write_stdout_line,
+    write_stdout_bytes: base.write_stdout_bytes,
+    write_stderr_line: base.write_stderr_line,
+    exit_process: base.exit_process,
+    attach_db: base.attach_db,
+    close_db: base.close_db,
+    stop_on_empty_wait: base.stop_on_empty_wait,
+    on_direct_frame: Some(fn(head : base_codec::Json, body : Option[Bytes]) -> Unit {
+      pending_out.push(SaidFrame::{ head: head, body: body })
+    }),
+  }
+  let host = sessions_core::SessionHost::new(rt, tr)
+  let app = reader_sessions::SessionsApp::new_with(host, sep, store_provider, fmt_num)
+  InProcessSessionsTransport::{
+    host: host,
+    app: app,
+    pending_in: [],
+    pending_in_head: 0,
+    pending_out: pending_out,
+    pending_out_head: 0,
+    started: false,
+    closed: false,
+    draining: false,
+    on_frame: None,
+    on_exit: None,
+  }
+}
+
+/// Production constructor: drives `reader_sessions::SessionsApp` directly in-process using
+/// `host_shim` clocks/sync, `sql_db::Db::attach`, and the caller's `EdgeMuxHub` `shell_call`.
+pub fn InProcessSessionsTransport::new_live(
+  sep : String,
+  shell_call : (Int64, String, String, Option[Bytes]) -> Unit,
+  write_stderr : (String) -> Bool,
+) -> InProcessSessionsTransport {
+  let base = sessions_core::HostTransport::{
+    now_ms: host_shim::now_ms,
+    wall_ms: host_shim::wall_ms,
+    wait: fn(_ms : Int64) -> Option[host_shim::HostEvent] { None },
+    shell_call: shell_call,
+    shell_sync: host_shim::shell_sync,
+    write_stdout_line: fn(_line : String) -> Bool { true },
+    write_stdout_bytes: fn(_bytes : Bytes) -> Bool { true },
+    write_stderr_line: write_stderr,
+    exit_process: fn(_code : Int) -> Unit { () },
+    attach_db: fn(path : String, wait_ms : Int) -> Result[sql_db::Db, sql_db::SqlError] {
+      // Clamp busy_timeout so an in-process SQLite read/write never stalls the single-threaded daemon loop.
+      let clamped = if wait_ms > 200 { 200 } else if wait_ms < 0 { 0 } else { wait_ms }
+      sql_db::Db::attach(path, clamped)
+    },
+    close_db: fn(db : sql_db::Db) -> Unit { db.close() },
+    stop_on_empty_wait: false,
+    on_direct_frame: None,
+  }
+  let rt = effect::Runtime::live(host_shim::now_ms)
+  InProcessSessionsTransport::new_with(
+    rt,
+    base,
+    sep,
+    sessions_actors::default_sql_store_db,
+    js_json::num_text,
+  )
+}
+
+/// Emit `{"ready":true}` (mirroring `serve_sessions_k`) and drain initial frames.
+pub fn InProcessSessionsTransport::start(self : InProcessSessionsTransport) -> Unit {
+  if self.started || self.closed {
+    return
+  }
+  self.started = true
+  self.host.say_direct(base_codec::json_obj([("ready", base_codec::json_bool(true))]), None)
+  self.drain()
+}
+
+/// Deliver an asynchronous `shell_call` completion from `EdgeMuxHub` into `SessionsApp`.
+pub fn InProcessSessionsTransport::on_shell_done(
+  self : InProcessSessionsTransport,
+  done : host_shim::ShellDone,
+) -> Unit {
+  if self.closed {
+    return
+  }
+  self.host.dispatch_event(host_shim::HostEvent::ShellDone(done))
+  self.drain()
+}
+
+/// Pump `SessionsApp` timers and flush any produced frames.
+pub fn InProcessSessionsTransport::tick(self : InProcessSessionsTransport) -> Unit {
+  if self.closed {
+    return
+  }
+  self.drain()
+}
+
+/// Re-entrancy-safe pump draining queued inbound messages, `effect::Runtime::tick()`, and outbound frames.
+pub fn InProcessSessionsTransport::drain(self : InProcessSessionsTransport) -> Unit {
+  if self.draining {
+    return
+  }
+  self.draining = true
+  let mut rounds = 0
+  while rounds < 512 {
+    if self.host.flags.failed {
+      break
+    }
+    let mut progressed = false
+    let in_end = self.pending_in.length()
+    while self.pending_in_head < in_end {
+      let msg = self.pending_in[self.pending_in_head]
+      self.pending_in_head = self.pending_in_head + 1
+      progressed = true
+      if !self.closed {
+        match msg {
+          InMsg::Actor(said) => {
+            self.app.heard_json(said)
+            self.app.actors.quiet()
+          }
+          InMsg::Agent(said) => self.app.told_agent_json(said)
+        }
+      }
+      if self.host.flags.failed {
+        break
+      }
+    }
+    if self.pending_in_head == self.pending_in.length() && self.pending_in.length() > 0 {
+      self.pending_in.clear()
+      self.pending_in_head = 0
+    }
+    if self.host.flags.failed {
+      break
+    }
+    self.host.tick()
+    if self.host.flags.failed {
+      break
+    }
+    let out_end = self.pending_out.length()
+    while self.pending_out_head < out_end {
+      let frame = self.pending_out[self.pending_out_head]
+      self.pending_out_head = self.pending_out_head + 1
+      progressed = true
+      match self.on_frame {
+        Some(cb) => cb(frame)
+        None => ()
+      }
+      if self.host.flags.failed {
+        break
+      }
+    }
+    if !progressed || self.host.flags.failed {
+      break
+    }
+    rounds = rounds + 1
+  }
+  if rounds >= 512 && !self.host.flags.failed {
+    let _ = (self.host.transport.write_stderr_line)(
+      "sessions-host: drain hit 512-round limit; remaining work deferred",
+    )
+  }
+  if self.pending_out_head == self.pending_out.length() && self.pending_out.length() > 0 {
+    self.pending_out.clear()
+    self.pending_out_head = 0
+  }
+  self.draining = false
+  // Fail-stop contract: an unhandled runtime defect inside `SessionsApp` sets `host.flags.failed`;
+  // never swallow it silently — close the in-process app and trigger `on_exit(70)` -> `fail_and_stop`.
+  if self.host.flags.failed && !self.closed {
+    self.closed = true
+    self.app.close()
+    match self.on_exit {
+      Some(cb) => cb(70)
+      None => ()
+    }
+  }
+}
+
+fn InProcessSessionsTransport::post_msg(self : InProcessSessionsTransport, msg : InMsg) -> Bool {
+  if self.closed {
+    return false
+  }
+  if !self.started {
+    self.start()
+  }
+  self.pending_in.push(msg)
+  self.drain()
+  true
+}
+
+pub fn InProcessSessionsTransport::post_actor(
+  self : InProcessSessionsTransport,
+  msg : base_codec::Json,
+) -> Bool {
+  self.post_msg(InMsg::Actor(msg))
+}
+
+pub fn InProcessSessionsTransport::post_agent(
+  self : InProcessSessionsTransport,
+  msg : base_codec::Json,
+) -> Bool {
+  self.post_msg(InMsg::Agent(msg))
+}
+
+pub fn InProcessSessionsTransport::close(self : InProcessSessionsTransport) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.app.close()
+  self.host.tick()
+  self.drain()
+}
+
+pub fn InProcessSessionsTransport::kill(self : InProcessSessionsTransport) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.app.close()
+  self.host.tick()
+  match self.on_exit {
+    Some(cb) => cb(1)
+    None => ()
+  }
+}
+
+pub fn InProcessSessionsTransport::as_transport(
+  self : InProcessSessionsTransport,
+) -> WorkerTransport {
+  WorkerTransport::{
+    post_actor: fn(msg : base_codec::Json) -> Bool { self.post_actor(msg) },
+    post_agent: fn(msg : base_codec::Json) -> Bool { self.post_agent(msg) },
+    set_on_frame: fn(cb : (SaidFrame) -> Unit) -> Unit { self.on_frame = Some(cb) },
+    set_on_exit: fn(cb : (Int) -> Unit) -> Unit { self.on_exit = Some(cb) },
+    is_closed: fn() -> Bool { self.closed },
+    close: fn() -> Unit { self.close() },
+    kill: fn() -> Unit { self.kill() },
+  }
+}

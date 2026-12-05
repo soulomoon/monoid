@@ -1,0 +1,128 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+
+// The copies of this station's chats as a member's settings ask them (station/src/api/routes/copies.ts): their history
+// (any member), the backup settings changed and an S3 target tried (the workspace's owners and admins). Answered on the
+// wait pool: an S3 target is asked over the network, config.json is written under its lock.
+
+struct MemberCopies {
+  copies : host_upkeep::CopiesHandle
+  data : String
+  ask : host_mesh::MemberAsk
+  path : String
+  query : String
+  stop : host_runtime::CancelToken
+  // The mesh a handoff asks the other stations over, and the sessions actor it opens its chat with.
+  plane : Option[host_mesh::PlaneInbox]
+  box : host_runtime::Mailbox[Request]
+}
+
+// The copies' routes of the member door (`/copies/*` but `GET /copies/settings`, which `member_route` answers): None
+// where answered later by the pool.
+fn copies_route(owner : TurnOwner, pool : WaitPool, remoting : Remoting, ask : host_mesh::MemberAsk, path : String, query : String) -> Option[host_http::Reply] {
+  let copies = match owner.copies { Some(c) => c; None => return Some(said(404,"backup settings are not available on this station")) }
+  let job = CopiesAsked(MemberCopies::{copies:copies,data:owner.data,ask:ask,path:path,query:query,stop:host_runtime::CancelToken::new(),plane:remoting.plane,box:remoting.box})
+  if pool.submit(job) { None } else { Some(said(503,"the station is busy; try again shortly")) }
+}
+
+// JS `Number.parseInt(s, 10)`: its leading digits after spaces and a sign; None where there are none.
+fn js_parse_int(s : String) -> Option[Int] {
+  let t = s.trim().to_bytes()
+  let mut i = 0
+  let mut neg = false
+  if i < t.length() && (t[i].to_int() == 45 || t[i].to_int() == 43) { neg = t[i].to_int() == 45; i += 1 }
+  let mut n = 0L
+  let mut any = false
+  while i < t.length() && t[i].to_int() >= 48 && t[i].to_int() <= 57 {
+    if n < 1000000000L { n = n * 10L + (t[i].to_int() - 48).to_int64() }
+    any = true
+    i += 1
+  }
+  if !any { None } else { Some((if neg { -n } else { n }).to_int()) }
+}
+
+// Backup settings in config.json are station-wide (all workspaces), so only the home workspace's owners/admins may mutate or test them.
+fn manages_backup(viewer : host_mesh::Viewer) -> Bool { viewer.home && viewer.manages() }
+
+fn MemberCopies::run(self : MemberCopies, w : World) -> Unit {
+  let viewer = self.ask.viewer
+  let ws = viewer.workspace
+  let r = match (self.ask.method,self.path) {
+    ("GET","/copies/history") => {
+      // (`limit`, 30 where it is none or no number, 1 to 50)
+      let raw = http_query_value(self.query,"limit")
+      let limit = match raw { Some(v) if v != "" => js_parse_int(v).unwrap_or(30); _ => 30 }
+      reply(200,base_codec::json_stringify(base_codec::json_obj([("records",self.copies.history_json(w,self.data,ws,limit))])))
+    }
+    ("PUT","/copies/settings") => {
+      if !manages_backup(viewer) { said(403,"only the workspace's owners and admins manage backup settings") }
+      else {
+        match self.copies.put_settings(w,self.data,ws,self.ask_json()) {
+          Ok(v) => {
+            if self.box.send(Request::PublishOverview) { wake() }
+            reply(200,base_codec::json_stringify(v))
+          }
+          Err((status,why)) => said(status,why)
+        }
+      }
+    }
+    ("POST","/copies/s3/test") => {
+      if !manages_backup(viewer) { said(403,"only the workspace's owners and admins test backup targets") }
+      else {
+        match host_upkeep::copies_s3_test(w,self.data,self.ask_json(),self.stop) {
+          Ok(v) => reply(200,base_codec::json_stringify(v))
+          Err((status,why)) => said(status,why)
+        }
+      }
+    }
+    ("POST","/copies/handoff") => self.handoff(w)
+    // (answered once begun: the copy is brought on after, copies.ts `restore`)
+    ("POST","/copies/restore") => { self.restore(w); return }
+    _ => said(404,"no route " + self.ask.method + " " + self.path)
+  }
+  self.ask.answer(r.status,"application/json",r.body)
+}
+
+// The asker's language (`stillfail-lang`), "" for the station's.
+fn MemberCopies::lang(self : MemberCopies) -> String {
+  match base_codec::json_parse(self.ask.headers) { Ok(h) => match base_codec::json_get(h,"stillfail-lang") { Some(Str(l)) => l; _ => "" }; Err(_) => "" }
+}
+
+// The body as routes/copies.ts reads it: `{}` where empty, Null where it is no JSON.
+fn MemberCopies::ask_json(self : MemberCopies) -> base_codec::Json {
+  if self.ask.body == "" { return base_codec::json_obj([]) }
+  match base_codec::json_parse(self.ask.body) { Ok(Null) => base_codec::json_obj([]); Ok(j) => j; Err(_) => base_codec::json_null() }
+}
+
+fn http_query_value(q : String, k : String) -> Option[String] { http::query_params(q).get(k) }
+
+// POST /copies/restore (copies.ts): an owner's or admin's, `{station, gen, from: {station} or {s3}}`; refused in words where
+// it cannot begin (409), else answered 202 and the copy brought on this pool thread (`copies_restore.pion`).
+fn MemberCopies::restore(self : MemberCopies, w : World) -> Unit {
+  let answer = fn(r : host_http::Reply) -> Unit { self.ask.answer(r.status,"application/json",r.body) }
+  if !self.ask.viewer.manages() { answer(said(403,"only the workspace's owners and admins restore a lost station's chats")); return }
+  let b = self.ask_json()
+  let from = prop(b,"from")
+  let from_station = match base_codec::json_get(from,"station") { Some(Str(s)) if s != "" => s; _ => "" }
+  let from_s3 = match base_codec::json_get(from,"s3") { Some(Str(s)) if s != "" => s; _ => "" }
+  let station = match base_codec::json_get(b,"station") { Some(Str(s)) => Some(s); _ => None }
+  let gen = match base_codec::json_get(b,"gen") { Some(Str(s)) => Some(s); _ => None }
+  if station.is_none() || gen.is_none() || (from_station == "" && from_s3 == "") { answer(said(400,"station, gen and from: {station} or {s3} are needed")); return }
+  let (origin,g) = (station.unwrap_or(""),gen.unwrap_or(""))
+  let ws = self.ask.viewer.workspace
+  // (from a station, else an S3 target: copies.ts `RestoreFrom`)
+  let from = if from_station != "" { from_station } else { "s3:" + from_s3 }
+  let plane = match self.plane { Some(p) => p; None => { answer(said(409,"this station is not connected to the other stations of the workspace")); return } }
+  match self.copies.restore_begins(self.data,ws,origin,g) {
+    Err(e) => { answer(said(409,e)); return }
+    Ok(_) => ()
+  }
+  answer(reply(202,"{\"restoring\":true}"))
+  let (here,_) = here_of(plane)
+  let from_name = if from_station != "" { host_upkeep::peer_name_in(w,self.data,ws,from_station) } else { host_upkeep::s3_target_name(w,self.data,from_s3) }
+  self.copies.restore_bring(w,self.data,plane,here,ws,origin,g,from,from_name,fn() -> Bool { self.copies.restarts.send(true) })
+}

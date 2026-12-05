@@ -3,20 +3,23 @@
 // change and told to whoever listens; the file is watched only for `enroll` writing it from another process.
 import { CloudTransport, type CloudEntry } from "./transport.ts";
 import type { Clock } from "effect";
-import { type FSWatcher, existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch } from "node:fs";
+import { type FSWatcher, existsSync, mkdirSync, readFileSync, rmSync, watch } from "node:fs";
 import { dirname, join } from "node:path";
-import { nowSecs, writePrivate } from "../ops/files.ts";
+import { nowSecs, renameSyncRetrying, writePrivate } from "../ops/files.ts";
 import { wall } from "../ops/fibers.ts";
 import { readJsonFile } from "../ops/json-file.ts";
 import { log } from "../ops/log.ts";
 import { setStationCloud } from "../ops/i18n.ts";
 import { createHash } from "node:crypto";
-import { type Entry, type LockState, apply, asEntry, bodyHash, canonical, entryHash, fold, genesis, lockChain, roster4Moved, sayWord, state4, state4Moved, wsTag } from "../../../shared/lock.ts";
+import { isDeepStrictEqual } from "node:util";
+import { type Entry, type LockResetReceipt, type LockState, apply, asEntry, bodyHash, canonical, entryHash, fold, genesis, lockChain, lockResetMessage, parseLockResetReceipt, roster4Moved, sayWord, state4, state4Moved, wsTag } from "../../../shared/lock.ts";
+import { loadKey } from "./key.ts";
 import { type BodyRefused, LockBodies } from "./lock-bodies.ts";
 import { type Kept, type LogRules, type OffChain, hashOf, keep, rechoose } from "../../../shared/log-keep.ts";
-import { PersonChains } from "../mesh/person-chains.ts";
+import { PersonChains, subOf as personSubOf } from "../mesh/person-chains.ts";
 import { SeenDevices } from "../mesh/seen-devices.ts";
-import { type VaultsHeld, personalVaultChains, personalVaultLock } from "./vault-lock.ts";
+import { PreRegDeviceKeys } from "../mesh/device-keys.ts";
+import { type VaultsHeld, personalOwnVaultChains, personalVaultChainPaths, personalVaultChains, personalVaultLock } from "./vault-lock.ts";
 import { type Provider, providerOf } from "./provider.ts";
 
 export type Revocation = { kind: string; id: string; at: number };
@@ -31,6 +34,20 @@ export type Joined = { workspace: string; workspace_name: string; workspace_emoj
 /// a relay's URL), as still.fail cloud kept them before the stations did: what a station takes as its first of them
 /// where it holds none yet (mesh/ways.ts). Absent from planes of before, and from Comma's.
 export type WaysSaid = { relays: string[]; off: string[] };
+
+/// Monoid Hub routing announced by still.fail cloud in the station's `state` frame (admin-configured URL + allowed
+/// workspaces for this station). Absent when Hub is off or no workspace of this station is enabled.
+export type CloudHub = { url: string; workspaces: string[] };
+
+export function cloudHubOf(raw: unknown): CloudHub | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as { url?: unknown; workspaces?: unknown };
+  const url = typeof obj.url === "string" ? obj.url.trim() : "";
+  if (url === "" || !Array.isArray(obj.workspaces)) return null;
+  const workspaces = [...new Set(obj.workspaces.filter((w): w is string => typeof w === "string" && w.trim() !== ""))];
+  if (workspaces.length === 0) return null;
+  return { url, workspaces };
+}
 
 /// A rig of a workspace (a station that only runs tasks): a machine that only runs what the workspace's stations send it, its person's
 /// (`owner`, who added it), as the control plane names it. In security mode that is not taken on the plane's word:
@@ -66,6 +83,9 @@ export type CloudState = {
   /// still.fail's own relays alone, as the control plane says them apart from the workspaces' own it puts in
   /// `relay_urls` (mesh/ways.ts `stillFails`); absent from planes of before it.
   stillfail_relays?: string[];
+  /// Forwarding entrances into official relays, and which relay each entrance reaches (cloud/src/relays.ts).
+  relay_entries?: string[];
+  relay_entry_targets?: Record<string, string>;
   grant_keys: any;
   /// The workspace's stations this one may call (peer RPC); none from old clouds.
   peers: any[];
@@ -94,6 +114,8 @@ export type CloudState = {
   /// A rig its person signed whole again (rig/module.ts `rig.full`), keyed by workspace, at `at`: it becomes a whole
   /// station in that workspace once the control plane lists it as one.
   full_pending?: Record<string, { at: number }>;
+  /// Monoid Hub endpoint & allowed workspaces pushed by still.fail cloud (admin-managed; absent when off).
+  hub?: CloudHub;
 };
 
 /// How long a change of a station's mode asked of the machine waits for the control plane to list it so.
@@ -122,6 +144,40 @@ export const joinedLockPath = (data: string, ws: string) => join(meshDir(data), 
 /// and where what a device brings later makes the chain the rules choose one that is not turned off, it is on again here
 /// (Cloud.keepLock), as it is at the stations that took the other first.
 const turnedOffPath = (path: string) => `${path}.off`;
+/// Signed receipt emitted when `stillfail lock reset` moves a pinned lock aside, served on `GET /lock` while unpinned
+/// and deleted as soon as a lock is pinned again.
+export const resetReceiptPath = (path: string) => `${path}.reset-receipt`;
+
+function readResetReceipt(path: string): LockResetReceipt | null {
+  try {
+    return parseLockResetReceipt(JSON.parse(readFileSync(resetReceiptPath(path), "utf8"))); // sync: tiny reset receipt beside lock.json, read once when unpinned
+  } catch {
+    return null;
+  }
+}
+
+/// Signed station reset receipt written right BEFORE `lockFile` is renamed aside by `stillfail lock reset`,
+/// so any daemon file-watch reload immediately observes the receipt once `lock.json` disappears. Corrupt `lock.json`
+/// or absent `<data>/mesh/secret.key` still allows renaming the broken file aside, while a write failure on a valid
+/// lock propagates so the original lock is preserved and the operator can retry `stillfail lock reset`.
+export function writeResetReceiptFor(data: string, lockFile: string, at: number): void {
+  let receipt: LockResetReceipt | null = null;
+  try {
+    const keyFile = join(meshDir(data), "secret.key");
+    if (!existsSync(keyFile) || !existsSync(lockFile)) return; // sync: CLI lock reset atomic step
+    const raw = JSON.parse(readFileSync(lockFile, "utf8")); // sync: CLI lock reset atomic step
+    const e0 = Array.isArray(raw?.entries) ? asEntry(raw.entries[0]) : null;
+    if (e0 === null || e0.seq !== 0 || e0.ws.length === 0 || e0.ws.length > 128 || e0.ws.includes(":")) return;
+    const genesis = entryHash(e0);
+    const key = loadKey(data);
+    const sig = key.sign(lockResetMessage(e0.ws, key.id, genesis, at));
+    receipt = { ws: e0.ws, station: key.id, genesis, at, sig };
+  } catch {
+    // Corrupt lock.json or unreadable key: still allow `stillfail lock reset` to rename the broken file aside.
+    return;
+  }
+  writePrivate(resetReceiptPath(lockFile), JSON.stringify(receipt));
+}
 /// How far ahead of this station's clock a web device's `at` may be and still count (rules/src/lock/state4.mbt
 /// `web_skew_secs`).
 const WEB_SKEW = 600;
@@ -175,6 +231,19 @@ export function personChainsOf(cloud: Cloud): PersonChains {
   let c = personChains.get(cloud);
   if (c === undefined) {
     personChains.set(cloud, (c = new PersonChains(cloud.data === undefined ? null : join(meshDir(cloud.data), "person-chains.json"))));
+    // (a Cloud made without its constructor, as tests make one, binds nobody)
+    // (`ws` null or the home workspace: the home's lock)
+    c.boundIn = (ws, genesis, sub) => typeof cloud.locked === "function" && cloud.locked(ws === null || ws === cloud.home() ? null : ws)?.state?.persons.get(sub) === genesis;
+    // (room asked at the machine while the station was not running: granted as it starts, by the station alone, which
+    // watches the mesh directory: never a command's Cloud, whose writes the station's would undo)
+    if (cloud.watching?.() === true) void c.applyResets();
+    c.watch((genesis) => {
+      const kept = c!.kept(genesis);
+      const sub = kept ? personSubOf(kept) : null;
+      if (sub !== null) void deviceKeysOf(cloud).clearSub(sub).catch((error) => {
+        log.warn("lock", "could not clear TOFU device keys after personal lock was recorded", { sub, error: String(error) });
+      });
+    });
     if (cloud instanceof Cloud) cloud.heardPersons(c);
   }
   return c;
@@ -187,6 +256,27 @@ export function seenDevicesOf(cloud: Cloud): SeenDevices {
   let s = seens.get(cloud);
   if (s === undefined) seens.set(cloud, (s = new SeenDevices(cloud.data === undefined ? null : join(meshDir(cloud.data), "seen-devices.json"))));
   return s;
+}
+
+/// Pre-registered device key descriptors for first-time personal vault setup TOFU (mesh/device-keys.ts), stored apart
+/// from `SeenDevices` and keyed by `(ws, sub, base)`.
+const preRegKeys = new WeakMap<object, PreRegDeviceKeys>();
+export function deviceKeysOf(cloud: Cloud): PreRegDeviceKeys {
+  let d = preRegKeys.get(cloud);
+  if (d === undefined) {
+    preRegKeys.set(cloud, (d = new PreRegDeviceKeys(cloud.data === undefined ? null : join(meshDir(cloud.data), "device-keys.json"))));
+    const subs = new Set<string>();
+    for (const [, chain] of personChainsOf(cloud).every()) {
+      const sub = personSubOf(chain);
+      if (sub !== null) subs.add(sub);
+    }
+    for (const sub of subs) {
+      void d.clearSub(sub).catch((error) => {
+        log.warn("lock", "could not reconcile TOFU device keys with persisted personal lock", { sub, error: String(error) });
+      });
+    }
+  }
+  return d;
 }
 
 /// A workspace's state where its chain moved, as made last (Cloud `forceOf`): of which kept lock, which logs and
@@ -328,6 +418,12 @@ export function moveFormerHost(data: string) {
   if (raw.relay_url !== undefined) raw.relay_url = moved(raw.relay_url);
   if (Array.isArray(raw.relay_urls)) raw.relay_urls = raw.relay_urls.map(moved);
   if (Array.isArray(raw.stillfail_relays)) raw.stillfail_relays = raw.stillfail_relays.map(moved);
+  if (Array.isArray(raw.relay_entries)) raw.relay_entries = raw.relay_entries.map(moved);
+  if (raw.relay_entry_targets && typeof raw.relay_entry_targets === "object" && !Array.isArray(raw.relay_entry_targets)) {
+    const nextTargets: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(raw.relay_entry_targets)) nextTargets[String(moved(k))] = moved(v);
+    raw.relay_entry_targets = nextTargets;
+  }
   writePrivate(statePath(data), JSON.stringify(raw, null, 2));
   log.info("cloud", "moved to still.fail cloud's host", { from: FORMER_HOST, to: HOST });
 }
@@ -337,6 +433,9 @@ export function readState(data: string): CloudState | null {
   if (!existsSync(statePath(data))) return null;
   const raw = readJsonFile(statePath(data));
   const state: CloudState = { ...raw, relay_urls: raw.relay_urls ?? [], peers: raw.peers ?? [], revocations: raw.revocations ?? [] };
+  const hub = cloudHubOf(raw.hub);
+  if (hub !== null) state.hub = hub;
+  else delete state.hub;
   if (typeof raw.workspace_emoji === "string" && raw.workspace_emoji !== "") state.workspace_emoji = raw.workspace_emoji;
   else delete state.workspace_emoji;
   if (typeof raw.workspace_icon === "string" && raw.workspace_icon !== "") state.workspace_icon = raw.workspace_icon;
@@ -349,6 +448,13 @@ export function readState(data: string): CloudState | null {
   else delete state.ways;
   if (Array.isArray(raw.stillfail_relays)) state.stillfail_relays = raw.stillfail_relays.filter((u: unknown): u is string => typeof u === "string");
   else delete state.stillfail_relays;
+  if (Array.isArray(raw.relay_entries)) state.relay_entries = raw.relay_entries.filter((u: unknown): u is string => typeof u === "string");
+  else delete state.relay_entries;
+  if (raw.relay_entry_targets !== null && typeof raw.relay_entry_targets === "object" && !Array.isArray(raw.relay_entry_targets)) {
+    const targets: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.relay_entry_targets)) if (typeof v === "string") targets[k] = v;
+    state.relay_entry_targets = targets;
+  } else delete state.relay_entry_targets;
   const rig = rigSelfOf(raw.rig);
   if (rig !== null) state.rig = rig;
   else delete state.rig;
@@ -423,6 +529,8 @@ function stateText(s: CloudState): string {
     relay_url: s.relay_url, relay_urls: s.relay_urls, grant_keys: s.grant_keys, peers: s.peers, revocations: s.revocations,
   };
   if (s.stillfail_relays !== undefined) out.stillfail_relays = s.stillfail_relays;
+  if (s.relay_entries !== undefined && s.relay_entries.length > 0) out.relay_entries = s.relay_entries;
+  if (s.relay_entry_targets !== undefined && Object.keys(s.relay_entry_targets).length > 0) out.relay_entry_targets = s.relay_entry_targets;
   if (s.mesh_relays !== undefined) out.mesh_relays = s.mesh_relays;
   if (s.gateway_keys !== undefined) out.gateway_keys = s.gateway_keys;
   if (s.removed_at !== undefined) out.removed_at = s.removed_at;
@@ -434,6 +542,7 @@ function stateText(s: CloudState): string {
   if (s.rig_pending !== undefined && Object.keys(s.rig_pending).length > 0) out.rig_pending = s.rig_pending;
   if (s.rig_due !== undefined && s.rig_due.length > 0) out.rig_due = s.rig_due;
   if (s.full_pending !== undefined && Object.keys(s.full_pending).length > 0) out.full_pending = s.full_pending;
+  if (s.hub !== undefined && cloudHubOf(s.hub) !== null) out.hub = s.hub;
   return JSON.stringify(out, null, 2);
 }
 
@@ -499,6 +608,12 @@ export class Cloud {
   lock: KeptLock | null;
   /// The locks of the workspaces it joined, pinned there, by workspace (read from their files on first use).
   private joinedLocks = new Map<string, KeptLock | null>();
+  /// Ephemeral per-workspace staging for pre-binding personal logs offered during unverified moved-lock bootstrap
+  /// (mesh/lock-sync.ts); never persisted or shared with `PersonChains` until bound by workspace bodies.
+  readonly bootstrapStaged = new Map<string, Map<string, Entry[]>>();
+  /// Optional hook invoked when an unvouched control-plane-listed rig tries to connect to this full station
+  /// (connection is still refused fail-closed, while the station immediately re-probes `rig.proof`).
+  onUnvouchedRig?: (ws: string, peer: string) => void;
   /// What joining each workspace named to pin (`pendingLock`), as its file has it, by workspace: kept only while the
   /// locks directory is watched, which tells when another process changes one (`reloadJoined`). `memberships` asks it
   /// of every joined workspace on each call, hundreds a second on a busy station.
@@ -562,7 +677,10 @@ export class Cloud {
     if (watchFiles) try {
       this.watcher = watch(meshDir(data), { persistent: false }, (_, name) => {
         if (name === "cloud.json" && !this.writing) this.reload();
+        if (name === "lock.json.reset-receipt" && !this.writing) this.resetReceipts?.delete(lockPath(this.data));
         if (name === "lock.json" && !this.writing) this.reloadLock();
+        // `lock reset --person`: room for a person's chain asked at the machine, granted by this process (`applyResets`)
+        if (name === null || name === "person-reset.json") void personChains.get(this)?.applyResets();
       });
       // The watch failing later (macOS turning it down: EMFILE) ends it, not the station.
       this.watcher.on("error", (error) => {
@@ -586,6 +704,11 @@ export class Cloud {
     }
   }
 
+  /// Whether this is the station's own Cloud, watching the mesh directory (a command's at the machine is not).
+  watching(): boolean {
+    return this.watcher !== undefined;
+  }
+
   close() {
     const closed = this.network?.close();
     this.watcher?.close();
@@ -606,9 +729,19 @@ export class Cloud {
     }
     // Written by another (`stillfail` on this machine): what this one last wrote is not what is there.
     this.written = null;
-    // (Joining there may have named a lock to pin beside it.)
+    // Joining or home promotion may have moved lock.json / locks/<ws>.json or named a pending lock beside cloud.json.
+    const nextLock = readLock(this.data);
+    const lockChanged = keptText(nextLock) !== keptText(this.lock) || (nextLock?.state === null) !== (this.lock?.state === null);
+    this.lock = nextLock;
+    this.joinedLocks?.clear();
     this.joinedPending?.clear();
-    if (tell || JSON.stringify(next) !== JSON.stringify(this.state)) {
+    this.offLogs?.clear();
+    this.resetReceipts?.clear();
+    if (next?.workspace !== this.state?.workspace) {
+      this.planePeers = null;
+      this.planeGateways = undefined;
+    }
+    if (tell || lockChanged || !isDeepStrictEqual(next, this.state)) {
       this.state = next;
       setStationCloud(next?.origin);
       this.tell();
@@ -616,6 +749,7 @@ export class Cloud {
   }
 
   reloadLock() {
+    this.resetReceipts?.delete(lockPath(this.data));
     const next = readLock(this.data);
     if (keptText(next) === keptText(this.lock) && (next?.state === null) === (this.lock?.state === null)) return;
     this.lock = next;
@@ -626,6 +760,7 @@ export class Cloud {
   /// The joined workspaces' locks read again from their files (another process changed one: `lock reset --workspace`, a
   /// join on this machine); told when one did.
   reloadJoined() {
+    this.resetReceipts?.clear();
     const locks = (this.joinedLocks ??= new Map());
     const changed = [...locks].filter(([ws, was]) => {
       const now = readLock(this.data, ws);
@@ -689,6 +824,23 @@ export class Cloud {
     const id = this.idOf(at);
     if (id === "" || this.locked(at) !== null) return {};
     return personalVaultChains(id, { chains: personChainsOf(this), members: seenDevicesOf(this) }, held);
+  }
+
+  /// All valid kept personal-lock chains of `sub` on this station outside security mode (GET /vault/boxes `ownChains`).
+  vaultOwnChains(ws: string | null | undefined, sub: string): unknown[][] {
+    const at = ws === undefined || ws === null || ws === this.home() ? null : ws;
+    const id = this.idOf(at);
+    if (id === "" || this.locked(at) !== null || sub === "") return [];
+    return personalOwnVaultChains(id, { chains: personChainsOf(this), members: seenDevicesOf(this) }, sub);
+  }
+
+  /// Non-chosen chains in each member's connected 24-word recovery succession component outside security mode
+  /// (`GET /vault/boxes` `chainPaths`), so teammates who skipped an intermediate replacement verify `A -> B -> C`.
+  vaultChainPaths(ws?: string | null, held?: VaultsHeld): Record<string, unknown[][]> {
+    const at = ws === undefined || ws === null || ws === this.home() ? null : ws;
+    const id = this.idOf(at);
+    if (id === "" || this.locked(at) !== null) return {};
+    return personalVaultChainPaths(id, { chains: personChainsOf(this), members: seenDevicesOf(this) }, held);
   }
 
   /// What says which of the stations the control plane lists in `ws` are the workspace's: the lock in force, or, where
@@ -782,7 +934,12 @@ export class Cloud {
     const li = this.list(ws);
     if (li === null || li.state === null || li.waiting === true) return new Set();
     const st = li.state;
-    if (st.stations.has(key) || st.devices.has(key) || [...st.devices.values()].some((d) => d.sign_key === key)) return "all";
+    if (
+      st.stations.has(key)
+      || st.devices.has(key)
+      || [...st.devices.values()].some((d) => d.sign_key === key)
+      || (st.extraDevices !== undefined && st.extraDevices.some((e) => e.device.id === key || e.device.sign_key === key))
+    ) return "all";
     // A rig of the workspace its person signed for: before a move it pinned the whole chain, which says all the
     // bodies say; after, it is given them as a station the list names is (person-sync.ts brings them). Signed for,
     // on or off (`rigVouched` itself, never `rigs`, which while off is the control plane's word alone: a key the plane
@@ -934,10 +1091,20 @@ export class Cloud {
     const s = state4Moved(id, l.entries, logs.map(([, es]) => es), kept, now);
     const out = s.on === "on" || s.on === "off" ? { state: s.state } : { state: state4(id, root, [], [], now).state, waiting: true as const };
     const st = out.state;
+    const deviceSummaries = [
+      ...[...st.devices.values()].map((d) => [d, [...(st.signKeys?.get(d.id) ?? [])].sort()] as const),
+      ...(st.extraDevices?.map((e) => [e.device, [...e.signKeys].sort()] as const) ?? []),
+    ]
+      .map(([d, sks]) => [d.id, d.sub, d.kind, d.sign_key ?? null, sks, d.own, d.exp ?? null] as const)
+      .sort((a, b) => {
+        const ka = canonical(a);
+        const kb = canonical(b);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
     const word = createHash("sha256").update(canonical({
       on: s.on, origins: st.origins, rp_id: st.rp_id, cloud_keys: st.cloud_keys ?? null,
       members: [...st.members].sort(([a], [b]) => (a < b ? -1 : 1)), persons: [...st.persons].sort(([a], [b]) => (a < b ? -1 : 1)),
-      devices: [...st.devices.keys()].sort(), stations: [...st.stations.keys()].sort(),
+      devices: deviceSummaries, stations: [...st.stations.keys()].sort(),
     })).digest("hex");
     sayWord(st, word);
     // (what the state is made of: the root's log, each one a member is bound by, each holding a statement of this
@@ -1010,18 +1177,20 @@ export class Cloud {
         for (const [from, to] of [
           [lockPath(this.data), joinedLockPath(this.data, oldHome)],
           [turnedOffPath(lockPath(this.data)), turnedOffPath(joinedLockPath(this.data, oldHome))],
+          [resetReceiptPath(lockPath(this.data)), resetReceiptPath(joinedLockPath(this.data, oldHome))],
           [pendingLockPath(this.data), joinedPendingPath(this.data, oldHome)],
         ] as const) {
-          if (existsSync(from)) renameSync(from, to); // sync: atomic lock handover beside cloud.json
+          if (existsSync(from)) renameSyncRetrying(from, to); // sync: atomic lock handover beside cloud.json
           else rmSync(to, { force: true }); // sync: atomic lock handover beside cloud.json
         }
       }
       for (const [from, to] of [
         [joinedLockPath(this.data, ws), lockPath(this.data)],
         [turnedOffPath(joinedLockPath(this.data, ws)), turnedOffPath(lockPath(this.data))],
+        [resetReceiptPath(joinedLockPath(this.data, ws)), resetReceiptPath(lockPath(this.data))],
         [joinedPendingPath(this.data, ws), pendingLockPath(this.data)],
       ] as const) {
-        if (existsSync(from)) renameSync(from, to);
+        if (existsSync(from)) renameSyncRetrying(from, to); // sync: atomic lock handover beside cloud.json
         else rmSync(to, { force: true });
       }
     } finally {
@@ -1035,6 +1204,7 @@ export class Cloud {
       this.joinedPending?.delete(oldHome);
     }
     this.offLogs?.clear();
+    this.resetReceipts?.clear();
     this.planeLockSeqs.delete(ws);
     log.info("lock", "a workspace this station joined took over as its home one; its lock is the home one's now", { workspace: ws, locked: this.lock !== null, demoted: demoteOldHome ? oldHome : undefined });
     return true;
@@ -1180,6 +1350,8 @@ export class Cloud {
       try {
         mkdirSync(dirname(path), { recursive: true });
         writePrivate(path, JSON.stringify(kept.aside.length > 0 ? { entries: kept.entries, aside: kept.aside } : { entries: kept.entries }, null, 2));
+        rmSync(resetReceiptPath(path), { force: true }); // sync: clear stale reset receipt atomically on lock write
+        this.resetReceipts?.set(path, null);
       } finally {
         wall.after(100, () => (this.writing = false));
       }
@@ -1252,10 +1424,31 @@ export class Cloud {
     (this.offLogs ??= new Map()).set(path, g === undefined ? null : (off.logs[g] ?? null));
   }
 
-  /// Takes the lock away on this machine (`stillfail lock reset`): kept beside as lock.json.reset-<time>.
+  /// Signed station reset receipt for `ws`, served on `GET /lock` ONLY when no lock is currently pinned there and the
+  /// receipt matches `(ws, thisStationId)`. Cached per lock path and invalidated on watch/reload/repin.
+  private resetReceipts = new Map<string, LockResetReceipt | null>();
+
+  lockReset(ws: string | null = null): LockResetReceipt | null {
+    if (this.lockOf(ws) !== null || this.data === undefined) return null;
+    const home = this.isHome(ws);
+    const expectedWs = home ? this.state?.workspace : ws!;
+    const expectedStation = this.state?.station;
+    if (!expectedWs || !expectedStation) return null;
+    const path = home ? lockPath(this.data) : joinedLockPath(this.data, ws!);
+    const cache = (this.resetReceipts ??= new Map());
+    if (!cache.has(path)) cache.set(path, readResetReceipt(path));
+    const r = cache.get(path) ?? null;
+    if (r === null || r.ws !== expectedWs || r.station !== expectedStation) return null;
+    return r;
+  }
+
+  /// Takes the lock away on this machine (`stillfail lock reset`): emits a signed reset receipt first, then renames
+  /// lock.json aside as lock.json.reset-<time>.
   static resetLock(data: string): boolean {
     if (!existsSync(lockPath(data))) return false;
-    renameSync(lockPath(data), `${lockPath(data)}.reset-${nowSecs()}`);
+    const at = nowSecs();
+    writeResetReceiptFor(data, lockPath(data), at);
+    renameSyncRetrying(lockPath(data), `${lockPath(data)}.reset-${at}`); // sync: the command line's lock reset
     return true;
   }
 
@@ -1267,19 +1460,23 @@ export class Cloud {
   /// write and its sync on the main thread, the same bytes each time), tells the listeners.
   update(change: (s: CloudState) => void) {
     if (!this.state) return;
+    const prev = structuredClone(this.state);
     change(this.state);
-    setStationCloud(this.state.origin);
     const text = stateText(this.state);
     if (text !== this.written) {
       this.writing = true;
       try {
         writePrivate(statePath(this.data), text);
         this.written = text;
+      } catch (e) {
+        this.state = prev;
+        throw e;
       } finally {
         // Its own write, seen by the file's watch a moment later (the file system's time).
         wall.after(100, () => (this.writing = false)); // timer: a debounce of a burst (its own write, which the watch of cloud.json sees a moment later)
       }
     }
+    setStationCloud(this.state.origin);
     this.tell();
   }
 
@@ -1374,6 +1571,105 @@ export class Cloud {
     return anyLocked ? "home" : null;
   }
 
+  /// Whether the control plane's last roster lists `peer` as another full station of `ws` (before the workspace's lock
+  /// filters it): what a station or rig waiting for a moved chain's state, or a joined rig awaiting its lock, accepts
+  /// bootstrap messages from (mesh/peer.ts).
+  planePeerIn(ws: string, peer: string): boolean {
+    const s = this.state;
+    if (s === null || !s.workspace || this.removed() || !ws || peer === "" || peer === s.station) return false;
+    const list = ws === s.workspace ? (this.planePeers ?? s.peers) : ((s.joined ?? []).find((j) => j.workspace === ws)?.peers ?? []);
+    return list.some((p) => p?.id === peer);
+  }
+
+  /// Cached result of `syncingMoved` per workspace, keyed on lock head, waiting flag, person-chain version, and bodies version.
+  private syncingMovedCache = new Map<string, { key: string; syncing: boolean }>();
+
+  /// Whether `ws` has a pinned moved chain whose trusted logs (the root log and bound owner/admin logs) are still
+  /// missing a log or a committed statement body: until those arrive, a station added after the move cannot yet appear
+  /// in `state4Moved.stations` and must be allowed to finish `personSyncWith` / `bodiesSyncWith`.
+  private syncingMoved(ws: string | null): boolean {
+    const l = this.chain(ws);
+    const root = l?.state?.moved;
+    if (l === null || root === undefined) return false;
+    const locked = this.locked(ws);
+    if (locked === null) return false;
+    if (locked.waiting === true) return true;
+    const state = locked.state;
+    if (state === null) return false;
+    const id = this.idOf(ws);
+    const bodies = this.bodies(ws);
+    const cacheKey = `${l.state?.head ?? ""}:${this.forceWord(ws)}:${this.personsVer ?? 0}:${bodies.version}`;
+    const cache = (this.syncingMovedCache ??= new Map());
+    const hit = cache.get(id);
+    if (hit !== undefined && hit.key === cacheKey) return hit.syncing;
+    const trusted = new Set<string>([root]);
+    for (const [sub, genesis] of state.persons) {
+      const role = state.members.get(sub)?.role;
+      if (role === "owner" || role === "admin") trusted.add(genesis);
+    }
+    const chains = personChainsOf(this);
+    let syncing = false;
+    for (const g of trusted) {
+      const es = chains.kept(g);
+      if (es === null) {
+        syncing = true;
+        break;
+      }
+      const t = wsTag(id, g);
+      for (const e of es as Entry[]) {
+        const b = e.body as { t?: unknown; h?: unknown } | null;
+        if (e.kind === "ws" && b?.t === t && typeof b.h === "string" && !bodies.has(b.h)) {
+          syncing = true;
+          break;
+        }
+      }
+      if (syncing) break;
+    }
+    cache.set(id, { key: cacheKey, syncing });
+    return syncing;
+  }
+
+  /// Whether `peer` (listed by the control plane, not yet in the lock-filtered roster) may reach this station in
+  /// `workspace` (or any workspace when omitted) solely to bootstrap safe-mode state:
+  /// - `"waiting"`: this station or rig pinned a moved chain and is still missing its root log, a bound owner/admin
+  ///   log, or a committed statement body (`syncingMoved`), excluding peers already explicitly removed by an in-force
+  ///   removal (`outOf`), so stations added after the move can bring head-only personal logs and statement bodies (and
+  ///   owner-verified `rig.added`/`rig.proof` on a rig);
+  /// - `"rig-pinning"`: this machine is a rig of joined workspace `ws` whose lock is not pinned yet (`leftOut` is
+  ///   `"unpinned"` or `"pending"`, never `"home"`), so workspace stations can bring owner-verified `rig.added` (FB-45)
+  ///   and read `rig.proof`.
+  bootstrapPeer(peer: string, workspace?: string | null): "waiting" | "rig-pinning" | null {
+    const s = this.state;
+    if (s === null || !s.workspace || this.removed() || !this.peersCurrent || peer === "" || peer === s.station) return null;
+    const check = (ws: string): "waiting" | "rig-pinning" | null => {
+      if (!this.planePeerIn(ws, peer)) return null;
+      const w = ws === s.workspace ? null : ws;
+      if (this.syncingMoved(w)) {
+        const l = this.lockOf(w);
+        const root = l?.state?.moved;
+        const locked = this.locked(w);
+        if (l !== null && root !== undefined && locked !== null && locked.waiting !== true && this.outOf(w, l, root).has(peer)) {
+          return null;
+        }
+        return "waiting";
+      }
+      if (w !== null && this.rigIn(ws) !== null) {
+        const left = this.leftOut(ws);
+        if (left === "unpinned" || left === "pending") return "rig-pinning";
+      }
+      return null;
+    };
+    if (workspace !== undefined && workspace !== null) return check(workspace);
+    const homeHit = check(s.workspace);
+    if (homeHit !== null) return homeHit;
+    for (const j of s.joined ?? []) {
+      if (j.workspace === s.workspace) continue;
+      const hit = check(j.workspace);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
   /// The rigs of `workspace` this station sends work to: those the control plane names, in security mode only those
   /// their person signed for (`rigVouched`). None while the roster is not current, none where this station is a rig in
   /// `workspace`, none outside the workspace.
@@ -1425,6 +1721,30 @@ export class Cloud {
     const s = this.state;
     if (!s) return [];
     return (s.relay_urls.length > 0 ? s.relay_urls : [s.relay_url]).filter((u) => URL.canParse(u));
+  }
+
+  /// Forwarding entrances whose target relay is in `activeRelays` (defaults to `this.relays()`), paired with the
+  /// canonical active relay URL so iroh matches them inside the same relay connection.
+  relayEntries(activeRelays: readonly string[] = this.relays()): { entry: string; relay: string }[] {
+    const s = this.state;
+    if (!s?.relay_entries?.length || !s.relay_entry_targets) return [];
+    const norm = (u: string) => (URL.canParse(u) ? new URL(u).href : u).replace(/\/+$/, "");
+    const byNorm = new Map<string, string>();
+    for (const r of activeRelays) if (URL.canParse(r)) byNorm.set(norm(r), r);
+    const out: { entry: string; relay: string }[] = [];
+    const seen = new Set<string>();
+    for (const entry of s.relay_entries) {
+      if (!URL.canParse(entry)) continue;
+      const ne = norm(entry);
+      if (seen.has(ne) || byNorm.has(ne)) continue;
+      const target = Object.entries(s.relay_entry_targets).find(([k]) => norm(k) === ne)?.[1];
+      if (!target || !URL.canParse(target)) continue;
+      const relay = byNorm.get(norm(target));
+      if (relay === undefined) continue;
+      seen.add(ne);
+      out.push({ entry, relay });
+    }
+    return out;
   }
 
   /// The roster said last is no longer the socket's (presence.ts `lapse`): still taken, unless the station was removed;

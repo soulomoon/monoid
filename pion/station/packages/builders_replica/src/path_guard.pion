@@ -1,0 +1,954 @@
+// Security path, symlink, transcript allowlist, and restore-auth guards shared by
+// carry.pion, export.pion, and restore.pion.
+
+import "base_codec"
+import "js_json"
+import "locate"
+import "sql_db"
+
+extern "C" fn sfc_mkdir_excl(path : Ptr) -> Int
+extern "C" fn sfc_open_excl(path : Ptr, mode : Int) -> Int
+extern "C" fn sfc_fsync(fd : Int) -> Int
+extern "C" fn sfc_publish_excl(from : Ptr, to : Ptr) -> Int
+
+pub fn c_mkdir_excl(path : String) -> Int {
+  let rc = sfc_mkdir_excl(path.as_cstr())
+  let _ = path.length()
+  rc
+}
+
+pub fn c_open_excl(path : String, mode : Int) -> Int {
+  let rc = sfc_open_excl(path.as_cstr(), mode)
+  let _ = path.length()
+  rc
+}
+
+pub fn c_fsync(fd : Int) -> Int {
+  sfc_fsync(fd)
+}
+
+pub fn c_publish_excl(from : String, to : String) -> Int {
+  let rc = sfc_publish_excl(from.as_cstr(), to.as_cstr())
+  let _ = from.length()
+  let _ = to.length()
+  rc
+}
+
+pub fn has_nul(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) == 0 {
+      return true
+    }
+  }
+  false
+}
+
+fn is_windows_device_name(name : String) -> Bool {
+  let b = name.to_bytes()
+  let mut end = match str_find_byte(name, 46, 0) { Some(i) => i; None => b.length() }
+  while end > 0 && (b[end - 1].to_int() & 0xFF) == 32 { end = end - 1 }
+  if end < 3 || end > 4 { return false }
+  let up = fn(i : Int) -> Int { let c = b[i].to_int() & 0xFF; if c >= 97 && c <= 122 { c - 32 } else { c } }
+  let (u0, u1, u2) = (up(0), up(1), up(2))
+  if end == 3 {
+    return (u0 == 67 && u1 == 79 && u2 == 78) || (u0 == 80 && u1 == 82 && u2 == 78) ||
+    (u0 == 65 && u1 == 85 && u2 == 88) || (u0 == 78 && u1 == 85 && u2 == 76)
+  }
+  let c3 = b[3].to_int() & 0xFF
+  c3 >= 49 && c3 <= 57 && ((u0 == 67 && u1 == 79 && u2 == 77) || (u0 == 76 && u1 == 80 && u2 == 84))
+}
+
+fn is_hex12(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 12 {
+    return false
+  }
+  for i in 0..<12 {
+    let c = b[i].to_int() & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn valid_single_filename(name : String) -> Bool {
+  if name == "" || name == "." || name == ".." {
+    return false
+  }
+  let b = name.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 0 || c == 47 || c == 92 || c == 58 { // NUL, '/', '\\', ':'
+      return false
+    }
+  }
+  !is_windows_device_name(name)
+}
+
+/// Shared security primitive: verify `path` is strictly under `root`, has no empty/`.`/`..`/NUL
+/// segments, has no symlink among any existing intermediate directory under `root`, and its
+/// canonical parent directory (`realpath`) remains within `realpath(root)`.
+pub fn Files::safe_place(self : Files, root : String, path : String) -> Result[String, String] {
+  if has_nul(root) || has_nul(path) {
+    return Err("unsafe path containing NUL byte")
+  }
+  let resolved_root = self.resolve(root)
+  let resolved_path = self.resolve(path)
+  let rel = match self.under_of(resolved_root, resolved_path) {
+    Some(r) => if r != "" { r } else { return Err("unsafe path outside root: " + resolved_path) }
+    None => return Err("unsafe path outside root: " + resolved_path)
+  }
+  let parts = self.segments(rel)
+  if parts.length() == 0 {
+    return Err("unsafe empty relative path")
+  }
+  for i in 0..<parts.length() {
+    let seg = parts[i]
+    if seg == "" || seg == "." || seg == ".." {
+      return Err("unsafe path segment in: " + resolved_path)
+    }
+  }
+  let mut cur = resolved_root
+  let parent_count = parts.length() - 1
+  for i in 0..<parent_count {
+    cur = self.join([cur, parts[i]])
+    match self.lstat(cur) {
+      Some((kind, _, _, _)) => {
+        if kind == "link" {
+          return Err("unsafe path: intermediate directory is a symlink: " + cur)
+        }
+        if kind != "dir" {
+          return Err("unsafe path: intermediate component is not a directory: " + cur)
+        }
+      }
+      None => break
+    }
+  }
+  let real_root = self.real_of(resolved_root)
+  let real_parent = self.real_of(self.dir_of(resolved_path))
+  if !self.within(real_parent, real_root) {
+    return Err("unsafe path: resolved parent escapes root: " + resolved_path)
+  }
+  Ok(resolved_path)
+}
+
+/// Pure lexical/shape check for a restored attachment path (no disk I/O):
+/// strictly `<data_dir>/sessions/<c>/<id>/workspace/uploads/<file>` or
+/// `<data_dir>/sessions/<c>/<id>/workspace/uploads/<station12>/<file>`, no `.`/`..`/NUL.
+pub fn Files::valid_restore_attachment_shape(self : Files, data_dir : String, path : String) -> Result[String, String] {
+  if has_nul(data_dir) || has_nul(path) {
+    return Err("unsafe path containing NUL byte")
+  }
+  let resolved_root = self.resolve(data_dir)
+  let resolved = self.resolve(path)
+  let rel = match self.under_of(resolved_root, resolved) {
+    Some(r) => if r != "" { r } else { return Err("unsafe restored attachment path outside data dir: " + resolved) }
+    None => return Err("unsafe restored attachment path outside data dir: " + resolved)
+  }
+  let parts = self.segments(rel)
+  for i in 0..<parts.length() {
+    let seg = parts[i]
+    if seg == "" || seg == "." || seg == ".." {
+      return Err("unsafe path segment in restored attachment: " + resolved)
+    }
+  }
+  let ok_shape = parts.length() >= 6 && parts.length() <= 7 &&
+  parts[0] == "sessions" && parts[1] != "" && parts[2] != "" &&
+  parts[3] == "workspace" && parts[4] == "uploads" &&
+  if parts.length() == 6 { valid_single_filename(parts[5]) } else { is_hex12(parts[5]) && valid_single_filename(parts[6]) }
+  if !ok_shape {
+    return Err("unsafe restored attachment path outside sessions/<c>/<id>/workspace/uploads/: " + resolved)
+  }
+  Ok(resolved)
+}
+
+/// Verify a restored attachment destination is strictly under `<data_dir>/sessions/<c>/<id>/workspace/uploads/<file>`
+/// (or `<data_dir>/sessions/<c>/<id>/workspace/uploads/<station12>/<file>`), symlink-free in every parent component,
+/// and not a symlink itself.
+pub fn Files::safe_restore_attachment(self : Files, data_dir : String, path : String) -> Result[String, String] {
+  match self.valid_restore_attachment_shape(data_dir, path) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let resolved = match self.safe_place(data_dir, path) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match self.lstat(resolved) {
+    Some((kind, _, _, _)) => {
+      if kind == "link" {
+        return Err("unsafe restored attachment destination is a symlink: " + resolved)
+      }
+      if kind != "file" {
+        return Err("unsafe restored attachment destination is not a regular file: " + resolved)
+      }
+    }
+    None => ()
+  }
+  Ok(resolved)
+}
+
+/// Extract the 2-level session room `<root>/sessions/<c>/<id>` from a resolved path under `data_dir`.
+pub fn Files::session_room_of_path(self : Files, data_dir : String, path : String) -> Option[String] {
+  let resolved_root = self.resolve(data_dir)
+  let resolved = self.resolve(path)
+  let sessions_root = self.join([resolved_root, "sessions"])
+  match self.under_of(sessions_root, resolved) {
+    Some(rel) => {
+      let parts = self.segments(rel)
+      if parts.length() >= 2 && parts[0] != "" && parts[1] != "" && parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." {
+        Some(self.join([sessions_root, parts[0], parts[1]]))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+/// Validate content-addressed blob `<from_dir>/<hash>`: `hash_ok(hash)`, regular file (no symlink),
+/// and canonical path locked inside `from_dir`. Returns `Ok(None)` if missing.
+pub fn Files::safe_blob(self : Files, from_dir : String, hash : String) -> Result[Option[String], String] {
+  if !hash_ok(hash) {
+    return Err("invalid blob hash: " + hash)
+  }
+  let resolved_from = self.resolve(from_dir)
+  let blob = self.join([resolved_from, hash])
+  match self.lstat(blob) {
+    None => Ok(None)
+    Some((kind, _, _, _)) => {
+      if kind != "file" {
+        return Err("unsafe blob is not a regular file: " + hash)
+      }
+      let real_from = self.real_of(resolved_from)
+      let real_blob = self.real_of(blob)
+      if !self.within(real_blob, real_from) {
+        return Err("unsafe blob escapes source dir: " + hash)
+      }
+      Ok(Some(blob))
+    }
+  }
+}
+
+/// Derive a carry session's allowed exact 2-level room directory `<root>/sessions/<c>/<id>` from `s.room` / `s.workspace`.
+/// If `raw_room` is present, it MUST parse as an exact 2-level room (never falls back to `raw_workspace` on malformed room).
+/// If both `raw_room` and `raw_workspace` are present, they MUST agree on the same 2-level room.
+pub fn Files::session_room_from_meta(
+  self : Files,
+  root : String,
+  was : String,
+  data : String,
+  raw_room : String,
+  raw_workspace : String,
+) -> Option[String] {
+  let room_opt : Option[String] = if raw_room != "" {
+    let r = self.resolve(moved(self, raw_room, was, data))
+    match self.session_room_of_path(root, r) {
+      Some(sr) if self.key(sr) == self.key(r) => Some(sr)
+      _ => return None
+    }
+  } else {
+    None
+  }
+  let ws_opt : Option[String] = if raw_workspace != "" {
+    self.session_room_of_path(root, moved(self, raw_workspace, was, data))
+  } else {
+    None
+  }
+  match (room_opt, ws_opt) {
+    (Some(r), Some(w)) => if self.key(r) == self.key(w) { Some(r) } else { None }
+    (Some(r), None) => Some(r)
+    (None, Some(w)) => Some(w)
+    _ => None
+  }
+}
+
+/// Check whether a transcript or CLI-kept path under `data_dir` matches at least one authorized
+/// transcript token (exact prefix, path segment, or filename stem).
+fn is_ascii_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+/// Exact DSH version transcript filename: `session.v<digits>.jsonl` or `session.v<digits>.jsonl.zst`
+/// (aligned with `locate/src/paths.pion:491`).
+fn dsh_version_file(name : String) -> Bool {
+  let stem = if str_has_suffix(name, ".jsonl.zst") {
+    str_slice(name, 0, name.to_bytes().length() - 10)
+  } else if str_has_suffix(name, ".jsonl") {
+    str_slice(name, 0, name.to_bytes().length() - 6)
+  } else {
+    return false
+  }
+  if !str_has_prefix(stem, "session.v") {
+    return false
+  }
+  let sb = stem.to_bytes()
+  if sb.length() <= 9 {
+    return false
+  }
+  for i in 9..<sb.length() {
+    if !is_ascii_digit(sb[i].to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Single source of truth for deriving a session's 2-level room `<data_dir>/sessions/<connect>/<dir>`
+/// from its session key (aligned with `station/src/sessions/internal.ts:sessionRoomDirOf`).
+pub fn Files::session_room_dir_of(self : Files, data_dir : String, key : String) -> Option[String] {
+  if key == "" || has_nul(key) { return None }
+  let at = match str_find_byte(key, 58, 0) { Some(i) if i > 0 => i; _ => return None }
+  let connect = str_slice(key, 0, at)
+  let rest = str_slice(key, at + 1, key.to_bytes().length())
+  if rest == "" || !valid_single_filename(connect) { return None }
+  let dir_name = match str_find_byte(rest, 58, 0) {
+    Some(colon) if colon > 0 => {
+      let channel = str_slice(rest, 0, colon)
+      let ts = str_slice(rest, colon + 1, rest.to_bytes().length())
+      if ts == "" { return None }
+      let ts_clean = match str_find_byte(ts, 46, 0) {
+        Some(dot) => str_slice(ts, 0, dot) + "-" + str_slice(ts, dot + 1, ts.to_bytes().length())
+        None => ts
+      }
+      channel + "-" + ts_clean
+    }
+    _ => rest
+  }
+  if !valid_single_filename(dir_name) { return None }
+  Some(self.join([self.resolve(data_dir), "sessions", connect, dir_name]))
+}
+
+fn bytes_match_pattern(rb : Bytes, pat : String) -> Bool {
+  let pb = pat.to_bytes()
+  if rb.length() <= pb.length() {
+    return false
+  }
+  for i in 0..<pb.length() {
+    let p = pb[i].to_int()
+    let c = rb[i].to_int()
+    if p == 100 {
+      if !is_ascii_digit(c) { return false }
+    } else if c != p {
+      return false
+    }
+  }
+  true
+}
+
+/// Extract exact full Codex session ID from `rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl(.zst)`,
+/// `rollout-<id>.jsonl(.zst)`, or `<id>.jsonl(.zst)` — never suffix-overlap matching.
+fn codex_rollout_session_id(base : String) -> Option[String] {
+  let stem = if str_has_suffix(base, ".jsonl.zst") {
+    str_slice(base, 0, base.to_bytes().length() - 10)
+  } else if str_has_suffix(base, ".jsonl") {
+    str_slice(base, 0, base.to_bytes().length() - 6)
+  } else {
+    return None
+  }
+  if stem == "" {
+    return None
+  }
+  if !str_has_prefix(stem, "rollout-") {
+    return Some(stem)
+  }
+  let rest = str_slice(stem, 8, stem.to_bytes().length())
+  let rb = rest.to_bytes()
+  if bytes_match_pattern(rb, "dddd-dd-ddTdd-dd-dd-") {
+    Some(str_slice(rest, 20, rb.length()))
+  } else if bytes_match_pattern(rb, "dddd-dd-dd-") {
+    Some(str_slice(rest, 11, rb.length()))
+  } else if rest != "" {
+    Some(rest)
+  } else {
+    None
+  }
+}
+
+/// Whether `path` is a legacy pre-session `<data_dir>/uploads/<single_safe_file>` staging attachment.
+pub fn Files::is_legacy_data_uploads(self : Files, data_dir : String, path : String) -> Bool {
+  if has_nul(path) {
+    return false
+  }
+  let resolved_root = self.resolve(data_dir)
+  let resolved_path = self.resolve(path)
+  let rel = match self.under_of(resolved_root, resolved_path) {
+    Some(r) => r
+    None => return false
+  }
+  let parts = self.segments(rel)
+  parts.length() == 2 && parts[0] == "uploads" && valid_single_filename(parts[1])
+}
+
+pub fn Files::transcript_path_allowed(
+  self : Files,
+  data_dir : String,
+  path : String,
+  allowed : Array[String],
+) -> Bool {
+  if allowed.length() == 0 {
+    return false
+  }
+  let resolved_root = self.resolve(data_dir)
+  let resolved_path = self.resolve(path)
+  let rel = match self.under_of(resolved_root, resolved_path) {
+    Some(r) => r
+    None => return false
+  }
+  let parts = self.segments(rel)
+  let path_key = self.key(resolved_path)
+  for i in 0..<allowed.length() {
+    let raw = allowed[i]
+    if raw == "" || has_nul(raw) {
+      continue
+    }
+    if str_has_prefix(raw, "codex-id:") {
+      let cid = str_slice(raw, 9, raw.to_bytes().length())
+      if cid != "" && valid_single_filename(cid) && parts.length() >= 3 && self.key(parts[0]) == "transcripts" && self.key(parts[1]) == "codex" {
+        let base = parts[parts.length() - 1]
+        match codex_rollout_session_id(base) {
+          Some(parsed_id) if self.key(parsed_id) == self.key(cid) => return true
+          _ => ()
+        }
+      }
+      continue
+    }
+    if str_has_prefix(raw, "grok-id:") {
+      let gid = str_slice(raw, 8, raw.to_bytes().length())
+      if gid != "" &&
+      valid_single_filename(gid) &&
+      parts.length() == 5 &&
+      self.key(parts[0]) == "transcripts" &&
+      self.key(parts[1]) == "grok" &&
+      valid_single_filename(parts[2]) &&
+      self.key(parts[3]) == self.key(gid) &&
+      (self.key(parts[4]) == "chat_history.jsonl" || self.key(parts[4]) == "chat_history.jsonl.zst") {
+        return true
+      }
+      continue
+    }
+    if str_has_prefix(raw, "dsh-id:") {
+      let did = str_slice(raw, 7, raw.to_bytes().length())
+      if did != "" &&
+      valid_single_filename(did) &&
+      parts.length() == 5 &&
+      self.key(parts[0]) == "transcripts" &&
+      self.key(parts[1]) == "dsh" &&
+      valid_single_filename(parts[2]) &&
+      self.key(parts[3]) == self.key(did) &&
+      dsh_version_file(parts[4]) {
+        return true
+      }
+      continue
+    }
+    let allowed_abs = if self.absolute(raw) {
+      self.resolve(raw)
+    } else {
+      self.resolve_in(resolved_root, raw)
+    }
+    if self.under_of(resolved_root, allowed_abs) is None {
+      continue
+    }
+    // Exact normalized path match OR strict directory-component containment (never bare string prefix).
+    if self.key(allowed_abs) == path_key || self.within(resolved_path, allowed_abs) {
+      return true
+    }
+  }
+  false
+}
+
+/// Single source of truth for Antigravity CLI per-conversation files/dirs kept in a profile home.
+pub fn Files::agy_cli_kept_paths(self : Files, data_dir : String, profile : String, id : String) -> Array[String] {
+  if profile == "" || id == "" || !valid_single_filename(profile) || !valid_single_filename(id) {
+    return []
+  }
+  let cli = self.join([data_dir, "homes", profile, "agy", ".gemini", "antigravity-cli"])
+  [
+    self.join([cli, "conversations", id + ".db"]),
+    self.join([cli, "conversations", id + ".db-wal"]),
+    self.join([cli, "conversations", id + ".db-shm"]),
+    self.join([cli, "conversations", id + ".pb"]),
+    self.join([cli, "conversations", id]),
+    self.join([cli, "annotations", id + ".pbtxt"]),
+    self.join([cli, "brain", id]),
+  ]
+}
+
+/// Unified export authorization boundary: verify `path` is a regular file strictly inside one of `allowed_roots`
+/// (each root is a thread's authorized session room or external session workspace). Allows the `uploads` directory
+/// itself to be a cross-disk symlink (`ops/files.ts`) pointing outside `<real_data>/sessions/` or inside the same
+/// session room, while blocking any `uploads` symlink pointing into another session's room under `<real_data>/sessions/`,
+/// rejecting any other intermediate symlink, any final file symlink, and requiring `real_of(file)` to stay within `real_anchor`.
+pub fn Files::export_attachment_allowed(
+  self : Files,
+  data_dir : String,
+  path : String,
+  allowed_roots : Array[String],
+) -> Bool {
+  if path == "" || has_nul(path) || !self.absolute(path) || allowed_roots.length() == 0 {
+    return false
+  }
+  let resolved_path = self.resolve(path)
+  let real_sessions = self.real_of(self.join([self.resolve(data_dir), "sessions"]))
+  match self.lstat(resolved_path) {
+    Some(("file", _, _, _)) => ()
+    _ => return false
+  }
+  for ri in 0..<allowed_roots.length() {
+    let raw_root = allowed_roots[ri]
+    if raw_root == "" || has_nul(raw_root) || !self.absolute(raw_root) {
+      continue
+    }
+    let resolved_root = self.resolve(raw_root)
+    let rel = match self.under_of(resolved_root, resolved_path) {
+      Some(r) => if r != "" { r } else { continue }
+      None => continue
+    }
+    let parts = self.segments(rel)
+    if parts.length() == 0 {
+      continue
+    }
+    let cur_room_real : Option[String] = match self.session_room_of_path(data_dir, resolved_root) {
+      Some(r) => Some(self.real_of(r))
+      None => None
+    }
+    let mut bad = false
+    let mut cur = resolved_root
+    let mut real_anchor = self.real_of(resolved_root)
+    for pi in 0..<parts.length() {
+      let seg = parts[pi]
+      if seg == "" || seg == "." || seg == ".." || has_nul(seg) {
+        bad = true
+        break
+      }
+      cur = self.join([cur, seg])
+      if pi + 1 < parts.length() {
+        let is_uploads_mount = seg == "uploads" && (pi == 0 || (pi == 1 && parts[0] == "workspace"))
+        match self.lstat(cur) {
+          Some(("dir", _, _, _)) => ()
+          Some(("link", _, _, _)) if is_uploads_mount => {
+            // Allow cross-disk `uploads` symlink (`ops/files.ts`), but NEVER allow pointing into
+            // `<real_data>/sessions/` outside the current session's own room.
+            match self.real(cur) {
+              Some(real_up) => {
+                let is_dir = match self.lstat(real_up) {
+                  Some(("dir", _, _, _)) => true
+                  _ => false
+                }
+                let cross_room = if self.within(real_up, real_sessions) {
+                  match cur_room_real {
+                    Some(cr) => !self.within(real_up, cr)
+                    None => true
+                  }
+                } else {
+                  false
+                }
+                if is_dir && !cross_room {
+                  real_anchor = real_up
+                } else {
+                  bad = true
+                  break
+                }
+              }
+              None => {
+                bad = true
+                break
+              }
+            }
+          }
+          _ => {
+            bad = true
+            break
+          }
+        }
+      } else {
+        match self.lstat(cur) {
+          Some(("file", _, _, _)) => ()
+          _ => {
+            bad = true
+            break
+          }
+        }
+      }
+    }
+    if bad {
+      continue
+    }
+    let real_file = self.real_of(resolved_path)
+    if self.within(real_file, real_anchor) {
+      return true
+    }
+  }
+  false
+}
+
+fn resolve_carry_session_ctx(
+  files : Files,
+  root : String,
+  was : String,
+  data : String,
+  s : js_json::JValue,
+  projects : Bool,
+  allowed_rooms : Option[Map[String, String]],
+  allowed_workspaces : Option[Map[String, String]],
+) -> Result[(Option[String], Option[String]), String] {
+  let s_key = text_or(jval_get(s, "key"), "")
+  let session_room : Option[String] = match allowed_rooms {
+    Some(ar_map) => {
+      match ar_map.get(s_key) {
+        Some(auth_room) => {
+          if auth_room == "" {
+            return Err("unsafe carry empty authorized room for key: " + s_key)
+          }
+          Some(files.resolve(auth_room))
+        }
+        None => return Err("unsafe carry session key not in authorized rooms: " + s_key)
+      }
+    }
+    None =>
+    files.session_room_from_meta(
+      root,
+      was,
+      data,
+      text_or(jval_get(s, "room"), ""),
+      text_or(jval_get(s, "workspace"), ""),
+    )
+  }
+  let room : Option[String] = if projects {
+    let ws_override : Option[String] = match allowed_workspaces {
+      Some(aw_map) => aw_map.get(s_key)
+      None => None
+    }
+    match ws_override {
+      Some(ws) if ws != "" => Some(files.real_of(files.resolve(ws)))
+      _ =>
+      match session_room {
+        Some(sr) => Some(files.real_of(files.join([sr, "workspace"])))
+        None => Some(files.real_of(moved(files, text_or(jval_get(s, "workspace"), ""), was, data)))
+      }
+    }
+  } else {
+    None
+  }
+  Ok((session_room, room))
+}
+
+fn validate_carry_list_path(
+  files : Files,
+  resolved_from : String,
+  real_from : String,
+  list_name : String,
+) -> Result[Option[String], String] {
+  if !valid_single_filename(list_name) {
+    return Err("unsafe carry list filename: " + list_name)
+  }
+  let list = files.join([resolved_from, list_name])
+  match files.lstat(list) {
+    None => Ok(None)
+    Some((kind, _, _, _)) => {
+      if kind != "file" {
+        return Err("unsafe carry list is not a regular file: " + list_name)
+      }
+      if !files.within(files.real_of(list), real_from) {
+        return Err("unsafe carry list escapes source dir: " + list_name)
+      }
+      Ok(Some(list))
+    }
+  }
+}
+
+fn validate_carry_dest(
+  files : Files,
+  root : String,
+  safe_path : String,
+  session_room : Option[String],
+  allowed_transcripts : Option[Array[String]],
+  skip_unallowed_transcripts : Bool,
+  is_link : Bool,
+) -> Result[Bool, String] {
+  let rel = match files.under_of(root, safe_path) {
+    Some(r) => r
+    None => return Err("unsafe carry path outside root: " + safe_path)
+  }
+  let rel_parts = files.segments(rel)
+  let in_sessions = rel_parts.length() > 0 && rel_parts[0] == "sessions"
+  if in_sessions {
+    match session_room {
+      Some(sr) => {
+        if !files.within(safe_path, sr) {
+          return Err("unsafe carry path outside session room: " + safe_path)
+        }
+        if is_link {
+          match files.under_of(sr, safe_path) {
+            Some(srel) => {
+              let sparts = files.segments(srel)
+              let norm_seg = fn(s : String) -> String {
+                let low = str_to_ascii_lower(s)
+                let b = low.to_bytes()
+                let mut end = b.length()
+                while end > 0 {
+                  let c = b[end - 1].to_int() & 0xFF
+                  if c == 46 || c == 32 { end = end - 1 } else { break }
+                }
+                str_slice(low, 0, end)
+              }
+              if (sparts.length() == 1 && norm_seg(sparts[0]) == "uploads") || (sparts.length() == 2 && norm_seg(sparts[0]) == "workspace" && norm_seg(sparts[1]) == "uploads") {
+                return Err("unsafe carry symlink at uploads mount: " + safe_path)
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => return Err("unsafe carry path without session room: " + safe_path)
+    }
+  } else {
+    match allowed_transcripts {
+      Some(trs) => {
+        if !files.transcript_path_allowed(root, safe_path, trs) {
+          if skip_unallowed_transcripts {
+            return Ok(false)
+          }
+          return Err("unsafe carry transcript path outside authorized sessions: " + safe_path)
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(true)
+}
+
+fn export_thread_roots(
+  db : sql_db::Db,
+  files : Files,
+  data_dir : String,
+  thread_roots : Map[String, Array[String]],
+  thread : Double,
+) -> Array[String] {
+  let tkey = js_json::num_text(thread)
+  match thread_roots.get(tkey) {
+    Some(rs) => return rs
+    None => ()
+  }
+  let out_roots : Array[String] = []
+  match db.all_ordered(
+    "SELECT s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?",
+    [sql_db::double_to_json(thread)],
+  ) {
+    Ok(rows) => {
+      for ri in 0..<rows.length() {
+        let r = row_of_ordered(rows[ri])
+        let sws = text_or(jval_get(r, "workspace"), "")
+        if sws != "" {
+          match files.session_room_of_path(data_dir, sws) {
+            Some(room) => arr_push_unique_str(out_roots, room)
+            None => arr_push_unique_str(out_roots, files.resolve(sws))
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  thread_roots.set(tkey, out_roots)
+  out_roots
+}
+
+fn record_export_attached(
+  db : sql_db::Db,
+  files : Files,
+  data_dir : String,
+  thread_roots : Map[String, Array[String]],
+  files_said : Array[(String, Array[String])],
+  files_said_roots : Map[String, Array[String]],
+  ws : String,
+  row : js_json::JValue,
+) -> Unit {
+  let paths = attached_paths(row)
+  if paths.length() == 0 {
+    return
+  }
+  let troots = export_thread_roots(db, files, data_dir, thread_roots, num_of(jval_get(row, "thread")))
+  for pi in 0..<paths.length() {
+    let path = paths[pi]
+    let rkey = ws + "\u{0}" + path
+    let existing = match files_said_roots.get(rkey) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[String] = []
+        files_said_roots.set(rkey, xs)
+        xs
+      }
+    }
+    for ri in 0..<troots.length() {
+      arr_push_unique_str(existing, troots[ri])
+    }
+    let mut found_idx = -1
+    for i in 0..<files_said.length() {
+      if files_said[i].0 == ws {
+        found_idx = i
+        break
+      }
+    }
+    if found_idx < 0 {
+      files_said.push((ws, [path]))
+    } else if !arr_contains_str(files_said[found_idx].1, path) {
+      files_said[found_idx].1.push(path)
+    }
+  }
+}
+
+fn load_carry_logs(
+  files : Files,
+  made : Option[String],
+  aside : Option[String],
+  placed : Option[String],
+) -> Result[(Map[String, Bool], Map[String, String], Map[String, String]), String] {
+  let ours : Map[String, Bool] = Map::new()
+  let pending_aside : Map[String, String] = Map::new()
+  match made {
+    Some(p) => {
+      if files.exists(p) {
+        match files.each_line(p, fn(line : String) -> Result[Unit, String] {
+          match js_json::parse(line) {
+            Ok(v) => {
+              match text_of(jval_get(v, "path")) {
+                Some(lp) => ours.set(lp, true)
+                None => ()
+              }
+            }
+            Err(_) => ()
+          }
+          Ok(())
+        }) {
+          Ok(()) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    None => ()
+  }
+  match aside {
+    Some(a) => {
+      let ap = files.join([a, "list.txt"])
+      if files.exists(ap) {
+        match files.each_line(ap, fn(line : String) -> Result[Unit, String] {
+          match js_json::parse(line) {
+            Ok(v) => {
+              match (text_of(jval_get(v, "path")), text_of(jval_get(v, "name"))) {
+                (Some(lp), Some(nm)) => {
+                  if valid_single_filename(nm) {
+                    if files.lstat(files.join([a, nm])) is Some(_) {
+                      ours.set(lp, true)
+                      pending_aside.remove(lp)
+                    } else if !map_has(ours, lp) && !pending_aside.contains(lp) {
+                      pending_aside.set(lp, nm)
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+            Err(_) => ()
+          }
+          Ok(())
+        }) {
+          Ok(()) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    None => ()
+  }
+  let known : Map[String, String] = Map::new()
+  match placed {
+    Some(p) => {
+      if files.exists(p) {
+        match files.each_line(p, fn(line : String) -> Result[Unit, String] {
+          match js_json::parse(line) {
+            Ok(v) => {
+              match (text_of(jval_get(v, "path")), text_of(jval_get(v, "same"))) {
+                (Some(lp), Some(ls)) => known.set(lp, ls)
+                _ => ()
+              }
+            }
+            Err(_) => ()
+          }
+          Ok(())
+        }) {
+          Ok(()) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    None => ()
+  }
+  Ok((ours, pending_aside, known))
+}
+
+fn placing_away_in(
+  files : Files,
+  ours : Map[String, Bool],
+  pending_aside : Map[String, String],
+  aside_opt : Option[String],
+  path : String,
+) -> Result[Unit, String] {
+  let aside = match aside_opt {
+    Some(a) => if !map_has(ours, path) { a } else { return files.remove(path, recursive=true) }
+    None => return files.remove(path, recursive=true)
+  }
+  match files.mkdir(aside) {
+    Ok(()) => ()
+    Err(e) => return Err(e)
+  }
+  let name = match pending_aside.get(path) {
+    Some(existing_slot) => {
+      pending_aside.remove(path)
+      let w = match Writer::open(files.join([aside, "list.txt"]), true) {
+        Ok(wr) => wr
+        Err(e) => return Err(e)
+      }
+      let sync_rc = c_fsync(w.fd)
+      let close_rc = c_close(w.fd)
+      if sync_rc != 0 {
+        return Err("cannot fsync aside intent log")
+      }
+      if close_rc != 0 {
+        return Err("cannot close aside intent log")
+      }
+      existing_slot
+    }
+    None => {
+      let rand = match files.random(4) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      let fresh = short_hash(path) + "-" + rand
+      let w = match Writer::open(files.join([aside, "list.txt"]), true) {
+        Ok(wr) => wr
+        Err(e) => return Err(e)
+      }
+      let put_res = w.put(js_json::stringify(jval_obj([("path", jval_str(path)), ("name", jval_str(fresh))])) + "\n")
+      let sync_rc = c_fsync(w.fd)
+      let close_rc = c_close(w.fd)
+      match put_res {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
+      if sync_rc != 0 {
+        return Err("cannot fsync aside intent log")
+      }
+      if close_rc != 0 {
+        return Err("cannot close aside intent log")
+      }
+      fresh
+    }
+  }
+  match files.rename(path, files.join([aside, name])) {
+    Ok(()) => ()
+    Err(e) => return Err(e)
+  }
+  ours.set(path, true)
+  Ok(())
+}

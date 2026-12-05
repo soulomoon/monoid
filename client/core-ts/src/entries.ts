@@ -2,6 +2,7 @@
 // latest edit's text, attachments and quotes, marked edited.
 import { get, isObject, sharedValue } from "./util.ts";
 import { t } from "./i18n.ts";
+import { CMFT_CHANNEL_PREFIX, cmftChannelAuthorName, extractLegacyCmftDisplay, isGenericChannelAuthor } from "./cmft-display.ts";
 
 /// The message each entry makes (an entry held is the same object while it does not change: data.ts): made once, so the
 /// messages of what did not change are the objects they were, which what is made of them keeps (views.ts).
@@ -65,7 +66,11 @@ function mergeNow(entries: unknown[], source?: (seq: number, entry: object) => v
         out.card = edit.card;
         if ((edit.text ?? "") === out.text) continue;
       }
-      const text = edit.text === undefined ? "" : edit.text;
+      // (an edit with no words, none given or null, still applies its `card` (above) but nothing else: words, code,
+      // attachments and quotes stay as they were, as the Pion core's `chat_view` has it, `client/i18n/notice-edit-vectors.json`. Before codes one emptied
+      // the words; no writer sends one, every edit a station or a person makes carries its text.)
+      if (typeof edit.text !== "string") continue;
+      const text = edit.text;
       const textChanged = text !== out.text;
       if (textChanged) {
         heard.push(edit);
@@ -75,6 +80,12 @@ function mergeNow(entries: unknown[], source?: (seq: number, entry: object) => v
       out.attachments = edit.attachments === undefined ? [] : edit.attachments;
       out.quotes = edit.quotes === undefined ? [] : edit.quotes;
       if (textChanged) out.editedAt = edit.at === undefined ? null : edit.at;
+      // (a code is of the words it came with: an edit's new words say their own, or none, and the same words keep
+      // the code they have. `client/i18n/notice-edit-vectors.json`)
+      if (textChanged) {
+        if (isObject(edit.noticeCode)) out.noticeCode = edit.noticeCode;
+        else delete out.noticeCode;
+      }
     }
     const shared = sharedValue(out);
     editedBy.set(entry, { edits, message: shared, heard });
@@ -87,15 +98,26 @@ function messageOf(n: number, entry: Record<string, unknown>): Record<string, un
   const once = made.get(entry);
   if (once !== undefined) return once;
   const field = (name: string) => (entry[name] === undefined ? null : entry[name]);
+  const authorKind = field("authorKind");
+  const author = field("author");
+  const rawText = entry.text === undefined ? "" : entry.text;
+  const legacyCmft = authorKind === "person" && typeof rawText === "string" && rawText.startsWith("<cmft-event ")
+    ? extractLegacyCmftDisplay(rawText)
+    : null;
+  const baseAuthorName = authorNameOf(authorKind, author, field("authorName"));
+  const authorName =
+    legacyCmft !== null && typeof author === "string" && isGenericChannelAuthor(author)
+      ? legacyCmft.sender
+      : baseAuthorName;
   const message: Record<string, unknown> = {
     seq: n,
     thread: field("thread"),
     ts: field("ts"),
-    authorKind: field("authorKind"),
-    author: field("author"),
+    authorKind,
+    author,
     agentIdentity: field("agentIdentity"),
-    authorName: authorNameOf(field("authorKind"), field("author"), field("authorName")),
-    text: entry.text === undefined ? "" : entry.text,
+    authorName,
+    text: legacyCmft !== null ? legacyCmft.text : rawText,
     attachments: entry.attachments === undefined ? [] : entry.attachments,
     quotes: entry.quotes === undefined ? [] : entry.quotes,
     declared: field("declared"),
@@ -116,6 +138,8 @@ function messageOf(n: number, entry: Record<string, unknown>): Record<string, un
   if (isObject(entry.letter)) message.letter = entry.letter;
   // The station's notice that a chat's run changed: how it ran and runs (run-change.ts).
   if (isObject(entry.change)) message.change = entry.change;
+  // The station's code of its own notice, said in the viewer's language (notice-code.ts): never sent on (views.ts).
+  if (isObject(entry.noticeCode)) message.noticeCode = entry.noticeCode;
   const shared = sharedValue(message);
   made.set(entry, shared);
   return shared;
@@ -130,6 +154,9 @@ export function authorNameOf(kind: unknown, author: unknown, named: unknown): un
     const rest = author.slice(6);
     const colon = rest.indexOf(":");
     if (colon > 0 && colon < rest.length - 1) return rest.slice(colon + 1);
+  }
+  if (kind === "person" && typeof author === "string" && (named === author || named === null || named === undefined) && author.startsWith(CMFT_CHANNEL_PREFIX)) {
+    return cmftChannelAuthorName(author);
   }
   return named;
 }

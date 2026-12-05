@@ -1,0 +1,560 @@
+import "base_codec"
+import "host_shim"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+struct HubAsk {
+  ws : String
+  peer : String
+  request : base_codec::Json
+  listed : Option[String]
+  answer : Reply
+  fallback : Bool
+  telling : Bool
+  deadline : Int64
+}
+
+struct HubPeerWork {
+  id : String
+  ws : String
+  from : String
+  seq : Int64
+  msg_id : String
+  event : Option[base_codec::Json]
+  mut retries : Int
+  mut retry_at : Int64
+  deadline : Int64
+}
+
+fn Plane::hub_below_capacity(self : Plane, peer : String, method : String) -> Bool {
+  let asks = self.hub.asks
+  if asks.length() >= MAX_OUTGOING_EXCHANGES { return false }
+  let priority = priority_peer_method(method)
+  let background = background_peer_method(method)
+  let mut normal = 0
+  let mut same_peer = 0
+  let mut normal_peer = 0
+  let mut background_peer = 0
+  for id in asks.keys() {
+    let ask = asks[id]
+    let m = hub_text(ask.request,"method")
+    let ordinary = !priority_peer_method(m)
+    if ordinary { normal += 1 }
+    if ask.peer == peer {
+      same_peer += 1
+      if ordinary { if background_peer_method(m) { background_peer += 1 } else { normal_peer += 1 } }
+    }
+  }
+  same_peer < MAX_EXCHANGES_PER_PEER &&
+  (priority || (normal < MAX_NORMAL_OUTGOING && (if background { background_peer < MAX_BACKGROUND_PER_PEER } else { normal_peer < MAX_NORMAL_PER_PEER })))
+}
+
+fn Plane::hub_carries(self : Plane, ws : String, secs : Int64) -> Bool {
+  self.hub.settings.is_some() && self.hub.workspaces.contains(ws) && !self.hub_locked(ws, secs)
+}
+
+fn hub_dir_version(signed : base_codec::Json, field : String) -> Option[(String, Int64)] {
+  let body_str = station_common::json_str_field(signed, "body").unwrap_or("")
+  if body_str == "" { return None }
+  let body = match base_codec::json_parse(body_str) { Ok(v) => v; Err(_) => return None }
+  let node = station_common::json_str_field(body, "node").unwrap_or("")
+  if node == "" { return None }
+  match base_codec::json_get(body, field) {
+    Some(Num(n, _)) if n == n.floor() && n >= 1.0 && n <= 9007199254740991.0 => Some((node, n.to_int64()))
+    _ => None
+  }
+}
+
+struct HubPendingPut {
+  key : String
+  deadline : Int64
+  ex_id : Int64
+  // Confirmed-only write into `h.dir_state` upon `state.put.ok`: (map_key, signed, version_field).
+  confirm : Option[(String, base_codec::Json, String)]
+}
+
+struct HubDirExchangeWait {
+  ws : String
+  kind : String
+  field : String
+  want : Array[String]
+  answer : Reply
+  mut pending : Int
+}
+
+fn Plane::hub_dir_reply_json(self : Plane, ws : String, kind : String, field : String, want : Array[String]) -> base_codec::Json {
+  let h = self.hub
+  let prefix = ws + "\n" + kind + "\n"
+  let versions : Array[(String, base_codec::Json)] = []
+  let records : Array[base_codec::Json] = []
+  for map_key in h.dir_state.keys() {
+    if !map_key.starts_with(prefix) { continue }
+    let node = map_key.slice(prefix.length(), map_key.length())
+    let item = h.dir_state[map_key]
+    match hub_dir_version(item, field) {
+      Some((_, v)) => {
+        versions.push((node, base_codec::json_int64(v)))
+        if want.contains(node) && records.length() < 16 { records.push(item) }
+      }
+      None => ()
+    }
+  }
+  base_codec::json_obj([("versions", base_codec::json_obj(versions)), ("records", base_codec::json_arr(records))])
+}
+
+fn Plane::hub_dir_exchange(self : Plane, ws : String, method : String, request : base_codec::Json, answer : Reply, now : Int64, secs : Int64) -> Bool {
+  let h = self.hub
+  let (kind, field) = if method == "meshScopes.exchange" { ("scope", "revision") } else { ("relays", "generation") }
+  if !self.hub_carries(ws, secs) || !h.machine.welcomed || !h.announced.contains(ws) {
+    answer.tell_unreached("the Hub is not connected")
+    return true
+  }
+  let prefix = ws + "\n" + kind + "\n"
+  let to_put : Array[(String, String, base_codec::Json)] = []
+  match base_codec::json_get(request, "give") {
+    Some(Arr(xs)) => {
+      let limit = if xs.length() > 16 { 16 } else { xs.length() }
+      for i in 0..<limit {
+        let signed = xs[i]
+        match hub_dir_version(signed, field) {
+          Some((node, v)) => {
+            let map_key = prefix + node
+            let kept_v = match h.dir_state.get(map_key) {
+              Some(old) => match hub_dir_version(old, field) { Some((_, ov)) => ov; None => 0L }
+              None => 0L
+            }
+            if kept_v < v { to_put.push((node, map_key, signed)) }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let want : Array[String] = []
+  match base_codec::json_get(request, "want") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => want.push(s); _ => () } } }
+    _ => ()
+  }
+  if to_put.length() == 0 {
+    answer.tell(Ok(PeerAnswer::of(self.hub_dir_reply_json(ws, kind, field, want), None)))
+    return true
+  }
+  if h.puts.length() + to_put.length() > 4096 {
+    answer.tell(Err("the Hub state put queue is full"))
+    return true
+  }
+  // Register the exchange BEFORE sending any frame so a synchronous disconnect during the send loop
+  // (`hub_enqueue` overflow -> `hub_answers_lost`) consumes and fails it cleanly with zero orphans.
+  self.serial -= 1L
+  let ex_id = self.serial
+  let deadline = now + HUB_REQUEST_MS
+  h.dir_exchanges.set(ex_id, HubDirExchangeWait::{ ws, kind, field, want, answer, pending: to_put.length() })
+  for item in to_put {
+    if !h.dir_exchanges.contains(ex_id) { break }
+    let (node, map_key, signed) = item
+    match self.hub_state_put_tracked(ws, kind, node, signed, deadline, ex_id, Some((map_key, signed, field))) {
+      Some(_) => ()
+      None => {
+        if h.dir_exchanges.contains(ex_id) {
+          let _ = h.dir_exchanges.remove(ex_id)
+          answer.tell_unreached("the Hub is not connected")
+        }
+        break
+      }
+    }
+  }
+  true
+}
+
+fn Plane::hub_ask(self : Plane, wanted : Option[String], peer : String, request : base_codec::Json, listed : Option[String], answer : Reply, now : Int64, secs : Int64) -> Bool {
+  let h = self.hub
+  if station_mesh::hub_iroh_only(peer, request, false) { return false }
+  let ws = wanted.unwrap_or(hub_text(request, "workspace"))
+  let ws = if ws == "" { self.client.store.home().unwrap_or("") } else { ws }
+  let method = hub_text(request, "method")
+  if peer == station_mesh::HUB_PEER && (method == "meshScopes.exchange" || method == "meshRelays.exchange") {
+    return self.hub_dir_exchange(ws, method, request, answer, now, secs)
+  }
+  let cfg = match h.settings { Some(s) => s; None => return false }
+  if !h.workspaces.contains(ws) || self.hub_locked(ws, secs) || eligible(self.client.store, ws, peer, secs).is_none() { return false }
+  if !h.machine.welcomed || !h.announced.contains(ws) || !self.hub_below_capacity(peer,method) {
+    if cfg.fallback { return false }
+    answer.tell_unreached("the Hub is not connected or is busy")
+    return true
+  }
+  let deadline = if listed.is_some() { LIST_MS } else { 30000L }
+  self.serial -= 1L
+  let id = "a" + self.serial.to_string()
+  let frame = station_mesh::hub_ask(id, ws, peer, request, deadline, !station_mesh::hub_is_tell(method))
+  match station_mesh::hub_encode(frame) {
+    Ok(text) => {
+      h.asks.set(id, HubAsk::{ ws, peer, request, listed, answer, fallback: cfg.fallback, telling: false, deadline: now + deadline })
+      let _ = self.hub_enqueue(HubText(text), text.length())
+    }
+    Err(_) if cfg.fallback => return false
+    Err(_) => answer.tell_unreached("request is too large for the Hub")
+  }
+  true
+}
+
+fn Plane::hub_fallback(self : Plane, ask : HubAsk, now : Int64, secs : Int64, why : String, then_tell : Bool) -> Unit {
+  if ask.fallback {
+    match self.ask_start(Some(ask.ws), ask.peer, ask.request, None, ask.listed, ask.answer, now, secs) {
+      Ok(_) => return
+      Err((reason, false)) => { ask.answer.tell(Err(reason)); return }
+      Err(_) => ()
+    }
+  }
+  if then_tell && self.hub.machine.welcomed { self.hub_peer_tell(ask, now) }
+  else { ask.answer.tell_unreached(why) }
+}
+
+fn Plane::hub_peer_tell(self : Plane, ask : HubAsk, now : Int64) -> Unit {
+  if !self.hub_below_capacity(ask.peer,hub_text(ask.request,"method")) {
+    ask.answer.tell_unreached("the Hub is busy")
+    return
+  }
+  let msg_id = match station_sys::random_hex(16) {
+    Ok(id) => id
+    Err(_) => { ask.answer.tell_unreached("could not identify Hub mailbox message"); return }
+  }
+  self.serial -= 1L
+  let id = "t" + self.serial.to_string()
+  let frame = station_mesh::hub_tell(id, msg_id, ask.ws, ask.peer, ask.request)
+  match station_mesh::hub_encode(frame) {
+    Ok(text) => {
+      self.hub.asks.set(id, HubAsk::{ ..ask, telling: true, deadline: now + 30000L })
+      let _ = self.hub_enqueue(HubText(text), text.length())
+    }
+    Err(_) => ask.answer.tell_unreached("message is too large for the Hub mailbox")
+  }
+}
+
+fn Plane::hub_peer_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  for id in h.asks.keys() {
+    let ask = h.asks[id]
+    if now >= ask.deadline {
+      let _ = h.asks.remove(id)
+      if ask.telling { ask.answer.tell_unreached("Hub request timed out") }
+      else { self.hub_fallback(ask, now, secs, "Hub request timed out", false) }
+    }
+  }
+  for token in h.inbound.keys() {
+    let work = h.inbound[token]
+    if now >= work.deadline {
+      let _ = self.hub_peer_answer(token, Err("station did not answer the Hub request"), secs)
+    } else if work.retry_at > 0L && now >= work.retry_at {
+      let _ = h.inbound.remove(token)
+      work.retry_at = 0L
+      match work.event {
+        Some(event) if self.hub_connectors_in(work.ws, secs) => self.hub_peer_dispatch(work, "connect.event", event, secs)
+        _ => self.hub_peer_reply(work, Err("Hub connector access ended"), secs)
+      }
+    }
+  }
+}
+
+fn Plane::hub_peer_lost(self : Plane, now : Int64, secs : Int64, why : String) -> Unit {
+  let h = self.hub
+  for id in h.asks.keys() {
+    let ask = h.asks[id]
+    let _ = h.asks.remove(id)
+    // A mailbox write might have been accepted before the disconnect.
+    if ask.telling || why == "station stopping" { ask.answer.tell_unreached(why) }
+    else { self.hub_fallback(ask, now, secs, why, false) }
+  }
+  // Keep in-flight inbox workers until they finish for deduplication. Replies from old ask IDs belong to the old link.
+  for token in h.inbound.keys() {
+    if h.inbound[token].seq == 0L { let _ = h.inbound.remove(token) }
+  }
+}
+
+fn Plane::hub_peer_welcome(self : Plane, secs : Int64) -> Unit {
+  self.hub.description_generation = self.inbox.description_generation.load()
+  for ws in self.hub.announced {
+    self.serial -= 1L
+    let after = self.hub.heads.get(ws).unwrap_or(0L)
+    self.hub_send_text(station_mesh::hub_state_sync("s" + self.serial.to_string(), ws, after, ["ways", "marks", "describe", "scope", "relays"], after == 0L))
+    self.hub_state_put(ws, "describe", self.client.key.id, self.hub_described(ws))
+    self.hub_publish_ways(ws)
+    self.hub_publish_marks(ws, secs)
+    self.hub_notify_dir(ws)
+  }
+}
+
+fn Plane::hub_notify_dir(self : Plane, ws : String) -> Unit {
+  let dir = match self.inbox.mesh_dir.lock() { Some(ch) => Some(ch); None => None }
+  self.inbox.mesh_dir.unlock()
+  match dir { Some(ch) => { let _ = ch.send(MeshDirMsg::HubChanged(ws)) }; None => () }
+}
+
+fn Plane::hub_state_put_tracked(
+  self : Plane,
+  ws : String,
+  kind : String,
+  key : String,
+  value : base_codec::Json,
+  deadline : Int64,
+  ex_id : Int64,
+  confirm : Option[(String, base_codec::Json, String)],
+) -> Option[String] {
+  if !self.hub.machine.welcomed || !self.hub.announced.contains(ws) || self.hub.puts.length() >= 4096 { return None }
+  self.serial -= 1L
+  let id = "s" + self.serial.to_string()
+  // (what the hub answers it, by its id: hub_fanout.pion `hub_finish_put`)
+  self.hub.puts.set(id, HubPendingPut::{ key: ws + "\n" + kind + "\n" + key, deadline, ex_id, confirm })
+  if !self.hub_send_text_ok(station_mesh::hub_state_put(id, ws, kind, key, value, None)) {
+    let _ = self.hub.puts.remove(id)
+    return None
+  }
+  Some(id)
+}
+
+fn Plane::hub_state_put(self : Plane, ws : String, kind : String, key : String, value : base_codec::Json) -> Unit {
+  let _ = self.hub_state_put_tracked(ws, kind, key, value, clock_monotonic_us() / 1000L + HUB_REQUEST_MS, 0L, None)
+}
+
+fn Plane::hub_publish_ways(self : Plane, ws : String) -> Unit {
+  match self.ways.record(ws) {
+    Some(record) => self.hub_state_put(ws, "ways", "record", station_mesh::ways_record_to_json(record))
+    None => ()
+  }
+}
+
+fn Plane::hub_peer_frame(self : Plane, frame : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  let kind = hub_text(frame, "type")
+  match kind {
+    "ask.in" | "inbox.msg" => self.hub_peer_in(frame, kind == "inbox.msg", now, secs)
+    "state.event" => {
+      let ws = hub_text(frame, "workspace")
+      self.hub_take_state(ws, frame, now, secs)
+    }
+    "state.sync.ok" => {
+      let ws = hub_text(frame, "workspace")
+      if !self.hub.announced.contains(ws) { return }
+      match base_codec::json_get(frame, "items") {
+        Some(Arr(items)) => { for item in items { self.hub_take_state(ws, item, now, secs) } }
+        _ => ()
+      }
+      let seq = hub_number(frame, "headSeq")
+      if seq > self.hub.heads.get(ws).unwrap_or(0L) { self.hub.heads.set(ws, seq) }
+    }
+    "fanout.ask.ok" | "sleep.ok" | "sleep.rejected" => { let _ = self.hub_answered(frame, kind, now, secs) }
+    "state.put.ok" | "state.put.err" => self.hub_state_put_answered(frame, kind)
+    "connect.call.ok" | "connect.list.ok" | "connect.route.ok" => { let _ = self.hub_connector_answered(frame, kind, secs) }
+    "ask.ok" | "ask.err" | "tell.ok" | "tell.err" | "error" => {
+      if !self.hub_connector_answered(frame, kind, secs) && !self.hub_answered(frame, kind, now, secs) { self.hub_peer_result(frame, kind, now, secs) }
+    }
+    // (a waker's task, said to the station it wakes: nothing for the station itself, hub-client.ts)
+    "wake.task" => ()
+    _ => ()
+  }
+}
+
+fn Plane::hub_take_state(self : Plane, ws : String, item : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  if !h.announced.contains(ws) || self.hub_locked(ws, secs) { return }
+  let kind = hub_text(item, "kind")
+  let key = hub_text(item, "key")
+  let from = hub_text(item, "from")
+  if from != self.client.key.id && eligible(self.client.store, ws, from, secs).is_none() { return }
+  let map_key = ws + "\n" + kind + "\n" + key
+  let seq = hub_number(item, "seq")
+  match h.state.get(map_key) {
+    Some(was) if was >= seq => return
+    _ => ()
+  }
+  if h.state.length() < 4096 || h.state.contains(map_key) { h.state.set(map_key, seq) }
+  let deleted = station_common::json_bool_field(item, "deleted") == Some(true)
+  let value = base_codec::json_get(item, "value").unwrap_or(base_codec::json_null())
+  if kind == "scope" || kind == "relays" {
+    if deleted { let _ = h.dir_state.remove(map_key) }
+    else if h.dir_state.length() < 4096 || h.dir_state.contains(map_key) { h.dir_state.set(map_key, value) }
+    if from != self.client.key.id { self.hub_notify_dir(ws) }
+    return
+  }
+  if from == self.client.key.id || deleted { return }
+  if kind == "ways" {
+    let req = base_codec::json_obj([("method", base_codec::json_str("ways.put")), ("record", value)])
+    let _ = self.handle_peer_ways_rpc(ws, req, now, secs)
+  } else if kind == "marks" && key == from {
+    self.hub_take_mark(key, value, ws)
+  }
+}
+
+fn Plane::hub_peer_result(self : Plane, frame : base_codec::Json, kind : String, now : Int64, secs : Int64) -> Unit {
+  let id = hub_text(frame, "id")
+  let ask = match self.hub.asks.get(id) { Some(a) => a; None => return }
+  let _ = self.hub.asks.remove(id)
+  if eligible(self.client.store, ask.ws, ask.peer, secs).is_none() || self.hub_locked(ask.ws, secs) {
+    ask.answer.tell(Err("peer membership changed"))
+    return
+  }
+  if kind == "ask.ok" {
+    let result = base_codec::json_get(frame, "result").unwrap_or(base_codec::json_null())
+    match ask.listed {
+      Some(text) => {
+        self.rescue_heard(ask.ws, ask.peer, hub_text(decoded(text), "name"), result, secs)
+        ask.answer.tell(Ok(PeerAnswer::of(described_station(decoded(text),result), None)))
+      }
+      None => ask.answer.tell(Ok(PeerAnswer::of(result, None)))
+    }
+    return
+  }
+  if kind == "tell.ok" {
+    ask.answer.tell(Ok(PeerAnswer::of(base_codec::json_obj([
+      ("queued", base_codec::json_bool(true)), ("seq", base_codec::json_int64(hub_number(frame, "seq"))),
+    ]), None)))
+    return
+  }
+  let code = hub_text(frame, "code")
+  let why = station_common::json_str_field(frame, "error").unwrap_or(code)
+  if ask.telling { ask.answer.tell(Err(why)); return }
+  match station_mesh::hub_failure_route(code, hub_text(ask.request, "method"), ask.fallback) {
+    Iroh => self.hub_fallback(ask, now, secs, why, false)
+    IrohThenTell => self.hub_fallback(ask, now, secs, why, true)
+    Tell => self.hub_peer_tell(ask, now)
+    NoLink => ask.answer.tell_unreached(why)
+    _ => ask.answer.tell(Err(why))
+  }
+}
+
+fn Plane::hub_peer_in(self : Plane, frame : base_codec::Json, inbox : Bool, now : Int64, secs : Int64) -> Unit {
+  let ws = hub_text(frame, "workspace")
+  let from = hub_text(frame, "from")
+  let id = hub_text(frame, "id")
+  let seq = if inbox { hub_number(frame, "seq") } else { 0L }
+  let msg_id = hub_text(frame, "msgId")
+  if inbox {
+    if seq <= 0L { return }
+    match self.hub.machine.inbox.take(seq, msg_id) {
+      Skip => return
+      Ack(n) => { self.hub_ack(n); return }
+      Handle => {
+        for token in self.hub.inbound.keys() {
+          let pending = self.hub.inbound[token]
+          if pending.seq == seq && pending.msg_id == msg_id { return }
+        }
+      }
+    }
+  }
+  let packet = base_codec::json_get(frame, "request").unwrap_or(base_codec::json_null())
+  let event = inbox && from == station_mesh::HUB_PEER && hub_text(packet, "type") == "connect.event"
+  let request = if event {
+    base_codec::json_obj([
+      ("method", base_codec::json_str("connect.event")),
+      ("connect", base_codec::json_get(packet, "connect").unwrap_or(base_codec::json_null())),
+      ("described", base_codec::json_get(packet, "described").unwrap_or(base_codec::json_null())),
+      ("event", base_codec::json_get(packet, "event").unwrap_or(base_codec::json_null())),
+    ])
+  } else { packet }
+  let work = HubPeerWork::{ id, ws, from, seq, msg_id, event: if event { Some(request) } else { None },
+    retries: 0, retry_at: 0L, deadline: now + HANDLE_MS }
+  let method = hub_text(request, "method")
+  let connector = from == station_mesh::HUB_PEER && self.hub_connectors_in(ws, secs) &&
+  (event || (!inbox && method == "connect.list" && hub_text(request, "workspace") == ws))
+  if !connector && (!self.hub.announced.contains(ws) || self.hub_locked(ws, secs) || eligible(self.client.store, ws, from, secs).is_none() || station_mesh::hub_iroh_only(from, request, false)) {
+    self.hub_peer_reply(work, Err("peer not admitted on this Hub"), secs)
+    return
+  }
+  if method == "describe" {
+    self.hub_peer_reply(work, Ok(PeerAnswer::of(self.hub_described(ws), None)), secs)
+    return
+  }
+  match self.handle_peer_lock_rpc(ws, request, now, secs) {
+    Some(result) => { self.hub_peer_reply(work, hub_peer_value(result), secs); return }
+    None => ()
+  }
+  match self.handle_peer_person_rpc(ws, from, request, now, secs) {
+    Some(result) => { self.hub_peer_reply(work, hub_peer_value(result), secs); return }
+    None => ()
+  }
+  match self.handle_peer_ways_rpc(ws, request, now, secs) {
+    Some(result) => { self.hub_peer_reply(work, hub_peer_value(result), secs); return }
+    None => ()
+  }
+  match self.hub_marks_peer(ws, request, secs) {
+    Some(result) => { self.hub_peer_reply(work, hub_peer_value(result), secs); return }
+    None => ()
+  }
+  if self.hub.inbound.length() >= MAX_EXCHANGES { self.hub_peer_reply(work, Err("station busy"), secs); return }
+  self.hub_peer_dispatch(work, method, request, secs)
+}
+
+fn Plane::hub_peer_dispatch(self : Plane, work : HubPeerWork, method : String, request : base_codec::Json, secs : Int64) -> Unit {
+  self.serial -= 1L
+  let token = self.serial
+  let ask = PeerRequest::{
+    workspace: work.ws, peer: work.from, request: base_codec::json_stringify(request), raw: None, spool: None,
+    allow_rig: false, bootstrap_peer: false, outside: false, token, inbox: self.inbox, cancelled: AtomicInt::new(0),
+  }
+  match dispatch_peer_request(self.net.sinks, method, move ask) {
+    Queued => self.hub.inbound.set(token, work)
+    _ => self.hub_peer_reply(work, Err("unsupported peer request"), secs)
+  }
+}
+
+fn hub_peer_value(result : Result[base_codec::Json, String]) -> Result[PeerAnswer, String] {
+  match result { Ok(value) => Ok(PeerAnswer::of(value, None)); Err(why) => Err(why) }
+}
+
+fn Plane::hub_connector_retry(self : Plane, token : Int64, why : String, now : Int64, secs : Int64) -> Unit {
+  let work = match self.hub.inbound.get(token) { Some(w) => w; None => return }
+  if work.retry_at > 0L { return }
+  let delay = if work.retries == 0 { 100L } else { 250L }
+  if work.event.is_some() && work.retries < 2 && now + delay < work.deadline {
+    work.retries += 1
+    work.retry_at = now + delay
+  } else {
+    let _ = self.hub_peer_answer(token, Err(why), secs)
+  }
+}
+
+fn Plane::hub_peer_answer(self : Plane, token : Int64, result : Result[PeerAnswer, String], secs : Int64) -> Bool {
+  let work = match self.hub.inbound.get(token) { Some(w) => w; None => return false }
+  let _ = self.hub.inbound.remove(token)
+  self.hub_peer_reply(work, result, secs)
+  true
+}
+
+fn Plane::hub_peer_reply(self : Plane, work : HubPeerWork, result : Result[PeerAnswer, String], secs : Int64) -> Unit {
+  if work.seq > 0L {
+    if work.event.is_some() {
+      match result {
+        Err(why) => self.said.push("Hub connector event " + work.seq.to_string() + " failed: " + why)
+        Ok(_) => ()
+      }
+    }
+    let n = self.hub.machine.inbox.handled(work.seq, work.msg_id)
+    self.hub_ack(n)
+    return
+  }
+  if !self.hub.machine.welcomed { return }
+  let admitted = if work.from == station_mesh::HUB_PEER { self.hub_connectors_in(work.ws, secs) }
+  else { eligible(self.client.store, work.ws, work.from, secs).is_some() }
+  let r = if self.hub_locked(work.ws, secs) || !admitted {
+    Err(("peer membership changed", true))
+  } else {
+    match result {
+      Ok(a) if a.raw.is_none() => Ok(a.json())
+      Ok(_) => Err(("answer requires direct iroh", true))
+      Err(why) => Err((why, true))
+    }
+  }
+  self.hub_send_text(station_mesh::hub_reply(work.id, r))
+}
+
+fn Plane::hub_ack(self : Plane, seq : Option[Int64]) -> Unit {
+  let h = self.hub
+  h.machine.cursor.seen = h.machine.inbox.seen()
+  match seq {
+    Some(n) => {
+      h.machine.cursor.last_inbox_seq = n
+      if h.save_cursor() && h.machine.welcomed { self.hub_send_text(station_mesh::hub_inbox_ack(n)) }
+    }
+    None => { let _ = h.save_cursor() }
+  }
+}

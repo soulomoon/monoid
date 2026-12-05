@@ -21,7 +21,6 @@ type J = any;
 /// whole (a difference that changes, on the same path, is a fault too: #5326's reset said its end and then lost it,
 /// where the reset's text already differed).
 const TWICE: Record<string, string> = {
-  "station": "overview.profiles[0].quota.resets[1].text: \"3 天后、9 天后到期 · 到达它能恢复的上限后才能用\", then \"2 天 23 小时后、8 天 23 小时后到期 · 到达它能恢复的上限后才能用\"",
   "chat": "agents[0].jobs[0].meta[1].text: \" · 5 小时\", then \" · 0 秒\"",
   "chat compact": "agents[0].hasJobs: true, then false",
   "messagePeek": "(whole): {\"author\":\"\",\"text\":\"结论 列表掉帧的根因是每一帧都在重新测量行高：measure_row 在滚动时被调用了 1,800 次/秒。 做了什么, then null",

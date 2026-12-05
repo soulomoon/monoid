@@ -43,7 +43,7 @@ async function page(native: boolean) {
     __stillfailSocketEvent: null as unknown as (id: string, kind: string, ...args: unknown[]) => void,
   });
   const script = native
-    ? await readFile(new URL("../apps/mbui/assets/preview/page.js", import.meta.url), "utf8")
+    ? await readFile(new URL("../pion/app/assets/preview/page.js", import.meta.url), "utf8")
     : socketScript("globalThis.link");
   runInNewContext(script, context);
   const socket = new context.WebSocket("wss://service.example/socket");

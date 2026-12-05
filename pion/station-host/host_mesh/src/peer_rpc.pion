@@ -1,0 +1,760 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "mesh_door"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// `stillfail/station/2` (station/src/mesh/peer.ts): a JSON head line `{workspace, request, bytes?}` and, with
+// `bytes: true`, the request's bytes until the stream finishes; answered by `{result, bytes?}` or `{error}` and,
+// with `bytes: true`, the answer's bytes. Each request asked from here dials its own connection; a connection
+// another station opens is served stream after stream until it closes.
+
+let CONNECT_MS : Int64 = 10000L
+let ANSWER_MS : Int64 = 30000L
+let HANDLE_MS : Int64 = 120000L
+// A `station_list` row's `describe`, at most (jobs/remote.ts `LIST_WAIT_MS`'s order).
+let LIST_MS : Int64 = 5000L
+let IDLE_MS : Int64 = 60000L
+let MAX_EXCHANGES : Int = 64
+let MAX_INCOMING_EXCHANGES : Int = 24
+let MAX_OUTGOING_EXCHANGES : Int = MAX_EXCHANGES - MAX_INCOMING_EXCHANGES
+let MAX_NORMAL_OUTGOING : Int = MAX_OUTGOING_EXCHANGES - 8
+let MAX_NORMAL_PER_PEER : Int = 4
+// What keeps the stations level by itself (locks, persons' logs and bodies, ways, marks, the mesh's directory, the
+// memory) goes on with this many exchanges a station at most, apart from the ordinary ones: as a station comes on the
+// mesh every one of them asks at once, and a person's or an agent's request (a move, a login, a task) must never find
+// its station's ordinary slots taken by them.
+let MAX_BACKGROUND_PER_PEER : Int = 2
+let MAX_EXCHANGES_PER_PEER : Int = 8
+// A request's packed pieces at most (dirsync.ts `PACKED`) and its head.
+let MAX_BODY : Int = 17825792
+let MAX_HEAD : Int = 1048576
+let PEER_TRANSPORT_BUSY : String = "peer transport busy"
+
+extern "C" fn sth_push_sys(id : Int64, bytes : Ptr, length : Int64) -> Unit
+
+// What another station answered: its result and the bytes after the answer's head.
+pub struct PeerAnswer {
+  // The JSON text of the answer's `result`.
+  pub result : String
+  // The answer's bytes as they came.
+  pub raw : Option[String]
+}
+
+pub fn PeerAnswer::of(result : base_codec::Json, bytes : Option[Bytes]) -> PeerAnswer {
+  PeerAnswer::{result:base_codec::json_stringify(result),raw:match bytes { Some(b) => Some(b.to_string()); None => None }}
+}
+
+pub fn PeerAnswer::json(self : PeerAnswer) -> base_codec::Json { decoded(self.result) }
+
+pub fn PeerAnswer::bytes(self : PeerAnswer) -> Option[Bytes] { match self.raw { Some(s) => Some(s.to_bytes()); None => None } }
+
+// An answer to an ask, told to the actor that asked. `unreached`: it failed because the other station could not be
+// reached or its connection failed (dialled, timed out, cut), never because this station did not admit it or that
+// station answered with an error.
+pub struct PeerReply {
+  pub token : Int64
+  pub result : Result[PeerAnswer,String]
+  pub unreached : Bool
+}
+
+// Strictly non-blocking queue for `PeerReply`s backed by Pion's unbounded `Channel::new(0)`:
+// guarantees at the type level that callers never pass a blocking bounded `Channel::new(N)` (preventing
+// Plane <-> actor ABBA deadlocks and `PlaneInbox::stop` stalls) while never dropping terminal replies to
+// accepted outbound requests (naturally bounded by the host's own outbound requests; external peers enter
+// the strictly bounded `PeerQueue` instead).
+pub struct ReplyQueue {
+  replies : Channel[PeerReply]
+}
+
+pub fn ReplyQueue::new(_cap : Int = 0) -> ReplyQueue {
+  ReplyQueue::{ replies: Channel::new(0) }
+}
+
+pub fn ReplyQueue::try_send(self : ReplyQueue, r : PeerReply) -> Bool {
+  self.replies.send(move r)
+}
+
+pub fn ReplyQueue::send(self : ReplyQueue, r : PeerReply) -> Bool {
+  self.replies.send(move r)
+}
+
+pub fn ReplyQueue::recv(self : ReplyQueue) -> Option[PeerReply] {
+  self.replies.recv()
+}
+
+pub fn ReplyQueue::try_recv(self : ReplyQueue) -> Result[Option[PeerReply], Unit] {
+  self.replies.try_recv()
+}
+
+pub fn ReplyQueue::recv_timeout(self : ReplyQueue, ms : Int64) -> Result[Option[PeerReply], Unit] {
+  self.replies.recv_timeout(ms)
+}
+
+pub fn ReplyQueue::close(self : ReplyQueue) -> Unit {
+  self.replies.close()
+}
+
+// Where an ask's answer goes: `queue`, with the asker's `token`, then the system event `wake` (0: none).
+pub struct Reply {
+  pub queue : ReplyQueue
+  pub token : Int64
+  pub wake : Int64
+}
+
+pub fn Reply::tell(self : Reply, result : Result[PeerAnswer,String]) -> Unit { self.told(result,false) }
+
+// The other station not reached: `why`, told as a failure of the transport.
+pub fn Reply::tell_unreached(self : Reply, why : String) -> Unit { self.told(Err(why),true) }
+
+fn Reply::told(self : Reply, result : Result[PeerAnswer,String], unreached : Bool) -> Unit {
+  let r=PeerReply::{token:self.token,result:result,unreached:unreached}
+  if self.queue.try_send(move r) && self.wake!=0L { sth_push_sys(self.wake,ptr_null(),0L) }
+}
+
+// A request of another station of a shared workspace, admitted by the roster. Answer it once.
+pub struct PeerRequest {
+  pub workspace : String
+  pub peer : String
+  // The JSON text of the request.
+  pub request : String
+  // The request's bytes as they came.
+  pub raw : Option[String]
+  // Where they were written instead, for a method its part takes as a file (`serve`'s `spooled`), with their hash:
+  // the part takes the file away (a rename), or it is removed once answered.
+  pub spool : Option[Spooled]
+  // True when the plane admitted this request via rig-workspace membership (`eligible_rig_peer`).
+  pub allow_rig : Bool
+  // True when admitted via safe-mode bootstrap peer (`BOOTSTRAP_PEER`: requires personal-lock trust on `rig.added`).
+  pub bootstrap_peer : Bool
+  // Of a station of another workspace (outside.pion): heard for what is shared with its workspace alone.
+  pub outside : Bool
+  token : Int64
+  inbox : PlaneInbox
+  // Set to 1 by the plane when this request times out or the station stops while queued, so a stalled consumer
+  // skips stale work on recovery instead of executing an already-timed-out request.
+  cancelled : AtomicInt
+}
+
+pub fn PeerRequest::with_request(self : PeerRequest, request : String) -> PeerRequest {
+  PeerRequest::{..self,request}
+}
+
+pub fn PeerRequest::method(self : PeerRequest) -> String {
+  station_common::json_str_field(decoded(self.request), "method").unwrap_or("")
+}
+
+pub fn PeerRequest::bytes(self : PeerRequest) -> Option[Bytes] { match self.raw { Some(s) => Some(s.to_bytes()); None => None } }
+
+pub fn PeerRequest::is_cancelled(self : PeerRequest) -> Bool {
+  self.cancelled.load() != 0
+}
+
+pub fn PeerRequest::cancel(self : PeerRequest) -> Unit {
+  self.cancelled.store(1)
+}
+
+pub fn PeerRequest::local(workspace : String, peer : String, request : String, inbox : PlaneInbox, spool : Option[Spooled] = None) -> PeerRequest {
+  PeerRequest::{ workspace: workspace, peer: peer, request: request, raw: None, spool: spool, allow_rig: false, bootstrap_peer: false, outside: false, token: 0L, inbox: inbox, cancelled: AtomicInt::new(0) }
+}
+
+// Removes any spooled file owned by an expired or dropped request.
+pub fn PeerRequest::discard_spool(self : PeerRequest) -> Unit {
+  match self.spool {
+    Some(sp) if sp.path != "" => { let _ = station_sys::unlink(sp.path) }
+    _ => ()
+  }
+}
+
+pub fn PeerRequest::bind_chat(self : PeerRequest, chat : String) -> Unit {
+  if self.outside && chat != "" {
+    let message = PlaneMessage::OutsideChat(self.token, chat)
+    let _ = self.inbox.input.send(move message)
+  }
+}
+
+pub fn PeerRequest::answer(self : PeerRequest, result : Result[PeerAnswer,String], outside_chat : String = "") -> Unit {
+  let message = PlaneMessage::Answered(self.token, result, outside_chat)
+  let _ = self.inbox.input.send(move message)
+}
+
+/// Report a transient failure of a Hub mailbox event to the Plane without adding a wire error.
+pub fn PeerRequest::retry_hub_event(self : PeerRequest, why : String) -> Unit {
+  let message = PlaneMessage::ConnectorRetry(self.token, why)
+  let _ = self.inbox.input.send(move message)
+}
+
+// Who serves which methods (an entry ending in `.` is a prefix), and what `describe` says of it.
+struct Sink {
+  methods : Array[String]
+  // Those of them whose bytes are written into a file as they come (peer_stream.pion), never held in memory: in
+  // `spool_dir` under the data directory, only for a request `gate` admits.
+  spooled : Array[String]
+  spool_dir : String
+  gate : Option[SpoolGate]
+  describe : base_codec::Json
+  queue : PeerQueue
+  wake : Int64
+}
+
+fn Sink::match_score(self : Sink, method : String) -> Int {
+  let mut best = -1
+  for m in self.methods {
+    if m == method { return 1000000 + m.length() }
+    if m.ends_with(".") && method.starts_with(m) && m.length() > best { best = m.length() }
+  }
+  best
+}
+
+fn select_sink(sinks : Array[Sink], method : String) -> Option[Sink] {
+  let mut best : Option[Sink] = None
+  let mut best_score = -1
+  for s in sinks {
+    let sc = s.match_score(method)
+    if sc > best_score {
+      best_score = sc
+      best = Some(s)
+    }
+  }
+  best
+}
+
+enum DispatchPeer {
+  Queued
+  Busy
+  Closed
+  Unsupported
+}
+
+fn dispatch_peer_request(sinks : Array[Sink], method : String, asked : PeerRequest) -> DispatchPeer {
+  match select_sink(sinks, method) {
+    Some(s) => match s.queue.try_put(move asked) {
+      Some(true) => {
+        if s.wake != 0L { sth_push_sys(s.wake, ptr_null(), 0L) }
+        Queued
+      }
+      Some(false) => Closed
+      None => Busy
+    }
+    None => {
+      asked.discard_spool()
+      Unsupported
+    }
+  }
+}
+
+enum Step { Connect; Open; Write; WriteBody; Finish; Read; AcceptStream; Handle; Reply; ReplyBody; End }
+
+// Bytes read on a stream: the head line, then what follows it.
+struct Frame {
+  head_parts : Array[Bytes]
+  body_parts : Array[Bytes]
+  mut head : Option[base_codec::Json]
+  mut size : Int
+  mut eof : Bool
+  // Whether the bytes after a request's head go into a file (`spool`), decided once the head came.
+  mut decided : Bool
+  mut floor_checked : Bool
+  mut spool : Option[Spool]
+}
+
+fn Frame::new() -> Frame { Frame::{head_parts:[],body_parts:[],head:None,size:0,eof:false,decided:false,floor_checked:false,spool:None} }
+
+fn Frame::feed(self : Frame, chunk : Bytes) -> Result[Unit,String] {
+  match self.spool { Some(s) => { s.put(chunk); return Ok(()) }; None => () }
+  self.size+=chunk.length()
+  if self.head.is_some() {
+    if self.size>MAX_BODY+MAX_HEAD { return Err("peer message too large") }
+    self.body_parts.push(chunk)
+    return Ok(())
+  }
+  let mut nl = -1
+  for i in 0..<chunk.length() { if chunk[i]==(10 as Byte) { nl=i; break } }
+  if nl<0 {
+    if self.size>MAX_HEAD { return Err("peer head too large") }
+    self.head_parts.push(chunk)
+    return Ok(())
+  }
+  self.head_parts.push(chunk.slice(0,nl))
+  let text=station_common::bytes_concat_all(self.head_parts).to_string()
+  match base_codec::json_parse(text) {
+    Ok(v) => self.head=Some(v)
+    Err(_) => return Err("invalid peer head")
+  }
+  if nl+1<chunk.length() { self.body_parts.push(chunk.slice(nl+1,chunk.length())) }
+  Ok(())
+}
+
+fn Frame::body(self : Frame) -> Bytes { station_common::bytes_concat_all(self.body_parts) }
+
+fn Frame::wants_body(self : Frame) -> Bool {
+  match self.head { Some(h) => station_common::json_bool_field(h,"bytes").unwrap_or(false); None => false }
+}
+
+struct Exchange {
+  // None for inbound. Preserve direction even after an outbound caller has timed out.
+  mut priority : Option[Bool]
+  // An exchange of what keeps the stations level by itself (`background_peer_method`), counted apart.
+  mut background : Bool
+  mut deadline : Int64
+  peer : String
+  mut workspace : String
+  head : Bytes
+  mut body : Option[Bytes]
+  // A `station_list` row the answer's version and capabilities are told into.
+  listed : Option[String]
+  mut answer : Option[Reply]
+  mut connection : Int64
+  mut stream : Int64
+  mut stage : Step
+  mut call_id : Int64
+  // Concurrent full-duplex read/write call ids when sending a request body (peer.ts:534 `Promise.race([sending, answered])`).
+  mut read_call_id : Int64
+  mut write_call_id : Int64
+  mut write_done : Bool
+  mut source_err : String
+  cancel : host_runtime::CancelToken
+  mut cancel_reason : String
+  mut spool_gate : Option[SpoolGate]
+  mut spool_watch : Int64
+  frame : Frame
+  // The file an ask sends after its head (`ask_file`), and how much of it went.
+  mut source : Option[station_sys::ReadOnlyFile]
+  mut source_at : Int64
+  mut allow_lock_off : Bool
+  // An ask a rig of its workspace may answer (`ways.*`, ways_relays.pion `rig_peer`).
+  mut allow_rig : Bool
+  mut bootstrap_peer : Bool
+  mut outsider : Bool // of a station no workspace here admits: each request refused, nothing else of it served
+  // With a station of another workspace a chat is shared with (outside.pion): asked by it, or of it.
+  mut outside : Bool
+  // Caller workspace (`as`), authorized chat key (`outside_chat`) and `session.put` target (`to`) for inbound outside exchanges.
+  mut outside_as : String
+  mut outside_chat : String
+  mut outside_put_to : String
+  // True only for outbound `xshare.changed { gone: true }` removal notices permitted via `Reaches.owed`.
+  mut outside_owed : Bool
+  // True when replying with an `Ok(...)` payload for an outside request (cut in Reply/ReplyBody on revoke; errors still finish).
+  mut outside_reply_ok : Bool
+  mut req_cancelled : Option[AtomicInt]
+}
+
+// A bind that failed is tried again a second after, then after twice as long each time, at most 30 s apart.
+let BIND_AGAIN_FIRST_MS : Int64 = 1000L
+let BIND_AGAIN_MOST_MS : Int64 = 30000L
+// How long a bind is waited for before it is said and asked again: one whose answer never came kept a station off the
+// mesh, silent, for as long as it ran (2026-12-04, a canary).
+let BIND_ANSWER_MS : Int64 = 45000L
+
+struct PeerTransport {
+  mut endpoint : Int64
+  mut binding : Int64
+  // When the bind under way was asked, and the binds given up on for not answering: one that answers still is taken
+  // while no other is bound or asked (`late_bind`).
+  mut bind_asked : Int64
+  bind_late : Array[Int64]
+  mut accepting : Int64
+  mut retry : Int64
+  // How long after a bind that failed it is tried again: from a second, doubled up to BIND_AGAIN_MOST_MS.
+  mut bind_wait : Int64
+  active : Map[Int64,Exchange]
+  waiting : Map[Int64,Exchange]
+  sinks : Array[Sink]
+  // Shared per-filesystem pre-write disk headroom budget for spooled incoming streams.
+  spool_budget : SpoolBudget
+  // The data directory, under which spooled bytes are written ("": none are).
+  mut data : String
+  rig_ips : Map[String, Array[String]]
+  relay_sample : RelaySample
+  // Where requests of stations of other workspaces go, and its wake (outside.pion).
+  mut outside : Option[(PeerQueue,Int64)]
+}
+
+fn PeerTransport::new() -> PeerTransport {
+  PeerTransport::{endpoint:-1L,binding:0L,bind_asked:0L,bind_late:[],accepting:0L,retry:0L,bind_wait:BIND_AGAIN_FIRST_MS,active:Map::new(),waiting:Map::new(),sinks:[],spool_budget:SpoolBudget::new(),data:"",rig_ips:Map::new(),relay_sample:RelaySample::new(),outside:None}
+}
+
+// What keeps the stations level by itself, asked again after a backoff when refused: never in the ordinary slots.
+fn background_peer_method(method : String) -> Bool {
+  method.starts_with("lock.") || method.starts_with("memory.") || method.starts_with("ways.") || method.starts_with("stationMarks.") ||
+  method == "meshScopes.exchange" || method == "meshRelays.exchange"
+}
+
+fn priority_peer_method(method : String) -> Bool {
+  method == "task.changed" || method == "task.done" || method == "session.notice"
+}
+
+struct PeerLoad {
+  count : Int
+  normal : Int
+  same_peer : Int
+  normal_peer : Int
+  background_peer : Int
+}
+
+fn PeerTransport::load_for(self : PeerTransport, peer : String, outbound : Bool) -> PeerLoad {
+  let mut count = 0
+  let mut normal = 0
+  let mut same_peer = 0
+  let mut normal_peer = 0
+  let mut background_peer = 0
+  for id in self.active.keys() {
+    match self.active.get(id) {
+      // A full-duplex exchange registers both `read_call_id` and `write_call_id`; count it once.
+      Some(q) if q.write_call_id == id && q.read_call_id != 0L => ()
+      Some(q) if q.priority.is_some() == outbound => {
+        count += 1
+        if q.priority == Some(false) { normal += 1 }
+        if q.peer == peer {
+          same_peer += 1
+          if q.priority == Some(false) { if q.background { background_peer += 1 } else { normal_peer += 1 } }
+        }
+      }
+      Some(_) => ()
+      None => ()
+    }
+  }
+  if !outbound {
+    for token in self.waiting.keys() {
+      let q = self.waiting[token]
+      count += 1
+      if q.peer == peer { same_peer += 1 }
+    }
+  }
+  PeerLoad::{count:count,normal:normal,same_peer:same_peer,normal_peer:normal_peer,background_peer:background_peer}
+}
+
+fn PeerTransport::below_capacity(self : PeerTransport, peer : String, priority : Option[Bool], background : Bool = false) -> Bool {
+  let load = self.load_for(peer,priority.is_some())
+  if priority.is_none() { return load.count < MAX_INCOMING_EXCHANGES && load.same_peer < MAX_EXCHANGES_PER_PEER }
+  load.count < MAX_OUTGOING_EXCHANGES && load.same_peer < MAX_EXCHANGES_PER_PEER &&
+  (priority == Some(true) || (load.normal < MAX_NORMAL_OUTGOING &&
+    (if background { load.background_peer < MAX_BACKGROUND_PER_PEER } else { load.normal_peer < MAX_NORMAL_PER_PEER })))
+}
+
+fn exchange_for(peer : String, ws : String, head : Bytes, body : Option[Bytes], listed : Option[String], answer : Option[Reply], connection : Int64, stage : Step, deadline : Int64) -> Exchange {
+  Exchange::{
+    priority:if answer.is_some() { Some(false) } else { None },background:false,
+    deadline:deadline,peer:peer,workspace:ws,head:head,body:body,listed:listed,answer:answer,connection:connection,stream:-1L,stage:stage,call_id:0L,
+    read_call_id:0L,write_call_id:0L,write_done:false,source_err:"",
+    cancel:host_runtime::CancelToken::new(),cancel_reason:"",spool_gate:None,spool_watch:0L,frame:Frame::new(),source:None,source_at:0L,allow_lock_off:false,allow_rig:false,bootstrap_peer:false,outsider:false,outside:false,outside_as:"",outside_chat:"",outside_put_to:"",outside_owed:false,outside_reply_ok:false,req_cancelled:None,
+  }
+}
+
+fn Plane::issue(self : Plane,call : mesh_door::ShellEnvelope) -> Int64 {
+  self.serial-=1L
+  let serial=self.serial
+  match self.front {
+    Some(_) if front_carries(call.op) => self.front_issue(serial,call)
+    _ => host_shim::shell_call(serial,call.op,base_codec::json_stringify(call.args),call.bytes)
+  }
+  serial
+}
+
+fn Plane::on_outbound_freed(self : Plane, q : Exchange) -> Unit {
+  if q.priority.is_none() { return }
+  if self.ways_sync.busy_keys.length() > 0 {
+    self.ways_sync.busy_keys.clear()
+    self.ways_sync.dirty = true
+  }
+  if self.lock_sync.busy_keys.length() > 0 {
+    self.lock_sync.busy_keys.clear()
+    self.lock_sync.dirty = true
+  }
+  if self.lock_sync.persons.busy_keys.length() > 0 {
+    self.lock_sync.persons.busy_keys.clear()
+    self.lock_sync.persons.dirty = true
+  }
+}
+
+fn Plane::end_exchange(self : Plane,q : Exchange,result : Result[PeerAnswer,String]) -> Unit {
+  q.let_go()
+  self.on_outbound_freed(q)
+  if q.connection>=0L {
+    let _=self.issue(mesh_door::direct_conn_close(q.connection,0,"request complete"))
+  }
+  match q.answer { Some(reply) => { q.answer=None; deliver(reply,result) }; None => () }
+}
+
+fn deliver(reply : Reply,result : Result[PeerAnswer,String]) -> Unit { reply.tell(result) }
+
+// An ask ended because the other station was not reached (its connection failed, timed out, was cut).
+fn Plane::end_unreached(self : Plane,q : Exchange,why : String) -> Unit {
+  q.let_go()
+  self.on_outbound_freed(q)
+  if q.connection>=0L {
+    let _=self.issue(mesh_door::direct_conn_close(q.connection,0,"request complete"))
+  }
+  match q.answer { Some(reply) => { q.answer=None; reply.tell_unreached(why) }; None => () }
+}
+
+fn decoded(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+}
+
+fn read_handle(raw : base_codec::Json) -> Int64 {
+  station_common::json_int64_field(raw,"id").unwrap_or(-1L)
+}
+
+fn Plane::mesh_tick(self : Plane,w : World,now : Int64) -> Unit {
+  let net=self.net
+  if net.endpoint<0L && net.binding==0L && now>=net.retry {
+    net.retry=now+30000L
+    match self.client.store.state {
+      Some(state) if state.station==self.client.key.id && state.workspace!="" && state.removed_at.is_none() => {
+        let env=BindEnv::of(env_get(w,"STILLFAIL_NO_DISCOVERY"),env_get(w,"STILLFAIL_NO_DHT"),env_get(w,"STILLFAIL_MESH_BIND_ADDR"),env_get(w,"STILLFAIL_MESH_DSCP"))
+        if env.dscp_refused!="" { self.bind_failed(env.dscp_refused,now) } else {
+          self.bind_anew(clock_now_ms(w)/1000L)
+          net.binding=self.issue(station_bind(self.client.key.seed,self.ways_sync.bound,env,self.congestion(),self.ways_sync.relay.binding))
+          net.bind_asked=now
+        }
+      }
+      _ => ()
+    }
+  }
+  if bind_unanswered(net.binding,net.bind_asked,now) {
+    net.bind_late.push(net.binding)
+    net.binding=0L
+    self.bind_failed("not answered in "+(BIND_ANSWER_MS/1000L).to_string()+" s",now)
+  }
+  if net.endpoint>=0L && net.accepting==0L {
+    net.accepting=self.issue(mesh_door::direct_iroh_accept(net.endpoint))
+  }
+  self.relay_sample_tick(now)
+  self.active_tick(now)
+  self.forwards_tick(now)
+  self.members_tick(now,clock_now_ms(w)/1000L)
+  self.front_tick(now)
+  self.waiting_tick(now)
+}
+
+fn Plane::waiting_tick(self : Plane, now : Int64) -> Unit {
+  let net = self.net
+  for token in net.waiting.keys() {
+    let q = net.waiting[token]
+    if q.deadline > now { continue }
+    let _ = net.waiting.remove(token)
+    match q.req_cancelled { Some(c) => c.store(1); None => () }
+    self.reply(q, station_mesh::encode_peer_answer_timeout("peer request timed out", true), None)
+  }
+}
+
+// A bind that failed (or was not made), said, never kept quiet: a station off the mesh says why each time it tries, and
+// tries again soon.
+fn Plane::bind_failed(self : Plane,why : String,now : Int64) -> Unit {
+  let n=self.net
+  // timer: a retry after a failure, with a backoff
+  n.retry=now+n.bind_wait
+  self.said.push("mesh bind failed ("+(if self.front.is_some() { "at the launcher's front" } else { "here" })+"): "+why+"; trying again in "+n.bind_wait.to_string()+" ms")
+  n.bind_wait=if n.bind_wait*2L>BIND_AGAIN_MOST_MS { BIND_AGAIN_MOST_MS } else { n.bind_wait*2L }
+}
+
+// What becomes of a bind given up on that answers after all.
+enum LateBind {
+  // taken as the bind's answer: no endpoint is bound nor another asked
+  LateTaken
+  // let go: an endpoint is bound or asked for, and this one is none of its own (it failed, or it is the front's,
+  // whose one endpoint every bind there answers with and whose `close` would end the front's client whole)
+  LateDropped
+  // closed: an endpoint of its own the shell bound beside the one kept
+  LateClosed
+}
+
+// Whether `id` is among the binds given up on, let go of there if so.
+fn take_late(late : Array[Int64],id : Int64) -> Bool {
+  let mut i = 0
+  while i < late.length() {
+    if late[i] == id {
+      late[i] = late[late.length() - 1]
+      let _ = late.pop()
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn late_bind(endpoint : Int64,binding : Int64,handle : Int64,front : Bool) -> LateBind {
+  if endpoint<0L && binding==0L { return LateTaken }
+  if front || handle<0L || handle==endpoint { LateDropped } else { LateClosed }
+}
+
+// Whether the bind asked at `asked` (`binding` its call, 0: none) has gone unanswered too long.
+fn bind_unanswered(binding : Int64,asked : Int64,now : Int64) -> Bool {
+  binding!=0L && now-asked>=BIND_ANSWER_MS
+}
+
+fn Plane::remove_active(self : Plane, q : Exchange) -> Unit {
+  if q.call_id != 0L { let _ = self.net.active.remove(q.call_id); q.call_id = 0L }
+  if q.read_call_id != 0L { let _ = self.net.active.remove(q.read_call_id); q.read_call_id = 0L }
+  if q.write_call_id != 0L { let _ = self.net.active.remove(q.write_call_id); q.write_call_id = 0L }
+}
+
+fn Plane::exchange(self : Plane,q : Exchange,stage : Step,op : mesh_door::ShellEnvelope) -> Unit {
+  q.stage=stage
+  q.call_id=self.issue(op)
+  self.net.active.set(q.call_id,q)
+}
+
+fn Plane::exchange_write(self : Plane, q : Exchange, stage : Step, op : mesh_door::ShellEnvelope) -> Unit {
+  q.stage = stage
+  q.write_call_id = self.issue(op)
+  self.net.active.set(q.write_call_id, q)
+}
+
+fn Plane::exchange_read(self : Plane, q : Exchange) -> Unit {
+  q.read_call_id = self.issue(mesh_door::direct_istream_read(q.stream))
+  self.net.active.set(q.read_call_id, q)
+}
+
+fn Plane::start_body_duplex(self : Plane, q : Exchange, now : Int64) -> Unit {
+  self.exchange_read(q)
+  match (q.source, q.body) {
+    (Some(_), _) => self.send_piece(q, now)
+    (None, Some(b)) if b.length() > 0 => self.exchange_write(q, WriteBody, mesh_door::direct_istream_write(q.stream, b))
+    _ => self.exchange_write(q, Finish, mesh_door::direct_istream_finish(q.stream))
+  }
+}
+
+// Start dialing `id` with `request` without touching `answer` on synchronous pre-dial refusal.
+fn Plane::ask_start(self : Plane,wanted : Option[String],id : String,request : base_codec::Json,body : Option[Bytes],listed : Option[String],answer : Reply,now : Int64,secs : Int64,source : Option[station_sys::ReadOnlyFile]=None,allow_lock_off : Bool=false,allow_rig : Bool=false) -> Result[Unit,(String,Bool)] {
+  let store=self.client.store
+  let method=station_common::json_str_field(request,"method").unwrap_or("")
+  // (a station of another workspace a chat is shared with or from, asked in its workspace: outside.pion;
+  // `owed` only permits outbound `xshare.changed { gone: true }` removal notices, never other queued asks)
+  let outside_owed=method=="xshare.changed" && base_codec::json_get(request,"gone") is Some(Bool(true))
+  let outside=outside_target(store,self.inbox.reach,wanted,id,secs,allow_owed=outside_owed)
+  let (ws,peer,used_rig)=match outside {
+    Some(ws) => (ws,outside_peer(store,id,secs),false)
+    None => match resolve_ask_target(store,self.client.key.id,wanted,id,method,secs,allow_lock_off,allow_rig) { Ok(v) => v; Err(e) => return Err((e,false)) }
+  }
+  if self.net.endpoint<0L { return Err(("peer transport unavailable: the station is not on the mesh yet",true)) }
+  let priority = Some(priority_peer_method(method))
+  let background = background_peer_method(method)
+  if !self.net.below_capacity(id,priority,background=background) { return Err((PEER_TRANSPORT_BUSY,true)) }
+  let env=station_mesh::PeerRequestEnvelope::{workspace:ws,request:request,has_bytes:body.is_some() || source.is_some()}
+  let head=match station_mesh::encode_peer_request(env,true) { Ok(b) => b; Err(e) => return Err((e,false)) }
+  let ips : Array[String]=[]
+  match base_codec::json_get(peer,"ips") { Some(Arr(values)) => { for v in values { match v { Str(s) => ips.push(s); _ => () } } }; _ => () }
+  if ips.length()==0 { match self.net.rig_ips.get(id) { Some(xs) => { for s in xs { ips.push(s) } }; None => () } }
+  let addr=self.dial_addr(ws,id,secs)
+  let q=exchange_for(id,ws,head,body,listed,Some(answer),-1L,Connect,now+(if listed.is_some() { LIST_MS } else { CONNECT_MS }))
+  q.priority=priority
+  q.background=background
+  q.source=source; q.allow_lock_off=allow_lock_off; q.allow_rig=used_rig; q.bootstrap_peer=(allow_rig && method=="rig.proof"); q.outside=outside.is_some(); q.outside_owed=outside.is_some() && outside_owed
+  self.exchange(q,Connect,mesh_door::direct_iroh_connect(self.net.endpoint,id,station_mesh::PEER_BYTES_ALPN,[],addr.relays,ips=ips,disabled_relays=addr.disabled_relays))
+  Ok(())
+}
+
+// Dial `id` and ask it `request` in workspace `wanted` (the shared one when absent).
+fn Plane::ask(self : Plane,wanted : Option[String],id : String,request : base_codec::Json,body : Option[Bytes],listed : Option[String],answer : Reply,now : Int64,secs : Int64,source : Option[station_sys::ReadOnlyFile]=None,allow_rig : Bool=false) -> Unit {
+  if body.is_none() && source.is_none() && self.hub_ask(wanted,id,request,listed,answer,now,secs) { return }
+  match self.ask_start(wanted,id,request,body,listed,answer,now,secs,source=source,allow_rig=allow_rig) {
+    Ok(_) => ()
+    Err((why,unreached)) => {
+      match source { Some(f) => { let _=f.close() }; None => () }
+      if unreached { answer.tell_unreached(why) } else { deliver(answer,Err(why)) }
+    }
+  }
+}
+
+fn Plane::lookup(self : Plane,wanted : Option[String],name : String,answer : Reply,now : Int64,secs : Int64) -> Unit {
+  let store=self.client.store
+  let text=match directory(store,self.client.key.id,wanted,name,secs,version=self.version) { Ok(v) => v; Err(e) => { deliver(answer,Err(e)); return } }
+  let row=decoded(text)
+  let id=station_common::json_str_field(row,"id").unwrap_or("")
+  let ws=wanted.unwrap_or(store.home().unwrap_or(""))
+  if id=="" { deliver(answer,Ok(PeerAnswer::of(row,None))); return }
+  if id==self.client.key.id { deliver(answer,Ok(PeerAnswer::of(described_station(row,self.described(ws)),None))); return }
+  let request=base_codec::json_obj([("method",base_codec::json_str("describe")),("workspace",base_codec::json_str(ws))])
+  self.ask(Some(ws),id,request,None,Some(text),answer,now,secs,allow_rig=true)
+}
+
+fn Plane::roster(self : Plane,wanted : Option[String],secs : Int64) -> base_codec::Json {
+  build_roster_json(self.client.store,wanted,secs)
+}
+
+fn Plane::rosters(self : Plane,secs : Int64) -> base_codec::Json {
+  let store=self.client.store
+  let (station,removed,rig)=match store.state { Some(st) => (st.station,st.removed_at.is_some(),st.rig.is_some()); None => ("",false,false) }
+  let workspaces : Array[base_codec::Json]=[]
+  for m in store.full_memberships(secs.to_double()) {
+    let ids : Array[base_codec::Json]=[]
+    for peer in m.peers {
+      let id=station_common::json_str_field(peer,"id").unwrap_or("")
+      if id!="" && id!=station { ids.push(base_codec::json_str(id)) }
+    }
+    workspaces.push(base_codec::json_obj([("workspace",base_codec::json_str(m.workspace)),("stations",base_codec::json_arr(ids))]))
+  }
+  base_codec::json_obj([
+    ("station",base_codec::json_str(station)),("home",base_codec::json_str(store.home().unwrap_or(""))),
+    ("current",base_codec::json_bool(store.peers_current && store.state.is_some())),("removed",base_codec::json_bool(removed)),("rig",base_codec::json_bool(rig)),
+    ("workspaces",base_codec::json_arr(workspaces)),
+  ])
+}
+
+fn Plane::serve(self : Plane,methods : Array[String],describe : base_codec::Json,queue : PeerQueue,wake : Int64,spooled : Array[String],spool_dir : String,gate : Option[SpoolGate]) -> Unit {
+  // (what a run of this station before left in its spool, let go as its part registers: none of it is coming any more)
+  if spooled.length() > 0 { spool_clear(self.net.data,spool_dir) }
+  self.net.sinks.push(Sink::{methods:methods,spooled:spooled,spool_dir:spool_dir,gate:gate,describe:describe,queue:queue,wake:wake})
+}
+
+// What `describe` answers (jobs/remote.ts `describe`): this station's version and what its parts serve.
+fn Plane::described(self : Plane, workspace : String) -> base_codec::Json {
+  let fields=[("protocol",base_codec::json_int(1)),("version",base_codec::json_str(self.version)),("tasks",base_codec::json_bool(false))]
+  let out=base_codec::json_obj(fields)
+  match out {
+    Obj(slots) => {
+      for s in self.net.sinks {
+        match s.describe { Obj(more) => { for kv in more { let (k,v)=kv; base_codec::json_obj_set(slots,k,v) } }; _ => () }
+      }
+      self.inbox.add_host_description(slots,workspace)
+      // (this machine's rescue bound by the station's key, as describe says it: jobs/remote.ts `describe`)
+      for kv in self.rescue_binding(host_shim::wall_ms()) { let (k,v)=kv; base_codec::json_obj_set(slots,k,v) }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn Plane::outside_chat(self : Plane, token : Int64, chat : String) -> Unit {
+  let q = match self.net.waiting.get(token) { Some(q) => q; None => return }
+  if !q.outside || chat == "" { return }
+  q.outside_chat = chat
+  if !outside_still(self.client.store, self.inbox.reach, q, host_shim::wall_ms() / 1000L) {
+    match q.req_cancelled { Some(flag) => flag.store(1); None => () }
+  }
+}
+
+fn Plane::answered(self : Plane,token : Int64,result : Result[PeerAnswer,String],outside_chat : String = "") -> Unit {
+  if self.hub_peer_answer(token,result,host_shim::wall_ms()/1000L) { return }
+  let q=match self.net.waiting.get(token) { Some(q) => q; None => return }
+  let _=self.net.waiting.remove(token)
+  if q.outside && outside_chat != "" { q.outside_chat = outside_chat }
+  let secs=host_shim::wall_ms()/1000L
+  let checked=if q.outside { match result { Ok(_) if !outside_still(self.client.store,self.inbox.reach,q,secs) => Err("peer membership changed"); _ => result } }
+  else { still_admitted(self.client.store,q.workspace,q.peer,secs,result,allow_rig=q.allow_rig,bootstrap_peer=q.bootstrap_peer) }
+  match checked {
+    Ok(a) => { q.outside_reply_ok = q.outside; self.reply(q,station_mesh::encode_peer_answer_ok(a.json(),a.raw.is_some(),true),a.bytes()) }
+    Err(e) => { q.outside_reply_ok = false; self.reply(q,station_mesh::encode_peer_answer_err(e,true),None) }
+  }
+}
+
+// An answer a part gave, as it goes out: one for a station no longer admitted in the request's workspace as the store
+// says now (removed meanwhile, its lock pending) goes out as a refusal, whatever the part had found.
+fn still_admitted(store : station_cloud::CloudStore,ws : String,peer : String,secs : Int64,result : Result[PeerAnswer,String],allow_rig : Bool=false,bootstrap_peer : Bool=false) -> Result[PeerAnswer,String] {
+  match result {
+    Ok(_) if eligible(store,ws,peer,secs).is_none() && !(allow_rig && (eligible_rig_peer(store,ws,peer,secs).is_some() || rig_peer(store,ws,peer,secs).is_some() || (bootstrap_peer && bootstrap_rig_peer(store,ws,peer,secs)))) => Err("peer membership changed")
+    _ => result
+  }
+}
+
+fn Plane::reply(self : Plane,q : Exchange,head : Bytes,body : Option[Bytes]) -> Unit {
+  q.let_go()
+  q.body=body
+  q.deadline=clock_monotonic_us()/1000L+ANSWER_MS
+  self.exchange(q,Reply,mesh_door::direct_istream_write(q.stream,head))
+}

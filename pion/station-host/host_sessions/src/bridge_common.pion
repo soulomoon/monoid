@@ -1,0 +1,294 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "js_json"
+import "net"
+import "proc"
+import "station_drivers"
+
+// Shared wire-protocol helpers for non-ACP custom-protocol runtimes:
+// `dsh`, `cursor`, `copilot` (`copilot->cursor` hosting), and `pi`.
+
+let BRIDGE_HANDSHAKE_TIMEOUT_US : Int64 = 30000000L
+let BRIDGE_MAX_FRAME_BYTES : Int = 1048576
+let BRIDGE_STDERR_TAIL_MAX : Int = 2048
+
+struct StderrTail {
+  mut buf : String
+}
+
+fn StderrTail::new() -> StderrTail {
+  StderrTail::{ buf: "" }
+}
+
+fn StderrTail::push(self : StderrTail, bytes : Bytes) -> Unit {
+  let chunk = bytes.to_string()
+  if chunk == "" { return }
+  let combined = self.buf + chunk
+  if combined.length() > BRIDGE_STDERR_TAIL_MAX {
+    self.buf = combined.slice(combined.length() - BRIDGE_STDERR_TAIL_MAX, combined.length())
+  } else {
+    self.buf = combined
+  }
+}
+
+fn StderrTail::format(self : StderrTail, base : String, redact : Array[String]) -> String {
+  let clean_base = bridge_redact_str(base, redact)
+  let tail = bridge_redact_str(self.buf.trim(), redact)
+  if tail == "" {
+    clean_base
+  } else {
+    clean_base + " (stderr: " + head_chars(tail, 512) + ")"
+  }
+}
+
+fn is_bridge_wire_runtime(rt : String) -> Bool {
+  rt == "dsh" || rt == "cursor" || rt == "copilot" || rt == "pi"
+}
+
+fn is_valid_bridge_session_id(id : String) -> Bool {
+  let trimmed = id.trim()
+  if trimmed == "" || trimmed.length() > 256 { return false }
+  if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") { return false }
+  let b = trimmed.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c < 32 || c == 127 { return false }
+  }
+  true
+}
+
+fn bridge_prompt_text(prompt_json : String) -> Result[String, String] {
+  let content = UserInput::from_json(prompt_json)?
+  Ok(prompt_text(content.message))
+}
+
+fn bridge_redact_tokens(spec : station_drivers::DriverLaunchSpec) -> Array[String] {
+  let out : Array[String] = []
+  let secret_keys = [
+    "STILLFAIL_MCP_TOKEN",
+    "STILLFAIL_COPILOT_TOKEN",
+    "CURSOR_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "STILLFAIL_DSH_KEY",
+    "STILLFAIL_PI_KEY",
+  ]
+  for pair in spec.env {
+    let (k, v) = pair
+    if v != "" && has_name(secret_keys, k) && !has_name(out, v) {
+      out.push(v)
+    }
+  }
+  out
+}
+
+fn bridge_redact_str(s : String, tokens : Array[String]) -> String {
+  let mut out = s
+  for t in tokens {
+    if t != "" {
+      out = out.replace(t, "[redacted]")
+    }
+  }
+  out
+}
+
+fn bridge_emit_live(input : RunnerInput, event_json : String, redact_tokens : Array[String]) -> Result[Unit, String] {
+  let event = bridge_redact_str(event_json, redact_tokens)
+  let key_json = base_codec::json_stringify(base_codec::json_str(input.key))
+  let payload = "{\"session\":" + key_json + ",\"event\":" + event + "}"
+  let step = "{\"type\":\"step\",\"event\":" + event + ",\"key\":" + key_json + "}"
+  let _ = input.report(Request::LiveEvent(own_str(input.key), own_str(step)))
+  if !input.events.send(host_http::Publication::{ name: "live", data: payload }) {
+    return Err("station stopped")
+  }
+  Ok(())
+}
+
+enum BridgeTurnOutcome {
+  Completed
+  Aborted
+  Failed(String, String)
+}
+
+fn jval_str_field(obj : js_json::JValue, name : String) -> String {
+  match obj.get(name) {
+    Some(js_json::JValue::Str(u)) => js_json::sanitize_str(u)
+    _ => ""
+  }
+}
+
+fn bridge_emit_events(
+  input : RunnerInput,
+  events : Array[js_json::JValue],
+  redact_tokens : Array[String],
+) -> Result[Option[BridgeTurnOutcome], String] {
+  let mut outcome : Option[BridgeTurnOutcome] = None
+  for i in 0..<events.length() {
+    let ev = events[i]
+    let kind = jval_str_field(ev, "type")
+    if kind == "live" {
+      match ev.get("event") {
+        Some(inner) => bridge_emit_live(input, js_json::stringify(inner), redact_tokens)?
+        None => ()
+      }
+    } else if kind == "compacted" {
+      let _ = input.report(Request::Notice(input.key, input.turn, "会话上下文已压缩"))
+    } else if kind == "turnEnded" {
+      match ev.get("outcome") {
+        Some(o) => {
+          let okind = jval_str_field(o, "kind")
+          if okind == "aborted" {
+            outcome = Some(BridgeTurnOutcome::Aborted)
+          } else if okind == "failed" {
+            let reason = jval_str_field(o, "reason")
+            let msg = jval_str_field(o, "message")
+            outcome = Some(BridgeTurnOutcome::Failed(reason, msg))
+          } else {
+            outcome = Some(BridgeTurnOutcome::Completed)
+          }
+        }
+        None => outcome = Some(BridgeTurnOutcome::Completed)
+      }
+    }
+  }
+  Ok(outcome)
+}
+
+fn bridge_outcome_to_result(
+  outcome : BridgeTurnOutcome,
+  runtime_label : String,
+  redact : Array[String],
+) -> Result[Unit, String] {
+  match outcome {
+    Completed => Ok(())
+    Aborted => Err("agent stopped")
+    Failed(reason, message) => {
+      if reason == "model_unsupported" {
+        Err("model_unsupported")
+      } else if message.trim() != "" {
+        Err(head_chars(bridge_redact_str(message, redact), 1000))
+      } else if reason != "" {
+        Err(runtime_label + " turn failed (" + bridge_redact_str(reason, redact) + ")")
+      } else {
+        Err(runtime_label + " turn failed")
+      }
+    }
+  }
+}
+
+/// Parses an `id == "open"` handshake reply line for `dsh`, `cursor`, `copilot`, or `pi`.
+/// Returns `None` for lines unrelated to the open handshake.
+fn parse_direct_open_reply(kind : station_drivers::RuntimeKind, line : String) -> Option[Result[String, String]] {
+  let trimmed = line.trim()
+  if !trimmed.starts_with("{") { return None }
+  let j = match base_codec::json_parse(trimmed) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if field(j, "id") != "open" { return None }
+  match base_codec::json_get(j, "error") {
+    Some(Null) | None => ()
+    Some(Str(s)) if s != "" => {
+      if kind is station_drivers::RuntimeKind::Dsh && field(j, "lacks") == "tools" {
+        return Some(Err("dsh could not mount station tools: " + s))
+      }
+      return Some(Err(s))
+    }
+    Some(err_v) => {
+      let msg = field(err_v, "message")
+      let detail = if msg != "" { msg } else { base_codec::json_stringify(err_v) }
+      if kind is station_drivers::RuntimeKind::Dsh && field(j, "lacks") == "tools" {
+        return Some(Err("dsh could not mount station tools: " + detail))
+      }
+      return Some(Err(detail))
+    }
+  }
+  match kind {
+    station_drivers::RuntimeKind::Pi => {
+      match base_codec::json_get(j, "success") {
+        Some(Bool(false)) => Some(Err("pi get_state failed"))
+        _ => Some(Ok(""))
+      }
+    }
+    station_drivers::RuntimeKind::Dsh
+    | station_drivers::RuntimeKind::Cursor
+    | station_drivers::RuntimeKind::Copilot => {
+      let sid = field(j, "session")
+      if !is_valid_bridge_session_id(sid) {
+        Some(Err("runtime named no valid session"))
+      } else {
+        Some(Ok(sid))
+      }
+    }
+    _ => None
+  }
+}
+
+fn bridge_spawn_and_run(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  stop : host_runtime::CancelToken,
+  body : (proc::Child) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let argv = [spec.program]
+  for arg in spec.args { argv.push(arg) }
+  let env : Map[String, String] = Map::new()
+  for entry in spec.env {
+    let (key, value) = entry
+    env.set(key, value)
+  }
+  let options = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: spec.cwd, env_set: env, clear_env: true }
+  host_runtime::with_child(w, argv, options, fn(child : proc::Child) -> Result[Unit, String] {
+    let finished = host_runtime::CancelToken::new()
+    let fd = host_runtime::subscribe(stop)
+    if fd < 0 { return Err("cannot register runner stop") }
+    let tree = host_runtime::child_tree(child)
+    let ready : Channel[Bool] = Channel::new(1)
+    let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, finished)
+        match opened {
+          Err(_) => { let _ = ready.send(false) }
+          Ok(r) => {
+            let ok = r.add(w, fd, 1, net::EV_READ)
+            let _ = ready.send(ok)
+            if ok {
+              let _ = r.wait(w, -1)
+              if host_runtime::cancelled(stop) {
+                tree.kill()
+              }
+            }
+            r.close(w)
+          }
+        }
+      })
+      let result = if ready.recv() == Some(true) {
+        body(child)
+      } else {
+        Err("cannot watch agent cancellation")
+      }
+      let _ = outcome.send(result)
+      host_runtime::cancel(finished)
+    })
+    tree.close()
+    host_runtime::unsubscribe(w, stop, fd)
+    outcome.recv().unwrap_or(Err("agent stopped"))
+  })
+}
+
+fn run_bridge_runtime(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  prompt : String,
+  stop : host_runtime::CancelToken,
+  input : RunnerInput,
+) -> Result[Unit, String] {
+  match spec.runtime {
+    station_drivers::RuntimeKind::Dsh => run_dsh_turn(w, spec, prompt, stop, input)
+    station_drivers::RuntimeKind::Cursor => run_cursor_bridge_turn(w, spec, prompt, stop, input, "Cursor")
+    station_drivers::RuntimeKind::Copilot => run_copilot_turn(w, spec, prompt, stop, input)
+    station_drivers::RuntimeKind::Pi => run_pi_turn(w, spec, prompt, stop, input)
+    _ => Err("unsupported bridge wire runtime")
+  }
+}

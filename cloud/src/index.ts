@@ -9,7 +9,7 @@ import { windowsInstallScript } from "./install-windows.ts";
 import { cloudProduct, requestLang, setCloud, tr } from "./i18n.ts";
 import { latestDownload, serveRelease, unavailable, upstreamRelease } from "./releases.ts";
 import { appleConfigured } from "./apple";
-import { authConfigured, bearerToken, clock, denied, digest, readJson, readText, reply, validId, validSecret, verifyToken } from "./auth";
+import { authConfigured, bearerToken, clock, denied, digest, nowSeconds, readJson, readText, reply, validId, validSecret, verifyToken } from "./auth";
 import { devicePage, googleStart, consumeLoginRate, signedInPage } from "./login";
 import { passwordSignIn } from "./password";
 import { adminOrigins, betaOrigin, header, publicOrigins } from "./compat";
@@ -19,7 +19,7 @@ import { isMoveCall, moveApi, moving } from "./move";
 import { asProductOf } from "./here";
 import type { Env } from "./env";
 import { adminApi, adminKeyApi, api, audited, blockAccount, directory, relayAdmin, FEEDBACK_REPLY_PATH, FEEDBACK_STATUS_PATH, feedbackList, liveOf, notBetaReply, onTestChannel, replyToFeedback, setFeedbackStatus } from "./api";
-import { cloudLogToTelemetry, errorMessage, noted, parseTraceparent, recordCall, recordRootSpan, relayToTelemetry, route, takeNotes, unverifiedNotes, type SpanNotes, type TraceParent } from "./tracing";
+import { cloudLogToTelemetry, errorMessage, noted, onceMore, parseTraceparent, recordCall, recordRootSpan, relayToTelemetry, route, takeNotes, unverifiedNotes, type SpanNotes, type TraceParent } from "./tracing";
 export { TelemetryLimiter } from "./tracing";
 export { Account } from "./account";
 export { Directory } from "./directory";
@@ -31,7 +31,8 @@ import { sampleOwnRelay } from "./relay-load";
 import { checkServices, stageNative } from "./status";
 import { checkModels } from "./models";
 import { PROBE_EVERY_MIN, probeRelays } from "./probes";
-import { relayUrls } from "./relays";
+import { evaluateRelayQuarantine, QUARANTINE_CHECK_EVERY_MIN, type QuarantineChange } from "./relay-registry";
+import { allRelayUrls, sameUrl } from "./relays";
 
 /** The minute of each hour the models' catalog is made afresh (`scheduled`). */
 const MODELS_MINUTE = 7;
@@ -115,7 +116,7 @@ async function answer(request: Request, env: Env, ctx: ExecutionContext): Promis
   const started = clock.now();
   let handled: Response;
   try {
-    handled = await handle(request, env);
+    handled = await handle(request, env, ctx);
   } catch (error) {
     // (thrown on as before: the runtime answers it as it did; the line is what is left of it)
     console.error(`${request.method} ${route(path)}:`, error);
@@ -199,7 +200,11 @@ async function scheduled(controller: ScheduledController, env: Env, ctx: Executi
     }),
   );
   if (minute % 60 === MODELS_MINUTE && !env.FORWARD_TO) ctx.waitUntil(runCron(env, ctx, "checkModels", undefined, () => checkModels(env)));
-  if (env.RELAY_PROBES === "globalping" && minute % PROBE_EVERY_MIN === 0) ctx.waitUntil(runCron(env, ctx, "probeAndSay", undefined, () => probeAndSay(env)));
+  const willProbe = env.RELAY_PROBES === "globalping" && minute % PROBE_EVERY_MIN === 0;
+  if (willProbe) ctx.waitUntil(runCron(env, ctx, "probeAndSay", undefined, () => probeAndSay(env)));
+  else if (minute % QUARANTINE_CHECK_EVERY_MIN === 0 && !env.FORWARD_TO) {
+    ctx.waitUntil(runCron(env, ctx, "reconcileRelayQuarantine", [] as QuarantineChange[], () => reconcileRelayQuarantine(env)));
+  }
 }
 
 /** Whether the request carries FEEDBACK_TOKEN, the team's feedback monitor's (unset or short: nobody's). */
@@ -208,7 +213,7 @@ async function feedbackMonitor(env: Env, request: Request): Promise<boolean> {
   return !!env.FEEDBACK_TOKEN && env.FEEDBACK_TOKEN.length >= 43 && !!supplied && (await digest(supplied)) === (await digest(env.FEEDBACK_TOKEN));
 }
 
-async function handle(request: Request, env: Env): Promise<Response> {
+async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   if (path === "/healthz" && request.method === "GET") {
@@ -249,7 +254,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       return upstreamRelease(request, env.RELEASES_UPSTREAM, release);
     }
     // The apps' latest builds at links that stay (the site's download buttons; under /releases/, which cloud's routes send here).
-    const app = /^\/releases\/latest\/(mac|android|win|mac-beta|android-beta|win-beta|android-mbui|mac-mbui|win-mbui|linux-mbui|linux-arm64-mbui)$/.exec(path)?.[1];
+    const app = /^\/releases\/latest\/(mac|android|win|mac-beta|android-beta|win-beta|android-mbui|mac-mbui|win-mbui|linux-mbui|linux-arm64-mbui|win-arm64|win-arm64-beta|win-arm64-mbui)$/.exec(path)?.[1];
     if (app) {
       const latest = await latestDownload(env.RELEASES, app);
       if (latest.kind === "unavailable") return unavailable(`latest/${app}`, latest.error);
@@ -351,21 +356,27 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
   if (path === "/v1/auth/password" && request.method === "POST") return passwordSignIn(env, request);
   if ((path === "/v1/auth/refresh" || path === "/v1/auth/logout") && request.method === "POST") {
+    const token = bearerToken(request);
+    const claims = token ? await verifyToken(env, token, "refresh") : null;
+    if (!claims || !token) return path.endsWith("/refresh") ? noted(denied(), { "stillfail.auth.outcome": "invalid_token", ...unverifiedNotes(token) }) : denied();
+    // Only a body that is not JSON is the caller's fault: the account's object failing is not answered as it.
+    let body: Record<string, unknown>;
     try {
-      const token = bearerToken(request);
-      const claims = token ? await verifyToken(env, token, "refresh") : null;
-      if (!claims || !token) return path.endsWith("/refresh") ? noted(denied(), { "stillfail.auth.outcome": "invalid_token", ...unverifiedNotes(token) }) : denied();
-      const body = await readJson(request);
-      const account = env.ACCOUNTS.getByName(claims.sub);
-      if (path.endsWith("/refresh")) {
-        if (!validId(body.request_id)) return reply({ error: "invalid_request" }, 400);
-        return account.refresh(token, body.request_id);
-      }
-      if (typeof body.all !== "boolean") return reply({ error: "invalid_request" }, 400);
-      return account.logout(token, body.all);
+      body = await readJson(request);
     } catch {
       return reply({ error: "invalid_request" }, 400);
     }
+    // A refresh, and ending one session, are asked once more when the object moved or restarted: a refresh that rotated
+    // before its answer was lost answers its retry with the same credentials (`session.retry`), and ending a session
+    // ends it again. Ending all of them is not: a second ask finds its credential revoked and is refused.
+    if (path.endsWith("/refresh")) {
+      const requestId = body.request_id;
+      if (!validId(requestId)) return reply({ error: "invalid_request" }, 400);
+      return onceMore(() => env.ACCOUNTS.getByName(claims.sub).refresh(token, requestId));
+    }
+    if (typeof body.all !== "boolean") return reply({ error: "invalid_request" }, 400);
+    if (!body.all) return onceMore(() => env.ACCOUNTS.getByName(claims.sub).logout(token, false));
+    return env.ACCOUNTS.getByName(claims.sub).logout(token, true);
   }
   if (onPublic && path.startsWith("/v1/admin/")) {
     const supplied = bearerToken(request);
@@ -431,7 +442,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/.well-known/assetlinks.json") {
     return new Response(JSON.stringify(assetLinks()), { headers: { "content-type": "application/json", "cache-control": "public, max-age=3600" } });
   }
-  const handled = await api(request, env, url);
+  const handled = await api(request, env, url, ctx);
   if (handled) return handled;
   if (path === "/v1/auth/session" || path === "/v1/auth/sessions" || /^\/v1\/auth\/sessions\/[^/]+$/.test(path)) {
     const token = bearerToken(request);
@@ -444,24 +455,49 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
 /**
  * Android App Links: the app, signed with this certificate, opens https://<its host>/o/… itself, on every host: its
- * manifest says which hosts it opens. Another product's cloud its own apps' (monoid's: build.monoid.android and .beta).
+ * manifest says which hosts it opens. Both still.fail and monoid clouds authorize all four release/beta packages so
+ * links work seamlessly across brands during and after switching to monoid.
  */
-const assetLinks = () => (cloudProduct().id === "stillfail" ? ["fail.still.android", "fail.still.android.beta"] : [`${cloudProduct().reverse}.android`, `${cloudProduct().reverse}.android.beta`]).map((package_name) => ({
-  relation: ["delegate_permission/common.handle_all_urls"],
-  target: {
-    namespace: "android_app",
-    package_name,
-    sha256_cert_fingerprints: ["A0:1A:48:B5:E1:A6:D2:AB:FB:EA:34:57:B6:C7:1D:12:57:BC:42:97:93:BD:8B:3E:BE:F6:BE:8E:E1:55:B5:6A"],
-  },
-}));
+const assetLinks = () => {
+  const packages = cloudProduct().id === "stillfail" || cloudProduct().id === "monoid"
+    ? ["fail.still.android", "fail.still.android.beta", "build.monoid.android", "build.monoid.android.beta"]
+    : [`${cloudProduct().reverse}.android`, `${cloudProduct().reverse}.android.beta`];
+  return packages.map((package_name) => ({
+    relation: ["delegate_permission/common.handle_all_urls"],
+    target: {
+      namespace: "android_app",
+      package_name,
+      sha256_cert_fingerprints: ["A0:1A:48:B5:E1:A6:D2:AB:FB:EA:34:57:B6:C7:1D:12:57:BC:42:97:93:BD:8B:3E:BE:F6:BE:8E:E1:55:B5:6A"],
+    },
+  }));
+};
 
-/** The relays probed (probes.ts), each probe's result a `relay probe` line of that relay in Cloud Logging. */
+/** Reconcile auto-quarantine of long-term disconnected official relays from load-sample freshness and latest probes. */
+export async function reconcileRelayQuarantine(env: Env): Promise<QuarantineChange[]> {
+  const dir = env.DIRECTORY.getByName("primary");
+  const state = await dir.relayQuarantineState();
+  const ownNorm = sameUrl(state.own);
+  const candidates = state.relays.filter((r) => r.target === null && sameUrl(r.url) !== ownNorm).map((r) => r.url);
+  if (candidates.length === 0) return [];
+  const health = await env.RELAY_LOAD.getByName("primary").healthSnapshot(candidates);
+  const changes = evaluateRelayQuarantine(state.own, state.relays, health, nowSeconds());
+  if (changes.length === 0) return [];
+  const applied = await dir.relaySetQuarantined(changes);
+  for (const change of applied) {
+    await relayToTelemetry(env, change.url, null, [{ what: "relay quarantine", fields: { quarantined: change.quarantined_at !== null } }]).catch(() => undefined);
+  }
+  return applied;
+}
+
+/** The relays probed (probes.ts), each probe's result a `relay probe` line of that relay in Cloud Logging.
+ * Quarantined relays stay included so they automatically recover as soon as a probe succeeds. */
 async function probeAndSay(env: Env): Promise<void> {
-  const found = await probeRelays(relayUrls(await env.DIRECTORY.getByName("primary").relaysNow()), (input, init) => fetch(input, init), (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const found = await probeRelays(allRelayUrls(await env.DIRECTORY.getByName("primary").relaysNow()), (input, init) => fetch(input, init), (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   for (const [relay, lines] of found) await relayToTelemetry(env, relay, null, lines.map((fields) => ({ what: "relay probe", fields })));
   // Kept for the console's 中继 page too (its latest by relay), which is told to read again.
   if (found.size > 0) {
     await env.RELAY_LOAD.getByName("primary").recordProbes(Object.fromEntries(found)).catch(() => undefined);
+    await reconcileRelayQuarantine(env).catch(() => undefined);
     await env.DIRECTORY.getByName("primary").tellAdmins({ type: "relays" }).catch(() => undefined);
   }
 }

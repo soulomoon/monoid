@@ -1,0 +1,168 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "net"
+import "station_common"
+
+fn valid_farview_target(id : String) -> Bool {
+  if !id.starts_with("fv_") || id.length() < 27 || id.length() > 38 { return false }
+  for i in 3..<27 {
+    let c = id.code_unit_at(i)
+    if !station_common::is_ascii_digit(c) && (c < 97 || c > 102) { return false }
+  }
+  if id.length() == 27 { return true }
+  if id.length() < 29 || id.code_unit_at(27) != 95 { return false }
+  for i in 28..<id.length() { if !station_common::is_ascii_digit(id.code_unit_at(i)) { return false } }
+  true
+}
+
+fn BrowserManager::agent_screens(self : BrowserManager, w : World) -> Result[Array[BrowserScreenInfo],String] {
+  let found = self.chrome.agent_screens(w)?
+  for session in self.tabs.keys() {
+    for tab in self.tabs.get(session).unwrap_or([]) {
+      if tab.active() { found.push(BrowserScreenInfo::{id:"browser:"+tab.id,owner:session,title:"",url:tab.address(),farview:true,closable:false}) }
+    }
+  }
+  Ok(found)
+}
+
+fn BrowserManager::open_screen(self : BrowserManager, w : World, s : Scope, id : String, read_only : Bool, peek : Bool) -> Result[BrowserViewOpen,(Int,String)] {
+  if valid_farview_target(id) {
+    for session in self.tabs.keys() {
+      if let Some(tab) = self.farview_tab(session,id) {
+        let url = tab.address()
+        return Ok(BrowserViewOpen::{ws:"",stop:tab.token,target:id,title:site_of_browser_url(url).unwrap_or(""),url,owner:session,login_workspace:None,frame_port:tab.frame_port})
+      }
+    }
+    return Err((404,"This screen is no longer on this station"))
+  }
+  self.chrome.browser_view(w,s,id,read_only,peek)
+}
+
+fn farview_send(w : World, link : SocketStream, key : String, value : base_codec::Json) -> Result[Unit,String] {
+  link.write(w,base_codec::json_stringify(base_codec::json_obj([(key,value)]))+"\n")
+}
+
+fn farview_wait(w : World, link : SocketStream, deadline : Int64) -> Result[Unit,String] {
+  let ms = ((deadline-clock_monotonic_us()+999L)/1000L).to_int()
+  if ms <= 0 || link.eof { return Err("Farview's frame port did not answer") }
+  link.wait_input(w,ms)
+}
+
+fn farview_line(link : SocketStream) -> Result[Option[String],String] {
+  let nl = link.received.index_of("\n")
+  if nl > 8388608 || (nl < 0 && link.received.length() > 8388608) {
+    return Err("oversized Farview frame header")
+  }
+  if nl < 0 { return Ok(None) }
+  let line = link.received.slice(0,nl)
+  link.received = link.received.slice(nl+1,link.received.length())
+  Ok(Some(line))
+}
+
+fn farview_frame(w : World, link : SocketStream, format : String, changed : (Int) -> Unit) -> Result[(Bytes,Int),String] {
+  let ask = base_codec::json_obj([input_word("format",format),input_int("quality",82)])
+  farview_send(w,link,"frame",ask)?
+  let deadline = clock_monotonic_us()+5000000L
+  let mut count = -1
+  let mut seq = 0
+  while count < 0 {
+    let raw = match farview_line(link)? {
+      Some(raw) => raw
+      None => { farview_wait(w,link,deadline)?; continue }
+    }
+    if let Ok(doc) = base_codec::json_parse(raw) {
+      if let Some(frame) = base_codec::json_get(doc,"frame") {
+        count = station_common::json_int_field(frame,"bytes").unwrap_or(-1)
+        seq = station_common::json_int_field(frame,"seq").unwrap_or(0)
+        if count < 0 || count > 67108864 || tab_string(frame,"format") != format { return Err("invalid Farview frame header") }
+      } else if let Some(n) = station_common::json_int_field(doc,"changed") { changed(n) }
+    }
+  }
+  let body = StringBuilder()
+  while count > 0 {
+    if link.received == "" { farview_wait(w,link,deadline)?; continue }
+    let take = if count < link.received.length() { count } else { link.received.length() }
+    body.write_string(link.received.slice(0,take))
+    link.received = link.received.slice(take,link.received.length())
+    count -= take
+  }
+  Ok((body.to_string().to_bytes(),seq))
+}
+
+fn farview_input(w : World, link : SocketStream, doc : base_codec::Json, dimensions : (Int,Int)) -> Result[Unit,String] {
+  let kind = tab_string(doc,"kind")
+  let x = member_num(doc,"x").unwrap_or(0.0)*dimensions.0.to_double()
+  let y = member_num(doc,"y").unwrap_or(0.0)*dimensions.1.to_double()
+  let t = tab_string(doc,"t")
+  let fields : Array[(String,base_codec::Json)] = match t {
+    "pointer" => [input_word("type",kind),input_num("x",x),input_num("y",y),input_int("button",station_common::json_int_field(doc,"button").unwrap_or(0)),input_int("buttons",station_common::json_int_field(doc,"buttons").unwrap_or(0))]
+    "wheel" => [input_num("x",x),input_num("y",y),input_num("dx",member_num(doc,"dx").unwrap_or(0.0)),input_num("dy",member_num(doc,"dy").unwrap_or(0.0))]
+    "key" => [input_word("type",kind),input_word("key",tab_string(doc,"key")),input_word("code",tab_string(doc,"code")),input_int("mods",station_common::json_int_field(doc,"mods").unwrap_or(0))]
+    "text" => return farview_send(w,link,"text",base_codec::json_str(tab_string(doc,"text")))
+    _ => return Ok(())
+  }
+  farview_send(w,link,t,base_codec::json_obj(fields))
+}
+
+fn farview_capture(w : World, source : BrowserViewOpen, id : String, doc : base_codec::Json, control : Bool, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  let fd = tcp_connect(w,"127.0.0.1",source.frame_port)
+  if fd < 0 { return Err("Farview's frame port could not be opened") }
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,source.stop)
+  let result = match opened {
+    Ok(reactor) => {
+      let wake = host_runtime::subscribe(source.stop)
+      let linked = if wake >= 0 && tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+        let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop:source.stop,received:"",eof:false}
+        let width = screen_view_bound(doc,"maxWidth",1280)
+        let height = screen_view_bound(doc,"maxHeight",900)
+        farview_capture_view(w,link,source,id,width,height,control,wake,use)
+      } else { Err("Farview's frame port could not be watched") }
+      if wake >= 0 { host_runtime::unsubscribe(w,source.stop,wake) }
+      reactor.close(w)
+      linked
+    }
+    Err(e) => Err(e)
+  }
+  tcp_close(w,fd)
+  result
+}
+
+fn farview_capture_view(w : World, link : SocketStream, source : BrowserViewOpen, id : String, width : Int, height : Int, control : Bool, wake : Int, use : (ScreenCapture) -> Result[Unit,String]) -> Result[Unit,String] {
+  if control { farview_send(w,link,"size",base_codec::json_obj([input_int("width",width),input_int("height",height),input_num("scale",1.0)]))? }
+  let mut dimensions = (width,height)
+  let mut supports_jpeg = true
+  let mut pending_seq = 0
+  let mut sent_seq = 0
+  let note_change = fn(seq : Int) -> Unit { if seq > pending_seq { pending_seq = seq } }
+  let next = fn(first : Bool, _force : Bool) -> Result[Option[ScreenVideo],String] {
+    if !first {
+      link.wait_input(w,0)?
+      if link.eof { return Err("Farview closed its frame port") }
+      while farview_line(link)? is Some(raw) {
+        if let Ok(doc) = base_codec::json_parse(raw) {
+          if let Some(seq) = station_common::json_int_field(doc,"changed") { note_change(seq) }
+        }
+      }
+      if pending_seq <= sent_seq { return Ok(None) }
+    }
+    let requested = pending_seq
+    let (native,native_seq) = if supports_jpeg { farview_frame(w,link,"jpeg",note_change)? } else { (Bytes::new(0),0) }
+    // Some pinned Linux releases answer a JPEG request with an empty body but serve PNG.
+    if native.length() == 0 { supports_jpeg = false }
+    let (input,frame_seq) = if supports_jpeg { (native,native_seq) } else { farview_frame(w,link,"png",note_change)? }
+    let source = match base_codec::media_facts_bytes(input) {
+      Some(dims) => dims
+      None => return Err("Farview did not return a picture")
+    }
+    dimensions = (source.width,source.height)
+    let jpeg = if supports_jpeg { input } else { host_native::image_jpeg_fit(input,width,height,wake)? }
+    sent_seq = if frame_seq > requested { frame_seq } else { requested }
+    match base_codec::media_facts_bytes(jpeg) {
+      Some(dims) => Ok(Some(jpeg_screen_video(dims.width,dims.height,jpeg)))
+      None => Err("Farview did not return a JPEG picture")
+    }
+  }
+  let input = fn(_ : base_codec::Json,_ : base_codec::Json,doc : base_codec::Json) -> Result[Unit,String] { farview_input(w,link,doc,dimensions) }
+  use(ScreenCapture::{next,input,screen:id,title:source.title,address:source.url,owner:source.owner,farview:true})
+}

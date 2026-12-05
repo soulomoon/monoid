@@ -1,0 +1,201 @@
+import "base_codec"
+import "effect"
+import "i18n"
+import "present"
+
+struct HubConnectState {
+  mut pool : Option[HubClientPool]
+  mut refresh : () -> Unit
+  snapshots : Map[String, HubConnectSnapshot]
+  reading : Map[String, Bool]
+  moving : Map[String, Bool]
+}
+
+struct HubConnectSnapshot {
+  generation : Int
+  rows : Array[base_codec::Json]
+}
+
+fn HubConnectState::new() -> HubConnectState {
+  HubConnectState::{
+    pool: None, refresh: fn() {}, snapshots: Map::new(), reading: Map::new(), moving: Map::new(),
+  }
+}
+
+pub fn ClientCore::set_hub_connector_pool(self : ClientCore, pool : Option[HubClientPool], refresh : () -> Unit) -> Unit {
+  self.hub_connects.pool = pool
+  self.hub_connects.refresh = refresh
+  if pool.is_none() {
+    self.hub_connects.snapshots.clear()
+    self.hub_connects.reading.clear()
+    self.hub_connects.moving.clear()
+  }
+}
+
+fn ClientCore::hub_can_manage(self : ClientCore, ws : String) -> Bool {
+  let role = self.membership.role_of(ws)
+  self.hub_workspace_allowed(ws) && (role == Some("owner") || role == Some("admin"))
+}
+
+pub fn ClientCore::hub_connector_changed(self : ClientCore, ws : String, available : Bool) -> Unit {
+  let held = self.hub_connects
+  if !available || !self.hub_workspace_allowed(ws) {
+    if held.snapshots.get(ws).is_some() {
+      held.snapshots.remove(ws)
+      (held.refresh)()
+    }
+    return
+  }
+  if held.reading.get(ws).is_some() {
+    held.reading.set(ws, true)
+    return
+  }
+  let pool = match held.pool { Some(p) => p; None => return }
+  let epoch = self.account_epoch
+  let gen = self.auth.workspace_auth_gen(ws)
+  let may = fn() -> Bool {
+    self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.hub_workspace_allowed(ws)
+  }
+  held.reading.set(ws, false)
+  let _ = self.rt.fork_quiet_named("hub-connect-list", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    pool.connector_request_k(ws, "connect.list", [], may, fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+      if self.account_epoch != epoch {
+        done(effect::Exit::Succeeded(()))
+        return
+      }
+      let again = held.reading.get(ws) == Some(true)
+      held.reading.remove(ws)
+      if may() && pool.connectors_available(ws) {
+        match ex {
+          effect::Exit::Succeeded(frame) => match base_codec::json_get(frame, "connects") {
+            Some(base_codec::Json::Arr(rows)) => {
+              held.snapshots.set(ws, HubConnectSnapshot::{ generation: gen, rows: rows })
+              (held.refresh)()
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+      if again { self.hub_connector_changed(ws, pool.connectors_available(ws)) }
+      done(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+fn ClientCore::hub_connector_snapshot(self : ClientCore, ws : String) -> Option[HubConnectSnapshot] {
+  if !self.hub_workspace_allowed(ws) { return None }
+  match self.hub_connects.pool {
+    Some(pool) if pool.connectors_available(ws) => ()
+    _ => return None
+  }
+  match self.hub_connects.snapshots.get(ws) {
+    Some(s) if s.generation == self.auth.workspace_auth_gen(ws) => Some(s)
+    _ => None
+  }
+}
+
+fn ClientCore::hub_connect_flags(self : ClientCore, ws : String) -> Array[(String, base_codec::Json)] {
+  if self.hub_connector_snapshot(ws).is_none() { return [] }
+  [
+    ("hubConnectorsAvailable", base_codec::json_bool(true)),
+    ("hubCanManage", base_codec::json_bool(self.hub_can_manage(ws))),
+  ]
+}
+
+fn hub_connection_kind(row : base_codec::Json) -> Bool {
+  let kind = j_str(row, "kind")
+  j_str(row, "connectId") != "" && (kind == "slack" || kind == "feishu" || kind == "lark")
+}
+
+fn hub_connect_shown(row : base_codec::Json, lang : String) -> base_codec::Json {
+  let id = j_str(row, "connectId")
+  let kind = j_str(row, "kind")
+  let state = j_opt_str(row, "state").unwrap_or("offline")
+  let settings = hub_field(row, "settings")
+  let team = hub_field(hub_field(settings, "team"), "name")
+  let bind = hub_field(row, "bind")
+  let have_runtime = j_str(bind, "runtime") != ""
+  let domain = if kind == "lark" || j_str(settings, "domain") == "lark" { "lark" } else { "feishu" }
+  let platform = if kind == "slack" { "Slack" } else if domain == "lark" { "Lark" } else { i18n::tr(lang, "web-pages.connect.feishu.name") }
+  let bot_name = j_str(settings, "botName")
+  let team_name = j_str(hub_field(settings, "team"), "name")
+  let name = if bot_name != "" { bot_name } else if team_name != "" { team_name } else { platform }
+  let fields = [
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(name)),
+    ("kind", base_codec::json_str(if kind == "slack" { kind } else { "feishu" })),
+    ("team", team),
+    ("botImage", hub_field(settings, "botImage")),
+    ("enabled", j_bool_value(row, "enabled", state != "disabled")),
+    ("mode", base_codec::json_str(j_opt_str(row, "mode").unwrap_or("multi-session"))),
+    ("requireMention", j_bool_value(row, "requireMention", true)),
+    ("bind", if have_runtime { bind } else { base_codec::json_obj([("runtime", base_codec::json_str("claude"))]) }),
+    ("slack", base_codec::json_obj([("appToken", base_codec::json_str("")), ("botToken", base_codec::json_str(""))])),
+    ("connection", base_codec::json_obj([
+      ("state", base_codec::json_str(state)), ("lastError", hub_field(row, "lastError")), ("error", hub_field(row, "lastError")),
+    ])),
+    ("sessions", base_codec::json_int(0)),
+  ]
+  if kind != "slack" {
+    fields.push(("feishu", base_codec::json_obj([
+      ("appId", base_codec::json_str("")), ("appSecret", base_codec::json_str("")),
+      ("domain", base_codec::json_str(domain)), ("threads", base_codec::json_bool(j_bool(settings, "threads"))),
+      ("directThreads", base_codec::json_bool(j_bool(settings, "directThreads"))),
+    ])))
+  }
+  let mut shown = present::present_connect(base_codec::json_obj(fields), lang)
+  let empty = base_codec::json_str("")
+  if !have_runtime {
+    shown = j_set_field(j_set_field(shown, "runtimeText", empty), "runText", empty)
+  }
+  if j_opt_str(row, "mode").is_none() {
+    shown = j_set_field(j_set_field(shown, "modeText", empty), "modeShort", empty)
+  }
+  shown
+}
+
+fn j_bool_value(row : base_codec::Json, key : String, fallback : Bool) -> base_codec::Json {
+  match base_codec::json_get(row, key) {
+    Some(base_codec::Json::Bool(b)) => base_codec::json_bool(b)
+    _ => base_codec::json_bool(fallback)
+  }
+}
+
+fn ClientCore::with_hub_connects(self : ClientCore, ws : String, held : base_codec::Json, mine : Bool) -> base_codec::Json {
+  let rows = match self.hub_connector_snapshot(ws) { Some(s) => s.rows; None => return held }
+  let items = present::cj_arr(held, "items")
+  if !mine {
+    for row in rows {
+      if hub_connection_kind(row) {
+        items.push(base_codec::json_obj([
+          ("station", base_codec::json_str("hub")), ("stationName", base_codec::json_str("Monoid Hub")),
+          ("hubHosted", base_codec::json_bool(true)), ("connect", hub_connect_shown(row, self.lang)),
+        ]))
+      }
+    }
+  }
+  let mut value = j_set_field(held, "items", base_codec::json_arr(items))
+  for field in self.hub_connect_flags(ws) { value = j_set_field(value, field.0, field.1) }
+  present::as_shaped("ConnectsView", value)
+}
+
+fn ClientCore::hub_connect_page(self : ClientCore, ws : String, id : String) -> base_codec::Json {
+  let rows = match self.hub_connector_snapshot(ws) { Some(s) => s.rows; None => return base_codec::Json::Null }
+  for row in rows {
+    if hub_connection_kind(row) && j_str(row, "connectId") == id {
+      let fields = [
+        ("station", base_codec::json_str("hub")), ("stationName", base_codec::json_str("Monoid Hub")),
+        ("hubHosted", base_codec::json_bool(true)), ("connect", hub_connect_shown(row, self.lang)),
+        ("sessions", base_codec::json_arr([])), ("changes", base_codec::json_arr([])),
+        ("running", base_codec::json_int(0)), ("runtimeChanges", base_codec::json_bool(false)),
+      ]
+      for f in self.hub_connect_flags(ws) { fields.push(f) }
+      for key in ["revision", "leaseHeld", "fingerprint", "autoStation", "allowlist"] {
+        match base_codec::json_get(row, key) { Some(v) => fields.push((key, v)); None => () }
+      }
+      return present::as_shaped("ConnectView", base_codec::json_obj(fields))
+    }
+  }
+  base_codec::Json::Null
+}

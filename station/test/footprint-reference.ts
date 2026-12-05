@@ -1,12 +1,12 @@
-// The measure of a directory's size as the station's main thread made it before it was the MoonBit program's
-// (src/sessions/footprint.ts, station/mb src/footprint): kept as the reference test/mb-footprint.test.ts holds the
+// The measure of a directory's size as the station's main thread made it before it was the reader's
+// (src/sessions/footprint.ts, stillfail-pion): kept as the reference test/mb-footprint.test.ts holds the
 // program to, on the walk it used (src/ops/walk.ts `walkBounded`, `stat`). `now` is the tests' clock for its budget.
 import { type BigIntStats, closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { wall } from "../src/ops/fibers.ts";
 import { fileName } from "../src/ops/paths.ts";
 import { walkBounded } from "../src/ops/walk.ts";
-import { type Answer, CARGO_TAG, HEAD_BYTES, HEAD_OPEN, type Probe, type Rebuilt, beside, decide, roomIn } from "../src/sessions/footprint.ts";
+import { type Answer, CARGO_TAG, HEAD_BYTES, HEAD_OPEN, type Probe, type Rebuilt, beside, decide, pyvenvSaid, roomIn } from "../src/sessions/footprint.ts";
 
 const canonical = (path: string): string | null => {
   try {
@@ -45,7 +45,7 @@ const answerNow = (p: Probe): Answer => {
   }
 };
 
-/// The gathering's own decision (carry.mbt `rebuilt_by_name`, the reference of before), from the listings it reads anyway, so that a directory that is none
+/// The gathering's own decision (stillfail-pion `rebuilt_by_name`, the reference of before), from the listings it reads anyway, so that a directory that is none
 /// costs it no look at the disk more than main's walk took: `name` a directory's, `beside` the names of the directory it
 /// is in. By its name and a file beside it (outside a checkout, MoonBit's manifest beside only).
 export function rebuiltByName(name: string, beside: ReadonlySet<string>): Rebuilt | null {
@@ -71,16 +71,31 @@ export function rebuiltByName(name: string, beside: ReadonlySet<string>): Rebuil
   return null;
 }
 
-/// Whether directory `dir`, whose listing is `names`, is made again of any name (Xcode's derived data, a Cargo target):
-/// looked at on the disk only where its listing shows the sign (a `Build`, a `CACHEDIR.TAG`), so one without costs
-/// nothing. The gathering asks it of what is near its room's top alone (`ANY_NAME_DEPTH`).
+/// Whether directory `dir`, whose listing is `names`, is made again of any name (Xcode's derived data, a Cargo target,
+/// a Python virtual environment): looked at on the disk only where its listing shows the sign (a `Build`, a
+/// `CACHEDIR.TAG`, or a `pyvenv.cfg` with `bin`/`Scripts` and `lib`/`Lib`), so one without costs nothing. The gathering
+/// asks it of what is near its room's top alone (`ANY_NAME_DEPTH`).
 export function rebuiltOfAnyName(dir: string, names: readonly string[]): boolean {
   if (names.includes("Build") && answerNow({ dir: join(dir, "Build", "Products") }) === true && answerNow({ dir: join(dir, "Build", "Intermediates.noindex") }) === true) return true;
-  if (!names.includes("CACHEDIR.TAG")) return false;
-  const tag = answerNow({ head: join(dir, "CACHEDIR.TAG") });
-  if (typeof tag !== "string" || !CARGO_TAG.every((line) => tag.split(/\r?\n/).includes(line))) return false;
-  if (names.includes(".rustc_info.json")) return true;
-  for (const profile of ["debug", "release"]) if (names.includes(profile)) for (const own of ["deps", ".fingerprint"]) if (answerNow({ dir: join(dir, profile, own) }) === true) return true;
+  if (names.includes("CACHEDIR.TAG")) {
+    const tag = answerNow({ head: join(dir, "CACHEDIR.TAG") });
+    if (typeof tag === "string" && CARGO_TAG.every((line) => tag.split(/\r?\n/).includes(line))) {
+      if (names.includes(".rustc_info.json")) return true;
+      for (const profile of ["debug", "release"]) if (names.includes(profile)) for (const own of ["deps", ".fingerprint"]) if (answerNow({ dir: join(dir, profile, own) }) === true) return true;
+    }
+  }
+  if (
+    names.includes("pyvenv.cfg") &&
+    (names.includes("bin") || names.includes("Scripts")) &&
+    (names.includes("lib") || names.includes("Lib"))
+  ) {
+    const hasBin = (names.includes("bin") && answerNow({ dir: join(dir, "bin") }) === true) || (names.includes("Scripts") && answerNow({ dir: join(dir, "Scripts") }) === true);
+    const hasLib = hasBin && ((names.includes("lib") && answerNow({ dir: join(dir, "lib") }) === true) || (names.includes("Lib") && answerNow({ dir: join(dir, "Lib") }) === true));
+    if (hasLib) {
+      const cfg = answerNow({ head: join(dir, "pyvenv.cfg") });
+      if (typeof cfg === "string" && pyvenvSaid(cfg)) return true;
+    }
+  }
   return false;
 }
 
@@ -114,7 +129,7 @@ export function rebuildableKind(dir: string): Rebuilt | null {
 
 
 /// footprint.ts's rule, synchronous (`rebuildableKind`: by name and beside, by what is in or near it): what the
-/// program's measure (footprint.mbt `rebuildable`) is held to.
+/// program's measure (stillfail-pion `rebuildable`) is held to.
 export function rebuildable(dir: string): boolean {
   return rebuildableKind(dir) !== null;
 }

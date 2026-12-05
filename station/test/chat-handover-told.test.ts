@@ -19,6 +19,7 @@ import { Readers } from "../src/read/pool.ts";
 import { elsewhere } from "../src/api/seen.ts";
 import { RETRY_MS } from "../src/replica/retire.ts";
 import { WS, A, B, C, type Station, world, endTurn, stillfailChat, entries, homeThread, retiredCopy } from "./move-world.ts";
+import type { NoticeCode } from "../src/ops/notice-code.ts";
 
 type Json = any;
 
@@ -563,7 +564,7 @@ test("a chat asked to move by any of its sessions (a chat's menu names its own) 
   // (what moves, as each step of it is held: the first pass's files, then the hold)
   const seen: Json[] = [];
   const hold = a.rig.hub.holdChat.bind(a.rig.hub);
-  a.rig.hub.holdChat = ((k: string, why: string, n?: () => string) => (seen.push(a.moves.handover.moving()), hold(k, why, n))) as typeof a.rig.hub.holdChat;
+  a.rig.hub.holdChat = ((k: string, why: string, n?: () => NoticeCode) => (seen.push(a.moves.handover.moving()), hold(k, why, n))) as typeof a.rig.hub.holdChat;
   // (asked by the one of its sessions the plan does not list it by)
   const asked = both[1]!;
   const started = await a.ask("POST", "/move", { to: B, module: "chats", item: asked });

@@ -1,11 +1,11 @@
 // Black-box contract tests for `--builder packed` against any reader binary, spoken to over its stdio alone.
 //
-// By default this runs against the shipped MoonBit `stillfail-reader` (`mbReaderBinary()`). Set
+// By default this runs against the station's reader `stillfail-pion` (`pionBinary()`). Set
 // `STILLFAIL_READER_CANDIDATE=/path/to/stillfail-pion` to verify a candidate binary with zero edits to this suite: a
 // candidate named but empty, missing or not executable fails every test, never skips. With no candidate named and no
 // reader built, the tests skip saying so, except under CI (`CI` set), where they fail.
 //
-// The protocol (station/mb/src/packed/answer.mbt, station/src/sessions/packed-mb.ts): a line of JSON an ask `{id, op, …}`,
+// The protocol (stillfail-pion, station/src/sessions/packed-mb.ts): a line of JSON an ask `{id, op, …}`,
 // answered by one line `{id, …}` or `{id, error}`, in order, nothing kept between asks; an empty line is passed over; a
 // line that is no JSON object is answered `{id: null, error}`. The station sends asks back to back without waiting
 // (`PackedProgram.ask`), so asks are pipelined here too, written in one write and split across writes. Each test keeps
@@ -40,7 +40,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { after, test } from "node:test";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { framesOf, readSegments, SEGMENT, seekTable, segmented, segmentedBytes, unpackedWhole } from "./reference/packed.ts";
 import { fileOf, gnuHeader, packTree, padding, tarOfHeaders, unpackArchive } from "./reference/workspace-archive.ts";
 
@@ -67,9 +67,9 @@ function resolveCandidate(): { binary: string } | { fail: string } | { skip: str
     }
     return { binary };
   }
-  const binary = mbReaderBinary();
+  const binary = pionBinary();
   if (binary !== null) return { binary: resolve(binary) };
-  const why = "stillfail-reader is not built here; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run reader -- ...`";
+  const why = "stillfail-pion is not built here; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run pion-reader -- ...`";
   return process.env.CI ? { fail: why } : { skip: why };
 }
 

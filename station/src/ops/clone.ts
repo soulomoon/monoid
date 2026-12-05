@@ -117,6 +117,93 @@ export async function cloneFile(from: string, to: string, opts?: { excl?: boolea
   await copyFile(from, to, flags);
 }
 
+const MACOS_CLONEFILE_PY = [
+  "import ctypes, errno, os, stat, sys",
+  "CLONE_NOFOLLOW = 0x0001",
+  "libc = ctypes.CDLL(None, use_errno=True)",
+  "libc.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]",
+  "libc.clonefile.restype = ctypes.c_int",
+  "mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]",
+  "try:",
+  "  st = os.lstat(src)",
+  "except OSError as e:",
+  "  print(errno.errorcode.get(e.errno, f'ERRNO_{e.errno}'), flush=True)",
+  "  sys.exit(2)",
+  "if mode == 'file' and not stat.S_ISREG(st.st_mode):",
+  "  print('EINVAL', flush=True); sys.exit(2)",
+  "if mode == 'dir' and not stat.S_ISDIR(st.st_mode):",
+  "  print('ENOTDIR', flush=True); sys.exit(2)",
+  "rc = libc.clonefile(os.fsencode(src), os.fsencode(dst), CLONE_NOFOLLOW)",
+  "if rc != 0:",
+  "  err = ctypes.get_errno()",
+  "  print(errno.errorcode.get(err, f'ERRNO_{err}'), flush=True)",
+  "  sys.exit(2)",
+].join("\n");
+
+/// Direct macOS `clonefile(2)` syscall with `CLONE_NOFOLLOW` (NEVER falls back to byte copy,
+/// unlike `/bin/cp -c` which silently copies on `ENOTSUP`/`EXDEV`).
+async function runMacosClonefile(mode: "file" | "dir", from: string, to: string): Promise<void> {
+  try {
+    await run("python3", ["-c", MACOS_CLONEFILE_PY, mode, from, to]);
+  } catch (error) {
+    const out = String((error as { stdout?: string | Buffer }).stdout ?? "").trim();
+    const code = out || "ENOTSUP";
+    throw Object.assign(new Error(`clonefile(${mode}) failed (${code}): ${from} -> ${to}`), { code });
+  }
+}
+
+/// Strictly CoW-only single-file clone (NEVER falls back to physical byte copy).
+/// Throws `ENOTSUP` / `EXDEV` / `EEXIST` on Windows, non-CoW filesystems, or kernel clone failure.
+export async function cloneFileOnly(from: string, to: string, opts?: { excl?: boolean }): Promise<void> {
+  const flags = opts?.excl ? constants.COPYFILE_EXCL : 0;
+  if (platform.os === "linux") {
+    await copyFile(from, to, flags | constants.COPYFILE_FICLONE_FORCE);
+    return;
+  }
+  if (platform.os === "macos") {
+    if (!(await sameCloneableVolume(dirname(from), dirname(to)))) {
+      throw Object.assign(new Error("Unsupported: cloneFileOnly requires same cloneable APFS volume"), { code: "ENOTSUP" });
+    }
+    const tmp = join(dirname(to), `.clone-only-${process.pid}-${randomBytes(6).toString("hex")}`);
+    try {
+      await runMacosClonefile("file", from, tmp);
+      const now = new Date(wall.now());
+      await utimes(tmp, now, now);
+      if (opts?.excl) {
+        await link(tmp, to);
+        await unlink(tmp).catch(() => {});
+      } else {
+        await rename(tmp, to);
+      }
+      return;
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+  throw Object.assign(new Error(`Unsupported: cloneFileOnly is not supported on ${platform.os}`), { code: "ENOTSUP" });
+}
+
+/// Strictly CoW-only directory tree clone (NEVER falls back to physical byte copy).
+/// `toDir` MUST NOT already exist on macOS (`clonefile(2)` creates it atomically and fails on `EEXIST`).
+export async function cloneTreeStrict(fromDir: string, toDir: string): Promise<void> {
+  const ancestor = await nearestExistingAncestor(dirname(toDir));
+  if (ancestor === null || !(await sameCloneableVolume(fromDir, ancestor))) {
+    throw Object.assign(new Error("Unsupported: cloneTreeStrict requires source and target on the same cloneable volume"), { code: "ENOTSUP" });
+  }
+  if (platform.os === "macos") {
+    await mkdir(dirname(toDir), { recursive: true });
+    await runMacosClonefile("dir", fromDir, toDir);
+    return;
+  }
+  if (platform.os === "linux") {
+    await mkdir(toDir, { recursive: true });
+    await run("cp", ["-a", "--reflink=always", "--", `${fromDir}/.`, `${toDir}/`]);
+    return;
+  }
+  throw Object.assign(new Error(`Unsupported: cloneTreeStrict is not supported on ${platform.os}`), { code: "ENOTSUP" });
+}
+
 async function nearestExistingAncestor(dirPath: string): Promise<string | null> {
   let cur = dirPath;
   for (;;) {

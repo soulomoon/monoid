@@ -1,0 +1,928 @@
+// Every person in safe mode comes to have a lock of their own holding their trusted app devices, nobody asked, 1:1 with
+// `client/core-ts/src/views/lock.ts` `ownLockFor` / `ownLockOnce` / `firstToBegin` / `seenThere` / `ownLocks` and
+// `client/core-ts/src/personal-lock.ts` `mayBeginQuietly` / `beginQuietly` / `makeKey` / `#addApproved`: once every
+// workspace of theirs has its lock read, where they have no lock of their own and none is bound in any workspace of
+// theirs, the one of their devices to begin it (`first_to_begin`: of the devices whose standing began first in one of
+// those locks, came to the stations lately, standing in every one, the smallest id) begins it with nobody asked, its
+// key made now and its seed in hand, once every station of theirs seen lately answered a read of it
+// (`personal_answered`) and every other device of theirs in those locks said its key or did not come lately. Every
+// device then says there the key it is or would be on their lock with (a `device` entry of its own with `person_key`,
+// signed with the key the workspace's lock knows it by). Per person one try at a time, asked again meanwhile once more
+// after; once for each head of their locks and what holds the first back (`own_tried`); a try that waits on a device
+// that came lately, or that nobody begins for such a device, is not kept as done, and the next read tries again with a
+// fresh `read_seen_k`. No timer of its own.
+
+import "base_codec"
+import "form"
+import "lock"
+import "protocol"
+import "views"
+
+/// How many devices approved in workspaces' locks are put on the person's own lock at one go (`APPROVED_AT_ONCE`).
+let APPROVED_AT_ONCE : Int = 16
+
+/// A workspace's lock in safe mode held here for the person (`ownLocks`, a chain that moved left out): its head, whether
+/// it binds the person to a lock of their own, what it says of their devices, and the devices that came to its stations.
+struct OwnLock {
+  ws : String
+  hash : String
+  binds : Bool
+  own : views::OwnStandings
+  seen : Option[base_codec::Json]
+}
+
+/// Whether `ws`'s lock was read here: a record kept of it, or a read of it decided this run (`held(ws) !== null`).
+fn ClientCore::own_lock_known(self : ClientCore, ws : String) -> Bool {
+  // (a record that cannot be read whole, or holds a root with no chain checked, is not known: it holds the begin back)
+  match self.lock_record_state(ws) {
+    LockRecordState::Held => true
+    // (none known, but a station said a head since that is not held here: nothing decided till its chain comes)
+    LockRecordState::None => !self.lock_head_unheld(ws)
+    LockRecordState::Absent => match self.lock_writes.reads.get(ws) {
+      Some(p) => p.known && !self.lock_head_unheld(ws)
+      None => false
+    }
+    LockRecordState::Undecided => false
+  }
+}
+
+/// Whether a station of `ws` said a head this run while no lock is held here (`LockReadPart.heads`): one whose chain
+/// did not come whole, the one judgement of a lock not decided by its record.
+fn ClientCore::lock_head_unheld(self : ClientCore, ws : String) -> Bool {
+  if self.held_lock_state(ws).is_some() {
+    return false
+  }
+  match self.lock_writes.reads.get(ws) {
+    Some(part) => {
+      // (only of the workspace's stations now: one taken out of it since says nothing of it; who they are not known,
+      // every one that said one)
+      let ks = match self.try_lock_stations(ws) {
+        Some(xs) => xs
+        None => part.heads.keys()
+      }
+      for i in 0..<ks.length() {
+        match part.heads.get(ks[i]) {
+          Some(Some(_)) => return true
+          _ => ()
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+/// What the lock record of `ws` kept here says, in three states and none kept: a chain checked held (`Held`), a lock
+/// known to be none (`None`: `head: null`, no entries), nothing decidable (`Undecided`: one that cannot be read, a root
+/// pinned with no chain, a head with no chain whole), or no record (`Absent`).
+enum LockRecordState {
+  Held
+  None
+  Undecided
+  Absent
+}
+
+fn ClientCore::lock_record_state(self : ClientCore, ws : String) -> LockRecordState {
+  if !self.lock_record_sound(ws) {
+    return LockRecordState::Undecided
+  }
+  match self.held_lock_state(ws) {
+    Some(_) => return LockRecordState::Held
+    None => ()
+  }
+  match store::get_workspace_pref(self.db, ws, "lock") {
+    sql::SqlResult::Ok(Some(raw)) => if raw.length() == 0 { LockRecordState::Absent } else {
+      match base_codec::json_parse(raw) {
+        base_codec::JsonParseResult::Ok(doc) =>
+        match (base_codec::json_get(doc, "head"), base_codec::json_get(doc, "entries")) {
+          (Some(base_codec::Json::Null), Some(base_codec::Json::Arr(es))) => if es.length() == 0 { LockRecordState::None } else { LockRecordState::Undecided }
+          (Some(base_codec::Json::Null), None) => LockRecordState::None
+          _ => LockRecordState::Undecided
+        }
+        base_codec::JsonParseResult::Err(_) => LockRecordState::Undecided
+      }
+    }
+    sql::SqlResult::Ok(None) => LockRecordState::Absent
+    sql::SqlResult::Err(_) => LockRecordState::Undecided
+  }
+}
+
+/// Whether the lock record of `ws` kept here reads whole (none kept reads whole too): not one that could not be read or
+/// is not of the shape written.
+fn ClientCore::lock_record_sound(self : ClientCore, ws : String) -> Bool {
+  if ws == self.workspace {
+    if self.lock_read_pending {
+      self.restore_lock_state()
+    }
+    return !self.lock_read_pending && !self.lock_corrupt
+  }
+  match self.get_or_restore_extra_lock(ws) {
+    Ok(sl) => !sl.lock_corrupt
+    Err(_) => false
+  }
+}
+
+/// The person's workspaces' locks in safe mode held here, a chain that moved and one turned off left out (`ownLocks`
+/// filtered by `!movedHere`).
+fn ClientCore::own_locks_now(self : ClientCore) -> Option[Array[OwnLock]] {
+  let sub = self.membership.effective_sub()
+  let out : Array[OwnLock] = []
+  let at = (self.rt.now().to_double() / 1000.0).floor()
+  let c = native_lock_crypto()
+  let wss = self.personal_owned_workspaces()
+  for i in 0..<wss.length() {
+    let entries = self.lock_kept_entries_for(wss[i])
+    if entries.length() == 0 {
+      continue
+    }
+    let mut moved = false
+    for j in 0..<entries.length() {
+      if form_str(entries[j], "kind") == Some("moved") {
+        moved = true
+      }
+    }
+    if moved {
+      continue
+    }
+    // (a chain held that does not fold is no lock known: the begin held back, never decided without it)
+    let f = match lock::fold(entries, None, c) {
+      Ok(s) => s
+      Err(_) => return None
+    }
+    if f.disabled {
+      continue
+    }
+    out.push(OwnLock::{
+      ws: wss[i],
+      hash: lock_entry_hash(entries[entries.length() - 1], c),
+      binds: f.persons.get(sub).is_some(),
+      own: own_standings_of(entries, sub, at),
+      seen: self.own_seen_now(wss[i]),
+    })
+  }
+  Some(out)
+}
+
+/// The devices that came to `ws`'s stations as read in this account, run and standing (`seen_of`), None where what is
+/// kept was read in another or is not known: a device of theirs is then taken as come, never passed over by a list of
+/// another standing's.
+fn ClientCore::own_seen_now(self : ClientCore, ws : String) -> Option[base_codec::Json] {
+  match self.lock_writes.seen_of.get(ws) {
+    Some((s0, e0, g0)) =>
+    if s0 == self.membership.effective_sub() && e0 == self.account_epoch && g0 == self.auth.workspace_auth_gen(ws) {
+      self.lock_was(ws).seen
+    } else {
+      None
+    }
+    None => None
+  }
+}
+
+/// Whether the stations of a workspace listed a device of `sub`'s as come to them lately (`seenThere`); not knowing (no
+/// list held) is as seen.
+fn own_seen_there(seen : Option[base_codec::Json], sub : String, id : String) -> Bool {
+  match seen {
+    Some(base_codec::Json::Arr(rs)) => {
+      for i in 0..<rs.length() {
+        if j_str(rs[i], "sub") == sub && (j_str(rs[i], "base") == id || j_str(rs[i], "device") == id) {
+          return true
+        }
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+/// The one of `sub`'s devices to begin their lock (`firstToBegin`), as this device (`base`) sees `relevant`: of the
+/// devices whose standing began first in one of them (since, then id; one that has not come lately passed over) that
+/// stand in every one, the smallest id. None where no such device stands in them all.
+fn own_first_to_begin(relevant : Array[OwnLock], sub : String, base : String) -> Option[String] {
+  let tops : Array[String] = []
+  for i in 0..<relevant.length() {
+    let l = relevant[i]
+    let mut top : Option[views::OwnDevice] = None
+    for j in 0..<l.own.device_ids.length() {
+      let d = match l.own.devices.get(l.own.device_ids[j]) {
+        Some(x) => x
+        None => continue
+      }
+      if d.id != base && !own_seen_there(l.seen, sub, d.id) {
+        continue
+      }
+      top = match top {
+        None => Some(d)
+        Some(t) => if d.since < t.since || (d.since == t.since && d.id < t.id) { Some(d) } else { Some(t) }
+      }
+    }
+    match top {
+      Some(t) => if !tops.contains(t.id) { tops.push(t.id) }
+      None => ()
+    }
+  }
+  let mut first : Option[String] = None
+  for i in 0..<tops.length() {
+    let id = tops[i]
+    let mut all = true
+    for j in 0..<relevant.length() {
+      if relevant[j].own.devices.get(id).is_none() {
+        all = false
+      }
+    }
+    if all {
+      first = match first {
+        None => Some(id)
+        Some(f) => if id < f { Some(id) } else { Some(f) }
+      }
+    }
+  }
+  first
+}
+
+/// Whether another device of theirs said its key in `l` (`othersSaid`).
+fn own_others_said(l : OwnLock, base : String) -> Bool {
+  let ids = l.own.device_ids
+  for i in 0..<ids.length() {
+    match l.own.devices.get(ids[i]) {
+      Some(d) => if d.id != base && d.said.is_some() { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+/// The devices of theirs in `l` that came lately and have not said their key (`waiting`).
+fn own_waiting(l : OwnLock, sub : String, base : String) -> Array[String] {
+  let out : Array[String] = []
+  let ids = l.own.device_ids
+  for i in 0..<ids.length() {
+    match l.own.devices.get(ids[i]) {
+      Some(d) => if d.id != base && d.said.is_none() && own_seen_there(l.seen, sub, d.id) { out.push(d.id) }
+      None => ()
+    }
+  }
+  out
+}
+
+fn own_heads(ls : Array[OwnLock]) -> String {
+  let parts : Array[String] = []
+  for i in 0..<ls.length() {
+    parts.push(ls[i].ws + ":" + ls[i].hash)
+  }
+  parts.join("/")
+}
+
+/// `ownLockFor` of the account's workspace `ws` a turn after (a lock held, the person's own lock moved, the last of
+/// their stations answering), in a task of its own; `ws` empty: any workspace of theirs.
+fn ClientCore::own_lock_soon(self : ClientCore, ws : String) -> Unit {
+  let epoch = self.account_epoch
+  self.pair_after(0, "own lock", fn() -> Unit {
+    if self.account_epoch != epoch {
+      return
+    }
+    let at = if ws.length() > 0 {
+      ws
+    } else {
+      let wss = self.personal_owned_workspaces()
+      if wss.length() == 0 {
+        return
+      }
+      wss[0]
+    }
+    self.own_lock_for(at)
+  })
+}
+
+/// `ownLockFor`: one try at a time for the person whose workspace `ws` is; one asked meanwhile done once more after.
+fn ClientCore::own_lock_for(self : ClientCore, ws : String) -> Unit {
+  // (a host that seals nothing keeps no key of a person's lock: `#madeKey`)
+  if ws.length() == 0 || !self.can_read_workspace(ws) || self.lock_writes.personal_host.is_none() {
+    return
+  }
+  let sub = self.membership.effective_sub()
+  if sub.length() == 0 {
+    return
+  }
+  match self.lock_writes.owning.get(sub) {
+    Some(_) => {
+      self.lock_writes.owning.set(sub, true)
+      return
+    }
+    None => ()
+  }
+  self.lock_writes.owning.set(sub, false)
+  self.own_lock_go(sub)
+}
+
+/// One try for `sub`, and one more after it where another was asked meanwhile.
+fn ClientCore::own_lock_go(self : ClientCore, sub : String) -> Unit {
+  self.own_lock_once_k(sub, fn(_ : Option[protocol::CoreError]) -> Unit {
+    match self.lock_writes.owning.get(sub) {
+      Some(true) => {
+        self.lock_writes.owning.set(sub, false)
+        self.own_lock_go(sub)
+      }
+      _ => self.lock_writes.owning.remove(sub)
+    }
+  })
+}
+
+/// One try of `ownLockOnce` for `sub`; `k` with its failure, None where it ended otherwise.
+fn ClientCore::own_lock_once_k(self : ClientCore, sub : String, k : (Option[protocol::CoreError]) -> Unit) -> Unit {
+  let fence = self.personal_fence()
+  let signer = match self.device_sign_key {
+    Some(s) => s
+    None => {
+      k(None)
+      return
+    }
+  }
+  let base = self.device_id
+  if fence.sub != sub || base.length() == 0 || self.personal_fence_broken(fence).is_some() {
+    k(None)
+    return
+  }
+  // (a workspace of theirs with no lock record is not known, not without a lock: read, it asks again)
+  let owned = self.personal_owned_workspaces()
+  for i in 0..<owned.length() {
+    if !self.own_lock_known(owned[i]) {
+      k(None)
+      return
+    }
+  }
+  let locks = match self.own_locks_now() {
+    Some(ls) => ls
+    None => {
+      k(None)
+      return
+    }
+  }
+  let mine : Array[OwnLock] = []
+  let relevant : Array[OwnLock] = []
+  for i in 0..<locks.length() {
+    match locks[i].own.devices.get(base) {
+      Some(d) => if d.sign_key == Some(signer) { mine.push(locks[i]) }
+      None => ()
+    }
+    if locks[i].own.device_ids.length() > 0 {
+      relevant.push(locks[i])
+    }
+  }
+  if mine.length() == 0 {
+    k(None)
+    return
+  }
+  let mut any_others = false
+  for i in 0..<mine.length() {
+    if own_others_said(mine[i], base) {
+      any_others = true
+    }
+  }
+  // (on the lock already, with nothing to say where no other device of theirs said its key: nothing to do, nothing read)
+  if self.personal_standing() == "member" && !any_others {
+    k(None)
+    return
+  }
+  // (once for each head of the locks, the person's own as read, and of the devices not said that came lately)
+  let parts : Array[String] = [sub, self.personal_pinned().length().to_string()]
+  for i in 0..<locks.length() {
+    parts.push(locks[i].ws + ":" + locks[i].hash + ":" + own_waiting(locks[i], sub, base).join(","))
+  }
+  let key = parts.join("/")
+  if self.lock_writes.own_tried.get(key).is_some() {
+    k(None)
+    return
+  }
+  self.lock_writes.own_tried.set(key, true)
+  let again = fn() -> Unit {
+    self.lock_writes.own_tried.remove(key)
+    k(None)
+  }
+  let failed = fn(e : protocol::CoreError) -> Unit {
+    self.lock_writes.own_tried.remove(key)
+    k(Some(e))
+  }
+  self.personal_refresh_k(fence, None, fn(r : Result[Option[LockRead], protocol::CoreError]) -> Unit {
+    match r {
+      Err(e) => {
+        failed(e)
+        return
+      }
+      Ok(_) => ()
+    }
+    if self.personal_fence_broken(fence).is_some() {
+      again()
+      return
+    }
+    let mut bound = false
+    for i in 0..<locks.length() {
+      if locks[i].binds {
+        bound = true
+      }
+    }
+    let none = !bound && self.personal_standing() == "none"
+    let decide = fn(of_them : Array[OwnLock]) -> Unit {
+      self.own_lock_decide_k(fence, sub, base, signer, mine, relevant, of_them, none, again, failed, k)
+    }
+    if !none {
+      decide(relevant)
+      return
+    }
+    // (which of their devices came to the stations lately decides who begins: read now, as it decides, `readSeen`)
+    let left = [relevant.length()]
+    let after_seen = fn() -> Unit {
+      if self.personal_fence_broken(fence).is_some() {
+        again()
+        return
+      }
+      // (its locks as they were when this began, else what follows would go by a chain gone by; a workspace of theirs
+      // come meanwhile, its lock not read yet, waited for as at the start: the read that changed them tries again)
+      let now = match self.own_locks_now() {
+        Some(ls) => ls
+        None => {
+          again()
+          return
+        }
+      }
+      let wss = self.personal_owned_workspaces()
+      for i in 0..<wss.length() {
+        if !self.own_lock_known(wss[i]) {
+          again()
+          return
+        }
+      }
+      if own_heads(now) != own_heads(locks) {
+        again()
+        return
+      }
+      let of_them : Array[OwnLock] = []
+      for i in 0..<relevant.length() {
+        let l = relevant[i]
+        of_them.push(OwnLock::{ ws: l.ws, hash: l.hash, binds: l.binds, own: l.own, seen: self.own_seen_now(l.ws) })
+      }
+      decide(of_them)
+    }
+    if relevant.length() == 0 {
+      after_seen()
+      return
+    }
+    for i in 0..<relevant.length() {
+      self.read_seen_k(relevant[i].ws, fn(_ : Option[Array[base_codec::Json]]) -> Unit {
+        left[0] -= 1
+        if left[0] == 0 {
+          after_seen()
+        }
+      })
+    }
+  })
+}
+
+/// `ownLockOnce` past its read: who begins (`firstToBegin` of `of_them`), begun here where it is this device, then this
+/// device's key said where it is to be.
+fn ClientCore::own_lock_decide_k(
+  self : ClientCore,
+  fence : PersonalFence,
+  sub : String,
+  base : String,
+  signer : String,
+  mine : Array[OwnLock],
+  relevant : Array[OwnLock],
+  of_them : Array[OwnLock],
+  none : Bool,
+  again : () -> Unit,
+  failed : (protocol::CoreError) -> Unit,
+  k : (Option[protocol::CoreError]) -> Unit,
+) -> Unit {
+  let first = own_first_to_begin(of_them, sub, base)
+  // (no lock of theirs and no one to begin it: nothing is said; this device in every lock of theirs, it may be the one
+  // once devices of theirs not in them all stop coming: tried again as the lock is next read)
+  if none && first.is_none() {
+    if mine.length() == relevant.length() {
+      again()
+    } else {
+      k(None)
+    }
+    return
+  }
+  let say = fn(began : Bool) -> Unit { self.own_lock_say_k(fence, sub, base, signer, mine, began, failed, k) }
+  if none && first == Some(base) {
+    // (the one to begin, unable to with no one asked: it begins as its person is next asked for something)
+    if mine.length() != relevant.length() || !self.personal_may_begin_quietly() {
+      k(None)
+      return
+    }
+    // (one that came lately has not said its key yet: tried again as the lock is next read)
+    for i in 0..<of_them.length() {
+      if own_waiting(of_them[i], sub, base).length() > 0 {
+        again()
+        return
+      }
+    }
+    // (its stations not all answering yet, a lock of theirs not known to be none: tried again as a lock is next read)
+    self.personal_begin_quietly_k(fence, false, None, fn(r : Result[Bool, protocol::CoreError]) -> Unit {
+      match r {
+        Err(e) => failed(e)
+        Ok(false) => again()
+        Ok(true) => say(true)
+      }
+    })
+    return
+  }
+  say(false)
+}
+
+/// Every lock of `mine` told the key this device is or would be on the person's lock with (`person_key` in a `device`
+/// entry of its own, signed with its workspace key), where it is to be said; each lock read again after.
+fn ClientCore::own_lock_say_k(
+  self : ClientCore,
+  fence : PersonalFence,
+  sub : String,
+  base : String,
+  signer : String,
+  mine : Array[OwnLock],
+  began : Bool,
+  failed : (protocol::CoreError) -> Unit,
+  k : (Option[protocol::CoreError]) -> Unit,
+) -> Unit {
+  let host = match self.lock_writes.personal_host {
+    Some(h) => h
+    None => {
+      k(None)
+      return
+    }
+  }
+  // (this device's key's id, made the first time, no one asked: keeping it takes no check, using it does, `makeKey`)
+  // (the key given out: no longer one a quiet begin forgets, its seed let go of, `#madeKey`)
+  self.personal_make_k(None, fn(made : Result[(String, Option[Int]), String]) -> Unit {
+    let said = match made {
+      Ok((id, h)) => {
+        match h {
+          Some(x) => (host.release)(x)
+          None => ()
+        }
+        id
+      }
+      Err(e) => {
+        failed(self.personal_key_refused(e))
+        return
+      }
+    }
+    if self.personal_fence_broken(fence).is_some() {
+      k(None)
+      return
+    }
+    let member = self.personal_standing() == "member"
+    let err : Array[Option[protocol::CoreError]] = [None]
+    self.own_lock_say_step(OwnSay::{ fence, sub, base, signer, mine, began, failed, k, said, member, err }, 0)
+  })
+}
+
+/// The `i`-th lock of `o.mine` told this device's key where it is to be said; past the last, `o.k`, or `o.failed` with
+/// the last failure.
+fn ClientCore::own_lock_say_step(self : ClientCore, o : OwnSay, i : Int) -> Unit {
+  let fence = o.fence
+  let sub = o.sub
+  let base = o.base
+  let signer = o.signer
+  let mine = o.mine
+  let began = o.began
+  let failed = o.failed
+  let k = o.k
+  let said = o.said
+  let member = o.member
+  let err = o.err
+  if i >= mine.length() || self.personal_fence_broken(fence).is_some() {
+    match err[0] {
+      Some(e) => failed(e)
+      None => k(None)
+    }
+    return
+  }
+  let l = mine[i]
+  let me = match l.own.devices.get(base) {
+    Some(d) => d
+    None => {
+      self.own_lock_say_step(o, i + 1)
+      return
+    }
+  }
+  // (having begun: said wherever another device of theirs stands; off their lock, nothing said where it is bound;
+  // on it, said there too where another device of theirs said its key)
+  let skip = me.said == Some(said) || (!member && l.binds) || (member && !(if began { l.own.device_ids.length() > 1 } else { own_others_said(l, base) }))
+  if skip {
+    self.own_lock_say_step(o, i + 1)
+    return
+  }
+  let lf = self.lock_fence(l.ws, sub)
+  let body = form::Json::Obj([
+    ("id", form::Json::Str(base)),
+    ("sub", form::Json::Str(sub)),
+    ("kind", form::Json::Str("app")),
+    ("label", form::Json::Str(me.label)),
+    ("sign_key", form::Json::Str(signer)),
+    ("person_key", form::Json::Str(said)),
+  ])
+  self.lock_append_k(lf, "device", fn(_ : lock::LockState) -> Result[form::Json, protocol::CoreError] { Ok(body) }, [], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    match r {
+      Err(e) => {
+        err[0] = Some(e)
+        self.own_lock_say_step(o, i + 1)
+      }
+      Ok(_) =>
+      self.read_lock_of_k(l.ws, self.lock_stations(l.ws), fn(_ : LockReadOut) -> Unit { self.own_lock_say_step(o, i + 1) })
+    }
+  })
+}
+
+/// What `own_lock_say_k` carries lock to lock.
+struct OwnSay {
+  fence : PersonalFence
+  sub : String
+  base : String
+  signer : String
+  mine : Array[OwnLock]
+  began : Bool
+  failed : (protocol::CoreError) -> Unit
+  k : (Option[protocol::CoreError]) -> Unit
+  /// The key this device is or would be on the person's lock with.
+  said : String
+  member : Bool
+  err : Array[Option[protocol::CoreError]]
+}
+
+/// Whether this device could begin its person's lock with no one asked (`mayBeginQuietly`): a host that seals what it
+/// keeps, what is kept beside the lock read, no key of its own made yet (or one whose genesis, kept, is sent again),
+/// nothing an app from before keeps holding it back, and no lock of theirs known.
+fn ClientCore::personal_may_begin_quietly(self : ClientCore) -> Bool {
+  let st = self.lock_writes.personal
+  if self.lock_writes.personal_host.is_none() || !st.loaded || self.personal_blocked_err().is_some() || self.personal_prereg_claimed() {
+    return false
+  }
+  let retrying = match (st.cloud_genesis, self.personal_key()) {
+    (Some((None, g)), Some(my)) => personal_entry_sig_key(g) == Some(my)
+    _ => false
+  }
+  (self.personal_key().is_none() || retrying) && self.personal_standing() == "none"
+}
+
+/// The key a kept entry was signed with.
+fn personal_entry_sig_key(g : base_codec::Json) -> Option[String] {
+  match base_codec::json_get(g, "sig") {
+    Some(s) => match base_codec::json_get(s, "key") {
+      Some(base_codec::Json::Str(x)) => Some(x)
+      _ => None
+    }
+    None => None
+  }
+}
+
+/// The person's lock begun here with no one asked (`beginQuietly`), only as `personal_may_begin_quietly` says and once
+/// every station of theirs that may keep it answered a read of it this run (`acted`: begun on the person's own act, the
+/// read just made enough). The key is made now with nobody asked (`make_quiet`, `#keyFresh`) and its seed, in hand,
+/// signs its genesis; begun, the key is taken up and the seed `DeviceIdentity` keeps beside it (`#freshSeed`, also
+/// for a retry of a genesis whose answer was lost) puts on the devices approved in workspaces' locks (`keep_fresh`,
+/// `#addApproved`); where nothing is kept that may still land, the key is forgotten (`forget_fresh`). Whether it began.
+fn ClientCore::personal_begin_quietly_k(self : ClientCore, fence : PersonalFence, acted : Bool, read : Option[LockRead], k : (Result[Bool, protocol::CoreError]) -> Unit) -> Unit {
+  let fence = if fence.forgets is None { self.personal_begin_fence(fence) } else { fence }
+  let st = self.lock_writes.personal
+  if !self.personal_may_begin_quietly() || !self.personal_heard_none(acted, read) || (!acted && !self.personal_answered()) {
+    k(Ok(false))
+    return
+  }
+  let host = match self.lock_writes.personal_host {
+    Some(h) => h
+    None => {
+      k(Ok(false))
+      return
+    }
+  }
+  let decided = match read {
+    Some(x) => x.no
+    None => st.read.read_no
+  }
+  let my = self.personal_key()
+  let saved = match (st.cloud_genesis, my) {
+    (Some((None, g)), Some(m)) => if personal_entry_sig_key(g) == Some(m) { Some(g) } else { None }
+    _ => None
+  }
+  // (what landed: the seed kept beside the quiet key taken only now, of `DeviceIdentity` where it is still that key's;
+  // one given out, unsealed or forgotten meanwhile is none there, never brought back)
+  // (`local`: the seed this begin made and holds alone, which approves first (`seed ?? #freshSeed`); the kept one only
+  // for a retry, which holds none)
+  let landed = fn(key : String, local : Option[Int], r : Result[Unit, protocol::CoreError]) -> Unit {
+    match r {
+      Ok(_) => {
+        let kept = (host.keep_fresh)(key)
+        let approve = match (local, kept) {
+          (Some(lh), Some(kh)) => {
+            (host.release)(kh)
+            Some(lh)
+          }
+          (Some(lh), None) => Some(lh)
+          (None, x) => x
+        }
+        match approve {
+          Some(h) =>
+          self.personal_add_approved_k(fence, h, fn() -> Unit {
+            (host.release)(h)
+            // (forgotten meanwhile: its own word, never begun)
+            match self.personal_fence_broken(fence) {
+              Some(e) => k(Err(e))
+              None => k(Ok(true))
+            }
+          })
+          None => k(Ok(true))
+        }
+      }
+      Err(e) => {
+        match local {
+          Some(lh) => (host.release)(lh)
+          None => ()
+        }
+        let end = fn() -> Unit {
+          if e.code == "personal_begun" {
+            k(Ok(false))
+          } else {
+            k(Err(e))
+          }
+        }
+        // (a genesis signed by it kept, which may land yet: the key and its seed stay; else the key forgotten)
+        let pending = match st.cloud_genesis {
+          Some((_, g)) => personal_entry_sig_key(g) == Some(key)
+          None => false
+        }
+        if pending {
+          end()
+          return
+        }
+        (host.forget_fresh)(key, fn(_ : Bool) -> Unit { end() })
+      }
+    }
+  }
+  match (saved, my) {
+    (Some(g), Some(m)) => {
+      let body = match base_codec::json_get(g, "body") {
+        Some(b) => codec_to_form(b)
+        None => form::Json::Null
+      }
+      self.personal_begin_here_k(fence, -1, body, None, None, fn(r : Result[Unit, protocol::CoreError]) -> Unit { landed(m, None, r) }, decided_on=Some(decided))
+      return
+    }
+    _ => ()
+  }
+  (host.make_quiet)(fn(made : Result[(String, Option[Int]), String]) -> Unit {
+    let (key, handle) = match made {
+      Ok((id, Some(h))) => (id, h)
+      Ok((_, None)) => {
+        k(Ok(false))
+        return
+      }
+      Err(e) => {
+        k(Err(self.personal_key_refused(e)))
+        return
+      }
+    }
+    if self.personal_fence_broken(fence).is_some() {
+      (host.release)(handle)
+      (host.forget_fresh)(key, fn(_ : Bool) -> Unit { k(Ok(false)) })
+      return
+    }
+    // (the seed made in hand is this begin's alone: it signs the genesis, approves as it lands, and is let go of as the
+    // begin ends)
+    let with_signer = fn() -> Unit {
+      if self.personal_fence_broken(fence).is_some() {
+        (host.release)(handle)
+        (host.forget_fresh)(key, fn(_ : Bool) -> Unit { k(Ok(false)) })
+        return
+      }
+      let device : Array[(String, form::Json)] = [
+        ("key", form::Json::Str(key)),
+        ("id", form::Json::Str(self.device_id)),
+        ("label", form::Json::Str(self.lock_device_name())),
+      ]
+      match self.personal_sign_key() {
+        Some(sk) => device.push(("sign_key", form::Json::Str(sk)))
+        None => ()
+      }
+      let body = form::Json::Obj([("sub", form::Json::Str(fence.sub)), ("device", form::Json::Obj(device))])
+      self.personal_begin_here_k(fence, handle, body, None, None, fn(r : Result[Unit, protocol::CoreError]) -> Unit { landed(key, Some(handle), r) }, decided_on=Some(decided))
+    }
+    match self.personal_sign_key() {
+      Some(_) => with_signer()
+      None => self.lock_signer_made_k(fn(_ : Result[String, protocol::CoreError]) -> Unit { with_signer() })
+    }
+  })
+}
+
+/// With the seed in hand for something else (`#addApproved`): the person's devices a device on the lock approved face to
+/// face in a workspace's lock, and that said there the key they would be on it with (`views::approved_in`), put on it,
+/// one at a time, APPROVED_AT_ONCE at most; nothing more is asked, a failure leaves the rest for the next time. Only by
+/// the key that signed (`signers`), only one that will take the lock once on it (`signed`), never one whose id or key
+/// was ever on it.
+fn ClientCore::personal_add_approved_k(
+  self : ClientCore,
+  fence : PersonalFence,
+  handle : Int,
+  k : () -> Unit,
+  may : () -> Bool = fn() -> Bool { true },
+) -> Unit {
+  self.personal_add_approved_step(fence, handle, k, may, 0)
+}
+
+/// The `n`-th approved device put on; APPROVED_AT_ONCE at most, none left or what it rides on gone, `k`.
+fn ClientCore::personal_add_approved_step(
+  self : ClientCore,
+  fence : PersonalFence,
+  handle : Int,
+  k : () -> Unit,
+  may : () -> Bool,
+  n : Int,
+) -> Unit {
+  let sub = fence.sub
+  // (`may`: what the act it rides on was asked under, looked at before each device is put on)
+  if n >= APPROVED_AT_ONCE || self.personal_fence_broken(fence).is_some() || !may() {
+    k()
+    return
+  }
+  let entries = self.personal_pinned()
+  let chain = match personal_check(entries, sub) {
+    Some(c) => c
+    None => {
+      k()
+      return
+    }
+  }
+  let ever_ids : Map[String, Bool] = Map::new()
+  let ever_keys : Map[String, Bool] = Map::new()
+  let signed : Map[String, Bool] = Map::new()
+  match self.personal_key() {
+    Some(m) => signed.set(m, true)
+    None => ()
+  }
+  for i in 0..<entries.length() {
+    let e = entries[i]
+    let said = match form_str(e, "kind") {
+      Some("genesis") => form::json_field(form::json_field(Some(e), "body"), "device")
+      Some("device") => form::json_field(Some(e), "body")
+      _ => None
+    }
+    match form::json_field(said, "id") {
+      Some(form::Json::Str(x)) => ever_ids.set(x, true)
+      _ => ()
+    }
+    match form::json_field(said, "key") {
+      Some(form::Json::Str(x)) => ever_keys.set(x, true)
+      _ => ()
+    }
+    match form::json_field(form::json_field(Some(e), "sig"), "key") {
+      Some(form::Json::Str(x)) => signed.set(x, true)
+      _ => ()
+    }
+  }
+  let signers : Map[String, Bool] = Map::new()
+  let ks = chain.keys()
+  for i in 0..<ks.length() {
+    match chain.get(ks[i]) {
+      Some(d) => match d.sign_key {
+        Some(x) => signers.set(x, true)
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let locks = self.personal_own_locks()
+  let own : Array[views::OwnStandings] = []
+  for i in 0..<locks.length() {
+    own.push(locks[i].1)
+  }
+  let base = if self.device_id.length() > 0 { Some(self.device_id) } else { None }
+  let approved = views::approved_in(own, sub, base, self.device_sign_key, signers, signed, ever_ids, ever_keys)
+  let mut pick : Option[views::ApprovedDevice] = None
+  for i in 0..<approved.length() {
+    let d = approved[i]
+    if pick.is_none() && ever_ids.get(d.id).is_none() && ever_keys.get(d.key).is_none() && is_personal_sign_key(d.key) {
+      pick = Some(d)
+    }
+  }
+  let d = match pick {
+    Some(x) => x
+    None => {
+      k()
+      return
+    }
+  }
+  let fields : Array[(String, form::Json)] = [("key", form::Json::Str(d.key)), ("id", form::Json::Str(d.id)), ("label", form::Json::Str(d.label))]
+  match d.sign_key {
+    Some(sk) => if is_personal_sign_key(sk) { fields.push(("sign_key", form::Json::Str(sk))) }
+    None => ()
+  }
+  self.in_personal_turn(fn(done : () -> Unit) -> Unit {
+    self.personal_sign_here_k(fence, handle, "device", form::Json::Obj(fields), true, 0, None, fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+      done()
+      match r {
+        Ok(_) => self.personal_add_approved_step(fence, handle, k, may, n + 1)
+        Err(_) => k()
+      }
+    }, stands=Some(may))
+  })
+}

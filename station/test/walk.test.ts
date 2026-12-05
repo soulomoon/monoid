@@ -1,5 +1,5 @@
 // The station's bounded walk (src/ops/walk.ts) and what walks with it: a workspace's size (sessions/footprint.ts),
-// Codex's rollouts (read/machine.ts rolloutsIn); and the background work's wrapper (platform.backgrounded, the MoonBit
+// Codex's rollouts (read/machine.ts rolloutsIn); and the background work's wrapper (platform.backgrounded, the reader's
 // builders' spawning in read/mb-reader.ts).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";

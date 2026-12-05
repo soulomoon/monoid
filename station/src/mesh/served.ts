@@ -1,5 +1,5 @@
-// The reads a device asks that the MoonBit program answers itself, not this process (station/mb's reader `--serve`,
-// `serve.mbt`): the front hands it each request stream of a route given here (front.ts `route`, client/shell
+// The reads a device asks that the reader answers itself, not this process (stillfail-pion
+// `--serve`): the front hands it each request stream of a route given here (front.ts `route`, client/shell
 // `conn.hand`), and it answers as serve.ts and the admin API would, its read in its own snapshot of the database. What
 // only this process knows it is told: who each connection's member is, as serve.ts let them in (`viewer`, null once the
 // connection is gone or no longer let in), people's names, the words of each language and the floors. It tells this
@@ -7,17 +7,17 @@
 // (`fallback`: a read refused for what the pool prepares, a core that does not take every runtime), answered here.
 import { sep, join } from "node:path";
 import { mkdirSync, rmSync } from "node:fs";
-import { tr } from "../ops/i18n.ts";
+import { LANGS, type Lang, langOf, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { wall } from "../ops/fibers.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf } from "../read/mb-reader.ts";
+import { MbProcess } from "../read/mb-reader.ts";
 import { COUNTED_FROM, OLDEST_CORE, stationBuild } from "../api/oldest.ts";
 import { MOVED_FROM_BUILD } from "../../../shared/moved-from.ts";
 import { RUNTIME_KINDS } from "../agents/runtime.ts";
 import { READS_PENDING } from "../read/pool.ts";
 import { LAST_KNOWN } from "../store/store.ts";
 
-/// The routes answered there (api/routes/chats.ts, sessions.ts), every one a read moved to MoonBit; `*` a segment.
+/// The routes answered there (api/routes/chats.ts, sessions.ts), every one a read moved to the reader; `*` a segment.
 export const SERVED_ROUTES = [
   "GET /admin/api/chats",
   "GET /admin/api/sessions", "GET /admin/api/sessions/*", "GET /admin/api/sessions/*/timeline",
@@ -69,12 +69,12 @@ export type ServedWith = {
   spawn?: (binary: string, args: string[]) => ServingProcess;
   now?: () => number;
   after?: (ms: number, f: () => void) => () => void;
-  resolveBinary?: () => Promise<string | ResolvedReaderSelection>;
+  resolveBinary?: () => Promise<string>;
 };
 
 export class Served {
-  #binary: string | ResolvedReaderSelection;
-  readonly #resolveBinary: (() => Promise<string | ResolvedReaderSelection>) | undefined;
+  #binary: string;
+  readonly #resolveBinary: (() => Promise<string>) | undefined;
   readonly #data: string;
   readonly #answer: (viewer: any, head: any, body: Buffer) => Promise<Handled>;
   readonly #stream: ((viewer: any, head: any, body: Buffer) => Promise<{ status: number; headers: Record<string, string>; body: Buffer | AsyncIterable<Buffer> }>) | undefined;
@@ -88,7 +88,7 @@ export class Served {
   #closed = false;
   /// Past `start`: a program that ends or listens again changes the routes (`onRoutes`).
   #started = false;
-  readonly #spawn: (binary: string | ResolvedReaderSelection, args: string[]) => ServingProcess;
+  readonly #spawn: (binary: string, args: string[]) => ServingProcess;
   readonly #now: () => number;
   readonly #after: (ms: number, f: () => void) => () => void;
   /// The sockets of the programs listening now, said each time that changes after `start`: the front hands the
@@ -97,7 +97,7 @@ export class Served {
   /// A person's message the program writes: claimed before (the key's first answer, the timestamp), told once written
   /// (admin.ts `claimSay`, `saidElsewhere`).
   says: {
-    claim(viewer: any, path: string, key: string | null, lang: "zh" | "en"): Promise<{ kept: Handled } | { refused: Handled } | { ts: string; settle: (answer: Handled | null) => void }>;
+    claim(viewer: any, path: string, key: string | null, lang: Lang): Promise<{ kept: Handled } | { refused: Handled } | { ts: string; settle: (answer: Handled | null) => void }>;
     said(thread: number, n: number, text: string, row: Record<string, unknown>): void;
   } | undefined;
   /// What settles each claim's key once its answer is here, by its program and the claim's number (each program numbers
@@ -110,14 +110,10 @@ export class Served {
   /// `answer`: a request of a connection's member given back, answered as serve.ts answers one; `built`: the build a
   /// connection's device says.
   /// `stream`: one answered as it comes (GET /events), its body's pieces given the program as they are made.
-  constructor(binary: string | ResolvedReaderSelection, data: string, answer: (viewer: any, head: any, body: Buffer) => Promise<Handled>, built: (viewer: any, build: number | null) => void,
+  constructor(binary: string, data: string, answer: (viewer: any, head: any, body: Buffer) => Promise<Handled>, built: (viewer: any, build: number | null) => void,
     stream?: (viewer: any, head: any, body: Buffer) => Promise<{ status: number; headers: Record<string, string>; body: Buffer | AsyncIterable<Buffer> }>,
     given: ServedWith = {}) {
-    this.#spawn = given.spawn
-      ? ((bin, args) => given.spawn!(typeof bin === "string" ? bin : bin.primaryBinary, args))
-      : ((bin, args) => typeof bin === "string"
-        ? new MbProcess(bin, args)
-        : new MbProcess(bin.primaryBinary, args, { engine: engineOfSelection(bin), fallbackMode: fallbackModeOf(bin.selection), breaker: breakerOfSelection(bin) }));
+    this.#spawn = given.spawn ?? ((bin, args) => new MbProcess(bin, args));
     this.#now = given.now ?? wall.now;
     this.#after = given.after ?? wall.after;
     this.#binary = binary;
@@ -198,7 +194,7 @@ export class Served {
       if (at < 0) return;
       // Off the routes the connections taken from now on go by, till the next one listens.
       if (this.#started) this.onRoutes?.(this.#livePaths());
-      const restartWith = (nextBinary?: string | ResolvedReaderSelection) => {
+      const restartWith = (nextBinary?: string) => {
         if (this.#closed || this.#servers[at] !== server) return;
         try {
           if (nextBinary !== undefined) this.#binary = nextBinary;
@@ -241,7 +237,7 @@ export class Served {
 
   /// A program that listens told all it is to know.
   #settle(server: Server) {
-    const words = Object.fromEntries((["zh", "en"] as const).map((lang) => [lang, {
+    const words = Object.fromEntries(LANGS.map((lang) => [lang, {
       // (a device's reads say no words: the client says them, read/pool.ts `WORDED`; what it is refused writing is said)
       updateApp: tr(lang, "station.admin.updateApp"), badN: tr(lang, "station.admin.badN"),
       postOnlyStillfail: tr(lang, "station.admin.postOnlyStillfail"), emptyMessage: tr(lang, "station.admin.emptyMessage"),
@@ -351,26 +347,41 @@ export class Served {
     }
   }
 
-  /// What is to be told each program, in order, till the turn ends: a piece told several of its streams in a row is
-  /// the one text, given once with them all (`pieces`); `null`, a stream's end.
-  readonly #queued = new Map<Server, { text: string | null; to: number[] }[]>();
+  /// What is to be told each program, in order, till the turn ends: identical pieces sent to distinct streams in the
+  /// same turn coalesce into one `{ pieces, to }` write (preserving strict per-stream order whenever a stream gets
+  /// more than one piece in the turn); `null`, a stream's end.
+  readonly #queued = new Map<Server, { items: { text: string | null; to: number[] }[]; byText: Map<string, { text: string | null; to: number[] }>; seen: Set<number> }>();
 
   #piece(server: Server, n: number, text: string | null) {
-    let pending = this.#queued.get(server);
-    if (pending === undefined) {
-      this.#queued.set(server, (pending = []));
+    let batch = this.#queued.get(server);
+    if (batch === undefined) {
+      this.#queued.set(server, (batch = { items: [], byText: new Map(), seen: new Set() }));
       queueMicrotask(() => {
         this.#queued.delete(server);
-        for (const p of pending!) {
+        for (const p of batch!.items) {
           if (p.text === null) for (const k of p.to) server.process.postMessage({ done: k });
           else if (p.to.length === 1) server.process.postMessage({ chunk: p.to[0], text: p.text });
           else server.process.postMessage({ pieces: p.text, to: p.to });
         }
       });
     }
-    const last = pending.at(-1);
+    if (text !== null && !batch.seen.has(n)) {
+      const existing = batch.byText.get(text);
+      if (existing !== undefined) {
+        existing.to.push(n);
+        batch.seen.add(n);
+        return;
+      }
+      const entry = { text, to: [n] };
+      batch.items.push(entry);
+      batch.byText.set(text, entry);
+      batch.seen.add(n);
+      return;
+    }
+    const last = batch.items.at(-1);
     if (last !== undefined && last.text === text && text !== null) last.to.push(n);
-    else pending.push({ text, to: [n] });
+    else batch.items.push({ text, to: [n] });
+    batch.seen.add(n);
   }
 
   async #claim(server: Server, said: { claim: number; conn: number; path: string; key?: string | null; lang?: string }) {
@@ -380,7 +391,7 @@ export class Served {
     const text = (h: Handled) => ({ status: h.status, headers: h.headers, text: h.body.toString() });
     if (viewer === null || this.says === undefined) return give({ refused: { status: 503, headers: { "content-type": "application/json" }, text: '{"error":"station starting"}' } });
     try {
-      const got = await this.says.claim(viewer, said.path, said.key ?? null, said.lang === "en" ? "en" : "zh");
+      const got = await this.says.claim(viewer, said.path, said.key ?? null, langOf(said.lang));
       if ("kept" in got) return give({ kept: text(got.kept) });
       if ("refused" in got) return give({ refused: text(got.refused) });
       // (its program ended meanwhile: nobody is to say it written)

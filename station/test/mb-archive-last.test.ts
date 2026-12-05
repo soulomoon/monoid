@@ -1,4 +1,4 @@
-// The MoonBit builder of an old chat's latest message (station/mb, src/archivelast) makes the guard's tables and
+// The reader's builder of an old chat's latest message (stillfail-pion) makes the guard's tables and
 // triggers as `installArchiveLast` does and finds the message as `archiveLastStep` does: the same chats, slice by
 // slice, give the same answers and guards, and the station reads the same answer through it.
 import assert from "node:assert/strict";
@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { archiveLastKey, archiveLastRead, archiveLastStep } from "./reference/backfill/archive-last.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// Chats whose latest message is behind a long tail of edits (700), a short one (3), none at all, and only edits.
 function old() {
@@ -35,8 +35,8 @@ const schema = (store: Store) => JSON.stringify((store.db.prepare("SELECT type, 
   .map((r) => ({ ...r, sql: spaced(r.sql).replace(/ ?-- archive_last_v1 ?/, " ") })));
 const guards = (store: Store) => JSON.stringify(store.db.prepare("SELECT thread, before_n, at, ready FROM archive_last_guard ORDER BY thread").all());
 
-test("the MoonBit builder finds an old chat's latest message slice by slice as archiveLastStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder finds an old chat's latest message slice by slice as archiveLastStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "archive-last", "--db", mb.path]);
   try {
@@ -70,7 +70,7 @@ test("the MoonBit builder finds an old chat's latest message slice by slice as a
   }
 });
 
-test("the station prepares the archive's last messages through the MoonBit builder", async () => {
+test("the station prepares the archive's last messages through the reader's builder", async () => {
   assert.notEqual(binary, null);
   const f = old();
   const readers = new Readers(f.dir, 1);

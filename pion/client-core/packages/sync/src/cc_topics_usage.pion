@@ -1,0 +1,1031 @@
+// Usage, fleet, agentRates, chatJobs, and longJobs view topics,
+// 1:1 with `client/core-ts/src/views/views.ts` (`#usage`, `#usageWorkload`, `#agentRates`, `#fleet`, `#chatJobs`, `#longJobs`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+fn ClientCore::briefs_or_overview_fallback(self : ClientCore, ws_scope : String, allow_fallback : Bool) -> Array[views::StationBrief] {
+  let raw = self.confirmed_station_briefs(ws_scope, is_online=self.choose.online)
+  if raw.length() > 0 || !allow_fallback {
+    return raw
+  }
+  let briefs : Array[views::StationBrief] = []
+  match store::station_page_documents(self.db, ws_scope, "brief") {
+    sql::SqlResult::Ok(ov_rows) => {
+      let prefix = if ws_scope.length() > 0 { ws_scope + "/" } else { "" }
+      for i in 0..<ov_rows.length() {
+        let r = ov_rows[i]
+        if (prefix.length() == 0 || r.address.starts_with(prefix)) && self.can_read_station_key(r.address, "chats:" + r.address) {
+          let ov = cctu_parse_or_null(r.json)
+          let slash = r.address.index_of("/")
+          let sid = if slash >= 0 { r.address.slice(slash + 1, r.address.length()) } else { r.address }
+          briefs.push(views::StationBrief::{
+            id: present::cj_string(ov, "id").unwrap_or(sid),
+            address: r.address,
+            name: present::cj_string(ov, "name").unwrap_or(r.address),
+            online: match base_codec::json_get(ov, "online") {
+              Some(base_codec::Json::Bool(b)) => b
+              _ => true
+            },
+            running: match present::cj_num(ov, "running") {
+              Some(n) => n.to_int()
+              None => 0
+            },
+            emoji: present::cj_string(ov, "emoji"),
+            icon: present::cj_string(ov, "icon"),
+            updating: false,
+            offline_text: None,
+            reconnecting_text: None,
+          })
+        }
+      }
+    }
+    _ => ()
+  }
+  briefs
+}
+
+fn cctu_parse_or_null(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => base_codec::Json::Null
+  }
+}
+
+fn cctu_day_epoch_ms(day : String) -> Option[Int64] {
+  if day.length() < 10 || day[4].to_int() != 45 || day[7].to_int() != 45 {
+    return None
+  }
+  let p = fn(s : Int, n : Int) -> Option[Int] {
+    let mut acc = 0
+    for i in s..<(s + n) {
+      let c = day[i].to_int()
+      if c < 48 || c > 57 {
+        return None
+      }
+      acc = acc * 10 + (c - 48)
+    }
+    Some(acc)
+  }
+  match (p(0, 4), p(5, 2), p(8, 2)) {
+    (Some(y0), Some(m0), Some(d0)) => {
+      if y0 < 2000 || m0 < 1 || m0 > 12 || d0 < 1 || d0 > 31 {
+        return None
+      }
+      let y = (if m0 <= 2 { y0 - 1 } else { y0 }).to_int64()
+      let era = (if y >= 0L { y } else { y - 399L }) / 400L
+      let yoe = y - era * 400L
+      let mp = (if m0 > 2 { m0 - 3 } else { m0 + 9 }).to_int64()
+      let doy = (153L * mp + 2L) / 5L + d0.to_int64() - 1L
+      let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+      let epoch_days = era * 146097L + doe - 719468L
+      Some(epoch_days * 86400000L + 43200000L)
+    }
+    _ => None
+  }
+}
+
+/// Build `Array[present::UsageSource]` for `ws_scope` from `briefs` and stored usage documents.
+fn ClientCore::collect_usage_sources(
+  self : ClientCore,
+  ws_scope : String,
+  briefs : Array[views::StationBrief],
+  scope_ok : Bool,
+  include_workspace_doc : Bool,
+  online_only_values : Bool = false,
+) -> (Array[present::UsageSource], Option[Int64]) {
+  let sources : Array[present::UsageSource] = []
+  let mut max_day_ms : Option[Int64] = None
+  let note_rows = fn(doc : base_codec::Json) -> Unit {
+    for r in present::cj_arr(doc, "rows") {
+      match present::cj_string(r, "day") {
+        Some(ds) => match cctu_day_epoch_ms(ds) {
+          Some(dms) => match max_day_ms {
+            None => max_day_ms = Some(dms)
+            Some(prev) => if dms > prev { max_day_ms = Some(dms) }
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    let on = b.online
+    let allowed = scope_ok && self.can_read_station_key(b.address, "chats:" + b.address)
+    let read_val = if !allowed || (online_only_values && !on) {
+      present::UsageRead::Unread
+    } else {
+      match self.usage_error_now(b.address) {
+        Some((err_status, err_msg)) => present::UsageRead::Refused(err_status, err_msg)
+        None =>
+        match store::get_station_doc(self.db, b.address, kind="usage") {
+          sql::SqlResult::Ok(Some(row)) => {
+            let doc = cctu_parse_or_null(row.json)
+            if present::cj_is_obj(doc) {
+              match (present::cj_num(doc, "__errStatus"), present::cj_string(doc, "__errMessage")) {
+                (Some(st_n), Some(msg)) => present::UsageRead::Refused(st_n.to_int(), msg)
+                _ => {
+                  note_rows(doc)
+                  let stamped = if base_codec::json_get(doc, "from").is_some() {
+                    doc
+                  } else {
+                    present::cj_with(doc, "from", base_codec::json_int64(0L))
+                  }
+                  present::UsageRead::Said(stamped)
+                }
+              }
+            } else {
+              present::UsageRead::Unread
+            }
+          }
+          _ => present::UsageRead::Unread
+        }
+      }
+    }
+    sources.push(present::UsageSource::{
+      address: b.address,
+      name: if b.name.length() > 0 { b.name } else { b.address },
+      online: on,
+      value: read_val,
+    })
+  }
+  if include_workspace_doc && ws_scope.length() > 0 {
+    match store::get_account_doc(self.db, "usage:" + ws_scope) {
+      sql::SqlResult::Ok(Some(raw)) => {
+        let doc = cctu_parse_or_null(raw)
+        if present::cj_is_obj(doc) {
+          note_rows(doc)
+          let stamped = if base_codec::json_get(doc, "from").is_some() {
+            doc
+          } else {
+            present::cj_with(doc, "from", base_codec::json_int64(0L))
+          }
+          sources.push(present::UsageSource::{
+            address: ws_scope + "/workspace",
+            name: ws_scope,
+            online: true,
+            value: present::UsageRead::Said(stamped),
+          })
+        }
+      }
+      _ => ()
+    }
+  }
+  (sources, max_day_ms)
+}
+
+fn ClientCore::workspace_doc_json(self : ClientCore, ws_scope : String) -> base_codec::Json {
+  if ws_scope.length() == 0 {
+    return base_codec::Json::Null
+  }
+  match store::get_workspace(self.db, ws_scope) {
+    sql::SqlResult::Ok(Some(row)) => cctu_parse_or_null(row.json)
+    _ => base_codec::Json::Null
+  }
+}
+
+fn ClientCore::viewer_me_json(self : ClientCore) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(self.viewer_sub)),
+    ("sub", base_codec::json_str(self.viewer_sub)),
+    ("email", base_codec::json_str(self.viewer_marks.me)),
+  ])
+}
+
+/// Resolve a chat `(id, title, archived, mine)` on `station` by chat id, primary session, or `chat_agent` (`data.ts` `chatOfJob`).
+fn ClientCore::chat_of_job_row(
+  self : ClientCore,
+  station : String,
+  key : String,
+) -> Option[(String, Option[String], Bool, Bool)] {
+  if key.length() == 0 {
+    return None
+  }
+  let me_em = present::mn_lower(self.viewer_marks.me)
+  let me_sub = self.viewer_sub
+  let parse_rec = fn(rec : store::ChatRecord) -> (String, Option[String], Bool, Bool) {
+    let doc = cctu_parse_or_null(rec.json)
+    let title_opt = match base_codec::json_get(doc, "title") {
+      Some(base_codec::Json::Str(t)) => Some(t)
+      _ => None
+    }
+    let mut mine = present::cj_true(doc, "mine")
+    if !mine {
+      let creator = present::cj_at(doc, "creator")
+      let cid = present::cj_string(creator, "id").unwrap_or("")
+      let cem = present::mn_lower(present::cj_string(creator, "email").unwrap_or(""))
+      if (me_sub.length() > 0 && (cid == me_sub || (me_em.length() > 0 && present::mn_lower(cid) == me_em))) || (me_em.length() > 0 && cem == me_em) {
+        mine = true
+      }
+    }
+    if !mine {
+      for p in present::cj_arr(doc, "people") {
+        let pid = present::cj_string(p, "id").unwrap_or("")
+        let pem = present::mn_lower(present::cj_string(p, "email").unwrap_or(""))
+        if (me_sub.length() > 0 && pid == me_sub) || (me_em.length() > 0 && (present::mn_lower(pid) == me_em || pem == me_em)) {
+          mine = true
+          break
+        }
+      }
+    }
+    if !mine && self.viewer_marks.selves.length() > 0 {
+      let creator = present::cj_at(doc, "creator")
+      let cid = present::cj_string(creator, "id").unwrap_or("")
+      let cem = present::cj_string(creator, "email").unwrap_or("")
+      for sf in self.viewer_marks.selves {
+        if sf.length() > 0 && (sf == cid || present::mn_lower(sf) == present::mn_lower(cem)) {
+          mine = true
+          break
+        }
+      }
+    }
+    (rec.id, title_opt, rec.archived != 0, mine)
+  }
+
+  match store::get_chat_by_key(self.db, station, 0, key) {
+    sql::SqlResult::Ok(Some(r)) => return Some(parse_rec(r))
+    _ => ()
+  }
+  match store::get_chat_by_key(self.db, station, 1, key) {
+    sql::SqlResult::Ok(Some(r)) => return Some(parse_rec(r))
+    _ => ()
+  }
+  match store::get_chat_by_session_any(self.db, station, key) {
+    sql::SqlResult::Ok(Some(r)) => return Some(parse_rec(r))
+    _ => ()
+  }
+  match store::chat_named_of_agent(self.db, station, key) {
+    sql::SqlResult::Ok(Some((cid, _))) =>
+    match store::get_chat_by_key(self.db, station, 0, cid) {
+      sql::SqlResult::Ok(Some(r)) => return Some(parse_rec(r))
+      _ => ()
+    }
+    _ => ()
+  }
+  None
+}
+
+/// The `fleet` topic (`views.ts` `#fleet` + `fleet.ts` `fleetView`).
+fn ClientCore::evaluate_fleet_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws_scope = match topic.param("scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  let scope_ok = !self.membership.is_unauthenticated() && !self.membership.is_session_invalidated() && (ws_scope.length() == 0 || self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope))
+  let briefs = self.briefs_or_overview_fallback(ws_scope, scope_ok)
+  let raw_now = self.rt.now()
+  let offset = self.utc_offset_min
+  let (sources, max_day_ms) = self.collect_usage_sources(ws_scope, briefs, scope_ok, scope_ok, online_only_values=true)
+  let now_ms = match max_day_ms {
+    Some(dms) => if raw_now < 946684800000L { dms } else { raw_now }
+    None => raw_now
+  }
+  let ws_doc = if scope_ok { self.workspace_doc_json(ws_scope) } else { base_codec::Json::Null }
+  let members = present::cj_arr(ws_doc, "members")
+  let me = self.viewer_me_json()
+  let usage = present::usage_view(
+    sources,
+    7,
+    now_ms,
+    offset,
+    me,
+    members,
+    pick=present::UsagePick::{ split: None, only: None, day: None, all: true, prices: false },
+    accounts=[],
+    lang=self.lang,
+  )
+  if present::cj_true(usage, "detailsPreparing") {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  let profiles = if scope_ok {
+    match views::profiles_overview_items(
+      self.db,
+      ws_scope,
+      present::fm_served,
+      allow_station=Some(fn(st : String) -> Bool { scope_ok && self.can_read_station_key(st, "chats:" + st) }),
+      lang=self.lang,
+    ) {
+      sql::SqlResult::Ok(items) => items
+      sql::SqlResult::Err(_) => []
+    }
+  } else {
+    []
+  }
+  let (_, today_from) = usage_day_of(now_ms, offset)
+  let today_to = today_from + 86400000L
+  let synthetic_clock = raw_now < 946684800000L
+  let fleet_stations : Array[present::FleetStation] = []
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    let st = b.address
+    let st_ok = scope_ok && self.can_read_station_key(st, "chats:" + st)
+    let running_ids : Array[String] = []
+    let mut had_today = false
+    let archived_days : Array[(Int64, Int)] = []
+    if st_ok {
+      match self.db.all(views::sql_fleet_running(), params=[base_codec::json_str(st)]) {
+        sql::SqlResult::Ok(rrows) => {
+          for r_i in 0..<rrows.length() {
+            let cid = sql::col_text(rrows[r_i], 0)
+            if cid.length() > 0 {
+              running_ids.push(cid)
+            }
+          }
+        }
+        _ => ()
+      }
+      let active_from = if synthetic_clock { 1L } else { today_from }
+      match self.db.all(views::sql_fleet_active_today(), params=[base_codec::json_str(st), base_codec::json_int64(active_from), base_codec::json_int64(today_to)]) {
+        sql::SqlResult::Ok(trows) => if trows.length() > 0 { had_today = true }
+        _ => ()
+      }
+      let arch_from = if synthetic_clock { 1L } else { today_from - 8L * 86400000L }
+      let off_ms = offset.to_int64() * 60000L
+      match self.db.all(
+        views::sql_fleet_archived_days(),
+        params=[base_codec::json_str(st), base_codec::json_int64(off_ms), base_codec::json_int64(86400000L), base_codec::json_int64(arch_from)],
+      ) {
+        sql::SqlResult::Ok(arows) => {
+          for r_i in 0..<arows.length() {
+            let row = arows[r_i]
+            match sql::col_opt_int64(row, 0) {
+              Some(day_idx) => {
+                let cnt = sql::col_int(row, 1)
+                if cnt > 0 {
+                  let raw_at = day_idx * 86400000L - off_ms + 43200000L
+                  let eff_at = if synthetic_clock && raw_at < 946684800000L { now_ms } else { raw_at }
+                  archived_days.push((eff_at, cnt))
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    let (st_jobs, _) = if st_ok { self.jobs_for_station(st) } else { ([], false) }
+    let mut runs : Array[base_codec::Json] = []
+    let mut calls : Array[base_codec::Json] = []
+    if st_ok {
+      match store::get_station_doc(self.db, st, kind="usage") {
+        sql::SqlResult::Ok(Some(urow)) => {
+          let udoc = cctu_parse_or_null(urow.json)
+          calls = present::cj_arr(udoc, "rows")
+          for rr in present::cj_arr(udoc, "remoteRuns") {
+            if present::cj_num(rr, "at").is_some() && present::cj_string(rr, "session").is_some() {
+              runs.push(rr)
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    fleet_stations.push(present::FleetStation::{
+      station: st,
+      online: b.online,
+      today: had_today,
+      running: running_ids,
+      chat_of: fn(sess : String) -> Option[String] {
+        match self.chat_of_job_row(st, sess) {
+          Some((cid, _, _, _)) => Some(cid)
+          None => None
+        }
+      },
+      archived: archived_days,
+      jobs: st_jobs,
+      runs: runs,
+      calls: calls,
+    })
+  }
+  let res = present::fleet_view(fleet_stations, profiles, Some(usage), now_ms=now_ms, offset_min=offset, lang=self.lang)
+  Some(protocol::CoreEvent::Value(id, res, None))
+}
+
+/// The `usage` topic (`views.ts` `#usage` + `usage.ts` + `usage-summary.ts`).
+fn ClientCore::evaluate_usage_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws_scope = match topic.param("scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  let days = match topic.param("days") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => 7
+  }
+  let split = match topic.param("split") {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+  let only = topic.param("only")
+  let day = match topic.param("day") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let show_all = match topic.param("all") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+  let want_prices = match topic.param("prices") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+  let scope_ok = !self.membership.is_unauthenticated() && !self.membership.is_session_invalidated() && (ws_scope.length() == 0 || self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope))
+  let ws_doc_ok = ws_scope.length() > 0 && self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope)
+  let briefs = self.briefs_or_overview_fallback(ws_scope, scope_ok)
+  let raw_now = self.rt.now()
+  let offset = self.utc_offset_min
+  let (sources, max_day_ms) = self.collect_usage_sources(ws_scope, briefs, scope_ok, ws_doc_ok)
+  let now_ms = match max_day_ms {
+    Some(dms) => if raw_now < 946684800000L { dms } else { raw_now }
+    None => raw_now
+  }
+  if want_prices {
+    let pv = present::usage_prices_view(sources, days, now_ms, offset, self.lang)
+    return Some(protocol::CoreEvent::Value(id, pv, None))
+  }
+  let ws_doc = if ws_doc_ok { self.workspace_doc_json(ws_scope) } else { base_codec::Json::Null }
+  let members = present::cj_arr(ws_doc, "members")
+  let ws_name = present::cj_string(ws_doc, "name").unwrap_or("")
+  let accounts = if scope_ok {
+    match views::profiles_overview_items(
+      self.db,
+      ws_scope,
+      present::fm_served,
+      allow_station=Some(fn(st : String) -> Bool { scope_ok && self.can_read_station_key(st, "chats:" + st) }),
+      lang=self.lang,
+    ) {
+      sql::SqlResult::Ok(items) => items
+      sql::SqlResult::Err(_) => []
+    }
+  } else {
+    []
+  }
+  let base_view = present::usage_view(
+    sources,
+    days,
+    now_ms,
+    offset,
+    self.viewer_me_json(),
+    members,
+    pick=present::UsagePick::{ split, only, day, all: show_all, prices: false },
+    accounts=accounts,
+    lang=self.lang,
+  )
+  let summary_opt = present::usage_summary(sources, now_ms, offset, ws_name, lang=self.lang, brand_origin=self.cloud_origin)
+  let combined = match summary_opt {
+    Some(sum_j) => present::cj_with(base_view, "summary", sum_j)
+    None => base_view
+  }
+  Some(protocol::CoreEvent::Value(id, combined, None))
+}
+
+/// The `usageWorkload` topic.
+fn ClientCore::evaluate_usage_workload_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws_scope = match topic.param("scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  let days = match topic.param("days") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => 7
+  }
+  let day_opt = match topic.param("day") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let st_opt = match topic.param("station") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let scope_ok = !self.membership.is_unauthenticated() && !self.membership.is_session_invalidated() && (ws_scope.length() == 0 || self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope))
+  let briefs = self.briefs_or_overview_fallback(ws_scope, scope_ok)
+  let now_ms = self.rt.now()
+  let win = views::workload_window(days, day_opt, now_ms, self.utc_offset_min)
+  if self.live && scope_ok {
+    for i in 0..<briefs.length() {
+      let b = briefs[i]
+      if b.online && self.can_read_station_key(b.address, "chats:" + b.address) {
+        if self.get_station_workload(b.address, win.from_ms, win.to_ms, win.step_ms).is_none() {
+          self.fetch_station_workload(b.address, win.from_ms, win.to_ms, win.step_ms, false)
+        }
+      }
+    }
+  }
+  match views::project_usage_workload(
+    self.db,
+    ws_scope,
+    briefs,
+    now_ms,
+    utc_offset_min=self.utc_offset_min,
+    lang=self.lang,
+    days_asked=days,
+    day_opt=day_opt,
+    station_opt=st_opt,
+    mem_lookup=Some(fn(st : String, f_ms : Int64, t_ms : Int64, s_ms : Int) -> Option[base_codec::Json] {
+      self.get_station_workload(st, f_ms, t_ms, s_ms)
+    }),
+    allow_station=Some(fn(st : String) -> Bool { scope_ok && self.can_read_station_key(st, "chats:" + st) }),
+  ) {
+    sql::SqlResult::Ok(j) => Some(protocol::CoreEvent::Value(id, j, None))
+    sql::SqlResult::Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+}
+
+/// The `agentRates` topic (`views.ts` `#agentRates` + `agent-rates.ts`).
+fn ClientCore::evaluate_agent_rates_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws_scope = match topic.param("scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  let scope_ok = !self.membership.is_unauthenticated() && !self.membership.is_session_invalidated() && (ws_scope.length() == 0 || self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope))
+  let briefs = self.briefs_or_overview_fallback(ws_scope, scope_ok)
+  let sources : Array[present::RateSource] = []
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    let addr = b.address
+    let sname = if b.name.length() > 0 { b.name } else { addr }
+    let rate_doc = if !b.online {
+      base_codec::json_obj([("online", base_codec::json_bool(false)), ("supported", base_codec::json_bool(false)), ("items", base_codec::json_arr([]))])
+    } else {
+      match store::get_station_doc(self.db, addr, kind="rates") {
+        sql::SqlResult::Ok(Some(row)) => {
+          let doc = cctu_parse_or_null(row.json)
+          if present::cj_is_obj(doc) {
+            let with_on = if base_codec::json_get(doc, "online").is_some() { doc } else { present::cj_with(doc, "online", base_codec::json_bool(true)) }
+            if base_codec::json_get(with_on, "supported").is_some() { with_on } else { present::cj_with(with_on, "supported", base_codec::json_bool(true)) }
+          } else {
+            base_codec::Json::Null
+          }
+        }
+        _ => base_codec::Json::Null
+      }
+    }
+    sources.push(present::RateSource::{
+      address: addr,
+      name: sname,
+      value: rate_doc,
+      named: fn(key : String) -> (Option[String], Option[String], Option[String]) {
+        let mut title_opt : Option[String] = None
+        let mut model_opt : Option[String] = None
+        let mut chat_opt : Option[String] = None
+        match rate_doc {
+          base_codec::Json::Obj(_) => {
+            for it in present::cj_arr(rate_doc, "items") {
+              if present::cj_string(it, "key") == Some(key) {
+                title_opt = present::cj_string(it, "title")
+                model_opt = present::cj_string(it, "model")
+                chat_opt = present::cj_string(it, "chat")
+                break
+              }
+            }
+          }
+          _ => ()
+        }
+        match self.chat_of_job_row(addr, key) {
+          Some((cid, ctitle, _, _)) => {
+            if chat_opt.is_none() {
+              chat_opt = Some(cid)
+            }
+            if title_opt.is_none() {
+              title_opt = ctitle
+            }
+          }
+          None => ()
+        }
+        (title_opt, model_opt, chat_opt)
+      },
+    })
+  }
+  Some(protocol::CoreEvent::Value(id, present::agent_rates(sources, self.lang), None))
+}
+
+/// The `chatJobs` topic.
+fn ClientCore::evaluate_chat_jobs_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let st = match topic.param("station") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { s } else { self.station }
+    _ => self.station
+  }
+  let mut th_opt : Option[Int] = match topic.param("thread") {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+  let mut sess_opt : Option[String] = match topic.param("session") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => match topic.param("key") {
+      Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+      _ => None
+    }
+  }
+  if th_opt.is_none() && sess_opt.is_none() {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  let summary_flag = match topic.param("summary") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+  match (th_opt, sess_opt) {
+    (None, Some(key)) if key.starts_with("new:") => {
+      if !self.can_read_station(st) {
+        return Some(protocol::CoreEvent::Waiting(id))
+      }
+      match self.local_outbox.pending_of(key) {
+        Some(o) => {
+          if self.membership.canonicalize(o.station, fallback_ws=self.workspace) != self.membership.canonicalize(st, fallback_ws=self.workspace) {
+            return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "http_404", message: i18n::tr(self.lang, "core-views.error.no_chat") }))
+          }
+          match o.made {
+            Some((made_sess, made_th)) => {
+              th_opt = Some(made_th)
+              sess_opt = Some(made_sess)
+            }
+            None => {
+              match self.resolve_made_pending_session(st, key) {
+                Some((made_sess, made_th)) => {
+                  if made_th > 0 { th_opt = Some(made_th) }
+                  sess_opt = Some(made_sess)
+                }
+                None => {
+                  if !self.can_read_station_key(st, "chats:" + st) {
+                    self.ensure_confirmed_station_refresh(st, "chats:" + st)
+                    return Some(protocol::CoreEvent::Waiting(id))
+                  }
+                  match views::project_chat_jobs(
+                    self.db,
+                    st,
+                    -1,
+                    [],
+                    self.rt.now(),
+                    summary=summary_flag,
+                    session=Some(key),
+                    authoritative_jobs=true,
+                    lang=self.lang,
+                  ) {
+                    sql::SqlResult::Ok(j) => return Some(protocol::CoreEvent::Value(id, j, None))
+                    sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+                  }
+                }
+              }
+            }
+          }
+        }
+        None =>
+        match self.resolve_made_pending_session(st, key) {
+          Some((made_sess, made_th)) => {
+            if made_th > 0 { th_opt = Some(made_th) }
+            sess_opt = Some(made_sess)
+          }
+          None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "http_404", message: i18n::tr(self.lang, "core-views.error.no_chat") }))
+        }
+      }
+    }
+    _ => ()
+  }
+  let (final_st, final_th_opt, final_sess_opt) = match self.resolve_consistent_chat_target(st, th_opt, sess_opt) {
+    Ok(t) => t
+    Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "chat_selector_mismatch", message: msg }))
+  }
+  if !self.can_read_station(st) || !self.can_read_station(final_st) {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  let eff_th = match final_th_opt {
+    Some(t) => t
+    None => match final_sess_opt {
+      Some(sk) => match self.lookup_thread_for_session(final_st, sk) {
+        Some(t) => t
+        None => {
+          self.ensure_confirmed_station_refresh(final_st, "chats:" + final_st)
+          return Some(protocol::CoreEvent::Waiting(id))
+        }
+      }
+      None => return Some(protocol::CoreEvent::Waiting(id))
+    }
+  }
+  let chats_ok = self.can_read_station_key(final_st, "chats:" + final_st)
+  let jobs_key = "chatJobs:" + final_st + "/" + eff_th.to_string()
+  let jobs_ok = self.can_read_station_key(final_st, jobs_key)
+  if !chats_ok || !jobs_ok {
+    if !chats_ok {
+      self.ensure_confirmed_station_refresh(final_st, "chats:" + final_st)
+    }
+    if !jobs_ok {
+      self.ensure_confirmed_station_refresh(final_st, jobs_key, thread=Some(eff_th))
+    }
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  let resolved_sess = match final_sess_opt {
+    Some(s) => if s.length() > 0 { Some(s) } else { self.lookup_session_for_thread(final_st, eff_th) }
+    None => self.lookup_session_for_thread(final_st, eff_th)
+  }
+  let (st_jobs, is_auth_jobs) = self.jobs_for_station(final_st)
+  match views::project_chat_jobs(
+    self.db,
+    final_st,
+    eff_th,
+    st_jobs,
+    self.rt.now(),
+    summary=summary_flag,
+    session=resolved_sess,
+    authoritative_jobs=is_auth_jobs,
+    lang=self.lang,
+  ) {
+    sql::SqlResult::Ok(j) => Some(protocol::CoreEvent::Value(id, j, None))
+    sql::SqlResult::Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+}
+
+/// The `longJobs` topic (`views.ts` `#longJobs` + `jobs.ts` `longJobs`).
+fn ClientCore::evaluate_long_jobs_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws_scope = match topic.param("scope") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => self.workspace
+  }
+  let briefs = self.confirmed_station_briefs(ws_scope, key_prefix="jobs:", is_online=self.choose.online)
+  if ws_scope.length() > 0 && self.membership.has_pending_auth_confirm(ws_scope) {
+    self.ensure_confirmed_workspace_stations_refresh(ws_scope, key_prefix="jobs:")
+    if briefs.length() == 0 {
+      return Some(protocol::CoreEvent::Waiting(id))
+    }
+  }
+  let several = briefs.length() > 1
+  let ws_doc = self.workspace_doc_json(ws_scope)
+  let members = present::cj_arr(ws_doc, "members")
+  let multi = members.length() > 1
+  let viewer_em = present::mn_lower(self.viewer_marks.me)
+
+  let named_job = fn(addr : String, j : base_codec::Json) -> base_codec::Json {
+    match base_codec::json_get(j, "chat") {
+      Some(base_codec::Json::Obj(cfs)) => {
+        let _ = cfs
+        if !multi {
+          return j
+        }
+        let cid = present::cj_string(present::cj_at(j, "chat"), "id").unwrap_or("")
+        let mine = match self.chat_of_job_row(addr, cid) {
+          Some((_, _, _, m)) => m
+          None => false
+        }
+        return present::cj_with(j, "mine", base_codec::json_bool(mine))
+      }
+      _ => ()
+    }
+    let sess = present::cj_string(j, "session").unwrap_or("")
+    let found = self.chat_of_job_row(addr, sess)
+    let mine = !multi || (match found { Some((_, _, _, m)) => m; None => false })
+    let mut out = match found {
+      Some((cid, ctitle, arch, _)) =>
+      present::cj_with(
+        j,
+        "chat",
+        base_codec::json_obj([
+          ("id", base_codec::json_str(cid)),
+          ("title", match ctitle { Some(t) => base_codec::json_str(t); None => base_codec::Json::Null }),
+          ("archived", base_codec::json_bool(arch)),
+        ]),
+      )
+      None => j
+    }
+    if !mine {
+      out = present::cj_with(out, "mine", base_codec::json_bool(false))
+    }
+    out
+  }
+
+  let open_list : Array[(String, Option[String], Array[base_codec::Json])] = []
+  let screens_list : Array[present::HeldScreens] = []
+  let terminals_list : Array[present::HeldTerminals] = []
+
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    if !b.online {
+      continue
+    }
+    let addr = b.address
+    let sname_opt = if several { Some(if b.name.length() > 0 { b.name } else { addr }) } else { None }
+    let (raw_jobs, _) = self.jobs_for_station(addr)
+    let decorated_jobs : Array[base_codec::Json] = []
+    for rj in raw_jobs {
+      decorated_jobs.push(named_job(addr, rj))
+    }
+    open_list.push((addr, sname_opt, decorated_jobs))
+
+    let held_sc = self.station_memory_effective_list("screens", addr)
+    screens_list.push(present::HeldScreens::{
+      address: addr,
+      name: sname_opt,
+      screens: held_sc,
+      own: !multi,
+    })
+
+    let held_tm = self.station_memory_effective_list("terminals", addr)
+    let dec_tm : Array[base_codec::Json] = []
+    for item in held_tm {
+      let chat_id = present::cj_string(item, "chat").unwrap_or("")
+      let found_c = if chat_id.length() > 0 { self.chat_of_job_row(addr, chat_id) } else { None }
+      let recorded = present::cj_string(item, "byEmail")
+      let by = present::cj_string(item, "by")
+      let opener : Option[String] = match recorded {
+        Some(r_em) => if r_em.length() > 0 { Some(r_em) } else { None }
+        None => match by {
+          Some(by_s) => if by_s.length() > 0 {
+            let matched_ems : Array[String] = []
+            for m in members {
+              let m_nm = present::cj_string(m, "name").unwrap_or("")
+              let m_em = present::cj_string(m, "email").unwrap_or("")
+              let display = if m_nm.length() > 0 { m_nm } else { m_em }
+              if display == by_s && m_em.length() > 0 {
+                matched_ems.push(m_em)
+              }
+            }
+            if matched_ems.length() == 1 { Some(matched_ems[0]) } else { None }
+          } else {
+            None
+          }
+          None => None
+        }
+      }
+      let mine_tm = members.length() <= 1 || (viewer_em.length() > 0 && match opener { Some(op_em) => present::mn_lower(op_em) == viewer_em; None => false })
+      let mut t_out = present::cj_with(item, "mine", base_codec::json_bool(mine_tm))
+      match found_c {
+        Some((fc_id, fc_title, fc_arch, _)) => {
+          t_out = present::cj_with(
+            t_out,
+            "chatObj",
+            base_codec::json_obj([
+              ("id", base_codec::json_str(fc_id)),
+              ("title", match fc_title { Some(t) => base_codec::json_str(t); None => base_codec::Json::Null }),
+              ("archived", base_codec::json_bool(fc_arch)),
+            ]),
+          )
+        }
+        None => ()
+      }
+      dec_tm.push(t_out)
+    }
+    terminals_list.push(present::HeldTerminals::{
+      address: addr,
+      name: sname_opt,
+      terminals: dec_tm,
+    })
+  }
+
+  let prefs = match store::get_device_prefs(self.db) {
+    sql::SqlResult::Ok(j) => j
+    sql::SqlResult::Err(_) => base_codec::json_obj([])
+  }
+  let bell_on = match base_codec::json_get(present::cj_at(prefs, "badgeKinds"), "services") {
+    Some(base_codec::Json::Bool(false)) => false
+    _ => true
+  }
+  let seen_ids : Array[String] = []
+  match base_codec::json_get(prefs, "jobsSeen") {
+    Some(base_codec::Json::Obj(js_map)) => {
+      for kv in js_map {
+        if kv.0 == ws_scope {
+          match kv.1 {
+            base_codec::Json::Arr(xs) => {
+              for x in xs {
+                match x {
+                  base_codec::Json::Str(s) => seen_ids.push(s)
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let now_ms = self.rt.now()
+  let now_d = now_ms.to_double()
+  match present::long_next(open_list, screens_list, now_d, terminals=terminals_list) {
+    Some(wait_d) => {
+      let delay_ms = if wait_d <= 0.0 { 1L } else if wait_d > 2147483647.0 { 2147483647L } else { wait_d.ceil().to_int64() }
+      self.station_usage.long_jobs_deadlines.set(ws_scope, now_ms + delay_ms)
+    }
+    None => self.station_usage.long_jobs_deadlines.remove(ws_scope)
+  }
+  self.arm_earliest_long_jobs_wake(now_ms, keep_scope=Some(ws_scope))
+
+  let ran_from = fn(sess : String) -> Option[present::JobFrom] {
+    let (owner_st, owner_sess) = match present::remote_owner(sess) {
+      Some(p) => p
+      None => return None
+    }
+    let mut st_name : Option[String] = None
+    for i in 0..<briefs.length() {
+      if briefs[i].address == owner_st {
+        st_name = Some(if briefs[i].name.length() > 0 { briefs[i].name } else { owner_st })
+        break
+      }
+    }
+    let sname = match st_name {
+      Some(sn) => sn
+      None => return None
+    }
+    let row = self.chat_of_job_row(owner_st, owner_sess)
+    let chat_j = match row {
+      Some((cid, ctitle, arch, _)) =>
+      Some(base_codec::json_obj([
+        ("id", base_codec::json_str(cid)),
+        ("title", match ctitle { Some(t) => base_codec::json_str(t); None => base_codec::Json::Null }),
+        ("archived", base_codec::json_bool(arch)),
+        ("station", base_codec::json_str(owner_st)),
+      ]))
+      None => None
+    }
+    let mine = !multi || (match row { Some((_, _, _, m)) => m; None => false })
+    Some(present::JobFrom::{ name: sname, chat: chat_j, mine: Some(mine) })
+  }
+
+  let clock = present::PresentClock::{ now: now_ms, offset_min: self.utc_offset_min, lang: self.lang, origin: self.cloud_origin }
+  let res = present::long_jobs(
+    open_list,
+    clock,
+    from_fn=ran_from,
+    bell_on=bell_on,
+    seen_ids=seen_ids,
+    screens=screens_list,
+    terminals=terminals_list,
+  )
+  Some(protocol::CoreEvent::Value(id, res, None))
+}
+
+fn ClientCore::arm_earliest_long_jobs_wake(self : ClientCore, now_ms : Int64, keep_scope : Option[String] = None) -> Unit {
+  let active_scopes : Array[String] = []
+  match keep_scope {
+    Some(ks) => active_scopes.push(ks)
+    None => ()
+  }
+  for t in self.all_active_topics() {
+    if t.name == "longJobs" {
+      let sc = topic_text(t, "scope")
+      let eff = if sc.length() > 0 { sc } else { self.workspace }
+      if !active_scopes.contains(eff) {
+        active_scopes.push(eff)
+      }
+    }
+  }
+  let mut earliest : Option[Int64] = None
+  for sc in self.station_usage.long_jobs_deadlines.keys() {
+    if !active_scopes.contains(sc) {
+      self.station_usage.long_jobs_deadlines.remove(sc)
+      continue
+    }
+    match self.station_usage.long_jobs_deadlines.get(sc) {
+      Some(target) =>
+      if target <= now_ms {
+        self.station_usage.long_jobs_deadlines.remove(sc)
+      } else {
+        earliest = match earliest {
+          None => Some(target)
+          Some(cur) => if target < cur { Some(target) } else { Some(cur) }
+        }
+      }
+      None => ()
+    }
+  }
+  match earliest {
+    None => {
+      self.station_usage.cancel_long_jobs_wake()
+      self.station_usage.long_jobs_armed_at = 0L
+      self.station_usage.long_jobs_wake_gen += 1L
+    }
+    Some(target) => {
+      if self.station_usage.long_jobs_armed_at == target && self.station_usage.long_jobs_wake_fiber.is_some() && target > now_ms {
+        return
+      }
+      self.station_usage.cancel_long_jobs_wake()
+      self.station_usage.long_jobs_armed_at = target
+      self.station_usage.long_jobs_wake_gen += 1L
+      let gen = self.station_usage.long_jobs_wake_gen
+      let epoch = self.account_epoch
+      let wait = target - now_ms
+      let delay = if wait <= 0L { 1 } else if wait > 2147483647L { 2147483647 } else { wait.to_int() }
+      self.station_usage.long_jobs_wake_fiber = Some(self.rt.fork_quiet_named("longJobs:next", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // timer: earliest `longJobs` deadline across all subscribed workspaces
+        effect::sleep_later_k(delay, true, fn(slept : effect::Exit[Unit]) -> Unit {
+          if slept is effect::Exit::Succeeded(_) &&
+          self.station_usage.long_jobs_wake_gen == gen &&
+          self.account_epoch == epoch {
+            self.station_usage.long_jobs_wake_fiber = None
+            self.station_usage.long_jobs_armed_at = 0L
+            self.device_touch("longJobs")
+            self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "longJobs" })
+            self.arm_earliest_long_jobs_wake(self.rt.now())
+          }
+          done(slept)
+        })
+      }))
+    }
+  }
+}

@@ -1,0 +1,842 @@
+// Windows OS primitives for `updater_sys` (compatible with zig cc x86_64-windows-gnu & MSVC):
+// - Named Mutex cross-process lock (handles abandoned mutexes cleanly)
+// - Durable atomic file writes (`FlushFileBuffers` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`)
+// - Exact Windows OS version via `RtlGetVersion`
+// - Native `WinHTTP` resumable Range HTTPS download (inherits OS proxy & TLS trust store)
+// - `CreateProcessW` with proper Win32 argv quoting & clean `CreateEnvironmentBlock`
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include "updater_sys.h"
+
+#include <windows.h>
+#include <bcrypt.h>
+#include <tlhelp32.h>
+#include <userenv.h>
+#include <winhttp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void win_set_err(char *buf, int64_t cap, const char *msg) {
+  if (!buf || cap <= 0) return;
+  snprintf(buf, (size_t)cap, "%s", msg ? msg : "");
+}
+
+static wchar_t *utf8_to_wide(const char *s) {
+  if (!s) return NULL;
+  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+  if (n <= 0) return NULL;
+  wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+  if (!w) return NULL;
+  if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+    free(w);
+    return NULL;
+  }
+  return w;
+}
+
+static char *wide_to_utf8(const wchar_t *w, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!w) return NULL;
+  int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+  if (n <= 0) return NULL;
+  char *s = (char *)malloc((size_t)n);
+  if (!s) return NULL;
+  if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
+    free(s);
+    return NULL;
+  }
+  if (out_len) *out_len = (int64_t)(n - 1);
+  return s;
+}
+
+int64_t up_pid(void) {
+  return (int64_t)GetCurrentProcessId();
+}
+
+int64_t up_ppid(void) {
+  DWORD self = GetCurrentProcessId();
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  PROCESSENTRY32W pe;
+  memset(&pe, 0, sizeof pe);
+  pe.dwSize = sizeof pe;
+  int64_t parent = 0;
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      if (pe.th32ProcessID == self) {
+        parent = (int64_t)pe.th32ParentProcessID;
+        break;
+      }
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  return parent;
+}
+
+int64_t up_mono_ms(void) {
+  return (int64_t)GetTickCount64();
+}
+
+void up_sleep_ms(int64_t ms) {
+  if (ms > 0) Sleep((DWORD)ms);
+}
+
+char *up_os_name(int64_t *out_len) {
+  const char *s = "windows";
+  size_t n = strlen(s);
+  char *out = (char *)malloc(n + 1);
+  if (!out) {
+    if (out_len) *out_len = 0;
+    return NULL;
+  }
+  memcpy(out, s, n + 1);
+  if (out_len) *out_len = (int64_t)n;
+  return out;
+}
+
+typedef LONG(WINAPI *rtl_get_version_fn)(PRTL_OSVERSIONINFOW);
+
+char *up_os_version(int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  RTL_OSVERSIONINFOW rovi;
+  memset(&rovi, 0, sizeof rovi);
+  rovi.dwOSVersionInfoSize = sizeof rovi;
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  rtl_get_version_fn fn = ntdll ? (rtl_get_version_fn)(void *)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+  char tmp[64];
+  if (fn && fn(&rovi) == 0) {
+    snprintf(tmp, sizeof tmp, "%lu.%lu.%lu",
+             (unsigned long)rovi.dwMajorVersion,
+             (unsigned long)rovi.dwMinorVersion,
+             (unsigned long)rovi.dwBuildNumber);
+  } else {
+    snprintf(tmp, sizeof tmp, "10.0.0");
+  }
+  size_t n = strlen(tmp);
+  char *out = (char *)malloc(n + 1);
+  if (!out) return NULL;
+  memcpy(out, tmp, n + 1);
+  if (out_len) *out_len = (int64_t)n;
+  return out;
+}
+
+char *up_random_hex(int32_t nbytes, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (nbytes <= 0 || nbytes > 256) return NULL;
+  unsigned char raw[256];
+  if (BCryptGenRandom(NULL, raw, (ULONG)nbytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return NULL;
+  char *hex = (char *)malloc((size_t)nbytes * 2 + 1);
+  if (!hex) return NULL;
+  static const char HEX[] = "0123456789abcdef";
+  for (int32_t i = 0; i < nbytes; i++) {
+    hex[2 * i] = HEX[(raw[i] >> 4) & 0xF];
+    hex[2 * i + 1] = HEX[raw[i] & 0xF];
+  }
+  hex[nbytes * 2] = '\0';
+  if (out_len) *out_len = (int64_t)nbytes * 2;
+  return hex;
+}
+
+// Hash lock_path into a safe Windows Local\ Named Mutex identifier (FNV-1a 64-bit).
+static void mutex_name_for_path(const char *path, wchar_t out[128]) {
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 1099511628211ULL;
+  for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+    unsigned char c = (*p >= 'A' && *p <= 'Z') ? (unsigned char)(*p + 32) : *p;
+    if (c == '/') c = '\\';
+    h1 = (h1 ^ c) * 1099511628211ULL;
+    h2 = (h2 ^ (uint64_t)(c + 17)) * 14695981039346656037ULL;
+  }
+  _snwprintf(out, 128, L"Local\\stillfail-updater-%016llx%016llx",
+             (unsigned long long)h1, (unsigned long long)h2);
+}
+
+int64_t up_lock_try(const char *lock_path) {
+  if (!lock_path || !*lock_path) return -1;
+  wchar_t mname[128];
+  mutex_name_for_path(lock_path, mname);
+  HANDLE h = CreateMutexW(NULL, FALSE, mname);
+  if (!h) return -1;
+  DWORD w = WaitForSingleObject(h, 0);
+  if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+    return (int64_t)(uintptr_t)h;
+  }
+  CloseHandle(h);
+  return 0; // busy
+}
+
+int32_t up_lock_release(int64_t handle) {
+  if (handle <= 0) return -1;
+  HANDLE h = (HANDLE)(uintptr_t)handle;
+  ReleaseMutex(h);
+  CloseHandle(h);
+  return 0;
+}
+
+int32_t up_exists(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return 0;
+  DWORD a = GetFileAttributesW(w);
+  free(w);
+  return a != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+}
+
+int32_t up_is_dir(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return 0;
+  DWORD a = GetFileAttributesW(w);
+  free(w);
+  return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+
+int32_t up_is_exec(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return 0;
+  DWORD a = GetFileAttributesW(w);
+  free(w);
+  return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+
+int32_t up_is_writable_dir(const char *dir_path) {
+  return up_is_dir(dir_path);
+}
+
+int64_t up_file_size(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return -1;
+  WIN32_FILE_ATTRIBUTE_DATA fa;
+  int ok = GetFileAttributesExW(w, GetFileExInfoStandard, &fa) && !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+  free(w);
+  if (!ok) return -1;
+  return (int64_t)(((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
+}
+
+int32_t up_mkdir_p(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return -1;
+  size_t len = wcslen(w);
+  for (size_t i = 0; i <= len; i++) {
+    if (w[i] == L'/' || w[i] == L'\\' || w[i] == L'\0') {
+      if (i == 2 && w[1] == L':') continue; // skip drive root "C:"
+      wchar_t saved = w[i];
+      w[i] = L'\0';
+      if (w[0] != L'\0') {
+        if (!CreateDirectoryW(w, NULL)) {
+          DWORD e = GetLastError();
+          if (e != ERROR_ALREADY_EXISTS && e != ERROR_ACCESS_DENIED) {
+            free(w);
+            return -1;
+          }
+        }
+      }
+      w[i] = saved;
+    }
+  }
+  free(w);
+  return 0;
+}
+
+static int remove_tree_w(const wchar_t *dir) {
+  DWORD attr = GetFileAttributesW(dir);
+  if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+  if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(dir, attr & ~FILE_ATTRIBUTE_READONLY);
+    return DeleteFileW(dir) ? 0 : -1;
+  }
+  if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+    return RemoveDirectoryW(dir) ? 0 : -1;
+  }
+  size_t dlen = wcslen(dir);
+  wchar_t *pat = (wchar_t *)malloc((dlen + 4) * sizeof(wchar_t));
+  if (!pat) return -1;
+  _snwprintf(pat, dlen + 4, L"%ls\\*", dir);
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pat, &fd);
+  free(pat);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+      size_t nlen = wcslen(fd.cFileName);
+      wchar_t *child = (wchar_t *)malloc((dlen + nlen + 2) * sizeof(wchar_t));
+      if (!child) continue;
+      _snwprintf(child, dlen + nlen + 2, L"%ls\\%ls", dir, fd.cFileName);
+      (void)remove_tree_w(child);
+      free(child);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  return RemoveDirectoryW(dir) ? 0 : -1;
+}
+
+int32_t up_rm_rf(const char *path) {
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return -1;
+  int rc = remove_tree_w(w);
+  free(w);
+  return rc;
+}
+
+int32_t up_rename(const char *src, const char *dst) {
+  wchar_t *ws = utf8_to_wide(src);
+  wchar_t *wd = utf8_to_wide(dst);
+  if (!ws || !wd) {
+    free(ws); free(wd);
+    return -1;
+  }
+  BOOL ok = MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  free(ws);
+  free(wd);
+  return ok ? 0 : -1;
+}
+
+char *up_read_file(const char *path, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) return NULL;
+  HANDLE f = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  free(w);
+  if (f == INVALID_HANDLE_VALUE) return NULL;
+  LARGE_INTEGER sz;
+  if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0) {
+    CloseHandle(f);
+    return NULL;
+  }
+  size_t n = (size_t)sz.QuadPart;
+  char *buf = (char *)malloc(n + 1);
+  if (!buf) {
+    CloseHandle(f);
+    return NULL;
+  }
+  size_t got = 0;
+  while (got < n) {
+    DWORD chunk = (DWORD)((n - got) > (1u << 24) ? (1u << 24) : (n - got));
+    DWORD rd = 0;
+    if (!ReadFile(f, buf + got, chunk, &rd, NULL) || rd == 0) break;
+    got += rd;
+  }
+  CloseHandle(f);
+  if (got != n) {
+    free(buf);
+    return NULL;
+  }
+  buf[n] = '\0';
+  if (out_len) *out_len = (int64_t)n;
+  return buf;
+}
+
+int32_t up_write_file_atomic(const char *path, const char *data, int64_t len) {
+  if (!path || !*path || len < 0 || (len > 0 && !data)) return -1;
+  // Ensure parent dir exists
+  const char *sl = strrchr(path, '/');
+  const char *bs = strrchr(path, '\\');
+  const char *sep = (bs && (!sl || bs > sl)) ? bs : sl;
+  if (sep && sep > path) {
+    size_t dn = (size_t)(sep - path);
+    char *dir = (char *)malloc(dn + 1);
+    if (dir) {
+      memcpy(dir, path, dn);
+      dir[dn] = '\0';
+      (void)up_mkdir_p(dir);
+      free(dir);
+    }
+  }
+  size_t plen = strlen(path);
+  char *tmp8 = (char *)malloc(plen + 64);
+  if (!tmp8) return -1;
+  snprintf(tmp8, plen + 64, "%s.tmp.%lu.%llu", path,
+           (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+  wchar_t *wtmp = utf8_to_wide(tmp8);
+  wchar_t *wdst = utf8_to_wide(path);
+  free(tmp8);
+  if (!wtmp || !wdst) {
+    free(wtmp); free(wdst);
+    return -1;
+  }
+  HANDLE f = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (f == INVALID_HANDLE_VALUE) {
+    free(wtmp); free(wdst);
+    return -1;
+  }
+  int64_t put = 0;
+  int ok = 1;
+  while (put < len) {
+    DWORD chunk = (DWORD)((len - put) > (1u << 24) ? (1u << 24) : (len - put));
+    DWORD wr = 0;
+    if (!WriteFile(f, data + put, chunk, &wr, NULL) || wr != chunk) {
+      ok = 0;
+      break;
+    }
+    put += wr;
+  }
+  if (ok) ok = FlushFileBuffers(f) ? 1 : 0;
+  CloseHandle(f);
+  if (!ok || !MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(wtmp);
+    free(wtmp); free(wdst);
+    return -1;
+  }
+  free(wtmp);
+  free(wdst);
+  return 0;
+}
+
+char *up_list_dir(const char *dir_path, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  wchar_t *wd = utf8_to_wide(dir_path);
+  if (!wd) return NULL;
+  size_t dlen = wcslen(wd);
+  wchar_t *pat = (wchar_t *)malloc((dlen + 4) * sizeof(wchar_t));
+  if (!pat) { free(wd); return NULL; }
+  _snwprintf(pat, dlen + 4, L"%ls\\*", wd);
+  free(wd);
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pat, &fd);
+  free(pat);
+  if (h == INVALID_HANDLE_VALUE) return NULL;
+  size_t cap = 256, used = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf) { FindClose(h); return NULL; }
+  do {
+    if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+    int64_t ulen = 0;
+    char *u = wide_to_utf8(fd.cFileName, &ulen);
+    if (!u) continue;
+    size_t need = (size_t)ulen + 1;
+    if (used + need > cap) {
+      size_t nc = cap * 2;
+      while (nc < used + need) nc *= 2;
+      char *nb = (char *)realloc(buf, nc);
+      if (!nb) { free(u); free(buf); FindClose(h); return NULL; }
+      buf = nb;
+      cap = nc;
+    }
+    memcpy(buf + used, u, need);
+    used += need;
+    free(u);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  if (out_len) *out_len = (int64_t)used;
+  return buf;
+}
+
+int32_t up_pid_alive(int64_t pid) {
+  if (pid <= 0) return 0;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+  if (!h) return 0;
+  DWORD code = 0;
+  int alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) ? 1 : 0;
+  CloseHandle(h);
+  return alive;
+}
+
+int32_t up_wait_pid_gone(int64_t pid, int64_t timeout_ms) {
+  if (pid <= 0) return 1;
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+  if (!h) return 1;
+  DWORD w = WaitForSingleObject(h, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+  CloseHandle(h);
+  return w == WAIT_OBJECT_0 ? 1 : 0;
+}
+
+int32_t up_terminate_pid(int64_t pid, int64_t grace_ms) {
+  (void)grace_ms;
+  if (pid <= 0) return 1;
+  HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+  if (!h) return up_pid_alive(pid) == 0 ? 1 : 0;
+  DWORD code = 0;
+  if (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE) {
+    TerminateProcess(h, 1);
+    WaitForSingleObject(h, 5000);
+  }
+  DWORD w = WaitForSingleObject(h, 100);
+  CloseHandle(h);
+  return w == WAIT_OBJECT_0 ? 1 : (up_pid_alive(pid) == 0 ? 1 : 0);
+}
+
+static wchar_t *build_win_cmdline(const char *program, const char *argv_nul, int64_t argv_len) {
+  // Build properly quoted Windows command line from NUL-separated UTF-8 argv.
+  size_t cap = 512, used = 0;
+  wchar_t *cmd = (wchar_t *)malloc(cap * sizeof(wchar_t));
+  if (!cmd) return NULL;
+  int count = 0;
+  if (argv_nul && argv_len > 0) {
+    for (int64_t i = 0; i < argv_len; i++) if (argv_nul[i] == '\0') count++;
+  }
+  const char *fallback[1] = {program};
+  int n = count > 0 ? count : 1;
+  int64_t pos = 0;
+  for (int idx = 0; idx < n; idx++) {
+    const char *arg8 = count > 0 ? (argv_nul + pos) : fallback[0];
+    if (count > 0) {
+      while (pos < argv_len && argv_nul[pos] != '\0') pos++;
+      pos++;
+    }
+    wchar_t *w = utf8_to_wide(arg8);
+    if (!w) continue;
+    size_t wl = wcslen(w);
+    if (used + wl * 2 + 8 > cap) {
+      size_t nc = (used + wl * 2 + 8) * 2;
+      wchar_t *nb = (wchar_t *)realloc(cmd, nc * sizeof(wchar_t));
+      if (!nb) { free(w); free(cmd); return NULL; }
+      cmd = nb;
+      cap = nc;
+    }
+    if (idx > 0) cmd[used++] = L' ';
+    cmd[used++] = L'"';
+    // MSVC CommandLineToArgvW rules: backslashes are literal unless followed by `"` or end-of-arg closing `"`.
+    size_t k = 0;
+    while (k < wl) {
+      size_t bs = 0;
+      while (k < wl && w[k] == L'\\') { bs++; k++; }
+      if (k == wl) {
+        for (size_t b = 0; b < bs * 2; b++) cmd[used++] = L'\\';
+      } else if (w[k] == L'"') {
+        for (size_t b = 0; b < bs * 2 + 1; b++) cmd[used++] = L'\\';
+        cmd[used++] = L'"';
+        k++;
+      } else {
+        for (size_t b = 0; b < bs; b++) cmd[used++] = L'\\';
+        cmd[used++] = w[k++];
+      }
+    }
+    cmd[used++] = L'"';
+    free(w);
+  }
+  cmd[used] = L'\0';
+  return cmd;
+}
+
+static int win_spawn_impl(
+    const char *program,
+    const char *argv_nul,
+    int64_t argv_len,
+    const char *cwd,
+    DWORD extra_flags,
+    BOOL inherit_handles,
+    PROCESS_INFORMATION *pi_out,
+    char *err_buf,
+    int64_t err_cap) {
+  wchar_t *wprog = utf8_to_wide(program);
+  wchar_t *wcmd = build_win_cmdline(program, argv_nul, argv_len);
+  wchar_t *wcwd = (cwd && *cwd) ? utf8_to_wide(cwd) : NULL;
+  if (!wprog || !wcmd) {
+    free(wprog); free(wcmd); free(wcwd);
+    win_set_err(err_buf, err_cap, "invalid spawn arguments");
+    return -1;
+  }
+  void *env = NULL;
+  HANDLE tok = NULL;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &tok)) {
+    if (!CreateEnvironmentBlock(&env, tok, TRUE)) env = NULL;
+    CloseHandle(tok);
+  }
+  STARTUPINFOW si;
+  memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  memset(pi_out, 0, sizeof *pi_out);
+  DWORD flags = extra_flags | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
+  // If `program` is a bare command name (e.g. "tar"), prefer System32\<program>.exe to avoid
+  // CWD hijacking, else pass NULL lpApplicationName so CreateProcessW resolves via PATH + .exe.
+  int has_sep = (strchr(program, '\\') != NULL || strchr(program, '/') != NULL);
+  wchar_t sys_app[MAX_PATH * 2];
+  const wchar_t *app_name = NULL;
+  if (has_sep) {
+    app_name = wprog;
+  } else {
+    UINT slen = GetSystemDirectoryW(sys_app, MAX_PATH);
+    if (slen > 0 && slen + wcslen(wprog) + 6 < (sizeof(sys_app) / sizeof(sys_app[0]))) {
+      swprintf(sys_app + slen, (sizeof(sys_app) / sizeof(sys_app[0])) - slen, L"\\%ls.exe", wprog);
+      DWORD attr = GetFileAttributesW(sys_app);
+      if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        app_name = sys_app;
+      }
+    }
+  }
+  BOOL ok = CreateProcessW(app_name, wcmd, NULL, NULL, inherit_handles, flags, env, wcwd, &si, pi_out);
+  DWORD gle = ok ? 0 : GetLastError();
+  if (env) DestroyEnvironmentBlock(env);
+  free(wprog); free(wcmd); free(wcwd);
+  if (!ok) {
+    snprintf(err_buf, (size_t)err_cap, "CreateProcessW failed (%lu)", (unsigned long)gle);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t up_spawn_detached(
+    const char *program,
+    const char *argv_nul,
+    int64_t argv_len,
+    const char *cwd,
+    char *err_buf,
+    int64_t err_cap) {
+  // Preserve redirected stdout/stderr pipes/files (e.g. CLI/E2E harnesses reading `[core] started`)
+  // while keeping normal desktop GUI launches detached with zero console flash.
+  HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD ft = (h_out && h_out != INVALID_HANDLE_VALUE) ? GetFileType(h_out) : FILE_TYPE_UNKNOWN;
+  BOOL inherit = (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK);
+  DWORD flags = inherit ? CREATE_NEW_PROCESS_GROUP : (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+  PROCESS_INFORMATION pi;
+  if (win_spawn_impl(program, argv_nul, argv_len, cwd, flags, inherit, &pi, err_buf, err_cap) != 0) {
+    return -1;
+  }
+  int64_t pid = (int64_t)pi.dwProcessId;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return pid;
+}
+
+int32_t up_spawn_wait(
+    const char *program,
+    const char *argv_nul,
+    int64_t argv_len,
+    const char *cwd,
+    int64_t timeout_ms,
+    int32_t *out_exit_code,
+    char *err_buf,
+    int64_t err_cap) {
+  if (out_exit_code) *out_exit_code = -1;
+  PROCESS_INFORMATION pi;
+  if (win_spawn_impl(program, argv_nul, argv_len, cwd, CREATE_NO_WINDOW, FALSE, &pi, err_buf, err_cap) != 0) {
+    return -1;
+  }
+  DWORD w = WaitForSingleObject(pi.hProcess, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+  int32_t rc = 0;
+  if (w == WAIT_OBJECT_0) {
+    DWORD code = 0;
+    if (GetExitCodeProcess(pi.hProcess, &code) && out_exit_code) *out_exit_code = (int32_t)code;
+  } else {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+    win_set_err(err_buf, err_cap, "child timed out");
+    rc = 1;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return rc;
+}
+
+// ---- Native WinHTTP resumable Range download ----
+
+static int win_download_once(const wchar_t *wurl, const wchar_t *wpart, int64_t expected_size, int *can_retry, char *err_buf, int64_t err_cap) {
+  *can_retry = 0;
+  URL_COMPONENTS uc;
+  memset(&uc, 0, sizeof uc);
+  uc.dwStructSize = sizeof uc;
+  wchar_t host[256], path[2048];
+  uc.lpszHostName = host;
+  uc.dwHostNameLength = 256;
+  uc.lpszUrlPath = path;
+  uc.dwUrlPathLength = 2048;
+  if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) {
+    win_set_err(err_buf, err_cap, "malformed URL");
+    return -1;
+  }
+  WIN32_FILE_ATTRIBUTE_DATA fa;
+  int64_t have = GetFileAttributesExW(wpart, GetFileExInfoStandard, &fa)
+                     ? (int64_t)(((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow)
+                     : 0;
+  if (expected_size > 0 && have > expected_size) {
+    DeleteFileW(wpart);
+    have = 0;
+  }
+  if (expected_size > 0 && have == expected_size) return 0;
+
+  HINTERNET s = WinHttpOpen(L"stillfail-updater/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET c = s ? WinHttpConnect(s, host, uc.nPort, 0) : NULL;
+  HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)
+                  : NULL;
+  int rc = -1;
+  wchar_t range[64] = L"";
+  if (have > 0) _snwprintf(range, 64, L"Range: bytes=%lld-", (long long)have);
+  DWORD status = 0, sn = sizeof status;
+  if (r &&
+      WinHttpSendRequest(r, have > 0 ? range : WINHTTP_NO_ADDITIONAL_HEADERS,
+                         have > 0 ? (DWORD)-1 : 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+      WinHttpReceiveResponse(r, NULL) &&
+      WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                          WINHTTP_HEADER_NAME_BY_INDEX, &status, &sn, WINHTTP_NO_HEADER_INDEX)) {
+    if (status == 416) {
+      // HTTP 416 is only valid if we already hold the exact expected byte count; otherwise wipe stale .part and retry.
+      if (expected_size > 0 && have == expected_size) {
+        rc = 0;
+      } else {
+        DeleteFileW(wpart);
+        *can_retry = 1;
+        snprintf(err_buf, (size_t)err_cap, "HTTP 416 with size %lld != expected %lld",
+                 (long long)have, (long long)expected_size);
+      }
+    } else if (status == 200 || status == 206) {
+      if (status == 200 && have > 0) {
+        DeleteFileW(wpart);
+        have = 0;
+      }
+      HANDLE f = CreateFileW(wpart, FILE_APPEND_DATA, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (f != INVALID_HANDLE_VALUE) {
+        unsigned char *buf = (unsigned char *)malloc(65536);
+        if (buf) {
+          DWORD n = 0;
+          int write_ok = 1;
+          while (WinHttpReadData(r, buf, 65536, &n) && n > 0) {
+            DWORD put = 0;
+            if (!WriteFile(f, buf, n, &put, NULL) || put != n) {
+              write_ok = 0;
+              break;
+            }
+            have += n;
+          }
+          free(buf);
+          FlushFileBuffers(f);
+          CloseHandle(f);
+          if (write_ok && (expected_size <= 0 || have == expected_size)) {
+            rc = 0;
+          } else {
+            *can_retry = 1;
+            snprintf(err_buf, (size_t)err_cap, "downloaded %lld of %lld bytes",
+                     (long long)have, (long long)expected_size);
+          }
+        } else {
+          CloseHandle(f);
+        }
+      }
+    } else {
+      *can_retry = (status >= 500 || status == 408 || status == 429);
+      snprintf(err_buf, (size_t)err_cap, "HTTP %lu", (unsigned long)status);
+    }
+  } else {
+    *can_retry = 1;
+    snprintf(err_buf, (size_t)err_cap, "WinHTTP request failed (%lu)", (unsigned long)GetLastError());
+  }
+  if (r) WinHttpCloseHandle(r);
+  if (c) WinHttpCloseHandle(c);
+  if (s) WinHttpCloseHandle(s);
+  return rc;
+}
+
+int32_t up_http_download(
+    const char *url,
+    const char *dest_path,
+    int64_t expected_size,
+    char *err_buf,
+    int64_t err_cap) {
+  if (!url || !*url || !dest_path || !*dest_path) {
+    win_set_err(err_buf, err_cap, "invalid url or dest_path");
+    return -1;
+  }
+  size_t dlen = strlen(dest_path);
+  char *part8 = (char *)malloc(dlen + 6);
+  if (!part8) return -1;
+  snprintf(part8, dlen + 6, "%s.part", dest_path);
+  wchar_t *wurl = utf8_to_wide(url);
+  wchar_t *wpart = utf8_to_wide(part8);
+  int failures = 0;
+  int rc = -1;
+  for (;;) {
+    int64_t before = up_file_size(part8);
+    int retry = 0;
+    rc = win_download_once(wurl, wpart, expected_size, &retry, err_buf, err_cap);
+    if (rc == 0) break;
+    if (!retry) break;
+    if (up_file_size(part8) > before) failures = 0;
+    if (++failures >= 5) break;
+    up_sleep_ms((int64_t)(1000 << (failures - 1)));
+  }
+  if (rc == 0 && expected_size > 0) {
+    int64_t got = up_file_size(part8);
+    if (got != expected_size) {
+      DeleteFileW(wpart);
+      snprintf(err_buf, (size_t)err_cap, "downloaded size %lld != expected %lld",
+               (long long)got, (long long)expected_size);
+      rc = -1;
+    }
+  }
+  free(wurl);
+  free(wpart);
+  if (rc == 0) {
+    rc = up_rename(part8, dest_path);
+    if (rc != 0) win_set_err(err_buf, err_cap, "failed to move downloaded file into place");
+  }
+  free(part8);
+  return rc;
+}
+
+int32_t up_same_volume(const char *path_a, const char *path_b) {
+  if (!path_a || !path_b) return 0;
+  char da = (path_a[0] >= 'a' && path_a[0] <= 'z') ? (char)(path_a[0] - 32) : path_a[0];
+  char db = (path_b[0] >= 'a' && path_b[0] <= 'z') ? (char)(path_b[0] - 32) : path_b[0];
+  return (path_a[1] == ':' && path_b[1] == ':' && da == db) ? 1 : 0;
+}
+
+int32_t up_atomic_swap(const char *path_a, const char *path_b, char *err_buf, int64_t err_cap) {
+  (void)path_a; (void)path_b;
+  win_set_err(err_buf, err_cap, "Windows uses immutable versioned slots instead of directory swap");
+  return -1;
+}
+
+int32_t up_strip_quarantine(const char *path) { (void)path; return 0; }
+
+char *up_resolve_translocated(const char *bundle_path, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  if (!bundle_path) return NULL;
+  size_t n = strlen(bundle_path);
+  char *out = (char *)malloc(n + 1);
+  if (!out) return NULL;
+  memcpy(out, bundle_path, n + 1);
+  if (out_len) *out_len = (int64_t)n;
+  return out;
+}
+
+int32_t up_mac_verify_bundle(
+    const char *staged_app, const char *target_app, int64_t expected_build,
+    int64_t prev_build, int32_t require_signed, char *err_buf, int64_t err_cap) {
+  (void)staged_app; (void)target_app; (void)expected_build; (void)prev_build; (void)require_signed;
+  win_set_err(err_buf, err_cap, "mac bundle verification is only available on macOS");
+  return -1;
+}
+
+int64_t up_mac_open_app(
+    const char *app_path,
+    const char *nonce,
+    int64_t build,
+    const char *state_dir,
+    int64_t timeout_ms,
+    char *err_buf,
+    int64_t err_cap) {
+  (void)app_path; (void)nonce; (void)build; (void)state_dir; (void)timeout_ms;
+  win_set_err(err_buf, err_cap, "mac open is only available on macOS");
+  return -1;
+}
+
+int32_t up_mac_terminate_bundle(const char *app_path, int64_t grace_ms) {
+  (void)app_path; (void)grace_ms;
+  return 0;
+}
+
+int32_t up_mac_pid_in_bundle(int64_t pid, const char *app_path) {
+  (void)app_path;
+  return up_pid_alive(pid);
+}
+
+int64_t up_mac_bundle_build(const char *app_path) {
+  (void)app_path;
+  return -1;
+}
+
+int32_t up_mac_bundle_running_count(const char *app_path) {
+  (void)app_path;
+  return 0;
+}
+
+#endif // _WIN32

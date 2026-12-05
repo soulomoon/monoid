@@ -94,9 +94,9 @@ export const digest = async (value: string) => b64url(new Uint8Array(await crypt
 export const validSecret = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
 export const validId = (value: unknown): value is string => typeof value === "string" && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value);
 
-/** The Android app's callbacks: the app registers this scheme and host for the Custom Tab to return to. */
-// The beta apps (fail.still.android.beta, fail.still.desktop.beta: 「youdid.wtf」) come back on a scheme of their own.
-export const APP_REDIRECTS = ["stillfail://auth/callback", "stillfail-beta://auth/callback"];
+/** The native app's callbacks: the app registers this scheme and host for the auth session to return to. */
+// The beta apps (fail.still.android.beta, fail.still.desktop.beta: 「youdid.wtf」; monoid.zone) come back on a scheme of their own.
+export const APP_REDIRECTS = ["stillfail://auth/callback", "stillfail-beta://auth/callback", "monoid://auth/callback", "monoid-beta://auth/callback"];
 /**
  * The Android apps' own: each build comes back on its package (apps/mbui WebAuth, its manifest's
  * `${applicationId}://auth`), so the stable, beta and dev apps installed side by side never take each other's.

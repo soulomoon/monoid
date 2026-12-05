@@ -1,0 +1,170 @@
+// The viewer's marks a station told after it was asked to read them (TS sync.ts #retell).
+
+import "base_codec"
+import "sql"
+
+struct SharedMarkChange {
+  kind : String
+  key : String
+  value : Option[String]
+}
+
+fn station_mark_change(name : String, payload : base_codec::Json) -> Option[SharedMarkChange] {
+  if name == "pin" {
+    return match j_opt_str(payload, "session") {
+      Some(key) => {
+        let value = match j_opt_u64(payload, "at") { Some(n) => Some(n.to_string()); None => None }
+        Some(SharedMarkChange::{ kind: "pin", key, value })
+      }
+      None => None
+    }
+  }
+  if name != "read" && name != "hidden" && name != "muted" && name != "kept" && name != "dismiss" {
+    return None
+  }
+  let thread = match j_opt_u64(payload, "thread") { Some(t) => t.to_string(); None => return None }
+  if name == "read" || name == "dismiss" {
+    return match j_opt_u64(payload, "n") {
+      Some(n) => if name == "read" {
+        Some(SharedMarkChange::{ kind: "read", key: thread, value: Some(n.to_string()) })
+      } else {
+        Some(SharedMarkChange::{ kind: "dismissed", key: thread + ":" + n.to_string(), value: Some("1") })
+      }
+      None => None
+    }
+  }
+  match j_opt_bool(payload, name) {
+    Some(on) => Some(SharedMarkChange::{ kind: name, key: thread, value: if on { Some("1") } else { None } })
+    None => None
+  }
+}
+
+fn write_station_mark(b : sql::Burst, station : String, change : SharedMarkChange) -> sql::SqlResult[SharedMarkChange] {
+  if change.kind == "read" {
+    let previous = base_codec::parse_int64_str(read_shared_mark_in_burst(b, station, "read", change.key).unwrap_or("")).unwrap_or(0L)
+    let next = base_codec::parse_int64_str(change.value.unwrap_or("")).unwrap_or(0L)
+    if previous >= next {
+      return sql::SqlResult::Ok(SharedMarkChange::{ kind: change.kind, key: change.key, value: Some(previous.to_string()) })
+    }
+  }
+  match upsert_shared_mark_in_burst(b, station, change.kind, change.key, change.value) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(change)
+  }
+}
+
+/// Each concurrent request gets its own journal. Keep only the last change per mark, and the furthest read.
+fn remember_station_marks(read : Map[String, SharedMarkChange], changes : Array[SharedMarkChange]) -> Unit {
+  for change in changes {
+    let key = change.kind + ":" + change.key
+    if change.kind == "read" {
+      match read.get(key) {
+        Some(prev) if base_codec::parse_int64_str(prev.value.unwrap_or("")).unwrap_or(0L) >= base_codec::parse_int64_str(change.value.unwrap_or("")).unwrap_or(0L) => continue
+        _ => ()
+      }
+    }
+    read.set(key, change)
+  }
+}
+
+/// TS marksOf requires a read or pin object. Optional collections are checked before any SQLite write.
+fn valid_station_marks(payload : base_codec::Json) -> Bool {
+  if !(shared_field(payload, "reads") is base_codec::Json::Obj(_)) && !(shared_field(payload, "pins") is base_codec::Json::Obj(_)) {
+    return false
+  }
+  for key in ["reads", "pins"] {
+    match base_codec::json_get(payload, key) {
+      Some(base_codec::Json::Obj(fields)) => {
+        for field in fields {
+          if !(field.1 is base_codec::Json::Num(_, _)) { return false }
+        }
+      }
+      Some(_) => return false
+      None => ()
+    }
+  }
+  for key in ["kept", "hidden", "muted", "dismissed", "selves"] {
+    match base_codec::json_get(payload, key) {
+      Some(base_codec::Json::Arr(items)) => {
+        let text = key == "dismissed" || key == "selves"
+        for item in items {
+          if text && !(item is base_codec::Json::Str(_)) { return false }
+          if !text && !(item is base_codec::Json::Num(_, _)) { return false }
+        }
+      }
+      Some(_) => return false
+      None => ()
+    }
+  }
+  true
+}
+
+/// Fold the journal onto the HTTP answer before it enters the transaction. The same effective marks reach SQLite and
+/// the viewer's in-memory overlays, including explicit removals from the station's older answer.
+fn retell_station_marks(payload : base_codec::Json, journal : Map[String, SharedMarkChange]) -> base_codec::Json {
+  if journal.length() == 0 { return payload }
+  let mut out = payload
+  for kind in ["read", "pin", "hidden", "muted", "kept", "dismissed"] {
+    let edits : Map[String, SharedMarkChange] = Map::new()
+    for key in journal.keys() {
+      match journal.get(key) {
+        Some(change) if change.kind == kind => edits.set(change.key, change)
+        _ => ()
+      }
+    }
+    if edits.length() == 0 { continue }
+    if kind == "read" || kind == "pin" {
+      let field = if kind == "read" { "reads" } else { "pins" }
+      let items : Array[(String, base_codec::Json)] = []
+      let patched_reads : Map[String, Int64] = Map::new()
+      let previous = match shared_field(out, field) {
+        base_codec::Json::Obj(fields) => fields
+        _ => []
+      }
+      for item in previous {
+        if edits.get(item.0).is_none() {
+          items.push(item)
+        } else if kind == "read" {
+          match item.1 {
+            base_codec::Json::Num(n, repr) => patched_reads.set(item.0, base_codec::parse_int64_str(repr).unwrap_or(n.to_int64()))
+            _ => ()
+          }
+        }
+      }
+      for key in edits.keys() {
+        match edits.get(key) {
+          Some(change) => match change.value {
+            Some(v) => {
+              let n = base_codec::parse_int64_str(v).unwrap_or(0L)
+              let old = patched_reads.get(key).unwrap_or(0L)
+              items.push((key, base_codec::json_int64(if kind == "read" && old > n { old } else { n })))
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+      out = j_set_field(out, field, base_codec::json_obj(items))
+    } else {
+      let items : Array[base_codec::Json] = []
+      for item in shared_items(out, kind) {
+        let key = match item {
+          base_codec::Json::Str(s) => s
+          base_codec::Json::Num(n, _) => n.to_int64().to_string()
+          _ => ""
+        }
+        if edits.get(key).is_none() { items.push(item) }
+      }
+      for key in edits.keys() {
+        match edits.get(key) {
+          Some(change) if change.value.is_some() => items.push(if kind == "dismissed" { base_codec::json_str(key) } else {
+            base_codec::json_int64(base_codec::parse_int64_str(key).unwrap_or(0L))
+          })
+          _ => ()
+        }
+      }
+      out = j_set_field(out, kind, base_codec::json_arr(items))
+    }
+  }
+  out
+}

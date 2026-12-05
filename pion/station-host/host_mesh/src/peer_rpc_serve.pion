@@ -1,0 +1,388 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "mesh_door"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+fn Plane::accepted(self : Plane,handle : Int64,now : Int64,secs : Int64) -> Unit {
+  let n=self.net
+  let id=self.conn_value(handle,"remoteId")
+  let alpn=self.conn_value(handle,"alpn")
+  if alpn==hex_of(station_mesh::ALPN) || alpn==station_mesh::ALPN { self.member_accepted(handle,id); return }
+  if alpn==hex_of(station_mesh::ENROLLMENT_ALPN) || alpn==station_mesh::ENROLLMENT_ALPN { self.enroll_accepted(handle,id,now); return }
+  // (bound as Node binds, so the launcher's front keeps one endpoint for both engines: what Node alone serves is closed)
+  if unserved_alpn(alpn) { let _=self.issue(mesh_door::direct_conn_close(handle,1,"not served by this station")); return }
+  let is_peer_http=alpn==hex_of(station_mesh::PEER_HTTP_ALPN) || alpn==station_mesh::PEER_HTTP_ALPN
+  let mut allowed=false
+  if is_peer_http {
+    for m in self.client.store.memberships(secs.to_double()) {
+      if eligible_peer_http(self.client.store,m.workspace,id,secs).is_some() { allowed=true; break }
+    }
+  } else {
+    for m in self.client.store.full_memberships(secs.to_double()) {
+      if eligible(self.client.store,m.workspace,id,secs).is_some() || rig_peer(self.client.store,m.workspace,id,secs).is_some() { allowed=true; break }
+    }
+    if !allowed {
+      for m in self.client.store.memberships(secs.to_double()) {
+        if eligible_rig_peer(self.client.store,m.workspace,id,secs).is_some() || bootstrap_rig_peer(self.client.store,m.workspace,id,secs) { allowed=true; break }
+      }
+    }
+    if !allowed { allowed=peer_has_off_eligible(self.client.store,self.client.key.id,id) }
+  }
+  let outsider=!allowed && !is_peer_http && n.outsiders()<MAX_OUTSIDERS
+  if (!allowed && !outsider) || (!is_peer_http && !n.below_capacity(id,None)) {
+    let _=self.issue(mesh_door::direct_conn_close(handle,1,"peer unavailable"))
+    return
+  }
+  if is_peer_http { self.serve_forwarded(handle,id,now); return }
+  let q=exchange_for(id,"",Bytes::new(0),None,None,None,handle,AcceptStream,now+ANSWER_MS)
+  q.outsider=outsider
+  self.exchange(q,AcceptStream,mesh_door::direct_conn_accept_bi(handle))
+}
+
+fn hex_of(s : String) -> String {
+  let digits="0123456789abcdef"
+  let sb=StringBuilder::new()
+  let b=s.to_bytes()
+  for i in 0..<b.length() { let v=b[i].to_int()&255; sb.write_string(digits.slice(v>>4,(v>>4)+1)); sb.write_string(digits.slice(v&15,(v&15)+1)) }
+  sb.to_string()
+}
+
+fn Plane::mesh_completed(self : Plane,w : World,d : host_shim::ShellDone,now : Int64,secs : Int64) -> Bool {
+  self.peer_completed(d,now,secs) || self.relay_sample_done(d,now) || self.relay_completed(d,now) || self.member_completed(w,d,now,secs) || self.gate_completed(d,now,secs) || self.forward_completed(d,now,secs)
+}
+
+fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs : Int64) -> Bool {
+  let n=self.net
+  let value=decoded(d.json)
+  let handle=read_handle(value)
+  if take_late(n.bind_late,d.id) {
+    match late_bind(n.endpoint,n.binding,handle,self.front.is_some()) {
+      LateTaken => n.binding=d.id
+      LateDropped => return true
+      LateClosed => { let _=self.issue(mesh_door::direct_iroh_close(handle)); return true }
+    }
+  }
+  if n.binding!=0L && d.id==n.binding {
+    n.binding=0L
+    n.endpoint=handle
+    self.mesh_ops_bound()
+    if handle<0L { self.bind_failed(if d.error!="" { d.error } else { "no endpoint: "+d.json },now); return true }
+    n.bind_wait=BIND_AGAIN_FIRST_MS
+    // (the token it was bound with is held; a front kept across a handover may hold an endpoint bound before it)
+    self.ways_sync.relay.given=if handle>=0L && self.front.is_none() { self.ways_sync.relay.binding } else { "" }
+    // (said as the Node station says it, mesh.ts: where a device on this machine dials it)
+    if handle>=0L {
+      let sockets=match base_codec::json_get(value,"sockets") {
+        Some(Arr(a)) => base_codec::json_arr(a)
+        _ => base_codec::json_get(decoded(host_shim::shell_sync("iroh.sockets",base_codec::json_stringify(base_codec::json_obj([("id",base_codec::json_int64(handle))])))),"value").unwrap_or(base_codec::json_arr([]))
+      }
+      self.said.push("mesh listening station="+self.client.key.id+" sockets="+base_codec::json_stringify(sockets))
+      // (the ways changed while it was bound: the relays they want now kept, ways_relays.pion)
+      self.sync_bound_relays(secs)
+      // (what waited for the mesh asks now: the parts watching the rosters look again, the locks are brought level)
+      self.inbox.listening.store(1)
+      self.rosters_changed()
+      self.mark_lock_sync_dirty()
+      self.mark_ways_sync_dirty()
+    }
+    n.retry=now+30000L
+    return true
+  }
+  if n.accepting!=0L && d.id==n.accepting {
+    n.accepting=0L
+    if handle<0L {
+      if n.endpoint>=0L { self.said.push("mesh endpoint ended ("+(if d.error!="" { d.error } else { "no connection" })+"); binding again") }
+      if n.endpoint>=0L { let _=self.issue(mesh_door::direct_iroh_close(n.endpoint)) }
+      n.endpoint=-1L
+      self.inbox.listening.store(0)
+      n.retry=now+1000L
+      return true
+    }
+    self.accepted(handle,now,secs)
+    return true
+  }
+  let q=match n.active.get(d.id) { Some(q) => q; None => return false }
+  let _=n.active.remove(d.id)
+  let is_duplex_read = q.read_call_id == d.id
+  let is_duplex_write = q.write_call_id == d.id
+  if is_duplex_read { q.read_call_id = 0L }
+  else if is_duplex_write { q.write_call_id = 0L }
+  else if q.call_id == d.id { q.call_id = 0L }
+  if is_duplex_write {
+    if host_runtime::cancelled(q.cancel) {
+      let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+      self.remove_active(q)
+      if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+      self.end_exchange(q, Err(why))
+      return true
+    }
+    if d.error != "" || q.deadline <= now {
+      match q.source { Some(f) => { let _ = f.close(); q.source = None }; None => () }
+      q.body = None
+      if q.read_call_id != 0L { return true }
+      if q.source_err != "" { self.end_exchange(q, Err(q.source_err)) }
+      else { self.end_unreached(q, "the other station's connection was gone: the request got no answer from it") }
+      return true
+    }
+    match q.stage {
+      WriteBody => match q.source {
+        Some(_) => self.send_piece(q, now)
+        None => { q.body = None; q.deadline = now + ANSWER_MS; self.exchange_write(q, Finish, mesh_door::direct_istream_finish(q.stream)) }
+      }
+      Finish => {
+        q.write_done = true
+        q.deadline = now + ANSWER_MS
+        if q.read_call_id == 0L { self.exchange_read(q) }
+      }
+      _ => ()
+    }
+    return true
+  }
+  if is_duplex_read {
+    if host_runtime::cancelled(q.cancel) {
+      let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+      self.remove_active(q)
+      if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+      self.end_exchange(q, Err(why))
+      return true
+    }
+    if d.error != "" || q.deadline <= now {
+      self.remove_active(q)
+      if q.source_err != "" { self.end_exchange(q, Err(q.source_err)) }
+      else { self.end_unreached(q, "the other station's connection was gone: the request got no answer from it") }
+      return true
+    }
+    match q.came(d.bytes, now) { Err(e) => { self.remove_active(q); self.end_exchange(q, Err(e)); return true }; Ok(_) => () }
+    let complete = q.frame.head.is_some() && (q.frame.eof || !q.frame.wants_body())
+    if !complete {
+      if q.frame.eof {
+        self.remove_active(q)
+        if q.source_err != "" { self.end_exchange(q, Err(q.source_err)) }
+        else { self.end_unreached(q, "the other station answered nothing") }
+        return true
+      }
+      self.exchange_read(q)
+      return true
+    }
+    if !q.write_done {
+      match q.source { Some(f) => { let _ = f.close(); q.source = None }; None => () }
+      q.body = None
+      if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+    }
+    self.remove_active(q)
+    let head = q.frame.head.unwrap_or(base_codec::json_null())
+    self.answer_head(q, head, secs)
+    return true
+  }
+  if q.stage is Connect { q.connection=handle }
+  if q.stage is Connect && host_runtime::cancelled(q.cancel) {
+    let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+    self.end_exchange(q, Err(why))
+    return true
+  }
+  if q.stage is AcceptStream && (d.error!="" || handle<0L) {
+    // The other station closed its connection: nothing more to serve on it.
+    let _=self.issue(mesh_door::direct_conn_close(q.connection,0,"served"))
+    return true
+  }
+  if q.connection<0L || d.error!="" || q.deadline<=now {
+    let why=if q.stage is Connect { "the other station could not be reached: " + (if d.error!="" { d.error } else { "connect failed" }) } else { "the other station's connection was gone: the request got no answer from it" }
+    self.end_unreached(q,why)
+    return true
+  }
+  match q.stage {
+    Connect => { if q.listed.is_none() { q.deadline=now+ANSWER_MS }; self.exchange(q,Open,mesh_door::direct_conn_open_bi(q.connection)) }
+    Open => { q.stream=handle; self.exchange(q,Write,mesh_door::direct_istream_write(handle,q.head)) }
+    Write => match (q.source,q.body) {
+      (Some(_),_) => self.start_body_duplex(q,now)
+      (None,Some(b)) if b.length()>0 => self.start_body_duplex(q,now)
+      _ => self.exchange(q,Finish,mesh_door::direct_istream_finish(q.stream))
+    }
+    WriteBody => match q.source {
+      Some(_) => self.send_piece(q,now)
+      None => { q.body=None; q.deadline=now+ANSWER_MS; self.exchange(q,Finish,mesh_door::direct_istream_finish(q.stream)) }
+    }
+    Finish => self.exchange(q,Read,mesh_door::direct_istream_read(q.stream))
+    AcceptStream => { q.stream=handle; q.deadline=now+ANSWER_MS; self.exchange(q,Read,mesh_door::direct_istream_read(handle)) }
+    Read => {
+      let inbound = q.answer.is_none() && q.listed.is_none()
+      if inbound && host_runtime::cancelled(q.cancel) {
+        q.let_go()
+        let why = if q.cancel_reason != "" { q.cancel_reason } else { "not taken here: not begun, or no longer coming" }
+        self.reply(q, station_mesh::encode_peer_answer_err(why, true), None)
+        return true
+      }
+      match q.came(d.bytes,now) {
+        Err(e) => {
+          if inbound {
+            self.reply(q, station_mesh::encode_peer_answer_err(e, true), None)
+          } else {
+            self.end_exchange(q,Err(e))
+          }
+          return true
+        }
+        Ok(_) => ()
+      }
+      if inbound && !q.frame.decided && q.frame.head.is_some() {
+        match self.spool_decide(q,secs) {
+          Some(early_err) => {
+            self.reply(q, station_mesh::encode_peer_answer_err(early_err, true), None)
+            return true
+          }
+          None => ()
+        }
+      }
+      if inbound && q.spool_failed() {
+        let head = q.frame.head.unwrap_or(base_codec::json_null())
+        self.request_head(q, head, now, secs)
+        return true
+      }
+      let complete=q.frame.head.is_some() && (q.frame.eof || !q.frame.wants_body())
+      if !complete {
+        if q.frame.eof { self.end_unreached(q,"the other station answered nothing"); return true }
+        self.exchange(q,Read,mesh_door::direct_istream_read(q.stream))
+        return true
+      }
+      let head=q.frame.head.unwrap_or(base_codec::json_null())
+      if q.answer.is_some() || q.listed.is_some() { self.answer_head(q,head,secs) } else { self.request_head(q,head,now,secs) }
+    }
+    Reply => {
+      if q.outside_reply_ok && !outside_still(self.client.store,self.inbox.reach,q,secs) {
+        q.body=None
+        if q.stream>=0L { let _=self.issue(mesh_door::direct_istream_reset(q.stream,STREAM_STOPPED)) }
+        self.end_exchange(q,Err("peer membership changed"))
+        return true
+      }
+      match q.body {
+        Some(b) if b.length()>0 => self.exchange(q,ReplyBody,mesh_door::direct_istream_write(q.stream,b))
+        _ => self.exchange(q,End,mesh_door::direct_istream_finish(q.stream))
+      }
+    }
+    ReplyBody => {
+      q.body=None
+      if q.outside_reply_ok && !outside_still(self.client.store,self.inbox.reach,q,secs) {
+        if q.stream>=0L { let _=self.issue(mesh_door::direct_istream_reset(q.stream,STREAM_STOPPED)) }
+        self.end_exchange(q,Err("peer membership changed"))
+        return true
+      }
+      self.exchange(q,End,mesh_door::direct_istream_finish(q.stream))
+    }
+    // Serve the connection's next stream; the asking station closes it once answered.
+    End => {
+      let next=exchange_for(q.peer,"",Bytes::new(0),None,None,None,q.connection,AcceptStream,now+(if q.outsider { ANSWER_MS } else { IDLE_MS }))
+      next.outsider=q.outsider
+      self.exchange(next,AcceptStream,mesh_door::direct_conn_accept_bi(q.connection))
+    }
+    Handle => ()
+  }
+  true
+}
+
+fn Plane::answer_head(self : Plane,q : Exchange,head : base_codec::Json,secs : Int64) -> Unit {
+  if !(if q.outside { outside_still(self.client.store,self.inbox.reach,q,secs) } else { exchange_admitted(self.client.store,self.client.key.id,q,secs) }) { self.end_exchange(q,Err("peer membership changed")); return }
+  match station_common::json_str_field(head,"error") {
+    Some(e) => { self.end_exchange(q,Err(e)); return }
+    None => ()
+  }
+  let answer=base_codec::json_get(head,"result").unwrap_or(base_codec::json_null())
+  let bytes=if q.frame.wants_body() { Some(q.frame.body()) } else { None }
+  match q.listed {
+    None => self.end_exchange(q,Ok(PeerAnswer::of(answer,bytes)))
+    Some(text) => match (answer,base_codec::json_parse(text)) {
+      (Obj(_),Ok(row)) => {
+        self.rescue_heard(q.workspace,q.peer,station_common::json_str_field(row,"name").unwrap_or(""),answer,host_shim::wall_ms()/1000L)
+        self.end_exchange(q,Ok(PeerAnswer::of(described_station(row,answer),None)))
+      }
+      _ => self.end_exchange(q,Err("peer refused describe"))
+    }
+  }
+}
+
+fn Plane::request_head(self : Plane,q : Exchange,head : base_codec::Json,now : Int64,secs : Int64) -> Unit {
+  let env=match station_mesh::decode_peer_request(head) { Ok(v) => v; Err(_) => { self.reply(q,station_mesh::encode_peer_answer_err("invalid request",true),None); return } }
+  let method=station_common::json_str_field(env.request,"method").unwrap_or("")
+  if q.outsider { self.outside_request(q,env,method,secs); return }
+  let allow_off=method=="lock.kept" || method=="lock.offer" || method=="lock.get" || method.starts_with("lock.person.") || method.starts_with("lock.bodies.")
+  let mut req_is_rig = false
+  let mut req_bootstrap = false
+  if peer_exchange_eligible(self.client.store,self.client.key.id,env.workspace,q.peer,secs,allow_off).is_none() {
+    if eligible_rig_peer(self.client.store,env.workspace,q.peer,secs).is_some() {
+      if !is_rig_allowed_rpc_method(method) { self.reply(q,station_mesh::encode_peer_answer_err("method not allowed on rig: "+method,true),None); return }
+      q.allow_rig=true
+      if method=="rig.added" || method=="rig.proof" { q.bootstrap_peer=true }
+      req_is_rig=true
+    } else if bootstrap_rig_peer(self.client.store,env.workspace,q.peer,secs) {
+      // (and, told nothing, the persons' logs and the bodies its lock is made of: peer.ts `answerLockBootstrap`)
+      if method!="rig.added" && method!="rig.proof" && !bootstrap_person_method(method) { self.reply(q,station_mesh::encode_peer_answer_err("peer not admitted",true),None); return }
+      q.allow_rig=true; q.bootstrap_peer=true; req_is_rig=true; req_bootstrap=true
+    } else if is_rig_outbound_notify(method) && rig_peer(self.client.store,env.workspace,q.peer,secs).is_some() {
+      q.allow_rig=true
+    } else { self.outside_request(q,env,method,secs); return }
+  }
+  q.workspace=env.workspace
+  q.allow_lock_off=allow_off
+  if method=="describe" && !env.has_bytes {
+    self.reply(q,station_mesh::encode_peer_answer_ok(self.described(env.workspace),false,true),None)
+    return
+  }
+  if !env.has_bytes {
+    match self.handle_peer_lock_rpc(env.workspace, env.request, now, secs) {
+      Some(Ok(res)) => { self.reply(q, station_mesh::encode_peer_answer_ok(res, false, true), None); return }
+      Some(Err(why)) => { self.reply(q, station_mesh::encode_peer_answer_err(why, true), None); return }
+      None => ()
+    }
+    match self.handle_peer_person_rpc(env.workspace, q.peer, env.request, now, secs, bootstrap=req_bootstrap) {
+      Some(Ok(res)) => { self.reply(q, station_mesh::encode_peer_answer_ok(res, false, true), None); return }
+      Some(Err(why)) => { self.reply(q, station_mesh::encode_peer_answer_err(why, true), None); return }
+      None => ()
+    }
+    match self.handle_peer_ways_rpc(env.workspace, env.request, now, secs) {
+      Some(Ok(res)) => { self.reply(q, station_mesh::encode_peer_answer_ok(res, false, true), None); return }
+      Some(Err(why)) => { self.reply(q, station_mesh::encode_peer_answer_err(why, true), None); return }
+      None => ()
+    }
+  }
+  if !env.has_bytes {
+    match self.hub_marks_peer(env.workspace,env.request,secs) {
+      Some(Ok(res)) => { self.reply(q,station_mesh::encode_peer_answer_ok(res,false,true),None); return }
+      Some(Err(why)) => { self.reply(q,station_mesh::encode_peer_answer_err(why,true),None); return }
+      None => ()
+    }
+  }
+  let token = self.serial - 1L
+  let (raw,spool) = match (env.has_bytes,q.frame.spool) {
+    (false,_) => (None,None)
+    // (taken or not, its part says: a disk that failed what came drops the hand-over there, as Node's `Incoming.held`)
+    (true,Some(s)) => (None,Some(s.finish()))
+    (true,None) => (Some(q.frame.body().to_string()),None)
+  }
+  q.detach_gate()
+  let req_cancelled = AtomicInt::new(0)
+  let asked = PeerRequest::{workspace:env.workspace,peer:q.peer,request:base_codec::json_stringify(env.request),raw:raw,spool:spool,allow_rig:req_is_rig,bootstrap_peer:req_bootstrap,outside:false,token:token,inbox:self.inbox,cancelled:req_cancelled}
+  match dispatch_peer_request(self.net.sinks, method, move asked) {
+    Queued => {
+      self.serial = token
+      q.stage = Handle
+      q.deadline = now + HANDLE_MS
+      q.req_cancelled = Some(req_cancelled)
+      self.net.waiting.set(token, q)
+      return
+    }
+    Busy => {
+      req_cancelled.store(1)
+      self.reply(q, station_mesh::encode_peer_answer_err("the station is busy; try again shortly", true), None)
+      return
+    }
+    Closed => {
+      req_cancelled.store(1)
+      self.reply(q, station_mesh::encode_peer_answer_err("station stopping", true), None)
+      return
+    }
+    Unsupported => ()
+  }
+  self.reply(q,station_mesh::encode_peer_answer_err("unsupported peer request",true),None)
+}

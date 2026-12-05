@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Deferred, Effect } from "effect";
 import { HostWire } from "../src/station/wire.ts";
-import { apply, call, subscribe, v } from "./helpers.ts";
+import { answers, apply, call, subscribe, v } from "./helpers.ts";
 import { base, chatsOf, started, stationReplies, status, threadView } from "./station-fixture.ts";
 
 test("successive chat renames reach the station in the order chosen", async () => {
@@ -214,6 +214,176 @@ test("pin and unpin keep their order even though they use different HTTP methods
     assert.deepEqual(writes, ["PUT", "DELETE"]);
   } finally {
     Deferred.doneUnsafe(first, Effect.void);
+    core.close();
+  }
+});
+
+test("rapid_profile_disabledModels_toggles_coalesce_without_blocking_or_flickering", async () => {
+  const { host, core } = await started();
+  const baseProfile = {
+    id: "p1",
+    runtime: "claude",
+    models: ["m1", "m2", "m3"],
+    disabledModels: [] as string[],
+    check: { state: "ok", detail: "", checkedAt: 1, models: ["m1", "m2", "m3"] },
+  };
+  const overviewOf = (disabled: string[]) => ({
+    station: { name: "Home", profileDisabledModels: true },
+    profiles: [{ ...baseProfile, models: ["m1", "m2", "m3"].filter((m) => !disabled.includes(m)), disabledModels: disabled }],
+    connects: [],
+    runtimes: [],
+  });
+  core.inner.data.set({ topic: "overview", station: "ws/st" }, overviewOf([]));
+  const first = Deferred.makeUnsafe<void>();
+  let held = true;
+  const sent: Array<Record<string, unknown>> = [];
+  const raw = core.inner.stations.requests.call.bind(core.inner.stations.requests);
+  core.inner.stations.requests.call = ((addr, method, path, body, opts) => {
+    if (method === "PUT" && path === "/profiles/p1" && held) {
+      held = false;
+      return Effect.andThen(Deferred.await(first), raw(addr, method, path, body, opts));
+    }
+    return raw(addr, method, path, body, opts);
+  }) as typeof raw;
+  stationReplies(host, (req) => {
+    if (req.method !== "PUT" || !req.url.endsWith("/profiles/p1")) return undefined;
+    const body = req.body ? JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown> : {};
+    sent.push(body);
+    const dis = Array.isArray(body.disabledModels) ? body.disabledModels.filter((x): x is string => typeof x === "string") : [];
+    return overviewOf(dis);
+  });
+  const ui = core.connect();
+  const putModels = (id: number, disabledModels: string[]) =>
+    call(core, ui, id, "profile.put", { station: "ws/st", id: "p1", input: { disabledModels } });
+  try {
+    host.takeEmitted();
+    // First toggle starts in flight; second and third arrive while the first is still held.
+    putModels(10, ["m1"]);
+    await host.settle();
+    assert.deepEqual((core.inner.data.shown({ topic: "overview", station: "ws/st" }) as { profiles: Array<Record<string, unknown>> }).profiles[0]!.disabledModels, ["m1"]);
+
+    putModels(11, ["m1", "m2"]);
+    putModels(12, ["m1", "m2", "m3"]);
+    await host.settle();
+    // Optimistic state reflects the latest toggle immediately with zero errors.
+    const shownMid = (core.inner.data.shown({ topic: "overview", station: "ws/st" }) as { profiles: Array<Record<string, unknown>> }).profiles[0]!;
+    assert.deepEqual(shownMid.disabledModels, ["m1", "m2", "m3"]);
+    assert.deepEqual(shownMid.models, []);
+    assert.deepEqual(sent, [], "first PUT is still held; coalesced follow-up has not raced ahead");
+
+    // Release the first PUT: both the first write and a single coalesced follow-up complete in order.
+    Deferred.doneUnsafe(first, Effect.void);
+    await host.settle();
+    const emitted = host.takeEmitted();
+    for (const id of [10, 11, 12]) {
+      const reply = answers(emitted, id);
+      assert.ok(reply && "ok" in reply, `call ${id} should succeed, got: ${JSON.stringify(reply)}`);
+    }
+    assert.deepEqual(sent, [{ disabledModels: ["m1"] }, { disabledModels: ["m1", "m2", "m3"] }]);
+    const shownEnd = (core.inner.data.shown({ topic: "overview", station: "ws/st" }) as { profiles: Array<Record<string, unknown>> }).profiles[0]!;
+    assert.deepEqual(shownEnd.disabledModels, ["m1", "m2", "m3"]);
+    assert.equal(shownEnd.modelsSaving, undefined);
+  } finally {
+    Deferred.doneUnsafe(first, Effect.void);
+    core.close();
+  }
+});
+
+test("failed_profile_disabledModels_toggle_rolls_back_optimistic_state", async () => {
+  const { host, core } = await started();
+  core.inner.data.set({ topic: "overview", station: "ws/st" }, {
+    station: { name: "Home", profileDisabledModels: true },
+    profiles: [{
+      id: "p1",
+      runtime: "claude",
+      models: ["m1", "m2"],
+      disabledModels: [],
+      check: { state: "ok", detail: "", checkedAt: 1, models: ["m1", "m2"] },
+    }],
+    connects: [],
+    runtimes: [],
+  });
+  stationReplies(host, (req) => {
+    if (req.method === "PUT" && req.url.endsWith("/profiles/p1")) return status(500, { error: "boom" });
+    return undefined;
+  });
+  const ui = core.connect();
+  try {
+    host.takeEmitted();
+    call(core, ui, 20, "profile.put", { station: "ws/st", id: "p1", input: { disabledModels: ["m1"] } });
+    await host.settle();
+    const reply = answers(host.takeEmitted(), 20);
+    assert.ok(reply && "error" in reply, `expected error reply, got: ${JSON.stringify(reply)}`);
+    const shown = (core.inner.data.shown({ topic: "overview", station: "ws/st" }) as { profiles: Array<Record<string, unknown>> }).profiles[0]!;
+    assert.deepEqual(shown.disabledModels, []);
+    assert.deepEqual(shown.models, ["m1", "m2"]);
+    assert.equal(shown.modelsSaving, undefined);
+  } finally {
+    core.close();
+  }
+});
+
+test("failed_profile_models_write_stops_showing_while_a_later_one_is_pending", async () => {
+  const { host, core } = await started();
+  const profileOf = (named: string[], disabled: string[]) => ({
+    id: "p1",
+    runtime: "claude",
+    models: ["m1", "m2", ...named].filter((m) => !disabled.includes(m)),
+    named,
+    disabledModels: disabled,
+    check: { state: "ok", detail: "", checkedAt: 1, models: ["m1", "m2"] },
+  });
+  const overviewOf = (named: string[], disabled: string[]) => ({
+    station: { name: "Home", profileDisabledModels: true },
+    profiles: [profileOf(named, disabled)],
+    connects: [],
+    runtimes: [],
+  });
+  core.inner.data.set({ topic: "overview", station: "ws/st" }, overviewOf(["m3"], []));
+  const gates = [Deferred.makeUnsafe<void>(), Deferred.makeUnsafe<void>()];
+  let puts = 0;
+  const raw = core.inner.stations.requests.call.bind(core.inner.stations.requests);
+  core.inner.stations.requests.call = ((addr, method, path, body, opts) => {
+    if (method === "PUT" && path === "/profiles/p1" && puts < gates.length) {
+      const gate = gates[puts++]!;
+      return Effect.andThen(Deferred.await(gate), raw(addr, method, path, body, opts));
+    }
+    return raw(addr, method, path, body, opts);
+  }) as typeof raw;
+  stationReplies(host, (req) => {
+    if (req.method !== "PUT" || !req.url.endsWith("/profiles/p1")) return undefined;
+    const body = req.body ? JSON.parse(new TextDecoder().decode(req.body)) as Record<string, unknown> : {};
+    if (Array.isArray(body.disabledModels)) return status(500, { error: "boom" });
+    return overviewOf(Array.isArray(body.models) ? body.models as string[] : ["m3"], []);
+  });
+  const ui = core.connect();
+  const shown = () => (core.inner.data.shown({ topic: "overview", station: "ws/st" }) as { profiles: Array<Record<string, unknown>> }).profiles[0]!;
+  try {
+    host.takeEmitted();
+    call(core, ui, 30, "profile.put", { station: "ws/st", id: "p1", input: { disabledModels: ["m1"] } });
+    await host.settle();
+    call(core, ui, 31, "profile.put", { station: "ws/st", id: "p1", input: { models: [] } });
+    await host.settle();
+    assert.deepEqual(shown().disabledModels, ["m1"]);
+    assert.deepEqual(shown().named, []);
+
+    // The first write fails while the second still waits: only the second's change stays shown.
+    Deferred.doneUnsafe(gates[0]!, Effect.void);
+    await host.settle();
+    const first = answers(host.takeEmitted(), 30);
+    assert.ok(first && "error" in first, `expected error reply, got: ${JSON.stringify(first)}`);
+    assert.deepEqual(shown().disabledModels, [], "the failed write's m1 is no longer shown");
+    assert.deepEqual(shown().named, []);
+    assert.deepEqual(shown().modelsSaving, ["m3"]);
+
+    Deferred.doneUnsafe(gates[1]!, Effect.void);
+    await host.settle();
+    const second = answers(host.takeEmitted(), 31);
+    assert.ok(second && "ok" in second, `expected ok reply, got: ${JSON.stringify(second)}`);
+    assert.deepEqual(shown().named, []);
+    assert.equal(shown().modelsSaving, undefined);
+  } finally {
+    for (const g of gates) Deferred.doneUnsafe(g, Effect.void);
     core.close();
   }
 });

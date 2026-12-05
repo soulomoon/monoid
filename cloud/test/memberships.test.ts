@@ -142,6 +142,7 @@ test("a station joins a second workspace: named there; its home's at the top of 
     const both = await sx.state();
     assert.deepEqual([both.workspace, both.workspace_name, both.name, both.lock], [home, "Home", "willow", null], "the home's at the top, as before");
     assert.deepEqual(both.peers.map((p: any) => p.id), [x.id, y.id]);
+    assert.equal(both.workspace_owners, undefined, "station state frames never carry workspace_owners");
     assert.deepEqual(both.workspaces, [{ workspace: lab, workspace_name: "Lab", name: "lab box", peers: [{ id: x.id, name: "lab box", version: "0.5.0" }], revocations: [], lock: null, ways: { relays: ["https://relay-b.example", "https://relay-a.example"], off: [] } }]);
     assert.deepEqual(both.relay_urls, [h.origin, "https://relay-a.example", "https://relay-b.example"], "every workspace's relays, each once");
     assert.deepEqual(both.stillfail_relays, [h.origin], "still.fail's said apart from the workspaces' own");
@@ -382,6 +383,517 @@ test("a relay a workspace added as its own before it became one of still.fail's 
     assert.deepEqual(state.ways.relays, [], "not the workspace's any more");
     assert.deepEqual(state.stillfail_relays, [h.origin, "https://pvg.example:8445"]);
     assert.deepEqual(state.relay_urls, [h.origin, "https://pvg.example:8445"], "each once");
+  } finally {
+    await h.close();
+  }
+});
+
+async function listenRaw(h: Harness, accessToken: string) {
+  const response = await h.fetch("/v1/events", { headers: { upgrade: "websocket", "sec-websocket-protocol": `stillfail-events, stillfail-token.${accessToken}` } });
+  assert.equal(response.status, 101);
+  const ws = response.webSocket!;
+  const got: any[] = [];
+  ws.addEventListener("message", (event) => {
+    if (event.data !== "pong") got.push(JSON.parse(event.data as string));
+  });
+  ws.accept();
+  return {
+    async take(): Promise<any[]> {
+      await h.heard(ws);
+      return got.splice(0);
+    },
+    close: () => ws.close(1000),
+  };
+}
+
+test("managers see minimal station_memberships on fresh GET alone; pushed frames and mutation responses never carry station_memberships", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const carolTokens = await h.login("carol");
+    const daveTokens = await h.login("dave");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    const carol = h.as(carolTokens);
+    const dave = h.as(daveTokens);
+    // Admit bob to the standard plan so Lab can hold multiple owners.
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    const addRes = await alice("POST", `/v1/workspaces/${home}/members`, { role: "member", emails: ["carol@example.test"] });
+    assert.equal(addRes.status, 200);
+    assert.equal(((await addRes.json()) as any).view.station_memberships, undefined, "addMembers response must omit station_memberships");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test"] })).status, 200);
+    assert.equal((await bob("POST", `/v1/workspaces/${lab}/members`, { role: "owner", emails: ["carol@example.test"] })).status, 200);
+    const x = await key();
+    const solo = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, solo, await token(alice, home, "solo"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+    // Setting emoji/icon on Lab must never be projected into Home's station_memberships, and PATCH response omits station_memberships.
+    const markRes = await bob("PATCH", `/v1/workspaces/${lab}`, { emoji: "🧪", icon: "glyph:rocket" });
+    assert.equal(markRes.status, 200);
+    assert.equal(((await markRes.json()) as any).station_memberships, undefined, "updateWorkspace response must omit station_memberships");
+    const renameStRes = await alice("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { name: "willow-1" });
+    assert.equal(renameStRes.status, 200);
+    assert.equal(((await renameStRes.json()) as any).station_memberships, undefined, "updateStation response must omit station_memberships");
+
+    // Owner of Home sees minimal projection only on fresh GET (workspace_name, home, here?, owners{name,email}):
+    // no peer id, alias, mark, mode, or owner sub; single-workspace station `solo` is omitted.
+    const aliceView = await view(alice, home);
+    assert.deepEqual(aliceView.station_memberships, [
+      {
+        id: x.id,
+        workspaces: [
+          { workspace_name: "Home", home: true, here: true, owners: [{ name: "Name of alice", email: "alice@example.test" }] },
+          { workspace_name: "Lab", home: false, owners: [{ name: "Name of bob", email: "bob@example.test" }, { name: "Name of carol", email: "carol@example.test" }] },
+        ],
+      },
+    ]);
+    // Regular member of Home does not receive station_memberships.
+    assert.equal((await view(carol, home)).station_memberships, undefined);
+
+    // Open sockets on both sides before making peer changes.
+    const aliceSock = await listenRaw(h, aliceTokens.access_token);
+    const bobSock = await listenRaw(h, bobTokens.access_token);
+    const carolSock = await listenRaw(h, carolTokens.access_token);
+    const daveSock = await listenRaw(h, daveTokens.access_token);
+    await aliceSock.take();
+    await bobSock.take();
+    await carolSock.take();
+    await daveSock.take();
+
+    const assertNoMembershipsInFrames = (frames: any[], who: string) => {
+      for (const f of frames) {
+        assert.equal(JSON.stringify(f).includes("station_memberships"), false, `${who} pushed frame must never carry station_memberships: ${JSON.stringify(f)}`);
+      }
+    };
+
+    // Demoting carol in Lab from owner -> ordinary member:
+    // - setRole HTTP response omits station_memberships.
+    // - Home managers (alice, dave) receive a plain `{ type: "workspace", id: home }` refresh hint (NO station_memberships, NO peer owners).
+    // - Fresh GET by alice/dave returns the updated live station_memberships; carol receives undefined on Lab GET.
+    const demoteCarolRes = await bob("PATCH", `/v1/workspaces/${lab}/members/${carolTokens.subject}`, { role: "member" });
+    assert.equal(demoteCarolRes.status, 200);
+    assert.equal(((await demoteCarolRes.json()) as any).station_memberships, undefined, "setRole response must omit station_memberships");
+    const aliceEv1 = await aliceSock.take();
+    const bobEv1 = await bobSock.take();
+    const carolEv1 = await carolSock.take();
+    const daveEv1 = await daveSock.take();
+    assertNoMembershipsInFrames(aliceEv1, "alice");
+    assertNoMembershipsInFrames(bobEv1, "bob");
+    assertNoMembershipsInFrames(carolEv1, "carol");
+    assertNoMembershipsInFrames(daveEv1, "dave");
+    const aliceHomeEv1 = aliceEv1.find((e) => e.type === "workspace" && e.id === home);
+    assert.deepEqual(aliceHomeEv1, { type: "workspace", id: home }, "manager alice receives plain workspace refresh hint");
+    const daveHomeEv1 = daveEv1.find((e) => e.type === "workspace" && e.id === home);
+    assert.deepEqual(daveHomeEv1, { type: "workspace", id: home }, "manager dave receives plain workspace refresh hint");
+    assert.ok(bobEv1.some((e) => e.type === "workspace" && e.id === lab), "lab owner bob receives lab event");
+    const aliceFresh1 = await view(alice, home);
+    assert.ok(aliceFresh1.rev > aliceView.rev, "peer membership change advances Home rev");
+    assert.deepEqual(aliceFresh1.station_memberships[0].workspaces[1].owners, [{ name: "Name of bob", email: "bob@example.test" }]);
+    assert.equal((await view(carol, lab)).station_memberships, undefined, "demoted member carol no longer sees station_memberships on Lab GET");
+
+    // Demoting dave in Home from admin -> ordinary member, then renaming Lab:
+    // - alice's open socket receives a plain refresh hint and fresh GET reflects "Lab Prime";
+    // - dave's open socket receives NO station_memberships or peer workspace name, and fresh GET returns undefined.
+    const demoteDaveRes = await alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "member" });
+    assert.equal(demoteDaveRes.status, 200);
+    assert.equal(((await demoteDaveRes.json()) as any).station_memberships, undefined, "setRole response must omit station_memberships");
+    await aliceSock.take();
+    await daveSock.take();
+    assert.equal((await view(dave, home)).station_memberships, undefined);
+
+    const renameLabRes = await bob("PATCH", `/v1/workspaces/${lab}`, { name: "Lab Prime" });
+    assert.equal(renameLabRes.status, 200);
+    assert.equal(((await renameLabRes.json()) as any).station_memberships, undefined);
+    const aliceEv2 = await aliceSock.take();
+    const daveEv2 = await daveSock.take();
+    assertNoMembershipsInFrames(aliceEv2, "alice");
+    assertNoMembershipsInFrames(daveEv2, "dave");
+    assert.deepEqual(aliceEv2.find((e) => e.type === "workspace" && e.id === home), { type: "workspace", id: home });
+    assert.equal(JSON.stringify(daveEv2).includes("Lab Prime"), false, "demoted member dave receives no peer name in pushed frames");
+    assert.equal((await view(alice, home)).station_memberships[0].workspaces[1].workspace_name, "Lab Prime");
+    assert.equal((await view(dave, home)).station_memberships, undefined);
+
+    // Station presence state frame never leaks workspace_owners.
+    const sx = await connect(h, x);
+    const st = await sx.state();
+    assert.equal(st.workspace_owners, undefined);
+    assert.equal(st.workspaces[0].workspace_owners, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test("queued outbox frames never carry station_memberships across demotion or removal", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const daveTokens = await h.login("dave");
+    const erinTokens = await h.login("erin");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test", "erin@example.test"] })).status, 200);
+    const x = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+
+    const daveSock = await listenRaw(h, daveTokens.access_token);
+    const erinSock = await listenRaw(h, erinTokens.access_token);
+    await daveSock.take();
+    await erinSock.take();
+
+    // Simulate transient delivery failure to dave and erin while they are still admins of Home.
+    const dir = await h.object("DIRECTORY", "primary");
+    await dir.failTo(`account ${daveTokens.subject}`, `account ${erinTokens.subject}`);
+
+    // Peer change queues only plain refresh hints into outbox for dave and erin (never station_memberships).
+    assert.equal((await bob("PATCH", `/v1/workspaces/${lab}`, { name: "Secret Lab" })).status, 200);
+    await h.settled();
+    assert.ok(((await dir.waiting()) as any[]).length >= 2, "hints queued in outbox while delivery fails");
+
+    // Before retry succeeds: demote dave to member, and remove erin from Home completely.
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "member" })).status, 200);
+    assert.equal((await alice("DELETE", `/v1/workspaces/${home}/members/${erinTokens.subject}`)).status, 200);
+    await h.settled();
+
+    // Now delivery recovers and outbox retries.
+    await dir.failTo();
+    await dir.retry();
+    assert.deepEqual(await dir.waiting(), []);
+
+    const daveFrames = await daveSock.take();
+    const erinFrames = await erinSock.take();
+    for (const f of daveFrames) {
+      assert.equal(JSON.stringify(f).includes("station_memberships"), false, `demoted dave must not receive station_memberships: ${JSON.stringify(f)}`);
+      assert.equal(JSON.stringify(f).includes("Secret Lab"), false, `demoted dave must not receive peer name from queued frame: ${JSON.stringify(f)}`);
+    }
+    for (const f of erinFrames) {
+      assert.equal(JSON.stringify(f).includes("station_memberships"), false, `removed erin must not receive station_memberships: ${JSON.stringify(f)}`);
+      assert.equal(JSON.stringify(f).includes("Secret Lab"), false, `removed erin must not receive peer name from queued frame: ${JSON.stringify(f)}`);
+    }
+    assert.ok(daveFrames.some((f) => f.type === "workspace" && f.id === home), "demoted dave still gets plain refresh hint");
+    assert.ok(erinFrames.some((f) => f.type === "workspace" && f.id === home), "removed erin still gets plain refresh hint");
+  } finally {
+    await h.close();
+  }
+});
+
+test("stationMemberships handles more than 100 distinct peer workspaces without exceeding SQLite parameter limit", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const alice = h.as(aliceTokens);
+    const memberTokens = await h.login("bob");
+    const member = h.as(memberTokens);
+    const admin = h.as(aliceTokens, "admin");
+    const home = await create(alice, "Home");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "member", emails: ["bob@example.test"] })).status, 200);
+    const x = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "mega-box"))).status, 200);
+
+    const carol = h.as(await h.login("carol"));
+    // Create 105 distinct peer workspaces (exceeding DO SQL's 100-parameter limit) and join the station to all of them.
+    for (let i = 0; i < 105; i++) {
+      const res = await admin("POST", "/v1/admin/workspaces", { name: `Peer-${i}`, owners: ["carol@example.test"], members: 5, stations: 5 });
+      assert.equal(res.status, 200);
+      const wsId = ((await res.json()) as any).id as string;
+      assert.equal((await enroll(h, x, await token(carol, wsId, `box-${i}`), true)).status, 200);
+    }
+
+    // Both manager and ordinary member workspace reads succeed cleanly.
+    const aliceView = await view(alice, home);
+    assert.equal(aliceView.station_memberships.length, 1);
+    assert.equal(aliceView.station_memberships[0].workspaces.length, 106);
+    assert.equal(aliceView.station_memberships[0].workspaces[0].home, true);
+    assert.equal(aliceView.station_memberships[0].workspaces[0].here, true);
+    assert.equal(aliceView.station_memberships[0].workspaces[105].owners[0].email, "carol@example.test");
+
+    const memberView = await view(member, home);
+    assert.equal(memberView.id, home);
+    assert.equal(memberView.station_memberships, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test("queued station_memberships patch never leaks peer owner email on retry after sharing ends", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const daveTokens = await h.login("dave");
+    await h.login("frank");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test"] })).status, 200);
+    const x = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+
+    const daveSock = await listenRaw(h, daveTokens.access_token);
+    await daveSock.take();
+
+    // Simulate transient delivery failure to Home admin dave while sharing is still active.
+    const dir = await h.object("DIRECTORY", "primary");
+    await dir.failTo(`account ${daveTokens.subject}`);
+
+    // Peer adds a new owner (frank@example.test): queues a station_memberships patch for Home admin dave.
+    assert.equal((await bob("POST", `/v1/workspaces/${lab}/members`, { role: "owner", emails: ["frank@example.test"] })).status, 200);
+    await h.settled();
+    assert.ok(((await dir.waiting()) as any[]).length >= 1, "peer owner patch queued in outbox while delivery fails");
+
+    // Before retry succeeds, Lab removes the only shared station (dave stays admin of Home, but sharing has ended).
+    assert.equal((await bob("DELETE", `/v1/workspaces/${lab}/stations/${x.id}`)).status, 200);
+    await h.settled();
+
+    // Delivery recovers and outbox retries: the stale queued patch MUST NOT reveal frank@example.test.
+    await dir.failTo();
+    await dir.retry();
+    assert.deepEqual(await dir.waiting(), []);
+
+    const daveFrames = await daveSock.take();
+    for (const f of daveFrames) {
+      assert.equal(f.put?.station_memberships, undefined, `stale station_memberships patch must be downgraded on retry after unshare: ${JSON.stringify(f)}`);
+      assert.equal(JSON.stringify(f).includes("frank@example.test"), false, `peer owner email must never leak after sharing ended: ${JSON.stringify(f)}`);
+    }
+    assert.ok(daveFrames.some((f) => f.type === "workspace" && f.id === home), "dave still receives plain workspace refresh hint");
+    // Fresh GET confirms sharing has ended (no shared stations left in Home).
+    assert.deepEqual((await view(h.as(daveTokens), home)).station_memberships, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("setStationMode omits station_memberships in HTTP response, uses explicit commit barriers, and delivers urgent station state before peer notifications", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const daveTokens = await h.login("dave");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    const dave = h.as(daveTokens);
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test"] })).status, 200);
+
+    // Home has two full stations (`y` solo so `x` is not the last full station); `dave` enrolls `x`.
+    const x = await key();
+    const y = await key();
+    assert.equal((await enroll(h, y, await token(alice, home, "solo"))).status, 200);
+    assert.equal((await enroll(h, x, await token(dave, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+    const sx = await connect(h, x);
+    await sx.told();
+
+    // P2 #1: Peer workspace notification MUST be ordered AFTER urgent station delivery completes.
+    const bobSock = await listenRaw(h, bobTokens.access_token);
+    await bobSock.take();
+    const dir = await h.object("DIRECTORY", "primary");
+    await dir.holdSend(`station ${x.id}`);
+    const orderModeReq = alice("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { mode: "tasks" });
+    await dir.sendHeld();
+    // While urgent station delivery is held, Lab's owner (bob) has NOT been queued in outbox yet.
+    const waitingDuringHold = (await dir.waiting()) as { kind: string; key: string }[];
+    assert.equal(
+      waitingDuringHold.some((r) => r.kind === "account" && r.key === bobTokens.subject),
+      false,
+      `peer account notification must not be queued before urgent station delivery completes: ${JSON.stringify(waitingDuringHold)}`,
+    );
+    await dir.letSend();
+    const orderModeRes = await orderModeReq;
+    assert.equal(orderModeRes.status, 200);
+    const orderModeBody = (await orderModeRes.json()) as any;
+    assert.equal(orderModeBody.station_memberships, undefined, "setStationMode HTTP response must omit station_memberships");
+    assert.equal(JSON.stringify(orderModeBody).includes("bob@example.test"), false);
+    const bobOrderFrames = await bobSock.take();
+    assert.ok(
+      bobOrderFrames.some((f) => f.type === "workspace" && f.id === lab && !("rev" in f) && !("put" in f)),
+      `peer workspace manager receives plain refresh hint after station delivery: ${JSON.stringify(bobOrderFrames)}`,
+    );
+    for (const f of bobOrderFrames) {
+      assert.equal(JSON.stringify(f).includes("station_memberships"), false);
+    }
+    // Restore x to full mode in Home for Cases 1 and 2.
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { mode: "full" })).status, 200);
+    await h.settled();
+
+    // Case 1 (with explicit commit barrier): manager `alice` changes `x` to tasks-only; during station delivery wait,
+    // `Lab` removes `x` (ending sharing).
+    await dir.holdSend(`station ${x.id}`);
+    const aliceModeReq = alice("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { mode: "tasks" });
+    await dir.sendHeld();
+
+    const unshareKey = `removeStation:${lab}:${x.id}`;
+    const beforeUnshare1 = await dir.commitCount(unshareKey);
+    const unshareReq1 = bob("DELETE", `/v1/workspaces/${lab}/stations/${x.id}`);
+    await dir.waitCommitted(unshareKey, beforeUnshare1 + 1);
+    assert.deepEqual((await view(alice, home)).station_memberships, []);
+    await dir.letSend();
+
+    const aliceModeRes = await aliceModeReq;
+    assert.equal(aliceModeRes.status, 200);
+    const aliceModeBody = (await aliceModeRes.json()) as any;
+    assert.equal(aliceModeBody.station_memberships, undefined, "mode-change HTTP response must omit station_memberships");
+    assert.equal(JSON.stringify(aliceModeBody).includes("bob@example.test"), false, "former peer owner email must not appear in HTTP response");
+    assert.equal((await unshareReq1).status, 200);
+    assert.deepEqual((await view(alice, home)).station_memberships, []);
+
+    // Case 2 (with explicit commit barriers for both mutations): restore full mode and sharing, demote `dave`
+    // (who originally enrolled `x`) to member. `dave` starts a mode change to tasks-only while NOT a manager;
+    // during the wait, sharing ends AND `dave` is promoted to admin.
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { mode: "full" })).status, 200);
+    assert.equal((await enroll(h, x, await token(dave, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "member" })).status, 200);
+    await h.settled();
+
+    await dir.holdSend(`station ${x.id}`);
+    const daveModeReq = dave("PATCH", `/v1/workspaces/${home}/stations/${x.id}`, { mode: "tasks" });
+    await dir.sendHeld();
+
+    const promoteKey = `setRole:${home}:${daveTokens.subject}:admin`;
+    const beforeUnshare2 = await dir.commitCount(unshareKey);
+    const beforePromote = await dir.commitCount(promoteKey);
+    const unshareReq2 = bob("DELETE", `/v1/workspaces/${lab}/stations/${x.id}`);
+    const promoteReq = alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "admin" });
+    await Promise.all([
+      dir.waitCommitted(unshareKey, beforeUnshare2 + 1),
+      dir.waitCommitted(promoteKey, beforePromote + 1),
+    ]);
+    assert.deepEqual((await view(alice, home)).station_memberships, []);
+    assert.equal((await view(dave, home)).role, "admin");
+    await dir.letSend();
+
+    const daveModeRes = await daveModeReq;
+    assert.equal(daveModeRes.status, 200);
+    const daveModeBody = (await daveModeRes.json()) as any;
+    assert.equal(daveModeBody.role, "admin");
+    assert.equal(daveModeBody.station_memberships, undefined, "caller promoted while mode-change waited must never receive station_memberships in mutation response");
+    assert.equal(JSON.stringify(daveModeBody).includes("bob@example.test"), false);
+    assert.equal((await unshareReq2).status, 200);
+    assert.equal((await promoteReq).status, 200);
+    assert.deepEqual((await view(dave, home)).station_memberships, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("addMembers held while sending mail never returns stale peer owners after concurrent unshare or demotion", async () => {
+  let gateMail = false;
+  let mailStarted!: () => void;
+  let releaseMail!: () => void;
+  const onMailStarted = new Promise<void>((resolve) => { mailStarted = resolve; });
+  const mailGate = new Promise<void>((resolve) => { releaseMail = resolve; });
+  const h = await harness({
+    mail: async () => {
+      if (!gateMail) return true;
+      mailStarted();
+      await mailGate;
+      return true;
+    },
+  });
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const daveTokens = await h.login("dave");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    const dave = h.as(daveTokens);
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test"] })).status, 200);
+    const x = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+
+    // Confirm dave can see Lab's owner on fresh GET while sharing is active and dave is admin.
+    assert.equal((await view(dave, home)).station_memberships[0].workspaces[1].owners[0].email, "bob@example.test");
+
+    // Dave adds a new email (triggers mailAdded wait in api.ts).
+    gateMail = true;
+    const addReq = dave("POST", `/v1/workspaces/${home}/members`, { role: "member", emails: ["newbie@example.test"] });
+    await onMailStarted;
+
+    // While mail is in flight: Lab unshares the station AND alice demotes dave to ordinary member.
+    assert.equal((await bob("DELETE", `/v1/workspaces/${lab}/stations/${x.id}`)).status, 200);
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "member" })).status, 200);
+
+    // Release mail delivery and inspect addMembers HTTP response.
+    releaseMail();
+    const addRes = await addReq;
+    assert.equal(addRes.status, 200);
+    const addBody = (await addRes.json()) as any;
+    assert.equal(addBody.view.station_memberships, undefined, "addMembers response must never carry station_memberships");
+    assert.equal(JSON.stringify(addBody).includes("bob@example.test"), false, "addMembers response must never leak former peer owner");
+    assert.equal(JSON.stringify(addBody).includes("Lab"), false, "addMembers response must never leak former peer workspace name");
+    // Fresh GETs confirm live post-mutation access.
+    assert.equal((await view(dave, home)).station_memberships, undefined);
+    assert.deepEqual((await view(alice, home)).station_memberships, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test("opening events socket replaying buffered Account frames never leaks station_memberships after unshare or demotion", async () => {
+  const h = await harness();
+  try {
+    const aliceTokens = await h.login("alice");
+    const bobTokens = await h.login("bob");
+    const daveTokens = await h.login("dave");
+    await h.login("frank");
+    const alice = h.as(aliceTokens);
+    const bob = h.as(bobTokens);
+    const dave = h.as(daveTokens);
+    assert.equal((await h.as(aliceTokens, "admin")("POST", "/v1/admin/users/bob/may-create", { on: true })).status, 200);
+    const home = await create(alice, "Home");
+    const lab = await create(bob, "Lab");
+    assert.equal((await alice("POST", `/v1/workspaces/${home}/members`, { role: "admin", emails: ["dave@example.test"] })).status, 200);
+    const x = await key();
+    assert.equal((await enroll(h, x, await token(alice, home, "willow"))).status, 200);
+    assert.equal((await enroll(h, x, await token(bob, lab, "lab-willow"), true)).status, 200);
+
+    // Hold dave's Account DO while opening an events socket so incoming frames buffer in `Account.#toldMeanwhile`.
+    const account = await h.object("ACCOUNTS", daveTokens.subject);
+    await account.holdOpening();
+    const opening = listenRaw(h, daveTokens.access_token);
+    await account.openingHeld();
+
+    // While socket is opening (still buffered in Account DO):
+    // 1. Peer adds a new owner `frank@example.test` and renames Lab to "Secret Lab" -> Directory delivers to Account DO.
+    assert.equal((await bob("POST", `/v1/workspaces/${lab}/members`, { role: "owner", emails: ["frank@example.test"] })).status, 200);
+    assert.equal((await bob("PATCH", `/v1/workspaces/${lab}`, { name: "Secret Lab" })).status, 200);
+    await h.settled();
+
+    // 2. Before the socket finishes opening, Lab unshares the station AND alice demotes dave to member.
+    assert.equal((await bob("DELETE", `/v1/workspaces/${lab}/stations/${x.id}`)).status, 200);
+    assert.equal((await alice("PATCH", `/v1/workspaces/${home}/members/${daveTokens.subject}`, { role: "member" })).status, 200);
+    await h.settled();
+
+    // Complete socket open; Account replays `#toldMeanwhile` to the newly accepted socket.
+    await account.letOpen();
+    const daveSock = await opening;
+    const replayed = await daveSock.take();
+    assert.ok(replayed.some((f) => f.type === "workspace" && f.id === home), `opening socket still gets plain refresh hint: ${JSON.stringify(replayed)}`);
+    for (const f of replayed) {
+      assert.equal(JSON.stringify(f).includes("station_memberships"), false, `replayed Account buffer must never carry station_memberships: ${JSON.stringify(f)}`);
+      assert.equal(JSON.stringify(f).includes("frank@example.test"), false, `replayed Account buffer must never leak peer owner email: ${JSON.stringify(f)}`);
+      assert.equal(JSON.stringify(f).includes("Secret Lab"), false, `replayed Account buffer must never leak peer workspace name: ${JSON.stringify(f)}`);
+    }
+    assert.equal((await view(dave, home)).station_memberships, undefined);
+    assert.deepEqual((await view(alice, home)).station_memberships, []);
   } finally {
     await h.close();
   }

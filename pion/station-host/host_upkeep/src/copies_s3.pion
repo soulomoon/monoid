@@ -1,0 +1,219 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "station_replica"
+
+// The copies actor publishes its newest export in one slot. The S3 worker owns
+// all holdings and retries, and never holds a shared lock during I/O.
+pub struct S3Backup {
+  pending : Mutex[Array[String]]
+  running : Mutex[Array[host_runtime::CancelToken]]
+  status : Mutex[Map[String, station_replica::S3TargetStatus]]
+  wake : Channel[Bool]
+  woken : AtomicInt
+  closed : AtomicInt
+  history : CopyHistory
+}
+
+struct S3Keeping {
+  identity : String
+  mut known : Option[S3Holding]
+  mut done : String
+  mut tries : Int
+  mut again : Int64
+  mut to : Int64
+  mut at : Option[Int64]
+  // Why its last failure was (copies.ts `Keeping.reason`), "" while it goes well.
+  mut reason : String
+}
+
+fn S3Backup::start(w : World, owners : Scope, data : String, exports : Channel[ExportAsk], history : CopyHistory) -> S3Backup {
+  let h = S3Backup::{
+    pending: Mutex::new([]), running: Mutex::new([host_runtime::CancelToken::new()]),
+    status: Mutex::new(Map::new()), wake: Channel::new(1), woken: AtomicInt::new(0), closed: AtomicInt::new(0), history: history,
+  }
+  let real = real_data(data)
+  spawn(owners, fn() -> Unit { h.run(w, data, real, exports) })
+  h
+}
+
+fn S3Backup::notify(self : S3Backup) -> Unit {
+  if self.woken.fetch_add(1) == 0 { let _ = self.wake.send(true) }
+}
+
+fn S3Backup::heads(self : S3Backup, heads : base_codec::Json) -> Unit {
+  let text = base_codec::json_stringify(heads)
+  let slot = self.pending.lock()
+  slot.clear()
+  slot.push(text)
+  self.pending.unlock()
+  self.notify()
+}
+
+fn S3Backup::reconfigure(self : S3Backup) -> Unit {
+  host_runtime::cancel(self.running.lock()[0])
+  self.running.unlock()
+  self.notify()
+}
+
+fn S3Backup::close(self : S3Backup) -> Unit {
+  self.closed.store(1)
+  self.reconfigure()
+  self.wake.close()
+}
+
+fn s3_status(to : Int64, at : Option[Int64], failure : Option[S3Failure]) -> station_replica::S3TargetStatus {
+  let (error, reason) = match failure { Some(e) => (Some(e.why), Some(e.reason)); None => (None, None) }
+  station_replica::S3TargetStatus::{ to:to, at:at, error:error, reason:reason }
+}
+
+pub fn CopiesHandle::s3_settings(self : CopiesHandle, w : World, data : String, ws : String) -> base_codec::Json {
+  let config = station_replica::read_backup_config(read_json(w,data + "/config.json").unwrap_or(base_codec::json_null()))
+  let statuses = self.s3.status.lock()
+  let view = station_replica::build_backup_view(config, [], fn(id : String) -> station_replica::S3TargetStatus {
+    statuses.get(ws + "\n" + id).unwrap_or(s3_status(0L, None, None))
+  })
+  self.s3.status.unlock()
+  station_replica::backup_view_to_json(view)
+}
+
+fn S3Backup::record(self : S3Backup, slot : String, state : S3Keeping, failure : Option[S3Failure]) -> Unit {
+  self.status.lock().set(slot, s3_status(state.to, state.at, failure))
+  self.status.unlock()
+}
+
+fn S3Backup::run(self : S3Backup, w : World, data : String, real : String, exports : Channel[ExportAsk]) -> Unit {
+  let targets : Map[String,S3Keeping] = Map::new()
+  let paced : Array[Int64] = [0L]
+  let mut head_text : base_codec::Json = base_codec::json_null()
+  let mut again = -1L
+  while self.closed.load() == 0 {
+    let got = if again < 0L { Ok(self.wake.recv()) } else {
+      let left = again - clock_monotonic_us() / 1000L
+      self.wake.recv_timeout(if left > 0L { left } else { 0L })
+    }
+    match got { Ok(None) => break; Ok(Some(_)) => self.woken.store(0); Err(_) => () }
+    let running = self.running.lock()
+    if host_runtime::cancelled(running[0]) && self.closed.load() == 0 {
+      running[0] = host_runtime::CancelToken::new()
+      paced[0] = 0L
+    }
+    let stop = running[0]
+    self.running.unlock()
+    let heads = self.pending.lock().pop()
+    self.pending.unlock()
+    if self.closed.load() != 0 { break }
+    match heads {
+      Some(text) => head_text = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+      None => ()
+    }
+    let config = station_replica::read_backup_config(match read_json(w,data + "/config.json") { Ok(j) => j; Err(_) => base_codec::json_null() })
+    let active : Map[String,Bool] = Map::new()
+    again = -1L
+    match head_text {
+      Obj(fields) => { for entry in fields {
+        let (ws, j) = entry
+        let head = match station_replica::as_head(j) { Some(h) if h.workspace == ws && h.batches.length() > 0 => h; _ => continue }
+        for target in config.s3 {
+          let slot = ws + "\n" + target.id
+          active.set(slot, true)
+          if host_runtime::cancelled(stop) { continue }
+          let identity = station_replica::s3_known_fingerprint(target) + ":" +
+          crypto::sha256_hex(target.secret_access_key.to_bytes()) + ":" + target.include_transcripts.to_string() + ":" + head.origin
+          let state = match targets.get(slot) {
+            Some(s) if s.identity == identity => s
+            _ => {
+              let s = S3Keeping::{identity:identity,known:None,done:"",tries:0,again:-1L,to:0L,at:None,reason:""}
+              targets.set(slot,s)
+              self.record(slot,s,None)
+              s
+            }
+          }
+          let now = clock_monotonic_us() / 1000L
+          if state.done != head_said(head) && state.again <= now {
+            self.sync(w, real, exports, stop, head, target, state, slot, config.upload_mbps, paced)
+          }
+          again = earliest(again, state.again)
+        }
+      } }
+      _ => ()
+    }
+    for slot in targets.keys() {
+      if active.contains(slot) { continue }
+      let _ = targets.remove(slot)
+      let statuses = self.status.lock()
+      let _ = statuses.remove(slot)
+      self.status.unlock()
+    }
+  }
+}
+
+fn S3Backup::sync(
+  self : S3Backup, w : World, real : String, exports : Channel[ExportAsk], stop : host_runtime::CancelToken,
+  head : station_replica::Head, target : station_replica::NormalizedS3Target, state : S3Keeping,
+  slot : String, mbps : Double, paced : Array[Int64],
+) -> Unit {
+  let key = base_codec::hex_decode(target.encryption_key).unwrap_or(Bytes::new(0))
+  let base = station_replica::s3_known_base(target.prefix, key, head.workspace, head.origin)
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { clock_now_ms(w) },
+    fn(method : String, url : String, headers : Map[String,String], body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+      s3_send(w, stop, method, url, headers, body)
+  })
+  let level = S3Level::{client:client,key:key,base:base,stop:stop,pace:fn(n : Int) -> Unit {
+    pace_upload(w,stop,mbps,paced,n)
+  }}
+  let result = fn() -> Result[Int,S3Failure] {
+    let held = match state.known {
+      Some(h) => h
+      None => list_s3(client,base)?
+    }
+    if state.known is None || (match held.head { Some(h) => h.gen != head.gen; None => false }) {
+      held.head = s3_read_head(client,base,key,head)?
+    }
+    state.known = Some(held)
+    level_s3(level, real, head, held, fn(hashes : Array[String]) -> Result[Map[String,String],String] {
+      export_sources(exports, fn() -> Bool { host_runtime::cancelled(stop) }, hashes)
+    }, fn(to : Int64) -> Unit {
+      state.to = to
+      state.at = Some(clock_now_ms(w))
+      self.record(slot,state,None)
+    })
+  }()
+  if host_runtime::cancelled(stop) { state.known = None; return }
+  match result {
+    Ok(missing) => {
+      if missing > 0 { io_eprintln(w,"copies: S3 " + target.id + " skipped " + missing.to_string() + " unavailable attachments") }
+      if !self.history.record(head.workspace,clock_now_ms(w),"sync","s3",target.id,if target.name != "" { target.name } else { target.bucket },true,(head.chats,head.messages,head.batches.length(),head.bytes),"",None) { io_eprintln(w,"copies: backup history not saved") }
+      state.done = head_said(head)
+      state.tries = 0
+      state.again = -1L
+      state.reason = ""
+    }
+    Err(e) => {
+      // A PUT may have reached the bucket even if its answer was lost.
+      state.known = None
+      if state.tries == 0 { io_eprintln(w,"copies: S3 " + target.id + " failed: " + e.why) }
+      // (noted as it begins to fail, or fails for another reason: copies.ts `wasError === null || reason !== prevReason`)
+      if state.tries == 0 || state.reason != e.reason {
+        if !self.history.record(head.workspace,clock_now_ms(w),"sync","s3",target.id,if target.name != "" { target.name } else { target.bucket },false,(0,0,0,0L),e.reason,Some(e.why)) { io_eprintln(w,"copies: backup history not saved") }
+      }
+      state.reason = e.reason
+      self.record(slot,state,Some(e))
+      let wait = RETRY_MS * (1L << (if state.tries > 7 { 7 } else { state.tries }))
+      state.tries += 1
+      state.again = clock_monotonic_us() / 1000L + (if wait > RETRY_MOST_MS { RETRY_MOST_MS } else { wait })
+    }
+  }
+}
+
+fn pace_upload(w : World, stop : host_runtime::CancelToken, mbps : Double, paced_until : Array[Int64], size : Int) -> Unit {
+  if mbps == 0.0 { return }
+  let until = paced_until[0]
+  while !host_runtime::cancelled(stop) {
+    let remaining = until - clock_monotonic_us()
+    if remaining <= 0L { break }
+    // timer: backup.uploadMbps pacing, checked in short steps for cancellation.
+    sleep_ms(w, if remaining > 50000L { 50 } else { ((remaining + 999L) / 1000L).to_int() })
+  }
+  paced_until[0] = clock_monotonic_us() + (size.to_double() * 8.0 / mbps).to_int64()
+}

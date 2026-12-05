@@ -254,7 +254,7 @@ test("markdown_kept_on_the_device_is_read_as_this_reading_reads_it_or_its_readin
     "- 目标：\\[J=\\sum_t r_t + \\alpha\\,\\mathcal{H}\\]，数组 a\\[0\\] 和引用 \\[1\\]",
   ];
   const digest = createHash("sha256").update(JSON.stringify(texts.map(parse))).digest("hex").slice(0, 16);
-  assert.equal(`${MD_READING}:${digest}`, "14:f2a19cb857d4f0d1", "what Markdown is read as changed: MD_READING one more (markdown.ts) and this digest with it");
+  assert.equal(`${MD_READING}:${digest}`, "15:d60732ad9ee6e8f4", "what Markdown is read as changed: MD_READING one more (markdown.ts) and this digest with it");
 });
 
 test("a_link_or_picture_alone_on_its_line_is_a_paragraph_of_its_own_with_no_blank_line_round_it", () => {
@@ -291,6 +291,35 @@ test("math_leaves_escaped_dollars_code_and_unmatched_inline_delimiters_alone", (
   ]);
   assert.deepEqual(read("| 预测 |\n|---|\n| \\(x^2\\) |"), [
     ["table", [["tr", [["th", ["预测"]]]], ["tr", [["td", [["code", { content: "x^2", math: true }]]]]]], { align: [null], md: "| 预测 |\n| --- |\n| \\(x^2\\) |", csv: "预测\nx^2" }],
+  ]);
+});
+
+test("dollar_math_in_a_line_is_a_formula_where_neither_dollar_can_be_money", () => {
+  const m = (content: string) => ["code", { content, math: true }];
+  // as an agent wrote it: formulas mid-line among CJK words, one before a hyphen
+  const text = String.raw`离线预处理将 $B$-bit 整数 $q$ 无损切分为高 $B_{\text{hi}}$ 位常驻基座 + 低 $k = B - B_{\text{hi}}$ 位冷残差：`;
+  assert.deepEqual(read(text), [["p", ["离线预处理将 ", m("B"), "-bit 整数 ", m("q"), " 无损切分为高 ", m(String.raw`B_{\text{hi}}`), " 位常驻基座 + 低 ", m(String.raw`k = B - B_{\text{hi}}`), " 位冷残差："]]]);
+  // each formula's words a run of the text, found after the one before it on the line
+  assert.deepEqual(withoutDrawing(parse("$B$-bit 整数 $q$ 无损")), [["p", [["code", { content: [1, 2], math: true }], [3, 11], ["code", { content: [12, 13], math: true }], [14, 17]]]]);
+  assert.deepEqual(withoutDrawing(parse("中 $x$ 与 $y$")), [["p", [[0, 2], ["code", { content: [3, 4], math: true }], [5, 8], ["code", { content: [9, 10], math: true }]]]]);
+  const mu = String.raw`\mu_{\text{lo}} = \frac{2^k - 1}{2}`;
+  assert.deepEqual(read(`$${mu}$`), [["p", [m(mu)]]]);
+  assert.deepEqual(read("$x^2$"), [["p", [m("x^2")]]]);
+  assert.deepEqual(read(String.raw`$\$5 + x$`), [["p", [m(String.raw`\$5 + x`)]]]);
+  assert.deepEqual(read("将$B$位切分"), [["p", ["将", m("B"), "位切分"]]]);
+  assert.deepEqual(read("**$O(n)$**"), [["p", [["b", [m("O(n)")]]]]]);
+  assert.deepEqual(read("行 $a +\n  b$ 末"), [["p", ["行 ", m("a +\nb"), " 末"]]]);
+  assert.deepEqual(read("| 式 | 值 |\n|---|---|\n| $|x| \\le 1$ | 2 |"), [
+    ["table", [["tr", [["th", ["式"]], ["th", ["值"]]]], ["tr", [["td", [m("|x| \\le 1")]], ["td", ["2"]]]]], { align: [null, null], md: "| 式 | 值 |\n| --- | --- |\n| $\\|x\\| \\le 1$ | 2 |", csv: "式,值\n|x| \\le 1,2" }],
+  ]);
+  // money, variables, code and what is no formula stay words as written
+  for (const words of ["$5 and $10", "$5/月，$10/月", "$100–$200", "$HOME and $PATH", "$HOME/$PATH", "$FOO:$BAR", "$5/$10", "foo$bar$baz", "inline $$x^2$$", "$ a $", "$a$2"]) {
+    assert.deepEqual(read(words), [["p", [words]]], words);
+  }
+  assert.deepEqual(read("costs $5, run `echo x$`"), [["p", ["costs $5, run ", ["code", { content: "echo x$" }]]]]);
+  assert.deepEqual(read(String.raw`\$x\$`), [["p", ["$x$"]]]);
+  assert.deepEqual(read("| a | b |\n|---|---|\n| $5 | $10 |"), [
+    ["table", [["tr", [["th", ["a"]], ["th", ["b"]]]], ["tr", [["td", ["$5"]], ["td", ["$10"]]]]], { align: [null, null], md: "| a | b |\n| --- | --- |\n| $5 | $10 |", csv: "a,b\n$5,$10" }],
   ]);
 });
 
@@ -426,7 +455,7 @@ test("core markdown includes the formula layout while copying keeps the TeX sour
 });
 
 test("formula delimiters leave dollar amounts and shell variables as prose", () => {
-  for (const text of ["$5 and $10", "$5/月，$10/月", "$100–$200", "$HOME and $PATH", "$x^2$", "inline $$x^2$$"])
+  for (const text of ["$5 and $10", "$5/月，$10/月", "$100–$200", "$HOME and $PATH", "inline $$x^2$$"])
     assert.deepEqual(read(text), [["p", [text]]]);
 });
 

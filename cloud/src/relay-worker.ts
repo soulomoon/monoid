@@ -9,6 +9,7 @@
 import { Container } from "@cloudflare/containers";
 import { bearerToken, denied, digest, limited, reply } from "./auth";
 import { publicOrigins } from "./compat";
+import { RELAY_TOKEN_TYPE } from "./grants";
 import type { RelayBudget } from "./relay";
 export { RelayBudget } from "./relay";
 
@@ -19,12 +20,56 @@ export interface RelayEnv {
   /** Its older origins, comma-separated (compat.ts): stations from before the rename have one as their relay. */
   PUBLIC_ORIGIN_ALIASES?: string;
   ADMIN_TOKEN?: string;
+  /**
+   * Whether the relay process asks clients for a relay token (grants.ts signRelayToken; relay-entrypoint.sh): `off`
+   * (unset: anyone, as before), `observe` (anyone, counting who carries a valid one), `enforce` (only those). Anything
+   * but `off` needs RELAY_TOKEN_KEYS and a relay image whose iroh-relay knows `access.signed_token`.
+   */
+  RELAY_ACCESS?: string;
+  /** The public keys relay tokens are signed with (the grant key's `x`, base64url), comma-separated (deploy.py). */
+  RELAY_TOKEN_KEYS?: string;
+}
+
+/** What `RELAY_ACCESS` says, anything else taken as `off`. */
+export function relayAccess(env: Pick<RelayEnv, "RELAY_ACCESS" | "RELAY_TOKEN_KEYS">): { RELAY_ACCESS: string; RELAY_TOKEN_KEYS: string } {
+  const keys = (env.RELAY_TOKEN_KEYS ?? "").split(",").map((k) => k.trim()).filter((k) => /^[A-Za-z0-9_-]{43}$/.test(k));
+  const access = env.RELAY_ACCESS === "observe" || env.RELAY_ACCESS === "enforce" ? env.RELAY_ACCESS : "off";
+  return access === "off" || keys.length === 0 ? { RELAY_ACCESS: "off", RELAY_TOKEN_KEYS: "" } : { RELAY_ACCESS: access, RELAY_TOKEN_KEYS: keys.join(",") };
+}
+
+/**
+ * A client's relay token, as iroh sends it (`Authorization: Bearer`, or `?token=` from a browser): only a JWT whose
+ * header says it is one (grants.ts RELAY_TOKEN_TYPE), or one handed on by the endpoint it names to another endpoint of
+ * its own (`<token>~<its Ed25519 signature, base64url>`: zzj3720/iroh `iroh_relay::delegate`, checked by the relay).
+ * Clients also send their account's access token here, which the budget once read (relay.ts); that never goes on to
+ * the relay process, nor anything else that is not a relay token.
+ */
+export function relayTokenOf(request: Request, url: URL): string | null {
+  const bearer = /^Bearer (\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+  for (const candidate of [bearer, url.searchParams.get("token")]) if (candidate && isRelayToken(candidate)) return candidate;
+  return null;
+}
+
+function isRelayToken(token: string): boolean {
+  const parts = /^([A-Za-z0-9_-]{1,512})\.[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{86}(?:~[A-Za-z0-9_-]{86})?$/.exec(token);
+  if (!parts) return false;
+  try {
+    const header = JSON.parse(atob(parts[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { typ?: unknown };
+    return header.typ === RELAY_TOKEN_TYPE;
+  } catch {
+    return false;
+  }
 }
 
 /** The iroh-relay process (Dockerfile), one; connections reach it only once the budget admits them. */
 export class Relay extends Container<RelayEnv> {
   defaultPort = 8080;
   sleepAfter = "10m";
+  constructor(ctx: DurableObjectState<{}>, env: RelayEnv) {
+    super(ctx, env);
+    // (read by relay-entrypoint.sh as the process starts: a change takes a restart, /v1/admin/relay/restart)
+    this.envVars = relayAccess(env);
+  }
   /** Its metrics (relay-entrypoint.sh), for the budget; null while it is not running, without starting it. */
   async metrics(): Promise<string | null> {
     if (!this.ctx.container?.running) return null;
@@ -59,8 +104,11 @@ export default {
       const headers = new Headers({ upgrade: "websocket" });
       const protocol = request.headers.get("sec-websocket-protocol");
       if (protocol) headers.set("sec-websocket-protocol", protocol);
+      // The client's relay token alone goes on, for the relay process to check (relay-entrypoint.sh), as a header.
+      const token = relayTokenOf(request, url);
+      if (token) headers.set("authorization", `Bearer ${token}`);
       try {
-        // Fixed routing and a fresh URL keep credentials, cookies and query values from the relay process and its logs.
+        // Fixed routing and a fresh URL keep cookies and query values from the relay process and its logs.
         const response = await env.RELAY.getByName("primary").fetch(new Request("http://relay/relay", { headers, signal: AbortSignal.timeout(15_000) }));
         if (!response.webSocket || response.status !== 101) return reply({ error: "relay_unavailable" }, 502);
         const selected = response.headers.get("sec-websocket-protocol");

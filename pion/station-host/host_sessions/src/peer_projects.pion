@@ -1,0 +1,224 @@
+import "station_common"
+import "base_codec"
+import "sql_db"
+import "station_sessions"
+import "station_store"
+import "station_sys"
+
+let OWNED_PROJECT_THREAD : String = "t.hidden_at IS NULL AND t.archived_at IS NULL AND EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=t.id AND m.left_at IS NULL AND s.archived_at IS NULL AND COALESCE(s.ws,?1)=?2 AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=s.key))"
+
+fn public_project_names(w : World, data : String, home : String, ws : String) -> Array[String] {
+  let root = match agent_root(w,data) { Ok(r) => r; Err(_) => return [] }
+  let workspace_root = match station_sessions::workspace_agent_home_path(root,optional(ws),optional(home)) { Ok(r) => r; Err(_) => return [] }
+  let raw = match station_sys::read_public_under_nofollow(workspace_root,"PROJECTS.jsonl",0L,524288L) {
+    Some((bytes,n)) if bytes.length().to_int64() == n => bytes.to_string()
+    _ => return []
+  }
+  let live : Map[String,Int64] = Map::new()
+  let removed : Map[String,Int64] = Map::new()
+  for line in raw.split("\n") {
+    let row = match base_codec::json_parse(line.trim()) { Ok(v) => v; Err(_) => continue }
+    let name = match station_store::normalize_project(field(row,"name")) { Ok(n) if n != "" => n; _ => continue }
+    let at = project_time(row,"updatedAt").unwrap_or(0L)
+    if prop(row,"deleted") is Bool(true) {
+      if at >= removed.get(name).unwrap_or(-1L) { removed.set(name,at) }
+      continue
+    }
+    match project_time(row,"deletedAt") { Some(t) if t > removed.get(name).unwrap_or(-1L) => removed.set(name,t); _ => () }
+    let mut updated = at
+    for key in ["noteAt","refsAt","noteClearedAt","refsClearedAt"] {
+      match project_time(row,key) { Some(t) if t > updated => updated = t; _ => () }
+    }
+    if updated >= live.get(name).unwrap_or(-1L) { live.set(name,updated) }
+  }
+  let projects : Array[String] = []
+  for name in live.keys() { if live[name] > removed.get(name).unwrap_or(-1L) { projects.push(name) } }
+  projects
+}
+
+fn project_time(row : base_codec::Json, key : String) -> Option[Int64] {
+  match prop(row,key) { Num(v,_) if sql_db::double_is_i64_integer(v) => Some(v.to_int64()); _ => None }
+}
+
+fn local_project_exists(db : sql_db::Db, home : String, ws : String, project : String) -> Result[Bool,sql_db::SqlError] {
+  let row = db.first("SELECT 1 FROM threads t WHERE t.project=?3 AND "+OWNED_PROJECT_THREAD+" LIMIT 1",[
+    base_codec::json_str(home),base_codec::json_str(ws),base_codec::json_str(project),
+  ])?
+  Ok(row.is_some())
+}
+
+fn peer_project_names(w : World, db : sql_db::Db, data : String, home : String, ws : String, request : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let known = public_project_names(w,data,home,ws)
+  let check = field(request,"check").trim()
+  if check != "" {
+    let exists = match station_store::normalize_project(check) {
+      Ok(name) => known.contains(name) || local_project_exists(db,home,ws,name)?
+      Err(_) => false
+    }
+    return Ok(base_codec::json_obj([("exists",base_codec::json_bool(exists))]))
+  }
+  let args = [base_codec::json_str(home),base_codec::json_str(ws)]
+  let projects : Map[String,Int] = Map::new()
+  for name in known { projects.set(name,0) }
+  for row in db.all("SELECT t.project AS name,COUNT(*) AS n FROM threads t WHERE t.project IS NOT NULL AND t.project<>'' AND "+OWNED_PROJECT_THREAD+" GROUP BY t.project ORDER BY t.project LIMIT 200",args)? {
+    projects.set(text_column(row,"name"),row_id(row,"n")?.to_int())
+  }
+  let tags : Map[String,Int] = Map::new()
+  for row in db.all("SELECT j.value AS name,COUNT(DISTINCT t.id) AS n FROM threads t JOIN json_each(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END) j WHERE j.type='text' AND "+OWNED_PROJECT_THREAD+" GROUP BY j.value ORDER BY j.value LIMIT 200",args)? {
+    tags.set(text_column(row,"name"),row_id(row,"n")?.to_int())
+  }
+  Ok(base_codec::json_obj([("projects",project_counts(projects)),("tags",project_counts(tags))]))
+}
+
+fn project_counts(items : Map[String,Int]) -> base_codec::Json {
+  let names : Array[String] = []
+  for name in items.keys() { names.push(name) }
+  for i in 1..<names.length() {
+    let name = names[i]
+    let mut j = i
+    while j > 0 {
+      let before = names[j-1]
+      if items[before] > items[name] || (items[before] == items[name] && before <= name) { break }
+      names[j] = before
+      j -= 1
+    }
+    names[j] = name
+  }
+  let out : Array[base_codec::Json] = []
+  for i in 0..<names.length() {
+    if i >= 200 { break }
+    let name = names[i]
+    let n = items[name]
+    let f = [("name",base_codec::json_str(name)),("count",base_codec::json_int(if n > 10000 { 10000 } else { n }))]
+    if n > 10000 { f.push(("countCapped",base_codec::json_bool(true))) }
+    out.push(base_codec::json_obj(f))
+  }
+  base_codec::json_arr(out)
+}
+
+fn classify_peer(w : World, remote : Remoting, cloud : base_codec::Json, ws : String, request : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  match prop(request,"rename") {
+    Obj(_) => return Err(reject("peer rename must run off-actor on WaitPool"))
+    _ => ()
+  }
+  let known = public_project_names(w,remote.data,field(cloud,"workspace"),ws)
+  match prop(request,"batch") {
+    Arr(items) => {
+      if items.length() > 500 { return Err(reject("batch supports at most 500 chats per call")) }
+      let results : Array[base_codec::Json] = []
+      for item in items {
+        let chat = base_codec::json_str(field(item,"chat").trim())
+        match classify_one(remote.db,cloud,ws,item,known) {
+          Ok(v) => results.push(base_codec::json_obj([("chat",chat),("ok",base_codec::json_bool(true)),("result",v)]))
+          Err(e) => results.push(base_codec::json_obj([("chat",chat),("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e.message))]))
+        }
+      }
+      Ok(base_codec::json_obj([("results",base_codec::json_arr(results))]))
+    }
+    _ => classify_one(remote.db,cloud,ws,request,known)
+  }
+}
+
+fn project_change_tags(args : base_codec::Json, key : String, strict : Bool) -> Result[Option[Array[String]],sql_db::SqlError] {
+  match base_codec::json_get(args,key) {
+    None => Ok(None)
+    Some(Arr(items)) => {
+      let out : Array[String] = []
+      for item in items {
+        match item { Str(tag) if tag.trim() != "" => out.push(tag.trim()); Str(_) => (); _ if strict => return Err(reject(key+" must be an array of strings")); _ => () }
+      }
+      if !strict { return Ok(Some(out)) }
+      match station_store::normalize_tags(out,strict=true) { Ok(tags) => Ok(Some(tags)); Err(e) => Err(reject(e)) }
+    }
+    _ => Err(reject(key+" must be an array of strings"))
+  }
+}
+
+fn classify_one(db : sql_db::Db, cloud : base_codec::Json, ws : String, ask : base_codec::Json, known : Array[String]) -> Result[base_codec::Json,sql_db::SqlError] {
+  db.tx(fn(tx : sql_db::Db) -> Result[base_codec::Json,sql_db::SqlError] {
+    classify_one_in_tx(tx,cloud,ws,ask,known)
+  })
+}
+
+fn classify_one_in_tx(db : sql_db::Db, cloud : base_codec::Json, ws : String, ask : base_codec::Json, known : Array[String]) -> Result[base_codec::Json,sql_db::SqlError] {
+  if !(ask is Obj(_)) { return Err(reject("item must be an object")) }
+  let chat = field(ask,"chat").trim()
+  if chat == "" { return Err(reject("chat is required")) }
+  let tags = project_change_tags(ask,"tags",true)?
+  let add = project_change_tags(ask,"tags_add",true)?
+  let remove = project_change_tags(ask,"tags_remove",false)?
+  if tags.is_some() && (add.is_some() || remove.is_some()) { return Err(reject("cannot combine tags with tags_add or tags_remove")) }
+  let new_project = match base_codec::json_get(ask,"project") {
+    None => None
+    Some(Str(given)) => match station_store::normalize_project(given) { Ok(v) => Some(v); Err(e) => return Err(reject(e)) }
+    _ => return Err(reject("project must be a string (use an empty string for unclassified)"))
+  }
+  let name = new_project.unwrap_or("")
+  if name != "" && !known.contains(name) && !local_project_exists(db,field(cloud,"workspace"),ws,name)? {
+    return Err(reject("unknown project "+name))
+  }
+  let thread = peer_thread(db,cloud,ws,chat)?
+  let id = sql_db::row_val(thread,"id")
+  let before_project = sql_db::row_val(thread,"project")
+  let project = match new_project { Some(v) => base_codec::json_str(v); None => before_project }
+  let before_tags = match base_codec::json_parse(text_column(thread,"tags")) { Ok(v) => string_items(v); Err(_) => [] }
+  let after_tags : Array[String] = []
+  match tags {
+    Some(replace) => { for tag in replace { after_tags.push(tag) } }
+    None => {
+      let drop = remove.unwrap_or([])
+      for tag in before_tags { if !drop.contains(tag) { after_tags.push(tag) } }
+      for tag in add.unwrap_or([]) {
+        if !after_tags.contains(tag) {
+          if after_tags.length() >= station_store::MAX_THREAD_TAGS { return Err(reject("at most 3 tags are allowed")) }
+          after_tags.push(tag)
+        }
+      }
+    }
+  }
+  let old = before_tags.join("\x00")
+  let changed = base_codec::json_stringify(project) != base_codec::json_stringify(before_project) || after_tags.join("\x00") != old
+  let locked = sql_db::row_val(thread,"project_locked") is Num(n,_) && n == 1.0
+  if changed && locked { return Err(reject("this chat's classification is locked by a member")) }
+  let tag_json : Array[base_codec::Json] = []
+  for tag in after_tags { tag_json.push(base_codec::json_str(tag)) }
+  let tag_array = base_codec::json_arr(tag_json)
+  if changed {
+    let stored = if after_tags.length() == 0 { base_codec::json_null() } else { base_codec::json_str(base_codec::json_stringify(tag_array)) }
+    let _ = db.run("UPDATE threads SET project=?1,tags=?2 WHERE id=?3",[project,stored,id])?
+  }
+  Ok(base_codec::json_obj([("updated",base_codec::json_bool(changed)),("thread",id),("project",project),("projectLocked",base_codec::json_bool(locked)),("tags",tag_array)]))
+}
+
+let CLASSIFICATION_FIELDS : Array[String] = ["project","tags","tags_add","tags_remove"]
+let CHAT_SETTING_FIELDS : Array[String] = ["runtime","model","effort","profile","profiles","fast","speed","context","repick","preset"]
+
+fn has_classification(args : base_codec::Json) -> Bool {
+  for key in CLASSIFICATION_FIELDS { if base_codec::json_get(args,key).is_some() { return true } }
+  false
+}
+
+fn has_chat_settings(args : base_codec::Json) -> Bool {
+  if base_codec::json_get(args,"for").is_some() { return true }
+  for key in CHAT_SETTING_FIELDS { if base_codec::json_get(args,key).is_some() { return true } }
+  false
+}
+
+fn classified_request(caller : String, chat : String, args : base_codec::Json) -> base_codec::Json {
+  let fields = [("method",base_codec::json_str("thread.classify")),("session",base_codec::json_str(caller)),("chat",base_codec::json_str(chat))]
+  for key in CLASSIFICATION_FIELDS {
+    match base_codec::json_get(args,key) { Some(v) => fields.push((key,v)); None => () }
+  }
+  base_codec::json_obj(fields)
+}
+
+fn classified_here(w : World, db : sql_db::Db, owner : TurnOwner, cloud : base_codec::Json, workspace : Option[String], caller : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let home = field(cloud,"workspace")
+  let ws = workspace.unwrap_or(home)
+  if ws=="*" { return Err(reject("workspace required")) }
+  let name = field(args,"chat").trim()
+  let reference = if name=="" || station_common::ascii_lower(name)=="self" { caller } else { name }
+  let request = classified_request(caller,reference,args)
+  let known = public_project_names(w,owner.data,home,ws)
+  classify_one(db,cloud,ws,request,known)
+}

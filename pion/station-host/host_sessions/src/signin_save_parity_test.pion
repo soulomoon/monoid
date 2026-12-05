@@ -1,0 +1,219 @@
+// Parity tests for `station/test/signin-save-index.test.ts` against `builders_core::signin_save_step`.
+
+import "base_codec"
+import "builders_core"
+import "sql_db"
+
+let SIGNIN_SAVE_SCHEMA : String = "CREATE TABLE signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+" CREATE INDEX signin_asks_by_session ON signin_asks (session, status);" +
+" CREATE TABLE IF NOT EXISTS signin_save_lookup (ask TEXT PRIMARY KEY, session TEXT NOT NULL, save TEXT NOT NULL) WITHOUT ROWID;" +
+" CREATE INDEX IF NOT EXISTS signin_save_by_request ON signin_save_lookup (session, save, ask);" +
+" CREATE TABLE IF NOT EXISTS signin_save_progress (session TEXT PRIMARY KEY, status TEXT, row INTEGER, done INTEGER NOT NULL) WITHOUT ROWID;" +
+" CREATE TABLE IF NOT EXISTS signin_save_pending (session TEXT NOT NULL, save TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY (session, save)) WITHOUT ROWID;" +
+" CREATE TRIGGER IF NOT EXISTS signin_save_add AFTER INSERT ON signin_asks BEGIN" +
+"   DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));" +
+"   INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save') WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);" +
+" END;" +
+" CREATE TRIGGER IF NOT EXISTS signin_save_change AFTER UPDATE OF id, session, body ON signin_asks BEGIN" +
+"   DELETE FROM signin_save_lookup WHERE ask = OLD.id AND OLD.id IS NOT NEW.id;" +
+"   DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));" +
+"   INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save') WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);" +
+" END;" +
+" CREATE TRIGGER IF NOT EXISTS signin_save_drop AFTER DELETE ON signin_asks BEGIN" +
+"   DELETE FROM signin_save_lookup WHERE ask = OLD.id;" +
+" END;"
+
+fn signin_int_col(row : Map[String, base_codec::Json], key : String) -> Int {
+  match sql_db::row_val(row, key) {
+    Num(n, _) => n.to_int()
+    _ => -1
+  }
+}
+
+fn signin_add(db : sql_db::Db, id : String, session : String, status : String, save : Option[String]) -> Unit {
+  let body = match save {
+    Some(sv) => base_codec::json_stringify(
+      base_codec::json_obj([
+        ("id", base_codec::json_str(id)),
+        ("session", base_codec::json_str(session)),
+        ("status", base_codec::json_str(status)),
+        ("save", base_codec::json_str(sv)),
+      ]),
+    )
+    None => base_codec::json_stringify(
+      base_codec::json_obj([
+        ("id", base_codec::json_str(id)),
+        ("session", base_codec::json_str(session)),
+        ("status", base_codec::json_str(status)),
+      ]),
+    )
+  }
+  debug_assert(
+    db.run(
+      "INSERT INTO signin_asks (id, session, owner, status, body) VALUES (?1, ?2, 'p', ?3, ?4)",
+      [base_codec::json_str(id), base_codec::json_str(session), base_codec::json_str(status), base_codec::json_str(body)],
+    ).is_ok(),
+    "insert signin_ask " + id,
+  )
+}
+
+fn signin_set_diff_count(db : sql_db::Db, filter_session : Option[String]) -> Int {
+  let (sql, args) = match filter_session {
+    Some(s) => (
+      "SELECT COUNT(*) AS diff FROM (" +
+      "SELECT * FROM (SELECT ask, session, save FROM signin_save_lookup WHERE session = ?1 EXCEPT SELECT id, session, json_extract(body, '$.save') FROM signin_asks WHERE session = ?1 AND json_type(body, '$.save') = 'text')" +
+      " UNION ALL " +
+      "SELECT * FROM (SELECT id, session, json_extract(body, '$.save') FROM signin_asks WHERE session = ?1 AND json_type(body, '$.save') = 'text' EXCEPT SELECT ask, session, save FROM signin_save_lookup WHERE session = ?1)" +
+      ")",
+      [base_codec::json_str(s)],
+    )
+    None => (
+      "SELECT COUNT(*) AS diff FROM (" +
+      "SELECT * FROM (SELECT ask, session, save FROM signin_save_lookup EXCEPT SELECT id, session, json_extract(body, '$.save') FROM signin_asks WHERE json_type(body, '$.save') = 'text')" +
+      " UNION ALL " +
+      "SELECT * FROM (SELECT id, session, json_extract(body, '$.save') FROM signin_asks WHERE json_type(body, '$.save') = 'text' EXCEPT SELECT ask, session, save FROM signin_save_lookup)" +
+      ")",
+      [],
+    )
+  }
+  match db.first(sql, args) {
+    Ok(Some(r)) => signin_int_col(r, "diff")
+    Ok(None) => panic("signin_set_diff_count returned None")
+    Err(e) => panic("signin_set_diff_count sql error: " + e.message)
+  }
+}
+
+test "parity(signin-save-index): bounded resumable session batches, cursor resume, and covering query plan" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  debug_assert(
+    db.exec(
+      "CREATE TABLE signin_asks (id TEXT PRIMARY KEY, session TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+      " CREATE INDEX signin_asks_by_session ON signin_asks (session, status);",
+    ).is_ok(),
+    "base table",
+  )
+  for n in 0..<20 {
+    signin_add(db, "other-" + n.to_string(), "other", "done", Some("save-other-" + n.to_string()))
+  }
+  signin_add(db, "a", "target", "done", Some("save-a"))
+  signin_add(db, "b", "target", "done", None)
+  signin_add(db, "c", "target", "pending", Some("save-c"))
+  // Install lookup tables and triggers after old rows exist (triggers do not backfill old rows).
+  debug_assert(
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS signin_save_lookup (ask TEXT PRIMARY KEY, session TEXT NOT NULL, save TEXT NOT NULL) WITHOUT ROWID;" +
+      " CREATE INDEX IF NOT EXISTS signin_save_by_request ON signin_save_lookup (session, save, ask);" +
+      " CREATE TABLE IF NOT EXISTS signin_save_progress (session TEXT PRIMARY KEY, status TEXT, row INTEGER, done INTEGER NOT NULL) WITHOUT ROWID;" +
+      " CREATE TRIGGER IF NOT EXISTS signin_save_add AFTER INSERT ON signin_asks BEGIN" +
+      "   DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));" +
+      "   INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save') WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);" +
+      " END;" +
+      " CREATE TRIGGER IF NOT EXISTS signin_save_change AFTER UPDATE OF id, session, body ON signin_asks BEGIN" +
+      "   DELETE FROM signin_save_lookup WHERE ask = OLD.id AND OLD.id IS NOT NEW.id;" +
+      "   DELETE FROM signin_save_lookup WHERE ask = NEW.id AND (session IS NOT NEW.session OR save IS NOT json_extract(NEW.body, '$.save'));" +
+      "   INSERT INTO signin_save_lookup (ask, session, save) SELECT NEW.id, NEW.session, json_extract(NEW.body, '$.save') WHERE json_type(NEW.body, '$.save') = 'text' AND NOT EXISTS (SELECT 1 FROM signin_save_lookup WHERE ask = NEW.id);" +
+      " END;" +
+      " CREATE TRIGGER IF NOT EXISTS signin_save_drop AFTER DELETE ON signin_asks BEGIN" +
+      "   DELETE FROM signin_save_lookup WHERE ask = OLD.id;" +
+      " END;",
+    ).is_ok(),
+    "install lookup",
+  )
+  let before_cnt = match db.first("SELECT COUNT(*) AS c FROM signin_save_lookup", []) {
+    Ok(Some(r)) => signin_int_col(r, "c")
+    _ => -1
+  }
+  debug_assert(before_cnt == 0, "lookup starts empty before backfill steps")
+  // Step 1 with limit=1 indexes first target row without finishing.
+  debug_assert(
+    match builders_core::signin_save_step(db, "target", limit=1) {
+      Ok(false) => true
+      _ => false
+    },
+    "first step limit=1 not done",
+  )
+  // Mutate row 'c' and add 'new' behind the cursor while in progress.
+  debug_assert(
+    db.run(
+      "UPDATE signin_asks SET status='aaa', body='{\"id\":\"c\",\"session\":\"target\",\"status\":\"aaa\",\"save\":\"save-c2\"}' WHERE id='c'",
+      [],
+    ).is_ok(),
+    "update c",
+  )
+  signin_add(db, "new", "target", "aaa", Some("save-new"))
+  let mut steps = 0
+  let mut done = false
+  while !done && steps < 10 {
+    steps = steps + 1
+    match builders_core::signin_save_step(db, "target", limit=1) {
+      Ok(d) => done = d
+      Err(_) => panic("signin_save_step failed")
+    }
+  }
+  debug_assert(done && steps < 10, "resumable batches complete")
+  debug_assert(signin_set_diff_count(db, Some("target")) == 0, "target lookup matches signin_asks bidirectionally")
+  // Other session untouched.
+  let other_cnt = match db.first("SELECT COUNT(*) AS c FROM signin_save_lookup WHERE session='other'", []) {
+    Ok(Some(r)) => signin_int_col(r, "c")
+    _ => -1
+  }
+  debug_assert(other_cnt == 0, "other session not indexed by target backfill")
+  // Verify exact covering index in EXPLAIN QUERY PLAN.
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN SELECT a.body FROM signin_save_lookup l INDEXED BY signin_save_by_request JOIN signin_asks a ON a.id = l.ask WHERE l.session = ?1 AND l.save = ?2 ORDER BY a.status, a.rowid LIMIT 1",
+    [base_codec::json_str("target"), base_codec::json_str("save-a")],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("explain failed: " + e.message)
+  }
+  let mut has_covering = false
+  for r in plan_rows {
+    if text_column(r, "detail").contains("COVERING INDEX signin_save_by_request") {
+      has_covering = true
+    }
+  }
+  debug_assert(has_covering, "SIGNIN_SAVE uses COVERING INDEX signin_save_by_request")
+  // Resumed batch must use production SIGNIN_SAVE_RESUME_SAME_STATUS_SQL with exact `(session=? AND status=? AND rowid>?)` seek.
+  let seek_plan = match db.all(
+    "EXPLAIN QUERY PLAN " + builders_core::SIGNIN_SAVE_RESUME_SAME_STATUS_SQL,
+    [base_codec::json_str("target"), base_codec::json_int(2), base_codec::json_str("done"), base_codec::json_str("1")],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("seek explain failed: " + e.message)
+  }
+  let mut uses_rowid_seek = false
+  for r in seek_plan {
+    let detail = text_column(r, "detail")
+    if detail.contains("INDEX signin_asks_by_session (session=? AND status=? AND rowid>?)") {
+      uses_rowid_seek = true
+    }
+  }
+  debug_assert(uses_rowid_seek, "production SIGNIN_SAVE_RESUME_SAME_STATUS_SQL must seek on (session=? AND status=? AND rowid>?)")
+  // Recursive triggers OFF and ON stay synchronized across UPDATE / INSERT OR IGNORE / INSERT OR REPLACE / UPDATE OR REPLACE / DELETE.
+  for rec in [false, true] {
+    let db2 = match sql_db::Db::create(":memory:") {
+      Ok(d) => d
+      Err(e) => panic("create db2: " + e.message)
+    }
+    debug_assert(db2.exec(if rec { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }).is_ok(), "pragma")
+    debug_assert(db2.exec(SIGNIN_SAVE_SCHEMA).is_ok(), "schema")
+    signin_add(db2, "a", "one", "done", Some("save-a"))
+    signin_add(db2, "b", "one", "done", Some("save-b"))
+    debug_assert(signin_set_diff_count(db2, None) == 0, "initial")
+    debug_assert(db2.run("UPDATE signin_asks SET session='two', body='{\"id\":\"a\",\"session\":\"two\",\"save\":\"save-new\"}' WHERE id='a'", []).is_ok(), "update")
+    debug_assert(signin_set_diff_count(db2, None) == 0, "after update")
+    debug_assert(db2.run("INSERT OR IGNORE INTO signin_asks (id,session,owner,status,body) VALUES ('a','one','p','done','{\"save\":\"ignored\"}')", []).is_ok(), "ignore")
+    debug_assert(signin_set_diff_count(db2, None) == 0, "after insert or ignore")
+    debug_assert(db2.run("INSERT OR REPLACE INTO signin_asks (id,session,owner,status,body) VALUES ('a','one','p','done','{\"save\":\"replaced\"}')", []).is_ok(), "replace")
+    debug_assert(signin_set_diff_count(db2, None) == 0, "after insert or replace")
+    debug_assert(db2.run("UPDATE OR REPLACE signin_asks SET id='b', body='{\"save\":\"evicted\"}' WHERE id='a'", []).is_ok(), "update or replace")
+    debug_assert(signin_set_diff_count(db2, None) == 0, "after update or replace")
+    debug_assert(db2.run("DELETE FROM signin_asks WHERE id='b'", []).is_ok(), "delete")
+    debug_assert(signin_set_diff_count(db2, None) == 0, "after delete")
+    let _ = db2.close()
+  }
+  let _ = db.close()
+}

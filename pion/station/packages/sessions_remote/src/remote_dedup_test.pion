@@ -1,0 +1,316 @@
+// Deterministic unit tests for `sessions_remote` idle mirror dedup preemption & volume-vs-platform support.
+
+import "base_codec"
+import "effect"
+import "host_shim"
+import "sessions_core"
+
+fn pump_dedup_test(
+  host : sessions_core::SessionHost,
+  gen : sessions_core::HubGen,
+  mem : sessions_core::MemHostTransport,
+  fs : MemFs,
+  cur : PumpCursor,
+  rpc_handler : (String, Array[base_codec::Json]) -> base_codec::Json,
+  on_dedup_shell : (String, base_codec::Json) -> Option[(String, String)],
+) -> Unit {
+  let mut guard_rounds = 0
+  while guard_rounds < 500 {
+    guard_rounds = guard_rounds + 1
+    host.tick()
+    let mut progressed = false
+    while cur.shell_cursor < mem.shell_calls.length() {
+      let call = mem.shell_calls[cur.shell_cursor]
+      cur.shell_cursor = cur.shell_cursor + 1
+      let args = match sessions_core::parse_json_strict(call.json) {
+        Ok(j) => j
+        Err(_) => base_codec::json_obj([])
+      }
+      let (json, err) = match on_dedup_shell(call.op, args) {
+        Some(ans) => ans
+        None => fs.handle_shell(call)
+      }
+      host.dispatch_event(
+        host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
+          id: call.id,
+          error: err,
+          json: json,
+          bytes: None,
+        }),
+      )
+      progressed = true
+    }
+    while cur.stdout_cursor < mem.stdout_lines.length() {
+      let line = mem.stdout_lines[cur.stdout_cursor]
+      cur.stdout_cursor = cur.stdout_cursor + 1
+      match sessions_core::parse_json_strict(line) {
+        Ok(msg) => {
+          match sessions_core::jget(msg, "rpc") {
+            Some(base_codec::Json::Num(id_f, _)) => {
+              let f = sessions_core::text_of(msg, "fn")
+              let args = match sessions_core::field_of(msg, "args") {
+                base_codec::Json::Arr(a) => a
+                _ => []
+              }
+              let reply_v = rpc_handler(f, args)
+              gen.handle_answer(host, id_f.to_int(), base_codec::json_obj([("value", reply_v)]))
+              progressed = true
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if !progressed && host.rt.idle() {
+      break
+    }
+  }
+}
+
+fn make_dedup_remote_ctx() -> (
+  sessions_core::SessionHost,
+  sessions_core::HubGen,
+  sessions_core::MemHostTransport,
+  MemFs,
+  RemoteState,
+  RemoteCtx,
+) {
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let gen = sessions_core::HubGen::new(host, 1)
+  let state = RemoteState::new_with_fmt(test_fmt_num)
+  let fs = MemFs::new("/")
+  let called_ops : Array[String] = []
+  let dirsync = make_fake_dirsync(Map::new(), Map::new(), called_ops)
+  let dispatch = sessions_core::SessionDispatch::stub()
+  let ctx = RemoteCtx::new(host, gen, "/", state, dispatch, dirsync)
+  state.root = "/data/remote"
+  (host, gen, mem, fs, state, ctx)
+}
+
+test "sessions_remote: sync.begin preemption while awaiting running_owners_k invokes zero fs.dedup" {
+  let (host, gen, mem, fs, state, ctx) = make_dedup_remote_ctx()
+  let cur = PumpCursor::new()
+  let by_ws : Map[String, Array[String]] = Map::new()
+  by_ws.set("ws-a", ["/data/remote/m1", "/data/remote/m2"])
+
+  let dedup_calls : Array[String] = []
+  let cancel_calls : Array[String] = []
+  let mut preempted_once = false
+  let mut dedup_done = false
+
+  let start_gen = state.dedup_preempt_gen
+  state.dedup_running = true
+  state.dedup_preempted = false
+  fork_test(host, fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.run_idle_dedup_k(by_ws, start_gen, fn(_ex : effect::Exit[Unit]) -> Unit {
+      dedup_done = true
+      tk(effect::Exit::Succeeded(()))
+    })
+  })
+
+  let rpc = fn(f : String, _args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "node.diskLow" {
+      return sessions_core::jbool(false)
+    }
+    if f == "store.jobsUp" {
+      // Simulate foreground `sync.begin` arriving right while `run_idle_dedup_k` awaits `running_owners_k`,
+      // before any remote task job is running (so `store.jobsUp` still returns `[]`).
+      if !preempted_once {
+        preempted_once = true
+        let req = base_codec::json_obj([
+          ("method", sessions_core::jstr("sync.begin")),
+          ("session", sessions_core::jstr("s1")),
+          ("key", sessions_core::jstr("k1")),
+        ])
+        fork_test(host, fn(hk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          ctx.remote_called_k(
+            "handle",
+            [sessions_core::jstr("ws-a"), sessions_core::jstr("peer1"), req],
+            fn(_ex : effect::Exit[base_codec::Json]) -> Unit {
+              hk(effect::Exit::Succeeded(()))
+            },
+          )
+        })
+        // Advance one runtime tick so the foreground `handle(sync.begin)` fiber executes BEFORE
+        // `store.jobsUp` resolves back into `run_idle_dedup_k`.
+        host.tick()
+      }
+      return base_codec::json_arr([])
+    }
+    base_codec::json_null()
+  }
+
+  let on_shell = fn(op : String, args : base_codec::Json) -> Option[(String, String)] {
+    if op == "fs.dedup" {
+      dedup_calls.push(sessions_core::text_of(args, "sessionKey"))
+      return Some(("{\"supported\":true,\"done\":true,\"extentsDedupedFiles\":0}", ""))
+    }
+    if op == "fs.dedup_cancel" {
+      cancel_calls.push(sessions_core::text_of(args, "sessionKey"))
+      return Some(("{\"cancelled\":true}", ""))
+    }
+    None
+  }
+
+  pump_dedup_test(host, gen, mem, fs, cur, rpc, on_shell)
+  assert(preempted_once)
+  assert(dedup_done)
+  assert(!state.dedup_running)
+  assert(dedup_calls.length() == 0)
+  assert(cancel_calls.length() >= 1)
+  assert_holding_zero(host)
+}
+
+test "sessions_remote: volume-unsupported ws-a still runs ws-b; platform-unsupported locks global" {
+  let (host, gen, mem, fs, state, ctx) = make_dedup_remote_ctx()
+  let cur = PumpCursor::new()
+  let by_ws : Map[String, Array[String]] = Map::new()
+  by_ws.set("ws-a", ["/tmpfs/m1", "/tmpfs/m2"])
+  by_ws.set("ws-b", ["/btrfs/m1", "/btrfs/m2"])
+
+  let dedup_keys : Array[String] = []
+  let mut pass1_done = false
+  let start_gen = state.dedup_preempt_gen
+  state.dedup_running = true
+  state.dedup_preempted = false
+  fork_test(host, fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.run_idle_dedup_k(by_ws, start_gen, fn(_ex : effect::Exit[Unit]) -> Unit {
+      pass1_done = true
+      tk(effect::Exit::Succeeded(()))
+    })
+  })
+
+  let rpc = fn(f : String, _args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "node.diskLow" {
+      return sessions_core::jbool(false)
+    }
+    if f == "store.jobsUp" {
+      return base_codec::json_arr([])
+    }
+    base_codec::json_null()
+  }
+
+  let on_shell_pass1 = fn(op : String, args : base_codec::Json) -> Option[(String, String)] {
+    if op == "fs.dedup" {
+      let key = sessions_core::text_of(args, "sessionKey")
+      dedup_keys.push(key)
+      if key == "ws:ws-a" {
+        return Some(("{\"supported\":false,\"reason\":\"fs-reflink-unsupported\",\"done\":true}", ""))
+      }
+      return Some(("{\"supported\":true,\"phase\":\"done\",\"done\":true,\"extentsDedupedFiles\":1,\"extentsDedupedBytes\":65536,\"matchedBytes\":65536}", ""))
+    }
+    None
+  }
+
+  pump_dedup_test(host, gen, mem, fs, cur, rpc, on_shell_pass1)
+  assert(pass1_done)
+  assert(!state.dedup_unsupported)
+  assert(dedup_keys.length() == 2)
+
+  // Platform-level apfs-inplace-unsupported DOES lock global `dedup_unsupported = true`.
+  let mut pass2_done = false
+  let start_gen2 = state.dedup_preempt_gen
+  state.dedup_running = true
+  state.dedup_preempted = false
+  fork_test(host, fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.run_idle_dedup_k(by_ws, start_gen2, fn(_ex : effect::Exit[Unit]) -> Unit {
+      pass2_done = true
+      tk(effect::Exit::Succeeded(()))
+    })
+  })
+  let on_shell_pass2 = fn(op : String, _args : base_codec::Json) -> Option[(String, String)] {
+    if op == "fs.dedup" {
+      return Some(("{\"supported\":false,\"reason\":\"apfs-inplace-unsupported\",\"done\":true}", ""))
+    }
+    None
+  }
+  pump_dedup_test(host, gen, mem, fs, cur, rpc, on_shell_pass2)
+  assert(pass2_done)
+  assert(state.dedup_unsupported)
+  assert_holding_zero(host)
+}
+
+test "sessions_remote: sync.begin during sweep_k tombstone cleanup after candidate collection invokes zero fs.dedup" {
+  let (host, gen, mem, fs, state, ctx) = make_dedup_remote_ctx()
+  let cur = PumpCursor::new()
+  let now = 100000000.0
+  let quiet_at = now - 600000.0
+  let room_dir = ctx.room("ws-a", "peer1", "s1")
+  fs.add_file(
+    ctx.rjoin([room_dir, "session.json"]),
+    "{\"workspace\":\"ws-a\",\"station\":\"peer1\",\"session\":\"s1\",\"seen\":" + quiet_at.to_string() + "}",
+  )
+  fs.add_file(ctx.rjoin([room_dir, "mirrors", "m1.json"]), "{\"files\":{}}")
+  fs.add_file(ctx.rjoin([room_dir, "mirrors", "m2.json"]), "{\"files\":{}}")
+  fs.add_file(
+    ctx.rjoin([room_dir, "mirrors-used.json"]),
+    "{\"m1\":" + quiet_at.to_string() + ",\"m2\":" + quiet_at.to_string() + "}",
+  )
+  // Tombstone forces async post-collection cleanup I/O (`node.removeTask`) AFTER room lane release
+  // and BEFORE `sweep_k` checks whether to spawn `run_idle_dedup_k`.
+  fs.add_dir(ctx.rjoin([state.root, "tombstones", "stale-tomb"]))
+
+  let dedup_calls : Array[String] = []
+  let mut disk_low_calls = 0
+  let mut remove_task_called = false
+  let mut sweep_done = false
+
+  fork_test(host, fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ctx.sweep_k(now, fn(_ex : effect::Exit[Unit]) -> Unit {
+      sweep_done = true
+      tk(effect::Exit::Succeeded(()))
+    })
+  })
+
+  let rpc = fn(f : String, _args : Array[base_codec::Json]) -> base_codec::Json {
+    if f == "node.seenAt" {
+      return sessions_core::jnum(quiet_at)
+    }
+    if f == "store.jobsUp" {
+      return base_codec::json_arr([])
+    }
+    if f == "node.diskLow" {
+      disk_low_calls = disk_low_calls + 1
+      return sessions_core::jbool(false)
+    }
+    if f == "node.removeTask" {
+      if !remove_task_called {
+        remove_task_called = true
+        let req = base_codec::json_obj([
+          ("method", sessions_core::jstr("sync.begin")),
+          ("session", sessions_core::jstr("s1")),
+          ("key", sessions_core::jstr("k1")),
+        ])
+        fork_test(host, fn(hk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          ctx.remote_called_k(
+            "handle",
+            [sessions_core::jstr("ws-a"), sessions_core::jstr("peer1"), req],
+            fn(_ex : effect::Exit[base_codec::Json]) -> Unit {
+              hk(effect::Exit::Succeeded(()))
+            },
+          )
+        })
+        host.tick()
+      }
+      return base_codec::json_null()
+    }
+    base_codec::json_null()
+  }
+
+  let on_shell = fn(op : String, args : base_codec::Json) -> Option[(String, String)] {
+    if op == "fs.dedup" {
+      dedup_calls.push(sessions_core::text_of(args, "sessionKey"))
+      return Some(("{\"supported\":true,\"done\":true,\"extentsDedupedFiles\":0}", ""))
+    }
+    None
+  }
+
+  pump_dedup_test(host, gen, mem, fs, cur, rpc, on_shell)
+  assert(sweep_done)
+  assert(remove_task_called)
+  assert(disk_low_calls == 0)
+  assert(dedup_calls.length() == 0)
+  assert_holding_zero(host)
+}

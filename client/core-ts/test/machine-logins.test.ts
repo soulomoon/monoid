@@ -210,6 +210,32 @@ test("a login the station's own browser can do: its button's words (back to it w
   core.close();
 });
 
+test("a page to open that is the station's own (rclone's start page on its loopback, http or https): never a link here; its station's browser offered, else what to ask its agent for", async () => {
+  const local = { id: "l4", name: "rclone", command: ["rclone", "config", "create", "gdrive", "drive"], state: "browser", step: "open", url: "http://127.0.0.1:53682/auth?state=S7aTe", domain: "127.0.0.1:53682", waiting: false, by: { email: "a@x.com", name: "张三" }, startedAt: 3, expiresAt: 4 };
+  const tls = { ...local, id: "l7", url: "https://localhost:8443/start", domain: "localhost:8443" };
+  const { host, core } = await started({ ...base(), "GET /machine-logins": { logins: [{ ...local, browser: true }, { ...local, id: "l5" }, { ...local, id: "l6", url: undefined }, tls] } });
+  const ui = core.connect();
+  const values = new Map();
+  subscribe(core, ui, 1, { topic: "machineLogin", station: ST, id: "l4" });
+  subscribe(core, ui, 2, { topic: "machineLogin", station: ST, id: "l5" });
+  subscribe(core, ui, 3, { topic: "machineLogin", station: ST, id: "l6" });
+  subscribe(core, ui, 4, { topic: "machineLogin", station: ST, id: "l7" });
+  await host.settle();
+  drain(host, values);
+  const ask = "这个登录的页面只能在 studio 上打开：让 agent 换一种会给出登录链接或验证码的方式登录";
+  assert.deepEqual([v(values, 1).url, v(values, 1).browser, v(values, 1).stationOnly, v(values, 1).statusText], [undefined, true, true, "这个登录的页面只能在 studio 上打开"]);
+  assert.deepEqual([v(values, 2).url, v(values, 2).browser, v(values, 2).stationOnly, v(values, 2).statusText], [undefined, undefined, true, ask]);
+  // An https page on a loopback host is the station's as well.
+  assert.deepEqual([v(values, 4).url, v(values, 4).stationOnly, v(values, 4).statusText], [undefined, true, ask]);
+  // A read-only member's (no page told): as before.
+  assert.deepEqual([v(values, 3).stationOnly, v(values, 3).statusText], [undefined, "在浏览器里完成登录"]);
+  // Nothing of it is opened on this device.
+  call(core, ui, 5, "machineLogin.open", { station: ST, id: "l7" });
+  await host.settle();
+  assert.equal((answers(drain(host, values), 5)?.error as any)?.message, "这个登录现在没有要打开的网页");
+  core.close();
+});
+
 /// Listeners as a desktop app's host has them, here a queue a test hands requests to; what was opened, and what each
 /// request was answered.
 function listeners(refuse: string[] = []) {

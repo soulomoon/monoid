@@ -67,6 +67,8 @@ test("a change's sidebar items and a chat's view read their own shares and opene
     const share = store.db.prepare("INSERT INTO chat_shares (session, shared, write, by, at) VALUES (?, ?, 0, 'ada@x.com', ?)");
     const open = store.db.prepare("INSERT INTO opened_chats (child_station, child, parent_station, parent, key, created_at) VALUES ('', ?, '', ?, ?, 1)");
     share.run("k", shared, Date.now());
+    // (the chat its share gives, kept with it: its view shows the share)
+    store.db.prepare("UPDATE chat_shares SET thread = ? WHERE session = 'k'").run(chat.id);
     open.run("k", "p", "o");
     for (let i = 0; i < 500; i++) {
       store.insertSession({ key: `s${i}`, connect: "chat", runtime: "claude", profile: "cc", workspace: `/w/${i}`, token: `t${i}`, createdAt: 1, lastActiveAt: 1, createdBy: "ada@x.com" } as any);
@@ -199,6 +201,86 @@ test("the jobs up are listed with their own chats, not every job and chat the st
       const open = ops.openJobs!(reader, { viewer, lang: "zh" }) as any[];
       assert.deepEqual(open.map((j) => [j.id, j.chat?.id, j.chat?.archived]), [["j1", "k", false], ["j2", "old", true]]);
       for (const table of ["jobs", "sessions", "threads"]) assert.ok((counts[table] ?? 0) < 30, `${table}: ${counts[table]} rows read`);
+      // Scoped archived chatRows returns the archived row when archived=true and omits it when archived is omitted/false,
+      // reading only the scoped chat's rows rather than scanning all 300 chats.
+      store.setThreadHidden(gone.id, true, MANUAL);
+      const activeScoped = ops.chatRows!(reader, { viewer, sessions: ["old"], threads: [] }) as any;
+      assert.deepEqual(activeScoped.rows, []);
+      for (const k of Object.keys(counts)) delete counts[k];
+      const archivedScoped = ops.chatRows!(reader, { viewer, sessions: ["old"], threads: [], archived: true }) as any;
+      assert.equal(archivedScoped.rows.length, 1);
+      assert.equal(archivedScoped.rows[0].id, "old");
+      assert.equal(archivedScoped.rows[0].thread, gone.id);
+      assert.ok(archivedScoped.rows[0].archived);
+      for (const table of ["jobs", "sessions", "threads"]) {
+        assert.ok((counts[table] ?? 0) < 10, `scoped archived chatRows ${table}: ${counts[table]} rows read`);
+      }
+      // Cross-workspace thread lookup leaks neither rows nor member session keys in scope; explicit session requests
+      // echo the requested key uniformly for both unauthorized and non-existent sessions (zero existence oracle) while
+      // never expanding unauthorized thread members.
+      store.insertSession({ key: "wsb-old", connect: "chat", runtime: "claude", profile: "cc", workspace: "/w/wsb", token: "wsb", createdAt: 5, lastActiveAt: 5, createdBy: "bob@x.com", ws: "ws-b" } as any);
+      store.insertSession({ key: "wsb-peer", connect: "chat", runtime: "claude", profile: "cc", workspace: "/w/wsb2", token: "wsb2", createdAt: 5, lastActiveAt: 5, createdBy: "bob@x.com", ws: "ws-b" } as any);
+      const wsbThread = store.openThread("chat", "CHAT", "9.1", null, "bob@x.com");
+      store.joinThread(wsbThread.id, "wsb-old", "chat");
+      store.joinThread(wsbThread.id, "wsb-peer", "chat");
+      store.setArchived("wsb-old", true, MANUAL);
+      store.setThreadHidden(wsbThread.id, true, MANUAL);
+      const wsaViewer = { sub: "ada@x.com", email: "ada@x.com", name: "Ada", role: "member", workspace: "ws-a", home: false, device: "d" };
+      assert.deepEqual(ops.chatRows!(reader, { viewer: wsaViewer, sessions: [], threads: [wsbThread.id], archived: true }), { rows: [], scope: [] });
+      assert.deepEqual(ops.chatRows!(reader, { viewer: wsaViewer, sessions: ["wsb-old"], threads: [], archived: true }), { rows: [], scope: ["wsb-old"] });
+      assert.deepEqual(ops.chatRows!(reader, { viewer: wsaViewer, sessions: ["deleted-key"], threads: [], archived: true }), { rows: [], scope: ["deleted-key"] });
+
+      // Shared Slack origin thread (home=NULL) with a foreign first member (ws-a) and a visible second member (ws-b):
+      // scoped chatRows preserves origin/named/connect identically to whole-table chats while excluding ws-a from scope.
+      store.insertSession({ key: "slack-wsa", connect: "slack:T1", runtime: "claude", profile: "cc", workspace: "/w/sa", token: "sa", createdAt: 6, lastActiveAt: 6, createdBy: "ada@x.com", ws: "ws-a" } as any);
+      store.insertSession({ key: "slack-wsb", connect: "slack:T1", runtime: "claude", profile: "cc", workspace: "/w/sb", token: "sb", createdAt: 7, lastActiveAt: 7, createdBy: "bob@x.com", ws: "ws-b" } as any);
+      const sharedSlack = store.openThread("slack:T1", "C1", "77.1", null, "bob@x.com");
+      store.insertMessage(newMessage(sharedSlack.id, "77.1", "person", "bob@x.com", "fix the login bug"));
+      store.joinThread(sharedSlack.id, "slack-wsa", "slack:T1");
+      store.joinThread(sharedSlack.id, "slack-wsb", "slack:T1");
+      store.db.prepare("UPDATE sessions SET conv = NULL WHERE key IN ('slack-wsa', 'slack-wsb')").run();
+      store.setArchived("slack-wsa", true, MANUAL);
+      store.setArchived("slack-wsb", true, MANUAL);
+      const wsbViewer = { sub: "bob@x.com", email: "bob@x.com", name: "Bob", role: "member", workspace: "ws-b", home: false, device: "d" };
+      const wholeWsb = (ops.chats!(reader, { viewer: wsbViewer, archived: true }) as any[]).find((r) => r.id === "slack-wsb");
+      const scopedWsb = ops.chatRows!(reader, { viewer: wsbViewer, sessions: ["slack-wsb"], threads: [], archived: true }) as any;
+      assert.ok(wholeWsb, "whole-table archived row for slack-wsb must exist");
+      assert.equal(scopedWsb.rows.length, 1);
+      assert.deepEqual(scopedWsb.rows[0].origin, wholeWsb.origin);
+      assert.deepEqual(scopedWsb.rows[0].named, wholeWsb.named);
+      assert.deepEqual(scopedWsb.rows[0].connect, wholeWsb.connect);
+      assert.ok(!scopedWsb.scope.includes("slack-wsa"), "foreign ws-a member must not leak into scope");
+
+      // Single-workspace home viewer: first member moved away (ws="handed:ws-b"), remaining member is Slack-only archived
+      // (ws=NULL, conv=NULL). Scoped chatRows preserves origin/named identically to whole-table chats without leaking handed key.
+      store.insertSession({ key: "handed-first", connect: "slack:T1", runtime: "claude", profile: "cc", workspace: "/w/hf", token: "hf", createdAt: 8, lastActiveAt: 8, createdBy: "ada@x.com", ws: "handed:ws-b" } as any);
+      store.insertSession({ key: "slack-home-only", connect: "slack:T1", runtime: "claude", profile: "cc", workspace: "/w/sh", token: "sh", createdAt: 9, lastActiveAt: 9, createdBy: "ada@x.com", ws: null } as any);
+      const handedSlack = store.openThread("slack:T1", "C2", "88.1", null, "ada@x.com");
+      store.insertMessage(newMessage(handedSlack.id, "88.1", "person", "ada@x.com", "fix the login bug"));
+      store.joinThread(handedSlack.id, "handed-first", "slack:T1");
+      store.joinThread(handedSlack.id, "slack-home-only", "slack:T1");
+      store.db.prepare("UPDATE sessions SET conv = NULL WHERE key IN ('handed-first', 'slack-home-only')").run();
+      store.setArchived("handed-first", true, MANUAL);
+      store.setArchived("slack-home-only", true, MANUAL);
+      const wholeHome = (ops.chats!(reader, { viewer, archived: true }) as any[]).find((r) => r.id === "slack-home-only");
+      const scopedHome = ops.chatRows!(reader, { viewer, sessions: ["slack-home-only"], threads: [], archived: true }) as any;
+      assert.ok(wholeHome, "whole-table archived row for slack-home-only must exist");
+      assert.equal(scopedHome.rows.length, 1);
+      assert.deepEqual(scopedHome.rows[0].origin, wholeHome.origin);
+      assert.deepEqual(scopedHome.rows[0].named, wholeHome.named);
+      assert.ok(!scopedHome.scope.includes("handed-first"), "handed-away member must not leak into scope");
+
+      // Long migrated archived thread (>64 consecutive same-author messages with said_other_known=0) resolves O(1)
+      // without triggering SaidUnavailable / SAID_PENDING.
+      store.insertMessage(newMessage(gone.id, "2.1", "agent", "old", "earlier agent reply"));
+      for (let m = 2; m <= 201; m++) {
+        store.insertMessage(newMessage(gone.id, `2.${m}`, "person", "ada@x.com", `person follow-up ${m}`));
+      }
+      store.db.prepare("UPDATE thread_state SET said_other_known = 0, said_other_n = NULL WHERE thread = ?").run(gone.id);
+      const longArchived = ops.chatRows!(reader, { viewer, sessions: ["old"], threads: [], archived: true }) as any;
+      assert.equal(longArchived.rows.length, 1);
+      assert.equal(longArchived.rows[0].id, "old");
+      assert.equal(longArchived.rows[0].last?.text, "person follow-up 201");
     } finally {
       db.close();
     }

@@ -27,6 +27,8 @@ pub struct SyncScheduler {
   jobs_waiters : Array[(Option[Int], (effect::Exit[Int]) -> Unit)]
   jobs_next_waiters : Array[(Option[Int], (effect::Exit[Int]) -> Unit)]
   mut focused_thread : Option[Int]
+  /// The viewer's marks asked as shown (`marks_shown`): its workspace in view.
+  mut marks_raised : Bool
   mut idle_preempted_count : Int
   mut completed_order : Array[String]
   mut cred_epoch_getter : Option[() -> Int64]
@@ -35,6 +37,9 @@ pub struct SyncScheduler {
   mut required_cred_epoch_getter : Option[() -> Option[Int64]]
   mut account_epoch_getter : Option[() -> Int64]
   mut on_resource_confirmed : Option[(String, Int64, Int64) -> Unit]
+  // the one read of the workspace's lock (`ClientCore::read_lock_of_k`), which asks this station among the others: the
+  // sync's lock fetch is that read, never a `GET /lock` of its own
+  mut lock_reader : Option[((LockFetchOutcome) -> Unit) -> Unit]
 }
 
 pub fn SyncScheduler::new(
@@ -65,6 +70,7 @@ pub fn SyncScheduler::new(
     jobs_waiters: [],
     jobs_next_waiters: [],
     focused_thread: None,
+    marks_raised: false,
     idle_preempted_count: 0,
     completed_order: [],
     cred_epoch_getter: None,
@@ -73,7 +79,13 @@ pub fn SyncScheduler::new(
     required_cred_epoch_getter: None,
     account_epoch_getter: None,
     on_resource_confirmed: None,
+    lock_reader: None,
   }
+}
+
+/// The read the sync's lock fetch is (`ClientCore::read_lock_of_k` of this station's workspace).
+pub fn SyncScheduler::set_lock_reader(self : SyncScheduler, reader : ((LockFetchOutcome) -> Unit) -> Unit) -> Unit {
+  self.lock_reader = Some(reader)
 }
 
 /// Bind an `AuthGenTracker` so non-lock station reads run through fail-open `guarded_read_k`.
@@ -282,6 +294,8 @@ fn SyncScheduler::retire_jobs_waiters(self : SyncScheduler, reason : String) -> 
 /// Bump the transport epoch so any in-flight reads from a prior transport are discarded
 /// and any pending stale-refresh / lock-refresh retries stop immediately.
 pub fn SyncScheduler::bump_epoch(self : SyncScheduler) -> Unit {
+  self.events.clear_shared_reconciliation()
+  self.events.clear_staged_delta()
   self.transport_epoch += 1L
   self.pending_refresh.clear()
   self.pending_lock_refresh = false
@@ -293,6 +307,8 @@ pub fn SyncScheduler::bump_epoch(self : SyncScheduler) -> Unit {
 /// Resets `admitted_cred_epoch` and clears any prior transport's live getter so a new transport NEVER
 /// inherits admission evidence from a detached transport or previous account.
 pub fn SyncScheduler::set_transport(self : SyncScheduler, transport : StationTransport) -> Unit {
+  self.events.clear_shared_reconciliation()
+  self.events.clear_staged_delta()
   self.transport_epoch += 1L
   self.admitted_cred_epoch = 0L
   self.admitted_cred_epoch_getter = None
@@ -327,7 +343,7 @@ fn lock_retry_backoff_ms(attempt : Int) -> Int {
   }
 }
 
-/// Structured transport-layer retry classifier for `GET /lock` (called ONLY on
+/// Structured station transport-layer retry classifier (called ONLY on
 /// `self.transport.request_k` failures, never on HTTP response bodies or lock verification):
 /// 1. `mesh::mesh_error_of(e)`: retry ONLY `code == "mesh" || code == "host"` (language-independent).
 /// 2. `effect::EffectError::IoError(_)`: always transient.
@@ -335,7 +351,7 @@ fn lock_retry_backoff_ms(attempt : Int) -> Int {
 /// 4. `Interrupt` / `QueueShutdown`: never retry.
 /// 5. `Custom(msg)` (non-mesh `shell.fetch_k` / test mock transport): strict transport whitelist,
 ///    explicitly excluding `transport_epoch_changed`, `lock_unconfirmed:*`, and `lock_station:*`.
-fn is_transient_lock_transport_error(e : effect::EffectError) -> Bool {
+fn is_transient_station_transport_error(e : effect::EffectError) -> Bool {
   match mesh::mesh_error_of(e) {
     Some(me) => return me.code == "mesh" || me.code == "host"
     None => ()
@@ -343,7 +359,7 @@ fn is_transient_lock_transport_error(e : effect::EffectError) -> Bool {
   match e {
     effect::EffectError::IoError(_) => true
     effect::EffectError::BothFailed(a, b) =>
-    is_transient_lock_transport_error(a) || is_transient_lock_transport_error(b)
+    is_transient_station_transport_error(a) || is_transient_station_transport_error(b)
     effect::EffectError::Interrupt | effect::EffectError::QueueShutdown => false
     effect::EffectError::Custom(msg) => {
       if msg == "transport_epoch_changed" ||
@@ -426,19 +442,23 @@ fn SyncScheduler::run_lock_refresh_loop_k(
         }
         self.pending_lock_refresh = true
         let delay = lock_retry_backoff_ms(attempt)
-        // timer: bounded exponential backoff retry on typed transient GET /lock or SQLite persist failure.
-        effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
-          if self.transport_epoch != enqueue_epoch {
-            k(effect::Exit::Succeeded(()))
-            return
-          }
-          match sex {
-            effect::Exit::Interrupted => {
-              self.lock_refresh_running = false
-              k(effect::Exit::Interrupted)
+        // (waited on a task of its own: the read answers on the task of whichever station answered last)
+        let _ = rt.fork_quiet_named("lock-retry:" + self.station, fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          // timer: bounded exponential backoff retry on typed transient GET /lock or SQLite persist failure.
+          effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
+            dk(effect::Exit::Succeeded(()))
+            if self.transport_epoch != enqueue_epoch {
+              k(effect::Exit::Succeeded(()))
+              return
             }
-            _ => self.run_lock_refresh_loop_k(rt, enqueue_epoch, attempt + 1, k)
-          }
+            match sex {
+              effect::Exit::Interrupted => {
+                self.lock_refresh_running = false
+                k(effect::Exit::Interrupted)
+              }
+              _ => self.run_lock_refresh_loop_k(rt, enqueue_epoch, attempt + 1, k)
+            }
+          })
         })
       }
     }
@@ -459,6 +479,22 @@ pub fn SyncScheduler::schedule_lock_refresh(self : SyncScheduler, rt : effect::R
   let _ = rt.fork_quiet_named("lock-refresh:" + self.station, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
     self.run_lock_refresh_loop_k(rt, enqueue_epoch, 0, k)
   })
+}
+
+/// The viewer's marks of this station asked as shown (its workspace come into view: sync.ts `focusMoved`'s `#marksAsk`
+/// at `Priority.shown`), or as they were asked (`false`: in the background where its workspace is not in view).
+pub fn SyncScheduler::marks_shown(self : SyncScheduler, shown : Bool) -> Unit {
+  self.marks_raised = shown
+  if shown {
+    self.lane.prioritize("marks", Some(self.task_key("marks:")), boost=effect::priority_shown())
+  } else {
+    self.lane.prioritize("marks", None)
+  }
+}
+
+/// Whether the viewer's marks of this station are asked as shown (`marks_shown`).
+pub fn SyncScheduler::marks_raised(self : SyncScheduler) -> Bool {
+  self.marks_raised
 }
 
 /// Raise priority for the currently focused chat/thread (`client.focus`),
@@ -491,70 +527,25 @@ fn SyncScheduler::fetch_lock_inner_k(
         tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(effect::EffectError::Custom("transport_epoch_changed"))))
         return
       }
-      let req_fn = self.transport.request_k
-      req_fn("GET", "/lock", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-        if self.transport_epoch != enqueue_epoch {
-          tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(effect::EffectError::Custom("transport_epoch_changed"))))
-          return
+      // (the workspace's one read of its lock, this station among those it asks; nothing read where none is wired)
+      match self.lock_reader {
+        None => {
+          self.completed_order.push("lock")
+          tk(effect::Exit::Succeeded(LockFetchOutcome::Done(false)))
         }
-        match ex {
-          effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-          effect::Exit::Failed(e) => {
-            if is_transient_lock_transport_error(e) {
-              tk(effect::Exit::Succeeded(LockFetchOutcome::TransientFail(e)))
-            } else {
-              tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(e)))
-            }
+        Some(read) =>
+        read(fn(out : LockFetchOutcome) -> Unit {
+          if self.transport_epoch != enqueue_epoch {
+            tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(effect::EffectError::Custom("transport_epoch_changed"))))
+            return
           }
-          effect::Exit::Succeeded(reply) => {
-            if reply.status == 404 {
-              self.completed_order.push("lock")
-              tk(effect::Exit::Succeeded(LockFetchOutcome::Done(false)))
-              return
-            }
-            if reply.status < 200 || reply.status >= 300 {
-              let err = effect::EffectError::Custom("lock fetch status " + reply.status.to_string())
-              if reply.status >= 500 || reply.status == 429 {
-                tk(effect::Exit::Succeeded(LockFetchOutcome::TransientFail(err)))
-              } else {
-                tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(err)))
-              }
-              return
-            }
-            match base_codec::json_parse(bytes_to_str(reply.body)) {
-              base_codec::JsonParseResult::Err(e) =>
-              tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(effect::EffectError::Custom(e))))
-              base_codec::JsonParseResult::Ok(j) => {
-                if self.transport_epoch != enqueue_epoch {
-                  tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(effect::EffectError::Custom("transport_epoch_changed"))))
-                  return
-                }
-                let has_entries = match base_codec::json_get(j, "entries") {
-                  Some(base_codec::Json::Arr(xs)) => xs.length() > 0
-                  _ => false
-                }
-                if has_entries {
-                  match self.events.notify_lock_payload_result(j) {
-                    Ok(_) => ()
-                    Err(msg) => {
-                      let err = effect::EffectError::Custom("lock apply failed: " + msg)
-                      if msg.contains("failed to persist lock state") ||
-                      msg.contains("persisted lock state unreadable") {
-                        tk(effect::Exit::Succeeded(LockFetchOutcome::TransientFail(err)))
-                      } else {
-                        tk(effect::Exit::Succeeded(LockFetchOutcome::PermanentFail(err)))
-                      }
-                      return
-                    }
-                  }
-                }
-                self.completed_order.push("lock")
-                tk(effect::Exit::Succeeded(LockFetchOutcome::Done(has_entries)))
-              }
-            }
+          match out {
+            LockFetchOutcome::Done(_) => self.completed_order.push("lock")
+            _ => ()
           }
-        }
-      })
+          tk(effect::Exit::Succeeded(out))
+        })
+      }
     },
     fn(ex : effect::Exit[LockFetchOutcome]) -> Unit {
       match ex {
@@ -566,11 +557,9 @@ fn SyncScheduler::fetch_lock_inner_k(
   )
 }
 
-/// Schedule a workspace lock fetch (`GET /lock`) at the given priority.
-/// Parses `{ head, entries, aside? }` and forwards it to `StationEvents::notify_lock_payload`
-/// (`ClientCore::handle_lock_event` -> `ClientCore::apply_lock_chain`), preserving Gate #2
-/// genesis pinning, anti-rollback, and SQLite `workspace_pref(ws, "lock")` persistence.
-/// Never blocked by `authGen` (lock itself updates `authGen`), guarded by `transport_epoch`.
+/// Schedule the workspace's one read of its lock (`ClientCore::read_lock_of_k`, this station among those it asks) at
+/// the given priority: `true` where a station answered. Never blocked by `authGen` (the lock itself moves it), guarded
+/// by `transport_epoch`.
 pub fn SyncScheduler::fetch_lock_k(
   self : SyncScheduler,
   priority : Int,
@@ -590,6 +579,13 @@ pub fn SyncScheduler::fetch_lock_k(
 /// strictly aligned with `client/core-ts/src/station/sync.ts` `#marksWhole` / `#marksRead`.
 /// Atomically persists `reads`/`pins`/`kept`/`hidden`/`muted`/`dismissed` into SQLite `shared_mark`
 /// and triggers targeted refresh callbacks for affected `(station, id)` / `thread` keys.
+fn SyncScheduler::shared_read_fence(self : SyncScheduler) -> String {
+  let (link, admitted) = self.serving_link_identity()
+  self.events.shared_epoch.to_string() + ":" + self.transport_epoch.to_string() + ":" +
+  self.current_account_epoch().to_string() + ":" + self.current_cred_epoch().to_string() + ":" +
+  self.current_auth_gen().to_string() + ":" + link.to_string() + ":" + admitted.to_string()
+}
+
 pub fn SyncScheduler::fetch_marks_k(
   self : SyncScheduler,
   priority : Int,
@@ -620,13 +616,15 @@ pub fn SyncScheduler::fetch_marks_k(
     lane_key,
     priority,
     fn(_preempt : effect::Preempt, tk : (effect::Exit[Array[String]]) -> Unit) -> Unit {
-      let mut run_attempt : (Int64, Int) -> Unit = fn(_ep : Int64, _left : Int) -> Unit {}
-      run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int) -> Unit {
+      let run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int, again : (Int64, Int) -> Unit) -> Unit {
+        let ticket = [0L]
+        let fence = [""]
         let on_attempt_done = fn(ex : effect::Exit[Array[String]]) -> Unit {
+          self.events.marks_reads.remove(ticket[0])
           match ex {
             effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
               if retries_left > 0 && self.transport_epoch == enqueue_epoch {
-                run_attempt(self.current_cred_epoch(), retries_left - 1)
+                again(self.current_cred_epoch(), retries_left - 1)
                 return
               }
               tk(ex)
@@ -658,6 +656,11 @@ pub fn SyncScheduler::fetch_marks_k(
           start_link_uid_box[0] = suid
           start_admitted_box[0] = sadm
           start_acct_box[0] = self.current_account_epoch()
+          self.events.marks_reads.remove(ticket[0])
+          self.events.next_marks_read += 1L
+          ticket[0] = self.events.next_marks_read
+          self.events.marks_reads.set(ticket[0], Map::new())
+          fence[0] = self.shared_read_fence()
           let req_fn = self.transport.request_k
           req_fn("GET", req_path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
             if self.transport_epoch != enqueue_epoch {
@@ -670,10 +673,15 @@ pub fn SyncScheduler::fetch_marks_k(
             }
             match ex {
               effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+              effect::Exit::Failed(e) => {
+                let err = if is_transient_station_transport_error(e) { effect::EffectError::IoError(effect_error_text(e)) } else { e }
+                fk(effect::Exit::Failed(err))
+              }
               effect::Exit::Succeeded(reply) => {
                 if reply.status < 200 || reply.status >= 300 {
-                  fk(effect::Exit::Failed(effect::EffectError::Custom("marks fetch status " + reply.status.to_string())))
+                  let message = "marks fetch status " + reply.status.to_string()
+                  let err = if reply.status >= 500 { effect::EffectError::IoError(message) } else { effect::EffectError::Custom(message) }
+                  fk(effect::Exit::Failed(err))
                   return
                 }
                 match base_codec::json_parse(bytes_to_str(reply.body)) {
@@ -694,9 +702,20 @@ pub fn SyncScheduler::fetch_marks_k(
           if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
             return Err("admitted_cred_epoch_stale")
           }
-          match self.events.apply_marks_to_db(j, is_whole, scoped_sessions=sessions, scoped_threads=threads) {
+          if fence[0] != self.shared_read_fence() {
+            return Err("shared_read_epoch_changed")
+          }
+          let journal = match self.events.marks_reads.get(ticket[0]) {
+            Some(read) => read
+            None => return Err("shared_read_epoch_changed")
+          }
+          let staged = self.events.has_staged_shared()
+          match self.events.apply_marks_to_db(j, is_whole, scoped_sessions=sessions, scoped_threads=threads, journal=journal, shared_fence=fence[0]) {
             sql::SqlResult::Err(e) => Err(e.to_string())
             sql::SqlResult::Ok(affected) => {
+              if is_whole && staged && !self.events.shared_refetch {
+                self.notify_resource_confirmed("chats:" + self.station, self.current_auth_gen(), start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
+              }
               self.pending_refresh.remove(key)
               self.completed_order.push("marks")
               Ok(affected)
@@ -736,7 +755,7 @@ pub fn SyncScheduler::fetch_marks_k(
           })
         }
       }
-      run_attempt(initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
+      cred_attempt(run_attempt, initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
     },
     fn(ex : effect::Exit[Array[String]]) -> Unit {
       match ex {
@@ -775,13 +794,14 @@ pub fn SyncScheduler::fetch_snapshot_k(
     lane_key,
     priority,
     fn(_preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
-      let mut run_attempt : (Int64, Int) -> Unit = fn(_ep : Int64, _left : Int) -> Unit {}
-      run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int) -> Unit {
+      let run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int, again : (Int64, Int) -> Unit) -> Unit {
+        let fence = [""]
         let on_attempt_done = fn(ex : effect::Exit[Int]) -> Unit {
+          if fence[0] == self.shared_read_fence() { self.events.shared_list_read = false }
           match ex {
             effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
               if retries_left > 0 && self.transport_epoch == enqueue_epoch {
-                run_attempt(self.current_cred_epoch(), retries_left - 1)
+                again(self.current_cred_epoch(), retries_left - 1)
                 return
               }
               tk(ex)
@@ -800,6 +820,35 @@ pub fn SyncScheduler::fetch_snapshot_k(
         let start_link_uid_box : Array[Int] = [0]
         let start_admitted_box : Array[Int64] = [0L]
         let start_acct_box : Array[Int64] = [0L]
+        let is_delta_reply : Array[Bool] = [false]
+        let delta_changed_box : Array[Array[base_codec::Json]] = [[]]
+        let delta_gone_box : Array[Array[String]] = [[]]
+        let is_no_route_404 = fn(body_bytes : Bytes) -> Bool {
+          let raw = bytes_to_str(body_bytes)
+          if raw.starts_with("no route ") {
+            return true
+          }
+          match base_codec::json_parse(raw) {
+            base_codec::JsonParseResult::Ok(j) => {
+              match base_codec::json_get(j, "error") {
+                Some(base_codec::Json::Str(s)) if s.starts_with("no route ") => return true
+                _ => ()
+              }
+              match base_codec::json_get(j, "message") {
+                Some(base_codec::Json::Str(s)) if s.starts_with("no route ") => return true
+                _ => ()
+              }
+              false
+            }
+            base_codec::JsonParseResult::Err(_) => false
+          }
+        }
+        let now_ms_of = fn() -> Int64 {
+          match self.events.woke.wall_now {
+            Some(f) => f()
+            None => effect::now()
+          }
+        }
         let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
           if self.transport_epoch != enqueue_epoch {
             fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
@@ -813,31 +862,194 @@ pub fn SyncScheduler::fetch_snapshot_k(
           start_link_uid_box[0] = suid
           start_admitted_box[0] = sadm
           start_acct_box[0] = self.current_account_epoch()
+          fence[0] = self.shared_read_fence()
+          // The fresh response supersedes events told before this request began.
+          self.events.shared_events.clear()
+          self.events.shared_list_read = true
+          is_delta_reply[0] = false
+          delta_changed_box[0] = []
+          delta_gone_box[0] = []
           let req_fn = self.transport.request_k
-          req_fn("GET", "/chats", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-            if self.transport_epoch != enqueue_epoch {
-              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-              return
-            }
-            if self.current_cred_epoch() != enqueue_cred_epoch {
-              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-              return
-            }
-            match ex {
-              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(reply) => {
-                if reply.status < 200 || reply.status >= 300 {
-                  fk(effect::Exit::Failed(effect::EffectError::Custom("snapshot status " + reply.status.to_string())))
-                  return
-                }
-                match base_codec::json_parse(bytes_to_str(reply.body)) {
-                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
-                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
+          let fetch_whole = fn() -> Unit {
+            is_delta_reply[0] = false
+            req_fn("GET", "/chats?shared=1", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+              if self.transport_epoch != enqueue_epoch {
+                fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+                return
+              }
+              if self.current_cred_epoch() != enqueue_cred_epoch {
+                fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+                return
+              }
+              match ex {
+                effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(reply) => {
+                  match header_said(reply.headers, BUILD_HEADER) {
+                    Some(b) => self.events.note_station_build(b)
+                    None => ()
+                  }
+                  if reply.status < 200 || reply.status >= 300 {
+                    fk(effect::Exit::Failed(effect::EffectError::Custom("snapshot status " + reply.status.to_string())))
+                    return
+                  }
+                  match base_codec::json_parse(bytes_to_str(reply.body)) {
+                    base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                    base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
+                  }
                 }
               }
+            })
+          }
+          let now_ms = now_ms_of()
+          let digests = if !self.events.shared_no_route_refused(now_ms) && !self.events.shared_refetch && self.events.shared_baseline_identity_valid() {
+            self.events.read_shared_baseline_digests()
+          } else {
+            []
+          }
+          if digests.length() > 0 {
+            let held_set : Map[String, Bool] = Map::new()
+            for i in 0..<digests.length() {
+              held_set.set(digests[i].0, true)
             }
-          })
+            let body = base_codec::json_stringify(base_codec::json_obj([("held", base_codec::json_obj(digests))])).to_bytes()
+            let post_changed = fn(attempt : Int, retry_self : (Int) -> Unit) -> Unit {
+              if self.transport_epoch != enqueue_epoch || self.events.stopped {
+                fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+                return
+              }
+              req_fn("POST", "/changed/shared", [("content-type", "application/json")], body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+                if self.transport_epoch != enqueue_epoch || self.events.stopped {
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+                  return
+                }
+                if self.current_cred_epoch() != enqueue_cred_epoch {
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+                  return
+                }
+                let retry_or_fail = fn(err : effect::EffectError) -> Unit {
+                  if attempt < 3 && self.transport_epoch == enqueue_epoch && !self.events.stopped {
+                    let delay = 100 * (1 << attempt)
+                    // timer: bounded exponential backoff retry on transient POST /changed/shared 5xx/transport error.
+                    effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
+                      match sex {
+                        effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                        _ => retry_self(attempt + 1)
+                      }
+                    })
+                  } else {
+                    fk(effect::Exit::Failed(err))
+                  }
+                }
+                match ex {
+                  effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+                  effect::Exit::Failed(e) => {
+                    if is_transient_station_transport_error(e) {
+                      retry_or_fail(e)
+                    } else {
+                      fk(effect::Exit::Failed(e))
+                    }
+                  }
+                  effect::Exit::Succeeded(reply) => {
+                    match header_said(reply.headers, BUILD_HEADER) {
+                      Some(b) => self.events.note_station_build(b)
+                      None => ()
+                    }
+                    if reply.status == 404 && is_no_route_404(reply.body) {
+                      self.events.mark_shared_no_route(now_ms_of())
+                      fetch_whole()
+                    } else if reply.status == 413 {
+                      fetch_whole()
+                    } else if reply.status >= 500 {
+                      retry_or_fail(effect::EffectError::IoError("snapshot status " + reply.status.to_string()))
+                    } else if reply.status < 200 || reply.status >= 300 {
+                      // 403, non-"no route" 404, 400 NEVER degrade to GET /chats?shared=1
+                      fk(effect::Exit::Failed(effect::EffectError::Custom("snapshot status " + reply.status.to_string())))
+                    } else {
+                      self.events.clear_shared_no_route()
+                      if !self.events.shared_baseline_identity_valid() {
+                        fetch_whole()
+                        return
+                      }
+                      match base_codec::json_parse(bytes_to_str(reply.body)) {
+                        base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                        base_codec::JsonParseResult::Ok(j) => {
+                          match (base_codec::json_get(j, "order"), base_codec::json_get(j, "rows")) {
+                            (Some(base_codec::Json::Arr(order)), Some(base_codec::Json::Arr(rows))) => {
+                              let changed_map : Map[String, base_codec::Json] = Map::new()
+                              let changed_rows : Array[base_codec::Json] = []
+                              for i in 0..<rows.length() {
+                                let r = rows[i]
+                                match r {
+                                  base_codec::Json::Obj(_) => {
+                                    match j_opt_str(r, "id") {
+                                      Some(id) if id.length() > 0 => {
+                                        changed_map.set(id, r)
+                                        changed_rows.push(r)
+                                      }
+                                      _ => ()
+                                    }
+                                  }
+                                  _ => ()
+                                }
+                              }
+                              let order_set : Map[String, Bool] = Map::new()
+                              let mut complete = true
+                              for i in 0..<order.length() {
+                                let key_opt = match order[i] {
+                                  base_codec::Json::Str(s) if s.length() > 0 => Some(s)
+                                  base_codec::Json::Num(n, _) => Some(n.to_int64().to_string())
+                                  _ => None
+                                }
+                                match key_opt {
+                                  Some(k) => {
+                                    if changed_map.get(k).is_none() && held_set.get(k).is_none() {
+                                      complete = false
+                                      break
+                                    }
+                                    order_set.set(k, true)
+                                  }
+                                  None => {
+                                    complete = false
+                                    break
+                                  }
+                                }
+                              }
+                              if complete {
+                                let gone : Array[String] = []
+                                for id in held_set.keys() {
+                                  if order_set.get(id).is_none() {
+                                    gone.push(id)
+                                  }
+                                }
+                                delta_changed_box[0] = changed_rows
+                                delta_gone_box[0] = gone
+                                is_delta_reply[0] = true
+                                fk(effect::Exit::Succeeded(j))
+                              } else {
+                                fetch_whole()
+                              }
+                            }
+                            _ => fetch_whole()
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              })
+            }
+            // Drive bounded retries without a self-capturing closure in a cell (`check-structure.mjs`).
+            post_changed(0, fn(a1 : Int) -> Unit {
+              post_changed(a1, fn(a2 : Int) -> Unit {
+                post_changed(a2, fn(a3 : Int) -> Unit {
+                  post_changed(a3, fn(_ : Int) -> Unit {})
+                })
+              })
+            })
+          } else {
+            fetch_whole()
+          }
         }
         let apply_json = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
           if self.transport_epoch != enqueue_epoch {
@@ -849,17 +1061,36 @@ pub fn SyncScheduler::fetch_snapshot_k(
           if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
             return Err("admitted_cred_epoch_stale")
           }
-          if !is_valid_chats_snapshot_payload(j) {
-            return Err("malformed_chats_snapshot")
+          if fence[0] != self.shared_read_fence() {
+            return Err("shared_read_epoch_changed")
           }
-          match self.events.apply_snapshot(j) {
-            sql::SqlResult::Err(e) => Err(e.to_string())
-            sql::SqlResult::Ok(n) => {
-              self.pending_refresh.remove(key)
-              self.completed_order.push("snapshot")
-              // Confirm ONLY `chats:<station>` — NEVER confirms `chatJobs:<station>/<thread>`!
-              self.notify_resource_confirmed("chats:" + self.station, cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
-              Ok(n)
+          if is_delta_reply[0] {
+            match self.events.apply_shared_changed_delta(delta_changed_box[0], delta_gone_box[0], shared_fence=Some(fence[0])) {
+              sql::SqlResult::Err(e) => Err(e.to_string())
+              sql::SqlResult::Ok(n) => {
+                self.pending_refresh.remove(key)
+                self.completed_order.push("snapshot")
+                if !self.events.has_staged_shared() {
+                  self.notify_resource_confirmed("chats:" + self.station, cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
+                }
+                Ok(n)
+              }
+            }
+          } else {
+            if !is_valid_chats_snapshot_payload(j) {
+              return Err("malformed_chats_snapshot")
+            }
+            match self.events.apply_snapshot(j, shared_fence=Some(fence[0])) {
+              sql::SqlResult::Err(e) => Err(e.to_string())
+              sql::SqlResult::Ok(n) => {
+                self.pending_refresh.remove(key)
+                self.completed_order.push("snapshot")
+                // Confirm ONLY `chats:<station>` — NEVER confirms `chatJobs:<station>/<thread>`!
+                if self.events.staged_shared.is_none() {
+                  self.notify_resource_confirmed("chats:" + self.station, cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
+                }
+                Ok(n)
+              }
             }
           }
         }
@@ -896,7 +1127,7 @@ pub fn SyncScheduler::fetch_snapshot_k(
           })
         }
       }
-      run_attempt(initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
+      cred_attempt(run_attempt, initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
     },
     fn(ex : effect::Exit[Int]) -> Unit {
       match ex {
@@ -918,657 +1149,8 @@ pub fn SyncScheduler::fetch_snapshot_k(
   )
 }
 
-/// Schedule a thread entry fetch (`GET /threads/<id>/entries`) at the given priority.
-/// When `is_foreground` is true (`client.focus`), holds a foreground token so `idle` work yields immediately.
-pub fn SyncScheduler::fetch_thread_k(
-  self : SyncScheduler,
-  thread : Int,
-  priority : Int,
-  is_foreground : Bool,
-  k : (effect::Exit[Int]) -> Unit,
-  allow_cred_retry : Bool = true,
-) -> Unit {
-  let key = self.task_key("thread:" + thread.to_string())
-  let end_fg = if is_foreground {
-    Some(self.lane.foreground_begin())
-  } else {
-    None
-  }
-  let enqueue_epoch = self.transport_epoch
-  let initial_cred_epoch = self.current_cred_epoch()
-  let lane_key = key + "@" + enqueue_epoch.to_string() + ":" + initial_cred_epoch.to_string()
-  self.lane.run_k(
-    lane_key,
-    priority,
-    fn(_preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
-      let mut run_attempt : (Int64, Int) -> Unit = fn(_ep : Int64, _left : Int) -> Unit {}
-      run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int) -> Unit {
-        let on_attempt_done = fn(ex : effect::Exit[Int]) -> Unit {
-          match ex {
-            effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
-              if retries_left > 0 && self.transport_epoch == enqueue_epoch {
-                run_attempt(self.current_cred_epoch(), retries_left - 1)
-                return
-              }
-              tk(ex)
-            }
-            _ => tk(ex)
-          }
-        }
-        if self.transport_epoch != enqueue_epoch {
-          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-          return
-        }
-        if self.current_cred_epoch() != enqueue_cred_epoch {
-          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-          return
-        }
-        let path = "/threads/" + thread.to_string() + "/entries"
-        let start_link_uid_box : Array[Int] = [0]
-        let start_admitted_box : Array[Int64] = [0L]
-        let start_acct_box : Array[Int64] = [0L]
-        let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-          if self.transport_epoch != enqueue_epoch {
-            fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-            return
-          }
-          if self.current_cred_epoch() != enqueue_cred_epoch {
-            fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-            return
-          }
-          let (suid, sadm) = self.serving_link_identity()
-          start_link_uid_box[0] = suid
-          start_admitted_box[0] = sadm
-          start_acct_box[0] = self.current_account_epoch()
-          let req_fn = self.transport.request_k
-          req_fn("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-            if self.transport_epoch != enqueue_epoch {
-              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-              return
-            }
-            if self.current_cred_epoch() != enqueue_cred_epoch {
-              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-              return
-            }
-            match ex {
-              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(reply) => {
-                if reply.status < 200 || reply.status >= 300 {
-                  fk(effect::Exit::Failed(effect::EffectError::Custom("thread fetch status " + reply.status.to_string())))
-                  return
-                }
-                match base_codec::json_parse(bytes_to_str(reply.body)) {
-                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
-                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
-                }
-              }
-            }
-          })
-        }
-        let apply_json = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
-          if self.transport_epoch != enqueue_epoch {
-            return Err("transport_epoch_changed")
-          }
-          if self.current_cred_epoch() != enqueue_cred_epoch {
-            return Err("cred_epoch_changed")
-          }
-          if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
-            return Err("admitted_cred_epoch_stale")
-          }
-          if !is_valid_thread_entries_payload(j, thread) {
-            return Err("malformed_thread_entries")
-          }
-          match self.events.apply_thread_entries(thread, j) {
-            sql::SqlResult::Err(e) => Err(e.to_string())
-            sql::SqlResult::Ok(n) => {
-              self.pending_refresh.remove(key)
-              self.completed_order.push("thread:" + thread.to_string())
-              // Confirm ONLY `chat:<station>/<thread>` — NEVER confirms `chatJobs:<station>/<thread>`!
-              self.notify_resource_confirmed("chat:" + self.station + "/" + thread.to_string(), cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
-              Ok(n)
-            }
-          }
-        }
-        match self.auth {
-          Some(tracker) => {
-            guarded_read_k(
-              tracker,
-              self.workspace,
-              fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-                do_fetch_io(io_done)
-              },
-              fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
-                apply_json(cap.auth_gen.to_int64(), j)
-              },
-              on_attempt_done,
-              on_exhausted_stale=Some(fn() -> Unit {
-                if self.transport_epoch == enqueue_epoch {
-                  self.pending_refresh.set(key, true)
-                }
-              }),
-            )
-          }
-          None =>
-          do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
-            match ex {
-              effect::Exit::Interrupted => on_attempt_done(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => on_attempt_done(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(j) =>
-              match apply_json(self.current_auth_gen(), j) {
-                Ok(n) => on_attempt_done(effect::Exit::Succeeded(n))
-                Err(msg) => on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom(msg)))
-              }
-            }
-          })
-        }
-      }
-      run_attempt(initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
-    },
-    fn(ex : effect::Exit[Int]) -> Unit {
-      match end_fg {
-        Some(f) => f()
-        None => ()
-      }
-      match ex {
-        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
-          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
-            self.pending_refresh.remove(key)
-            self.fetch_thread_k(thread, priority, false, k, allow_cred_retry=allow_cred_retry)
-            return
-          }
-          self.pending_refresh.remove(key)
-          k(ex)
-        }
-        other => {
-          self.pending_refresh.remove(key)
-          k(other)
-        }
-      }
-    },
-  )
-}
-
-/// Schedule an `idle` prefetch task for `thread` that cooperates with `Preempt` AND routes
-/// through fail-open `guarded_read_k` + `transport_epoch` (preventing stale authGen write-backs).
-pub fn SyncScheduler::prefetch_idle_k(
-  self : SyncScheduler,
-  thread : Int,
-  k : (effect::Exit[Int]) -> Unit,
-) -> Unit {
-  let key = self.task_key("idle:" + thread.to_string())
-  let enqueue_epoch = self.transport_epoch
-  let enqueue_cred_epoch = self.current_cred_epoch()
-  self.lane.run_k(
-    key,
-    effect::priority_idle(),
-    fn(preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
-      if self.transport_epoch != enqueue_epoch {
-        tk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-        return
-      }
-      if self.current_cred_epoch() != enqueue_cred_epoch {
-        tk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-        return
-      }
-      if preempt.is_preempted() {
-        self.idle_preempted_count += 1
-        tk(effect::Exit::Failed(effect::EffectError::Custom("preempted")))
-        return
-      }
-      let path = "/threads/" + thread.to_string() + "/entries"
-      let start_link_uid_box : Array[Int] = [0]
-      let start_admitted_box : Array[Int64] = [0L]
-      let start_acct_box : Array[Int64] = [0L]
-      let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-        if self.transport_epoch != enqueue_epoch {
-          fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-          return
-        }
-        let (suid, sadm) = self.serving_link_identity()
-        start_link_uid_box[0] = suid
-        start_admitted_box[0] = sadm
-        start_acct_box[0] = self.current_account_epoch()
-        let req_fn = self.transport.request_k
-        effect::race_first_k(
-          fn(rk : (effect::Exit[Option[HttpReply]]) -> Unit) -> Unit {
-            req_fn("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-              match ex {
-                effect::Exit::Succeeded(r) => rk(effect::Exit::Succeeded(Some(r)))
-                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
-                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
-              }
-            })
-          },
-          fn(rk : (effect::Exit[Option[HttpReply]]) -> Unit) -> Unit {
-            preempt.wait_k(fn(pex : effect::Exit[Unit]) -> Unit {
-              match pex {
-                effect::Exit::Succeeded(_) => rk(effect::Exit::Succeeded(None))
-                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
-                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
-              }
-            })
-          },
-          fn(rex : effect::Exit[Option[HttpReply]]) -> Unit {
-            if self.transport_epoch != enqueue_epoch {
-              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-              return
-            }
-            match rex {
-              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(None) => {
-                self.idle_preempted_count += 1
-                fk(effect::Exit::Failed(effect::EffectError::Custom("preempted")))
-              }
-              effect::Exit::Succeeded(Some(reply)) => {
-                if reply.status < 200 || reply.status >= 300 {
-                  fk(effect::Exit::Failed(effect::EffectError::Custom("idle fetch status " + reply.status.to_string())))
-                  return
-                }
-                match base_codec::json_parse(bytes_to_str(reply.body)) {
-                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
-                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
-                }
-              }
-            }
-          },
-        )
-      }
-      let apply_idle = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
-        if self.transport_epoch != enqueue_epoch {
-          return Err("transport_epoch_changed")
-        }
-        if self.current_cred_epoch() != enqueue_cred_epoch {
-          return Err("cred_epoch_changed")
-        }
-        if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
-          return Err("admitted_cred_epoch_stale")
-        }
-        if !is_valid_thread_entries_payload(j, thread) {
-          return Err("malformed_thread_entries")
-        }
-        match self.events.apply_thread_entries(thread, j) {
-          sql::SqlResult::Err(e) => Err(e.to_string())
-          sql::SqlResult::Ok(n) => {
-            self.pending_refresh.remove(key)
-            self.completed_order.push("idle:" + thread.to_string())
-            self.notify_resource_confirmed("chat:" + self.station + "/" + thread.to_string(), cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
-            Ok(n)
-          }
-        }
-      }
-      match self.auth {
-        Some(tracker) => {
-          guarded_read_k(
-            tracker,
-            self.workspace,
-            fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-              do_fetch_io(io_done)
-            },
-            fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
-              apply_idle(cap.auth_gen.to_int64(), j)
-            },
-            tk,
-            on_exhausted_stale=Some(fn() -> Unit {
-              if self.transport_epoch == enqueue_epoch {
-                self.pending_refresh.set(key, true)
-              }
-            }),
-          )
-        }
-        None =>
-        do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
-          match ex {
-            effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
-            effect::Exit::Succeeded(j) =>
-            match apply_idle(self.current_auth_gen(), j) {
-              Ok(n) => tk(effect::Exit::Succeeded(n))
-              Err(msg) => tk(effect::Exit::Failed(effect::EffectError::Custom(msg)))
-            }
-          }
-        })
-      }
-    },
-    fn(ex : effect::Exit[Int]) -> Unit {
-      match ex {
-        effect::Exit::Failed(effect::EffectError::Custom("preempted")) => {
-          if self.transport_epoch == enqueue_epoch {
-            // Re-queue behind foreground work once the lane is idle again.
-            self.prefetch_idle_k(thread, k)
-          } else {
-            self.pending_refresh.remove(key)
-            k(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-          }
-        }
-        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
-          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
-            self.pending_refresh.remove(key)
-            self.prefetch_idle_k(thread, k)
-            return
-          }
-          self.pending_refresh.remove(key)
-          k(ex)
-        }
-        other => {
-          self.pending_refresh.remove(key)
-          k(other)
-        }
-      }
-    },
-  )
-}
-
-/// Single-flight per-station jobs fetch (`GET /jobs?chats=0`, aligned with `client/core-ts/src/station/sync.ts`
-/// `JOBS = "/jobs?chats=0"`). Coalesces concurrent `fetch_jobs_k` & `fetch_chat_jobs_k(th)` calls on the
-/// same station into ONE in-flight request (eliminating out-of-order snapshot overwrites), strictly enforces
-/// `(link.uid, admitted_cred_epoch >= required_cred_epoch)`, captures a generation-bound SSE cut token
-/// `(reset_gen, cut_seq)`, validates the jobs payload, and on commit confirms `jobs:<station>` plus every
-/// waiting `chatJobs:<station>/<th>` thread. NEVER piggybacks on `GET /chats` or `GET /threads/<id>/entries`.
-pub fn SyncScheduler::fetch_jobs_k(
-  self : SyncScheduler,
-  priority : Int,
-  k : (effect::Exit[Int]) -> Unit,
-  target_thread : Option[Int] = None,
-  allow_cred_retry : Bool = true,
-) -> Unit {
-  if self.jobs_fetch_inflight && self.jobs_inflight_epoch == self.transport_epoch {
-    if self.current_cred_epoch() != self.jobs_inflight_cred_epoch {
-      self.jobs_refetch_needed = true
-      self.jobs_next_waiters.push((target_thread, k))
-    } else {
-      self.jobs_waiters.push((target_thread, k))
-    }
-    return
-  }
-  self.jobs_fetch_inflight = true
-  self.jobs_inflight_epoch = self.transport_epoch
-  self.jobs_inflight_cred_epoch = self.current_cred_epoch()
-  self.jobs_waiters.push((target_thread, k))
-  self.run_single_flight_jobs_k(priority, allow_cred_retry)
-}
-
-fn SyncScheduler::run_single_flight_jobs_k(
-  self : SyncScheduler,
-  priority : Int,
-  allow_cred_retry : Bool,
-) -> Unit {
-  let key = self.task_key("jobs")
-  let enqueue_epoch = self.transport_epoch
-  let initial_cred_epoch = self.current_cred_epoch()
-  self.jobs_inflight_epoch = enqueue_epoch
-  self.jobs_inflight_cred_epoch = initial_cred_epoch
-  let lane_key = key + "@" + enqueue_epoch.to_string() + ":" + initial_cred_epoch.to_string()
-  let finish_round = fn(ex : effect::Exit[Int], confirmed_meta : Option[(Int64, Int, Int64, Int64)]) -> Unit {
-    let cur_waiters : Array[(Option[Int], (effect::Exit[Int]) -> Unit)] = []
-    if self.transport_epoch == enqueue_epoch {
-      for i in 0..<self.jobs_waiters.length() {
-        cur_waiters.push(self.jobs_waiters[i])
-      }
-      self.jobs_waiters.clear()
-      self.jobs_fetch_inflight = false
-      self.jobs_overflow_retries = 0
-      match confirmed_meta {
-        Some((cap_gen, suid, sadm, sacct)) => {
-          self.notify_resource_confirmed("jobs:" + self.station, cap_gen, suid, sadm, sacct)
-          let seen_th : Map[Int, Bool] = Map::new()
-          for i in 0..<cur_waiters.length() {
-            match cur_waiters[i].0 {
-              Some(th) => if seen_th.get(th).is_none() {
-                seen_th.set(th, true)
-                self.notify_resource_confirmed(
-                  "chatJobs:" + self.station + "/" + th.to_string(),
-                  cap_gen,
-                  suid,
-                  sadm,
-                  sacct,
-                )
-              }
-              None => ()
-            }
-          }
-        }
-        None => ()
-      }
-    }
-    for i in 0..<cur_waiters.length() {
-      (cur_waiters[i].1)(ex)
-    }
-    if self.transport_epoch == enqueue_epoch && !self.jobs_fetch_inflight && (self.jobs_refetch_needed || self.jobs_next_waiters.length() > 0) {
-      self.jobs_refetch_needed = false
-      for i in 0..<self.jobs_next_waiters.length() {
-        self.jobs_waiters.push(self.jobs_next_waiters[i])
-      }
-      self.jobs_next_waiters.clear()
-      self.jobs_fetch_inflight = true
-      self.run_single_flight_jobs_k(priority, allow_cred_retry)
-    }
-  }
-  let confirmed_meta_box : Array[Option[(Int64, Int, Int64, Int64)]] = [None]
-  self.lane.run_k(
-    lane_key,
-    priority,
-    fn(_preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
-      let mut run_attempt : (Int64, Int) -> Unit = fn(_ep : Int64, _left : Int) -> Unit {}
-      run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int) -> Unit {
-        let on_attempt_done = fn(ex : effect::Exit[Int]) -> Unit {
-          match ex {
-            effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
-              if retries_left > 0 && self.transport_epoch == enqueue_epoch {
-                run_attempt(self.current_cred_epoch(), retries_left - 1)
-                return
-              }
-              tk(ex)
-            }
-            _ => tk(ex)
-          }
-        }
-        if self.transport_epoch != enqueue_epoch {
-          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-          return
-        }
-        if self.current_cred_epoch() != enqueue_cred_epoch {
-          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-          return
-        }
-        let start_link_uid_box : Array[Int] = [0]
-        let start_admitted_box : Array[Int64] = [0L]
-        let start_acct_box : Array[Int64] = [0L]
-        let cut_gen_box : Array[Int64] = [0L]
-        let cut_seq_box : Array[Int64] = [0L]
-        let cut_active_box : Array[Bool] = [false]
-        let release_cut = fn() -> Unit {
-          if cut_active_box[0] {
-            cut_active_box[0] = false
-            self.events.end_jobs_snapshot(cut_gen_box[0])
-          }
-        }
-        let on_attempt_done_guarded = fn(ex : effect::Exit[Int]) -> Unit {
-          release_cut()
-          on_attempt_done(ex)
-        }
-        let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-          if self.transport_epoch != enqueue_epoch {
-            release_cut()
-            fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-            return
-          }
-          if self.current_cred_epoch() != enqueue_cred_epoch {
-            release_cut()
-            fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-            return
-          }
-          let (suid, sadm) = self.serving_link_identity()
-          start_link_uid_box[0] = suid
-          start_admitted_box[0] = sadm
-          start_acct_box[0] = self.current_account_epoch()
-          release_cut()
-          let (cgen, cseq) = self.events.begin_jobs_snapshot()
-          cut_gen_box[0] = cgen
-          cut_seq_box[0] = cseq
-          cut_active_box[0] = true
-          let req_fn = self.transport.request_k
-          req_fn("GET", "/jobs?chats=0", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-            if self.transport_epoch != enqueue_epoch {
-              release_cut()
-              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
-              return
-            }
-            if self.current_cred_epoch() != enqueue_cred_epoch {
-              release_cut()
-              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
-              return
-            }
-            match ex {
-              effect::Exit::Interrupted => {
-                release_cut()
-                fk(effect::Exit::Interrupted)
-              }
-              effect::Exit::Failed(e) => {
-                release_cut()
-                fk(effect::Exit::Failed(e))
-              }
-              effect::Exit::Succeeded(reply) => {
-                if reply.status < 200 || reply.status >= 300 {
-                  release_cut()
-                  fk(effect::Exit::Failed(effect::EffectError::Custom("jobs fetch status " + reply.status.to_string())))
-                  return
-                }
-                match base_codec::json_parse(bytes_to_str(reply.body)) {
-                  base_codec::JsonParseResult::Err(e) => {
-                    release_cut()
-                    fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
-                  }
-                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
-                }
-              }
-            }
-          })
-        }
-        let apply_json = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
-          let cut_gen = cut_gen_box[0]
-          let cut_seq = cut_seq_box[0]
-          if self.transport_epoch != enqueue_epoch {
-            release_cut()
-            return Err("transport_epoch_changed")
-          }
-          if self.current_cred_epoch() != enqueue_cred_epoch {
-            release_cut()
-            return Err("cred_epoch_changed")
-          }
-          if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
-            release_cut()
-            return Err("admitted_cred_epoch_stale")
-          }
-          if !is_valid_jobs_payload(j) {
-            release_cut()
-            return Err("malformed_jobs_payload")
-          }
-          let res = self.events.apply_jobs_at_cut(j, cut_gen, cut_seq)
-          release_cut()
-          match res {
-            sql::SqlResult::Err(e) => Err(e.to_string())
-            sql::SqlResult::Ok(n) => {
-              self.pending_refresh.remove(key)
-              self.completed_order.push("jobs")
-              confirmed_meta_box[0] = Some((cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]))
-              Ok(n)
-            }
-          }
-        }
-        match self.auth {
-          Some(tracker) => {
-            guarded_read_k(
-              tracker,
-              self.workspace,
-              fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-                do_fetch_io(io_done)
-              },
-              fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
-                apply_json(cap.auth_gen.to_int64(), j)
-              },
-              on_attempt_done_guarded,
-              on_exhausted_stale=Some(fn() -> Unit {
-                release_cut()
-                if self.transport_epoch == enqueue_epoch {
-                  self.pending_refresh.set(key, true)
-                }
-              }),
-            )
-          }
-          None =>
-          do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
-            match ex {
-              effect::Exit::Interrupted => on_attempt_done_guarded(effect::Exit::Interrupted)
-              effect::Exit::Failed(e) => on_attempt_done_guarded(effect::Exit::Failed(e))
-              effect::Exit::Succeeded(j) =>
-              match apply_json(self.current_auth_gen(), j) {
-                Ok(n) => on_attempt_done_guarded(effect::Exit::Succeeded(n))
-                Err(msg) => on_attempt_done_guarded(effect::Exit::Failed(effect::EffectError::Custom(msg)))
-              }
-            }
-          })
-        }
-      }
-      run_attempt(initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
-    },
-    fn(ex : effect::Exit[Int]) -> Unit {
-      match ex {
-        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
-          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
-            self.pending_refresh.remove(key)
-            self.run_single_flight_jobs_k(priority, allow_cred_retry)
-            return
-          }
-          self.pending_refresh.remove(key)
-          finish_round(ex, None)
-        }
-        effect::Exit::Failed(effect::EffectError::Custom(msg)) => {
-          self.pending_refresh.remove(key)
-          if msg.contains("jobs_sse_journal_overflow") &&
-          self.transport_epoch == enqueue_epoch &&
-          self.jobs_overflow_retries < JOBS_OVERFLOW_MAX_RETRIES {
-            self.jobs_overflow_retries += 1
-            // Carry all waiting callers into a fresh single-flight round (now that `end_jobs_snapshot`
-            // cleared the overflowed SSE journal) up to `JOBS_OVERFLOW_MAX_RETRIES` times.
-            let carried : Array[(Option[Int], (effect::Exit[Int]) -> Unit)] = []
-            for i in 0..<self.jobs_waiters.length() {
-              carried.push(self.jobs_waiters[i])
-            }
-            for i in 0..<self.jobs_next_waiters.length() {
-              carried.push(self.jobs_next_waiters[i])
-            }
-            self.jobs_waiters.clear()
-            self.jobs_next_waiters.clear()
-            for i in 0..<carried.length() {
-              self.jobs_waiters.push(carried[i])
-            }
-            self.jobs_refetch_needed = false
-            self.jobs_fetch_inflight = true
-            self.run_single_flight_jobs_k(priority, allow_cred_retry)
-            return
-          }
-          finish_round(ex, None)
-        }
-        other => {
-          self.pending_refresh.remove(key)
-          finish_round(other, confirmed_meta_box[0])
-        }
-      }
-    },
-  )
-}
-
-/// Independent post-downgrade `chatJobs` refresh for a single `(station, thread)`.
-/// Confirms `chatJobs:<station>/<thread>` ONLY after receiving a valid independent `GET /jobs?chats=0`
-/// response over an admitted link (`admitted_cred_epoch >= required_cred_epoch`).
-pub fn SyncScheduler::fetch_chat_jobs_k(
-  self : SyncScheduler,
-  thread : Int,
-  priority : Int,
-  k : (effect::Exit[Int]) -> Unit,
-  allow_cred_retry : Bool = true,
-) -> Unit {
-  self.fetch_jobs_k(priority, k, target_thread=Some(thread), allow_cred_retry=allow_cred_retry)
+/// A guarded read's attempt run (`run(cred_epoch, retries_left, again)`), `again` running it once more as its credential
+/// moved: handed in, never captured, so no attempt holds itself (which would keep all it captured for good).
+fn cred_attempt(run : (Int64, Int, (Int64, Int) -> Unit) -> Unit, cred_epoch : Int64, retries_left : Int) -> Unit {
+  run(cred_epoch, retries_left, fn(e : Int64, left : Int) -> Unit { cred_attempt(run, e, left) })
 }

@@ -1,0 +1,780 @@
+// Generic Cloud-Channel connector: maps external `thread_key` 1:1 to isolated session
+// `channel:<thread_key>`, defines SQLite schema for per-session CMFT v2 config, inbound
+// dedupe/metadata, and reliable outbound outbox (skipped for `outbound_mode = 'mcp_only'`),
+// and encodes/decodes channel, usage, and draft WS frames.
+
+import "base_codec"
+import "station_common"
+
+pub let CLOUD_CHANNEL_PREFIX : String = "channel:"
+pub let CLOUD_CHANNEL_CONNECT_PREFIX : String = "channel:c:"
+pub let CLOUD_CHANNEL_MAX_ATTEMPTS : Int = 5
+
+pub let CLOUD_CHANNEL_SCHEMA_SQL : String =
+"CREATE TABLE IF NOT EXISTS cloud_channel_sessions (" +
+"  chat_key TEXT PRIMARY KEY," +
+"  thread_key TEXT NOT NULL DEFAULT ''," +
+"  outbound_mode TEXT NOT NULL," +
+"  context_rev INTEGER NOT NULL DEFAULT 0," +
+"  system_instructions TEXT NOT NULL DEFAULT ''," +
+"  session_mcp_json TEXT NOT NULL DEFAULT '{}'," +
+"  meta_json TEXT NOT NULL DEFAULT '{}'," +
+"  transport TEXT NOT NULL DEFAULT 'station'," +
+"  connect_id TEXT NOT NULL DEFAULT ''," +
+"  updated_at INTEGER NOT NULL" +
+");" +
+"CREATE TABLE IF NOT EXISTS cloud_channel_inbound (" +
+"  id TEXT PRIMARY KEY, chat_key TEXT NOT NULL, thread_key TEXT NOT NULL, metadata_json TEXT NOT NULL, prompt_text TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL" +
+");" +
+"CREATE INDEX IF NOT EXISTS cloud_channel_inbound_chat ON cloud_channel_inbound (chat_key, at DESC);" +
+"CREATE TABLE IF NOT EXISTS cloud_channel_outbox (" +
+"  id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, chat_key TEXT NOT NULL, text TEXT NOT NULL, metadata_json TEXT NOT NULL, at INTEGER NOT NULL," +
+"  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0" +
+");"
+
+pub let CLOUD_CHANNEL_OUTBOX_MIGRATE_SQLS : Array[String] = [
+  "ALTER TABLE cloud_channel_sessions ADD COLUMN thread_key TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE cloud_channel_inbound ADD COLUMN prompt_text TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE cloud_channel_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE cloud_channel_outbox ADD COLUMN next_at INTEGER NOT NULL DEFAULT 0",
+  "CREATE INDEX IF NOT EXISTS cloud_channel_outbox_next_at ON cloud_channel_outbox (next_at ASC, at ASC)",
+  "DROP TRIGGER IF EXISTS cloud_channel_outbox_after_entry",
+  "CREATE TRIGGER IF NOT EXISTS cloud_channel_outbox_after_entry AFTER INSERT ON entries WHEN NEW.kind = 'message' AND NEW.author_kind = 'agent' AND NEW.text IS NOT NULL AND length(NEW.text) > 0 AND EXISTS (SELECT 1 FROM threads t LEFT JOIN cloud_channel_sessions s ON s.chat_key = t.home WHERE t.id = NEW.thread AND t.home LIKE 'channel:%' AND COALESCE(s.outbound_mode, 'channel_outbound') != 'mcp_only') BEGIN INSERT OR IGNORE INTO cloud_channel_outbox (id, thread_key, chat_key, text, metadata_json, at, attempts, next_at) SELECT CAST(NEW.thread AS TEXT) || ':' || COALESCE(NULLIF(NEW.ts, ''), CAST(NEW.n AS TEXT)), COALESCE(NULLIF(s.thread_key, ''), substr(t.home, 9)), t.home, NEW.text, '{}', NEW.at, 0, 0 FROM threads t LEFT JOIN cloud_channel_sessions s ON s.chat_key = t.home WHERE t.id = NEW.thread AND t.home LIKE 'channel:%' AND COALESCE(s.outbound_mode, 'channel_outbound') != 'mcp_only'; END;",
+]
+
+pub fn cloud_channel_session_key(thread_key : String) -> String {
+  CLOUD_CHANNEL_PREFIX + thread_key
+}
+
+pub fn cloud_channel_connect_session_key(connect_id : String, thread_key : String) -> String {
+  CLOUD_CHANNEL_CONNECT_PREFIX + connect_id + ":" + thread_key
+}
+
+pub fn cloud_channel_thread_key(session_key : String) -> Option[String] {
+  if session_key.starts_with(CLOUD_CHANNEL_CONNECT_PREFIX) {
+    let rest = session_key.slice(CLOUD_CHANNEL_CONNECT_PREFIX.length(), session_key.length())
+    let sep = rest.index_of(":")
+    if sep > 0 && sep + 1 < rest.length() {
+      return Some(rest.slice(sep + 1, rest.length()))
+    }
+    return None
+  }
+  if session_key.starts_with(CLOUD_CHANNEL_PREFIX) && session_key.length() > CLOUD_CHANNEL_PREFIX.length() {
+    Some(session_key.slice(CLOUD_CHANNEL_PREFIX.length(), session_key.length()))
+  } else {
+    None
+  }
+}
+
+pub struct CloudChannelInbound {
+  pub id : String
+  pub workspace_id : String
+  pub thread_key : String
+  pub channel : String
+  pub title : String
+  pub sender : String
+  pub text : String
+  pub outbound_mode : String
+  pub context_rev : Int64
+  pub system_instructions : String
+  pub runtime : String
+  pub model : String
+  pub effort : String
+  pub session_mcp : Option[base_codec::Json]
+  pub metadata : base_codec::Json
+  pub attachments : Array[base_codec::Json]
+}
+
+pub struct ChannelBatchMeta {
+  pub latest_metadata : base_codec::Json
+  pub source_message_ids : Array[String]
+}
+
+pub struct CmftTurnUsage {
+  pub id : String
+  pub thread_key : String
+  pub chat_key : String
+  pub project_id : String
+  pub agent_id : String
+  pub cft_session_id : String
+  pub role : String
+  pub runtime : String
+  pub model : String
+  pub input_tokens : Int64
+  pub output_tokens : Int64
+  pub cache_read_tokens : Int64
+  pub cache_write_tokens : Int64
+  /// Of `cache_write_tokens`, those written to the hour-long cache (`cache_write_1h_tokens`, for a Cue that reads it).
+  pub cache_write_1h_tokens : Int64
+  /// Whether the turn's calls went mostly on the model's Fast tier (`fast`, for a Cue that reads it).
+  pub fast : Bool
+  pub duration_ms : Int64
+  pub tool_calls : Int
+  pub at_ms : Int64
+}
+
+pub struct CmftDraftUpdate {
+  pub thread_key : String
+  pub chat_key : String
+  pub project_id : String
+  pub agent_id : String
+  pub cft_session_id : String
+  pub conversation_id : String
+  pub status : String
+  pub preview : String
+  pub at_ms : Int64
+  /// The tool the agent runs now on this machine (its runtime's name and call id), "" for none; a tool of the
+  /// session's own Comma MCP servers is never one (Comma shows those from its own call).
+  pub step_name : String
+  pub step_id : String
+}
+
+pub struct ChannelOutboundAck {
+  pub id : String
+  pub ok : Bool
+  pub error : String
+  pub retryable : Option[Bool]
+}
+
+pub enum OutboxAckAction {
+  Drop
+  Retry(Int, Int64)
+}
+
+fn cc_push_unique_id(out : Array[String], seen : Map[String, Bool], raw : String) -> Unit {
+  let t = raw.trim()
+  if t.length() > 0 && !seen.contains(t) {
+    seen.set(t, true)
+    out.push(t)
+  }
+}
+
+fn cc_collect_source_ids(m : base_codec::Json, out : Array[String], seen : Map[String, Bool]) -> Unit {
+  match station_common::json_str_field(m, "source_message_id") {
+    Some(s) => cc_push_unique_id(out, seen, s)
+    None => ()
+  }
+  match base_codec::json_get(m, "source_message_ids") {
+    Some(base_codec::Json::Arr(arr)) => {
+      for i in 0..<arr.length() {
+        match arr[i] {
+          base_codec::Json::Str(s) => cc_push_unique_id(out, seen, s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+pub fn build_channel_mcp_meta(
+  thread_key : String,
+  metadata : base_codec::Json,
+  source_message_ids~ : Array[String] = [],
+) -> base_codec::Json {
+  let ids : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<source_message_ids.length() {
+    cc_push_unique_id(ids, seen, source_message_ids[i])
+  }
+  if ids.length() == 0 {
+    cc_collect_source_ids(metadata, ids, seen)
+  }
+  let ids_json : Array[base_codec::Json] = []
+  for i in 0..<ids.length() {
+    ids_json.push(base_codec::json_str(ids[i]))
+  }
+  base_codec::json_obj([
+    ("thread_key", base_codec::json_str(thread_key)),
+    ("source_message_ids", base_codec::json_arr(ids_json)),
+    ("metadata", metadata),
+  ])
+}
+
+/// Merge active-turn batch metadata while preserving full multi-message provenance:
+/// - Empty batch -> `None` (never falls back to undelivered messages).
+/// - Non-empty batch -> collects ALL distinct non-empty `source_message_id` values across the
+///   entire batch in delivery order and carries the latest delivered message's `metadata`.
+pub fn cloud_channel_merge_batch_meta(metas : Array[base_codec::Json]) -> Option[ChannelBatchMeta] {
+  if metas.length() == 0 { return None }
+  let ids : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<metas.length() {
+    cc_collect_source_ids(metas[i], ids, seen)
+  }
+  let latest = metas[metas.length() - 1]
+  Some(ChannelBatchMeta::{ latest_metadata: latest, source_message_ids: ids })
+}
+
+/// Backward-compatible alias returning the latest delivered message metadata from a non-empty batch.
+pub fn cloud_channel_check_batch_meta(metas : Array[base_codec::Json]) -> Option[base_codec::Json] {
+  match cloud_channel_merge_batch_meta(metas) {
+    Some(bm) => Some(bm.latest_metadata)
+    None => None
+  }
+}
+
+pub fn parse_channel_outbound_ack(frame : base_codec::Json) -> Option[ChannelOutboundAck] {
+  let id = station_common::json_str_field(frame, "id").unwrap_or("").trim()
+  if id.length() == 0 { return None }
+  Some(ChannelOutboundAck::{
+    id: id,
+    ok: station_common::json_bool_field(frame, "ok").unwrap_or(false),
+    error: station_common::json_str_field(frame, "error").unwrap_or("").trim(),
+    retryable: station_common::json_bool_field(frame, "retryable"),
+  })
+}
+
+pub fn cloud_channel_is_permanent_error(err : String, retryable : Option[Bool]) -> Bool {
+  if retryable == Some(false) { return true }
+  let e = station_common::ascii_lower(err.trim())
+  e == "cmft_mcp_not_enabled" || e == "not_managed" || e == "project_inactive" ||
+  e == "thread_not_found" || e == "cross_project_thread_forbidden" || e == "empty_outbound_text" ||
+  e == "invalid_channel_outbound" || e == "salix_im_unavailable" ||
+  e == "control_plane_disabled" || e == "managed_mode_disabled" || e == "workspace_mismatch"
+}
+
+pub fn cloud_channel_retry_backoff_ms(attempt : Int) -> Int64 {
+  if attempt <= 1 { 2000L }
+  else if attempt == 2 { 8000L }
+  else if attempt == 3 { 30000L }
+  else if attempt == 4 { 120000L }
+  else { 300000L }
+}
+
+pub fn cloud_channel_decide_ack(ack : ChannelOutboundAck, prev_attempts : Int, now_ms : Int64) -> OutboxAckAction {
+  if ack.ok { return OutboxAckAction::Drop }
+  if cloud_channel_is_permanent_error(ack.error, ack.retryable) { return OutboxAckAction::Drop }
+  let next_attempts = prev_attempts + 1
+  if next_attempts >= CLOUD_CHANNEL_MAX_ATTEMPTS { return OutboxAckAction::Drop }
+  OutboxAckAction::Retry(next_attempts, now_ms + cloud_channel_retry_backoff_ms(next_attempts))
+}
+
+pub fn parse_channel_inbound(
+  frame : base_codec::Json,
+  default_outbound_mode~ : String = "channel_outbound",
+) -> Result[CloudChannelInbound, String] {
+  let id = station_common::json_str_field(frame, "id").unwrap_or("").trim()
+  if id.length() == 0 { return Err("channel_inbound: missing id") }
+  let thread_key = station_common::json_str_field(frame, "thread_key").unwrap_or("").trim()
+  if thread_key.length() == 0 { return Err("channel_inbound: missing thread_key") }
+  let workspace_id = station_common::json_str_field(frame, "workspace_id").unwrap_or("").trim()
+  let channel = station_common::json_str_field(frame, "channel").unwrap_or("").trim()
+  let title = station_common::json_str_field(frame, "title").unwrap_or("").trim()
+  let sender = station_common::json_str_field(frame, "sender").unwrap_or("").trim()
+  let text = station_common::json_str_field(frame, "text").unwrap_or("")
+  let raw_mode = station_common::json_str_field(frame, "outbound_mode").unwrap_or("").trim()
+  let outbound_mode = if raw_mode.length() == 0 {
+    default_outbound_mode
+  } else if raw_mode == "mcp_only" || raw_mode == "channel_outbound" {
+    raw_mode
+  } else {
+    return Err("channel_inbound: invalid outbound_mode: " + raw_mode)
+  }
+  let context_rev = match station_common::json_int64_field(frame, "context_rev") {
+    Some(r) if r >= 0L => r
+    _ => 0L
+  }
+  let system_instructions = station_common::json_str_field(frame, "system_instructions").unwrap_or("")
+  let runtime = station_common::json_str_field(frame, "runtime").unwrap_or("").trim()
+  let model = station_common::json_str_field(frame, "model").unwrap_or("").trim()
+  let effort = station_common::json_str_field(frame, "effort").unwrap_or("").trim()
+  let session_mcp : Option[base_codec::Json] = match base_codec::json_get(frame, "session_mcp") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Obj(fs)) => Some(base_codec::json_obj(fs))
+    Some(_) => return Err("channel_inbound: session_mcp must be an object")
+  }
+  let metadata = match base_codec::json_get(frame, "metadata") { Some(m) => m, None => base_codec::json_obj([]) }
+  let attachments = match base_codec::json_get(frame, "attachments") { Some(base_codec::Json::Arr(a)) => a, _ => [] }
+  let event_kind = station_common::json_str_field(metadata, "event_kind").unwrap_or("").trim()
+  if text.trim().length() == 0 && attachments.length() == 0 && event_kind.length() == 0 {
+    return Err("channel_inbound: missing text, attachments, and event_kind")
+  }
+  Ok(CloudChannelInbound::{
+    id: id,
+    workspace_id: workspace_id,
+    thread_key: thread_key,
+    channel: channel,
+    title: title,
+    sender: sender,
+    text: text,
+    outbound_mode: outbound_mode,
+    context_rev: context_rev,
+    system_instructions: system_instructions,
+    runtime: runtime,
+    model: model,
+    effort: effort,
+    session_mcp: session_mcp,
+    metadata: metadata,
+    attachments: attachments,
+  })
+}
+
+fn cc_nonempty_obj(j : Option[base_codec::Json]) -> Option[base_codec::Json] {
+  match j {
+    Some(base_codec::Json::Obj(fs)) if fs.length() > 0 => Some(base_codec::json_obj(fs))
+    _ => None
+  }
+}
+
+fn cc_sanitize_boundary_id(raw : String) -> String {
+  let bs = raw.to_bytes()
+  let sb = StringBuilder::new()
+  let mut count = 0
+  for i in 0..<bs.length() {
+    if count >= 48 { break }
+    let c = bs[i].to_int() & 0xFF
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+    if ok {
+      sb.write_byte(bs[i])
+      count = count + 1
+    }
+  }
+  let out = sb.to_string()
+  if out.length() > 0 { out } else { "msg" }
+}
+
+fn cc_escape_attr(raw : String) -> String {
+  let mut s = raw.replace("&", "&amp;")
+  s = s.replace("\"", "&quot;")
+  s = s.replace("<", "&lt;")
+  s = s.replace(">", "&gt;")
+  s = s.replace("\n", " ")
+  s = s.replace("\r", " ")
+  s
+}
+
+/// Neutralize case-insensitive `<cmft-event` / `</cmft-event` / `--- cmft-body-` / `--- /cmft-body-`
+/// tokens inside untrusted user text, attachment labels, or knowledge payloads so external content
+/// can never break out of or spoof the trusted `<cmft-event>` envelope or body boundary.
+pub fn cc_escape_cmft_tags(raw : String) -> String {
+  let lower = station_common::ascii_lower(raw)
+  let raw_b = raw.to_bytes()
+  let low_b = lower.to_bytes()
+  let n = raw_b.length()
+  if n == 0 || low_b.length() != n { return raw }
+  let open_pat = "<cmft-event".to_bytes()
+  let close_pat = "</cmft-event".to_bytes()
+  let body_open_pat = "--- cmft-body-".to_bytes()
+  let body_close_pat = "--- /cmft-body-".to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let mut matched = false
+    if raw_b[i] == 60.to_byte() {
+      if i + open_pat.length() <= n {
+        let mut ok = true
+        for j in 0..<open_pat.length() {
+          if low_b[i + j] != open_pat[j] { ok = false; break }
+        }
+        if ok {
+          sb.write_string("&lt;cmft-event")
+          i = i + open_pat.length()
+          matched = true
+        }
+      }
+      if !matched && i + close_pat.length() <= n {
+        let mut ok = true
+        for j in 0..<close_pat.length() {
+          if low_b[i + j] != close_pat[j] { ok = false; break }
+        }
+        if ok {
+          sb.write_string("&lt;/cmft-event")
+          i = i + close_pat.length()
+          matched = true
+        }
+      }
+    } else if raw_b[i] == 45.to_byte() {
+      if i + body_open_pat.length() <= n {
+        let mut ok = true
+        for j in 0..<body_open_pat.length() {
+          if low_b[i + j] != body_open_pat[j] { ok = false; break }
+        }
+        if ok {
+          sb.write_string("-- - cmft-body-")
+          i = i + body_open_pat.length()
+          matched = true
+        }
+      }
+      if !matched && i + body_close_pat.length() <= n {
+        let mut ok = true
+        for j in 0..<body_close_pat.length() {
+          if low_b[i + j] != body_close_pat[j] { ok = false; break }
+        }
+        if ok {
+          sb.write_string("-- - /cmft-body-")
+          i = i + body_close_pat.length()
+          matched = true
+        }
+      }
+    }
+    if !matched {
+      sb.write_byte(raw_b[i])
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+pub fn format_cloud_channel_text(msg : CloudChannelInbound) -> String {
+  let event_kind = station_common::json_str_field(msg.metadata, "event_kind").unwrap_or("").trim()
+  let source_msg_id = station_common::json_str_field(msg.metadata, "source_message_id").unwrap_or("").trim()
+  let conv_id = station_common::json_str_field(msg.metadata, "conversation_id").unwrap_or("").trim()
+  let trusted_origin = cc_nonempty_obj(base_codec::json_get(msg.metadata, "trusted_origin"))
+  let reply_target : Option[String] = match base_codec::json_get(msg.metadata, "reply_target") {
+    Some(base_codec::Json::Obj(fs)) if fs.length() > 0 => Some(base_codec::json_stringify(base_codec::json_obj(fs)))
+    Some(base_codec::Json::Str(s)) if s.trim().length() > 0 => Some(s.trim())
+    _ => None
+  }
+  let project_knowledge : Option[String] = match base_codec::json_get(msg.metadata, "project_knowledge") {
+    Some(base_codec::Json::Str(s)) if s.trim().length() > 0 => Some(station_common::truncate_utf8(s.trim(), 16384))
+    Some(base_codec::Json::Obj(fs)) if fs.length() > 0 => Some(station_common::truncate_utf8(base_codec::json_stringify(base_codec::json_obj(fs)), 16384))
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => Some(station_common::truncate_utf8(base_codec::json_stringify(base_codec::json_arr(xs)), 16384))
+    _ => None
+  }
+  let pre_deliveries : Option[String] = match base_codec::json_get(msg.metadata, "pre_deliveries") {
+    Some(base_codec::Json::Str(s)) if s.trim().length() > 0 => Some(station_common::truncate_utf8(s.trim(), 32768))
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => Some(station_common::truncate_utf8(base_codec::json_stringify(base_codec::json_arr(xs)), 32768))
+    Some(base_codec::Json::Obj(fs)) if fs.length() > 0 => Some(station_common::truncate_utf8(base_codec::json_stringify(base_codec::json_obj(fs)), 32768))
+    _ => None
+  }
+  let has_envelope = event_kind.length() > 0 || source_msg_id.length() > 0 ||
+  conv_id.length() > 0 || trusted_origin.is_some() || reply_target.is_some() ||
+  project_knowledge.is_some() || pre_deliveries.is_some() || msg.channel.length() > 0
+  let bid = cc_sanitize_boundary_id(msg.id)
+  let sb = StringBuilder::new()
+  if has_envelope {
+    sb.write_string("<cmft-event id=\"" + bid + "\"")
+    if event_kind.length() > 0 { sb.write_string(" event_kind=\"" + cc_escape_attr(event_kind) + "\"") }
+    if msg.channel.length() > 0 { sb.write_string(" channel=\"" + cc_escape_attr(msg.channel) + "\"") }
+    if conv_id.length() > 0 { sb.write_string(" conversation_id=\"" + cc_escape_attr(conv_id) + "\"") }
+    if source_msg_id.length() > 0 { sb.write_string(" source_message_id=\"" + cc_escape_attr(source_msg_id) + "\"") }
+    sb.write_string(">")
+    match trusted_origin {
+      Some(orig) => {
+        sb.write_string("\ntrusted_origin: ")
+        sb.write_string(cc_escape_cmft_tags(base_codec::json_stringify(orig)))
+      }
+      None => ()
+    }
+    match reply_target {
+      Some(rt) => {
+        sb.write_string("\nreply_target: ")
+        sb.write_string(cc_escape_cmft_tags(rt))
+      }
+      None => ()
+    }
+    match project_knowledge {
+      Some(pk) => {
+        sb.write_string("\nproject_knowledge:\n")
+        sb.write_string(cc_escape_cmft_tags(pk))
+      }
+      None => ()
+    }
+    match pre_deliveries {
+      Some(pd) => {
+        sb.write_string("\npre_deliveries:\n")
+        sb.write_string(cc_escape_cmft_tags(pd))
+      }
+      None => ()
+    }
+    sb.write_string("\n</cmft-event id=\"" + bid + "\">")
+  }
+  if msg.text.length() > 0 {
+    let safe_text = cc_escape_cmft_tags(msg.text)
+    if sb.to_string().length() > 0 { sb.write_string("\n") }
+    if has_envelope {
+      sb.write_string("--- cmft-body-" + bid + " ---\n")
+      sb.write_string(safe_text)
+      sb.write_string("\n--- /cmft-body-" + bid + " ---")
+    } else {
+      sb.write_string(safe_text)
+    }
+  }
+  for i in 0..<msg.attachments.length() {
+    let a = msg.attachments[i]
+    let name = cc_escape_cmft_tags(station_common::json_str_field(a, "name").unwrap_or("attachment"))
+    let mime = cc_escape_cmft_tags(station_common::json_str_field(a, "mime").unwrap_or("").trim())
+    let vfs_path = cc_escape_cmft_tags(station_common::json_str_field(a, "vfs_path").unwrap_or("").trim())
+    let att_id = cc_escape_cmft_tags(station_common::json_str_field(a, "attachment_id").unwrap_or("").trim())
+    let url = cc_escape_cmft_tags(station_common::json_str_field(a, "url").unwrap_or("").trim())
+    let details : Array[String] = []
+    if mime.length() > 0 { details.push("mime=" + mime) }
+    if att_id.length() > 0 { details.push("attachment_id=" + att_id) }
+    if vfs_path.length() > 0 { details.push("vfs_path=" + vfs_path) }
+    let label = if details.length() > 0 {
+      let dsb = StringBuilder::new()
+      dsb.write_string(name)
+      dsb.write_string(" (")
+      for di in 0..<details.length() {
+        if di > 0 { dsb.write_string(", ") }
+        dsb.write_string(details[di])
+      }
+      dsb.write_string(")")
+      dsb.to_string()
+    } else {
+      name
+    }
+    if sb.to_string().length() > 0 { sb.write_string("\n") }
+    if url.length() > 0 { sb.write_string("[attachment: " + label + "](" + url + ")") }
+    else { sb.write_string("[attachment: " + label + "]") }
+  }
+  sb.to_string()
+}
+
+fn cc_is_generic_sender(raw : String) -> Bool {
+  let l = station_common::ascii_lower(raw.trim())
+  l.length() == 0 || l == "user" || l == "unknown" || l == "a user"
+}
+
+fn cc_sanitize_sender_label(raw : String) -> String {
+  let s = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+  station_common::truncate_utf8(s, 80)
+}
+
+fn cc_is_known_provider_prefix(prefix : String) -> Bool {
+  prefix == "Slack" || prefix == "Feishu" || prefix == "Lark" || prefix == "Telegram" ||
+  prefix == "WeChat" || prefix == "QQ" || prefix == "WeCom" || prefix == "WhatsApp" ||
+  prefix == "LINE" || prefix == "Signal" || prefix == "Discord" || prefix == "iMessage"
+}
+
+pub fn cc_channel_display_name(channel : String) -> Option[String] {
+  let l = station_common::ascii_lower(channel.trim())
+  if l == "slack" { Some("Slack") }
+  else if l == "feishu" { Some("Feishu") }
+  else if l == "lark" { Some("Lark") }
+  else if l == "qq" { Some("QQ") }
+  else if l == "telegram" { Some("Telegram") }
+  else if l == "wechat" { Some("WeChat") }
+  else if l == "wecom" { Some("WeCom") }
+  else if l == "whatsapp" { Some("WhatsApp") }
+  else if l == "line" { Some("LINE") }
+  else if l == "signal" { Some("Signal") }
+  else if l == "discord" { Some("Discord") }
+  else if l == "imessage" { Some("iMessage") }
+  else if l == "cft" || l == "comma" { Some("Comma") }
+  else { None }
+}
+
+pub fn cc_strip_leading_system_reminders(raw : String) -> String {
+  let mut s = raw.trim()
+  let open_tag = "<system-reminder>"
+  let close_tag = "</system-reminder>"
+  while s.starts_with(open_tag) {
+    let close = s.index_of(close_tag)
+    if close < 0 { break }
+    s = s.slice(close + close_tag.length(), s.length()).trim()
+  }
+  s
+}
+
+pub fn cc_parse_provider_message_header(text : String) -> Option[(Option[String], String)] {
+  let nl = text.index_of("\n")
+  if nl <= 0 { return None }
+  let header = text.slice(0, nl).trim()
+  if !header.ends_with(":") { return None }
+  let marker = " message from "
+  let m_idx = header.index_of(marker)
+  if m_idx <= 0 { return None }
+  let prefix = header.slice(0, m_idx)
+  if !cc_is_known_provider_prefix(prefix) { return None }
+  let body = text.slice(nl + 1, text.length()).trim()
+  if body.length() == 0 { return None }
+  let after_from = header.slice(m_idx + marker.length(), header.length() - 1)
+  let in_idx = after_from.index_of(" in ")
+  let who = (if in_idx >= 0 { after_from.slice(0, in_idx) } else { after_from }).trim()
+  let sender_opt = if cc_is_generic_sender(who) { None } else { Some(who) }
+  Some((sender_opt, body))
+}
+
+pub fn resolve_cloud_channel_sender(msg : CloudChannelInbound) -> String {
+  if !cc_is_generic_sender(msg.sender) {
+    return cc_sanitize_sender_label(msg.sender)
+  }
+  match cc_nonempty_obj(base_codec::json_get(msg.metadata, "sender")) {
+    Some(ms) => {
+      let keys = ["name", "sender_name", "id"]
+      for i in 0..<keys.length() {
+        let v = station_common::json_str_field(ms, keys[i]).unwrap_or("")
+        if !cc_is_generic_sender(v) { return cc_sanitize_sender_label(v) }
+      }
+    }
+    None => ()
+  }
+  let origin = cc_nonempty_obj(base_codec::json_get(msg.metadata, "trusted_origin"))
+  match origin {
+    Some(orig) => {
+      match cc_nonempty_obj(base_codec::json_get(orig, "provider_context")) {
+        Some(pctx) => {
+          let keys = ["sender_name", "from_username", "api_key_name"]
+          for i in 0..<keys.length() {
+            let v = station_common::json_str_field(pctx, keys[i]).unwrap_or("")
+            if !cc_is_generic_sender(v) { return cc_sanitize_sender_label(v) }
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  match cc_parse_provider_message_header(cc_strip_leading_system_reminders(msg.text)) {
+    Some((Some(s), _)) if !cc_is_generic_sender(s) => return cc_sanitize_sender_label(s)
+    _ => ()
+  }
+  match origin {
+    Some(orig) => {
+      if station_common::json_str_field(orig, "source_actor_type").unwrap_or("").trim() == "agent" {
+        return "Router"
+      }
+    }
+    None => ()
+  }
+  let event_kind = station_common::json_str_field(msg.metadata, "event_kind").unwrap_or("").trim()
+  if event_kind.length() > 0 && event_kind != "user_message" {
+    return "Comma"
+  }
+  let prov = if msg.channel.length() > 0 {
+    msg.channel
+  } else {
+    match origin {
+      Some(orig) => station_common::json_str_field(orig, "provider").unwrap_or("")
+      None => ""
+    }
+  }
+  match cc_channel_display_name(prov) {
+    Some(name) => name
+    None => "Comma"
+  }
+}
+
+pub fn format_cloud_channel_display_text(msg : CloudChannelInbound) -> String {
+  let stripped = cc_strip_leading_system_reminders(msg.text)
+  let mut body = match cc_parse_provider_message_header(stripped) {
+    Some((_, b)) => b
+    None => stripped
+  }
+  if body.length() == 0 {
+    match cc_nonempty_obj(base_codec::json_get(msg.metadata, "trusted_origin")) {
+      Some(orig) => {
+        let src = station_common::json_str_field(orig, "source_text").unwrap_or("").trim()
+        if src.length() > 0 { body = src }
+      }
+      None => ()
+    }
+  }
+  let sb = StringBuilder::new()
+  let mut has_any = false
+  if body.length() > 0 {
+    sb.write_string(body)
+    has_any = true
+  }
+  for i in 0..<msg.attachments.length() {
+    let a = msg.attachments[i]
+    let raw_name = station_common::json_str_field(a, "name").unwrap_or("").trim()
+    let name = if raw_name.length() > 0 { raw_name } else { "attachment" }
+    let url = station_common::json_str_field(a, "url").unwrap_or("").trim()
+    if has_any { sb.write_string("\n") }
+    if url.length() > 0 { sb.write_string("[attachment: " + name + "](" + url + ")") }
+    else { sb.write_string("[attachment: " + name + "]") }
+    has_any = true
+  }
+  if has_any {
+    return sb.to_string()
+  }
+  let event_kind = station_common::json_str_field(msg.metadata, "event_kind").unwrap_or("").trim()
+  if event_kind.length() > 0 { "[" + event_kind + "]" } else { "" }
+}
+
+pub fn encode_channel_inbound_ack(id : String, ok : Bool, chat_key : String, error~ : Option[String] = None) -> String {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("type", base_codec::json_str("channel_inbound_ack")),
+    ("id", base_codec::json_str(id)),
+    ("ok", base_codec::json_bool(ok)),
+    ("chat_key", base_codec::json_str(chat_key)),
+  ]
+  match error { Some(e) if e.length() > 0 => fields.push(("error", base_codec::json_str(e))), _ => () }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+pub fn encode_channel_outbound(
+  id : String,
+  thread_key : String,
+  chat_key : String,
+  text : String,
+  metadata : base_codec::Json,
+) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("type", base_codec::json_str("channel_outbound")),
+    ("id", base_codec::json_str(id)),
+    ("thread_key", base_codec::json_str(thread_key)),
+    ("chat_key", base_codec::json_str(chat_key)),
+    ("text", base_codec::json_str(text)),
+    ("metadata", metadata),
+  ]))
+}
+
+pub fn build_cmft_usage_payload(u : CmftTurnUsage) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(u.id)),
+    ("thread_key", base_codec::json_str(u.thread_key)),
+    ("chat_key", base_codec::json_str(u.chat_key)),
+    ("project_id", base_codec::json_str(u.project_id)),
+    ("agent_id", base_codec::json_str(u.agent_id)),
+    ("cft_session_id", base_codec::json_str(u.cft_session_id)),
+    ("role", base_codec::json_str(u.role)),
+    ("runtime", base_codec::json_str(u.runtime)),
+    ("model", base_codec::json_str(u.model)),
+    ("input_tokens", base_codec::json_int64(u.input_tokens)),
+    ("output_tokens", base_codec::json_int64(u.output_tokens)),
+    ("cache_read_tokens", base_codec::json_int64(u.cache_read_tokens)),
+    ("cache_write_tokens", base_codec::json_int64(u.cache_write_tokens)),
+    ("cache_write_1h_tokens", base_codec::json_int64(u.cache_write_1h_tokens)),
+    ("fast", base_codec::json_bool(u.fast)),
+    ("duration_ms", base_codec::json_int64(u.duration_ms)),
+    ("tool_calls", base_codec::json_int(u.tool_calls)),
+    ("at_ms", base_codec::json_int64(u.at_ms)),
+  ])
+}
+
+pub fn encode_cmft_station_usage_frame(u : CmftTurnUsage) -> String {
+  match build_cmft_usage_payload(u) {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = [("type", base_codec::json_str("cmft_turn_usage"))]
+      for i in 0..<fs.length() { out.push(fs[i]) }
+      base_codec::json_stringify(base_codec::json_obj(out))
+    }
+    other => base_codec::json_stringify(other)
+  }
+}
+
+pub fn build_cmft_draft_payload(d : CmftDraftUpdate) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("thread_key", base_codec::json_str(d.thread_key)),
+    ("chat_key", base_codec::json_str(d.chat_key)),
+    ("project_id", base_codec::json_str(d.project_id)),
+    ("agent_id", base_codec::json_str(d.agent_id)),
+    ("cft_session_id", base_codec::json_str(d.cft_session_id)),
+    ("conversation_id", base_codec::json_str(d.conversation_id)),
+    ("status", base_codec::json_str(d.status)),
+    ("preview", base_codec::json_str(d.preview)),
+    ("at_ms", base_codec::json_int64(d.at_ms)),
+  ]
+  if d.step_name.length() > 0 {
+    fields.push(("step", base_codec::json_obj([
+      ("name", base_codec::json_str(d.step_name)),
+      ("id", base_codec::json_str(d.step_id)),
+    ])))
+  }
+  base_codec::json_obj(fields)
+}
+
+pub fn encode_cmft_station_draft_frame(d : CmftDraftUpdate) -> String {
+  match build_cmft_draft_payload(d) {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = [("type", base_codec::json_str("cmft_draft"))]
+      for i in 0..<fs.length() { out.push(fs[i]) }
+      base_codec::json_stringify(base_codec::json_obj(out))
+    }
+    other => base_codec::json_stringify(other)
+  }
+}

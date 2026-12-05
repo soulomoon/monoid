@@ -29,7 +29,7 @@ import { type Handler, handlers } from "../core/execute.ts";
 import type { Owner } from "../core/routing.ts";
 import { CoreError } from "../error.ts";
 import { hasEligibleProjectsStation, isProjectsStationEligible, viewerRoleIn } from "./projects.ts";
-import { stationFeature } from "../features.ts";
+import { stationHasCapability } from "../features.ts";
 import { t } from "../i18n.ts";
 import * as ops from "../ops.ts";
 import {
@@ -115,7 +115,7 @@ function stationProjectsEligible(inner: Inner, ws: string, address: string): boo
   const part = inner.data.overviewPart(address);
   const ov = isObject(part) && Array.isArray(part.features) ? part : inner.store.get({ topic: "overview", station: address });
   if (!isObject(ov) || !Array.isArray(ov.features)) return null;
-  return stationFeature(ov, "projects");
+  return stationHasCapability(ov, "projects");
 }
 
 /// Whose a record is as people read it: the member's name where the workspace's members say it, else their email.

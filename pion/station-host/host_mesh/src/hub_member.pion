@@ -1,0 +1,553 @@
+import "base_codec"
+import "host_shim"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+
+let HUB_REPLY_BODY_MAX : Int = 67108864
+let HUB_STREAMS_MAX : Int = 2048
+
+struct HubMember {
+  id : Int64
+  token : Int64
+  viewer : Viewer
+  expires : Int64
+  issued : Int64
+  sid : String
+  priority : Int
+  meta : station_mesh::HubOpenMeta
+  credit : station_mesh::HubCredit
+  chunks : Array[Bytes]
+  mut size : Int
+  mut unpack_call : Int64
+  mut fin_seen : Bool
+  mut arrived : Bool
+  mut inbound_size : Int
+  mut inbound : Array[HubInbound]
+  mut res : Bool
+  mut ending : Bool
+  mut sent_fin : Bool
+  mut want : Bool
+  mut parts : Array[Bytes]
+  mut part_at : Int
+  mut pending_bytes : Int
+}
+
+struct HubInbound {
+  flags : Int
+  bytes : Bytes
+  // The total body bytes authorized when this frame arrived, before any later WINs.
+  ceiling : Int
+}
+
+struct HubUnpack {
+  stream : Int64
+  wire : Int
+  budget : Int
+  fin : Bool
+  budget_limited : Bool
+}
+
+enum HubPacked {
+  ReplyFrame(station_mesh::HubFrame)
+  EventChunk(Array[Int64], Bytes)
+}
+
+fn Plane::hub_locked(self : Plane, workspace : String, secs : Int64) -> Bool {
+  waiting_for_lock(self.client.store, workspace, secs) ||
+  self.client.store.locked(secs.to_double(), ws=Some(workspace)).is_some()
+}
+
+fn Plane::hub_reset(self : Plane, id : Int64, priority : Int, code : Int, why : String) -> Unit {
+  self.hub_remove_member(id)
+  self.hub_prune(id)
+  self.hub_send_frame(station_mesh::HubFrame::{ id, flags: priority, payload: station_mesh::HubPayload::Reset(code, why) })
+}
+
+fn Plane::hub_bad_frame(self : Plane, id : Int64, flags : Int) -> Unit {
+  let priority = match self.hub.streams.get(id) { Some(st) => st.priority; None => flags & station_mesh::HUB_SSE }
+  self.hub_reset(id, priority, station_mesh::HUB_PROTOCOL_ERROR, "invalid Hub frame")
+}
+
+fn Plane::hub_remove_member(self : Plane, id : Int64) -> Unit {
+  let stream = match self.hub.streams.get(id) { Some(st) => st; None => return }
+  let _ = self.hub.streams.remove(id)
+  let _ = self.hub.members.remove(stream.token)
+  // The shell still owns an in-flight decoder's wire bytes and output room until its completion.
+  let in_flight_wire = match self.hub.unpacking.get(stream.unpack_call) { Some(unpack) => unpack.wire; None => 0 }
+  self.members.buffered -= stream.size + stream.inbound_size - in_flight_wire
+  if stream.arrived { self.stream_gone(stream.token) }
+}
+
+fn Plane::hub_close_members(self : Plane) -> Unit {
+  for id in self.hub.streams.keys() { self.hub_remove_member(id) }
+}
+
+fn Plane::hub_expire_members(self : Plane, secs : Int64) -> Unit {
+  for id in self.hub.streams.keys() {
+    let stream = match self.hub.streams.get(id) { Some(st) => st; None => continue }
+    if stream.expires <= secs {
+      self.hub_reset(id, stream.priority, station_mesh::HUB_AUTH_REVOKED, "member credential expired")
+    }
+  }
+}
+
+fn Plane::hub_recheck(self : Plane, secs : Int64) -> Unit {
+  for id in self.hub.streams.keys() {
+    let stream = match self.hub.streams.get(id) { Some(st) => st; None => continue }
+    if self.hub_locked(stream.viewer.workspace, secs) {
+      self.hub_reset(id, stream.priority, station_mesh::HUB_WORKSPACE_LOCKED, "workspace lock active")
+      continue
+    }
+    let m = match self.client.store.membership(stream.viewer.workspace, secs.to_double()) {
+      Some(m) if m.rig.is_none() => m
+      _ => { self.hub_reset(id, stream.priority, station_mesh::HUB_AUTH_REVOKED, "workspace membership withdrawn"); continue }
+    }
+    for revoked in m.revocations {
+      if stream.issued <= revoked.at && ((revoked.kind == "sub" && revoked.id == stream.viewer.sub) || (revoked.kind == "sid" && revoked.id == stream.sid)) {
+        self.hub_reset(id, stream.priority, station_mesh::HUB_AUTH_REVOKED, "member authorization withdrawn")
+        break
+      }
+    }
+  }
+}
+
+fn Plane::hub_member_frame(self : Plane, frame : station_mesh::HubFrame, now : Int64, secs : Int64) -> Unit {
+  let stream = match self.hub.streams.get(frame.id) {
+    Some(st) => st
+    None => {
+      match frame.payload { Open(ws, station, meta, body) => self.hub_member_open(frame.id, frame.flags, ws, station, meta, body, now, secs); _ => () }
+      return
+    }
+  }
+  if (frame.flags & station_mesh::HUB_SSE) != stream.priority {
+    self.hub_bad_frame(frame.id, stream.priority)
+    return
+  }
+  match frame.payload {
+    Reset(_, _) => { self.hub_remove_member(frame.id); self.hub_prune(frame.id) }
+    Data(body) if !stream.fin_seen => self.hub_hear_body(stream, frame.flags, body, now, secs)
+    Win(delta) if frame.flags == 0 && stream.credit.grant(delta) => self.hub_member_pump(stream)
+    _ => self.hub_bad_frame(frame.id, stream.priority)
+  }
+}
+
+fn hub_route_path(path : String) -> String {
+  if path.starts_with("/admin/api/") { path.slice(10, path.length()) } else { path }
+}
+
+fn Plane::hub_member_open(self : Plane, id : Int64, flags : Int, ws : String, station : String, meta : station_mesh::HubOpenMeta, body : Bytes, now : Int64, secs : Int64) -> Unit {
+  let priority = flags & station_mesh::HUB_SSE
+  if self.hub_locked(ws, secs) {
+    self.hub_reset(id, priority, station_mesh::HUB_WORKSPACE_LOCKED, "workspace lock active")
+    return
+  }
+  if station != self.client.key.id || !self.hub.announced.contains(ws) {
+    self.hub_reset(id, priority, station_mesh::HUB_FORBIDDEN, "workspace is not served on this Hub")
+    return
+  }
+  let path = hub_route_path(meta.path)
+  if !member_path_allowed(path) || path.starts_with("//") || station_mesh::hub_client_iroh_only_path(path) {
+    self.hub_reset(id, priority, station_mesh::HUB_UNSUPPORTED, "route requires direct iroh")
+    return
+  }
+  let sse = meta.method == "GET" && (path == "/events" || path.starts_with("/events?"))
+  if sse != meta.sse || sse != (priority != 0) || (sse && ((flags & station_mesh::HUB_FIN) == 0 || body.length() != 0)) {
+    self.hub_bad_frame(id, priority)
+    return
+  }
+  if self.hub.streams.length() >= HUB_STREAMS_MAX {
+    self.hub_reset(id, priority, station_mesh::HUB_OVERFLOW, "too many open streams")
+    return
+  }
+  let store = self.client.store
+  let credential = meta.credential.unwrap_or("")
+  let parts = credential.split(".")
+  let device = if parts.length() == 3 {
+    match base_codec::base64url_decode(parts[1]) { Some(b) => hub_text(decoded(b.to_string()), "device"); None => "" }
+  } else { "" }
+  let head = base_codec::json_obj([("credential", base_codec::json_str(credential))])
+  let membership : Array[station_cloud::Membership] = []
+  for m in store.full_memberships(secs.to_double()) { if m.workspace == ws { membership.push(m) } }
+  let (viewer, _, expires, issued, sid) = match credential_member(
+    head, station_cloud::spec_of(store.provider()).credential, membership, store.home(),
+    fn(w : String, _home : Bool) -> base_codec::Json { store.grant_keys(secs.to_double(), ws=Some(w)) },
+    device, secs,
+  ) {
+    Ok(v) if v.0.sub != "" => v
+    Err((why, _)) if why == "credential revoked" || why == "credential is for another workspace" => {
+      self.hub_reset(id, priority, station_mesh::HUB_FORBIDDEN, "credential is not permitted in this workspace")
+      return
+    }
+    _ => {
+      self.hub_res(id, priority, 401, "application/json", "{\"error\":\"member credential expired or invalid\"}".to_bytes(), true, early=true)
+      return
+    }
+  }
+  let headers = hub_member_headers(meta.headers)
+  let request_head = base_codec::json_obj([("headers", headers)])
+  if core_too_old(request_head) {
+    self.hub_res(id, priority, 426, "application/json", "{\"error\":\"Update the app to connect to this station.\",\"update\":true}".to_bytes(), true, early=true)
+    return
+  }
+  match self.members.builds.check_floor_and_record(store, viewer, request_head, secs, lock_id=None) {
+    Some((status, answer)) => { self.hub_res(id, priority, status, "application/json", answer.to_bytes(), true, early=true); return }
+    None => ()
+  }
+  self.serial -= 1L
+  let token = self.serial
+  let stream = HubMember::{
+    id, token, viewer, expires, issued, sid, priority, meta, credit: station_mesh::HubCredit::new(), chunks: [], size: 0,
+    unpack_call: 0L, fin_seen: false, arrived: false, inbound_size: 0, inbound: [],
+    res: false, ending: false, sent_fin: false, want: false, parts: [], part_at: 0, pending_bytes: 0,
+  }
+  self.hub.streams.set(id, stream)
+  self.hub.members.set(token, id)
+  self.hub_hear_body(stream, flags, body, now, secs)
+}
+
+fn hub_member_headers(raw : Array[(String, String)]) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  let hop = ["connection", "keep-alive", "transfer-encoding", "trailer", "upgrade", "te", "proxy-authenticate", "proxy-authorization", "traceparent", "tracestate"]
+  for pair in raw {
+    let name = station_common::ascii_lower(pair.0)
+    if !hop.contains(name) && !name.starts_with("x-stillfail-") {
+      base_codec::json_obj_set(fields, name, base_codec::json_str(pair.1))
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+fn Plane::hub_hear_body(self : Plane, stream : HubMember, flags : Int, body : Bytes, now : Int64, secs : Int64) -> Unit {
+  stream.fin_seen = (flags & station_mesh::HUB_FIN) != 0
+  if stream.inbound_size + body.length() > station_mesh::HUB_WINDOW.to_int() || stream.inbound.length() >= 64 {
+    self.hub_bad_frame(stream.id, stream.priority)
+    return
+  }
+  if self.members.buffered + body.length() > MEMBERS_BUFFERED {
+    self.hub_reset(stream.id, stream.priority, station_mesh::HUB_OVERFLOW, "station request buffer full")
+    return
+  }
+  stream.inbound.push(HubInbound::{ flags, bytes: body, ceiling: stream.size + stream.credit.receive.to_int() })
+  stream.inbound_size += body.length()
+  self.members.buffered += body.length()
+  self.hub_decode_body(stream, now, secs)
+}
+
+fn Plane::hub_decode_body(self : Plane, stream : HubMember, now : Int64, secs : Int64) -> Unit {
+  while stream.unpack_call == 0L && stream.inbound.length() > 0 && self.hub.streams.contains(stream.id) {
+    let queued = stream.inbound[0]
+    let body = queued.bytes
+    stream.inbound = hub_array_part(stream.inbound, 1, stream.inbound.length())
+    let fin = (queued.flags & station_mesh::HUB_FIN) != 0
+    let credit = queued.ceiling - stream.size
+    if (queued.flags & station_mesh::HUB_ZSTD) != 0 {
+      if credit <= 0 || !station_mesh::hub_zstd_frame(body) {
+        self.hub_bad_frame(stream.id, stream.priority)
+        return
+      }
+      let most = hub_smaller(credit, MEMBERS_BUFFERED - self.members.buffered)
+      if most == 0 {
+        self.hub_reset(stream.id, stream.priority, station_mesh::HUB_OVERFLOW, "station request buffer full")
+        return
+      }
+      self.members.buffered += most
+      let call = self.hub_issue("zstd.unpack", [("most", base_codec::json_int(most))], Some(body))
+      stream.unpack_call = call
+      self.hub.unpacking.set(call, HubUnpack::{ stream: stream.id, wire: body.length(), budget: most, fin, budget_limited: most < credit })
+    } else {
+      stream.inbound_size -= body.length()
+      self.members.buffered -= body.length()
+      if body.length() > credit { self.hub_bad_frame(stream.id, stream.priority); return }
+      self.hub_use_body(stream, body, fin, now, secs)
+    }
+  }
+}
+
+fn Plane::hub_use_body(self : Plane, stream : HubMember, body : Bytes, fin : Bool, now : Int64, secs : Int64) -> Unit {
+  let credit = match stream.credit.heard(body.length(), fin) {
+    Ok(delta) => delta
+    Err(_) => { self.hub_bad_frame(stream.id, stream.priority); return }
+  }
+  self.members.buffered += body.length()
+  stream.size += body.length()
+  if body.length() != 0 { stream.chunks.push(body) }
+  if credit > 0L {
+    self.hub_send_frame(station_mesh::HubFrame::{ id: stream.id, flags: 0, payload: station_mesh::HubPayload::Win(credit) })
+  }
+  if !fin { return }
+  let request = station_common::bytes_concat_all(stream.chunks).to_string()
+  stream.chunks.clear()
+  self.members.buffered -= stream.size
+  stream.size = 0
+  let path = hub_route_path(stream.meta.path)
+  let headers = base_codec::json_stringify(hub_member_headers(stream.meta.headers))
+  if path == "/ways" || path == "/station-marks" || path == "/station-mark" {
+    self.hub_door_request(stream, path, headers, request, now, secs)
+    return
+  }
+  let (queue, wake) = match self.members.sink {
+    Some(s) => s
+    None => { self.hub_reset(stream.id, stream.priority, station_mesh::HUB_STATION_OFFLINE, "station is starting"); return }
+  }
+  let ask = MemberAsk::{
+    viewer: stream.viewer, method: stream.meta.method, path, body: request, inbox: self.inbox,
+    // The sessions actor registers both transports in its OnceBook after checking the viewer and target.
+    token: stream.token, headers, once: None,
+  }
+  if queue.full() { self.hub_reset(stream.id, stream.priority, station_mesh::HUB_STATION_OFFLINE, "station is busy"); return }
+  let note = MemberNote::Asked(ask)
+  if !queue.put(note) { self.hub_reset(stream.id, stream.priority, station_mesh::HUB_STATION_OFFLINE, "station is stopping"); return }
+  stream.arrived = true
+  if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+}
+
+fn Plane::hub_door_request(self : Plane, stream : HubMember, path : String, headers : String, body : String, now : Int64, secs : Int64) -> Unit {
+  let method = stream.meta.method
+  let (slot, kept, waits) = self.members.take_door_write(stream.viewer, method, headers, path, stream.token)
+  match kept {
+    Some(k) => { self.hub_result(stream, k.status, k.kind, k.body, true, true); return }
+    None => ()
+  }
+  if waits { return }
+  let (status, answer) = if path == "/ways" {
+    self.ways_route(stream.viewer, method, body, now, secs, clock_now_ms_host())
+  } else {
+    self.hub_marks_route(stream.viewer, method, path, body)
+  }
+  if slot != "" { self.once_settled(slot, status, "application/json", answer) }
+  self.hub_result(stream, status, "application/json", answer, true, true)
+}
+
+fn Plane::hub_res(self : Plane, id : Int64, priority : Int, status : Int, kind : String, bytes : Bytes, fin : Bool, early : Bool = false) -> Unit {
+  let headers : Array[(String, String)] = []
+  let fields = told_headers(kind)
+  base_codec::json_obj_set(fields, "stillfail-idempotent", base_codec::json_str("1"))
+  base_codec::json_obj_set(fields, "stillfail-build", base_codec::json_str(self.version))
+  for pair in fields { match pair.1 { Str(text) => headers.push((pair.0, text)); _ => () } }
+  let meta = station_mesh::HubResMeta::{ status, headers }
+  let frame = station_mesh::HubFrame::{ id, flags: priority | (if fin { station_mesh::HUB_FIN } else { 0 }), payload: station_mesh::HubPayload::Res(meta, bytes) }
+  if early { self.hub_send_frame(frame) }
+  else { self.hub_queue_output(ReplyFrame(frame), bytes.length()) }
+}
+
+fn Plane::hub_result(self : Plane, st : HubMember, status : Int, kind : String, body : String, end : Bool, head : Bool) -> Unit {
+  if st.sent_fin { return }
+  let bytes = body.to_bytes()
+  if head {
+    if st.res { return }
+    st.res = true
+    if end && bytes.length() <= station_mesh::HUB_CHUNK_MAX {
+      st.sent_fin = true
+      self.hub_res(st.id, st.priority, status, kind, bytes, true)
+      return
+    }
+    self.hub_res(st.id, st.priority, status, kind, Bytes::new(0), false)
+  } else if !st.res { return }
+  if bytes.length() > 0 {
+    st.parts.push(bytes)
+    st.pending_bytes += bytes.length()
+  }
+  st.ending = st.ending || end
+  if (!end && st.pending_bytes > STREAM_BEHIND) || st.pending_bytes > HUB_REPLY_BODY_MAX {
+    self.hub_reset(st.id, st.priority, station_mesh::HUB_OVERFLOW, "station stream queue full")
+    return
+  }
+  self.hub_member_pump(st)
+}
+
+fn Plane::hub_member_pump(self : Plane, st : HubMember) -> Unit {
+  while st.parts.length() > 0 && (st.priority != 0 || st.credit.send > 0L) && self.hub.streams.contains(st.id) {
+    let body = st.parts[0]
+    let credit = if st.priority != 0 { station_mesh::HUB_CHUNK_MAX } else { hub_smaller64(st.credit.send, station_mesh::HUB_CHUNK_MAX.to_int64()).to_int() }
+    let n = hub_smaller(credit, body.length() - st.part_at)
+    let bytes = body.slice(st.part_at, st.part_at + n)
+    if st.priority == 0 { st.credit.send -= n.to_int64() }
+    st.part_at += n
+    st.pending_bytes -= n
+    if st.part_at == body.length() { st.parts = hub_array_part(st.parts, 1, st.parts.length()); st.part_at = 0 }
+    self.hub_queue_output(ReplyFrame(station_mesh::HubFrame::{ id: st.id, flags: st.priority, payload: station_mesh::HubPayload::Data(bytes) }), n)
+  }
+  if st.want && st.pending_bytes == 0 && !st.ending {
+    st.want = false
+    self.member_ready(st.token)
+  }
+  if st.ending && !st.sent_fin && st.parts.length() == 0 && self.hub.streams.contains(st.id) {
+    st.sent_fin = true
+    self.hub_queue_output(ReplyFrame(station_mesh::HubFrame::{ id: st.id, flags: st.priority | station_mesh::HUB_FIN, payload: station_mesh::HubPayload::Data(Bytes::new(0)) }), 0)
+  }
+}
+
+fn Plane::hub_many(self : Plane, tokens : String, text : String) -> Unit {
+  let hub_ids : Array[Int64] = []
+  for raw in tokens.split(",") {
+    let token = match base_codec::parse_int64_str(raw) { Some(n) => n; None => continue }
+    match self.hub.members.get(token) {
+      Some(id) => { let st = self.hub.streams[id]; if st.res && !st.sent_fin && st.priority != 0 { hub_ids.push(id) } }
+      None => self.stream_more(token, text, false)
+    }
+  }
+  if hub_ids.length() == 0 { return }
+  let bytes = text.to_bytes()
+  let mut at = 0
+  while at < bytes.length() {
+    let end = hub_smaller(at + station_mesh::HUB_CHUNK_MAX, bytes.length())
+    self.hub_queue_output(EventChunk(hub_ids, bytes.slice(at, end)), end - at)
+    at = end
+  }
+}
+
+fn Plane::hub_send_frame(self : Plane, frame : station_mesh::HubFrame) -> Unit {
+  match station_mesh::hub_frame_encode(frame) {
+    Ok(bytes) => { let _ = self.hub_enqueue(HubBinary(bytes), bytes.length()) }
+    Err(_) => ()
+  }
+}
+
+// Discard bytes that have not yet been handed to the socket. A multicast may still reach its other viewers.
+fn Plane::hub_prune(self : Plane, id : Int64) -> Unit {
+  let h = self.hub
+  if h.out_at == h.outbox.length() { return }
+  let keep : Array[HubOut] = []
+  let mut size = 0
+  for i in h.out_at..<h.outbox.length() {
+    match h.outbox[i] {
+      HubText(text) => { keep.push(HubText(text)); size += text.length() }
+      HubBinary(bytes) => match station_mesh::hub_frame_decode(bytes) {
+        Ok(frame) if frame.id == id => ()
+        Ok(frame) => match frame.payload {
+          Mdata(targets, body) if targets.contains(id) => {
+            let rest : Array[Int64] = []
+            for target in targets { if target != id { rest.push(target) } }
+            let next = match rest.length() {
+              0 => continue
+              1 => station_mesh::HubFrame::{ id: rest[0], flags: frame.flags, payload: station_mesh::HubPayload::Data(body) }
+              _ => station_mesh::HubFrame::{ id: 0L, flags: frame.flags, payload: station_mesh::HubPayload::Mdata(rest, body) }
+            }
+            match station_mesh::hub_frame_encode(next) {
+              Ok(raw) => { keep.push(HubBinary(raw)); size += raw.length() }
+              Err(_) => ()
+            }
+          }
+          _ => { keep.push(HubBinary(bytes)); size += bytes.length() }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  h.outbox = keep
+  h.out_at = 0
+  h.out_bytes = size
+}
+
+fn hub_out_body(item : HubPacked) -> Bytes {
+  match item {
+    ReplyFrame(frame) => match frame.payload { Data(b) | Res(_, b) => b; _ => Bytes::new(0) }
+    EventChunk(_, b) => b
+  }
+}
+
+fn Plane::hub_queue_output(self : Plane, item : HubPacked, size : Int) -> Unit {
+  let h = self.hub
+  if h.handle.is_none() { return }
+  if h.output_bytes + size > HUB_OUTBOX_MAX || h.output.length() - h.output_at >= HUB_OUTBOX_FRAMES {
+    self.hub_disconnect(clock_monotonic_us() / 1000L, host_shim::wall_ms() / 1000L, "Hub stream queue full")
+    return
+  }
+  h.output.push(item)
+  h.output_bytes += size
+  self.hub_output_next()
+}
+
+fn Plane::hub_output_next(self : Plane) -> Unit {
+  let h = self.hub
+  while h.handle.is_some() && h.packing == 0L && h.output_at < h.output.length() && h.out_bytes < HUB_OUTBOX_MAX / 2 {
+    let item = h.output[h.output_at]
+    h.output_at += 1
+    let body = hub_out_body(item)
+    h.output_bytes -= body.length()
+    if h.output_at == h.output.length() { h.output = []; h.output_at = 0 }
+    else if h.output_at >= 256 { h.output = hub_array_part(h.output, h.output_at, h.output.length()); h.output_at = 0 }
+    if body.length() >= 1024 {
+      h.packed = Some(item)
+      h.packing = self.hub_issue("zstd.compress", [], Some(body))
+      return
+    }
+    self.hub_publish_output(item, body, 0)
+  }
+}
+
+fn Plane::hub_publish_output(self : Plane, item : HubPacked, body : Bytes, zstd : Int) -> Unit {
+  match item {
+    ReplyFrame(frame) => {
+      let fin = (frame.flags & station_mesh::HUB_FIN) != 0
+      let payload = match frame.payload {
+        Res(meta, _) => {
+          if !self.hub.streams.contains(frame.id) { return }
+          station_mesh::HubPayload::Res(meta, body)
+        }
+        Data(_) => {
+          if !self.hub.streams.contains(frame.id) { return }
+          station_mesh::HubPayload::Data(body)
+        }
+        _ => return
+      }
+      self.hub_send_frame(station_mesh::HubFrame::{ id: frame.id, flags: frame.flags | zstd, payload })
+      if fin { self.hub_remove_member(frame.id) }
+    }
+    EventChunk(targets, _) => {
+      let live : Array[Int64] = []
+      for id in targets { if self.hub.streams.contains(id) { live.push(id) } }
+      let flags = station_mesh::HUB_SSE | zstd
+      let mut at = 0
+      while at < live.length() {
+        let to = hub_smaller(at + station_mesh::HUB_TARGETS_MAX, live.length())
+        if to - at == 1 {
+          self.hub_send_frame(station_mesh::HubFrame::{ id: live[at], flags, payload: station_mesh::HubPayload::Data(body) })
+        } else {
+          self.hub_send_frame(station_mesh::HubFrame::{ id: 0L, flags, payload: station_mesh::HubPayload::Mdata(hub_array_part(live, at, to), body) })
+        }
+        at = to
+      }
+    }
+  }
+}
+
+fn Plane::hub_codec_done(self : Plane, done : host_shim::ShellDone, now : Int64, secs : Int64) -> Bool {
+  let h = self.hub
+  if done.id == h.packing {
+    h.packing = 0L
+    match h.packed {
+      Some(item) => {
+        h.packed = None
+        let bytes = hub_out_body(item)
+        match done.bytes {
+          Some(packed) if done.error == "" && packed.length() < bytes.length() => self.hub_publish_output(item, packed, station_mesh::HUB_ZSTD)
+          _ => self.hub_publish_output(item, bytes, 0)
+        }
+        self.hub_output_next()
+      }
+      None => ()
+    }
+    return true
+  }
+  let unpack = match h.unpacking.get(done.id) { Some(value) => value; None => return false }
+  let _ = h.unpacking.remove(done.id)
+  self.members.buffered -= unpack.wire + unpack.budget
+  match h.streams.get(unpack.stream) {
+    Some(stream) if stream.unpack_call == done.id => {
+      stream.inbound_size -= unpack.wire
+      stream.unpack_call = 0L
+      match done.bytes {
+        Some(bytes) if done.error == "" && bytes.length() <= unpack.budget => {
+          self.hub_use_body(stream, bytes, unpack.fin, now, secs)
+          self.hub_decode_body(stream, now, secs)
+        }
+        _ if unpack.budget_limited => self.hub_reset(stream.id, stream.priority, station_mesh::HUB_OVERFLOW, "station request buffer full")
+        _ => self.hub_bad_frame(stream.id, stream.priority)
+      }
+    }
+    _ => ()
+  }
+  true
+}

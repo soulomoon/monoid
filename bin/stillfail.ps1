@@ -34,8 +34,8 @@ function Run([string[]] $more) {
   exit $LASTEXITCODE
 }
 
-# The station here taken away (the app's 卸载本机 Station does the same: apps/mbui/src/host/win_station.c, and the app's
-# own uninstaller: apps/mbui/windows/setup.c). Its tasks as install.ps1 named them (cloud/src/install-windows.ts,
+# The station here taken away (the app's 卸载本机 Station does the same: pion/app/packages/stillfail_host/native/stillfail_station_win.c, and the app's
+# own uninstaller: pion/app/windows/setup.c). Its tasks as install.ps1 named them (cloud/src/install-windows.ts,
 # windows.json for a station apart): for a data directory of its own ($env:STILLFAIL_DATA, a test's), only a task that
 # runs that directory, never the person's own station beside it.
 function Uninstall([bool] $purge) {
@@ -52,7 +52,7 @@ function Uninstall([bool] $purge) {
   $task = if ($kept.task) { $kept.task } else { "$productName station" }
   $bin = if ($kept.bin) { $kept.bin } else { Join-Path $env:USERPROFILE '.local\bin' }
   $app = Join-Path $full 'app'
-  foreach ($name in @($task, "$task update", "$task elevation")) {
+  foreach ($name in @($task, "$task update", "$task elevation", "$task rescue")) {
     $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if (-not $t) { continue }
     if ($apart -and -not (@($t.Actions) | Where-Object { ([string]$_.Execute + ' ' + [string]$_.Arguments).Contains($full) })) { continue }
@@ -72,10 +72,47 @@ function Uninstall([bool] $purge) {
   # command lines, as install.ps1 ends them before it replaces a release).
   $said = $null
   try { $said = Get-Content (Join-Path $full 'run\station.json') -Raw | ConvertFrom-Json } catch {}
-  $ours = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and ($_.CommandLine.Contains($app) -or ($said.pid -and $_.ProcessId -eq [int]$said.pid -and $_.CommandLine.Contains($full))) -and $_.Name -in 'node.exe', 'stillfail-station.exe', 'stillfail-station-w.exe', 'stillfail-reader.exe', 'stillfail-pion.exe' } }
+  $ours = { Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and ($_.CommandLine.Contains($app) -or ($_.Name -eq 'stillfail-rescue.exe' -and $_.CommandLine.Contains($full)) -or ($said.pid -and $_.ProcessId -eq [int]$said.pid -and $_.CommandLine.Contains($full))) -and $_.Name -in 'node.exe', 'stillfail-station.exe', 'stillfail-station-w.exe', 'stillfail-reader.exe', 'stillfail-pion.exe', 'stillfail-station-pion.exe', 'stillfail-rescue.exe' } }
   & $ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   $deadline = (Get-Date).AddSeconds(5)
   while ((& $ours) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+  $left = @(& $ours)
+  if ($left.Count -gt 0) {
+    $pids = ($left | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '
+    [Console]::Error.WriteLine("stillfail uninstall: some processes did not exit in time: $pids")
+  }
+  # Also stop session/terminal/model/job runners owned by this station before deleting `run`, otherwise orphan
+  # stillfail-runner processes keep holding their exclusive Windows named pipes (causing os error 5 on reinstall).
+  $runDir = (Join-Path $full 'run') + '\'
+  $appDir = $app + '\'
+  $runnerDirs = @((Join-Path $full 'run\runners'), (Join-Path $full 'run\terminals'), (Join-Path $full 'run\model-runners'))
+  $runners = {
+    Get-CimInstance Win32_Process | Where-Object {
+      if ($_.Name -notlike 'stillfail-runner*.exe') { return $false }
+      $cmd = if ($_.CommandLine) { $_.CommandLine } else { '' }
+      $sep = $cmd.IndexOf(' -- ')
+      $head = if ($sep -ge 0) { $cmd.Substring(0, $sep) } else { $cmd }
+      $m = [regex]::Match($head, '(?:^|\s)--dir(?:\s+|=)(?:"([^"]+)"|(\S+))')
+      if ($m.Success) {
+        $val = $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }).TrimEnd('\', '/')
+        foreach ($d in $runnerDirs) {
+          if ($val.Equals($d.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+      }
+      return [bool]($_.ExecutablePath -and ($_.ExecutablePath.StartsWith($runDir, [StringComparison]::OrdinalIgnoreCase) -or $_.ExecutablePath.StartsWith($appDir, [StringComparison]::OrdinalIgnoreCase)))
+    }
+  }
+  # Route taskkill stderr inside cmd.exe so Windows PowerShell 5.1 under $ErrorActionPreference='Stop' never aborts on an already-exited PID.
+  & $runners | ForEach-Object { & cmd.exe /c "taskkill.exe /PID $($_.ProcessId) /T /F >nul 2>&1" }
+  $rDeadline = (Get-Date).AddSeconds(5)
+  while ((& $runners) -and (Get-Date) -lt $rDeadline) { Start-Sleep -Milliseconds 250 }
+  $rLeft = @(& $runners)
+  if ($rLeft.Count -gt 0) {
+    $rpids = ($rLeft | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ', '
+    [Console]::Error.WriteLine("stillfail uninstall: some runner processes did not exit in time: $rpids")
+  }
+  if ($left.Count -gt 0 -or $rLeft.Count -gt 0) { exit 1 }
   # its command (install.ps1's WriteCmd): where it runs this release
   $cmd = Join-Path $bin "$product.cmd"
   if (Test-Path -LiteralPath $cmd) {
@@ -112,8 +149,10 @@ switch ("$($a[0]) $($a[1])".Trim()) {
     [Console]::Error.WriteLine('usage: stillfail uninstall [--purge]'); exit 2
   }
   { $a[0] -eq 'start' } { Run (@('run', '--app', $here, '--data', $data) + $(if ($a.Count -gt 1) { $a[1..($a.Count - 1)] } else { @() })) }
-  { $a[0] -eq 'status' -or $_ -eq 'station status' } { Run @('status', '--data', $data) }
-  'station id' { Run @('id', '--data', $data) }
+  { $a[0] -eq 'status' } { Run (@('status') + $(if ($a.Count -gt 1) { $a[1..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
+  'station status' { Run (@('status') + $(if ($a.Count -gt 2) { $a[2..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
+  'station id' { Run (@('id') + $(if ($a.Count -gt 2) { $a[2..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
+  { $a[0] -eq 'heap' } { Run (@('heap') + $(if ($a.Count -gt 1) { $a[1..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
   { $_ -eq 'lock status' -or $_ -eq 'lock reset' } { Run (@('lock', $a[1]) + $(if ($a.Count -gt 2) { $a[2..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
   { $_ -like 'station enroll*' } { Run (@('enroll') + $(if ($a.Count -gt 2) { $a[2..($a.Count - 1)] } else { @() }) + @('--data', $data)) }
   { $a[0] -eq 'replace' } {
@@ -205,7 +244,12 @@ switch ("$($a[0]) $($a[1])".Trim()) {
       if (-not (Test-Path -LiteralPath $backup)) { [Console]::Error.WriteLine("stillfail replace --revert: no backup at $backup"); exit 1 }
       $aside = $app + '.old-' + (Get-Date -Format 'yyyyMMddHHmmss')
       Move-Item $app $aside
-      Move-Item $backup $app
+      try {
+        Move-Item $backup $app
+      } catch {
+        if (-not (Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $aside)) { Move-Item $aside $app }
+        throw
+      }
       if ($proc -and $said.handoff -eq 1) {
         Remove-Item (Join-Path $run 'handoff-failed') -ErrorAction SilentlyContinue
         if (-not (AskPipe 'handover') -or -not (WaitHandover $said.startedAt)) {
@@ -235,7 +279,12 @@ switch ("$($a[0]) $($a[1])".Trim()) {
     }
     $aside = $app + '.old-' + (Get-Date -Format 'yyyyMMddHHmmss')
     if (Test-Path -LiteralPath $app) { Move-Item $app $aside }
-    Move-Item $stage $app
+    try {
+      Move-Item $stage $app
+    } catch {
+      if (-not (Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $aside)) { Move-Item $aside $app }
+      throw
+    }
     $cfgFile = if ($env:STILLFAIL_CONFIG) { $env:STILLFAIL_CONFIG } else { Join-Path $data 'config.json' }
     $savedCfg = $null
     if (Test-Path -LiteralPath $cfgFile) {
@@ -360,18 +409,12 @@ switch ("$($a[0]) $($a[1])".Trim()) {
     exit $child.ExitCode
   }
   { $a[0] -eq 'admin' } {
-    # As bin/stillfail's: Node's admin CLI (station\admin-cli.js in a release, bin\admin-cli.ts in a clone); the reader
-    # binary is only invoked with STILLFAIL_ADMIN_ENGINE=moonbit or where Node / admin-cli is absent (note: the slimmed
-    # shipped stillfail-reader.exe hands `admin` back off to Node via station_shim; only older whole-station readers
-    # carry the frozen MoonBit port). Both are told the data as STILLFAIL_DATA (the reader as --data too); a --data of
-    # the person's own, after it, wins in either.
+    # As bin/stillfail's: Node's admin CLI (station\admin-cli.js in a release, bin\admin-cli.ts in a clone), told the
+    # data as STILLFAIL_DATA; a --data of the person's own, after it, wins.
     $env:STILLFAIL_DATA = $data
     if (-not $env:STILLFAIL_CMD) { $env:STILLFAIL_CMD = (Split-Path -Leaf $own).TrimStart('.') }
     # (always an array: one argument alone would be splatted a character at a time)
     $rest = @(if ($a.Count -gt 1) { $a[1..($a.Count - 1)] })
-    $reader = if ($env:STILLFAIL_MB_READER) { $env:STILLFAIL_MB_READER } else { Join-Path $here 'station\stillfail-reader.exe' }
-    $engine = if ($env:STILLFAIL_ADMIN_ENGINE) { $env:STILLFAIL_ADMIN_ENGINE } else { '' }
-    if ($engine -cnotin '', 'node', 'moonbit') { [Console]::Error.WriteLine("stillfail admin: STILLFAIL_ADMIN_ENGINE must be node or moonbit, not $engine"); exit 2 }
     # Started by .NET, not `&`: PowerShell 5.1 drops an empty argument and the quotes inside one, and under Stop makes a
     # redirected stderr an error. Each argument quoted as CommandLineToArgvW reads it back; the child has this
     # process's stdin, stdout and stderr, and its exit code is the command's.
@@ -391,19 +434,14 @@ switch ("$($a[0]) $($a[1])".Trim()) {
       $child.WaitForExit()
       exit $child.ExitCode
     }
-    if ($engine -cne 'moonbit') {
-      # Node: STILLFAIL_NODE, else the release's own, else the PATH's.
-      $node = @($env:STILLFAIL_NODE, (Join-Path $here 'node\node.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-      if (-not $node) { $found = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; $node = if ($found) { $found.Source } else { $null } }
-      $built = Join-Path $here 'station\admin-cli.js'
-      $src = Join-Path $here 'bin\admin-cli.ts'
-      $entry = if (Test-Path -LiteralPath $built) { $built } elseif (Test-Path -LiteralPath $src) { $src } else { $null }
-      if ($node -and $entry) { RunNative $node (@($entry) + $rest) }
-      if ($engine -ceq 'node') { [Console]::Error.WriteLine("stillfail admin: STILLFAIL_ADMIN_ENGINE=node, but no Node with admin-cli in $here\station or $here\bin (unset it to use $reader)"); exit 1 }
-    }
-    if (Test-Path -LiteralPath $reader -PathType Leaf) { RunNative $reader (@('admin', '--data', $data) + $rest) }
-    if ($engine -ceq 'moonbit') { [Console]::Error.WriteLine("stillfail admin: STILLFAIL_ADMIN_ENGINE=moonbit, but $reader is not there (unset it to use Node's admin-cli)") }
-    else { [Console]::Error.WriteLine("stillfail admin: neither Node with admin-cli (in $here\station or $here\bin) nor $reader is here; reinstall still.fail") }
+    # Node: STILLFAIL_NODE, else the release's own, else the PATH's.
+    $node = @($env:STILLFAIL_NODE, (Join-Path $here 'node\node.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if (-not $node) { $found = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; $node = if ($found) { $found.Source } else { $null } }
+    $built = Join-Path $here 'station\admin-cli.js'
+    $src = Join-Path $here 'bin\admin-cli.ts'
+    $entry = if (Test-Path -LiteralPath $built) { $built } elseif (Test-Path -LiteralPath $src) { $src } else { $null }
+    if ($node -and $entry) { RunNative $node (@($entry) + $rest) }
+    [Console]::Error.WriteLine("stillfail admin: no Node with admin-cli in $here\station or $here\bin; update ($($env:STILLFAIL_CMD) update) or reinstall still.fail")
     exit 1
   }
   default { [Console]::Error.WriteLine($usage); exit 2 }

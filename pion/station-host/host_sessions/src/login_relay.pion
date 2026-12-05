@@ -1,0 +1,549 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "proc"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+// Loopback callback listener ownership verification (P1-1, matching Node station/src/logins/relay.ts + platform/unix.ts),
+// strict HTTP/1.1 request validation against CRLF smuggling (P1-2),
+// raw HTTP/1.1 loopback relay preserving response headers (P2-2) and retrying ONLY verified address-family endpoints.
+
+let CALLBACK_BODY_MOST : Int = 1000000
+
+fn parse_ascii_int(s : String) -> Option[Int] {
+  if s == "" { return None }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    v = v * 10 + (c - 48)
+  }
+  Some(v)
+}
+
+fn parse_hex_int(s : String) -> Option[Int] {
+  if s == "" { return None }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    v = v * 16 + d
+  }
+  Some(v)
+}
+
+// P1-2: Strict RFC 7230 request-target and header validation to prevent CRLF / request smuggling.
+fn validate_callback_path(path : String) -> Result[Unit, String] {
+  if path == "" || !path.starts_with("/") || path.length() > 8192 {
+    return Err("invalid callback path")
+  }
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return Err("invalid character in callback path")
+    }
+  }
+  Ok(())
+}
+
+fn is_rfc7230_tchar(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+  c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
+  c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fn validate_callback_header_name(name : String) -> Bool {
+  if name == "" || name.length() > 128 { return false }
+  for i in 0..<name.length() {
+    if !is_rfc7230_tchar(name.code_unit_at(i)) { return false }
+  }
+  true
+}
+
+fn validate_callback_header_value(value : String) -> Bool {
+  if value.length() > 8192 { return false }
+  for i in 0..<value.length() {
+    let c = value.code_unit_at(i)
+    if c == 0 || c == 10 || c == 13 || c == 127 || (c < 32 && c != 9) {
+      return false
+    }
+  }
+  true
+}
+
+fn proc_stat_ppid(pid : Int) -> Option[Int] {
+  let raw = match station_sys::read_file_strict("/proc/" + pid.to_string() + "/stat") {
+    Ok(b) => b.to_string()
+    Err(_) => return None
+  }
+  let mut rparen = -1
+  for i in 0..<raw.length() {
+    if raw.code_unit_at(i) == 41 { rparen = i }
+  }
+  if rparen < 0 || rparen + 2 >= raw.length() { return None }
+  let rest = raw.slice(rparen + 2, raw.length()).trim()
+  let toks : Array[String] = []
+  for t in rest.split(" ") {
+    if t != "" { toks.push(t) }
+  }
+  if toks.length() < 2 { return None }
+  parse_ascii_int(toks[1])
+}
+
+fn proc_descendants(root_pid : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  if root_pid <= 0 { return out }
+  if station_sys::read_dir("/proc/" + root_pid.to_string()).is_none() { return out }
+  let entries = match station_sys::read_dir("/proc") {
+    Some(xs) => xs
+    None => return [root_pid]
+  }
+  let children : Map[Int, Array[Int]] = Map::new()
+  for name in entries {
+    match parse_ascii_int(name) {
+      Some(pid) => match proc_stat_ppid(pid) {
+        Some(ppid) => match children.get(ppid) {
+          Some(arr) => arr.push(pid)
+          None => children.set(ppid, [pid])
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let queue : Array[Int] = [root_pid]
+  let mut head = 0
+  while head < queue.length() {
+    let cur = queue[head]
+    head = head + 1
+    if !out.contains(cur) {
+      out.push(cur)
+      match children.get(cur) {
+        Some(cs) => { for c in cs { if !out.contains(c) { queue.push(c) } } }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+// P1-1: Only accept exact loopback or wildcard bind addresses; NEVER map IPv6 wildcard to IPv4 or map non-loopback IPs.
+fn proc_tcp_addr_label(hex_addr : String, is_v6 : Bool) -> Option[String] {
+  let lo = station_common::ascii_lower(hex_addr)
+  if !is_v6 {
+    if lo == "00000000" { return Some("0.0.0.0") }
+    if lo == "0100007f" { return Some("127.0.0.1") }
+    return None
+  }
+  if lo == "00000000000000000000000000000000" { return Some("::") }
+  if lo == "00000000000000000000000001000000" { return Some("::1") }
+  if lo == "0000000000000000ffff00000100007f" { return Some("127.0.0.1") }
+  None
+}
+
+fn collect_proc_net_listen_inodes(proc_path : String, is_v6 : Bool, port : Int, out : Map[String, String]) -> Unit {
+  let raw = match station_sys::read_file_strict(proc_path) {
+    Ok(b) => b.to_string()
+    Err(_) => return
+  }
+  let mut first = true
+  for line in raw.split("\n") {
+    if first { first = false; continue }
+    let cols : Array[String] = []
+    for tok in line.trim().split(" ") {
+      if tok != "" { cols.push(tok) }
+    }
+    if cols.length() < 10 { continue }
+    if cols[3] != "0A" { continue }
+    let local = cols[1]
+    let colon = local.index_of(":")
+    if colon <= 0 { continue }
+    let hex_ip = local.slice(0, colon)
+    let hex_port = local.slice(colon + 1, local.length())
+    match parse_hex_int(hex_port) {
+      Some(p) if p == port => {
+        let inode = cols[9]
+        if inode != "" && inode != "0" {
+          match proc_tcp_addr_label(hex_ip, is_v6) {
+            Some(label) => out.set(inode, label)
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+// P2-1: Bounded stdout reader that checks `stop` and kills child tree before waiting on timeout/cancel.
+fn run_short_stdout(w : World, stop : host_runtime::CancelToken, argv : Array[String]) -> Option[String] {
+  if host_runtime::cancelled(stop) { return None }
+  let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
+    Ok(c) => c
+    Err(_) => return None
+  }
+  let out = StringBuilder()
+  let mut steps = 0
+  let mut eof = false
+  while steps < 100 {
+    if host_runtime::cancelled(stop) { break }
+    steps = steps + 1
+    match proc::child_read_stdout_timeout(w, child, 16384, 50) {
+      Ok(Data(b)) => out.write_string(b.to_string())
+      Ok(Eof) => { eof = true; break }
+      Ok(Timeout) => ()
+      Err(_) => break
+    }
+  }
+  if !eof || host_runtime::cancelled(stop) {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    return None
+  }
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  Some(out.to_string())
+}
+
+// P1-1: macOS / non-/proc fallback using `ps` + `lsof -nP -a -iTCP:<port> -sTCP:LISTEN -F ptn` (preserving exact address family).
+fn darwin_descendants(w : World, stop : host_runtime::CancelToken, root_pid : Int) -> Option[Array[Int]] {
+  let out = match run_short_stdout(w, stop, ["ps", "-axo", "pid=,ppid="]) {
+    Some(s) => s
+    None => return None
+  }
+  let children : Map[Int, Array[Int]] = Map::new()
+  let alive : Map[Int, Bool] = Map::new()
+  for line in out.split("\n") {
+    let toks : Array[String] = []
+    for t in line.trim().split(" ") { if t != "" { toks.push(t) } }
+    if toks.length() < 2 { continue }
+    match (parse_ascii_int(toks[0]), parse_ascii_int(toks[1])) {
+      (Some(pid), Some(ppid)) => {
+        alive.set(pid, true)
+        match children.get(ppid) { Some(a) => a.push(pid); None => children.set(ppid, [pid]) }
+      }
+      _ => ()
+    }
+  }
+  if !alive.contains(root_pid) { return Some([]) }
+  let res : Array[Int] = []
+  let q : Array[Int] = [root_pid]
+  let mut h = 0
+  while h < q.length() {
+    let cur = q[h]
+    h = h + 1
+    if !res.contains(cur) {
+      res.push(cur)
+      match children.get(cur) { Some(cs) => { for c in cs { if !res.contains(c) { q.push(c) } } }; None => () }
+    }
+  }
+  Some(res)
+}
+
+fn lsof_addr_label(name_line : String, port : Int, sock_type : String) -> Option[String] {
+  let suffix = ":" + port.to_string()
+  if !name_line.ends_with(suffix) { return None }
+  let host = name_line.slice(0, name_line.length() - suffix.length())
+  if host == "127.0.0.1" { return Some("127.0.0.1") }
+  if host == "[::1]" || host == "::1" { return Some("::1") }
+  if host == "0.0.0.0" { return Some("0.0.0.0") }
+  if host == "[::]" || host == "::" { return Some("::") }
+  if host == "*" {
+    if sock_type == "IPv4" { return Some("0.0.0.0") }
+    if sock_type == "IPv6" { return Some("::") }
+    return None
+  }
+  None
+}
+
+fn darwin_listener_addresses(w : World, stop : host_runtime::CancelToken, root_pid : Int, port : Int) -> Result[Array[String], (Int, String)] {
+  let pids = match darwin_descendants(w, stop, root_pid) {
+    Some(xs) if xs.length() > 0 => xs
+    Some(_) => return Err((409, "the login command does not listen on port " + port.to_string() + " (it has ended)"))
+    None => return Err((409, "this machine cannot tell which program listens on the port: the callback is not relayed"))
+  }
+  let out = match run_short_stdout(w, stop, ["lsof", "-nP", "-a", "-iTCP:" + port.to_string(), "-sTCP:LISTEN", "-F", "ptn"]) {
+    Some(s) => s
+    None => return Err((409, "this machine cannot tell which program listens on the port: the callback is not relayed"))
+  }
+  let addrs : Array[String] = []
+  let mut cur_pid = -1
+  let mut cur_type = ""
+  for line in out.split("\n") {
+    if line.starts_with("p") {
+      cur_pid = parse_ascii_int(line.slice(1, line.length()).trim()).unwrap_or(-1)
+      cur_type = ""
+    } else if line.starts_with("t") {
+      cur_type = line.slice(1, line.length()).trim()
+    } else if line.starts_with("n") && pids.contains(cur_pid) {
+      match lsof_addr_label(line.slice(1, line.length()).trim(), port, cur_type) {
+        Some(lbl) => if !addrs.contains(lbl) { addrs.push(lbl) }
+        None => ()
+      }
+    }
+  }
+  if addrs.length() == 0 {
+    return Err((409, "the login command does not listen on port " + port.to_string()))
+  }
+  Ok(addrs)
+}
+
+// Verifies that `root_pid` or one of its descendant processes owns a loopback listening TCP socket on `port`.
+// Runs on the WaitPool worker thread (never on the sessions actor). Fails closed (409) when unverifiable.
+fn login_listener_addresses(w : World, stop : host_runtime::CancelToken, root_pid : Int, port : Int) -> Result[Array[String], (Int, String)] {
+  if root_pid <= 0 {
+    return Err((409, "the login command does not listen on port " + port.to_string() + " (it has ended)"))
+  }
+  if station_sys::read_dir("/proc/self/fd").is_none() {
+    if station_sys::os_name() == "darwin" {
+      return darwin_listener_addresses(w, stop, root_pid, port)
+    }
+    return Err((409, "this machine cannot tell which program listens on the port: the callback is not relayed"))
+  }
+  let pids = proc_descendants(root_pid)
+  if pids.length() == 0 {
+    return Err((409, "the login command does not listen on port " + port.to_string() + " (it has ended)"))
+  }
+  let listen_inodes : Map[String, String] = Map::new()
+  collect_proc_net_listen_inodes("/proc/net/tcp", false, port, listen_inodes)
+  collect_proc_net_listen_inodes("/proc/net/tcp6", true, port, listen_inodes)
+  let addrs : Array[String] = []
+  for pid in pids {
+    let fd_dir = "/proc/" + pid.to_string() + "/fd"
+    match station_sys::read_dir(fd_dir) {
+      Some(fds) => {
+        for fd in fds {
+          match station_sys::readlink(fd_dir + "/" + fd) {
+            Some(target) if target.starts_with("socket:[") && target.ends_with("]") => {
+              let inode = target.slice(8, target.length() - 1)
+              match listen_inodes.get(inode) {
+                Some(addr) => if !addrs.contains(addr) { addrs.push(addr) }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if addrs.length() == 0 {
+    return Err((409, "the login command does not listen on port " + port.to_string()))
+  }
+  Ok(addrs)
+}
+
+// P1-1: Only dial exact verified loopback endpoints (NEVER cross IPv4/IPv6 families).
+fn login_callback_order(addrs : Array[String]) -> Array[String] {
+  let can_v4 = addrs.contains("127.0.0.1") || addrs.contains("0.0.0.0")
+  let can_v6 = addrs.contains("::1") || addrs.contains("::")
+  let out : Array[String] = []
+  if can_v4 { out.push("127.0.0.1") }
+  if can_v6 { out.push("::1") }
+  out
+}
+
+struct RelayResponse {
+  status : Int
+  headers : Array[(String, String)]
+  body : Bytes
+}
+
+// P2-3 R5: Reject truncated or malformed chunked transfer-encoding (never silently succeed on incomplete chunks).
+fn decode_chunked_bytes(raw : Bytes, limit : Int) -> Result[Bytes, String] {
+  let s = raw.to_string()
+  let out = StringBuilder()
+  let mut pos = 0
+  let n = s.length()
+  while pos < n {
+    let crlf = s.slice(pos, n).index_of("\r\n")
+    if crlf < 0 { return Err("truncated chunked response header") }
+    let size_line = s.slice(pos, pos + crlf)
+    let semi = size_line.index_of(";")
+    let hex = (if semi >= 0 { size_line.slice(0, semi) } else { size_line }).trim()
+    let chunk_len = match parse_hex_int(hex) { Some(v) if v >= 0 => v; _ => return Err("invalid chunked response size") }
+    pos = pos + crlf + 2
+    if chunk_len == 0 {
+      // P2 R6: RFC 9112 §7.1 requires terminating empty line after `0\r\n` (`\r\n` directly, or trailer section ending `\r\n\r\n`).
+      let rem = s.slice(pos, n)
+      if rem.starts_with("\r\n") || rem.index_of("\r\n\r\n") >= 0 {
+        return Ok(out.to_string().to_bytes())
+      }
+      return Err("truncated chunked response: missing trailer terminator")
+    }
+    if pos + chunk_len + 2 > n {
+      return Err("truncated chunked response body")
+    }
+    if s.slice(pos + chunk_len, pos + chunk_len + 2) != "\r\n" {
+      return Err("malformed chunked response terminator")
+    }
+    let piece = s.slice(pos, pos + chunk_len)
+    if out.to_string().length() + piece.length() <= limit {
+      out.write_string(piece)
+    }
+    pos = pos + chunk_len + 2
+  }
+  Err("truncated chunked response: missing terminating zero chunk")
+}
+
+fn parse_raw_http_response(raw : Bytes) -> Result[RelayResponse, String] {
+  let text = raw.to_string()
+  let sep = text.index_of("\r\n\r\n")
+  let (head_s, body_start) = if sep >= 0 {
+    (text.slice(0, sep), sep + 4)
+  } else {
+    let lf = text.index_of("\n\n")
+    if lf >= 0 { (text.slice(0, lf), lf + 2) } else { return Err("malformed HTTP response from login command") }
+  }
+  let lines = head_s.split("\n")
+  if lines.length() == 0 { return Err("empty HTTP response") }
+  let status_line = lines[0].trim()
+  let sp1 = status_line.index_of(" ")
+  if sp1 < 0 { return Err("invalid HTTP status line") }
+  let after1 = status_line.slice(sp1 + 1, status_line.length()).trim()
+  let sp2 = after1.index_of(" ")
+  let code_str = if sp2 >= 0 { after1.slice(0, sp2) } else { after1 }
+  let status = match parse_ascii_int(code_str) { Some(v) => v; None => 502 }
+  let hdr_map : Map[String, String] = Map::new()
+  let hdr_order : Array[String] = []
+  let mut is_chunked = false
+  for i in 1..<lines.length() {
+    let line = lines[i].trim()
+    if line == "" { continue }
+    let colon = line.index_of(":")
+    if colon <= 0 { continue }
+    let k = station_common::ascii_lower(line.slice(0, colon).trim())
+    let v = line.slice(colon + 1, line.length()).trim()
+    if k == "transfer-encoding" && station_common::ascii_lower(v).contains("chunked") {
+      is_chunked = true
+    }
+    if station_devices::is_login_hop_header(k) { continue }
+    match hdr_map.get(k) {
+      Some(prev) => hdr_map.set(k, prev + ", " + v)
+      None => { hdr_order.push(k); hdr_map.set(k, v) }
+    }
+  }
+  let headers : Array[(String, String)] = []
+  for k in hdr_order {
+    match hdr_map.get(k) { Some(v) => headers.push((k, v)); None => () }
+  }
+  let raw_body = if body_start < text.length() { text.slice(body_start, text.length()).to_bytes() } else { Bytes::new(0) }
+  let body = if is_chunked {
+    match decode_chunked_bytes(raw_body, CALLBACK_BODY_MOST) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+  } else {
+    raw_body
+  }
+  Ok(RelayResponse::{ status: status, headers: headers, body: body })
+}
+
+fn login_callback_send(
+  w : World,
+  stop : host_runtime::CancelToken,
+  order : Array[String],
+  port : Int,
+  method : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : String,
+) -> Result[RelayResponse, String] {
+  if order.length() == 0 { return Err("no verified loopback listener address") }
+  if method != "GET" && method != "POST" { return Err("invalid callback method") }
+  match validate_callback_path(path) { Err(e) => return Err(e); Ok(_) => () }
+  for kv in headers {
+    if !validate_callback_header_name(kv.0) || !validate_callback_header_value(kv.1) {
+      return Err("invalid callback header")
+    }
+  }
+  if host_runtime::cancelled(stop) { return Err("cancelled") }
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { return Err("cancel subscribe failed") }
+  // P2-2 R5: Single shared 30s deadline across dial, write, and all reads (matching station/src/logins/relay.ts:80).
+  let deadline = clock_now_ms(w) + 30000L
+  let rem_ms = fn() -> Int {
+    let left = deadline - clock_now_ms(w)
+    if left <= 0L { 0 } else if left > 30000L { 30000 } else { left.to_int() }
+  }
+  let mut sock : Int64 = -1L
+  let mut dial_host = ""
+  let mut last_err = "cannot connect"
+  for i in 0..<order.length() {
+    let budget = rem_ms()
+    if budget <= 0 { last_err = "timed out"; break }
+    let addr = order[i]
+    match host_native::sock_dial(addr, port, wake, budget) {
+      Ok(h) => { sock = h; dial_host = addr; break }
+      Err(e) => { last_err = e }
+    }
+  }
+  if sock < 0L {
+    host_runtime::unsubscribe(w, stop, wake)
+    return Err(last_err)
+  }
+  let host_hdr = if dial_host.contains(":") { "[" + dial_host + "]:" + port.to_string() } else { dial_host + ":" + port.to_string() }
+  let req = StringBuilder()
+  req.write_string(method + " " + path + " HTTP/1.1\r\n")
+  let mut has_host = false
+  for kv in headers {
+    if kv.0 == "host" { has_host = true }
+    req.write_string(kv.0 + ": " + kv.1 + "\r\n")
+  }
+  if !has_host { req.write_string("host: " + host_hdr + "\r\n") }
+  let body_bytes = body.to_bytes()
+  if body_bytes.length() > 0 {
+    req.write_string("content-length: " + body_bytes.length().to_string() + "\r\n")
+  }
+  req.write_string("connection: close\r\n\r\n")
+  if body_bytes.length() > 0 { req.write_string(body) }
+  let write_budget = rem_ms()
+  if write_budget <= 0 {
+    host_native::sock_close(sock)
+    host_runtime::unsubscribe(w, stop, wake)
+    return Err("timed out")
+  }
+  match host_native::sock_write(sock, req.to_string().to_bytes(), wake, write_budget) {
+    Err(e) => {
+      host_native::sock_close(sock)
+      host_runtime::unsubscribe(w, stop, wake)
+      return Err(e)
+    }
+    Ok(_) => ()
+  }
+  let acc = StringBuilder()
+  let mut total = 0
+  let mut read_err : Option[String] = None
+  while total <= CALLBACK_BODY_MOST + 65536 {
+    let read_budget = rem_ms()
+    if read_budget <= 0 { read_err = Some("timed out"); break }
+    match host_native::sock_read(sock, wake, read_budget) {
+      Ok(chunk) => {
+        if chunk.length() == 0 { break }
+        total = total + chunk.length()
+        if total <= CALLBACK_BODY_MOST + 65536 {
+          acc.write_string(chunk.to_string())
+        }
+      }
+      Err(e) => { read_err = Some(e); break }
+    }
+  }
+  host_native::sock_close(sock)
+  host_runtime::unsubscribe(w, stop, wake)
+  match read_err {
+    Some(e) => Err(e)
+    None => parse_raw_http_response(acc.to_string().to_bytes())
+  }
+}

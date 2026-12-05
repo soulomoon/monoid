@@ -1,0 +1,488 @@
+// `SyncScheduler` idle prefetch and single-flight jobs reads.
+
+import "base_codec"
+import "effect"
+import "sql"
+
+/// Schedule an `idle` prefetch task for `thread` that cooperates with `Preempt` AND routes
+/// through fail-open `guarded_read_k` + `transport_epoch` (preventing stale authGen write-backs).
+pub fn SyncScheduler::prefetch_idle_k(
+  self : SyncScheduler,
+  thread : Int,
+  k : (effect::Exit[Int]) -> Unit,
+) -> Unit {
+  let key = self.task_key("idle:" + thread.to_string())
+  let enqueue_epoch = self.transport_epoch
+  let enqueue_cred_epoch = self.current_cred_epoch()
+  self.lane.run_k(
+    key,
+    effect::priority_idle(),
+    fn(preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
+      if self.transport_epoch != enqueue_epoch {
+        tk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+        return
+      }
+      if self.current_cred_epoch() != enqueue_cred_epoch {
+        tk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+        return
+      }
+      if preempt.is_preempted() {
+        self.idle_preempted_count += 1
+        tk(effect::Exit::Failed(effect::EffectError::Custom("preempted")))
+        return
+      }
+      let path = "/threads/" + thread.to_string() + "/entries"
+      let start_link_uid_box : Array[Int] = [0]
+      let start_admitted_box : Array[Int64] = [0L]
+      let start_acct_box : Array[Int64] = [0L]
+      let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+        if self.transport_epoch != enqueue_epoch {
+          fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+          return
+        }
+        let (suid, sadm) = self.serving_link_identity()
+        start_link_uid_box[0] = suid
+        start_admitted_box[0] = sadm
+        start_acct_box[0] = self.current_account_epoch()
+        let req_fn = self.transport.request_k
+        effect::race_first_k(
+          fn(rk : (effect::Exit[Option[HttpReply]]) -> Unit) -> Unit {
+            req_fn("GET", path, [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+              match ex {
+                effect::Exit::Succeeded(r) => rk(effect::Exit::Succeeded(Some(r)))
+                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+              }
+            })
+          },
+          fn(rk : (effect::Exit[Option[HttpReply]]) -> Unit) -> Unit {
+            preempt.wait_k(fn(pex : effect::Exit[Unit]) -> Unit {
+              match pex {
+                effect::Exit::Succeeded(_) => rk(effect::Exit::Succeeded(None))
+                effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+                effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+              }
+            })
+          },
+          fn(rex : effect::Exit[Option[HttpReply]]) -> Unit {
+            if self.transport_epoch != enqueue_epoch {
+              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+              return
+            }
+            match rex {
+              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => fk(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(None) => {
+                self.idle_preempted_count += 1
+                fk(effect::Exit::Failed(effect::EffectError::Custom("preempted")))
+              }
+              effect::Exit::Succeeded(Some(reply)) => {
+                if reply.status < 200 || reply.status >= 300 {
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("idle fetch status " + reply.status.to_string())))
+                  return
+                }
+                match base_codec::json_parse(bytes_to_str(reply.body)) {
+                  base_codec::JsonParseResult::Err(e) => fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
+                }
+              }
+            }
+          },
+        )
+      }
+      let apply_idle = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
+        if self.transport_epoch != enqueue_epoch {
+          return Err("transport_epoch_changed")
+        }
+        if self.current_cred_epoch() != enqueue_cred_epoch {
+          return Err("cred_epoch_changed")
+        }
+        if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
+          return Err("admitted_cred_epoch_stale")
+        }
+        if !is_valid_thread_entries_payload(j, thread) {
+          return Err("malformed_thread_entries")
+        }
+        match self.events.apply_thread_entries(thread, j) {
+          sql::SqlResult::Err(e) => Err(e.to_string())
+          sql::SqlResult::Ok(n) => {
+            self.pending_refresh.remove(key)
+            self.completed_order.push("idle:" + thread.to_string())
+            self.notify_resource_confirmed("chat:" + self.station + "/" + thread.to_string(), cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0])
+            Ok(n)
+          }
+        }
+      }
+      match self.auth {
+        Some(tracker) => {
+          guarded_read_k(
+            tracker,
+            self.workspace,
+            fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+              do_fetch_io(io_done)
+            },
+            fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
+              apply_idle(cap.auth_gen.to_int64(), j)
+            },
+            tk,
+            on_exhausted_stale=Some(fn() -> Unit {
+              if self.transport_epoch == enqueue_epoch {
+                self.pending_refresh.set(key, true)
+              }
+            }),
+          )
+        }
+        None =>
+        do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+          match ex {
+            effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+            effect::Exit::Succeeded(j) =>
+            match apply_idle(self.current_auth_gen(), j) {
+              Ok(n) => tk(effect::Exit::Succeeded(n))
+              Err(msg) => tk(effect::Exit::Failed(effect::EffectError::Custom(msg)))
+            }
+          }
+        })
+      }
+    },
+    fn(ex : effect::Exit[Int]) -> Unit {
+      match ex {
+        effect::Exit::Failed(effect::EffectError::Custom("preempted")) => {
+          if self.transport_epoch == enqueue_epoch {
+            // Re-queue behind foreground work once the lane is idle again.
+            self.prefetch_idle_k(thread, k)
+          } else {
+            self.pending_refresh.remove(key)
+            k(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+          }
+        }
+        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
+          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
+            self.pending_refresh.remove(key)
+            self.prefetch_idle_k(thread, k)
+            return
+          }
+          self.pending_refresh.remove(key)
+          k(ex)
+        }
+        other => {
+          self.pending_refresh.remove(key)
+          k(other)
+        }
+      }
+    },
+  )
+}
+
+/// Single-flight per-station jobs fetch (`GET /jobs?chats=0`, aligned with `client/core-ts/src/station/sync.ts`
+/// `JOBS = "/jobs?chats=0"`). Coalesces concurrent `fetch_jobs_k` & `fetch_chat_jobs_k(th)` calls on the
+/// same station into ONE in-flight request (eliminating out-of-order snapshot overwrites), strictly enforces
+/// `(link.uid, admitted_cred_epoch >= required_cred_epoch)`, captures a generation-bound SSE cut token
+/// `(reset_gen, cut_seq)`, validates the jobs payload, and on commit confirms `jobs:<station>` plus every
+/// waiting `chatJobs:<station>/<th>` thread. NEVER piggybacks on `GET /chats` or `GET /threads/<id>/entries`.
+pub fn SyncScheduler::fetch_jobs_k(
+  self : SyncScheduler,
+  priority : Int,
+  k : (effect::Exit[Int]) -> Unit,
+  target_thread : Option[Int] = None,
+  allow_cred_retry : Bool = true,
+) -> Unit {
+  if self.jobs_fetch_inflight && self.jobs_inflight_epoch == self.transport_epoch {
+    if self.current_cred_epoch() != self.jobs_inflight_cred_epoch {
+      self.jobs_refetch_needed = true
+      self.jobs_next_waiters.push((target_thread, k))
+    } else {
+      self.jobs_waiters.push((target_thread, k))
+    }
+    return
+  }
+  self.jobs_fetch_inflight = true
+  self.jobs_inflight_epoch = self.transport_epoch
+  self.jobs_inflight_cred_epoch = self.current_cred_epoch()
+  self.jobs_waiters.push((target_thread, k))
+  self.run_single_flight_jobs_k(priority, allow_cred_retry)
+}
+
+fn SyncScheduler::run_single_flight_jobs_k(
+  self : SyncScheduler,
+  priority : Int,
+  allow_cred_retry : Bool,
+) -> Unit {
+  let key = self.task_key("jobs")
+  let enqueue_epoch = self.transport_epoch
+  let initial_cred_epoch = self.current_cred_epoch()
+  self.jobs_inflight_epoch = enqueue_epoch
+  self.jobs_inflight_cred_epoch = initial_cred_epoch
+  let lane_key = key + "@" + enqueue_epoch.to_string() + ":" + initial_cred_epoch.to_string()
+  let finish_round = fn(ex : effect::Exit[Int], confirmed_meta : Option[(Int64, Int, Int64, Int64)]) -> Unit {
+    let cur_waiters : Array[(Option[Int], (effect::Exit[Int]) -> Unit)] = []
+    if self.transport_epoch == enqueue_epoch {
+      for i in 0..<self.jobs_waiters.length() {
+        cur_waiters.push(self.jobs_waiters[i])
+      }
+      self.jobs_waiters.clear()
+      self.jobs_fetch_inflight = false
+      self.jobs_overflow_retries = 0
+      match confirmed_meta {
+        Some((cap_gen, suid, sadm, sacct)) => {
+          self.notify_resource_confirmed("jobs:" + self.station, cap_gen, suid, sadm, sacct)
+          let seen_th : Map[Int, Bool] = Map::new()
+          for i in 0..<cur_waiters.length() {
+            match cur_waiters[i].0 {
+              Some(th) => if seen_th.get(th).is_none() {
+                seen_th.set(th, true)
+                self.notify_resource_confirmed(
+                  "chatJobs:" + self.station + "/" + th.to_string(),
+                  cap_gen,
+                  suid,
+                  sadm,
+                  sacct,
+                )
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    for i in 0..<cur_waiters.length() {
+      (cur_waiters[i].1)(ex)
+    }
+    if self.transport_epoch == enqueue_epoch && !self.jobs_fetch_inflight && (self.jobs_refetch_needed || self.jobs_next_waiters.length() > 0) {
+      self.jobs_refetch_needed = false
+      for i in 0..<self.jobs_next_waiters.length() {
+        self.jobs_waiters.push(self.jobs_next_waiters[i])
+      }
+      self.jobs_next_waiters.clear()
+      self.jobs_fetch_inflight = true
+      self.run_single_flight_jobs_k(priority, allow_cred_retry)
+    }
+  }
+  let confirmed_meta_box : Array[Option[(Int64, Int, Int64, Int64)]] = [None]
+  self.lane.run_k(
+    lane_key,
+    priority,
+    fn(_preempt : effect::Preempt, tk : (effect::Exit[Int]) -> Unit) -> Unit {
+      let run_attempt = fn(enqueue_cred_epoch : Int64, retries_left : Int, again : (Int64, Int) -> Unit) -> Unit {
+        let on_attempt_done = fn(ex : effect::Exit[Int]) -> Unit {
+          match ex {
+            effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")) => {
+              if retries_left > 0 && self.transport_epoch == enqueue_epoch {
+                again(self.current_cred_epoch(), retries_left - 1)
+                return
+              }
+              tk(ex)
+            }
+            _ => tk(ex)
+          }
+        }
+        if self.transport_epoch != enqueue_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+          return
+        }
+        if self.current_cred_epoch() != enqueue_cred_epoch {
+          on_attempt_done(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+          return
+        }
+        let start_link_uid_box : Array[Int] = [0]
+        let start_admitted_box : Array[Int64] = [0L]
+        let start_acct_box : Array[Int64] = [0L]
+        let cut_gen_box : Array[Int64] = [0L]
+        let cut_seq_box : Array[Int64] = [0L]
+        let cut_active_box : Array[Bool] = [false]
+        let release_cut = fn() -> Unit {
+          if cut_active_box[0] {
+            cut_active_box[0] = false
+            self.events.end_jobs_snapshot(cut_gen_box[0])
+          }
+        }
+        let on_attempt_done_guarded = fn(ex : effect::Exit[Int]) -> Unit {
+          release_cut()
+          on_attempt_done(ex)
+        }
+        let do_fetch_io = fn(fk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+          if self.transport_epoch != enqueue_epoch {
+            release_cut()
+            fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+            return
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            release_cut()
+            fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+            return
+          }
+          let (suid, sadm) = self.serving_link_identity()
+          start_link_uid_box[0] = suid
+          start_admitted_box[0] = sadm
+          start_acct_box[0] = self.current_account_epoch()
+          release_cut()
+          let (cgen, cseq) = self.events.begin_jobs_snapshot()
+          cut_gen_box[0] = cgen
+          cut_seq_box[0] = cseq
+          cut_active_box[0] = true
+          let req_fn = self.transport.request_k
+          req_fn("GET", "/jobs?chats=0", [], Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+            if self.transport_epoch != enqueue_epoch {
+              release_cut()
+              fk(effect::Exit::Failed(effect::EffectError::Custom("transport_epoch_changed")))
+              return
+            }
+            if self.current_cred_epoch() != enqueue_cred_epoch {
+              release_cut()
+              fk(effect::Exit::Failed(effect::EffectError::Custom("cred_epoch_changed")))
+              return
+            }
+            match ex {
+              effect::Exit::Interrupted => {
+                release_cut()
+                fk(effect::Exit::Interrupted)
+              }
+              effect::Exit::Failed(e) => {
+                release_cut()
+                fk(effect::Exit::Failed(e))
+              }
+              effect::Exit::Succeeded(reply) => {
+                if reply.status < 200 || reply.status >= 300 {
+                  release_cut()
+                  fk(effect::Exit::Failed(effect::EffectError::Custom("jobs fetch status " + reply.status.to_string())))
+                  return
+                }
+                match base_codec::json_parse(bytes_to_str(reply.body)) {
+                  base_codec::JsonParseResult::Err(e) => {
+                    release_cut()
+                    fk(effect::Exit::Failed(effect::EffectError::Custom(e)))
+                  }
+                  base_codec::JsonParseResult::Ok(j) => fk(effect::Exit::Succeeded(j))
+                }
+              }
+            }
+          })
+        }
+        let apply_json = fn(cap_gen : Int64, j : base_codec::Json) -> Result[Int, String] {
+          let cut_gen = cut_gen_box[0]
+          let cut_seq = cut_seq_box[0]
+          if self.transport_epoch != enqueue_epoch {
+            release_cut()
+            return Err("transport_epoch_changed")
+          }
+          if self.current_cred_epoch() != enqueue_cred_epoch {
+            release_cut()
+            return Err("cred_epoch_changed")
+          }
+          if !self.is_admitted_for_commit(start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]) {
+            release_cut()
+            return Err("admitted_cred_epoch_stale")
+          }
+          if !is_valid_jobs_payload(j) {
+            release_cut()
+            return Err("malformed_jobs_payload")
+          }
+          let res = self.events.apply_jobs_at_cut(j, cut_gen, cut_seq)
+          release_cut()
+          match res {
+            sql::SqlResult::Err(e) => Err(e.to_string())
+            sql::SqlResult::Ok(n) => {
+              self.pending_refresh.remove(key)
+              self.completed_order.push("jobs")
+              confirmed_meta_box[0] = Some((cap_gen, start_link_uid_box[0], start_admitted_box[0], start_acct_box[0]))
+              Ok(n)
+            }
+          }
+        }
+        match self.auth {
+          Some(tracker) => {
+            guarded_read_k(
+              tracker,
+              self.workspace,
+              fn(_cap : WorkspaceCapability, io_done : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+                do_fetch_io(io_done)
+              },
+              fn(cap : WorkspaceCapability, j : base_codec::Json) -> Result[Int, String] {
+                apply_json(cap.auth_gen.to_int64(), j)
+              },
+              on_attempt_done_guarded,
+              on_exhausted_stale=Some(fn() -> Unit {
+                release_cut()
+                if self.transport_epoch == enqueue_epoch {
+                  self.pending_refresh.set(key, true)
+                }
+              }),
+            )
+          }
+          None =>
+          do_fetch_io(fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => on_attempt_done_guarded(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => on_attempt_done_guarded(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(j) =>
+              match apply_json(self.current_auth_gen(), j) {
+                Ok(n) => on_attempt_done_guarded(effect::Exit::Succeeded(n))
+                Err(msg) => on_attempt_done_guarded(effect::Exit::Failed(effect::EffectError::Custom(msg)))
+              }
+            }
+          })
+        }
+      }
+      cred_attempt(run_attempt, initial_cred_epoch, if allow_cred_retry { 1 } else { 0 })
+    },
+    fn(ex : effect::Exit[Int]) -> Unit {
+      match ex {
+        effect::Exit::Failed(effect::EffectError::Custom("auth_stale")) => {
+          if self.pending_refresh.get(key).is_some() && self.transport_epoch == enqueue_epoch {
+            self.pending_refresh.remove(key)
+            self.run_single_flight_jobs_k(priority, allow_cred_retry)
+            return
+          }
+          self.pending_refresh.remove(key)
+          finish_round(ex, None)
+        }
+        effect::Exit::Failed(effect::EffectError::Custom(msg)) => {
+          self.pending_refresh.remove(key)
+          if msg.contains("jobs_sse_journal_overflow") &&
+          self.transport_epoch == enqueue_epoch &&
+          self.jobs_overflow_retries < JOBS_OVERFLOW_MAX_RETRIES {
+            self.jobs_overflow_retries += 1
+            // Carry all waiting callers into a fresh single-flight round (now that `end_jobs_snapshot`
+            // cleared the overflowed SSE journal) up to `JOBS_OVERFLOW_MAX_RETRIES` times.
+            let carried : Array[(Option[Int], (effect::Exit[Int]) -> Unit)] = []
+            for i in 0..<self.jobs_waiters.length() {
+              carried.push(self.jobs_waiters[i])
+            }
+            for i in 0..<self.jobs_next_waiters.length() {
+              carried.push(self.jobs_next_waiters[i])
+            }
+            self.jobs_waiters.clear()
+            self.jobs_next_waiters.clear()
+            for i in 0..<carried.length() {
+              self.jobs_waiters.push(carried[i])
+            }
+            self.jobs_refetch_needed = false
+            self.jobs_fetch_inflight = true
+            self.run_single_flight_jobs_k(priority, allow_cred_retry)
+            return
+          }
+          finish_round(ex, None)
+        }
+        other => {
+          self.pending_refresh.remove(key)
+          finish_round(other, confirmed_meta_box[0])
+        }
+      }
+    },
+  )
+}
+
+/// Independent post-downgrade `chatJobs` refresh for a single `(station, thread)`.
+/// Confirms `chatJobs:<station>/<thread>` ONLY after receiving a valid independent `GET /jobs?chats=0`
+/// response over an admitted link (`admitted_cred_epoch >= required_cred_epoch`).
+pub fn SyncScheduler::fetch_chat_jobs_k(
+  self : SyncScheduler,
+  thread : Int,
+  priority : Int,
+  k : (effect::Exit[Int]) -> Unit,
+  allow_cred_retry : Bool = true,
+) -> Unit {
+  self.fetch_jobs_k(priority, k, target_thread=Some(thread), allow_cred_retry=allow_cred_retry)
+}

@@ -1,4 +1,4 @@
-// The search as a thread of the station's looked for it before the MoonBit program did (station/mb, src/search): what
+// The search as a thread of the station's looked for it before the reader did (stillfail-pion): what
 // the program's answers are compared with (test/mb-search.test.ts), given a test's Search (`worker`).
 // The search's thread: answers what is looked for by looking through the station's data as it is then,
 // on a read-only connection to the store of its own, as a reader does (read/store.ts). Candidate scope may have been

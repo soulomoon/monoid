@@ -1,9 +1,9 @@
-// The program's reading of a runtime's process (station/mb's reader `--sessions`, mb/src/reader/agents_own.mbt) held to
+// The program's reading of a runtime's process (stillfail-pion `--sessions`, stillfail-pion) held to
 // the TypeScript station's (test/reference/live.ts) on the same output, through the program itself: the cases of
 // runtime-cases.ts written by a process under a real runner, a part at a time, what Node says of the session given
 // between the parts as a driver gives it (`begin`, `aborting`, `acpSession`, `acpOpened`, `acpPrompt`, `acpInject`),
 // and a crash's reading again of the output it left. What the program holds a while and tells as one (a step's
-// deltas, mb agents.mbt DELTAS_MS) is compared joined on both sides; a turn's start and end carry the turn there, which
+// deltas, stillfail-pion DELTAS_MS) is compared joined on both sides; a turn's start and end carry the turn there, which
 // is left out.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";

@@ -1,0 +1,448 @@
+// Wire protocol adapter: subscription refresh, outbound envelopes, auth boundaries, frame drain.
+
+import "base_codec"
+import "outbox"
+import "protocol"
+
+/// Refresh an active subscription and emit incremental keyed `CoreEvent::Delta` if changed.
+pub fn ClientCore::refresh_subscription(self : ClientCore, id : Int64) -> Option[protocol::CoreEvent] {
+  self.router.refresh_sub(id)
+}
+
+/// Refresh all active subscriptions matching `topic_name` (`"chats"`, `"chat"`, etc.).
+pub fn ClientCore::refresh_topic(self : ClientCore, topic_name : String) -> Array[protocol::CoreEvent] {
+  self.router.refresh_topic_name(topic_name)
+}
+
+/// Refresh all active subscriptions matching `topic_name`, returning `(Topic, CoreEvent)` pairs
+/// so outbound callers can stamp exact `WireOutGen` envelopes.
+pub fn ClientCore::refresh_topic_with_topics(
+  self : ClientCore,
+  topic_name : String,
+  include : (protocol::Topic) -> Bool = fn(_topic) { true },
+) -> Array[(protocol::Topic, protocol::CoreEvent)] {
+  self.router.refresh_topic_with_topics(topic_name,include=include)
+}
+
+/// Refresh active per-chat metadata subscriptions (`chatRow`, `chatPeek`, `chatJobs`, `imageNear`)
+/// affected by `changed_keys` (including `new:<clientKey>` subscriptions whose `made` row arrived after `POST /sessions`).
+pub fn ClientCore::refresh_chat_row_topics_for(
+  self : ClientCore,
+  all_dirty : Bool,
+  changed_keys : Array[(String, String)],
+) -> Array[(protocol::Topic, protocol::CoreEvent)] {
+  let out : Array[(protocol::Topic, protocol::CoreEvent)] = []
+  let subs = self.router.active_subs_snapshot()
+  for i in 0..<subs.length() {
+    let (sid, topic) = subs[i]
+    if topic.name != "chatRow" && topic.name != "chatPeek" && topic.name != "chatJobs" && topic.name != "imageNear" {
+      continue
+    }
+    let mut hit = all_dirty
+    if !hit {
+      let tst = topic_text(topic, "station")
+      let eff_st = self.membership.canonicalize(if tst.length() > 0 { tst } else { self.station }, fallback_ws=self.workspace)
+      let sess = topic_text(topic, "session")
+      let key = if sess.length() > 0 { sess } else { topic_text(topic, "key") }
+      let resolved_new : Option[Option[(String, Int)]] = if key.starts_with("new:") {
+        Some(self.resolve_made_pending_session(eff_st, key))
+      } else {
+        None
+      }
+      for k in 0..<changed_keys.length() {
+        let (cst, cid) = changed_keys[k]
+        let canon_cst = self.membership.canonicalize(cst, fallback_ws=self.workspace)
+        if eff_st == canon_cst {
+          if key.length() == 0 || key == cid {
+            hit = true
+            break
+          }
+          match resolved_new {
+            Some(Some((made_sess, _))) => if made_sess == cid { hit = true; break }
+            Some(None) => { hit = true; break }
+            None => ()
+          }
+        }
+      }
+    }
+    if hit {
+      match self.router.refresh_sub(sid) {
+        Some(ev) => out.push((topic, ev))
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+/// Refresh all active subscriptions matching `topic_name` and encode each with unified `WireOutGen`.
+pub fn ClientCore::refresh_topic_wire(
+  self : ClientCore,
+  topic_name : String,
+) -> Array[(String, Option[Bytes])] {
+  let pairs = self.router.refresh_topic_with_topics(topic_name)
+  let out : Array[(String, Option[Bytes])] = []
+  for i in 0..<pairs.length() {
+    let (topic, ev) = pairs[i]
+    out.push(self.encode_sub_event(topic, ev))
+  }
+  out
+}
+
+/// Register a real host outbound wire sink (used by `core_runtime`).
+/// When registered, outbound wire frames go directly to the host sink and NEVER accumulate
+/// in `pending_wire_events`.
+pub fn ClientCore::set_wire_sink(
+  self : ClientCore,
+  sink : (String, Option[Bytes]) -> Unit,
+) -> Unit {
+  self.wire_sink = Some(sink)
+  if self.pending_wire_events.length() > 0 {
+    let drained : Array[PendingWireEvent] = []
+    for i in 0..<self.pending_wire_events.length() {
+      drained.push(self.pending_wire_events[i])
+    }
+    self.pending_wire_events.clear()
+    for i in 0..<drained.length() {
+      sink(drained[i].json, drained[i].bytes)
+    }
+  }
+}
+
+/// Emit one outbound wire frame directly to the host sink if registered, or buffer it in
+/// bounded `pending_wire_events` (`<= 256`) in headless unit-test mode, NEVER evicting the
+/// latest `{"id":0,"auth":...}` handshake frame (tracked via explicit `is_handshake` flag).
+pub fn ClientCore::emit_wire_out(
+  self : ClientCore,
+  json_text : String,
+  bytes : Option[Bytes] = None,
+  is_handshake : Bool = false,
+) -> Unit {
+  match self.wire_sink {
+    Some(sink) => sink(json_text, bytes)
+    None => {
+      self.pending_wire_events.push(PendingWireEvent::{
+        json: json_text,
+        bytes: bytes,
+        is_handshake: is_handshake,
+      })
+      while self.pending_wire_events.length() > PENDING_WIRE_MAX {
+        let mut latest_hs_idx = -1
+        for i in 0..<self.pending_wire_events.length() {
+          if self.pending_wire_events[i].is_handshake {
+            latest_hs_idx = i
+          }
+        }
+        let drop_idx = if latest_hs_idx == 0 && self.pending_wire_events.length() > 1 { 1 } else { 0 }
+        let trimmed : Array[PendingWireEvent] = []
+        for i in 0..<self.pending_wire_events.length() {
+          if i != drop_idx {
+            trimmed.push(self.pending_wire_events[i])
+          }
+        }
+        self.pending_wire_events.clear()
+        for i in 0..<trimmed.length() {
+          self.pending_wire_events.push(trimmed[i])
+        }
+      }
+    }
+  }
+}
+
+pub fn ClientCore::drain_pending_wire_events(self : ClientCore) -> Array[(String, Option[Bytes])] {
+  let out : Array[(String, Option[Bytes])] = []
+  for i in 0..<self.pending_wire_events.length() {
+    let ev = self.pending_wire_events[i]
+    out.push((ev.json, ev.bytes))
+  }
+  self.pending_wire_events.clear()
+  out
+}
+
+pub fn ClientCore::pending_wire_event_count(self : ClientCore) -> Int {
+  self.pending_wire_events.length()
+}
+
+/// Emit the authoritative `{"id": 0, "auth": {"conn": N, ...}}` handshake/boundary snapshot.
+pub fn ClientCore::emit_auth_handshake(self : ClientCore) -> String {
+  let json_text = base_codec::json_stringify(self.auth.handshake_json())
+  self.emit_wire_out(json_text, is_handshake=true)
+  json_text
+}
+
+/// Encode any subscription `protocol::CoreEvent` with the single unified `WireOutGen` envelope
+/// (`conn`, plus `authGen` for non-device-global topics and `vaultGen` for vault topics).
+pub fn ClientCore::encode_sub_event(
+  self : ClientCore,
+  topic : protocol::Topic,
+  ev : protocol::CoreEvent,
+) -> (String, Option[Bytes]) {
+  let gen = self.auth.wire_out_gen(topic)
+  protocol::encode_sub_event_with_auth(ev, gen)
+}
+
+pub fn ClientCore::set_on_runtime_boundary(
+  self : ClientCore,
+  cb : (AuthBoundaryEvent) -> Unit,
+) -> Unit {
+  self.on_runtime_boundary = Some(cb)
+}
+
+/// Build the full `WireOutGen` envelope for a raw JSON `subscribe` request whose full parse failed
+/// (`Invalid`), preserving `conn` + `authGen` + `vaultGen` whenever `subscribe.topic` is recognizable.
+pub fn ClientCore::wire_out_gen_for_raw_subscribe(
+  self : ClientCore,
+  raw : base_codec::Json,
+) -> protocol::WireOutGen {
+  match base_codec::json_get(raw, "subscribe") {
+    Some(base_codec::Json::Obj(fs)) => {
+      let mut tname = ""
+      let params : Array[(String, base_codec::Json)] = []
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if k == "topic" {
+          match v {
+            base_codec::Json::Str(s) => { tname = s }
+            _ => ()
+          }
+        } else {
+          params.push((k, v))
+        }
+      }
+      if tname.length() > 0 {
+        return self.auth.wire_out_gen(protocol::Topic::{ name: tname, params: params })
+      }
+    }
+    _ => ()
+  }
+  protocol::WireOutGen::{ conn: self.auth.conn_seq(), auth_gen: None, vault_gen: None }
+}
+
+fn ClientCore::sub_matches_auth_boundary(self : ClientCore, sid : Int64, topic : protocol::Topic, ev : AuthBoundaryEvent) -> Bool {
+  if self.auth.matches_topic(topic, ev) {
+    return true
+  }
+  match self.chat_row_dest_ws.get(sid) {
+    Some(dest_ws) => match ev {
+      AuthBoundaryEvent::Global(_, _) => true
+      AuthBoundaryEvent::Workspace(ws, _) => ws == dest_ws
+      AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => ws == dest_ws
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn ClientCore::handle_auth_boundary(self : ClientCore, ev : AuthBoundaryEvent) -> Unit {
+  // 0. Safety-net re-anchor: if a non-downgrade `authGen` bump arrived directly while
+  //    `PendingAuthConfirm` is active, re-anchor `pending.gen` preserving already-confirmed keys.
+  match ev {
+    AuthBoundaryEvent::Workspace(ws, ag) | AuthBoundaryEvent::WorkspaceAndVault(ws, ag, _) => {
+      let _ = self.membership.reanchor_pending_auth_confirm(ws, ag.to_int64())
+    }
+    AuthBoundaryEvent::Global(ag, _) => {
+      self.membership.reanchor_all_pending_auth_confirm(ag.to_int64())
+    }
+    _ => ()
+  }
+  // 1. Always emit the authoritative `{id: 0, auth: ...}` boundary snapshot first.
+  let _ = self.emit_auth_handshake()
+  // 0a. This person's chats' grants of their phone: another account's let go of, a generation moved on read again.
+  self.adb_on_boundary(ev)
+  // 0b. What is held open for the page under an authorization that moved: let go of at once (`auth_stale`).
+  self.open_calls_boundary()
+  // 1a. What turning a lock on would sign, read under the authorization before: read again as it is next shown.
+  match ev {
+    AuthBoundaryEvent::Global(_, _) => {
+      self.drop_lock_drafts(None)
+      self.station_presets_forget(None)
+      self.station_memory_forget_kept(None)
+    }
+    AuthBoundaryEvent::Workspace(ws, _) | AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => {
+      // (its permissions to be confirmed again: nothing heard or shown of its chats kept, nothing noticed meanwhile)
+      if self.membership.has_pending_auth_confirm(ws) {
+        self.notices_drop_workspace(ws)
+      }
+      self.drop_lock_drafts(Some(ws))
+      self.station_presets_forget(Some(ws))
+      // (the screens and terminals kept of its stations: off the disk, as `clearProtectedMemory` takes them)
+      self.station_memory_forget_kept(Some(ws))
+    }
+    _ => ()
+  }
+  // 1b. Invalidate affected `chat_peeks` entries before active subs re-evaluate so no stale
+  //     in-flight or cached preview survives an auth boundary or workspace revocation.
+  match ev {
+    AuthBoundaryEvent::Global(_, _) => self.chat_peeks.clear()
+    AuthBoundaryEvent::Workspace(ws, _) | AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => {
+      let pks = self.chat_peeks.slots.keys()
+      for i in 0..<pks.length() {
+        match self.chat_peeks.slots.get(pks[i]) {
+          Some(slot) => {
+            let sws = self.membership.station_workspace(slot.station, fallback_ws=self.workspace)
+            if sws == ws {
+              self.chat_peeks.invalidate_station(slot.station)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  // 2. Purge affected `kept` cache & reset cached `last_value` on active subs strictly per `auth.matches_topic`
+  //    PLUS any opened `chatRow` subscription dynamically depending on a moved destination workspace!
+  let matches = fn(t : protocol::Topic) -> Bool {
+    self.auth.matches_topic(t, ev)
+  }
+  self.router.invalidate_kept_where(matches)
+  self.router.invalidate_sub_cache_where(matches)
+  // 3. Re-anchor affected active subscriptions in `self.router` immediately (never freeze subs!).
+  let subs = self.router.active_subs_snapshot()
+  for i in 0..<subs.length() {
+    let (sid, st) = subs[i]
+    if self.sub_matches_auth_boundary(sid, st, ev) {
+      self.router.invalidate_sub_cache_by_id(sid)
+      match self.router.refresh_sub_force(sid) {
+        Some((topic, sev)) => {
+          let (j, b) = self.encode_sub_event(topic, sev)
+          self.emit_wire_out(j, bytes=b)
+        }
+        None => ()
+      }
+      // (what its station answers, held of the authorization before: asked again under this one, as
+      // `station/sync.ts` `#refetchProtectedInUse` does; nothing is sent while the station may not be read)
+      if is_station_read_topic(st.name) {
+        self.topic_shown(st)
+      }
+    }
+  }
+  // 4. Notify runtime host (`core_runtime`) to re-anchor `runtime_subs` and scrub `kept_vals`.
+  match self.on_runtime_boundary {
+    Some(cb) => cb(ev)
+    None => ()
+  }
+}
+
+/// Verify frozen enqueue-time outbox metadata against current workspace/station authorization
+/// and purge-only generation counter (`workspace_purge_gen`):
+/// - Rejects unauthenticated / invalidated sessions.
+/// - Rejects any revoked workspace (`can_read_workspace(meta.ws)`) or revoked station (`can_read_station(meta.station)`).
+/// - Rejects any pre-purge frame (`meta.purge_gen != workspace_purge_gen_of(meta.ws)`) even after same-turn rejoin,
+///   while allowing frames enqueued before a normal lock/role `authGen` bump to deliver normally!
+pub fn ClientCore::can_deliver_outbox_meta(self : ClientCore, meta : outbox::OutboxMeta) -> Bool {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return false
+  }
+  if meta.ws.length() > 0 {
+    if !self.can_read_workspace(meta.ws) {
+      return false
+    }
+    if self.membership.workspace_purge_gen_of(meta.ws) != meta.purge_gen {
+      return false
+    }
+  }
+  if meta.station.length() > 0 && !self.can_read_station(meta.station) {
+    return false
+  }
+  true
+}
+
+/// Drain strongly typed `CoreEvent`s for the UI render thread (zero serialization).
+/// Never emits queued events while unauthenticated, session-invalidated, for any
+/// revoked workspace/station (including workspace-scoped `LockUpdated`/`LockRejected`),
+/// or for any frame enqueued before a workspace purge (`workspace_purge_gen` mismatch).
+pub fn ClientCore::drain_frame(self : ClientCore, most : Option[Int] = None) -> Array[CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    self.outbox.clear()
+    return []
+  }
+  let raw = self.outbox.take_with_meta(most=most)
+  let out : Array[CoreEvent] = []
+  for i in 0..<raw.length() {
+    let (ev, meta) = raw[i]
+    if self.can_deliver_outbox_meta(meta) {
+      out.push(ev)
+    }
+  }
+  out
+}
+
+// ── Thin JSON `core_api.h` protocol adapter ──
+
+fn proto_str(j : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn proto_int(j : base_codec::Json, k : String) -> Option[Int] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+}
+
+/// Thin JSON wire adapter compatible with `core_api.h` (`mb_core_send` -> callback).
+/// Matches `client/core-ts/src/core.ts` `receiveJson` / `receiveRaw`.
+pub fn ClientCore::handle_wire(self : ClientCore, json_text : String, bytes : Option[Bytes] = None) -> Option[(String, Option[Bytes])] {
+  let raw = match base_codec::json_parse(json_text) {
+    base_codec::JsonParseResult::Err(_) => return None
+    base_codec::JsonParseResult::Ok(j) => j
+  }
+  match protocol::parse_client_message(raw, bytes=bytes) {
+    protocol::ParseRequestResult::Invalid(msg) =>
+    match protocol::wire_error_id(raw) {
+      Some(id) => {
+        let ev = protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_message", message: msg })
+        if base_codec::json_get(raw, "subscribe").is_some() {
+          Some(protocol::encode_sub_event_with_auth(ev, self.wire_out_gen_for_raw_subscribe(raw)))
+        } else {
+          Some(protocol::encode_core_event(ev))
+        }
+      }
+      None => None
+    }
+    protocol::ParseRequestResult::Ok(req) => {
+      self.note_call_auth(raw)
+      // (what a call says it was asked under, checked as it comes: `cc_call_auth.pion`)
+      match req {
+        protocol::CoreRequest::Call(id, call_name, params, _) => {
+          // (`core.ts` `syncAuth`: the handshake said again, protected writes held to what they say from now on)
+          if call_name == "client.syncAuth" {
+            self.enforce_call_auth()
+            let _ = self.emit_auth_handshake()
+            return if id > 0L { Some(protocol::encode_core_event(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))) } else { None }
+          }
+          match self.verify_call_auth(call_name, params) {
+            Some(e) => return Some(protocol::encode_core_event(protocol::CoreEvent::Err(id, e)))
+            None => ()
+          }
+        }
+        _ => ()
+      }
+      let sub_topic_opt : Option[protocol::Topic] = match req {
+        protocol::CoreRequest::Subscribe(_, topic, _, _, _, _) => Some(topic)
+        protocol::CoreRequest::Unsubscribe(id, _, _) => self.router.active_sub_topic(id)
+        _ => None
+      }
+      match self.handle_request(req) {
+        Some(ev) =>
+        match sub_topic_opt {
+          Some(topic) => Some(self.encode_sub_event(topic, ev))
+          None =>
+          match ev {
+            protocol::CoreEvent::Unsubscribed(_, _) =>
+            Some(protocol::encode_sub_event_with_auth(
+              ev,
+              protocol::WireOutGen::{ conn: self.auth.conn_seq(), auth_gen: None, vault_gen: None },
+            ))
+            _ => Some(protocol::encode_core_event(ev))
+          }
+        }
+        None => None
+      }
+    }
+  }
+}

@@ -120,6 +120,7 @@ fn state4_of(ws : String, root : String, chains : Array[Array[Json]], bodies : A
     members: Map([]),
     devices: Map([]),
     sign_keys: Map([]),
+    extra_devices: [],
     passkeys: Map([]),
     signed: Map([]),
     stations: Map([]),
@@ -195,34 +196,36 @@ fn state4_of(ws : String, root : String, chains : Array[Array[Json]], bodies : A
           (None, Some((k, ks))) => (Some(k), [..d.sign_keys, ..ks.filter(fn(x) { !d.sign_keys.contains(x) })])
           _ => (d.sign_key, d.sign_keys)
         }
-        s.devices[d.id] = { id: d.id, sub: m.sub, kind: "app", label: d.label, sign_key, endpoints: None, exp: None, by: None, own: true }
-        if sign_keys.length() > 0 {
-          s.sign_keys[d.id] = sign_keys
-        }
+        put_member_device(
+          s,
+          { id: d.id, sub: m.sub, kind: "app", label: d.label, sign_key, endpoints: None, exp: None, by: None, own: true },
+          sign_keys,
+        )
         if sign_key is Some(_) {
           s.signed[m.sub] = ()
         }
       }
       for _, w in p.webs {
         if w.at <= now + web_skew_secs && now < w.exp {
-          s.devices[w.id] = { id: w.id, sub: m.sub, kind: "web", label: w.label, sign_key: None, endpoints: None, exp: Some(w.exp), by: None, own: true }
+          put_member_device(
+            s,
+            { id: w.id, sub: m.sub, kind: "web", label: w.label, sign_key: None, endpoints: None, exp: Some(w.exp), by: None, own: true },
+            [],
+          )
         }
       }
     }
     // (D6: what the chain as it moved still says of their devices, under the log's: `carry_of`; each `by` "chain", so
     // that what admits an app device of a member bound to a log by that log alone knows one their log never put on)
     for d in carry.apps {
-      if !s.devices.contains(d.id) {
-        s.devices[d.id] = { ..d, endpoints: None, by: Some("chain"), own: true }
-        if cr_keys(carried, d.id) is Some(ks) {
-          s.sign_keys[d.id] = ks
-        }
+      if !has_member_device(s, m.sub, d.id) {
+        put_member_device(s, { ..d, endpoints: None, by: Some("chain"), own: true }, cr_keys(carried, d.id).unwrap_or([]))
         s.signed[m.sub] = ()
       }
     }
     for d in carry.webs {
-      if !s.devices.contains(d.id) {
-        s.devices[d.id] = { ..d, sign_key: None, endpoints: None, by: Some("chain"), own: true }
+      if !has_member_device(s, m.sub, d.id) {
+        put_member_device(s, { ..d, sign_key: None, endpoints: None, by: Some("chain"), own: true }, [])
       }
     }
   }
@@ -244,5 +247,71 @@ fn cr_keys(carried : Carried?, id : String) -> Array[String]? {
   match carried {
     Some(cr) => cr.chain.sign_keys.get(id)
     None => None
+  }
+}
+
+///|
+fn merge_unique_keys(prev : Array[String], next : Array[String]) -> Array[String] {
+  if prev.length() == 0 {
+    return next
+  }
+  let out : Array[String] = [..prev]
+  for k in next {
+    if !out.contains(k) {
+      out.push(k)
+    }
+  }
+  out
+}
+
+///|
+fn has_member_device(s : LockState, sub : String, id : String) -> Bool {
+  if s.devices.get(id) is Some(d) && d.sub == sub {
+    return true
+  }
+  for entry in s.extra_devices {
+    if entry.0.id == id && entry.0.sub == sub {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Insert a member's device into `s` without overwriting another member's slot for the same `id` or mixing
+/// `sign_keys` across members. Multiple entries for the same `(sub, id)` merge their signing-key history.
+fn put_member_device(s : LockState, d : Device, sign_keys : Array[String]) -> Unit {
+  match s.devices.get(d.id) {
+    None => {
+      s.devices[d.id] = d
+      if sign_keys.length() > 0 {
+        s.sign_keys[d.id] = sign_keys
+      }
+    }
+    Some(had) if had.sub == d.sub => {
+      let sign_key = match d.sign_key {
+        Some(k) => Some(k)
+        None => if d.kind == "app" && had.kind == "app" { had.sign_key } else { None }
+      }
+      s.devices[d.id] = { ..d, sign_key }
+      let merged = merge_unique_keys(s.sign_keys.get(d.id).unwrap_or([]), sign_keys)
+      if merged.length() > 0 {
+        s.sign_keys[d.id] = merged
+      }
+    }
+    Some(_) => {
+      for i in 0..<s.extra_devices.length() {
+        let (had, prev) = s.extra_devices[i]
+        if had.id == d.id && had.sub == d.sub {
+          let sign_key = match d.sign_key {
+            Some(k) => Some(k)
+            None => if d.kind == "app" && had.kind == "app" { had.sign_key } else { None }
+          }
+          s.extra_devices[i] = ({ ..d, sign_key }, merge_unique_keys(prev, sign_keys))
+          return
+        }
+      }
+      s.extra_devices.push((d, sign_keys))
+    }
   }
 }

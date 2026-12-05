@@ -1,5 +1,5 @@
 // What the people of the station's own chats hear about (`turnNotices`, `saidNotices`; src/cloud/notify.ts asks them)
-// by the MoonBit reader (station/mb src/readops/notices.mbt; read/pool.ts MOVED) as the worker makes them, on the same
+// by the reader (stillfail-pion; read/pool.ts MOVED) as the worker makes them, on the same
 // database: turns ending done with something said, done with nothing, blocked on a card, on a message it asks with,
 // on what was told before, failed; a person's message (with words and a file alone), the station's ⚠️ and its other
 // words; chats named, unnamed and hidden, people muted, a Slack person who started an agent; ends before `since` and
@@ -9,14 +9,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader makes chats' notices as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader makes chats' notices as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-notices-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "team", slack: { botName: "Helper", team: { id: "T1", name: "Team" } } }] }));
   writeFileSync(join(data, "slack-names.json"), JSON.stringify({ "u:T1:U1": { person: { name: "Una", email: "Una@X" } } }));

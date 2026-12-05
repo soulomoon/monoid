@@ -3,13 +3,14 @@
 import { Effect, Layer } from "effect";
 import { Fibers, wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { AdminApi, ControlPlane, Events, Key, Parts, Paths, Peers, Previous, ReaderConfig, Store } from "../services.ts";
+import { AdminApi, ControlPlane, Events, Key, Parts, Paths, Peers, Previous, Store } from "../services.ts";
 import { Agents } from "../sessions/agents.ts";
 import { chatCards } from "../replica/retire-asks.ts";
 import { gitHere, gitRun } from "../replica/retire.ts";
 import { ANSWER_SOON_MS, MoveAsks, moveTools } from "../tools/move.ts";
 import { Moves } from "./station.ts";
 import { moveRoutes } from "./routes.ts";
+import { managesStation } from "../mesh/credential.ts";
 import { plainStore } from "../vault/plain.ts";
 import { vaultStore } from "../vault/store.ts";
 
@@ -28,7 +29,6 @@ export const MovesLive = Layer.effectDiscard(
     const admin = yield* AdminApi;
     // (the station process handing over to this one: its move turns and hand-overs its own until it is gone)
     const previous = yield* Previous;
-    const readerConfig = yield* ReaderConfig;
     const fibers = yield* Effect.acquireRelease(Effect.sync(() => new Fibers("move")), (f) => Effect.promise(() => f.close()));
     const roster = (ws: string) => {
       const m = cloud.membership(ws);
@@ -48,7 +48,7 @@ export const MovesLive = Layer.effectDiscard(
       });
     };
     const moves = new Moves({
-      data, store, fibers, roster, previous: previous.exited, previousPid: previous.pid, readers: readerConfig,
+      data, store, fibers, roster, previous: previous.exited, previousPid: previous.pid,
       here: () => key.id,
       home: () => cloud.home(),
       ask: (station, request) => bus.ask(station, request),
@@ -65,6 +65,7 @@ export const MovesLive = Layer.effectDiscard(
         route: (id, ch, ts, to) => wc()!.route(id, ch, ts, to),
         describedFor: (id) => wc()?.describedFor(id) ?? null,
         learnOf: (known, station, d) => wc()?.learnOf(known, station, d),
+        learnHubOf: (known, workspace, described, connectId) => wc()!.learnHubOf(known, workspace, described, connectId),
         kindOf: (id) => wc()?.kindOf(id) ?? null,
         own: () => wc()?.ownIds() ?? [],
         ownIn: (ws) => wc()?.ownKinds(ws) ?? [],
@@ -79,13 +80,15 @@ export const MovesLive = Layer.effectDiscard(
           .filter((j) => !j.sessionKey.startsWith("remote:") && (keys !== null || ws === undefined || hub.ofWorkspace(j.sessionKey, ws)))
           .map((j) => ({ id: j.id, session: j.sessionKey, name: j.name, command: j.command, cwd: j.cwd, port: j.port, watch: j.watch })),
         stop: async (id) => void (await agents.jobs.stop(id)),
-        // (the jobs run in the MoonBit program, #6387: a start answers once it went, or with why not)
+        // (the jobs run in the reader, #6387: a start answers once it went, or with why not)
         start: async (j) => void (await agents.jobs.start(j.session, j.name, j.command, j.cwd ?? store.getSession(j.session)?.workspace ?? data, j.port ?? null, j.watch === true)),
         stopNamed: async (session, name) => {
           for (const j of store.jobsUpOf([session]).filter((x) => x.name === name)) await agents.jobs.stop(j.id);
         },
       },
       profiles: () => (Array.isArray(agents.config.raw()?.profiles) ? agents.config.raw().profiles : []),
+      // (not read yet: as its profile says)
+      machineSignedIn: (runtime) => agents.accounts.machineLogins().find((l) => l.runtime === runtime)?.loggedIn ?? true,
       moveProfile: (id, to) => agents.sharing.moveProfile(id, to),
       shareMoves: {
         move: (id, to, made) => agents.sharing.moveProfile(id, to, undefined, made), unshare: (share, stations) => agents.sharing.unshareMoved(share, stations),
@@ -97,6 +100,7 @@ export const MovesLive = Layer.effectDiscard(
       git: gitRun,
       hasGit: gitHere,
       changed: () => changed(),
+      overviewChanged: () => events.overviewSoon("move"),
       config: agents.config,
       keptSends: (threads) => admin.keptSends(threads),
       keepSends: (sends, ws) => admin.keepSends(sends, ws),
@@ -180,11 +184,13 @@ export const MovesLive = Layer.effectDiscard(
       "move",
       (viewer) => {
         const ws = viewer.workspace ?? cloud.home();
-        return { offered: moves.on(), chats: moves.handover.moving().filter((c) => c.ws === ws).map(({ ws: _, ...c }) => c) };
+        const chats = moves.handover.moving().filter((c) => c.ws === ws).map(({ ws: _, ...c }) => c);
+        const failed = ws !== null && managesStation(viewer) ? moves.failedChats(ws) : [];
+        return { offered: moves.on(), chats, ...(failed.length > 0 ? { failed } : {}) };
       },
-      (viewer) => viewer.workspace ?? "",
+      (viewer) => `${viewer.workspace ?? ""}:${managesStation(viewer) ? 1 : 0}`,
     );
-    parts.cardChoice("move", { may: (viewer, card, at) => asks.may(viewer, card, at), chosen: (viewer, card, option, at) => asks.chosen(viewer, card, option, at) });
+    parts.cardChoice("move", { may: (viewer, card, at) => asks.may(viewer, card, at), chosen: (viewer, card, option, at, optionId) => asks.chosen(viewer, card, option, at, optionId) });
     // (station_move is an agent's only where moving is on here)
     parts.tools(moveTools(asks), () => moves.on());
     bus.whenAttached(() => void moves.start().catch((e) => log.warn("move", "the migrations did not go on", { error: (e as Error).message })));

@@ -3,11 +3,14 @@ import { render } from "preact";
 import { addWords, I18nRoot, setSaid, type Words } from "@stillfail/ui/i18n.ts";
 import { sayProduct } from "../channel.ts";
 import zhLogin from "../../../client/i18n/catalog/zh/web-login.json" with { type: "json" };
+import zhTwLogin from "../../../client/i18n/catalog/zh-TW/web-login.json" with { type: "json" };
 import enLogin from "../../../client/i18n/catalog/en/web-login.json" with { type: "json" };
+import jaLogin from "../../../client/i18n/catalog/ja/web-login.json" with { type: "json" };
+import koLogin from "../../../client/i18n/catalog/ko/web-login.json" with { type: "json" };
 import type { ComponentChildren } from "preact";
 import { Callback, SignIn } from "./Login.tsx";
 
-addWords({ zh: zhLogin as Words, en: enLogin as Words });
+addWords({ zh: zhLogin as Words, "zh-TW": zhTwLogin as Words, en: enLogin as Words, ja: jaLogin as Words, ko: koLogin as Words });
 // (the sign-in pages load no web/src/i18n.ts: another product's says its own name here too)
 setSaid(sayProduct);
 

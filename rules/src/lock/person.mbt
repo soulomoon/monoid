@@ -32,6 +32,13 @@ pub(all) struct PersonWeb {
 }
 
 ///|
+/// A prior personal-lock root superseded for a workspace recovery tag (`t`) by this chain's 24-word recovery key.
+pub(all) struct PersonSucceed {
+  root : String
+  at : Double
+}
+
+///|
 pub(all) struct Person {
   sub : String
   genesis : String
@@ -39,6 +46,50 @@ pub(all) struct Person {
   seq : Double
   devices : Map[String, PersonDevice]
   webs : Map[String, PersonWeb]
+  /// Per-workspace-tag (`t`, 64-hex) immutable 24-word recovery signing key (`ed25519:...`).
+  recovery_pubs : Map[String, String]
+  /// Per-workspace-tag (`t`, 64-hex) prior personal-lock genesis hashes cryptographically superseded by this chain.
+  recovery_succeeds : Map[String, Array[PersonSucceed]]
+}
+
+let person_recovery_pub_tag : String = "stillfail-person-recovery-pub/1"
+let person_recovery_succeed_tag : String = "stillfail-person-succeed/1"
+let max_recovery_tags : Int = 64
+let max_recovery_succeeds : Int = 16
+
+fn recovery_pub_digest(sub : String, t : String, genesis : String, pub_key : String, c : &Crypto) -> String {
+  let obj = Json::object(Map([
+    ("genesis", Json::string(genesis)),
+    ("pub", Json::string(pub_key)),
+    ("sub", Json::string(sub)),
+    ("t", Json::string(t)),
+    ("v", Json::number(1.0)),
+  ]))
+  let text = @form.canonical(obj) catch { _ => "" }
+  c.sha256_hex(text)
+}
+
+fn recovery_succeed_digest(sub : String, t : String, root : String, genesis : String, c : &Crypto) -> String {
+  let obj = Json::object(Map([
+    ("genesis", Json::string(genesis)),
+    ("root", Json::string(root)),
+    ("sub", Json::string(sub)),
+    ("t", Json::string(t)),
+    ("v", Json::number(1.0)),
+  ]))
+  let text = @form.canonical(obj) catch { _ => "" }
+  c.sha256_hex(text)
+}
+
+fn obj_keys(v : Json?) -> Array[String]? {
+  match v {
+    Some(Object(m)) => Some(m.keys().collect())
+    _ => None
+  }
+}
+
+fn keys_exact(keys : Array[String], want : Array[String]) -> Bool {
+  keys.length() == want.length() && want.iter().all(fn(k) { keys.contains(k) })
 }
 
 ///|
@@ -105,14 +156,26 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
     None => Map([])
     Some(w) => w.webs
   }
+  let mut recovery_pubs : Map[String, String] = match was {
+    None => Map([])
+    Some(w) => w.recovery_pubs
+  }
+  let mut recovery_succeeds : Map[String, Array[PersonSucceed]] = match was {
+    None => Map([])
+    Some(w) => w.recovery_succeeds
+  }
+  let at = safe_int(field(v, "at")).unwrap()
   match was {
     None => {
       guard kind == "genesis" && text_of(field(b, "sub")) == Some(sub) else { raise Refused("a lock starts with its genesis") }
+      if field(b, "recovery_pub") is Some(_) || field(b, "recovery_succeeds") is Some(_) {
+        raise Refused("recovery fields belong on a device entry after genesis")
+      }
       let first = person_device(field(b, "device"), c)
       guard first.key == key else { raise Refused("the genesis is signed by the device it names") }
       devices[first.key] = first
     }
-    Some(_) =>
+    Some(w) =>
       match kind {
         "device" => {
           guard @role.person_changes(devices.contains(key), false) else { raise Refused("not signed by a device on the lock") }
@@ -127,6 +190,82 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
             _ => had
           }
           devices[d.key] = { ..d, sign_keys }
+          if field(b, "recovery_pub") is Some(rp_v) {
+            let rp = Some(rp_v)
+            guard obj_keys(rp) is Some(rks) && keys_exact(rks, ["t", "pub", "sig"]) && text_of(field(rp, "t")) is Some(t) && is_hex32(t) && text_of(field(rp, "pub")) is Some(rpub) else {
+              raise Refused("recovery_pub is {t, pub, sig}")
+            }
+            guard rpub.has_prefix("ed25519:") && c.valid_key_id(rpub) else {
+              raise Refused("recovery_pub.pub is an ed25519 key")
+            }
+            guard text_of(field(rp, "sig")) is Some(rsig) && is_hex_of(rsig, 128) else {
+              raise Refused("recovery_pub.sig is a 64-byte hex signature")
+            }
+            if !c.tagged_sig_valid(rpub, rsig, person_recovery_pub_tag, recovery_pub_digest(sub, t, w.genesis, rpub, c)) {
+              raise Refused("recovery_pub signature invalid")
+            }
+            match recovery_pubs.get(t) {
+              Some(existing) => {
+                if existing != rpub {
+                  raise Refused("recovery_pub cannot be changed once set")
+                }
+              }
+              None => {
+                if recovery_pubs.length() >= max_recovery_tags {
+                  raise Refused("too many recovery_pub entries")
+                }
+                recovery_pubs = copy(recovery_pubs)
+                recovery_pubs[t] = rpub
+              }
+            }
+          }
+          if field(b, "recovery_succeeds") is Some(rs_v) {
+            let rs = Some(rs_v)
+            guard obj_keys(rs) is Some(sks) && keys_exact(sks, ["t", "roots"]) && text_of(field(rs, "t")) is Some(t) && is_hex32(t) else {
+              raise Refused("recovery_succeeds is {t, roots}")
+            }
+            guard field(rs, "roots") is Some(Array(rxs)) && rxs.length() >= 1 && rxs.length() <= max_recovery_succeeds else {
+              raise Refused("recovery_succeeds.roots is a non-empty list")
+            }
+            guard recovery_pubs.get(t) is Some(rpub) && rpub.has_prefix("ed25519:") else {
+              raise Refused("recovery_succeeds requires an active recovery_pub")
+            }
+            if !recovery_succeeds.contains(t) && recovery_succeeds.length() >= max_recovery_tags {
+              raise Refused("too many recovery_succeeds entries")
+            }
+            let next_list : Array[PersonSucceed] = match recovery_succeeds.get(t) {
+              Some(existing) => existing.copy()
+              None => []
+            }
+            let seen_in_entry : Array[String] = []
+            for item in rxs {
+              let iv = Some(item)
+              guard obj_keys(iv) is Some(iks) && keys_exact(iks, ["root", "sig"]) else {
+                raise Refused("recovery_succeeds item is {root, sig}")
+              }
+              guard text_of(field(iv, "root")) is Some(rroot) && is_hex32(rroot) && rroot != w.genesis else {
+                raise Refused("recovery_succeeds root must be a prior 32-byte hex genesis")
+              }
+              guard !seen_in_entry.contains(rroot) else {
+                raise Refused("recovery_succeeds roots must be distinct")
+              }
+              seen_in_entry.push(rroot)
+              guard text_of(field(iv, "sig")) is Some(ssig) && is_hex_of(ssig, 128) else {
+                raise Refused("recovery_succeeds sig is a 64-byte hex signature")
+              }
+              if !c.tagged_sig_valid(rpub, ssig, person_recovery_succeed_tag, recovery_succeed_digest(sub, t, rroot, w.genesis, c)) {
+                raise Refused("recovery_succeeds signature invalid")
+              }
+              if !next_list.iter().any(fn(x) { x.root == rroot }) {
+                if next_list.length() >= max_recovery_succeeds {
+                  raise Refused("too many recovery_succeeds roots")
+                }
+                next_list.push({ root: rroot, at })
+              }
+            }
+            recovery_succeeds = copy(recovery_succeeds)
+            recovery_succeeds[t] = next_list
+          }
         }
         "device.remove" => {
           guard text_of(field(b, "key")) is Some(gone) && devices.contains(gone) else { raise Refused("no such device") }
@@ -149,7 +288,6 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
               raise Refused("a web device is {id, label, exp}")
             }
             // (the only bound is the entry's own `at`: what its signer says the time is)
-            let at = safe_int(field(v, "at")).unwrap()
             guard exp <= at + web_device_secs else { raise Refused("a web device lasts 31 days at most") }
             webs = copy(webs)
             let id = text_of(field(b, "id")).unwrap()
@@ -167,8 +305,8 @@ fn person_step(was : Person?, e : Json, sub : String, c : &Crypto) -> Person rai
     raise Refused("signature invalid")
   }
   match was {
-    None => { sub, genesis: hash, head: hash, seq: 0.0, devices, webs }
-    Some(w) => { sub, genesis: w.genesis, head: hash, seq: w.seq + 1.0, devices, webs }
+    None => { sub, genesis: hash, head: hash, seq: 0.0, devices, webs, recovery_pubs, recovery_succeeds }
+    Some(w) => { sub, genesis: w.genesis, head: hash, seq: w.seq + 1.0, devices, webs, recovery_pubs, recovery_succeeds }
   }
 }
 

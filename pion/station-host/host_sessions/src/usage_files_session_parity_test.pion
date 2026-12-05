@@ -1,0 +1,180 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// Parity tests for station/test/usage-files-session-bounded.test.ts:
+// - <= 64 usage_files rows populates immediately at install
+// - > 64 rows copies 0 rows at install, falls back cleanly in chat_page_usage_files during bounded 64-row backfill,
+//   switches to indexed PK seek once complete, and EXPLAIN QUERY PLAN proves zero SCAN usage_files / zero TEMP B-TREE
+// - Every SQLite write form (INSERT, UPDATE session/path/NULL, ON CONFLICT DO UPDATE, INSERT OR REPLACE, DELETE)
+//   keeps usage_files_by_session and usage_files_session_by_path in exact sync.
+
+fn ufs_put(db : sql_db::Db, path : String, session : Option[String], offset : Int64, verb : String = "INSERT") -> Unit {
+  let s_val = match session { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let _ = match db.run(
+    verb + " INTO usage_files (path, session, offset, model) VALUES (?1, ?2, ?3, 'm1')",
+    [base_codec::json_str(path), s_val, sql_db::int64_to_json(offset)],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+fn ufs_fill(db : sql_db::Db, n : Int) -> Unit {
+  for i in 0..<n {
+    let sess : Option[String] = if i % 5 == 0 { None } else { Some("s" + (i % 4).to_string()) }
+    let mut num = i.to_string()
+    while num.length() < 4 { num = "0" + num }
+    ufs_put(db, "/tmp/transcript-" + num + ".jsonl", sess, (100 + i).to_int64())
+  }
+}
+
+fn ufs_drop_lookup(db : sql_db::Db) -> Unit {
+  let _ = match db.exec(
+    "DROP TRIGGER IF EXISTS usage_files_session_add;" +
+    "DROP TRIGGER IF EXISTS usage_files_session_change;" +
+    "DROP TRIGGER IF EXISTS usage_files_session_drop;" +
+    "DROP TRIGGER IF EXISTS usage_files_session_path_add;" +
+    "DROP TRIGGER IF EXISTS usage_files_session_path_drop;" +
+    "DROP TRIGGER IF EXISTS usage_files_session_path_change;" +
+    "DROP TABLE IF EXISTS usage_files_by_session;" +
+    "DROP TABLE IF EXISTS usage_files_session_by_path;" +
+    "DROP TABLE IF EXISTS usage_files_session_meta;",
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+}
+
+fn ufs_pairs(db : sql_db::Db, sql : String) -> Array[String] {
+  let rows = match db.all(sql, []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "session") + "|" + text_column(r, "path"))
+  }
+  out
+}
+
+fn ufs_all_pages(db : sql_db::Db, session : String, limit : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut after = ""
+  for _ in 0..<100 {
+    let page = match station_store::chat_page_usage_files(db, base_codec::json_str(session), after, limit) { Ok(rs) => rs; Err(e) => panic(e.message) }
+    if page.length() == 0 { break }
+    for r in page {
+      let p = text_column(r, "path")
+      out.push(p)
+      after = p
+    }
+    if page.length() < limit { break }
+  }
+  out
+}
+
+fn ufs_assert_same(a : Array[String], b : Array[String], label : String) -> Unit {
+  debug_assert(a.length() == b.length(), label + ": length " + a.length().to_string() + " != " + b.length().to_string())
+  for i in 0..<a.length() {
+    debug_assert(a[i] == b[i], label + " at " + i.to_string() + ": " + a[i] + " != " + b[i])
+  }
+}
+
+test "usage-files-session-bounded: <=64 rows populates immediately at install" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  ufs_drop_lookup(db)
+  ufs_fill(db, 64)
+  debug_assert(station_store::install_usage_files_session(db).is_ok(), "install on 64 rows")
+  debug_assert(match station_store::usage_files_session_ready(db) { Ok(true) => true; _ => false }, "ready immediately for <=64 rows")
+  let exp = ufs_pairs(db, "SELECT session, path FROM usage_files WHERE path IS NOT NULL AND session IS NOT NULL ORDER BY session, path")
+  let by_sess = ufs_pairs(db, "SELECT session, path FROM usage_files_by_session ORDER BY session, path")
+  let by_path = ufs_pairs(db, "SELECT session, path FROM usage_files_session_by_path ORDER BY session, path")
+  ufs_assert_same(by_sess, exp, "by_session <=64")
+  ufs_assert_same(by_path, exp, "by_path <=64")
+  db.close()
+}
+
+test "usage-files-session-bounded: >64 rows falls back during bounded 64-row backfill, switches to PK seek, and proves EXPLAIN QUERY PLAN" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  ufs_drop_lookup(db)
+  ufs_fill(db, 200)
+  debug_assert(station_store::install_usage_files_session(db).is_ok(), "install on 200 rows")
+  debug_assert(match station_store::usage_files_session_ready(db) { Ok(false) => true; _ => false }, "0-row startup on >64 rows")
+  debug_assert(ufs_pairs(db, "SELECT session, path FROM usage_files_by_session").length() == 0, "empty before backfill")
+
+  let exp_before : Array[String] = []
+  for r in match db.all("SELECT path FROM usage_files WHERE session = 's1' ORDER BY path", []) { Ok(rs) => rs; Err(e) => panic(e.message) } {
+    exp_before.push(text_column(r, "path"))
+  }
+  ufs_assert_same(ufs_all_pages(db, "s1", 7), exp_before, "fallback pagination before backfill")
+
+  match station_store::backfill_usage_files_session_step(db, limit=64) {
+    Ok((done, visited)) => debug_assert(!done && visited == 64, "step 1 visited 64, not done")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(match station_store::usage_files_session_ready(db) { Ok(false) => true; _ => false }, "still not ready after 1 step")
+
+  ufs_put(db, "/tmp/transcript-new.jsonl", Some("s1"), 999L)
+  let _ = db.run("UPDATE usage_files SET session = 's1' WHERE path = '/tmp/transcript-0005.jsonl'", [])
+  let _ = db.run("UPDATE usage_files SET session = 's2' WHERE path = '/tmp/transcript-0001.jsonl'", [])
+  let _ = db.run("DELETE FROM usage_files WHERE path IN ('/tmp/transcript-0009.jsonl', '/tmp/transcript-0161.jsonl')", [])
+
+  let mut steps = 0
+  while true {
+    steps = steps + 1
+    debug_assert(steps < 20, "bounded steps")
+    match station_store::backfill_usage_files_session_step(db, limit=64) {
+      Ok((true, _)) => break
+      Ok((false, _)) => ()
+      Err(e) => panic(e.message)
+    }
+  }
+  debug_assert(match station_store::usage_files_session_ready(db) { Ok(true) => true; _ => false }, "ready after backfill")
+  let exp = ufs_pairs(db, "SELECT session, path FROM usage_files WHERE path IS NOT NULL AND session IS NOT NULL ORDER BY session, path")
+  ufs_assert_same(ufs_pairs(db, "SELECT session, path FROM usage_files_by_session ORDER BY session, path"), exp, "by_session after backfill")
+  ufs_assert_same(ufs_pairs(db, "SELECT session, path FROM usage_files_session_by_path ORDER BY session, path"), exp, "by_path after backfill")
+
+  for sess in ["s0", "s1", "s2", "s3", "missing-session"] {
+    let want : Array[String] = []
+    for r in match db.all("SELECT path FROM usage_files WHERE session = ?1 ORDER BY path", [base_codec::json_str(sess)]) { Ok(rs) => rs; Err(e) => panic(e.message) } {
+      want.push(text_column(r, "path"))
+    }
+    ufs_assert_same(ufs_all_pages(db, sess, 7), want, "indexed pagination for " + sess)
+  }
+
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN " + station_store::USAGE_FILES_PAGE_INDEXED_SQL,
+    [base_codec::json_str("s1"), base_codec::json_str(""), base_codec::json_int(500)],
+  ) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut plan = ""
+  for r in plan_rows { plan = plan + " | " + text_column(r, "detail") }
+  debug_assert(!plan.contains("SCAN usage_files"), "no SCAN usage_files: " + plan)
+  debug_assert(!plan.contains("USE TEMP B-TREE"), "no TEMP B-TREE: " + plan)
+  debug_assert(plan.contains("SEARCH k USING PRIMARY KEY"), "must PK seek usage_files_by_session: " + plan)
+  db.close()
+}
+
+test "usage-files-session-bounded: every SQLite write form keeps both lookup tables in sync" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let check = fn(what : String) -> Unit {
+    let exp = ufs_pairs(db, "SELECT session, path FROM usage_files WHERE path IS NOT NULL AND session IS NOT NULL ORDER BY session, path")
+    ufs_assert_same(ufs_pairs(db, "SELECT session, path FROM usage_files_by_session ORDER BY session, path"), exp, what + " (by_session)")
+    ufs_assert_same(ufs_pairs(db, "SELECT session, path FROM usage_files_session_by_path ORDER BY session, path"), exp, what + " (by_path)")
+  }
+  ufs_put(db, "/a.jsonl", Some("s1"), 10L)
+  ufs_put(db, "/b.jsonl", None, 20L)
+  ufs_put(db, "/c.jsonl", Some("s2"), 30L)
+  check("inserted")
+  let _ = db.run("UPDATE usage_files SET session = 's1' WHERE path = '/b.jsonl'", [])
+  check("NULL -> s1")
+  let _ = db.run("UPDATE usage_files SET session = 's3' WHERE path = '/a.jsonl'", [])
+  check("reassigned")
+  let _ = db.run("UPDATE usage_files SET session = NULL WHERE path = '/c.jsonl'", [])
+  check("cleared to NULL")
+  let _ = db.run("UPDATE usage_files SET path = '/a2.jsonl' WHERE path = '/a.jsonl'", [])
+  check("path renamed")
+  let _ = db.run("INSERT INTO usage_files (path, session, offset, model) VALUES ('/a2.jsonl', 's4', 500, 'm2') ON CONFLICT(path) DO UPDATE SET session = excluded.session, offset = excluded.offset", [])
+  check("ON CONFLICT DO UPDATE")
+  ufs_put(db, "/a2.jsonl", Some("s5"), 600L, verb="INSERT OR REPLACE")
+  check("INSERT OR REPLACE changing session")
+  ufs_put(db, "/a2.jsonl", None, 700L, verb="INSERT OR REPLACE")
+  check("INSERT OR REPLACE clearing session")
+  let _ = db.run("DELETE FROM usage_files WHERE path = '/b.jsonl'", [])
+  check("deleted")
+  db.close()
+}

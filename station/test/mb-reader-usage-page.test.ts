@@ -1,5 +1,5 @@
-// The usage page (`usage`: GET /usage) and the usage a Comma connect sends (`outflowUsage`), by the MoonBit reader
-// (station/mb src/readops/usagepage.mbt; read/pool.ts MOVED) as the worker reads them, on the same database: calls of
+// The usage page (`usage`: GET /usage) and the usage a Comma connect sends (`outflowUsage`), by the reader
+// (stillfail-pion; read/pool.ts MOVED) as the worker reads them, on the same database: calls of
 // sessions of two workspaces and the home one, in still.fail chats, Slack and Feishu threads and none, by people of the
 // station's page, a Slack workspace (known and not), the cloud (named and not), of models priced by the catalog, the
 // station's table, an effort tier or none, fast and not, at whole minutes and within them; every provider and access an
@@ -14,19 +14,19 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { learn } from "../src/accounts/catalog.ts";
 import { SOURCES } from "../src/agents/providers.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { installCompactUsage } from "../src/store/usage-compact.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const I64_MAX = "9223372036854775807";
 const DAY = 86_400_000;
 
-const skip = binary === null ? "the MoonBit program is not built here" : false;
-test("the MoonBit reader reads the usage page as the worker does, its contexts kept", { skip }, () => compare(true));
-test("the MoonBit reader reads the usage page as the worker does, of a store whose calls before the quarters are taken in", { skip }, () => compare(false));
+const skip = binary === null ? "the reader is not built here" : false;
+test("the reader reads the usage page as the worker does, its contexts kept", { skip }, () => compare(true));
+test("the reader reads the usage page as the worker does, of a store whose calls before the quarters are taken in", { skip }, () => compare(false));
 
 /// `contexts`: the contexts kept as a station keeps them once the one before has gone (store/usage-compact.ts); else
 /// as a station from before the quarters opens it, its calls before them still to be taken in (store/usage-15m.ts).

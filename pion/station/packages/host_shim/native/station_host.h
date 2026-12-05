@@ -36,6 +36,10 @@ int32_t sth_shell_active(void);
 // or returns NULL when no event arrived in time or `sth_stop` woke an empty-queue wait.
 // Caller frees with `sth_free`.
 void *sth_wait(int64_t ms, int64_t *out_len);
+// Shell completions whose id is in [lo, hi] go to a lane of their own, waited on by `sth_wait_side` (frames as
+// `sth_wait`'s); lo > hi closes it, what it held moved to the main queue.
+void sth_set_side_range(int64_t lo, int64_t hi);
+void *sth_wait_side(int64_t ms, int64_t *out_len);
 
 // Push a control system event (unbounded) or bounded data system event (blocks at STH_SYS_DATA_MOST).
 void sth_push_sys(uint64_t id, const uint8_t *data, size_t len);
@@ -81,6 +85,10 @@ void *sth_read_file_slice(
     int64_t length,
     int64_t *out_len);
 
+// SHA-256 of `len` bytes at `data` as 64 lowercase hex characters into `out_hex` (65 bytes with NUL):
+// CommonCrypto on Apple platforms, a portable FIPS 180-4 implementation elsewhere.
+void sth_sha256_hex(const uint8_t *data, int64_t len, char *out_hex);
+
 // Process & runtime utilities.
 void *sth_args(int64_t *out_len);
 int32_t sth_pid(void);
@@ -91,6 +99,8 @@ int64_t sth_rss_bytes(void);
 int32_t sth_open_fd_count(void);
 int32_t sth_open_thread_count(void);
 void *sth_build_info(int64_t *out_len);
+void sth_disable_thp(void);
+void sth_malloc_trim(void);
 void sth_free(void *ptr);
 
 #ifdef __cplusplus

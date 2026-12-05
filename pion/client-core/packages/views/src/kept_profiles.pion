@@ -1,0 +1,86 @@
+import "base_codec"
+import "sql"
+import "store"
+
+// Only information needed for grouping and the conformed profile go on disk.
+// Whether its station is online and other stations' copies are always read live.
+fn prepare_profile(address : String, p : base_codec::Json, lang : String, served : (String) -> Bool, whole : Bool) -> base_codec::Json {
+  let share = match base_codec::json_get(p, "share") {
+    Some(base_codec::Json::Obj(fs)) => Some(base_codec::json_obj(fs))
+    _ => None
+  }
+  let borrowed = match share {
+    Some(sh) => j_str(sh, "role") == "user"
+    None => match base_codec::json_get(p, "sharedFrom") { Some(base_codec::Json::Null) | None => false; _ => true }
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("row", conform_profile_row(p, lang=lang)),
+    ("key", base_codec::json_str(profile_account_key_mpv(address, p))),
+    ("group", base_codec::json_str(profile_group_of_mpv(p, served))),
+    ("email", base_codec::json_str(j_str(p, "email"))),
+    ("enabled", base_codec::json_bool(j_opt_bool(p, "enabled").unwrap_or(true))),
+    ("borrowed", base_codec::json_bool(borrowed)),
+    ("shared", base_codec::json_bool(share.is_some())),
+    ("shareable", base_codec::json_bool(j_opt_bool(p, "shareable").unwrap_or(true))),
+    ("trouble", base_codec::json_bool(match base_codec::json_get(p, "trouble") { Some(base_codec::Json::Obj(_)) => true; _ => false })),
+    ("blocked", base_codec::json_bool(match base_codec::json_get(p, "quota") { Some(q) => j_str(q, "state") == "blocked"; None => false })),
+    ("used", base_codec::json_int(j_arr(p, "usedBy").length())),
+  ]
+  if whole { fields.push(("whole", conform_profile_row(p, lang=lang, times=true))) }
+  match share { Some(sh) => if j_str(sh, "host") != "" { push_opt_str(fields, "host", j_opt_str(sh, "host")) }; None => () }
+  push_opt_bool(fields, "serves", j_opt_bool(p, "serves"))
+  base_codec::json_obj(fields)
+}
+
+fn kept_stations_for_profiles(
+  db : sql::Sql, ws : String, lang : String, whole : Bool, served : (String) -> Bool,
+  decorate : (base_codec::Json) -> base_codec::Json, allowed : Option[(String) -> Bool],
+  prepared : Map[String, Array[base_codec::Json]],
+) -> sql::SqlResult[Array[store::StationDocRow]] {
+  store::kept_for_language(db, lang)
+  let key = "pion/1/" + lang + "/" + whole.to_string()
+  // A source without projected profiles can get its profiles from the cloud roster or
+  // a nested legacy overview. Preserve that merge on its normal path.
+  let stmt = "SELECT s.address,s.confirmed,CASE WHEN r.rows IS NULL AND coalesce(json_array_length(p.profiled,'$.profiles'),0)=0 THEN s.json ELSE json_object('id',s.json->'$.id','name',s.json->'$.name','online',s.json->'$.online','sharing',s.json->'$.sharing') END,r.rows,CASE WHEN r.rows IS NULL THEN p.profiled END,p.profiled_rev FROM station AS s LEFT JOIN station_part_profiles p ON p.address=s.address LEFT JOIN profile_row r ON r.address=s.address AND r.key=?1 WHERE s.kind='overview' AND (?2='' OR substr(s.address,1,length(?2)+1)=?2||'/') ORDER BY s.address"
+  let rows = match db.all(stmt, params=[base_codec::json_str(key),base_codec::json_str(ws)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rs) => rs
+  }
+  let overviews : Array[store::StationDocRow] = []
+  for r in rows {
+    let address = sql::col_text(r,0)
+    match allowed { Some(f) => if !f(address) { continue }; _ => () }
+    overviews.push(store::StationDocRow::{address, kind: "overview", json: sql::col_text(r,2), confirmed: sql::col_opt_int64(r,1)})
+    match base_codec::json_parse(sql::col_text(r,3)) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) => { prepared.set(address,items); continue }
+      _ => ()
+    }
+    let profs = j_arr(parse_json_or_null(sql::col_text(r,4)), "profiles")
+    if profs.length() == 0 { continue }
+    let (items, _) = keep_prepared_profiles(db,address,profs,lang,whole,key,r[5],served,decorate)
+    prepared.set(address, items)
+  }
+  store::list_workspace_station_documents(db, ws, overviews=Some(overviews))
+}
+
+fn keep_prepared_profiles(db : sql::Sql,address : String,profs : Array[base_codec::Json],lang : String,whole : Bool,key : String,revision : base_codec::Json,served : (String) -> Bool,decorate : (base_codec::Json) -> base_codec::Json) -> (Array[base_codec::Json], sql::SqlResult[Int]) {
+  let items : Array[base_codec::Json] = []
+  for p in profs { items.push(prepare_profile(address,decorate(p),lang,served,whole)) }
+  let result = db.run("INSERT OR REPLACE INTO profile_row(address,key,rows) SELECT address,?,? FROM station_part_profiles WHERE address=? AND profiled_rev=?",
+    params=[base_codec::json_str(key),base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(items))),base_codec::json_str(address),revision])
+  (items, result)
+}
+
+pub fn rewrite_kept_profiles(db : sql::Sql,address : String,key : String,lang : String,served : (String) -> Bool,decorate : (base_codec::Json) -> base_codec::Json) -> sql::SqlResult[Int] {
+  let prefix = "pion/1/" + lang + "/"
+  if key != prefix + "true" && key != prefix + "false" { return sql::SqlResult::Ok(0) }
+  match db.all("SELECT profiled,profiled_rev FROM station_part_profiles WHERE address=?",params=[base_codec::json_str(address)]) {
+    sql::SqlResult::Ok(rs) if rs.length() == 1 => {
+      let profs = j_arr(parse_json_or_null(sql::col_text(rs[0],0)),"profiles")
+      if profs.length() > 0 { return keep_prepared_profiles(db,address,profs,lang,key == prefix + "true",key,rs[0][1],served,decorate).1 }
+    }
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  sql::SqlResult::Ok(0)
+}

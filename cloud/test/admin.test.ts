@@ -294,11 +294,11 @@ test("free and standard workspaces both hold up to 64 stations", async () => {
     assert.equal(await enroll(), 200);
     assert.equal(await enroll(), 200);
     assert.equal(await enroll(), 200);
-    const plans = async () => ((await (await aliceAdmin("GET", "/v1/admin/workspaces")).json()) as any).workspaces.map((x: any) => [x.plan, x.seats, x.station_seats, x.stations_unlimited]);
-    assert.deepEqual(await plans(), [["free", 1, 64, undefined]]);
+    const plans = async () => ((await (await aliceAdmin("GET", "/v1/admin/workspaces")).json()) as any).workspaces.map((x: any) => [x.plan, x.seats, x.station_seats, x.rig_seats, x.stations_unlimited]);
+    assert.deepEqual(await plans(), [["free", 1, 64, 256, undefined]]);
 
     await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: true });
-    assert.deepEqual(await plans(), [["standard", 6, 64, undefined]]);
+    assert.deepEqual(await plans(), [["standard", 6, 64, 256, undefined]]);
     assert.equal((await bob("POST", `/v1/workspaces/${w}/invitations`, { role: "member", email: "carol@example.test" })).status, 200);
     assert.equal(await enroll(), 200);
     await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: false });
@@ -307,7 +307,7 @@ test("free and standard workspaces both hold up to 64 stations", async () => {
     for (let n = 4; n < 64; n++) assert.equal(await enroll(), 200, `station ${n + 1}`);
     assert.deepEqual(await enroll(), [429, "too_many_stations"], "free stops at 64");
     assert.deepEqual(await enroll(false, lateEnroll), [429, "too_many_stations"], "a previously issued token does not bypass the cap");
-    assert.deepEqual(await plans(), [["free", 1, 64, undefined]]);
+    assert.deepEqual(await plans(), [["free", 1, 64, 256, undefined]]);
     await aliceAdmin("POST", `/v1/admin/users/${bobTokens.subject}/may-create`, { on: true });
     assert.deepEqual(await enroll(), [429, "too_many_stations"], "standard stops at the same limit");
     assert.deepEqual(await enroll(true, lateJoin), [429, "too_many_stations"], "joining also stops at the limit");
@@ -324,7 +324,7 @@ test("free and standard workspaces both hold up to 64 stations", async () => {
     assert.equal((await bob("DELETE", `/v1/workspaces/${w}/stations/${earlier}`)).status, 200);
     assert.deepEqual(await (await aliceAdmin("POST", `/v1/admin/workspaces/${w}/limits`, { members: 1, stations: 256 })).json(), { members: 1, stations: 64 });
     await directory.legacyStationLimit(w, 256);
-    assert.deepEqual(await plans(), [["enterprise", 1, 64, undefined]], "an older custom cap does not change the shared limit");
+    assert.deepEqual(await plans(), [["enterprise", 1, 64, 256, undefined]], "an older custom cap does not change the shared limit");
     assert.deepEqual(await enroll(), [429, "too_many_stations"]);
   } finally {
     await h.close();

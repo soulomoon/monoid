@@ -92,6 +92,24 @@ test("Windows: a base's exe and its raw form stay together, a non-base's go toge
   assert.deepEqual(doomedOf(keys, feeds, null, NOW), [exe(3), `${exe(3)}.raw.zst`]);
 });
 
+test("Windows on ARM64: its installers go by its own feeds, never by x64's beside them", () => {
+  const x64 = (n: number) => `desktop/stillfail-beta-0.1.${n}-x64-win.exe`;
+  const arm = (n: number) => `desktop/stillfail-beta-0.1.${n}-arm64-win.exe`;
+  const mbui = (n: number) => `win/stillfail-mbui-${n}-arm64-win.exe`;
+  const keys = [3, 4, 5, 6].flatMap((n) => [x64(n), arm(n), `${arm(n)}.raw.zst`, `${arm(n)}.sig`, mbui(n)]);
+  const feeds = {
+    "win/beta/latest.json": JSON.stringify({ versionCode: 6, file: x64(6) }),
+    "win-arm64/beta/latest.json": JSON.stringify({ versionCode: 5, file: arm(5), deltas: [{ from: 4, file: `${arm(5)}.from-4.delta` }] }),
+    "win-arm64/mbui/latest.json": JSON.stringify({ versionCode: 4, file: mbui(4) }),
+  };
+  const doomed = doomedOf(keys, feeds, null, NOW);
+  // ARM64's: its feed's build, its base and what is newer stay (the .sigs are a beta's, 30 kept); x64's older ones go
+  for (const n of [4, 5, 6]) assert.ok(!doomed.includes(arm(n)) && !doomed.includes(`${arm(n)}.raw.zst`), arm(n));
+  assert.ok(doomed.includes(arm(3)) && doomed.includes(`${arm(3)}.raw.zst`));
+  assert.deepEqual([3, 4, 5, 6].filter((n) => doomed.includes(x64(n))), [3, 4, 5]);
+  assert.deepEqual([3, 4, 5, 6].filter((n) => doomed.includes(mbui(n))), [3]);
+});
+
 test("the station's own archives: while their channel's feed names them, as its build or a base, or are newer", () => {
   const a = (ch: string, build: number, s: string, p = "linux-x64") => `station/archive/${ch}/${build}-${sha(s)}-${p}.tar.gz`;
   const d = (ch: string, build: number, s: string, from: number, base: string) => `station/archive/${ch}/${build}-${sha(s)}-linux-x64.from-${from}-${sha(base).slice(0, 16)}.delta`;
@@ -206,7 +224,7 @@ test("the station's readers and opt-in Pion station in the prebuilt store: older
   const others = [
     `natives/shell-win32-x64-${"1".repeat(24)}.tar.gz`, `natives/shell-apple-station-darwin-arm64-${"d".repeat(24)}.tar.gz`,
     `natives/engine-win32-x64-${"2".repeat(24)}.tar.gz`,
-    `natives/ghostty-vt-linux-x64-${"3".repeat(24)}.tar.gz`, `natives/reader-harness-linux-x64-${"4".repeat(24)}.tar.gz`,
+    `natives/ghostty-vt-linux-x64-${"3".repeat(24)}.tar.gz`, `natives/pion-harness-linux-x64-${"4".repeat(24)}.tar.gz`,
     `natives/reader-android-arm64-${"5".repeat(24)}.tar.gz`, `natives/reader-linux-x64-${"6".repeat(12)}.tar.gz`,
     `natives/pion-reader-android-arm64-${"a".repeat(24)}.tar.gz`, `natives/pion-reader-linux-x64-${"b".repeat(12)}.tar.gz`,
     `natives/station-pion-android-arm64-${"e".repeat(24)}.tar.gz`, `natives/station-pion-linux-x64-${"f".repeat(12)}.tar.gz`,

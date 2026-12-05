@@ -5,6 +5,7 @@
 import "base_codec"
 import "builders_core"
 import "builders_legacy"
+import "host_shim"
 import "js_json"
 import "jscase"
 import "readops_core"
@@ -133,7 +134,7 @@ pub fn threads_of_sessions(
     params.push(base_codec::json_str(keys[i]))
   }
   let rows = match db.all(
-    "SELECT DISTINCT thread FROM thread_sessions WHERE session IN (" + readops_core::join_strings(marks, ", ") + ")",
+    "SELECT DISTINCT thread FROM thread_sessions WHERE session IN (" + host_shim::join_strings(marks, ", ") + ")",
     params,
   ) {
     Ok(rs) => rs
@@ -194,6 +195,150 @@ pub fn unique_keys(lists : Array[Array[String]]) -> Array[String] {
   out
 }
 
+fn filter_visible_sessions(
+  db : sql_db::Db,
+  viewer : base_codec::Json,
+  keys : Array[String],
+) -> Result[Array[String], readops_core::ReadError] {
+  if keys.length() == 0 {
+    return Ok([])
+  }
+  let key_js : Array[base_codec::Json] = []
+  for i in 0..<keys.length() {
+    key_js.push(base_codec::json_str(keys[i]))
+  }
+  let rows = match db.all(
+    "SELECT key, ws FROM sessions WHERE key IN (SELECT value FROM json_each(?1))",
+    [readops_core::ids_json(key_js)],
+  ) {
+    Ok(v) => v
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  let ws_by_key : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<rows.length() {
+    ws_by_key.set(readops_core::js_text(readops_core::field(rows[i], "key")), readops_core::field(rows[i], "ws"))
+  }
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<keys.length() {
+    let k = keys[i]
+    let allow = match ws_by_key.get(k) {
+      Some(ws) => sees(viewer, ws)
+      None => false
+    }
+    if allow {
+      push_new(out, seen, k)
+    }
+  }
+  Ok(out)
+}
+
+/// Viewer-authorized thread filter matching `sees_thread_of`: a thread is visible iff at least one
+/// existing member session satisfies `sees(viewer, s.ws)`, or it has no members and `sees(viewer, null)`.
+fn filter_visible_threads(
+  db : sql_db::Db,
+  viewer : base_codec::Json,
+  tids : Array[base_codec::Json],
+) -> Result[Array[base_codec::Json], readops_core::ReadError] {
+  if tids.length() == 0 {
+    return Ok([])
+  }
+  let rows = match db.all(
+    "SELECT t.id, ts.session AS member_key, s.key AS session_key, s.ws AS session_ws " +
+    "FROM threads t LEFT JOIN thread_sessions ts ON ts.thread = t.id " +
+    "LEFT JOIN sessions s ON s.key = ts.session WHERE t.id IN (SELECT value FROM json_each(?1))",
+    [readops_core::ids_json(tids)],
+  ) {
+    Ok(v) => v
+    Err(e) => return Err(readops_core::map_sql_err(e))
+  }
+  let allowed : Map[String, Bool] = Map::new()
+  for i in 0..<rows.length() {
+    let r = rows[i]
+    let ok = match readops_core::field(r, "member_key") {
+      base_codec::Json::Null => sees(viewer, base_codec::Json::Null)
+      _ =>
+      match readops_core::field(r, "session_key") {
+        base_codec::Json::Null => false
+        _ => sees(viewer, readops_core::field(r, "session_ws"))
+      }
+    }
+    if ok {
+      allowed.set(sql_db::stringify_json(readops_core::field(r, "id")), true)
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<tids.length() {
+    let k = sql_db::stringify_json(tids[i])
+    if allowed.contains(k) && !seen.contains(k) {
+      seen.set(k, true)
+      out.push(tids[i])
+    }
+  }
+  Ok(out)
+}
+
+/// Viewer-authorized `scope_of`: enforces `sees(viewer, ws)` before expanding thread/session members so
+/// cross-workspace threads never leak member session keys in `scope` or enter `shared_rows`. Explicitly
+/// requested input `sessions` are always echoed uniformly in `scope.rows` so unknown and unauthorized
+/// session keys are indistinguishable (zero existence oracle) while preserving deletion invalidation.
+pub fn scope_of_for_viewer(
+  db : sql_db::Db,
+  viewer : base_codec::Json,
+  sessions : Array[String],
+  threads : Array[base_codec::Json],
+) -> Result[ChatScope, readops_core::ReadError] {
+  let req_existing = match filter_visible_sessions(db, viewer, sessions) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let ts0 = match threads_of_sessions(db, req_existing) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let touched = match filter_visible_threads(db, viewer, unique_ids([threads, ts0])) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let mem0_raw = match members_of(db, touched) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let mem0 = match filter_visible_sessions(db, viewer, mem0_raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let visible_rows = unique_keys([req_existing, mem0])
+  let rows = unique_keys([sessions, mem0])
+  let theirs_raw = match threads_of_sessions(db, visible_rows) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let theirs = match filter_visible_threads(db, viewer, theirs_raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let mem1_raw = match members_of(db, theirs) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let mem1 = match filter_visible_sessions(db, viewer, mem1_raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let agents = unique_keys([visible_rows, mem1])
+  let ts2_raw = match threads_of_sessions(db, agents) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let ts2 = match filter_visible_threads(db, viewer, ts2_raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  Ok(ChatScope::{ rows: rows, sessions: agents, threads: unique_ids([touched, theirs, ts2]) })
+}
+
 /// `views.ts` `scopeOf`.
 pub fn scope_of(
   db : sql_db::Db,
@@ -250,7 +395,7 @@ pub fn utf8_less(a : String, b : String) -> Bool {
   ba.length() < bb.length()
 }
 
-fn listed_threads(
+pub fn listed_threads(
   db : sql_db::Db,
   of : Option[Array[base_codec::Json]],
 ) -> Result[Array[Listed], readops_core::ReadError] {
@@ -265,7 +410,8 @@ fn listed_threads(
   db.savepoint_swallow_err(
     "listed_threads_read",
     fn(sp_db : sql_db::Db) -> Result[Array[Listed], readops_core::ReadError] {
-      let base = "SELECT t.*, COALESCE(r.n, 0) AS read_n FROM threads t LEFT JOIN reads r ON r.thread = t.id AND r.viewer = ?1"
+      let base = "SELECT t.*, COALESCE(r.n, 0) AS read_n, " + readops_core::LATEST_LETTER_TASK_AT_SQL +
+      " AS letter_task_at FROM threads t LEFT JOIN reads r ON r.thread = t.id AND r.viewer = ?1"
       let (rows, ids_param) = match of {
         None => {
           let rs = match sp_db.all(base, [base_codec::json_str("")]) {
@@ -505,7 +651,7 @@ pub fn take_chars(s : String, n : Int) -> String {
     }
     i = i + 1
   }
-  readops_core::str_slice_bytes(s, 0, i)
+  host_shim::str_slice_bytes(s, 0, i)
 }
 
 /// `views.ts` `answeredView`, with who answered.
@@ -695,7 +841,7 @@ pub fn need_view(
     Ok(Some(r)) => {
       match readops_core::field(r, "author") {
         base_codec::Json::Str(a) => {
-          if readops_core::str_contains_sub(a, "@") {
+          if a.contains("@") {
             out.push(("decider", base_codec::json_str(jscase::lower(a))))
           }
         }
@@ -711,15 +857,6 @@ pub fn need_view(
   Ok(base_codec::json_obj(out))
 }
 
-fn str_arr_contains(arr : Array[String], target : String) -> Bool {
-  for i in 0..<arr.length() {
-    if arr[i] == target {
-      return true
-    }
-  }
-  false
-}
-
 /// `views.ts` `archivedOf`: when a session was archived, by whom, not alone.
 pub fn archived_of(x : Map[String, base_codec::Json]) -> base_codec::Json {
   let at = match readops_core::field(x, "archived_at") {
@@ -733,12 +870,61 @@ pub fn archived_of(x : Map[String, base_codec::Json]) -> base_codec::Json {
   base_codec::json_obj([("at", at), ("by", by), ("alone", base_codec::json_bool(false))])
 }
 
+fn has_comma_agent_sender(connect : String, mine_of : Array[base_codec::Json]) -> Bool {
+  let prefix = "slack:" + connect + ":agent:"
+  for i in 0..<mine_of.length() {
+    match mine_of[i] {
+      base_codec::Json::Obj(fields) =>
+      match (obj_get(fields, "email"), obj_get(fields, "id")) {
+        (Some(base_codec::Json::Str(e)), _) if e != "" => ()
+        (_, Some(base_codec::Json::Str(id))) if id.starts_with(prefix) => return true
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
 /// `views.ts` `sharedChats(station, false, scope)`.
+fn append_personal_comma_owners(known : readops_core::Known, connects : Array[String], mine_of : Array[base_codec::Json]) -> Result[Unit, readops_core::ReadError] {
+  let seen_connects : Map[String, Bool] = Map::new()
+  let seen_owners : Map[String, Bool] = Map::new()
+  for i in 0..<connects.length() {
+    let c = connects[i]
+    if c == "" || c == "chat" || seen_connects.contains(c) { continue }
+    seen_connects.set(c, true)
+    let owner = match known.personal_comma_owner(c) { Ok(o) => o; Err(e) => return Err(e) }
+    if owner == "" || seen_owners.contains(owner) || !has_comma_agent_sender(c, mine_of) { continue }
+    seen_owners.set(owner, true)
+    let p = match known.creator(base_codec::json_str(owner)) { Ok(v) => v; Err(e) => return Err(e) }
+    match p { base_codec::Json::Null => (); _ => mine_of.push(p) }
+  }
+  Ok(())
+}
+
+fn collect_thread_connects(thread : Map[String, base_codec::Json], sessions : Array[Map[String, base_codec::Json]], out : Array[String]) -> Unit {
+  for i in 0..<sessions.length() {
+    match readops_core::field(sessions[i], "connect") {
+      base_codec::Json::Str(c) if c != "" && c != "chat" => out.push(c)
+      _ => ()
+    }
+  }
+  match readops_core::field(thread, "surface") {
+    base_codec::Json::Str(s) if s.starts_with("comma:") => {
+      let c = host_shim::str_slice_bytes(s, 6, s.to_bytes().length())
+      if c != "" { out.push(c) }
+    }
+    _ => ()
+  }
+}
+
 pub fn shared_rows(
   db : sql_db::Db,
   known : readops_core::Known,
   chat_scope : Option[ChatScope],
   archived : Bool = false,
+  skip_said : Bool = false,
 ) -> Result[Array[base_codec::Json], readops_core::ReadError] {
   let (_, reviews) = match known.config() {
     Ok(c) => c
@@ -1137,49 +1323,51 @@ pub fn shared_rows(
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  let legacy = match readops_core::has_legacy_said(db) {
-    Ok(b) => b
-    Err(e) => return Err(e)
-  }
   let said_by : Map[String, base_codec::Json] = Map::new()
   let need_said : Array[base_codec::Json] = []
-  if !legacy && item_threads.length() > 0 {
-    let (batch_said, batch_need) = match said_of_batch(db, item_thread_ids) {
-      Ok(v) => v
+  if !skip_said {
+    let legacy = match readops_core::has_legacy_said(db) {
+      Ok(b) => b
       Err(e) => return Err(e)
     }
-    let bkeys = batch_said.keys()
-    for i in 0..<bkeys.length() {
-      let k = bkeys[i]
-      match batch_said.get(k) {
-        Some(v) => said_by.set(k, v)
-        None => ()
-      }
-    }
-    for i in 0..<batch_need.length() {
-      need_said.push(batch_need[i])
-    }
-  } else {
-    for i in 0..<item_threads.length() {
-      let id = readops_core::field(item_threads[i].thread, "id")
-      match said_of(db, legacy, id) {
-        Ok(s) => said_by.set(sql_db::stringify_json(id), s)
-        Err(readops_core::ReadError::Refused(503, m)) => {
-          if readops_core::str_has_prefix(m, readops_core::SAID_PENDING) {
-            let tail = readops_core::str_slice_bytes(m, readops_core::SAID_PENDING.to_bytes().length(), m.to_bytes().length())
-            match sql_db::parse_json(tail) {
-              base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => {
-                for j in 0..<xs.length() {
-                  need_said.push(xs[j])
-                }
-              }
-              _ => ()
-            }
-          } else {
-            return Err(readops_core::ReadError::Refused(503, m))
-          }
-        }
+    if !legacy && item_threads.length() > 0 {
+      let (batch_said, batch_need) = match said_of_batch(db, item_thread_ids) {
+        Ok(v) => v
         Err(e) => return Err(e)
+      }
+      let bkeys = batch_said.keys()
+      for i in 0..<bkeys.length() {
+        let k = bkeys[i]
+        match batch_said.get(k) {
+          Some(v) => said_by.set(k, v)
+          None => ()
+        }
+      }
+      for i in 0..<batch_need.length() {
+        need_said.push(batch_need[i])
+      }
+    } else {
+      for i in 0..<item_threads.length() {
+        let id = readops_core::field(item_threads[i].thread, "id")
+        match said_of(db, legacy, id) {
+          Ok(s) => said_by.set(sql_db::stringify_json(id), s)
+          Err(readops_core::ReadError::Refused(503, m)) => {
+            if m.starts_with(readops_core::SAID_PENDING) {
+              let tail = host_shim::str_slice_bytes(m, readops_core::SAID_PENDING.to_bytes().length(), m.to_bytes().length())
+              match sql_db::parse_json(tail) {
+                base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => {
+                  for j in 0..<xs.length() {
+                    need_said.push(xs[j])
+                  }
+                }
+                _ => ()
+              }
+            } else {
+              return Err(readops_core::ReadError::Refused(503, m))
+            }
+          }
+          Err(e) => return Err(e)
+        }
       }
     }
   }
@@ -1396,7 +1584,9 @@ pub fn shared_rows(
       _ => base_codec::json_null()
     }
     let created_at = readops_core::num(readops_core::field(t.thread, "created_at"))
-    let last_active_at = if created_at > t.last_at { created_at } else { t.last_at }
+    let task_at = readops_core::num(readops_core::field(t.thread, "letter_task_at"))
+    let last_said_or_created = if created_at > t.last_at { created_at } else { t.last_at }
+    let last_active_at = if task_at > last_said_or_created { task_at } else { last_said_or_created }
     let connect_val = match from_opt {
       Some(f) => {
         match readops_core::slack_connect_of(f.sessions) {
@@ -1445,6 +1635,16 @@ pub fn shared_rows(
         }
         None => ()
       }
+    }
+    let comma_connects : Array[String] = []
+    collect_thread_connects(t.thread, t.sessions, comma_connects)
+    match from_opt {
+      Some(f) => collect_thread_connects(f.thread, f.sessions, comma_connects)
+      None => ()
+    }
+    match append_personal_comma_owners(known, comma_connects, mine_of) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
     let said_val = match said_by.get(id_str) {
       Some(s) => s
@@ -1646,7 +1846,7 @@ pub fn shared_rows(
     ids.push(key)
     let mkeys : Array[String] = [key]
     for j in 0..<chat_keys.length() {
-      if !str_arr_contains(mkeys, chat_keys[j]) {
+      if !host_shim::str_arr_contains(mkeys, chat_keys[j]) {
         mkeys.push(chat_keys[j])
       }
     }
@@ -1666,7 +1866,7 @@ pub fn shared_rows(
     }
     match conv_members.get(anchor) {
       Some(ms) => {
-        if !str_arr_contains(ms, key) {
+        if !host_shim::str_arr_contains(ms, key) {
           ms.push(key)
         }
       }
@@ -1775,6 +1975,7 @@ pub fn shared_rows(
     let mut max_active = readops_core::num(readops_core::field(ax, "last_active_at"))
     let mut last_active_json = readops_core::field(ax, "last_active_at")
     let mine_of : Array[base_codec::Json] = []
+    let comma_connects : Array[String] = []
     let ms_agents : Array[base_codec::Json] = []
     for j in 0..<ms.length() {
       let mk = ms[j]
@@ -1807,6 +2008,22 @@ pub fn shared_rows(
         }
         None => ()
       }
+      match readops_core::field(mx, "connect") {
+        base_codec::Json::Str(c) => {
+          if c != "" && c != "chat" {
+            comma_connects.push(c)
+          }
+        }
+        _ => ()
+      }
+    }
+    match from_opt {
+      Some(f) => collect_thread_connects(f.thread, f.sessions, comma_connects)
+      None => ()
+    }
+    match append_personal_comma_owners(known, comma_connects, mine_of) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
     let starter_arr : Array[base_codec::Json] = match starter {
       base_codec::Json::Null => []
@@ -1878,7 +2095,7 @@ pub fn shared_rows(
     ids.push(anchor)
     let mkeys : Array[String] = [anchor]
     for j in 0..<ms.length() {
-      if !str_arr_contains(mkeys, ms[j]) {
+      if !host_shim::str_arr_contains(mkeys, ms[j]) {
         mkeys.push(ms[j])
       }
     }
@@ -1892,7 +2109,7 @@ pub fn shared_rows(
         if in_rows.contains(ids[i]) {
           let mks = row_members[i]
           for j in 0..<mks.length() {
-            if !str_arr_contains(ws, mks[j]) {
+            if !host_shim::str_arr_contains(ws, mks[j]) {
               ws.push(mks[j])
             }
           }
@@ -1956,12 +2173,11 @@ pub fn shared_rows(
     if merged_opened.length() > 0 {
       obj_set(row, "opened", base_codec::json_arr(merged_opened))
     }
-    for j in 0..<mkeys.length() {
-      match shares.get(mkeys[j]) {
-        Some(s) => {
-          obj_set(row, "xshare", s)
-          break
-        }
+    // (its own key's share alone, never one of another chat an agent of it takes part in: a page sharing it would
+    // carry that chat's workspaces into a share of its own)
+    if mkeys.length() > 0 {
+      match shares.get(mkeys[0]) {
+        Some(s) => obj_set(row, "xshare", s)
         None => ()
       }
     }
@@ -2052,7 +2268,7 @@ pub fn shared_chats(
   let known = readops_core::Known::of(client, data, sep, ask)
   match (keys_arg(readops_core::json_val(args, "sessions")), readops_core::json_val(args, "threads")) {
     (Some(sessions), Some(base_codec::Json::Arr(threads))) => {
-      let chat_scope = match scope_of(db, sessions, threads) {
+      let chat_scope = match scope_of_for_viewer(db, viewer, sessions, threads) {
         Ok(sc) => sc
         Err(e) => return Err(e)
       }

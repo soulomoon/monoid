@@ -4,13 +4,18 @@ import { describe, test } from "node:test";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { devNull } from "node:os";
 import { delimiter, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { agyAllowance, agyModelWindows, agyScopeForModel, agyVerify, clipKeepingLinks } from "../src/accounts/agy-quota.ts";
+import { kiroAuthFromKv, kiroQuota, parseKiroQuota } from "../src/accounts/kiro-quota.ts";
 import { claudeOAuthToken, RefreshLock } from "../src/accounts/oauth.ts";
 import { readClaudeCredentials } from "../src/agents/machine-logins.ts";
 import { URLS } from "../src/accounts/profiles.ts";
-import { at, checkQuota, claudeUsage, claudeWithRefresh, codexQuota, codexUsage, codexWindows, machineUsage, windowLabel } from "../src/accounts/quota.ts";
+import { formatOverageCreditsNotice } from "../src/sessions/accounts.ts";
+import { overageCredits } from "../src/sessions/pool.ts";
+import { at, checkQuota, claudeUsage, claudeWithRefresh, codexQuota, codexUsage, codexWindows, copilotQuotaOf, grokQuotaOf, kimiWindows, machineUsage, windowKind, windowLabel } from "../src/accounts/quota.ts";
 import { AGY_FILE_TOKENS, SESSIONS, agyAccountFile, agyConversations, agyHome, agyKeychain, agyToken, geminiDir } from "../src/agents/agy.ts";
+import { kiroAccountFile, kiroData } from "../src/agents/kiro.ts";
 import { tr } from "../src/ops/i18n.ts";
 import { platform } from "../src/platform/index.ts";
 import { hubConfig } from "../src/sessions/config.ts";
@@ -47,8 +52,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const result = await check("sk-cp-test");
     assert.equal(result.state, "ok");
     assert.deepEqual(result.windows, [
-      { label: "5 小时", minutes: 300, usedPercent: 25, resetsAt: end },
-      { label: "每周", minutes: 10080, usedPercent: 5, resetsAt: weeklyEnd },
+      { label: "5 小时", kind: "rolling", minutes: 300, usedPercent: 25, resetsAt: end },
+      { label: "每周", kind: "weekly", minutes: 10080, usedPercent: 5, resetsAt: weeklyEnd },
     ]);
     assert.deepEqual(p.asked.map((r) => [r.method, r.url, r.headers.authorization]), [
       ["GET", "/v1/token_plan/remains", "Bearer sk-cp-test"],
@@ -80,8 +85,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const result = await check();
     assert.equal(result.state, "ok");
     assert.deepEqual(result.windows, [
-      { label: "5 小时", minutes: 300, usedPercent: 0, resetsAt: null },
-      { label: "每周", minutes: 10080, usedPercent: 11, resetsAt: reset },
+      { label: "5 小时", kind: "rolling", minutes: 300, usedPercent: 0, resetsAt: null },
+      { label: "每周", kind: "weekly", minutes: 10080, usedPercent: 11, resetsAt: reset },
     ]);
     assert.deepEqual(p.asked.map((r) => [r.method, r.url, r.headers.authorization]), [
       ["GET", "/api/monitor/usage/quota/limit", "Bearer glm-test"],
@@ -129,10 +134,16 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const quota = await claudeUsage(p.base, "t", "zh");
     const resetsAt = Date.parse("2026-11-16T11:59:59.936Z");
     assert.deepEqual(quota.windows, [
-      { label: "每周", usedPercent: 10, resetsAt, minutes: 10080 },
-      { label: "每周 · Opus", usedPercent: 40, resetsAt: null, minutes: 10080 },
+      { label: "每周", kind: "weekly", usedPercent: 10, resetsAt, minutes: 10080 },
+      // (Opus's week of a group, the account's: no scope, which would weigh calls against it alone)
+      { label: "每周 · Opus", kind: "weekly", group: "Opus", usedPercent: 40, resetsAt: null, minutes: 10080 },
     ]);
-    assert.deepEqual(quota.scoped, [{ label: "每周 · Fable", usedPercent: 8, resetsAt, minutes: 10080, scope: "Fable" }], "Opus's said once, by its field; a group not known left out");
+    assert.equal("scope" in quota.windows[1]!, false);
+    assert.deepEqual(
+      quota.scoped,
+      [{ label: "每周 · Fable", kind: "weekly", group: "Fable", usedPercent: 8, resetsAt, minutes: 10080, scope: "Fable" }],
+      "Opus's said once, by its field; a group not known left out",
+    );
     // A login of the machine's that is no profile yet is offered by the account's own windows alone.
     const m = machine(); // (its `security` finds no keychain item: the login is the file's)
     mkdirSync(join(m.home, ".claude"));
@@ -167,10 +178,10 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const q = await checkQuota(profile, env, undefined, urls, "zh");
     assert.equal(q.state, "ok");
     assert.deepEqual(q.windows, [
-      { label: "每周 · Gemini", usedPercent: 25, resetsAt: Date.parse("2026-11-19T09:14:38Z"), minutes: 10080, scope: "gemini" },
-      { label: "5 小时 · Gemini", usedPercent: 10, resetsAt: Date.parse("2026-11-12T14:14:38Z"), minutes: 300, scope: "gemini" },
-      { label: "每周 · Claude / GPT", usedPercent: 60, resetsAt: Date.parse("2026-11-19T09:14:38Z"), minutes: 10080, scope: "3p" },
-      { label: "5 小时 · Claude / GPT", usedPercent: 100, resetsAt: Date.parse("2026-11-12T14:14:38Z"), minutes: 300, scope: "3p" },
+      { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 25, resetsAt: Date.parse("2026-11-19T09:14:38Z"), minutes: 10080, scope: "gemini" },
+      { label: "5 小时 · Gemini", kind: "rolling", group: "Gemini", usedPercent: 10, resetsAt: Date.parse("2026-11-12T14:14:38Z"), minutes: 300, scope: "gemini" },
+      { label: "每周 · Claude / GPT", kind: "weekly", group: "Claude / GPT", usedPercent: 60, resetsAt: Date.parse("2026-11-19T09:14:38Z"), minutes: 10080, scope: "3p" },
+      { label: "5 小时 · Claude / GPT", kind: "rolling", group: "Claude / GPT", usedPercent: 100, resetsAt: Date.parse("2026-11-12T14:14:38Z"), minutes: 300, scope: "3p" },
     ]);
     const ran = JSON.parse(readFileSync(dump, "utf8").trim().split("\n")[0]!);
     assert.deepEqual(ran.args, ["--log-file", devNull, "-p", "/usage", "--output-format", "json"]);
@@ -225,7 +236,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
       const partialEnv = { PATH: fakePath, FAKE_AGY_USAGE_NO_GEMINI_WEEKLY: "1" };
       const supplemented = await checkQuota(direct, partialEnv, undefined, apiUrls, "zh");
       assert.deepEqual(supplemented.windows, [
-        { label: "每周 · Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
+        { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
         ...q.windows.slice(1),
       ]);
       assert.deepEqual(
@@ -313,7 +324,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
       const partialEnv = { PATH: fakePath, FAKE_AGY_USAGE_NO_GEMINI_WEEKLY: "1" };
 
       const fromDaily = await checkQuota(direct, partialEnv, undefined, splitUrls, "zh");
-      assert.deepEqual(fromDaily.windows[0], { label: "每周 · Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" });
+      assert.deepEqual(fromDaily.windows[0], { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" });
       assert.equal(prodApi.asked.length, 0, "production is not queried when daily returns Gemini weekly");
 
       // Daily summary fails (500): do not query production or fabricate a 0% Gemini weekly window.
@@ -328,8 +339,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
       assert.equal(directDailyFailed.state, "ok");
       assert.equal(directDailyFailed.windows.some((w) => w.scope === "gemini" && w.minutes === 10080), false);
       assert.deepEqual(directDailyFailed.windows, [
-        { label: "5 小时 · Gemini", usedPercent: 8, resetsAt: Date.parse(splitGeminiReset), minutes: 300, scope: "gemini" },
-        { label: "5 小时 · Claude / GPT", usedPercent: 10, resetsAt: Date.parse(splitThirdPartyReset), minutes: 300, scope: "3p" },
+        { label: "5 小时 · Gemini", kind: "rolling", group: "Gemini", usedPercent: 8, resetsAt: Date.parse(splitGeminiReset), minutes: 300, scope: "gemini" },
+        { label: "5 小时 · Claude / GPT", kind: "rolling", group: "Claude / GPT", usedPercent: 10, resetsAt: Date.parse(splitThirdPartyReset), minutes: 300, scope: "3p" },
       ]);
       assert.equal(prodApi.asked.length, 0, "direct fallback does not query production when daily summary fails");
 
@@ -337,7 +348,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
       dailySummaryStatus = 200;
       dailyWeekly = false;
       const fromProd = await checkQuota(direct, partialEnv, undefined, splitUrls, "zh");
-      assert.deepEqual(fromProd.windows[0], { label: "每周 · Gemini", usedPercent: 0, resetsAt: Date.parse(prodReset), minutes: 10080, scope: "gemini" });
+      assert.deepEqual(fromProd.windows[0], { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 0, resetsAt: Date.parse(prodReset), minutes: 10080, scope: "gemini" });
       assert.deepEqual(
         prodApi.asked.map(({ url, body, headers }) => [url, body, headers["user-agent"]]),
         [["/v1internal:retrieveUserQuotaSummary", { project: "aicode-consumers" }, "antigravity/cli/1.5.15"]],
@@ -346,6 +357,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
       const directFromProd = await checkQuota(direct, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: splitLocationErr }, undefined, splitUrls, "zh");
       assert.deepEqual(directFromProd.windows.find((w) => w.scope === "gemini" && w.minutes === 10080), {
         label: "每周 · Gemini",
+        kind: "weekly",
+        group: "Gemini",
         usedPercent: 0,
         resetsAt: Date.parse(prodReset),
         minutes: 10080,
@@ -410,6 +423,10 @@ describe("allowances and renewing", { concurrency: true }, () => {
     assert.deepEqual([nq.state, nq.unanswered, nq.detail], ["unavailable", true, "无法连接服务商，请检查此 station 的网络或代理"]);
     const eofQ = await checkQuota(profile, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: "Post https://cloudcode-pa.googleapis.com: unexpected EOF" }, undefined, URLS, "zh");
     assert.equal(eofQ.unanswered, true);
+    for (const msg of ["TypeError: fetch failed", "read ECONNRESET", "socket hang up", "request timed out"]) {
+      const transientQ = await checkQuota(profile, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: msg }, undefined, URLS, "zh");
+      assert.equal(transientQ.unanswered, true, `expected unanswered for ${msg}`);
+    }
     const blockedQ = await checkQuota(profile, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: "Your account has been suspended (typeof check)" }, undefined, URLS, "zh");
     assert.deepEqual([blockedQ.state, blockedQ.unanswered], ["blocked", undefined]);
     // Google holding the account until it is verified: blocked (the pool passes it over), with the page to verify it on,
@@ -504,9 +521,9 @@ describe("allowances and renewing", { concurrency: true }, () => {
       assert.equal(fallbackQ.state, "ok");
       assert.equal(fallbackQ.plan, "Ultra 5x");
       assert.deepEqual(fallbackQ.windows, [
-        { label: "5 小时 · Gemini", usedPercent: 8, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" },
-        { label: "每周 · Claude / GPT", usedPercent: 0, resetsAt: null, minutes: 10080, scope: "3p" },
-        { label: "5 小时 · Claude / GPT", usedPercent: 10, resetsAt: Date.parse(thirdPartyReset), minutes: 300, scope: "3p" },
+        { label: "5 小时 · Gemini", kind: "rolling", group: "Gemini", usedPercent: 8, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" },
+        { label: "每周 · Claude / GPT", kind: "weekly", group: "Claude / GPT", usedPercent: 0, resetsAt: null, minutes: 10080, scope: "3p" },
+        { label: "5 小时 · Claude / GPT", kind: "rolling", group: "Claude / GPT", usedPercent: 10, resetsAt: Date.parse(thirdPartyReset), minutes: 300, scope: "3p" },
       ]);
 
       // Google omits remainingFraction when the model pool is exhausted, but still gives its reset time.
@@ -523,7 +540,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
       const weeklyQ = await checkQuota(direct, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: locationErr }, undefined, { ...URLS, agyQuota: agyApi.base }, "zh");
       assert.deepEqual(weeklyQ.windows, [
         spentQ.windows[0],
-        { label: "每周 · Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
+        { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
         ...spentQ.windows.slice(1),
       ]);
       const weeklyAsked = agyApi.asked.slice(beforeWeekly);
@@ -534,8 +551,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
       dailyHasGeminiFiveHour = true;
       const fullDirectQ = await checkQuota(direct, { PATH: fakePath, FAKE_AGY_USAGE_ERROR: locationErr }, undefined, { ...URLS, agyQuota: agyApi.base }, "zh");
       assert.deepEqual(fullDirectQ.windows, [
-        { label: "每周 · Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
-        { label: "5 小时 · Gemini", usedPercent: 4, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" },
+        { label: "每周 · Gemini", kind: "weekly", group: "Gemini", usedPercent: 32, resetsAt: Date.parse(weeklyReset), minutes: 10080, scope: "gemini" },
+        { label: "5 小时 · Gemini", kind: "rolling", group: "Gemini", usedPercent: 4, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" },
         ...spentQ.windows.slice(1),
       ]);
       dailyHasGeminiFiveHour = false;
@@ -568,7 +585,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
           tab_jump_flash_lite_preview: { quotaInfo: { remainingFraction: 1 } },
         },
       }),
-      [{ label: "5 小时 · Gemini", usedPercent: 25, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" }],
+      [{ label: "5 小时 · Gemini", kind: "rolling", group: "Gemini", usedPercent: 25, resetsAt: Date.parse(geminiReset), minutes: 300, scope: "gemini" }],
     );
 
     // Another error a link is cut in: the link kept whole, which cut short opens a 400.
@@ -626,7 +643,7 @@ describe("allowances and renewing", { concurrency: true }, () => {
       ],
     );
     assert.deepEqual(proAllowance.scoped, [
-      { label: "每周 · Argon", usedPercent: 13, resetsAt: Date.parse("2026-11-23T04:25:54Z"), minutes: 10080, scope: "Argon" },
+      { label: "每周 · Argon", kind: "weekly", group: "Argon", usedPercent: 13, resetsAt: Date.parse("2026-11-23T04:25:54Z"), minutes: 10080, scope: "Argon" },
     ]);
   });
 
@@ -645,8 +662,8 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const quota = await codexUsage(file, { ...URLS, chatgpt: p.base });
     assert.equal(quota!.plan, "pro");
     assert.deepEqual(quota!.windows, [
-      { label: "5 小时", usedPercent: 30, resetsAt: 1_900_000_000_000, minutes: 300 },
-      { label: "每周", usedPercent: 80, resetsAt: 1_900_500_000_000, minutes: 10080 },
+      { label: "5 小时", kind: "rolling", usedPercent: 30, resetsAt: 1_900_000_000_000, minutes: 300 },
+      { label: "每周", kind: "weekly", usedPercent: 80, resetsAt: 1_900_500_000_000, minutes: 10080 },
     ]);
     assert.equal(p.asked[0]!.headers.authorization, "Bearer at");
     assert.equal(p.asked[0]!.headers["chatgpt-account-id"], "acc");
@@ -712,6 +729,14 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const zero = codexQuota({ rateLimits: { credits: { hasCredits: false, unlimited: false, balance: "0" } }, rateLimitResetCredits: { availableCount: 0 } });
     assert.equal(zero.resetCount, 0);
     assert.equal(zero.credits!.balance, "0");
+
+    // Overage / spend-control blocks mark `hasCredits: false` while retaining `balance` for display.
+    const overageCapped = codexQuota({ rateLimits: { credits: { hasCredits: true, unlimited: false, overage_limit_reached: true, balance: "60822.82" } } });
+    assert.deepEqual(overageCapped.credits, { hasCredits: false, unlimited: false, balance: "60822.82" });
+    const spendCapped = codexQuota({ rateLimits: { spendControlReached: true, credits: { hasCredits: true, unlimited: false, balance: "60822.82" } } });
+    assert.equal(spendCapped.credits!.hasCredits, false);
+    const depletedType = codexQuota({ rateLimits: { rateLimitReachedType: "workspace_owner_credits_depleted", credits: { hasCredits: true, unlimited: false, balance: "60822.82" } } });
+    assert.equal(depletedType.credits!.hasCredits, false);
   });
 
   test("available Codex reset credits retain each known expiry", () => {
@@ -795,13 +820,24 @@ describe("allowances and renewing", { concurrency: true }, () => {
 
   test("codex app-server limits and window names", () => {
     const limits = { rateLimits: { primary: { usedPercent: 12.4, windowDurationMins: 300, resetsAt: 1_900_000_000 }, secondary: null } };
-    assert.deepEqual(codexWindows(limits), [{ label: "5 小时", usedPercent: 12, resetsAt: 1_900_000_000_000, minutes: 300 }]);
+    assert.deepEqual(codexWindows(limits), [{ label: "5 小时", kind: "rolling", usedPercent: 12, resetsAt: 1_900_000_000_000, minutes: 300 }]);
+    // (a window of another length says its kind by it; one with none, its key's)
+    assert.deepEqual(
+      codexWindows({ primary: { usedPercent: 1, windowDurationMins: 43_200 }, secondary: { usedPercent: 2 } }).map((w) => [w.label, w.kind, w.minutes]),
+      [["每月", "monthly", 43_200], ["每周", "weekly", 10_080]],
+    );
     assert.equal(codexQuota({ rateLimits: { ...limits.rateLimits, planType: "ultra" } }).plan, "ultra");
     assert.equal(codexQuota(limits).plan, undefined);
     assert.equal(windowLabel(10080, "x"), "每周");
     assert.equal(windowLabel(43200, "x"), "每月");
     assert.equal(windowLabel(2880, "x"), "2 天");
     assert.equal(windowLabel(null, "每周"), "每周");
+    // What a window is, by the same lengths as its label; its fallback where none is known.
+    assert.deepEqual(
+      [300, 360, 1440, 2880, 8640, 10080, 11520, 38880, 43200].map((m) => windowKind(m, "limit")),
+      ["rolling", "rolling", "rolling", "rolling", "weekly", "weekly", "weekly", "monthly", "monthly"],
+    );
+    assert.deepEqual([windowKind(null, "weekly"), windowKind(undefined, "monthly"), windowKind(0, "limit"), windowKind(-5, "trial")], ["weekly", "monthly", "limit", "trial"]);
     assert.equal(at("2026-09-27T00:00:02.500Z"), Date.parse("2026-09-27T00:00:02.500Z"));
   });
 
@@ -1086,5 +1122,392 @@ fi
     } finally {
       await p.close();
     }
+  });
+
+  test("Kiro subscription quota parses live GetUsageLimits response, free trial, bonuses, and auth_kv", () => {
+    const live = parseKiroQuota(
+      {
+        daysUntilReset: 0,
+        limits: [],
+        nextDateReset: 1798761600.0,
+        overageConfiguration: { overageLimit: null, overageStatus: "DISABLED" },
+        subscriptionInfo: { subscriptionTitle: "KIRO STUDENT", type: "Q_DEVELOPER_STANDALONE_STUDENT" },
+        usageBreakdownList: [
+          {
+            bonuses: [],
+            currentUsage: 33,
+            currentUsageWithPrecision: 33.54,
+            freeTrialInfo: null,
+            nextDateReset: 1798761600.0,
+            resourceType: "CREDIT",
+            usageLimit: 1000,
+            usageLimitWithPrecision: 1000.0,
+          },
+        ],
+      },
+      "en",
+    );
+    assert.equal(live.state, "ok");
+    assert.equal(live.plan, "Kiro Student");
+    assert.deepEqual(live.windows, [{ label: "每月", kind: "monthly", usedPercent: 3, resetsAt: 1798761600000, minutes: 30 * 24 * 60 }]);
+    assert.deepEqual(live.credits, { hasCredits: true, unlimited: false, balance: "966.46 / 1000" });
+
+    // Free tier with active free trial + active bonus + overage enabled when credits exhausted.
+    const trial = parseKiroQuota(
+      {
+        overageConfiguration: { overageStatus: "ENABLED" },
+        subscriptionInfo: { subscriptionTitle: "KIRO FREE" },
+        usageBreakdownList: [
+          {
+            resourceType: "CREDIT",
+            usageLimit: 0,
+            currentUsage: 0,
+            freeTrialInfo: {
+              freeTrialStatus: "ACTIVE",
+              usageLimitWithPrecision: 500.0,
+              currentUsageWithPrecision: 500.0,
+              freeTrialExpiry: 1799999999.0,
+            },
+            bonuses: [
+              { status: "ACTIVE", usageLimit: 100, currentUsage: 100 },
+              { status: "EXPIRED", usageLimit: 999, currentUsage: 0 },
+            ],
+          },
+        ],
+      },
+      "en",
+    );
+    assert.equal(trial.state, "ok");
+    assert.equal(trial.plan, "Kiro Free");
+    assert.deepEqual(trial.windows, [{ label: "试用", kind: "trial", usedPercent: 100, resetsAt: 1799999999000 }]);
+    assert.deepEqual(trial.credits, { hasCredits: true, unlimited: false, balance: "0 / 600" });
+
+    // OIDC token pulls profile ARN from state['api.codewhisperer.profile'] and region from ARN/device-registration.
+    const oidc = kiroAuthFromKv(
+      [
+        ["kirocli:odic:token", JSON.stringify({ access_token: "oidc-tok" })],
+        ["kirocli:odic:device-registration", JSON.stringify({ region: "eu-central-1" })],
+      ],
+      JSON.stringify({ arn: "arn:aws:codewhisperer:eu-central-1:111122223333:profile/TEST" }),
+    );
+    assert.deepEqual(oidc, {
+      accessToken: "oidc-tok",
+      expiresAt: null,
+      region: "eu-central-1",
+      profileArn: "arn:aws:codewhisperer:eu-central-1:111122223333:profile/TEST",
+    });
+    assert.equal(kiroAuthFromKv([["kirocli:social:token", "{broken"]]), null);
+  });
+
+  test("Kiro subscription checkQuota reads SQLite read-only, refreshes via kiro-cli on 401/expiry, handles refusals, and respects legacy macOS fallback", async (t) => {
+    const dir = temp("kiro-quota");
+    const makeKiroDb = (dbPath: string, token: string, expiresAt: string, profileArn = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK") => {
+      mkdirSync(join(dbPath, ".."), { recursive: true });
+      const db = new DatabaseSync(dbPath);
+      db.exec("CREATE TABLE IF NOT EXISTS auth_kv (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value BLOB);");
+      db.prepare("INSERT OR REPLACE INTO auth_kv (key, value) VALUES (?, ?)").run(
+        "kirocli:social:token",
+        JSON.stringify({ access_token: token, expires_at: expiresAt, profile_arn: profileArn }),
+      );
+      db.prepare("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)").run(
+        "api.codewhisperer.profile",
+        Buffer.from(JSON.stringify({ arn: profileArn }), "utf8"),
+      );
+      db.close();
+    };
+
+    const okBody = {
+      daysUntilReset: 0,
+      nextDateReset: 1798761600.0,
+      overageConfiguration: { overageStatus: "DISABLED" },
+      subscriptionInfo: { subscriptionTitle: "KIRO STUDENT" },
+      usageBreakdownList: [
+        { resourceType: "CREDIT", usageLimitWithPrecision: 1000.0, currentUsageWithPrecision: 33.54, nextDateReset: 1798761600.0, bonuses: [] },
+      ],
+    };
+    let handler: (auth: string | undefined) => { status: number; body: unknown } = () => ({ status: 200, body: okBody });
+    const p = await provider((req) => handler(req.headers.authorization as string | undefined));
+    t.after(p.close);
+    const urls = { ...URLS, kiroApi: p.base };
+
+    // 1. Happy path through checkQuota() with isolated profile DB.
+    const home = join(dir, "homes", "k1");
+    const dbPath = join(kiroData(home), "kiro-cli", "data.sqlite3");
+    const farFuture = "2099-01-01T00:00:00Z";
+    makeKiroDb(dbPath, "tok-valid", farFuture);
+    const profile = hubConfig({ profiles: [{ id: "k1", runtime: "kiro", home, access: { kind: "subscription" } }] }, dir).profiles[0]!;
+    const ok = await checkQuota(profile, { HOME: join(dir, "real-home") }, undefined, urls, "en");
+    assert.equal(ok.state, "ok");
+    assert.equal(ok.plan, "Kiro Student");
+    assert.equal(ok.credits?.balance, "966.46 / 1000");
+    assert.equal(p.asked.at(-1)!.method, "GET");
+    assert.equal(p.asked.at(-1)!.headers.authorization, "Bearer tok-valid");
+    assert.ok(p.asked.at(-1)!.url.startsWith("/getUsageLimits?origin=AI_EDITOR&resourceType=CREDIT&isEmailRequired=true&profileArn="));
+
+    // 2. HTTP 401 triggers one refresh via `kiro-cli whoami --format json`, re-reads SQLite, and succeeds.
+    const fakeCli = join(dir, "fake-kiro-cli");
+    script(
+      fakeCli,
+      `#!/usr/bin/env node\nconst { DatabaseSync } = require("node:sqlite");\nconst path = require("node:path");\nconst dbPath = path.join(process.env.KIRO_DATA_DIR, "data.sqlite3");\nconst db = new DatabaseSync(dbPath);\ndb.prepare("UPDATE auth_kv SET value = ? WHERE key = 'kirocli:social:token'").run(JSON.stringify({ access_token: "tok-refreshed", expires_at: ${JSON.stringify(farFuture)}, profile_arn: "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK" }));\ndb.close();\nprocess.stdout.write(JSON.stringify({ email: "user@example.com" }) + "\\n");\n`,
+    );
+    makeKiroDb(dbPath, "tok-stale", farFuture);
+    p.asked.length = 0;
+    handler = (auth) => (auth === "Bearer tok-refreshed" ? { status: 200, body: okBody } : { status: 401, body: { message: "Token expired" } });
+    const refreshed = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(refreshed.state, "ok");
+    assert.deepEqual(p.asked.map((r) => r.headers.authorization), ["Bearer tok-stale", "Bearer tok-refreshed"]);
+    assert.equal(JSON.parse(readFileSync(kiroAccountFile(home), "utf8")).email, "user@example.com");
+
+    // 3. Refused (403 suspended) -> blocked; 429 -> unanswered; missing DB -> signedOut.
+    handler = () => ({ status: 403, body: { message: "Your account has been suspended" } });
+    assert.equal((await kiroQuota(profile, { HOME: join(dir, "real-home") }, urls, "en", { command: fakeCli, os: "linux" })).state, "blocked");
+    handler = () => ({ status: 429, body: { message: "Too many requests" } });
+    const throttled = await kiroQuota(profile, { HOME: join(dir, "real-home") }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(throttled.state, "unavailable");
+    assert.equal(throttled.unanswered, true);
+    const missingProfile = hubConfig({ profiles: [{ id: "empty", runtime: "kiro", home: join(dir, "homes", "empty"), access: { kind: "subscription" } }] }, dir).profiles[0]!;
+    const signedOut = await kiroQuota(missingProfile, { HOME: join(dir, "real-home") }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(signedOut.state, "unavailable");
+    assert.equal(signedOut.signedOut, true);
+
+    // 4. Legacy macOS profile (has account.json, no mac-home, no isolated DB) reads shared macOS DB; empty macOS profile does not leak it.
+    const realHome = join(dir, "mac-user-home");
+    makeKiroDb(join(realHome, "Library", "Application Support", "kiro-cli", "data.sqlite3"), "tok-mac-shared", farFuture);
+    const legacyHome = join(dir, "homes", "mac-legacy");
+    mkdirSync(join(legacyHome, "kiro"), { recursive: true });
+    writeFileSync(kiroAccountFile(legacyHome), JSON.stringify({ email: "legacy@gmail.com", method: "google" }));
+    const legacyProfile = hubConfig({ profiles: [{ id: "mac-legacy", runtime: "kiro", home: legacyHome, access: { kind: "subscription" } }] }, dir).profiles[0]!;
+    handler = (auth) => (auth === "Bearer tok-mac-shared" ? { status: 200, body: okBody } : { status: 401, body: {} });
+    const macLegacyRes = await kiroQuota(legacyProfile, { HOME: realHome }, urls, "en", { os: "macos", command: fakeCli });
+    assert.equal(macLegacyRes.state, "ok");
+    const macEmptyRes = await kiroQuota(missingProfile, { HOME: realHome }, urls, "en", { os: "macos", command: fakeCli });
+    assert.equal(macEmptyRes.signedOut, true);
+
+    // 5. Active bonuses with baseLimit == 0 and no active trial return ok with a bonus window (never unavailable).
+    const bonusOnly = parseKiroQuota(
+      {
+        subscriptionInfo: { subscriptionTitle: "KIRO FREE" },
+        usageBreakdownList: [
+          {
+            resourceType: "CREDIT",
+            usageLimit: 0,
+            currentUsage: 0,
+            bonuses: [
+              { status: "ACTIVE", usageLimit: 100, currentUsage: 25, expiresAt: 1799999999.0 },
+              { status: "EXPIRED", usageLimit: 500, currentUsage: 0, expiresAt: 1700000000.0 },
+            ],
+          },
+        ],
+      },
+      "en",
+    );
+    assert.equal(bonusOnly.state, "ok");
+    assert.deepEqual(bonusOnly.windows, [{ label: "赠送", kind: "bonus", usedPercent: 25, resetsAt: 1799999999000 }]);
+    assert.deepEqual(bonusOnly.credits, { hasCredits: true, unlimited: false, balance: "75 / 100" });
+
+    // 6. Pre-refresh when token expires within 60s rotates before the first HTTP request.
+    const nowMs = 1_800_000_000_000;
+    const expiringSoon = new Date(nowMs + 30_000).toISOString();
+    makeKiroDb(dbPath, "tok-expiring", expiringSoon);
+    p.asked.length = 0;
+    handler = (auth) => (auth === "Bearer tok-refreshed" ? { status: 200, body: okBody } : { status: 401, body: { message: "Token expired" } });
+    const preRefreshed = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: fakeCli, os: "linux", now: () => nowMs });
+    assert.equal(preRefreshed.state, "ok");
+    assert.deepEqual(p.asked.map((r) => r.headers.authorization), ["Bearer tok-refreshed"]);
+
+    // 7. Token-rejected 403 triggers refresh; if the refreshed token also receives a token-rejected 403 (or after pre-refresh),
+    // it reports signedOut (never blocked).
+    makeKiroDb(dbPath, "tok-stale-403", farFuture);
+    p.asked.length = 0;
+    handler = (auth) => (auth === "Bearer tok-refreshed" ? { status: 200, body: okBody } : { status: 403, body: { message: "Bearer token expired" } });
+    const okAfter403 = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(okAfter403.state, "ok");
+    assert.deepEqual(p.asked.map((r) => r.headers.authorization), ["Bearer tok-stale-403", "Bearer tok-refreshed"]);
+
+    makeKiroDb(dbPath, "tok-stale-403-twice", farFuture);
+    p.asked.length = 0;
+    handler = () => ({ status: 403, body: { message: "Invalid bearer token" } });
+    const twice403 = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(twice403.state, "unavailable");
+    assert.equal(twice403.signedOut, true);
+    assert.equal(twice403.unanswered, undefined);
+
+    makeKiroDb(dbPath, "tok-pre-403", expiringSoon);
+    const pre403 = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: fakeCli, os: "linux", now: () => nowMs });
+    assert.equal(pre403.state, "unavailable");
+    assert.equal(pre403.signedOut, true);
+
+    // 8. Refresh that times out or fails transiently returns unanswered (preserving cached quota); refresh that exits 0 without rotating returns signedOut.
+    const slowCli = join(dir, "slow-kiro-cli");
+    script(slowCli, "#!/usr/bin/env node\nsetTimeout(() => {}, 10000);\n");
+    makeKiroDb(dbPath, "tok-timeout", farFuture);
+    handler = () => ({ status: 401, body: { message: "Token expired" } });
+    const timedOut = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: slowCli, os: "linux", refreshTimeoutMs: 120 });
+    assert.equal(timedOut.state, "unavailable");
+    assert.equal(timedOut.unanswered, true);
+    assert.equal(timedOut.signedOut, undefined);
+
+    const noopCli = join(dir, "noop-kiro-cli");
+    script(noopCli, "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ email: 'user@example.com' }) + '\\n');\n");
+    makeKiroDb(dbPath, "tok-unrotated", farFuture);
+    const unrotated = await kiroQuota(profile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", { command: noopCli, os: "linux" });
+    assert.equal(unrotated.state, "unavailable");
+    assert.equal(unrotated.signedOut, true);
+    assert.equal(unrotated.unanswered, undefined);
+
+    // 9. Corrupt / busy SQLite DB reports unanswered (never signedOut), whereas an empty auth_kv table reports signedOut.
+    const corruptHome = join(dir, "homes", "corrupt-db");
+    const corruptDbPath = join(kiroData(corruptHome), "kiro-cli", "data.sqlite3");
+    mkdirSync(join(kiroData(corruptHome), "kiro-cli"), { recursive: true });
+    writeFileSync(corruptDbPath, "not-a-valid-sqlite-database");
+    const corruptProfile = hubConfig({ profiles: [{ id: "corrupt", runtime: "kiro", home: corruptHome, access: { kind: "subscription" } }] }, dir).profiles[0]!;
+    const corruptRes = await kiroQuota(corruptProfile, { HOME: join(dir, "real-home") }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(corruptRes.state, "unavailable");
+    assert.equal(corruptRes.unanswered, true);
+    assert.equal(corruptRes.signedOut, undefined);
+
+    const emptyKvHome = join(dir, "homes", "empty-kv");
+    const emptyKvDb = join(kiroData(emptyKvHome), "kiro-cli", "data.sqlite3");
+    mkdirSync(join(kiroData(emptyKvHome), "kiro-cli"), { recursive: true });
+    const edb = new DatabaseSync(emptyKvDb);
+    edb.exec("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)");
+    edb.close();
+    const emptyKvProfile = hubConfig({ profiles: [{ id: "empty-kv", runtime: "kiro", home: emptyKvHome, access: { kind: "subscription" } }] }, dir).profiles[0]!;
+    const emptyKvRes = await kiroQuota(emptyKvProfile, { HOME: join(dir, "real-home") }, urls, "en", { command: fakeCli, os: "linux" });
+    assert.equal(emptyKvRes.state, "unavailable");
+    assert.equal(emptyKvRes.signedOut, true);
+    assert.equal(emptyKvRes.unanswered, undefined);
+
+    // 10. Explicit profile.env.HOME on macOS reads `<explicitHome>/Library/Application Support/kiro-cli/data.sqlite3`
+    // and forwards HOME=<explicitHome> to kiro-cli on refresh (never falling back to profile.home's isolated DB).
+    const explicitProfileHome = join(dir, "homes", "mac-explicit");
+    const explicitHome = join(dir, "custom-mac-home");
+    const explicitDb = join(explicitHome, "Library", "Application Support", "kiro-cli", "data.sqlite3");
+    const macExplicitCli = join(dir, "mac-explicit-kiro-cli");
+    const seenHomeFile = join(dir, "mac-explicit-seen-home.txt");
+    script(
+      macExplicitCli,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+writeFileSync(${JSON.stringify(seenHomeFile)}, process.env.HOME ?? "");
+const db = new DatabaseSync(join(process.env.HOME, "Library", "Application Support", "kiro-cli", "data.sqlite3"));
+db.prepare("INSERT OR REPLACE INTO auth_kv (key, value) VALUES (?, ?)").run(
+  "kirocli:social:token",
+  JSON.stringify({ access_token: "tok-explicit-fresh", expires_at: ${JSON.stringify(farFuture)}, profile_arn: "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK" }),
+);
+db.close();
+process.stdout.write(JSON.stringify({ email: "explicit@example.com" }) + "\\n");
+`,
+    );
+    makeKiroDb(explicitDb, "tok-explicit-stale", new Date(nowMs - 60_000).toISOString());
+    makeKiroDb(join(kiroData(explicitProfileHome), "kiro-cli", "data.sqlite3"), "tok-wrong-isolated", farFuture);
+    const explicitProfile = hubConfig(
+      { profiles: [{ id: "mac-explicit", runtime: "kiro", home: explicitProfileHome, env: { HOME: explicitHome }, access: { kind: "subscription" } }] },
+      dir,
+    ).profiles[0]!;
+    handler = (auth) =>
+      auth === "Bearer tok-explicit-fresh"
+        ? { status: 200, body: okBody }
+        : { status: 401, body: { message: "Token expired" } };
+    const explicitRes = await kiroQuota(explicitProfile, { HOME: join(dir, "real-home"), PATH: process.env.PATH ?? "" }, urls, "en", {
+      command: macExplicitCli,
+      os: "macos",
+      now: () => nowMs,
+    });
+    assert.equal(explicitRes.state, "ok");
+    assert.equal(readFileSync(seenHomeFile, "utf8"), explicitHome);
+    // Missing DB under explicit HOME reports signedOut even when profile.home has an isolated DB.
+    const emptyExplicitHome = join(dir, "empty-explicit-mac-home");
+    mkdirSync(emptyExplicitHome, { recursive: true });
+    const missingExplicitProfile = hubConfig(
+      { profiles: [{ id: "mac-explicit-miss", runtime: "kiro", home: explicitProfileHome, env: { HOME: emptyExplicitHome }, access: { kind: "subscription" } }] },
+      dir,
+    ).profiles[0]!;
+    const missRes = await kiroQuota(missingExplicitProfile, { HOME: join(dir, "real-home") }, urls, "en", { command: macExplicitCli, os: "macos" });
+    assert.equal(missRes.state, "unavailable");
+    assert.equal(missRes.signedOut, true);
+  });
+});
+
+describe("what each window is and whose, beside its label for cores from before", () => {
+  test("an Antigravity bucket says its kind by its window and its group where its label names one; one in its own words neither", () => {
+    const { windows, scoped } = agyAllowance({
+      groups: [
+        { displayName: "Gemini Models", buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5 }, { bucketId: "gemini-daily", remainingFraction: 1 }] },
+        { displayName: "Claude / GPT", buckets: [{ bucketId: "3p-monthly", remainingFraction: 0.25 }] },
+        { displayName: "Gemini 4 Argon", buckets: [{ bucketId: "gemini-argon-wtu-weekly", window: "weekly", remainingFraction: 0.9 }] },
+      ],
+    });
+    assert.deepEqual(windows.map((w) => [w.label, w.kind, w.group, w.minutes, w.scope]), [
+      ["5 小时 · Gemini", "rolling", "Gemini", 300, "gemini"],
+      ["1 天 · Gemini", "rolling", "Gemini", 1440, "gemini"],
+      ["每月 · Claude / GPT", "monthly", "Claude / GPT", 43_200, "3p"],
+    ]);
+    assert.deepEqual(scoped.map((w) => [w.label, w.kind, w.group, w.scope]), [["每周 · Argon", "weekly", "Argon", "Argon"]]);
+    // One group, unnamed: no group; a window in the provider's own words no kind, one in none a plain limit.
+    const own = agyAllowance({ groups: [{ buckets: [{ window: "per request", remainingFraction: 1 }, { remainingFraction: 0.5 }] }] });
+    assert.deepEqual(own.windows, [
+      { label: "per request", usedPercent: 0, resetsAt: null, minutes: null },
+      { label: "限额", kind: "limit", usedPercent: 50, resetsAt: null, minutes: null },
+    ]);
+    // The models' 5-hour pools: each a few hours' of its pool.
+    const pools = agyModelWindows({ models: { "gemini-3.5-pro": { quotaInfo: { remainingFraction: 0.6 } }, "claude-opus-5-5": { quotaInfo: { remainingFraction: 0.25 } } } });
+    assert.deepEqual(pools.map((w) => [w.label, w.kind, w.group, w.minutes, w.scope]), [
+      ["5 小时 · Gemini", "rolling", "Gemini", 300, "gemini"],
+      ["5 小时 · Claude / GPT", "rolling", "Claude / GPT", 300, "3p"],
+    ]);
+  });
+
+  test("Kimi's windows say their kind by their length, else a limit's or the week's", () => {
+    const windows = kimiWindows({
+      limits: [{ window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: 100, used: 10 } }, { detail: { limit: 10, used: 1 } }],
+      usage: { limit: 100, used: 25 },
+    });
+    assert.deepEqual(windows.map((w) => [w.label, w.kind, w.minutes]), [["5 小时", "rolling", 300], ["限额", "limit", null], ["每周", "weekly", 10_080]]);
+  });
+
+  test("Grok's billing period says its kind by its length, else by its type", () => {
+    const month = grokQuotaOf({ config: { creditUsagePercent: 12, currentPeriod: { type: "BILLING_PERIOD_TYPE_MONTHLY" } } }, "en");
+    assert.deepEqual(month.windows.map((w) => [w.label, w.kind, w.minutes]), [["每月", "monthly", 43_200]]);
+    const week = grokQuotaOf({ config: { creditUsagePercent: 3, currentPeriod: { type: "BILLING_PERIOD_TYPE_WEEKLY" } } }, "en");
+    assert.deepEqual(week.windows.map((w) => [w.label, w.kind, w.minutes]), [["每周", "weekly", 10_080]]);
+    const neither = grokQuotaOf({ config: { creditUsagePercent: 3, currentPeriod: {} } }, "en");
+    assert.deepEqual(neither.windows.map((w) => [w.label, w.kind, w.minutes]), [["每月", "monthly", null]]);
+  });
+
+  test("Copilot's premium interactions report kind premium and plan/credits without failing when absent", () => {
+    const body = {
+      copilot_plan: "individual_pro",
+      quota_reset_date: "2027-01-31",
+      quota_snapshots: { premium_interactions: { percent_remaining: 72, quota_remaining: 216, entitlement: 300, unlimited: false } },
+    };
+    const zh = copilotQuotaOf(body, "zh");
+    assert.equal(zh.state, "ok");
+    assert.equal(zh.plan, "Copilot Pro");
+    assert.deepEqual(zh.credits, { hasCredits: true, unlimited: false, balance: "216 / 300" });
+    assert.deepEqual(zh.windows.map((w) => [w.label, w.kind, w.usedPercent]), [["高级请求", "premium", 28]]);
+    const en = copilotQuotaOf(body, "en");
+    assert.deepEqual(en.windows.map((w) => [w.label, w.kind, w.usedPercent]), [["Premium requests", "premium", 28]]);
+    assert.equal(copilotQuotaOf({ quota_snapshots: {} }, "en").state, "unsupported");
+  });
+
+  test("Copilot's additional budget keeps a used-up premium window usable; without it the window stops the profile", () => {
+    const spent = { percent_remaining: 0, quota_remaining: 0, entitlement: 300, unlimited: false };
+    const on = copilotQuotaOf({ quota_snapshots: { premium_interactions: { ...spent, overage_permitted: true, overage_count: 12 } } }, "en");
+    assert.deepEqual(on.credits, { hasCredits: true, unlimited: false, balance: "0 / 300", overage: true });
+    assert.deepEqual(on.windows.map((w) => w.usedPercent), [100]);
+    assert.equal(overageCredits(on), true);
+    const off = copilotQuotaOf({ quota_snapshots: { premium_interactions: { ...spent, overage_permitted: false } } }, "en");
+    assert.deepEqual(off.credits, { hasCredits: false, unlimited: false, balance: "0 / 300" });
+    assert.equal(overageCredits(off), false);
+  });
+
+  test("going past the included requests on an additional budget is told as that, never as credits remaining", () => {
+    assert.equal(formatOverageCreditsNotice("en", "Copilot", { unlimited: false, balance: "0 / 300", overage: true }), tr("en", "station.notice.overageBudget", { profile: "Copilot" }));
+    assert.equal(formatOverageCreditsNotice("zh", "Copilot", { unlimited: false, balance: null, overage: true }), "账号「Copilot」月度额度已用完，开始使用额外预算");
+    assert.equal(formatOverageCreditsNotice("en", "Codex", { unlimited: true, balance: null, overage: true }), tr("en", "station.notice.overageCreditsUnlimited", { profile: "Codex" }));
+    assert.match(formatOverageCreditsNotice("en", "Codex", { unlimited: false, balance: "12.5" }), /12\.5/);
   });
 });

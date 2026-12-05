@@ -1,0 +1,197 @@
+import "base_codec"
+import "builders_core"
+import "builders_usage"
+import "host_native"
+import "host_runtime"
+import "host_shim"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+import "station_store"
+
+// The counter runs one asynchronous shell call at a time. Sessions remains the
+// only reader of native completions, including when the counter reads zstd.
+let usage_shell_id : Int64 = -9223372036854775807L
+
+struct UsageCompletion { error : String; json : String; bytes : Option[String] }
+
+struct UsageCounter {
+  pending : Mutex[Map[String,Int64]]
+  flushed : Mutex[Map[String,Int64]]
+  failed : Mutex[Map[String,Int64]]
+  seq : AtomicInt
+  wake : Channel[Bool]
+  done : Channel[UsageCompletion]
+}
+
+fn UsageCounter::new() -> UsageCounter {
+  UsageCounter::{pending:Mutex::new(Map::new()),flushed:Mutex::new(Map::new()),failed:Mutex::new(Map::new()),seq:AtomicInt::new(0),wake:Channel::new(1),done:Channel::new(1)}
+}
+
+fn UsageCounter::changed_seq(self : UsageCounter,key : String) -> Int64 {
+  let gen = (self.seq.fetch_add(1) + 1).to_int64()
+  let pending = self.pending.lock()
+  let notify = pending.length() == 0
+  pending.set(key,gen)
+  self.pending.unlock()
+  if notify { let _ = self.wake.send(true) }
+  gen
+}
+
+fn UsageCounter::changed(self : UsageCounter,key : String) -> Unit {
+  let _ = self.changed_seq(key)
+}
+
+fn UsageCounter::flushed_at(self : UsageCounter,key : String) -> Int64 {
+  let m = self.flushed.lock()
+  let v = m.get(key).unwrap_or(0L)
+  self.flushed.unlock()
+  v
+}
+
+fn UsageCounter::failed_at(self : UsageCounter,key : String) -> Int64 {
+  let m = self.failed.lock()
+  let v = m.get(key).unwrap_or(0L)
+  self.failed.unlock()
+  v
+}
+
+fn UsageCounter::mark_flushed(self : UsageCounter,batch : Array[(String,Int64)]) -> Unit {
+  if batch.length() == 0 { return }
+  let m = self.flushed.lock()
+  for it in batch {
+    let (k, gen) = it
+    let cur = m.get(k).unwrap_or(0L)
+    if gen > cur { m.set(k, gen) }
+  }
+  self.flushed.unlock()
+  wake()
+}
+
+fn UsageCounter::mark_failed(self : UsageCounter,batch : Array[(String,Int64)]) -> Unit {
+  if batch.length() == 0 { return }
+  let m = self.failed.lock()
+  for it in batch {
+    let (k, gen) = it
+    let cur = m.get(k).unwrap_or(0L)
+    if gen > cur { m.set(k, gen) }
+  }
+  self.failed.unlock()
+  wake()
+}
+
+fn counter_schema(db : sql_db::Db,now : Int64) -> Result[Unit,sql_db::SqlError] {
+  if db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_counter'",[])?.is_some() &&
+  station_store::has_column(db,"usage_files","speed")? && station_store::has_column(db,"usage_files","counter_cutoff")? && station_store::has_column(db,"usage_files","counter_anchor")? { return Ok(()) }
+  db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    t.exec("CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK(id=1),since INTEGER NOT NULL,through INTEGER NOT NULL)")?
+    let _ = t.run("INSERT OR IGNORE INTO usage_counter VALUES(1,?1,?1)",[base_codec::json_int64(now)])?
+    for col in [("counter_cutoff","INTEGER"),("counter_anchor","TEXT"),("speed","TEXT")] {
+      let (name,kind) = col
+      let _ = station_store::add_column_if_missing(t,"usage_files",name,kind)?
+    }
+    Ok(())
+  })
+}
+
+fn count_number(r : Map[String,base_codec::Json],k : String) -> Double {
+  match sql_db::row_val(r,k) { Num(n,_) => n; _ => 0.0 }
+}
+
+fn save_count(t : sql_db::Db,state : readops_core::ReaderState,key : String) -> Result[Unit,sql_db::SqlError] {
+  let session = base_codec::json_str(key)
+  let rows = t.all("SELECT * FROM usage_totals WHERE session=?1",[session])?
+  if rows.length() == 0 { return Ok(()) }
+  let none = base_codec::json_null()
+  let mut calls = 0.0
+  let mut input = 0.0
+  let mut cached = 0.0
+  let mut output = 0.0
+  let mut cost = 0.0
+  let mut unpriced = 0.0
+  let prices : Map[String,Option[readops_local::Price]] = Map::new()
+  for r in rows {
+    let g = readops_local::Group::{day:"",session:session,thread:none,person:none,profile:none,runtime:sql_db::row_val(r,"runtime"),model:sql_db::row_val(r,"model"),fast:count_number(r,"fast")!=0.0,calls:count_number(r,"calls"),input:count_number(r,"input"),cache_read:count_number(r,"cache_read"),cache_write:count_number(r,"cache_write"),cache_write_long:count_number(r,"cache_write_long"),output:count_number(r,"output")}
+    calls += g.calls
+    input += g.input + g.cache_read + g.cache_write + g.cache_write_long
+    cached += g.cache_read
+    output += g.output
+    match readops_local::cost_cached(state,prices,g) { Num(n,_) => cost += n; _ => unpriced += g.calls }
+  }
+  // Preserve context and cache metadata installed by the conversation owner.
+  let _ = t.run("INSERT INTO session_usage(session,usage) VALUES(?1,json_object('model',NULL,'contextWindow',NULL,'modelCalls',?2,'inputTokens',?3,'cachedTokens',?4,'outputTokens',?5,'cost',?6,'unpricedCalls',?7)) ON CONFLICT(session) DO UPDATE SET usage=json_set(session_usage.usage,'$.modelCalls',?2,'$.inputTokens',?3,'$.cachedTokens',?4,'$.outputTokens',?5,'$.cost',?6,'$.unpricedCalls',?7)",[session,base_codec::json_num(calls),base_codec::json_num(input),base_codec::json_num(cached),base_codec::json_num(output),base_codec::json_num(cost),base_codec::json_num(unpriced)])?
+  Ok(())
+}
+
+fn UsageCounter::serve(self : UsageCounter,w : World,data : String,started : Int64,stop : host_runtime::CancelToken) -> Unit {
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => { io_eprintln(w,e.message); return } }
+  let client = builders_core::ShellClient::new(routed=Some(fn(op : String,raw : String,payload : Option[Bytes]) -> Result[host_shim::ShellDone,builders_core::ShellError] {
+    if host_runtime::cancelled(stop) { return Err(builders_core::shell_error("station stopping")) }
+    host_shim::shell_call(usage_shell_id,op,raw,payload)
+    match self.done.recv() { Some(d) => Ok(host_shim::ShellDone::{id:usage_shell_id,error:d.error,json:d.json,bytes:match d.bytes { Some(b) => base_codec::base64_decode(b); None => None }}); None => Err(builders_core::shell_error("station stopping")) }
+  }))
+  let counter = builders_usage::Counter::new(client,db,"/")
+  let state = readops_core::ReaderState::new(client,"/")
+  while self.wake.recv().is_some() && !host_runtime::cancelled(stop) {
+    let pending = self.pending.lock()
+    let keys = pending.keys()
+    let batch : Array[(String,Int64)] = []
+    for k in keys {
+      batch.push((k, pending[k]))
+      let _ = pending.remove(k)
+    }
+    self.pending.unlock()
+    match counter_schema(db,started) { Err(e) => { io_eprintln(w,e.message); self.mark_failed(batch); continue }; Ok(_) => () }
+    let homes : Array[base_codec::Json] = []
+    match disk_json(w,data + "/config.json") { Ok(cfg) => match prop(cfg,"profiles") {
+      Arr(ps) => { for p in ps { let h = field(p,"home"); if h != "" { homes.push(base_codec::json_str(if h.starts_with("/") { h } else { data + "/" + h })) } } }
+      _ => ()
+    }; _ => () }
+    let fields = [("dataDir",base_codec::json_str(data)),("started",base_codec::json_int64(clock_now_ms(w))),("homes",base_codec::json_arr(homes))]
+    let only : Array[base_codec::Json] = []
+    if !keys.contains("") { for k in keys { only.push(base_codec::json_str(k)) }; fields.push(("only",base_codec::json_arr(only))) }
+    match counter.read(base_codec::json_obj(fields)) {
+      Err(e) => {
+        io_eprintln(w,"usage counter: " + e)
+        self.mark_failed(batch)
+      }
+      Ok(answer) => {
+        let counted = string_items(prop(answer,"sessions"))
+        for k in keys { if k != "" && !counted.contains(k) { counted.push(k) } }
+        let save_err : Map[String,Bool] = Map::new()
+        for k in counted {
+          match db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] { save_count(t,state,k) }) {
+            Err(e) => { io_eprintln(w,e.message); save_err.set(k, true) }
+            Ok(_) => ()
+          }
+        }
+        let ok_batch : Array[(String,Int64)] = []
+        let err_batch : Array[(String,Int64)] = []
+        for it in batch {
+          if save_err.contains(it.0) { err_batch.push(it) } else { ok_batch.push(it) }
+        }
+        self.mark_flushed(ok_batch)
+        self.mark_failed(err_batch)
+      }
+    }
+  }
+  db.close()
+}
+
+// A chat's usage said again by its calls (handover.ts `#usageOf`): calls of it put in apart from its turns (a page of
+// them handed here after the chat), counted on the station's shell the way the counter counts them.
+pub fn recount_session_usage(w : World, data : String, key : String) -> Result[Unit,String] {
+  if !host_native::acquire_shell(data + "/shell") { return Err("this station's shell is not available") }
+  let r = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) {
+    Ok(db) => {
+      let state = readops_core::ReaderState::new(builders_core::ShellClient::new(),"/")
+      let saved = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] { save_count(t,state,key) })
+      db.close()
+      match saved { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+    }
+    Err(e) => Err(e.message)
+  }
+  host_native::release_shell()
+  let _ = w
+  r
+}

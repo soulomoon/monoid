@@ -130,7 +130,7 @@ const WANT: string[] = [
   "chats | team:all | team:all | accounts own:solo@A,connects team@A |  | here | ",
   "jobs | cl:C1:1.1#dev | dev (npm run dev) | chats cl:C1:1.1 |  | here | ",
   "jobs | chat:c-0002#watch | watch (tsc -w) | chats chat:c-0001 |  | here | ",
-  "connects | cl@A | cl | chats cl:C1:1.1,chats cl:C1:1.2,chats cl:C1:1.4,chats cl:C1:1.5,chats cl:C1:1.9,chats cl:C1:2.0,chats cl:C1:2.1,chats cl:C1:3.1,chats cl:C1:3.2,chats cl:C1:3.3,chats cl:C1:3.4,chats cl:C1:3.5 |  | here | ",
+  "connects | cl@A | cl | chats cl:C1:1.1,chats cl:C1:1.2,chats cl:C1:1.4,chats cl:C1:1.5,chats cl:C1:1.9,chats cl:C1:3.1,chats cl:C1:3.2,chats cl:C1:3.3,chats cl:C1:3.4,chats cl:C1:3.5 |  | here | ",
   "connects | gpt@A | gpt | chats gpt:C1:1.3 |  | here | ",
   "connects | team@A | team |  |  | here | chats team:all",
   "connects | cm@A | cm | chats cm:C9:1.7 |  | here | ",

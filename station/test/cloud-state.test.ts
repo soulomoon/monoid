@@ -1,13 +1,62 @@
 // The station's place with still.fail cloud (src/cloud/state.ts) as kept in memory and in <data>/mesh/cloud.json.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Cloud, readState, writeState } from "../src/cloud/state.ts";
+import { Cloud, readState, writeState, type CloudState } from "../src/cloud/state.ts";
 import { applyState } from "../src/cloud/presence.ts";
 import { member } from "../src/mesh/peer.ts";
 import { setStationLang } from "../src/ops/i18n.ts";
+
+const enrolled: CloudState = {
+  origin: "https://app.still.fail", station: "a".repeat(64), workspace: "w", workspace_name: "Team", name: "s0",
+  relay_url: "", relay_urls: [], grant_keys: { keys: [] }, peers: [], revocations: [],
+};
+const hub = { url: "https://hub.example.com", workspaces: ["w"] };
+
+test("cloud.json round-trips Hub settings and drops invalid Hub settings", (t) => {
+  const data = mkdtempSync(join(tmpdir(), "cloud-hub-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const file = join(data, "mesh", "cloud.json");
+
+  writeState(data, { ...enrolled, hub });
+  assert.deepEqual(readState(data), { ...enrolled, hub });
+
+  writeState(data, { ...enrolled, hub: { ...hub, workspaces: [] } });
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(file, "utf8")), "hub"), false);
+
+  writeFileSync(file, JSON.stringify({ ...enrolled, hub: { ...hub, workspaces: [" ", null] } }));
+  assert.deepEqual(readState(data), enrolled);
+});
+
+test("reloading a Cloud update keeps the Hub and only tells listeners when the state changes", async () => {
+  const data = mkdtempSync(join(tmpdir(), "cloud-hub-reload-"));
+  writeState(data, enrolled);
+  const cloud = new Cloud(data, false);
+  try {
+    let told = 0;
+    cloud.listen(() => told++);
+    cloud.update((state) => {
+      state.hub = hub;
+      state.workspace_icon = "glyph:rocket";
+    });
+    assert.equal(told, 1);
+
+    // The writer puts workspace_icon before hub, unlike the update above.
+    cloud.reload();
+    assert.deepEqual(cloud.state?.hub, hub);
+    assert.equal(told, 1);
+
+    writeState(data, { ...enrolled, workspace_icon: "glyph:rocket" });
+    cloud.reload();
+    assert.equal(cloud.state?.hub, undefined);
+    assert.equal(told, 2);
+  } finally {
+    await cloud.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
 
 test("an unreadable cloud state names the file and suggests encryption without exposing its contents", () => {
   setStationLang("en");

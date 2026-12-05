@@ -76,7 +76,7 @@ test("GET /profiles/pace's reads look at the hours asked alone, however many hou
     const quotas = plan(QUOTA_HOURS_READ, FROM);
     assert.match(quotas, /SEARCH profile_quota_hours USING PRIMARY KEY \(profile>\?\)/, quotas);
     assert.match(quotas, /SEARCH q USING PRIMARY KEY \(profile=\? AND hour>\?\)/, quotas);
-    assert.doesNotMatch(quotas, /SCAN profile_quota_hours|profile_quota_hours_hour/, quotas);
+    assert.doesNotMatch(quotas, /SCAN profile_quota_hours|profile_quota_hours_hour|TEMP B-TREE/, quotas);
     const one = plan(QUOTA_HOURS_FOR_PROFILE_READ, "p3", FROM);
     assert.match(one, /SEARCH profile_quota_hours USING PRIMARY KEY \(profile=\? AND hour>\?\)/, one);
     // (each workspace's quarters a range of usage_15m's key, in order, not its quarters' index looked up again)
@@ -98,5 +98,45 @@ test("every profile's allowances' hours read pass a profile whose hours are all 
   assert.equal(seen.n, rows.length);
   assert.equal(rows.length, (PACE_HOURS + 1) * 5);
   assert.ok(rows.every((r) => r.profile !== "p25"));
+  d.close();
+});
+
+test("QUOTA_HOURS_READ returns rows in (profile, hour) ascending order without a TEMP B-TREE", () => {
+  const d = new DatabaseSync(":memory:");
+  installProfileHours(d);
+  const insert = d.prepare("INSERT INTO profile_quota_hours (profile, hour, windows_json, at) VALUES (?, ?, '[]', ?)");
+  for (const [profile, hour] of [
+    ["p9", FROM + 5],
+    ["p1", FROM + 3],
+    ["p5", FROM - 10],
+    ["p9", FROM],
+    ["p2", FROM + 1],
+    ["p1", FROM + 1],
+    ["p2", FROM + 4],
+    ["p9", FROM + 2],
+    ["p1", FROM + 2],
+  ] as const) {
+    insert.run(profile, hour, hour * HOUR_MS);
+  }
+  const plan = (d.prepare(`EXPLAIN QUERY PLAN ${QUOTA_HOURS_READ}`).all(FROM) as { detail: string }[]).map((r) => r.detail).join("; ");
+  assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+  const expected = [
+    ["p1", FROM + 1],
+    ["p1", FROM + 2],
+    ["p1", FROM + 3],
+    ["p2", FROM + 1],
+    ["p2", FROM + 4],
+    ["p9", FROM],
+    ["p9", FROM + 2],
+    ["p9", FROM + 5],
+  ];
+  const rows = d.prepare(QUOTA_HOURS_READ).all(FROM) as { profile: string; hour: number }[];
+  assert.deepEqual(rows.map((r) => [r.profile, r.hour]), expected);
+  // Stays free of TEMP B-TREE and ordered even after SQLite collects table statistics.
+  d.exec("ANALYZE");
+  const planAfterAnalyze = (d.prepare(`EXPLAIN QUERY PLAN ${QUOTA_HOURS_READ}`).all(FROM) as { detail: string }[]).map((r) => r.detail).join("; ");
+  assert.doesNotMatch(planAfterAnalyze, /TEMP B-TREE/, planAfterAnalyze);
+  const rowsAfterAnalyze = d.prepare(QUOTA_HOURS_READ).all(FROM) as { profile: string; hour: number }[];
+  assert.deepEqual(rowsAfterAnalyze.map((r) => [r.profile, r.hour]), expected);
   d.close();
 });

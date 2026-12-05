@@ -1,0 +1,170 @@
+import "base_codec"
+import "crypto"
+import "host_shim"
+import "memory"
+import "station_sys"
+
+// A shared skill's files as the memory's program reads and writes them for Node (pion/station/packages/memory
+// `skill_read`, `skill_write`, `skill_conflict`; share/index.ts `readSkill`, `placeSkill`, `takeEdit`), here on the
+// share actor's thread: its hash by the same rule (`memory::skill_hash`), what is given checked by the same rule
+// (`memory::skill_given`), a directory replaced whole by a rename, never through a link.
+
+// What a skill may hold to be shared (sent whole in one request of the station transport, which takes 1 MB).
+let MAX_SKILL_BYTES : Int = 524288
+let MAX_SKILL_FILES : Int = 200
+let SKILL_TOO_LARGE : String = "the skill is too large to share (512 KB, 200 files at most)"
+
+// A skill's files as read: its hash, whether it has its SKILL.md, and (when asked) each file's bytes.
+enum SkillRead {
+  Read(String,Bool,Array[(String,Bytes)])
+  // Past what may be shared.
+  TooLarge
+  Unreadable(String)
+}
+
+// What is at `path` itself, a link not followed: "file", "dir", "link", "other", or "" for nothing.
+fn entry_kind(path : String) -> String {
+  match station_sys::lstat_raw(path) {
+    Some(raw) => { let parts = raw.split("|"); if parts.length() > 0 { parts[0] } else { "" } }
+    None => ""
+  }
+}
+
+// A directory's device and inode (`dev:ino`, index.ts `dirKey`), which a rename keeps; None: no directory of its own.
+fn dir_key(path : String) -> Option[String] {
+  match station_sys::lstat_raw(path) {
+    Some(raw) => {
+      let parts = raw.split("|")
+      if parts.length() >= 6 && parts[0] == "dir" { Some(parts[4] + ":" + parts[5]) } else { None }
+    }
+    None => None
+  }
+}
+
+fn entry_size(path : String) -> Int {
+  match station_sys::lstat_raw(path) {
+    Some(raw) => { let parts = raw.split("|"); if parts.length() > 1 { parts[1].to_int().unwrap_or(0) } else { 0 } }
+    None => 0
+  }
+}
+
+// The skill at `dir` (memory `skill_read`): its directories walked, links and what is neither file nor directory left
+// out, a copy kept beside it (`SKILL.conflict-…`) too; past MAX_SKILL_BYTES or MAX_SKILL_FILES it is TooLarge.
+fn skill_read(dir : String, with_bytes : Bool) -> SkillRead {
+  let paths : Array[String] = []
+  let hashes : Map[String,String] = Map::new()
+  let files : Array[(String,Bytes)] = []
+  let mut has_md = false
+  let mut size = 0
+  let stack : Array[(String,String)] = [(dir,"")]
+  while stack.length() > 0 {
+    let (abs,rel) = match stack.pop() { Some(top) => top; None => break }
+    let names = match station_sys::read_dir(abs) { Some(n) => n; None => return Unreadable("ENOENT: no such file or directory, scandir '" + abs + "'") }
+    for name in names {
+      if name == "" || name == "." || name == ".." { continue }
+      let full = abs + "/" + name
+      let sub = if rel == "" { name } else { rel + "/" + name }
+      match entry_kind(full) {
+        "dir" => stack.push((full,sub))
+        "file" => {
+          if name.starts_with("SKILL.conflict-") { continue }
+          size = size + entry_size(full)
+          if size > MAX_SKILL_BYTES || paths.length() >= MAX_SKILL_FILES { return TooLarge }
+          let bytes = match station_sys::read_file_strict(full) { Ok(b) => b; Err(_) => return Unreadable("cannot read " + full) }
+          if sub == "SKILL.md" { has_md = true }
+          paths.push(sub)
+          hashes.set(sub,crypto::sha256_hex(bytes))
+          if with_bytes { files.push((sub,bytes)) }
+        }
+        _ => ()
+      }
+    }
+  }
+  Read(memory::skill_hash(paths,hashes),has_md,files)
+}
+
+fn skill_files_json(files : Array[(String,Bytes)]) -> base_codec::Json {
+  let out : Array[(String,base_codec::Json)] = []
+  for kv in files { out.push((kv.0,base_codec::json_str(base_codec::base64_encode(kv.1)))) }
+  base_codec::json_obj(out)
+}
+
+fn skill_temp_beside(dir : String, kind : String) -> Result[String,String] {
+  let pid = host_shim::pid().to_string()
+  for seq in 1..<4096 {
+    let at = memory::skill_hidden_sibling("/",dir,kind,pid,seq)
+    if entry_kind(at) == "" { return Ok(at) }
+  }
+  Err("could not allocate temporary skill directory")
+}
+
+fn parent_of(path : String) -> String {
+  let mut i = path.length() - 1
+  while i > 0 && path.code_unit_at(i) != 47 { i = i - 1 }
+  if i <= 0 { "/" } else { path.slice(0,i) }
+}
+
+// `files` (path → base64) made the whole of the skill at `dir` (memory `skill_write`): every path checked first (one
+// leaving the skill, past MAX_SKILL_BYTES: refused, nothing written); `check` checks alone. Written beside it, then put
+// in its place by renames, what was there kept aside till then and put back if the rename fails.
+fn skill_write(dir : String, files : base_codec::Json, check : Bool) -> Result[Unit,String] {
+  let fields = match files { Obj(f) => f; _ => [] }
+  let given = memory::skill_given("/",fields,Some(MAX_SKILL_BYTES.to_double()))?
+  if check { return Ok(()) }
+  if !station_sys::mkdir_p(parent_of(dir)) { return Err("cannot make " + parent_of(dir)) }
+  let temp = skill_temp_beside(dir,"tmp")?
+  if !station_sys::mkdir_p(temp) { return Err("cannot make " + temp) }
+  let root = parent_of(dir)
+  for item in given {
+    let (parts,bytes) = item
+    let full = temp + "/" + parts.join("/")
+    if parts.length() > 1 && !station_sys::mkdir_p(parent_of(full)) { let _ = remove_tree_under_root(root,temp); return Err("cannot make " + parent_of(full)) }
+    if !station_sys::write_file_atomic(full,bytes,mode=420) { let _ = remove_tree_under_root(root,temp); return Err("cannot write " + full) }
+  }
+  if entry_kind(dir) == "" {
+    if station_sys::rename(temp,dir) { return Ok(()) }
+    let _ = remove_tree_under_root(root,temp)
+    return Err("cannot put the skill in place")
+  }
+  let backup = match skill_temp_beside(dir,"bak") { Ok(b) => b; Err(e) => { let _ = remove_tree_under_root(root,temp); return Err(e) } }
+  if !station_sys::rename(dir,backup) { let _ = remove_tree_under_root(root,temp); return Err("cannot set the skill aside") }
+  if !station_sys::rename(temp,dir) {
+    let back = station_sys::rename(backup,dir)
+    let _ = remove_tree_under_root(root,temp)
+    return Err(if back { "cannot put the skill in place" } else { "cannot put the skill in place; it is kept at " + backup })
+  }
+  let _ = remove_tree_under_root(root,backup)
+  Ok(())
+}
+
+// An edit made on an older copy kept beside the skill (memory `skill_conflict`): its SKILL.md as
+// `SKILL.conflict-<station>.md`, never written through a link.
+fn skill_conflict(dir : String, peer : String, content : String) -> Result[Unit,String] {
+  let path = memory::skill_conflict_path("/",dir,peer)
+  if entry_kind(path) == "link" { return Err("a link is where an edit would be kept") }
+  if station_sys::write_file_atomic(path,base_codec::base64_decode_loose(content),mode=420) { Ok(()) } else { Err("cannot write " + path) }
+}
+
+// What a program makes beside a skill's files, never gone into by its watches (memory.ts `SKIPPED`).
+let SKILL_SKIPPED : Array[String] = ["__pycache__", "node_modules", ".venv", ".git", ".DS_Store"]
+// The most directories of a skill watched (index.ts `SKILL_DIRS_MOST`).
+let SKILL_DIRS_MOST : Int = 200
+
+// The directories of the tree at `root` a watch follows (ops/follow.ts `FollowedTree`): it and each under it, not
+// links, not a skipped name's, SKILL_DIRS_MOST at most.
+pub fn skill_watch_dirs(root : String) -> Array[String] {
+  let out : Array[String] = []
+  if entry_kind(root) != "dir" { return out }
+  let queue : Array[String] = [root]
+  let mut at = 0
+  while at < queue.length() && out.length() < SKILL_DIRS_MOST {
+    let dir = queue[at]
+    at = at + 1
+    out.push(dir)
+    for name in station_sys::read_dir(dir).unwrap_or([]) {
+      if name == "" || name == "." || name == ".." || SKILL_SKIPPED.contains(name) { continue }
+      if entry_kind(dir + "/" + name) == "dir" { queue.push(dir + "/" + name) }
+    }
+  }
+  out
+}

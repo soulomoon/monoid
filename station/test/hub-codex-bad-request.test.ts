@@ -1,7 +1,7 @@
 // A Codex turn refused with nothing but `{"detail":"Bad Request"}` (FB-26): never tried again by itself, and asked to
 // go on (重试, a message) it is never sent to the thread as it is loaded, which refuses every turn. Its thread is first
 // taken up again from its rollout (its context kept, the account's other threads untouched); refused again, the next
-// turn starts afresh, its jobs kept (mb/src/reader/actor_run.mbt `refused_thread`).
+// turn starts afresh, its jobs kept (stillfail-pion `refused_thread`).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GO_ON_AFTER_FAILED } from "../src/agents/instructions.ts";

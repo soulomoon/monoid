@@ -72,11 +72,11 @@ test("a place looked at, walked, its links followed and a file staged wait on no
     assert.equal(await places.directory(join(h, "work", "rel"), { lang: "en" }), join(h, "work", "app"));
     assert.equal(await places.directory(join(h, "work", "linked"), { lang: "en" }), join(h, "Desktop", "proj"));
     assert.equal(await plain.directory(join(h, "work", "app"), { lang: "en" }), join(h, "work", "app"));
-    await assert.rejects(plain.directory(join(h, "work", "nope"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.code === "gone");
-    await assert.rejects(plain.directory(join(h, "work", "notes.txt"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.code === "not_a_directory");
+    await assert.rejects(plain.directory(join(h, "work", "nope"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.reason === "gone");
+    await assert.rejects(plain.directory(join(h, "work", "notes.txt"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.reason === "not_a_directory");
     // A disk in /Volumes that is not there: looked at off the thread, nothing there.
     assert.equal(places.protects(join(nowhere, "x")), true, "by its name, not known yet: a disk");
-    await assert.rejects(places.directory(join(nowhere, "x"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.code === "gone");
+    await assert.rejects(places.directory(join(nowhere, "x"), { lang: "en" }), (e: unknown) => e instanceof PlaceRefused && e.reason === "gone");
     // A file: outside them, itself; through a link into one, copied off the thread into the uploads.
     assert.equal(await places.file(join(h, "work", "notes.txt"), into, { lang: "en" }, 1024), join(h, "work", "notes.txt"));
     staged = await places.file(join(h, "work", "desk.txt"), into, { lang: "en", self: true }, 1024);

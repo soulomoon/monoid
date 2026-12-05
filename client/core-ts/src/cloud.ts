@@ -13,7 +13,10 @@ import { isObject, parseJson, toJsonBytes } from "./util.ts";
 
 /// A member credential for this device (POST /v1/workspaces/:ws/credential {device}): valid until `expires_at` (s).
 /// `lock`: what the device says of itself with it, to a station with a workspace lock (lock.ts); never kept.
-export type Credential = { credential: string; issued_at: number; expires_at: number; relay_url: string; lock?: import("./lock.ts").LockClaim };
+/// `relay_token` (with `relay_token_expires_at`, s): the device endpoint's relay token, which still.fail's relays ask of
+/// it (cloud/src/grants.ts `signRelayToken`), given with the credential by a cloud that has them; handed to the mesh
+/// (station/mesh-wire.ts `credentialsFor`).
+export type Credential = { credential: string; issued_at: number; expires_at: number; relay_url: string; relay_token?: string; relay_token_expires_at?: number; lock?: import("./lock.ts").LockClaim };
 /// What a newer client tells the cloud of the device it asks for: its base key and the proof the endpoint is its own,
 /// whether it is an app or a web page, its name (listed for a workspace lock's owner to check).
 export type DeviceSaid = { base: string; proof: string; kind: string; label: string };
@@ -77,7 +80,9 @@ export class Cloud {
       const data = parsed === undefined ? {} : parsed;
       if (response.status < 200 || response.status >= 300) {
         const code = isObject(data) && typeof data.error === "string" ? data.error : `http_${response.status}`;
-        return yield* Effect.fail(cloudError(code, response.status));
+        const err = cloudError(code, response.status);
+        if (response.status === 409 && isObject(data) && ("entries" in data || "head" in data)) err.data = data;
+        return yield* Effect.fail(err);
       }
       return data as unknown;
     });
@@ -109,6 +114,25 @@ export class Cloud {
       return typeof c === "string" ? Effect.fail(new CoreError("bad_response", t("core-misc.cloud.bad_response", { brand: brand.name(), error: c }))) : Effect.succeed(c);
     });
   }
+
+  /// POST /v1/hub/token: obtains a Cloud-signed post-quantum ML-DSA-87 `monoid-hub+jwt` bound to `pkSha256`.
+  hubToken(sub: string, pkSha256: string, workspace?: string): Effect.Effect<{ hub_url: string; token: string; expires_at: number; workspaces: string[]; read_only: boolean }, CoreError> {
+    return Effect.flatMap(
+      this.request(sub, "POST", "/v1/hub/token", { pk_sha256: pkSha256, ...(workspace ? { workspace } : {}) }),
+      (answer) => {
+        if (!isObject(answer) || typeof answer.token !== "string" || typeof answer.hub_url !== "string" || typeof answer.expires_at !== "number") {
+          return Effect.fail(new CoreError("bad_response", t("core-misc.cloud.bad_response", { brand: brand.name(), error: "malformed hub token response" })));
+        }
+        return Effect.succeed({
+          hub_url: answer.hub_url,
+          token: answer.token,
+          expires_at: answer.expires_at,
+          workspaces: Array.isArray(answer.workspaces) ? answer.workspaces.filter((w): w is string => typeof w === "string") : [],
+          read_only: answer.read_only === true,
+        });
+      },
+    );
+  }
 }
 
 /// A Credential as serde reads it, or serde's words for why not.
@@ -123,7 +147,10 @@ export function readCredential(v: unknown): Credential | string {
     if (!(k in v)) return `missing field \`${k}\``;
     if (typeof v[k] !== kind) return `invalid type: ${JSON.stringify(v[k])}, expected ${kind === "string" ? "a string" : "f64"}`;
   }
-  return { credential: v.credential as string, issued_at: v.issued_at as number, expires_at: v.expires_at as number, relay_url: v.relay_url as string };
+  const c: Credential = { credential: v.credential as string, issued_at: v.issued_at as number, expires_at: v.expires_at as number, relay_url: v.relay_url as string };
+  return typeof v.relay_token === "string" && v.relay_token.length > 0 && typeof v.relay_token_expires_at === "number"
+    ? { ...c, relay_token: v.relay_token, relay_token_expires_at: v.relay_token_expires_at }
+    : c;
 }
 
 /// A beta app says so on its calls (`x-stillfail-channel: beta`). The released apps send nothing.
@@ -155,11 +182,13 @@ function message(code: string): string | null {
     last_owner: "core-misc.cloud.last_owner",
     sole_owner: "core-misc.cloud.sole_owner",
     last_station: "core-misc.cloud.last_station",
+    locked_workspace: "core-misc.cloud.locked_workspace",
     station_in_others: "core-misc.cloud.station_in_others",
     too_many_workspaces: "core-misc.cloud.too_many_workspaces",
     too_many_invitations: "core-misc.cloud.too_many_invitations",
     too_many_members: "core-misc.cloud.too_many_members",
     too_many_stations: "core-misc.cloud.too_many_stations",
+    too_many_rigs: "core-misc.cloud.too_many_rigs",
     invalid_session: "core-misc.cloud.invalid_session",
     rate_limited: "core-misc.cloud.rate_limited",
     [NOT_BETA]: "core-misc.cloud.not_beta",

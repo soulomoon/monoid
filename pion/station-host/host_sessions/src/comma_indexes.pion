@@ -1,0 +1,495 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "crypto"
+import "host_connects"
+import "host_mesh"
+import "host_upkeep"
+import "js_json"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// The Stats index and the Task index of each workspace a Comma connect follows (station/src/comma/stats.ts
+// `CommaStats`, workspace-index.ts, peer.ts): one thread keeps them (`run_comma_indexes`) and answers the connects'
+// readers for their pages (host_connects comma_index_io.pion); a build reads this station's usage and chats of the
+// workspace and each other station's (`outflow.read`) on a thread of its own and writes what changed. Built as a
+// connect first follows, a second after a chat moved or was read (chats alone), a minute after the agents spent, and
+// every hour; one build at a time. It also answers other stations' `outflow.read` of usage and chats, and tells them,
+// a second after a chat here moved or was read, `comma.changed` with this station's reads (comma_activity.pion).
+
+// The days a build takes again: what can still change (stats.ts BUILD_DAYS).
+let BUILD_SPAN_MS : Int64 = 2678400000L
+let SETTLE_MS : Int64 = 60000L
+let FAST_SETTLE_MS : Int64 = 1000L
+let EVERY_MS : Int64 = 3600000L
+let UNREAD_RETRY_MS : Int64 = 5000L
+let UNREAD_RETRY_MAX_MS : Int64 = 60000L
+let UNREAD_RETRY_MAX_ATTEMPTS : Int = 6
+// Chats a read takes at once (peer.ts CHATS_PAGE).
+let CHATS_PAGE : Int = 1000
+// How a failed `comma.changed` is told again (peer.ts PEER_CHANGE_RETRY_MS).
+let PEER_CHANGE_RETRY_MS : Array[Int64] = [2000L, 5000L, 15000L]
+
+struct WsIndex {
+  db : sql_db::Db
+  stats : RevIndex
+  tasks : RevIndex
+  stats_syncs : Map[Int64, IndexSync]
+  task_syncs : Map[Int64, IndexSync]
+  mut started : Bool
+  mut building : Bool
+  mut again : Bool
+  mut again_usage : Bool
+  mut has_unread : Bool
+  mut unread_needs_usage : Bool
+  mut attempts : Int
+  // When each is due (0: not)
+  mut chats_at : Int64
+  mut usage_at : Int64
+  mut hourly_at : Int64
+  mut retry_at : Int64
+}
+
+struct IndexKeeper {
+  w : World
+  s : Scope
+  data : String
+  bridge : host_connects::CommaBridge
+  plane : Option[host_mesh::PlaneInbox]
+  all : Map[String, WsIndex]
+  mut notify_at : Int64
+  notify_gen : AtomicInt
+  // What each workspace's other stations are told of this station's reads (`Active`).
+  active : Map[String, String]
+  mut reads : Option[sql_db::Db]
+}
+
+// The indexes' directory, its own alone (stats.ts `makeDirs`: 0700 as made).
+fn comma_indexes_dir(data : String) -> Unit {
+  let _ = station_sys::mkdir_p(data)
+  let _ = station_sys::mkdir_mode(data + "/comma-indexes", 448)
+}
+
+fn comma_index_path(data : String, ws : String) -> String {
+  data + "/comma-indexes/" + bytes_hex_lower(crypto::sha256(js_json::utf16le_bytes(js_json::utf16_units(ws)))) + ".db"
+}
+
+fn cloud_of(data : String) -> base_codec::Json {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") { Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => j; Err(_) => base_codec::json_null() }; Err(_) => base_codec::json_null() }
+}
+
+// Where a chat's page is (agents.ts `pages`): still.fail cloud's, on the requested workspace's lock origin.
+fn comma_pages_of(data : String, ws : Option[String], now_secs : Double) -> Option[base_codec::Json] {
+  match pages_for_workspace(data, ws, now_secs) {
+    Some((origin, home_ws, station)) => Some(base_codec::json_obj([
+      ("origin", base_codec::json_str(origin)),
+      ("workspace", base_codec::json_str(home_ws)),
+      ("station", base_codec::json_str(station)),
+    ]))
+    None => None
+  }
+}
+
+fn step_err(e : builders_core::StepError) -> String { match e { Sql(x) => x.message; _ => "the outflow chat index failed" } }
+
+fn read_err(e : readops_core::ReadError) -> String { match e { App(m) => m; Refused(_, m) => m; Sql(x) => x.message } }
+
+fn comma_read_usage(db : sql_db::Db, client : builders_core::ShellClient, data : String, ask : base_codec::Json) -> Result[String, String] {
+  let mut made = false
+  while true {
+    match readops_usage::outflow_usage(db, readops_core::ReaderState::new(client, "/"), data, ask) {
+      Ok(j) => return Ok(base_codec::json_stringify(j))
+      Err(Sql(s)) if !made && s.message.contains("no such table: usage_span") => {
+        made = true
+        match station_store::install_usage_span(db) { Err(e) => return Err(e.message); Ok(_) => () }
+      }
+      Err(e) => return Err(read_err(e))
+    }
+  }
+  Err("unreachable")
+}
+
+// This station's `outflowUsage` or `outflowChats` of the workspace `args.ws` names, as its reader answers it
+// (read/outflow.ts), the chat order index made first where it is not yet.
+fn comma_read_here(w : World, data : String, db : sql_db::Db, op : String, args : base_codec::Json) -> Result[String, String] {
+  let client = builders_core::ShellClient::new()
+  let fields = match args { Obj(fs) => fs; _ => [] }
+  if op == "outflowUsage" {
+    return comma_read_usage(db, client, data, base_codec::json_obj([("args", base_codec::json_obj(fields))]))
+  }
+  if op != "outflowChats" { return Err("no such read") }
+  let words = host_upkeep::config_lang(w, data)
+  base_codec::json_obj_set(fields, "words", base_codec::json_obj([
+    ("localPage", base_codec::json_str(words.tr("station.creator.localPage", []))), ("admin", base_codec::json_str(words.tr("station.author.admin", []))),
+    ("untitled", base_codec::json_str(words.tr("station.chat.untitled", []))), ("directMessage", base_codec::json_str(words.tr("station.chat.directMessage", []))),
+  ]))
+  let now_ms = clock_now_ms(w)
+  base_codec::json_obj_set(fields, "now", base_codec::json_int64(now_ms))
+  let req_ws = optional(field(prop(args, "ws"), "workspace"))
+  match comma_pages_of(data, req_ws, now_ms.to_double() / 1000.0) { Some(p) => base_codec::json_obj_set(fields, "pages", p); None => () }
+  let ask = base_codec::json_obj([("args", base_codec::json_obj(fields))])
+  let mut made = false
+  while true {
+    match readops_usage::outflow_chats(db, client, data, "/", ask) {
+      Ok(j) => return Ok(base_codec::json_stringify(j))
+      Err(App(m)) if !made && m == readops_usage::OUTFLOW_CHATS_PENDING => {
+        // (the order of the workspace's chats made as the reader's builder makes it: `--builder outflow-chats`)
+        made = true
+        match builders_index::outflow_install(db) { Err(e) => return Err(step_err(e)); Ok(_) => () }
+        let ws = prop(args, "ws")
+        let scopes = if prop(ws, "home") is Bool(true) { ["H", "W" + field(ws, "workspace")] } else { ["W" + field(ws, "workspace")] }
+        for sc in scopes {
+          while true { match builders_index::outflow_step(db, sc, limit=64) { Ok(true) => break; Ok(false) => (); Err(e) => return Err(step_err(e)) } }
+        }
+      }
+      Err(e) => return Err(read_err(e))
+    }
+  }
+  Err("unreachable")
+}
+
+// One station's usage (when `usage`) and chats of the workspace from `from` until `to` by `ask` (peer.ts `stationRows`):
+// an answer short of any of it is refused, so a station's rows kept from before are not taken for gone.
+fn comma_station_rows(ask : (String, base_codec::Json) -> Result[String, String], station : Option[String], from : Int64, to : Int64, usage : Bool) -> Result[StationRows, String] {
+  let used = if usage {
+    let u = match base_codec::json_parse(ask("outflowUsage", base_codec::json_obj([("from", base_codec::json_int64(from)), ("to", base_codec::json_int64(to)), ("tz", base_codec::json_int(0))]))?) { Ok(j) => j; Err(_) => return Err("that station's usage answer is incomplete") }
+    let rows = match prop(u, "rows") { Arr(rs) => rs; _ => return Err("that station's usage answer is incomplete") }
+    for r in rows {
+      let text_or_null = fn(k : String) -> Bool { match base_codec::json_get(r, k) { Some(Str(_)) | Some(Null) => true; _ => false } }
+      if !(prop(r, "day") is Str(_)) || !(prop(r, "session") is Str(_)) || !(prop(r, "runtime") is Str(_)) || !text_or_null("person") || !text_or_null("account") || !text_or_null("model") {
+        return Err("that station's usage answer is incomplete")
+      }
+    }
+    Some(u)
+  } else { None }
+  let chats : Array[base_codec::Json] = []
+  let mut before : Option[String] = None
+  let cursors : Array[String] = []
+  while true {
+    let fields = [("since", base_codec::json_int64(from)), ("limit", base_codec::json_int(CHATS_PAGE))]
+    match before { Some(b) => fields.push(("before", base_codec::json_str(b))); None => () }
+    let page = match base_codec::json_parse(ask("outflowChats", base_codec::json_obj(fields))?) { Ok(j) => j; Err(_) => return Err("that station's chat answer is incomplete") }
+    let got = match prop(page, "chats") { Arr(cs) => cs; _ => return Err("that station's chat answer is incomplete") }
+    for c in got { if !(prop(c, "thread") is Num(_, _)) { return Err("that station's chat answer is incomplete") }; chats.push(c) }
+    // (older stations answer every chat without the page's fields)
+    match base_codec::json_get(page, "more") {
+      None | Some(Bool(false)) => break
+      Some(Bool(true)) => ()
+      _ => return Err("that station's chat cursor does not continue")
+    }
+    let next = field(page, "next")
+    if next == "" || cursors.contains(next) { return Err("that station's chat cursor does not continue") }
+    cursors.push(next)
+    before = Some(next)
+  }
+  Ok(StationRows::{ station: station, usage: used, chats: chats })
+}
+
+// A build of workspace `ws` (`CommaStats.build` + `#apply`): this station's rows and those of each other station that
+// answers, written where they changed; (stations unread, Stats rows changed, Task rows changed).
+fn comma_build(w : World, data : String, plane : Option[host_mesh::PlaneInbox], ws : String, usage : Bool, now : Int64) -> Result[(Int, Int, Int), String] {
+  let cloud = cloud_of(data)
+  let here = field(cloud, "station")
+  let of = base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(field(cloud, "workspace") == ws))])
+  let from = comma_build_from(now, BUILD_SPAN_MS)
+  let rdb = ix(sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000))?
+  let mine = comma_station_rows(fn(op : String, args : base_codec::Json) -> Result[String, String] {
+    let fs = match args { Obj(f) => f; _ => [] }
+    fs.push(("ws", of))
+    comma_read_here(w, data, rdb, op, base_codec::json_obj(fs))
+  }, None, from, now, usage)
+  rdb.close()
+  let stations = [mine?]
+  let unread : Array[String] = []
+  match plane {
+    Some(p) => {
+      let queue = host_mesh::ReplyQueue::new(1)
+      let _ = p.roster_to(Some(ws), host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+      let roster = match queue.recv_timeout(5000L) { Ok(Some(r)) => match r.result { Ok(a) => a.json(); Err(e) => return Err(e) }; _ => return Err("the roster is not known now") }
+      if !(prop(roster, "current") is Bool(true)) { return Err("the roster is not current") }
+      match prop(roster, "stations") {
+        Arr(sts) => {
+          for st in sts {
+            let id = field(st, "id")
+            if id == "" || id == here { continue }
+            let there = fn(op : String, args : base_codec::Json) -> Result[String, String] {
+              let req = base_codec::json_obj([("method", base_codec::json_str("outflow.read")), ("workspace", base_codec::json_str(ws)), ("op", base_codec::json_str(op)), ("args", args), ("whole", base_codec::json_bool(true))])
+              match p.ask(Some(ws), id, req, None) { Ok(a) => Ok(match a.raw { Some(t) => t; None => a.result }); Err(e) => Err(e) }
+            }
+            // (a station that cannot answer keeps its rows as they were)
+            match comma_station_rows(there, Some(id), from, now, usage) { Ok(r) => stations.push(r); Err(_) => unread.push(id) }
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  let from_day = comma_day_of(from)
+  let stats_rows : Array[(String, String, String)] = []
+  let task_rows : Array[(String, String, String)] = []
+  for s in stations {
+    for r in comma_stats_rows_of(s, from_day) { stats_rows.push(r) }
+    for r in comma_task_rows_of(s) { task_rows.push(r) }
+  }
+  comma_indexes_dir(data)
+  let idb = ix(sql_db::Db::create(comma_index_path(data, ws), wait_ms=5000))?
+  let stats = RevIndex::open(idb, "stats_index")?
+  let tasks = RevIndex::open(idb, "task_index")?
+  let read = fn(row : base_codec::Json) -> Bool { !unread.contains(field(row, "station")) }
+  let changed = idb.tx_err(fn(_t : sql_db::Db) -> Result[(Int, Int), String] {
+    let sc = if usage { stats.write(stats_rows, fn(row : base_codec::Json) -> Bool { match prop(row, "day") { Str(d) => d >= from_day && read(row); _ => false } })? } else { stats.write(stats_rows, fn(_row : base_codec::Json) -> Bool { false }, scan=false)? }
+    let tc = tasks.write(task_rows, read)?
+    Ok((sc, tc))
+  }, index_db_err)
+  idb.close()
+  let (sc, tc) = changed?
+  Ok((unread.length(), sc, tc))
+}
+
+fn IndexKeeper::open(self : IndexKeeper, ws : String) -> Result[WsIndex, String] {
+  match self.all.get(ws) { Some(x) => return Ok(x); None => () }
+  comma_indexes_dir(self.data)
+  let db = ix(sql_db::Db::create(comma_index_path(self.data, ws), wait_ms=5000))?
+  let x = WsIndex::{ db: db, stats: RevIndex::open(db, "stats_index")?, tasks: RevIndex::open(db, "task_index")?, stats_syncs: Map::new(), task_syncs: Map::new(), started: false, building: false, again: false, again_usage: false, has_unread: false, unread_needs_usage: false, attempts: 0, chats_at: 0L, usage_at: 0L, hourly_at: 0L, retry_at: 0L }
+  self.all.set(ws, x)
+  Ok(x)
+}
+
+// A build, after the one under way when there is one (`build`); `usage`: false for a chats-only one.
+fn IndexKeeper::build(self : IndexKeeper, ws : String, x : WsIndex, usage : Bool) -> Unit {
+  if x.building { x.again = true; if usage { x.again_usage = true }; return }
+  if usage || !x.unread_needs_usage { x.retry_at = 0L }
+  x.building = true
+  let w = self.w
+  let data = self.data
+  let plane = self.plane
+  let bridge = self.bridge
+  spawn(self.s, fn() -> Unit {
+    let (unread, sc, tc) = match comma_build(w, data, plane, ws, usage, clock_now_ms(w)) { Ok(v) => v; Err(e) => { io_eprintln(w, "comma: the statistics were not read this time: " + e); (-1, 0, 0) } }
+    let _ = bridge.index_in.send(host_connects::CommaIndexAsk::Built(ws, usage, unread, sc, tc))
+  })
+}
+
+fn IndexKeeper::retry_unread(self : IndexKeeper, x : WsIndex, now : Int64) -> Unit {
+  if !x.started || x.again || x.attempts >= UNREAD_RETRY_MAX_ATTEMPTS { return }
+  let mut delay = UNREAD_RETRY_MS
+  for _ in 0..<x.attempts { delay = delay * 2L }
+  if delay > UNREAD_RETRY_MAX_MS { delay = UNREAD_RETRY_MAX_MS }
+  x.attempts = x.attempts + 1
+  x.retry_at = now + delay // timer: retry unread peer read with backoff
+}
+
+fn IndexKeeper::built(self : IndexKeeper, ws : String, usage : Bool, unread : Int, sc : Int, tc : Int, now : Int64) -> Unit {
+  let x = match self.all.get(ws) { Some(x) => x; None => return }
+  x.building = false
+  if sc > 0 || tc > 0 { let _ = self.bridge.index_ver.fetch_add(1) }
+  if unread != 0 {
+    x.has_unread = true
+    if usage { x.unread_needs_usage = true }
+    self.retry_unread(x, now)
+  } else if usage {
+    x.has_unread = false
+    x.unread_needs_usage = false
+    x.attempts = 0
+  } else if !x.unread_needs_usage {
+    x.has_unread = false
+    x.attempts = 0
+  } else if x.retry_at == 0L {
+    self.retry_unread(x, now)
+  }
+  if x.again {
+    let u = x.again_usage
+    x.again = false
+    x.again_usage = false
+    self.build(ws, x, u)
+  }
+}
+
+// Something moved: a chat (`fast`, a chats-only build a second after) or what the agents spent (a minute after).
+fn IndexKeeper::changed(self : IndexKeeper, x : WsIndex, fast : Bool, now : Int64) -> Unit {
+  if !x.started { return }
+  if fast { if x.chats_at == 0L { x.chats_at = now + FAST_SETTLE_MS } } // timer: burst debouncing
+  else if x.usage_at == 0L { x.usage_at = now + SETTLE_MS } // timer: burst debouncing
+}
+
+// What is due now; how long until the next is (-1: nothing).
+fn IndexKeeper::due(self : IndexKeeper, now : Int64) -> Int64 {
+  let mut next = -1L
+  let soon = fn(at : Int64) -> Unit { if at > 0L && (next < 0L || at - now < next) { next = if at - now < 0L { 0L } else { at - now } } }
+  for ws in self.all.keys() {
+    let x = self.all[ws]
+    if x.usage_at > 0L && now >= x.usage_at { x.usage_at = 0L; x.chats_at = 0L; x.attempts = 0; self.build(ws, x, true) }
+    if x.chats_at > 0L && now >= x.chats_at { x.chats_at = 0L; if !x.unread_needs_usage { x.attempts = 0 }; self.build(ws, x, false) }
+    if x.hourly_at > 0L && now >= x.hourly_at { x.chats_at = 0L; x.usage_at = 0L; x.attempts = 0; x.hourly_at = now + EVERY_MS; self.build(ws, x, true) } // timer: fallback periodic sync
+    if x.retry_at > 0L && now >= x.retry_at { x.retry_at = 0L; self.build(ws, x, x.unread_needs_usage) }
+    soon(x.usage_at)
+    soon(x.chats_at)
+    soon(x.hourly_at)
+    soon(x.retry_at)
+  }
+  if self.notify_at > 0L && now >= self.notify_at { self.notify_at = 0L; self.notify_peers() }
+  soon(self.notify_at)
+  next
+}
+
+// A second after a chat here moved or was read: each workspace's other stations told (`peerChangeNotifier`), those that
+// did not take it told again with a backoff; a newer telling stops an older one.
+fn IndexKeeper::notify_peers(self : IndexKeeper) -> Unit {
+  let p = match self.plane { Some(p) => p; None => return }
+  let gen = self.notify_gen.fetch_add(1) + 1
+  let tells : Array[(String, String)] = []
+  let cloud = cloud_of(self.data)
+  let wss : Array[String] = []
+  match field(cloud, "workspace") { "" => (); h => wss.push(h) }
+  for ws in joined_workspaces(self.data) { if !wss.contains(ws) { wss.push(ws) } }
+  for ws in wss {
+    if !full_member(cloud, Some(ws)) { continue }
+    let fields = [("method", base_codec::json_str("comma.changed")), ("workspace", base_codec::json_str(ws))]
+    match self.active.get(ws) { Some(a) => match base_codec::json_parse(a) { Ok(j) => fields.push(("active", j)); Err(_) => () }; None => () }
+    tells.push((ws, base_codec::json_stringify(base_codec::json_obj(fields))))
+  }
+  let here = field(cloud, "station")
+  let told = tells.to_imm()
+  let current = self.notify_gen
+  let w = self.w
+  spawn(self.s, fn() -> Unit {
+    for t in told {
+      let (ws, said) = t
+      let msg = match base_codec::json_parse(said) { Ok(j) => j; Err(_) => continue }
+      // (None: the roster not read; told again with a backoff, its stations read again then: peer.ts `scheduleRetry`)
+      let mut targets : Option[Array[String]] = None
+      let mut attempt = 0
+      while current.load() == gen {
+        let asked : Option[Array[String]] = match targets {
+          Some(t) => Some(t)
+          None => {
+            let queue = host_mesh::ReplyQueue::new(1)
+            let _ = p.roster_to(Some(ws), host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+            match queue.recv_timeout(5000L) {
+              Ok(Some(r)) => match r.result {
+                Ok(a) => { let ids : Array[String] = []; match prop(a.json(), "stations") { Arr(sts) => { for st in sts { let id = field(st, "id"); if id != "" && id != here { ids.push(id) } } }; _ => () }; Some(ids) }
+                Err(_) => None
+              }
+              _ => None
+            }
+          }
+        }
+        let failed : Option[Array[String]] = match asked {
+          Some(ids) => {
+            let f : Array[String] = []
+            for id in ids { if current.load() == gen && p.ask(Some(ws), id, msg, None).is_err() { f.push(id) } }
+            if f.length() == 0 { break }
+            Some(f)
+          }
+          None => None
+        }
+        if attempt >= PEER_CHANGE_RETRY_MS.length() { break }
+        let until = clock_now_ms(w) + PEER_CHANGE_RETRY_MS[attempt] // timer: retry failed peer comma change with backoff
+        while current.load() == gen && clock_now_ms(w) < until { sleep_ms(w, 100) }
+        attempt = attempt + 1
+        targets = failed
+      }
+    }
+  })
+}
+
+// What each workspace's other stations are told of this station's reads, as `by` says it now; when they are told next.
+fn take_active(active : Map[String, String], by : String, notify_at : Int64, now : Int64) -> Int64 {
+  active.clear()
+  match base_codec::json_parse(by) { Ok(Obj(fs)) => { for f in fs { let (ws, v) = f; active.set(ws, base_codec::json_stringify(v)) } }; _ => () }
+  if notify_at == 0L { now + FAST_SETTLE_MS } else { notify_at } // timer: burst debouncing
+}
+
+// The keeper's thread: until the bridge's asks close (the sessions actor stopping).
+fn run_comma_indexes(w : World, s : Scope, data : String, bridge : host_connects::CommaBridge, plane : Option[host_mesh::PlaneInbox]) -> Unit {
+  let k = IndexKeeper::{ w: w, s: s, data: data, bridge: bridge, plane: plane, all: Map::new(), notify_at: 0L, notify_gen: AtomicInt::new(0), active: Map::new(), reads: None }
+  // (`index_kept` raised by the starter before this thread runs, so no connect starts without it; lowered here at its end)
+  while true {
+    let wait = k.due(clock_now_ms(w))
+    let got = if wait < 0L { match bridge.index_in.recv() { Some(m) => Some(m); None => break } } else {
+      match bridge.index_in.recv_timeout(wait) { Ok(Some(m)) => Some(m); Ok(None) => break; Err(_) => None }
+    }
+    match got { Some(m) => k.take(m); None => () }
+  }
+  let _ = bridge.index_kept.fetch_add(-1)
+  let _ = k.notify_gen.fetch_add(1)
+  for ws in k.all.keys() { k.all[ws].db.close() }
+  match k.reads { Some(db) => db.close(); None => () }
+}
+
+fn IndexKeeper::take(self : IndexKeeper, m : host_connects::CommaIndexAsk) -> Unit {
+  let now = clock_now_ms(self.w)
+  match m {
+    Follow(ws, method, got, cancelled) => {
+      if cancelled.load() != 0 { return }
+      match self.open(ws) {
+        Ok(x) => {
+          if !x.started { x.started = true; x.hourly_at = now + EVERY_MS; self.build(ws, x, true) } // timer: fallback periodic sync
+          else if x.has_unread { x.attempts = 0; x.retry_at = 0L; self.build(ws, x, x.unread_needs_usage) }
+          if cancelled.load() != 0 { return }
+          if method == "stats.index" {
+            let sync = IndexSync::new(x.stats)
+            x.stats_syncs.set(sync.token, sync)
+            let _ = got.send(sync.token)
+            if cancelled.load() != 0 {
+              let _ = x.stats_syncs.remove(sync.token)
+              x.stats.gone(sync.token)
+            }
+          } else {
+            let sync = IndexSync::new(x.tasks)
+            x.task_syncs.set(sync.token, sync)
+            let _ = got.send(sync.token)
+            if cancelled.load() != 0 {
+              let _ = x.task_syncs.remove(sync.token)
+              x.tasks.gone(sync.token)
+            }
+          }
+        }
+        Err(e) => io_eprintln(self.w, "comma: an index was not opened: " + e)
+      }
+    }
+    Next(ws, method, token, connect, epoch, through, what, reply) => {
+      let x = match self.all.get(ws) { Some(x) => x; None => { let _ = reply.send(Err("no such index")); return } }
+      let stats = method == "stats.index"
+      let index = if stats { x.stats } else { x.tasks }
+      if what == host_connects::INDEX_PROBE { let _ = reply.send(Ok(index_probe_page(index))); return }
+      let sync = match (if stats { x.stats_syncs } else { x.task_syncs }).get(token) { Some(y) => y; None => { let _ = reply.send(Err("not followed")); return } }
+      let station = field(cloud_of(self.data), "station")
+      let wire = if stats { index_stats_wire } else { fn(row : IndexRow) -> Option[base_codec::Json] { comma_task_wire(row, connect, station) } }
+      let _ = reply.send(match sync.next(index, IndexHeld::{ epoch: epoch, through: through }, wire, omit_tombstone_body=true) {
+        Ok(Some(p)) => Ok(p)
+        Ok(None) => Ok(if what == host_connects::INDEX_NEXT_OR_PROBE { index_probe_page(index) } else { "" })
+        Err(e) => Err(e)
+      })
+    }
+    Gone(ws, method, token) => match self.all.get(ws) {
+      Some(x) => if method == "stats.index" { let _ = x.stats_syncs.remove(token); x.stats.gone(token) } else { let _ = x.task_syncs.remove(token); x.tasks.gone(token) }
+      None => ()
+    }
+    Changed(ws, fast) => {
+      // ("": a change here, told to the workspaces' other stations too; a workspace: another station's word of it)
+      if ws == "" { self.bridge.took_changes(fast) }
+      for k in self.all.keys() { if ws == "" || k == ws { self.changed(self.all[k], fast, now) } }
+      if ws == "" && fast && self.notify_at == 0L { self.notify_at = now + FAST_SETTLE_MS } // timer: burst debouncing
+    }
+    Built(ws, usage, unread, sc, tc) => self.built(ws, usage, unread, sc, tc, now)
+    Read(ws, op, args, reply, wake) => {
+      let db = match self.reads { Some(d) => Ok(d); None => match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=5000) { Ok(d) => { self.reads = Some(d); Ok(d) }; Err(e) => Err(e.message) } }
+      let cloud = cloud_of(self.data)
+      let fields = match base_codec::json_parse(args) { Ok(Obj(fs)) => fs; _ => [] }
+      base_codec::json_obj_set(fields, "ws", base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("home", base_codec::json_bool(ws == field(cloud, "workspace")))]))
+      let _ = reply.send(match db { Ok(d) => comma_read_here(self.w, self.data, d, op, base_codec::json_obj(fields)); Err(e) => Err(e) })
+      if wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+    }
+    Active(by) => {
+      // (a read here moved on: the workspaces' other stations told within a second, the Task index built anew as after
+      // any read, module.ts `store.subscribe` "read"; a read writes nothing the store's change count sees)
+      self.notify_at = take_active(self.active, by, self.notify_at, now)
+      for k in self.all.keys() { self.changed(self.all[k], true, now) }
+    }
+  }
+}

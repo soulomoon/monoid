@@ -385,7 +385,7 @@ export async function harness(
   const fetchWorker = async (name: string, url: string, init?: RequestInit) => ((await mf.getWorker(name)) as unknown as { fetch(url: string, init?: RequestInit): Promise<Response> }).fetch(url, init);
   /** One of the API's Durable Objects, by its binding and name, with the test hooks test/worker.ts gives it. */
   // deno-lint-ignore no-explicit-any
-  const object = async (binding: "DIRECTORY" | "ACCOUNTS" | "STATIONS" | "TELEMETRY_LIMITS", name: string): Promise<any> => {
+  const object = async (binding: "DIRECTORY" | "ACCOUNTS" | "STATIONS" | "TELEMETRY_LIMITS" | "RELAY_LOAD", name: string): Promise<any> => {
     const namespace: any = await mf.getDurableObjectNamespace(binding, "api");
     return namespace.get(namespace.idFromName(name));
   };
@@ -551,7 +551,7 @@ export const STAND_IN_FILES: Record<string, string> = {
   "/preview/404.html": "这是 still.fail 的预览地址",
 };
 
-/** The files the build brotlis beside them (apps/mbui/scripts/web-app.sh): app.js's, not host.js's (a build without one). */
+/** The files the build brotlis beside them (pion/app/scripts/web-app.sh): app.js's, not host.js's (a build without one). */
 const STAND_IN_PACKED: Record<string, string> = { "/web/mbui/app.js.br": "/web/mbui/app.js" };
 
 function standInAssets(request: Request): Response {

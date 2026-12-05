@@ -20,6 +20,7 @@ import { AskAgain } from "../src/move/module.ts";
 import { PACK_ENCODING, type PackEntry, type Sending, lackingIn, receiveFile, receivePack, sendGathered } from "../src/replica/sending.ts";
 import { memoryMesh } from "./memory-mesh.ts";
 import { A, B, WS, stillfailChat, world } from "./move-world.ts";
+import { code } from "../src/ops/notice-code.ts";
 
 const cloudOf = (station: string, peers: string[]): any =>
   Object.assign(Object.create(Cloud.prototype), {
@@ -223,7 +224,7 @@ test("a pack meeting no answer halfway is sent again of only what the other lack
           }
         }
         await receivePack(there, cut(), { strict, count: entries.length }).catch(() => {});
-        throw new AskAgain("no answer");
+        throw new AskAgain(code("station.move.noAnswer", { station: "B" }));
       },
       took: (f) => void told.push(f.hash),
       most: 100,

@@ -82,6 +82,10 @@ pub(all) struct LockState {
   members : Map[String, Member]
   devices : Map[String, Device]
   sign_keys : Map[String, Array[String]]
+  /// Additional `(Device, sign_keys)` entries when distinct workspace members claim the same device `id` (e.g.
+  /// independent personal logs in `state4` or non-safe-mode `personalVaultLock`), kept apart so no member can
+  /// overwrite or mix signing keys with another member's device slot.
+  extra_devices : Array[(Device, Array[String])]
   passkeys : Map[String, Passkey]
   signed : Map[String, Unit]
   stations : Map[String, Station]
@@ -317,6 +321,20 @@ pub fn signer(s : LockState, key : String, now : Double?) -> Signer? {
       found = with_role(s, d.sub, false, d.own)
     }
   }
+  for entry in s.extra_devices {
+    let d = entry.0
+    let live = match (d.exp, now) {
+      (None, _) | (_, None) => true
+      (Some(exp), Some(now)) => exp > now
+    }
+    let own_found = match found {
+      Some(f) => f.own
+      None => false
+    }
+    if @role.replaces(own_found, d.sign_key == Some(key) && d.kind == "app", live, s.members.contains(d.sub)) {
+      found = with_role(s, d.sub, false, d.own)
+    }
+  }
   found
 }
 
@@ -453,6 +471,7 @@ pub fn genesis(e : Json, c : &Crypto) -> LockState raise LockError {
     members: Map([]),
     devices: Map([]),
     sign_keys: Map([]),
+    extra_devices: [],
     passkeys: Map([]),
     signed: Map([]),
     stations: Map([]),
@@ -721,24 +740,62 @@ pub fn fold(entries : Array[Json], now : Double?, c : &Crypto) -> LockState rais
   s
 }
 
+fn find_device_for(s : LockState, sub : String, id : String) -> Device? {
+  let primary = s.devices.get(id)
+  if primary is Some(x) && x.sub == sub {
+    return Some(x)
+  }
+  for entry in s.extra_devices {
+    let x = entry.0
+    if x.id == id && x.sub == sub {
+      return Some(x)
+    }
+  }
+  primary
+}
+
 ///|
 /// The device a connection is, by the base key's proof for its endpoint or (an older client) the endpoint itself, and
 /// that device's member's role in the lock. Raises a refusal why it may not connect.
 pub fn admit(s : LockState, sub : String, endpoint : String, base : String?, proof : String?, now : Double, c : &Crypto) -> (Device, String) raise LockError {
   let mut d : Device? = None
   match (base, proof) {
-    (Some(base), Some(proof)) if base != "" && proof != "" && is_hex32(base) && c.endpoint_proof(s.ws, base, endpoint, proof) => d = s.devices.get(base)
+    (Some(base), Some(proof)) if base != "" && proof != "" && is_hex32(base) && c.endpoint_proof(s.ws, base, endpoint, proof) =>
+      d = find_device_for(s, sub, base)
     _ => ()
   }
   if d is None {
-    d = s.devices.get(endpoint)
+    d = find_device_for(s, sub, endpoint)
   }
   if d is None {
+    let mut fallback : Device? = None
     for _, x in s.devices {
       if x.endpoints is Some(es) && es.contains(endpoint) {
-        d = Some(x)
-        break
+        if x.sub == sub {
+          d = Some(x)
+          break
+        }
+        if fallback is None {
+          fallback = Some(x)
+        }
       }
+    }
+    if d is None {
+      for entry in s.extra_devices {
+        let x = entry.0
+        if x.endpoints is Some(es) && es.contains(endpoint) {
+          if x.sub == sub {
+            d = Some(x)
+            break
+          }
+          if fallback is None {
+            fallback = Some(x)
+          }
+        }
+      }
+    }
+    if d is None {
+      d = fallback
     }
   }
   let theirs = match d {

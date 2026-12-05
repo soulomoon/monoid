@@ -1,0 +1,306 @@
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+
+// Single-machine and handover waiting-turn timers (1:1 Node `actor.ts` / `sessions_actors`).
+// Every turn ending in `declared = 'waiting'` (including `watch: true`, defaulting to `WATCH_WAIT_SECONDS = 60`)
+// arms a monotonic deadline. When due:
+// - If `rooms.held(key)` is true, the timer is preserved in `owner.waiting` and fired immediately on `Release(key)`.
+// - If `wait_watch` is not explicitly `false` (i.e. `true` or `NULL`) and `has_session_active_watch(db, key)` is true,
+//   the timer re-arms for `seconds` without waking the agent; otherwise it clears and fires one `waitOver` `nudge` turn
+//   (or `GO_ON_AFTER_OVERLOADED` `resume` turn for overloaded retrying waits).
+// Startup restores `waitingMs`/`waitingSeconds` from `handover.json` AND recovers any snapshot-uncovered DB `waiting`
+// sessions (including waits whose deadline elapsed while stopped, clamped to 0 ms), strictly checking `outcome`.
+
+let WATCH_WAIT_SECONDS : Int64 = 60L
+
+struct WaitingTimer {
+  due_mono_ms : Int64
+  seconds : Int64
+}
+
+fn is_wait_watch(v : base_codec::Json) -> Bool {
+  match v {
+    Bool(true) => true
+    Num(n, _) if n != 0.0 => true
+    Str(s) if s == "1" || s == "true" => true
+    _ => false
+  }
+}
+
+// True only when `wait_watch` was explicitly recorded as false/0 (NULL and true/1 return false, matching
+// `sessions_actors/src/actor_run_turn.pion` `!is_opt_json_false(jget(last, "waitWatch"))`).
+fn is_wait_watch_explicit_false(v : base_codec::Json) -> Bool {
+  match v {
+    Bool(false) => true
+    Num(n, _) if n == 0.0 => true
+    Str(s) if s == "0" || s == "false" => true
+    _ => false
+  }
+}
+
+// Normalizes a positive wait duration so fractional values like 0.5 never truncate to 0 seconds.
+fn clamp_wait_seconds(n : Double) -> Int64 {
+  if n <= 0.0 { return 0L }
+  let whole = n.to_int64()
+  if whole < 1L { 1L } else { whole }
+}
+
+fn wait_seconds_of(row : Map[String, base_codec::Json]) -> Int64 {
+  match sql_db::row_val(row, "wait_seconds") {
+    Num(w, _) if w > 0.0 => clamp_wait_seconds(w)
+    _ => if is_wait_watch(sql_db::row_val(row, "wait_watch")) { WATCH_WAIT_SECONDS } else { 0L }
+  }
+}
+
+// True when a failed turn is an overloaded-backoff retry wait (sessions_actors `actor_base.pion` `retrying`).
+fn is_retrying_wait(row : Map[String, base_codec::Json]) -> Bool {
+  text_column(row, "outcome") == "failed" && text_column(row, "declared") == "waiting" && text_column(row, "detail").starts_with("overloaded")
+}
+
+// Only `completed` waiting turns or `overloaded` retrying waits may arm or recover a waiting timer
+// (1:1 `sessions_actors/src/actor_run_lifecycle.pion` `take_wait_k`). Minimal test tables lacking an `outcome` column
+// leave `outcome` as NULL/"".
+fn wait_outcome_eligible(row : Map[String, base_codec::Json]) -> Bool {
+  let outcome = text_column(row, "outcome")
+  outcome == "" || outcome == "completed" || is_retrying_wait(row)
+}
+
+fn wait_over_prompt(seconds : Int64) -> String {
+  "You said you were waiting on work you started (" + seconds.to_string() + " seconds), and nothing has brought you back yet. Check on it now.\n- If it is done: pick up its results and carry on. If nothing was watching it (you would have been told when it ended), start a watch the next time instead of waiting on a guessed duration.\n- If it is still running: make sure something will tell you when it ends or fails (a background command or agent, a job with watch, a loop polling CI that exits on the first failure), do whatever else you can meanwhile, and only then end the turn waiting again. If it truly cannot be watched, wait the shortest it could still take.\n- If it has stopped or is stuck: say so in the thread, and fix or restart it if you can."
+}
+
+fn cancel_waiting(owner : TurnOwner, key : String) -> Unit {
+  let _ = owner.waiting.remove(key)
+}
+
+// Persists an explicit stop-while-waiting in SQLite (1:1 `actor_store.pion` `stopWait`) so a stopped wait never
+// resurrects on crash recovery or `Pion -> Node` handover.
+fn stop_wait_in_db(db : sql_db::Db, key : String) -> Bool {
+  match db.run("UPDATE turns SET outcome='aborted', declared=NULL, wait_seconds=NULL, detail='other: stopped while waiting' WHERE id=(SELECT id FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1) AND ended_at IS NOT NULL AND (declared='waiting' OR (outcome='failed' AND detail='other: session_cap'))", [base_codec::json_str(key)]) {
+    Ok(n) => n > 0
+    Err(_) => false
+  }
+}
+
+fn stop_waiting_session(db : sql_db::Db, owner : TurnOwner, key : String) -> Bool {
+  cancel_waiting(owner, key)
+  stop_wait_in_db(db, key)
+}
+
+fn cancel_waiting_for_downgrade(db : sql_db::Db, owner : TurnOwner, due_ws : Array[String], home_ws : String, rig_only : Bool) -> Unit {
+  if rig_only {
+    let keys : Array[String] = []
+    for k in owner.waiting.keys() { keys.push(k) }
+    for k in keys { let _ = stop_waiting_session(db, owner, k) }
+    return
+  }
+  if due_ws.length() == 0 || owner.waiting.length() == 0 { return }
+  let due_set : Map[String, Bool] = Map::new()
+  for ws in due_ws { due_set.set(ws, true) }
+  let drop : Array[String] = []
+  for key in owner.waiting.keys() {
+    let ws = match db.first("SELECT ws FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => {
+        let raw = text_column(r, "ws")
+        if raw != "" { raw } else { home_ws }
+      }
+      _ => { drop.push(key); continue }
+    }
+    if due_set.contains(ws) { drop.push(key) }
+  }
+  for key in drop { let _ = stop_waiting_session(db, owner, key) }
+}
+
+// Arms the waiting timer for `key` if `turn` ended with `declared = 'waiting'` and eligible `outcome`
+// (including `watch: true`, which defaults to `WATCH_WAIT_SECONDS` when `wait_seconds` is omitted).
+fn arm_waiting_after_turn(db : sql_db::Db, owner : TurnOwner, key : String, turn : String, now_mono_ms : Int64) -> Unit {
+  cancel_waiting(owner, key)
+  if owner.active.contains(key) { return }
+  let k = base_codec::json_str(key)
+  match db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=?1)", [k]) {
+    Ok(Some(_)) => ()
+    _ => return
+  }
+  let row = match db.first("SELECT * FROM turns WHERE id=?1 AND session_key=?2", [base_codec::json_str(turn), k]) {
+    Ok(Some(r)) => r
+    _ => return
+  }
+  if text_column(row, "declared") != "waiting" { return }
+  if !wait_outcome_eligible(row) { return }
+  let secs = wait_seconds_of(row)
+  if secs <= 0L { return }
+  owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + secs * 1000L, seconds: secs })
+}
+
+// Restores waiting timers on startup (1:1 Node `hub.ts` `adopt` + `takeWait`):
+// 1. Restores every eligible session named in `handed_waiting` with its snapshot `waitingMs`/`waitingSeconds`.
+// 2. Always scans SQLite for any remaining unarchived, non-running, non-handed-over session whose latest turn ended
+//    in `declared = 'waiting'` with eligible `outcome` (even when `handover.json` was present, for waits not in the
+//    snapshot), clamping already-elapsed waits to 0 ms so they fire immediately rather than being dropped.
+fn restore_waiting_timers(db : sql_db::Db, owner : TurnOwner, handed_waiting : Map[String, (Int64, Int64)], now_wall_ms : Int64, now_mono_ms : Int64) -> Unit {
+  for key in handed_waiting.keys() {
+    if owner.active.contains(key) { continue }
+    let (ms, secs) = handed_waiting[key]
+    let k = base_codec::json_str(key)
+    match db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=?1)", [k]) {
+      Ok(Some(_)) => ()
+      _ => continue
+    }
+    let last = match db.first("SELECT * FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [k]) {
+      Ok(Some(r)) => r
+      _ => continue
+    }
+    if matches_null(sql_db::row_val(last, "ended_at")) { continue }
+    if text_column(last, "declared") != "waiting" { continue }
+    if !wait_outcome_eligible(last) { continue }
+    let db_secs = wait_seconds_of(last)
+    let eff_secs = if secs > 0L { secs } else { db_secs }
+    if eff_secs <= 0L { continue }
+    let left_ms = if ms > 0L { ms } else { 0L }
+    owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + left_ms, seconds: eff_secs })
+  }
+  let rows = match db.all("SELECT s.key, t.outcome, t.detail, t.declared, t.wait_seconds, t.ended_at, t.wait_watch FROM sessions s JOIN turns t ON t.id = (SELECT t2.id FROM turns t2 WHERE t2.session_key = s.key ORDER BY t2.started_at DESC, t2.rowid DESC LIMIT 1) WHERE s.archived_at IS NULL AND COALESCE(s.running, 0) = 0 AND (s.ws IS NULL OR (s.ws NOT LIKE 'handed:%' AND s.ws NOT LIKE 'coming:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session = s.key) AND t.ended_at IS NOT NULL AND t.declared = 'waiting'", []) {
+    Ok(xs) => xs
+    Err(_) => return
+  }
+  for row in rows {
+    let key = text_column(row, "key")
+    if key == "" || owner.waiting.contains(key) || owner.active.contains(key) { continue }
+    if !wait_outcome_eligible(row) { continue }
+    let secs = wait_seconds_of(row)
+    if secs <= 0L { continue }
+    let ended = match sql_db::row_val(row, "ended_at") {
+      Num(e, _) => e.to_int64()
+      _ => continue
+    }
+    let left_ms = ended + secs * 1000L - now_wall_ms
+    let clamped = if left_ms > 0L { left_ms } else { 0L }
+    owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + clamped, seconds: secs })
+  }
+}
+
+// Delay in ms until the next unheld waiting timer fires, or -1 if none is armed/unheld.
+// Held sessions are skipped here so workspace maintenance does not busy-spin at 0 ms; `Release(key)` fires them at once.
+fn waiting_delay_ms(owner : TurnOwner, now_mono_ms : Int64) -> Int64 {
+  // (and CMFT sessions' held turns and drafts' heartbeats: cmft_state.pion, cmft_turns.pion)
+  let mut best = owner.cmft.delay(now_mono_ms)
+  let beat = cmft_turns_delay(owner, now_mono_ms)
+  if beat >= 0L && (best < 0L || beat < best) { best = beat }
+  for key in owner.waiting.keys() {
+    if owner.rooms.held(key) { continue }
+    let left = owner.waiting[key].due_mono_ms - now_mono_ms
+    let d = if left > 0L { left } else { 0L }
+    if best < 0L || d < best { best = d }
+  }
+  best
+}
+
+// Whether `key` has input still to deliver: a message or letter in the store, or a notice told to it (`owner.notices`,
+// which the station alone keeps: actor.ts `notices`).
+fn has_pending_delivery(db : sql_db::Db, key : String, notices : Option[InboxNotices] = None) -> Bool {
+  match notices { Some(n) => match n.pending.get(key) { Some(b) if b.length() > 0 => return true; _ => () }; None => () }
+  match db.first("SELECT 1 FROM (SELECT session, thread FROM deliveries WHERE session=?1 AND delivered_at IS NULL UNION ALL SELECT session, thread FROM letter_deliveries WHERE session=?1 AND delivered_at IS NULL) p JOIN threads t ON t.id=p.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=p.thread AND ts.session=p.session AND ts.left_at IS NULL LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+// Returns true when an active watch job is still running and `wait_watch` is not explicitly false (re-arming the timer).
+fn defer_if_active_watch(db : sql_db::Db, owner : TurnOwner, key : String, last : Map[String, base_codec::Json], secs : Int64, now_mono_ms : Int64) -> Bool {
+  if is_wait_watch_explicit_false(sql_db::row_val(last, "wait_watch")) { return false }
+  match station_store::has_session_active_watch(db, key) {
+    Ok(true) => {
+      owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + secs * 1000L, seconds: secs })
+      true
+    }
+    _ => false
+  }
+}
+
+// Fires every unheld waiting timer whose deadline has arrived:
+// - Held rooms stay armed in `owner.waiting` until `Release(key)`.
+// - Active watch jobs (when `wait_watch` is not explicitly false) re-arm for `secs` without waking.
+// - Otherwise the timer is cleared before starting a single follow-up turn (`nudge` with `waitOver`, or `resume` with
+//   `GO_ON_AFTER_OVERLOADED` for overloaded retrying waits).
+fn fire_due_waiting(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, now_mono_ms : Int64) -> Unit {
+  let mut freed = owner.cmft.settle(w, now_mono_ms)
+  if cmft_turns_tick(w, db, owner, now_mono_ms) { freed = true }
+  if freed { match deliver_pending(w, s, e, db, owner) { Err(err) => io_eprintln(w, err); _ => () } }
+  if owner.waiting.length() == 0 { return }
+  let due : Array[(String, WaitingTimer)] = []
+  for key in owner.waiting.keys() {
+    if owner.rooms.held(key) { continue }
+    let timer = owner.waiting[key]
+    if timer.due_mono_ms <= now_mono_ms { due.push((key, timer)) }
+  }
+  for item in due {
+    let (key, timer) = item
+    if owner.rooms.held(key) { continue }
+    // Fire-once: clear before starting the follow-up turn so it can never repeat.
+    let _ = owner.waiting.remove(key)
+    if owner.active.contains(key) { continue }
+    let k = base_codec::json_str(key)
+    let srow = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=?1)", [k]) {
+      Ok(Some(r)) => r
+      _ => continue
+    }
+    if has_pending_delivery(db, key, notices=Some(owner.notices)) { continue }
+    let last = match db.first("SELECT * FROM turns WHERE session_key=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1", [k]) {
+      Ok(Some(r)) => r
+      _ => continue
+    }
+    if matches_null(sql_db::row_val(last, "ended_at")) { continue }
+    if text_column(last, "declared") != "waiting" { continue }
+    if !wait_outcome_eligible(last) { continue }
+    let db_secs = wait_seconds_of(last)
+    let secs = if timer.seconds > 0L { timer.seconds } else { db_secs }
+    if secs <= 0L { continue }
+    let retrying = is_retrying_wait(last)
+    if !retrying && defer_if_active_watch(db, owner, key, last, secs, now_mono_ms) { continue }
+    let rt = text_column(srow, "runtime")
+    if rt != "claude" && rt != "codex" && !is_acp_runtime(rt) && !is_bridge_wire_runtime(rt) { continue }
+    if owner.cmft.has_settling(key) || owner.borrow.waits(w, owner, text_column(srow, "profile"), rt, text_column(srow, "ws")) {
+      // Previous CMFT turn usage is still settling, or borrowed login is being lent: retry once ready without dropping wakeup.
+      owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + 500L, seconds: secs })
+      continue
+    }
+    let cmft_prep = match cmft_prepare_turn(db, owner.cmft, key) {
+      Err(err) => {
+        io_eprintln(w, "cmft: deferring waiting turn (" + key + "): " + err)
+        owner.waiting.set(key, WaitingTimer::{ due_mono_ms: now_mono_ms + CMFT_USAGE_RETRY_MIN_MS, seconds: secs })
+        continue
+      }
+      Ok(p) => p
+    }
+    let turn = new_id(w)
+    if turn == "" { continue }
+    let by = base_codec::json_obj([("profile", sql_db::row_val(srow, "profile")), ("thread", sql_db::row_val(last, "thread"))])
+    e.app.gen().counters.now = clock_now_ms(w).to_double()
+    let _ = owner.nudging.remove(key)
+    let turn_kind = if retrying { "resume" } else { "nudge" }
+    match e.store("startTurnFor", [base_codec::json_str(turn), k, base_codec::json_str(turn_kind), by]) {
+      Err(err) => { io_eprintln(w, err); continue }
+      _ => ()
+    }
+    let body = if retrying { station_drivers::GO_ON_AFTER_OVERLOADED } else {
+      // (how it goes asked of one that keeps waiting without posting: silent_progress.pion)
+      let now_wall = clock_now_ms(w)
+      match silent_progress(db, key, home_workspace(w, owner.data).unwrap_or(""), now_wall, owner.progress_reminded.get(key).unwrap_or(0L)) {
+        Some(words) => { owner.progress_reminded.set(key, now_wall); wait_over_prompt(secs) + "\n\n" + words }
+        None => wait_over_prompt(secs)
+      }
+    }
+    let prompt = user_line(body)
+    match start_runner(w, s, e, db, owner, srow, key, turn, prompt, false, cmft_prepared=cmft_prep) {
+      Err(err) => {
+        let _ = finish(w, e, db, key, turn, Some(err), comma_bridge=Some(owner.comma_bridge.clone()), group_bridge=Some(owner.group_bridge.clone()), data=owner.data, s_opt=Some(s))
+      }
+      Ok(_) => {
+        let tid_live = match sql_db::row_val(last, "thread") { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
+        owner.active[key].thread_id = tid_live
+      }
+    }
+  }
+}

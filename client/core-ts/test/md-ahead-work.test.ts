@@ -195,3 +195,43 @@ test("refresh_notifies_each_waiting_owner_once_only_after_its_final_queued_block
     runner.shutdown();
   }
 });
+
+test("thread_checks_cached_readings_in_one_batched_hasMany_call", () => {
+  const entries = new Map<number, unknown>();
+  const keptKeys = new Set<string>();
+  const missingTexts: string[] = [];
+  for (let n = 1; n <= 50; n++) {
+    const text = `Agent reply #${n} with **markdown**`;
+    entries.set(n, { n, kind: "message", thread: 7, authorKind: "agent", text });
+    if (n % 5 === 0) missingTexts.push(text);
+    else keptKeys.add(mdKey(text));
+  }
+  let hasCalls = 0;
+  let hasManyCalls = 0;
+  const enqueued: string[] = [];
+  const data = {
+    logSpan: () => ({ min: 1, max: 50, count: 50 }),
+    logRange: () => entries,
+    thread: () => undefined,
+    record: () => undefined,
+    flushMd: () => {},
+    mdStore: () => ({
+      has: (k: string) => { hasCalls++; return keptKeys.has(k); },
+      hasMany: (keys: readonly string[]) => {
+        hasManyCalls++;
+        return new Set(keys.filter((k) => keptKeys.has(k)));
+      },
+      get: () => null,
+      put: (k: string) => { enqueued.push(k); },
+    }),
+  } as unknown as Data;
+  const runner = new Runner();
+  const ahead = new MdAhead(data, runner, () => 0);
+  try {
+    ahead.thread("w/s", 7);
+    assert.equal(hasManyCalls, 1, "one batched hasMany lookup for all 50 replies");
+    assert.equal(hasCalls, 0, "no per-message store.has() calls during thread() scan");
+  } finally {
+    runner.shutdown();
+  }
+});

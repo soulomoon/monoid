@@ -14,7 +14,7 @@ import type { Request } from "../src/api/request.ts";
 import { jobSeen, sessionSeen, threadSeen } from "../src/api/seen.ts";
 import { Jobs } from "../src/jobs/jobs.ts";
 import { Readers } from "../src/read/pool.ts";
-import { DEFAULT_POLICY, currentPolicy } from "../src/sessions/archive-policy.ts";
+import { currentPolicy, defaultPolicy } from "../src/sessions/archive-policy.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { Hub } from "../src/sessions/hub.ts";
 import { InternalChat } from "../src/sessions/internal.ts";
@@ -166,15 +166,15 @@ test("each workspace keeps its own archive policy: its admins and its agents cha
   const r = rig();
   try {
     const c = await chats(r);
-    const options = DEFAULT_POLICY.options.filter((o) => o.id !== "uncertain");
+    const options = defaultPolicy().options.filter((o) => o.id !== "uncertain");
     // A member who is no admin changes none.
     assert.equal((await r.ask({ ...joined, role: "member" }, "PUT", "/automatic-decisions/policy", { policy: "x", options }))[0], 403);
     assert.equal((await r.ask(joined, "PUT", "/automatic-decisions/policy", { policy: "只看 B 的人要的", options }))[0], 200);
     assert.equal(currentPolicy(r.store, "B").policy, "只看 B 的人要的");
     assert.equal(r.store.archivePolicy(), null, "the home workspace's is as it was");
     assert.equal(policyOf(r.hub, c.b.key).policy, "只看 B 的人要的");
-    assert.deepEqual(policyOf(r.hub, c.w.key), DEFAULT_POLICY);
-    assert.deepEqual(policyOf(r.hub, c.old.key), DEFAULT_POLICY);
+    assert.deepEqual(policyOf(r.hub, c.w.key), defaultPolicy());
+    assert.deepEqual(policyOf(r.hub, c.old.key), defaultPolicy());
     // An agent reads and changes its own chat's workspace's.
     const [tool] = archiveTools(r.hub);
     assert.equal(JSON.parse(await tool!.run(c.b.key, {})).policy, "只看 B 的人要的");
@@ -259,16 +259,24 @@ test("the overview says the viewer's workspace, its connects and its chats' coun
       state: { origin: "https://still.fail", station: "st1", workspace: "W", workspace_name: "Home", name: "studio" },
       membership: (ws: string) => (ws === "B" ? { workspace: "B", workspace_name: "Bee", name: "studio in B" } : ws === "W" ? { workspace: "W", workspace_name: "Home", name: "studio" } : null),
     };
-    const config = () => ({ connects: [{ id: "c-home" }, { id: "c-b", workspace: "B" }, { id: "c-w", workspace: "W" }] });
+    const config = () => ({ connects: [
+      { id: "c-home" },
+      { id: "c-b", workspace: "B", enabled: false, hubTransfer: { token: "fixture-transfer-token", enabled: true } },
+      { id: "c-w", workspace: "W" },
+    ] });
     const of = async (viewer: Viewer) => (await overview({ store: r.store, hub: r.hub, cloud, config }, viewer, "en")) as any;
     const b = await of(joined);
     assert.deepEqual([b.mesh.workspace, b.mesh.workspaceId, b.mesh.name], ["Bee", "B", "studio in B"]);
     assert.deepEqual(b.connects.map((c: any) => c.id), ["c-b"]);
+    assert.equal(b.connects[0].hubTransferPending, true);
+    assert.equal("hubTransfer" in b.connects[0], false);
+    assert.ok(!JSON.stringify(b).includes("fixture-transfer-token"));
     assert.equal(b.counts.sessions, 1);
     assert.equal(b.drive.anywhere, true, "a joined workspace's members who may write browse the machine as the home one's do");
     const w = await of(home);
     assert.deepEqual([w.mesh.workspace, w.mesh.workspaceId, w.mesh.name], ["Home", "W", "studio"]);
     assert.deepEqual(w.connects.map((c: any) => c.id), ["c-home", "c-w"]);
+    assert.ok(w.connects.every((c: any) => !("hubTransferPending" in c)));
     assert.equal(w.counts.sessions, 2);
   } finally {
     await r.close();

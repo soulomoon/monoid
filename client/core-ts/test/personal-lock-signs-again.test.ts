@@ -30,6 +30,8 @@ function stations() {
     brought,
     env: {
       read: (_sub: string, _at?: string) => Effect.sync(() => say.chains.map((c) => [...c])),
+      // (every one of them answers each read)
+      answered: (_sub: string) => true,
       bring: (_sub: string, chain: Entry[]) =>
         Effect.suspend(() => {
           brought.push(chain);
@@ -47,8 +49,60 @@ function stations() {
   };
 }
 
+/// Cloud linear CAS coordinator for re-signing tests: enforces strict linear CAS returning 409 `lock_conflict`
+/// with `{ head, entries }`, and supports injecting `refuse` / `meanwhile` before the next POST.
+function cloud() {
+  const say = { entries: [] as Entry[], refuse: false, meanwhile: null as (() => void) | null };
+  const posted: Entry[][] = [];
+  const headOf = (es: Entry[]) => (es.length === 0 ? null : { seq: es.length - 1, hash: entryHash(es.at(-1)!), genesis: entryHash(es[0]!) });
+  return {
+    say,
+    posted,
+    call: (_sub: string, method: string, _path: string, body: unknown) =>
+      Effect.suspend(() => {
+        if (method === "GET") return Effect.succeed({ head: headOf(say.entries), entries: [...say.entries] });
+        const adding = (body as { entries?: Entry[] })?.entries ?? [];
+        posted.push([...adding]);
+        if (say.meanwhile !== null) {
+          const fn = say.meanwhile;
+          say.meanwhile = null;
+          fn();
+        }
+        if (say.refuse) {
+          say.refuse = false;
+          const err = new CoreError("lock_refused", "this device brought a lock at odds with the one its person has here", 409);
+          err.data = { head: headOf(say.entries), entries: [...say.entries] };
+          return Effect.fail(err);
+        }
+        if (adding.length === 0) return Effect.succeed({ head: headOf(say.entries), entries: [...say.entries] });
+        if (adding[0]!.seq === 0) {
+          say.entries = [...adding];
+          return Effect.succeed({ head: headOf(say.entries), entries: [...say.entries] });
+        }
+        const next = [...say.entries];
+        for (const e of adding) {
+          if (e.seq < next.length) {
+            if (entryHash(next[e.seq]!) !== entryHash(e)) {
+              const err = new CoreError("lock_conflict", "personal lock conflict", 409);
+              err.data = { head: headOf(say.entries), entries: [...say.entries] };
+              return Effect.fail(err);
+            }
+          } else if (e.seq === next.length && e.prev === (next.length > 0 ? entryHash(next.at(-1)!) : null)) {
+            next.push(e);
+          } else {
+            const err = new CoreError("lock_conflict", "personal lock conflict", 409);
+            err.data = { head: headOf(say.entries), entries: [...say.entries] };
+            return Effect.fail(err);
+          }
+        }
+        say.entries = next;
+        return Effect.succeed({ head: headOf(say.entries), entries: [...say.entries] });
+      }) as Effect.Effect<unknown, CoreError>,
+  };
+}
+
 /// A device named `name`, its key's seed sealed; `asked` counts each time the person is asked for it.
-function device(name: string, at: ReturnType<typeof stations>) {
+function device(name: string, at: ReturnType<typeof stations>, c: ReturnType<typeof cloud>) {
   const host = new FakeHost();
   const id = name.charCodeAt(0).toString(16).repeat(32);
   host.appKeys = true;
@@ -62,10 +116,9 @@ function device(name: string, at: ReturnType<typeof stations>) {
   });
   host.secureAsk = () => Effect.sync(() => void asked.n++);
   const runner = new Runner(host.time.clock);
-  const down = () => Effect.fail(new CoreError("network", "the cloud is down"));
   // (the key it signs workspaces' things with: none said at first, as an app from before signers were said there)
   const signKey = { v: null as string | null };
-  const lock = new PersonalLock({ host, runner, cloud: down, device: () => Effect.succeed(id), label: () => name, changed: () => {}, stations: at.env, signKey: () => signKey.v });
+  const lock = new PersonalLock({ host, runner, cloud: c.call, device: () => Effect.succeed(id), label: () => name, changed: () => {}, stations: at.env, signKey: () => signKey.v });
   return { host, runner, lock, id, asked, signKey };
 }
 
@@ -83,19 +136,24 @@ const changedWords = () => t("core-misc.lock.changedMeanwhile", { what: "\u0000"
 
 async function setUp() {
   const st = stations();
-  const a = device("a", st);
+  const c = cloud();
+  const a = device("a", st, c);
   await a.runner.run(a.lock.signGrant(SUB, grantBody, "why"));
   await a.runner.run(a.lock.addDevice(SUB, other("22"), "why"));
   await a.runner.run(a.lock.addDevice(SUB, other("33"), "why"));
   const [g, P, X] = a.lock.entries(SUB) as [Entry, Entry, Entry];
   const Y = signed([g, P], "a", "device.remove", { key: other("22").key }, 1_800_000_100);
   const Z = signed([g, P, Y], "a", "device", other("44"), 1_800_000_300);
-  return { st, a, g, P, X, Y, Z };
+  return { st, c, a, g, P, X, Y, Z };
 }
 
-test("in the call: a read moved the chain pinned to another branch while the entry was brought: signed again after its head, once, the person asked once", async () => {
+test("in the call: cloud moved to another winning branch before commit: signed again after its head, once, the person asked once", async () => {
   const w = await setUp();
-  w.st.say.taking = () => Effect.andThen(Effect.sync(() => { w.st.say.follow = false; w.st.say.chains = [[w.g, w.P, w.Y, w.Z]]; }), w.a.lock.refresh(SUB));
+  w.c.say.meanwhile = () => {
+    w.c.say.entries = [w.g, w.P, w.Y, w.Z];
+    w.st.say.follow = false;
+    w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
+  };
   const before = w.a.asked.n;
   await w.a.runner.run(w.a.lock.addDevice(SUB, other("66"), "why"));
   assert.equal(w.a.asked.n - before, 1, "asked once, for the call");
@@ -106,10 +164,14 @@ test("in the call: a read moved the chain pinned to another branch while the ent
   assert.equal(w.a.lock.standing(SUB), "member");
 });
 
-test("in the call: a station refuses it as at odds (another entry at its place): read, signed again after the head, taken", async () => {
+test("in the call: cloud refuses as at odds (another entry at its place): 409 chain verified, signed again after the head, committed", async () => {
   const w = await setUp();
-  w.st.say.refuse = true;
-  w.st.say.meanwhile = () => { w.st.say.follow = false; w.st.say.chains = [[w.g, w.P, w.Y, w.Z]]; };
+  w.c.say.refuse = true;
+  w.c.say.meanwhile = () => {
+    w.c.say.entries = [w.g, w.P, w.Y, w.Z];
+    w.st.say.follow = false;
+    w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
+  };
   await w.a.runner.run(w.a.lock.addDevice(SUB, other("66"), "why"));
   const pinned = w.a.lock.entries(SUB);
   assert.deepEqual(pinned.slice(0, 4).map(entryHash), [w.g, w.P, w.Y, w.Z].map(entryHash), "the branch read");
@@ -120,21 +182,29 @@ test("in the call: a station refuses it as at odds (another entry at its place):
 test("in the call, the same done meanwhile: nothing signed again, the call succeeds; the device put on otherwise meanwhile: not signed again, the call says what to do", async () => {
   // The same: d (44) put on by another device's Z, this one putting d on too.
   const w = await setUp();
-  w.st.say.refuse = true;
-  w.st.say.meanwhile = () => { w.st.say.follow = false; w.st.say.chains = [[w.g, w.P, w.Y, w.Z]]; };
-  const n = w.st.brought.length;
+  w.c.say.refuse = true;
+  w.c.say.meanwhile = () => {
+    w.c.say.entries = [w.g, w.P, w.Y, w.Z];
+    w.st.say.follow = false;
+    w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
+  };
+  const n = w.c.posted.length;
   await w.a.runner.run(w.a.lock.addDevice(SUB, other("44"), "why"));
-  assert.equal(w.st.brought.length - n, 1, "brought once, not signed again");
+  assert.equal(w.c.posted.length - n, 1, "posted once, not signed again");
   assert.deepEqual(w.a.lock.entries(SUB).map(entryHash), [w.g, w.P, w.Y, w.Z].map(entryHash));
   // Otherwise: e (55) put on by another device under another name since X, this one putting e on too.
   const v = await setUp();
   const W = signed([v.g, v.P, v.X], "a", "device", { ...other("55"), label: "renamed" }, 1_800_000_400);
-  v.st.say.refuse = true;
-  v.st.say.meanwhile = () => { v.st.say.follow = false; v.st.say.chains = [[v.g, v.P, v.X, W]]; };
-  const m = v.st.brought.length;
+  v.c.say.refuse = true;
+  v.c.say.meanwhile = () => {
+    v.c.say.entries = [v.g, v.P, v.X, W];
+    v.st.say.follow = false;
+    v.st.say.chains = [[v.g, v.P, v.X, W]];
+  };
+  const m = v.c.posted.length;
   const out = await v.a.runner.run(Effect.result(v.a.lock.addDevice(SUB, other("55"), "why")));
   assert.ok(out._tag === "Failure" && out.failure.code === "lock_refused" && out.failure.message.startsWith(changedWords()), JSON.stringify(out));
-  assert.equal(v.st.brought.length - m, 1, "not signed again");
+  assert.equal(v.c.posted.length - m, 1, "not signed again");
   assert.deepEqual(v.a.lock.entries(SUB).map(entryHash), [v.g, v.P, v.X, W].map(entryHash));
 });
 
@@ -142,6 +212,7 @@ test("lost with no seed in hand (a read moved the chain pinned off this device's
   const w = await setUp();
   w.st.say.follow = false;
   w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
+  w.c.say.entries = [w.g, w.P, w.Y, w.Z];
   const before = { asked: w.a.asked.n, brought: w.st.brought.length };
   await w.a.runner.run(w.a.lock.refresh(SUB));
   await w.a.host.time.pass(1_000);
@@ -175,6 +246,7 @@ async function lostTogether(acts: ["on" | "off", string][], theirs: (w: Awaited<
   const chain = theirs(w);
   w.st.say.follow = false;
   w.st.say.chains = [chain];
+  w.c.say.entries = [...chain];
   await w.a.runner.run(w.a.lock.refresh(SUB));
   await w.a.host.time.pass(1_000);
   assert.deepEqual(w.a.lock.entries(SUB).map(entryHash), chain.map(entryHash), "the branch pinned, X and the acts aside");
@@ -233,31 +305,35 @@ function protecting(heads: string[]): Statements {
   };
 }
 
-test("a workspace's statements refused at a station as at odds (another device of the person's moved their lock on meanwhile, a 409): read, made again and signed after the head with the seed in hand, taken; the person asked once, nothing of the refused kept as said", async () => {
+test("a workspace's statements refused at cloud as at odds (another device moved their lock on meanwhile, a 409): 409 chain verified, made again and signed after the head with the seed in hand, committed; the person asked once, nothing of the refused kept as said", async () => {
   const w = await setUp();
   const Q = signed([w.g, w.P, w.X], "a", "device", other("77"), 1_800_000_500);
-  w.st.say.refuse = true;
-  w.st.say.meanwhile = () => { w.st.say.follow = false; w.st.say.chains = [[w.g, w.P, w.X, Q]]; };
+  w.c.say.refuse = true;
+  w.c.say.meanwhile = () => {
+    w.c.say.entries = [w.g, w.P, w.X, Q];
+    w.st.say.follow = false;
+    w.st.say.chains = [[w.g, w.P, w.X, Q]];
+  };
   const heads: string[] = [];
-  const before = { asked: w.a.asked.n, brought: w.st.brought.length };
+  const before = { asked: w.a.asked.n, posted: w.c.posted.length };
   const out = await w.a.runner.run(Effect.result(w.a.lock.say(SUB, "ws", protecting(heads), "why")));
   assert.ok(out._tag === "Success" && out.success === null, JSON.stringify(out));
   assert.equal(w.a.asked.n - before.asked, 1, "asked once, for the call");
-  assert.equal(w.st.brought.length - before.brought, 2, "brought, refused, brought again");
-  assert.deepEqual(heads, [entryHash(w.X), entryHash(Q)], "made after the head pinned, then after the one the stations said");
+  assert.equal(w.c.posted.length - before.posted, 2, "posted, refused, posted again");
+  assert.deepEqual(heads, [entryHash(w.X), entryHash(Q)], "made after the head pinned, then after the one cloud returned");
   const pinned = w.a.lock.entries(SUB);
-  assert.deepEqual(pinned.slice(0, 4).map(entryHash), [w.g, w.P, w.X, Q].map(entryHash), "the stations' head");
+  assert.deepEqual(pinned.slice(0, 4).map(entryHash), [w.g, w.P, w.X, Q].map(entryHash), "the cloud's head");
   assert.deepEqual(pinned.slice(4).map((e) => [e.kind, e.prev]), [["ws", entryHash(Q)]], "the statement once, after it");
   assert.deepEqual(w.a.lock.pendingShown(SUB), [], "nothing pending nor failed");
   const stated = JSON.parse(new TextDecoder().decode(w.a.host.storage.get(`personal-lock-stated-${hex(utf8(SUB))}`)!)) as [string, unknown][];
   assert.equal(stated.length, 1, "only the statement taken kept as said");
-  // Brought again with nothing moved meanwhile: refused as it was, nothing signed again.
+  // Posted again with nothing moved meanwhile: refused as it was, nothing signed again.
   const v = await setUp();
-  v.st.say.refuse = true;
-  const n = v.st.brought.length;
+  v.c.say.refuse = true;
+  const n = v.c.posted.length;
   const refused = await v.a.runner.run(Effect.result(v.a.lock.say(SUB, "ws", protecting([]), "why")));
   assert.ok(refused._tag === "Failure" && refused.failure.code === "lock_refused", JSON.stringify(refused));
-  assert.equal(v.st.brought.length - n, 1, "not signed again");
+  assert.equal(v.c.posted.length - n, 1, "not signed again");
   assert.equal(v.a.host.storage.get(`personal-lock-stated-${hex(utf8(SUB))}`), undefined, "the refused not kept as said");
 });
 
@@ -266,6 +342,7 @@ test("lost with no seed in hand, then the person verifies this device (confirmSi
     const w = await setUp();
     w.st.say.follow = false;
     w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
+    w.c.say.entries = [w.g, w.P, w.Y, w.Z];
     await w.a.runner.run(w.a.lock.refresh(SUB));
     await w.a.host.time.pass(1_000);
     assert.equal(w.a.lock.entries(SUB).filter(isPut("33")).length, 0, `${act}: X aside`);

@@ -11,7 +11,7 @@ type J = any;
 const arr = (v: unknown): J[] => arrU(v) ?? [];
 const get = (v: unknown, k: string): J => getU(v, k);
 const num = (v: unknown, k: string): number | null => (typeof get(v, k) === "number" && Number.isFinite(get(v, k)) ? get(v, k) : null);
-const values = (v: unknown, k: string): (number | null)[] => arr(get(v, k)).map((x) => (typeof x === "number" && Number.isFinite(x) ? x : null));
+export const values = (v: unknown, k: string): (number | null)[] => arr(get(v, k)).map((x) => (typeof x === "number" && Number.isFinite(x) ? x : null));
 
 /** Sampled within this long: shown as up. */
 const FRESH = 300;
@@ -22,12 +22,12 @@ const DROPPED_RED = 0.2;
 export const RANGES = ["day", "week"] as const;
 export type Range = (typeof RANGES)[number];
 
-const rate = (bytes: number) => `${format.bytes(bytes)}/s`;
+export const rate = (bytes: number) => `${format.bytes(bytes)}/s`;
 const percent = (share: number) => `${format.fixed1(share * 100)}%`;
-const peak = (series: (number | null)[][]) => Math.max(0, ...series.flat().filter((v): v is number => v !== null));
+export const peak = (series: (number | null)[][]) => Math.max(0, ...series.flat().filter((v): v is number => v !== null));
 
 /** Where its x axis is marked: every six hours over a day, every midnight over a week, in local time. */
-function ticks(start: number, step: number, count: number, range: Range, offsetMin: number): { index: number; label: string }[] {
+export function ticks(start: number, step: number, count: number, range: Range, offsetMin: number): { index: number; label: string }[] {
   const out: { index: number; label: string }[] = [];
   for (let i = 0; i < count; i++) {
     const ms = (start + i * step) * 1000;

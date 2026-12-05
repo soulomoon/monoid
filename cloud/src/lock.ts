@@ -11,7 +11,7 @@
 // different entries at one place while the cloud took the one that lost, the cloud follows them once one of them gives
 // it theirs: its head is theirs again, and what comes after it is taken (before, it refused every entry after their
 // head for good, and the core, which reads a lock again as the cloud's view of it moves, never did).
-export { apply, canonical, genesis, shortCode, type Entry, type LockState } from "../../shared/lock.ts";
+export { apply, canonical, fold, genesis, lockResetMessage, parseLockResetReceipt, shortCode, type Entry, type LockResetReceipt, type LockState } from "../../shared/lock.ts";
 import { apply, asEntry as stationAsEntry, entryHash as stationEntryHash, genesis, lockChain, signer, type Entry, type LockState } from "../../shared/lock.ts";
 import { type Kept, type LogRules, keep } from "../../shared/log-keep.ts";
 export { ASIDE_MOST } from "../../shared/log-keep.ts";
@@ -59,7 +59,9 @@ export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number
     const hash = entryHash(e);
     if (e.kind === "genesis" && e.seq === 0 && e.prev === null) {
       if (head?.genesis === hash) continue;
-      if (head && lastKind !== "disable") refuse(409, "lock_exists");
+      // Only allow starting a new root when the already-persisted & verified chain ended in `disable`, never in the
+      // same unverified batch as a `disable` entry (which would otherwise drop the `disable` before signature check).
+      if (head && (lastKind !== "disable" || adding.length > 0)) refuse(409, "lock_exists");
       restart = true;
       adding.length = 0;
     } else if (head && e.seq <= head.seq) {

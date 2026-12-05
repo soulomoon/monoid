@@ -32,8 +32,14 @@ export RELEASE_DIR="$dir/releases"
 # identifier, team and build before making either the mbui or the older Electron updater's feed.
 # shellcheck disable=SC2046 # --product and its value, two words, another product's alone
 python3 .github/mac_signing.py run -- sh scripts/release.sh $([ "$product" = stillfail ] || echo --product "$product") ${beta:+$beta} desktop
-version=$(git rev-list --count HEAD)
+if [ -n "${STILLFAIL_BUILD:-}" ]; then
+  case "$STILLFAIL_BUILD" in ''|*[!0-9]*|0*) echo "release-desktop: invalid STILLFAIL_BUILD: $STILLFAIL_BUILD" >&2; exit 1 ;; esac
+  version=$STILLFAIL_BUILD
+else
+  version=$(git rev-list --count HEAD)
+fi
 set -- "desktop/$product$suffix-0.1.$version-arm64-mac.zip" "mac/${channel}latest.json"
+[ ! -f "$RELEASE_DIR/desktop/$product$suffix-0.1.$version-arm64-mac.zip.sig" ] || set -- "$@" "desktop/$product$suffix-0.1.$version-arm64-mac.zip.sig"
 # (electron-updater's feed: still.fail's alone, which had an Electron app)
 [ "$product" != stillfail ] || set -- "$@" "desktop/stillfail$suffix-mac.yml"
 for name do

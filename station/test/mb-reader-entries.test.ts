@@ -1,23 +1,23 @@
 // A chat's entries and its own log of letters (`entries`, `letters`: GET /threads/:id/entries, /letters) by the
-// MoonBit reader (station/mb src/readops/entries.mbt; read/pool.ts MOVED) as the worker reads them, on the same
+// reader (stillfail-pion; read/pool.ts MOVED) as the worker reads them, on the same
 // database: messages of people, agents (with and without what they ran said, of a session that went on in another
 // runtime, of one gone), the station and the local page, edits, cards and options from before cards, attachments and
-// quotes (one list not as it should be), a letter in and out, a notice's change; every way of paging (since, back,
-// a gap, the latest), limits of none, zero, a few, many, not a number, infinite, and numbers it refuses, in either
-// language; a chat that is not there.
+// quotes (one list not as it should be), a letter in and out, a notice's change, a notice's code (`noticeCode`) and
+// one stored that is no code; every way of paging (since, back, a gap, the latest), limits of none, zero, a few, many,
+// not a number, infinite, and numbers it refuses, in either language; a chat that is not there.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads a chat's entries and letters as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a chat's entries and letters as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-entries-"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ connects: [{ id: "team", slack: { botName: "Helper", team: { id: "T1", name: "Team" } } }] }));
   writeFileSync(join(data, "slack-names.json"), JSON.stringify({ "u:T1:U1": { person: { name: "Una", picture: "https://p/u.png" } } }));
@@ -50,6 +50,11 @@ test("the MoonBit reader reads a chat's entries and letters as the worker does",
   db.prepare("UPDATE entries SET agent_identity = 'null' WHERE thread = ? AND n = (SELECT MAX(n) FROM entries WHERE thread = ?)").run(chat, chat);
   say(chat, "station", "station", "a notice");
   db.prepare("UPDATE entries SET change = ? WHERE thread = ? AND n = (SELECT MAX(n) FROM entries WHERE thread = ?)").run(JSON.stringify({ was: { model: "a" }, now: { model: "b" } }), chat, chat);
+  // (a station notice's code, nested; and a stored value that is no code: none is read)
+  say(chat, "station", "station", "⚠️ Couldn't start the agent: refresh failed");
+  db.prepare("UPDATE entries SET notice = ? WHERE thread = ? AND n = (SELECT MAX(n) FROM entries WHERE thread = ?)").run(JSON.stringify({ key: "station.notice.cannotStartWhy", args: { why: { key: "station.claudeAuth.refreshFailed" } }, failed: true }), chat, chat);
+  say(chat, "station", "station", "a notice of a code not kept");
+  db.prepare("UPDATE entries SET notice = '\"station.notice.stopped\"' WHERE thread = ? AND n = (SELECT MAX(n) FROM entries WHERE thread = ?)").run(chat, chat);
   say(chat, "person", "p@x", "bad list");
   db.prepare("UPDATE entries SET quotes = '[{\"author\":1}]', attachments = 'nope' WHERE thread = ? AND n = (SELECT MAX(n) FROM entries WHERE thread = ?)").run(chat, chat);
   for (let i = 0; i < 60; i++) say(chat, "person", "q@x", `more ${i}`);
@@ -94,9 +99,10 @@ test("the MoonBit reader reads a chat's entries and letters as the worker does",
     assert.deepEqual(first, await all(worker));
     const said = JSON.stringify(first);
     for (const sign of ["hello, edited", "\"authorName\":\"Pat\"", "\"authorName\":\"Una\"", "\"authorName\":\"Comma\"", "\"authorPicture\":", "\"authorModel\":\"sonnet\"", "\"authorRuntime\":\"claude\"",
-      "\"authorModel\":\"opus\"", "\"ending\":\"need_help\"", "\"declared\":\"final\"", "\"card\":{\"type\":\"options\",\"options\":[\"a\",\"b\"]}", "\"change\":", "\"letter\":{\"way\":\"in\"",
+      "\"authorModel\":\"opus\"", "\"ending\":\"need_help\"", "\"declared\":\"final\"", "\"card\":{\"type\":\"options\",\"options\":[\"a\",\"b\"]}", "\"change\":", "\"noticeCode\":{\"key\":\"station.notice.cannotStartWhy\",\"args\":{\"why\":{\"key\":\"station.claudeAuth.refreshFailed\"}},\"failed\":true}", "\"letter\":{\"way\":\"in\"",
       "\"status\":400", "\"status\":404", "\"authorName\":\"still.fail\"", "\"client\":\"web\"", "\"agentIdentity\":null"])
       assert.ok(said.includes(sign), sign);
+    assert.equal(said.split("\"noticeCode\":").length - 1, said.split("\"text\":\"⚠️ Couldn't start the agent: refresh failed\"").length - 1, "only the coded notice has a noticeCode");
     assert.ok(!said.includes("\"authorName\":\"slack:comma:Comma\""));
     assert.ok(!said.includes("\"authorName\":\"slack:team:U1\""));
   } finally {

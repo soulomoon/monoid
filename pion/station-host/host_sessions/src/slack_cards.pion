@@ -1,0 +1,433 @@
+import "base_codec"
+import "host_connects"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_connects"
+
+// A question in Slack, as Block Kit (station/src/slack/cards.ts): the agent's words, then the options as radio buttons
+// with the recommended one last and chosen already, and a button that sends the answer; or, for one to write, the words
+// marked as a question, answered by a reply in the thread. Pressed, a button comes over Socket Mode (an `interactive`
+// envelope, host_connects' `slack-press`) and the message is changed to say who answered what.
+
+// The most a message's Markdown, and an option's label or description, may hold (Slack refuses more).
+let SLACK_MARKDOWN_CHARS : Int = 12000
+let SLACK_OPTION_CHARS : Int = 75
+// The most a button's value may hold.
+let SLACK_VALUE_CHARS : Int = 2000
+// The most a question's words may be to go in its own message with its buttons (surface.ts `QUESTION_CHARS`).
+let SLACK_QUESTION_CHARS : Int = 8000
+// The button that sends a card's answer, the options' radio buttons, a field (a text card from before).
+let SLACK_SEND : String = "sf_answer"
+let SLACK_PICK : String = "sf_pick"
+let SLACK_FIELD : String = "sf_text"
+
+fn sj(s : String) -> base_codec::Json { base_codec::json_str(s) }
+
+fn slack_plain(text : String) -> base_codec::Json {
+  base_codec::json_obj([("type", sj("plain_text")), ("text", sj(text)), ("emoji", base_codec::json_bool(true))])
+}
+
+// How many code points `s` has.
+fn slack_points(s : String) -> Int {
+  let b = s.to_bytes()
+  let mut n = 0
+  for i in 0..<b.length() { if (b[i].to_int() & 0xC0) != 0x80 { n = n + 1 } }
+  n
+}
+
+// `cut` of cards.ts: over `most` code points, the first `most - 1` and `…`.
+fn slack_cut(s : String, most : Int) -> String {
+  if slack_points(s) <= most { return s }
+  let b = s.to_bytes()
+  let mut at = 0
+  let mut points = 0
+  while at < b.length() && points < most - 1 {
+    let c = b[at].to_int() & 0xFF
+    at = at + (if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 })
+    points = points + 1
+  }
+  station_common::slice_bytes_str(b, 0, at) + "…"
+}
+
+// Words written into mrkdwn as they are: Slack reads &, < and > as its own.
+fn slack_escape(s : String) -> String { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+// What a card says above its buttons, in markdown/rich_text blocks (none when it says nothing).
+fn slack_markdown_of(parts : Array[String]) -> Array[base_codec::Json] {
+  if parts.length() == 0 { return [] }
+  station_connects::slack_markdown_blocks(slack_cut(parts.join("\n\n"), SLACK_MARKDOWN_CHARS))
+}
+
+fn slack_context(text : String) -> base_codec::Json {
+  base_codec::json_obj([("type", sj("context")), ("elements", base_codec::json_arr([base_codec::json_obj([("type", sj("mrkdwn")), ("text", sj(text))])]))])
+}
+
+fn strue(j : base_codec::Json, k : String) -> Bool {
+  match base_codec::json_get(j, k) { Some(Bool(true)) => true; _ => false }
+}
+
+fn sfield(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" }
+}
+
+// Whether a `chat_post` card is a question Slack shows with what is pressed or written (options, text).
+fn slack_asks(card : base_codec::Json) -> Bool {
+  let t = sfield(card, "type")
+  t == "options" || t == "text"
+}
+
+// A question's blocks (cards.ts `questionBlocks`). Options: radio buttons, the recommended one last and chosen, each
+// option's detail under it; a label or detail too long for an option is shown whole above them, the option keeping its
+// start; with a button that sends the answer. Text: the words under a heading that marks them as a question, and a
+// line saying to reply in the thread (with its hint).
+fn slack_question_blocks(text : String, card : base_codec::Json, words : host_upkeep::Words) -> Array[base_codec::Json] {
+  let blocks : Array[base_codec::Json] = []
+  let said : Array[String] = if text.trim() == "" { [] } else { [text] }
+  let ctype = sfield(card, "type")
+  if ctype == "options" {
+    let given : Array[base_codec::Json] = match base_codec::json_get(card, "options") { Some(Arr(xs)) => xs; _ => [] }
+    let ordered : Array[base_codec::Json] = []
+    for o in given { if !strue(o, "recommended") { ordered.push(o) } }
+    for o in given { if strue(o, "recommended") { ordered.push(o) } }
+    let labels : Array[String] = []
+    let details : Array[String] = []
+    let mut long = false
+    for o in ordered {
+      let l = match base_codec::json_get(o, "label") { Some(Str(s)) => s; Some(Null) | None => ""; Some(v) => base_codec::json_stringify(v) }
+      let d = sfield(o, "detail").trim()
+      if slack_points(l) > SLACK_OPTION_CHARS || slack_points(d) > SLACK_OPTION_CHARS { long = true }
+      labels.push(l)
+      details.push(d)
+    }
+    if long {
+      let shown : Array[String] = []
+      for i in 0..<labels.length() { shown.push("**" + labels[i] + "**" + (if details[i] != "" { "\n" + details[i] } else { "" })) }
+      said.push(shown.join("\n\n"))
+    }
+    let options : Array[base_codec::Json] = []
+    let mut chosen = -1
+    for i in 0..<labels.length() {
+      let fields : Array[(String, base_codec::Json)] = [("text", slack_plain(slack_cut(labels[i], SLACK_OPTION_CHARS))), ("value", sj(i.to_string()))]
+      if !long && details[i] != "" { fields.push(("description", slack_plain(details[i]))) }
+      options.push(base_codec::json_obj(fields))
+      if strue(ordered[i], "recommended") { chosen = i }
+    }
+    // (radio buttons take 10 options; a card has 6 at most)
+    let pick : Array[(String, base_codec::Json)] = [("type", sj("radio_buttons")), ("action_id", sj(SLACK_PICK)), ("options", base_codec::json_arr(options))]
+    if chosen >= 0 { pick.push(("initial_option", options[chosen])) }
+    let ls : Array[base_codec::Json] = []
+    for l in labels { ls.push(sj(l)) }
+    let mut sent = base_codec::json_stringify(base_codec::json_obj([("l", base_codec::json_arr(ls))]))
+    // (labels too long to carry are read from the option chosen instead: its start, as shown)
+    if sent.length() > SLACK_VALUE_CHARS { sent = "{}" }
+    for b in slack_markdown_of(said) { blocks.push(b) }
+    let send = base_codec::json_obj([("type", sj("button")), ("action_id", sj(SLACK_SEND)), ("text", slack_plain(words.tr("station.slack.confirm", []))), ("style", sj("primary")), ("value", sj(sent))])
+    blocks.push(base_codec::json_obj([("type", sj("actions")), ("elements", base_codec::json_arr([base_codec::json_obj(pick), send]))]))
+  } else if ctype == "text" {
+    blocks.push(base_codec::json_obj([("type", sj("header")), ("text", slack_plain(words.tr("station.card.asking", [])))]))
+    for b in slack_markdown_of(said) { blocks.push(b) }
+    let ph = sfield(card, "placeholder").trim()
+    let hint = if ph != "" { " · " + ph } else { "" }
+    blocks.push(slack_context(slack_escape(words.tr("station.slack.replyHint", []) + hint)))
+  }
+  blocks
+}
+
+// What a press of a card's send button answers (cards.ts `answerOf`): the option chosen (its label) or the words in the
+// field, "" when nothing was chosen or written, and whether it was a field. None for any other action.
+fn slack_answer_of(payload : base_codec::Json) -> Option[(String, Bool)] {
+  let actions : Array[base_codec::Json] = match base_codec::json_get(payload, "actions") { Some(Arr(xs)) => xs; _ => [] }
+  let mut action : Option[base_codec::Json] = None
+  for a in actions { if action.is_none() && sfield(a, "action_id") == SLACK_SEND { action = Some(a) } }
+  let pressed = match action { Some(a) => a; None => return None }
+  let sent = match base_codec::json_parse(sfield(pressed, "value")) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let values : Array[base_codec::Json] = match base_codec::json_get(base_codec::json_get(payload, "state").unwrap_or(base_codec::json_null()), "values") {
+    Some(Obj(fs)) => { let out : Array[base_codec::Json] = []; for kv in fs { out.push(kv.1) }; out }
+    _ => []
+  }
+  for v in values {
+    match base_codec::json_get(v, SLACK_FIELD) { Some(f) => return Some((sfield(f, "value").trim(), true)); None => () }
+  }
+  for v in values {
+    match base_codec::json_get(base_codec::json_get(v, SLACK_PICK).unwrap_or(base_codec::json_null()), "selected_option") {
+      Some(Obj(o)) => {
+        let option = base_codec::json_obj(o)
+        let at = match base_codec::parse_int64_str(sfield(option, "value")) { Some(n) => n.to_int(); None => -1 }
+        match base_codec::json_get(sent, "l") {
+          Some(Arr(ls)) if at >= 0 && at < ls.length() => match ls[at] { Str(l) => return Some((l, false)); _ => () }
+          _ => ()
+        }
+        return Some((sfield(base_codec::json_get(option, "text").unwrap_or(base_codec::json_null()), "text"), false))
+      }
+      _ => ()
+    }
+  }
+  Some(("", false))
+}
+
+// A question once answered (cards.ts `answeredBlocks`): its words as Slack holds them in the pressed message, without
+// what could be pressed or filled in, and who answered what; nothing to press any more.
+fn slack_answered_blocks(payload : base_codec::Json, who : String, said : String, words : host_upkeep::Words) -> Array[base_codec::Json] {
+  let message = base_codec::json_get(payload, "message").unwrap_or(base_codec::json_null())
+  let out : Array[base_codec::Json] = []
+  match base_codec::json_get(message, "blocks") {
+    Some(Arr(bs)) if bs.length() > 0 => { for b in bs { let t = sfield(b, "type"); if t != "actions" && t != "input" { out.push(b) } } }
+    _ => { for b in slack_markdown_of(if sfield(message, "text").trim() == "" { [] } else { [sfield(message, "text")] }) { out.push(b) } }
+  }
+  out.push(slack_context("✓ " + slack_escape(words.tr("station.feishu.answered", [("name", who), ("answer", said)]))))
+  out
+}
+
+// Where a press came from (surface.ts `answer`): its channel, the card's message, its thread, who pressed it.
+fn slack_press_place(payload : base_codec::Json) -> (String, String, String, String) {
+  let container = base_codec::json_get(payload, "container").unwrap_or(base_codec::json_null())
+  let message = base_codec::json_get(payload, "message").unwrap_or(base_codec::json_null())
+  let channel = { let c = sfield(base_codec::json_get(payload, "channel").unwrap_or(base_codec::json_null()), "id"); if c != "" { c } else { sfield(container, "channel_id") } }
+  let asked = { let t = sfield(message, "ts"); if t != "" { t } else { sfield(container, "message_ts") } }
+  let thread = { let t = sfield(message, "thread_ts"); if t != "" { t } else { let u = sfield(container, "thread_ts"); if u != "" { u } else { asked } } }
+  let user = sfield(base_codec::json_get(payload, "user").unwrap_or(base_codec::json_null()), "id")
+  (channel, asked, thread, user)
+}
+
+// The press's own time, as the person's message's ts (its first action's `action_ts`).
+fn slack_press_ts(payload : base_codec::Json) -> String {
+  match base_codec::json_get(payload, "actions") {
+    Some(Arr(xs)) => { for a in xs { let t = sfield(a, "action_ts"); if t != "" { return t } }; "" }
+    _ => ""
+  }
+}
+
+// The cards answered here, by their message's ts (surface.ts `answered`): a second press is told so, never said again.
+// The oldest go once there are many: their cards have changed long since.
+struct SlackAnswered {
+  seen : Map[String, Bool]
+  mut order : Array[String]
+}
+
+fn SlackAnswered::new() -> SlackAnswered { SlackAnswered::{ seen: Map::new(), order: [] } }
+
+fn SlackAnswered::add(self : SlackAnswered, ts : String) -> Unit {
+  self.seen.set(ts, true)
+  self.order.push(ts)
+  if self.order.length() > 500 {
+    let _ = self.seen.remove(self.order[0])
+    let rest : Array[String] = []
+    for i in 1..<self.order.length() { rest.push(self.order[i]) }
+    self.order = rest
+  }
+}
+
+fn SlackAnswered::drop(self : SlackAnswered, ts : String) -> Unit { let _ = self.seen.remove(ts) }
+
+// What a press asks of Slack, off the sessions actor: a word to the person alone (`chat.postEphemeral`), or the card
+// changed to say who answered what (`chat.update`, after `users.info` for their name).
+struct SlackPressJob {
+  data : String
+  connect_id : String
+  workspace : String
+  home_ws : String
+  channel : String
+  user : String
+  thread : String
+  asked : String
+  tell : String
+  payload : String
+  said : String
+  words : host_upkeep::Words
+  // A card that stopped waiting other than by its button (card-ends.ts `CardEnd.why`, "" for a press), and its own
+  // words and kind; `user` then who wrote the message that ended it.
+  ended : String
+  card_type : String
+  text : String
+}
+
+fn SlackPressJob::run(self : SlackPressJob, w : World) -> Unit {
+  let call = fn(method : String, params : Array[(String, base_codec::Json)]) -> Option[base_codec::Json] {
+    match host_connects::slack_api_call(w, self.data, self.connect_id, self.workspace, self.home_ws, method, base_codec::json_obj(params)) {
+      Ok(body) => match base_codec::json_parse(body) { Ok(j) if strue(j, "ok") => Some(j); _ => None }
+      Err(_) => None
+    }
+  }
+  if self.tell != "" {
+    let _ = call("chat.postEphemeral", [("channel", sj(self.channel)), ("user", sj(self.user)), ("thread_ts", sj(self.thread)), ("text", sj(self.tell))])
+    return
+  }
+  let name_of = fn(user : String) -> String {
+    match call("users.info", [("user", sj(user))]) {
+      Some(j) => {
+        let u = base_codec::json_get(j, "user").unwrap_or(base_codec::json_null())
+        let profile = base_codec::json_get(u, "profile").unwrap_or(base_codec::json_null())
+        let mut name = ""
+        for n in [sfield(profile, "display_name"), sfield(u, "real_name"), sfield(profile, "real_name")] { if name == "" && n.trim() != "" { name = n } }
+        name
+      }
+      None => ""
+    }
+  }
+  if self.ended != "" {
+    // (surface.ts `cardEnded`: its words, and why it is closed; nothing to press any more)
+    let said = slack_ended_words(self.card_type, self.ended, if self.ended == "message" && self.user != "" { name_of(self.user) } else { "" }, self.words)
+    let blocks : Array[base_codec::Json] = slack_markdown_of(if self.text.trim() == "" { [] } else { [self.text] })
+    blocks.push(slack_context(slack_escape(said)))
+    let _ = call("chat.update", [("channel", sj(self.channel)), ("ts", sj(self.asked)), ("text", sj(slack_cut(self.text, 3000))), ("blocks", base_codec::json_arr(blocks))])
+    return
+  }
+  let payload = match base_codec::json_parse(self.payload) { Ok(p) => p; Err(_) => return }
+  let blocks = slack_answered_blocks(payload, name_of(self.user), self.said, self.words)
+  let text = sfield(base_codec::json_get(payload, "message").unwrap_or(base_codec::json_null()), "text")
+  let _ = call("chat.update", [("channel", sj(self.channel)), ("ts", sj(self.asked)), ("text", sj(slack_cut(text, 3000))), ("blocks", base_codec::json_arr(blocks))])
+}
+
+// What a card that stopped waiting says under its words (card-ends.ts `endedWords`): why it is closed, `name` who wrote
+// the message that closed it when known; a text card's answer is that message, so it says they replied.
+fn slack_ended_words(card_type : String, why : String, name : String, words : host_upkeep::Words) -> String {
+  match why {
+    "message" => {
+      let key = if card_type == "text" { "station.card.replied" } else { "station.card.endedByMessage" }
+      if name != "" { words.tr(key, [("name", name)]) } else { words.tr(key + "Bare", []) }
+    }
+    "replaced" => words.tr("station.card.endedReplaced", [])
+    "withdrawn" => words.tr("station.card.endedWithdrawn", [])
+    _ => words.tr("station.card.endedClosed", [])
+  }
+}
+
+// A card's send button pressed (surface.ts `answer`): said in its thread as the person's message, and the card changed
+// to say who answered what. Nothing chosen or written, or answered before: only they are told, and nothing is said.
+// True when a message was taken (for delivery).
+fn slack_pressed(w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered, ev : host_connects::ConnectInboundEvent) -> Bool {
+  let payload = match base_codec::json_parse(ev.text) { Ok(p) => p; Err(_) => return false }
+  let (said, field) = match slack_answer_of(payload) { Some(a) => a; None => return false }
+  let (channel, asked, thread, user) = slack_press_place(payload)
+  if channel == "" || asked == "" || user == "" { return false }
+  let words = host_upkeep::config_lang(w, data)
+  let home = home_workspace(w, data).unwrap_or("")
+  let job = fn(tell : String, said : String) -> Unit {
+    let _ = pool.submit(SlackPress(SlackPressJob::{ data: data, connect_id: ev.connect_id, workspace: ev.workspace, home_ws: home, channel: channel, user: user, thread: thread, asked: asked, tell: tell, payload: ev.text, said: said, words: words, ended: "", card_type: "", text: "" }))
+  }
+  if said == "" { job(words.tr(if field { "station.feishu.answerEmpty" } else { "station.slack.chooseFirst" }, []), ""); return false }
+  // (answered before, or no longer waiting in the store: answered by a message, replaced, withdrawn or closed)
+  if answered.seen.contains(asked) || !slack_card_open(db, channel, thread, asked) { job(words.tr("station.feishu.answeredBefore", []), ""); return false }
+  answered.add(asked)
+  // (the press's own time, else now as Slack says a ts: `(wall.now() / 1000).toFixed(6)`, the wall clock's)
+  let ts = { let t = slack_press_ts(payload); if t != "" { t } else { let ms = host_shim::wall_ms(); (ms / 1000L).to_string() + "." + (1000000L + (ms % 1000L) * 1000L).to_string().slice(1, 7) } }
+  let message = host_connects::ConnectInboundEvent::{ ..ev, kind: "slack", channel: channel, thread_ts: thread, message_ts: ts, author: user, text: said, is_mention: true }
+  // (said whether or not a chat takes it, as surface.ts's handler: the card changed either way)
+  match handle_connect_inbound_in_db(db, data, home_workspace(w, data), host_shim::wall_ms(), message) {
+    Ok(taken) => { job("", said); taken }
+    Err(e) => {
+      io_eprintln(w, "slack card answer not taken: " + e)
+      answered.drop(asked)
+      // (Slack has the press acknowledged already: it will not hand a refused answer again)
+      job(words.tr("station.slack.answerUnconfirmed", []), "")
+      false
+    }
+  }
+}
+
+// A post to Slack (surface.ts `post`): a question is one message with its buttons, what is too long for it going
+// before it as a message of its own.
+fn slack_post_with_card(w : World, job : ConnectPostJob) -> Result[String, String] {
+  let reply = job.reply_ts_opt.unwrap_or("")
+  let card = match job.card_raw { Some(cr) => match base_codec::json_parse(cr) { Ok(v) if slack_asks(v) => Some(v); _ => None }; None => None }
+  let question = match card { Some(c) => c; None => return host_connects::slack_post_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.channel, reply, job.text) }
+  // (words too long for one message with its buttons go before it in parts, the last part asking: surface.ts `post`)
+  let mut asking = job.text
+  if slack_points(job.text) > SLACK_QUESTION_CHARS {
+    let parts : Array[String] = []
+    for p in station_connects::split_for_slack(job.text, 3500) { if p != "" { parts.push(p) } }
+    asking = if parts.length() > 0 { parts[parts.length() - 1] } else { "" }
+    for i in 0..<(parts.length() - 1) {
+      let _ = host_connects::slack_post_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.channel, reply, parts[i])?
+    }
+  }
+  let blocks = slack_question_blocks(asking, question, host_upkeep::config_lang(w, job.data))
+  // (the card's entry is its buttons' message, whatever went before it: a press, a reply, a withdrawal and its close
+  // all name that one, as surface.ts's `questions` maps a card's first part to it)
+  host_connects::slack_post_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.channel, reply, if asking == "" { "…" } else { asking }, blocks=Some(base_codec::json_arr(blocks)))
+}
+
+// Whether the card posted as `asked` in a Slack thread still waits for its answer (store.ts `pendingCard`).
+fn slack_card_open(db : sql_db::Db, channel : String, thread : String, asked : String) -> Bool {
+  match db.first("SELECT 1 FROM pending_cards p JOIN entries e ON e.thread=p.thread AND e.n=p.n JOIN threads t ON t.id=p.thread WHERE t.channel=?1 AND t.thread_ts=?2 AND t.surface LIKE 'slack:%' AND e.ts=?3", [sj(channel), sj(thread), sj(asked)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+// The Slack cards that stopped waiting since the sessions actor last looked (card-ends.ts `showEnded`): answered by a
+// person's message after it, replaced by a newer card, withdrawn by its agent or closed; each changed where it shows,
+// its buttons gone, and taken as answered so a later press of them is refused. Each card posted in a Slack thread is
+// followed from the entry that holds it (`after`, the entries' rowid looked at so far), so one replaced before a look
+// is still found; those waiting as the station starts are followed too.
+struct SlackCardsShown {
+  mut after : Int64
+  mut looked : Bool
+  // The cards followed: their entry's rowid, thread and number.
+  open : Map[Int64, (Int64, Int64)]
+}
+
+fn SlackCardsShown::new() -> SlackCardsShown { SlackCardsShown::{ after: 0L, looked: false, open: Map::new() } }
+
+fn slack_int(row : Map[String, base_codec::Json], k : String) -> Int64 {
+  match sql_db::row_val(row, k) { Num(d, r) => sql_db::parse_int64_strict(r).unwrap_or(d.to_int64()); _ => 0L }
+}
+
+fn SlackCardsShown::look(self : SlackCardsShown, w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered) -> Unit {
+  if !self.looked {
+    self.looked = true
+    self.after = match db.first("SELECT COALESCE(MAX(rowid), 0) AS m FROM entries", []) { Ok(Some(r)) => slack_int(r, "m"); _ => 0L }
+    match db.all("SELECT e.rowid AS id, p.thread AS thread, p.n AS n FROM pending_cards p JOIN threads t ON t.id=p.thread JOIN entries e ON e.thread=p.thread AND e.n=p.n WHERE t.surface LIKE 'slack:%'", []) {
+      Ok(rows) => { for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) } }
+      Err(_) => ()
+    }
+    return
+  }
+  match db.all("SELECT e.rowid AS id, e.thread AS thread, e.n AS n FROM entries e JOIN threads t ON t.id=e.thread WHERE e.rowid>?1 AND e.kind='message' AND e.author_kind='agent' AND e.card IS NOT NULL AND t.surface LIKE 'slack:%' ORDER BY e.rowid LIMIT 500", [sql_db::int64_to_json(self.after)]) {
+    Ok(rows) => {
+      for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) }
+      // (on from the last card looked at, never past one another connection put in meanwhile)
+      if rows.length() > 0 { self.after = slack_int(rows[rows.length() - 1], "id") }
+    }
+    Err(_) => return
+  }
+  let gone : Array[Int64] = []
+  for id in self.open.keys() {
+    let (thread, n) = self.open[id]
+    let waits = match db.first("SELECT 1 FROM pending_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), sql_db::int64_to_json(n)]) { Ok(Some(_)) => true; Ok(None) => false; Err(_) => true }
+    if !waits { gone.push(id); slack_card_ended(w, db, data, pool, answered, thread, n) }
+  }
+  for id in gone { let _ = self.open.remove(id) }
+}
+
+fn slack_card_ended(w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered, thread : Int64, n : Int64) -> Unit {
+  let t = sql_db::int64_to_json(thread)
+  let k = sql_db::int64_to_json(n)
+  let row = match db.first("SELECT e.ts AS ts, e.text AS text, e.card AS card, e.author AS author, th.channel AS channel, th.thread_ts AS thread_ts, m.connect AS connect, COALESCE(s.ws, '') AS ws FROM entries e JOIN threads th ON th.id=e.thread JOIN thread_sessions m ON m.thread=th.id JOIN sessions s ON s.key=m.session WHERE e.thread=?1 AND e.n=?2 ORDER BY m.joined_at DESC LIMIT 1", [t, k]) { Ok(Some(r)) => r; _ => return }
+  let card = match base_codec::json_parse(text_column(row, "card")) { Ok(c) => c; Err(_) => return }
+  let ts = text_column(row, "ts")
+  if !slack_asks(card) || ts == "" || answered.seen.contains(ts) { return }
+  answered.add(ts)
+  let (why, by) = match db.first("SELECT viewer FROM closed_cards WHERE thread=?1 AND n=?2", [t, k]) {
+    Ok(Some(c)) => (if text_column(c, "viewer") == text_column(row, "author") { "withdrawn" } else { "closed" }, "")
+    _ => match db.first("SELECT 1 FROM entries WHERE thread=?1 AND n>?2 AND kind='message' AND (card IS NOT NULL OR options IS NOT NULL) LIMIT 1", [t, k]) {
+      Ok(Some(_)) => ("replaced", "")
+      _ => match db.first("SELECT author FROM entries WHERE thread=?1 AND n>?2 AND kind='message' AND author_kind='person' ORDER BY n LIMIT 1", [t, k]) {
+        Ok(Some(p)) => ("message", text_column(p, "author"))
+        _ => ("message", "")
+      }
+    }
+  }
+  // (what the card's own message says: the last part of words too long for it, as it was posted)
+  let said = text_column(row, "text")
+  let asking = if slack_points(said) <= SLACK_QUESTION_CHARS { said } else { let parts = station_connects::split_for_slack(said, 3500); if parts.length() > 0 { parts[parts.length() - 1] } else { "" } }
+  let _ = pool.submit(SlackPress(SlackPressJob::{ data: data, connect_id: text_column(row, "connect"), workspace: text_column(row, "ws"), home_ws: home_workspace(w, data).unwrap_or(""), channel: text_column(row, "channel"), user: by, thread: text_column(row, "thread_ts"), asked: ts, tell: "", payload: "", said: "", words: host_upkeep::config_lang(w, data), ended: why, card_type: sfield(card, "type"), text: asking }))
+}
+
+// `chat_post(withdraw=ts)` in a platform's thread (post.pion's in still.fail's): the agent's own card there closed.
+fn withdraw_card(w : World, db : sql_db::Db, session : String, thread : Map[String, base_codec::Json], ts : String) -> base_codec::Json {
+  let changed = db.run("INSERT OR IGNORE INTO closed_cards(thread,n,viewer,at) SELECT thread,n,?1,?2 FROM entries WHERE thread=?3 AND ts=?4 AND author_kind='agent' AND author=?1 AND (card IS NOT NULL OR options IS NOT NULL)", [sj(session), sql_db::int64_to_json(host_shim::wall_ms()), sql_db::row_val(thread, "id"), sj(ts)])
+  match changed { Ok(n) if n > 0 => text_result("Card withdrawn.", false); Ok(_) => text_result("no open card at that message", true); Err(e) => text_result(e.message, true) }
+}

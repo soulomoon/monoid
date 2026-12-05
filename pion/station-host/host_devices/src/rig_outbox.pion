@@ -1,0 +1,512 @@
+// Persistent `rig_outbox` (1:1 with `station/src/rigs/carry.ts`), bounded backoff retry scheduler,
+// and whole-station `heard` cache populated by `rig.hello` / `rig.changed` and on-demand `rig.describe`.
+import "base_codec"
+import "sqlite_ffi"
+import "station_rig"
+
+let RIG_OUTBOX_DDL : String =
+"CREATE TABLE IF NOT EXISTS rig_outbox (" +
+"n INTEGER PRIMARY KEY AUTOINCREMENT, ws TEXT NOT NULL, rig TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);" +
+"CREATE INDEX IF NOT EXISTS rig_outbox_by_rig ON rig_outbox (ws, rig, n);"
+
+let CARRY_FOR_MS : Int64 = 3600000L
+
+struct RigCarryEntry {
+  ws : String
+  rig : String
+  mut step : Int
+  mut due_ms : Int64
+  since_ms : Int64
+  mut over : Bool
+}
+
+struct RigHeardEntry {
+  mut reached : Bool
+  mut at_ms : Int64
+  mut describe_json : String
+}
+
+struct RigSnapshotOrderEntry {
+  mut boot : String
+  mut rev : Int64
+  retired : Array[String]
+}
+
+struct RigOutboxState {
+  carry : Map[String, RigCarryEntry]
+  heard : Map[String, RigHeardEntry]
+  order : Map[String, RigSnapshotOrderEntry]
+}
+
+fn RigOutboxState::new() -> RigOutboxState {
+  RigOutboxState::{ carry: Map::new(), heard: Map::new(), order: Map::new() }
+}
+
+/// 1:1 with Node `station/src/rigs/module.ts` (`RigSnapshotOrder::accept`):
+/// drops stale/out-of-order snapshots (`rig.hello`, `rig.changed`, `rig.describe`) by `(boot, rev)`.
+fn rig_snapshot_order_accept(outbox : RigOutboxState, ws : String, rig_id : String, snap : base_codec::Json) -> Bool {
+  let boot = json_str_field(snap, "boot")
+  if boot == "" { return true }
+  let rev = match base_codec::json_get(snap, "rev") {
+    Some(Num(f, _)) => {
+      let n = f.to_int64()
+      if n.to_double() != f { return true }
+      n
+    }
+    _ => return true
+  }
+  let k = rig_pair_key(ws, rig_id)
+  match outbox.order.get(k) {
+    None => {
+      outbox.order.set(k, RigSnapshotOrderEntry::{ boot: boot, rev: rev, retired: [] })
+      true
+    }
+    Some(cur) => {
+      if cur.boot == boot {
+        if rev < cur.rev { return false }
+        cur.rev = rev
+        return true
+      }
+      for r in cur.retired {
+        if r == boot { return false }
+      }
+      cur.retired.push(cur.boot)
+      if cur.retired.length() > 16 {
+        let next : Array[String] = []
+        for i in 1..<cur.retired.length() { next.push(cur.retired[i]) }
+        cur.retired.clear()
+        for x in next { cur.retired.push(x) }
+      }
+      cur.boot = boot
+      cur.rev = rev
+      true
+    }
+  }
+}
+
+fn rig_pair_key(ws : String, rig : String) -> String {
+  ws + "\u{0000}" + rig
+}
+
+fn ensure_rig_outbox_schema(db : sqlite_ffi::Db) -> Unit {
+  let _ = db.exec(RIG_OUTBOX_DDL)
+}
+
+fn carry_backoff_ms(step : Int) -> Int64 {
+  match step {
+    0 => 5000L
+    1 => 10000L
+    2 => 20000L
+    3 => 40000L
+    _ => 60000L
+  }
+}
+
+fn is_transient_rig_rpc_err(msg : String) -> Bool {
+  let lc = ascii_lower(msg)
+  lc.contains("timeout") ||
+  lc.contains("timed out") ||
+  lc.contains("connect") ||
+  lc.contains("closed") ||
+  lc.contains("eof") ||
+  lc.contains("reset") ||
+  lc.contains("unavailable") ||
+  lc.contains("no current admitted peer") ||
+  lc.contains("not reached") ||
+  lc.contains("stopping") ||
+  lc.contains("starting") ||
+  lc.contains("not given") ||
+  lc.contains("roster is not current") ||
+  lc.contains("unreachable") ||
+  lc.contains("dial") ||
+  lc.contains("bridge") ||
+  lc.contains("busy") ||
+  lc.contains("did not answer")
+}
+
+fn rig_outbox_queue(db : sqlite_ffi::Db, ws : String, rig : String, kind : String, body_json : String) -> Bool {
+  ensure_rig_outbox_schema(db)
+  if kind == "settings" || kind == "added" {
+    match db.prepare("DELETE FROM rig_outbox WHERE ws = ?1 AND rig = ?2 AND kind = ?3") {
+      Ok(del) => {
+        let _ = del.bind_text(1, ws)
+        let _ = del.bind_text(2, rig)
+        let _ = del.bind_text(3, kind)
+        let _ = del.step()
+        let _ = del.finalize()
+      }
+      Err(_) => ()
+    }
+  }
+  let ins = match db.prepare("INSERT INTO rig_outbox (ws, rig, kind, body) VALUES (?1, ?2, ?3, ?4)") {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let _ = ins.bind_text(1, ws)
+  let _ = ins.bind_text(2, rig)
+  let _ = ins.bind_text(3, kind)
+  let _ = ins.bind_text(4, body_json)
+  let ok = ins.step() == sqlite_ffi::SQLITE_DONE
+  ins.finalize()
+  ok
+}
+
+fn rig_outbox_delete(db : sqlite_ffi::Db, n : Int64) -> Unit {
+  match db.prepare("DELETE FROM rig_outbox WHERE n = ?1") {
+    Ok(s) => {
+      let _ = s.bind_int64(1, n)
+      let _ = s.step()
+      s.finalize()
+    }
+    Err(_) => ()
+  }
+}
+
+fn rig_outbox_rows(db : sqlite_ffi::Db, ws : String, rig : String) -> Array[(Int64, String, String)] {
+  ensure_rig_outbox_schema(db)
+  let out : Array[(Int64, String, String)] = []
+  let stmt = match db.prepare("SELECT n, kind, body FROM rig_outbox WHERE ws = ?1 AND rig = ?2 ORDER BY (kind != 'added'), n ASC") {
+    Ok(s) => s
+    Err(_) => return out
+  }
+  let _ = stmt.bind_text(1, ws)
+  let _ = stmt.bind_text(2, rig)
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let n = stmt.column_int64(0)
+    let kind = stmt.column_text(1)
+    let body = stmt.column_text(2)
+    out.push((n, kind, body))
+  }
+  stmt.finalize()
+  out
+}
+
+fn rig_carry_schedule_startup(outbox : RigOutboxState, ws : String, rig : String, now_ms : Int64) -> Unit {
+  if ws == "" || rig == "" { return }
+  let k = rig_pair_key(ws, rig)
+  if !outbox.carry.contains(k) {
+    outbox.carry.set(k, RigCarryEntry::{ ws: ws, rig: rig, step: 0, due_ms: now_ms + 1000L, since_ms: now_ms, over: false })
+  }
+}
+
+fn rig_outbox_hydrate_carry(db : sqlite_ffi::Db, outbox : RigOutboxState, now_ms : Int64) -> Unit {
+  ensure_rig_outbox_schema(db)
+  let stmt = match db.prepare("SELECT DISTINCT ws, rig FROM rig_outbox") {
+    Ok(s) => s
+    Err(_) => return
+  }
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    rig_carry_schedule_startup(outbox, stmt.column_text(0), stmt.column_text(1), now_ms)
+  }
+  stmt.finalize()
+}
+
+fn rig_carry_schedule_later(outbox : RigOutboxState, ws : String, rig : String, now_ms : Int64) -> Unit {
+  let k = rig_pair_key(ws, rig)
+  match outbox.carry.get(k) {
+    Some(e) => {
+      if e.over { return }
+      if now_ms - e.since_ms >= CARRY_FOR_MS {
+        e.over = true
+        return
+      }
+      let delay = carry_backoff_ms(e.step)
+      if e.step < 5 { e.step = e.step + 1 }
+      e.due_ms = now_ms + delay
+    }
+    None => {
+      outbox.carry.set(k, RigCarryEntry::{ ws: ws, rig: rig, step: 1, due_ms: now_ms + carry_backoff_ms(0), since_ms: now_ms, over: false })
+    }
+  }
+}
+
+fn rig_carry_clear(outbox : RigOutboxState, ws : String, rig : String) -> Unit {
+  let _ = outbox.carry.remove(rig_pair_key(ws, rig))
+}
+
+fn rig_carry_due_pairs(outbox : RigOutboxState, now_ms : Int64) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for k in outbox.carry.keys() {
+    match outbox.carry.get(k) {
+      Some(e) if !e.over && e.due_ms <= now_ms => out.push((e.ws, e.rig))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn rig_outbox_drain_rows(
+  store : DevicesStore,
+  ws : String,
+  rig_id : String,
+) -> Bool {
+  let rows = rig_outbox_rows(store.db, ws, rig_id)
+  for row in rows {
+    let (n, kind, body_str) = row
+    let rpc_fields : Array[(String, base_codec::Json)] = [
+      ("method", base_codec::json_str("rig." + kind)),
+      ("workspace", base_codec::json_str(ws)),
+    ]
+    match base_codec::json_parse(body_str) {
+      Ok(Obj(fs)) => {
+        for kv in fs {
+          if kv.0 != "method" && kv.0 != "workspace" { rpc_fields.push(kv) }
+        }
+      }
+      _ => ()
+    }
+    match forward_rig_rpc_raw(store.rig_host_bridge, ws, rig_id, rpc_fields) {
+      Ok(_) => rig_outbox_delete(store.db, n)
+      Err(msg) => {
+        if is_transient_rig_rpc_err(msg) {
+          return false
+        } else {
+          // Permanent refusal from rig: drop from outbox so it never blocks subsequent items.
+          rig_outbox_delete(store.db, n)
+        }
+      }
+    }
+  }
+  true
+}
+
+fn rig_outbox_flush_one(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  outbox : RigOutboxState,
+  ws : String,
+  rig_id : String,
+  now_ms : Int64,
+) -> Bool {
+  let all_ok = rig_outbox_drain_rows(store, ws, rig_id)
+  if all_ok {
+    let undel = rig_reqs.reqs.undelivered(ws, rig_id)
+    for u in undel {
+      rig_reqs.reqs.deliver(u.id)
+    }
+    if rig_outbox_rows(store.db, ws, rig_id).length() == 0 && rig_reqs.reqs.undelivered(ws, rig_id).length() == 0 {
+      rig_carry_clear(outbox, ws, rig_id)
+      true
+    } else {
+      rig_carry_schedule_later(outbox, ws, rig_id, now_ms)
+      false
+    }
+  } else {
+    rig_carry_schedule_later(outbox, ws, rig_id, now_ms)
+    false
+  }
+}
+
+fn record_rig_heard(outbox : RigOutboxState, ws : String, rig_id : String, reached : Bool, describe_json : String, now_ms : Int64) -> Unit {
+  let k = rig_pair_key(ws, rig_id)
+  match outbox.heard.get(k) {
+    Some(e) => {
+      e.reached = reached
+      if reached {
+        e.at_ms = now_ms
+        if describe_json != "" { e.describe_json = describe_json }
+      }
+    }
+    None => {
+      outbox.heard.set(k, RigHeardEntry::{
+        reached: reached,
+        at_ms: if reached { now_ms } else { 0L },
+        describe_json: describe_json,
+      })
+    }
+  }
+}
+
+/// 1:1 with Node `station/src/rigs/module.ts` (`take`):
+/// reconcile local `RigRequests` against a rig snapshot (`rig.hello` / `rig.changed` / `rig.describe`).
+fn reconcile_rig_snapshot(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  ws : String,
+  rig_id : String,
+  snap : base_codec::Json,
+) -> Unit {
+  // 1. Optional `ended: { request, station, why }` explicit end notice.
+  //    Strictly verify target whole (`st_id == store.station_id`), request workspace (`r.ws == ws`),
+  //    and authenticated sender peer (`r.rig == rig_id`) so no other rig/workspace can forge `ended`.
+  match base_codec::json_get(snap, "ended") {
+    Some(Obj(fs)) => {
+      let ended = base_codec::json_obj(fs)
+      let req_id = json_str_field(ended, "request")
+      let st_id = json_str_field(ended, "station")
+      let why = json_str_field(ended, "why")
+      if req_id != "" && st_id == store.station_id {
+        match rig_reqs.reqs.get(req_id) {
+          Some(r) if r.ws == ws && r.rig == rig_id => {
+            rig_reqs.reqs.ended_there(req_id, if why != "" { why } else { "over" })
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  // 2. Compare rig's live `grants` for this station against our delivered `Granted` requests.
+  let rig_obj = match base_codec::json_get(snap, "rig") {
+    Some(Obj(fs)) => base_codec::json_obj(fs)
+    _ => snap
+  }
+  match base_codec::json_get(rig_obj, "grants") {
+    Some(Arr(gs)) => {
+      let mine : Map[String, Int64] = Map::new()
+      for g in gs {
+        if json_str_field(g, "station") == store.station_id {
+          let rid = json_str_field(g, "request")
+          if rid != "" {
+            let until = match base_codec::json_get(g, "until") {
+              Some(Num(u, _)) => u.to_int64()
+              _ => 0L
+            }
+            mine.set(rid, until)
+          }
+        }
+      }
+      for r in rig_reqs.reqs.of_rig(ws, rig_id) {
+        if (r.status is station_rig::RequestStatus::Granted) && r.delivered {
+          match mine.get(r.id) {
+            Some(u) => if u > 0L { rig_reqs.reqs.held_there(r.id, u) }
+            None => rig_reqs.reqs.ended_there(r.id, "over")
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn handle_rig_heard_and_flush(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  outbox : RigOutboxState,
+  ws : String,
+  rig_id : String,
+  describe_json : String,
+  now_ms : Int64,
+) -> Unit {
+  if describe_json != "" {
+    match base_codec::json_parse(describe_json) {
+      Ok(snap) => {
+        if !rig_snapshot_order_accept(outbox, ws, rig_id, snap) { return }
+        record_rig_heard(outbox, ws, rig_id, true, describe_json, now_ms)
+        reconcile_rig_snapshot(store, rig_reqs, ws, rig_id, snap)
+      }
+      Err(_) => record_rig_heard(outbox, ws, rig_id, true, describe_json, now_ms)
+    }
+  }
+  let k = rig_pair_key(ws, rig_id)
+  match outbox.carry.get(k) {
+    Some(e) if e.over => { let _ = outbox.carry.remove(k) }
+    _ => ()
+  }
+  let _ = rig_outbox_flush_one(store, rig_reqs, outbox, ws, rig_id, now_ms)
+}
+
+fn handle_rig_outbox_enqueue_and_flush(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  outbox : RigOutboxState,
+  ws : String,
+  rig_id : String,
+  kind : String,
+  body_json : String,
+  now_ms : Int64,
+  reply : Channel[Result[Bool, String]],
+) -> Unit {
+  if !rig_outbox_queue(store.db, ws, rig_id, kind, body_json) {
+    let _ = reply.send(Err("failed to persist rig_outbox item"))
+    return
+  }
+  let delivered = rig_outbox_flush_one(store, rig_reqs, outbox, ws, rig_id, now_ms)
+  let _ = reply.send(Ok(delivered))
+}
+
+fn handle_rig_workspace_snapshot(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  outbox : RigOutboxState,
+  ws : String,
+  rig_ids_csv : String,
+  now_ms : Int64,
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  let rig_ids = if rig_ids_csv == "" { [] } else { rig_ids_csv.split(",") }
+  let out : Array[(String, base_codec::Json)] = []
+  for rid in rig_ids {
+    if rid == "" { continue }
+    let k = rig_pair_key(ws, rid)
+    // On-demand `rig.describe` when not yet heard (and flush any queued outbox items).
+    if !outbox.heard.contains(k) {
+      let rpc_fields : Array[(String, base_codec::Json)] = [
+        ("method", base_codec::json_str("rig.describe")),
+        ("workspace", base_codec::json_str(ws)),
+      ]
+      match forward_rig_rpc_raw(store.rig_host_bridge, ws, rid, rpc_fields) {
+        Ok(desc_j) => {
+          if rig_snapshot_order_accept(outbox, ws, rid, desc_j) {
+            record_rig_heard(outbox, ws, rid, true, base_codec::json_stringify(desc_j), now_ms)
+            reconcile_rig_snapshot(store, rig_reqs, ws, rid, desc_j)
+          }
+          let _ = rig_outbox_flush_one(store, rig_reqs, outbox, ws, rid, now_ms)
+        }
+        Err(_) => record_rig_heard(outbox, ws, rid, false, "", now_ms)
+      }
+    } else if rig_outbox_rows(store.db, ws, rid).length() > 0 {
+      let _ = rig_outbox_flush_one(store, rig_reqs, outbox, ws, rid, now_ms)
+    }
+    let h_opt = outbox.heard.get(k)
+    let req_arr : Array[base_codec::Json] = []
+    let open_reqs = rig_reqs.reqs.of_rig(ws, rid)
+    for r in open_reqs {
+      let is_pending = match r.status { station_rig::RequestStatus::Pending => true; _ => false }
+      if is_pending || !r.delivered {
+        let eff_to = match r.signed { Some(s) => s.body.timeout; None => r.timeout }
+        let rf : Array[(String, base_codec::Json)] = [
+          ("id", base_codec::json_str(r.id)),
+          ("station", base_codec::json_str(store.station_id)),
+          ("session", base_codec::json_str(r.session)),
+          ("chat", base_codec::json_str(r.chat)),
+          ("title", base_codec::json_str(r.title)),
+          ("by", base_codec::json_str(r.by)),
+          ("reason", base_codec::json_str(r.reason)),
+          ("timeout", host_form_to_base(station_rig::timeout_to_json(eff_to))),
+          ("at", base_codec::json_int64(r.at)),
+          ("status", base_codec::json_str(station_rig::request_status_str(r.status))),
+        ]
+        match r.device {
+          Some(d) => {
+            rf.push(("device", base_codec::json_str(d)))
+            rf.push(("deviceName", base_codec::json_str(r.device_name.unwrap_or(""))))
+          }
+          None => ()
+        }
+        req_arr.push(base_codec::json_obj(rf))
+      }
+    }
+    let item_fields : Array[(String, base_codec::Json)] = [
+      ("requests", base_codec::json_arr(req_arr)),
+    ]
+    match h_opt {
+      Some(h) => {
+        item_fields.push(("reached", base_codec::json_bool(h.reached)))
+        if h.at_ms > 0L { item_fields.push(("at", base_codec::json_int64(h.at_ms))) } else { item_fields.push(("at", base_codec::json_null())) }
+        if h.describe_json != "" {
+          match base_codec::json_parse(h.describe_json) {
+            Ok(dj) => item_fields.push(("describe", dj))
+            Err(_) => ()
+          }
+        }
+      }
+      None => {
+        item_fields.push(("reached", base_codec::json_null()))
+        item_fields.push(("at", base_codec::json_null()))
+      }
+    }
+    out.push((rid, base_codec::json_obj(item_fields)))
+  }
+  let _ = reply.send(Ok(base_codec::json_stringify(base_codec::json_obj(out))))
+}

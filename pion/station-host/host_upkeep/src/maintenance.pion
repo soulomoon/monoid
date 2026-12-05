@@ -1,0 +1,258 @@
+import "base_codec"
+import "sql_db"
+import "host_runtime"
+import "station_common"
+import "footprint"
+import "station_sys"
+
+// Session leases exclude live agents, jobs with a cwd in the workspace,
+// unarchive and restore. The session owner also owns transcript references.
+pub struct SessionMaintenance {
+  pub with_idle : (String,Int64,() -> Result[Unit,String]) -> Result[Bool,String]
+  pub with_archived : (String,Int64,() -> Result[Unit,String]) -> Result[Bool,String]
+  pub pack_history : (String,host_runtime::CancelToken) -> Result[Unit,String]
+}
+
+pub struct ArchiveCadence {
+  started : Int64
+  mut after_at : Int64
+  mut after_key : String
+}
+
+pub fn ArchiveCadence::new(started : Int64) -> ArchiveCadence {
+  ArchiveCadence::{started:started,after_at:0L,after_key:""}
+}
+
+pub fn ArchiveCadence::from_cursor(started : Int64, after_at : Int64, after_key : String) -> ArchiveCadence {
+  ArchiveCadence::{started:started,after_at:after_at,after_key:after_key}
+}
+
+pub fn ArchiveCadence::cursor(self : ArchiveCadence) -> (Int64, String) {
+  (self.after_at, self.after_key)
+}
+
+fn state_fields(w : World,data : String) -> Result[Array[(String,base_codec::Json)],String] {
+  let file = data + "/upkeep-state.json"
+  if !fs_exists(w,file) { return Ok([]) }
+  match fs_read(w,file) {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(Obj(fields)) => Ok(fields)
+      _ => Ok([])
+    }
+    Err(_) => Ok([])
+  }
+}
+
+fn save_field(w : World,data : String,key : String,value : base_codec::Json) -> Result[Unit,String] {
+  let fields = state_fields(w,data)?
+  base_codec::json_obj_set(fields,key,value)
+  fs_write_atomic_bytes(data + "/upkeep-state.json",base_codec::json_stringify(base_codec::json_obj(fields)).to_bytes())
+}
+
+pub fn ArchiveCadence::pack_unfinished_archived(self : ArchiveCadence,w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,low : Int64,owner : SessionMaintenance) -> Result[Int,String] {
+  self.pack_unfinished_archived_limit(w,t,db,data,low,16,owner)
+}
+
+pub fn ArchiveCadence::pack_unfinished_archived_limit(self : ArchiveCadence,w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,low : Int64,limit : Int,owner : SessionMaintenance) -> Result[Int,String] {
+  let max_attempts = if limit <= 0 { 16 } else { limit }
+  let floor = if self.after_at >= low { self.after_at } else { low }
+  let rows = match db.all("SELECT key, workspace, archived_at FROM sessions WHERE archived_at IS NOT NULL AND archived_at>? AND (archived_at,key)>(?,?) ORDER BY archived_at,key LIMIT 256",[base_codec::json_int64(low),base_codec::json_int64(floor),base_codec::json_str(if floor == self.after_at { self.after_key } else { "" })]) {
+    Ok(rows) => rows; Err(e) => return Err(e.message)
+  }
+  let mut attempted = 0
+  let mut packed = 0
+  let mut error : Option[String] = None
+  for row in rows {
+    if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+    let key = match row.get("key") { Some(Str(s)) => s; _ => return Err("invalid session key") }
+    let at = match row.get("archived_at") { Some(Num(n,_)) => n.to_int64(); _ => return Err("invalid archive time") }
+    self.after_at = at
+    self.after_key = key
+    let ws = match row.get("workspace") { Some(Str(s)) => archive_path(data,s); _ => continue }
+    let room = match room_for(data,ws) { Some(r) => r; None => continue }
+    if ws != room + "/workspace" || stat(room + "/cold").kind != 0 { continue }
+    attempted += 1
+    let result = (owner.with_archived)(key,at,fn() -> Result[Unit,String] {
+      if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+      // (Windows: the workspace left unpacked and the chat still made cold, as Node marks one it cannot pack, so its
+      // transcripts are packed and it is not tried again each round: pack_workspace)
+      if stat(room + "/workspace.tar.zst").kind == 0 {
+        if station_sys::os_name() != "win32" { pack_workspace(w,t,data,ws,fn() -> Bool { !host_runtime::cancelled(t) })? }
+      } else if stat(room + "/workspace.tar.zst").kind != 2 || stat(room + "/workspace.retiring").kind != 0 || fs_list_dir(w,ws).length() > 0 {
+        return Err("workspace has an unfinished retirement")
+      }
+      (owner.pack_history)(key,t)?
+      if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+      fs_write_atomic_bytes(room + "/cold","".to_bytes())
+    })
+    match result { Ok(true) => packed += 1; Ok(false) => (); Err(e) => error = Some(e) }
+    if attempted == max_attempts { break }
+  }
+  if attempted < max_attempts && rows.length() < 256 { self.after_at = 0L; self.after_key = "" }
+  match error { Some(e) => Err(e); None => Ok(packed) }
+}
+
+// A full walk recognizes producer-owned build directories using Station's
+// footprint library. A partial walk, an outside path, or a lost lease retains
+// the workspace. Session documents, uploads and transcripts stay in place.
+pub fn reclaim_rebuildable(w : World,t : host_runtime::CancelToken,data : String,workspace : String) -> Result[Int,String] {
+  let ws = archive_path(data,workspace)
+  let room = match room_for(data,ws) { Some(s) => s; None => return Err("not a station workspace") }
+  if ws != room + "/workspace" || real(ws) != Some(ws) { return Err("workspace changed") }
+  let ask = FootprintAsk::{path:ws,stop_after:9223372036854775807L,max_entries:1000000,max_duration_ms:60000}.to_json_value()
+  let fields = match ask { Obj(f) => f; _ => return Err("invalid footprint query") }
+  base_codec::json_obj_set(fields,"finding",base_codec::json_bool(true))
+  base_codec::json_obj_set(fields,"strict",base_codec::json_bool(true))
+  let result = footprint::answer(base_codec::json_stringify(base_codec::json_obj(fields)),"/")
+  if !station_common::json_bool_field(result,"complete").unwrap_or(false) { return Err("incomplete workspace measurement") }
+  let found = match base_codec::json_get(result,"rebuild") { Some(Arr(xs)) => xs; _ => return Err("missing rebuildable directories") }
+  let real_data = real(data).unwrap_or(data)
+  let mut removed = 0
+  for item in found {
+    if host_runtime::cancelled(t) { return Err("workspace reclaim cancelled") }
+    let pair = match item { Arr(xs) => xs; _ => continue }
+    if pair.length() != 2 { continue }
+    let path = match pair[0] { Str(p) => p; _ => continue }
+    if path == ws || !within(path,ws) || real(path) != Some(path) || stat(path).kind != 1 { continue }
+    check_mounts(w,t,path)?
+    remove_tree_under_root_cancellable(w,t,real_data,path,60000)?
+    removed += 1
+  }
+  Ok(removed)
+}
+
+pub fn ArchiveCadence::run_archive_upkeep_if_due(self : ArchiveCadence,w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,now : Int64,ttl : Int64,owner : SessionMaintenance) -> Result[Int,String] {
+  let fields = state_fields(w,data)?
+  let state = base_codec::json_obj(fields)
+  let last = station_common::json_int64_field(state,"lastArchiveUpkeepAt").unwrap_or(0L)
+  if now-self.started < 60000L || now-last < 600000L { return Ok(0) }
+  let packed = self.pack_unfinished_archived(w,t,db,data,if ttl>0L { now-ttl } else { -1L },owner)
+  let measured = clean_idle(w,t,db,data,now,owner)
+  if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+  save_field(w,data,"lastArchiveUpkeepAt",base_codec::json_int64(now))?
+  Ok(packed? + measured?)
+}
+
+pub fn ArchiveCadence::run_archive_upkeep_if_due_locked(self : ArchiveCadence,w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,now : Int64,ttl : Int64,owner : SessionMaintenance,lock : Mutex[Int]) -> Result[Bool,String] {
+  let _ = lock.lock()
+  let fields = state_fields(w,data)
+  lock.unlock()
+  let state = base_codec::json_obj(fields?)
+  let last = station_common::json_int64_field(state,"lastArchiveUpkeepAt").unwrap_or(0L)
+  if now-self.started < 60000L || now-last < 600000L { return Ok(false) }
+  let packed = self.pack_unfinished_archived(w,t,db,data,if ttl>0L { now-ttl } else { -1L },owner)
+  let measured = clean_idle_custom(w,t,db,data,now,86400000L,16,owner,lock,None)
+  if host_runtime::cancelled(t) { return Err("archive upkeep cancelled") }
+  let _ = lock.lock()
+  let saved = save_field(w,data,"lastArchiveUpkeepAt",base_codec::json_int64(now))
+  lock.unlock()
+  saved?
+  let _ = packed?
+  let _ = measured?
+  Ok(true)
+}
+
+fn clean_idle(w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,now : Int64,owner : SessionMaintenance) -> Result[Int,String] {
+  let local_lock = Mutex::new(0)
+  clean_idle_custom(w,t,db,data,now,86400000L,16,owner,local_lock,None)
+}
+
+pub fn clean_idle_custom(w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,now : Int64,idle_ms : Int64,limit : Int,owner : SessionMaintenance,lock : Mutex[Int],low_bytes : Option[Int64]) -> Result[Int,String] {
+  match low_bytes {
+    Some(low) => match disk_space(data) {
+      Some((free,_)) if free >= low => return Ok(0)
+      _ => ()
+    }
+    None => ()
+  }
+  let max_count = if limit <= 0 { 16 } else { limit }
+  let _ = lock.lock()
+  let initial_fields = state_fields(w,data)
+  lock.unlock()
+  let state = base_codec::json_obj(initial_fields?)
+  let memo = match (station_common::json_int64_field(state,"idleMeasuredVersion"),base_codec::json_get(state,"idleMeasured")) {
+    (Some(v),Some(Obj(fields))) => if v == 2L { fields } else { [] }
+    _ => []
+  }
+  let added : Array[(String,Int64)] = []
+  let mut count = 0
+  let mut after = -1L
+  let mut key_after = ""
+  while count < max_count {
+    if host_runtime::cancelled(t) { return Err("idle upkeep cancelled") }
+    match low_bytes {
+      Some(low) => match disk_space(data) {
+        Some((free,_)) if free >= low => break
+        _ => ()
+      }
+      None => ()
+    }
+    let rows = match db.all("SELECT key,workspace,last_active_at FROM sessions WHERE archived_at IS NULL AND last_active_at<=? AND (last_active_at,key)>(?,?) ORDER BY last_active_at,key LIMIT 128",[base_codec::json_int64(now-idle_ms),base_codec::json_int64(after),base_codec::json_str(key_after)]) { Ok(xs) => xs; Err(e) => return Err(e.message) }
+    for row in rows {
+      let key = match row.get("key") { Some(Str(k)) => k; _ => return Err("invalid session key") }
+      let at = match row.get("last_active_at") { Some(Num(n,_)) => n.to_int64(); _ => return Err("invalid last activity") }
+      after = at
+      key_after = key
+      if station_common::json_int64_field(base_codec::json_obj(memo),key) == Some(at) { continue }
+      let ws = match row.get("workspace") { Some(Str(s)) => archive_path(data,s); _ => continue }
+      if room_for(data,ws).is_none() { continue }
+      match (owner.with_idle)(key,at,fn() -> Result[Unit,String] { let _ = reclaim_rebuildable(w,t,data,ws)?; Ok(()) }) {
+        Ok(true) => {
+          base_codec::json_obj_set(memo,key,base_codec::json_int64(at))
+          added.push((key,at))
+          count += 1
+        }
+        Ok(false) => ()
+        Err(e) => {
+          if host_runtime::cancelled(t) { return Err("idle upkeep cancelled") }
+          io_eprintln(w,"idle upkeep for " + key + ": " + e)
+        }
+      }
+      if count == max_count { break }
+    }
+    if rows.length() < 128 { break }
+  }
+  let _ = lock.lock()
+  let save_res = fn() -> Result[Unit,String] {
+    let fields = state_fields(w,data)?
+    let fresh_state = base_codec::json_obj(fields)
+    let merged = match (station_common::json_int64_field(fresh_state,"idleMeasuredVersion"),base_codec::json_get(fresh_state,"idleMeasured")) {
+      (Some(v),Some(Obj(fs))) => if v == 2L { fs } else { [] }
+      _ => []
+    }
+    for pair in added {
+      let (k,v) = pair
+      base_codec::json_obj_set(merged,k,base_codec::json_int64(v))
+    }
+    let retained : Array[(String,base_codec::Json)] = []
+    for i in 0..<merged.length() { if i >= merged.length()-4096 { retained.push(merged[i]) } }
+    base_codec::json_obj_set(fields,"idleMeasuredVersion",base_codec::json_int(2))
+    base_codec::json_obj_set(fields,"idleMeasured",base_codec::json_obj(retained))
+    fs_write_atomic_bytes(data + "/upkeep-state.json",base_codec::json_stringify(base_codec::json_obj(fields)).to_bytes())
+  }()
+  lock.unlock()
+  save_res?
+  Ok(count)
+}
+
+// The session owner starts this worker once it can grant leases. Its stop
+// token also interrupts pack and reclaim operations during handover.
+pub fn patrol_sessions(w : World,t : host_runtime::CancelToken,data : String,owner : SessionMaintenance,ttl : Int64,measure : (sql_db::Db,Int64) -> Result[Unit,String]) -> Result[Unit,String] {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,t)
+  let poll = opened?
+  let db = match sql_db::Db::attach(data + "/stillfail.db") { Ok(d) => d; Err(e) => { poll.close(w); return Err(e.message) } }
+  let cadence = ArchiveCadence::new(clock_now_ms(w))
+  let result = fn() -> Result[Unit,String] {
+    while !host_runtime::cancelled(t) {
+      let _ = poll.wait(w,60000)?
+      if host_runtime::cancelled(t) { break }
+      let now = clock_now_ms(w)
+      match measure(db,now) { Err(e) => io_eprintln(w,e); Ok(_) => () }
+      match cadence.run_archive_upkeep_if_due(w,t,db,data,now,ttl,owner) { Err(e) => io_eprintln(w,e); Ok(_) => () }
+    }
+    Ok(())
+  }()
+  db.close()
+  poll.close(w)
+  result
+}

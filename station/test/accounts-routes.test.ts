@@ -18,7 +18,7 @@ import { ConfigFile } from "../src/ops/config.ts";
 import { tr } from "../src/ops/i18n.ts";
 import { profileEnv } from "../src/agents/profiles.ts";
 import { fingerprint } from "../src/sessions/decision.ts";
-import { DEFAULT_POLICY } from "../src/sessions/archive-policy.ts";
+import { defaultPolicy } from "../src/sessions/archive-policy.ts";
 import { Store } from "../src/store/store.ts";
 import { SessionChatPreparation, sessionChatReady } from "./reference/backfill/session-chat-index.ts";
 import { approval, exe, fakeBrowser, fakeLogin, machine as fakeMachine, provider, script, temp, until, upon } from "./accounts-fakes.ts";
@@ -31,7 +31,7 @@ const member = viewer("dev@example.com", "member");
 
 type Rig = Awaited<ReturnType<typeof rig>>;
 
-async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; codebuddy?: AccountsDeps["codebuddy"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean } = {}) {
+async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; codebuddy?: AccountsDeps["codebuddy"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean; loginBack?: AccountsDeps["loginBack"] } = {}) {
   const data = o.data ?? temp("routes");
   const path = join(data, "config.json");
   if (!existsSync(path)) {
@@ -80,6 +80,7 @@ async function rig(o: { approval?: string; data?: string; store?: Store; quota?:
     workspaces: () => o.workspaces ?? [],
     shared: o.shared,
     urls: o.urls,
+    loginBack: o.loginBack,
     ...(o.claudeVersion !== undefined ? { claudeVersion: () => o.claudeVersion! } : {}),
   });
   accounts.start();
@@ -236,6 +237,119 @@ describe("the accounts routes", { concurrency: true }, () => {
       assert.deepEqual(t.accounts.profilesView(at("W2")).map((p) => [p.id, p.serves]), [["cc", false], ["cx", true], ["sh-cue", true]]);
       assert.deepEqual(t.accounts.profilesView(at("W3")).map((p) => p.id), ["cc", "cx"]);
       assert.deepEqual(t.accounts.profilesView().map((p) => p.id), ["cc", "cx", "sh-cue"]);
+    } finally { await t.close(); }
+  });
+
+  test("PUT /profiles/:id withheld edits affect owned profiles in home or joined workspaces and leave borrowed copies to the host", async () => {
+    const data = temp("routes");
+    writeFileSync(join(data, "config.json"), JSON.stringify({
+      profiles: [
+        { id: "cc", runtime: "claude", home: "homes/cc" },
+        { id: "sh-cue", runtime: "claude", access: { kind: "subscription" }, home: "homes/sh-cue", share: { id: "sh-cue", borrowed: true, host: "6".repeat(64), email: "cue@example.com", workspaces: ["W1", "W2"] } },
+      ],
+      connects: [],
+    }));
+    const gone: Array<[string, readonly string[] | undefined]> = [];
+    const t = await rig({
+      data,
+      workspaces: ["W1", "W2", "W3"],
+      hub: { accounts: { setHealth: () => {}, healthOf: () => ({}) }, profileGone: async (id: string, ws?: readonly string[]) => { gone.push([id, ws]); } },
+    });
+    try {
+      const homeOwner = { ...owner, workspace: "W1", home: true };
+      const joinedAdmin = { ...viewer("guest@example.com", "admin"), workspace: "W2", home: false };
+      const joinedMember = { ...viewer("mem@example.com", "member"), workspace: "W2", home: false };
+      // Validation and permissions
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["W1"] }, joinedMember))[0], 403);
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["../bad"] }, homeOwner))[0], 400);
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["W1"], workspaces: ["W2"] }, homeOwner))[0], 400);
+      // Withhold home workspace W1 on owned profile cc
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["W1"] }, homeOwner))[0], 200);
+      assert.deepEqual(t.profile("cc")?.withheld, ["W1"]);
+      assert.deepEqual(gone, [["cc", ["W1"]]]);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.serves, false);
+      assert.deepEqual(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.withheld, ["W1"]);
+      assert.equal(t.accounts.profilesView(joinedAdmin).find((p) => p.id === "cc")?.serves, true);
+      // Non-manager viewer only sees their own workspace in withheld
+      assert.equal(t.accounts.profilesView(joinedMember).find((p) => p.id === "cc")?.withheld, undefined);
+      // Legacy workspaces edit preserves home W1 in withheld
+      assert.equal((await t.call("PUT", "/profiles/cc", { workspaces: ["W3"] }, homeOwner))[0], 200);
+      assert.deepEqual(t.profile("cc")?.withheld, ["W1", "W2"]);
+      assert.deepEqual(gone[1], ["cc", ["W2"]]);
+      // Re-enable all with withheld: []
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: [] }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.withheld, undefined);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.serves, true);
+      assert.equal((await t.call("PUT", "/profiles/sh-cue", { withheld: ["W2"] }, joinedAdmin))[0], 409);
+      assert.equal(t.profile("sh-cue")?.withheld, undefined);
+      assert.equal(gone.length, 2);
+      assert.equal(t.accounts.profilesView(joinedAdmin).find((p) => p.id === "sh-cue")?.serves, true);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "sh-cue")?.serves, true);
+      // Turning off the last remaining workspace collapses to global disable (enabled: false, withheld cleared).
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["W1", "W2"] }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, true);
+      assert.deepEqual(t.profile("cc")?.withheld, ["W1", "W2"]);
+      assert.equal((await t.call("PUT", "/profiles/cc", { withheld: ["W1", "W2", "W3"] }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, false);
+      assert.equal(t.profile("cc")?.withheld, undefined);
+      assert.deepEqual(gone.at(-1), ["cc", undefined]);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.withheld, undefined);
+      // Re-enabling a single workspace from global disable atomically restores enabled and withholds the rest; nothing
+      // ran on it while it was off, so no sessions are moved off the workspaces it stays off in.
+      const goneBeforeEnable = gone.length;
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true, withheld: ["W2", "W3"] }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, true);
+      assert.deepEqual(t.profile("cc")?.withheld, ["W2", "W3"]);
+      assert.equal(gone.length, goneBeforeEnable);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.serves, true);
+      assert.equal(t.accounts.profilesView(joinedAdmin).find((p) => p.id === "cc")?.serves, false);
+      // Explicit global disable clears withheld to canonical form.
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: false }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, false);
+      assert.equal(t.profile("cc")?.withheld, undefined);
+      // Explicit global enable restores every workspace.
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true, withheld: [] }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, true);
+      assert.equal(t.profile("cc")?.withheld, undefined);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.serves, true);
+      assert.equal(t.accounts.profilesView(joinedAdmin).find((p) => p.id === "cc")?.serves, true);
+    } finally { await t.close(); }
+  });
+
+  test("PUT /profiles/:id enabled is the managers' alone, so a member cannot clear a manager's withheld by turning it off and on", async () => {
+    const data = temp("routes");
+    writeFileSync(join(data, "config.json"), JSON.stringify({
+      profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", withheld: ["W2"] }],
+      connects: [],
+    }));
+    const t = await rig({ data, workspaces: ["W1", "W2"] });
+    try {
+      const joinedMember = { ...viewer("mem@example.com", "member"), workspace: "W2", home: false };
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: false }, joinedMember))[0], 403);
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true }, joinedMember))[0], 403);
+      assert.equal(t.profile("cc")?.enabled, true);
+      assert.deepEqual(t.profile("cc")?.withheld, ["W2"]);
+      assert.equal(t.accounts.profilesView(joinedMember).find((p) => p.id === "cc")?.serves, false);
+    } finally { await t.close(); }
+  });
+
+  test("PUT /profiles/:id enabled: true on a disabled profile with a stale withheld turns it on everywhere", async () => {
+    const data = temp("routes");
+    // As written before global disable cleared withheld: off, with W1 still withheld underneath.
+    writeFileSync(join(data, "config.json"), JSON.stringify({
+      profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", enabled: false, withheld: ["W1"] }],
+      connects: [],
+    }));
+    const t = await rig({ data, workspaces: ["W1", "W2"] });
+    try {
+      const homeOwner = { ...owner, workspace: "W1", home: true };
+      const joinedAdmin = { ...viewer("guest@example.com", "admin"), workspace: "W2", home: false };
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.withheld, undefined);
+      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true }, homeOwner))[0], 200);
+      assert.equal(t.profile("cc")?.enabled, true);
+      assert.equal(t.profile("cc")?.withheld, undefined);
+      assert.equal(t.accounts.profilesView(homeOwner).find((p) => p.id === "cc")?.serves, true);
+      assert.equal(t.accounts.profilesView(joinedAdmin).find((p) => p.id === "cc")?.serves, true);
     } finally { await t.close(); }
   });
 
@@ -785,6 +899,18 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.equal(s.view("machine-claude")!.backgroundOnMessage, false);
     assert.equal((await s.call("PUT", "/profiles/machine-claude", { backgroundOnMessage: true }))[0], 200);
     assert.equal(profile().backgroundOnMessage, true);
+    // Claude Code Artifacts switch: on by default, toggled on/off per profile, preserved across unrelated edits, validated.
+    assert.equal(profile().claudeArtifacts, true);
+    assert.equal(s.view("machine-claude")!.claudeArtifacts, true);
+    assert.equal((await s.call("PUT", "/profiles/machine-claude", { claudeArtifacts: "no" }))[0], 400);
+    assert.equal((await s.call("PUT", "/profiles/machine-claude", { claudeArtifacts: false }))[0], 200);
+    assert.equal(profile().claudeArtifacts, false);
+    assert.equal(s.view("machine-claude")!.claudeArtifacts, false);
+    assert.equal((await s.call("PUT", "/profiles/machine-claude", { models: ["claude-z"] }))[0], 200);
+    assert.equal(s.view("machine-claude")!.claudeArtifacts, false);
+    assert.equal((await s.call("PUT", "/profiles/machine-claude", { claudeArtifacts: true }))[0], 200);
+    assert.equal(profile().claudeArtifacts, true);
+    assert.equal(s.view("machine-claude")!.claudeArtifacts, true);
     assert.equal((await s.call("POST", "/profiles/machine-claude/login"))[0], 400);
     // Stopped: the profile goes; it can be made again from the machine's login.
     assert.equal((await s.call("DELETE", "/profiles/machine-claude"))[0], 200);
@@ -900,9 +1026,7 @@ describe("the accounts routes", { concurrency: true }, () => {
     };
     // What a sign-in's end does (Accounts.start, logins.changes): what the home says read anew.
     const told = () => {
-      const a = t.accounts as any;
-      a.homes.delete("sx");
-      a.homesChanged++;
+      (t.accounts as any).invalidateHome("sx");
     };
     told();
     signIn("a@x.com");
@@ -1545,7 +1669,9 @@ describe("the accounts routes", { concurrency: true }, () => {
     // Pages from before the policy list the checks one by one.
     assert.deepEqual(view.recent.map((r: any) => [r.title, r.label]), [["old", "已做完 · 推荐归档"], ["loose", "检查失败"], ["修登录页", "已落地 · 推荐归档"], ["修登录页", "等人看结果 · 不推荐"]]);
     const policy = view.policy;
-    assert.equal(policy.text, DEFAULT_POLICY.policy);
+    assert.equal(policy.text, defaultPolicy().policy);
+    assert.match(policy.text, /^agent 说做完了以后，看这个 chat 里用户要的东西现在怎么样了。/);
+    assert.deepEqual(policy.options.map((o: any) => o.name), ["已回答", "已落地", "不要了", "agent 还有活", "等人看结果", "等人回答", "等人去做", "看不出来"]);
     assert.equal(policy.edited, false);
     assert.equal(policy.change, null);
     assert.deepEqual([policy.checked, policy.failed], [3, 1]);
@@ -1555,14 +1681,14 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.deepEqual(landed.chats.map((c: any) => [c.title, c.recommended]), [["修登录页", true]]);
     assert.equal(policy.options.find((o: any) => o.id === "awaiting_review").count, 0);
     // Changed by a manager: kept by who, with what changed; a member is refused, and so is a policy that cannot be.
-    const options = DEFAULT_POLICY.options.filter((o) => o.id !== "uncertain");
+    const options = defaultPolicy().options.filter((o) => o.id !== "uncertain");
     assert.deepEqual(await t.call("PUT", "/automatic-decisions/policy", { policy: "x", options }, member), [403, { error: "只有 workspace 管理员能改归档策略" }]);
     assert.deepEqual(await t.call("PUT", "/automatic-decisions/policy", { policy: "x", options: options.map((o) => ({ ...o, archive: true })) }), [400, { error: "至少要有一个不推荐的选项" }]);
     const [status, overview] = await t.call("PUT", "/automatic-decisions/policy", { policy: "只看用户最初要的东西", options });
     assert.equal(status, 200);
     const after = overview.automaticDecisions.policy;
     assert.equal(after.text, "只看用户最初要的东西");
-    assert.equal(after.options.length, DEFAULT_POLICY.options.length - 1);
+    assert.equal(after.options.length, defaultPolicy().options.length - 1);
     assert.deepEqual(after.change.by, { kind: "person", email: "owner@example.com", name: null });
     assert.equal(after.change.summary, "改了策略，删了「看不出来」");
     await t.close();
@@ -1658,7 +1784,7 @@ test("an overview names only the visible chats once when it makes the archive po
     t.store.recordDecision("b1", decision);
     for (let i = 0; i < 30; i++) t.store.recordDecision("w", decision);
     t.store.recordDecision("b2", decision);
-    t.store.setArchivePolicy(DEFAULT_POLICY, { kind: "agent", session: "b2" }, "edit", "B");
+    t.store.setArchivePolicy(defaultPolicy(), { kind: "agent", session: "b2" }, "edit", "B");
 
     const named: string[] = [];
     let policies = 0;
@@ -1825,6 +1951,519 @@ test("Claude askQuota strips recheck, triggers check once when ok, and recovers 
   }
 });
 
+test("a subscription's plan going Pro to Free and back is checked again, its tier's models followed without editing config.json", async () => {
+  const data = temp("plan-tier");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "subscription" }, model: "gpt-6.2-astra", models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  let tier: "pro" | "free" = "pro";
+  let plan: string | undefined = "pro";
+  let fails = 0;
+  let checks = 0;
+  const t = await rig({
+    data,
+    // (a sign-in's file can say "pro" a while after the account went Free: the model list is what tells)
+    check: async () => {
+      checks++;
+      if (fails > 0) {
+        fails--;
+        return { state: "failed", detail: "unreachable", models: null, checkedAt: checks };
+      }
+      return tier === "pro"
+        ? { state: "ok", detail: "pro", plan: "pro", models: ["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6-luna"], checkedAt: checks }
+        : { state: "ok", detail: "free", plan: "pro", models: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"], checkedAt: checks };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, ...(plan !== undefined ? { plan } : {}) }),
+  });
+  const kept = async () => {
+    await t.config.written();
+    const p = JSON.parse(readFileSync(t.path, "utf8")).profiles[0];
+    assert.deepEqual([p.models, p.model], [["gpt-6-luna", "gpt-6.2-astra"], "gpt-6.2-astra"]);
+  };
+  try {
+    await t.accounts.check("cx");
+    await until(() => t.accounts.health("cx").quota?.plan === "pro", "the first allowance read");
+    await settle();
+    assert.equal(checks, 1);
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    assert.equal(t.profile("cx")?.model, "gpt-6.2-astra");
+
+    // An allowance naming no plan in between, then Free; the first check again fails.
+    plan = undefined;
+    await t.accounts.refreshQuota("cx");
+    await settle();
+    assert.equal(checks, 1);
+    tier = "free";
+    plan = "free";
+    fails = 1;
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 2, "the plan's change checks it again");
+    await settle();
+    // The failed check is asked again on the next allowance read, though it names the same plan.
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 3, "a failed check is asked again");
+    await settle();
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna"]);
+    assert.deepEqual(t.profile("cx")?.models, ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-terra"]);
+    assert.equal(t.profile("cx")?.model, undefined);
+    // config.json keeps what was named and its default, for the tier to come back to.
+    await kept();
+
+    // The same plan again, checked: nothing more.
+    await t.accounts.refreshQuota("cx");
+    await settle();
+    assert.equal(checks, 3);
+
+    tier = "pro";
+    plan = "pro";
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 4, "back to Pro checks it again");
+    await settle();
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    assert.equal(t.profile("cx")?.model, "gpt-6.2-astra");
+    await kept();
+  } finally {
+    await t.close();
+  }
+});
+
+test("a plan read before a restart is the one held to after it: Pro then, Free now, checks it again", async () => {
+  const data = temp("plan-restart");
+  const db = join(data, "stillfail.db");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  let plan = "pro";
+  let checks = 0;
+  // (its check names no plan: only the allowance read before the restart says it was Pro)
+  const check = async () => {
+    checks++;
+    return { state: "ok" as const, detail: plan, models: plan === "pro" ? ["gpt-6-luna", "gpt-6.2-astra"] : ["gpt-6-luna"], checkedAt: checks };
+  };
+  const readQuota = async () => ({ state: "ok" as const, windows: [], detail: null, checkedAt: 0, plan });
+  const first = await rig({ data, store: Store.open(db, null), check, readQuota });
+  try {
+    await first.accounts.check("cx");
+    await until(() => first.accounts.health("cx").quota?.plan === "pro", "the allowance read before the restart");
+    await settle();
+  } finally {
+    await first.close();
+  }
+  plan = "free";
+  const again = await rig({ data, store: Store.open(db, null), check, readQuota });
+  try {
+    const before = checks;
+    await again.accounts.refreshQuota("cx");
+    await until(() => checks === before + 1, "Free after the restart checks it again");
+    await settle();
+    assert.deepEqual(again.profile("cx")?.named, ["gpt-6-luna"]);
+    assert.equal(again.accounts.health("cx").check?.modelsPlan, "free");
+  } finally {
+    await again.close();
+  }
+  // Read under Free and kept so: a third start reading Free again checks nothing.
+  const third = await rig({ data, store: Store.open(db, null), check, readQuota });
+  try {
+    assert.equal(third.accounts.health("cx").check?.modelsPlan, "free");
+    const before = checks;
+    await third.accounts.refreshQuota("cx");
+    await settle();
+    assert.equal(checks, before);
+  } finally {
+    await third.close();
+  }
+});
+
+test("a check that kept the models listed before (model/list failed) does not end the asking for a changed plan", async () => {
+  const data = temp("plan-stale-models");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  let tier: "pro" | "free" = "pro";
+  let listFails = 0;
+  let checks = 0;
+  const codex = () => ({
+    rateLimits: async () => ({}),
+    resetQuota: async () => ({}),
+    loginChanged: async () => {},
+    models: async () => {
+      if (listFails > 0) {
+        listFails--;
+        throw new Error("model/list unreachable");
+      }
+      return { models: tier === "pro" ? ["gpt-6-luna", "gpt-6.2-astra"] : ["gpt-6-luna"], efforts: new Map() };
+    },
+  });
+  const t = await rig({
+    data,
+    codex: codex as any,
+    check: async () => {
+      checks++;
+      return { state: "ok", detail: "ok", models: null, checkedAt: checks };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, plan: tier }),
+  });
+  try {
+    await t.accounts.check("cx");
+    await until(() => t.accounts.health("cx").quota?.plan === "pro", "the first allowance read");
+    await settle();
+    const before = checks;
+    tier = "free";
+    listFails = 1;
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === before + 1, "the plan's change checks it again");
+    await settle();
+    // Its models kept from Pro, said read under Pro: asked again on the next allowance read.
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "pro");
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === before + 2, "a check on models kept from before is asked again");
+    await settle();
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna"]);
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "free");
+    await t.accounts.refreshQuota("cx");
+    await settle();
+    assert.equal(checks, before + 2, "answered: the same plan asks nothing more");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a borrowed Codex subscription whose lent login reads another plan asks its host again until its models are the new plan's", async () => {
+  const data = temp("plan-borrowed");
+  const home = join(data, "homes", "bx");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "bx", runtime: "codex", home: "homes/bx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"], share: { id: "s1", borrowed: true, host: "H" } }], connects: [] }));
+  const jwt = ["{}", JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 }), "s"].map((x) => Buffer.from(x).toString("base64url")).join(".");
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ tokens: { access_token: jwt, account_id: "acct" } }));
+  let plan = "pro";
+  const chatgpt = await provider(() => ({ status: 200, body: { plan_type: plan, rate_limit: { primary_window: { used_percent: 20 } } } }));
+  // The host's check: Pro until it has been asked twice after the change (the first answer its check from before).
+  let hostPlan = "pro";
+  const asked: boolean[] = [];
+  const shared = {
+    status: async (_profile: unknown, recheck?: boolean) => {
+      asked.push(recheck === true);
+      if (asked.length >= 3) hostPlan = "free";
+      return { check: { state: "ok" as const, detail: "host", modelsPlan: hostPlan, models: hostPlan === "pro" ? ["gpt-6-luna", "gpt-6.2-astra"] : ["gpt-6-luna"], checkedAt: asked.length }, quota: null };
+    },
+    view: () => null,
+  };
+  const codex = () => ({ rateLimits: async () => ({}), resetQuota: async () => ({}), models: async () => ({ models: [], efforts: new Map() }), loginChanged: async () => {} });
+  const t = await rig({ data, shared, codex: codex as any, urls: { ...URLS, chatgpt: chatgpt.base } });
+  try {
+    await t.accounts.check("bx");
+    await t.accounts.refreshQuota("bx");
+    await settle();
+    assert.equal(t.accounts.health("bx").quota?.plan, "pro");
+    assert.deepEqual(asked, [false]);
+    plan = "free";
+    await t.accounts.refreshQuota("bx");
+    await until(() => asked.length === 2, "its host is asked anew");
+    await settle();
+    assert.ok(asked.every((r) => !r), "never asking its host to recheck (that revokes the host's login)");
+    // The host's cache from before (Pro): still asked anew on the next read.
+    assert.deepEqual(t.profile("bx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    await t.accounts.refreshQuota("bx");
+    await until(() => asked.length === 3, "its host is asked anew again");
+    await settle();
+    assert.deepEqual(t.profile("bx")?.named, ["gpt-6-luna"]);
+    await t.accounts.refreshQuota("bx");
+    await settle();
+    assert.equal(asked.length, 3, "its models the new plan's: nothing more asked");
+  } finally {
+    await chatgpt.close();
+    await t.close();
+  }
+});
+
+test("a list asked under Pro and answered after a Free allowance is said read under Pro", async () => {
+  const data = temp("plan-in-flight");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    // (gpt-6.2-astra comes from a check's list alone: what runs it is the list kept)
+    profiles: [{ id: "cx", runtime: "claude", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna"] }],
+    connects: [],
+  }));
+  let plan = "pro";
+  let held: (() => void) | null = null;
+  let hold = false;
+  const t = await rig({
+    data,
+    check: async () => {
+      const listed = plan === "pro" ? ["gpt-6-luna", "gpt-6.2-astra"] : ["gpt-6-luna"];
+      // (one held: its list read under Pro, answered once an allowance naming Free was read)
+      if (hold) {
+        hold = false;
+        await new Promise<void>((go) => { held = go; });
+      }
+      return { state: "ok", detail: "", models: listed, checkedAt: 1 };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, plan }),
+  });
+  try {
+    await t.accounts.refreshQuota("cx");
+    await t.accounts.check("cx");
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "pro");
+    hold = true;
+    const late = t.accounts.check("cx").catch(() => null);
+    await until(() => held !== null, "the check under way");
+    plan = "free";
+    await t.accounts.refreshQuota("cx");
+    await settle();
+    // (the Free allowance had it read again: kept before the held one answers)
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "free");
+    held!();
+    await late;
+    await settle();
+    // The held Pro answer, older than the Free one kept, is dropped.
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "free");
+    assert.ok(!t.accounts.health("cx").check!.models!.includes("gpt-6.2-astra"));
+    assert.ok(!t.profile("cx")!.models.includes("gpt-6.2-astra"));
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna"]);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a borrowed subscription's host answers out of order: a Pro one asked first and answering last is dropped", async () => {
+  const data = temp("plan-borrowed-order");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "bx", runtime: "claude", home: "homes/bx", access: { kind: "subscription" }, models: ["gpt-6-luna"], share: { id: "s1", borrowed: true, host: "H" } }],
+    connects: [],
+  }));
+  let held: (() => void) | null = null;
+  let calls = 0;
+  const shared = {
+    status: async () => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((go) => { held = go; });
+        return { check: { state: "ok" as const, detail: "pro", modelsPlan: "pro", models: ["gpt-6-luna", "gpt-6.2-astra"], checkedAt: 1 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 1, plan: "pro" } };
+      }
+      return { check: { state: "ok" as const, detail: "free", modelsPlan: "free", models: ["gpt-6-luna"], checkedAt: 2 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 2, plan: "free" } };
+    },
+    view: () => null,
+  };
+  const t = await rig({ data, shared: shared as any });
+  try {
+    const first = t.accounts.check("bx");
+    await until(() => held !== null, "the first asked");
+    await t.accounts.check("bx");
+    assert.equal(t.accounts.health("bx").check?.modelsPlan, "free");
+    held!();
+    await first;
+    await settle();
+    assert.equal(t.accounts.health("bx").check?.modelsPlan, "free");
+    assert.equal(t.accounts.health("bx").quota?.plan, "free");
+    assert.ok(!t.profile("bx")!.models.includes("gpt-6.2-astra"));
+  } finally {
+    await t.close();
+  }
+});
+
+test("a borrowed subscription's host unreachable for a moment keeps nothing: a Free answer asked before still lands", async () => {
+  const data = temp("plan-borrowed-grace");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "bx", runtime: "claude", home: "homes/bx", access: { kind: "subscription" }, models: ["gpt-6-luna"], share: { id: "s1", borrowed: true, host: "H" } }],
+    connects: [],
+  }));
+  let calls = 0;
+  let held: (() => void) | null = null;
+  const pro = { check: { state: "ok" as const, detail: "pro", modelsPlan: "pro", models: ["gpt-6-luna", "gpt-6.2-astra"], checkedAt: 1 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 1, plan: "pro" } };
+  const free = { check: { state: "ok" as const, detail: "free", modelsPlan: "free", models: ["gpt-6-luna"], checkedAt: 2 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 2, plan: "free" } };
+  const shared = {
+    status: async () => {
+      calls++;
+      if (calls === 1) return pro;
+      if (calls === 2) {
+        // (asked first, its Free answer late)
+        await new Promise<void>((go) => { held = go; });
+        return free;
+      }
+      // (asked after, in the background: the host unreachable a moment)
+      throw new Error("host unreachable");
+    },
+    view: () => null,
+  };
+  const t = await rig({ data, shared: shared as any, readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0 }) });
+  try {
+    await t.accounts.check("bx");
+    assert.ok(t.profile("bx")!.models.includes("gpt-6.2-astra"));
+    const late = t.accounts.check("bx");
+    await until(() => held !== null, "the first asked");
+    await t.accounts.refreshQuota("bx");
+    assert.equal(calls, 3);
+    assert.ok(t.profile("bx")!.models.includes("gpt-6.2-astra"), "the check of before stands through the moment");
+    held!();
+    await late;
+    await settle();
+    assert.equal(t.accounts.health("bx").check?.modelsPlan, "free");
+    assert.ok(!t.profile("bx")!.models.includes("gpt-6.2-astra"));
+  } finally {
+    await t.close();
+  }
+});
+
+test("a check kept from before modelsPlan (Pro models, no plan) is read again on a Free allowance after the upgrade", async () => {
+  const data = temp("plan-legacy");
+  const db = join(data, "stillfail.db");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "claude", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  const before = Store.open(db, null);
+  before.setProfileCheck("cx", { state: "ok", detail: "old", models: ["gpt-6-luna", "gpt-6.2-astra"], checkedAt: 1 });
+  before.setProfileQuota("cx", { state: "ok", windows: [], detail: null, checkedAt: 1, plan: "pro" });
+  before.close();
+  let checks = 0;
+  const t = await rig({
+    data,
+    store: Store.open(db, null),
+    check: async () => {
+      checks++;
+      return { state: "ok", detail: "free", models: ["gpt-6-luna"], checkedAt: 2 };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, plan: "free" }),
+  });
+  try {
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 1, "read again, not taken as Free's");
+    await settle();
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna"]);
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "free");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a login saying Free while its model list fails keeps the Pro list unconfirmed, read again until a Free list comes", async () => {
+  const data = temp("plan-login-free");
+  const db = join(data, "stillfail.db");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  const before = Store.open(db, null);
+  before.setProfileCheck("cx", { state: "ok", detail: "old", models: ["gpt-6-luna", "gpt-6.2-astra"], checkedAt: 1 });
+  before.close();
+  let listFails = 1;
+  let checks = 0;
+  const codex = () => ({
+    rateLimits: async () => ({}),
+    resetQuota: async () => ({}),
+    loginChanged: async () => {},
+    models: async () => {
+      if (listFails > 0) {
+        listFails--;
+        throw new Error("model/list unreachable");
+      }
+      return { models: ["gpt-6-luna"], efforts: new Map() };
+    },
+  });
+  const t = await rig({
+    data,
+    store: Store.open(db, null),
+    codex: codex as any,
+    check: async () => {
+      checks++;
+      return { state: "ok", detail: "free", plan: "free", models: null, checkedAt: checks };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, plan: "free" }),
+  });
+  try {
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 1, "read again: no list known under a plan");
+    await settle();
+    // Its login says Free, its list is Pro's kept: not confirmed.
+    assert.equal(t.accounts.health("cx").check?.plan, "free");
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, undefined);
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    await t.accounts.refreshQuota("cx");
+    await until(() => checks === 2, "asked again");
+    await settle();
+    assert.equal(t.accounts.health("cx").check?.modelsPlan, "free");
+    assert.deepEqual(t.profile("cx")?.named, ["gpt-6-luna"]);
+    await t.accounts.refreshQuota("cx");
+    await settle();
+    assert.equal(checks, 2, "confirmed: nothing more");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a host reads its models again for a changed plan before lending them, never asking its login anew; a failed read is tried again", async () => {
+  const hostData = temp("plan-host");
+  writeFileSync(join(hostData, "config.json"), JSON.stringify({
+    profiles: [{ id: "cx", runtime: "claude", home: "homes/cx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [],
+  }));
+  let tier = "pro";
+  let fails = 0;
+  const recheckedHost: boolean[] = [];
+  const host = await rig({
+    data: hostData,
+    check: async (asked: any) => {
+      recheckedHost.push(asked?.recheck === true);
+      if (fails > 0) {
+        fails--;
+        return { state: "failed", detail: "unreachable", models: null, checkedAt: 0 };
+      }
+      return { state: "ok", detail: tier, models: tier === "pro" ? ["gpt-6-luna", "gpt-6.2-astra"] : ["gpt-6-luna"], checkedAt: recheckedHost.length };
+    },
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0, plan: tier }),
+  });
+  const borrowerData = temp("plan-borrower");
+  writeFileSync(join(borrowerData, "config.json"), JSON.stringify({
+    profiles: [{ id: "bx", runtime: "claude", home: "homes/bx", access: { kind: "subscription" }, models: ["gpt-6-luna", "gpt-6.2-astra"], share: { id: "s1", borrowed: true, host: "H" } }],
+    connects: [],
+  }));
+  const recheckedByBorrower: boolean[] = [];
+  const borrower = await rig({
+    data: borrowerData,
+    readQuota: async () => ({ state: "ok", windows: [], detail: null, checkedAt: 0 }),
+    shared: {
+      status: async (_profile: unknown, recheck?: boolean) => {
+        recheckedByBorrower.push(recheck === true);
+        const h = await host.accounts.lentHealth("cx", recheck === true);
+        return { check: h.check ?? null, quota: h.quota ?? null };
+      },
+      view: () => null,
+    } as any,
+  });
+  try {
+    await host.accounts.check("cx");
+    await host.accounts.refreshQuota("cx");
+    await settle();
+    await borrower.accounts.check("bx");
+    assert.deepEqual(borrower.profile("bx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+
+    // Free; the host's own check after its allowance read and the one lending them both fail.
+    tier = "free";
+    fails = 2;
+    await host.accounts.refreshQuota("cx");
+    await settle();
+    await borrower.accounts.refreshQuota("bx");
+    await settle();
+    assert.equal(host.accounts.health("cx").check?.modelsPlan, "pro", "a failed read keeps its plan");
+    assert.deepEqual(borrower.profile("bx")?.named, ["gpt-6-luna", "gpt-6.2-astra"]);
+    // Asked again: read under Free, lent as such.
+    await borrower.accounts.refreshQuota("bx");
+    await settle();
+    assert.equal(host.accounts.health("cx").check?.modelsPlan, "free");
+    assert.deepEqual(borrower.profile("bx")?.named, ["gpt-6-luna"]);
+    assert.ok(recheckedHost.every((r) => !r), "the host's login is never asked anew");
+    assert.ok(recheckedByBorrower.every((r) => !r), "the borrower never asks its host to recheck");
+    assert.notEqual(host.accounts.health("cx").check?.state, "login");
+  } finally {
+    await borrower.close();
+    await host.close();
+  }
+});
+
 test("the profiles are made once until the config or a profile's check changes", async () => {
   let models: string[] = [];
   const r = await rig({ check: async () => ({ state: "ok", detail: "fake", models, checkedAt: Date.now() }) });
@@ -1920,12 +2559,17 @@ test("borrowed subscription keeps previous ok check during transient host outage
     await settle();
     assert.equal(t.accounts.health("ba").check?.state, "ok", "still ok 5 min into second outage");
 
-    // Past 10 min grace: background check marks failed AND preserves models/efforts metadata.
-    await time.adjust(5 * 60_000);
+    // Even long past 10 min: background checks keep ok so active sessions on valid lent tokens are not evicted.
+    await time.adjust(60 * 60_000);
     await t.accounts.refreshQuota("ba");
     await settle();
+    assert.equal(t.accounts.health("ba").check?.state, "ok", "background refresh keeps ok even during extended host outage");
+    assert.deepEqual(t.accounts.health("ba").check?.models, ["gemini-4-neon", "gemini-4-pro"]);
+
+    // Actual lend failure (markBorrowUnavailable) marks failed immediately AND preserves models/efforts metadata.
+    t.accounts.markBorrowUnavailable("ba");
     const failed = t.accounts.health("ba").check;
-    assert.equal(failed?.state, "failed", "marks failed once grace period expires");
+    assert.equal(failed?.state, "failed", "real lend failure marks failed immediately");
     assert.deepEqual(failed?.models, ["gemini-4-neon", "gemini-4-pro"], "preserves models when marked failed");
     assert.deepEqual(failed?.modelEfforts, hostCheck.modelEfforts);
     assert.deepEqual(failed?.modelEffortDefaults, hostCheck.modelEffortDefaults);
@@ -1937,7 +2581,7 @@ test("borrowed subscription keeps previous ok check during transient host outage
     hostUp = false;
     const [status, manual] = await t.call("POST", "/profiles/ba/check");
     assert.equal(status, 200);
-    assert.equal(manual.state, "failed", "manual check fails immediately without grace");
+    assert.equal(manual.state, "failed", "manual check fails immediately");
     assert.deepEqual(manual.models, ["gemini-4-neon", "gemini-4-pro"], "manual check still preserves models");
     assert.ok(statusCalls >= 8);
   } finally {
@@ -2050,6 +2694,272 @@ test("sharedAdded checks newly borrowed keyed and subscription profiles without 
     assert.deepEqual(checkedKeys, ["k1", "k2"]);
     assert.deepEqual(t.accounts.health("bv").check?.models, ["gemini-4-neon", "gemini-4-pro"]);
     assert.equal(lendCalls, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("what a profile can decide with is probed once for its key, not on every check or start", async () => {
+  let probes = 0;
+  let checked: { state: string; models: string[] | null } = { state: "ok", models: ["deepseek-v4-flash", "deepseek-v4-pro"] };
+  const discover: AccountsDeps["discover"] = async (profile, check) => {
+    probes++;
+    if (check.state === "failed") return { state: "unavailable", detail: "", reason: "signed_out", model: null, provider: null, models: [], fingerprint: fingerprint(profile) };
+    return { state: "ready", detail: "", reason: "found", model: "deepseek-v4-flash", provider: "chat_logprobs", models: ["deepseek-v4-flash"], fingerprint: fingerprint(profile) };
+  };
+  const check: AccountsDeps["check"] = async () => ({ state: checked.state, detail: "fake", models: checked.models === null ? null : [...checked.models], checkedAt: Date.now() });
+  const store = Store.open(":memory:", null);
+  const t = await rig({ store, discover, check });
+  let again: Awaited<ReturnType<typeof rig>> | undefined;
+  try {
+    await t.accounts.check("cc");
+    await t.accounts.check("cc");
+    assert.equal(probes, 1, "checked again with the same key: what was found is kept");
+    assert.equal(t.view("cc")!.check.decision.state, "ready");
+    checked = { state: "ok", models: null };
+    await t.accounts.check("cc");
+    assert.equal(probes, 1, "a list not read this time keeps it");
+    checked = { state: "ok", models: ["deepseek-v4-pro"] };
+    await t.accounts.check("cc");
+    assert.equal(probes, 2, "the provider lists other models: probed again");
+    // An aggregator's list: past the models a discovery tries, what it adds or drops changes nothing.
+    const flash = Array.from({ length: 8 }, (_, i) => `flash-${i}`);
+    checked = { state: "ok", models: ["deepseek-v4-pro", ...flash] };
+    await t.accounts.check("cc");
+    assert.equal(probes, 3, "the models tried first changed: probed again");
+    checked = { state: "ok", models: ["deepseek-v4-pro", ...flash, "flash-0", "glm-5-thinking"] };
+    await t.accounts.check("cc");
+    assert.equal(probes, 3, "one added past them, and a duplicate, are not");
+    checked = { state: "ok", models: ["deepseek-v4-pro"] };
+    await t.accounts.check("cc");
+    assert.equal(probes, 4);
+    assert.equal((await t.call("POST", "/automatic-decisions/refresh"))[0], 200);
+    assert.equal(probes, 6, "a manager asking probes every profile again");
+    checked = { state: "failed", models: null };
+    await t.accounts.check("cc");
+    assert.equal(probes, 7);
+    assert.equal(t.view("cc")!.check.decision.reason, "signed_out");
+    checked = { state: "ok", models: ["deepseek-v4-pro"] };
+    await t.accounts.check("cc");
+    assert.equal(probes, 8, "working again: probed again");
+    assert.equal(t.view("cc")!.check.decision.state, "ready");
+    // One kept from before `reason` (a sign-out's, maybe) is found again once.
+    const old = store.profileStatus().get("cc")!.check as any;
+    const { reason: _reason, ...noReason } = old.decision;
+    store.setProfileCheck("cc", { ...old, decision: noReason });
+    await t.close();
+    // Started again on the same data: what the last run found stands.
+    again = await rig({ data: t.data, store, discover, check });
+    await again.accounts.check("cx");
+    assert.equal(probes, 8, "a start does not probe again");
+    await again.accounts.check("cc");
+    assert.equal(probes, 9, "one from before reason is probed again");
+    await again.accounts.check("cc");
+    assert.equal(probes, 9, "and not after that");
+    // An edited profile is checked by the route in the background, and probed again there once.
+    await again.call("PUT", "/profiles/cc", { models: ["other"] });
+    await until(() => probes === 10 && again!.view("cc")?.check?.decision?.state === "ready", "the edited profile probed again and kept");
+    await again.accounts.check("cc");
+    assert.equal(probes, 10);
+  } finally {
+    await again?.close();
+    await t.close();
+  }
+});
+
+test("re-enabling a disabled subscription profile clears cooldown and triggers quota refresh", async () => {
+  const data = temp("sub-reenable");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{
+      id: "cc",
+      name: "Claude Sub",
+      runtime: "claude",
+      home: "homes/cc",
+      access: { kind: "subscription" },
+      enabled: true,
+    }],
+    connects: [],
+  }));
+  const gone: string[] = [];
+  const back: string[] = [];
+  let quotaReads = 0;
+  const t = await rig({
+    data,
+    hub: {
+      accounts: { setHealth: () => {}, healthOf: () => ({}) },
+      profileGone: async (id) => { gone.push(id); },
+    },
+    loginBack: (id) => { back.push(id); },
+    readQuota: async () => {
+      quotaReads++;
+      return { state: "ok", windows: [], detail: "ok", checkedAt: Date.now() };
+    },
+  });
+  try {
+    assert.equal((await t.call("PUT", "/profiles/cc", { enabled: false }))[0], 200);
+    assert.equal(t.view("cc")!.enabled, false);
+    assert.deepEqual(gone, ["cc"]);
+    assert.equal(back.length, 0);
+
+    assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true }))[0], 200);
+    assert.equal(t.view("cc")!.enabled, true);
+    assert.ok(back.includes("cc"), "re-enabling clears login cooldown immediately");
+    await until(() => quotaReads > 0, "quota refreshed after re-enabling subscription");
+  } finally {
+    await t.close();
+  }
+});
+
+test("sharedChanged on a host-disabled borrowed subscription moves sessions off without lending credentials", async () => {
+  const data = temp("borrowed-disabled-changed");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{
+      id: "bx",
+      runtime: "codex",
+      home: "homes/bx",
+      access: { kind: "subscription" },
+      enabled: false,
+      share: { id: "s1", borrowed: true, host: "H", hostOff: true },
+    }],
+    connects: [],
+  }));
+  const gone: string[] = [];
+  let statusCalls = 0;
+  let lendCalls = 0;
+  const t = await rig({
+    data,
+    hub: { accounts: { setHealth: () => {}, healthOf: () => ({}) }, profileGone: async (id) => { gone.push(id); } },
+    shared: {
+      status: async () => { statusCalls++; return { check: { state: "ok", detail: "host", models: null, checkedAt: 1 }, quota: null }; },
+      lendCodex: async () => { lendCalls++; return Date.now() + 86_400_000; },
+      view: () => null,
+    },
+  });
+  try {
+    await t.accounts.sharedChanged("bx", false);
+    assert.deepEqual(gone, ["bx"]);
+    assert.equal(statusCalls, 0);
+    assert.equal(lendCalls, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("PUT /profiles/:id disabledModels toggles per-profile models without re-checking provider or affecting sibling profiles", async () => {
+  const data = temp("disabled-models");
+  writeFileSync(
+    join(data, "config.json"),
+    JSON.stringify({
+      profiles: [
+        { id: "p1", runtime: "claude", home: "homes/p1", access: { kind: "subscription" } },
+        { id: "p2", runtime: "claude", home: "homes/p2", access: { kind: "subscription" } },
+        { id: "m1", runtime: "claude", home: "homes/m1", machine: true, access: { kind: "subscription" } },
+      ],
+      connects: [],
+    }),
+  );
+  let checks = 0;
+  const check = async () => {
+    checks += 1;
+    return { state: "ok", detail: "ok", models: ["claude-opus-5-5", "claude-sonnet-5"], checkedAt: 0 };
+  };
+  const t = await rig({ data, check });
+  try {
+    await t.accounts.check("p1");
+    await t.accounts.check("p2");
+    await t.accounts.check("m1");
+    assert.equal(checks, 3);
+
+    const [badStatus] = await t.call("PUT", "/profiles/p1", { disabledModels: [123] });
+    assert.equal(badStatus, 400);
+
+    const [status] = await t.call("PUT", "/profiles/p1", { disabledModels: ["claude-sonnet-5"] });
+    assert.equal(status, 200);
+    await settle();
+    assert.equal(checks, 3, "updating only disabledModels skips external provider check");
+    assert.deepEqual(t.view("p1")!.models, ["claude-opus-5-5"]);
+    assert.deepEqual(t.view("p1")!.disabledModels, ["claude-sonnet-5"]);
+    assert.deepEqual(t.view("p2")!.models, ["claude-opus-5-5", "claude-sonnet-5"]);
+    assert.equal(t.view("p2")!.disabledModels, undefined);
+
+    // Machine login profiles can also toggle disabledModels.
+    const [mStatus] = await t.call("PUT", "/profiles/m1", { disabledModels: ["claude-opus-5-5"] });
+    assert.equal(mStatus, 200);
+    assert.deepEqual(t.view("m1")!.models, ["claude-sonnet-5"]);
+    assert.deepEqual(t.view("m1")!.disabledModels, ["claude-opus-5-5"]);
+
+    // Adding a previously disabled model re-enables it.
+    const [addStatus] = await t.call("PUT", "/profiles/p1", { addModel: "claude-sonnet-5" });
+    assert.equal(addStatus, 200);
+    assert.deepEqual(t.view("p1")!.models, ["claude-sonnet-5", "claude-opus-5-5"]);
+    assert.equal(t.view("p1")!.disabledModels, undefined);
+  } finally {
+    await t.close();
+  }
+});
+
+test("PUT /profiles/:id disabledModels re-probes decision capability when a profile has one", async () => {
+  const data = temp("disabled-decision");
+  writeFileSync(
+    join(data, "config.json"),
+    JSON.stringify({
+      profiles: [
+        { id: "ds", home: "homes/ds", access: { kind: "api-provider", provider: "deepseek", key: "sk-test" } },
+      ],
+      connects: [],
+    }),
+  );
+  let checks = 0;
+  let discoveries = 0;
+  const check = async () => {
+    checks += 1;
+    return { state: "ok", detail: "ok", models: ["deepseek-v4-flash", "deepseek-v4"], checkedAt: 0 };
+  };
+  const discover = async (p: any) => {
+    discoveries += 1;
+    const base = p.models.length > 0 ? (p.models as string[]) : ["deepseek-v4-flash", "deepseek-v4"];
+    const enabled = base.filter((m) => !(p.disabledModels ?? []).includes(m));
+    const { fingerprint } = await import("../src/sessions/decision.ts");
+    return {
+      state: enabled.length > 0 ? "ready" : "unsupported",
+      detail: "ok",
+      reason: enabled.length > 0 ? "found" : "none_verified",
+      model: enabled[0] ?? null,
+      provider: enabled.length > 0 ? ("chat_logprobs" as const) : null,
+      models: enabled,
+      fingerprint: fingerprint(p),
+    };
+  };
+  const t = await rig({ data, check, discover });
+  try {
+    await t.accounts.check("ds");
+    assert.equal(checks, 1);
+    assert.equal(discoveries, 1);
+    assert.deepEqual(t.accounts.decisionModels().map((m) => m.id).sort(), ["deepseek-v4", "deepseek-v4-flash"]);
+
+    // Disabling one model re-probes decision capability.
+    const [status] = await t.call("PUT", "/profiles/ds", { disabledModels: ["deepseek-v4-flash"] });
+    assert.equal(status, 200);
+    await until(
+      () => discoveries === 2 && t.accounts.decisionModels().map((m) => m.id).join(",") === "deepseek-v4",
+      "decision capability re-probed after disabling model",
+    );
+    assert.equal(checks, 2);
+
+    // Disabling all models transitions decision state to unsupported, and re-enabling still re-probes.
+    const [sAll] = await t.call("PUT", "/profiles/ds", { disabledModels: ["deepseek-v4-flash", "deepseek-v4"] });
+    assert.equal(sAll, 200);
+    await until(
+      () => discoveries === 3 && t.accounts.decisionModels().length === 0,
+      "decision capability re-probed after disabling all models",
+    );
+
+    const [sRe] = await t.call("PUT", "/profiles/ds", { disabledModels: [] });
+    assert.equal(sRe, 200);
+    await until(
+      () => discoveries === 4 && t.accounts.decisionModels().map((m) => m.id).sort().join(",") === "deepseek-v4,deepseek-v4-flash",
+      "decision capability re-probed after re-enabling models",
+    );
   } finally {
     await t.close();
   }

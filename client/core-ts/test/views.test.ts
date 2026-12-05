@@ -1,13 +1,15 @@
 // The Rust core's views.rs tests, ported: a store whose topics the test sets, the views routed as core.ts does.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Choose } from "../src/choose.ts";
 import { applyKeyed } from "../src/collections.ts";
 import { CoreError } from "../src/error.ts";
 import { apply as applyOps } from "../src/delta.ts";
 import * as format from "../src/format.ts";
-import { holdLanguage, t as words } from "../src/i18n.ts";
+import { holdLanguage, setCurrent, t as words } from "../src/i18n.ts";
 import { merge } from "../src/entries.ts";
+import { isExternalFailure } from "../src/notice.ts";
 import { topicKey, type Topic } from "../src/protocol.ts";
 import { EVICT_AFTER_MS } from "../src/store.ts";
 import { attention, choices, models, quotaFor, runnableOn } from "../src/views/models.ts";
@@ -20,6 +22,7 @@ import { work, workSince } from "../src/work.ts";
 import { hostOf, link, overview, prefs, rows, sessions, setup, sorted, threads, ui, workspace, type Ui } from "./views-rig.ts";
 import { dbName } from "../src/data.ts";
 import { VERSION, overviewPartOf } from "../src/db/schema.ts";
+import { signal } from "../src/reactive.ts";
 
 holdLanguage();
 // deno-lint-ignore no-explicit-any
@@ -358,21 +361,21 @@ test("a notice that a chat's run changed says what changed, what it runs on now 
   const shown = (was: J, now: J) => shownMessage({ authorKind: "ember", author: "ember", text: "已切换：…", change: { was, now } }, [], null, [], [], [], undefined).notice;
   // Another model and effort: those alone, before and after; the station's words given way to the viewer's.
   let notice = shown(run, { ...run, model: "claude-sonnet-5-5", effort: "medium" });
-  assert.equal(notice.words, "Opus 5.5 · 高 → Sonnet 5.5 · 中");
-  assert.equal(notice.short, "换成 Sonnet 5.5 · 中");
-  assert.deepEqual(notice.lines, ["之前：Claude Code · Opus 5.5 · 高 · 自动 · a@x.com", "现在：Claude Code · Sonnet 5.5 · 中 · 自动 · a@x.com"]);
+  assert.equal(notice.words, "Opus 5.5 · High → Sonnet 5.5 · Medium");
+  assert.equal(notice.short, "换成 Sonnet 5.5 · Medium");
+  assert.deepEqual(notice.lines, ["之前：Claude Code · Opus 5.5 · High · 自动 · a@x.com", "现在：Claude Code · Sonnet 5.5 · Medium · 自动 · a@x.com"]);
   assert.equal(notice.failed, false);
   // Its two sides apart, each with the mark it is drawn with: who made the model, else the runtime's maker.
-  assert.deepEqual(notice.sides, { was: "Opus 5.5 · 高", now: "Sonnet 5.5 · 中", to: "换成", wasMaker: "anthropic", wasRuntime: "claude", nowMaker: "anthropic", nowRuntime: "claude" });
+  assert.deepEqual(notice.sides, { was: "Opus 5.5 · High", now: "Sonnet 5.5 · Medium", to: "换成", wasMaker: "anthropic", wasRuntime: "claude", nowMaker: "anthropic", nowRuntime: "claude" });
   // Another runtime: its speed said only where both have one; the account kept to and the most context said whole.
   notice = shown(run, { ...run, runtime: "codex", model: "gpt-6", effort: "high", fast: true, profile: "cx", account: "b@x.com", pinned: true, context: 200000 });
   assert.equal(notice.words, "Claude Code · Opus 5.5 → Codex · GPT-6");
   assert.deepEqual(notice.sides, { was: "Claude Code · Opus 5.5", now: "Codex · GPT-6", to: "换成", wasMaker: "anthropic", wasRuntime: "claude", nowMaker: "openai", nowRuntime: "codex" });
   // The runtime's default model: no maker said, the app draws the runtime's.
   assert.equal(shown(run, { ...run, runtime: "agy", model: null }).sides.nowMaker, "");
-  assert.equal(notice.lines[1], "现在：Codex · GPT-6 · 高 · Fast · b@x.com · 上下文 200K");
+  assert.equal(notice.lines[1], "现在：Codex · GPT-6 · High · Fast · b@x.com · 上下文 200K");
   // An effort or a speed alone is named.
-  assert.equal(shown(run, { ...run, effort: "low" }).words, "思考深度：高 → 低");
+  assert.equal(shown(run, { ...run, effort: "low" }).words, "思考深度：High → Low");
   assert.equal(shown(run, { ...run, effort: "low" }).sides, undefined);
   assert.equal(shown({ ...run, fast: false }, { ...run, fast: true }).short, "速度：Fast");
   const codex = { ...run, runtime: "codex", model: "gpt-6-astra", fast: true };
@@ -385,7 +388,7 @@ test("a notice that a chat's run changed says what changed, what it runs on now 
   notice = shown(run, { ...run, profile: "cc2", account: "b@x.com" });
   assert.equal(notice.words, "账号：a@x.com → b@x.com");
   assert.equal(notice.short, "账号：b@x.com");
-  assert.equal(notice.lines[1], "现在：Claude Code · Opus 5.5 · 高 · 自动 · b@x.com");
+  assert.equal(notice.lines[1], "现在：Claude Code · Opus 5.5 · High · 自动 · b@x.com");
   // Not a change (an old station's notice, a message of an agent): as it was.
   assert.equal(shownMessage({ authorKind: "ember", author: "ember", text: "已压缩上下文" }, [], null, [], [], [], undefined).notice.short, undefined);
 });
@@ -931,13 +934,12 @@ test("a_chat_lists_rows_are_made_as_its_page_shows_them", async () => {
   await t.read(page, 1);
   assert.deepEqual([work.rows - from, work.listRowWritten - written], [0, 1], "a chat in the page");
   assert.ok(madeItems(page.value).some((i: J) => i.title === "也改了"));
-  // The page is the whole list's first rows, its days and `more`; the whole list, a search, the `@` menu and the rail's
-  // card have made rows.
+  // The page is the whole list's first rows, its days and `more`; the whole list, a search, and the `@` menu have
+  // made rows.
   const topics: Topic[] = [
     list,
     { topic: "search", scope: "ws", query: "" },
     { topic: "chatSearch", scope: "ws", query: "标题", limit: 500 },
-    { topic: "railCard", scope: "ws", place: "chats" },
   ];
   for (let i = 1; i < topics.length; i++) t.subscribe(1 + i, topics[i]);
   const shown = topics.slice(1).map(() => ui());
@@ -1885,7 +1887,7 @@ test("a_database_from_before_the_rows_part_and_verdicts_is_brought_to_them_and_l
   assert.deepEqual(parts(), ["ws/a object", "ws/b object", "ws/c object"]);
   // (what the chat list reads, and an older core reads, as it was)
   assert.deepEqual(sql.all("SELECT address, part FROM station_part ORDER BY address"), partsBefore);
-  assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_set'")[0]?.[0]).includes("(address, part, row, chat, formerly, software, connects, settings)"));
+  assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_set'")[0]?.[0]).includes("(address, part, row, chat, formerly, software, connects, settings, origin)"));
   assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_profiles_set'")[0]?.[0]).includes("(address, profiles, profiled)"));
   assert.equal(again.made.overviewsRead, 3, "read only to be judged");
   assert.deepEqual(rowsOf(again.list), rowsOf(first.list));
@@ -2254,6 +2256,45 @@ test("connects_lists_every_online_stations_connects", async () => {
   assert.deepEqual(mine.value.items.map((i: J) => i.connect.id), ["c1"]);
 });
 
+test("Hub status changes update the list and detail without altering Station rows", async () => {
+  const hosted = signal({
+    connectId: "shared", kind: "lark", state: "connected", enabled: true, leaseHeld: true,
+    revision: 4, fingerprint: "fixture", autoStation: false, allowlist: ["st"],
+  });
+  const t = setup({ env: () => ({
+    hubConnectorsOf: (scope) => ({
+      hubConnectorsAvailable: scope === "ws", hubCanManage: scope === "ws",
+      rows: scope === "ws" ? [hosted.get()] : [],
+    }),
+  }) });
+  const list = ui(), detail = ui();
+  t.set(workspace(), oneStation());
+  t.set(link("ws/st"), { state: "online" });
+  t.set(overview("ws/st"), overviewOf([connect("local", "Local bot")], []));
+  t.subscribe(1, { topic: "connects", scope: "ws" });
+  t.subscribe(2, { topic: "connect", scope: "ws", station: "hub", id: "shared" });
+  await t.readAll([[list, 1], [detail, 2]]);
+  assert.equal(list.value.hubCanManage, true);
+  assert.deepEqual(list.value.items.map((row: J) => [row.station, row.connect.id, row.hubHosted]), [
+    ["ws/st", "local", undefined], ["hub", "shared", true],
+  ]);
+  assert.deepEqual({
+    station: detail.value.station, hubHosted: detail.value.hubHosted,
+    leaseHeld: detail.value.leaseHeld, revision: detail.value.revision, fingerprint: detail.value.fingerprint,
+    allowlist: detail.value.allowlist, autoStation: detail.value.autoStation,
+  }, { station: "hub", hubHosted: true, leaseHeld: true, revision: 4, fingerprint: "fixture", allowlist: ["st"], autoStation: false });
+  const local = list.value.items[0];
+  hosted.set({ ...hosted.get(), state: "offline", leaseHeld: false });
+  await t.readAll([[list, 1], [detail, 2]]);
+  assert.deepEqual(list.value.items[0], local);
+  assert.equal(list.value.items[1].connect.presence, "offline");
+  assert.equal(detail.value.leaseHeld, false);
+  assert.equal(detail.value.connect.name, "Lark");
+  assert.equal(detail.value.connect.placeText, "Lark");
+  assert.equal(detail.value.connect.runtimeText, "");
+  assert.equal(detail.value.connect.modeShort, "");
+});
+
 test("a_connects_list_is_sent_nothing_as_its_sessions_or_its_stations_quota_change", async () => {
   // Its rows are made of each station's connects alone: a session's turn, a new one or an allowance read again made
   // every list of them anew, and each connect's every session went out with it (1.5 MB at a workspace's real size).
@@ -2417,6 +2458,293 @@ test("a_failure_notice_is_offered_to_report_where_the_station_takes_bug_reports"
   t.set(overview("ws/a"), { ...overviewOf([], []), feedback: true });
   await t.read(u, 1);
   assert.deepEqual(reportable(), [[1, false], [2, true], [3, false]]);
+});
+
+test("a_coded_notice_is_said_in_the_viewers_language_and_reported_as_its_code_says", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic("ws/a", 7));
+  const now = t.host.nowMs();
+  t.set(sessions("ws/a"), [fullSession("k", { connect: "ember" })]);
+  t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  const ember = (n: number, text: string, noticeCode?: J): J => ({ ...entry(n, text), authorKind: "ember", author: "ember", ...(noticeCode ? { noticeCode } : {}) });
+  t.set(pageOf("ws/a", 7), {
+    first: 1, last: 6, thread: null, entries: [
+      entry(1, "开始吧"),
+      // an English station's: said in the viewer's Chinese
+      ember(2, "⚠️ Couldn't start the agent: Account authentication failed", { key: "station.notice.cannotStartWhy", args: { why: { key: "station.failure.auth" } }, failed: true }),
+      ember(3, "⚠️ This turn failed: upstream 500", { key: "station.notice.failedWhy", args: { why: "upstream 500" }, failed: true }),
+      // the person's to fix, though its text never said so: not reported
+      ember(4, "⚠️ Couldn't update Codex: This profile uses a different Codex installation from software settings, so it cannot be updated here", { key: "station.notice.codexUpdateFailed", args: { why: { key: "station.notice.codexDifferentPath" } }, failed: true }),
+      ember(5, "⚠️ Couldn't start the agent: Codex is missing a component its tools need. Check and repair its installation in this station's software settings.", { key: "station.notice.cannotStartWhy", args: { why: { key: "station.updates.codexMissingHostChat" } }, failed: true }),
+      // a code not valid whole: its text, as before
+      ember(6, "⚠️ This turn failed; reply to retry", { key: "station.notice.failed", args: { why: "x" }, failed: true }),
+    ],
+  });
+  t.set(overview("ws/a"), { ...overviewOf([], []), feedback: true });
+  await t.read(u, 1);
+  const ms = u.value.messages;
+  assert.equal(ms[1].notice.words, "无法启动 agent：账号认证失败");
+  assert.equal(ms[1].reportable ?? false, false);
+  assert.equal(ms[2].notice.words, "本轮出错：upstream 500");
+  assert.equal(ms[2].reportable, true);
+  assert.equal(ms[3].notice.words, "Codex 更新失败：此 Profile 使用的 Codex 与软件设置中的安装不同，无法在此更新");
+  assert.equal(ms[3].reportable ?? false, false);
+  assert.equal(ms[4].notice.words, "无法启动 agent：Codex 缺少执行组件，无法使用工具");
+  assert.equal(ms[4].notice.software?.runtime, "codex");
+  assert.equal(ms[5].notice.words, "This turn failed; reply to retry");
+  assert.equal(ms[5].reportable, true);
+  for (const m of ms) assert.equal(m.noticeCode, undefined);
+  // (never sent on: the shown message leaves it out too)
+  assert.equal("noticeCode" in shownMessage(ember(2, "⚠️ x", { key: "station.notice.rateLimit", failed: true }), [], null, [], [], [], undefined), false);
+});
+
+test("a_notice_reads_across_versions_old_station_new_core_and_new_station_old_core", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic("ws/a", 7));
+  const now = t.host.nowMs();
+  t.set(sessions("ws/a"), [fullSession("k", { connect: "ember" })]);
+  t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  const coded = { ...entry(3, "Stopped the current task"), authorKind: "ember", author: "ember", noticeCode: { key: "station.notice.stopped" } };
+  t.set(pageOf("ws/a", 7), {
+    first: 1, last: 3, thread: null, entries: [
+      entry(1, "开始吧"),
+      // a station from before codes: its text alone, read as it always was
+      { ...entry(2, "Stopped the current task"), authorKind: "ember", author: "ember" },
+      // a new station's: its code said in the viewer's Chinese
+      coded,
+    ],
+  });
+  await t.read(u, 1);
+  const ms = u.value.messages;
+  assert.equal(ms[1].notice.words, "Stopped the current task");
+  assert.equal(ms[2].notice.words, "已停止当前任务");
+  // A core from before codes reads a new station's entry by its text alone (noticeOf), as it read every notice: the
+  // station's words, which the station still writes beside the code.
+  assert.equal(noticeOf(coded.text, false).words, "Stopped the current task");
+});
+
+test("a_real_reader_page_of_a_coded_notice_is_said_in_the_readers_language_and_by_its_text_without_the_code", async () => {
+  // The page an English station's reader answered for a failed turn (station/test/notice-code-e2e.test.ts holds it to the
+  // reader byte for byte): its notice said from its code in this reader's Chinese.
+  const real = JSON.parse(readFileSync(new URL("../../../station/test/fixtures/notice-reader-page.json", import.meta.url), "utf8")) as { last: number; entries: J[] };
+  const coded = real.entries.find((e) => e.noticeCode !== undefined)!;
+  const why = "API Error: Connection dropped (ECONNRESET)";
+  const shownOf = async (entries: J[]) => {
+    const t = setup();
+    const u = ui();
+    t.subscribe(1, chatTopic("ws/a", 1));
+    t.set(sessions("ws/a"), [fullSession("k", { connect: "cl" })]);
+    t.set(threads("ws/a"), [thread(1, ["k"], t.host.nowMs())]);
+    t.set(pageOf("ws/a", 1), { first: 1, last: real.last, thread: null, entries });
+    await t.read(u, 1);
+    return u.value.messages.find((m: J) => m.notice !== undefined);
+  };
+  // (a) a new station's: from its code, in the reader's language
+  const said = await shownOf(real.entries);
+  assert.equal(said.notice.words, `模型服务出错：${why}`);
+  assert.equal(said.notice.failed, true);
+  assert.equal(said.noticeCode, undefined);
+  // (b) the same page as a station from before codes sends it: its text, as it always was read
+  const old = real.entries.map(({ noticeCode: _, ...e }) => e);
+  const plain = await shownOf(old);
+  assert.equal(plain.notice.words, noticeOf(coded.text, false).words);
+  assert.ok(plain.notice.words.startsWith("The model failed"), plain.notice.words);
+  // (c) a core from before codes: the code is one member more on the wire, which its decoder (`merge`, whose
+  // `messageOf` takes only the members it knows) leaves out as it leaves out any it does not know; what it shows is then
+  // the text's words, the same text the station wrote before codes.
+  const unknown = real.entries.map((e) => (e.noticeCode === undefined ? e : { ...old.find((o) => o.n === e.n), fromTheFuture: e.noticeCode }));
+  const merged = merge(unknown).find((m) => m.seq === coded.n)!;
+  assert.ok(!("fromTheFuture" in merged) && !("noticeCode" in merged), JSON.stringify(Object.keys(merged)));
+  assert.deepEqual(merged, merge(old).find((m) => m.seq === coded.n));
+  assert.equal(merged.text, coded.text);
+  assert.deepEqual(Object.keys(coded).filter((k) => !Object.keys(old.find((o) => o.n === coded.n)!).includes(k)), ["noticeCode"], "only noticeCode is new");
+});
+
+test("a_coded_notice_of_an_open_chat_is_said_again_when_the_language_changes", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic("ws/a", 7));
+  const now = t.host.nowMs();
+  t.set(sessions("ws/a"), [fullSession("k", { connect: "ember" })]);
+  t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  t.set(pageOf("ws/a", 7), {
+    first: 1, last: 2, thread: null, entries: [
+      entry(1, "开始吧"),
+      { ...entry(2, "⚠️ This turn failed: upstream 500"), authorKind: "ember", author: "ember", noticeCode: { key: "station.notice.failedWhy", args: { why: "upstream 500" }, failed: true } },
+    ],
+  });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[1].notice.words, "本轮出错：upstream 500");
+  try {
+    // (the core follows the language its prefs say: prefs.ts withLang)
+    setCurrent("en");
+    t.set(prefs(), { lang: "en" });
+    await t.read(u, 1);
+    assert.equal(u.value.messages[1].notice.words, "This turn failed: upstream 500");
+  } finally {
+    setCurrent("zh");
+  }
+});
+
+test("external_failure_notices_are_never_reportable_and_offer_continue_when_current", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic("ws/a", 7));
+  const now = t.host.nowMs();
+  const ember = (n: number, text: string, profile?: string): J => ({ ...entry(n, text), authorKind: "ember", author: "ember", ...(profile ? { profile } : {}) });
+  const externalTexts = [
+    "⚠️ 额度已用完，恢复后自动继续",
+    "⚠️ Fable 自身限额已用完（非账号额度），恢复后自动继续",
+    "⚠️ Out of quota; continues when it refills",
+    "⚠️ 这个账号的 Opus 额度已用完",
+    "⚠️ 没有别的账号能接手，额度恢复后自动继续。想现在继续，可以在对话设置里换一个模型，或在账号页加一个账号",
+    "⚠️ 这个对话固定在这个账号上，没有换号，额度恢复后自动继续。想现在继续，在对话设置里把账号改成「自动分配」或换一个账号",
+    "⚠️ 模型满载，自动重试，与额度无关",
+    "⚠️ 与模型服务的连接中断，回复即可重试",
+    "⚠️ 对话超出上下文上限，压缩后再试",
+    "⚠️ 模型服务的防火墙拦截了此 station 的网络出口，换一个出口后重试",
+    "⚠️ 模型服务拒绝了请求（403），未说明原因",
+    "⚠️ 账号认证失败：重新登录",
+    "⚠️ 模型服务不支持此 station 所在地区：设置代理",
+    "⚠️ 账号 cc1（Claude Code · st1）登录已失效，请重新登录",
+    "⚠️ 无法启动 agent：账号认证失败",
+    "⚠️ 无法压缩上下文：对话内容太少",
+    "⚠️ 当前任务运行中，停止后再试",
+    "⚠️ Claude Code 不支持压缩上下文",
+    "⚠️ 这个对话在「s1」上暂停了：它在等「s2」，而「s2」在「s3」上。要继续，把「s2」迁回这里，或把这个对话迁到「s3」（station_move 或迁移页面）。你说的话已保留，继续时会交给 agent。",
+    "⚠️ 此 Profile 使用的 Codex 与软件设置中的安装不同，无法在此更新",
+  ];
+  const reportableTexts = [
+    "⚠️ 本轮出错：workspace routing discovery timed out",
+    "⚠️ This turn failed: Concurrency limit reached",
+    "⚠️ 无法启动 agent：与模型服务的连接中断",
+    "⚠️ agent 进程意外退出，回复即可恢复",
+    "⚠️ 模型服务出错，回复即可重试",
+    "⚠️ 无法启动 agent",
+    "⚠️ 启动超时，回复即可重试",
+    "⚠️ 本轮未产出结果即停止，回复即可继续",
+    "⚠️ station 重启导致本轮中断，回复即可继续",
+  ];
+  const entries = [
+    entry(1, "开始吧"),
+    ...externalTexts.map((txt, i) => ember(i + 2, txt)),
+    ...reportableTexts.map((txt, i) => ember(i + 2 + externalTexts.length, txt)),
+  ];
+  const rateTurn = { kind: "input", outcome: "failed", declared: null, detail: "rate_limit: usage limit reached", startedAt: 1, endedAt: 2, about: { thread: 7, seq: 2, ts: "2.0" } };
+  t.set(sessions("ws/a"), [fullSession("k", { connect: "ember", process: "warm", lastTurn: rateTurn })]);
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { lastTurn: rateTurn }), threads: [thread(7, ["k"], now)], turns: [] });
+  t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  // Older station (no continueFailed flag): still removes · 上报, and does not offer a dead · 继续 button.
+  t.set(overview("ws/a"), { ...overviewOf([], []), feedback: true });
+  t.set(pageOf("ws/a", 7), { first: 1, last: entries.length, entries, thread: null });
+  const r = { ...row("k", now), thread: 7 };
+  r.agents[0].lastTurn = rateTurn;
+  r.agents[0].process = "warm";
+  t.set(rows("ws/a"), [r]);
+  await t.read(u, 1);
+  assert.equal(u.value.messages[1].notice.continueSession, undefined, "older station without continueFailed must not offer dead 继续");
+  assert.equal(u.value.messages[1].reportable, undefined, "older station still hides 上报 on external failure");
+  // Updated station (continueFailed: true): offers · 继续 and keeps · 上报 off.
+  t.set(overview("ws/a"), { ...overviewOf([], []), feedback: true, continueFailed: true });
+  await t.read(u, 1);
+  for (let i = 0; i < externalTexts.length; i++) {
+    const m = u.value.messages[i + 1];
+    assert.equal(m.reportable ?? false, false, `external notice must not be reportable: ${externalTexts[i]}`);
+  }
+  for (let i = 0; i < reportableTexts.length; i++) {
+    const m = u.value.messages[i + 1 + externalTexts.length];
+    assert.equal(m.reportable ?? false, true, `potentially still.fail notice stays reportable: ${reportableTexts[i]}`);
+  }
+  // Current rate_limit turn offers continueSession (· 继续) and no reportable.
+  assert.equal(u.value.messages[1].notice.continueSession, "k");
+  assert.equal(u.value.messages[1].notice.againSession, undefined);
+  assert.equal(u.value.messages[1].reportable, undefined);
+  // Blocked, denied, context also offer continueSession when current.
+  for (const [idx, detail] of [[10, "blocked: cloudflare"], [11, "denied: 403"], [9, "context: too long"]] as const) {
+    const seq = idx + 1;
+    const turn = { kind: "input", outcome: "failed", declared: null, detail, startedAt: 3, endedAt: 4, about: { thread: 7, seq, ts: `${seq}.0` } };
+    t.set(sessions("ws/a"), [fullSession("k", { connect: "ember", process: "warm", lastTurn: turn })]);
+    t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { lastTurn: turn }), threads: [thread(7, ["k"], now)], turns: [] });
+    r.agents[0].lastTurn = turn;
+    t.set(rows("ws/a"), [{ ...r, agents: [...r.agents] }]);
+    await t.read(u, 1);
+    assert.equal(u.value.messages[idx].notice.continueSession, "k", detail);
+    assert.equal(u.value.messages[idx].reportable, undefined, detail);
+    assert.equal(u.value.messages[1].notice.continueSession, undefined, "older rate_limit loses continueSession");
+    assert.equal(u.value.messages[1].reportable, undefined, "older rate_limit stays non-reportable");
+  }
+});
+
+test("isExternalFailure_matches_all_five_i18n_catalogs_without_false_positives", () => {
+  const fill = (tpl: string, vars: Record<string, string>) =>
+    Object.entries(vars).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, v), tpl);
+  const externalKeys: [string, Record<string, string>][] = [
+    ["station.notice.rateLimit", {}],
+    ["station.notice.modelLimit", { model: "Opus 5.5" }],
+    ["station.notice.limitShown", { model: "Opus 5.5" }],
+    ["station.notice.limitShownAccount", {}],
+    ["station.notice.reassignNone", {}],
+    ["station.notice.reassignPinned", {}],
+    ["station.notice.auth", {}],
+    ["station.notice.refused", {}],
+    ["station.notice.blocked", {}],
+    ["station.notice.denied", {}],
+    ["station.notice.overloaded", {}],
+    ["station.notice.network", {}],
+    ["station.notice.context", {}],
+    ["station.notice.codexDifferentPath", {}],
+    ["station.notice.profileLogin", { profile: "cc1", runtime: "Claude Code", station: "st1" }],
+    ["station.notice.profileRestricted", { profile: "cc1", runtime: "Claude Code", station: "st1" }],
+    ["station.context.busy", {}],
+    ["station.context.held", {}],
+    ["station.context.empty", {}],
+    ["station.context.cannotCompact", { name: "Claude Code" }],
+    ["station.move.stoppedChat", { here: "st1", item: "job-1", there: "st2" }],
+    ["station.move.stoppedChatHere", { here: "st1", item: "job-1" }],
+  ];
+  const reportableKeys: [string, Record<string, string>][] = [
+    ["station.notice.failed", {}],
+    ["station.notice.failedWhy", { why: "Concurrency limit reached" }],
+    ["station.notice.model", {}],
+    ["station.notice.modelWhy", { why: "workspace relay registration limit reached" }],
+    ["station.notice.exited", {}],
+    ["station.notice.cannotStart", {}],
+    ["station.notice.openTimedOut", {}],
+    ["station.notice.noResult", {}],
+    ["station.notice.noResultSaid", {}],
+    ["station.notice.toolsOutOfReach", { runtime: "Claude Code", profile: "cc1" }],
+    ["station.notice.cutOffRestart", {}],
+  ];
+  const externalStartReasons = ["auth", "refused", "blocked", "denied", "rateLimit", "overloaded", "context"];
+  for (const lang of ["zh", "en", "zh-TW", "ja", "ko"]) {
+    const cat = JSON.parse(readFileSync(new URL(`../../i18n/catalog/${lang}/station.json`, import.meta.url), "utf8")) as Record<string, string>;
+    for (const [k, vars] of externalKeys) {
+      const parsed = noticeOf(`⚠️ ${fill(cat[k]!, vars)}`, false);
+      assert.equal(isExternalFailure(parsed.words, parsed.profileAction), true, `${lang} ${k} must be external: ${parsed.words}`);
+    }
+    for (const [k, vars] of reportableKeys) {
+      const parsed = noticeOf(`⚠️ ${fill(cat[k]!, vars)}`, false);
+      assert.equal(isExternalFailure(parsed.words, parsed.profileAction), false, `${lang} ${k} must stay reportable: ${parsed.words}`);
+    }
+    // cannotStartWhy: external reasons except network stay external; network stays reportable (local startup timeout).
+    for (const r of externalStartReasons) {
+      const parsed = noticeOf(`⚠️ ${fill(cat["station.notice.cannotStartWhy"]!, { why: cat[`station.failure.${r}`]! })}`, false);
+      assert.equal(isExternalFailure(parsed.words, parsed.profileAction), true, `${lang} cannotStartWhy(${r}) must be external`);
+    }
+    const startNet = noticeOf(`⚠️ ${fill(cat["station.notice.cannotStartWhy"]!, { why: cat["station.failure.network"]! })}`, false);
+    assert.equal(isExternalFailure(startNet.words, startNet.profileAction), false, `${lang} cannotStartWhy(network) must stay reportable`);
+    // compactFailed: tooShort + external reasons (excluding network) stay external; network & unknown stay reportable.
+    for (const why of [cat["station.context.tooShort"]!, cat["station.failure.rateLimit"]!]) {
+      const parsed = noticeOf(`⚠️ ${fill(cat["station.notice.compactFailed"]!, { why })}`, false);
+      assert.equal(isExternalFailure(parsed.words, parsed.profileAction), true, `${lang} compactFailed(${why}) must be external`);
+    }
+    for (const why of [cat["station.failure.network"]!, "unexpected EOF"]) {
+      const parsed = noticeOf(`⚠️ ${fill(cat["station.notice.compactFailed"]!, { why })}`, false);
+      assert.equal(isExternalFailure(parsed.words, parsed.profileAction), false, `${lang} compactFailed(${why}) must stay reportable`);
+    }
+  }
 });
 
 test("a_profiles_notice_names_its_profile_as_its_station_names_it_and_ends_in_what_to_do", async () => {
@@ -3108,6 +3436,20 @@ test("only the notice of a failed turn still where its agent stands offers 重�
   t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { lastTurn: manualStop }), threads: [chat], turns: [] });
   await t.read(u, 1);
   assert.equal(u.value.messages[2].notice.againSession, undefined);
+  // A turn paused at the account concurrency cap stays queued (pending > 0 or pending = 0) and offers 重试 to jump the
+  // queue, without offering 上报; gone once the session starts running or finishes.
+  const capPaused = { kind: "input", outcome: "failed", declared: null, detail: "other: session_cap", about: failed.about, startedAt: 10, endedAt: 11 };
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { pending: 1, lastTurn: capPaused }), threads: [chat], turns: [] });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[2].notice.againSession, "k");
+  assert.equal(u.value.messages[2].reportable, undefined);
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { pending: 0, lastTurn: capPaused }), threads: [chat], turns: [] });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[2].notice.againSession, "k");
+  assert.equal(u.value.messages[2].reportable, undefined);
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { process: "running", pending: 1, lastTurn: capPaused }), threads: [chat], turns: [] });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[2].notice.againSession, undefined);
 });
 
 test("chats view aggregates online stations' restart-interrupted summaries and omits the field when empty", async () => {
@@ -3254,7 +3596,8 @@ test("chat_is_a_thread_its_messages_and_its_agents", async () => {
   const seven = (t.data.thread("ws/a", 7) as J);
   t.data.putThread("ws/a", { ...seven, sessions: [...seven.sessions, member(7, "n", "ember")] });
   await t.read(u, 1);
-  sameTopics(t.started(), [sessionOf("ws/a", "n")]);
+  // (and the history of `k`, started by a Slack connect, since its detail came: what it said there shows here)
+  sameTopics(t.started(), [{ topic: "live", station: "ws/a", key: "k" }, sessionOf("ws/a", "n")]);
   t.set(sessionOf("ws/a", "n"), { session: fullSession("n", { connect: "ember" }), threads: [], turns: [] });
   await t.read(u, 1);
   agents = u.value.agents;
@@ -3727,6 +4070,8 @@ test("what_a_chats_agent_sent_to_slack_shows_after_the_message_it_followed_witho
   const now = t.host.nowMs();
   t.set(sessions("ws/a"), [fullSession("k", { connect: "ember" })]);
   t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  // (it is in a Slack thread: what it said and heard there is read from its history, views.ts `#heardElsewhere`)
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { connect: "ember" }), threads: [{ ...thread(7, ["k"], now), surface: "slack:T1" }], turns: [] });
   const said = (n: number, at: number, text: string) => ({ ...entry(n, text), at });
   t.set(pageOf("ws/a", 7), { first: 1, last: 2, entries: [said(1, 1000, "发到 ops 说一声"), { ...said(2, 3000, "<@U9> 发了"), authorKind: "agent", author: "k" }], thread: null });
   const call = (tool: string, args: J, at: string, callId: string) => ({ at, kind: "tool_call", tool, text: JSON.stringify(args), callId });
@@ -4012,10 +4357,10 @@ test("failures_said_alike_one_after_another_fold_into_one_acted_on_and_read_by_t
   const u = ui();
   t.subscribe(1, chatTopic("ws/a", 7));
   const now = t.host.nowMs();
-  const words = "与模型服务的连接中断，回复即可重试";
+  const words = "agent 进程意外退出，回复即可恢复";
   // Eleven, each its own request: the same closed, their details apart; the last of them with none.
-  const lost = (n: number): J => ({ ...entry(n, `⚠️ ${words}${n < 12 ? `\n\n\`\`\`\nrequest r${n}: ECONNRESET\n\`\`\`` : ""}`), authorKind: "ember", author: "ember", at: n * 1000 });
-  const failed = (seq: number) => ({ kind: "input", outcome: "failed", declared: null, detail: "network: fetch failed", startedAt: 1, endedAt: 2, about: { thread: 7, seq, ts: `${seq}.0` } });
+  const lost = (n: number): J => ({ ...entry(n, `⚠️ ${words}${n < 12 ? `\n\n\`\`\`\nexit code ${n}\n\`\`\`` : ""}`), authorKind: "ember", author: "ember", at: n * 1000 });
+  const failed = (seq: number) => ({ kind: "input", outcome: "failed", declared: null, detail: "exited: signal SIGKILL", startedAt: 1, endedAt: 2, about: { thread: 7, seq, ts: `${seq}.0` } });
   t.set(sessions("ws/a"), [fullSession("k", { connect: "ember", process: "warm", lastTurn: failed(12) })]);
   t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { lastTurn: failed(12) }), threads: [thread(7, ["k"], now)], turns: [] });
   t.set(threads("ws/a"), [thread(7, ["k"], now)]);
@@ -4031,7 +4376,7 @@ test("failures_said_alike_one_after_another_fold_into_one_acted_on_and_read_by_t
   assert.deepEqual(shown(), [[1, "1.0", undefined, undefined], [2, "2.0", 11, 12]]);
   let folded = u.value.messages[1];
   // The last's time and failure in words, what may be done of it (重试, 上报), as one.
-  assert.deepEqual([folded.notice.words, folded.notice.detail, folded.notice.againSession, folded.createdAt, folded.reportable], [words, "request r11: ECONNRESET", "k", 12000, true]);
+  assert.deepEqual([folded.notice.words, folded.notice.detail, folded.notice.againSession, folded.createdAt, folded.reportable], [words, "exit code 11", "k", 12000, true]);
   // Its turn's failure is in the chat (the last of the folded), so the end says nothing more of it; nor of one of them.
   assert.equal(u.value.stateText, undefined);
   for (const about of [2, 7]) {
@@ -4081,6 +4426,8 @@ test("failures_said_alike_fold_by_what_they_are_bound_to_and_not_across_what_was
   const now = t.host.nowMs();
   t.set(sessions("ws/a"), [fullSession("k", { connect: "ember" })]);
   t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+  // (it is in a Slack thread: what it said and heard there is read from its history, views.ts `#heardElsewhere`)
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { connect: "ember" }), threads: [{ ...thread(7, ["k"], now), surface: "slack:T1" }], turns: [] });
   const lost = (seq: number): J => ({ ...entry(seq, "⚠️ 与模型服务的连接中断，回复即可重试"), authorKind: "ember", author: "ember", at: seq * 1000 });
   t.set(pageOf("ws/a", 7), { first: 1, last: 4, entries: [lost(1), lost(2), lost(3), lost(4)], thread: null });
   const call = (tool: string, args: J, at: string, callId: string) => ({ at, kind: "tool_call", tool, text: JSON.stringify(args), callId });
@@ -4211,6 +4558,7 @@ test("an_agent_only_in_slack_shows_what_was_said_there_on_its_page", async () =>
     [2, { at: "1970-01-01T00:00:03Z", kind: "tool_result", text: "posted", ok: true, callId: "c1" }],
     [3, { at: "1970-01-01T00:00:04Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="GPT-Ember (<@UB2>)" ts="4.0">也看了\n\nAttached files:\n- /ws/j/uploads/pic.png (pic.png, 7 bytes)</message>' }],
     [4, { at: "1970-01-01T00:00:05Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="Mia (U9)" ts="5.0"><@UB2> 继续</message>' }],
+    [5, { at: "1970-01-01T00:00:06Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="Mia (U9)" ts="6.0">还有提醒\n\nUnfetched files (call chat_history with to="C0OPS/1.5" and fetch=["<id>"] to download what you need):\n- id=F0DEF1 (CleanShot.png, 107978 bytes)</message>' }],
   ]);
   await t.read(u, 1);
   const v = u.value;
@@ -4222,6 +4570,8 @@ test("an_agent_only_in_slack_shows_what_was_said_there_on_its_page", async () =>
     [0, "也看了", "#C0OPS", true, "GPT-Ember"],
     // Another agent's bot mentioned: by its name, as it was heard.
     [0, "@GPT-Ember 继续", "#C0OPS", true, "Mia"],
+    // Deferred Slack files are stripped from text and exposed as attachments owned by the hearing session.
+    [0, "还有提醒", "#C0OPS", true, "Mia"],
   ]);
   // The person's picture as their Slack shows it; the agent's mark, no picture; another agent's bot, its picture.
   assert.equal(v.elsewhere[0].by.picture, mia.picture);
@@ -4234,7 +4584,43 @@ test("an_agent_only_in_slack_shows_what_was_said_there_on_its_page", async () =>
     [],
     [{ name: "pic.png", path: "/ws/j/uploads/pic.png", size: 7, owner: "j" }],
     [],
+    [{ name: "CleanShot.png", path: "F0DEF1-CleanShot.png", size: 107978, owner: "k" }],
   ]);
+});
+
+test("an_agent_in_feishu_keeps_historical_model_labels_and_makers_after_switching_models", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, agentPage("ws/a", "k"));
+  // Session has already switched from claude / claude-opus-5-5 to agy / gemini-4-neon.
+  t.set(sessions("ws/a"), [fullSession("k", { connect: "feishu-1", runtime: "agy", model: "gemini-4-neon", effort: null })]);
+  t.set(rows("ws/a"), [{ id: "k", session: "k", thread: null, title: "飞书切换模型", agents: [] }]);
+  t.set(overview("ws/a"), overviewOf([], []));
+  const call = (text: string, at: string, callId: string, agentIdentity?: J) => ({
+    at,
+    kind: "tool_call",
+    tool: "mcp__stillfail__chat_post",
+    text: JSON.stringify({ to: "oc_demo1/om_root1", text }),
+    callId,
+    ...(agentIdentity !== undefined ? { agentIdentity } : {}),
+  });
+  t.data.putItems("transcript", "ws/a", "k", [
+    [0, call("切换前回复", "2026-12-03T08:34:44Z", "c1", { model: "claude-opus-5-5", effort: "high", runtime: "claude" })],
+    [1, call("旧进程退出前回复", "2026-12-03T08:39:40Z", "c2", { model: "claude-opus-5-5", effort: "high", runtime: "claude" })],
+    [2, call("切换后新回复", "2026-12-03T08:42:00Z", "c3", { model: "gemini-4-neon", effort: null, runtime: "agy" })],
+    [3, call("无身份旧记录", "2026-12-03T08:43:00Z", "c4")],
+  ]);
+  await t.read(u, 1);
+  const v = u.value;
+  assert.deepEqual(
+    v.elsewhere.map((s: J) => [s.text, s.by.name, s.by.maker?.id, s.by.runtime, s.by.agent]),
+    [
+      ["切换前回复", "Opus 5.5 · high", "anthropic", "claude", "k"],
+      ["旧进程退出前回复", "Opus 5.5 · high", "anthropic", "claude", "k"],
+      ["切换后新回复", "Gemini 4 Neon", "gemini", "agy", "k"],
+      ["无身份旧记录", "Gemini 4 Neon", "gemini", "agy", "k"],
+    ],
+  );
 });
 
 test("another_chats_letter_given_in_a_slack_thread_is_on_the_letters_page_not_said_in_slack_and_bots_go_by_their_names", async () => {
@@ -4460,6 +4846,88 @@ test("still.fail's notice is shown as a line: a failure's mark taken off, no clo
   assert.deepEqual(noticeOf("已切换模型", false), { failed: false, words: "已切换模型" });
   assert.deepEqual(noticeOf("⚠️ 登录 Work 失败：令牌过期。 ", true), { failed: true, words: "登录 Work 失败：令牌过期", linkAt: 11 });
   assert.deepEqual(noticeOf("登录失败", true), { failed: false, words: "登录失败" });
+  assert.deepEqual(
+    noticeOf("账号「jiachen@cue.surf」已开始使用积分，当前剩余 60,822.81 积分", true, "jiachen@cue.surf"),
+    {
+      failed: false,
+      words: "「jiachen@cue.surf」已开始使用积分 · 剩余 60,822.81 积分",
+      short: "已开始使用积分 · 剩余 60,822.81 积分",
+      lines: ["账号「jiachen@cue.surf」已开始使用积分，当前剩余 60,822.81 积分"],
+    },
+  );
+  assert.deepEqual(
+    noticeOf("Account “jiachen@cue.surf” is now using credits (60,822.81 credits remaining)", true, "jiachen@cue.surf"),
+    {
+      failed: false,
+      words: "“jiachen@cue.surf” · using credits (60,822.81 left)",
+      short: "Using credits (60,822.81 left)",
+      lines: ["Account “jiachen@cue.surf” is now using credits (60,822.81 credits remaining)"],
+    },
+  );
+  // Account concurrency cap and new-account protection notices (both current concise copy and legacy station copy):
+  // concise pill text on wide screens, shorter variant on narrow screens, full details when expanded.
+  const zhCapFull = "⏳ 排队中：账号「alice@example.com」已达并发上限（8/8），有空位后自动启动。回复或点重试可插队，也可在账号设置调整上限";
+  const zhCapExpected = {
+    failed: false,
+    words: "⏳ 排队中 · 「alice@example.com」并发已满（8/8）",
+    short: "⏳ 排队中 · 并发已满（8/8）",
+    lines: [zhCapFull],
+  };
+  assert.deepEqual(noticeOf(zhCapFull, false), zhCapExpected);
+  assert.deepEqual(
+    noticeOf("⏳ 已进入排队：当前可用账号「alice@example.com」已达并发上限（8/8 个运行中会话），有空位后将自动启动。点击「重试」或直接回复即可插队立即启动，也可在账号设置中调整并发上限。", false),
+    zhCapExpected,
+  );
+  const zhProtFull = "⏳ 排队中：账号「alice@example.com」处于新号保护期（8/8），有空位后自动启动。回复或点重试可插队，也可在账号设置关闭保护";
+  const zhProtExpected = {
+    failed: false,
+    words: "⏳ 排队中 · 「alice@example.com」新号保护（8/8）",
+    short: "⏳ 排队中 · 新号保护（8/8）",
+    lines: [zhProtFull],
+  };
+  assert.deepEqual(noticeOf(zhProtFull, false), zhProtExpected);
+  assert.deepEqual(
+    noticeOf("⏳ 已进入排队：当前可用账号「alice@example.com」处于新号保护期（8/8 个运行中会话）。为避免新接入的订阅账号初期高并发触发风控或封号，系统默认限制并发，有空位后将自动启动。点击「重试」或直接回复即可插队立即启动，也可在账号设置页一键关闭新号保护或调整上限。", false),
+    zhProtExpected,
+  );
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"] as const) {
+    const cat = JSON.parse(readFileSync(new URL(`../../i18n/catalog/${lang}/station.json`, import.meta.url), "utf8")) as Record<string, string>;
+    for (const key of ["station.notice.accountCapPaused", "station.notice.accountCapProtectionPaused"]) {
+      const text = cat[key]!.replace("{profile}", "alice@example.com").replace("{active}", "8").replace("{cap}", "8");
+      const parsed = noticeOf(text, false);
+      assert.equal(parsed.failed, false, `${lang} ${key}`);
+      assert.ok(parsed.words.startsWith("⏳ ") && parsed.words.includes("alice@example.com") && parsed.words.includes("8/8"), `${lang} ${key}: ${parsed.words}`);
+      assert.ok(parsed.short && parsed.short.startsWith("⏳ ") && !parsed.short.includes("alice@example.com") && parsed.short.includes("8/8"), `${lang} ${key}: ${parsed.short}`);
+      assert.deepEqual(parsed.lines, [text], `${lang} ${key}`);
+    }
+  }
+  assert.deepEqual(
+    noticeOf("⏳ Queued: available account “alice@example.com” is at its concurrency limit (8/8 running sessions) and will start automatically when a slot opens. Tap Retry or reply to jump the queue and start now, or adjust the limit in account settings.", false),
+    {
+      failed: false,
+      words: "⏳ Queued · “alice@example.com” at cap (8/8)",
+      short: "⏳ Queued · at cap (8/8)",
+      lines: ["⏳ Queued: account “alice@example.com” hit its concurrency limit (8/8); starts when a slot opens. Reply or tap Retry to start now, or adjust the limit in account settings"],
+    },
+  );
+  assert.deepEqual(
+    noticeOf("⏳ 待機中：利用可能なアカウント「alice@example.com」が同時実行数の上限（実行中セッション 8/8）に達しているため、空き次第自動的に開始します。「再試行」をタップするか返信すると優先して今すぐ開始できます。アカウント設定で上限を調整することもできます。", false),
+    {
+      failed: false,
+      words: "⏳ 待機中 · 「alice@example.com」上限到達（8/8）",
+      short: "⏳ 待機中 · 上限到達（8/8）",
+      lines: ["⏳ 待機中：アカウント「alice@example.com」が同時実行上限（8/8）に達しました。空き次第自動で開始します。返信か再試行で今すぐ開始でき、設定で上限を変更できます"],
+    },
+  );
+  assert.deepEqual(
+    noticeOf("⏳ 대기열 등록됨: 사용 가능한 계정 “alice@example.com”이(가) 동시 실행 한도(8/8개 세션 실행 중)에 도달하여 자리가 나면 자동으로 시작됩니다. ‘다시 시도’를 누르거나 답장하면 대기열을 건너뛰고 바로 시작할 수 있으며, 계정 설정에서 동시 실행 한도를 조정할 수도 있습니다.", false),
+    {
+      failed: false,
+      words: "⏳ 대기 중 · “alice@example.com” 한도 도달 (8/8)",
+      short: "⏳ 대기 중 · 한도 도달 (8/8)",
+      lines: ["⏳ 대기 중: 계정 “alice@example.com”이(가) 동시 실행 한도(8/8)에 도달해 자리가 나면 자동 시작됩니다. 답장하거나 다시 시도를 누르면 바로 시작되며, 계정 설정에서 한도를 조정할 수 있습니다"],
+    },
+  );
   // What failed said, under what it means: apart, shown when opened.
   assert.deepEqual(noticeOf("⚠️ 模型服务拒绝了请求（403），未说明原因\n\n```\nunexpected status 403 Forbidden: Unknown error\n```", false), { failed: true, words: "模型服务拒绝了请求（403），未说明原因", detail: "unexpected status 403 Forbidden: Unknown error" });
   // English ones link after their ": " too.
@@ -4970,6 +5438,63 @@ test("lettersByChat_groups_orders_and_preserves_frozen_inputs_and_chatSearch_app
     const byStation = new Map<string, J>(u.value.items.map((x: J) => [x.station, x]));
     assert.equal(byStation.get("ws/a")!.offline, "Alpha 离线");
     assert.equal(byStation.get("ws/b")!.offline, undefined);
+  } finally {
+    t.store.runner.shutdown();
+  }
+});
+
+test("passwordsChanged_and_vaultChanged_with_null_reproject_chat_cards", async () => {
+  let pwAnswer = "locked";
+  let vaultAnswer = "locked";
+  const t = setup({
+    env: () => ({
+      passwordAnswer: () => ({ answer: pwAnswer }),
+      vaultAnswers: (_ws, asks) => asks.map(() => ({ answer: vaultAnswer })),
+    }),
+  });
+  const u = ui();
+  try {
+    const now = t.host.nowMs();
+    t.subscribe(1, chatTopic("ws/a", 7));
+    t.set(threads("ws/a"), [thread(7, ["k"], now)]);
+    t.set(pageOf("ws/a", 7), {
+      first: 1,
+      last: 2,
+      entries: [
+        {
+          ...entry(1, "need password"),
+          authorKind: "agent",
+          author: "k",
+          card: {
+            type: "password",
+            password: { request: "p_1", query: "Prod API", mode: "proxy", hosts: ["api.example.com"], reason: "deploy" },
+          },
+        },
+        {
+          ...entry(2, "need secret"),
+          authorKind: "agent",
+          author: "k",
+          card: {
+            type: "vault",
+            vault: { request: "r_1", name: "Deploy Token", mode: "proxy", hosts: ["api.example.com"], reason: "deploy" },
+          },
+        },
+      ],
+      thread: null,
+    });
+    await t.read(u, 1);
+    assert.equal(u.value.messages[0].card.passwordAsk.answer, "locked");
+    assert.equal(u.value.messages[1].card.vaultAsk.answer, "locked");
+
+    pwAnswer = "approve";
+    t.views.passwordsChanged(null);
+    await t.read(u, 1);
+    assert.equal(u.value.messages[0].card.passwordAsk.answer, "approve");
+
+    vaultAnswer = "approve";
+    t.views.vaultChanged(null);
+    await t.read(u, 1);
+    assert.equal(u.value.messages[1].card.vaultAsk.answer, "approve");
   } finally {
     t.store.runner.shutdown();
   }

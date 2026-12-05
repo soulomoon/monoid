@@ -33,6 +33,9 @@ export type ConnectsOptions = {
   /// Whether the station is in a connect's workspace (null: its home one) now: a joined workspace's connects
   /// disconnect once it leaves that workspace. Absent: every one.
   inWorkspace?: (workspace: string | null) => boolean;
+  /// Whether a move of a connect to another station is under way, kept on disk (connects/workspace.ts `isMoving`): not
+  /// connected until it is settled, a start after a stop too, so it never runs on both. Absent: none.
+  moving?: (id: string) => boolean;
 };
 
 /// A platform, as its connects are kept.
@@ -64,10 +67,13 @@ export function makeConnects<C extends ConnectBase>(options: ConnectsOptions, pl
   const connect = (id: string) => connects().find((c) => c.id === id);
 
   let closed = false;
+  /// Connects stopped while they move to another station (connects/workspace.ts `move`): not connected, whatever
+  /// config.json says, until let go.
+  const paused = new Set<string>();
   /// In line with config.json while in the workspace; out of it, none connected.
   const reconcile = async () => {
     if (closed) return;
-    if (options.bound()) await connections.reconcile(connects().filter((c) => options.inWorkspace?.(c.workspace ?? null) ?? true));
+    if (options.bound()) await connections.reconcile(connects().filter((c) => !paused.has(c.id) && !(options.moving?.(c.id) ?? false) && (options.inWorkspace?.(c.workspace ?? null) ?? true)));
     else await connections.stopAll();
   };
 
@@ -129,6 +135,17 @@ export function makeConnects<C extends ConnectBase>(options: ConnectsOptions, pl
     connects,
     /// In line with config.json and the workspace now: connected while in it, disconnected out of it.
     reconcile,
+    /// Connect `id` stopped, what it was taking kept, before it settles (its connection's `stop`); connected again by
+    /// `resume`, as config.json says then.
+    pause: async (id: string) => {
+      paused.add(id);
+      await reconcile();
+    },
+    /// (in line again whether or not it was paused here: one a stop left moving is connected once that is settled)
+    resume: async (id: string) => {
+      paused.delete(id);
+      await reconcile();
+    },
     stopAll: () => connections.stopAll(),
     refreshIdentity: (id: string) => connections.refreshIdentity(id),
     /// A connect's link to its platform as the pages show it (the overview's `connection`).

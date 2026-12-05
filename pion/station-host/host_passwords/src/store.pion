@@ -1,0 +1,604 @@
+// SQLite persistence, conditional atomic state transitions, card lifecycle,
+// session notifications, starter resolution, and audit-use recording for `host_passwords`.
+
+import "base_codec"
+import "jscase"
+import "sql_db"
+import "station_store"
+
+let MAX_USES_PER_REQUEST : Int = 20
+let MAX_HISTORY_ROWS : Int = 50
+
+let PLATFORM_STARTER_UNKNOWN : String = "Whoever started this chat wrote from Slack, Feishu or a group, and their still.fail account is not known here yet: nothing was asked of them. Try again in a moment, or pass person (their email) once they have written in this chat from the still.fail app."
+
+let PASSWORD_REQUESTS_SCHEMA : String = "CREATE TABLE IF NOT EXISTS password_requests (" +
+"id TEXT PRIMARY KEY," +
+"ws TEXT NOT NULL," +
+"session TEXT NOT NULL," +
+"owner TEXT NOT NULL," +
+"status TEXT NOT NULL," +
+"at INTEGER NOT NULL," +
+"body TEXT NOT NULL);" +
+"CREATE INDEX IF NOT EXISTS password_requests_by_ws_owner ON password_requests (ws, owner, status, at DESC);" +
+"CREATE INDEX IF NOT EXISTS password_requests_by_ws_owner_at ON password_requests (ws, owner, at DESC);" +
+"CREATE INDEX IF NOT EXISTS password_requests_by_session ON password_requests (session, status);"
+
+pub fn ensure_passwords_schema(db : sql_db::Db) -> Result[Unit, String] {
+  match db.exec(PASSWORD_REQUESTS_SCHEMA) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+fn jstr(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+
+fn jstr_opt(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(Str(s)) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+fn ji64_opt(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(Num(n, _)) if n == n.floor() && n >= 0.0 && n <= 9007199254740991.0 => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn jstr_arr(j : base_codec::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(j, key) {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x {
+          Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn row_text(row : Map[String, base_codec::Json], col : String) -> String {
+  match sql_db::row_val(row, col) {
+    Str(s) => s
+    _ => ""
+  }
+}
+
+fn row_i64(row : Map[String, base_codec::Json], col : String) -> Option[Int64] {
+  match sql_db::row_val(row, col) {
+    Num(n, _) => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn str_array_json(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs {
+    out.push(base_codec::json_str(x))
+  }
+  base_codec::json_arr(out)
+}
+
+fn with_updated_fields(j : base_codec::Json, updates : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let fields = match j {
+    Obj(xs) => xs.copy()
+    _ => []
+  }
+  for kv in updates {
+    base_codec::json_obj_set(fields, kv.0, kv.1)
+  }
+  base_codec::json_obj(fields)
+}
+
+fn insert_new_request_row(db : sql_db::Db, req : base_codec::Json) -> Result[Unit, String] {
+  let id = jstr(req, "id")
+  let ws = jstr(req, "ws")
+  let session = jstr(req, "session")
+  let owner = jstr(req, "owner")
+  let status = jstr(req, "status")
+  let at = ji64_opt(req, "at").unwrap_or(0L)
+  let body = base_codec::json_stringify(req)
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run(
+      "INSERT INTO password_requests (id, ws, session, owner, status, at, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      [
+        base_codec::json_str(id),
+        base_codec::json_str(ws),
+        base_codec::json_str(session),
+        base_codec::json_str(owner),
+        base_codec::json_str(status),
+        sql_db::int64_to_json(at),
+        base_codec::json_str(body),
+      ],
+    )?
+    Ok(())
+  })
+  match res {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+/// P1-3 & P2-3: Atomically transition a `pending` request to a terminal status
+/// (`granted`/`denied`/`withdrawn`/`expired`), close its approval card, and optionally
+/// insert its session notification inside a SINGLE SQLite transaction.
+/// Returns `Ok(true)` iff exactly 1 pending row was updated; `Ok(false)` if already decided.
+fn commit_pending_decision(
+  db : sql_db::Db,
+  id : String,
+  new_status : String,
+  updated_req : base_codec::Json,
+  now_ms : Int64 = 0L,
+) -> Result[Bool, String] {
+  let body = base_codec::json_stringify(updated_req)
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let n = t.run(
+      "UPDATE password_requests SET status = ?2, body = ?3 WHERE id = ?1 AND status = 'pending'",
+      [base_codec::json_str(id), base_codec::json_str(new_status), base_codec::json_str(body)],
+    )?
+    if n != 1 {
+      return Ok(false)
+    }
+    if now_ms > 0L {
+      close_password_card_in_tx(t, updated_req, now_ms)?
+    }
+    Ok(true)
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// P1-1, P1-5 & P2-2: Withdraw any still-pending requests, revoke any still-granted requests,
+/// and close approval cards ONLY for rows actually transitioned from `pending -> withdrawn`
+/// by this archive (never re-emitting `withdrawn` for historical user-cancelled requests).
+fn withdraw_pending_for_session(
+  db : sql_db::Db,
+  session : String,
+  now_ms : Int64,
+) -> Result[Array[(String, base_codec::Json)], String] {
+  let now_sec = now_ms / 1000L
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Array[(String, base_codec::Json)], sql_db::SqlError] {
+    let rows = t.all(
+      "SELECT id, status, body FROM password_requests WHERE session = ?1 AND (status = 'pending' OR (status = 'withdrawn' AND json_extract(body, '$.archivePendingNotify') = 1))",
+      [base_codec::json_str(session)],
+    )?
+    let out : Array[(String, base_codec::Json)] = []
+    for row in rows {
+      let id = row_text(row, "id")
+      let st = row_text(row, "status")
+      let req = match base_codec::json_parse(row_text(row, "body")) {
+        Ok(j) => j
+        Err(_) => continue
+      }
+      if st == "pending" {
+        let updated = with_updated_fields(req, [
+          ("status", base_codec::json_str("withdrawn")),
+          ("decidedAt", base_codec::json_int64(now_sec)),
+        ])
+        let n = t.run(
+          "UPDATE password_requests SET status = 'withdrawn', body = ?2 WHERE id = ?1 AND status = 'pending'",
+          [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(updated))],
+        )?
+        if n == 1 {
+          close_password_card_in_tx(t, updated, now_ms)?
+          out.push((id, updated))
+        }
+      } else {
+        // Marked `withdrawn` atomically by `archive_session`/`autoarchive_pass`: consume marker once.
+        let n = t.run(
+          "UPDATE password_requests SET body = json_remove(body, '$.archivePendingNotify') WHERE id = ?1 AND json_extract(body, '$.archivePendingNotify') = 1",
+          [base_codec::json_str(id)],
+        )?
+        if n == 1 {
+          let cleaned = match req {
+            Obj(xs) => {
+              let fs : Array[(String, base_codec::Json)] = []
+              for kv in xs {
+                if kv.0 != "archivePendingNotify" { fs.push(kv) }
+              }
+              base_codec::json_obj(fs)
+            }
+            _ => req
+          }
+          close_password_card_in_tx(t, cleaned, now_ms)?
+          out.push((id, cleaned))
+        }
+      }
+    }
+    let _ = t.run(
+      "UPDATE password_requests SET body = json_set(body, '$.revokedAt', ?2) WHERE session = ?1 AND status = 'granted' AND json_extract(body, '$.revokedAt') IS NULL",
+      [base_codec::json_str(session), sql_db::int64_to_json(now_sec)],
+    )?
+    Ok(out)
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// P1-2 & P2-1 (R5): Fail-closed handover filtering against SQLite authoritative state,
+/// strictly symmetric with Node `Passwords.carry()`: only boxes whose row exists in
+/// `password_requests` with `status == 'pending'` (live session) and held grants whose row
+/// exists with `status == 'granted'` and `revokedAt IS NULL` (live session) are imported.
+fn filter_carried_against_db(db_path : String, j : base_codec::Json) -> base_codec::Json {
+  let empty = base_codec::json_obj([("boxes", base_codec::json_arr([])), ("held", base_codec::json_arr([]))])
+  if db_path == "" {
+    return empty
+  }
+  let db = match sql_db::Db::attach(db_path, wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return empty
+  }
+  let has_pw = match db.first("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'password_requests'", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  if !has_pw {
+    db.close()
+    return empty
+  }
+  let kept_boxes : Array[base_codec::Json] = []
+  match base_codec::json_get(j, "boxes") {
+    Some(Arr(pairs)) => {
+      for p in pairs {
+        match p {
+          Arr(xs) if xs.length() == 2 => match xs[0] {
+            Str(id) if id != "" => {
+              let ok = match db.first("SELECT status, session FROM password_requests WHERE id = ?1", [base_codec::json_str(id)]) {
+                Ok(Some(row)) => {
+                  row_text(row, "status") == "pending" && match session_is_ended(db, row_text(row, "session")) {
+                    Ok(false) => true
+                    _ => false
+                  }
+                }
+                _ => false
+              }
+              if ok { kept_boxes.push(p) }
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let kept_held : Array[base_codec::Json] = []
+  match base_codec::json_get(j, "held") {
+    Some(Arr(items)) => {
+      for item in items {
+        let req_j = match base_codec::json_get(item, "request") { Some(v) => v; None => continue }
+        let id = jstr(req_j, "id")
+        let sess = jstr(req_j, "session")
+        if id == "" || sess == "" { continue }
+        let sess_ok = match session_is_ended(db, sess) {
+          Ok(false) => true
+          _ => false
+        }
+        if !sess_ok { continue }
+        let row_ok = match db.first(
+          "SELECT status, session, (json_extract(body, '$.revokedAt') IS NULL) AS not_revoked FROM password_requests WHERE id = ?1",
+          [base_codec::json_str(id)],
+        ) {
+          Ok(Some(row)) => row_text(row, "session") == sess && row_text(row, "status") == "granted" && row_i64(row, "not_revoked") == Some(1L)
+          _ => false
+        }
+        if row_ok { kept_held.push(item) }
+      }
+    }
+    _ => ()
+  }
+  db.close()
+  base_codec::json_obj([("boxes", base_codec::json_arr(kept_boxes)), ("held", base_codec::json_arr(kept_held))])
+}
+
+/// P1-3: Re-open a pending request's box by updating ONLY `$.box` while `status = 'pending'`,
+/// never overwriting a concurrent terminal decision.
+fn update_pending_box(db : sql_db::Db, id : String, new_box : String) -> Result[Bool, String] {
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let n = t.run(
+      "UPDATE password_requests SET body = json_set(body, '$.box', ?2) WHERE id = ?1 AND status = 'pending'",
+      [base_codec::json_str(id), base_codec::json_str(new_box)],
+    )?
+    Ok(n == 1)
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// P2-2 & P2-4: Atomically append a use audit entry inside a single SQLite write transaction,
+/// keeping at most `MAX_USES_PER_REQUEST` (20) newest entries without clobbering concurrent writes.
+/// Returns `Err` on storage error so callers can log a warning rather than silently swallowing it.
+fn append_use_entry_in_db(db : sql_db::Db, id : String, command : String, host : String, now_ms : Int64) -> Result[Option[base_codec::Json], String] {
+  let cmd = if command.length() > 500 { command.slice(0, 500) } else { command }
+  let entry_fields : Array[(String, base_codec::Json)] = [
+    ("at", base_codec::json_int64(now_ms / 1000L)),
+    ("command", base_codec::json_str(cmd)),
+  ]
+  let h = host.trim()
+  if h != "" {
+    entry_fields.push(("host", base_codec::json_str(h)))
+  }
+  let entry = base_codec::json_obj(entry_fields)
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Option[base_codec::Json], sql_db::SqlError] {
+    let row = match t.first("SELECT body FROM password_requests WHERE id = ?1", [base_codec::json_str(id)])? {
+      Some(r) => r
+      None => return Ok(None)
+    }
+    let req = match base_codec::json_parse(row_text(row, "body")) {
+      Ok(j) => j
+      Err(_) => return Ok(None)
+    }
+    let existing : Array[base_codec::Json] = match base_codec::json_get(req, "uses") {
+      Some(Arr(xs)) => xs.copy()
+      _ => []
+    }
+    existing.push(entry)
+    let kept : Array[base_codec::Json] = if existing.length() > MAX_USES_PER_REQUEST {
+      let start = existing.length() - MAX_USES_PER_REQUEST
+      let slice : Array[base_codec::Json] = []
+      for i in start..<existing.length() {
+        slice.push(existing[i])
+      }
+      slice
+    } else {
+      existing
+    }
+    let updated = with_updated_fields(req, [("uses", base_codec::json_arr(kept))])
+    let _ = t.run(
+      "UPDATE password_requests SET body = ?2 WHERE id = ?1",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(updated))],
+    )?
+    Ok(Some(updated))
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn load_request_row(db : sql_db::Db, id : String) -> Option[base_codec::Json] {
+  match db.first("SELECT body FROM password_requests WHERE id = ?1", [base_codec::json_str(id)]) {
+    Ok(Some(row)) => match base_codec::json_parse(row_text(row, "body")) {
+      Ok(j) => Some(j)
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
+fn request_model_of(j : base_codec::Json) -> PasswordRequest {
+  let has_timeout = match base_codec::json_get(j, "timeout") {
+    Some(Obj(_)) => true
+    _ => false
+  }
+  PasswordRequest::{
+    id: jstr(j, "id"),
+    ws: jstr(j, "ws"),
+    session: jstr(j, "session"),
+    owner: jstr(j, "owner"),
+    query: jstr(j, "query"),
+    kind: jstr_opt(j, "kind"),
+    mode: jstr(j, "mode"),
+    hosts: jstr_arr(j, "hosts"),
+    has_timeout: has_timeout,
+    status: jstr(j, "status"),
+  }
+}
+
+fn close_password_card_in_tx(t : sql_db::Db, req : base_codec::Json, now_ms : Int64) -> Result[Unit, sql_db::SqlError] {
+  let thread_id = match ji64_opt(req, "thread") {
+    Some(tid) if tid > 0L => tid
+    _ => return Ok(())
+  }
+  let card_ts = jstr(req, "cardTs")
+  if card_ts == "" {
+    return Ok(())
+  }
+  let session = jstr(req, "session")
+  let status = jstr(req, "status")
+  let outcome_fields : Array[(String, base_codec::Json)] = [("status", base_codec::json_str(status))]
+  match base_codec::json_get(req, "matched") {
+    Some(Obj(m)) => outcome_fields.push(("matched", base_codec::json_obj(m)))
+    _ => ()
+  }
+  let outcome = base_codec::json_obj(outcome_fields)
+  match t.first(
+    "SELECT n, card FROM entries WHERE thread = ?1 AND ts = ?2 AND kind = 'message' AND author_kind = 'agent' AND author = ?3 LIMIT 1",
+    [sql_db::int64_to_json(thread_id), base_codec::json_str(card_ts), base_codec::json_str(session)],
+  )? {
+    Some(row) => {
+      let n = row_i64(row, "n").unwrap_or(0L)
+      if n > 0L {
+        let _ = t.run(
+          "INSERT OR IGNORE INTO closed_cards (thread, n, viewer, at) VALUES (?1, ?2, ?3, ?4)",
+          [sql_db::int64_to_json(thread_id), sql_db::int64_to_json(n), base_codec::json_str(session), sql_db::int64_to_json(now_ms)],
+        )?
+        let raw_card = row_text(row, "card")
+        match base_codec::json_parse(raw_card) {
+          Ok(Obj(cfields)) => {
+            let pw_fields = match base_codec::json_get(base_codec::json_obj(cfields), "password") {
+              Some(Obj(pf)) => pf.copy()
+              _ => []
+            }
+            base_codec::json_obj_set(pw_fields, "outcome", outcome)
+            base_codec::json_obj_set(cfields, "password", base_codec::json_obj(pw_fields))
+            let updated_card = base_codec::json_stringify(base_codec::json_obj(cfields))
+            let _ = t.run(
+              "UPDATE entries SET card = ?1 WHERE thread = ?2 AND n = ?3",
+              [base_codec::json_str(updated_card), sql_db::int64_to_json(thread_id), sql_db::int64_to_json(n)],
+            )?
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+fn post_password_card(
+  db : sql_db::Db,
+  session : String,
+  title_text : String,
+  card_json : String,
+  now_ms : Int64,
+) -> Option[(Int64, String)] {
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Option[(Int64, String)], sql_db::SqlError] {
+    let th = match t.first(
+      "SELECT t.id FROM thread_sessions m JOIN threads t ON t.id = m.thread WHERE m.session = ?1 AND m.left_at IS NULL ORDER BY t.id DESC LIMIT 1",
+      [base_codec::json_str(session)],
+    )? {
+      Some(r) => r
+      None => return Ok(None)
+    }
+    let tid = match row_i64(th, "id") {
+      Some(v) => v
+      None => return Ok(None)
+    }
+    let msg = station_store::NewMessage::{
+      thread: tid,
+      ts: None,
+      author_kind: "agent",
+      author: session,
+      agent_identity: None,
+      text: Some(title_text),
+      attachments: None,
+      quotes: None,
+      declared: None,
+      client: None,
+      card: Some(card_json),
+      options: None,
+      proposal: None,
+      at: now_ms,
+    }
+    let (n, _) = station_store::insert_message_in_tx(t, msg)?
+    Ok(Some((tid, station_store::format_message_ts(now_ms, n))))
+  })
+  match res {
+    Ok(v) => v
+    Err(_) => None
+  }
+}
+
+/// P2-3: Resolve the person who approves a request, matching `station/src/sessions/starter.ts`
+/// and `station/src/passwords/passwords.ts` `#personFor`:
+/// - Named `person` (email) is accepted if they wrote in this chat from still.fail (or match starter).
+/// - External platform starter (`slack:...`) without a mapped email returns `PLATFORM_STARTER_UNKNOWN`.
+fn person_for(db : sql_db::Db, session : String, person : String) -> Result[String, String] {
+  let members_sql = " FROM entries e JOIN thread_sessions ts ON ts.thread = e.thread JOIN threads t ON t.id = e.thread WHERE ts.session = ?1 AND t.surface = 'chat' AND e.kind = 'message' AND e.author_kind = 'person' AND e.author IS NOT NULL AND e.author <> ''"
+  let mut starter = match db.first("SELECT created_by FROM sessions WHERE key = ?1", [base_codec::json_str(session)]) {
+    Ok(Some(r)) => jscase::lower(row_text(r, "created_by").trim())
+    _ => ""
+  }
+  if starter == "" {
+    match db.first("SELECT e.author" + members_sql + " ORDER BY e.at, e.n LIMIT 1", [base_codec::json_str(session)]) {
+      Ok(Some(r)) => starter = jscase::lower(row_text(r, "author").trim())
+      _ => ()
+    }
+  }
+  let named = jscase::lower(person.trim())
+  if named == "" || (starter != "" && named == starter) {
+    if starter.starts_with("slack:") {
+      return Err(PLATFORM_STARTER_UNKNOWN)
+    }
+    if starter == "" || !starter.contains("@") || starter.contains(":") {
+      return Err("cannot determine who should approve this request; pass person (their email)")
+    }
+    return Ok(starter)
+  }
+  let people : Array[String] = []
+  match db.all("SELECT DISTINCT e.author" + members_sql, [base_codec::json_str(session)]) {
+    Ok(rows) => {
+      for r in rows {
+        let p = jscase::lower(row_text(r, "author").trim())
+        if p.contains("@") && !p.contains(":") && !people.contains(p) {
+          people.push(p)
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  if people.contains(named) {
+    return Ok(named)
+  }
+  let who = if people.length() > 0 {
+    "the people who wrote in it from still.fail: " + people.join(", ")
+  } else {
+    "no one has written in it from still.fail yet: ask them to write in this chat in the still.fail app, then name them"
+  }
+  Err(person + " has not written in this chat: name one of " + who + "; or leave person out for whoever started it.")
+}
+
+/// P2-2: Distinguish `Ok(true)` (archived/deleted) from `Err` (SQLite error) so a transient
+/// read failure refuses only the current call instead of archiving and revoking the session.
+fn session_is_ended(db : sql_db::Db, session : String) -> Result[Bool, String] {
+  match db.first("SELECT 1 FROM sessions WHERE key = ?1 AND archived_at IS NULL", [base_codec::json_str(session)]) {
+    Ok(Some(_)) => Ok(false)
+    Ok(None) => Ok(true)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn query_history_entries(db : sql_db::Db, ws : String, owner_email : String) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let owner = jscase::lower(owner_email.trim())
+  let rows = match db.all(
+    "SELECT body FROM password_requests WHERE ws = ?1 AND owner = ?2 ORDER BY at DESC LIMIT " + MAX_HISTORY_ROWS.to_string(),
+    [base_codec::json_str(ws), base_codec::json_str(owner)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return out
+  }
+  for row in rows {
+    let r = match base_codec::json_parse(row_text(row, "body")) {
+      Ok(j) => j
+      Err(_) => continue
+    }
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(jstr(r, "id"))),
+      ("ws", base_codec::json_str(jstr(r, "ws"))),
+      ("session", base_codec::json_str(jstr(r, "session"))),
+      ("chat", base_codec::json_str(jstr(r, "chat"))),
+      ("query", base_codec::json_str(jstr(r, "query"))),
+    ]
+    match jstr_opt(r, "uri") { Some(u) => fields.push(("uri", base_codec::json_str(u))); None => () }
+    match jstr_opt(r, "kind") { Some(k) => fields.push(("kind", base_codec::json_str(k))); None => () }
+    fields.push(("mode", base_codec::json_str(jstr(r, "mode"))))
+    fields.push(("hosts", str_array_json(jstr_arr(r, "hosts"))))
+    fields.push(("status", base_codec::json_str(jstr(r, "status"))))
+    fields.push(("at", base_codec::json_int64(ji64_opt(r, "at").unwrap_or(0L))))
+    match ji64_opt(r, "decidedAt") { Some(d) => fields.push(("decidedAt", base_codec::json_int64(d))); None => () }
+    match base_codec::json_get(r, "matched") {
+      Some(Obj(mfields)) => {
+        let m = base_codec::json_obj(mfields)
+        match jstr_opt(m, "provider") { Some(p) => fields.push(("provider", base_codec::json_str(p))); None => () }
+        match jstr_opt(m, "name") { Some(n) => fields.push(("matchedName", base_codec::json_str(n))); None => () }
+      }
+      _ => ()
+    }
+    let uses = match base_codec::json_get(r, "uses") {
+      Some(Arr(xs)) => base_codec::json_arr(xs)
+      _ => base_codec::json_arr([])
+    }
+    fields.push(("uses", uses))
+    out.push(base_codec::json_obj(fields))
+  }
+  out
+}

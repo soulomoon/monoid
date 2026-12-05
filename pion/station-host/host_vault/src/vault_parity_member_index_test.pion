@@ -1,0 +1,262 @@
+import "base_codec"
+import "form"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+fn mi_put_raw(db : sql_db::Db, ws : String, id : String, seq : Int, body : String) -> Unit {
+  match db.run("INSERT INTO vaults(ws,id,seq,body) VALUES(?,?,?,?) ON CONFLICT(ws,id) DO UPDATE SET seq=excluded.seq,body=excluded.body", [text(ws), text(id), base_codec::json_int(seq), text(body)]) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+fn mi_members_of(db : sql_db::Db, ws : String, sub : String) -> Array[String] {
+  let out : Array[String] = []
+  let rows = match db.all("SELECT vault FROM vault_member_lookup WHERE ws=? AND sub=? ORDER BY vault", [text(ws), text(sub)]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  for r in rows { out.push(row_text(r, "vault")) }
+  out
+}
+
+fn mi_total_changes(db : sql_db::Db) -> Int {
+  match db.first("SELECT total_changes() AS n", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+}
+
+fn mi_pad3(n : Int) -> String {
+  if n < 10 { "00" + n.to_string() } else if n < 100 { "0" + n.to_string() } else { n.to_string() }
+}
+
+test "parity(vault-member-index): bounded batches, unchanged members no-op, unprepared workspace no-op, failed batch rollback, invalid vaults cleared" {
+  let (db, store) = p_db()
+  for i in 0..<6 {
+    let sub = if i % 2 == 1 { "bob" } else { "alice" }
+    mi_put_raw(db, "w", "v" + i.to_string(), 0, "{\"ws\":\"w\",\"id\":\"v" + i.to_string() + "\",\"members\":[\"" + sub + "\"],\"seq\":0}")
+  }
+  mi_put_raw(db, "other", "v", 0, "{\"ws\":\"other\",\"id\":\"v\",\"members\":[\"alice\"],\"seq\":0}")
+  // Unprepared workspace does not write lookup rows
+  debug_assert(mi_members_of(db, "w", "alice").length() == 0, "unprepared has no lookup")
+  // Bounded batch of 2 returns false, concurrent changes on both sides of cursor stay current
+  debug_assert(store.backfill_vault_members("w", limit=2) == Ok(false), "first batch incomplete")
+  mi_put_raw(db, "w", "v0", 1, "{\"ws\":\"w\",\"id\":\"v0\",\"members\":[\"bob\"],\"seq\":1}")
+  mi_put_raw(db, "w", "v1", 1, "{\"ws\":\"w\",\"id\":\"v1\",\"members\":[\"alice\",\"alice\"],\"seq\":1}")
+  mi_put_raw(db, "w", "v5", 1, "{\"ws\":\"w\",\"id\":\"v5\",\"members\":[\"alice\"],\"seq\":1}")
+  let _ = db.run("DELETE FROM vaults WHERE ws='w' AND id='v4'", [])
+  while store.backfill_vault_members("w", limit=2) == Ok(false) {}
+  debug_assert(mi_members_of(db, "w", "alice") == ["v1", "v2", "v5"], "alice members after concurrent edits")
+  debug_assert(mi_members_of(db, "w", "bob") == ["v0", "v3"], "bob members after concurrent edits")
+  debug_assert(mi_members_of(db, "other", "alice").length() == 0, "other workspace untouched")
+  while store.backfill_vault_members("other", limit=2) == Ok(false) {}
+  debug_assert(mi_members_of(db, "other", "alice") == ["v"], "other workspace prepared")
+  // EXPLAIN QUERY PLAN uses primary key
+  let plan = match db.all("EXPLAIN QUERY PLAN SELECT vault FROM vault_member_lookup WHERE ws=? AND sub=? ORDER BY vault", [text("w"), text("alice")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut uses_pk = false
+  for r in plan { if row_text(r, "detail").contains("SEARCH vault_member_lookup USING PRIMARY KEY") { uses_pk = true } }
+  debug_assert(uses_pk, "member lookup uses PK")
+  // Unchanged members version does not rewrite lookup (total_changes delta == 1)
+  mi_put_raw(db, "w", "vu", 0, "{\"ws\":\"w\",\"id\":\"vu\",\"members\":[\"alice\",\"bob\"],\"seq\":0}")
+  let before = mi_total_changes(db)
+  mi_put_raw(db, "w", "vu", 1, "{\"ws\":\"w\",\"id\":\"vu\",\"members\":[\"alice\",\"bob\"],\"seq\":1}")
+  debug_assert(mi_total_changes(db) - before == 1, "unchanged members does not rewrite lookup")
+  // Failed batch rolls entries and cursor back together
+  mi_put_raw(db, "w2", "v", 0, "{\"ws\":\"w2\",\"id\":\"v\",\"members\":[\"alice\"],\"seq\":0}")
+  let _ = db.exec("CREATE TRIGGER fail_member BEFORE INSERT ON vault_member_lookup BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+  debug_assert(store.backfill_vault_members("w2").is_err(), "trigger aborts backfill")
+  debug_assert(mi_members_of(db, "w2", "alice").length() == 0, "rolled back lookup")
+  let _ = db.exec("DROP TRIGGER fail_member")
+  debug_assert(store.backfill_vault_members("w2") == Ok(true), "retry succeeds")
+  debug_assert(mi_members_of(db, "w2", "alice") == ["v"], "lookup populated after retry")
+  // Unreadable/non-array old vaults recorded in vault_member_invalid and cleared on rewrite/delete
+  mi_put_raw(db, "w3", "broken", 0, "{broken")
+  mi_put_raw(db, "w3", "legacy", 0, "{\"members\":\"alice\"}")
+  mi_put_raw(db, "w3", "valid", 0, "{\"ws\":\"w3\",\"id\":\"valid\",\"members\":[\"alice\"]}")
+  while store.backfill_vault_members("w3", limit=2) == Ok(false) {}
+  let inv1 = match db.all("SELECT vault FROM vault_member_invalid WHERE ws='w3' ORDER BY vault", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(inv1.length() == 2 && row_text(inv1[0], "vault") == "broken" && row_text(inv1[1], "vault") == "legacy", "invalid vaults tracked")
+  mi_put_raw(db, "w3", "broken", 1, "{\"ws\":\"w3\",\"id\":\"broken\",\"members\":[\"bob\"]}")
+  let _ = db.run("DELETE FROM vaults WHERE ws='w3' AND id='legacy'", [])
+  let inv2 = match db.all("SELECT vault FROM vault_member_invalid WHERE ws='w3'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(inv2.length() == 0, "invalid markers cleared")
+  debug_assert(mi_members_of(db, "w3", "bob") == ["broken"], "rewritten vault indexed")
+  db.close()
+}
+
+test "parity(vault-member-list): member_vaults threshold 32->33, EXPLAIN plan, INSERT OR REPLACE recheck, duplicate keys, Unicode/NUL, enclosing tx" {
+  let seed = test_seed32(61)
+  let (st, _, dev_id, _) = test_make_signed_genesis("w", "alice", "alice@example.test", p_rep("11", 32), seed)
+  let (db, store) = p_db()
+  // EXPLAIN QUERY PLAN for MEMBER_VAULTS_SQL
+  let plan = match db.all("EXPLAIN QUERY PLAN " + station_vault::MEMBER_VAULTS_SQL, [text("w"), text("alice")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut p_text = ""
+  for r in plan { p_text = p_text + row_text(r, "detail") + "\n" }
+  debug_assert(p_text.contains("SEARCH m USING PRIMARY KEY") && !p_text.contains("TEMP B-TREE"), p_text)
+  // Small workspace (32 vaults) returns all 32; 33rd switches to member_lookup returning only alice's 1
+  for i in 0..<32 {
+    let sub = if i == 0 { "alice" } else { "bob" }
+    mi_put_raw(db, "w", "v" + mi_pad3(i), 0, "{\"ws\":\"w\",\"id\":\"v" + mi_pad3(i) + "\",\"seq\":0,\"members\":[\"" + sub + "\"]}")
+  }
+  while store.backfill_vault_members("w", limit=32) == Ok(false) {}
+  debug_assert(match store.member_vaults("w", "alice") { Ok(xs) => xs.length() == 32; _ => false }, "32 vaults uses full read")
+  mi_put_raw(db, "w", "v032", 0, "{\"ws\":\"w\",\"id\":\"v032\",\"seq\":0,\"members\":[\"bob\"]}")
+  let mv1 = match store.member_vaults("w", "alice") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(mv1.length() == 1 && form::json_stringify(mv1[0]).contains("\"v000\""), "33 vaults uses member lookup")
+  // INSERT OR REPLACE removing alice is rechecked by handle_get_vaults
+  let ctx = p_ctx(store, fn(_w : String) -> Option[lock::LockState] { Some(st) })
+  let _ = db.run("INSERT OR REPLACE INTO vaults(ws,id,seq,body) VALUES('w','v000',2,?)", [text("{\"ws\":\"w\",\"id\":\"v000\",\"seq\":2,\"members\":[\"bob\"]}")])
+  let rv = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(rv.status == 200 && form::json_stringify(rv.body) == "{\"vaults\":[]}", "replaced membership not exposed")
+  // Duplicate member key written after preparation falls back and follows last key
+  let _ = db.run("UPDATE vaults SET body=? WHERE ws='w' AND id='v001'", [text("{\"ws\":\"w\",\"id\":\"v001\",\"members\":[\"bob\"],\"members\":[\"alice\"]}")])
+  let rv_dup = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(rv_dup.status == 200 && form::json_stringify(rv_dup.body).contains("\"v001\""), "duplicate members follows last key")
+  // Restore clean v001 and verify enclosing transaction stays under caller control
+  let _ = db.run("UPDATE vaults SET body=? WHERE ws='w' AND id='v001'", [text("{\"ws\":\"w\",\"id\":\"v001\",\"members\":[\"bob\"]}")])
+  let rolled : Result[Unit, String] = db.tx_err(fn(_tx : sql_db::Db) -> Result[Unit, String] {
+    mi_put_raw(db, "w", "v002", 1, "{\"ws\":\"w\",\"id\":\"v002\",\"seq\":1,\"members\":[\"alice\"]}")
+    let inside = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+    debug_assert(inside.status == 200 && form::json_stringify(inside.body).contains("\"v002\""), "visible inside outer tx")
+    Err("rollback")
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  debug_assert(rolled.is_err(), "outer tx rolled back")
+  let after_rb = station_vault::handle_get_vaults(ctx, p_viewer("w", "alice", "owner", dev_id))
+  debug_assert(after_rb.status == 200 && form::json_stringify(after_rb.body) == "{\"vaults\":[]}", "rolled back cleanly")
+  // Embedded NUL & emoji identities match full list
+  let nul_sub = "alice\u{0}bob"
+  let emoji_sub = "😀"
+  let _ = store.put_vault(form::Json::Obj([("ws", form::Json::Str("w")), ("id", form::Json::Str("v_nul")), ("seq", form::Json::Num(0.0)), ("members", form::Json::Arr([form::Json::Str(nul_sub)]))]))
+  let _ = store.put_vault(form::Json::Obj([("ws", form::Json::Str("w")), ("id", form::Json::Str("v_emo")), ("seq", form::Json::Num(0.0)), ("members", form::Json::Arr([form::Json::Str(emoji_sub)]))]))
+  debug_assert(match store.member_vaults("w", nul_sub) { Ok(xs) => xs.length() == 1; _ => false }, "embedded NUL sub found")
+  debug_assert(match store.member_vaults("w", emoji_sub) { Ok(xs) => xs.length() == 1; _ => false }, "emoji sub found")
+  db.close()
+}
+
+test "parity(vault-member-duplicate): duplicate members audit v2, escaped key, failed audit rollback, and rowid replacement" {
+  let (db, store) = p_db()
+  for id in ["a", "b", "c", "d"] {
+    let body = if id == "b" || id == "c" {
+      "{\"ws\":\"w\",\"id\":\"" + id + "\",\"members\":[\"bob\"],\"members\":[\"alice\"]}"
+    } else {
+      "{\"ws\":\"w\",\"id\":\"" + id + "\",\"members\":[\"bob\"]}"
+    }
+    mi_put_raw(db, "w", id, 0, body)
+  }
+  // Simulate pre-v2 completed backfill
+  let _ = db.run("INSERT INTO vault_member_backfill(ws,after_id,done) VALUES('w','d',1)", [])
+  for id in ["a", "b", "c", "d"] { let _ = db.run("INSERT INTO vault_member_lookup VALUES('w','bob',?)", [text(id)]) }
+  debug_assert(store.backfill_vault_members("w", limit=2) == Ok(false), "first v2 audit batch")
+  // Escaped property spelling `member\u0073` before cursor
+  mi_put_raw(db, "w", "aa", 0, "{\"ws\":\"w\",\"id\":\"aa\",\"members\":[\"bob\"],\"member\\u0073\":[\"alice\"]}")
+  while store.backfill_vault_members("w", limit=2) == Ok(false) {}
+  let dups = match db.all("SELECT vault FROM vault_member_duplicates_v2 WHERE ws='w' ORDER BY vault", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let dup_ids : Array[String] = []
+  for r in dups { dup_ids.push(row_text(r, "vault")) }
+  debug_assert(dup_ids == ["aa", "b", "c"], "duplicate markers include escaped key")
+  // Rewriting clears markers
+  for id in ["aa", "b", "c"] { mi_put_raw(db, "w", id, 1, "{\"ws\":\"w\",\"id\":\"" + id + "\",\"members\":[\"alice\"]}") }
+  let dups2 = match db.all("SELECT vault FROM vault_member_duplicates_v2 WHERE ws='w'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(dups2.length() == 0, "duplicate markers cleared on clean rewrite")
+  // Failed duplicate audit rolls back marker and cursor together
+  mi_put_raw(db, "w_dfail", "vd", 0, "{\"ws\":\"w_dfail\",\"id\":\"vd\",\"members\":[\"bob\"],\"members\":[\"alice\"]}")
+  let _ = db.exec("CREATE TRIGGER fail_dup_audit BEFORE INSERT ON vault_member_duplicates_v2 BEGIN SELECT RAISE(ABORT,'audit failure'); END")
+  debug_assert(store.backfill_vault_members("w_dfail").is_err(), "duplicate audit trigger aborts")
+  debug_assert(db.first("SELECT 1 FROM vault_member_audit_v2 WHERE ws='w_dfail'", []).unwrap_or(None).is_none(), "duplicate audit cursor rolled back")
+  let _ = db.exec("DROP TRIGGER fail_dup_audit")
+  debug_assert(store.backfill_vault_members("w_dfail") == Ok(true), "duplicate audit retry succeeds")
+  debug_assert(db.first("SELECT 1 FROM vault_member_duplicates_v2 WHERE ws='w_dfail' AND vault='vd'", []).unwrap_or(None).is_some(), "duplicate marker recorded after retry")
+  // Rowid replacement clears stale duplicate marker (recursive OFF & ON)
+  for rec in ["OFF", "ON"] {
+    let _ = db.exec("PRAGMA recursive_triggers=" + rec)
+    mi_put_raw(db, "w_r", "v", 0, "{\"ws\":\"w_r\",\"id\":\"v\",\"members\":[\"bob\"],\"members\":[\"alice\"]}")
+    while store.backfill_vault_members("w_r") == Ok(false) {}
+    let rowid = match db.first("SELECT rowid AS n FROM vaults WHERE ws='w_r' AND id='v'", []) { Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => panic("n") }; _ => panic("rowid") }
+    let _ = db.run("INSERT OR REPLACE INTO vaults(rowid,ws,id,seq,body) VALUES(?,'w_r','other',0,?)", [base_codec::json_int(rowid), text("{\"ws\":\"w_r\",\"id\":\"other\",\"members\":[\"alice\"]}")])
+    let left = match db.all("SELECT vault FROM vault_member_duplicates_v2 WHERE ws='w_r' AND vault IN (SELECT id FROM vaults WHERE ws='w_r')", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+    debug_assert(left.length() == 0, "rowid replacement leaves no active duplicate marker")
+    let _ = db.run("DELETE FROM vaults WHERE ws='w_r'", [])
+  }
+  db.close()
+}
+
+test "parity(vault-member-nul): NUL-suffixed members audit v4, unrelated NUL key allowed, failed audit rollback, rowid replacement" {
+  let (db, store) = p_db()
+  for i in 0..<40 {
+    let sub = if i == 0 { "alice" } else { "bob" }
+    mi_put_raw(db, "w", "v" + mi_pad3(i), 0, "{\"ws\":\"w\",\"id\":\"v" + mi_pad3(i) + "\",\"members\":[\"" + sub + "\"]}")
+  }
+  // Unrelated NUL key does NOT block member index
+  let _ = db.run("UPDATE vaults SET body=? WHERE ws='w' AND id='v000'", [text("{\"ws\":\"w\",\"id\":\"v000\",\"other\\u0000ignored\":1,\"members\":[\"alice\"]}")])
+  while store.backfill_vault_members("w") == Ok(false) {}
+  let nul0 = match db.all("SELECT vault FROM vault_member_nul_v4 WHERE ws='w'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(nul0.length() == 0, "unrelated NUL key produces no marker")
+  debug_assert(match store.member_vaults("w", "alice") { Ok(xs) => xs.length() == 1; _ => false }, "member index still used")
+  // NUL-suffixed members key triggers vault_member_nul_v4 and falls back safely
+  let _ = db.run("UPDATE vaults SET body=? WHERE ws='w' AND id='v001'", [text("{\"ws\":\"w\",\"id\":\"v001\",\"members\\u0000ignored\":[\"bob\"],\"members\":[\"alice\"]}")])
+  let nul1 = match db.all("SELECT vault FROM vault_member_nul_v4 WHERE ws='w'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(nul1.length() == 1 && row_text(nul1[0], "vault") == "v001", "NUL members key flagged")
+  // Clearing NUL members restores index
+  let _ = db.run("UPDATE vaults SET body=? WHERE ws='w' AND id='v001'", [text("{\"ws\":\"w\",\"id\":\"v001\",\"members\":[\"alice\"]}")])
+  let nul2 = match db.all("SELECT vault FROM vault_member_nul_v4 WHERE ws='w'", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(nul2.length() == 0, "NUL marker cleared")
+  // Failed NUL audit rolls back marker and cursor
+  mi_put_raw(db, "w_fail", "mine", 0, "{\"ws\":\"w_fail\",\"id\":\"mine\",\"members\\u0000ignored\":[\"bob\"],\"members\":[\"alice\"]}")
+  let _ = db.exec("CREATE TRIGGER fail_nul_audit BEFORE INSERT ON vault_member_nul_v4 BEGIN SELECT RAISE(ABORT,'audit failure'); END")
+  debug_assert(store.backfill_vault_members("w_fail").is_err(), "NUL audit trigger aborts")
+  debug_assert(db.first("SELECT 1 FROM vault_member_nul_audit_v4 WHERE ws='w_fail'", []).unwrap_or(None).is_none(), "cursor rolled back")
+  let _ = db.exec("DROP TRIGGER fail_nul_audit")
+  debug_assert(store.backfill_vault_members("w_fail") == Ok(true), "NUL audit retry succeeds")
+  db.close()
+}
+
+test "parity(vault-member-type): array-to-string members change triggers invalid marker, string-to-array restores lookup, failed type audit rollback" {
+  let (db, store) = p_db()
+  mi_put_raw(db, "w", "v", 0, "{\"ws\":\"w\",\"id\":\"v\",\"members\":\"[\\\"alice\\\"]\"}")
+  debug_assert(store.backfill_vault_members("w") == Ok(true), "backfill")
+  debug_assert(db.first("SELECT 1 FROM vault_member_invalid WHERE ws='w' AND vault='v'", []).unwrap_or(None).is_some(), "string members flagged invalid")
+  // Change string back to array -> clears invalid marker & restores lookup
+  mi_put_raw(db, "w", "v", 1, "{\"ws\":\"w\",\"id\":\"v\",\"members\":[\"alice\"]}")
+  debug_assert(db.first("SELECT 1 FROM vault_member_invalid WHERE ws='w' AND vault='v'", []).unwrap_or(None).is_none(), "invalid cleared")
+  debug_assert(mi_members_of(db, "w", "alice") == ["v"], "lookup restored")
+  // Change array back to same JSON text as string -> flagged invalid again!
+  mi_put_raw(db, "w", "v", 2, "{\"ws\":\"w\",\"id\":\"v\",\"members\":\"[\\\"alice\\\"]\"}")
+  debug_assert(db.first("SELECT 1 FROM vault_member_invalid WHERE ws='w' AND vault='v'", []).unwrap_or(None).is_some(), "array->string flagged invalid")
+  // INSERT OR REPLACE with array clears invalid marker (recursive OFF & ON)
+  for rec in ["OFF", "ON"] {
+    let _ = db.exec("PRAGMA recursive_triggers=" + rec)
+    let _ = db.run("INSERT OR REPLACE INTO vaults(ws,id,seq,body) VALUES('w','v',3,?)", [text("{\"ws\":\"w\",\"id\":\"v\",\"members\":[\"alice\"]}")])
+    debug_assert(db.first("SELECT 1 FROM vault_member_invalid WHERE ws='w' AND vault='v'", []).unwrap_or(None).is_none(), "INSERT OR REPLACE clears invalid")
+    debug_assert(mi_members_of(db, "w", "alice") == ["v"], "lookup restored after replace")
+    mi_put_raw(db, "w", "v", 4, "{\"ws\":\"w\",\"id\":\"v\",\"members\":\"[\\\"alice\\\"]\"}")
+  }
+  // Failed type audit rolls back repairs & cursor
+  let _ = db.run("DELETE FROM vault_member_type_audit_v3 WHERE ws='w'", [])
+  let _ = db.run("DELETE FROM vault_member_lookup WHERE ws='w'", [])
+  mi_put_raw(db, "w", "v", 5, "{\"ws\":\"w\",\"id\":\"v\",\"members\":[\"alice\"]}")
+  let _ = db.run("DELETE FROM vault_member_lookup WHERE ws='w'", [])
+  let _ = db.exec("CREATE TRIGGER fail_member_type BEFORE INSERT ON vault_member_lookup BEGIN SELECT RAISE(ABORT,'type audit failure'); END")
+  debug_assert(store.backfill_vault_members("w").is_err(), "type audit aborted")
+  debug_assert(db.first("SELECT 1 FROM vault_member_type_audit_v3 WHERE ws='w'", []).unwrap_or(None).is_none(), "type audit cursor rolled back")
+  let _ = db.exec("DROP TRIGGER fail_member_type")
+  debug_assert(store.backfill_vault_members("w") == Ok(true), "type audit retry succeeds")
+  debug_assert(mi_members_of(db, "w", "alice") == ["v"], "lookup repaired")
+  db.close()
+}
+
+test "parity(vault-schema-handover): ensure_vault_use_index_schema skips write when complete, installs missing trigger atomically, respects query_only" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(), "initial install")
+  // Complete schema needs zero writes (query_only=ON succeeds)
+  debug_assert(db.exec("PRAGMA query_only = ON").is_ok(), "query_only on")
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(), "no write when already installed")
+  debug_assert(db.exec("PRAGMA query_only = OFF").is_ok(), "query_only off")
+  // Dropping a trigger & seed row causes ensure_vault_use_index_schema to reinstall both
+  debug_assert(db.exec("DROP TRIGGER vault_use_lookup_add; DELETE FROM vault_use_backfill_all;").is_ok(), "drop trigger")
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(), "reinstall missing trigger and seed")
+  debug_assert(db.first("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='vault_use_lookup_add'", []).unwrap_or(None).is_some(), "trigger restored")
+  debug_assert(db.first("SELECT 1 FROM vault_use_backfill_all WHERE id=1", []).unwrap_or(None).is_some(), "seed row restored")
+  db.close()
+}

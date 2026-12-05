@@ -22,7 +22,7 @@ import { current as currentLang, t } from "../i18n.ts";
 import { encode, type Effect as OpEffect, type Request } from "../ops.ts";
 import { topicKey, type Topic } from "../protocol.ts";
 import { Kind, type SpanContext } from "../trace.ts";
-import { equal, get, isObject, parseJson } from "../util.ts";
+import { deepFreeze, equal, get, isObject, parseJson } from "../util.ts";
 import { Priority } from "../sync/scheduler.ts";
 import * as present from "../present.ts";
 import { activity as historyActivity } from "../history.ts";
@@ -32,7 +32,7 @@ import { digest } from "../digest.ts";
 import { logged } from "../log-lines.ts";
 import { type Channel, Channels } from "../channels/channels.ts";
 import { ENTRIES, LETTERS, PAGE, TRANSCRIPT, TRANSCRIPT_PAGE, entriesOf, heldIn, lettersOf, transcriptOf } from "./channel-kinds.ts";
-import { type HistoryRead, type Link, Links, type LiveView, LOG_KEY, MEMORY, RECONNECT_MAX_MS, PRESETS, PACE, filePeekKey, linkPreviewKey, logKey, messagePeekKey } from "./link.ts";
+import { type HistoryRead, type Link, Links, type LiveView, type OwedRead, LAST_SEEN, LOG_KEY, MEMORY, RECONNECT_MAX_MS, PRESETS, PACE, CHAT_PEEK_KEY, chatPeekKey, filePeekKey, linkPreviewKey, logKey, messagePeekKey, workloadKey } from "./link.ts";
 import { concat, readAll, replyHeader, type StationWire } from "./wire.ts";
 import { SseParser } from "../sse.ts";
 import * as logins from "./machine-logins.ts";
@@ -166,8 +166,13 @@ export function mergePace(prev: unknown, said: unknown, prevRev: string | null):
   return { kind: "merged", changed: true, value, rev };
 }
 
-/// A burst of `thread` events becomes one read of each thread's summary.
+/// A burst of `thread` events becomes one read of each thread's summary, and a burst of events naming the viewer's
+/// marks one read of them.
 export const EVENTS_COALESCE_MS = 400;
+/// A burst of events naming the viewer's marks on a station of a workspace not in view (`#workspaceInView`) becomes one
+/// read of them over this long, asked in the background: nothing shows them, and every said of every chat of every
+/// station of every workspace asked again in the foreground took a phone's link and core thread from what it showed.
+export const MARKS_AWAY_COALESCE_MS = 2_000;
 export { PAGE, TRANSCRIPT_PAGE };
 export const RECHECK_MS = 5 * 60 * 1000;
 /// A read that failed in passing (a 5xx, the link dropping) is tried again after this, doubling, this many times.
@@ -180,12 +185,19 @@ export const retryAfter = (n: number): number => Math.min(READ_RETRY_MS * 2 ** M
 const LIST_ID: Record<string, string> = { chatRows: "id", archivedRows: "id", threads: "id", sessions: "key" };
 /// A station from before POST /changed/<list> reads its lists whole, and is tried again after this.
 export const CHANGES_RETRY_MS = 3_600_000;
-/// How much of a station's history one batch asks (POST /batch, #history): a page of entries or a session's detail is
-/// one, a page of a transcript (200 steps in brief) five (each channel's kind says, channel-kinds.ts).
+/// How much of a station's history one batch asks (POST /batch, #history): each a page of entries or a session's detail.
+/// Transcripts are never in it: an agent's history is read only while something shows it (`#transcriptSpared`).
 export const HISTORY_BATCH = 40;
-/// A batch of transcripts' pages (a cost above one: read off the station's disk, not its database) goes alone, and
-/// smaller: what the database answers at once never waits behind them in one answer.
-export const HISTORY_TIMELINE_BATCH = 20;
+/// A batch of the rest of it, asked while the lane is idle (`#history` `idle`): smaller, so what a person asks waits
+/// behind less of it, and less of it is thrown away when it gives way.
+export const HISTORY_IDLE_BATCH = 10;
+/// The chats the sync brings onto the device first (`#historyReads`, what it catches up on: `#tally`): a station's latest
+/// this many, and every one with something unread; and the details of its sessions at work last, this many. A count,
+/// not a time: a station of hundreds of chats said in this week still has its first screen at once. Every other is
+/// brought after them, only while the station's lane has nothing else to do (Priority.idle, giving way to anything
+/// asked: `#history` `idle`), or as it is opened (topics.ts `start`); what is held of any is kept.
+export const PRIORITY_THREADS = 20;
+export const PRIORITY_SESSIONS = 20;
 /// Background history work shares the engine with page input. Give other work a turn after a small slice, and sooner
 /// when a few large answers already took time. The count also bounds work when a test's clock is stopped. A slice's
 /// turn is the store's (`turn`): while a page waits for its first value, the next slice waits till it has gone out.
@@ -197,7 +209,6 @@ const HISTORY_SESSION_GROUP = 32;
 /// And its jobs that may matter now (`jobs=now`: those up, and its latest), what its list shows (jobs.ts `isCurrent`).
 const sessionPath = (key: string) => `/sessions/${encode(key)}?turns=0&jobs=now`;
 
-export const RECHECKING = "等它回来确认";
 /// The station's events that change what a search of it finds.
 /// The station's open jobs, without the chat each is in: named here from the sidebar held (views.ts `longJobs`); a
 /// station from before names them all the same.
@@ -207,6 +218,17 @@ const SEARCHED = new Set(["session", "session-removed", "thread", "thread-remove
 /// (retold.ts).
 const RETOLD = new Set(["session", "session-pending", "session-removed", "thread-removed", "read", "chat-shared", "chat-shared-removed", "job", "job-removed", "overview", "overview-patch", "pin", "dismiss", "kept", "hidden", "muted"]);
 const SHARED_RETOLD = new Set(["chat-shared", "chat-shared-removed"]);
+/// What no log of a station's events keeps and the topics that show it: read as the stream opens only where one of them
+/// is in use (a page or card shows it, or a view made of it is watched: a chat's bar its station's screens, Home's long
+/// jobs the screens and terminals of its workspace's), else owed and read once one is (`owedShown`). A device following
+/// several workspaces read every station's of all of them at every start for nothing shown.
+const SHOWN_BY: Record<OwedRead, readonly string[]> = {
+  screens: ["screens", "screenCard"],
+  terminals: ["terminals", "terminalCard"],
+  machineLogins: ["machineLogins", "machineLogin", "machineLoginScreen"],
+};
+/// Where each is held in a link's memory: read on this link once there.
+const HELD_AT: Record<OwedRead, string> = { screens: "screens", terminals: "terminals", machineLogins: logins.HELD };
 
 function overviewPatchTouches(data: unknown, key: string): boolean {
   const set = get(data, "set");
@@ -296,12 +318,6 @@ export class StationsSync {
   readonly #searches = new Map<string, Topic>();
   /// A usage preparation can take many bounded batches; it has its own cancellable stream, outside the sync lane.
   readonly #usageReading = new Map<string, { link: Link; fiber: Fiber.Fiber<void, never> | null }>();
-  /// Whether the device is on a cellular network and spares live events for chats not currently shown.
-  #sparing = false;
-  /// Links whose streams are currently spared (cellular, phone device, or unfocused workspace).
-  readonly #sparedLinks = new Set<string>();
-  /// The stations whose history is to be swept as they are next reached (`roomAgain`).
-  readonly #sweepOwed = new Set<string>();
   /// What the station topics want of a stream beyond what the sync wants (host samples, logs, logins, open sessions, rates).
   wanted: (address: string) => { host: boolean; logs: [string, number][]; logins?: string[]; open?: string[]; rates?: boolean } = () => ({ host: false, logs: [] });
   /// What a station holds beyond the records (link, live views, host, logs), as its readers see it change.
@@ -316,6 +332,9 @@ export class StationsSync {
       const waiting = this.#linkWaits.get(address);
       this.#linkWaits.delete(address);
       if (waiting) Deferred.doneUnsafe(waiting, Effect.void);
+      const any = this.#anyLinkChange;
+      this.#anyLinkChange = null;
+      if (any !== null) Deferred.doneUnsafe(any, Effect.void);
     }
   }
 
@@ -339,25 +358,23 @@ export class StationsSync {
   /// (the vault's: views/vault.ts); and hear of its events they know.
   /// `resume`: read whole again as its stream comes back resumed; `resumed`: what it asks then, where it says (a part
   /// that owes the station something: views/presets.ts), instead.
-  readonly also: { read(address: string): Effect.Effect<void, CoreError>; event(address: string, name: string, data: unknown, readGen?: number): void; resume?: boolean; resumed?(address: string): Effect.Effect<void, CoreError> }[] = [];
+  readonly also: { read(address: string): Effect.Effect<void, CoreError>; event(address: string, name: string, data: unknown, readGen?: number, again?: boolean): void; resume?: boolean; resumed?(address: string): Effect.Effect<void, CoreError> }[] = [];
 
   constructor(core: Inner, wire: StationWire) {
     this.#core = core;
     this.requests = new Requests(core, wire);
     this.#links = new Links(core, this.requests, {
       wanted: (address) => {
+        // Live events only of the sessions shown (`spare`), but while a station's rates are (they are every session's).
         const w = this.wanted(address);
-        const sparing = this.isSparing(address);
-        if (sparing) this.#sparedLinks.add(address);
-        else this.#sparedLinks.delete(address);
-        const spare = sparing && !w.rates ? [...new Set(w.open ?? [])].sort() : null;
+        const spare = w.rates ? null : [...new Set(w.open ?? [])].sort();
         return { host: w.host, logs: w.logs, logins: w.logins, spare };
       },
       afresh: (address, ctx) => this.snapshot(address, ctx),
       goesOn: (address, how) => this.#goesOn(address, how),
       event: (address, name, raw, again, streamReadGen) => this.onEvent(address, name, raw, again, streamReadGen),
       toldMissed: (address) => this.#tally(address),
-      changed: (address, what) => this.onChange(address, what),
+      changed: (address, what) => what === "lastSeen" ? this.seen.touch(address, what) : this.onChange(address, what),
       ratesOpened: (address, supported) => {
         const link = this.#links.get(address);
         if (!link) return;
@@ -366,11 +383,11 @@ export class StationsSync {
         this.seen.touch(address, "rates");
       },
       gone: (address) => {
-        this.#sparedLinks.delete(address);
-        this.#sweepOwed.delete(address);
         this.channels.forget(address);
       },
       links: (workspace) => this.linksWorkspace(workspace),
+      later: (workspace) => this.#later(workspace),
+      inViewFirst: () => this.#inViewFirst(),
     });
     // A thread caught up on brought its latest: one less to catch up on.
     core.data.onLogChange((table, station, id) => {
@@ -396,10 +413,12 @@ export class StationsSync {
     });
     // Nothing left to bring of a station: what is still behind is not coming now (read again later, as the sync goes).
     core.scheduler.onIdle = (lane) => this.#lull(lane);
-    this.requests.onAnswered = (station) => this.#links.answered(station.toString());
+    // A job's card shown: what is held of it stays, and what its station tells of it is written though it is over.
+    core.data.jobShown = (station, id) => core.store.inUse({ topic: "job", station, id });
+    this.requests.onAnswered = (station, requests, bytes) => this.#links.answered(station.toString(), requests, bytes);
     this.relays = new Relays(core);
     this.relays.onChange = (station) => this.onChange(station, "logins");
-    this.channels = new Channels(heldIn(core.data, (station, key) => this.#transcriptSpared(station, key)), {
+    this.channels = new Channels(heldIn(core.data, (station, key) => this.#transcriptSpared(station, key), (station, key) => this.#transcriptWhole(station, key)), {
       read: (station, path, options) => Effect.suspend(() => this.requests.call(this.#links.get(station)?.addr ?? StationAddr.parse(station), "GET", path, null, options)),
       reached: (station) => this.#links.has(station) && this.reachable(station),
       enqueue: (station, task, priority, work) => this.#enqueue(station, task, priority, work),
@@ -421,6 +440,24 @@ export class StationsSync {
 
   // ── its links ──
 
+  /// Most recent direct contact on this device, in seconds, including what a previous run observed.
+  lastSeen(address: string): number | null {
+    this.seen.read(address, "lastSeen");
+    const link = this.#links.get(address);
+    const at = link ? link.memory.get(LAST_SEEN) : this.#core.data.stationMemory(address, LAST_SEEN);
+    return typeof at === "number" ? at : null;
+  }
+
+  flushLastSeen(): void {
+    for (const link of this.#links.values()) {
+      try {
+        link.memory.flush(LAST_SEEN);
+      } catch {
+        // Best-effort flush per link so one failure does not skip the rest.
+      }
+    }
+  }
+
   link(address: string): Link | undefined {
     return this.#links.get(address);
   }
@@ -428,6 +465,11 @@ export class StationsSync {
   /// Whether the station is worth asking now: not while its link has found it down.
   reachable(address: string): boolean {
     return this.#links.reachable(address);
+  }
+
+  /// Whether the station is taken for down now (link.ts `down`).
+  down(address: string): boolean {
+    return this.#links.down(address);
   }
 
   /// Whether its link is up now (link.ts `online`).
@@ -469,15 +511,6 @@ export class StationsSync {
     this.#links.openEvents(address, anew, keepHandover);
   }
 
-  /// Whether live events for unopened chats are spared for `address` (cellular network, phone device, or a workspace
-  /// the viewer is not currently looking at).
-  isSparing(address?: string): boolean {
-    if (this.#sparing || prefs.devicePhone(this.#core.data)) return true;
-    if (address === undefined) return false;
-    const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
-    return current !== null && !current.has(ofAddress(address));
-  }
-
   /// Whether `workspace`'s stations are linked: every workspace's, unless the device follows only those in view
   /// (`prefs.otherWorkspaces` off), then those the UIs show (the one last open while none says).
   linksWorkspace(workspace: string): boolean {
@@ -488,6 +521,63 @@ export class StationsSync {
     return last === null || last === workspace;
   }
 
+  /// Whether `workspace`'s stations are dialed `OTHER_WORKSPACE_DELAY_MS` after those of the workspace in view (or last
+  /// open while no UI says): only while the device follows the others too and one is known.
+  #later(workspace: string): boolean {
+    return prefs.otherWorkspacesOn(this.#core.data) && !this.#workspaceInView(workspace);
+  }
+
+  /// Whether `workspace` is the one in view: one a UI shows (or says, none shown), else the one last open while no UI
+  /// says and it is still the viewer's; none known, every one is. Only those in view have the rest of their stations'
+  /// history brought (`#history` `idle`); the others keep what they catch up on first, and the rest waits for them.
+  #workspaceInView(workspace: string): boolean {
+    const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
+    if (current !== null) return current.has(workspace);
+    const last = prefs.lastWorkspace(this.#core.data);
+    if (last === null || !this.#core.workspaces.owned().some(([id]) => id === last)) return true;
+    return last === workspace;
+  }
+
+  /// Until the workspace in view had its first round (link.ts `Told.inViewFirst`): each of its stations linked reached
+  /// and knowing what it is behind on (`catching` tallied or done), or found down, and then no page waiting on the store
+  /// (`store.answered`). Told by its links changing (`onChange` `link`).
+  #inViewFirst(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (this.#inViewHadFirst()) return this.#core.store.answered();
+      if (this.#anyLinkChange === null) this.#anyLinkChange = Deferred.makeUnsafe<void>();
+      return Effect.andThen(Deferred.await(this.#anyLinkChange), this.#inViewFirst());
+    });
+  }
+
+  #inViewHadFirst(): boolean {
+    for (const link of this.#links.values()) {
+      if (!this.#workspaceInView(ofAddress(link.address))) continue;
+      const state = link.state.state;
+      if (state === "connecting" || state === "reconnecting") return false;
+      if (state === "online" && link.catching !== null && !link.catching.tallied) return false;
+    }
+    return true;
+  }
+
+  /// Done as any station's link changes (`#inViewFirst`).
+  #anyLinkChange: Deferred.Deferred<void> | null = null;
+
+  /// The number of the station's latest stream, handed over or not (link.ts `Link.stream`); 0 while none opened.
+  streamOf(address: string): number {
+    return this.#links.get(address)?.stream ?? 0;
+  }
+
+  /// Whether a station of `workspace` waits to be dialed behind the workspace in view (link.ts `reconcile`).
+  dialsLaterIn(workspace: string): boolean {
+    return this.#links.waitsIn(workspace);
+  }
+
+  /// Until no station of `workspace` (of any, none named) waits to be dialed behind the workspace in view (link.ts
+  /// `dialed`): background reads that would dial them ask them as they are dialed instead.
+  dialed(workspace?: string): Effect.Effect<void> {
+    return this.#links.dialed(workspace);
+  }
+
   /// The workspaces in view as links were last kept for them (`focusMoved`).
   #linkedFor = "";
 
@@ -495,8 +585,18 @@ export class StationsSync {
   /// switched to are linked and those of one left let go.
   focusMoved(): void {
     this.#core.meshNow()?.refreshIdle?.();
+    // (a link of a workspace switched to, waiting behind the one in view after a wake: no longer)
+    this.#links.focusChanged();
+    this.#idleFollowsFocus();
+    // (the viewer's marks of a workspace switched to, waiting in the background: behind what it shows now)
+    for (const link of this.#links.values()) {
+      const address = link.addr.toString();
+      if (link.own && this.#core.scheduler.queued(address, `${address} marks`) && this.#workspaceInView(ofAddress(address))) this.#marksAsk(address);
+    }
     if (prefs.otherWorkspacesOn(this.#core.data)) {
       this.#linkedFor = "";
+      // (a workspace switched to whose stations wait behind the one in view: dialed now)
+      if (this.#links.waiting()) this.reconcile();
       return;
     }
     const current = this.#core.attention?.attend.currentWorkspaces() ?? null;
@@ -506,37 +606,29 @@ export class StationsSync {
     this.reconcile();
   }
 
-  /// Re-evaluates sparing across open links after network, device, or workspace focus changes: seamlessly replaces
-  /// streams whose sparing flipped and sweeps lagging transcripts on links returning to full.
-  refreshSparing(): void {
+  /// The rest of the stations' histories follows the workspace in view (`#workspaceInView`): of one switched to, taken up
+  /// where it was (or looked for, where it never was); of one left, a batch under way gives way, what did not come put
+  /// back for when it is in view again.
+  #idleFollowsFocus(): void {
     for (const link of this.#links.values()) {
-      const now = this.isSparing(link.address);
-      const was = this.#sparedLinks.has(link.address);
-      if (now === was) continue;
-      if (now) this.#sparedLinks.add(link.address);
-      else this.#sparedLinks.delete(link.address);
-      this.openEvents(link.address, false);
-      if (!now) {
-        if (this.reachable(link.address)) this.#historyStart(link.address);
-        else this.#sweepOwed.add(link.address);
+      const address = link.addr.toString();
+      if (this.#workspaceInView(ofAddress(address))) {
+        if (this.reachable(address)) this.#idleOn(address, link);
+      } else if (link.idleLeft !== null) {
+        const left = link.idleLeft;
+        link.idleLeft = null;
+        Deferred.doneUnsafe(left, Effect.void);
       }
     }
   }
 
-  /// Switches cellular live-event sparing on or off, replacing open streams and sweeping transcripts on return to full.
-  spare(on: boolean): void {
-    if (this.#sparing === on) return;
-    this.#sparing = on;
-    this.refreshSparing();
-  }
-
-  /// A database has room again (data.ts `onRoomAgain`): the transcripts of the stations kept in it that were left as
-  /// they were while it had none are read again, as on leaving a cellular network.
+  /// A database has room again (data.ts `onRoomAgain`): the histories shown of the stations kept in it, left as they
+  /// were while it had none, are read up to date. No other transcript is read (`#transcriptSpared`); a station not
+  /// reached reads those shown as its stream comes back (`#catchUpShown`).
   roomAgain(kept: (station: string) => boolean): void {
-    for (const link of this.#links.values()) {
-      if (!kept(link.address)) continue;
-      if (this.reachable(link.address)) this.#historyStart(link.address);
-      else this.#sweepOwed.add(link.address);
+    for (const topic of this.#core.store.liveTopics()) {
+      if (topic.topic !== "live" || typeof topic.station !== "string" || !kept(topic.station) || !this.#core.store.watched(topic)) continue;
+      if (this.#links.has(topic.station) && this.reachable(topic.station)) this.channels.bring(transcriptOf(topic.station, String(topic.key)), Priority.shown, "latest");
     }
   }
 
@@ -544,8 +636,19 @@ export class StationsSync {
     this.#links.replayWrites(affected);
   }
 
+  /// Whether a session's transcript is left as it is: no page shown watches its `live` topic (its history, its agent's
+  /// card, a chat that reads what it said in Slack from it: views.ts `#sources`; one let go of lets it go at once,
+  /// views.ts `idle`). Never swept in the background, nor written from what a stream tells (which tells of none but those
+  /// shown, `spare`): read as it is shown, what came since then, and what was read of it before stays on the device.
   #transcriptSpared(address: string, key: string): boolean {
-    return this.isSparing(address) && !this.#core.store.inUse({ topic: "live", station: address, key }) && !this.#core.data.transcriptRead(address, key);
+    return !this.#core.store.watched({ topic: "live", station: address, key });
+  }
+
+  /// Whether a session's transcript shown is brought whole, down to its first entry: only when a chat reads what its
+  /// agent said in Slack from it (views.ts `#sentElsewhere`). History pages and agent cards read their latest page and
+  /// load older pages on demand via `history.older`.
+  #transcriptWhole(address: string, key: string): boolean {
+    return this.#core.data.slackSaidRead(address, key);
   }
 
   #transcriptLetGo(address: string, key: string): boolean {
@@ -566,16 +669,17 @@ export class StationsSync {
     if (link && !link.jobsRead) {
       if (this.#core.data.listed(address, "jobs")) {
         link.jobsRead = true;
+        this.jobUnheld(address);
         this.onChange(address, "link");
       } else this.#enqueue(address, "jobs", Priority.shown, this.#read(address, { topic: "jobs", station: address }, JOBS));
     }
     // Its screens and its logins are held in its link's memory, not its log of events (what was kept of them shows
     // meanwhile): its screens read again whenever the stream was not there to hear them change, both once a run.
     const memory = link?.memory;
-    if (how.away || how.restored || memory?.fresh("screens") !== true) this.#enqueue(address, "screens", Priority.background, this.#screens(address, null, true));
+    if (how.away || how.restored || memory?.fresh("screens") !== true) this.#readOrOwe(address, "screens");
     // Its terminals: once a run; a stream that comes back is told the list it missed (the station keeps its latest).
-    if (memory?.fresh("terminals") !== true) this.#enqueue(address, "terminals", Priority.background, this.#terminals(address, null, true));
-    if (memory?.fresh(logins.HELD) !== true) this.#enqueue(address, "machineLogins", Priority.background, this.#machineLogins(address, null, true));
+    if (memory?.fresh("terminals") !== true) this.#readOrOwe(address, "terminals");
+    if (memory?.fresh(logins.HELD) !== true) this.#readOrOwe(address, "machineLogins");
     // A part's kept data may have been written by an older core or station. A resumed stream only tells what changed
     // since its cursor; parts that need a fresh whole read ask for one after an absence.
     if (how.away || how.restored) {
@@ -593,9 +697,7 @@ export class StationsSync {
         this.#enqueue(address, "shared", Priority.shown, this.#sharedWhole(address));
       }
     }
-    // (owed since its database had room again while it was not reached: `roomAgain`)
-    const owed = this.#sweepOwed.delete(address);
-    if (how.restored || owed) this.#historyStart(address);
+    if (how.restored) this.#historyStart(address);
   }
 
   // ── reading what a station holds ──
@@ -616,8 +718,9 @@ export class StationsSync {
     }
     this.#catchingFrom(address);
     this.checkRestores(address);
-    const unread = () => link?.cursor.unread();
-    const read = (topic: Topic, path: string) => this.#read(address, topic, path, undefined, ctx, 0, unread);
+    const epoch = link?.cursor.epoch ?? 0;
+    const unread = (list: string) => () => link?.cursor.owe(list, epoch);
+    const read = (topic: Topic, path: string) => this.#read(address, topic, path, undefined, ctx, 0, unread(topic.topic));
     // The chats a UI has open, first: what was said in them after what is held, in the room kept for what is open. The
     // lists and the history behind them take a slow link a minute, and what an agent said while the stream was away
     // waited on them.
@@ -627,8 +730,8 @@ export class StationsSync {
     // and thread, whose reads are the largest and start the history sweep once both arrive.
     const first = [
       this.#enqueue(address, "overview", p, read({ topic: "overview", station: address }, "/overview")),
-      this.#enqueue(address, "chats", p, Effect.andThen(this.#chats(address, ctx, unread), Effect.sync(() => this.openEvents(address, false)))),
-      this.#enqueue(address, "shared", p, this.#sharedWhole(address, ctx, unread)),
+      this.#enqueue(address, "chats", p, Effect.andThen(this.#chats(address, ctx, unread("chats")), Effect.sync(() => this.openEvents(address, false)))),
+      this.#enqueue(address, "shared", p, this.#sharedWhole(address, ctx, unread("shared"))),
       this.#enqueue(address, "jobs", p, read({ topic: "jobs", station: address }, JOBS)),
     ];
     const sessions = this.#enqueue(address, "sessions", p, read({ topic: "sessions", station: address }, "/sessions"));
@@ -642,9 +745,9 @@ export class StationsSync {
     // What no event of the station's log keeps current (its screens, terminals and logins in its link's memory, a Slack
     // app's, the parts' own: each read again after an absence) is read in the background, behind everything else, and
     // where the device is in the log is not held back for it: a read in sight that hangs holds the background back.
-    this.#enqueue(address, "screens", Priority.background, this.#screens(address, ctx, true));
-    this.#enqueue(address, "terminals", Priority.background, this.#terminals(address, ctx, true));
-    this.#enqueue(address, "machineLogins", Priority.background, this.#machineLogins(address, ctx, true));
+    this.#readOrOwe(address, "screens", ctx);
+    this.#readOrOwe(address, "terminals", ctx);
+    this.#readOrOwe(address, "machineLogins", ctx);
     for (const id of this.#slackConnects(address)) this.#enqueue(address, `slackApp/${id}`, Priority.background, this.#read(address, { topic: "slackApp", station: address, connect: id }, `/connects/${encode(id)}/slack-app`, undefined, ctx, 0, undefined, true));
     for (const [i, part] of this.also.entries()) this.#enqueue(address, `also/${i}`, Priority.background, part.read(address));
     // All read (what the events keep current: the lists' reads say where they could not be), where the device is.
@@ -674,7 +777,7 @@ export class StationsSync {
     const link = this.#links.get(address);
     if (!link?.catching || link.catching.tallied) return;
     const data = this.#core.data;
-    const behind = data.threadsBehind(address).filter((id) => !data.evicted("entry", address, String(id)));
+    const behind = data.threadsBehind(address, PRIORITY_THREADS).filter((id) => !data.evicted("entry", address, String(id)));
     link.catching = behind.length === 0 || !this.#core.scheduler.busy(address)
       ? null
       : { epoch: link.catching.epoch, tallied: true, behind: new Set(behind), boosted: link.catching.boosted };
@@ -777,8 +880,13 @@ export class StationsSync {
       else if (topic.topic === "drive" && this.#core.store.inUse(topic)) this.driveShown(address, String(topic.root), String(topic.path));
       else if (topic.topic === "profilePace" && this.#core.store.inUse(topic)) this.paceShown(address);
       else if (topic.topic === "presets" && this.#core.store.inUse(topic)) this.presetsShown(address);
+      else if (topic.topic === "stationWorkload" && this.#core.store.inUse(topic)) this.workloadShown(topic);
+      // (the usage page reads every station's held usage, away or not: one asked for while away is read now)
+      else if (topic.topic === "stationUsage" && this.#core.store.inUse(topic)) this.usageShown(address);
       else if (topic.topic === "jobLog" && this.#core.store.inUse(topic) && typeof topic.job === "string" && typeof topic.lines === "number") {
         this.readLog(address, topic.job, topic.lines);
+      } else if (topic.topic === "chatPeek" && this.#core.store.inUse(topic) && typeof topic.session === "string") {
+        this.chatPeekShown(address, topic.session);
       }
     }
   }
@@ -786,6 +894,7 @@ export class StationsSync {
   /// Monotonic per-station sequence numbers for `screens` and `terminals` so an older in-flight GET cannot overwrite a newer SSE or GET.
   readonly #screensSeq = new Map<string, number>();
   readonly #terminalsSeq = new Map<string, number>();
+  readonly #workloadSeq = new Map<string, number>();
   /// Monotonic per-station confirmation sequence numbers: advanced ONLY on station-confirmed replies (200/404/SSE) or `clearProtectedMemory`,
   /// never by local optimistic `#screensWithout`, so `screenGone` can block stale 200s without swallowing an in-flight 401/403.
   readonly #screensConfirmSeq = new Map<string, number>();
@@ -817,6 +926,40 @@ export class StationsSync {
   isDenied(key: "screens" | "terminals", address: string): boolean {
     const map = key === "screens" ? this.#screensDeniedGen : this.#terminalsDeniedGen;
     return map.get(address) === this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
+  }
+
+  /// Whether a topic showing `what` of `address` is in use (`SHOWN_BY`).
+  #shown(address: string, what: OwedRead): boolean {
+    const store = this.#core.store;
+    return store.liveTopics().some((t) => t.station === address && SHOWN_BY[what].includes(t.topic) && store.inUse(t));
+  }
+
+  /// `what` of `address`, read in the background where something shows it, else owed till something does (`SHOWN_BY`).
+  #readOrOwe(address: string, what: OwedRead, ctx: SpanContext | null = null): void {
+    const link = this.#links.get(address);
+    if (!link) return;
+    if (!link.wanted.delete(what) && !this.#shown(address, what)) {
+      link.owed.add(what);
+      return;
+    }
+    link.owed.delete(what);
+    this.#enqueue(address, what, Priority.background, this.#owedRead(address, what, ctx, true));
+  }
+
+  #owedRead(address: string, what: OwedRead, ctx: SpanContext | null, noHedge: boolean): Effect.Effect<void, CoreError> {
+    return what === "screens" ? this.#screens(address, ctx, noHedge) : what === "terminals" ? this.#terminals(address, ctx, noHedge) : this.#machineLogins(address, ctx, noHedge);
+  }
+
+  /// A topic showing `what` of `address` is shown (topics.ts `resume`), or a view needs what it holds (a login's card
+  /// in 待处理): what its stream's opening left owed is read now. One not reached reads it as its stream opens.
+  owedShown(address: string, what: OwedRead, priority: number = Priority.shown): void {
+    const link = this.#links.get(address);
+    if (!link) return;
+    // (not read on this link and its stream not opened yet: read as it opens, `#readOrOwe`)
+    if (!link.owed.has(what) && !link.memory.fresh(HELD_AT[what])) link.wanted.add(what);
+    if (!link.owed.has(what) || !this.reachable(address)) return;
+    link.owed.delete(what);
+    this.#enqueue(address, what, priority, this.#owedRead(address, what, null, priority < Priority.shown));
   }
 
   /// The station's screens as it has them now, in its link's memory (kept: what was said last
@@ -1108,7 +1251,8 @@ export class StationsSync {
         const path = `/move?to=${encode(to)}${module === "" ? "" : `&module=${encode(module)}&limit=${page}${after === null ? "" : `&after=${encode(after)}`}`}`;
         const answer = yield* Effect.result(this.requests.call(link.addr, "GET", path, null, { quiet: true }));
         if (answer._tag === "Failure") {
-          if (answer.failure.status !== undefined && !link.memory.has(key)) {
+          // Record non-HTTP failures (timeouts, disconnects) too: `open_chat_move`'s `press_wait` relies on `stationMove` erroring out instead of hanging or silently canceling.
+          if (!link.memory.has(key)) {
             link.errors.set(key, answer.failure);
             this.onChange(address, "errors", key);
           }
@@ -1129,6 +1273,61 @@ export class StationsSync {
       link.errors.delete(key);
       if (equal(link.memory.get(key), held)) return;
       link.memory.set(key, held);
+      this.onChange(address, "log", key);
+    });
+  }
+
+  /// Windowed concurrency and whole-machine CPU & memory (`GET /usage/workload`, the `stationWorkload` topic), read as
+  /// the Usage page shows a window and as the station tells `workload` (`changed`). A station from before (404) is kept
+  /// as `{ unsupported: true }` so the workspace view degrades without error.
+  workloadShown(topic: Topic): void {
+    this.#enqueue(topic.station as string, `workload ${topicKey(topic)}`, Priority.shown, this.#workload(topic));
+  }
+
+  #workloadsShown(address: string): void {
+    for (const t of this.#core.store.liveTopics()) {
+      if (t.topic === "stationWorkload" && t.station === address && this.#core.store.inUse(t)) this.workloadShown(t);
+    }
+  }
+
+  #workload(topic: Topic): Effect.Effect<void, CoreError> {
+    const address = topic.station as string;
+    const key = topicKey(topic);
+    const from = typeof topic.from === "number" ? topic.from : 0;
+    const to = typeof topic.to === "number" ? topic.to : 0;
+    const stepMs = typeof topic.stepMs === "number" ? topic.stepMs : 0;
+    const memKey = workloadKey(from, to, stepMs);
+    return Effect.gen({ self: this }, function* () {
+      const link = this.#links.get(address);
+      if (!link || !this.reachable(address)) return;
+      const ws = ofAddress(address);
+      const authGen = this.#core.store.authGen.workspaceAuthGen(ws);
+      const seq = this.#nextSeq(this.#workloadSeq, `${address}\n${memKey}`);
+      const asOf = Math.min(to, Math.max(from, this.#core.host.nowMs()));
+      const path = `/usage/workload?from=${from}&to=${to}&stepMs=${stepMs}&asOf=${asOf}`;
+      const answer = yield* Effect.result(this.requests.call(link.addr, "GET", path, null, { quiet: true }));
+      if (this.#links.get(address) !== link) return;
+      if (this.#core.store.authGen.workspaceAuthGen(ws) !== authGen) return;
+      if ((this.#workloadSeq.get(`${address}\n${memKey}`) ?? 0) !== seq) return;
+      if (answer._tag === "Failure") {
+        if (answer.failure.status === 404) {
+          const fallback = { unsupported: true };
+          link.errors.delete(key);
+          if (!equal(link.memory.get(memKey), fallback)) {
+            link.memory.set(memKey, fallback);
+            this.onChange(address, "log", key);
+          }
+          return;
+        }
+        if (answer.failure.status !== undefined && !link.memory.has(memKey)) {
+          link.errors.set(key, answer.failure);
+          this.onChange(address, "errors", key);
+        }
+        return;
+      }
+      link.errors.delete(key);
+      if (equal(link.memory.get(memKey), answer.success)) return;
+      link.memory.set(memKey, answer.success);
       this.onChange(address, "log", key);
     });
   }
@@ -1232,6 +1431,97 @@ export class StationsSync {
   /// its card shows it (cardShown).
   messagePeekShown(address: string, thread: number, seq: number): void {
     this.#cardShown(address, { topic: "messagePeek", station: address, thread, seq }, `/threads/${thread}/entries?from=${seq}&to=${seq}`, messagePeekKey(thread, seq));
+  }
+
+  /// Per-`(address, session)` version token for `chatPeekShown` (same start-time version capture model as
+  /// `checkRestores`): positive versions represent queued/running fetches; `-1` marks an in-flight fetch whose card
+  /// closed and was invalidated mid-flight so stale responses are discarded and entries cleaned up via `ensuring`.
+  readonly #chatPeekVersion = new Map<string, number>();
+  #chatPeekSeq = 0;
+
+  /// One chat's row (archived or unlisted) a link names (`chatPeek` topic), read on demand as its hover card shows:
+  /// tries `GET /chats?archived=1&session=<key>` (or `thread=<id>` for numeric / `t:<id>` keys), falling back on older
+  /// stations that ignore `archived=1` to `GET /sessions/<key>?turns=0&jobs=now` (or `GET /threads/<id>`).
+  chatPeekShown(address: string, session: string): void {
+    const topic: Topic = { topic: "chatPeek", station: address, session };
+    const key = topicKey(topic);
+    const kept = chatPeekKey(session);
+    const ws = ofAddress(address);
+    const pk = join([address, session]);
+    this.#chatPeekVersion.set(pk, ++this.#chatPeekSeq);
+    this.#enqueue(address, key, Priority.shown, Effect.suspend(() => {
+      let captured: number | undefined;
+      return Effect.gen({ self: this }, function* () {
+        captured = this.#chatPeekVersion.get(pk);
+        if (captured === undefined || captured < 0) {
+          if (captured !== undefined) this.#chatPeekVersion.delete(pk);
+          return;
+        }
+        const runVersion = captured;
+        const startGen = this.#core.store.authGen.workspaceAuthGen(ws);
+        const stale = () =>
+          this.#core.store.authGen.workspaceAuthGen(ws) !== startGen ||
+          this.#chatPeekVersion.get(pk) !== runVersion;
+        const link = this.#links.get(address);
+        if (!link || !this.reachable(address) || stale()) return;
+        const threadMatch = /^(?:t:)?(\d+)$/.exec(session);
+        const path = threadMatch
+          ? `/chats?archived=1&thread=${threadMatch[1]}`
+          : `/chats?archived=1&session=${encode(session)}`;
+        const answer = yield* Effect.result(this.requests.call(link.addr, "GET", path, null, { quiet: true }));
+        if (stale()) return;
+        if (answer._tag === "Success") {
+          const rows = Array.isArray(get(answer.success, "rows")) ? (get(answer.success, "rows") as Record<string, any>[]) : [];
+          const matched = rows.find((r) => isObject(r) && (r.id === session || r.session === session || (threadMatch !== null && String(r.thread) === threadMatch[1]))) ?? rows[0];
+          if (isObject(matched)) {
+            link.errors.delete(key);
+            const entry = { row: matched, archived: Boolean(matched.archived) };
+            deepFreeze(entry);
+            link.memory.set(kept, entry);
+            this.onChange(address, "log", key);
+            return;
+          }
+          // Empty rows: either the chat doesn't exist, or an older station ignored `archived=1` on scoped `/chats`.
+          const fallbackPath = threadMatch === null
+            ? `/sessions/${encode(session)}?turns=0&jobs=now`
+            : `/threads/${threadMatch[1]}`;
+          const fallback = yield* Effect.result(this.requests.call(link.addr, "GET", fallbackPath, null, { quiet: true }));
+          if (stale()) return;
+          if (fallback._tag === "Success") {
+            const synthesized = threadMatch === null
+              ? chatRowFromSession(fallback.success, session)
+              : chatRowFromThread(fallback.success, Number(threadMatch[1]), session);
+            link.errors.delete(key);
+            const entry = synthesized !== null ? { row: synthesized, archived: Boolean(synthesized.archived) } : { row: null, archived: false };
+            deepFreeze(entry);
+            link.memory.set(kept, entry);
+            this.onChange(address, "log", key);
+            return;
+          }
+          if (fallback.failure.status === 404) {
+            link.errors.delete(key);
+            const entry = { row: null, archived: false };
+            deepFreeze(entry);
+            link.memory.set(kept, entry);
+            this.onChange(address, "log", key);
+            return;
+          }
+          if (fallback.failure.status !== undefined && !link.memory.hasLoaded(kept) && this.#core.store.inUse(topic)) {
+            link.errors.set(key, fallback.failure);
+            this.onChange(address, "errors", key);
+          }
+          return;
+        } else if (answer.failure.status !== undefined && !link.memory.hasLoaded(kept) && this.#core.store.inUse(topic)) {
+          link.errors.set(key, answer.failure);
+          this.onChange(address, "errors", key);
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => {
+        const cur = this.#chatPeekVersion.get(pk);
+        if (cur !== undefined && (cur === captured || cur < 0)) {
+          this.#chatPeekVersion.delete(pk);
+        }
+      })));
+    }));
   }
 
   /// What a link in a message is, for its card (`topic`, the station's `path`), read each time the card shows it (a pull
@@ -1445,6 +1735,7 @@ export class StationsSync {
     return this.#asked((read) => Effect.gen({ self: this }, function* () {
       if (!this.reachable(address) || !this.#links.has(address)) return unread?.();
       const link = this.#links.get(address)!;
+      const epoch = link.cursor.epoch;
       const gen = this.#core.store.readGen(topic);
       const answer = yield* Effect.result(shape ? Effect.map(this.requests.call(link.addr, "GET", path, null, { quiet: true, ctx, noHedge }), (value) => ({ value: shape(value), changed: undefined })) : this.#whole(link, topic, path, ctx, noHedge));
       const key = topicKey(topic);
@@ -1459,6 +1750,8 @@ export class StationsSync {
         }
         this.#retell(address, read);
         if (topic.topic === "sessions") this.unlisted(address);
+        if (topic.topic === "jobs") this.jobUnheld(address);
+        this.#paid(address, link, topic.topic, epoch);
         return;
       }
       // Not answered (a station's no is how it stands, read again or not).
@@ -1867,6 +2160,12 @@ export class StationsSync {
         const told = (value: unknown) => {
           if (!stillHere() || !this.#core.store.inUse(topic)) return false;
           link.errors.delete(topicKey(topic));
+          // A station still preparing its recent totals says them as unknown: what was read whole before stands until
+          // it says them, so a read again after a link came back never takes a station out of the totals meanwhile.
+          if (get(value, "detailsPreparing") === true) {
+            const held = this.#core.data.shared(topic);
+            if (held !== undefined && held !== null && get(held, "detailsPreparing") !== true) return true;
+          }
           this.#core.data.set(topic, shape ? shape(value) : value);
           this.#core.confirmWorkspaceAuth?.(ws, topic, readGen);
           return true;
@@ -1977,10 +2276,11 @@ export class StationsSync {
     });
   }
 
-  /// A station's history onto the device, in the background: each listed session's detail (turns, threads, jobs) where
-  /// it is not held or its turns changed, every thread's entries (the latest threads first, a page each in turn), and
-  /// the latest page of each listed session's transcript. A batch a run (POST /batch: some 40 reads in one request,
-  /// compressed as one), the task asking itself again while there is more, so what is more urgent goes between: a read
+  /// A station's history onto the device: first, in the background, the entries of its latest threads and those with
+  /// something unread (PRIORITY_THREADS; the latest first, a page each in turn), then the detail (turns, threads, jobs)
+  /// of the sessions at work last where it is not held or its turns changed; the rest of both after, only while the lane
+  /// is idle. No transcript: one is read as it is shown (`#transcriptSpared`). A batch a run (POST /batch: some 40 reads
+  /// in one request, compressed as one), the task asking itself again while there is more, so what is more urgent goes between: a read
   /// a request, a new device made some 500 of them of one station, each compressed on its own. Each read is asked once
   /// a sweep: one that brought nothing new waits for the next. A station from before batches is read a request a read.
   #historyStart(address: string): void {
@@ -1991,35 +2291,79 @@ export class StationsSync {
       const reads = yield* this.#historyReads(address, link, sweep);
       if (reads === null || this.#links.get(address) !== link || link.historySweep !== sweep) return;
       link.historyAsked.clear();
-      link.history = reads;
-      this.#enqueue(address, "history", Priority.background, this.#history(address, 0));
+      link.history = reads.first;
+      link.idleHistory = reads.rest ?? [];
+      link.idleHistoryOwed = reads.rest === null;
+      this.#enqueue(address, "history", Priority.background, this.#history(address, sweep, 0));
     }));
   }
 
-  #history(address: string, attempt: number): Effect.Effect<void, CoreError> {
+  /// What is caught up on is all asked (the first of a sweep, `#historyReads`): over, whatever is still behind (`#lull`),
+  /// and the rest of the sweep asked once the lane is idle. Not before: a first batch waiting to be asked again after a
+  /// failure leaves the lane empty a while, and the rest would take that for being caught up.
+  /// The rest goes only while its workspace is in view (`#workspaceInView`): out of it, it waits as it is (`#idleOn` takes
+  /// it up as it is switched to).
+  #historyRest(address: string, sweep: number): void {
+    const link = this.#links.get(address);
+    if (!link || link.historySweep !== sweep) return;
+    link.historyFirstDone = sweep;
+    this.#lull(address);
+    if (this.#workspaceInView(ofAddress(address))) this.#idleOn(address, link);
+  }
+
+  /// The rest of a station's sweep asked while the lane is idle, its first all asked: where it was left, or, where it was
+  /// never looked for (its workspace out of view as the sweep was prepared: `idleHistoryOwed`), looked for first, at the
+  /// same idle. A newer sweep meanwhile makes this one's nothing.
+  #idleOn(address: string, link: Link): void {
+    const sweep = link.historySweep;
+    if (link.historyFirstDone !== sweep) return;
+    if (link.idleHistory.length > 0) {
+      if (!this.#core.scheduler.queued(address, `${address} history-idle`)) this.#enqueue(address, "history-idle", Priority.idle, this.#history(address, sweep, 0, true));
+      return;
+    }
+    if (!link.idleHistoryOwed) return;
+    this.#enqueue(address, `history/rest/${sweep}`, Priority.idle, Effect.gen({ self: this }, function* () {
+      const current = () => this.#links.get(address) === link && link.historySweep === sweep && link.idleHistoryOwed && this.#workspaceInView(ofAddress(address));
+      if (!current()) return;
+      const reads = yield* this.#historyReads(address, link, sweep, true);
+      if (reads === null || !current()) return;
+      link.idleHistoryOwed = false;
+      link.idleHistory = reads.rest ?? [];
+      if (link.idleHistory.length > 0) this.#enqueue(address, "history-idle", Priority.idle, this.#history(address, sweep, 0, true));
+    }));
+  }
+
+  /// Done once `link`'s workspace goes out of view (`#idleFollowsFocus`).
+  #leftView(link: Link): Effect.Effect<void> {
+    return Effect.suspend(() => Deferred.await((link.idleLeft ??= Deferred.makeUnsafe<void>())));
+  }
+
+  /// A batch of a station's history of sweep `sweep` (`idle`: of the rest, `#historyReads`), asking itself again while
+  /// there is more; one of a sweep after it does nothing. One of the rest runs only once the lane has nothing else
+  /// (scheduler.ts Priority.idle), smaller (HISTORY_IDLE_BATCH), and anything asked meanwhile (a page shown, a message
+  /// sent) stops it at once: what came stays, what did not is put back, asked when the lane is idle again.
+  #history(address: string, sweep: number, attempt: number, idle = false): Effect.Effect<void, CoreError> {
+    const task = idle ? "history-idle" : "history";
+    const priority = idle ? Priority.idle : Priority.background;
     return this.#asked((asked) => Effect.gen({ self: this }, function* () {
       const link = this.#links.get(address);
-      if (!link || !this.reachable(address)) return;
-      if (link.batchRefused !== null && this.#core.host.nowMs() - link.batchRefused < CHANGES_RETRY_MS) return yield* this.#historyEach(address);
-      // A batch is of what the database answers (a cost of one) or of transcripts' pages alone (HISTORY_TIMELINE_BATCH).
+      if (!link || !this.reachable(address) || link.historySweep !== sweep) return;
+      if (link.batchRefused !== null && this.#core.host.nowMs() - link.batchRefused < CHANGES_RETRY_MS) return idle ? undefined : yield* this.#historyEach(address);
+      // (of the rest, its workspace out of view: left as it is till it is in view again, `#idleOn`)
+      const inView = () => this.#workspaceInView(ofAddress(address));
+      if (idle && !inView()) return;
+      const queue = idle ? link.idleHistory : link.history;
       const batch: HistoryRead[] = [];
-      let cost = 0;
-      while (link.history.length > 0) {
-        const next = link.history[0]!;
-        if (link.historyAsked.has(next.path)) {
-          link.history.shift();
-          continue;
-        }
-        if (batch.length > 0) {
-          const slow = batch[0]!.cost > 1;
-          if (slow !== next.cost > 1 || cost + next.cost > (slow ? HISTORY_TIMELINE_BATCH : HISTORY_BATCH)) break;
-        }
-        link.history.shift();
+      while (queue.length > 0 && batch.length < (idle ? HISTORY_IDLE_BATCH : HISTORY_BATCH)) {
+        const next = queue.shift()!;
+        if (link.historyAsked.has(next.path)) continue;
         link.historyAsked.add(next.path);
         batch.push(next);
-        cost += next.cost;
       }
-      if (batch.length === 0) return;
+      if (batch.length === 0) {
+        if (!idle) this.#historyRest(address, sweep);
+        return;
+      }
       // Each answer put in as it comes (a station that streams them), a slice at a time: what came before a cut stays,
       // and only what did not come is asked again.
       let applied = 0;
@@ -2028,6 +2372,7 @@ export class StationsSync {
       const left = new CoreError("gone", "");
       const ws = ofAddress(address);
       const batchReadGen = this.#core.store.authGen.workspaceAuthGen(ws);
+      const current = () => this.#links.get(address) === link && link.historySweep === sweep;
       const onItem = (i: number, item: { status: number; body: unknown }) => Effect.gen({ self: this }, function* () {
         // A link may have been let go while another task ran between answers.
         if (this.#links.get(address) !== link || this.#core.store.authGen.workspaceAuthGen(ws) !== batchReadGen) {
@@ -2036,7 +2381,7 @@ export class StationsSync {
         const read = batch[i]!;
         const after = read.apply(item, batchReadGen);
         applied = i + 1;
-        if (after !== null && !link.historyAsked.has(after.path)) link.history.push(after);
+        if (after !== null && current() && !link.historyAsked.has(after.path)) queue.push(after);
         sliced++;
         // A stream may have said something newer while the batch was away or between answers. Put it back before a
         // view can see this answer; later answers may overlap it too.
@@ -2047,80 +2392,109 @@ export class StationsSync {
           sliced = 0;
         }
       });
-      const answered = yield* Effect.result(this.requests.batch(link.addr, batch.map((r) => r.path), null, onItem));
+      const read = this.requests.batch(link.addr, batch.map((r) => r.path), null, onItem);
+      // (of the rest: given up as soon as anything else is asked of the lane, or its workspace goes out of view; `null`,
+      // it gave way)
+      const answered = idle
+        ? yield* Effect.raceFirst(Effect.map(Effect.result(read), (r) => r as typeof r | null), Effect.as(Effect.raceFirst(this.#core.scheduler.preempted(address), this.#leftView(link)), null))
+        : yield* Effect.result(read);
       if (this.#links.get(address) !== link) return;
-      if (answered._tag === "Failure") {
-        const e = answered.failure;
+      // What came of it is put back over what the stream told meanwhile, however it ended.
+      if (applied > 0) this.#retell(address, asked);
+      if (link.historySweep !== sweep) return;
+      const putBack = () => {
         const rest = batch.slice(applied);
         for (const r of rest) link.historyAsked.delete(r.path);
-        link.history.unshift(...rest);
-        if (e.status === 404 && e.message.startsWith("no route ")) {
-          link.batchRefused = this.#core.host.nowMs();
-          return yield* this.#historyEach(address);
-        }
-        // Not answered (its link went, say): asked again a little later, a few times.
-        if ((e.status === undefined || e.status >= 500) && attempt < READ_RETRIES) {
-          const again = Effect.sleep(READ_RETRY_MS * 2 ** attempt).pipe(Effect.andThen(Effect.sync(() => void this.#enqueue(address, "history", Priority.background, this.#history(address, attempt + 1))))); // timer: a retry after a failure, with a backoff
-          this.#core.runner.fork(again, link.scoped);
-        }
+        queue.unshift(...rest);
+      };
+      if (answered === null) {
+        putBack();
+        if (inView()) this.#enqueue(address, task, priority, this.#history(address, sweep, attempt, idle));
         return;
       }
-      this.#retell(address, asked);
-      // More to bring: asked again, behind what is more urgent.
-      if (link.history.length > 0) this.#enqueue(address, "history", Priority.background, this.#history(address, 0));
+      if (answered._tag === "Failure") {
+        const e = answered.failure;
+        const retried = (e.status === undefined || e.status >= 500) && attempt < READ_RETRIES;
+        // (of the rest, a batch its station will not answer is let go of with this sweep: put back, it would be asked
+        // again as its workspace is switched to, each time)
+        if (!idle || retried) putBack();
+        if (e.status === 404 && e.message.startsWith("no route ")) {
+          link.batchRefused = this.#core.host.nowMs();
+          return idle ? undefined : yield* this.#historyEach(address);
+        }
+        // Not answered (its link went, say): asked again a little later, a few times.
+        if (retried) {
+          const again = Effect.sleep(READ_RETRY_MS * 2 ** attempt).pipe(Effect.andThen(Effect.sync(() => void this.#enqueue(address, task, priority, this.#history(address, sweep, attempt + 1, idle))))); // timer: a retry after a failure, with a backoff
+          this.#core.runner.fork(again, link.scoped);
+        } else if (!idle) this.#historyRest(address, sweep);
+        return;
+      }
+      if (applied < batch.length) this.#retell(address, asked);
+      // More to bring: asked again, behind what is more urgent (of the rest, while in view); the first all asked, the rest.
+      if (queue.length > 0) {
+        if (!idle || inView()) this.#enqueue(address, task, priority, this.#history(address, sweep, 0, idle));
+      }
+      else if (!idle) this.#historyRest(address, sweep);
     }));
   }
 
-  /// What a station's history has yet to bring onto the device, in the order it is brought: each listed session's
-  /// detail where its turns changed, each thread's next page of entries (the latest threads first), each listed
-  /// session's latest page of its transcript where none is held.
-  #historyReads(address: string, link: Link, sweep: number): Effect.Effect<HistoryRead[] | null> {
+  /// What a station's history has yet to bring onto the device, in the order it is brought: each thread's next page of
+  /// entries (the latest threads first), then each session's detail where its turns changed: a chat's messages come
+  /// before any agent's turns. `first`: of the latest chats and those with something unread, and of the sessions at work
+  /// last (PRIORITY_THREADS, PRIORITY_SESSIONS); `rest`: of every other, brought only while the lane is idle
+  /// (`#history`). No transcript in either (`#transcriptSpared`). `rest` null: not looked for, its workspace out of view
+  /// (`#workspaceInView`): looked for once it is in view (`#idleOn`, `restOnly`: then the first is none, it went already,
+  /// and what is left of its chats is of the rest).
+  #historyReads(address: string, link: Link, sweep: number, restOnly = false): Effect.Effect<{ first: HistoryRead[]; rest: HistoryRead[] | null } | null> {
     return Effect.gen({ self: this }, function* () {
-      if (this.#links.get(address) !== link || link.historySweep !== sweep) return null;
       const data = this.#core.data;
-      const keys = data.sessionKeys(address);
-      const sessions: [string, boolean][] = [];
       let sliceAt = this.#core.host.monotonicMs();
       let sliced = 0;
-      for (let at = 0; at < keys.length; at += HISTORY_SESSION_GROUP) {
-        if (this.#links.get(address) !== link || link.historySweep !== sweep) return null;
-        const group = keys.slice(at, at + HISTORY_SESSION_GROUP);
-        sessions.push(...data.sessionsToRead(address, group));
-        sliced += group.length;
-        if (at === 0 || this.#core.store.firstValuesPending() || sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - sliceAt >= HISTORY_SLICE_MS) {
+      const gone = () => this.#links.get(address) !== link || link.historySweep !== sweep;
+      const slice = (first: boolean) => Effect.gen({ self: this }, function* () {
+        if (first || this.#core.store.firstValuesPending() || ++sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - sliceAt >= HISTORY_SLICE_MS) {
           yield* this.#core.store.turn();
           sliceAt = this.#core.host.monotonicMs();
           sliced = 0;
         }
-      }
-      const reads: HistoryRead[] = [];
-      for (const [key, again] of sessions) {
-        if (this.#links.get(address) !== link || link.historySweep !== sweep) return null;
-        if (again) {
-          const topic = { topic: "session", station: address, key };
-          reads.push({ path: sessionPath(key), cost: 1, apply: (a, readGen) => (this.#took(address, topic, a, readGen), null) });
+      });
+      // (which layer each is in, taken at once: taken one after the other, a chat moving between them meanwhile would be
+      // in neither)
+      const threads = [data.threadIds(address, PRIORITY_THREADS), data.threadIds(address, PRIORITY_THREADS, true)];
+      const sessionKeys = [data.sessionKeys(address, PRIORITY_SESSIONS), data.sessionKeys(address, PRIORITY_SESSIONS, true)];
+      const layer = (older: boolean) => Effect.gen({ self: this }, function* () {
+        const reads: HistoryRead[] = [];
+        let visited = 0;
+        for (const id of threads[older ? 1 : 0]!) {
+          if (gone()) return null;
+          const read = this.#channelRead(entriesOf(address, id));
+          if (read !== null) reads.push(read);
+          // Finding the next page can read a chat's index from the database. Do not make a page being opened wait for
+          // every other chat's index to be read first.
+          yield* slice(visited++ === 0);
         }
-        if (this.#core.store.firstValuesPending() || ++sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - sliceAt >= HISTORY_SLICE_MS) {
-          yield* this.#core.store.turn();
-          sliceAt = this.#core.host.monotonicMs();
-          sliced = 0;
+        const keys = sessionKeys[older ? 1 : 0]!;
+        for (let at = 0; at < keys.length; at += HISTORY_SESSION_GROUP) {
+          if (gone()) return null;
+          for (const [key, again] of data.sessionsToRead(address, keys.slice(at, at + HISTORY_SESSION_GROUP))) {
+            if (!again) continue;
+            const topic = { topic: "session", station: address, key };
+            reads.push({ path: sessionPath(key), apply: (a, readGen) => (this.#took(address, topic, a, readGen), null) });
+          }
+          yield* slice(at === 0);
         }
-      }
-      const channels = [...data.threadIds(address).map((id) => entriesOf(address, id)), ...sessions.map(([key]) => transcriptOf(address, key))];
-      let visited = 0;
-      for (const channel of channels) {
-        if (this.#links.get(address) !== link || link.historySweep !== sweep) return null;
-        const read = this.#channelRead(channel);
-        if (read !== null) reads.push(read);
-        // Finding the next page can read a chat's index from the database. Do not make a page being opened wait for
-        // every other chat's index to be read first.
-        if (visited++ === 0 || this.#core.store.firstValuesPending() || ++sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - sliceAt >= HISTORY_SLICE_MS) {
-          yield* this.#core.store.turn();
-          sliceAt = this.#core.host.monotonicMs();
-          sliced = 0;
-        }
-      }
-      return reads;
+        return reads;
+      });
+      if (gone()) return null;
+      // Looked for after the first went (`restOnly`), the first's chats are looked at too: one that became one of the
+      // latest meanwhile has only its latest page (`putThread`), what is before it is of the rest now. Those brought
+      // whole have no read left (`#channelRead`), nor sessions read as they are (`sessionsToRead`).
+      const latest = yield* layer(false);
+      if (latest === null) return null;
+      const first = restOnly ? [] : latest;
+      if (!this.#workspaceInView(ofAddress(address))) return { first, rest: null };
+      const rest = yield* layer(true);
+      return rest === null ? null : { first, rest: restOnly ? [...latest, ...rest] : rest };
     });
   }
 
@@ -2133,7 +2507,7 @@ export class StationsSync {
       const came = read.took(a.status >= 200 && a.status < 300 ? { _tag: "Success", success: a.body } : { _tag: "Failure", failure: httpError(a.status, a.body) });
       return came > 0 ? this.#channelRead(channel) : null;
     };
-    return { path: read.path, cost: channel.kind.cost, apply };
+    return { path: read.path, apply };
   }
 
   /// A read of a channel made in the background answered. A thread's: one that is gone goes with what is held of it; one
@@ -2187,32 +2561,40 @@ export class StationsSync {
       if (!link) return;
       const sweep = link.historySweep;
       link.history = [];
+      link.idleHistory = [];
       const data = this.#core.data;
-      const keys = data.sessionKeys(address);
       let at = this.#core.host.monotonicMs();
       let sliced = 0;
-      for (let start = 0; start < keys.length; start += HISTORY_SESSION_GROUP) {
-        if (this.#links.get(address) !== link || link.historySweep !== sweep) return;
-        for (const [key, again] of data.sessionsToRead(address, keys.slice(start, start + HISTORY_SESSION_GROUP))) {
-          if (again) this.#enqueue(address, `session/${key}`, Priority.background, this.#session(address, key, true));
-          this.channels.bring(transcriptOf(address, key), Priority.background - 1);
+      // What is caught up on first, in the background; the rest once the lane is idle (PRIORITY_THREADS), which layer
+      // each is in taken at once (`#historyReads`).
+      const threadIds = [data.threadIds(address, PRIORITY_THREADS), data.threadIds(address, PRIORITY_THREADS, true)];
+      const sessionKeys = [data.sessionKeys(address, PRIORITY_SESSIONS), data.sessionKeys(address, PRIORITY_SESSIONS, true)];
+      for (const older of [false, true]) {
+        const threads = older ? Priority.idle : Priority.background;
+        const sessions = older ? Priority.idle : Priority.background - 1;
+        let visited = 0;
+        for (const id of threadIds[older ? 1 : 0]!) {
+          if (this.#links.get(address) !== link || link.historySweep !== sweep) return;
+          this.channels.bring(entriesOf(address, id), threads);
           sliced++;
+          if (visited++ === 0 || this.#core.store.firstValuesPending() || sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - at >= HISTORY_SLICE_MS) {
+            yield* this.#core.store.turn();
+            at = this.#core.host.monotonicMs();
+            sliced = 0;
+          }
         }
-        if (start === 0 || this.#core.store.firstValuesPending() || sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - at >= HISTORY_SLICE_MS) {
-          yield* this.#core.store.turn();
-          at = this.#core.host.monotonicMs();
-          sliced = 0;
-        }
-      }
-      let visited = 0;
-      for (const id of data.threadIds(address)) {
-        if (this.#links.get(address) !== link || link.historySweep !== sweep) return;
-        this.channels.bring(entriesOf(address, id), Priority.background);
-        sliced++;
-        if (visited++ === 0 || this.#core.store.firstValuesPending() || sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - at >= HISTORY_SLICE_MS) {
-          yield* this.#core.store.turn();
-          at = this.#core.host.monotonicMs();
-          sliced = 0;
+        const keys = sessionKeys[older ? 1 : 0]!;
+        for (let start = 0; start < keys.length; start += HISTORY_SESSION_GROUP) {
+          if (this.#links.get(address) !== link || link.historySweep !== sweep) return;
+          for (const [key, again] of data.sessionsToRead(address, keys.slice(start, start + HISTORY_SESSION_GROUP))) {
+            if (again) this.#enqueue(address, `session/${key}`, sessions, this.#session(address, key, true));
+            sliced++;
+          }
+          if (start === 0 || this.#core.store.firstValuesPending() || sliced >= HISTORY_SLICE_ITEMS || this.#core.host.monotonicMs() - at >= HISTORY_SLICE_MS) {
+            yield* this.#core.store.turn();
+            at = this.#core.host.monotonicMs();
+            sliced = 0;
+          }
         }
       }
     });
@@ -2261,7 +2643,62 @@ export class StationsSync {
   }
 
   /// A thread gone from its station: its row and its entries go, and its topic says so.
+  /// Invalidates cached or in-flight `chatPeek` entries matching affected `sessions` or `threads` (on delete,
+  /// archive/restore, hidden, or move) without reading SQLite for unpeeked sessions, and refreshes any open card.
+  #dropChatPeek(address: string, match: { sessions?: readonly string[]; threads?: readonly number[] }, purgePersisted = false): void {
+    const link = this.#links.get(address);
+    if (!link) return;
+    const targets = new Set<string>();
+    for (const s of match.sessions ?? []) {
+      if (s) targets.add(s);
+    }
+    const threadSet = new Set<number>(match.threads ?? []);
+    for (const tid of threadSet) {
+      targets.add(String(tid));
+      targets.add(`t:${tid}`);
+    }
+    // Also match bounded (<= 30) already-loaded in-memory `chatPeek` entries whose cached row belongs to an affected
+    // thread or session (pure in-memory scan: never calls `memory.has()` / SQLite keeper read).
+    for (const mk of [...link.memory.keys()]) {
+      if (!mk.startsWith(CHAT_PEEK_KEY)) continue;
+      const key = mk.slice(CHAT_PEEK_KEY.length);
+      if (targets.has(key)) continue;
+      const v = link.memory.get(mk);
+      if (!isObject(v) || !isObject(v.row)) continue;
+      const rThread = u64(get(v.row, "thread"));
+      const rSession = str(get(v.row, "session"));
+      const rId = str(get(v.row, "id"));
+      if ((rThread !== null && threadSet.has(rThread)) || (rSession !== null && targets.has(rSession)) || (rId !== null && targets.has(rId))) {
+        targets.add(key);
+      }
+    }
+    for (const k of targets) {
+      const kept = chatPeekKey(k);
+      const pk = join([address, k]);
+      const topicObj: Topic = { topic: "chatPeek", station: address, session: k };
+      const topic = topicKey(topicObj);
+      const hadMem = link.memory.hasLoaded(kept);
+      const hadErr = link.errors.delete(topic);
+      const hasPending = this.#chatPeekVersion.has(pk);
+      const inUse = this.#core.store.inUse(topicObj);
+      if (hadMem) {
+        link.memory.delete(kept);
+      } else if (purgePersisted) {
+        link.memory.clearKey(kept);
+      }
+      if (hadMem || hadErr || hasPending || inUse) {
+        this.onChange(address, "log", topic);
+        if (inUse) {
+          this.chatPeekShown(address, k);
+        } else if (hasPending) {
+          this.#chatPeekVersion.set(pk, -1);
+        }
+      }
+    }
+  }
+
   #threadGone(address: string, id: number): void {
+    this.#dropChatPeek(address, { threads: [id] }, true);
     this.#core.data.dropThread(address, id);
     this.#remake(address, { threads: [id] });
     const link = this.#links.get(address);
@@ -2311,10 +2748,20 @@ export class StationsSync {
         if (name === "chat-shared-removed") core.views.local.activateRestoreGuards(address, { row });
         this.checkRestores(address, { row, waitingOnly: name === "chat-shared" });
       }
+    } else if (name === "chat-moved") {
+      const session = str(get(data, "session"));
+      const thread = u64(get(data, "thread"));
+      this.#dropChatPeek(address, { sessions: session ? [session] : [], threads: thread !== null ? [thread] : [] });
     }
     if (RETOLD.has(name)) {
       this.#retold.told(address, name, data, effectiveReadGen);
       this.#held(address, name, data, true, effectiveReadGen);
+      // A session at work: what a message sent to it waited for (send-trace.ts), as its live events said it before the
+      // stream told those of the sessions shown alone (`spare`).
+      if (!again && name === "session" && (get(data, "running") === true || get(data, "process") === "running")) {
+        const key = str(get(data, "key"));
+        if (key !== null) core.sendTrace.onLive(address, key);
+      }
       return;
     }
     switch (name) {
@@ -2353,7 +2800,8 @@ export class StationsSync {
         const me = this.#me(address);
         const next = me === null ? null : threadAfter(before, entries, me);
         if (next !== null && link) {
-          this.putThread(address, next);
+          // (`before` a copy of what is held: the summary told again unchanged is not written again)
+          if (next !== before) this.putThread(address, next);
           link.viewed.set(id, Math.max(link.viewed.get(id) ?? 0, u64(get(next, "last")) ?? 0));
           link.dirty.delete(id);
           return;
@@ -2432,6 +2880,8 @@ export class StationsSync {
         const gen = effectiveReadGen ?? this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
         if (this.#core.store.authGen.workspaceAuthGen(ofAddress(address)) === gen) {
           this.#nextSeq(this.#screensSeq, address);
+          // (the whole list, as a read would bring it)
+          this.#links.get(address)?.owed.delete("screens");
           this.#heldScreens(address, { screens: Array.isArray(get(data, "screens")) ? (get(data, "screens") as unknown[]) : [], outdated: false, ...(get(data, "browser") === true ? { browser: true } : {}) }, gen);
         }
         return;
@@ -2441,6 +2891,7 @@ export class StationsSync {
         const gen = effectiveReadGen ?? this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
         if (this.#core.store.authGen.workspaceAuthGen(ofAddress(address)) === gen) {
           this.#nextSeq(this.#terminalsSeq, address);
+          this.#links.get(address)?.owed.delete("terminals");
           this.#heldTerminals(address, { terminals: Array.isArray(get(data, "terminals")) ? (get(data, "terminals") as unknown[]) : [], outdated: false }, gen);
         }
         return;
@@ -2455,6 +2906,10 @@ export class StationsSync {
       // What moves to another station changed (an item moved, went on, stopped, how far one is): read again where shown.
       case "move":
         this.#movesShown(address);
+        return;
+      // Windowed concurrency or whole-machine 15m sample changed: read again where shown.
+      case "workload":
+        this.#workloadsShown(address);
         return;
       // The presets, or the folders offered for one, changed (one made on another device, the machine's repositories
       // found after they were asked for): read again where shown or held.
@@ -2471,7 +2926,7 @@ export class StationsSync {
         return;
       }
       default:
-        for (const part of this.also) part.event(address, name, data, effectiveReadGen);
+        for (const part of this.also) part.event(address, name, data, effectiveReadGen, again);
     }
   }
 
@@ -2519,6 +2974,7 @@ export class StationsSync {
         const thread = u64(get(data, "thread"));
         const hidden = get(data, "hidden");
         if (thread === null || typeof hidden !== "boolean") return;
+        this.#dropChatPeek(address, { threads: [thread] });
         const link = this.#links.get(address);
         if (link?.own) {
           const whole = link.own.threadMark("hidden", thread, hidden);
@@ -2604,6 +3060,16 @@ export class StationsSync {
         // A row of the chat list as it is now, as the station made it for everyone who sees it.
         const id = str(get(data, "id"));
         const link = this.#links.get(address);
+        if (id !== null && link?.sharedRows) {
+          const prev = link.sharedRows.get(id);
+          if (prev !== undefined) {
+            if (digest(prev) === digest(data)) return;
+          } else if (link.sidecarIds.has(id)) {
+            const sc = this.#core.data.sharedSidecar(address, id);
+            if (sc !== null && sc.digest === digest(data)) return;
+          }
+        }
+        if (id !== null) this.#dropChatPeek(address, { sessions: [id] });
         if (id === null || !link?.sharedRows) return;
         this.#sharedPut(link, id, data as Record<string, any>);
         return this.#remake(address, { ids: [id] });
@@ -2611,6 +3077,7 @@ export class StationsSync {
       case "chat-shared-removed": {
         const id = str(get(data, "id"));
         const link = this.#links.get(address);
+        if (id !== null) this.#dropChatPeek(address, { sessions: [id] });
         if (id === null || !link?.sharedRows) return;
         this.#sharedPut(link, id, undefined);
         return this.#remake(address, { ids: [id] });
@@ -2619,6 +3086,7 @@ export class StationsSync {
         // What changes which rows there are and what they say, and only the station can say (a chat's sessions, its
         // settings, who the viewer is on Slack): those of a chat read again, or all of them.
         const thread = u64(get(data, "thread"));
+        if (thread !== null) this.#dropChatPeek(address, { threads: [thread] });
         if (this.#links.get(address)?.own) {
           // Its sessions or shares changed: its summary and marks read again; or anything (settings): all the marks.
           if (thread === null) return this.#marksRead(address, { whole: true });
@@ -2699,6 +3167,7 @@ export class StationsSync {
   #onSession(address: string, summary: unknown, details = true): void {
     const key = str(get(summary, "key"));
     if (!key) return;
+    this.#dropChatPeek(address, { sessions: [key] });
     const again = this.#core.data.putSummary(address, summary);
     // (a station makes its list apart: the detail of a session nobody has open waits behind what is shown, ahead of
     // the background; opened, it is raised as any is, topics.ts `#raise`)
@@ -2780,6 +3249,7 @@ export class StationsSync {
     return this.#asked((asked) => Effect.gen({ self: this }, function* () {
       const link = this.#links.get(address);
       if (!link || !this.reachable(address) || this.#core.data.of(address) === undefined) return unread?.();
+      const epoch = link.cursor.epoch;
       const seq = ++link.sharedReadSeq;
       const ws = ofAddress(address);
       const readGen = this.#core.store.authGen.workspaceAuthGen(ws);
@@ -2878,6 +3348,7 @@ export class StationsSync {
                 this.#retell(address, asked, true);
                 this.#made(address, { whole: true });
                 this.#core.confirmWorkspaceAuth?.(ws, { topic: "chatRows", station: address }, readGen);
+                this.#paid(address, link, "shared", epoch);
                 return;
               }
             }
@@ -2905,6 +3376,7 @@ export class StationsSync {
       this.#retell(address, asked, true);
       this.#made(address, { whole: true });
       this.#core.confirmWorkspaceAuth?.(ws, { topic: "chatRows", station: address }, readGen);
+      this.#paid(address, link, "shared", epoch);
     }));
   }
 
@@ -2913,6 +3385,7 @@ export class StationsSync {
       const link = this.#links.get(address);
       if (!link || !this.reachable(address)) return unread?.();
       const gen = link.generation;
+      const epoch = link.cursor.epoch;
       const readGen = this.#core.store.authGen.workspaceAuthGen(ofAddress(address));
       const answer = yield* Effect.result(this.requests.call(link.addr, "GET", "/chats?marks=1&own=1", null, { quiet: true, ctx }));
       if (this.#links.get(address) !== link || this.#core.data.of(address) === undefined) return;
@@ -2943,20 +3416,51 @@ export class StationsSync {
       link.own = new OwnHeld(marks, this.#me(address) ?? "");
       this.#retell(address, asked, false, false);
       this.#made(address, { whole: true });
+      this.#paid(address, link, "chats", epoch);
     }));
   }
 
+  /// A list of a station read afresh read, by a read begun in its reading `epoch` (cursor.ts `paid`): where it was the
+  /// last that reading could not read (tried again since), where the device is in its events is written down now.
+  #paid(address: string, link: Link, list: string, epoch: number): void {
+    const keep = link.cursor.paid(list, epoch);
+    if (keep !== null && this.#links.get(address) === link) this.#core.data.put("heard", address, keep);
+  }
+
   /// What the station keeps beside the summaries of some chats (or all: `whole`), read again: what it asks is gathered
-  /// while the read waits, one read for all of it. Then the sidebar made again.
+  /// over the burst of events asking it (`EVENTS_COALESCE_MS`) and while the read waits, one read for all of it. Then
+  /// the sidebar made again.
   #marksRead(address: string, of: { sessions?: string[]; threads?: number[]; whole?: boolean }): void {
     const link = this.#links.get(address);
     if (!link?.own) return;
     for (const key of of.sessions ?? []) link.marksWanted.sessions.add(key);
     for (const id of of.threads ?? []) link.marksWanted.threads.add(id);
     if (of.whole) link.marksWanted.whole = true;
-    this.#enqueue(address, "marks", Priority.shown, this.#asked((asked) => Effect.gen({ self: this }, function* () {
+    if (link.marksFlushing) return;
+    link.marksFlushing = true;
+    const wait = this.#workspaceInView(ofAddress(address)) ? EVENTS_COALESCE_MS : MARKS_AWAY_COALESCE_MS;
+    // (the link's scope ends with it: a link made again gathers afresh, and reads all its marks as its stream opens)
+    this.#core.runner.fork(
+      Effect.sleep(wait).pipe( // timer: debounce a burst of events naming the viewer's marks
+        Effect.andThen(
+          Effect.sync(() => {
+            link.marksFlushing = false;
+            if (this.#links.get(address) === link) this.#marksAsk(address);
+          }),
+        ),
+      ),
+      link.scoped,
+    );
+  }
+
+  /// The viewer's marks gathered (`#marksRead`) read: behind what a UI shows of a workspace in view, in the background
+  /// of one not (asked again as it comes into view, `focusMoved`).
+  #marksAsk(address: string): void {
+    const priority = this.#workspaceInView(ofAddress(address)) ? Priority.shown : Priority.background;
+    this.#enqueue(address, "marks", priority, this.#asked((asked) => Effect.gen({ self: this }, function* () {
       const link = this.#links.get(address);
       if (!link?.own || !this.reachable(address)) return;
+      const epoch = link.cursor.epoch;
       const whole = link.marksWanted.whole;
       const scope = { sessions: [...link.marksWanted.sessions], threads: [...link.marksWanted.threads] };
       link.marksWanted.sessions.clear();
@@ -2972,6 +3476,8 @@ export class StationsSync {
       if (whole) {
         link.marksPending = false;
         link.own = new OwnHeld(read, this.#me(address) ?? "");
+        // (all the marks: what a reading's read of them could not bring, as `#marksWhole`'s)
+        this.#paid(address, link, "chats", epoch);
       } else {
         if (!link.own.scoped(read, scope)) remakeWhole = true;
         for (const s of scope.sessions) link.pendingScopedMarks.sessions.add(s);
@@ -3165,6 +3671,7 @@ export class StationsSync {
   /// A chat's row of a station made again of what is held of it (views/moved.ts: one it may list again, its chat back on
   /// it or another station's row of it gone): by its id (a row's id is its agent's session).
   remakeRows(address: string, session: string): void {
+    this.#dropChatPeek(address, { sessions: [session] });
     this.#remake(address, { ids: [session] });
   }
 
@@ -3176,6 +3683,10 @@ export class StationsSync {
 
   #onSessionRemoved(address: string, key: string): void {
     const core = this.#core;
+    const threads = core.data.chatsOf(address, { session: key })
+      .map((r) => u64(get(r, "thread")))
+      .filter((n): n is number => n !== null);
+    this.#dropChatPeek(address, { sessions: [key], threads }, true);
     core.data.dropSession(address, key);
     // (its jobs go with it: no longer among the station's open ones)
     core.data.closeSessionJobs(address, key);
@@ -3204,8 +3715,10 @@ export class StationsSync {
     });
     const state = get(job, "state");
     const open = state === "running" || (state === "exited" && (get(job, "port") ?? null) !== null);
-    // A new one: which chat it is in is the station's to say.
-    if (core.data.putJob(address, job, open)) this.#enqueue(address, "jobs", Priority.shown, this.#read(address, { topic: "jobs", station: address }, JOBS));
+    // Events carry the full job record (`shown`) and views resolve its chat from the sidebar; putJob places newly
+    // open jobs directly once the station's list is loaded so a job start does not stampede `/jobs?chats=0`. One over
+    // that was never held here is written only while its card is shown (read as one is: `jobShown`).
+    if (core.data.putJob(address, job, open, core.data.jobShown(address, id))) this.#enqueue(address, "jobs", Priority.shown, this.#read(address, { topic: "jobs", station: address }, JOBS));
     core.confirmWorkspaceAuth?.(ws, { topic: "job", station: address, id }, readGen);
   }
 
@@ -3216,12 +3729,18 @@ export class StationsSync {
     const id = u64(get(view, "id"));
     const last = u64(get(view, "last"));
     if (id !== null && last !== null) this.channels.goesTo(entriesOf(address, id), last);
+    // One the sync brings first that none of is held (said in, it became one of the latest): its latest page now, not
+    // with the next sweep.
+    if (id !== null && this.#core.data.logSpan("entry", address, String(id)) === null && this.#core.data.threadFirst(address, id, PRIORITY_THREADS)) {
+      this.channels.bring(entriesOf(address, id), Priority.background, "latest");
+    }
     // (its letters' own log, as far as it goes: read if the device holds some of it and is behind)
     const letters = u64(get(view, "lettersLast"));
     if (id !== null && letters !== null) this.channels.goesTo(lettersOf(address, id), letters);
-    // Found further while catching up (its summary read again after what was missed): one more to catch up on.
+    // Found further while catching up (its summary read again after what was missed): one more to catch up on, where
+    // the sync brings it first (PRIORITY_THREADS).
     const catching = this.#links.get(address)?.catching;
-    if (id !== null && catching?.tallied && !catching.behind.has(id) && this.#behind(address, id)) {
+    if (id !== null && catching?.tallied && !catching.behind.has(id) && this.#behind(address, id) && this.#core.data.threadFirst(address, id, PRIORITY_THREADS)) {
       catching.behind.add(id);
       this.onChange(address, "link");
     }
@@ -3281,16 +3800,77 @@ export class StationsSync {
     if (this.#links.has(address)) this.#enqueue(address, `thread/${id}`, Priority.shown, this.#threadSummary(address, id));
   }
 
-  /// An agent's session asked for (a chat opened by it) that the station's list read has not, with nothing held of it:
-  /// made since, or a reference the station has no chat for. Read at once, so the page has it or the station's no as
-  /// its error: the sweep reads only what the list has, so the page would wait for good (2026-11-12). Asked as the
-  /// topic starts (topics.ts `start`) and as the list comes, of those shown then.
+  /// Jobs' cards shown (or the one of `id`) of which nothing is held, its station's open ones known: read now, what each
+  /// is or that the station has none (`#shown` says it is gone). A job over is held only while it was told here and
+  /// is among the latest kept (db/jobs.ts CLOSED_JOBS_KEPT); the station keeps every one.
+  jobUnheld(address: string, id: string | null = null): void {
+    const link = this.#links.get(address);
+    if (!link || !this.reachable(address) || !link.jobsRead) return;
+    const ids = id !== null ? [id] : this.#core.store.liveTopics().filter((t) => t.topic === "job" && t.station === address && typeof t.id === "string" && this.#core.store.inUse(t)).map((t) => t.id as string);
+    for (const j of ids) {
+      const topic = { topic: "job", station: address, id: j };
+      // (a station's no stays its answer; one not answered, read again as it is shown again)
+      const said = link.errors.get(topicKey(topic))?.status;
+      if (this.#core.data.shared(topic) !== undefined || (said !== undefined && said >= 400 && said < 500) || link.jobsAsked.has(j)) continue;
+      link.jobsAsked.add(j);
+      this.#jobAsk(address, link, j, 0);
+    }
+  }
+
+  /// A read of a job's card (`jobUnheld`), being read till it ends in an answer: the job, the station's no (a 404: gone),
+  /// or, not answered after READ_RETRIES tries a while apart, why not. Between tries it is still being read (its card
+  /// waits, not said gone); its lane dropped (the station not reached), it is not (its card says the station is down).
+  #jobAsk(address: string, link: Link, id: string, attempt: number): void {
+    const topic = { topic: "job", station: address, id };
+    const key = topicKey(topic);
+    const over = () => {
+      if (link.jobsAsked.delete(id)) this.onChange(address, "errors", key);
+    };
+    const work = this.#asked((read) => Effect.gen({ self: this }, function* () {
+      if (this.#links.get(address) !== link || !this.reachable(address)) return over();
+      const gen = this.#core.store.readGen(topic);
+      const answer = yield* Effect.result(this.requests.call(link.addr, "GET", `/jobs/${encode(id)}`, null, { quiet: true }));
+      if (this.#links.get(address) !== link) return over();
+      if (answer._tag === "Success") {
+        if (this.#core.store.readGen(topic).authGen === gen.authGen) {
+          link.errors.delete(key);
+          this.#core.data.set(topic, answer.success, true);
+          this.#core.confirmWorkspaceAuth?.(ofAddress(address), topic, gen.authGen);
+        }
+        this.#retell(address, read);
+        return over();
+      }
+      const status = answer.failure.status;
+      if ((status === undefined || status >= 500) && attempt < READ_RETRIES) {
+        const again = Effect.sleep(READ_RETRY_MS * 2 ** attempt).pipe(Effect.andThen(Effect.sync(() => this.#jobAsk(address, link, id, attempt + 1)))); // timer: a retry after a failure, with a backoff
+        this.#core.runner.fork(again, link.scoped);
+        return;
+      }
+      if (this.#core.data.shared(topic) === undefined) link.errors.set(key, answer.failure);
+      over();
+    }));
+    const done = this.#enqueue(address, `job/${id}`, attempt === 0 ? Priority.shown : Priority.background, work);
+    // (dropped with its lane or cancelled, never run to an answer: no longer being read)
+    this.#core.runner.fork(Effect.flatMap(Effect.exit(Deferred.await(done)), (exit) => Effect.sync(() => {
+      if (exit._tag === "Failure") over();
+    })), link.scoped);
+  }
+
+  /// Whether a job's card is being read (`jobUnheld`).
+  jobAsked(address: string, id: string): boolean {
+    return this.#links.get(address)?.jobsAsked.has(id) === true;
+  }
+
+  /// An agent's session asked for (a chat opened by it) with no detail held of it: one the station's list read has not
+  /// (made since, or a reference the station has no chat for), or one the sweep has not brought yet (not among those it
+  /// brings first, PRIORITY_SESSIONS). Read at once, so the page has it or the station's no as its error: else the page would wait
+  /// for good (2026-11-12). Asked as the topic starts (topics.ts `start`) and as the list comes, of those shown then.
   unlisted(address: string, key: string | null = null): void {
     const data = this.#core.data;
     if (!this.#links.has(address) || !data.listed(address, "sessions")) return;
-    const keys = key !== null ? [key] : this.#core.store.liveTopics().filter((t) => t.topic === "session" && t.station === address).map((t) => t.key as string);
+    const keys = key !== null ? [key] : this.#core.store.liveTopics().filter((t) => t.topic === "session" && t.station === address && this.#core.store.inUse(t)).map((t) => t.key as string);
     for (const k of keys) {
-      if (data.listedSummary(address, k) !== undefined || data.shared({ topic: "session", station: address, key: k }) !== undefined) continue;
+      if (data.shared({ topic: "session", station: address, key: k }) !== undefined) continue;
       this.#enqueue(address, `session/${k}`, Priority.shown, this.#session(address, k));
     }
   }
@@ -3461,6 +4041,9 @@ export class StationsSync {
             current = current.fallback;
             continue;
           }
+          // A file of the memory changed since it was read (`memory.put`'s 409): the memory read again, so the page
+          // offering to read it again has the newer version, the station telling nothing of it otherwise.
+          if (result.failure.status === 409 && current.effect.kind === "memory") yield* Effect.ignore(this.afterWrite(address, current.effect, null, readGen));
           return yield* Effect.fail(result.failure);
         }
         yield* this.afterWrite(address, current.effect, result.success, readGen);
@@ -3859,6 +4442,7 @@ export class StationsSync {
 
   /// Lets go of every link (the core closes).
   close(): void {
+    this.#chatPeekVersion.clear();
     this.relays.close();
     this.#links.close();
   }
@@ -3867,4 +4451,119 @@ export class StationsSync {
   static scope = Scope;
   static exit = Exit;
   static join = join;
+}
+
+/// Synthesizes a minimal raw chat row from `GET /sessions/<key>?turns=0&jobs=now` when an older station ignores
+/// `archived=1` on scoped `GET /chats?archived=1&session=<key>`, so archived hover previews work without upgrading.
+function chatRowFromSession(detail: unknown, fallbackKey: string): Record<string, any> | null {
+  if (!isObject(detail) || !isObject(detail.session)) return null;
+  const s = detail.session as Record<string, any>;
+  const id = typeof s.key === "string" && s.key !== "" ? s.key : fallbackKey;
+  const threads = Array.isArray(detail.threads) ? (detail.threads as Record<string, any>[]) : [];
+  const own = threads.find((t) => isObject(t) && (t.surface === "chat" || t.surface === "stillfail" || t.surface === "ember")) ?? threads[0];
+  const lm = isObject(own?.lastMessage) ? (own.lastMessage as Record<string, any>) : null;
+  let last: Record<string, any> | null = null;
+  if (lm !== null) {
+    const text0 = typeof lm.text === "string" ? lm.text.trim() : "";
+    const quotedOnly = text0 === "" && Array.isArray(lm.quotes) && lm.quotes.length > 0;
+    last = {
+      seq: typeof lm.seq === "number" ? lm.seq : 0,
+      authorKind: lm.authorKind ?? "agent",
+      author: lm.author ?? id,
+      authorName: lm.authorName ?? "",
+      text: typeof lm.text === "string" ? text0.slice(0, 200) : null,
+      createdAt: typeof lm.createdAt === "number" ? lm.createdAt : 0,
+      ...(quotedOnly ? { quotedOnly: true } : {}),
+    };
+  }
+  const named = isObject(own)
+    ? { thread: own, firstText: typeof own.firstText === "string" ? own.firstText : null, channelName: typeof own.channelName === "string" ? own.channelName : null }
+    : undefined;
+  const title = typeof own?.title === "string" && own.title.trim() !== ""
+    ? own.title.trim()
+    : typeof own?.autoTitle === "string" && own.autoTitle.trim() !== ""
+      ? own.autoTitle.trim()
+      : typeof s.title === "string" && s.title.trim() !== ""
+        ? s.title.trim()
+        : "";
+  const lastActiveAt = Math.max(
+    typeof s.lastActiveAt === "number" ? s.lastActiveAt : 0,
+    typeof lm?.createdAt === "number" ? lm.createdAt : 0,
+    typeof own?.createdAt === "number" ? own.createdAt : 0,
+  );
+  const archived = (s.archivedAt !== null && s.archivedAt !== undefined)
+    ? { at: s.archivedAt, by: s.archivedBy ?? "manual", alone: false }
+    : (own?.hiddenAt !== null && own?.hiddenAt !== undefined)
+      ? { at: own.hiddenAt, by: own.hiddenBy ?? "manual", alone: false }
+      : undefined;
+  const agent = {
+    key: id,
+    runtime: typeof s.runtime === "string" ? s.runtime : "claude",
+    model: s.model ?? null,
+    effort: s.effort ?? null,
+    process: typeof s.process === "string" ? s.process : "cold",
+    pending: typeof s.pending === "number" ? s.pending : 0,
+    lastTurn: s.lastTurn ?? null,
+  };
+  return {
+    id,
+    session: id,
+    ...(typeof own?.id === "number" ? { thread: own.id } : {}),
+    title,
+    ...(named !== undefined ? { named } : {}),
+    agents: [agent],
+    last,
+    unread: false,
+    lastActiveAt,
+    ...(archived !== undefined ? { archived } : {}),
+    ...(own?.creator !== undefined ? { creator: own.creator } : s.creator !== undefined ? { creator: s.creator } : {}),
+    ...(Array.isArray(own?.people) ? { people: own.people } : {}),
+  };
+}
+
+/// Synthesizes a `ChatRow` for `chatPeek` from a legacy `GET /threads/<id>` response when an older station ignored
+/// `archived=1` on scoped `/chats?archived=1&thread=<id>`.
+function chatRowFromThread(view: unknown, threadId: number, fallbackKey: string): Record<string, any> | null {
+  if (!isObject(view)) return null;
+  const id = typeof view.home === "string" && view.home !== "" ? view.home : fallbackKey;
+  const lm = isObject(view.lastMessage) ? (view.lastMessage as Record<string, any>) : null;
+  let last: Record<string, any> | null = null;
+  if (lm !== null) {
+    const text0 = typeof lm.text === "string" ? lm.text.trim() : "";
+    const quotedOnly = text0 === "" && Array.isArray(lm.quotes) && lm.quotes.length > 0;
+    last = {
+      seq: typeof lm.seq === "number" ? lm.seq : 0,
+      authorKind: lm.authorKind ?? "agent",
+      author: lm.author ?? id,
+      authorName: lm.authorName ?? "",
+      text: typeof lm.text === "string" ? text0.slice(0, 200) : null,
+      createdAt: typeof lm.createdAt === "number" ? lm.createdAt : 0,
+      ...(quotedOnly ? { quotedOnly: true } : {}),
+    };
+  }
+  const title = typeof view.title === "string" && view.title.trim() !== ""
+    ? view.title.trim()
+    : typeof view.autoTitle === "string" && view.autoTitle.trim() !== ""
+      ? view.autoTitle.trim()
+      : "";
+  const lastActiveAt = Math.max(
+    typeof lm?.createdAt === "number" ? lm.createdAt : 0,
+    typeof view.createdAt === "number" ? view.createdAt : 0,
+  );
+  const archived = (view.hiddenAt !== null && view.hiddenAt !== undefined)
+    ? { at: view.hiddenAt, by: view.hiddenBy ?? "manual", alone: false }
+    : undefined;
+  return {
+    id,
+    ...(typeof view.home === "string" && view.home !== "" ? { session: view.home } : {}),
+    thread: typeof view.id === "number" ? view.id : threadId,
+    title,
+    agents: Array.isArray(view.agents) ? view.agents : [],
+    last,
+    unread: false,
+    lastActiveAt,
+    ...(archived !== undefined ? { archived } : {}),
+    ...(view.creator !== undefined ? { creator: view.creator } : {}),
+    ...(Array.isArray(view.people) ? { people: view.people } : {}),
+  };
 }

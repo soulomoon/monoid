@@ -1,0 +1,153 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "readops_core"
+import "readops_local"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+
+// Parity tests for:
+// - station/test/comma-task-page.test.ts (outflow_messages messagesOnly + letters merge)
+// - station/test/usage-since-statistics.test.ts (covering index EXPLAIN QUERY PLAN)
+// - station/test/usage-visibility-read.test.ts (workspace visibility home vs non-home)
+// - station/test/usage-15m.test.ts (quarter triggers + timezone/partial-quarter queries + update/delete/replace)
+// - station/test/usage-remote-summary-ready.test.ts (incomplete remote_run_progress does not block outflow_usage)
+
+fn ur_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  db
+}
+
+fn ur_client() -> builders_core::ShellClient {
+  builders_core::ShellClient::new(routed=Some(fn(_op : String, _raw : String, _payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    Ok(host_shim::ShellDone::{ id: 1L, error: "ENOENT", json: "", bytes: None })
+  }))
+}
+
+test "comma-task-page: outflow_messages messagesOnly skips edits and merges ordinary messages with letters in order" {
+  let db = ur_db()
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','A','ann@x','claude','cc','/w','a',1,1,NULL)", [])
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'ember','CHAT','100.1','A chat','ann@x',1,'a')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", [])
+  let letter = "{\"way\":\"in\",\"title\":\"Other chat\",\"link\":null}"
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,1,'message',NULL,NULL,'person','ann@x','ordinary',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,2,'edit',1,NULL,'person','ann@x','edited ordinary',2)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,3,'edit',1,?1,'person','ann@x','letter metadata on edit',3)", [base_codec::json_str(letter)])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,4,'message',NULL,?1,'person','ann@x','letter',4)", [base_codec::json_str(letter)])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,letter,author_kind,author,text,at) VALUES(1,5,'message',NULL,NULL,'person','ann@x','last',5)", [])
+
+  let ask = fn(after : Int, limit : Int, msg_only : Bool) -> base_codec::Json {
+    let args = base_codec::json_obj([
+      ("thread", base_codec::json_int(1)),
+      ("after", base_codec::json_int(after)),
+      ("limit", base_codec::json_int(limit)),
+      ("messagesOnly", base_codec::json_bool(msg_only)),
+    ])
+    match readops_usage::outflow_messages(db, ur_client(), "/tmp", "/", args) {
+      Ok(j) => j
+      Err(e) => panic(read_err(e))
+    }
+  }
+  let raw = ask(1, 2, false)
+  let raw_msgs = match base_codec::json_get(raw, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(raw_msgs.length() == 2 && field(raw_msgs[0], "kind") == "edit" && field(raw_msgs[1], "kind") == "edit", "raw mode returns edits")
+  debug_assert(base_codec::json_get(raw, "messagesOnly").is_none(), "raw mode omits messagesOnly")
+
+  let p1 = ask(0, 2, true)
+  let m1 = match base_codec::json_get(p1, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(m1.length() == 2 && ad_num(m1[0], "n") == 1L && field(m1[0], "text") == "ordinary" && ad_num(m1[1], "n") == 4L && field(m1[1], "text") == "letter", "messagesOnly merges ordinary+letter in order")
+  debug_assert(prop(p1, "messagesOnly") is Bool(true) && prop(p1, "more") is Bool(true) && ad_num(p1, "last") == 5L, "messagesOnly metadata")
+  let p2 = ask(4, 2, true)
+  let m2 = match base_codec::json_get(p2, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(m2.length() == 1 && ad_num(m2[0], "n") == 5L && field(m2[0], "text") == "last", "second page gets n=5")
+  db.close()
+}
+
+test "usage-since-statistics & usage-visibility-read: usage_at covering index plan and home vs non-home visibility" {
+  let db = ur_db()
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN SELECT MIN(at) FROM usage INDEXED BY usage_at", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut plan = ""
+  for r in plan_rows { plan = plan + " | " + text_column(r, "detail") }
+  debug_assert(plan.contains("SEARCH usage USING COVERING INDEX usage_at"), "usage_at covering index: " + plan)
+
+  // Workspace visibility: home viewer sees own workspace + NULL (legacy); non-home sees only own workspace.
+  let home_v = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(true))])
+  let away_v = base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(false))])
+  debug_assert(readops_local::sees_ws(home_v, base_codec::json_str("mine")), "home sees mine")
+  debug_assert(readops_local::sees_ws(home_v, base_codec::json_null()), "home sees legacy NULL")
+  debug_assert(!readops_local::sees_ws(home_v, base_codec::json_str("elsewhere")), "home does not see elsewhere")
+  debug_assert(readops_local::sees_ws(away_v, base_codec::json_str("mine")), "away sees mine")
+  debug_assert(!readops_local::sees_ws(away_v, base_codec::json_null()), "away does not see legacy NULL")
+  debug_assert(!readops_local::sees_ws(away_v, base_codec::json_str("elsewhere")), "away does not see elsewhere")
+  db.close()
+}
+
+test "usage-15m & usage-remote-summary-ready: quarter triggers across insert/update/replace/delete and outflow_usage ignores incomplete remote_run_progress" {
+  let db = ur_db()
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','s1','S1','ann@x','claude','cc','/w','s1',1,1,'ws-a')", [])
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s2','ember','s2','S2','bob@x','claude','cc','/w','s2',1,1,'ws-b')", [])
+  let t0 = 1795860000000L // aligned 15m boundary
+  let _ = db.run("INSERT INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls) VALUES('c1',?1,'s1',NULL,'ann@x','cc','claude','opus',0,0,100,10,5,0,20,1)", [sql_db::int64_to_json(t0 + 1000L)])
+  let _ = db.run("INSERT INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls) VALUES('c2',?1,'s2',NULL,'bob@x','cc','claude','opus',0,0,50,0,0,0,10,1)", [sql_db::int64_to_json(t0 + 2000L)])
+
+  // 1. usage_groups filters by workspace visibility and sums exact tokens across 15m buckets.
+  let viewer_a = readops_local::viewer_of(Some(base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(false))])))
+  let g_a = match readops_local::usage_groups(db, t0, t0 + 900000L, 0L, viewer_a) {
+    Ok(rs) => rs
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(g_a.length() == 1 && g_a[0].input == 100.0 && g_a[0].output == 20.0, "ws-a sees only s1 (100 in, 20 out)")
+
+  // Updating c1 grows the 15m quarter bucket without duplicating calls.
+  let _ = db.run("UPDATE usage SET output = 35 WHERE id = 'c1'", [])
+  let g_a2 = match readops_local::usage_groups(db, t0, t0 + 900000L, 0L, viewer_a) {
+    Ok(rs) => rs
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(g_a2.length() == 1 && g_a2[0].calls == 1.0 && g_a2[0].output == 35.0, "updated c1 reflects 35 output, 1 call")
+
+  // INSERT OR REPLACE on c1 replaces its quarter contribution cleanly without double-counting.
+  let _ = db.run("INSERT OR REPLACE INTO usage(id,at,session,thread,person,profile,runtime,model,subagent,fast,input,cache_read,cache_write,cache_write_long,output,calls) VALUES('c1',?1,'s1',NULL,'ann@x','cc','claude','opus',0,0,100,10,5,0,42,1)", [sql_db::int64_to_json(t0 + 1000L)])
+  let g_a3 = match readops_local::usage_groups(db, t0, t0 + 900000L, 0L, viewer_a) {
+    Ok(rs) => rs
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(g_a3.length() == 1 && g_a3[0].calls == 1.0 && g_a3[0].output == 42.0, "INSERT OR REPLACE on c1 reflects 42 output, 1 call")
+
+  // Partial quarter bounds exclude out-of-range calls and include in-range calls.
+  let g_empty = match readops_local::usage_groups(db, t0 + 2000L, t0 + 900000L, 0L, viewer_a) {
+    Ok(rs) => rs
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(g_empty.length() == 0, "partial quarter [t0+2000, t0+900000) excludes c1 at t0+1000")
+
+  // 2. Incomplete remote_run_progress does not block outflow_usage.
+  let _ = db.run("INSERT INTO remote_runs(job,at,session) VALUES('old',10,'remote:ws-a:st:chat')", [])
+  let _ = db.run("UPDATE remote_run_progress SET done = 0 WHERE id = 1", [])
+  let out_ask = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("from", base_codec::json_int64(t0)),
+      ("to", base_codec::json_int64(t0 + 900000L)),
+      ("tz", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(false))])),
+    ])),
+  ])
+  let out_res = match readops_usage::outflow_usage(db, readops_core::ReaderState::new(builders_core::ShellClient::new(), "/"), "/tmp", out_ask) {
+    Ok(j) => j
+    Err(e) => panic(read_err(e))
+  }
+  let out_rows = match base_codec::json_get(out_res, "rows") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(out_rows.length() == 1 && ad_num(out_rows[0], "output") == 42L, "outflow_usage succeeds when remote_run_progress.done=0")
+
+  // Deleting c1 empties the 15m quarter bucket cleanly.
+  let _ = db.run("DELETE FROM usage WHERE id = 'c1'", [])
+  let g_del = match readops_local::usage_groups(db, t0, t0 + 900000L, 0L, viewer_a) {
+    Ok(rs) => rs
+    Err(e) => panic(read_err(e))
+  }
+  debug_assert(g_del.length() == 0, "deleting c1 clears 15m quarter")
+  db.close()
+}

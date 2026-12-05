@@ -5,21 +5,34 @@
 // changes (I18nRoot).
 import { createElement, Fragment, type ReactNode } from "preact/compat";
 
-export type Lang = "zh" | "en";
+export const LANGS = ["zh", "zh-TW", "en", "ja", "ko"] as const;
+export type Lang = (typeof LANGS)[number];
 export type Words = Record<string, string | { one?: string; other: string }>;
 
-const CATALOG: Record<Lang, Words> = { zh: {}, en: {} };
+const CATALOG: Record<Lang, Words> = { zh: {}, "zh-TW": {}, en: {}, ja: {}, ko: {} };
 
-/** Words to say things with, each language's, added to those already given. */
-export function addWords(words: Record<Lang, Words>): void {
-  Object.assign(CATALOG.zh, words.zh);
-  Object.assign(CATALOG.en, words.en);
+export function isLang(v: unknown): v is Lang {
+  return typeof v === "string" && (LANGS as readonly string[]).includes(v);
 }
 
-/** Chinese for Chinese, English for any other; Chinese when nothing is said (as the core decides, i18n/src/lib.rs). */
+/** Words to say things with, each language's, added to those already given. */
+export function addWords(words: Partial<Record<Lang, Words>>): void {
+  for (const l of LANGS) {
+    const part = words[l];
+    if (part) Object.assign(CATALOG[l], part);
+  }
+}
+
+/** Traditional Chinese for zh-Hant/TW/HK/MO, Simplified Chinese for other Chinese or empty, Japanese for ja, Korean for ko, English for any other. */
 export function langOf(locale: string | undefined | null): Lang {
-  const l = (locale ?? "").trim().toLowerCase();
-  return !l || l.startsWith("zh") ? "zh" : "en";
+  const l = (locale ?? "").trim().toLowerCase().replaceAll("_", "-");
+  if (!l) return "zh";
+  if (l.startsWith("zh-hans")) return "zh";
+  if (l.startsWith("zh-hant") || l === "zh-tw" || l === "zh-hk" || l === "zh-mo" || l.startsWith("zh-tw-") || l.startsWith("zh-hk-") || l.startsWith("zh-mo-")) return "zh-TW";
+  if (l.startsWith("zh")) return "zh";
+  if (l === "ja" || l.startsWith("ja-")) return "ja";
+  if (l === "ko" || l.startsWith("ko-")) return "ko";
+  return "en";
 }
 
 /** The browser's language. */
@@ -57,7 +70,8 @@ export function setSaid(fn: (text: string) => string): void {
 
 /** The words for `key` in a language, with `args` put in for `{name}`; `n` chooses between `one` and `other`. */
 export function tr(language: Lang, key: string, args?: Args): string {
-  const found = CATALOG[language][key] ?? CATALOG.zh[key];
+  const fallback = language === "ja" || language === "ko" ? (CATALOG.en[key] ?? CATALOG.zh[key]) : CATALOG.zh[key];
+  const found = CATALOG[language][key] ?? fallback;
   let text: string;
   if (found === undefined) text = key;
   else if (typeof found === "string") text = said(found);
@@ -75,7 +89,7 @@ export function t(key: string, args?: Args): string {
 export function I18nRoot({ children }: { children: ReactNode }) {
   const language = useLang();
   // Writing `lang` again, even the same, has every element styled anew (`:lang`): only when it differs.
-  const tag = language === "zh" ? "zh-CN" : "en";
+  const tag = language === "zh" ? "zh-CN" : language;
   if (typeof document !== "undefined" && document.documentElement.lang !== tag) document.documentElement.lang = tag;
   return createElement(Fragment, { key: language }, children);
 }

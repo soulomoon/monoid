@@ -1,8 +1,0 @@
-// What settings' 共享调试 shows of the person's own lock (`adbShare`'s `personal`): the grants from before signatures to
-// confirm, and how this device is approved by a device on it (a code it shows, typed in here). To people it is no lock
-// of its own: 安全模式, 受信任设备 and 批准 (the user, 2026-11-10); its own page of before, under 安全, is gone and its
-// link opens 共享调试. Its devices are 安全's, which takes one off (2026-11-11: 共享调试's list of them went).
-
-///|
-// kept across runs: a value (no field of it changes)
-let personal_note_centred : @ui.TextStyle = @sf.ask_note.then(@ui.text_style(center=true))

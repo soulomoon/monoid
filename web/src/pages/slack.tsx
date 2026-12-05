@@ -1,17 +1,19 @@
-// Where Slack sends someone who installed an app a station made (its OAuth redirect): the state names the station, and
-// the code goes to it (`slack.installed`), which takes the bot token and keeps it with the app until a connect takes it.
+// Slack's OAuth state names the Station or Hub that keeps the installed app's bot token.
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { addWords, I18nRoot, t, type Words } from "@stillfail/ui/i18n.ts";
 import zhPages from "../../../client/i18n/catalog/zh/web-pages.json" with { type: "json" };
+import zhTwPages from "../../../client/i18n/catalog/zh-TW/web-pages.json" with { type: "json" };
 import enPages from "../../../client/i18n/catalog/en/web-pages.json" with { type: "json" };
+import jaPages from "../../../client/i18n/catalog/ja/web-pages.json" with { type: "json" };
+import koPages from "../../../client/i18n/catalog/ko/web-pages.json" with { type: "json" };
 import { ButtonLink } from "@stillfail/ui/button.tsx";
 import { StandPage } from "@stillfail/ui/standPage.tsx";
 import { core } from "../core/react.ts";
 import { NAME } from "../channel.ts";
 import { accounts, signInHere, takeSignedIn } from "./core.ts";
 
-addWords({ zh: zhPages as Words, en: enPages as Words });
+addWords({ zh: zhPages as Words, "zh-TW": zhTwPages as Words, en: enPages as Words, ja: jaPages as Words, ko: koPages as Words });
 
 type Result = { team: string | null } | { error: string } | "signedOut";
 
@@ -25,7 +27,8 @@ function SlackInstalled() {
     void takeSignedIn().then(async () => {
       if ((await accounts()).length === 0) return setResult("signedOut");
       const station = state.split("~")[0] ?? "";
-      core().call("slack.installed", { code, state, station }).then((r) => setResult(r as { team: string | null }), (e: Error) => setResult({ error: e.message }));
+      const target = station.endsWith("/hub") ? { workspace: station.slice(0, -4) } : { station };
+      core().call("slack.installed", { code, state, ...target }).then((r) => setResult(r as { team: string | null }), (e: Error) => setResult({ error: e.message }));
     });
   }, []);
   const page = (title: string, lead: string, action?: [string, string]) => (

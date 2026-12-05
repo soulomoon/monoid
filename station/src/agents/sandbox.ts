@@ -104,10 +104,7 @@ export function effectiveSandboxes(raw: any, colabAccountCount: number): Sandbox
 export function profileServes(profile: Profile, workspace?: string | null, homeWorkspace?: string | null): boolean {
   const ws = workspace && workspace !== "" ? workspace : null;
   const home = homeWorkspace && homeWorkspace !== "" ? homeWorkspace : null;
-  if (home !== null) return allowedIn(profile, ws, home);
-  const share = profile.share as { borrowed?: unknown; workspaces?: unknown } | undefined;
-  if (share?.borrowed === true && Array.isArray(share.workspaces) && ws !== null && !share.workspaces.includes(ws)) return false;
-  return ws === null || !(profile.withheld ?? []).includes(ws);
+  return allowedIn(profile, ws, home);
 }
 
 const isColabProfile = (p: Profile): boolean => {

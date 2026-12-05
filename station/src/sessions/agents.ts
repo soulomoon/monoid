@@ -1,6 +1,7 @@
 import { RelayEnrollment } from "../mesh/enrollment.ts";
 import { workspaceScope } from "../mesh/enrollment-door.ts";
 import { stationAddr } from "../mesh/relays.ts";
+import { NoLink } from "../mesh/bus.ts";
 // The agents' side of the station (server.rs `App::start`): the hub with its drivers, background jobs, tasks for other
 // stations, the agents' tools and their door (/mcp). Made here and given to the rest; nothing else starts an agent.
 //
@@ -27,23 +28,28 @@ import { DevinDriver } from "../agents/devin.ts";
 import { copilotDoor } from "../share/copilot-door.ts";
 import { CopilotDriver } from "../agents/copilot.ts";
 import { CodebuddyDriver } from "../agents/codebuddy.ts";
+import { KiroDriver } from "../agents/kiro.ts";
 import { Jobs, notifyEndpoint, screenEndpoint } from "../jobs/jobs.ts";
+import { candidates as modelsRun } from "./model-choice.ts";
 import { liveMemory } from "../jobs/memory.ts";
 import { WorkspaceWatch, workspaceWorking, type WorkspaceReading } from "../jobs/workspace-size.ts";
-import { Remote, followRoster } from "../jobs/remote.ts";
+import { MIRROR_LOW_RECENT_MS, Remote, followRoster } from "../jobs/remote.ts";
 import { ConfigFile } from "../ops/config.ts";
-import { DISK_EVERY_MS, DISK_LOW_BYTES, diskEvery, diskFree, diskLow, diskSoft, diskTier } from "../ops/disk.ts";
+import { DISK_EVERY_MS, DISK_LOW_BYTES, type DiskTier, diskEvery, diskFree, diskLow, diskSoft, diskTier } from "../ops/disk.ts";
 import { Upkeep, diskOf } from "../ops/storage.ts";
+import { ModelServers, modelRunnersDir } from "../agents/model-servers.ts";
 import { sweepRunners } from "../agents/runner.ts";
 import type { Control } from "../ops/launcher.ts";
 import { log } from "../ops/log.ts";
 import { mcpPortFile, ownData, portsToTry, rememberedMcpPort } from "../ops/files.ts";
-import { AdminHost, ControlPlane, Events, Grants, HelperFolders, Key, Own, Parts, Paths, Peers, Previous, ReaderConfig, Readers, RigSide, ScreenRegistry, StationConfig, StationPacked, Store, Up, AgentsSide, MeshSide } from "../services.ts";
+import { AdminHost, ControlPlane, Events, Grants, HelperFolders, Key, Own, Parts, Paths, Peers, Previous, Readers, RigSide, ScreenRegistry, StationConfig, StationPacked, Store, Up, AgentsSide, MeshSide, type HubNow } from "../services.ts";
 import { claudeCredentialsFile, codexAuthFile } from "../agents/machine-logins.ts";
 import { permissionsView } from "../api/routes/permissions.ts";
 import { Net, measure } from "../jobs/load.ts";
 import { BilledCooldown, Notifier, ProfileLoginCooldown } from "../cloud/notify.ts";
 import { type Cloud as CloudState } from "../cloud/state.ts";
+import { RescuePeerCache, readOwnRescueBinding } from "../rescue/trust.ts";
+import { resolveRescueTarget } from "../rescue/client.ts";
 import { screenTools } from "../tools/screen.ts";
 import { permissionTools } from "../tools/permissions.ts";
 import { HelperFiles } from "../helper/files.ts";
@@ -53,7 +59,6 @@ import { Computer, computerTools } from "../tools/computer.ts";
 import { archiveTools } from "../tools/archive.ts";
 import { chatTools } from "../tools/chat.ts";
 import { projectTools } from "../tools/projects.ts";
-import { stationFeature } from "../features.ts";
 import { type AgentsDoor, type PeerRoute, openAgentsDoor } from "../tools/http.ts";
 import { jobTools } from "../tools/jobs.ts";
 import { forwardTools } from "../tools/forward.ts";
@@ -101,12 +106,12 @@ import { PostBlockBuilder } from "./post-block-builder.ts";
 import { roomOfSoon } from "./footprint.ts";
 import { InternalChat } from "./internal.ts";
 import { ARCHIVE_UPKEEP_STARTUP_GRACE_MS, expireArchived, nextArchiveUpkeepAt, relieveLowDiskFull, runArchiveUpkeepIfDue, startAutoArchiveTimer } from "./lifecycle.ts";
-import { fromPeer, sender } from "./messages.ts";
+import { fromPeer, sharedTitle, sender } from "./messages.ts";
 import { CREATE, CREATE_PRESET, CREATE_SPEED, CREATE_PRESET_SPEED, CREATE_PRESET_TUI, NOTICE, createForPeer, noticeForPeer } from "./opened.ts";
 import { ARCHIVE, archiveForPeer } from "./chat-archive.ts";
 import { CONFIGURE, configureForPeer } from "./chat-configure.ts";
 import { PROJECTS_NAMES, THREAD_CLASSIFY, classifyForPeer, projectNamesForPeer } from "./projects.ts";
-import { chatsTouched, forPeer, LIST, listForPeer, READ } from "./others.ts";
+import { chatsTouched, forPeer, LIST, listForPeer, READ, validateWirePeerRequest } from "./others.ts";
 import { FILE, fileForPeer, PUT, putForPeer } from "./peer-files.ts";
 import { reviewUndecided, startReview } from "./review.ts";
 import { readAgentEnvFrom } from "../ops/agent-env.ts";
@@ -134,10 +139,23 @@ export function listingFor(runtime: RuntimeKind, tui: boolean): Listing | undefi
 
 /// How often the old sandbox-name lookup is looked for, to take it down (hub.ts `sweepSandboxes`).
 const SWEEP_MS = 3 * 60_000;
+/// Handover shutdown budgets fitted inside the launcher's 30 s `times.exit` window (`station/native/launcher/src/lifecycle.rs`):
+/// `hub.handOver(HANDOVER_SETTLE_MS, closeDoor)` aborts in-flight `node.open` calls and
+/// drains actors before closing the MCP door, with three explicitly bounded steps: `hub.handOver` settling
+/// (`HANDOVER_SETTLE_MS`, 10 s shared across pre- and post-freeze settles), `door.close(DOOR_CLOSE_MS)` (8 s), and
+/// `managedMcp.close()` (<= 3 s stdio / 2 s HTTP DELETE in parallel), totaling 21 s worst case. On handover failure,
+/// `hub.abandonHandover()` detaches all drivers without killing live runners (bounded 2 s detach wait). Other teardown
+/// steps (`memorySync.stop()`, `forwards`, `flushWorkload`, `jobs`, `updates`, `accounts`) log
+/// `handover shutdown step was slow` at >= `SLOW_SHUTDOWN_STEP_MS` so any future `retiring_killed` names its culprit.
+const DOOR_CLOSE_MS = 8_000;
+const HANDOVER_SETTLE_MS = 10_000;
+const SLOW_SHUTDOWN_STEP_MS = 2_000;
 
 export type AgentsParts = {
   /// The agents' predecessor-exit wait, also used before binding the mesh socket.
   previousGone: Promise<void>;
+  /// The hub has taken up the predecessor's sessions and kept message receipts.
+  takenUp: Promise<void>;
   cardOutcomes: CardOutcomeWorker;
   hub: Hub;
   jobs: Jobs;
@@ -149,6 +167,8 @@ export type AgentsParts = {
   accounts: Accounts;
   /// What this station shares with the workspace's other stations, and uses of theirs.
   sharing: Sharing;
+  /// The agents' memory, the same on every station of a workspace (share/memory.ts): what a person edits of it.
+  memory: MemorySync;
   /// Chats shared with other workspaces, and theirs shared with this one.
   xshare: ChatShares;
   /// Where the agents' door sends /peer requests: the mesh's way to other stations' web services, once it is up
@@ -170,8 +190,8 @@ export type AgentsParts = {
   nameBooks: Map<string, NameBook>;
   /// The station of workspace `ws` a connect of `kind` with this part (its tokens) runs on already, by its name (null:
   /// none): a connect runs on one station (connects/workspace.ts says how it is asked).
-  heldBy(ws: string | null, kind: string, own: unknown): Promise<string | null>;
-  connectHeld(f: (ws: string | null, kind: string, own: unknown) => Promise<string | null>): void;
+  heldBy(ws: string | null, kind: string, own: unknown, hubOnly?: boolean): Promise<string | null>;
+  connectHeld(f: (ws: string | null, kind: string, own: unknown, hubOnly?: boolean) => Promise<string | null>): void;
   /// How a kind of connect (config.json's `kind`) shows, is edited and is connected again, as its part says
   /// (connects/part.ts); and those said.
   connectKind(kind: string, view: ConnectKind): void;
@@ -184,6 +204,12 @@ export type AgentsParts = {
   connectsReady: Promise<void>;
   /// The workspace's connects (connects/workspace.ts), once made: what a chat handed over is re-pointed by (move/).
   workspaceConnects: import("../connects/workspace.ts").WorkspaceConnects | null;
+  /// Settles once the workspace's connect directory was exchanged as the station starts (connects/workspace.ts `fence`,
+  /// bounded): the station's own connects connect only after it, so one another station took meanwhile never does.
+  connectsFence: Promise<void> | null;
+  /// The Feishu connects as a move needs them, once made: where their chats' words go (feishu/threads.ts), handed on with
+  /// one as it moves, and each stopped (what it was taking kept) before that and connected again if it stays.
+  feishuMoves: { threads: import("../feishu/threads.ts").FeishuThreads; pause(id: string): Promise<void>; resume(id: string): Promise<void> } | null;
   /// What a part does as the station takes its sessions up and as its workspaces change (`Along`).
   along(a: Along): void;
   /// Whether the sessions are taken up (the process before is gone), and whether the station is in its workspace.
@@ -205,6 +231,8 @@ export type AgentsParts = {
   /// The folders macOS protects, through still.fail Helper (helper/files.ts), shared by the drive and the directories
   /// people and agents name (ops/places.ts); null where there is no helper for them.
   helperFiles?: HelperFiles | null;
+  /// Subscribes to periodic local disk-tier samples from `relieving()`.
+  onDiskTier(fn: (tier: DiskTier) => void): () => void;
 };
 
 /// What a part of the agents' side does along with them (slack/module.ts), awaited in the order the agents need: as the
@@ -242,7 +270,6 @@ export const AgentsLive = (control: Control) =>
       );
       const run = join(data, "run");
       const config = yield* StationConfig;
-      const readerConfig = yield* ReaderConfig;
       const packed = yield* StationPacked;
       // An edit is taken only if it checks out as config.rs `parse_config` would have it.
       config.check = checkConfig;
@@ -277,7 +304,12 @@ export const AgentsLive = (control: Control) =>
       const settings = () => {
         const made = read();
         const more = moreConnects.flatMap((m) => m());
-        return more.length === 0 ? made : { ...made, connects: [...made.connects, ...more] };
+        if (more.length === 0) return made;
+        const remoteIds = new Set(more.map((c) => c.id));
+        const rawConnects = config.raw().connects;
+        const moving = new Set(Array.isArray(rawConnects) ? rawConnects.filter((c) => c?.hubTransfer != null).map((c) => c.id) : []);
+        const retained = made.connects.filter((c) => !moving.has(c.id) || !remoteIds.has(c.id));
+        return { ...made, connects: [...retained, ...more] };
       };
       // The folders macOS protects (Documents, Desktop, Downloads, disks) through still.fail Helper: the drive's and
       // the directories people and agents name (ops/places.ts), never touched on the station's thread.
@@ -290,6 +322,7 @@ export const AgentsLive = (control: Control) =>
       const codebuddy = new CodebuddyDriver({ data });
       const hermes = new HermesDriver({ data });
       const agy = new AgyDriver({ data, lent: { borrowed: (p) => borrowed(p), write: (p) => sharing!.lendAgy(p) } });
+      const kiro = new KiroDriver({ data, restoreSignIn: (home) => accounts.logins.restoreKiro(home) });
       // What the station before this one left, taken up (`start`): until then the codex app-servers its runners keep are
       // the sessions' that ran on them (agents/codex.ts `takenUp`).
       const takenUp = Promise.withResolvers<void>();
@@ -314,20 +347,17 @@ export const AgentsLive = (control: Control) =>
       // What a connect's platform says goes to the hub, unless a part routes it elsewhere first (connects/remote.ts).
       let receive = (connect: string, event: ChatEvent) => hub.receive(connect, event);
       const nameBooks = new Map<string, NameBook>();
-      let connectHeld = async (_ws: string | null, _kind: string, _own: unknown): Promise<string | null> => null;
+      let connectHeld: AgentsParts["heldBy"] = async () => null;
       const connectKinds = new Map<string, ConnectKind>();
       const along: Along[] = [];
-      const cold = new ColdRooms(() => hub, { readers: readerConfig, packed });
+      const cold = new ColdRooms(() => hub, { packed });
       // What the deployment adds to every session's instructions (STILLFAIL_SITE_INSTRUCTIONS), read once, as it starts.
       const siteInstructions = yield* Effect.promise(() => readSiteInstructions());
       if (siteInstructions !== "") log.info("agents", "the deployment's instructions are told to every session", { path: process.env.STILLFAIL_SITE_INSTRUCTIONS, chars: siteInstructions.length });
       const meshSide = yield* MeshSide;
-      const projectsOn = () => stationFeature("projects", config.raw(), app);
       const hub = new Hub({
         config: settings,
-        readers: readerConfig,
         siteInstructions,
-        projectsOn,
         homeWorkspace: () => cloud.home(),
         isRig: (ws) => {
           const w = ws ?? cloud.home();
@@ -336,6 +366,7 @@ export const AgentsLive = (control: Control) =>
         onProjectsChanged: (ws) => events.projectsChanged(ws),
         onPresetProjectsChanged: (ws, sub) => events.tell("presetProjects", { workspace: ws }, `presetProjects\0${ws}\0${sub}`, { workspace: ws, subs: [sub] }),
         taking: () => control.taking(),
+        handedOver: () => control.handedOver?.() === true,
         store,
         previous,
         // The connects' chats (Slack's: slack/module.ts, which says them below); the station's own chat is the hub's.
@@ -355,6 +386,7 @@ export const AgentsLive = (control: Control) =>
               borrowed: (p) => borrowed(p),
               token: (p, rejected) => (borrowed(p) ? sharing!.lendClaude(p, rejected) : accounts.claudeToken(p, rejected)),
             },
+            rateLimit: (p, info) => void accounts.claudeRateLimit(p.id, info).catch(() => {}),
           }),
           codex,
           new DshDriver({ data }),
@@ -366,11 +398,16 @@ export const AgentsLive = (control: Control) =>
           agy,
           new PiDriver({ data }),
           codebuddy,
+          kiro,
         ],
         mcpUrl: () => door?.url ?? "",
         toolsHeard: (session) => mcp.heard(session),
         internal: new InternalChat(),
         link: pageOf,
+        linkAt: (station, ws, key) => {
+          const s = pages(ws);
+          return s ? sessionPage({ ...s, station }, ws, key) : undefined;
+        },
         workspaces: () => cloud.fullMemberships().map((m) => m.workspace),
         station: () => cloud.state?.station ?? null,
         // (a preset's folder on another station told by that station's name: its own mark's, else the roster's)
@@ -379,8 +416,18 @@ export const AgentsLive = (control: Control) =>
         places,
         traces: () => meshSide.traces ?? null,
       });
+      // The model servers this station starts for the sessions on them (agents/model-servers.ts): who uses one is the
+      // hub's to say, from its sessions' processes.
+      const modelServers = new ModelServers({
+        data,
+        clock: hub.clock,
+        users: (id) => hub.modelServerUsers(id),
+        moved: (id) => hub.modelServerMoved(id),
+        changed: () => events.overviewSoon("processStatus"),
+      });
+      hub.setModelServers(modelServers);
       const workspaceActivity = yield* Effect.acquireRelease(
-        Effect.sync(() => buildWorkspaceActivity(store, previous, undefined, readerConfig)),
+        Effect.sync(() => buildWorkspaceActivity(store, previous)),
         (builder) => Effect.promise(() => builder.close()),
       );
       hub.waitForWorkspaceActivity = () => workspaceActivity.ready;
@@ -389,12 +436,12 @@ export const AgentsLive = (control: Control) =>
         (builder) => Effect.promise(() => builder.close()),
       );
       const sessionCounts = yield* Effect.acquireRelease(
-        Effect.sync(() => buildSessionCounts(store, previous, undefined, readerConfig)),
+        Effect.sync(() => buildSessionCounts(store, previous)),
         (builder) => Effect.promise(() => builder.close()),
       );
       hub.waitForSessionCounts = () => sessionCounts.ready;
       const postBlocks = yield* Effect.acquireRelease(
-        Effect.sync(() => new PostBlockBuilder(store, previous, undefined, readerConfig)),
+        Effect.sync(() => new PostBlockBuilder(store, previous)),
         (builder) => Effect.promise(() => builder.close()),
       );
       hub.preparePostsAfter = (messages, signal) => postBlocks.ready(messages, signal);
@@ -407,6 +454,8 @@ export const AgentsLive = (control: Control) =>
         store,
         data,
         program: hub.program(),
+        homeWorkspace: () => hub.wsOf(null),
+        jobsEnds: (ids) => readers.jobsEnds(ids),
         notify: (session, text) => {
           try {
             hub.notify(session, text);
@@ -421,7 +470,31 @@ export const AgentsLive = (control: Control) =>
       });
       const meshBus = yield* Peers;
       const rigSide = yield* RigSide;
-      const remote = new Remote({ data, store, jobs, notify: (session, text) => hub.notify(session, text), places: hub.places, bus: meshBus, acceptAutoChats: () => config.raw()?.acceptAutoChats === true, traces: () => meshSide.traces ?? null, readers: readerConfig });
+      const rescuePeerCache = new RescuePeerCache(data);
+      const remote = new Remote({
+        data,
+        store,
+        jobs,
+        jobsEnds: (ids) => readers.jobsEnds(ids),
+        notify: (session, text) => hub.notify(session, text),
+        places: hub.places,
+        bus: meshBus,
+        acceptAutoChats: () => config.raw()?.acceptAutoChats === true,
+        traces: () => meshSide.traces ?? null,
+        rescueBinding: () => readOwnRescueBinding(data, key),
+        rescuePeerCache,
+        rescueAddrFor: (id, ws) => {
+          const addr = stationAddr(cloud, id, ws || null);
+          return { relays: addr.relays ?? [], disabledRelays: addr.disabledRelays };
+        },
+        rescueDial: () => meshSide.rescueDial ?? null,
+        rescueTargetFor: (ws, named) =>
+          resolveRescueTarget(cloud, rescuePeerCache, ws, named, (id, w) => {
+            const addr = stationAddr(cloud, id, w || null);
+            return { relays: addr.relays ?? [], disabledRelays: addr.disabledRelays };
+          }),
+        rescueOrigin: () => cloud.state?.origin ?? null,
+      });
       // Its sandboxes (config.json's `sandboxes` + default Colab sandboxes when Colab profiles exist): wired once `accounts` is created below.
       // Measure only working chats, and only station-owned workspaces. A chat's remote workspaces are measured on the
       // machines that hold them; an offline or older station supplies no reading until it can answer.
@@ -513,15 +586,16 @@ export const AgentsLive = (control: Control) =>
         }),
       );
       // What other stations' sessions ask of this one's chats: those of the workspace asked in (`ws`; none: any, once
-      // xshare checked what is shared).
-      const local = async (peer: string, request: any, ws: string | null = null) => {
-        switch (request?.method) {
+      // xshare checked what is shared). `targetWs`, when given, constrains the destination session's actual workspace.
+      const local = async (peer: string, rawRequest: unknown, ws: string | null = null, targetWs: string | null = null, outside = false) => {
+        const request = validateWirePeerRequest(rawRequest);
+        switch (request.method) {
           case READ:
             return forPeer(hub, peer, request, ws);
           case FILE:
             return fileForPeer(hub, request, ws, packed);
           case PUT:
-            return putForPeer(hub, peer, request, ws);
+            return putForPeer(hub, peer, request, ws, targetWs, outside);
           case CREATE:
           case CREATE_PRESET:
           case CREATE_SPEED:
@@ -533,7 +607,7 @@ export const AgentsLive = (control: Control) =>
           case CONFIGURE:
             return configureForPeer(hub, request, ws, peer);
           case PROJECTS_NAMES:
-            return projectNamesForPeer(hub, ws, typeof request?.check === "string" ? request.check : undefined);
+            return projectNamesForPeer(hub, ws, typeof request.check === "string" ? request.check : undefined);
           case THREAD_CLASSIFY:
             return classifyForPeer(hub, request, ws);
           case LIST:
@@ -541,34 +615,45 @@ export const AgentsLive = (control: Control) =>
           case NOTICE:
             return noticeForPeer(hub, peer, request, ws);
           default:
-            return fromPeer(hub, peer, request, ws);
+            return fromPeer(hub, peer, request, ws, targetWs, outside);
         }
       };
       // A station of the workspace asking for a session of another of its workspaces (`as`)
       // reaches what is shared with that one only.
-      const inbox = async (peer: string, request: any, workspace?: string) =>
-        typeof request?.as === "string" && workspace !== undefined && request.as !== workspace ? xshare.outside(peer, request, workspace) : local(peer, request, workspace ?? null);
+      const inbox = async (peer: string, rawRequest: unknown, workspace?: string) => {
+        const request = validateWirePeerRequest(rawRequest);
+        return typeof request.as === "string" && request.as !== "" && workspace !== undefined && request.as !== workspace
+          ? xshare.outside(peer, request, workspace)
+          : local(peer, request, workspace ?? null);
+      };
       remote.setInbox(inbox);
       // Chats shared with other workspaces, and theirs shared with this one: their stations are
       // asked and heard through it, for those chats only.
-      const shareIndex = new ChatShareIndexBuilder(store, previous, undefined, readerConfig);
+      const shareIndex = new ChatShareIndexBuilder(store, previous);
       yield* Effect.addFinalizer(() => Effect.promise(() => shareIndex.close()));
       const xshare = new ChatShares({
         data, store, cloud,
         prepareIndex: () => shareIndex.request(),
+        previousGone: previous,
+        previousExited: prior.exited,
         ask: (station, request) => remote.ask(station, request),
         link: (chat) => hub.link(chat) ?? null,
+        linkAt: (station, ws, chat) => hub.linkAt(station, ws, chat) ?? null,
         // As its messages are headed (sender: as the chat list calls it).
-        title: (chat) => {
-          try {
-            return sender(hub, chat)[0];
-          } catch {
-            return chat;
-          }
-        },
+        // (as the one chat its share gives is named: never its session's latest chat, which may not be shared)
+        title: (chat, thread) => sharedTitle(hub, chat, thread),
         touches: (request) => chatsTouched(hub, request),
-        inbox: (peer, request) => local(peer, request),
-        chatWs: (chat) => hub.wsOf(chat),
+        // A read of another workspace's station is answered as its workspace (`as`) reaches: the one chat a share
+        // gives (sessions/others.ts shareThreadOf), what xshare checked it may.
+        inbox: (peer, request, targetWs) => {
+          const r = request as Record<string, unknown>;
+          const reader = (r.method === READ || r.method === FILE) && typeof r.as === "string" && r.as !== "" ? r.as : null;
+          return local(peer, request, reader, targetWs ?? null, true);
+        },
+        chatWs: (chat) => {
+          const ws = store.sessionWs(chat);
+          return ws === undefined ? null : (ws ?? hub.wsOf(null));
+        },
       });
       hub.onPeer((station, request) => xshare.send(station, request, (r) => remote.ask(station, r)));
       hub.onOutsideChats((ws) => xshare.borrowed(ws));
@@ -705,7 +790,7 @@ export const AgentsLive = (control: Control) =>
       });
       parts.cardChoice("mcpServer", {
         may: (viewer, card, at) => mcpAsks.may(viewer, card, at),
-        chosen: (viewer, card, option, at) => mcpAsks.chosen(viewer, card, option, at),
+        chosen: (viewer, card, option, at, optionId) => mcpAsks.chosen(viewer, card, option, at, optionId),
       });
       parts.tools(mcpServerTools(mcpAsks));
       along.push({
@@ -719,7 +804,7 @@ export const AgentsLive = (control: Control) =>
       // that keeps tools back until its model searches for them is told which every turn needs (Claude Code).
       const mcp = new McpEndpoint(
         (token) => store.sessionKeyByToken(token) ?? undefined,
-        () => [...tools, ...(projectsOn() ? projectTools(hub) : []), ...parts.allTools(), ...managedMcp.exposed()],
+        () => [...tools, ...projectTools(hub), ...parts.allTools(), ...managedMcp.exposed()],
         (session) => (bound() && inItsWorkspace(session) ? undefined : UNBOUND_REFUSAL),
         (session) => {
           const row = store.getSession(session);
@@ -745,12 +830,12 @@ export const AgentsLive = (control: Control) =>
       let loginLost: ((lost: LoginLost) => void) | null = null;
       let loginBack: ((id: string) => void) | null = null;
       const accounts: Accounts = makeAccounts({
-        data, store, config, hub, reviewUndecided: () => startReview(hub), codex: () => codex as any, hermes: () => hermes, agy: () => agy, copilot: () => copilot, codebuddy: () => codebuddy, following: () => events.inUse() || hub.anyRunning(), checkOnStart: true,
+        data, store, config, hub, modelServers, readProfileHours: (req, signal) => readers.profileHours(req, signal), reviewUndecided: () => startReview(hub), codex: () => codex as any, hermes: () => hermes, agy: () => agy, copilot: () => copilot, kiro: () => kiro, codebuddy: () => codebuddy, following: () => events.inUse() || hub.anyRunning(), checkOnStart: true,
         workspaces: () => hub.workspaces(),
         claudeVersion: () => updates.get().find((v) => v.id === "claude")?.version ?? null,
         loginLost: (lost) => loginLost?.(lost),
         loginBack: (id) => loginBack?.(id),
-        shared: { status: (p, recheck, restricted) => sharing!.status(p, recheck === true, restricted), lendCodex: (p, rejected) => sharing!.lendCodex(p, rejected), lendAgy: (p, rejected) => sharing!.lendAgy(p, rejected), lendClaude: (p, rejected) => sharing!.lendClaude(p, rejected), quotaReset: (p, key) => sharing!.quotaReset(p.id, key), loginUpdated: (id) => { sharing?.loginUpdated(id); }, statusUpdated: (id) => { sharing?.statusUpdated(id); }, view: (p, ws) => sharing?.profileView(p, ws) ?? null, hostName },
+        shared: { status: (p, recheck, restricted) => sharing!.status(p, recheck === true, restricted), lendCodex: (p, rejected) => sharing!.lendCodex(p, rejected), lendAgy: (p, rejected) => sharing!.lendAgy(p, rejected), lendClaude: (p, rejected) => sharing!.lendClaude(p, rejected), isHostUnreachable: (p) => sharing?.isHostUnreachable(p) === true, quotaReset: (p, key) => sharing!.quotaReset(p.id, key), loginUpdated: (id) => { sharing?.loginUpdated(id); }, statusUpdated: (id) => { sharing?.statusUpdated(id); }, view: (p, ws) => sharing?.profileView(p, ws) ?? null, hostName },
       });
       read = () => accounts.settings();
       accounts.start();
@@ -772,10 +857,11 @@ export const AgentsLive = (control: Control) =>
         // In sandboxes no Codex here holds the refresh token: it is renewed here whenever it runs out.
         codexRenewRunning: async (id) => await codex.renewLogin(id),
         agyRenew: (home) => agyRenew(home),
-        status: async (id, recheck, restricted) => { const h = await accounts.lentHealth(id, recheck === true, restricted); return { check: h.check ?? null, quota: h.quota ?? null }; },
+        status: async (id, recheck, restricted) => { const h = await accounts.lentHealth(id, recheck === true, restricted); return { check: h.check ?? null, quota: h.quota ?? null, ...(h.quotaUnanswered === true ? { quotaUnanswered: true } : {}) }; },
         loginExpired: (id) => accounts.markLoginExpired(id),
+        borrowUnavailable: (id) => accounts.markBorrowUnavailable(id),
         changed: () => events.overviewSoon("sharing"),
-        recheck: () => accounts.recheckBorrowed(),
+        recheck: (host) => accounts.recheckBorrowed(host),
         profileAdded: (id) => accounts.sharedAdded(id),
         profileChanged: (id, reset) => accounts.sharedChanged(id, reset),
         quotaReset: (id) => accounts.sharedQuotaReset(id),
@@ -791,7 +877,6 @@ export const AgentsLive = (control: Control) =>
         accountProtection: (profileId) => hub.accounts.accountInProtection(profileId),
         localActiveForAccount: (accountKey) => hub.localActiveForAccount(accountKey),
         onSlotFreed: () => hub.drainCapQueue(),
-        readers: readerConfig,
       });
       hub.setSlotCoordinator(sharing);
       remote.setShares((peer, request, workspace) => sharing!.handle(peer, request, workspace));
@@ -803,19 +888,52 @@ export const AgentsLive = (control: Control) =>
         data, cloud,
         ask: (station, workspace, request) => remote.ask(station, { workspace, ...request }),
         agentHome: () => settings().agentHome,
-        readers: readerConfig,
         onProjectsChanged: (ws) => {
           events.projectsChanged(ws);
           hub.invalidateProjectsCache(ws);
         },
       });
       remote.setMemory((peer, request, workspace) => memorySync.handle(peer, request, workspace));
+      // (busy for a serverless station's sleep while a turn, a job or a screen's view runs: mesh/hub-sleep.ts)
+      const busy = () => hub.anyRunning() || jobs.runningCount() > 0 || screens.viewed();
+      meshSide.busy?.add(busy);
+      yield* Effect.addFinalizer(() => Effect.sync(() => void meshSide.busy?.delete(busy)));
+      // (through the hub where the station is connected to one: mesh/hub-sync.ts)
+      const useHub = (link: HubNow | null) => {
+        memorySync.useHub(link?.mirror ?? null, link?.carries);
+        remote.setConnectorDescription(link === null ? null : (workspace) => {
+          if (!link.client.carriesConnectors(workspace)) return {};
+          const profiles = hub.profilesIn(workspace);
+          return {
+            connectors: true,
+            models: modelsRun(profiles, null),
+            namedModels: modelsRun(profiles.map((p) => ({ ...p, models: p.named })), null).filter((c) => c.model !== null),
+          };
+        });
+        // (station_list: 1 RTT live fan-out for fresh load from all online hub stations; sleeping stations are reported
+        // without waking them, while offline/non-hub stations fall through to per-station ask / iroh fallback)
+        remote.setDescribedAll(link === null ? null : async (ws) => {
+          if (!link.client.connected() || !link.carries(ws)) return null;
+          const answers = await link.client.fanoutAsk(ws, { method: "describe", workspace: ws }, { timeoutMs: 2_000 });
+          const out = new Map<string, { ok: any } | { error: Error }>();
+          for (const [id, ans] of Object.entries(answers)) {
+            if ("ok" in ans && ans.ok != null) out.set(id, { ok: ans.ok });
+            else if ("code" in ans && ans.code === "sleeping") out.set(id, { error: new NoLink(ans.error || "station is sleeping") });
+          }
+          return out;
+        });
+      };
+      meshSide.hub?.listeners.add(useHub);
+      yield* Effect.addFinalizer(() => Effect.sync(() => void meshSide.hub?.listeners.delete(useHub)));
       // (its program, idle, let go when the station is short of memory)
       readers.onTrim(() => memorySync.trimIdle());
       memorySync.start();
+      useHub(meshSide.hub?.current ?? null);
       yield* Effect.addFinalizer(() => Effect.promise(() => memorySync.stop()));
       xshare.start();
-      const platformView = (viewer: Viewer, lang: Lang, round?: OverviewRound) => overview({ store, hub, cloud, config: () => config.raw(), accounts, updates, connectKinds, rootView: (p) => rootViewThrough(p, helperFiles), builtAt, mcpServers: () => managedMcp.view(), ...(grants ? { permissions: (v: Viewer) => permissionsView(grants, v) } : {}) }, viewer, lang, round);
+      // (the workspace's connect directory, once its connects are made: the overview's `connectDirectory`)
+      let directoryOf: (ws: string) => unknown[] = () => [];
+      const platformView = (viewer: Viewer, lang: Lang, round?: OverviewRound) => overview({ store, hub, cloud, config: () => config.raw(), accounts, updates, connectKinds, connectDirectory: (ws) => directoryOf(ws), rootView: (p) => rootViewThrough(p, helperFiles), builtAt, mcpServers: () => managedMcp.view(), ...(grants ? { permissions: (v: Viewer) => permissionsView(grants, v) } : {}) }, viewer, lang, round);
       // And the fields the station's parts add (parts.ts).
       const view = async (viewer: Viewer, lang: Lang, round?: OverviewRound) => ({ ...((await platformView(viewer, lang, round)) as object), ...(await parts.overviewOf(viewer, lang, round)) });
 
@@ -827,10 +945,10 @@ export const AgentsLive = (control: Control) =>
         state: async (key) => (JSON.parse(await readers.read("transcriptState", { key }, "zh")) as { states: TailState[] | null }).states,
         page: async (key, before, limit, brief) => JSON.parse(await readers.read("timeline", { key, before: String(before), limit: String(limit), lang: "zh", ...(brief ? { brief: "1" } : {}) }, "zh")),
       };
-      // And what a watched transcript gains as it is written (mb/src/reader/live.mbt `read_soon`): parsed by them, not here.
+      // And what a watched transcript gains as it is written (stillfail-pion `read_soon`): parsed by them, not here.
       hub.live.tailRead = async (runtime, state) => JSON.parse(await readers.read("tailRead", { runtime, state }, "zh", { told: true }));
       // Resolving a live session's older transcript files may take a while; keep it off the station's thread.
-      const liveLocator = new LiveLocator(data, (key) => store.getSession(key), () => hub.config().profiles, undefined, undefined, readerConfig);
+      const liveLocator = new LiveLocator(data, (key) => store.getSession(key), () => hub.config().profiles);
       hub.live.locateAsync = (key, signal) => liveLocator.locate(key, signal);
       readers.onTrim(() => liveLocator.trimIdle());
       yield* Effect.addFinalizer(() => Effect.promise(() => liveLocator.close()));
@@ -919,12 +1037,16 @@ export const AgentsLive = (control: Control) =>
       // What the overview shows changes: told on the event streams.
       let rowsSaid = rowsMadeWith(config.raw());
       const unlistenOverview = [
-        accounts.onChange(() => events.overviewSoon("accounts")),
+        accounts.onChange(() => {
+          events.overviewSoon("accounts");
+          meshSide.hub?.current?.describeChanged?.();
+        }),
         updates.changes(() => events.overviewSoon("updates")),
         // macOS's grants to still.fail Helper (the station's page shows them as they change).
         grants?.onChange(() => events.overviewChanged("grants")) ?? (() => {}),
         config.listen((raw) => {
           hub.profilesChanged();
+          meshSide.hub?.current?.describeChanged?.();
           void managedMcp.syncConfig();
           events.overviewSoon("config");
           // Every chat row told again only where what the chat list is made with changed (read/views.ts `configOf`):
@@ -1067,6 +1189,8 @@ export const AgentsLive = (control: Control) =>
       const partRoutes = () => parts.doorRoutes();
       let handing = false;
       // Taken up once the previous process is gone; then the door opens, and what was cut off resumes.
+      // (the connect directory's exchange as this station starts, once the workspace's connects are made: `connectsFence`)
+      let fenceOf: () => Promise<void> | null = () => null;
       const start = async () => {
         // The station made whole (its parts, which say what they do along: `along`), then the process before it gone.
         await Effect.runPromise(Effect.gen(function* () {
@@ -1074,14 +1198,19 @@ export const AgentsLive = (control: Control) =>
         }));
         await previous;
         control.taking();
+        await accounts.restoreKiroSignIns();
         mkdirSync(run, { recursive: true });
         writeFileSync(join(run, "hub.json"), JSON.stringify({ pid: process.pid }) + "\n");
         if (!inWorkspace) hub.hold("unbound");
+        // (a model server of before is taken up first: the sessions taken up on it are given its address)
+        await modelServers.takeUp();
         try {
           await hub.takeUp();
         } finally {
           takenUp.resolve();
         }
+        // Every session of before taken up: a model server none of them is on is kept warm from here, then ended.
+        modelServers.settled();
         // The launcher's socket; on its own, as the launcher's ports.rs would: the port config.json names; else the one
         // remembered (the agents left running know it), 4750 on the machine's own data directory, any free one.
         const named = config.raw()?.http?.port;
@@ -1117,6 +1246,8 @@ export const AgentsLive = (control: Control) =>
         // What was cut off is found while turns are still held (as `follow` does), so that releasing them starts each
         // session's once: its recovery, or what waits for it.
         try {
+          // (a connect another station took while this one was down let go first: connects/workspace.ts `fence`)
+          if (inWorkspace) await fenceOf();
           if (inWorkspace) for (const a of along) await a.taken?.();
         } finally {
           connectsReady.resolve();
@@ -1196,30 +1327,49 @@ export const AgentsLive = (control: Control) =>
       const upkeep = new Upkeep({
         data,
         clock: hub.clock,
-        runners: (now) => sweepRunners(data, now, (info) => hub.endOrphan(info, now)),
+        // (and the files of model servers' runners gone, kept apart, agents/model-servers.ts: none alive is ended here,
+        // its manager's alone to end)
+        runners: async (now) => [...(await sweepRunners(data, now, (info) => hub.endOrphan(info, now))), ...(await sweepRunners(data, now, undefined, modelRunnersDir(data)))],
         jobs: (now) => jobs.upkeep(now),
         remote: (now, disk) => remote.upkeep(now, disk),
         checkpoint: () => readers.checkpointHard(),
         orphans: store,
         clonesActive: () => hub.clones.hasActive(),
+        rawConfig: () => config.raw(),
       });
       upkeep.start();
+
+      const diskTierListeners = new Set<(tier: DiskTier) => void>();
+      const notifyDiskTier = (tier: DiskTier) => {
+        for (const fn of diskTierListeners) {
+          try {
+            fn(tier);
+          } catch (error) {
+            log.warn("hub", "disk tier listener failed", { error: (error as Error).message });
+          }
+        }
+      };
 
       // The disk of the station's data getting full: what is made again when asked for goes, then the mirrors of other
       // stations' tasks not in use; below low, runs a full pass across idle unarchived rebuildables, archived
       // workspaces, orphan UUID transcripts, and unreferenced shared clones (throttled to once per RELIEVE_FULL_EVERY_MS).
       const relieving = async () => {
         const free = () => diskFree(data).catch(() => Infinity);
-        let tier: "ok" | "soft" | "low" = "ok";
+        let tier: DiskTier = "ok";
         try {
           const now = hub.now();
           const disk = await diskOf(data).catch(() => null);
           tier = disk === null ? "ok" : diskTier(disk.free, disk.total);
+          notifyDiskTier(tier);
+          remote.setDiskTier(tier);
+          const low = disk === null ? DISK_LOW_BYTES : diskLow(disk.total);
           if (tier !== "ok") {
-            await upkeep.renewables(now);
+            await upkeep.renewables(now, tier);
+            if (tier === "low") {
+              await remote.relieve(now, low, { recentMs: MIRROR_LOW_RECENT_MS, evictRooms: true });
+            }
             await remote.relieve(now, disk === null ? DISK_LOW_BYTES : diskSoft(disk.total));
           }
-          const low = disk === null ? DISK_LOW_BYTES : diskLow(disk.total);
           await relieveLowDiskFull(hub, free, low);
         } catch (error) {
           log.warn("hub", "making room on the disk failed", { error: (error as Error).message });
@@ -1235,17 +1385,12 @@ export const AgentsLive = (control: Control) =>
       // not only the ones that end all_done from now on; and once after the start (the profiles' checks read by then).
       const reviewing = () => void reviewUndecided(hub).catch((error) => log.warn("hub", "reviewing done chats failed", { error: (error as Error).message }));
       let rule = hub.config().automaticDecisions.completion;
-      let maxConcurrentTurns = hub.config().maxConcurrentTurns;
       const unlistenRule = config.listen(() => {
         const cfg = hub.config();
         const now = cfg.automaticDecisions.completion;
         const changed = now.enabled && (!rule.enabled || now.model !== rule.model);
         rule = now;
         if (changed) reviewing();
-        if (cfg.maxConcurrentTurns !== maxConcurrentTurns) {
-          maxConcurrentTurns = cfg.maxConcurrentTurns;
-          hub.setMaxConcurrentTurns(maxConcurrentTurns);
-        }
         sharing?.localActiveChanged();
         hub.drainCapQueue();
       });
@@ -1266,28 +1411,48 @@ export const AgentsLive = (control: Control) =>
         Effect.promise(async () => {
           if (handing) return;
           handing = true;
+          hub.hold("drain");
+          const step = async <T>(name: string, f: () => Promise<T>): Promise<T> => {
+            const at = wall.now();
+            try {
+              return await f();
+            } finally {
+              const ms = wall.now() - at;
+              if (ms >= SLOW_SHUTDOWN_STEP_MS) log.warn("station", "handover shutdown step was slow", { step: name, ms });
+            }
+          };
           stopArchiving();
-          await postBlocks.close();
-          await workspaceActivity.close();
-          await sessionCounts.close();
-          await time.close();
-          await upkeep.close();
-          await sharing?.close();
-          await xshare.close();
+          await step("postBlocks", () => postBlocks.close());
+          await step("workspaceActivity", () => workspaceActivity.close());
+          await step("sessionCounts", () => sessionCounts.close());
+          await step("time", () => time.close());
+          await step("upkeep", () => upkeep.close());
+          await step("memorySync", () => memorySync.stop());
+          if (sharing) await step("sharing", () => sharing.close());
+          await step("xshare", () => xshare.close());
           unlistenRule();
           notifier.close();
-          await door?.close(30_000);
-          await managedMcp.close();
-          await forwards.close();
+          let doorClosed = false;
+          const closeDoor = async () => {
+            if (doorClosed) return;
+            doorClosed = true;
+            if (door) await step("door", () => door!.close(DOOR_CLOSE_MS));
+            await step("managedMcp", () => managedMcp.close());
+            await step("forwards", () => forwards.close());
+            await step("workload", () => host.flushWorkload());
+          };
           try {
-            await hub.handOver();
+            await step("handOver", () => hub.handOver(HANDOVER_SETTLE_MS, closeDoor));
           } catch (error) {
-            log.warn("hub", "sessions not handed over; they resume the usual way", { error: (error as Error).message });
-            await hub.shutdown();
+            log.warn("hub", "sessions not handed over; detaching runners for cold takeup", { error: (error as Error).message });
+            await closeDoor();
+            await step("hubAbandon", () => hub.abandonHandover());
           }
-          await jobs.shutdown();
-          await updates.close();
-          await accounts.close();
+          // (let go of, not ended: the sessions handed over are on them still, and the next station takes them up)
+          await step("modelServers", () => modelServers.close());
+          await step("jobs", () => jobs.shutdown());
+          await step("updates", () => updates.close());
+          await step("accounts", () => accounts.close());
           for (const stop of unlistenOverview) stop();
           if (existsSync(join(run, "hub.json"))) {
             try {
@@ -1296,9 +1461,13 @@ export const AgentsLive = (control: Control) =>
           }
         }),
       );
-      const self = Agents.of({ pageOf, pages, previousGone: previous, cardOutcomes, hub, jobs, remote, mcp, managedMcp, config, updates, accounts, sharing: sharing!, xshare, peers, forwards, overview: view, surfaces: (chats) => void surfaceChats.push(chats), connects: (more) => void moreConnects.push(more), receive: (connect, event) => receive(connect, event), route: (f) => void (receive = f), nameBook: (kind, book) => void nameBooks.set(kind, book), nameBooks, heldBy: (ws, kind, own) => connectHeld(ws, kind, own), connectHeld: (f) => void (connectHeld = f), connectKind: (kind, view) => void connectKinds.set(kind, view), connectKinds, retireConnects: null, connectsReady: connectsReady.promise, workspaceConnects: null, along: (a) => void along.push(a), taken: () => taken, bound, cloud, net, helperFiles, place: () => { const s = place(); return s ? { origin: s.origin, workspace: s.workspace, station: s.station, name: s.name } : null; } });
+      const self = Agents.of({ pageOf, pages, previousGone: previous, takenUp: takenUp.promise, cardOutcomes, hub, jobs, remote, mcp, managedMcp, config, updates, accounts, sharing: sharing!, memory: memorySync, xshare, peers, forwards, overview: view, surfaces: (chats) => void surfaceChats.push(chats), connects: (more) => void moreConnects.push(more), receive: (connect, event) => receive(connect, event), route: (f) => void (receive = f), nameBook: (kind, book) => void nameBooks.set(kind, book), nameBooks, heldBy: (ws, kind, own, hubOnly) => connectHeld(ws, kind, own, hubOnly), connectHeld: (f) => void (connectHeld = f), connectKind: (kind, view) => void connectKinds.set(kind, view), connectKinds, retireConnects: null, connectsReady: connectsReady.promise, workspaceConnects: null, connectsFence: null, feishuMoves: null, along: (a) => void along.push(a), taken: () => taken, bound, cloud, net, helperFiles, onDiskTier: (fn) => { diskTierListeners.add(fn); return () => void diskTierListeners.delete(fn); }, place: () => { const s = place(); return s ? { origin: s.origin, workspace: s.workspace, station: s.station, name: s.name } : null; } });
+      fenceOf = () => self.connectsFence;
+      directoryOf = (ws) => self.workspaceConnects?.directoryView(ws) ?? [];
       // The admin API asks for the agents' side as a request comes (services.ts AgentsSide); its routes are a part.
-      (yield* AgentsSide).current = self;
+      const agentsSide = yield* AgentsSide;
+      agentsSide.current = self;
+      if (agentsSide.keptSends) hub.attachKeptSends(agentsSide.keptSends.exportFn, agentsSide.keptSends.restoreFn);
       // And what the mesh asks of it (services.ts MeshSide).
       meshSide.outside = xshare;
       meshSide.forwarded = (port) => forwards.forwarded(port);

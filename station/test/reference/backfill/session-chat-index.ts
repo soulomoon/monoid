@@ -1,4 +1,4 @@
-// The steps src/store/session-chat-index.ts prepared its lookup by before the MoonBit program (station/mb src/cc) took
+// The steps src/store/session-chat-index.ts prepared its lookup by before the reader (stillfail-pion) took
 // them over, kept to compare the program with: the station has no step in TypeScript to fall back to. What it still
 // runs is src/store/session-chat-index.ts's.
 import type { DatabaseSync } from "node:sqlite";

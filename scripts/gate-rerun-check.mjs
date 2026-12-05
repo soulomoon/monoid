@@ -28,7 +28,7 @@ import { pathToFileURL } from "node:url";
 export const RAN_OUT_S = 285;
 /** The steps that only set a job up: the runner's own, the checkout, the caches and artifacts, the toolchains. */
 export const INFRA_STEP =
-  /^(Set up job|Complete job|Post |Checkout|Run actions\/(checkout|cache|upload-artifact|download-artifact|setup-node)|Run \.\/\.github\/actions\/(node|setup|apt|msvc|mbui-moonbit|natives))/;
+  /^(Set up job|Complete job|Post |Checkout|Run actions\/(checkout|cache|upload-artifact|download-artifact|setup-node)|Run \.\/\.github\/actions\/(node|setup|apt|msvc|(?:mbui-)?moonbit|natives))/;
 /** GitHub's or the network's failure, as a log says it. */
 export const INFRA_LOG = [
   /\b50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)\b/i,

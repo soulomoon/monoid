@@ -1,0 +1,127 @@
+import "base_codec"
+import "host_http"
+import "host_devices"
+import "host_mesh"
+import "sql_db"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+fn decode_device_spec(id : String, kind : station_devices::DeviceKind, body : base_codec::Json, pair : Option[ReadyDevicePair], has_credentials : Bool) -> Result[station_devices::DeviceSpec, String] {
+  let raw_model = match base_codec::json_get(body,"model") {
+    Some(Str(model)) => model
+    None | Some(Null) => match pair { Some(p) => p.model; None => "" }
+    _ => ""
+  }
+  let model = raw_model.trim()
+  let protocols = match pair {
+    Some(p) if p.protocols.length() > 0 => Some(p.protocols.to_array())
+    _ => match base_codec::json_get(body,"protocols") {
+      None => None
+      Some(Arr(items)) => {
+        let out : Array[String] = []
+        for item in items {
+          match item {
+            Str(p) => out.push(p)
+            _ => return Err("protocols must contain strings")
+          }
+        }
+        Some(out)
+      }
+      _ => return Err("protocols must be an array")
+    }
+  }
+  let paired = if pair.is_some() { Some(has_credentials) } else {
+    match base_codec::json_get(body,"paired") {
+      None => None
+      Some(Bool(paired)) => Some(paired)
+      _ => return Err("paired must be a boolean")
+    }
+  }
+  let baud = match base_codec::json_get(body,"baud") {
+    None | Some(Null) | Some(Str("")) => None
+    _ => match station_common::json_int64_field(body,"baud") {
+      Some(n) if n >= 50L && n <= 4000000L => Some(n.to_int())
+      _ => return Err("baud: 50 to 4000000")
+    }
+  }
+  let spec = station_devices::DeviceSpec::{
+    id,kind,baud,protocols,paired,model:if model == "" { None } else { Some(model) },
+    name:field(body,"name").trim(),target:field(body,"target").trim(),
+  }
+  match station_devices::device_refusal(spec) { None => Ok(spec); Some(e) => Err(e) }
+}
+
+fn attached_device_json(spec : station_devices::DeviceSpec, viewer : host_mesh::Viewer) -> base_codec::Json {
+  let fields = [
+    ("id",base_codec::json_str(spec.id)),("name",base_codec::json_str(spec.name)),
+    ("kind",base_codec::json_str(spec.kind.as_str())),("target",base_codec::json_str(spec.target)),
+  ]
+  match spec.baud { Some(b) => fields.push(("baud",base_codec::json_int(b))); None => () }
+  match spec.model { Some(m) => fields.push(("model",base_codec::json_str(m))); None => () }
+  match spec.protocols { Some(ps) => fields.push(("protocols",string_array(ps))); None => () }
+  match spec.paired { Some(p) => fields.push(("paired",base_codec::json_bool(p))); None => () }
+  fields.push(("ws",base_codec::json_str(viewer.workspace)))
+  fields.push(("owner",base_codec::json_str(viewer.sub)))
+  fields.push(("owner_email",base_codec::json_str(station_common::ascii_lower(viewer.email))))
+  fields.push(("owner_name",base_codec::json_str(viewer.name)))
+  fields.push(("at",base_codec::json_int64(remote_now()/1000L)))
+  base_codec::json_obj(fields)
+}
+
+fn Remoting::attach_device(self : Remoting, ask : host_mesh::MemberAsk) -> host_http::Reply {
+  let viewer = ask.viewer
+  let body = ask.json()
+  let kind = match station_devices::parse_device_kind(field(body,"kind")) {
+    Some(k) => k
+    None => return said(422,"kind: adb, tcp, serial, airplay or android_tv")
+  }
+  let pair_id = field(body,"pairId").trim()
+  let pair = if pair_id == "" { None } else {
+    match kind {
+      AirPlay | AndroidTv => match self.ready_device_pair(viewer.workspace,pair_id,kind.as_str()) {
+        Some(p) => Some(p)
+        None => return said(422,"invalid or incomplete pairing session (pairId)")
+      }
+      _ => None
+    }
+  }
+  let credentials = match pair {
+    Some(p) => match base_codec::json_parse(p.credentials) {
+      Ok(Obj(fields)) if fields.length() > 0 => Some(base_codec::json_obj(fields))
+      _ => None
+    }
+    None => None
+  }
+  let id = match station_sys::random_hex(8) { Ok(id) => id; Err(e) => return said(500,e) }
+  let spec = match decode_device_spec(id,kind,body,pair,credentials.is_some()) { Ok(s) => s; Err(e) => return said(422,e) }
+  let name = station_common::ascii_lower(spec.name)
+  let kept = attached_device_json(spec,viewer)
+  let mut saved = false
+  let result = self.db.tx_err(fn(db : sql_db::Db) -> Result[Unit,host_http::Reply] {
+    let rows = match registered_devices(db,viewer.workspace) { Ok(rows) => rows; Err(e) => return Err(said(500,e)) }
+    if rows.length() >= station_devices::DEVICES_MAX {
+      return Err(said(422,"a station holds "+station_devices::DEVICES_MAX.to_string()+" devices at most"))
+    }
+    for row in rows {
+      if station_common::ascii_lower(field(row,"name")) == name { return Err(said(422,"a device named "+spec.name+" is attached here already")) }
+    }
+    let params = [base_codec::json_str(id),base_codec::json_str(viewer.workspace),base_codec::json_str(base_codec::json_stringify(kept))]
+    if db.run("INSERT INTO devices (id,ws,body) VALUES (?1,?2,?3)",params) is Err(e) { return Err(said(500,e.message)) }
+    match credentials {
+      Some(credentials) => {
+        if host_devices::keep_device_credentials(self.data,viewer.workspace,id,credentials) is Err(e) { return Err(said(500,e)) }
+        saved = true
+      }
+      None => ()
+    }
+    Ok(())
+  },fn(e : sql_db::SqlError) -> host_http::Reply { said(500,e.message) })
+  if result is Err(e) {
+    if saved { let _ = station_sys::unlink_under_nofollow(self.data,host_devices::DEVICE_CREDENTIAL_DIR+"/"+id+".enc") }
+    return e
+  }
+  if pair.is_some() { self.forget_completed_pair(pair_id) }
+  self.tell_devices(viewer.workspace)
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("device",self.locate_device_row(kept))])))
+}

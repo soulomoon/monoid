@@ -906,3 +906,175 @@ test("a_station_this_core_finds_too_old_is_said_by_name_to_need_an_update", asyn
     s.core.close();
   }
 });
+
+test("a_chat_whose_station_is_updating_stages_and_sends_images_once_the_update_finishes", async () => {
+  const row7 = { id: "k1", session: "k1", thread: 7, title: "部署", agents: [], last: null, unread: false, mine: true, lastActiveAt: 1, connect: null, origin: null };
+  const updating = { ...overview, updates: [{ id: "station", name: "still.fail", installed: true, version: "0.1.1", latest: "0.1.2", newer: true, updatable: true, state: "updating" }] };
+  const s = await started({ ...base(), "GET /overview": updating, "GET /chats": [row7] });
+  const uploaded: Uint8Array[] = [];
+  const posted: { text: string; attachments: { path: string; name: string }[] }[] = [];
+  let n = 3;
+  (s.core.inner.stations.requests as unknown as { uploadName: () => Promise<null>; uploadPart: unknown }).uploadName = () => Promise.resolve(null);
+  (s.core.inner.stations.requests as unknown as { uploadPart: unknown }).uploadPart = (_addr: unknown, q: { name: string }, bytes: Uint8Array) => {
+    uploaded.push(new Uint8Array(bytes));
+    return Effect.succeed({ have: bytes.length, file: { name: q.name, path: `/u/${q.name}`, size: bytes.length } });
+  };
+  stationReplies(s.host, (req) => {
+    if (req.method !== "POST" || !req.url.endsWith("/threads/7/messages")) return undefined;
+    const body = JSON.parse(new TextDecoder().decode(req.body!));
+    posted.push({ text: body.text, attachments: body.attachments });
+    return { n: ++n };
+  });
+  try {
+    const values = new Map<number, unknown>();
+    subscribe(s.core, 1, 1, { topic: "chat", station: ST, thread: 7 });
+    subscribe(s.core, 1, 2, { topic: "composer", key: `${ST}:k1` });
+    await s.host.time.pass(1000, 250);
+    apply(s.host, values);
+    let down = true;
+    stationLater(s.host, (req) => (down && req.url.includes("/admin/api") ? Promise.reject(new HostError("连不上")) : undefined));
+    s.gate.stream = "fail";
+    s.end();
+    await s.host.time.pass(500, 250);
+    apply(s.host, values);
+    assert.equal((s.core.inner.stations.link(ST)?.state as { state?: string }).state, "reconnecting");
+    assert.equal((s.core.inner.stations.link(ST)?.state as { cause?: string }).cause, "updating");
+    // Adding an image while updating stages it locally with waits=true and does not attempt an upload.
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    call(s.core, 1, 10, "composer.add", {
+      key: `${ST}:k1`,
+      station: ST,
+      files: [{ id: "img1", name: "shot.png", size: bytes.length, blob: new Blob([bytes], { type: "image/png" }) }],
+    });
+    await s.host.time.pass(250, 50);
+    apply(s.host, values);
+    const comp = values.get(2) as { ready: boolean; uploading: boolean; files: { id: string; waits?: boolean; error?: string; done?: unknown }[] };
+    assert.equal(comp.ready, true);
+    assert.equal(comp.uploading, false);
+    assert.equal(comp.files.length, 1);
+    assert.equal(comp.files[0]!.waits, true);
+    assert.equal(comp.files[0]!.error, undefined);
+    assert.equal(uploaded.length, 0);
+    // Sending image-only while updating queues the message in the outbox without failing or dropping the image.
+    call(s.core, 1, 11, "composer.take", { key: `${ST}:k1` });
+    await s.host.time.pass(100, 50);
+    const taken = answers(s.host.takeEmitted(), 11)?.ok as { text: string; attachments: unknown[]; quotes: unknown[]; uploads: { id: string; name: string; size: number }[] };
+    assert.deepEqual(taken.uploads, [{ id: "img1", name: "shot.png", size: bytes.length }]);
+    call(s.core, 1, 12, "chat.send", { station: ST, thread: 7, text: taken.text, attachments: taken.attachments, quotes: taken.quotes, uploads: taken.uploads });
+    await s.host.time.pass(500, 250);
+    apply(s.host, values);
+    const chat = values.get(1) as Shown & { outbox: { state: string; waits?: string; held?: boolean; attachments?: { upload?: string }[] }[] };
+    assert.equal(chat.outbox.length, 1);
+    assert.equal(chat.outbox[0]!.state, "sending");
+    assert.equal(chat.outbox[0]!.waits, t("core-logic.looks.outbox.held"));
+    assert.equal(chat.outbox[0]!.held, true);
+    assert.equal(chat.outbox[0]!.attachments?.[0]?.upload, "img1");
+    assert.equal(uploaded.length, 0);
+    assert.equal(posted.length, 0);
+    // Once the station reconnects, the staged image uploads and the queued message is delivered.
+    down = false;
+    s.gate.stream = "open";
+    await reopens(s, 20 * 60_000);
+    await s.host.time.pass(2000, 250);
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual([...uploaded[0]!], [...bytes]);
+    assert.equal(posted.length, 1);
+    assert.deepEqual(posted[0]!.attachments, [{ name: "shot.png", path: "/u/shot.png", size: bytes.length }]);
+  } finally {
+    s.core.close();
+  }
+});
+
+test("a_chat_whose_station_is_offline_keeps_draft_images_waiting_and_uploads_them_when_back", async () => {
+  const row7 = { id: "k1", session: "k1", thread: 7, title: "部署", agents: [], last: null, unread: false, mine: true, lastActiveAt: 1, connect: null, origin: null };
+  const s = await started({ ...base(), "GET /chats": [row7] });
+  const uploaded: Uint8Array[] = [];
+  (s.core.inner.stations.requests as unknown as { uploadName: () => Promise<null>; uploadPart: unknown }).uploadName = () => Promise.resolve(null);
+  (s.core.inner.stations.requests as unknown as { uploadPart: unknown }).uploadPart = (_addr: unknown, q: { name: string }, bytes: Uint8Array) => {
+    uploaded.push(new Uint8Array(bytes));
+    return Effect.succeed({ have: bytes.length, file: { name: q.name, path: `/u/${q.name}`, size: bytes.length } });
+  };
+  try {
+    const values = new Map<number, unknown>();
+    subscribe(s.core, 1, 1, { topic: "composer", key: `${ST}:k1` });
+    const back = await takenDown(s);
+    await s.host.time.pass(500, 250);
+    apply(s.host, values);
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    call(s.core, 1, 10, "composer.add", {
+      key: `${ST}:k1`,
+      station: ST,
+      files: [{ id: "img2", name: "draft.png", size: bytes.length, blob: new Blob([bytes], { type: "image/png" }) }],
+    });
+    await s.host.time.pass(250, 50);
+    apply(s.host, values);
+    let comp = values.get(1) as { ready: boolean; uploading: boolean; files: { id: string; waits?: boolean; error?: string; done?: { path: string } }[] };
+    assert.equal(comp.ready, true);
+    assert.equal(comp.uploading, false);
+    assert.equal(comp.files[0]!.waits, true);
+    assert.equal(comp.files[0]!.error, undefined);
+    assert.equal(uploaded.length, 0);
+    // Reconnect: the waiting draft file starts uploading automatically without pressing retry.
+    back();
+    await reopens(s, 20 * 60_000);
+    await s.host.time.pass(2000, 250);
+    apply(s.host, values);
+    comp = values.get(1) as typeof comp;
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual([...uploaded[0]!], [...bytes]);
+    assert.equal(comp.files[0]!.waits, undefined);
+    assert.equal(comp.files[0]!.done?.path, "/u/draft.png");
+  } finally {
+    s.core.close();
+  }
+});
+
+test("an_in_flight_draft_upload_that_fails_when_the_station_goes_down_returns_to_waiting_and_uploads_when_back", async () => {
+  const row7 = { id: "k1", session: "k1", thread: 7, title: "部署", agents: [], last: null, unread: false, mine: true, lastActiveAt: 1, connect: null, origin: null };
+  const s = await started({ ...base(), "GET /chats": [row7] });
+  let firstGate: Deferred.Deferred<unknown, CoreError> | null = null;
+  const uploaded: Uint8Array[] = [];
+  (s.core.inner.stations.requests as unknown as { uploadName: () => Promise<null>; uploadPart: unknown }).uploadName = () => Promise.resolve(null);
+  (s.core.inner.stations.requests as unknown as { uploadPart: unknown }).uploadPart = (_addr: unknown, q: { name: string }, bytes: Uint8Array) => {
+    if (firstGate === null) {
+      firstGate = Deferred.makeUnsafe<unknown, CoreError>();
+      return Deferred.await(firstGate);
+    }
+    uploaded.push(new Uint8Array(bytes));
+    return Effect.succeed({ have: bytes.length, file: { name: q.name, path: `/u/${q.name}`, size: bytes.length } });
+  };
+  try {
+    const values = new Map<number, unknown>();
+    subscribe(s.core, 1, 1, { topic: "composer", key: `${ST}:k1` });
+    await s.host.time.pass(1000, 250);
+    apply(s.host, values);
+    const bytes = new Uint8Array([9, 8, 7]);
+    call(s.core, 1, 10, "composer.add", {
+      key: `${ST}:k1`,
+      station: ST,
+      files: [{ id: "img3", name: "mid.png", size: bytes.length, blob: new Blob([bytes], { type: "image/png" }) }],
+    });
+    await s.host.time.pass(250, 50);
+    apply(s.host, values);
+    assert.notEqual(firstGate, null, "upload started while online");
+    const back = await takenDown(s);
+    Deferred.doneUnsafe(firstGate!, Effect.fail(new CoreError("mesh", "connection lost")));
+    await s.host.time.pass(500, 250);
+    apply(s.host, values);
+    let comp = values.get(1) as { ready: boolean; files: { id: string; waits?: boolean; error?: string; done?: { path: string } }[] };
+    assert.equal(comp.ready, true);
+    assert.equal(comp.files[0]!.waits, true);
+    assert.equal(comp.files[0]!.error, undefined);
+    back();
+    await reopens(s, 20 * 60_000);
+    await s.host.time.pass(2000, 250);
+    apply(s.host, values);
+    comp = values.get(1) as typeof comp;
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual([...uploaded[0]!], [...bytes]);
+    assert.equal(comp.files[0]!.waits, undefined);
+    assert.equal(comp.files[0]!.done?.path, "/u/mid.png");
+  } finally {
+    s.core.close();
+  }
+});

@@ -1,0 +1,128 @@
+// Old md_kept rows have no source text. Follow each owner back to its log, a page per host turn.
+import "base_codec"
+import "sql"
+import "store"
+
+struct MdUpgrade {
+  mut due : Int64
+  mut station : String
+  mut owner : String
+  mut before : Option[Int64]
+  mut started : Bool
+}
+
+pub fn ClientCore::start_md_upgrade(self : ClientCore) -> Unit {
+  if !self.db.is_read_only() {
+    self.md_ahead.upgrade = Some(MdUpgrade::{ due: self.rt.now() + 3000L, station: "", owner: "", before: None, started: false })
+  }
+}
+
+fn md_sources(value : base_codec::Json, texts : Array[String]) -> Unit {
+  match value {
+    base_codec::Json::Arr(values) => { for child in values { md_sources(child, texts) } }
+    base_codec::Json::Obj(fields) => {
+      for field in fields {
+        let (name, child) = field
+        match child {
+          base_codec::Json::Str(text) =>
+          if text != "" && (name == "text" || name == "result" || name == "more" || name == "words") { texts.push(text) }
+          _ => md_sources(child, texts)
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn ClientCore::upgrade_md_page(self : ClientCore, scan : MdUpgrade, rows : Array[Array[base_codec::Json]]) -> Unit {
+  let current = self.md_store_for(scan.station)
+  let sources : Map[String, String] = Map::new()
+  let candidates : Array[String] = []
+  for row in rows {
+    scan.before = Some(sql::col_int64(row, 0))
+    match base_codec::json_parse(sql::col_text(row, 1)) {
+      base_codec::JsonParseResult::Ok(record) => {
+        let texts : Array[String] = []
+        md_sources(record, texts)
+        for text in texts {
+          let key = store::md_key(text)
+          if !sources.contains(key) {
+            sources.set(key, text)
+            candidates.push(key)
+            for old in store::older_md_keys(key) { candidates.push(old) }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let kept = current.has_many(candidates)
+  for key in sources.keys() {
+    if kept.contains(key) { continue }
+    for old in store::older_md_keys(key) {
+      if kept.contains(old) {
+        let id = scan.station + "\u{01}" + key
+        self.md_ahead.replaced.set(id, old)
+        self.md_ahead.enqueue(MdAheadItem::{ station: scan.station, of_: scan.owner, text: sources.get(key).unwrap_or(""), key })
+        break
+      }
+    }
+  }
+}
+
+/// Advance only after the open page has been emitted and its outstanding refreshes have run.
+pub fn ClientCore::md_upgrade_turn(self : ClientCore) -> Option[Int64] {
+  let scan = match self.md_ahead.upgrade { Some(s) => s; None => return None }
+  if self.rt.now() < scan.due { return Some(scan.due - self.rt.now()) }
+  let reading = store::md_reading()
+  if !scan.started {
+    scan.started = true
+    match store::get_meta(self.db, "md_reading_ahead") {
+      sql::SqlResult::Ok(v) if v != Some(reading.to_string()) => ()
+      _ => { self.md_ahead.upgrade = None; return None }
+    }
+  }
+  let older = "CAST(substr(key, 1, instr(key, '.') - 1) AS INTEGER) < ?"
+  if scan.before.is_none() {
+    match self.db.all("SELECT station, of FROM md_kept WHERE (station, of) > (?, ?) AND " + older +
+      " GROUP BY station, of ORDER BY station, of LIMIT 1", params=[base_codec::json_str(scan.station), base_codec::json_str(scan.owner), base_codec::json_int(reading)]) {
+      sql::SqlResult::Ok(rows) if rows.length() > 0 => {
+        scan.station = sql::col_text(rows[0], 0)
+        scan.owner = sql::col_text(rows[0], 1)
+        scan.before = Some(9007199254740991L)
+      }
+      sql::SqlResult::Ok(_) => {
+        let _ = store::put_meta(self.db, "md_reading_ahead", reading.to_string())
+        self.md_ahead.upgrade = None
+        return None
+      }
+      _ => { self.md_ahead.upgrade = None; return None }
+    }
+  }
+  let st = base_codec::json_str(scan.station)
+  match self.db.all("SELECT 1 FROM md_kept WHERE station = ? AND of = ? AND " + older + " LIMIT 1",
+    params=[st, base_codec::json_str(scan.owner), base_codec::json_int(reading)]) {
+    sql::SqlResult::Ok(rows) => if rows.length() == 0 { scan.before = None; return Some(0L) }
+    _ => { self.md_ahead.upgrade = None; return None }
+  }
+  let (query, id) = if scan.owner.starts_with("t:") {
+    let n = match base_codec::parse_int64_str(scan.owner.slice(2, scan.owner.length())) {
+      Some(v) => v
+      None => { scan.before = None; return Some(0L) }
+    }
+    ("SELECT n, json FROM entry WHERE station = ? AND thread = ? AND n < ? ORDER BY n DESC LIMIT 50", base_codec::json_int64(n))
+  } else if scan.owner.starts_with("s:") {
+    ("SELECT i, json FROM transcript WHERE station = ? AND session = ? AND i < ? ORDER BY i DESC LIMIT 50", base_codec::json_str(scan.owner.slice(2, scan.owner.length())))
+  } else {
+    scan.before = None
+    return Some(0L)
+  }
+  match self.db.all(query, params=[st, id, base_codec::json_int64(scan.before.unwrap_or(0L))]) {
+    sql::SqlResult::Ok(rows) => {
+      self.upgrade_md_page(scan, rows)
+      if rows.length() < 50 { scan.before = None }
+    }
+    _ => { self.md_ahead.upgrade = None; return None }
+  }
+  Some(0L)
+}

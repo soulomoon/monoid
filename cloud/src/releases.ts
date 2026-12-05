@@ -16,7 +16,7 @@ type Range = { start: number; end: number };
 const MAX_READS = 40;
 
 /** A file named by its version (a build's zip or installer and its blockmap, raw form and deltas, an apk and its deltas, a Linux build's deltas, a Node, a module's package, a face's, the site's film) or by its content (the station's archives kept under their own names, their deltas) never changes; the rest do (the feeds, the station's). */
-export const VERSIONED = /^fonts\/|-[0-9.]+-(arm64-mac\.zip|x64-win\.exe)(\.blockmap|\.raw\.zst|\.from-[0-9]+\.delta)?$|^desktop\/web\/stillfail-beta-web-[0-9.]+\.tar\.gz$|-[0-9]+\.apk(\.from-[0-9]+\.delta)?$|^linux\/stillfail-mbui-[0-9]+-(x64|arm64)-linux\.tar\.gz\.from-[0-9]+\.delta$|^station\/archive\/(stable|beta)\/[0-9]+-[0-9a-f]{64}-|^node\/node-v[0-9.]+-[a-z0-9-]+\.tar\.gz(\.sha256)?$|^modules\/[a-z][a-z0-9]*\/[a-z][a-z0-9]*-0\.1\.[0-9]+(-[a-z0-9-]+)?\.tar\.gz$|^site\/film-[a-z]+-[0-9]+\.mp4$/;
+export const VERSIONED = /^fonts\/|-[0-9.]+-(arm64-mac\.zip|(x64|arm64)-win\.exe)(\.blockmap|\.raw\.zst|\.from-[0-9]+\.delta)?$|^desktop\/web\/stillfail-beta-web-[0-9.]+\.tar\.gz$|-[0-9]+\.apk(\.from-[0-9]+\.delta)?$|^linux\/stillfail-mbui-[0-9]+-(x64|arm64)-linux\.tar\.gz\.from-[0-9]+\.delta$|^station\/archive\/(stable|beta)\/[0-9]+-[0-9a-f]{64}-|^node\/node-v[0-9.]+-[a-z0-9-]+\.(tar\.gz|zip)(\.sha256)?$|^modules\/[a-z][a-z0-9]*\/[a-z][a-z0-9]*-0\.1\.[0-9]+(-[a-z0-9-]+)?\.tar\.gz$|^site\/film-[a-z]+-[0-9]+\.mp4$/;
 
 /** What the response of another cloud's releases (RELEASES_UPSTREAM) says that is passed on. */
 const PASSED = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "cache-control"];
@@ -247,6 +247,10 @@ const FEEDS: Record<string, string> = {
   "win-mbui": "win/mbui/latest.json",
   "linux-mbui": "linux/mbui/latest.json",
   "linux-arm64-mbui": "linux-arm64/mbui/latest.json",
+  // Windows on ARM64's (scripts/release.sh desktop-win-arm64, preview.yml's windows-arm64), as x64's above
+  "win-arm64": "win-arm64/latest.json",
+  "win-arm64-beta": "win-arm64/beta/latest.json",
+  "win-arm64-mbui": "win-arm64/mbui/latest.json",
 };
 
 /**

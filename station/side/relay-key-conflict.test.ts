@@ -4,7 +4,7 @@
 // endpoint's relay status says it (zzj3720/iroh `RelayStatus::same_endpoint_id_connected`), the mesh says it
 // (`relayConflict`), the station writes it to health.json and `stillfail status` reports it, until the other leaves and
 // the relay says the connection is healthy again. On the real iroh-relay (n0's, scripts/native.ts `iroh-relay`), the
-// addon and the MoonBit front: real processes and time, the side run's. It loads and runs on code from before this (its
+// addon and the reader's front: real processes and time, the side run's. It loads and runs on code from before this (its
 // waits bounded, `withRelays` taken where there is one), so there it fails on what status says, not on a missing name.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -20,14 +20,14 @@ import * as native from "../src/mesh/native.ts";
 import type { Endpoint, Mesh } from "../src/mesh/native.ts";
 import { writeHealth } from "../src/ops/health.ts";
 import { wall } from "../src/ops/fibers.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 
 // Never skipped: `test:side` brings both (native.ts `iroh-relay`, `reader`); one not there is a failure, not a pass.
 const RELAY_BIN = process.env.STILLFAIL_RELAY_BIN;
-const reader = mbReaderBinary();
+const reader = pionBinary();
 const needs = () => {
   assert.ok(RELAY_BIN && existsSync(RELAY_BIN), "no iroh-relay here (STILLFAIL_RELAY_BIN: node ../scripts/native.ts run … iroh-relay)");
-  assert.ok(reader !== null, "the MoonBit program is not built here (station/mb/build.sh)");
+  assert.ok(reader !== null, "stillfail-pion is not built here (pion/station/scripts/build.sh)");
 };
 const ALPN = Buffer.from("stillfail/test/1");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -121,7 +121,7 @@ test("the addon's endpoint held inactive by the relay for another on its key is 
   await twoOnOneKey(t, watched(loadMesh()));
 });
 
-test("so is the MoonBit front's, as the station has it", async (t) => {
+test("so is the mesh front's, as the station has it", async (t) => {
   needs();
   const dir = mkdtempSync(join(tmpdir(), "relay-conflict-front-"));
   const socket = join(dir, "front.sock");
@@ -140,7 +140,7 @@ test("so is the MoonBit front's, as the station has it", async (t) => {
 // Two Nodes binding a fresh front at once (FB-36: a handover's new Node and the old Node's link made again) bind one
 // endpoint of the key, never two: with two, the one the front kept was later held inactive by the relay for the other,
 // left over, and every station this one dialed answered that other, so no dial of this station's came through.
-test("two Nodes binding a fresh MoonBit front at once leave one endpoint of the key on the relay, which dials and is dialed", async (t) => {
+test("two Nodes binding a fresh reader's front at once leave one endpoint of the key on the relay, which dials and is dialed", async (t) => {
   needs();
   const url = await relay(t);
   const data = stationData(t);

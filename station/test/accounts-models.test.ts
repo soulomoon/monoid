@@ -2,7 +2,7 @@
 // unchecked once.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { lineOf, newerOf, seesImages, VISION, uncheckOutdated } from "../src/accounts/models.ts";
+import { baseModelKey, lineOf, newerOf, seesImages, VISION, uncheckOutdated } from "../src/accounts/models.ts";
 import { modelKey } from "./reference/usage.ts";
 
 test("a model that reads images is known however it is spelled; one that was not checked is not", () => {
@@ -54,7 +54,7 @@ test("outdated models are unchecked once, each replaced by the newest of its lin
       { id: "b", home: "homes/b", models: ["gpt-6-sol", "gpt-6.1-sol", "gpt-5.6-terra", "gpt-6-astra"] },
       // Its check does not list a newer one (maybe not yet): left until one does.
       { id: "later", home: "homes/later", access: { kind: "subscription" }, models: ["claude-sonnet-4-6", "claude-opus-5-5"] },
-      // A subscription whose account no longer runs it: unchecked, unless it is all the profile has.
+      // A subscription whose tier does not run it now: kept named, for a plan back (sessions/config.ts leaves it unrun).
       { id: "gone", home: "homes/gone", access: { kind: "subscription" }, models: ["gpt-5.6-terra", "gpt-6.1-sol"] },
       { id: "only", home: "homes/only", access: { kind: "subscription" }, models: ["gpt-5.6-terra"] },
       // Another station's, changed there.
@@ -80,7 +80,7 @@ test("outdated models are unchecked once, each replaced by the newest of its lin
       ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
       ["gpt-6.1-sol", "gpt-5.6-terra", "gpt-6-astra"],
       ["claude-sonnet-4-6", "claude-opus-5-5"],
-      ["gpt-6.1-sol"],
+      ["gpt-5.6-terra", "gpt-6.1-sol"],
       ["gpt-5.6-terra"],
       ["claude-opus-5"],
       ["claude-opus-4-8"],
@@ -90,9 +90,28 @@ test("outdated models are unchecked once, each replaced by the newest of its lin
   assert.deepEqual(changes, [
     { profile: "a", removed: ["claude-opus-4-6", "claude-haiku-4-5-20251001", "claude-fable-5-1"], added: ["claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"] },
     { profile: "b", removed: ["gpt-6-sol"], added: [] },
-    { profile: "gone", removed: ["gpt-5.6-terra"], added: [] },
   ]);
   assert.equal(raw.profiles[0].model, "claude-fable-5-2");
   assert.deepEqual(raw.connects.map((c: any) => c.bind.model), ["claude-fable-5-2", "gpt-5.6-terra"]);
-  assert.deepEqual([...unchecked].sort(), ["claude-fable-5-1", "claude-haiku-4-5", "claude-opus-4-6", "gpt-5.6-terra", "gpt-6-sol"]);
+  assert.deepEqual([...unchecked].sort(), ["claude-fable-5-1", "claude-haiku-4-5", "claude-opus-4-6", "gpt-6-sol"]);
+});
+
+test("a model's base key leaves out its context, however it is spelled", () => {
+  assert.equal(baseModelKey("claude-opus-5-5[1m]"), "claude-opus-5-5");
+  assert.equal(baseModelKey("anthropic/claude-opus-5.5"), "claude-opus-5-5");
+  assert.equal(baseModelKey("gpt-6.2-astra"), "gpt-6.2-astra");
+});
+
+test("a subscription's mixed list and default survive Pro to Free and back", () => {
+  const raw: any = {
+    profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "subscription" }, model: "gpt-6.2-astra", models: ["gpt-6-luna", "gpt-6.2-astra"] }],
+    connects: [{ id: "s", bind: { runtime: "codex", model: "gpt-6.2-astra" } }],
+  };
+  const before = structuredClone(raw);
+  for (const tier of [["gpt-6-luna"], ["gpt-6-luna", "gpt-6.2-astra"]]) {
+    const { changes, unchecked } = uncheckOutdated(raw, () => tier, new Set());
+    assert.deepEqual(changes, []);
+    assert.deepEqual([...unchecked], []);
+    assert.deepEqual(raw, before);
+  }
 });

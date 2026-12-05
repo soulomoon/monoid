@@ -1,0 +1,396 @@
+// Wave B6c-1 tests for:
+// - `#10279` Hub `streams-v1` route gating (`hub_iroh_only`)
+// - `#10279` Hub `via == "hub"` disabling mesh `healthChange`, `replaced`, and 40s `STREAM_IDLE_MS`
+// - `stream-build.test.ts`: screen and preview streams carry `stillfail-build` (and `0.1.0` when unnumbered)
+// - `stream-span.test.ts`: event stream cancelled before opening records `stillfail.interrupted` span
+
+import "base_codec"
+import "effect"
+import "outbox"
+import "shell"
+import "sql"
+import "store"
+
+fn b6c1_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6c1_hub_stream_test failed: " + msg)
+  }
+}
+
+fn b6c1_make_db(rt : effect::Runtime, name : String) -> sql::Sql {
+  let sim = SimAccountDb::new(rt)
+  match sql::Sql::open(sim.sh, name) {
+    sql::SqlResult::Ok(db) => db
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+}
+
+test "b6c1 #10279-1: hub_iroh_only matches exact /lock, /lock/*, and /mesh/leaf* without false positives" {
+  // Exact /lock and /lock/* must stay mesh-only
+  b6c1_must(hub_iroh_only("/lock", []), "/lock is iroh-only")
+  b6c1_must(hub_iroh_only("/lock?after=3", []), "/lock?after=3 is iroh-only")
+  b6c1_must(hub_iroh_only("/lock/entries", []), "/lock/entries is iroh-only")
+  b6c1_must(hub_iroh_only("/admin/api/lock/devices", []), "/admin/api/lock/devices is iroh-only")
+  // Prefix collision like /locksmith must NOT be treated as /lock
+  b6c1_must(!hub_iroh_only("/locksmith", []), "/locksmith is NOT iroh-only")
+  b6c1_must(!hub_iroh_only("/admin/api/locksmith?x=1", []), "/admin/api/locksmith is NOT iroh-only")
+  // /mesh/leaf and /mesh/leaf/* must stay mesh-only
+  b6c1_must(hub_iroh_only("/mesh/leaf", []), "/mesh/leaf is iroh-only")
+  b6c1_must(hub_iroh_only("/mesh/leaf/status", []), "/mesh/leaf/status is iroh-only")
+  b6c1_must(hub_iroh_only("/admin/api/mesh/leaf?v=1", []), "/admin/api/mesh/leaf is iroh-only")
+  // Existing bulk/preview routes remain iroh-only
+  b6c1_must(hub_iroh_only("/drive/read?path=a", []), "/drive/read is iroh-only")
+  b6c1_must(hub_iroh_only("/drive/upload", []), "/drive/upload is iroh-only")
+  b6c1_must(hub_iroh_only("/preview/5180/live", []), "/preview/* is iroh-only")
+  // Normal API routes use Hub
+  b6c1_must(!hub_iroh_only("/events", []), "/events goes over hub")
+  b6c1_must(!hub_iroh_only("/chats?shared=1", []), "/chats goes over hub")
+}
+
+test "b6c1 #10279-2: via==hub disables STREAM_IDLE_MS, mesh healthChange, and mesh replaced" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-hub-1")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let open_count : Array[Int] = [0]
+  let health_watchers : Array[Int] = [0]
+  let serving_uid : Array[Int] = [10]
+  let push_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let dummy_tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _on_chunk, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+  }
+  let hub_ev_stream = StationEventStream::{
+    open_k: fn(_p, _h, _oh, _oc, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    open_live_k: Some(fn(_p, _h, on_headers, on_chunk, on_live, _k) -> Unit {
+      open_count[0] = open_count[0] + 1
+      on_live()
+      on_headers([])
+      push_chunk[0] = Some(on_chunk)
+      on_chunk("event: workload\ndata: {}\n\n".to_bytes())
+    }),
+  }
+  let ev = StationEvents::new("ws", "ws/st1", db, ob, dummy_tr)
+  ev.set_event_stream(Some(hub_ev_stream))
+  ev.set_serving_link_getter(Some(fn() -> (Int, Int64) { (serving_uid[0], 1L) }))
+  ev.set_mesh_health_watcher(fn(_up : Bool, _k : (effect::Exit[Bool]) -> Unit) -> Unit {
+    health_watchers[0] = health_watchers[0] + 1
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 1, "hub stream opened once")
+  b6c1_must(health_watchers[0] == 0, "mesh healthChange NOT started when via==hub")
+  // Advance past 3x STREAM_IDLE_MS (120s): hub stream must NOT time out or reconnect
+  rt.advance(STREAM_IDLE_MS * 3)
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 1, "STREAM_IDLE_MS disabled when via==hub (no reconnect)")
+  // Change underlying mesh serving_link_uid and deliver another chunk: must NOT trigger replaced!
+  serving_uid[0] = 99
+  match push_chunk[0] {
+    Some(send) => send("event: workload\ndata: {}\n\n".to_bytes())
+    None => b6c1_must(false, "chunk sink missing")
+  }
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 1, "mesh replaced ignored when via==hub")
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 #10279-2 contrast: non-hub mesh stream runs healthChange, replaced, and STREAM_IDLE_MS" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-hub-2")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let open_count : Array[Int] = [0]
+  let health_cb : Array[Option[(effect::Exit[Bool]) -> Unit]] = [None]
+  let serving_uid : Array[Int] = [10]
+  let push_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let dummy_tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _on_chunk, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+  }
+  let mesh_ev_stream = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(_p, _h, on_headers, on_chunk, _k) -> Unit {
+      open_count[0] = open_count[0] + 1
+      on_headers([])
+      push_chunk[0] = Some(on_chunk)
+      on_chunk("event: workload\ndata: {}\n\n".to_bytes())
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/st2", db, ob, dummy_tr)
+  ev.set_event_stream(Some(mesh_ev_stream))
+  ev.set_serving_link_getter(Some(fn() -> (Int, Int64) { (serving_uid[0], 1L) }))
+  ev.set_mesh_health_watcher(fn(_up : Bool, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+    health_cb[0] = Some(k)
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 1, "mesh stream opened once")
+  b6c1_must(health_cb[0].is_some(), "mesh healthChange watcher started on mesh stream")
+  // Mesh health goes down -> link transitions to reconnecting
+  match health_cb[0] {
+    Some(cb) => cb(effect::Exit::Succeeded(false))
+    None => ()
+  }
+  let _ = rt.run_ready()
+  let link_st = match ev.link_said() { Some(l) => l.state; None => "" }
+  b6c1_must(link_st == "reconnecting", "health down -> reconnecting, got " + link_st)
+  // Mesh link replaced -> chunk aborts and reconnects immediately
+  serving_uid[0] = 20
+  match push_chunk[0] {
+    Some(send) => send("event: workload\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 2, "mesh replaced triggers immediate reconnect")
+  // Advance past STREAM_IDLE_MS + POST_FREEZE_IDLE_MS + reconnect backoff -> mesh stream drops and reconnects
+  rt.advance(STREAM_IDLE_MS + POST_FREEZE_IDLE_MS + 5000)
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] >= 3, "STREAM_IDLE_MS drops silent mesh stream, count=" + open_count[0].to_string())
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 stream-build: screen and preview streams send stillfail-build (and 0.1.0 when unnumbered)" {
+  for build in ["0.1.8190", ""] {
+    let expected = if build.length() > 0 { build } else { "0.1.0" }
+    let own = BuildSaid::new()
+    own.build = build
+    let seen_paths : Array[String] = []
+    let seen_headers : Array[Array[(String, String)]] = []
+    let base_streams = StationStreams::{
+      read_k: fn(_m, path, headers, _b, on_head, _on_piece, k) -> Unit {
+        seen_paths.push(path)
+        seen_headers.push(headers)
+        on_head(200, [])
+        k(effect::Exit::Succeeded(()))
+      },
+      duplex_k: Some(fn(_m, path, headers, _more, k) -> Unit {
+        seen_paths.push(path)
+        seen_headers.push(headers)
+        k(effect::Exit::Succeeded(StationDuplex::{
+          status: 101,
+          headers: [],
+          take_k: fn(tk) -> Unit { tk(effect::Exit::Succeeded(None)) },
+          write_k: fn(_b, wk) -> Unit { wk(effect::Exit::Succeeded(())) },
+          close: fn() -> Unit {},
+        }))
+      }),
+      screen_k: Some(fn(path, headers, _peek, _ask, k) -> Unit {
+        seen_paths.push(path)
+        seen_headers.push(headers)
+        k(effect::Exit::Succeeded(ScreenSocket::{
+          d: StationDuplex::{
+            status: 200,
+            headers: [],
+            take_k: fn(tk) -> Unit { tk(effect::Exit::Succeeded(None)) },
+            write_k: fn(_b, wk) -> Unit { wk(effect::Exit::Succeeded(())) },
+            close: fn() -> Unit {},
+          },
+          tap_k: None,
+          datagrams: false,
+          replaced_k: None,
+          link: None,
+        }))
+      }),
+    }
+    let wrapped = base_streams.with_build(own)
+    match wrapped.screen_k {
+      Some(sk) => sk("/screens/browser%3AT1/view", [("stillfail-lang", "zh")], false, fn(_o, _d) -> base_codec::Json { base_codec::json_obj([]) }, fn(_) -> Unit {})
+      None => b6c1_must(false, "screen_k missing")
+    }
+    match wrapped.duplex_k {
+      Some(dk) => dk("GET", "/preview/5180/live", [("sec-websocket-protocol", "test"), ("stillfail-lang", "zh")], [], fn(_) -> Unit {})
+      None => b6c1_must(false, "duplex_k missing")
+    }
+    b6c1_must(seen_paths.length() == 2, "both screen and preview streams invoked")
+    b6c1_must(seen_paths[0] == "/screens/browser%3AT1/view", "screen path matches")
+    b6c1_must(seen_paths[1] == "/preview/5180/live", "preview path matches")
+    for i in 0..<seen_headers.length() {
+      let mut found_build = ""
+      for pair in seen_headers[i] {
+        if pair.0 == BUILD_HEADER {
+          found_build = pair.1
+        }
+      }
+      b6c1_must(found_build == expected, "expected stillfail-build=" + expected + ", got " + found_build)
+    }
+  }
+}
+
+test "b6c1 stream-span: event stream cancelled before opening records stillfail.interrupted span" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-span-1")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let spans : Array[StreamSpanRecord] = []
+  let asked : Array[String] = []
+  // Stream that never opens (hangs before headers/chunks)
+  let hanging_tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(path, _h, _oc, _k) -> Unit {
+      asked.push(admin_api_path(path))
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/st3", db, ob, hanging_tr)
+  ev.set_on_stream_span(fn(rec : StreamSpanRecord) -> Unit { spans.push(rec) })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  b6c1_must(asked.length() == 1 && asked[0].starts_with("/admin/api/events"), "asked /admin/api/events, got " + asked[0])
+  b6c1_must(spans.length() == 0, "span not ended while still opening")
+  // Cancel before opening
+  ev.stop()
+  let _ = rt.run_ready()
+  b6c1_must(spans.length() == 1, "exactly 1 span recorded on cancel before open")
+  b6c1_must(spans[0].name.starts_with("GET /admin/api/events"), "span name matches GET /admin/api/events, got " + spans[0].name)
+  b6c1_must(spans[0].status_code == 2, "span status is failed (2)")
+  b6c1_must(spans[0].interrupted, "stillfail.interrupted == true")
+  b6c1_must(spans[0].stream, "stillfail.stream == true")
+}
+
+test "b6c1 #10279-2 lifecycle: expired old stream ending late does not kill new stream health watcher" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-hub-lifecycle")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let stream_chunks : Array[(Bytes) -> Unit] = []
+  let stream_dones : Array[(effect::Exit[Unit]) -> Unit] = []
+  let health_cbs : Array[(effect::Exit[Bool]) -> Unit] = []
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, on_chunk, k) -> Unit {
+      stream_chunks.push(on_chunk)
+      stream_dones.push(k)
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/st-life", db, ob, tr)
+  ev.set_mesh_health_watcher(fn(_was : Bool, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+    health_cbs.push(k)
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  // Open stream #1 -> starts health watcher #1
+  (stream_chunks[0])("event: ping\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  b6c1_must(health_cbs.length() == 1, "stream #1 started health watcher #1")
+  // Replace transport (bumps stream_epoch) and start stream #2
+  ev.set_transport(tr)
+  ev.start(rt)
+  let _ = rt.run_ready()
+  b6c1_must(stream_chunks.length() == 2, "stream #2 opened on new epoch")
+  (stream_chunks[1])("event: ping\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  b6c1_must(health_cbs.length() == 2, "stream #2 started health watcher #2")
+  // Now stream #1 completes late on the expired epoch!
+  (stream_dones[0])(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  // Health watcher #2 must STILL be alive and able to transition stream #2's link state!
+  b6c1_must(ev.woke.health_watch.is_some(), "stream #2 health watcher still registered after old stream ended")
+  (health_cbs[1])(effect::Exit::Succeeded(false))
+  let _ = rt.run_ready()
+  b6c1_must(ev.link.state == "reconnecting", "stream #2 health watcher still drove link state to reconnecting, got " + ev.link.state)
+  ev.stop()
+  let _ = rt.run_ready()
+}
+
+test "b6c1 stream-span core collector wiring: ClientCore wires stream span exporter automatically" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-core-span")
+  let hanging_tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _oc, _k) -> Unit {},
+  }
+  let core = ClientCore::new("ws", "ws/st-core-span", rt, db, hanging_tr, fn() -> Unit {})
+  let exported : Array[(String, StreamSpanRecord)] = []
+  core.set_stream_span_exporter(fn(st : String, rec : StreamSpanRecord) -> Unit {
+    exported.push((st, rec))
+  })
+  core.start()
+  let _ = rt.run_ready()
+  rt.advance(500)
+  let _ = rt.run_ready()
+  b6c1_must(exported.length() == 0, "no span emitted before stream opens or cancels")
+  core.stop()
+  let _ = rt.run_ready()
+  b6c1_must(exported.length() == 1, "ClientCore exported 1 interrupted span on stop before open")
+  b6c1_must(core.recorded_stream_spans().length() == 1, "ClientCore recorded 1 stream span")
+  b6c1_must(exported[0].0 == "ws/st-core-span", "exported station matches")
+  b6c1_must(exported[0].1.status_code == 2 && exported[0].1.interrupted && exported[0].1.stream, "span carries status=2, interrupted=true, stream=true")
+}
+
+test "b6c1 #10279-2 r4-review: live SSE data restores contact after mesh health says down without re-running on_connected" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "b6c1-hub-restore")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let open_count : Array[Int] = [0]
+  let conn_count : Array[Int] = [0]
+  let health_cb : Array[Option[(effect::Exit[Bool]) -> Unit]] = [None]
+  let serving_uid : Array[Int] = [10]
+  let push_chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let dummy_tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _on_chunk, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+  }
+  let mesh_ev_stream = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(_p, _h, on_headers, on_chunk, _k) -> Unit {
+      open_count[0] = open_count[0] + 1
+      on_headers([])
+      push_chunk[0] = Some(on_chunk)
+      on_chunk("event: workload\ndata: {}\n\n".to_bytes())
+    },
+  }
+  let ev = StationEvents::new("ws", "ws/st2", db, ob, dummy_tr)
+  ev.set_hooks(
+    fn(_b, _th, _n, _ck) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) },
+    fn(_b, _cid, _ck) -> sql::SqlResult[Unit] { sql::SqlResult::Ok(()) },
+    fn() -> Unit { conn_count[0] += 1 },
+    fn(_j) -> Unit {},
+  )
+  ev.set_event_stream(Some(mesh_ev_stream))
+  ev.set_serving_link_getter(Some(fn() -> (Int, Int64) { (serving_uid[0], 1L) }))
+  ev.set_mesh_health_watcher(fn(_up : Bool, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+    health_cb[0] = Some(k)
+  })
+  ev.start(rt)
+  let _ = rt.run_ready()
+  b6c1_must(open_count[0] == 1 && conn_count[0] == 1, "mesh stream opened and on_connected ran once")
+  match health_cb[0] {
+    Some(cb) => cb(effect::Exit::Succeeded(false))
+    None => b6c1_must(false, "health_cb missing")
+  }
+  let _ = rt.run_ready()
+  b6c1_must(ev.link.state == "reconnecting", "health down -> reconnecting")
+  match push_chunk[0] {
+    Some(send) => send("event: workload\ndata: {}\n\n".to_bytes())
+    None => panic("no stream")
+  }
+  let _ = rt.run_ready()
+  b6c1_must(ev.link.state == "online", "live SSE event restored link.state == online, got " + ev.link.state)
+  b6c1_must(conn_count[0] == 1, "on_connected NOT re-triggered on health recovery, got " + conn_count[0].to_string())
+  ev.stop()
+}
+
+test "b6c1 stream-span r4-review: open span ends on success headers before any payload" {
+  let rt = effect::Runtime::new()
+  let db = b6c1_make_db(rt, "r4-headers")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _chunk, _k) -> Unit {},
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(_p, _h, head, _chunk, _k) -> Unit { head([]) },
+  }
+  let ev = StationEvents::new("ws", "ws/s", db, ob, tr)
+  let spans : Array[StreamSpanRecord] = []
+  ev.set_on_stream_span(fn(r : StreamSpanRecord) -> Unit { spans.push(r) })
+  ev.set_event_stream(Some(es))
+  ev.start(rt)
+  let _ = rt.run_ready()
+  let count_at_headers = spans.length()
+  ev.stop()
+  let _ = rt.run_ready()
+  let state = if spans.length() == 0 { "none" } else { spans[0].status_code.to_string() }
+  b6c1_must(count_at_headers == 1 && state == "1", "expected 1 successful span at headers, got " + count_at_headers.to_string() + " then status " + state)
+}

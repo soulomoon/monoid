@@ -39,19 +39,21 @@ export type Call =
   | { kind: "profileFlow"; topic: Topic; action: string; patch: unknown }
   | { kind: "slackTokens"; topic: Topic; action: string; patch: unknown }
   | { kind: "clientError"; source: string; message: string }
-  | { kind: "clientMetric"; metricKind: "bar_switch" | "ui_hang_summary" | "first_page"; durationMs: number; attrs: Record<string, string | number | boolean> }
+  | { kind: "clientMetric"; metricKind: MetricKind; durationMs: number; attrs: Record<string, string | number | boolean> }
   | { kind: "clientReports"; on: boolean }
   | { kind: "clientShown"; page: string }
   | { kind: "clientNetwork"; cellular: boolean }
   | { kind: "clientSyncAuth" }
-  | { kind: "wake"; away: number; network: boolean; retry: boolean }
+  | { kind: "wake"; away: number; network: boolean; retry: boolean; station: string | null }
   | { kind: "authBegin"; redirectUri: string; returnTo: string; deviceName: string | null }
   | { kind: "authComplete"; query: string }
   | { kind: "authPassword"; email: string; password: string; deviceName: string | null }
   | { kind: "signOut"; account: string }
   | { kind: "deleteAccount"; account: string }
   | { kind: "op"; op: ops.Request }
-  | { kind: "profileModels"; op: ops.Request; id: string; models: unknown }
+  | { kind: "hubConnect"; op: ops.HubConnectOperation }
+  | { kind: "profileModels"; op: ops.Request; id: string; models?: unknown; disabledModels?: unknown }
+  | { kind: "profilesReorder"; scope: string; station: string | null; keys: string[] }
   | { kind: "chatArchive"; op: ops.Request; thread: number | null; session: string; archived: boolean }
   | { kind: "chatChange"; op: ops.Request; thread: number | null; session: string; title: string | null; pinned: boolean | null; keep: boolean | null; hidden: boolean | null; muted: boolean | null }
   | { kind: "widgetState"; op: ops.Request; key: string; path: string; state: unknown | undefined }
@@ -66,6 +68,8 @@ export type Call =
   | { kind: "decisionDismiss"; op: ops.Request; station: string; thread: number; seq: number }
   /// A chat's side-panel tabs changed (chat-tabs.ts): by the key they are kept under, the tab.
   | { kind: "chatTabs"; chat: string; action: "open" | "close" | "closeOthers" | "closeRight" | "move" | "reopen" | "front" | "clear" | "replace"; tab: string | null; auto: boolean; was?: string; to?: number }
+  /// Dismisses a chat's failed migration notice locally until a newer failure arrives.
+  | { kind: "chatDismissMoveFailed"; station: string; session: string; at: number }
   | { kind: "chatRetryIn"; station: string; session: string; id: string }
   | { kind: "chatDiscardIn"; station: string; session: string; id: string }
   | { kind: "chatRetry"; station: string; thread: number; id: string }
@@ -87,6 +91,8 @@ export type Call =
   | { kind: "chatBring"; station: string; thread: number }
   | { kind: "chatOutlineFind"; station: string; thread: number; query: string; bring: boolean }
   | { kind: "chatOutlineRows"; station: string; thread: number; seqs: number[] }
+  /// What the viewer said in a chat, for its composer's history (views.ts `saidMine`): before `before`, up to `ceiling`.
+  | { kind: "chatSaidMine"; station: string; thread: number; before: number | null; ceiling: number | null }
   | { kind: "historyOlder"; station: string; key: string }
   | { kind: "historyDetail"; station: string; key: string; from: number; to: number }
   | { kind: "stationMeasure"; station: string }
@@ -195,6 +201,8 @@ export type Call =
   | { kind: "lockPrompt"; name: string; params: Record<string, unknown> }
   /// The vault (views/vault.ts): `vault.<name>` on a workspace, with what it takes.
   | { kind: "vault"; name: string; workspace: string; params: Record<string, unknown> }
+  /// Third-party password manager (views/passwords.ts): `password.<name>` on a workspace.
+  | { kind: "password"; name: string; workspace: string; params: Record<string, unknown> }
   /// A workspace's ways changed from the app (views/ways-stations.ts): on its stations, else on still.fail cloud.
   | { kind: "ways"; name: "setRelays" | "setWay"; workspace: string; params: Record<string, unknown> }
   /// A station's name and mark changed from the app (views/station-marks.ts): on the station, else on still.fail cloud.
@@ -209,6 +217,10 @@ export type Call =
   | { kind: "boardDrafts"; workspace: string; drafts: unknown }
   /// How the person's agents are asked for progress, changed (views/progress.ts): `minutes`, `strength`, one or both.
   | { kind: "progress"; workspace: string; params: Record<string, unknown> }
+  /// Workspace-wide shared settings changed by an owner/admin (views/workspace-settings.ts).
+  | { kind: "workspaceSettings"; workspace: string; params: Record<string, unknown> }
+  /// The person's own Git commit identity carried across all workspaces' stations (views/git-identity.ts).
+  | { kind: "gitIdentity"; action: "setMine" | "clearMine" | "retry"; workspace: string; params: Record<string, unknown> }
   | { kind: "driveTransfer"; action: "start" | "cancel" | "retry"; params: Record<string, unknown> }
   /// A station's files as they are browsed (views/browse.ts): `drive.browse` and the rest of drive-browse.ts's CALLS,
   /// with what each takes.
@@ -250,6 +262,8 @@ export function callStation(call: Call): string | null {
     case "chatChange":
     case "widgetState":
       return opStation(call.op);
+    case "profilesReorder":
+      return call.station;
     case "choose": {
       const s = call.params.station;
       return typeof s === "string" ? s : null;
@@ -278,6 +292,8 @@ export function callStation(call: Call): string | null {
 /// Whether a call is one a person does and waits on.
 export function counts(call: Call, name: string): boolean {
   switch (call.kind) {
+    case "hubConnect":
+      return call.op.action !== "admin";
     case "decisionForm":
     case "policyForm":
     case "agentEnvForm":
@@ -289,6 +305,7 @@ export function counts(call: Call, name: string): boolean {
     case "slackTokens":
       return call.action === "verify";
     case "profileModels":
+    case "profilesReorder":
       return true;
     case "op":
       return call.op.method !== "GET" && !ops.QUIET_WRITES.includes(name);
@@ -332,6 +349,8 @@ export function counts(call: Call, name: string): boolean {
       return false;
     case "vault":
       return call.name !== "state" && call.name !== "lock" && call.name !== "open" && call.name !== "browseCandidates";
+    case "password":
+      return call.name !== "state" && call.name !== "lock" && call.name !== "signinFill";
     case "ways":
     case "stationMark":
     case "presets":
@@ -346,13 +365,21 @@ const S = "string" as const;
 const FILE_OPEN_PART = 4 * 1024 * 1024;
 
 /// The vault's calls (views/vault.ts).
-export const VAULT_CALLS = ["state", "lock", "setup", "create", "delete", "addDevice", "setMembers", "addMember", "removeMember", "requestJoin", "cancelJoin", "dismissJoin", "ask", "hidePrompt", "prompts", "putItem", "deleteItem", "open", "recover", "approve", "deny", "setLasts", "migrate", "oauthBegin", "oauthComplete", "browseCandidates"];
+export const VAULT_CALLS = ["state", "lock", "setup", "setupPreview", "acceptTofu", "rejectTofu", "revealPendingRecovery", "confirmRecovery", "create", "delete", "addDevice", "setMembers", "addMember", "removeMember", "requestJoin", "cancelJoin", "dismissJoin", "ask", "hidePrompt", "prompts", "putItem", "deleteItem", "open", "recover", "approve", "deny", "setLasts", "migrate", "oauthBegin", "oauthComplete", "browseCandidates"];
+
+/// Built-in password manager plugin calls (views/passwords.ts).
+export const PASSWORD_CALLS = ["state", "setEnabled", "connect", "unlock", "lock", "sync", "setSettings", "disconnect", "approve", "deny", "signinFill"];
 
 /// The workspace lock's calls (views/lock.ts).
-export const LOCK_CALLS = ["state", "open", "toggle", "dismiss", "pendingDismiss", "addStation", "joinStation", "renew", "removeDevice", "disable", "pair", "pairCode", "pairCancel", "handOver", "confirmSigner", "restartOwn", "forgetOwn"];
+export const LOCK_CALLS = ["state", "open", "toggle", "dismiss", "pendingDismiss", "addStation", "joinStation", "renew", "removeDevice", "disable", "switchToMonoid", "pair", "pairCode", "pairCancel", "handOver", "confirmSigner", "restartOwn", "forgetOwn", "adoptNewRoot"];
 
 /// The calls on a new device showing this one's code (views/pair.ts, `lockPrompts`).
 export const LOCK_PROMPT_CALLS = ["deny", "hide", "state"];
+
+/// What `client.metric` reports: a switch of the bar's place, the UI's hangs, the app's first page shown (and, where it
+/// was shown before what it shows was there, when that came: `first_page_ready`), a chat opened till its words show.
+const METRIC_KINDS = ["bar_switch", "ui_hang_summary", "first_page", "first_page_ready", "chat_open"] as const;
+export type MetricKind = (typeof METRIC_KINDS)[number];
 
 /// Strict allowlist of flat attributes accepted by `client.metric` (never user text, paths, or session IDs).
 const METRIC_ATTR_ALLOWLIST = new Set([
@@ -368,9 +395,22 @@ const METRIC_ATTR_ALLOWLIST = new Set([
   "stalls",
   "shown_s",
   "max_ms",
+  "frames",
+  "late",
+  "blocking",
+  "moved_over_8",
+  "moved_laid_over_8",
+  "gpu_dropped",
+  "gpu_max_ms",
+  "worst_page",
   "in_view_ms",
   "waited",
   "expired",
+  "cold_start",
+  "wait_core_ms",
+  "wait_ws_ms",
+  "waiting_seen",
+  "cancelled",
 ]);
 
 function form(name: string, params: unknown, prefix: string, actions: string[]): { topic: Topic; action: string; patch: unknown } | null {
@@ -457,6 +497,19 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     const p = read(params, [["workspace", S, "req"]]);
     return { kind: "progress", workspace: p.workspace as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
   }
+  if (name === "workspaceSettings.set") {
+    const p = read(params, [["workspace", S, "req"]]);
+    return { kind: "workspaceSettings", workspace: p.workspace as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
+  }
+  if (name === "gitIdentity.setMine" || name === "gitIdentity.clearMine" || name === "gitIdentity.retry") {
+    const p = read(params, [["workspace", S, "req"]]);
+    return {
+      kind: "gitIdentity",
+      action: name.slice("gitIdentity.".length) as "setMine" | "clearMine" | "retry",
+      workspace: p.workspace as string,
+      params: isObject(params) ? (params as Record<string, unknown>) : {},
+    };
+  }
   if (name === "board.drafts") {
     const p = read(params, [["workspace", S, "req"]]);
     return { kind: "boardDrafts", workspace: p.workspace as string, drafts: get(params, "drafts") };
@@ -504,6 +557,10 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     const p = read(params, [["workspace", S, "req"]]);
     return { kind: "vault", name: name.slice(6), workspace: p.workspace as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
   }
+  if (name.startsWith("password.") && PASSWORD_CALLS.includes(name.slice(9))) {
+    const p = read(params, [["workspace", S, "req"]]);
+    return { kind: "password", name: name.slice(9), workspace: p.workspace as string, params: isObject(params) ? (params as Record<string, unknown>) : {} };
+  }
   if (name.startsWith("lockPrompt.") && LOCK_PROMPT_CALLS.includes(name.slice(11))) {
     read(params, [["device", S, name === "lockPrompt.state" ? "opt" : "req"]]);
     return { kind: "lockPrompt", name: name.slice(11), params: isObject(params) ? (params as Record<string, unknown>) : {} };
@@ -549,7 +606,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ["attrs", "value", "opt"],
       ]);
       const metricKind = p.kind as string;
-      if (metricKind !== "bar_switch" && metricKind !== "ui_hang_summary" && metricKind !== "first_page") {
+      if (!(METRIC_KINDS as readonly string[]).includes(metricKind)) {
         throw CoreError.invalid(t("core-misc.params.invalid", { error: `invalid metric kind: ${metricKind}` }));
       }
       const durationMs = Number.isFinite(p.duration_ms as number) && (p.duration_ms as number) >= 0 ? (p.duration_ms as number) : 0;
@@ -562,7 +619,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
           else if (typeof v === "string") attrs[k] = [...v].slice(0, 64).join("");
         }
       }
-      return { kind: "clientMetric", metricKind: metricKind as "bar_switch" | "ui_hang_summary" | "first_page", durationMs, attrs };
+      return { kind: "clientMetric", metricKind: metricKind as MetricKind, durationMs, attrs };
     }
     // whether what people use is counted and sent from this device (use-counts.ts), as the app's settings say
     case "client.reports":
@@ -570,7 +627,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     // a page the app shows, by its kind alone (use-counts.ts)
     case "client.shown":
       return { kind: "clientShown", page: read(params, [["page", S, "req"]]).page as string };
-    // whether the device's default network is cellular (station/sync.ts `spare`)
+    // whether the device's default network is cellular (taken and let be: no transcript is read but those shown on any)
     case "client.network":
       return { kind: "clientNetwork", cellular: read(params, [["cellular", "bool", "req"]]).cellular as boolean };
     case "client.syncAuth":
@@ -580,8 +637,9 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ["away", "f64", "default"],
         ["network", "bool", "default"],
         ["retry", "bool", "default"],
+        ["station", S, "opt"],
       ]);
-      return { kind: "wake", away: p.away as number, network: p.network as boolean, retry: p.retry as boolean };
+      return { kind: "wake", away: p.away as number, network: p.network as boolean, retry: p.retry as boolean, station: (p.station as string | undefined) ?? null };
     }
     case "push.key":
       return { kind: "pushKey" };
@@ -717,6 +775,16 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ...(action === "move" ? { to: p.to as number } : {}),
       };
     }
+    case "chat.dismissMoveFailed": {
+      const p = read(params, [
+        ["station", S, "req"],
+        ["session", S, "req"],
+        ["at", "u64", "req"],
+      ]);
+      if (p.station === "") throw CoreError.invalid(t("core-misc.params.missing", { field: "station" }));
+      if (p.session === "") throw CoreError.invalid(t("core-misc.params.missing", { field: "session" }));
+      return { kind: "chatDismissMoveFailed", station: p.station as string, session: p.session as string, at: p.at as number };
+    }
     case "chat.retry":
     case "chat.discard": {
       const p = read(params, [
@@ -767,6 +835,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         ["mine", "bool", "default"],
         ["watching", "bool", "default"],
         ["hidden", "bool", "default"],
+        ["unread", "bool", "default"],
         ["project", S, "opt"],
         ["unclassified", "bool", "default"],
         ["tag", S, "opt"],
@@ -779,6 +848,7 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
         mine: p.mine,
         watching: p.watching,
         hidden: p.hidden,
+        ...(p.unread === true ? { unread: true } : {}),
         ...(p.project !== null ? { project: p.project } : {}),
         ...(p.unclassified === true ? { unclassified: true } : {}),
         ...(p.tag !== null ? { tag: p.tag } : {}),
@@ -835,6 +905,15 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
       const seqs = p.seqs as number[];
       if (seqs.length > OUTLINE_ROWS) throw CoreError.invalid(t("core-misc.params.invalid", { error: `invalid length ${seqs.length}, expected at most ${OUTLINE_ROWS} seqs` }));
       return { kind: "chatOutlineRows", station: p.station as string, thread: p.thread as number, seqs };
+    }
+    case "chat.said.mine": {
+      const p = read(params, [
+        ["station", S, "req"],
+        ["thread", "u64", "req"],
+        ["before", "u64", "opt"],
+        ["ceiling", "u64", "opt"],
+      ]);
+      return { kind: "chatSaidMine", station: p.station as string, thread: p.thread as number, before: p.before as number | null, ceiling: p.ceiling as number | null };
     }
     case "chat.bring": {
       const p = read(params, [
@@ -1406,12 +1485,29 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
       return { kind: "migrate", accounts: p.accounts === null ? null : p.accounts, device };
     }
   }
-  if (name === "profile.put" && get(get(params, "input"), "models") !== undefined) {
+  if (name === "profiles.reorder") {
+    const p = read(params, [
+      ["scope", S, "opt"],
+      ["station", S, "opt"],
+      ["keys", "strings", "req"],
+    ]);
+    const scope = p.scope as string | null;
+    const station = p.station as string | null;
+    if ((scope === null || scope === "") && (station === null || station === "")) {
+      throw CoreError.invalid(t("core-misc.params.missing_station"));
+    }
+    return { kind: "profilesReorder", scope: scope ?? "", station: station === "" ? null : station, keys: p.keys as string[] };
+  }
+  if (name === "profile.put" && (get(get(params, "input"), "models") !== undefined || get(get(params, "input"), "disabledModels") !== undefined)) {
     const op = ops.request(name, params)!;
     const models = get(get(params, "input"), "models");
-    if (!Array.isArray(models) || !models.every((m) => typeof m === "string")) throw CoreError.invalid(t("core-misc.params.bad_models"));
+    const disabledModels = get(get(params, "input"), "disabledModels");
+    if (models !== undefined && (!Array.isArray(models) || !models.every((m) => typeof m === "string"))) throw CoreError.invalid(t("core-misc.params.bad_models"));
+    if (disabledModels !== undefined && disabledModels !== null && (!Array.isArray(disabledModels) || !disabledModels.every((m) => typeof m === "string"))) {
+      throw CoreError.invalid(t("core-misc.params.bad_models"));
+    }
     const id = get(params, "id");
-    return { kind: "profileModels", op, id: typeof id === "string" ? id : "", models };
+    return { kind: "profileModels", op, id: typeof id === "string" ? id : "", models, disabledModels };
   }
   // What a visualization's widget kept, read (`state` undefined) or kept: kept on the device as well (station/calls.ts
   // widgetState).
@@ -1453,6 +1549,8 @@ export function parseCall(name: string, params: unknown, bytes?: Uint8Array): Ca
     };
   }
   const p = orEmpty(params);
+  const hub = ops.hubOperation(name, p);
+  if (hub !== null) return { kind: "hubConnect", op: hub };
   const adb = parseAdb(name, p);
   if (adb) return { kind: "adb", call: adb };
   const rig = parseRig(name, p);

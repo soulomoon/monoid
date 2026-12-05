@@ -1,5 +1,5 @@
 import { ulid } from "ulid";
-import { STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
+import { RIGS_PER_WORKSPACE, STATIONS_PER_WORKSPACE } from "../../../client/limits.ts";
 import { CODE_TTL_DAYS, isAdmin, newCode, normalizeCode } from "../admin";
 import { b64url, digest, nowSeconds } from "../auth";
 import type { AccountEvent, AddedView, AdminAuditEntry, AdminKeyView, AdminList, AdminPending, AdminUser, AdminWorkspace, Admission, InviteCodeView, RigView, Role, StationView } from "../types";
@@ -348,7 +348,8 @@ export class DirectoryAdmin {
       }
     });
     if (subs.length > 0) {
-      this.#host.changed(workspace, false);
+      this.#host.changed(workspace, false, [], null, "all", this.#db.peerWorkspaces(workspace).length > 0);
+      this.#host.notifyStationPeers(workspace);
       this.#host.tell(subs, LIST);
     }
     const { joined, added, already } = rest.length > 0 ? this.#host.addEmails(by, workspace, "owner", rest) : { joined: [], added: [], already: [] };
@@ -390,7 +391,7 @@ export class DirectoryAdmin {
     // As #plan has it, in the same read.
     const plan = (w: Row): Plan => w.sub === null ? "free" : isAdmin(this.#db.env, w.email as string, w.sub as string) ? "admin"
       : w.admitted === "code" || w.admitted === "granted" || (w.admitted === null && w.member) ? "standard" : "free";
-    return this.#db.rows(`SELECT w.id, w.name, w.created_at, w.max_members, w.max_stations, u.sub, u.email, u.name AS user_name, ${SHOWN_PICTURE} AS picture, u.admitted,
+    return this.#db.rows(`SELECT w.id, w.name, w.created_at, w.max_members, w.max_stations, w.hub_enabled, u.sub, u.email, u.name AS user_name, ${SHOWN_PICTURE} AS picture, u.admitted,
       EXISTS (SELECT 1 FROM members m WHERE m.sub = u.sub) AS member FROM workspaces w
       LEFT JOIN users u ON u.sub = w.created_by ORDER BY w.created_at DESC`).map((w) => ({
       id: w.id as string,
@@ -405,8 +406,10 @@ export class DirectoryAdmin {
       enrollable: w.max_members !== null && !(members.get(w.id as string) ?? []).some((m) => m.role === "owner"),
       // (none said with none, as before there were any)
       ...(rigs.has(w.id as string) ? { rigs: rigs.get(w.id as string)! } : {}),
-      // As #memberCap has it: its own, or its creator's plan's. Stations use the same cap for all workspaces.
+      hub_enabled: Boolean(w.hub_enabled),
+      // As #memberCap has it: its own, or its creator's plan's. Full stations and rigs each use a shared cap for all workspaces.
       station_seats: STATIONS_PER_WORKSPACE,
+      rig_seats: RIGS_PER_WORKSPACE,
       ...(w.max_members !== null && w.max_stations !== null
         ? { seats: w.max_members as number, plan: "enterprise" as const }
         : { seats: PLANS[plan(w)].members, plan: plan(w) }),

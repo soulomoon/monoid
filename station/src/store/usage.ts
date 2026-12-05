@@ -180,7 +180,8 @@ export const TAKEN_SINCE = `SELECT d.delivered_at AS at, CASE WHEN t.surface = ?
 /// whom it worked for: the last to begin by `from` (the first of all, for calls before them all) and those after it
 /// until `until`. A few rows, by the index on them: the usage counter asks at each part of a transcript it reads (every
 /// few seconds while agents work), and read whole, a long session's thousand turns were each read where they lie.
-/// A turn says whom it worked for as it began (store.ts startTurnFor). One from before turns said so is worked out: a
+/// A turn says whom it worked for as it began (store.ts startTurnFor), AUTOMATED_PERSON's where nothing a person said
+/// started it, kept as said. One from before turns said so is worked out: a
 /// turn that answered messages is for the first person whose message it took, in that message's thread; any other goes
 /// on with the work of the one before. What is still unknown is the session's: its creator, its own chat, its profile.
 export function usageTurns(db: DatabaseSync, session: string, from: number, until: number): UsageTurn[] {
@@ -273,6 +274,24 @@ export function usageOfSession(db: DatabaseSync, session: string): UsageGroup[] 
          FROM usage_totals WHERE session = ?1 AND calls > 0 ORDER BY runtime, model, fast`,
       )
       .all(session) as Json[]
+  ).map((r) => usageGroupOf({ ...r, session }));
+}
+
+/// The people a session's calls worked for, at most: a session's turns work for the few who wrote in its chat.
+const SESSION_PEOPLE_MOST = 200;
+
+/// A session's calls, added up by whom they worked for (each turn's person, usage.ts `usageTurns`) and model, from its
+/// quarters (by their index on the session): what `session_usage` says of a chat of several people.
+export function usageOfSessionByPerson(db: DatabaseSync, session: string): UsageGroup[] {
+  return (
+    db
+      .prepare(
+        `SELECT NULLIF(person, '') AS person, runtime, NULLIF(model, '') AS model, fast, SUM(calls) AS calls, SUM(input) AS input,
+           SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(cache_write_long) AS cache_write_long, SUM(output) AS output
+         FROM usage_15m INDEXED BY usage_15m_session WHERE session = ?1
+         GROUP BY person, runtime, model, fast ORDER BY person, runtime, model, fast LIMIT ?2`,
+      )
+      .all(session, SESSION_PEOPLE_MOST * 8) as Json[]
   ).map((r) => usageGroupOf({ ...r, session }));
 }
 

@@ -1,4 +1,4 @@
-// The MoonBit builder of what the station prepares for its sessions after a handover (station/mb, src/activity) brings
+// The reader's builder of what the station prepares for its sessions after a handover (stillfail-pion) brings
 // an older store across as `workspaceActivityStep`, `recoverWaitsStep` and `awakeWaitsStep` do: the same answers and
 // tables, batch by batch, with sessions and turns written meanwhile; a kind it does not know is an error.
 import assert from "node:assert/strict";
@@ -6,13 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbBackfill, MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbBackfill, MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { awakeWaitsStep } from "./reference/backfill/awake-waits.ts";
 import { recoverWaitsStep } from "./reference/backfill/recover-waits.ts";
 import { Store } from "../src/store/store.ts";
 import { workspaceActivityStep } from "./reference/backfill/workspace-activity.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A store of 600 sessions in a few workspaces: some running, some with pending deliveries or letters, most with a
 /// last turn (waiting with a wait, failed on a rate limit, done); the three lookups emptied as an older store has them.
@@ -63,8 +63,8 @@ function tables(store: Store): string {
 }
 
 for (const [kind, step] of [["activity", workspaceActivityStep], ["recovery", recoverWaitsStep], ["awake", awakeWaitsStep]] as const) {
-  test(`the MoonBit builder brings the ${kind} lookup across as the TypeScript does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's builder brings the ${kind} lookup across as the TypeScript does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(), mb = old();
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
     try {
@@ -89,7 +89,7 @@ for (const [kind, step] of [["activity", workspaceActivityStep], ["recovery", re
   });
 }
 
-test("a kind the MoonBit builder does not know is an error, and it goes on answering the kinds it does", async () => {
+test("a kind the reader's builder does not know is an error, and it goes on answering the kinds it does", async () => {
   assert.notEqual(binary, null);
   const f = old();
   const priority = new SharedArrayBuffer(8);

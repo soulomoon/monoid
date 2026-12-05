@@ -18,6 +18,8 @@ station 必须加入 workspace 才接 Slack、运行 agent。数据默认在 `~/
 
 查内存：station 每 10 分钟在日志里记一行 `memory: now`（主线程的 heap、external，各读取线程的 heap）。`stillfail heap` 让运行中的 station 把主线程的堆快照写到 `<数据目录>/run/heap-*.heapsnapshot`（只留最新一份，0600：里面有 station 持有的 token），用 Chrome DevTools 的 Memory 打开；写的几秒里 station 不响应（station/src/ops/heap.ts）。macOS 上看进程占用以 footprint 为准（`footprint -p <pid>`），RSS 含共享库。
 
+查主线程 CPU 卡顿：`stillfail cpu-profile [秒数]` 让运行中的 Node station 在进程内通过 `node:inspector` 采集主线程 V8 CPU profile（默认 30 秒，范围 1–300 秒；走 `<数据目录>/run` 下的请求/应答文件，不发 SIGUSR1，同一时间只跑一个），把结果写到 `<数据目录>/run/cpu-*.cpuprofile`（只留最新一份，0600），用 Chrome DevTools 的 Performance 面板或 speedscope 打开（station/src/ops/cpu-profile.ts）。采集结束时会在主线程上 `JSON.stringify` 整份 profile，采得越久文件越大，这一步会把主线程占住几百毫秒；在本来就卡顿的站上建议先采 30–60 秒。
+
 更新支持原地交接：启动器（station/native/launcher，pid 不变）收到 SIGUSR2，在旁边起新版本的 Node 进程，新的就绪后放掉旧的，轮次、运行时和 job 不断（station/native/launcher/src/run.rs、station/src/ops/launcher.ts）；不支持交接的旧版本（Rust station），安装器会先排空再重启。
 
 ## 独立 mesh 中继
@@ -43,6 +45,29 @@ libs/mesh-transport/target/release/mesh-relay --global /path/to/global-relay-dat
 ```
 
 全局模式重启也只保留模式和数据目录参数，不能与 workspace 模式共用目录。运营方用 `POST /v1/admin/relays/mesh-remove`（`node`）撤销。注册接口沿用管理员认证；不要把邀请文件、私钥或 token 放进版本库和日志。进程由部署环境的服务管理器托管；程序本身不安装系统服务。
+
+## 官方中继的使用门槛（relay token）
+
+官方中继只给已登录的设备和已注册的站点转发流量。云端用凭据签名密钥签发 relay token（`cloud/src/grants.ts` `signRelayToken`，`typ: stillfail-relay+jwt`，有效期 30 天），token 绑定节点 ID：设备领成员凭据时一并拿到，站点在 presence 连接上收到 `relay_token` 帧，过半有效期时会再收到一次（Node 站点、`pion/station-main` 与 `pion/station-host` 都接上了）。各端连中继时都带上 token。中继进程（still.fail 的 iroh fork，`access.signed_token`）在本地验签，并核对 token 的 `sub` 与握手证明的节点 ID 是否一致，整个过程不访问云端。
+
+- 三档：`off`（不配置，谁都能连）、`observe`（谁都能连，`/metrics` 里按 `access_token_valid` / `access_token_missing` / `access_token_invalid` 计数）、`enforce`（无效或缺 token 的连接拒绝，计入 `access_token_denied`）。先开 `observe`，等 `missing` 占比降到可接受再切 `enforce`。
+- Cloudflare 中继：部署时用 `STILLFAIL_RELAY_ACCESS=observe|enforce`（Actions 的 **monoid** workflow 取输入 `relay_access`，留空时取仓库变量 `MONOID_RELAY_ACCESS`）（或写进部署目录的 `relay-access` 文件，免得之后某次部署漏设、退回 off）设 Worker 变量 `RELAY_ACCESS`，公钥由 `deploy.py` 从 `GRANT_SIGNING_JWK` 推出 `RELAY_TOKEN_KEYS`。`deploy.py` 先写密钥再部署，容器重启后就会生效。Worker 只把 relay 类型的 token 透传给容器（`relay-worker.ts` `relayTokenOf`），所以格式不对的 token 在 CF 上计为 `missing`，不计为 `invalid`。每分钟的计数（`token_valid` / `token_missing` / `token_invalid` / `token_denied`）写在中继的那行分钟日志里（Cloud Logging，`relay-load.ts`）；自有机器上的中继经 `relay-load.sh` 上报后，也会写进同一行日志。容器镜像里的 iroh-relay 必须支持 `access.signed_token`（`cloud/Dockerfile` 钉的二进制），否则只能保持 `off`。
+- 自有机器上的中继：先用 `relay-update.sh` 换上支持 `access.signed_token` 的二进制，再在 `/etc/iroh-relay/relay.toml` 加：
+
+  ```toml
+  [access.signed_token]
+  keys = ["<GRANT_SIGNING_JWK 的 x>"]
+  issuer = "stillfail-cloud"
+  typ = "stillfail-relay+jwt"
+  enforce = false
+  ```
+
+  改完重启 `iroh-relay`。
+- 节点 ID 不同的辅助 endpoint 带主 endpoint 转交的 token：`<token>~<签名>`，签名是主 endpoint 私钥对 `stillfail-relay-delegate/1:<辅助 endpoint ID 的 hex>:<token>` 的 Ed25519 签名（base64url，zzj3720/iroh `iroh_relay::delegate`）。中继先按原样验 token，再用 token 的 `sub` 验这个签名，签名里的 ID 必须是握手证明的 ID；转交的 token 随原 token 一起过期，也不能再转交。这样带 token 的有：站点的 keeper 和中继探测（`keep.rs`）、mesh scope 的 neighbor endpoint（`client/shell/src/mesh.rs`、`client/iroh-wasm/src/mesh.rs`）、core 按中继钉住的 endpoint（`client/core-ts/src/mesh.ts` `pinnedKey`、`pion/base` 的 `pinned_key`），以及 iroh 自己的入口探测。配对 endpoint 用的是设备主钥，直接带设备自己的 token。
+- `stillfail-rescue` 有自己的身份，不读站点私钥：站点每次收到 relay token（presence 每次连上都会收到，相同的也算）、启动时、以及每分钟检查到 `<data>/rescue/node_id` 变了时，都替 rescue 签一份转交 token，写入 `<data>/rescue/relay-token`（0600）。rescue 在每 15 秒一次的中继同步里读这个文件，带给它的自定义中继。
+- 切 `enforce` 之前：
+  - 中继进程要换成能验转交 token 的构建（zzj3720/iroh `relay/signed-token-delegate`，`cloud/Dockerfile` 和 `relay-update.sh` 钉的版本），否则带 `~` 的 token 一律计为 `invalid`。
+  - rescue 只在站点活着时拿得到新 token：站点停摆超过 token 有效期（30 天）后，最后写下的 token 过期，rescue 就连不上官方中继了，只剩直连地址可用。
 
 ## 管理界面
 

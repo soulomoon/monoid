@@ -1,0 +1,548 @@
+// The cloud's side of a lock: one account's requests to the untrusted CAS coordinator (`/v1/workspaces/:ws/lock`,
+// `/v1/me/personal-lock`, the root AGENTS.md) and a workspace lock entry committed there first, 1:1 with
+// `client/core-ts/src/views/lock.ts` `Lock.#commitToCloud` (an entry after the head, `seq > 0`) and
+// `client/core-ts/src/lock-pending.ts` (`CLOUD_WRITE_MS`, `cloudSilent`, `isUncertainCloudTransport`,
+// `chunkLockEntries`). Nothing the cloud says is trusted: every chain it answers with is checked here as a station
+// checks it (`verified_workspace_chain`) and held only through `apply_lock_chain_for_workspace` (root pinned, fork
+// choice, never rolled back).
+
+import "base_codec"
+import "effect"
+import "form"
+import "i18n"
+import "lock"
+import "protocol"
+
+/// How long a lock write a person waits on may take at the cloud, all its requests together (`CLOUD_WRITE_MS`).
+pub let CLOUD_WRITE_MS : Int = 15000
+
+/// How long one read of the cloud's lock may take within that (`ASKED_MS`).
+pub let LOCK_ASKED_MS : Int = 3000
+
+/// The person's own lock at the cloud (`personal-lock.ts` `PATH`).
+pub let PERSONAL_LOCK_PATH : String = "/v1/me/personal-lock"
+
+/// A workspace's lock at the cloud (`Lock.#cloud("…", "/lock")`).
+pub fn workspace_lock_path(ws : String) -> String {
+  "/v1/workspaces/" + encode_uri_component(ws) + "/lock"
+}
+
+/// Set the host's cloud requests for locks: `(sub, method, path, body, may_send, k)` asks the cloud once as account
+/// `sub` (its token, a refresh and one retry on `401`, the session fence) and answers `k` with the reply as it came,
+/// any status (`CloudReply`), or why none came. `may_send` is asked just before each request goes out (the first, and
+/// one sent again after a refresh): false, nothing goes (the write's deadline passed, or what it was asked under
+/// changed while a token was refreshed).
+pub fn ClientCore::set_cloud_lock_exec(
+  self : ClientCore,
+  exec : (String, String, String, Option[base_codec::Json], () -> Bool, (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit,
+) -> Unit {
+  self.lock_writes.cloud_exec = Some(exec)
+}
+
+/// The cloud did not answer a lock write by its deadline: nothing saved, try again (`cloudSilent`).
+fn ClientCore::cloud_silent(self : ClientCore) -> protocol::CoreError {
+  protocol::CoreError::{
+    code: "cloud_silent",
+    message: i18n::tr_branded(self.lang, "core-misc.lock.pending.cloudSilent", self.cloud_origin),
+  }
+}
+
+/// Whether a failed write may have been committed all the same, its answer lost on the way
+/// (`isUncertainCloudTransport`): no answer, the host's or the network's failure, or a 5xx.
+fn lock_write_uncertain(err : protocol::CoreError, status : Int) -> Bool {
+  err.code == "cloud_silent" || err.code == "host" || err.code == "network" || err.code == "timeout" || status >= 500
+}
+
+/// What one lock request to the cloud came to: answered `2xx` (`Done`), or refused with the cloud's code, its status
+/// (0: no answer) and what it said beside it (a `409`'s `{ head, entries }`).
+enum CloudLockStep {
+  Done(base_codec::Json)
+  Refused(protocol::CoreError, Int, base_codec::Json)
+}
+
+/// One lock request to the cloud as `sub`, `wait_ms` at most: past it, `cloud_silent` (one already sent may still
+/// land; one not sent yet, waiting on a token, never goes). `may`: whether what it is for still stands, asked again
+/// just before it goes.
+fn ClientCore::cloud_lock_req_k(
+  self : ClientCore,
+  sub : String,
+  method : String,
+  path : String,
+  body : Option[base_codec::Json],
+  wait_ms : Int,
+  may : () -> Bool,
+  k : (CloudLockStep) -> Unit,
+) -> Unit {
+  let exec = match self.lock_writes.cloud_exec {
+    Some(e) => e
+    None => {
+      k(CloudLockStep::Refused(protocol::CoreError::{ code: "cloud_transport_required", message: "no cloud for lock writes" }, 0, base_codec::json_null()))
+      return
+    }
+  }
+  if wait_ms <= 0 {
+    k(CloudLockStep::Refused(self.cloud_silent(), 0, base_codec::json_null()))
+    return
+  }
+  let answered = [false]
+  let finish = fn(step : CloudLockStep) -> Unit {
+    if answered[0] {
+      return
+    }
+    answered[0] = true
+    k(step)
+  }
+  let silent = self.cloud_silent()
+  let deadline = self.rt.fork_quiet_named("cloud-lock-deadline", fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a deadline on a lock write a person waits on (`CLOUD_WRITE_MS`, `ASKED_MS`)
+    effect::sleep_k(wait_ms, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => finish(CloudLockStep::Refused(silent, 0, base_codec::json_null()))
+        _ => ()
+      }
+      dk(effect::Exit::Succeeded(()))
+    })
+  })
+  let lang = self.lang
+  let origin = self.cloud_origin
+  // (by the clock too: a request ready to go as its deadline came is past it, whichever ran first)
+  let req_deadline : Int64 = self.rt.now() + wait_ms.to_int64()
+  exec(sub, method, path, body, fn() -> Bool { !answered[0] && self.rt.now() < req_deadline && may() }, fn(r : Result[CloudReply, protocol::CoreError]) -> Unit {
+    deadline.interrupt()
+    match r {
+      Err(e) => finish(CloudLockStep::Refused(e, 0, base_codec::json_null()))
+      Ok(reply) =>
+      match cloud_answer_of(reply, lang, origin) {
+        Ok(j) => finish(CloudLockStep::Done(j))
+        Err(e) => finish(CloudLockStep::Refused(e, reply.status, reply.body))
+      }
+    }
+  })
+}
+
+/// The entries of a cloud answer (`{ head, entries }`), None where it says none as a list.
+fn cloud_lock_entries_of(j : base_codec::Json) -> Option[Array[form::Json]] {
+  match base_codec::json_get(j, "entries") {
+    Some(base_codec::Json::Arr(xs)) => {
+      let out : Array[form::Json] = []
+      for i in 0..<xs.length() {
+        out.push(codec_to_form(xs[i]))
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+/// A chain the cloud gave, as a station checks it (`verifiedWorkspaceChain`): every entry of `ws`, folded strictly
+/// by the rules at `now` (seconds). Its genesis hash, None where it does not hold.
+pub fn verified_workspace_chain(ws : String, entries : Array[form::Json], now : Double) -> Option[String] {
+  if entries.length() == 0 {
+    return None
+  }
+  for i in 0..<entries.length() {
+    match form::json_field(Some(entries[i]), "ws") {
+      Some(form::Json::Str(w)) => if w != ws { return None }
+      _ => return None
+    }
+  }
+  match lock::fold(entries, Some(now), native_lock_crypto()) {
+    Ok(st) => if st.ws == ws { Some(st.genesis) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Whether `entries` hold each of `wanted` at its place (`allPresent`).
+fn lock_all_present(entries : Array[form::Json], wanted : Array[form::Json], c : lock::Crypto) -> Bool {
+  for i in 0..<wanted.length() {
+    let s = lock_entry_seq(wanted[i])
+    if s < 0 || s >= entries.length() || lock_entry_hash(entries[s], c) != lock_entry_hash(wanted[i], c) {
+      return false
+    }
+  }
+  true
+}
+
+/// Whether `a` begins with `b`, entry by entry, by hash.
+fn lock_prefix_of(b : Array[form::Json], a : Array[form::Json], c : lock::Crypto) -> Bool {
+  if b.length() > a.length() {
+    return false
+  }
+  for i in 0..<b.length() {
+    if lock_entry_hash(b[i], c) != lock_entry_hash(a[i], c) {
+      return false
+    }
+  }
+  true
+}
+
+/// A linear run of entries split into CAS writes the cloud takes (`chunkLockEntries`: at most `max_count` entries and
+/// `max_bytes` of JSON each, at least one entry each).
+pub fn chunk_lock_entries(entries : Array[form::Json], max_count : Int = 128, max_bytes : Int = 196608) -> Array[Array[form::Json]] {
+  let chunks : Array[Array[form::Json]] = []
+  let mut cur : Array[form::Json] = []
+  let mut bytes = 32
+  for i in 0..<entries.length() {
+    let size = base_codec::json_stringify(form_to_codec(entries[i])).to_bytes().length() + 1
+    if cur.length() > 0 && (cur.length() >= max_count || bytes + size > max_bytes) {
+      chunks.push(cur)
+      cur = []
+      bytes = 32
+    }
+    cur.push(entries[i])
+    bytes += size
+  }
+  if cur.length() > 0 {
+    chunks.push(cur)
+  }
+  chunks
+}
+
+/// What committing entries to the cloud came to (`#commitToCloud`): committed; or refused there, the chain the cloud
+/// keeps checked and held here meanwhile, so the entry may be signed again after it (`Conflict`); or refused for good.
+pub enum LockCommit {
+  Committed
+  Conflict(protocol::CoreError)
+  Failed(protocol::CoreError)
+}
+
+fn is_workspace_lock_conflict(code : String) -> Bool {
+  code == "lock_exists" || code == "lock_fork" || code == "lock_does_not_follow" || code == "lock_refused"
+}
+
+/// The lock of `ws` as held here: its genesis, head hash and entries, None where none is held (or it is unreadable).
+fn ClientCore::held_lock_of(self : ClientCore, ws : String) -> Option[(String, String, Array[form::Json], Array[form::Json])] {
+  if ws == self.workspace {
+    if self.lock_read_pending {
+      self.restore_lock_state()
+    }
+    if self.lock_read_pending || self.lock_corrupt {
+      return None
+    }
+    match self.lock_state {
+      Some(st) => Some((st.genesis, st.head, self.lock_kept_entries, self.lock_kept_aside))
+      None => None
+    }
+  } else {
+    match self.get_or_restore_extra_lock(ws) {
+      Ok(sl) => if sl.lock_corrupt {
+        None
+      } else {
+        match sl.lock_state {
+          Some(st) => Some((st.genesis, st.head, sl.lock_kept_entries, sl.lock_kept_aside))
+          None => None
+        }
+      }
+      Err(_) => None
+    }
+  }
+}
+
+/// A chain the cloud keeps, held here where it is the lock already held (same genesis) and checked: through the one
+/// way a chain is held (`apply_lock_chain_for_workspace`: root pinned, fork choice, never behind). Nothing is said on
+/// a refusal (`LockRejected`): the cloud's chain is only what a write learns.
+fn ClientCore::hold_cloud_chain(self : ClientCore, ws : String, entries : Array[form::Json]) -> Result[Unit, String] {
+  let genesis = match verified_workspace_chain(ws, entries, self.rt.now().to_double() / 1000.0) {
+    Some(g) => g
+    None => return Ok(())
+  }
+  match self.held_lock_of(ws) {
+    Some((g, _, _, _)) => if g != genesis { return Ok(()) }
+    None => return Ok(())
+  }
+  // (what could not be written is the caller's failure; a chain the rules do not take is not)
+  match self.apply_lock_chain_for_workspace(ws, entries, genesis, emit_rejected=false) {
+    Err(msg) => if msg.contains("failed to persist lock state") || msg.contains("persisted lock state unreadable") { Err(msg) } else { Ok(()) }
+    Ok(_) => Ok(())
+  }
+}
+
+/// Commit `adding` (the entries after the held chain, in `chain`, `chain` ending with them) of `ws` to the cloud's
+/// CAS first, as account `sub`, within one `CLOUD_WRITE_MS` (`Lock.#commitToCloud`, `seq > 0`):
+/// - refused for a conflict, the chain the cloud answers (else read) is checked; where the cloud is behind on this
+///   very chain it is caught up (the prefix in chunks, `adding` whole in one write); else, of this lock, it is held
+///   and the caller decides whether to sign again (`Conflict`, where the head moved), never otherwise;
+/// - with no answer (or a 5xx) it is read once: committed where the cloud's checked chain holds `adding`;
+/// - a genesis (`seq == 0`) is not committed here: a lock is turned on elsewhere (`open`).
+fn ClientCore::commit_workspace_lock_k(
+  self : ClientCore,
+  fence : LockFence,
+  chain : Array[form::Json],
+  adding : Array[form::Json],
+  k : (LockCommit) -> Unit,
+) -> Unit {
+  let ws = fence.ws
+  let sub = fence.sub
+  let c = native_lock_crypto()
+  // Every answer is taken only while the write's account and workspace access stand (`fence_broken`): one that
+  // comes after they changed holds nothing, sends nothing more, and ends the write.
+  let stale = fn() -> Option[protocol::CoreError] { self.fence_broken(fence) }
+  let hold = fn(entries : Array[form::Json]) -> Unit { self.hold_cloud_chain_for(fence, entries) }
+  if adding.length() == 0 || lock_entry_seq(adding[0]) <= 0 {
+    k(LockCommit::Failed(protocol::CoreError::{ code: "lock_invalid", message: i18n::tr(self.lang, "core-misc.lock.chainInvalid") }))
+    return
+  }
+  let prefix_len = lock_entry_seq(adding[0])
+  let path = workspace_lock_path(ws)
+  let deadline : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+  let remaining = fn() -> Int {
+    let left = deadline - self.rt.now()
+    if left <= 0L { 0 } else if left > CLOUD_WRITE_MS.to_int64() { CLOUD_WRITE_MS } else { left.to_int() }
+  }
+  let now_secs = fn() -> Double { self.rt.now().to_double() / 1000.0 }
+  let held_genesis = fn() -> Option[String] {
+    match self.held_lock_of(ws) {
+      Some((g, _, _, _)) => Some(g)
+      None => None
+    }
+  }
+  let post = fn(entries : Array[form::Json], pk : (CloudLockStep) -> Unit) -> Unit {
+    match stale() {
+      Some(e) => {
+        pk(CloudLockStep::Refused(e, 0, base_codec::json_null()))
+        return
+      }
+      None => ()
+    }
+    let rem = remaining()
+    if rem <= 0 {
+      pk(CloudLockStep::Refused(self.cloud_silent(), 0, base_codec::json_null()))
+      return
+    }
+    // (room kept for the read that finds out what a lost answer did)
+    let budget = if rem > LOCK_ASKED_MS + 1000 { rem - LOCK_ASKED_MS } else { rem }
+    let arr : Array[base_codec::Json] = []
+    for i in 0..<entries.length() {
+      arr.push(form_to_codec(entries[i]))
+    }
+    let body = base_codec::json_obj([("entries", base_codec::json_arr(arr)), ("cas", base_codec::json_bool(true))])
+    self.cloud_lock_req_k(sub, "POST", path, Some(body), budget, fn() -> Bool { self.rt.now() < deadline && stale().is_none() }, pk)
+  }
+  let read_cloud = fn(rk : (Option[Array[form::Json]]) -> Unit) -> Unit {
+    if stale().is_some() {
+      rk(None)
+      return
+    }
+    let rem = remaining()
+    let wait = if rem < LOCK_ASKED_MS { rem } else { LOCK_ASKED_MS }
+    if wait <= 0 {
+      rk(None)
+      return
+    }
+    self.cloud_lock_req_k(sub, "GET", path, None, wait, fn() -> Bool { self.rt.now() < deadline && stale().is_none() }, fn(step : CloudLockStep) -> Unit {
+      if stale().is_some() {
+        rk(None)
+        return
+      }
+      match step {
+        CloudLockStep::Done(j) => rk(cloud_lock_entries_of(j))
+        CloudLockStep::Refused(_, _, _) => rk(None)
+      }
+    })
+  }
+  // A write's answer lost: the cloud read once; committed where its checked chain holds `wanted`.
+  let verify_committed = fn(err : protocol::CoreError, status : Int, wanted : Array[form::Json], vk : (Bool) -> Unit) -> Unit {
+    if !lock_write_uncertain(err, status) {
+      vk(false)
+      return
+    }
+    read_cloud(fn(got_opt : Option[Array[form::Json]]) -> Unit {
+      let got = match got_opt {
+        Some(g) => g
+        None => {
+          vk(false)
+          return
+        }
+      }
+      let g = match verified_workspace_chain(ws, got, now_secs()) {
+        Some(x) => x
+        None => {
+          vk(false)
+          return
+        }
+      }
+      if !lock_all_present(got, wanted, c) {
+        vk(false)
+        return
+      }
+      match held_genesis() {
+        Some(hg) => if hg != g {
+          vk(false)
+          return
+        }
+        None => ()
+      }
+      if got.length() > chain.length() && lock_prefix_of(chain, got, c) {
+        hold(got)
+      }
+      vk(true)
+    })
+  }
+  // The chain the cloud keeps, after a conflict: checked, of this lock, held; a conflict to sign again after where it
+  // moved the head, else the refusal.
+  let after_conflict = fn(err : protocol::CoreError, cloud_opt : Option[Array[form::Json]]) -> Unit {
+    match stale() {
+      Some(e) => {
+        k(LockCommit::Failed(e))
+        return
+      }
+      None => ()
+    }
+    let cloud_entries = match cloud_opt {
+      Some(xs) => xs
+      None => {
+        k(LockCommit::Failed(err))
+        return
+      }
+    }
+    let cg = match verified_workspace_chain(ws, cloud_entries, now_secs()) {
+      Some(g) => g
+      None => {
+        k(LockCommit::Failed(err))
+        return
+      }
+    }
+    let before = self.held_lock_of(ws)
+    match before {
+      Some((g, _, _, _)) => if g != cg {
+        k(LockCommit::Failed(err))
+        return
+      }
+      None => {
+        k(LockCommit::Failed(err))
+        return
+      }
+    }
+    if lock_all_present(cloud_entries, adding, c) {
+      hold(cloud_entries)
+      k(LockCommit::Committed)
+      return
+    }
+    let before_head = match before {
+      Some((_, h, _, _)) => h
+      None => ""
+    }
+    hold(cloud_entries)
+    match self.held_lock_of(ws) {
+      Some((g, h, entries_now, _)) =>
+      if h != before_head || (g == cg && entries_now.length() > prefix_len) {
+        k(LockCommit::Conflict(err))
+      } else {
+        k(LockCommit::Failed(err))
+      }
+      None => k(LockCommit::Failed(err))
+    }
+  }
+  let conflict_entries = fn(data : base_codec::Json, ck : (Option[Array[form::Json]]) -> Unit) -> Unit {
+    match cloud_lock_entries_of(data) {
+      Some(xs) => ck(Some(xs))
+      None => read_cloud(ck)
+    }
+  }
+  post(adding, fn(first : CloudLockStep) -> Unit {
+    match stale() {
+      Some(e) => {
+        k(LockCommit::Failed(e))
+        return
+      }
+      None => ()
+    }
+    match first {
+      CloudLockStep::Done(_) => k(LockCommit::Committed)
+      CloudLockStep::Refused(err, status, data) =>
+      if !is_workspace_lock_conflict(err.code) {
+        verify_committed(err, status, adding, fn(ok : Bool) -> Unit {
+          k(if ok { LockCommit::Committed } else { LockCommit::Failed(err) })
+        })
+      } else {
+        conflict_entries(data, fn(cloud_opt : Option[Array[form::Json]]) -> Unit {
+          match stale() {
+            Some(e) => {
+              k(LockCommit::Failed(e))
+              return
+            }
+            None => ()
+          }
+          // The cloud behind on this very chain (it kept less of it, all of it this one): caught up, the prefix in
+          // chunks and `adding` whole in one write where they do not fit one.
+          let behind = match cloud_opt {
+            Some(ce) =>
+            held_genesis().is_some() && ce.length() < prefix_len && lock_prefix_of(ce, chain, c)
+            None => false
+          }
+          if !behind {
+            after_conflict(err, cloud_opt)
+            return
+          }
+          let have = match cloud_opt {
+            Some(ce) => ce.length()
+            None => 0
+          }
+          let rest : Array[form::Json] = []
+          for i in have..<chain.length() {
+            rest.push(chain[i])
+          }
+          let combined = chunk_lock_entries(rest)
+          let steps : Array[Array[form::Json]] = if combined.length() <= 1 {
+            combined
+          } else {
+            let prefix : Array[form::Json] = []
+            for i in have..<prefix_len {
+              prefix.push(chain[i])
+            }
+            let out = chunk_lock_entries(prefix)
+            out.push(adding)
+            out
+          }
+          self.lock_catch_up_step(LockCatchUp::{ steps, k, post, stale, verify_committed, conflict_entries, after_conflict }, 0)
+        })
+      }
+    }
+  })
+}
+
+/// The cloud behind on the workspace's chain caught up: the `i`-th write of `a.steps` posted; past the last, committed.
+fn ClientCore::lock_catch_up_step(self : ClientCore, a : LockCatchUp, i : Int) -> Unit {
+  let steps = a.steps
+  let k = a.k
+  let post = a.post
+  let stale = a.stale
+  let verify_committed = a.verify_committed
+  let conflict_entries = a.conflict_entries
+  let after_conflict = a.after_conflict
+  if i >= steps.length() {
+    k(LockCommit::Committed)
+    return
+  }
+  post(steps[i], fn(st : CloudLockStep) -> Unit {
+    match stale() {
+      Some(e) => {
+        k(LockCommit::Failed(e))
+        return
+      }
+      None => ()
+    }
+    match st {
+      CloudLockStep::Done(_) => self.lock_catch_up_step(a, i + 1)
+      CloudLockStep::Refused(e2, s2, d2) =>
+      if !is_workspace_lock_conflict(e2.code) {
+        verify_committed(e2, s2, steps[i], fn(ok : Bool) -> Unit {
+          if ok { self.lock_catch_up_step(a, i + 1) } else { k(LockCommit::Failed(e2)) }
+        })
+      } else {
+        conflict_entries(d2, fn(again : Option[Array[form::Json]]) -> Unit { after_conflict(e2, again) })
+      }
+    }
+  })
+}
+
+/// What `commit_workspace_lock_k`'s catching up of the cloud carries write to write.
+struct LockCatchUp {
+  steps : Array[Array[form::Json]]
+  k : (LockCommit) -> Unit
+  post : (Array[form::Json], (CloudLockStep) -> Unit) -> Unit
+  stale : () -> Option[protocol::CoreError]
+  verify_committed : (protocol::CoreError, Int, Array[form::Json], (Bool) -> Unit) -> Unit
+  conflict_entries : (base_codec::Json, (Option[Array[form::Json]]) -> Unit) -> Unit
+  after_conflict : (protocol::CoreError, Option[Array[form::Json]]) -> Unit
+}

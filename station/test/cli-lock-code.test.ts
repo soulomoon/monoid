@@ -9,9 +9,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { entryHash, shortCode } from "../../shared/lock.ts";
 import { lockCommand, status } from "../src/cli.ts";
-import { Cloud, pendingLockPath, writeState } from "../src/cloud/state.ts";
+import { Cloud, pendingLockPath, personChainsOf, writeState } from "../src/cloud/state.ts";
 import { stationLang, tr } from "../src/ops/i18n.ts";
-import { WS, ed, world } from "./lock-moved-world.ts";
+import { WS, ed, handover, world } from "./lock-moved-world.ts";
 
 const say = (key: string, args?: Record<string, unknown>) => tr(stationLang(), key, args);
 
@@ -56,4 +56,25 @@ test("`lock status`: waiting for a lock with the code to check, off in a workspa
   const removed = machine(false, { removed_at: 1 });
   assert.equal(lockCommand(removed.data, "status"), say("station.cli.lock.none"));
   assert.ok(!status(removed.data).includes(removed.code));
+});
+
+test("`lock status` on a moved workspace reports off after `off` and effective counts while on (FB-93)", async () => {
+  const m = machine(false);
+  const w = world();
+  const h = handover(w);
+  const cloud = new Cloud(m.data, false);
+  cloud.takeLock([w.first]);
+  cloud.takeLock([w.first, w.moved], null, true);
+  personChainsOf(cloud).keep(w.alice.genesis, w.alice.entries, WS);
+  personChainsOf(cloud).keep(w.bob.genesis, w.bob.entries, WS);
+  personChainsOf(cloud).keep(w.carol.genesis, w.carol.entries, WS);
+  await personChainsOf(cloud).written();
+  cloud.takeBodies(null, [h.open.body, h.bob.body, h.carol.body, h.s0.body, h.s1.body]);
+  const on = lockCommand(m.data, "status");
+  assert.match(on, new RegExp(say("station.cli.lock.status", { seq: 1, hash: entryHash(w.moved).slice(0, 16), members: 3, devices: 3, stations: 2 }).replace(/[()…]/g, ".")));
+  const off = w.alice.say("off", {}, WS);
+  personChainsOf(cloud).keep(w.alice.genesis, w.alice.entries, WS);
+  await personChainsOf(cloud).written();
+  cloud.takeBodies(null, [off.body]);
+  assert.equal(lockCommand(m.data, "status"), `${say("station.cli.lock.none")}\n${say("station.cli.lock.code", { code: m.code })}`);
 });

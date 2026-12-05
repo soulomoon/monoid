@@ -9,7 +9,7 @@
 import type { Product } from "../../i18n/brand.ts";
 import * as brand from "./brand.ts";
 import { type Spec, specOf, textOf } from "./collections.ts";
-import { conformTy, keptShape, type Ty } from "./conform.ts";
+import { conformTy, keptShape, type ShapeDrop, type Ty } from "./conform.ts";
 import { current as lang } from "./i18n.ts";
 import * as present from "./present.ts";
 import type { Topic } from "./protocol.ts";
@@ -58,7 +58,7 @@ export class Output {
   }
 
   /// The value as it goes out, or the shape's error (`path: what`).
-  shape(topic: Topic, raw: unknown, c: present.Clock, shapes: boolean): { ok: unknown } | { error: string } {
+  shape(topic: Topic, raw: unknown, c: present.Clock, shapes: boolean, onDrop?: ShapeDrop): { ok: unknown } | { error: string } {
     this.#c = c;
     // (a minute or day moved on clears #fresh as it is set, where the last value read it)
     present.clockAt(c);
@@ -81,10 +81,10 @@ export class Output {
         const made = ty === undefined ? undefined : keptShape(input, ty);
         if (made !== undefined) out = { ok: made };
         else {
-          const skeleton = spec ? this.#build(topic, input, spec, ty, "", "", this.#lists, next) : input;
+          const skeleton = spec ? this.#build(topic, input, spec, ty, "", "", this.#lists, next, onDrop) : input;
           work.wholeShaped++;
           const v = present.decorate(topic, copy(skeleton), c);
-          out = ty === undefined ? { ok: v } : conformTy(ty, v);
+          out = ty === undefined ? { ok: v } : conformTy(ty, v, "", onDrop);
         }
       }, () => {
         this.#fresh = false;
@@ -117,7 +117,7 @@ export class Output {
   /// another, an item that is the very object an item was made of is what was made of it (and an item holding keyed
   /// lists of its own, a chat list's day, is with them), one lookup by the object, nothing of it walked. Only the others
   /// are found by their key: one equal to the item made with that key is as it went, the rest are made.
-  #build(topic: Topic, raw: unknown, spec: Spec, ty: Ty | undefined, path: string, fields: string, was: Lists, now: Lists): unknown {
+  #build(topic: Topic, raw: unknown, spec: Spec, ty: Ty | undefined, path: string, fields: string, was: Lists, now: Lists, onDrop?: ShapeDrop): unknown {
     if (spec.key && Array.isArray(raw)) {
       const before = was.get(fields);
       if (before !== undefined && before.raw === raw) {
@@ -139,9 +139,9 @@ export class Output {
           const key = textOf(item, spec.key);
           const had = before?.byKey.get(key);
           const here = `${path}[${i}]`;
-          if (spec.item) m = this.#holder(topic, item, key, spec.item, itemTy, here, had);
+          if (spec.item) m = this.#holder(topic, item, key, spec.item, itemTy, here, had, onDrop);
           else if (had !== undefined && (had.raw === item || equal(had.raw, item))) m = had;
-          else m = { raw: item, key, out: this.#made(topic, () => item, itemTy, here), lists: new Map() };
+          else m = { raw: item, key, out: this.#made(topic, () => item, itemTy, here, onDrop), lists: new Map() };
         }
         memos[i] = m;
         byItem.set(item, m);
@@ -151,13 +151,22 @@ export class Output {
       walked.built += looked;
       // (gone out as it is, as its items: copy and fit take it so)
       const out = computed(() => {
-        const items = new Array<unknown>(memos.length);
+        const items: unknown[] = [];
         for (let i = 0; i < memos.length; i++) {
           const m = memos[i]!;
-          if (m.still !== undefined) items[i] = m.still.out;
+          if (m.still !== undefined) items.push(m.still.out);
           else {
-            items[i] = m.out.get();
-            if (m.out.deps === undefined) m.still = { out: items[i] };
+            try {
+              const v = m.out.get();
+              if (m.out.deps === undefined) m.still = { out: v };
+              items.push(v);
+            } catch (e) {
+              if (onDrop !== undefined && e instanceof ItemWrong) {
+                onDrop(`${path}[${i}]`, e.message);
+                continue;
+              }
+              throw e;
+            }
           }
         }
         freeze(items);
@@ -169,7 +178,7 @@ export class Output {
     if (spec.fields && isObject(raw)) {
       const out: Record<string, unknown> = { ...raw };
       for (const [field, inner] of Object.entries(spec.fields)) {
-        if (field in raw) out[field] = this.#build(topic, raw[field], inner, ty === undefined ? undefined : present.fieldOf(ty, field), path === "" ? field : `${path}.${field}`, `${fields}/${field}`, was, now);
+        if (field in raw) out[field] = this.#build(topic, raw[field], inner, ty === undefined ? undefined : present.fieldOf(ty, field), path === "" ? field : `${path}.${field}`, `${fields}/${field}`, was, now, onDrop);
       }
       return out;
     }
@@ -177,7 +186,7 @@ export class Output {
     if (spec.item && !spec.key && isObject(raw) && !Array.isArray(raw)) {
       const out: Record<string, unknown> = { ...raw };
       for (const [k, val] of Object.entries(raw)) {
-        out[k] = this.#build(topic, val, spec.item, ty === undefined ? undefined : present.itemOf(ty), path === "" ? k : `${path}.${k}`, `${fields}/${k}`, was, now);
+        out[k] = this.#build(topic, val, spec.item, ty === undefined ? undefined : present.itemOf(ty), path === "" ? k : `${path}.${k}`, `${fields}/${k}`, was, now, onDrop);
       }
       return out;
     }
@@ -186,19 +195,19 @@ export class Output {
 
   /// An item holding keyed lists of its own (`spec`), made of `item`: its lists found in those of the item of its key
   /// before (`had`), and made again with it as one of their items is (the clock moving on past its words).
-  #holder(topic: Topic, item: unknown, key: string, spec: Spec, itemTy: Ty | undefined, here: string, had: Memo | undefined): Memo {
+  #holder(topic: Topic, item: unknown, key: string, spec: Spec, itemTy: Ty | undefined, here: string, had: Memo | undefined, onDrop?: ShapeDrop): Memo {
     const m: Memo = { raw: item, key, out: undefined!, lists: had?.lists ?? new Map() };
     m.out = this.#made(topic, () => {
       const lists: Lists = new Map();
-      const inner = this.#build(topic, item, spec, itemTy, here, "", m.lists, lists);
+      const inner = this.#build(topic, item, spec, itemTy, here, "", m.lists, lists, onDrop);
       m.lists = lists;
       return inner;
-    }, itemTy, here);
+    }, itemTy, here, onDrop);
     return m;
   }
 
   /// What an item goes out as, made of what `inner` gives.
-  #made(topic: Topic, inner: () => unknown, itemTy: Ty | undefined, here: string): Derived<unknown> {
+  #made(topic: Topic, inner: () => unknown, itemTy: Ty | undefined, here: string, onDrop?: ShapeDrop): Derived<unknown> {
     work.shaped++;
     return computed(() => {
       const raw = inner();
@@ -213,7 +222,7 @@ export class Output {
         if (made !== undefined) out = made;
         else {
           work.conformed++;
-          const shapedItem = conformTy(itemTy, decorated, here);
+          const shapedItem = conformTy(itemTy, decorated, here, onDrop);
           if ("error" in shapedItem) throw new ItemWrong(shapedItem.error);
           out = shapedItem.ok;
         }

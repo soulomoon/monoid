@@ -1,4 +1,4 @@
-// A session's history read by the MoonBit reader (station/mb src/history's transcripts.mbt, src/readops/timeline.mbt;
+// A session's history read by the reader (stillfail-pion;
 // read/pool.ts HISTORY) as the worker reads it, on the same transcripts: `timeline` (pages before, after, between, in
 // brief, in both languages, with every kind of number) and `transcriptState`; of a long Claude Code transcript with a
 // line still being written, a history across a runtime change into Codex's code mode, one put away in segments, one put
@@ -10,14 +10,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { seekTable } from "./reference/packed.ts";
 import { Readers } from "../src/read/pool.ts";
 import { MARK_EVERY } from "./reference/tail.ts";
 import { Store } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const at = "2026-10-24T00:00:00Z";
 const said = (text: string, id: string) => `${JSON.stringify({ type: "assistant", timestamp: at, message: { id, content: [{ type: "text", text }] } })}\n`;
 const thought = (text: string, id: string) => `${JSON.stringify({ type: "assistant", timestamp: at, message: { id, content: [{ type: "thinking", thinking: text }] } })}\n`;
@@ -44,14 +44,34 @@ function claudeLines(n: number, tag: string): string[] {
   return lines;
 }
 
+/// What a code-mode script gave: words, a command's exit code, or code mode's items (a script failed, or one that printed
+/// a call's result whole: a command that exited 1 or 0, an MCP tool's error, a settled batch, words that only look like
+/// one, a script failing after its call went well).
+function scriptOutput(i: number): string | object[] {
+  const items = (head: string, printed: string) => [{ type: "input_text", text: head }, { type: "input_text", text: printed }];
+  const done = "Script completed\nWall time 0.1 seconds\nOutput:\n";
+  switch (i % 10) {
+    case 0: return "x\nProcess exited with code 2";
+    case 1: return items("Script failed\nWall time 0.1 seconds\nOutput:\n", `Script error:\nboom ${i}`);
+    case 2: return items(done, `{"status":"fulfilled","value":{"chunk_id":"c${i}","exit_code":1,"output":""}}`);
+    case 3: return items(done, `{"chunk_id":"c${i}","exit_code":0,"output":"ok"}`);
+    case 4: return items(done, `{"status":"fulfilled","value":{"content":[{"type":"text","text":"unknown task"}],"isError":true}}`);
+    case 5: return items(done, `a.ts:1: {"chunk_id":"c","exit_code":1} "isError":true`);
+    case 6: return items(done, `[{"status":"fulfilled","value":{"chunk_id":"a${i}","exit_code":0}},{"status":"rejected","reason":{}}]`);
+    case 7: return "tool call error: tool call failed";
+    case 8: return [{ type: "input_text", text: "Script failed\nWall time 0.1 seconds\nOutput:\n" }, { type: "input_text", text: `{"chunk_id":"a${i}","exit_code":0,"output":""}` }, { type: "input_text", text: "Script error:\nTypeError" }];
+    default: return "done";
+  }
+}
+
 /// Codex's code mode: scripts that are only calls, scripts that do more (their calls answered by the script's output,
 /// in the words of the language asked), plain calls and their output.
 function codexLines(n: number): string[] {
   const lines = [`${JSON.stringify({ type: "session_meta", timestamp: at, payload: { id: "x-new" } })}\n`];
   for (let i = 0; i < n; i++) {
     lines.push(item({ type: "message", role: "assistant", content: [{ type: "output_text", text: `codex ${i}` }] }));
-    lines.push(item({ type: "custom_tool_call", name: "exec", call_id: `s${i}`, input: `const a = await tools.exec_command({"cmd":"ls ${i}"}); const b = await tools.exec_command({"cmd":"pwd"}); console.log(a, b)` }));
-    if (i % 3 !== 2) lines.push(item({ type: "custom_tool_call_output", call_id: `s${i}`, output: i % 2 ? "done" : "x\nProcess exited with code 2" }));
+    lines.push(item({ type: "custom_tool_call", name: "exec", call_id: `s${i}`, input: i % 7 === 6 ? `text(await tools.exec_command({"cmd":"ls ${i}"})); text(await tools.exec_command({"cmd":"pwd"}))` : i % 5 === 4 ? `const a = await tools.exec_command({"cmd":"ls ${i}"}); console.log(a)` : `const a = await tools.exec_command({"cmd":"ls ${i}"}); const b = await tools.exec_command({"cmd":"pwd"}); console.log(a, b)` }));
+    if (i % 3 !== 2) lines.push(item({ type: "custom_tool_call_output", call_id: `s${i}`, output: scriptOutput(i) }));
     lines.push(item({ type: "function_call", name: "shell", call_id: `f${i}`, arguments: JSON.stringify({ command: ["ls", `${i}`] }) }));
     lines.push(item({ type: "function_call_output", call_id: `f${i}`, output: `a b ${i}` }));
   }
@@ -74,7 +94,7 @@ function packInSegments(path: string, lines: string[], segments: number) {
 
 const put = (path: string, text: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
 
-test("the MoonBit reader reads a session's history as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a session's history as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-timeline-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "own", home: "homes/own" }] }));
@@ -211,6 +231,89 @@ test("the MoonBit reader reads a session's history as the worker does", { skip: 
   } finally {
     // (every reader, whatever failed: one left open keeps the test from ending)
     for (const r of open) r.close();
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test("timeline enriches external chat_post and slack_api calls with entries.agent_identity across model switches", { skip: binary === null ? "the reader is not built here" : false }, async () => {
+  const data = mkdtempSync(join(tmpdir(), "mb-reader-timeline-id-"));
+  const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
+  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "own", home: "homes/own" }] }));
+  const key = "s-feishu";
+  store.insertSession({ key, connect: "feishu-1", runtime: "claude", model: "claude-opus-5-5", effort: "high", profile: "own", workspace: "/w/f", token: key, createdAt: 1, lastActiveAt: 1, ws: null } as Parameters<Store["insertSession"]>[0]);
+  store.setRuntimeSessionId(key, "c-f1");
+  store.ranIn(key, "c-f1", "own");
+  const feishuThread = store.openThread("feishu:feishu-1", "oc_demo1", "om_root1", "Demo", "lin@example.com");
+  store.joinThread(feishuThread.id, key, "feishu-1");
+  const slackThread = store.openThread("slack:T1", "C0OPS", "1727000000.000100", "Ops", "lin@example.com");
+  store.joinThread(slackThread.id, key, "slack-1");
+  const ownThread = store.openThread("chat", "CHAT", "1796288035.970000", "Demo", "lin@example.com");
+  store.joinThread(ownThread.id, key, "chat");
+
+  const opusId = { model: "claude-opus-5-5", effort: "high", runtime: "claude" };
+  const geminiId = { model: "gemini-4-neon", effort: null, runtime: "agy" };
+  const t1 = Date.parse("2026-12-03T08:34:44Z");
+  const t2 = Date.parse("2026-12-03T08:39:40Z");
+  const t3 = Date.parse("2026-12-03T08:42:00Z");
+  const t4 = Date.parse("2026-12-03T08:43:00Z");
+  const t5 = Date.parse("2026-12-03T08:44:00Z");
+
+  const insertAgentMsg = (threadId: number, ts: string, text: string, ms: number, ident: object) => {
+    store.db.prepare(
+      "INSERT INTO entries (thread, n, kind, ts, author_kind, author, agent_identity, text, at) VALUES (?, (SELECT COALESCE(MAX(n), 0) + 1 FROM entries WHERE thread = ?), 'message', ?, 'agent', ?, ?, ?, ?)",
+    ).run(threadId, threadId, ts, key, JSON.stringify(ident), text, ms);
+  };
+  // Pre-switch & mid-switch (still old Claude process) posts + post-switch Gemini post + repeated text + Slack channel post.
+  insertAgentMsg(feishuThread.id, "om_1", "收到", t1 + 200, opusId);
+  insertAgentMsg(feishuThread.id, "om_2", "旧进程收尾", t2 + 300, opusId);
+  insertAgentMsg(feishuThread.id, "om_3", "收到", t3 + 200, geminiId);
+  insertAgentMsg(slackThread.id, "1727000000.000200", "频道播报", t4 + 100, geminiId);
+  insertAgentMsg(ownThread.id, "1796288035.970001", "站内回复", t5 + 100, geminiId);
+
+  const claudeLine = (tsIso: string, id: string, name: string, input: object) =>
+    `${JSON.stringify({ type: "assistant", timestamp: tsIso, message: { id, content: [{ type: "tool_use", id, name, input }] } })}\n`;
+  const resultLine = (tsIso: string, id: string, content: string, isError = false) =>
+    `${JSON.stringify({ type: "user", timestamp: tsIso, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] } })}\n`;
+
+  const claudePath = join(data, "transcripts", "claude", "-w-f", "c-f1.jsonl");
+  put(claudePath, [
+    // Refused call with identical text must not steal the succeeding call's identity.
+    claudeLine("2026-12-03T08:34:40Z", "p_fail", "mcp__stillfail__chat_post", { to: "oc_demo1/om_root1", text: "收到" }),
+    resultLine("2026-12-03T08:34:41Z", "p_fail", "refused", true),
+    claudeLine("2026-12-03T08:34:44Z", "p1", "mcp__stillfail__chat_post", { to: "oc_demo1/om_root1", text: "收到" }),
+    resultLine("2026-12-03T08:34:45Z", "p1", "posted"),
+    claudeLine("2026-12-03T08:39:40Z", "p2", "mcp__stillfail__chat_post", { to: "oc_demo1/om_root1", text: "旧进程收尾" }),
+    resultLine("2026-12-03T08:39:41Z", "p2", "posted"),
+    claudeLine("2026-12-03T08:42:00Z", "p3", "mcp__stillfail__chat_post", { to: "oc_demo1/om_root1", text: "收到" }),
+    resultLine("2026-12-03T08:42:01Z", "p3", "posted"),
+    claudeLine("2026-12-03T08:43:00Z", "p4", "mcp__stillfail__slack_api", { method: "chat.postMessage", params: { channel: "C0OPS", text: "频道播报" } }),
+    resultLine("2026-12-03T08:43:01Z", "p4", JSON.stringify({ ok: true, ts: "1727000000.000200" })),
+    claudeLine("2026-12-03T08:44:00Z", "p5", "mcp__stillfail__chat_post", { to: "CHAT/1796288035.970000", text: "站内回复" }),
+    resultLine("2026-12-03T08:44:01Z", "p5", "posted"),
+  ].join(""));
+  // Switch session metadata to new model/runtime (simulating FB-115 after switch).
+  store.db.prepare("UPDATE sessions SET runtime = 'claude', model = 'gemini-4-neon', effort = NULL WHERE key = ?").run(key);
+
+  const w = readersOf(data, null);
+  const p = readersOf(data, binary);
+  try {
+    for (const params of [{ before: "50", limit: "50" }, { from: "0", to: "50" }, { after: "0", limit: "50" }, { before: "50", limit: "50", brief: "1" }]) {
+      const worker = JSON.parse(await w.read("timeline", { key, ...params }, "zh"));
+      const prog = JSON.parse(await p.read("timeline", { key, ...params }, "zh"));
+      assert.deepEqual(prog, worker, `timeline parity ${JSON.stringify(params)}`);
+    }
+    const page = JSON.parse(await p.read("timeline", { key, before: "50", limit: "50" }, "zh"));
+    const byCall = new Map<string, any>(page.entries.filter((e: any) => e.kind === "tool_call").map((e: any) => [e.callId, e]));
+    assert.equal(byCall.get("p_fail")?.agentIdentity, undefined, "failed call gets no identity and does not steal p1");
+    assert.deepEqual(byCall.get("p1")?.agentIdentity, opusId, "pre-switch Feishu post keeps Opus 5.5");
+    assert.deepEqual(byCall.get("p2")?.agentIdentity, opusId, "mid-switch old-process Feishu post keeps Opus 5.5");
+    assert.deepEqual(byCall.get("p3")?.agentIdentity, geminiId, "post-switch repeated text matches Gemini 4 Neon in order");
+    assert.deepEqual(byCall.get("p4")?.agentIdentity, geminiId, "channel-only slack_api post gets Gemini 4 Neon");
+    assert.equal(byCall.get("p5")?.agentIdentity, undefined, "own CHAT thread post is not enriched");
+  } finally {
+    w.close();
+    p.close();
     store.close();
     rmSync(data, { recursive: true, force: true });
   }

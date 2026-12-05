@@ -1,0 +1,109 @@
+import "base_codec"
+import "host_http"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+test "shared workspace is never removed on archive expiry or exclusive_paths check" {
+  let dir = scratch("shared-ws")
+  let data = dir + "/data"
+  let room1 = data + "/sessions/chat/s1"
+  let ws1 = room1 + "/workspace"
+  let sub1 = ws1 + "/subdir"
+  debug_assert(station_sys::mkdir_p(sub1), "ws1 made")
+  debug_assert(station_sys::write_file_atomic(ws1 + "/keep.txt", "do not delete".to_bytes()), "keep written")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, workspace TEXT, cwd TEXT, archived_at INTEGER, running INTEGER DEFAULT 0)")
+  let _ = db.run("INSERT INTO sessions(key,workspace,cwd,archived_at,running) VALUES('s1',?,'',1000,0)", [base_codec::json_str(ws1)])
+  let _ = db.run("INSERT INTO sessions(key,workspace,cwd,archived_at,running) VALUES('s2',?,?,NULL,0)", [base_codec::json_str(dir + "/other-ws"), base_codec::json_str(sub1)])
+  // s2.cwd sits inside s1's workspace -> s1 is NOT exclusive
+  debug_assert(!exclusive_paths(db, "s1"), "shared via s2.cwd must not be exclusive")
+  // Once s2 points elsewhere, s1 becomes exclusive
+  let _ = db.run("UPDATE sessions SET cwd='' WHERE key='s2'", [])
+  debug_assert(exclusive_paths(db, "s1"), "unshared session becomes exclusive")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "archive_policy isolates workspaces in SQLite and reads pre-existing rows" {
+  let dir = scratch("archive-policy-ws")
+  let data = dir + "/data"
+  debug_assert(station_sys::mkdir_p(data + "/mesh"), "mesh dir")
+  debug_assert(station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"workspace\":\"w1\"}".to_bytes()), "cloud.json")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  ensure_archive_policy_table(db)
+  // Pre-seed home workspace (ws IS NULL) row directly in SQLite
+  let home_pol = "{\"policy\":\"Home rule\",\"options\":[{\"id\":\"a\",\"name\":\"A\",\"rubric\":\"r\",\"archive\":true},{\"id\":\"k\",\"name\":\"K\",\"rubric\":\"r\",\"archive\":false}]}"
+  let _ = db.run("INSERT INTO archive_policy(at,policy,author,summary,ws) VALUES(1000,?,'{}','init',NULL)", [base_codec::json_str(home_pol)])
+  // Seed a distinct joined workspace w2 row
+  let w2_pol = "{\"policy\":\"W2 rule\",\"options\":[{\"id\":\"a\",\"name\":\"A\",\"rubric\":\"r\",\"archive\":true},{\"id\":\"k\",\"name\":\"K\",\"rubric\":\"r\",\"archive\":false}]}"
+  let _ = db.run("INSERT INTO archive_policy(at,policy,author,summary,ws) VALUES(2000,?,'{}','init','w2')", [base_codec::json_str(w2_pol)])
+  let r_home = db.first("SELECT policy FROM archive_policy WHERE ws IS ? ORDER BY id DESC LIMIT 1", [base_codec::json_null()])
+  let r_w2 = db.first("SELECT policy FROM archive_policy WHERE ws IS ? ORDER BY id DESC LIMIT 1", [base_codec::json_str("w2")])
+  let r_w3 = db.first("SELECT policy FROM archive_policy WHERE ws IS ? ORDER BY id DESC LIMIT 1", [base_codec::json_str("w3")])
+  match r_home { Ok(Some(row)) => debug_assert(text_column(row, "policy").contains("Home rule"), "home policy"); _ => panic("missing home policy") }
+  match r_w2 { Ok(Some(row)) => debug_assert(text_column(row, "policy").contains("W2 rule"), "w2 policy"); _ => panic("missing w2 policy") }
+  match r_w3 { Ok(None) => (); _ => panic("w3 must not inherit w1 or w2 policy") }
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "skill_component rejects path traversal and non-markdown names" {
+  debug_assert(skill_component("demo") && skill_component("SKILL.md"), "valid names")
+  for bad in ["", ".", "..", "../secret", "a/b", "a\\b", "demo/.."] {
+    debug_assert(!skill_component(bad), "rejected: " + bad)
+  }
+}
+
+test "job_stop waiters receive error when terminal state persist updates 0 rows or fails" {
+  let dir = scratch("job-stop-persist")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let schedule = JobSchedule::{adopted:Map::new(),stop_waiters:Map::new(),next_check:0L,through:-1L}
+  let job = station_jobs::JobRecord::{
+    id:"j1",session:"s1",name:"demo",command:"sleep 10",cwd:dir,port:None,token:"tok1",
+    state:station_jobs::JobState::Stopped,pgid:None,start_time_ms:None,exit_code:Some(0),
+    started_at:100L,ended_at:Some(200L),restarts:0,log_path:dir + "/j1.log",watch:false,
+    queued:false,screen:false,small:false,ran_at:Some(100L),notices:[],next_restart_at:None,stop_deadline_at:None
+  }
+  // 1. DB error (missing jobs table) must wake waiter with isError:true and clear map.
+  let ch_err : Channel[host_http::Reply] = Channel::new(1)
+  schedule.stop_waiters.set("j1", [("1", host_http::Pending::waiting(ch_err))])
+  debug_assert(persist_job_state(db, schedule, job).is_some(), "missing table returns error")
+  debug_assert(schedule.stop_waiters.get("j1").is_none(), "waiter removed on db error")
+  match ch_err.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200 && r.body.contains("\"isError\":true"), "db error reported as tool error: " + r.body)
+    _ => panic("waiter hung on db error")
+  }
+  // 2. 0 rows updated (Ok(false)) must wake waiter with isError:true rather than false success.
+  let _ = db.exec("CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, pgid INTEGER, exit_code INTEGER, ended_at INTEGER, started_at INTEGER, ran_at INTEGER, restarts INTEGER, token TEXT, queued INTEGER)")
+  let _ = db.exec("CREATE TABLE processes (pgid INTEGER PRIMARY KEY, started_at INTEGER, runtime TEXT, label TEXT)")
+  let ch_miss : Channel[host_http::Reply] = Channel::new(1)
+  schedule.stop_waiters.set("j1", [("2", host_http::Pending::waiting(ch_miss))])
+  debug_assert(persist_job_state(db, schedule, job).is_some(), "0-row update returns error")
+  debug_assert(schedule.stop_waiters.get("j1").is_none(), "waiter removed on 0-row update")
+  match ch_miss.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200 && r.body.contains("\"isError\":true"), "0-row update reported as tool error: " + r.body)
+    _ => panic("waiter hung on 0-row update")
+  }
+  // 3. Matching row updated (Ok(true)) persists stopped and wakes waiter with success.
+  let _ = db.run("INSERT INTO jobs(id,state,pgid,exit_code,ended_at,ran_at,restarts,token,queued) VALUES('j1','running',1234,NULL,NULL,100,0,'tok1',1)", [])
+  let _ = db.run("INSERT INTO processes(pgid,started_at,runtime,label) VALUES(1234,100,'job','job: demo')", [])
+  let ch_ok : Channel[host_http::Reply] = Channel::new(1)
+  schedule.stop_waiters.set("j1", [("3", host_http::Pending::waiting(ch_ok))])
+  debug_assert(persist_job_state(db, schedule, job).is_none(), "matching row update succeeds")
+  debug_assert(schedule.stop_waiters.get("j1").is_none(), "waiter removed on success")
+  match ch_ok.try_recv() {
+    Ok(Some(r)) => debug_assert(r.status == 200 && !r.body.contains("\"isError\":true") && r.body.contains("is stopped."), "success reply: " + r.body)
+    _ => panic("waiter hung on success")
+  }
+  match db.first("SELECT state,queued FROM jobs WHERE id='j1'", []) {
+    Ok(Some(row)) => {
+      debug_assert(text_column(row, "state") == "stopped", "row persisted stopped")
+      debug_assert(sql_db::row_val(row,"queued") is Num(n,_) && n == 0.0,"terminal state clears the queue flag")
+    }
+    _ => panic("missing persisted job row")
+  }
+  debug_assert(db.first("SELECT 1 FROM processes WHERE pgid=1234", []) is Ok(None), "stopped job process record removed")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

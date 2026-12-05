@@ -2,6 +2,7 @@
 // profile's own endpoint and key, and never gives the provider tools.
 import { DSH_KEY, dshRoute, expandRoute, profileEnv } from "../agents/profiles.ts";
 import type { RunOn } from "./accounts.ts";
+import { refusesModel } from "./config.ts";
 import { profileFetch } from "../ops/agent-env.ts";
 
 export type TitleCompletion = { endpoint: string; key: string; model: string; headers: Record<string, string> };
@@ -10,8 +11,10 @@ export function titleCompletion(profile: RunOn, model: string | null, session: s
   if (!profile.runtimes.includes("dsh")) return null;
   const route = dshRoute(profile);
   if (!route || (route.kind === "pi" && route.api !== "openai-completions")) return null;
-  const chosen = model ? (profile.spelling(model) ?? model) : profile.model ?? (route.kind === "deepseek" ? "deepseek-v4-flash" : undefined);
-  if (!chosen) return null;
+  const chosen = model
+    ? (profile.spelling(model) ?? (refusesModel(profile, model) ? undefined : model))
+    : (profile.model ?? (route.kind === "deepseek" ? "deepseek-v4-flash" : undefined));
+  if (!chosen || refusesModel(profile, chosen)) return null;
   const env = profileEnv(profile, "dsh");
   const key = route.kind === "deepseek" ? env.DEEPSEEK_API_KEY : env[DSH_KEY];
   const base = route.kind === "deepseek" ? "https://api.deepseek.com" : route.baseURL;

@@ -11,6 +11,7 @@ import type { Runner } from "./runtime.ts";
 import "./i18n.ts";
 import * as form from "./lock-form.ts";
 import { hex, sha256, utf8 } from "./util.ts";
+import { ed25519StrictOk } from "./vault/verified.ts";
 
 export type Sig = { key: string; alg: "Ed25519"; sig: string };
 export type Entry = { v: 1; ws: string; seq: number; prev: string | null; at: number; kind: string; body: unknown; sig: Sig };
@@ -186,3 +187,44 @@ export function readHead(v: unknown): Head | null {
 
 /// How long a device added from a web page lasts.
 export const WEB_DEVICE_SECS = 30 * 86400;
+
+const HEX64_RESET = /^[0-9a-f]{64}$/;
+const HEX128_RESET = /^[0-9a-f]{128}$/;
+
+/// Signed proof emitted by a station when `stillfail lock reset` removes its pinned lock file for `(ws, genesis)`.
+export type LockResetReceipt = {
+  ws: string;
+  station: string;
+  genesis: string;
+  at: number;
+  sig: string;
+};
+
+/// Canonical Ed25519 signing payload for a station lock-reset receipt.
+export function lockResetMessage(ws: string, station: string, genesis: string, at: number): string {
+  return `stillfail-lock-reset-v1:${ws}:${station}:${genesis}:${at}`;
+}
+
+/// Validates the shape of a station lock-reset receipt (signature checked separately).
+export function parseLockResetReceipt(raw: unknown): LockResetReceipt | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ws !== "string" || r.ws.length === 0 || r.ws.length > 128 || r.ws.includes(":")) return null;
+  if (typeof r.station !== "string" || !HEX64_RESET.test(r.station)) return null;
+  if (typeof r.genesis !== "string" || !HEX64_RESET.test(r.genesis)) return null;
+  if (typeof r.at !== "number" || !Number.isSafeInteger(r.at) || r.at < 0) return null;
+  if (typeof r.sig !== "string" || !HEX128_RESET.test(r.sig)) return null;
+  return { ws: r.ws, station: r.station, genesis: r.genesis, at: r.at, sig: r.sig };
+}
+
+/// Validates and cryptographically verifies (strict RFC 8032 Ed25519) a station lock-reset receipt against `(ws, station, genesis)`.
+export function verifyLockResetReceipt(ws: string, station: string, genesis: string, raw: unknown): LockResetReceipt | null {
+  const r = parseLockResetReceipt(raw);
+  if (r === null || r.ws !== ws || r.station !== station || r.genesis !== genesis) return null;
+  try {
+    if (!ed25519StrictOk(unhex(r.sig), utf8(lockResetMessage(ws, station, genesis, r.at)), unhex(station))) return null;
+  } catch {
+    return null;
+  }
+  return r;
+}

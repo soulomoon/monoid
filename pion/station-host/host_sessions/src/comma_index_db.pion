@@ -1,0 +1,300 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_sys"
+
+// An index Comma keeps a copy of (station/src/comma/stats.ts `RevIndex`), in the workspace's database beside Node's
+// (`<data>/comma-indexes/<sha256 of its id>.db`, the same tables, meta keys and prune trigger): rows numbered by `rev`
+// within an `epoch`, a row gone leaving a tombstone until every reader's Comma holds it, so a hand-over between the
+// engines keeps Comma's copy. Only the index keeper's thread opens it for writes (`comma_indexes.pion`) besides one build.
+
+// Comma's bounds on a page: rows, and bytes of its rows as JSON (stats.ts PAGE_ROWS, PAGE_BYTES).
+let INDEX_PAGE_ROWS : Int = 200
+let INDEX_PAGE_BYTES : Int = 61440
+
+// A row as an index keeps it: its key's bytes (as hex, since a Stats key holds NULs) and its body.
+struct IndexRow {
+  key_hex : String
+  key : String
+  kind : String
+  rev : Int64
+  removed : Bool
+  json : String
+}
+
+struct RevIndex {
+  db : sql_db::Db
+  name : String
+  // What each reader's Comma holds: tombstones go once every one holds them.
+  held : Map[Int64, Int64]
+  mut next_token : Int64
+  mut guarded : Bool
+}
+
+fn index_db_err(e : sql_db::SqlError) -> String { e.message }
+
+fn ix[T](r : Result[T, sql_db::SqlError]) -> Result[T, String] { match r { Ok(v) => Ok(v); Err(e) => Err(e.message) } }
+
+fn RevIndex::open(db : sql_db::Db, name : String) -> Result[RevIndex, String] {
+  ix(db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))?
+  ix(db.exec("CREATE TABLE IF NOT EXISTS " + name + " (key TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, rev INTEGER NOT NULL, json TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0)"))?
+  ix(db.exec("CREATE INDEX IF NOT EXISTS " + name + "_rev ON " + name + " (rev)"))?
+  Ok(RevIndex::{ db: db, name: name, held: Map::new(), next_token: 1L, guarded: false })
+}
+
+fn RevIndex::meta(self : RevIndex, key : String) -> Option[String] {
+  match self.db.first("SELECT value FROM meta WHERE key = ?1", [base_codec::json_str(self.name + "." + key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "value") { Str(s) => Some(s); _ => None }
+    _ => None
+  }
+}
+
+fn RevIndex::set_meta(self : RevIndex, key : String, value : String) -> Result[Unit, String] {
+  let _ = ix(self.db.run("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [base_codec::json_str(self.name + "." + key), base_codec::json_str(value)]))?
+  Ok(())
+}
+
+// Its epoch as Comma is told it: the Stats index's names the keys taken whole (`keys1`), both the prune floor (`gc1`).
+fn RevIndex::epoch(self : RevIndex) -> String {
+  let epoch = match self.meta("epoch") {
+    Some(e) => e
+    None => {
+      let e = station_sys::random_hex(16).unwrap_or(clock_monotonic_us().to_string())
+      let _ = self.set_meta("epoch", e)
+      e
+    }
+  }
+  if self.name == "stats_index" { epoch + ".keys1.gc1" } else { epoch + ".gc1" }
+}
+
+fn meta_count(v : Option[String]) -> Int64 {
+  match v { Some(s) => base_codec::parse_int64_str(s.trim()).unwrap_or(0L); None => 0L }
+}
+
+fn RevIndex::rev(self : RevIndex) -> Int64 { meta_count(self.meta("rev")) }
+
+// The greatest revision of a tombstone already pruned; it outlives readers gone and restarts.
+fn RevIndex::pruned(self : RevIndex) -> Int64 { meta_count(self.meta("pruned")) }
+
+// Installed once a reader follows (after the process before has gone: a schema lock at start could stop the hand-over).
+fn RevIndex::guard_prunes(self : RevIndex) -> Unit {
+  if self.guarded { return }
+  let n = self.name
+  let _ = self.db.exec("CREATE TRIGGER IF NOT EXISTS " + n + "_pruned AFTER DELETE ON " + n + "\n      WHEN OLD.removed = 1 AND OLD.rev > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = '" + n + ".pruned'), 0)\n      BEGIN\n        INSERT INTO meta (key, value) VALUES ('" + n + ".pruned', CAST(OLD.rev AS TEXT))\n          ON CONFLICT (key) DO UPDATE SET value = excluded.value;\n      END;")
+  self.guarded = true
+}
+
+fn json_int64_of(v : base_codec::Json) -> Int64 { match v { Num(d, _) => d.to_int64(); _ => 0L } }
+
+fn RevIndex::since(self : RevIndex, since : Int64, limit : Int, omit_tombstone_body : Bool = false) -> Result[Array[IndexRow], String] {
+  let body_col = if omit_tombstone_body { "CASE WHEN removed IS NOT 0 THEN '' ELSE json END AS json" } else { "json" }
+  let rows = ix(self.db.all("SELECT lower(hex(CAST(key AS BLOB))) AS k, kind, rev, (removed IS NOT 0) AS removed, " + body_col + " FROM " + self.name + " WHERE rev > ?1 ORDER BY rev LIMIT ?2", [sql_db::int64_to_json(since), base_codec::json_int(limit)]))?
+  let out : Array[IndexRow] = []
+  for r in rows {
+    let k = match sql_db::row_val(r, "k") { Str(s) => s; _ => "" }
+    let key = match base_codec::hex_decode(k) { Some(b) => b.to_string(); None => "" }
+    out.push(IndexRow::{ key_hex: k, key: key, kind: match sql_db::row_val(r, "kind") { Str(s) => s; _ => "" }, rev: json_int64_of(sql_db::row_val(r, "rev")), removed: json_int64_of(sql_db::row_val(r, "removed")) != 0L, json: match sql_db::row_val(r, "json") { Str(s) => s; _ => "" } })
+  }
+  Ok(out)
+}
+
+// A new reader (a socket, even one replacing another of the same connect).
+fn RevIndex::following(self : RevIndex) -> Int64 {
+  self.guard_prunes()
+  let t = self.next_token
+  self.next_token = t + 1L
+  self.held.set(t, 0L)
+  t
+}
+
+fn RevIndex::observed(self : RevIndex, token : Int64, through : Int64) -> Unit {
+  if self.held.contains(token) { self.held.set(token, through) }
+}
+
+// What reader `token`'s Comma holds now; tombstones every reader holds go.
+fn RevIndex::hold(self : RevIndex, token : Int64, through : Int64) -> Unit {
+  self.guard_prunes()
+  self.held.set(token, through)
+  let mut all = through
+  for t in self.held.keys() { let v = self.held[t]; if v < all { all = v } }
+  let _ = self.db.run("DELETE FROM " + self.name + " WHERE removed = 1 AND rev <= ?1", [sql_db::int64_to_json(all)])
+}
+
+fn RevIndex::gone(self : RevIndex, token : Int64) -> Unit { let _ = self.held.remove(token) }
+
+// The rows `given` (key -> (kind, json)), written where they changed; a row not given is tombstoned where `drop` says
+// (`scan`: false looks at none, a chats-only build's Stats rows: stats.ts `write(stats, () => false, () => [])`).
+// Inside the caller's transaction; how many rows changed.
+fn RevIndex::write(self : RevIndex, given : Array[(String, String, String)], drop : (base_codec::Json) -> Bool, scan : Bool = true) -> Result[Int, String] {
+  let mut rev = self.rev()
+  let mut changed = 0
+  let keys : Map[String, Bool] = Map::new()
+  for g in given {
+    let (key, kind, json) = g
+    let hex = bytes_hex_lower(key.to_bytes())
+    keys.set(hex, true)
+    let had = ix(self.db.first("SELECT json, (removed IS NOT 0) AS removed FROM " + self.name + " WHERE key = ?1", [base_codec::json_str(key)]))?
+    let same = match had {
+      Some(r) => match sql_db::row_val(r, "json") { Str(t) => t == json && json_int64_of(sql_db::row_val(r, "removed")) == 0L; _ => false }
+      None => false
+    }
+    if same { continue }
+    rev = rev + 1L
+    let _ = ix(self.db.run("INSERT INTO " + self.name + " (key, source, kind, rev, json, removed) VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT (key) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0", [base_codec::json_str(key), base_codec::json_str(COMMA_SOURCE), base_codec::json_str(kind), sql_db::int64_to_json(rev), base_codec::json_str(json)]))?
+    changed = changed + 1
+  }
+  let kept = if scan { ix(self.db.all("SELECT lower(hex(CAST(key AS BLOB))) AS k, json FROM " + self.name + " WHERE removed = 0", []))? } else { [] }
+  for k in kept {
+    let hex = match sql_db::row_val(k, "k") { Str(s) => s; _ => continue }
+    if keys.contains(hex) { continue }
+    let body = match base_codec::json_parse(match sql_db::row_val(k, "json") { Str(s) => s; _ => "" }) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    if !drop(body) { continue }
+    rev = rev + 1L
+    // (the key as its bytes are kept: a text bound from here would stop at a NUL)
+    let _ = ix(self.db.run("UPDATE " + self.name + " SET removed = 1, rev = ?1 WHERE key = CAST(x'" + hex + "' AS TEXT)", [sql_db::int64_to_json(rev)]))?
+    changed = changed + 1
+  }
+  if changed > 0 { self.set_meta("rev", rev.to_string())? }
+  Ok(changed)
+}
+
+// ── the pages a reader sends (stats.ts `probePage`, `readNextPage`, `IndexSync`) ──────────────────────────────────
+
+// What Comma holds of an index.
+struct IndexHeld {
+  epoch : Option[String]
+  through : Int64
+}
+
+fn index_page_json(epoch : String, reset : Bool, since : Int64, through : Int64, rows : Array[base_codec::Json]) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("epoch", base_codec::json_str(epoch)), ("reset", base_codec::json_bool(reset)), ("since", sql_db::int64_to_json(since)),
+    ("through", sql_db::int64_to_json(through)), ("rows", base_codec::json_arr(rows)),
+  ]))
+}
+
+// The page that only asks what Comma holds: applying it changes nothing.
+fn index_probe_page(index : RevIndex) -> String {
+  let rev = index.rev()
+  index_page_json(index.epoch(), false, rev, rev, [])
+}
+
+// One page read in one snapshot (`readNextPage`): None once Comma holds all.
+struct NextPage {
+  page : Option[String]
+  reset : Bool
+  limit : Int
+  taken : Int
+  byte_limited : Bool
+  row_limited : Bool
+}
+
+fn read_next_page(index : RevIndex, held : IndexHeld, wire : (IndexRow) -> Option[base_codec::Json], reset_if : (Int64, Int64, String) -> Bool, requested : Int, omit_tombstone_body : Bool = false) -> Result[NextPage, String] {
+  let slice = index.db.read_snapshot_err(index_db_err, fn() -> Result[(String, Int64, Bool, Int64, Int, Option[Array[IndexRow]]), String] {
+    let epoch = index.epoch()
+    let rev = index.rev()
+    // (a floor ahead of its revision, restored or damaged, never resets for ever)
+    let pruned = index.pruned()
+    let floor = if pruned < rev { pruned } else { rev }
+    let forced = reset_if(floor, rev, epoch)
+    let reset = held.epoch != Some(epoch) || forced
+    let since = if reset { 0L } else { held.through }
+    let mut limit = if reset { INDEX_PAGE_ROWS } else { requested }
+    if !reset && since >= rev { return Ok((epoch, rev, reset, since, limit, None)) }
+    let mut changed = index.since(since, limit + 1, omit_tombstone_body=omit_tombstone_body)?
+    // (never a boundary within equal revisions: Comma acknowledges a revision alone)
+    if limit < INDEX_PAGE_ROWS && changed.length() > limit && changed[limit - 1].rev == changed[limit].rev {
+      limit = INDEX_PAGE_ROWS
+      changed = index.since(since, limit + 1, omit_tombstone_body=omit_tombstone_body)?
+    }
+    Ok((epoch, rev, reset, since, limit, Some(changed)))
+  })?
+  let (epoch, rev, reset, since, limit, got) = slice
+  let changed = match got { Some(c) => c; None => return Ok(NextPage::{ page: None, reset: false, limit: limit, taken: 0, byte_limited: false, row_limited: false }) }
+  let rows : Array[base_codec::Json] = []
+  let mut bytes = 2
+  let mut taken = 0
+  let mut last = since
+  let mut byte_limited = false
+  let mut i = 0
+  while i < changed.length() && i < limit {
+    let row = changed[i]
+    let sent = wire(row)
+    let size = match sent { Some(j) => base_codec::json_stringify(j).to_bytes().length() + 1; None => 0 }
+    if rows.length() > 0 && bytes + size > INDEX_PAGE_BYTES { byte_limited = true; break }
+    match sent { Some(j) => rows.push(j); None => () }
+    bytes = bytes + size
+    taken = taken + 1
+    last = row.rev
+    i = i + 1
+  }
+  // (a page short of the end brings Comma to its last row; the last page to the index's rev, past pruned tombstones)
+  let through = if taken < changed.length() { last } else { rev }
+  Ok(NextPage::{ page: Some(index_page_json(epoch, reset, since, through, rows)), reset: reset, limit: limit, taken: taken, byte_limited: byte_limited, row_limited: !byte_limited && taken == limit && changed.length() > limit })
+}
+
+// One reader following an index: a reset clears Comma's copy only on its first page, and while it pages the reader holds
+// its acknowledged place so another cannot prune a tombstone it still needs.
+struct IndexSync {
+  token : Int64
+  mut resetting : Bool
+  mut reset_floor : Int64
+  mut page_rows : Int
+}
+
+fn IndexSync::new(index : RevIndex) -> IndexSync {
+  IndexSync::{ token: index.following(), resetting: false, reset_floor: 0L, page_rows: INDEX_PAGE_ROWS }
+}
+
+// The next page after Comma answered `held`; None once it holds all of the index.
+fn IndexSync::next(self : IndexSync, index : RevIndex, held : IndexHeld, wire : (IndexRow) -> Option[base_codec::Json], omit_tombstone_body : Bool = false) -> Result[Option[String], String] {
+  let epoch_now = index.epoch()
+  index.observed(self.token, if held.epoch == Some(epoch_now) { held.through } else { 0L })
+  let mut floor = 0L
+  let reset_if = fn(seen : Int64, rev : Int64, epoch : String) -> Bool {
+    floor = seen
+    held.epoch == Some(epoch) && (held.through > rev || (held.through < seen && (!self.resetting || seen > self.reset_floor)))
+  }
+  let mut result = read_next_page(index, held, wire, reset_if, self.page_rows, omit_tombstone_body=omit_tombstone_body)?
+  if result.limit < INDEX_PAGE_ROWS && result.row_limited {
+    // (small rows came: a whole page read again in a snapshot of its own, never rows of two snapshots together)
+    result = read_next_page(index, held, wire, reset_if, INDEX_PAGE_ROWS, omit_tombstone_body=omit_tombstone_body)?
+  }
+  // (learnt from the size on the wire, not as kept: a large Task body can make a small row)
+  self.page_rows = if result.byte_limited { let n = 2 * (result.taken + 1); if n < 8 { 8 } else if n > INDEX_PAGE_ROWS { INDEX_PAGE_ROWS } else { n } } else { INDEX_PAGE_ROWS }
+  match result.page {
+    Some(_) => {
+      if result.reset {
+        self.resetting = true
+        self.reset_floor = floor
+        index.observed(self.token, 0L)
+      }
+    }
+    None => {
+      self.resetting = false
+      index.hold(self.token, held.through)
+    }
+  }
+  Ok(result.page)
+}
+
+// Comma's answer to a page, or None when it is not one (stats.ts `heldFrom`).
+fn index_held_from(result : base_codec::Json) -> Option[IndexHeld] {
+  let fields = match result { Obj(fs) => fs; _ => return None }
+  let obj = base_codec::json_obj(fields)
+  let epoch = match base_codec::json_get(obj, "epoch") { None | Some(Null) => None; Some(Str(s)) => Some(s); Some(_) => return None }
+  let through = match base_codec::json_get(obj, "through") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
+  Some(IndexHeld::{ epoch: epoch, through: through })
+}
+
+// A Stats index row as `stats.index` carries it: its key opaque to Comma (`sf1:` and the SHA-256 of its bytes).
+fn index_stats_wire(row : IndexRow) -> Option[base_codec::Json] {
+  let key_bytes = match base_codec::hex_decode(row.key_hex) { Some(b) => b; None => row.key.to_bytes() }
+  let key = "sf1:" + bytes_hex_lower(crypto::sha256(key_bytes))
+  let head = [("key", base_codec::json_str(key)), ("source", base_codec::json_str(COMMA_SOURCE)), ("kind", base_codec::json_str(row.kind)), ("rev", sql_db::int64_to_json(row.rev))]
+  if row.removed { head.push(("removed", base_codec::json_bool(true))); return Some(base_codec::json_obj(head)) }
+  match base_codec::json_parse(row.json) {
+    Ok(j) => { head.push(("row", j)); Some(base_codec::json_obj(head)) }
+    Err(_) => None
+  }
+}

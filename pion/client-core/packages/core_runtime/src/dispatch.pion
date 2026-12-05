@@ -1,0 +1,246 @@
+// Requests the runtime hands to `sess.core` and the refresh cascades that follow calls and confirmed
+// resource keys.
+
+import "base_codec"
+import "protocol"
+import "sql"
+import "store"
+
+/// The runtime topic a call answered by `sess.core` changes, refreshed after it.
+fn affected_topic_for_call(call_name : String) -> Option[String] {
+  if call_name == "settings.set" {
+    return Some("settings")
+  }
+  if call_name == "prefs.set" || call_name == "client.device" || call_name == "keys.set" {
+    return Some("prefs")
+  }
+  if call_name == "notify.permission" || call_name == "notify.set" || call_name == "notice.claim" {
+    return Some("notify")
+  }
+  if call_name == "chat.draft" || call_name == "draft.put" {
+    return Some("draft")
+  }
+  if call_name.starts_with("composer.") {
+    return Some("composer")
+  }
+  if call_name == "account.switch" || call_name == "auth.complete" {
+    return Some("accounts")
+  }
+  if call_name == "preset.copy" {
+    return Some("presets")
+  }
+  if call_name == "files.tabs" {
+    return Some("prefs")
+  }
+  if call_name == "chat.send" || call_name == "decision.answer" || call_name == "decision.reply" ||
+  call_name == "chat.retry" || call_name == "chat.discard" {
+    return Some("chat")
+  }
+  if call_name == "chat.read" || call_name == "chat.rename" || call_name == "chat.pin" ||
+  call_name == "chat.archive" || call_name == "chat.hide" || call_name == "chat.mute" ||
+  call_name == "chat.keep" || call_name == "chat.delete" || call_name == "chat.create" {
+    return Some("chats")
+  }
+  None
+}
+
+/// Answer a message that does not parse: `bad_message` to its `id` when it has one.
+fn emit_invalid_message(sess : RuntimeSession, raw : base_codec::Json, msg : String) -> Unit {
+  match protocol::wire_error_id(raw) {
+    Some(err_id) => {
+      let ev = protocol::CoreEvent::Err(err_id, protocol::CoreError::{ code: "bad_message", message: msg })
+      let (out_j, out_b) = if base_codec::json_get(raw, "subscribe").is_some() {
+        protocol::encode_sub_event_with_auth(ev, sess.core.wire_out_gen_for_raw_subscribe(raw))
+      } else {
+        protocol::encode_core_event(ev)
+      }
+      emit_wire(out_j, payload=out_b)
+    }
+    None => ()
+  }
+}
+
+/// Answer `auth.refresh`: refresh `params.sub`'s (or the viewer's) Cloud token.
+fn handle_auth_refresh_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let sub = match opt_str_param(params, "sub") {
+    Some(s) => if s.length() > 0 { s } else { sess_viewer_sub(sess) }
+    None => sess_viewer_sub(sess)
+  }
+  if sub.length() == 0 {
+    emit_call_err(id, "bad_params", "missing sub")
+    return
+  }
+  runtime_refresh_account_token(sess, sub, fn(res : Result[String, String]) -> Unit {
+    let ev = match res {
+      Ok(_) => protocol::CoreEvent::Ok(id, base_codec::json_obj([("ok", base_codec::json_bool(true))]), None)
+      Err(msg) => protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "auth_error", message: msg })
+    }
+    emit_reply(ev)
+  })
+  let _ = drain_and_emit(sess)
+}
+
+/// The chat keys a `chats` call changed (`station` + `id`/`session`, or `station` + `thread` looked up
+/// before the call runs), `None` when the whole list must be rebuilt.
+fn call_changed_chat_keys(sess : RuntimeSession, params : base_codec::Json) -> Option[Array[(String, String)]] {
+  match (opt_str_param(params, "station"), opt_str_param(params, "id")) {
+    (Some(s), Some(cid)) => Some([(s, cid)])
+    _ => match (opt_str_param(params, "station"), opt_str_param(params, "session")) {
+      (Some(s), Some(cid)) => Some([(s, cid)])
+      _ => match base_codec::json_get(params, "thread") {
+        Some(base_codec::Json::Num(n, _)) => {
+          let th = n.to_int()
+          let st_addr = match opt_str_param(params, "station") {
+            Some(s) => if s.length() > 0 { s } else { sess.core.station }
+            None => sess.core.station
+          }
+          match store::get_chat_by_thread(sess.db, st_addr, th) {
+            sql::SqlResult::Ok(Some(rec)) => Some([(st_addr, rec.id)])
+            _ => None
+          }
+        }
+        _ => None
+      }
+    }
+  }
+}
+
+/// The topics refreshed after a call's own topic (`affected_topic_for_call`), in order.
+fn call_refresh_followers(tname : String) -> Array[String] {
+  if tname == "chats" || tname == "chat" {
+    ["workspaceMarks", "chatRow"]
+  } else if tname == "prefs" {
+    // (the language: an open chat's coded notices, a new chat's page, a model control and the forms said again in it)
+    let out = ["chats", "chat", "workspaceMarks", "newChat", "pick", "adbShare", "adbCard", "station", "stationPart", "filesTabs", "driveBrowse", "connects"]
+    let forms = sync::form_topic_names()
+    for i in 0..<forms.length() {
+      out.push(forms[i])
+    }
+    out
+  } else if tname == "presets" {
+    // (a preset's page reads the person's records: `views/presets.ts` `#one`)
+    ["preset"]
+  } else if tname == "composer" {
+    ["draft"]
+  } else if tname == "draft" {
+    ["composer"]
+  } else if tname == "accounts" {
+    ["workspaces"]
+  } else {
+    []
+  }
+}
+
+/// Hand one parsed request the runtime does not answer itself to `sess.core`, then refresh the
+/// runtime topics the call changed (`affected_topic_for_call`, `call_refresh_followers`).
+fn dispatch_to_core(sess : RuntimeSession, req : protocol::CoreRequest) -> Unit {
+  // Which account's database is mounted is the runtime's to change (account_switch.pion): another account switched
+  // to, or one signed out, before the core answers anything of it.
+  match req {
+    protocol::CoreRequest::Call(id, call_name, params, _) =>
+    if call_name == "auth.signOut" {
+      handle_sign_out_call(sess, id, params)
+      let _ = drain_and_emit(sess)
+      return
+    } else if call_name == "account.switch" && handle_account_switch_call(sess, id, params) {
+      let _ = drain_and_emit(sess)
+      return
+    } else if call_name == "auth.deleteAccount" {
+      handle_delete_account_call(sess, id, params)
+      let _ = drain_and_emit(sess)
+      return
+    } else if call_name == "client.syncAuth" {
+      handle_sync_auth_call(sess, id)
+      return
+    } else if call_name == "push.key" {
+      handle_push_key_call(sess, id)
+      let _ = drain_and_emit(sess)
+      return
+    } else if call_name == "client.wake" {
+      // (the runtime's: told to every station's mesh and stream, wake.pion)
+      handle_wake_call(sess, id, params)
+      let _ = drain_and_emit(sess)
+      return
+    }
+    _ => ()
+  }
+  // Read before `handle_request` runs: the call may move or drop the chat it names.
+  let refresh_info : Option[(String, Option[Array[(String, String)]])] = match req {
+    protocol::CoreRequest::Call(_, call_name, params, _) => match affected_topic_for_call(call_name) {
+      Some(tn) => {
+        let ck = if tn == "chats" { call_changed_chat_keys(sess, params) } else { None }
+        Some((tn, ck))
+      }
+      None => None
+    }
+    _ => None
+  }
+  let sub_topic_opt : Option[protocol::Topic] = match req {
+    protocol::CoreRequest::Subscribe(_, topic, _, _, _, _) => Some(topic)
+    protocol::CoreRequest::Unsubscribe(id, _, _) => sess.core.router.active_sub_topic(id)
+    _ => None
+  }
+  let previous_lang = sess.core.lang
+  match sess.core.handle_request(req) {
+    Some(ev) => {
+      let (out_j, out_b) = match sub_topic_opt {
+        Some(topic) => sess.core.encode_sub_event(topic, ev)
+        None =>
+        match ev {
+          protocol::CoreEvent::Unsubscribed(_, _) =>
+          protocol::encode_sub_event_with_auth(
+            ev,
+            protocol::WireOutGen::{ conn: sess.core.auth.conn_seq(), auth_gen: None, vault_gen: None },
+          )
+          _ => protocol::encode_core_event(ev)
+        }
+      }
+      emit_wire(out_j, payload=out_b)
+    }
+    None => ()
+  }
+  let _ = drain_and_emit(sess)
+  // (the workspaces followed or the one in view changed: their stations linked as they now say,
+  // `core/execute.ts` `prefsSet` -> `stations.reconcile`)
+  match req {
+    protocol::CoreRequest::Call(_, call_name, params, _) => if call_name == "prefs.set" {
+      if base_codec::json_get(params, "otherWorkspaces").is_some() || base_codec::json_get(params, "workspace").is_some() {
+        let _ = reconcile_station_autodial(sess)
+        read_linked_workspaces(sess)
+        autodial_focus_moved(sess)
+      }
+    } else if call_name == "client.focus" {
+      // (switched to a workspace whose stations wait to be dialed: dialed at once, `focusChanged`)
+      autodial_focus_moved(sess)
+    }
+    _ => ()
+  }
+  match refresh_info {
+    Some((tname, ck)) => {
+      emit_topic_refresh(sess, tname, changed_keys=ck)
+      let followers = call_refresh_followers(tname)
+      for i in 0..<followers.length() {
+        // views.ts chatPrefsIn: only these device preferences enter the chat projection.
+        if followers[i] == "chat" {
+          match req {
+            protocol::CoreRequest::Call(_, "prefs.set", patch, _) if sess.core.lang == previous_lang && base_codec::json_get(patch, "chatTabs").is_none() && base_codec::json_get(patch, "stationUpdatesDismissed").is_none() && base_codec::json_get(patch, "lang").is_none() => continue
+            _ => ()
+          }
+        }
+        emit_topic_refresh(sess, followers[i])
+      }
+    }
+    None => ()
+  }
+}
+
+/// Refresh the runtime topics a confirmed `PendingAuthConfirm` resource key unblocks.
+fn emit_auth_key_confirmed_refresh(sess : RuntimeSession, ws : String, key : String) -> Unit {
+  if key.starts_with("workspace:") && ws.length() > 0 {
+    clear_ws_confirm_401_counters(sess, ws)
+  }
+  let topics = sync::topics_for_confirmed_key(key)
+  for i in 0..<topics.length() {
+    emit_topic_refresh(sess, topics[i])
+  }
+}

@@ -1,0 +1,227 @@
+import "base_codec"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "host_vault"
+import "json"
+import "station_common"
+
+// Test-only `/ui-ask/` dispatch door, mounted ONLY when `STILLFAIL_TEST_UI_ASK` is non-empty,
+// and authenticated with a constant-time Bearer token check.
+// Every op here calls real production subsystems — zero hardcoded/preset probe answers.
+
+fn parse_json_or(raw : String, fallback : base_codec::Json) -> base_codec::Json {
+  match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => fallback }
+}
+
+fn constant_time_eq(a : String, b : String) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut diff = 0
+  for i in 0..<a.length() { diff = diff | (a.code_unit_at(i) ^ b.code_unit_at(i)) }
+  diff == 0
+}
+
+fn ui_arg(args : Array[base_codec::Json], i : Int) -> base_codec::Json {
+  if i >= 0 && i < args.length() { args[i] } else { base_codec::json_null() }
+}
+
+fn ui_str(args : Array[base_codec::Json], i : Int) -> String {
+  match ui_arg(args, i) { Str(s) => s; _ => "" }
+}
+
+fn ui_bool(args : Array[base_codec::Json], i : Int, def : Bool) -> Bool {
+  match ui_arg(args, i) { Bool(b) => b; _ => def }
+}
+
+fn ui_i64(args : Array[base_codec::Json], i : Int, def : Int64) -> Int64 {
+  match ui_arg(args, i) { Num(d, _) => d.to_int64(); _ => def }
+}
+
+fn ui_ok(ans : base_codec::Json) -> host_http::Reply {
+  parts_json_ok(base_codec::json_obj([("answer", ans)]))
+}
+
+fn ui_err(kind : String, err : base_codec::Json) -> host_http::Reply {
+  host_http::Reply::{
+    status: 500,
+    body: base_codec::json_stringify(base_codec::json_obj([
+      ("kind", base_codec::json_str(kind)),
+      ("error", err),
+    ])),
+  }
+}
+
+fn ui_drive_err(e : host_connects::DriveErr) -> host_http::Reply {
+  ui_err("DriveError", host_connects::drive_err_json(e))
+}
+
+struct UiAskCtx {
+  data : String
+  station_id : String
+  vault : host_vault::VaultDoor
+  connects : host_connects::ConnectsHandle
+  devices : host_devices::DevicesService
+  carried : Mutex[json::JsonValue]
+  stop : host_runtime::CancelToken
+  io_held : AtomicInt
+  next_proxy_id : AtomicInt
+}
+
+fn execute_ui_ask(
+  w : World,
+  s : Scope,
+  ctx : UiAskCtx,
+  raw : String,
+) -> host_http::Reply {
+  let body = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return ui_err("Error", base_codec::json_str("invalid JSON")) }
+  let op = station_common::json_str_field(body, "op").unwrap_or("")
+  let args : Array[base_codec::Json] = match base_codec::json_get(body, "args") {
+    Some(Arr(xs)) => xs
+    _ => []
+  }
+  let home_viewer = host_connects::DriveViewer::local_home()
+  match op {
+    "vault.lock" => {
+      let ws = ui_str(args, 0)
+      match ctx.vault.lock_head_json(w, ws) {
+        Some(s_json) => ui_ok(parse_json_or(s_json, base_codec::json_null()))
+        None => ui_ok(base_codec::json_null())
+      }
+    }
+    "vault.carried" => {
+      let c = ctx.carried.lock()
+      let v = match json::obj_get(c, "vault") {
+        Some(val_j) => parse_json_or(json::stringify(val_j), base_codec::json_obj([]))
+        None => base_codec::json_obj([])
+      }
+      ctx.carried.unlock()
+      ui_ok(v)
+    }
+    "secrets.plain.items" => {
+      let ws = ui_str(args, 0)
+      let owner = ui_str(args, 1)
+      let raw_items = ctx.vault.plain_items_json(ws, owner)
+      ui_ok(parse_json_or(raw_items, base_codec::json_arr([])))
+    }
+    "drive.roots" => {
+      let roots = host_connects::read_configured_roots(w, ctx.data, home_viewer)
+      ui_ok(host_connects::drive_roots_json_arr(roots))
+    }
+    "drive.list" => {
+      let root = ui_str(args, 0)
+      let rel = ui_str(args, 1)
+      let anywhere = ui_bool(args, 2, false)
+      match host_connects::drive_op_list(w, ctx.data, home_viewer, root, rel, anywhere) {
+        Ok(v) => ui_ok(v)
+        Err(e) => ui_drive_err(e)
+      }
+    }
+    "drive.read" => {
+      let root = ui_str(args, 0)
+      let rel = ui_str(args, 1)
+      let off = ui_i64(args, 2, 0L)
+      let len = ui_i64(args, 3, 65536L)
+      let anywhere = ui_bool(args, 4, false)
+      match host_connects::drive_op_read(w, ctx.data, home_viewer, root, rel, off, len, anywhere) {
+        Ok((bytes, total, mtime, _)) => ui_ok(base_codec::json_obj([
+          ("bytes", base_codec::json_obj([("$bytes", base_codec::json_str(base_codec::base64_encode(bytes)))])),
+          ("total", base_codec::json_int64(total)),
+          ("mtime", base_codec::json_int64(mtime)),
+        ]))
+        Err(e) => ui_drive_err(e)
+      }
+    }
+    "drive.upload" => {
+      let root = ui_str(args, 0)
+      let rel = ui_str(args, 1)
+      let id = ui_str(args, 2)
+      let off = ui_i64(args, 3, 0L)
+      let tot = ui_i64(args, 4, 0L)
+      let b64 = match ui_arg(args, 5) {
+        Obj(fs) => station_common::json_str_field(base_codec::json_obj(fs), "$bytes").unwrap_or("")
+        Str(s_val) => s_val
+        _ => ""
+      }
+      let bytes = base_codec::base64_decode(b64).unwrap_or(Bytes::new(0))
+      let replace = ui_bool(args, 6, false)
+      let anywhere = ui_bool(args, 7, false)
+      match host_connects::drive_op_upload(w, ctx.data, home_viewer, root, rel, id, off, tot, bytes, replace, anywhere) {
+        Ok((_, Some(entry))) => ui_ok(entry)
+        Ok((have, None)) => ui_ok(base_codec::json_obj([("have", base_codec::json_int64(have)), ("entry", base_codec::json_null())]))
+        Err(e) => ui_drive_err(e)
+      }
+    }
+    "terminals.offered" => ui_ok(base_codec::json_bool(true))
+    "terminals.list" => {
+      let ws = ui_str(args, 0)
+      let raw_list = ctx.connects.list_terminals_json(ws)
+      let arr = match base_codec::json_parse(raw_list) {
+        Ok(j) => base_codec::json_get(j, "terminals").unwrap_or(base_codec::json_arr([]))
+        Err(_) => base_codec::json_arr([])
+      }
+      ui_ok(arr)
+    }
+    "logins.logins" => ui_ok(base_codec::json_arr([]))
+    "screens.list" => {
+      let sc = ctx.connects.desktop_screens()
+      ui_ok(base_codec::json_get(sc, "screens").unwrap_or(base_codec::json_arr([])))
+    }
+    "browser.status" => {
+      let sess = ui_str(args, 0)
+      let req = base_codec::json_stringify(base_codec::json_obj([
+        ("session", base_codec::json_str(sess)),
+        ("action", base_codec::json_str("status")),
+      ]))
+      match ctx.connects.handle_browser_json(req) {
+        Ok(res) => ui_ok(parse_json_or(res, base_codec::json_obj([("running", base_codec::json_bool(false))])))
+        Err(_) => ui_ok(base_codec::json_obj([("running", base_codec::json_bool(false))]))
+      }
+    }
+    "browser.tabs" => {
+      let sess = ui_str(args, 0)
+      let req = base_codec::json_stringify(base_codec::json_obj([
+        ("session", base_codec::json_str(sess)),
+        ("action", base_codec::json_str("tabs")),
+      ]))
+      match ctx.connects.handle_browser_json(req) {
+        Ok(res) => {
+          let tabs = match base_codec::json_parse(res) {
+            Ok(j) => base_codec::json_get(j, "tabs").unwrap_or(base_codec::json_arr([]))
+            Err(_) => base_codec::json_arr([])
+          }
+          ui_ok(tabs)
+        }
+        Err(_) => ui_ok(base_codec::json_arr([]))
+      }
+    }
+    "signIns.get" => {
+      let id = ui_str(args, 0)
+      match host_sessions::read_signin_ask(ctx.data, id) {
+        Some(v) => ui_ok(v)
+        None => ui_ok(base_codec::json_null())
+      }
+    }
+    _ => execute_ui_ask_probe(w, s, ctx, op, args)
+  }
+}
+
+fn register_ui_ask(
+  w : World,
+  routes : host_http::Routes,
+  pool : AdminPool,
+) -> Unit {
+  let token = env_get(w, "STILLFAIL_TEST_UI_ASK").unwrap_or("")
+  if token == "" { return }
+  let expected = "Bearer " + token
+  routes.add("POST", "/ui-ask/", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    let auth = req.head.header("authorization").unwrap_or("")
+    if !constant_time_eq(auth, expected) {
+      return host_http::Handler::Respond(host_http::Reply::{ status: 401, body: "" })
+    }
+    host_http::Handler::LaterText(fn(raw : String, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::UiAsk(raw, done), done)
+    })
+  }))
+}

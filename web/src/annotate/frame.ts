@@ -493,5 +493,5 @@ function component(el: Element): string | null {
     }
   }
   if (!names.length) return null;
-  return names.join(" › ") + (source ? `（${source}）` : "");
+  return names.join(" › ") + (source ? ` (${source})` : "");
 }

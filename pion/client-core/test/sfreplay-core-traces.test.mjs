@@ -1,10 +1,10 @@
-// Gate #1: Real `apps/mbui/e2e/traces/` core end-to-end 0-diff replay through
+// Gate #1: Real `pion/app/e2e/traces/` core end-to-end 0-diff replay through
 // the compiled native Pion `core_runtime` (`core_api.h` + real Rust `libstillfail_shell` SQLite WAL +
 // real loopback HTTP/SSE station + real keyed deltas).
 //
 // Replays the 3 core traces:
 // 1. `agent-reply.trace`   — chat.send -> optimistic outbox -> SSE echo + agent reply -> chat/chats 0-diff
-// 2. `answer-option.trace` — interactive options card -> decision.answer (`quotes: [{ ts }]`) -> chat.read -> 0-diff
+// 2. `answer-option.trace` — interactive options card -> decision.answer (quoting the row card's message) -> chat.read -> 0-diff
 // 3. `draft-restart.trace` — chat.draft persisted to SQLite -> full core_runtime restart -> compact chat + draft 0-diff
 
 import assert from "node:assert/strict";
@@ -24,7 +24,7 @@ const pioncBin = process.env.PIONC || path.join(os.homedir(), ".pion/bin/pionc")
 const pionRtDir = process.env.PION_RT_DIR || path.join(os.homedir(), ".pion/share/pion/runtime");
 
 function loadTraceBaselines(traceFile) {
-  const fullPath = path.join(repoRoot, "apps/mbui/e2e/traces", traceFile);
+  const fullPath = path.join(repoRoot, "pion/app/e2e/traces", traceFile);
   const lines = fs.readFileSync(fullPath, "utf8").trim().split("\n");
   const subs = new Map();
   const state = new Map();
@@ -56,12 +56,12 @@ function findShellLib() {
     { lib: path.join(repoRoot, "client/target/debug/libstillfail_shell.so"), libsFile: null },
     { lib: path.join(repoRoot, "client/target/debug/libstillfail_shell.dylib"), libsFile: null },
     {
-      lib: path.join(repoRoot, "apps/mbui/out/core/aarch64-apple-darwin/libstillfail_shell.a"),
-      libsFile: path.join(repoRoot, "apps/mbui/out/core/shell-aarch64-apple-darwin.libs"),
+      lib: path.join(repoRoot, "pion/app/out/core/aarch64-apple-darwin/libstillfail_shell.a"),
+      libsFile: path.join(repoRoot, "pion/app/out/core/shell-aarch64-apple-darwin.libs"),
     },
     {
-      lib: path.join(repoRoot, "apps/mbui/out/core/x86_64-unknown-linux-gnu/libstillfail_shell.a"),
-      libsFile: path.join(repoRoot, "apps/mbui/out/core/shell-x86_64-unknown-linux-gnu.libs"),
+      lib: path.join(repoRoot, "pion/app/out/core/x86_64-unknown-linux-gnu/libstillfail_shell.a"),
+      libsFile: path.join(repoRoot, "pion/app/out/core/shell-x86_64-unknown-linux-gnu.libs"),
     },
   ];
   for (const c of candidates) {
@@ -85,7 +85,7 @@ function findShellLib() {
     }
   } catch {}
   throw new Error(
-    "libstillfail_shell not found; run `sh apps/mbui/scripts/pion-core.sh build darwin-arm64` first",
+    "libstillfail_shell not found; run `sh pion/app/scripts/core.sh apple` first",
   );
 }
 
@@ -124,19 +124,29 @@ before(() => {
   compileC(path.join(pionRtDir, "pion_rt.c"), pionRtO, [`-I${pionRtDir}`]);
   compileC(path.join(repoRoot, "pion/base/packages/shell/native/shell_pion.c"), shellO, ["-Wall", "-Wextra", "-Werror"]);
   compileC(path.join(repoRoot, "pion/client-core/packages/core_abi/native/core_pion.c"), coreO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "apps/mbui/src/host")}`, `-I${pionRtDir}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`, `-I${pionRtDir}`,
   ]);
   compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_runtime_bridge.c"), bridgeO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "apps/mbui/src/host")}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
   ]);
+  // secure.* (native/core_secure.h): the Keychain on macOS, files elsewhere
+  const secureO = path.join(buildDir, "core_secure.o");
+  const secureLibs = process.platform === "darwin" ? ["-framework", "Foundation", "-framework", "Security", "-framework", "LocalAuthentication"] : [];
+  if (process.platform === "darwin") {
+    compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_secure_apple.m"), secureO, [
+      "-Wall", "-Wextra", "-Werror", "-fobjc-arc", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
+    ]);
+  } else {
+    compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_secure_posix.c"), secureO, ["-Wall", "-Wextra", "-Werror"]);
+  }
   compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_runtime_stdio.c"), stdioO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "apps/mbui/src/host")}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
   ]);
 
   driverBin = path.join(buildDir, "core_runtime_stdio");
   execFileSync(
     "cc",
-    ["-O2", stdioO, bridgeO, coreO, shellO, staticLib, pionRtO, shellLib, ...extraLibs, "-lpthread", "-lm", "-ldl", "-o", driverBin],
+    ["-O2", stdioO, bridgeO, secureO, coreO, shellO, staticLib, pionRtO, shellLib, ...extraLibs, ...secureLibs, "-lpthread", "-lm", "-ldl", "-o", driverBin],
     { cwd: repoRoot, stdio: "pipe" },
   );
   assert.ok(fs.existsSync(driverBin), "core_runtime_stdio binary was not created");
@@ -249,7 +259,7 @@ function startMockStation(handler) {
       const jsonBody = rawBody ? (() => { try { return JSON.parse(rawBody); } catch { return rawBody; } })() : null;
       requests.push({ method: req.method, url: req.url, body: jsonBody });
 
-      if (req.method === "GET" && req.url === "/events") {
+      if (req.method === "GET" && req.url.split("?")[0] === "/events") {
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
@@ -338,7 +348,7 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
   const replyMsg = traceChatFinal.messages[3]; // seq 4
 
   const mock = await startMockStation((req, res, body) => {
-    if (req.method === "GET" && req.url === "/chats") {
+    if (req.method === "GET" && req.url === "/chats?shared=1") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -357,7 +367,7 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
       );
       return true;
     }
-    if (req.method === "GET" && req.url === "/lock") {
+    if (req.method === "GET" && req.url.split("?")[0] === "/lock") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end("{}");
       return true;
@@ -387,10 +397,14 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
 
   const core = new CoreRuntimeDriver(dataDir, mock.origin);
   try {
+    core.send({ id: 10, subscribe: { topic: "chats", scope: "" }, keyed: true });
+    core.send({ id: 11, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
     core.send({ id: 1, call: "station.connect", params: { station: "st-local" } });
     await core.waitFor((m) => m.id === 1 && m.ok?.connecting === true, "station.connect");
-    await core.waitFor((m) => m.event === "connection" && m.state === "connected", "SSE connected");
-    await core.waitFor((m) => m.event === "chats.changed", "initial chats snapshot");
+    await core.waitFor(
+      (m) => m.id === 10 && JSON.stringify(m).includes(traceRow.id),
+      "initial chats snapshot",
+    );
 
     // Push station overview + initial seq 1 & seq 2 from trace via SSE
     mock.pushSse("overview", { id: "st-local", name: "willow", online: true }, "ev-ov");
@@ -405,16 +419,22 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
       },
       "ev-1-2",
     );
-    await core.waitFor((m) => m.event === "entry" && m.n === 2, "initial entries 1..2");
+    await core.waitFor((m) => m.id === 11 && JSON.stringify(m).includes('"seq":2'), "initial entries 1..2");
 
-    // Subscribe to `chats` and `chat` (keyed: true)
-    core.send({ id: 10, subscribe: { topic: "chats", scope: "" }, keyed: true });
-    const chatsInit = await core.waitFor((m) => m.id === 10 && m.value !== undefined, "chats value");
-    let pionChats = chatsInit.value;
-
-    core.send({ id: 11, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
-    const chatInit = await core.waitFor((m) => m.id === 11 && m.value !== undefined, "chat value");
-    let pionChat = chatInit.value;
+    // Reconstruct current `chats` and `chat` state from initial value + deltas
+    let pionChats = core.messages.find((m) => m.id === 10 && m.value !== undefined)?.value;
+    let pionChat = core.messages.find((m) => m.id === 11 && m.value !== undefined)?.value;
+    for (const msg of core.messages) {
+      if (msg.id === 11 && msg.delta && pionChat) {
+        pionChat = collectionsTs.applyKeyed(structuredClone(pionChat), msg.delta);
+      }
+      if (msg.id === 10 && msg.delta && pionChats) {
+        pionChats = collectionsTs.applyKeyed(structuredClone(pionChats), msg.delta);
+      }
+    }
+    core.send({ id: 14, subscribe: { topic: "chat", station: "st-local", thread: 1 } });
+    let plainChat = (await core.waitFor((m) => m.id === 14 && m.value !== undefined, "plain chat initial value")).value;
+    const afterInitIdx = core.messages.length;
 
     // Replay the exact `chat.send` from `agent-reply.trace`
     core.send({
@@ -430,15 +450,23 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
     });
     await core.waitFor((m) => m.id === 12 && m.ok?.queued === true, "chat.send queued");
 
-    // Wait for agent reply seq 4 SSE event AND live keyed delta on sub 11 (`chat`)
-    await core.waitFor((m) => m.event === "entry" && m.n === 4, "agent reply seq 4");
+    // Wait for agent reply seq 4 live keyed delta on sub 11 (`chat`)
     await core.waitFor(
       (m) => m.id === 11 && Array.isArray(m.delta) && JSON.stringify(m.delta).includes('"seq":4'),
       "chat keyed delta seq 4",
     );
 
-    // Apply all keyed deltas received on sub 11 (`chat`) and re-subscribe fresh to verify exact state
-    for (const msg of core.messages) {
+    await core.waitFor(
+      (m) => m.id === 14 && Array.isArray(m.delta) && JSON.stringify(m.delta).includes('"seq":4'),
+      "plain chat delta seq 4",
+    );
+
+    // Apply the live updates and compare each subscription with a fresh value.
+    for (const msg of core.messages.slice(afterInitIdx)) {
+      if (msg.id === 14) {
+        if (msg.value !== undefined) plainChat = msg.value;
+        else if (msg.delta) plainChat = collectionsTs.applyKeyed(structuredClone(plainChat), msg.delta);
+      }
       if (msg.id === 11 && msg.delta) {
         pionChat = collectionsTs.applyKeyed(structuredClone(pionChat), msg.delta);
       }
@@ -456,6 +484,7 @@ test("Gate #1 Trace 1: agent-reply.trace full-pipeline 0-diff replay in Pion cor
       projectKeyChatSnapshot(traceChatFinal),
       "agent-reply.trace: Pion core_runtime chat snapshot must have 0 diffs vs trace baseline",
     );
+    assert.deepEqual(plainChat, chatFresh.value, "plain deltas reconstruct the fresh chat");
     assert.equal(pionChat.messages.length, traceChatFinal.messages.length, "keyed delta chat message count matches");
     assert.equal(pionChat.messages[3].text, replyMsg.text, "keyed delta delivered exact agent reply text");
 
@@ -486,7 +515,7 @@ test("Gate #1 Trace 2: answer-option.trace interactive card + decision.answer 0-
 
   let capturedAnswerPost = null;
   const mock = await startMockStation((req, res, body) => {
-    if (req.method === "GET" && req.url === "/chats") {
+    if (req.method === "GET" && req.url === "/chats?shared=1") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -499,13 +528,19 @@ test("Gate #1 Trace 2: answer-option.trace interactive card + decision.answer 0-
               lastActiveAt: msgs[5].createdAt,
               unread: true,
               mine: true,
+              // (what `decision.answer` answers: the card the row asks, views/calls.ts `#pendingCard`)
+              card: {
+                seq: msgs[3].seq,
+                card: msgs[3].card,
+                message: { seq: msgs[3].seq, ts: msgs[3].ts, text: msgs[3].text, authorName: msgs[3].authorName ?? msgs[3].by?.name ?? msgs[3].author },
+              },
             },
           ],
         }),
       );
       return true;
     }
-    if (req.method === "GET" && req.url === "/lock") {
+    if (req.method === "GET" && req.url.split("?")[0] === "/lock") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end("{}");
       return true;
@@ -540,10 +575,11 @@ test("Gate #1 Trace 2: answer-option.trace interactive card + decision.answer 0-
 
   const core = new CoreRuntimeDriver(dataDir, mock.origin);
   try {
+    core.send({ id: 19, subscribe: { topic: "chats", scope: "" }, keyed: true });
+    core.send({ id: 20, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
     core.send({ id: 1, call: "station.connect", params: { station: "st-local" } });
     await core.waitFor((m) => m.id === 1 && m.ok?.connecting === true, "station.connect");
-    await core.waitFor((m) => m.event === "connection" && m.state === "connected", "SSE connected");
-    await core.waitFor((m) => m.event === "chats.changed", "initial chats snapshot");
+    await core.waitFor((m) => m.id === 19 && JSON.stringify(m).includes(traceRow.id), "initial chats snapshot");
 
     // Push station overview + seq 1..4 (including the interactive options card at seq 4)
     mock.pushSse("overview", { id: "st-local", name: "willow", online: true }, "ev-ov");
@@ -555,11 +591,11 @@ test("Gate #1 Trace 2: answer-option.trace interactive card + decision.answer 0-
       },
       "ev-1-4",
     );
-    await core.waitFor((m) => m.event === "entry" && m.n === 4, "card entry seq 4");
+    await core.waitFor((m) => m.id === 20 && JSON.stringify(m).includes('"seq":4'), "card entry seq 4");
 
     // Verify projected interactive card before answering
-    core.send({ id: 20, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
-    const chatBefore = await core.waitFor((m) => m.id === 20 && m.value !== undefined, "chat before answer");
+    core.send({ id: 200, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
+    const chatBefore = await core.waitFor((m) => m.id === 200 && m.value !== undefined, "chat before answer");
     const pionCardMsg = chatBefore.value.messages.find((m) => m.seq === 4);
     assert.ok(pionCardMsg?.card, "seq 4 must project interactive card");
     assert.deepEqual(
@@ -580,7 +616,7 @@ test("Gate #1 Trace 2: answer-option.trace interactive card + decision.answer 0-
       },
     });
     await core.waitFor((m) => m.id === 21 && m.ok?.option === traceAnswerCall.params.option, "decision.answer ok");
-    await core.waitFor((m) => m.event === "entry" && m.n === 6, "follow-up entry seq 6");
+    await core.waitFor((m) => m.id === 20 && JSON.stringify(m).includes('"seq":6'), "follow-up entry seq 6");
 
     // Verify station received `quotes: [{ ts: card.ts }]` and exact option text
     assert.ok(capturedAnswerPost, "decision.answer must POST to /threads/1/messages");
@@ -627,7 +663,7 @@ test("Gate #1 Trace 3: draft-restart.trace SQLite draft persistence across resta
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pion-trace-draft-restart-"));
   const mock = await startMockStation((req, res) => {
-    if (req.method === "GET" && req.url === "/chats") {
+    if (req.method === "GET" && req.url === "/chats?shared=1") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -646,7 +682,7 @@ test("Gate #1 Trace 3: draft-restart.trace SQLite draft persistence across resta
       );
       return true;
     }
-    if (req.method === "GET" && req.url === "/lock") {
+    if (req.method === "GET" && req.url.split("?")[0] === "/lock") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end("{}");
       return true;
@@ -657,9 +693,11 @@ test("Gate #1 Trace 3: draft-restart.trace SQLite draft persistence across resta
   // Phase 1: ingest chat + entries and persist the trace's exact draft, then stop cleanly.
   const core1 = new CoreRuntimeDriver(dataDir, mock.origin);
   try {
+    core1.send({ id: 10, subscribe: { topic: "chats", scope: "" }, keyed: true });
+    core1.send({ id: 11, subscribe: { topic: "chat", station: "st-local", thread: 1 }, keyed: true });
     core1.send({ id: 1, call: "station.connect", params: { station: "st-local" } });
     await core1.waitFor((m) => m.id === 1 && m.ok?.connecting === true, "phase1 station.connect");
-    await core1.waitFor((m) => m.event === "connection" && m.state === "connected", "phase1 SSE connected");
+    await core1.waitFor((m) => m.id === 10 && JSON.stringify(m).includes(traceRow.id), "phase1 SSE connected");
 
     mock.pushSse("overview", { id: "st-local", name: "willow", online: true }, "ev-ov");
     mock.pushSse(
@@ -673,7 +711,7 @@ test("Gate #1 Trace 3: draft-restart.trace SQLite draft persistence across resta
       },
       "ev-1-2",
     );
-    await core1.waitFor((m) => m.event === "entry" && m.n === 2, "phase1 entries 1..2");
+    await core1.waitFor((m) => m.id === 11 && JSON.stringify(m).includes('"seq":2'), "phase1 entries 1..2");
 
     core1.send({
       id: 2,

@@ -14,7 +14,8 @@
 // - each background command and subagent is told as it starts (system/task_started, is_backgrounded; or task_updated
 //   with it later) and as it ends (task_notification, or task_updated with a final status); a subagent's own commands
 //   say owned_by_subagent. They all end with the process.
-import { link, mkdir, readdir, realpath, stat, symlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { link, mkdir, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { REPO_RULES_COMMAND, hookCommand, hookNode } from "./repo-rules.ts";
@@ -33,9 +34,11 @@ import { withShellCommand } from "../ops/shell-path.ts";
 import type { AgentsHost } from "./mb-agents.ts";
 import { TOOL_SERVERS, cleanEnv, unreachable, uuid, type BackgroundTask, type OpenOptions, type Profile } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 import { wall } from "../ops/fibers.ts";
 import { peerHttpBase } from "../tools/http.ts";
-import { Said, stationLang, tr } from "../ops/i18n.ts";
+import { Said } from "../ops/i18n.ts";
+import { code } from "../ops/notice-code.ts";
 
 type Json = any;
 
@@ -57,6 +60,11 @@ const flagOf = (args: string[], flag: string) => {
 /// as the session is set, else as its profile is. Fixed for the process, as its effort is.
 const fastFor = (options: OpenOptions): boolean | undefined => (takesFast(options.profile) ? (options.fast ?? profileFast(options.profile)) : undefined);
 
+/// Whether Claude Code Artifacts is enabled for this session (absent for terminal-continued sessions with empty
+/// instructions, whose tools stay as they began; otherwise follows the profile's `claudeArtifacts`, on by default).
+const artifactsFor = (options: OpenOptions): boolean | undefined =>
+  options.instructions === "" ? undefined : options.profile.claudeArtifacts !== false;
+
 /// The Fast a process was started with (its --settings' `fastMode`).
 function fastOf(args: string[]): boolean | undefined {
   try {
@@ -64,6 +72,17 @@ function fastOf(args: string[]): boolean | undefined {
     return typeof fast === "boolean" ? fast : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/// The Claude Code Artifacts setting a process was started with (undefined for terminal-continued sessions without
+/// `--append-system-prompt-file`; otherwise false if `--settings` sets `enableArtifact: false`, else true).
+function artifactsOf(args: string[]): boolean | undefined {
+  if (!args.includes("--append-system-prompt-file")) return undefined;
+  try {
+    return JSON.parse(flagOf(args, "--settings") ?? "")?.enableArtifact === false ? false : true;
+  } catch {
+    return true;
   }
 }
 
@@ -81,7 +100,7 @@ export function mcpUrlOf(args: string[]): string | null {
 /// What a frame says of the station's tools being out of reach (null: nothing): their server failed to connect as a
 /// turn started, or a call to one of them (`calls`: the ids of those made, noted here as they are) failed as
 /// unreachable. Seen in the field as `ECONNREFUSED: Unable to connect…`, then `MCP server "stillfail" is not connected`.
-/// What the program reads a process by does this (mb/src/claude/frames.mbt); this is what it is held to (tools-reach.test.ts).
+/// What the program reads a process by does this (stillfail-pion); this is what it is held to (tools-reach.test.ts).
 export function toolsLostIn(frame: Json, calls: Set<string>): string | null {
   const kind = frame?.type;
   const content: Json[] = Array.isArray(frame?.message?.content) ? frame.message.content : [];
@@ -165,8 +184,8 @@ export const backgroundOf = (turn: Turn): BackgroundTask[] =>
 /// honours them only for a few entrypoints; claude-desktop changes neither its prompt nor its tools (only the entrypoint
 /// named in its requests), as checked on 2.1.299.
 const RENEWED = { CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH: "1", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };
-/// A CLI that does not ask (one too old) retries a 401 on its own: past the program's RENEW_ATTEMPTS (mb/src/claude
-/// frames.mbt, 2) it is stopped as before.
+/// A CLI that does not ask (one too old) retries a 401 on its own: past the program's RENEW_ATTEMPTS (stillfail-pion
+/// stillfail-pion, 2) it is stopped as before.
 
 /// What Claude Code reads on a tool of an MCP server's list as "never deferred" (tools/mcp.ts `Listing.loaded`). By
 /// itself it keeps every MCP tool behind its ToolSearch: the first request of a session carries none of the station's
@@ -177,7 +196,7 @@ const RENEWED = { CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH: "1", CLAUDE_CODE_ENTRYPOINT
 /// late was waited for). Not its server-wide `alwaysLoad`: the station's tools together were 73 KB (agents/agy.ts),
 /// which its deferral rightly keeps out of every request. A subagent it starts (its Agent tool; general-purpose and
 /// Explore, same day) is listed as its parent is: the two whole in its first request (10.7 KB as the station declares
-/// them), where it had their names before, and nothing of the station's instructions, which --append-system-prompt
+/// them), where it had their names before, and nothing of the station's instructions, which --append-system-prompt-file
 /// gives the main agent alone: it is shown chat_post unsearched, untold how a chat is posted to, and its call of it
 /// is refused (`SILENT_SUBAGENTS`).
 export const CLAUDE_TOOL_LOADED = Object.freeze({ "anthropic/alwaysLoad": true });
@@ -256,7 +275,7 @@ const SETTINGS = {
   },
 };
 
-/// Its live steps as the program keeps them (mb/src/claude `Live::state`): the message, its blocks, the calls running.
+/// Its live steps as the program keeps them (stillfail-pion `Live::state`): the message, its blocks, the calls running.
 export type ClaudeLiveState = { message: string; blocks: [number, Json][]; tools: string[] };
 
 /// A session as a next station takes it up.
@@ -282,11 +301,14 @@ export type ClaudeDriverOptions = {
   /// A local subscription profile's current token, renewed under one lock by the station so concurrent `claude -p`
   /// processes neither race on a single-use refresh token nor delete `.credentials.json` on failure.
   subscriptionToken?: (profile: Profile, rejected?: string) => Promise<MachineToken>;
-  /// What reads its processes' output off the station's thread (mb-agents.ts): the MoonBit program by default.
+  /// What reads its processes' output off the station's thread (mb-agents.ts): the reader by default.
   agents?: AgentsHost;
   /// Another station's subscription, borrowed (share/index.ts): a token lent by the station signed in on it, handed
   /// to the process as the machine's is.
   lent?: { borrowed(profile: Profile): boolean; token(profile: Profile, rejected?: string): Promise<MachineToken> };
+  /// What a process on `profile` told of its account's allowance as a turn ran (its `rate_limit_event`'s
+  /// `rate_limit_info`): the accounts module's to keep.
+  rateLimit?: (profile: Profile, info: Json) => void;
 };
 
 const interruptRequest = () => JSON.stringify({ type: "control_request", request_id: `interrupt-${uuid()}`, request: { subtype: "interrupt" } });
@@ -297,6 +319,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
   private readonly machineToken: (env: Env, rejected?: string) => Promise<MachineToken>;
   private readonly subscriptionToken: ClaudeDriverOptions["subscriptionToken"];
   private readonly lent: ClaudeDriverOptions["lent"];
+  private readonly rateLimit: ClaudeDriverOptions["rateLimit"];
 
   constructor(options: ClaudeDriverOptions) {
     super(options.data, options.agents);
@@ -305,6 +328,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     this.machineToken = options.machineToken ?? machineClaudeToken;
     this.subscriptionToken = options.subscriptionToken;
     this.lent = options.lent;
+    this.rateLimit = options.rateLimit;
   }
 
   runtime(): "claude" {
@@ -341,8 +365,22 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     if (model !== undefined) args.push("--model", model);
     if (options.effort !== undefined) args.push("--effort", options.effort);
     // None for a session continued from a terminal: its system prompt and tools stay as they began, so its cache holds.
+    // Passed via file rather than argv so multiline instructions never hit Windows .cmd/.bat rejection or command-line limits.
     const ours = options.instructions !== "";
-    if (ours) args.push("--append-system-prompt", options.instructions);
+    if (ours) {
+      const own = join(home, "stillfail");
+      await mkdir(own, { recursive: true });
+      const instructionsFile = join(own, `${createHash("sha256").update(options.key).digest("hex").slice(0, 16)}.md`);
+      const tmp = `${instructionsFile}.${uuid()}.tmp`;
+      try {
+        await writeFile(tmp, options.instructions, { mode: 0o600 });
+        await rename(tmp, instructionsFile);
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw error;
+      }
+      args.push("--append-system-prompt-file", instructionsFile);
+    }
     args.push("--mcp-config", JSON.stringify(mcpConfig));
     if (options.textOnly) args.push("--strict-mcp-config", "--tools", "", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--no-chrome");
     if (ours) args.push("--disallowedTools", DISALLOWED.join(","));
@@ -350,6 +388,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     // again every minute and after a 401 (Claude Code runs it in a POSIX shell, Git Bash on Windows).
     const file = keyFile(options.profile);
     const fast = fastFor(options);
+    const artifacts = artifactsFor(options);
     const settings = {
       ...(ours ? SETTINGS : {}),
       // With the station's tools, its subagents kept from speaking, whatever a settings file of the machine says of hooks.
@@ -359,11 +398,19 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
       ...(options.context === undefined ? {} : { autoCompactWindow: options.context }),
       // Said either way: one turned on by hand in its home (/fast) would otherwise stay on.
       ...(fast === undefined ? {} : { fastMode: fast }),
+      ...(artifacts === false ? { enableArtifact: false } : {}),
     };
     if (Object.keys(settings).length > 0) args.push("--settings", JSON.stringify(settings));
+    if (artifacts === false) env.CLAUDE_CODE_DISABLE_ARTIFACT = "1";
 
     if (file !== undefined) env.CLAUDE_CODE_API_KEY_HELPER_TTL_MS = "60000";
     env.CLAUDE_CONFIG_DIR = home;
+    // Its scratchpads and background commands' output, in the session's own room rather than the machine's /tmp, where
+    // nothing let them go: 34 GB of one chat's in a day on a Linux station.
+    if (options.tmpDir !== undefined) {
+      await mkdir(options.tmpDir, { recursive: true });
+      env.CLAUDE_CODE_TMPDIR = options.tmpDir;
+    }
     // Claude Code refuses --dangerously-skip-permissions to root (a station installed under sudo, a root container)
     // and exits before the turn begins; IS_SANDBOX=1 is its own way to say the machine is the agent's to run as root.
     if (!options.textOnly && process.getuid?.() === 0) env.IS_SANDBOX = "1";
@@ -372,6 +419,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
     // Lets the agent name its own transcript, e.g. for an independent reviewer (codex has CODEX_THREAD_ID).
     env.STILLFAIL_RUNTIME_SESSION_ID = sessionId;
+    applyGitIdentityEnv(env, options.gitIdentity);
     const localSub = !isMachine(options.profile) && !this.lent?.borrowed(options.profile) && accessKind(options.profile) === "subscription";
     if (!isMachine(options.profile)) await fileCredentialsSoon(env);
     // A machine profile runs on the machine's own login, handed over as its current token; a local subscription on its
@@ -420,6 +468,8 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     const session = new ClaudeSession(this, sessionId, { busy: false, aborting: false, authFailure: null, closed: false, renews: (!tui && machine !== undefined && renews) || file !== undefined }, tui ? machine?.expiresAt ?? null : null, null, events, options.effort, renews ? renew : null, machine?.token ?? null, tui);
     session.toolsUrl = options.mcpUrl;
     session.fast = fast;
+    session.artifacts = artifacts;
+    session.rated = this.raterOf(options.profile);
     if (tui) {
       // First-run appearance selection is for a person at a terminal. The TUI still requires a trusted workspace for hooks.
       env.IS_DEMO = "1";
@@ -443,16 +493,24 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     return null;
   }
 
+  /// Where what its process tells of the account's allowance goes (none: nothing keeps it).
+  private raterOf(profile: Profile): ((info: Json) => void) | null {
+    const rateLimit = this.rateLimit;
+    return rateLimit ? (info) => rateLimit(profile, info) : null;
+  }
+
   protected handedOver(options: OpenOptions, handed: ClaudeSnapshot, info: RunnerInfo, events: Events) {
     const session = new ClaudeSession(this, handed.id, { ...handed.turn, closed: false }, handed.machineExpires, handed.live, events, flagOf(info.args, "--effort"), this.renewer(options.profile), null, tuiRunner(info));
+    session.rated = this.raterOf(options.profile);
     // The address it was told is in its arguments: the station's may have moved since (hub.ts `toolsAt`).
     session.toolsUrl = mcpUrlOf(info.args);
     session.fast = fastOf(info.args);
+    session.artifacts = artifactsOf(info.args);
     return session;
   }
 
   /// What the station before had handled (stdout up to where it acknowledged), read again by the program, says where
-  /// the turn stands and its live steps (mb agents_own.mbt `own_replay`: its frames as on_frame and Live::feed read them).
+  /// the turn stands and its live steps (stillfail-pion `own_replay`: its frames as on_frame and Live::feed read them).
   protected crashed(options: OpenOptions, replayed: Replayed, info: RunnerInfo, events: Events) {
     const turn: Turn = { busy: false, aborting: false, authFailure: null, ...(replayed.turn ?? {}), closed: false };
     const flag = info.args.findIndex((a) => a === "--session-id" || a === "--resume");
@@ -461,8 +519,10 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
     // again with a current one (a machine login's or a lent one).
     const renew = this.renewer(options.profile);
     const session = new ClaudeSession(this, sessionId, turn, renew ? wall.now() : null, replayed.live ?? null, events, flagOf(info.args, "--effort"), renew, null, tuiRunner(info));
+    session.rated = this.raterOf(options.profile);
     session.toolsUrl = mcpUrlOf(info.args);
     session.fast = fastOf(info.args);
+    session.artifacts = artifactsOf(info.args);
     return session;
   }
 }
@@ -478,9 +538,13 @@ export class ClaudeSession extends OwnProcessSession<Turn> {
   private effort: string | undefined;
   /// The Fast it was started with (fastFor; none: an account that does not take it), fixed for the process too.
   fast: boolean | undefined;
+  /// The Claude Code Artifacts setting it was started with (artifactsFor), fixed for the process too.
+  artifacts: boolean | undefined;
   /// Where it gets a new token when it asks (RENEWED), and the one it was given last (null when not known here).
   private renew: Renew | null;
   private token: string | null;
+  /// Where what it tells of its account's allowance goes (ClaudeDriver `raterOf`).
+  rated: ((info: Json) => void) | null = null;
 
   constructor(driver: ClaudeDriver, sessionId: string, turn: Turn, machineExpires: number | null, live: ClaudeLiveState | null, events: Events, effort: string | undefined, renew: Renew | null, token: string | null, tui = false) {
     super(driver, sessionId, turn, events, live);
@@ -491,8 +555,13 @@ export class ClaudeSession extends OwnProcessSession<Turn> {
     this.machineExpires = machineExpires;
   }
 
-  /// A new token asked for (RENEWED): the program says it to the session's owner alone.
+  /// What the program says to the session's owner alone: a new token asked for (RENEWED), what it told of its account's
+  /// allowance (`rateLimit`, the `rate_limit_info` of its `rate_limit_event`).
   protected took(e: Json) {
+    if (e?.type === "rateLimit") {
+      this.rated?.(e.info);
+      return true;
+    }
     if (e?.type !== "renew") return false;
     void this.renewToken(String(e.requestId ?? ""));
     return true;
@@ -548,7 +617,7 @@ export class ClaudeSession extends OwnProcessSession<Turn> {
     this.startable();
     // Taken up without knowing whether it renews its token (RENEWED): about to run out, it is started again (resuming)
     // with a current one.
-    if (this.machineExpires !== null && this.machineExpires - wall.now() < CLAUDE_TOKEN_MARGIN_MS) throw new Said(tr(stationLang(), "station.claudeAuth.machineRunsOut"));
+    if (this.machineExpires !== null && this.machineExpires - wall.now() < CLAUDE_TOKEN_MARGIN_MS) throw new Said(code("station.claudeAuth.machineRunsOut"));
     this.turn.renewed = false;
     this.turn.busy = true;
     this.proc.tell("begin");
@@ -577,7 +646,7 @@ export class ClaudeSession extends OwnProcessSession<Turn> {
   /// Fast needs a new one.
   retune(options: OpenOptions) {
     const model = options.model ?? profileModel(options.profile);
-    if (this.tui || options.tui === true || this.turn.closed || this.turn.busy || model === undefined || options.effort !== this.effort || fastFor(options) !== this.fast) return false;
+    if (this.tui || options.tui === true || this.turn.closed || this.turn.busy || model === undefined || options.effort !== this.effort || fastFor(options) !== this.fast || artifactsFor(options) !== this.artifacts) return false;
     this.proc.write(JSON.stringify({ type: "control_request", request_id: `model-${uuid()}`, request: { subtype: "set_model", model } }));
     return true;
   }

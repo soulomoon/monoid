@@ -14,8 +14,7 @@ import type { Request } from "../api/request.ts";
 import { STATION_INTERNAL } from "../ops/agent-env.ts";
 import { log } from "../ops/log.ts";
 import { platform } from "../platform/index.ts";
-import { stationFeature } from "../features.ts";
-import { Events, Parts, Paths, StationConfig, Store } from "../services.ts";
+import { Events, MeshSide, Parts, Paths, Store } from "../services.ts";
 import { TerminalLink, runnerWire } from "./link.ts";
 import { type TerminalMeta, Terminals } from "./terminals.ts";
 
@@ -50,9 +49,9 @@ export const TerminalsLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const parts = yield* Parts;
     const events = yield* Events;
+    const meshSide = yield* MeshSide;
     const store = yield* Store;
-    const { app, data } = yield* Paths;
-    const config = yield* StationConfig;
+    const { data } = yield* Paths;
     const metaDir = join(data, "run", "terminals");
     const metaFile = (id: string) => join(metaDir, `${id}.json`);
     let terminals: Terminals | null = null;
@@ -64,7 +63,6 @@ export const TerminalsLive = Layer.effectDiscard(
       home: homedir(),
       chatDir: (chat) => { const row = store.getSession(chat); return row ? (row.cwd ?? row.workspace) : undefined; },
       newId: () => `${TERMINAL_RUNNER}${randomBytes(8).toString("hex")}`,
-      offered: () => stationFeature("terminal", config.raw(), app),
       changed: tell,
       meta: (id, meta) => void writeFile(metaFile(id), JSON.stringify(meta), { mode: 0o600 }).catch(() => undefined),
       gone: (id) => void rm(metaFile(id), { force: true }).catch(() => undefined),
@@ -77,6 +75,10 @@ export const TerminalsLive = Layer.effectDiscard(
       },
     });
     const kept = terminals;
+    // (a serverless station sleeps with no terminal open: mesh/hub-sleep.ts)
+    const busy = () => kept.workspaces().length > 0;
+    meshSide.busy?.add(busy);
+    yield* Effect.addFinalizer(() => Effect.sync(() => void meshSide.busy?.delete(busy)));
     // Those a station before this one opened: their runners, with what was kept of them.
     yield* Effect.promise(async () => {
       for (const info of await liveRunners(data)) {

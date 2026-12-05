@@ -1,0 +1,174 @@
+import "base_codec"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn al_open_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("create :memory:: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  db
+}
+
+fn al_count(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Int64 {
+  match db.first(sql, args) {
+    Ok(Some(row)) => match row.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("missing integer count")
+    }
+    _ => panic("count failed")
+  }
+}
+
+test "archive-policy & archive_session: conversation archive/unarchive, password withdrawal/revocation, and production dec_read_policy_for_key" {
+  let db = al_open_db()
+  let seed = "CREATE TABLE password_requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);" +
+  "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, conv) VALUES " +
+  "('chat:a1', 'chat', 'chat', 'claude', 'p1', '/ws/a1', 'tok-a1', 100, 100, 'chat:a1'), " +
+  "('chat:a2', 'chat', 'chat', 'claude', 'p1', '/ws/a2', 'tok-a2', 110, 110, 'chat:a1');" +
+  "INSERT INTO threads(id, surface, channel, thread_ts, home, created_at) VALUES " +
+  "(10, 'chat', 'CHAT', '10', 'chat:a1', 100);" +
+  "INSERT INTO password_requests(id, session, status, body) VALUES " +
+  "('pw-pend', 'chat:a1', 'pending', '{\"status\":\"pending\"}'), " +
+  "('pw-grant', 'chat:a2', 'granted', '{\"status\":\"granted\"}');" +
+  "INSERT INTO archive_policy(id, at, policy, author, summary, ws) VALUES " +
+  "(1, 100, '{\"policy\":\"ws1-old\",\"options\":[]}', '{\"email\":\"lin@example.com\"}', 's1', 'ws1'), " +
+  "(2, 200, '{\"policy\":\"ws1-new\",\"options\":[]}', '{\"email\":\"lin@example.com\"}', 's2', 'ws1'), " +
+  "(3, 300, '{\"policy\":\"ws2-only\",\"options\":[]}', '{\"email\":\"lin@example.com\"}', 's3', 'ws2');"
+  match db.exec(seed) {
+    Ok(_) => ()
+    Err(e) => panic("seed: " + e.message)
+  }
+
+  let archived = match station_store::archive_session(db, "chat:a2", 5000L) {
+    Ok(o) => o
+    Err(e) => panic("archive_session: " + e.message)
+  }
+  debug_assert(archived.sessions.contains("chat:a1") && archived.sessions.contains("chat:a2"), "both conv members archived")
+  debug_assert(archived.home_threads.contains(10L), "home thread hidden")
+  debug_assert(al_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE archived_at = 5000", []) == 2L, "2 sessions archived")
+  debug_assert(al_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = 10 AND hidden_at = 5000", []) == 1L, "thread hidden")
+  // Verify archive_session post-conditions on password_requests (pending -> withdrawn with archivePendingNotify=1/decidedAt, granted -> revokedAt).
+  debug_assert(
+    al_count(
+      db,
+      "SELECT COUNT(*) AS n FROM password_requests WHERE id = 'pw-pend' AND status = 'withdrawn' AND json_extract(body, '$.archivePendingNotify') = 1 AND json_extract(body, '$.decidedAt') = 5",
+      [],
+    ) == 1L,
+    "pending password request withdrawn",
+  )
+  debug_assert(
+    al_count(
+      db,
+      "SELECT COUNT(*) AS n FROM password_requests WHERE id = 'pw-grant' AND json_extract(body, '$.revokedAt') = 5",
+      [],
+    ) == 1L,
+    "granted password request revoked",
+  )
+
+  let unarchived = match station_store::unarchive_session(db, "chat:a1", shown_at=Some(6000L)) {
+    Ok(o) => o
+    Err(e) => panic("unarchive_session: " + e.message)
+  }
+  debug_assert(unarchived.sessions.contains("chat:a1") && unarchived.sessions.contains("chat:a2"), "both unarchived")
+  debug_assert(al_count(db, "SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NULL AND shown_at = 6000", []) == 2L, "shown_at updated")
+  debug_assert(al_count(db, "SELECT COUNT(*) AS n FROM threads WHERE id = 10 AND hidden_at IS NULL AND shown_at = 6000", []) == 1L, "thread unhidden")
+
+  // hide_thread hides standalone thread and returns false for missing thread.
+  debug_assert(station_store::hide_thread(db, 10L, 7000L).unwrap_or(false), "hide_thread existing")
+  debug_assert(!station_store::hide_thread(db, 999L, 7000L).unwrap_or(true), "hide_thread missing -> false")
+
+  // Call production dec_read_policy_for_key directly (kills ORDER BY id ASC mutation & ws leak).
+  let (id1, pol1, meta1) = dec_read_policy_for_key(db, Some("ws1"))
+  debug_assert(id1 == 2L && pol1.policy == "ws1-new", "ws1 latest policy via production dec_read_policy_for_key")
+  match meta1 {
+    Some((at, sum, _)) => debug_assert(at == 200L && sum == "s2", "ws1 policy metadata")
+    None => panic("expected ws1 policy metadata")
+  }
+  let (id2, pol2, _) = dec_read_policy_for_key(db, Some("ws2"))
+  debug_assert(id2 == 3L && pol2.policy == "ws2-only", "ws2 isolated policy")
+  let (id_none, _, meta_none) = dec_read_policy_for_key(db, Some("ws-missing"))
+  debug_assert(id_none == 0L && meta_none.is_none(), "missing workspace falls back to default policy")
+  db.close()
+}
+
+test "latest-message-bounded & latest-thread-bounded: production readops_chats::last_message and recent_threads joined_at priority" {
+  let db = al_open_db()
+  let setup = "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at) VALUES " +
+  "('chat:s1', 'chat', 'chat', 'claude', 'p1', '/ws/s1', 'tok-s1', 1, 1);" +
+  "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES " +
+  "(1, 'ember', 'CHAT', '1', 1), (2, 'ember', 'CHAT', '2', 2);" +
+  // Invert rowid vs joined_at: thread 1 has lower rowid but higher joined_at (200 > 100),
+  // so dropping joined_at DESC priority in production recent_threads fails this test.
+  "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES " +
+  "(1, 'chat:s1', 'chat', 200), (2, 'chat:s1', 'chat', 100);" +
+  "INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES " +
+  "(1, 1, 'message', NULL, 'person', 'a', 'first', 1), " +
+  "(1, 2, 'edit', 1, 'person', 'a', 'first-edited', 2), " +
+  "(1, 3, 'message', NULL, 'agent', 's', 'latest-msg', 3);" +
+  "CREATE TABLE archive_last_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, epoch TEXT NOT NULL) WITHOUT ROWID;" +
+  "INSERT INTO archive_last_meta VALUES (1, 1, 'e1');" +
+  "CREATE TABLE archive_last_guard (thread INTEGER PRIMARY KEY, epoch TEXT NOT NULL, before_n INTEGER, at INTEGER, ready INTEGER NOT NULL) WITHOUT ROWID;" +
+  "CREATE TRIGGER archive_last_insert AFTER INSERT ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread = NEW.thread; END;" +
+  "CREATE TRIGGER archive_last_update AFTER UPDATE ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread IN (OLD.thread, NEW.thread); END;" +
+  "CREATE TRIGGER archive_last_delete AFTER DELETE ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread = OLD.thread; END;" +
+  "CREATE TRIGGER archive_last_thread_delete AFTER DELETE ON threads BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread = OLD.id; END;"
+  match db.exec(setup) {
+    Ok(_) => ()
+    Err(e) => panic("setup failed: " + e.message)
+  }
+
+  // 1) Direct latest message (n=3) via production readops_chats::last_message.
+  let last0 = match readops_chats::last_message(db, sql_db::int64_to_json(1L)) {
+    Ok(v) => v
+    Err(e) => panic("last_message(direct) failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(
+    base_codec::json_eq(base_codec::json_get(last0, "n").unwrap_or(base_codec::json_null()), base_codec::json_int(3)),
+    "last_message returns n=3",
+  )
+  debug_assert(
+    base_codec::json_eq(base_codec::json_get(last0, "text").unwrap_or(base_codec::json_null()), base_codec::json_str("latest-msg")),
+    "last_message returns latest-msg text",
+  )
+
+  // 2) Trailing edit (n=4 targeting n=3): production readops_chats::last_message seeks entries_said + entries_letters and merges edit.
+  match db.exec("INSERT INTO entries(thread, n, kind, target, author_kind, author, text, at) VALUES (1, 4, 'edit', 3, 'agent', 's', 'latest-msg-edited', 4);") {
+    Ok(_) => ()
+    Err(e) => panic("insert edit failed: " + e.message)
+  }
+  let last = match readops_chats::last_message(db, sql_db::int64_to_json(1L)) {
+    Ok(v) => v
+    Err(e) => panic("last_message(merged) failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(
+    base_codec::json_eq(base_codec::json_get(last, "n").unwrap_or(base_codec::json_null()), base_codec::json_int(3)),
+    "last_message returns n=3 (not edit n=4)",
+  )
+  debug_assert(
+    base_codec::json_eq(base_codec::json_get(last, "text").unwrap_or(base_codec::json_null()), base_codec::json_str("latest-msg-edited")),
+    "last_message merges edit n=4 onto n=3",
+  )
+
+  // Call production readops_chats::recent_threads directly (verifies joined_at DESC beats rowid DESC).
+  let recent = match readops_chats::recent_threads(db, base_codec::json_str("chat:s1"), 2) {
+    Ok(rs) => rs
+    Err(e) => panic("recent_threads failed: " + readops_core::read_error_message(e))
+  }
+  debug_assert(recent.length() == 2, "recent_threads returns both threads")
+  debug_assert(
+    base_codec::json_eq(recent[0].get("id").unwrap_or(base_codec::json_null()), base_codec::json_int(1)),
+    "higher joined_at thread (id=1, joined_at=200) must precede higher rowid thread (id=2, joined_at=100)",
+  )
+  debug_assert(
+    base_codec::json_eq(recent[1].get("id").unwrap_or(base_codec::json_null()), base_codec::json_int(2)),
+    "second thread must be id=2",
+  )
+  db.close()
+}

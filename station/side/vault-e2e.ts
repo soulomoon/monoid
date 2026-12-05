@@ -19,7 +19,7 @@ import { mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync }
 import { createServer } from "node:https";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { makeCa, makeLeaf, pem } from "../src/vault/x509.ts";
+import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 // The core, as the desktop app runs it: imported by its path at run time (see lock-e2e.ts).
 const CORE = "../../client/core-ts/src/hosts/node.ts";
 type Sealer = { get(key: string, user: boolean, reason: string): Promise<Uint8Array | null>; set(key: string, value: Uint8Array, user: boolean): Promise<void>; delete(key: string): Promise<void> };

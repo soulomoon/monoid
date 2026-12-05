@@ -1,9 +1,10 @@
-// Sessions this machine's own Claude Code and Codex keep (run in a terminal, in ~/.claude and ~/.codex): where they are,
+// Sessions this machine's Claude Code, Codex and Antigravity keep: where they are,
 // and what the station itself still looks up of them. Listing them and reading one (GET /machine-sessions, GET
-// /machine-sessions/:runtime/:id) is the MoonBit readers' (mb/src/readops/machine.mbt); the TypeScript they replaced
+// /machine-sessions/:runtime/:id) is the readers' (stillfail-pion); the TypeScript they replaced
 // is test/reference/machine.ts. What is here runs on the station's thread, so it never reads the disk synchronously:
 // a transcript's path is found by a walk that yields (ops/walk.ts).
 import { opendir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { walkBounded } from "../ops/walk.ts";
 
@@ -19,9 +20,16 @@ export function roots(): Roots {
   return { claude: join(home, ".claude", "projects"), codex: join(codex, "sessions") };
 }
 
+/// Only the owner of the station's home workspace may browse the external Antigravity library.
+export function agyMachineRoot(viewer: { role: string; home?: boolean }): { agyRoot?: string } {
+  return viewer.role === "owner" && viewer.home === true
+    ? { agyRoot: process.env.ANTIGRAVITY_GEMINI_DIR || join(process.env.HOME || homedir(), ".gemini") }
+    : {};
+}
+
 /// A session of the machine's, as the pages list it (MachineSession; `path` is not written).
 export type MachineSession = {
-  runtime: Runtime; id: string; cwd: string; title: string | null; first: string | null; model: string | null;
+  runtime: Runtime | "agy"; id: string; cwd: string; title: string | null; first: string | null; model: string | null;
   updatedAt: number; size: number; session: string | null; path: string;
 };
 

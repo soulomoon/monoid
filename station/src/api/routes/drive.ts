@@ -16,6 +16,7 @@ import { readOnly } from "../../mesh/credential.ts";
 import { CODES, Drive, DriveError, MAX_READ, MOST_ROOTS, TOO_BIG, rootsOf } from "../../drive/drive.ts";
 import { FolderWatches } from "../../drive/watch.ts";
 import { platform } from "../../platform/index.ts";
+import { shownFactsSoon } from "../../sessions/image-size.ts";
 
 export type DriveRouteDeps = {
   drive: Drive; config: ConfigFile; home?: string; changed?: () => void;
@@ -216,7 +217,18 @@ export function routes({ drive: whole, config, home = homedir(), changed, stage 
             // Sending is writing (a read-only member sends nothing; the admin API refuses it first).
             if (readOnly(r.viewer)) throw new DriveError("permission", "a read-only member sends nothing");
             const b = body(r);
-            return driveOf(whole, r).stage(text(b.root, "root"), text(b.path, "path"), stage, MOST_STAGED, anywhere(r), b.zip === true);
+            const staged = await driveOf(whole, r).stage(text(b.root, "root"), text(b.path, "path"), stage, MOST_STAGED, anywhere(r), b.zip === true);
+            if (b.zip === true) return staged;
+            const facts = await shownFactsSoon(staged.path);
+            return facts
+              ? {
+                  ...staged,
+                  width: facts.width,
+                  height: facts.height,
+                  ...(facts.duration !== undefined ? { duration: facts.duration } : {}),
+                  ...(facts.frames !== undefined ? { frames: facts.frames } : {}),
+                }
+              : staged;
           }),
         } as Route]
       : []),

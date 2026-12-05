@@ -6,6 +6,7 @@ import type { Route, Tools } from "../admin.ts";
 import { tr } from "../../ops/i18n.ts";
 import { STILLFAIL_SURFACE, cardOfEntry } from "../../store/rows.ts";
 import type { Store } from "../../store/store.ts";
+import { matchCloseCardOption } from "../../store/card-choice.ts";
 
 
 /// The most a widget's state takes, as JSON; the most of its modelContent the agent
@@ -167,8 +168,10 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
               const i = input(r);
               const n = typeof i.n === "number" && Number.isSafeInteger(i.n) && i.n > 0 ? i.n : null;
               if (n === null) throw new Refused(400, tr(r.lang, "station.admin.badN"));
+              // (the chosen option's label, its id, or both: card-choice.ts says which decides)
               const option = typeof i.option === "string" ? i.option.trim() : "";
-              if (option === "") throw new Refused(400, tr(r.lang, "station.admin.badOption"));
+              const optionId = typeof i.optionId === "string" ? i.optionId.trim() : "";
+              if (option === "" && optionId === "") throw new Refused(400, tr(r.lang, "station.admin.badOption"));
               // (a part's own card, a station's retirement's: who may choose on it is the part's to say, as this member)
               const asked = s.entriesBetween(t.id, n, n)[0];
               const card = asked === undefined ? undefined : cardOfEntry(asked);
@@ -176,8 +179,11 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
               const at = { thread: t.id, n, ts: asked?.ts ?? null };
               const why = own?.may(r.viewer, card, at) ?? null;
               if (why !== null) throw new Refused(403, why);
-              if (!s.closeCard(viewer, t.id, n, option, r.lang)) throw new Refused(409, tr(r.lang, "station.admin.waitChanged"));
-              own?.chosen(r.viewer, card, option, at);
+              if (!s.closeCard(viewer, t.id, n, option, r.lang, optionId || undefined)) throw new Refused(409, tr(r.lang, "station.admin.waitChanged"));
+              // (the part is told the card's own label and only an id the card gives that option, never the words a
+              // device showed it in: an id asked for on a card from before ids decides nothing)
+              const matched = card !== undefined && card !== null ? matchCloseCardOption(card, option, optionId || undefined) : null;
+              own?.chosen(r.viewer, card, matched?.label ?? option, at, matched?.id);
               s.setRead(viewer, t.id, n);
               return ok({ closedCard: { thread: t.id, n } });
             }

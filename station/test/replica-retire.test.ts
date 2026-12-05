@@ -1,5 +1,5 @@
 // A station retired from a workspace (replica/retire.ts): its chats go on on the station picked, beside that one's own,
-// with their agents' transcripts and their rooms (carry.ts, the MoonBit program's), a linked worktree made again there by git from its
+// with their agents' transcripts and their rooms (carry.ts, the reader's), a linked worktree made again there by git from its
 // remote and its commits no remote has; a thread both stations followed stays the one there; the retired station's
 // connects named as they are there, its accounts moved there first. Each side started again at each step goes on; one
 // that failed is said, not tried again by itself; a cancel calls it off where it can, at once. What goes in one message
@@ -42,7 +42,7 @@ import { Retiring, retiredWs, sessionKey } from "../src/sessions/hub.ts";
 import { WorkspaceConnects } from "../src/connects/workspace.ts";
 import { EVENT, TAKE } from "../src/connects/remote.ts";
 import { Store } from "../src/store/store.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { HOME, ORIGIN, OTHER, chat, dataDir, station } from "./replica-fakes.ts";
 import { Rig, matches, message, reply, settle } from "./hub-fakes.ts";
 
@@ -178,6 +178,7 @@ class Mesh {
     const answered = <T>(v: T): T => ((node.answer = Math.max(node.answer, JSON.stringify(v).length)), v);
     node.retire = new Retire({
       data,
+      store: node.store,
       here: () => nid,
       home: () => node.homeIs,
       roster: () => roster(),
@@ -387,7 +388,7 @@ test("a station retired: its chats, transcripts and rooms go on on the station p
   assert.equal(b.restores, 1);
   // (what goes along is in place on B before it starts again; what an install makes is not)
   assert.equal(readFileSync(join(there, "notes.md"), "utf8"), "what I was doing, more and more");
-  assert.equal(statSync(join(there, "notes.md")).nlink, 2, "linked to what was sent: its bytes not copied");
+  assert.equal(statSync(join(there, "notes.md")).nlink, 1, "copied rather than hardlinked to CAS blob");
   assert.equal(existsSync(join(there, "node_modules")), false, "a build's output stays behind");
   // (a retirement's transcript keeps its place under the workspace's own project there, not its room's: a chat handed over is
   // the one put under its room's)
@@ -838,8 +839,8 @@ test("what goes along: an archived chat's room whole, nothing of a directory not
   assert.equal(existsSync(join(to, "station.key")), false);
   assert.equal(readFileSync(join(to, "sessions", "chat", "chat:b", "workspace.tar.zst"), "utf8"), "packed");
   assert.equal(readlinkSync(join(to, "sessions", "chat", "chat:a", "workspace", "pic-link")), join(to, "sessions", "chat", "chat:a", "workspace", "uploads", "pic.png"));
-  // (linked to what was sent: its bytes not copied)
-  assert.equal(statSync(join(to, "sessions", "chat", "chat:b", "workspace.tar.zst")).ino, statSync(join(files, hashFile(join(room, "workspace.tar.zst")))).ino);
+  // (never hardlinked to immutable CAS blob)
+  assert.notEqual(statSync(join(to, "sessions", "chat", "chat:b", "workspace.tar.zst")).ino, statSync(join(files, hashFile(join(room, "workspace.tar.zst")))).ino);
   // put in again (started again after it): what is there with the same bytes stays
   const again = await place(to, g.index, files);
   assert.equal(again.placed, 0);
@@ -932,7 +933,7 @@ test("a build's output known by what is in it stays behind outside a checkout, a
     put(join(dir, ".rustc_info.json"), "{}");
     put(join(dir, "debug", "app"), "built\n");
   };
-  // (outside any checkout: a MoonBit module's build and packages, a Cargo target named otherwise)
+  // (outside any checkout: a module's build and packages, a Cargo target named otherwise)
   put(join(ws, "mb", "moon.mod.json"), "{}");
   put(join(ws, "mb", "_build", "wasm-gc", "main.wasm"), "built\n");
   put(join(ws, "mb", ".mooncakes", "lib", "x.mbt"), "fetched\n");
@@ -989,7 +990,7 @@ test("a linked worktree whose branch was deleted on its remote is made again wit
   assert.deepEqual(await rebuildGits(to, join(to, "repos"), index, files, gitAsync), { made: 1, failed: 0 });
   const there = join(to, wt.slice(from.length + 1));
   // (the clone it made keeps git from starting gc or maintenance by itself in it, ops/repo-branches.ts)
-  for (const [key, value] of [["gc.auto", "0"], ["gc.autodetach", "false"], ["maintenance.auto", "false"]]) assert.equal(git(join(to, "repos", "r"), "config", "--local", "--get", key!), value);
+  for (const [key, value] of [["gc.auto", "0"], ["gc.autodetach", "false"], ["maintenance.auto", "false"], ["repack.writebitmaps", "false"]]) assert.equal(git(join(to, "repos", "r"), "config", "--local", "--get", key!), value);
   assert.equal(git(there, "rev-parse", "HEAD"), y);
   assert.equal(git(there, "symbolic-ref", "--short", "HEAD"), "feat");
   git(there, "cat-file", "-e", `${x}^{commit}`);
@@ -1140,8 +1141,8 @@ test("a copy put in beside a station's own chats: its threads given ids there, a
   const again = new DatabaseSync(join(to, "stillfail.db"));
   assert.equal((again.prepare("SELECT COUNT(*) AS n FROM entries").get() as Json).n, rows);
   again.close();
-  // the MoonBit program makes the same of it
-  const binary = mbReaderBinary();
+  // the reader makes the same of it
+  const binary = pionBinary();
   if (binary !== null) {
     const copy = join(twin, "restore", "copy");
     mkdirSync(copy, { recursive: true });
@@ -1299,6 +1300,25 @@ test("a hand-over B could not put in puts A's chats back to work at sent, B putt
   await mesh.settle();
   assert.equal(step(a), "done");
   assert.equal(readFileSync(join(there, "notes.md"), "utf8"), "changed after it fell back");
+});
+
+test("a retirement's card is decided by its option's id, whatever label a device sent with it", async () => {
+  const { mesh, A, B, C, a } = await setup();
+  const c = mesh.nodes.get(C)!;
+  const asked = { action: "start", station: A.slice(0, 4), to: B.slice(0, 4) };
+  await c.asks.tool("chat:c1", asked);
+  const one = c.cards.at(-1)!;
+  assert.deepEqual(one.card.options.map((o: Json) => [o.id, o.label]), [["confirm", confirmLabel("start")], ["decline", declineLabel("start")]]);
+  // (the confirming label, but the decline's id: declined)
+  c.asks.chosen({ email: "o@x" } as Json, one.card, confirmLabel("start"), lastAt(c), "decline");
+  await mesh.settle();
+  assert.equal(a.retire.overview(HOME).retiring, null);
+  assert.ok(toldTo(c, "chat:c1").some((t) => t.includes("is not retired")));
+  // Asked again, confirmed by its id from a device showing it in English.
+  await c.asks.tool("chat:c1", asked);
+  c.asks.chosen({ email: "o@x" } as Json, c.cards.at(-1)!.card, "Start moving", lastAt(c), "confirm");
+  await mesh.settle();
+  assert.equal(a.retire.overview(HOME).retiring?.step, "sent");
 });
 
 test("a retirement an agent asked for starts only as its card is confirmed, waits at sent for the hand-over's, and the agent on a third station is told each step", async () => {
@@ -1711,12 +1731,13 @@ test("a file put in place is linked to what was sent, no byte of it copied; the 
   const blob = (name: string) => join(files, hashFile(join(aws, name)));
   const ino = (path: string) => statSync(path).ino;
   assert.equal((await place(to, g.index, files)).missing, 0);
-  // (the first path of some bytes is linked to them; the second has its own file)
-  assert.equal(ino(join(there, "own.txt")), ino(blob("own.txt")), "linked to what was sent");
-  assert.equal(ino(join(there, "same-1.txt")), ino(blob("same-1.txt")));
+  // (never hardlinked to immutable CAS blobs; each placed path has its own inode)
+  assert.notEqual(ino(join(there, "own.txt")), ino(blob("own.txt")), "never hardlinked to CAS blob");
+  assert.notEqual(ino(join(there, "same-1.txt")), ino(blob("same-1.txt")), "never hardlinked to CAS blob");
   assert.notEqual(ino(join(there, "same-2.txt")), ino(join(there, "same-1.txt")), "two paths, two files");
   appendFileSync(join(there, "same-1.txt"), ", changed in place");
   assert.equal(readFileSync(join(there, "same-2.txt"), "utf8"), "the same bytes", "one written in place leaves the other");
+  assert.equal(readFileSync(blob("same-1.txt"), "utf8"), "the same bytes", "CAS blob remains immutable");
   writeFileSync(join(there, "same-1.txt"), "the same bytes");
   // placed again: what is there stays
   const inos = ["own.txt", "same-1.txt", "same-2.txt"].map((n) => ino(join(there, n)));

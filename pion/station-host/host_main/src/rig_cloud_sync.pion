@@ -1,0 +1,177 @@
+import "base_codec"
+import "host_devices"
+import "host_mesh"
+import "host_runtime"
+import "station_sys"
+
+fn read_optional_snapshot(w : World, path : String) -> Option[String] {
+  match fs_read(w, path) {
+    Ok(s) => Some(s)
+    Err(_) => None
+  }
+}
+
+fn is_launcher_pid(pid : Int) -> Bool {
+  if pid <= 0 { return false }
+  let cap = 512
+  let buf = ptr_alloc(cap.to_int64())
+  let n = host_proc_exe_basename(pid, buf, cap)
+  let ok = if n > 0 {
+    let base = bytes_from_ptr(buf, n).to_string()
+    is_launcher_exe_basename(base)
+  } else {
+    false
+  }
+  ptr_free(buf)
+  ok
+}
+
+// Requests a clean launcher handover (Unix SIGUSR2, matching Node `ops/restart.ts` `becomeOther`)
+// when a launcher with `handoff: 1` is running; returns true if the signal was delivered so this
+// process waits for the launcher's `handover` control command instead of triggering `ended unexpectedly`.
+// On Windows (`win32`), `station_sys::proc_kill` falls through to `TerminateProcess`, so never signal
+// the launcher PID there — return false to fall back to graceful self-shutdown.
+fn request_launcher_handover_for_os(data : String, os_name : String) -> Bool {
+  if os_name == "win32" { return false }
+  let raw = match station_sys::read_file_strict(data + "/run/station.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return false
+  }
+  let doc = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let handoff_ok = match base_codec::json_get(doc, "handoff") {
+    Some(base_codec::Json::Num(n, _)) => n == 1.0
+    _ => false
+  }
+  if !handoff_ok { return false }
+  let pid = match base_codec::json_get(doc, "pid") {
+    Some(base_codec::Json::Num(n, _)) if n > 0.0 && n <= 2147483647.0 => n.to_int()
+    _ => return false
+  }
+  if !is_launcher_pid(pid) { return false }
+  station_sys::proc_kill(pid, station_sys::SIG_USR2, false) == 0
+}
+
+fn request_launcher_handover(data : String) -> Bool {
+  request_launcher_handover_for_os(data, station_sys::os_name())
+}
+
+fn trigger_became_rig_stop(w : World, data : String, stop : host_runtime::CancelToken) -> Bool {
+  io_eprintln(w, "station became rig-only: triggering handover to rig process")
+  if request_launcher_handover(data) {
+    // Launcher takes one handover at a time; keep retrying every 5 s until this process stops.
+    return false
+  }
+  host_runtime::cancel(stop)
+  true
+}
+
+fn run_rig_cloud_sync_watcher(
+  w : World,
+  data : String,
+  devices : host_devices::DevicesService,
+  plane : host_mesh::PlaneInbox,
+  stop : host_runtime::CancelToken,
+  yield_on_became_rig : Bool = false,
+) -> Unit {
+  let cloud_path = data + "/mesh/cloud.json"
+  let grants_path = data + "/rig/grants.json"
+  let mut last_cloud = read_optional_snapshot(w, cloud_path)
+  let mut last_grants = read_optional_snapshot(w, grants_path)
+  let mut handover_retry_at : Int64 = -1L
+  if yield_on_became_rig {
+    match last_cloud {
+      Some(raw) if is_rig_raw_cloud_json(raw) && !has_rig_due_in_raw_cloud_json(raw) => {
+        if trigger_became_rig_stop(w, data, stop) { return }
+        handover_retry_at = clock_monotonic_us() / 1000L + 5000L
+      }
+      _ => ()
+    }
+  }
+  let _ = devices.sync_rigs_from_cloud_json(data)
+  let latch = host_mesh::RosterLatch::new()
+  if !plane.watch_rosters_latch(latch) { return }
+  scope(w, fn(s : Scope) -> Unit {
+    let rig_events = host_devices::DeviceEventsQueue::new()
+    devices.subscribe_device_events(rig_events)
+    let dev_changes = devices.clone()
+    spawn(s, fn() -> Unit { watch_rig_changes(w, data, move dev_changes, plane, rig_events) })
+    let waiting_flag = AtomicInt::new(1)
+    let meet_in_flight = AtomicInt::new(0)
+    let meet_rerun = AtomicInt::new(0)
+    let fire_meet = fn() -> Unit {
+      if meet_in_flight.load() != 0 {
+        meet_rerun.store(1)
+        return
+      }
+      meet_in_flight.store(1)
+      let data_m = data
+      spawn(s, fn() -> Unit {
+        while !host_runtime::cancelled(stop) {
+          meet_rerun.store(0)
+          let still = meet_waiting_rigs_from_cloud(w, data_m, plane)
+          waiting_flag.store(if still { 1 } else { 0 })
+          if meet_rerun.load() == 0 { break }
+        }
+        meet_in_flight.store(0)
+      })
+    }
+    let fire_sync = fn() -> Unit {
+      waiting_flag.store(1)
+      let dev_h = devices.clone()
+      let data_h = data
+      spawn(s, fn() -> Unit {
+        announce_rig_from_cloud(w, data_h, move dev_h, plane)
+      })
+      fire_meet()
+    }
+    fire_sync()
+    let mut ticks = 0
+    let mut backoff_ticks = 5
+    while !host_runtime::cancelled(stop) {
+      let mut roster_changed = latch.wait_timeout(200L)
+      if host_runtime::cancelled(stop) { break }
+      let now_ms = clock_monotonic_us() / 1000L
+      if handover_retry_at >= 0L && now_ms >= handover_retry_at {
+        if trigger_became_rig_stop(w, data, stop) { break }
+        handover_retry_at = now_ms + 5000L
+        continue
+      }
+      let cur_cloud = read_optional_snapshot(w, cloud_path)
+      let cur_grants = read_optional_snapshot(w, grants_path)
+      if cur_cloud != last_cloud {
+        last_cloud = cur_cloud
+        roster_changed = true
+      }
+      let grants_changed = cur_grants != last_grants
+      last_grants = cur_grants
+      if roster_changed || grants_changed {
+        if yield_on_became_rig && handover_retry_at < 0L {
+          match cur_cloud {
+            Some(raw) if is_rig_raw_cloud_json(raw) && !has_rig_due_in_raw_cloud_json(raw) => {
+              if trigger_became_rig_stop(w, data, stop) { break }
+              handover_retry_at = now_ms + 5000L
+              continue
+            }
+            _ => ()
+          }
+        }
+        ticks = 0
+        backoff_ticks = 5
+        let _ = devices.sync_rigs_from_cloud_json(data)
+        if roster_changed { fire_sync() }
+      } else if waiting_flag.load() != 0 && meet_in_flight.load() == 0 {
+        ticks = ticks + 1
+        if ticks >= backoff_ticks {
+          ticks = 0
+          let next_bt = backoff_ticks * 2
+          backoff_ticks = if next_bt > 150 { 150 } else { next_bt }
+          fire_meet()
+        }
+      }
+    }
+    rig_events.close()
+  })
+}

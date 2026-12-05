@@ -1,4 +1,4 @@
-// Bounded reads for the new `agy` startup timing backfill path (usagecount/counter.mbt `recent_timing_candidates`
+// Bounded reads for the new `agy` startup timing backfill path (usagecount/stillfail-pion `recent_timing_candidates`
 // -> `agy_only_sessions`, test/usage-counter-reference.ts `recentTimingCandidates` -> `agyOnlySessions`):
 // - Only this new `agy` startup path is bounded via `turns_ended` (LIMIT 256, no `OFFSET`); legacy `UNTIMED_SESSIONS`
 //   for `claude`/`codex` `speed IS NULL` is preserved as-is and not widened.
@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { TIMED_BACK_MS, UsageCounter } from "../src/usage/counter.ts";
 import {
@@ -26,7 +26,7 @@ import {
 } from "./usage-counter-reference.ts";
 import { testClock } from "./hub-fakes.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const dirs: string[] = [];
 const cleanup: (() => Promise<void> | void)[] = [];
 after(async () => {

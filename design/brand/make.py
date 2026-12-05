@@ -340,7 +340,7 @@ def make():
         put(f"design/brand/icon-mac-{v}.svg", icon_mac(v))
     # the illustrations, and mbui's VectorDrawables of them (illus.py)
     illus.write(REPO)
-    R = "apps/mbui/android/app/src"
+    R = "pion/app/android/app/src"
     M = f"{R}/main/res"
     # one face for every app, its colours each app's (values/launcher.xml); youdid.wtf's its own, with the tape
     put(f"{M}/drawable/launcher_face.xml", vector(108, launcher_shapes("stable"),
@@ -365,7 +365,7 @@ def make():
             pairs = [("launcher_bg", bg), ("launcher_ink", eye), ("launcher_cheek", cheek)] + ([("launcher_tape", ORANGE)] if tape else [])
             put(f"{R}/{where}/res/{qual}/launcher.xml", colors(comment, pairs))
     # mac-icon.swift draws the same face: its shapes on the tile's 100, between the markers
-    swift = os.path.join(REPO, "apps/mbui/scripts/mac-icon.swift")
+    swift = os.path.join(REPO, "pion/app/scripts/mac-icon.swift")
     text = open(swift).read()
     eyes = [d for d, _ in face_shapes("stable")[:2]]
     cheeks = [d for d, _ in face_shapes("stable")[2:4]]

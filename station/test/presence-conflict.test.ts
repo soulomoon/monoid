@@ -5,7 +5,7 @@
 // it waits a minute before it connects again; a socket that holds a heartbeat ends it (not its open: the other would
 // replace it a moment later).
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -157,4 +157,79 @@ test("a station's own sockets replaced, or ones that held, are no conflict", () 
   r.steady();
   assert.equal(r.conflict, false);
   assert.deepEqual(told, [true, false]);
+});
+
+test("changing cloud.state.origin disconnects the old presence socket and reconnects immediately to the new origin", async (t) => {
+  const fakeA = new FakeControlPlane({ provider: "stillfail" });
+  const fakeB = new FakeControlPlane({ provider: "stillfail" });
+  const originA = await fakeA.start();
+  const originB = await fakeB.start();
+  const data = mkdtempSync(join(tmpdir(), "presence-origin-switch-"));
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    await enroll(data, originA, "tok", "stillfail");
+  } finally {
+    console.log = quiet;
+  }
+  const state = new Cloud(data);
+  const key = loadKey(data);
+  const up = Effect.runSync(SubscriptionRef.make(true));
+  const { spec } = makeControlPlane({ state, changes: Stream.never, key, up });
+  const every = (_ms: number, _f: () => void) => () => {};
+  const time = testClock();
+  const fiber = Effect.runFork(presenceTs.presence({ cloud: { state, changes: Stream.never }, key, up, spec, every }).pipe(Effect.provideService(Clock.Clock, time.clock)));
+  t.after(async () => {
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    await time.close();
+    state.close();
+    await fakeA.close();
+    await fakeB.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+
+  await until(() => fakeA.sockets.length === 1);
+  assert.equal(fakeB.sockets.length, 0);
+  // Switching origin must reconnect to fakeB immediately (no TestClock adjust needed).
+  state.update((s) => { s.origin = originB; });
+  await until(() => fakeB.sockets.length === 1);
+  assert.equal(fakeA.sockets.length, 1);
+});
+
+test("changing cloud.state.origin while presence is sleeping in backoff reconnects immediately", async (t) => {
+  const fakeA = new FakeControlPlane({ provider: "stillfail" });
+  const fakeB = new FakeControlPlane({ provider: "stillfail" });
+  const originA = await fakeA.start();
+  const originB = await fakeB.start();
+  const data = mkdtempSync(join(tmpdir(), "presence-origin-backoff-"));
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    await enroll(data, originA, "tok", "stillfail");
+  } finally {
+    console.log = quiet;
+  }
+  // Close fakeA before starting presence so the first connect fails and presence enters backoff sleep.
+  await fakeA.close();
+  const state = new Cloud(data);
+  const key = loadKey(data);
+  const up = Effect.runSync(SubscriptionRef.make(true));
+  const { spec } = makeControlPlane({ state, changes: Stream.never, key, up });
+  const every = (_ms: number, _f: () => void) => () => {};
+  const time = testClock();
+  const fiber = Effect.runFork(presenceTs.presence({ cloud: { state, changes: Stream.never }, key, up, spec, every }).pipe(Effect.provideService(Clock.Clock, time.clock)));
+  t.after(async () => {
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    await time.close();
+    state.close();
+    await fakeB.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+
+  // Give the failed connect attempt a moment to enter Effect.sleep(backoff) on TestClock.
+  await until(() => existsSync(join(data, "run", "presence.json")));
+  assert.equal(fakeB.sockets.length, 0);
+  // Switching origin must wake presence from backoff sleep immediately without advancing TestClock.
+  state.update((s) => { s.origin = originB; });
+  await until(() => fakeB.sockets.length === 1);
 });

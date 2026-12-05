@@ -17,6 +17,7 @@ import { devicesFor, memberWithEmail, membersWithEmail, type LockState } from ".
 import type { To } from "../api/events.ts";
 import { UNDECIDED, threadAddress } from "../agents/instructions.ts";
 import { Fibers, wall } from "../ops/fibers.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { foreground } from "../store/backfill.ts";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
@@ -25,13 +26,13 @@ import { CARD_OCCUPIED, cardPlace, recordPostedCard } from "../sessions/card-pla
 import type { Hub } from "../sessions/hub.ts";
 import { INTERNAL_CONNECT } from "../sessions/internal.ts";
 import { ensureConversationChat } from "../sessions/lifecycle.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
+import { PLATFORM_STARTER_UNKNOWN, isPlatformName, starterOf } from "../sessions/starter.ts";
 import { hold } from "../updates/holds.ts";
 import { stateOf } from "../browser/signins.ts";
-import { ABOUT_MOST, type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type Grant, type Item, type Kind, type Listing, type Mode, type Request, type Save, type Scope, type Sealed, type Vault, SCOPES, TAG, allows, certOk, listingOk, saveContext, seal, signedOk, signerOf } from "./crypto.ts";
+import { ABOUT_MOST, type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type Grant, type Item, type Kind, type Listing, type Mode, type Request, type Save, type Scope, type Sealed, type Vault, SCOPES, TAG, allows, certOk, certOwners, listingOk, saveContext, seal, signedOk, signersOf } from "./crypto.ts";
 import { type Carried, type Held, Keeper, accountOf, hostAllowed, valueOf } from "./keeper.ts";
 import { FILE_MOST, KINDS, MODES, PLAIN, type PlainItem, type PlainStore, plainOk } from "./plain.ts";
-import { Proxy, placeholder } from "./proxy.ts";
+import { Proxy, placeholder } from "../secret-run/proxy.ts";
 import { CAPTURE_MS, Incoming, RUN_MS, baseEnv } from "./incoming.ts";
 import { ACCOUNT_VAR, type Captured, type Ran, SECRET_VAR, capture, runWith } from "./run.ts";
 import type { VaultStore } from "./store.ts";
@@ -94,43 +95,23 @@ CREATE TABLE IF NOT EXISTS vault_cross_listings (
 CREATE INDEX IF NOT EXISTS vault_cross_listings_session ON vault_cross_listings (session, ws, item);
 `;
 
+/// A card option's label and detail (`station.vault.card.*`), said in the station's language as the card is posted. A
+/// decision goes by the request and its scope, never by these words.
+const word = (label: string, detail: string): { label: string; detail: string } => ({ label: tr(stationLang(), `station.vault.card.${label}`), detail: tr(stationLang(), `station.vault.card.${detail}`) });
 /// The words of a grant's scope on its card, and what each means.
-const SCOPE_WORDS: Record<Scope, { label: string; detail: string }> = {
-  once: { label: "仅本次", detail: "只给这一条命令用，下次还要再批准" },
-  hour: { label: "本对话 1 小时内", detail: "1 小时内这个对话可以反复使用，不用再批准" },
-  chat: { label: "本对话直到归档", detail: "这个对话归档或删除前都能用，最长 30 天" },
-};
+const scopeWords = (s: Scope) => word(`scope${SCOPE_KEY[s]}`, `scope${SCOPE_KEY[s]}Detail`);
+const SCOPE_KEY: Record<Scope, string> = { once: "Once", hour: "Hour", chat: "Chat" };
 
 /// A request no one decided is let go after a day.
 const PENDING_SECS = 86400;
 
-/// The words on the card of a request to delete an item.
-const REMOVE_WORDS = {
-  yes: { label: "删除", detail: "从密钥库删除这条密钥" },
-  no: { label: "保留", detail: "不删除，通知 agent" },
-};
-/// The words on the card of a request to keep a secret.
-const SAVE_WORDS = {
-  save: { label: "存入密钥库", detail: "agent 之后每次使用仍需你批准" },
-  deny: { label: "拒绝", detail: "不保存，通知 agent" },
-};
-/// The words on the card of a request to rename an item or say what it is.
-const DESCRIBE_WORDS = {
-  yes: { label: "确认修改", detail: "按以上内容修改名称与说明" },
-  no: { label: "保持不变", detail: "不作修改，通知 agent" },
-};
-/// The words on the card of a request to browse personal secrets from other workspaces.
-const BROWSE_WORDS = {
-  yes: { label: "允许查看", detail: "仅向本对话提供名称与说明，不含密钥明文" },
-  no: { label: "拒绝", detail: "不提供，通知 agent" },
-};
 /// The services a person signs in to on a card for a token of their own (secret_save `oauth`), and the hosts it goes
 /// to: the core's providers (client/core-ts/src/vault/oauth.ts `PROVIDERS`), which do the signing in.
 const OAUTH: Record<string, { name: string; hosts: string[] }> = { slack: { name: "Slack", hosts: ["slack.com"] } };
-const KIND_WORDS: Record<Kind, string> = { token: "Token", login: "登录", ssh_key: "SSH 密钥", file: "文件", browser: "登录态" };
+const KIND_KEY: Record<Kind, string> = { token: "token", login: "login", ssh_key: "sshKey", file: "file", browser: "browser" };
+const kindWords = (k: Kind): string => tr(stationLang(), `station.vault.kind.${KIND_KEY[k]}`);
 const howWords = (mode: Mode | "browse", hosts: string[]): string =>
-  mode === "proxy" ? `代理（限 ${hosts.join(", ")}）` : mode === "ssh" ? "ssh-agent（私钥不出 station）" : mode === "file" ? "文件（命令运行时临时写出，可读取内容）"
-  : mode === "browser" ? `放进这个对话的浏览器（限 ${hosts.join(", ")}，到期取出）` : "环境变量（命令可读取明文）";
+  tr(stationLang(), `station.vault.how.${mode === "proxy" ? "proxy" : mode === "ssh" ? "ssh" : mode === "file" ? "file" : mode === "browser" ? "browser" : "env"}`, { hosts: hosts.join(", ") });
 /// Whether a request in `mode` names the hosts it goes to (on its card, in its grant).
 const hosted = (mode: Mode | "browse"): boolean => mode === "proxy" || mode === "browser";
 
@@ -195,7 +176,7 @@ export type SecretsDeps = {
   /// request whose box is not here yet is not let go.
   coming?(): boolean;
   /// Background use-index work waits for the previous process and gives foreground database writes priority.
-  backfill?: { previousGone?: Promise<void>; priority?: SharedArrayBuffer; readers?: () => ReaderSelectConfig };
+  backfill?: { previousGone?: Promise<void>; priority?: SharedArrayBuffer };
   /// The chats' browsers (browser/browsers.ts), for sign-ins (kind browser); none: no sign-in is kept or given.
   browsers?: SignIns;
 };
@@ -206,11 +187,15 @@ export type SignIns = {
   /// (`station`: where sign-ins were made before chats had browsers of their own), as JSON; the browser started if need be.
   cookies(session: string, sites: string[], station: boolean): Promise<string>;
   /// The passkeys of a sign-in still granted put into `session`'s chat's browser again (passkeysAgain).
-  passkeysIn?(session: string, d: { sites: string[]; cookies: string }): Promise<void>;
+  passkeysIn?(session: string, d: { request?: string; sites: string[]; cookies: string }): Promise<void>;
   /// Grant `request`'s sign-in put into `session`'s chat's browser until `until` (unix seconds): its cookies of `sites`
   /// set now, taken out again then.
   signIn(session: string, d: { request: string; workspace?: string; sites: string[]; cookies: string; until: number }): Promise<void>;
   extendSignIn?(session: string, request: string, until: number): void;
+  /// Immediately revokes an active sign-in (strips its cookies and passkeys without returning renewals).
+  revokeSignIn?(session: string, request: string): Promise<void>;
+  /// Reconciles persisted browser sign-ins against live grants after startup or handover.
+  reconcileSignIns?(isActive: (session: string, request: string) => boolean): Promise<void>;
 };
 
 /// What goes over to the next station process at a handover, from memory to memory (never written down): the keeper's
@@ -253,6 +238,14 @@ export type CrossUse = {
 
 /// What a station from before a method answers it with: as a method it does not know, or as one of its remote tasks.
 const FROM_BEFORE = /unknown method|task key are required|unknown task/;
+
+/// Whether an encrypted `Held` grant carries complete approver attribution (`sub`, `device`, `signKey`).
+function hasValidSigner(h: Held): boolean {
+  return h.signer !== undefined
+    && typeof h.signer.sub === "string" && h.signer.sub !== ""
+    && typeof h.signer.device === "string" && h.signer.device !== ""
+    && typeof h.signer.signKey === "string" && h.signer.signKey !== "";
+}
 
 export class Secrets {
   readonly keeper: Keeper;
@@ -297,13 +290,14 @@ export class Secrets {
   readonly #carriedSaves = new Set<string>();
   #carriedSavesWaiting = false;
   /// Certificate writes can succeed even if a competing request write delays reboxing. Retry while the fields live here.
-  readonly #reboxPending = new Map<string, { ws: string; device: string; delay: number }>();
+  readonly #reboxPending = new Map<string, { ws: string; device: string; signer: string; delay: number }>();
   #reboxFibers: Fibers | null = null;
   #reboxScheduled = false;
   /// Commands sent to other stations, by the id they say how they ended under (`vault.done`).
   readonly #away = new Map<string, Away>();
   /// The commands other stations send to run here (vault/incoming.ts).
   readonly #runs: Incoming;
+  readonly #unsubStores: (() => void)[] = [];
 
   constructor(d: SecretsDeps) {
     this.#d = d;
@@ -336,6 +330,12 @@ export class Secrets {
     };
     this.keeper = new Keeper(() => Math.floor(d.now() / 1000), {
       ended,
+      revoked: (h) => {
+        if (h.grant.mode === "browser") {
+          void d.browsers?.revokeSignIn?.(h.request.session, h.request.id).catch((e) =>
+            log.warn("vault", "a revoked sign-in could not be taken out of its chat's browser", { request: h.request.id, error: (e as Error).message }));
+        }
+      },
       kept: {
         // The plain library's only: a vault's secret is never written down, and its grant is gone with the process.
         save: (h) => {
@@ -345,7 +345,40 @@ export class Secrets {
             .run(h.request.ws, h.request.id, h.request.session, JSON.stringify({ request: h.request, grant, uses: h.uses, ...(h.until === undefined ? {} : { until: h.until }) }));
         },
         current: (h) => {
-          if (h.request.vault !== PLAIN) return null;
+          if (h.request.vault !== PLAIN) {
+            if (!hasValidSigner(h)) return false;
+            const lock = d.lock(h.request.ws);
+            if (lock === null || !lock.members.has(h.signer!.sub)) return false;
+            const active = signersOf(lock, h.signer!.signKey).some((s) => s.sub === h.signer!.sub && s.device === h.signer!.device);
+            if (!active) return false;
+            if (h.request.cross === undefined) {
+              const v = d.vaults.vault(h.request.ws, h.request.vault);
+              if (v === null || v.deleted || !v.members.includes(h.signer!.sub)) return false;
+              if (h.grant.mode === "browser") {
+                const item = d.vaults.item(h.request.ws, h.request.vault, h.request.item);
+                const l = item?.listing;
+                if (item === null || item.deleted || l === undefined
+                  || !l.modes.includes("browser")
+                  || !allows(l.lasts ?? v.lasts, h.grant.scope)
+                  || !h.grant.hosts.every((host) => l.hosts.includes(host) || (!host.startsWith("*.") && hostAllowed(host, l.hosts)))) return false;
+              }
+            } else {
+              const owner = typeof h.request.owner === "string" ? h.request.owner.toLowerCase() : "";
+              if (owner !== "" && lock.members.get(h.signer!.sub)?.email?.toLowerCase() !== owner) return false;
+              if (h.grant.mode === "browser") {
+                const srcWs = h.request.cross.workspace;
+                const srcVault = d.vaults.vault(srcWs, h.request.vault);
+                if (srcVault !== null && srcVault.deleted) return false;
+                const srcItem = d.vaults.item(srcWs, h.request.vault, h.request.item);
+                const sl = srcItem?.listing;
+                if (srcItem !== null && (srcItem.deleted || sl === undefined
+                  || !sl.modes.includes("browser")
+                  || !allows(sl.lasts ?? srcVault?.lasts, h.grant.scope)
+                  || !h.grant.hosts.every((host) => sl.hosts.includes(host) || (!host.startsWith("*.") && hostAllowed(host, sl.hosts))))) return false;
+              }
+            }
+            return null;
+          }
           const row = d.db.prepare("SELECT body FROM vault_grants WHERE ws = ? AND id = ?").get(h.request.ws, h.request.id) as { body: string } | undefined;
           if (row === undefined) return false;
           const stored = JSON.parse(row.body) as { request: Request; grant: Omit<Grant, "secret">; uses: number; until?: number };
@@ -353,6 +386,22 @@ export class Secrets {
           if (!Number.isSafeInteger(stored.uses) || stored.uses < 0
             || (stored.until !== undefined && !Number.isSafeInteger(stored.until))
             || JSON.stringify(stored.request) !== JSON.stringify(h.request) || JSON.stringify(stored.grant) !== JSON.stringify(grant)) return false;
+          if (h.grant.mode === "browser") {
+            if (!this.#plainHeld(h.request.ws)) {
+              d.db.prepare("DELETE FROM vault_grants WHERE ws = ? AND id = ? AND body = ?").run(h.request.ws, h.request.id, row.body);
+              return false;
+            }
+            const item = d.plain.item(h.request.ws, h.request.item);
+            const l = item?.listing;
+            const limit = item && l?.lasts === undefined ? d.plain.lasts(h.request.ws, item.owner) : undefined;
+            if (item === null || item.deleted || l === undefined
+              || !l.modes.includes("browser")
+              || !allows(l.lasts ?? limit?.lasts, h.grant.scope)
+              || !h.grant.hosts.every((host) => l.hosts.includes(host) || (!host.startsWith("*.") && hostAllowed(host, l.hosts)))) {
+              d.db.prepare("DELETE FROM vault_grants WHERE ws = ? AND id = ? AND body = ?").run(h.request.ws, h.request.id, row.body);
+              return false;
+            }
+          }
           return { uses: stored.uses, ...(stored.until === undefined ? {} : { until: stored.until }) };
         },
         // Claim a persisted one-use grant with one conditional write: the previous station may still be running.
@@ -401,6 +450,8 @@ export class Secrets {
     this.plain = d.plain;
     this.proxy = d.proxy ?? new Proxy(`${d.data}/vault`, d.now);
     this.#runs = new Incoming({ proxy: this.proxy, now: d.now, ...(d.workOf ? { workOf: d.workOf } : {}), ...(d.ask ? { ask: d.ask } : {}) });
+    if (typeof d.vaults.onChange === "function") this.#unsubStores.push(d.vaults.onChange((ws) => this.recheck(ws)));
+    if (typeof d.plain.onChange === "function") this.#unsubStores.push(d.plain.onChange((ws) => this.recheck(ws)));
     this.#restore(ended);
     d.hub.store.subscribe((c) => {
       if ((c.type === "sessionRemoved" || c.type === "session") && ended(c.key)) {
@@ -571,10 +622,38 @@ export class Secrets {
   /// The use index's reader let go if nothing is asked of it (read/pool.ts `trimIdle`): how many went.
   trimIdle(): number { return this.#uses.trimIdle(); }
 
+  /// Proactively re-checks held grants against live lock/vault/item state (in `ws`, or across all workspaces),
+  /// immediately revoking any invalidated grant and stripping its active browser sign-ins.
+  recheck(ws?: string): void {
+    this.keeper.recheck(ws);
+  }
+
+  /// Reconciles persisted browser sign-ins against the live keeper after startup/handover, stripping any sign-in
+  /// whose grant was lost in a crash or revoked before/during handover. Always releases the startup gate fail-closed.
+  async reconcileBrowsers(): Promise<void> {
+    let recheckFailed = false;
+    try {
+      this.recheck();
+    } catch (e) {
+      recheckFailed = true;
+      log.warn("vault", "recheck failed during browser reconciliation; failing closed", { error: (e as Error).message });
+    }
+    await this.#d.browsers?.reconcileSignIns?.((session, request) => {
+      if (recheckFailed) return false;
+      try {
+        return this.keeper.active(session, request);
+      } catch (e) {
+        log.warn("vault", "active grant check failed during browser reconciliation; failing closed", { session, request, error: (e as Error).message });
+        return false;
+      }
+    });
+  }
+
   async close(): Promise<void> {
     this.#restoreClosed = true;
     this.#restorePending.clear();
     this.#reboxPending.clear();
+    for (const off of this.#unsubStores.splice(0)) off();
     await Promise.all([this.#uses.close(), this.#restoreFibers?.close(), this.#reboxFibers?.close()]);
   }
 
@@ -650,9 +729,48 @@ export class Secrets {
     }) };
   }
 
+  /// Recover approver attribution for a legacy encrypted grant carried from a pre-Wave-6C-1 station process.
+  /// Succeeds only when `grant` matches `request`, verifies cryptographically under `TAG.grant`, and resolves to a
+  /// single active authorized `(sub, device)` in the current lock/vault; revoked, forged, or ambiguous signers fail closed.
+  #recoverLegacySigner(h: Held): Held["signer"] | null {
+    const g = h.grant as Grant | null | undefined;
+    if (g === null || g === undefined || typeof g !== "object" || g.v !== 1) return null;
+    if (g.ws !== h.request.ws || g.request !== h.request.id || g.vault !== h.request.vault || g.item !== h.request.item || g.mode !== h.request.mode) return null;
+    if (h.request.cross !== undefined ? g.sourceWs !== h.request.cross.workspace : g.sourceWs !== undefined) return null;
+    const signKey = typeof g.sig?.key === "string" ? g.sig.key : "";
+    if (signKey === "" || !signedOk(g, TAG.grant)) return null;
+    const lock = this.#d.lock(h.request.ws);
+    if (lock === null) return null;
+    let matches = signersOf(lock, signKey).filter((s) => lock.members.has(s.sub));
+    if (h.request.cross === undefined) {
+      const v = this.#d.vaults.vault(h.request.ws, h.request.vault);
+      if (v === null || v.deleted) return null;
+      matches = matches.filter((s) => v.members.includes(s.sub));
+    } else {
+      const owner = typeof h.request.owner === "string" ? h.request.owner.toLowerCase() : "";
+      if (owner === "") return null;
+      matches = matches.filter((s) => lock.members.get(s.sub)?.email?.toLowerCase() === owner);
+    }
+    if (matches.length !== 1) return null;
+    return { sub: matches[0]!.sub, device: matches[0]!.device, signKey };
+  }
+
   /// What the process before this one held (`carried`), held here too.
+  /// Rolling upgrade: legacy encrypted leases carried without `signer` attribution recover their signer when `grant.sig`
+  /// verifies cryptographically to a single active authorized `(sub, device)` in the live lock/vault; unverified,
+  /// revoked, or ambiguous colliding-key leases still drop fail-closed.
   carry(c: SecretsCarried) {
-    this.keeper.carry(c.keeper);
+    const held: Held[] = [];
+    for (const h of c.keeper?.held ?? []) {
+      if (h.request.vault === PLAIN || hasValidSigner(h)) {
+        held.push(h);
+      } else {
+        const signer = this.#recoverLegacySigner(h);
+        if (signer !== null) held.push({ ...h, signer });
+      }
+    }
+    this.keeper.carry({ boxes: c.keeper?.boxes ?? [], held });
+    this.recheck();
     for (const [id, fields, scopes] of c.unsaved ?? []) {
       if (this.#unsaved.has(id)) continue;
       this.#unsaved.set(id, fields);
@@ -810,9 +928,10 @@ export class Secrets {
     return { ws, lock: this.#d.lock(row.ws ?? null) };
   }
 
-  /// The person a session works for: whoever started its chat (their email).
+  /// The person a session works for: whoever started its chat (their email; a platform's starter by the email it said
+  /// of them, sessions/starter.ts).
   #starter(session: string): string | null {
-    return this.#d.hub.store.starter(session);
+    return starterOf(this.#d.hub, session);
   }
 
   /// The person a request is for: `person` (an email) when the agent names one, someone who wrote in this chat (a
@@ -1344,9 +1463,12 @@ export class Secrets {
   /// The card for request `r` in the session's chat: the vault's owner decides it in the app.
   async #post(session: string, thread: SessionThread, r: Request, l: Listing, owner: string | undefined, requireEmpty = false, signal?: AbortSignal): Promise<PostedCard> {
     const how = howWords(r.mode, r.hosts ?? l.hosts);
+    const lang = stationLang();
     const text = [
-      `申请使用「${l.name}」${r.cross ? `（来自「${r.cross.workspaceName}」）` : ""}：${r.reason}`, ...(r.command ? [`命令：\`${r.command.replace(/`/g, "'")}\``] : []), `方式：${how}`,
-      ...(r.runOn ? [`运行在：${r.runOn.name}`] : []), ...(r.timeout ? [`申请时限：${r.timeout.kind === "idle" ? "闲置" : "固定"} ${r.timeout.seconds / 60} 分钟`] : []),
+      tr(lang, r.cross ? "station.vault.card.requestTitleCross" : "station.vault.card.requestTitle", { name: l.name, workspace: r.cross?.workspaceName ?? "", reason: r.reason }),
+      ...(r.command ? [tr(lang, "station.vault.card.command", { command: r.command.replace(/`/g, "'") })] : []), tr(lang, "station.vault.card.how", { how }),
+      ...(r.runOn ? [tr(lang, "station.vault.card.runOn", { station: r.runOn.name })] : []),
+      ...(r.timeout ? [tr(lang, "station.vault.card.timeout", { kind: tr(lang, r.timeout.kind === "idle" ? "station.vault.card.timeoutIdle" : "station.vault.card.timeoutFixed"), minutes: r.timeout.seconds / 60 })] : []),
     ].join("\n\n");
     // The scopes the item allows, the longest recommended.
     const lasts = this.#lastsOf(r, l);
@@ -1354,14 +1476,14 @@ export class Secrets {
     const card = {
       type: "options",
       options: [
-        ...scopes.map((s, i) => ({ ...SCOPE_WORDS[s], ...(i === scopes.length - 1 ? { recommended: true } : {}) })),
-        { label: "拒绝", detail: "通知 agent 已拒绝" },
+        ...scopes.map((s, i) => ({ ...scopeWords(s), ...(i === scopes.length - 1 ? { recommended: true } : {}) })),
+        word("deny", "denyDetail"),
       ],
       ...(owner ? { assignee: owner.toLowerCase() } : {}),
       // The request as the app draws it; its outcome added once decided (#settle).
       vault: { request: r.id, name: l.name, reason: r.reason, ...(r.command ? { command: r.command } : {}), mode: r.mode, hosts: hosted(r.mode) ? (r.hosts ?? l.hosts) : [], ...(r.runOn ? { station: r.runOn.name } : {}), ...(r.timeout ? { timeout: r.timeout } : {}), ...(r.cross ? { cross: r.cross } : {}) },
     };
-    return this.#postCard(session, thread, text, "请在 still.fail 客户端的此对话或「密钥」中批准。", card, owner, requireEmpty, r, signal);
+    return this.#postCard(session, thread, text, tr(stationLang(), "station.vault.card.hintApprove"), card, owner, requireEmpty, r, signal);
   }
 
   /// The session's still.fail home chat, created on demand when a vault request starts from an external surface
@@ -1547,19 +1669,21 @@ export class Secrets {
   /// The card of a request to rename an item or say what it is: its name and about as they were and are to be.
   async #postDescribe(session: string, thread: SessionThread, r: Request, decider: string | undefined, requireEmpty = false, signal?: AbortSignal): Promise<PostedCard> {
     const d = r.describe!;
+    const lang = stationLang();
+    const what = tr(lang, d.name !== d.was.name && d.about !== d.was.about ? "station.vault.card.describeBoth" : d.name !== d.was.name ? "station.vault.card.describeName" : "station.vault.card.describeAbout");
     const text = [
-      `申请修改密钥「${d.was.name}」的${d.name !== d.was.name && d.about !== d.was.about ? "名称与说明" : d.name !== d.was.name ? "名称" : "说明"}：${r.reason}`,
-      ...(d.name !== d.was.name ? [`名称改为：${d.name}`] : []),
-      ...(d.about !== d.was.about ? [d.about === "" ? "清除说明" : `说明改为：${d.about}`] : []),
+      tr(lang, "station.vault.card.describeTitle", { name: d.was.name, what, reason: r.reason }),
+      ...(d.name !== d.was.name ? [tr(lang, "station.vault.card.nameTo", { name: d.name })] : []),
+      ...(d.about !== d.was.about ? [d.about === "" ? tr(lang, "station.vault.card.aboutCleared") : tr(lang, "station.vault.card.aboutTo", { about: d.about })] : []),
     ].join("\n\n");
     const card = {
       type: "options",
-      options: [{ ...DESCRIBE_WORDS.yes, recommended: true }, DESCRIBE_WORDS.no],
+      options: [{ ...word("describeYes", "describeYesDetail"), recommended: true }, word("describeNo", "describeNoDetail")],
       ...(decider ? { assignee: decider.toLowerCase() } : {}),
       // The request as the app draws it: `describe` says it is one to rename; its outcome added once decided.
       vault: { request: r.id, name: d.was.name, reason: r.reason, mode: r.mode, hosts: [], describe: { name: d.name, about: d.about, wasAbout: d.was.about } },
     };
-    return this.#postCard(session, thread, text, "请在 still.fail 客户端的此对话或「密钥」中批准。", card, decider, requireEmpty, r, signal);
+    return this.#postCard(session, thread, text, tr(stationLang(), "station.vault.card.hintApprove"), card, decider, requireEmpty, r, signal);
   }
 
   /// What an agent is told of a request to rename an item, waiting (secret_describe's answer) or decided (a notice).
@@ -1659,15 +1783,15 @@ export class Secrets {
   /// The card of a request to delete an item: its name and why.
   async #postRemove(session: string, thread: SessionThread, r: Request, decider: string | undefined, requireEmpty = false, signal?: AbortSignal): Promise<PostedCard> {
     const name = r.remove!.name;
-    const text = `申请删除密钥「${name}」：${r.reason}`;
+    const text = tr(stationLang(), "station.vault.card.removeTitle", { name, reason: r.reason });
     const card = {
       type: "options",
-      options: [{ ...REMOVE_WORDS.yes, recommended: true }, REMOVE_WORDS.no],
+      options: [{ ...word("removeYes", "removeYesDetail"), recommended: true }, word("removeNo", "removeNoDetail")],
       ...(decider ? { assignee: decider.toLowerCase() } : {}),
       // The request as the app draws it: `remove` says it is one to delete; its outcome added once decided.
       vault: { request: r.id, name, reason: r.reason, mode: r.mode, hosts: [], remove: { name } },
     };
-    return this.#postCard(session, thread, text, "请在 still.fail 客户端的此对话或「密钥」中批准。", card, decider, requireEmpty, r, signal);
+    return this.#postCard(session, thread, text, tr(stationLang(), "station.vault.card.hintApprove"), card, decider, requireEmpty, r, signal);
   }
 
   /// What an agent is told of a request to delete an item, waiting (secret_delete's answer) or decided (a notice).
@@ -1729,6 +1853,7 @@ export class Secrets {
     const { ws } = this.#placeOf(session);
     const email = this.#personFor(session, a.person);
     if (email === null) throw new Refused("No one started this chat: there is no one to ask for other workspaces' personal secrets; name the person (person).");
+    if (isPlatformName(email)) throw new Refused(PLATFORM_STARTER_UNKNOWN);
     if (a.reason.trim() === "") throw new Refused("reason is required: why you need to browse their personal secrets in other workspaces");
     const thread = this.#latestThreadReady(session);
     if (thread === undefined) {
@@ -1760,17 +1885,18 @@ export class Secrets {
 
   async #postBrowse(session: string, thread: SessionThread, r: Request, requireEmpty = false, signal?: AbortSignal): Promise<PostedCard> {
     const hint = r.browse?.workspace;
+    const lang = stationLang();
     const text = [
-      `申请查看你在其它工作区的个人密钥列表：${r.reason}`,
-      ...(hint ? [`目标工作区：${hint}`] : []),
+      tr(lang, "station.vault.card.browseTitle", { reason: r.reason }),
+      ...(hint ? [tr(lang, "station.vault.card.browseWorkspace", { workspace: hint })] : []),
     ].join("\n\n");
     const card = {
       type: "options",
-      options: [{ ...BROWSE_WORDS.yes, recommended: true }, BROWSE_WORDS.no],
+      options: [{ ...word("browseYes", "browseYesDetail"), recommended: true }, word("deny", "browseNoDetail")],
       assignee: r.owner,
-      vault: { request: r.id, name: "其它工作区的个人密钥", reason: r.reason, mode: "browse", hosts: [], browse: r.browse ?? {} },
+      vault: { request: r.id, name: tr(stationLang(), "station.vault.card.browseName"), reason: r.reason, mode: "browse", hosts: [], browse: r.browse ?? {} },
     };
-    return this.#postCard(session, thread, text, "请在 still.fail 客户端的此对话或「密钥」中批准。", card, r.owner, requireEmpty, r, signal);
+    return this.#postCard(session, thread, text, tr(stationLang(), "station.vault.card.hintApprove"), card, r.owner, requireEmpty, r, signal);
   }
 
   #saidBrowse(r: Request, items?: CrossListing[]): string {
@@ -1804,8 +1930,8 @@ export class Secrets {
     if (k.request.status !== "pending") return `the request is ${k.request.status}`;
     if (!Array.isArray(a.items) || a.items.length < 1 || a.items.length > 500) return "items must contain 1 to 500 cross-workspace listings";
     if (!Number.isSafeInteger(a.at)) return "at is unix seconds";
-    const by = typeof a.sig?.key === "string" ? signerOf(lock, a.sig.key) : null;
-    if (by === null || by.sub !== sub || lock.members.get(sub)?.email?.toLowerCase() !== k.request.owner) {
+    const by = typeof a.sig?.key === "string" ? signersOf(lock, a.sig.key) : [];
+    if (!by.some((s) => s.sub === sub) || lock.members.get(sub)?.email?.toLowerCase() !== k.request.owner) {
       return "only the owner's device in the lock may answer a browse request";
     }
     if (!signedOk(a, TAG.browse)) return "the browse answer's signature is invalid";
@@ -1873,11 +1999,10 @@ export class Secrets {
 
   /// `sub`'s devices set up for the vault: their box certificates, checked against the lock.
   #certsOf(lock: LockState, sub: string): BoxCert[] {
-    // Keep the store's device order, but read certificates only for this person's lock devices.
-    return [...devicesFor(lock, sub)].sort().flatMap((id) => {
-      const cert = this.#d.vaults.box(lock.ws, id);
-      return cert !== null && certOk(lock, cert) === null && lock.devices.get(cert.device)?.sub === sub ? [cert] : [];
-    });
+    // Keep the store's device order, reading all signer slots for this person's lock devices so colliding device IDs
+    // belonging to other members never hide `sub`'s certificate.
+    const ids = [...devicesFor(lock, sub)].sort();
+    return this.#d.vaults.boxesFor(lock.ws, ids).filter((cert) => certOwners(lock, cert).includes(sub));
   }
 
   /// The vault a secret kept for `sub` is meant for: one of theirs keyed to a device of theirs, their own first; empty
@@ -1924,11 +2049,13 @@ export class Secrets {
   /// Whether the person a session works for can keep a secret: `plain` (no workspace here: the plain library),
   /// `on` (a vault of theirs, keyed to a device of theirs set up), `off` (their vault not turned on: a secret to keep
   /// waits on its card until they turn it on there; security mode off, whoever is not known here yet too), `none` (no
-  /// one to keep it for: in security mode, someone it does not name).
-  status(session: string, person?: string): "plain" | "on" | "off" | "none" {
+  /// one to keep it for: in security mode, someone it does not name), `unknown` (started on a platform by someone whose
+  /// email it has not said here: no vault to look in, and none of theirs is off).
+  status(session: string, person?: string): "plain" | "on" | "off" | "none" | "unknown" {
     const { lock } = this.#placeOf(session);
     const email = this.#personFor(session, person);
     if (email === null) return "none";
+    if (isPlatformName(email)) return "unknown";
     if (lock === null) return "plain";
     const sub = this.#memberOf(lock, email);
     // (no security mode: a member whose own lock this station has not heard yet turns their vault on as they keep it)
@@ -1971,6 +2098,7 @@ export class Secrets {
     if (from !== null && command === undefined) throw new Refused("station says where command runs: give command (or path)");
     const email = this.#personFor(session, a.person);
     if (email === null) throw new Refused("No one started this chat: there is no one to keep a secret for; name the person it is for (person).");
+    if (isPlatformName(email)) throw new Refused(PLATFORM_STARTER_UNKNOWN);
     if (!KINDS.includes(kind)) throw new Refused("kind is token, login, ssh_key, file or browser");
     const name = a.name.trim();
     if (name === "" || name.length > 200) throw new Refused("name is required (at most 200 characters): what the person and agents will know it by");
@@ -2095,20 +2223,21 @@ export class Secrets {
   /// turn the vault on first where it is not).
   async #postSave(session: string, thread: SessionThread, r: Request, requireEmpty = false, signal?: AbortSignal): Promise<PostedCard> {
     const s = r.save!;
-    const kind = `（${KIND_WORDS[s.kind]}${s.username ? ` · ${s.username}` : s.filename ? ` · ${s.filename}` : ""}）`;
+    const lang = stationLang();
+    const kind = tr(lang, "station.vault.card.saveKind", { kind: kindWords(s.kind), extra: s.username ? ` · ${s.username}` : s.filename ? ` · ${s.filename}` : "" });
     const text = [
-      s.oauth ? `请用 ${OAUTH[s.oauth]?.name ?? s.oauth} 授权，把「${s.name}」存入密钥库：${r.reason}`
-      : s.typed ? `请填入「${s.name}」${kind}并存入密钥库：${r.reason}` : `申请将「${s.name}」存入密钥库${kind}：${r.reason}`,
-      ...(s.about ? [`说明：${s.about}`] : []),
+      s.oauth ? tr(lang, "station.vault.card.saveOauth", { service: OAUTH[s.oauth]?.name ?? s.oauth, name: s.name, reason: r.reason })
+      : tr(lang, s.typed ? "station.vault.card.saveTyped" : "station.vault.card.saveAsk", { name: s.name, kind, reason: r.reason }),
+      ...(s.about ? [tr(lang, "station.vault.card.about", { about: s.about })] : []),
     ].join("\n\n");
     const externalHint = s.oauth
-      ? "请在 still.fail 客户端的此对话或「密钥」中授权并存入。"
+      ? tr(lang, "station.vault.card.hintAuthorize")
       : s.typed
-        ? "请在 still.fail 客户端的此对话或「密钥」中填写并存入。"
-        : "请在 still.fail 客户端的此对话或「密钥」中批准。";
+        ? tr(lang, "station.vault.card.hintFill")
+        : tr(stationLang(), "station.vault.card.hintApprove");
     const card = {
       type: "options",
-      options: [{ ...SAVE_WORDS.save, recommended: true }, SAVE_WORDS.deny],
+      options: [{ ...word("saveYes", "saveYesDetail"), recommended: true }, word("deny", "saveNoDetail")],
       assignee: r.owner,
       // The request as the app draws it: `save` says it is one to keep; its outcome added once decided.
       vault: {
@@ -2154,20 +2283,21 @@ export class Secrets {
   /// A device's box key published (PUT vault/boxes, checked): the secrets waiting to be kept for its person sealed to
   /// it too, so that they may approve them from it.
   boxed(lock: LockState, cert: BoxCert): boolean {
+    const signer = typeof cert.sig?.key === "string" ? cert.sig.key : "";
     try {
       const complete = this.#boxed(lock, cert);
-      if (!complete) this.#queueRebox(lock.ws, cert.device);
+      if (!complete) this.#queueRebox(lock.ws, cert.device, signer);
       return complete;
     } catch (error) {
-      this.#queueRebox(lock.ws, cert.device);
+      this.#queueRebox(lock.ws, cert.device, signer);
       throw error;
     }
   }
 
-  #queueRebox(ws: string, device: string) {
+  #queueRebox(ws: string, device: string, signer: string) {
     if (this.#restoreClosed) return;
-    const key = `${ws}\0${device}`;
-    if (!this.#reboxPending.has(key)) this.#reboxPending.set(key, { ws, device, delay: 250 });
+    const key = `${ws}\0${device}\0${signer}`;
+    if (!this.#reboxPending.has(key)) this.#reboxPending.set(key, { ws, device, signer, delay: 250 });
     this.#scheduleRebox(0);
   }
 
@@ -2184,28 +2314,36 @@ export class Secrets {
     const next = this.#reboxPending.entries().next().value;
     if (next === undefined) return;
     const [key, pending] = next;
-    const { ws, device } = pending;
+    const { ws, device, signer } = pending;
     this.#reboxPending.delete(key);
     let retry = false, delay = pending.delay;
     try {
       const lock = this.#d.lock(ws);
       if (lock === null) { retry = true; delay = Math.max(delay, 5_000); }
       else {
-        const cert = this.#d.vaults.box(ws, device);
+        const cert = this.#d.vaults.box(ws, device, signer);
         if (cert !== null && cert.ws === ws && cert.device === device && certOk(lock, cert) === null) retry = !this.#boxed(lock, cert);
       }
     } catch (error) {
       retry = true;
       log.warn("vault", "a certificate could not rebox its pending saves", { error: (error as Error).message });
     }
-    if (retry && !this.#reboxPending.has(key)) this.#reboxPending.set(key, { ws, device, delay: Math.min(delay * 2, 30_000) });
+    if (retry && !this.#reboxPending.has(key)) this.#reboxPending.set(key, { ws, device, signer, delay: Math.min(delay * 2, 30_000) });
     this.#scheduleRebox(retry ? delay : 0);
   }
 
   #boxed(lock: LockState, cert: BoxCert): boolean {
-    const sub = lock.devices.get(cert.device)?.sub;
-    const email = sub === undefined ? undefined : lock.members.get(sub)?.email.toLowerCase();
-    if (sub === undefined || email === undefined) return true;
+    const owners = certOwners(lock, cert);
+    let allComplete = true;
+    for (const sub of owners) {
+      if (!this.#boxedForSub(lock, cert, sub)) allComplete = false;
+    }
+    return allComplete;
+  }
+
+  #boxedForSub(lock: LockState, cert: BoxCert, sub: string): boolean {
+    const email = lock.members.get(sub)?.email.toLowerCase();
+    if (email === undefined) return true;
     // A handover from an older station may contain a save not written yet. Recheck those known ids in this workspace;
     // reboxed has already scoped those it could find. New saves and handovers carry their own scope.
     if (this.#unscopedSaves.size > 0) {
@@ -2220,20 +2358,24 @@ export class Secrets {
     // Request ids are ASCII ULIDs: retain the old workspace scan's primary-key order for notifications.
     const requests = [...(this.#savesByOwner.get(lock.ws)?.get(email) ?? [])].sort();
     if (requests.length === 0) return true;
+    const signer = typeof cert.sig?.key === "string" ? cert.sig.key : "";
     const read = this.#d.db.prepare("SELECT body, thread, card_ts FROM vault_requests WHERE ws = ? AND id = ? AND status = 'pending'");
     const write = this.#d.db.prepare(`UPDATE vault_requests SET body = ?
       WHERE ws = ? AND id = ? AND status = 'pending' AND body = ? AND thread IS ? AND card_ts IS ?
-        AND EXISTS (SELECT 1 FROM vault_boxes WHERE ws = ? AND device = ? AND body = ?)`);
+        AND (
+          EXISTS (SELECT 1 FROM vault_box_signers WHERE ws = ? AND device = ? AND signer = ? AND body = ?)
+          OR EXISTS (SELECT 1 FROM vault_boxes WHERE ws = ? AND device = ? AND body = ?)
+        )`);
     let checked = JSON.stringify(cert), complete = true;
     for (const id of requests) {
       let settled = false;
       for (let attempt = 0; attempt < 3; attempt++) {
         // Another connection may have published a certificate after this callback was scheduled. Only trust that
         // replacement after checking it against the lock, and write a request only while both records are unchanged.
-        const held = this.#d.vaults.boxSnapshot(lock.ws, cert.device);
+        const held = this.#d.vaults.boxSnapshot(lock.ws, cert.device, signer);
         if (held === null) break;
         if (held.body !== checked) {
-          if (held.value === null || typeof held.value !== "object" || held.value.ws !== lock.ws || held.value.device !== cert.device || certOk(lock, held.value) !== null) break;
+          if (held.value === null || typeof held.value !== "object" || held.value.ws !== lock.ws || held.value.device !== cert.device || !certOwners(lock, held.value).includes(sub)) break;
           checked = held.body;
         }
         const posting = this.#postingSaves.get(id);
@@ -2242,7 +2384,7 @@ export class Secrets {
         if (row === undefined) { settled = true; break; }
         const k: Kept = { request: JSON.parse(row.body), thread: row.thread ?? null, cardTs: row.card_ts ?? null };
         if (!this.#sealSave(k.request, lock, held.value, sub, email)) { settled = true; break; }
-        if (write.run(JSON.stringify(k.request), lock.ws, id, row.body, k.thread, k.cardTs, lock.ws, cert.device, held.body).changes === 0) continue;
+        if (write.run(JSON.stringify(k.request), lock.ws, id, row.body, k.thread, k.cardTs, lock.ws, cert.device, signer, held.body, lock.ws, cert.device, held.body).changes === 0) continue;
         this.#trackSaved(k);
         this.#told(k.request);
         settled = true;
@@ -2270,7 +2412,7 @@ export class Secrets {
     if (item === null || item.deleted || item.listing?.name !== k.request.save.name) return "the item is not in that vault here: bring its copy first";
     // Keeping it lets the chat that asked use it (its app's grant, sealed to this request's box): kept all the same if
     // that grant does not hold.
-    const prepared = d.grant === undefined ? "none sent" : this.keeper.prepareAccept(lock, vault, item, { ...k.request, vault: vault.id }, d.grant as Grant);
+    const prepared = d.grant === undefined ? "none sent" : this.keeper.prepareAccept(lock, vault, item, { ...k.request, vault: vault.id }, d.grant as Grant, sub);
     let why: string | null = null;
     try {
       const settled = this.#settle(k.request, "granted", undefined, vault.id, (current) => {
@@ -2461,14 +2603,14 @@ export class Secrets {
   /// `session`'s chat's context taken up from the station process before: the passkeys of its sign-ins still granted put
   /// in again (they went with that process's connection to the browser; its cookies are there still).
   passkeysAgain(session: string) {
-    for (const h of this.keeper.held(session)) {
+    for (const h of this.keeper.activeHeld(session)) {
       const cookies = h.grant.mode === "browser" ? valueOf(h.secret) : null;
       if (cookies === null || this.#d.browsers?.passkeysIn === undefined) continue;
-      if (h.request.vault === PLAIN && h.grant.scope === "once") {
+      if (h.request.vault === PLAIN && h.grant.scope === "once" && h.uses === 0) {
         this.#signIn(h.request);
         continue;
       }
-      void this.#d.browsers.passkeysIn(session, { sites: h.grant.hosts, cookies }).catch((e) =>
+      void this.#d.browsers.passkeysIn(session, { request: h.request.id, sites: h.grant.hosts, cookies }).catch((e) =>
         log.warn("vault", "a sign-in's passkeys could not be put into its chat's browser again", { request: h.request.id, error: (e as Error).message }));
     }
   }
@@ -2504,7 +2646,8 @@ export class Secrets {
   #renewSealed(r: Request, cookies: string) {
     const lock = this.#d.lock(r.ws);
     const vault = lock === null ? null : this.#d.vaults.vault(lock.ws, r.vault);
-    if (lock === null || vault === null) return;
+    const item = vault === null ? null : this.#d.vaults.item(lock!.ws, r.vault, r.item);
+    if (lock === null || vault === null || vault.deleted || (item !== null && item.deleted)) return;
     const certs = vault.members.flatMap((sub) => this.#certsOf(lock, sub));
     if (certs.length === 0) return;
     const id = `n_${ulid(this.#d.now())}`;
@@ -2572,7 +2715,7 @@ export class Secrets {
     if (!vault.members.includes(sub)) return "only the vault's members decide its requests";
     const expired = this.#expireIfEnded(k.request);
     if (expired !== null) return expired;
-    const prepared = this.keeper.prepareAccept(lock, vault, item, k.request, grant);
+    const prepared = this.keeper.prepareAccept(lock, vault, item, k.request, grant, sub);
     if (typeof prepared === "string") return prepared;
     try {
       const settled = this.#settle(k.request, "granted", grant.scope, undefined, () => {
@@ -2631,20 +2774,26 @@ export class Secrets {
     const k = typeof d?.request === "string" ? this.#kept(lock.ws, d.request) : null;
     if (k === null) return "no such request";
     if (d.v !== 1 || d.ws !== lock.ws) return "a refusal is {v: 1, ws, request, at, sig} of this workspace";
-    const by = typeof d.sig?.key === "string" ? signerOf(lock, d.sig.key) : null;
+    const by = typeof d.sig?.key === "string" ? signersOf(lock, d.sig.key) : [];
     const ownerOnly = Boolean(k.request.save) || k.request.browse !== undefined || k.request.cross !== undefined;
-    if (ownerOnly && lock.genesis === "" && devicesFor(lock, sub).length === 0) {
-      // Security mode off and no own lock of theirs heard here: whoever it is for turns it down from their app
-      // before they turned their vault on (their credential says who; it keeps nothing, so asks for no lock of theirs).
-      if (email === undefined || email.toLowerCase() !== k.request.owner) return "only the person it is kept for decides it";
+    const reqOwner = typeof k.request.owner === "string" ? k.request.owner.toLowerCase() : "";
+    const callerEmail = (email ?? lock.members.get(sub)?.email)?.toLowerCase() ?? "";
+    if (ownerOnly && lock.genesis === "") {
+      // Security mode off (personal locks): whoever it is kept for may turn down a save/browse/cross request from
+      // any of their signed-in app devices, even before this device joins their personal lock. Refusing never reads
+      // or writes secrets or alters locks; the refusal signature is still verified and may never use another member's key.
+      if (reqOwner === "" || callerEmail !== reqOwner) return "only the person it is kept for decides it";
+      if (by.length > 0 && !by.some((s) => s.sub === sub)) return "a refusal is signed by one of their devices in the lock";
     } else if (ownerOnly) {
-      // A secret to keep, browse, or cross-workspace request: its owner's to turn down, from one of their devices.
-      if (lock.members.get(sub)?.email.toLowerCase() !== k.request.owner) return "only the person it is kept for decides it";
-      if (by === null || by.sub !== sub) return "a refusal is signed by one of their devices in the lock";
+      // Security mode on: its owner's to turn down, from one of their devices in the lock.
+      if (reqOwner === "" || lock.members.get(sub)?.email.toLowerCase() !== reqOwner) return "only the person it is kept for decides it";
+      if (!by.some((s) => s.sub === sub)) return "a refusal is signed by one of their devices in the lock";
     } else {
       const vault = this.#d.vaults.vault(lock.ws, k.request.vault);
       if (vault === null || !vault.members.includes(sub)) return "only the vault's members decide its requests";
-      if (by === null || !vault.members.includes(by.sub)) return "a refusal is signed by a vault member's device in the lock";
+      if (by.length > 0 ? !by.some((s) => vault.members.includes(s.sub)) : lock.genesis !== "") {
+        return "a refusal is signed by a vault member's device in the lock";
+      }
     }
     if (!signedOk(d, TAG.deny)) return "the refusal's signature is invalid";
     if (k.request.status !== "pending") return `the request is ${k.request.status}`;

@@ -1,0 +1,792 @@
+// Account and workspace switching, database rebinding, runtime callbacks and mesh admission.
+
+import "base_codec"
+import "lock"
+import "protocol"
+import "sql"
+import "views"
+
+/// Routine workspace switch (A -> B): updates `self.workspace` and swaps the active
+/// per-workspace lock slot without altering any attached station's own workspace binding.
+pub fn ClientCore::switch_workspace(self : ClientCore, ws : String) -> Unit {
+  if ws.length() == 0 {
+    return
+  }
+  self.auth.ensure_workspace(ws)
+  if ws == self.workspace {
+    return
+  }
+  if !self.lock_read_pending {
+    self.extra_locks.set(self.workspace, WorkspaceLockSlot::{
+      lock_state: self.lock_state,
+      lock_root: self.lock_root,
+      lock_kept_entries: self.lock_kept_entries,
+      lock_kept_aside: self.lock_kept_aside,
+      lock_seen: self.lock_seen,
+      lock_corrupt: self.lock_corrupt,
+      lock_effective: self.lock_effective,
+    })
+  }
+  self.workspace = ws
+  match self.membership.role_of(ws) {
+    Some(r) => { self.viewer_role = r }
+    None => if self.db_account_sub.is_some() { self.viewer_role = "member" }
+  }
+  match self.extra_locks.get(ws) {
+    Some(slot) => {
+      self.extra_locks.remove(ws)
+      self.lock_state = slot.lock_state
+      self.lock_root = slot.lock_root
+      self.lock_kept_entries = slot.lock_kept_entries
+      self.lock_kept_aside = slot.lock_kept_aside
+      self.lock_seen = slot.lock_seen
+      self.lock_corrupt = slot.lock_corrupt
+      self.lock_read_pending = false
+      self.lock_effective = slot.lock_effective
+    }
+    None => {
+      self.lock_state = None
+      self.lock_root = None
+      self.lock_kept_entries = []
+      self.lock_kept_aside = []
+      self.lock_seen = None
+      self.lock_corrupt = false
+      self.lock_read_pending = false
+      self.lock_effective = None
+      self.restore_lock_state()
+    }
+  }
+}
+
+/// Immutably bind the primary account `sub` whose SQLite database is currently open in `self.db`,
+/// binding `MembershipAuthority` to that account's isolated purge scope.
+/// Once bound, attempting to bind a different `sub` returns `Err("account_sub_mismatch")` with 0 side effects!
+pub fn ClientCore::set_db_account_sub(
+  self : ClientCore,
+  sub : String,
+  host_purges_doc : Option[base_codec::Json] = None,
+  host_purges_shared : Bool = false,
+  host_purges_read : Option[HostStorageRead] = None,
+) -> Result[Unit, String] {
+  if sub.length() == 0 {
+    return Err("account_sub_mismatch: empty account sub")
+  }
+  match self.db_account_sub {
+    Some(existing) => if existing != sub {
+      return Err("account_sub_mismatch: expected " + existing + ", got " + sub)
+    }
+    None => ()
+  }
+  match self.membership.bind_account_sub(
+    sub,
+    db=Some(self.db),
+    host_purges_doc=host_purges_doc,
+    host_purges_shared=host_purges_shared,
+    host_purges_read=host_purges_read,
+  ) {
+    Err(msg) => Err(msg)
+    Ok(_) => {
+      self.db_account_sub = Some(sub)
+      // (this phone's adb as kept on the device: the account's part read again for it)
+      self.adb_account_bound()
+      Ok(())
+    }
+  }
+}
+
+/// Discard all pending outbound frames and clear EVERY account-scoped in-memory registry
+/// (`outbox`, `pending_wire_events`, `downloads`, `presets_held`, `notices`,
+/// `lock_pairing_prompts`, `vault_key_asks`, `rows_memo`, `sub_cache`, `chat_sub_snapshots`,
+/// `chat_row_dest_ws`, `doing`, `md_store`, etc.) and advance `account_epoch`.
+pub fn ClientCore::clear_account_scoped_runtime_state(self : ClientCore) -> Unit {
+  // (what waited behind the workspace in view was the account's)
+  self.in_view_waits_let_go()
+  // (approving face to face is the account's: its try given up, the new devices showing its code let go)
+  self.pair_let_go()
+  self.classify_let_go()
+  // (what waits its turn in the vaults is the account's: told it is stale, its turns' slots let go of)
+  self.vault_turns_let_go()
+  self.log_indices.logs.clear()
+  self.log_indices.total = 0
+  self.account_epoch += 1L
+  // (the update notices a page held open, and a chat's wait for its agent's cache to run out, are the account's)
+  self.device_pages.notices_open.clear()
+  self.device_pages.cold_at = None
+  self.device_pages.cold_turn += 1
+  // (what the password manager unlocked wiped, its timer stopped, the stations' requests forgotten)
+  self.passwords_let_go()
+  self.lock_writes.reset_account()
+  self.station_admitted_epochs.clear()
+  self.inflight_confirm_refresh.clear()
+  self.chat_peeks.clear()
+  self.station_searches.clear()
+  self.drive_transfers.clear()
+  self.screens.clear()
+  self.rigs_devices.clear()
+  self.machine_logins.clear()
+  // (a relay sends what it takes to the account's station: let go of with it)
+  self.relays_close()
+  self.composer_uploads.clear()
+  self.ws_settings_read.clear()
+  self.ways_let_go()
+  self.gi_let_go()
+  self.station_host.clear()
+  self.chat_page_reads.clear()
+  self.station_cards.clear()
+  self.transcripts.clear()
+  self.history.clear()
+  self.jobs_kept.clear()
+  self.agy_texts.clear()
+  self.memory_docs.clear()
+  self.link_cards.clear()
+  self.station_resources.clear()
+  self.board_staged.clear()
+  self.board_pictures.clear()
+  self.projects_info.clear()
+  self.drive_folders.clear()
+  self.browse_held.clear()
+  self.reader_books.clear()
+  self.station_origins.clear()
+  // (the chat lists' windows and the threads ticked to copy to are the account's)
+  self.chats_windows.clear()
+  self.chat_cc.clear()
+  self.profile_models.clear()
+  self.sync.reset_admitted_cred_epoch()
+  self.outbox.clear()
+  self.pending_wire_events.clear()
+  // (what is held open for the page is the account's: let go of under the account's new epoch, its `auth_stale`
+  // said after what was waiting to go out was dropped)
+  self.open_calls_let_go()
+  self.rows_memo = views::RowsMemo::new()
+  self.project_pages.clear()
+  self.pending_dirty_rows.clear()
+  self.viewer_marks = views::ViewerMarks::new("")
+  self.chat_windows.clear()
+  self.chat_pages.clear()
+  self.chat_places.clear()
+  self.chat_place_order.clear()
+  self.chat_sub_snapshots.clear()
+  self.chat_sub_targets.clear()
+  self.chat_row_dest_ws.clear()
+  let gathered = self.marks_wanted.keys()
+  for i in 0..<gathered.length() {
+    self.marks_let_go(gathered[i])
+  }
+  self.extra_locks.clear()
+  self.lock_digest_by_ws.clear()
+  self.lock_sec_digest_by_ws.clear()
+  self.moved_span.clear()
+  self.moved_unread.clear()
+  self.lock_state = None
+  self.lock_root = None
+  self.lock_kept_entries = []
+  self.adb_account_cleared()
+  self.lock_kept_aside = []
+  self.person_lock_entries = []
+  self.person_lock_aside = []
+  self.lock_seen = None
+  self.lock_corrupt = false
+  self.lock_read_pending = false
+  self.lock_effective = None
+  self.downloads_let_go()
+  self.fill_let_go()
+  // (what the account was reading stopped, never shared with what the next one reads)
+  self.station_files.clear(file_fail(self.gate_err(), 0))
+  self.xshare.clear()
+  self.presets_held.clear()
+  self.other_presets_held.clear()
+  self.stars_held.clear()
+  self.board_drafts_held.clear()
+  // (the drafts' files going up are the account's: the next one's are asked anew)
+  self.board_going.clear()
+  // (what was chosen, drafted, borrowed or checked is the account's; the device's own records stay)
+  self.choose.clear()
+  self.forms.clear()
+  self.station_presets.clear()
+  self.station_presets_refused.clear()
+  self.station_presets_seqs.clear()
+  self.memberships.clear()
+  self.station_links.clear()
+  // (and what each station's stream said of its link, a refusal's words among it: the next account's own)
+  for st in self.station_event_keys() {
+    match self.station_events(st) {
+      Some(ev) => ev.link.forget()
+      None => ()
+    }
+  }
+  self.status_reset()
+  self.status_downs.clear()
+  self.status_db_notes.clear()
+  self.notices_clear_account()
+  self.notify_on = true
+  self.notify_asked = false
+  self.notify_push = true
+  self.notify_preview = true
+  self.notify_muted.clear()
+  self.notify_kinds = default_notify_kinds()
+  self.lock_pairing_prompts.clear()
+  self.vault_key_asks.clear()
+  self.vault_let_go_account()
+  self.lock_pending.items.clear()
+  self.station_workloads.clear()
+  self.station_workload_keys.clear()
+  self.station_workloads_inflight.clear()
+  self.station_workloads_pending.clear()
+  self.station_workloads_seq.clear()
+  self.stale_build_armed_for = 0L
+  self.station_usage.clear()
+  self.local_outbox.rollback_staged_pending()
+  self.doing.clear()
+  self.clear_all_md_stores()
+  self.router.invalidate_kept_where(fn(_ : protocol::Topic) -> Bool { true })
+  self.router.invalidate_sub_cache_where(fn(_ : protocol::Topic) -> Bool { true })
+}
+
+pub fn ClientCore::viewer_role(self : ClientCore) -> String {
+  self.viewer_role
+}
+
+/// Rebind the default `(station, workspace)` across `ClientCore` and ALL station/workspace consumers
+/// (`self.station`, `self.workspace`, `self.md_store`, `self.local_outbox`, `self.router`, `self.events`,
+/// `self.sync`, and `wire_station_hooks`), AND hydrate the target workspace's lock root & viewer role
+/// when `new_ws` changes so verified logins NEVER skip `restore_lock_state()`!
+pub fn ClientCore::rebind_default_station(
+  self : ClientCore,
+  new_station : String,
+  new_ws : String,
+) -> Unit {
+  let off = core_offline_transport()
+  let prev_events = self.events
+  self.events.stop()
+  self.events.reset_state()
+  self.events.set_transport(off)
+  self.sync.bump_epoch()
+  self.sync.set_transport(off)
+  let prev_ws = self.workspace
+  let eff_ws = if new_ws.length() > 0 { new_ws } else { "ws-default" }
+  let eff_st = if new_station.length() > 0 { new_station } else { "st-local" }
+  let prev_email = self.events.viewer_email
+  let prev_selves = self.events.viewer_selves
+  self.workspace = eff_ws
+  self.station = eff_st
+  self.md_stores.set_default_station(eff_st)
+  self.local_outbox.set_station(eff_st)
+  self.router.workspace = eff_ws
+  let next_events = StationEvents::new(eff_ws, eff_st, self.db, self.outbox, off)
+  if !self.membership.is_unauthenticated() && prev_email.length() > 0 {
+    next_events.set_viewer_email(prev_email)
+    next_events.set_viewer_selves(prev_selves)
+  }
+  let next_sync = SyncScheduler::new(eff_ws, eff_st, next_events, off)
+  self.events = next_events
+  self.sync = next_sync
+  // (the one it replaces let go of for good)
+  prev_events.dispose()
+  self.wire_station_hooks(eff_st, next_events, next_sync)
+  self.auth.ensure_workspace(eff_ws)
+  if eff_ws != prev_ws {
+    self.lock_state = None
+    self.lock_root = None
+    self.lock_kept_entries = []
+    self.lock_kept_aside = []
+    self.lock_seen = None
+    self.lock_corrupt = false
+    self.lock_read_pending = false
+    self.lock_effective = None
+    if !self.membership.is_unauthenticated() {
+      self.viewer_role = match self.membership.role_of(eff_ws) {
+        Some(r) => if is_valid_workspace_role(r) { r } else { "member" }
+        None => "member"
+      }
+      self.restore_lock_state()
+    }
+  }
+}
+
+/// Atomically switch ALL DB holders (`self.db`, `md_store`, `router`, `events`, `local_outbox`,
+/// `composers`, `membership`) from unauthenticated startup (`:memory:`) to `sub`'s dedicated SQLite DB.
+/// Refuses switching if already bound to a different account (`account_sub_mismatch`).
+/// Pass `emit_auth_boundary=false` when the host needs to install `sess.db`, `sess.cloud`, `auth_store`,
+/// and `viewer` before firing `auth.bump_all()` as the final step!
+pub fn ClientCore::switch_account_db(
+  self : ClientCore,
+  new_db : sql::Sql,
+  sub : String,
+  host_purges_doc : Option[base_codec::Json] = None,
+  host_purges_shared : Bool = false,
+  host_purges_read : Option[HostStorageRead] = None,
+  emit_auth_boundary : Bool = true,
+  target_workspace : Option[String] = None,
+  target_station : Option[String] = None,
+) -> Result[Unit, String] {
+  if sub.length() == 0 {
+    return Err("account_sub_mismatch: empty account sub")
+  }
+  match self.db_account_sub {
+    Some(existing) => if existing != sub {
+      return Err("account_sub_mismatch: expected " + existing + ", got " + sub)
+    }
+    None => ()
+  }
+  // Stop all active station streams and clear extra stations BEFORE swapping DB handles.
+  self.events.stop()
+  self.events.reset_state()
+  let off = core_offline_transport()
+  self.events.set_transport(off)
+  self.sync.bump_epoch()
+  self.sync.set_transport(off)
+  let eks = self.extra_events.keys()
+  for i in 0..<eks.length() {
+    match self.extra_events.get(eks[i]) {
+      Some(ev) => {
+        ev.stop()
+        ev.reset_state()
+        // (let go of for good: the map is cleared below)
+        ev.dispose()
+      }
+      None => ()
+    }
+    match self.extra_sync.get(eks[i]) {
+      Some(sy) => {
+        sy.bump_epoch()
+        sy.set_transport(core_offline_transport())
+      }
+      None => ()
+    }
+  }
+  self.extra_events.clear()
+  self.extra_sync.clear()
+
+  // Atomically switch every DB holder to `new_db`.
+  self.db = new_db
+  self.clear_all_md_stores()
+  self.md_stores.switch_db(new_db)
+  self.router.switch_db(new_db)
+  self.events.switch_db(new_db)
+  self.local_outbox.switch_db(new_db)
+  self.composers.switch_db(new_db)
+
+  // Clear ALL outbound queues (including any `Disconnected` frame from `events.switch_db`)
+  // and every account-scoped in-memory registry AFTER swapping DB handles.
+  self.clear_account_scoped_runtime_state()
+
+  // Hydrate `MembershipAuthority` from `new_db` + per-account host pending purges, then retry pending purges.
+  self.db_account_sub = None
+  self.membership.reset_for_db_switch()
+  match self.set_db_account_sub(
+    sub,
+    host_purges_doc=host_purges_doc,
+    host_purges_shared=host_purges_shared,
+    host_purges_read=host_purges_read,
+  ) {
+    Err(msg) => return Err(msg)
+    Ok(_) => ()
+  }
+  let _ = self.retry_pending_purges(emit_boundary=emit_auth_boundary)
+  // (a database of before may hold hundreds of thousands of jobs over: let go of past what is kept, `#pruneClosedJobs`)
+  self.jobs_prune()
+  let next_ws = match target_workspace {
+    Some(w) => if w.length() > 0 { w } else { "ws-default" }
+    None => self.workspace
+  }
+  let next_st = match target_station {
+    Some(s) => if s.length() > 0 { s } else { "st-local" }
+    None => self.station
+  }
+  self.rebind_default_station(next_st, next_ws)
+  self.outbox.clear()
+  self.restore_lock_state()
+  self.restore_notify_state()
+  self.viewer_role = match self.membership.role_of(self.workspace) {
+    Some(r) => if is_valid_workspace_role(r) { r } else { "member" }
+    None => "member"
+  }
+  if emit_auth_boundary {
+    let _ = self.auth.bump_all()
+  }
+  Ok(())
+}
+
+/// Atomically transition ALL DB holders back to a clean unauthenticated `:memory:` DB
+/// (e.g. when the last signed-in account is permanently removed on 401 refresh failure).
+/// Clears `db_account_sub`, stops all station streams, rebinds default station/workspace to
+/// `("st-local", "ws-default")`, discards all outbound frames and account-scoped registries,
+/// and leaves the runtime ready for a fresh same-process sign-in!
+pub fn ClientCore::switch_to_unauthenticated_db(self : ClientCore, new_mem_db : sql::Sql) -> Unit {
+  self.events.stop()
+  self.events.reset_state()
+  let off = core_offline_transport()
+  self.events.set_transport(off)
+  self.sync.bump_epoch()
+  self.sync.set_transport(off)
+  let eks = self.extra_events.keys()
+  for i in 0..<eks.length() {
+    match self.extra_events.get(eks[i]) {
+      Some(ev) => {
+        ev.stop()
+        ev.reset_state()
+        // (let go of for good: the map is cleared below)
+        ev.dispose()
+      }
+      None => ()
+    }
+    match self.extra_sync.get(eks[i]) {
+      Some(sy) => {
+        sy.bump_epoch()
+        sy.set_transport(core_offline_transport())
+      }
+      None => ()
+    }
+  }
+  self.extra_events.clear()
+  self.extra_sync.clear()
+
+  self.db = new_mem_db
+  self.clear_all_md_stores()
+  self.md_stores.switch_db(new_mem_db)
+  self.router.switch_db(new_mem_db)
+  self.events.switch_db(new_mem_db)
+  self.local_outbox.switch_db(new_mem_db)
+  self.composers.switch_db(new_mem_db)
+
+  self.clear_account_scoped_runtime_state()
+  self.viewer_sub = ""
+  self.viewer_role = "member"
+
+  self.db_account_sub = None
+  self.membership.reset_for_db_switch()
+  self.membership.set_unauthenticated(true)
+  self.rebind_default_station("st-local", "ws-default")
+  self.outbox.clear()
+  let _ = self.auth.bump_all()
+}
+
+// ── Single Authoritative Membership & Lifecycle Coordination (`MembershipAuthority`) ──
+
+pub fn ClientCore::set_on_credential_refresh(self : ClientCore, cb : (String) -> Unit) -> Unit {
+  self.on_credential_refresh = Some(cb)
+}
+
+pub fn ClientCore::set_on_workspace_refresh(self : ClientCore, cb : (String) -> Unit) -> Unit {
+  self.on_workspace_refresh = Some(cb)
+}
+
+/// How the host reads a workspace again of the cloud and tells when that read ended (taken or not).
+pub fn ClientCore::set_on_workspace_refresh_k(self : ClientCore, cb : (String, () -> Unit) -> Unit) -> Unit {
+  self.on_workspace_refresh_k = Some(cb)
+}
+
+/// Workspaces `wss` read again of the cloud, `k` once every read ended (`cloudSync.refreshAll` waited on); a host
+/// that tells no end has each asked and `k` at once.
+fn ClientCore::refresh_workspaces_k(self : ClientCore, wss : Array[String], k : () -> Unit) -> Unit {
+  match self.on_workspace_refresh_k {
+    Some(f) => {
+      let left = [wss.length()]
+      if left[0] == 0 {
+        k()
+        return
+      }
+      for ws in wss {
+        f(ws, fn() -> Unit {
+          left[0] = left[0] - 1
+          if left[0] == 0 {
+            k()
+          }
+        })
+      }
+    }
+    None => {
+      match self.on_workspace_refresh {
+        Some(f) => {
+          for ws in wss {
+            f(ws)
+          }
+        }
+        None => ()
+      }
+      k()
+    }
+  }
+}
+
+/// Single ownership hook invoked whenever any station's SSE stream enters `paused_for_admission`
+/// (`awaiting_admission`) — covering initial `station.connect`, post-downgrade `drop_link`,
+/// natural link drop (`!link.usable()`), and lock-change unblocking.
+pub fn ClientCore::set_on_station_admission_needed(self : ClientCore, cb : (String) -> Unit) -> Unit {
+  self.on_station_admission_needed = Some(cb)
+  self.events.set_on_admission_needed(fn(st : String) -> Unit {
+    self.notify_station_admission_needed(st)
+  })
+  let ks = self.extra_events.keys()
+  for i in 0..<ks.length() {
+    match self.extra_events.get(ks[i]) {
+      Some(ev) => ev.set_on_admission_needed(fn(st : String) -> Unit {
+        self.notify_station_admission_needed(st)
+      })
+      None => ()
+    }
+  }
+}
+
+/// Hook notified whenever workspace or personal lock state changes (used to clear
+/// `lock_unconfirmed` admission blocks before waking paused stations).
+pub fn ClientCore::set_on_workspace_lock_changed(self : ClientCore, cb : (String) -> Unit) -> Unit {
+  self.on_workspace_lock_changed = Some(cb)
+}
+
+fn ClientCore::notify_station_admission_needed(self : ClientCore, station : String) -> Unit {
+  if !self.live || self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return
+  }
+  if !self.can_read_station(station) {
+    return
+  }
+  match self.on_station_admission_needed {
+    Some(cb) => cb(station)
+    None => ()
+  }
+}
+
+fn ClientCore::has_paused_station_in_workspace(self : ClientCore, ws : String) -> Bool {
+  if (ws.length() == 0 || self.events.workspace == ws) && self.events.is_paused_for_admission() {
+    return true
+  }
+  let ks = self.extra_events.keys()
+  for i in 0..<ks.length() {
+    match self.extra_events.get(ks[i]) {
+      Some(ev) => if (ws.length() == 0 || ev.workspace == ws) && ev.is_paused_for_admission() {
+        return true
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn ClientCore::workspace_lock_change_sig(self : ClientCore, ws : String) -> String {
+  let target_ws = if ws.length() > 0 { ws } else { self.workspace }
+  let (st_opt, kept) = if target_ws == self.workspace {
+    if self.lock_read_pending {
+      self.restore_lock_state()
+    }
+    (self.lock_state, self.lock_kept_entries)
+  } else {
+    match self.get_or_restore_extra_lock(target_ws) {
+      Ok(sl) => (sl.lock_state, sl.lock_kept_entries)
+      Err(_) => (None, [])
+    }
+  }
+  let c = native_lock_crypto()
+  let sb = StringBuilder::new()
+  match st_opt {
+    Some(st) => {
+      sb.write_string(st.genesis)
+      sb.write_string("|")
+      sb.write_string(st.head)
+      sb.write_string("|")
+      sb.write_string(st.seq.to_int().to_string())
+    }
+    None => sb.write_string("none")
+  }
+  sb.write_string("|")
+  for i in 0..<kept.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(lock_entry_hash(kept[i], c))
+  }
+  sb.to_string()
+}
+
+/// Absorb signed workspace lock `entries` and/or personal `person` lock evidence carried by a
+/// station `lock_unconfirmed` / `lock_station` refusal (`MeshAdmission.raw`, aligned with
+/// `station/src/mesh/serve.ts:150-161`: `{ error, code, lock: { seq, hash, genesis } | null,
+/// entries?: Entry[], person?: Array<{ genesis, entries }> }`), routing strictly through existing
+/// signature verification (`handle_lock_event_for_workspace` / `load_person_lock_json_inner`).
+/// Returns `true` ONLY if either workspace or personal lock state actually changed (preventing
+/// duplicate refusals from incrementing `lock_gen` or triggering a 0ms redial loop).
+pub fn ClientCore::absorb_mesh_admission_lock(
+  self : ClientCore,
+  ws : String,
+  adm : MeshAdmission,
+  station : String = "",
+) -> Bool {
+  let is_lock_err = adm.lock_unconfirmed || match adm.error_code {
+    Some(c) => c == "lock_unconfirmed" || c == "lock_station"
+    None => false
+  }
+  if !is_lock_err && adm.error_reason != Some("left") {
+    return false
+  }
+  let mut advanced = self.note_lock_station_refusal(ws, station, adm.raw)
+  if adm.error_code == Some("lock_station") {
+    return advanced
+  }
+  // Real `serve.ts:161` places workspace `entries` at top level while `lock` is `{ seq, hash, genesis }`.
+  // Check top-level `entries` FIRST; fall back to `lock.entries` only when top-level `entries` is absent/empty.
+  let ws_payload_opt : Option[base_codec::Json] = match base_codec::json_get(adm.raw, "entries") {
+    Some(base_codec::Json::Arr(xs)) =>
+    if xs.length() > 0 {
+      Some(adm.raw)
+    } else {
+      match base_codec::json_get(adm.raw, "lock") {
+        Some(lk) => match base_codec::json_get(lk, "entries") {
+          Some(base_codec::Json::Arr(lxs)) => if lxs.length() > 0 { Some(lk) } else { None }
+          _ => None
+        }
+        None => None
+      }
+    }
+    _ => match base_codec::json_get(adm.raw, "lock") {
+      Some(lk) => match base_codec::json_get(lk, "entries") {
+        Some(base_codec::Json::Arr(lxs)) => if lxs.length() > 0 { Some(lk) } else { None }
+        _ => None
+      }
+      None => None
+    }
+  }
+  match ws_payload_opt {
+    Some(lp) => {
+      let sig_before = self.workspace_lock_change_sig(ws)
+      // Refusal bodies may carry a truncated tail (`serve.ts` `REFUSAL_ENTRIES_BYTES`); absorb
+      // silently (`emit_rejected=false`, aligned with TS `views/lock.ts` `heardTail`) so unattached
+      // tails never spam `CoreEvent::LockRejected` on every refusal.
+      match self.handle_lock_event_for_workspace(ws, lp, emit_rejected=false) {
+        Ok(_) => {
+          if self.workspace_lock_change_sig(ws) != sig_before {
+            advanced = true
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    None => ()
+  }
+  let person_opt : Option[base_codec::Json] = match base_codec::json_get(adm.raw, "person") {
+    Some(base_codec::Json::Arr(xs)) => if xs.length() > 0 { Some(base_codec::Json::Arr(xs)) } else { None }
+    _ => match base_codec::json_get(adm.raw, "lock") {
+      Some(lk) => match base_codec::json_get(lk, "person") {
+        Some(base_codec::Json::Arr(xs)) => if xs.length() > 0 { Some(base_codec::Json::Arr(xs)) } else { None }
+        _ => None
+      }
+      None => None
+    }
+  }
+  // (that station's own word of the person's lock, as a read of it hears it: what a device let in nowhere knows,
+  // `heardRefused`; a list of none is its word too, said over what it told before)
+  if station.length() > 0 {
+    let told = match base_codec::json_get(adm.raw, "person") {
+      Some(base_codec::Json::Arr(xs)) => Some(base_codec::Json::Arr(xs))
+      _ => match base_codec::json_get(adm.raw, "lock") {
+        Some(lk) => match base_codec::json_get(lk, "person") {
+          Some(base_codec::Json::Arr(xs)) => Some(base_codec::Json::Arr(xs))
+          _ => None
+        }
+        None => None
+      }
+    }
+    match told {
+      Some(t) => self.personal_heard_refused(ws, station, t)
+      None => ()
+    }
+  }
+  match person_opt {
+    Some(p_arr) => {
+      let sub = self.membership.effective_sub()
+      if sub.length() > 0 {
+        // Untrusted station refusal MUST NOT pin an initial personal genesis (`allow_initial_pin=false`):
+        // it only reconciles updates/removals onto an already-pinned local personal lock via `lock::person_chain`.
+        let (_, changed) = self.load_person_lock_json_inner(p_arr, sub, false)
+        if changed {
+          advanced = true
+          // (kept as it moved on, as any word of it here but the disk's)
+          self.keep_person_lock_pinned(sub)
+        }
+      }
+    }
+    None => ()
+  }
+  advanced
+}
+
+/// Clear lock-refusal admission blocks and re-trigger `on_station_admission_needed` for every
+/// live station in `ws` (or all workspaces when `ws == ""`) currently paused for admission.
+pub fn ClientCore::wake_paused_stations_on_lock_change(self : ClientCore, ws : String) -> Unit {
+  // (a lock held, or the person's own lock moved: the chain handed over by itself where it is to be, a turn after,
+  // `movedBySelf`; and the person's own lock for them, `ownLockFor`)
+  self.moved_by_self_soon(ws)
+  self.own_lock_soon(ws)
+  if ws.length() > 0 {
+    self.pair_lock_moved(ws)
+  } else {
+    self.pair_personal_moved()
+  }
+  match self.on_workspace_lock_changed {
+    Some(cb) => cb(ws)
+    None => ()
+  }
+  if !self.live {
+    return
+  }
+  if (ws.length() == 0 || self.events.workspace == ws) && self.events.is_paused_for_admission() {
+    self.notify_station_admission_needed(self.station)
+  }
+  let ks = self.extra_events.keys()
+  for i in 0..<ks.length() {
+    let st = ks[i]
+    match self.extra_events.get(st) {
+      Some(ev) => if (ws.length() == 0 || ev.workspace == ws) && ev.is_paused_for_admission() {
+        self.notify_station_admission_needed(st)
+      }
+      None => ()
+    }
+  }
+}
+
+pub fn ClientCore::set_on_workspace_dropped(
+  self : ClientCore,
+  cb : (String, Array[String]) -> Unit,
+) -> Unit {
+  self.on_workspace_dropped = Some(cb)
+}
+
+pub fn ClientCore::set_on_accounts_persisted(
+  self : ClientCore,
+  cb : (base_codec::Json) -> Result[Unit, String],
+) -> Unit {
+  self.on_accounts_persisted = Some(cb)
+}
+
+pub fn ClientCore::set_on_session_invalidated(self : ClientCore, cb : (String) -> Unit) -> Unit {
+  self.on_session_invalidated = Some(cb)
+}
+
+fn ClientCore::gate_err(self : ClientCore) -> protocol::CoreError {
+  if self.membership.is_unauthenticated() {
+    protocol::CoreError::{ code: "unauthenticated", message: "account not signed in" }
+  } else {
+    protocol::CoreError::{ code: "access_revoked", message: "workspace access revoked" }
+  }
+}
+
+pub fn ClientCore::set_on_auth_key_confirmed(self : ClientCore, cb : (String, String) -> Unit) -> Unit {
+  self.on_auth_key_confirmed = Some(cb)
+}
+
+/// This device's own keys as the runtime read them (`core_runtime` `device_identity.pion`, client/core-ts
+/// `views/lock.ts` `bases` and `signerKnown`): `device_id`, its base key (the mesh's endpoint id, hex) where known, and
+/// `sign_key`, its lock signing key (`ed25519:<hex>`), None where there is none or it could not be read this run.
+/// Device-level, kept across account and workspace switches. True when either changed (the `lock` topic then reads
+/// them anew through `current_safe_mode_view`).
+pub fn ClientCore::set_device_identity(self : ClientCore, device_id : String, sign_key : Option[String]) -> Bool {
+  let mut changed = false
+  if device_id.length() > 0 && device_id != self.device_id {
+    self.device_id = device_id
+    changed = true
+  }
+  if sign_key != self.device_sign_key {
+    self.device_sign_key = sign_key
+    changed = true
+  }
+  changed
+}

@@ -1,0 +1,56 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+
+// Keyset batches leave the writer available between batches. Select and
+// delete under one write transaction (or savepoint inside an enclosing tx)
+// so a handover renewal wins in order.
+fn restore_plain_batch(db : sql_db::Db, now : Int64, after : Int64) -> Result[Int64, sql_db::SqlError] {
+  let run_batch = fn(tx : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let rows = tx.all("SELECT g.rowid AS seq,g.ws,g.id,g.body,s.key AS live_key,s.archived_at FROM vault_grants g LEFT JOIN sessions s ON s.key=g.session WHERE g.rowid>? ORDER BY g.rowid LIMIT 32", [base_codec::json_int64(after)])?
+    let mut next = after
+    for row in rows {
+      match row.get("seq") { Some(Num(n, _)) => next = n.to_int64(); _ => () }
+      let stored = match base_codec::json_parse(row_text(row, "body")) { Ok(v) => v; Err(_) => continue }
+      let grant = base_codec::json_get(stored, "grant").unwrap_or(base_codec::json_null())
+      if field(grant, "vault") != "plain" { continue }
+      let until = integer(stored, "until").unwrap_or(integer(grant, "exp").unwrap_or(0L))
+      let archived = match row.get("archived_at") { Some(Num(_, _)) => true; _ => false }
+      if archived || row_text(row, "live_key") == "" || until <= now {
+        let _ = tx.run("DELETE FROM vault_grants WHERE ws=? AND id=? AND body=?", [text(row_text(row, "ws")), text(row_text(row, "id")), text(row_text(row, "body"))])?
+      }
+    }
+    Ok(next)
+  }
+  if db.autocommit() {
+    db.tx(run_batch)
+  } else {
+    db.savepoint_err("vault_restore_plain_batch", run_batch, fn(e : sql_db::SqlError) -> sql_db::SqlError { e })
+  }
+}
+
+fn restore_plain(w : World, db : sql_db::Db, stop : host_runtime::CancelToken) -> Result[Unit, sql_db::SqlError] {
+  let mut after = 0L
+  while !host_runtime::cancelled(stop) {
+    let now = clock_now_ms(w) / 1000L
+    let last = match restore_plain_batch(db, now, after) {
+      Ok(n) => n
+      Err(e) if sql_db::is_busy(e) => { sleep_ms(w, 25); continue }
+      Err(e) => return Err(e)
+    }
+    if last == after { break }
+    after = last
+  }
+  Ok(())
+}
+
+// Recovery can wait for a WAL writer without holding the history preparation queue.
+fn recover_grants(w : World,path : String,stop : host_runtime::CancelToken) -> Unit {
+  match sql_db::Db::create(path,wait_ms=250) {
+    Err(e) => io_eprintln(w,"vault grant recovery: " + e.message)
+    Ok(db) => {
+      match restore_plain(w,db,stop) { Err(e) => io_eprintln(w,"vault grant recovery: " + e.message); Ok(_) => () }
+      db.close()
+    }
+  }
+}

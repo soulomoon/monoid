@@ -1,0 +1,308 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// Comma Tasks run on another station of the workspace (station/src/comma/relayed.ts, surface.ts `invitedThere`):
+// - the connect's station asks that station what Comma asked of the Task (`comma.task`: `handle_comma_relay`, for
+//   host_connects' `CommaRpcKind::Relay`), and answers what its sessions ask of Comma (`comma.task_back`:
+//   `Remoting::comma_task_back`, only of a Task that runs on the asking station, in the connect's workspace);
+// - the station it runs on keeps it under `<connect>@<station>` with `relayStation` and `workspace`
+//   (`Remoting::comma_task`), and what its sessions ask of Comma goes back through that station
+//   (`run_comma_relayed`, taking `CommaBridge.relayed_out`).
+
+let COMMA_TASK : String = "comma.task"
+let COMMA_TASK_BACK : String = "comma.task_back"
+let COMMA_PART_BYTES : Int64 = 262144L
+
+// The files of the posts of relayed connects' sessions Comma has not answered yet, by connect and key: Comma reads them
+// (`task.posted_file`) through the connect's station while it waits for the post.
+let RELAYED_POSTING : Mutex[Map[String, (String, ImmArray[host_connects::CommaOutFile])]] = Mutex::new(Map::new())
+
+// Whether station `id` is another station of workspace `ws` as `cloud` (`<data>/mesh/cloud.json`) says.
+fn comma_station_in(cloud : base_codec::Json, ws : String, id : String) -> Bool {
+  if id == "" || field(cloud, "station") == id { return false }
+  let lists : Array[base_codec::Json] = []
+  if field(cloud, "workspace") == ws { lists.push(prop(cloud, "peers")) }
+  match prop(cloud, "joined") { Arr(js) => { for j in js { if field(j, "workspace") == ws { lists.push(prop(j, "peers")) } } }; _ => () }
+  for l in lists { match l { Arr(ps) => { for p in ps { if field(p, "id") == id { return true } } }; _ => () } }
+  false
+}
+
+fn relay_count(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) { Some(Num(d, _)) if d >= 0.0 && d.to_int64().to_double() == d => Some(d.to_int64()); _ => None }
+}
+
+// What Comma asked of a Task of connect `connect_id` that runs on `station`, asked there; kept here once it answered
+// (an invite as where the Task runs, a put as how far Comma gave it). A leave not heard there is left all the same.
+fn handle_comma_relay(w : World, data : String, remoting : Remoting, connect_id : String, ws : String, station : String, op : String, task : String, params_j : String, reply : Channel[Result[String, String]]) -> Unit {
+  if ws == "" || !comma_station_in(disk_json(w, data + "/mesh/cloud.json").unwrap_or(base_codec::json_null()), ws, station) { let _ = reply.send(Err("station is outside this workspace")); return }
+  let params = match base_codec::json_parse(params_j) { Ok(j) => j; Err(e) => { let _ = reply.send(Err(e)); return } }
+  let request = base_codec::json_obj([
+    ("method", base_codec::json_str(COMMA_TASK)), ("workspace", base_codec::json_str(ws)), ("connect", base_codec::json_str(connect_id)),
+    ("op", base_codec::json_str(op)), ("params", params),
+  ])
+  let path = data + "/comma-tasks.json"
+  remoting.ask(Some(ws), station, request, None, fn(ans : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    match ans {
+      Err(e) => {
+        if op == "task.leave" {
+          io_eprintln(w, "the station a Comma Task ran on was not told it left (" + task + "): " + e)
+          let _ = reply.send(Ok("{}"))
+        } else if op == "task.status" {
+          let _ = reply.send(Err("the station this Task runs on did not answer: " + e))
+        } else {
+          let _ = reply.send(Err(e))
+        }
+      }
+      Ok(pa) => {
+        let got = pa.json()
+        if op == "task.invite" {
+          let session = field(got, "session")
+          let thread = field(got, "thread")
+          if session == "" || thread == "" { let _ = reply.send(Err("the station this Task runs on did not take it")); return }
+          let s = prop(params, "start")
+          let start = host_connects::CommaTaskStart::{
+            requester: field(s, "requester").trim(), title: field(s, "title").trim(),
+            runtime: optional(field(s, "runtime").trim()), model: optional(field(s, "model").trim()),
+            memory: match base_codec::json_get(s, "memory") { Some(v) => host_connects::comma_valid_memory(v); None => None }, extra: [],
+          }
+          let links = match base_codec::json_get(params, "links") { Some(v) => host_connects::comma_valid_links(v); None => None }
+          match host_connects::comma_tasks_invited(path, connect_id, task, start, relay_count(params, "answered").unwrap_or(0L), links, workspace=ws, place=[("targetStation", base_codec::json_str(station))]) {
+            Err(e) => { let _ = reply.send(Err(e)) }
+            Ok(_) => { let _ = reply.send(Ok(base_codec::json_stringify(base_codec::json_obj([("session", base_codec::json_str(session)), ("thread", base_codec::json_str(thread))])))) }
+          }
+          return
+        }
+        if op == "task.put" && !(prop(got, "gone") is Bool(true)) {
+          let links = match base_codec::json_get(params, "links") { Some(v) => host_connects::comma_valid_links(v); None => None }
+          match host_connects::comma_tasks_given(path, connect_id, task, relay_count(params, "through"), relay_count(params, "answered"), links) {
+            Err(e) => { let _ = reply.send(Err(e)); return }
+            Ok(_) => ()
+          }
+        }
+        let _ = reply.send(Ok(pa.result))
+      }
+    }
+  })
+}
+
+// `comma.task_back`: the station a Task of a connect here runs on asking Comma of it (a post, a file's part).
+fn Remoting::comma_task_back(self : Remoting, w : World, s : Scope, owner : TurnOwner, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  let ws = req.workspace.trim()
+  let connect = field(request, "connect")
+  let op = field(request, "op")
+  let params = prop(request, "params")
+  if op != "task.post" && op != "task.file" { req.answer(Err("no such request")); return }
+  match verify_comma_connect_scope(w, self.data, connect, ws) {
+    Ok(Some(of)) if ws != "" && of == ws => ()
+    _ => { req.answer(Err("that connect is not of this workspace")); return }
+  }
+  let rec = match host_connects::CommaTasksStore::load_strict(w, self.data + "/comma-tasks.json") {
+    Ok(st) => st.get(connect, field(params, "task"))
+    Err(e) => { req.answer(Err(e)); return }
+  }
+  match rec {
+    Some(r) if !r.left && r.workspace == ws && r.extra_str("targetStation") == req.peer => ()
+    _ => { req.answer(Err("no such Task runs on that station")); return }
+  }
+  let files = match prop(params, "files") { Arr(xs) => xs.length() > 0; _ => false }
+  let ms = if op == "task.post" && files { 1800000L } else { 30000L }
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  match owner.comma_bridge.send_outbound(connect, host_connects::CommaOutboundCmd::Ask(ws, op, base_codec::json_stringify(params), ms, reply)) {
+    Err(e) => { req.answer(Err(e)); return }
+    Ok(_) => ()
+  }
+  spawn(s, fn() -> Unit {
+    req.answer(match reply.recv() {
+      Some(Ok(raw)) => match base_codec::json_parse(raw) { Ok(j) => Ok(host_mesh::PeerAnswer::of(j, None)); Err(e) => Err(e) }
+      Some(Err(e)) => Err(e)
+      None => Err("comma worker stopped")
+    })
+  })
+}
+
+// `comma.task`: what Comma asked another station's connect of a Task it handed here, as that connect's own here.
+fn Remoting::comma_task(self : Remoting, w : World, s : Scope, engine : SessionEngine, owner : TurnOwner, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  req.answer(match comma_task_here(w, s, engine, self.db, self.data, owner, req.peer, req.workspace.trim(), request) {
+    Ok(j) => Ok(host_mesh::PeerAnswer::of(j, None))
+    Err(e) => Err(e)
+  })
+}
+
+fn comma_task_here(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, data : String, owner : TurnOwner, peer : String, ws : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let connect = field(request, "connect")
+  let op = field(request, "op")
+  let params = prop(request, "params")
+  if connect == "" || connect.contains("@") || connect.contains(":") || peer == "" { return Err("no such connect") }
+  if ws == "" || !session_member(w, data, Some(ws)) { return Err("not this workspace") }
+  let local = connect + "@" + peer
+  let path = data + "/comma-tasks.json"
+  let task = field(params, "task").trim()
+  let st = host_connects::CommaTasksStore::load_strict(w, path)?
+  for r in st.taking(local) { if r.workspace != ws { return Err("that connect's Tasks are of another workspace here") } }
+  let rec = st.get(local, task)
+  let gone = base_codec::json_obj([("state", base_codec::json_str("gone")), ("pending", base_codec::json_int(0)), ("for_ms", base_codec::json_null()), ("last_failure", base_codec::json_null())])
+  if op == "task.invite" {
+    if task == "" { return Err("task is required") }
+    let s_j = match base_codec::json_get(params, "start") { Some(Obj(fs)) => base_codec::json_obj(fs); _ => return Err("start is required") }
+    if prop(params, "replace") is Bool(true) { return Err("still.fail does not replace a running task session") }
+    let runtime = optional(field(s_j, "runtime").trim())
+    let links = match base_codec::json_get(params, "links") { Some(v) => host_connects::comma_valid_links(v); None => None }
+    let links_json = match links { Some(ls) => base_codec::json_stringify(host_connects::comma_links_to_json(ls)); None => "" }
+    let tts = host_connects::comma_thread_ts_of(task)
+    let _ = handle_comma_invite(w, db, data, local, ws, task, tts, runtime, links_json, scoped=Some(ws))?
+    let start = host_connects::CommaTaskStart::{
+      requester: field(s_j, "requester").trim(), title: field(s_j, "title").trim(), runtime: runtime, model: optional(field(s_j, "model").trim()),
+      memory: match base_codec::json_get(s_j, "memory") { Some(v) => host_connects::comma_valid_memory(v); None => None }, extra: [],
+    }
+    let kept = host_connects::comma_tasks_invited(path, local, task, start, relay_count(params, "answered").unwrap_or(0L), links, workspace=ws, place=[("relayStation", base_codec::json_str(peer))])?
+    return Ok(base_codec::json_obj([("session", base_codec::json_str(local + ":TASK:" + kept.thread_ts)), ("thread", base_codec::json_str("TASK/" + kept.thread_ts))]))
+  }
+  if op == "task.put" {
+    let r = match rec {
+      None => return Ok(base_codec::json_obj([("unknown", base_codec::json_bool(true)), ("gone", base_codec::json_bool(true))]))
+      Some(r) if r.left => return Ok(base_codec::json_obj([("gone", base_codec::json_bool(true))]))
+      Some(r) => r
+    }
+    let through = relay_count(params, "through")
+    let answered = relay_count(params, "answered")
+    let eff_answered = match answered { Some(a) if a > r.answered => a; _ => r.answered }
+    let links = match base_codec::json_get(params, "links") { Some(v) => host_connects::comma_valid_links(v); None => None }
+    let links_json = match (match links { Some(ls) => Some(ls); None => r.links }) { Some(ls) => base_codec::json_stringify(host_connects::comma_links_to_json(ls)); None => "" }
+    let msgs = match base_codec::json_get(params, "messages") { Some(Arr(xs)) => base_codec::json_stringify(base_codec::json_arr(xs)); _ => "[]" }
+    let sf : Array[(String, base_codec::Json)] = [("requester", base_codec::json_str(r.start.requester)), ("title", base_codec::json_str(r.start.title))]
+    match r.start.runtime { Some(v) => sf.push(("runtime", base_codec::json_str(v))); None => () }
+    match r.start.model { Some(v) => sf.push(("model", base_codec::json_str(v))); None => () }
+    let _ = handle_comma_put(w, s, engine, db, data, owner, local, task, r.thread_ts, ws, base_codec::json_stringify(base_codec::json_obj(sf)), msgs, links_json, "", "", eff_answered, scoped=Some(ws))?
+    let _ = host_connects::comma_tasks_given(path, local, task, through, answered, links)?
+    return Ok(base_codec::json_obj([("through", match through { Some(t) => base_codec::json_num(t.to_double()); None => base_codec::json_null() })]))
+  }
+  if op == "task.status" {
+    return match rec {
+      Some(r) if !r.left => match base_codec::json_parse(handle_comma_status(w, db, data, local, r.thread_ts, ws, scoped=Some(ws))?) { Ok(j) => Ok(j); Err(e) => Err(e) }
+      _ => Ok(gone)
+    }
+  }
+  if op == "task.leave" {
+    match rec {
+      Some(r) => {
+        let _ = host_connects::comma_tasks_mark_left(path, local, task)?
+        let _ = handle_comma_leave(w, db, data, local, r.thread_ts, ws, scoped=Some(ws))?
+      }
+      None => ()
+    }
+    return Ok(base_codec::json_obj([]))
+  }
+  if op == "task.posted_file" {
+    let missing = fn(why : String) -> Result[base_codec::Json, String] { Ok(base_codec::json_obj([("missing", base_codec::json_str(why))])) }
+    let m = RELAYED_POSTING.lock()
+    let entry = m.get(local + "\n" + field(params, "key"))
+    RELAYED_POSTING.unlock()
+    let files = match entry { Some((t, fs)) if t == task => fs; _ => return missing("no such post") }
+    let index = match relay_count(params, "index") { Some(i) => i.to_int(); None => return missing("no such post") }
+    for f in files {
+      if f.index != index { continue }
+      let offset = relay_count(params, "offset").unwrap_or(0L)
+      return match host_connects::read_range_path(f.path, offset, COMMA_PART_BYTES) {
+        Ok((chunk, total, _)) => Ok(base_codec::json_obj([
+          ("name", base_codec::json_str(f.name)), ("size", base_codec::json_num(total.to_double())),
+          ("offset", base_codec::json_num(offset.to_double())), ("data", base_codec::json_str(base_codec::base64_encode(chunk))),
+        ]))
+        Err(_) => missing("no longer on its station")
+      }
+    }
+    return missing("no such file")
+  }
+  Err("no such request")
+}
+
+// The connect and the station of a relayed connect's id here (`<connect>@<station>`).
+fn relayed_of(local : String) -> Option[(String, String)] {
+  let mut at = -1
+  for i in 0..<local.length() { if local.code_unit_at(i) == 64 { at = i } }
+  if at > 0 && at < local.length() - 1 { Some((local.slice(0, at), local.slice(at + 1, local.length()))) } else { None }
+}
+
+// What relayed connects' sessions ask of Comma, each asked of the connect's station as it comes (a post may wait for
+// Comma to read its files).
+fn run_comma_relayed(w : World, s : Scope, bridge : host_connects::CommaBridge, plane : Option[host_mesh::PlaneInbox], stop : host_runtime::CancelToken) -> Unit {
+  while true {
+    match bridge.relayed_out.recv() {
+      None => break
+      Some(out) => spawn(s, fn() -> Unit { comma_relayed_cmd(w, plane, stop, out) })
+    }
+  }
+}
+
+fn comma_relayed_cmd(w : World, plane : Option[host_mesh::PlaneInbox], stop : host_runtime::CancelToken, out : host_connects::CommaRelayedOut) -> Unit {
+  let back = fn(ws : String, op : String, params : base_codec::Json) -> Result[base_codec::Json, String] {
+    let (connect, station) = match relayed_of(out.connect_id) { Some(v) => v; None => return Err("no such connect") }
+    let p = match plane { Some(p) => p; None => return Err("station mesh unavailable") }
+    let request = base_codec::json_obj([
+      ("method", base_codec::json_str(COMMA_TASK_BACK)), ("workspace", base_codec::json_str(ws)), ("connect", base_codec::json_str(connect)),
+      ("op", base_codec::json_str(op)), ("params", params),
+    ])
+    match p.ask_cancel(stop, Some(ws), station, request, None) { Ok(a) => Ok(a.json()); Err(e) => Err(e) }
+  }
+  match out.cmd {
+    PostTask(ws, task, session, text, key, declared, question_raw, files, reply) => {
+      let pf : Array[(String, base_codec::Json)] = [
+        ("task", base_codec::json_str(task)), ("session", base_codec::json_str(session)), ("text", base_codec::json_str(text)),
+        ("key", base_codec::json_str(key)), ("declared", match declared { Some(d) => base_codec::json_str(d); None => base_codec::json_null() }),
+      ]
+      match question_raw { Some(q) => match base_codec::json_parse(q) { Ok(qj) => pf.push(("question", qj)); Err(_) => () }; None => () }
+      let slot = out.connect_id + "\n" + key
+      if files.length() > 0 {
+        let farr : Array[base_codec::Json] = []
+        for f in files { farr.push(base_codec::json_obj([("index", base_codec::json_int(f.index)), ("name", base_codec::json_str(f.name)), ("size", base_codec::json_num(f.size.to_double()))])) }
+        pf.push(("files", base_codec::json_arr(farr)))
+        let m = RELAYED_POSTING.lock()
+        m.set(slot, (task, files))
+        RELAYED_POSTING.unlock()
+      }
+      let res = back(ws, "task.post", base_codec::json_obj(pf))
+      let m = RELAYED_POSTING.lock()
+      let _ = m.remove(slot)
+      RELAYED_POSTING.unlock()
+      let _ = reply.send(match res {
+        Ok(j) => match relay_count(j, "seq") { Some(_) => Ok(base_codec::json_stringify(j)); None => Err("Comma answered without the Message's seq") }
+        Err(e) => Err(e)
+      })
+    }
+    DownloadFile(ws, task, session, seq, msg_id_opt, index, expected_size, dest_path, reply) => {
+      let got : Array[Bytes] = []
+      let mut have = 0L
+      let mut failed : Option[String] = None
+      while have < expected_size {
+        let pf : Array[(String, base_codec::Json)] = [
+          ("task", base_codec::json_str(task)), ("session", base_codec::json_str(session)), ("seq", base_codec::json_num(seq.to_double())),
+          ("index", base_codec::json_int(index)), ("offset", base_codec::json_num(have.to_double())),
+        ]
+        match msg_id_opt { Some(id) => pf.push(("id", base_codec::json_str(id))); None => () }
+        match back(ws, "task.file", base_codec::json_obj(pf)) {
+          Err(e) => { failed = Some(e); break }
+          Ok(part) => {
+            if field(part, "missing") != "" { failed = Some(field(part, "missing")); break }
+            let data = match base_codec::base64_decode(field(part, "data")) { Some(b) => b; None => { failed = Some("invalid base64 in task.file"); break } }
+            if relay_count(part, "offset") != Some(have) || data.length() == 0 || have + data.length().to_int64() > expected_size {
+              failed = Some("Comma gave a wrong part of file at " + have.to_string())
+              break
+            }
+            got.push(data)
+            have = have + data.length().to_int64()
+          }
+        }
+      }
+      let _ = reply.send(match failed {
+        Some(e) => Err(e)
+        None => if station_sys::write_file_atomic(dest_path, station_common::bytes_concat_all(got)) { Ok(()) } else { Err("cannot write downloaded comma file") }
+      })
+    }
+    Ask(_, _, _, _, reply) => { let _ = reply.send(Err("a relayed connect asks Comma through its own station")) }
+    PushMetadata | Disconnect(_) | Notify(_, _) => ()
+  }
+}

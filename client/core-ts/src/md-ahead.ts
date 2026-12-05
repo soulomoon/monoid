@@ -8,7 +8,8 @@ import { Effect } from "effect";
 import type { Data } from "./data.ts";
 import { merge } from "./entries.ts";
 import { MD_READING, mdKey, oldMdKey, refreshMarkdown } from "./markdown.ts";
-import { noticeOf } from "./notice.ts";
+import { current as lang } from "./i18n.ts";
+import { noticeShown } from "./notice-code.ts";
 import { runChangeOf } from "./run-change.ts";
 import { laterSleep, type Runner } from "./runtime.ts";
 import { PAGE } from "./station/channel-kinds.ts";
@@ -25,13 +26,13 @@ export const AHEAD_AFTER_MS = 3000;
 const AHEAD_STEP = 8;
 
 /// The words of a chat's message its page reads as Markdown (views.ts `drawn`): an agent's text, still.fail's notice's
-/// words as its pill says them (views.ts: `noticeOf`, a run's change said in its place); none of a person's, nor of a
+/// words as its pill says them (views.ts: `noticeShown`, a run's change said in its place); none of a person's, nor of a
 /// reply with a Slack person in it (shown with their name in place, views.ts shownMessage: read as it opens).
 function mdWordsOf(m: Record<string, unknown>): string | null {
   const text = typeof m.text === "string" ? m.text : "";
   if (isObject(m.notice)) return typeof m.notice.words === "string" && m.notice.words !== "" ? m.notice.words : null;
   if (isStationAuthor(typeof m.authorKind === "string" ? m.authorKind : "")) {
-    const words = runChangeOf(m.change)?.words ?? noticeOf(text, typeof m.profile === "string").words;
+    const words = runChangeOf(m.change)?.words ?? noticeShown(text, m.noticeCode, typeof m.profile === "string").words;
     return words === "" ? null : words;
   }
   if (m.authorKind === "person" || text === "" || text.includes("<@")) return null;
@@ -62,8 +63,8 @@ export class MdAhead {
   readonly #queued = new Set<string>();
   readonly #waiting = new Map<string, Set<string>>();
   readonly #waitingCounts = new Map<string, number>();
-  /// A kept entry is immutable: reuse its text's key while that entry is held, without keeping the entry alive.
-  readonly #keys = new WeakMap<object, string>();
+  /// A kept entry is immutable: reuse its text's key while that entry is held (and the language is), without keeping the entry alive.
+  readonly #keys = new WeakMap<object, { lang: string; key: string }>();
   #running = false;
   /// A background step's turn: after what pages wait for (store.ts `turn`).
   readonly #turn: () => Effect.Effect<void>;
@@ -119,16 +120,21 @@ export class MdAhead {
               const page = db.mdSourcePage(owner.station, owner.of, before);
               if (page.length === 0) break;
               before = page[page.length - 1]!.n;
+              const candidates: { text: string; key: string }[] = [];
               for (const row of page) {
                 for (const text of sourceTexts(row.json)) {
                   if (text === "") continue;
-                  yield* Effect.yieldNow;
-                  if (!this.#data.dbs().includes(db)) continue dbs;
-                  const key = mdKey(text);
-                  if (store.has(key)) continue;
-                  const old = oldMdKey(store, key, 1);
-                  if (old !== null) timed("md.upgrade", () => refreshMarkdown(text, store, old));
+                  candidates.push({ text, key: mdKey(text) });
                 }
+              }
+              const kept = store.hasMany && candidates.length > 0 ? store.hasMany(candidates.map((c) => c.key)) : null;
+              for (const c of candidates) {
+                if (kept !== null && kept.has(c.key)) continue;
+                yield* Effect.yieldNow;
+                if (!this.#data.dbs().includes(db)) continue dbs;
+                if (store.has(c.key)) continue;
+                const old = oldMdKey(store, c.key, 1);
+                if (old !== null) timed("md.upgrade", () => refreshMarkdown(c.text, store, old));
               }
               // (a page's trees written in one transaction, before its owner is looked at again: `hasOldMd`)
               this.#data.flushMd();
@@ -155,6 +161,7 @@ export class MdAhead {
       // (what the latest page reads already left out)
       if (from < ranges[0]![0]) ranges.push([from, Math.min(to, ranges[0]![0] - 1)]);
     }
+    const candidates: { text: string; key: string }[] = [];
     for (const [from, to] of ranges) {
       const page = this.#data.logRange("entry", station, id, from, to);
       const sources = new Map<number, object>();
@@ -162,12 +169,20 @@ export class MdAhead {
         const text = mdWordsOf(m);
         if (text === null) continue;
         const source = typeof m.seq === "number" ? sources.get(m.seq) : undefined;
-        let key = source === undefined ? undefined : this.#keys.get(source);
+        // (the words of a coded notice follow the language: its key does too)
+        const said = source === undefined ? undefined : this.#keys.get(source);
+        let key = said !== undefined && said.lang === lang() ? said.key : undefined;
         if (key === undefined) {
           key = mdKey(text);
-          if (source !== undefined) this.#keys.set(source, key);
+          if (source !== undefined) this.#keys.set(source, { lang: lang(), key });
         }
-        if (!store.has(key)) this.#enqueue({ station, of: `t:${thread}`, text, key });
+        candidates.push({ text, key });
+      }
+    }
+    if (candidates.length > 0) {
+      const kept = store.hasMany ? store.hasMany(candidates.map((c) => c.key)) : null;
+      for (const c of candidates) {
+        if (kept !== null ? !kept.has(c.key) : !store.has(c.key)) this.#enqueue({ station, of: `t:${thread}`, text: c.text, key: c.key });
       }
     }
     this.#run();

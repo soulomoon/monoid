@@ -1,19 +1,38 @@
-// The sending side of station_task's directory sync, in the MoonBit program (station/mb src/reader/dirsync_source.mbt),
+// The sending side of station_task's directory sync, in the reader (stillfail-pion),
 // compared with the TypeScript it replaced (test/dirsync-reference.ts) on the same directories: what each lists of
 // them, and what each sends a target to bring a mirror up to date, request by request, the bytes after them unpacked.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { Bulk } from "../src/jobs/dirsync.ts";
-import type { Json } from "../src/store/store.ts";
+import { Jobs } from "../src/jobs/jobs.ts";
+import { Remote } from "../src/jobs/remote.ts";
+import { type Json, Store } from "../src/store/store.ts";
 import { git, pair, tempdir, until } from "./dirsync-pair.ts";
 import { commitPages, listLocal, submoduleUrl, syncDir } from "./dirsync-reference.ts";
+import { killGroups } from "./kill-groups.ts";
 
 type Pair = Awaited<ReturnType<typeof pair>>;
+
+/// Standalone target station without `remote.attach()` so the startup `sweep_hourly()` fiber cannot race with
+/// tests that drive `remote.sweep()` and intercept `asked` directly.
+function targetStation(t: TestContext) {
+  const dir = tempdir();
+  const store = Store.open(":memory:");
+  const jobs = new Jobs({ store, data: dir, notify: () => {}, link: () => null });
+  const remote = new Remote({ data: dir, store, jobs, diskFree: () => 500 * 1024 ** 3, notify: () => {} });
+  t.after(async () => {
+    await remote.close();
+    await jobs.shutdown();
+    await killGroups(store.listJobs(null).map((job) => job.pgid));
+    store.close();
+  });
+  return { dir, store, jobs, remote };
+}
 
 /// A listing with what was left out in one order (the TypeScript's came as its pool finished them).
 const ordered = (l: Json) => ({ ...l, skipped: [...l.skipped].sort((a: Json, b: Json) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.why < b.why ? -1 : 1)) });
@@ -67,7 +86,7 @@ async function syncedAlike(p: Pair, q: Pair, key: string, dir: string): Promise<
   p.state.sent = [];
   q.state.sent = [];
   const ran = await p.run(key, dir, "true");
-  await q.use("station_task", { key, action: "prepare", command: "true", dir });
+  await q.a.remote.ask(q.B, { workspace: "ws", session: "s1", key, method: "task.prepare", spec: { command: "true", dir } });
   q.state.sent = [];
   const ts = await syncDir((method, more) => q.a.remote.ask(q.B, { workspace: "ws", session: "s1", key, method, ...more }), dir, () => 0, new Bulk());
   assert.deepEqual(requests(p), requests(q));
@@ -568,5 +587,205 @@ describe("the program's directory sync, as the TypeScript's", { concurrency: tru
       const { workspace: _w, session: _s, key: _k, method: _m, ...payload } = request;
       assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 512 * 1024);
     }
+  });
+
+  test("idle dedup preempted by sync.begin while awaiting running_owners issues zero dedup I/O", async (t) => {
+    const b = targetStation(t);
+    const now = Date.now();
+    const quietAt = now - 10 * 60 * 1000;
+    const roomDir = (b.remote as any).room("ws", "peer1", "s1") as string;
+    mkdirSync(join(roomDir, "mirrors"), { recursive: true });
+    mkdirSync(join(roomDir, "work", "m1"), { recursive: true });
+    mkdirSync(join(roomDir, "work", "m2"), { recursive: true });
+    writeFileSync(join(roomDir, "session.json"), JSON.stringify({ workspace: "ws", station: "peer1", session: "s1", seen: quietAt }));
+    writeFileSync(join(roomDir, "mirrors", "m1.json"), JSON.stringify({ files: {} }));
+    writeFileSync(join(roomDir, "mirrors", "m2.json"), JSON.stringify({ files: {} }));
+    writeFileSync(join(roomDir, "mirrors-used.json"), JSON.stringify({ m1: quietAt, m2: quietAt }));
+    const dup = Buffer.alloc(64 * 1024, 0x5a);
+    writeFileSync(join(roomDir, "work", "m1", "dup.bin"), dup);
+    writeFileSync(join(roomDir, "work", "m2", "dup.bin"), dup);
+
+    const dedupLogs: string[] = [];
+    const origTold = (b.remote as any).told.bind(b.remote);
+    (b.remote as any).told = (f: string, args: Json[]) => {
+      if (f === "log" && typeof args[1] === "string" && args[1].startsWith("remote mirror dedup")) {
+        dedupLogs.push(args[1]);
+      }
+      return origTold(f, args);
+    };
+
+    let sawDedupDiskLow = false;
+    let preemptFired = false;
+    const origAsked = (b.remote as any).asked.bind(b.remote);
+    (b.remote as any).asked = async (f: string, args: Json[]) => {
+      if (f === "node.diskLow") {
+        sawDedupDiskLow = true;
+      }
+      if (f === "store.jobsUp" && sawDedupDiskLow && !preemptFired) {
+        preemptFired = true;
+        // Foreground sync.begin arrives while run_idle_dedup awaits running_owners (before any remote job starts).
+        await (b.remote as any).answer("ws", "peer1", { method: "sync.begin", session: "s1", key: "k1" }).catch(() => {});
+        return [];
+      }
+      return await origAsked(f, args);
+    };
+
+    // Pass 1: sweep triggers idle dedup, sync.begin preempts during running_owners -> zero fs.dedup execution.
+    await b.remote.sweep(now);
+    await until("dedup running_owners preemption fired", () => preemptFired);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.deepEqual(dedupLogs, [], `preempted idle dedup must not invoke fs.dedup, got logs: ${dedupLogs.join(", ")}`);
+
+    // Pass 2: unpreempted sweep on the same quiet mirrors genuinely runs fs.dedup (proves Pass 1 is non-vacuous).
+    await b.remote.sweep(now + 1000);
+    await until("unpreempted sweep executes idle dedup", () => dedupLogs.length >= 1);
+  });
+
+  test("sweep abandons stale idle dedup candidates when valid sync.begin arrives during post-collection cleanup", async (t) => {
+    const b = targetStation(t);
+    const now = Date.now();
+    const quietAt = now - 10 * 60 * 1000;
+    const roomDir = (b.remote as any).room("ws", "peer1", "s1") as string;
+    mkdirSync(join(roomDir, "mirrors"), { recursive: true });
+    mkdirSync(join(roomDir, "work", "m1"), { recursive: true });
+    mkdirSync(join(roomDir, "work", "m2"), { recursive: true });
+    writeFileSync(join(roomDir, "session.json"), JSON.stringify({ workspace: "ws", station: "peer1", session: "s1", seen: quietAt }));
+    writeFileSync(join(roomDir, "mirrors", "m1.json"), JSON.stringify({ name: "m1", dir: "/src/m1", files: {} }));
+    writeFileSync(join(roomDir, "mirrors", "m2.json"), JSON.stringify({ name: "m2", dir: "/src/m2", files: {} }));
+    writeFileSync(join(roomDir, "mirrors-used.json"), JSON.stringify({ m1: quietAt, m2: quietAt }));
+    const dup = Buffer.alloc(64 * 1024, 0x6b);
+    writeFileSync(join(roomDir, "work", "m1", "dup.bin"), dup);
+    writeFileSync(join(roomDir, "work", "m2", "dup.bin"), dup);
+    // Seed a tombstone so `sweep` runs async cleanup I/O (`node.removeTask`) AFTER releasing room lanes
+    // and collecting `dedup_by_ws`, BEFORE checking whether to spawn `run_idle_dedup`.
+    mkdirSync(join(b.dir, "remote", "tombstones", "stale-tomb"), { recursive: true });
+
+    const dedupLogs: string[] = [];
+    const origTold = (b.remote as any).told.bind(b.remote);
+    (b.remote as any).told = (f: string, args: Json[]) => {
+      if (f === "log" && typeof args[1] === "string" && args[1].startsWith("remote mirror dedup")) {
+        dedupLogs.push(args[1]);
+      }
+      return origTold(f, args);
+    };
+
+    let diskLowCalls = 0;
+    let removeTaskIntercepted = false;
+    let validSyncId = "";
+    let validSyncDir = "";
+    const origAsked = (b.remote as any).asked.bind(b.remote);
+    (b.remote as any).asked = async (f: string, args: Json[]) => {
+      if (f === "node.diskLow") {
+        diskLowCalls++;
+      }
+      if (f === "node.removeTask" && !removeTaskIntercepted) {
+        removeTaskIntercepted = true;
+        // Complete a valid `task.prepare` + `sync.begin` targeting the already-collected mirror `m1`
+        // BEFORE `sweep` resumes from tombstone cleanup.
+        await (b.remote as any).answer("ws", "peer1", {
+          method: "task.prepare",
+          session: "s1",
+          key: "k1",
+          spec: { command: "true", dir: "/src/m1" },
+        });
+        const begun = await (b.remote as any).answer("ws", "peer1", {
+          method: "sync.begin",
+          session: "s1",
+          key: "k1",
+          dir: "/src/m1",
+        });
+        validSyncId = typeof begun?.id === "string" ? begun.id : "";
+        validSyncDir = typeof begun?.dir === "string" ? begun.dir : "";
+      }
+      return await origAsked(f, args);
+    };
+
+    await b.remote.sweep(now);
+    assert.equal(removeTaskIntercepted, true, "post-collection tombstone cleanup barrier must run");
+    assert.ok(validSyncId.length > 0, `expected valid sync.begin id during barrier, got ${JSON.stringify(validSyncId)}`);
+    assert.equal(validSyncDir, "m1", `expected sync.begin to target collected mirror m1, got ${JSON.stringify(validSyncDir)}`);
+    // Because `sweep` captured `dedup_preempt_gen` BEFORE collecting candidates and checks equality
+    // before spawning `run_idle_dedup`, `run_idle_dedup` is NEVER even spawned -> 0 diskLow, 0 fs.dedup.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(diskLowCalls, 0, `stale sweep snapshot must not spawn run_idle_dedup (diskLowCalls=${diskLowCalls})`);
+    assert.deepEqual(dedupLogs, [], `stale sweep snapshot must invoke zero fs.dedup, got: ${dedupLogs.join(", ")}`);
+  });
+
+  test("sync.have same-room blob reuse skips redundant sync.put bytes and strictly isolates across rooms", async () => {
+    const p = await pair();
+    const base = tempdir();
+    const dir1 = join(base, "proj-a");
+    const dir2 = join(base, "proj-b");
+    const dir3 = join(base, "proj-c");
+    mkdirSync(join(dir1, "assets"), { recursive: true });
+    mkdirSync(join(dir2, "assets"), { recursive: true });
+    mkdirSync(join(dir3, "assets"), { recursive: true });
+    const shared1 = randomBytes(128 * 1024);
+    const shared2 = randomBytes(64 * 1024);
+    writeFileSync(join(dir1, "assets/shared1.bin"), shared1);
+    writeFileSync(join(dir1, "assets/shared2.bin"), shared2);
+    writeFileSync(join(dir1, "only-a.txt"), "from-a\n");
+
+    writeFileSync(join(dir2, "assets/shared1.bin"), shared1);
+    writeFileSync(join(dir2, "assets/shared2.bin"), shared2);
+    writeFileSync(join(dir2, "only-b.txt"), "from-b\n");
+
+    writeFileSync(join(dir3, "assets/shared1.bin"), shared1);
+    writeFileSync(join(dir3, "assets/shared2.bin"), shared2);
+
+    // 1. First mirror in room ("ws", "s1"): no other donor mirror yet -> 0 sync.have calls.
+    p.state.record = true;
+    p.state.sent = [];
+    const r1 = await p.run("reuse-a", dir1, "true");
+    assert.equal(p.state.sent.filter((s) => s.request.method === "sync.have").length, 0);
+    assert.equal(r1.sync.sent.files, 3);
+
+    // 2. Second distinct mirror in the SAME room ("ws", "s1"): reuses both shared blobs via sync.have!
+    p.state.sent = [];
+    const r2 = await p.run("reuse-b", dir2, "true");
+    assert.ok(p.state.sent.filter((s) => s.request.method === "sync.have").length >= 1, "expected sync.have RPC");
+    assert.equal(r2.sync.reused?.files, 2, `expected 2 reused blobs, got ${JSON.stringify(r2.sync)}`);
+    assert.equal(r2.sync.reused?.bytes, shared1.length + shared2.length);
+    assert.equal(r2.sync.sent.files, 1, "only only-b.txt should be uploaded via sync.put");
+    // Verify mirror 2 on disk has exact bytes!
+    const m2Root = p.mirror("proj-b");
+    assert.deepEqual(readFileSync(join(m2Root, "assets/shared1.bin")), shared1);
+    assert.deepEqual(readFileSync(join(m2Root, "assets/shared2.bin")), shared2);
+    assert.equal(readFileSync(join(m2Root, "only-b.txt"), "utf8"), "from-b\n");
+
+    // 3. Different session ("s2") in the same workspace MUST NOT reuse blobs from room "s1"
+    //    (even if a client explicitly sends room "s1"'s hashes in sync.have!).
+    p.state.sent = [];
+    const prepOther = await p.a.remote.ask(p.B, {
+      workspace: "ws",
+      session: "s2",
+      key: "reuse-c",
+      method: "task.prepare",
+      spec: { command: "true", dir: dir3 },
+    });
+    assert.ok(prepOther.key === "reuse-c");
+    const beginOther = await p.a.remote.ask(p.B, {
+      workspace: "ws",
+      session: "s2",
+      key: "reuse-c",
+      method: "sync.begin",
+    });
+    assert.equal(beginOther.blobReuseDonors, undefined, "isolated room s2 must not advertise donors from room s1");
+    const gitBlobId = (buf: Buffer) => createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
+    const wantedBlobs: [string, number][] = [
+      [gitBlobId(shared1), shared1.length],
+      [gitBlobId(shared2), shared2.length],
+    ];
+    const haveOther = await p.a.remote.ask(p.B, {
+      workspace: "ws",
+      session: "s2",
+      key: "reuse-c",
+      method: "sync.have",
+      id: beginOther.id,
+      blobs: wantedBlobs,
+    });
+    assert.deepEqual(haveOther.have, [], "different session room must have zero cross-room blob reuse");
+    assert.equal(haveOther.cow, 0);
+    assert.equal(haveOther.copy, 0);
   });
 });

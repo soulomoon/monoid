@@ -1,0 +1,194 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+
+// Skills shared between two stations end to end (station/src/share/index.ts, a skill's half): each station's real share
+// actor and the real watches of its skills (`follow_shared_skills`) on its own data directory, the plane between them
+// stood in for by a pump that carries each request to the other actor and its answer back. A skill shared is copied and
+// linked there; an edit made where it is copied goes back to its host; one made on the host comes over; an edit on an
+// older copy is kept beside the skill; a skill whose name one of the other's own has is not shown there and its host
+// is told so; one renamed is shared under its new name; one no longer shared is taken away there.
+
+extern "C" fn system(cmd : Ptr) -> Int
+
+struct Peer {
+  id : String
+  data : String
+  plane : host_mesh::PlaneInbox
+  share : host_upkeep::ShareHandle
+}
+
+fn rosters_of(me : String, a : String, b : String) -> base_codec::Json {
+  let stations = base_codec::json_arr([base_codec::json_str(a), base_codec::json_str(b)])
+  base_codec::json_obj([
+    ("current", base_codec::json_bool(true)),
+    ("station", base_codec::json_str(me)),
+    ("home", base_codec::json_str("w1")),
+    ("workspaces", base_codec::json_arr([base_codec::json_obj([("workspace", base_codec::json_str("w1")), ("stations", stations)])])),
+  ])
+}
+
+// The plane of each station: its asks carried to the other's actor, the other's answers back in the order it answered
+// them (each answers a request as it serves it), the workspace's stations as the test says them.
+fn pump(w : World, peers : Array[Peer], stop : AtomicInt) -> Unit {
+  // (each station's asks not answered yet, oldest first, and how many of them were)
+  let waiting : Array[Array[host_mesh::Reply]] = [[], []]
+  let answered : Array[Int] = [0, 0]
+  while stop.load() == 0 {
+    let mut idle = true
+    for i in 0..<2 {
+      match peers[i].plane.input.try_recv() {
+        Ok(Some(host_mesh::PlaneMessage::Rosters(reply))) => { idle = false; reply.tell(Ok(host_mesh::PeerAnswer::of(rosters_of(peers[i].id, peers[0].id, peers[1].id), None))) }
+        Ok(Some(host_mesh::PlaneMessage::Ask(ws, to, request, _, _, reply))) => {
+          idle = false
+          let j = if peers[0].id == to { 0 } else { 1 }
+          waiting[j].push(reply)
+          let req = host_mesh::PeerRequest::local(ws.unwrap_or("w1"), peers[i].id, request, peers[j].plane)
+          let _ = peers[j].share.send(host_upkeep::ShareMsg::Peer(req))
+        }
+        Ok(Some(host_mesh::PlaneMessage::Answered(_, result, _))) => {
+          idle = false
+          if answered[i] < waiting[i].length() { waiting[i][answered[i]].tell(result); answered[i] = answered[i] + 1 }
+        }
+        Ok(Some(_)) => idle = false
+        _ => ()
+      }
+    }
+    if idle { sleep_ms(w, 1) }
+  }
+}
+
+fn read_or(w : World, path : String) -> String { fs_read(w, path).unwrap_or("") }
+
+fn json_at(w : World, path : String) -> base_codec::Json {
+  match base_codec::json_parse(read_or(w, path)) { Ok(j) => j; Err(_) => base_codec::json_null() }
+}
+
+fn at(j : base_codec::Json, keys : Array[String]) -> base_codec::Json {
+  let mut v = j
+  for k in keys { v = base_codec::json_get(v, k).unwrap_or(base_codec::json_null()) }
+  v
+}
+
+fn text_at(j : base_codec::Json, keys : Array[String]) -> String { match at(j, keys) { Str(s) => s; _ => "" } }
+
+fn num_at(j : base_codec::Json, keys : Array[String]) -> Int { match at(j, keys) { Num(n, _) => n.to_int(); _ => -100 } }
+
+// Waits for what the stations do of themselves, ten seconds at most (a watch settles two seconds after a change).
+fn eventually(w : World, what : String, cond : () -> Bool) -> Result[Unit, String] {
+  let deadline = clock_monotonic_us() + 15000000L
+  while !cond() {
+    if clock_monotonic_us() > deadline { return Err("timed out: " + what) }
+    sleep_ms(w, 20)
+  }
+  Ok(())
+}
+
+fn share_skill(p : Peer, name : String, body : String) -> host_http::Reply {
+  let reply : Channel[host_http::Reply] = Channel::new(1)
+  if !p.share.send(host_upkeep::ShareMsg::Skill(name, body, host_http::Pending::waiting(reply))) { return host_http::Reply::{ status: 0, body: "" } }
+  reply.recv().unwrap_or(host_http::Reply::{ status: 0, body: "" })
+}
+
+fn test_skills_shared_between_stations(w : World, base : String) -> Result[Unit, String] {
+  let a_data = base + "/skills-a"
+  let b_data = base + "/skills-b"
+  let a_skills = a_data + "/agent/skills"
+  let b_skills = b_data + "/agent/skills"
+  if !fs_mkdir_p(w, a_skills + "/demo/refs") || !fs_mkdir_p(w, a_skills + "/mine") || !fs_mkdir_p(w, b_skills + "/mine") { return Err("mkdir skills") }
+  fs_write(w, a_data + "/config.json", "{\"language\":\"en\"}")?
+  fs_write(w, b_data + "/config.json", "{\"language\":\"en\"}")?
+  fs_write(w, a_skills + "/demo/SKILL.md", "# demo v1\n")?
+  fs_write(w, a_skills + "/demo/refs/guide.md", "guide\n")?
+  fs_write(w, a_skills + "/mine/SKILL.md", "# A's mine\n")?
+  fs_write(w, b_skills + "/mine/SKILL.md", "# B's own mine\n")?
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let result : Channel[Result[Unit, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let token = host_runtime::CancelToken::new()
+    let a_plane = host_mesh::PlaneInbox::new()
+    let b_plane = host_mesh::PlaneInbox::new()
+    let a = Peer::{ id: a_id, data: a_data, plane: a_plane, share: host_upkeep::ShareHandle::start(w, s, a_data, a_plane) }
+    let b = Peer::{ id: b_id, data: b_data, plane: b_plane, share: host_upkeep::ShareHandle::start(w, s, b_data, b_plane) }
+    let stop = AtomicInt::new(0)
+    spawn(s, fn() -> Unit { pump(w, [a, b], stop) })
+    spawn(s, fn() -> Unit { host_connects::follow_shared_skills(w, token, a.share) })
+    spawn(s, fn() -> Unit { host_connects::follow_shared_skills(w, token, b.share) })
+    let outcome = skills_case(w, a, b)
+    host_runtime::cancel(token)
+    stop.store(1)
+    a.share.stop()
+    b.share.stop()
+    let _ = result.send(outcome)
+  })
+  result.recv().unwrap_or(Err("no outcome"))
+}
+
+fn skills_case(w : World, a : Peer, b : Peer) -> Result[Unit, String] {
+  let a_skills = a.data + "/agent/skills"
+  let b_skills = b.data + "/agent/skills"
+  // Refused in words: a name that is no folder on every station, stations that are not ids, no such skill, a link.
+  let bad = share_skill(a, ".hidden", "{\"on\":true}")
+  if bad.status != 400 || !bad.body.contains("folder") { return Err("a name no station can have: " + bad.status.to_string() + " " + bad.body) }
+  let ids = share_skill(a, "demo", "{\"on\":true,\"allow\":[\"x\"]}")
+  if ids.status != 400 || !ids.body.contains("allow must be null or station ids") { return Err("allow not ids: " + ids.body) }
+  let none = share_skill(a, "nope", "{\"on\":true}")
+  if none.status != 409 || !none.body.contains("ENOENT") { return Err("no such skill: " + none.body) }
+  let _ = system(("ln -s " + b_skills + "/mine " + a_skills + "/linked").as_cstr())
+  let linked = share_skill(a, "linked", "{\"on\":true}")
+  if linked.status != 409 || !linked.body.contains("another station's") { return Err("a link: " + linked.body) }
+  // Shared: copied to the other station and linked into its agents' skills.
+  let shared = share_skill(a, "demo", "{\"on\":true,\"allow\":null}")
+  if shared.status != 200 || shared.body != "{}" { return Err("shared: " + shared.status.to_string() + " " + shared.body) }
+  let id = text_at(json_at(w, a.data + "/config.json"), ["sharedSkills", "demo", "id"])
+  if !id.starts_with("sh-") { return Err("no share id in config.json") }
+  eventually(w, "the copy linked there", fn() -> Bool { read_or(w, b_skills + "/demo/SKILL.md") == "# demo v1\n" && read_or(w, b_skills + "/demo/refs/guide.md") == "guide\n" })?
+  if read_or(w, b.data + "/share/" + id + "/skill/SKILL.md") != "# demo v1\n" { return Err("the copy is not kept in share/<id>/skill") }
+  eventually(w, "the host told the station has it", fn() -> Bool { num_at(json_at(w, a.data + "/share/state.json"), ["hosted", id, "told", b.id]) == 1 })?
+  // An edit made where it is copied (through its link, as an agent there makes it) goes to its host.
+  fs_write(w, b_skills + "/demo/SKILL.md", "# demo v2 from b\n")?
+  eventually(w, "the edit taken by its host", fn() -> Bool { read_or(w, a_skills + "/demo/SKILL.md") == "# demo v2 from b\n" })?
+  eventually(w, "the copy at the host's version", fn() -> Bool {
+    let st = json_at(w, b.data + "/share/state.json")
+    num_at(st, ["borrowed", id, "version"]) == 2 && !(at(st, ["borrowed", id, "pending"]) is Bool(true))
+  })?
+  // An edit made on the host comes over.
+  fs_write(w, a_skills + "/demo/SKILL.md", "# demo v3 from a\n")?
+  eventually(w, "the host's edit copied", fn() -> Bool { read_or(w, b_skills + "/demo/SKILL.md") == "# demo v3 from a\n" })?
+  // An edit made on an older copy is kept beside the skill, the skill as it was.
+  let probe = host_mesh::PlaneInbox::new()
+  let old = base_codec::json_obj([
+    ("method", base_codec::json_str("share.put")),
+    ("id", base_codec::json_str(id)),
+    ("base", base_codec::json_int(1)),
+    ("files", base_codec::json_obj([("SKILL.md", base_codec::json_str(base_codec::base64_encode("# stale edit\n".to_bytes())))])),
+  ])
+  let _ = a.share.send(host_upkeep::ShareMsg::Peer(host_mesh::PeerRequest::local("w1", b.id, base_codec::json_stringify(old), probe)))
+  let answer = match probe.input.recv_timeout(10000L) {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(got), _))) => got.json()
+    _ => return Err("no answer to an edit on an older copy")
+  }
+  if !(at(answer, ["conflict"]) is Bool(true)) { return Err("not a conflict: " + base_codec::json_stringify(answer)) }
+  if read_or(w, a_skills + "/demo/SKILL.conflict-" + b.id.slice(0, 12) + ".md") != "# stale edit\n" { return Err("the stale edit not kept beside") }
+  if read_or(w, a_skills + "/demo/SKILL.md") != "# demo v3 from a\n" { return Err("a stale edit wrote over the skill") }
+  // One of the other's own has the name: not shown there, its host told so, its own left as it was.
+  if share_skill(a, "mine", "{\"on\":true}").status != 200 { return Err("mine not shared") }
+  let mine = text_at(json_at(w, a.data + "/config.json"), ["sharedSkills", "mine", "id"])
+  eventually(w, "the host told its skill is not shown there", fn() -> Bool { text_at(json_at(w, a.data + "/share/state.json"), ["hosted", mine, "missing", b.id]) == "same-name" })?
+  if read_or(w, b_skills + "/mine/SKILL.md") != "# B's own mine\n" { return Err("a station's own skill was written over") }
+  // Renamed on its host: shared under its new name, linked there under it.
+  if !fs_rename(w, a_skills + "/demo", a_skills + "/demo2") { return Err("rename") }
+  eventually(w, "shared under its new name", fn() -> Bool { text_at(json_at(w, a.data + "/config.json"), ["sharedSkills", "demo2", "id"]) == id })?
+  eventually(w, "linked there under its new name", fn() -> Bool { read_or(w, b_skills + "/demo2/SKILL.md") == "# demo v3 from a\n" && !fs_exists(w, b_skills + "/demo") })?
+  // No longer shared: taken away there.
+  if share_skill(a, "demo2", "{\"on\":false}").status != 200 { return Err("not unshared") }
+  eventually(w, "the copy taken away", fn() -> Bool { !fs_exists(w, b_skills + "/demo2") && !fs_exists(w, b.data + "/share/" + id) })?
+  if read_or(w, a_skills + "/demo2/SKILL.md") != "# demo v3 from a\n" { return Err("the host's skill went with its share") }
+  Ok(())
+}
+
+pub fn run_skills_share(w : World, base : String) -> Result[Unit, String] { test_skills_shared_between_stations(w, base) }

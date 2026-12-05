@@ -49,6 +49,13 @@ struct Options {
     relay_entries: Vec<RelayEntry>,
     #[serde(default)]
     relay_allowlist: Option<Vec<String>>,
+    /// The device's relay token (cloud/src/grants.ts `signRelayToken`), when it has one: on every relay from the first
+    /// connect.
+    #[serde(default)]
+    relay_token: Option<String>,
+    /// Congestion controller ("bbr" by default; "cubic" supported for rollback).
+    #[serde(default)]
+    congestion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,20 +67,37 @@ struct RelayEntry {
 /// Through a relay a round trip is hundreds of milliseconds: a first window of 256 KB sends what a screen needs in
 /// one (client/core-ts mesh.ts `INITIAL_WINDOW`, the station's too), and a 4 MiB per-stream receive window matches
 /// 4 MiB transfer chunks across web, native clients, and station (`noq-proto` includes fixes for `noq#852` and `noq#802`).
-fn transport() -> QuicTransportConfig {
-    let mut cubic = noq_proto::congestion::CubicConfig::default();
-    cubic.initial_window(256 * 1024);
-    // Each path kept alive each second, given up after 3 s of silence (the station's mesh addon: PATH_KEEP_ALIVE,
-    // PATH_IDLE): the connection goes on through another relay meanwhile.
-    QuicTransportConfig::builder()
-        .congestion_controller_factory(Arc::new(cubic))
+/// BBRv3 is the default with `loss_thresh(0.30)` + `gate_lower_bounds_on_loss_thresh(true)` so cross-border random
+/// packet loss does not collapse cwnd; "cubic" remains selectable for rollback.
+fn transport(congestion: &str) -> Result<QuicTransportConfig, JsValue> {
+    let controller: Arc<dyn noq_proto::congestion::ControllerFactory + Send + Sync> = match congestion {
+        "cubic" => {
+            let mut config = noq_proto::congestion::CubicConfig::default();
+            config.initial_window(256 * 1024);
+            Arc::new(config)
+        }
+        "bbr" => {
+            let mut config = noq_proto::congestion::Bbr3Config::default();
+            config
+                .initial_window(256 * 1024)
+                .loss_thresh(0.30)
+                .gate_lower_bounds_on_loss_thresh(true);
+            Arc::new(config)
+        }
+        _ => return Err(failed("congestion: expected cubic or bbr")),
+    };
+    // Each path kept alive each second, given up after 6 s of silence (matching PATH_IDLE on native/station;
+    // `selection.rs` STALE_PATH_MS = 3 s switches faster whenever a backup path is alive while 6 s tolerates brief
+    // cross-border jitter on a sole path).
+    Ok(QuicTransportConfig::builder()
+        .congestion_controller_factory(controller)
         .stream_receive_window(iroh::endpoint::VarInt::from_u32(4 * 1024 * 1024))
         .default_path_keep_alive_interval(std::time::Duration::from_secs(1))
-        .default_path_max_idle_timeout(std::time::Duration::from_secs(3))
+        .default_path_max_idle_timeout(std::time::Duration::from_secs(6))
         // A link kept 10 minutes in silence, as the station's (its CONNECTION_IDLE_MS): a phone's browser freezes a tab
         // in the background.
         .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10 * 60_000).into()))
-        .build()
+        .build())
 }
 
 /// An endpoint with the device's key on still.fail's relays (none: relays off).
@@ -85,10 +109,12 @@ pub fn bind(options: JsValue) -> Promise {
         let bytes: [u8; 32] = options.secret_key.as_slice().try_into().map_err(|_| failed("the key is not 32 bytes"))?;
         let relays: Vec<RelayUrl> = options.relay_urls.iter().map(|u| relay_url(u)).collect::<Result<_, _>>()?;
         let entries: Vec<(RelayUrl, RelayUrl)> = options.relay_entries.iter().map(|e| Ok((relay_url(&e.entry)?, relay_url(&e.relay)?))).collect::<Result<_, JsValue>>()?;
-        let relay_map = iroh::RelayMap::from_iter(relays.iter().map(|relay| {
-            iroh::RelayConfig::from(relay.clone()).with_entries(entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()))
-        }));
+        let relay_token = options.relay_token.filter(|t| !t.is_empty());
+        let relay_map = iroh::RelayMap::from_iter(relays.iter().map(|relay| relay_config(relay, &entries, relay_token.as_deref())));
         let mesh = Arc::new(mesh::Scopes::default());
+        // (its mesh scopes' endpoints carry its relay token too, handed on to their own keys)
+        mesh.set_relay_token(&SecretKey::from_bytes(&bytes), relay_token.clone()).await;
+        let transport_config = transport(options.congestion.as_deref().unwrap_or("bbr"))?;
         let mut builder = IrohEndpoint::builder(Minimal)
             .add_custom_transport(mesh.hub.clone())
             .path_selector(Arc::new(mesh_transport::selection::Selector::new(mesh.hub.clone())))
@@ -96,14 +122,14 @@ pub fn bind(options: JsValue) -> Promise {
             .relay_mode(if relays.is_empty() { RelayMode::Disabled } else { RelayMode::Custom(relay_map) })
             .home_on_every_relay()
             .net_report_config(iroh::NetReportConfig::minimal())
-            .transport_config(transport());
+            .transport_config(transport_config);
         if let Some(urls) = options.relay_allowlist {
             let mut allowlist: Vec<RelayUrl> = urls.iter().map(|u| relay_url(u)).collect::<Result<_, _>>()?;
             allowlist.extend(entries.iter().flat_map(|(entry, relay)| [entry.clone(), relay.clone()]));
             builder = builder.relay_allowlist(allowlist);
         }
         let endpoint = builder.bind().await.map_err(failed)?;
-        Ok(Endpoint { inner: endpoint, mesh, entries: Rc::new(Mutex::new(entries)) }.into())
+        Ok(Endpoint { inner: endpoint, mesh, entries: Rc::new(Mutex::new(entries)), relay_token: Rc::new(std::cell::RefCell::new(relay_token)) }.into())
     })
 }
 
@@ -131,6 +157,17 @@ pub struct Endpoint {
     inner: IrohEndpoint,
     mesh: Arc<mesh::Scopes>,
     entries: Rc<Mutex<Vec<(RelayUrl, RelayUrl)>>>,
+    /// The latest relay token (bound with, or brought by `insertRelay`): every relay inserted carries it.
+    relay_token: Rc<std::cell::RefCell<Option<String>>>,
+}
+
+/// A relay's config: its forwarding entrances among `entries` and, when there is one, the device's relay token.
+fn relay_config(relay: &RelayUrl, entries: &[(RelayUrl, RelayUrl)], token: Option<&str>) -> iroh::RelayConfig {
+    let config = iroh::RelayConfig::from(relay.clone()).with_entries(entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()));
+    match token {
+        Some(token) => config.with_auth_token(token),
+        None => config,
+    }
 }
 
 #[derive(Serialize)]
@@ -254,16 +291,24 @@ impl Endpoint {
         })
     }
 
-    /// Insert a relay with its latest forwarding entrances.
+    /// Insert a relay with its latest forwarding entrances and relay token; a `token` given is the endpoint's from now
+    /// on, for every relay inserted after it too.
     #[wasm_bindgen(js_name = insertRelay)]
-    pub fn insert_relay(&self, url: String) -> Promise {
+    pub fn insert_relay(&self, url: String, token: Option<String>) -> Promise {
         let endpoint = self.inner.clone();
         let entries = self.entries.clone();
+        let mesh = self.mesh.clone();
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            *self.relay_token.borrow_mut() = Some(token);
+        }
+        let token = self.relay_token.borrow().clone();
         future_to_promise(async move {
             let relay = relay_url(&url)?;
             let entries = entries.lock().await;
-            let config = iroh::RelayConfig::from(relay.clone()).with_entries(entries.iter().filter(|(_, target)| target == &relay).map(|(entry, _)| entry.clone()));
+            let config = relay_config(&relay, &entries, token.as_deref());
             endpoint.insert_relay(relay, Arc::new(config)).await;
+            drop(entries);
+            mesh.set_relay_token(endpoint.secret_key(), token).await;
             Ok(JsValue::UNDEFINED)
         })
     }
@@ -278,12 +323,13 @@ impl Endpoint {
         })
     }
 
-    /// The network changed: its relay connection looked at anew.
+    /// The network changed or the UI woke: its relay connections looked at anew.
     #[wasm_bindgen(js_name = networkChange)]
-    pub fn network_change(&self) -> Promise {
+    pub fn network_change(&self, reconnect_relays: Option<bool>) -> Promise {
         let endpoint = self.inner.clone();
+        let reconnect_relays = reconnect_relays.unwrap_or(false);
         future_to_promise(async move {
-            endpoint.network_change().await;
+            endpoint.wake(reconnect_relays).await;
             Ok(JsValue::UNDEFINED)
         })
     }
@@ -531,5 +577,22 @@ impl Stream {
             }
             Ok(JsValue::UNDEFINED)
         })
+    }
+}
+
+#[cfg(test)]
+mod relay_token_tests {
+    use super::*;
+
+    #[test]
+    fn relay_config_carries_token_and_its_entrances() {
+        let relay: RelayUrl = "https://r1.invalid/".parse().unwrap();
+        let other: RelayUrl = "https://r2.invalid/".parse().unwrap();
+        let entry: RelayUrl = "https://entry.invalid/".parse().unwrap();
+        let entries = vec![(entry.clone(), relay.clone()), ("https://e2.invalid/".parse().unwrap(), other)];
+        let config = relay_config(&relay, &entries, Some("tok"));
+        assert_eq!(config.auth_token.as_deref(), Some("tok"));
+        assert_eq!(config.entries, vec![entry]);
+        assert_eq!(relay_config(&relay, &entries, None).auth_token, None);
     }
 }

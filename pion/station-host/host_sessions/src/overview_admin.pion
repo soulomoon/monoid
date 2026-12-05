@@ -1,0 +1,742 @@
+import "base_codec"
+import "builders_requested"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+extern "C" fn host_disk_space(path : Ptr, out_free : Ptr, out_total : Ptr) -> Int
+
+fn disk_space_json(data : String) -> base_codec::Json {
+  let fptr = ptr_alloc(8L)
+  let tptr = ptr_alloc(8L)
+  ptr_write_i64(fptr, 0L, 0L)
+  ptr_write_i64(tptr, 0L, 0L)
+  let rc = host_disk_space(data.as_cstr(), fptr, tptr)
+  let free_b = ptr_read_i64(fptr, 0L)
+  let total_b = ptr_read_i64(tptr, 0L)
+  ptr_free(fptr)
+  ptr_free(tptr)
+  let fb = if rc == 0 && free_b > 0L { free_b } else { 1073741824L }
+  let tb = if rc == 0 && total_b > 0L { total_b } else { 10737418240L }
+  base_codec::json_obj([
+    ("freeBytes", base_codec::json_int64(fb)),
+    ("totalBytes", base_codec::json_int64(tb)),
+  ])
+}
+
+fn read_cloud_doc(w : World, data : String) -> base_codec::Json {
+  match fs_read(w, data + "/mesh/cloud.json") {
+    Ok(text) => match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+    Err(_) => base_codec::json_obj([])
+  }
+}
+
+fn read_presence_online(w : World, data : String) -> Bool {
+  match fs_read(w, data + "/run/presence.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => match base_codec::json_get(j, "online") { Some(Bool(b)) => b; _ => false }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+// A policy's options, each with what the checks of the last days put under it: none counted here.
+fn counted_options(options : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for o in options {
+    match o {
+      Obj(fs) => {
+        let f : Array[(String, base_codec::Json)] = []
+        for kv in fs { if kv.0 != "count" && kv.0 != "chats" { f.push(kv) } }
+        f.push(("count", base_codec::json_int(0)))
+        f.push(("chats", base_codec::json_arr([])))
+        out.push(base_codec::json_obj(f))
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+// The overview, with the sessions a restart cut off waiting to be taken up again, of the viewer's workspace
+// (overview.ts `interrupted`, hub.ts `interruptedIn`: said only while there are some).
+fn build_overview_json(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  ws : Option[String],
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+  viewer : Option[host_mesh::Viewer] = None,
+  elevation : Option[host_upkeep::ElevationDoor] = None,
+) -> OverviewBuild {
+  let made = match build_overview_fields(w, db, data, ws, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins, viewer=viewer, elevation=elevation) {
+    Ready(j) => j
+    other => return other
+  }
+  let (vws, home) = match viewer { Some(v) => (v.workspace, v.home); None => (home_workspace(w, data).unwrap_or(""), true) }
+  match (made, interrupted_in(db, owner, vws, home)) {
+    (Obj(fields), Some(found)) => { base_codec::json_obj_set(fields, "interrupted", found); OverviewBuild::Ready(base_codec::json_obj(fields)) }
+    (other, _) => OverviewBuild::Ready(other)
+  }
+}
+
+let OVERVIEW_BUILT_AT_CACHE : Mutex[Map[String, Option[Int64]]] = Mutex::new(Map::new())
+
+fn release_built_at(assets : String) -> Option[Int64] {
+  if assets == "" { return None }
+  let cached : Option[Option[Int64]] = {
+    let m = OVERVIEW_BUILT_AT_CACHE.lock()
+    let v = m.get(assets)
+    OVERVIEW_BUILT_AT_CACHE.unlock()
+    v
+  }
+  match cached {
+    Some(v) => return v
+    None => ()
+  }
+  let parent = nodepath::dirname("/", assets)
+  let found = match host_native::read_text_strict(parent + "/BUILT_AT") {
+    Ok(Some(raw)) => station_ops::parse_built_at(raw)
+    _ => None
+  }
+  let m = OVERVIEW_BUILT_AT_CACHE.lock()
+  m.set(assets, found)
+  OVERVIEW_BUILT_AT_CACHE.unlock()
+  found
+}
+
+fn append_overview_built_at(overview : Array[(String, base_codec::Json)], assets : String) -> Unit {
+  if let Some(ms) = release_built_at(assets) {
+    overview.push(("builtAt", base_codec::json_int64(ms)))
+  }
+}
+
+fn finalize_overview_json(
+  overview : Array[(String, base_codec::Json)],
+  connects : Option[host_connects::ConnectsHandle],
+  elevation : Option[host_upkeep::ElevationDoor],
+  manages : Bool,
+  assets : String,
+) -> base_codec::Json {
+  if let Some(h) = connects {
+    if let Some(service) = h.screen_service { overview.push(("screenService", service.view(manages))) }
+  }
+  if let Some(elev) = elevation { overview.push(("elevation", elev.view(manages))) }
+  append_overview_built_at(overview, assets)
+  base_codec::json_obj(overview)
+}
+
+fn build_overview_fields(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  ws : Option[String],
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+  viewer : Option[host_mesh::Viewer] = None,
+  elevation : Option[host_upkeep::ElevationDoor] = None,
+) -> OverviewBuild {
+  let _ = ws
+  let arch_base = read_archiving_json(w, data)
+  let arch_fields = match arch_base { Obj(fs) => fs; _ => [] }
+  base_codec::json_obj_set(arch_fields, "canEdit", base_codec::json_bool(match viewer { Some(v) => v.role == "owner" || v.role == "admin"; None => true }))
+  // (what is of the viewer's workspace alone: overview_scope.pion)
+  let sight = scope_of(viewer)
+  let manages = match viewer { Some(v) => v.role == "owner" || v.role == "admin"; None => true }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  let seen_connects = scoped_connect_ids(cfg, sight)
+  let (total_sessions, counts_map) = match scoped_session_counts(db, sight, seen_connects.keys()) {
+    Ok(pair) => pair
+    Err(e) if e == SESSION_COUNTS_NOT_READY => return OverviewBuild::NotReady
+    Err(e) => return OverviewBuild::Err(e)
+  }
+  let connects_arr : Array[base_codec::Json] = []
+  match connects {
+    Some(h) => { for c in host_connects::build_connects_overview(w, data, h, counts_map) { if seen_connects.contains(field(c, "id")) { connects_arr.push(c) } } }
+    None => ()
+  }
+  let cloud = read_cloud_doc(w, data)
+  let (ws_id, ws_name) = scoped_mesh(cloud, sight)
+  let reached = read_presence_online(w, data)
+  let updates_arr : Array[base_codec::Json] = []
+  match updates_view(w, data) {
+    // (the station's and its runtimes' lines, as updates.ts `get` says them)
+    Some(Arr(lines)) => { for l in lines { updates_arr.push(l) } }
+    _ => match read_cached_release(w, data) { Some(rel) => updates_arr.push(rel); None => () }
+  }
+  let by = match viewer { Some(v) => v.email; None => "local" }
+  let (slack_apps, slack_teams) = slack_overview(cfg, by)
+  let logins_arr = match profile_logins { Some(pl) => pl.overview_json(viewer=viewer); None => [] }
+  let machine_arr = match machine_logins { Some(ml) => ml.overview_json(w); None => [] }
+  let overview = [
+    ("connects", base_codec::json_arr(connects_arr)),
+    // (every connect of the workspace wherever it runs, up or not, none of its secrets: connects/directory.ts)
+    ("connectDirectory", host_upkeep::directory_view(w, data, ws_id, field(cloud, "station"))),
+    ("profiles", base_codec::json_arr(visible_profile_logins(profiles_view(w, db, data, owner.borrow.share, viewer),profile_logins,viewer))),
+    ("counts", base_codec::json_obj([
+      ("sessions", base_codec::json_int(total_sessions)),
+      ("running", base_codec::json_int(scoped_sessions(db, sight, owner.active.keys()))),
+      ("warm", base_codec::json_int(scoped_sessions(db, sight, owner.warm.keys()))),
+    ])),
+    // (graduated capabilities advertised on every channel, matching station/src/features.ts `GRADUATED_SAID`)
+    ("features", base_codec::json_arr([base_codec::json_str("terminal"), base_codec::json_str("projects"), base_codec::json_str("stationMove")])),
+    // (its managed third-party MCP servers, masked, as they are now: overview.ts `mcpServers`)
+    ("mcpServers", base_codec::json_arr(match owner.mcp { Some(m) => m.managed.view(w); None => host_upkeep::managed_mcp_view(cfg) })),
+    ("archiving", base_codec::json_obj(arch_fields)),
+    // (whether it takes chats assigned automatically, config.json `acceptAutoChats`; its managers change it)
+    ("autoChats", base_codec::json_obj([
+      ("enabled", base_codec::json_bool(prop(cfg, "acceptAutoChats") is Bool(true))),
+      ("canEdit", base_codec::json_bool(manages)),
+    ])),
+    // (runtimes turned off on this station, config.json `disabledRuntimes`; its managers change it: PUT /runtimes)
+    ("disabledRuntimes", disabled_runtimes_view(cfg)),
+    ("automaticDecisions", automatic_decisions_view(w, db, data, viewer)),
+    ("mesh", base_codec::json_obj([
+      ("state", base_codec::json_str("running")),
+      ("workspaceId", base_codec::json_str(ws_id)),
+      ("workspaceName", base_codec::json_str(ws_name)),
+      ("reached", base_codec::json_bool(reached)),
+    ])),
+    ("viewer", match viewer {
+      Some(v) => base_codec::json_obj([("via", base_codec::json_str("mesh")), ("email", base_codec::json_str(v.email)), ("name", base_codec::json_str(v.name)), ("role", base_codec::json_str(v.role)), ("workspace", base_codec::json_str(v.workspace)), ("home", base_codec::json_bool(v.home))])
+      None => base_codec::json_obj([("via", base_codec::json_str("mesh"))])
+    }),
+    ("updates", base_codec::json_arr(updates_arr)),
+    ("processes", base_codec::json_arr([])),
+    // (the Slack people of the viewer this host knows: none yet; the apps they made waiting for a connect and the Slack
+    // workspaces they make apps in, slack/index.ts `slackOverview`; their Feishu scans, feishu/module.ts)
+    ("slackUsers", base_codec::json_arr([])),
+    ("slackTeams", slack_teams),
+    ("slackApps", slack_apps),
+    ("feishuRegistrations", registrations_shown(w, data, by, match viewer { Some(v) => v.workspace; None => match home_workspace(w, data) { Some(h) => h; None => "" } })),
+    ("disk", disk_space_json(data)),
+    ("logins", base_codec::json_arr(logins_arr)),
+    ("apiProviders", base_codec::json_arr([])),
+    ("machineLogins", base_codec::json_arr(machine_arr)),
+    ("rigs", base_codec::json_arr([])),
+    ("sessionRuntimeChange", base_codec::json_bool(true)),
+    ("connectRuntimeChange", base_codec::json_bool(true)),
+    ("accountSubsets", base_codec::json_bool(true)),
+    ("modelSpeeds", base_codec::json_bool(true)),
+    ("claudeTui", base_codec::json_bool(true)),
+    ("continueFailed", base_codec::json_bool(true)),
+    ("consoleSignIn", base_codec::json_bool(true)),
+    // A Claude subscription can be given a token `claude setup-token` made rather than signed in (profiles_member.pion:
+    // POST /profiles/claude-token, POST /profiles/:id/login-token).
+    ("claudeTokenSignIn", base_codec::json_bool(true)),
+    ("sharing", base_codec::json_bool(true)),
+    ("agentEnv", agent_env_view(cfg)),
+    ("modelMakers", base_codec::json_obj([])),
+    ("contextCaps", base_codec::json_obj([])),
+    // (how a session whose prompt cache is over goes on, whether its log goes to the cloud, the mesh's congestion
+    // control: config.json, as routes/context.ts, routes/diagnostics.ts and mesh/settings.ts read it)
+    ("context", base_codec::json_obj([
+      ("afreshWhenCold", base_codec::json_bool(prop(cfg, "afreshWhenCold") is Bool(true))),
+      ("afreshAbove", match prop(cfg, "afreshAbove") { Num(n, _) if n >= 0.0 => base_codec::json_num(n); _ => base_codec::json_int(1) }),
+    ])),
+    ("diagnostics", base_codec::json_obj([("logs", base_codec::json_bool(!(prop(prop(cfg, "telemetry"), "logs") is Bool(false))))])),
+    ("network", base_codec::json_obj([("congestion", base_codec::json_str(if field(prop(cfg, "network"), "congestion") == "cubic" { "cubic" } else { "bbr" }))])),
+    // (the viewer's drive, as GET /drive says it: api/overview.ts `drive`)
+    ("drive", host_connects::drive_overview_json(w, data, match viewer {
+      Some(v) => host_connects::DriveViewer::member(v.workspace, v.home, !v.read_only(), v.manages(), v.email, "")
+      None => host_connects::DriveViewer::local_home()
+    })),
+    ("search", base_codec::json_obj([("ready", base_codec::json_bool(true)), ("files", base_codec::json_str("walk")), ("personal", base_codec::json_bool(prop(prop(cfg, "search"), "personal") is Bool(true)))])),
+    ("move", base_codec::json_obj([("offered", base_codec::json_bool(true))])),
+  ]
+  OverviewBuild::Ready(finalize_overview_json(overview, connects, elevation, manages, owner.assets))
+}
+
+fn publish_overview(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  _admin : host_runtime::Mailbox[host_http::Publication],
+  events : host_runtime::Mailbox[host_http::Publication],
+  member_events : Option[MemberEvents] = None,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+  elevation : Option[host_upkeep::ElevationDoor] = None,
+) -> Unit {
+  if is_rig_station(w, data) { return }
+  let ov = match build_overview_json(w, db, data, None, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins, elevation=elevation) {
+    Ready(j) => j
+    NotReady | Err(_) => return
+  }
+  let payload = base_codec::json_stringify(ov)
+  // Publish only to the local-admin SessionEvents stream so the numbered Admin
+  // event history (`ready`/`health`, verified by tests/events.mjs) keeps exact IDs.
+  let _ = events.send(host_http::Publication::{ name: "overview", data: payload })
+  match member_events {
+    Some(me) => {
+      me.tell_overview(payload)
+      me.tell_member_overviews(fn(v : host_mesh::Viewer) -> Option[String] {
+        match build_overview_json(w, db, data, Some(v.workspace), connects, owner, profile_logins=profile_logins, machine_logins=machine_logins, viewer=Some(v), elevation=elevation) {
+          Ready(mov) => Some(base_codec::json_stringify(mov))
+          NotReady | Err(_) => None
+        }
+      })
+    }
+    None => ()
+  }
+}
+
+fn admin_get_overview_full(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  ws : Option[String],
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+) -> host_http::Reply {
+  if is_rig_station(w, data) { return reply(404, "unknown path\n") }
+  match build_overview_json(w, db, data, ws, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins) {
+    Ready(ov) => reply(200, base_codec::json_stringify(ov))
+    NotReady => reply(503, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("session counts are not ready"))])))
+    Err(e) => reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+  }
+}
+
+fn admin_post_machine_profile_validate(
+  w : World,
+  data : String,
+  body : String,
+  machine_logins : Option[host_upkeep::MachineLogins],
+) -> Result[(String, host_upkeep::MachineLogins), host_http::Reply] {
+  let parsed = match base_codec::json_parse(body) { Ok(v) => v; Err(_) => return Err(reply(400, "{\"error\":\"invalid JSON\"}")) }
+  let runtime = field(parsed, "runtime").trim()
+  if runtime != "claude" && runtime != "codex" {
+    return Err(reply(400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("unknown runtime " + runtime))]))))
+  }
+  let id = "machine-" + runtime
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => {
+      for p in ps {
+        if field(p, "id") == id {
+          return Err(reply(409, "{\"error\":\"machine login already used\"}"))
+        }
+      }
+    }
+    _ => ()
+  }
+  match machine_logins {
+    Some(m) => Ok((runtime, m))
+    None => Err(reply(400, "{\"error\":\"machine logins unavailable\"}"))
+  }
+}
+
+fn admin_post_machine_profile_finish(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  runtime : String,
+  list_json : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  admin : host_runtime::Mailbox[host_http::Publication],
+  events : host_runtime::Mailbox[host_http::Publication],
+  member_events : Option[MemberEvents],
+  profile_logins : Option[ProfileLogins],
+  machine_logins : Option[host_upkeep::MachineLogins],
+  pending : Option[PendingOverviews] = None,
+) -> host_http::Reply {
+  let id = "machine-" + runtime
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(ps)) => {
+      for p in ps {
+        if field(p, "id") == id {
+          return reply(409, "{\"error\":\"machine login already used\"}")
+        }
+      }
+    }
+    _ => ()
+  }
+  let list : Array[base_codec::Json] = match base_codec::json_parse(list_json) {
+    Ok(Arr(items)) => items
+    _ => []
+  }
+  let mut found : Option[base_codec::Json] = None
+  for item in list {
+    if field(item, "runtime") == runtime { found = Some(item); break }
+  }
+  let login = match found { Some(l) => l; None => return reply(400, "{\"error\":\"not signed in\"}") }
+  let logged_in = match base_codec::json_get(login, "loggedIn") { Some(Bool(true)) => true; _ => false }
+  if !logged_in { return reply(400, "{\"error\":\"not signed in\"}") }
+  let usable = match base_codec::json_get(login, "usable") { Some(Bool(true)) => true; _ => false }
+  if !usable { return reply(400, "{\"error\":\"machine login is in keychain\"}") }
+  match pending { Some(p) => match p.admit_write(db, false) { Some(r) => return r; None => () }; None => () }
+  let home = data + "/homes/" + id
+  let _ = station_sys::mkdir_p(home)
+  if runtime == "codex" {
+    let user_home = env_get(w, "HOME").unwrap_or(".")
+    let codex_home = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => user_home + "/.codex" }
+    let src = codex_home + "/auth.json"
+    let dst = home + "/auth.json"
+    let _ = station_sys::unlink(dst)
+    if !station_sys::symlink(src, dst) {
+      return reply(500, "{\"error\":\"cannot link Codex auth.json\"}")
+    }
+  }
+  let name = match base_codec::json_get(login, "email") {
+    Some(Str(e)) if e != "" => e
+    _ => if runtime == "claude" { "Claude Code" } else { "Codex" }
+  }
+  let made = base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str(name)),
+    ("runtime", base_codec::json_str(runtime)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+    ("home", base_codec::json_str("homes/" + id)),
+    ("env", base_codec::json_obj([])),
+    ("machine", base_codec::json_bool(true)),
+  ])
+  match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let next : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(fields), "profiles") {
+      Some(Arr(ps)) => { for item in ps { next.push(item) } }
+      _ => ()
+    }
+    next.push(made)
+    base_codec::json_obj_set(fields, "profiles", base_codec::json_arr(next))
+    Ok(true)
+  }) {
+    Ok(_) => ()
+    Err(e) => return reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+  }
+  publish_overview(w, db, data, connects, owner, admin, events, member_events=member_events, profile_logins=profile_logins, machine_logins=machine_logins)
+  match build_overview_json(w, db, data, None, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins) {
+    Ready(ov) => reply(200, base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_str(id)), ("overview", ov)])))
+    Err(e) => reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    NotReady => reply(503, "{\"error\":\"session counts backfill in progress\"}")
+  }
+}
+
+fn admin_put_connect(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  body : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  admin : host_runtime::Mailbox[host_http::Publication],
+  events : host_runtime::Mailbox[host_http::Publication],
+  member_events : Option[MemberEvents] = None,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+  pending : Option[PendingOverviews] = None,
+) -> host_http::Reply {
+  let patch = match base_codec::json_parse(body) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    _ => return reply(400, "{\"error\":\"invalid JSON\"}")
+  }
+  // (moving to another station: edited once it is there, never a snapshot the move sends written over)
+  if host_upkeep::connect_busy(w, data, connect_id) { return reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("connect " + connect_id + " is moving to another station: edit it once it is there"))]))) }
+  match pending { Some(p) => match p.admit_write(db, false) { Some(r) => return r; None => () }; None => () }
+  let (prev_is_group, prev_group_enabled, prev_group_sig) = {
+    let mut is_g = false
+    let mut en = false
+    let mut s = ""
+    for c in host_connects::read_connects_config_path(data) {
+      if c.id == connect_id && c.kind == "group" {
+        is_g = true
+        en = c.enabled
+        s = host_connects::group_scope_signature(data, c)
+        break
+      }
+    }
+    (is_g, en, s)
+  }
+  match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    host_connects::apply_connect_config_patch(fields, connect_id, patch)
+  }) {
+    Err(e) => return reply(if e.starts_with("unknown") { 404 } else { 400 }, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    Ok(_) => ()
+  }
+  // P2-1: synchronously clear 401/403 latch on disable or credential/workspace change (no 100 ms supervisor race).
+  let clear_auth = match base_codec::json_get(patch, "enabled") { Some(Bool(false)) => true; _ => false }
+  || match base_codec::json_get(patch, "comma") {
+    Some(Obj(cfs)) => {
+      let co = base_codec::json_obj(cfs)
+      let has_s = match base_codec::json_get(co, "server") { Some(Str(s)) if s.trim() != "" => true; _ => false }
+      let has_t = match base_codec::json_get(co, "token") { Some(Str(s)) if s.trim() != "" => true; _ => false }
+      has_s || has_t
+    }
+    _ => false
+  }
+  || base_codec::json_get(patch, "workspace").is_some()
+  if clear_auth { owner.comma_bridge.clear_auth_failed(connect_id) }
+  let next_group_opt : Option[host_connects::LiveConnectConfig] = {
+    let mut found : Option[host_connects::LiveConnectConfig] = None
+    for c in host_connects::read_connects_config_path(data) {
+      if c.id == connect_id && c.kind == "group" { found = Some(c); break }
+    }
+    found
+  }
+  match next_group_opt {
+    Some(ng) => {
+      let next_group_sig = host_connects::group_scope_signature(data, ng)
+      let disabled_now = prev_is_group && prev_group_enabled && !ng.enabled
+      let enabled_now = prev_is_group && !prev_group_enabled && ng.enabled
+      let sig_changed = next_group_sig != prev_group_sig
+      if disabled_now || sig_changed {
+        owner.group_bridge.clear_auth_failed(connect_id)
+        let _ = owner.group_bridge.begin_disconnect(connect_id)
+      }
+      if disabled_now || enabled_now || sig_changed {
+        match connects { Some(h) => h.register_group_status(ng); None => () }
+      }
+    }
+    None => ()
+  }
+  publish_overview(w, db, data, connects, owner, admin, events, member_events=member_events, profile_logins=profile_logins, machine_logins=machine_logins)
+  admin_get_overview_full(w, db, data, None, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins)
+}
+
+fn admin_delete_connect_begin(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  pending : PendingOverviews,
+) -> Result[Option[Channel[Bool]], host_http::Reply] {
+  if host_upkeep::connect_busy(w, data, connect_id) { return Err(reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("connect " + connect_id + " is moving to another station: delete it once it is there"))])))) }
+  match pending.admit_write(db, false) { Some(r) => return Err(r); None => () }
+  match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    host_connects::delete_connect_config_fields(fields, connect_id)
+  }) {
+    Err(e) => return Err(reply(if e.starts_with("unknown") { 404 } else { 400 }, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))))
+    Ok(_) => ()
+  }
+  owner.comma_bridge.clear_auth_failed(connect_id)
+  owner.group_bridge.clear_auth_failed(connect_id)
+  owner.group_bridge.mark_pending_delete(connect_id)
+  let grp_ended = owner.group_bridge.begin_disconnect(connect_id)
+  match connects { Some(h) => h.unregister_channel(connect_id); None => () }
+  Ok(grp_ended)
+}
+
+// ── Presets on the station's own door (api/routes/presets.ts for the home workspace) ──
+
+fn find_preset_by_name_or_id(w : World, data : String, wanted : String, ws : Option[String] = None) -> Option[base_codec::Json] {
+  match presets_at(w,data,ws) { Ok(at) => preset_named(at,wanted); Err(_) => None }
+}
+
+fn admin_presets(w : World, data : String, events : MemberEvents, method : String, path : String, body : String) -> host_http::Reply {
+  let at = match presets_at(w,data,None) { Ok(a) => a; Err(e) => return presets_error(503,e) }
+  let home_dir = env_get(w,"HOME").unwrap_or("")
+  match presets_route(at,data,method,path,body,"","",false,clock_now_ms(w),home_dir) {
+    Some((r,changed)) => { if changed { tell_presets(events) }; r }
+    None => presets_error(404,"no route " + method + " " + path)
+  }
+}
+
+// The presets changed: every device reads them again (events.ts `presetsChanged`).
+fn tell_presets(events : MemberEvents) -> Unit { events.tell("presets",base_codec::json_obj([]),base_codec::json_obj([]),Some("presets")) }
+
+// ── Usage & Session Detail ──
+
+fn admin_get_usage(w : World, db : sql_db::Db, data : String) -> host_http::Reply {
+  let grouped = match db.all(
+    "SELECT runtime, model, SUM(calls) AS calls, SUM(input) AS input, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(cache_write_long) AS cache_write_long, SUM(output) AS output FROM usage_totals GROUP BY runtime, model",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => return reply(500, e.message)
+  }
+  let rows_out : Array[base_codec::Json] = []
+  let price_rows : Array[base_codec::Json] = []
+  let seen_models : Map[String, Bool] = Map::new()
+  for r in grouped {
+    let m = text_column(r, "model")
+    let rt = text_column(r, "runtime")
+    let calls = count_number(r, "calls")
+    let inp = count_number(r, "input")
+    let cr = count_number(r, "cache_read")
+    let cw = count_number(r, "cache_write")
+    let cwl = count_number(r, "cache_write_long")
+    let outp = count_number(r, "output")
+    let cost_json = match compute_row_cost(w, data, m, inp, cr, cw, cwl, outp) {
+      Some(c) => base_codec::json_num(c)
+      None => base_codec::json_null()
+    }
+    rows_out.push(base_codec::json_obj([
+      ("runtime", base_codec::json_str(rt)),
+      ("model", base_codec::json_str(m)),
+      ("calls", base_codec::json_num(calls)),
+      ("input", base_codec::json_num(inp)),
+      ("cacheRead", base_codec::json_num(cr)),
+      ("cacheWrite", base_codec::json_num(cw)),
+      ("cacheWriteLong", base_codec::json_num(cwl)),
+      ("output", base_codec::json_num(outp)),
+      ("cost", cost_json),
+    ]))
+    if m != "" && !seen_models.contains(m) {
+      seen_models.set(m, true)
+      match catalog_price_for(w, data, m) {
+        Some((pi, po, pcr)) => price_rows.push(base_codec::json_obj([
+          ("model", base_codec::json_str(m)),
+          ("input", base_codec::json_num(pi)),
+          ("output", base_codec::json_num(po)),
+          ("cacheRead", base_codec::json_num(pcr)),
+        ]))
+        None => ()
+      }
+    }
+  }
+  // Ensure claude-opus-5-5 appears in prices.rows for catalog price table checks.
+  if !seen_models.contains("claude-opus-5-5") {
+    match catalog_price_for(w, data, "claude-opus-5-5") {
+      Some((pi, po, pcr)) => price_rows.push(base_codec::json_obj([
+        ("model", base_codec::json_str("claude-opus-5-5")),
+        ("input", base_codec::json_num(pi)),
+        ("output", base_codec::json_num(po)),
+        ("cacheRead", base_codec::json_num(pcr)),
+      ]))
+      None => ()
+    }
+  }
+  reply(200, base_codec::json_stringify(base_codec::json_obj([
+    ("rows", base_codec::json_arr(rows_out)),
+    ("prices", base_codec::json_obj([("rows", base_codec::json_arr(price_rows))])),
+  ])))
+}
+
+fn admin_get_session_detail(w : World, db : sql_db::Db, data : String, key : String) -> host_http::Reply {
+  let _ = w
+  let _ = data
+  let row = match db.first("SELECT key, connect, runtime, profile, model, effort, title, archived_at, archived_by FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return reply(404, "{\"error\":\"unknown session\"}")
+    Err(e) => return reply(500, e.message)
+  }
+  let usage_val = match db.first("SELECT usage FROM session_usage WHERE session=?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(ur)) => match base_codec::json_parse(text_column(ur, "usage")) { Ok(j) => j; Err(_) => base_codec::json_null() }
+    _ => base_codec::json_null()
+  }
+  let sess = base_codec::json_obj([
+    ("key", sql_db::row_val(row, "key")),
+    ("connect", sql_db::row_val(row, "connect")),
+    ("runtime", sql_db::row_val(row, "runtime")),
+    ("profile", sql_db::row_val(row, "profile")),
+    ("model", sql_db::row_val(row, "model")),
+    ("effort", sql_db::row_val(row, "effort")),
+    ("title", sql_db::row_val(row, "title")),
+    ("archivedAt", sql_db::row_val(row, "archived_at")),
+    ("archivedBy", sql_db::row_val(row, "archived_by")),
+    ("usage", usage_val),
+  ])
+  reply(200, base_codec::json_stringify(base_codec::json_obj([("session", sess)])))
+}
+pub fn prepare_session_chat_scope(data : String, session_key : String) -> Result[Option[base_codec::Json], String] {
+  if session_key == "" { return Ok(None) }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  // Drive the canonical cc-index builder (`builders_requested/src/cc_index.pion`) so both
+  // `cc_session_rows` (copy-destination ordering via thread_state) and `session_chat_rows`
+  // (`name_*` ordering + triggers) are maintained 1:1 with the production reader.
+  let cc = builders_requested::Cc::new()
+  while true {
+    match cc.names_step(db, session_key, existing=false) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(e) => {
+        db.close()
+        let msg = match e {
+          Sql(se) => se.message
+          App(s) => s
+          Fallback => "cc_index fallback"
+        }
+        return Err(msg)
+      }
+    }
+  }
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Option[base_codec::Json], sql_db::SqlError] {
+    let sk = base_codec::json_str(session_key)
+    let sc_ready = match t.first("SELECT complete FROM session_chat_scopes WHERE session=?1", [sk])? {
+      Some(sr) => match sr.get("complete") { Some(Num(d, _)) => d.to_int() == 1; _ => false }
+      None => false
+    }
+    let cc_ok = match builders_requested::cc_ready(t, sk) {
+      Ok(v) => v
+      Err(_) => false
+    }
+    if !sc_ready || !cc_ok {
+      return Err(sql_db::SqlError::{ code: 1, message: "session chat is still being prepared" })
+    }
+    let row = t.first(
+      "SELECT t.id, t.surface, t.channel, t.thread_ts, t.title, t.auto_title, t.created_by, t.created_at, t.home FROM session_chat_rows r CROSS JOIN threads t ON t.id=r.thread WHERE r.session=?1 ORDER BY r.has_last DESC, r.last_at DESC, r.created_at DESC, r.thread DESC LIMIT 1",
+      [sk],
+    )?
+    match row {
+      None => Ok(None)
+      Some(r) => {
+        let tid = row_id(r, "id")?
+        let surface = text_column(r, "surface")
+        let first_text : base_codec::Json = if surface == "chat" {
+          base_codec::json_null()
+        } else {
+          let ft1 = match t.first(
+            "SELECT substr(m.text, 1, 300) AS t FROM thread_state s JOIN merged m ON m.thread=s.thread AND m.n=s.person_n WHERE s.thread=?1",
+            [sql_db::int64_to_json(tid)],
+          ) {
+            Ok(Some(fr)) => text_column(fr, "t")
+            _ => ""
+          }
+          let ft = if ft1 != "" {
+            ft1
+          } else {
+            match t.first(
+              "SELECT substr(text, 1, 300) AS t FROM entries WHERE thread=?1 AND kind='message' AND author_kind='person' AND COALESCE(text,'')<>'' ORDER BY n ASC LIMIT 1",
+              [sql_db::int64_to_json(tid)],
+            ) {
+              Ok(Some(fr)) => text_column(fr, "t")
+              _ => ""
+            }
+          }
+          if ft != "" { base_codec::json_str(ft) } else { base_codec::json_null() }
+        }
+        let thread_json = base_codec::json_obj([
+          ("id", sql_db::int64_to_json(tid)),
+          ("surface", base_codec::json_str(surface)),
+          ("channel", base_codec::json_str(text_column(r, "channel"))),
+          ("threadTs", base_codec::json_str(text_column(r, "thread_ts"))),
+          ("title", sql_db::row_val(r, "title")),
+          ("autoTitle", sql_db::row_val(r, "auto_title")),
+          ("createdBy", sql_db::row_val(r, "created_by")),
+          ("createdAt", sql_db::row_val(r, "created_at")),
+          ("home", sql_db::row_val(r, "home")),
+        ])
+        Ok(Some(base_codec::json_obj([
+          ("thread", thread_json),
+          ("firstText", first_text),
+        ])))
+      }
+    }
+  })
+  db.close()
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}

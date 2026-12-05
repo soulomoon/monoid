@@ -1,6 +1,6 @@
 // The features not yet everyone's are one registry, the core's (client/core-ts/src/features.ts `FEATURES`): the app
 // keeps none of its own, reading what the core and the stations say, and the app's made-up core
-// (apps/mbui/src/sffixture/fixture.mbt `fixture_experimental_features`, `fixture_beta_features`) says the same
+// (pion/app/packages/sffixture `fixture_experimental_features`, `fixture_beta_features`) says the same
 // experimental ids in the same order with the same `betaOnly`, and the same beta ids of the device's own. Every id
 // is read where the product decides by it (not a switch nothing reads), each the way its kind is decided: a
 // station's (`station: true`) by the station's channel (`stationFeature`) and its overview (`station_feature`), the
@@ -19,8 +19,8 @@ const registry = FEATURES as Record<string, FeatureSpec>;
 const ids = Object.keys(registry);
 
 // 1. The made-up core's experimental features are the core's.
-const FIXTURE = "apps/mbui/src/sffixture/fixture.mbt";
-const block = /let fixture_experimental_features[^=]*=\s*\[([\s\S]*?)\n\]/.exec(read(FIXTURE));
+const FIXTURE = "pion/app/packages/sffixture/src/00_init_order.pion";
+const block = /let fixture_experimental_features[^=]*=\s*\[([\s\S]*?)\]\n/.exec(read(FIXTURE));
 if (block === null) faults.push(`${FIXTURE}: no fixture_experimental_features`);
 else {
   const app = [...block[1]!.matchAll(/\(\s*"([^"]+)"\s*,\s*(true|false)\s*\)/g)].map((m) => ({ id: m[1]!, betaOnly: m[2] === "true" }));
@@ -42,11 +42,12 @@ else {
   }
 }
 
-// The code the product is made of: TypeScript and MoonBit tracked, but tests, checks and the registries themselves.
-const SKIP = /(^|\/)test\/|_wbtest\.mbt$|_test\.mbt$|\.test\.ts$|(^|\/)scripts\/features-check\.ts$|^client\/core-ts\/src\/features\.ts$|^apps\/mbui\/src\/sffixture\/|\/pkg\.generated\.mbti$|^apps\/mbui\/src\/sfrealsize\/|^apps\/mbui\/src\/sfkept\/|^apps\/mbui\/src\/sfapptest\//;
-const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.ts", "*.mbt"], { cwd: root, encoding: "utf8" })
+// The code the product is made of: TypeScript, and the app's Pion (pion/app, pion/ui) tracked, but tests, checks and
+// the registries themselves.
+const SKIP = /(^|\/)test\/|_test\.pion$|\.test\.ts$|(^|\/)scripts\/features-check\.ts$|^client\/core-ts\/src\/features\.ts$|^pion\/app\/packages\/(sffixture|sfrealsize|sfkept|sfapptest)\//;
+const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.ts", "pion/app/*.pion", "pion/ui/*.pion"], { cwd: root, encoding: "utf8" })
   .split("\0")
-  .filter((f) => f !== "" && !f.startsWith("apps/mbui/deps/") && !f.includes("node_modules/") && !SKIP.test(f));
+  .filter((f) => f !== "" && !f.includes("node_modules/") && !SKIP.test(f));
 
 // 2. and 3. What asks for a feature by its id, and what it asks for.
 const ASK = /\b(featureEnabled|stationFeature|featureOnChannel|station_feature|feature_on|feature_from|experimental_on|set_experimental)\(([^"()]*?)"([^"]+)"/g;
@@ -73,7 +74,7 @@ for (const id of ids) {
 }
 
 // 4. Each experimental one's words in both catalogs, none of one gone.
-for (const lang of ["zh", "en"]) {
+for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
   const file = `client/i18n/catalog/${lang}/web-pages.json`;
   const words = JSON.parse(read(file)) as Record<string, string>;
   for (const id of ids.filter((i) => registry[i]!.stage === "experimental")) {

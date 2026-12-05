@@ -82,10 +82,42 @@ enum Files {
     value == 0 ? "granted" : value == 1 ? "denied" : "unknown"
   }
 
-  /// Whether this process may open what `grant` keeps: its own grant, or Full Disk Access.
+  /// Whether this process may open what `grant` keeps: its own grant, Full Disk Access, or a home folder macOS does not
+  /// protect on this boot (`homeFoldersOpen`).
   static func state(_ grant: FileGrant) -> String {
     if preflight("kTCCServiceSystemPolicyAllFiles") == 0 { return "granted" }
-    return word(preflight(grant.service))
+    let value = preflight(grant.service)
+    if value == 2, homeFoldersOpen, grant == .documents || grant == .desktop || grant == .downloads { return "granted" }
+    return word(value)
+  }
+
+  /// Booted with `amfi_get_out_of_my_way`, the Sandbox kext turns off its app protection policy ("disabling app
+  /// protection policy because amfi_get_out_of_my_way is set"): any process opens Documents, Desktop and Downloads
+  /// without macOS asking, and TCC answers "not asked" forever, as no prompt ever comes (a hosted macOS, a Mac with
+  /// AMFI off). Removable and network volumes were not seen open there, so they keep their grants.
+  static let homeFoldersOpen: Bool = appProtectionOff(bootArgs: bootArgs())
+
+  static func bootArgs() -> String {
+    var size = 0
+    guard sysctlbyname("kern.bootargs", nil, &size, nil, 0) == 0, size > 0 else { return "" }
+    var bytes = [CChar](repeating: 0, count: size)
+    guard sysctlbyname("kern.bootargs", &bytes, &size, nil, 0) == 0 else { return "" }
+    return String(cString: bytes)
+  }
+
+  /// Whether `bootArgs` sets `amfi_get_out_of_my_way` as XNU reads it (`PE_parse_boot_argn`): a bare name is 1, a value
+  /// is a number (decimal or 0x hex), and the last one given counts.
+  static func appProtectionOff(bootArgs: String) -> Bool {
+    var on = false
+    for word in bootArgs.split(whereSeparator: \.isWhitespace) {
+      let parts = word.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+      guard parts[0] == "amfi_get_out_of_my_way" else { continue }
+      guard parts.count == 2 else { on = true; continue }
+      let text = parts[1].lowercased()
+      let number = text.hasPrefix("0x") ? Int(text.dropFirst(2), radix: 16) : Int(text)
+      on = (number ?? 0) != 0
+    }
+    return on
   }
 
   /// Whether `grant` is granted in a `Files.grants()` dictionary (directly or via Full Disk Access).
@@ -589,6 +621,7 @@ enum Files {
       let current = accessState(for: grant, liveState: state, freshFiles: Status.fresh()?["files"] as? [String: String])
       if current == "denied" {
         DispatchQueue.main.async {
+          NSApp.yieldActivation(toApplicationWithBundleIdentifier: "com.apple.systempreferences")
           if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") { NSWorkspace.shared.open(url) }
         }
         return

@@ -1,0 +1,479 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_stateful"
+import "host_native"
+import "reader_data"
+import "readops_chats"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Parity tests for Track Test-Matrix-J (mb-reader-* chat/message/job readops):
+// - station/test/mb-reader-notices.test.ts
+// - station/test/mb-reader-open-jobs.test.ts
+// - station/test/mb-reader-outflow-chats.test.ts
+// - station/test/mb-reader-outflow.test.ts
+// - station/test/mb-reader-pages.test.ts
+// - station/test/mb-reader-search-chats.test.ts
+// - station/test/mb-reader-thread-list.test.ts
+
+fn mb_c_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  db
+}
+
+fn mb_c_tmp_dir(tag : String) -> String {
+  scratch("mb-reader-c-" + tag)
+}
+
+fn mb_c_write(path : String, body : String) -> Unit {
+  debug_assert(station_sys::write_file_atomic(path, body.to_bytes()), "write " + path)
+}
+
+fn mb_c_read(
+  db : sql_db::Db,
+  data : String,
+  op : String,
+  args : base_codec::Json,
+  lang : String,
+  names : Array[(String, String)] = [],
+  processes : Array[(String, String)] = [],
+  client_keys : Array[(String, String)] = [],
+) -> Result[String, (Int, String)] {
+  let ns : Array[base_codec::Json] = []
+  for pair in names { ns.push(base_codec::json_arr([base_codec::json_str(pair.0), base_codec::json_str(pair.1)])) }
+  let ps : Array[base_codec::Json] = []
+  for pair in processes { ps.push(base_codec::json_arr([base_codec::json_str(pair.0), base_codec::json_str(pair.1)])) }
+  let cks : Array[base_codec::Json] = []
+  for pair in client_keys { cks.push(base_codec::json_arr([base_codec::json_str(pair.0), base_codec::json_str(pair.1)])) }
+  let asked = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", args),
+    ("lang", base_codec::json_str(lang)),
+    ("names", base_codec::json_arr(ns)),
+    ("processes", base_codec::json_arr(ps)),
+    ("clientKeys", base_codec::json_arr(cks)),
+  ])
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), data, "/")
+  let mut got : Result[reader_data::ReadResult, readops_core::ReadError] = Err(readops_core::ReadError::App("not read"))
+  for _ in 0..<4 {
+    got = db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[reader_data::ReadResult, readops_core::ReadError] {
+      reader.answer_in_result(db, op, asked, readops_core::ReadSignals::new())
+    })
+    match got {
+      Err(readops_core::ReadError::Refused(503, m)) => {
+        if m.starts_with(readops_chats::LAST_MESSAGE_PENDING) {
+          let ids = match base_codec::json_parse(m.slice(readops_chats::LAST_MESSAGE_PENDING.length(), m.length())) {
+            Ok(Arr(xs)) => xs
+            _ => []
+          }
+          let arch = builders_stateful::Archive::new(db)
+          for id in ids {
+            match id {
+              Num(n, _) => {
+                let mut done = false
+                for _ in 0..<256 {
+                  match arch.step(n.to_int64(), limit=64) {
+                    Ok(true) => { done = true; break }
+                    Ok(false) => continue
+                    Err(e) => { got = Err(readops_core::ReadError::Refused(503, mb_b_step_err(e))); break }
+                  }
+                }
+                if !done { break }
+              }
+              _ => ()
+            }
+          }
+          continue
+        }
+        match bring_on(db, m) {
+          Ok(true) => continue
+          Ok(false) => break
+          Err(e) => { got = Err(readops_core::ReadError::Refused(503, e)); break }
+        }
+      }
+      _ => break
+    }
+  }
+  match got {
+    Ok(reader_data::ReadResult::PreSerialized(s)) => Ok(s)
+    Ok(reader_data::ReadResult::JsonVal(j)) => Ok(sql_db::stringify_json(j))
+    Err(readops_core::ReadError::Refused(code, msg)) => Err((code, msg))
+    Err(e) => Err((500, readops_core::read_error_message(e)))
+  }
+}
+
+fn mb_c_read_ok(
+  db : sql_db::Db,
+  data : String,
+  op : String,
+  args : base_codec::Json,
+  lang : String,
+  names : Array[(String, String)] = [],
+) -> String {
+  match mb_c_read(db, data, op, args, lang, names=names) {
+    Ok(s) => s
+    Err((code, msg)) => panic(op + " failed (" + code.to_string() + "): " + msg)
+  }
+}
+
+fn mb_c_repeat(s : String, n : Int) -> String {
+  let mut out = ""
+  for _ in 0..<n { out = out + s }
+  out
+}
+
+fn mb_c_session(db : sql_db::Db, key : String, connect : String, ws : Option[String], created_by : Option[String], title : Option[String], last_active : Int64) -> Unit {
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  let by_j = match created_by { Some(b) => base_codec::json_str(b); None => base_codec::json_null() }
+  let title_j = match title { Some(t) => base_codec::json_str(t); None => base_codec::json_null() }
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,?3,?4,'claude','cc','/w',?1,1,?5,?6)",
+    [base_codec::json_str(key), base_codec::json_str(connect), title_j, by_j, sql_db::int64_to_json(last_active), ws_j],
+  )
+}
+
+test "mb-reader-notices: turnNotices and saidNotices cover done/block/failed/muted/hidden/Slack/400-cap" {
+  let dir = mb_c_tmp_dir("notices")
+  mb_c_write(dir + "/config.json", "{\"connects\":[{\"id\":\"team\",\"slack\":{\"botName\":\"Helper\",\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}]}")
+  mb_c_write(dir + "/slack-names.json", "{\"u:T1:U1\":{\"person\":{\"name\":\"Una\",\"email\":\"Una@X\"}}}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = mb_c_db()
+
+  mb_c_session(db, "done", "ember", None, Some("p@x"), None, 100L)
+  mb_c_session(db, "card", "ember", None, Some("slack:team:U1"), None, 100L)
+  mb_c_session(db, "ask", "ember", None, Some("local"), None, 100L)
+  mb_c_session(db, "failed", "ember", None, Some("p@x"), None, 100L)
+  mb_c_session(db, "hidden", "ember", None, Some("p@x"), None, 100L)
+  mb_c_session(db, "talker", "ember", None, Some("p@x"), None, 100L)
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','done','Done chat','q@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'done','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','r@x','please',1000)", [])
+  let long_txt = mb_c_repeat("x", 450)
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,2,'2','message','agent','done',?1,2100)", [base_codec::json_str(long_txt)])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('d1','done','input',2000,2200,'completed','all_done',NULL)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(2,'chat','CHAT','card','Card chat','q@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'card','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(2,1,'3','message','agent','card','pick','{\"type\":\"options\",\"options\":[{\"label\":\"a\"}]}',2100)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('c1','card','input',2000,2200,'completed','need_decision','  ')", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(3,'chat','CHAT','ask','Ask chat','q@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(3,'ask','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(3,1,'4','message','person','m@x','hi',1000)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(3,2,'5','message','agent','ask','what key?',2100)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('a1','ask','input',2000,2200,'completed','need_help','a key')", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(4,'chat','CHAT','failed','Failed chat','q@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(4,'failed','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(4,1,'6','message','agent','failed','oops',2100)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('f1','failed','input',2000,2200,'failed','final',NULL)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,hidden_at) VALUES(5,'chat','CHAT','hidden','Hidden','q@x',1,5)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(5,'hidden','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(5,1,'7','message','agent','hidden','said in hidden',2100)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('h1','hidden','input',2000,2200,'completed','final',NULL)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(6,'chat','CHAT','talk',NULL,'q@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(6,'talker','ember',1)", [])
+  let _ = db.run("INSERT INTO muted_chats(viewer,thread) VALUES('r@x',6)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(6,1,'8','message','person','r@x','earlier',1000)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(6,2,'9','message','person','r@x','a word',3000)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(6,3,'10','message','station','station','⚠️ The model failed  \n\nwhat it said',3002)", [])
+
+  let done_en = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("done")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en", names=[("p@x", "Pat")])
+  debug_assert(done_en.contains("\"kind\":\"done\""), "done kind: " + done_en)
+  debug_assert(done_en.contains("\"title\":\"Done chat\""), "done title")
+  debug_assert(done_en.contains(mb_c_repeat("x", 400) + "\""), "done 400-char cap")
+  let done_after = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("done")), ("since", base_codec::json_int(2300)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(done_after.contains("\"notices\":[]"), "ended before since returns empty notices: " + done_after)
+
+  let card_en = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("card")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(card_en.contains("\"kind\":\"block\"") && card_en.contains("\"to\":[\"q@x\"]"), "card block & thread creator: " + card_en)
+  let card_said = mb_c_read_ok(db, dir, "saidNotices", base_codec::json_obj([("thread", base_codec::json_int(2)), ("entries", base_codec::json_arr([base_codec::json_obj([("n", base_codec::json_int(2)), ("kind", base_codec::json_str("message")), ("authorKind", base_codec::json_str("person")), ("author", base_codec::json_str("r@x")), ("text", base_codec::json_str("a word")), ("at", base_codec::json_int(3000))])])), ("since", base_codec::json_int(0)), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(card_said.contains("una@x"), "saidNotices resolves Slack session creator email una@x: " + card_said)
+
+  let ask_en = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("ask")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(ask_en.contains("\"text\":\"a key\"") && ask_en.contains("\"to\":[\"m@x\"]"), "ask need & person target: " + ask_en)
+
+  let fail_en = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("failed")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(fail_en.contains("\"notices\":[]"), "failed turn emits no turnNotice (station ⚠️ notice covers it): " + fail_en)
+
+  let hidden_en = mb_c_read_ok(db, dir, "turnNotices", base_codec::json_obj([("key", base_codec::json_str("hidden")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))]), "en")
+  debug_assert(hidden_en.contains("\"notices\":[]"), "hidden chat emits no notice: " + hidden_en)
+
+  let entries_arg = base_codec::json_arr([
+    base_codec::json_obj([("n", base_codec::json_int(2)), ("kind", base_codec::json_str("message")), ("authorKind", base_codec::json_str("person")), ("author", base_codec::json_str("r@x")), ("text", base_codec::json_str("a word")), ("at", base_codec::json_int(3000))]),
+    base_codec::json_obj([("n", base_codec::json_int(3)), ("kind", base_codec::json_str("message")), ("authorKind", base_codec::json_str("station")), ("author", base_codec::json_str("station")), ("text", base_codec::json_str("⚠️ The model failed  \n\nwhat it said")), ("at", base_codec::json_int(3002))]),
+  ])
+  let said_en = mb_c_read_ok(db, dir, "saidNotices", base_codec::json_obj([("thread", base_codec::json_int(6)), ("entries", entries_arg), ("since", base_codec::json_int(0)), ("lang", base_codec::json_str("en"))]), "en", names=[("p@x", "Pat")])
+  debug_assert(said_en.contains("\"kind\":\"message\"") && said_en.contains("\"kind\":\"failed\"") && said_en.contains("\"text\":\"The model failed\"") && said_en.contains("\"to\":[\"q@x\",\"p@x\"]"), "saidNotices message/failed & muted r@x excluded from to: " + said_en)
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::unlink(dir + "/slack-names.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "mb-reader-open-jobs: openJobs and resourceChats workspace isolation, remote tasks, queued, prepared/unprepared" {
+  let dir = mb_c_tmp_dir("openjobs")
+  mb_c_write(dir + "/config.json", "{\"connects\":[{\"id\":\"team\",\"slack\":{\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}]}")
+  mb_c_write(dir + "/slack-names.json", "{\"c:T1:C1\":{\"channel\":\"general\"}}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = mb_c_db()
+
+  mb_c_session(db, "named", "chat", Some("w"), None, None, 500L)
+  mb_c_session(db, "helper", "chat", Some("w"), None, None, 300L)
+  mb_c_session(db, "lone", "chat", None, None, Some(" Lone "), 150L)
+  mb_c_session(db, "gone", "chat", Some("w"), None, None, 120L)
+  mb_c_session(db, "far", "chat", Some("x"), None, None, 110L)
+  let _ = db.run("UPDATE sessions SET archived_at=5000 WHERE key='gone'", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'chat','CHAT','named','Named chat',1,'named')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'named','chat',1),(1,'helper','chat',1)", [])
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home,hidden_at) VALUES(2,'chat','CHAT','gone','Gone chat',1,'gone',5000)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'gone','chat',1)", [])
+
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('j1','named','job 1','true','/',NULL,'t1','running',100,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('j2','helper','job 2','true','/',9001,'t2','running',200,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('j3','gone','job 3','true','/',NULL,'t3','running',300,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('j4','far','job 4','true','/',NULL,'t4','running',400,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('j5','lone','job 5','true','/',NULL,'t5','running',450,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('r1','remote:x:st:b','rem x','true','/',NULL,'rt1','running',500,0,'/dev/null',0,1)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('r2','remote:w:st:a','rem w','true','/',NULL,'rt2','running',600,0,'/dev/null',0,0)", [])
+  let _ = db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch,queued) VALUES('r3','remote:x:st:','malformed','true','/',NULL,'rt3','running',700,0,'/dev/null',0,0)", [])
+
+  // Prepare real workspace_up_jobs / workspace_up_meta index before toggling ready=1 / ready=0.
+  debug_assert(db.exec("CREATE TABLE IF NOT EXISTS session_up_job_rows(session TEXT NOT NULL, job_rowid INTEGER NOT NULL, PRIMARY KEY(session,job_rowid)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS workspace_up_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, phase INTEGER NOT NULL, last_port INTEGER, last_rowid INTEGER, running_end INTEGER, guard_end INTEGER, guard_last INTEGER, port_batches INTEGER NOT NULL, ready INTEGER NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO workspace_up_meta VALUES(1,1,0,NULL,NULL,(SELECT MAX(rowid) FROM jobs),(SELECT MAX(rowid) FROM jobs),NULL,0,0); CREATE TABLE IF NOT EXISTS workspace_up_sessions(session TEXT PRIMARY KEY, scope INTEGER NOT NULL, ws TEXT NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS workspace_up_sessions_scope ON workspace_up_sessions(scope, ws, session); CREATE TABLE IF NOT EXISTS workspace_up_session_replaced(session TEXT PRIMARY KEY) WITHOUT ROWID; CREATE TRIGGER IF NOT EXISTS workspace_up_copy_moved AFTER INSERT ON jobs WHEN 0 BEGIN SELECT 1; END;").is_ok(), "install workspace_up_meta")
+  let mut up_done = false
+  for _ in 0..<16 {
+    if (match builders_index::workspace_up_jobs_step(db, limit=64) { Ok(b) => b; Err(e) => panic(mb_b_step_err(e)) }) {
+      up_done = true
+      break
+    }
+  }
+  debug_assert(up_done, "workspace_up_jobs_step prepared workspace_up_meta")
+  let v_w = base_codec::json_obj([("email", base_codec::json_str("p@x")), ("workspace", base_codec::json_str("w")), ("home", base_codec::json_bool(true))])
+  let v_x = base_codec::json_obj([("email", base_codec::json_str("p@x")), ("workspace", base_codec::json_str("x")), ("home", base_codec::json_bool(false))])
+  for ready in [1, 0] {
+    debug_assert(db.run("UPDATE workspace_up_meta SET ready=?1", [base_codec::json_int(ready)]).is_ok(), "UPDATE workspace_up_meta ready=" + ready.to_string())
+    debug_assert(mb_b_i64(db, "SELECT changes() AS n") == 1L, "workspace_up_meta updated 1 row for ready=" + ready.to_string())
+    let w_out = mb_c_read_ok(db, dir, "openJobs", base_codec::json_obj([("viewer", v_w), ("lang", base_codec::json_str("en")), ("chats", base_codec::json_bool(true))]), "en")
+    debug_assert(w_out.contains("\"title\":\"Named chat\"") && w_out.contains("\"title\":\"Lone\"") && w_out.contains("\"port\":9001") && w_out.contains("\"archived\":true"), "w openJobs: " + w_out)
+    debug_assert(w_out.contains("remote:w:st:a") && w_out.contains("remote:x:st:") && !w_out.contains("remote:x:st:b") && !w_out.contains("\"session\":\"far\""), "w isolation: " + w_out)
+    let x_out = mb_c_read_ok(db, dir, "openJobs", base_codec::json_obj([("viewer", v_x), ("lang", base_codec::json_str("en")), ("chats", base_codec::json_bool(false))]), "en")
+    debug_assert(x_out.contains("remote:x:st:b") && x_out.contains("\"queued\":true") && x_out.contains("\"session\":\"far\"") && !x_out.contains("remote:w:st:a"), "x isolation & queued: " + x_out)
+  }
+  let rc = mb_c_read_ok(db, dir, "resourceChats", base_codec::json_obj([("sessions", base_codec::json_arr([base_codec::json_str("named"), base_codec::json_str("lone"), base_codec::json_str("far")])), ("viewer", v_w)]), "en")
+  debug_assert(rc.contains("\"title\":\"Named chat\"") && rc.contains("\"lone\":{\"thread\":null,\"title\":null}") && rc.contains("\"far\":null"), "resourceChats: " + rc)
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::unlink(dir + "/slack-names.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "mb-reader-outflow-chats: states, answered/closed cards, system card precedence, router participants, and paging" {
+  let dir = mb_c_tmp_dir("outflowchats")
+  mb_c_write(dir + "/config.json", "{\"connects\":[{\"id\":\"team\",\"slack\":{\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}]}")
+  mb_c_write(dir + "/slack-names.json", "{\"u:T1:U1\":{\"person\":{\"name\":\"Ann\",\"email\":\"Ann@X\"}}}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = mb_c_db()
+
+  for key in ["work", "done", "card", "secret", "fail", "router", "ansCard", "closedCard", "ansSysCard"] {
+    mb_c_session(db, key, "ember", None, Some("p@x"), None, 100L)
+  }
+  mb_c_session(db, "far", "ember", Some("w2"), Some("p@x"), None, 100L)
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','work','Working','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'work','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','p@x','go',1000)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('w1','work','input',1100,NULL,NULL,NULL)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(2,'chat','CHAT','card','Card','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'card','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(2,1,'2','message','agent','card','pick','{\"type\":\"options\",\"options\":[{\"label\":\"Ship\",\"recommended\":true}],\"assignee\":\"  Boss@X \"}',1700)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,about_thread,about_n,about_ts) VALUES('c1','card','input',1650,1750,'completed','need_decision',2,1,'2')", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(3,'chat','CHAT','ansCard','Answered Card','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(3,'ansCard','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(3,1,'3','message','agent','ansCard','pick','{\"type\":\"options\",\"options\":[{\"label\":\"Go\"}],\"assignee\":\"boss@x\"}',2600)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,about_thread,about_n,about_ts) VALUES('ac1','ansCard','input',2590,2610,'completed','need_decision',3,1,'3')", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(3,2,'4','message','person','boss@x','Go',2620)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(4,'chat','CHAT','closedCard','Closed Card','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(4,'closedCard','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(4,1,'5','message','agent','closedCard','pick','{\"type\":\"options\",\"options\":[{\"label\":\"Skip\",\"action\":\"close\"}],\"assignee\":\"boss@x\"}',2700)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,about_thread,about_n,about_ts) VALUES('cc1','closedCard','input',2690,2710,'completed','need_decision',4,1,'5')", [])
+  let _ = db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(4,1,'boss@x',2720)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(5,'chat','CHAT','ansSysCard','Answered With System Card','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(5,'ansSysCard','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(5,1,'6','message','agent','ansSysCard','approve vault','{\"vault\":{\"request\":\"req_2\"},\"assignee\":\"sec2@x\"}',2900)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(5,2,'7','message','agent','ansSysCard','pick too','{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}],\"assignee\":\"boss@x\"}',2910)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,about_thread,about_n,about_ts) VALUES('as1','ansSysCard','input',2890,2920,'completed','need_decision',5,2,'7')", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(5,3,'8','message','person','boss@x','Yes',2930)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(6,'chat','CHAT','router','Router','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(6,'router','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(6,1,'9','message','person','slack:team:R1','do this',2200)", [])
+  let _ = db.run("INSERT INTO comma_router_connects(thread,connect,at) VALUES(6,'st1/team',2200)", [])
+  let _ = db.run("INSERT INTO comma_task_participants(thread,connect,email,at) VALUES(6,'st1/team','alice@x',2200)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('r1','router','input',2200,2300,'completed','all_done')", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(7,'chat','CHAT','far','Far','p@x',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(7,'far','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(7,1,'10','message','person','z@x','elsewhere',2500)", [])
+
+  // Prepare outflow chat order via builders_index before reading outflowChats.
+  debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+  for _ in 0..<20 {
+    match builders_index::outflow_step(db, "all", limit=64) { Ok(true) => break; Ok(false) => (); Err(_) => panic("outflow_step") }
+  }
+
+  let all_out = mb_c_read_ok(db, dir, "outflowChats", base_codec::json_obj([("since", base_codec::json_int(0))]), "en")
+  debug_assert(all_out.contains("\"waitsFor\":[\"boss@x\"]") && all_out.contains("\"card\":\"options\""), "card options: " + all_out)
+  debug_assert(all_out.contains("\"waitsFor\":[\"sec2@x\"]") && all_out.contains("\"card\":\"secret\""), "system card remains pending after options answered: " + all_out)
+  debug_assert(all_out.contains("\"router\":true") && all_out.contains("\"routerConnects\":[\"st1/team\"]") && all_out.contains("\"connectParticipants\":{\"st1/team\":[\"alice@x\"]}"), "router metadata: " + all_out)
+  let parsed = match base_codec::json_parse(all_out) { Ok(j) => j; Err(e) => panic(e) }
+  let chats = match base_codec::json_get(parsed, "chats") { Some(Arr(xs)) => xs; _ => [] }
+  for c in chats {
+    let tid = ad_num(c, "thread")
+    if tid == 3L { debug_assert(field(c, "state") == "working" && base_codec::json_get(c, "attention").is_none(), "ansCard -> working, no attention") }
+    if tid == 4L { debug_assert(field(c, "state") == "ended" && base_codec::json_get(c, "attention").is_none(), "closedCard -> ended, no attention") }
+    if tid == 5L { debug_assert(field(c, "state") == "need_human", "ansSysCard -> need_human") }
+  }
+  let page1 = mb_c_read_ok(db, dir, "outflowChats", base_codec::json_obj([("since", base_codec::json_int(0)), ("limit", base_codec::json_int(2))]), "en")
+  debug_assert(page1.contains("\"more\":true") && page1.contains("\"next\":"), "cursor pagination: " + page1)
+  let w2_out = mb_c_read_ok(db, dir, "outflowChats", base_codec::json_obj([("since", base_codec::json_int(0)), ("ws", base_codec::json_obj([("workspace", base_codec::json_str("w2")), ("home", base_codec::json_bool(false))]))]), "en")
+  debug_assert(w2_out.contains("\"title\":\"Far\"") && !w2_out.contains("\"title\":\"Working\""), "workspace isolation: " + w2_out)
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::unlink(dir + "/slack-names.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "mb-reader-outflow: outflowMessages quotes, redacted card secrets/paths, and workspace isolation" {
+  let dir = mb_c_tmp_dir("outflow")
+  mb_c_write(dir + "/config.json", "{\"connects\":[{\"id\":\"team\",\"slack\":{\"team\":{\"id\":\"T1\",\"name\":\"Team\"}}}]}")
+  mb_c_write(dir + "/slack-names.json", "{\"u:T1:U1\":{\"person\":{\"name\":\"Ann\",\"email\":\"ann@x\"}}}")
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let db = mb_c_db()
+
+  mb_c_session(db, "mine", "ember", Some("w1"), None, None, 100L)
+  mb_c_session(db, "other", "ember", Some("w2"), None, None, 100L)
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','long','Long',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'mine','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,1,'1','message','agent','mine','login','{\"type\":\"login\",\"login\":\"secret-login-id\",\"assignee\":\"ann@x\"}',10)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,2,'2','message','agent','mine','vault','{\"vault\":{\"request\":\"secret-vault-id\"},\"assignee\":\"ann@x\"}',20)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(1,3,'3','message','person','slack:team:U1','pic','[{\"name\":\"shot.png\",\"path\":\"/tmp/uploads/shot.png\",\"size\":1234,\"width\":800,\"height\":600}]',30)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,quotes,at) VALUES(1,4,'4','message','person','local','','[{\"author\":\"agent\",\"text\":\"line1\\nline2\",\"comment\":\"noted\"}]',40)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,quotes,at) VALUES(1,5,'5','message','person','local','pick C','[{\"author\":\"agent\",\"text\":\"SHOULD_NOT_PREPEND\",\"comment\":\"\"}]',50)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(2,'chat','CHAT','else','Else',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'other','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1,'6','message','person','p@x','elsewhere',60)", [])
+
+  let w1 = base_codec::json_obj([("workspace", base_codec::json_str("w1")), ("home", base_codec::json_bool(false))])
+  let out = mb_c_read_ok(db, dir, "outflowMessages", base_codec::json_obj([("thread", base_codec::json_int(1)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(50)), ("ws", w1), ("messagesOnly", base_codec::json_bool(true))]), "en")
+  debug_assert(out.contains("\"type\":\"login\"") && out.contains("\"type\":\"secret\""), "card types present: " + out)
+  debug_assert(!out.contains("secret-login-id") && !out.contains("secret-vault-id"), "secret ids redacted: " + out)
+  debug_assert(out.contains("\"name\":\"shot.png\"") && !out.contains("/tmp/uploads/shot.png"), "attachment path redacted: " + out)
+  debug_assert(out.contains("> line1\\n> line2\\n\\nnoted"), "quotes formatted: " + out)
+  debug_assert(!out.contains("SHOULD_NOT_PREPEND"), "empty-comment quote omitted: " + out)
+  debug_assert(out.contains("\"name\":\"Ann\"") && out.contains("\"email\":\"ann@x\""), "slack author resolved")
+  let denied = mb_c_read_ok(db, dir, "outflowMessages", base_codec::json_obj([("thread", base_codec::json_int(2)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(10)), ("ws", w1)]), "en")
+  debug_assert(denied == "null", "cross-workspace outflowMessages returns null: " + denied)
+  db.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::unlink(dir + "/slack-names.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "mb-reader-pages: latestMessages, chatHistoryMessages, and openedChatSaid across edits, letters, and limits" {
+  let db = mb_c_db()
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','long','Long',1)", [])
+  for i in 1..<31 {
+    let kind = if i % 3 == 0 { "agent" } else { "person" }
+    let author = if i % 3 == 0 { "s" } else { "a@x" }
+    let letter = if i % 10 == 0 { base_codec::json_str("{\"way\":\"out\",\"title\":\"To Y\",\"link\":null}") } else { base_codec::json_null() }
+    let _ = db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,letter,at) VALUES(1,?1,?2,'message',?3,?4,?5,?6,?7)",
+      [base_codec::json_int(i), base_codec::json_str(i.to_string()), base_codec::json_str(kind), base_codec::json_str(author), base_codec::json_str("message " + i.to_string()), letter, base_codec::json_int(i * 10)],
+    )
+  }
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,target,author_kind,author,text,at) VALUES(1,31,'31','edit',30,'agent','s','message 30, edited',310)", [])
+
+  let latest = mb_c_read_ok(db, "/tmp", "latestMessages", base_codec::json_obj([("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(5))]), "en")
+  debug_assert(latest.contains("message 30, edited") && latest.contains("\"letter\""), "latestMessages edit & letter: " + latest)
+  let hist = mb_c_read_ok(db, "/tmp", "chatHistoryMessages", base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("15")), ("limit", base_codec::json_int(3))]), "en")
+  debug_assert(hist.contains("message 14") && hist.contains("message 12") && !hist.contains("message 15"), "chatHistoryMessages before=15: " + hist)
+  let said_agent = mb_c_read_ok(db, "/tmp", "openedChatSaid", base_codec::json_obj([("thread", base_codec::json_int(1)), ("author", base_codec::json_str("s")), ("agentOnly", base_codec::json_bool(true))]), "en")
+  debug_assert(said_agent == "true", "openedChatSaid agent s: " + said_agent)
+  let said_person_as_agent = mb_c_read_ok(db, "/tmp", "openedChatSaid", base_codec::json_obj([("thread", base_codec::json_int(1)), ("author", base_codec::json_str("a@x")), ("agentOnly", base_codec::json_bool(true))]), "en")
+  debug_assert(said_person_as_agent == "false", "openedChatSaid person with agentOnly=true: " + said_person_as_agent)
+  db.close()
+}
+
+test "mb-reader-search-chats: Unicode case folding, project filter, offset pagination, and DROP INDEX entries_edits" {
+  let db = mb_c_db()
+  mb_c_session(db, "alpha-1", "ember", Some("home"), None, Some("Deploy Bot"), 100L)
+  mb_c_session(db, "gamma-3", "ember", Some("w"), None, Some("Ünïcode İstanbul"), 100L)
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,project,created_at) VALUES(1,'chat','CHAT','a','Release Notes','alpha',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'alpha-1','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','p@x','write the CHANGELOG',1010)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,project,created_at) VALUES(2,'chat','CHAT','c',NULL,'',2)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'gamma-3','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1,'2','message','person','p@x','σίγμα ΣΊΓΜΑ ΤΈΛΟΣ',1020)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,auto_title,project,created_at) VALUES(3,'chat','CHAT','d','Empty','Quarterly Report',NULL,3)", [])
+
+  let q_greek = mb_c_read_ok(db, "/tmp", "searchChatList", base_codec::json_obj([("ws", base_codec::json_null()), ("home", base_codec::json_null()), ("limit", base_codec::json_int(50)), ("query", base_codec::json_str("τέλος"))]), "en")
+  debug_assert(q_greek.contains("\"key\":\"gamma-3\""), "Greek case fold: " + q_greek)
+  let q_ist = mb_c_read_ok(db, "/tmp", "searchChatList", base_codec::json_obj([("ws", base_codec::json_null()), ("home", base_codec::json_null()), ("limit", base_codec::json_int(50)), ("query", base_codec::json_str("i̇stanbul"))]), "en")
+  debug_assert(q_ist.contains("\"key\":\"gamma-3\""), "Turkish İ case fold: " + q_ist)
+  let q_proj_alpha = mb_c_read_ok(db, "/tmp", "searchChatList", base_codec::json_obj([("ws", base_codec::json_null()), ("home", base_codec::json_null()), ("limit", base_codec::json_int(10)), ("query", base_codec::json_str("")), ("project", base_codec::json_str("alpha")), ("offset", base_codec::json_int(0))]), "en")
+  debug_assert(q_proj_alpha.contains("\"title\":\"Release Notes\"") && !q_proj_alpha.contains("Quarterly Report"), "project=alpha filter: " + q_proj_alpha)
+  let q_proj_unclass = mb_c_read_ok(db, "/tmp", "searchChatList", base_codec::json_obj([("ws", base_codec::json_null()), ("home", base_codec::json_null()), ("limit", base_codec::json_int(10)), ("query", base_codec::json_str("")), ("project", base_codec::json_str("")), ("offset", base_codec::json_int(0))]), "en")
+  debug_assert(q_proj_unclass.contains("Quarterly Report") && q_proj_unclass.contains("gamma-3") && !q_proj_unclass.contains("Release Notes"), "project=\"\" matches NULL and empty: " + q_proj_unclass)
+
+  let _ = db.exec("DROP INDEX IF EXISTS entries_edits")
+  let q_after_drop = mb_c_read_ok(db, "/tmp", "searchChatList", base_codec::json_obj([("ws", base_codec::json_null()), ("home", base_codec::json_null()), ("limit", base_codec::json_int(50)), ("query", base_codec::json_str("release"))]), "en")
+  debug_assert(q_after_drop.contains("\"title\":\"Release Notes\""), "searchChatList survives DROP INDEX entries_edits")
+  db.close()
+}
+
+test "mb-reader-thread-list: threadList edits, letters, reads, silent ordering, and DROP INDEX entries_edits" {
+  let db = mb_c_db()
+  mb_c_session(db, "s1", "ember", None, None, None, 100L)
+  mb_c_session(db, "s2", "team", None, None, None, 100L)
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','own',NULL,10)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','ember',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1','message','person','p@x','first thing',100)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,target,author_kind,author,text,at) VALUES(1,2,'2','edit',1,'person','p@x','first thing, edited',150)", [])
+  let _ = db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'L1','person','r@x','kept apart',300,'{\"way\":\"in\",\"title\":\"From Z\",\"link\":null}')", [])
+  let _ = db.run("INSERT INTO reads(viewer,thread,n,at) VALUES('',1,1,1)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(2,'slack:T','C1','171.1','Named',20)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'s2','team',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1,'171.2','message','person','U1','from slack',500)", [])
+
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(3,'chat','CHAT','silent','Silent',50)", [])
+
+  let out = mb_c_read_ok(db, "/tmp", "threadList", base_codec::json_obj([]), "zh")
+  debug_assert(out.contains("first thing, edited") && out.contains("\"slack:team:U1\"") && out.contains("\"lettersLast\":1") && out.contains("\"read\":1") && out.contains("\"title\":\"Silent\""), "threadList: " + out)
+  let _ = db.exec("DROP INDEX IF EXISTS entries_edits")
+  let out2 = mb_c_read_ok(db, "/tmp", "threadList", base_codec::json_obj([]), "zh")
+  debug_assert(out2.contains("\"title\":\"Silent\""), "threadList survives DROP INDEX entries_edits")
+  db.close()
+}

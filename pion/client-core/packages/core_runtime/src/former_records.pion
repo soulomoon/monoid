@@ -1,0 +1,173 @@
+// The records table of core.db belongs to the former client. Read it in place and keep
+// each destination account's import and its completion mark in the same transaction.
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+import "sync"
+
+extern "C" fn pion_core_former_file(path : Ptr, length : Int64) -> Int
+
+struct FormerRecords {
+  source : sql::Sql
+  account : sql::Sql
+  workspaces : base_codec::Json
+  sub : String
+  mut failed : Option[String]
+}
+
+fn FormerRecords::copy_rows(self : FormerRecords, query : String, put : String) -> Unit {
+  if self.failed.is_some() { return }
+  match self.source.all(query, params=[self.workspaces, base_codec::json_str(self.sub)]) {
+    sql::SqlResult::Err(e) => self.failed = Some(e.message)
+    sql::SqlResult::Ok(rows) => {
+      for row in rows {
+        match self.account.run(put, params=row) {
+          sql::SqlResult::Err(e) => { self.failed = Some(e.message); return }
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+    }
+  }
+}
+
+fn former_workspace(station : String) -> String {
+  station.split("/")[0]
+}
+
+fn former_workspaces(source : sql::Sql, accounts : Array[AccountInfo], sub : String) -> Result[Array[String], String] {
+  let ours : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for a in accounts {
+    match source.all("SELECT j.value ->> '$.id' FROM records r, json_each(CAST(r.value AS TEXT), '$.workspaces') j WHERE r.tbl = 'me' AND r.key = ? AND j.type = 'object'", params=[base_codec::json_str(a.sub)]) {
+      sql::SqlResult::Err(e) => return Err(e.message)
+      sql::SqlResult::Ok(rows) => {
+        for row in rows {
+          let id = sql::col_text(row, 0)
+          if id != "" && !seen.contains(id) {
+            seen.set(id, true)
+            if a.sub == sub { ours.push(id) }
+          }
+        }
+      }
+    }
+  }
+  Ok(ours)
+}
+
+// These are source reads on core.db. The records' two-part keys use U+0001 between
+// station and record, while a station's address starts with its owning workspace.
+fn FormerRecords::take(self : FormerRecords) -> Unit {
+  let head = "WITH rec AS (SELECT tbl,key,CAST(value AS TEXT) AS v,substr(key,1,instr(key,char(1))-1) AS a,substr(key,instr(key,char(1))+1) AS b FROM records), owned AS (SELECT value AS ws FROM json_each(?1)), scoped AS (SELECT * FROM rec WHERE substr(a||'/',1,instr(a||'/','/')-1) IN owned), listed AS (SELECT l.b AS station,l.a AS kind,j.key AS ord,r.b AS id,r.v FROM rec l JOIN json_each(l.v) j JOIN rec r ON r.tbl=l.a AND r.key=l.b||char(1)||j.value WHERE l.tbl='list' AND substr(l.b||'/',1,instr(l.b||'/','/')-1) IN owned) "
+  let stamp = "(SELECT CAST(c.v AS INTEGER) FROM rec c WHERE c.tbl='confirmed' AND c.key=r.tbl||char(1)||r.key)"
+  self.copy_rows(head + "SELECT tbl,v," + stamp + " FROM rec r WHERE tbl IN ('me','login_sessions') AND key=?2 UNION ALL SELECT 'admin/'||b,v,NULL FROM rec WHERE tbl='admin' AND a=?2", "INSERT OR IGNORE INTO account_doc(name,json,confirmed) VALUES (?,?,?)")
+  self.copy_rows(head + "SELECT key,v," + stamp + " FROM rec r WHERE tbl='workspace' AND key IN owned AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO workspace(id,json,confirmed) VALUES (?,?,?)")
+  self.copy_rows(head + "SELECT key,tbl,v," + stamp + " FROM rec r WHERE tbl IN ('overview','footprint','usage') AND substr(key||'/',1,instr(key||'/','/')-1) IN owned AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO station(address,kind,json,confirmed) VALUES (?,?,?,?)")
+  self.copy_rows(head + "SELECT a,b,v," + stamp + " FROM scoped r WHERE tbl='slack_app' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO slack_app(station,connect,json,confirmed) VALUES (?,?,?,?)")
+  self.copy_rows(head + "SELECT station,id,kind='archived_row',ord,v->>'$.thread',v->>'$.session',v->>'$.clientKey',coalesce(v->>'$.lastActiveAt',0),v->>'$.pinnedAt',v->>'$.unread',coalesce(v->>'$.mine',0),coalesce(v->>'$.running',0),v->>'$.tone',coalesce(v->>'$.asks',0),coalesce(v->>'$.desk',0),json_remove(v,'$.unread') FROM listed WHERE kind IN ('row','archived_row') AND ?2 IS NOT NULL", sync::sql_chat_upsert().replace("INSERT OR REPLACE","INSERT OR IGNORE"))
+  self.copy_rows(head + "SELECT station,id,v->>'$.last',v->>'$.read',v->>'$.unread',v FROM listed WHERE kind='thread' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO thread(station,id,last,read,unread,json,listed) VALUES (?,?,?,?,?,?,1)")
+  self.copy_rows(head + "SELECT station,id,ord,v FROM listed WHERE kind='session_summary' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO session(station,key,ord,summary,listed) VALUES (?,?,?,?,1)")
+  self.copy_rows(head + "SELECT a,b,v FROM scoped WHERE tbl='session' AND ?2 IS NOT NULL", "INSERT INTO session(station,key,detail) VALUES (?,?,?) ON CONFLICT(station,key) DO UPDATE SET detail=excluded.detail WHERE session.detail IS NULL")
+  self.copy_rows(head + "SELECT b,CASE a WHEN 'row' THEN 'chats' WHEN 'archived_row' THEN 'archived' WHEN 'session_summary' THEN 'sessions' WHEN 'thread' THEN 'threads' ELSE 'jobs' END," + stamp + " FROM rec r WHERE tbl='list' AND a IN ('row','archived_row','session_summary','thread','job_open') AND substr(b||'/',1,instr(b||'/','/')-1) IN owned AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO list(station,list,confirmed) VALUES (?,?,?)")
+  self.copy_rows(head + "SELECT station,id,ord,v FROM listed WHERE kind='job_open' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO job(station,id,ord,json,open) VALUES (?,?,?,?,1)")
+  self.copy_rows(head + "SELECT a,b,v FROM scoped WHERE tbl='job' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO job(station,id,json,open) VALUES (?,?,?,0)")
+  for d in [("draft","chat"),("outbox","thread"),("pending","key"),("first","session"),("changing","id")] {
+    let v = if d.0 == "changing" { "CASE WHEN json_type(v,'$.done')='object' THEN json_set(v,'$.done',json_object('rev',-1)) ELSE v END" } else { "v" }
+    self.copy_rows(head + "SELECT a,b," + v + " FROM scoped WHERE tbl='" + d.0 + "' AND ?2 IS NOT NULL", "INSERT OR IGNORE INTO " + d.0 + "(station," + d.1 + ",json) VALUES (?,?,?)")
+  }
+  self.copy_rows(head + "SELECT ws,'choice:'||substr(key,length(ws)+5),v FROM rec JOIN owned ON substr(key,1,length(ws)+4)='ws:'||ws||':' WHERE tbl='choice' AND ?2 IS NOT NULL UNION ALL SELECT ws,'links',v FROM rec JOIN owned ON key='links:'||ws WHERE tbl='chat_ref'", "INSERT OR IGNORE INTO workspace_pref(workspace,key,json) VALUES (?,?,?)")
+}
+
+fn import_former_device(sh : shell::Shell, src : sql::Sql) -> Result[Unit, String] {
+  match read_storage_json_state(sh, "device-imported") { StorageRead::Found(_) => return Ok(()); StorageRead::ReadError(e) => return Err(e); _ => () }
+  for tbl in ["prefs", "changelog", "choice", "chat_ref"] {
+    let rows = match src.all("SELECT key,CAST(value AS TEXT) FROM records WHERE tbl=? ORDER BY key", params=[base_codec::json_str(tbl)]) { sql::SqlResult::Ok(rs) => rs; sql::SqlResult::Err(e) => return Err(e.message) }
+    if rows.length() == 0 { continue }
+    let key = "device/" + tbl
+    let mut fields = match read_storage_json_state(sh, key) { StorageRead::Absent => base_codec::json_obj([]); StorageRead::Found(base_codec::Json::Obj(fs)) => base_codec::json_obj(fs); _ => return Err("former import could not read " + key) }
+    let mut changed = false
+    for row in rows {
+      let k = sql::col_text(row, 0)
+      if (tbl == "prefs" && k != "device") || (tbl == "choice" && k.starts_with("ws:")) || (tbl == "chat_ref" && k.starts_with("links:")) || base_codec::json_get(fields, k).is_some() { continue }
+      match (fields, base_codec::json_parse(sql::col_text(row, 1))) {
+        (base_codec::Json::Obj(fs), base_codec::JsonParseResult::Ok(v)) => { fs.push((k,v)); fields = base_codec::json_obj(fs); changed = true }
+        _ => ()
+      }
+    }
+    if changed { match write_storage_json(sh,key,fields) { Err(e) => return Err(e); Ok(_) => () } }
+  }
+  write_storage_json(sh,"device-imported",base_codec::json_int(1))
+}
+
+fn former_file_exists(dir : String) -> Bool {
+  if dir == "" { return false }
+  let bytes = (dir + "/core.db").to_bytes()
+  let exists = pion_core_former_file(bytes_data_ptr(bytes), bytes.length().to_int64())
+  let _ = bytes.length()
+  exists != 0
+}
+
+fn import_former_account(sh : shell::Shell, dir : String, db : sql::Sql, accounts : Array[AccountInfo], sub : String) -> Option[FormerHistory] {
+  if db.temporary || db.is_read_only() || !former_file_exists(dir) { return None }
+  let mut signed_in = false
+  for account in accounts { if account.sub == sub { signed_in = true; break } }
+  if !signed_in { return None }
+  let key = "former-imported/" + encode_account_db_name(sub)
+  match read_storage_json_state(sh,key) {
+    StorageRead::Found(doc) => {
+      // Older cores used 1 for both outcomes. It also permanently closes import for this account.
+      match (opt_str_param(doc,"kind"),doc) {
+        (Some("signed_out"),_) | (Some("imported"),_) => ()
+        (_,base_codec::Json::Num(n,_)) if n == 1.0 => ()
+        _ => log_runtime_warn("unreadable former account import marker")
+      }
+      return None
+    }
+    StorageRead::ReadError(e) => { log_runtime_warn(e); return None }
+    StorageRead::Absent => ()
+  }
+  let src = match sql::Sql::attach(sh, dir + "/core.db", create=false, wait_ms=0) { sql::SqlResult::Ok(d) => d; sql::SqlResult::Err(_) => return None }
+  let (ws,next) = match read_former_account(sh,src,db,accounts,sub) {
+    Err(e) => { log_runtime_warn("former account import: " + e); src.close(); return None }
+    Ok(None) => { src.close(); ([],FormerStep::Checkpoint) }
+    Ok(Some(ws)) => (ws,FormerStep::Page("entry", ""))
+  }
+  Some(FormerHistory::{source: src, target: db, sh, owned: ws, key, reading: None, next, logs: [], position: 0})
+}
+
+fn former_mark(kind : String) -> base_codec::Json {
+  base_codec::json_obj([("kind",base_codec::json_str(kind))])
+}
+
+fn filter_revoked_workspaces(db : sql::Sql, owned : Array[String]) -> Result[Array[String], String] {
+  let raw = match store::get_meta(db, sync::META_REVOKED_WORKSPACES_KEY) {
+    sql::SqlResult::Ok(None) => return Ok(owned)
+    sql::SqlResult::Ok(Some(s)) => s
+    sql::SqlResult::Err(e) => return Err(e.message)
+  }
+  let invalid = "invalid account workspace revocation record"
+  let doc = match base_codec::json_parse(raw) { base_codec::JsonParseResult::Ok(v) => v; _ => return Err(invalid) }
+  let ids = match base_codec::json_get(doc,"revoked") { Some(base_codec::Json::Arr(xs)) => xs; _ => return Err(invalid) }
+  let revoked : Map[String,Bool] = Map::new()
+  for id in ids { match id { base_codec::Json::Str(ws) => revoked.set(ws,true); _ => return Err(invalid) } }
+  let kept : Array[String] = []
+  for ws in owned { if !revoked.contains(ws) { kept.push(ws) } }
+  Ok(kept)
+}
+
+fn read_former_account(sh : shell::Shell, src : sql::Sql, db : sql::Sql, accounts : Array[AccountInfo], sub : String) -> Result[Option[Array[String]], String] {
+  match store::get_meta(db, "imported") { sql::SqlResult::Ok(Some(_)) => return Ok(None); sql::SqlResult::Err(e) => return Err(e.message); _ => () }
+  let owned = filter_revoked_workspaces(db, former_workspaces(src, accounts, sub)?)?
+  match import_former_device(sh, src) { Ok(_) => (); Err(e) => return Err(e) }
+  match store::get_meta(db,"formerRows") { sql::SqlResult::Ok(Some(_)) => return Ok(Some(owned)); sql::SqlResult::Err(e) => return Err(e.message); _ => () }
+  let names : Array[base_codec::Json] = []
+  for ws in owned { names.push(base_codec::json_str(ws)) }
+  let job = FormerRecords::{source: src, account: db, workspaces: base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(names))), sub, failed: None}
+  match db.exec("BEGIN IMMEDIATE") { sql::SqlResult::Err(e) => return Err(e.message); _ => () }
+  job.take()
+  match job.failed { Some(e) => { let _ = db.exec("ROLLBACK"); return Err(e) }; _ => () }
+  match store::put_meta(db, "formerRows", "1") { sql::SqlResult::Err(e) => { let _ = db.exec("ROLLBACK"); return Err(e.message) }; _ => () }
+  match db.exec("COMMIT") { sql::SqlResult::Err(e) => { let _ = db.exec("ROLLBACK"); return Err(e.message) }; _ => () }
+  Ok(Some(owned))
+}

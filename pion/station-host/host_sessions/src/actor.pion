@@ -1,0 +1,829 @@
+import "station_sys"
+import "host_mesh"
+import "host_upkeep"
+import "host_devices"
+import "host_connects"
+import "base_codec"
+import "host_http"
+import "host_vault"
+import "host_passwords"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_store"
+import "station_drivers"
+
+pub fn run(w : World, data : String, assets : String, port : Int, admin : host_runtime::Mailbox[host_http::Publication], events : host_runtime::Mailbox[host_http::Publication], box : host_runtime::Mailbox[Request], ready : Channel[Bool], stop : host_runtime::CancelToken, plane : Option[host_mesh::PlaneInbox] = None, upkeep : Option[host_upkeep::UpkeepHandle] = None, vault : Option[host_vault::VaultDoor] = None, passwords : Option[host_passwords::PasswordsService] = None, devices : Option[host_devices::DevicesService] = None, connects : Option[host_connects::ConnectsHandle] = None, share : Option[host_upkeep::ShareHandle] = None, moves : Option[MoveHandle] = None, copies : Option[host_upkeep::CopiesHandle] = None, on_rig_yield : Option[host_runtime::CancelToken] = None, shutdown_started : Option[host_runtime::CancelToken] = None, mcp : Option[host_upkeep::ManagedMcp] = None, memory : Option[host_upkeep::MemoryHandle] = None, app : String = "", xshare : Option[XshareHandle] = None, ops : MemberOps = MemberOps::none(), control_fd : Int = -1) -> Result[Unit,String] {
+  keep_updates_door(ops.updates)
+  let engine = match attach(data,admin) {
+    Ok(e) => e
+    Err(e) => { let _ = ready.send(false); return Err(e) }
+  }
+  let db = match engine.app.gen().resources.db { Some(db) => db; None => { engine.close(); let _ = ready.send(false); return Err("sessions database closed") } }
+  let schedule = JobSchedule::{adopted:Map::new(),stop_waiters:Map::new(),next_check:0L,through:-1L}
+  let notices = InboxNotices::new()
+  let jobs = open_jobs(w,data,port,db,schedule,notices)
+  let comma_bridge = host_connects::CommaBridge::new()
+  let remoting = open_remoting(w,engine,data,assets,port,db,jobs,notices,plane,box,admin,copies,comma_bridge,devices=match devices { Some(d) => Some(d.clone()); None => None },feedback=feedback_offered(w,data,app),connects=connects)
+  remoting.xshare = xshare
+  let store_watch = StoreWatch::new(db)
+  match (plane, connects) { (Some(p), Some(c)) => p.busy_terminals(c.open_terminals); _ => () }
+  // (what the process before handed over of its sessions: their runners are taken up as they are found running,
+  // warm.pion `left_runner`, the turns under way on them followed, adopt_turn.pion; let go once they are)
+  let (handed, said) = claim_handover_file(data + "/run")
+  match said { Some(x) => io_eprintln(w, x); None => () }
+  let site_instructions = launch_site_instructions(fn(name : String) -> Option[String] { env_get(w, name) })
+  // Outer lifecycle scope: open the shell side lane and start both its consumer (`run_shell_side`) and the actor
+  // watchdog (`ActorWatch`) BEFORE signalling `ready`, and keep them alive until the inner worker scope finishes
+  // joining all threads on shutdown.
+  let side = host_runtime::CancelToken::new()
+  let watch = ActorWatch::new()
+  scope(w, fn(outer : Scope) -> Unit {
+    match plane {
+      Some(p) => {
+        host_mesh::open_shell_side()
+        spawn(outer, fn() -> Unit { host_mesh::run_shell_side(p, side) })
+      }
+      None => ()
+    }
+    spawn(outer, fn() -> Unit { watch.run(w, data, stop, shutdown_started=shutdown_started) })
+    let _ = ready.send(true)
+    let (count,grace) = warm_policy(w,data)
+    let rooms = RoomUses::new()
+    let group_bridge = host_connects::GroupBridge::new()
+    let group_shell = host_connects::GroupShellTransport::new()
+    let group_router = GroupShellRouter::new()
+    let owner = TurnOwner::{signin_values:Map::new(),memory:memory,mcp:match mcp { Some(m) => Some(McpServers::new(m)); None => None },rooms:rooms,inbox_changed:false,assets:assets,site_instructions:site_instructions,failed_input:Map::new(),notices:remoting.notices,quota_generation:Map::new(),warm:Map::new(),left:Map::new(),warm_count:count,warm_grace:grace,accounts:Map::new(),events:events,active:Map::new(),box:box,data:data,port:port,nudging:Map::new(),stopping:Map::new(),progress_reminded:Map::new(),interrupted:Map::new(),read_back:Map::new(),waiting:Map::new(),archived:[],borrow:Borrowing::new(share),comma_bridge:comma_bridge.clone(),group_bridge:group_bridge.clone(),owner_active:OwnerActivity::new(),tar_waiters:Map::new(),tar_lock_waiters:Map::new(),next_tar_id:usage_shell_id+1L,stop:stop,copies:copies,once:host_mesh::OnceBook::new(data=data),names:Map::new(),opener:Some(fn(turn : String, child : String, state : String, words : String) -> Unit { remoting.tell_opener(turn,child,state,words) }),cmft:CmftState::new()}
+    match owner.once.take_up() { Some(e) => io_eprintln(w,e); None => () }
+    let startup_stall = test_startup_stall_ms(w)
+    if startup_stall > 0L { sleep_ms(w, startup_stall.to_int()) }
+    take_up_left(w,db,owner,grace,handed.agents)
+    // (each home's transcripts in the one shared place, before a turn writes any: agenthome/module.ts)
+    link_transcripts(data,fs_read(w,data + "/config.json").unwrap_or(""),fn(said : String) -> Unit { io_eprintln(w,said) })
+    let counter = UsageCounter::new()
+    let started = clock_now_ms(w)
+    let waits = WaitPool::new(4,16)
+    // (a grant's command may run an hour: these are kept apart from the short waits above)
+    let grants = WaitPool::new(8,8)
+    // Bounded pool for outbound Slack/Feishu API & chat_post calls (never raw per-call spawn).
+    let connect_pool = WaitPool::new(8,32)
+    owner.cmft.pool = Some(connect_pool); owner.cmft.counter = Some(counter); owner.cmft.station_stop = stop
+    let runs = match vault { Some(door) => Some(VaultRuns::{door:door,plane:plane,box:box,rooms:rooms,away:Mutex::new(Map::new()),sent:Mutex::new(Map::new()),stopped:AtomicInt::new(0)}); None => None }
+    remoting.vault = match runs { Some(r) => Some((r,grants)); None => None }
+    let awake = AwakeHolder::new()
+    let profile_logins = open_profile_logins(data, share=share, connects=connects)
+    let machine_logins : Option[host_upkeep::MachineLogins] = match moves { Some(m) => Some(m.logins); None => None }
+    let machine = MachineDoor::new()
+    let screens = ScreenUpdates::new(connects)
+    let profiles = ProfileDoor::{data:data,stop:stop,box:box,pool:waits,share:share,logins:profile_logins,machine:remoting.logins,tokens:TokenQuotas::new(),asks:Map::new(),pending_overviews:PendingOverviews::new(),next:0L,next_round:0L}
+    register_session_counts_sink(data + "/stillfail.db", box)
+    let overview_for = fn(viewer : Option[host_mesh::Viewer]) -> OverviewBuild {
+      build_overview_json(w, db, data, match viewer { Some(v) => Some(v.workspace); None => None }, connects, owner, profile_logins=Some(profile_logins), machine_logins=machine_logins, viewer=viewer, elevation=ops.elevation)
+    }
+    let connects_door = ConnectsDoor::new(data,stop,box,connect_pool,plane,group_bridge.clone())
+    let publish = fn() -> Unit { publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins, elevation=ops.elevation) }
+    let mut last_auto = 0L
+    let mut last_rig_reconcile = 0L
+    let connect_inbound : Channel[host_connects::ConnectInboundEvent] = Channel::new(64)
+    let overview_dirty : Channel[Bool] = Channel::new(64)
+    if let Some(h) = connects { if let Some(service) = h.screen_service { service.notify_overview(overview_dirty) } }
+    let connects_reload : Channel[host_connects::ConnectsCtl] = Channel::new(8)
+    // The pauses of connects asked and not told done yet, by the token their end comes back with.
+    let pausing : Map[String,Channel[Bool]] = Map::new()
+    let slack_answered = SlackAnswered::new()
+    let slack_shown = SlackCardsShown::new()
+    let mut serving = false
+    scope(w,fn(s : Scope) -> Unit {
+      let join_stall = test_join_stall_ms(w)
+      if join_stall > 0L {
+        spawn(s, fn() -> Unit {
+          while !host_runtime::cancelled(stop) { sleep_ms(w, 50) }
+          sleep_ms(w, join_stall.to_int())
+        })
+      }
+      adopt_left_turns(w,s,engine,db,owner,handed.turns)
+      handed.settle()
+      restore_handed(db,owner,handed,clock_now_ms(w),clock_monotonic_us()/1000L)
+      restore_arrived_holds(db,jobs,owner,data,fn(m : String) -> Unit { io_eprintln(w,m) })
+      waits.start(w,s,runs,devices=devices)
+      grants.start(w,s,runs)
+      connect_pool.start(w,s,runs)
+      connects_door.start_registrar(w,s)
+      spawn(s,fn() -> Unit { counter.serve(w,data,started,stop) })
+      let _ = comma_bridge.index_kept.fetch_add(1)
+      spawn(s,fn() -> Unit { run_comma_indexes(w,s,data,comma_bridge,plane) })
+      spawn(s,fn() -> Unit { run_comma_relayed(w,s,comma_bridge,plane,stop) })
+      counter.changed("")
+      match upkeep { Some(h) => spawn(s,fn() -> Unit { patrol_rooms(w,data,box,rooms,h.limits,stop) }); None => () }
+      let plane_said : Option[host_mesh::PlaneSaidLatch] = match plane {
+        Some(p) => {
+          let latch = host_mesh::PlaneSaidLatch::new()
+          let _ = p.watch_said(latch)
+          Some(latch)
+        }
+        None => None
+      }
+      spawn(s, fn() -> Unit { run_catalog_and_feed_watcher(w, data, overview_dirty, stop, plane_said=plane_said, box=Some(box), plane=plane, on_rig_yield=on_rig_yield) })
+      spawn(s, fn() -> Unit {
+        while true {
+          match connect_inbound.recv() {
+            None => break
+            Some(ev) => {
+              if box.send(Request::ConnectInbound(move ev)) { wake() }
+            }
+          }
+        }
+      })
+      spawn(s, fn() -> Unit {
+        while true {
+          match overview_dirty.recv() {
+            None => break
+            Some(_) => {
+              if box.send(Request::PublishOverview) { wake() }
+            }
+          }
+        }
+      })
+      let dev_ev = host_devices::DeviceEventsQueue::new()
+      match devices {
+        Some(d) => {
+          d.subscribe_device_events(dev_ev)
+          spawn(s, fn() -> Unit {
+            while true {
+              match dev_ev.wait() {
+                None => break
+                Some(_) => wake()
+              }
+            }
+          })
+        }
+        None => ()
+      }
+      match passwords {
+        Some(pw) => {
+          spawn(s, fn() -> Unit {
+            while true {
+              match pw.events.wait() {
+                None => break
+                Some(_) => wake()
+              }
+            }
+          })
+        }
+        None => ()
+      }
+      let term_ev = host_connects::TerminalEventsQueue::new()
+      match connects {
+        Some(c) => {
+          c.subscribe_terminal_events(term_ev)
+          spawn(s, fn() -> Unit {
+            while true {
+              match term_ev.wait() {
+                None => break
+                Some(_) => wake()
+              }
+            }
+          })
+        }
+        None => ()
+      }
+      let comma_rpc_in = comma_bridge.rpc_in
+      spawn(s, fn() -> Unit {
+        while true {
+          match comma_rpc_in.recv() {
+            None => break
+            Some(rpc) => {
+              if box.send(Request::CommaRpc(move rpc)) { wake() }
+            }
+          }
+        }
+      })
+      let group_rpc_in = group_bridge.rpc_in
+      spawn(s, fn() -> Unit {
+        while true {
+          match group_rpc_in.recv() {
+            None => break
+            Some(rpc) => {
+              if box.send(Request::GroupRpc(move rpc)) { wake() }
+            }
+          }
+        }
+      })
+      group_router.start_forwarder(s, group_shell.clone())
+      let comma_host = host_connects::CommaHostInfo::{
+        os: station_sys::os_name(),
+        arch: station_sys::arch_name(),
+        hostname: station_sys::hostname(),
+        version: env_get(w, "STILLFAIL_VERSION").unwrap_or(current_station_version(w, data)),
+      }
+      // (the connect directory exchanged with the workspace's other stations first, bounded: a connect another station
+      // took over while this one was down is let go before it connects here, never connected twice; connect_claims.pion)
+      // It runs on a thread of its own, the actor serving meanwhile (`/overview` never refused for it); the connects start
+      // as it says it is done (`ConnectsFenced`), at once where this station has no connect to start.
+      let start_connects = fn() -> Unit {
+        match connects {
+          Some(ch) => host_connects::start_live_connects(w, s, data, ch.clone(), connect_inbound, overview_dirty, stop, connects_reload, comma_bridge=Some(comma_bridge.clone()), comma_host=Some(comma_host), group_bridge=Some(group_bridge.clone()), group_shell=Some(group_shell.clone()))
+          None => ()
+        }
+      }
+      // (a station with none fences all the same, off the actor: its directory brought in line and had from the others,
+      // so what it shows of the workspace's connects is theirs from the start)
+      let fenced_first = host_upkeep::has_connects(w, data)
+      match (moves, plane) {
+        (Some(m), Some(p)) => spawn(s, fn() -> Unit { m.fence(w, s, data, p, box); if fenced_first && box.send(Request::ConnectsFenced) { wake() } })
+        _ => ()
+      }
+      if !fenced_first || moves is None || plane is None { start_connects() }
+      let mut stall_ms = test_stall_ms(w)
+      while !host_runtime::cancelled(stop) && !engine.app.host.exited && !engine.app.host.flags.failed {
+        watch.at(STEP_ROUND)
+        if stall_ms > 0L { sleep_ms(w, stall_ms.to_int()); stall_ms = 0L }
+        if store_watch.look(copies) { comma_bridge.nudge_index(true) }
+        engine.tr.drain()
+        remoting.fire(remote_now())
+        if profile_logins.tick(remote_now()) {
+          publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins)
+        }
+        if remoting.notified {
+          remoting.notified = false
+          match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+        }
+        if serving { fire_due_waiting(w,s,engine,db,owner,clock_monotonic_us()/1000L) }
+        // (Slack cards that stopped waiting since the last look, changed where they show: card-ends.ts)
+        slack_shown.look(w, db, data, connect_pool, slack_answered)
+        let now_tick = clock_now_ms(w)
+        if profiles.round(w,db,owner,now_tick,remoting.events.followed()) { publish() }
+        awake.sync(w, data, jobs, owner)
+        // (a serverless station sleeps only while no turn or job runs here: host_mesh hub_fanout.pion)
+        match plane { Some(p) => p.busy_sessions(owner.active.length(), running_jobs(jobs)); None => () }
+        let auto_iv = autoarchive_interval_ms(w, data)
+        if auto_iv > 0L && now_tick - last_auto >= auto_iv {
+          last_auto = now_tick
+          autoarchive_pass(w, db, jobs, owner, data, now_tick)
+          drain_archived(w,db,owner,remoting,passwords,connects)
+        }
+        for item in term_ev.drain() {
+          let (ws, body) = item
+          let data_j = match base_codec::json_parse(body) { Ok(v) => v; Err(_) => base_codec::json_obj([("terminals", base_codec::json_arr([]))]) }
+          remoting.events.tell("terminals", data_j, base_codec::json_obj([("workspace", base_codec::json_str(ws))]), Some("terminals\u{0}" + ws))
+        }
+        match passwords {
+          Some(pw) => {
+            pw.sweep_expired(now_tick / 1000L)
+            let mut pw_woke = false
+            for ev in pw.events.drain() {
+              let data_j = match base_codec::json_parse(ev.data_json) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+              let to_j = base_codec::json_obj([("workspace", base_codec::json_str(ev.workspace)), ("email", base_codec::json_str(ev.email))])
+              remoting.events.tell(ev.name, data_j, to_j, Some(ev.key))
+              if ev.wake_session != "" {
+                if ev.notice_text != "" {
+                  match owner.notices.push(db, ev.wake_session, ev.notice_text, now_tick) {
+                    Ok(true) => {
+                      owner.inbox_changed = true
+                      pw_woke = true
+                    }
+                    Err(e) => io_eprintln(w, "could not queue password notice: " + e.message)
+                    _ => ()
+                  }
+                } else {
+                  owner.inbox_changed = true
+                  pw_woke = true
+                }
+              }
+            }
+            if pw_woke {
+              match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
+            }
+          }
+          None => ()
+        }
+        let mut had_dev_ev = false
+        for ev in dev_ev.drain() {
+          had_dev_ev = true
+          let data_j = match base_codec::json_parse(ev.data_json) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+          let to_j = base_codec::json_obj([("workspace", base_codec::json_str(ev.workspace)), ("email", base_codec::json_str(ev.email))])
+          remoting.events.tell(ev.name, data_j, to_j, Some(ev.key))
+        }
+        if had_dev_ev || (remoting.has_active_rig_jobs() && now_tick - last_rig_reconcile >= 250L) {
+          last_rig_reconcile = now_tick
+          remoting.reconcile_rig_revocations(w)
+        }
+        screens.publish(data,remoting.events,connect_pool)
+        let warm = trim_warm(w,owner)
+        let due = remoting.delay(remote_now())
+        let login_due = profile_logins.delay(remote_now())
+        let base_due = if due>=0L && (warm<0L || due<warm) { due } else { warm }
+        let mut wait_ms = schedule.delay(jobs,now_tick,if login_due>=0L && (base_due<0L || login_due<base_due) { login_due } else { base_due })
+        if remoting.has_active_rig_jobs() && (wait_ms < 0L || 250L < wait_ms) { wait_ms = 250L }
+        if auto_iv > 0L && (wait_ms < 0L || auto_iv < wait_ms) { wait_ms = auto_iv }
+        let signin_due = signin_values_delay(owner,now_tick)
+        if signin_due >= 0L && (wait_ms < 0L || signin_due < wait_ms) { wait_ms = signin_due }
+        let round_ms = profiles.round_delay(clock_now_ms(w))
+        if wait_ms < 0L || round_ms < wait_ms { wait_ms = round_ms }
+        if serving {
+          let wait_timer_ms = waiting_delay_ms(owner,clock_monotonic_us()/1000L)
+          if wait_timer_ms >= 0L && (wait_ms < 0L || wait_timer_ms < wait_ms) { wait_ms = wait_timer_ms }
+        }
+        watch.at(STEP_WAITING)
+        let ev = engine.wait(wait_ms)
+        watch.at(match ev {
+          Some(Sys(id, _)) if id == MESH_WAKE => STEP_MESH
+          Some(Sys(id, _)) if id != 1L => STEP_SYSTEM
+          Some(Sys(_, _)) => STEP_REQUEST
+          Some(ShellDone(_)) => STEP_SHELL
+          _ => STEP_ROUND
+        })
+        match ev {
+          None => ()
+          Some(Sys(id, _)) if id == MESH_WAKE => {
+            remoting.drain(w, s, engine, owner, waits)
+            drain_archived(w,db,owner,remoting,passwords,connects)
+            owner.borrow.renew(owner)
+            owner.borrow.homes_made(w,data)
+            // (a copy placed anew: shown as it is now, and what its host knows of its account asked again)
+            let placed = owner.borrow.placed()
+            for id in placed { let _ = profiles.submit(AskHost(id,false),None) }
+            if placed.length() > 0 { publish() }
+            if owner.borrow.drain(w) { match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () } }
+            while true {
+              let ask = match remoting.members_in.try_take() {
+                Some(Asked(a)) => a
+                Some(Gone(token)) => {
+                  remoting.events.gone(token)
+                  profiles.gone(token)
+                  let _ = remoting.batches.remove(token)
+                  match ops.resources { Some(r) => r.unfollow(token); None => () }
+                  ops.sse_gone(token)
+                  // (a folder a device followed, let go with its stream: drive_watches.pion)
+                  match connects { Some(c) => match c.watches { Some(x) => x.gone(token); None => () }; None => () }
+                  continue
+                }
+                Some(Ready(token)) => { remoting.batch_next(w, owner.names, token); continue }
+                // (what the plane keeps changed for a workspace's devices: its ways, mesh/ways.ts `tellWays`)
+                Some(Told(name, data, ws, key)) => {
+                  let said = match base_codec::json_parse(data) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+                  remoting.events.tell(name, said, base_codec::json_obj([("workspace", base_codec::json_str(ws))]), Some(key))
+                  continue
+                }
+                _ => break
+              }
+              if ask.method == "GET" && (ask.path == "/events" || ask.path.starts_with("/events?")) {
+                remoting.events.open(ask,fn(v : host_mesh::Viewer) -> Option[String] { match overview_for(Some(v)) { Ready(ov) => Some(base_codec::json_stringify(ov)); NotReady | Err(_) => None } })
+                remoting.event_samples_opened(ask.token())
+                continue
+              }
+              // (who asks is remembered by name, as admin.ts `handle`: what chats show of people who wrote)
+              if ask.viewer.name != "" { owner.names.set(ask.viewer.email,ask.viewer.name) }
+              match member_refused(w,owner.data,db,ask,app=app) { Some(r) => { ask.answer(r.status,"application/json",r.body); continue }; None => () }
+              if ask.method == "POST" && path_of(ask) == "/batch" {
+                match remoting.batch_open(w, owner.names, ask) { Some(r) => ask.answer(r.status,"application/json",r.body); None => () }
+                continue
+              }
+              // (a keyed write answered once, after it was checked theirs: admin.ts `handle`)
+              let ask = match owner.once.take(ask,path_of(ask)) { Some(a) => a; None => continue }
+              let view = fn() -> OverviewBuild { overview_for(Some(ask.viewer)) }
+              if answered_now(ask,profiles.route(w,db,owner,ask,view,publish=publish,pool=Some(waits),machine_logins=machine_logins,connects=connects)) { continue }
+              if answered_now(ask,ops_route(w,s,db,owner,waits,remoting.plane,ops,ask,view,publish,profiles.pending_overviews)) { continue }
+              if answered_now(ask,connects_door.route(w,db,owner,ask,profiles.pending_overviews)) { continue }
+              if answered_now(ask,machine.route(w,owner,waits,ask)) { continue }
+              let r = match member_request(w,s,engine,db,jobs,owner,waits,remoting,devices,connects,moves,ask,passwords=passwords,control_fd=control_fd,app=app,updates=ops.updates) { Some(x) => x; None => continue }
+              // (what an archived session forwarded closed before it is answered: told the plane first, in order)
+              drain_archived(w,db,owner,remoting,passwords,connects)
+              ask.answer(r.status,"application/json",r.body)
+              if r.status == 200 && ask.method == "POST" && ask.path.contains("/messages") { match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () } }
+            }
+          }
+          Some(Sys(id, bytes)) if id != 1L && remoting.on_sys(id,bytes) => ()
+          Some(Sys(id, bytes)) if id != 1L => {
+            let (handled, changed) = profile_logins.on_sys(w, id, bytes)
+            if handled {
+              if changed { publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins) }
+            } else {
+              match station_sys::decode_sys_event(bytes) { Some(ev) => { let _ = jobs.handle_sys_event(id,ev,clock_now_ms(w)) }; _ => () }
+            }
+          }
+          Some(Sys(_, _)) => match followed_taken(owner,box.receive()) {
+            Some(Lease(key,at,archived,ch)) => { let _ = ch.send(lease_room(db,jobs,owner,key,at,archived)) }
+            Some(Hold(key,ch)) => {
+              let held = hold_for_move(db,jobs,owner,key)
+              if held { cancel_waiting(owner,key) }
+              let _ = ch.send(held)
+            }
+            Some(HoldStopped(key,ch)) => handle_hold_stopped(db,jobs,owner,key,ch)
+            Some(Moved(keys)) => {
+              for key in keys.split("\n") { if key != "" { cancel_waiting(owner,key); detach_warm_for_retry(owner,key) } }
+              publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins)
+              match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+            }
+            Some(SharesChanged(raw)) => {
+              let rows = match base_codec::json_parse(raw) { Ok(Arr(xs)) => xs; _ => [] }
+              if rows.length() > 0 {
+                remoting.events.changed(rows)
+                let _ = admin.send(host_http::Publication::{name:"changes",data:raw})
+              }
+            }
+            Some(ConnectsChanged) => { let _ = connects_reload.send(host_connects::ConnectsCtl::Reload) }
+            Some(ConnectsDone(done)) => { directory_soon(moves); if connects_door.done(w,db,owner,done,overview_for,connects_reload,publish,profiles.pending_overviews) { match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () } } }
+            Some(RelayClaim(req)) => { let _ = req.reply.send(claim_relay_slot(db,connects_door.relay_claims,req.key,req.token,req.cancelled,req.surface,req.scoped_surface,req.channel,req.thread_ts,req.connect,req.session)) }
+            Some(RelayRelease(key,token)) => release_relay_slot(connects_door.relay_claims,key,token)
+            Some(ConnectsPause(ids,reply)) => pause_connects(w,pausing,connects_reload,ids,reply)
+            Some(ConnectsResume) => { let _ = connects_reload.send(host_connects::ConnectsCtl::Resume) }
+            Some(ConnectsFenced) => start_connects()
+            Some(ConnectsResumeOne(id)) => { let _ = connects_reload.send(host_connects::ConnectsCtl::ResumeOne(id)) }
+            Some(LocalEventsOpen(query, last_id, out, ch)) => {
+              let token = remoting.events.open_local(query, last_id, out)
+              let _ = ch.send(token)
+            }
+            Some(LocalEventsGone(token)) => {
+              remoting.events.gone_local(token)
+            }
+            Some(LiveEvent(session, payload)) => {
+              remoting.events.tell_live(session, payload)
+              owner.cmft.live(owner, session, payload, clock_now_ms(w))
+            }
+            Some(Notified(_)) => {
+              owner.inbox_changed = true
+              match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+            }
+            Some(Told(name, data_json, to_json, key)) => {
+              let said = match base_codec::json_parse(data_json) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+              let to = match base_codec::json_parse(to_json) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+              remoting.events.tell(name, said, to, if key == "" { None } else { Some(key) })
+            }
+            Some(MachineProfileFinish(runtime, list_json, done)) => {
+              let r = admin_post_machine_profile_finish(w, db, data, runtime, list_json, connects, owner, admin, events, Some(remoting.events), Some(profile_logins), machine_logins, pending=Some(profiles.pending_overviews))
+              let _ = done.send(r)
+            }
+            Some(LeasePath(room_path,ch)) => { let _ = ch.send(lease_orphan_path(jobs,owner,room_path)) }
+            Some(Release(key)) => handle_release(w,s,engine,db,owner,key,serving)
+            Some(ReleaseStopped(key)) => handle_release_stopped(w,s,engine,db,owner,key,serving)
+            Some(Serving) => {
+              serving = true
+              remoting.start(s)
+              expire_archived_workspaces(w, db, jobs, owner, data, clock_now_ms(w))
+              publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins, elevation=ops.elevation)
+              maybe_trigger_decisions_sweep(w, db, owner, waits, ops.decisions_sweep)
+              match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+              fire_due_waiting(w,s,engine,db,owner,clock_monotonic_us()/1000L)
+            }
+            // (a pause's end: what the paused connects took before it is in the store now)
+            Some(ConnectInbound(ev)) if ev.kind == "drained" || ev.kind == "undrained" => match pausing.get(ev.connect_id) { Some(reply) => { let _ = pausing.remove(ev.connect_id); let _ = reply.send(ev.kind == "drained") }; None => () }
+            Some(ConnectInbound(ev)) if ev.kind == "slack-press" => {
+              if slack_pressed(w, db, data, connect_pool, slack_answered, ev) {
+                match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+              }
+            }
+            Some(ConnectInbound(ev)) => {
+              if handle_connect_inbound(w, db, data, ev) {
+                match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+              }
+            }
+            Some(CommaRpc(rpc)) => {
+              handle_comma_rpc(w, s, engine, db, data, owner, remoting, rpc)
+            }
+            Some(GroupRpc(rpc)) => {
+              handle_group_rpc(w, s, engine, db, data, owner, rpc)
+            }
+            Some(TarLockAcquired(req_id, res)) => {
+              match take_tar_lock_waiter(owner, req_id) {
+                Some(cb) => cb(res)
+                None => match res { Ok(fh) => { let _ = fh.unlock() }; Err(_) => () }
+              }
+            }
+            Some(PostProgress(key, is_prog)) => {
+              match owner.active.get(key) { Some(run) => run.progress_post = is_prog; None => () }
+            }
+            Some(PublishOverview) => if serving { publish(); owner.comma_bridge.push_metadata_all() }
+            Some(DeleteConnectFinish(done)) => { directory_soon(moves); publish(); let _ = done.send(admin_get_overview_full(w, db, data, None, connects, owner, profile_logins=Some(profile_logins), machine_logins=machine_logins)) }
+            Some(RigDowngrade(due_csv, home_ws, rig_only, persons_json, reply_ch)) => {
+              let due_ws : Array[String] = []
+              for part in due_csv.split(",") { if part != "" { due_ws.push(part) } }
+              let res = apply_rig_downgrade_in_actor(db, jobs, owner, data, due_ws, home_ws, rig_only, persons_json)
+              cancel_waiting_for_downgrade(db, owner, due_ws, home_ws, rig_only)
+              let _ = reply_ch.send(res)
+            }
+            Some(Http(command,done)) => {
+              owner.inbox_changed = match command { Message(_,_) | JobNotify(_,_) => true; _ => false }
+              let r = match command {
+                Connects(method,path,query,lang,body) => { connects_door.route_local(w,db,owner,remoting.events.local_viewer(),method,path,query,body,lang,done,profiles.pending_overviews); continue }
+                Mcp(auth,body) => match mcp(w,s,stop,db,jobs,schedule,owner,auth,body,plane,upkeep,vault,remoting,waits,grants,connect_pool,devices,connects,moves,done,passwords=passwords,app=app) { Some(r) => r; None => continue }
+                JobUpkeep => {
+                  let result = jobs.upkeep(clock_now_ms(w))
+                  reply(200,base_codec::json_stringify(base_codec::json_obj([("capped",base_codec::json_int(result.capped))])))
+                }
+                StopJob(id) => admin_stop_job(w,db,jobs,id)
+                StartJobRaw(sess, name, cmd, cwd, port, watch) => admin_start_job(w,db,jobs,owner,sess,name,cmd,cwd,port,watch)
+                ListSessionJobs(sess) => {
+                  let arr : Array[base_codec::Json] = []
+                  for j in jobs.list(Some(sess)) { arr.push(job_view(w, db, jobs.data_dir, j)) }
+                  reply(200, base_codec::json_stringify(base_codec::json_arr(arr)))
+                }
+                UpJobsIn(joined) => {
+                  let arr : Array[base_codec::Json] = []
+                  if joined != "" {
+                    for k in joined.split("\n") {
+                      for j in jobs.list(Some(k)) {
+                        if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() {
+                          arr.push(job_view(w, db, jobs.data_dir, j))
+                        }
+                      }
+                    }
+                  }
+                  reply(200, base_codec::json_stringify(base_codec::json_arr(arr)))
+                }
+                StopSessionJobs(sess) => {
+                  let now = clock_now_ms(w)
+                  for j in jobs.list(Some(sess)) {
+                    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() {
+                      if jobs.stop(j.id, now, true).is_ok() {
+                        let exit_i64 = match j.exit_code { Some(c) => Some(c.to_int64()); None => None }
+                        let _ = station_store::update_job_state(db, j.id, "stopped", None, exit_i64, Some(now), j.ran_at, Some(j.restarts.to_int64()), Some(j.token))
+                      }
+                    }
+                  }
+                  reply(200, "{\"ok\":true}")
+                }
+                StopAllJobs(why) => {
+                  match stop_all_live_jobs(db, jobs, why) {
+                    Ok(ids) => reply(200, base_codec::json_stringify(base_codec::json_arr(ids)))
+                    Err(e) => reply(500, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+                  }
+                }
+                ListJobs => admin_list_jobs(w,db,jobs)
+                GetJob(id) => admin_get_job(w,db,jobs,id)
+                JobLog(id,lines) => admin_job_log(jobs,id,lines)
+                ListChats => {
+                  record_owner_active(owner, "local", clock_now_ms(w))
+                  admin_list_chats(w,db,jobs)
+                }
+                PutArchiving(body) => admin_put_archiving(w,data,body)
+                PutDecisionPolicy(ws, body) => admin_put_decision_policy(w,db,data,ws,body)
+                GetOverview(ws) => admin_get_overview_full(w,db,data,ws,connects,owner,profile_logins=Some(profile_logins),machine_logins=machine_logins)
+                PutConnect(cid, body) => {
+                  let path = "/connects/" + cid
+                  if connects_door.hub_enable_route(w,"PUT",path,body) {
+                    connects_door.route_local(w,db,owner,remoting.events.local_viewer(),"PUT",path,"",body,"",done,profiles.pending_overviews)
+                    continue
+                  }
+                  let res = admin_put_connect(w,db,data,cid,body,connects,owner,admin,events,member_events=Some(remoting.events),profile_logins=Some(profile_logins),machine_logins=machine_logins,pending=Some(profiles.pending_overviews))
+                  let _ = connects_reload.send(host_connects::ConnectsCtl::Reload)
+                  directory_soon(moves)
+                  owner.comma_bridge.reconcile_connects()
+                  owner.comma_bridge.push_metadata_all()
+                  owner.group_bridge.reconcile_connects()
+                  res
+                }
+                DeleteConnect(cid) => {
+                  match admin_delete_connect_begin(w, db, data, cid, connects, owner, profiles.pending_overviews) {
+                    Err(err_reply) => err_reply
+                    Ok(grp_ended) => {
+                      let gb = owner.group_bridge.clone()
+                      let cb = owner.comma_bridge.clone()
+                      let cr = connects_reload
+                      let b = owner.box
+                      let d = data
+                      spawn(s, fn() -> Unit {
+                        let grp_ok = match grp_ended {
+                          Some(ch) => match ch.recv_timeout(5000L) {
+                            Ok(Some(_)) => true
+                            _ => !gb.has_worker(cid)
+                          }
+                          None => true
+                        }
+                        let sync_done : Channel[Bool] = Channel::new(1)
+                        let sync_ok = if cr.send(host_connects::ConnectsCtl::ReloadSync(sync_done)) {
+                          match sync_done.recv_timeout(5000L) { Ok(Some(true)) => true; _ => false }
+                        } else {
+                          true
+                        }
+                        if !grp_ok || !sync_ok {
+                          let _ = done.send(reply(504, "{\"error\":\"timed out waiting for connect worker to stop\"}"))
+                          return
+                        }
+                        if gb.take_pending_delete(cid) {
+                          host_connects::drop_group_threads_for(gb, d, cid)
+                        }
+                        cb.reconcile_connects()
+                        gb.reconcile_connects()
+                        if b.send(Request::DeleteConnectFinish(done)) { wake() }
+                      })
+                      continue
+                    }
+                  }
+                }
+                GitIdentities(m,q,b) => match git_identities_route(data,None,home_workspace(w,data),m,"/git-identities",q,b,clock_now_ms(w)) { Some(r) => r; None => reply(405,"{\"error\":\"method not allowed\"}") }
+                ListPresets => admin_presets(w,data,remoting.events,"GET","/presets","")
+                CreatePreset(body) => admin_presets(w,data,remoting.events,"POST","/presets",body)
+                UpdatePreset(pid, body) => admin_presets(w,data,remoting.events,"PUT","/presets/" + pid,body)
+                DeletePreset(pid) => admin_presets(w,data,remoting.events,"DELETE","/presets/" + pid,"")
+                GetUsage => admin_get_usage(w,db,data)
+                GetSessionDetail(skey) => admin_get_session_detail(w,db,data,skey)
+                DeleteSession(key) => delete_local_session(w,db,jobs,owner,key,connects,passwords,copies)
+                JobNotify(auth,text) => job_notice(w,db,jobs,auth,text)
+                SessionFile(key,action,query) => match local_session_file(w,s,db,owner,waits,key,action,query,done) { Some(r) => r; None => continue }
+                JobScreen(auth,text) => match remoting.screen_asked(auth,text,done) { Some(r) => r; None => continue }
+                Compact(key) => match compact_chat(w,s,engine,db,owner,key) { Ok(_) => reply(200,"{}"); Err(err) => reply(409,err) }
+                Retry(key, body) => match retry_failed(w,s,engine,db,owner,key,body) { Ok(_) => reply(200,"{\"ok\":true}"); Err((code,err)) => said(code,err) }
+                Evict(key) => {
+                  owner.notices.clear(key)
+                  match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+                  match owner.active.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+                  reply(200,"{}")
+                }
+                Archive(key) => {
+                  cancel_waiting(owner,key)
+                  match archive_chat(w,db,jobs,owner,None,key) { Ok(_) => reply(200,"{}"); Err(e) => reply(409,e.message) }
+                }
+                Open(body) => open_local(w,db,owner,body,"local",None)
+                Entries(id) => {
+                  record_owner_active(owner, "local", clock_now_ms(w))
+                  entries(db,id)
+                }
+                CloseCard(id,body) => close_card(w,db,id,body,"local",owner=Some(owner))
+                SetTitle(id,body) => set_thread_title(db,remoting,id,body)
+                Settings(key,body) => match base_codec::json_parse(body) {
+                  Ok(args) => match configure_settings(w,db,owner,key,args) { Ok(v) => reply(200,base_codec::json_stringify(v)); Err(e) => reply(400,e.message) }
+                  _ => reply(400,"invalid settings")
+                }
+                Message(id,body) => message(w,db,data,id,body,"local",events=Some(remoting.events))
+                SignInAction(sid,act,viewer_email,raw) => site_signin_member_action(w,db,owner,connect_pool,connects,sid,act,viewer_email,home_workspace(w,data).unwrap_or(""),signin_parse_json_or(raw,base_codec::json_null()))
+                PostLogin(body) => {
+                  let rep = profile_logins.start_login(body)
+                  if rep.status == 200 { publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins) }
+                  rep
+                }
+                DeleteLogin(id) => {
+                  let rep = profile_logins.drop_login(id)
+                  if rep.status == 200 { publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins) }
+                  rep
+                }
+                SubmitLoginCode(id, body) => {
+                  let (rep, changed) = profile_logins.submit_code(id, body)
+                  if changed { publish_overview(w, db, data, connects, owner, admin, events, member_events=Some(remoting.events), profile_logins=Some(profile_logins), machine_logins=machine_logins) }
+                  rep
+                }
+                PostMachineProfile(body) => {
+                  match admin_post_machine_profile_validate(w, data, body, machine_logins) {
+                    Err(rep) => rep
+                    Ok((runtime, ml)) => {
+                      let rt_owned = own_str(runtime)
+                      let b = box
+                      spawn(s, fn() -> Unit {
+                        let list = ml.refresh_now(w)
+                        let list_json = own_str(base_codec::json_stringify(base_codec::json_arr(list)))
+                        if !b.send(Request::MachineProfileFinish(rt_owned, list_json, done)) {
+                          let _ = done.send(reply(503, "station stopping"))
+                        } else {
+                          wake()
+                        }
+                      })
+                      continue
+                    }
+                  }
+                }
+              }
+              drain_archived(w,db,owner,remoting,passwords,connects)
+              let _ = done.send(r)
+              if r.status == 200 && owner.inbox_changed { match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () } }
+            }
+            Some(Renewed(profile,why)) => owner.borrow.renewed(profile,why)
+            Some(WarmClosed(key,stamp,retry_left)) => handle_warm_closed(owner,key,stamp,retry_left)
+            // (taken as the turn's `Ended`, its slot let go with it: `followed_taken`)
+            Some(FollowedEnded(_,_,_,_,_)) => ()
+            Some(AccountClosed(id)) => match owner.accounts.get(id) { Some(a) => { a.box.release(w); let _ = owner.accounts.remove(id) }; None => () }
+            Some(Usage(key,turn,generation,info)) => match keep_usage(w,db,owner,profiles.tokens,key,turn,generation,info) {
+              Err(err) => io_eprintln(w,err.message)
+              Ok(Some((id,moved))) => { if moved { profiles.status_moved(id) }; publish() }
+              Ok(None) => ()
+            }
+            Some(Profiled(done)) => { if profiles.done(w,db,owner,done,overview_for) { publish() } }
+            Some(Decisions(done)) => { if apply_decisions_done(w,db,data,done,overview_for,profiles.pending_overviews) { publish() } }
+            Some(SiteSigninFilled(result)) => site_signin_filled(w,db,owner,result)
+            Some(SiteSigninFound(value)) => site_signin_found(w,db,owner,value,stop,connect_pool,plane)
+            Some(SiteSigninPostFailed(id)) => signin_external_post_failed(w,db,owner,id)
+            Some(Titled(done)) => keep_title(w,db,owner,remoting.events,done)
+            Some(LoginRelayed(id,by)) => { remoting.logins.mark_relayed(id,by); remoting.logins_said() }
+            Some(ProfileCreated(id,ask,reserved)) => { let live = if reserved { profiles.pending_overviews.finish_reserved(ask.token()) } else { true }; if id != "" { profiles.pending_overviews.answer_or_detach(ask, WithField("id", id), overview_for(Some(ask.viewer)), live); publish() } }
+            Some(HandoffOpen(raw,back)) => { let _ = back.send(handoff_open(w,db,owner,remoting.events,raw)) }
+            Some(GoingOn(ticket,going)) => machine.going_on(w,s,db,owner,waits,remoting.events,ticket,going)
+            Some(Answer(key,turn,text)) => heard_answer(owner,key,turn,text)
+            Some(Notice(key,turn,text)) => { let _ = turn_notice(w,db,key,turn,text) }
+            Some(StationNotice(key,text)) => remoting.notify(key,text)
+            Some(LetterFiled(filed)) => { letter_filed(w,db,filed); match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () } }
+            Some(RuntimeId(key,turn,id)) => match owner.active.get(key) {
+              Some(r) if r.turn == turn => { let _ = engine.store("setRuntimeSessionId",[base_codec::json_str(key),base_codec::json_str(id)]) }
+              _ => ()
+            }
+            Some(Background(key,turn)) => match owner.active.get(key) { Some(r) if r.turn==turn => { let _ = finish(w,engine,db,key,turn,None,comma_bridge=Some(owner.comma_bridge.clone()),group_bridge=Some(owner.group_bridge.clone()),data=data,s_opt=Some(s),opener=owner.opener) }; _ => () }
+            Some(Written(key,turn)) => match owner.active.get(key) {
+              Some(r) if r.turn==turn => match acknowledge(w,db,owner.notices,key,r) {
+                Err(err) => io_eprintln(w,err.message)
+                Ok(_) => {
+                  let _ = owner.failed_input.remove(key)
+                  if !r.unread && owner.notices.pending.contains(key) { remoting.notified=true }
+                }
+              }
+              _ => ()
+            }
+            Some(Read(key,turn)) => match owner.active.get(key) {
+              Some(r) if r.turn==turn => {
+                r.unread=false
+                if r.pending.is_none() && owner.notices.pending.contains(key) { remoting.notified=true }
+              }
+              _ => ()
+            }
+            Some(Ended(key,turn,error)) => {
+              match owner.active.get(key) { Some(r) if r.turn == turn => (); _ => continue }
+              match owner.warm.get(key) { Some(r) => r.idle_at = clock_monotonic_us()/1000L; None => () }
+              let run = owner.active[key]
+              run.input.release(w)
+              let _ = owner.active.remove(key)
+              if error == Some("model_unsupported") && switch_unsupported(w,s,engine,db,owner,key,run) {
+                owner.active[key].pending = run.pending
+                owner.active[key].thread_id = run.thread_id
+                owner.active[key].trigger_ts = run.trigger_ts
+                continue
+              }
+              // (a turn the person stopped ends as stopped: nothing kept to retry, nudged or waited on: session_actions.pion)
+              if owner.stopping.get(key) == Some(turn) {
+                let _ = owner.stopping.remove(key)
+                let _ = owner.nudging.remove(key)
+                counter.changed(key)
+                match finish_stopped(w,engine,db,data,key,turn) { Err(e) => io_eprintln(w,e); _ => () }
+                remoting.events.end_live(key)
+                match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+                continue
+              }
+              match run.pending { Some(p) if error.is_some() => owner.failed_input.set(key,p.newest); _ => () }
+              let usage_gen = counter.changed_seq(key)
+              comma_bridge.nudge_index(false)
+              if error.is_some() { let _ = owner.nudging.remove(key) } else if nudge_undeclared(w,s,engine,db,owner,key,run) { continue }
+              match finish(w,engine,db,key,turn,error,comma_bridge=Some(owner.comma_bridge.clone()),group_bridge=Some(owner.group_bridge.clone()),data=data,s_opt=Some(s),opener=owner.opener) { Err(e) => io_eprintln(w,e); _ => () }
+              cmft_turn_ended(w,db,owner,key,turn,usage_gen)
+              if error.is_none() { arm_waiting_after_turn(db,owner,key,turn,clock_monotonic_us()/1000L) }
+              // (followers told the turn is over once the store says so: one that reads it on `clear` finds it ended)
+              remoting.events.end_live(key)
+              match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+            }
+            None => ()
+          }
+          Some(ShellDone(d)) if d.id==usage_shell_id => { let _ = counter.done.send(UsageCompletion::{error:d.error,json:d.json,bytes:match d.bytes { Some(b) => Some(base_codec::base64_encode(b)); None => None }}) }
+          Some(ShellDone(d)) if d.id > usage_shell_id && d.id < -9000000000000000000L => match take_tar_waiter(owner, d.id) { Some(entry) => (entry.on_shell_done)(d, entry.reply); None => () }
+          Some(ShellDone(d)) if d.id >= GROUP_SHELL_MIN && d.id <= GROUP_SHELL_MAX => group_router.complete(d)
+          // (one the side lane did not take: given before it opened, or as it closed)
+          Some(ShellDone(d)) if d.id<0L => match plane { Some(p) => { let msg=host_mesh::PlaneMessage::Completion(d.id,d.error,d.json,match d.bytes { Some(b) => Some(b.to_string()); None => None }); let _=p.input.send(move msg) }; None => () }
+          Some(ShellDone(d)) => engine.tr.on_shell_done(d)
+          Some(ev) => engine.app.host.dispatch_event(ev)
+        }
+      }
+      // (what is under way settled while the store and the sessions' transport still take it, then named for the next
+      // process: the runners left running and the turns under way on them)
+      watch.at(STEP_STOPPING)
+      owner.cmft.stop_all()
+      let (left_turns, told) = settle_for_handover(w,engine,db,owner,box)
+      hand_over(w,data,db,owner,left_turns,told)
+      profile_logins.close()
+      remoting.close()
+      match runs { Some(r) => r.stop(); None => () }
+      waits.stop()
+      machine.stop()
+      grants.stop()
+      connect_pool.stop()
+      for key in owner.warm.keys() { host_runtime::cancel(owner.warm[key].leave); host_runtime::cancel(owner.warm[key].stop) }
+      host_runtime::cancel(stop)
+      connect_inbound.close()
+      comma_bridge.rpc_in.close()
+      comma_bridge.index_in.close()
+      comma_bridge.relayed_out.close()
+      group_bridge.rpc_in.close()
+      group_shell.req_tx.close()
+      group_router.close_all()
+      overview_dirty.close()
+      dev_ev.close()
+      match passwords { Some(pw) => pw.events.close(); None => () }
+      term_ev.close()
+      connects_reload.close()
+      counter.wake.close()
+      counter.done.close()
+      awake.release(w)
+      jobs.detach_all_for_handover()
+      owner.once.stopping(); schedule.stop_pending_replies(); unregister_session_counts_sink(data + "/stillfail.db"); profiles.pending_overviews.drain(overview_for, "station stopping")
+      drain_tar_waiters_stopping(owner)
+      // (the archive reads under way finish before the engine closes: their `.reading-*` files go, their locks are let go)
+      let tar_deadline = clock_monotonic_us() / 1000L + TAR_SETTLE_MS
+      settle_tar_waiters(owner, fn(left : Int64) -> Option[host_shim::HostEvent] { host_shim::wait(left) }, fn() -> Int64 { clock_monotonic_us() / 1000L }, tar_deadline)
+      for profile in owner.accounts.keys() { let a = owner.accounts[profile]; host_runtime::cancel(a.stop); a.box.stop() }
+      box.stop()
+      while true { match box.receive() { Some(req) => refuse_stopping(req); None => break } }
+      // (each was ended before the handover was written but those handed over; one begun since is ended now)
+      for key in owner.active.keys() { match owner.active.get(key) { Some(run) if left_turns.get(key) != Some(run.turn) => { host_runtime::cancel(run.stop); let _ = finish(w,engine,db,key,run.turn,Some("station stopped")) }; _ => () } }
+    })
+    for key in owner.active.keys() { match owner.active.get(key) { Some(r) => r.input.release(w); None => () } }
+    for id in owner.accounts.keys() { owner.accounts[id].box.release(w) }
+    host_runtime::cancel(side)
+    watch.stop()
+  })
+  let failed = engine.app.host.flags.failed
+  engine.close()
+  if failed { Err("sessions actor failed") } else { Ok(()) }
+}

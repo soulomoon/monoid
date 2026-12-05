@@ -1,0 +1,1029 @@
+// The Monoid Hub wire protocol, v1 (trusted hub), as the Pion station speaks it: mirrors `station/src/mesh/hub-protocol.ts`
+// (frames, size caps, checks, which requests go which way, the hub's settings), the mailbox and cursor of
+// `station/src/mesh/hub-client.ts` (`HubCursor`, `HubInbox`: each message taken once by msgId, acknowledged
+// cumulatively), the routing of `station/src/mesh/hub-transport.ts` (`hub_route`, `hub_failure_route`) and the sleep
+// state of `station/src/mesh/hub-sleep.ts` (`HubSleepState`). Pure: no IO, no timers; the daemon owns the socket.
+
+import "base_codec"
+import "station_common"
+
+pub let HUB_PROTOCOL : Int = 1
+/// The hub as the stations' sync sees it: one more station of each workspace, whose id is no station's (64 hex).
+pub let HUB_PEER : String = "hub"
+pub let HUB_PATH : String = "/v1/hub/ws"
+/// Cloud endpoint & signing tag for stations to fetch short-lived ML-DSA-87 `monoid-hub+jwt` credentials.
+pub let HUB_STATION_TOKEN_PATH : String = "/v1/stations/hub/token"
+pub let HUB_STATION_TOKEN_TAG : String = "stillfail-station-hub-token-v1"
+/// Refresh cached station Hub JWT when fewer than this many seconds remain.
+pub let HUB_TOKEN_REFRESH_MARGIN_SECS : Int64 = 600L
+/// One `state.*` item at most (MEMORY.md and a skill, 512 KiB, carried whole as base64).
+pub let HUB_STATE_MAX_BYTES : Int = 786432
+/// Any other frame at most.
+pub let HUB_MSG_MAX_BYTES : Int = 262144
+/// The messages of the mailbox remembered as taken (by msgId), most recent.
+pub let HUB_SEEN_MOST : Int = 1024
+/// Backoff between reconnects: 1 s doubling to 30 s; a ping every 25 s.
+pub let HUB_RECONNECT_MS : Int64 = 1000L
+pub let HUB_RECONNECT_MOST_MS : Int64 = 30000L
+pub let HUB_PING_MS : Int64 = 25000L
+/// A serverless station idle this long asks to sleep.
+pub let HUB_IDLE_MS : Int64 = 300000L
+
+pub let HUB_STATE_KINDS : Array[String] = [
+  "lock", "person", "bodies", "ways", "marks", "scope", "relays", "memory", "describe", "life",
+]
+
+pub fn hub_is_state_kind(k : String) -> Bool {
+  station_common::str_array_contains(HUB_STATE_KINDS, k)
+}
+
+// ── which requests go which way ──
+
+/// Told and not answered by their result alone: delivered at least once, through the mailbox when the station
+/// cannot be asked now.
+pub let HUB_TELL_METHODS : Array[String] = [
+  "session.message", "session.notice", "session.put", "task.changed", "connect.event", "comma.changed", "share.changed",
+  "xshare.changed", "share.slots", "share.autoChats", "rig.changed", "rig.hello", "rig.log", "login.told", "move.told",
+  "retire.tell",
+]
+
+/// Answers or bodies that are streams of bytes: never through the hub.
+pub let HUB_STREAM_ONLY_METHODS : Array[String] = [
+  "file.get", "file.put", "task.file", "task.files", "session.file", "drive.walk", "drive.part", "drive.release",
+  "replica.put", "replica.get", "replica.chat", "move.repo.bundle", "move.open", "handover.put", "handover.rows",
+]
+
+/// Asked of each station online at once through one `fanout.ask`.
+pub let HUB_FANOUT_METHODS : Array[String] = ["search.query", "devices.list", "describe"]
+
+pub fn hub_is_tell(method : String) -> Bool {
+  station_common::str_array_contains(HUB_TELL_METHODS, method)
+}
+
+pub fn hub_is_ask_method(method : String) -> Bool {
+  method != "" && method != "peers" && !hub_is_tell(method) && !station_common::str_array_contains(HUB_STREAM_ONLY_METHODS, method)
+}
+
+/// Whether a request to `station` goes by iroh whatever the hub: bytes with it (`has_bytes`), a file asked whole,
+/// the roster, a method of streams.
+pub fn hub_iroh_only(station : String, request : base_codec::Json, has_bytes : Bool) -> Bool {
+  if station == "" || has_bytes {
+    return true
+  }
+  match request {
+    base_codec::Json::Obj(_) => ()
+    _ => return true
+  }
+  let method = station_common::json_str_field(request, "method").unwrap_or("")
+  method == "peers" || station_common::json_bool_field(request, "whole").unwrap_or(false) ||
+  station_common::str_array_contains(HUB_STREAM_ONLY_METHODS, method)
+}
+
+/// Where a request to a station goes, as `hub-transport.ts` sends it.
+pub enum HubRoute {
+  /// The hub's state as a peer (HUB_PEER): answered from the mirror, nothing sent.
+  Mirror
+  /// By iroh, as before the hub.
+  Iroh
+  /// Asked through the hub (`wake`: woken if asleep).
+  Ask(Bool)
+  /// Fails as a station not reachable now (the hub down and no falling back).
+  NoLink
+}
+
+pub fn hub_route(
+  station : String,
+  request : base_codec::Json,
+  has_bytes : Bool,
+  in_workspace : Bool,
+  connected : Bool,
+  fallback : Bool,
+) -> HubRoute {
+  if station == HUB_PEER {
+    return HubRoute::Mirror
+  }
+  if hub_iroh_only(station, request, has_bytes) || !in_workspace {
+    return HubRoute::Iroh
+  }
+  if !connected {
+    return if fallback { HubRoute::Iroh } else { HubRoute::NoLink }
+  }
+  let method = station_common::json_str_field(request, "method").unwrap_or("")
+  HubRoute::Ask(!hub_is_tell(method))
+}
+
+/// What a failed ask through the hub becomes, by the hub's code (`ask.err`), as PeerBus says failures.
+pub enum HubFailure {
+  /// The station answered with a refusal.
+  Refused
+  /// Not there now.
+  NoLink
+  /// Asked again by iroh.
+  Iroh
+  /// Told through its mailbox (a tell to a station asleep or away): kept until it wakes.
+  Tell
+  /// By iroh (a station from before the hub), and where iroh does not reach it either (`NoLink`), told through its
+  /// mailbox.
+  IrohThenTell
+  /// Any other failure, said as it is.
+  Other
+}
+
+pub fn hub_failure_route(code : String, method : String, fallback : Bool) -> HubFailure {
+  if code == "refused" {
+    return HubFailure::Refused
+  }
+  if code == "no_link" && fallback {
+    return if hub_is_tell(method) { HubFailure::IrohThenTell } else { HubFailure::Iroh }
+  }
+  if code == "no_link" || code == "sleeping" {
+    return if hub_is_tell(method) { HubFailure::Tell } else { HubFailure::NoLink }
+  }
+  if code == "too_large" || code == "hub_down" {
+    return if fallback { HubFailure::Iroh } else { HubFailure::NoLink }
+  }
+  HubFailure::Other
+}
+
+// ── the hub's address and its settings ──
+
+pub struct HubSettings {
+  pub url : String
+  /// "resident" or "serverless".
+  pub mode : String
+  pub token : Option[String]
+  pub fallback : Bool
+}
+
+fn index_of_byte(s : String, c : Int) -> Int {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) == c {
+      return i
+    }
+  }
+  -1
+}
+
+fn is_loopback_host(host : String) -> Bool {
+  host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// A hub's websocket URL with its path (`https:` taken as `wss:`, `http:` as `ws:`), or None when it may not be one:
+/// `wss:`, or `ws:` to a loopback host only; no credentials, no fragment.
+pub fn hub_url(raw : String) -> Option[String] {
+  let s = station_common::trim_ascii(raw)
+  let b = s.to_bytes()
+  let mut sep = -1
+  for i in 0..<(b.length() - 2) {
+    if (b[i].to_int() & 0xFF) == 58 && (b[i + 1].to_int() & 0xFF) == 47 && (b[i + 2].to_int() & 0xFF) == 47 {
+      sep = i
+      break
+    }
+  }
+  if sep <= 0 {
+    return None
+  }
+  let scheme = station_common::ascii_lower(station_common::slice_bytes_str(b, 0, sep))
+  let rest = station_common::slice_bytes_str(b, sep + 3, b.length())
+  if station_common::str_contains(rest, "@") || station_common::str_contains(rest, "#") ||
+  station_common::str_contains(rest, " ") {
+    return None
+  }
+  let rb = rest.to_bytes()
+  let mut slash = rb.length()
+  for i in 0..<rb.length() {
+    let c = rb[i].to_int() & 0xFF
+    if c == 47 || c == 63 {
+      slash = i
+      break
+    }
+  }
+  let authority = station_common::ascii_lower(station_common::slice_bytes_str(rb, 0, slash))
+  let mut path = station_common::slice_bytes_str(rb, slash, rb.length())
+  if authority == "" {
+    return None
+  }
+  let host = if station_common::str_has_prefix(authority, "[") {
+    let e = index_of_byte(authority, 93)
+    if e < 0 {
+      return None
+    }
+    station_common::slice_bytes_str(authority.to_bytes(), 0, e + 1)
+  } else {
+    let c = index_of_byte(authority, 58)
+    if c < 0 { authority } else { station_common::slice_bytes_str(authority.to_bytes(), 0, c) }
+  }
+  let ws_scheme = if scheme == "https" || scheme == "wss" {
+    "wss"
+  } else if scheme == "http" || scheme == "ws" {
+    "ws"
+  } else {
+    return None
+  }
+  if ws_scheme == "ws" && !is_loopback_host(host) {
+    return None
+  }
+  if path == "" || path == "/" {
+    path = HUB_PATH
+  }
+  Some(ws_scheme + "://" + authority + path)
+}
+
+/// Where a station's hub is, from its config (`hub.url`, `hub.mode`, `hub.token`, `hub.fallback`) or `env_url`
+/// (`STILLFAIL_HUB_URL`); None when there is none: the station is on the mesh alone, as always.
+pub fn hub_settings_of(config : base_codec::Json, env_url : String) -> Option[HubSettings] {
+  let hub = match base_codec::json_get(config, "hub") {
+    Some(base_codec::Json::Obj(f)) => base_codec::Json::Obj(f)
+    _ => base_codec::json_null()
+  }
+  let said = station_common::trim_ascii(station_common::json_str_field(hub, "url").unwrap_or(""))
+  let raw = if said != "" { said } else { station_common::trim_ascii(env_url) }
+  if raw == "" {
+    return None
+  }
+  let url = match hub_url(raw) {
+    Some(u) => u
+    None => return None
+  }
+  let mode = if station_common::json_str_field(hub, "mode").unwrap_or("") == "serverless" {
+    "serverless"
+  } else {
+    "resident"
+  }
+  let token = match station_common::json_str_field(hub, "token") {
+    Some(t) => if t == "" { None } else { Some(t) }
+    None => None
+  }
+  Some(HubSettings::{ url, mode, token, fallback: station_common::json_bool_field(hub, "fallback") != Some(false) })
+}
+
+/// Cloud-announced Hub routing from a station's presence `state` frame (`hub: { url, workspaces }`).
+pub struct CloudHub {
+  pub url : String
+  pub workspaces : Array[String]
+}
+
+/// Parses `body.hub` from a still.fail cloud `state` frame; None when absent or invalid.
+pub fn hub_cloud_of(raw : base_codec::Json) -> Option[CloudHub] {
+  match raw {
+    base_codec::Json::Obj(_) => ()
+    _ => return None
+  }
+  let raw_url = match station_common::json_str_field(raw, "url") {
+    Some(u) => station_common::trim_ascii(u)
+    None => return None
+  }
+  let url = match hub_url(raw_url) {
+    Some(u) => u
+    None => return None
+  }
+  let ws_arr = match base_codec::json_get(raw, "workspaces") {
+    Some(base_codec::Json::Arr(a)) => a
+    _ => return None
+  }
+  let workspaces : Array[String] = []
+  for i in 0..<ws_arr.length() {
+    match ws_arr[i] {
+      base_codec::Json::Str(s) => {
+        let trimmed = station_common::trim_ascii(s)
+        if trimmed != "" && !station_common::str_array_contains(workspaces, trimmed) {
+          workspaces.push(trimmed)
+        }
+      }
+      _ => ()
+    }
+  }
+  if workspaces.length() == 0 {
+    return None
+  }
+  Some(CloudHub::{ url, workspaces })
+}
+
+/// Resolves effective Hub settings: local config (`hub.url` / `STILLFAIL_HUB_URL`) overrides Cloud-announced `cloud_hub`.
+/// Returns `(HubSettings, cloud_managed)`.
+pub fn hub_effective_settings(
+  config_raw : base_codec::Json,
+  env_url : String,
+  cloud_hub : Option[CloudHub],
+) -> Option[(HubSettings, Bool)] {
+  match hub_settings_of(config_raw, env_url) {
+    Some(local) => Some((local, false))
+    None =>
+    match cloud_hub {
+      Some(ch) =>
+      match hub_url(ch.url) {
+        Some(url) =>
+        if ch.workspaces.length() > 0 {
+          Some((HubSettings::{ url, mode: "resident", token: None, fallback: true }, true))
+        } else {
+          None
+        }
+        None => None
+      }
+      None => None
+    }
+  }
+}
+
+/// Filters a station's full workspace memberships by an optional Cloud-announced allowlist
+/// and excludes locked (safe-mode) workspaces so Cloud never routes safe-mode traffic via Hub.
+pub fn hub_filter_workspaces(
+  full_workspaces : Array[String],
+  allowed : Option[Array[String]],
+  locked_workspaces : Array[String] = [],
+) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<full_workspaces.length() {
+    let ws = full_workspaces[i]
+    if station_common::str_array_contains(locked_workspaces, ws) {
+      continue
+    }
+    match allowed {
+      None => out.push(ws)
+      Some(allow) =>
+      if station_common::str_array_contains(allow, ws) {
+        out.push(ws)
+      }
+    }
+  }
+  out
+}
+
+/// Whether a cached station ML-DSA-87 JWT must be refreshed before sending `hello`.
+pub fn hub_token_needs_refresh(
+  expires_at_secs : Int64,
+  now_secs : Int64,
+  token_workspaces : Array[String],
+  wanted_workspaces : Array[String],
+) -> Bool {
+  if expires_at_secs - now_secs <= HUB_TOKEN_REFRESH_MARGIN_SECS {
+    return true
+  }
+  for i in 0..<wanted_workspaces.length() {
+    if !station_common::str_array_contains(token_workspaces, wanted_workspaces[i]) {
+      return true
+    }
+  }
+  false
+}
+
+// ── frames ──
+
+/// The most a frame of `type` may carry.
+pub fn hub_cap_of(frame_type : String) -> Int {
+  if frame_type == "state.put" || frame_type == "state.event" || frame_type == "state.sync.ok" {
+    HUB_STATE_MAX_BYTES
+  } else {
+    HUB_MSG_MAX_BYTES
+  }
+}
+
+/// A frame encoded, or (bytes, most) when it is too large to go (`too_large`). A sync answer is bounded per item.
+pub fn hub_encode(frame : base_codec::Json) -> Result[String, (Int, Int)] {
+  let t = station_common::json_str_field(frame, "type").unwrap_or("")
+  let most = hub_cap_of(t)
+  if t == "state.sync.ok" {
+    match base_codec::json_get(frame, "items") {
+      Some(base_codec::Json::Arr(items)) => {
+        for i in 0..<items.length() {
+          let n = base_codec::json_stringify(items[i]).to_bytes().length()
+          if n > most {
+            return Err((n, most))
+          }
+        }
+      }
+      _ => ()
+    }
+    return Ok(base_codec::json_stringify(frame))
+  }
+  let text = base_codec::json_stringify(frame)
+  let n = text.to_bytes().length()
+  if n > most {
+    return Err((n, most))
+  }
+  Ok(text)
+}
+
+fn nat_field(f : base_codec::Json, key : String) -> Bool {
+  match station_common::json_strict_int64_field(f, key) {
+    Some(n) => n >= 0L
+    None => false
+  }
+}
+
+fn str_field(f : base_codec::Json, key : String) -> Bool {
+  match station_common::json_str_field(f, key) {
+    Some(s) => s != ""
+    None => false
+  }
+}
+
+fn any_str_field(f : base_codec::Json, key : String) -> Bool {
+  match station_common::json_str_field(f, key) {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn has_field(f : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(f, key) {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn kind_field(f : base_codec::Json) -> Bool {
+  hub_is_state_kind(station_common::json_str_field(f, "kind").unwrap_or(""))
+}
+
+fn is_item(i : base_codec::Json) -> Bool {
+  kind_field(i) && any_str_field(i, "key") && nat_field(i, "seq") && any_str_field(i, "from")
+}
+
+/// ML-DSA-87 (FIPS 204 / CNSA 2.0) raw public key and signature lengths in bytes.
+pub let HUB_MLDSA87_PUBLIC_KEY_BYTES : Int = 2592
+pub let HUB_MLDSA87_SIGNATURE_BYTES : Int = 4627
+
+/// Canonical UTF-8 string signed by a station's ML-DSA-87 key over the Hub's challenge nonce.
+pub fn hub_hello_sign_message(
+  nonce : String,
+  station : String,
+  epoch : Int64,
+  workspaces : Array[String],
+) -> String {
+  let uniq : Array[String] = []
+  for i in 0..<workspaces.length() {
+    let w = workspaces[i]
+    if !station_common::str_array_contains(uniq, w) {
+      uniq.push(w)
+    }
+  }
+  uniq.sort()
+  let mut joined = ""
+  for i in 0..<uniq.length() {
+    if i > 0 {
+      joined = joined + ","
+    }
+    joined = joined + uniq[i]
+  }
+  "monoid-hub:v1:" + nonce + ":" + station + ":" + epoch.to_string() + ":" + joined
+}
+
+/// Canonical UTF-8 string signed by a user client's ML-DSA-87 key over the Hub's challenge nonce (`epoch = 0`).
+pub fn hub_client_hello_sign_message(
+  nonce : String,
+  client_id : String,
+  workspaces : Array[String],
+) -> String {
+  hub_hello_sign_message(nonce, client_id, 0L, workspaces)
+}
+
+/// Paths that must stay on direct iroh (lock proofs, bulk drive transfers, previews).
+pub fn hub_client_iroh_only_path(path : String) -> Bool {
+  let pb = path.to_bytes()
+  let stripped = if path.starts_with("/admin/api/") {
+    station_common::slice_bytes_str(pb, 10, pb.length())
+  } else if path == "/admin/api" {
+    "/"
+  } else if path.starts_with("/") {
+    path
+  } else {
+    "/" + path
+  }
+  let q = index_of_byte(stripped, 63)
+  let route = if q >= 0 {
+    station_common::slice_bytes_str(stripped.to_bytes(), 0, q)
+  } else {
+    stripped
+  }
+  route.starts_with("/mesh/leaf") || route == "/lock" || route.starts_with("/lock/") ||
+  route == "/drive/read" || route == "/drive/upload" || route.starts_with("/preview/")
+}
+
+/// A frame the hub sent, checked for the fields the station reads; None when it is none (dropped, never thrown).
+pub fn hub_decode_from_hub(text : String) -> Option[base_codec::Json] {
+  let f = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fields)) => base_codec::Json::Obj(fields)
+    _ => return None
+  }
+  let t = station_common::json_str_field(f, "type").unwrap_or("")
+  let ok = if t == "challenge" {
+    str_field(f, "nonce")
+  } else if t == "welcome" {
+    nat_field(f, "protocol") && any_str_field(f, "hubId") && any_str_field(f, "station") && nat_field(f, "epoch")
+  } else if t == "ping" || t == "pong" {
+    any_str_field(f, "id")
+  } else if t == "kicked" {
+    any_str_field(f, "reason")
+  } else if t == "state.put.ok" || t == "tell.ok" {
+    str_field(f, "id") && nat_field(f, "seq")
+  } else if t == "state.put.err" || t == "tell.err" || t == "ask.err" {
+    str_field(f, "id") && any_str_field(f, "code")
+  } else if t == "state.event" {
+    str_field(f, "workspace") && is_item(f)
+  } else if t == "state.sync.ok" {
+    str_field(f, "id") && str_field(f, "workspace") && nat_field(f, "headSeq") &&
+    (match base_codec::json_get(f, "items") {
+      Some(base_codec::Json::Arr(items)) => {
+        let mut all = true
+        for i in 0..<items.length() {
+          if !is_item(items[i]) {
+            all = false
+          }
+        }
+        all
+      }
+      _ => false
+    })
+  } else if t == "inbox.msg" {
+    nat_field(f, "seq") && str_field(f, "msgId") && str_field(f, "workspace") && any_str_field(f, "from") &&
+    has_field(f, "request")
+  } else if t == "ask.in" {
+    str_field(f, "id") && str_field(f, "workspace") && any_str_field(f, "from") && has_field(f, "request")
+  } else if t == "ask.ok" {
+    str_field(f, "id")
+  } else if t == "fanout.ask.ok" {
+    str_field(f, "id") &&
+    (match base_codec::json_get(f, "answers") {
+      Some(base_codec::Json::Obj(_)) => true
+      _ => false
+    })
+  } else if t == "sleep.ok" {
+    str_field(f, "id") && nat_field(f, "sleepSeq") && nat_field(f, "epoch")
+  } else if t == "sleep.rejected" {
+    str_field(f, "id") && any_str_field(f, "reason")
+  } else if t == "wake.task" {
+    str_field(f, "taskId") && str_field(f, "workspace") && str_field(f, "station") && nat_field(f, "attempt")
+  } else if t == "client.stations.ok" {
+    str_field(f, "id") && str_field(f, "workspace") &&
+    (match base_codec::json_get(f, "stations") {
+      Some(base_codec::Json::Arr(_)) => true
+      _ => false
+    })
+  } else if t == "client.life" {
+    str_field(f, "workspace") && str_field(f, "station") && str_field(f, "status")
+  } else if t == "connect.call.ok" {
+    str_field(f, "id") && has_field(f, "result")
+  } else if t == "connect.list.ok" {
+    str_field(f, "id") && (base_codec::json_get(f, "connects") is Some(Arr(_)))
+  } else if t == "connect.route.ok" {
+    str_field(f, "id") && nat_field(f, "revision")
+  } else if t == "connect.status.event" {
+    str_field(f, "workspace") && str_field(f, "connectId") && str_field(f, "state")
+  } else if t == "error" {
+    any_str_field(f, "code")
+  } else {
+    false
+  }
+  if ok { Some(f) } else { None }
+}
+
+fn obj(fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  base_codec::json_obj(fields)
+}
+
+fn s(v : String) -> base_codec::Json {
+  base_codec::json_str(v)
+}
+
+/// The station's hello as it connects: who it is, its workspaces, its epoch, cursor, and ML-DSA-87 proof.
+pub fn hub_hello(
+  station : String,
+  workspaces : Array[String],
+  mode : String,
+  cursor : HubCursor,
+  public_key : Option[String],
+  signature : Option[String],
+  token : Option[String],
+) -> base_codec::Json {
+  let f = [
+    ("type", s("hello")),
+    ("protocol", base_codec::json_int(HUB_PROTOCOL)),
+    ("role", s("station")),
+    ("caps", station_common::json_str_arr([HUB_STREAMS_V1, "connectors"])),
+    ("station", s(station)),
+    ("workspaces", station_common::json_str_arr(workspaces)),
+    ("mode", s(mode)),
+    ("epoch", base_codec::json_int64(cursor.epoch)),
+    ("lastInboxSeq", base_codec::json_int64(cursor.last_inbox_seq)),
+  ]
+  match public_key {
+    Some(pk) => f.push(("publicKey", s(pk)))
+    None => ()
+  }
+  match signature {
+    Some(sig) => f.push(("signature", s(sig)))
+    None => ()
+  }
+  match token {
+    Some(t) => f.push(("token", s(t)))
+    None => ()
+  }
+  obj(f)
+}
+
+pub fn hub_state_put(
+  id : String,
+  ws : String,
+  kind : String,
+  key : String,
+  value : base_codec::Json,
+  expected_seq : Option[Int64],
+) -> base_codec::Json {
+  let f = [("type", s("state.put")), ("id", s(id)), ("workspace", s(ws)), ("kind", s(kind)), ("key", s(key)), ("value", value)]
+  match expected_seq {
+    Some(n) => f.push(("expectedSeq", base_codec::json_int64(n)))
+    None => ()
+  }
+  obj(f)
+}
+
+pub fn hub_state_sync(id : String, ws : String, after_seq : Int64, kinds : Array[String], full : Bool) -> base_codec::Json {
+  obj([
+    ("type", s("state.sync")),
+    ("id", s(id)),
+    ("workspace", s(ws)),
+    ("afterSeq", base_codec::json_int64(after_seq)),
+    ("kinds", station_common::json_str_arr(kinds)),
+    ("full", base_codec::json_bool(full)),
+  ])
+}
+
+pub fn hub_ask(id : String, ws : String, to : String, request : base_codec::Json, timeout_ms : Int64, wake : Bool) -> base_codec::Json {
+  obj([
+    ("type", s("ask")),
+    ("id", s(id)),
+    ("workspace", s(ws)),
+    ("to", s(to)),
+    ("request", request),
+    ("timeoutMs", base_codec::json_int64(timeout_ms)),
+    ("wake", base_codec::json_bool(wake)),
+  ])
+}
+
+pub fn hub_tell(id : String, msg_id : String, ws : String, to : String, request : base_codec::Json) -> base_codec::Json {
+  obj([("type", s("tell")), ("id", s(id)), ("msgId", s(msg_id)), ("workspace", s(ws)), ("to", s(to)), ("request", request)])
+}
+
+pub fn hub_fanout_ask(id : String, ws : String, request : base_codec::Json, timeout_ms : Int64) -> base_codec::Json {
+  obj([
+    ("type", s("fanout.ask")),
+    ("id", s(id)),
+    ("workspace", s(ws)),
+    ("request", request),
+    ("timeoutMs", base_codec::json_int64(timeout_ms)),
+  ])
+}
+
+/// The answer to an `ask.in`: its result, or its error (`refused`: the station's refusal, as a stream's).
+pub fn hub_reply(id : String, result : Result[base_codec::Json, (String, Bool)]) -> base_codec::Json {
+  match result {
+    Ok(r) => obj([("type", s("reply")), ("id", s(id)), ("result", r)])
+    Err((e, refused)) =>
+    if refused {
+      obj([("type", s("reply")), ("id", s(id)), ("error", s(e)), ("refused", base_codec::json_bool(true))])
+    } else {
+      obj([("type", s("reply")), ("id", s(id)), ("error", s(e))])
+    }
+  }
+}
+
+pub fn hub_inbox_ack(seq : Int64) -> base_codec::Json {
+  obj([("type", s("inbox.ack")), ("seq", base_codec::json_int64(seq))])
+}
+
+pub fn hub_sleep_req(id : String, last_inbox_seq : Int64, epoch : Int64) -> base_codec::Json {
+  obj([
+    ("type", s("sleep.req")),
+    ("id", s(id)),
+    ("lastInboxSeq", base_codec::json_int64(last_inbox_seq)),
+    ("epoch", base_codec::json_int64(epoch)),
+    ("reason", s("idle")),
+  ])
+}
+
+pub fn hub_ping(id : String) -> base_codec::Json {
+  obj([("type", s("ping")), ("id", s(id))])
+}
+
+pub fn hub_pong(id : String) -> base_codec::Json {
+  obj([("type", s("pong")), ("id", s(id))])
+}
+
+// ── the cursor (`<data>/mesh/hub-cursor.json`) ──
+
+pub struct HubCursor {
+  pub mut epoch : Int64
+  pub mut last_inbox_seq : Int64
+  pub mut seen : Array[String]
+}
+
+pub fn HubCursor::empty() -> HubCursor {
+  HubCursor::{ epoch: 0L, last_inbox_seq: 0L, seen: [] }
+}
+
+/// Next boot epoch: strictly above `cursor.epoch`, floored at unix seconds so deleting `hub-cursor.json`
+/// never regresses below a prior epoch on the hub.
+pub fn hub_cursor_next_epoch(cursor : HubCursor, now_ms : Int64) -> Int64 {
+  let next = cursor.epoch + 1L
+  let floor = now_ms / 1000L
+  if floor > next { floor } else { next }
+}
+
+/// The cursor as kept (the file's text), or one from nothing where it is not one.
+pub fn hub_cursor_parse(text : String) -> HubCursor {
+  let raw = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fields)) => base_codec::Json::Obj(fields)
+    _ => return HubCursor::empty()
+  }
+  let nat = fn(key : String) -> Int64 {
+    match station_common::json_strict_int64_field(raw, key) {
+      Some(n) => if n >= 0L { n } else { 0L }
+      None => 0L
+    }
+  }
+  let seen = station_common::json_str_list(raw, "seen")
+  let kept = if seen.length() > HUB_SEEN_MOST {
+    let out : Array[String] = []
+    for i in (seen.length() - HUB_SEEN_MOST)..<seen.length() {
+      out.push(seen[i])
+    }
+    out
+  } else {
+    seen
+  }
+  HubCursor::{ epoch: nat("epoch"), last_inbox_seq: nat("lastInboxSeq"), seen: kept }
+}
+
+pub fn HubCursor::to_json(self : HubCursor) -> String {
+  base_codec::json_stringify(
+    obj([
+      ("epoch", base_codec::json_int64(self.epoch)),
+      ("lastInboxSeq", base_codec::json_int64(self.last_inbox_seq)),
+      ("seen", station_common::json_str_arr(self.seen)),
+    ]),
+  ) +
+  "\n"
+}
+
+// ── the mailbox: each message taken once, acknowledged cumulatively ──
+
+/// What to do with a mailbox message as it comes.
+pub enum InboxStep {
+  /// Acknowledged already, or being handled: nothing.
+  Skip
+  /// Taken before (by its msgId): acknowledged up to this seq (None: nothing new to acknowledge), not handled again.
+  Ack(Option[Int64])
+  /// Handle it, then say so (`HubInbox::handled`).
+  Handle
+}
+
+pub struct HubInbox {
+  pub mut acked : Int64
+  mut going : Array[Int64]
+  mut done : Array[Int64]
+  mut seen_order : Array[String]
+  mut seen_head : Int
+  mut seen_pos : Map[String, Int]
+}
+
+pub fn HubInbox::new(cursor : HubCursor) -> HubInbox {
+  let order : Array[String] = []
+  let pos : Map[String, Int] = Map::new()
+  for i in 0..<cursor.seen.length() {
+    let id = cursor.seen[i]
+    pos.set(id, order.length())
+    order.push(id)
+  }
+  HubInbox::{ acked: cursor.last_inbox_seq, going: [], done: [], seen_order: order, seen_head: 0, seen_pos: pos }
+}
+
+pub fn HubInbox::seen(self : HubInbox) -> Array[String] {
+  let out : Array[String] = []
+  for i in self.seen_head..<self.seen_order.length() {
+    let id = self.seen_order[i]
+    if self.seen_pos.get(id) == Some(i) {
+      out.push(id)
+    }
+  }
+  out
+}
+
+pub fn HubInbox::busy(self : HubInbox) -> Bool {
+  self.going.length() > 0
+}
+
+fn has_seq(xs : Array[Int64], seq : Int64) -> Bool {
+  for i in 0..<xs.length() {
+    if xs[i] == seq {
+      return true
+    }
+  }
+  false
+}
+
+fn without_seq(xs : Array[Int64], seq : Int64) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for i in 0..<xs.length() {
+    if xs[i] != seq {
+      out.push(xs[i])
+    }
+  }
+  out
+}
+
+pub fn HubInbox::take(self : HubInbox, seq : Int64, msg_id : String) -> InboxStep {
+  if seq <= self.acked || has_seq(self.going, seq) || has_seq(self.done, seq) {
+    return InboxStep::Skip
+  }
+  if self.seen_pos.contains(msg_id) {
+    self.done.push(seq)
+    return InboxStep::Ack(self.ack_top())
+  }
+  self.going.push(seq)
+  InboxStep::Handle
+}
+
+/// The message of `seq` handled (or failed: what fails here would fail again): the seq to acknowledge now, if any.
+/// Always records `msg_id` as seen even if the connection dropped while handling, so reconnect replay never re-runs it.
+pub fn HubInbox::handled(self : HubInbox, seq : Int64, msg_id : String) -> Option[Int64] {
+  self.remember(msg_id)
+  if !has_seq(self.going, seq) {
+    return None
+  }
+  self.going = without_seq(self.going, seq)
+  self.done.push(seq)
+  self.ack_top()
+}
+
+/// The connection lost: what was being handled comes again on the next one.
+pub fn HubInbox::lost(self : HubInbox) -> Unit {
+  self.going = []
+  self.done = []
+}
+
+fn HubInbox::remember(self : HubInbox, msg_id : String) -> Unit {
+  let idx = self.seen_order.length()
+  self.seen_order.push(msg_id)
+  self.seen_pos.set(msg_id, idx)
+  while self.seen_pos.length() > HUB_SEEN_MOST && self.seen_head < self.seen_order.length() {
+    let old = self.seen_order[self.seen_head]
+    if self.seen_pos.get(old) == Some(self.seen_head) {
+      self.seen_pos.remove(old)
+    }
+    self.seen_head = self.seen_head + 1
+  }
+  if self.seen_head >= HUB_SEEN_MOST {
+    let compact : Array[String] = []
+    let pos : Map[String, Int] = Map::new()
+    for i in self.seen_head..<self.seen_order.length() {
+      let id = self.seen_order[i]
+      if self.seen_pos.get(id) == Some(i) {
+        pos.set(id, compact.length())
+        compact.push(id)
+      }
+    }
+    self.seen_order = compact
+    self.seen_head = 0
+    self.seen_pos = pos
+  }
+}
+
+/// The highest seq with every one before it handled, as far as this connection heard them (seqs may skip).
+/// Single-pass O(|going| + |done|) without sorting.
+fn HubInbox::ack_top(self : HubInbox) -> Option[Int64] {
+  let has_going = self.going.length() > 0
+  let mut min_going = 0L
+  if has_going {
+    min_going = self.going[0]
+    for i in 1..<self.going.length() {
+      if self.going[i] < min_going {
+        min_going = self.going[i]
+      }
+    }
+  }
+  let mut top = self.acked
+  let left : Array[Int64] = []
+  for i in 0..<self.done.length() {
+    let d = self.done[i]
+    if !has_going || d < min_going {
+      if d > top {
+        top = d
+      }
+    } else {
+      left.push(d)
+    }
+  }
+  if top <= self.acked {
+    return None
+  }
+  self.done = left
+  self.acked = top
+  Some(top)
+}
+
+// ── a serverless station's sleep ──
+
+pub enum HubSleepPhase {
+  Awake
+  Draining
+  Asleep
+}
+
+/// The sleep of a serverless station: idle for HUB_IDLE_MS it drains and asks (`sleep.req`); let, it sleeps; refused,
+/// awake again; the connection lost while asking, never awake by itself, only once a later epoch was welcomed.
+pub struct HubSleepState {
+  pub mut phase : HubSleepPhase
+  pub mut unknown : Bool
+  mut idle_since : Option[Int64]
+  idle_ms : Int64
+}
+
+pub fn HubSleepState::new(idle_ms : Int64) -> HubSleepState {
+  HubSleepState::{ phase: HubSleepPhase::Awake, unknown: false, idle_since: None, idle_ms }
+}
+
+pub fn HubSleepState::takes_work(self : HubSleepState) -> Bool {
+  match self.phase {
+    HubSleepPhase::Awake => true
+    _ => false
+  }
+}
+
+/// Looked at now (`idle`: nothing runs, no mailbox message being handled): whether to ask to sleep now; the phase is
+/// Draining from here.
+pub fn HubSleepState::sample(self : HubSleepState, idle : Bool, connected : Bool, now : Int64) -> Bool {
+  if !self.takes_work() {
+    return false
+  }
+  if !idle {
+    self.idle_since = None
+    return false
+  }
+  let since = match self.idle_since {
+    Some(t) => t
+    None => {
+      self.idle_since = Some(now)
+      now
+    }
+  }
+  if now - since < self.idle_ms || !connected {
+    return false
+  }
+  self.phase = HubSleepPhase::Draining
+  true
+}
+
+/// What follows the hub's answer.
+pub enum HubSleepAfter {
+  /// Nothing (not draining, or an answer of a connection lost meanwhile).
+  Nothing
+  /// Let its connection go, then stop.
+  Sleep
+  /// Awake (refused): take what came.
+  Awake
+  /// Let, but work began here meanwhile: awake, connecting again as a later epoch (which the hub takes as awake).
+  AwakeAgain
+}
+
+/// The hub's answer: let (`sleep.ok`) or not, and whether the station is still idle now.
+pub fn HubSleepState::answered(self : HubSleepState, let_sleep : Bool, idle_now : Bool) -> HubSleepAfter {
+  // (one of a connection lost meanwhile is not taken: only a later epoch welcomed wakes it)
+  if self.unknown {
+    return HubSleepAfter::Nothing
+  }
+  match self.phase {
+    HubSleepPhase::Draining => ()
+    _ => return HubSleepAfter::Nothing
+  }
+  if let_sleep && idle_now {
+    self.phase = HubSleepPhase::Asleep
+    return HubSleepAfter::Sleep
+  }
+  self.phase = HubSleepPhase::Awake
+  self.idle_since = None
+  if let_sleep { HubSleepAfter::AwakeAgain } else { HubSleepAfter::Awake }
+}
+
+/// The connection lost: while draining, what the hub decided is not known (a later epoch is said at the next hello).
+/// Whether the epoch is to go up.
+pub fn HubSleepState::disconnected(self : HubSleepState) -> Bool {
+  match self.phase {
+    HubSleepPhase::Draining => {
+      self.unknown = true
+      true
+    }
+    _ => false
+  }
+}
+
+/// Welcomed (as a later epoch, after `disconnected`): awake again.
+pub fn HubSleepState::connected(self : HubSleepState) -> Unit {
+  if !self.unknown {
+    return
+  }
+  self.unknown = false
+  self.phase = HubSleepPhase::Awake
+  self.idle_since = None
+}

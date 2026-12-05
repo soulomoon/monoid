@@ -77,7 +77,7 @@ const live = (events: RuntimeEvent[]) => events.flatMap((e) => (e.type === "live
 const deltas = (events: RuntimeEvent[]) => live(events).flatMap((e) => (e.kind === "delta" ? [e.text] : []));
 
 /// What each step wrote, its deltas one after another joined: the program holds what a step writes a while and tells it
-/// as one (mb agents.mbt DELTAS_MS), as many as the time it took them to come makes.
+/// as one (mb stillfail-pion DELTAS_MS), as many as the time it took them to come makes.
 const written = (events: RuntimeEvent[]) =>
   live(events).reduce<{ id: string; field: string; text: string }[]>((out, e) => {
     if (e.kind !== "delta") return out;
@@ -414,7 +414,7 @@ describe("what a profile runs Grok Build on", () => {
     const q = grokQuotaOf({ config: { creditUsagePercent: 37.4, currentPeriod: { type: "USAGE_PERIOD_TYPE_WEEKLY", start: "2026-10-13T00:00:00Z", end: "2026-10-20T00:00:00Z" } }, subscription_tier: "SuperGrok" }, "zh");
     assert.equal(q.state, "ok");
     assert.equal(q.plan, "SuperGrok");
-    assert.deepEqual(q.windows, [{ label: "每周", usedPercent: 37, resetsAt: Date.parse("2026-10-20T00:00:00Z"), minutes: 7 * 24 * 60 }]);
+    assert.deepEqual(q.windows, [{ label: "每周", kind: "weekly", usedPercent: 37, resetsAt: Date.parse("2026-10-20T00:00:00Z"), minutes: 7 * 24 * 60 }]);
     assert.equal(grokQuotaOf({ config: {} }, "zh").state, "unavailable");
     assert.equal(grokQuotaOf({ config: {}, subscription_tier: "SuperGrok Heavy" }, "zh").plan, "SuperGrok Heavy");
     // Nothing used yet: Grok Build's answer leaves the zero out.

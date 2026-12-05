@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { conform } from "../src/conform.ts";
 import { holdLanguage, setCurrent } from "../src/i18n.ts";
 import * as p from "../src/present.ts";
+import { SHAPES } from "../src/shapes/schema.ts";
 import { packetsSince } from "../src/station/topics.ts";
 import * as clock from "../src/clock.ts";
 import * as format from "../src/format.ts";
@@ -186,6 +187,47 @@ test("a_connection_is_said_in_words_and_only_what_is_off_is_coloured", () => {
   shown = p.net({ path: null, rttMs: 1500, rxBytes: 0, txBytes: 0, samples: [] }, unnamed);
   assert.deepEqual([shown.path, shown.via, shown.down], ["正在选择线路", "choosing", "—"]);
   assert.deepEqual(shown.rtt, { text: "1.5 s", level: "red" });
+  assert.equal("p2p" in shown, false);
+  assert.equal("hub" in shown, false);
+
+  // Hub primary connection without P2P yet still marks `hub: true` so P2P-only surfaces (remote desktop) do not show Hub RTT.
+  const hubOnlyShown = p.net({ path: "hub", relay: "hub.monoid.build", rttMs: 801, rxBytes: 1000, txBytes: 500, samples: [sample(801, 0, 0)] }, named);
+  assert.equal(hubOnlyShown.hub, true);
+  assert.equal("p2p" in hubOnlyShown, false);
+  assert.equal((conform("StationNet", hubOnlyShown) as J).ok.hub, true);
+
+  // Hub primary connection with a live P2P (iroh) link beside it: both paths, RTTs and P2P loss are shaped.
+  const hubWithP2p: J = {
+    path: "hub",
+    relay: "hub.monoid.build",
+    rttMs: 801,
+    rxBytes: 1000,
+    txBytes: 500,
+    samples: [sample(801, 0, 0)],
+    p2p: { path: "direct", relay: null, rttMs: 23.4, sent: 200, lost: 4 },
+  };
+  const hubShown = p.net(hubWithP2p, named);
+  assert.equal(hubShown.path, "Hub hub.monoid.build");
+  assert.equal(hubShown.via, "direct");
+  assert.equal(hubShown.hub, true);
+  assert.deepEqual(hubShown.rtt, { text: "801 ms", level: "amber" });
+  assert.deepEqual(hubShown.p2p, {
+    path: "直连",
+    via: "direct",
+    rtt: { text: "23 ms", level: "ok" },
+    loss: { text: "丢包 2.0%", level: "amber" },
+  });
+  const hubRelayP2p = p.net({
+    ...hubWithP2p,
+    p2p: { path: "relay", relay: "relay.still.fail", rttMs: 1460, sent: 150, lost: 18 },
+  }, named);
+  assert.deepEqual(hubRelayP2p.p2p, {
+    path: "北京中继",
+    via: "relay",
+    rtt: { text: "1.5 s", level: "red" },
+    loss: { text: "丢包 12.0%", level: "red" },
+  });
+  assert.equal((conform("StationNet", hubShown) as J).ok.p2p.rtt.text, "23 ms");
 });
 
 test("a_rows_people_are_said_in_words_who_started_it_first", () => {
@@ -387,6 +429,32 @@ test("an_account_its_provider_refuses_says_so_whatever_its_check_found", () => {
   assert.equal(ok.checkText, "可用");
 });
 
+test("a_profile_on_a_server_its_station_starts_says_the_servers_state_and_nothing_while_it_is_cold", () => {
+  const on = (serving: J | undefined): [string, string] => {
+    const q = p.profile({ check: { state: "ok" }, access: { kind: "api-provider", provider: "portato" }, ...(serving === undefined ? {} : { serving }) });
+    return [q.checkText, q.checkTone];
+  };
+  // Cold (and any other profile): its check's words, green, which its row leaves out.
+  assert.deepEqual(on(undefined), ["可用", "green"]);
+  assert.deepEqual(on({ state: "cold" }), ["可用", "green"]);
+  const served = p.profile({ check: { state: "ok" }, access: { kind: "api-provider", provider: "portato" } });
+  assert.deepEqual([served.group, served.groupTitle], ["local", "本地"], "it has no key: not listed under API Key");
+  assert.equal(p.profile({ access: { kind: "api-provider", provider: "ollama", key: "" } }).group, "key");
+  assert.ok((SHAPES.StationProfile as J).fields.some((f: J) => f.name === "group"), "its page is sent the group, or it would offer a key");
+  assert.deepEqual(on({ state: "starting" }), ["启动中", "neutral"]);
+  assert.deepEqual(on({ state: "using" }), ["使用中", "neutral"]);
+  assert.deepEqual(on({ state: "warm" }), ["待命", "neutral"]);
+  assert.deepEqual(on({ state: "failed", error: "这台机器没装 Portato" }), ["启动失败：这台机器没装 Portato", "red"]);
+  assert.deepEqual(on({ state: "failed" }), ["启动失败", "red"]);
+  // A start that failed is trouble: said with why, counted for attention, and its next step a check (which starts it).
+  const failed = p.profile({ check: { state: "ok" }, access: { kind: "api-provider", provider: "portato" }, serving: { state: "failed", error: "Portato 反复退出" } });
+  assert.deepEqual([failed.trouble.title, failed.trouble.detail, failed.trouble.action], ["启动失败", "Portato 反复退出", "check"]);
+  assert.ok(typeof failed.trouble.next === "string" && failed.trouble.next !== "");
+  assert.equal(p.profile({ check: { state: "ok" }, serving: { state: "using" } }).trouble, null, "none while it runs");
+  // One turned off says that, whatever its server does.
+  assert.equal(p.profile({ enabled: false, serving: { state: "using" } }).checkText, "已停用");
+});
+
 test("a_profiles_check_line_leaves_out_the_address_that_is_its_name", () => {
   let q: J = { name: "claude5@example.com", check: { state: "ok", detail: "已登录，claude5@example.com，max" } };
   q = p.profile(q);
@@ -491,6 +559,18 @@ test("a_decision_agent_passes_the_chat_shape", () => {
   assert.equal(checked.ok.session.statusText, "需要你处理");
   const legacy = { ...checked.ok, status: "decision" };
   assert.equal((conform("ChatAgent", legacy) as J).ok.status, "decision");
+});
+
+test("a session paused at the account cap stays queued without a failure footer", () => {
+  const turn = { outcome: "failed", detail: "other: session_cap", endedAt: 5 };
+  const paused = { process: "cold", pending: 0, lastTurn: turn };
+  const footer = (session: J) => p.rowStateLine({ agents: [p.agentStated(session)] }, false);
+  assert.equal(p.sessionStatus(paused), "queued");
+  assert.equal(footer(paused), null);
+  assert.equal(p.sessionStatus({ ...paused, process: "running" }), "running");
+  const failed = { ...paused, lastTurn: { ...turn, detail: "other: unexpected" } };
+  assert.equal(p.sessionStatus(failed), "failed");
+  assert.equal(footer(failed)?.[0], "出错：未知错误");
 });
 
 test("a failed start with undelivered messages is failed until another attempt starts", () => {
@@ -614,6 +694,11 @@ test("what_a_profile_runs_what_can_be_taken_off_and_which_machine_logins_are_off
   assert.deepEqual(q.available, ["mine", "b", "a"]);
   assert.deepEqual(q.added, ["mine"]);
   assert.equal(q.modelsText, "3 个模型");
+  assert.deepEqual(q.disabledModels, []);
+  let d: J = p.profile({ models: ["a"], disabledModels: ["b", "c"], named: [], check: { models: ["a", "b", "c"] } });
+  assert.deepEqual(d.available, ["a", "b", "c"]);
+  assert.deepEqual(d.disabledModels, ["b", "c"]);
+  assert.equal(d.modelsText, "1 / 3 个模型");
   const c = { now: 0, offsetMin: 0 };
   let o: J = {
     profiles: [{ runtime: "claude", machine: true, models: [] }],
@@ -717,6 +802,41 @@ test("only spent quota chips count down, in short units", () => {
   assert.equal(p.refillsOf(null, 0, now).refillShort, undefined);
   for (const [minutes, figure] of [[0, "0m"], [60, "1h"], [65, "1h5m"], [2880, "2d"], [3120, "2d4h"]] as const) {
     assert.equal(p.refillsOf(now + minutes * 60_000, 0, now).refillShort, figure);
+  }
+});
+
+test("windows_are_named_and_marked_by_what_their_station_says_each_is_in_the_viewers_language", () => {
+  const c = { now: 1_790_467_200_000, offsetMin: 480 };
+  const w = (label: string, kind: string, minutes: number, group: string, scope: string, used: number) => ({ label, kind, group, minutes, usedPercent: used, resetsAt: null, scope });
+  const quota = {
+    state: "ok",
+    windows: [
+      w("每周 · Gemini", "weekly", 10_080, "Gemini", "gemini", 25), w("5 小时 · Gemini", "rolling", 300, "Gemini", "gemini", 10),
+      w("每周 · Claude / GPT", "weekly", 10_080, "Claude / GPT", "3p", 60), w("5 小时 · Claude / GPT", "rolling", 300, "Claude / GPT", "3p", 100),
+    ],
+    scoped: [w("每周 · Argon", "weekly", 10_080, "Argon", "Argon", 5)],
+  };
+  for (const [lang, hours, weekly] of [["ja", "5 時間", "毎週"], ["ko", "5시간", "매주"], ["zh-TW", "5 小時", "每週"], ["en", "5 hours", "Weekly"]] as const) {
+    setCurrent(lang);
+    try {
+      const want = [
+        [`${hours} · Gemini`, "Gemini 5H", 90], [`${weekly} · Gemini`, "Gemini W", 75], [`${hours} · Claude / GPT`, "Claude / GPT 5H", 0],
+        [`${weekly} · Claude / GPT`, "Claude / GPT W", 40], [`${weekly} · Argon`, "Argon W", 95],
+      ];
+      const shown = p.times({ quota }, c) as J;
+      assert.deepEqual(shown.quota.windows.map((x: J) => [x.label, x.mark, x.left]), want, lang);
+      assert.deepEqual((p.times(shown, c) as J).quota.windows.map((x: J) => [x.label, x.mark, x.left]), want, `${lang}: put again, the same`);
+    } finally {
+      setCurrent("zh");
+    }
+  }
+  // Copilot's premium requests, named in the viewer's language whatever language its station said them in.
+  setCurrent("ja");
+  try {
+    const copilot = p.times({ quota: { state: "ok", windows: [{ label: "Premium requests", kind: "premium", usedPercent: 40, resetsAt: null }] } }, c) as J;
+    assert.deepEqual(copilot.quota.windows.map((x: J) => [x.label, x.mark]), [["プレミアムリクエスト", "プレミアムリクエスト"]]);
+  } finally {
+    setCurrent("zh");
   }
 });
 
@@ -1206,7 +1326,7 @@ test("devin_fusion_pairings_factor_by_lead_and_sidekick_stay_removable_when_tick
       { id: "claude-opus-5-5", name: "Opus 5.5", maker: { id: "anthropic", name: "Anthropic" }, sides: [0] },
       { id: "gpt-6-sol", name: "GPT-6 Sol", maker: { id: "openai", name: "OpenAI" }, sides: [0] },
     ],
-    sides: [{ id: "swe-2-medium", name: "SWE-2 · 中", maker: { id: "devin", name: "Cognition" } }],
+    sides: [{ id: "swe-2-medium", name: "SWE-2 · Medium", maker: { id: "devin", name: "Cognition" } }],
   });
   assert.equal(p.buildFusion(null), null);
 });
@@ -1219,4 +1339,65 @@ test("colab CU credits balance keeps CU suffix with formatted decimal", () => {
   assert.equal(frac.creditsText, "2,489.95 CU");
   const dollar = p.times({ state: "ok", windows: [], credits: { balance: "12.5" } }, c) as Record<string, unknown>;
   assert.equal(dollar.creditsText, t("core-views.present.credits.balance", { balance: "12.5" }));
+});
+
+test("an additional budget is said as on, ahead of the included requests' counter but behind unlimited", () => {
+  const c = { now: 1_900_000_000_000, offsetMin: 480 };
+  const on = p.times({ state: "ok", windows: [], credits: { hasCredits: true, unlimited: false, balance: "0 / 300", overage: true } }, c) as Record<string, unknown>;
+  assert.equal(on.creditsText, t("core-views.present.credits.overage"));
+  const within = p.times({ state: "ok", windows: [], credits: { hasCredits: true, unlimited: false, balance: "216 / 300", overage: true } }, c) as Record<string, unknown>;
+  assert.equal(within.creditsText, t("core-views.present.credits.overage"));
+  const unlimited = p.times({ state: "ok", windows: [], credits: { hasCredits: true, unlimited: true, balance: null, overage: true } }, c) as Record<string, unknown>;
+  assert.notEqual(unlimited.creditsText, t("core-views.present.credits.overage"));
+  const off = p.times({ state: "ok", windows: [], credits: { hasCredits: false, unlimited: false, balance: "0 / 300" } }, c) as Record<string, unknown>;
+  assert.notEqual(off.creditsText, t("core-views.present.credits.overage"));
+});
+
+test("present.connect distinguishes Comma for Teams and personal Comma in both zh and en", () => {
+  const base = {
+    id: "comma",
+    kind: "comma",
+    mode: "multi-session",
+    enabled: true,
+    requireMention: true,
+    bind: { runtime: "claude", model: "claude-opus-5-5" },
+    connection: { state: "connected" },
+  };
+  const cft = p.connect({
+    ...base,
+    name: "Comma for Teams",
+    team: "Acme Org / Core Swarm",
+    comma: { server: "https://salix.comma.surf", token: "••••1234", product: "cft", tenantName: "Acme Org", groupName: "Core Swarm" },
+  }) as Record<string, unknown>;
+  assert.equal(cft.name, "Comma for Teams");
+  assert.equal(cft.team, "Acme Org / Core Swarm");
+  assert.equal(cft.placeText, "Acme Org / Core Swarm");
+
+  const cftNoTeam = p.connect({
+    ...base,
+    name: "Comma for Teams",
+    team: null,
+    comma: { server: "https://salix-staging.comma.surf", token: "••••1234", product: "cft" },
+  }) as Record<string, unknown>;
+  assert.equal(cftNoTeam.name, "Comma for Teams");
+  assert.equal(cftNoTeam.placeText, "salix-staging.comma.surf");
+
+  const personal = p.connect({
+    ...base,
+    name: "Personal Comma",
+    team: "Lin's Workspace",
+    comma: { server: "https://salix.comma.surf", token: "••••5678", product: "personal", tenantName: "Lin's Workspace" },
+  }) as Record<string, unknown>;
+  assert.equal(personal.name, t("web-pages.connect.comma.personal"));
+  assert.equal(personal.team, "Lin's Workspace");
+  assert.equal(personal.placeText, "Lin's Workspace");
+
+  const unknown = p.connect({
+    ...base,
+    name: "Comma",
+    team: null,
+    comma: { server: "https://salix.comma.surf", token: "••••9999" },
+  }) as Record<string, unknown>;
+  assert.equal(unknown.name, "Comma");
+  assert.equal(unknown.placeText, "salix.comma.surf");
 });

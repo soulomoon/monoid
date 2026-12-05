@@ -1,5 +1,5 @@
 #!/bin/bash
-# apps/mbui/scripts/beta.sh's deltas-deadline: the seconds `publish` gives a release's deltas, STILLFAIL_DELTAS_SECONDS
+# pion/app/scripts/beta.sh's deltas-deadline: the seconds `publish` gives a release's deltas, STILLFAIL_DELTAS_SECONDS
 # (60) and never past 35 s before the job's end (JOB_END), none at all (0 or less) when that leaves none, so the package
 # and its feed go out within the job (.github/AGENTS.md: deltas never hold back a release). The cases of main
 # 44efbac9's preview, 43981921907 (2026-11-17), each before its fix: linux x64 put with 60 s of the job left, all 60
@@ -15,7 +15,7 @@ fails=0
 expect() {
   local want=$1 at=$2 got
   shift 2
-  got=$(env -u JOB_END -u STILLFAIL_DELTAS_SECONDS MBUI_CACHE="$t" "$@" bash "$d/apps/mbui/scripts/beta.sh" deltas-deadline "$at")
+  got=$(env -u JOB_END -u STILLFAIL_DELTAS_SECONDS MBUI_CACHE="$t" "$@" bash "$d/pion/app/scripts/beta.sh" deltas-deadline "$at")
   if [ "$got" != "$want" ]; then
     echo "beta-deadline-test: at $at with ${*:-nothing set}: $got s, not $want" >&2
     fails=$((fails + 1))

@@ -1,0 +1,397 @@
+// `ActorsHost` (`ActorsProgram` equivalent) + `ActorShell` (`MbActor` equivalent) + `ProgramShell`,
+// implementing Contract §2–§4, Invariants 4/5/6, async callback reply ports (zero event-loop blocking),
+// all 10 Actors `post`s, 38 Actor `call`s, `Mirror` sync, `handleOwners`, `stateWriteOwners`,
+// `provisionalDeliveries` (3-arg strip + strict undo), `CLEANUP_AFTER_FORGET_RPCS`,
+// true async 30s `/mcp` pre-commit deadline + `StateWriteBusy` timed retry + zero closure leaks,
+// structured `RpcError` registry (`cause.id` lossless recovery), full dispatch tables
+// (27 `store.*`, 20 `deps.*`, 13 `agent.*`, 24 `node.*`+`"t"`, 27 `node.words`, 7 `tell`),
+// `changes` SSE bridge, `after`/`cancel`/`due` timer bridge (with shell clock),
+// `db` epoch switch, `quiet` detection, and exact-once teardown-then-exit(70) fail-stop.
+
+import "base_codec"
+import "station_common"
+
+/// Pre-commit `/mcp` `stateForTurn` / `node.stateWrite` deadline (Contract Invariant 6).
+pub let MCP_STATE_WRITE_DEADLINE_MS : Int64 = 30000.to_int64()
+
+/// Initial and maximum backoff for async `StateWriteBusy` (`SQLITE_BUSY`/`SQLITE_LOCKED` = 5/6) retries.
+pub let STATE_WRITE_BUSY_INITIAL_MS : Int64 = 10.to_int64()
+pub let STATE_WRITE_BUSY_MAX_MS : Int64 = 250.to_int64()
+
+/// Maximum idle retired actors retained for post-forget cleanup RPCs (`mb-actor.ts:310`).
+pub let MAX_IDLE_RETIRED_ACTORS : Int = 512
+
+/// Maximum retained structured RPC errors in `ActorsHost.error_registry` (`mb-actor.ts:569`).
+pub let MAX_ERROR_REGISTRY : Int = 256
+
+/// Maximum terminal `/mcp` stateWrite outcomes retained in `state_write_outcomes` (FIFO eviction).
+pub let MAX_STATE_WRITE_OUTCOMES : Int = 256
+
+// ---------------------------------------------------------------------------
+// Structured RPC Error & Call Error Recovery
+// ---------------------------------------------------------------------------
+
+pub struct RpcError {
+  pub message : String
+  pub said : Bool
+  pub missing : Bool
+  pub kind : String
+  pub timed_out : Bool
+  pub actor_closed : Bool
+  pub busy : Bool
+  pub refused : Bool
+  pub open_abort : Option[String]
+  pub auth : Bool
+  pub auth_profile : Option[String]
+}
+
+pub fn RpcError::simple(message : String) -> RpcError {
+  RpcError::{
+    message: message,
+    said: false,
+    missing: false,
+    kind: "Error",
+    timed_out: false,
+    actor_closed: false,
+    busy: false,
+    refused: false,
+    open_abort: None,
+    auth: false,
+    auth_profile: None,
+  }
+}
+
+pub fn RpcError::refused(message : String) -> RpcError {
+  RpcError::{
+    ..RpcError::simple(message),
+    kind: "Refused",
+    refused: true,
+  }
+}
+
+pub fn RpcError::actor_closed() -> RpcError {
+  RpcError::{
+    ..RpcError::simple("actor closed"),
+    actor_closed: true,
+  }
+}
+
+pub fn RpcError::state_write_timed_out() -> RpcError {
+  RpcError::{
+    ..RpcError::simple("stateWrite timed out"),
+    timed_out: true,
+  }
+}
+
+pub fn RpcError::state_write_busy(message : String = "SQLITE_BUSY") -> RpcError {
+  RpcError::{
+    ..RpcError::simple(message),
+    kind: "StateWriteBusy",
+    busy: true,
+  }
+}
+
+pub fn RpcError::to_json(self : RpcError, id : Int, runtime : String) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_int(id)),
+    ("message", base_codec::json_str(self.message)),
+    ("said", base_codec::json_bool(self.said)),
+    ("missing", base_codec::json_bool(self.missing)),
+    ("runtime", base_codec::json_str(runtime)),
+    ("kind", base_codec::json_str(self.kind)),
+  ]
+  if self.timed_out {
+    fields.push(("timedOut", base_codec::json_bool(true)))
+  }
+  if self.actor_closed {
+    fields.push(("actorClosed", base_codec::json_bool(true)))
+  }
+  if self.refused {
+    fields.push(("refused", base_codec::json_bool(true)))
+  }
+  match self.open_abort {
+    Some(why) => fields.push(("openAbort", base_codec::json_str(why)))
+    None => ()
+  }
+  if self.auth {
+    fields.push(("auth", base_codec::json_bool(true)))
+    match self.auth_profile {
+      Some(pid) => fields.push(("authProfile", base_codec::json_str(pid)))
+      None => ()
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+// ---------------------------------------------------------------------------
+// Mirror State (`mb-actor.ts:34-52`)
+// ---------------------------------------------------------------------------
+
+pub struct MirrorIdentity {
+  pub model : Option[String]
+  pub effort : Option[String]
+  pub runtime : String
+}
+
+pub struct UnreadEntry {
+  pub thread : Int
+  pub seq : Int
+  pub ts : String
+}
+
+pub struct Mirror {
+  pub queued : Int
+  pub seen : Int
+  pub turn : Option[String]
+  pub warm : Bool
+  pub deferred_end : Bool
+  pub codex_update : Bool
+  pub agent : Option[Int]
+  pub idle_since : Int64
+  pub notices : Int
+  pub waiting : Bool
+  pub refill : Bool
+  pub tools_retry : Bool
+  pub start_failed : Bool
+  pub unread : Array[UnreadEntry]
+  pub identity : Option[MirrorIdentity]
+  pub runtime : String
+  pub closed : Bool
+}
+
+pub fn Mirror::initial(runtime : String, now_ms : Int64) -> Mirror {
+  Mirror::{
+    queued: 0,
+    seen: 0,
+    turn: None,
+    warm: false,
+    deferred_end: false,
+    codex_update: false,
+    agent: None,
+    idle_since: now_ms,
+    notices: 0,
+    waiting: false,
+    refill: false,
+    tools_retry: false,
+    start_failed: false,
+    unread: [],
+    identity: None,
+    runtime: runtime,
+    closed: false,
+  }
+}
+
+pub fn mirror_from_json(j : base_codec::Json, fallback_runtime : String, now_ms : Int64) -> Mirror {
+  let unread : Array[UnreadEntry] = []
+  match base_codec::json_get(j, "unread") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Arr(triple) => {
+            if triple.length() >= 3 {
+              let t = match triple[0] {
+                base_codec::Json::Num(n, _) => n.to_int()
+                _ => 0
+              }
+              let seq = match triple[1] {
+                base_codec::Json::Num(n, _) => n.to_int()
+                _ => 0
+              }
+              let ts = match triple[2] {
+                base_codec::Json::Str(s) => s
+                _ => ""
+              }
+              unread.push(UnreadEntry::{ thread: t, seq: seq, ts: ts })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let rt = (station_common::json_str_field(j, "runtime")).unwrap_or(fallback_runtime)
+  let identity = match base_codec::json_get(j, "identity") {
+    Some(id_obj) => {
+      match id_obj {
+        base_codec::Json::Obj(_) => {
+          Some(MirrorIdentity::{
+            model: station_common::json_str_field(id_obj, "model"),
+            effort: station_common::json_str_field(id_obj, "effort"),
+            runtime: (station_common::json_str_field(id_obj, "runtime")).unwrap_or(rt),
+          })
+        }
+        _ => None
+      }
+    }
+    None => None
+  }
+  Mirror::{
+    queued: station_common::json_int_field(j, "queued").unwrap_or(0),
+    seen: station_common::json_int_field(j, "seen").unwrap_or(0),
+    turn: station_common::json_str_field(j, "turn"),
+    warm: station_common::json_bool_field(j, "warm").unwrap_or(false),
+    deferred_end: station_common::json_bool_field(j, "deferredEnd").unwrap_or(false),
+    codex_update: station_common::json_bool_field(j, "codexUpdate").unwrap_or(false),
+    agent: station_common::json_int_field(j, "agent"),
+    idle_since: station_common::json_int64_field(j, "idleSince").unwrap_or(now_ms),
+    notices: station_common::json_int_field(j, "notices").unwrap_or(0),
+    waiting: station_common::json_bool_field(j, "waiting").unwrap_or(false),
+    refill: station_common::json_bool_field(j, "refill").unwrap_or(false),
+    tools_retry: station_common::json_bool_field(j, "toolsRetry").unwrap_or(false),
+    start_failed: station_common::json_bool_field(j, "startFailed").unwrap_or(false),
+    unread: unread,
+    identity: identity,
+    runtime: rt,
+    closed: station_common::json_bool_field(j, "closed").unwrap_or(false),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Async Callback Ports (`ProgramShell`, `AgentSessionHandle`, `ActorDispatchPorts`)
+// ---------------------------------------------------------------------------
+
+/// Pseudo-actor shell (`#live`, `#jobs`, `#remote`) with async reply callback.
+pub struct ProgramShell {
+  pub key : String
+  pub runtime : String
+  pub uncounted : Bool
+  /// Optional shell-specific clock used when `{"after": id, "ms": ms, "on": key}` targets this shell.
+  pub clock_now : Option[() -> Int64]
+  /// Async RPC handler: invoke `reply(Ok(val) | Err(err))` once when ready (never blocks event loop).
+  pub asked : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  pub told : (String, Array[base_codec::Json]) -> Unit
+}
+
+/// Runtime `AgentSession` handle registered with an actor (`agent.*` 13 RPCs: 6 host cases + 7 methods).
+/// `dispose` and `call_method` use async reply callbacks so `agent.prompt`/`compact`/`dispose` never block.
+pub struct AgentSessionHandle {
+  pub busy : () -> Bool
+  pub background : () -> Array[base_codec::Json]
+  pub mcp_url : () -> Option[String]
+  pub can_compact : () -> Bool
+  pub dispose : ((Result[Unit, RpcError]) -> Unit) -> Unit
+  /// Async handler for the 7 `AgentSession` methods: `abort`, `backgroundTools`, `compact`,
+  /// `lentExpired`, `prompt`, `signInExpired`, `steer`.
+  pub call_method : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+}
+
+/// Async dispatch ports for a Session Actor covering ALL 27 `store.*`, 20 `deps.*`, 24 `node.*`+`"t"`,
+/// 27 `node.words`, and 7 `tell` ops. Every RPC handler receives a once-only `reply` callback so
+/// async I/O (`node.open`, `pendingAndFormat`, `notice`, `withChoices`, `profileId`, etc.) never blocks.
+pub struct ActorDispatchPorts {
+  pub store_call : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  /// Optional dep handler: returns `true` if the dep is provided (and will invoke `reply`),
+  /// or `false` if absent so the host applies Contract §3.1 defaults (`canAuthRetry` -> `true`, others -> `null`).
+  pub deps_call : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Bool
+  /// Async handler for `node.<name>` (23 ops) and bare `"t"` (1 op).
+  pub node_call : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  /// Async handler for all 27 frozen `node.words` sub-keys.
+  pub words_call : (String, Array[base_codec::Json], (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  /// Handles all 7 actor `tell` ops.
+  pub on_tell : (String, Array[base_codec::Json]) -> Unit
+}
+
+// ---------------------------------------------------------------------------
+// Timer Bridge (`after` / `cancel` / `due`) & Async `/mcp` StateWrite Records
+// ---------------------------------------------------------------------------
+
+pub struct PendingTimer {
+  pub id : Int
+  pub fire_at_ms : Int64
+  pub on_key : Option[String]
+}
+
+/// Tracks an active in-flight `/mcp` `stateForTurn` -> `node.stateWrite` transaction (Invariant 6).
+/// Deleted from `ActorsHost.state_write_records` immediately upon commit, timeout, disconnect, or exit
+/// so `commit_fn` / `on_http_status` / `pending_rpc_reply` closures NEVER leak!
+pub struct StateWriteRecord {
+  pub token : Int
+  pub actor_id : Int
+  pub turn_id : String
+  pub state : base_codec::Json
+  pub created_at_ms : Int64
+  pub deadline_ms : Int64
+  pub mut retry_count : Int
+  pub mut next_backoff_ms : Int64
+  /// When `Some(ts)`, a `StateWriteBusy` retry is scheduled to run asynchronously at `ts` (via `pump_state_write_retries`).
+  pub mut retry_at_ms : Option[Int64]
+  /// Pending `node.stateWrite` RPC reply callback held across async `StateWriteBusy` retries.
+  pub mut pending_rpc_reply : Option[(Result[base_codec::Json, RpcError]) -> Unit]
+  /// Callback notifying the `/mcp` HTTP handler of final HTTP status (`200` on commit, `503` on timeout/disconnect/exit).
+  pub on_http_status : (Int) -> Unit
+  pub commit_fn : (String, base_codec::Json) -> Result[Unit, RpcError]
+}
+
+/// Lightweight terminal outcome of a completed/expired `/mcp` stateWrite (holds zero closures).
+pub struct StateWriteOutcome {
+  pub committed : Bool
+  pub http_status : Int
+  pub retry_count : Int
+}
+
+pub struct PendingCall {
+  pub id : Int
+  pub owner_id : Option[Int]
+  pub state_write_token : Option[Int]
+  pub on_done : (Result[base_codec::Json, String]) -> Unit
+}
+
+/// Leaf once-only guard ensuring every async RPC `reply` callback runs at most once.
+struct ReplyOnceGuard {
+  mut replied : Bool
+}
+
+// ---------------------------------------------------------------------------
+// ActorShell & ActorsHost
+// ---------------------------------------------------------------------------
+
+enum TargetKind {
+  SessionActor(ActorShell)
+  Shell(ProgramShell)
+}
+
+pub struct ActorShell {
+  pub instance_id : Int
+  pub key : String
+  pub mut runtime : String
+  pub ports : ActorDispatchPorts
+  pub mut mirror : Mirror
+  pub mut sent : Int
+  pub mut read_at : Int
+  pub mut last_call_id : Int
+  pub mut closed : Bool
+  pub agents : Map[Int, AgentSessionHandle]
+  pub mut on_state_change : Option[() -> Unit]
+}
+
+pub fn ActorShell::process_state(self : ActorShell) -> String {
+  let busy = match self.mirror.agent {
+    Some(h) => {
+      match self.agents.get(h) {
+        Some(sess) => (sess.busy)()
+        None => false
+      }
+    }
+    None => false
+  }
+  let has_turn = match self.mirror.turn {
+    Some(_) => true
+    None => false
+  }
+  if has_turn || self.mirror.warm || self.mirror.deferred_end || self.mirror.codex_update || busy {
+    return "running"
+  }
+  match self.mirror.agent {
+    Some(_) => "warm"
+    None => "cold"
+  }
+}
+
+pub fn ActorShell::settled(self : ActorShell) -> Bool {
+  self.sent == self.mirror.seen && self.mirror.queued == 0
+}
+
+pub fn ActorShell::current_turn_id(self : ActorShell) -> Option[String] {
+  self.mirror.turn
+}

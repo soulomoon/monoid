@@ -1,0 +1,1398 @@
+// Joining a workspace's vault and asking for a vault's key, 1:1 with `client/core-ts/src/views/vault.ts`
+// `requestJoin`, `cancelJoin`, `dismissJoin`, `#publishJoin`, `#publishJoinDismiss`, `ask`, `#publishAsk`, `#publish`,
+// `#certify`, `hidePrompt`, `readJoinsPages`, `readJoins`, `backfillJoins`, `backfillAsks`, `mergeJoin`,
+// `mergeJoinDismiss`, `mergeDiscoverable`, `seedDiscoverable`, `verifiedJoinAt`, `verifiedAskAt`, `joinDismissValid`
+// and `joinDismissFloor`. Every record is checked by the rules (`vault_core::join_ask_ok`, `join_dismiss_ok`,
+// `ask_ok`) against the lock the vaults go by before it is held; a station's receipt is taken only where it is the
+// record sent or a later one of the same signer, and only while what the call was asked under stands.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "store"
+import "sql"
+import "vault"
+import "vault_core"
+
+/// The workspace vaults a person may ask to join shown at most (`MAX_DISCOVERABLE_SHOWN`).
+let VAULT_DISCOVERABLE_SHOWN : Int = 4
+
+/// The join requests a vault's row shows at most (`MAX_JOIN_REQUESTS_SHOWN`).
+let VAULT_JOIN_REQUESTS_SHOWN : Int = 32
+
+/// The pages of `/vault/joins` read past the first in one sync (`MAX_JOIN_PAGES_PER_SYNC`).
+let VAULT_JOIN_PAGES : Int = 8
+
+// ── what one station said, of a write sent to them all ──
+
+/// What one station said to a record sent to every station (`answersOf` with `tookOrRefused`): what it took, or its
+/// refusal with its status (0: not reached, or no answer).
+enum VaultSaid {
+  Took(String, base_codec::Json)
+  Refused(String, Int, protocol::CoreError)
+}
+
+/// One sending of a record to many stations (`answersOf`): what came, how many are left, whether it is over.
+struct VaultFan {
+  said : Array[VaultSaid]
+  mut left : Int
+  mut over : Bool
+  mut later : Bool
+  k : (Array[VaultSaid]) -> Unit
+}
+
+fn ClientCore::vault_fan_end(self : ClientCore, f : VaultFan) -> Unit {
+  let _ = self
+  if f.over {
+    return
+  }
+  f.over = true
+  (f.k)(f.said.copy())
+}
+
+/// `one` asked of each of `stations` at once; `k` once with what came: as soon as one took it, `LOCK_OTHERS_MS` after
+/// the first refusal, as all came, or `LOCK_TAKEN_MS` at most.
+fn ClientCore::vault_fan_k(
+  self : ClientCore,
+  stations : Array[String],
+  one : (String, (VaultSaid) -> Unit) -> Unit,
+  k : (Array[VaultSaid]) -> Unit,
+) -> Unit {
+  let f = VaultFan::{ said: [], left: stations.length(), over: false, later: false, k: k }
+  if stations.length() == 0 {
+    self.vault_fan_end(f)
+    return
+  }
+  // timer: a deadline (`TAKEN_MS`), as `answersOf` waits at most
+  self.rt.after_with(LOCK_TAKEN_MS, fn() -> Unit { self.vault_fan_end(f) }, true, "vault:fan-taken")
+  for s in stations {
+    let came = [false]
+    one(s, fn(r : VaultSaid) -> Unit {
+      if came[0] || f.over {
+        return
+      }
+      came[0] = true
+      f.said.push(r)
+      f.left -= 1
+      match r {
+        VaultSaid::Took(_, _) => self.vault_fan_end(f)
+        VaultSaid::Refused(_, _, _) =>
+        if f.left == 0 {
+          self.vault_fan_end(f)
+        } else if !f.later {
+          f.later = true
+          // timer: a deadline (`OTHERS_MS` after a refusal, as `tookOrRefused` waits for the others)
+          self.rt.after_with(LOCK_OTHERS_MS, fn() -> Unit { self.vault_fan_end(f) }, true, "vault:fan-others")
+        }
+      }
+    })
+  }
+}
+
+/// One request of a station of `ws` (`#stationGuarded`): its answer only while `ok` holds as it is sent and answered.
+fn ClientCore::vault_ask_one(
+  self : ClientCore,
+  ws : String,
+  station : String,
+  method : String,
+  path : String,
+  body : base_codec::Json,
+  ok : () -> Bool,
+  k : (VaultSaid) -> Unit,
+) -> Unit {
+  let address = ws + "/" + station
+  match self.write_refused(address) {
+    Some(e) => {
+      k(VaultSaid::Refused(station, 0, e))
+      return
+    }
+    None => ()
+  }
+  let sent = self.vault_send(address, method, path, body, fn(st : Int, said : base_codec::Json) -> Unit {
+    if !ok() {
+      k(VaultSaid::Refused(station, 0, self.vault_stale()))
+    } else if vault_ok_status(st) {
+      k(VaultSaid::Took(station, said))
+    } else if st == 0 {
+      k(VaultSaid::Refused(station, 0, vault_err("offline", i18n::tr(self.lang, "core-misc.vault.noStation", []))))
+    } else {
+      k(VaultSaid::Refused(station, st, self.station_refusal(st, said)))
+    }
+  }, on_drop=fn() -> Unit { k(VaultSaid::Refused(station, 0, self.vault_stale())) }, may=ok)
+  if !sent {
+    k(VaultSaid::Refused(station, 0, vault_err("offline", i18n::tr(self.lang, "core-misc.vault.noStation", []))))
+  }
+}
+
+/// The refusals of what came, with their statuses.
+fn vault_refusals(said : Array[VaultSaid]) -> Array[(Int, protocol::CoreError)] {
+  let out : Array[(Int, protocol::CoreError)] = []
+  for r in said {
+    match r {
+      VaultSaid::Refused(_, st, e) => out.push((st, e))
+      VaultSaid::Took(_, _) => ()
+    }
+  }
+  out
+}
+
+/// Whether a station's refusal says the record does not hold under the lock it goes by (`isLockTrustRefusal`).
+fn vault_trust_refusal(e : protocol::CoreError) -> Bool {
+  e.code == "lock_unconfirmed" || e.code == "vault_not_device" || e.code == "vault_invalid"
+}
+
+/// Why none of the stations took it (`#publishJoin`'s and `#publishAsk`'s refusal): stale, from before, refused by
+/// the lock, forbidden, else none reached (`unsent`, said by `none_key`).
+/// `ask` (a key ask's, `#publishAsk`): whether it names one approver, so that a station from before refuses its shape
+/// (`400 vault_invalid` naming the shape without `to`), its target refused and a different ask kept said as such.
+fn ClientCore::vault_none_took(self : ClientCore, errs : Array[(Int, protocol::CoreError)], old_key : String, refused_key : String, none_key : String, join : Bool, ask : Option[Bool] = None) -> protocol::CoreError {
+  for e in errs {
+    if e.1.code == "auth_stale" {
+      return e.1
+    }
+  }
+  let all = fn(p : ((Int, protocol::CoreError)) -> Bool) -> Bool {
+    if errs.length() == 0 {
+      return false
+    }
+    for e in errs {
+      if !p(e) {
+        return false
+      }
+    }
+    true
+  }
+  let old_shape = fn(e : (Int, protocol::CoreError)) -> Bool {
+    ask == Some(true) && e.0 == 400 && e.1.code == "vault_invalid" && e.1.message.contains("{v: 1, ws, vault, device, box, at, sig}")
+  }
+  if all(fn(e : (Int, protocol::CoreError)) -> Bool { (e.0 == 404 && e.1.code != "vault_unknown") || old_shape(e) }) {
+    return vault_err("vault_station_old", i18n::tr(self.lang, old_key, []))
+  }
+  if join && all(fn(e : (Int, protocol::CoreError)) -> Bool { e.1.code == "vault_box_missing" }) {
+    return vault_err("vault_box_missing", i18n::tr(self.lang, "core-misc.vault.joinBoxMissing", []))
+  }
+  if join && all(fn(e : (Int, protocol::CoreError)) -> Bool { e.1.code == "vault_unknown" }) {
+    return vault_err("vault_unknown", i18n::tr(self.lang, "core-misc.vault.unknown", []))
+  }
+  for e in errs {
+    if vault_trust_refusal(e.1) {
+      return vault_err("vault_ask_refused", i18n::tr(self.lang, refused_key, []))
+    }
+  }
+  for e in errs {
+    if ask.is_some() && e.1.code == "vault_ask_target_invalid" {
+      return vault_err("vault_ask_target_invalid", i18n::tr(self.lang, "core-misc.vault.askTargetInvalid", []))
+    }
+  }
+  for e in errs {
+    if e.0 == 403 {
+      return e.1
+    }
+  }
+  for e in errs {
+    if ask.is_some() && e.1.code == "vault_ask_unconfirmed" {
+      return vault_err("vault_ask_unconfirmed", i18n::tr(self.lang, "core-misc.vault.askUnconfirmed", []))
+    }
+  }
+  vault_err("vault_ask_unsent", i18n::tr(self.lang, none_key, []))
+}
+
+fn ClientCore::vault_station_ids(self : ClientCore, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in list_workspace_stations(self.db, ws) {
+    out.push(s.id)
+  }
+  out
+}
+
+fn ClientCore::vault_ws_cap(self : ClientCore, ws : String) -> WorkspaceCapability {
+  self.auth.capture_workspace(ws, track_vault_global=true, sub=Some(self.membership.effective_sub()))
+}
+
+fn ClientCore::vault_ws_cap_ok(self : ClientCore, cap : WorkspaceCapability, epoch : Int64) -> Bool {
+  self.account_epoch == epoch && cap.is_valid(self.auth, current_sub=Some(self.membership.effective_sub()))
+}
+
+// ── joins, as held ──
+
+fn vault_join_fits(lock : Option[vault::LockView], a : base_codec::Json) -> Bool {
+  match lock {
+    Some(l) => vault_core::join_ask_ok(l, codec_to_form(a), false).is_none()
+    None => false
+  }
+}
+
+/// Whether an admin's dismissal holds (`joinDismissValid`): against the vault held, else by any managing admin's own
+/// device signing it for that vault.
+fn vault_join_dismiss_valid(lock : vault::LockView, v : Option[base_codec::Json], d : base_codec::Json) -> Bool {
+  let is_admin = fn(s : String) -> Bool { vault_is_admin(lock, s) }
+  match v {
+    Some(x) => vault_core::join_dismiss_ok(lock, codec_to_form(x), codec_to_form(d), is_admin).is_none()
+    None => {
+      let key = vj_sig_key(d)
+      let admins : Array[base_codec::Json] = []
+      for e in vault_entries(lock) {
+        let dv = e.1
+        if dv.kind == "app" && dv.own && dv.sign_key == Some(key) && lock.members.contains(dv.sub) && vault_is_admin(lock, dv.sub) {
+          admins.push(base_codec::json_str(dv.sub))
+        }
+      }
+      if admins.length() == 0 {
+        return false
+      }
+      let rec = base_codec::json_obj([
+        ("id", base_codec::json_str(vj_text(d, "vault"))),
+        ("scope", base_codec::json_str("workspace")),
+        ("members", base_codec::json_arr(admins)),
+      ])
+      vault_core::join_dismiss_ok(lock, codec_to_form(rec), codec_to_form(d), is_admin).is_none()
+    }
+  }
+}
+
+/// The highest `upTo` an admin dismissed of `sub`'s asks to join `vid` (`joinDismissFloor`), -1 for none.
+fn vault_join_dismiss_floor(lock : vault::LockView, h : VaultHeldEdit, v : Option[base_codec::Json], vid : String, sub : String) -> Int64 {
+  match h.get_in("joinDismisses", vid) {
+    Some(m) =>
+    match base_codec::json_get(m, sub) {
+      Some(d) => if vault_join_dismiss_valid(lock, v, d) && vj_num(d, "upTo") > -1L { vj_num(d, "upTo") } else { -1L }
+      None => -1L
+    }
+    None => -1L
+  }
+}
+
+/// `sub`'s latest ask to join `vid` that holds by a signer they had (`verifiedJoinAt`), -1 for none.
+fn vault_verified_join_at(lock : vault::LockView, h : VaultHeldEdit, vid : String, sub : String) -> Int64 {
+  match h.get_in("joins", vid) {
+    Some(m) =>
+    match base_codec::json_get(m, sub) {
+      Some(a) =>
+      if vj_has_num(a, "at") && vj_num(a, "at") >= 0L && vj_field(a, "vault") == Some(vid) && vj_field(a, "sub") == Some(sub) &&
+      vault_core::join_ask_ok(lock, codec_to_form(a), true).is_none() {
+        vj_num(a, "at")
+      } else {
+        -1L
+      }
+      None => -1L
+    }
+    None => -1L
+  }
+}
+
+/// A station's ask to join put with what is held (`mergeJoin`): the later of `sub`'s for that vault that holds.
+fn vault_merge_join(h : VaultHeldEdit, a : base_codec::Json, lock : Option[vault::LockView]) -> Unit {
+  let (vid, sub) = match (vj_field(a, "vault"), vj_field(a, "sub")) {
+    (Some(v), Some(s)) => (v, s)
+    _ => return
+  }
+  if !vault_join_fits(lock, a) {
+    return
+  }
+  let had = match h.get_in("joins", vid) {
+    Some(m) => base_codec::json_get(m, sub)
+    None => None
+  }
+  let over = match had {
+    None => true
+    Some(x) => !vault_join_fits(lock, x) || vj_num(x, "at") <= vj_num(a, "at")
+  }
+  if over {
+    let m = vj_fields(h.get_in("joins", vid)).copy()
+    base_codec::json_obj_set(m, sub, a)
+    h.set_in("joins", vid, Some(base_codec::json_obj(m)))
+  }
+}
+
+/// An admin's dismissal put with what is held (`mergeJoinDismiss`): the higher `upTo` that holds.
+fn vault_merge_join_dismiss(h : VaultHeldEdit, d : base_codec::Json, lock : Option[vault::LockView]) -> Unit {
+  let (vid, sub) = match (vj_field(d, "vault"), vj_field(d, "sub")) {
+    (Some(v), Some(s)) => (v, s)
+    _ => return
+  }
+  let l = match lock {
+    Some(x) => x
+    None => return
+  }
+  let v = h.get_in("vaults", vid)
+  if !vault_join_dismiss_valid(l, v, d) {
+    return
+  }
+  let had = match h.get_in("joinDismisses", vid) {
+    Some(m) => base_codec::json_get(m, sub)
+    None => None
+  }
+  let over = match had {
+    None => true
+    Some(x) => !vault_join_dismiss_valid(l, v, x) || vj_num(x, "upTo") <= vj_num(d, "upTo")
+  }
+  if over {
+    let m = vj_fields(h.get_in("joinDismisses", vid)).copy()
+    base_codec::json_obj_set(m, sub, d)
+    h.set_in("joinDismisses", vid, Some(base_codec::json_obj(m)))
+  }
+}
+
+/// A vault's summary as one to join (`toDiscoverable`).
+fn vault_to_discoverable(v : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(vj_text(v, "id"))),
+    ("ws", base_codec::json_str(vj_text(v, "ws"))),
+    ("name", base_codec::json_str(vj_text(v, "name"))),
+    ("scope", base_codec::json_str("workspace")),
+    ("owner", base_codec::json_str(vj_text(v, "owner"))),
+    ("memberCount", base_codec::json_int(vault_members(v).length())),
+    ("seq", base_codec::json_int64(vj_num(v, "seq"))),
+    ("at", base_codec::json_int64(vj_num(v, "at"))),
+  ])
+}
+
+/// Whether a vault held says the person cannot join it: gone, or theirs already.
+fn vault_joined_or_gone(h : VaultHeldEdit, id : String, sub : String) -> Bool {
+  match h.get_in("vaults", id) {
+    Some(v) => vj_true(v, "deleted") || (sub.length() > 0 && vault_members(v).contains(sub))
+    None => false
+  }
+}
+
+/// What a station lists of the vaults to join put with what is held (`mergeDiscoverable`).
+fn vault_merge_discoverable(h : VaultHeldEdit, ws : String, station : String, raw : Array[base_codec::Json], sub : String) -> Unit {
+  let reported : Array[(String, base_codec::Json)] = []
+  for item in raw {
+    if !vault_core::discoverable_ok(ws, item) {
+      continue
+    }
+    base_codec::json_obj_set(reported, vj_text(item, "id"), item)
+    if reported.length() >= VAULT_DISCOVERABLE_SHOWN {
+      break
+    }
+  }
+  let next : Array[(String, base_codec::Json)] = []
+  for e in h.map("discoverable") {
+    if base_codec::json_obj_get(reported, e.0).is_some() {
+      next.push(e)
+      continue
+    }
+    let from : Array[base_codec::Json] = []
+    for s in vj_strings(base_codec::json_get(e.1, "from")) {
+      if s != station {
+        from.push(base_codec::json_str(s))
+      }
+    }
+    if from.length() > 0 {
+      next.push((e.0, base_codec::json_obj([("summary", vj_or_null(base_codec::json_get(e.1, "summary"))), ("from", base_codec::json_arr(from))])))
+    }
+  }
+  for r in reported {
+    let (id, summary) = r
+    if vault_joined_or_gone(h, id, sub) {
+      let kept = vh_without(next, id)
+      next.clear()
+      for x in kept {
+        next.push(x)
+      }
+      continue
+    }
+    let entry = match base_codec::json_obj_get(next, id) {
+      None => base_codec::json_obj([("summary", summary), ("from", base_codec::json_arr([base_codec::json_str(station)]))])
+      Some(prev) => {
+        let ps = vj_or_null(base_codec::json_get(prev, "summary"))
+        let newer = vj_num(summary, "seq") > vj_num(ps, "seq") || (vj_num(summary, "seq") == vj_num(ps, "seq") && vj_num(summary, "at") >= vj_num(ps, "at"))
+        let from = vj_strings(base_codec::json_get(prev, "from"))
+        let fj : Array[base_codec::Json] = []
+        for s in from {
+          fj.push(base_codec::json_str(s))
+        }
+        if !from.contains(station) {
+          fj.push(base_codec::json_str(station))
+        }
+        base_codec::json_obj([("summary", if newer { summary } else { ps }), ("from", base_codec::json_arr(fj))])
+      }
+    }
+    base_codec::json_obj_set(next, id, entry)
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  for e in next {
+    if !vault_joined_or_gone(h, e.0, sub) {
+      out.push(e)
+    }
+  }
+  vault_put_discoverable(h, out)
+}
+
+fn vault_put_discoverable(h : VaultHeldEdit, out : Array[(String, base_codec::Json)]) -> Unit {
+  if out.length() == 0 {
+    if h.held.get("discoverable").is_some() {
+      h.drop("discoverable")
+    }
+  } else {
+    h.put("discoverable", base_codec::json_obj(out))
+  }
+}
+
+fn vj_or_null(j : Option[base_codec::Json]) -> base_codec::Json {
+  match j {
+    Some(x) => x
+    None => base_codec::json_null()
+  }
+}
+
+/// A workspace vault a station said this person was taken out of, offered to join again (`seedDiscoverable`).
+fn vault_seed_discoverable(h : VaultHeldEdit, v : base_codec::Json, station : String) -> Unit {
+  if !vault_is_ws(v) || vj_true(v, "deleted") {
+    return
+  }
+  let id = vj_text(v, "id")
+  let summary = vault_to_discoverable(v)
+  let m = h.map("discoverable")
+  let entry = match base_codec::json_obj_get(m, id) {
+    None => base_codec::json_obj([("summary", summary), ("from", base_codec::json_arr([base_codec::json_str(station)]))])
+    Some(prev) => {
+      let ps = vj_or_null(base_codec::json_get(prev, "summary"))
+      let from = vj_strings(base_codec::json_get(prev, "from"))
+      let fj : Array[base_codec::Json] = []
+      for s in from {
+        fj.push(base_codec::json_str(s))
+      }
+      if !from.contains(station) {
+        fj.push(base_codec::json_str(station))
+      }
+      base_codec::json_obj([("summary", if vj_num(summary, "seq") >= vj_num(ps, "seq") { summary } else { ps }), ("from", base_codec::json_arr(fj))])
+    }
+  }
+  base_codec::json_obj_set(m, id, entry)
+  h.put("discoverable", base_codec::json_obj(m))
+}
+
+/// A vault no longer to be found (`vault-discover` deleted): its summary, joins and dismissals let go of.
+fn vault_undiscover(h : VaultHeldEdit, id : String) -> Unit {
+  for f in ["discoverable", "joins", "joinDismisses"] {
+    if h.get_in(f, id).is_some() {
+      h.set_in(f, id, None)
+    }
+  }
+  if h.held.get("discoverable").is_some() && h.map("discoverable").length() == 0 {
+    h.drop("discoverable")
+  }
+}
+
+// ── joins, read ──
+
+/// What a station keeps of the asks to join and their dismissals.
+struct VaultJoinsRead {
+  joins : Array[base_codec::Json]
+  dismisses : Array[base_codec::Json]
+  mut d_cur : Option[(String, String)]
+  mut c_cur : Option[(String, Int64, String)]
+  mut pages : Int
+}
+
+fn vault_dismiss_cursor(raw : Option[base_codec::Json]) -> Option[(String, String)] {
+  match raw {
+    Some(r) => match (vj_field(r, "vault"), vj_field(r, "sub")) { (Some(v), Some(s)) => Some((v, s)); _ => None }
+    None => None
+  }
+}
+
+fn vault_cancelled_cursor(raw : Option[base_codec::Json]) -> Option[(String, Int64, String)] {
+  match raw {
+    Some(r) =>
+    match (vj_field(r, "vault"), base_codec::json_get(r, "at"), vj_field(r, "sub")) {
+      (Some(v), Some(base_codec::Json::Num(n, _)), Some(s)) => if vault_core::is_safe_integer(n) { Some((v, n.to_int64(), s)) } else { None }
+      _ => None
+    }
+    None => None
+  }
+}
+
+/// `/vault/joins` of a station, the first page and those its cursors kept say are left, `VAULT_JOIN_PAGES` more at
+/// most a sync (`readJoinsPages`); none where it did not answer or `ok` moved.
+fn ClientCore::vault_read_joins_pages(self : ClientCore, address : String, ok : () -> Bool, k : (Option[VaultJoinsRead]) -> Unit) -> Unit {
+  let sent = self.vault_get(address, "/vault/joins", fn(st : Int, first : base_codec::Json) -> Unit {
+    if !vault_ok_status(st) || !ok() {
+      k(None)
+      return
+    }
+    let r = VaultJoinsRead::{
+      joins: vj_arr(base_codec::json_get(first, "joins")).copy(),
+      dismisses: vj_arr(base_codec::json_get(first, "dismisses")).copy(),
+      d_cur: match self.vault.dismiss_cursors.get(address) { Some(c) => Some(c); None => vault_dismiss_cursor(base_codec::json_get(first, "nextDismissCursor")) },
+      c_cur: match self.vault.cancelled_cursors.get(address) { Some(c) => Some(c); None => vault_cancelled_cursor(base_codec::json_get(first, "nextCancelledCursor")) },
+      pages: 0,
+    }
+    self.vault_read_joins_more(address, r, ok, k)
+  }, on_drop=fn() -> Unit { k(None) }, may=ok)
+  if !sent {
+    k(None)
+  }
+}
+
+fn ClientCore::vault_read_joins_more(self : ClientCore, address : String, r : VaultJoinsRead, ok : () -> Bool, k : (Option[VaultJoinsRead]) -> Unit) -> Unit {
+  let finish = fn() -> Unit {
+    match r.d_cur {
+      Some(c) => self.vault.dismiss_cursors.set(address, c)
+      None => self.vault.dismiss_cursors.remove(address)
+    }
+    match r.c_cur {
+      Some(c) => self.vault.cancelled_cursors.set(address, c)
+      None => self.vault.cancelled_cursors.remove(address)
+    }
+    k(Some(r))
+  }
+  if (r.d_cur.is_none() && r.c_cur.is_none()) || r.pages >= VAULT_JOIN_PAGES || !ok() {
+    finish()
+    return
+  }
+  let qs : Array[String] = []
+  match r.d_cur {
+    Some((v, s)) => {
+      qs.push("dismissAfterVault=" + encode_uri_component(v))
+      qs.push("dismissAfterSub=" + encode_uri_component(s))
+    }
+    None => ()
+  }
+  match r.c_cur {
+    Some((v, at, s)) => {
+      qs.push("cancelledAfterVault=" + encode_uri_component(v))
+      qs.push("cancelledAfterAt=" + at.to_string())
+      qs.push("cancelledAfterSub=" + encode_uri_component(s))
+    }
+    None => ()
+  }
+  let sent = self.vault_get(address, "/vault/joins?" + qs.join("&"), fn(st : Int, more : base_codec::Json) -> Unit {
+    if !vault_ok_status(st) {
+      finish()
+      return
+    }
+    r.pages += 1
+    if r.d_cur.is_some() {
+      for d in vj_arr(base_codec::json_get(more, "dismisses")) {
+        r.dismisses.push(d)
+      }
+      r.d_cur = vault_dismiss_cursor(base_codec::json_get(more, "nextDismissCursor"))
+    }
+    if r.c_cur.is_some() {
+      for j in vj_arr(base_codec::json_get(more, "joins")) {
+        r.joins.push(j)
+      }
+      r.c_cur = vault_cancelled_cursor(base_codec::json_get(more, "nextCancelledCursor"))
+    }
+    self.vault_read_joins_more(address, r, ok, k)
+  }, on_drop=finish, may=ok)
+  if !sent {
+    finish()
+  }
+}
+
+/// A station's asks to join read again (`readJoins`, told by `vault-joins-changed`), put with what is held only while
+/// the workspace's capability taken as it began stands. Outside safe mode, one that does not hold against the
+/// teammates' chains held has `/vault/boxes` read first, so a member's lock just begun checks out.
+fn ClientCore::vault_read_joins(self : ClientCore, address : String, done : () -> Unit) -> Unit {
+  let (ws, _) = self.vault_station_of(address)
+  let epoch = self.account_epoch
+  let cap = self.vault_ws_cap(ws)
+  let ok = fn() -> Bool { self.vault_ws_cap_ok(cap, epoch) }
+  self.vault_read_joins_pages(address, ok, fn(r : Option[VaultJoinsRead]) -> Unit {
+    let got = match r {
+      Some(x) => x
+      None => {
+        done()
+        return
+      }
+    }
+    if !ok() {
+      done()
+      return
+    }
+    let take = fn(boxes : Array[base_codec::Json]) -> Unit {
+      if !ok() {
+        done()
+        return
+      }
+      let lock = match self.vault_lock_of(ws) { Ok(l) => Some(l); Err(_) => None }
+      let fit = self.vault_fits(ws)
+      let _ = self.vault_change(ws, fn(h : VaultHeldEdit) -> Unit {
+        for c in boxes {
+          vault_merge_box(h, c, fit)
+        }
+        for j in got.joins {
+          vault_merge_join(h, j, lock)
+        }
+        for d in got.dismisses {
+          vault_merge_join_dismiss(h, d, lock)
+        }
+      })
+      done()
+    }
+    let lock = match self.vault_lock_of(ws) { Ok(l) => Some(l); Err(_) => None }
+    let h = match self.vault_held(ws) {
+      Ok(x) => VaultHeldEdit::of(x)
+      Err(_) => {
+        done()
+        return
+      }
+    }
+    let mut unfit = false
+    for j in got.joins {
+      if !vault_join_fits(lock, j) {
+        unfit = true
+      }
+    }
+    for d in got.dismisses {
+      match lock {
+        Some(l) => if !vault_join_dismiss_valid(l, h.get_in("vaults", vj_text(d, "vault")), d) { unfit = true }
+        None => unfit = true
+      }
+    }
+    if self.vault_safe(ws) || !unfit {
+      take([])
+      return
+    }
+    let sent = self.vault_get(address, "/vault/boxes", fn(st : Int, bx : base_codec::Json) -> Unit {
+      if !vault_ok_status(st) || !ok() {
+        take([])
+        return
+      }
+      self.vault_take_chains(ws, self.membership.effective_sub(), bx)
+      take(vj_arr(base_codec::json_get(bx, "boxes")))
+    }, on_drop=fn() -> Unit { take([]) }, may=ok)
+    if !sent {
+      take([])
+    }
+  })
+}
+
+/// This device's asks to join, and the dismissals it signed, brought to a station that lacks them (`backfillJoins`):
+/// each only where it still holds and the station does not say one as late.
+fn ClientCore::vault_backfill_joins(self : ClientCore, address : String, known : Option[VaultJoinsRead]) -> Unit {
+  let (ws, _) = self.vault_station_of(address)
+  let lock = match self.vault_lock_of(ws) {
+    Ok(l) => l
+    Err(_) => return
+  }
+  let (device, sub) = match self.vault_me(ws, lock) {
+    Some(x) => x
+    None => return
+  }
+  let h = match self.vault_held(ws) {
+    Ok(x) => VaultHeldEdit::of(x)
+    Err(_) => return
+  }
+  match vault_box_for(h, lock, device, sub) {
+    Some(mine) => if self.vault.box != Some(vj_field(mine, "box")) { return }
+    None => return
+  }
+  let mine_box = match vault_box_for(h, lock, device, sub) { Some(c) => vj_text(c, "box"); None => "" }
+  let said_joins = match known { Some(r) => r.joins; None => [] }
+  let said_dismisses = match known { Some(r) => r.dismisses; None => [] }
+  for f in h.map("joins") {
+    let vid = f.0
+    let a = match base_codec::json_get(f.1, sub) {
+      Some(x) => x
+      None => continue
+    }
+    let v = h.get_in("vaults", vid)
+    match v {
+      Some(x) => if vj_true(x, "deleted") || vault_members(x).contains(sub) { continue }
+      None => ()
+    }
+    if vj_field(a, "device") != Some(device) || vj_field(a, "box") != Some(mine_box) || vault_core::join_ask_ok(lock, codec_to_form(a), false).is_some() {
+      continue
+    }
+    if vj_field(a, "state") == Some("pending") && vj_num(a, "at") <= vault_join_dismiss_floor(lock, h, v, vid, sub) {
+      continue
+    }
+    let mut there = false
+    for j in said_joins {
+      if vj_field(j, "vault") == Some(vid) && vj_field(j, "sub") == Some(sub) && vj_num(j, "at") >= vj_num(a, "at") {
+        there = true
+      }
+    }
+    if !there {
+      let _ = self.vault_send(address, "PUT", "/vault/joins", a, fn(_s : Int, _b : base_codec::Json) -> Unit { () })
+    }
+  }
+  for f in h.map("joinDismisses") {
+    let vid = f.0
+    let v = match h.get_in("vaults", vid) {
+      Some(x) => x
+      None => continue
+    }
+    if vj_true(v, "deleted") || !vault_is_ws(v) || !vault_can_manage(lock, v, sub) {
+      continue
+    }
+    for g in vj_fields(Some(f.1)) {
+      let d = g.1
+      if !vault_join_dismiss_valid(lock, Some(v), d) {
+        continue
+      }
+      let mut there = false
+      for x in said_dismisses {
+        if vj_field(x, "vault") == Some(vid) && vj_field(x, "sub") == vj_field(d, "sub") && vj_num(x, "upTo") >= vj_num(d, "upTo") {
+          there = true
+        }
+      }
+      if !there {
+        let _ = self.vault_send(address, "PUT", "/vault/joins/dismiss", d, fn(_s : Int, _b : base_codec::Json) -> Unit { () })
+      }
+    }
+  }
+}
+
+/// This device's own asks for a vault's key brought to a station that does not say one as late (`backfillAsks`).
+fn ClientCore::vault_backfill_asks(self : ClientCore, address : String, known : Array[base_codec::Json]) -> Unit {
+  let (ws, _) = self.vault_station_of(address)
+  let lock = match self.vault_lock_of(ws) {
+    Ok(l) => l
+    Err(_) => return
+  }
+  let (device, sub) = match self.vault_me(ws, lock) {
+    Some(x) => x
+    None => return
+  }
+  let h = match self.vault_held(ws) {
+    Ok(x) => VaultHeldEdit::of(x)
+    Err(_) => return
+  }
+  let mine_box = match vault_box_for(h, lock, device, sub) {
+    Some(c) => if self.vault.box == Some(vj_field(c, "box")) { vj_text(c, "box") } else { return }
+    None => return
+  }
+  let ids : Array[String] = []
+  for f in h.map("asks") {
+    ids.push(f.0)
+  }
+  for f in h.map("extraAsks") {
+    if !ids.contains(f.0) {
+      ids.push(f.0)
+    }
+  }
+  for vid in ids {
+    match h.get_in("vaults", vid) {
+      Some(v) => if vj_true(v, "deleted") || vault_keyed_to(v, device, mine_box) { continue }
+      None => continue
+    }
+    let mut best : Option[base_codec::Json] = None
+    for a in vault_asks_for(h, vid, device) {
+      if vj_field(a, "box") != Some(mine_box) || vault_core::ask_ok(lock, codec_to_form(a), false).is_some() ||
+      !vault_core::ask_owners(lock, codec_to_form(a), false).contains(sub) {
+        continue
+      }
+      match best {
+        Some(b) => if vj_num(a, "at") > vj_num(b, "at") { best = Some(a) }
+        None => best = Some(a)
+      }
+    }
+    let mine = match best {
+      Some(a) => a
+      None => continue
+    }
+    let mut there = false
+    for a in known {
+      if vj_field(a, "vault") == Some(vid) && vj_field(a, "device") == Some(device) && vj_sig_key(a) == vj_sig_key(mine) && vj_num(a, "at") >= vj_num(mine, "at") {
+        there = true
+      }
+    }
+    if !there {
+      let _ = self.vault_send(address, "PUT", "/vault/asks", mine, fn(_s : Int, _b : base_codec::Json) -> Unit { () })
+    }
+  }
+}
+
+/// The asks held for `(vid, device)`, the latest of each signer (`asksForVaultDevice`).
+fn vault_asks_for(h : VaultHeldEdit, vid : String, device : String) -> Array[base_codec::Json] {
+  let keys : Array[String] = []
+  let best : Array[base_codec::Json] = []
+  let add = fn(a : base_codec::Json) -> Unit {
+    let sk = vj_sig_key(a)
+    for i in 0..<keys.length() {
+      if keys[i] == sk {
+        if vj_num(a, "at") > vj_num(best[i], "at") {
+          best[i] = a
+        }
+        return
+      }
+    }
+    keys.push(sk)
+    best.push(a)
+  }
+  match h.get_in("asks", vid) {
+    Some(m) => match base_codec::json_get(m, device) { Some(a) => add(a); None => () }
+    None => ()
+  }
+  match h.get_in("extraAsks", vid) {
+    Some(m) =>
+    match base_codec::json_get(m, device) {
+      Some(d) => {
+        for g in vj_fields(Some(d)) {
+          add(g.1)
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  best
+}
+
+/// This device's latest ask for `vid` that holds by a signer it had (`verifiedAskAt`), -1 for none.
+fn vault_verified_ask_at(lock : vault::LockView, h : VaultHeldEdit, vid : String, device : String, sub : String) -> Int64 {
+  let mut at = -1L
+  for a in vault_asks_for(h, vid, device) {
+    if !vj_has_num(a, "at") || vj_num(a, "at") < 0L || vj_field(a, "vault") != Some(vid) || vj_field(a, "device") != Some(device) {
+      continue
+    }
+    let f = codec_to_form(a)
+    if vault_core::ask_ok(lock, f, true).is_none() && vault_core::ask_owners(lock, f, true).contains(sub) && vj_num(a, "at") > at {
+      at = vj_num(a, "at")
+    }
+  }
+  at
+}
+
+// ── the calls ──
+
+/// One certifying at a time a workspace (`#certifying`): `run` given its end.
+fn ClientCore::vault_certifying_k(self : ClientCore, ws : String, run : (() -> Unit) -> Unit, stale : () -> Unit) -> Unit {
+  self.vault_turn_k("cert\n" + ws, run, stale)
+}
+
+/// What is to run one at a time under `slot` (`Semaphore.withPermits(1)`): `run` now where none is under way, else
+/// after those before it, each given its end.
+fn ClientCore::vault_turn_k(self : ClientCore, slot : String, run : (() -> Unit) -> Unit, stale : () -> Unit) -> Unit {
+  let slot = self.account_epoch.to_string() + "\n" + slot
+  match self.vault.turns.get(slot) {
+    Some(q) => {
+      q.push((run, stale))
+      return
+    }
+    None => ()
+  }
+  self.vault.turns.set(slot, [])
+  self.vault_turn_run(slot, run)
+}
+
+fn ClientCore::vault_turn_run(self : ClientCore, slot : String, run : (() -> Unit) -> Unit) -> Unit {
+  let ended = [false]
+  run(fn() -> Unit {
+    if ended[0] {
+      return
+    }
+    ended[0] = true
+    match self.vault.turns.get(slot) {
+      Some(q) =>
+      if q.length() == 0 {
+        self.vault.turns.remove(slot)
+      } else {
+        let next = q[0].0
+        let rest : Array[((() -> Unit) -> Unit, () -> Unit)] = []
+        for i in 1..<q.length() {
+          rest.push(q[i])
+        }
+        q.clear()
+        for r in rest {
+          q.push(r)
+        }
+        self.vault_turn_run(slot, next)
+      }
+      None => ()
+    }
+  })
+}
+
+/// The account's turns let go of as it goes (its runs on going end on nothing): what waited in them told it is
+/// stale, never run under the next account.
+fn ClientCore::vault_turns_let_go(self : ClientCore) -> Unit {
+  let waiting : Array[() -> Unit] = []
+  for slot in self.vault.turns.keys() {
+    match self.vault.turns.get(slot) {
+      Some(q) => {
+        for w in q {
+          waiting.push(w.1)
+        }
+      }
+      None => ()
+    }
+  }
+  self.vault.turns.clear()
+  for w in waiting {
+    w()
+  }
+}
+
+/// What `#publishJoin` says of the stations that took an ask to join.
+struct VaultJoinOut {
+  stations : Array[String]
+  already : Bool
+  state : String
+  max_at : Int64
+  superseded : Bool
+}
+
+/// An ask to join sent to the workspace's stations the lock names (`#publishJoin`), in their order, a station missing
+/// this device's certificate brought it first; held once one took it as the rules take it.
+fn ClientCore::vault_publish_join_k(
+  self : ClientCore,
+  ws : String,
+  rec : base_codec::Json,
+  cap : WorkspaceCapability,
+  box_cert : Option[base_codec::Json],
+  k : (Result[VaultJoinOut, protocol::CoreError]) -> Unit,
+) -> Unit {
+  let epoch = self.account_epoch
+  let ok = fn() -> Bool { self.vault_ws_cap_ok(cap, epoch) }
+  let named = self.lock_stations(ws)
+  let ordered : Array[String] = []
+  for s in self.vault_station_ids(ws) {
+    if named.length() == 0 || named.contains(s) {
+      ordered.push(s)
+    }
+  }
+  vault_sort(ordered)
+  if ordered.length() == 0 {
+    k(Err(vault_err("vault_ask_unsent", i18n::tr(self.lang, "core-misc.vault.joinNoStation", []))))
+    return
+  }
+  let pending = vj_field(rec, "state") == Some("pending")
+  self.vault_fan_k(ordered, fn(s : String, got : (VaultSaid) -> Unit) -> Unit {
+    self.vault_ask_one(ws, s, "PUT", "/vault/joins", rec, ok, fn(r : VaultSaid) -> Unit {
+      match (r, box_cert) {
+        (VaultSaid::Refused(_, _, e), Some(c)) =>
+        if pending && e.code == "vault_box_missing" {
+          self.vault_ask_one(ws, s, "PUT", "/vault/boxes", c, ok, fn(b : VaultSaid) -> Unit {
+            match b {
+              VaultSaid::Took(_, _) => self.vault_ask_one(ws, s, "PUT", "/vault/joins", rec, ok, got)
+              other => got(other)
+            }
+          })
+        } else {
+          got(r)
+        }
+        _ => got(r)
+      }
+    })
+  }, fn(all : Array[VaultSaid]) -> Unit {
+    let took : Array[(String, base_codec::Json)] = []
+    for r in all {
+      match r {
+        VaultSaid::Took(s, said) => took.push((s, said))
+        _ => ()
+      }
+    }
+    if took.length() == 0 {
+      k(Err(self.vault_none_took(vault_refusals(all), "core-misc.vault.joinStationOld", "core-misc.vault.joinRefused", "core-misc.vault.joinNoStation", true)))
+      return
+    }
+    let ids : Array[String] = []
+    for t in took {
+      ids.push(t.0)
+      if vj_true(t.1, "alreadyMember") {
+        self.vault_read_station(ws + "/" + t.0, true)
+        k(Ok(VaultJoinOut::{ stations: ids, already: true, state: vj_text(rec, "state"), max_at: vj_num(rec, "at"), superseded: false }))
+        return
+      }
+    }
+    let lock = match self.vault_lock_of(ws) { Ok(l) => Some(l); Err(_) => None }
+    let verified : Array[(String, base_codec::Json, Bool)] = []
+    for t in took {
+      match base_codec::json_get(t.1, "join") {
+        Some(j) => if vault_join_fits(lock, j) { verified.push((t.0, j, vj_true(t.1, "superseded"))) }
+        None => ()
+      }
+    }
+    if verified.length() == 0 {
+      k(Err(vault_err("vault_invalid", i18n::tr(self.lang, "core-misc.vault.joinNoStation", []))))
+      return
+    }
+    let mut eff = verified[0].1
+    let mut superseded = false
+    for i in 0..<verified.length() {
+      let j = verified[i].1
+      if i > 0 && (vj_num(j, "at") > vj_num(eff, "at") || (vj_num(j, "at") == vj_num(eff, "at") && vj_field(eff, "state") == Some("cancelled") && vj_field(j, "state") == Some("pending"))) {
+        eff = j
+      }
+      if verified[i].2 {
+        superseded = true
+      }
+    }
+    if !ok() {
+      k(Err(self.vault_stale()))
+      return
+    }
+    let _ = self.vault_change(ws, fn(h : VaultHeldEdit) -> Unit {
+      for v in verified {
+        vault_merge_join(h, v.1, lock)
+      }
+    })
+    let vs : Array[String] = []
+    for v in verified {
+      vs.push(v.0)
+    }
+    k(Ok(VaultJoinOut::{ stations: vs, already: false, state: vj_text(eff, "state"), max_at: vj_num(eff, "at"), superseded: superseded }))
+  })
+}
+
+/// An admin's dismissal sent to every station (`#publishJoinDismiss`), held as each took it; `ack`: none taking it is
+/// the call's refusal.
+fn ClientCore::vault_publish_join_dismiss_k(self : ClientCore, ws : String, rec : base_codec::Json, cap : VaultCapability, ack : Bool, k : (Result[Array[String], protocol::CoreError]) -> Unit) -> Unit {
+  let epoch = self.account_epoch
+  let ok = fn() -> Bool { self.vault_cap_ok(cap, epoch) }
+  let stations = self.vault_station_ids(ws)
+  if stations.length() == 0 {
+    if ack {
+      k(Err(vault_err("vault_ask_unsent", i18n::tr(self.lang, "core-misc.vault.joinNoStation", []))))
+    } else {
+      k(Ok([]))
+    }
+    return
+  }
+  self.vault_fan_k(stations, fn(s : String, got : (VaultSaid) -> Unit) -> Unit {
+    self.vault_ask_one(ws, s, "PUT", "/vault/joins/dismiss", rec, ok, got)
+  }, fn(all : Array[VaultSaid]) -> Unit {
+    let took : Array[(String, base_codec::Json)] = []
+    for r in all {
+      match r {
+        VaultSaid::Took(s, said) => took.push((s, match base_codec::json_get(said, "dismiss") { Some(d) => d; None => rec }))
+        _ => ()
+      }
+    }
+    if took.length() == 0 {
+      if !ack {
+        k(Ok([]))
+        return
+      }
+      let errs = vault_refusals(all)
+      for e in errs {
+        if e.1.code == "auth_stale" {
+          k(Err(e.1))
+          return
+        }
+      }
+      k(Err(self.vault_none_took(errs, "core-misc.vault.joinStationOld", "core-misc.vault.joinRefused", "core-misc.vault.joinNoStation", false)))
+      return
+    }
+    if !ok() {
+      k(Err(self.vault_stale()))
+      return
+    }
+    let lock = match self.vault_lock_of(ws) { Ok(l) => Some(l); Err(_) => None }
+    let _ = self.vault_change(ws, fn(h : VaultHeldEdit) -> Unit {
+      for t in took {
+        vault_merge_join_dismiss(h, t.1, lock)
+      }
+    })
+    let ids : Array[String] = []
+    for t in took {
+      ids.push(t.0)
+    }
+    k(Ok(ids))
+  })
+}
+
+/// `vault.requestJoin`: this member asking to join a workspace vault they may find, set up first where they are not
+/// (outside safe mode with no lock of their own, their lock opened first, the person asked once).
+fn ClientCore::vault_request_join_k(self : ClientCore, ws : String, vid : String, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  if vid.length() == 0 {
+    k(Err(vault_err("invalid_params", "vault")))
+    return
+  }
+  let epoch = self.account_epoch
+  let cap = self.vault_ws_cap(ws)
+  self.vault_certifying_k(ws, fn(end : () -> Unit) -> Unit {
+    let k = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      end()
+      k(r)
+    }
+    if !self.vault_ws_cap_ok(cap, epoch) {
+      k(Err(self.vault_stale()))
+      return
+    }
+    if !self.vault_able() {
+      k(Err(vault_err("vault_unavailable", self.vault_unavailable_word())))
+      return
+    }
+    let go = fn() -> Unit { self.vault_request_join_ready(ws, vid, cap, epoch, k) }
+    if !self.vault_safe(ws) && self.personal_standing() == "none" {
+      self.lock_signer_made_k(fn(s : Result[String, protocol::CoreError]) -> Unit {
+        match s {
+          Err(e) => k(Err(e))
+          Ok(_) =>
+          self.personal_open_k(self.personal_fence(), i18n::tr(self.lang, "core-misc.vault.reason.join", []), fn(o : Result[Unit, protocol::CoreError]) -> Unit {
+            match o {
+              Err(e) => k(Err(e))
+              Ok(_) =>
+              if self.personal_standing() != "member" {
+                k(Err(vault_err("vault_personal_outside", i18n::tr(self.lang, "core-misc.vault.notTrusted", []))))
+              } else {
+                go()
+              }
+            }
+          })
+        }
+      })
+    } else {
+      go()
+    }
+  }, fn() -> Unit { k(Err(self.vault_stale())) })
+}
+
+fn ClientCore::vault_request_join_ready(self : ClientCore, ws : String, vid : String, cap : WorkspaceCapability, epoch : Int64, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  let (lock, device, sub) = match self.vault_ready(ws) {
+    Ok(x) => x
+    Err(e) => {
+      k(Err(e))
+      return
+    }
+  }
+  if !self.vault_ws_cap_ok(cap, epoch) {
+    k(Err(self.vault_stale()))
+    return
+  }
+  let h0 = match self.vault_held(ws) {
+    Ok(x) => VaultHeldEdit::of(x)
+    Err(e) => {
+      k(Err(e))
+      return
+    }
+  }
+  match h0.get_in("vaults", vid) {
+    Some(v) => if !vj_true(v, "deleted") && vault_members(v).contains(sub) {
+      k(Ok(base_codec::json_obj([("asked", base_codec::json_int(0)), ("alreadyMember", base_codec::json_bool(true))])))
+      return
+    }
+    None => ()
+  }
+  let from = match h0.get_in("discoverable", vid) {
+    Some(d) => vj_strings(base_codec::json_get(d, "from"))
+    None => []
+  }
+  if from.length() == 0 {
+    k(Err(vault_err("vault_unknown", i18n::tr(self.lang, "core-misc.vault.unknown", []))))
+    return
+  }
+  self.vault_ensure_box_k(fn(b : Result[String, protocol::CoreError]) -> Unit {
+    let pub_key = match b {
+      Ok(p) => p
+      Err(e) => {
+        k(Err(e))
+        return
+      }
+    }
+    let send = fn() -> Unit {
+      if !self.vault_ws_cap_ok(cap, epoch) {
+        k(Err(self.vault_stale()))
+        return
+      }
+      let cur = match self.vault_held(ws) {
+        Ok(x) => VaultHeldEdit::of(x)
+        Err(e) => {
+          k(Err(e))
+          return
+        }
+      }
+      let box_cert = vault_box_for(cur, lock, device, sub)
+      let prev = vault_verified_join_at(lock, cur, vid, sub)
+      let floor = vault_join_dismiss_floor(lock, cur, None, vid, sub)
+      let mut at = self.vault_now_s()
+      if prev + 1L > at {
+        at = prev + 1L
+      }
+      if floor + 1L > at {
+        at = floor + 1L
+      }
+      let make = fn(at : Int64) -> Result[base_codec::Json, protocol::CoreError] {
+        self.vault_sign(base_codec::json_obj([
+          ("v", base_codec::json_int(1)),
+          ("ws", base_codec::json_str(ws)),
+          ("vault", base_codec::json_str(vid)),
+          ("sub", base_codec::json_str(sub)),
+          ("device", base_codec::json_str(device)),
+          ("box", base_codec::json_str(pub_key)),
+          ("state", base_codec::json_str("pending")),
+          ("at", base_codec::json_int64(at)),
+        ]), vault_core::tag_join)
+      }
+      let answer = fn(o : VaultJoinOut) -> base_codec::Json {
+        base_codec::json_obj([("asked", base_codec::json_int(if o.already { 0 } else { o.stations.length() })), ("alreadyMember", base_codec::json_bool(o.already))])
+      }
+      let rec = match make(at) {
+        Ok(r) => r
+        Err(e) => {
+          k(Err(e))
+          return
+        }
+      }
+      self.vault_publish_join_k(ws, rec, cap, box_cert, fn(r0 : Result[VaultJoinOut, protocol::CoreError]) -> Unit {
+        let o = match r0 {
+          Ok(o) => o
+          Err(e) => {
+            k(Err(e))
+            return
+          }
+        }
+        // (a station said a later ask of its own, or one an admission went past: one past it signed once more)
+        if !o.already && (o.max_at > at || o.superseded) && o.max_at < 9007199254740991L {
+          let again = if o.max_at > at { o.max_at + 1L } else { at + 1L }
+          match make(again) {
+            Err(e) => k(Err(e))
+            Ok(rec2) =>
+            self.vault_publish_join_k(ws, rec2, cap, box_cert, fn(r2 : Result[VaultJoinOut, protocol::CoreError]) -> Unit {
+              match r2 {
+                Ok(o2) => k(Ok(answer(o2)))
+                Err(e) => k(Err(e))
+              }
+            })
+          }
+          return
+        }
+        k(Ok(answer(o)))
+      })
+    }
+    match vault_box_for(h0, lock, device, sub) {
+      Some(c) => if vj_field(c, "box") == Some(pub_key) {
+        send()
+        return
+      }
+      None => ()
+    }
+    self.vault_certify_k(ws, lock, device, sub, fn() -> Bool { self.vault_ws_cap_ok(cap, epoch) }, fn(c : Result[Array[String], protocol::CoreError]) -> Unit {
+      match c {
+        Ok(_) => send()
+        Err(e) => k(Err(e))
+      }
+    })
+  })
+}
+
+/// `vault.cancelJoin`: this member's own ask to join taken back (`state: "cancelled"`), said cancelled only where the
+/// stations' latest says so.
+fn ClientCore::vault_cancel_join_k(self : ClientCore, ws : String, vid : String, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  if vid.length() == 0 {
+    k(Err(vault_err("invalid_params", "vault")))
+    return
+  }
+  let epoch = self.account_epoch
+  let cap = self.vault_ws_cap(ws)
+  self.vault_certifying_k(ws, fn(end : () -> Unit) -> Unit {
+    let k = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      end()
+      k(r)
+    }
+    if !self.vault_ws_cap_ok(cap, epoch) {
+      k(Err(self.vault_stale()))
+      return
+    }
+    let (lock, device, sub) = match self.vault_ready(ws) {
+      Ok(x) => x
+      Err(e) => {
+        k(Err(e))
+        return
+      }
+    }
+    self.vault_ensure_box_k(fn(b : Result[String, protocol::CoreError]) -> Unit {
+      let pub_key = match b {
+        Ok(p) => p
+        Err(e) => {
+          k(Err(e))
+          return
+        }
+      }
+      let prev = match self.vault_held(ws) {
+        Ok(x) => vault_verified_join_at(lock, VaultHeldEdit::of(x), vid, sub)
+        Err(e) => {
+          k(Err(e))
+          return
+        }
+      }
+      let now = self.vault_now_s()
+      let at = if prev + 1L > now { prev + 1L } else { now }
+      let rec = base_codec::json_obj([
+        ("v", base_codec::json_int(1)),
+        ("ws", base_codec::json_str(ws)),
+        ("vault", base_codec::json_str(vid)),
+        ("sub", base_codec::json_str(sub)),
+        ("device", base_codec::json_str(device)),
+        ("box", base_codec::json_str(pub_key)),
+        ("state", base_codec::json_str("cancelled")),
+        ("at", base_codec::json_int64(at)),
+      ])
+      match self.vault_sign(rec, vault_core::tag_join) {
+        Err(e) => k(Err(e))
+        Ok(signed) =>
+        self.vault_publish_join_k(ws, signed, cap, None, fn(r : Result[VaultJoinOut, protocol::CoreError]) -> Unit {
+          match r {
+            Err(e) => k(Err(e))
+            Ok(o) =>
+            if o.already {
+              k(Ok(base_codec::json_obj([("cancelled", base_codec::json_bool(false)), ("alreadyMember", base_codec::json_bool(true))])))
+            } else {
+              k(Ok(base_codec::json_obj([("cancelled", base_codec::json_bool(o.state == "cancelled")), ("alreadyMember", base_codec::json_bool(false))])))
+            }
+          }
+        })
+      }
+    })
+  }, fn() -> Unit { k(Err(self.vault_stale())) })
+}
+
+/// `vault.dismissJoin`: a managing admin putting away `sub`'s asks to join up to `up_to` (else their latest held).
+fn ClientCore::vault_dismiss_join_k(self : ClientCore, ws : String, vid : String, sub : String, up_to : Option[Int64], k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  if vid.length() == 0 || sub.length() == 0 {
+    k(Err(vault_err("invalid_params", "vault and sub")))
+    return
+  }
+  let cap = self.vault_cap(ws, vid)
+  let epoch = self.account_epoch
+  if !self.vault_cap_ok(cap, epoch) {
+    k(Err(self.vault_stale()))
+    return
+  }
+  let (lock, _, me) = match self.vault_ready(ws) {
+    Ok(x) => x
+    Err(e) => {
+      k(Err(e))
+      return
+    }
+  }
+  let v = match self.vault_to_change(ws, lock, vid) {
+    Ok(v) => v
+    Err(e) => {
+      k(Err(e))
+      return
+    }
+  }
+  if !vault_is_ws(v) {
+    k(Err(vault_err("vault_not_workspace", "only workspace vaults support join requests")))
+    return
+  }
+  if !vault_can_manage(lock, v, me) {
+    k(Err(vault_err("vault_not_admin", i18n::tr(self.lang, "core-misc.vault.notOwner", []))))
+    return
+  }
+  let resolved = match up_to {
+    Some(u) => u
+    None => match self.vault_held(ws) { Ok(x) => vault_verified_join_at(lock, VaultHeldEdit::of(x), vid, sub); Err(_) => -1L }
+  }
+  if resolved < 0L {
+    k(Err(vault_err("invalid_params", "upTo")))
+    return
+  }
+  let rec = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", base_codec::json_str(ws)),
+    ("vault", base_codec::json_str(vid)),
+    ("sub", base_codec::json_str(sub)),
+    ("upTo", base_codec::json_int64(resolved)),
+    ("at", base_codec::json_int64(self.vault_now_s())),
+  ])
+  match self.vault_sign(rec, vault_core::tag_join_dismiss) {
+    Err(e) => k(Err(e))
+    Ok(signed) =>
+    self.vault_publish_join_dismiss_k(ws, signed, cap, true, fn(r : Result[Array[String], protocol::CoreError]) -> Unit {
+      match r {
+        Ok(_) => k(Ok(base_codec::json_obj([("dismissed", base_codec::json_bool(true)), ("upTo", base_codec::json_int64(resolved))])))
+        Err(e) => k(Err(e))
+      }
+    })
+  }
+}

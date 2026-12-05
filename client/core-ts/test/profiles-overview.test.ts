@@ -179,6 +179,7 @@ test("how many more accounts of its plan a pool needs to keep up: none where it 
   const steady = claude([account("a", [week(10, 100)])], paceOf({ a: { spend: spend(() => 1) } }));
   assert.equal(steady.overPace, false);
   assert.equal(steady.neededAccounts, null, "keeping up: none more");
+  assert.equal(steady.neededPlan, undefined, "keeping up: no plan needed");
   for (const [name, items, pace, short] of cases) {
     const pool = claude(items, pace);
     assert.ok(pool.overPace, `${name}: over its pace`);
@@ -395,6 +396,7 @@ test("normScope preserves Fable suffix fallback and merged simulateTotalUnmet ma
     assert.equal(opt.length, ref.length);
     for (let i = 0; i < opt.length; i++) {
       assert.equal(opt[i]!.neededAccounts, ref[i]!.neededAccounts, `scenario ${s} pool ${opt[i]!.title} neededAccounts`);
+      assert.equal(opt[i]!.neededPlan, ref[i]!.neededPlan, `scenario ${s} pool ${opt[i]!.title} neededPlan`);
       assert.deepEqual(opt[i]!.traj, ref[i]!.traj, `scenario ${s} pool ${opt[i]!.title} traj`);
     }
   }
@@ -430,4 +432,137 @@ test("normScope preserves Fable suffix fallback and merged simulateTotalUnmet ma
     assert.ok(claude);
     assert.deepEqual([claude.traj[55], claude.traj[56], claude.traj[59]], [10, 10, 4]);
   }
+});
+
+test("disabled subscription accounts are excluded from overview pools", () => {
+  const active = account("pro", [{ label: "每周", scope: "", usedPercent: 20, resetsAt: NOW + 72 * H, minutes: 10_080, mark: "W" }], {
+    group: "chatgpt",
+    usable: true,
+    profile: {
+      id: "pro",
+      enabled: true,
+      planText: "Pro",
+      checkTone: "green",
+      quota: { state: "ok", checkedAt: NOW, windows: [{ label: "每周", scope: "", usedPercent: 20, resetsAt: NOW + 72 * H, minutes: 10_080, mark: "W" }] },
+    },
+  });
+  const disabled = account("free", [{ label: "每月", scope: "", usedPercent: 1, resetsAt: NOW + 500 * H, minutes: 43_200, mark: "M" }], {
+    group: "chatgpt",
+    usable: false,
+    members: [{ enabled: false }, { enabled: false }],
+    profile: {
+      id: "free",
+      enabled: false,
+      planText: "Free",
+      checkTone: "neutral",
+      quota: { state: "ok", checkedAt: NOW, windows: [{ label: "每月", scope: "", usedPercent: 1, resetsAt: NOW + 500 * H, minutes: 43_200, mark: "M" }] },
+    },
+  });
+  const mixedMembers = account("mixed", [{ label: "每周", scope: "", usedPercent: 100, resetsAt: NOW + 48 * H, minutes: 10_080, mark: "W" }], {
+    group: "chatgpt",
+    usable: false,
+    members: [{ enabled: false }, { enabled: true }],
+    profile: {
+      id: "mixed",
+      enabled: false,
+      planText: "Pro",
+      checkTone: "amber",
+      quota: { state: "ok", checkedAt: NOW, windows: [{ label: "每周", scope: "", usedPercent: 100, resetsAt: NOW + 48 * H, minutes: 10_080, mark: "W" }] },
+    },
+  });
+  const withheld = account("withheld-ws", [{ label: "每月", scope: "", usedPercent: 1, resetsAt: NOW + 500 * H, minutes: 43_200, mark: "M" }], {
+    group: "chatgpt",
+    usable: false,
+    members: [{ enabled: true, serves: false }],
+    profile: {
+      id: "withheld-ws",
+      enabled: true,
+      serves: false,
+      planText: "Pro",
+      checkTone: "green",
+      quota: { state: "ok", checkedAt: NOW, windows: [{ label: "每月", scope: "", usedPercent: 1, resetsAt: NOW + 500 * H, minutes: 43_200, mark: "M" }] },
+    },
+  });
+  const codex = profilesOverview([active, disabled, withheld, mixedMembers], () => undefined, NOW, 0, true).pools.find((p) => p.title === "Codex");
+  assert.ok(codex);
+  assert.equal(codex.total, 2);
+  assert.equal(codex.ready, 1);
+});
+
+test("rows in any language: what the station says a window is tells a week or a month from a few hours, no length kept", () => {
+  // (a window as the list's rows keep it: named in the viewer's language, what is left, `kind` as its station said it,
+  // and here neither a length nor a mark to go by)
+  const row = (w: J, label: string, kind?: string) => ({ label, ...(kind !== undefined ? { kind } : {}), mark: "", left: 100 - w.usedPercent, resetsAt: w.resetsAt });
+  const numbers = (p: J) => [p.nowPct, p.traj, p.hourlyNet, p.sustainablePerHour];
+  const pace = paceOf({ a: { spend: [[10, 2], [9, 2], [8, 2]] } });
+  const said = [five(80, 2), week(30, 100)];
+  const want = numbers(claude([account("a", said)], pace));
+  for (const [lang, hours, weekly] of [["ja", "5 時間", "毎週"], ["ko", "5시간", "매주"], ["zh-TW", "5 小時", "每週"], ["en", "5 hours", "Weekly"]] as const) {
+    const told = claude([account("a", [row(said[0], hours, "rolling"), row(said[1], weekly, "weekly")])], pace);
+    assert.deepEqual(numbers(told), want, lang);
+  }
+  // (rows from before `kind`: a few hours' window named in Japanese taken for a week's)
+  assert.notDeepEqual(numbers(claude([account("a", [row(said[0], "5 時間"), row(said[1], "毎週")])], pace)), want);
+  // A month's: its cycle a month's, though its name is not 每月.
+  const month = { label: "每月", usedPercent: 40, resetsAt: NOW + 200 * H, minutes: 43_200 };
+  const wantMonth = numbers(claude([account("a", [month])], pace));
+  for (const [lang, monthly] of [["ja", "毎月"], ["ko", "매월"], ["zh-TW", "每月"]] as const) {
+    assert.deepEqual(numbers(claude([account("a", [row(month, monthly, "monthly")])], pace)), wantMonth, lang);
+  }
+  assert.notDeepEqual(numbers(claude([account("a", [row(month, "毎月")])], pace)), wantMonth, "rows from before `kind`: a week's cycle");
+  // Multi-day rolling window (e.g. 3D = 4320 min): kept `minutes >= 1440` classifies it as long with a 72h cycle,
+  // matching live station overview; without `minutes`, `kind: "rolling"` / `mark: "3D"` treats it as short.
+  const threeD = { label: "3 天", kind: "rolling", mark: "3D", usedPercent: 30, resetsAt: NOW + 50 * H, minutes: 4320 };
+  const wantThreeD = numbers(claude([account("a", [threeD])], pace));
+  const keptThreeD = { ...row(threeD, "3 days", "rolling"), mark: "3D", minutes: 4320 };
+  assert.deepEqual(numbers(claude([account("a", [keptThreeD])], pace)), wantThreeD);
+  assert.notDeepEqual(numbers(claude([account("a", [{ ...row(threeD, "3 days", "rolling"), mark: "3D" }])], pace)), wantThreeD);
+});
+
+test("neededPlan names the tier neededAccounts counts in, ignoring disabled/broken accounts and omitting ties or unknown plans", () => {
+  const spentWeek = (scope = "") => [{ label: "每周", usedPercent: 100, resetsAt: NOW + 100 * H, minutes: WEEK, ...(scope ? { scope } : {}) }];
+  const gem = (id: string, planText: string, extra: J = {}) => ({
+    ...account(id, spentWeek("gemini")),
+    group: "agy",
+    profile: { id, planText, checkTone: "green", quota: { state: "ok", windows: spentWeek("gemini"), checkedAt: NOW } },
+    ...extra,
+  });
+  const gemPool = (items: J[]) => {
+    const pool = profilesOverview(items, () => undefined, NOW, 0, true).pools.find((p) => p.title === "Gemini");
+    assert.ok(pool !== undefined);
+    assert.ok((pool.neededAccounts ?? 0) >= 1, `expected shortage: ${pool.neededAccounts}`);
+    return pool;
+  };
+  // Majority weight wins: 2 Pro (weight 1) + 1 Ultra (weight 5) -> Pro.
+  assert.equal(gemPool([gem("a", "Pro"), gem("b", "Pro"), gem("c", "Ultra")]).neededPlan, "Pro");
+  // Majority Ultra -> Ultra.
+  assert.equal(gemPool([gem("a", "Ultra"), gem("b", "Ultra"), gem("c", "Pro")]).neededPlan, "Ultra");
+  // Weight tie (1 Pro + 1 Ultra) goes to the larger weight -> Ultra.
+  assert.equal(gemPool([gem("a", "Pro"), gem("b", "Ultra")]).neededPlan, "Ultra");
+  // Unknown planText alongside known plan of the same weight picks the known plan.
+  assert.equal(gemPool([gem("a", "Pro"), gem("b", "")]).neededPlan, "Pro");
+  // All unknown -> omitted.
+  assert.equal(gemPool([gem("a", ""), gem("b", "")]).neededPlan, undefined);
+  // Tie between distinct plan names of the same weight (1 Pro + 1 Free) -> omitted.
+  assert.equal(gemPool([gem("a", "Pro"), gem("b", "Free")]).neededPlan, undefined);
+  // Strict majority among same-weight plans (2 Pro + 1 Free) -> Pro.
+  assert.equal(gemPool([gem("a", "Pro"), gem("b", "Pro"), gem("c", "Free")]).neededPlan, "Pro");
+  // Disabled and broken accounts do not decide the tier.
+  const disabledUltra = (id: string) => gem(id, "Ultra", {
+    usable: false,
+    members: [{ station: "ws/st", profileId: id, enabled: false }],
+    profile: { id, enabled: false, planText: "Ultra", checkTone: "neutral", quota: { state: "ok", windows: spentWeek("gemini"), checkedAt: NOW } },
+  });
+  const brokenUltra = (id: string) => gem(id, "Ultra", {
+    look: true,
+    state: { tone: "red", text: "需要登录" },
+    profile: { id, planText: "Ultra", checkTone: "red", quota: { state: "unavailable", windows: [] } },
+  });
+  assert.equal(gemPool([gem("a", "Pro"), disabledUltra("u1"), disabledUltra("u2"), brokenUltra("u3")]).neededPlan, "Pro");
+  // Claude tiers: 2 Max 5x + 1 Max 20x -> Max 5x; 1 Max 5x + 1 Max 20x -> Max 20x.
+  const mkClaude = (id: string, planText: string) => account(id, spentWeek(), {
+    profile: { id, planText, checkTone: "green", quota: { state: "ok", windows: spentWeek(), checkedAt: NOW } },
+  });
+  assert.equal(profilesOverview([mkClaude("a", "Max 5x"), mkClaude("b", "Max 5x"), mkClaude("c", "Max 20x")], () => undefined, NOW, 0, true).pools[0]!.neededPlan, "Max 5x");
+  assert.equal(profilesOverview([mkClaude("a", "Max 5x"), mkClaude("b", "Max 20x")], () => undefined, NOW, 0, true).pools[0]!.neededPlan, "Max 20x");
 });

@@ -1,4 +1,4 @@
-// The search by the MoonBit program (station/mb, src/search; search/search.ts) finds what search/worker.ts finds: on
+// The search by the reader (stillfail-pion; search/search.ts) finds what search/worker.ts finds: on
 // the same station (its own chats and Slack threads named every way, messages with files, agents' identities with and
 // without their runtime, archived and hidden chats, jobs of many sessions, memory and skills of the home workspace and a
 // joined one, profiles), for each asker, kind, page and word (cased beyond ASCII too), before and after the candidate
@@ -8,13 +8,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import type { Asker } from "../src/search/match.ts";
 import { Search } from "../src/search/search.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { Worker } from "node:worker_threads";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 function station() {
   const data = mkdtempSync(join(tmpdir(), "mb-search-"));
@@ -74,6 +74,7 @@ function station() {
   skill(agent, "stillfail-move", "---\ndescription: move plan\n---\n");
   skill(agent, "zeta", "no front plan");
   skill(agent, "alpha", "---\r\ndescription: alpha\r\n---\r\nplan");
+  skill(agent, "sync-guide", "---\ndescription: \"项目记忆：记忆与跨站同步规则\"\n---\nWorkspace 记忆与 Skill 跨站同步，记忆同步三方合并");
   writeFileSync(join(agent, "skills", "bad.md"), "plan");
   skill(join(agent, "workspaces", "W1"), "w1skill", "---\ndescription: W1 plan\n---\n");
   writeFileSync(join(agent, "workspaces", "W1", "MEMORY.md"), "W1 plan memory");
@@ -88,7 +89,7 @@ function station() {
 const askers: Asker[] = [
   { workspace: "W1", home: true, scopes: ["write"] }, { workspace: "W2", home: false, scopes: [] }, { workspace: "*", home: false, scopes: [] },
 ];
-const queries = ["plan", "PLAN agent", "σίσυφος", "i̇stanbul", "οδος", "ας", "kelvinK", "café", "batch", "job", "release", "nothing at all", "   ", "a b c d e f g h i j"];
+const queries = ["plan", "PLAN agent", "记忆 同步", "记忆跨站同步", "deploy missing", "σίσυφος", "i̇stanbul", "οδος", "ας", "kelvinK", "café", "batch", "job", "release", "nothing at all", "   ", "a b c d e f g h i j"];
 const optionSets: { kinds?: string[]; limit?: number; offset?: number; archived?: boolean }[] = [
   {}, { kinds: ["message"], limit: 3, offset: 2 }, { kinds: ["chat"] }, { kinds: ["job"], limit: 5 }, { kinds: ["skill", "memory"] },
   { kinds: ["profile"] }, { archived: true }, { limit: 200, offset: 40 },
@@ -100,7 +101,7 @@ async function all(search: Search) {
   return out;
 }
 
-test("the MoonBit search finds what the worker finds", { skip: binary === null ? "the MoonBit program is not built here" : false, timeout: 300_000 }, async () => {
+test("the reader's search finds what the worker finds", { skip: binary === null ? "the reader is not built here" : false, timeout: 300_000 }, async () => {
   const f = station();
   const worker = new Search({ data: f.data, reference: (data) => new Worker(new URL("./reference/search-worker.ts", import.meta.url), { workerData: { data }, resourceLimits: { maxOldGenerationSizeMb: 384 } }) }), program = new Search({ data: f.data });
   worker.start(); program.start();

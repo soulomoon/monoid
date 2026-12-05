@@ -1,6 +1,6 @@
 // What src/ops/places.ts `realOutside` and drive/fs.ts `protectedPlace` did on the thread that asked, before the station
 // looked off its main thread (lstat, readlink and realpath of node:fs/promises; a place in /Volumes as last looked at):
-// the reference readers (sessions.ts `sessionPlace`) are held to it, as the MoonBit program that replaced them is.
+// the reference readers (sessions.ts `sessionPlace`) are held to it, as the reader that replaced them is.
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";

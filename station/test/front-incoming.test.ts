@@ -3,11 +3,11 @@
 // opened right after its credential stream, came first and were refused as its credential (`malformed credential`).
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Front, Incoming, withFront } from "../src/mesh/front.ts";
+import { Front, Incoming, LocalStreamHandoffError, withFront } from "../src/mesh/front.ts";
 import type { Mesh } from "../src/mesh/native.ts";
 
 function stream(id: number, index?: number) {
@@ -59,6 +59,182 @@ test("the connection gone: those waiting for one before them are let go", async 
   incoming.end();
   assert.equal(waiting.destroyed.yes, true);
   assert.equal(await incoming.take(), null);
+});
+
+test("after stream 0 arrives, a missing intermediate index does not head-of-line block later streams", async () => {
+  const incoming = new Incoming();
+  // Streams 3 and 2 arrive before 0 (with index 1 never arriving).
+  incoming.give(stream(13, 3).came);
+  incoming.give(stream(12, 2).came);
+  // Duplicate early index 2 is destroyed immediately.
+  const dupEarly = stream(22, 2);
+  incoming.give(dupEarly.came);
+  assert.equal(dupEarly.destroyed.yes, true);
+  // Stream 0 arrives: drains 0, 2, 3 without waiting for missing 1.
+  incoming.give(stream(10, 0).came);
+  // Duplicate stream 0 after firstDone is destroyed immediately.
+  const dupZero = stream(20, 0);
+  incoming.give(dupZero.came);
+  assert.equal(dupZero.destroyed.yes, true);
+  // Missing index 4 does not block index 5 or 6.
+  incoming.give(stream(15, 5).came);
+  incoming.give(stream(16, 6).came);
+  assert.deepEqual(await taken(incoming, 5), [10, 12, 13, 15, 16]);
+});
+
+function handHeader(conn: number, id: number, kind: number, index?: number): Buffer {
+  const buf = Buffer.alloc(index === undefined ? 17 : 25);
+  buf.writeBigUInt64BE(BigInt(conn), 0);
+  buf.writeBigUInt64BE(BigInt(id), 8);
+  buf[16] = kind;
+  if (index !== undefined) buf.writeBigUInt64BE(BigInt(index), 17);
+  return buf;
+}
+
+test("FrontStream fails read and closes socket when EOF arrived while paused, and Front.#took destroys truncated headers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "front-early-eof-"));
+  const sock = join(dir, "front.sock");
+  let streamsPath = "";
+  const controlSockets: Socket[] = [];
+  let resolveAccept!: (reply: (ok: unknown) => void) => void;
+  const acceptAsked = new Promise<(ok: unknown) => void>((r) => { resolveAccept = r; });
+  const server = createServer((s) => {
+    controlSockets.push(s);
+    let pending = "";
+    s.on("data", (chunk) => {
+      pending += chunk;
+      for (let at; (at = pending.indexOf("\n")) >= 0; pending = pending.slice(at + 1)) {
+        const asked = JSON.parse(pending.slice(0, at));
+        if (asked.op === "bind") {
+          streamsPath = asked.streams;
+          s.write(JSON.stringify({ id: asked.id, ok: { id: "station", sockets: [] } }) + "\n");
+        } else if (asked.op === "relayStatus") {
+          s.write(JSON.stringify({ id: asked.id, ok: [] }) + "\n");
+        } else if (asked.op === "accept") {
+          resolveAccept((ok) => s.write(JSON.stringify({ id: asked.id, ok }) + "\n"));
+        } else if (asked.op === "conn.closed") {
+          // Leave open until endpoint closes.
+        } else {
+          s.write(JSON.stringify({ id: asked.id, ok: null }) + "\n");
+        }
+      }
+    });
+    s.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(sock, resolve));
+  try {
+    const mesh = withFront({} as Mesh, sock);
+    const endpoint = await mesh.bind({ secretKey: Buffer.alloc(32), alpns: [], relayUrls: [] });
+    const accepted = endpoint.accept();
+    const replyAccept = await acceptAsked;
+    replyAccept({ conn: 7, remote: "peer", alpn: "74657374", via: null, paths: [], stats: { rxBytes: 0, txBytes: 0 } });
+    const conn = (await accepted)!;
+
+    // 1. Truncated header (< 17 bytes) followed by EOF must be destroyed instead of leaking half-open.
+    const truncated = connect(streamsPath);
+    const truncatedClosed = new Promise<void>((resolve) => truncated.once("close", resolve));
+    await new Promise<void>((resolve) => truncated.once("connect", resolve));
+    truncated.end(Buffer.alloc(5));
+    await truncatedClosed;
+
+    // 2. Full header (no PIPE_END) + immediate EOF before acceptBi() constructs FrontStream:
+    //    socket.readableEnded is already true when FrontStream attaches listeners; read() must reject and peer socket must close.
+    const eofPeer = connect(streamsPath);
+    const eofClosed = new Promise<void>((resolve) => eofPeer.once("close", resolve));
+    await new Promise<void>((resolve) => eofPeer.once("connect", resolve));
+    eofPeer.end(handHeader(7, 100, 2, 0));
+    // Wait one tick so Front.#took parses header, pauses socket, and sees EOF before acceptBi() runs.
+    await new Promise((r) => setImmediate(r));
+    const broken = (await conn.acceptBi())!;
+    await assert.rejects(broken.read(), /the stream's way to the front ended/);
+    await eofClosed;
+
+    // 3. Full header + valid PIPE_END + immediate EOF: must still yield clean null EOF and allow writing a reply.
+    const endFrame = Buffer.alloc(4);
+    endFrame.writeUInt32BE(0xffff_fffe, 0);
+    const okPeer = connect(streamsPath);
+    const okReplyChunks: Buffer[] = [];
+    okPeer.on("data", (d) => okReplyChunks.push(d));
+    const okClosed = new Promise<void>((resolve) => okPeer.once("close", resolve));
+    await new Promise<void>((resolve) => okPeer.once("connect", resolve));
+    okPeer.end(Buffer.concat([handHeader(7, 101, 2, 1), endFrame]));
+    await new Promise((r) => setImmediate(r));
+    const okStream = (await conn.acceptBi())!;
+    assert.equal(await okStream.read(), null);
+    await okStream.write(Buffer.from("pong"));
+    await okStream.finish();
+    await okClosed;
+    assert.ok(Buffer.concat(okReplyChunks).includes(Buffer.from("pong")));
+
+    await endpoint.close();
+  } finally {
+    for (const s of controlSockets) s.destroy();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("FrontConnection forgets the connection and destroys queued sockets when conn.closed rejects", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "front-closed-reject-"));
+  const sock = join(dir, "front.sock");
+  let streamsPath = "";
+  const controlSockets: Socket[] = [];
+  let resolveAccept!: (reply: (ok: unknown) => void) => void;
+  const acceptAsked = new Promise<(ok: unknown) => void>((r) => { resolveAccept = r; });
+  let resolveClosed!: (reject: () => void) => void;
+  const closedAsked = new Promise<() => void>((r) => { resolveClosed = r; });
+  const server = createServer((s) => {
+    controlSockets.push(s);
+    let pending = "";
+    s.on("data", (chunk) => {
+      pending += chunk;
+      for (let at; (at = pending.indexOf("\n")) >= 0; pending = pending.slice(at + 1)) {
+        const asked = JSON.parse(pending.slice(0, at));
+        if (asked.op === "bind") {
+          streamsPath = asked.streams;
+          s.write(JSON.stringify({ id: asked.id, ok: { id: "station", sockets: [] } }) + "\n");
+        } else if (asked.op === "relayStatus") {
+          s.write(JSON.stringify({ id: asked.id, ok: [] }) + "\n");
+        } else if (asked.op === "accept") {
+          resolveAccept((ok) => s.write(JSON.stringify({ id: asked.id, ok }) + "\n"));
+        } else if (asked.op === "conn.closed") {
+          resolveClosed(() => s.write(JSON.stringify({ id: asked.id, error: "no such connection" }) + "\n"));
+        } else {
+          s.write(JSON.stringify({ id: asked.id, ok: null }) + "\n");
+        }
+      }
+    });
+    s.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(sock, resolve));
+  try {
+    const mesh = withFront({} as Mesh, sock);
+    const endpoint = await mesh.bind({ secretKey: Buffer.alloc(32), alpns: [], relayUrls: [] });
+    const accepted = endpoint.accept();
+    const replyAccept = await acceptAsked;
+    replyAccept({ conn: 9, remote: "peer", alpn: "74657374", via: null, paths: [], stats: { rxBytes: 0, txBytes: 0 } });
+    const conn = (await accepted)!;
+    const rejectClosed = await closedAsked;
+
+    // Queue an incoming stream (index 1, waiting on stream 0) on conn 9.
+    const queued = connect(streamsPath);
+    const queuedClosed = new Promise<void>((resolve) => queued.once("close", resolve));
+    await new Promise<void>((resolve) => queued.once("connect", resolve));
+    queued.write(handHeader(9, 200, 2, 1));
+    await new Promise((r) => setImmediate(r));
+
+    // Rejecting conn.closed must call front.forget(9), destroying the queued socket and ending acceptBi().
+    rejectClosed();
+    assert.equal(await conn.closed(), "no such connection");
+    await queuedClosed;
+    assert.equal(await conn.acceptBi(), null);
+
+    await endpoint.close();
+  } finally {
+    for (const s of controlSockets) s.destroy();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the front ending with EPIPE on its control socket settles gone without an unhandled readline error", async () => {
@@ -210,6 +386,7 @@ test("the front's endpoint linked again is bound with the relays it is on now", 
   const sock = join(dir, "front.sock");
   const links: Socket[] = [];
   const bound: string[][] = [];
+  const tokens: (string | undefined)[] = [];
   const told: { link: number; op: string; args?: unknown }[] = [];
   const server = createServer((s) => {
     const link = links.push(s);
@@ -220,6 +397,7 @@ test("the front's endpoint linked again is bound with the relays it is on now", 
         const asked = JSON.parse(pending.slice(0, at));
         told.push({ link, op: asked.op, args: asked.args });
         if (asked.op === "bind") bound.push(asked.options.relayUrls);
+        if (asked.op === "bind") tokens.push(asked.options.relayToken);
         s.write(JSON.stringify({ id: asked.id, ok: asked.op === "bind" ? { id: "station", sockets: [] } : asked.op === "relayStatus" ? [] : null }) + "\n");
       }
     });
@@ -231,7 +409,7 @@ test("the front's endpoint linked again is bound with the relays it is on now", 
     const endpoint = await mesh.bind({ secretKey: Buffer.alloc(32), alpns: [], relayUrls: ["https://ours.example", "https://own.example"] });
     await endpoint.removeRelay("https://ours.example/");
     await endpoint.insertRelay("https://more.example");
-    await endpoint.insertRelay("https://own.example/");
+    await endpoint.insertRelay("https://own.example/", "relay-token");
     await endpoint.disabledRelays!("peer-a", ["https://ours.example"], true);
     await endpoint.disabledRelays!("peer-b", ["https://ours.example"], false);
     await endpoint.disabledRelays!("peer-b", [], false);
@@ -245,6 +423,9 @@ test("the front's endpoint linked again is bound with the relays it is on now", 
     while (mesh.frontLink!() === "ok") await new Promise((r) => setImmediate(r));
     while (links.length < 2 || mesh.frontLink!() !== "ok") await new Promise((r) => setImmediate(r));
     assert.deepEqual(bound, [["https://ours.example", "https://own.example"], ["https://own.example", "https://more.example"]]);
+    // The relay token goes on to the front with its relay, and a front linked to anew is bound with it.
+    assert.deepEqual(told.filter((x) => x.link === 1 && x.op === "insertRelay").map((x) => x.args), [{ url: "https://more.example" }, { url: "https://own.example/", token: "relay-token" }]);
+    assert.deepEqual(tokens, [undefined, "relay-token"]);
     assert.deepEqual(told.filter((x) => x.link === 2 && x.op === "disabledRelays").map((x) => x.args), [{ peer: "peer-a", relays: ["https://ours.example"], public: true }]);
     assert.deepEqual(told.filter((x) => x.link === 2 && x.op === "meshConfigure").map((x) => x.args), [activeScope]);
     const replay = told.findIndex((x) => x.link === 2 && x.op === "disabledRelays");
@@ -353,6 +534,45 @@ test("a front linked to anew that has no such operation is linked to all the sam
     await endpoint.close();
   } finally {
     for (const s of links) s.destroy();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("streamNotHanded rejects pending and subsequent socketOf with LocalStreamHandoffError", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "front-not-handed-"));
+  const sock = join(dir, "front.sock");
+  let accepted: Socket | undefined;
+  const server = createServer((s) => { accepted = s; });
+  await new Promise<void>((resolve) => server.listen(sock, resolve));
+  try {
+    const front = await Front.open(sock);
+    // Case 1: socketOf is already awaiting stream 41 when streamNotHanded arrives.
+    const waiting = front.socketOf(41, 10);
+    accepted!.write(JSON.stringify({ event: "streamNotHanded", stream: 41, conn: 10, error: "Connection refused (os error 61)" }) + "\n");
+    await assert.rejects(
+      waiting,
+      (e: unknown) => e instanceof LocalStreamHandoffError && /Connection refused/.test(e.message),
+    );
+    // Case 2: streamNotHanded arrives before socketOf(42, 10) is called.
+    accepted!.write(JSON.stringify({ event: "streamNotHanded", stream: 42, conn: 10, error: "backlog full" }) + "\n");
+    // Wait a tick for readline to process the control line.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Give the socket a micro-roundtrip via an ask to ensure line 42 was read deterministically.
+    let answered = false;
+    accepted!.once("data", (buf) => {
+      const req = JSON.parse(buf.toString("utf8").trim());
+      accepted!.write(JSON.stringify({ id: req.id, ok: true }) + "\n");
+      answered = true;
+    });
+    await front.ask("ping");
+    assert.equal(answered, true);
+    await assert.rejects(
+      front.socketOf(42, 10),
+      (e: unknown) => e instanceof LocalStreamHandoffError && /backlog full/.test(e.message),
+    );
+    front.close();
+  } finally {
     server.close();
     await rm(dir, { recursive: true, force: true });
   }

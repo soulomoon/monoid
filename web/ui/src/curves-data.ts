@@ -1,4 +1,4 @@
-// Made by scripts/curves.ts from the app's libs/ui/src/ui/motion.mbt: do not edit.
+// The web's curves, the app's (pion/ui's motion: Out and Leave, Move's spring and length), kept the same by hand.
 
 /** What comes (Out). */
 export const EASE_OUT = [0.2, 0.7, 0.2, 1] as const;

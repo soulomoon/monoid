@@ -18,6 +18,7 @@ import { type AnyOp, diffKeyed, heavier, type Kept, share, specOf } from "./coll
 import { diff, largerThan, type Op } from "./delta.ts";
 import { Moments } from "./clock.ts";
 import { Output } from "./output.ts";
+import type { ShapeDrop } from "./conform.ts";
 import { CoreError } from "./error.ts";
 import type { Host } from "./host.ts";
 import { t } from "./i18n.ts";
@@ -35,6 +36,9 @@ import { token } from "./digest.ts";
 import { walked, walkingAs, work } from "./work.ts";
 
 export const COALESCE_MS = 50;
+/// How many chats being opened the pump makes the first values of in a row, ahead of every other topic waiting, before it
+/// takes one of those (#flushPending).
+export const OPENINGS_IN_ROW = 8;
 export const EVICT_AFTER_MS = 60_000;
 /// Topics of words typed (the `@` menu's, a search's): one let go of before the last of its kind is not made again till
 /// it is asked again (#flushOf). Derived from `topic-policy.ts`.
@@ -211,7 +215,7 @@ export class Store {
   #whenAnswered: (() => void)[] = [];
   #windowOpen = false;
   #soon = false;
-  #held: ((topic: Topic) => unknown) | null = null;
+  #held: ((topic: Topic, forUi?: boolean) => unknown) | null = null;
   #release_: ((topic: Topic) => void) | null = null;
   /// One-shot callback invoked when a non-error `chats` topic value is emitted to an active subscriber;
   /// returning `true` consumes the hook (core.ts filters to the selected startup workspace).
@@ -219,6 +223,7 @@ export class Store {
   #clock = false;
   #clockOn = false;
   #shaped = false;
+  #shapeDrop?: ShapeDrop;
   #inView = true;
   /// The rounds that held the core since `core.flush` last went out: how many, for how long, and the worst.
   #heldRounds: { from: number; rounds: number; ms: number; worst: { ms: number; topics: number; slowest: string; slowestMs: number; parts: [string, number][] } | null } | null = null;
@@ -514,13 +519,13 @@ export class Store {
 
   /// Where the values of the data's topics are read (data.ts): they have no value of their own here. `release` is told
   /// when such a topic goes (what was loaded for it can go).
-  setHeld(held: (topic: Topic) => unknown, release?: (topic: Topic) => void): void {
+  setHeld(held: (topic: Topic, forUi?: boolean) => unknown, release?: (topic: Topic) => void): void {
     this.#held = held;
     this.#release_ = release ?? null;
   }
 
-  #heldValue(topic: Topic): unknown {
-    return this.#held ? this.#held(topic) : undefined;
+  #heldValue(topic: Topic, forUi = false): unknown {
+    return this.#held ? this.#held(topic, forUi) : undefined;
   }
 
   #start(topic: Topic): void {
@@ -689,8 +694,9 @@ export class Store {
   }
 
   /// Sends every value through its shape.
-  setShaped(): void {
+  setShaped(onDrop?: ShapeDrop): void {
     this.#shaped = true;
+    this.#shapeDrop = onDrop;
   }
 
   /// Starts the minute clock: times in words go out fresh each minute while anything is shown. The clock's signals
@@ -1008,6 +1014,13 @@ export class Store {
     return (this.#topics.get(topicKey(topic))?.subscribers.length ?? 0) > 0;
   }
 
+  /// Whether a UI subscribes to the topic or a view shown watches it: not a value only read as one kept is made
+  /// (`inUse` counts those too, till they are let go of).
+  watched(topic: Topic): boolean {
+    const entry = this.#topics.get(topicKey(topic));
+    return entry !== undefined && (entry.subscribers.length > 0 || entry.watchers.length > 0);
+  }
+
   /// Whether anything shows the topic now: a UI subscribes to it, or a view built from it is watched (a page open).
   inUse(topic: Topic): boolean {
     const entry = this.#topics.get(topicKey(topic));
@@ -1089,19 +1102,26 @@ export class Store {
       this.#windowOpen = false;
       this.#soon = false;
       let wasFirst = false;
+      let openingsInRow = 0;
       try {
         while (this.#firstPending.size > 0 || this.#updatesPending.size > 0) {
-          // A new page takes its turn immediately after background work; alternating while both queues have work
+          // A chat being opened goes first, ahead of every other page's first value and every update: up to
+          // OPENINGS_IN_ROW in a row, then one of the others, so chats that keep opening never hold the rest back for
+          // good. Behind the lists' updates it waited for each of them (`chats` 319 ms, `lockPrompts` 185 ms in
+          // Hermes, 2026-12-04).
+          // Else a new page takes its turn immediately after background work; alternating while both queues have work
           // also gives already queued updates a turn if pages keep opening. An update of a topic nobody subscribes
           // to or watches (let go of, kept a while for its page coming back) waits behind both: the marks of a
           // workspace just left were made again, 8 ms in Hermes, ahead of the chat list and the jobs of the one
           // switched to (2026-11-11).
-          const update = this.#nextUpdate(this.#firstPending.size === 0);
-          const first: boolean = this.#firstPending.size > 0 && (update === undefined || !wasFirst);
-          const [key, entry] = first ? this.#firstPending.entries().next().value! : update!;
+          const opening = openingsInRow < OPENINGS_IN_ROW ? this.#nextOpening() : undefined;
+          const update = opening === undefined ? this.#nextUpdate(this.#firstPending.size === 0) : undefined;
+          const first: boolean = opening !== undefined || (this.#firstPending.size > 0 && (update === undefined || !wasFirst));
+          const [key, entry] = opening ?? (first ? this.#firstPending.entries().next().value! : update!);
           (first ? this.#firstPending : this.#updatesPending).delete(key);
           if (this.#topics.get(key) !== entry || !entry.emitScheduled) continue;
           wasFirst = first;
+          openingsInRow = opening !== undefined ? openingsInRow + 1 : 0;
           const topic = entry.topic;
           const t0 = this.host.monotonicMs();
           const spentFrom = this.#tracer !== null ? { ...spent } : null;
@@ -1124,6 +1144,12 @@ export class Store {
         }
       }
     });
+  }
+
+  /// The first value of a chat being opened to take next (OPENED: what a page opens on), the first queued.
+  #nextOpening(): [string, Entry] | undefined {
+    for (const pending of this.#firstPending) if (OPENED.has(pending[1].topic.topic)) return pending;
+    return undefined;
   }
 
   /// The update to take next: the first queued of a topic something subscribes to or watches; else, with `idle`, the
@@ -1235,7 +1261,7 @@ export class Store {
         for (const [, w] of [...entry.watchers]) w();
         return;
       }
-      const held = authorized ? this.#heldValue(topic) : undefined;
+      const held = authorized ? this.#heldValue(topic, true) : undefined;
       // A direct set after an invalidation is visible immediately; the queued recomputation still follows it.
       if (held === undefined && entry.input.get().mode !== "derived") entry.input.set({ mode: "derived" });
       if (held !== undefined) computed = { ok: held };
@@ -1325,7 +1351,7 @@ export class Store {
       now.output ??= new Output(() => this.#again(now));
       const output = now.output;
       const ok = value.ok;
-      const out = timed(`${topic.topic}.shape`, () => output.shape(topic, ok, c, this.#shaped));
+      const out = timed(`${topic.topic}.shape`, () => output.shape(topic, ok, c, this.#shaped, this.#shapeDrop));
       value = "ok" in out ? { ok: out.ok } : { err: new CoreError("shape", t("core-misc.shape", { topic: topicDebug(topic), at: out.error })) };
     }
     // What goes out: to a subscriber taking keyed ops, its lists changed item by item; to the others, the old ops.
@@ -1337,39 +1363,45 @@ export class Store {
       const next = value.ok;
       const delta = (ops: Op[]): Out | null => (ops.length === 0 ? null : largerThan(ops, next) ? { value: next } : { delta: ops });
       const spec = specOf(topic);
-      out = subscribers.some(([, , k]) => !k || !spec) ? delta(diff(sent.ok, next)) : null;
+      out = subscribers.some(([, , k]) => !k || !spec) ? delta(timed(`${topic.topic}.diff`, () => diff(sent.ok, next))) : null;
       if (spec && subscribers.some(([, , k]) => k)) {
-        const ops = diffKeyed(sent.ok, next, spec);
+        const ops = timed(`${topic.topic}.diff`, () => diffKeyed(sent.ok, next, spec));
         keyedOut = ops.length === 0 ? null : heavier(ops, next) ? { value: next } : { delta: ops };
       } else keyedOut = out;
     } else if (sent !== undefined && sameValue(sent, value)) out = keyedOut = null;
     else out = keyedOut = whole(value);
     now.sent = value;
-    if (now.opening) {
-      // Its first value going out: how long it took, and how much of it was the core making it (the rest it waited:
-      // for what it is made from, or for the core busy with something else)
-      const { span } = now.opening;
-      const work = now.opening.workMs + this.host.monotonicMs() - workFrom;
+    // (its first value's opening taken before it goes out: a client let go of it as it is sent ends no opening twice)
+    const opening = now.opening;
+    now.opening = undefined;
+    const deviceGlobal = DEVICE_GLOBAL_TOPIC_SET.has(topic.topic);
+    const going = value;
+    timed(`${topic.topic}.emit`, () => {
+      for (const [client, id, keyed] of subscribers) {
+        const o = keyed ? keyedOut : out;
+        const gen = this.#wireGen(client, topic);
+        // (its first value: `same`, or what changed from what the client holds, where it says so)
+        const first = sent === undefined ? this.#first(client, id, topic, keyed, going, gen) : null;
+        if (first) this.emitClient(client, first, false, deviceGlobal);
+        else if (o) this.emitClient(client, to(o, id, gen), false, deviceGlobal);
+      }
+    });
+    if (opening) {
+      // Its first value gone out (its own `.emit` counted with it): how long it took, and how much of it was the core
+      // making and sending it (the rest it waited: for what it is made from, or for the core busy with something else)
+      const { span } = opening;
+      const work = opening.workMs + this.host.monotonicMs() - workFrom;
       span.set("stillfail.work_ms", Math.round(work));
-      span.set("stillfail.computes", now.opening.computes + 1);
+      span.set("stillfail.computes", opening.computes + 1);
       // (Markdown read afresh meanwhile, by it or by whatever else the core did: words not kept here nor on the device)
-      span.set("stillfail.md_chars", readAfresh.chars - now.opening.mdFrom);
+      span.set("stillfail.md_chars", readAfresh.chars - opening.mdFrom);
       // where the core's time went meanwhile, by part (spent.ts): this chat's making and whatever else ran
-      for (const [part, ms] of spentSince(now.opening.spentFrom)) span.set(`stillfail.ms.${part}`, Math.round(ms));
+      for (const [part, ms] of spentSince(opening.spentFrom)) span.set(`stillfail.ms.${part}`, Math.round(ms));
       if ("err" in value) span.fail();
       span.end();
-      now.opening = undefined;
     }
+    // (what watches it told after its opening is: none of theirs counted to it)
     for (const w of changed) w();
-    const deviceGlobal = DEVICE_GLOBAL_TOPIC_SET.has(topic.topic);
-    for (const [client, id, keyed] of subscribers) {
-      const o = keyed ? keyedOut : out;
-      const gen = this.#wireGen(client, topic);
-      // (its first value: `same`, or what changed from what the client holds, where it says so)
-      const first = sent === undefined ? this.#first(client, id, topic, keyed, value, gen) : null;
-      if (first) this.emitClient(client, first, false, deviceGlobal);
-      else if (o) this.emitClient(client, to(o, id, gen), false, deviceGlobal);
-    }
     if (topic.topic === "chats" && !("err" in value) && this.onFirstChats !== null && subscribers.length > 0) {
       if (this.onFirstChats(String(topic.scope ?? ""))) this.onFirstChats = null;
     }

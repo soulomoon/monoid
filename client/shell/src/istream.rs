@@ -8,7 +8,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::net::{SocketRead, SocketWrite, open_unix, tell_unix};
+use crate::net::{SocketRead, SocketWrite, open_unix, open_unix_routed, tell_unix};
 use crate::screen_dgram::{AckRx, KEYFRAME_FRAME, MediaIn, MediaOut, MediaRx};
 use crate::screen_tap::ScreenTap;
 use crate::{Answer, Done, Handle, Inner, err, id_of, str_of, tally};
@@ -26,6 +26,8 @@ pub(crate) struct Halves {
     pub(crate) conn: u64,
     pub(crate) send: tokio::sync::Mutex<Option<SendStream>>,
     pub(crate) recv: tokio::sync::Mutex<Option<RecvStream>>,
+    /// Immutable presence of a receiving half (avoids locking `recv` in `istream.finish`/`istream.stopped` while `istream.read` holds it).
+    pub(crate) has_recv: bool,
     /// Reset (by whom, its error code): every wait on it gives up, the code the one the other end is told.
     pub(crate) reset: tokio::sync::watch::Sender<Option<u32>>,
     /// Read to its end; finished (or no sending half). Both: the handle goes.
@@ -332,6 +334,32 @@ async fn skip_or_close(conn: &iroh::endpoint::Connection, path: &str, on: u64, i
     }
 }
 
+/// Most a frame carried into a socket holds (`pipe`'s `down`).
+const PIPE_CHUNK: usize = 256 * 1024;
+/// Most room a carried stream keeps between frames: past it, what a big frame grew is let go.
+const PIPE_KEPT: usize = 16 * 1024;
+
+/// A frame for the socket (its length, then its bytes) of `first` and what else `recv` has ready now, up to
+/// `PIPE_CHUNK`, taken without waiting. A stream waiting for more holds no room of its own then (`read_chunk` gives
+/// what was received, and is cancel-safe), where each kept 256 KiB for its life: a front carrying hundreds of idle
+/// event streams held most of its memory in them.
+fn gathered(recv: &mut RecvStream, first: bytes::Bytes) -> Vec<u8> {
+    use futures::FutureExt;
+    let mut frame = Vec::with_capacity(4 + first.len());
+    frame.extend_from_slice(&[0; 4]);
+    frame.extend_from_slice(&first);
+    while frame.len() - 4 < PIPE_CHUNK {
+        match recv.read_chunk(PIPE_CHUNK - (frame.len() - 4)).now_or_never() {
+            Some(Ok(Some(more))) => frame.extend_from_slice(&more),
+            // (nothing ready, or its end or failure: the next read says it)
+            _ => break,
+        }
+    }
+    let n = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&n.to_be_bytes());
+    frame
+}
+
 impl Inner {
     fn istream_done(&self, id: u64, halves: &Halves) {
         if halves.ended.load(Ordering::Relaxed) && halves.finished.load(Ordering::Relaxed) {
@@ -340,9 +368,15 @@ impl Inner {
     }
 
     /// A stream given to the Unix socket at `path` (`istream.hand`): connected, `head` written, carried. Reset where
-    /// the socket does not take it.
+    /// the socket does not take it. Exits immediately if the stream is reset (or its connection closes) while retrying.
     async fn hand(self: &Arc<Self>, id: u64, halves: Arc<Halves>, path: &str, head: &[u8]) -> Result<(), String> {
-        match open_unix(path, head).await {
+        let mut reset = halves.reset.subscribe();
+        let opened = tokio::select! {
+            biased;
+            _ = reset.wait_for(Option::is_some) => Err("stream reset".to_string()),
+            res = open_unix(path, head) => res,
+        };
+        match opened {
             Ok((read, write)) => {
                 self.pipe(id, halves, read, write).await;
                 Ok(())
@@ -369,11 +403,15 @@ impl Inner {
 
     /// A stream carried whole into a socket, both ways (`istream.pipe`, which says how), till both ways are done.
     async fn pipe(&self, id: u64, halves: Arc<Halves>, read: SocketRead, write: SocketWrite) {
+        // The socket's program let it go (`up` read its end, or what it could not take, before a `PIPE_END`): `down`
+        // stops too, though nothing more comes on the stream to find out by a write.
+        let (lost, _) = tokio::sync::watch::channel(false);
         let down = async {
+            let mut socket_lost = lost.subscribe();
             let mut write = write.lock().await;
             let mut reset = halves.reset.subscribe();
             let mut ack_ready = halves.ack_ready.subscribe();
-            let mut buf = vec![0u8; 4 + 256 * 1024];
+            let mut socket_gone = false;
             let mut out = Vec::new();
             loop {
                 if reset.borrow().is_some() {
@@ -388,17 +426,20 @@ impl Inner {
                         if !out.is_empty() {
                             let len = (out.len() as u32).to_be_bytes();
                             if write.write_all(&len).await.is_err() || write.write_all(&out).await.is_err() {
+                                socket_gone = true;
                                 break;
                             }
                             out.clear();
+                            out.shrink_to(PIPE_KEPT);
                             continue;
                         }
                         let mut recv = halves.recv.lock().await;
                         let Some(recv) = recv.as_mut() else { break };
                         tokio::select! {
-                            read = recv.read(&mut buf[4..]) => match read {
-                                Ok(Some(n)) => {
-                                    let chunk = &buf[4..4 + n];
+                            read = recv.read_chunk(PIPE_CHUNK) => match read {
+                                Ok(Some(first)) => {
+                                    let frame = gathered(recv, first);
+                                    let chunk = &frame[4..];
                                     match acks.stream(chunk) {
                                         Some(b) => {
                                             out.extend_from_slice(&chunk[..b]);
@@ -414,6 +455,7 @@ impl Inner {
                                     break;
                                 }
                                 Err(e) => {
+                                    halves.ended.store(true, Ordering::Relaxed);
                                     let words = e.to_string();
                                     let mut failed = PIPE_FAILED.to_be_bytes().to_vec();
                                     failed.extend((words.len() as u32).to_be_bytes());
@@ -424,6 +466,10 @@ impl Inner {
                             },
                             d = acks.next() => acks.take_waiting(d),
                             _ = reset.changed() => break,
+                            _ = socket_lost.changed() => {
+                                socket_gone = true;
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -433,23 +479,25 @@ impl Inner {
                     // (one way: nothing comes)
                     let Some(recv) = recv.as_mut() else { break };
                     tokio::select! {
-                        read = recv.read(&mut buf[4..]) => Some(read),
+                        read = recv.read_chunk(PIPE_CHUNK) => Some(read.map(|first| first.map(|first| gathered(recv, first)))),
                         _ = ack_ready.changed() => None,
                         _ = reset.changed() => break,
+                        _ = socket_lost.changed() => {
+                            socket_gone = true;
+                            break;
+                        }
                     }
                 };
                 let Some(read) = read else { continue };
-                let frame: &[u8] = match read {
-                    Ok(Some(n)) => {
-                        buf[..4].copy_from_slice(&(n as u32).to_be_bytes());
-                        &buf[..4 + n]
-                    }
+                let frame = match read {
+                    Ok(Some(frame)) => frame,
                     Ok(None) => {
                         halves.ended.store(true, Ordering::Relaxed);
                         let _ = write.write_all(&PIPE_END.to_be_bytes()).await;
                         break;
                     }
                     Err(e) => {
+                        halves.ended.store(true, Ordering::Relaxed);
                         let words = e.to_string();
                         let mut failed = PIPE_FAILED.to_be_bytes().to_vec();
                         failed.extend((words.len() as u32).to_be_bytes());
@@ -458,9 +506,19 @@ impl Inner {
                         break;
                     }
                 };
-                if write.write_all(frame).await.is_err() {
+                if write.write_all(&frame).await.is_err() {
+                    socket_gone = true;
                     break;
                 }
+            }
+            if socket_gone {
+                // The socket's program let it go: what still comes on the stream goes nowhere, so the other end is
+                // told to stop sending, and the stream counts as read (its handle then goes with the other way's end,
+                // not with its connection's, which a device can hold for days).
+                if let Some(recv) = halves.recv.lock().await.as_mut() {
+                    let _ = recv.stop(0u32.into());
+                }
+                halves.ended.store(true, Ordering::Relaxed);
             }
             let _ = write.shutdown().await;
         };
@@ -507,7 +565,15 @@ impl Inner {
                     written_end = true;
                     break false;
                 }
+                // (a big frame's room not kept for the stream's life: an event stream that once carried an overview
+                // would hold it while it waits for the next)
+                if buf.capacity() > PIPE_KEPT {
+                    buf = Vec::new();
+                }
             };
+            if !finished && !written_end && reset.borrow().is_none() {
+                lost.send_replace(true);
+            }
             if !written_end && reset.borrow().is_none() {
                 let mut send = halves.send.lock().await;
                 if let Some(send) = send.as_mut() {
@@ -808,8 +874,23 @@ impl Inner {
             }
             "istream.write" => {
                 let Handle::IStream(halves) = self.handle(id_of(a)?)? else { return Err("not a stream".into()) };
-                let mut send = halves.send.lock().await;
-                halves.write_out(send.as_mut().ok_or("no sending half")?, &bytes.unwrap_or_default()).await?;
+                let mut reset = halves.reset.subscribe();
+                if reset.borrow().is_some() {
+                    return Err("stream reset".into());
+                }
+                let mut send = tokio::select! {
+                    guard = halves.send.lock() => guard,
+                    _ = reset.changed() => return Err("stream reset".into()),
+                };
+                if reset.borrow().is_some() {
+                    return Err("stream reset".into());
+                }
+                let data = bytes.unwrap_or_default();
+                let Some(s) = send.as_mut() else { return Err("no sending half".into()) };
+                tokio::select! {
+                    res = halves.write_out(s, &data) => res?,
+                    _ = reset.changed() => return Err("stream reset".into()),
+                }
                 Ok(Answer::json(json!({})))
             }
             "istream.finish" => {
@@ -822,7 +903,7 @@ impl Inner {
                 // A stream one way (a measurement) is let go once `stopped` answers; one both ways once read to its end.
                 // (Let go here, a measurement's `stopped` found no stream and every relay measured on Android came to
                 // nothing, 2026-10-05.)
-                if halves.recv.lock().await.is_some() {
+                if halves.has_recv {
                     self.istream_done(id, &halves);
                 }
                 Ok(Answer::json(json!({})))
@@ -836,7 +917,7 @@ impl Inner {
                     None => return Ok(Answer::json(json!({ "code": null }))),
                 };
                 let code = stopped.await;
-                if halves.recv.lock().await.is_none() && halves.finished.load(Ordering::Relaxed) {
+                if !halves.has_recv && halves.finished.load(Ordering::Relaxed) {
                     self.drop_handle(id);
                 }
                 let code = code.map_err(err)?;
@@ -910,6 +991,7 @@ impl Inner {
                         finished: false.into(),
                         send: tokio::sync::Mutex::new(Some(send)),
                         recv: tokio::sync::Mutex::new(Some(recv)),
+                        has_recv: true,
                         reset: tokio::sync::watch::channel(None).0,
                         tap: Mutex::default(),
                         media_out: Default::default(),
@@ -961,7 +1043,7 @@ impl Inner {
                                 if routed {
                                     for k in 0..fronts.len() {
                                         let front = &fronts[start.wrapping_add(k) % fronts.len()];
-                                        match open_unix(front, &head).await {
+                                        match open_unix_routed(front, &head).await {
                                             Ok((read, write)) => {
                                                 // Node told the index went elsewhere only once it has: else it waits for it.
                                                 let skip = skip_head(on, id, index);
@@ -984,17 +1066,26 @@ impl Inner {
                                 Err(e) => Found::NotGiven(e),
                             }
                         };
-                        let found = tokio::select! {
+                        enum FindOutcome {
+                            Reset,
+                            ConnClosed,
+                            Done(Found),
+                        }
+                        let outcome = tokio::select! {
                             biased;
-                            _ = reset.wait_for(Option::is_some) => None,
-                            found = finding => Some(found),
+                            _ = reset.wait_for(Option::is_some) => FindOutcome::Reset,
+                            _ = conn.closed() => FindOutcome::ConnClosed,
+                            found = finding => FindOutcome::Done(found),
                         };
-                        match found {
+                        match outcome {
+                            FindOutcome::ConnClosed => {
+                                inner.reset_stream(id).await;
+                            }
                             // Let go by whoever reset it: its halves stopped here too, with its code. Node, which takes a
                             // connection's streams in order, is told to pass over one it never had, or, where it may
                             // have been told of it already (or it is the first, which cannot be passed over), the
                             // connection is closed: neither waits for it then.
-                            None => {
+                            FindOutcome::Reset => {
                                 let code = reset.borrow().unwrap_or(0);
                                 if let Some(send) = halves.send.lock().await.as_mut() {
                                     let _ = send.reset(code.into());
@@ -1013,15 +1104,19 @@ impl Inner {
                                     }
                                 }
                             }
-                            Some(Found::Carry(read, write)) => inner.pipe(id, halves, read, write).await,
-                            Some(Found::IndexLost) => {
+                            FindOutcome::Done(Found::Carry(read, write)) => inner.pipe(id, halves, read, write).await,
+                            FindOutcome::Done(Found::IndexLost) => {
                                 conn.close(0u32.into(), b"stream index lost");
                                 inner.reset_stream(id).await;
                             }
-                            Some(Found::NotGiven(e)) => {
+                            FindOutcome::Done(Found::NotGiven(e)) => {
                                 inner.reset_stream(id).await;
                                 crate::log::info(&format!("mesh: a stream not given: {e}"));
-                                skip_or_close(&conn, &path, on, id, index).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = conn.closed() => {}
+                                    _ = skip_or_close(&conn, &path, on, id, index) => {}
+                                }
                             }
                         }
                     });
@@ -1112,6 +1207,7 @@ mod tests {
                 conn: 0,
                 send: tokio::sync::Mutex::new(Some(send)),
                 recv: tokio::sync::Mutex::new(Some(recv)),
+                has_recv: true,
                 reset,
                 ended: Default::default(),
                 finished: Default::default(),
@@ -1263,6 +1359,7 @@ mod tests {
                 conn: 0,
                 send: tokio::sync::Mutex::new(Some(ssend)),
                 recv: tokio::sync::Mutex::new(Some(srecv)),
+                has_recv: true,
                 reset: tokio::sync::watch::channel(None).0,
                 ended: Default::default(),
                 finished: Default::default(),
@@ -1291,6 +1388,128 @@ mod tests {
             drop(halves);
             a.close().await;
             b.close().await;
+        });
+        drop(shell);
+    }
+
+    /// A real iroh stream on this machine, the station's end of it in `Halves` (its handle `id`), and the device's.
+    async fn carried(inner: &Arc<Inner>, id: u64) -> (Arc<Halves>, SendStream, RecvStream, Vec<Endpoint>) {
+        let alpn = b"stillfail/test".to_vec();
+        let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
+        let (a, b) = (bind(vec![]).await.unwrap(), bind(vec![alpn.clone()]).await.unwrap());
+        let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
+        let addr = crate::iroh_ops::endpoint_addr(&json!({ "id": hex::encode(b.id().as_bytes()), "ips": [format!("127.0.0.1:{port}")] })).unwrap();
+        let taking = b.clone();
+        let taken = tokio::spawn(async move { taking.accept().await.unwrap().await.unwrap() });
+        let client = a.connect(addr, &alpn).await.unwrap();
+        let station = taken.await.unwrap();
+        let (mut csend, crecv) = client.open_bi().await.unwrap();
+        csend.write_all(b"h").await.unwrap();
+        let (ssend, mut srecv) = station.accept_bi().await.unwrap();
+        let mut h = [0u8; 1];
+        srecv.read_exact(&mut h).await.unwrap();
+        let halves = Arc::new(Halves {
+            conn: 0,
+            send: tokio::sync::Mutex::new(Some(ssend)),
+            recv: tokio::sync::Mutex::new(Some(srecv)),
+            has_recv: true,
+            reset: tokio::sync::watch::channel(None).0,
+            ended: Default::default(),
+            finished: Default::default(),
+            tap: Mutex::default(),
+            media_out: Default::default(),
+            media_in: Default::default(),
+            ack_dgram: Mutex::default(),
+            ack_in: Default::default(),
+            ack_ready: tokio::sync::watch::channel(false).0,
+        });
+        inner.handles.lock().unwrap().insert(id, crate::Handle::IStream(halves.clone()));
+        std::mem::forget((client, station));
+        (halves, csend, crecv, vec![a, b])
+    }
+
+    /// What a stream carries comes whole into its socket, in frames of at most `PIPE_CHUNK`, however it was read off
+    /// the stream (several of its chunks gathered into a frame).
+    #[test]
+    fn a_pipe_carries_a_stream_whole_into_its_socket_in_bounded_frames() {
+        let dir = std::env::temp_dir().join(format!("stillfail-shell-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = crate::Shell::start(dir, no_answers, std::ptr::null_mut()).unwrap();
+        let inner = shell.inner.clone();
+        shell.runtime.block_on(async move {
+            let (halves, mut csend, _crecv, eps) = carried(&inner, 41).await;
+            let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+            let (ours_read, ours_write) = tokio::io::split(ours);
+            let read: SocketRead = Arc::new(tokio::sync::Mutex::new(Box::new(ours_read)));
+            let write: SocketWrite = Arc::new(tokio::sync::Mutex::new(Box::new(ours_write)));
+            let piping = {
+                let (inner, halves) = (inner.clone(), halves.clone());
+                tokio::spawn(async move { inner.pipe(41, halves, read, write).await })
+            };
+            let sent: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i * 31 % 251) as u8).collect();
+            let sending = {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    csend.write_all(&sent).await.unwrap();
+                    csend.finish().unwrap();
+                    csend
+                })
+            };
+            let mut got = Vec::new();
+            loop {
+                let mut len = [0u8; 4];
+                theirs.read_exact(&mut len).await.unwrap();
+                let n = u32::from_be_bytes(len);
+                if n == PIPE_END {
+                    break;
+                }
+                assert!(n as usize <= PIPE_CHUNK, "a frame of {n} bytes");
+                let at = got.len();
+                got.resize(at + n as usize, 0);
+                theirs.read_exact(&mut got[at..]).await.unwrap();
+            }
+            assert!(got == sent, "what came is not what was sent ({} of {} bytes)", got.len(), sent.len());
+            let _csend = sending.await.unwrap();
+            theirs.write_all(&PIPE_END.to_be_bytes()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), piping).await.expect("the pipe did not end").unwrap();
+            assert!(inner.handles.lock().unwrap().get(&41).is_none(), "the stream's handle kept once both ways ended");
+            for ep in eps {
+                ep.close().await;
+            }
+        });
+        drop(shell);
+    }
+
+    /// A stream whose socket's program let it go (the station's process ended, or closed it) while the other end
+    /// neither ends its sending half nor sends more (a device's event stream) is let go: its handle, and with it the
+    /// stream's state, went only with its connection before, which a device keeps up for as long as it runs.
+    #[test]
+    fn a_pipe_whose_socket_is_gone_lets_its_stream_go_though_the_other_end_goes_quiet() {
+        let dir = std::env::temp_dir().join(format!("stillfail-shell-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = crate::Shell::start(dir, no_answers, std::ptr::null_mut()).unwrap();
+        let inner = shell.inner.clone();
+        shell.runtime.block_on(async move {
+            let (halves, mut csend, _crecv, eps) = carried(&inner, 42).await;
+            let (ours, theirs) = tokio::io::duplex(1024);
+            let (ours_read, ours_write) = tokio::io::split(ours);
+            let read: SocketRead = Arc::new(tokio::sync::Mutex::new(Box::new(ours_read)));
+            let write: SocketWrite = Arc::new(tokio::sync::Mutex::new(Box::new(ours_write)));
+            let piping = {
+                let (inner, halves) = (inner.clone(), halves.clone());
+                tokio::spawn(async move { inner.pipe(42, halves, read, write).await })
+            };
+            // (the program goes: its socket is closed both ways)
+            drop(theirs);
+            // (and the device sends nothing more: nothing on the stream tells `down` the socket is gone)
+            tokio::time::timeout(std::time::Duration::from_secs(10), piping).await.expect("the pipe went on once its socket was gone").unwrap();
+            assert!(inner.handles.lock().unwrap().get(&42).is_none(), "the stream's handle kept after its socket was gone");
+            // the device is told to stop sending
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), csend.stopped()).await.expect("the device was never told to stop");
+            assert!(matches!(stopped, Ok(Some(_))), "{stopped:?}");
+            for ep in eps {
+                ep.close().await;
+            }
         });
         drop(shell);
     }
@@ -1335,6 +1554,7 @@ mod tests {
                 conn: 0,
                 send: tokio::sync::Mutex::new(Some(csend)),
                 recv: tokio::sync::Mutex::new(Some(crecv)),
+                has_recv: true,
                 reset: tokio::sync::watch::channel(None).0,
                 ended: Default::default(),
                 finished: Default::default(),

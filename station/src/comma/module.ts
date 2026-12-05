@@ -11,9 +11,12 @@ import { member } from "../mesh/peer.ts";
 import { stationLang } from "../ops/i18n.ts";
 import { Agents } from "../sessions/agents.ts";
 import { ControlPlane, Parts, Paths, Peers, Previous, Readers, StationConfig, Store } from "../services.ts";
-import { makeComma } from "./index.ts";
-import { type CommaChats, OwnerActivity, workspaceMetaOf } from "./surface.ts";
-import { CHANGED, READ, READ_FILE, SAY, type WorkspaceReads, answerText, peerChangeNotifier, peerRead, workspaceRead } from "./peer.ts";
+import { commaConnects, makeComma } from "./index.ts";
+import { CmftConnectRuntime } from "./cmft.ts";
+import { type CommaChats, CommaSurface, OwnerActivity, workspaceMetaOf } from "./surface.ts";
+import { CHANGED, READ, READ_FILE, SAY, TASK, TASK_BACK, type WorkspaceReads, answerText, peerChangeNotifier, peerRead, workspaceRead } from "./peer.ts";
+import { RelayedTasks } from "./relayed.ts";
+import { candidates as modelsRun } from "../sessions/model-choice.ts";
 import { routerReadFile, routerReads, routerSaysAfter } from "./chats.ts";
 import { CommaStats, RevIndex, chatOf, connectScope, validRequesterEmail } from "./stats.ts";
 import { workspaceIndex } from "./workspace-index.ts";
@@ -241,7 +244,31 @@ export const CommaLive = Layer.effectDiscard(
       let seen = scopeVersion;
       return cloud.listen(() => { if (seen !== scopeVersion) { seen = scopeVersion; changed(); } });
     };
-    yield* connectsPart((options) => makeComma({ ...options, scope, empty, home: () => cloud.home(), within,
+    let sendCommaNotification: (connectId: string, method: string, params: Record<string, unknown>) => boolean = () => false;
+    const cmft = yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const rt = new CmftConnectRuntime({
+          hub: agents.hub,
+          store,
+          dataDir: data,
+          sendNotification: (connectId, method, params) => sendCommaNotification(connectId, method, params),
+          connectServerUrl: (connectId) => commaConnects(config.raw()).find((c) => c.id === connectId && c.enabled)?.server ?? null,
+        });
+        rt.start();
+        agents.hub.setExtraInstructions((key) => rt.extraInstructions(key));
+        agents.hub.setHostIsolated((key) => rt.hostIsolated(key));
+        agents.mcp.setSessionTools((session) => rt.sessionToolsFor(session));
+        return rt;
+      }),
+      (rt) =>
+        Effect.promise(async () => {
+          agents.hub.setExtraInstructions(null);
+          agents.hub.setHostIsolated(null);
+          agents.mcp.setSessionTools(undefined);
+          await rt.close();
+        }),
+    );
+    const comma = yield* connectsPart((options) => makeComma({ ...options, scope, empty, home: () => cloud.home(), within,
       scopeVersion: () => scopeVersion, onScopeChange, previousExited: previous.exited,
       name: (ws) => {
         const m = cloud.membership(ws ?? cloud.home() ?? "");
@@ -262,7 +289,47 @@ export const CommaLive = Layer.effectDiscard(
       onWorkspaceMetaChange: (changed) => cloud.listen(() => changed()),
       ownerActiveAt: (_ws, owner) => activity.get(owner),
       onOwnerActiveChange,
-      stationId: () => cloud.state?.station ?? null }), { kind: "comma", shown: (c, raw) => c.shown(raw), entry: commaEntry });
+      modelsVersion: () => agents.hub.config().profiles,
+      stationId: () => cloud.state?.station ?? null,
+      // A Task Comma asks to run on another station of the connect's workspace: asked there, as long as it is one.
+      peers: (ws, connect) => ({
+        self: () => cloud.state?.station ?? null,
+        check: (station) => {
+          if (!within(ws)) throw new Error("the workspace changed; retry");
+          member(cloud, station, ws);
+        },
+        ask: (station, op, params) => bus.ask(station, { method: TASK, workspace: ws, connect, op, params }),
+      }),
+      cmft }), { kind: "comma", shown: (c, raw) => c.shown(raw), entry: commaEntry });
+    // The Tasks other stations' connects hand this one (relayed.ts): their connects the hub's, their surfaces asking
+    // Comma through those stations.
+    const relayed = new RelayedTasks({
+      tasks: comma.tasks, store,
+      models: (ws) => modelsRun(agents.hub.profilesIn(ws), null),
+      within,
+      receive: (connect, event) => agents.receive(connect, event),
+      ask: (station, request) => bus.ask(station, request),
+    });
+    agents.surfaces((id) => relayed.surface(id));
+    agents.connects(() => relayed.connects());
+    bus.on(TASK, async (peer: string, request: Json, workspace?: string) => {
+      if (typeof workspace !== "string" || !within(workspace)) throw new Error("not this workspace");
+      member(cloud, peer, workspace);
+      return await relayed.serve(peer, workspace, String(request?.connect ?? ""), String(request?.op ?? ""), request?.params ?? {});
+    });
+    // The station a Task of a connect here runs on asking Comma of it: only that station, of that Task.
+    bus.on(TASK_BACK, async (peer: string, request: Json, workspace?: string) => {
+      if (typeof workspace !== "string" || !within(workspace)) throw new Error("not this workspace");
+      member(cloud, peer, workspace);
+      const surface = comma.chat(String(request?.connect ?? ""));
+      if (!(surface instanceof CommaSurface)) throw new Error("that connect does not run on this station");
+      return await surface.answerBack(peer, workspace, String(request?.op ?? ""), request?.params ?? {});
+    });
+    sendCommaNotification = (connectId, method, params) => comma.sendNotification(connectId, method, params);
+    yield* Effect.acquireRelease(
+      Effect.sync(() => agents.hub.setTaskMemory((key) => comma.tasks.memoryBySession(key))),
+      () => Effect.sync(() => agents.hub.setTaskMemory(null)),
+    );
     // (what offers Comma as a platform in the connect wizard: a station from before says nothing)
     parts.overview("comma", () => true);
     parts.routes(

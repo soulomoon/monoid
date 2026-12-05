@@ -1,5 +1,5 @@
-// A shared skill's files read, hashed and written by the MoonBit program (`--builder memory`, station/mb src/memory
-// skills.mbt; the station's share/index.ts) held to the TypeScript it replaced (test/reference/share-skills.ts) on the
+// A shared skill's files read, hashed and written by the reader (`--builder memory`, stillfail-pion
+// stillfail-pion; the station's share/index.ts) held to the TypeScript it replaced (test/reference/share-skills.ts) on the
 // same trees: the same hash, the same files and bytes sent, the same refusal past what may be shared, and the same tree
 // written of the same files, a bad path refused alike with nothing changed.
 import assert from "node:assert/strict";

@@ -217,3 +217,47 @@ test("a transcript at the same path is reread when its runtime changes", async (
     assert.equal(timelines.at(-1)?.start, 0);
   } finally { await hub.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("live timeline stamps running process identity on live external posts without overwriting historical catch-up", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "live-identity-")), path = join(dir, "current.jsonl");
+  const postCall = (id: string, to: string, text: string) =>
+    `${JSON.stringify({ type: "assistant", timestamp: "2026-12-03T08:34:44Z", message: { id, content: [{ type: "tool_use", id, name: "mcp__stillfail__chat_post", input: { to, text } }] } })}\n`;
+  writeFileSync(path, postCall("old1", "oc_demo1/om_root1", "历史旧消息"));
+  const time = testClock();
+  const opus = { model: "claude-opus-5-5", effort: "high", runtime: "claude" };
+  const gemini = { model: "gemini-4-neon", effort: null, runtime: "agy" };
+  let currentIdentity: { model: string | null; effort: string | null; runtime: string } = gemini;
+  const hub = new LiveHub(() => ({ runtime: "claude", paths: [path], current: true }), time.clock);
+  hub.identityOf = () => currentIdentity;
+  // Historical catch-up comes from history.page (briefed = true): legacy entry without agentIdentity must NOT be stamped with currentIdentity.
+  hub.history = {
+    state: async () => null,
+    page: async (_key, _before, _limit, _brief) => ({
+      start: 0,
+      end: 1,
+      entries: [{ at: "2026-12-03T08:34:44Z", kind: "tool_call", tool: "mcp__stillfail__chat_post", callId: "old1", text: JSON.stringify({ to: "oc_demo1/om_root1", text: "历史旧消息" }) }],
+    }),
+  };
+  const got: LiveMessage[] = [];
+  try {
+    hub.subscribe("s", 0, null, (m) => got.push(m));
+    await hub.idle();
+    const first = got.find((m) => m.type === "timeline" && m.entries.length > 0);
+    assert.ok(first && first.type === "timeline");
+    assert.equal(first.entries[0]?.agentIdentity, undefined, "historical catch-up is not overwritten with current running identity");
+    // Now a live external post arrives while running process is still Opus (e.g. mid-switch before exit), plus an own-thread post.
+    currentIdentity = opus;
+    appendFileSync(path, postCall("live1", "oc_demo1/om_root1", "旧进程发出") + postCall("own1", "CHAT/1.1", "站内"));
+    hub.soon("s");
+    await settle(2);
+    await hub.idle();
+    await time.adjust(40);
+    await settle(2);
+    await hub.idle();
+    const liveEntries = got.filter((m) => m.type === "timeline").flatMap((m) => m.entries);
+    const liveExt = liveEntries.find((e) => e.callId === "live1");
+    const liveOwn = liveEntries.find((e) => e.callId === "own1");
+    assert.deepEqual(liveExt?.agentIdentity, opus, "live external post receives running process identity");
+    assert.equal(liveOwn?.agentIdentity, undefined, "live own CHAT post is not stamped");
+  } finally { await hub.close(); rmSync(dir, { recursive: true, force: true }); }
+});

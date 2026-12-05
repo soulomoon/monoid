@@ -12,6 +12,7 @@ import { Jobs } from "../src/jobs/jobs.ts";
 import { stationLang, tr } from "../src/ops/i18n.ts";
 import { Readers } from "../src/read/pool.ts";
 import { cc, ccText } from "../src/sessions/cc.ts";
+import { codeProblems } from "./notice-code-check.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { Hub } from "../src/sessions/hub.ts";
 import { InternalChat } from "../src/sessions/internal.ts";
@@ -73,6 +74,10 @@ test("copying a message: each thread picked has the bot say who wrote it on stil
   assert.ok(r.chat.posts.every((p) => p[1] === said));
   assert.deepEqual(r.said(a.id).map((m) => [m.authorKind, m.text]), [["station", said]]);
   assert.deepEqual(r.said(b.id).map((m) => [m.authorKind, m.text]), [["station", said]]);
+  // (kept with its code: the station's head said in a reader's language, their words after it as they wrote them)
+  const kept = r.store.entriesBefore(a.id, null, 1)[0]!;
+  assert.deepEqual(kept.noticeCode, { key: "station.cc.said", args: { who: "Ada Lovelace (ada@x.com)" }, restAt: said.length - "can you look at #42?".length });
+  assert.deepEqual(codeProblems(kept.noticeCode, kept.text!), []);
   await settle();
   assert.equal(r.claude.sessions.length, before, "the agent is not given the copy: it has the message from the chat");
   // One picked, only files: who sent them, and the files.
@@ -109,6 +114,8 @@ test("a copy that did not go is said in the chat", async () => {
   assert.deepEqual(r.said(there.id), []);
   const note = r.said(chat.id).at(-1)!;
   assert.deepEqual([note.authorKind, note.text], ["station", tr(stationLang(), "station.cc.failed", { place: "Slack", error: "not_in_channel" })]);
+  // (the platform's own words quoted in its code as they came)
+  assert.deepEqual(r.store.entriesBefore(chat.id, null, 1)[0]!.noticeCode, { key: "station.cc.failed", args: { place: "Slack", error: "not_in_channel" } });
   await r.close();
 });
 

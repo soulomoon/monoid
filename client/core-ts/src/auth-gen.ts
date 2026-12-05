@@ -24,7 +24,7 @@ export type TopicScope =
   | { readonly kind: "vaultWorkspace"; readonly workspace: string }
   | { readonly kind: "vault"; readonly workspace: string; readonly vault: string };
 
-const ACCOUNT_PARAM_TOPICS = new Set(["loginSessions", "admin", "adminList", "adminItem", "adminOverview", "adminRelays"]);
+const ACCOUNT_PARAM_TOPICS = new Set(["loginSessions", "admin", "adminList", "adminItem", "adminOverview", "adminRelays", "adminHubLoad"]);
 const WORKSPACE_AGGREGATE_TOPICS = new Set(["workspaces", "lockPrompts", "downloads"]);
 
 /// Classifies a topic into its isolation scope for `authGen` / `vaultGen` enforcement.

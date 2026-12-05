@@ -1,0 +1,97 @@
+// Device writes in flight at close. The shell may have other work, including open network reads.
+import "base_codec"
+import "effect"
+import "shell"
+
+struct DeviceWrites {
+  deleting : Map[String,Bool]
+  deleted : Array[String]
+  mut closed : Bool
+  pending : Map[Int64, String]
+  failed : Map[String, String]
+  latest : Map[String, Int64]
+  dirty : Map[String, base_codec::Json]
+  writing : Map[String, Bool]
+}
+
+fn DeviceWrites::new(sh : shell::Shell) -> DeviceWrites {
+  let writes = DeviceWrites::{ deleting: Map::new(), deleted: [], closed: false, pending: Map::new(), failed: Map::new(), latest: Map::new(), dirty: Map::new(), writing: Map::new() }
+  sh.observe_calls(fn(id : Int64, op : String, args : base_codec::Json) -> Option[(effect::Exit[shell::Answer]) -> Unit] {
+    if op != "storage.set" && op != "storage.delete" { return None }
+    let key = match base_codec::json_get(args, "key") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => return None
+    }
+    if op == "storage.delete" && !key.starts_with("credential/") { return None }
+    match key {
+      "device/prefs" | "device/changelog" | "device/choice" | "device/chat_ref" | "device/drive_place" | "device/verified" | "device/keys" | "device/auth" => ()
+      _ => if !(op == "storage.set" && (key.starts_with("db-damaged/") || key.starts_with("former-imported/"))) && !(op == "storage.delete" && key.starts_with("credential/")) { return None }
+    }
+    writes.pending.set(id, key)
+    writes.latest.set(key, id)
+    Some(fn(ex : effect::Exit[shell::Answer]) -> Unit {
+      writes.pending.remove(id)
+      if writes.latest.get(key) != Some(id) { return }
+      writes.latest.remove(key)
+      match ex {
+        effect::Exit::Succeeded(_) => writes.failed.remove(key)
+        effect::Exit::Failed(e) => writes.failed.set(key, effect_err_msg(e))
+        effect::Exit::Interrupted => writes.failed.set(key, "interrupted")
+      }
+    })
+  })
+  writes
+}
+
+// Preferences and reading positions may answer as soon as accepted. Serialize whole-table snapshots
+// for each key so that a slow write can never replace a newer one.
+fn DeviceWrites::queue(self : DeviceWrites, sh : shell::Shell, key : String, doc : base_codec::Json) -> Unit {
+  if self.closed { return }
+  self.dirty.set(key, doc)
+  self.start(sh, key)
+}
+
+fn DeviceWrites::start(self : DeviceWrites, sh : shell::Shell, key : String) -> Unit {
+  if self.closed || self.writing.contains(key) { return }
+  let doc = match self.dirty.get(key) { Some(d) => d; None => return }
+  self.dirty.remove(key)
+  self.writing.set(key, true)
+  kept_storage_set_k(sh, key, base_codec::json_stringify(doc).to_bytes(), fn(result : Result[Unit, String]) -> Unit {
+    self.writing.remove(key)
+    if self.dirty.contains(key) {
+      self.start(sh, key)
+    } else {
+      match result {
+        Err(_) => if !self.closed { self.dirty.set(key, doc) }
+        Ok(_) => ()
+      }
+    }
+  })
+}
+
+fn runtime_flush_device(sess : RuntimeSession, drain : (() -> Bool, Int64) -> Bool) -> Array[String] {
+  let writes = sess.device_writes
+  sess.core.changelog_flush()
+  for key in writes.dirty.keys() { writes.start(sess.sh, key) }
+  let _ = sess.sh.rt.run_ready()
+  let _ = drain(fn() -> Bool {
+    if writes.pending.length() > 0 || writes.writing.length() > 0 { return false }
+    if writes.deleted.length() > 0 { flush_credential_receipts(sess); return false }
+    !sess.core.changelog_pending() || writes.failed.contains("device/changelog")
+  }, 2000L)
+  let errors : Array[String] = []
+  let failures : Map[String, String] = Map::new()
+  for key in writes.failed.keys() { failures.set(key, writes.failed.get(key).unwrap_or("write failed")) }
+  writes.closed = true
+  sess.sh.stop_observing_calls()
+  for id in writes.pending.keys() {
+    match writes.pending.get(id) { Some(key) => failures.set(key, "write timed out"); None => () }
+    sess.sh.refuse(id, "device write timed out")
+  }
+  let _ = sess.sh.rt.run_ready()
+  if sess.core.changelog_pending() && !failures.contains("device/changelog") {
+    failures.set("device/changelog", "not written")
+  }
+  for key in failures.keys() { errors.push(key + ": " + failures.get(key).unwrap_or("write failed")) }
+  errors
+}

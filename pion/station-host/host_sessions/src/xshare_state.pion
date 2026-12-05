@@ -1,0 +1,516 @@
+import "base_codec"
+import "js_json"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "crypto"
+import "host_upkeep"
+import "station_sys"
+
+// What chats shared across workspaces keep (station/src/xshare/index.ts `State`, `<data>/xshare/state.json`, in Node's
+// format both ways): each table in the order it was written, so a hand-over between the engines reads it as written.
+
+// At most this many workspaces for one chat, stations for one workspace, sessions answered from outside.
+let XSHARE_MAX_TO : Int = 16
+let XSHARE_MAX_STATIONS : Int = 64
+let XSHARE_MAX_REPLIES : Int = 2000
+
+// A table of state.json: its keys in the order they were set.
+struct Kept[V] {
+  keys : Array[String]
+  vals : Map[String, V]
+}
+
+fn Kept::new[V]() -> Kept[V] { Kept::{ keys: [], vals: Map::new() } }
+
+fn Kept::get[V](self : Kept[V], k : String) -> Option[V] { self.vals.get(k) }
+
+fn Kept::has[V](self : Kept[V], k : String) -> Bool { self.vals.get(k).is_some() }
+
+fn Kept::set[V](self : Kept[V], k : String, v : V) -> Unit {
+  if self.vals.get(k).is_none() { self.keys.push(k) }
+  self.vals.set(k, v)
+}
+
+fn Kept::remove[V](self : Kept[V], k : String) -> Unit {
+  if self.vals.get(k).is_none() { return }
+  let _ = self.vals.remove(k)
+  let left : Array[String] = []
+  for x in self.keys { if x != k { left.push(x) } }
+  self.keys.clear()
+  for x in left { self.keys.push(x) }
+}
+
+fn Kept::length[V](self : Kept[V]) -> Int { self.keys.length() }
+
+// The keys now (a copy: safe to change the table while going over it).
+fn Kept::list[V](self : Kept[V]) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.keys { out.push(k) }
+  out
+}
+
+// A workspace something is shared with: its name and its stations, id → name.
+struct Guest {
+  mut name : String
+  stations : Kept[String]
+}
+
+// A chat shared from here: its version, each `<workspace>/<station>` told at which version, the workspace it is of, the
+// removals still owed for a workspace it was of before, and its own per-share guest stations (isolated from other chats).
+struct Hosted {
+  mut version : Int64
+  mut hash : String
+  told : Kept[Int64]
+  mut from : String
+  stale_from : Kept[Array[String]]
+  guests : Kept[Guest]
+}
+
+// A chat of another workspace shared with one of this station's (index.ts `Borrowed`); `as_ws` "" for the home one.
+struct Borrowed {
+  workspace : String
+  workspace_name : String
+  station : String
+  chat : String
+  title : String
+  link : String
+  write : Bool
+  version : Int64
+  as_ws : String
+}
+
+// A station of another workspace a member of `as_ws` ("": the home one) said to take chats from.
+struct Host {
+  workspace : String
+  name : String
+  station_name : String
+  as_ws : String
+}
+
+struct XState {
+  guests : Kept[Guest]
+  hosted : Kept[Hosted]
+  borrowed : Kept[Borrowed]
+  hosts : Kept[Host]
+  replies : Kept[Array[String]]
+  answered : Kept[Kept[Int64]]
+  roster : Kept[String]
+}
+
+fn XState::new() -> XState {
+  XState::{ guests: Kept::new(), hosted: Kept::new(), borrowed: Kept::new(), hosts: Kept::new(), replies: Kept::new(), answered: Kept::new(), roster: Kept::new() }
+}
+
+fn xs_str(j : base_codec::Json, k : String) -> String { match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" } }
+
+fn xs_num(j : base_codec::Json) -> Option[Int64] { station_store::json_i64(j) }
+
+fn xs_pairs(j : base_codec::Json) -> Array[(String, base_codec::Json)] {
+  match j { Obj(slots) => { let out : Array[(String, base_codec::Json)] = []; for kv in slots { out.push(kv) }; out }; _ => [] }
+}
+
+fn xs_strings(j : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match j { Arr(items) => { for i in items { match i { Str(s) => out.push(s); _ => () } } }; _ => () }
+  out
+}
+
+// index.ts `isId`: a station's id (its key, hex) or a workspace's: what can be a path segment of a link.
+fn xs_is_id(v : String) -> Bool {
+  let b = v.to_bytes()
+  if b.length() == 0 || b.length() > 128 { return false }
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 255
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45) { return false }
+  }
+  true
+}
+
+// index.ts `text`: trimmed, at most `max` characters.
+fn xs_text(v : base_codec::Json, max : Int) -> String {
+  match v {
+    Str(s) => {
+      let t = js_json::trim_js(s)
+      if js_json::utf16_len(t) <= max { t } else { js_json::utf16_slice(t, 0, max) }
+    }
+    _ => ""
+  }
+}
+
+// What state.json said (each table taken where it is an object), the reply grants of before that name no workspace
+// dropped and each grant's time `now` where none was kept (index.ts `readState`).
+fn xstate_of(j : base_codec::Json, now : Int64) -> XState {
+  let s = XState::new()
+  for kv in xs_pairs(base_codec::json_get(j, "guests").unwrap_or(base_codec::json_null())) {
+    let (ws, g) = kv
+    let stations : Kept[String] = Kept::new()
+    for st in xs_pairs(base_codec::json_get(g, "stations").unwrap_or(base_codec::json_null())) {
+      let (id, name) = st
+      stations.set(id, match name { Str(n) => n; _ => id })
+    }
+    s.guests.set(ws, Guest::{ name: xs_str(g, "name"), stations: stations })
+  }
+  for kv in xs_pairs(base_codec::json_get(j, "hosted").unwrap_or(base_codec::json_null())) {
+    let (chat, h) = kv
+    let told : Kept[Int64] = Kept::new()
+    for t in xs_pairs(base_codec::json_get(h, "told").unwrap_or(base_codec::json_null())) { let (k, v) = t; told.set(k, xs_num(v).unwrap_or(-1L)) }
+    let stale : Kept[Array[String]] = Kept::new()
+    for t in xs_pairs(base_codec::json_get(h, "staleFrom").unwrap_or(base_codec::json_null())) { let (k, v) = t; stale.set(k, xs_strings(v)) }
+    let hguests : Kept[Guest] = Kept::new()
+    for gv in xs_pairs(base_codec::json_get(h, "guests").unwrap_or(base_codec::json_null())) {
+      let (ws, g) = gv
+      let stations : Kept[String] = Kept::new()
+      for st in xs_pairs(base_codec::json_get(g, "stations").unwrap_or(base_codec::json_null())) {
+        let (id, name) = st
+        stations.set(id, match name { Str(n) => n; _ => id })
+      }
+      hguests.set(ws, Guest::{ name: xs_str(g, "name"), stations: stations })
+    }
+    s.hosted.set(chat, Hosted::{ version: xs_num(base_codec::json_get(h, "version").unwrap_or(base_codec::json_null())).unwrap_or(0L), hash: xs_str(h, "hash"), told: told, from: xs_str(h, "from"), stale_from: stale, guests: hguests })
+  }
+  for kv in xs_pairs(base_codec::json_get(j, "borrowed").unwrap_or(base_codec::json_null())) {
+    let (k, b) = kv
+    s.borrowed.set(k, Borrowed::{
+      workspace: xs_str(b, "workspace"), workspace_name: xs_str(b, "workspaceName"), station: xs_str(b, "station"), chat: xs_str(b, "chat"),
+      title: xs_str(b, "title"), link: xs_str(b, "link"), write: base_codec::json_get(b, "write") is Some(Bool(true)),
+      version: xs_num(base_codec::json_get(b, "version").unwrap_or(base_codec::json_null())).unwrap_or(0L), as_ws: xs_str(b, "as"),
+    })
+  }
+  for kv in xs_pairs(base_codec::json_get(j, "hosts").unwrap_or(base_codec::json_null())) {
+    let (k, h) = kv
+    s.hosts.set(k, Host::{ workspace: xs_str(h, "workspace"), name: xs_str(h, "name"), station_name: xs_str(h, "stationName"), as_ws: xs_str(h, "as") })
+  }
+  let answered = base_codec::json_get(j, "answered").unwrap_or(base_codec::json_null())
+  for kv in xs_pairs(base_codec::json_get(j, "replies").unwrap_or(base_codec::json_null())) {
+    let (session, grants) = kv
+    // (a grant kept from before names no workspace: no answer is bound to one, so none is taken from it)
+    let bound : Array[String] = []
+    for g in xs_strings(grants) { if g.contains("/") && !bound.contains(g) { bound.push(g) } }
+    if bound.length() == 0 { continue }
+    s.replies.set(session, bound)
+    let at : Kept[Int64] = Kept::new()
+    let kept = base_codec::json_get(answered, session).unwrap_or(base_codec::json_null())
+    for t in xs_pairs(kept) { let (g, v) = t; if bound.contains(g) { at.set(g, xs_num(v).unwrap_or(0L)) } }
+    for g in bound { if !at.has(g) { at.set(g, now) } }
+    s.answered.set(session, at)
+  }
+  for kv in xs_pairs(base_codec::json_get(j, "roster").unwrap_or(base_codec::json_null())) { let (k, v) = kv; match v { Str(h) => s.roster.set(k, h); _ => () } }
+  s
+}
+
+fn kept_json[V](k : Kept[V], each : (V) -> base_codec::Json) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  for key in k.keys { match k.get(key) { Some(v) => out.push((key, each(v))); None => () } }
+  base_codec::json_obj(out)
+}
+
+fn str_list(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+fn borrowed_json(b : Borrowed) -> base_codec::Json {
+  let fields = [
+    ("workspace", base_codec::json_str(b.workspace)), ("workspaceName", base_codec::json_str(b.workspace_name)), ("station", base_codec::json_str(b.station)),
+    ("chat", base_codec::json_str(b.chat)), ("title", base_codec::json_str(b.title)), ("link", base_codec::json_str(b.link)),
+    ("write", base_codec::json_bool(b.write)), ("version", sql_db::int64_to_json(b.version)),
+  ]
+  if b.as_ws != "" { fields.push(("as", base_codec::json_str(b.as_ws))) }
+  base_codec::json_obj(fields)
+}
+
+// state.json as Node writes it (JSON.stringify(state, null, 2)).
+fn XState::to_json(self : XState) -> base_codec::Json {
+  base_codec::json_obj([
+    ("guests", kept_json(self.guests, fn(g : Guest) -> base_codec::Json {
+      base_codec::json_obj([("name", base_codec::json_str(g.name)), ("stations", kept_json(g.stations, fn(n : String) -> base_codec::Json { base_codec::json_str(n) }))])
+    })),
+    ("hosted", kept_json(self.hosted, fn(h : Hosted) -> base_codec::Json {
+      let fields = [("version", sql_db::int64_to_json(h.version)), ("hash", base_codec::json_str(h.hash)), ("told", kept_json(h.told, fn(v : Int64) -> base_codec::Json { sql_db::int64_to_json(v) }))]
+      if h.from != "" { fields.push(("from", base_codec::json_str(h.from))) }
+      if h.stale_from.length() > 0 { fields.push(("staleFrom", kept_json(h.stale_from, str_list))) }
+      if h.guests.length() > 0 {
+        fields.push(("guests", kept_json(h.guests, fn(g : Guest) -> base_codec::Json {
+          base_codec::json_obj([("name", base_codec::json_str(g.name)), ("stations", kept_json(g.stations, fn(n : String) -> base_codec::Json { base_codec::json_str(n) }))])
+        })))
+      }
+      base_codec::json_obj(fields)
+    })),
+    ("borrowed", kept_json(self.borrowed, borrowed_json)),
+    ("hosts", kept_json(self.hosts, fn(h : Host) -> base_codec::Json {
+      let fields = [("workspace", base_codec::json_str(h.workspace)), ("name", base_codec::json_str(h.name)), ("stationName", base_codec::json_str(h.station_name))]
+      if h.as_ws != "" { fields.push(("as", base_codec::json_str(h.as_ws))) }
+      base_codec::json_obj(fields)
+    })),
+    ("replies", kept_json(self.replies, str_list)),
+    ("answered", kept_json(self.answered, fn(a : Kept[Int64]) -> base_codec::Json { kept_json(a, fn(v : Int64) -> base_codec::Json { sql_db::int64_to_json(v) }) })),
+    ("roster", kept_json(self.roster, fn(h : String) -> base_codec::Json { base_codec::json_str(h) })),
+  ])
+}
+
+fn xstate_path(data : String) -> String { data + "/xshare/state.json" }
+
+fn read_xstate(data : String, now : Int64) -> XState {
+  match station_sys::read_file_strict(xstate_path(data)) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => xstate_of(j, now); Err(_) => XState::new() }
+    Err(_) => XState::new()
+  }
+}
+
+// Written through, 0600 (index.ts `PrivateFile`): only this keeps it, what is read is the copy in memory.
+fn write_xstate(data : String, s : XState) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(data + "/xshare")
+  host_upkeep::write_private(xstate_path(data), js_json::stringify_indent(js_json::jval_from_json(s.to_json()), 2))
+}
+
+// index.ts `hashOf`: SHA-256 of a value's JSON.
+fn xs_hash(v : base_codec::Json) -> String { crypto::sha256_hex(base_codec::json_stringify(v).to_bytes()) }
+
+// ── the tables read as index.ts reads them ──
+
+// The workspace of this station's a borrowed chat or a host is for ("" as kept before: the home one).
+fn as_of(as_ws : String, home : String) -> String { if as_ws == "" { home } else { as_ws } }
+
+// The station a key in `hosts` is of (`<station>`, `<as>/<station>`, `<as>/<station>/<workspace>`).
+fn host_station(key : String) -> String {
+  let parts = key.split("/")
+  if parts.length() >= 2 { parts[1] } else { key }
+}
+
+// index.ts `hostsOf`: the hosts a member of workspace `as_ws` said to take chats from for `station` (of `workspace`,
+// when given), with their keys.
+fn XState::hosts_of(self : XState, station : String, as_ws : String, workspace : Option[String], home : String) -> Array[(String, Host)] {
+  let out : Array[(String, Host)] = []
+  for k in self.hosts.keys {
+    match self.hosts.get(k) {
+      Some(h) if host_station(k) == station && as_of(h.as_ws, home) == as_ws && (match workspace { Some(w) => h.workspace == w; None => true }) => out.push((k, h))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn XState::host_of(self : XState, station : String, as_ws : String, workspace : Option[String], home : String) -> Option[(String, Host)] {
+  let all = self.hosts_of(station, as_ws, workspace, home)
+  if all.length() == 0 { None } else { Some(all[0]) }
+}
+
+// index.ts `guestOf`: the workspace a station is in that chats here are shared with.
+fn XState::guest_of(self : XState, station : String) -> Option[String] {
+  for ws in self.guests.keys { match self.guests.get(ws) { Some(g) if g.stations.has(station) => return Some(ws); _ => () } }
+  for chat in self.hosted.keys {
+    match self.hosted.get(chat) {
+      Some(h) => {
+        for ws in h.guests.keys { match h.guests.get(ws) { Some(g) if g.stations.has(station) => return Some(ws); _ => () } }
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+fn XState::guest_has(self : XState, ws : String, station : String) -> Bool {
+  match self.guests.get(ws) { Some(g) => g.stations.has(station); None => false }
+}
+
+// Guest stations authorized for a specific chat in workspace `ws`: per-share `hosted[chat].guests[ws]` if recorded
+// (so client-submitted stations on chat A never widen access to chat B), falling back to legacy `state.guests[ws]`.
+fn XState::chat_guest_stations(self : XState, chat : String, ws : String) -> Option[Guest] {
+  match self.hosted.get(chat) {
+    Some(h) => match h.guests.get(ws) {
+      Some(g) => Some(g)
+      None => if h.guests.length() > 0 { None } else { self.guests.get(ws) }
+    }
+    None => self.guests.get(ws)
+  }
+}
+
+fn XState::chat_guest_has(self : XState, chat : String, ws : String, station : String) -> Bool {
+  match self.chat_guest_stations(chat, ws) { Some(g) => g.stations.has(station); None => false }
+}
+
+// Whether `station` is a guest of workspace `ws` for at least one chat (or legacy station-wide roster).
+fn XState::any_guest_has(self : XState, ws : String, station : String) -> Bool {
+  if self.guest_has(ws, station) { return true }
+  for chat in self.hosted.keys {
+    match self.hosted.get(chat) {
+      Some(h) => match h.guests.get(ws) { Some(g) if g.stations.has(station) => return true; _ => () }
+      None => ()
+    }
+  }
+  false
+}
+
+// index.ts `reaches`: a station approved in `hosts` or a guest station chats are shared with (a `borrowed`-only row
+// never grants it).
+fn XState::reaches(self : XState, target : String, workspace : String) -> Bool {
+  for k in self.hosts.keys { match self.hosts.get(k) { Some(h) if host_station(k) == target && h.workspace == workspace => return true; _ => () } }
+  self.any_guest_has(workspace, target)
+}
+
+// index.ts `reachesFor`: whether workspace `as_ws` of this station's may address `station` in `workspace`.
+fn XState::reaches_for(self : XState, station : String, as_ws : String, workspace : String, home : String) -> Bool {
+  self.host_of(station, as_ws, Some(workspace), home).is_some() || self.any_guest_has(workspace, station)
+}
+
+// index.ts `workspaceOf`: the workspace a station not of workspace `as_ws` is in, as far as this one knows.
+fn XState::workspace_of(self : XState, station : String, as_ws : String, home : String) -> Option[String] {
+  match self.host_of(station, as_ws, None, home) { Some((_, h)) => Some(h.workspace); None => self.guest_of(station) }
+}
+
+// Every pair this station reaches (outside.pion `Reaches`): its hosts' and its guests' stations.
+fn XState::reach_pairs(self : XState) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(st : String, ws : String) -> Unit {
+    let k = st + "\n" + ws
+    if !seen.get(k).unwrap_or(false) { seen.set(k, true); out.push((st, ws)) }
+  }
+  for k in self.hosts.keys { match self.hosts.get(k) { Some(h) => add(host_station(k), h.workspace); None => () } }
+  for ws in self.guests.keys { match self.guests.get(ws) { Some(g) => { for st in g.stations.keys { add(st, ws) } }; None => () } }
+  for chat in self.hosted.keys {
+    match self.hosted.get(chat) {
+      Some(h) => {
+        for ws in h.guests.keys { match h.guests.get(ws) { Some(g) => { for st in g.stations.keys { add(st, ws) } }; None => () } }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+// Stations still owed an outbound `xshare.changed { gone: true }` removal notice (`told` / `staleFrom`).
+fn XState::owed_pairs(self : XState) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add_key = fn(key : String) -> Unit {
+    match self.told_target(key) {
+      (Some(ws), st) if ws != "" && st != "" => {
+        let k = st + "\n" + ws
+        if !seen.get(k).unwrap_or(false) { seen.set(k, true); out.push((st, ws)) }
+      }
+      _ => ()
+    }
+  }
+  for chat in self.hosted.keys {
+    match self.hosted.get(chat) {
+      Some(h) => {
+        for k in h.told.keys { add_key(k) }
+        for s in h.stale_from.keys { for k in h.stale_from.get(s).unwrap_or([]) { add_key(k) } }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+// index.ts `toldTarget`: `[workspace, station]` of a key in `hosted[chat].told` (a bare `<station>` kept from before:
+// the workspace it is a guest of).
+fn XState::told_target(self : XState, key : String) -> (Option[String], String) {
+  let at = key.index_of("/")
+  if at < 0 { (self.guest_of(key), key) } else { (Some(key.slice(0, at)), key.slice(at + 1, key.length())) }
+}
+
+// index.ts `expandLegacyTold`: a bare `<station>` told of before is `<workspace>/<station>` for every guest workspace of it.
+fn XState::expand_legacy_told(self : XState, hosted : Hosted) -> Unit {
+  for key in hosted.told.list() {
+    if key.contains("/") { continue }
+    for ws in self.guests.keys {
+      if self.guest_has(ws, key) && !hosted.told.has(ws + "/" + key) { hosted.told.set(ws + "/" + key, -1L) }
+    }
+    hosted.told.remove(key)
+  }
+}
+
+// index.ts `keepGrant`: session `session` wrote to `grant` (`<workspace>/<station>`), which took it, at `now`; the
+// oldest sessions let go past MAX_REPLIES.
+fn XState::keep_grant(self : XState, session : String, grant : String, now : Int64) -> Unit {
+  let had = self.replies.get(session).unwrap_or([])
+  if !had.contains(grant) { had.push(grant); self.replies.set(session, had) }
+  let at = match self.answered.get(session) { Some(a) => a; None => { let a : Kept[Int64] = Kept::new(); self.answered.set(session, a); a } }
+  at.set(grant, now)
+  let keys = self.replies.list()
+  let over = keys.length() - XSHARE_MAX_REPLIES
+  for i in 0..<(if over > 0 { over } else { 0 }) { self.replies.remove(keys[i]); self.answered.remove(keys[i]) }
+}
+
+// index.ts `kept`: whether `grant` of `session` is kept and live (spoken within XSHARE_IDLE_MS).
+fn XState::grant_kept(self : XState, session : String, grant : String, now : Int64) -> Bool {
+  if !self.replies.get(session).unwrap_or([]).contains(grant) { return false }
+  let at = match self.answered.get(session) { Some(a) => a.get(grant).unwrap_or(0L); None => 0L }
+  now - at < station_store::XSHARE_IDLE_MS
+}
+
+// index.ts `putBorrowed`: a borrowed chat under its source-scoped key, keeping a colliding legacy row of another source.
+fn XState::put_borrowed(self : XState, as_ws : String, b : Borrowed, home : String) -> Unit {
+  let key = as_ws + "/" + b.station + "/" + b.workspace + "/" + b.chat
+  match self.borrowed.get(key) {
+    Some(prev) if prev.station != b.station || prev.workspace != b.workspace || prev.chat != b.chat || as_of(prev.as_ws, home) != as_ws => {
+      self.borrowed.set(as_of(prev.as_ws, home) + "/" + prev.station + "/" + prev.workspace + "/" + prev.chat, prev)
+    }
+    _ => ()
+  }
+  self.borrowed.set(key, Borrowed::{ workspace: b.workspace, workspace_name: b.workspace_name, station: b.station, chat: b.chat, title: b.title, link: b.link, write: b.write, version: b.version, as_ws: as_ws })
+}
+
+// index.ts `borrowedMatches`: chats borrowed from `host` for `as_ws` matching `chat` (and `workspace`, when given).
+fn XState::borrowed_matches(self : XState, host : String, chat : String, as_ws : String, workspace : Option[String], home : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.borrowed.keys {
+    match self.borrowed.get(k) {
+      Some(b) if b.station == host && b.chat == chat && as_of(b.as_ws, home) == as_ws && (match workspace { Some(w) => b.workspace == w; None => true }) => out.push(k)
+      _ => ()
+    }
+  }
+  out
+}
+
+// index.ts `linkParts`: a still.fail link's `…/o/<workspace>/<station>/<key>`.
+fn xs_link_parts(link : String) -> Option[(String, String, String)] {
+  let mut path = link
+  let scheme = path.index_of("://")
+  if scheme >= 0 {
+    let rest = path.slice(scheme + 3, path.length())
+    let slash = rest.index_of("/")
+    if slash < 0 { return None }
+    path = rest.slice(slash, rest.length())
+  }
+  for cut in ["?", "#"] { let at = path.index_of(cut); if at >= 0 { path = path.slice(0, at) } }
+  let at = path.index_of("/o/")
+  if at < 0 { return None }
+  let parts = path.slice(at + 3, path.length()).split("/")
+  if parts.length() < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" { return None }
+  Some((parts[0], parts[1], readops_core::percent_decode_lossy(parts[2])))
+}
+
+// index.ts `borrowedFrom`: a chat as its host describes it, its link checked to be of that host and workspace.
+fn borrowed_from(host : String, workspace : String, workspace_name : String, c : base_codec::Json) -> Option[Borrowed] {
+  let chat = xs_text(base_codec::json_get(c, "chat").unwrap_or(base_codec::json_null()), 200)
+  let link = xs_text(base_codec::json_get(c, "link").unwrap_or(base_codec::json_null()), 1000)
+  match xs_link_parts(link) {
+    Some((ws, st, _)) if chat != "" && st == host && ws == workspace => {
+      let title = xs_text(base_codec::json_get(c, "title").unwrap_or(base_codec::json_null()), 200)
+      Some(Borrowed::{
+        workspace: workspace, workspace_name: workspace_name, station: host, chat: chat, title: if title == "" { chat } else { title }, link: link,
+        write: base_codec::json_get(c, "write") is Some(Bool(true)),
+        version: xs_num(base_codec::json_get(c, "version").unwrap_or(base_codec::json_null())).unwrap_or(0L), as_ws: "",
+      })
+    }
+    _ => None
+  }
+}
+
+// index.ts `stationsOf`: the stations a request names, checked: 1 to MAX_STATIONS of `{id, name}`.
+fn xs_stations_of(v : base_codec::Json) -> Result[Array[(String, String)], String] {
+  let items = match v { Arr(xs) if xs.length() > 0 && xs.length() <= XSHARE_MAX_STATIONS => xs; _ => return Err("stations: 1 to " + XSHARE_MAX_STATIONS.to_string() + ", each {id, name}") }
+  let out : Array[(String, String)] = []
+  for s in items {
+    let id = xs_str(s, "id")
+    if !xs_is_id(id) { return Err("a station's id is its public key") }
+    let name = xs_text(base_codec::json_get(s, "name").unwrap_or(base_codec::json_null()), 80)
+    out.push((id, if name == "" { id.slice(0, if id.length() < 8 { id.length() } else { 8 }) } else { name }))
+  }
+  Ok(out)
+}

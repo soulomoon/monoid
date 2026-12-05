@@ -1,4 +1,4 @@
-// One look of the auto-archive (`archiveLook`) by the MoonBit reader (station/mb src/readops/archive.mbt; read/pool.ts
+// One look of the auto-archive (`archiveLook`) by the reader (stillfail-pion; read/pool.ts
 // MOVED) as the worker reads it, on the same database: sessions quiet by their activity or by when they were shown,
 // running, archived, bound, pinned, with chats kept and not, messages and letters undelivered, a last turn that waits
 // and one that ended, a job up; chats of their own idle, kept, hidden, empty, a tail of edits; waits of none, of
@@ -8,15 +8,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { prepareLatestThreadStep } from "./reference/backfill/latest-thread-index.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads a look of the auto-archive as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a look of the auto-archive as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-archive-look-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const db = store.db;

@@ -18,6 +18,8 @@ export type Source = {
   auth: "api-key" | "bearer" | "both";
   sessionHeader?: boolean;
   legacy?: string;
+  /// A model server its station starts and ends itself (Portato): no address or key is asked for it.
+  served?: boolean;
 };
 
 export const GROUPS = ["labs", "gateways", "hosted", "local"] as const;
@@ -333,7 +335,7 @@ export const SOURCES: Source[] = [
   "id": "ollama",
   "name": "Ollama",
   "group": "local",
-  "mark": null,
+  "mark": "ollama",
   "endpointRequired": true,
   "protocols": [
    "chat_completions"
@@ -354,8 +356,59 @@ export const SOURCES: Source[] = [
   ],
   "keyOptional": true,
   "auth": "both"
+ },
+ {
+  "id": "portato",
+  "name": "Portato",
+  "group": "local",
+  "mark": "portato",
+  "protocols": [
+   "anthropic"
+  ],
+  "keyOptional": true,
+  "auth": "both",
+  "served": true
+ },
+ {
+  "id": "ollama-local",
+  "name": "Ollama (local)",
+  "group": "local",
+  "mark": "ollama",
+  "protocols": [
+   "anthropic"
+  ],
+  "keyOptional": true,
+  "auth": "both",
+  "served": true
+ },
+ {
+  "id": "llama-cpp",
+  "name": "llama.cpp",
+  "group": "local",
+  "mark": "llamacpp",
+  "protocols": [
+   "anthropic"
+  ],
+  "keyOptional": true,
+  "auth": "both",
+  "served": true
+ },
+ {
+  "id": "lmstudio",
+  "name": "LM Studio",
+  "group": "local",
+  "mark": "lmstudio",
+  "protocols": [
+   "anthropic"
+  ],
+  "keyOptional": true,
+  "auth": "both",
+  "served": true
  }
 ];
+
+/// Where a served source speaks before its station has started it: nothing listens there (the station's `UNSERVED`).
+export const UNSERVED = "http://127.0.0.1:0";
 
 export function find(id: string): Source | null {
   return SOURCES.find((s) => s.id === id) ?? null;
@@ -409,6 +462,7 @@ export type Endpoints = { chat: string | null; responses: string | null; anthrop
 
 /// The endpoints of a source; for one at the person's own address, derived from it and the protocol chosen.
 export function endpoints(source: Source, endpoint: string | null | undefined, protocol: string | null | undefined): Endpoints | null {
+  if (source.served) return { chat: null, responses: null, anthropic: UNSERVED, decision: null };
   if (!source.endpointRequired) return { chat: source.chat ?? null, responses: source.responses ?? null, anthropic: source.anthropic ?? null, decision: source.decision ?? null };
   if (endpoint === null || endpoint === undefined) return null;
   const base = cleanEndpoint(endpoint);
@@ -440,6 +494,8 @@ export type Uses = { claude: boolean; codex: boolean; dsh: boolean; grok: boolea
 /// Claude Code speaks Anthropic's protocol, Codex the Responses API; DeepSeek Harness and Pi speak all three, chat completions
 /// too; Grok Build runs on xAI's own API alone, the Antigravity CLI on a Gemini key alone (`source`: the provider's id).
 export function uses(e: Endpoints, source?: string): Uses {
+  // (a server the station starts itself runs Claude Code alone)
+  if (source !== undefined && find(source)?.served === true) return { claude: e.anthropic !== null, codex: false, dsh: false, grok: false, agy: false, pi: false, decision: false };
   const dsh = e.chat !== null || e.responses !== null || e.anthropic !== null;
   const grok = source === "xai" && e.responses !== null;
   const agy = (source === "google" && e.chat !== null) || source === "google-vertex";

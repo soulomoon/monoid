@@ -1,0 +1,482 @@
+import "host_runtime"
+import "json"
+import "net"
+import "terminals_proto"
+
+fn send_term_json_reply(w : World, client : host_runtime::Stream, status : Int, error : String) -> Unit {
+  let body = "{\"error\":\"" + error + "\"}"
+  let line = "{\"status\":" + status.to_string() + ",\"headers\":{\"content-type\":\"application/json\"}}\n" + body
+  let _ = client.enqueue(line)
+  let _ = client.drain(w)
+}
+
+fn resolve_terminal_cwd(
+  w : World,
+  head_cwd : Option[String],
+  head_chat : Option[String],
+  chat_dir : (String) -> Option[String],
+) -> String {
+  match head_cwd {
+    Some(c) if c.trim() != "" => return c.trim()
+    _ => ()
+  }
+  match head_chat {
+    Some(cid) if cid.trim() != "" => match chat_dir(cid.trim()) {
+      Some(d) if d.trim() != "" => return d.trim()
+      _ => ()
+    }
+    _ => ()
+  }
+  if hc_is_windows() == 1 { return terminal_temp_dir() }
+  match env_get(w, "HOME") {
+    Some(h) if h.trim() != "" => return h.trim()
+    _ => ()
+  }
+  "/"
+}
+
+enum HubViewSide {
+  Client
+  OutMail
+  Evict
+}
+
+// Serves POST /admin/api/terminals/<term_id>/view against the live `TerminalsHub` actor.
+pub fn ConnectsHandle::serve_terminal_view(
+  self : ConnectsHandle,
+  w : World,
+  client_fd : Int,
+  term_id : String,
+  viewer : TerminalViewer,
+  pty_cmd : String,
+  token : host_runtime::CancelToken,
+  idle_timeout_ms : Int,
+  offered : Bool = false,
+  initial_bytes : Bytes = Bytes::new(0),
+  chat_dir : (String) -> Option[String] = fn(_cid : String) -> Option[String] { None },
+) -> Result[Unit, String] {
+  if !tcp_set_nonblock(w, client_fd, true) { return Err("cannot set client stream nonblocking") }
+  let client = host_runtime::Stream::new(client_fd)
+  let is_new = term_id == "new"
+  if is_new && !offered {
+    send_term_json_reply(w, client, 404, "no route: terminals are not offered on this station")
+    return Err("terminal feature not offered")
+  }
+  if is_new && viewer.read_only {
+    send_term_json_reply(w, client, 403, "a read-only member does not open a terminal")
+    return Err("a read-only member does not open a terminal")
+  }
+  let opened : Result[host_runtime::Reactor[HubViewSide], String] = host_runtime::Reactor::open(w, token)
+  let reactor = opened?
+  if !reactor.add(w, client.fd, HubViewSide::Client, net::EV_READ) {
+    reactor.close(w)
+    return Err("cannot watch client stream")
+  }
+  let mut head_buf = if initial_bytes.length() > 0 { initial_bytes.to_string() } else { "" }
+  let mut head_parsed : Option[terminals_proto::TerminalHead] = None
+  let mut carry = ""
+  if head_buf.length() > 0 {
+    let nl = head_buf.index_of("\n")
+    if nl >= 0 && nl <= TERM_MAX_HEAD {
+      let line = head_buf.slice(0, nl).trim()
+      carry = head_buf.slice(nl + 1, head_buf.length())
+      match terminals_proto::TerminalHead::from_json(line) {
+        Ok(h) => head_parsed = Some(h)
+        Err(e) => {
+          send_term_json_reply(w, client, 400, "invalid terminal head")
+          reactor.close(w)
+          return Err("invalid terminal head: " + e)
+        }
+      }
+    } else if head_buf.length() > TERM_MAX_HEAD {
+      send_term_json_reply(w, client, 413, "terminal head exceeds max size")
+      reactor.close(w)
+      return Err("terminal head exceeds max size")
+    }
+  }
+  while head_parsed.is_none() && !host_runtime::cancelled(token) {
+    let batch = match reactor.wait(w, idle_timeout_ms) {
+      Ok(xs) => xs
+      Err(e) => { reactor.close(w); return Err(e) }
+    }
+    let mut err_out : Option[String] = None
+    let mut cancelled_now = false
+    for ev in batch {
+      match ev {
+        host_runtime::Ready::Cancelled => { cancelled_now = true }
+        host_runtime::Ready::Timeout => { err_out = Some("timeout waiting for terminal head") }
+        host_runtime::Ready::Source(HubViewSide::Client, _) => {
+          let sb = StringBuilder()
+          let n = tcp_read_nb(w, client.fd, sb, 8192)
+          if n == 0 {
+            err_out = Some("unexpected EOF before terminal head")
+          } else if n > 0 {
+            head_buf = head_buf + sb.to_string()
+            let nl = head_buf.index_of("\n")
+            if nl >= 0 {
+              if nl > TERM_MAX_HEAD {
+                err_out = Some("terminal head exceeds max size")
+              } else {
+                let line = head_buf.slice(0, nl).trim()
+                carry = head_buf.slice(nl + 1, head_buf.length())
+                match terminals_proto::TerminalHead::from_json(line) {
+                  Ok(h) => head_parsed = Some(h)
+                  Err(e) => { err_out = Some("invalid terminal head: " + e) }
+                }
+              }
+            } else if head_buf.length() > TERM_MAX_HEAD {
+              err_out = Some("terminal head exceeds max size")
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    if cancelled_now { reactor.close(w); return Ok(()) }
+    match err_out {
+      Some(msg) => {
+        send_term_json_reply(w, client, if msg.contains("max size") { 413 } else { 400 }, msg)
+        reactor.close(w)
+        return Err(msg)
+      }
+      None => ()
+    }
+  }
+  let head = match head_parsed {
+    Some(h) => h
+    None => { reactor.close(w); return Ok(()) }
+  }
+  let cols = head.terminal.cols
+  let rows = head.terminal.rows
+  if !valid_terminal_size(cols, rows) {
+    send_term_json_reply(w, client, 400, "invalid terminal size")
+    reactor.close(w)
+    return Err("invalid terminal size")
+  }
+  let ask_control = head.terminal.control.unwrap_or(true)
+  let ask_taken = head.terminal.taken.unwrap_or(false)
+  let out_box_opened : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(TERM_VIEW_MAILBOX_CAP)
+  let out_box = match out_box_opened {
+    Ok(b) => b
+    Err(e) => { reactor.close(w); return Err(e) }
+  }
+  let queued_bytes = AtomicInt::new(0)
+  let evict_tok = host_runtime::CancelToken::new()
+  let evict_fd = host_runtime::subscribe(evict_tok)
+  if evict_fd < 0 {
+    out_box.stop()
+    out_box.release(w)
+    reactor.close(w)
+    return Err("cannot subscribe view eviction wake")
+  }
+  let mut active_id = own_str(term_id)
+  let ws_owned = own_str(viewer.workspace)
+  let mut view_id = 0
+  let mut init_state = ""
+  let mut in_pending = new_in_credit()
+  let mut open_err : Option[(Int, String)] = None
+
+  if is_new {
+    let cwd = own_str(resolve_terminal_cwd(w, head.terminal.cwd, head.terminal.chat, chat_dir))
+    let chat_owned : Option[String] = match head.terminal.chat {
+      Some(c) if c.trim() != "" => Some(own_str(c.trim()))
+      _ => None
+    }
+    let res_ch : Channel[Result[String, (Int, String)]] = Channel::new(1)
+    if !self.hub_cmds.send(HubCmd::ReserveNew(res_ch)) {
+      open_err = Some((503, "terminals hub stopped"))
+    } else {
+      match res_ch.recv() {
+        Some(Ok(new_id)) => {
+          // Spawn runner and perform its ready-handshake OUTSIDE the Hub actor thread
+          // so other terminals are never stalled while a shell starts up.
+          match spawn_term_runner(w, self.data_dir, new_id, cwd, cols, rows, pty_cmd) {
+            Err(e) => {
+              let _ = self.hub_cmds.send(HubCmd::CancelReserve(own_str(new_id)))
+              open_err = Some((503, e))
+            }
+            Ok((sock_fd, runner_pid, pty_pgid)) => {
+              let commit_ch : Channel[Result[(Int, String, Mutex[TermInCredit]), (Int, String)]] = Channel::new(1)
+              let ok_send = self.hub_cmds.send(HubCmd::CommitNew(
+                own_str(new_id),
+                own_str(ws_owned),
+                own_str(viewer.name),
+                own_str(viewer.email),
+                own_str(cwd),
+                chat_owned,
+                cols,
+                rows,
+                ask_control,
+                viewer.read_only,
+                sock_fd,
+                runner_pid,
+                pty_pgid,
+                out_box,
+                queued_bytes,
+                evict_tok,
+                commit_ch,
+              ))
+              if !ok_send {
+                // Hub never received `CommitNew`; caller still owns `sock_fd`, `runner_pid`, `pty_pgid`.
+                let _ = runner_send_kill(sock_fd)
+                let _ = hc_terminal_close(sock_fd)
+                kill_spawned_runner(runner_pid, pty_pgid)
+                open_err = Some((503, "terminals hub stopped"))
+              } else {
+                // Once `CommitNew` is enqueued, Hub is the sole owner of `sock_fd`
+                // and kills/closes it on any error path; never double-close here.
+                match commit_ch.recv() {
+                  Some(Ok((vid, st_frame, pending_ctr))) => {
+                    active_id = own_str(new_id)
+                    view_id = vid
+                    init_state = st_frame
+                    in_pending = pending_ctr
+                  }
+                  Some(Err(e)) => {
+                    open_err = Some(e)
+                  }
+                  None => {
+                    open_err = Some((503, "terminals hub stopped"))
+                  }
+                }
+              }
+            }
+          }
+        }
+        Some(Err(e)) => { open_err = Some(e) }
+        None => { open_err = Some((503, "terminals hub stopped")) }
+      }
+    }
+  } else {
+    let ch : Channel[Result[(Int, String, Mutex[TermInCredit]), (Int, String)]] = Channel::new(1)
+    if !self.hub_cmds.send(HubCmd::Attach(own_str(active_id), ws_owned, own_str(viewer.name), cols, rows, ask_control, ask_taken, viewer.read_only, out_box, queued_bytes, evict_tok, ch)) {
+      open_err = Some((503, "terminals hub stopped"))
+    } else {
+      match ch.recv() {
+        Some(Ok((vid, st_frame, pending_ctr))) => {
+          view_id = vid
+          init_state = st_frame
+          in_pending = pending_ctr
+        }
+        Some(Err(e)) => { open_err = Some(e) }
+        None => { open_err = Some((503, "terminals hub stopped")) }
+      }
+    }
+  }
+
+  match open_err {
+    Some((status, msg)) => {
+      host_runtime::unsubscribe(w, evict_tok, evict_fd)
+      out_box.stop()
+      out_box.release(w)
+      send_term_json_reply(w, client, status, msg)
+      reactor.close(w)
+      return Err(msg)
+    }
+    None => ()
+  }
+
+  if !reactor.add(w, out_box.fd, HubViewSide::OutMail, net::EV_READ) || !reactor.add(w, evict_fd, HubViewSide::Evict, net::EV_READ) {
+    self.detach_terminal_view(w, active_id, view_id, out_box)
+    host_runtime::unsubscribe(w, evict_tok, evict_fd)
+    reactor.close(w)
+    return Err("cannot watch terminal view mailbox")
+  }
+  let resp_head = "{\"status\":200,\"headers\":{\"content-type\":\"" + TERMINAL_CONTENT_TYPE + "\"}}\n"
+  let mut client_overflow = resp_head + init_state
+  let mut in_buf = carry
+  let mut parked_frame : Option[(Int, String)] = None
+  let mut pty_ended = false
+  let mut running = true
+
+  let try_dispatch_frame = fn(kind : Int, payload : String) -> Bool {
+    if kind == TERM_KIND_INPUT && !viewer.read_only && payload.length() > 0 {
+      if !try_reserve_in_credit(in_pending, payload.length(), 1) { return false }
+      let wch : Channel[Bool] = Channel::new(1)
+      let sent = if self.hub_cmds.send(HubCmd::WritePty(own_str(active_id), view_id, own_str(payload), wch)) {
+        wch.recv().unwrap_or(false)
+      } else {
+        false
+      }
+      if !sent { release_in_credit(in_pending, payload.length(), 1) }
+      true
+    } else if kind == TERM_KIND_RESIZE && !viewer.read_only {
+      match terminals_proto::TerminalSize::from_json(payload) {
+        Ok(sz) if valid_terminal_size(sz.cols, sz.rows) => {
+          if !try_reserve_in_credit(in_pending, 0, 1) { return false }
+          let ach : Channel[Bool] = Channel::new(1)
+          let sent = if self.hub_cmds.send(HubCmd::Resize(own_str(active_id), view_id, sz.cols, sz.rows, ach)) {
+            ach.recv().unwrap_or(false)
+          } else {
+            false
+          }
+          if !sent { release_in_credit(in_pending, 0, 1) }
+        }
+        _ => ()
+      }
+      true
+    } else if kind == TERM_KIND_CONTROL {
+      match json::parse(payload) {
+        Ok(v) => {
+          let want_ctrl = match json::obj_get(v, "control") { Some(JBool(b)) => Some(b); _ => None }
+          let want_taken = match json::obj_get(v, "taken") { Some(JBool(true)) => true; _ => false }
+          let opt_cols = match json::obj_get(v, "cols") { Some(JInt(n)) => n.to_int(); _ => 0 }
+          let opt_rows = match json::obj_get(v, "rows") { Some(JInt(n)) => n.to_int(); _ => 0 }
+          match want_ctrl {
+            Some(c) => {
+              let may_resize = c && !viewer.read_only && valid_terminal_size(opt_cols, opt_rows)
+              if may_resize && !try_reserve_in_credit(in_pending, 0, 1) { return false }
+              let ach : Channel[Bool] = Channel::new(1)
+              let sent_resize = if self.hub_cmds.send(HubCmd::Control(own_str(active_id), view_id, c, want_taken, opt_cols, opt_rows, viewer.read_only, ach)) {
+                ach.recv().unwrap_or(false)
+              } else {
+                false
+              }
+              if may_resize && !sent_resize { release_in_credit(in_pending, 0, 1) }
+            }
+            None => ()
+          }
+        }
+        Err(_) => ()
+      }
+      true
+    } else {
+      true
+    }
+  }
+
+  while running && !host_runtime::cancelled(token) && !host_runtime::cancelled(evict_tok) {
+    // Retry any parked INPUT/RESIZE/CONTROL frame BEFORE decoding newer frames so frame order
+    // is strictly preserved and `in_pending` stays within `(bytes <= 262,144, items <= 64)`.
+    match parked_frame {
+      Some((pk, pp)) if !pty_ended => {
+        if try_dispatch_frame(pk, pp) {
+          parked_frame = None
+        }
+      }
+      _ => ()
+    }
+    // Strictly preserve arrival order of INPUT, RESIZE, and CONTROL frames
+    // (1:1 with station/src/terminals/terminals.ts:301-343).
+    while running && !pty_ended && parked_frame.is_none() {
+      match decode_terminal_frame(in_buf) {
+        Ok(Some((kind, payload, rest))) => {
+          in_buf = rest
+          if !try_dispatch_frame(kind, payload) {
+            parked_frame = Some((kind, payload))
+            break
+          }
+        }
+        Ok(None) => break
+        Err(_) => { running = false; break }
+      }
+    }
+    if !running || host_runtime::cancelled(evict_tok) { break }
+    if !client.drain(w) { break }
+    if client_overflow.length() > 0 {
+      let pushed = client.enqueue_from(client_overflow, 0)
+      if pushed > 0 {
+        client_overflow = client_overflow.slice(pushed, client_overflow.length())
+        if !client.drain(w) { break }
+      }
+    }
+    if pty_ended && client.pending() == 0 && client_overflow.length() == 0 {
+      break
+    }
+    let in_paused = parked_frame.is_some()
+    let want_write = client.pending() > 0 || client_overflow.length() > 0
+    let want_read = !pty_ended && !in_paused && in_buf.length() < TERM_MAX_FRAME_WIRE
+    let _ = reactor.interest(w, client.fd, want_read, want_write)
+    let _ = reactor.interest(w, out_box.fd, client_overflow.length() < TERM_MAX_PTY_TX && !pty_ended, false)
+    let wait_ms = if in_paused { 3 } else { 200 }
+    let batch = match reactor.wait(w, wait_ms) {
+      Ok(xs) => xs
+      Err(_) => break
+    }
+    for ev in batch {
+      match ev {
+        host_runtime::Ready::Cancelled => { running = false }
+        host_runtime::Ready::Timeout => ()
+        host_runtime::Ready::Source(HubViewSide::Evict, _) => { running = false }
+        host_runtime::Ready::Source(HubViewSide::OutMail, _) => {
+          while client_overflow.length() < TERM_MAX_PTY_TX {
+            match out_box.try_recv() {
+              Ok(Some(frame)) => {
+                if frame == "" {
+                  pty_ended = true
+                  break
+                }
+                let _ = queued_bytes.fetch_add(0 - frame.length())
+                client_overflow = client_overflow + frame
+              }
+              Ok(None) => {
+                running = false
+                break
+              }
+              Err(_) => break
+            }
+          }
+        }
+        host_runtime::Ready::Source(HubViewSide::Client, mask) => {
+          if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let sb = StringBuilder()
+            let n = tcp_read_nb(w, client.fd, sb, 16384)
+            if n == 0 {
+              running = false
+            } else if n > 0 {
+              in_buf = in_buf + sb.to_string()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  self.detach_terminal_view(w, active_id, view_id, out_box)
+  reactor.remove(w, evict_fd)
+  host_runtime::unsubscribe(w, evict_tok, evict_fd)
+  reactor.close(w)
+  Ok(())
+}
+
+fn ConnectsHandle::detach_terminal_view(
+  self : ConnectsHandle,
+  w : World,
+  term_id : String,
+  view_id : Int,
+  out_box : host_runtime::Mailbox[String],
+) -> Unit {
+  let ch : Channel[Unit] = Channel::new(1)
+  if self.hub_cmds.send(HubCmd::Detach(own_str(term_id), view_id, ch)) {
+    let _ = ch.recv()
+  }
+  out_box.stop()
+  out_box.release(w)
+}
+
+pub fn ConnectsHandle::terminal_pending_in_bytes(self : ConnectsHandle, term_id : String) -> Int {
+  let ch : Channel[Int] = Channel::new(1)
+  if !self.hub_cmds.send(HubCmd::PendingInBytes(own_str(term_id), ch)) { return 0 }
+  ch.recv().unwrap_or(0)
+}
+
+pub fn ConnectsHandle::end_terminal(self : ConnectsHandle, term_id : String, workspace : String) -> Bool {
+  let ch : Channel[Bool] = Channel::new(1)
+  if !self.hub_cmds.send(HubCmd::EndTerminal(own_str(term_id), own_str(workspace), ch)) {
+    return false
+  }
+  ch.recv().unwrap_or(false)
+}
+
+pub fn ConnectsHandle::end_all_terminals(self : ConnectsHandle) -> Unit {
+  let ch : Channel[Int] = Channel::new(1)
+  if !self.hub_cmds.send(HubCmd::KillAll(ch)) { return }
+  let killed = ch.recv().unwrap_or(0)
+  if killed == 0 { return }
+  for _ in 0..<100 {
+    let lch : Channel[Int] = Channel::new(1)
+    if !self.hub_cmds.send(HubCmd::LiveCount(lch)) { break }
+    if lch.recv().unwrap_or(0) == 0 { break }
+    hc_sleep_ms(20)
+  }
+}

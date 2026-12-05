@@ -1,6 +1,6 @@
 // A background job's log as the station reads it (the Rust station's jobs.rs `output_at`, `tail`): when it last grew
 // and its last lines, off the main thread's waits (node:fs/promises). The pages' reads of jobs (GET /jobs, /jobs/:id,
-// /jobs/:id/log) are the MoonBit reader's; the TypeScript that answered them before, and the synchronous reads this
+// /jobs/:id/log) are the reader's; the TypeScript that answered them before, and the synchronous reads this
 // replaced, are the tests' (test/reference/jobs.ts).
 import { open, stat } from "node:fs/promises";
 

@@ -1,7 +1,0 @@
-// What the drive's parts on the old view put back as a run starts: the reader's settings kept (viewer_host.mbt).
-
-///|
-/// As at the start (tests).
-fn dv_reset() -> Unit {
-  reader_set.clear()
-}

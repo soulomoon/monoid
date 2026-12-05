@@ -3,15 +3,16 @@
 // that keep this one's copies, the copies this station keeps of others handed over where they are not its to keep any
 // more, and a lost station's copy brought back into a new one (restore.ts). Nothing here reads stillfail.db; what it does
 // on this thread is a few messages per change and the files' bytes passed to the mesh as they are read.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { type DiskTier, nextDiskLowPaused } from "../ops/disk.ts";
 import { log } from "../ops/log.ts";
 import { type Fibers, wall } from "../ops/fibers.ts";
 import type { StoreChange } from "../store/rows.ts";
 import { type Places, type Told, nothingTold } from "./export.ts";
-import { GEN, type Head, STATION, VERSION, WORKSPACE, genMade } from "./format.ts";
+import { BATCH, GEN, HASH, type Head, STATION, VERSION, WORKSPACE, asHead, genMade } from "./format.ts";
 import { loadLocalTranscriptFiles, loadTranscriptManifest, readStreamBounded } from "./manifest.ts";
 import { FolderPlace, type Held, type Known, type Levelled, type Place, handOver, holdsAllLogical, level } from "./places.ts";
 import { type Ask, COPIES, MOST, PeerPlace, keepers, ranked, serve } from "./peers.ts";
@@ -24,7 +25,6 @@ import type { Runner, WorkPassed } from "./runner.ts";
 import { type BackupView, type NormalizedBackupConfig, type NormalizedS3Target, buildBackupView } from "./backup-config.ts";
 import { type S3ClientOptions, S3HttpError, S3Place } from "./s3.ts";
 import { CHAT_READ_TIMEOUT, type ChatCopy, type ChatReading, newestWhole, readChatSoon } from "./chat.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 
 const DEFAULT_BACKUP: NormalizedBackupConfig = { mode: "auto", stations: [], acceptOthers: true, s3: [] };
 export type RestoreFrom = { station: string } | { s3: string };
@@ -152,8 +152,8 @@ export type CopiesDeps = {
   s3ClientOptions?: S3ClientOptions;
   /// Active OTLP traces batcher for `replica.export` and `replica.level` spans.
   traces?: () => Traces | null;
-  /// Live `config.json` `readers` snapshot or getter for `replica-chat` engine selection; `chatBinary`: a test's program.
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig);
+  /// Optional startup disk-tier probe so a station starting under low disk refuses copies immediately.
+  diskTier?: () => Promise<DiskTier>;
   chatBinary?: string;
 };
 
@@ -311,6 +311,8 @@ export class Copies {
   readonly #manifestMemo = new Map<string, Promise<Record<string, number>>>();
   #retrying: (() => void) | null = null;
   #wantTranscripts = false;
+  /// What the last `configChanged` found of `#wantsTranscripts`.
+  #transcriptsWanted = false;
   #passing: Promise<void> | null = null;
   #again = false;
   #closed = false;
@@ -334,6 +336,9 @@ export class Copies {
   readonly #old = new Set<string>();
   /// Whether each peer accepts copies of other stations (from `replica.hello`; absent means true).
   readonly #peerAccepts = new Map<string, boolean>();
+  /// Transient low-disk pause (`nextDiskLowPaused` hysteresis): refuses new incoming `replica.put` and announces
+  /// `acceptCopies: false`, without ever handing over or dropping already-kept copies.
+  #diskLowPaused = false;
   /// Peers recently heard from (online).
   readonly #online = new Set<string>();
   /// The stand-in whose first copy is being brought, by workspace (`#level`): one at a time.
@@ -370,6 +375,7 @@ export class Copies {
 
   constructor(d: CopiesDeps) {
     this.#d = d;
+    this.#transcriptsWanted = this.#wantsTranscripts();
     this.#pace = new Pace({
       now: () => d.fibers.now(),
       sleep: (ms) => d.fibers.sleep(ms),
@@ -394,6 +400,10 @@ export class Copies {
   async start(): Promise<void> {
     // (what each place holds asked of it again as this station starts)
     for (const k of this.#keeping.values()) k.known = null;
+    if (this.#d.diskTier !== undefined) {
+      const tier = await this.#d.diskTier().catch(() => "ok" as const);
+      this.#diskLowPaused = nextDiskLowPaused(this.#diskLowPaused, tier);
+    }
     await this.#sweepChatWork();
     await this.placesChanged();
   }
@@ -410,6 +420,7 @@ export class Copies {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#again = false;
     this.#gathering?.();
     this.#gathering = null;
     this.#transcriptGathering?.();
@@ -475,12 +486,17 @@ export class Copies {
 
   /// One pass at a time; what is told meanwhile goes in the next.
   async #pass(): Promise<void> {
+    if (this.#closed) {
+      this.#again = false;
+      return;
+    }
     if (this.#passing !== null) {
       this.#again = true;
       return;
     }
     const told = this.#told;
     this.#told = nothingTold();
+    told.noTranscripts = !this.#wantsTranscripts();
     this.#again = false;
     const reason = told.transcripts === true
       ? "transcripts"
@@ -494,6 +510,10 @@ export class Copies {
         const passed = await this.#d.runner.pass(told);
         if (span && traces) traces.endInternal(span, "replica.export", [["stillfail.reason", reason], ["stillfail.changed", passed.wrote]], false, { alwaysKeep: true });
         this.#passed = passed;
+        if (this.#closed) {
+          this.#again = false;
+          return;
+        }
         this.#retrying?.();
         this.#retrying = null;
         if (this.#exportError !== null) {
@@ -504,6 +524,13 @@ export class Copies {
         for (const [ws, head] of Object.entries(passed.heads)) if (head.batches.length > 0) this.#levelAll(ws);
         if (passed.more) this.#again = true;
       } catch (e) {
+        if (this.#closed) {
+          // Expected when `close()` tears down the export runner while a pass is in flight (handover/shutdown).
+          if (span && traces) traces.endInternal(span, "replica.export", [["stillfail.reason", reason], ["stillfail.cancelled", true]], false, { alwaysKeep: true });
+          this.#merge(told);
+          this.#again = false;
+          return;
+        }
         if (span && traces) {
           const msg = ((e as Error).message ?? "").toLowerCase();
           const errType = msg.includes("locked") || msg.includes("busy") ? "locked" : msg.includes("enoent") || msg.includes("no such") ? "enoent" : "export";
@@ -560,7 +587,7 @@ export class Copies {
     do {
       await this.#pass();
       while (this.#passing !== null) await this.#passing;
-    } while (this.#again);
+    } while (this.#again && !this.#closed);
     for (;;) {
       const busy = [...this.#keeping.values()].some((k) => k.busy);
       if (!busy && this.#handing === null && this.#savingHistory === null) break;
@@ -573,8 +600,15 @@ export class Copies {
   /// The workspaces or their stations changed (or the station started): the export told, what is no longer this
   /// station's to keep let go, the stations told this one is up, the places brought level.
   async placesChanged(): Promise<void> {
+    if (this.#closed) return;
     const places = this.#d.places();
-    await this.#d.runner.places(places);
+    try {
+      await this.#d.runner.places(places);
+    } catch (e) {
+      if (this.#closed) return;
+      throw e;
+    }
+    if (this.#closed) return;
     const ins = new Set(places.workspaces.map((w) => w.workspace));
     // (a workspace this station is not in any more: nothing of it kept here)
     const keptRoot = keptDir(this.#d.data);
@@ -586,6 +620,7 @@ export class Copies {
         }
       }
     }
+    if (this.#closed) return;
     for (const k of [...this.#keeping.keys()]) if (!ins.has(k.split("\n")[0]!)) this.#keeping.delete(k);
     const s3Ids = new Set(this.#backup().s3.map((t) => `s3:${t.id}`));
     for (const ws of ins) {
@@ -599,7 +634,7 @@ export class Copies {
       }
     }
     void this.#pass().then(() => {
-      if (this.#passed?.empty === true) for (const ws of ins) void this.look(ws).catch(() => {});
+      if (!this.#closed && this.#passed?.empty === true) for (const ws of ins) void this.look(ws).catch(() => {});
     });
     this.#hello();
     this.#handOverSoon();
@@ -607,6 +642,12 @@ export class Copies {
 
   #backup(): NormalizedBackupConfig {
     return this.#d.backup?.() ?? DEFAULT_BACKUP;
+  }
+
+  /// Whether any place wants this station's transcripts: only an S3 target with `includeTranscripts` (keepers hold the
+  /// chats alone, `#level`). None: the export packs none (`Told.noTranscripts`).
+  #wantsTranscripts(): boolean {
+    return this.#backup().s3.some((t) => t.includeTranscripts);
   }
 
   #s3Sig(t: NormalizedS3Target): string {
@@ -628,6 +669,11 @@ export class Copies {
   configChanged(): void {
     this.#configSeq++;
     const cfg = this.#backup();
+    // (an export told whether the transcripts are wanted now: packed again, or let go of)
+    if (this.#wantsTranscripts() !== this.#transcriptsWanted) {
+      this.#transcriptsWanted = this.#wantsTranscripts();
+      this.#gatherTranscripts();
+    }
     const s3ById = new Map(cfg.s3.map((t) => [t.id, t]));
     for (const [id, entry] of [...this.#s3Places.entries()]) {
       const next = s3ById.get(id);
@@ -668,13 +714,33 @@ export class Copies {
     return here === null || roster === null ? [] : keepers(ws, here, roster.map((s) => s.id));
   }
 
+  #acceptingCopies(): boolean {
+    return this.#backup().acceptOthers && !this.#diskLowPaused;
+  }
+
+  /// Whether incoming `replica.put` is currently paused due to low local disk space.
+  diskLowPaused(): boolean {
+    return this.#diskLowPaused;
+  }
+
+  /// Updates the low-disk pause state with hysteresis (`low` pauses new incoming `replica.put` and announces
+  /// `acceptCopies: false`, `ok` resumes, `soft` holds). Never hands over or drops already-kept copies.
+  setDiskTier(tier: DiskTier): void {
+    const next = nextDiskLowPaused(this.#diskLowPaused, tier);
+    if (next === this.#diskLowPaused) return;
+    this.#diskLowPaused = next;
+    log.info("copies", next ? "pausing incoming replica copies while disk is low" : "resuming incoming replica copies after disk recovered", { tier });
+    this.#hello();
+    this.#changed(0);
+  }
+
   /// Each other station of each workspace told this one is up (and what it once was): one that keeps this station's
   /// copies is brought level as it answers, one whose copies this one keeps knows to bring them.
   #hello(): void {
     const here = this.#d.here();
     if (here === null) return;
     const formerly = this.#was;
-    const acceptCopies = this.#backup().acceptOthers;
+    const acceptCopies = this.#acceptingCopies();
     for (const { workspace: ws } of this.#d.places().workspaces) {
       for (const s of this.#d.roster(ws) ?? []) {
         if (s.id === here) continue;
@@ -685,7 +751,7 @@ export class Copies {
 
   /// `peer` told this station is up in `ws` (`replica.hello`, a few bytes its station's process answers): "up" where it
   /// answers, "old" where it refuses as a station from before copies does, "away" where the request fails.
-  #sayHello(ws: string, peer: string, formerly = this.#was, acceptCopies = this.#backup().acceptOthers): Promise<"up" | "old" | "away"> {
+  #sayHello(ws: string, peer: string, formerly = this.#was, acceptCopies = this.#acceptingCopies()): Promise<"up" | "old" | "away"> {
     return this.#d.ask(peer, { method: "replica.hello", workspace: ws, formerly, acceptCopies }).then(
       (answer) => {
         this.#old.delete(peer);
@@ -776,6 +842,7 @@ export class Copies {
       inWorkspace: (peer, ws) => this.inWorkspace(peer, ws),
       hello: (peer, ws, formerly, acceptCopies) => this.heard(peer, ws, formerly, acceptCopies),
       acceptOthers: () => this.#backup().acceptOthers,
+      diskLow: () => this.#diskLowPaused,
       guardWrite: (ws, origin, fn) => this.#guardWrite(ws, origin, fn),
       chat: (ws, origin, thread) => this.chat(ws, origin, thread),
     });
@@ -787,7 +854,7 @@ export class Copies {
   /// up all the same). One that does not answer may still run, cut off: nothing here takes it for gone.
   async answering(ws: string, station: string): Promise<boolean> {
     try {
-      const answer = await this.#d.ask(station, { method: "replica.hello", workspace: ws, formerly: this.#was, acceptCopies: this.#backup().acceptOthers });
+      const answer = await this.#d.ask(station, { method: "replica.hello", workspace: ws, formerly: this.#was, acceptCopies: this.#acceptingCopies() });
       this.#old.delete(station);
       this.#online.add(station);
       this.#peerAccepts.set(station, answer?.acceptCopies !== false);
@@ -870,7 +937,7 @@ export class Copies {
     const work = join(scratch, name);
     this.#chatWork.add(name);
     const stop = new AbortController();
-    const reading = readChatSoon({ dir, work, thread, shellDir: join(this.#d.data, "shell"), readers: this.#d.readers, binary: this.#d.chatBinary, signal: stop.signal });
+    const reading = readChatSoon({ dir, work, thread, shellDir: join(this.#d.data, "shell"), binary: this.#d.chatBinary, signal: stop.signal });
     try {
       return await wall.within(CHAT_READ_MS, reading, "the chat's reading took too long");
     } catch (e) {
@@ -1016,7 +1083,7 @@ export class Copies {
           head,
           keeping.known,
           (cur) => this.#newestHead(ws, cur),
-          (h, known, onProgress) => level(place, ws, this.#own(h), known, { onPartial, onProgress }),
+          (h, known, onProgress) => level(place, ws, this.#own(h), known, { includeTranscripts: false, onPartial, onProgress }),
         );
         if (done.behind) {
           // This station's own copy is behind what that station keeps of it: its data was rolled back. A new
@@ -1039,7 +1106,7 @@ export class Copies {
             next,
             null,
             (cur) => this.#newestHead(ws, cur),
-            (h, known, onProgress) => level(place, ws, this.#own(h), known, { onPartial, onProgress }),
+            (h, known, onProgress) => level(place, ws, this.#own(h), known, { includeTranscripts: false, onPartial, onProgress }),
           ));
           if (done.behind) throw new Error("that station keeps more of this station's than it has");
         }
@@ -1078,6 +1145,9 @@ export class Copies {
         });
         if (span && traces) traces.endInternal(span, "replica.level", [["stillfail.target_kind", "station"], ["stillfail.missing", done.missing]], false, { alwaysKeep: false, slowMs: 500 });
       } catch (e) {
+        const refusedCopies = e instanceof Refused && /not accepting copies|disk is low/i.test(e.message);
+        const wasAccepting = this.#peerAccepts.get(peer) !== false;
+        if (refusedCopies) this.#peerAccepts.set(peer, false);
         const { reason, answers } = await this.#failedWhy(ws, peer, e, wasError !== null && prevReason === "offline");
         if (span && traces) {
           const msg = ((e as Error).message ?? "").toLowerCase();
@@ -1117,9 +1187,9 @@ export class Copies {
             this.#level(ws, peer, { now: true, fresh: true });
           });
         }
-        // (one not reached: the next station after those this one's copies fall to holds them meanwhile; one that
-        // answers is still among those that hold them)
-        if (wasError === null && !answers && this.#backup().mode === "auto") this.#levelAll(ws);
+        // (one not reached or refusing copies: the next station after those this one's copies fall to holds them
+        // meanwhile; one that answers is still among those that hold them)
+        if (((wasError === null && !answers) || (refusedCopies && wasAccepting)) && this.#backup().mode === "auto") this.#levelAll(ws);
       } finally {
         keeping.busy = false;
         this.#changed(keeping.error === wasError ? TELL_MS : 0);
@@ -1313,7 +1383,7 @@ export class Copies {
     do {
       await this.#pass();
       while (this.#passing !== null) await this.#passing;
-    } while (this.#again);
+    } while (this.#again && !this.#closed);
   }
 
   #loadLocalTranscriptFilesMemo(replicaDir: string, head: Head): Promise<Record<string, number>> {
@@ -1672,7 +1742,7 @@ export class Copies {
     const taken = new Set(this.#was);
     // (nor a station that is there: it answers, and its chats are its own to keep)
     const there = new Set<string>();
-    const acceptCopies = this.#backup().acceptOthers;
+    const acceptCopies = this.#acceptingCopies();
     await Promise.all([
       ...roster.filter((s) => s.id !== here).map(async (s) => {
         try {
@@ -1729,6 +1799,9 @@ export class Copies {
     if (head === undefined) throw new Error("no copy of this workspace's chats");
     const done = await level(new PeerPlace(peer, this.#ask), ws, this.#own(head));
     if (done.behind) throw new Error("that station keeps more of this station's chats than it has");
+    if (done.missing > 0) {
+      throw new Error(`retired copy incomplete: ${done.missing} file${done.missing === 1 ? "" : "s"} missing or changed while sending`);
+    }
     return head.gen;
   }
 
@@ -1791,20 +1864,57 @@ export class Copies {
       held = await place.held(ws, origin);
       stream = (g, name) => place.read(ws, origin, g, name);
     }
+    const writeAll = async (f: Awaited<ReturnType<typeof open>>, piece: Buffer) => {
+      let off = 0;
+      while (off < piece.length) {
+        const { bytesWritten } = await f.write(piece, off, piece.length - off);
+        if (bytesWritten <= 0) throw new Error("short write while saving restored replica object");
+        off += bytesWritten;
+      }
+    };
+    class FileSha256Mismatch extends Error {}
     const save = async (path: string, g: string | null, name: string) => {
+      let expectedPrefix: string | null = null;
+      if (g === null) {
+        if (!HASH.test(name)) throw new Error(`unsafe restored file hash: ${name}`);
+      } else {
+        const m = /^(\d{10})-(\d{10})-([0-9a-f]{8})\.ndjson\.zst$/.exec(name);
+        if (m === null || !BATCH.test(name)) throw new Error(`unsafe restored batch name: ${name}`);
+        expectedPrefix = m[3]!;
+      }
+      const hash = createHash("sha256");
       const f = await open(`${path}.part`, "w");
       try {
-        for await (const piece of await stream(g, name)) await f.write(piece);
+        for await (const piece of await stream(g, name)) {
+          hash.update(piece);
+          await writeAll(f, piece);
+        }
         await f.sync();
-      } finally {
-        await f.close();
+      } catch (e) {
+        await f.close().catch(() => {});
+        await rm(`${path}.part`, { force: true }).catch(() => {});
+        throw e;
+      }
+      await f.close();
+      const actual = hash.digest("hex");
+      if (g === null) {
+        if (actual !== name) {
+          await rm(`${path}.part`, { force: true }).catch(() => {});
+          throw new FileSha256Mismatch(`restored file sha256 mismatch for ${name}: got ${actual}`);
+        }
+      } else if (expectedPrefix !== null && !actual.startsWith(expectedPrefix)) {
+        await rm(`${path}.part`, { force: true }).catch(() => {});
+        throw new Error(`restored batch sha256 prefix mismatch for ${name}: got ${actual.slice(0, 8)}`);
       }
       await rename(`${path}.part`, path);
     };
+    if (!GEN.test(gen)) throw new Gone("that copy is not kept there");
     const holding = held.gens.find((g) => g.gen === gen);
-    if (holding?.head == null) throw new Gone("that copy is not kept there");
-    const head = holding.head;
-    const heldFiles = new Set(held.files);
+    const head = asHead(holding?.head);
+    if (head === null || head.workspace !== ws || head.origin !== origin || head.gen !== gen) {
+      throw new Gone("that copy is not kept there");
+    }
+    const heldFiles = new Set(held.files.filter((h) => HASH.test(h)));
     const dir = copyDir(this.#d.data);
     await rm(dir, { recursive: true, force: true });
     await mkdir(join(dir, gen, "log"), { recursive: true });
@@ -1815,6 +1925,7 @@ export class Copies {
     if (head.transcriptManifest !== undefined) {
       const manifestBlobs = new Map<string, Buffer>();
       const readManifestBlob = async (hash: string, maxBytes: number): Promise<Buffer | null> => {
+        if (!HASH.test(hash)) throw new Error(`unsafe manifest blob hash: ${hash}`);
         let s: AsyncIterable<Buffer>;
         try {
           s = await stream(null, hash);
@@ -1833,10 +1944,11 @@ export class Copies {
       const resolved = await loadTranscriptManifest(head.transcriptManifest, readManifestBlob);
       transcriptMap = resolved.files;
       for (const [hash, buf] of manifestBlobs) {
+        if (!HASH.test(hash)) throw new Error(`unsafe manifest blob hash: ${hash}`);
         const target = join(dir, "files", hash);
         const f = await open(`${target}.part`, "w");
         try {
-          await f.write(buf);
+          await writeAll(f, buf);
           await f.sync();
         } finally {
           await f.close();
@@ -1847,9 +1959,16 @@ export class Copies {
       transcriptMap = head.transcriptFiles;
     }
     const chatWanted = new Set(Object.keys(head.files));
+    for (const h of chatWanted) {
+      if (!HASH.test(h)) throw new Error(`unsafe restored file hash in head.files: ${h}`);
+    }
     const transcriptWanted: string[] = [];
     for (const h of Object.keys(transcriptMap ?? {})) {
+      if (!HASH.test(h)) throw new Error(`unsafe restored transcript hash: ${h}`);
       if (!chatWanted.has(h) && heldFiles.has(h)) transcriptWanted.push(h);
+    }
+    for (const b of head.batches) {
+      if (!BATCH.test(b)) throw new Error(`unsafe restored batch name in head.batches: ${b}`);
     }
     r.name = head.name;
     r.total = head.batches.length + chatWanted.size + transcriptWanted.length;
@@ -1859,22 +1978,31 @@ export class Copies {
       r.done++;
       this.#changed(TELL_RESTORE_MS);
     }
+    const isSkippableRestoreFile = (e: unknown) =>
+      e instanceof FileSha256Mismatch ||
+      isEnoent(e) ||
+      (e instanceof S3HttpError && e.status === 404) ||
+      (e instanceof Refused && /not kept here/i.test(e.message));
     for (const hash of chatWanted) {
-      await save(join(dir, "files", hash), null, hash);
+      try {
+        await save(join(dir, "files", hash), null, hash);
+      } catch (e) {
+        if (isSkippableRestoreFile(e)) {
+          log.warn("replica", "skipping missing/mismatched restored chat file", { hash, error: (e as Error).message });
+        } else {
+          throw e;
+        }
+      }
       r.done++;
       this.#changed(TELL_RESTORE_MS);
     }
-    // Chat-first fault tolerance: a missing individual transcript chunk does not block chat DB/attachments restore;
+    // Chat-first fault tolerance: a missing or mismatched individual transcript chunk does not block chat DB/attachments restore;
     // takeBack records it in `missing`.
     for (const hash of transcriptWanted) {
       try {
         await save(join(dir, "files", hash), null, hash);
       } catch (e) {
-        const missingChunk =
-          isEnoent(e) ||
-          (e instanceof S3HttpError && e.status === 404) ||
-          (e instanceof Refused && /not kept here/i.test(e.message));
-        if (!missingChunk) throw e;
+        if (!isSkippableRestoreFile(e)) throw e;
       }
       r.done++;
       this.#changed(TELL_RESTORE_MS);

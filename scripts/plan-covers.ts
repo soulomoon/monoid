@@ -27,10 +27,10 @@ const parts: Part[] = [
   // cloud's worker (cloud/wrangler.jsonc `main`)
   { name: "cloud's api", entries: ["cloud/src/index.ts"], keys: ["api"] },
   { name: "the station", entries: stationEntries, keys: ["station"] },
-  // the core the beta apps carry (apps/mbui/scripts/core.sh: its entry and aliases)
+  // the core the beta apps carry (pion/app/scripts/core.sh: its entry and aliases)
   {
     name: "the beta apps' core",
-    entries: ["apps/mbui/core/hermes.ts"],
+    entries: ["client/hermes-host/core/hermes.ts"],
     keys: ["android_beta", "mac_beta", "win_beta"],
     alias: { "@core": resolve(root, "client/core-ts/src"), "@ember": root },
     conditions: ["hermes"],
@@ -86,7 +86,7 @@ for (const line of out.trim().split("\n")) {
 // The agents' rules are built into none of them, and deploy nothing wherever they lie (plan.sh `decide`).
 const rules = execFileSync("git", ["ls-files", "AGENTS.md", "CLAUDE.md", "*/AGENTS.md", "*/CLAUDE.md"], { cwd: root, encoding: "utf8" }).trim().split("\n");
 const all = `PLAN_SOURCE=1; . scripts/plan.sh; range=
-while IFS= read -r changed; do decide; echo "$changed parts=\${static[*]-} api=$api relay=$relay station=$station android_beta=$android_beta mac_beta=$mac_beta win_beta=$win_beta windows_natives=$windows_natives mbui=$mbui check_mac=$check_mac"; done`;
+while IFS= read -r changed; do decide; echo "$changed parts=\${static[*]-} api=$api relay=$relay station=$station android_beta=$android_beta mac_beta=$mac_beta win_beta=$win_beta windows_natives=$windows_natives check_mac=$check_mac"; done`;
 for (const line of execFileSync("bash", ["-c", all], { cwd: root, input: rules.join("\n") + "\n", encoding: "utf8" }).trim().split("\n")) {
   const [file, ...said] = line.split(" ");
   const does = said.filter((s) => s.endsWith("=true") || (s.startsWith("parts=") && s !== "parts="));

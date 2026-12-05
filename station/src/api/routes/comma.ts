@@ -16,9 +16,18 @@ type Json = any;
 export const commaEntry: EntryEdit = (given, had) => {
   if (!isObject(given) && had === null) return null;
   const c: Json = { ...(had ?? {}) };
+  let replaced = false;
   for (const key of ["server", "token"]) {
     const [, value] = field(given, key);
-    if (value !== null) c[key] = value;
+    if (value !== null) {
+      if (c[key] !== value) replaced = true;
+      c[key] = value;
+    }
+  }
+  if (replaced) {
+    delete c.product;
+    delete c.tenantName;
+    delete c.groupName;
   }
   return c;
 };

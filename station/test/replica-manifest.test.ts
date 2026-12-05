@@ -3,6 +3,7 @@
 // FolderPlace closure validation, S3Place manifest protection & `hasUnverifiedHead`,
 // `handOver`/`holdsAllLogical` partial rejection & logical equivalence, `restore`, manifest GC,
 // and `Known` manifest cache without skipping chat attachment `oldFiles` or pending `drop()` pages.
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -10,7 +11,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { direct } from "../src/drive/fs.ts";
 import { Copies, tell } from "../src/replica/copies.ts";
 import { type Head, VERSION, asHead } from "../src/replica/format.ts";
@@ -40,8 +41,8 @@ import { testClock } from "./hub-fakes.ts";
 
 const sid = (ch: string) => ch.repeat(64);
 
-const binary = mbReaderBinary();
-const skipMb = binary === null ? "the MoonBit program is not built here" : false;
+const binary = pionBinary();
+const skipMb = binary === null ? "the reader is not built here" : false;
 const closing: (() => Promise<void> | void)[] = [];
 after(async () => {
   for (const fn of closing.splice(0)) await fn();
@@ -440,12 +441,12 @@ test("5. S3Place reads transcriptManifest head, protects root+leaves+chunks in h
 
 test("6. handOver / holdsAll / holdsAllLogical reject partial for full and accept inline vs manifest logical equivalence", async () => {
   const origin = sid("a");
-  const c1 = hex64("1a", "1");
-  const c2 = hex64("2b", "2");
-  const fChat = hex64("3c", "3");
+  const c1 = sha256("c1");
+  const c2 = sha256("c2");
+  const fChat = sha256("chat");
   const enc = encodeTranscriptManifest({ [c1]: 11, [c2]: 22 });
-  const leaf1 = enc.buckets["1a"]!;
-  const leaf2 = enc.buckets["2b"]!;
+  const leaf1 = enc.buckets[c1.slice(0, 2)]!;
+  const leaf2 = enc.buckets[c2.slice(0, 2)]!;
 
   const fullInline = makeHead({ origin, files: { [fChat]: 5 }, transcriptFiles: { [c1]: 11, [c2]: 22 } });
   const partialHeadObj = makeHead({ origin, files: { [fChat]: 5 }, transcriptFiles: { [c1]: 11 }, partial: true });
@@ -1018,7 +1019,7 @@ test("14. R1: handOver and holdsAll/holdsAllLogical verify actual on-disk Holdin
   const gen = "100-aaaaaaaa";
   const b1 = "0000000001-0000000001-11111111.ndjson.zst";
   const b2 = "0000000002-0000000002-22222222.ndjson.zst";
-  const c1 = hex64("11", "1");
+  const c1 = sha256("c1");
   const enc = encodeTranscriptManifest({ [c1]: 10 });
 
   await fromPlace.put(HOME, origin, gen, "batch", b1, Buffer.from("b1"));
@@ -1325,9 +1326,9 @@ test("19. R2: same-to conflicting full heads do not overwrite destination + dual
   const origin = sid("a");
   const gen = "100-aaaaaaaa";
   const batch = "0000000001-0000000001-11111111.ndjson.zst";
-  const cMine = hex64("11", "1");
-  const cTheirs = hex64("22", "2");
-  const cInline = hex64("33", "3");
+  const cMine = sha256("mine");
+  const cTheirs = sha256("theirs");
+  const cInline = sha256("inline");
 
   // 19a. Conflicting full heads at same `to=2` (each has a unique chunk) -> handOver must NOT overwrite destination and returns false
   const fromA = new FolderPlace(dataDir("d72a-r2-conflict-from"));
@@ -1640,9 +1641,9 @@ test("25. R4: same-to partial <-> full bidirectional superset check rejects conf
   const origin = sid("a");
   const gen = "100-aaaaaaaa";
   const batch = "0000000001-0000000001-11111111.ndjson.zst";
-  const cCommon = hex64("11", "1");
-  const cUniquePartial = hex64("22", "2");
-  const cUniqueFull = hex64("33", "3");
+  const cCommon = sha256("cm");
+  const cUniquePartial = sha256("up");
+  const cUniqueFull = sha256("uf");
 
   // 25a. Source partial (has cUniquePartial) -> destination full (lacks cUniquePartial): MUST return false & preserve source!
   const fromPartial = new FolderPlace(dataDir("d72a-r4-p2f-from"));
@@ -1756,9 +1757,9 @@ test("26. R6: FolderPlace.put('head') fails closed on stat/readAll/corrupt exist
   const origin = sid("a");
   const gen = "100-aaaaaaaa";
   const batch = "0000000001-0000000001-11111111.ndjson.zst";
-  const cCommon = hex64("11", "1");
-  const cUniquePartial = hex64("22", "2");
-  const cUniqueFull = hex64("33", "3");
+  const cCommon = sha256("cm");
+  const cUniquePartial = sha256("up");
+  const cUniqueFull = sha256("uf");
 
   // 26a. Existing head on disk, cold-cache FolderPlace: stat EIO, readAll EIO, and corrupted head.json MUST reject put('head') and preserve original bytes!
   const rootA = dataDir("d72a-r6-failclosed");
@@ -2069,9 +2070,9 @@ test("27. R7: warm-cached FolderPlace.put('head') re-verifies existing manifest 
   };
   const s3Toggle1 = new S3Place(toggleTarget);
   const genOld = "090-aaaaaaaa";
-  const fChat = hex64("aa", "a");
-  const cOldGenTr = hex64("bb", "b");
-  const cCurOnlyTr = hex64("cc", "c");
+  const fChat = sha256("chat");
+  const cOldGenTr = sha256("old");
+  const cCurOnlyTr = sha256("cur");
   await s3Toggle1.put(HOME, origin, genOld, "batch", batch, Buffer.from("b"));
   await s3Toggle1.putFile(HOME, origin, cOldGenTr, Buffer.from("old"));
   const oldGenHead = makeHead({ origin, gen: genOld, batches: [batch], transcriptFiles: { [cOldGenTr]: 3 }, to: 1, made: 1000 });
@@ -2208,4 +2209,47 @@ test("27. R7: warm-cached FolderPlace.put('head') re-verifies existing manifest 
     Buffer.from("do"),
     "generic S3Place.drop() without allowCurrentGenTranscripts still protects live manifest chunk cDstOnly",
   );
+});
+
+test("Copies tells its export no transcripts are wanted until an S3 target wants them, then packs them", async () => {
+  const s = makeTranscriptStation("no-tr-wanted");
+  const mock = new MiniS3Server();
+  await mock.start();
+  closing.push(() => mock.stop());
+  const origin = sid("a");
+  const fibers = new Fibers("no-tr-wanted");
+  closing.push(() => fibers.close());
+  const runner = new InlineRunner({ db: s.db, replica: join(s.data, "replica"), dataDir: s.data, origin, now: () => 1_700_000_000_000, chunkBytes: 1024 });
+  closing.push(() => runner.close());
+  let s3: NormalizedS3Target[] = [];
+  const copies = new Copies({
+    data: s.data,
+    here: () => origin,
+    places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "src" }] }),
+    roster: () => [{ id: origin, name: "src" }],
+    ask: async () => { throw new Error("unused"); },
+    runner,
+    fibers,
+    restart: async () => null,
+    changed: () => {},
+    backup: () => ({ mode: "manual", stations: [], acceptOthers: true, s3 }),
+  });
+  closing.push(() => copies.close());
+  const ownTf = () => {
+    const state = new DatabaseSync(join(s.data, "replica", "export.db"), { readOnly: true });
+    try {
+      return (state.prepare("SELECT count(*) AS n FROM transcript_files").get() as { n: number }).n;
+    } finally {
+      state.close();
+    }
+  };
+  await copies.placesChanged();
+  await copies.settle();
+  assert.equal(ownTf(), 0, "no transcript packed while no place wants them");
+  s3 = [{ ...mock.target("44".repeat(32), true), id: "s3-tr", name: "tr", prefix: "tr" }];
+  copies.configChanged();
+  await copies.settle();
+  assert.ok(ownTf() > 0, "packed once an S3 target wants them");
+  const held = await new S3Place(s3[0]!).held(HOME, origin);
+  assert.ok(held.files.length > 0, "and sent to it");
 });

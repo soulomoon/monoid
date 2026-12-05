@@ -1,0 +1,450 @@
+import "base_codec"
+import "host_connects"
+import "sql_db"
+import "station_drivers"
+import "station_sessions"
+
+import "station_sys"
+
+fn station_environment() -> Array[(String,String)] {
+  let entries : Array[(String,String)] = []
+  for entry in station_sys::env_all() {
+    let split = entry.index_of("=")
+    if split > 0 { entries.push((entry.slice(0,split),entry.slice(split+1,entry.length()))) }
+  }
+  entries
+}
+
+fn disk_json(w : World, path : String) -> Result[base_codec::Json,String] {
+  let text = match fs_read(w,path) { Ok(t) => t; Err(_) => return Err("cannot read station configuration") }
+  match base_codec::json_parse(text) { Ok(j) => Ok(j); Err(_) => Err("invalid station configuration") }
+}
+
+fn prop(j : base_codec::Json, name : String) -> base_codec::Json {
+  base_codec::json_get(j,name).unwrap_or(base_codec::json_null())
+}
+
+fn string_items(j : base_codec::Json) -> Array[String] {
+  let names : Array[String] = []
+  match j { Arr(items) => { for item in items { match item { Str(v) => names.push(v); _ => () } } }; _ => () }
+  names
+}
+
+fn has_name(names : Array[String], name : String) -> Bool {
+  for item in names { if item == name { return true } }
+  false
+}
+
+fn runner_binary(w : World, assets : String) -> Option[String] {
+  match env_get(w,"STILLFAIL_RUNNER") { Some(path) if path!="" => return Some(path); _ => () }
+  if fs_exists(w,assets+"/stillfail-runner") { return Some(assets+"/stillfail-runner") }
+  let exe = station_sys::readlink("/proc/self/exe").unwrap_or("")
+  if !exe.starts_with("/") { return None }
+  let parts = exe.split("/")
+  let sibling = exe.slice(0,exe.length()-parts[parts.length()-1].length())+"stillfail-runner"
+  if fs_exists(w,sibling) { Some(sibling) } else { None }
+}
+
+fn optional(s : String) -> Option[String] { if s == "" { None } else { Some(s) } }
+
+// The model a session's turn asks of its runtime: the chat's, else (Antigravity CLI: agy.ts `options.model ??
+// profileModel`) its profile's.
+fn asked_model(w : World, data : String, row : Map[String,base_codec::Json]) -> String {
+  let own = text_column(row,"model")
+  if own != "" || text_column(row,"runtime") != "agy" { return own }
+  match profile_config(w,data,text_column(row,"profile"),"agy") { Ok(p) => p.model.unwrap_or(""); Err(_) => "" }
+}
+
+fn profile_config(w : World, data : String, id : String, runtime : String) -> Result[station_drivers::Profile,String] {
+  let cfg = disk_json(w,data + "/config.json")?
+  parse_profile_config(cfg,data,id,runtime)
+}
+
+fn parse_profile_config(cfg : base_codec::Json, data : String, id : String, runtime : String) -> Result[station_drivers::Profile,String] {
+  let entries = match prop(cfg,"profiles") {
+    Arr(a) => a
+    _ => {
+      if id == "default" {
+        return Ok(station_drivers::Profile::default("default",station_drivers::runtime_kind_from_str(runtime),data + "/profiles/default"))
+      }
+      return Err("missing station profiles")
+    }
+  }
+  for j in entries {
+    if field(j,"id") != id { continue }
+    if field(j,"runtime") != runtime && !has_name(string_items(prop(j,"runtimes")),runtime) { return Err("session profile has a different runtime") }
+    match prop(j,"enabled") { Bool(false) => return Err("session profile disabled"); _ => () }
+    // (a borrowed copy runs on the login its host lends each process: borrow.pion)
+    let access = prop(j,"access")
+    let home = field(j,"home")
+    if home == "" { return Err("session profile has no home") }
+    let dir = if home.starts_with("/") { home } else { data + "/" + home }
+    let base = station_drivers::Profile::default(id,station_drivers::runtime_kind_from_str(runtime),dir)
+    let env : Array[(String,String)] = []
+    match prop(j,"env") {
+      Obj(entries) => { for pair in entries { let (key,value) = pair; match value { Str(s) => env.push((key,s)); _ => return Err("invalid profile environment") } } }
+      _ => ()
+    }
+    let withheld : Array[String] = []
+    match prop(j,"withheld") {
+      Arr(ws) => { for value in ws { match value { Str(name) => withheld.push(name); _ => return Err("invalid withheld workspace") } } }
+      Null => ()
+      _ => return Err("invalid withheld workspaces")
+    }
+    let cap = match prop(j,"maxConcurrentSessions") { Num(n,_) if n>=0.0 => Some(n.to_int()); _ => None }
+    let share = prop(j,"share")
+    return Ok(station_drivers::Profile::{..base,models:string_items(prop(j,"models")),disabled_models:string_items(prop(j,"disabledModels")),max_concurrent_sessions:cap,machine:prop(j,"machine") is Bool(true),borrowed:prop(share,"borrowed") is Bool(true),share_workspaces:string_items(prop(share,"workspaces")),withheld:withheld,claude_artifacts:!(prop(j,"claudeArtifacts") is Bool(false)),access_kind:station_drivers::access_kind_from_str(field(access,"kind")),access_key:field(access,"key"),access_provider:optional(field(access,"provider")),access_endpoint:optional(field(access,"endpoint")),access_protocol:optional(field(access,"protocol")),model:optional(field(j,"model")),env:env})
+  }
+  Err("unknown session profile")
+}
+
+fn claude_token(w : World, profile : station_drivers::Profile) -> Result[Option[String],String] {
+  if !station_drivers::access_kind_eq(profile.access_kind,station_drivers::AccessKind::Subscription) { return Ok(None) }
+  let path = profile.home + "/.credentials.json"
+  if !fs_exists(w,path) { return Ok(None) }
+  let login = prop(disk_json(w,path)?,"claudeAiOauth")
+  if field(login,"refreshToken") == "" { return setup_access(w,login) }
+  if !(prop(login,"expiresAt") is Num(n,_) && n > clock_now_ms(w).to_double()) { return Err("session credential expired") }
+  match optional(field(login,"accessToken")) { Some(token) => Ok(Some(token)); None => Err("missing session credential") }
+}
+
+fn setup_token(w : World, home : String) -> Result[Option[String],String] {
+  let path = home + "/.credentials.json"
+  if !fs_exists(w,path) { return Ok(None) }
+  let login = prop(disk_json(w,path)?,"claudeAiOauth")
+  if field(login,"refreshToken") != "" { return Ok(None) }
+  setup_access(w,login)
+}
+
+fn setup_access(w : World,login : base_codec::Json) -> Result[Option[String],String] {
+  match prop(login,"scopes") {
+    Arr(scopes) => {
+      let mut inference = false
+      for item in scopes { match item { Str(s) if s == "user:profile" => return Ok(None); Str(s) if s == "user:inference" => inference = true; _ => () } }
+      if !inference { return Ok(None) }
+    }
+    _ => return Ok(None)
+  }
+  match prop(login,"expiresAt") { Num(n,_) if n > clock_now_ms(w).to_double() => (); _ => return Err("session credential expired") }
+  match optional(field(login,"accessToken")) { Some(token) => Ok(Some(token)); None => Err("missing session credential") }
+}
+
+fn program_on_path(w : World, prog : String) -> Bool {
+  if prog == "" { return false }
+  if prog.contains("/") { return fs_exists(w, prog) }
+  let path = env_get(w, "PATH").unwrap_or("")
+  for dir in path.split(":") {
+    if dir != "" && fs_exists(w, dir + "/" + prog) { return true }
+  }
+  false
+}
+
+fn missing_runtime_error(runtime : String, prog : String) -> String {
+  let label = match runtime {
+    "claude" => "Claude Code"
+    "codex" => "Codex"
+    "agy" => "Antigravity"
+    "dsh" => "DeepSeek Harness"
+    "cursor" => "Cursor"
+    "copilot" => "GitHub Copilot"
+    "pi" => "Pi"
+    "grok" => "Grok Build"
+    "devin" => "Devin"
+    "hermes" => "Hermes Agent"
+    "kiro" => "Kiro"
+    _ => prog
+  }
+  "⚠️ 无法启动 agent：此 station 尚未安装 " + label
+}
+
+fn profile_allowed_in(raw : base_codec::Json, prof : station_drivers::Profile, ws : Option[String], home : Option[String]) -> Bool {
+  let at = match ws { Some(v) if v != "" => Some(v); _ => home }
+  match at {
+    None => true
+    Some(a) => {
+      let share = prop(raw, "share")
+      if prop(share, "borrowed") is Bool(true) {
+        match prop(share, "workspaces") {
+          Arr(_) => has_name(string_items(prop(share, "workspaces")), a)
+          _ => true
+        }
+      } else {
+        !has_name(prof.withheld, a)
+      }
+    }
+  }
+}
+
+fn profile_entry_json(w : World, data : String, id : String) -> base_codec::Json {
+  match disk_json(w, data + "/config.json") {
+    Ok(cfg) => match prop(cfg, "profiles") {
+      Arr(entries) => {
+        for j in entries { if field(j, "id") == id { return j } }
+        base_codec::json_null()
+      }
+      _ => base_codec::json_null()
+    }
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn plan(w : World, db : sql_db::Db, data : String, assets : String, port : Int, site : String, row : Map[String,base_codec::Json], lent : Option[String]) -> Result[(station_drivers::DriverLaunchSpec,String,String),String] {
+  let runtime = text_column(row,"runtime")
+  let profile_id = text_column(row,"profile")
+  let profile = profile_config(w,data,profile_id,runtime)?
+  let raw_profile = profile_entry_json(w,data,profile_id)
+  let home = home_workspace(w,data)
+  if !session_member(w,data,optional(text_column(row,"ws"))) { return Err("station is not a member of the session workspace") }
+  if !profile_allowed_in(raw_profile,profile,optional(text_column(row,"ws")),home) || !borrowed_serves(w,data,profile.id,optional(text_column(row,"ws")),home) { return Err("profile unavailable in this workspace") }
+  let kind = match profile.runtime { Some(k) => k; None => return Err("unknown agent runtime") }
+  let external = if lent.is_some() { lent } else if runtime == "claude" { claude_token(w,profile)? } else { None }
+  let cwd = resolve_session_cwd(db,data,row,home)?
+  let skey = text_column(row,"key")
+  let opts = station_drivers::OpenOptions::new(skey,profile,cwd,"http://127.0.0.1:"+port.to_string()+"/mcp",text_column(row,"token"),env_get(w,"HOME").unwrap_or(""),fn(p : String) -> Bool { fs_exists(w,p) },fn() -> String { new_id(w) })
+  let instructions = launch_instructions(w, db, data, row, cwd, home, site)?
+  let fast = match row.get("fast") { Some(Num(n,_)) => Some(n != 0.0); _ => None }
+  // (its workspace's skills, linked where the runtime reads them: none for a session opened in a folder of its own,
+  // actor.ts `openOptions`)
+  let skills = if text_column(row,"cwd") != "" { None } else { match station_sessions::workspace_skills_dir(agent_root(w,data)?,optional(text_column(row,"ws")),home) { Ok(d) => Some(d); Err(_) => None } }
+  if runtime=="agy" { install_agy_hook(w,assets,profile.home)? }
+  if instructions != "" && runtime == "claude" {
+    let inst_path = station_drivers::claude_instructions_file_path(profile.home, skey, "/")
+    let _ = station_sys::mkdir_p(profile.home + "/stillfail")
+    if !station_sys::write_file_atomic(inst_path, instructions.to_bytes()) {
+      return Err("cannot write claude instructions file")
+    }
+  }
+  let node_exec = match env_get(w, "STILLFAIL_NODE") { Some(p) if p.trim() != "" => p.trim(); _ => "node" }
+  let sdk_dir = match runtime {
+    "cursor" => find_cursor_sdk(w, data)
+    "copilot" => find_copilot_sdk(w, data)
+    _ => None
+  }
+  let ckey = if runtime == "cursor" { read_cursor_key(profile.home) } else { None }
+  let ctok = if runtime == "copilot" { read_copilot_token(profile) } else { None }
+  let raw_resume = optional(text_column(row,"runtime_session_id"))
+  let resume_opt = match (runtime, raw_resume) {
+    ("dsh", Some(sid)) => if dsh_session_dir_exists(profile.home, sid) { Some(sid) } else { None }
+    ("cursor", Some(sid)) => if cursor_session_exists(w, profile.home, sid) { Some(sid) } else { None }
+    ("copilot", Some(sid)) => if copilot_session_exists(w, profile.home, sid) { Some(sid) } else { None }
+    ("pi", Some(sid)) => if pi_session_exists(w, profile.home, sid) { Some(sid) } else { None }
+    ("devin", Some(sid)) | ("hermes", Some(sid)) | ("kiro", Some(sid)) => if kept_exists(profile.home, runtime, sid) { Some(sid) } else { None }
+    ("grok", Some(sid)) => if grok_session_dir(profile.home, sid).is_some() { Some(sid) } else { None }
+    (_, r) => r
+  }
+  let spec = build_planned_launch_spec(
+    kind,
+    opts,
+    data,
+    profile,
+    row,
+    instructions,
+    skills,
+    assets,
+    agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null())),
+    node_exec,
+    sdk_dir,
+    ckey,
+    ctok,
+    fast,
+    resume_opt,
+    external,
+    session_git_identity(data, db, row, home),
+  )?
+  if !program_on_path(w, spec.program) { return Err(missing_runtime_error(runtime, spec.program)) }
+  match kind {
+    station_drivers::RuntimeKind::Dsh => dsh_prepare_launch(profile.home, skey, spec)?
+    station_drivers::RuntimeKind::Cursor => cursor_prepare_launch(profile.home, skey, instructions, skills)?
+    station_drivers::RuntimeKind::Copilot => copilot_prepare_launch(profile.home)?
+    station_drivers::RuntimeKind::Pi => pi_prepare_launch(profile.home, skey, instructions)?
+    station_drivers::RuntimeKind::Devin | station_drivers::RuntimeKind::Hermes | station_drivers::RuntimeKind::Kiro | station_drivers::RuntimeKind::Grok => acp_prepare_launch(kind, profile, spec, skey, instructions, skills)?
+    _ => ()
+  }
+  Ok((spec,profile.home,instructions))
+}
+
+fn build_planned_launch_spec(
+  kind : station_drivers::RuntimeKind,
+  opts : station_drivers::OpenOptions,
+  data : String,
+  profile : station_drivers::Profile,
+  row : Map[String, base_codec::Json],
+  instructions : String,
+  skills : Option[String],
+  assets : String,
+  agent_env : Array[(String, String)],
+  node_exec : String,
+  sdk_dir : Option[String],
+  ckey : Option[String],
+  ctok : Option[String],
+  fast : Option[Bool],
+  resume_opt : Option[String],
+  external : Option[String],
+  git_identity : Option[station_drivers::SessionGitIdentity],
+) -> Result[station_drivers::DriverLaunchSpec, String] {
+  let launch_model = match optional(text_column(row, "model")) {
+    Some(m) => Some(m)
+    None => profile.model
+  }
+  let launch_sees_images = match launch_model {
+    Some(m) => catalog_sees_images_for(data, m)
+    None => None
+  }
+  station_drivers::build_driver_launch(
+    kind,
+    station_drivers::OpenOptions::{
+      ..opts,
+      instructions: instructions,
+      skills: skills,
+      os_name: station_sys::os_name(),
+      assets_dir: assets,
+      data_dir: data,
+      station_env: station_environment(),
+      agent_env: agent_env,
+      node_exec: node_exec,
+      sdk_dir: sdk_dir,
+      cursor_key: ckey,
+      copilot_token: ctok,
+      model: optional(text_column(row, "model")),
+      effort: optional(text_column(row, "effort")),
+      fast: fast,
+      speed: optional(text_column(row, "speed")),
+      resume: resume_opt,
+      hermes_header_line: hermes_header(profile.home, text_column(row, "runtime"), resume_opt),
+      external_token: external,
+      model_sees_images: launch_sees_images,
+      git_identity: git_identity,
+    },
+  )
+}
+
+// A session continued from a terminal keeps its original prompt until its context is cleared (actor.ts).
+fn launch_instructions(w : World, db : sql_db::Db, data : String, row : Map[String, base_codec::Json], cwd : String, home : Option[String], site : String) -> Result[String, String] {
+  let key = text_column(row, "key")
+  let channel = if key.starts_with("channel:") {
+    db.first("SELECT outbound_mode, system_instructions FROM cloud_channel_sessions WHERE chat_key=? LIMIT 1", [base_codec::json_str(key)]).unwrap_or(None)
+  } else { None }
+  let extra = match channel { Some(r) => text_column(r, "system_instructions").trim(); None => "" }
+  let isolated = match channel { Some(r) => text_column(r, "outbound_mode") == "mcp_only"; None => false }
+  let project = optional(text_column(row, "cwd"))
+  if !isolated && project.is_some() && !terminal_context_cleared(db, row) { return Ok(extra) }
+  let own_name = match disk_json(w, data + "/mesh/cloud.json") {
+    Ok(c) => { let n = field(c, "name").trim(); if n != "" { n } else { station_sys::hostname() } }
+    Err(_) => station_sys::hostname()
+  }
+  let repos = data + "/repos"
+  let room = if project.is_none() { cwd } else { text_column(row, "workspace") }
+  if isolated {
+    let rules = station_drivers::isolated_session_instructions(room, repos, own_name, station_sys::os_name())
+    return Ok(if extra == "" { rules } else { rules + "\n\n" + extra })
+  }
+  let workspace = optional(text_column(row, "ws"))
+  let agent = station_sessions::workspace_agent_home_path(agent_root(w, data)?, workspace, home)?
+  let mem_path = agent + "/MEMORY.md"
+  let raw = match station_sys::read_file_strict(mem_path) { Ok(b) => b.to_string(); Err(_) => "" }
+  let comma = match host_connects::comma_memory_by_session(data + "/comma-tasks.json", key) { Some(cm) => Some(cm.content); None => None }
+  let person = if comma.is_some() { "" } else { session_person(db, row) }
+  let machine = launch_memory_entry(agent, "skills/machines", station_drivers::station_tag(own_name))
+  let personal = launch_memory_entry(agent, "skills/people", station_drivers::person_tag(person))
+  let memory = station_drivers::read_memory(mem_path, raw, launch_skills_beside(agent), own_name, machine, person, personal, "/")
+  let instructions = station_drivers::session_instructions(room, project, repos, mem_path, memory, site, own_name, true, true, person, comma_memory=comma)
+  let preset = if project.is_none() {
+    match station_sys::read_file_strict(cwd + "/.stillfail-preset.json") { Ok(b) => preset_copy_instructions(b.to_string()); Err(_) => "" }
+  } else { "" }
+  Ok(instructions + preset + (if extra == "" { "" } else { "\n\n" + extra }))
+}
+
+// Whom a session works for (actor.ts `personOf`): its starter's email, a platform starter's as the station knows it.
+fn session_person(db : sql_db::Db, row : Map[String, base_codec::Json]) -> String {
+  let creator = text_column(row, "created_by").trim()
+  if !creator.starts_with("slack:") { return creator }
+  match db.first("SELECT email_lower FROM session_creators WHERE session_key=? LIMIT 1", [sql_db::row_val(row, "key")]) {
+    Ok(Some(r)) => text_column(r, "email_lower")
+    _ => ""
+  }
+}
+
+// The Git commit identity the session's member set for its workspace (ops/git-identity.ts
+// `resolveSessionGitIdentity`), told its runtime's processes through GIT_CONFIG_* (the drivers' `apply_git_identity_env`).
+fn session_git_identity(data : String, db : sql_db::Db, row : Map[String, base_codec::Json], home : Option[String]) -> Option[station_drivers::SessionGitIdentity] {
+  let ws = match optional(text_column(row, "ws")) { Some(w) => Some(w); None => home }
+  let raw = match station_sys::read_file_strict(git_identities_path(data)) { Ok(b) => b.to_string(); Err(_) => return None }
+  station_drivers::resolve_session_git_identity_from_json(raw, ws, optional(session_person(db, row)))
+}
+
+// actor.ts openAgent checks the kept runtime history when the current runtime ID was cleared.
+fn terminal_context_cleared(db : sql_db::Db, row : Map[String, base_codec::Json]) -> Bool {
+  if text_column(row, "runtime_session_id") != "" { return false }
+  match db.first("SELECT 1 FROM runtime_sessions WHERE session_key=? LIMIT 1", [sql_db::row_val(row, "key")]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn launch_site_instructions(get_env : (String) -> Option[String]) -> String {
+  let path = get_env("STILLFAIL_SITE_INSTRUCTIONS").unwrap_or("")
+  if path == "" { return "" }
+  // Deployment configuration may name a symlink to the site instructions.
+  match station_sys::read_file_strict(station_sys::realpath(path).unwrap_or(path)) {
+    Ok(b) => station_drivers::read_site_instructions(b.to_string())
+    Err(_) => ""
+  }
+}
+
+fn launch_skills_beside(agent : String) -> Array[(String, String)] {
+  let skills : Array[(String, String)] = []
+  let names = station_sys::read_dir(agent + "/skills").unwrap_or([])
+  names.sort()
+  for name in names {
+    let dir = agent + "/skills/" + name
+    if !station_sys::lstat_raw(dir).unwrap_or("").starts_with("dir|") { continue }
+    let rel = "skills/" + name + "/SKILL.md"
+    match station_sys::read_file_strict(agent + "/" + rel) {
+      Ok(bytes) => skills.push((rel, bytes.to_string()))
+      Err(_) => ()
+    }
+  }
+  skills
+}
+
+fn launch_memory_entry(agent : String, dir : String, tag : String) -> Option[station_drivers::MemoryFileEntry] {
+  if tag == "" { return None }
+  let cap = station_drivers::STATION_MEMORY_MAX + station_drivers::MEMORY_READ_SLACK
+  match station_sys::read_public_under_nofollow(agent, dir + "/" + tag + ".md", 0L, cap.to_int64()) {
+    Some((content, size)) => Some(station_drivers::MemoryFileEntry::{ is_regular: true, is_symlink: false, mode: 420, total_bytes: size.to_int(), opened_nofollow: true, content: content })
+    None => None
+  }
+}
+
+fn new_id(_ : World) -> String { fresh_id() }
+
+fn fresh_id() -> String {
+  match station_sys::random_bytes(16) {
+    Ok(raw) if raw.length() == 16 => station_drivers::uuid_v4_from_bytes(raw)
+    _ => ""
+  }
+}
+
+fn full_member(cloud : base_codec::Json, wanted : Option[String]) -> Bool {
+  let home = field(cloud,"workspace")
+  if home=="" || !matches_null(prop(cloud,"removed_at")) { return false }
+  let ws = wanted.unwrap_or(home)
+  if has_name(string_items(prop(cloud,"rig_due")),ws) { return false }
+  if ws==home { return matches_null(prop(cloud,"rig")) }
+  match prop(cloud,"joined") {
+    Arr(members) => { for member in members { if field(member,"workspace")==ws { return matches_null(prop(member,"rig")) } } }
+    _ => ()
+  }
+  false
+}
+
+fn session_member(w : World, data : String, ws : Option[String]) -> Bool {
+  match disk_json(w,data+"/mesh/cloud.json") { Ok(cloud) => full_member(cloud,ws); _ => false }
+}
+
+fn home_workspace(w : World, data : String) -> Option[String] {
+  match disk_json(w,data+"/mesh/cloud.json") {
+    Ok(cloud) if matches_null(prop(cloud,"removed_at")) => optional(field(cloud,"workspace"))
+    _ => None
+  }
+}

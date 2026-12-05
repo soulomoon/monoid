@@ -30,6 +30,7 @@ import { PI_KEY, expandRoute, piRoute, profileEnv, profileModel, type PiRoute } 
 import type { RunnerInfo } from "./runner.ts";
 import { cleanEnv, uuid, type OpenOptions } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -115,7 +116,7 @@ const isFile = (path: string): Promise<boolean> => stat(path).then((s) => s.isFi
 /// The turn as its handled lines leave it. `prompted`: a turn of ours is asked for and has not started yet.
 export type Turn = TurnState & { prompted: boolean };
 
-/// Its live steps as the program keeps them (mb/src/pi `Live::state`).
+/// Its live steps as the program keeps them (stillfail-pion `Live::state`).
 export type PiLiveState = Json;
 
 /// A session as a next station takes it up.
@@ -175,6 +176,7 @@ export class PiDriver extends OwnProcessDriver<PiSession> {
     env.STILLFAIL_PI_SETUP = JSON.stringify(setup);
     env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
     env[MCP_TOKEN_VAR] = options.mcpToken;
+    applyGitIdentityEnv(env, options.gitIdentity);
 
     const session = new PiSession(this, id, { busy: false, prompted: false, aborting: false, closed: false }, null, events);
     session.toolsUrl = options.mcpUrl;
@@ -204,7 +206,7 @@ export class PiDriver extends OwnProcessDriver<PiSession> {
   }
 }
 
-/// A session: what Pi's lines do to its turn and its live steps is the program's to read (mb/src/pi), which gives this
+/// A session: what Pi's lines do to its turn and its live steps is the program's to read (stillfail-pion), which gives this
 /// the answers to its requests and the dialogs its extensions open.
 export class PiSession extends OwnProcessSession<Turn> {
   constructor(driver: PiDriver, sessionId: string, turn: Turn, live: PiLiveState | null, events: Events) {

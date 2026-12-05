@@ -29,6 +29,14 @@ pub let MAX_HTTP_HEAD_BYTES : Int = 65536
 /// Maximum concurrent client connections tracked by `VaultProxy`.
 pub let MAX_PROXY_CONNS : Int = 256
 
+/// Maximum concurrent client connections allowed for a single `ProxyRun` token
+/// so one misbehaving command cannot exhaust the global `MAX_PROXY_CONNS` pool.
+pub let MAX_PROXY_CONNS_PER_RUN : Int = 32
+
+/// Maximum time (ms) a connection may remain in pre-piping read/handshake phases
+/// (`AwaitConnect`, `MitmReadReq`, `UpgradingTls`, `DialingTunnel`, `ConnectingUpstream`, `WritingConnect200*`).
+pub let PROXY_HANDSHAKE_TIMEOUT_MS : Int64 = 30000L
+
 /// MuxToken domain tags for `VaultProxy` async shell calls (zero RC cycles).
 pub let PROXY_MUX_TAG_LISTEN : Int = 9201
 pub let PROXY_MUX_TAG_ACCEPT : Int = 9202
@@ -642,6 +650,8 @@ struct ProxyConn {
   mut phase : ProxyConnPhase
   mut buf : Bytes
   mut upstream_id : Int
+  mut phase_since_ms : Int64
+  mut run_token : Option[String]
 }
 
 /// Local `127.0.0.1` HTTP/HTTPS vault proxy driven by `builders_core::ShellMux`.
@@ -650,11 +660,18 @@ pub struct VaultProxy {
   pub leaf_cache : LeafCache
   pub policy : NonAllowlistedPolicy
   pub mut upstream_ca_pem : Option[String]
+  /// Optional test-only local HTTP upstream port (`STILLFAIL_TEST_PROXY_UPSTREAM`); strictly
+  /// restricted to `.test` hostnames so real production hosts never downgrade off TLS.
+  pub mut test_upstream_port : Int
   /// Optional live grant-active check `(grant_id) -> Bool` evaluated on CONNECT and
   /// immediately before credential injection so archive/revocation takes effect immediately.
   pub mut check_active : Option[(String) -> Bool]
   /// Optional callback `(grant_id, host) -> Unit` invoked when a secret is actually injected.
   pub mut on_use : Option[(String, String) -> Unit]
+  /// Maximum concurrent connections per admitted run token (default `MAX_PROXY_CONNS_PER_RUN`).
+  pub mut max_conns_per_run : Int
+  /// Maximum time (ms) spent in handshake/read phases before `sweep_idle_conns` drops the conn.
+  pub mut handshake_timeout_ms : Int64
   mut listener_id : Int
   mut port : Int
   mut closed : Bool
@@ -692,8 +709,11 @@ pub fn VaultProxy::new_with_seed(
     leaf_cache: LeafCache::new(ca),
     policy: policy,
     upstream_ca_pem: None,
+    test_upstream_port: 0,
     check_active: None,
     on_use: None,
+    max_conns_per_run: MAX_PROXY_CONNS_PER_RUN,
+    handshake_timeout_ms: PROXY_HANDSHAKE_TIMEOUT_MS,
     listener_id: -1,
     port: 0,
     closed: false,
@@ -705,13 +725,61 @@ pub fn VaultProxy::new_with_seed(
 }
 
 fn VaultProxy::is_run_allowed(self : VaultProxy, run : ProxyRun, now_sec : Int64) -> Bool {
-  if run.revoked {
+  if !run.is_allowed(now_sec) {
     return false
   }
   match self.check_active {
     Some(f) => f(run.grant_id)
-    None => run.is_allowed(now_sec)
+    None => true
   }
+}
+
+fn VaultProxy::conns_for_run(self : VaultProxy, token : String) -> Int {
+  let mut count = 0
+  let keys = self.conns.keys()
+  for i in 0..<keys.length() {
+    match self.conns.get(keys[i]) {
+      Some(c) => match c.run_token {
+        Some(t) if t == token => count = count + 1
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  count
+}
+
+/// Drop connections stuck in pre-piping read/handshake phases (`AwaitConnect`, `MitmReadReq`, etc.)
+/// longer than `self.handshake_timeout_ms`.
+pub fn VaultProxy::sweep_idle_conns(
+  self : VaultProxy,
+  mux : builders_core::ShellMux,
+  now_ms : Int64,
+) -> Int {
+  if self.handshake_timeout_ms <= 0L {
+    return 0
+  }
+  let doomed : Array[Int] = []
+  let keys = self.conns.keys()
+  for i in 0..<keys.length() {
+    let cid = keys[i]
+    match self.conns.get(cid) {
+      Some(c) => {
+        let is_handshake = match c.phase {
+          ProxyConnPhase::Piping(_) | ProxyConnPhase::Closing => false
+          _ => true
+        }
+        if is_handshake && now_ms - c.phase_since_ms >= self.handshake_timeout_ms {
+          doomed.push(cid)
+        }
+      }
+      None => ()
+    }
+  }
+  for i in 0..<doomed.length() {
+    self.drop_conn(mux, doomed[i])
+  }
+  doomed.length()
 }
 
 pub fn VaultProxy::port(self : VaultProxy) -> Int {
@@ -720,10 +788,6 @@ pub fn VaultProxy::port(self : VaultProxy) -> Int {
 
 pub fn VaultProxy::is_listening(self : VaultProxy) -> Bool {
   self.listener_id >= 0 && !self.closed
-}
-
-pub fn VaultProxy::active_runs(self : VaultProxy) -> Int {
-  self.runs.length()
 }
 
 pub fn VaultProxy::active_conns(self : VaultProxy) -> Int {
@@ -810,27 +874,6 @@ pub fn VaultProxy::revoke_token(self : VaultProxy, token : String) -> Bool {
     }
     None => false
   }
-}
-
-/// Revoke all admitted runs belonging to `grant_id`.
-pub fn VaultProxy::revoke_grant(self : VaultProxy, grant_id : String) -> Int {
-  let doomed : Array[String] = []
-  let keys = self.runs.keys()
-  for i in 0..<keys.length() {
-    let tok = keys[i]
-    match self.runs.get(tok) {
-      Some(r) => {
-        if r.grant_id == grant_id {
-          doomed.push(tok)
-        }
-      }
-      None => ()
-    }
-  }
-  for i in 0..<doomed.length() {
-    let _ = self.revoke_token(doomed[i])
-  }
-  doomed.length()
 }
 
 /// Constant-time authentication of `Proxy-Authorization: Basic <base64(user:token)>`.
@@ -993,6 +1036,8 @@ fn VaultProxy::arm_read(self : VaultProxy, mux : builders_core::ShellMux, cid : 
 }
 
 /// Handle a `ShellMux` completion event belonging to this `VaultProxy`.
+/// `now_ms`/`now_sec` are wall-clock timestamps (used for leaf cert issuance and grant expiry);
+/// `mono_ms` is the monotonic clock (used for `phase_since_ms` / `sweep_idle_conns`; defaults to `now_ms` when negative).
 pub fn VaultProxy::on_shell_done(
   self : VaultProxy,
   mux : builders_core::ShellMux,
@@ -1000,7 +1045,9 @@ pub fn VaultProxy::on_shell_done(
   done : host_shim::ShellDone,
   now_ms : Int64,
   now_sec : Int64,
+  mono_ms : Int64 = -1L,
 ) -> Bool {
+  let eff_mono = if mono_ms >= 0L { mono_ms } else { now_ms }
   match token {
     builders_core::MuxToken::Tagged(tag, arg, extra) => {
       if tag == PROXY_MUX_TAG_LISTEN {
@@ -1066,6 +1113,8 @@ pub fn VaultProxy::on_shell_done(
                       phase: ProxyConnPhase::AwaitConnect,
                       buf: Bytes::new(0),
                       upstream_id: -1,
+                      phase_since_ms: eff_mono,
+                      run_token: None,
                     },
                   )
                   self.arm_read(mux, cid)
@@ -1093,16 +1142,16 @@ pub fn VaultProxy::on_shell_done(
           self.drop_conn(mux, arg)
           return true
         }
-        self.handle_client_bytes(mux, arg, chunk, now_ms, now_sec)
+        self.handle_client_bytes(mux, arg, chunk, now_ms, now_sec, eff_mono)
         true
       } else if tag == PROXY_MUX_TAG_WRITE_CLIENT {
-        self.handle_write_client_done(mux, arg, extra, done)
+        self.handle_write_client_done(mux, arg, extra, done, eff_mono)
         true
       } else if tag == PROXY_MUX_TAG_DIAL_TUNNEL {
-        self.handle_tunnel_dial_done(mux, arg, done)
+        self.handle_tunnel_dial_done(mux, arg, done, eff_mono)
         true
       } else if tag == PROXY_MUX_TAG_TLS_UPGRADE {
-        self.handle_tls_upgrade_done(mux, arg, done)
+        self.handle_tls_upgrade_done(mux, arg, done, eff_mono)
         true
       } else if tag == PROXY_MUX_TAG_TLS_CONNECT {
         self.handle_tls_connect_done(mux, arg, done, now_sec)
@@ -1158,6 +1207,7 @@ fn VaultProxy::handle_write_client_done(
   cid : Int,
   extra : Int64,
   done : host_shim::ShellDone,
+  mono_ms : Int64,
 ) -> Unit {
   if done.error.length() > 0 || extra == WRITE_CLIENT_CLOSE {
     self.drop_conn(mux, cid)
@@ -1171,6 +1221,7 @@ fn VaultProxy::handle_write_client_done(
     match conn.phase {
       ProxyConnPhase::WritingConnect200Mitm(host, port, run_token, chain_pem, key_pem, tail) => {
         conn.buf = Bytes::new(0)
+        conn.phase_since_ms = mono_ms
         conn.phase = ProxyConnPhase::UpgradingTls(host, port, run_token)
         let pre_read = if tail.length() > 0 { Some(tail) } else { None }
         let _ = mux_call(
@@ -1226,6 +1277,7 @@ fn VaultProxy::handle_client_bytes(
   chunk : Bytes,
   now_ms : Int64,
   now_sec : Int64,
+  mono_ms : Int64,
 ) -> Unit {
   let conn = match self.conns.get(cid) {
     Some(c) => c
@@ -1296,6 +1348,17 @@ fn VaultProxy::handle_client_bytes(
         )
         return
       }
+      // Enforce per-run connection quota so a single command cannot starve the 256-slot global pool.
+      if self.max_conns_per_run > 0 && self.conns_for_run(run_token) >= self.max_conns_per_run {
+        self.reply_and_close(
+          mux,
+          cid,
+          "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ntoo many proxy connections for this run\n",
+        )
+        return
+      }
+      conn.run_token = Some(run_token)
+      conn.phase_since_ms = mono_ms
       if !host_allowed(host, run.hosts) {
         match self.policy {
           NonAllowlistedPolicy::Reject => {
@@ -1401,23 +1464,9 @@ fn VaultProxy::handle_client_bytes(
         }
       }
       conn.buf = Bytes::new(0)
+      conn.phase_since_ms = mono_ms
       conn.phase = ProxyConnPhase::ConnectingUpstream(host, port, run_token, req)
-      let tls_args_fs : Array[(String, base_codec::Json)] = [
-        ("host", base_codec::json_str(host)),
-        ("port", base_codec::json_int(port)),
-        ("sni", base_codec::json_str(host)),
-      ]
-      match self.upstream_ca_pem {
-        Some(ca_pem) if ca_pem.length() > 0 => tls_args_fs.push(("caPem", base_codec::json_str(ca_pem)))
-        _ => ()
-      }
-      let _ = mux_call(
-        mux,
-        builders_core::MuxToken::Tagged(PROXY_MUX_TAG_TLS_CONNECT, cid, 0.to_int64()),
-        "tls.connect",
-        base_codec::json_obj(tls_args_fs),
-        None,
-      )
+      self.dial_upstream(mux, cid, host, port)
     }
     _ => ()
   }
@@ -1428,6 +1477,7 @@ fn VaultProxy::handle_tunnel_dial_done(
   mux : builders_core::ShellMux,
   cid : Int,
   done : host_shim::ShellDone,
+  mono_ms : Int64,
 ) -> Unit {
   let conn = match self.conns.get(cid) {
     Some(c) => c
@@ -1466,6 +1516,7 @@ fn VaultProxy::handle_tunnel_dial_done(
     _ => Bytes::new(0)
   }
   conn.upstream_id = uid
+  conn.phase_since_ms = mono_ms
   conn.phase = ProxyConnPhase::WritingConnect200Tunnel(uid, head_tail)
   // Write 200 FIRST; only pipe after 200 write completes so upstream bytes never race ahead of 200.
   let _ = mux_call(
@@ -1482,6 +1533,7 @@ fn VaultProxy::handle_tls_upgrade_done(
   mux : builders_core::ShellMux,
   cid : Int,
   done : host_shim::ShellDone,
+  now_ms : Int64,
 ) -> Unit {
   let conn = match self.conns.get(cid) {
     Some(c) => c
@@ -1542,6 +1594,8 @@ fn VaultProxy::handle_tls_upgrade_done(
         phase: ProxyConnPhase::MitmReadReq(host, port, run_token),
         buf: Bytes::new(0),
         upstream_id: conn.upstream_id,
+        phase_since_ms: now_ms,
+        run_token: Some(run_token),
       }
       self.conns.set(new_cid, upgraded)
       self.arm_read(mux, new_cid)

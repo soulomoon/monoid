@@ -61,6 +61,16 @@ export class NameBook {
     this.listener = listener;
   }
 
+  /// A person already known without starting a background lookup.
+  cachedPerson(key: string): Person | null {
+    return this.entries.get(key)?.person ?? null;
+  }
+
+  /// A channel's name already known without starting a background lookup (`undefined`: not yet known).
+  cachedChannel(key: string): string | null | undefined {
+    return this.entries.get(key)?.channel;
+  }
+
   /// A person as far as known; one not known, or known but `stale` (given how long ago they were learned), is looked up
   /// (again) in the background.
   person(key: string, fetch: () => Promise<Person | null>, stale: (known: Person, ageMs: number) => boolean = () => false): Person | null {

@@ -92,7 +92,7 @@ test("watched, an edit, a read and an edit made elsewhere wait on no file, and t
       const edited = await config.updateSoon((raw) => (raw.a = 1));
       assert.deepEqual(edited, { kept: true, a: 1 });
       assert.deepEqual(config.raw(), { kept: true, a: 1 });
-      // On disk once it resolves: what reads the file next (the MoonBit readers, another process) reads it.
+      // On disk once it resolves: what reads the file next (the readers, another process) reads it.
       assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { kept: true, a: 1 });
       // Written beside and renamed into place, as `stillfail channel`, the installer and editors write it.
       const there = heard(config, (raw) => raw.b === 2);

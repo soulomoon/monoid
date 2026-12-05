@@ -111,6 +111,11 @@ export class ScreenHub implements Screens {
   watch(listener: (sources: ScreenSource[]) => void): () => void {
     return this.#sources.watch(listener);
   }
+  /// Whether any screen is watched or driven now.
+  viewed(): boolean {
+    for (const views of this.#views.values()) if (views.size > 0) return true;
+    return false;
+  }
   /// A source's title, size or access changed.
   changed() {
     this.#sources.changed();

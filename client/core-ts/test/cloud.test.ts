@@ -15,7 +15,7 @@ import { TRACES, route } from "../src/route.ts";
 import { EXPORT_MS, Kind, RETRY_MAX_MS, Tracer } from "../src/trace.ts";
 import { ofAddress, Workspaces } from "../src/workspace.ts";
 import * as brand from "../src/brand.ts";
-import { cloudError } from "../src/cloud.ts";
+import { cloudError, readCredential, type Credential } from "../src/cloud.ts";
 import { parseJson } from "../src/util.ts";
 
 holdLanguage();
@@ -75,6 +75,17 @@ test("a_credential_is_asked_for_the_device", async () => {
   const r = host.requests[0];
   assert.deepEqual([r.method, r.url], ["POST", "https://stillfail.test/v1/workspaces/ws%201/credential"]);
   assert.deepEqual(parseJson(r.body!), { device: "dev-key" });
+});
+
+test("a_credential_brings_its_relay_token_where_the_cloud_gives_one", async () => {
+  const host = new FakeHost();
+  host.onFetch(() => jsonResponse(200, { credential: "c", issued_at: 1.0, expires_at: 10.0, relay_url: "https://relay", relay_token: "rt", relay_token_expires_at: 20 }));
+  const c = await cloud(host);
+  const credential = await run(c.credential("s", "ws", "dev-key"));
+  assert.deepEqual([credential.relay_token, credential.relay_token_expires_at], ["rt", 20]);
+  // (a cloud from before gives none; one malformed is left out, the credential kept)
+  assert.equal((readCredential({ credential: "c", issued_at: 1, expires_at: 10, relay_url: "r" }) as Credential).relay_token, undefined);
+  assert.equal((readCredential({ credential: "c", issued_at: 1, expires_at: 10, relay_url: "r", relay_token: 5, relay_token_expires_at: 20 }) as Credential).relay_token, undefined);
 });
 
 test("what_the_core_says_names_the_channels_product", () => {

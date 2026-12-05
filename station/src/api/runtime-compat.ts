@@ -59,22 +59,51 @@ function shapeFor(path: string): Ty | undefined {
 }
 
 const EVENTS: Record<string, Ty> = { overview: "Overview", session: "Session" };
-function frame(text: string, supported: Set<string>, supportsServices: boolean): string {
-  const lines = text.split("\n");
-  const event = lines.find(l => l.startsWith("event: "))?.slice(7);
-  const i = lines.findIndex(l => l.startsWith("data: "));
+function overviewPatchView(value: unknown, supported: Set<string>, supportsServices: boolean): unknown {
+  if (!object(value) || !object(value.set)) return value;
+  const set = runtimeView("Overview", value.set, supported, supportsServices);
+  return { ...value, set: set === OMIT ? {} : set };
+}
+function projectPayload(
+  event: string | undefined,
+  rawData: string,
+  named: boolean,
+  supported: Set<string>,
+  supportsServices: boolean,
+): { omitSession: boolean; data: string } {
   const type = event && EVENTS[event];
-  const named = text.includes(IDENTITY);
-  if (i < 0 || (!type && event !== "thread" && !named)) return text;
-  const value = JSON.parse(lines[i]!.slice(6));
-  let view = event === "thread" ? entriesView(value, supported) : type ? runtimeView(type, value, supported, supportsServices) : value;
+  const isOverviewPatch = event === "overview-patch";
+  const value = JSON.parse(rawData);
+  let view =
+    event === "thread" ? entriesView(value, supported)
+    : isOverviewPatch ? overviewPatchView(value, supported, supportsServices)
+    : type ? runtimeView(type, value, supported, supportsServices)
+    : value;
   if (named && view !== OMIT) view = identitiesView(view, supported);
   if (view === OMIT && event === "session") {
-    // Keep the event's id for resumable streams and remove an obsolete cached session.
-    lines[lines.findIndex(l => l.startsWith("event: "))] = "event: session-removed";
-    lines[i] = `data: ${JSON.stringify({ key: value.key })}`;
-  } else lines[i] = `data: ${JSON.stringify(view === OMIT ? null : view)}`;
-  return lines.join("\n");
+    return { omitSession: true, data: JSON.stringify({ key: value.key }) };
+  }
+  return { omitSession: false, data: JSON.stringify(view === OMIT ? null : view) };
+}
+
+function spliceFrame(lines: string[], evIdx: number, dataIdx: number, omitSession: boolean, data: string): string {
+  const out = lines.slice();
+  if (omitSession && evIdx >= 0) out[evIdx] = "event: session-removed";
+  out[dataIdx] = `data: ${data}`;
+  return out.join("\n");
+}
+
+function frame(text: string, supported: Set<string>, supportsServices: boolean): string {
+  const lines = text.split("\n");
+  const evIdx = lines.findIndex(l => l.startsWith("event: "));
+  const event = evIdx >= 0 ? lines[evIdx]!.slice(7) : undefined;
+  const i = lines.findIndex(l => l.startsWith("data: "));
+  const type = event && EVENTS[event];
+  const isOverviewPatch = event === "overview-patch";
+  const named = text.includes(IDENTITY);
+  if (i < 0 || (!type && event !== "thread" && !isOverviewPatch && !named)) return text;
+  const res = projectPayload(event, lines[i]!.slice(6), named, supported, supportsServices);
+  return spliceFrame(lines, evIdx, i, res.omitSession, res.data);
 }
 
 /// The event a frame names (`event: `), read from its head alone: none once its data begins.
@@ -91,30 +120,44 @@ function eventOf(text: string): string | undefined {
 /// Whether `frame` changes a frame at all: the rest (live rates, shared chats, jobs, pings) goes out as it came.
 const projected = (text: string) => {
   const event = eventOf(text);
-  return event === "thread" || (event !== undefined && Object.hasOwn(EVENTS, event)) || text.includes(IDENTITY);
+  return event === "thread" || event === "overview-patch" || (event !== undefined && Object.hasOwn(EVENTS, event)) || text.includes(IDENTITY);
 };
 
 /// What older clients of the same vocabulary are told of one event is the same text: made once for all their streams,
-/// and the same string, so the program carrying them is handed it once (mesh/served.ts `#piece`). Every event went
-/// through `frame` again for each such stream (a JSON parse, the view, a stringify), and a station with dozens of them
-/// spent seconds of its thread on each burst of events (mm2, 0.1.11070). Only frames `frame` changes are kept, the
-/// latest of them within FRAMES_KEPT and FRAME_BYTES_KEPT: a burst tells its streams one after another.
+/// and the same string, so the program carrying them is handed it once (mesh/served.ts `#piece`). Keyed by
+/// `(vocabulary, event, data)` without the `id:` line so identical payloads sent with distinct per-device ids still
+/// share one parse + projection while preserving each frame's own `id:` and `event:` (`lastRaw`/`lastOut` keeps the
+/// exact string reference when `id:` matches too).
 const FRAMES_KEPT = 64;
 const FRAME_BYTES_KEPT = 4 * 1024 * 1024;
-const framed = new Map<string, string>();
+type CachedFrame = { omitSession: boolean; data: string; lastRaw: string; lastOut: string; bytes: number };
+const framed = new Map<string, CachedFrame>();
 let framedBytes = 0;
 function frameOnce(vocabulary: string, text: string, supported: Set<string>, supportsServices: boolean): string {
   if (!projected(text)) return text + "\n\n";
-  const key = `${vocabulary}\0${text}`;
+  const lines = text.split("\n");
+  const dataIdx = lines.findIndex(l => l.startsWith("data: "));
+  if (dataIdx < 0) return text + "\n\n";
+  let evIdx = -1;
+  for (let i = 0; i < dataIdx; i++) if (lines[i]!.startsWith("event: ")) { evIdx = i; break; }
+  const event = evIdx >= 0 ? lines[evIdx]!.slice(7) : undefined;
+  const rawData = lines[dataIdx]!.slice(6);
+  const key = `${vocabulary}\0${event ?? ""}\0${rawData}`;
   const had = framed.get(key);
-  if (had !== undefined) return had;
-  const made = frame(text, supported, supportsServices) + "\n\n";
-  framed.set(key, made);
-  framedBytes += key.length + made.length;
+  if (had !== undefined) {
+    if (had.lastRaw === text) return had.lastOut;
+    return spliceFrame(lines, evIdx, dataIdx, had.omitSession, had.data) + "\n\n";
+  }
+  const named = rawData.includes(IDENTITY);
+  const res = projectPayload(event, rawData, named, supported, supportsServices);
+  const made = spliceFrame(lines, evIdx, dataIdx, res.omitSession, res.data) + "\n\n";
+  const bytes = key.length + res.data.length + text.length + made.length;
+  framed.set(key, { ...res, lastRaw: text, lastOut: made, bytes });
+  framedBytes += bytes;
   while (framed.size > FRAMES_KEPT || (framedBytes > FRAME_BYTES_KEPT && framed.size > 1)) {
-    const [oldKey, oldMade] = framed.entries().next().value!;
+    const [oldKey, oldEntry] = framed.entries().next().value!;
     framed.delete(oldKey);
-    framedBytes -= oldKey.length + oldMade.length;
+    framedBytes -= oldEntry.bytes;
   }
   return made;
 }
@@ -149,7 +192,7 @@ async function* events(body: AsyncIterable<Buffer>, vocabulary: string, supporte
 type Relayed = AsyncIterableIterator<Buffer> & { relay?: (send: (text: string) => void, ended: () => void) => void };
 
 /// The event stream as an older client is told it. Where the stream is carried piece by piece (`relay`: events.ts, the
-/// MoonBit program writing it), each piece goes as it is told, so the program is given one text for every stream told
+/// reader program writing it), each piece goes as it is told, so the program is given one text for every stream told
 /// it alike; ending the stream ends the one it reads.
 function compatStream(inner: Relayed, supported: Set<string>, supportsServices: boolean): Relayed {
   const vocabulary = `${[...supported].sort().join(",")}|${supportsServices ? 1 : 0}`;

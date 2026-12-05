@@ -1,3 +1,4 @@
+import type { HubEventStream } from "../api/events.ts";
 // Members' connections over the mesh (the Rust station's main.rs `serve`, `relay_request`). Wire format, on ALPN
 // `stillfail/admin/1`: the first bidirectional stream
 // carries credentials, one JSON line each, answered with one JSON line (a later line renews); every other stream is
@@ -18,13 +19,16 @@ import { nowSecs } from "../ops/files.ts";
 import type { Accepted } from "../cloud/provider.ts";
 import { type Admitted, managesStation, readOnly, revoked, verifyMemberOf } from "./credential.ts";
 import { foldChain, takeChain } from "./person-sync.ts";
-import { AT_ODDS } from "./person-chains.ts";
+import { AT_ODDS, PersonFull } from "./person-chains.ts";
 import { MarkRefusal, stationMarksOf } from "./station-marks.ts";
 import { WaysRefusal, setRelays, setWay, waysOf as workspaceWaysOf } from "./ways.ts";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { FORK, NOT_GIVEN, meshDir, personChainsOf, seenDevicesOf } from "../cloud/state.ts";
+import { FORK, NOT_GIVEN, deviceKeysOf, meshDir, personChainsOf, seenDevicesOf } from "../cloud/state.ts";
+import { TOFU_MAX_BODY_BYTES } from "../../../shared/tofu-form.ts";
+import { verifyPreRegRecord } from "./device-keys.ts";
 import { hashOf } from "../../../shared/log-keep.ts";
-import { type Entry, LockRefusal, admit, admitPerson, asEntry, endpointProof, fold, lowerRole, personFold } from "../../../shared/lock.ts";
+import { type Entry, LockRefusal, admit, admitPerson, allDeviceEntries, asEntry, deviceEntriesFor, endpointProof, fold, lowerRole, personFold } from "../../../shared/lock.ts";
 import type { Connection, Stream } from "./native.ts";
 import { answerScreen } from "./screens.ts";
 import { pinBrought } from "./moved-pin.ts";
@@ -36,7 +40,7 @@ import { Traces, parseParent, route } from "./traces.ts";
 import { FrameReader, SocketRefused, openSocket, previewTarget, pumpSocket } from "../jobs/preview.ts";
 import { type Admit, door } from "./door.ts";
 import { SLOW_REPLY_BYTES, pathsOf, slowly } from "./reply-watch.ts";
-import { type Answer, type Asked, HOP, Reader, send, writeLine } from "./wire.ts";
+import { type Answer, type Asked, BodyTooLargeError, HOP, Reader, send, writeLine } from "./wire.ts";
 import type { Served } from "./served.ts";
 
 export const ALPN = Buffer.from("stillfail/admin/1");
@@ -158,6 +162,7 @@ export function refusalOf(cloud: Cloud, hello: any, device: string, e: unknown, 
     }
     const out = sub === null ? null : toldOut(cloud, ws, device, hello);
     const left = sub === null ? null : leftOf(cloud, ws, device, hello, sub);
+    if (left?.first && hello?.admitCheck !== true) return { error: "Update the app on this device to request approval for its first trusted app.", code: "lock_station", why: "update" };
     return { error: e.message, code: e.code, lock: lockHead(cloud, ws), ...person, ...(tail.length > 0 ? { entries: tail } : {}), ...(out !== null ? { out } : {}), ...(left !== null ? { left } : {}) };
   }
   const left = leftOutFor(cloud, hello, device, accepted);
@@ -171,8 +176,9 @@ const APPROVERS_MOST = 16;
 /// What a device refused where `ws`'s chain moved is told when the state in force there does not name it (2026-11-14:
 /// such a device was given no logs and read the workspace as waiting for good, nobody to ask): that it is left out, and
 /// whom to ask, the base ids of the app devices that may let it in, `APPROVERS_MOST` at most: its person's own where
-/// the list names them (on the log that binds them: only those put a device of theirs on it), else the owners' and
-/// admins' (they say someone's first device's `member`). Nothing else of the list: a hint the device does not trust,
+/// the list binds them to a person log or names an app device of theirs (only their own devices add to that log or
+/// carry them into one), else the owners' and admins' (they admit a newcomer or a carried unbound member who has no
+/// app device yet). Nothing else of the list: a hint the device does not trust,
 /// dialling them as before a move, the device dialled checking everything itself (client/core-ts/src/views/pair.ts),
 /// so a station that names others only sends it where nobody lets it in. None while the station waits for the root's
 /// log or its `open` (it names nobody, so it cannot tell who is left out), while it is off (nobody is refused for it),
@@ -181,21 +187,39 @@ const APPROVERS_MOST = 16;
 /// none is told to install one rather than ask owners who cannot approve it (client/core-ts/src/views/lock.ts
 /// `needsAppIn`; the owner, 2026-11-13: 「开了安全模式那就需要 app」). It says nothing of the list beyond the asking
 /// device's own person (whom `approvers` names already where they have one); a core from before reads `approvers` alone.
-function leftOf(cloud: Cloud, ws: string | null, device: string, hello: any, sub: string): { approvers: string[]; apps: boolean } | null {
+function leftOf(cloud: Cloud, ws: string | null, device: string, hello: any, sub: string): { approvers: string[]; apps: boolean; first: boolean; v: number } | null {
   if (cloud.chain(ws)?.state?.moved === undefined) return null;
   const locked = cloud.locked(ws);
   if (locked === null || locked.waiting === true || locked.state === null) return null;
   const s = locked.state;
   const proof = lockProof(hello?.lock);
   const ids = [device, ...(proof && endpointProof(ws ?? cloud.home() ?? "", proof.base, device, proof.proof) ? [proof.base] : [])];
-  if (ids.some((id) => s.devices.has(id))) return null;
-  const named = s.members.has(sub);
-  const approvers = [...s.devices.values()]
-    .filter((d) => d.kind === "app" && (named ? d.sub === sub : ["owner", "admin"].includes(s.members.get(d.sub)?.role ?? "")))
-    .map((d) => d.id)
-    .slice(0, APPROVERS_MOST);
-  const apps = [...s.devices.values()].some((d) => d.kind === "app" && d.sub === sub);
-  return { approvers, apps };
+  if (ids.some((id) => deviceEntriesFor(s, id).some((e) => e.device.sub === sub))) return null;
+  const allDevs = allDeviceEntries(s).map((e) => e.device);
+  const apps = allDevs.some((d) => d.kind === "app" && d.sub === sub);
+  const ownOnly = s.members.has(sub) && (s.persons.has(sub) || apps);
+  let approvers: string[];
+  if (ownOnly) {
+    approvers = allDevs.filter((d) => d.kind === "app" && d.sub === sub).map((d) => d.id).slice(0, APPROVERS_MOST);
+  } else {
+    const needOwner = s.members.get(sub)?.role === "owner";
+    const owners: string[] = [];
+    const admins: string[] = [];
+    for (const d of allDevs) {
+      if (d.kind !== "app") continue;
+      const role = s.members.get(d.sub)?.role;
+      if (role === "owner") owners.push(d.id);
+      else if (!needOwner && role === "admin") admins.push(d.id);
+    }
+    if (needOwner) {
+      approvers = owners.slice(0, APPROVERS_MOST);
+    } else {
+      const adminReserve = Math.min(admins.length, Math.floor(APPROVERS_MOST / 2));
+      const ownerSlots = Math.min(owners.length, APPROVERS_MOST - adminReserve);
+      approvers = [...owners.slice(0, ownerSlots), ...admins.slice(0, APPROVERS_MOST - ownerSlots)];
+    }
+  }
+  return { approvers, apps, first: s.members.has(sub) && !ownOnly, v: 2 };
 }
 
 /// How much of what took a device out a refusal tells at most.
@@ -322,7 +346,7 @@ export function movedTooOld(cloud: Cloud, viewer: Admitted["viewer"], build: num
 /// The build under which a core of a release is too old in `workspace` here (`movedTooOld`'s rule), the highest that
 /// applies: MOVED_FROM_BUILD where its chain moved, ROOT_OUT_FROM_BUILD where the state in force has the root's person
 /// out of `~root`, LOGS_ANY_FROM_BUILD where that state is made of more than LOGS_BEFORE logs; null where the chain did
-/// not move. Told the MoonBit program of each connection with its member (served.ts), which refuses its
+/// not move. Told the reader of each connection with its member (served.ts), which refuses its
 /// requests by it as Node's routes are refused by `movedTooOld`.
 export function movedFloor(cloud: Cloud, workspace: string): number | null {
   const ws = joinedOf(cloud, workspace);
@@ -395,7 +419,9 @@ export function lockRoute(cloud: Cloud, method: string, query: [string, string][
     // (`heads`: the logs and bodies a device is given read by their heads first, GET /lock/heads, and only those it
     // lacks asked, POST /lock/given: a core hands over a chain binding more than LOGS_BEFORE logs only once each station
     // it names says it, as those of before keep no more)
-    return [200, { head: lockHead(cloud, ws), entries: cloud.lockAfter(from, ws), ...atHash, takes: ["person"], serves: ["person", "devices", "told", "forks", "bodies", "logs", "builds", "carried", "bind", "rootout", "heads"], builds: deviceBuildsOf(cloud).of(lockDeviceIds(cloud, ws)) }];
+    const head = lockHead(cloud, ws);
+    const reset = head === null ? cloud.lockReset(ws) : null;
+    return [200, { head, entries: cloud.lockAfter(from, ws), ...atHash, ...(reset !== null ? { reset } : {}), takes: ["person"], serves: ["person", "devices", "device-keys", "told", "forks", "bodies", "logs", "builds", "carried", "bind", "rootout", "heads"], builds: deviceBuildsOf(cloud).of(lockDeviceIds(cloud, ws)) }];
   }
   if (method !== "POST") return [405, { error: "GET or POST" }];
   let entries: (Entry | null)[];
@@ -511,7 +537,7 @@ function personTold(cloud: Cloud, ws: string | null, viewer: Admitted["viewer"],
     if (!t.on) return [409, { error: AT_ODDS, head: personHead(t.chain), ...off }];
     return [200, { ...off }];
   } catch (e) {
-    return [409, { error: (e as Error).message }];
+    return [409, { error: (e as Error).message, ...(e instanceof PersonFull ? { code: "person_full" } : {}) }];
   }
 }
 
@@ -549,7 +575,7 @@ export function lockPartRoute(cloud: Cloud, part: string, method: string, body: 
     const chains = personChainsOf(cloud);
     // (with what this station serves of the person's logs and the builds of the app devices on the asker's own log, as
     // seen here: what their core reads before it writes a kind an older station or app refuses, device-builds.ts)
-    if (method === "GET") return [200, { chains: ownChainsOf(cloud, viewer.sub, viewer.workspace).map(([genesis, entries]) => ({ genesis, entries })), serves: ["logs", "builds", "carried", "bind", "rootout"], builds: deviceBuildsOf(cloud).of(personDeviceIds(cloud, viewer.sub)) }];
+    if (method === "GET") return [200, { chains: ownChainsOf(cloud, viewer.sub, viewer.workspace).map(([genesis, entries]) => ({ genesis, entries })), serves: ["logs", "builds", "carried", "bind", "rootout", "device-keys"], builds: deviceBuildsOf(cloud).of(personDeviceIds(cloud, viewer.sub)) }];
     if (method !== "POST") return [405, { error: "GET or POST" }];
     let said: any;
     try {
@@ -565,7 +591,7 @@ export function lockPartRoute(cloud: Cloud, part: string, method: string, body: 
       if (!t.on) return [409, { error: AT_ODDS, head: personHead(t.chain), ...off, ...bodies }];
       return [200, { genesis: t.genesis, length: t.chain.length, ...off, ...bodies }];
     } catch (e) {
-      return [409, { error: (e as Error).message }];
+      return [409, { error: (e as Error).message, ...(e instanceof PersonFull ? { code: "person_full" } : {}) }];
     }
   }
   const ws = (part === "bodies" || part === "logs" || part === "heads" || part === "given") && viewer.workspace && viewer.workspace !== cloud.home() ? viewer.workspace : null;
@@ -621,7 +647,83 @@ export function lockPartRoute(cloud: Cloud, part: string, method: string, body: 
     const manages = viewer.role === "owner" || viewer.role === "admin";
     return [200, { devices: seenDevicesOf(cloud).of(viewer.workspace, nowSecs(), viewer.sub, manages) }];
   }
+  if (part === "device-keys") {
+    const wsKey = viewer.workspace && viewer.workspace !== cloud.home() ? viewer.workspace : null;
+    const lk = cloud.locked(wsKey);
+    const inSafeMode = (lk !== null && lk.state?.disabled !== true) || cloud.membership(viewer.workspace)?.locked === true;
+    const hasPersonal = personChainsOf(cloud).of(viewer.sub).length > 0;
+    if (method === "GET") {
+      if (inSafeMode) return [200, { devices: [], revoked: [] }];
+      const now = nowSecs();
+      const store = deviceKeysOf(cloud);
+      if (hasPersonal) {
+        if (store.of(viewer.workspace, viewer.sub, now).length > 0 || store.revokedOf(viewer.workspace, viewer.sub, now).length > 0) {
+          void store.clearSub(viewer.sub).catch(() => {});
+        }
+        return [200, { devices: [], revoked: [] }];
+      }
+      return [200, { devices: store.of(viewer.workspace, viewer.sub, now), revoked: store.revokedOf(viewer.workspace, viewer.sub, now) }];
+    }
+    if (method === "PUT" || method === "DELETE") {
+      return [500, { error: "PUT/DELETE /lock/device-keys must use lockDeviceKeysDurable" }];
+    }
+    return [405, { error: "GET, PUT or DELETE" }];
+  }
   return [404, { error: "no such route" }];
+}
+
+/// Transactional `/lock/device-keys` handler: reads committed state on `GET`, and executes serialized copy-on-write
+/// commits on `PUT`/`DELETE` (disk write succeeds BEFORE committed state swaps; returns 500 without mutating memory
+/// or pruning other slots on write failure).
+export async function lockDeviceKeysDurable(cloud: Cloud, method: string, body: Buffer, viewer: Admitted["viewer"]): Promise<[number, unknown]> {
+  if (method === "GET") return lockPartRoute(cloud, "device-keys", method, body, viewer);
+  if (method !== "PUT" && method !== "DELETE") return [405, { error: "GET, PUT or DELETE" }];
+  const wsKey = viewer.workspace && viewer.workspace !== cloud.home() ? viewer.workspace : null;
+  const lk = cloud.locked(wsKey);
+  const inSafeMode = (lk !== null && lk.state?.disabled !== true) || cloud.membership(viewer.workspace)?.locked === true;
+  const hasPersonal = personChainsOf(cloud).of(viewer.sub).length > 0;
+  const proof = viewer.lockDevice;
+  const base = proof && endpointProof(viewer.workspace, proof.base, viewer.device, proof.proof) ? proof.base : null;
+  if (base === null) return [403, { error: "a valid endpoint base proof is required" }];
+  if (body.byteLength > TOFU_MAX_BODY_BYTES) return [413, { error: "pre-registration payload is too large" }];
+  if (method === "DELETE") {
+    let minAt: number | undefined;
+    if (body.byteLength > 0) {
+      let said: unknown;
+      try {
+        said = JSON.parse(body.toString("utf8"));
+      } catch {
+        return [400, { error: "invalid JSON" }];
+      }
+      const at = (said as { at?: unknown } | null)?.at;
+      if (typeof at === "number" && Number.isSafeInteger(at) && at >= 0) minAt = at;
+    }
+    try {
+      await deviceKeysOf(cloud).remove(viewer.workspace, viewer.sub, base, nowSecs(), minAt);
+      return [200, { ok: true }];
+    } catch (e) {
+      return [500, { error: `not kept on this station, try again: ${(e as Error).message}` }];
+    }
+  }
+  if (inSafeMode) return [409, { error: "workspace is in security mode" }];
+  if (hasPersonal) return [409, { error: "personal lock already exists" }];
+  let said: unknown;
+  try {
+    said = JSON.parse(body.toString("utf8") || "{}");
+  } catch {
+    return [400, { error: "invalid JSON" }];
+  }
+  const now = nowSecs();
+  const why = verifyPreRegRecord(said, { ws: viewer.workspace, sub: viewer.sub, base, nowSecs: now });
+  if (why !== null) return [400, { error: why }];
+  try {
+    const res = await deviceKeysOf(cloud).put(said as Parameters<ReturnType<typeof deviceKeysOf>["put"]>[0], now);
+    if (res.status === "conflict") return [409, { error: "conflicting pre-registration at the same timestamp" }];
+    if (res.status === "revoked") return [409, { error: "pre-registration was revoked", code: "prereg_revoked", revokedAt: res.revokedAt }];
+    return [200, { device: res.record }];
+  } catch (e) {
+    return [500, { error: `not kept on this station, try again: ${(e as Error).message}` }];
+  }
 }
 
 /// The person logs of `ws` a device is given (`Cloud.logsOf`, each as kept here), those of `only` alone where it says.
@@ -728,7 +830,8 @@ function onPersonalLock(cloud: Cloud, admitted: Admitted, named: string, endpoin
   }
   if (newest === null) return null;
   const { role, device } = admitPerson(state, who, newest);
-  chains.keep(pin, raw ?? newest, v.workspace);
+  // (the log the workspace's lock binds its person by: never counted against CHAINS_A_PERSON, as in Pion's upsert)
+  chains.keep(pin, raw ?? newest, v.workspace, false, true);
   return { ...admitted, viewer: { ...v, role: lowerRole(role, named), lockId: device } };
 }
 
@@ -754,7 +857,7 @@ export type Members = {
   tailnet?: () => string[];
   /// Told each time a member's device has connected (parts.ts `memberConnected`).
   connected?: () => void;
-  /// The MoonBit program that answers some requests itself (served.ts): told who each connection's member is.
+  /// The reader that answers some requests itself (served.ts): told who each connection's member is.
   served?: Served;
 };
 
@@ -1026,7 +1129,15 @@ async function answerRequest(m: Members, stream: Stream, reader: Reader, head: a
     if (readOnly(viewer)) return answer(403, { error: "read-only members cannot change this station" });
     return socket(m, stream, reader, head, path);
   }
-  const body = await reader.rest();
+  const pathOnly = path.split("?")[0] ?? path;
+  const maxBody = pathOnly === "/admin/api/lock/device-keys" ? TOFU_MAX_BODY_BYTES : undefined;
+  let body: Buffer;
+  try {
+    body = await reader.rest(maxBody);
+  } catch (e) {
+    if (e instanceof BodyTooLargeError) return answer(413, { error: "pre-registration payload is too large" });
+    throw e;
+  }
   if (path === "/admin/api/mesh/leaf/events" && method === "GET") {
     if (!m.leaves) return answer(404,{error:"no leaf transport"});
     await writeLine(stream,{status:200,headers:{"content-type":"application/x-ndjson"}});
@@ -1047,18 +1158,37 @@ async function answerRequest(m: Members, stream: Stream, reader: Reader, head: a
   const controller = readsOf(method, path) ? new AbortController() : null;
   let handling = true;
   if (controller) void stream.stopped().then(() => { if (handling) controller.abort(); }, () => { if (handling) controller.abort(); });
-  const { handled, headers, rest, plain } = await handledOf(m, method, path, head, body, viewer, controller?.signal).finally(() => { handling = false; });
-  if (plain) return answer(handled.status, (handled.body as Buffer).toString());
-  // Compressed, for a client that asks so (compress.ts).
-  const sent = await compressed(handled, headers, rest, ["application/vnd.stillfail.batch-lines+json"]);
+  const { sent, rest, plain } = await sentOf(m, method, path, head, body, viewer, controller?.signal).finally(() => { handling = false; });
+  if (plain) return answer(sent.status, (sent.body as Buffer).toString());
   const ready = wall.now();
   await send(stream, sent);
   await stream.finish();
   if (Buffer.isBuffer(sent.body) && sent.body.length >= SLOW_REPLY_BYTES) slowly(stream, conn, () => `${method} ${route(rest.split("?")[0] ?? rest)}`, sent.body.length, ready - asked, ready);
 }
 
+/// A request's answer as it goes on its stream once its body is in: compressed for a client that asks so (compress.ts),
+/// the locks' and the ways' too (a workspace's devices seen, its people's logs: the largest answers a device reads as it
+/// connects, read at every reconnect); `plain`, the station's own word that it is not started, as it is.
+export async function sentOf(m: Members, method: string, path: string, head: any, body: Buffer, viewer: Admitted["viewer"], signal?: AbortSignal): Promise<{ sent: Answer; rest: string; plain?: true }> {
+  const { handled, headers, rest, plain } = await handledOf(m, method, path, head, body, viewer, signal);
+  if (plain) return { sent: handled, rest, plain };
+  return { sent: await compressed(handled, headers, rest, ["application/vnd.stillfail.batch-lines+json"]), rest };
+}
+
+/// A read whose answer is often what the device was answered last (GET /lock/person: a person's chains change seldom,
+/// and their devices read them at every reconnect): tagged by what it says (`etag`), and told only that it is unchanged
+/// (304, no body) to a device that says it holds that (`if-none-match`). A device from before says none, and is answered
+/// whole as before.
+export function tagged(handled: Answer, headers: Record<string, string>): Answer {
+  if (handled.status !== 200 || !Buffer.isBuffer(handled.body)) return handled;
+  const tag = `"${createHash("sha256").update(handled.body).digest("hex").slice(0, 32)}"`;
+  const held = Object.entries(headers).find(([k]) => k.toLowerCase() === "if-none-match")?.[1];
+  if (held !== undefined && held.split(",").some((t) => t.trim() === tag)) return { status: 304, headers: { etag: tag }, body: Buffer.alloc(0) };
+  return { ...handled, headers: { ...handled.headers, etag: tag } };
+}
+
 /// Whether a request only reads (what is let go when its device stops reading).
-const readsOf = (method: string, path: string) => {
+export const readsOf = (method: string, path: string) => {
   const rest = path.slice("/admin/api".length);
   const at = rest.indexOf("?");
   return method === "GET" || (method === "POST" && /^\/*(batch|changed\/(chats|threads|sessions|shared))$/.test(at < 0 ? rest : rest.slice(0, at)));
@@ -1066,8 +1196,8 @@ const readsOf = (method: string, path: string) => {
 
 /// A request's answer once its body is in, as the admin API and the station's own routes give it (not compressed), with
 /// the headers it went on with and its path after /admin/api.
-/// `plain`: the station's own answer, said as it is (not compressed, no length said).
-async function handledOf(m: Members, method: string, path: string, head: any, body: Buffer, viewer: Admitted["viewer"], signal?: AbortSignal): Promise<{ handled: Answer; headers: Record<string, string>; rest: string; plain?: true }> {
+/// `plain`: the station's own word that it is not started, said as it is (not compressed, no length said).
+async function handledOf(m: Pick<Members, "cloud" | "admin" | "up">, method: string, path: string, head: any, body: Buffer, viewer: Admitted["viewer"], signal?: AbortSignal, hubEvents?: HubEventStream): Promise<{ handled: Answer; headers: Record<string, string>; rest: string; plain?: true }> {
   const json = (status: number, said: unknown): Answer => ({ status, headers: { "content-type": "application/json" }, body: Buffer.from(typeof said === "string" ? said : JSON.stringify(said)) });
   // A lock route's answer, a POST's once the person's chains it took are on disk (person-chains.ts `written`): one that
   // could not be written is not said kept.
@@ -1095,22 +1225,27 @@ async function handledOf(m: Members, method: string, path: string, head: any, bo
   // The workspace lock (cloud/lock.ts): the station's, here where the device that brings it is known.
   if (route === "/lock") {
     const [status, said] = lockRoute(m.cloud, method, at < 0 ? [] : queryPairs(rest.slice(at + 1)), body, viewer);
-    return { handled: await kept(status, said), headers, rest, plain: true };
+    return { handled: await kept(status, said), headers, rest };
   }
   // The workspace's ways (mesh/ways.ts): read by its members' devices, changed from the app's 连接方式.
   if (route === "/ways") {
     const [status, said] = waysRoute(m.cloud, method, body, viewer);
-    return { handled: json(status, said), headers, rest, plain: true };
+    return { handled: json(status, said), headers, rest };
   }
   // The stations' names and marks (mesh/station-marks.ts): read by its members' devices, this station's own changed.
   if (route === "/station-marks" || route === "/station-mark") {
     const [status, said] = stationMarksRoute(m.cloud, method, body, viewer, route === "/station-mark");
-    return { handled: json(status, said), headers, rest, plain: true };
+    return { handled: json(status, said), headers, rest };
   }
-  const lockPart = /^\/lock\/(person|devices|bodies|logs|heads|given)$/.exec(route);
+  const lockPart = /^\/lock\/(person|devices|device-keys|bodies|logs|heads|given)$/.exec(route);
   if (lockPart) {
+    if (lockPart[1] === "device-keys" && (method === "PUT" || method === "DELETE")) {
+      const [status, said] = await lockDeviceKeysDurable(m.cloud, method, body, viewer);
+      return { handled: json(status, said), headers, rest };
+    }
     const [status, said] = lockPartRoute(m.cloud, lockPart[1]!, method, body, viewer);
-    return { handled: await kept(status, said), headers, rest, plain: true };
+    const handled = await kept(status, said);
+    return { handled: lockPart[1] === "person" && method === "GET" ? tagged(handled, headers) : handled, headers, rest };
   }
   const handled = await m.admin.handle({
     method,
@@ -1122,19 +1257,20 @@ async function handledOf(m: Members, method: string, path: string, head: any, bo
     viewer,
     lang: langOfCore(headers),
     ...(signal ? { signal } : {}),
+    ...(hubEvents ? { hubEvents } : {}),
   });
   return { handled, headers, rest };
 }
 
-/// A request the MoonBit program gave back (served.ts `fallback`), answered as one on a stream is once its body is in:
+/// A request the reader gave back (served.ts `fallback`), answered as one on a stream is once its body is in:
 /// its body as it comes where it comes so (GET /events), not compressed.
-export async function answerGiven(m: Members, viewer: Admitted["viewer"], head: any, body: Buffer, signal?: AbortSignal): Promise<Answer> {
+export async function answerGiven(m: Pick<Members, "cloud" | "admin" | "up">, viewer: Admitted["viewer"], head: any, body: Buffer, signal?: AbortSignal, hubEvents?: HubEventStream): Promise<Answer> {
   const method: string = typeof head?.method === "string" ? head.method.toUpperCase() : "GET";
   const path: string = typeof head?.path === "string" ? head.path : "";
-  return (await handledOf(m, method, path, head, body, viewer, signal)).handled;
+  return (await handledOf(m, method, path, head, body, viewer, signal, hubEvents)).handled;
 }
 
-/// A request the MoonBit program gave back (served.ts `fallback`), answered as one on a stream is once its body is in.
+/// A request the reader gave back (served.ts `fallback`), answered as one on a stream is once its body is in.
 export async function handledGiven(m: Members, viewer: Admitted["viewer"], head: any, body: Buffer): Promise<{ status: number; headers: Record<string, string>; body: Buffer }> {
   const handled = await answerGiven(m, viewer, head, body);
   const parts: Buffer[] = [];

@@ -89,7 +89,7 @@ function treeHasFile(t: NativeTree, file: string): boolean {
 function keyWithMutatedTree(
   baseTree: NativeTree,
   part: string,
-  target: "linux-x64" | "darwin-arm64",
+  target: "linux-x64" | "linux-arm64" | "darwin-arm64" | "win32-x64" | "win32-arm64",
   overrideFile?: [string, string],
 ): string {
   const staged: [string, string][] = baseTree.staged.map(([p, h]) =>
@@ -150,7 +150,10 @@ test("W10-0 cache-key isolation and pion-station-main.yml paths dispatch (4 chec
   //     keeps pion-reader unchanged, and matches pion-station-main.yml paths.
   for (const file of [
     "client/i18n/catalog/zh/station.json",
+    "client/i18n/catalog/zh-TW/station.json",
     "client/i18n/catalog/en/station.json",
+    "client/i18n/catalog/ja/station.json",
+    "client/i18n/catalog/ko/station.json",
     "client/i18n/brand.ts",
   ]) {
     assert.ok(treeHasFile(baseTree, file), `expected ${file} in checkout`);
@@ -168,7 +171,7 @@ test("W10-0 cache-key isolation and pion-station-main.yml paths dispatch (4 chec
 
   // (3) Editing pion/station-main/ changes station-pion only, keeps pion-reader unchanged,
   //     and matches pion-station-main.yml paths.
-  const mainFile = "pion/station-main/packages/station_main/src/main.pion";
+  const mainFile = "pion/station-main/packages/station_cli/src/cli.pion";
   assert.ok(treeHasFile(baseTree, mainFile), `expected ${mainFile} in checkout`);
   assert.ok(matchesAny(pushPaths, mainFile), `${mainFile} must match pion-station-main.yml paths`);
   {
@@ -189,6 +192,29 @@ test("W10-0 cache-key isolation and pion-station-main.yml paths dispatch (4 chec
     assert.notEqual(nextReader, baseReader, "editing shared sql_db MUST change pion-reader key");
     assert.notEqual(nextStation, baseStation, "editing shared sql_db MUST change station-pion key");
   }
+
+  // (5) Every platform builds the station host (pion/station-host): editing the host changes station-pion's key on
+  //     each, never pion-reader's, and its tests change none.
+  const hostFile = "pion/station-host/host_main/src/main.pion";
+  assert.ok(treeHasFile(baseTree, hostFile), `expected ${hostFile} in checkout`);
+  assert.ok(matchesAny(pushPaths, hostFile), `${hostFile} must match pion-station-main.yml paths`);
+  for (const t of ["linux-x64", "linux-arm64", "darwin-arm64", "win32-x64", "win32-arm64"] as const) {
+    const before = keyWithMutatedTree(baseTree, "station-pion", t);
+    const after = keyWithMutatedTree(baseTree, "station-pion", t, [hostFile, "0ddba11000000000000000000000000000000000"]);
+    assert.notEqual(after, before, `editing pion/station-host MUST change station-pion:${t}`);
+  }
+  assert.equal(
+    keyWithMutatedTree(baseTree, "pion-reader", target, [hostFile, "0ddba11000000000000000000000000000000000"]),
+    baseReader,
+    "editing pion/station-host must NOT change pion-reader key",
+  );
+  const hostTest = "pion/station-host/host_upkeep/tests/integration.mjs";
+  assert.ok(treeHasFile(baseTree, hostTest), `expected ${hostTest} in checkout`);
+  assert.equal(
+    keyWithMutatedTree(baseTree, "station-pion", target, [hostTest, "0ddba11000000000000000000000000000000000"]),
+    baseStation,
+    "editing the host's tests must NOT change station-pion key",
+  );
 });
 
 test("TS isRig and Rust launcher data::is_rig + strict corrupt-config CLI agree 1:1 on shared on-disk fixtures", { skip: process.platform === "win32" }, (t) => {
@@ -339,9 +365,15 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
 
   copy("scripts/check.sh");
   copy("scripts/mesh-base.ts");
+  // check.sh runs the pion station words check on every change to pion/station-main/packages: the real check, with
+  // an empty list (the repository's list names files this fixture does not have).
+  copy("scripts/i18n-words.ts");
+  put("scripts/pion-station-words.allow", "");
   put("scripts/agents-paths.ts", "process.exit(0);\n");
   put("scripts/features-check.ts", "process.exit(0);\n");
-  put("pion/station-main/packages/station_main/src/main.pion", "pub fn ok() -> Int { 1 }\n");
+  put("scripts/front-generation.ts", "process.exit(0);\n");
+  put("scripts/pion-station-hygiene.mjs", "process.exit(0);\n");
+  put("pion/station-main/packages/station_cli/src/cli.pion", "pub fn ok() -> Int { 1 }\n");
 
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
   git("init", "-q");
@@ -352,8 +384,8 @@ test("scripts/check.sh Pion static guards reject negative mutations and allow co
   git("commit", "-qm", "base");
 
   const runCheckOn = (code: string) => {
-    put("pion/station-main/packages/station_main/src/main.pion", code);
-    git("add", "pion/station-main/packages/station_main/src/main.pion");
+    put("pion/station-main/packages/station_cli/src/cli.pion", code);
+    git("add", "pion/station-main/packages/station_cli/src/cli.pion");
     return spawnSync("sh", ["scripts/check.sh", "commit"], {
       cwd: dir,
       encoding: "utf8",

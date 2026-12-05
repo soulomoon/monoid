@@ -1,5 +1,5 @@
-// What the TypeScript station made of a Codex app-server's thread notifications before the MoonBit program read them
-// (station/mb/src/codex, mb/src/reader/agents_codex.mbt): live.ts `LiveFromCodex`, codex.ts `classifyCodexError`,
+// What the TypeScript station made of a Codex app-server's thread notifications before the reader read them
+// (stillfail-pion): live.ts `LiveFromCodex`, codex.ts `classifyCodexError`,
 // `codexToolsLost`, `codexCompacted` and the outcome `CodexSession.sink` made of `turn/completed`, as they were. Only
 // the tests' now: what the program says is compared with what these say of the same notifications.
 import { chars } from "../src/agents/live.ts";
@@ -94,9 +94,44 @@ export class LiveFromCodex {
   }
 }
 
+export type CodexFailureReason = FailureReason | "model_unsupported";
+
+/// ASCII-folded check for Codex / OpenAI errors saying the requested model is not supported on the current account/tier.
+/// Kept strict so generic parameter/region/network/rate-limit errors are never misclassified.
+function saysModelUnsupported(message: string): boolean {
+  let folded = "";
+  for (let i = 0; i < message.length; i++) {
+    const c = message.charCodeAt(i);
+    folded += c >= 0x41 && c <= 0x5a ? String.fromCharCode(c + 32) : message[i]!;
+  }
+  if (
+    folded.includes("model_not_found") ||
+    folded.includes("model_not_supported") ||
+    folded.includes("unsupported_model") ||
+    folded.includes("unsupported model") ||
+    folded.includes("model is not supported") ||
+    folded.includes("model not supported") ||
+    folded.includes("not supported when using codex with a chatgpt account")
+  ) {
+    return true;
+  }
+  if (folded.includes("the model ") || folded.includes("requested model")) {
+    return (
+      folded.includes("does not exist") ||
+      folded.includes("do not have access") ||
+      folded.includes("is not available") ||
+      folded.includes("is not supported") ||
+      folded.includes("was not found") ||
+      folded.includes("not available on") ||
+      folded.includes("not available for")
+    );
+  }
+  return false;
+}
+
 /// Why a Codex turn failed, from its error's `codexErrorInfo` (a code, or a code with the HTTP status it came with) and
 /// message: the code first, then the status, then what the message says (`failureOf`).
-export function classifyCodexError(info: unknown, message = ""): FailureReason {
+export function classifyCodexError(info: unknown, message = ""): CodexFailureReason {
   const code = typeof info === "string" ? info : info && typeof info === "object" && !Array.isArray(info) ? Object.keys(info)[0] : undefined;
   if (code === "unauthorized") return "auth";
   if (code === "usageLimitExceeded" || code === "rateLimitExceeded") return "rate_limit";
@@ -104,12 +139,18 @@ export function classifyCodexError(info: unknown, message = ""): FailureReason {
   if (code === "contextWindowExceeded") return "context";
   const held = code !== undefined && info && typeof info === "object" ? (info as Record<string, unknown>)[code] : undefined;
   const status = held && typeof held === "object" ? (held as { httpStatusCode?: unknown }).httpStatusCode : undefined;
-  if (typeof status === "number" && [401, 403, 429, 529].includes(status)) return failureOf(`${status} ${message}`);
+  if (typeof status === "number" && [401, 403, 429, 529].includes(status)) {
+    const byStatus = failureOf(`${status} ${message}`);
+    if (byStatus === "denied" && saysModelUnsupported(message)) return "model_unsupported";
+    return byStatus;
+  }
   // Some versions report the HTTP refusal in the message without an unauthorized codexErrorInfo.
   if (/\b(?:401|unauthorized|token_revoked)\b|invalidated oauth token/i.test(message)) return "auth";
   // The request not made, or its answer cut off, with no status that says more: the way to the provider.
   if (["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected"].includes(code ?? "") && (typeof status !== "number" || status >= 500)) return "network";
-  return failureOf(message);
+  const reason = failureOf(message);
+  if (reason === "model" && saysModelUnsupported(message)) return "model_unsupported";
+  return reason;
 }
 
 /// What a thread's notification says of the station's tools being out of reach (null: nothing): a call to one of them
@@ -125,8 +166,10 @@ export function codexToolsLost(method: string, params: Json): string | null {
 /// a contextCompaction item done.
 export const codexCompacted = (method: string, params: Json) => method === "item/completed" && params?.item?.type === "contextCompaction";
 
+export type CodexTurnOutcome = { kind: "completed" } | { kind: "aborted" } | { kind: "failed"; reason: CodexFailureReason; message: string };
+
 /// A turn's outcome as its `turn/completed` says it (CodexSession.sink).
-export function codexOutcome(params: Json): TurnOutcome {
+export function codexOutcome(params: Json): CodexTurnOutcome {
   const turn = params?.turn ?? null;
   const status = turn?.status;
   if (status === "interrupted") return { kind: "aborted" };

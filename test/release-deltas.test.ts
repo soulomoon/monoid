@@ -89,7 +89,7 @@ function tgz(files: Record<string, Buffer | { link: string }>, top: string, out:
   rmSync(stage, { recursive: true, force: true });
 }
 
-/** A raw installer (apps/mbui/windows/setup.c --raw): its program, MBSETUP0, the files stored, its offset, MBSETUP0. */
+/** A raw installer (pion/app/windows/setup.c --raw): its program, MBSETUP0, the files stored, its offset, MBSETUP0. */
 function rawInstaller(stub: Buffer, files: { name: string; data: Buffer }[]): Buffer {
   const parts: Buffer[] = [stub, Buffer.from("MBSETUP0")];
   const u32 = Buffer.alloc(4);
@@ -179,8 +179,8 @@ function java(args: string[]) {
   if (!javaClasses) {
     javaClasses = mkdtempSync(join(tmpdir(), "release-deltas-java-"));
     process.on("exit", () => rmSync(javaClasses!, { recursive: true, force: true }));
-    const jz = join(root, "libs/ui/android/jzlib/src/com/jcraft/jzlib");
-    const srcs = [join(root, "libs/ui/android/app/src/main/java/dev/mbui/Delta.java"), ...readdirSync(jz).filter((f) => f.endsWith(".java")).map((f) => join(jz, f))];
+    const jz = join(root, "pion/app/android/jzlib/src/com/jcraft/jzlib");
+    const srcs = [join(root, "pion/app/android/delta/dev/mbui/Delta.java"), ...readdirSync(jz).filter((f) => f.endsWith(".java")).map((f) => join(jz, f))];
     execFileSync("javac", ["-nowarn", "-encoding", "UTF-8", "-d", javaClasses, ...srcs], { stdio: "pipe" });
   }
   const r = spawnSync("java", ["-Xmx256m", "-cp", javaClasses, "dev.mbui.Delta", ...args], { encoding: "utf8" });

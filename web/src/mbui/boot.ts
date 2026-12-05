@@ -3,7 +3,7 @@
 // draw after. A load that fails, or that takes far longer than it should, says so under the mark with a way to load the
 // page again, as an app on the home screen has no reload of its own.
 import { productOf } from "../../../client/i18n/brand.ts";
-import { chineseFor } from "./gpu.ts";
+import { bootText, langFor, type Lang } from "./gpu.ts";
 
 /** How long a load may take before the page offers to load it again (index.html's splash waits as long). */
 const WAIT_MS = 15_000;
@@ -11,32 +11,30 @@ let waiting = 0;
 
 const boot = (): HTMLElement | null => document.getElementById("boot");
 
-function zh(): boolean {
+function lang(): Lang {
   let kept: string | null = null;
   try {
     kept = localStorage.getItem("stillfail.prefs");
   } catch {
     kept = null;
   }
-  return chineseFor(navigator.language || "", kept);
+  return langFor(navigator.language || "", kept);
 }
 
 /** Under the mark: what happened and 重新加载 (said once). */
 function offerReload(failed: boolean): void {
   const b = boot();
   if (!b || b.querySelector(".again")) return;
-  const z = zh();
+  const l = lang();
   // (the product this host is: monoid on monoid's, client/i18n/brand.ts)
-  const name = productOf(location.hostname).name;
+  const product = productOf(location.hostname).name;
   const said = document.createElement("p");
   said.className = "said";
-  said.textContent = failed
-    ? z ? `${name} 没有加载完成，检查网络后重新加载。` : `${name} did not finish loading. Check the connection and load it again.`
-    : z ? "加载得比平常久，可以重新加载。" : "This is taking longer than usual.";
+  said.textContent = failed ? bootText(l, "web-boot.boot.failed", { product }) : bootText(l, "web-boot.boot.slow");
   const again = document.createElement("button");
   again.type = "button";
   again.className = "again";
-  again.textContent = z ? "重新加载" : "Reload";
+  again.textContent = bootText(l, "web-boot.boot.reload");
   again.onclick = () => location.reload();
   b.classList.add("stuck");
   b.append(said, again);

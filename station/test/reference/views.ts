@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/views.ts's.
 //
 // What the pages read: the sidebar (GET /chats) and thread entries (GET /threads/:id/entries), ported from
@@ -13,13 +13,13 @@
 //   agents go by; none when it has none.
 // Words are in the language the request asks in (`stillfail-lang`, else Accept-Language, else Chinese).
 import type { Viewer } from "../../src/mesh/credential.ts";
-import { sees, seesMissing } from "../../src/store/rows.ts";
+import { AUTOMATED_PERSON, sees, seesMissing } from "../../src/store/rows.ts";
 import * as store from "./store.ts";
 import { Refused as HttpError } from "../../src/api/request.ts";
 import * as titles from "../../../client/core-ts/src/titles.ts";
 import { trim } from "../../../client/core-ts/src/whitespace.ts";
 import * as chatRow from "../../../client/core-ts/src/chat-row.ts";
-import { knownChannel, knownPerson, slackCreator, teamName } from "./slack-known.ts";
+import { knownChannel, knownPerson, slackCreator, teamName, teamOf } from "./slack-known.ts";
 import { log } from "../../src/ops/log.ts";
 import { ANSWER_AFTER, ASKER_BEFORE, CONVERSATION_CARD_LATEST, SYSTEM_CARDS_WAITING, WAITS_ON_JOB, WAITS_ON_LED } from "../../src/store/card-kinds.ts";
 import { type AuthorKind, type Json, type MessageRow, type Store, type ThreadRow, type ThreadSummary, STILLFAIL_SURFACE, takeChars } from "./store.ts";
@@ -27,6 +27,7 @@ import { STILLFAIL_CONNECT } from "../../src/store/rows.ts";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tr, untitled, type Api, configOf, given, titleOf, type Names, authorNames, pictureView, declaredView, entryViews } from "../../src/read/views.ts";
+import { CMFT_CHANNEL_PREFIX, cmftChannelAuthorName, extractLegacyCmftDisplay, isGenericChannelAuthor } from "../../../client/core-ts/src/cmft-display.ts";
 
 export * from "../../src/read/views.ts";
 export { HttpError, tr, untitled, type Api, given, titleOf, type Names, authorNames, pictureView, declaredView, entryViews };
@@ -101,12 +102,15 @@ export function shownTitleOf(thread: ThreadRow, firstText: string | null, channe
 let cloudNames = new Map<string, string>();
 
 export function creator(reference: string | null): Json | null {
-  if (reference === null) return null;
+  if (reference === null || reference === AUTOMATED_PERSON) return null;
   // (the local page named by the client: core-ts present.ts `person`)
   if (reference === "local") return { id: "local", name: null, email: null, via: "local" };
   if (reference.startsWith("slack:") && currentStore !== null) {
     const slack = slackCreator(currentStore, reference);
     if (slack !== null) return slack;
+  }
+  if (reference.startsWith(CMFT_CHANNEL_PREFIX)) {
+    return { id: reference, name: cmftChannelAuthorName(reference), email: null, via: "comma" };
   }
   return { id: reference, name: cloudNames.get(reference) ?? reference, email: reference, via: "cloud" };
 }
@@ -153,9 +157,18 @@ function origin(t: Pick<ThreadSummary, "thread" | "sessions">): Json {
 
 /// A merged message as lists show it (a thread's latest), with its author's name.
 export function messageView(m: MessageRow, names: Names, s: Store): Json {
+  let text = m.text;
+  let authorName = names(m.authorKind, m.author);
+  if (m.authorKind === "person" && typeof text === "string" && text.startsWith("<cmft-event ")) {
+    const legacy = extractLegacyCmftDisplay(text);
+    if (legacy !== null) {
+      text = legacy.text;
+      if (isGenericChannelAuthor(m.author)) authorName = legacy.sender;
+    }
+  }
   const v: Json = {
-    agentIdentity: m.agentIdentity, seq: m.n, thread: m.thread, ts: m.ts, authorKind: m.authorKind, author: m.author, authorName: names(m.authorKind, m.author),
-    text: m.text, attachments: m.attachments, quotes: m.quotes, declared: m.declared, createdAt: m.createdAt, editedAt: m.editedAt,
+    agentIdentity: m.agentIdentity, seq: m.n, thread: m.thread, ts: m.ts, authorKind: m.authorKind, author: m.author, authorName,
+    text, attachments: m.attachments, quotes: m.quotes, declared: m.declared, createdAt: m.createdAt, editedAt: m.editedAt,
   };
   pictureView(v, names, m.authorKind, m.author);
   if (m.authorKind === "agent") {
@@ -209,7 +222,7 @@ function cardView(api: Api, thread: number, dismissed: Set<string>, names: Names
 }
 
 /// What thread `thread` asks and waits on: its system cards still waiting, the latest first, then its latest
-/// conversational card while it waits, by their numbers (station/mb cards.mbt `asks_waiting`).
+/// conversational card while it waits, by their numbers (stillfail-pion `asks_waiting`).
 function asksWaiting(s: Store, thread: number): number[] {
   const out = store.all(s, SYSTEM_CARDS_WAITING, thread).map((r: Json) => Number(r.n));
   const latest = store.one(s, CONVERSATION_CARD_LATEST, thread) as Json;
@@ -220,7 +233,7 @@ function asksWaiting(s: Store, thread: number): number[] {
 }
 
 /// The card a viewer's marks show of a thread (`shown`, the one its row shows): where it is not asked of them by name
-/// and another waiting there is, that one (station/mb chatmarks.mbt `mine_first`).
+/// and another waiting there is, that one (stillfail-pion `mine_first`).
 function mineFirst(api: Api, thread: number, dismissed: Set<string>, names: Names, email: string, shown: Json | null): Json | null {
   if (shown === null || email === "") return shown;
   const mine = (card: Json) => typeof field(card, "assignee") === "string" && (field(card, "assignee") as string).toLowerCase() === email.toLowerCase();
@@ -294,6 +307,42 @@ export function archivedPage(station: Store, viewer: Viewer, before: [number, st
   return { rows, next: items.length < limit || last === undefined ? null : `${last.at}:${last.id}` };
 }
 
+export function scopeOfForViewer(s: Store, viewer: Viewer, sessions: string[], threads: number[]): Scope {
+  const filterSessions = (keys: Iterable<string>) => {
+    const out = new Set<string>();
+    for (const key of keys) {
+      const x = store.getSession(s, key);
+      if (x !== null && sees(viewer, x.ws)) out.add(key);
+    }
+    return out;
+  };
+  const filterThreads = (ids: Iterable<number>) => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (store.getThread(s, id) !== null && store.seesThread(s, viewer, id)) out.push(id);
+    }
+    return out;
+  };
+  const members = (ids: Iterable<number>) => {
+    const out = new Set<string>();
+    for (const id of ids) for (const m of store.threadSessions(s, id)) out.add(m.session);
+    return out;
+  };
+  const reqExisting = filterSessions(sessions);
+  const touched = filterThreads([...threads, ...store.threadsOfSessions(s, [...reqExisting])]);
+  const mem0 = filterSessions(members(touched));
+  const visibleRows = new Set([...reqExisting, ...mem0]);
+  const rows = new Set([...sessions, ...mem0]);
+  const theirs = filterThreads(store.threadsOfSessions(s, [...visibleRows]));
+  const mem1 = filterSessions(members(theirs));
+  const agents = new Set([...visibleRows, ...mem1]);
+  const ts2 = filterThreads(store.threadsOfSessions(s, [...agents]));
+  return { rows, sessions: agents, threads: [...new Set([...touched, ...theirs, ...ts2])] };
+}
+
 export function scopeOf(s: Store, sessions: string[], threads: number[]): Scope {
   const members = (ids: Iterable<number>) => {
     const out = new Set<string>();
@@ -355,9 +404,9 @@ export function scopeOfJobNames(s: Store, keys: string[]): Scope {
 
 /// The sidebar items of `viewer` a change of `sessions` and `threads` can touch (`scopeOf`), as the whole sidebar has
 /// them, and the ids of those that can be touched (one not among the items now is gone from the sidebar).
-export function chatRows(station: Store, viewer: Viewer, sessions: string[], threads: number[]): Json {
-  const scope = scopeOf(apiOf(station).store, sessions, threads);
-  return { rows: chats(station, viewer, false, scope), scope: [...scope.rows] };
+export function chatRows(station: Store, viewer: Viewer, sessions: string[], threads: number[], archived = false): Json {
+  const scope = scopeOfForViewer(apiOf(station).store, viewer, sessions, threads);
+  return { rows: chats(station, viewer, archived, scope, false, archived), scope: [...scope.rows] };
 }
 
 /// GET /chats?shared=1: the chat list as the station makes it for everyone (`sharedChats`), the rows the viewer sees; of
@@ -365,8 +414,8 @@ export function chatRows(station: Store, viewer: Viewer, sessions: string[], thr
 export function sharedChatRows(station: Store, viewer: Viewer, sessions: string[] | null, threads: number[] | null): Json {
   const seen = (rows: Json[]) => rows.filter((row) => sees(viewer, row.ws));
   if (sessions === null || threads === null) return seen(sharedChats(station, false));
-  const of = sharedOf(station, sessions, threads);
-  return { rows: seen(of.rows), scope: of.scope };
+  const scope = scopeOfForViewer(apiOf(station).store, viewer, sessions, threads);
+  return { rows: seen(sharedChats(station, false, scope)), scope: [...scope.rows] };
 }
 
 /// The chat list whole (`scope` null), or the rows a change of some sessions and threads can touch (`scopeOf`) and the
@@ -505,7 +554,7 @@ export function chatMarks(station: Store, viewer: Viewer, scope: { sessions: str
   const named = (o: { station: string | null; session: string; title: string | null; led?: true; active?: true }) => ({ ...(o.station !== null ? { station: o.station } : {}), session: o.session, ...(o.title !== null ? { title: o.title } : {}), ...(o.led === true ? { led: true } : {}), ...(o.active === true ? { active: true } : {}) });
   const openers = Object.fromEntries([...store.openers(s, keys)].map(([k, o]) => [k, named(o)]));
   const opened = Object.fromEntries([...store.openedChats(s, keys)].map(([k, list]) => [k, list.map(named)]));
-  const shares = Object.fromEntries([...store.chatShares(s, keys)].map(([k, v]) => [k, { to: v.to.map((t) => t.workspace), write: v.write }]));
+  const shares = Object.fromEntries([...store.rowChatShares(s, keys)].map(([k, v]) => [k, { to: v.to.map((t) => t.workspace), write: v.write }]));
   const clientKeys = Object.fromEntries(keys.flatMap((k) => (s.clientKeys.has(k) ? [[k, s.clientKeys.get(k)!]] : [])));
   const teams = Object.fromEntries(api.connects.flatMap((c) => {
     const name = teamName(s, c.id);
@@ -526,9 +575,9 @@ export function chatMarks(station: Store, viewer: Viewer, scope: { sessions: str
 /// from what they are made of alone, each as the whole list has it.
 /// `titlesOnly`: the items' ids, titles and agents alone (what names a job's chat, read/jobs.ts `openJobs`): none of their
 /// latest messages, cards, needs, answers or the review's marks read for them.
-export function chats(station: Store, viewer: Viewer, archived: boolean, scope: Scope | null = null, titlesOnly = false): Json[] {
+export function chats(station: Store, viewer: Viewer, archived: boolean, scope: Scope | null = null, titlesOnly = false, skipSaid = false): Json[] {
   // Only the chats of the viewer's workspace.
-  const rows = sharedChats(station, archived, scope, titlesOnly).filter((row) => sees(viewer, row.ws));
+  const rows = sharedChats(station, archived, scope, titlesOnly, skipSaid).filter((row) => sees(viewer, row.ws));
   // (each row with what names it, `named`, and a last message that only quotes marked so: the words are the client's,
   // core-ts chat-row.ts `worded`)
   if (titlesOnly) {
@@ -572,7 +621,7 @@ export function chats(station: Store, viewer: Viewer, archived: boolean, scope: 
 /// unread for a viewer read short of either not theirs), its card or need as no one let it go, and the cards answered in
 /// it lately with who answered (`answeredBy`). A viewer's row is it with what is theirs (client/core-ts/src/chat-row.ts):
 /// made so by a device that makes its sidebar itself, and by `chats` for one from before.
-export function sharedChats(station: Store, archived: boolean, scope: Scope | null = null, titlesOnly = false): Json[] {
+export function sharedChats(station: Store, archived: boolean, scope: Scope | null = null, titlesOnly = false, skipSaid = false): Json[] {
   useNames(station);
   const api = apiOf(station);
   const s = api.store;
@@ -673,7 +722,7 @@ export function sharedChats(station: Store, archived: boolean, scope: Scope | nu
   store.requireCardPosts(s, carded);
   const saidByThread = new Map<number, ReturnType<typeof store.saidOf>>();
   const needSaid: number[] = [];
-  for (const t of titlesOnly ? [] : itemThreads) {
+  for (const t of titlesOnly || skipSaid ? [] : itemThreads) {
     try { saidByThread.set(t.thread.id, store.saidOf(s, t.thread.id)); }
     catch (error) {
       if (!(error instanceof store.SaidUnavailable)) throw error;
@@ -729,7 +778,9 @@ export function sharedChats(station: Store, archived: boolean, scope: Scope | nu
       last,
       unread: false,
       mine: false,
-      lastActiveAt: Math.max(t.thread.createdAt, t.lastAt),
+      lastActiveAt: Math.max(t.thread.createdAt, t.lastAt, Number(store.one(s,
+        `SELECT at FROM letters WHERE thread = ?1 AND n =
+         (SELECT n FROM letter_deliveries WHERE thread = ?1 ORDER BY n DESC LIMIT 1)`, t.thread.id)?.at ?? 0)),
       connect: from === null ? null : slackConnectOf(from),
       origin: origin_,
       // Who is in it, for the row's pictures: who started it, and everyone who wrote in it.
@@ -742,7 +793,41 @@ export function sharedChats(station: Store, archived: boolean, scope: Scope | nu
     const tags = t.thread.tags !== undefined && t.thread.tags.length > 0 ? t.thread.tags : from?.thread.tags;
     if (tags !== undefined && tags.length > 0) row.tags = tags;
     row.named = named;
-    row.mineOf = [creator_, ...people_, ...starters, ...agents.flatMap((a) => spoke.get(a.key) ?? [])].filter((p) => p !== null);
+    const collectThreadConnects = (item: Pick<ThreadSummary, "thread" | "sessions">, out: string[]) => {
+      for (const m of item.sessions) if (m.connect !== "" && m.connect !== STILLFAIL_CONNECT) out.push(m.connect);
+      if (item.thread.surface.startsWith("comma:")) {
+        const c = item.thread.surface.slice("comma:".length);
+        if (c !== "") out.push(c);
+      }
+    };
+    const hasCommaAgentSender = (connect: string, mineOf: readonly Json[]): boolean => {
+      const prefix = `slack:${connect}:agent:`;
+      return mineOf.some((p) => {
+        if (p === null || typeof p !== "object") return false;
+        const email = typeof p.email === "string" ? p.email : "";
+        return email === "" && typeof p.id === "string" && p.id.startsWith(prefix);
+      });
+    };
+    const personalCommaOwners = (connects: readonly string[], mineOf: readonly Json[]): Json[] => {
+      const seenConnects = new Set<string>();
+      const seenOwners = new Set<string>();
+      const out: Json[] = [];
+      for (const c of connects) {
+        if (c === "" || c === STILLFAIL_CONNECT || seenConnects.has(c)) continue;
+        seenConnects.add(c);
+        const owner = teamOf(s, c)?.owner;
+        if (!owner || seenOwners.has(owner) || !hasCommaAgentSender(c, mineOf)) continue;
+        seenOwners.add(owner);
+        const p = creator(owner);
+        if (p !== null) out.push(p);
+      }
+      return out;
+    };
+    const commaConnects: string[] = [];
+    collectThreadConnects(t, commaConnects);
+    if (from !== null) collectThreadConnects(from, commaConnects);
+    const baseMineOf = [creator_, ...people_, ...starters, ...agents.flatMap((a) => spoke.get(a.key) ?? [])].filter((p) => p !== null);
+    row.mineOf = [...baseMineOf, ...personalCommaOwners(commaConnects, baseMineOf)];
     row.said = said;
     row.archiveReminderDismissed = false;
     // The decision looked at it (after its agent said all done) and found nothing left to do; with the review on, only
@@ -809,12 +894,41 @@ export function sharedChats(station: Store, archived: boolean, scope: Scope | nu
     const starter = creator(x.createdBy);
     let lastActiveAt = x.lastActiveAt;
     const mineOf: Json[] = [];
+    const commaConnects: string[] = [];
     for (const mk of ms) {
       const mx = shown.get(mk)!;
       if (mx.lastActiveAt > lastActiveAt) lastActiveAt = mx.lastActiveAt;
       const st = creator(mx.createdBy);
       if (st !== null) mineOf.push(st);
       mineOf.push(...(spoke.get(mk) ?? []));
+      if (mx.connect !== "" && mx.connect !== STILLFAIL_CONNECT) commaConnects.push(mx.connect);
+    }
+    if (from !== null) {
+      for (const m of from.sessions) if (m.connect !== "" && m.connect !== STILLFAIL_CONNECT) commaConnects.push(m.connect);
+      if (from.thread.surface.startsWith("comma:")) {
+        const c = from.thread.surface.slice("comma:".length);
+        if (c !== "") commaConnects.push(c);
+      }
+    }
+    {
+      const seenConnects = new Set<string>();
+      const seenOwners = new Set<string>();
+      for (const c of commaConnects) {
+        if (c === "" || c === STILLFAIL_CONNECT || seenConnects.has(c)) continue;
+        seenConnects.add(c);
+        const owner = teamOf(s, c)?.owner;
+        if (!owner || seenOwners.has(owner)) continue;
+        const prefix = `slack:${c}:agent:`;
+        const hasAgentSender = mineOf.some((p) => {
+          if (p === null || typeof p !== "object") return false;
+          const email = typeof p.email === "string" ? p.email : "";
+          return email === "" && typeof p.id === "string" && p.id.startsWith(prefix);
+        });
+        if (!hasAgentSender) continue;
+        seenOwners.add(owner);
+        const p = creator(owner);
+        if (p !== null) mineOf.push(p);
+      }
     }
     const peopleArr = ms.length === 1 ? (starter === null ? [] : [starter]) : from !== null && from.summary !== null && from.summary.people.length > 0 ? people(from.summary.people) : starter === null ? [] : [starter];
     const row: Json = {
@@ -874,13 +988,12 @@ export function sharedChats(station: Store, archived: boolean, scope: Scope | nu
     if (children.length > 0) row.opened = children;
   }
   // Which other workspaces each is shared with, only those that are.
-  const shares = store.chatShares(s, ids);
+  const shares = store.rowChatShares(s, ids);
   for (const row of rows) {
     if (typeof row.id !== "string") continue;
-    for (const mk of rowKeys(row)) {
-      const shared = shares.get(mk);
-      if (shared) { row.xshare = { to: shared.to.map((t) => t.workspace), write: shared.write }; break; }
-    }
+    // (its own key's share alone, never one of another chat an agent of it takes part in)
+    const shared = shares.get(rowKeys(row)[0] ?? "");
+    if (shared) row.xshare = { to: shared.to.map((t) => t.workspace), write: shared.write };
   }
   return scope === null ? rows : rows.filter((row) => scope.rows.has(String(row.id)));
 }

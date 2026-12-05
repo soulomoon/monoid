@@ -1,0 +1,452 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "sql_db"
+import "station_common"
+
+// Session-bound local Copilot API streaming proxy door (station/src/share/copilot-door.ts):
+// Mounted via `Route::Hijack` at `/copilot-api/:key/:profile/<rest>` on `Door::Agents` so
+// SQLite lookups, lease waits, and SSE response streaming never block the HTTP door actor or
+// occupy `AdminPool` threads.
+
+extern "C" fn hn_http_stream_to_fd(
+  method : Ptr,
+  url : Ptr,
+  headers : Ptr,
+  body : Ptr,
+  body_len : Int,
+  wake : Int,
+  fd : Int,
+  stop_on_401 : Int,
+) -> Int
+
+let COPILOT_REPLAY_MAX : Int = 1048576
+let COPILOT_BODY_MAX : Int = 16777216
+
+struct CopilotDoorRoute {
+  key : String
+  profile : String
+  rest : String
+}
+
+/// Parses `/copilot-api/<key>/<profile>/<rest>` enforcing origin-relative `<rest>` (never `//`).
+fn parse_copilot_door_path(raw_path : String) -> Option[CopilotDoorRoute] {
+  let clean = match raw_path.index_of("#") {
+    i if i >= 0 => raw_path.slice(0, i)
+    _ => raw_path
+  }
+  if !clean.starts_with("/copilot-api/") { return None }
+  let tail = clean.slice(13, clean.length())
+  let s1 = tail.index_of("/")
+  if s1 <= 0 { return None }
+  let raw_key = tail.slice(0, s1)
+  if raw_key.contains("?") { return None }
+  let after1 = tail.slice(s1 + 1, tail.length())
+  let s2 = after1.index_of("/")
+  if s2 <= 0 { return None }
+  let raw_prof = after1.slice(0, s2)
+  if raw_prof.contains("?") { return None }
+  let rest = after1.slice(s2, after1.length())
+  if rest.starts_with("//") { return None }
+  let key = http::url_decode(raw_key)
+  let profile = http::url_decode(raw_prof)
+  if key == "" || profile == "" { return None }
+  Some(CopilotDoorRoute::{ key: key, profile: profile, rest: rest })
+}
+
+/// Extracts a 64-hex Bearer token from an Authorization header value.
+fn extract_copilot_bearer(auth : String) -> Option[String] {
+  let trimmed = auth.trim()
+  if trimmed.length() != 71 { return None }
+  if station_common::ascii_lower(trimmed.slice(0, 7)) != "bearer " { return None }
+  let hex = station_common::ascii_lower(trimmed.slice(7, 71))
+  let b = hex.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return None }
+  }
+  Some(hex)
+}
+
+fn read_json_disk(path : String) -> Option[base_codec::Json] {
+  match station_sys::read_file_strict(path) {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(v) => Some(v); Err(_) => None }
+    Err(_) => None
+  }
+}
+
+fn copilot_station_workspaces(data : String) -> Option[(String, Array[String])] {
+  let cloud = match read_json_disk(data + "/mesh/cloud.json") {
+    Some(j) => j
+    None => return None
+  }
+  let station = station_common::json_str_field(cloud, "station").unwrap_or("")
+  let home = station_common::json_str_field(cloud, "workspace").unwrap_or("")
+  if station == "" || home == "" { return None }
+  let wss : Array[String] = [home]
+  match base_codec::json_get(cloud, "joined") {
+    Some(Arr(items)) => {
+      for item in items {
+        let jws = match item {
+          Str(s) => s
+          Obj(_) => station_common::json_str_field(item, "workspace").unwrap_or("")
+          _ => ""
+        }
+        if jws != "" && !station_common::str_array_contains(wss, jws) { wss.push(jws) }
+      }
+    }
+    _ => ()
+  }
+  Some((home, wss))
+}
+
+fn copilot_profile_allowed(data : String, profile : String, sess_ws : String, home_ws : String) -> Bool {
+  let cfg = match read_json_disk(data + "/config.json") {
+    Some(j) => j
+    None => return false
+  }
+  let list = match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(xs)) => xs
+    _ => return false
+  }
+  for p in list {
+    if station_common::json_str_field(p, "id").unwrap_or("") != profile { continue }
+    if station_common::json_str_field(p, "runtime").unwrap_or("") != "copilot" { return false }
+    if station_common::json_bool_field(p, "enabled") == Some(false) { return false }
+    let access = base_codec::json_get(p, "access").unwrap_or(base_codec::json_null())
+    if station_common::json_str_field(access, "kind").unwrap_or("") != "subscription" { return false }
+    let share = base_codec::json_get(p, "share").unwrap_or(base_codec::json_null())
+    if station_common::json_bool_field(share, "borrowed") != Some(true) { return false }
+    let target_ws = if sess_ws != "" { sess_ws } else { home_ws }
+    match base_codec::json_get(share, "workspaces") {
+      Some(Arr(ws_items)) => {
+        let mut ok = false
+        for wi in ws_items {
+          match wi {
+            Str(s) if s == target_ws => { ok = true; break }
+            _ => ()
+          }
+        }
+        return ok
+      }
+      _ => return false
+    }
+  }
+  false
+}
+
+/// Strict authorization matching Node `agents.ts:1151-1157`:
+/// session exists, not archived, `runtime == "copilot"`, exact `profile` match,
+/// station bound, session workspace in station's workspaces, and borrowed enabled Copilot profile allowed in that workspace.
+fn copilot_session_secret(data : String, key : String, profile : String) -> Option[String] {
+  let (home_ws, station_wss) = match copilot_station_workspaces(data) {
+    Some(v) => v
+    None => return None
+  }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let row = db.first(
+    "SELECT token, profile, runtime, ws, archived_at FROM sessions WHERE key=?1",
+    [base_codec::json_str(key)],
+  )
+  db.close()
+  match row {
+    Ok(Some(r)) => {
+      match r.get("archived_at") {
+        Some(Null) | None => ()
+        _ => return None
+      }
+      let tok = match r.get("token") { Some(Str(s)) => s; _ => "" }
+      let prof = match r.get("profile") { Some(Str(s)) => s; _ => "" }
+      let rt = match r.get("runtime") { Some(Str(s)) => s; _ => "" }
+      let ws = match r.get("ws") { Some(Str(s)) => s; _ => "" }
+      if tok == "" || prof != profile || rt != "copilot" { return None }
+      let eff_ws = if ws != "" { ws } else { home_ws }
+      if !station_common::str_array_contains(station_wss, eff_ws) { return None }
+      if !copilot_profile_allowed(data, profile, ws, home_ws) { return None }
+      Some(tok)
+    }
+    _ => None
+  }
+}
+
+fn copilot_hop_header(lower : String) -> Bool {
+  lower == "host" || lower == "cookie" || lower == "connection" || lower == "transfer-encoding" || lower == "proxy-authorization" || lower == "upgrade" || lower == "forwarded" || lower == "authorization" || lower == "content-length"
+}
+
+fn write_copilot_plain(fd : Int, status : Int, reason : String, body : String, cancel_fd : Int) -> Unit {
+  let b = body.to_bytes()
+  let resp = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + b.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  let _ = write_bytes_fd(fd, resp.to_bytes(), cancel_fd, 5000)
+}
+
+fn join_byte_chunks(chunks : Array[Bytes], total : Int) -> Bytes {
+  let buf = Bytes::new(total)
+  let mut pos = 0
+  for c in chunks {
+    for i in 0..<c.length() {
+      buf[pos] = c[i]
+      pos = pos + 1
+    }
+  }
+  buf
+}
+
+fn read_copilot_body(fd : Int, leftover : Bytes, content_length : Int64, chunked : Bool, cancel_fd : Int) -> Result[Bytes, String] {
+  if !chunked {
+    let want = if content_length < 0L { 0 } else { content_length.to_int() }
+    if want == 0 { return Ok(Bytes::new(0)) }
+    if want > COPILOT_BODY_MAX { return Err("request body too large") }
+    let chunks : Array[Bytes] = []
+    let mut got = 0
+    if leftover.length() > 0 {
+      let take = if leftover.length() < want { leftover.length() } else { want }
+      chunks.push(leftover.slice(0, take))
+      got = take
+    }
+    while got < want {
+      let need = want - got
+      let cap = if need > 16384 { 16384 } else { need }
+      match read_chunk_fd(fd, cap, cancel_fd, 30000) {
+        ReadOutcome::Got(b) => { chunks.push(b); got = got + b.length() }
+        _ => return Err("truncated request body")
+      }
+    }
+    return Ok(join_byte_chunks(chunks, got))
+  }
+  // Chunked transfer encoding
+  let mut buf = leftover
+  let out_chunks : Array[Bytes] = []
+  let mut out_len = 0
+  let mut pos = 0
+  while true {
+    let mut nl = -1
+    while nl < 0 {
+      for i in pos..<(buf.length() - 1) {
+        if buf[i].to_int() == 13 && buf[i + 1].to_int() == 10 { nl = i; break }
+      }
+      if nl >= 0 { break }
+      if buf.length() - pos > 64 { return Err("bad chunk size") }
+      match read_chunk_fd(fd, 4096, cancel_fd, 30000) {
+        ReadOutcome::Got(b) => buf = join_byte_chunks([buf.slice(pos, buf.length()), b], (buf.length() - pos) + b.length())
+        _ => return Err("truncated chunked body")
+      }
+      pos = 0
+    }
+    let size_line = buf.slice(pos, nl).to_string().trim()
+    let semi = size_line.index_of(";")
+    let hex = if semi >= 0 { size_line.slice(0, semi).trim() } else { size_line }
+    let mut csize = 0
+    let hb = hex.to_bytes()
+    if hb.length() == 0 { return Err("empty chunk size") }
+    for i in 0..<hb.length() {
+      let c = hb[i].to_int()
+      let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return Err("bad chunk hex") }
+      csize = csize * 16 + d
+      if csize > COPILOT_BODY_MAX { return Err("request body too large") }
+    }
+    pos = nl + 2
+    if csize == 0 { break }
+    if out_len + csize > COPILOT_BODY_MAX { return Err("request body too large") }
+    while buf.length() < pos + csize + 2 {
+      match read_chunk_fd(fd, 16384, cancel_fd, 30000) {
+        ReadOutcome::Got(b) => {
+          buf = join_byte_chunks([buf.slice(pos, buf.length()), b], (buf.length() - pos) + b.length())
+          pos = 0
+        }
+        _ => return Err("truncated chunk data")
+      }
+    }
+    out_chunks.push(buf.slice(pos, pos + csize))
+    out_len = out_len + csize
+    pos = pos + csize + 2
+  }
+  Ok(join_byte_chunks(out_chunks, out_len))
+}
+
+fn handle_copilot_hijack(
+  w : World,
+  fd : Int,
+  leftover : Bytes,
+  stop : host_runtime::CancelToken,
+  data : String,
+  share : host_upkeep::ShareHandle,
+  method : String,
+  parsed : CopilotDoorRoute,
+  bearer : String,
+  headers : Array[(String, String)],
+  content_length : Int64,
+  chunked : Bool,
+) -> Unit {
+  let cfd = host_runtime::subscribe(stop)
+  let finish_plain = fn(st : Int, reason : String, msg : String) -> Unit {
+    write_copilot_plain(fd, st, reason, msg, cfd)
+    if cfd >= 0 { host_runtime::unsubscribe(w, stop, cfd) }
+  }
+  let secret = match copilot_session_secret(data, parsed.key, parsed.profile) {
+    Some(s) => s
+    None => { finish_plain(403, "Forbidden", ""); return }
+  }
+  let expected = host_upkeep::copilot_door_token(secret, parsed.profile)
+  if !host_upkeep::constant_time_eq_ascii(bearer, expected) {
+    finish_plain(403, "Forbidden", "")
+    return
+  }
+  let body_bytes = if method == "GET" {
+    Bytes::new(0)
+  } else {
+    match read_copilot_body(fd, leftover, content_length, chunked, cfd) {
+      Ok(b) => b
+      Err(e) => { finish_plain(400, "Bad Request", e); return }
+    }
+  }
+  let ask_lease = fn(rejected : String) -> Result[host_upkeep::CopilotLease, String] {
+    let ch : Channel[Result[host_upkeep::CopilotLease, String]] = Channel::new(1)
+    if !share.send(host_upkeep::ShareMsg::CopilotLease(parsed.profile, rejected, ch)) {
+      return Err("station stopping")
+    }
+    ch.recv().unwrap_or(Err("station stopping"))
+  }
+  let stream_once = fn(lease : host_upkeep::CopilotLease, stop_on_401 : Int) -> Int {
+    if host_runtime::cancelled(stop) { return -1 }
+    let sb = StringBuilder()
+    sb.write_string("authorization: Bearer " + lease.token + "\n")
+    for kv in headers {
+      let lower = station_common::ascii_lower(kv.0)
+      if copilot_hop_header(lower) { continue }
+      if kv.1.contains("\r") || kv.1.contains("\n") { continue }
+      sb.write_string(kv.0 + ": " + kv.1 + "\n")
+    }
+    let url = lease.api + parsed.rest
+    hn_http_stream_to_fd(
+      method.as_cstr(),
+      url.as_cstr(),
+      sb.to_string().as_cstr(),
+      bytes_data_ptr(body_bytes),
+      body_bytes.length(),
+      cfd,
+      fd,
+      stop_on_401,
+    )
+  }
+  let lease1 = match ask_lease("") {
+    Ok(l) => l
+    Err(_) => {
+      finish_plain(503, "Service Unavailable", "Copilot sharing unavailable. Check the host station and its sign-in.")
+      return
+    }
+  }
+  // Re-verify the exact session secret still holds after lease acquisition (`copilot-door.ts`).
+  if copilot_session_secret(data, parsed.key, parsed.profile) != Some(secret) {
+    finish_plain(503, "Service Unavailable", "Copilot sharing unavailable. Check the host station and its sign-in.")
+    return
+  }
+  let can_replay = method == "GET" || body_bytes.length() <= COPILOT_REPLAY_MAX
+  let rc1 = stream_once(lease1, if can_replay { 1 } else { 0 })
+  if rc1 == 0 {
+    if cfd >= 0 { host_runtime::unsubscribe(w, stop, cfd) }
+    return
+  }
+  if rc1 == 401 && can_replay {
+    let lease2 = match ask_lease(lease1.token) {
+      Ok(l) => l
+      Err(_) => {
+        finish_plain(503, "Service Unavailable", "Copilot sharing unavailable. Check the host station and its sign-in.")
+        return
+      }
+    }
+    if copilot_session_secret(data, parsed.key, parsed.profile) != Some(secret) {
+      finish_plain(503, "Service Unavailable", "Copilot sharing unavailable. Check the host station and its sign-in.")
+      return
+    }
+    let rc2 = stream_once(lease2, 0)
+    if rc2 == 0 {
+      if cfd >= 0 { host_runtime::unsubscribe(w, stop, cfd) }
+      return
+    }
+    if rc2 == 502 { finish_plain(502, "Bad Gateway", ""); return }
+    finish_plain(502, "Bad Gateway", "Copilot API unavailable")
+    return
+  }
+  if rc1 == 502 {
+    finish_plain(502, "Bad Gateway", "")
+    return
+  }
+  finish_plain(502, "Bad Gateway", "Copilot API unavailable")
+}
+
+fn register_copilot_door(routes : host_http::Routes, data : String, share : host_upkeep::ShareHandle) -> Unit {
+  routes.prefix_any("/copilot-api/", host_http::Route::Hijack(fn(req : host_http::Request) -> host_http::HijackDecision {
+    let method = req.head.method
+    if method != "GET" && method != "POST" {
+      return host_http::HijackDecision::Reject(host_http::Reply::{ status: 404, body: "" })
+    }
+    let parsed = match parse_copilot_door_path(req.raw_path) {
+      Some(r) => r
+      None => return host_http::HijackDecision::Reject(host_http::Reply::{ status: 404, body: "" })
+    }
+    let mut auth = ""
+    let hdrs : Array[(String, String)] = []
+    for kv in req.head.headers {
+      if station_common::ascii_lower(kv.name) == "authorization" { auth = kv.value }
+      hdrs.push((kv.name, kv.value))
+    }
+    let bearer = match extract_copilot_bearer(auth) {
+      Some(b) => b
+      None => return host_http::HijackDecision::Reject(host_http::Reply::{ status: 403, body: "" })
+    }
+    let cl = req.head.content_length().unwrap_or(0L)
+    let chunked = req.head.is_chunked()
+    host_http::HijackDecision::Accept(fn(hw : World, fd : Int, leftover : Bytes, stop : host_runtime::CancelToken) -> Unit {
+      handle_copilot_hijack(hw, fd, leftover, stop, data, share, method, parsed, bearer, hdrs, cl, chunked)
+    })
+  }))
+}
+
+fn accounts_state_reply(data : String) -> host_http::Reply {
+  let statuses = read_profile_status_map(data)
+  let out : Array[(String, base_codec::Json)] = []
+  let keys = statuses.keys()
+  keys.sort()
+  for k in keys { out.push((k, statuses[k])) }
+  parts_json_ok(base_codec::json_obj(out))
+}
+
+fn share_state_reply(w : World, data : String, share : Option[host_upkeep::ShareHandle]) -> host_http::Reply {
+  let sharing_json = match share {
+    Some(sh) => {
+      let ch : Channel[String] = Channel::new(1)
+      if sh.send(host_upkeep::ShareMsg::StateJson(ch)) {
+        match ch.recv_timeout(2000L) {
+          Ok(Some(raw)) => match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => host_upkeep::share_state_json(w, data) }
+          _ => host_upkeep::share_state_json(w, data)
+        }
+      } else { host_upkeep::share_state_json(w, data) }
+    }
+    None => host_upkeep::share_state_json(w, data)
+  }
+  // (what the chats shared across workspaces keep, written through by host_sessions' `XShares`)
+  let xshare_json = match parts_read_json(w, data + "/xshare/state.json") { Some(j) => j; None => base_codec::json_obj([]) }
+  parts_json_ok(base_codec::json_obj([("sharing", sharing_json), ("xshare", xshare_json)]))
+}
+
+fn share_status_peer_reply(share : Option[host_upkeep::ShareHandle], from_peer : String, from_ws : String, raw : String) -> host_http::Reply {
+  let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return parts_err(400, "invalid JSON") }
+  let share_id = station_common::json_str_field(j, "id").unwrap_or("")
+  match share {
+    Some(sh) => {
+      let ch : Channel[Result[String, String]] = Channel::new(1)
+      if !sh.send(host_upkeep::ShareMsg::StatusDirect(from_peer, from_ws, share_id, ch)) { return parts_err(503, "station stopping") }
+      match ch.recv_timeout(5000L) {
+        Ok(Some(Ok(body))) => host_http::Reply::{ status: 200, body: body }
+        Ok(Some(Err(e))) => parts_err(400, e)
+        _ => parts_err(504, "share.status timed out")
+      }
+    }
+    None => parts_err(503, "share actor unavailable")
+  }
+}

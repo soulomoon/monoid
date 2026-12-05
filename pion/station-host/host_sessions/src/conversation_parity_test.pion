@@ -1,0 +1,508 @@
+import "base_codec"
+import "builders_core"
+import "builders_requested"
+import "host_native"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn conv_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  db
+}
+
+fn conv_read(db : sql_db::Db, op : String, args : Array[(String, base_codec::Json)], now : Int64 = 10000L) -> base_codec::Json {
+  let dir = "/tmp/sf-conv-read-" + station_sys::random_hex(4).unwrap_or("1")
+  let _ = station_sys::mkdir_p(dir)
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"connects\":[]}".to_bytes())
+  debug_assert(host_native::acquire_shell(dir), "acquire_shell")
+  let fields = args
+  base_codec::json_obj_set(fields, "now", base_codec::json_int64(now))
+  let asked = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", base_codec::json_obj(fields)),
+    ("lang", base_codec::json_str("en")),
+    ("names", base_codec::json_arr([])),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), dir, "/")
+  let mut out : Option[base_codec::Json] = None
+  for _ in 0..<4 {
+    match db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[reader_data::ReadResult, readops_core::ReadError] {
+      reader.answer_in_result(db, op, asked, readops_core::ReadSignals::new())
+    }) {
+      Ok(reader_data::ReadResult::PreSerialized(text)) => {
+        match base_codec::json_parse(text) { Ok(v) => { out = Some(v); break }; Err(e) => { host_native::release_shell(); panic("parse " + op + ": " + e) } }
+      }
+      Ok(reader_data::ReadResult::JsonVal(v)) => { out = Some(v); break }
+      Err(readops_core::ReadError::Refused(503, m)) => {
+        match bring_on(db, m) { Ok(true) => continue; _ => { host_native::release_shell(); panic("503 " + op + ": " + m) } }
+      }
+      Err(e) => { host_native::release_shell(); panic("read " + op + " failed: " + readops_core::read_error_message(e)) }
+    }
+  }
+  host_native::release_shell()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  match out { Some(v) => v; None => panic("read " + op + " exhausted retries") }
+}
+
+fn mk_sess(db : sql_db::Db, key : String, connect : String, created_at : Int64, sc : String = "thread", ws : Option[String] = None, last_active : Int64 = -1L, title : Option[String] = None) -> Unit {
+  let la = if last_active < 0L { created_at } else { last_active }
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  let title_j = match title { Some(t) => base_codec::json_str(t); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,title,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?3,?4,'claude','cc',?5,?6,?7,?8,?9)",
+      [base_codec::json_str(key), base_codec::json_str(connect), base_codec::json_str(sc), title_j, base_codec::json_str("/w/" + key), base_codec::json_str("tok-" + key), sql_db::int64_to_json(created_at), sql_db::int64_to_json(la), ws_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+fn settle_tid(db : sql_db::Db, tid : Int64, now : Int64, born : Option[String] = None) -> Unit {
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = station_store::settle_conversation_in_tx(t, tid, now, born=born)?
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("settle: " + e.message)
+  }
+}
+
+test "parity(conversation-settle): conversation_of, members_of, home-chat merge rules, archive convergence, share boundary, delete reanchor, repair, and sessions_conv index" {
+  let db = conv_db()
+  // 1. Basic grouping, colon connect id, scope=all/relayed/handed/coming exclusions.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'slack:T1','C1','100.1','Slack',1000)", []).is_ok(), "t1")
+  mk_sess(db, "bot1:C1:100.1", "bot1", 1000L)
+  mk_sess(db, "bot2:C1:100.1", "bot2", 2000L)
+  mk_sess(db, "bot:a:b:C1:100.1", "bot:a:b", 3000L)
+  mk_sess(db, "single:s-1", "single", 500L, sc="all")
+  mk_sess(db, "relayed:C2:999.9", "relayed", 500L)
+  mk_sess(db, "bot3:C1:100.1", "bot3", 100L, ws=Some("handed:ws1"))
+  mk_sess(db, "bot4:C1:100.1", "bot4", 100L, ws=Some("coming:ws1"))
+  debug_assert(
+    db.run(
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'bot1:C1:100.1','bot1',1000),(1,'bot2:C1:100.1','bot2',2000),(1,'bot:a:b:C1:100.1','bot:a:b',3000),(1,'single:s-1','single',500),(1,'relayed:C2:999.9','relayed',500),(1,'bot3:C1:100.1','bot3',100),(1,'bot4:C1:100.1','bot4',100)",
+      [],
+    ).is_ok(),
+    "join t1",
+  )
+  settle_tid(db, 1L, 3000L)
+  debug_assert(station_store::conversation_of(db, "bot1:C1:100.1") is Ok("bot1:C1:100.1"), "anchor")
+  debug_assert(station_store::conversation_of(db, "bot2:C1:100.1") is Ok("bot1:C1:100.1"), "bot2 -> bot1")
+  debug_assert(station_store::conversation_of(db, "bot:a:b:C1:100.1") is Ok("bot1:C1:100.1"), "colon connect -> bot1")
+  debug_assert(station_store::conversation_of(db, "single:s-1") is Ok("single:s-1"), "scope=all stays solo")
+  debug_assert(station_store::conversation_of(db, "relayed:C2:999.9") is Ok("relayed:C2:999.9"), "relayed stays solo")
+  match station_store::members_of(db, "bot1:C1:100.1") {
+    Ok(ms) => debug_assert(ms.length() == 3 && ms.contains("bot1:C1:100.1") && ms.contains("bot2:C1:100.1") && ms.contains("bot:a:b:C1:100.1"), "3 owned members")
+    Err(e) => panic(e.message)
+  }
+
+  // 2. One home chat merges into the one with a home chat; two home chats never merge.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'slack:T1','C1','200.1',1000),(3,'chat','CHAT','200.99',1000)", []).is_ok(), "t2,home2")
+  mk_sess(db, "h1:C1:200.1", "h1", 1000L)
+  mk_sess(db, "h2:C1:200.1", "h2", 2000L)
+  debug_assert(db.run("UPDATE threads SET home='h2:C1:200.1' WHERE id=3", []).is_ok(), "set home2")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'h1:C1:200.1','h1',1000),(2,'h2:C1:200.1','h2',2000),(3,'h2:C1:200.1','ember',2000)", []).is_ok(), "join t2")
+  settle_tid(db, 2L, 2000L)
+  debug_assert(station_store::conversation_of(db, "h1:C1:200.1") is Ok("h2:C1:200.1"), "merges into home owner h2")
+  debug_assert(db.first("SELECT 1 FROM thread_sessions WHERE thread=3 AND session='h1:C1:200.1'", []) is Ok(Some(_)), "h1 added to home2")
+
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(4,'slack:T1','C1','201.1',1000),(5,'chat','CHAT','201.98',1000),(6,'chat','CHAT','201.99',1000)", []).is_ok(), "two homes")
+  mk_sess(db, "ha:C1:201.1", "ha", 1000L)
+  mk_sess(db, "hb:C1:201.1", "hb", 2000L)
+  debug_assert(db.run("UPDATE threads SET home='ha:C1:201.1' WHERE id=5", []).is_ok(), "ha")
+  debug_assert(db.run("UPDATE threads SET home='hb:C1:201.1' WHERE id=6", []).is_ok(), "hb")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(4,'ha:C1:201.1','ha',1000),(4,'hb:C1:201.1','hb',2000),(5,'ha:C1:201.1','ember',1000),(6,'hb:C1:201.1','ember',2000)", []).is_ok(), "join two homes")
+  settle_tid(db, 4L, 2000L)
+  debug_assert(station_store::conversation_of(db, "ha:C1:201.1") is Ok("ha:C1:201.1") && station_store::conversation_of(db, "hb:C1:201.1") is Ok("hb:C1:201.1"), "two home chats never merge")
+
+  // 3. Archive state convergence (manual stays separate, auto merges & restores, all-auto takes max archived_at) + share boundary.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(7,'slack:T1','C1','300.1',1000),(8,'slack:T1','C1','301.1',1000),(9,'slack:T1','C1','302.1',1000),(10,'slack:T1','C1','303.1',1000)", []).is_ok(), "t7-10")
+  mk_sess(db, "m1:C1:300.1", "m1", 1000L)
+  mk_sess(db, "m2:C1:300.1", "m2", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(7,'m1:C1:300.1','m1',1000),(7,'m2:C1:300.1','m2',2000)", []).is_ok(), "j7")
+  debug_assert(db.run("UPDATE sessions SET archived_at=5000, archived_by='manual' WHERE key='m1:C1:300.1'", []).is_ok(), "manual m1")
+  settle_tid(db, 7L, 5000L)
+  debug_assert(station_store::conversation_of(db, "m2:C1:300.1") is Ok("m2:C1:300.1"), "manual archived does not merge with live")
+
+  mk_sess(db, "a1:C1:301.1", "a1", 1000L)
+  mk_sess(db, "a2:C1:301.1", "a2", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(8,'a1:C1:301.1','a1',1000),(8,'a2:C1:301.1','a2',2000)", []).is_ok(), "j8")
+  debug_assert(db.run("UPDATE sessions SET archived_at=5000, archived_by='auto' WHERE key='a1:C1:301.1'", []).is_ok(), "auto a1")
+  settle_tid(db, 8L, 5000L)
+  debug_assert(station_store::conversation_of(db, "a2:C1:301.1") is Ok("a1:C1:301.1"), "auto merges with live")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='a1:C1:301.1' AND archived_at IS NULL", []) is Ok(Some(_)), "auto restored")
+
+  mk_sess(db, "b1:C1:302.1", "b1", 1000L)
+  mk_sess(db, "b2:C1:302.1", "b2", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(9,'b1:C1:302.1','b1',1000),(9,'b2:C1:302.1','b2',2000)", []).is_ok(), "j9")
+  debug_assert(db.run("UPDATE sessions SET archived_at=4000, archived_by='auto' WHERE key='b1:C1:302.1'", []).is_ok(), "auto b1")
+  debug_assert(db.run("UPDATE sessions SET archived_at=7000, archived_by='auto' WHERE key='b2:C1:302.1'", []).is_ok(), "auto b2")
+  settle_tid(db, 9L, 7000L)
+  debug_assert(station_store::conversation_of(db, "b2:C1:302.1") is Ok("b1:C1:302.1"), "all-auto merges")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='b1:C1:302.1' AND archived_at=7000", []) is Ok(Some(_)), "all-auto keeps max archived_at")
+
+  mk_sess(db, "s1:C1:303.1", "s1", 1000L)
+  mk_sess(db, "s2:C1:303.1", "s2", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s1:C1:303.1','s1',1000),(10,'s2:C1:303.1','s2',2000)", []).is_ok(), "j10")
+  debug_assert(db.run("INSERT INTO chat_shares(session,shared,write,by,at) VALUES('s1:C1:303.1','[]',0,'u',1000)", []).is_ok(), "share s1")
+  settle_tid(db, 10L, 2000L)
+  debug_assert(station_store::conversation_of(db, "s2:C1:303.1") is Ok("s2:C1:303.1"), "existing s2 does not merge into shared s1")
+  mk_sess(db, "s3:C1:303.1", "s3", 3000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s3:C1:303.1','s3',3000)", []).is_ok(), "j10 s3")
+  settle_tid(db, 10L, 3000L, born=Some("s3:C1:303.1"))
+  debug_assert(station_store::conversation_of(db, "s3:C1:303.1") is Ok("s1:C1:303.1"), "newly born s3 merges into shared s1")
+
+  // 4. Delete re-anchoring updates conv and threads.home; repair_conversations converges mixed archive states.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(11,'chat','CHAT','400.99',1000,'bot1:C1:100.1')", []).is_ok(), "home11")
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = station_store::reanchor_on_delete_in_tx(t, "bot1:C1:100.1")?
+    let _ = t.run("DELETE FROM sessions WHERE key='bot1:C1:100.1'", [])?
+    Ok(())
+  }).is_ok(), "reanchor")
+  debug_assert(station_store::conversation_of(db, "bot2:C1:100.1") is Ok("bot2:C1:100.1"), "reanchored to bot2")
+  debug_assert(station_store::conversation_of(db, "bot:a:b:C1:100.1") is Ok("bot2:C1:100.1"), "bot:a:b -> bot2")
+  debug_assert(db.first("SELECT 1 FROM threads WHERE id=11 AND home='bot2:C1:100.1'", []) is Ok(Some(_)), "home11 rehomed to bot2")
+
+  // Repair mixed archive states (r1 manual, r2 auto, r3 live, home hidden).
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home,hidden_at,hidden_by) VALUES(12,'chat','CHAT','500.99',1000,'r1:C1:500.1',5000,'manual')", []).is_ok(), "home12")
+  mk_sess(db, "r1:C1:500.1", "r1", 1000L)
+  mk_sess(db, "r2:C1:500.1", "r2", 2000L)
+  mk_sess(db, "r3:C1:500.1", "r3", 3000L)
+  debug_assert(db.run("UPDATE sessions SET conv='r1:C1:500.1' WHERE key IN ('r1:C1:500.1','r2:C1:500.1','r3:C1:500.1')", []).is_ok(), "group r1-3")
+  debug_assert(db.run("UPDATE sessions SET archived_at=5000, archived_by='manual' WHERE key='r1:C1:500.1'", []).is_ok(), "r1 manual")
+  debug_assert(db.run("UPDATE sessions SET archived_at=6000, archived_by='auto' WHERE key='r2:C1:500.1'", []).is_ok(), "r2 auto")
+  debug_assert(station_store::repair_conversations(db).is_ok(), "repair")
+  debug_assert(station_store::conversation_of(db, "r1:C1:500.1") is Ok("r1:C1:500.1"), "r1 detached")
+  debug_assert(station_store::conversation_of(db, "r2:C1:500.1") is Ok("r2:C1:500.1") && station_store::conversation_of(db, "r3:C1:500.1") is Ok("r2:C1:500.1"), "r2+r3 reanchored")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='r2:C1:500.1' AND archived_at IS NULL", []) is Ok(Some(_)), "r2 restored")
+  debug_assert(db.first("SELECT 1 FROM threads WHERE id=12 AND home='r2:C1:500.1' AND hidden_at IS NULL", []) is Ok(Some(_)), "home12 unhidden & rehomed")
+
+  // 5. EXPLAIN QUERY PLAN uses sessions_conv without SCAN sessions.
+  let p = plan_text(db, "SELECT key FROM sessions WHERE conv = ?1 UNION SELECT key FROM sessions WHERE key = ?1", [base_codec::json_str("a")])
+  debug_assert(p.contains("sessions_conv") && !p.contains("SCAN sessions"), "plan=" + p)
+  db.close()
+}
+
+test "parity(conversation-archive): multi-member archive/unarchive, handed session, legacy NULL conv anchor, and EXPLAIN QUERY PLAN" {
+  let db = conv_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','100.1',1000),(2,'chat','CHAT','100.99',1000)", []).is_ok(), "threads")
+  mk_sess(db, "b1:C1:100.1", "b1", 1000L)
+  mk_sess(db, "b2:C1:100.1", "b2", 2000L)
+  debug_assert(db.run("UPDATE threads SET home='b1:C1:100.1' WHERE id=2", []).is_ok(), "home")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'b1:C1:100.1','b1',1000),(1,'b2:C1:100.1','b2',2000),(2,'b1:C1:100.1','ember',1000),(2,'b2:C1:100.1','ember',2000)", []).is_ok(), "join")
+  settle_tid(db, 1L, 2000L)
+
+  // Archive via non-anchor archives both members with same archived_at and hides home chat.
+  debug_assert(station_store::archive_session(db, "b2:C1:100.1", 5000L, by="auto").is_ok(), "archive b2")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='b1:C1:100.1' AND archived_at=5000 AND archived_by='auto'", []) is Ok(Some(_)), "b1 archived")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='b2:C1:100.1' AND archived_at=5000 AND archived_by='auto'", []) is Ok(Some(_)), "b2 archived")
+  debug_assert(db.first("SELECT 1 FROM threads WHERE id=2 AND hidden_at=5000", []) is Ok(Some(_)), "home hidden")
+
+  // Unarchive via b1 restores both members and unhides home chat.
+  debug_assert(station_store::unarchive_session(db, "b1:C1:100.1", Some(6000L)).is_ok(), "unarchive")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='b1:C1:100.1' AND archived_at IS NULL", []) is Ok(Some(_)), "b1 restored")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='b2:C1:100.1' AND archived_at IS NULL", []) is Ok(Some(_)), "b2 restored")
+  debug_assert(db.first("SELECT 1 FROM threads WHERE id=2 AND hidden_at IS NULL", []) is Ok(Some(_)), "home unhidden")
+
+  // Handed session archived directly.
+  mk_sess(db, "handed:C1:300.1", "b1", 1000L, ws=Some("handed:station-b"))
+  debug_assert(station_store::archive_session(db, "handed:C1:300.1", 7000L).is_ok(), "archive handed")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='handed:C1:300.1' AND archived_at=7000", []) is Ok(Some(_)), "handed archived")
+
+  // Legacy anchor with conv=NULL, member with conv=anchor -> archiving member hides anchor's home chat.
+  mk_sess(db, "leg1:C1:301.1", "b1", 1000L)
+  mk_sess(db, "leg2:C1:301.1", "b2", 2000L)
+  debug_assert(db.run("UPDATE sessions SET conv=NULL WHERE key='leg1:C1:301.1'", []).is_ok(), "leg1 null")
+  debug_assert(db.run("UPDATE sessions SET conv='leg1:C1:301.1' WHERE key='leg2:C1:301.1'", []).is_ok(), "leg2 -> leg1")
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(3,'chat','CHAT','301.99',1000,'leg1:C1:301.1')", []).is_ok(), "leg home")
+  debug_assert(station_store::archive_session(db, "leg2:C1:301.1", 8000L).is_ok(), "archive leg2")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='leg1:C1:301.1' AND archived_at=8000", []) is Ok(Some(_)), "leg1 archived")
+  debug_assert(db.first("SELECT 1 FROM threads WHERE id=3 AND hidden_at=8000", []) is Ok(Some(_)), "leg home hidden")
+
+  // EXPLAIN QUERY PLAN for archive/unarchive conversation lookup uses PK + sessions_conv without SCAN sessions.
+  let p = plan_text(db, "SELECT key FROM sessions WHERE key = ?1 UNION SELECT key FROM sessions WHERE conv = ?1", [base_codec::json_str("s1")])
+  debug_assert(p.contains("sqlite_autoindex_sessions_1") && p.contains("sessions_conv") && !p.contains("SCAN sessions"), "archive plan=" + p)
+  db.close()
+}
+
+test "parity(conversation-chat): active_conversation_members excludes left members, orders anchor first, falls back when all left" {
+  let db = conv_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','100.1',1000),(2,'slack:T1','C1','200.1',1000),(3,'slack:T1','C1','300.1',1000)", []).is_ok(), "threads")
+  mk_sess(db, "bot1:C1:100.1", "bot1", 1000L)
+  mk_sess(db, "bot2:C1:100.1", "bot2", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'bot1:C1:100.1','bot1',1000),(1,'bot2:C1:100.1','bot2',2000)", []).is_ok(), "j1")
+  settle_tid(db, 1L, 2000L)
+  match station_store::active_conversation_members(db, "bot1:C1:100.1", "bot2:C1:100.1") {
+    Ok(ms) => debug_assert(ms.length() == 2 && ms[0] == "bot1:C1:100.1" && ms[1] == "bot2:C1:100.1", "anchor first")
+    Err(e) => panic(e.message)
+  }
+
+  // Left member excluded.
+  mk_sess(db, "a:C1:200.1", "a", 1000L)
+  mk_sess(db, "b:C1:200.1", "b", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(2,'a:C1:200.1','a',1000,NULL),(2,'b:C1:200.1','b',2000,3000)", []).is_ok(), "j2")
+  settle_tid(db, 2L, 3000L)
+  match station_store::active_conversation_members(db, "a:C1:200.1", "a:C1:200.1") {
+    Ok(ms) => debug_assert(ms.length() == 1 && ms[0] == "a:C1:200.1", "left b excluded")
+    Err(e) => panic(e.message)
+  }
+
+  // All left -> falls back to requesting session.
+  mk_sess(db, "x:C1:300.1", "x", 1000L)
+  mk_sess(db, "y:C1:300.1", "y", 2000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES(3,'x:C1:300.1','x',1000,4000),(3,'y:C1:300.1','y',2000,4000)", []).is_ok(), "j3")
+  settle_tid(db, 3L, 4000L)
+  match station_store::active_conversation_members(db, "x:C1:300.1", "y:C1:300.1") {
+    Ok(ms) => debug_assert(ms.length() == 1 && ms[0] == "y:C1:300.1", "all left -> fallback y")
+    Err(e) => panic(e.message)
+  }
+  db.close()
+}
+
+test "parity(conversation-list-marks): merged unchatted row, summary conv field, legacy pin folding, and archived single row" {
+  let db = conv_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'slack:T1','C1','100.1','Team thread',1000)", []).is_ok(), "t1")
+  mk_sess(db, "bot1:C1:100.1", "bot1", 1000L, last_active=1000L)
+  mk_sess(db, "bot2:C1:100.1", "bot2", 2000L, last_active=5000L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'bot1:C1:100.1','bot1',1000),(1,'bot2:C1:100.1','bot2',2000)", []).is_ok(), "j1")
+  settle_tid(db, 1L, 5000L)
+  // Legacy non-anchor pin on bot2 should fold onto anchor bot1.
+  debug_assert(db.run("INSERT INTO pins(viewer,session,at) VALUES('ada@example.com','bot2:C1:100.1',1234)", []).is_ok(), "pin")
+
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("ada@example.com")), ("workspace", base_codec::json_null())])
+  let words = base_codec::json_obj([("untitled", base_codec::json_str("Untitled")), ("directMessage", base_codec::json_str("DM"))])
+  let rows = match conv_read(db, "chats", [("viewer", viewer), ("words", words), ("archived", base_codec::json_bool(false))]) {
+    Arr(xs) => xs
+    v => panic("expected array: " + base_codec::json_stringify(v))
+  }
+  let mut found = 0
+  for r in rows {
+    let id = field(r, "id")
+    if id == "bot1:C1:100.1" || id == "bot2:C1:100.1" {
+      found += 1
+      debug_assert(id == "bot1:C1:100.1", "merged row id=anchor")
+      debug_assert(match prop(r, "lastActiveAt") { Num(v, _) => v == 5000.0; _ => false }, "max lastActiveAt=5000")
+      debug_assert(match prop(r, "pinned") { Num(v, _) => v == 1234.0; _ => false }, "legacy non-anchor pin folded onto anchor")
+      debug_assert(values(prop(r, "agents")).length() == 2, "2 agents in merged row")
+    }
+  }
+  debug_assert(found == 1, "exactly 1 merged row")
+
+  // summary omits conv for anchor, includes conv for non-anchor.
+  let s1 = conv_read(db, "summary", [("key", base_codec::json_str("bot1:C1:100.1"))])
+  let s2 = conv_read(db, "summary", [("key", base_codec::json_str("bot2:C1:100.1"))])
+  debug_assert(base_codec::json_get(s1, "conv").is_none(), "anchor summary omits conv")
+  debug_assert(field(s2, "conv") == "bot1:C1:100.1", "non-anchor summary has conv=anchor")
+
+  // Archiving yields 1 archived row with id=anchor.
+  debug_assert(station_store::archive_session(db, "bot2:C1:100.1", 9000L).is_ok(), "archive")
+  let arch = match conv_read(db, "chats", [("viewer", viewer), ("words", words), ("archived", base_codec::json_bool(true))]) {
+    Arr(xs) => xs
+    v => panic("expected array: " + base_codec::json_stringify(v))
+  }
+  let mut afound = 0
+  for r in arch {
+    let id = field(r, "id")
+    if id == "bot1:C1:100.1" || id == "bot2:C1:100.1" {
+      afound += 1
+      debug_assert(id == "bot1:C1:100.1", "archived row id=anchor")
+    }
+  }
+  debug_assert(afound == 1, "exactly 1 archived row")
+  db.close()
+}
+
+test "parity(conversation-review-fixes): dangling home fallback, stable agents order, archived pagination dedup, scoped chatMarks folding, and threads_at O(1) plan" {
+  let db = conv_db()
+  // #5: Dangling threads.home -> falls back to survivor.
+  mk_sess(db, "survivor", "ember", 100L, sc="all", last_active=500L)
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(1,'chat','CHAT','deleted-anchor','Dangling',100,'deleted-anchor')", []).is_ok(), "dangling")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'survivor','ember',100)", []).is_ok(), "j dangling")
+
+  // #6: Unchatted 3-agent conversation ordered by (created_at, key), not last_active_at.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(2,'slack:T1','C1','50.1','Trio',100)", []).is_ok(), "trio")
+  mk_sess(db, "a1:C1:50.1", "a1", 100L, last_active=100L)
+  mk_sess(db, "a2:C1:50.1", "a2", 200L, last_active=200L)
+  mk_sess(db, "a3:C1:50.1", "a3", 300L, last_active=9999L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'a1:C1:50.1','a1',100),(2,'a2:C1:50.1','a2',200),(2,'a3:C1:50.1','a3',300)", []).is_ok(), "j trio")
+  settle_tid(db, 2L, 300L)
+
+  // #7: Archived pair sitting right on 50-item ARCHIVE_PAGE boundary.
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(3,'slack:T1','C2','60.1','Archived Pair',100)", []).is_ok(), "t arch")
+  mk_sess(db, "arch1:C2:60.1", "a1", 100L)
+  mk_sess(db, "arch2:C2:60.1", "a2", 200L)
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(3,'arch1:C2:60.1','a1',100),(3,'arch2:C2:60.1','a2',200)", []).is_ok(), "j arch")
+  settle_tid(db, 3L, 200L)
+  debug_assert(station_store::archive_session(db, "arch1:C2:60.1", 5000L).is_ok(), "archive pair")
+  for i in 0..<49 {
+    let k = "pad-new-" + (if i < 10 { "0" } else { "" }) + i.to_string()
+    mk_sess(db, k, "ember", 100L + i.to_int64(), sc="all")
+    debug_assert(db.run("UPDATE sessions SET archived_at=?1, archived_by='manual' WHERE key=?2", [sql_db::int64_to_json(6000L + i.to_int64()), base_codec::json_str(k)]).is_ok(), "pad new")
+  }
+  for i in 0..<2 {
+    let k = "pad-old-0" + i.to_string()
+    mk_sess(db, k, "ember", 50L + i.to_int64(), sc="all")
+    debug_assert(db.run("UPDATE sessions SET archived_at=?1, archived_by='manual' WHERE key=?2", [sql_db::int64_to_json(4000L + i.to_int64()), base_codec::json_str(k)]).is_ok(), "pad old")
+  }
+
+  let viewer = base_codec::json_obj([("email", base_codec::json_str("ada@x.com")), ("workspaces", base_codec::json_arr([]))])
+  let list = match conv_read(db, "chats", [("viewer", viewer), ("archived", base_codec::json_bool(false))]) {
+    Arr(xs) => xs
+    v => panic("expected array: " + base_codec::json_stringify(v))
+  }
+  let mut saw_dangling = false
+  let mut saw_trio = false
+  for r in list {
+    let agents = values(prop(r, "agents"))
+    if agents.length() == 1 && field(agents[0], "key") == "survivor" {
+      saw_dangling = true
+      debug_assert(field(r, "id") == "survivor", "dangling home falls back to survivor")
+    }
+    if field(r, "id") == "a1:C1:50.1" {
+      saw_trio = true
+      debug_assert(agents.length() == 3 && field(agents[0], "key") == "a1:C1:50.1" && field(agents[1], "key") == "a2:C1:50.1" && field(agents[2], "key") == "a3:C1:50.1", "trio ordered by (created_at, key)")
+    }
+  }
+  debug_assert(saw_dangling && saw_trio, "saw dangling & trio")
+
+  // Archived pagination across page 1 + page 2 never duplicates arch1:C2:60.1.
+  let p1 = conv_read(db, "chats", [("viewer", viewer), ("archived", base_codec::json_bool(true)), ("page", base_codec::json_str(""))])
+  let next1 = field(p1, "next")
+  debug_assert(next1 != "", "expected second page")
+  let p2 = conv_read(db, "chats", [("viewer", viewer), ("archived", base_codec::json_bool(true)), ("page", base_codec::json_str(next1))])
+  let mut pair_count = 0
+  let mut saw_arch2_row = false
+  for page_rows in [values(prop(p1, "rows")), values(prop(p2, "rows"))] {
+    for r in page_rows {
+      if field(r, "id") == "arch1:C2:60.1" {
+        pair_count += 1
+        debug_assert(values(prop(r, "agents")).length() == 2, "pair has 2 agents")
+      }
+      if field(r, "id") == "arch2:C2:60.1" { saw_arch2_row = true }
+    }
+  }
+  debug_assert(pair_count == 1 && !saw_arch2_row, "archived pair appears once across pages")
+
+  // #4: Scoped chatMarks folds non-anchor pin onto anchor and excludes out-of-scope pins.
+  debug_assert(db.run("INSERT INTO pins(viewer,session,at) VALUES('ada@x.com','a2:C1:50.1',111),('ada@x.com','survivor',222)", []).is_ok(), "pins")
+  let sc_obj = base_codec::json_obj([("sessions", base_codec::json_arr([base_codec::json_str("a1:C1:50.1")])), ("threads", base_codec::json_arr([]))])
+  let marks = conv_read(db, "chatMarks", [("viewer", viewer), ("scope", sc_obj)])
+  let pins = prop(marks, "pins")
+  debug_assert(base_codec::json_get(pins, "a1:C1:50.1").is_some(), "folded anchor pin present")
+  debug_assert(base_codec::json_get(pins, "survivor").is_none(), "out-of-scope pin excluded")
+
+  // #2: O(1) bounded EXPLAIN QUERY PLAN via threads_at.
+  let p_birth = plan_text(
+    db,
+    "SELECT ts.left_at FROM threads t INDEXED BY threads_at JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = ?1 WHERE t.channel = ?2 AND t.thread_ts = ?3 LIMIT 8",
+    [base_codec::json_str("a1:C1:50.1"), base_codec::json_str("C1"), base_codec::json_str("50.1")],
+  )
+  debug_assert(p_birth.contains("threads_at"), "birth lookup uses threads_at: " + p_birth)
+  db.close()
+}
+
+test "parity(conversation-handover): chat_page preserves conv; tolerant import drops conv on old schema and regroup restores it" {
+  let src = conv_db()
+  debug_assert(src.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'slack:T1','C1','1.0','Slack',1000)", []).is_ok(), "t1")
+  mk_sess(src, "slack:cl:C1:1.0", "cl", 1000L)
+  mk_sess(src, "slack:gpt:C1:1.0", "gpt", 2000L)
+  debug_assert(src.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'slack:cl:C1:1.0','cl',1000),(1,'slack:gpt:C1:1.0','gpt',2000)", []).is_ok(), "j1")
+  settle_tid(src, 1L, 2000L)
+  let p_cl = match station_store::chat_page(src, "sessions", base_codec::json_str("slack:cl:C1:1.0")) { Ok(r) => r; Err(e) => panic(e.message) }
+  let p_gpt = match station_store::chat_page(src, "sessions", base_codec::json_str("slack:gpt:C1:1.0")) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(p_gpt.length() == 1 && text_column(p_gpt[0], "conv") == "slack:cl:C1:1.0", "exported conv=anchor")
+
+  // Target DB simulating an older station without sessions.conv.
+  let dst = conv_db()
+  debug_assert(dst.exec("DROP INDEX IF EXISTS sessions_conv; DROP INDEX IF EXISTS sessions_conv_todo; DROP INDEX IF EXISTS sessions_conv_grouped; ALTER TABLE sessions DROP COLUMN conv;").is_ok(), "drop conv")
+  let state0 = station_store::HandoverImportState::new("A", "/tmp/a", "/tmp/b", "", here_station=Some("B"))
+  let rows : Array[Map[String, base_codec::Json]] = []
+  for r in p_cl { rows.push(r) }
+  for r in p_gpt { rows.push(r) }
+  let state1 = match station_store::import_rows_tx(dst, state0, "sessions", rows) { Ok((_, s)) => s; Err(e) => panic("import sessions: " + e.message) }
+  match dst.first("SELECT COUNT(*) AS n FROM sessions", []) {
+    Ok(Some(r)) => debug_assert(station_store::json_i64(sql_db::row_val(r, "n")).unwrap_or(0L) == 2L, "imported 2 sessions")
+    _ => panic("sessions count")
+  }
+  let t_rows = match station_store::chat_page(src, "threads", base_codec::json_int(1)) { Ok(r) => r; Err(e) => panic(e.message) }
+  let state2 = match station_store::import_rows_tx(dst, state1, "threads", t_rows) { Ok((_, s)) => s; Err(e) => panic("import threads: " + e.message) }
+  let ts_rows = match station_store::chat_page(src, "thread_sessions", base_codec::json_int(1), keys=["slack:cl:C1:1.0", "slack:gpt:C1:1.0"]) { Ok(r) => r; Err(e) => panic(e.message) }
+  let _ = match station_store::import_rows_tx(dst, state2, "thread_sessions", ts_rows) { Ok(s) => s; Err(e) => panic("import thread_sessions: " + e.message) }
+
+  // Upgrade schema (re-adds conv) and settle -> regrouping restored!
+  debug_assert(station_store::init_schema(dst, 1).is_ok(), "upgrade schema")
+  debug_assert(dst.run("UPDATE sessions SET ws=NULL", []).is_ok(), "showChat")
+  let dst_tid = match dst.first("SELECT id FROM threads WHERE channel='C1' AND thread_ts='1.0'", []) {
+    Ok(Some(r)) => station_store::json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+    _ => panic("dst thread")
+  }
+  settle_tid(dst, dst_tid, 3000L)
+  let got_conv = match station_store::conversation_of(dst, "slack:gpt:C1:1.0") { Ok(v) => v; Err(e) => panic(e.message) }
+  let ts_cnt = match dst.first("SELECT COUNT(*) AS n FROM thread_sessions WHERE thread=?1", [sql_db::int64_to_json(dst_tid)]) { Ok(Some(r)) => base_codec::json_stringify(sql_db::row_val(r, "n")); _ => "none" }
+  debug_assert(got_conv == "slack:cl:C1:1.0", "regrouped after upgrade: got=" + got_conv + " ts_cnt=" + ts_cnt)
+  src.close()
+  dst.close()
+}
+
+test "parity(conversation-extra): two-agent decider attribution (card assignee vs thread person) and cc thread deduplication" {
+  let db = conv_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'slack:T1','C1','10.1','Shared',100),(2,'chat','CHAT','cl:C1:10.1','Shared',100),(3,'slack:T1','C2','10.9','Other',100)", []).is_ok(), "threads")
+  mk_sess(db, "cl:C1:10.1", "cl", 100L)
+  mk_sess(db, "gpt:C1:10.1", "gpt", 200L)
+  debug_assert(db.run("UPDATE threads SET home='cl:C1:10.1' WHERE id=2", []).is_ok(), "home")
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'cl:C1:10.1','cl',100),(1,'gpt:C1:10.1','gpt',200),(2,'cl:C1:10.1','ember',100),(2,'gpt:C1:10.1','ember',200),(3,'gpt:C1:10.1','gpt',300)", []).is_ok(), "join")
+  settle_tid(db, 1L, 200L)
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1,'message','1','person','bo@x.com','check this',1000,NULL),(2,2,'message','2','agent','cl:C1:10.1','approve?',2100,'{\"type\":\"options\",\"assignee\":\"ada@x.com\",\"options\":[{\"label\":\"Yes\"}]}'),(2,3,'message','3','agent','gpt:C1:10.1','need key',2150,NULL)",
+      [],
+    ).is_ok(),
+    "entries",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need) VALUES('turn-1','cl:C1:10.1','input',2000,2200,'completed','need_decision','approve'),('turn-2','gpt:C1:10.1','input',2050,2250,'completed','need_help','need key')",
+      [],
+    ).is_ok(),
+    "turns",
+  )
+
+  debug_assert(db.run("INSERT OR REPLACE INTO thread_state(thread,last_n,said_n,person_n,letters) VALUES(2,3,3,1,0)", []).is_ok(), "thread_state")
+  debug_assert(db.exec("CREATE TABLE IF NOT EXISTS archive_last_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL, epoch TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS archive_last_guard(thread INTEGER PRIMARY KEY,epoch TEXT NOT NULL, before_n INTEGER,at INTEGER,ready INTEGER NOT NULL) WITHOUT ROWID; INSERT OR REPLACE INTO archive_last_meta VALUES(1,1,'e1'); INSERT OR REPLACE INTO archive_last_guard VALUES(2,'e1',NULL,2150,1); CREATE TRIGGER IF NOT EXISTS archive_last_insert AFTER INSERT ON entries BEGIN SELECT 'archive_last_v1'; END; CREATE TRIGGER IF NOT EXISTS archive_last_update AFTER UPDATE ON entries BEGIN SELECT 'archive_last_v1'; END; CREATE TRIGGER IF NOT EXISTS archive_last_delete AFTER DELETE ON entries BEGIN SELECT 'archive_last_v1'; END; CREATE TRIGGER IF NOT EXISTS archive_last_thread_delete AFTER DELETE ON threads BEGIN SELECT 'archive_last_v1'; END;").is_ok(), "archive_last")
+  // While agent 1's assigned card is pending, decider is ada@x.com.
+  let n1 = conv_read(db, "turnNotices", [("key", base_codec::json_str("cl:C1:10.1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))])
+  let list1 = match n1 { Arr(xs) => xs; _ => values(prop(n1, "notices")) }
+  debug_assert(list1.length() >= 1, "expected notice 1")
+  let to1 = values(prop(list1[0], "to"))
+  debug_assert(to1.length() == 1 && (match to1[0] { Str(s) => s == "ada@x.com"; _ => false }), "decider=ada@x.com")
+
+  // Close/withdraw card 2 -> agent 2's need_help decider resolves to bo@x.com.
+  debug_assert(db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(2,2,'cl:C1:10.1',2300)", []).is_ok(), "withdraw card")
+  let n2 = conv_read(db, "turnNotices", [("key", base_codec::json_str("gpt:C1:10.1")), ("since", base_codec::json_int(0)), ("ended", base_codec::json_null()), ("lang", base_codec::json_str("en"))])
+  let list2 = match n2 { Arr(xs) => xs; _ => values(prop(n2, "notices")) }
+  debug_assert(list2.length() >= 1, "expected notice 2")
+  let to2 = values(prop(list2[0], "to"))
+  debug_assert(to2.length() == 1 && (match to2[0] { Str(s) => s == "bo@x.com"; _ => false }), "decider=bo@x.com")
+
+  // cc index: prepare both members, verify shared Slack thread 1 is deduplicated (appears once) alongside thread 3.
+  let cc = builders_requested::Cc::new()
+  for k in ["cl:C1:10.1", "gpt:C1:10.1"] {
+    while true {
+      match cc.step(db, k, existing=true, limit=64) { Ok(true) => break; Ok(false) => (); Err(_) => panic("cc step") }
+    }
+  }
+  let cc_rows = match db.all("SELECT DISTINCT thread FROM cc_session_rows WHERE session IN ('cl:C1:10.1','gpt:C1:10.1') AND thread != 2 ORDER BY thread", []) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(cc_rows.length() == 2, "2 distinct external threads (1 deduplicated + 3)")
+  db.close()
+}

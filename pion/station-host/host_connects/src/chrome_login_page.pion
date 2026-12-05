@@ -1,0 +1,203 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+
+pub struct LoginPageLife {
+  stop : host_runtime::CancelToken
+  home_at_end : Mutex[Option[String]]
+  shown : Mutex[String]
+}
+
+pub fn LoginPageLife::new() -> LoginPageLife {
+  LoginPageLife::{stop:host_runtime::CancelToken::new(),home_at_end:Mutex::new(None),shown:Mutex::new("")}
+}
+
+pub fn LoginPageLife::visible(self : LoginPageLife, screen : String) -> Bool {
+  let target = self.shown.lock()
+  self.shown.unlock()
+  target != "" && screen == "browser:"+target && !host_runtime::cancelled(self.stop)
+}
+
+pub fn LoginPageLife::screen(self : LoginPageLife) -> Option[String] {
+  let target = self.shown.lock()
+  self.shown.unlock()
+  if target != "" && !host_runtime::cancelled(self.stop) { Some("browser:"+target) } else { None }
+}
+
+fn clear_login_target(shown : Mutex[String], target : String) -> Unit {
+  let active = shown.lock()
+  if active == target { shown.set("") }
+  shown.unlock()
+}
+
+pub struct LoginPageAsk {
+  pub id : String
+  pub generation : Int64
+  pub workspace : String
+  pub home : String
+  pub url : String
+  pub life : LoginPageLife
+}
+
+struct ChromeLoginTab {
+  generation : Int64
+  workspace : String
+  home : String
+  context : String
+  target : String
+  life : LoginPageLife
+  stop : host_runtime::CancelToken
+  passkeys : Mutex[Map[String,String]]
+}
+
+pub fn ConnectsHandle::open_login_page(self : ConnectsHandle, ask : LoginPageAsk) -> Result[String,String] {
+  let reply : Channel[Result[String,String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::OpenLoginPage(ask,reply)) { return Err("the browser is busy or stopping") }
+  reply.recv().unwrap_or(Err("the browser stopped"))
+}
+
+pub fn ConnectsHandle::close_login_page(self : ConnectsHandle, life : LoginPageLife, save_home : String) -> Unit {
+  let ended = life.home_at_end.lock()
+  if ended.is_none() { life.home_at_end.set(Some(save_home)) }
+  life.home_at_end.unlock()
+  host_runtime::cancel(life.stop)
+  // A full mailbox already has work to wake the browser and sweep cancelled pages.
+  let _ = self.browser.try_send(BrowserCmd::SweepLoginPages)
+}
+
+fn ChromeHost::drop_login_tab(self : ChromeHost, w : World, key : String, home : String) -> Unit {
+  let tab = match self.login_tabs.get(key) { Some(tab) => tab; None => return }
+  let _ = self.login_tabs.remove(key)
+  clear_login_target(tab.life.shown,tab.target)
+  host_runtime::cancel(tab.stop)
+  if let Some(chrome) = self.running() {
+    let params = base_codec::json_obj([input_word("browserContextId",tab.context)])
+    if home != "" {
+      if let Ok(doc) = chrome_cdp_call(w,chrome,"Storage.getCookies",params) {
+        let passkeys : Array[base_codec::Json] = []
+        let records = tab.passkeys.lock()
+        for id in records.keys() {
+          if let Ok(key) = base_codec::json_parse(records[id]) { passkeys.push(key) }
+        }
+        tab.passkeys.unlock()
+        let state = ChromeLoginState::{cookies:chrome_login_cookies(login_rows(doc,"cookies")),passkeys}
+        state.save(home)
+      }
+    }
+    let _ = chrome_cdp_call(w,chrome,"Target.disposeBrowserContext",params)
+  }
+}
+
+fn ChromeHost::sweep_login_tabs(self : ChromeHost, w : World) -> Unit {
+  for key in self.login_tabs.keys() {
+    let tab = self.login_tabs[key]
+    let home = tab.life.home_at_end.lock()
+    tab.life.home_at_end.unlock()
+    if let Some(home) = home { self.drop_login_tab(w,key,home) }
+  }
+}
+
+fn ChromeHost::login_page(self : ChromeHost, w : World, s : Scope, ask : LoginPageAsk) -> Result[String,String] {
+  self.sweep_login_tabs(w)
+  if host_runtime::cancelled(ask.life.stop) { return Err("the sign-in has ended") }
+  if valid_http_url(ask.url).is_none() { return Err("the sign-in did not give a browser URL") }
+  let chrome = self.ensure(w,s)?
+  if let Some(tab) = self.login_tabs.get(ask.id) {
+    if tab.generation != ask.generation { return Err("the sign-in has changed") }
+    if tab.workspace != ask.workspace { return Err("this login page is already open in another workspace") }
+    for target in chrome_tabs(w,chrome,tab.context)? {
+      if tab_string(target,"targetId") == tab.target { return Ok("browser:"+tab.target) }
+    }
+    self.drop_login_tab(w,ask.id,ask.home)
+  }
+  let created = chrome_cdp_call(w,chrome,"Target.createBrowserContext",base_codec::json_obj([("disposeOnDetach",base_codec::json_bool(false))]))?
+  let context = tab_string(created,"browserContextId")
+  if context == "" { return Err("Chrome did not create the sign-in context") }
+  let open = fn() -> Result[String,String] {
+    let kept = if ask.home == "" { ChromeLoginState::{cookies:[],passkeys:[]} } else { read_chrome_login_state(ask.home) }
+    chrome_login_restore(w,chrome,context,kept.cookies)
+    let page = chrome_cdp_call(w,chrome,"Target.createTarget",base_codec::json_obj([
+      input_word("url","about:blank"),input_word("browserContextId",context),("background",base_codec::json_bool(true)),
+    ]))?
+    let target = tab_string(page,"targetId")
+    if !valid_chrome_target(target) { return Err("Chrome did not open the sign-in page") }
+    let passkeys : Mutex[Map[String,String]] = Mutex::new(Map::new())
+    let records = passkeys.lock()
+    for kept in kept.passkeys { records.set(tab_string(kept,"credentialId"),base_codec::json_stringify(kept)) }
+    passkeys.unlock()
+    let ready : Channel[Result[Unit,String]] = Channel::new(1)
+    let stop = host_runtime::CancelToken::new()
+    let url = ask.url
+    let ws = chrome.ws
+    let shown = ask.life.shown
+    spawn(s,fn() -> Unit { run_login_passkeys(w,ws,stop,target,url,passkeys,ready,shown) })
+    self.login_tabs.set(ask.id,ChromeLoginTab::{generation:ask.generation,workspace:ask.workspace,home:ask.home,context,target,life:ask.life,stop,passkeys})
+    let _ = ready.recv().unwrap_or(Err("the sign-in's browser stopped"))?
+    if host_runtime::cancelled(ask.life.stop) { return Err("the sign-in has ended") }
+    Ok("browser:"+target)
+  }
+  let result = open()
+  if result.is_err() {
+    if self.login_tabs.contains(ask.id) { self.drop_login_tab(w,ask.id,"") }
+    else { let _ = chrome_cdp_call(w,chrome,"Target.disposeBrowserContext",base_codec::json_obj([input_word("browserContextId",context)])) }
+  }
+  result
+}
+
+fn ChromeHost::login_tab_view(self : ChromeHost, w : World, process : ChromeProcess, id : String) -> Option[BrowserViewOpen] {
+  for key in self.login_tabs.keys() {
+    let tab = self.login_tabs[key]
+    if tab.target != id || host_runtime::cancelled(tab.life.stop) { continue }
+    if let Ok(rows) = chrome_tabs(w,process,tab.context) {
+      for row in rows {
+        if tab_string(row,"targetId") != id { continue }
+        return Some(BrowserViewOpen::{ws:process.ws,stop:tab.stop,target:id,title:tab_string(row,"title"),url:tab_string(row,"url"),owner:"",login_workspace:Some(tab.workspace),frame_port:0})
+      }
+    }
+  }
+  None
+}
+
+fn ChromeHost::login_screens(self : ChromeHost, w : World, workspace : String) -> Result[ImmArray[BrowserScreenInfo],String] {
+  let rows : Array[BrowserScreenInfo] = []
+  if let Some(process) = self.running() {
+    for key in self.login_tabs.keys() {
+      let tab = self.login_tabs[key]
+      if tab.workspace != workspace || host_runtime::cancelled(tab.life.stop) { continue }
+      for target in chrome_tabs(w,process,tab.context)? {
+        if tab_string(target,"targetId") == tab.target {
+          rows.push(BrowserScreenInfo::{id:"browser:"+tab.target,owner:"",title:tab_string(target,"title"),url:tab_string(target,"url"),farview:false,closable:true})
+        }
+      }
+    }
+  }
+  Ok(rows.to_imm())
+}
+
+fn ChromeHost::close_login_screen(self : ChromeHost, w : World, target : String, workspace : String) -> Result[Unit,String] {
+  for key in self.login_tabs.keys() {
+    let tab = self.login_tabs[key]
+    if tab.target == target && tab.workspace == workspace && !host_runtime::cancelled(tab.life.stop) {
+      self.drop_login_tab(w,key,tab.home)
+      return Ok(())
+    }
+  }
+  Err("This screen is no longer on this station")
+}
+
+pub fn ConnectsHandle::login_browser_screens(self : ConnectsHandle, workspace : String) -> Result[ImmArray[BrowserScreenInfo],String] {
+  let answer : Channel[Result[ImmArray[BrowserScreenInfo],String]] = Channel::new(1)
+  if self.browser.try_send(BrowserCmd::LoginScreens(workspace,answer)) {
+    match answer.recv_timeout(8000L) { Ok(Some(screens)) => return screens; _ => () }
+  }
+  Err("the station's browser did not answer")
+}
+
+pub fn ConnectsHandle::close_login_screen(self : ConnectsHandle, id : String, workspace : String) -> Result[Unit,String] {
+  let target = browser_screen_segment(id).unwrap_or("")
+  let answer : Channel[Result[Unit,String]] = Channel::new(1)
+  if self.browser.try_send(BrowserCmd::CloseLoginScreen(target,workspace,answer)) {
+    match answer.recv_timeout(15000L) { Ok(Some(result)) => return result; _ => () }
+  }
+  Err("the station's browser did not answer")
+}

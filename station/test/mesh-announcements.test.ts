@@ -605,3 +605,103 @@ test("ScopeDirectory bounds excessive local underlay addresses while keeping sma
     assert.throws(() => descriptorOf(withCustom, scope, node), /invalid mesh neighbor address/);
   } finally { directory.close(); db.close(); }
 });
+
+test("Announcements.take and publish skip SQLite writes when cached state is already current", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mesh-announcements-lock-"));
+  const dbPath = join(dir, "mesh.db");
+  const source = new DatabaseSync(":memory:");
+  const target = new DatabaseSync(dbPath);
+  const blocker = new DatabaseSync(dbPath);
+  try {
+    target.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+    blocker.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+    const origin = new Announcements(source);
+    const rev1 = origin.publish(scope, descriptor(1234), signer);
+    const rev2 = origin.publish(scope, descriptor(1235), signer);
+    const rev3 = origin.publish(scope, descriptor(1236), signer);
+
+    const kept = new Announcements(target);
+    assert.equal(kept.take(rev2, scope, allowed), true);
+    const published = kept.publish(scope, descriptor(1235), signer);
+    assert.equal(JSON.parse(published.body).revision, 2);
+
+    // Hold the SQLite write lock from a second connection: no-op take (equal/older rev) and
+    // no-op publish (unchanged descriptor) must return from cache without blocking on SQLite.
+    blocker.exec("BEGIN IMMEDIATE");
+    try {
+      assert.equal(kept.take(rev2, scope, allowed), false);
+      assert.equal(kept.take(rev1, scope, allowed), false);
+      assert.deepEqual(kept.publish(scope, descriptor(1235), signer), published);
+      // Validation still runs before the cache short-circuit.
+      assert.throws(() => kept.take({ body: rev2.body, signature: "00".repeat(64) }, scope, allowed), /signature/);
+    } finally {
+      blocker.exec("ROLLBACK");
+    }
+
+    // Once unlocked, a strictly newer revision and a changed descriptor persist normally.
+    assert.equal(kept.take(rev3, scope, allowed), true);
+    assert.equal(JSON.parse(kept.list(scope, allowed)[0]!.body).revision, 3);
+    const bumped = kept.publish(scope, descriptor(1237), signer);
+    assert.equal(JSON.parse(bumped.body).revision, 4);
+
+    // If another process/instance advances the DB revision during a handover (e.g. rev 4 -> rev 5
+    // with a different descriptor), republishing the cached descriptor must notice the newer DB
+    // revision and advance to rev 6 rather than returning stale rev 4.
+    const handoverPeer = new Announcements(blocker);
+    const peerRev = handoverPeer.publish(scope, descriptor(1238), signer);
+    assert.equal(JSON.parse(peerRev.body).revision, 5);
+    const restored = kept.publish(scope, descriptor(1237), signer);
+    assert.equal(JSON.parse(restored.body).revision, 6);
+    assert.deepEqual(JSON.parse(restored.body).descriptor, descriptor(1237));
+  } finally {
+    blocker.close();
+    target.close();
+    source.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Through a hub (mesh/hub-sync.ts): the directory is exchanged with the hub as one peer (HUB_PEER), never with each
+// station of the workspace, and again as the hub tells of another station's change.
+test("through a hub the mesh directory is exchanged with the hub alone, none with each station", async () => {
+  const { ScopeSync } = await import("../src/mesh/scope-sync.ts");
+  const { workspaceScope } = await import("../src/mesh/enrollment-door.ts");
+  const { HUB_PEER } = await import("../src/mesh/hub-protocol.ts");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const data = mkdtempSync(join(tmpdir(), "mesh-scope-hub-"));
+  const db = new DatabaseSync(":memory:");
+  const workspace = "ws", origin = "https://example.test";
+  const scopes = workspaceScope(origin, workspace);
+  const membership = { workspace, peers: ["05", "06", "07"].map((b) => ({ id: b.repeat(32) })) };
+  const cloud = { data, peersCurrent: true, state: { origin, station: node }, relays: () => [], waysSaid: () => null,
+    memberships: () => [membership], fullMemberships: () => [membership], membership: (ws: string) => ws === workspace ? membership : null, listen: () => () => {},
+  } as unknown as import("../src/cloud/state.ts").Cloud;
+  const asked: string[] = [];
+  let heard: (() => void) | null = null;
+  const endpoint = { meshConfigure: async () => descriptor(1234, { node, privateKey }, scopes), meshRemove: async () => {} } as unknown as import("../src/mesh/endpoint.ts").Endpoint;
+  const sync = new ScopeSync(endpoint, db, cloud, signer, async (target, _ws, request: any) => {
+    asked.push(`${target}:${request.method}`);
+    heard?.();
+    return { versions: {}, records: [] };
+  }, async () => "[]", { after: () => () => {}, close: async () => {} }, undefined, true);
+  const exchanges = async (n: number) => {
+    while (asked.filter((a) => a.endsWith("meshScopes.exchange")).length < n) await new Promise<void>((r) => (heard = r));
+    heard = null;
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  try {
+    await exchanges(1);
+    assert.ok(asked.length > 0);
+    assert.deepEqual([...new Set(asked.map((a) => a.split(":")[0]))], [HUB_PEER], `asked: ${asked.join(", ")}`);
+    const before = asked.length;
+    sync.hubChanged(workspace);
+    await exchanges(2);
+    assert.ok(asked.length > before, "the hub's change brings it level again");
+    assert.deepEqual([...new Set(asked.map((a) => a.split(":")[0]))], [HUB_PEER]);
+  } finally { await sync.close(); db.close(); rmSync(data, { recursive: true, force: true }); }
+});

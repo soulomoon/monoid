@@ -1,4 +1,4 @@
-// A session's widget state and transcript file read by the MoonBit reader (station/mb src/readops/sessions.mbt;
+// A session's widget state and transcript file read by the reader (stillfail-pion;
 // read/pool.ts MOVED) as the worker reads them: states kept, not JSON, missing, a session not there; a transcript in its
 // place, in a project of no place, in a profile's own home, not written yet, of a runtime session not recorded.
 import assert from "node:assert/strict";
@@ -6,15 +6,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const put = (path: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, ""); };
 
-test("the MoonBit reader reads a session's widget state and transcript file as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads a session's widget state and transcript file as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-session-files-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "own", home: "homes/own" }, { id: "abs", home: join(data, "abs") }] }));

@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { archivePolicyIndexStep } from "./reference/backfill/archive-policy-index.ts";
 import { PAGE_LETTER_KEYS, pageLetterGcNeedsWork, pageLetterGcStep, pageLetterReady,
   pageLetterStep } from "./reference/backfill/page-letter-index.ts";
+import { installLegacySaid } from "../src/store/legacy-said-build.ts";
 import { buildLegacyEntryLookups } from "../src/store/legacy-said-builder.ts";
 import { Store } from "../src/store/store.ts";
 import { given, settle, testClock } from "./hub-fakes.ts";
@@ -266,4 +268,171 @@ test("idle page-letter cleanup does not probe the database for ordinary message 
       store.insertMessage({ thread, ts: `${n}`, authorKind: "agent", author: "worker", text: "words" });
     assert.equal(probes, 0);
   } finally { await builder.close(); store.close(); }
+});
+
+test("idle page-letter cleanup backs off periodic probes to 5 minutes while local thread deletion still wakes immediately", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "page-letter-gc-backoff-"));
+  const time = testClock();
+  const path = join(dir, "stillfail.db");
+  const { store, db, thread, put } = make(path, time.clock);
+  let checking = false, probes = 0;
+  const observedDb = new Proxy(db, { get(target, property) {
+    if (property === "prepare") return (sql: string) => {
+      if (checking && sql === "PRAGMA schema_version") probes++;
+      return target.prepare(sql);
+    };
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const observedStore = new Proxy(store, { get(target, property) {
+    if (property === "db") return observedDb;
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  class Backfill extends EventEmitter {
+    readonly threadId = 1;
+    readonly pending: unknown[] = [];
+    readonly ended = Promise.withResolvers<void>();
+    postMessage(message: unknown) { this.pending.push(message); }
+    unref() {}
+    async terminate() { this.emit("exit", 0); this.ended.resolve(); return 0; }
+  }
+  const workers: Backfill[] = [];
+  const builder = buildLegacyEntryLookups(observedStore, Promise.resolve(), "controlled", () => {
+    const worker = new Backfill();
+    workers.push(worker);
+    return worker;
+  });
+  const drainGc = async (worker: Backfill) => {
+    let batches = 0;
+    while (worker.pending.length > 0) {
+      assert.deepEqual(worker.pending.shift(), { kind: "page-letter-gc" });
+      assert.ok(++batches < 20);
+      worker.emit("message", pageLetterGcStep(db));
+    }
+    await given(worker.ended.promise, "the page-letter-gc worker exits after draining");
+  };
+  try {
+    await builder.ready;
+    await settle();
+    checking = true;
+    await time.adjust(4 * 60_000);
+    assert.equal(probes, 0, "no periodic PRAGMA schema_version probe runs before the 5-minute interval");
+    assert.equal(workers.length, 0);
+
+    // Local session deletion emits threadRemoved and wakes GC immediately without waiting for the 5-minute timer.
+    store.insertSession({ key: "s1", connect: "ds", runtime: "claude", profile: "cc", workspace: "/w/s1", token: "s1", createdAt: 1, lastActiveAt: 1 });
+    store.joinThread(thread, "s1", "chat");
+    for (let n = 1; n <= 10; n++) put.run(thread, n, "message", "letter", null);
+    finish(db, thread);
+    store.deleteSession("s1");
+    await settle();
+    assert.equal(workers.length, 1, "threadRemoved wakes page-letter-gc immediately");
+    await drainGc(workers[0]!);
+    assert.equal(pageLetterGcNeedsWork(db), false);
+
+    // Out-of-process thread deletion (no Store change event) is still caught at the 5-minute periodic check.
+    const other = store.openThread("ember", "CHAT", "out-of-process-gc", null, null).id;
+    for (let n = 1; n <= 10; n++) put.run(other, n, "message", "letter", null);
+    finish(db, other);
+    db.prepare("DELETE FROM entries WHERE thread=?").run(other);
+    db.prepare("DELETE FROM threads WHERE id=?").run(other);
+    assert.equal(pageLetterGcNeedsWork(db), true);
+    probes = 0;
+    await time.adjust(59_000);
+    assert.equal(probes, 0, "still quiet before the 5-minute tick");
+    assert.equal(workers.length, 1);
+    await time.adjust(1_000);
+    assert.ok(probes > 0, "periodic probe fires at 5 minutes");
+    assert.equal(workers.length, 2, "out-of-process garbage is picked up at the 5-minute tick");
+    await drainGc(workers[1]!);
+    assert.equal(pageLetterGcNeedsWork(db), false);
+  } finally { await builder.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("periodic probes stay at 5 s while another lookup is active and back off once non-GC lookups retire", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "page-letter-gc-retire-"));
+  const time = testClock();
+  const path = join(dir, "stillfail.db");
+  // Seed a store with a retiring non-GC lookup (`legacy-policy`) alongside `page-letter-gc`.
+  {
+    const seed = Store.open(path);
+    try {
+      const putPolicy = seed.db.prepare("INSERT INTO archive_policy(at,policy,author,summary,ws) VALUES(?,?,?,?,?)");
+      for (let n = 1; n <= 70; n++) putPolicy.run(n, JSON.stringify({ version: n }), '{"kind":"agent"}', `change ${n}`, "ws1");
+      seed.db.exec("DROP INDEX archive_policy_by_ws");
+    } finally { seed.close(); }
+  }
+  const store = Store.open(path, null, time.clock), db = store.db;
+  let checking = false, probes = 0;
+  const observedDb = new Proxy(db, { get(target, property) {
+    if (property === "prepare") return (sql: string) => {
+      if (checking && sql === "PRAGMA schema_version") probes++;
+      return target.prepare(sql);
+    };
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const observedStore = new Proxy(store, { get(target, property) {
+    if (property === "db") return observedDb;
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  class Backfill extends EventEmitter {
+    readonly threadId = 1;
+    readonly pending: unknown[] = [];
+    readonly ended = Promise.withResolvers<void>();
+    postMessage(message: unknown) { this.pending.push(message); }
+    unref() {}
+    async terminate() { this.emit("exit", 0); this.ended.resolve(); return 0; }
+  }
+  const workers: Backfill[] = [];
+  const builder = buildLegacyEntryLookups(observedStore, Promise.resolve(), "controlled", () => {
+    const worker = new Backfill();
+    workers.push(worker);
+    return worker;
+  });
+  try {
+    await settle();
+    assert.equal(workers.length, 1);
+    const worker = workers[0]!;
+    while (worker.pending.length > 0) {
+      assert.deepEqual(worker.pending.shift(), { kind: "legacy-policy" });
+      worker.emit("message", archivePolicyIndexStep(db));
+    }
+    await given(worker.ended.promise, "legacy-policy finishes and retires");
+    await builder.ready;
+    checking = true;
+    await time.adjust(4 * 60_000);
+    assert.equal(probes, 0, "once legacy-policy retires, periodic interval backs off from 5 s to 5 min");
+    await time.adjust(60_000);
+    assert.ok(probes > 0, "backed-off periodic probe still runs at 5 minutes");
+  } finally { await builder.close(); store.close(); }
+
+  // With a non-retiring legacy lookup present (`legacy-said`), periodic probes stay at 5 s.
+  const store2 = Store.open(path, null, time.clock), db2 = store2.db;
+  installLegacySaid(db2);
+  db2.prepare("UPDATE legacy_said_meta SET scanned=1 WHERE id=1").run();
+  let checking2 = false, probes2 = 0;
+  const observedDb2 = new Proxy(db2, { get(target, property) {
+    if (property === "prepare") return (sql: string) => {
+      if (checking2 && sql === "PRAGMA schema_version") probes2++;
+      return target.prepare(sql);
+    };
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const observedStore2 = new Proxy(store2, { get(target, property) {
+    if (property === "db") return observedDb2;
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const builder2 = buildLegacyEntryLookups(observedStore2, Promise.resolve(), "controlled", () => new Backfill());
+  try {
+    await builder2.ready;
+    await settle();
+    checking2 = true;
+    await time.adjust(5_000);
+    assert.ok(probes2 > 0, "periodic probe remains 5 s while legacy-said is active");
+  } finally { await builder2.close(); store2.close(); rmSync(dir, { recursive: true, force: true }); }
 });

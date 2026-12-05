@@ -1,0 +1,196 @@
+// What an S3/R2 target already holds of this station's copy, from `ListObjectsV2` (`list-type=2`), so a station
+// that restarts sends only what the bucket lacks. 1:1 with `station/src/replica/s3.ts` (`S3Client.listPrefix`, the key
+// walk of `S3Place.held`) feeding `station/src/replica/places.ts` `Known`:
+//
+//   <prefix>/<wsTag>/<originTag>/files/<fileTag>.enc     a file (attachment, transcript chunk, manifest object)
+//   <prefix>/<wsTag>/<originTag>/log/<gen>/<batch>.enc   a generation's batch
+//   <prefix>/<wsTag>/<originTag>/head/<gen>.enc          a generation's head (never skipped: re-put every level)
+//
+// A listed key is only ever taken as "held": a file tag is keyed by the target's encryption key and S3 makes an
+// object visible only once its PUT (or multipart completion) is whole, so a key present is an object sent. Anything
+// unsure (a refused or failed page, a body that is not a `ListBucketResult`) yields nothing held: the caller sends
+// everything, as without a listing (fail-safe: a copy is never left short on a guess).
+
+import "crypto"
+
+/// Most pages asked of one listing (S3 returns at most 1,000 keys a page).
+pub let S3_KNOWN_MAX_PAGES : Int = 2000
+/// Most keys one listing keeps: past it the listing stops where it is (what it found stays true).
+pub let S3_KNOWN_MAX_KEYS : Int = 1000000
+/// Most body bytes of one page (a 1,000-key page is ~350 KB).
+pub let S3_KNOWN_MAX_PAGE_BYTES : Int = 8 * 1024 * 1024
+
+/// `<prefix>/<wsTag>/<originTag>/`: what `S3Place.held` lists (`s3.ts` `held`, `#prefixed`).
+pub fn s3_known_base(target_prefix : String, enc_key : Bytes, ws : String, origin : String) -> String {
+  let rel = s3_ws_tag(enc_key, ws) + "/" + s3_origin_tag(enc_key, origin) + "/"
+  if target_prefix == "" {
+    rel
+  } else {
+    target_prefix + "/" + rel
+  }
+}
+
+/// What a listing of one target is good for: the target's place and the key its objects are sealed and tagged with.
+/// A change of any of these (another bucket under the same target id) makes what was known of it unknown.
+pub fn s3_known_fingerprint(target : NormalizedS3Target) -> String {
+  let sb = StringBuilder::new()
+  let parts = [
+    target.endpoint,
+    target.region,
+    target.bucket,
+    target.prefix,
+    if target.force_path_style { "path" } else { "vhost" },
+    target.access_key_id,
+    target.encryption_key,
+  ]
+  for i in 0..<parts.length() {
+    sb.write_string(parts[i].length().to_string())
+    sb.write_string(":")
+    sb.write_string(parts[i])
+    sb.write_string("\n")
+  }
+  crypto::sha256_hex(sb.to_string().to_bytes())
+}
+
+/// Whether `xml` has a whole `<tag ...>` ... `</tag>` element (namespace prefix allowed, as `extract_all_xml_tags`).
+fn xml_has_element(xml : String, tag : String) -> Bool {
+  let n = xml.length()
+  let mut open_end = -1
+  let mut i = 0
+  while i < n {
+    if xml.code_unit_at(i) == 60 {
+      let e = match_xml_tag_at(xml, i, tag, false)
+      if e >= 0 {
+        open_end = e
+        break
+      }
+    }
+    i = i + 1
+  }
+  if open_end < 0 {
+    return false
+  }
+  let mut k = open_end
+  while k < n {
+    if xml.code_unit_at(k) == 60 && match_xml_tag_at(xml, k, tag, true) >= 0 {
+      return true
+    }
+    k = k + 1
+  }
+  false
+}
+
+pub struct S3ListPage {
+  pub keys : Array[String]
+  /// The token of the next page: only where `IsTruncated` is `true` and a non-empty `NextContinuationToken` is given
+  /// (`s3.ts` `listPrefix`); else the listing is whole.
+  pub next : Option[String]
+}
+
+/// One `ListObjectsV2` page. Only a whole `ListBucketResult` is a page: an `<Error>` body, a cut-off body or anything
+/// else is refused, so no key of it is taken as held.
+pub fn parse_s3_list_page(xml : String) -> Result[S3ListPage, String] {
+  if !xml_has_element(xml, "ListBucketResult") {
+    if xml_has_element(xml, "Error") {
+      let code = extract_xml_tag(xml, "Code").unwrap_or("")
+      return Err("S3 ListObjectsV2 error " + code)
+    }
+    return Err("S3 ListObjectsV2 answered no ListBucketResult")
+  }
+  let keys = extract_all_xml_tags(xml, "Key")
+  let truncated = extract_xml_tag(xml, "IsTruncated")
+  let next = match (truncated, extract_xml_tag(xml, "NextContinuationToken")) {
+    (Some(t), Some(nt)) if t == "true" && nt != "" => Some(nt)
+    _ => None
+  }
+  Ok(S3ListPage::{ keys: keys, next: next })
+}
+
+/// What one listing found under `base`: file tags and `<gen>/<batch>` names, as `S3Place.held` sorts them.
+pub struct S3KnownListing {
+  pub base : String
+  pub file_tags : Array[String]
+  pub batches : Array[String]
+  pub mut pages : Int
+  pub mut keys : Int
+  /// Stopped at `S3_KNOWN_MAX_PAGES` / `S3_KNOWN_MAX_KEYS`: what was found holds, the rest is sent as unknown.
+  pub mut capped : Bool
+}
+
+pub fn S3KnownListing::new(base : String) -> S3KnownListing {
+  S3KnownListing::{ base: base, file_tags: [], batches: [], pages: 0, keys: 0, capped: false }
+}
+
+/// Sort one listed key into the listing (`s3.ts` `held`): `files/<tag>.enc` with a hash-shaped tag, `log/<gen>/<batch>.enc`
+/// with a generation and batch name; anything else under the base (heads, stray objects) is not counted as held.
+pub fn S3KnownListing::add_key(self : S3KnownListing, full_key : String) -> Unit {
+  if self.keys >= S3_KNOWN_MAX_KEYS {
+    self.capped = true
+    return
+  }
+  self.keys = self.keys + 1
+  let bl = self.base.length()
+  if full_key.length() <= bl || full_key.slice(0, bl) != self.base {
+    return
+  }
+  let rel = full_key.slice(bl, full_key.length())
+  let n = rel.length()
+  if n <= 4 || rel.slice(n - 4, n) != ".enc" {
+    return
+  }
+  if rel.starts_with("files/") {
+    let tag = rel.slice(6, n - 4)
+    if is_hash(tag) {
+      self.file_tags.push(tag)
+    }
+  } else if rel.starts_with("log/") {
+    let rest = rel.slice(4, n - 4)
+    let mut slash = -1
+    for i in 0..<rest.length() {
+      if rest.code_unit_at(i) == 47 {
+        slash = i
+        break
+      }
+    }
+    if slash > 0 {
+      let gen = rest.slice(0, slash)
+      let batch = rest.slice(slash + 1, rest.length())
+      if is_gen(gen) && is_batch(batch) {
+        self.batches.push(gen + "/" + batch)
+      }
+    }
+  }
+}
+
+/// Take one page's body: its keys, and the token to ask next with (`None`: whole, or stopped at a cap).
+pub fn S3KnownListing::take_page(self : S3KnownListing, xml : String) -> Result[Option[String], String] {
+  let page = parse_s3_list_page(xml)?
+  self.pages = self.pages + 1
+  for i in 0..<page.keys.length() {
+    self.add_key(page.keys[i])
+    if self.capped {
+      return Ok(None)
+    }
+  }
+  match page.next {
+    Some(t) => if self.pages >= S3_KNOWN_MAX_PAGES {
+      self.capped = true
+      Ok(None)
+    } else {
+      Ok(Some(t))
+    }
+    None => Ok(None)
+  }
+}
+
+/// The `ListObjectsV2` query of one page under `base` (`s3.ts` `listPrefix`).
+pub fn s3_known_list_query(base : String, token : Option[String]) -> Map[String, String] {
+  let q : Map[String, String] = Map::new()
+  q.set("list-type", "2")
+  q.set("prefix", base)
+  match token {
+    Some(t) => q.set("continuation-token", t)
+    None => ()
+  }
+  q
+}

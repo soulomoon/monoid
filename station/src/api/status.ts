@@ -298,7 +298,7 @@ export class WaitingTracker {
 }
 
 /// The local status's socket, for as long as the station runs: none where there are no Unix sockets (Windows, as
-/// station/mb/src/station_main/run.mbt has it).
+/// stillfail-pion has it).
 export const StatusLive = Layer.effectDiscard(
   Effect.gen(function* () {
     if (!platform.hasUnixSockets) return;

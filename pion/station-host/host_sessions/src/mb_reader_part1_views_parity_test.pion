@@ -1,0 +1,508 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Real-SQLite parity tests in host_sessions for:
+// - station/test/mb-reader-archive-look.test.ts
+// - station/test/mb-reader-changed.test.ts
+// - station/test/mb-reader-entries.test.ts
+// - station/test/mb-reader-jobs.test.ts
+// - station/test/mb-reader-line-separators.test.ts
+// - station/test/mb-reader-machine.test.ts
+
+fn mb_views_db() -> sql_db::Db {
+  if !host_shim::shell_active() {
+    let _ = host_shim::start("/tmp", false)
+  }
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  db
+}
+
+fn mb_views_ask(
+  db : sql_db::Db,
+  client : builders_core::ShellClient,
+  data : String,
+  op : String,
+  args : base_codec::Json,
+  lang~ : String = "en",
+  names~ : Array[base_codec::Json] = [],
+) -> Result[String, (Int, String)] {
+  let asked = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", args),
+    ("lang", base_codec::json_str(lang)),
+    ("names", base_codec::json_arr(names)),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  let reader = reader_data::Reader::new(client, data, "/")
+  for _ in 0..<4 {
+    let got = db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[reader_data::ReadResult, readops_core::ReadError] {
+      reader.answer_in_result(db, op, asked, readops_core::ReadSignals::new())
+    })
+    match got {
+      Ok(reader_data::ReadResult::PreSerialized(text)) => return Ok(text)
+      Ok(reader_data::ReadResult::JsonVal(j)) => return Ok(sql_db::stringify_json(j))
+      Err(readops_core::ReadError::Refused(503, m)) => match bring_on(db, m) {
+        Ok(true) => continue
+        Ok(false) => return Err((503, m))
+        Err(e) => return Err((503, e))
+      }
+      Err(readops_core::ReadError::Refused(status, m)) => return Err((status, m))
+      Err(e) => return Err((500, readops_core::read_error_message(e)))
+    }
+  }
+  Err((503, "bring_on exhausted"))
+}
+
+fn mb_views_ok(db : sql_db::Db, op : String, args : base_codec::Json) -> String {
+  let client = builders_core::ShellClient::new(routed=Some(fn(_op : String, _raw : String, _payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    Ok(host_shim::ShellDone::{ id: 1L, error: "ENOENT", json: "", bytes: None })
+  }))
+  match mb_views_ask(db, client, "/tmp", op, args) {
+    Ok(s) => s
+    Err((code, msg)) => panic(op + " failed (" + code.to_string() + "): " + msg)
+  }
+}
+
+test "mb-reader-archive-look: archiveLook reports idle/shown/bound/pinned/waiting/upJob sessions, own chats, keep cap, and 40->20 thread cap" {
+  let db = mb_views_db()
+  debug_assert(db.exec(
+    "CREATE TABLE IF NOT EXISTS archive_mark_meta(kind TEXT PRIMARY KEY, version INTEGER NOT NULL, last_rowid INTEGER, end_rowid INTEGER, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS archive_pin_rows(session TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(session, position)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS archive_keep_rows(thread INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(thread, position)) WITHOUT ROWID;" +
+    "INSERT OR REPLACE INTO archive_mark_meta(kind,version,last_rowid,end_rowid,complete) VALUES('kept',1,NULL,NULL,1),('pins',1,NULL,NULL,1);" +
+    "CREATE TABLE IF NOT EXISTS session_up_job_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, fresh INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS session_up_job_scopes(session TEXT PRIMARY KEY, last_rowid INTEGER, end_rowid INTEGER, complete INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS session_up_job_rows(session TEXT NOT NULL, job_rowid INTEGER NOT NULL, PRIMARY KEY(session, job_rowid)) WITHOUT ROWID;" +
+    "INSERT OR REPLACE INTO session_up_job_meta(id,version,fresh) VALUES(1,1,1);" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+    "INSERT OR REPLACE INTO latest_thread_meta VALUES(1,1);" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_scopes(session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER, complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_rows(session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(session,has_last DESC,last_delivery DESC,joined_at DESC,member_rowid DESC)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS latest_thread_members(thread INTEGER NOT NULL, session TEXT NOT NULL, PRIMARY KEY(thread,session)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS archive_last_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;" +
+    "INSERT OR REPLACE INTO archive_last_meta VALUES(1,1);" +
+    "CREATE TABLE IF NOT EXISTS archive_last_guard(thread INTEGER PRIMARY KEY, before_n INTEGER, at INTEGER, ready INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TRIGGER IF NOT EXISTS archive_last_insert AFTER INSERT ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread=NEW.thread; END;" +
+    "CREATE TRIGGER IF NOT EXISTS archive_last_update AFTER UPDATE ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread=OLD.thread OR thread=NEW.thread; END;" +
+    "CREATE TRIGGER IF NOT EXISTS archive_last_delete AFTER DELETE ON entries BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread=OLD.thread; END;" +
+    "CREATE TRIGGER IF NOT EXISTS archive_last_thread_delete AFTER DELETE ON threads BEGIN /* archive_last_v1 */ DELETE FROM archive_last_guard WHERE thread=OLD.id; END;"
+  ).is_ok(), "archive_mark_meta + session_up_job_meta + latest_thread_meta + archive_last")
+  let add_sess = fn(key : String, at : Int, conn : String, ws : Option[String]) {
+    let wsv = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+    debug_assert(db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,'claude','cc','/w',?1,1,?3,?4)",
+      [base_codec::json_str(key), base_codec::json_str(conn), base_codec::json_int(at), wsv],
+    ).is_ok(), "sess " + key)
+  }
+  add_sess("old", 1000, "ember", None)
+  add_sess("shown", 1000, "ember", None)
+  debug_assert(db.exec("UPDATE sessions SET shown_at = 9500 WHERE key = 'shown'").is_ok(), "shown_at")
+  add_sess("fresh", 9900, "ember", None)
+  add_sess("running", 1000, "ember", None)
+  debug_assert(db.exec("UPDATE sessions SET running = 1 WHERE key = 'running'").is_ok(), "running")
+  add_sess("archived", 1000, "ember", None)
+  debug_assert(db.exec("UPDATE sessions SET archived_at = 2000 WHERE key = 'archived'").is_ok(), "archived")
+  add_sess("bound", 2000, "ember", None)
+  debug_assert(db.exec("INSERT INTO bindings(connect,session_key) VALUES('team','bound')").is_ok(), "binding")
+  add_sess("pinned", 3000, "ember", None)
+  debug_assert(db.exec("INSERT INTO pins(viewer,session,at) VALUES('me@x','pinned',1); INSERT OR IGNORE INTO archive_pin_rows(session,position) VALUES('pinned',1)").is_ok(), "pin")
+  add_sess("slack-one", 7000, "team", None)
+  add_sess("other-a", 1000, "ember", Some("ws-other"))
+  add_sess("other-b", 1100, "ember", Some("ws-other"))
+  add_sess("home-named", 1200, "ember", Some("ws-home"))
+  add_sess("conv-member", 8000, "ember", None)
+  debug_assert(db.exec("UPDATE sessions SET conv = 'old' WHERE key = 'conv-member'").is_ok(), "conv")
+  add_sess("waiting", 1500, "ember", None)
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared,need,about_thread,about_n,about_ts,wait_seconds,wait_for,wait_watch) VALUES('w1','waiting','input',1400,1450,'completed','need_decision','a call',1,2,'3',60,'ci',1)").is_ok(), "turn w1")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('o1','old','input',900,950,'completed','final')").is_ok(), "turn o1")
+  debug_assert(db.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES('up','old','svc','true','/',9000,'tok','running',1,0,'/dev/null',0); INSERT OR IGNORE INTO session_up_job_rows(session,job_rowid) SELECT 'old', rowid FROM jobs WHERE id='up'").is_ok(), "up job")
+
+  // Own chats: idle, recent, kept, hidden
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','idle','Idle',100),(2,'chat','CHAT','recent','Recent',100),(3,'chat','CHAT','kept','Kept',100),(4,'chat','CHAT','hidden','Hidden',100)").is_ok(), "own chats")
+  debug_assert(db.exec("UPDATE threads SET hidden_at = 5 WHERE id = 4").is_ok(), "hidden")
+  debug_assert(db.exec("INSERT INTO kept_chats(viewer,thread) VALUES('me@x',3); INSERT OR IGNORE INTO archive_keep_rows(thread,position) VALUES(3,1)").is_ok(), "kept")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1','person','p@x','m1',1200),(2,1,'message','2','person','p@x','m2',9800)").is_ok(), "msgs")
+
+  // Session in 40 Slack threads: capped at 20 in archiveLook
+  add_sess("releases", 1000, "ember", None)
+  for i in 0..<40 {
+    let tid = 100 + i
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(?1,'slack:T1','C2',?2,100,'releases')", [base_codec::json_int(tid), base_codec::json_str("5000." + i.to_string())]).is_ok(), "rel thread")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'releases','team',1)", [base_codec::json_int(tid)]).is_ok(), "rel join")
+  }
+
+  let res0 = mb_views_ok(db, "archiveLook", base_codec::json_obj([
+    ("now", base_codec::json_int(10000)),
+    ("after", base_codec::json_int(5000)),
+    ("slackAfter", base_codec::json_int(2000)),
+    ("keep", base_codec::json_int(0)),
+  ]))
+  debug_assert(res0.contains("\"key\":\"old\""), "old in archiveLook")
+  debug_assert(res0.contains("\"pinned\":true"), "pinned:true")
+  debug_assert(res0.contains("\"bound\":true"), "bound:true")
+  debug_assert(res0.contains("\"upJob\":true"), "upJob:true")
+  debug_assert(res0.contains("\"ending\":\"need_help\""), "ending need_help")
+  debug_assert(res0.contains("\"title\":\"Idle\""), "Idle own chat")
+  debug_assert(!res0.contains("\"title\":\"Kept\""), "Kept own chat excluded")
+  debug_assert(!res0.contains("\"title\":\"Hidden\""), "Hidden own chat excluded")
+  debug_assert(res0.contains("\"next\":"), "next timestamp present")
+  // Verify 40-thread releases session is capped at exactly 20 threads and includes newest thread 139
+  let j0 = match base_codec::json_parse(res0) { Ok(j) => j; Err(e) => panic(e) }
+  let mut rel_threads_len = -1
+  let mut rel_has_newest = false
+  match base_codec::json_get(j0, "sessions") {
+    Some(Arr(sess_list)) => {
+      for s in sess_list {
+        match base_codec::json_get(s, "row") {
+          Some(row) => match base_codec::json_get(row, "key") {
+            Some(Str("releases")) => match base_codec::json_get(s, "facts") {
+              Some(facts) => match base_codec::json_get(facts, "threads") {
+                Some(Arr(ts)) => {
+                  rel_threads_len = ts.length()
+                  for item in ts {
+                    match base_codec::json_get(item, "thread") {
+                      Some(th) => match base_codec::json_get(th, "id") {
+                        Some(Num(v, _)) => if v == 139.0 { rel_has_newest = true }
+                        _ => ()
+                      }
+                      None => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+              None => ()
+            }
+            _ => ()
+          }
+          None => ()
+        }
+      }
+    }
+    _ => panic("expected sessions array in res0")
+  }
+  debug_assert(rel_threads_len == 20, "releases session capped at 20 threads, got " + rel_threads_len.to_string())
+  debug_assert(rel_has_newest, "releases session includes newest thread 139")
+
+  // Verify default keep=20 keeps all (< 20 per workspace -> 0 sessions returned)
+  let res_default = mb_views_ok(db, "archiveLook", base_codec::json_obj([
+    ("now", base_codec::json_int(10000)),
+    ("after", base_codec::json_int(5000)),
+    ("slackAfter", base_codec::json_int(2000)),
+  ]))
+  let j_def = match base_codec::json_parse(res_default) { Ok(j) => j; Err(e) => panic(e) }
+  match base_codec::json_get(j_def, "sessions") {
+    Some(Arr(arr)) => debug_assert(arr.length() == 0, "default keep=20 leaves 0 sessions, got " + arr.length().to_string())
+    _ => panic("expected sessions array")
+  }
+
+  // Verify keep=4 with home='ws-home' includes home-named, whereas home=null excludes it
+  let res_k4_null = mb_views_ok(db, "archiveLook", base_codec::json_obj([
+    ("now", base_codec::json_int(10000)),
+    ("after", base_codec::json_int(5000)),
+    ("slackAfter", base_codec::json_int(2000)),
+    ("keep", base_codec::json_int(4)),
+    ("home", base_codec::json_null()),
+  ]))
+  let res_k4_home = mb_views_ok(db, "archiveLook", base_codec::json_obj([
+    ("now", base_codec::json_int(10000)),
+    ("after", base_codec::json_int(5000)),
+    ("slackAfter", base_codec::json_int(2000)),
+    ("keep", base_codec::json_int(4)),
+    ("home", base_codec::json_str("ws-home")),
+  ]))
+  debug_assert(!res_k4_null.contains("\"key\":\"home-named\""), "keep=4 home=null keeps home-named")
+  debug_assert(res_k4_home.contains("\"key\":\"home-named\""), "keep=4 home=ws-home returns home-named")
+  debug_assert(!res_k4_home.contains("\"key\":\"other-a\""), "ws-other keeps its 2 sessions")
+  db.close()
+}
+
+test "mb-reader-changed: changed filters runtimes/digests and chatMarks own=1 returns 7 fields with strict workspace isolation" {
+  let db = mb_views_db()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('sa','ember','sa','claude','cc','/w','sa',1,500,'ws-a'),('sb','ember','sb','grok','cc','/w','sb',1,400,'ws-b')").is_ok(), "sessions")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','a','A',100),(2,'chat','CHAT','b','B',90)").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'sa','ember',1),(2,'sb','ember',1)").is_ok(), "join")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1','person','p@x','hello a',100),(2,1,'message','2','person','p@x','hello b',90)").is_ok(), "msgs")
+  debug_assert(db.exec("INSERT INTO reads(viewer,thread,n,at) VALUES('p@x',1,1,10),('p@x',2,1,20)").is_ok(), "reads")
+  debug_assert(db.exec("INSERT INTO pins(viewer,session,at) VALUES('p@x','sa',10),('p@x','sb',20)").is_ok(), "pins")
+  debug_assert(db.exec("INSERT INTO kept_chats(viewer,thread) VALUES('p@x',1),('p@x',2)").is_ok(), "kept")
+  debug_assert(db.exec("INSERT INTO hidden_chats(viewer,thread) VALUES('p@x',1),('p@x',2)").is_ok(), "hidden")
+  debug_assert(db.exec("INSERT INTO muted_chats(viewer,thread) VALUES('p@x',1),('p@x',2)").is_ok(), "muted")
+  debug_assert(db.exec("INSERT INTO dismissed(viewer,thread,n,at) VALUES('p@x',1,1,10),('p@x',2,1,20)").is_ok(), "dismissed")
+
+  let viewer_a = base_codec::json_obj([
+    ("email", base_codec::json_str("p@x")),
+    ("workspace", base_codec::json_str("ws-a")),
+    ("home", base_codec::json_bool(false)),
+  ])
+
+  // chatMarks own=true: exact 7 fields, only ws-a (sa / thread 1), never ws-b (sb / thread 2)
+  let own_raw = mb_views_ok(db, "chatMarks", base_codec::json_obj([
+    ("viewer", viewer_a),
+    ("scope", base_codec::json_null()),
+    ("own", base_codec::json_bool(true)),
+  ]))
+  let own_j = match base_codec::json_parse(own_raw) { Ok(j) => j; Err(e) => panic(e) }
+  match own_j {
+    Obj(fs) => debug_assert(fs.length() == 7, "own=true returns exactly 7 fields, got " + fs.length().to_string())
+    _ => panic("expected object")
+  }
+  debug_assert(own_raw.contains("\"sa\"") && !own_raw.contains("\"sb\""), "own=true pins isolated to ws-a: " + own_raw)
+  debug_assert(own_raw.contains("\"1:1\"") && !own_raw.contains("\"2:1\""), "own=true dismissed isolated to ws-a")
+
+  // chatMarks own=false: includes card, need, openers, still isolated to ws-a
+  let full_raw = mb_views_ok(db, "chatMarks", base_codec::json_obj([
+    ("viewer", viewer_a),
+    ("scope", base_codec::json_null()),
+    ("own", base_codec::json_bool(false)),
+  ]))
+  debug_assert(full_raw.contains("\"card\"") && full_raw.contains("\"need\"") && full_raw.contains("\"openers\""), "own=false includes extra fields")
+  debug_assert(!full_raw.contains("\"sb\""), "own=false pins isolated to ws-a")
+
+  // Scoped chatMarks requesting forbidden ws-b session/thread directly: must be empty
+  let scoped_raw = mb_views_ok(db, "chatMarks", base_codec::json_obj([
+    ("viewer", viewer_a),
+    ("scope", base_codec::json_obj([
+      ("sessions", base_codec::json_arr([base_codec::json_str("sb")])),
+      ("threads", base_codec::json_arr([base_codec::json_int(2)])),
+    ])),
+    ("own", base_codec::json_bool(true)),
+  ]))
+  debug_assert(!scoped_raw.contains("\"sb\"") && !scoped_raw.contains("\"2\""), "scoped forbidden ws-b filtered out: " + scoped_raw)
+
+  // changed on sessions with digest match returns rows:[]
+  let sess_whole = mb_views_ok(db, "sessions", base_codec::json_obj([
+    ("connect", base_codec::json_null()),
+    ("archived", base_codec::json_bool(false)),
+    ("viewer", viewer_a),
+    ("lang", base_codec::json_str("en")),
+  ]))
+  let sess_arr = match base_codec::json_parse(sess_whole) { Ok(Arr(a)) => a; _ => panic("expected sessions array") }
+  debug_assert(sess_arr.length() == 1, "ws-a sees 1 session")
+  let d_sa = readops_core::digest(sess_arr[0])
+  let delta = mb_views_ok(db, "changed", base_codec::json_obj([
+    ("op", base_codec::json_str("sessions")),
+    ("args", base_codec::json_obj([
+      ("connect", base_codec::json_null()),
+      ("archived", base_codec::json_bool(false)),
+      ("viewer", viewer_a),
+      ("lang", base_codec::json_str("en")),
+    ])),
+    ("id", base_codec::json_str("key")),
+    ("held", base_codec::json_obj([("sa", base_codec::json_str(d_sa)), ("gone", base_codec::json_str("abc"))])),
+    ("runtimes", base_codec::json_arr([base_codec::json_str("claude")])),
+  ]))
+  debug_assert(delta.contains("\"rows\":[]") && delta.contains("\"order\":[\"sa\"]"), "matching digest returns 0 rows: " + delta)
+  db.close()
+}
+
+test "mb-reader-entries: entries and letters resolve edits, agentIdentity, legacy options, coded noticeCode, bad lists, and 400/404 paging" {
+  let db = mb_views_db()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,title,runtime,profile,model,workspace,token,created_at,last_active_at,original_runtime) VALUES('a1','ember','a1','Agent one','claude','cc','opus','/w','a1',1,1,NULL),('a2','ember','a2',NULL,'codex','cc','gpt','/w','a2',1,1,'claude')").is_ok(), "sessions")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','c','Chat',1)").is_ok(), "thread")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a1','ember',1),(1,'a2','ember',1)").is_ok(), "join")
+
+  let att = "[{\"name\":\"a.png\",\"path\":\"/a.png\",\"size\":3,\"width\":2,\"height\":1}]"
+  let ident = "{\"runtime\":\"claude\",\"model\":\"sonnet\"}"
+  let notice_ok = "{\"key\":\"station.notice.cannotStartWhy\",\"args\":{\"why\":{\"key\":\"station.claudeAuth.refreshFailed\"}},\"failed\":true}"
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,attachments,client) VALUES(1,1,'message','1','person','p@x','hello',1001,?1,'web')", [base_codec::json_str(att)]).is_ok(), "e1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,attachments) VALUES(1,2,'edit',1,'person','p@x','hello, edited',1002,?1)", [base_codec::json_str(att)]).is_ok(), "e2")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,agent_identity,declared) VALUES(1,3,'message','3','agent','a1','said with what ran',1003,?1,'all_done')", [base_codec::json_str(ident)]).is_ok(), "e3")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,options) VALUES(1,4,'message','4','agent','a2','options from before cards',1004,'[\"a\",\"b\"]')").is_ok(), "e4")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,notice) VALUES(1,5,'message','5','station','station','cannot start',1005,?1)", [base_codec::json_str(notice_ok)]).is_ok(), "e5")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,notice) VALUES(1,6,'message','6','station','station','bad notice','1006','\"station.notice.stopped\"')").is_ok(), "e6")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,quotes,attachments) VALUES(1,7,'message','7','person','p@x','bad list',1007,'[{\"author\":1}]','nope')").is_ok(), "e7")
+  debug_assert(db.exec("INSERT INTO letters(thread,n,ts,author_kind,author,text,attachments,at,letter) VALUES(1,1,'l1','agent','a1','in',NULL,5,'{\"way\":\"in\",\"title\":\"From far\",\"link\":\"x\"}'),(1,2,'l2','person','p@x','out',NULL,6,'{\"way\":\"out\",\"title\":\"To far\"}'),(1,3,'l3','person','p@x','odd',NULL,7,'not json')").is_ok(), "letters")
+
+  let client = builders_core::ShellClient::new(routed=Some(fn(_op : String, _raw : String, _payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    Ok(host_shim::ShellDone::{ id: 1L, error: "ENOENT", json: "", bytes: None })
+  }))
+  let names = [base_codec::json_arr([base_codec::json_str("p@x"), base_codec::json_str("Pat")])]
+  let ent = match mb_views_ask(db, client, "/tmp", "entries", base_codec::json_obj([("thread", base_codec::json_int(1)), ("params", base_codec::json_arr([]))]), names=names) {
+    Ok(s) => s
+    Err((c, m)) => panic("entries failed " + c.to_string() + ": " + m)
+  }
+  debug_assert(ent.contains("hello, edited"), "edited text in entries")
+  debug_assert(ent.contains("\"authorName\":\"Pat\""), "name resolved to Pat")
+  debug_assert(ent.contains("\"authorModel\":\"sonnet\"") && ent.contains("\"authorRuntime\":\"claude\""), "agentIdentity projected")
+  debug_assert(ent.contains("\"card\":{\"type\":\"options\",\"options\":[\"a\",\"b\"]}"), "legacy options promoted to card")
+  debug_assert(ent.contains("\"noticeCode\":{\"key\":\"station.notice.cannotStartWhy\""), "valid noticeCode included")
+  debug_assert(!ent.contains("station.notice.stopped"), "string notice ignored (not object)")
+  debug_assert(ent.contains("\"client\":\"web\""), "client preserved")
+
+  // Letters read
+  let lts = match mb_views_ask(db, client, "/tmp", "letters", base_codec::json_obj([("thread", base_codec::json_int(1)), ("params", base_codec::json_arr([]))]), names=names) {
+    Ok(s) => s
+    Err((c, m)) => panic("letters failed " + c.to_string() + ": " + m)
+  }
+  debug_assert(lts.contains("\"way\":\"in\"") && lts.contains("\"way\":\"out\""), "letters read in/out: " + lts)
+
+  // Invalid paging -> 400; missing thread -> 404
+  match mb_views_ask(db, client, "/tmp", "entries", base_codec::json_obj([("thread", base_codec::json_int(1)), ("params", base_codec::json_arr([base_codec::json_arr([base_codec::json_str("after"), base_codec::json_str("-1")])]))])) {
+    Err((400, _)) => ()
+    other => panic("expected 400 for after=-1, got " + match other { Ok(s) => s; Err((c, m)) => c.to_string() + " " + m })
+  }
+  match mb_views_ask(db, client, "/tmp", "entries", base_codec::json_obj([("thread", base_codec::json_int(9999)), ("params", base_codec::json_arr([]))])) {
+    Err((404, _)) => ()
+    other => panic("expected 404 for missing thread, got " + match other { Ok(s) => s; Err((c, m)) => c.to_string() + " " + m })
+  }
+  db.close()
+}
+
+test "mb-reader-jobs: job and jobLog handle notices, CRLF, missing/empty logs, lines parsing, and 404 missing job" {
+  let db = mb_views_db()
+  let crlf_path = "/tmp/mb-reader-jobs-crlf-" + host_shim::pid().to_string() + ".log"
+  let empty_path = "/tmp/mb-reader-jobs-empty-" + host_shim::pid().to_string() + ".log"
+  let none_path = "/tmp/mb-reader-jobs-none-" + host_shim::pid().to_string() + ".log"
+  debug_assert(station_sys::write_file_atomic(crlf_path, "one\r\ntwo\r\nthree\r\n".to_bytes()), "write crlf")
+  debug_assert(station_sys::write_file_atomic(empty_path, "".to_bytes()), "write empty")
+
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','ember','s','claude','cc','/w','s',1,1,NULL)").is_ok(), "sess")
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES('crlf','s','job crlf','run','',NULL,'t-crlf','running',7,NULL,10,NULL,1,?1,0),('none','s','job none','run','/c',NULL,'t-none','running',7,NULL,10,NULL,1,?2,0),('empty','s','job empty','run','/c',NULL,'t-empty','running',7,NULL,10,NULL,1,?3,2)", [base_codec::json_str(crlf_path), base_codec::json_str(none_path), base_codec::json_str(empty_path)]).is_ok(), "jobs")
+  for i in 0..<25 {
+    debug_assert(db.run("INSERT INTO job_notices(job_id,at,text) VALUES('crlf',?1,?2)", [base_codec::json_int(100 + (i % 7)), base_codec::json_str("notice " + i.to_string())]).is_ok(), "notice")
+  }
+
+  let client = builders_core::ShellClient::new()
+  let j_crlf = match mb_views_ask(db, client, "/tmp", "job", base_codec::json_obj([("id", base_codec::json_str("crlf"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("job crlf: " + c.to_string() + " " + m)
+  }
+  debug_assert(!j_crlf.contains("\"outputAt\":null") && j_crlf.contains("\"notices\":["), "job crlf has non-null outputAt & notices: " + j_crlf)
+
+  let log_2 = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("crlf")), ("lines", base_codec::json_str("2"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog 2: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_2.contains("\"text\":\"two\\nthree\""), "CRLF stripped & last 2 lines: " + log_2)
+
+  // Empty log -> empty text, null outputAt
+  let log_empty = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("empty"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog empty: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_empty.contains("\"text\":\"\"") && log_empty.contains("\"outputAt\":null"), "empty log -> empty text + null outputAt")
+
+  // Missing log -> empty text, null outputAt
+  let log_none = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("none"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog none: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_none.contains("\"text\":\"\"") && log_none.contains("\"outputAt\":null"), "missing log -> empty text + null outputAt")
+
+  // lines edge cases: "0" clamps to 1 line, "abc" & "2000" & overflow default/clamp to all 3 lines; missing job -> 404
+  let log_0 = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("crlf")), ("lines", base_codec::json_str("0"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog 0: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_0.contains("\"text\":\"three\""), "lines=0 clamps to 1 line: " + log_0)
+  let log_abc = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("crlf")), ("lines", base_codec::json_str("abc"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog abc: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_abc.contains("\"text\":\"one\\ntwo\\nthree\""), "lines=abc defaults to 200 lines: " + log_abc)
+  let log_over = match mb_views_ask(db, client, "/tmp", "jobLog", base_codec::json_obj([("id", base_codec::json_str("crlf")), ("lines", base_codec::json_str("18446744073709551616"))])) {
+    Ok(s) => s
+    Err((c, m)) => panic("jobLog overflow: " + c.to_string() + " " + m)
+  }
+  debug_assert(log_over.contains("\"text\":\"one\\ntwo\\nthree\""), "lines overflow handled cleanly")
+  match mb_views_ask(db, client, "/tmp", "job", base_codec::json_obj([("id", base_codec::json_str("missing"))])) {
+    Err((404, _)) => ()
+    other => panic("expected 404 for missing job")
+  }
+  let _ = host_shim::shell_sync("fs.remove", sql_db::stringify_json(base_codec::json_obj([("path", base_codec::json_str(crlf_path))])))
+  let _ = host_shim::shell_sync("fs.remove", sql_db::stringify_json(base_codec::json_obj([("path", base_codec::json_str(empty_path))])))
+  db.close()
+}
+
+test "mb-reader-line-separators: latestMessages preserves U+2028/U+2029 bytes and frame header escapes them" {
+  let db = mb_views_db()
+  let ls = "\u{2028}"
+  let ps = "\u{2029}"
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','c',?1,1)", [base_codec::json_str("Line" + ls + "separated")]).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1','person','p@x',?1,10),(1,2,'message','2','person','p@x',?2,20),(1,3,'message','3','person','p@x',?3,30)", [
+    base_codec::json_str("one" + ls + "two"),
+    base_codec::json_str("para" + ps + "graph"),
+    base_codec::json_str("both " + ls + ps + " and \\u2028 written out"),
+  ]).is_ok(), "entries")
+
+  let res = mb_views_ok(db, "latestMessages", base_codec::json_obj([
+    ("thread", base_codec::json_int(1)),
+    ("limit", base_codec::json_int(10)),
+  ]))
+  debug_assert(res.contains("one" + ls + "two"), "raw U+2028 bytes preserved in body: " + res)
+  debug_assert(res.contains("para" + ps + "graph"), "raw U+2029 bytes preserved in body")
+  let hdr = host_shim::format_stdout_frame_header([("id", base_codec::json_str("id" + ls + ps))], 42)
+  debug_assert(!hdr.contains(ls) && !hdr.contains(ps) && hdr.contains("\\u2028") && hdr.contains("\\u2029"), "frame header escapes U+2028/U+2029: " + hdr)
+  db.close()
+}
+
+test "mb-reader-machine: memory rejects traversal workspace ids and machineSession enforces runtime/id validation and en/zh errors" {
+  let db = mb_views_db()
+  let client = builders_core::ShellClient::new(routed=Some(fn(_op : String, _raw : String, _payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    Ok(host_shim::ShellDone::{ id: 1L, error: "ENOENT", json: "", bytes: None })
+  }))
+
+  // memory rejects traversal workspace id
+  match mb_views_ask(db, client, "/tmp", "memory", base_codec::json_obj([("workspace", base_codec::json_str("../up"))])) {
+    Err((400, msg)) => debug_assert(msg.contains("not a workspace id"), "traversal workspace error: " + msg)
+    other => panic("expected 400 for ../up")
+  }
+
+  // machineSession rejects unsupported runtime with 404
+  match mb_views_ask(db, client, "/tmp", "machineSession", base_codec::json_obj([
+    ("lang", base_codec::json_str("en")),
+    ("runtime", base_codec::json_str("gemini")),
+    ("id", base_codec::json_str("c-1")),
+  ])) {
+    Err((404, msg)) => debug_assert(msg.contains("no runtime gemini"), "unsupported runtime: " + msg)
+    other => panic("expected 404 for gemini")
+  }
+
+  let roots = base_codec::json_obj([
+    ("claude", base_codec::json_str("/tmp/mb-machine-nonexistent-claude")),
+    ("codex", base_codec::json_str("/tmp/mb-machine-nonexistent-codex")),
+  ])
+
+  // machineSession rejects path traversal id
+  match mb_views_ask(db, client, "/tmp", "machineSession", base_codec::json_obj([
+    ("lang", base_codec::json_str("en")),
+    ("runtime", base_codec::json_str("claude")),
+    ("id", base_codec::json_str("../c-1")),
+    ("roots", roots),
+  ])) {
+    Err((400, _)) => ()
+    Err((404, _)) => ()
+    other => panic("expected 400/404 for ../c-1")
+  }
+
+  // machineSession missing id returns localized en/zh 404
+  match mb_views_ask(db, client, "/tmp", "machineSession", base_codec::json_obj([
+    ("lang", base_codec::json_str("en")),
+    ("runtime", base_codec::json_str("claude")),
+    ("id", base_codec::json_str("c-9")),
+    ("roots", roots),
+  ])) {
+    Err((404, msg)) => debug_assert(msg.contains("No such local session: c-9"), "en 404: " + msg)
+    other => panic("expected 404 en for c-9")
+  }
+  match mb_views_ask(db, client, "/tmp", "machineSession", base_codec::json_obj([
+    ("lang", base_codec::json_str("zh")),
+    ("runtime", base_codec::json_str("claude")),
+    ("id", base_codec::json_str("c-9")),
+    ("roots", roots),
+  ])) {
+    Err((404, msg)) => debug_assert(msg.contains("c-9"), "zh 404: " + msg)
+    other => panic("expected 404 zh for c-9")
+  }
+  db.close()
+}

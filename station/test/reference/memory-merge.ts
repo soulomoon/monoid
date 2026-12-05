@@ -1,4 +1,4 @@
-// The TypeScript the station merged the agents' memory with before it moved to the MoonBit program (station/mb
+// The TypeScript the station merged the agents' memory with before it moved to the reader (stillfail-pion
 // src/memory, reader `--builder memory`: station/src/share/memory-mb.ts), kept for the tests to compare the program
 // with (test/mb-memory-merge.test.ts): this file's functions as share/memory-merge.ts had them, and what of
 // share/memory.ts moved with them (`decide`, the files read by `#read`, as `readMemory`).
@@ -505,6 +505,11 @@ const own = (m: number) => (m & 0o077) === 0;
 /// Which of two records is the newer: the later, then the station of the greater id, then the greater hash.
 const newer = (a: Rec, b: Rec) => (a.at !== b.at ? a.at > b.at : a.by !== b.by ? a.by > b.by : a.hash > b.hash);
 const history = (r: Rec) => [r.hash, ...r.prev].filter((h) => h !== "");
+/// Whether `a` was made after `b` itself, not only after a version of the same content before it (memory.ts `descends`).
+const descends = (a: Rec, b: Rec): boolean => {
+  const head = b.hash !== "" ? b.hash : (b.prev[0] ?? "");
+  return a.at > b.at && head !== "" && a.prev.includes(head);
+};
 
 export type Outcome = { kind: "keep" } | { kind: "take"; rec: Rec } | { kind: "merge"; rec: Rec; content: Buffer | null; beside: { path: string; rec: Rec; content: Buffer } | null };
 
@@ -694,8 +699,8 @@ export function compactProjectsJsonl(text: string): string {
 export function decide(path: string, mine: Rec | undefined, theirs: Rec, contentOf: (hash: string) => Buffer | null, nameOf: (station: string) => string): Outcome {
   if (mine === undefined) return { kind: "take", rec: theirs };
   if (mine.hash === theirs.hash) return newer(theirs, mine) ? { kind: "take", rec: theirs } : { kind: "keep" };
-  if (theirs.prev.includes(mine.hash) && mine.hash !== "") return { kind: "take", rec: theirs };
-  if (mine.prev.includes(theirs.hash) && theirs.hash !== "") return { kind: "keep" };
+  if (descends(theirs, mine)) return { kind: "take", rec: theirs };
+  if (descends(mine, theirs)) return { kind: "keep" };
   // Deleted on one and still there on the other: what is there stays (an edit is not lost to a delete).
   if (theirs.hash === "" && mine.hash === "") return newer(theirs, mine) ? { kind: "take", rec: theirs } : { kind: "keep" };
   const [w, l] = newer(theirs, mine) ? [theirs, mine] : [mine, theirs];

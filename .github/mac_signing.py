@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """still.fail's macOS signing on the organization's Mac: the identity (AFK's Developer ID, `identity` below) and
-Apple's notary service at hand, for the Mac app (.github/release-desktop.py, apps/mbui/scripts/beta.sh) and the
+Apple's notary service at hand, for the Mac app (.github/release-desktop.py, pion/app/scripts/beta.sh) and the
 station's native parts (.github/sign-station.sh).
 
 The keychain is AFK's (cue.surf's), the one AFK-surf/Cue signs and notarizes its apps with: its Developer ID

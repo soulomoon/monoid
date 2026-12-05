@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export type CardOutcomeField = "adb" | "rig" | "signin" | "vault";
+export type CardOutcomeField = "adb" | "password" | "rig" | "signin" | "vault";
 export type CardOutcome = {
   id: string;
   thread: number;
@@ -50,16 +50,16 @@ export function cardEditPage(db: DatabaseSync, thread: number, target: string, b
 
 /// The queue's table, under `name`.
 const outboxTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name}(thread INTEGER NOT NULL,ts TEXT NOT NULL,id INTEGER NOT NULL,
-        agent TEXT NOT NULL,field TEXT NOT NULL CHECK(field IN ('adb','rig','signin','vault')),
+        agent TEXT NOT NULL,field TEXT NOT NULL CHECK(field IN ('adb','password','rig','signin','vault')),
         close_card INTEGER NOT NULL CHECK(close_card IN (0,1)),outcome TEXT NOT NULL,
         PRIMARY KEY(thread,ts,id)) WITHOUT ROWID`;
 
-/// A queue made before a rig's card had an outcome (2026-11-10) names the fields it takes in a CHECK, which SQLite
+/// A queue made before a rig's or password's card had an outcome names the fields it takes in a CHECK, which SQLite
 /// does not alter: made again with one more, the outcomes waiting in it kept (a few rows at most: it is emptied as
-/// they are applied), the first time a rig's outcome is queued. A caller's savepoint holds it.
+/// they are applied). A caller's savepoint holds it.
 function takeRigOutcomes(db: DatabaseSync): void {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='card_outbox'").get()?.sql;
-  if (typeof sql !== "string" || sql.includes("'rig'")) return;
+  if (typeof sql !== "string" || (sql.includes("'rig'") && sql.includes("'password'"))) return;
   db.exec(`${outboxTable("card_outbox_wider")};
     INSERT INTO card_outbox_wider SELECT thread,ts,id,agent,field,close_card,outcome FROM card_outbox;
     DROP TABLE card_outbox;
@@ -130,7 +130,7 @@ export function saveWithCardOutcome(db: DatabaseSync, item: Omit<CardOutcome, "i
   db.exec("SAVEPOINT card_outbox_save");
   try {
     if (!hasCardOutbox(db)) installCardOutbox(db);
-    if (item.field === "rig") takeRigOutcomes(db);
+    if (item.field === "rig" || item.field === "password") takeRigOutcomes(db);
     save();
     const id = enqueueCardOutcome(db, item);
     db.exec("RELEASE card_outbox_save");

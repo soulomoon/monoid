@@ -1,0 +1,177 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_upkeep"
+import "sql_db"
+import "station_sessions"
+import "station_sys"
+
+// The agents' memory and skills as members' pages ask them (api/routes/usage.ts `/memory`, sessions.ts `/skills`):
+// GET /memory read as the reader reads it (`memory`), a member of a joined workspace that workspace's; PUT /memory a
+// person's edit (share/memory.ts `edit`) on the memory's thread, waited for off the sessions actor; GET /skills the
+// slash-invocable skills of a new chat before it is made (`skillsForRuntime`).
+
+// A member's edit of the memory, waited for on the wait pool.
+struct MemoryEditJob {
+  memory : host_upkeep::MemoryHandle
+  ask : host_mesh::MemberAsk
+  ws : String
+}
+
+fn MemoryEditJob::run(self : MemoryEditJob) -> Unit {
+  let body = match base_codec::json_parse(self.ask.body) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
+  let path = match base_codec::json_get(body, "path") { Some(Str(p)) => p; _ => "" }
+  let text = match base_codec::json_get(body, "text") { Some(Str(t)) => Some(t); _ => None }
+  let base = match base_codec::json_get(body, "baseHash") { None | Some(Null) => Ok(None); Some(Str(b)) => Ok(Some(b)); Some(_) => Err("baseHash must be a SHA-256") }
+  let (status, out) = match (text, base) {
+    (None, _) if host_upkeep::editable_path(path) => (400, "{\"error\":\"text must be a string\"}")
+    (_, Err(e)) if host_upkeep::editable_path(path) => (400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    (t, b) => self.memory.edit(self.ws, path, t.unwrap_or(""), match b { Ok(x) => x; Err(_) => None })
+  }
+  self.ask.answer(status, "application/json", out)
+}
+
+// `GET /memory` (the reader's `memory`): a home member's the home workspace's, another's their workspace's.
+fn memory_read(w : World, db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk) -> host_http::Reply {
+  let args : Array[(String, base_codec::Json)] = if ask.viewer.home { [] } else { [("workspace", base_codec::json_str(ask.viewer.workspace))] }
+  reader_op(w, db, data, names, ask.headers, "memory", args)
+}
+
+// The station's agent home (config.json `agentHome`, in the data directory where it is not absolute).
+fn skills_agent_home(w : World, data : String) -> String {
+  let agent = match disk_json(w, data + "/config.json") { Ok(c) => match base_codec::json_get(c, "agentHome") { Some(Str(a)) if a != "" => a; _ => "agent" }; Err(_) => "agent" }
+  if agent.starts_with("/") { agent } else { data + "/" + agent }
+}
+
+fn skill_fs() -> station_sessions::SkillFs {
+  let kind = fn(p : String) -> String {
+    match station_sys::realpath(p) { Some(real) => match station_sys::lstat_raw(real) { Some(raw) => raw.split("|")[0]; None => "" }; None => "" }
+  }
+  station_sessions::SkillFs::{
+    list_dir: fn(d : String) -> Array[String] { station_sys::read_dir(d).unwrap_or([]) },
+    is_file: fn(p : String) -> Bool { kind(p) == "file" },
+    is_dir: fn(p : String) -> Bool { kind(p) == "dir" },
+    read_head: fn(p : String, most : Int) -> Option[String] { match station_sys::read_range(p, 0L, most.to_int64()) { Some(b) => Some(b.to_string()); None => None } },
+    canonical: fn(p : String) -> String { station_sys::realpath(p).unwrap_or(p) },
+  }
+}
+
+// `pickProfileFor`: the profile asked for where it serves `ws`, else the first enabled one of the runtime there.
+fn skills_profile(w : World, data : String, ws : String, home : String, runtime : Option[String], profile : String) -> (Option[base_codec::Json], Array[String]) {
+  let cfg = disk_json(w, data + "/config.json").unwrap_or(base_codec::json_obj([]))
+  let profiles = match base_codec::json_get(cfg, "profiles") { Some(Arr(xs)) => xs; _ => [] }
+  // (`allowedIn`: a borrowed copy serves the workspaces its host named, another all but those it is withheld from)
+  let at = if ws != "" { ws } else { home }
+  let serves = fn(p : base_codec::Json) -> Bool {
+    let share = prop(p, "share")
+    if base_codec::json_get(share, "borrowed") is Some(Bool(true)) {
+      return at == "" || !(base_codec::json_get(share, "workspaces") is Some(Arr(_))) || string_items(prop(share, "workspaces")).contains(at)
+    }
+    at == "" || !string_items(prop(p, "withheld")).contains(at)
+  }
+  let runtimes_of = fn(p : base_codec::Json) -> Array[String] {
+    let rs = string_items(prop(p, "runtimes"))
+    if rs.length() > 0 { rs } else { match base_codec::json_get(p, "runtime") { Some(Str(r)) => [r]; _ => ["claude"] } }
+  }
+  let allowed : Array[base_codec::Json] = []
+  for p in profiles { if !(base_codec::json_get(p, "enabled") is Some(Bool(false))) && serves(p) { allowed.push(p) } }
+  let home_of = fn(p : base_codec::Json) -> String { let h = field(p, "home"); if h.starts_with("/") { h } else { data + "/" + h } }
+  let agy : Array[String] = []
+  if runtime == Some("agy") { for p in allowed { if runtimes_of(p).contains("agy") { agy.push(home_of(p)) } } }
+  if profile != "" { for p in profiles { if field(p, "id") == profile && serves(p) { return (Some(p), agy) } } }
+  match runtime {
+    None => (None, agy)
+    Some(rt) => {
+      for p in allowed { if runtimes_of(p).contains(rt) { return (Some(p), agy) } }
+      (None, agy)
+    }
+  }
+}
+
+// The folders of preset `id` of the workspace whose agent home is `home` (its presets.json), and its name.
+fn preset_skill_dirs(w : World, home : String, id : String) -> (Array[String], String) {
+  if id == "" { return ([], "") }
+  let presets = match disk_json(w, home + "/presets.json") { Ok(j) => match base_codec::json_get(j, "presets") { Some(Arr(xs)) => xs; _ => [] }; Err(_) => [] }
+  for p in presets {
+    if field(p, "id") != id { continue }
+    let dirs : Array[String] = []
+    match base_codec::json_get(p, "dirs") { Some(Arr(ds)) => { for d in ds { let path = field(d, "path"); if path != "" { dirs.push(path) } } }; _ => () }
+    return (dirs, field(p, "name"))
+  }
+  ([], "")
+}
+
+// `GET /skills?runtime=&preset=&profile=` (`skillsForRuntime`).
+fn skills_listed(w : World, data : String, viewer : host_mesh::Viewer, query : String) -> host_http::Reply {
+  let param = fn(k : String) -> String { match query_param("?" + query, k) { Some(v) => v; None => "" } }
+  let runtime = station_sessions::normalize_skill_runtime(match param("runtime") { "" => None; r => Some(r) })
+  let home = home_workspace(w, data).unwrap_or("")
+  let ws = viewer.workspace
+  let (profile, agy) = skills_profile(w, data, ws, home, runtime, param("profile"))
+  let agent_home = skills_agent_home(w, data)
+  let ws_home = match station_sessions::workspace_agent_home_path(agent_home, if ws == "" { None } else { Some(ws) }, if home == "" { None } else { Some(home) }) { Ok(h) => h; Err(_) => agent_home }
+  // (a preset asked for: the skills its folders bring, presets.ts `get` of the workspace's presets.json)
+  let (preset_dirs, preset_name) = preset_skill_dirs(w, ws_home, param("preset"))
+  let profile_home = match profile { Some(p) => { let h = field(p, "home"); Some(if h.starts_with("/") { h } else { data + "/" + h }) }; None => None }
+  let resolved = station_sessions::collect_skills(skill_fs(), station_sessions::CollectSkillsOptions::{
+    runtime: runtime, profile_home: profile_home, profile_is_machine: match profile { Some(p) => base_codec::json_get(p, "machine") is Some(Bool(true)); None => false },
+    fallback_agy_homes: agy, cwd: None, workspace_skills_dir: Some(ws_home + "/skills"), preset_dirs: preset_dirs, site_skills_dir: match env_get(w, "STILLFAIL_SITE_SKILLS") { Some(s) if s != "" => Some(s); _ => None },
+    home_dir: station_sys::homedir(),
+  })
+  let listed = station_sessions::ListedSkills::{ runtime: runtime, skills: station_sessions::to_listed_skills(resolved, preset_name) }
+  reply(200, base_codec::json_stringify(listed.to_json()))
+}
+
+// `GET /sessions/:key/skills` (sessions.ts `sessionSkillsRoute`): slash-invocable skills for session `key`.
+fn session_skills_listed(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, key : String) -> host_http::Reply {
+  let row = match db.first("SELECT runtime, profile, workspace, cwd, ws FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return said(404, "unknown session " + key)
+    Err(e) => return said(500, e.message)
+  }
+  let rt_raw = text_column(row, "runtime")
+  let runtime = station_sessions::normalize_skill_runtime(if rt_raw == "" { None } else { Some(rt_raw) })
+  let home = home_workspace(w, data).unwrap_or("")
+  let row_ws = text_column(row, "ws")
+  let ws = if row_ws != "" { row_ws } else { viewer.workspace }
+  let (profile, agy) = skills_profile(w, data, ws, home, runtime, text_column(row, "profile"))
+  let agent_home = skills_agent_home(w, data)
+  let ws_home = match station_sessions::workspace_agent_home_path(agent_home, if ws == "" { None } else { Some(ws) }, if home == "" { None } else { Some(home) }) { Ok(h) => h; Err(_) => agent_home }
+  let wd = text_column(row, "workspace")
+  let cwd_col = text_column(row, "cwd")
+  let eff_cwd = if cwd_col != "" { Some(cwd_col) } else if wd != "" { Some(wd) } else { None }
+  let preset_dirs : Array[String] = []
+  let mut preset_name = ""
+  if cwd_col == "" && wd != "" {
+    match disk_json(w, wd + "/.stillfail-preset.json") {
+      Ok(pj) => {
+        preset_name = field(pj, "name")
+        match base_codec::json_get(pj, "dirs") { Some(Arr(ds)) => { for d in ds { let p = field(d, "path"); if p != "" { preset_dirs.push(p) } } }; _ => () }
+      }
+      Err(_) => ()
+    }
+  }
+  let profile_home = match profile { Some(p) => { let h = field(p, "home"); Some(if h.starts_with("/") { h } else { data + "/" + h }) }; None => None }
+  let ws_skills_dir = if cwd_col != "" { None } else { Some(ws_home + "/skills") }
+  let resolved = station_sessions::collect_skills(skill_fs(), station_sessions::CollectSkillsOptions::{
+    runtime: runtime, profile_home: profile_home, profile_is_machine: match profile { Some(p) => base_codec::json_get(p, "machine") is Some(Bool(true)); None => false },
+    fallback_agy_homes: agy, cwd: eff_cwd, workspace_skills_dir: ws_skills_dir, preset_dirs: preset_dirs, site_skills_dir: match env_get(w, "STILLFAIL_SITE_SKILLS") { Some(s) if s != "" => Some(s); _ => None },
+    home_dir: station_sys::homedir(),
+  })
+  let listed = station_sessions::ListedSkills::{ runtime: runtime, skills: station_sessions::to_listed_skills(resolved, preset_name) }
+  reply(200, base_codec::json_stringify(listed.to_json()))
+}
+
+// The memory's and skills' routes of a member; None for another route.
+fn memory_route(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, path : String, query : String) -> Option[host_http::Reply] {
+  match (ask.method, path) {
+    ("GET", "/memory") => Some(memory_read(w, db, owner.data, owner.names, ask))
+    ("PUT", "/memory") => {
+      let memory = match owner.memory { Some(m) => m; None => return Some(said(503, "station starting")) }
+      let ws = if ask.viewer.home { "" } else { ask.viewer.workspace }
+      if pool.submit(Job::MemoryEdit(MemoryEditJob::{ memory: memory, ask: ask, ws: ws })) { None } else { Some(said(503, "the station is busy; try again shortly")) }
+    }
+    ("GET", "/skills") => Some(skills_listed(w, owner.data, ask.viewer, query))
+    _ => Some(said(404, "no route"))
+  }
+}

@@ -1,4 +1,4 @@
-// The station's watch over its own memory: this Node process and the MoonBit programs it runs (read/mb-reader.ts
+// The station's watch over its own memory: this Node process and the reader programs it runs (read/mb-reader.ts
 // MbProcess.live: the readers, the serving programs, the builders), which the watch over the agents' processes leaves
 // out (jobs/memory.ts: the station and the runners are never units). Sampled every SAMPLE_MS (a sample of this machine).
 //
@@ -16,7 +16,7 @@
 //   own, so what one of them leaked is given back too. What is only idle never gets there: its first sample past the
 //   hard limit is past the soft one too (softLimitOf is under hardRssOf), which lets it go, and the next is under.
 //   Never an exit: where there is no launcher (a checkout, a test) it is only said, and what is idle let go.
-// - The front (the MoonBit program the launcher keeps the station's iroh endpoint in, native/launcher/src/front.rs) is
+// - The front (the reader the launcher keeps the station's iroh endpoint in, native/launcher/src/front.rs) is
 //   counted apart: a Node's handover leaves it running, so it is never in the whole a handover is asked for (one that
 //   leaked would have Node handed over every STARTUP_MS for nothing). It counts towards the soft limit (the machine's
 //   room is one), and held past hardFrontOf for SUSTAINED samples it is said, and `restartFront` asked where given.

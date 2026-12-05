@@ -456,13 +456,41 @@ test("what can be made again known by what is in it or beside it, never by a bar
   dir("bare/_build");
   dir("bare/deps");
   dir("bare/.mooncakes");
+  // Python virtual environments of any name: PEP 405 pyvenv.cfg with non-empty home, plus bin/Scripts and lib/Lib.
+  write(join(p, "venv/pyvenv.cfg"), "home = /usr/bin\ninclude-system-site-packages = false\n");
+  dir("venv/bin");
+  dir("venv/lib");
+  write(join(p, ".venv/pyvenv.cfg"), "version = 3.12\r\nhome = /opt/python/bin\r\n");
+  dir(".venv/bin");
+  dir(".venv/lib");
+  write(join(p, "win-venv/pyvenv.cfg"), "home=C:\\Python312\r\n");
+  dir("win-venv/Scripts");
+  dir("win-venv/Lib");
+  write(join(p, "py-no-home/pyvenv.cfg"), "version = 3.12\n");
+  dir("py-no-home/bin");
+  dir("py-no-home/lib");
+  write(join(p, "py-empty-home/pyvenv.cfg"), "home = \t \n");
+  dir("py-empty-home/bin");
+  dir("py-empty-home/lib");
+  write(join(p, "py-no-bin/pyvenv.cfg"), "home = /usr/bin\n");
+  dir("py-no-bin/lib");
+  write(join(p, "py-no-lib/pyvenv.cfg"), "home = /usr/bin\n");
+  dir("py-no-lib/bin");
+  write(join(p, "py-file-bin/pyvenv.cfg"), "home = /usr/bin\n");
+  write(join(p, "py-file-bin/bin"), "not a dir");
+  dir("py-file-bin/lib");
   const found = [
     "ex/_build", "ex/deps", "mb/_build", "mb/.mooncakes", "work/_build",
     "mb-new/_build", "mb-new/.mooncakes", "mb-pkg/_build",
     "repo/src/lib/sub/_build", "repo-new/src/lib/sub/_build",
     "DerivedData-App", "rs-a", "rs-b", "rs-c",
+    "venv", ".venv", "win-venv",
   ];
-  const not = ["outer/inner/_build", "outer/loose/_build", "only-products", "rs-tag-only", "other-cache", "no-tag", "bare/_build", "bare/deps", "bare/.mooncakes", "repo/src", "ex"];
+  const not = [
+    "outer/inner/_build", "outer/loose/_build", "only-products", "rs-tag-only", "other-cache", "no-tag",
+    "bare/_build", "bare/deps", "bare/.mooncakes", "repo/src", "ex",
+    "py-no-home", "py-empty-home", "py-no-bin", "py-no-lib", "py-file-bin",
+  ];
   for (const d of found) {
     assert.equal(rebuildableKind(join(p, d)), "found", d);
     assert.equal(await rebuildableSoon(join(p, d)), "found", `${d} (off the thread)`);
@@ -490,10 +518,17 @@ test("archive cleanup takes one known by what is in it, inside a checkout, only 
     write(join(p, d, "CACHEDIR.TAG"), TAG);
     write(join(p, d, ".rustc_info.json"), "{}");
   };
-  write(join(p, ".gitignore"), "/ignored-out\n_build/\n.mooncakes/\nlogs/\n");
+  const venv = (root: string, d: string) => {
+    write(join(root, d, "pyvenv.cfg"), "home = /usr/bin\n");
+    write(join(root, d, "bin/python"), "x");
+    write(join(root, d, "lib/site.py"), "x");
+  };
+  write(join(p, ".gitignore"), "/ignored-out\n_build/\n.mooncakes/\nlogs/\n.venv/\n");
   cargo("ignored-out");
   cargo("kept-out");
   cargo("logs/rs");
+  venv(p, ".venv");
+  venv(p, "kept-venv");
   write(join(p, "mix.exs"), "x");
   write(join(p, "_build/dev/x.beam"), "x");
   write(join(p, "deps/jason/mix.exs"), "x");
@@ -505,6 +540,8 @@ test("archive cleanup takes one known by what is in it, inside a checkout, only 
   // (by its name, as before: untracked, it goes ignored or not)
   write(join(p, "node_modules/dependency.js"), "x");
   assert.equal(await safeToRemove(join(p, "ignored-out")), true, "ignored by its path");
+  assert.equal(await safeToRemove(join(p, ".venv")), true, "git-ignored Python venv inside checkout");
+  assert.equal(await safeToRemove(join(p, "kept-venv")), false, "unignored Python venv inside checkout kept");
   assert.equal(await safeToRemove(join(p, "_build")), true, "ignored as a directory");
   assert.equal(await safeToRemove(join(p, "mb-new/_build")), true, "moon.mod _build ignored inside checkout");
   assert.equal(await safeToRemove(join(p, "mb-new/.mooncakes")), true, "moon.mod .mooncakes ignored inside checkout");
@@ -517,12 +554,14 @@ test("archive cleanup takes one known by what is in it, inside a checkout, only 
   const q = temp();
   write(join(q, "out/CACHEDIR.TAG"), TAG);
   write(join(q, "out/.rustc_info.json"), "{}");
+  venv(q, "py-venv");
   write(join(q, "mb-standalone/moon.mod"), 'name: "demo"\n');
   write(join(q, "mb-standalone/_build/a.o"), "x");
   write(join(q, "mb-standalone/.mooncakes/core/x.mbt"), "x");
   write(join(q, "mb-pkg-only/moon.pkg"), "import {}\n");
   write(join(q, "mb-pkg-only/_build/a.o"), "x");
   assert.equal(await safeToRemove(join(q, "out")), true);
+  assert.equal(await safeToRemove(join(q, "py-venv")), true);
   assert.equal(await safeToRemove(join(q, "mb-standalone/_build")), true);
   assert.equal(await safeToRemove(join(q, "mb-standalone/.mooncakes")), true);
   assert.equal(await safeToRemove(join(q, "mb-pkg-only/_build")), true);

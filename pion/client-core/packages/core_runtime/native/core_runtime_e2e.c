@@ -36,6 +36,100 @@ extern int mb_core_deliver_media(
     const uint8_t *bytes,
     size_t len);
 
+// The Rust shell's own C ABI (`client/shell/src/ffi.rs`, as `pion/base/packages/shell/native/shell_pion.c` binds it):
+// a shell of the e2e's own puts on the account database, through the shell's `sql.*` calls, what a station would
+// have listed (the e2e runs no station).
+typedef void (*e2e_sf_complete)(
+    void *ctx,
+    uint64_t id,
+    const uint8_t *json,
+    size_t json_len,
+    const uint8_t *error,
+    size_t error_len,
+    const uint8_t *bytes,
+    size_t bytes_len,
+    uint8_t has_bytes);
+extern void *sf_shell_start(const char *data_dir, e2e_sf_complete complete, void *ctx);
+extern void sf_shell_stop(void *shell);
+extern uint8_t *sf_shell_call_sync(const void *shell, const char *op, const uint8_t *json, size_t json_len, size_t *out_len);
+extern void sf_free(uint8_t *ptr, size_t len);
+
+// (only `sf_shell_call_sync` is used: nothing completes)
+static void e2e_shell_done(
+    void *ctx,
+    uint64_t id,
+    const uint8_t *json,
+    size_t json_len,
+    const uint8_t *error,
+    size_t error_len,
+    const uint8_t *bytes,
+    size_t bytes_len,
+    uint8_t has_bytes) {
+    (void)ctx;
+    (void)id;
+    (void)json;
+    (void)json_len;
+    (void)error;
+    (void)error_len;
+    (void)bytes;
+    (void)bytes_len;
+    (void)has_bytes;
+}
+
+// `op` on `shell`, which answers `{"value":…}` (or `{"error":…}`, failing the e2e); the answer is copied to `out`.
+static void e2e_shell_ask(void *shell, const char *op, const char *json, char *out, size_t out_cap) {
+    size_t n = 0;
+    uint8_t *ans = sf_shell_call_sync(shell, op, (const uint8_t *)json, strlen(json), &n);
+    assert(ans != NULL && n > 0 && n < out_cap);
+    memcpy(out, ans, n);
+    out[n] = '\0';
+    sf_free(ans, n);
+    printf("[core_runtime_e2e] shell %s -> %s\n", op, out);
+    assert(strncmp(out, "{\"value\":", 9) == 0);
+}
+
+// `src` as a JSON string's insides (only `"` and `\` occur in what the e2e writes).
+static void e2e_json_escape(const char *src, char *out, size_t out_cap) {
+    size_t o = 0;
+    for (const char *c = src; *c != '\0'; c++) {
+        if (*c == '"' || *c == '\\') {
+            assert(o + 1 < out_cap);
+            out[o++] = '\\';
+        }
+        assert(o + 1 < out_cap);
+        out[o++] = *c;
+    }
+    out[o] = '\0';
+}
+
+// The object in `json` that starts at `at` (a `{`), to its matching `}`, copied to `out`.
+static void e2e_object_at(const char *at, char *out, size_t out_cap) {
+    assert(*at == '{');
+    int depth = 0;
+    int in_str = 0;
+    const char *c = at;
+    for (; *c != '\0'; c++) {
+        if (in_str) {
+            if (*c == '\\' && c[1] != '\0') {
+                c++;
+            } else if (*c == '"') {
+                in_str = 0;
+            }
+        } else if (*c == '"') {
+            in_str = 1;
+        } else if (*c == '{') {
+            depth++;
+        } else if (*c == '}' && --depth == 0) {
+            break;
+        }
+    }
+    assert(*c == '}');
+    size_t n = (size_t)(c - at) + 1;
+    assert(n < out_cap);
+    memcpy(out, at, n);
+    out[n] = '\0';
+}
+
 #define MAX_MSGS 256
 
 typedef struct recorded_msg {
@@ -185,7 +279,8 @@ int main(int argc, char **argv) {
         mb_core_stop();
         return ok_locked ? 0 : 5;
     }
-    // Self-exec child mode holding `<dir>/.core.lock` until SIGKILLed by parent (crash recovery test!).
+    // Self-exec child mode holding `<dir>/.core.lock` until SIGKILLed by parent (crash recovery test!): its stdin is a
+    // pipe the parent never writes, so its `read` waits until the kill.
     if (argc >= 3 && strcmp(argv[1], "--lock-hold-sigkill") == 0) {
         const char *hold_dir = argv[2];
         int64_t h = pion_core_dir_owner_lock_acquire(hold_dir, (int64_t)strlen(hold_dir));
@@ -208,9 +303,10 @@ int main(int argc, char **argv) {
     mb_core_attach_pion_runtime();
     mb_core_route_media(media_cb);
 
+    // (a directory of this run's own: one named by the second collided with another run in the same second)
     char data_dir[128];
-    snprintf(data_dir, sizeof(data_dir), "/tmp/pion_core_runtime_e2e_%ld", (long)time(NULL));
-    assert(mkdir(data_dir, 0755) == 0);
+    snprintf(data_dir, sizeof(data_dir), "/tmp/pion_core_runtime_e2e_XXXXXX");
+    assert(mkdtemp(data_dir) != NULL);
 
     // 0a. Cold boot on completely empty `data_dir` (unauthenticated):
     // verify `account.doc("me")` is null, `workspaces.list` is [], `chat.draft` returns `unauthenticated`,
@@ -327,7 +423,7 @@ int main(int argc, char **argv) {
     printf("[core_runtime_e2e] #4 chat.draft get -> %s\n", m->json);
     assert(strstr(m->json, "\"id\":4") != NULL && strstr(m->json, "hello draft") != NULL);
 
-    // 3. accounts + account.switch + vault.status + vault.secrets
+    // 3. accounts + account.switch + vault.status, and no plain vault secrets
     send_json("{\"id\":5,\"call\":\"account.switch\",\"params\":{\"account\":\"alice@still.fail\"}}");
     m = wait_for_msg_index(&g_ctx, next_idx++);
     printf("[core_runtime_e2e] #5 account.switch -> %s\n", m->json);
@@ -343,10 +439,16 @@ int main(int argc, char **argv) {
     printf("[core_runtime_e2e] #7 vault.status -> %s\n", m->json);
     assert(strstr(m->json, "\"id\":7") != NULL && strstr(m->json, "\"vaultCount\":0") != NULL);
 
+    // The vault is always encrypted: `vault.secrets` is gone and `account.doc("vault_secrets")` answers null.
     send_json("{\"id\":8,\"call\":\"vault.secrets\",\"params\":{}}");
     m = wait_for_msg_index(&g_ctx, next_idx++);
     printf("[core_runtime_e2e] #8 vault.secrets -> %s\n", m->json);
-    assert(strstr(m->json, "\"secrets\":[]") != NULL);
+    assert(strstr(m->json, "\"id\":8") != NULL && strstr(m->json, "unknown_call") != NULL);
+
+    send_json("{\"id\":81,\"call\":\"account.doc\",\"params\":{\"name\":\"vault_secrets\"}}");
+    m = wait_for_msg_index(&g_ctx, next_idx++);
+    printf("[core_runtime_e2e] #81 account.doc(vault_secrets) -> %s\n", m->json);
+    assert(strstr(m->json, "\"id\":81") != NULL && strstr(m->json, "\"ok\":null") != NULL);
 
     // 4. Real ops.ts calls: chat.send + chat.rename + decision.answer + chat.read
     send_json("{\"id\":9,\"call\":\"chat.send\",\"params\":{\"thread\":42,\"clientKey\":\"ck-e2e-1\",\"author\":\"alice\",\"text\":\"hi from C host\"}}");
@@ -404,11 +506,6 @@ int main(int argc, char **argv) {
     m = wait_for_msg_index(&g_ctx, next_idx++);
     printf("[core_runtime_e2e] #10 chat.rename -> %s\n", m->json);
     assert(strstr(m->json, "\"id\":10") != NULL && strstr(m->json, "\"opId\"") != NULL);
-
-    send_json("{\"id\":11,\"call\":\"decision.answer\",\"params\":{\"thread\":42,\"seq\":2,\"option\":\"Approve\",\"action\":\"reply\"}}");
-    m = wait_for_msg_index(&g_ctx, next_idx++);
-    printf("[core_runtime_e2e] #11 decision.answer -> %s\n", m->json);
-    assert(strstr(m->json, "\"id\":11") != NULL && strstr(m->json, "\"option\":\"Approve\"") != NULL);
 
     send_json("{\"id\":12,\"call\":\"chat.read\",\"params\":{\"thread\":42,\"read\":5,\"unread\":0}}");
     m = wait_for_msg_index(&g_ctx, next_idx++);
@@ -590,7 +687,8 @@ int main(int argc, char **argv) {
     send_json("{\"id\":56,\"subscribe\":{\"topic\":\"chat\",\"station\":\"st-local\",\"session\":\"new:chat-e2e-compact\",\"compact\":true},\"keyed\":true}");
     m = wait_for_msg_index(&g_ctx, next_idx++);
     printf("[core_runtime_e2e] #56 subscribe chat {session, compact} -> %s\n", m->json);
-    assert(strstr(m->json, "\"id\":56") != NULL && strstr(m->json, "\"pending\":true") != NULL && strstr(m->json, "\"messages\":[]") != NULL);
+    // A `new:` key no pending chat holds is no chat (`views.ts` `#pendingChat` ?? `http_404`), compact or not.
+    assert(strstr(m->json, "\"id\":56") != NULL && strstr(m->json, "\"code\":\"http_404\"") != NULL);
     send_json("{\"id\":56,\"unsubscribe\":true}");
 
     // 6. Binary payload round-trip + screen_ack / screen_input / route_media
@@ -612,6 +710,35 @@ int main(int argc, char **argv) {
     atomic_store(&g_ctx.stopped, 1);
     send_json("{\"id\":99,\"call\":\"settings.get\",\"params\":{\"key\":\"theme\"}}");
     assert(atomic_load(&g_ctx.post_stop_count) == 0);
+
+    // `decision.answer` answers only the card the chat's row asks (`views/calls.ts` `#pendingCard`): while the core is
+    // stopped (it holds its database), list thread 42 asking an options card at seq 2, as a station would.
+    {
+        void *seed_shell = sf_shell_start(data_dir, e2e_shell_done, NULL);
+        assert(seed_shell != NULL);
+        char ans[512];
+        e2e_shell_ask(seed_shell, "sql.open", "{\"name\":\"account-u-e2e\"}", ans, sizeof(ans));
+        const char *id_at = strstr(ans, "\"id\":");
+        assert(id_at != NULL);
+        long long seed_db = strtoll(id_at + 5, NULL, 10);
+        const char *row =
+            "{\"id\":\"e2e-card-42\",\"station\":\"st-local\",\"thread\":42,\"title\":\"Card chat\","
+            "\"card\":{\"seq\":2,\"card\":{\"type\":\"options\",\"options\":[{\"label\":\"Approve\"},{\"label\":\"Reject\"}]},"
+            "\"message\":{\"seq\":2,\"ts\":\"1700000000.000200\",\"text\":\"Ship it?\",\"authorName\":\"Builder\"}}}";
+        char row_str[1024];
+        e2e_json_escape(row, row_str, sizeof(row_str));
+        char run[2048];
+        snprintf(run, sizeof(run),
+                 "{\"id\":%lld,\"sql\":\"INSERT INTO chat (station, id, archived, ord, thread, last_active, asks, json) "
+                 "VALUES (?, ?, 0, -1, ?, 0, 1, ?)\",\"params\":[\"st-local\",\"e2e-card-42\",42,\"%s\"]}",
+                 seed_db, row_str);
+        e2e_shell_ask(seed_shell, "sql.run", run, ans, sizeof(ans));
+        assert(strcmp(ans, "{\"value\":1}") == 0);
+        char close_db[64];
+        snprintf(close_db, sizeof(close_db), "{\"id\":%lld}", seed_db);
+        e2e_shell_ask(seed_shell, "sql.close", close_db, ans, sizeof(ans));
+        sf_shell_stop(seed_shell);
+    }
 
     // Inject a sibling TS field (`capRev:ws-1`) into `device/auth` before restart and prove
     // restart merges `"connSeq":<conn2>` while preserving existing fields!
@@ -663,6 +790,38 @@ int main(int argc, char **argv) {
     printf("[core_runtime_e2e] #42 subscribe prefs after restart -> %s\n", m->json);
     assert(strstr(m->json, "\"id\":42") != NULL && strstr(m->json, conn2_kv) != NULL && strstr(m->json, "\"authGen\"") == NULL);
     send_json("{\"id\":42,\"unsubscribe\":true}");
+
+    // Another seq than the row asks at is answered already, and an option the card does not have is refused.
+    send_json("{\"id\":111,\"call\":\"decision.answer\",\"params\":{\"station\":\"st-local\",\"thread\":42,\"seq\":3,\"option\":\"Approve\"}}");
+    m = wait_for_msg_index(&g_ctx, next_idx++);
+    printf("[core_runtime_e2e] #111 decision.answer at another seq -> %s\n", m->json);
+    assert(strstr(m->json, "\"id\":111") != NULL && strstr(m->json, "\"already_answered\"") != NULL);
+    send_json("{\"id\":112,\"call\":\"decision.answer\",\"params\":{\"station\":\"st-local\",\"thread\":42,\"seq\":2,\"option\":\"Maybe\"}}");
+    m = wait_for_msg_index(&g_ctx, next_idx++);
+    printf("[core_runtime_e2e] #112 decision.answer with no such option -> %s\n", m->json);
+    assert(strstr(m->json, "\"id\":112") != NULL && strstr(m->json, "\"no_option\"") != NULL);
+
+    // (an `action` given decides nothing: the card's option replies)
+    send_json("{\"id\":11,\"call\":\"decision.answer\",\"params\":{\"station\":\"st-local\",\"thread\":42,\"seq\":2,\"option\":\" Approve \",\"action\":\"close\"}}");
+    m = wait_for_msg_index(&g_ctx, next_idx++);
+    printf("[core_runtime_e2e] #11 decision.answer -> %s\n", m->json);
+    assert(strstr(m->json, "\"id\":11") != NULL && strstr(m->json, "\"error\"") == NULL);
+    assert(strstr(m->json, "\"queued\":true") != NULL && strstr(m->json, "\"option\":\"Approve\"") != NULL);
+    assert(strstr(m->json, "\"action\":\"reply\"") != NULL && strstr(m->json, "\"seq\":2") != NULL);
+    // The reply waiting to go says the option shown and quotes the card's message (`decisions.ts` `quoteOf`).
+    send_json("{\"id\":113,\"subscribe\":{\"topic\":\"chat\",\"station\":\"st-local\",\"thread\":42},\"keyed\":true}");
+    m = wait_for_msg_index(&g_ctx, next_idx++);
+    printf("[core_runtime_e2e] #113 chat outbox after decision.answer -> %s\n", m->json);
+    assert(strstr(m->json, "\"id\":113") != NULL);
+    // (within the `card-42-2-11` outbox item alone)
+    const char *reply_at = strstr(m->json, "{\"id\":\"card-42-2-11\"");
+    assert(reply_at != NULL);
+    char reply[4096];
+    e2e_object_at(reply_at, reply, sizeof(reply));
+    assert(strstr(reply, "\"text\":\"Approve\"") != NULL);
+    assert(strstr(reply, "\"quotes\":[{\"author\":\"Builder\",\"text\":\"Ship it?\",\"comment\":\"\",\"role\":\"agent\","
+                         "\"ts\":\"1700000000.000200\"}]") != NULL);
+    send_json("{\"id\":113,\"unsubscribe\":true}");
 
     // Offline OAuth begin / direct-param bypass rejection / error-query non-leakage checks:
     // Production native ABI ALWAYS requires real Cloud `/v1/auth/token` exchange and MUST reject
@@ -864,18 +1023,26 @@ int main(int argc, char **argv) {
     // 7d. R11 E2E: Real `SIGKILL` crash recovery — OS kernel automatically releases `<dir>/.core.lock`
     //     on sudden process death (ZERO zombie lock!), and parent starts immediately!
     {
+        // (the holder's stdin a pipe held open here until it is killed: the test's own stdin, `/dev/null` under CI or a
+        // script, ended its `read` at once, so it let go of the lock before the probe below and the probe took it)
         int ready_pipe[2];
+        int hold_pipe[2];
         assert(pipe(ready_pipe) == 0);
+        assert(pipe(hold_pipe) == 0);
         pid_t holder = fork();
         assert(holder >= 0);
         if (holder == 0) {
             close(ready_pipe[0]);
             dup2(ready_pipe[1], STDOUT_FILENO);
             close(ready_pipe[1]);
+            close(hold_pipe[1]);
+            dup2(hold_pipe[0], STDIN_FILENO);
+            close(hold_pipe[0]);
             execl(argv[0], argv[0], "--lock-hold-sigkill", data_dir, (char *)NULL);
             _exit(127);
         }
         close(ready_pipe[1]);
+        close(hold_pipe[0]);
         char locked = 0;
         assert(read(ready_pipe[0], &locked, 1) == 1 && locked == 'L');
         close(ready_pipe[0]);
@@ -887,6 +1054,7 @@ int main(int argc, char **argv) {
         assert(kill(holder, SIGKILL) == 0);
         int kst = 0;
         assert(waitpid(holder, &kst, 0) == holder && WIFSIGNALED(kst) && WTERMSIG(kst) == SIGKILL);
+        close(hold_pipe[1]);
 
         // OS kernel released `.core.lock` immediately -> parent `mb_core_start` succeeds at 0ms!
         atomic_store(&g_ctx.stopped, 0);

@@ -16,7 +16,7 @@ import { build } from "esbuild";
 import { loadAddon } from "../src/hosts/node-iroh.ts";
 import { HOT_RELAYS } from "../src/mesh.ts";
 import { GrantKey } from "../../../station/test/fake-control-plane.ts";
-import { startLeafHarness, writeLine } from "./mb-leaf-harness.ts";
+import { startLeafHarness, writeLine } from "./leaf-harness.ts";
 import { RelayCapture } from "./relay-load-cdp.ts";
 import { dualRelayFailure } from "./relay-load-failure.ts";
 import { relayControls } from "./relay-load-controls.ts";

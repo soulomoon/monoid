@@ -16,7 +16,7 @@ export class Browser extends Context.Service<Browser, Browsers>()("stillfail/Bro
       const dir = join(data, "browser");
       return yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const browser = new Browsers({ dir, chrome: chromeHost({ dir }), screens });
+          const browser = new Browsers({ dir, chrome: chromeHost({ dir }), screens, awaitReconcile: true });
           void browser.resume();
           return browser;
         }),

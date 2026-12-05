@@ -1,0 +1,513 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+test "decision config validation and request/parse for jev and chat_logprobs" {
+  let ok_cfg = DecisionConfig::{ provider: "chat_logprobs", endpoint: "http://127.0.0.1:8080/v1/chat/completions", model: "gpt-4o-mini", api_key: "k", session_header: false, threshold: 0.85 }
+  debug_assert(validate_decision_config(ok_cfg).is_ok(), "loopback http allowed")
+  let bad_remote = DecisionConfig::{ ..ok_cfg, endpoint: "http://example.com/v1/chat/completions" }
+  debug_assert(validate_decision_config(bad_remote).is_err(), "remote http rejected")
+  let bad_query = DecisionConfig::{ ..ok_cfg, endpoint: "https://api.openai.com/v1/chat/completions?a=1" }
+  debug_assert(validate_decision_config(bad_query).is_err(), "query rejected")
+  let bad_thresh = DecisionConfig::{ ..ok_cfg, threshold: 0.4 }
+  debug_assert(validate_decision_config(bad_thresh).is_err(), "threshold < 0.5 rejected")
+
+  let q = completion_question()
+  let ds_cfg = DecisionConfig::{ ..ok_cfg, model: "deepseek-chat" }
+  match decision_request_json(ds_cfg, q, base_codec::json_obj([])) {
+    Ok(ds_req) => {
+      let mt = match base_codec::json_get(ds_req, "max_tokens") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+      debug_assert(mt == 1, "deepseek max_tokens")
+      debug_assert(base_codec::json_get(prop(ds_req, "thinking"), "type") is Some(Str("disabled")), "deepseek thinking disabled")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+
+  // Criteria sorted alphabetically: A=agent_work, B=complete, C=human_needed, D=uncertain.
+  let raw_lp = match base_codec::json_parse("{\"model\":\"gpt-4o-mini\",\"choices\":[{\"logprobs\":{\"content\":[{\"top_logprobs\":[{\"token\":\"B\",\"logprob\":-0.05},{\"token\":\"A\",\"logprob\":-3.5}]}]}}]}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  match parse_decision_response(ok_cfg, q, raw_lp) {
+    Ok(parsed) => {
+      debug_assert(parsed.selected == "complete", "selected complete")
+      debug_assert(parsed.source == "token_logprobs", "source token_logprobs")
+      debug_assert(parsed.probabilities.get("complete").unwrap_or(0.0) > 0.9, "complete probability > 0.9")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+
+  // Low probability mass (<0.95) must be rejected.
+  let raw_low = match base_codec::json_parse("{\"choices\":[{\"logprobs\":{\"content\":[{\"top_logprobs\":[{\"token\":\"B\",\"logprob\":-0.5}]}]}}]}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  debug_assert(parse_decision_response(ok_cfg, q, raw_low).is_err(), "low mass rejected")
+
+  // Jev native response.
+  let jev_cfg = DecisionConfig::{ ..ok_cfg, provider: "jev", endpoint: "https://api.typesafe.ai/v1/systemone" }
+  let raw_jev = match base_codec::json_parse("{\"answers\":{\"decision\":{\"type\":\"choice\",\"probabilities\":{\"agent_work\":0.02,\"complete\":0.95,\"human_needed\":0.02,\"uncertain\":0.01}}}}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  match parse_decision_response(jev_cfg, q, raw_jev) {
+    Ok(parsed_jev) => {
+      debug_assert(parsed_jev.selected == "complete", "jev selected complete")
+      debug_assert(parsed_jev.source == "native", "jev source native")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "decision model priority ordering and policy validation" {
+  let sorted = sort_dedup_decision_models(["glm-4", "gpt-4o-mini", "jev-latest", "qwen-flash", "gpt-4o-mini", "deepseek-flash"])
+  debug_assert(sorted[0] == "jev-latest", "jev first")
+  debug_assert(sorted[1] == "qwen-flash", "qwen flash")
+  debug_assert(sorted[2] == "deepseek-flash", "deepseek flash")
+  debug_assert(sorted[3] == "gpt-4o-mini", "mini")
+  debug_assert(sorted[4] == "glm-4", "glm last")
+  debug_assert(sorted.length() == 5, "deduped")
+
+  let words = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let good = match base_codec::json_parse("{\"policy\":\"Archive done chats\",\"options\":[{\"name\":\"Done\",\"rubric\":\"Finished\",\"archive\":true},{\"name\":\"Open\",\"rubric\":\"Ongoing\",\"archive\":false}]}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  match dec_checked_policy(good, words) {
+    Ok(pol) => {
+      debug_assert(pol.options.length() == 2, "two options")
+      debug_assert(pol.options[0].id == "option_1", "auto id 1")
+      debug_assert(pol.options[1].id == "option_2", "auto id 2")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  let no_keep = match base_codec::json_parse("{\"policy\":\"x\",\"options\":[{\"name\":\"A\",\"rubric\":\"r\",\"archive\":true},{\"name\":\"B\",\"rubric\":\"r\",\"archive\":true}]}") {
+    Ok(j) => j
+    Err(_) => base_codec::json_null()
+  }
+  debug_assert(dec_checked_policy(no_keep, words).is_err(), "no keep rejected")
+}
+
+test "WorkloadSampler records host beats and flushes real host_15m rows" {
+  let path = "/tmp/stillfail-wl-test-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let sampler = WorkloadSampler::new()
+      let base_at = 1796452200000L
+      let c1 = Some(station_jobs::CpuSample::{ total_ms: 10000L, idle_ms: 8000L, at_ms: base_at })
+      let c2 = Some(station_jobs::CpuSample::{ total_ms: 20000L, idle_ms: 14000L, at_ms: base_at + 10000L })
+      let _ = sampler.note_sample(base_at, true, 4, c1, Some((4000000000L, 8000000000L)), true)
+      let due = sampler.note_sample(base_at + 10000L, true, 4, c2, Some((4000000000L, 8000000000L)), true)
+      debug_assert(due, "due on first beat")
+      let wrote = sampler.drain_to_db(db, base_at + 10000L)
+      debug_assert(wrote, "wrote host_15m")
+      match db.first("SELECT cpu_up_ms, mem_up_ms, cpus, mem_total_kib FROM host_15m LIMIT 1", []) {
+        Ok(Some(row)) => {
+          let cu = match sql_db::row_val(row, "cpu_up_ms") { Num(v, _) => v.to_int64(); _ => -1L }
+          let mu = match sql_db::row_val(row, "mem_up_ms") { Num(v, _) => v.to_int64(); _ => -1L }
+          let cp = match sql_db::row_val(row, "cpus") { Num(v, _) => v.to_int(); _ => -1 }
+          debug_assert(cu == 10000L, "cpu_up_ms")
+          debug_assert(mu == 10000L, "mem_up_ms")
+          debug_assert(cp == 4, "cpus")
+        }
+        _ => debug_assert(false, "expected host_15m row")
+      }
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "dec_apply_review_outcome_with_policy rejects stale thread, policy, and model writebacks" {
+  let path = "/tmp/stillfail-dec-stale-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(10, 'chat', 'CHAT', '10.1', 100)", [])
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(10, 1, 'message', '10.1', 'agent', 'bot', 'done', 100)", [])
+      // Seed an existing verdict and suggestion to ensure stale rejections never overwrite or delete them.
+      let _ = db.run("INSERT INTO archive_verdicts(thread, version, at, verdict) VALUES(10, 1, 90, '{\"option\":\"keep\"}')", [])
+      let _ = db.run("INSERT INTO archive_suggestions(thread, version, at) VALUES(10, 1, 90)", [])
+
+      let outcome = ReviewOutcome::{
+        session: "s-stale",
+        policy_at: 5L,
+        rule_model: "jev-latest",
+        versions: [(10L, 1L)].to_imm(),
+        record_detail_json: "{\"purpose\":\"archive\",\"accepted\":true}",
+        verdict_json: "{\"option\":\"archive\",\"recommended\":false}",
+        accepted: false,
+      }
+      // 1) Policy changed (6 != 5) -> rejected, existing suggestion preserved.
+      debug_assert(match dec_apply_review_outcome_with_policy(db, outcome, 6L, true, "jev-latest", 200L) { Ok(false) => true; _ => false }, "stale policy rejected")
+      debug_assert(match db.first("SELECT version FROM archive_suggestions WHERE thread = 10", []) { Ok(Some(_)) => true; _ => false }, "suggestion preserved on stale policy")
+      // 2) Model changed -> rejected.
+      debug_assert(match dec_apply_review_outcome_with_policy(db, outcome, 5L, true, "other-model", 201L) { Ok(false) => true; _ => false }, "stale model rejected")
+      // 3) Automatic decisions turned off -> rejected.
+      debug_assert(match dec_apply_review_outcome_with_policy(db, outcome, 5L, false, "jev-latest", 202L) { Ok(false) => true; _ => false }, "disabled rule rejected")
+      // 4) New message arrived in thread (n = 2 != 1) -> rejected, existing verdict & suggestion preserved.
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(10, 2, 'message', '10.2', 'person', 'u@e.com', 'wait', 205)", [])
+      debug_assert(match dec_apply_review_outcome_with_policy(db, outcome, 5L, true, "jev-latest", 210L) { Ok(false) => true; _ => false }, "stale thread version rejected")
+      match db.first("SELECT verdict FROM archive_verdicts WHERE thread = 10", []) {
+        Ok(Some(r)) => debug_assert(text_column(r, "verdict") == "{\"option\":\"keep\"}", "verdict untouched on stale writeback")
+        _ => debug_assert(false, "verdict missing")
+      }
+      debug_assert(match db.first("SELECT version FROM archive_suggestions WHERE thread = 10", []) { Ok(Some(_)) => true; _ => false }, "suggestion still preserved")
+      // 5) Exact match (n = 2, policy = 5, enabled = true, model = jev-latest) -> applied!
+      let fresh = ReviewOutcome::{ ..outcome, versions: [(10L, 2L)].to_imm(), accepted: false }
+      debug_assert(match dec_apply_review_outcome_with_policy(db, fresh, 5L, true, "jev-latest", 220L) { Ok(true) => true; _ => false }, "fresh writeback accepted")
+      debug_assert(match db.first("SELECT version FROM archive_suggestions WHERE thread = 10", []) { Ok(None) => true; _ => false }, "fresh non-archive clears suggestion")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "dec_build_thread_evidence includes open pendingCard, attachments, and byte-budget truncation" {
+  let path = "/tmp/stillfail-dec-ev-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(20, 'chat', 'CHAT', '20.1', 100)", [])
+      let _ = db.run(
+        "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, attachments, at) VALUES(20, 1, 'message', '20.1', 'person', 'u@e.com', 'check this', '[{\"name\":\"shot.png\"}]', 100)",
+        [],
+      )
+      let _ = db.run(
+        "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, card, at) VALUES(20, 2, 'message', '20.2', 'agent', 'bot', 'Ship now?', '{\"type\":\"options\",\"options\":[{\"label\":\"Yes\"}]}', 110)",
+        [],
+      )
+      let (last_id, conv) = match dec_build_thread_evidence(db, 20L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(last_id == 2L, "last_id == 2")
+      debug_assert(field(prop(conv, "pendingCard"), "ts") == "20.2", "open pendingCard ts")
+      debug_assert(field(prop(conv, "pendingCard"), "text") == "Ship now?", "open pendingCard text")
+      debug_assert(prop(conv, "olderMessagesLeftOut") is Bool(false), "not truncated")
+      match prop(conv, "messages") {
+        Arr(ms) if ms.length() == 2 => {
+          debug_assert(prop(ms[0], "hasAttachments") is Bool(true), "first msg hasAttachments")
+          debug_assert(prop(ms[1], "hasAttachments") is Bool(false), "second msg no attachments")
+        }
+        _ => debug_assert(false, "expected 2 messages")
+      }
+      // Person replies -> conversational card closes.
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(20, 3, 'message', '20.3', 'person', 'u@e.com', 'Yes', 120)", [])
+      let (_, conv2) = match dec_build_thread_evidence(db, 20L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(prop(conv2, "pendingCard") is Null, "conversational card closed by person reply")
+      // System card stays open even after person reply, until closed_cards records it.
+      let _ = db.run(
+        "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, card, at) VALUES(20, 4, 'message', '20.4', 'agent', 'bot', 'Sign in', '{\"type\":\"login\",\"login\":\"l1\"}', 130)",
+        [],
+      )
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(20, 5, 'message', '20.5', 'person', 'u@e.com', 'one sec', 140)", [])
+      let (_, conv3) = match dec_build_thread_evidence(db, 20L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(field(prop(conv3, "pendingCard"), "ts") == "20.4", "system card stays pending across person message")
+      let _ = db.run("INSERT INTO closed_cards(thread, n, viewer, at) VALUES(20, 4, 'u@e.com', 150)", [])
+      let (_, conv4) = match dec_build_thread_evidence(db, 20L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(prop(conv4, "pendingCard") is Null, "system card cleared when closed")
+      // Byte budget > 80_000 marks olderMessagesLeftOut = true.
+      let mut big = "x"
+      for _ in 0..<14 { big = big + big } // 16384 bytes
+      for k in 6..<13 {
+        let _ = db.run(
+          "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(20, ?1, 'message', ?2, 'agent', 'bot', ?3, 200)",
+          [sql_db::int64_to_json(k.to_int64()), base_codec::json_str("20." + k.to_string()), base_codec::json_str(big)],
+        )
+      }
+      let (_, conv5) = match dec_build_thread_evidence(db, 20L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(prop(conv5, "olderMessagesLeftOut") is Bool(true), "byte budget sets olderMessagesLeftOut")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "dec_query_recent_and_summary filters workspace inside SQL before LIMIT 30" {
+  let path = "/tmp/stillfail-dec-ws-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let insert_sess = fn(key : String, ws : String) -> Unit {
+        let _ = db.run(
+          "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES(?1, 'chat', 's', 'claude', 'p1', '/tmp', ?2, 100, 100, ?3)",
+          [base_codec::json_str(key), base_codec::json_str("tok-" + key), base_codec::json_str(ws)],
+        )
+      }
+      insert_sess("home-1", "ws-home")
+      insert_sess("home-2", "")
+      insert_sess("other-1", "ws-other")
+      // 2 older checks in home workspace, then 35 newer checks in ws-other.
+      let ok_res = "{\"accepted\":true,\"result\":{\"selected\":\"done\"},\"option\":{\"name\":\"Done\"}}"
+      let _ = db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('home-1', 1000, ?1)", [base_codec::json_str(ok_res)])
+      let _ = db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('home-2', 1001, ?1)", [base_codec::json_str(ok_res)])
+      for i in 0..<35 {
+        let _ = db.run("INSERT INTO decision_checks(session, created_at, result) VALUES('other-1', ?1, ?2)", [sql_db::int64_to_json(2000L + i.to_int64()), base_codec::json_str(ok_res)])
+      }
+      let home_scope = Some(OverviewScope::{ ws: "ws-home", home: true })
+      let (recent, by_opt, checked, failed) = dec_query_recent_and_summary(db, home_scope, 500L)
+      debug_assert(recent.length() == 2, "ws-home not crowded out by 35 ws-other rows")
+      debug_assert(checked == 2, "ws-home summary counts both home sessions")
+      debug_assert(failed == 0, "no failed checks")
+      debug_assert(by_opt.get("done").unwrap_or([]).length() == 2, "done bucket has 2")
+      let other_scope = Some(OverviewScope::{ ws: "ws-other", home: false })
+      let (other_recent, _, other_checked, _) = dec_query_recent_and_summary(db, other_scope, 500L)
+      debug_assert(other_recent.length() == 30, "ws-other recent capped at 30")
+      debug_assert(other_checked == 1, "ws-other summary deduplicates to 1 session")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "WaitPool::submit returns false when pool is full or stopped" {
+  let pool = WaitPool::new(1, 1)
+  let mk = fn() -> Job {
+    let r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+    let mb = match r { Ok(m) => m; Err(e) => panic(e) }
+    Job::Profile(ProfileJob::{
+      work: ProfileWork::AskHost("p1", true),
+      data: "/tmp",
+      stop: host_runtime::CancelToken::new(),
+      box: mb,
+      share: None,
+      ask: 0L,
+    })
+  }
+  debug_assert(pool.submit(mk()), "first submit accepted into capacity 1")
+  debug_assert(!pool.submit(mk()), "second submit rejected when pool is full")
+  pool.stop()
+  debug_assert(!pool.submit(mk()), "submit rejected when pool is stopped")
+}
+
+test "dec_build_thread_evidence reads merged view so edited text and attachments replace draft" {
+  let path = "/tmp/stillfail-dec-merged-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(30, 'chat', 'CHAT', '30.1', 100)", [])
+      let _ = db.run(
+        "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, attachments, at) VALUES(30, 1, 'message', '30.1', 'agent', 'bot', 'draft', NULL, 100)",
+        [],
+      )
+      let _ = db.run(
+        "INSERT INTO entries(thread, n, kind, target, ts, author_kind, author, text, attachments, at) VALUES(30, 2, 'edit', 1, '30.2', 'agent', 'bot', 'corrected', '[{\"name\":\"v2.png\"}]', 110)",
+        [],
+      )
+      let (last_id, conv) = match dec_build_thread_evidence(db, 30L) {
+        Ok(v) => v
+        Err(e) => {
+          debug_assert(false, e)
+          (0L, base_codec::json_obj([]))
+        }
+      }
+      debug_assert(last_id == 2L, "last_id reflects edit entry n=2")
+      match prop(conv, "messages") {
+        Arr(ms) if ms.length() == 1 => {
+          debug_assert(field(ms[0], "text") == "corrected", "merged view returns edited text, never draft")
+          debug_assert(prop(ms[0], "hasAttachments") is Bool(true), "merged view reflects edited attachments")
+        }
+        _ => debug_assert(false, "expected 1 merged message")
+      }
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "ReviewSweep coalesces overlapping triggers into single-flight + one follow-up pass" {
+  let sweep = ReviewSweep::new()
+  debug_assert(sweep.try_begin(), "first trigger owns sweep")
+  debug_assert(!sweep.try_begin(), "overlapping trigger coalesced")
+  debug_assert(!sweep.try_begin(), "second overlapping trigger still coalesced")
+  debug_assert(sweep.finish(), "first finish requests one coalesced follow-up pass")
+  debug_assert(!sweep.finish(), "second finish ends sweep")
+  debug_assert(sweep.try_begin(), "new trigger after idle starts cleanly")
+  debug_assert(!sweep.finish(), "clean finish with no overlap")
+}
+
+test "dec_gather_undecided_page paginates past 200 sessions and propagates SQL errors" {
+  let path = "/tmp/stillfail-dec-page-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      // Uninitialized DB (no sessions/entries/merged tables) must return Err, never silent Ok.
+      debug_assert(dec_gather_undecided_page(db, false, 0L, "").is_err(), "query error propagated")
+      debug_assert(dec_build_thread_evidence(db, 1L).is_err(), "evidence query error propagated")
+      debug_assert(dec_pending_card(db, 1L).is_err(), "pending card query error propagated")
+      let _ = station_store::init_schema(db)
+      debug_assert(match dec_pending_card(db, 1L) { Ok(None) => true; _ => false }, "empty initialized db has Ok(None) pending card")
+      for i in 0..<205 {
+        let key = "sess-" + (1000 + i).to_string()
+        let at = 10000L - i.to_int64()
+        let _ = db.run(
+          "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at) VALUES(?1, 'chat', 's', 'claude', 'p1', '/tmp', ?2, 100, ?3)",
+          [base_codec::json_str(key), base_codec::json_str("tok-" + key), sql_db::int64_to_json(at)],
+        )
+      }
+      let p1 = match dec_gather_undecided_page(db, false, 0L, "") { Ok(rs) => rs; Err(e) => { debug_assert(false, e); [] } }
+      debug_assert(p1.length() == 200, "page 1 has 200 rows")
+      let last1 = p1[199]
+      let cur_key = text_column(last1, "key")
+      let cur_at = match sql_db::row_val(last1, "last_active_at") { Num(v, _) => v.to_int64(); _ => 0L }
+      let p2 = match dec_gather_undecided_page(db, true, cur_at, cur_key) { Ok(rs) => rs; Err(e) => { debug_assert(false, e); [] } }
+      debug_assert(p2.length() == 5, "page 2 reaches remaining 5 sessions past 200")
+      debug_assert(text_column(p2[4], "key") == "sess-1204", "oldest 205th session reached")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}
+
+test "manual review task queued then disabled or switched skips old provider" {
+  let dir = "/tmp/stillfail-dec-cfg-" + station_sys::random_hex(4).unwrap_or("0000")
+  let _ = station_sys::mkdir_p(dir)
+  // Enabled with model-a -> active.
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"model\":\"model-a\"}}}".to_bytes())
+  debug_assert(dec_task_still_active(dir, "model-a"), "enabled matching model is active")
+  // Disabled after queuing -> skips calling old provider.
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":false,\"model\":\"model-a\"}}}".to_bytes())
+  debug_assert(!dec_task_still_active(dir, "model-a"), "disabled config skips queued task without calling provider")
+  // Switched to model-b after queuing model-a task -> skips calling old provider.
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"model\":\"model-b\"}}}".to_bytes())
+  debug_assert(!dec_task_still_active(dir, "model-a"), "switched model skips stale model-a task without calling provider")
+  debug_assert(dec_task_still_active(dir, "model-b"), "new model-b task is active")
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "model A outcome landing after switch to model B never blocks model B re-review" {
+  let dir = "/tmp/stillfail-dec-ab-" + station_sys::random_hex(4).unwrap_or("0000")
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  match sql_db::Db::create(db_path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let _ = db.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, running) VALUES('s-ab', 'chat', 's', 'claude', 'p1', '/tmp', 'tok-ab', 100, 100, 0)", [])
+      let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(50, 'chat', 'CHAT', '50.1', 100)", [])
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(50, 1, 'message', '50.1', 'agent', 'bot', 'done', 100)", [])
+      let detail_a = "{\"policyAt\":0,\"model\":\"model-a\",\"threads\":[[50,1]],\"accepted\":true,\"result\":{\"selected\":\"done\"},\"error\":null}"
+      let out_a = ReviewOutcome::{ session: "s-ab", policy_at: 0L, rule_model: "model-a", versions: [(50L, 1L)].to_imm(), record_detail_json: detail_a, verdict_json: "{\"option\":\"done\"}", accepted: true }
+      let vers = [(50L, 1L)]
+      // Model A result lands AFTER config already switched to model-b: discarded as stale, must NOT block model-b or even model-a.
+      debug_assert(match dec_apply_review_outcome_with_policy(db, out_a, 0L, true, "model-b", 500L) { Ok(false) => true; _ => false }, "stale model-a outcome rejected under model-b")
+      debug_assert(match dec_check_skips_session(db, "s-ab", 0L, "model-b", vers) { Ok(false) => true; _ => false }, "stale model-a check never blocks model-b")
+      debug_assert(match dec_check_skips_session(db, "s-ab", 0L, "model-a", vers) { Ok(false) => true; _ => false }, "stale discarded check never blocks re-review")
+      // Even a clean non-stale model-a check skips redundant model-a while still allowing model-b to re-review.
+      debug_assert(match dec_apply_review_outcome_with_policy(db, out_a, 0L, true, "model-a", 600L) { Ok(true) => true; _ => false }, "matching model-a outcome accepted")
+      debug_assert(match dec_check_skips_session(db, "s-ab", 0L, "model-a", vers) { Ok(true) => true; _ => false }, "clean model-a check skips redundant model-a review")
+      debug_assert(match dec_check_skips_session(db, "s-ab", 0L, "model-b", vers) { Ok(false) => true; _ => false }, "model-a check never blocks model-b re-review")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(db_path)
+  let _ = station_sys::rmdir(dir)
+}
+
+test "dec_run_candidates stops before candidate 2 when config disabled or switched during candidate 1 failure" {
+  let dir = "/tmp/stillfail-dec-cands-" + station_sys::random_hex(4).unwrap_or("0000")
+  let _ = station_sys::mkdir_p(dir)
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"model\":\"model-a\"}}}".to_bytes())
+  let cfg1 = DecisionConfig::{ provider: "openai", endpoint: "http://127.0.0.1:1", model: "model-a", api_key: "k1", session_header: false, threshold: 0.7 }
+  let cfg2 = DecisionConfig::{ provider: "openai", endpoint: "http://127.0.0.1:2", model: "model-a", api_key: "k2", session_header: false, threshold: 0.7 }
+  let cands = [("p1", cfg1), ("p2", cfg2)].to_imm()
+  let mut calls1 = 0
+  let mut calls2 = 0
+  // Candidate 1 disables automatic decisions before returning Err -> candidate 2 must receive 0 calls.
+  let r1 = dec_run_candidates(cands, fn() -> Bool { dec_task_still_active(dir, "model-a") }, fn(cfg : DecisionConfig) -> Result[ChoiceResult, String] {
+    if cfg.api_key == "k1" {
+      calls1 += 1
+      let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":false,\"model\":\"model-a\"}}}".to_bytes())
+      return Err("provider 1 failed")
+    }
+    calls2 += 1
+    Err("should never be called")
+  })
+  debug_assert(r1 is None, "aborts without emitting error outcome when disabled mid-candidate")
+  debug_assert(calls1 == 1 && calls2 == 0, "candidate 2 receives 0 calls after disable")
+  // Candidate 1 switches model to model-b before returning Err -> candidate 2 must receive 0 calls.
+  let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"model\":\"model-a\"}}}".to_bytes())
+  let r2 = dec_run_candidates(cands, fn() -> Bool { dec_task_still_active(dir, "model-a") }, fn(cfg : DecisionConfig) -> Result[ChoiceResult, String] {
+    if cfg.api_key == "k1" {
+      calls1 += 1
+      let _ = station_sys::write_file_atomic(dir + "/config.json", "{\"automaticDecisions\":{\"completion\":{\"enabled\":true,\"model\":\"model-b\"}}}".to_bytes())
+      return Err("provider 1 failed")
+    }
+    calls2 += 1
+    Err("should never be called")
+  })
+  debug_assert(r2 is None, "aborts without emitting error outcome when model switched mid-candidate")
+  debug_assert(calls1 == 2 && calls2 == 0, "candidate 2 receives 0 calls after model switch")
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+test "dec_apply_review_outcome_with_policy rolls back decision_checks and archive_verdicts when archive_suggestions fails" {
+  let path = "/tmp/stillfail-dec-tx-" + station_sys::random_hex(4).unwrap_or("0000") + ".db"
+  match sql_db::Db::create(path) {
+    Ok(db) => {
+      let _ = station_store::init_schema(db)
+      let _ = db.run("INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, running) VALUES('s-tx', 'chat', 's', 'claude', 'p1', '/tmp', 'tok-tx', 100, 100, 0)", [])
+      let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES(60, 'chat', 'CHAT', '60.1', 100)", [])
+      let _ = db.run("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(60, 1, 'message', '60.1', 'agent', 'bot', 'done', 100)", [])
+      // Drop archive_suggestions so step 3 of the transaction fails after decision_checks & archive_verdicts ran.
+      debug_assert(db.exec("DROP TABLE archive_suggestions").is_ok(), "drop archive_suggestions")
+      let detail = "{\"policyAt\":0,\"model\":\"model-a\",\"threads\":[[60,1]],\"accepted\":true,\"result\":{\"selected\":\"done\"},\"error\":null}"
+      let out = ReviewOutcome::{ session: "s-tx", policy_at: 0L, rule_model: "model-a", versions: [(60L, 1L)].to_imm(), record_detail_json: detail, verdict_json: "{\"option\":\"done\"}", accepted: true }
+      debug_assert(dec_apply_review_outcome_with_policy(db, out, 0L, true, "model-a", 700L).is_err(), "returns Err when archive_suggestions fails")
+      let checks_cnt = match db.first("SELECT COUNT(*) AS c FROM decision_checks WHERE session = 's-tx'", []) {
+        Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(v, _) => v.to_int(); _ => -1 }
+        _ => -1
+      }
+      let verdicts_cnt = match db.first("SELECT COUNT(*) AS c FROM archive_verdicts WHERE thread = 60", []) {
+        Ok(Some(r)) => match sql_db::row_val(r, "c") { Num(v, _) => v.to_int(); _ => -1 }
+        _ => -1
+      }
+      debug_assert(checks_cnt == 0, "decision_checks rolled back with 0 dirty rows")
+      debug_assert(verdicts_cnt == 0, "archive_verdicts rolled back with 0 dirty rows")
+      db.close()
+    }
+    Err(_) => debug_assert(false, "db open")
+  }
+  let _ = station_sys::unlink(path)
+}

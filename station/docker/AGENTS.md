@@ -8,6 +8,7 @@
   logins and what they installed there. What goes in through `sudo apt-get` lasts only as long as the container.
 - The installer knows it runs here by `STILLFAIL_CONTAINER` (`cloud/src/install.ts`): it starts nothing, and a restart
   only ends the running station. The entrypoint starts it again once the installer lets go of its lock in the data
-  (run/install.lock).
+  (run/install.lock). It also supervises `<data>/rescue/bin/current/stillfail-rescue` in an independent loop that never
+  waits on run/install.lock and rolls `<data>/rescue/bin/prev/stillfail-rescue` back after two exits within 60 s.
 - `.github/workflows/station-docker.yml` builds it for x64 and arm64, runs `smoke.sh` and, on main, pushes it to
   `ghcr.io/afk-surf/stillfail-station`.

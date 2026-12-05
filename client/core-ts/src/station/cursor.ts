@@ -8,6 +8,10 @@
 // the station tells a stream that is not resumed nothing of what came before it, so what the device holds stands on the
 // id only once that reading is done; a core started again before then (a phone letting the app's process go while a
 // slow link reads the lists) would go on from the id and never read what the lists missed.
+//
+// A list of the reading that could not be read (`owe`: a 5xx, a timeout, the link dropping) holds the id back until a
+// read of it begun since the reading began brings it (`paid`: the read tried again a little later), not until another
+// reading: a list that failed once in passing left every later start reading the station whole.
 
 type At = { run: string; n: number };
 
@@ -29,9 +33,10 @@ export class Cursor {
   #kept: At | null = null;
   /// Whether where it is was written down by a core before this one, and no stream has opened since.
   restored = false;
-  /// Readings of the station afresh not done yet; whether one could not read all of it.
+  /// Readings of the station afresh not done yet; the lists of the latest not read yet, and which that is.
   #reading = 0;
-  #unread = false;
+  readonly #owed = new Set<string>();
+  #epoch = 0;
 
   /// `kept`: the id a core before this one wrote down, where what it wrote down with it is still held.
   constructor(kept: string | null = null) {
@@ -55,7 +60,7 @@ export class Cursor {
 
   /// The id to write down now, with what its events changed: null when it is as last written, or not to be yet.
   toKeep(): string | null {
-    if (this.#reading > 0 || this.#unread || this.#at === null || this.#at === this.#kept) return null;
+    if (this.#reading > 0 || this.#owed.size > 0 || this.#at === null || this.#at === this.#kept) return null;
     this.#kept = this.#at;
     return this.since;
   }
@@ -63,8 +68,14 @@ export class Cursor {
   /// The station is read afresh: nothing is written down until it is (`read`), and what was is to be forgotten.
   reading(): void {
     this.#reading++;
-    this.#unread = false;
+    this.#epoch++;
+    this.#owed.clear();
     this.#kept = null;
+  }
+
+  /// Which reading afresh a read begun now is of (`paid`).
+  get epoch(): number {
+    return this.#epoch;
   }
 
   /// Whether a reading of the station afresh is not done yet.
@@ -72,9 +83,18 @@ export class Cursor {
     return this.#reading > 0;
   }
 
-  /// A reading of the station could not read all of it: nothing is written down until another reads it all.
-  unread(): void {
-    this.#unread = true;
+  /// A list of reading `epoch` could not be read: nothing is written down until a read of it brings it (`paid`), or
+  /// another reading reads it all.
+  owe(list: string, epoch: number): void {
+    // (a failure of an earlier reading, landing late, says nothing of this one)
+    if (epoch === this.#epoch) this.#owed.add(list);
+  }
+
+  /// A list read, by a read begun in reading `epoch`: one owed of that reading no longer is. The id to write down now,
+  /// where that was the last owed and none is still reading.
+  paid(list: string, epoch: number): string | null {
+    if (epoch !== this.#epoch || !this.#owed.delete(list)) return null;
+    return this.toKeep();
   }
 
   /// A reading of the station is done: the id to write down now, once none is still reading and all was read.

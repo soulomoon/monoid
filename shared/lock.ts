@@ -25,6 +25,8 @@ export type Device = { id: string; sub: string; kind: "app" | "web"; label: stri
 export type Passkey = { id: string; sub: string; key: string; label: string; own: boolean };
 export type Station = { key: string; name: string };
 
+export type ExtraDevice = { device: Device; signKeys: string[] };
+
 export type LockState = {
   ws: string;
   seq: number;
@@ -43,6 +45,10 @@ export type LockState = {
   /// installed anew) signed its box certificate with the old one, which a vault's keys may still carry (vault/crypto.ts
   /// `certOk` `ever`).
   signKeys: Map<string, string[]>;
+  /// Additional per-member `(Device, signKeys)` entries when distinct members claim the same device `id` (from
+  /// independent personal logs in `state4` or non-safe-mode `personalVaultLock`), kept separate so no member can
+  /// overwrite or mix signing keys with another member's slot.
+  extraDevices?: ExtraDevice[];
   passkeys: Map<string, Passkey>;
   /// The members who have had an own device that signs, or an own passkey, since they were last made members: an owner
   /// or admin puts in only the first of a person's, which is then their own; any later one the person puts in.
@@ -191,7 +197,7 @@ const people = new WeakMap<LockState, { emails: Map<string, Member[]>; devices: 
 
 type Pairs<T> = [string, T][];
 type Told = Omit<LockState, "members" | "devices" | "signKeys" | "passkeys" | "signed" | "stations" | "gateways" | "persons"> & {
-  members: Pairs<Member>; devices: Pairs<Device>; signKeys: Pairs<string[]>; passkeys: Pairs<Passkey>; signed: string[]; stations: Pairs<Station>; gateways: string[]; persons: Pairs<string>;
+  members: Pairs<Member>; devices: Pairs<Device>; signKeys: Pairs<string[]>; extraDevices?: ExtraDevice[]; passkeys: Pairs<Passkey>; signed: string[]; stations: Pairs<Station>; gateways: string[]; persons: Pairs<string>;
 };
 
 function taken(out: { state: Told; rules: unknown } | { error: string }): LockState {
@@ -212,13 +218,48 @@ function taken(out: { state: Told; rules: unknown } | { error: string }): LockSt
     group.push(id);
     byPerson.set(device.sub, group);
   }
+  const extraDevices = Array.isArray(t.extraDevices) && t.extraDevices.length > 0 ? t.extraDevices : undefined;
+  if (extraDevices !== undefined) {
+    for (const row of extraDevices) {
+      const group = byPerson.get(row.device.sub) ?? [];
+      if (!group.includes(row.device.id)) group.push(row.device.id);
+      byPerson.set(row.device.sub, group);
+    }
+  }
   const s: LockState = {
-    ...t, members, devices, signKeys: new Map(t.signKeys), passkeys: new Map(t.passkeys),
+    ...t, members, devices, signKeys: new Map(t.signKeys),
+    ...(extraDevices !== undefined ? { extraDevices } : {}),
+    passkeys: new Map(t.passkeys),
     signed: new Set(t.signed), stations: new Map(t.stations), gateways: new Set(t.gateways), persons: new Map(t.persons),
   };
   held.set(s, out.rules);
   people.set(s, { emails, devices: byPerson });
   return s;
+}
+
+/// Every `(device, signKeys)` entry in `s` across `s.devices` and `s.extraDevices`.
+export function allDeviceEntries(s: LockState): ExtraDevice[] {
+  const out: ExtraDevice[] = [];
+  for (const [id, device] of s.devices) {
+    out.push({ device, signKeys: s.signKeys.get(id) ?? [] });
+  }
+  if (s.extraDevices !== undefined) {
+    for (const row of s.extraDevices) out.push(row);
+  }
+  return out;
+}
+
+/// Every `(device, signKeys)` entry in `s` matching `id` across `s.devices` and `s.extraDevices`.
+export function deviceEntriesFor(s: LockState, id: string): ExtraDevice[] {
+  const out: ExtraDevice[] = [];
+  const primary = s.devices.get(id);
+  if (primary !== undefined) out.push({ device: primary, signKeys: s.signKeys.get(id) ?? [] });
+  if (s.extraDevices !== undefined) {
+    for (const row of s.extraDevices) {
+      if (row.device.id === id) out.push(row);
+    }
+  }
+  return out;
 }
 
 /// The first member with this lower-case email, in the lock's existing order.
@@ -241,7 +282,14 @@ export function membersWithEmail(s: LockState, email: string): readonly Member[]
 export function devicesFor(s: LockState, sub: string): readonly string[] {
   const index = people.get(s);
   if (index) return index.devices.get(sub) ?? [];
-  return [...s.devices].flatMap(([id, device]) => device.sub === sub ? [id] : []);
+  const ids: string[] = [];
+  for (const [id, device] of s.devices) if (device.sub === sub) ids.push(id);
+  if (s.extraDevices !== undefined) {
+    for (const row of s.extraDevices) {
+      if (row.device.sub === sub && !ids.includes(row.device.id)) ids.push(row.device.id);
+    }
+  }
+  return ids;
 }
 
 function rulesOf(s: LockState): unknown {
@@ -278,22 +326,49 @@ export function admit(s: LockState, who: { sub: string; endpoint: string; base?:
   // A vault's lock made of its members' own locks (cloud/vault-lock.ts: no chain, no rules' state): only a person's own
   // app device, proving its key for this workspace.
   if (s.genesis === "") {
-    let d: Device | undefined;
+    let targetId: string;
     if (who.base !== undefined) {
       if (who.proof === undefined || !endpointProof(s.ws, who.base, who.endpoint, who.proof)) throw new LockRefusal("invalid lock device proof");
-      d = s.devices.get(who.base);
-    } else d = s.devices.get(who.endpoint);
-    if (d === undefined || d.kind !== "app" || d.sub !== who.sub) throw new LockRefusal("this device is not on your personal lock");
+      targetId = who.base;
+    } else targetId = who.endpoint;
+    const d = deviceEntriesFor(s, targetId).find((e) => e.device.kind === "app" && e.device.sub === who.sub)?.device;
+    if (d === undefined) throw new LockRefusal("this device is not on your personal lock");
     return { device: d, role: s.members.get(who.sub)?.role ?? "member" };
   }
   const out = rules.admit_one_js(rulesOf(s), who, now, crypto);
   if ("refusal" in out) throw new LockRefusal(out.refusal);
-  return { device: s.devices.get(out.device)!, role: out.role };
+  const matched = deviceEntriesFor(s, out.device).find((e) => e.device.sub === who.sub)?.device ?? s.devices.get(out.device)!;
+  return { device: matched, role: out.role };
 }
 
 /// A person's own lock as its chain says it (rules/src/lock/person.mbt).
-export type PersonDevice = { key: string; id: string; label: string };
-export type Person = { sub: string; genesis: string; head: string; seq: number; devices: PersonDevice[] };
+export type PersonDevice = { key: string; id: string; label: string; sign_key?: string; sign_keys?: string[] };
+export type PersonSucceed = { root: string; at: number };
+export type Person = {
+  sub: string;
+  genesis: string;
+  head: string;
+  seq: number;
+  devices: PersonDevice[];
+  recovery_pubs?: Record<string, string>;
+  recovery_succeeds?: Record<string, PersonSucceed[]>;
+};
+
+export const PERSON_RECOVERY_PUB_TAG = "stillfail-person-recovery-pub/1";
+export const PERSON_RECOVERY_SUCCEED_TAG = "stillfail-person-succeed/1";
+
+/// Per-workspace recovery tag (`t`, 64-hex) stored on `person:<sub>` (omits literal workspace ID; Cloud still knows `(sub, ws)` membership).
+export function recoveryWsTag(sub: string, ws: string): string {
+  return createHash("sha256").update(`stillfail-person-recovery-ws/1:${sub}:${ws}`).digest("hex");
+}
+
+export function personRecoveryPubDigest(sub: string, t: string, genesis: string, pub: string): string {
+  return createHash("sha256").update(canonical({ v: 1, sub, t, genesis, pub })).digest("hex");
+}
+
+export function personRecoverySucceedDigest(sub: string, t: string, root: string, genesis: string): string {
+  return createHash("sha256").update(canonical({ v: 1, sub, t, root, genesis })).digest("hex");
+}
 
 /// What a person's chain says, each entry checked. Throws why it does not hold.
 export function personFold(entries: unknown[], sub: string): Person {
@@ -441,4 +516,33 @@ export function asEntry(v: any): Entry | null {
     return null;
   }
   return v as Entry;
+}
+
+const HEX64_RESET = /^[0-9a-f]{64}$/;
+const HEX128_RESET = /^[0-9a-f]{128}$/;
+
+/// Signed proof emitted by a station when `stillfail lock reset` removes its pinned lock file for `(ws, genesis)`.
+export type LockResetReceipt = {
+  ws: string;
+  station: string;
+  genesis: string;
+  at: number;
+  sig: string;
+};
+
+/// Canonical Ed25519 signing payload for a station lock-reset receipt.
+export function lockResetMessage(ws: string, station: string, genesis: string, at: number): string {
+  return `stillfail-lock-reset-v1:${ws}:${station}:${genesis}:${at}`;
+}
+
+/// Validates the shape of a station lock-reset receipt (signature checked separately).
+export function parseLockResetReceipt(raw: unknown): LockResetReceipt | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ws !== "string" || r.ws.length === 0 || r.ws.length > 128 || r.ws.includes(":")) return null;
+  if (typeof r.station !== "string" || !HEX64_RESET.test(r.station)) return null;
+  if (typeof r.genesis !== "string" || !HEX64_RESET.test(r.genesis)) return null;
+  if (typeof r.at !== "number" || !Number.isSafeInteger(r.at) || r.at < 0) return null;
+  if (typeof r.sig !== "string" || !HEX128_RESET.test(r.sig)) return null;
+  return { ws: r.ws, station: r.station, genesis: r.genesis, at: r.at, sig: r.sig };
 }

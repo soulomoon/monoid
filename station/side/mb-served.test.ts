@@ -1,4 +1,4 @@
-// The requests the MoonBit program answers itself (station/src/mesh/served.ts, station/mb's reader `--serve`): a
+// The requests the reader answers itself (station/src/mesh/served.ts, stillfail-pion `--serve`): a
 // device's stream asking a route given to the front (front.ts `route`, client/shell `conn.hand`) goes to the program,
 // which answers it as the admin API does; every other stream comes to Node as before, in the order the device opened
 // them, the one taken by the program not waited for. Real processes and sockets: the side run's.
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createZstdDecompress, zstdDecompressSync } from "node:zlib";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { withFront } from "../src/mesh/front.ts";
 import { SERVED_ROUTES, Served } from "../src/mesh/served.ts";
@@ -21,8 +21,8 @@ import { quotesOf } from "../src/api/routes/hub.ts";
 import { Admin } from "../src/api/admin.ts";
 import { REFERENCE, readersOf } from "../test/reference.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program is not built here (station/mb/build.sh)" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 const ALPN = Buffer.from("stillfail/test/served");
 const OTHER = Buffer.from("stillfail/test/other");
 
@@ -65,7 +65,7 @@ function diffAt(a: unknown, b: unknown, at = ""): string | null {
 
 const addrOf = (e: Endpoint) => ({ id: e.id(), ips: e.sockets().filter((s) => /^\d/.test(s)).map((s) => s.replace(/^0\.0\.0\.0/, "127.0.0.1")) });
 
-test("a routed request is answered by the MoonBit program as the admin API answers it; the rest come to Node in order", { skip, timeout: 60_000 }, async (t) => {
+test("a routed request is answered by the reader as the admin API answers it; the rest come to Node in order", { skip, timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "mbsv-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, "data");

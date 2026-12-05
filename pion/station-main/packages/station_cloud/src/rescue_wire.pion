@@ -1,0 +1,530 @@
+// Wire codec, tool-argument parser, and relay merger for `stillfail/rescue/1`.
+// Exact 1:1 parity with Rust `station/native/rescue/src/proto.rs` and Node `station/src/rescue/client.ts`.
+
+import "base64"
+import "station_common"
+import "base_codec"
+
+pub let RESCUE_ALPN : String = "stillfail/rescue/1"
+pub let RESCUE_ALPN_HEX : String = "7374696c6c6661696c2f7265736375652f31"
+pub let RESCUE_MAX_REQ_HEADER_BYTES : Int = 1048576
+pub let RESCUE_MAX_RESP_HEADER_BYTES : Int = 4194304
+pub let RESCUE_MAX_REQ_BODY_BYTES : Int = 67108864
+pub let RESCUE_MAX_RESP_BODY_BYTES : Int = 4194304
+pub let RESCUE_DEFAULT_TIMEOUT_MS : Int64 = 30000L
+pub let RESCUE_PING_TIMEOUT_MS : Int64 = 2000L
+pub let RESCUE_PRIMARY_CHECK_MS : Int64 = 2000L
+pub let RESCUE_MAX_TIMEOUT_MS : Int64 = 120000L
+
+/// True for rescue actions that mutate host state or run arbitrary commands.
+/// Read-only diagnostics (`ping`, `diag`, `file_stat`, `file_read`) and signed slow-channel rescue
+/// upgrades (`upgrade_rescue`) return false so they are not blocked by the primary-liveness guard.
+pub fn is_rescue_mutating_action(action : String) -> Bool {
+  action == "exec" ||
+  action == "file_write" ||
+  action == "rollback_app" ||
+  action == "service" ||
+  action == "config_patch" ||
+  action == "kill_front"
+}
+
+/// Maps a target rescue daemon's `ping` `{ os, arch }` (Rust `std::env::consts` or Node names)
+/// to its release platform key in `rescue.json`.
+pub fn rescue_platform_key(os : String, arch : String) -> Option[String] {
+  let o = station_common::ascii_lower(os.trim())
+  let a = station_common::ascii_lower(arch.trim())
+  if (o == "macos" || o == "darwin") && (a == "aarch64" || a == "arm64") {
+    return Some("darwin-arm64")
+  }
+  if o == "linux" && (a == "x86_64" || a == "x64") {
+    return Some("linux-x64")
+  }
+  if o == "linux" && (a == "aarch64" || a == "arm64") {
+    return Some("linux-arm64")
+  }
+  if (o == "windows" || o == "win32") && (a == "x86_64" || a == "x64") {
+    return Some("win32-x64")
+  }
+  if (o == "windows" || o == "win32") && (a == "aarch64" || a == "arm64") {
+    return Some("win32-arm64")
+  }
+  None
+}
+
+/// Parses a `rescue.json` envelope and extracts `(version, file, size, sha256)` for `platform`.
+/// Full Ed25519 signature + SHA-256 + `--self-check` verification is enforced on the target
+/// `stillfail-rescue` daemon before touching `bin/current`.
+pub fn extract_rescue_upgrade_build(
+  manifest : base_codec::Json,
+  platform : String,
+) -> Result[(String, String, Int64, String), String] {
+  let rel_b64 = match base_codec::json_get(manifest, "release") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("rescue.json is missing signed release payload")
+  }
+  let sig_b64 = match base_codec::json_get(manifest, "signature") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err("rescue.json is missing signature")
+  }
+  if rel_b64.length() == 0 || sig_b64.length() == 0 {
+    return Err("rescue.json is missing release or signature")
+  }
+  let words_bytes = match base64::decode(rel_b64) {
+    Ok(b) => b
+    Err(_) => return Err("rescue.json release field is not valid base64")
+  }
+  let words = match base_codec::json_parse(words_bytes.to_string()) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("rescue.json release words are not valid JSON: " + e)
+  }
+  let kind = rw_str_trim(words, "kind")
+  if kind != "stillfail-rescue-release" {
+    return Err("rescue.json release kind is not stillfail-rescue-release")
+  }
+  let version = rw_str_trim(words, "version")
+  if version.length() == 0 {
+    return Err("rescue.json release is missing version")
+  }
+  match base_codec::json_get(manifest, "version") {
+    Some(base_codec::Json::Str(mv)) => if mv != version { return Err("rescue.json feed version does not match signed words") }
+    _ => ()
+  }
+  let builds = match base_codec::json_get(words, "builds") {
+    Some(v) => v
+    None => return Err("rescue.json release is missing builds")
+  }
+  let b = match base_codec::json_get(builds, platform) {
+    Some(v) => v
+    None => return Err("rescue release " + version + " has no build for " + platform)
+  }
+  let file = rw_str_trim(b, "file")
+  if !file.starts_with("rescue/stillfail-rescue-") || file.contains("..") || file.contains("\\") {
+    return Err("rescue release " + version + " has invalid file path for " + platform)
+  }
+  let sha = rw_str_trim(b, "sha256")
+  if !station_common::is_lower_hex_len(sha, 64) {
+    return Err("rescue release " + version + " has invalid sha256 for " + platform)
+  }
+  let size = match rw_opt_i64(b, "size") {
+    Some(sz) => sz
+    None => return Err("rescue release " + version + " has invalid size for " + platform)
+  }
+  if size <= 0L || size > RESCUE_MAX_REQ_BODY_BYTES.to_int64() {
+    return Err("rescue release " + version + " (" + platform + ") size out of bounds")
+  }
+  Ok((version, file, size, sha))
+}
+
+pub struct RescueResponseHead {
+  pub ok : Bool
+  pub result : Option[base_codec::Json]
+  pub error : Option[String]
+  pub body_len : Int
+}
+
+pub struct ParsedRescueToolCall {
+  pub action : String
+  pub op : String
+  pub args : base_codec::Json
+  pub body : Bytes
+  pub timeout_ms : Int64
+  pub force : Bool
+  pub reason : String
+  pub allow_downgrade : Bool
+}
+
+/// Encode a `stillfail/rescue/1` request frame: `[u32 BE head_len][JSON head][raw body]`.
+pub fn encode_rescue_request(op : String, args : base_codec::Json, body : Bytes) -> Result[Bytes, String] {
+  if body.length() > RESCUE_MAX_REQ_BODY_BYTES {
+    return Err("rescue request body exceeds maximum size")
+  }
+  let head_json = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", args),
+    ("bodyLen", base_codec::json_int(body.length())),
+  ])
+  let head_bytes = base_codec::json_stringify(head_json).to_bytes()
+  let hlen = head_bytes.length()
+  if hlen <= 0 || hlen > RESCUE_MAX_REQ_HEADER_BYTES {
+    return Err("rescue request header exceeds maximum size")
+  }
+  let out = Bytes::new(4 + hlen + body.length())
+  out[0] = ((hlen >> 24) & 0xFF).to_byte()
+  out[1] = ((hlen >> 16) & 0xFF).to_byte()
+  out[2] = ((hlen >> 8) & 0xFF).to_byte()
+  out[3] = (hlen & 0xFF).to_byte()
+  for i in 0..<hlen {
+    out[4 + i] = head_bytes[i]
+  }
+  for i in 0..<body.length() {
+    out[4 + hlen + i] = body[i]
+  }
+  Ok(out)
+}
+
+fn read_u32_be(buf : Bytes, off : Int) -> Int64 {
+  let b0 = (buf[off].to_int() & 0xFF).to_int64()
+  let b1 = (buf[off + 1].to_int() & 0xFF).to_int64()
+  let b2 = (buf[off + 2].to_int() & 0xFF).to_int64()
+  let b3 = (buf[off + 3].to_int() & 0xFF).to_int64()
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn parse_rescue_body_len(parsed : base_codec::Json) -> Result[Int, String] {
+  match base_codec::json_get(parsed, "bodyLen") {
+    Some(base_codec::Json::Num(n, raw)) => {
+      if raw.contains(".") || raw.contains("e") || raw.contains("E") || raw.starts_with("-") {
+        return Err("invalid rescue response bodyLen")
+      }
+      if n < 0.0 || n > RESCUE_MAX_RESP_BODY_BYTES.to_double() {
+        return Err("rescue response body too large")
+      }
+      let bl = n.to_int()
+      if bl < 0 || bl > RESCUE_MAX_RESP_BODY_BYTES || bl.to_double() != n {
+        return Err("invalid rescue response bodyLen")
+      }
+      Ok(bl)
+    }
+    None | Some(base_codec::Json::Null) => Ok(0)
+    _ => Err("invalid rescue response bodyLen")
+  }
+}
+
+/// Inspect a partially-buffered response frame:
+/// - `Ok(None)` -> need more bytes
+/// - `Ok(Some(total_bytes))` -> exact full frame length known (call `decode_rescue_response` once `buf.length() >= total_bytes`)
+/// - `Err(msg)` -> invalid/oversized length or malformed JSON header
+pub fn probe_rescue_response_len(buf : Bytes) -> Result[Option[Int], String] {
+  if buf.length() < 4 {
+    return Ok(None)
+  }
+  let hlen64 = read_u32_be(buf, 0)
+  if hlen64 <= 0L || hlen64 > RESCUE_MAX_RESP_HEADER_BYTES.to_int64() {
+    return Err("invalid rescue response header length: " + hlen64.to_string())
+  }
+  let hlen = hlen64.to_int()
+  if buf.length() < 4 + hlen {
+    return Ok(None)
+  }
+  let head_slice = buf.slice(4, 4 + hlen)
+  let parsed = match base_codec::json_parse(head_slice.to_string()) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("invalid rescue response JSON: " + e)
+  }
+  let body_len = parse_rescue_body_len(parsed)?
+  Ok(Some(4 + hlen + body_len))
+}
+
+/// Decode a complete `stillfail/rescue/1` response buffer.
+pub fn decode_rescue_response(raw : Bytes) -> Result[(RescueResponseHead, Bytes), String] {
+  if raw.length() < 4 {
+    return Err("truncated rescue response length prefix")
+  }
+  let hlen64 = read_u32_be(raw, 0)
+  if hlen64 <= 0L || hlen64 > RESCUE_MAX_RESP_HEADER_BYTES.to_int64() {
+    return Err("invalid rescue response header length: " + hlen64.to_string())
+  }
+  let hlen = hlen64.to_int()
+  if raw.length() < 4 + hlen {
+    return Err("truncated rescue response header")
+  }
+  let head_slice = raw.slice(4, 4 + hlen)
+  let parsed = match base_codec::json_parse(head_slice.to_string()) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("invalid rescue response JSON: " + e)
+  }
+  let ok = match base_codec::json_get(parsed, "ok") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => return Err("rescue response header missing boolean ok")
+  }
+  let body_len = parse_rescue_body_len(parsed)?
+  if raw.length() < 4 + hlen + body_len {
+    return Err("truncated rescue response body")
+  }
+  let err_opt = station_common::json_str_field(parsed, "error")
+  let res_opt = base_codec::json_get(parsed, "result")
+  let body = if body_len > 0 { raw.slice(4 + hlen, 4 + hlen + body_len) } else { Bytes::new(0) }
+  Ok((RescueResponseHead::{ ok: ok, result: res_opt, error: err_opt, body_len: body_len }, body))
+}
+
+fn norm_relay_url(u : String) -> String {
+  let mut end = u.length()
+  while end > 0 && u.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  if end == u.length() { u } else { u.slice(0, end) }
+}
+
+/// Merge live workspace relays with cached peer relays, excluding any disabled relay.
+pub fn merge_rescue_relays(
+  live_relays : Array[String],
+  live_off : Array[String],
+  cached_relays : Array[String],
+  cached_off : Array[String],
+) -> (Array[String], Array[String]) {
+  let off_seen : Map[String, Bool] = Map::new()
+  let disabled : Array[String] = []
+  for i in 0..<live_off.length() {
+    let u = live_off[i]
+    let n = norm_relay_url(u)
+    if u.length() > 0 && !off_seen.contains(n) {
+      off_seen.set(n, true)
+      disabled.push(u)
+    }
+  }
+  for i in 0..<cached_off.length() {
+    let u = cached_off[i]
+    let n = norm_relay_url(u)
+    if u.length() > 0 && !off_seen.contains(n) {
+      off_seen.set(n, true)
+      disabled.push(u)
+    }
+  }
+  let rel_seen : Map[String, Bool] = Map::new()
+  let relays : Array[String] = []
+  for i in 0..<live_relays.length() {
+    let u = live_relays[i]
+    let n = norm_relay_url(u)
+    if u.length() > 0 && !off_seen.contains(n) && !rel_seen.contains(n) {
+      rel_seen.set(n, true)
+      relays.push(u)
+    }
+  }
+  for i in 0..<cached_relays.length() {
+    let u = cached_relays[i]
+    let n = norm_relay_url(u)
+    if u.length() > 0 && !off_seen.contains(n) && !rel_seen.contains(n) {
+      rel_seen.set(n, true)
+      relays.push(u)
+    }
+  }
+  (relays, disabled)
+}
+
+fn rw_str_trim(args : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(args, key) {
+    Some(base_codec::Json::Str(s)) => s.trim()
+    _ => ""
+  }
+}
+
+fn rw_opt_i64(args : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(args, key) {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn rw_with_reason(fields : Array[(String, base_codec::Json)], reason : String) -> base_codec::Json {
+  if reason.length() > 0 {
+    fields.push(("reason", base_codec::json_str(reason)))
+  }
+  base_codec::json_obj(fields)
+}
+
+/// Validate `station_rescue` MCP tool arguments and build the corresponding `stillfail/rescue/1` request.
+pub fn parse_rescue_tool_args(args : base_codec::Json) -> Result[ParsedRescueToolCall, String] {
+  let action = rw_str_trim(args, "action")
+  let raw_timeout = rw_opt_i64(args, "timeout_ms").unwrap_or(RESCUE_DEFAULT_TIMEOUT_MS)
+  let timeout_ms = if raw_timeout < 500L {
+    500L
+  } else if raw_timeout > RESCUE_MAX_TIMEOUT_MS {
+    RESCUE_MAX_TIMEOUT_MS
+  } else {
+    raw_timeout
+  }
+  let force = station_common::json_bool_field(args, "force").unwrap_or(false)
+  let reason = station_common::truncate_utf8(rw_str_trim(args, "reason"), 512)
+  if force && reason.length() == 0 {
+    return Err("reason is required when force is true on station_rescue (recorded in rescue audit log)")
+  }
+  if action == "ping" {
+    let t = if timeout_ms > 10000L { 10000L } else { timeout_ms }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "ping", args: rw_with_reason([], reason), body: Bytes::new(0), timeout_ms: t, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "diag" {
+    return Ok(ParsedRescueToolCall::{ action: action, op: "diag", args: rw_with_reason([], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "exec" {
+    let cmd = station_common::json_str_field(args, "command").unwrap_or("")
+    if cmd.trim().length() == 0 {
+      return Err("command is required for station_rescue exec")
+    }
+    let fields : Array[(String, base_codec::Json)] = [
+      ("command", base_codec::json_str(cmd)),
+      ("timeoutMs", base_codec::json_int64(timeout_ms)),
+    ]
+    let cwd = rw_str_trim(args, "cwd")
+    if cwd.length() > 0 {
+      fields.push(("cwd", base_codec::json_str(cwd)))
+    }
+    let outer = if timeout_ms + 5000L > RESCUE_MAX_TIMEOUT_MS { RESCUE_MAX_TIMEOUT_MS } else { timeout_ms + 5000L }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "exec", args: rw_with_reason(fields, reason), body: Bytes::new(0), timeout_ms: outer, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "file_stat" {
+    let path = rw_str_trim(args, "path")
+    if path.length() == 0 {
+      return Err("path is required for station_rescue file_stat")
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "file.stat", args: rw_with_reason([("path", base_codec::json_str(path))], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "file_read" {
+    let path = rw_str_trim(args, "path")
+    if path.length() == 0 {
+      return Err("path is required for station_rescue file_read")
+    }
+    let fields : Array[(String, base_codec::Json)] = [("path", base_codec::json_str(path))]
+    match rw_opt_i64(args, "offset") {
+      Some(off) => if off >= 0L { fields.push(("offset", base_codec::json_int64(off))) }
+      None => ()
+    }
+    match rw_opt_i64(args, "max_bytes") {
+      Some(mb) => if mb > 0L { fields.push(("maxBytes", base_codec::json_int64(mb))) }
+      None => ()
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "file.read", args: rw_with_reason(fields, reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "file_write" {
+    let path = rw_str_trim(args, "path")
+    if path.length() == 0 {
+      return Err("path is required for station_rescue file_write")
+    }
+    let body : Bytes = match base_codec::json_get(args, "content_base64") {
+      Some(base_codec::Json::Str(b64)) => {
+        match base64::decode(b64) {
+          Ok(b) => b
+          Err(_) => return Err("invalid content_base64 for station_rescue file_write")
+        }
+      }
+      _ => match base_codec::json_get(args, "content") {
+        Some(base_codec::Json::Str(s)) => s.to_bytes()
+        _ => return Err("content or content_base64 is required for station_rescue file_write")
+      }
+    }
+    let fields : Array[(String, base_codec::Json)] = [("path", base_codec::json_str(path))]
+    match rw_opt_i64(args, "mode") {
+      Some(m) => if m > 0L { fields.push(("mode", base_codec::json_int64(m))) }
+      None => ()
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "file.write", args: rw_with_reason(fields, reason), body: body, timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "rollback_app" {
+    return Ok(ParsedRescueToolCall::{ action: action, op: "control.rollback", args: rw_with_reason([], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "service" {
+    let sa = rw_str_trim(args, "service_action")
+    if sa != "restart" && sa != "status" {
+      return Err("service_action must be 'restart' or 'status' for station_rescue service")
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "control.service", args: rw_with_reason([("action", base_codec::json_str(sa))], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "config_patch" {
+    let patch = match base_codec::json_get(args, "patch") {
+      Some(base_codec::Json::Obj(fs)) => base_codec::json_obj(fs)
+      _ => return Err("patch object is required for station_rescue config_patch")
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "control.config_patch", args: rw_with_reason([("patch", patch)], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "kill_front" {
+    return Ok(ParsedRescueToolCall::{ action: action, op: "control.kill_front", args: rw_with_reason([], reason), body: Bytes::new(0), timeout_ms: timeout_ms, force: force, reason: reason, allow_downgrade: false })
+  }
+  if action == "upgrade_rescue" {
+    let allow_downgrade = station_common::json_bool_field(args, "allow_downgrade").unwrap_or(false)
+    let upg_timeout = match rw_opt_i64(args, "timeout_ms") {
+      Some(_) => timeout_ms
+      None => 60000L
+    }
+    let fields : Array[(String, base_codec::Json)] = []
+    if allow_downgrade {
+      fields.push(("allowDowngrade", base_codec::json_bool(true)))
+    }
+    return Ok(ParsedRescueToolCall::{ action: action, op: "control.upgrade_rescue", args: rw_with_reason(fields, reason), body: Bytes::new(0), timeout_ms: upg_timeout, force: force, reason: reason, allow_downgrade: allow_downgrade })
+  }
+  Err("action must be one of ping, diag, exec, file_stat, file_read, file_write, rollback_app, service, config_patch, kill_front, upgrade_rescue")
+}
+
+fn is_valid_utf8_bytes(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 < 0x80 {
+      i = i + 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+      if i + 1 >= n || (b[i + 1].to_int() & 0xC0) != 0x80 {
+        return false
+      }
+      i = i + 2
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+      if i + 2 >= n {
+        return false
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+        return false
+      }
+      if (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0) {
+        return false
+      }
+      i = i + 3
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+      if i + 3 >= n {
+        return false
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+        return false
+      }
+      if (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 >= 0x90) {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+pub fn format_rescue_tool_reply(
+  station_name : String,
+  station_id : String,
+  rescue_id : String,
+  action : String,
+  head : RescueResponseHead,
+  body : Bytes,
+  force~ : Bool = false,
+  reason~ : String = "",
+) -> Result[base_codec::Json, String] {
+  if !head.ok {
+    return match head.error {
+      Some(e) => if e.length() > 0 { Err(e) } else { Err("rescue " + action + " failed") }
+      None => Err("rescue " + action + " failed")
+    }
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("station", base_codec::json_str(station_name)),
+    ("stationId", base_codec::json_str(station_id)),
+    ("rescueId", base_codec::json_str(rescue_id)),
+    ("action", base_codec::json_str(action)),
+  ]
+  if force {
+    fields.push(("force", base_codec::json_bool(true)))
+  }
+  if reason.length() > 0 {
+    fields.push(("reason", base_codec::json_str(reason)))
+  }
+  fields.push(("result", match head.result { Some(r) => r, None => base_codec::json_null() }))
+  if body.length() > 0 {
+    if is_valid_utf8_bytes(body) {
+      fields.push(("content", base_codec::json_str(body.to_string())))
+    } else {
+      fields.push(("contentBase64", base_codec::json_str(base64::encode(body))))
+    }
+    fields.push(("bytes", base_codec::json_int(body.length())))
+  }
+  Ok(base_codec::json_obj(fields))
+}

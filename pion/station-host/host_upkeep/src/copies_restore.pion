@@ -1,0 +1,218 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "station_replica"
+import "sql_db"
+import "station_sys"
+
+// A lost station's copy brought here to be taken back (station/src/replica/copies.ts `restore`, `#bring`; restore.ts):
+// generation `gen` of `origin`'s copy in `ws`, from a station that keeps it (this one too), into `<data>/restore/copy/`
+// as a place keeps it (its batches, each checked by the hash its name starts with; its files, each by its hash, one
+// missing or changed left out as Node leaves it; the transcript manifest's objects first where its head names one), then
+// `ready.json`, and the station started again for the copy's restore builder to put it in before its store opens
+// (host_main `take_back.pion`). Only into a station with no chat of its own. Its failure is in the copies' history.
+// From an S3 target (`s3:<id>`) each object is read and opened as the S3 worker sealed it (copies_s3_level.pion).
+
+// Whether a restore is under way here (copies.ts `#restoring` without an error).
+let RESTORING : Mutex[Array[String]] = Mutex::new([])
+
+fn restore_dir(data : String) -> String { data + "/restore" }
+
+fn copy_dir(data : String) -> String { restore_dir(data) + "/copy" }
+
+fn ready_file(data : String) -> String { restore_dir(data) + "/ready.json" }
+
+// What the station has of its own: any chat (copies.ts `#passed.empty`, the export's word that it has none).
+fn has_chats(data : String) -> Bool {
+  match sql_db_any(data) { Ok(any) => any; Err(_) => true }
+}
+
+fn sql_db_any(data : String) -> Result[Bool, String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let r = match db.first("SELECT 1 FROM sessions LIMIT 1", []) { Ok(Some(_)) => Ok(true); Ok(None) => Ok(false); Err(e) => Err(e.message) }
+  db.close()
+  r
+}
+
+// One object of the copy from `station` (peers.ts `PeerPlace.read`, here a file read under the copies' root): a batch or
+// head of `gen`, or a file (`gen` empty). None where it is not kept there; preserves "offline" vs "error".
+fn copy_object(data : String, plane : host_mesh::PlaneInbox, stop : AtomicInt, here : String, ws : String, station : String, origin : String, gen : String, name : String) -> Result[Option[Bytes], (String, String)] {
+  if station == here {
+    return match kept_read(kept_root(real_data(data)), ws, origin, gen, name) { Ok(v) => Ok(v); Err(e) => Err(("error", e)) }
+  }
+  let asked = req("replica.get", ws, origin, [("gen", if gen == "" { base_codec::json_null() } else { base_codec::json_str(gen) }), ("name", base_codec::json_str(name)), ("whole", base_codec::json_bool(true))])
+  match ask_place(plane, stop, ws, station, asked, None) {
+    Ok(a) => match a.bytes() { Some(b) if b.length() <= PLACE_MOST => Ok(Some(b)); Some(_) => Err(("error", "too large")); None => Err(("error", station + " sent nothing of " + name)) }
+    Err(f) if !f.unreached && f.why.ends_with("is not kept here") => Ok(None)
+    Err(f) => Err((if f.unreached { "offline" } else { "error" }, f.why))
+  }
+}
+
+// The S3 target `id` of config.json's `backup`, its client and its key, wired to the copies handle's cancel token.
+fn s3_source(w : World, data : String, id : String, stop : host_runtime::CancelToken) -> Option[(station_replica::S3Client, Bytes, station_replica::NormalizedS3Target)] {
+  for t in station_replica::read_backup_config(read_json(w, data + "/config.json").unwrap_or(base_codec::json_null())).s3 {
+    if t.id != id { continue }
+    let client = station_replica::S3Client::new(t, fn() -> Int64 { clock_now_ms(w) }, fn(method : String, url : String, headers : Map[String, String], b : Bytes) -> Result[station_replica::S3HttpResponse, String] { s3_send(w, stop, method, url, headers, b) })
+    return Some((client, base_codec::hex_decode(t.encryption_key).unwrap_or(Bytes::new(0)), t))
+  }
+  None
+}
+
+// One object of `origin`'s copy in the S3 target, opened (s3.ts `S3Place.read`): a batch of `gen`, its head, or a file
+// (`gen` empty) by its hash. None where the target keeps none; distinguishes "offline" from "error" (auth/decrypt/HTTP).
+fn s3_object(client : station_replica::S3Client, key : Bytes, prefix : String, ws : String, origin : String, gen : String, name : String) -> Result[Option[Bytes], (String, String)] {
+  let base = station_replica::s3_known_base(prefix, key, ws, origin)
+  let (logical, remote, ctx_origin) = if gen == "" { ("files/" + name, "files/" + station_replica::s3_file_tag(key, name), origin) }
+  else if name == "head.json" { ("head/" + gen, "head/" + gen, station_replica::s3_origin_tag(key, origin)) }
+  else { ("log/" + gen + "/" + name, "log/" + gen + "/" + name, origin) }
+  let sealed = match client.object_request("GET", base + remote + ".enc", Map::new(), Bytes::new(0)) {
+    Ok(b) => b
+    Err(NotFound) => return Ok(None)
+    Err(Offline) => return Err(("offline", "S3 request failed or timed out"))
+    Err(Auth) => return Err(("error", "S3 refused the credentials. Check the access keys and bucket permissions."))
+    Err(HttpError(status, _)) => return Err(("error", "S3 HTTP " + status.to_string()))
+    Err(ProtocolError(_)) => return Err(("error", "Invalid S3 response"))
+  }
+  match station_replica::sfb1_open(key, station_replica::Sfb1Context::{ws:ws,origin:ctx_origin,logical_path:logical}, sealed) {
+    Ok(b) => Ok(Some(b))
+    Err(e) => Err(("error", "cannot open " + logical + " of the S3 copy: " + e))
+  }
+}
+
+fn write_part(path : String, bytes : Bytes) -> Result[Unit, String] {
+  if station_sys::write_file_atomic(path, bytes) { Ok(()) } else { Err("cannot write " + path) }
+}
+
+// POST /copies/restore from a station (copies.ts `restore`): refused at once where the names are not a copy's, the station
+// has chats of its own, a restore is under way, or a staged `ready.json` is already waiting for restart (409), else begun (202).
+pub fn CopiesHandle::restore_begins(self : CopiesHandle, data : String, ws : String, origin : String, gen : String) -> Result[Unit, String] {
+  restore_reserve(data, ws, origin, gen)
+}
+
+fn restore_reserve(data : String, ws : String, origin : String, gen : String) -> Result[Unit, String] {
+  if !station_replica::is_station(origin) || !station_replica::is_gen(gen) || !station_replica::is_workspace(ws) { return Err("not a copy's name") }
+  if has_chats(data) { return Err("this station has chats of its own: a copy is taken back only into a new one") }
+  let r = RESTORING.lock()
+  if r.length() > 0 { RESTORING.unlock(); return Err("a restore is under way") }
+  if station_sys::read_file_strict(ready_file(data)).is_ok() { RESTORING.unlock(); return Err("a restore is already staged and waiting for restart") }
+  r.push(origin)
+  RESTORING.unlock()
+  Ok(())
+}
+
+// The copy brought (copies.ts `#bring`), after `restore_begins` said it may; `restart` asks for the start that puts it
+// in. On success, RESTORING stays held until the station restarts (preventing a second restore from clobbering `copy/`
+// while `ready.json` awaits restart). On failure, RESTORING is released and the failure is kept in history.
+pub fn CopiesHandle::restore_bring(self : CopiesHandle, w : World, data : String, plane : host_mesh::PlaneInbox, here : String, ws : String, origin : String, gen : String, from : String, from_name : String, restart : () -> Bool) -> Unit {
+  let r = self.bring(w, data, plane, here, ws, origin, gen, from, restart)
+  match r {
+    Ok(_) => ()
+    Err((reason, why)) => {
+      io_eprintln(w, "copies: a copy not brought (" + origin + " from " + from + "): " + why)
+      let is_s3 = from.starts_with("s3:")
+      let _ = self.history.record(ws, clock_now_ms(w), "restore", if is_s3 { "s3" } else { "station" }, if is_s3 { from.slice(3, from.length()) } else { from }, from_name, false, (0, 0, 0, 0L), reason, Some(why))
+      let m = RESTORING.lock()
+      m.clear()
+      RESTORING.unlock()
+    }
+  }
+}
+
+fn CopiesHandle::bring(self : CopiesHandle, w : World, data : String, plane : host_mesh::PlaneInbox, here : String, ws : String, origin : String, gen : String, from : String, restart : () -> Bool) -> Result[Unit, (String, String)] {
+  let gone = fn(why : String) -> (String, String) { ("gone", why) }
+  // (where it is read from: an S3 target's, this station's own copies, another station's)
+  let s3 = if from.starts_with("s3:") { match s3_source(w, data, from.slice(3, from.length()), self.stop_token) { Some(x) => Some(x); None => return Err(gone("S3 target " + from.slice(3, from.length()) + " is not configured")) } } else { None }
+  let get = fn(g : String, name : String) -> Result[Option[Bytes], (String, String)] {
+    match s3 {
+      Some((client, key, t)) => s3_object(client, key, t.prefix, ws, origin, g, name)
+      None => copy_object(data, plane, self.stop, here, ws, from, origin, g, name)
+    }
+  }
+  let mut head : Option[station_replica::Head] = None
+  // (every file an S3 target keeps is asked of it: what it lacks is left out as a missing one)
+  let all_files = s3.is_some()
+  let held_files : Map[String, Bool] = Map::new()
+  match s3 {
+    Some((client, key, t)) => match s3_object(client, key, t.prefix, ws, origin, gen, "head.json") {
+      Ok(Some(b)) => match base_codec::json_parse(b.to_string()) { Ok(j) => match station_replica::as_head(j) { Some(h) if h.workspace == ws && h.origin == origin && h.gen == gen => head = Some(h); _ => () }; Err(_) => () }
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+    None => {
+      let held = if from == here { kept_held(kept_root(real_data(data)), ws, origin) } else {
+        match place_held(plane, self.stop, ws, from, origin) { Ok(h) => h; Err(f) => return Err((if f.unreached { "offline" } else { "error" }, f.why)) }
+      }
+      for g in held.gens { if g.gen == gen { match g.head { Some(h) if h.workspace == ws && h.origin == origin && h.gen == gen => head = Some(h); _ => () } } }
+      for f in held.files { if station_replica::is_hash(f) { held_files.set(f, true) } }
+    }
+  }
+  let head = match head { Some(h) => h; None => return Err(gone("that copy is not kept there")) }
+  match stage_restore_copy(data, ws, origin, gen, from, head, all_files, held_files, get) {
+    Ok(_) => ()
+    Err((reason, why)) => {
+      match remove_tree_under_root(data, copy_dir(data)) {
+        Ok(_) => return Err((reason, why))
+        Err(clean_err) => return Err((reason, why + "; cleanup failed: " + clean_err))
+      }
+    }
+  }
+  // (no launcher to start it again: it is taken back as the station next starts, copies.ts `restart: true`)
+  let _ = restart()
+  Ok(())
+}
+
+fn stage_restore_copy(data : String, ws : String, origin : String, gen : String, from : String, head : station_replica::Head, all_files : Bool, held_files : Map[String, Bool], get : (String, String) -> Result[Option[Bytes], (String, String)]) -> Result[Unit, (String, String)] {
+  let gone = fn(why : String) -> (String, String) { ("gone", why) }
+  let failed = fn(why : String) -> (String, String) { ("error", why) }
+  let dir = copy_dir(data)
+  // Refuse to stage on top of a dirty copy directory if cleanup fails.
+  match remove_tree_under_root(data, dir) { Ok(_) => (); Err(e) => return Err(failed(e)) }
+  if !station_sys::mkdir_p(dir + "/" + gen + "/log") || !station_sys::mkdir_p(dir + "/files") { return Err(failed("cannot make " + dir)) }
+  // (a head naming a manifest: its root and leaves first, strictly checked; what it names the transcripts it brings)
+  let transcripts : Map[String, Int64] = Map::new()
+  match head.transcript_manifest {
+    Some(root) => {
+      let blobs : Array[(String, Bytes)] = []
+      let mut manifest_reason = "error"
+      let loaded = station_replica::load_transcript_manifest(root, fn(hash : String, most : Int) -> Result[Option[Bytes], String] {
+        if !station_replica::is_hash(hash) { return Err("unsafe manifest blob hash: " + hash) }
+        match get("", hash) {
+          Ok(Some(b)) if b.length() <= most => { blobs.push((hash, b)); Ok(Some(b)) }
+          Ok(Some(_)) => Err("too large")
+          Ok(None) => Ok(None)
+          Err((reason, why)) => { manifest_reason = reason; Err(why) }
+        }
+      })
+      let loaded = match loaded { Ok(l) => l; Err(e) => return Err((manifest_reason, e)) }
+      for kv in blobs { match write_part(dir + "/files/" + kv.0, kv.1) { Ok(_) => (); Err(e) => return Err(failed(e)) } }
+      for k in loaded.files.keys() { transcripts.set(k, loaded.files[k]) }
+    }
+    None => match head.transcript_files { Some(t) => { for k in t.keys() { transcripts.set(k, t[k]) } }; None => () }
+  }
+  for b in head.batches {
+    if !station_replica::is_batch(b) { return Err(failed("unsafe restored batch name in head.batches: " + b)) }
+    let bytes = match get(gen, b) { Ok(Some(x)) => x; Ok(None) => return Err(gone("that copy is not kept there")); Err(e) => return Err(e) }
+    // (its name's third part, the first 8 hex of its SHA-256)
+    let parts = b.split("-")
+    if parts.length() < 3 || !crypto::sha256_hex(bytes).starts_with(parts[2].slice(0, 8)) { return Err(failed("restored batch sha256 prefix mismatch for " + b)) }
+    match write_part(dir + "/" + gen + "/log/" + b, bytes) { Ok(_) => (); Err(e) => return Err(failed(e)) }
+  }
+  // (a chat's file missing or changed there is left out, as a transcript chunk is: the chats come back all the same)
+  let bring_file = fn(hash : String) -> Result[Unit, (String, String)] {
+    if !station_replica::is_hash(hash) { return Err(failed("unsafe restored file hash: " + hash)) }
+    match get("", hash) {
+      Ok(Some(bytes)) => if crypto::sha256_hex(bytes) == hash { match write_part(dir + "/files/" + hash, bytes) { Ok(_) => Ok(()); Err(e) => Err(failed(e)) } } else { Ok(()) }
+      Ok(None) => Ok(())
+      Err(e) => Err(e)
+    }
+  }
+  for hash in head.files.keys() { bring_file(hash)? }
+  for hash in transcripts.keys() { if !head.files.contains(hash) && (all_files || held_files.contains(hash)) { bring_file(hash)? } }
+  match write_part(dir + "/" + gen + "/head.json", station_replica::head_to_bytes(head)) { Ok(_) => (); Err(e) => return Err(failed(e)) }
+  // (still no chat of its own as it is about to be put in)
+  if has_chats(data) { return Err(("notEmpty", "this station has chats of its own: a copy is taken back only into a new one")) }
+  let ready = base_codec::json_obj([("origin", base_codec::json_str(origin)), ("workspace", base_codec::json_str(ws)), ("gen", base_codec::json_str(gen)), ("name", base_codec::json_str(head.name)), ("from", base_codec::json_str(from))])
+  match write_part(ready_file(data), base_codec::json_stringify(ready).to_bytes()) { Ok(_) => (); Err(e) => return Err(failed(e)) }
+  Ok(())
+}

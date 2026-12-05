@@ -1,0 +1,413 @@
+import "base_codec"
+import "sql_db"
+import "station_common"
+import "station_drivers"
+
+// What chat_configure changes of a chat's runs (chat-configure.ts `MODEL_CHANGE_KEYS`).
+let MODEL_CHANGE_KEYS : Array[String] = ["runtime","model","effort","speed","fast","context","preset","repick"]
+// Picks the login a chat runs on for (runtime, model, the login named or "").
+// `run` chooses the login of a runtime for a model (its id named, else any this workspace may run on: peer_profile);
+// `runtimes` says the runtimes the workspace's logins run a model on (chat-configure.ts `applyHere`'s `matching`).
+struct Picker {
+  run : (String,Option[String],String) -> Result[station_drivers::Profile,sql_db::SqlError]
+  runtimes : (String) -> Array[String]
+}
+
+// The logins of this station's config.json a chat of workspace `ws` may run on (peer_profile).
+fn profile_picker(w : World, data : String, home : String) -> (String) -> Picker {
+  fn(ws : String) -> Picker {
+    Picker::{
+      run:fn(runtime : String, model : Option[String], named : String) -> Result[station_drivers::Profile,sql_db::SqlError] { peer_profile(w,data,ws,home,runtime,model,named) },
+      runtimes:fn(model : String) -> Array[String] { model_runtimes(w,data,ws,home,model) },
+    }
+  }
+}
+
+// The runtimes of the logins workspace `ws` may run on that run `model` (`hub.profilesIn(ws)` `runs`), each once, in
+// config.json's order.
+fn model_runtimes(w : World, data : String, ws : String, home : String, model : String) -> Array[String] {
+  let out : Array[String] = []
+  let cfg = match disk_json(w,data + "/config.json") { Ok(c) => c; Err(_) => return out }
+  let disabled = string_items(prop(cfg,"disabledRuntimes"))
+  for raw in values(prop(cfg,"profiles")) {
+    let id = field(raw,"id")
+    if id == "" || !profile_serves_ws(raw,Some(ws),optional(home)) { continue }
+    let runtimes = string_items(prop(raw,"runtimes"))
+    if field(raw,"runtime") != "" && !runtimes.contains(field(raw,"runtime")) { runtimes.push(field(raw,"runtime")) }
+    for rt in runtimes {
+      if out.contains(rt) { continue }
+      match station_drivers::runtime_kind_from_str(rt) { Some(k) if !station_drivers::is_runtime_disabled(k,disabled) => (); _ => continue }
+      match parse_profile_config(cfg,data,id,rt) { Ok(p) if !station_drivers::profile_refuses_model_for(p,rt,Some(model)) => out.push(rt); _ => () }
+    }
+  }
+  out
+}
+
+// The login of `pool` (a chat's logins to run on, more than one) a runtime takes for a model: the one it ran on where
+// that is of them and `keep`, else the first that serves it (lifecycle.ts `configure`: a chat that left its pool is
+// picked again in it, `repick`).
+fn pick_in(pick : Picker, runtime : String, model : Option[String], pool : Array[String], current : String, keep : Bool) -> Result[station_drivers::Profile,sql_db::SqlError] {
+  let order : Array[String] = []
+  if keep && pool.contains(current) { order.push(current) }
+  for p in pool { if !order.contains(p) { order.push(p) } }
+  let mut last : Option[sql_db::SqlError] = None
+  for p in order {
+    match (pick.run)(runtime,model,p) { Ok(found) => return Ok(found); Err(e) => last = Some(e) }
+  }
+  Err(last.unwrap_or(reject("no " + runtime + " profile available in this workspace")))
+}
+
+// The most context a chat may be capped at, and the least (context-cap.ts).
+let CONTEXT_LEAST : Int64 = 100000L
+let CONTEXT_MOST : Int64 = 10000000L
+
+fn describe(db : sql_db::Db, key : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let row = match db.first("SELECT s.*,o.led,o.parent,o.parent_station FROM sessions s LEFT JOIN opened_chats o ON o.child_station='' AND o.child=s.key WHERE s.key=?",[key])? { Some(r) => r; None => return Err(reject("unknown chat")) }
+  let fields : Array[(String,base_codec::Json)] = [("session",key)]
+  for name in ["runtime","model","effort","speed","context","profile","created_by"] { fields.push((name,sql_db::row_val(row,name))) }
+  let led = match sql_db::row_val(row,"led") { Num(n,_) => n != 0.0; _ => false }
+  for name in ["fast","running"] { fields.push((name,match sql_db::row_val(row,name) { Num(n,_) => base_codec::json_bool(n != 0.0); _ => base_codec::json_null() })) }
+  fields.push(("led",base_codec::json_bool(led)))
+  let parent = text_column(row,"parent")
+  let station = text_column(row,"parent_station")
+  fields.push(("leader",if led { base_codec::json_str(if station == "" { parent } else { station + "/" + parent }) } else { base_codec::json_null() }))
+  fields.push(("archived",base_codec::json_bool(!matches_null(sql_db::row_val(row,"archived_at")))))
+  // (its chat's project and tags, as describeRow says them: the thread it is at home in, else its latest)
+  let thread = db.first("SELECT t.project,t.project_locked,t.tags FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.session=?1 ORDER BY (t.home=?1) DESC,t.id DESC LIMIT 1",[key])?
+  let project = match thread { Some(t) => sql_db::row_val(t,"project"); None => base_codec::json_null() }
+  let locked = match thread { Some(t) => match sql_db::row_val(t,"project_locked") { Num(n,_) => n != 0.0; _ => false }; None => false }
+  let tags = match thread {
+    Some(t) => match base_codec::json_parse(text_column(t,"tags")) { Ok(Arr(xs)) => base_codec::json_arr(xs); _ => base_codec::json_arr([]) }
+    None => base_codec::json_arr([])
+  }
+  fields.push(("project",match project { Str(_) => project; _ => base_codec::json_null() }))
+  fields.push(("project_locked",base_codec::json_bool(locked)))
+  fields.push(("tags",tags))
+  Ok(base_codec::json_obj(fields))
+}
+
+fn trimmed_or_null(v : base_codec::Json) -> base_codec::Json {
+  match v {
+    Str(s) if s.trim() != "" => base_codec::json_str(s.trim())
+    Num(n,_) => base_codec::json_str(base_codec::json_stringify(base_codec::json_num(n)))
+    _ => base_codec::json_null()
+  }
+}
+
+fn speed_of(v : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  match v {
+    Null => Ok(v)
+    Str(s) if s.trim() == "" => Ok(base_codec::json_null())
+    Str(s) if ["standard","fast","ultrafast"].contains(s.trim()) => Ok(base_codec::json_str(s.trim()))
+    _ => Err(reject("speed must be standard, fast or ultrafast"))
+  }
+}
+
+fn context_of(v : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  match v {
+    Null => Ok(v)
+    Num(n,_) if n == 0.0 => Ok(base_codec::json_null())
+    Num(n,_) if sql_db::double_is_i64_integer(n) && n.to_int64() >= CONTEXT_LEAST && n.to_int64() <= CONTEXT_MOST => Ok(v)
+    _ => Err(reject("the most context is a whole number of tokens, " + CONTEXT_LEAST.to_string() + " or more, or null for the model's whole window"))
+  }
+}
+
+fn runtime_of(v : base_codec::Json) -> Result[String,sql_db::SqlError] {
+  let given = match v { Str(s) => s.trim(); _ => "" }
+  match station_drivers::runtime_kind_from_str(given) {
+    Some(_) => Ok(given)
+    None => Err(reject("runtime must be one of claude, codex, dsh, grok, cursor, devin, hermes, agy, pi, copilot, kiro"))
+  }
+}
+
+// The change an agent asks here (chat-configure.ts `parseChange`): None when it asks none.
+fn parse_change(args : base_codec::Json, presets : () -> Array[base_codec::Json]) -> Result[Option[base_codec::Json],sql_db::SqlError] {
+  let mut asked = false
+  for k in MODEL_CHANGE_KEYS { if base_codec::json_get(args,k).is_some() { asked = true } }
+  if !asked { return Ok(None) }
+  let out : Array[(String,base_codec::Json)] = []
+  let repick = match base_codec::json_get(args,"repick") {
+    None => false
+    Some(Bool(b)) => b
+    Some(_) => return Err(reject("repick must be true or false"))
+  }
+  let preset = match trimmed_or_null(prop(args,"preset")) { Str(s) => s; _ => "" }
+  if preset != "" {
+    for k in ["runtime","model","effort","speed","fast","context"] {
+      if base_codec::json_get(args,k).is_some() { return Err(reject("preset cannot be combined with runtime, model, effort, speed, fast or context")) }
+    }
+    let all = presets()
+    let lower = station_common::ascii_lower(preset)
+    let mut found : Option[base_codec::Json] = None
+    for p in all { if field(p,"id") == preset { found = Some(p); break } }
+    if found.is_none() { for p in all { if station_common::ascii_lower(field(p,"name")) == lower { found = Some(p); break } } }
+    let p = match found {
+      Some(p) => p
+      None => {
+        if all.length() == 0 { return Err(reject("no preset " + preset + ": this station has none")) }
+        let names : Array[String] = []
+        for q in all { names.push(field(q,"name")) }
+        return Err(reject("no preset " + preset + " on this station; its presets: " + names.join(", ")))
+      }
+    }
+    let pm = match prop(p,"model") { Obj(_) => prop(p,"model"); _ => return Err(reject("the preset " + field(p,"name") + " does not configure a model")) }
+    if field(pm,"runtime") != "" { out.push(("runtime",base_codec::json_str(field(pm,"runtime")))) }
+    out.push(("model",prop(pm,"model")))
+    for k in ["effort","fast","speed","context"] { out.push((k,prop(pm,k))) }
+    match base_codec::json_get(pm,"profiles") {
+      Some(v) => out.push(("profiles",v))
+      None => out.push(("profile",prop(pm,"profile")))
+    }
+    if repick { out.push(("repick",base_codec::json_bool(true))) }
+    return Ok(Some(base_codec::json_obj(out)))
+  }
+  match base_codec::json_get(args,"runtime") { Some(v) => out.push(("runtime",base_codec::json_str(runtime_of(v)?))); None => () }
+  for k in ["model","effort"] { match base_codec::json_get(args,k) { Some(v) => out.push((k,trimmed_or_null(v))); None => () } }
+  match base_codec::json_get(args,"speed") { Some(v) => out.push(("speed",speed_of(v)?)); None => () }
+  match base_codec::json_get(args,"fast") {
+    Some(Null) => out.push(("fast",base_codec::json_null()))
+    Some(Bool(b)) => out.push(("fast",base_codec::json_bool(b)))
+    Some(_) => return Err(reject("fast must be true, false or null"))
+    None => ()
+  }
+  match base_codec::json_get(args,"context") { Some(v) => out.push(("context",context_of(v)?)); None => () }
+  if repick { out.push(("repick",base_codec::json_bool(true))) }
+  Ok(Some(base_codec::json_obj(out)))
+}
+
+// A change another station of the workspace asks (chat-configure.ts `parsePeerChange`).
+fn parse_peer_change(raw : base_codec::Json) -> Result[Option[base_codec::Json],sql_db::SqlError] {
+  let fields = match raw { Null => return Ok(None); Obj(fs) => fs; _ => return Err(reject("change must be an object")) }
+  let out : Array[(String,base_codec::Json)] = []
+  for pair in fields {
+    let (k,v) = pair
+    if k == "runtime" { out.push((k,base_codec::json_str(runtime_of(v)?))) }
+    else if k == "model" || k == "effort" { out.push((k,trimmed_or_null(v))) }
+    else if k == "speed" { out.push((k,speed_of(v)?)) }
+    else if k == "fast" { match v { Null | Bool(_) => out.push((k,v)); _ => return Err(reject("fast must be true, false or null")) } }
+    else if k == "context" { out.push((k,context_of(v)?)) }
+    else if k == "profile" { match v { Null | Str(_) => out.push((k,v)); _ => return Err(reject("profile must be a string or null")) } }
+    else if k == "profiles" {
+      match v {
+        Null => out.push((k,v))
+        Arr(xs) => {
+          for x in xs { match x { Str(_) => (); _ => return Err(reject("profiles must be a list of profile ids or null")) } }
+          out.push((k,v))
+        }
+        _ => return Err(reject("profiles must be a list of profile ids or null"))
+      }
+    }
+    else if k == "repick" && v is Bool(true) { out.push((k,v)) }
+  }
+  if out.length() == 0 { Ok(None) } else { Ok(Some(base_codec::json_obj(out))) }
+}
+
+fn settings_flag(v : base_codec::Json) -> base_codec::Json {
+  match v { Bool(b) => base_codec::json_int(if b { 1 } else { 0 }); _ => base_codec::json_null() }
+}
+
+// A change put to session `key` in one write (lifecycle.ts `configure`, store.ts `setSessionRuntime` and the setters
+// beside it): another runtime is one setting with its login, model and effort, the runtime session it ran in kept in
+// `runtime_sessions` (store.ts `ranIn`); a login asked for, or one to be picked again, chosen of those this workspace
+// may run on.
+// `pick` chooses the login of a runtime for a model (its id named, else any this workspace may run on: peer_profile).
+// `infer`: a model asked with no runtime that the chat's runtime does not run moves it to the one runtime the workspace
+// runs it on (chat-configure.ts `applyHere`, the agents' chat_configure; not the app's settings).
+fn apply_session_change(t : sql_db::Db, key : String, change : base_codec::Json, now : Int64, pick : Picker, infer~ : Bool = false) -> Result[Unit,sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let row = match t.first("SELECT runtime,profile,profile_pinned,profiles,model,effort,runtime_session_id,context FROM sessions WHERE key=?1",[k])? { Some(r) => r; None => return Err(reject("unknown session " + key)) }
+  let was = text_column(row,"runtime")
+  let mut runtime = match base_codec::json_get(change,"runtime") { Some(Str(r)) => r; _ => was }
+  match (base_codec::json_get(change,"runtime"),base_codec::json_get(change,"model")) {
+    (None,Some(Str(m))) if infer && m != "" => {
+      let matching = (pick.runtimes)(m)
+      if !matching.contains(was) {
+        if matching.length() == 1 { runtime = matching[0] }
+        else if matching.length() > 1 { return Err(reject("model " + m + " runs on multiple runtimes (" + matching.join(", ") + "): pass runtime")) }
+      }
+    }
+    _ => ()
+  }
+  let model = match base_codec::json_get(change,"model") { Some(v) => v; None => sql_db::row_val(row,"model") }
+  let effort = match base_codec::json_get(change,"effort") { Some(v) => v; None => sql_db::row_val(row,"effort") }
+  let repick = prop(change,"repick") is Bool(true)
+  let asked_profile = match base_codec::json_get(change,"profile") { Some(Str(p)) => p; _ => "" }
+  let profiles = base_codec::json_get(change,"profiles")
+  let named = if repick { "" } else if asked_profile != "" { asked_profile } else {
+    match profiles { Some(Arr(xs)) if xs.length() == 1 => match xs[0] { Str(p) => p; _ => "" }; _ => "" }
+  }
+  let model_text = match model { Str(m) => optional(m); _ => None }
+  let moved = runtime != was
+  // (the logins it may run on when more than one: those asked, else those kept; a login of them alone is chosen)
+  let pool : Array[String] = []
+  let listed = match profiles { Some(v) => v; None => match base_codec::json_parse(text_column(row,"profiles")) { Ok(v) => v; Err(_) => base_codec::json_null() } }
+  match listed { Arr(xs) if xs.length() > 1 => { for x in xs { match x { Str(p) if !pool.contains(p) => pool.push(p); _ => () } } }; _ => () }
+  // (`keep`: the login it runs on stays where it serves the model; a pinned one stays whatever)
+  let current = text_column(row,"profile")
+  let pinned_now = match sql_db::row_val(row,"profile_pinned") { Num(n,_) => n != 0.0; _ => false }
+  let choose = fn(keep : Bool) -> Result[station_drivers::Profile,sql_db::SqlError] {
+    if named != "" { return (pick.run)(runtime,model_text,named) }
+    if pool.length() > 1 { return pick_in(pick,runtime,model_text,pool,current,keep) }
+    if keep && current != "" {
+      match (pick.run)(runtime,model_text,current) {
+        Ok(p) => return Ok(p)
+        Err(e) if pinned_now => return Err(e)
+        Err(_) => ()
+      }
+    }
+    (pick.run)(runtime,model_text,"")
+  }
+  let pinned = asked_profile != "" || (match profiles { Some(Arr(xs)) => xs.length() == 1; _ => false })
+  let profiles_json = match profiles {
+    Some(Arr(xs)) if xs.length() > 0 => base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(xs)))
+    Some(_) => base_codec::json_null()
+    None => if pinned { base_codec::json_str(base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(asked_profile)]))) } else { base_codec::json_null() }
+  }
+  if moved {
+    let profile = choose(false)?
+    let rsid = text_column(row,"runtime_session_id")
+    if rsid != "" {
+      let _ = t.run("INSERT INTO runtime_sessions (session_key, id, profile, at, runtime) VALUES (?1, ?2, ?3, ?4, (SELECT runtime FROM sessions WHERE key = ?1)) ON CONFLICT (session_key, id) DO UPDATE SET profile = COALESCE(excluded.profile, profile)",[k,base_codec::json_str(rsid),sql_db::row_val(row,"profile"),sql_db::int64_to_json(now)])?
+    }
+    let context = match base_codec::json_get(change,"context") { Some(v) => v; None => base_codec::json_null() }
+    let _ = t.run("UPDATE sessions SET runtime=?1,profile=?2,profile_pinned=?3,profiles=?4,model=?5,effort=?6,fast=?7,speed=NULL,tui=NULL,context=?8,context_before=NULL WHERE key=?9",[
+      base_codec::json_str(runtime),base_codec::json_str(profile.id),base_codec::json_int(if pinned { 1 } else { 0 }),profiles_json,model,effort,
+      settings_flag(prop(change,"fast")),context,k,
+    ])?
+    match base_codec::json_get(change,"speed") {
+      Some(Str(s)) => { let _ = t.run("UPDATE sessions SET speed=?1,fast=CASE WHEN ?1='standard' THEN 0 ELSE 1 END WHERE key=?2",[base_codec::json_str(s),k])? }
+      _ => ()
+    }
+    return Ok(())
+  }
+  if repick || named != "" || profiles.is_some() || (model_text.is_some() && base_codec::json_get(change,"model").is_some()) {
+    let profile = choose(!repick)?
+    if !repick && named == "" && profiles.is_none() {
+      // (a model its login does not serve: another of those it may run on, its list and pin as they were)
+      if current != profile.id { let _ = t.run("UPDATE sessions SET profile=?1 WHERE key=?2",[base_codec::json_str(profile.id),k])? }
+    } else {
+      let _ = t.run("UPDATE sessions SET profile=?1,profile_pinned=?2,profiles=?3 WHERE key=?4",[base_codec::json_str(profile.id),base_codec::json_int(if pinned && !repick { 1 } else { 0 }),if repick { base_codec::json_null() } else { profiles_json },k])?
+    }
+  }
+  if base_codec::json_get(change,"model").is_some() || base_codec::json_get(change,"effort").is_some() {
+    let _ = t.run("UPDATE sessions SET model=?1,effort=?2 WHERE key=?3",[model,effort,k])?
+  }
+  match base_codec::json_get(change,"fast") { Some(v) => { let _ = t.run("UPDATE sessions SET fast=?1,speed=NULL WHERE key=?2",[settings_flag(v),k])? }; None => () }
+  match base_codec::json_get(change,"context") {
+    Some(v) if base_codec::json_stringify(v) != base_codec::json_stringify(sql_db::row_val(row,"context")) => { let _ = t.run("UPDATE sessions SET context=?1,context_before=NULL WHERE key=?2",[v,k])? }
+    _ => ()
+  }
+  match base_codec::json_get(change,"speed") {
+    Some(v) => { let _ = t.run("UPDATE sessions SET speed=?1,fast=CASE WHEN ?1 IS NULL THEN NULL WHEN ?1='standard' THEN 0 ELSE 1 END WHERE key=?2",[v,k])? }
+    None => ()
+  }
+  Ok(())
+}
+
+// Ownership asked of chat `target` (`for`, chat-configure.ts `applyHere`'s lead): whether it changed.
+fn lead_here(t : sql_db::Db, target : String, caller : String, mode : String, now : Int64) -> Result[Bool,sql_db::SqlError] {
+  let k = base_codec::json_str(target)
+  let parent = base_codec::json_str(caller)
+  if mode == "person" {
+    return Ok(t.run("UPDATE opened_chats SET led=0 WHERE child_station='' AND child=? AND led IS NOT 0",[k])? > 0)
+  }
+  if target == caller { return Err(reject("cannot lead your own chat")) }
+  if t.first("SELECT 1 FROM threads WHERE home=? AND surface='chat' LIMIT 1",[k])?.is_none() { return Err(reject("only still.fail chats can be led as sub-chats")) }
+  if t.first("WITH RECURSIVE chain(k) AS (SELECT ?1 UNION SELECT o.parent FROM opened_chats o JOIN chain ON o.child=chain.k WHERE o.child_station='' AND o.parent_station='' AND o.led=1) SELECT 1 FROM chain WHERE k=?2 LIMIT 1",[parent,k])?.is_some() { return Err(reject("cannot lead a chat that already leads this one")) }
+  let already = t.first("SELECT 1 FROM opened_chats WHERE child_station='' AND child=?1 AND parent_station='' AND parent=?2 AND led=1",[k,parent])?.is_some()
+  if already { return Ok(false) }
+  let _ = t.run("INSERT INTO opened_chats(child_station,child,parent_station,parent,key,created_at,led) VALUES('',?1,'',?2,'adopt:'||?1,?3,1) ON CONFLICT(child_station,child) DO UPDATE SET parent_station='',parent=excluded.parent,led=1",[k,parent,sql_db::int64_to_json(now)])?
+  Ok(true)
+}
+
+// The chat an agent names here (chat-configure.ts `resolveHere`): itself ("" or "self"), a session key, a link of this
+// station's in its workspace, or a thread's address, never another workspace's.
+fn configured_chat(db : sql_db::Db, cloud : base_codec::Json, ws : String, caller : String, chat : String) -> Result[String,sql_db::SqlError] {
+  if chat == "" || station_common::ascii_lower(chat) == "self" { return Ok(caller) }
+  let thread = match peer_thread(db,cloud,ws,chat) {
+    Ok(t) => t
+    // (none in this workspace: another's, or none at all, said as others.ts `named` says it; a failed read as it failed)
+    Err(e) if e.message == "unknown chat in this workspace" => return Err(reject(unconfigured(db,chat)?))
+    Err(e) => return Err(e)
+  }
+  let home = text_column(thread,"home")
+  if home != "" { return Ok(home) }
+  let agents : Array[String] = []
+  for r in db.all("SELECT session FROM thread_sessions WHERE thread=? AND left_at IS NULL ORDER BY joined_at",[sql_db::row_val(thread,"id")])? { agents.push(text_column(r,"session")) }
+  if agents.length() == 0 { return Err(reject(chat + " has no agent session to configure")) }
+  if agents.length() > 1 { return Err(reject(chat + " has several agents; pass one session key as chat: " + agents.join(", "))) }
+  Ok(agents[0])
+}
+
+// Why `chat` names no chat of this workspace here (chat-configure.ts `resolveHere`, others.ts `named`).
+fn unconfigured(db : sql_db::Db, chat : String) -> Result[String,sql_db::SqlError] {
+  let reference = chat.split("?")[0]
+  let linked = peer_chat_location(reference)
+  let key = match linked { Some((_,_,k)) => k; None => reference }
+  if db.first("SELECT 1 FROM sessions WHERE key=?1",[base_codec::json_str(key)])?.is_some() {
+    return Ok("that chat is in another workspace: only this workspace's chats can be configured")
+  }
+  if linked.is_some() { return Ok(reference + " names session " + key + ", which is not on this station (it may be another station's, or deleted)") }
+  let slash = reference.index_of("/")
+  if slash > 0 && slash < reference.length() - 1 && !reference.contains("://") {
+    let at = db.first("SELECT 1 FROM threads WHERE channel=substr(?1,1,instr(?1,'/')-1) AND thread_ts=substr(?1,instr(?1,'/')+1) LIMIT 1",[base_codec::json_str(reference)])?
+    return Ok(if at.is_some() { "that chat is in another workspace: only this workspace's chats can be configured" } else { "no conversation " + reference + " on this station" })
+  }
+  Ok(base_codec::json_stringify(base_codec::json_str(reference)) + " is not a chat of this station: give a chat's link, a thread address (CHANNEL/THREAD_TS) or a session key; chat_list lists them")
+}
+
+// chat_configure on this station (chat-configure.ts `chatConfigure` where the chat is here).
+// Says the chat it configured, what it answers, and, where its leader changed, who led it before (`lead_changed`).
+fn configure_here(db : sql_db::Db, cloud : base_codec::Json, workspace : Option[String], caller : String, args : base_codec::Json, now : Int64, presets : () -> Array[base_codec::Json], picker : (String) -> Picker) -> Result[(String,base_codec::Json,Option[Option[LeadWas]]),sql_db::SqlError] {
+  let ws = workspace.unwrap_or(field(cloud,"workspace"))
+  let mode = match base_codec::json_get(args,"for") {
+    None => ""
+    Some(Str(m)) if m == "me" || m == "person" => m
+    Some(_) => return Err(reject("for must be \"me\" or \"person\""))
+  }
+  let change = parse_change(args,presets)?
+  let target = configured_chat(db,cloud,ws,caller,field(args,"chat").trim())?
+  let key = base_codec::json_str(target)
+  if change.is_none() && mode == "" { return Ok((target,describe(db,key)?,None)) }
+  let was = lead_was(db,target)
+  let (out,led) = db.tx(fn(t : sql_db::Db) -> Result[(base_codec::Json,Bool),sql_db::SqlError] {
+    let before = describe(t,key)?
+    match change { Some(c) => apply_session_change(t,target,c,now,picker(ws),infer=true)?; None => () }
+    let led = if mode == "" { false } else { lead_here(t,target,caller,mode,now)? }
+    let after = describe(t,key)?
+    Ok((base_codec::json_obj([("updated",base_codec::json_bool(change.is_some() || led)),("before",before),("after",after)]),led))
+  })?
+  Ok((target,out,if led { Some(was) } else { None }))
+}
+
+fn configure(w : World, db : sql_db::Db, owner : TurnOwner, remoting : Remoting, workspace : Option[String], caller : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let cloud = remoting.cloud_state()
+  if has_classification(args) && has_chat_settings(args) {
+    return Err(reject("project/tags cannot be combined with runtime, model, preset, repick or for changes; call chat_configure separately"))
+  }
+  if has_classification(args) { return classified_here(w,db,owner,cloud,workspace,caller,args) }
+  let now = clock_now_ms(w)
+  let (target,out,led) = configure_here(db,cloud,workspace,caller,args,now,fn() -> Array[base_codec::Json] { workspace_presets(w,owner.data,workspace) },profile_picker(w,owner.data,field(cloud,"workspace")))?
+  match led {
+    Some(was) => remoting.lead_changed(workspace.unwrap_or(field(cloud,"workspace")),target,field(args,"for"),was,now,caller)
+    None => ()
+  }
+  if prop(out,"updated") is Bool(true) { told_session(owner,target) }
+  Ok(out)
+}
+
+// A person's change of a chat's runs from the app (lifecycle.ts `configure`, POST /sessions/:key/settings).
+fn configure_settings(w : World, db : sql_db::Db, owner : TurnOwner, key : String, args : base_codec::Json) -> Result[base_codec::Json,sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let home = home_workspace(w,owner.data).unwrap_or("")
+  let ws = match db.first("SELECT ws FROM sessions WHERE key=?",[k])? { Some(r) => optional(text_column(r,"ws")).unwrap_or(home); None => return Err(reject("unknown chat")) }
+  let change = parse_peer_change(args)?
+  let out = db.tx(fn(t : sql_db::Db) -> Result[base_codec::Json,sql_db::SqlError] {
+    let before = describe(t,k)?
+    match change { Some(c) => apply_session_change(t,key,c,clock_now_ms(w),profile_picker(w,owner.data,home)(ws))?; None => () }
+    let after = describe(t,k)?
+    Ok(base_codec::json_obj([("updated",base_codec::json_bool(change.is_some())),("before",before),("after",after)]))
+  })?
+  if change.is_some() { told_session(owner,key) }
+  Ok(out)
+}

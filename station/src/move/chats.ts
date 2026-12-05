@@ -8,6 +8,7 @@ import { type SessionRow, comingWs, handedWs } from "../store/rows.ts";
 import { type Item, type ItemState, type Module, type Need, type PlanReads, type Progress, Said, unanswered, notAnswered } from "./module.ts";
 import { repoItemId } from "./repos.ts";
 import { stationLang, tr } from "../ops/i18n.ts";
+import { code, type NoticeCode } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { accountItemId } from "./accounts.ts";
 import { connectItemId } from "./connects.ts";
@@ -35,7 +36,7 @@ export const giveBack = () => new Promise<void>((resolve) => setImmediate(resolv
 export type ChatsDeps = {
   store: Store;
   handover: Handover;
-  hub: { holdChat(key: string, why: string, notice?: () => string): Promise<void>; releaseChat(key: string): boolean; busy?(key: string): boolean };
+  hub: { holdChat(key: string, why: string, notice?: () => NoticeCode): Promise<void>; releaseChat(key: string): boolean; busy?(key: string): boolean };
   /// What people call station `id` (its id's start where the roster has no name).
   name?: (id: string) => string;
   /// Its jobs stopped and kept as one being handed over has them (jobs.ts `keep`), and started again here.
@@ -53,8 +54,32 @@ export type ChatsDeps = {
   /// What a plan of `ws` reads once (move/station.ts), where the scheduler gave none.
   reads: (ws: string) => PlanReads;
   /// What a move would send of each chat (sizes.ts): told each chat here the plan read, its sessions as they are now.
-  sizes?: { seen(id: string, sessions: { key: string; stamp: string }[]): void; read(): void };
+  sizes?: { seen(id: string, sessions: { key: string; stamp: string }[]): void; read(): void; historyOf?(keys: string[], fresh?: boolean): Promise<number | null> };
+  /// What a chat's history may weigh before a move asked to asks (`HISTORY_ASK_BYTES`; a test's less).
+  historyAskBytes?: () => number;
 };
+
+/// What a chat's runtimes ran by may weigh before a move asked to (station_move's `askHistory`) is refused until the
+/// person chose whether it goes along (`history`): a chat goes on without it, afresh (`resumeLost`), as after an
+/// account switch, and a move of gigabytes of it takes long and fills the other's disk.
+export const HISTORY_ASK_BYTES = 1024 ** 3;
+
+/// Why a move of the chat of sessions `keys` (called `label`) is refused until the person chose whether its history
+/// goes (`opts.askHistory` with no `history`, and more than `most` bytes of it); null: it goes. Both ways: here on a
+/// move, on the station it is on on a move back (move/station.ts `move.back`).
+export async function historyAsked(
+  sizes: { historyOf?(keys: string[], fresh?: boolean): Promise<number | null> } | undefined,
+  keys: string[],
+  label: string,
+  most: number,
+  opts: { history?: "with" | "without"; askHistory?: boolean } | undefined,
+  fresh = false,
+): Promise<NoticeCode | null> {
+  if (opts?.askHistory !== true || opts.history !== undefined) return null;
+  const bytes = (await sizes?.historyOf?.(keys, fresh)) ?? null;
+  if (bytes === null || bytes <= most) return null;
+  return code("station.move.askHistory", { chat: label, size: `${(bytes / 1024 ** 3).toFixed(1)} GB` });
+}
 
 /// What a session's room is measured against (sizes.ts): its last activity (a turn's start and end), whether it is
 /// archived (its workspace packed), and its last job and where that stands.
@@ -126,7 +151,9 @@ export function chatsModule(d: ChatsDeps): Module {
           if (handed === null) d.sizes?.seen(keys[0]!, keys.map((k) => ({ key: k, stamp: stampOf(reads.session(k), jobs.get(k)) })));
           const live = handed !== null ? [] : keys.filter((k) => liveThere.has(k));
           const unknown = handed === null && failed !== null;
-          const why = handed !== null ? null : unknown ? unanswered(failed) : live.length > 0 ? liveHereWords(live, thereName) : d.handover.check(key, to, { planning: true, reads });
+          // (a room of this station's by another name of its data directory, a link, is its own: its files go)
+          const linked = handed !== null || unknown || live.length > 0 ? undefined : await d.handover.linkedRooms(keys, reads);
+          const why = handed !== null ? null : unknown ? unanswered(failed) : live.length > 0 ? liveHereWords(live, thereName) : d.handover.check(key, to, { planning: true, reads, linked });
           const leaves = left.length > 0 ? tr(stationLang(), "station.move.leavesLogins", { names: left.join(", ") }) : null;
           items.push({ module: "chats", id: keys[0]!, label: row.title ?? key, needs, ...(why !== null ? { cannot: why } : {}), ...(unknown ? { again: true as const } : {}), ...(leaves !== null ? { leaves } : {}) });
         }
@@ -143,8 +170,8 @@ export function chatsModule(d: ChatsDeps): Module {
       }
       return items;
     },
-    abandon() {
-      d.handover.abandon();
+    abandon(by) {
+      d.handover.abandon(by);
     },
     async ready(item) {
       // (one in a turn, not to be waited for: refused as its hand-over would refuse it, before anything moves for it)
@@ -153,10 +180,16 @@ export function chatsModule(d: ChatsDeps): Module {
       return busy === undefined ? null : tr(stationLang(), "station.move.why.inTurn", { chat: d.store.getSession(busy)?.title ?? shortKey(busy) });
     },
     async move(item, to, progress: (p: Progress) => void, opts) {
-      await d.handover.handOver(item.id, to, { wait: d.wait?.() ?? true, progress, stoppedFor: opts?.stoppedFor });
+      const asked = await historyAsked(d.sizes, keysOf(item), item.label ?? shortKey(item.id), d.historyAskBytes?.() ?? HISTORY_ASK_BYTES, opts);
+      if (asked !== null) throw new Said(asked);
+      await d.handover.handOver(item.id, to, { wait: d.wait?.() ?? true, progress, stoppedFor: opts?.stoppedFor, ...(opts?.history === "without" ? { noHistory: true } : {}) });
     },
     async back(item, from, opts) {
-      const request = { method: "move.back", module: "chats", id: item.id, to: d.here(), ...(opts?.stoppedFor ? { stoppedFor: opts.stoppedFor } : {}) };
+      const request = {
+        method: "move.back", module: "chats", id: item.id, to: d.here(), ...(opts?.stoppedFor ? { stoppedFor: opts.stoppedFor } : {}),
+        // (asked there, where its history is: move/station.ts `move.back`)
+        ...(opts?.history !== undefined ? { history: opts.history } : {}), ...(opts?.askHistory === true ? { askHistory: true } : {}),
+      };
       // (the hand-over back runs there by itself, told back as it goes and as it ends: a chat of minutes waits on no
       // request's answer; this move back's own, a key of its own)
       const key = `back:${item.id}:${randomBytes(6).toString("hex")}`;
@@ -166,7 +199,7 @@ export function chatsModule(d: ChatsDeps): Module {
       // that does not come in the time the other is told again, the other gone since, is on its way, said so)
       for (const k of keysOf(item)) {
         if (await d.handover.arrived(k, ARRIVE_WAIT_MS)) continue;
-        throw new Said(tr(stationLang(), "station.move.onItsWay", { station: d.name?.(from) ?? from.slice(0, 12) }));
+        throw new Said(code("station.move.onItsWay", { station: d.name?.(from) ?? from.slice(0, 12) }));
       }
     },
     state(item): ItemState {
@@ -191,7 +224,7 @@ export function chatsModule(d: ChatsDeps): Module {
       const keys = keysOf(item);
       // (said once in the chat as a person next speaks in it, not by the stop: station's words, in its language)
       const name = (id: string) => d.name?.(id) ?? id.slice(0, 12);
-      const notice = () => tr(stationLang(), waitsFor.at === undefined ? "station.move.stoppedChatHere" : "station.move.stoppedChat", { here: name(d.here()), item: waitsFor.label ?? `${waitsFor.module} ${waitsFor.id}`, there: waitsFor.at === undefined ? "" : name(waitsFor.at) });
+      const notice = () => code(waitsFor.at === undefined ? "station.move.stoppedChatHere" : "station.move.stoppedChat", { here: name(d.here()), item: waitsFor.label ?? `${waitsFor.module} ${waitsFor.id}`, there: waitsFor.at === undefined ? "" : name(waitsFor.at) });
       for (const k of keys) await d.hub.holdChat(k, `stopped: waits for ${waitsFor.module} ${waitsFor.id}, moved away`, notice);
       await d.jobs.keep(keys, `its chat waits for ${waitsFor.module} ${waitsFor.id}, which moved to another station`);
     },

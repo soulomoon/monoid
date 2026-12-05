@@ -14,6 +14,7 @@ pub let IDLE_MS : Double = 14.0 * 24.0 * 3600.0 * 1000.0
 pub let GIVE_UP_MS : Double = 600000.0
 pub let MIRROR_IDLE_MS : Double = 24.0 * 3600.0 * 1000.0
 pub let MIRROR_RECENT_MS : Double = 3600000.0
+pub let DEDUP_QUIET_MS : Double = 300000.0
 pub let SYNC_ANSWER_MS : Double = 40000.0
 pub let SYNC_KEPT_MS : Double = 600000.0
 pub let CLEAN_ANSWER_MS : Double = 1000.0
@@ -127,6 +128,10 @@ pub struct RemoteState {
   pub mut indexing : Option[IndexingRun]
   pub mut root : String
   pub mut stopped : Bool
+  pub mut dedup_unsupported : Bool
+  pub mut dedup_running : Bool
+  pub mut dedup_preempted : Bool
+  pub mut dedup_preempt_gen : Int
   pub mut next_gen : Int64
   pub json_text : (base_codec::Json) -> String
 }
@@ -166,6 +171,10 @@ pub fn RemoteState::new_with_json_text(json_text : (base_codec::Json) -> String)
     indexing: None,
     root: "",
     stopped: false,
+    dedup_unsupported: false,
+    dedup_running: false,
+    dedup_preempted: false,
+    dedup_preempt_gen: 0,
     next_gen: 0.to_int64(),
     json_text: json_text,
   }
@@ -283,11 +292,7 @@ pub fn RemoteCtx::remote_host(self : RemoteCtx) -> RemoteHost {
     },
     read_text_k: fn(path : String, k : (effect::Exit[Option[String]]) -> Unit) -> Unit {
       self.written_k(path, fn(wex : effect::Exit[Unit]) -> Unit {
-        match wex {
-          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-          effect::Exit::Succeeded(_) => self.read_text_k(path, k)
-        }
+        bind_k(wex, k, fn(_) { self.read_text_k(path, k) })
       })
     },
     read_json_k: fn(path : String, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
@@ -515,10 +520,7 @@ pub fn RemoteCtx::remote_now_k(
   self.rstore_k("now", [], fn(ex : effect::Exit[base_codec::Json]) -> Unit {
     match ex {
       effect::Exit::Succeeded(v) => {
-        let now = match sessions_core::num_of(Some(v)) {
-          Some(n) => n
-          None => fallback
-        }
+        let now = (sessions_core::num_of(Some(v))).unwrap_or(fallback)
         k(effect::Exit::Succeeded(now))
       }
       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
@@ -669,16 +671,6 @@ pub fn ascii_lower(s : String) -> String {
     }
   }
   sb.to_string()
-}
-
-pub fn str_contains(haystack : String, needle : String) -> Bool {
-  if needle.length() == 0 {
-    return true
-  }
-  if needle.length() > haystack.length() {
-    return false
-  }
-  haystack.index_of(needle) >= 0
 }
 
 pub fn opt_str_eq(a : Option[String], b : String) -> Bool {
@@ -842,11 +834,7 @@ pub fn RemoteCtx::in_lane_k[X](
             }
           }
         }
-        match other {
-          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-          effect::Exit::Succeeded(_) => ()
-        }
+        bind_k(other, k, fn(_) { () })
       }
     }
   })
@@ -1165,101 +1153,97 @@ pub fn RemoteCtx::clean_request_k(
     sessions_core::jstr(mirror),
   ]))
   self.remote_now_k(fn(nex : effect::Exit[Double]) -> Unit {
-    match nex {
-      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-      effect::Exit::Succeeded(now) => {
-        let keys = self.state.cleans.keys()
-        for i in 0..<keys.length() {
-          let ck = keys[i]
-          match self.state.cleans.get(ck) {
-            Some(c) => {
-              match c.ended_at {
-                Some(at) => {
-                  if now - at >= CLEAN_KEPT_MS {
-                    let _ = self.state.cleans.remove(ck)
-                  }
+    bind_k(nex, k, fn(now) {
+      let keys = self.state.cleans.keys()
+      for i in 0..<keys.length() {
+        let ck = keys[i]
+        match self.state.cleans.get(ck) {
+          Some(c) => {
+            match c.ended_at {
+              Some(at) => {
+                if now - at >= CLEAN_KEPT_MS {
+                  let _ = self.state.cleans.remove(ck)
                 }
-                None => ()
               }
+              None => ()
             }
-            None => ()
           }
+          None => ()
         }
-        let clean = match self.state.cleans.get(id) {
-          Some(c) => c
-          None => {
-            let c = SyncRun::{
-              id: self.state.alloc_gen(),
-              key: id,
-              result: effect::Deferred::new(),
-              ended_at: None,
-            }
-            self.state.cleans.set(id, c)
-            self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-              let lane = self.room(workspace, room_peer, session)
-              self.in_lane_k(
-                lane,
-                fn(lk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
-                  self.task_k(workspace, peer, "task.clean", request, None, lk)
-                },
-                fn(tex : effect::Exit[base_codec::Json]) -> Unit {
-                  match tex {
-                    effect::Exit::Interrupted => {
-                      let _ = c.result.succeed(base_codec::json_obj([("error", sessions_core::jstr("interrupted"))]))
-                      fk(effect::Exit::Interrupted)
-                    }
-                    _ => {
-                      let got = match tex {
-                        effect::Exit::Succeeded(v) => base_codec::json_obj([("ok", v)])
-                        effect::Exit::Failed(e) => base_codec::json_obj([("error", sessions_core::jstr(sessions_core::error_message(e)))])
-                        effect::Exit::Interrupted => base_codec::json_null()
-                      }
-                      self.remote_now_k(fn(aex : effect::Exit[Double]) -> Unit {
-                        let at = match aex {
-                          effect::Exit::Succeeded(t) => t
-                          _ => 0.0
-                        }
-                        c.ended_at = Some(at)
-                        let _ = c.result.succeed(got)
-                        fk(effect::Exit::Succeeded(()))
-                      })
-                    }
-                  }
-                },
-              )
-            })
-            c
-          }
-        }
-        self.bounded_k(clean.result, CLEAN_ANSWER_MS, fn(bex : effect::Exit[Option[base_codec::Json]]) -> Unit {
-          match bex {
-            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-            effect::Exit::Succeeded(None) => {
-              k(effect::Exit::Succeeded(base_codec::json_obj([
-                ("mirror", sessions_core::jstr(mirror)),
-                ("pending", sessions_core::jbool(true)),
-              ])))
-            }
-            effect::Exit::Succeeded(Some(got)) => {
-              match self.state.cleans.get(id) {
-                Some(cur) => {
-                  if cur.id == clean.id {
-                    let _ = self.state.cleans.remove(id)
-                  }
-                }
-                None => ()
-              }
-              match sessions_core::jget(got, "error") {
-                Some(base_codec::Json::Str(m)) => k(effect::Exit::Failed(refusal(m)))
-                _ => k(effect::Exit::Succeeded(sessions_core::field_of(got, "ok")))
-              }
-            }
-          }
-        })
       }
-    }
+      let clean = match self.state.cleans.get(id) {
+        Some(c) => c
+        None => {
+          let c = SyncRun::{
+            id: self.state.alloc_gen(),
+            key: id,
+            result: effect::Deferred::new(),
+            ended_at: None,
+          }
+          self.state.cleans.set(id, c)
+          self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            let lane = self.room(workspace, room_peer, session)
+            self.in_lane_k(
+              lane,
+              fn(lk : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+                self.task_k(workspace, peer, "task.clean", request, None, lk)
+              },
+              fn(tex : effect::Exit[base_codec::Json]) -> Unit {
+                match tex {
+                  effect::Exit::Interrupted => {
+                    let _ = c.result.succeed(base_codec::json_obj([("error", sessions_core::jstr("interrupted"))]))
+                    fk(effect::Exit::Interrupted)
+                  }
+                  _ => {
+                    let got = match tex {
+                      effect::Exit::Succeeded(v) => base_codec::json_obj([("ok", v)])
+                      effect::Exit::Failed(e) => base_codec::json_obj([("error", sessions_core::jstr(sessions_core::error_message(e)))])
+                      effect::Exit::Interrupted => base_codec::json_null()
+                    }
+                    self.remote_now_k(fn(aex : effect::Exit[Double]) -> Unit {
+                      let at = match aex {
+                        effect::Exit::Succeeded(t) => t
+                        _ => 0.0
+                      }
+                      c.ended_at = Some(at)
+                      let _ = c.result.succeed(got)
+                      fk(effect::Exit::Succeeded(()))
+                    })
+                  }
+                }
+              },
+            )
+          })
+          c
+        }
+      }
+      self.bounded_k(clean.result, CLEAN_ANSWER_MS, fn(bex : effect::Exit[Option[base_codec::Json]]) -> Unit {
+        match bex {
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          effect::Exit::Succeeded(None) => {
+            k(effect::Exit::Succeeded(base_codec::json_obj([
+              ("mirror", sessions_core::jstr(mirror)),
+              ("pending", sessions_core::jbool(true)),
+            ])))
+          }
+          effect::Exit::Succeeded(Some(got)) => {
+            match self.state.cleans.get(id) {
+              Some(cur) => {
+                if cur.id == clean.id {
+                  let _ = self.state.cleans.remove(id)
+                }
+              }
+              None => ()
+            }
+            match sessions_core::jget(got, "error") {
+              Some(base_codec::Json::Str(m)) => k(effect::Exit::Failed(refusal(m)))
+              _ => k(effect::Exit::Succeeded(sessions_core::field_of(got, "ok")))
+            }
+          }
+        }
+      })
+    })
   })
 }
 
@@ -1284,10 +1268,7 @@ pub fn RemoteCtx::remote_called_k(
   k : (effect::Exit[base_codec::Json]) -> Unit,
 ) -> Unit {
   if method == "start" {
-    self.state.root = match sessions_core::str_of(Some(arg_at(args, 0))) {
-      Some(s) => s
-      None => ""
-    }
+    self.state.root = (sessions_core::str_of(Some(arg_at(args, 0)))).unwrap_or("")
     self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
       self.load_used_k(fk)
     })
@@ -1295,38 +1276,13 @@ pub fn RemoteCtx::remote_called_k(
     return
   }
   if method == "attached" {
-    self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      self.resume_k(fn(ex : effect::Exit[Unit]) -> Unit {
-        match ex {
-          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-          _ => fk(effect::Exit::Succeeded(()))
-        }
-      })
-    })
-    self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      self.push_missed_k(fn(ex : effect::Exit[Unit]) -> Unit {
-        match ex {
-          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-          _ => fk(effect::Exit::Succeeded(()))
-        }
-      })
-    })
-    self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      self.resume_closing_k(fn(ex : effect::Exit[Unit]) -> Unit {
-        match ex {
-          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-          _ => fk(effect::Exit::Succeeded(()))
-        }
-      })
-    })
-    self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      self.move_prepared_k(fn(ex : effect::Exit[Unit]) -> Unit {
-        match ex {
-          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-          _ => fk(effect::Exit::Succeeded(()))
-        }
-      })
-    })
+    let ignore_err = fn(work : ((effect::Exit[Unit]) -> Unit) -> Unit) -> Unit {
+      self.spawn_work(fn(fk) { work(fn(ex) { match ex { effect::Exit::Interrupted => fk(effect::Exit::Interrupted); _ => fk(effect::Exit::Succeeded(())) } }) })
+    }
+    ignore_err(fn(fk) { self.resume_k(fk) })
+    ignore_err(fn(fk) { self.push_missed_k(fk) })
+    ignore_err(fn(fk) { self.resume_closing_k(fk) })
+    ignore_err(fn(fk) { self.move_prepared_k(fk) })
     self.sweep_hourly()
     k(effect::Exit::Succeeded(base_codec::json_null()))
     return
@@ -1396,6 +1352,13 @@ pub fn RemoteCtx::remote_called_k(
     let request = arg_at(args, 2)
     let req_method = sessions_core::text_of(request, "method")
     let room_peer = room_peer_of(peer, request)
+    if req_method == "task.start" || req_method == "sync.begin" || req_method == "file.put" || req_method == "task.clean" {
+      self.state.dedup_preempted = true
+      self.state.dedup_preempt_gen = self.state.dedup_preempt_gen + 1
+      if self.state.dedup_running {
+        self.spawn_work(fn(fk) { self.cancel_dedup_k(workspace, false, fk) })
+      }
+    }
     if req_method == "task.clean" {
       self.clean_request_k(workspace, peer, request, k)
     } else if is_read_method(req_method) {
@@ -1435,14 +1398,7 @@ pub fn RemoteCtx::remote_called_k(
     return
   }
   if method == "relieve" {
-    let now = match sessions_core::num_of(Some(arg_at(args, 0))) { Some(n) => n; None => 0.0 }
-    self.relieve_k(now, fn(ex : effect::Exit[Unit]) -> Unit {
-      match ex {
-        effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(base_codec::json_null()))
-        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-      }
-    })
+    self.relieve_call_k(args, k)
     return
   }
   if method == "revoke" {
@@ -1474,6 +1430,9 @@ pub fn RemoteCtx::remote_called_k(
   }
   if method == "close" {
     self.state.stopped = true
+    self.state.dedup_preempted = true
+    self.state.dedup_preempt_gen = self.state.dedup_preempt_gen + 1
+    if self.state.dedup_running { self.spawn_work(fn(fk) { self.cancel_dedup_k("", true, fk) }) }
     k(effect::Exit::Succeeded(base_codec::json_null()))
     return
   }

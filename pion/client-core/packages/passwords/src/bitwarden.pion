@@ -1,0 +1,1131 @@
+// Bitwarden's REST API as pure steps, 1:1 with `client/core-ts/src/passwords/bitwarden.ts`: each call's request made
+// (`*_request`: method, URL, headers, body) and its answer read (`*_answer`: status and body), the host's fetch between
+// them the caller's; what a fetch that failed says (`network_error`); a vault's ciphers and folders decrypted, an item
+// that does not decrypt left out on its own; personal items alone (an organization's or a deleted one never); items
+// matched to an agent's `password_use` and filtered to a folder. Every refusal is a `BitwardenError` with the TypeScript
+// core's `CoreError` code and words.
+//
+// Where it is not the TypeScript core's: `String(x)` of a two-step provider that is a number past 2^53 or not whole is
+// written as Pion writes a `Double`. Every JSON answer is refused past `JSON_DEPTH_MOST` levels before it is parsed (a
+// server's nesting never runs the parser's stack out), where `JSON.parse` would read it.
+
+import "base_codec"
+import "vault_core"
+
+/// A refusal as the TypeScript core says it (`CoreError`: its code and its words).
+pub struct BitwardenError {
+  pub code : String
+  pub message : String
+}
+
+fn bw_err(code : String, message : String) -> BitwardenError {
+  BitwardenError::{ code: code, message: message }
+}
+
+/// A Bitwarden server's three addresses (`BitwardenUrls`).
+pub struct BitwardenUrls {
+  pub base : String
+  pub identity : String
+  pub api : String
+}
+
+/// A request the host is to fetch.
+pub struct BitwardenRequest {
+  pub method : String
+  pub url : String
+  pub headers : Array[(String, String)]
+  pub body : Option[Bytes]
+}
+
+/// A decrypted folder (`BitwardenFolder`).
+pub struct BitwardenFolder {
+  pub id : String
+  pub name : String
+}
+
+/// A decrypted custom field on a Bitwarden cipher (`BitwardenCustomField`).
+pub struct BitwardenCustomField {
+  pub name : String
+  pub value : String
+  pub hidden : Bool
+}
+
+/// A decrypted personal item (`BitwardenItem`); `uri_rules` is a login's (empty for an SSH key).
+pub struct BitwardenItem {
+  pub id : String
+  pub name : String
+  pub cipher_type : Int
+  pub kind : String
+  pub folder_id : Option[String]
+  pub username : Option[String]
+  pub password : Option[String]
+  pub totp : Option[String]
+  pub uris : Array[String]
+  pub uri_rules : Array[UriRule]
+  pub ssh_private_key : Option[String]
+  pub ssh_public_key : Option[String]
+  pub fields : Array[BitwardenCustomField]
+}
+
+/// What a sign-in or a token refresh came to (`TokenOutcome`).
+pub enum TokenOutcome {
+  /// access token, refresh token, `expires_in`, the protected user key, the KDF it says
+  Signed(String, Option[String], Double, Option[String], Option[KdfConfig])
+  /// the two-step providers, what to tell the person
+  TwoFactor(Array[String], String)
+  /// what to tell the person
+  NewDevice(String)
+}
+
+/// A refreshed session (`refreshAccessToken`'s answer).
+pub struct RefreshedToken {
+  pub access_token : String
+  pub refresh_token : Option[String]
+  pub expires_in : Double
+}
+
+/// A vault synced (`SyncResult`).
+pub struct SyncResult {
+  pub protected_key : String
+  pub email : String
+  pub items : Array[BitwardenItem]
+  pub folders : Array[BitwardenFolder]
+  /// the URI match detection an enabled organization policy (type 16) sets, or none
+  pub policy_default_match : Option[Int]
+}
+
+let BITWARDEN_DEVICE_TYPE : String = "21"
+
+/// `PolicyType.UriMatchDefaults`.
+let POLICY_TYPE_URI_MATCH_DEFAULTS : Int = 16
+
+fn endpoint_not_found(method : String, url : String) -> BitwardenError {
+  bw_err(
+    "password_endpoint",
+    "Bitwarden endpoint not found: " + method + " " + url +
+    " (HTTP 404). Check the server URL or whether your server supports this endpoint.",
+  )
+}
+
+// ── Addresses ──
+
+fn strip_trailing_slashes(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 47 {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+/// A server address as the three Bitwarden reads (`normalizeBitwardenUrls`): `https://` anywhere, `http://` only to
+/// `localhost` or `127.0.0.1`; the official US and EU servers by their own three; nothing given the US one.
+pub fn normalize_bitwarden_urls(raw : String) -> Result[BitwardenUrls, BitwardenError] {
+  let trimmed = strip_trailing_slashes(vault_core::js_trim(raw))
+  let effective = if trimmed == "" { "https://vault.bitwarden.com" } else { trimmed }
+  // (/^(https?):\/\/([^/?#]+)(\/[^?#]*)?$/i)
+  let lower = ascii_lower(effective)
+  let scheme_len = if lower.starts_with("https://") { 5 } else if lower.starts_with("http://") { 4 } else { 0 }
+  if scheme_len == 0 {
+    return Err(bw_err("invalid_params", "Bitwarden server URL must start with https://"))
+  }
+  let n = effective.length()
+  let host_from = scheme_len + 3
+  let mut host_end = host_from
+  while host_end < n {
+    let c = effective.code_unit_at(host_end)
+    if c == 47 || c == 63 || c == 35 {
+      break
+    }
+    host_end += 1
+  }
+  if host_end == host_from {
+    return Err(bw_err("invalid_params", "Bitwarden server URL must start with https://"))
+  }
+  for i in host_end..<n {
+    let c = effective.code_unit_at(i)
+    if c == 63 || c == 35 {
+      return Err(bw_err("invalid_params", "Bitwarden server URL must start with https://"))
+    }
+  }
+  let scheme = lower.slice(0, scheme_len)
+  let host_port = vault_core::js_lower(effective.slice(host_from, host_end))
+  let path = strip_trailing_slashes(effective.slice(host_end, n))
+  let is_local = loopback_host_port(host_port)
+  if scheme != "https" && !is_local {
+    return Err(bw_err("invalid_params", "Bitwarden server URL must use https://"))
+  }
+  if host_port == "vault.bitwarden.com" || host_port == "bitwarden.com" {
+    return Ok(BitwardenUrls::{
+      base: "https://vault.bitwarden.com",
+      identity: "https://identity.bitwarden.com",
+      api: "https://api.bitwarden.com",
+    })
+  }
+  if host_port == "vault.bitwarden.eu" || host_port == "bitwarden.eu" {
+    return Ok(BitwardenUrls::{
+      base: "https://vault.bitwarden.eu",
+      identity: "https://identity.bitwarden.eu",
+      api: "https://api.bitwarden.eu",
+    })
+  }
+  let base = scheme + "://" + host_port + path
+  Ok(BitwardenUrls::{ base: base, identity: base + "/identity", api: base + "/api" })
+}
+
+/// `/^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/` with a port of 0 to 65535 (any digits, leading zeros among them,
+/// as `URL` reads one) or none: a loopback host alone, never a user before an `@`.
+fn loopback_host_port(hp : String) -> Bool {
+  let host = if hp.starts_with("localhost") {
+    9
+  } else if hp.starts_with("127.0.0.1") {
+    9
+  } else if hp.starts_with("[::1]") {
+    5
+  } else {
+    return false
+  }
+  if host == hp.length() {
+    return true
+  }
+  if hp.code_unit_at(host) != 58 {
+    return false
+  }
+  let digits = hp.slice(host + 1, hp.length())
+  if !all_ascii_digits(digits) {
+    return false
+  }
+  // (its value: an empty port or one past `Int`'s reads as none, refused)
+  digits.to_int().unwrap_or(65536) <= 65535
+}
+
+fn all_ascii_digits(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+// ── Wire helpers ──
+
+/// `encodeComponent`: every UTF-8 byte but `A-Za-z0-9-_.~` as `%XX`.
+pub fn encode_component(text : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  let b = text.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126 {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_byte(37.to_byte())
+      sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(c & 15).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn form_body(fields : Array[(String, String)]) -> Bytes {
+  let parts : Array[String] = []
+  for f in fields {
+    parts.push(encode_component(f.0) + "=" + encode_component(f.1))
+  }
+  parts.join("&").to_bytes()
+}
+
+/// `JSON.parse(fromUtf8(bytes))`, none where it is not JSON.
+fn parse_json(bytes : Bytes) -> Option[base_codec::Json] {
+  let text = utf8_text(bytes)
+  if !json_depth_ok(text) {
+    return None
+  }
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(v) => Some(v)
+    base_codec::JsonParseResult::Err(_) => None
+  }
+}
+
+/// The most levels of `{` / `[` a server's answer may nest (Bitwarden's go a few deep).
+pub let JSON_DEPTH_MOST : Int = 128
+
+/// Whether `text` nests no deeper than `JSON_DEPTH_MOST`, read once (strings and their escapes skipped).
+fn json_depth_ok(text : String) -> Bool {
+  let mut depth = 0
+  let mut in_string = false
+  let mut i = 0
+  let n = text.length()
+  while i < n {
+    let c = text.code_unit_at(i)
+    if in_string {
+      if c == 92 {
+        i += 1
+      } else if c == 34 {
+        in_string = false
+      }
+    } else if c == 34 {
+      in_string = true
+    } else if c == 123 || c == 91 {
+      depth += 1
+      if depth > JSON_DEPTH_MOST {
+        return false
+      }
+    } else if c == 125 || c == 93 {
+      depth -= 1
+    }
+    i += 1
+  }
+  true
+}
+
+fn obj_of(j : Option[base_codec::Json]) -> Option[Array[(String, base_codec::Json)]] {
+  match j {
+    Some(base_codec::Json::Obj(fs)) => Some(fs)
+    _ => None
+  }
+}
+
+fn field(fs : Array[(String, base_codec::Json)], key : String) -> Option[base_codec::Json] {
+  base_codec::json_obj_get(fs, key)
+}
+
+/// `typeof o[key] === "string" ? o[key] : none`.
+fn str_field(fs : Array[(String, base_codec::Json)], key : String) -> Option[String] {
+  match field(fs, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+/// `typeof o[key] === "number" ? o[key] : none`.
+fn num_field(fs : Array[(String, base_codec::Json)], key : String) -> Option[Double] {
+  match field(fs, key) {
+    Some(base_codec::Json::Num(d, _)) => Some(d)
+    _ => None
+  }
+}
+
+fn nonempty(s : Option[String]) -> Option[String] {
+  match s {
+    Some(v) => if v != "" { Some(v) } else { None }
+    None => None
+  }
+}
+
+/// `Number.isInteger(d)` and within `lo..=hi`, as an `Int`.
+fn int_in(d : Double, lo : Int, hi : Int) -> Option[Int] {
+  if d != d || d < lo.to_double() || d > hi.to_double() || d.floor() != d {
+    return None
+  }
+  Some(d.to_int())
+}
+
+fn base64url_utf8(s : String) -> String {
+  base_codec::base64url_encode(s.to_bytes())
+}
+
+/// What the TypeScript core says where the host's fetch itself failed: `step` is `prelogin`, `login`, `refresh` or
+/// `sync`, `message` the host's own words.
+pub fn network_error(step : String, urls : BitwardenUrls, message : String) -> BitwardenError {
+  let words = if step == "prelogin" {
+    "Could not reach Bitwarden server (" + urls.base + "): " + message +
+    ". Check the server URL and network connection."
+  } else if step == "refresh" {
+    "Could not refresh Bitwarden session: " + message + "."
+  } else if step == "sync" {
+    "Could not sync Bitwarden vault: " + message + "."
+  } else {
+    "Could not reach Bitwarden server: " + message + "."
+  }
+  bw_err("password_network", words)
+}
+
+// ── KDF ──
+
+fn num_of(fs : Array[(String, base_codec::Json)], key : String, other : String) -> Option[Double] {
+  match num_field(fs, key) {
+    Some(d) => Some(d)
+    None => num_field(fs, other)
+  }
+}
+
+/// The KDF an answer says (`parseKdf`), none where Bitwarden's KDF would not take it.
+pub fn parse_kdf(fs : Array[(String, base_codec::Json)]) -> Option[KdfConfig] {
+  let kdf = num_of(fs, "kdf", "Kdf").unwrap_or(-1.0)
+  let iterations = num_of(fs, "kdfIterations", "KdfIterations").unwrap_or(0.0)
+  if kdf == 0.0 {
+    return match int_in(iterations, 5000, 2000000) {
+      Some(n) => Some(KdfConfig::Pbkdf2(n))
+      None => None
+    }
+  }
+  if kdf == 1.0 {
+    let n = match int_in(iterations, 2, 64) {
+      Some(n) => n
+      None => return None
+    }
+    let memory = num_of(fs, "kdfMemory", "KdfMemory").unwrap_or(64.0)
+    let parallelism = num_of(fs, "kdfParallelism", "KdfParallelism").unwrap_or(4.0)
+    return match (int_in(memory, 16, 1024), int_in(parallelism, 1, 16)) {
+      (Some(m), Some(p)) => Some(KdfConfig::Argon2id(n, m, p))
+      _ => None
+    }
+  }
+  None
+}
+
+// ── Prelogin ──
+
+/// `POST /identity/accounts/prelogin` of `email` (`prelogin`'s request).
+pub fn prelogin_request(urls : BitwardenUrls, email : String) -> BitwardenRequest {
+  BitwardenRequest::{
+    method: "POST",
+    url: urls.identity + "/accounts/prelogin",
+    headers: [("content-type", "application/json"), ("accept", "application/json")],
+    body: Some(base_codec::json_stringify(base_codec::json_obj([("email", base_codec::json_str(normalize_email(email)))])).to_bytes()),
+  }
+}
+
+/// The account's KDF of prelogin's answer.
+pub fn prelogin_answer(urls : BitwardenUrls, status : Int, body : Bytes) -> Result[KdfConfig, BitwardenError] {
+  let endpoint = urls.identity + "/accounts/prelogin"
+  if status == 404 {
+    return Err(endpoint_not_found("POST", endpoint))
+  }
+  let fs = match obj_of(parse_json(body)) {
+    Some(fs) => if status >= 200 && status < 300 { fs } else { return Err(prelogin_failed(endpoint, status)) }
+    None => return Err(prelogin_failed(endpoint, status))
+  }
+  match parse_kdf(fs) {
+    Some(k) => Ok(k)
+    None => Err(bw_err("password_prelogin", "Bitwarden server returned unsupported KDF parameters."))
+  }
+}
+
+fn prelogin_failed(endpoint : String, status : Int) -> BitwardenError {
+  bw_err(
+    "password_prelogin",
+    "Bitwarden prelogin failed (POST " + endpoint + ", HTTP " + status.to_string() +
+    "). Check the server URL and email address.",
+  )
+}
+
+// ── Sign-in ──
+
+/// What a sign-in with the master password sends (`loginPassword`'s options).
+pub struct PasswordLogin {
+  pub email : String
+  pub master_password_hash : String
+  pub device_id : String
+  pub device_name : String
+  pub two_factor_provider : Option[String]
+  pub two_factor_token : Option[String]
+  pub new_device_otp : Option[String]
+}
+
+/// `POST /identity/connect/token` with `grant_type=password` (`loginPassword`'s request).
+pub fn login_password_request(urls : BitwardenUrls, opts : PasswordLogin) -> BitwardenRequest {
+  let email = normalize_email(opts.email)
+  let fields : Array[(String, String)] = [
+    ("grant_type", "password"),
+    ("username", email),
+    ("password", opts.master_password_hash),
+    ("scope", "api offline_access"),
+    ("client_id", "connector"),
+    ("deviceType", BITWARDEN_DEVICE_TYPE),
+    ("deviceIdentifier", opts.device_id),
+    ("deviceName", opts.device_name),
+  ]
+  match nonempty(opts.two_factor_token) {
+    Some(t) => {
+      fields.push(("twoFactorToken", vault_core::js_trim(t)))
+      fields.push(("twoFactorProvider", opts.two_factor_provider.unwrap_or("0")))
+      fields.push(("twoFactorRemember", "0"))
+    }
+    None => ()
+  }
+  match nonempty(opts.new_device_otp) {
+    Some(o) => fields.push(("newDeviceOtp", vault_core::js_trim(o)))
+    None => ()
+  }
+  BitwardenRequest::{
+    method: "POST",
+    url: urls.identity + "/connect/token",
+    headers: [
+      ("content-type", "application/x-www-form-urlencoded"),
+      ("accept", "application/json"),
+      ("auth-email", base64url_utf8(email)),
+    ],
+    body: Some(form_body(fields)),
+  }
+}
+
+/// `POST /identity/connect/token` with `grant_type=client_credentials` (`loginApiKey`'s request).
+pub fn login_api_key_request(
+  urls : BitwardenUrls,
+  client_id : String,
+  client_secret : String,
+  device_id : String,
+  device_name : String,
+) -> BitwardenRequest {
+  BitwardenRequest::{
+    method: "POST",
+    url: urls.identity + "/connect/token",
+    headers: [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")],
+    body: Some(
+      form_body([
+        ("grant_type", "client_credentials"),
+        ("scope", "api"),
+        ("client_id", vault_core::js_trim(client_id)),
+        ("client_secret", vault_core::js_trim(client_secret)),
+        ("deviceType", BITWARDEN_DEVICE_TYPE),
+        ("deviceIdentifier", device_id),
+        ("deviceName", device_name),
+      ]),
+    ),
+  }
+}
+
+/// What a sign-in's answer comes to (`parseTokenResponse`), of either sign-in.
+pub fn token_answer(urls : BitwardenUrls, status : Int, body : Bytes) -> Result[TokenOutcome, BitwardenError] {
+  let endpoint = urls.identity + "/connect/token"
+  if status == 404 {
+    return Err(endpoint_not_found("POST", endpoint))
+  }
+  match obj_of(parse_json(body)) {
+    Some(fs) => {
+      match nonempty(str_field(fs, "access_token")) {
+        Some(access) =>
+        return Ok(
+          TokenOutcome::Signed(
+            access,
+            nonempty(str_field(fs, "refresh_token")),
+            num_field(fs, "expires_in").unwrap_or(3600.0),
+            nonempty(str_field(fs, "Key")),
+            parse_kdf(fs),
+          ),
+        )
+        None => ()
+      }
+      let two_message = "Two-step login is required. Enter the verification code from your authenticator app or email."
+      match field(fs, "TwoFactorProviders") {
+        Some(base_codec::Json::Arr(xs)) => {
+          let providers : Array[String] = []
+          for x in xs {
+            providers.push(js_string_of(x))
+          }
+          return Ok(TokenOutcome::TwoFactor(providers, two_message))
+        }
+        _ => ()
+      }
+      match field(fs, "TwoFactorProviders2") {
+        Some(base_codec::Json::Obj(ps)) => return Ok(TokenOutcome::TwoFactor(object_keys(ps), two_message))
+        _ => ()
+      }
+      let desc = str_field(fs, "error_description").unwrap_or("")
+      let model = match obj_of(field(fs, "ErrorModel")) {
+        Some(m) => str_field(m, "Message").unwrap_or("")
+        None => ""
+      }
+      let bare = str_field(fs, "error").unwrap_or("")
+      let msg = if model != "" { model } else if desc != "" { desc } else { bare }
+      if ascii_lower(msg).contains("new device verification") {
+        return Ok(
+          TokenOutcome::NewDevice("Bitwarden sent a new-device verification code to your email. Enter that code to continue."),
+        )
+      }
+      if msg != "" {
+        return Err(bw_err("password_auth", "Bitwarden sign-in failed: " + msg))
+      }
+    }
+    None => ()
+  }
+  Err(
+    bw_err(
+      "password_auth",
+      "Bitwarden sign-in failed (POST " + endpoint + ", HTTP " + status.to_string() + "). Check your credentials and try again.",
+    ),
+  )
+}
+
+/// `Object.keys(o)`: the keys that are array indices (canonical integers below 2^32 - 1) first, ascending, then the
+/// others in the order written.
+fn object_keys(fs : Array[(String, base_codec::Json)]) -> Array[String] {
+  let idx : Array[(Int64, String)] = []
+  let rest : Array[String] = []
+  for f in fs {
+    match array_index(f.0) {
+      Some(n) => idx.push((n, f.0))
+      None => rest.push(f.0)
+    }
+  }
+  let out : Array[String] = []
+  for i in sort_indices(idx) {
+    out.push(i.1)
+  }
+  for r in rest {
+    out.push(r)
+  }
+  out
+}
+
+/// `xs` ascending by their number (a merge sort; the numbers are distinct keys).
+fn sort_indices(xs : Array[(Int64, String)]) -> Array[(Int64, String)] {
+  if xs.length() <= 1 {
+    return xs
+  }
+  let mid = xs.length() / 2
+  let left : Array[(Int64, String)] = []
+  let right : Array[(Int64, String)] = []
+  for i in 0..<xs.length() {
+    if i < mid { left.push(xs[i]) } else { right.push(xs[i]) }
+  }
+  let l = sort_indices(left)
+  let r = sort_indices(right)
+  let out : Array[(Int64, String)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < l.length() || j < r.length() {
+    if j >= r.length() || (i < l.length() && l[i].0 <= r[j].0) {
+      out.push(l[i])
+      i += 1
+    } else {
+      out.push(r[j])
+      j += 1
+    }
+  }
+  out
+}
+
+fn array_index(k : String) -> Option[Int64] {
+  let n = k.length()
+  if n == 0 || n > 10 || (n > 1 && k.code_unit_at(0) == 48) {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<n {
+    let c = k.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  if v >= 4294967295L { None } else { Some(v) }
+}
+
+/// `String(x)` of a JSON value.
+fn js_string_of(x : base_codec::Json) -> String {
+  match x {
+    base_codec::Json::Null => "null"
+    base_codec::Json::Bool(b) => if b { "true" } else { "false" }
+    base_codec::Json::Str(s) => s
+    base_codec::Json::Num(d, _) => js_number(d)
+    base_codec::Json::Arr(xs) => {
+      let parts : Array[String] = []
+      for e in xs {
+        parts.push(
+          match e {
+            base_codec::Json::Null => ""
+            _ => js_string_of(e)
+          },
+        )
+      }
+      parts.join(",")
+    }
+    base_codec::Json::Obj(_) => "[object Object]"
+  }
+}
+
+fn js_number(d : Double) -> String {
+  if d == d.floor() && d > -9007199254740992.0 && d < 9007199254740992.0 {
+    return d.to_int64().to_string()
+  }
+  d.to_string()
+}
+
+// ── Refresh ──
+
+/// `POST /identity/connect/token` with `grant_type=refresh_token` (`refreshAccessToken`'s request).
+pub fn refresh_request(urls : BitwardenUrls, refresh_token : String) -> BitwardenRequest {
+  BitwardenRequest::{
+    method: "POST",
+    url: urls.identity + "/connect/token",
+    headers: [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")],
+    body: Some(form_body([("grant_type", "refresh_token"), ("client_id", "connector"), ("refresh_token", refresh_token)])),
+  }
+}
+
+/// The session a refresh's answer gives (`refreshAccessToken`).
+pub fn refresh_answer(urls : BitwardenUrls, status : Int, body : Bytes) -> Result[RefreshedToken, BitwardenError] {
+  let endpoint = urls.identity + "/connect/token"
+  if status == 404 {
+    return Err(endpoint_not_found("POST", endpoint))
+  }
+  if status >= 500 {
+    return Err(
+      bw_err(
+        "password_network",
+        "Bitwarden server error while refreshing session (POST " + endpoint + ", HTTP " + status.to_string() + ").",
+      ),
+    )
+  }
+  let expired = bw_err(
+    "password_auth_expired",
+    "Bitwarden session expired (POST " + endpoint + ", HTTP " + status.to_string() +
+    "). Sign in again in Settings > Plugins > Bitwarden.",
+  )
+  if status < 200 || status >= 300 {
+    return Err(expired)
+  }
+  let fs = match obj_of(parse_json(body)) {
+    Some(fs) => fs
+    None => return Err(expired)
+  }
+  match str_field(fs, "access_token") {
+    Some(access) =>
+    Ok(RefreshedToken::{
+      access_token: access,
+      refresh_token: nonempty(str_field(fs, "refresh_token")),
+      expires_in: num_field(fs, "expires_in").unwrap_or(3600.0),
+    })
+    None => Err(expired)
+  }
+}
+
+// ── Sync ──
+
+/// `GET /api/sync?excludeDomains=true` with the access token (`syncVault`'s request).
+pub fn sync_request(urls : BitwardenUrls, access_token : String) -> BitwardenRequest {
+  BitwardenRequest::{
+    method: "GET",
+    url: urls.api + "/sync?excludeDomains=true",
+    headers: [("authorization", "Bearer " + access_token), ("accept", "application/json")],
+    body: None,
+  }
+}
+
+/// The personal vault of sync's answer, decrypted with the user key (`syncVault`).
+pub fn sync_answer(urls : BitwardenUrls, status : Int, body : Bytes, user_key : SymmetricKey) -> Result[SyncResult, BitwardenError] {
+  let endpoint = urls.api + "/sync"
+  if status == 401 {
+    return Err(bw_err("password_auth_expired", "Bitwarden session expired."))
+  }
+  if status == 404 {
+    return Err(endpoint_not_found("GET", endpoint))
+  }
+  let failed = bw_err("password_sync", "Bitwarden sync failed (GET " + endpoint + ", HTTP " + status.to_string() + ").")
+  if status < 200 || status >= 300 {
+    return Err(failed)
+  }
+  let fs = match obj_of(parse_json(body)) {
+    Some(fs) => fs
+    None => return Err(failed)
+  }
+  let profile = obj_of(field(fs, "profile")).unwrap_or([])
+  let raw_ciphers = match field(fs, "ciphers") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let raw_folders = match field(fs, "folders") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  Ok(SyncResult::{
+    protected_key: str_field(profile, "key").unwrap_or(""),
+    email: str_field(profile, "email").unwrap_or(""),
+    items: decrypt_sync_ciphers(raw_ciphers, user_key),
+    folders: decrypt_sync_folders(raw_folders, user_key),
+    policy_default_match: policy_default_match_of(field(fs, "policies")),
+  })
+}
+
+fn safe_decrypt_field(enc : Option[base_codec::Json], key : SymmetricKey) -> Option[String] {
+  match enc {
+    Some(base_codec::Json::Str(s)) =>
+    if s == "" {
+      None
+    } else {
+      match decrypt_enc_string(s, key) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+    }
+    _ => None
+  }
+}
+
+/// The folders of sync's `folders` (`decryptSyncFolders`): each with an id and a name that decrypts to some words.
+pub fn decrypt_sync_folders(raw : Array[base_codec::Json], user_key : SymmetricKey) -> Array[BitwardenFolder] {
+  let out : Array[BitwardenFolder] = []
+  for r in raw {
+    let fs = match r {
+      base_codec::Json::Obj(fs) => fs
+      _ => continue
+    }
+    let id = str_field(fs, "id").unwrap_or("")
+    if id == "" {
+      continue
+    }
+    match nonempty(safe_decrypt_field(field(fs, "name"), user_key)) {
+      Some(name) => out.push(BitwardenFolder::{ id: id, name: name })
+      None => ()
+    }
+  }
+  out
+}
+
+/// Whether `o[key]` is there and is neither `null` nor `""` (`!== null && !== undefined && !== ""`).
+fn set_field(fs : Array[(String, base_codec::Json)], key : String) -> Bool {
+  match field(fs, key) {
+    None => false
+    Some(base_codec::Json::Null) => false
+    Some(base_codec::Json::Str(s)) => s != ""
+    Some(_) => true
+  }
+}
+
+/// The personal items of sync's `ciphers` (`decryptSyncCiphers`): no organization's, no deleted one; a login with a
+/// password or an SSH key with its private key; an item whose own key or name does not decrypt left out alone.
+pub fn decrypt_sync_ciphers(raw : Array[base_codec::Json], user_key : SymmetricKey) -> Array[BitwardenItem] {
+  let out : Array[BitwardenItem] = []
+  for r in raw {
+    let fs = match r {
+      base_codec::Json::Obj(fs) => fs
+      _ => continue
+    }
+    if set_field(fs, "organizationId") || set_field(fs, "deletedDate") {
+      continue
+    }
+    let id = str_field(fs, "id").unwrap_or("")
+    let cipher_type = num_field(fs, "type").unwrap_or(0.0)
+    if id == "" {
+      continue
+    }
+    let folder_id = nonempty(str_field(fs, "folderId"))
+    let mut own_key : Option[SymmetricKey] = None
+    match nonempty(str_field(fs, "key")) {
+      Some(k) =>
+      match decrypt_cipher_key(k, user_key) {
+        Ok(ik) => own_key = Some(ik)
+        Err(_) => continue
+      }
+      None => ()
+    }
+    let item_key = own_key.unwrap_or(user_key)
+    let item = decrypt_cipher(fs, id, cipher_type, folder_id, item_key)
+    match own_key {
+      Some(k) => wipe_key(k)
+      None => ()
+    }
+    match item {
+      Some(it) => out.push(it)
+      None => ()
+    }
+  }
+  out
+}
+
+fn decrypt_cipher(
+  fs : Array[(String, base_codec::Json)],
+  id : String,
+  cipher_type : Double,
+  folder_id : Option[String],
+  key : SymmetricKey,
+) -> Option[BitwardenItem] {
+  let name = match nonempty(safe_decrypt_field(field(fs, "name"), key)) {
+    Some(n) => n
+    None => return None
+  }
+  let custom_fields = decrypt_custom_fields(field(fs, "fields"), key)
+  if cipher_type == 1.0 {
+    match obj_of(field(fs, "login")) {
+      Some(login) => {
+        let username = nonempty(safe_decrypt_field(field(login, "username"), key))
+        let password = nonempty(safe_decrypt_field(field(login, "password"), key))
+        let totp = nonempty(safe_decrypt_field(field(login, "totp"), key))
+        let uris : Array[String] = []
+        let rules : Array[UriRule] = []
+        let us = match field(login, "uris") {
+          Some(base_codec::Json::Arr(us)) => us
+          _ => []
+        }
+        for u in us {
+          let ufs = match u {
+            base_codec::Json::Obj(ufs) => ufs
+            _ => continue
+          }
+          match nonempty(safe_decrypt_field(field(ufs, "uri"), key)) {
+            Some(dec) => {
+              uris.push(dec)
+              rules.push(UriRule::{ uri: dec, match_: uri_match_of(field(ufs, "match")) })
+            }
+            None => ()
+          }
+        }
+        match password {
+          Some(_) => ()
+          None => return None
+        }
+        return Some(BitwardenItem::{
+          id: id,
+          name: name,
+          cipher_type: 1,
+          kind: match username {
+            Some(_) => "login"
+            None => "token"
+          },
+          folder_id: folder_id,
+          username: username,
+          password: password,
+          totp: totp,
+          uris: uris,
+          uri_rules: rules,
+          ssh_private_key: None,
+          ssh_public_key: None,
+          fields: custom_fields,
+        })
+      }
+      None => return None
+    }
+  }
+  if cipher_type == 5.0 {
+    match obj_of(field(fs, "sshKey")) {
+      Some(ssh) => {
+        let private_key = match nonempty(safe_decrypt_field(field(ssh, "privateKey"), key)) {
+          Some(p) => p
+          None => return None
+        }
+        return Some(BitwardenItem::{
+          id: id,
+          name: name,
+          cipher_type: 5,
+          kind: "ssh_key",
+          folder_id: folder_id,
+          username: None,
+          password: None,
+          totp: None,
+          uris: [],
+          uri_rules: [],
+          ssh_private_key: Some(private_key),
+          ssh_public_key: nonempty(safe_decrypt_field(field(ssh, "publicKey"), key)),
+          fields: custom_fields,
+        })
+      }
+      None => return None
+    }
+  }
+  None
+}
+
+/// The URI match detection an enabled organization policy of type 16 sets (`policyDefaultMatchOf`).
+fn policy_default_match_of(policies : Option[base_codec::Json]) -> Option[Int] {
+  let ps = match policies {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  for p in ps {
+    let fs = match p {
+      base_codec::Json::Obj(fs) => fs
+      _ => continue
+    }
+    let typed = match num_field(fs, "type") {
+      Some(t) => t == POLICY_TYPE_URI_MATCH_DEFAULTS.to_double()
+      None => false
+    }
+    let enabled = match field(fs, "enabled") {
+      Some(base_codec::Json::Bool(true)) => true
+      _ => false
+    }
+    if !typed || !enabled {
+      continue
+    }
+    match obj_of(field(fs, "data")) {
+      Some(data) =>
+      match uri_match_of(field(data, "uriMatchDetection")) {
+        Some(m) => return Some(m)
+        None => ()
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+// ── Matching ──
+
+/// Items matching an agent's `password_use` query by name and URI, kind first (`matchBitwardenItems`): the best first
+/// (the exact name, then a real URI match, then part of a name, then a custom-field host), each score's names in order.
+pub fn match_bitwarden_items(
+  items : Array[BitwardenItem],
+  name : Option[String],
+  uri : Option[String],
+  kind : Option[String],
+  ssh_mode : Bool = false,
+) -> Array[BitwardenItem] {
+  let q_name = vault_core::js_lower(vault_core::js_trim(name.unwrap_or("")))
+  let q_ref = match nonempty(uri) {
+    Some(u) => parse_host_ref(u)
+    None => ParsedHostRef::{ scheme: "", user: "", raw_user: "", host: "", port: "" }
+  }
+  if q_name == "" && q_ref.host == "" {
+    return []
+  }
+  let want = kind.unwrap_or("")
+  let is_ssh = ssh_mode || q_ref.scheme == "ssh"
+  let scored : Array[(BitwardenItem, Int)] = []
+  for item in items {
+    if want == "ssh_key" && item.kind != "ssh_key" {
+      continue
+    }
+    if want == "login" && item.kind != "login" {
+      continue
+    }
+    if want == "token" && item.kind != "token" && item.kind != "login" {
+      continue
+    }
+    let mut host_score = 0
+    if q_ref.host != "" {
+      let u_score = uri_host_score(q_ref, item, ssh_mode)
+      let f_score = custom_field_host_score(q_ref, item, ssh_mode)
+      host_score = if u_score >= f_score { u_score } else { f_score }
+      if is_ssh && host_score == 0 && has_explicit_target_conflict(q_ref, item, ssh_mode) {
+        continue
+      }
+    }
+    let mut score = host_score
+    let item_name = vault_core::js_lower(item.name)
+    if q_name != "" {
+      if item_name == q_name {
+        score += 100
+      } else if item_name.contains(q_name) {
+        score += 50
+      }
+    }
+    if score > 0 {
+      scored.push((item, score))
+    }
+  }
+  let sorted = stable_sort(scored)
+  let out : Array[BitwardenItem] = []
+  for s in sorted {
+    out.push(s.0)
+  }
+  out
+}
+
+fn scored_before(a : (BitwardenItem, Int), b : (BitwardenItem, Int)) -> Bool {
+  if a.1 != b.1 {
+    return a.1 > b.1
+  }
+  utf16_less(a.0.name, b.0.name)
+}
+
+/// `xs` sorted by `scored_before`, equal ones kept in their order (`Array.prototype.sort` is stable).
+fn stable_sort(xs : Array[(BitwardenItem, Int)]) -> Array[(BitwardenItem, Int)] {
+  if xs.length() <= 1 {
+    return xs
+  }
+  let mid = xs.length() / 2
+  let left : Array[(BitwardenItem, Int)] = []
+  let right : Array[(BitwardenItem, Int)] = []
+  for i in 0..<xs.length() {
+    if i < mid { left.push(xs[i]) } else { right.push(xs[i]) }
+  }
+  let l = stable_sort(left)
+  let r = stable_sort(right)
+  let out : Array[(BitwardenItem, Int)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < l.length() || j < r.length() {
+    if j >= r.length() || (i < l.length() && !scored_before(r[j], l[i])) {
+      out.push(l[i])
+      i += 1
+    } else {
+      out.push(r[j])
+      j += 1
+    }
+  }
+  out
+}
+
+/// The UTF-16 unit of code point `cp` that leads it (its high surrogate past the BMP).
+fn first_unit(cp : Int) -> Int {
+  if cp >= 0x10000 { 0xD800 + ((cp - 0x10000) >> 10) } else { cp }
+}
+
+/// `a < b` as JavaScript compares strings: by UTF-16 code units.
+fn utf16_less(a : String, b : String) -> Bool {
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    let (ca, la) = cp_at(a, i)
+    let (cb, lb) = cp_at(b, j)
+    if ca != cb {
+      let ua = first_unit(ca)
+      let ub = first_unit(cb)
+      if ua != ub {
+        return ua < ub
+      }
+      // (both past the BMP with one high surrogate: their low surrogates order as the code points do)
+      return ca < cb
+    }
+    i += la
+    j += lb
+  }
+  i >= a.length() && j < b.length()
+}
+
+/// The items in the folder named `folder_name` (`filterItemsByFolder`: trimmed, case folded); every item where none is
+/// named, none where no folder is so named (never the whole vault).
+pub fn filter_items_by_folder(
+  items : Array[BitwardenItem],
+  folders : Array[BitwardenFolder],
+  folder_name : Option[String],
+) -> Array[BitwardenItem] {
+  let target = vault_core::js_lower(vault_core::js_trim(folder_name.unwrap_or("")))
+  if target == "" {
+    return items.copy()
+  }
+  let ids : Map[String, Bool] = Map::new()
+  let mut any = false
+  for f in folders {
+    if vault_core::js_lower(vault_core::js_trim(f.name)) == target {
+      ids.set(f.id, true)
+      any = true
+    }
+  }
+  let out : Array[BitwardenItem] = []
+  if !any {
+    return out
+  }
+  for it in items {
+    match it.folder_id {
+      Some(fid) =>
+      match ids.get(fid) {
+        Some(_) => out.push(it)
+        None => ()
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// The protected user key of a sync's answer (`profile.key`), read as every answer is (refused past
+/// `JSON_DEPTH_MOST`); `""` where it says none.
+pub fn profile_key_answer(body : Bytes) -> String {
+  match parse_json(body) {
+    Some(j) =>
+    match base_codec::json_get(j, "profile") {
+      Some(p) =>
+      match base_codec::json_get(p, "key") {
+        Some(base_codec::Json::Str(k)) => k
+        _ => ""
+      }
+      None => ""
+    }
+    None => ""
+  }
+}

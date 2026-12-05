@@ -14,14 +14,69 @@ const get = (v: unknown, k: string): J => getU(v, k);
 const trimmed = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
 const lines = (text: string): string[] => text.split("\n").map((l) => l.replace(/\r$/, "").trim());
 
-/// The answers an options card offers, as shown: labelled ones, the recommended moved last.
-export function optionsShown(options: J): J[] {
+/// Which of the station's own approval cards `card` is (an MCP server change, a station's retirement, moving all of a
+/// station), or null: their options are the station's words, said again here in the viewer's language.
+export function systemCardKind(card: J): "mcpServer" | "retire" | "move" | null {
+  if (isObject(get(card, "mcpServer"))) return "mcpServer";
+  if (isObject(get(card, "retire"))) return "retire";
+  if (isObject(get(card, "move"))) return "move";
+  return null;
+}
+
+/// Which option of a station approval card `rawOpt` is: its id, or on a card from before ids (two closing options, one
+/// recommended) the recommended one confirming. Null for any other card or option.
+export function systemOptionId(card: J, rawOpt: J, allOptions: J[]): "confirm" | "decline" | null {
+  if (systemCardKind(card) === null || get(rawOpt, "action") !== "close") return null;
+  const id = trimmed(get(rawOpt, "id"));
+  if (id === "confirm" || id === "decline") return id;
+  if (id !== null) return null;
+  const closing = allOptions.filter((o) => isObject(o) && get(o, "action") === "close" && trimmed(get(o, "label")) !== null);
+  if (closing.length !== 2 || closing.filter((o) => get(o, "recommended") === true).length !== 1 || !closing.includes(rawOpt)) return null;
+  return get(rawOpt, "recommended") === true ? "confirm" : "decline";
+}
+
+/// A station approval card's option in the viewer's language (the station posted it in its own), or null.
+export function localizeSystemOption(card: J, rawOpt: J, allOptions: J[]): { label: string; detail: string } | null {
+  const id = systemOptionId(card, rawOpt, allOptions);
+  if (id === null) return null;
+  let prefix: string;
+  let declineDetail: string;
+  switch (systemCardKind(card)) {
+    case "mcpServer":
+      prefix = "station.mcp.card";
+      declineDetail = `${prefix}.declineDetail`;
+      break;
+    case "move":
+      prefix = "station.move.card";
+      declineDetail = `${prefix}.declineDetail`;
+      break;
+    case "retire": {
+      const kind = str(get(get(card, "retire"), "kind"));
+      if (kind === "start") prefix = "station.retire.card.start";
+      else if (kind === "hand_over") prefix = "station.retire.card.handOver";
+      else return null;
+      declineDetail = "station.retire.card.declineDetail";
+      break;
+    }
+    default:
+      return null;
+  }
+  return id === "confirm"
+    ? { label: t(`${prefix}.confirm`), detail: t(`${prefix}.confirmDetail`) }
+    : { label: t(`${prefix}.decline`), detail: t(declineDetail) };
+}
+
+/// The answers an options card offers, as shown: labelled ones, the recommended moved last. Given the card, a station
+/// approval card's options are in the viewer's language.
+export function optionsShown(options: J, card?: J): J[] {
+  const raw = arr(options);
   const all: J[] = [];
-  for (const o of arr(options)) {
+  for (const o of raw) {
     const label = trimmed(get(o, "label"));
     if (label === null) continue;
-    const shown: J = { label };
-    const detail = trimmed(get(o, "detail"));
+    const said = card === undefined ? null : localizeSystemOption(card, o, raw);
+    const shown: J = { label: trimmed(said?.label) ?? label };
+    const detail = trimmed(said?.detail) ?? trimmed(get(o, "detail"));
     if (detail !== null) shown.detail = detail;
     if (get(o, "recommended") === true) shown.recommended = true;
     // Answered with, the card closes without a message from the viewer (decision.close): an app has nothing come in for it.
@@ -42,6 +97,7 @@ function optionsCard(options: J): J {
 export function ofMessage(m: J): J | null {
   const card = get(m, "card");
   if (card !== undefined && typeof get(card, "type") === "string") return structuredClone(card);
+  if (isObject(card) && isObject(get(card, "password"))) return { type: "password", ...structuredClone(card) };
   const options = get(m, "options");
   return Array.isArray(options) && options.length > 0 ? optionsCard(structuredClone(options)) : null;
 }
@@ -55,6 +111,9 @@ export function cardShown(card: J): J {
   if (request !== null) v.vault = request;
   const ask = vaultAsk(get(card, "vault"));
   if (ask !== null) v.vaultAsk = ask;
+  // An agent's request for a third-party password manager item (station/src/passwords/).
+  const pw = passwordAsk(get(card, "password"));
+  if (pw !== null) v.passwordAsk = pw;
   // An agent's ask to sign in to a site ( 登录态): which, why, on which tab, how it goes.
   const signin = signinAsk(get(card, "signin"));
   if (signin !== null) v.signinAsk = signin;
@@ -64,7 +123,7 @@ export function cardShown(card: J): J {
   // An agent's request for a rig of the workspace: which, why, for how long, and once its person decided, how.
   const rig = rigAsk(get(card, "rig"));
   if (rig !== null) v.rigAsk = rig;
-  if (kind(card) === "options") v.options = optionsShown(get(card, "options"));
+  if (kind(card) === "options") v.options = optionsShown(get(card, "options"), card);
   else if (kind(card) === "text") {
     const p = trimmed(get(card, "placeholder"));
     if (p !== null) v.placeholder = p;
@@ -79,16 +138,49 @@ export function cardShown(card: J): J {
 }
 
 /// A card's fields that stand for an ask living beyond its post (inMessages: one card on screen for each).
-const LIVE_ASK_FIELDS = ["login", "station", "vault", "vaultAsk", "signinAsk", "phoneAsk", "rigAsk"];
+const LIVE_ASK_FIELDS = ["login", "station", "vault", "vaultAsk", "passwordAsk", "signinAsk", "phoneAsk", "rigAsk"];
 
 /// Which ask living beyond its post a shown card is (cardShown's), or null: the same one twice is one ask.
 function liveAsk(s: J): string | null {
   if (s.login !== undefined) return `login ${s.station ?? ""} ${s.login}`;
   if (s.vault !== undefined) return `vault ${s.vault}`;
+  if (s.passwordAsk !== undefined) return `password ${s.passwordAsk.request}`;
   if (s.signinAsk !== undefined) return `signin ${s.signinAsk.id}`;
   if (s.phoneAsk !== undefined) return `phone ${s.phoneAsk.request}`;
   if (s.rigAsk !== undefined) return `rig ${s.rigAsk.request}`;
   return null;
+}
+
+/// A third-party password manager request as its card says it (station/src/passwords/).
+function passwordAsk(v: J): J | null {
+  const request = trimmed(get(v, "request"));
+  const mode = trimmed(get(v, "mode"));
+  if (request === null || mode === null) return null;
+  const hosts = arr(get(v, "hosts")).filter((h): h is string => typeof h === "string");
+  const out: J = {
+    request,
+    reason: str(get(v, "reason")) ?? "",
+    mode,
+    hosts,
+    howText: howText(mode, hosts),
+  };
+  const query = trimmed(get(v, "query")) ?? trimmed(get(v, "name"));
+  if (query !== null) out.query = query;
+  const uri = trimmed(get(v, "uri"));
+  if (uri !== null) out.uri = uri;
+  const kind = trimmed(get(v, "kind"));
+  if (kind !== null) out.kind = kind;
+  const command = trimmed(get(v, "command"));
+  if (command !== null) out.command = command;
+  const outcome = get(v, "outcome");
+  const status = trimmed(get(outcome, "status"));
+  if (status !== null) out.status = status;
+  const matched = get(outcome, "matched");
+  const provider = trimmed(get(matched, "provider")) ?? trimmed(get(outcome, "provider"));
+  if (provider !== null) out.provider = provider;
+  const matchedName = trimmed(get(matched, "name")) ?? trimmed(get(outcome, "matchedName"));
+  if (matchedName !== null) out.matchedName = matchedName;
+  return out;
 }
 
 /// A vault request as its card says it (station/src/vault/secrets.ts): which item, why, the command, how (or, one to
@@ -168,6 +260,10 @@ function signinAsk(v: J): J | null {
   const screen = trimmed(get(v, "screen"));
   if (id === null || site === null || screen === null) return null;
   const out: J = { id, site, reason: str(get(v, "reason")) ?? "", screen };
+  const origin = trimmed(get(v, "origin"));
+  if (origin !== null) out.origin = origin;
+  const farview = get(v, "farview");
+  if (typeof farview === "boolean") out.farview = farview;
   const outcome = get(v, "outcome");
   for (const field of ["status", "why", "said", "save", "kept"]) {
     const said = trimmed(get(outcome, field));
@@ -460,18 +556,36 @@ function quoteOf(card: J): J[] | null {
   return [quote];
 }
 
+/// The option of a row's card (`card`, as `ofRow` gives it) a viewer picked, named by the words it was shown in, the
+/// card's own label, or its id: the card's own label (what the station keeps), as shown, its id when it has one, and
+/// whether it closes the card. The words shown win over another option's own label, then the id.
+export function resolveOption(card: J, option: string): { label: string; shownLabel: string; id?: string; closes: boolean } | null {
+  const raw = get(card, "card");
+  if (kind(raw) !== "options") return null;
+  const want = option.trim();
+  if (want === "") return null;
+  const all = arr(get(raw, "options"));
+  const known = all.flatMap((o) => {
+    const label = trimmed(get(o, "label"));
+    if (label === null) return [];
+    const id = systemOptionId(raw, o, all) ?? trimmed(get(o, "id"));
+    const shownLabel = trimmed(localizeSystemOption(raw, o, all)?.label) ?? label;
+    return [{ label, shownLabel, ...(id !== null ? { id } : {}), closes: get(o, "action") === "close" }];
+  });
+  return known.find((o) => o.shownLabel === want) ?? known.find((o) => o.id === want) ?? known.find((o) => o.label === want) ?? null;
+}
+
 /// The text and quote a picked option sends.
 export function answer(card: J, option: string): [string, J[]] | null {
-  if (kind(get(card, "card")) !== "options") return null;
-  const label = optionsShown(get(get(card, "card"), "options")).map((o) => o.label as string).find((l) => l === option.trim());
-  if (label === undefined) return null;
+  const picked = resolveOption(card, option);
+  if (picked === null) return null;
   const q = quoteOf(card);
-  return q === null ? null : [label, q];
+  return q === null ? null : [picked.shownLabel, q];
 }
 
 /// Only an explicit agent-provided action closes silently.
 export function closes(card: J, option: string): boolean {
-  return kind(get(card, "card")) === "options" && arr(get(get(card, "card"), "options")).some((o) => typeof get(o, "label") === "string" && o.label.trim() === option.trim() && get(o, "action") === "close");
+  return resolveOption(card, option)?.closes === true;
 }
 
 export function reply(card: J, text: string, hasExtras: boolean): [string, J[]] | null {

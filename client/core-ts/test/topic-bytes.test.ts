@@ -48,7 +48,6 @@ const OVER: Record<string, number> = {
   "chat six pages": 264,
   "chat compact six pages": 264,
   "vaultUses": 128,
-  "usage": 112,
   "jobLog 400": 96,
   "jobLog 300": 72,
   "drive": 72,
@@ -68,7 +67,6 @@ const OVER_DELTA: Record<string, number> = {
   "chats/grown": 24,
   "chats grouped/grown": 24,
   "vaultUses/used": 128,
-  "usage/down": 88,
   "drive/file": 72,
   "chatLetters/letter": 40,
   "devices/device": 24,
@@ -99,7 +97,7 @@ const UNBOUNDED = "nothing in the core bounds it (to weigh)";
 const NOT_MEASURED: Record<string, string> = {
   link: RAW, overview: RAW, sessions: RAW, session: RAW, host: RAW, memory: RAW, net: RAW, way: RAW, threads: RAW, thread: RAW, letters: RAW, chatRows: RAW,
   slackApp: RAW, jobs: RAW, machineLogins: RAW, machineLogin: RAW, machineLoginScreen: RAW, archivedRows: RAW, stationUsage: RAW, stationResources: RAW,
-  stationSearch: RAW, profilePace: RAW, stationRates: RAW,
+  stationSearch: RAW, profilePace: RAW, stationRates: RAW, stationWorkload: RAW,
   slackTokens: FORM, connectFlow: FORM, decisionForm: FORM, policyForm: FORM, agentEnvForm: FORM, profileFlow: FORM, lockDraft: FORM,
   adbCard: "four fields, its line a word of the core's or the phone's message (adb.ts card)", releases: "one number (core.ts `told`)",
   fonts: "the fonts of a fixed catalogue, by id (font-files.ts, fonts.ids, SHARE_LOOKS_FILES)", drivePlace: "three fields (DrivePlace)",
@@ -108,12 +106,14 @@ const NOT_MEASURED: Record<string, string> = {
   accounts: UNBOUNDED, workspaces: UNBOUNDED, loginSessions: UNBOUNDED, status: UNBOUNDED, connection: UNBOUNDED, draft: UNBOUNDED, composer: UNBOUNDED,
   notify: UNBOUNDED, prefs: UNBOUNDED, doing: UNBOUNDED, adbShare: UNBOUNDED, rigs: UNBOUNDED, downloads: UNBOUNDED, driveTransfers: UNBOUNDED, lockPrompts: UNBOUNDED,
   admin: "still.fail's operators' console, not the app's", adminList: "still.fail's operators' console, not the app's", adminItem: "still.fail's operators' console, not the app's",
+  adminHubLoad: "operator console only, one range with fixed chart buckets",
   adminOverview: "still.fail's operators' console, not the app's", adminRelays: "still.fail's operators' console, not the app's",
   screenCard: "eight fields of one screen (screens.ts screenCard)", terminalCard: "six fields of one terminal (terminals.ts terminalCard)", imageNear: "the two pictures beside one, at most (placed.ts near)",
-  stationDiag: "ten fields of one offline station's local diagnostics, capped at 8 addresses and 12 ways (< 2 KB: views/views.ts stationDiagView)",
+  stationDiag: "fourteen fields of one offline station's local diagnostics, capped at 2 hops, 8 addresses and 12 ways (< 2 KB: views/views.ts stationDiagView)",
   shareIn: "30 chats (share-in.ts LISTED) and the workspace's stations, 64 at most (client/limits.ts STATIONS_PER_WORKSPACE)",
   chatFeedback: UNBOUNDED,
   preset: "one preset whole, as the `presets` topic weighed sends each: its name, instructions and folders held to preset-records.ts NAME_MAX, INSTRUCTIONS_MAX, DIRS_MAX",
+  passwords: "third-party password manager state and pending requests for one workspace (betaOnly experimental; views/passwords.ts)",
 };
 
 /// What a topic's value as the fixture makes it holds nothing of, though its shape declares it (a list, a map), by the
@@ -141,6 +141,9 @@ const chatEmpty = (older: boolean, compact: boolean): Record<string, string> => 
   "messages[].elsewhere[].attachments": STATE,
   // (a secret_save card when the workspace has more than one keyed vault: the fixture's card is secret_use with one vault)
   "messages[].card.vaultAsk.saveTargets": STATE, "decision.card.vaultAsk.saveTargets": STATE,
+  "messages[].card.passwordAsk.hosts": STATE, "decision.card.passwordAsk.hosts": STATE,
+  "messages[].card.passwordAsk.matchedItem.noticeFields": STATE, "decision.card.passwordAsk.matchedItem.noticeFields": STATE,
+  "messages[].card.passwordAsk.matchedItem.envFields": STATE, "decision.card.passwordAsk.matchedItem.envFields": STATE,
   // (what its agents said in Slack before its first message read: one read from its first message has said nothing before it)
   elsewhere: older ? OLDER : STATE,
   // (the chat weighed is a top-level user chat in the main list, not a led sub-chat)
@@ -175,7 +178,14 @@ const EMPTY: Record<string, Record<string, string>> = {
   "chats mine": { "note.failing": ERROR, interrupted: STATE, groups: ASKED_SO },
   "chats grouped": { "note.failing": ERROR, interrupted: STATE, days: ASKED_SO },
   // (foundMarks: a search's alone, views/search.ts foundChat; the chat weighed is shared with no other workspace)
-  "chatRow": { foundMarks: NEVER, "xshare.to": STATE, "decision.card.vaultAsk.saveTargets": STATE },
+  "chatRow": {
+    foundMarks: NEVER, "xshare.to": STATE, "decision.card.vaultAsk.saveTargets": STATE, "decision.card.passwordAsk.hosts": STATE,
+    "decision.card.passwordAsk.matchedItem.noticeFields": STATE, "decision.card.passwordAsk.matchedItem.envFields": STATE,
+  },
+  "chatPeek": {
+    "decision.card.passwordAsk.hosts": STATE,
+    "decision.card.passwordAsk.matchedItem.noticeFields": STATE, "decision.card.passwordAsk.matchedItem.envFields": STATE,
+  },
   // (profiles.ts gives its note no failing)
   "profiles": { "wait.failing": NEVER },
   // (a ChatGPT account's allowance: a count of resets and when each ends, no kinds, as a station tells Codex's,
@@ -188,11 +198,11 @@ const EMPTY: Record<string, Record<string, string>> = {
   // (asked for its last line alone, a job's row: no lines, jobs.ts log)
   "jobLog line": { lines: ASKED_SO },
   // (a single-session connect's session, and the one weighed is many sessions')
-  "connect": { "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
+  "connect": { allowlist: "the fixture weighs a Station connector, which has no Hub routing allowlist", "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
   "newChat": { "pick.value.profiles": STATE },
   // (a new chat's pick names no account's allowance, choose.ts `#now` quiet; the model it takes with nothing chosen,
   // Fable, runs on one runtime and takes no Devin sidekick; borrow: a model only another station has, picked)
-  "pick": { "value.profiles": STATE, "draft.profiles": STATE, "account.profile.quota.windows": ASKED_SO, runtimes: STATE, sidekicks: STATE, "borrow.lines": STATE },
+  "pick": { "value.profiles": STATE, "draft.profiles": STATE, "account.profile.quota.windows": ASKED_SO, sidekicks: STATE, "borrow.lines": STATE },
   "chat": chatEmpty(true, false),
   "chat compact": chatEmpty(true, true),
   "chat six pages": chatEmpty(false, false),
@@ -201,20 +211,28 @@ const EMPTY: Record<string, Record<string, string>> = {
   "chatJobs summary": { jobs: ASKED_SO },
   // (its account unable to run, the disk filling, its context cut mid-turn)
   "agentCard": { attention: STATE },
-  "usage": { "wait.failing": ERROR },
-  // (the chats' card has no rows, rail-cards.ts chatsCard: the usage card's are weighed)
-  "railCard": { rows: ASKED_SO, days: ASKED_SO },
+  // (prices are fetched separately via { prices: true } on the prices page)
+  "usage": { "wait.failing": ERROR, prices: ASKED_SO },
+  "usage all": { "wait.failing": ERROR, prices: ASKED_SO },
+  "usage prices": { "wait.failing": ERROR },
   // (notes: a station down, unread or not counting; the one asked is up and counted)
   "resources": { "wait.failing": ERROR, notes: WELL },
   "archive": { errors: ERROR, "wait.failing": ERROR },
   // (none of the chats found is one shared, or one waiting on a card)
   "search": {
-    "items[].xshare.to": STATE, "items[].decision.card.vaultAsk.saveTargets": STATE, "messages[].chat.decision.options": STATE, "messages[].chat.decision.card.options": STATE, "messages[].chat.decision.card.vaultAsk.hosts": STATE,
-    "messages[].chat.decision.card.vaultAsk.saveTargets": STATE,
+    "items[].xshare.to": STATE, "items[].decision.card.vaultAsk.saveTargets": STATE, "items[].decision.card.passwordAsk.hosts": STATE,
+    "items[].decision.card.passwordAsk.matchedItem.noticeFields": STATE, "items[].decision.card.passwordAsk.matchedItem.envFields": STATE,
+    "messages[].chat.decision.options": STATE, "messages[].chat.decision.card.options": STATE, "messages[].chat.decision.card.vaultAsk.hosts": STATE,
+    "messages[].chat.decision.card.vaultAsk.saveTargets": STATE, "messages[].chat.decision.card.passwordAsk.hosts": STATE,
+    "messages[].chat.decision.card.passwordAsk.matchedItem.noticeFields": STATE, "messages[].chat.decision.card.passwordAsk.matchedItem.envFields": STATE,
     "messages[].chat.foundMarks": NEVER, "wait.failing": ERROR,
   },
   // (words, messages: asked with `messages`, which the app does not pass)
-  "chatSearch": { "items[].xshare.to": STATE, "items[].decision.card.vaultAsk.saveTargets": STATE, "items[].foundMarks": NEVER, words: ASKED_SO, messages: ASKED_SO },
+  "chatSearch": {
+    "items[].xshare.to": STATE, "items[].decision.card.vaultAsk.saveTargets": STATE, "items[].decision.card.passwordAsk.hosts": STATE,
+    "items[].decision.card.passwordAsk.matchedItem.noticeFields": STATE, "items[].decision.card.passwordAsk.matchedItem.envFields": STATE,
+    "items[].foundMarks": NEVER, words: ASKED_SO, messages: ASKED_SO,
+  },
   // (asked for its news alone: no tab is made, changelog.ts)
   "changelog news": { tabs: ASKED_SO },
   // (a rig's devices', a station that only runs tasks: the workspace has none)
@@ -232,7 +250,9 @@ const EMPTY: Record<string, Record<string, string>> = {
   "screens": { "screens[].panels": STATE, "screens[].chrome": STATE },
   "chatLetters": {
     "chats[].letters[].quotes": LETTER, "chats[].letters[].notice.lines": LETTER, "chats[].letters[].options": LETTER, "chats[].letters[].card.options": LETTER,
-    "chats[].letters[].card.vaultAsk.hosts": LETTER, "chats[].letters[].card.vaultAsk.saveTargets": LETTER, "chats[].letters[].elsewhere": LETTER, "chats[].letters[].chats": LETTER,
+    "chats[].letters[].card.vaultAsk.hosts": LETTER, "chats[].letters[].card.vaultAsk.saveTargets": LETTER, "chats[].letters[].card.passwordAsk.hosts": LETTER,
+    "chats[].letters[].card.passwordAsk.matchedItem.noticeFields": LETTER, "chats[].letters[].card.passwordAsk.matchedItem.envFields": LETTER,
+    "chats[].letters[].elsewhere": LETTER, "chats[].letters[].chats": LETTER,
     "chats[].letters[].proposal.refs": LETTER,
   },
   // (what is looked for, `png`, only pictures' names have)
@@ -518,9 +538,10 @@ const STILL: Record<string, string> = {
   "joinable": BY_PAGE("station.join: the stations of the account's workspaces, one joining another"),
   "terminals": BY_PAGE("terminal.view, terminal.end: a member opening one or ending it; the workspace has none open"),
   "memberships": READ_ONCE("views/memberships.ts readSoon, and again by station.join"),
+  "usage prices": READ_ONCE("station/sync.ts #usage: static model pricing tables, unchanged by new usage rows"),
   "workspaceWays": BY_PAGE("workspace.setWay: the rest is still.fail's relays, as /v1/me lists them"),
   "changelog news": UNTOLD("what this build got since the changelog was last shown: the device's build, said as a run starts (client.device), and the changelog shown (changelog.seen), on its own page"),
-  "linkPreview page": CARD, "linkPreview pull": CARD, "linkPreview run": CARD, "filePeek picture": CARD, "filePeek text": CARD, "messagePeek": CARD,
+  "linkPreview page": CARD, "linkPreview pull": CARD, "linkPreview run": CARD, "filePeek picture": CARD, "filePeek text": CARD, "messagePeek": CARD, "chatPeek": CARD,
 };
 /// Those reached by a cause of a test of their own, not of `CAUSES`: by name, the test.
 const REACHED_ELSEWHERE: Record<string, string> = { live: "a working agent's stream" };

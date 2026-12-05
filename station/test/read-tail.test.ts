@@ -1,5 +1,5 @@
-// A watched transcript followed by the live view (mb/src/reader/live.mbt `read_soon`), each read of what it gained done
-// by the readers (read/pool.ts `tailRead`: the MoonBit program's, and the reference's) or by the live view's reader of
+// A watched transcript followed by the live view (stillfail-pion `read_soon`), each read of what it gained done
+// by the readers (read/pool.ts `tailRead`: the reader's, and the reference's) or by the live view's reader of
 // its own (none given): the same entries at the same places as a whole read of it (test/reference/tail.ts
 // `ChainTail`), read after read, as a Claude Code transcript is written a piece at a time (a line cut in two), a chain
 // goes on into a Codex transcript, one is written anew shorter, one is put away compressed, and one taken up from where
@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { MbProcess, mbReaderBinary, pionBinary, resetReaderSelectionStateForTest } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary, resetReaderSelectionStateForTest } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { ChainTail, type TranscriptRef } from "./reference/tail.ts";
 import type { TimelineEntry } from "../src/read/transcript.ts";
@@ -18,7 +18,7 @@ import { LiveHub, type TailRead } from "../src/sessions/live.ts";
 import { Store } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const pionBin = pionBinary();
 const at = "2026-11-14T00:00:00Z";
 const said = (text: string, id: string) => `${JSON.stringify({ type: "assistant", timestamp: at, message: { id, content: [{ type: "text", text }] } })}\n`;
@@ -81,7 +81,7 @@ test("a watched transcript is read by the readers as it was read here, read afte
     pionDataDir = mkdtempSync(join(tmpdir(), "read-tail-pion-"));
     const pionStore = Store.open(join(pionDataDir, "stillfail.db"), join(pionDataDir, "archive"));
     t.after(() => { pionStore.close(); rmSync(pionDataDir!, { recursive: true, force: true }); });
-    const r = new Readers(pionDataDir, 1, undefined, 1, { readers: () => ({ readers: { data: "pion" } }) });
+    const r = new Readers(pionDataDir, 1, undefined, 1, {});
     open.push(r);
     return async (runtime, state) => JSON.parse(await r.read("tailRead", { runtime, state }, "zh", { told: true }));
   };

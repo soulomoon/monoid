@@ -179,7 +179,7 @@ test("a file sent along to another station's session and one read from a chat th
   const call = async (_station: string, request: any) => (request.method === "session.put" ? putForPeer(r.hub, "near", request) : fileForPeer(r.hub, request));
   const { value, by } = await waited(async () => {
     const along = await sendable(r.hub, keyB, ["clip.mp4", "notes/a.txt"]);
-    const sent = await sendAlong(call, "far", keyB, keyA, along);
+    const sent = await sendAlong(call, { station: "far", session: keyA, toWorkspace: "ws" }, keyB, along);
     const claimed = await claim(r.hub, "near", keyB, keyA, sent);
     const listed = claimed.map((f) => ({ path: f.path, name: f.name, size: f.size }));
     const fetched = await fetchAttachments(r.hub, keyB, call, "far", keyA, listed, []);

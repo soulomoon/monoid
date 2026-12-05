@@ -90,20 +90,19 @@
 
 - **station（`station/`）**：运行在内置 Node 上的 TypeScript 服务，搭配预编译原生组件（Rust 编写的 launcher、runner、mesh、screen，以及 macOS 上的 Swift Helper）和 MoonBit 编写的读取与索引程序。它保持 agent 会话跨重启不中断，主动出站连接 Slack、飞书与 Comma，并将对话保存在本地 SQLite 中。除加密的 iroh mesh 外，外界没有任何入口可以连入 station。
 - **workspace 与云端（`cloud/`）**：workspace 将成员与 station 组织在一起。云端（Cloudflare Workers 或自托管 `workerd`）仅承担账号系统职责：账号、workspace、成员凭证、station 名录和加密中继。对话内容从不进入云端数据库。
-- **客户端（`apps/mbui/`、`client/core-ts/`）**：Android、iOS、macOS、Windows、Linux 与网页共用同一套 app，使用 MoonBit 和 `libs/ui`（`ui.monoid`）编写。各端共享 TypeScript 客户端 core（`client/core-ts/`），负责本地缓存 workspace 数据并通过 mesh 与各 station 同步。
+- **客户端（`pion/app/`、`pion/ui/`、`client/core-ts/`）**：Android、iOS、macOS、Windows、Linux 与网页共用同一套 app，使用 Pion 在 `AFK-surf/invar` 上编写。各端共享 TypeScript 客户端 core（`client/core-ts/`），负责本地缓存 workspace 数据并通过 mesh 与各 station 同步。
 
 ## 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `station/` | station 服务（agent runtime、Slack / 飞书 / Comma、任务、文件、屏幕、密钥库）、原生组件（`station/native/`）、MoonBit 读取程序（`station/mb/`）与 Docker 镜像配置（`station/docker/`） |
-| `client/` | 共享客户端 core（`core-ts/`）、Rust 原生外壳（`shell/`）、浏览器端 iroh（`iroh-wasm/`）与多语言文案（`i18n/`） |
-| `apps/mbui/` | 跨平台客户端（Android、iOS、macOS、Windows、Linux、网页），基于 `libs/ui` 构建（[README](apps/mbui/README.md)） |
+| `station/` | station 服务（agent runtime、Slack / 飞书 / Comma、任务、文件、屏幕、密钥库）、原生组件（`station/native/`）、Pion 读取程序（`pion/station/`）与 Docker 镜像配置（`station/docker/`） |
+| `client/` | 共享客户端 core（`core-ts/`）及其 Hermes 宿主（`hermes-host/`）、Rust 原生外壳（`shell/`）、浏览器端 iroh（`iroh-wasm/`）与多语言文案（`i18n/`） |
 | `apps/extension/` | Chrome / Edge 浏览器扩展，可将网页、链接和选中文本发送到对话（[README](apps/extension/README.md)） |
-| `libs/` | `ui`（mbui 框架与组件库）、`comma-ui`、`base`（MoonBit 基础库）、`client-core` 与 `mesh-transport` |
-| `pion/` | 进行中的 Pion 迁移工作区（`app`、`station`、`ui`、`client-core`、`rules`、`base`、`tools`） |
-| `web/` | 网页版 mbui 宿主，以及登录、分享、预览与管理后台页面 |
-| `website/` | 官网：[monoid.build](https://monoid.build) 与 [ui.monoid.build](https://ui.monoid.build) |
+| `libs/` | `base`（MoonBit 基础库）、`client-core` 与 `mesh-transport` |
+| `pion/` | Pion 工作区：跨平台客户端（`app`，Android、iOS、macOS、Windows、Linux、网页）及其组件库（`ui`）、`station`、`client-core`、`rules`、`base`、`tools` |
+| `web/` | 网页版客户端宿主，以及登录、分享、预览与管理后台页面 |
+| `website/` | 官网：[monoid.build](https://monoid.build) |
 | `cloud/` | Cloudflare Workers 账号、workspace、中继、发布服务，以及[`workerd` 自托管方案](cloud/selfhost/README.md) |
 | `rules/` | station、cloud 与 core 共用的安全锁与密钥库校验规则（MoonBit 编译为 JS，附 Tamarin 协议模型） |
 | `shared/` | 跨包共享的 TypeScript 模块（安全锁、增量更新、发布签名、规则运行时） |

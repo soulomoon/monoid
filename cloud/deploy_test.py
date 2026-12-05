@@ -57,5 +57,23 @@ class WebJsonAccount(unittest.TestCase):
         self.assertEqual(put.args[:3], ('r2', 'object', 'put'))
         self.assertEqual(put.kwargs['env']['CLOUDFLARE_ACCOUNT_ID'], 'monoid-account')
 
+    def test_wrangler_retries_cloudflare_auth_500_not_4xx(self):
+        err500 = mock.Mock(returncode=1, stdout='', stderr='A request to the Cloudflare API (/accounts) failed.\n  Authorization server error [code: 500]\n')
+        ok = mock.Mock(returncode=0, stdout='{"accounts":[{"id":"acct-1"}]}', stderr='')
+        with mock.patch.object(deploy.subprocess, 'run', side_effect=[err500, ok]) as run, \
+                mock.patch.object(deploy.time, 'sleep') as sleep:
+            out = deploy.wrangler('whoami', '--json', capture=True)
+        self.assertEqual(out, ok.stdout)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(5)
+
+        err403 = mock.Mock(returncode=1, stdout='', stderr='Authentication error [code: 10000]\n')
+        with mock.patch.object(deploy.subprocess, 'run', side_effect=[err403]) as run, \
+                mock.patch.object(deploy.time, 'sleep') as sleep:
+            with self.assertRaises(deploy.subprocess.CalledProcessError):
+                deploy.wrangler('whoami', '--json', capture=True)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
 
 if __name__ == '__main__': unittest.main()

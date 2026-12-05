@@ -1,0 +1,116 @@
+import "base_codec"
+import "host_runtime"
+import "pieces"
+import "station_drivers"
+import "station_sys"
+
+// The runtimes whose processes this host keeps under a runner, warm between turns, left running as it stops and taken
+// up as it starts (hub.ts `ownedRunners` of a hosted runtime): Claude Code, Antigravity CLI, DeepSeek Harness. Every
+// other runtime's process is started for a turn and ended with it, and a runner of one the process before left is ended
+// (`end_foreign_runners`).
+fn warm_kinds() -> Array[station_drivers::RuntimeKind] {
+  [station_drivers::RuntimeKind::Claude, station_drivers::RuntimeKind::Agy, station_drivers::RuntimeKind::Dsh]
+}
+
+fn is_warm_kind(kind : station_drivers::RuntimeKind) -> Bool {
+  match kind {
+    station_drivers::RuntimeKind::Claude | station_drivers::RuntimeKind::Agy | station_drivers::RuntimeKind::Dsh => true
+    _ => false
+  }
+}
+
+// The runtime a runner id is of (`<runtime>-<key hash>`, station_drivers `runner_id`), if one kept warm here.
+fn warm_kind_of_id(id : String) -> Option[station_drivers::RuntimeKind] {
+  for k in warm_kinds() { if id.starts_with(station_drivers::runtime_kind_to_str(k) + "-") { return Some(k) } }
+  None
+}
+
+// The runner id `key`'s session's process has under its runtime, if one kept warm here.
+fn warm_runner_id(runtime : String, key : String) -> Option[String] {
+  match station_drivers::runtime_kind_from_str(runtime) {
+    Some(k) if is_warm_kind(k) => Some(station_drivers::runner_id(k, key))
+    _ => None
+  }
+}
+
+// What a session's turns go on, on a warm process (each runtime's driver over its runner): a turn run to its end,
+// whether the process may be left to the next station (not while a turn is opening it: its prompt not written, no next
+// process could follow that turn), and the process let go (`left`: left running for the next station, nothing of it
+// ended; what is said of it then, Node's agent snapshot, "" for none).
+struct WarmAgent {
+  turn : (WarmTurn) -> Result[Unit,String]
+  leavable : () -> Bool
+  close : (Bool) -> String
+}
+
+// The agent on runner `runner`'s `link` for the turns of `first`'s session, as `spec` launched it. `taken`: one the
+// process before left running, its session open on it and its output read on from what was acknowledged, as its
+// snapshot `snap` (Node's, "" for none) and its environment `env` say it. `known`: whether the Claude token it holds is
+// the one `spec` names.
+fn warm_agent(w : World, spec : station_drivers::DriverLaunchSpec, runner : String, link : RunnerSocket, first : WarmTurn, stop : host_runtime::CancelToken, leave : host_runtime::CancelToken, taken : Bool, snap : String, env : Array[String], known : Bool) -> Result[WarmAgent,String] {
+  let io = link_io(w,link)
+  match spec.runtime {
+    Agy => {
+      let input = first.input
+      let said = match base_codec::json_parse(snap) { Ok(j) => j; Err(_) => base_codec::json_null() }
+      let state = if taken {
+        // (the background state its own launch named, as its snapshot or environment says it, followed again)
+        let named = field(said,"stateDir")
+        let dir = if named != "" { named } else { env_value(env,"STILLFAIL_AGY_STATE_DIR") }
+        agy_state_in(if dir == "" { None } else { Some(dir) },input.data,input.key).unwrap_or(AgyState::unwatched())
+      } else { agy_state(spec,input.data,input.key)? }
+      let p = AcpProcess::new(io,spec,input,state)
+      if taken {
+        let peers = "STILLFAIL_PEER_HTTP"
+        p.take(said,input.resume,input.mcp_url,env_value(env,peers) == station_drivers::env_get(spec.env,peers).unwrap_or(""))
+        state.tracker.session_id = p.session
+        if p.session != "" && AcpRun::of(spec,input).keeps { p.kept.named(p.session,spec.cwd,false) }
+      }
+      Ok(WarmAgent::{
+        turn: fn(t : WarmTurn) -> Result[Unit,String] {
+          let result = acp_exchange(Some(w),p,spec,t.prompt,t.input,stop)
+          // (one let go as the station stops goes on under the next process: its transcript not cut)
+          match result { Err(e) if !host_runtime::cancelled(leave) => p.kept.cut_short(host_runtime::cancelled(stop),e); _ => () }
+          result
+        },
+        leavable: fn() -> Bool { p.session != "" && !p.opening },
+        close: fn(left : Bool) -> String { if left { state.unwatch(w); p.snapshot(runner) } else { state.close(w); "" } },
+      })
+    }
+    Dsh => {
+      let p = DshProcess::new(io,taken)
+      Ok(WarmAgent::{
+        turn: fn(t : WarmTurn) -> Result[Unit,String] { dsh_exchange(p,spec,t.prompt,stop,t.input) },
+        leavable: fn() -> Bool { p.opened && !p.opening },
+        close: fn(_ : Bool) -> String { "" },
+      })
+    }
+    _ => {
+      let id = if taken { env_value(env,"STILLFAIL_RUNTIME_SESSION_ID") } else { station_drivers::env_get(spec.env,"STILLFAIL_RUNTIME_SESSION_ID").unwrap_or("") }
+      Ok(claude_agent(w,io,station_drivers::env_get(spec.env,"CLAUDE_CODE_OAUTH_TOKEN"),known,id))
+    }
+  }
+}
+
+// Claude Code on `io`, holding `token` (`known`: as far as this station knows: runner.pion `ActiveCredential`); its
+// prompt is written as its turn starts, so it may be left at any time.
+fn claude_agent(w : World, io : AgentIo, token : Option[String], known : Bool, launched_id : String) -> WarmAgent {
+  let credential = ActiveCredential::{token:token,known:known}
+  let parts = pieces::Pieces::new()
+  WarmAgent::{
+    turn: fn(t : WarmTurn) -> Result[Unit,String] { stream_turn(w,t.prompt,t.input,credential,launched_id,io.write,io.read,parts,io.consumed) },
+    leavable: fn() -> Bool { true },
+    close: fn(_ : Bool) -> String { "" },
+  }
+}
+
+// Whether the process of a session left running still has the session it would be prompted on: an Antigravity CLI's
+// conversation in its CLI's store (agy.ts `adopt`, `ensureConversation`: one gone, a chat moved here with the station's
+// transcript alone, is never prompted there; its runner is ended and the session goes on in a new conversation).
+// `home`: its profile's home; `session`: the one the store names.
+fn still_open(w : World, kind : station_drivers::RuntimeKind, home : String, session : String) -> Bool {
+  match kind {
+    Agy => session != "" && fs_exists(w,station_drivers::agy_gemini_dir(home,"/")+"/antigravity-cli/conversations/"+session+".db")
+    _ => true
+  }
+}

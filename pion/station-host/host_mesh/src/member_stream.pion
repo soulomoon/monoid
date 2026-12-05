@@ -1,0 +1,514 @@
+import "base_codec"
+import "host_runtime"
+import "mesh_door"
+import "mesh_wire"
+import "net"
+import "station_common"
+
+// A member's answer told as it goes (an event stream, serve.ts `answerRequest` with an iterable body): its head, then
+// each part written after the one before is, until the part that serves it ends it or it goes: the device closed it,
+// its door went, or it fell more than `STREAM_BEHIND` behind (its next stream goes on from the last id it heard).
+
+let STREAM_BEHIND : Int = 4194304
+
+struct MemberStream {
+  conn : Int64
+  sid : Int64
+  // Whom it was opened for (`viewer_key`).
+  key : String
+  mut queue : Array[Bytes]
+  mut queued : Int
+  mut writing : Bool
+  mut ending : Bool
+  mut want : Bool
+  // Optional streaming zstd compression (`zstd.stream` -> `zstd.push` -> `zstd.close`).
+  mut zstd_opening : Bool
+  mut zstd_id : Int64
+  mut zstd_pushing : Bool
+  mut zstd_finished : Bool
+  mut zstd_head : Option[Bytes]
+  mut raw_queue : Array[Bytes]
+  mut raw_queued : Int
+}
+
+// Its head (`headers`, the content type among them) and first part: the request (`token`) answered as it goes from here.
+pub fn MemberAsk::stream(self : MemberAsk, status : Int, headers : Array[(String, String)], first : String) -> Bool {
+  // (a keyed write answered as it goes is not kept: its slot let go, member_once.pion)
+  match self.once { Some((slot, book)) => book.let_go(slot); None => () }
+  let fields : Array[(String, base_codec::Json)] = []
+  for h in headers {
+    let (k, v) = h
+    fields.push((k, base_codec::json_str(v)))
+  }
+  let message = PlaneMessage::Streamed(self.token, status, base_codec::json_stringify(base_codec::json_obj(fields)), first)
+  self.inbox.input.send(move message)
+}
+
+// More of a streamed answer; `end`: the last.
+pub fn MemberAsk::more(self : MemberAsk, text : String, end : Bool) -> Bool {
+  let message = PlaneMessage::More(self.token, text, end)
+  self.inbox.input.send(move message)
+}
+
+pub fn MemberAsk::more_many(self : MemberAsk, tokens : Array[Int64], text : String) -> Bool {
+  let names : Array[String] = []
+  for token in tokens { names.push(token.to_string()) }
+  let message = PlaneMessage::MoreMany(names.join(","), text)
+  self.inbox.input.send(move message)
+}
+
+fn Plane::stream_close_zstd(self : Plane, st : MemberStream) -> Unit {
+  if st.zstd_id >= 0L {
+    let zid = st.zstd_id
+    st.zstd_id = -1L
+    let _ = self.issue(mesh_door::ShellEnvelope::{ op: "zstd.close", args: base_codec::json_obj([("id", base_codec::json_int64(zid))]), bytes: None })
+  }
+}
+
+fn Plane::stream_open(self : Plane, token : Int64, status : Int, headers : String, first : String) -> Unit {
+  match self.hub.members.get(token) {
+    Some(id) => { self.hub_result(self.hub.streams[id],status,headers,first,false,true); return }
+    None => ()
+  }
+  let asked = match self.members.asked.get(token) {
+    Some(a) => a
+    None => { self.stream_gone(token); return }
+  }
+  let _ = self.members.asked.remove(token)
+  if !self.members.doors.contains(asked.conn) { self.stream_gone(token); return }
+  let hdr_fields = match base_codec::json_parse(headers) { Ok(Obj(f)) => f; _ => [] }
+  let use_zstd = asked.zstd && !headers_has_ci(hdr_fields, "content-encoding") && is_zstd_compressible_type(headers_get_str_ci(hdr_fields, "content-type"))
+  if use_zstd {
+    let mut out_hdrs : Array[(String, base_codec::Json)] = []
+    for kv in hdr_fields {
+      if station_common::ascii_lower(kv.0) != "content-length" { out_hdrs.push(kv) }
+    }
+    base_codec::json_obj_set(out_hdrs, "content-encoding", base_codec::json_str("zstd"))
+    let head = mesh_wire::encode_line(base_codec::json_obj([
+      ("status", base_codec::json_int(status)),
+      ("headers", base_codec::json_obj(out_hdrs)),
+    ]))
+    let first_bytes = first.to_bytes()
+    let raw_q : Array[Bytes] = if first_bytes.length() > 0 { [first_bytes] } else { [] }
+    let st = MemberStream::{
+      conn: asked.conn, sid: asked.stream, key: asked.key,
+      queue: [], queued: 0, writing: false, ending: false, want: false,
+      zstd_opening: true, zstd_id: -1L, zstd_pushing: false, zstd_finished: false,
+      zstd_head: Some(head), raw_queue: raw_q, raw_queued: first_bytes.length(),
+    }
+    self.members.streams.set(token, st)
+    // (its viewer changed between the request and its answer: ended at once)
+    match self.members.doors.get(asked.conn) { Some(door) => self.streams_held(door); None => () }
+    if !self.members.streams.contains(token) { return }
+    let args = base_codec::json_obj([("level", base_codec::json_int(3)), ("window", base_codec::json_int(20))])
+    self.member_issue(asked.conn, StreamZstdOpen(token), mesh_door::ShellEnvelope::{ op: "zstd.stream", args: args, bytes: None })
+    return
+  }
+  let head = mesh_wire::encode_line(base_codec::json_obj([
+    ("status", base_codec::json_int(status)),
+    ("headers", base_codec::json_obj(hdr_fields)),
+  ]))
+  self.members.streams.set(token, MemberStream::{
+    conn: asked.conn, sid: asked.stream, key: asked.key,
+    queue: [], queued: 0, writing: false, ending: false, want: false,
+    zstd_opening: false, zstd_id: -1L, zstd_pushing: false, zstd_finished: false,
+    zstd_head: None, raw_queue: [], raw_queued: 0,
+  })
+  // (its viewer changed between the request and its answer: ended at once)
+  match self.members.doors.get(asked.conn) { Some(door) => self.streams_held(door); None => () }
+  self.stream_push(token, station_common::bytes_concat_all([head, first.to_bytes()]), false)
+}
+
+fn Plane::stream_zstd_opened(self : Plane, token : Int64, d : host_shim::ShellDone) -> Unit {
+  let zid = match base_codec::json_get(decoded(d.json), "id") {
+    Some(Num(n, _)) if n >= 0.0 => n.to_int64()
+    _ => -1L
+  }
+  let st = match self.members.streams.get(token) {
+    Some(s) => s
+    None => {
+      if zid >= 0L {
+        let _ = self.issue(mesh_door::ShellEnvelope::{ op: "zstd.close", args: base_codec::json_obj([("id", base_codec::json_int64(zid))]), bytes: None })
+      }
+      return
+    }
+  }
+  st.zstd_opening = false
+  if d.error != "" || zid < 0L {
+    self.stream_cut(token, st)
+    return
+  }
+  st.zstd_id = zid
+  match st.zstd_head {
+    Some(head) => {
+      st.zstd_head = None
+      self.stream_push(token, head, false)
+    }
+    None => ()
+  }
+  self.stream_zstd_pump(token)
+}
+
+fn Plane::stream_zstd_pump(self : Plane, token : Int64) -> Unit {
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  if st.zstd_opening || st.zstd_pushing || st.zstd_id < 0L { return }
+  if st.raw_queue.length() > 0 {
+    let batch = station_common::bytes_concat_all(st.raw_queue)
+    st.raw_queue = []
+    st.raw_queued = 0
+    st.zstd_pushing = true
+    let args = base_codec::json_obj([("id", base_codec::json_int64(st.zstd_id))])
+    self.member_issue(st.conn, StreamZstdPush(token, false), mesh_door::ShellEnvelope::{ op: "zstd.push", args: args, bytes: Some(batch) })
+    return
+  }
+  if st.ending && !st.zstd_finished {
+    st.zstd_pushing = true
+    st.zstd_finished = true
+    let args = base_codec::json_obj([("id", base_codec::json_int64(st.zstd_id)), ("finish", base_codec::json_bool(true))])
+    self.member_issue(st.conn, StreamZstdPush(token, true), mesh_door::ShellEnvelope::{ op: "zstd.push", args: args, bytes: Some(Bytes::new(0)) })
+  }
+}
+
+fn Plane::stream_zstd_pushed(self : Plane, token : Int64, finishing : Bool, d : host_shim::ShellDone) -> Unit {
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  st.zstd_pushing = false
+  if d.error != "" {
+    self.stream_cut(token, st)
+    return
+  }
+  if finishing {
+    self.stream_close_zstd(st)
+  }
+  match d.bytes {
+    Some(zbytes) if zbytes.length() > 0 => self.stream_push(token, zbytes, false)
+    _ => ()
+  }
+  if finishing {
+    self.stream_next(token)
+  } else {
+    self.stream_zstd_pump(token)
+  }
+}
+
+fn Plane::stream_more(self : Plane, token : Int64, text : String, end : Bool) -> Unit {
+  match self.hub.members.get(token) {
+    Some(id) => { self.hub_result(self.hub.streams[id],0,"",text,end,false); return }
+    None => ()
+  }
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  if st.zstd_opening || st.zstd_id >= 0L {
+    let raw = text.to_bytes()
+    if raw.length() > 0 {
+      st.raw_queue.push(raw)
+      st.raw_queued += raw.length()
+    }
+    if end { st.ending = true }
+    if st.raw_queued + st.queued > STREAM_BEHIND {
+      self.stream_cut(token, st)
+      return
+    }
+    self.stream_zstd_pump(token)
+    return
+  }
+  self.stream_push(token, text.to_bytes(), end)
+}
+
+fn Plane::stream_push(self : Plane, token : Int64, part : Bytes, end : Bool) -> Unit {
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  if part.length() > 0 {
+    st.queue.push(part)
+    st.queued += part.length()
+  }
+  if end { st.ending = true }
+  if st.queued > STREAM_BEHIND {
+    self.stream_cut(token, st)
+    return
+  }
+  self.stream_next(token)
+}
+
+fn Plane::stream_next(self : Plane, token : Int64) -> Unit {
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  if st.writing { return }
+  if st.queue.length() > 0 {
+    let next = station_common::bytes_concat_all(st.queue)
+    st.queue = []
+    st.queued = 0
+    st.writing = true
+    self.member_issue(st.conn, StreamWrite(token), mesh_door::direct_istream_write(st.sid, next))
+    return
+  }
+  if st.ending && !st.zstd_opening && !st.zstd_pushing && st.zstd_id < 0L {
+    st.writing = true
+    self.member_issue(st.conn, StreamEnd(token), mesh_door::direct_istream_finish(st.sid))
+    return
+  }
+  if st.want { st.want = false; self.member_ready(token) }
+}
+
+fn Plane::stream_written(self : Plane, door : Door, token : Int64, ok : Bool) -> Unit {
+  let st = match self.members.streams.get(token) { Some(s) => s; None => return }
+  st.writing = false
+  if !ok {
+    self.stream_close_zstd(st)
+    door.state.finish_request_stream(st.sid)
+    self.stream_gone(token)
+    return
+  }
+  self.stream_next(token)
+}
+
+// A streamed answer ended from here: its stream reset, its place among its door's requests let go, its part told.
+fn Plane::stream_cut(self : Plane, token : Int64, st : MemberStream) -> Unit {
+  self.stream_close_zstd(st)
+  let _ = self.issue(mesh_door::direct_istream_reset(st.sid, 0))
+  match self.members.doors.get(st.conn) { Some(d) => d.state.finish_request_stream(st.sid); None => () }
+  self.stream_gone(token)
+}
+
+// A door's member as they are now: what was told as it goes to whom they were before (another workspace, role or
+// person, or let go of) ends with nothing more of it sent.
+fn Plane::streams_held(self : Plane, door : Door) -> Unit {
+  let key = match door.viewer { Some(v) => viewer_key(v); None => "" }
+  for token in self.members.streams.keys() {
+    let st = match self.members.streams.get(token) { Some(s) => s; None => continue }
+    if st.conn == door.conn && st.key != key { self.stream_cut(token, st) }
+  }
+  for token in self.members.duplex.keys() {
+    let d = match self.members.duplex.get(token) { Some(x) => x; None => continue }
+    if !d.is_peer && d.conn == door.conn && d.key != key { self.duplex_cut(token, d) }
+  }
+}
+
+fn Plane::member_ready_when_drained(self : Plane, token : Int64) -> Unit {
+  match self.hub.members.get(token) {
+    Some(id) => {
+      let st = self.hub.streams[id]
+      if st.sent_fin { return }
+      if st.pending_bytes == 0 { self.member_ready(token) }
+      else { st.want = true }
+      return
+    }
+    None => ()
+  }
+  match self.members.streams.get(token) {
+    Some(st) if !st.ending => {
+      if st.writing || st.queued > 0 { st.want = true }
+      else { self.member_ready(token) }
+    }
+    _ => ()
+  }
+}
+
+fn Plane::member_ready(self : Plane, token : Int64) -> Unit {
+  match self.members.sink {
+    Some((queue, wake)) => {
+      let note = MemberNote::Ready(token)
+      if queue.put(note) && wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+    }
+    None => ()
+  }
+}
+
+// A streamed answer gone: the part that serves it told, so it tells it no more.
+fn Plane::stream_gone(self : Plane, token : Int64) -> Unit {
+  match self.members.streams.get(token) { Some(st) => self.stream_close_zstd(st); None => () }
+  let _ = self.members.streams.remove(token)
+  match self.members.sink {
+    Some((queue, wake)) => {
+      let note = MemberNote::Gone(token)
+      if queue.put(note) && wake != 0L { sth_push_sys(wake, ptr_null(), 0L) }
+    }
+    None => ()
+  }
+}
+
+// ── Non-Blocking Bounded Admission Queue (never blocks Plane) ──
+
+pub struct DuplexQueue[T] {
+  items : Mutex[Array[T]]
+  cap : Int
+  max_active : Int
+  active : AtomicInt
+  closed : AtomicInt
+  wake : Channel[Bool]
+  wake_pending : AtomicInt
+}
+
+pub fn[T] DuplexQueue::new(cap : Int, max_active : Int) -> DuplexQueue[T] {
+  DuplexQueue::{
+    items: Mutex::new([]),
+    cap: if cap < 1 { 1 } else { cap },
+    max_active: if max_active < 1 { 1 } else { max_active },
+    active: AtomicInt::new(0),
+    closed: AtomicInt::new(0),
+    wake: Channel::new(1),
+    wake_pending: AtomicInt::new(0),
+  }
+}
+
+pub fn[T] DuplexQueue::try_push(self : DuplexQueue[T], item : T) -> Bool {
+  if self.closed.load() != 0 { return false }
+  let arr = self.items.lock()
+  if self.closed.load() != 0 || arr.length() >= self.cap || self.active.load() >= self.max_active {
+    self.items.unlock()
+    return false
+  }
+  arr.push(move item)
+  let _ = self.active.fetch_add(1)
+  let need_wake = self.wake_pending.load() == 0
+  if need_wake { self.wake_pending.store(1) }
+  self.items.unlock()
+  if need_wake {
+    let _ = self.wake.send(true)
+  }
+  true
+}
+
+// Reserves a worker + queue slot without blocking so callers can defer FD/mailbox allocation until admitted.
+pub fn[T] DuplexQueue::try_reserve(self : DuplexQueue[T]) -> Bool {
+  if self.closed.load() != 0 { return false }
+  let arr = self.items.lock()
+  if self.closed.load() != 0 || arr.length() >= self.cap || self.active.load() >= self.max_active {
+    self.items.unlock()
+    return false
+  }
+  let _ = self.active.fetch_add(1)
+  self.items.unlock()
+  true
+}
+
+pub fn[T] DuplexQueue::cancel_reserve(self : DuplexQueue[T]) -> Unit {
+  let _ = self.active.fetch_add(-1)
+}
+
+pub fn[T] DuplexQueue::push_reserved(self : DuplexQueue[T], item : T) -> Unit {
+  let arr = self.items.lock()
+  arr.push(move item)
+  let need_wake = self.wake_pending.load() == 0
+  if need_wake { self.wake_pending.store(1) }
+  self.items.unlock()
+  if need_wake {
+    let _ = self.wake.send(true)
+  }
+}
+
+pub fn[T] DuplexQueue::recv(self : DuplexQueue[T]) -> Option[T] {
+  while true {
+    let arr = self.items.lock()
+    if arr.length() > 0 {
+      let first = arr[0]
+      let rest : Array[T] = []
+      for i in 1..<arr.length() { rest.push(arr[i]) }
+      arr.clear()
+      for x in rest { arr.push(x) }
+      self.items.unlock()
+      return Some(first)
+    }
+    if self.closed.load() != 0 {
+      self.items.unlock()
+      return None
+    }
+    self.wake_pending.store(0)
+    self.items.unlock()
+    match self.wake.recv() {
+      None => if self.closed.load() != 0 { return None }
+      Some(_) => ()
+    }
+  }
+  None
+}
+
+pub fn[T] DuplexQueue::done_worker(self : DuplexQueue[T]) -> Unit {
+  let _ = self.active.fetch_add(-1)
+}
+
+pub fn[T] DuplexQueue::close(self : DuplexQueue[T]) -> Unit {
+  self.closed.store(1)
+  self.wake.close()
+}
+
+// ── Member Duplex Classification, Authorization & Private AF_UNIX Socketpair ──
+
+pub enum MemberDuplexKind {
+  Screen
+  Terminal
+  PeerRig
+  Phone
+}
+
+pub fn classify_member_duplex(head : base_codec::Json) -> Option[MemberDuplexKind] {
+  if base_codec::json_get(head,"screen") is Some(Obj(_)) { return Some(MemberDuplexKind::Screen) }
+  match base_codec::json_get(head, "adb") {
+    Some(Obj(_)) => return Some(MemberDuplexKind::Phone)
+    _ => ()
+  }
+  match base_codec::json_get(head, "terminal") {
+    Some(Obj(_)) => return Some(MemberDuplexKind::Terminal)
+    _ => ()
+  }
+  None
+}
+
+pub fn terminal_id_from_path(path : String) -> Option[String] {
+  let q = path.index_of("?")
+  let clean = if q >= 0 { path.slice(0, q) } else { path }
+  let prefix = "/admin/api/terminals/"
+  let suffix = "/view"
+  if !clean.starts_with(prefix) || !clean.ends_with(suffix) { return None }
+  let id_end = clean.length() - suffix.length()
+  if id_end <= prefix.length() { return None }
+  let id = clean.slice(prefix.length(), id_end)
+  if id.contains("/") { return None }
+  Some(id)
+}
+
+pub fn screen_id_from_path(path : String) -> Option[String] {
+  let prefix = "/admin/api/screens/"
+  let suffix = "/view"
+  if !path.starts_with(prefix) || !path.ends_with(suffix) || path.contains("?") { return None }
+  let stop = path.length()-suffix.length()
+  if stop <= prefix.length() { return None }
+  let id = path.slice(prefix.length(),stop)
+  if id.contains("/") { None } else { Some(id) }
+}
+
+pub fn authorize_member_duplex(kind : MemberDuplexKind, viewer : Viewer, method : String, path : String) -> Result[Unit, (Int, String)] {
+  if !path.starts_with("/admin/api/") || !member_path_allowed(path) {
+    return Err((404, "not found"))
+  }
+  if viewer.workspace == "" {
+    return Err((401, "no credential"))
+  }
+  match kind {
+    MemberDuplexKind::Screen => {
+      if method == "POST" && screen_id_from_path(path).is_some() { Ok(()) }
+      else { Err((404,"a screen is viewed with POST /admin/api/screens/<id>/view")) }
+    }
+    MemberDuplexKind::Terminal => {
+      if method != "POST" {
+        return Err((404, "a terminal is viewed with POST /admin/api/terminals/<id>/view"))
+      }
+      let tid = match terminal_id_from_path(path) {
+        Some(id) => id
+        None => return Err((404, "a terminal is viewed with POST /admin/api/terminals/<id>/view"))
+      }
+      // Read-only members may spectate existing terminals, but never open a new one.
+      if tid == "new" && viewer.read_only() {
+        return Err((403, "a read-only member does not open a terminal"))
+      }
+      Ok(())
+    }
+    MemberDuplexKind::PeerRig => Err((404, "not found"))
+    MemberDuplexKind::Phone => {
+      if viewer.read_only() {
+        return Err((403, "read-only members cannot lend or use phones"))
+      }
+      Ok(())
+    }
+  }
+}
+
+pub fn open_duplex_socketpair() -> Result[(Int, Int), String] {
+  host_runtime::socketpair()
+}

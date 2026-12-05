@@ -77,7 +77,7 @@ test("v1 reads: the home workspace's usage and chats, field by field, no message
   const r = read.openStore(dir);
 
   const usage = outflowUsage(r, "en", 86_400_000, 2 * 86_400_000, 0) as any;
-  assert.deepEqual(Object.keys(usage.rows[0]).sort(), ["account", "cacheRead", "cacheWrite", "calls", "cost", "day", "input", "model", "output", "person", "runtime", "session", "thread"].sort());
+  assert.deepEqual(Object.keys(usage.rows[0]).sort(), ["account", "cacheRead", "cacheWrite", "calls", "cost", "day", "fast", "input", "model", "output", "person", "runtime", "session", "thread"].sort());
   assert.deepEqual(usage.rows.map((x: any) => [x.thread, x.person, x.calls, x.input, x.cacheWrite]), [[home.id, "ann@x", 1, 100, 10]], "another workspace's chats are not the station's to give");
   assert.ok(usage.rows[0].cost > 0);
   assert.deepEqual(usage.people, { "ann@x": { name: null, email: "ann@x", via: "cloud" } });

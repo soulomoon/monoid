@@ -1,0 +1,317 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_store"
+import "station_sys"
+
+// The items a move carries besides chats and logins, as the station taking them answers (station/src/move/station.ts
+// `answers`): repositories (`move.repo.*`, repos.ts), settings (`move.setting.put`, `.back`, settings.ts), jobs
+// (`move.job.start`, `.stop`, jobs.ts) and the sizes of where chats would go (`move.sizes`). Work that grows with a
+// repository (a bundle fetched, a clone removed) is a told step (told.ts `run`): answered `under` at once, its end
+// told by `move.told` and given again to an ask of it again; a clone is answered at once and its end told by
+// `move.repo.made`. Its own threads, beside the mover's: nothing here waits on the sessions actor but a job's start.
+
+let MOVE_ITEMS_SERVED : Array[String] = ["move.repo.", "move.setting.put", "move.setting.back", "move.job.", "move.sizes"]
+// Where a bundle's bytes are written as they come (repos.ts: `<data>/move/in/repos`).
+let MOVE_REPOS_SPOOL : String = "move/in/spool"
+// told.ts TOLD_EVERY_MS: how often a step under way tells its asker it still works.
+let TOLD_EVERY_MS : Int64 = 5000L
+// told.ts ENDED_MOST: the ended steps kept for an ask of them again.
+let STEPS_ENDED_MOST : Int = 256
+
+// Waiters for async `move.repo.made` callbacks when a peer's `move.repo.make` returns `{ cloning: true }`.
+let REPO_MADE_WAITERS : Mutex[Map[String, Channel[Result[Unit, String]]]] = Mutex::new(Map::new())
+
+fn repo_made_register(url : String) -> Channel[Result[Unit, String]] {
+  let ch : Channel[Result[Unit, String]] = Channel::new(1)
+  let m = REPO_MADE_WAITERS.lock()
+  m.set(url, ch)
+  REPO_MADE_WAITERS.unlock()
+  ch
+}
+
+fn repo_made_unregister(url : String) -> Unit {
+  let m = REPO_MADE_WAITERS.lock()
+  let _ = m.remove(url)
+  REPO_MADE_WAITERS.unlock()
+}
+
+fn repo_made_notify(url : String, err : String) -> Unit {
+  let m = REPO_MADE_WAITERS.lock()
+  let ch = m.get(url)
+  if ch.is_some() { let _ = m.remove(url) }
+  REPO_MADE_WAITERS.unlock()
+  match ch {
+    Some(c) => { let _ = c.send(if err == "" { Ok(()) } else { Err(err) }) }
+    None => ()
+  }
+}
+
+pub struct MoveItems {
+  peers : host_mesh::PeerQueue
+  // The told steps run here for other stations, by station and key: `running`, or their end as JSON.
+  steps : Mutex[Map[String, String]]
+  ended : Mutex[Array[String]]
+  // The clones under way here for other stations, by remote.
+  clones : Mutex[Map[String, Bool]]
+  // Closed as the station stops: a step's end no longer told again.
+  quit : Channel[Bool]
+}
+
+fn items_ok() -> base_codec::Json { base_codec::json_obj([("ok", base_codec::json_bool(true))]) }
+
+pub fn MoveItems::start(w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request]) -> MoveItems {
+  let m = MoveItems::{ peers: host_mesh::PeerQueue::new(), steps: Mutex::new(Map::new()), ended: Mutex::new([]), clones: Mutex::new(Map::new()), quit: Channel::new(1) }
+  for _ in 0..<2 {
+    spawn(s, fn() -> Unit {
+      while true {
+        let req = match m.peers.recv() { Some(r) => r; None => break }
+        if req.is_cancelled() { req.discard_spool(); continue }
+        match m.answer(w, s, data, plane, box, req) {
+          Some(Ok(v)) => req.answer(Ok(host_mesh::PeerAnswer::of(v, None)))
+          Some(Err(e)) => req.answer(Err(e))
+          None => ()
+        }
+      }
+    })
+  }
+  let _ = plane.serve(MOVE_ITEMS_SERVED, base_codec::json_obj([]), m.peers, 0L, spooled=["move.repo.bundle"], spool_dir=MOVE_REPOS_SPOOL)
+  m
+}
+
+pub fn MoveItems::stop(self : MoveItems) -> Unit {
+  self.peers.close()
+  self.quit.close()
+}
+
+fn here_name(w : World, data : String) -> String {
+  match disk_json(w, data + "/mesh/cloud.json") { Ok(c) => { let n = field(c, "name"); if n != "" { n } else { field(c, "station") } }; Err(_) => "" }
+}
+
+// The answer to `req`, or None where it is answered later (its spool taken away first).
+fn MoveItems::answer(self : MoveItems, w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], req : host_mesh::PeerRequest) -> Option[Result[base_codec::Json, String]] {
+  let request = match base_codec::json_parse(req.request) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let lang = host_upkeep::config_lang(w, data)
+  let url = field(request, "url")
+  let told = field(request, "told")
+  if told.length() > 300 { return Some(Err("a step's key is too long")) }
+  match req.method() {
+    "move.repo.have" => Some(Ok(host_upkeep::move_repo_have(w, data, request)))
+    "move.repo.make" => {
+      if url == "" { return Some(Err("no remote named")) }
+      let c = self.clones.lock()
+      let cloning = c.get(url) == Some(true)
+      if !cloning && host_upkeep::repo_clone_of(w, data, url).is_none() { c.set(url, true) } else if !cloning {
+        self.clones.unlock()
+        return Some(Ok(base_codec::json_obj([("ok", base_codec::json_bool(true)), ("made", base_codec::json_bool(host_upkeep::repo_made_here(w, data, url)))])))
+      }
+      self.clones.unlock()
+      if cloning { return Some(Ok(base_codec::json_obj([("cloning", base_codec::json_bool(true))]))) }
+      // (answered at once: the clone goes on by itself, and its end is told to the station that asked)
+      let peer = req.peer
+      let ws = req.workspace
+      let name = field(request, "name")
+      spawn(s, fn() -> Unit {
+        let made : Array[(String, base_codec::Json)] = [("method", base_codec::json_str("move.repo.made")), ("url", base_codec::json_str(url))]
+        match host_upkeep::move_repo_clone(w, data, url, name) {
+          Ok(_) => ()
+          Err(e) => {
+            let (error, said) = host_upkeep::clone_failed(e, url, here_name(w, data), lang)
+            made.push(("error", base_codec::json_str(error)))
+            made.push(("said", base_codec::json_bool(said)))
+          }
+        }
+        let c2 = self.clones.lock()
+        let _ = c2.remove(url)
+        self.clones.unlock()
+        let _ = ask_station(lang, plane, ws, peer, base_codec::json_obj(made), None)
+      })
+      Some(Ok(base_codec::json_obj([("cloning", base_codec::json_bool(true))])))
+    }
+    "move.repo.bundle" => {
+      let dir = host_upkeep::repo_clone_of(w, data, url)
+      let spooled = match req.spool { Some(sp) if sp.path != "" && sp.error == "" => Some(sp.path); _ => None }
+      if dir.is_none() || spooled.is_none() { return Some(Err("no clone of that remote here: move.repo.make first")) }
+      // (taken out of the spool before it is answered: the mesh removes what is left there)
+      let _ = station_sys::mkdir_p(data + "/move/in/repos")
+      let bundle = data + "/move/in/repos/" + host_upkeep::random_hex(8)
+      if !station_sys::rename(spooled.unwrap_or(""), bundle) { return Some(Err("the bundle could not be kept here")) }
+      let repo = dir.unwrap_or("")
+      if told == "" { return Some(host_upkeep::move_repo_fetch(w, repo, bundle)) }
+      // (fetched by itself, told back as it ends: one under way, or ended, asked again with its bytes again, is not
+      // fetched twice)
+      let (answer, started) = self.run_step(w, s, data, lang, plane, req.peer, req.workspace, told, StepWork::Fetch(repo, bundle))
+      if !started { let _ = station_sys::unlink(bundle) }
+      Some(answer)
+    }
+    "move.repo.drop" => {
+      if told == "" { return Some(host_upkeep::move_repo_drop(w, data, url)) }
+      Some(self.run_step(w, s, data, lang, plane, req.peer, req.workspace, told, StepWork::Drop(url)).0)
+    }
+    "move.repo.made" => { repo_made_notify(url, field(request, "error")); Some(Ok(items_ok())) }
+    "move.setting.put" => Some(host_upkeep::move_setting_put(w, data, req.peer, request, lang))
+    "move.setting.back" => Some(host_upkeep::move_setting_back(w, data, request))
+    "move.job.start" => Some(job_start(w, data, box, request))
+    "move.job.stop" => Some(job_stop(box, field(request, "session"), field(request, "name")))
+    "move.sizes" => Some(host_upkeep::move_sizes_answer(data, request))
+    m => Some(Err("no such move request " + m))
+  }
+}
+
+// Step `told` of station `peer`'s (told.ts `run`): started on a thread of its own and answered `under`; the same asked
+// again while it runs, `under`; ended, its end again. Its end told to `peer` (`move.told`), and that it still works every
+// TOLD_EVERY_MS meanwhile. Whether it started is said beside the answer.
+// What a told step does.
+enum StepWork {
+  Fetch(String, String)
+  Drop(String)
+}
+
+fn tell_step(lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, ws : String, peer : String, told : String, body : Array[(String, base_codec::Json)]) -> Result[base_codec::Json, String] {
+  let fs : Array[(String, base_codec::Json)] = [("method", base_codec::json_str("move.told")), ("workspace", base_codec::json_str(ws)), ("told", base_codec::json_str(told))]
+  for b in body { fs.push(b) }
+  ask_station(lang, plane, ws, peer, base_codec::json_obj(fs), None)
+}
+
+// told.ts `#tellEnd`: a step's end told until it is answered (a refusal is an answer: a station from before has no told
+// steps), again after RETRY_MS, twice as long each time up to RETRY_MOST_MS, until the station stops.
+let TELL_RETRY_MS : Int64 = 10000L
+let TELL_RETRY_MOST_MS : Int64 = 600000L
+
+fn tell_end(quit : Channel[Bool], plane : host_mesh::PlaneInbox, ws : String, peer : String, told : String, body : Array[(String, base_codec::Json)]) -> Unit {
+  let fs : Array[(String, base_codec::Json)] = [("method", base_codec::json_str("move.told")), ("workspace", base_codec::json_str(ws)), ("told", base_codec::json_str(told))]
+  for b in body { fs.push(b) }
+  let request = base_codec::json_obj(fs)
+  let mut wait = TELL_RETRY_MS
+  while true {
+    let queue = host_mesh::ReplyQueue::new(1)
+    let _ = plane.ask_to(Some(ws), peer, request, None, host_mesh::Reply::{ queue: queue, token: 0L, wake: 0L })
+    match queue.recv_timeout(75000L) {
+      Ok(Some(r)) => match r.result { Ok(_) => return; Err(_) if !r.unreached => return; Err(_) => () }
+      Ok(None) => return
+      Err(_) => ()
+    }
+    // (timer: a retry after a failure)
+    match quit.recv_timeout(wait) { Err(_) => (); _ => return }
+    wait = if wait * 2L > TELL_RETRY_MOST_MS { TELL_RETRY_MOST_MS } else { wait * 2L }
+  }
+}
+
+fn MoveItems::run_step(self : MoveItems, w : World, s : Scope, data : String, lang : host_upkeep::Words, plane : host_mesh::PlaneInbox, peer : String, ws : String, told : String, work : StepWork) -> (Result[base_codec::Json, String], Bool) {
+  let at = peer + "\n" + told
+  let under = base_codec::json_obj([("under", base_codec::json_bool(true)), ("told", base_codec::json_str(told))])
+  let m = self.steps.lock()
+  let was = m.get(at)
+  if was.is_none() { m.set(at, "running") }
+  self.steps.unlock()
+  match was {
+    Some("running") => return (Ok(under), false)
+    Some(text) => {
+      let end = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+      return (if field(end, "error") != "" { Err(field(end, "error")) } else { Ok(base_codec::json_get(end, "result").unwrap_or(base_codec::json_null())) }, false)
+    }
+    None => ()
+  }
+  let done : Channel[Bool] = Channel::new(1)
+  // (timer: a heartbeat, a step under way telling its asker it still works)
+  spawn(s, fn() -> Unit {
+    while true {
+      match done.recv_timeout(TOLD_EVERY_MS) {
+        Err(_) => { let _ = tell_step(lang, plane, ws, peer, told, [("progress", base_codec::json_obj([]))]) }
+        _ => break
+      }
+    }
+  })
+  spawn(s, fn() -> Unit {
+    let r = match work { Fetch(repo, bundle) => host_upkeep::move_repo_fetch(w, repo, bundle); Drop(url) => host_upkeep::move_repo_drop(w, data, url) }
+    let _ = done.send(true)
+    let end : Array[(String, base_codec::Json)] = [("state", base_codec::json_str("ended"))]
+    let said : Array[(String, base_codec::Json)] = [("ended", base_codec::json_bool(true))]
+    match r {
+      Ok(v) => { end.push(("result", v)); said.push(("result", v)) }
+      Err(e) => { end.push(("error", base_codec::json_str(e))); said.push(("error", base_codec::json_str(e))) }
+    }
+    self.step_ended(at, base_codec::json_stringify(base_codec::json_obj(end)))
+    // (its end told until answered: a refusal is an answer; one lost, the asker asks again past its silence)
+    tell_end(self.quit, plane, ws, peer, told, said)
+  })
+  (Ok(under), true)
+}
+
+fn MoveItems::step_ended(self : MoveItems, at : String, end : String) -> Unit {
+  let m = self.steps.lock()
+  m.set(at, end)
+  let e = self.ended.lock()
+  e.push(at)
+  if e.length() > STEPS_ENDED_MOST {
+    let kept : Array[String] = []
+    for i in 0..<e.length() { if i < e.length() - STEPS_ENDED_MOST { let _ = m.remove(e[i]) } else { kept.push(e[i]) } }
+    e.clear()
+    for k in kept { e.push(k) }
+  }
+  self.ended.unlock()
+  self.steps.unlock()
+}
+
+// An answer of the sessions actor's to `command`, waited for (the actor owns the jobs).
+fn ask_jobs(box : host_runtime::Mailbox[Request], command : Command) -> host_http::Reply {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  dispatch_later(box, command, host_http::Pending::waiting(ch))
+  match ch.recv_timeout(30000L) {
+    Ok(Some(r)) => r
+    _ => host_http::Reply::{ status: 503, body: "the station is busy or stopping; try again shortly" }
+  }
+}
+
+fn reply_error(r : host_http::Reply) -> String {
+  match base_codec::json_parse(r.body) { Ok(j) if field(j, "error") != "" => field(j, "error"); _ => r.body }
+}
+
+fn jobs_up(box : host_runtime::Mailbox[Request], session : String) -> Array[base_codec::Json] {
+  let r = ask_jobs(box, Command::UpJobsIn(session))
+  match base_codec::json_parse(r.body) { Ok(Arr(xs)) if r.status == 200 => xs; _ => [] }
+}
+
+// `move.job.start` (station.ts): a job of a chat handed here started, in its chat's directory as it is here; one of
+// that name and command up already is left as it is.
+fn job_start(w : World, data : String, box : host_runtime::Mailbox[Request], request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let j = base_codec::json_get(request, "job").unwrap_or(base_codec::json_null())
+  let (session, name, command) = match (base_codec::json_get(j, "session"), base_codec::json_get(j, "name"), base_codec::json_get(j, "command")) {
+    (Some(Str(s)), Some(Str(n)), Some(Str(c))) => (s, n, c)
+    _ => return Err("not a job")
+  }
+  let room = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let r = db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(session)])
+      db.close()
+      match r { Ok(Some(row)) => match sql_db::row_val(row, "workspace") { Str(w) => Some(w); _ => None }; _ => None }
+    }
+    Err(e) => return Err(e.message)
+  }
+  let workspace = match room { Some(r) => r; None => return Err("its chat is not here") }
+  // (in its chat's directory as it is here: what was under the other's data directory is under this one's)
+  let cwd = match base_codec::json_get(j, "cwd") { Some(Str(c)) => station_store::moved_path(c, field(request, "fromData"), data); _ => workspace }
+  for up in jobs_up(box, session) {
+    if field(up, "name") == name && field(up, "command") == command { return Ok(items_ok()) }
+  }
+  let port = match base_codec::json_get(j, "port") { Some(Num(p, _)) => Some(p.to_int()); _ => None }
+  let watch = base_codec::json_get(j, "watch") is Some(Bool(true))
+  let _ = w
+  let r = ask_jobs(box, Command::StartJobRaw(session, name, command, cwd, port, watch))
+  if r.status != 200 { return Err(reply_error(r)) }
+  Ok(items_ok())
+}
+
+// `move.job.stop` (live.ts `stopNamed`): every job of that name up in that chat stopped.
+fn job_stop(box : host_runtime::Mailbox[Request], session : String, name : String) -> Result[base_codec::Json, String] {
+  for up in jobs_up(box, session) {
+    if field(up, "name") != name { continue }
+    let r = ask_jobs(box, Command::StopJob(field(up, "id")))
+    if r.status != 200 { return Err(reply_error(r)) }
+  }
+  Ok(items_ok())
+}

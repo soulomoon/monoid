@@ -1,5 +1,5 @@
 // The export's work as one thing (replica/AGENTS.md): a pass of the exporter, and where the files its batches name are,
-// in the TypeScript the MoonBit program is held to (replica-export.ts), run in a test's own thread, its clock the
+// in the TypeScript the reader is held to (replica-export.ts), run in a test's own thread, its clock the
 // test's (`InlineRunner`, the tests' own stations' runner; the station's is src/replica/runner.ts `ProgramRunner`).
 import type { Places, Told } from "../../src/replica/export.ts";
 import type { Runner, RunnerOptions, WorkPassed } from "../../src/replica/runner.ts";

@@ -1,0 +1,292 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// Parity tests for station/test/move-reads-bounded.test.ts and station/test/move-db.test.ts:
+// - chat_page across key & thread chat tables (including deferred_files, entry_proposals,
+//   proposal_outcomes with seeded rows) respects limit=2 on a 120-session DB
+// - EXPLAIN QUERY PLAN directly on production SQL constants (LIVE_ON_PROFILE_SQL,
+//   LIVE_WITNESSES_ON_PROFILES_SQL, LIVE_PROFILE_OF_SESSION_SQL, IN_USE_SESSION_PATHS_SQL)
+//   positively asserts exact SEARCH/partial-index clauses and forbids bare/alias table scans
+// - BorrowedProfileTracker skips pending-only updates and records non-pending/removal/moved dirty keys
+// - station_store::Store reads back sessions, threads, thread_sessions, and entries matching move-db.test.ts
+
+fn eqp_details(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> Array[String] {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, args) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message + " for " + sql)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    match sql_db::row_val(r, "detail") {
+      Str(d) => out.push(d)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn assert_eqp_exact(
+  details : Array[String],
+  required : Array[String],
+  allowed_scans : Array[String],
+  label : String,
+  allow_union_temp : Bool = false,
+) -> Unit {
+  let joined = details.join(" | ")
+  for d in details {
+    if d.contains("AUTOMATIC ") {
+      panic(label + ": forbidden automatic index: " + joined)
+    }
+    if d.contains("TEMP B-TREE") && !(allow_union_temp && d == "UNION USING TEMP B-TREE") {
+      panic(label + ": forbidden temp b-tree: " + joined)
+    }
+    if d.starts_with("SCAN ") {
+      let mut ok = false
+      for allow in allowed_scans {
+        if d == allow { ok = true }
+      }
+      if !ok {
+        panic(label + ": forbidden SCAN in EQP: " + joined)
+      }
+    }
+  }
+  for req in required {
+    let mut found = false
+    for d in details {
+      if d == req { found = true }
+    }
+    if !found {
+      panic(label + ": missing exact EQP line `" + req + "` in: " + joined)
+    }
+  }
+}
+
+test "move-reads-bounded parity: chat_page limit<=2 across seeded tables and strict EXPLAIN QUERY PLAN on production SQL" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+
+  let mut target_thread = 0.to_int64()
+  for i in 0..<120 {
+    let mut num = i.to_string()
+    while num.length() < 4 { num = "0" + num }
+    let key = "chat:c-" + num
+    let profile = if i < 2 { "borrowed-a" } else if i == 2 { "borrowed-b" } else if i == 3 { "borrowed-c" } else { "own" }
+    let ws_val = if i % 3 == 0 { base_codec::json_str("other") } else { base_codec::json_null() }
+    let _ = match db.run(
+      "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws) VALUES (?1, 'chat', 'thread', 'claude', ?2, ?3, ?4, 1, 1, ?5)",
+      [base_codec::json_str(key), base_codec::json_str(profile), base_codec::json_str("/d/sessions/" + key), base_codec::json_str("t" + num), ws_val],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    let tid = (i + 1).to_int64()
+    if i == 50 { target_thread = tid }
+    let _ = match db.run(
+      "INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (?1, 'chat', 'C', ?2, 't', 'p@x', 1)",
+      [sql_db::int64_to_json(tid), base_codec::json_str("ts-" + num)],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    let _ = match db.run(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (?1, ?2, 'chat', 1)",
+      [sql_db::int64_to_json(tid), base_codec::json_str(key)],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    for n in 1..<5 {
+      let _ = match db.run(
+        "INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (?1, ?2, ?3, 'person', 'p@x', 'message', 'hi', 1)",
+        [sql_db::int64_to_json(tid), sql_db::int64_to_json(n.to_int64()), base_codec::json_str(num + "." + n.to_string())],
+      ) { Ok(_) => (); Err(e) => panic(e.message) }
+    }
+  }
+  // Seed 3 rows each into deferred_files, entry_proposals, and proposal_outcomes for target_thread so chat_page is non-empty.
+  for n in 1..<4 {
+    let _ = match db.run(
+      "INSERT INTO deferred_files (thread, n, file_id, name, size, ord) VALUES (?1, ?2, ?3, 'f.bin', 10, ?4)",
+      [sql_db::int64_to_json(target_thread), sql_db::int64_to_json(n.to_int64()), base_codec::json_str("fid-" + n.to_string()), base_codec::json_int(n)],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    let _ = match db.run(
+      "INSERT INTO entry_proposals (thread, n, proposal) VALUES (?1, ?2, '{\"id\":\"p\"}')",
+      [sql_db::int64_to_json(target_thread), sql_db::int64_to_json(n.to_int64())],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+    let _ = match db.run(
+      "INSERT INTO proposal_outcomes (thread, n, status, resolved_by, resolved_at) VALUES (?1, ?2, 'accepted', 'p@x', 10)",
+      [sql_db::int64_to_json(target_thread), sql_db::int64_to_json(n.to_int64())],
+    ) { Ok(_) => (); Err(e) => panic(e.message) }
+  }
+  // Archive borrowed-b's only chat, and hand over borrowed-c's only chat.
+  let _ = match db.run("UPDATE sessions SET archived_at = 100 WHERE key = 'chat:c-0002'", []) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = match db.run("INSERT INTO handed_over (session, station, ws, thread, there, at) VALUES ('chat:c-0003', 'peer-st', NULL, 4, 1, 1)", []) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  // 1. chat_page respects limit=2 on key tables and seeded thread tables (incl. deferred_files, entry_proposals, proposal_outcomes).
+  let target_key = "chat:c-0050"
+  let key_tables = ["sessions", "turns", "runtime_sessions", "pins", "opened_chats", "deliveries"]
+  for t in key_tables {
+    let rows = match station_store::chat_page(db, t, base_codec::json_str(target_key), limit=2, keys=[target_key]) {
+      Ok(rs) => rs
+      Err(e) => panic("chat_page(" + t + ") failed: " + e.message)
+    }
+    debug_assert(rows.length() <= 2, "chat_page limit on " + t)
+  }
+  let seeded_thread_tables = ["entries", "deferred_files", "entry_proposals", "proposal_outcomes"]
+  for t in seeded_thread_tables {
+    let rows = match station_store::chat_page(db, t, sql_db::int64_to_json(target_thread), limit=2, keys=[target_key]) {
+      Ok(rs) => rs
+      Err(e) => panic("chat_page(" + t + ") failed: " + e.message)
+    }
+    debug_assert(rows.length() == 2, "chat_page(" + t + ") returned exact page of 2 rows")
+  }
+  let extra_thread_tables = ["threads", "thread_sessions", "letters", "closed_cards"]
+  for t in extra_thread_tables {
+    let rows = match station_store::chat_page(db, t, sql_db::int64_to_json(target_thread), limit=2, keys=[target_key]) {
+      Ok(rs) => rs
+      Err(e) => panic("chat_page(" + t + ") failed: " + e.message)
+    }
+    debug_assert(rows.length() <= 2, "chat_page limit on " + t)
+  }
+
+  // 2. Production LIVE_PROFILE_OF_SESSION_SQL: PK seek on s(key=?) + handed_over PK seek, zero SCAN.
+  let p_live = eqp_details(db, station_store::LIVE_PROFILE_OF_SESSION_SQL, [base_codec::json_str("chat:c-0000")])
+  assert_eqp_exact(
+    p_live,
+    [
+      "SEARCH s USING INDEX sqlite_autoindex_sessions_1 (key=?)",
+      "SEARCH h USING COVERING INDEX sqlite_autoindex_handed_over_1 (session=?)",
+    ],
+    [],
+    "LIVE_PROFILE_OF_SESSION_SQL",
+  )
+  let r0 = match db.first(station_store::LIVE_PROFILE_OF_SESSION_SQL, [base_codec::json_str("chat:c-0000")]) { Ok(r) => r; Err(e) => panic(e.message) }
+  let r2 = match db.first(station_store::LIVE_PROFILE_OF_SESSION_SQL, [base_codec::json_str("chat:c-0002")]) { Ok(r) => r; Err(e) => panic(e.message) }
+  let r3 = match db.first(station_store::LIVE_PROFILE_OF_SESSION_SQL, [base_codec::json_str("chat:c-0003")]) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(r0.is_some(), "live session found")
+  debug_assert(r2.is_none(), "archived session excluded")
+  debug_assert(r3.is_none(), "handed_over session excluded")
+
+  // 3. Production LIVE_WITNESSES_ON_PROFILES_SQL: SEARCH s USING COVERING INDEX sessions_live_profile (profile=?), zero SCAN s.
+  let prof_json = "[\"borrowed-a\",\"borrowed-b\",\"borrowed-c\",\"borrowed-empty\"]"
+  let p_wit = eqp_details(db, station_store::LIVE_WITNESSES_ON_PROFILES_SQL, [base_codec::json_str(prof_json)])
+  assert_eqp_exact(
+    p_wit,
+    [
+      "SEARCH s USING INDEX sessions_live_profile (profile=?)",
+      "SEARCH h USING COVERING INDEX sqlite_autoindex_handed_over_1 (session=?)",
+    ],
+    ["SCAN p VIRTUAL TABLE INDEX 1:"],
+    "LIVE_WITNESSES_ON_PROFILES_SQL",
+  )
+  let wrows = match db.all(station_store::LIVE_WITNESSES_ON_PROFILES_SQL, [base_codec::json_str(prof_json)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(wrows.length() == 4, "4 profiles queried")
+  for r in wrows {
+    let prof = text_column(r, "profile")
+    let k = text_column(r, "key")
+    if prof == "borrowed-a" {
+      debug_assert(k == "chat:c-0000", "borrowed-a witness")
+    } else {
+      debug_assert(k == "", "other profiles have no live witness")
+    }
+  }
+
+  // 4. Production LIVE_ON_PROFILE_SQL (used by host_upkeep/src/move_lend.pion): SEARCH sessions USING COVERING INDEX sessions_live_profile (profile=?).
+  let p_on = eqp_details(db, station_store::LIVE_ON_PROFILE_SQL, [base_codec::json_str("borrowed-a"), base_codec::json_int(1)])
+  assert_eqp_exact(
+    p_on,
+    [
+      "SEARCH sessions USING INDEX sessions_live_profile (profile=?)",
+      "SEARCH h USING COVERING INDEX sqlite_autoindex_handed_over_1 (session=?)",
+    ],
+    [],
+    "LIVE_ON_PROFILE_SQL",
+  )
+  let on_a = match db.all(station_store::LIVE_ON_PROFILE_SQL, [base_codec::json_str("borrowed-a"), base_codec::json_int(1)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let on_b = match db.all(station_store::LIVE_ON_PROFILE_SQL, [base_codec::json_str("borrowed-b"), base_codec::json_int(1)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let on_c = match db.all(station_store::LIVE_ON_PROFILE_SQL, [base_codec::json_str("borrowed-c"), base_codec::json_int(1)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(on_a.length() == 1 && text_column(on_a[0], "key") == "chat:c-0000", "live session on borrowed-a")
+  debug_assert(on_b.length() == 0, "no live session on borrowed-b")
+  debug_assert(on_c.length() == 0, "no live session on borrowed-c")
+
+  // 5. Production IN_USE_SESSION_PATHS_SQL: strictly uses partial indexes sessions_live and sessions_running (never bare SCAN sessions).
+  let p_use = eqp_details(db, station_store::IN_USE_SESSION_PATHS_SQL, [])
+  assert_eqp_exact(
+    p_use,
+    [
+      "SCAN sessions USING INDEX sessions_live",
+      "SCAN sessions USING INDEX sessions_running",
+    ],
+    ["SCAN sessions USING INDEX sessions_live", "SCAN sessions USING INDEX sessions_running"],
+    "IN_USE_SESSION_PATHS_SQL",
+    allow_union_temp=true,
+  )
+
+  // 6. BorrowedProfileTracker skips pending-only session changes and deduplicates real dirty keys.
+  let tracker = station_store::BorrowedProfileTracker::new()
+  tracker.note_change("session", "chat:c-0000", true)
+  debug_assert(tracker.dirty_keys().length() == 0, "pending-only session update ignored")
+  tracker.note_change("session", "chat:c-0000", false)
+  tracker.note_change("session", "chat:c-0000", false)
+  tracker.note_change("sessionRemoved", "chat:c-0001", false)
+  tracker.note_change("moved", "chat:c-0002", true)
+  tracker.note_change("other", "chat:c-0003", false)
+  let dk = tracker.dirty_keys()
+  debug_assert(dk.length() == 3 && dk[0] == "chat:c-0000" && dk[1] == "chat:c-0001" && dk[2] == "chat:c-0002", "exact deduplicated dirty_keys")
+
+  db.close()
+}
+
+test "move-db parity: station_store::Store reads back sessions, threads, thread_sessions, and entries" {
+  let store = match station_store::Store::open(":memory:") {
+    Ok(s) => s
+    Err(e) => panic(e.message)
+  }
+  let db = store.db
+  let key = "chat:c-0123456789abcdef0123456789abcdef"
+  let at = 1700000000000.to_int64()
+  let _ = match db.run(
+    "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, ws, title) VALUES (?1, 'chat', 'thread', 'claude', 'cc', '/tmp/ws', 'tok-move-db-test', ?2, ?2, 'ws-home', 'seeded test 0')",
+    [base_codec::json_str(key), sql_db::int64_to_json(at)],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = match db.run(
+    "INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'chat', 'CHAT', '1700000000.000000', 'seeded test 0', 'alice@example.test', 1700000000000)",
+    [],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = match db.run(
+    "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, ?1, 'chat', ?2)",
+    [base_codec::json_str(key), sql_db::int64_to_json(at)],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = match db.run(
+    "INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, 1, '1700000000.0000000', 'person', 'alice@example.test', 'message', 'first message', ?1)",
+    [sql_db::int64_to_json(at + 10.to_int64())],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = match db.run(
+    "INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, 2, '1700000000.0000001', 'person', 'alice@example.test', 'message', 'second message', ?1)",
+    [sql_db::int64_to_json(at + 30.to_int64())],
+  ) { Ok(_) => (); Err(e) => panic(e.message) }
+
+  let sess = match store.get_session(key) {
+    Ok(Some(s)) => s
+    Ok(None) => panic("session missing")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(sess.connect == "chat", "connect")
+  debug_assert(sess.runtime == "claude", "runtime")
+  debug_assert(sess.profile == "cc", "profile")
+  debug_assert(match sess.ws { Some(w) => w == "ws-home"; None => false }, "ws")
+  debug_assert(match sess.title { Some(t) => t == "seeded test 0"; None => false }, "title")
+
+  let thr = match store.get_thread(1.to_int64()) {
+    Ok(Some(t)) => t
+    Ok(None) => panic("thread missing")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(thr.surface == "chat", "surface")
+  debug_assert(match thr.title { Some(t) => t == "seeded test 0"; None => false }, "thread title")
+  debug_assert(match thr.created_by { Some(c) => c == "alice@example.test"; None => false }, "created_by")
+
+  let entries = match db.all("SELECT n, text, author_kind, author FROM entries WHERE thread = 1 ORDER BY n", []) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  debug_assert(entries.length() == 2, "2 entries")
+  debug_assert(text_column(entries[0], "text") == "first message", "entry 1 text")
+  debug_assert(text_column(entries[1], "text") == "second message", "entry 2 text")
+
+  db.close()
+}

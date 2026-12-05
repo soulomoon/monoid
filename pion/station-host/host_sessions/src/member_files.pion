@@ -1,0 +1,466 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "http"
+import "sql_db"
+import "station_sys"
+
+// Member door session attachment reads (`GET /sessions/:key/files` and `GET /sessions/:key/parts`,
+// 1:1 with station/src/api/routes/sessions.ts:34-196) and member upload staging (`POST /uploads?name=`,
+// `POST /uploads/parts?id=&name=&size=&offset=(&sha256=)`).
+// Hot disk I/O runs on `WaitPool` threads via FD-anchored `O_NOFOLLOW` + `fstat` (`file_open_ro_under_nofollow`),
+// and archived workspace fallback extracts `<room>/workspace.tar.zst` asynchronously under `<room>/archive.lock`
+// via `owner.tar_waiters` and offloads reading/unlinking/unlocking to `WaitPool`, never blocking the sessions actor.
+
+let SESSION_FILE_MAX_PART : Int64 = 8388608L
+let SESSION_FILE_CACHE_CONTROL : String = "private, max-age=3600"
+
+enum SessionFileKind {
+  Whole
+  Part(Int64, Int64, Bool)
+}
+
+struct MemberSessionFile {
+  uploads_dir : String
+  base : String
+  kind : SessionFileKind
+  ask : FileAsk
+}
+
+struct MemberArchiveRead {
+  room : String
+  out_name : String
+  out_path : String
+  base : String
+  kind : SessionFileKind
+  lock_h : station_sys::FlockHandle
+  ask : FileAsk
+}
+
+struct MemberUpload {
+  data : String
+  name : String
+  ask : host_mesh::MemberAsk
+}
+
+struct MemberUploadPart {
+  data : String
+  book : UploadPartsBook
+  q : UploadPartAsk
+  ask : host_mesh::MemberAsk
+}
+
+// Strict basename check for `<workspace>/uploads/<base>`: rejects empty, `.`, `..`, path separators, and NUL.
+fn sanitize_session_upload_name(raw : String) -> Option[String] {
+  if raw == "" || raw == "." || raw == ".." { return None }
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    if c == 0 || c == 47 || c == 92 { return None }
+  }
+  Some(raw)
+}
+
+// MIME type by ASCII-lowercased extension (station/src/read/sessions.ts `mime` + `application/zip`).
+// Names with no dot, or only a leading dot (`.png`), fall back to `application/octet-stream`.
+fn session_file_mime(name : String) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 46 { dot = i }
+  }
+  if dot <= 0 || dot + 1 >= name.length() { return "application/octet-stream" }
+  match http::ascii_lower(name.slice(dot + 1, name.length())) {
+    "png" => "image/png"
+    "jpg" | "jpeg" => "image/jpeg"
+    "gif" => "image/gif"
+    "webp" => "image/webp"
+    "svg" => "image/svg+xml"
+    "pdf" => "application/pdf"
+    "txt" => "text/plain; charset=utf-8"
+    "md" => "text/markdown; charset=utf-8"
+    "json" => "application/json"
+    "zip" => "application/zip"
+    _ => "application/octet-stream"
+  }
+}
+
+// Strict non-negative safe integer (`/^[0-9]+$/`, <= JS MAX_SAFE_INTEGER).
+fn parse_strict_nonneg_i64(s : String) -> Option[Int64] {
+  if s.length() == 0 { return None }
+  let max_safe : Int64 = 9007199254740991L
+  let mut acc : Int64 = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    let d = (c - 48).to_int64()
+    if acc > (max_safe - d) / 10L { return None }
+    acc = acc * 10L + d
+  }
+  Some(acc)
+}
+
+fn parse_parts_range(params : Map[String, String]) -> Option[(Int64, Int64)] {
+  let offset = match params.get("offset") {
+    None => 0L
+    Some(s) => parse_strict_nonneg_i64(s)?
+  }
+  let length = match params.get("length") {
+    None => SESSION_FILE_MAX_PART
+    Some(s) => parse_strict_nonneg_i64(s)?
+  }
+  if length > SESSION_FILE_MAX_PART { return None }
+  Some((offset, length))
+}
+
+fn session_file_headers(base : String, kind : SessionFileKind, total : Int64) -> Array[(String, String)] {
+  let hdrs : Array[(String, String)] = [
+    ("content-type", session_file_mime(base)),
+    ("cache-control", SESSION_FILE_CACHE_CONTROL),
+  ]
+  match kind {
+    Whole => ()
+    Part(_, _, preview_fallback) => {
+      hdrs.push(("stillfail-total", total.to_string()))
+      if preview_fallback { hdrs.push(("stillfail-preview", "0")) }
+    }
+  }
+  hdrs
+}
+
+fn read_ro_slice(ro : station_sys::ReadOnlyFile, offset : Int64, want : Int64) -> Result[Bytes, Int] {
+  if want <= 0L { return Ok(Bytes::new(0)) }
+  let chunks : Array[Bytes] = []
+  let mut off = offset
+  let mut rem = want
+  let mut got = 0L
+  while rem > 0L {
+    let step = if rem > 65536L { 65536L } else { rem }
+    match ro.pread(off, step) {
+      Ok(c) => {
+        if c.length() == 0 { break }
+        let n = c.length().to_int64()
+        chunks.push(c)
+        off = off + n
+        rem = rem - n
+        got = got + n
+      }
+      Err(rc) => return Err(rc)
+    }
+  }
+  if chunks.length() == 0 { return Ok(Bytes::new(0)) }
+  if chunks.length() == 1 { return Ok(chunks[0]) }
+  let out = Bytes::new(got.to_int())
+  let mut pos = 0
+  for i in 0..<chunks.length() {
+    let c = chunks[i]
+    for j in 0..<c.length() { out[pos + j] = c[j] }
+    pos = pos + c.length()
+  }
+  Ok(out)
+}
+
+// Reads an open FD-verified regular file for `/files` or `/parts` and closes `ro`.
+fn read_session_ro_file(
+  ro : station_sys::ReadOnlyFile,
+  base : String,
+  kind : SessionFileKind,
+) -> (Int, Array[(String, String)], String) {
+  let total = ro.size
+  match kind {
+    Whole => {
+      let cap = MAX_UPLOAD.to_int64()
+      if total > cap {
+        let _ = ro.close()
+        return (413, [("content-type", "application/json")], "{\"error\":\"file too large; use /parts\"}")
+      }
+      let res = read_ro_slice(ro, 0L, total)
+      let _ = ro.close()
+      match res {
+        Ok(b) => (200, session_file_headers(base, kind, total), b.to_string())
+        Err(_) => (500, [("content-type", "application/json")], "{\"error\":\"failed to read file\"}")
+      }
+    }
+    Part(offset, length, _) => {
+      let want = if offset >= total || length <= 0L {
+        0L
+      } else {
+        let avail = total - offset
+        if length < avail { length } else { avail }
+      }
+      let res = read_ro_slice(ro, offset, want)
+      let _ = ro.close()
+      match res {
+        Ok(b) => (200, session_file_headers(base, kind, total), b.to_string())
+        Err(_) => (500, [("content-type", "application/json")], "{\"error\":\"failed to read file\"}")
+      }
+    }
+  }
+}
+
+// Synchronous helper (also used directly by unit tests): opens `file_rel` under `dir` with `O_NOFOLLOW` + `fstat`,
+// deriving MIME type from `mime_name` (which differs from `file_rel` for extracted archive temp files).
+fn read_session_upload_disk(
+  dir : String,
+  file_rel : String,
+  mime_name : String,
+  kind : SessionFileKind,
+) -> (Int, Array[(String, String)], String) {
+  match station_sys::file_open_ro_under_nofollow(dir, file_rel) {
+    Ok(ro) => read_session_ro_file(ro, mime_name, kind)
+    Err(_) => (404, [("content-type", "application/json")], "{\"error\":\"station.files.notFound\"}")
+  }
+}
+
+fn MemberSessionFile::run(self : MemberSessionFile) -> Unit {
+  let (status, hdrs, body) = read_session_upload_disk(self.uploads_dir, self.base, self.base, self.kind)
+  self.ask.answer_headers(status, hdrs, body)
+}
+
+fn MemberArchiveRead::run(self : MemberArchiveRead) -> Unit {
+  let (status, hdrs, body) = read_session_upload_disk(self.room, self.out_name, self.base, self.kind)
+  let _ = station_sys::unlink(self.out_path)
+  let _ = self.lock_h.unlock()
+  self.ask.answer_headers(status, hdrs, body)
+}
+
+fn MemberUpload::run(self : MemberUpload) -> Unit {
+  let r = save_upload(self.data, self.name, self.ask.body, host_shim::wall_ms())
+  if r.status == 200 {
+    self.ask.answer(200, "application/json", r.body)
+  } else {
+    let err_json = base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(r.body))]))
+    self.ask.answer(r.status, "application/json", err_json)
+  }
+}
+
+fn MemberUploadPart::run(self : MemberUploadPart) -> Unit {
+  let r = self.book.save_part(self.data, self.q, self.ask.body, host_shim::wall_ms())
+  if r.status == 200 {
+    self.ask.answer(200, "application/json", r.body)
+  } else {
+    let err_json = base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(r.body))]))
+    self.ask.answer(r.status, "application/json", err_json)
+  }
+}
+
+fn start_member_tar_file_with_lock(
+  owner : TurnOwner,
+  pool : WaitPool,
+  lock_h : station_sys::FlockHandle,
+  room : String,
+  base : String,
+  kind : SessionFileKind,
+  ask : FileAsk,
+) -> Unit {
+  let archive = room + "/workspace.tar.zst"
+  if station_sys::stat_raw(archive).is_none() {
+    let _ = lock_h.unlock()
+    ask.answer(404, "application/json", "{\"error\":\"station.files.notFound\"}")
+    return
+  }
+  let id = owner.next_tar_id
+  owner.next_tar_id = id + 1L
+  let tag = station_sys::random_hex(8).unwrap_or(id.to_string())
+  let out_name = "workspace.tar.zst.reading-" + tag
+  let out_path = room + "/" + out_name
+  let on_done = fn(r : Result[String, String]) -> Unit {
+    match r {
+      Ok(_) => ()
+      Err(e) => {
+        let msg = base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))
+        ask.answer(503, "application/json", msg)
+      }
+    }
+  }
+  owner.tar_waiters.set(id, TarInflight::{
+    reply: Some(on_done),
+    on_shell_done: fn(d : host_shim::ShellDone, reply_opt : Option[(Result[String, String]) -> Unit]) -> Unit {
+      match reply_opt {
+        Some(_) => {
+          if d.error != "" {
+            let _ = station_sys::unlink(out_path)
+            let _ = lock_h.unlock()
+            ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(d.error))])))
+            return
+          }
+          let found = match base_codec::json_parse(d.json) {
+            Ok(j) => match base_codec::json_get(j, "found") { Some(Bool(true)) => true; _ => false }
+            Err(_) => false
+          }
+          if !found {
+            let _ = station_sys::unlink(out_path)
+            let _ = lock_h.unlock()
+            ask.answer(404, "application/json", "{\"error\":\"station.files.notFound\"}")
+            return
+          }
+          let job = ArchiveReadAsked(MemberArchiveRead::{
+            room: room,
+            out_name: out_name,
+            out_path: out_path,
+            base: base,
+            kind: kind,
+            lock_h: lock_h,
+            ask: ask,
+          })
+          if !pool.submit(job) {
+            let _ = station_sys::unlink(out_path)
+            let _ = lock_h.unlock()
+            ask.answer(503, "application/json", "{\"error\":\"the station is busy; try again shortly\"}")
+          }
+        }
+        None => {
+          let _ = station_sys::unlink(out_path)
+          let _ = lock_h.unlock()
+        }
+      }
+    },
+  })
+  let args = base_codec::json_stringify(base_codec::json_obj([
+    ("path", base_codec::json_str(archive)),
+    ("wanted", base_codec::json_arr([base_codec::json_str("uploads"), base_codec::json_str(base)])),
+    ("out", base_codec::json_str(out_path)),
+  ]))
+  host_shim::shell_call(id, "tar.file", args, None)
+}
+
+fn read_member_archived_file_async(
+  w : World,
+  s : Scope,
+  owner : TurnOwner,
+  pool : WaitPool,
+  room : String,
+  base : String,
+  kind : SessionFileKind,
+  ask : FileAsk,
+) -> Unit {
+  let lock_path = room + "/archive.lock"
+  match station_sys::flock_try_nofollow(lock_path, true) {
+    Acquired(fh) => { start_member_tar_file_with_lock(owner, pool, fh, room, base, kind, ask); return }
+    Error | Missing => { ask.answer(500, "application/json", "{\"error\":\"failed to lock archive\"}"); return }
+    Busy => ()
+  }
+  let req_id = owner.next_tar_id
+  owner.next_tar_id = req_id + 1L
+  owner.tar_lock_waiters.set(req_id, fn(res : Result[station_sys::FlockHandle, String]) -> Unit {
+    match res {
+      Ok(fh) => start_member_tar_file_with_lock(owner, pool, fh, room, base, kind, ask)
+      Err(e) => ask.answer(503, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    }
+  })
+  let stop = owner.stop
+  let box = owner.box
+  spawn(s, fn() -> Unit {
+    let deadline = clock_now_ms(w) + 30000L
+    let mut result : Result[station_sys::FlockHandle, String] = Err("station stopping")
+    while !host_runtime::cancelled(stop) {
+      match station_sys::flock_try_nofollow(lock_path, true) {
+        Acquired(fh) => { result = Ok(fh); break }
+        Error | Missing => { result = Err("failed to lock archive"); break }
+        Busy => ()
+      }
+      if clock_now_ms(w) >= deadline {
+        result = Err("archive lock timed out")
+        break
+      }
+      sleep_watch_ms(w, stop, 25)
+    }
+    if !box.send(Request::TarLockAcquired(req_id, result)) {
+      match result { Ok(fh) => { let _ = fh.unlock() }; Err(_) => () }
+    } else {
+      wake()
+    }
+  })
+}
+
+// Dispatches `POST /uploads`, `POST /uploads/parts`, `GET /sessions/:key/files`, and `GET /sessions/:key/parts`
+// on the member door. Returns `None` if `path`/`method` does not match; `Some(Some(r))` for immediate replies;
+// `Some(None)` when offloaded.
+fn session_files_route(
+  w : World,
+  s : Scope,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  pool : WaitPool,
+  ask : host_mesh::MemberAsk,
+  path : String,
+  query : String,
+) -> Option[Option[host_http::Reply]] {
+  if ask.method == "POST" && path == "/uploads" {
+    let params = http::query_params(query)
+    let name = params.get("name").unwrap_or("file")
+    let job = UploadAsked(MemberUpload::{ data: owner.data, name: name, ask: ask })
+    return Some(if pool.submit(job) { None } else { Some(said(503, "the station is busy; try again shortly")) })
+  }
+  if ask.method == "POST" && path == "/uploads/parts" {
+    let params = http::query_params(query)
+    let q = UploadPartAsk::{
+      id: params.get("id").unwrap_or(""),
+      name: params.get("name").unwrap_or("file"),
+      size: match params.get("size") { Some(v) => parse_strict_nonneg_i64(v).unwrap_or(-1L); None => -1L },
+      offset: match params.get("offset") { Some(v) => parse_strict_nonneg_i64(v).unwrap_or(-1L); None => -1L },
+      sha256: params.get("sha256"),
+    }
+    let job = UploadPartAsked(MemberUploadPart::{ data: owner.data, book: pool.upload_parts, q: q, ask: ask })
+    return Some(if pool.submit(job) { None } else { Some(said(503, "the station is busy; try again shortly")) })
+  }
+  if ask.method != "GET" { return None }
+  let parts = path.split("/")
+  if parts.length() != 4 || parts[1] != "sessions" || parts[2] == "" { return None }
+  let action = parts[3]
+  if action != "files" && action != "parts" { return None }
+  Some(session_file_read(w, s, db, owner, pool, FileAsk::Member(ask), http::url_decode(parts[2].replace("+", "%2B")), action, query))
+}
+
+// `GET /sessions/:key/files` or `/parts` (api/routes/sessions.ts, the station's own door's and a member's alike):
+// read on the wait pool from the chat's uploads, else from its archived `workspace.tar.zst`; Some: answered at once.
+fn session_file_read(
+  w : World,
+  s : Scope,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  pool : WaitPool,
+  ask : FileAsk,
+  key : String,
+  action : String,
+  query : String,
+) -> Option[host_http::Reply] {
+  let params = http::query_params(query)
+  let kind = if action == "parts" {
+    match parse_parts_range(params) {
+      Some((offset, length)) => SessionFileKind::Part(offset, length, params.get("thumb") == Some("2"))
+      None => return Some(said(400, "invalid offset or length"))
+    }
+  } else {
+    SessionFileKind::Whole
+  }
+  let base = match sanitize_session_upload_name(params.get("name").unwrap_or("")) {
+    Some(b) => b
+    None => return Some(said(404, "station.files.notFound"))
+  }
+  let workspace = match db.first("SELECT workspace FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => text_column(r, "workspace").trim()
+    _ => ""
+  }
+  if workspace == "" { return Some(said(404, "unknown session " + key)) }
+  // Hot path: if `<workspace>/uploads` is valid and has an entry named `base` (regular file, symlink, or dir),
+  // offload to `WaitPool` where `file_open_ro_under_nofollow` enforces `O_NOFOLLOW` + `fstat` regular-file check.
+  // Never fall back to archive when a symlink/dir entry exists in hot `uploads/`.
+  match uploads_of(owner.data, workspace) {
+    Some(up_real) => {
+      if station_sys::lstat_raw(up_real + "/" + base).is_some() {
+        let job = SessionFileAsked(MemberSessionFile::{ uploads_dir: up_real, base: base, kind: kind, ask: ask })
+        return if pool.submit(job) { None } else { Some(said(503, "the station is busy; try again shortly")) }
+      }
+    }
+    None => ()
+  }
+  // Archived workspace fallback: verified `<data>/sessions/<connect>/<session>/workspace` with `<room>/workspace.tar.zst`.
+  match comma_session_room_of(owner.data, workspace) {
+    Some(room) if station_sys::stat_raw(room + "/workspace.tar.zst").is_some() => {
+      read_member_archived_file_async(w, s, owner, pool, room, base, kind, ask)
+      None
+    }
+    _ => Some(said(404, "station.files.notFound"))
+  }
+}

@@ -58,6 +58,12 @@ export function ed25519Ok(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array): bo
   return once("Ed25519", pub, sig, msg, () => hostCheck?.("Ed25519", pub, sig, msg) ?? ed25519.verify(sig, msg, pub));
 }
 
+/// Strict RFC 8032 Ed25519 verification (`zip215: false`, rejecting non-canonical encodings and small-order keys),
+/// matching Node's `node:crypto`, Pion's verifier, and native libcrux across all platforms.
+export function ed25519StrictOk(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array): boolean {
+  return once("Ed25519-strict", pub, sig, msg, () => hostCheck?.("Ed25519", pub, sig, msg) ?? ed25519.verify(sig, msg, pub, { zip215: false }));
+}
+
 /// A P-256 signature (`der`: DER-encoded, as WebAuthn gives it; else raw r‖s) over `msg`, hashed as it is checked.
 export function p256Ok(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array, der = false): boolean {
   return once(der ? "ES256-der" : "ES256", pub, sig, msg, () =>

@@ -450,8 +450,8 @@ export class ChatsStore {
   }
 
   /// What a declared read of counts or columns answers (chat-reads.ts), as SQLite gives it.
-  chatCounted<P>(read: ChatRead<P>, p: P): SqlRow[] {
-    return this.#env.sql.all(read.sql, read.params(p));
+  chatCounted<P>(read: ChatRead<P>, p: P, params?: readonly SqlValue[]): SqlRow[] {
+    return this.#env.sql.all(read.sql, params ?? read.params(p));
   }
 
   /// Chat records by their keys (station, id), `archived` or not, in that order (undefined: none): each kept by its key

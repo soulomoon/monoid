@@ -8,6 +8,20 @@ type Entry = { id: number; call: string; params: Map<string, string>; since: num
 /// How long a failure stays where it was asked.
 export const FAILED_SHOWN_MS = 6_000;
 
+const REDACTED_DOING_KEYS = new Set([
+  "password",
+  "masterPassword",
+  "clientSecret",
+  "pin",
+  "value",
+  "privateKey",
+  "twoFactorToken",
+  "newDeviceOtp",
+  "refreshToken",
+  "accessToken",
+  "secret",
+]);
+
 export class Doing {
   #next = 0;
   #list: Entry[] = [];
@@ -20,6 +34,7 @@ export class Doing {
     const plain = new Map<string, string>();
     if (params !== null && typeof params === "object" && !Array.isArray(params)) {
       for (const [k, v] of Object.entries(params)) {
+        if (REDACTED_DOING_KEYS.has(k)) continue;
         const w = words(v);
         if (w !== null) plain.set(k, w);
       }

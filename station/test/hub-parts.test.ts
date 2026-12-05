@@ -667,32 +667,34 @@ test("a Claude transcript is looked for in the project of its session's working 
     const places = sessionPlaces({ cwd: null, workspace });
     assert.deepEqual(await transcriptPaths("claude", dir, [], ["now"], places), { paths: [join(shared, here, "now.jsonl")], current: true });
     assert.deepEqual(listed, [], "found where it works: nothing listed");
-    // One that ran elsewhere: found by listing the projects, then where it was found.
+    // One that ran elsewhere: found by indexing the projects once, then served from cache without further listing.
     assert.deepEqual((await transcriptPaths("claude", dir, [], ["before", "now"], places)).paths, [join(shared, "-old-place", "before.jsonl"), join(shared, here, "now.jsonl")]);
-    assert.equal(listed.length, 1);
+    assert.equal(listed.filter((p) => p === shared).length, 1);
+    const afterBefore = listed.length;
     assert.equal((await transcriptPaths("claude", dir, [], ["before", "now"], places)).paths.length, 2);
-    assert.equal(listed.length, 1, "where it was found");
+    assert.equal(listed.length, afterBefore, "where it was found");
     // Moved to another directory: there first, its workspace's still.
     const both = sessionPlaces({ cwd: moved, workspace });
     assert.deepEqual(both, [moved, workspace]);
     assert.deepEqual((await transcriptPaths("claude", dir, [], ["now", "since"], both)).paths, [join(shared, here, "now.jsonl"), join(shared, there, "since.jsonl")]);
-    assert.equal(listed.length, 1);
-    // No places said: every project's looked in, as before.
+    assert.equal(listed.length, afterBefore);
+    // No places said: hits the project index built on the first scan without re-listing.
     assert.deepEqual((await transcriptPaths("claude", dir, [], ["since"])).paths, [join(shared, there, "since.jsonl")]);
-    assert.equal(listed.length, 2);
+    assert.equal(listed.length, afterBefore);
     // Asked by the live view (the station's main thread): in its places alone, nothing listed (on a station each new chat's
     // look through every project held every device 22 s and 45 s, 2026-11-02); one that ran elsewhere is not found so.
     assert.deepEqual(await transcriptPaths("claude", dir, [], ["fresh"], places, { anywhere: false }), { paths: [], current: false });
     assert.deepEqual((await transcriptPaths("claude", dir, [], ["gone-before"], places, { anywhere: false })).paths, []);
-    assert.equal(listed.length, 2, "nothing listed");
-    // A new session's, not written yet: the projects listed once, not at each read; once written, where it works.
+    assert.equal(listed.length, afterBefore, "nothing listed");
+    // A new session's, not written yet: checked once, not at each read; once written, found where it works.
     assert.deepEqual(await transcriptPaths("claude", dir, [], ["fresh"], places), { paths: [], current: false });
-    assert.equal(listed.length, 3);
+    const afterFresh = listed.length;
+    assert.ok(afterFresh > afterBefore);
     assert.deepEqual(await transcriptPaths("claude", dir, [], ["fresh"], places), { paths: [], current: false });
-    assert.equal(listed.length, 3, "not listed again");
+    assert.equal(listed.length, afterFresh, "not listed again");
     writeFileSync(join(shared, here, "fresh.jsonl"), line("fresh", "m3"));
     assert.deepEqual(await transcriptPaths("claude", dir, [], ["fresh"], places), { paths: [join(shared, here, "fresh.jsonl")], current: true });
-    assert.equal(listed.length, 3);
+    assert.equal(listed.length, afterFresh);
   } finally {
     promises.readdir = real;
     syncBuiltinESMExports();

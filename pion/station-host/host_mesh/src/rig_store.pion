@@ -1,0 +1,551 @@
+// Rig roster projection, pending-lock / full-pending CloudStore persistence, and workspace-lock
+// `rig.added` verification executed serially on `Plane`'s authoritative `CloudStore`.
+
+import "base_codec"
+import "form"
+import "lock"
+import "sql_db"
+import "station_cloud"
+import "station_common"
+import "station_rig"
+import "station_rules_bridge"
+
+fn read_persisted_rig_add(store : station_cloud::CloudStore, ws : String, rig : String) -> Result[Option[form::Json], String] {
+  let db_path = store.data + store.sep + "stillfail.db"
+  if !(store.fs.exists)(db_path) { return Ok(None) }
+  let db = match sql_db::Db::attach(db_path, 250) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let _ = db.exec("PRAGMA query_only = ON")
+  let res = match db.first("SELECT body FROM rig_adds WHERE ws = ?1 AND rig = ?2 LIMIT 1", [base_codec::json_str(ws), base_codec::json_str(rig)]) {
+    Ok(Some(row)) => match sql_db::row_val(row, "body") {
+      Str(raw) if raw != "" => match form::parse_json(raw) {
+        Ok(v) => Ok(Some(v))
+        Err(_) => Ok(None)
+      }
+      _ => Ok(None)
+    }
+    Ok(None) => Ok(None)
+    Err(e) => if e.message.contains("no such table") { Ok(None) } else { Err(e.message) }
+  }
+  let _ = db.close()
+  res
+}
+
+fn read_persisted_rig_add_pin(store : station_cloud::CloudStore, ws : String, rig : String) -> Option[String] {
+  let db_path = store.data + store.sep + "stillfail.db"
+  if !(store.fs.exists)(db_path) { return None }
+  let db = match sql_db::Db::attach(db_path, 250) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let _ = db.exec("PRAGMA query_only = ON")
+  let res = match db.first("SELECT pin FROM rig_adds WHERE ws = ?1 AND rig = ?2 LIMIT 1", [base_codec::json_str(ws), base_codec::json_str(rig)]) {
+    Ok(Some(row)) => match sql_db::row_val(row, "pin") {
+      Str(raw) if raw != "" => Some(raw)
+      _ => None
+    }
+    _ => None
+  }
+  let _ = db.close()
+  res
+}
+
+fn write_persisted_rig_add(
+  store : station_cloud::CloudStore,
+  ws : String,
+  rig : String,
+  rig_owner : String,
+  body : form::Json,
+  pin_opt : Option[form::Json],
+) -> Result[Unit, String] {
+  let db_path = store.data + store.sep + "stillfail.db"
+  let db = match sql_db::Db::attach(db_path, 250) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let ddl = "CREATE TABLE IF NOT EXISTS rig_adds (ws TEXT NOT NULL, rig TEXT NOT NULL, body TEXT NOT NULL, pin TEXT, PRIMARY KEY (ws, rig))"
+  let res = match db.exec(ddl) {
+    Err(e) => Err(e.message)
+    Ok(_) => {
+      // Forward-only migration for DBs created before `pin` was stored alongside `body` (1:1 with Node `adds.ts:58`).
+      let _ = db.exec("ALTER TABLE rig_adds ADD COLUMN pin TEXT")
+      let pin_val = match pin_opt {
+        Some(p) => match station_rig::parse_signed_add(p) {
+          Some(sa) if sa.body.ws == ws && sa.body.rig == rig && sa.body.sub == rig_owner =>
+          base_codec::json_str(form::json_stringify(p))
+          _ => base_codec::json_null()
+        }
+        None => base_codec::json_null()
+      }
+      match db.run(
+        "INSERT INTO rig_adds (ws, rig, body, pin) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ws, rig) DO UPDATE SET body = excluded.body, pin = COALESCE(excluded.pin, rig_adds.pin)",
+        [base_codec::json_str(ws), base_codec::json_str(rig), base_codec::json_str(form::json_stringify(body)), pin_val],
+      ) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.message)
+      }
+    }
+  }
+  let _ = db.close()
+  res
+}
+
+fn make_mesh_rig_adds(
+  store : station_cloud::CloudStore,
+  now_secs : Int64,
+  writable : Bool = false,
+  rig_owner : String = "",
+  pin_opt : Option[form::Json] = None,
+) -> station_rig::RigAdds {
+  station_rig::RigAdds::new(station_rig::RigAddsDeps::{
+    lock_for: fn(ws : String) -> Option[(lock::LockState, Option[String])] {
+      let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+      match store.locked(now_secs.to_double(), ws=ws_opt) {
+        Some(eff) => match eff.state {
+          Some(ls) => Some((ls, eff.word))
+          None => None
+        }
+        None => None
+      }
+    },
+    person_chain: fn(genesis : String) -> Option[Array[form::Json]] {
+      store.person_chain_by_genesis(genesis)
+    },
+    now_secs: fn() -> Int64 { now_secs },
+    on_changed: fn() -> Unit {},
+    crypto: station_rig::default_rig_crypto(),
+    get_persisted: Some(fn(ws : String, rig : String) -> Result[Option[form::Json], String] {
+      read_persisted_rig_add(store, ws, rig)
+    }),
+    put_persisted: if writable {
+      Some(fn(ws : String, rig : String, body : form::Json) -> Result[Unit, String] {
+        write_persisted_rig_add(store, ws, rig, rig_owner, body, pin_opt)
+      })
+    } else {
+      None
+    },
+  })
+}
+
+pub fn take_rig_add_in_store(
+  store : station_cloud::CloudStore,
+  ws : String,
+  rig_id : String,
+  rig_owner : String,
+  signed_json_str : String,
+  pin_json_opt : Option[String],
+  now_secs : Int64,
+) -> Result[Option[String], (Int, String)] {
+  let signed_json = match form::parse_json(signed_json_str) {
+    Ok(v) => v
+    Err(_) => return Err((422, "not a rig's add"))
+  }
+  let pin_parsed : Option[form::Json] = match pin_json_opt {
+    Some(ps) if ps != "" => match form::parse_json(ps) {
+      Ok(pv) => Some(pv)
+      Err(_) => None
+    }
+    _ => None
+  }
+  let adds = make_mesh_rig_adds(store, now_secs, writable=true, rig_owner=rig_owner, pin_opt=pin_parsed)
+  match adds.take_result(ws, rig_id, rig_owner, signed_json) {
+    Ok(()) => Ok(read_persisted_rig_add_pin(store, ws, rig_id))
+    Err(station_rig::RigAddTakeError::Validation(w)) => Err((422, w))
+    Err(station_rig::RigAddTakeError::Persist(e)) => Err((500, e))
+  }
+}
+
+/// Returns `(admitted_rigs, waiting_rigs)` for workspace `ws` on a full station.
+/// Unlocked workspaces admit all listed rigs; locked workspaces admit only rigs verified by
+/// `station_rig::RigAdds::holds` (including persisted `rig_adds` rows in `stillfail.db`).
+fn rigs_info_of(store : station_cloud::CloudStore, ws : String, secs : Int64) -> (Array[station_cloud::Rig], Array[station_cloud::Rig]) {
+  let self_id = match store.state { Some(s) => s.station; None => return ([], []) }
+  for m in store.memberships(secs.to_double()) {
+    if m.workspace != ws { continue }
+    if m.rig.is_some() || waiting_for_lock(store, ws, secs) || (m.locked && store.chain(ws=Some(ws)).is_none()) {
+      return ([], [])
+    }
+    let eff_lock = store.locked(secs.to_double(), ws=if m.home { None } else { Some(ws) })
+    let admitted : Array[station_cloud::Rig] = []
+    let waiting : Array[station_cloud::Rig] = []
+    match m.rigs {
+      Some(rs) => {
+        let adds_opt = match eff_lock {
+          Some(_) => Some(make_mesh_rig_adds(store, secs))
+          None => None
+        }
+        for r in rs {
+          if r.id == "" || r.id == self_id { continue }
+          let is_admitted = match (eff_lock, adds_opt) {
+            (None, _) => true
+            (Some(eff), Some(adds)) => match eff.state {
+              Some(ls) => adds.holds(ws, r.id, r.owner, lock_override=Some((ls, eff.word)))
+              None => false
+            }
+            _ => false
+          }
+          if is_admitted { admitted.push(r) } else { waiting.push(r) }
+        }
+      }
+      None => ()
+    }
+    return (admitted, waiting)
+  }
+  ([], [])
+}
+
+fn collect_rig_ips_into(out : Map[String, Array[String]], rigs_val : Option[base_codec::Json]) -> Unit {
+  match rigs_val {
+    Some(Arr(items)) => {
+      for item in items {
+        let id = station_common::json_str_field(item, "id").unwrap_or("")
+        if id == "" { continue }
+        match base_codec::json_get(item, "ips") {
+          Some(Arr(ips)) => {
+            let list : Array[String] = []
+            for ip in ips {
+              match ip { Str(s) if s != "" => list.push(s); _ => () }
+            }
+            if list.length() > 0 { out.set(id, list) }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn update_rig_ips_from_json(out : Map[String, Array[String]], doc : base_codec::Json) -> Unit {
+  collect_rig_ips_into(out, base_codec::json_get(doc, "rigs"))
+  match base_codec::json_get(doc, "joined") {
+    Some(Arr(items)) => { for item in items { collect_rig_ips_into(out, base_codec::json_get(item, "rigs")) } }
+    _ => ()
+  }
+  match base_codec::json_get(doc, "workspaces") {
+    Some(Arr(items)) => { for item in items { collect_rig_ips_into(out, base_codec::json_get(item, "rigs")) } }
+    _ => ()
+  }
+}
+
+fn rig_roster_json(r : station_cloud::Rig) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(r.id)),
+    ("name", base_codec::json_str(r.name)),
+    ("owner", base_codec::json_str(r.owner)),
+    ("owner_email", base_codec::json_str(r.owner_email)),
+    ("owner_name", base_codec::json_str(r.owner_name)),
+  ]
+  match r.version {
+    Some(v) if v != "" => fields.push(("version", base_codec::json_str(v)))
+    _ => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn rig_directory_row(r : station_cloud::Rig, waiting : Bool) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(r.id)),
+    ("name", base_codec::json_str(r.name)),
+    ("mode", base_codec::json_str("tasks")),
+    ("owner", base_codec::json_str(r.owner)),
+  ]
+  if r.owner_email != "" { fields.push(("owner_email", base_codec::json_str(r.owner_email))) }
+  if r.owner_name != "" { fields.push(("owner_name", base_codec::json_str(r.owner_name))) }
+  match r.version {
+    Some(v) if v != "" => fields.push(("version", base_codec::json_str(v)))
+    _ => ()
+  }
+  if waiting { fields.push(("waiting", base_codec::json_bool(true))) }
+  base_codec::json_obj(fields)
+}
+
+fn build_roster_json(store : station_cloud::CloudStore, wanted : Option[String], secs : Int64) -> base_codec::Json {
+  let ws = wanted.unwrap_or(store.home().unwrap_or(""))
+  let stations : Array[base_codec::Json] = []
+  let mut found = ""
+  for m in store.full_memberships(secs.to_double()) {
+    if (ws != "" && m.workspace != ws) || found != "" { continue }
+    found = m.workspace
+    for peer in m.peers {
+      let id = station_common::json_str_field(peer, "id").unwrap_or("")
+      if id != "" {
+        let row : Array[(String, base_codec::Json)] = [
+          ("id", base_codec::json_str(id)),
+          ("name", base_codec::json_str(station_common::json_str_field(peer, "name").unwrap_or(""))),
+        ]
+        // (a task-only station or a rig said as the roster says it: one claims no connect, connects/workspace.ts)
+        match base_codec::json_get(peer, "mode") { Some(Str(m)) if m != "" => row.push(("mode", base_codec::json_str(m))); _ => () }
+        match base_codec::json_get(peer, "rig") { Some(Null) | None => (); Some(r) => row.push(("rig", r)) }
+        stations.push(base_codec::json_obj(row))
+      }
+    }
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("workspace", base_codec::json_str(found)),
+    ("stations", base_codec::json_arr(stations)),
+    ("current", base_codec::json_bool(store.peers_current)),
+  ]
+  if found != "" {
+    let ws_opt : Option[String] = if store.is_home(Some(found)) { None } else { Some(found) }
+    fields.push(("locked", base_codec::json_bool(store.locked(secs.to_double(), ws=ws_opt).is_some())))
+    let (admitted, waiting) = rigs_info_of(store, found, secs)
+    if admitted.length() > 0 {
+      let arr : Array[base_codec::Json] = []
+      for r in admitted { arr.push(rig_roster_json(r)) }
+      fields.push(("rigs", base_codec::json_arr(arr)))
+    }
+    if waiting.length() > 0 {
+      let arr : Array[base_codec::Json] = []
+      for r in waiting { arr.push(rig_roster_json(r)) }
+      fields.push(("rigsWaiting", base_codec::json_arr(arr)))
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+/// 1:1 with `rig_persistence.pion::persist_rig_pending_lock`:
+/// writes `mesh/lock-pending.json` (home) or `mesh/joined/<ws>/lock-pending.json` (joined)
+/// without overwriting an existing pinned lock or pending lock, then reloads `CloudStore`.
+pub fn persist_rig_pending_lock_in_store(store : station_cloud::CloudStore, ws : String, hash : String) -> Result[Unit, String] {
+  let is_home = store.is_home(Some(ws))
+  let ws_opt : Option[String] = if is_home { None } else { Some(ws) }
+  if store.chain(ws=ws_opt) is None && store.pending_lock(ws=ws_opt) is None {
+    let p = if is_home { station_cloud::pending_lock_path(store.data) } else { station_cloud::joined_pending_path(store.data, ws) }
+    let body = base_codec::json_stringify(base_codec::json_obj([("hash", base_codec::json_str(hash))]))
+    (store.fs.write_private_text)(p, body)?
+    let _ = store.reload_lock_if_changed(0.0)
+  }
+  Ok(())
+}
+
+/// rigs/module.ts `POST /mode`: this station to run only tasks in `ws` from now on, asked by `rig`'s person
+/// (`rig_pending[ws]`, which presence's rig listing turns into `rig_due`, then `commit_rig_due`). Refused (409) unless
+/// it is a whole station there; `rig_due` of `ws` dropped, as Node's `cloud.update`.
+pub fn persist_rig_pending_in_store(store : station_cloud::CloudStore, ws : String, rig : station_cloud::RigSelf, at_s : Int64, now_secs : Double) -> Result[Unit, (Int, String)] {
+  let _ = store.reload_state_if_changed()
+  if store.membership(ws, now_secs) is None || store.rig_in(ws) is Some(_) { return Err((409, "this station is not a whole station in this workspace")) }
+  let st = match store.state { Some(st) => st; None => return Err((409, "this station is not a whole station in this workspace")) }
+  let prev = st.rig_pending.get(ws)
+  let prev_due = st.rig_due
+  st.rig_pending.set(ws, station_cloud::RigPendingEntry::{ rig: rig, at: at_s })
+  let due : Array[String] = []
+  for d in prev_due { if d != ws { due.push(d) } }
+  st.rig_due = due
+  match store.save_state() {
+    Ok(_) => Ok(())
+    Err(e) => {
+      match prev { Some(old) => st.rig_pending.set(ws, old); None => { let _ = st.rig_pending.remove(ws) } }
+      st.rig_due = prev_due
+      Err((500, e))
+    }
+  }
+}
+
+// The plane's own: `rig_pending` kept, and those who follow the members and rosters told.
+fn Plane::rig_pending_asked(self : Plane, store : station_cloud::CloudStore, ws : String, rig : station_cloud::RigSelf, at_s : Int64, secs : Int64, reply : Channel[Result[Unit, (Int, String)]]) -> Unit {
+  let res = persist_rig_pending_in_store(store, ws, rig, at_s, secs.to_double())
+  if res.is_ok() { self.members_changed(secs); self.rosters_changed() }
+  let _ = reply.send(res)
+}
+
+pub fn PlaneInbox::persist_rig_pending(self : PlaneInbox, ws : String, rig : station_cloud::RigSelf, at_s : Int64) -> Result[Unit, (Int, String)] {
+  let reply : Channel[Result[Unit, (Int, String)]] = Channel::new(1)
+  let msg = PlaneMessage::PersistRigPending(ws, rig.owner, rig.owner_email, rig.owner_name, rig.person, at_s, reply)
+  if !self.input.send(move msg) { return Err((503, "plane actor stopped")) }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err((503, "plane actor stopped"))
+    Err(_) => Err((504, "persist_rig_pending timed out"))
+  }
+}
+
+/// 1:1 with `rig_persistence.pion::persist_rig_full_pending`:
+/// transactionally records `full_pending[ws] = at_s` in `CloudStore` and saves `cloud.json`.
+pub fn persist_rig_full_pending_in_store(store : station_cloud::CloudStore, ws : String, at_s : Int64) -> Result[Unit, String] {
+  let _ = store.reload_state_if_changed()
+  match store.state {
+    Some(st) => {
+      let prev = st.full_pending.get(ws)
+      st.full_pending.set(ws, at_s)
+      match store.save_state() {
+        Ok(_) => Ok(())
+        Err(e) => {
+          match prev {
+            Some(old_at) => st.full_pending.set(ws, old_at)
+            None => st.full_pending.remove(ws)
+          }
+          Err(e)
+        }
+      }
+    }
+    None => Err("cloud state not loaded")
+  }
+}
+
+/// 1:1 with `rig_persistence.pion::make_rig_verify_add_fn`:
+/// validates an outer `rig.added` proof against the live `CloudStore` workspace lock and `person_chains`.
+pub fn verify_rig_add_in_store(store : station_cloud::CloudStore, ws : String, signed_json_str : String, now_s_i64 : Int64) -> Option[Bool] {
+  if store.removed() { return Some(false) }
+  let signed_json = match form::parse_json(signed_json_str) {
+    Ok(v) => v
+    Err(_) => return Some(false)
+  }
+  let (st_id, rig_owner) = match (store.state, store.rig_in(ws)) {
+    (Some(st), Some(r)) => (st.station, r.owner)
+    _ => return Some(false)
+  }
+  let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+  let eff = match store.locked(now_s_i64.to_double(), ws=ws_opt) {
+    Some(e) => e
+    None => return None
+  }
+  if eff.waiting { return None }
+  let lock_state = match eff.state {
+    Some(ls) => ls
+    None => return None
+  }
+  let person_has_key = fn(genesis : String, sub : String, key_id : String) -> Bool {
+    for i in 0..<store.person_chains.length() {
+      if store.person_chains[i].0 == genesis {
+        match station_rules_bridge::person_fold(store.person_chains[i].1, sub, verify_fn=store.verify_fn) {
+          Ok(pf) => return pf.devices.contains(key_id)
+          Err(_) => return false
+        }
+      }
+    }
+    false
+  }
+  let why = station_rig::add_refusal(signed_json, ws, st_id, rig_owner, lock_state, person_has_key, now_s_i64, station_rig::default_rig_crypto())
+  Some(why is None)
+}
+
+pub fn PlaneInbox::persist_rig_pending_lock(self : PlaneInbox, ws : String, hash : String) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  let msg = PlaneMessage::PersistRigPendingLock(ws, hash, reply)
+  if !self.input.send(move msg) { return Err("plane actor stopped") }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err("plane actor stopped")
+    Err(_) => Err("persist_rig_pending_lock timed out")
+  }
+}
+
+pub fn PlaneInbox::persist_rig_full_pending(self : PlaneInbox, ws : String, at_s : Int64) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  let msg = PlaneMessage::PersistRigFullPending(ws, at_s, reply)
+  if !self.input.send(move msg) { return Err("plane actor stopped") }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err("plane actor stopped")
+    Err(_) => Err("persist_rig_full_pending timed out")
+  }
+}
+
+pub fn PlaneInbox::verify_rig_add(self : PlaneInbox, ws : String, signed_json : String) -> Option[Bool] {
+  let reply : Channel[Option[Bool]] = Channel::new(1)
+  let msg = PlaneMessage::VerifyRigAdd(ws, signed_json, reply)
+  if !self.input.send(move msg) { return Some(false) }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(v)) => v
+    _ => Some(false)
+  }
+}
+
+pub fn PlaneInbox::take_rig_add(
+  self : PlaneInbox,
+  ws : String,
+  rig_id : String,
+  rig_owner : String,
+  signed_json : String,
+  pin_json : Option[String] = None,
+) -> Result[Option[String], (Int, String)] {
+  let reply : Channel[Result[Option[String], (Int, String)]] = Channel::new(1)
+  let msg = PlaneMessage::TakeRigAdd(ws, rig_id, rig_owner, signed_json, pin_json, reply)
+  if !self.input.send(move msg) { return Err((503, "plane actor stopped")) }
+  match reply.recv_timeout(10000L) {
+    Ok(Some(r)) => r
+    Ok(None) => Err((503, "plane actor stopped"))
+    Err(_) => Err((504, "take_rig_add timed out"))
+  }
+}
+
+pub fn PlaneInbox::reload_cloud(self : PlaneInbox) -> Unit {
+  let reply : Channel[Unit] = Channel::new(1)
+  let msg = PlaneMessage::ReloadCloud(reply)
+  if self.input.send(move msg) { let _ = reply.recv_timeout(10000L) }
+}
+
+// Applies only the rig-mode delta for `due_ws` directly on `store` (after reloading any newer disk state)
+// and persists via `CloudStore::save_state()`, preserving all concurrent revocations/memberships.
+// Refuses to commit a whole-station `rig_only` yield if `!rig_only_cleaned` (concurrent membership removal
+// escalated mixed-mode into rig-only before full-station job cleanup ran).
+// Returns `Ok(rig_only)` when saved.
+pub fn commit_rig_due_in_store(store : station_cloud::CloudStore, due_ws : Array[String], rig_only_cleaned : Bool) -> Result[Bool, String] {
+  let _ = store.reload_state_if_changed()
+  let st = match store.state {
+    Some(s) => s
+    None => return Err("cloud state not loaded")
+  }
+  // Pre-check whether applying `due_ws` escalates to whole-station rig-only BEFORE mutating `st`.
+  let home_becomes_rig = st.rig.is_some() || (due_ws.contains(st.workspace) && st.rig_pending.contains(st.workspace))
+  let home_will_be_full = st.workspace != "" && !home_becomes_rig
+  let mut joined_will_have_full = false
+  for j in st.joined {
+    let j_becomes_rig = j.rig.is_some() || (due_ws.contains(j.workspace) && st.rig_pending.contains(j.workspace))
+    if j.workspace != "" && !j_becomes_rig {
+      joined_will_have_full = true
+      break
+    }
+  }
+  let becoming_rig_only = !home_will_be_full && !joined_will_have_full
+  if becoming_rig_only && !rig_only_cleaned {
+    return Err("rig downgrade escalated to rig_only before full-station cleanup")
+  }
+  let mut applied = false
+  for raw_ws in due_ws {
+    let ws = raw_ws.trim()
+    if ws == "" { continue }
+    match st.rig_pending.get(ws) {
+      Some(entry) => {
+        if ws == st.workspace {
+          st.rigs = []
+          st.rig = Some(entry.rig)
+          applied = true
+        } else {
+          let next_joined : Array[station_cloud::Joined] = []
+          for j in st.joined {
+            if j.workspace == ws {
+              next_joined.push(station_cloud::Joined::{ ..j, rigs: None, rig: Some(entry.rig) })
+              applied = true
+            } else {
+              next_joined.push(j)
+            }
+          }
+          st.joined = next_joined
+        }
+        let _ = st.rig_pending.remove(ws)
+      }
+      None => ()
+    }
+  }
+  let next_due : Array[String] = []
+  for d in st.rig_due {
+    if !due_ws.contains(d) { next_due.push(d) }
+  }
+  st.rig_due = next_due
+  if applied || st.rig_due.length() == 0 {
+    store.save_state()?
+  }
+  let home_is_full = st.workspace != "" && st.rig.is_none()
+  let mut joined_has_full = false
+  for j in st.joined {
+    if j.workspace != "" && j.rig.is_none() {
+      joined_has_full = true
+      break
+    }
+  }
+  Ok(!home_is_full && !joined_has_full)
+}

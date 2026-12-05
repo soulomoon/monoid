@@ -343,7 +343,7 @@ export const reply = (to: InboundMessage, ts: string, text: string, over: Partia
 
 /// `workspaces`: those the station is in, its home one first; a session's link names its own.
 /// `askToName`: asked to name an untitled chat as its turn ends (off unless a test looks at it).
-export type Setup = { maxNudges?: number; askToName?: boolean; maxWarmClaude?: number; maxConcurrentTurns?: number; warmMinutes?: number; teamRequireMention?: boolean; link?: boolean; cold?: ColdStorage; clock?: Clock.Clock; place?: { workspace: string; station: string }; workspaces?: string[]; fileStore?: boolean; toolsHeard?: Map<string, number>; projectsOn?: () => boolean; isRig?: (ws: string | null) => boolean };
+export type Setup = { maxNudges?: number; askToName?: boolean; maxWarmClaude?: number; warmMinutes?: number; teamRequireMention?: boolean; link?: boolean; cold?: ColdStorage; clock?: Clock.Clock; place?: { workspace: string; station: string }; workspaces?: string[]; fileStore?: boolean; toolsHeard?: Map<string, number>; projectsOn?: () => boolean; isRig?: (ws: string | null) => boolean };
 
 /// A TestClock for a rig (its hub's, its store's, its sessions'): `adjust(ms)` moves it on, and what was due by then runs.
 /// `asked()` counts the waits begun on it; `begun(n)` resolves once `n` have, each then sleeping on it (an adjust
@@ -408,12 +408,11 @@ export class Rig {
     if (o.maxNudges !== undefined) this.raw.maxNudges = o.maxNudges;
     this.raw.askToName = o.askToName ?? false;
     if (o.maxWarmClaude !== undefined) this.raw.maxWarmClaude = o.maxWarmClaude;
-    if (o.maxConcurrentTurns !== undefined) this.raw.maxConcurrentTurns = o.maxConcurrentTurns;
     if (o.warmMinutes !== undefined) this.raw.warmMinutes = o.warmMinutes;
     // The auto-archive leaves no conversation alone for being among the latest (a test of that sets it).
     this.raw.autoArchiveKeep = 0;
     this.config = hubConfig(this.raw, this.dir);
-    // In a file, as a station's: the sessions' actors read and write it themselves where they run in the MoonBit program
+    // In a file, as a station's: the sessions' actors read and write it themselves where they run in the reader
     // (sessions/mb-actor.ts), which one in memory would keep from them (`fileStore: false`: in memory all the same).
     this.store = Store.open(o.fileStore !== false ? join(this.dir, "stillfail.db") : ":memory:", null, o.clock);
     const chats = new Map<string, ChatSurface>([
@@ -439,7 +438,7 @@ export class Rig {
   toolsHeard: Map<string, number> | undefined;
 
   /// A hub over this rig's store and config (another station's, after a restart: given its own drivers).
-  newHub(o: { chats: (id: string) => ChatSurface | undefined; link?: boolean; cold?: ColdStorage; drivers?: AgentDriver[]; internal?: boolean; mcpUrl?: string; runners?: string[]; endRunner?: (info: RunnerInfo) => Promise<unknown>; toolsHeard?: Map<string, number> }) {
+  newHub(o: { chats: (id: string) => ChatSurface | undefined; link?: boolean; cold?: ColdStorage; drivers?: AgentDriver[]; internal?: boolean; mcpUrl?: string; runners?: string[]; endRunner?: (info: RunnerInfo) => Promise<unknown>; toolsHeard?: Map<string, number>; handedOver?: () => boolean }) {
     const heard = o.toolsHeard ?? this.toolsHeard;
     const hub = new Hub({
       config: () => this.config,
@@ -448,10 +447,12 @@ export class Rig {
       drivers: o.drivers ?? [this.claude, this.codex],
       mcpUrl: o.mcpUrl ?? "http://127.0.0.1:1/mcp",
       ...(heard ? { toolsHeard: (session: string) => heard.get(session) ?? 0 } : {}),
+      ...(o.handedOver ? { handedOver: o.handedOver } : {}),
       ...(this.projectsOn ? { projectsOn: this.projectsOn } : {}),
       ...(this.isRig ? { isRig: this.isRig } : {}),
       internal: o.internal === false ? null : new InternalChat(),
       link: o.link ? (key) => `https://ember.test/o/${this.hub?.wsOf(key) ?? this.place.workspace}/${this.place.station}/${key.replaceAll(":", "%3A")}` : undefined,
+      linkAt: o.link ? (station, ws, key) => `https://ember.test/o/${ws}/${station}/${key.replaceAll(":", "%3A")}` : undefined,
       workspaces: this.workspaces ? () => this.workspaces! : undefined,
       station: () => this.place.station,
       runners: () => o.runners ?? [],

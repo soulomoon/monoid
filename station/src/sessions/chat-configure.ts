@@ -4,9 +4,9 @@
 import { modelSpeed } from "../../../client/core-ts/src/model-speed.ts";
 import { RUNTIME_KINDS, type RuntimeKind } from "../agents/runtime.ts";
 import { Refused } from "../jobs/remote.ts";
-import { tr, stationLang } from "../ops/i18n.ts";
+import { code, coded, type NoticeArg, type NoticeCode } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
-import { STATION_AUTHOR, STILLFAIL_SURFACE, type SessionRow } from "../store/rows.ts";
+import { STATION_AUTHOR, STILLFAIL_SURFACE, type SessionRow, type ThreadRow } from "../store/rows.ts";
 import type { SessionChange } from "./accounts.ts";
 import { type Args, jsString } from "./args.ts";
 import { markNotice } from "./chat.ts";
@@ -14,7 +14,7 @@ import { runs } from "./config.ts";
 import { contextAsked } from "./context-cap.ts";
 import type { Hub } from "./hub.ts";
 import { configure } from "./lifecycle.ts";
-import { given, spokenIn, titleOf } from "../read/views.ts";
+import { given, titleArg } from "../read/views.ts";
 import { elsewhere, fromBefore, linkedSession, named, peersOf, scopeOf, sessionThreadOf, threadIn } from "./others.ts";
 import { classifyChat, hasClassificationArgs, parseClassificationArgs } from "./projects.ts";
 
@@ -91,13 +91,13 @@ function localAncestors(hub: Hub, start: string): Ancestor[] {
 }
 
 /// Posts a non-interrupting station notice in `targetKey`'s latest thread when ownership changes.
-async function sayLeadNotice(hub: Hub, targetKey: string, i18nKey: "station.session.handedToPerson" | "station.session.adoptedByAgent", from: string): Promise<void> {
+async function sayLeadNotice(hub: Hub, targetKey: string, i18nKey: "station.session.handedToPerson" | "station.session.adoptedByAgent", from: NoticeArg): Promise<void> {
   const latest = hub.store.latestThread(targetKey);
   if (!latest) return;
-  const text = tr(stationLang(), i18nKey, { from });
+  const { text, code: notice } = coded(code(i18nKey, { from }));
   try {
     const ts = await hub.chat(latest.connect).post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, markNotice(text), []);
-    hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [] });
+    hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [], notice });
   } catch (error) {
     log.warn("hub", "a lead change was not said in the chat", { session: targetKey, error: (error as Error).message });
   }
@@ -288,20 +288,26 @@ function leaderTitle(hub: Hub, key: string): string | null {
   return (chat ? given(chat.thread) : null) ?? ownTitle(hub.store.getSession(key));
 }
 
-/// A leading chat as a notice names it: as its messages are headed (messages.ts `sender`), never by its session key.
-function leaderName(hub: Hub, key: string): string {
-  const titled = leaderTitle(hub, key);
+/// A leading chat as a notice names it: as its messages are headed (messages.ts `sender`), never by its session key; one
+/// with no title by the station's word for it, as a code (ops/notice-code.ts).
+function leaderName(hub: Hub, key: string): NoticeArg {
+  return leaderNameOf(hub.store.sessionChat(key), hub.store.getSession(key)?.title ?? null);
+}
+
+/// `leaderName` of what it reads: its chat (`Store.sessionChat`) and its session's title. The Pion station names one
+/// the same (whole_mcp_cross_station.pion `lead_name_of`; station/test/notice-bodies.json `leaders`).
+export function leaderNameOf(chat: { thread: ThreadRow; firstText: string | null } | null, sessionTitle: string | null): NoticeArg {
+  const titled = (chat ? given(chat.thread) : null) ?? trimmed(sessionTitle);
   if (titled !== null) return titled;
-  const chat = hub.store.sessionChat(key);
-  return chat ? spokenIn(stationLang(), () => titleOf(chat.thread, chat.firstText, null)) : untitledWord();
+  return chat ? titleArg(chat.thread, chat.firstText, null) : UNTITLED;
 }
 
 /// A leading chat on another station as a notice names it: the title it sent, else as an untitled chat is called.
-function remoteLeaderName(title: string | null): string {
-  return title || untitledWord();
+function remoteLeaderName(title: string | null): NoticeArg {
+  return title || UNTITLED;
 }
 
-const untitledWord = (): string => tr(stationLang(), "station.chat.untitled");
+const UNTITLED: NoticeCode = { key: "station.chat.untitled" };
 
 function parsePeerLead(raw: Json, peer: string): LeadAction | null {
   if (raw === undefined || raw === null) return null;

@@ -3,52 +3,84 @@
 // build makes again is removed from its own directory, and the rest of its workspace and the transcripts its runtime
 // keeps in station storage are packed (archive.ts); they are restored before its runtime starts again, or when it is
 // shown again. The hub calls it (ColdStorage) from the session's queue, so no turn starts halfway through.
-import { access, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { log } from "../ops/log.ts";
+import { treeBytes } from "../ops/storage.ts";
 import { platform } from "../platform/index.ts";
 import { wall } from "../ops/fibers.ts";
 import { realOutside } from "../ops/places.ts";
-import { homesFirst, sessionPlaces } from "../read/transcript.ts";
+import { claudeProject, homesFirst, sessionPlaces } from "../read/transcript.ts";
 import { transcriptPathsSoon } from "../read/transcript-soon.ts";
 import * as archive from "./archive.ts";
 import { runtimeNamed } from "./config.ts";
-import { MEASURE_UP_TO, measureRoom, measuredUpTo, roomOfSoon, safeToRemove, within } from "./footprint.ts";
+import { MEASURE_UP_TO, measureRoom, measuredUpTo, roomOfSoon, safeToRemove, sessionTmpDir, within } from "./footprint.ts";
 import type { PackedProgram } from "./packed-mb.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import type { ColdStorage, Hub } from "./hub.ts";
 import type { Located } from "./live.ts";
 import type { RuntimeKind } from "../agents/runtime.ts";
 import type { SessionRow } from "../store/rows.ts";
+import type { InUseSessionPath } from "../store/store.ts";
 
 /// Links followed off the station's thread, never into a folder macOS protects (a session continued there, a job's
 /// directory: ops/places.ts). Each path is kept for 15 minutes so repeated archive rounds do not follow the same
 /// folders again; one followed already is not followed again by a second asker meanwhile.
 const followed = new Map<string, { at: number; real: string | null }>();
 const following = new Map<string, Promise<string | null>>();
+let followedVersion = 0;
 const FOLLOWED_MS = 15 * 60_000;
-const canonical = (path: string): Promise<string | null> => {
+const canonical = (path: string, followPath: (p: string) => Promise<string | null> = realOutside, now = wall.now()): Promise<string | null> => {
   const kept = followed.get(path);
-  if (kept !== undefined && wall.now() - kept.at < FOLLOWED_MS) return Promise.resolve(kept.real);
+  if (kept !== undefined && now - kept.at < FOLLOWED_MS) return Promise.resolve(kept.real);
   const going = following.get(path);
   if (going) return going;
-  const follow = realOutside(path)
+  const follow = followPath(path)
     .then(
       (real) => {
         followed.delete(path);
-        followed.set(path, { at: wall.now(), real });
+        followed.set(path, { at: now, real });
         if (followed.size > 1024) followed.delete(followed.keys().next().value!);
+        followedVersion++;
         return real;
       },
       // (a link changed as it was followed: not kept, so it is still taken to be in use, and followed again next time)
-      () => null,
+      () => {
+        if (followed.delete(path)) followedVersion++;
+        return null;
+      },
     )
     .finally(() => following.delete(path));
   following.set(path, follow);
   return follow;
 };
+
+/// Records `real` and every ancestor directory boundary in `owners` (value: single owning session key, or `null` when
+/// two or more sessions have paths under that directory), matching `platform.paths.within(real, dir)` on Unix/Windows.
+function markAncestors(real: string, sessionKey: string, owners: Map<string, string | null>): void {
+  const k = platform.paths.key(real);
+  const sep = platform.paths.sep;
+  const add = (p: string) => {
+    const prev = owners.get(p);
+    if (prev === undefined) owners.set(p, sessionKey);
+    else if (prev !== sessionKey) owners.set(p, null);
+  };
+  add(k);
+  let i = k.length;
+  while (i > 0) {
+    const slash = k.lastIndexOf(sep, i - 1);
+    if (slash < 0) break;
+    if (slash === 0) {
+      add(sep);
+      break;
+    }
+    const parent = sep === "\\" && slash === 2 && k[1] === ":" ? k.slice(0, 3) : k.slice(0, slash);
+    add(parent);
+    if (sep === "\\" && parent.length === 3 && parent[1] === ":") break;
+    i = slash;
+  }
+}
 
 /// `path` as last followed, whatever its age (`archiveRoom` is asked again before each piece packed, so it follows
 /// nothing itself: its work follows first, `followInUse`); undefined when it never was, and it is followed in the
@@ -103,6 +135,38 @@ export const BUSY_RETRY_EXPIRY_MARGIN_MS = 30 * 60_000;
 export const LEFT_PACK_AFTER_MS = 30 * 60_000;
 const LEFT_PACKED = new Set(["claude", "codex"]);
 
+/// How long after a session went on from a Claude runtime session that runtime session's own temporary files (its
+/// scratchpad, its background commands' output: `CLAUDE_CODE_TMPDIR`) are let go: its process is long gone, and what the
+/// session goes on with that it still needs is read back well within it.
+export const LEFT_TMP_AFTER_MS = 2 * 3600_000;
+
+/// Where Claude Code kept a runtime session's temporary files: `<base>/claude-<uid>/<project>/<id>`, in the session's
+/// own `tmp/` (agents/runtime.ts `tmpDir`) and, from before that, in the machine's `/tmp`.
+function claudeTmpDirs(workspace: string, project: string, id?: string): string[] {
+  if (platform.os === "windows") return [];
+  const own = `claude-${process.getuid?.() ?? 0}`;
+  return [sessionTmpDir(workspace), "/tmp"].map((base) => (id === undefined ? join(base, own, project) : join(base, own, project, id)));
+}
+/// Where Claude Code kept a session's temporary files in the machine's /tmp before they were in its room (none on Windows,
+/// or for a workspace not laid out as the station's).
+export function legacyClaudeTmp(workspace: string): string | null {
+  const project = basename(workspace) === "workspace" ? claudeProject(workspace) : null;
+  return project === null ? null : (claudeTmpDirs(workspace, project)[1] ?? null);
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/// Where subagent transcript `file` of Claude runtime session `id` (in project directory `parent`) went on, carried to
+/// the runtime session `current` the session goes on with (afresh.ts `carrySubagents`): the same name in its
+/// `subagents/`. Null for any other file. `packLeft` lets the left copy go when it is the start of that one.
+export function carriedOn(parent: string, id: string, current: string | null, file: string): string | null {
+  if (current === null || current === id || dirname(file) !== join(parent, id, "subagents")) return null;
+  return join(parent, current, "subagents", basename(file));
+}
+/// Packed left subagent transcripts restored aside to be checked against where they went on, at most, a `packLeft`.
+export const LEFT_UNPACK_CHECKED_PER_CALL = 4;
+const NOT_CARRIED_MOST = 4096;
+const isFile = (path: string) => lstat(path).then((s) => s.isFile(), () => false);
+
 /// Whether `path`, one of a session's transcript files, is of runtime session `id` (its own file, or a subagent's in
 /// its directory): Claude's `<id>.jsonl` and `<id>/subagents/`, Codex's `rollout-…-<id>.jsonl`.
 const ofRuntimeSession = (path: string, id: string): boolean => path.includes(id);
@@ -112,19 +176,36 @@ export class ColdRooms implements ColdStorage {
   private readonly hub: () => Hub;
   private readonly measure: typeof measureRoom;
   private readonly maxPackWorkspaceBytes: number;
-  private readonly readers: (() => ReaderSelectConfig) | undefined;
+  /// Packed left subagent transcripts found not to be the start of where they went on (`packLeft`), by both paths: not
+  /// restored to be checked against it again while the station runs.
+  private readonly notCarried = new Set<string>();
   private readonly packed: PackedProgram | undefined;
   private readonly packing = new Map<string, Set<AbortController>>();
+  private packBusy = false;
+  private readonly packQueue: (() => void)[] = [];
   private readonly packWorkspace: typeof archive.packWorkspaceIf;
+  private readonly followPath: (path: string) => Promise<string | null>;
+  private readonly now: () => number;
   /// Archived sessions whose workspace a lock kept from being packed: not asked again (`needsPack`) until `until`.
   private readonly busyRetry = new Map<string, { until: number; attempts: number }>();
+  /// Memoized in-use session follow state so repeated `findRoom`/`needsPack` checks avoid rescanning unchanged rows.
+  private lastFollowedInUse: { rows: readonly InUseSessionPath[]; followedVersion: number; minAt: number } | null = null;
+  /// Cached canonical ancestor index of in-use sessions for O(1) `cleanableRoom` conflict checks.
+  private roomIndex: {
+    rows: readonly InUseSessionPath[];
+    followedVersion: number;
+    minAt: number;
+    owners: Map<string, string | null>;
+    unfollowedKeys: Set<string>;
+  } | null = null;
 
-  constructor(hub: () => Hub, opts?: { measureRoom?: typeof measureRoom; maxPackWorkspaceBytes?: number; readers?: () => ReaderSelectConfig; packed?: PackedProgram; packWorkspace?: typeof archive.packWorkspaceIf }) {
+  constructor(hub: () => Hub, opts?: { measureRoom?: typeof measureRoom; maxPackWorkspaceBytes?: number; packed?: PackedProgram; packWorkspace?: typeof archive.packWorkspaceIf; followPath?: (path: string) => Promise<string | null>; now?: () => number }) {
     this.hub = hub;
     this.packWorkspace = opts?.packWorkspace ?? archive.packWorkspaceIf;
-    this.readers = opts?.readers;
+    this.followPath = opts?.followPath ?? realOutside;
+    this.now = opts?.now ?? (() => wall.now());
     this.packed = opts?.packed;
-    this.measure = opts?.measureRoom ?? ((dir, budget) => measureRoom(dir, budget, this.readers));
+    this.measure = opts?.measureRoom ?? ((dir, budget) => measureRoom(dir, budget));
     this.maxPackWorkspaceBytes = opts?.maxPackWorkspaceBytes ?? MAX_PACK_WORKSPACE_BYTES;
   }
 
@@ -150,12 +231,72 @@ export class ColdRooms implements ColdStorage {
   /// The directories of the sessions in use and the active jobs, followed (off the thread) for `archiveRoom`.
   private async followInUse(): Promise<void> {
     const store = this.hub().store;
+    const now = this.now();
+    const inUse = store.inUseSessionPaths();
     const paths = new Set<string>();
-    for (const s of store.sessionsInUse()) for (const path of [s.workspace, s.cwd ?? s.workspace]) paths.add(path);
+    const prev = this.lastFollowedInUse;
+    if (prev === null || prev.rows !== inUse || prev.followedVersion !== followedVersion || now - prev.minAt >= FOLLOWED_MS) {
+      let minAt = Infinity;
+      for (const s of inUse) {
+        const w = followed.get(s.workspace);
+        if (w === undefined || now - w.at >= FOLLOWED_MS) paths.add(s.workspace);
+        else if (w.at < minAt) minAt = w.at;
+        if (s.cwd !== null && s.cwd !== s.workspace) {
+          const c = followed.get(s.cwd);
+          if (c === undefined || now - c.at >= FOLLOWED_MS) paths.add(s.cwd);
+          else if (c.at < minAt) minAt = c.at;
+        }
+      }
+      this.lastFollowedInUse = paths.size === 0 ? { rows: inUse, followedVersion, minAt: minAt === Infinity ? now : minAt } : null;
+    }
     try {
-      for (const job of store.jobsUp()) paths.add(job.cwd);
+      for (const job of store.jobsUp()) {
+        const j = followed.get(job.cwd);
+        if (j === undefined || now - j.at >= FOLLOWED_MS) paths.add(job.cwd);
+      }
     } catch {}
-    await Promise.all([...paths].map(canonical));
+    if (paths.size > 0) await Promise.all([...paths].map((p) => canonical(p, this.followPath, now)));
+  }
+
+  private inUseIndex() {
+    const inUse = this.hub().store.inUseSessionPaths();
+    const now = this.now();
+    const cached = this.roomIndex;
+    if (
+      cached !== null &&
+      cached.rows === inUse &&
+      cached.followedVersion === followedVersion &&
+      now - cached.minAt < FOLLOWED_MS
+    ) {
+      return cached;
+    }
+    const owners = new Map<string, string | null>();
+    const unfollowedKeys = new Set<string>();
+    let minAt = Infinity;
+    const visit = (sessionKey: string, path: string) => {
+      const kept = followed.get(path);
+      if (kept === undefined) {
+        unfollowedKeys.add(sessionKey);
+        void canonical(path, this.followPath, now);
+        return;
+      }
+      if (kept.at < minAt) minAt = kept.at;
+      if (now - kept.at >= FOLLOWED_MS) void canonical(path, this.followPath, now);
+      if (kept.real !== null) markAncestors(kept.real, sessionKey, owners);
+    };
+    for (const s of inUse) {
+      visit(s.key, s.workspace);
+      if (s.cwd !== null && s.cwd !== s.workspace) visit(s.key, s.cwd);
+    }
+    const next = {
+      rows: inUse,
+      followedVersion,
+      minAt: minAt === Infinity ? now : minAt,
+      owners,
+      unfollowedKeys,
+    };
+    this.roomIndex = next;
+    return next;
   }
 
   /// A session's own directory, while nothing needs it: archived when `requireArchived` is true (else unarchived),
@@ -167,14 +308,14 @@ export class ColdRooms implements ColdStorage {
     const dir = keptRoom(row.workspace);
     const archivedMatch = requireArchived ? row.archivedAt !== null : row.archivedAt === null;
     if (dir === null || !archivedMatch || row.running || hub.processState(key) === "running") return null;
-    // The sessions in use alone (by their indexes): this is asked again and again as a session is packed.
-    const shared = hub.store
-      .sessionsInUse()
-      .some(
-        (s) =>
-          s.key !== key &&
-          [s.workspace, s.cwd ?? s.workspace].some((path) => inRoom(path, dir)),
-      );
+    // The sessions in use alone (by their indexes): indexed by canonical ancestor prefix for O(1) checks.
+    const idx = this.inUseIndex();
+    const shared =
+      idx.unfollowedKeys.size > (idx.unfollowedKeys.has(key) ? 1 : 0) ||
+      (() => {
+        const owner = idx.owners.get(platform.paths.key(dir));
+        return owner !== undefined && owner !== key;
+      })();
     if (shared || this.hasJobs(key, dir)) return null;
     return dir;
   }
@@ -201,13 +342,13 @@ export class ColdRooms implements ColdStorage {
     } catch {
       return;
     }
-    const now = wall.now();
+    const now = this.now();
     const paths = new Set<string>();
     for (const job of jobs) {
       const kept = followed.get(job.cwd);
       if (kept === undefined || now - kept.at >= FOLLOWED_MS) paths.add(job.cwd);
     }
-    if (paths.size > 0) await Promise.all([...paths].map(canonical));
+    if (paths.size > 0) await Promise.all([...paths].map((p) => canonical(p, this.followPath, now)));
   }
 
   private hasJobs(key: string, dir: string): boolean {
@@ -280,7 +421,7 @@ export class ColdRooms implements ColdStorage {
   /// The files of an archived session's transcripts that cold storage puts away, nothing of it on the station's thread.
   /// Runtime-owned files outside station storage are never removed. A shared runtime session is left hot while another
   /// chat can still use it. The main transcript and Claude's subagent files are compressed together. The transcripts are
-  /// found where the live view finds them (live.ts `locateAsync`, the MoonBit program's), their directories followed and
+  /// found where the live view finds them (live.ts `locateAsync`, the reader's), their directories followed and
   /// Claude's subagent files listed off it; where there is no locator (a test's hub), as its history finds them
   /// (`historyFound`).
   async historyFilesSoon(key: string, packing: boolean): Promise<string[]> {
@@ -396,12 +537,47 @@ export class ColdRooms implements ColdStorage {
     return room !== null && (await access(join(room, "cold")).then(() => true, () => false)) && (await archive.holdsMore(room));
   }
 
+  private acquirePackSlot(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!this.packBusy) {
+      this.packBusy = true;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const grant = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = this.packQueue.indexOf(grant);
+        if (idx !== -1) this.packQueue.splice(idx, 1);
+        resolve(false);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.packQueue.push(grant);
+    });
+  }
+
+  private releasePackSlot(): void {
+    const next = this.packQueue.shift();
+    if (next) next();
+    else this.packBusy = false;
+  }
+
   async pack(key: string): Promise<void> {
     const ac = new AbortController();
     let active = this.packing.get(key);
     if (!active) this.packing.set(key, (active = new Set()));
     active.add(ac);
+    let acquired = false;
     try {
+      acquired = await this.acquirePackSlot(ac.signal);
+      if (!acquired || ac.signal.aborted) return;
       await this.findRoom(key);
       if (ac.signal.aborted) return;
       const room = this.archiveRoom(key);
@@ -410,6 +586,8 @@ export class ColdRooms implements ColdStorage {
       await archive.withLock(room, async () => {
         if (!ready()) return;
         await this.stopStrays(key, join(room, "workspace"));
+        if (!ready()) return;
+        await this.dropTmp(key);
         if (!ready()) return;
         const clean = await this.cleanRebuildableIn(key, true);
         if (clean === null || !ready()) return;
@@ -431,7 +609,7 @@ export class ColdRooms implements ColdStorage {
           } else {
             let check: { bytes: number; complete: boolean } | null;
             try {
-              check = await measuredUpTo(join(room, "workspace"), this.maxPackWorkspaceBytes, ac.signal, MEASURE_UP_TO, false, this.readers);
+              check = await measuredUpTo(join(room, "workspace"), this.maxPackWorkspaceBytes, ac.signal, MEASURE_UP_TO, false);
             } catch (error) {
               if (ac.signal.aborted) return;
               log.warn("hub", "re-measuring archived workspace failed; leaving unpacked", {
@@ -460,7 +638,7 @@ export class ColdRooms implements ColdStorage {
         let workspaceDeferred = false;
         if (shouldPackWorkspace) {
           try {
-            await this.packWorkspace(room, ready, { signal: ac.signal, readers: this.readers });
+            await this.packWorkspace(room, ready, { signal: ac.signal });
           } catch (error) {
             if (ac.signal.aborted || !ready()) return;
             const code = (error as NodeJS.ErrnoException)?.code;
@@ -493,6 +671,7 @@ export class ColdRooms implements ColdStorage {
         await writeFile(join(room, "cold"), "workspace and history may be compressed\n");
       });
     } finally {
+      if (acquired) this.releasePackSlot();
       active.delete(ac);
       if (active.size === 0) this.packing.delete(key);
     }
@@ -521,10 +700,48 @@ export class ColdRooms implements ColdStorage {
     if (stopped > 0) log.info("hub", "what was left running in an archived session's workspace stopped", { session: key, n: stopped });
   }
 
+  /// Lets go of an archived session's runtime's temporary files (`tmp/` beside its workspace, and Claude's in the
+  /// machine's /tmp from before it was there): nothing runs in it now, and what they held is no one's to keep.
+  private async dropTmp(key: string): Promise<void> {
+    const row = this.hub().store.getSession(key);
+    if (!row || row.cwd || basename(row.workspace) !== "workspace") return;
+    const legacy = legacyClaudeTmp(row.workspace);
+    const dirs = [sessionTmpDir(row.workspace), ...(legacy === null ? [] : [legacy])];
+    for (const dir of dirs) await archive.removeTree(dir, { force: true }).catch((error) => log.warn("hub", "an archived session's temporary files not let go", { session: key, error: (error as Error).message }));
+  }
+
+  /// Lets go of the temporary files of Claude runtime session `id` that unarchived session `key` went on from, once it
+  /// did `LEFT_TMP_AFTER_MS` ago and no other session in use goes on with it. Returns the bytes let go.
+  async dropLeftTmp(key: string, id: string, now: number): Promise<number> {
+    const hub = this.hub();
+    const row = hub.store.getSession(key);
+    if (!row || row.cwd || basename(row.workspace) !== "workspace" || row.archivedAt !== null || row.runtimeSessionId === id || !UUID.test(id)) return 0;
+    const source = hub.store.runtimeSessionSource(key, id);
+    if (source?.runtime !== "claude" || hub.store.transcriptInUse("claude", id, key)) return 0;
+    const left = hub.store.leftAt(key, id);
+    if (left === null || now - left < LEFT_TMP_AFTER_MS) return 0;
+    const project = claudeProject(row.workspace);
+    if (project === null) return 0;
+    let freed = 0;
+    for (const dir of claudeTmpDirs(row.workspace, project, id)) {
+      if (!(await there(dir))) continue;
+      const { bytes } = await treeBytes(dir);
+      try {
+        await archive.removeTree(dir, { force: true });
+        freed += bytes;
+      } catch (error) {
+        log.warn("hub", "a left runtime session's temporary files not let go", { session: key, id, error: (error as Error).message });
+      }
+    }
+    return freed;
+  }
+
   /// Packs the transcripts of runtime session `id`, one session `key` went on from (afresh.ts) and is not archived: its
   /// own file and its subagents', each in segments as archiving packs them, once none of them was written for
   /// `LEFT_PACK_AFTER_MS` and no other session in use goes on with it. A session going on on one account after another
-  /// left one such for each, hundreds of MB apiece, none of them written again. Returns the bytes let go.
+  /// left one such for each, hundreds of MB apiece, none of them written again. A subagent's carried on to the runtime
+  /// session it goes on with, and still the start of the copy there, is let go instead (`carriedOn`, also once packed).
+  /// Returns the bytes let go.
   async packLeft(key: string, id: string, now: number): Promise<number> {
     const hub = this.hub();
     const row = hub.store.getSession(key);
@@ -544,22 +761,49 @@ export class ColdRooms implements ColdStorage {
     if (parent === null || !within(parent, root)) return 0;
     const found = [join(parent, basename(path))];
     if (runtime === "claude") await archive.jsonlFilesSoon(join(parent, basename(path, ".jsonl")), found);
+    const current = row.runtimeSessionId;
     // (those packed already left out: a round cut short goes on with the rest)
     const files: string[] = [];
     const sizes: number[] = [];
+    const packedCarried: string[] = [];
     for (const file of found) {
       const st = await stat(file).catch(() => null);
-      if (st === null) continue;
+      if (st === null) {
+        // (packed before a copy went on was let go instead, `carriedOn`: a few a call, each one checked once)
+        const whole = carriedOn(parent, id, current, file);
+        if (whole !== null && !this.notCarried.has(`${file}\0${whole}`) && (await isFile(whole)) && (await there(archive.packed(file)))) packedCarried.push(file);
+        continue;
+      }
       // (one written since: the whole of it waits for a later round)
       if (now - st.mtimeMs < LEFT_PACK_AFTER_MS) return 0;
       files.push(file);
       sizes.push(st.size);
     }
+    // Deleting, not packing: also while no archived session still names it, and while the session goes on with the same
+    // runtime session it was found carried to.
+    const droppable = () => left() && !hub.store.transcriptReferenced(source.runtime, id, key) && hub.store.getSession(key)?.runtimeSessionId === current;
     let freed = 0;
     for (const [i, file] of files.entries()) {
+      const whole = carriedOn(parent, id, current, file);
+      if (whole !== null && (await isFile(whole))) {
+        const { dropped } = await archive.dropIfStartOf(file, whole, droppable, { program: this.packed });
+        if (dropped > 0) {
+          freed += dropped;
+          continue;
+        }
+      }
       await archive.packFileIf(file, left, { program: this.packed });
       if (await there(file)) continue;
       freed += sizes[i]! - (await stat(archive.packed(file)).then((s) => s.size, () => sizes[i]!));
+    }
+    for (const file of packedCarried.slice(0, LEFT_UNPACK_CHECKED_PER_CALL)) {
+      const whole = carriedOn(parent, id, current, file)!;
+      const { dropped, differs } = await archive.dropIfStartOf(file, whole, droppable, { program: this.packed });
+      freed += dropped;
+      if (differs) {
+        this.notCarried.add(`${file}\0${whole}`);
+        if (this.notCarried.size > NOT_CARRIED_MOST) this.notCarried.delete(this.notCarried.values().next().value!);
+      }
     }
     return Math.max(0, freed);
   }

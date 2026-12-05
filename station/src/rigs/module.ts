@@ -6,29 +6,68 @@
 //
 // How a rig is, is the rig's own word: it tells every station as it comes on the mesh and as it changes (`rig.hello`,
 // `rig.changed`); this station asks once as it starts or first hears of a rig (`rig.describe`), never on a timer. What
-// could not be brought to a rig that was away waits here (`rig_outbox`, a granted request not delivered) until the
-// rig is next heard.
+// could not be brought to a rig waits here (`rig_outbox`, a granted request not delivered): brought again with a
+// backoff after a failure, and at once as the rig is heard or answers station_list (carry.ts).
 import { Effect, Layer } from "effect";
 import type { Route } from "../api/admin.ts";
 import { type Answer, type Request, error, json } from "../api/request.ts";
 import type { Device, GrantBody, Timeout } from "../../../client/core-ts/src/rig-form.ts";
 import { wellFormed } from "../../../client/core-ts/src/rig-form.ts";
 import { grantChatTitle } from "../adb/title.ts";
-import { shortCode } from "../../../shared/lock.ts";
-import type { Rig } from "../cloud/state.ts";
+import { personFold, shortCode } from "../../../shared/lock.ts";
+import { RIG_ADD_NEEDS_PIN } from "../rig/grants.ts";
+import { type Cloud, NOT_GIVEN, type Rig } from "../cloud/state.ts";
 import { Refused as PeerRefused } from "../mesh/bus.ts";
 import { PeerStopped } from "../mesh/peer.ts";
 import { managesStation } from "../mesh/credential.ts";
 import { nameOf } from "../mesh/peer-http.ts";
 import { personChainsOf } from "../mesh/serve.ts";
-import { wall } from "../ops/fibers.ts";
+import type { PersonChains } from "../mesh/person-chains.ts";
+import { Fibers, wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { ControlPlane, type DeviceEntry, DeviceSources, Events, Parts, Store } from "../services.ts";
 import { Agents } from "../sessions/agents.ts";
 import type { Json } from "../store/store.ts";
 import { RigAdds } from "./adds.ts";
-import { Refused, type RigRequest, RigRequests, lasting, said } from "./requests.ts";
+import { type RigCarry, RigOutbox, carrying, isTransientRigRefusal } from "./carry.ts";
+import { Refused, type RigRequest, RigRequests, endedWhy, lasting, said } from "./requests.ts";
 import { rigTools } from "./tool.ts";
+
+/// Find the owner's personal lock chain kept on this station that actually contains `sigKey`, preferring the
+/// workspace-bound genesis when it matches and falling back across all of `owner`'s kept personal logs.
+export function chainForRigAdd(chains: PersonChains, owner: string, sigKey: string, boundGenesis?: string): unknown[] | null {
+  const matches = (chain: unknown[] | null): boolean => {
+    if (chain === null || chain.length === 0) return false;
+    try {
+      return personFold(chain, owner).devices.some((d) => d.key === sigKey);
+    } catch {
+      return false;
+    }
+  };
+  if (boundGenesis !== undefined) {
+    const bound = chains.kept(boundGenesis);
+    if (matches(bound)) return bound;
+  }
+  for (const [, chain] of chains.of(owner)) {
+    if (matches(chain)) return chain;
+  }
+  return null;
+}
+
+/// Queue a persisted `rig.added` recovery row (with stored `pin` and matching owner personal-lock `chain`) when a
+/// vouched rig rejects `rig.describe` with `NOT_GIVEN` (e.g. still `unpinned` or `waiting` after an older station
+/// dropped the initial outbox entry). Idempotent: no-ops if an `added` row is already queued.
+export function enqueueRigAddRecovery(ws: string, rig: Rig, adds: RigAdds, outbox: RigOutbox, cloud: Cloud): boolean {
+  if (outbox.hasAdded(ws, rig.id)) return false;
+  const held = adds.get(ws, rig.id);
+  if (held === null) return false;
+  const pin = adds.getPin(ws, rig.id);
+  const sigKey = pin?.sig?.key ?? held.sig.key;
+  const bound = cloud.locked(ws === cloud.home() ? null : ws)?.state?.persons.get(rig.owner);
+  const chain = chainForRigAdd(personChainsOf(cloud), rig.owner, sigKey, bound);
+  outbox.queue(ws, rig.id, "added", { signed: held, ...(pin !== null ? { pin } : {}), ...(chain !== null ? { chain } : {}) });
+  return true;
+}
 
 /// What a rig says of itself (rig/module.ts `described`): who may use it.
 type Described = {
@@ -40,19 +79,16 @@ type Described = {
 /// A rig as this station last heard it (`rig`: null, it answered as no rig), and whether it was reached then.
 type Heard = { workspace: string; rig: Described | null; load?: Json; at: number; reached: boolean };
 
-const SCHEMA = `CREATE TABLE IF NOT EXISTS rig_outbox (
-  n INTEGER PRIMARY KEY AUTOINCREMENT,
-  ws TEXT NOT NULL,
-  rig TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  body TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS rig_outbox_by_rig ON rig_outbox (ws, rig, n);`;
-
-/// How a rig said a grant ended, in the chat's words.
-const ENDED: Record<string, string> = { expired: "授权已到期", idle: "闲置超时", revoked: "所有者已收回", released: "agent 已交还", closed: "所有者已关闭免批准" };
+/// How a rig said a grant ended (its `why`), in the chat's words: the station's language.
+const ENDED = new Set(["expired", "idle", "revoked", "released", "closed"]);
+const endedWords = (why: unknown): string => endedWhy(ENDED.has(String(why)) ? (String(why) as "expired") : "over");
 /// A rig asked how it is answers within this, or is shown as not reached (as station_list's stations: jobs/remote.ts).
 const ASK_MS = 5000;
+/// Maximum concurrent initial `meet` (`rig.proof` / `rig.describe`) dials across all workspaces so large rig rosters
+/// (up to RIGS_PER_WORKSPACE) do not flood QUIC dials on boot or reconnect.
+export const MEET_CONCURRENCY = 8;
+/// Coalesce burst `tell(ws)` SSE pushes emitted by initial `meet` discovery into one full-list snapshot per window.
+export const MEET_TELL_DEBOUNCE_MS = 50;
 /// The most a statement with its person's lock takes (bytes of JSON).
 const SIGNED_MAX = 512 * 1024;
 
@@ -61,21 +97,42 @@ const describedOf = (answer: Json): Described | null => {
   return r !== null && typeof r === "object" && typeof r.owner === "string" && Array.isArray(r.grants) ? (r as Described) : null;
 };
 
-/// What only reads a rig and changes nothing there: asked again as it was, a repeat is the same.
-const READS = new Set(["rig.describe", "rig.proof", "rig.log"]);
+/// What a rig takes a repeat of as the same (rig/grants.ts): what only reads it, and the statements its person signed
+/// (a grant or settings taken again change nothing; one taken back, handed back or a device's again is refused there,
+/// as one older than what it has, and dropped as refused). Not `rig.full` nor `rig.join`, which start a change of the
+/// machine itself.
+const SAME_AGAIN = new Set(["rig.describe", "rig.proof", "rig.log", "rig.grant", "rig.revoke", "rig.release", "rig.settings", "rig.device", "rig.added"]);
+/// Bounded backoff delays (ms) while retrying a rig read after `PeerStopped`: a whole-station-to-rig handover closes
+/// the old process's mesh connections (`STOPPING`) briefly before the new rig process finishes binding the front.
+const HANDOVER_RETRY_MS = [50, 150, 300] as const;
 
-/// `request` of rig `rig` by `ask`; one that only reads (`READS`) asked again once, on a connection dialed anew, where
-/// the rig's process stopped or handed over to its next as it was asked (mesh/peer.ts `PeerStopped`): a whole station
-/// made one that only runs tasks hands over to its rig process just after it is listed so, which a read of its record
-/// then met as "no station reached" (side rigs, made so, 2026-11-26..28). Anything else is not asked again, as whether
-/// the process that stopped took it is not known.
-export async function askRig(ask: (rig: string, request: Json) => Promise<Json>, rig: string, request: Json): Promise<Json> {
-  try {
-    return await ask(rig, request);
-  } catch (error) {
-    if (!(error instanceof PeerStopped) || !READS.has(String(request?.method ?? ""))) throw error;
-    log.info("rigs", "a read of a rig met its process stopping or handing over: asked again once, dialed anew", { rig: rig.slice(0, 12), method: String(request?.method ?? "") });
-    return ask(rig, request);
+/// `request` of rig `rig` by `ask`; one the rig takes a repeat of as the same (`SAME_AGAIN`) is retried with short bounded backoff, on a
+/// connection dialed anew, while the rig's process is stopping or handing over to its next (mesh/peer.ts
+/// `PeerStopped`): a whole station made one that only runs tasks hands over to its rig process just after it is listed
+/// so, leaving a brief gap (~30-150 ms) between the old process closing (`STOPPING`) and the new rig process binding
+/// the front, where a single zero-delay retry still met "no station reached" (side rigs, made so, 2026-11-26..30).
+/// Anything else (`rig.full`, `rig.join`) is not asked again, as whether the process that stopped took it is not known.
+export async function askRig(
+  ask: (rig: string, request: Json) => Promise<Json>,
+  rig: string,
+  request: Json,
+  wait: (ms: number) => Promise<void> = (ms) => wall.sleep(ms),
+): Promise<Json> {
+  const method = String(request?.method ?? "");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await ask(rig, request);
+    } catch (error) {
+      if (!(error instanceof PeerStopped) || !SAME_AGAIN.has(method) || attempt >= HANDOVER_RETRY_MS.length) throw error;
+      const delayMs = HANDOVER_RETRY_MS[attempt]!;
+      log.info("rigs", "a rig's process was stopping or handing over as it was asked: waiting to ask again, dialed anew", {
+        rig: rig.slice(0, 12),
+        method,
+        attempt: attempt + 1,
+        delayMs,
+      });
+      await wait(delayMs);
+    }
   }
 }
 
@@ -110,6 +167,124 @@ export class RigSnapshotOrder {
   }
 }
 
+/// Production rig-discovery & proof-fetch scheduler (`look` / `meet` / `kickUnvouched`), exported for direct
+/// end-to-end testing of multi-station recovery when a third station comes online before proof promotion.
+/// Strictly event-driven (zero polling timers): re-probes only on roster changes or inbound unvouched rig contact.
+export class RigMeetLoop {
+  readonly #cloud: Cloud;
+  readonly #adds: RigAdds;
+  readonly #ask: (rig: string, request: Json) => Promise<Json>;
+  readonly #onDescribed: (ws: string, rig: string, answer: Json) => void;
+  readonly #onDescribeRefused: (ws: string, rig: Rig, error: unknown) => void;
+  readonly #onUnreached: (ws: string, rig: Rig, error: unknown) => void;
+  readonly #onNoProof: (ws: string) => void;
+  readonly #onForget: (ws: string, rig: string) => void;
+  readonly #askMs: number;
+  readonly #asked = new Set<string>();
+  readonly #queue: { ws: string; rig: Rig; k: string }[] = [];
+  #meeting = 0;
+
+  constructor(opts: {
+    cloud: Cloud;
+    adds: RigAdds;
+    ask: (rig: string, request: Json) => Promise<Json>;
+    onDescribed: (ws: string, rig: string, answer: Json) => void;
+    onDescribeRefused: (ws: string, rig: Rig, error: unknown) => void;
+    onUnreached: (ws: string, rig: Rig, error: unknown) => void;
+    onNoProof: (ws: string) => void;
+    onForget: (ws: string, rig: string) => void;
+    askMs?: number;
+  }) {
+    this.#cloud = opts.cloud;
+    this.#adds = opts.adds;
+    this.#ask = opts.ask;
+    this.#onDescribed = opts.onDescribed;
+    this.#onDescribeRefused = opts.onDescribeRefused;
+    this.#onUnreached = opts.onUnreached;
+    this.#onNoProof = opts.onNoProof;
+    this.#onForget = opts.onForget;
+    this.#askMs = opts.askMs ?? ASK_MS;
+  }
+
+  static key(ws: string, rig: string): string {
+    return `${ws}\0${rig}`;
+  }
+
+  markAsked(ws: string, rig: string): void {
+    this.#asked.add(RigMeetLoop.key(ws, rig));
+  }
+
+  forget(ws: string, rig: string): void {
+    this.#asked.delete(RigMeetLoop.key(ws, rig));
+  }
+
+  /// Called when an unvouched control-plane-listed rig tries to contact this station (`servePeer` or `rig.hello`):
+  /// immediately re-probes `rig.proof` while the inbound call stays refused fail-closed.
+  kickUnvouched(ws: string, rig: string): void {
+    if (!this.#cloud.rigsNamed(ws).some((r) => r.id === rig)) return;
+    this.#asked.delete(RigMeetLoop.key(ws, rig));
+    this.look();
+  }
+
+  #pump(): void {
+    while (this.#meeting < MEET_CONCURRENCY && this.#queue.length > 0) {
+      const next = this.#queue.shift()!;
+      if (!this.#asked.has(next.k)) continue;
+      this.#meeting++;
+      void this.#meet(next.ws, next.rig).finally(() => {
+        this.#meeting--;
+        this.#pump();
+      });
+    }
+  }
+
+  look(): void {
+    if (!this.#cloud.peersCurrent) return;
+    const now = new Set<string>();
+    for (const m of this.#cloud.fullMemberships()) {
+      for (const rig of this.#cloud.rigsNamed(m.workspace)) {
+        const k = RigMeetLoop.key(m.workspace, rig.id);
+        now.add(k);
+        if (this.#asked.has(k)) continue;
+        this.#asked.add(k);
+        this.#queue.push({ ws: m.workspace, rig, k });
+      }
+    }
+    for (const k of this.#asked) {
+      if (now.has(k)) continue;
+      this.#asked.delete(k);
+      const [ws, rig] = k.split("\0") as [string, string];
+      this.#onForget(ws, rig);
+    }
+    this.#pump();
+  }
+
+  async #meet(ws: string, rig: Rig): Promise<void> {
+    const k = RigMeetLoop.key(ws, rig.id);
+    try {
+      if (this.#cloud.locked(ws === this.#cloud.home() ? null : ws) !== null && !this.#adds.holds(ws, rig)) {
+        const got = await wall.within(this.#askMs, this.#ask(rig.id, { method: "rig.proof", workspace: ws }), "the rig did not answer");
+        const why = got?.add == null ? "it has none" : this.#adds.take(ws, rig, got.add);
+        if (why !== null) {
+          log.info("rigs", "a rig the control plane names is not taken: its person has not signed for it here", { rig: rig.id.slice(0, 12), why });
+          if (got?.add == null) this.#asked.delete(k);
+          this.#onNoProof(ws);
+          return;
+        }
+      }
+      try {
+        this.#onDescribed(ws, rig.id, await wall.within(this.#askMs, this.#ask(rig.id, { method: "rig.describe", workspace: ws }), "the rig did not answer"));
+      } catch (error) {
+        this.#onDescribeRefused(ws, rig, error);
+        throw error;
+      }
+    } catch (error) {
+      if (this.#cloud.locked(ws === this.#cloud.home() ? null : ws) !== null && !this.#adds.holds(ws, rig)) this.#asked.delete(k);
+      this.#onUnreached(ws, rig, error);
+    }
+  }
+}
+
 export const RigsLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const plane = yield* ControlPlane;
@@ -120,7 +295,6 @@ export const RigsLive = Layer.effectDiscard(
     const { hub, cardOutcomes, remote, forwards } = yield* Agents;
     const sources = yield* DeviceSources;
     const db = store.db;
-    db.exec(SCHEMA);
     const self = () => cloud.state?.station ?? "";
     const secs = () => Math.floor(wall.now() / 1000);
 
@@ -133,37 +307,34 @@ export const RigsLive = Layer.effectDiscard(
     const order = new RigSnapshotOrder();
     const key = (ws: string, rig: string) => `${ws}\0${rig}`;
     const ask = (rig: string, request: Json): Promise<Json> => askRig(remote.ask.bind(remote), rig, request);
+    // What runs on a clock here: retries of what could not be brought to a rig.
+    const time = new Fibers("rigs", hub.clock);
+    yield* Effect.addFinalizer(() => Effect.promise(() => time.close()));
 
-    // What waits for a rig that was away: brought in order as it is heard, each gone once the rig took or refused it.
-    const queue = (ws: string, rig: string, kind: "revoke" | "release" | "settings" | "added" | "device", body: Json) => {
-      // The settings are whole each time: only the latest are brought.
-      if (kind === "settings") db.prepare("DELETE FROM rig_outbox WHERE ws = ? AND rig = ? AND kind = 'settings'").run(ws, rig);
-      db.prepare("INSERT INTO rig_outbox (ws, rig, kind, body) VALUES (?, ?, ?, ?)").run(ws, rig, kind, JSON.stringify(body));
-    };
-    const flushing = new Map<string, Promise<boolean>>();
-    /// Whether everything waiting for the rig got there.
-    const flush = (ws: string, rig: string): Promise<boolean> => {
-      const k = key(ws, rig);
-      let going = flushing.get(k);
-      if (going === undefined) {
-        going = (async () => {
-          for (;;) {
-            const row = db.prepare("SELECT n, kind, body FROM rig_outbox WHERE ws = ? AND rig = ? ORDER BY n LIMIT 1").get(ws, rig) as { n: number; kind: string; body: string } | undefined;
-            if (row === undefined) return true;
-            try {
-              await ask(rig, { method: `rig.${row.kind}`, workspace: ws, ...JSON.parse(row.body) });
-            } catch (error) {
-              // Refused: it heard, and will not take it however often it is brought.
-              if (!(error instanceof PeerRefused)) return false;
-              log.warn("rigs", "a rig refused what its person signed", { rig: rig.slice(0, 12), kind: row.kind, error: (error as Error).message });
-            }
-            db.prepare("DELETE FROM rig_outbox WHERE n = ?").run(row.n);
-          }
-        })().finally(() => flushing.delete(k));
-        flushing.set(k, going);
-      }
-      return going;
-    };
+    // What waits for a rig (what its person signed, a grant it has not taken), brought again until it gets there.
+    const outbox = new RigOutbox(
+      db,
+      ask,
+      (ws, rig) => carry.later(ws, rig),
+      (ws, rig, kind, body, errMsg) => {
+        // Only clear an undeliverable legacy pin-less `rig_adds` row when an upgraded unpinned rig explicitly replies
+        // `RIG_ADD_NEEDS_PIN` AND the sent payload had no `pin` AND the stored row still has `pin IS NULL` (never on
+        // rolling-upgrade refusals from older rigs, transient handover refusals, or rows already updated with a pin).
+        if (
+          kind === "added"
+          && errMsg === RIG_ADD_NEEDS_PIN
+          && (body?.pin === undefined || body?.pin === null)
+          && adds.dropIfMatches(ws, rig, body?.signed, true)
+        ) {
+          meetLoop.forget(ws, rig);
+          tell(ws);
+        }
+      },
+    );
+    const queue = outbox.queue.bind(outbox);
+    const flush = outbox.flush.bind(outbox);
+    const carry: RigCarry = carrying(outbox, () => requests, time);
+    yield* Effect.addFinalizer(() => Effect.sync(() => carry.close()));
 
     const requests = new RigRequests({
       db, hub: hub as any, cardOutcomes, home: () => cloud.home(), self, now: () => wall.now(),
@@ -174,10 +345,12 @@ export const RigsLive = Layer.effectDiscard(
           order.accept(key(r.ws, r.rig), got?.boot, got?.rev);
           return { until: Number.isSafeInteger(got?.until) ? got.until : (r.signed?.body.exp ?? 0) };
         } catch (error) {
-          if (error instanceof PeerRefused) throw new Refused(error.message);
+          if (error instanceof PeerRefused && !isTransientRigRefusal(error.message)) throw new Refused(error.message);
           throw error;
         }
       },
+      unreached: (r) => carry.later(r.ws, r.rig),
+      reached: (r) => carry.settled(r.ws, r.rig),
       release: (r, revoke) => {
         queue(r.ws, r.rig, revoke === null ? "release" : "revoke", (revoke === null ? { request: r.id } : { signed: revoke.signed, chain: revoke.chain ?? null }) as unknown as Json);
         void flush(r.ws, r.rig);
@@ -211,79 +384,112 @@ export const RigsLive = Layer.effectDiscard(
             })),
         } as Json;
       });
-    const tell = (ws: string) => events.tell("rigs", { workspace: ws, rigs: listed(ws) }, `rigs\0${ws}`, { workspace: ws });
+    const tellTimers = new Map<string, () => void>();
+    const tell = (ws: string) => {
+      const pending = tellTimers.get(ws);
+      if (pending !== undefined) {
+        pending();
+        tellTimers.delete(ws);
+      }
+      events.tell("rigs", { workspace: ws, rigs: listed(ws) }, `rigs\0${ws}`, { workspace: ws });
+    };
+    const tellSoon = (ws: string) => {
+      if (tellTimers.has(ws)) return;
+      // timer: coalesce a burst of rig discovery updates into one rigs SSE snapshot per workspace
+      const cancel = wall.after(MEET_TELL_DEBOUNCE_MS, () => {
+        tellTimers.delete(ws);
+        events.tell("rigs", { workspace: ws, rigs: listed(ws) }, `rigs\0${ws}`, { workspace: ws });
+      });
+      tellTimers.set(ws, cancel);
+    };
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      for (const cancel of tellTimers.values()) cancel();
+      tellTimers.clear();
+    }));
+
+    const proofHealed = new Set<string>();
+    const healMissingProof = (ws: string, rigId: string, d: Described | null, boot: unknown) => {
+      if (d === null || d.proof === true) return;
+      if (cloud.locked(ws === cloud.home() ? null : ws) === null) return;
+      const rigObj = cloud.rigsNamed(ws).find((r) => r.id === rigId);
+      if (rigObj === undefined || !adds.holds(ws, rigObj)) return;
+      const pk = `${ws}\0${rigId}\0${String(boot ?? "")}`;
+      if (proofHealed.has(pk)) return;
+      proofHealed.add(pk);
+      enqueueRigAddRecovery(ws, rigObj, adds, outbox, cloud);
+    };
 
     /// How a rig says it is (it told, or was asked): kept; what waited for it brought; this station's grants it no
     /// longer lists ended, with why when it said.
-    const take = (ws: string, rig: string, answer: Json) => {
+    const take = (ws: string, rig: string, answer: Json, coalesce = false) => {
       if (!order.accept(key(ws, rig), answer?.boot, answer?.rev)) return;
       const d = describedOf(answer);
       heard.set(key(ws, rig), { workspace: ws, rig: d, load: answer?.load ?? null, at: wall.now(), reached: true });
       const ended = answer?.ended;
-      if (ended !== null && typeof ended === "object" && typeof ended.request === "string" && ended.station === self()) requests.endedThere(ended.request, ENDED[String(ended.why)] ?? "已结束");
+      if (ended !== null && typeof ended === "object" && typeof ended.request === "string" && ended.station === self()) requests.endedThere(ended.request, endedWords(ended.why));
       if (d !== null) {
         const mine = new Map(d.grants.filter((g) => g.station === self()).map((g) => [g.request, g]));
         for (const r of requests.ofRig(ws, rig)) {
           if (r.status !== "granted") continue;
           const there = mine.get(r.id);
-          if (r.delivered === true && there === undefined) requests.endedThere(r.id, "已结束");
+          if (r.delivered === true && there === undefined) requests.endedThere(r.id, endedWords("over"));
           else if (r.delivered === true && there !== undefined) requests.heldThere(r.id, there.until);
         }
+        // If a vouched rig reports no stored proof after entering trusted mode (e.g. dual-sig bootstrap followed by
+        // restart before proof promotion), re-send `rig.added` over the now-verified workspace channel so other stations
+        // can verify `rig.proof`.
+        healMissingProof(ws, rig, d, answer?.boot);
       }
-      void flush(ws, rig).then(async (through) => {
-        if (through) for (const r of requests.undelivered(ws, rig)) await requests.deliver(r);
-      });
-      tell(ws);
+      void carry.now(ws, rig);
+      if (coalesce) tellSoon(ws);
+      else tell(ws);
     };
 
-    /// A rig asked how it is, once: as this station starts, or first hears the control plane name it. In security mode
-    /// one not signed for yet is asked what its person signed first (`rig.proof`), and for nothing else until that holds.
-    const asked = new Set<string>();
-    const look = () => {
-      if (!cloud.peersCurrent) return;
-      const now = new Set<string>();
-      for (const m of cloud.fullMemberships()) {
-        for (const rig of cloud.rigsNamed(m.workspace)) {
-          const k = key(m.workspace, rig.id);
-          now.add(k);
-          if (asked.has(k)) continue;
-          asked.add(k);
-          void meet(m.workspace, rig);
-        }
-      }
-      for (const k of asked) {
-        if (now.has(k)) continue;
-        asked.delete(k);
-        heard.delete(k);
-        order.forget(k);
-      }
-    };
-    const meet = async (ws: string, rig: Rig) => {
-      try {
-        if (cloud.locked(ws === cloud.home() ? null : ws) !== null && !adds.holds(ws, rig)) {
-          const got = await wall.within(ASK_MS, ask(rig.id, { method: "rig.proof", workspace: ws }), "the rig did not answer");
-          const why = got?.add == null ? "it has none" : adds.take(ws, rig, got.add);
-          if (why !== null) {
-            log.info("rigs", "a rig the control plane names is not taken: its person has not signed for it here", { rig: rig.id.slice(0, 12), why });
-            return tell(ws);
+    const meetLoop = new RigMeetLoop({
+      cloud,
+      adds,
+      ask,
+      onDescribed: (ws, rigId, answer) => take(ws, rigId, answer, true),
+      onDescribeRefused: (ws, rig, error) => {
+        // If the rig answered NOT_GIVEN (still pinning its workspace lock or waiting for moved-lock state) and this
+        // station already holds its owner-signed add, persist a recovery `rig.added` into `rig_outbox` and hand it to
+        // `RigCarry` (retries with backoff, survives restarts, and flushes immediately on `station_list`).
+        if (error instanceof PeerRefused && error.message === NOT_GIVEN) {
+          if (enqueueRigAddRecovery(ws, rig, adds, outbox, cloud)) {
+            carry.later(ws, rig.id);
+            void outbox.flush(ws, rig.id);
           }
         }
-        take(ws, rig.id, await wall.within(ASK_MS, ask(rig.id, { method: "rig.describe", workspace: ws }), "the rig did not answer"));
-      } catch (error) {
+      },
+      onUnreached: (ws, rig, error) => {
         const was = heard.get(key(ws, rig.id));
         heard.set(key(ws, rig.id), { workspace: ws, rig: was?.rig ?? null, at: was?.at ?? 0, reached: false });
         log.info("rigs", "a rig was not reached; it tells when it is back", { rig: rig.id.slice(0, 12), error: (error as Error).message });
-        tell(ws);
-      }
-    };
+        tellSoon(ws);
+      },
+      onNoProof: (ws) => tellSoon(ws),
+      onForget: (ws, rig) => {
+        const k = key(ws, rig);
+        heard.delete(k);
+        order.forget(k);
+        for (const pk of proofHealed) if (pk.startsWith(`${ws}\0${rig}\0`)) proofHealed.delete(pk);
+        carry.forget(ws, rig);
+      },
+    });
+    cloud.onUnvouchedRig = (ws, peer) => meetLoop.kickUnvouched(ws, peer);
+    yield* Effect.addFinalizer(() => Effect.sync(() => { cloud.onUnvouchedRig = undefined; }));
+    const look = () => meetLoop.look();
     remote.bus.whenAttached(look);
     yield* Effect.acquireRelease(Effect.sync(() => cloud.listen(look)), (off) => Effect.sync(off));
 
     // What a rig tells of itself: taken only from a machine that is a rig of that workspace.
     remote.bus.on(["rig.hello", "rig.changed"], async (peer, request, workspace) => {
       const ws = workspace ?? "";
-      if (cloud.rigOf(peer, ws) === null) throw new Error("not a rig of this workspace");
-      asked.add(key(ws, peer));
+      if (cloud.rigOf(peer, ws) === null) {
+        meetLoop.kickUnvouched(ws, peer);
+        throw new Error("not a rig of this workspace");
+      }
+      meetLoop.markAsked(ws, peer);
       take(ws, peer, request);
       return { ok: true };
     });
@@ -325,6 +531,13 @@ export const RigsLive = Layer.effectDiscard(
 
     // station_list: each rig after the stations, with whose it is, whether this chat may use it and who may.
     remote.setRigs(async (workspace, session, rig, answer) => {
+      // (it answered: what waits for it is brought now, not waited for here; if it was unreached while vouched,
+      // ensure a recovery `rig.added` is queued and retried so rolling upgrades self-heal without waiting for restart)
+      if (answer !== null) {
+        healMissingProof(workspace, rig.id, describedOf(answer), answer?.boot);
+        void carry.now(workspace, rig.id);
+      } else if (adds.holds(workspace, rig) && enqueueRigAddRecovery(workspace, rig, adds, outbox, cloud)) void carry.now(workspace, rig.id);
+      else if (outbox.has(workspace, rig.id)) void carry.now(workspace, rig.id);
       const d = answer === null ? heard.get(key(workspace, rig.id))?.rig ?? null : describedOf(answer);
       const whose = `${rig.owner_name || rig.owner_email || rig.owner}${rig.owner_name && rig.owner_email ? ` <${rig.owner_email}>` : ""}`;
       const mine = requests.of(session, rig.id);
@@ -408,7 +621,7 @@ export const RigsLive = Layer.effectDiscard(
       if (rig === undefined) throw new Error("no such rig in this workspace");
       const why = adds.take(ws, rig, request.signed);
       if (why !== null) throw new Error(why);
-      asked.delete(key(ws, rig.id));
+      meetLoop.forget(ws, rig.id);
       look();
       tell(ws);
       return { vouched: true };
@@ -522,11 +735,11 @@ export const RigsLive = Layer.effectDiscard(
           const rig = cloud.rigsNamed(ws).find((x) => x.id === id);
           if (rig === undefined) return error(404, "no such rig in this workspace");
           if (rig.owner !== r.viewer.sub) return error(403, "only the rig's owner takes it into the workspace");
-          const why = adds.take(ws, rig, op.signed);
+          const why = adds.take(ws, rig, op.signed, op.pin ?? null);
           if (why !== null) return error(422, why);
           queue(ws, rig.id, "added", { signed: op.signed, ...(op.pin != null ? { pin: op.pin } : {}), ...(op.chain != null ? { chain: op.chain } : {}) });
           vouchedElsewhere(ws, rig.id, op.signed);
-          asked.delete(key(ws, rig.id));
+          meetLoop.forget(ws, rig.id);
           look();
           tell(ws);
           return answered({ vouched: true });

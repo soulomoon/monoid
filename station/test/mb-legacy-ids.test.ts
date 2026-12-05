@@ -1,4 +1,4 @@
-// The MoonBit session backfill copies an older store's id-keyed lookups as the TypeScript does: the archive policy
+// The reader's session backfill copies an older store's id-keyed lookups as the TypeScript does: the archive policy
 // (`archivePolicyIndexStep`), the decisions by time (`decisionTimeIndexStep`) and by session
 // (`decisionSessionIndexStep`), and the session lookup's repair (`decisionSessionRepairStep`), including emptying an
 // old repair table and making its index and triggers again, and the jobs' ends by rowid (`jobEndsStep`): the same
@@ -8,14 +8,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { archivePolicyIndexStep, installArchivePolicyIndex } from "./reference/backfill/archive-policy-index.ts";
 import { decisionSessionIndexStep, decisionSessionRepairStep, installDecisionSessionIndex } from "./reference/backfill/legacy-decision-session.ts";
 import { decisionTimeIndexStep, installDecisionTimeIndex } from "./reference/backfill/legacy-decision-time.ts";
 import { installJobEnds, jobEndsStep } from "./reference/backfill/job-ends.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 type Setup = "plain" | "repair" | "emptying";
 
@@ -79,8 +79,8 @@ const kinds = [
 ] as const;
 
 for (const [kind, step, setup] of kinds) {
-  test(`the MoonBit session backfill prepares ${kind}${setup === "emptying" ? " after emptying its old table" : ""} as the TypeScript does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's session backfill prepares ${kind}${setup === "emptying" ? " after emptying its old table" : ""} as the TypeScript does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(setup), mb = old(setup);
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
     try {
@@ -133,8 +133,8 @@ function jobWrites(db: Store["db"], n: number) {
 const jobTables = (store: Store) => JSON.stringify(["job_ends", "job_ends_meta", "job_ends_replaced"].map((name) =>
   (store.db.prepare(`SELECT * FROM ${name}`).all() as object[]).map((r) => JSON.stringify(r)).sort()));
 
-test("the MoonBit session backfill copies the jobs' ends as the TypeScript does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's session backfill copies the jobs' ends as the TypeScript does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = oldJobs(), mb = oldJobs();
   const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
   try {

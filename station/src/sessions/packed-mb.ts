@@ -1,4 +1,4 @@
-// Transcripts put away, put away again and written back by the MoonBit program (station/mb src/packed, reader
+// Transcripts put away, put away again and written back by the reader (stillfail-pion, reader
 // `--builder packed`), for sessions/archive.ts: a transcript cut into its segments, compressed, read back and compared
 // with what it was by the shell (client/shell `zstd.segments`, `zstd.check`), none of its bytes on the station's thread
 // or in its heap (a 150 MB transcript was held there 16 MiB at a time, with its copy and its compressed copy). So is a
@@ -12,19 +12,11 @@
 import { tmpdir } from "node:os";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelection } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 
 /// How long a program with nothing asked of it is kept.
 export const IDLE_MS = 60_000;
-
-/// Resolve the binary for `--builder packed` (`mb` by default; `pion` via `STILLFAIL_READER_PACKED` /
-/// `config.json` `readers.packed` / `STILLFAIL_READER_ENGINE`; `shadow` is forbidden by
-/// `READER_MODES.packed.allowShadow === false`).
-function resolvePackedSelection(explicit?: string | null, readers?: () => ReaderSelectConfig): ResolvedReaderSelection {
-  return resolveReaderSelection("packed", { binary: explicit, config: readers, logAt: "archive" });
-}
 
 type Json = any;
 type Waiting = { resolve: (answer: Json) => void; reject: (error: Error) => void; at: number };
@@ -40,17 +32,17 @@ export class PackAborted extends Error {}
 export function runPackedOnce<A = Json>(
   op: string,
   args: Record<string, unknown>,
-  options?: { binary?: string; shellDir?: string; background?: boolean; signal?: AbortSignal; readers?: () => ReaderSelectConfig },
+  options?: { binary?: string; shellDir?: string; background?: boolean; signal?: AbortSignal },
 ): Promise<A> {
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(new PackAborted("workspace packing aborted"));
   return new Promise((resolve, reject) => {
     const startedAt = wall.now();
-    const sel = resolvePackedSelection(options?.binary, options?.readers);
+    const sel = readerBinary(options?.binary);
     const p = new MbProcess(
-      sel.primaryBinary,
+      sel,
       ["--builder", "packed", "--shell-dir", options?.shellDir ?? tmpdir()],
-      { background: options?.background, engine: engineOfSelection(sel), mode: "packed-once", fallbackMode: fallbackModeOf(sel.selection, "packed-once"), breaker: breakerOfSelection(sel) },
+      { background: options?.background, mode: "packed-once" },
     );
     let settled = false;
     let aborted = false;
@@ -116,7 +108,6 @@ export class PackedProgram {
   readonly #binary: string | null;
   readonly #shellDir: string;
   readonly #after: (ms: number, f: () => void) => () => void;
-  #readers: (() => ReaderSelectConfig) | undefined;
   #process: MbProcess | null = null;
   #termination: Promise<number> | null = null;
   #next = 0;
@@ -128,18 +119,17 @@ export class PackedProgram {
 
   /// `shellDir`: where the program's shell would keep its own files (it asks for none: the system's temporary
   /// directory by default). `binary`: the program (readerBinary's where none is given). `after`: the timer of IDLE_MS
-  /// (a test's own; else the wall's). `readers`: live `config.json` `readers` snapshot getter read on each spawn.
-  constructor(options: { binary?: string; shellDir?: string; after?: (ms: number, f: () => void) => () => void; readers?: () => ReaderSelectConfig } = {}) {
+  /// (a test's own; else the wall's).
+  constructor(options: { binary?: string; shellDir?: string; after?: (ms: number, f: () => void) => () => void } = {}) {
     this.#binary = options.binary ?? null;
     this.#shellDir = options.shellDir ?? tmpdir();
     this.#after = options.after ?? wall.after;
-    this.#readers = options.readers;
   }
 
   /// Whether a program runs now.
   get running(): boolean { return this.#process !== null; }
 
-  /// What the program answers `op` with `args` (mb/src/packed answer.mbt); its `error` thrown.
+  /// What the program answers `op` with `args` (stillfail-pion); its `error` thrown.
   ask<A = Json>(op: string, args: Record<string, unknown>): Promise<A> {
     if (this.#closed) return Promise.reject(new PackedProgramStopped("station stopping"));
     return new Promise((resolve, reject) => {
@@ -160,8 +150,8 @@ export class PackedProgram {
 
   #start(): MbProcess {
     if (this.#process !== null) return this.#process;
-    const sel = resolvePackedSelection(this.#binary, this.#readers);
-    const child = new MbProcess(sel.primaryBinary, ["--builder", "packed", "--shell-dir", this.#shellDir], { engine: engineOfSelection(sel), fallbackMode: fallbackModeOf(sel.selection), breaker: breakerOfSelection(sel) });
+    const sel = readerBinary(this.#binary);
+    const child = new MbProcess(sel, ["--builder", "packed", "--shell-dir", this.#shellDir]);
     this.started++;
     this.#process = child;
     child.on("message", (answer: Json) => {

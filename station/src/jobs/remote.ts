@@ -16,8 +16,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { access, link, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { DISK_LOW_BYTES, diskFree } from "../ops/disk.ts";
-import { treeBytes } from "../ops/storage.ts";
+import { DISK_LOW_BYTES, type DiskTier, DiskLowGate, diskFree, diskTier } from "../ops/disk.ts";
+import { diskOf, treeBytes } from "../ops/storage.ts";
 import { walkBounded } from "../ops/walk.ts";
 import { portableComponent, relativeParts } from "../ops/paths.ts";
 import { PlaceRefused, Places } from "../ops/places.ts";
@@ -27,6 +27,7 @@ import { recordTracePayload, type Traces } from "../mesh/traces.ts";
 import { log } from "../ops/log.ts";
 import { wall } from "../ops/fibers.ts";
 import { type Cloud, UNPROTECTED } from "../cloud/state.ts";
+import type { JobEnd } from "../store/job-ends.ts";
 import { type Json, type Store } from "../store/store.ts";
 import { type Jobs, jobJson, tail } from "./jobs.ts";
 import { detailed, summary } from "./load.ts";
@@ -38,7 +39,18 @@ import { Bulk, LINK, PACKED, patchOf } from "./dirsync.ts";
 import { DEFAULT_LIMIT, WorkspaceReader } from "./workspace-size.ts";
 import { MEASURE_UP_TO, measuredUpTo } from "../sessions/footprint.ts";
 import { removeTree } from "../sessions/archive.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
+import type { RescueBinding, RescuePeerCache } from "../rescue/trust.ts";
+import {
+  RESCUE_PING_TIMEOUT_MS,
+  RESCUE_PRIMARY_CHECK_MS,
+  type RescueDialFn,
+  type RescueFetchFn,
+  type ResolvedRescueTarget,
+  executeRescueUpgrade,
+  formatRescueToolResult,
+  isRescueMutatingAction,
+  parseRescueToolArgs,
+} from "../rescue/client.ts";
 import { COLAB_GPUS, type ColabAccount, type ColabGpu, SANDBOX, SANDBOX_NAME_RE, type Sandbox, ensureIdentity, isColab, parseRemoteSandbox, sandboxDescribed } from "../agents/sandbox.ts";
 
 // The requests between stations are the platform's bus (mesh/bus.ts); its types, here as they always were.
@@ -60,8 +72,11 @@ export const GIVE_UP_MS = 10 * 60_000;
 /// its tasks made there; the next start syncs it anew. Chats made one for each worktree and kept them all: 204 of
 /// one session's, enough to fill the station's disk in hours (2026-10-20).
 export const MIRROR_IDLE_MS = 24 * 3600 * 1000;
-/// With the station's disk low (`relieve`), a mirror used within this stays.
+/// With the station's disk under the soft mark (`relieve`), a mirror used within this stays.
 export const MIRROR_RECENT_MS = 3600 * 1000;
+/// With the station's disk critically low (under `diskLow`), only mirrors or rooms used within this stay
+/// (exceeding `seen`'s 60 s `session.json` write throttle even across restarts, plus an in-flight `sync.commit -> task.start` handoff).
+export const MIRROR_LOW_RECENT_MS = 2 * 60 * 1000;
 
 export type RemoteOptions = {
   /// The data directory: remote/ and mesh/cloud.json in it.
@@ -80,6 +95,8 @@ export type RemoteOptions = {
   places?: Places;
   /// The bytes free on the disk holding `path` (tests say how full it is). Default: statfs.
   diskFree?: (path: string) => number | Promise<number>;
+  /// Optional local disk-tier probe for low-disk admission gating (tests inject deterministic tiers).
+  diskTier?: () => Promise<DiskTier>;
   /// Remove a mirror's tree. Tests can hold or fail the removal to exercise interrupted requests.
   removeMirror?: (path: string) => Promise<void>;
   /// How a closed session's task directory is removed (tests hold it to come between).
@@ -92,8 +109,23 @@ export type RemoteOptions = {
   acceptAutoChats?: () => boolean;
   /// Active OTLP traces batcher for internal `station.task` spans.
   traces?: () => Traces | null;
-  /// Live `config.json` `readers` snapshot getter for `--builder footprint` workspace size reads.
-  readers?: () => ReaderSelectConfig;
+  /// Lazily reads `<data>/rescue/node_id` and signs the domain-separated binding for `describe`.
+  rescueBinding?: () => Promise<RescueBinding | null>;
+  /// Persisted offline cache of cryptographically verified peer `rescueId` bindings.
+  rescuePeerCache?: RescuePeerCache;
+  /// Resolves the effective relays/disabledRelays for a workspace peer (used when caching peer `rescueId`).
+  rescueAddrFor?: (stationId: string, workspace: string) => { relays: string[]; disabledRelays: string[] };
+  /// Dedicated one-shot `stillfail/rescue/1` dialer (never shares PeerCall pools).
+  rescueDial?: () => RescueDialFn | null;
+  /// Fail-closed target resolver (`workspace`, `station` -> verified `ResolvedRescueTarget`).
+  rescueTargetFor?: (workspace: string, station: string) => Promise<ResolvedRescueTarget>;
+  /// Cloud origin URL for fetching signed slow-channel `releases/rescue.json` during `upgrade_rescue`.
+  rescueOrigin?: () => string | null;
+  /// Optional HTTP fetcher override for `upgrade_rescue` tests.
+  rescueFetch?: RescueFetchFn;
+  /// How the program's `store.jobsEnds` (its tasks' expiry) is answered (the readers', off the station's thread:
+  /// read/pool.ts `jobsEnds`). None: the store's, on it (tests).
+  jobsEnds?: (ids: readonly string[]) => Promise<Record<string, JobEnd>>;
 };
 
 /// A start that syncs a directory answers within this, synced or not (the sync goes on): an agent's tool call is given
@@ -107,6 +139,22 @@ export const GETS_MAX = 200;
 /// unanswered: not as offline, which it does not know (2026-11-14: one up and updating itself, asked by a station whose
 /// relay was at 8 s, was listed offline and its person told so).
 export const LIST_WAIT_MS = 2000;
+/// Maximum concurrent `describe` RPCs fanned out to tasks-only rigs during `station_list` / sandbox discovery.
+export const LIST_RIG_CONCURRENCY = 16;
+
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 /// station_list {station} waits this long for the one station asked before it says it did not answer.
 export const LIST_ALONE_WAIT_MS = 10_000;
 /// A station asked how busy it is (`describe`'s `load`) says it does not know when measuring takes longer than this.
@@ -127,7 +175,8 @@ function heard(got: { ok: Json } | { error: Error } | null, seen: Json): Json {
     return { ...copy, unanswered: `${error.message}; not known to be offline: ask it alone` };
   }
   const says = field(got.ok, "version");
-  return { ...(typeof says === "string" ? { version: says } : copy), load: summary(field(got.ok, "load")) };
+  const diskLow = field(got.ok, "diskLow") === true;
+  return { ...(typeof says === "string" ? { version: says } : copy), ...(diskLow ? { diskLow: true } : {}), load: summary(field(got.ok, "load")) };
 }
 
 const text = (v: Json, key: string): string => (v !== null && typeof v === "object" && typeof v[key] === "string" ? v[key] : "");
@@ -185,11 +234,11 @@ export async function latestIn(path: string, most = LATEST_MOST): Promise<number
 /// free (2026-11-25). The disk's size not known: REMOTE_BUDGET_UNKNOWN.
 export const REMOTE_BUDGET_UNKNOWN = 32 * 1024 ** 3;
 export const remoteBudget = (total: number | null): number => (total === null || !(total > 0) ? REMOTE_BUDGET_UNKNOWN : Math.floor(total * 0.15));
-/// A room used within this stays, over its budget or not (the program's, remote_target.mbt `room_recent_ms`).
+/// A room used within this stays, over its budget or not (the program's `room_recent_ms`).
 export const ROOM_RECENT_MS = 3600_000;
 /// A task done here (remote/incoming/<task>), and one started from here whose end was told (remote/outgoing/<id>.json),
 /// kept this long after: 3,255 of the first on a station of five days (2026-11-15), as a session's tasks were never
-/// swept (the program's sweep leaves them to their room). The program's (remote_target.mbt `tasks_kept_ms`).
+/// swept (the program's sweep leaves them to their room). The program's (stillfail-pion `tasks_kept_ms`).
 export const TASKS_KEPT_MS = 7 * 24 * 3600_000;
 
 /// Path::with_extension: the file name's extension replaced (or added).
@@ -249,9 +298,10 @@ export async function filePath(root: string, relative: string, create: boolean):
   });
   if (bad || parts.length === 0) throw new Error("file path must be relative, without . or ..");
   let out = root;
-  for (const part of parts) {
+  for (const [i, part] of parts.entries()) {
     out = join(out, part);
-    if (await isLink(out)) throw new Error("file path contains a symbolic link");
+    // Which part is the link, so the agent can name the file another way.
+    if (await isLink(out)) throw new Error(`file path contains a symbolic link: ${join(...parts.slice(0, i + 1))}. Transfers never follow links: name the file by a path without one`);
   }
   if (create) await mkdir(dirname(out), { recursive: true });
   return out;
@@ -292,6 +342,24 @@ const REMOTE_SANDBOX_READ_OR_CLEANUP = new Set([
   "task.list", "task.mirrors", "task.clean", "sync.changes", "file.get", "session.close", "session.size",
 ]);
 
+/// Refusal returned to callers attempting to prepare/start remote tasks, write mirrors, or upload
+/// files to a target station whose data volume is in the low-disk tier.
+export const REMOTE_DISK_LOW_REFUSAL =
+  "target station disk is low (below low-disk threshold); refusing new remote tasks, mirror writes, and uploads — pick another station from station_list or clean unused mirrors";
+
+const REMOTE_DISK_WRITE_METHODS = new Set([
+  "task.prepare",
+  "task.start",
+  "sync.begin",
+  "sync.put",
+  "sync.commit",
+  "file.put",
+]);
+
+/// Whether an inbound peer remote-task RPC allocates disk or starts new remote work and must be
+/// refused while local disk is in the low tier (read, stop, download, and cleanup stay allowed).
+export const isRemoteDiskWriteMethod = (method: string): boolean => REMOTE_DISK_WRITE_METHODS.has(method);
+
 type RemoteSandboxEntry = { id: string; name: string; host: string; hostId: string; gpu: ColabGpu; accounts: number };
 const REMOTE_SANDBOXES_TTL_MS = 30_000;
 
@@ -299,8 +367,8 @@ const REMOTE_SANDBOXES_TTL_MS = 30_000;
 const REMOTE_KEY = "#remote";
 
 /// The remote tasks (station_task: tasks of other stations here, this station's sessions' tasks there). What they are
-/// and do runs in the sessions' MoonBit program (station/mb src/reader/remote.mbt, remote_target.mbt,
-/// remote_source.mbt), the pseudo-actor `#remote` of the program the jobs run in. This is what of them is the
+/// and do runs in the sessions' program (stillfail-pion
+/// `--sessions`), the pseudo-actor `#remote` of the program the jobs run in. This is what of them is the
 /// transport's and the machine's, which the program asks for (`asked`): the requests to and from the other stations and
 /// the bytes that go with them (a directory sync's packed requests, the program's), the folders
 /// macOS protects, the load, the cloud's state; and what the station's own parts read at once: a session's shared
@@ -309,6 +377,7 @@ const REMOTE_KEY = "#remote";
 export class Remote {
   readonly root: string;
   readonly store: Store;
+  private readonly readJobsEnds: (ids: readonly string[]) => Promise<Record<string, JobEnd>>;
   /// One bounded queue for both this station's workspaces and those of other stations' tasks.
   readonly workspaceReader: WorkspaceReader;
   private data: string;
@@ -323,6 +392,7 @@ export class Remote {
   private serial: Promise<unknown> = Promise.resolve();
   /// When each source session's room was last used here (`seen`), as its record says once written.
   private seenAt = new Map<string, number>();
+  private seenWrittenAt = new Map<string, number>();
   /// What chats used of other stations' workspaces (`usedPath`; null: none), as the program told it (`used`) or as
   /// changed here and asked of it: what `workspaceTargets` says of every chat shown, again and again, read from the disk
   /// each time on the station's thread, 16 of them held it 2.5 s on a station short of memory (2026-11-03).
@@ -341,8 +411,10 @@ export class Remote {
   private scope: Scope.Closeable;
   private run: (effect: Effect.Effect<void>) => Promise<void>;
   private diskFree: (path: string) => number | Promise<number>;
+  private diskGate: DiskLowGate;
   private removeMirror: (path: string) => Promise<void>;
   private described: ((peer: string, workspace: string) => Json) | null = null;
+  private connectorDescription: ((workspace: string) => Json) | null = null;
   private acceptAutoChats: (() => boolean) | null = null;
   private traces: (() => Traces | null) | null = null;
   private version: string;
@@ -367,21 +439,40 @@ export class Remote {
   /// Where this process lands a sync's packed pieces for the program (`answer`): its own, as the next Node of a
   /// handover answers beside it.
   private landing: string;
+  private rescueBinding: (() => Promise<RescueBinding | null>) | null;
+  private rescuePeerCache: RescuePeerCache | null;
+  private rescueAddrFor: ((stationId: string, workspace: string) => { relays: string[]; disabledRelays: string[] }) | null;
+  private rescueDial: (() => RescueDialFn | null) | null;
+  private rescueTargetFor: ((workspace: string, station: string) => Promise<ResolvedRescueTarget>) | null;
+  private rescueOrigin: (() => string | null) | null;
+  private rescueFetch: RescueFetchFn | undefined;
 
   constructor(options: RemoteOptions) {
     this.data = options.data;
+    // (looked up on each call, not bound once: a test may replace the store's)
+    this.readJobsEnds = options.jobsEnds ?? (async (ids) => this.store.jobsEnds(ids));
     this.version = options.version ?? runningVersion();
     this.acceptAutoChats = options.acceptAutoChats ?? null;
     this.traces = options.traces ?? null;
+    this.rescueBinding = options.rescueBinding ?? null;
+    this.rescuePeerCache = options.rescuePeerCache ?? null;
+    this.rescueAddrFor = options.rescueAddrFor ?? null;
+    this.rescueDial = options.rescueDial ?? null;
+    this.rescueTargetFor = options.rescueTargetFor ?? null;
+    this.rescueOrigin = options.rescueOrigin ?? null;
+    this.rescueFetch = options.rescueFetch;
     this.store = options.store;
     this.workspaceReader = new WorkspaceReader(
       () => this.store.now(),
-      (path, limit, signal) => measuredUpTo(path, limit, signal, MEASURE_UP_TO, true, options.readers),
+      (path, limit, signal) => measuredUpTo(path, limit, signal, MEASURE_UP_TO, true),
     );
     this.jobs = options.jobs;
     this.notify = options.notify;
     this.places = options.places ?? new Places({ own: options.data });
     this.diskFree = options.diskFree ?? diskFree;
+    const diskProbe = options.diskTier ?? (() => diskOf(this.data).then((d) => diskTier(d.free, d.total), () => "ok" as const));
+    const diskNow = options.clock ? () => options.clock!.currentTimeMillisUnsafe() : () => this.store.now();
+    this.diskGate = new DiskLowGate(diskProbe, { now: diskNow });
     this.removeMirror = options.removeMirror ?? ((path) => removeTree(path, { force: true }));
     this.removeTask = options.removeTask ?? ((path) => removeTree(path, { force: true }));
     this.root = join(options.data, "remote");
@@ -420,12 +511,28 @@ export class Remote {
     return await this.program.call(REMOTE_KEY, method, args);
   }
 
+  /// Updates the low-disk admission gate from periodic disk sampling (`relieving()`).
+  setDiskTier(tier: DiskTier): void {
+    this.diskGate.update(tier);
+  }
+
+  /// Whether incoming remote tasks, mirror writes, and file uploads are currently paused due to low disk.
+  diskLowPaused(): boolean {
+    return this.diskGate.paused();
+  }
+
   /// A request of another station's taken in here (`otherwise`): its bytes, if any, kept for the program to have
   /// written where it says (`bytes`); an answer's (a file asked for whole) sent after it. A sync's packed pieces
   /// (`sync.put`, PACKED at most) are landed in a file first, named to the program (`landed`), which unpacks and writes
-  /// them itself (station/mb src/reader/dirsync.mbt `put_blobs`): its thousands of small files' writes, stats and renames
+  /// them itself (stillfail-pion `put_blobs`): its thousands of small files' writes, stats and renames
   /// held this thread for seconds when they were Node's (2026-11-15: 6.0 s and 4.2 s on a station short of memory).
   private async answer(workspace: string, peer: string, request: Json): Promise<Json> {
+    const method = text(request, "method");
+    if (isRemoteDiskWriteMethod(method) && (await this.diskGate.isPaused())) {
+      const incoming = bytesOf(request);
+      if (incoming !== null) await stopBytes(incoming).catch(() => undefined);
+      throw new Refused(REMOTE_DISK_LOW_REFUSAL);
+    }
     let canonicalSandbox: string | null = null;
     const sbName = typeof request?.sandbox === "string" ? request.sandbox : "";
     if (sbName !== "") {
@@ -484,6 +591,7 @@ export class Remote {
 
   /// What the program asks of the station for the remote tasks.
   private async asked(f: string, args: Json[]): Promise<Json> {
+    if (f === "store.jobsEnds") return await this.readJobsEnds(Array.isArray(args[0]) ? (args[0] as string[]) : []);
     if (f.startsWith("store.")) {
       const method = f.slice("store.".length);
       const store = this.store as unknown as Record<string, (...a: Json[]) => Json>;
@@ -507,6 +615,7 @@ export class Remote {
         return this.seenAt.get(a) ?? null;
       case "node.forgetSeen":
         this.seenAt.delete(a);
+        this.seenWrittenAt.delete(a);
         return null;
       case "node.closeRoom":
         return this.closeRoom(a, b, c);
@@ -571,14 +680,14 @@ export class Remote {
         try {
           await this.places.directory(a, { lang: "en", agent: true, self: true });
         } catch (e) {
-          if (e instanceof PlaceRefused && (e.code === "gone" || e.code === "not_a_directory")) throw new Error(`${a} is not a directory`);
+          if (e instanceof PlaceRefused && (e.reason === "gone" || e.reason === "not_a_directory")) throw new Error(`${a} is not a directory`);
           throw e;
         }
         return null;
       case "node.resolve":
         return resolve(a);
       case "node.syncPacking": {
-        // Where the program has the shell pack a sync's next request (dirsync_source.mbt `flush_pieces`), which it
+        // Where the program has the shell pack a sync's next request (stillfail-pion `flush_pieces`), which it
         // removes once sent: this process's own, as what lands here is (`answer`).
         await mkdir(this.landing, { recursive: true });
         return join(this.landing, `${++this.bytesNext}.out.zst`);
@@ -717,15 +826,16 @@ export class Remote {
   }
 
   /// Makes a source session's shared directory and notes when it was last used (at most once a minute): `write`, its
-  /// record is to be written saying `now` (the program's: remote.mbt `seen`).
+  /// record is to be written saying `now` (the program's: stillfail-pion `seen`).
   private seen(workspace: string, peer: string, session: string): { work: string; write: boolean; now: number } {
     const room = this.room(workspace, peer, session);
     const now = this.store.now();
-    // Used within the minute: noted already (its record's write may still be on its way: `closeHere` asks this too).
-    const last = this.seenAt.get(room);
+    this.seenAt.set(room, now);
+    // Written within the minute: noted on disk already (its record's write may still be on its way: `closeHere` asks `seenAt`).
+    const last = this.seenWrittenAt.get(room);
     if (last !== undefined && now - last < 60_000) return { work: join(room, "work"), write: false, now };
     mkdirSync(join(room, "work"), { recursive: true }); // sync: work() gives the directory at once; once a minute a room
-    this.seenAt.set(room, now);
+    this.seenWrittenAt.set(room, now);
     return { work: join(room, "work"), write: true, now };
   }
 
@@ -750,6 +860,7 @@ export class Remote {
       moved = true;
     } catch {}
     this.seenAt.delete(room);
+    this.seenWrittenAt.delete(room);
     return { aside, room: moved ? roomGone : null };
   }
 
@@ -759,13 +870,21 @@ export class Remote {
     await this.call("sweep", [now]);
   }
 
-  /// The disk of the station's data has less than DISK_LOW_BYTES free: mirrors go, the longest unused first (the
-  /// program's).
+  /// The disk of the station's data has less than `below` bytes free: mirrors go, the longest unused first (the
+  /// program's). When `evictRooms` is true (critical `< diskLow`), idle remote session rooms go after mirrors if the
+  /// disk is still under `below`.
   /// `below`: what counts as low (under the soft mark the mirrors go sooner: ops/disk.ts).
-  async relieve(now: number, below = DISK_LOW_BYTES): Promise<void> {
+  async relieve(
+    now: number,
+    below = DISK_LOW_BYTES,
+    options?: { recentMs?: number; evictRooms?: boolean },
+  ): Promise<void> {
     this.lowBelow = below;
+    const args: unknown[] = options === undefined
+      ? [now]
+      : [now, options.recentMs ?? MIRROR_RECENT_MS, options.evictRooms ?? false];
     try {
-      await this.call("relieve", [now]);
+      await this.call("relieve", args);
     } finally {
       this.lowBelow = DISK_LOW_BYTES;
     }
@@ -779,7 +898,7 @@ export class Remote {
     return { expired, freed };
   }
 
-  /// remote/sessions held to `budget` (the program's, remote_target.mbt `budget`): the mirrors not in use go first, the
+  /// remote/sessions held to `budget` (the program's `budget`): the mirrors not in use go first, the
   /// longest unused first; then the rooms with no task running there, the longest unused first. One used within
   /// ROOM_RECENT_MS, and anything a task runs in, stays. The bytes freed.
   async budget(now: number, budget: number): Promise<number> {
@@ -787,7 +906,7 @@ export class Remote {
     return typeof freed === "number" ? freed : 0;
   }
 
-  /// Tasks long over let go of (the program's, remote_target.mbt `expire`): remote/incoming/<task> whose job ended
+  /// Tasks long over let go of (the program's `expire`): remote/incoming/<task> whose job ended
   /// TASKS_KEPT_MS ago (or the store no longer has, and unchanged as long), and remote/outgoing/<id>.json told its end
   /// (`delivered`) and unchanged as long. How many.
   async expire(now: number): Promise<number> {
@@ -878,7 +997,7 @@ export class Remote {
   }
 
   /// The source remembers which stations a session ran tasks on, to ask them to clean up when it closes: kept here at
-  /// once, written by the program (remote_source.mbt `record_use`, which a station_task of the program's calls itself).
+  /// once, written by the program (stillfail-pion `record_use`, which a station_task of the program's calls itself).
   recordUse(workspace: string, session: string, station: string): void {
     const path = this.usedPath(session);
     let had: Json | null;
@@ -903,7 +1022,7 @@ export class Remote {
   }
 
   /// A session was archived or deleted: its tasks on other stations stop and their directories are removed. Asked until
-  /// each station has answered (30 days at most), across restarts (the program's: remote_source.mbt `close_session`).
+  /// each station has answered (30 days at most), across restarts (the program's: stillfail-pion `close_session`).
   closeSession(session: string): void {
     const path = this.usedPath(session);
     let had: Json | null = null;
@@ -931,6 +1050,13 @@ export class Remote {
   setShares(shares: Inbox): void {
     this.bus.on("share.", shares);
   }
+
+  /// Each station's `describe` of `workspace` as one fan-out gives them all (the hub's, mesh/hub-sync.ts), by station:
+  /// what station_list says of those, none asked individually; null where there is no such read (each is asked, as ever).
+  setDescribedAll(all: ((workspace: string) => Promise<Map<string, { ok: Json } | { error: Error }> | null>) | null): void {
+    this.describedAll = all;
+  }
+  private describedAll: ((workspace: string) => Promise<Map<string, { ok: Json } | { error: Error }> | null>) | null = null;
 
   /// Where requests about the agents' memory go (memory.*, share/memory.ts): the stations of the workspace it is of.
   setMemory(memory: Inbox): void {
@@ -967,6 +1093,10 @@ export class Remote {
     this.described = more;
   }
 
+  setConnectorDescription(models: ((workspace: string) => Json) | null): void {
+    this.connectorDescription = models;
+  }
+
   /// `what`, or null when it has not settled within `ms` on the clock (it goes on); its rejection as `error`.
   private async bounded<T>(what: Promise<T>, ms: number): Promise<{ ok: T } | { error: Error } | null> {
     let out: { ok: T } | { error: Error } | null = null;
@@ -989,6 +1119,7 @@ export class Remote {
   /// `describe`'s answer: what this station takes, and how busy it is (`load`, LOAD_WAIT_MS at most).
   private async describe(peer = "", workspace = ""): Promise<Json> {
     const answer: Json = { protocol: 1, version: this.version, os: OS, arch: ARCH, tasks: true, sessions: true, messages: true, reads: true, files: true, chats: true, acceptAutoChats: this.acceptAutoChats?.() === true, sync: 1, smallTasks: 1, fileChunkBytes: CHUNK, maxFileBytes: MAX_FILE };
+    if (await this.diskGate.isPaused()) answer.diskLow = true;
     if (this.load !== null) answer.load = await this.measuredLoad();
     const ws = workspace || undefined;
     const colabAccts = this.colabAccounts?.(ws) ?? [];
@@ -998,7 +1129,31 @@ export class Remote {
         answer.sandboxes = colabBoxes.map((d) => ({ name: d.name, kind: "colab", gpu: d.gpu, accounts: colabAccts.length }));
       }
     }
-    return this.described === null ? answer : { ...answer, ...this.described(peer, workspace) };
+    if (this.rescueBinding !== null) {
+      const bound = await this.rescueBinding().catch(() => null);
+      if (bound !== null) {
+        answer.rescueId = bound.rescueId;
+        answer.rescueBindSig = bound.rescueBindSig;
+        if (
+          bound.rescueDirectAddrs !== undefined &&
+          bound.rescueDirectAddrs.length > 0 &&
+          bound.rescueDirectExpiryMs !== undefined &&
+          bound.rescueBindV2Sig !== undefined
+        ) {
+          answer.rescueDirectAddrs = bound.rescueDirectAddrs;
+          answer.rescueDirectExpiryMs = bound.rescueDirectExpiryMs;
+          answer.rescueBindV2Sig = bound.rescueBindV2Sig;
+        }
+      }
+    }
+    return { ...answer, ...this.described?.(peer, workspace), ...this.connectorDescription?.(workspace) };
+  }
+
+  private recordRescueFromDescribe(id: string, name: string, workspace: string, described: Json): void {
+    if (this.rescuePeerCache === null || !described || typeof described !== "object") return;
+    if (typeof described.rescueId !== "string" || typeof described.rescueBindSig !== "string") return;
+    const addr = this.rescueAddrFor ? this.rescueAddrFor(id, workspace) : { relays: [], disabledRelays: [] };
+    void this.rescuePeerCache.recordFromDescribe(id, name, described, addr.relays, addr.disabledRelays, wall.now()).catch(() => undefined);
   }
 
   /// This station's own description (load, mode, sessions) without sending a peer RPC to itself.
@@ -1039,18 +1194,22 @@ export class Remote {
       return [];
     }
     const own = this.ownId();
-    const peers = [roster?.stations, roster?.rigs].flatMap((list) => (Array.isArray(list) ? list : []));
+    const fullPeers = Array.isArray(roster?.stations) ? (roster.stations as Json[]) : [];
+    const rigPeers = Array.isArray(roster?.rigs) ? (roster.rigs as Json[]) : [];
     const found: RemoteSandboxEntry[] = [];
-    await Promise.all(
-      peers.map(async (entry: Json) => {
-        const id = text(entry, "id");
-        if (id === "" || id === own) return;
-        const got = await this.bounded(this.ask(id, { method: "describe", workspace }), LIST_WAIT_MS);
-        if (got !== null && "ok" in got) {
-          found.push(...this.advertisedSandboxes(id, text(entry, "name") || id, got.ok));
-        }
-      }),
-    );
+    const probe = async (entry: Json) => {
+      const id = text(entry, "id");
+      if (id === "" || id === own) return;
+      const got = await this.bounded(this.ask(id, { method: "describe", workspace }), LIST_WAIT_MS);
+      if (got !== null && "ok" in got) {
+        this.recordRescueFromDescribe(id, text(entry, "name") || id, workspace, got.ok);
+        found.push(...this.advertisedSandboxes(id, text(entry, "name") || id, got.ok));
+      }
+    };
+    await Promise.all([
+      Promise.all(fullPeers.map(probe)),
+      mapBounded(rigPeers, LIST_RIG_CONCURRENCY, probe),
+    ]);
     this.remoteSandboxesCache.set(workspace, { at: this.store.now(), entries: found });
     return found;
   }
@@ -1066,25 +1225,34 @@ export class Remote {
     // Its rigs in safe mode not checked by their owner yet, listed not asked (FB-45).
     const waitingRigs = (Array.isArray(roster?.rigsWaiting) ? (roster.rigsWaiting as Json[]) : []).map(rigWaiting);
     const remoteSandboxes: RemoteSandboxEntry[] = [];
+    // (through the hub: every station's describe in one read; one it has none of is asked as ever)
+    const all = this.describedAll === null ? null : await this.describedAll(workspace).catch(() => null);
     const listed = await Promise.all(
       stations.map(async (entry: Json) => {
         const id = text(entry, "id");
         if (id === "") return entry;
         const { version: seen, ...rest } = entry;
-        if (id === own) return { ...rest, here: true, version: this.version, load: summary((await this.describe("", workspace)).load ?? null) };
-        const got = await this.bounded(this.ask(id, { method: "describe", workspace }), LIST_WAIT_MS);
+        if (id === own) {
+          const self = await this.describe("", workspace);
+          return { ...rest, here: true, version: this.version, ...(self.diskLow === true ? { diskLow: true } : {}), load: summary(self.load ?? null) };
+        }
+        const kept = all?.get(id);
+        const got = kept !== undefined ? kept : await this.bounded(this.ask(id, { method: "describe", workspace }), LIST_WAIT_MS);
         if (got !== null && "ok" in got) {
+          this.recordRescueFromDescribe(id, text(entry, "name") || id, workspace, got.ok);
           remoteSandboxes.push(...this.advertisedSandboxes(id, text(entry, "name") || id, got.ok));
         }
         return { ...rest, ...heard(got, seen) };
       }),
     );
     // Its stations that only run tasks (rigs: rigs/module.ts says whose each is and who may use it) after the whole
-    // ones, in the same list, `mode: "tasks"`: asked the same way, at once.
+    // ones, in the same list, `mode: "tasks"`: probed with bounded concurrency so large rig rosters do not flood dials.
     const rigs = Array.isArray(roster?.rigs) ? (roster.rigs as Json[]) : [];
     const said = this.rigs;
-    const listedRigs = rigs.length === 0 || said === null ? [] : await Promise.all(
-      rigs.map(async (rig: Json) => {
+    const listedRigs = rigs.length === 0 || said === null ? [] : await mapBounded(
+      rigs,
+      LIST_RIG_CONCURRENCY,
+      async (rig: Json) => {
         const entry = { id: text(rig, "id"), name: text(rig, "name") };
         const got = await this.bounded(this.ask(entry.id, { method: "describe", workspace }), LIST_WAIT_MS);
         const described = got !== null && "ok" in got ? got.ok : null;
@@ -1092,7 +1260,7 @@ export class Remote {
           remoteSandboxes.push(...this.advertisedSandboxes(entry.id, entry.name || entry.id, described));
         }
         return { ...entry, ...(await said(workspace, session, rig, described)), ...heard(got, field(rig, "version")) };
-      }),
+      },
     );
     this.remoteSandboxesCache.set(workspace, { at: this.store.now(), entries: remoteSandboxes });
     // Its sandboxes too (agents/sandbox.ts), by `sandbox:<name>`: nothing to ask, they are this station's;
@@ -1247,14 +1415,59 @@ export class Remote {
     return join(this.root, "outgoing", `${hash([workspace, session, station, key])}.json`);
   }
 
+  /// Best-effort 2 s one-shot `stillfail/rescue/1` ping when a single station's primary `describe` is unanswered.
+  private async probeRescuePing(workspace: string, station: string): Promise<Json | null> {
+    if (this.rescueTargetFor === null || this.rescueDial === null) return null;
+    const dial = this.rescueDial();
+    if (dial === null) return null;
+    let target: ResolvedRescueTarget;
+    try {
+      target = await this.rescueTargetFor(workspace, station);
+    } catch {
+      return null;
+    }
+    try {
+      const res = await dial(target.addr, { op: "ping", args: {} }, RESCUE_PING_TIMEOUT_MS);
+      if (res.head.ok) {
+        return {
+          reachable: true,
+          rescueId: target.rescueId,
+          ping: res.head.result ?? null,
+          hint: "primary station did not answer, but stillfail-rescue is reachable; use station_rescue (diag/service/rollback_app/exec) to diagnose or recover",
+        };
+      }
+      return { reachable: false, rescueId: target.rescueId, error: res.head.error ?? "rescue ping failed" };
+    } catch (error) {
+      return { reachable: false, rescueId: target.rescueId, error: (error as Error).message };
+    }
+  }
+
   /// station_list (the program's tool asks it here): the stations of the workspace, or one in detail.
   private async stationList(workspace: string, session: string, station: string): Promise<Json> {
     if (station === "") return this.listStations(workspace, session);
     if (station === this.ownId()) return detailed(await this.describe("", workspace));
     // Waited for longer than in the list: one starting or updating itself has its time to answer.
     const got = await this.bounded(this.ask(station, { method: "describe", workspace }), LIST_ALONE_WAIT_MS);
-    if (got === null) return { id: station, unanswered: `did not answer within ${LIST_ALONE_WAIT_MS / 1000} s; not known to be offline (it may be starting or updating): ask again in a minute` };
-    if ("error" in got) throw got.error;
+    if (got === null) {
+      const rescue = await this.probeRescuePing(workspace, station);
+      return {
+        id: station,
+        unanswered: `did not answer within ${LIST_ALONE_WAIT_MS / 1000} s; not known to be offline (it may be starting or updating): ask again in a minute`,
+        ...(rescue !== null ? { rescue } : {}),
+      };
+    }
+    if ("error" in got) {
+      const rescue = await this.probeRescuePing(workspace, station);
+      if (rescue !== null && field(rescue, "reachable") === true) {
+        return {
+          id: station,
+          unanswered: (got.error as Error).message,
+          rescue,
+        };
+      }
+      throw got.error;
+    }
+    this.recordRescueFromDescribe(station, station, workspace, got.ok);
     return detailed(got.ok);
   }
 
@@ -1493,7 +1706,7 @@ export class Remote {
     return out;
   }
 
-  /// What a directory sync of `dir` sends from here (the program's listing: dirsync_source.mbt `list_local`), for the
+  /// What a directory sync of `dir` sends from here (the program's listing: stillfail-pion `list_local`), for the
   /// tests that compare it with what the TypeScript listed (test/dirsync-reference.ts).
   async listLocal(dir: string): Promise<Json> {
     return await this.call("listLocal", [dir]);
@@ -1501,7 +1714,35 @@ export class Remote {
 
   /// What the station_* tools do, as `session`: among the stations of its workspace (the program's).
   async tool(tool: string, session: string, args: Json): Promise<Json> {
+    if (tool === "station_rescue") return await this.stationRescue(session, args ?? {});
     return await this.call("tool", [tool, session, args]);
+  }
+
+  /// station_rescue: dedicated one-shot dial over `stillfail/rescue/1` to a verified peer's rescue daemon.
+  private async stationRescue(session: string, args: Record<string, unknown>): Promise<Json> {
+    if (this.rescueTargetFor === null || this.rescueDial === null) {
+      throw new Error("station_rescue is unavailable on this station");
+    }
+    const dial = this.rescueDial();
+    if (dial === null) throw new Error("station mesh is not ready");
+    const ws = this.workspace(this.store.sessionWs(session) ?? null);
+    const stationArg = typeof args.station === "string" ? args.station : "";
+    const parsed = parseRescueToolArgs(args);
+    const target = await this.rescueTargetFor(ws, stationArg);
+    if (parsed.action === "upgrade_rescue") {
+      const origin = this.rescueOrigin?.() ?? "";
+      return await executeRescueUpgrade(target, parsed, origin, dial, this.rescueFetch);
+    }
+    if (isRescueMutatingAction(parsed.action) && !parsed.force) {
+      const probe = await this.bounded(this.ask(target.stationId, { method: "describe", workspace: ws }), RESCUE_PRIMARY_CHECK_MS);
+      if (probe !== null && !("error" in probe)) {
+        throw new Error(
+          `primary station ${target.name} is reachable (answered describe); use station_task for normal operations (pass force: true with a non-empty reason only if primary tasks/DB are wedged despite answering describe)`,
+        );
+      }
+    }
+    const res = await dial(target.addr, { op: parsed.op, args: parsed.args, body: parsed.body }, parsed.timeoutMs);
+    return formatRescueToolResult(parsed.action, target, res, { force: parsed.force, reason: parsed.reason });
   }
 
   /// station_file (the program's tool asks it here): an input uploaded, an output downloaded into `root`, the session's

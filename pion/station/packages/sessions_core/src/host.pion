@@ -104,13 +104,6 @@ pub fn ShellSender::close_abandoned_tcp_handle_json(
   self.close_abandoned_handle_json("tcp.close", j)
 }
 
-pub fn ShellSender::close_abandoned_tcp_handle(
-  self : ShellSender,
-  done : host_shim::ShellDone,
-) -> Unit {
-  self.close_abandoned_op(AbandonedOp::CloseTcpHandle, done)
-}
-
 /// Abstract host I/O & clock transport so production uses `host_shim` + `sql_db` while
 /// deterministic unit tests inject `MemHostTransport` without touching OS FDs or wall clocks.
 pub struct HostTransport {
@@ -128,6 +121,8 @@ pub struct HostTransport {
   /// `false` in production (`HostTransport::live()`) so spurious/EINTR/24h-cap empty
   /// wakeups NEVER exit the loop; `true` in `MemHostTransport` so exhausted tests terminate.
   pub stop_on_empty_wait : Bool
+  /// Optional in-process direct frame sink bypassing stdout JSON-line & binary-length framing.
+  pub on_direct_frame : Option[(base_codec::Json, Option[Bytes]) -> Unit]
 }
 
 pub fn HostTransport::live() -> HostTransport {
@@ -138,7 +133,7 @@ pub fn HostTransport::live() -> HostTransport {
     shell_call: host_shim::shell_call,
     shell_sync: host_shim::shell_sync,
     write_stdout_line: fn(line : String) -> Bool {
-      host_shim::write_stdout_line(builders_core::escape_line_separators(line))
+      host_shim::write_stdout_line(host_shim::escape_line_separators(line))
     },
     write_stdout_bytes: host_shim::write_stdout,
     write_stderr_line: host_shim::write_stderr_line,
@@ -146,6 +141,7 @@ pub fn HostTransport::live() -> HostTransport {
     attach_db: sql_db::Db::attach,
     close_db: fn(db : sql_db::Db) -> Unit { db.close() },
     stop_on_empty_wait: false,
+    on_direct_frame: None,
   }
 }
 
@@ -226,23 +222,6 @@ pub fn MemHostTransport::push_round_barrier(self : MemHostTransport) -> Unit {
   self.barriers.push(self.events.length())
 }
 
-pub fn MemHostTransport::push_shell_done(
-  self : MemHostTransport,
-  id : Int64,
-  json : String,
-  error : String = "",
-  bytes : Option[Bytes] = None,
-) -> Unit {
-  self.events.push(
-    host_shim::HostEvent::ShellDone(host_shim::ShellDone::{
-      id: id,
-      error: error,
-      json: json,
-      bytes: bytes,
-    }),
-  )
-}
-
 pub fn MemHostTransport::advance_now(self : MemHostTransport, delta_ms : Int64) -> Unit {
   self.now = self.now + delta_ms
   self.wall = self.wall + delta_ms
@@ -286,7 +265,7 @@ pub fn MemHostTransport::transport(self : MemHostTransport) -> HostTransport {
       }
     },
     write_stdout_line: fn(line : String) -> Bool {
-      self.stdout_lines.push(builders_core::escape_line_separators(line))
+      self.stdout_lines.push(host_shim::escape_line_separators(line))
       true
     },
     write_stdout_bytes: fn(bytes : Bytes) -> Bool {
@@ -311,6 +290,7 @@ pub fn MemHostTransport::transport(self : MemHostTransport) -> HostTransport {
       self.db_close_count = self.db_close_count + 1
     },
     stop_on_empty_wait: self.stop_on_empty_wait,
+    on_direct_frame: None,
   }
 }
 
@@ -438,7 +418,45 @@ pub fn SessionHost::alloc_id(self : SessionHost) -> Int {
 }
 
 pub fn SessionHost::say(self : SessionHost, text : String) -> Unit {
-  let _ = (self.transport.write_stdout_line)(text)
+  match self.transport.on_direct_frame {
+    Some(cb) => match base_codec::json_parse(text) {
+      base_codec::JsonParseResult::Ok(j) => cb(j, None)
+      base_codec::JsonParseResult::Err(err) => self.note("sessions: direct say parse error: " + err)
+    }
+    None => {
+      let _ = (self.transport.write_stdout_line)(text)
+    }
+  }
+}
+
+pub fn SessionHost::say_direct(self : SessionHost, head : base_codec::Json, body : Option[Bytes]) -> Unit {
+  let norm = normalize_direct_json(head)
+  match self.transport.on_direct_frame {
+    Some(cb) => cb(norm, body)
+    None => {
+      let _ = (self.transport.write_stdout_line)(base_codec::json_stringify(norm))
+      match body {
+        Some(b) if b.length() > 0 => self.out(b)
+        _ => ()
+      }
+    }
+  }
+}
+
+pub fn SessionHost::say_agent_frame(self : SessionHost, head_line : String, body : Option[Bytes]) -> Unit {
+  match self.transport.on_direct_frame {
+    Some(cb) => match base_codec::json_parse(head_line) {
+      base_codec::JsonParseResult::Ok(j) => cb(j, body)
+      base_codec::JsonParseResult::Err(err) => self.note("sessions: direct say_agent_frame parse error: " + err)
+    }
+    None => {
+      self.say_bytes(head_line.to_bytes())
+      match body {
+        Some(b) if b.length() > 0 => self.out(b)
+        _ => ()
+      }
+    }
+  }
 }
 
 pub fn SessionHost::say_bytes(self : SessionHost, bytes : Bytes) -> Unit {
@@ -506,19 +524,6 @@ pub fn SessionHost::proc_daemon_k(
   }
   let _ = self.proc_scope.fork_daemon(name, body, fn(_e : effect::EffectError) -> Unit { () })
   true
-}
-
-/// Process-scope silent atomic manifest publish (`fs.put(temp)` + `fs.rename(temp, path)`
-/// over `ShellOwner::Process` in `self.scope`, surviving `rotate_hub_gen` with zero business
-/// frames, zero SQLite writes, and zero old-generation counter mutations).
-pub fn SessionHost::publish_manifest_k(
-  self : SessionHost,
-  path : String,
-  temp : String,
-  json : String,
-  wait_before : Option[effect::Deferred[Unit]],
-) -> effect::Deferred[effect::Exit[Unit]] {
-  self.publish_manifest_lazy_k(path, temp, fn() -> String { json }, wait_before)
 }
 
 /// Lazy-JSON variant of `publish_manifest_k` so callers waiting on an in-flight mirror
@@ -841,10 +846,7 @@ pub fn SessionHost::dispatch_event(self : SessionHost, ev : host_shim::HostEvent
           } else {
             match builders_core::decode_shell_done(done) {
               Ok((j_opt, b_opt)) => {
-                let j = match j_opt {
-                  Some(v) => v
-                  None => base_codec::json_null()
-                }
+                let j = (j_opt).unwrap_or(base_codec::json_null())
                 waiter.slot.settled = Some(j)
                 let _ = waiter.done.succeed((j, b_opt))
               }

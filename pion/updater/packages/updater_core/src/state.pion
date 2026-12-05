@@ -1,0 +1,747 @@
+// Pure transactional WAL state machine for crash-safe desktop and station self-updates.
+// Designed with zero World/IO/closures so core transition invariants are deterministic and
+// directly verifiable (unit-tested exhaustively and structured cleanly for formal extraction).
+
+import "base_codec"
+
+pub let STATE_SCHEMA_VERSION : Int = 1
+pub let DEFAULT_MAX_TRIAL_ATTEMPTS : Int = 2
+pub let MAX_BAD_BUILDS : Int = 32
+
+pub enum Phase {
+  Idle
+  Staged
+  Swapping
+  Trial
+  Committed
+  RollingBack
+}
+
+pub fn phase_to_string(p : Phase) -> String {
+  match p {
+    Phase::Idle => "idle"
+    Phase::Staged => "staged"
+    Phase::Swapping => "swapping"
+    Phase::Trial => "trial"
+    Phase::Committed => "committed"
+    Phase::RollingBack => "rolling_back"
+  }
+}
+
+pub fn phase_from_string(s : String) -> Option[Phase] {
+  if s == "idle" {
+    Some(Phase::Idle)
+  } else if s == "staged" {
+    Some(Phase::Staged)
+  } else if s == "swapping" {
+    Some(Phase::Swapping)
+  } else if s == "trial" {
+    Some(Phase::Trial)
+  } else if s == "committed" {
+    Some(Phase::Committed)
+  } else if s == "rolling_back" {
+    Some(Phase::RollingBack)
+  } else {
+    None
+  }
+}
+
+pub fn phase_eq(a : Phase, b : Phase) -> Bool {
+  phase_to_string(a) == phase_to_string(b)
+}
+
+pub struct UpdaterState {
+  pub schema_version : Int
+  pub phase : Phase
+  pub current_build : Int64
+  pub previous_build : Int64
+  pub pending_build : Int64
+  pub trial_build : Int64
+  pub trial_nonce : String
+  pub trial_pid : Int64
+  pub trial_attempts : Int
+  pub max_trial_attempts : Int
+  pub staged_path : String
+  pub staged_sha256 : String
+  pub backup_path : String
+  pub target_path : String
+  pub bad_builds : Array[Int64]
+  pub last_error : String
+  pub updated_at : Int64
+}
+
+pub struct HealthReceipt {
+  pub build : Int64
+  pub pid : Int64
+  pub nonce : String
+  pub recorded_at : Int64
+}
+
+pub struct LkgRecord {
+  pub build : Int64
+  pub updated_at : Int64
+}
+
+pub enum TrialDecision {
+  Retry(UpdaterState)
+  Rollback(UpdaterState)
+}
+
+pub enum RecoveryAction {
+  NoOp
+  ClearStaleStage
+  RestoreFromBackup
+  CommitOrRollbackTrial
+  FinishRollback
+}
+
+pub fn initial_state(current_build : Int64, now_unix : Int64 = 0L) -> UpdaterState {
+  UpdaterState::{
+    schema_version: STATE_SCHEMA_VERSION,
+    phase: Phase::Idle,
+    current_build: current_build,
+    previous_build: 0L,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: DEFAULT_MAX_TRIAL_ATTEMPTS,
+    staged_path: "",
+    staged_sha256: "",
+    backup_path: "",
+    target_path: "",
+    bad_builds: [],
+    last_error: "",
+    updated_at: now_unix,
+  }
+}
+
+pub fn is_bad_build(s : UpdaterState, build : Int64) -> Bool {
+  for i in 0..<s.bad_builds.length() {
+    if s.bad_builds[i] == build {
+      return true
+    }
+  }
+  false
+}
+
+pub fn add_bad_build(existing : Array[Int64], build : Int64) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let mut already = false
+  for i in 0..<existing.length() {
+    let v = existing[i]
+    if v == build {
+      already = true
+    }
+    out.push(v)
+  }
+  if build > 0L && !already {
+    out.push(build)
+  }
+  if out.length() > MAX_BAD_BUILDS {
+    let drop_n = out.length() - MAX_BAD_BUILDS
+    let trimmed : Array[Int64] = []
+    for i in drop_n..<out.length() {
+      trimmed.push(out[i])
+    }
+    trimmed
+  } else {
+    out
+  }
+}
+
+pub fn is_in_flight(p : Phase) -> Bool {
+  match p {
+    Phase::Swapping => true
+    Phase::Trial => true
+    Phase::RollingBack => true
+    _ => false
+  }
+}
+
+/// Record a fully verified staged release. Refuses quarantined builds or in-flight transactions.
+pub fn mark_staged(
+  s : UpdaterState,
+  build : Int64,
+  staged_path : String,
+  now_unix : Int64,
+  allow_downgrade : Bool = false,
+  staged_sha256 : String = "",
+) -> Result[UpdaterState, String] {
+  if is_in_flight(s.phase) {
+    return Err("cannot stage while update transaction is in flight (" + phase_to_string(s.phase) + ")")
+  }
+  if build <= 0L {
+    return Err("staged build must be positive")
+  }
+  if staged_path.length() == 0 {
+    return Err("staged path must be non-empty")
+  }
+  if is_bad_build(s, build) {
+    return Err("build " + build.to_string() + " is quarantined in bad_builds")
+  }
+  if !allow_downgrade && s.current_build > 0L && build <= s.current_build {
+    return Err("staged build " + build.to_string() + " is not newer than current " + s.current_build.to_string())
+  }
+  Ok(UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Staged,
+    current_build: s.current_build,
+    previous_build: s.previous_build,
+    pending_build: build,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: staged_path,
+    staged_sha256: staged_sha256,
+    backup_path: s.backup_path,
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: "",
+    updated_at: now_unix,
+  })
+}
+
+/// Begin the atomic swap phase (WAL written & fsynced BEFORE touching target).
+pub fn begin_swap(
+  s : UpdaterState,
+  target_path : String,
+  backup_path : String,
+  now_unix : Int64,
+) -> Result[UpdaterState, String] {
+  if !phase_eq(s.phase, Phase::Staged) {
+    return Err("begin_swap requires staged phase, got " + phase_to_string(s.phase))
+  }
+  if s.pending_build <= 0L {
+    return Err("begin_swap requires positive pending_build")
+  }
+  if target_path.length() == 0 || backup_path.length() == 0 {
+    return Err("begin_swap requires non-empty target_path and backup_path")
+  }
+  Ok(UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Swapping,
+    current_build: s.current_build,
+    previous_build: s.current_build,
+    pending_build: s.pending_build,
+    trial_build: s.pending_build,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: s.staged_path,
+    staged_sha256: s.staged_sha256,
+    backup_path: backup_path,
+    target_path: target_path,
+    bad_builds: s.bad_builds,
+    last_error: "",
+    updated_at: now_unix,
+  })
+}
+
+/// Transition from `Swapping` (or `Staged` for immutable-slot launch) into `Trial`.
+pub fn enter_trial(
+  s : UpdaterState,
+  nonce : String,
+  now_unix : Int64,
+) -> Result[UpdaterState, String] {
+  let ok_phase = phase_eq(s.phase, Phase::Swapping) || phase_eq(s.phase, Phase::Staged)
+  if !ok_phase {
+    return Err("enter_trial requires swapping or staged phase, got " + phase_to_string(s.phase))
+  }
+  if nonce.length() == 0 {
+    return Err("enter_trial requires non-empty nonce")
+  }
+  let next_build = if s.trial_build > 0L { s.trial_build } else { s.pending_build }
+  if next_build <= 0L {
+    return Err("enter_trial requires positive trial build")
+  }
+  let prev = if s.previous_build > 0L && phase_eq(s.phase, Phase::Swapping) {
+    s.previous_build
+  } else {
+    s.current_build
+  }
+  Ok(UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Trial,
+    current_build: s.current_build,
+    previous_build: prev,
+    pending_build: 0L,
+    trial_build: next_build,
+    trial_nonce: nonce,
+    trial_pid: 0L,
+    trial_attempts: 1,
+    max_trial_attempts: if s.max_trial_attempts > 0 { s.max_trial_attempts } else { DEFAULT_MAX_TRIAL_ATTEMPTS },
+    staged_path: s.staged_path,
+    staged_sha256: s.staged_sha256,
+    backup_path: s.backup_path,
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: "",
+    updated_at: now_unix,
+  })
+}
+
+/// Called on startup when a previous launch entered `Trial` without committing health.
+/// Either allows one more retry (up to `max_trial_attempts`) or triggers rollback & quarantine.
+pub fn next_trial_attempt(
+  s : UpdaterState,
+  new_nonce : String,
+  reason : String,
+  now_unix : Int64,
+) -> TrialDecision {
+  let limit = if s.max_trial_attempts > 0 { s.max_trial_attempts } else { DEFAULT_MAX_TRIAL_ATTEMPTS }
+  if s.trial_attempts < limit && new_nonce.length() > 0 {
+    let next = UpdaterState::{
+      schema_version: s.schema_version,
+      phase: Phase::Trial,
+      current_build: s.current_build,
+      previous_build: s.previous_build,
+      pending_build: 0L,
+      trial_build: s.trial_build,
+      trial_nonce: new_nonce,
+      trial_pid: 0L,
+      trial_attempts: s.trial_attempts + 1,
+      max_trial_attempts: limit,
+      staged_path: s.staged_path,
+      staged_sha256: s.staged_sha256,
+      backup_path: s.backup_path,
+      target_path: s.target_path,
+      bad_builds: s.bad_builds,
+      last_error: reason,
+      updated_at: now_unix,
+    }
+    TrialDecision::Retry(next)
+  } else {
+    TrialDecision::Rollback(begin_rollback(s, reason, now_unix))
+  }
+}
+
+/// Commit a healthy trial launch. Strictly verifies phase, build, and non-empty matching nonce.
+pub fn confirm_health(
+  s : UpdaterState,
+  receipt : HealthReceipt,
+  now_unix : Int64,
+) -> Result[UpdaterState, String] {
+  if !phase_eq(s.phase, Phase::Trial) {
+    return Err("confirm_health requires trial phase, got " + phase_to_string(s.phase))
+  }
+  if receipt.build != s.trial_build || receipt.build <= 0L {
+    return Err("health receipt build mismatch")
+  }
+  if s.trial_nonce.length() == 0 || receipt.nonce != s.trial_nonce {
+    return Err("health receipt nonce mismatch")
+  }
+  if receipt.pid <= 0L {
+    return Err("health receipt pid must be positive")
+  }
+  if s.trial_pid < 0L {
+    return Err("trial pid not verified against target bundle")
+  }
+  if s.trial_pid > 0L && receipt.pid != s.trial_pid {
+    return Err("health receipt pid mismatch")
+  }
+  Ok(UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Committed,
+    current_build: s.trial_build,
+    previous_build: s.previous_build,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: "",
+    staged_sha256: "",
+    backup_path: "",
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: "",
+    updated_at: now_unix,
+  })
+}
+
+/// Record the OS PID of the currently running trial process so concurrent invocations
+/// can check liveness before starting another attempt or rolling back.
+pub fn set_trial_pid(s : UpdaterState, pid : Int64) -> UpdaterState {
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: s.phase,
+    current_build: s.current_build,
+    previous_build: s.previous_build,
+    pending_build: s.pending_build,
+    trial_build: s.trial_build,
+    trial_nonce: s.trial_nonce,
+    trial_pid: pid,
+    trial_attempts: s.trial_attempts,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: s.staged_path,
+    staged_sha256: s.staged_sha256,
+    backup_path: s.backup_path,
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: s.last_error,
+    updated_at: s.updated_at,
+  }
+}
+
+/// Update `backup_path` and `target_path` while preserving all other WAL state.
+pub fn set_paths(s : UpdaterState, target_path : String, backup_path : String) -> UpdaterState {
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: s.phase,
+    current_build: s.current_build,
+    previous_build: s.previous_build,
+    pending_build: s.pending_build,
+    trial_build: s.trial_build,
+    trial_nonce: s.trial_nonce,
+    trial_pid: s.trial_pid,
+    trial_attempts: s.trial_attempts,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: s.staged_path,
+    staged_sha256: s.staged_sha256,
+    backup_path: backup_path,
+    target_path: target_path,
+    bad_builds: s.bad_builds,
+    last_error: s.last_error,
+    updated_at: s.updated_at,
+  }
+}
+
+/// Transition to `RollingBack` and quarantine the failing trial build in `bad_builds`.
+pub fn begin_rollback(
+  s : UpdaterState,
+  reason : String,
+  now_unix : Int64,
+) -> UpdaterState {
+  let bad = if s.trial_build > 0L {
+    add_bad_build(s.bad_builds, s.trial_build)
+  } else if s.pending_build > 0L {
+    add_bad_build(s.bad_builds, s.pending_build)
+  } else {
+    s.bad_builds
+  }
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::RollingBack,
+    current_build: s.current_build,
+    previous_build: s.previous_build,
+    pending_build: 0L,
+    trial_build: s.trial_build,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: s.trial_attempts,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: s.staged_path,
+    staged_sha256: s.staged_sha256,
+    backup_path: s.backup_path,
+    target_path: s.target_path,
+    bad_builds: bad,
+    last_error: reason,
+    updated_at: now_unix,
+  }
+}
+
+/// Finalize rollback after the previous known-good version is restored in place.
+pub fn finish_rollback(
+  s : UpdaterState,
+  reason : String,
+  now_unix : Int64,
+) -> UpdaterState {
+  let bad = if s.trial_build > 0L {
+    add_bad_build(s.bad_builds, s.trial_build)
+  } else {
+    s.bad_builds
+  }
+  let restored = if s.previous_build > 0L { s.previous_build } else { s.current_build }
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Idle,
+    current_build: restored,
+    previous_build: s.previous_build,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: "",
+    staged_sha256: "",
+    backup_path: "",
+    target_path: s.target_path,
+    bad_builds: bad,
+    last_error: reason,
+    updated_at: now_unix,
+  }
+}
+
+/// Finalize recovery from an interrupted `Swapping` phase after restoring the previous build
+/// in place. Unlike `finish_rollback` for a failed trial launch, this does NOT quarantine
+/// `trial_build` because the interruption happened before the candidate ever ran.
+pub fn abort_swap_rollback(
+  s : UpdaterState,
+  reason : String,
+  now_unix : Int64,
+) -> UpdaterState {
+  let restored = if s.previous_build > 0L { s.previous_build } else { s.current_build }
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Idle,
+    current_build: restored,
+    previous_build: s.previous_build,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: "",
+    staged_sha256: "",
+    backup_path: "",
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: reason,
+    updated_at: now_unix,
+  }
+}
+
+/// Clear a stale staged entry (e.g. staging dir disappeared before swap).
+pub fn clear_stage(s : UpdaterState, reason : String, now_unix : Int64) -> UpdaterState {
+  UpdaterState::{
+    schema_version: s.schema_version,
+    phase: Phase::Idle,
+    current_build: s.current_build,
+    previous_build: s.previous_build,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: s.max_trial_attempts,
+    staged_path: "",
+    staged_sha256: "",
+    backup_path: "",
+    target_path: s.target_path,
+    bad_builds: s.bad_builds,
+    last_error: reason,
+    updated_at: now_unix,
+  }
+}
+
+/// Active build that a slot launcher should run right now (`trial_build` during `Trial`, else `current_build`).
+pub fn active_build(s : UpdaterState) -> Int64 {
+  match s.phase {
+    Phase::Trial => if s.trial_build > 0L { s.trial_build } else { s.current_build }
+    Phase::RollingBack => if s.previous_build > 0L { s.previous_build } else { s.current_build }
+    _ => s.current_build
+  }
+}
+
+/// Hard invariant: NEVER GC any build while a transaction is in flight (`Swapping`/`Trial`/`RollingBack`),
+/// and NEVER GC `current_build`, `previous_build`, `pending_build`, or `trial_build`.
+pub fn gc_deletable_builds(s : UpdaterState, installed_builds : Array[Int64]) -> Array[Int64] {
+  if is_in_flight(s.phase) {
+    return []
+  }
+  let deletable : Array[Int64] = []
+  for i in 0..<installed_builds.length() {
+    let b = installed_builds[i]
+    let protected =
+    b == s.current_build ||
+    b == s.previous_build ||
+    b == s.pending_build ||
+    b == s.trial_build
+    if !protected {
+      deletable.push(b)
+    }
+  }
+  deletable
+}
+
+/// Determine deterministic crash-recovery action from persisted journal + filesystem probe.
+pub fn decide_recovery(
+  s : UpdaterState,
+  target_exists : Bool,
+  staged_exists : Bool,
+  backup_exists : Bool,
+) -> RecoveryAction {
+  match s.phase {
+    Phase::Idle => RecoveryAction::NoOp
+    Phase::Committed => RecoveryAction::NoOp
+    Phase::Staged => if staged_exists { RecoveryAction::NoOp } else { RecoveryAction::ClearStaleStage }
+    Phase::Swapping => {
+      // Whenever either backup or staged still exists, inspect on-disk bundle identity
+      // to distinguish a pre-swap crash from a post-swap/pre-rename crash (RENAME_SWAP
+      // already put OLD into `staged` and NEW into `target`).
+      if backup_exists || staged_exists || !target_exists {
+        RecoveryAction::RestoreFromBackup
+      } else {
+        RecoveryAction::ClearStaleStage
+      }
+    }
+    Phase::Trial => RecoveryAction::CommitOrRollbackTrial
+    Phase::RollingBack => if backup_exists || s.previous_build > 0L {
+      RecoveryAction::FinishRollback
+    } else {
+      RecoveryAction::NoOp
+    }
+  }
+}
+
+// ── JSON Serialization ──
+
+pub fn state_to_json(s : UpdaterState) -> base_codec::Json {
+  let bad_arr : Array[base_codec::Json] = []
+  for i in 0..<s.bad_builds.length() {
+    bad_arr.push(base_codec::json_int64(s.bad_builds[i]))
+  }
+  base_codec::json_obj([
+    ("schemaVersion", base_codec::json_int(s.schema_version)),
+    ("phase", base_codec::json_str(phase_to_string(s.phase))),
+    ("currentBuild", base_codec::json_int64(s.current_build)),
+    ("previousBuild", base_codec::json_int64(s.previous_build)),
+    ("pendingBuild", base_codec::json_int64(s.pending_build)),
+    ("trialBuild", base_codec::json_int64(s.trial_build)),
+    ("trialNonce", base_codec::json_str(s.trial_nonce)),
+    ("trialPid", base_codec::json_int64(s.trial_pid)),
+    ("trialAttempts", base_codec::json_int(s.trial_attempts)),
+    ("maxTrialAttempts", base_codec::json_int(s.max_trial_attempts)),
+    ("stagedPath", base_codec::json_str(s.staged_path)),
+    ("stagedSha256", base_codec::json_str(s.staged_sha256)),
+    ("backupPath", base_codec::json_str(s.backup_path)),
+    ("targetPath", base_codec::json_str(s.target_path)),
+    ("badBuilds", base_codec::json_arr(bad_arr)),
+    ("lastError", base_codec::json_str(s.last_error)),
+    ("updatedAt", base_codec::json_int64(s.updated_at)),
+  ])
+}
+
+pub fn state_to_json_string(s : UpdaterState) -> String {
+  base_codec::json_stringify(state_to_json(s))
+}
+
+pub fn state_from_json(j : base_codec::Json) -> Result[UpdaterState, String] {
+  let schema_v = match json_i64(base_codec::json_get(j, "schemaVersion")) {
+    Some(n) => n.to_int()
+    None => return Err("state.json missing schemaVersion")
+  }
+  if schema_v != STATE_SCHEMA_VERSION {
+    return Err("unsupported state.json schemaVersion: " + schema_v.to_string())
+  }
+  let phase_s = match json_str(base_codec::json_get(j, "phase")) {
+    Some(p) => p
+    None => return Err("state.json missing phase")
+  }
+  let phase = match phase_from_string(phase_s) {
+    Some(p) => p
+    None => return Err("state.json unknown phase: " + phase_s)
+  }
+  let current_build = json_i64(base_codec::json_get(j, "currentBuild")).unwrap_or(0L)
+  let previous_build = json_i64(base_codec::json_get(j, "previousBuild")).unwrap_or(0L)
+  let pending_build = json_i64(base_codec::json_get(j, "pendingBuild")).unwrap_or(0L)
+  let trial_build = json_i64(base_codec::json_get(j, "trialBuild")).unwrap_or(0L)
+  let trial_nonce = json_str(base_codec::json_get(j, "trialNonce")).unwrap_or("")
+  let trial_pid = json_i64(base_codec::json_get(j, "trialPid")).unwrap_or(0L)
+  let trial_attempts = json_i64(base_codec::json_get(j, "trialAttempts")).unwrap_or(0L).to_int()
+  let max_trial_attempts = json_i64(base_codec::json_get(j, "maxTrialAttempts")).unwrap_or(DEFAULT_MAX_TRIAL_ATTEMPTS.to_int64()).to_int()
+  let staged_path = json_str(base_codec::json_get(j, "stagedPath")).unwrap_or("")
+  let staged_sha256 = json_str(base_codec::json_get(j, "stagedSha256")).unwrap_or("")
+  let backup_path = json_str(base_codec::json_get(j, "backupPath")).unwrap_or("")
+  let target_path = json_str(base_codec::json_get(j, "targetPath")).unwrap_or("")
+  let last_error = json_str(base_codec::json_get(j, "lastError")).unwrap_or("")
+  let updated_at = json_i64(base_codec::json_get(j, "updatedAt")).unwrap_or(0L)
+  let bad_builds : Array[Int64] = []
+  match base_codec::json_get(j, "badBuilds") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match json_i64(Some(items[i])) {
+          Some(b) => if b > 0L { bad_builds.push(b) }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(UpdaterState::{
+    schema_version: schema_v,
+    phase: phase,
+    current_build: current_build,
+    previous_build: previous_build,
+    pending_build: pending_build,
+    trial_build: trial_build,
+    trial_nonce: trial_nonce,
+    trial_pid: trial_pid,
+    trial_attempts: trial_attempts,
+    max_trial_attempts: if max_trial_attempts > 0 { max_trial_attempts } else { DEFAULT_MAX_TRIAL_ATTEMPTS },
+    staged_path: staged_path,
+    staged_sha256: staged_sha256,
+    backup_path: backup_path,
+    target_path: target_path,
+    bad_builds: bad_builds,
+    last_error: last_error,
+    updated_at: updated_at,
+  })
+}
+
+pub fn state_from_json_string(text : String) -> Result[UpdaterState, String] {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => state_from_json(j)
+    base_codec::JsonParseResult::Err(e) => Err("invalid state.json: " + e)
+  }
+}
+
+pub fn health_to_json_string(h : HealthReceipt) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("build", base_codec::json_int64(h.build)),
+    ("pid", base_codec::json_int64(h.pid)),
+    ("nonce", base_codec::json_str(h.nonce)),
+    ("recordedAt", base_codec::json_int64(h.recorded_at)),
+  ]))
+}
+
+pub fn health_from_json_string(text : String) -> Result[HealthReceipt, String] {
+  let j = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("invalid health.json: " + e)
+  }
+  let build = match json_i64(base_codec::json_get(j, "build")) {
+    Some(b) => if b > 0L { b } else { return Err("health.json build must be positive") }
+    None => return Err("health.json missing build")
+  }
+  let pid = match json_i64(base_codec::json_get(j, "pid")) {
+    Some(p) => if p > 0L { p } else { return Err("health.json pid must be positive") }
+    None => return Err("health.json missing pid")
+  }
+  let nonce = json_str(base_codec::json_get(j, "nonce")).unwrap_or("")
+  let recorded_at = json_i64(base_codec::json_get(j, "recordedAt")).unwrap_or(0L)
+  Ok(HealthReceipt::{
+    build: build,
+    pid: pid,
+    nonce: nonce,
+    recorded_at: recorded_at,
+  })
+}
+
+pub fn lkg_to_json_string(r : LkgRecord) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("build", base_codec::json_int64(r.build)),
+    ("updatedAt", base_codec::json_int64(r.updated_at)),
+  ]))
+}
+
+pub fn lkg_from_json_string(text : String) -> Result[LkgRecord, String] {
+  let j = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("invalid lkg.json: " + e)
+  }
+  let build = match json_i64(base_codec::json_get(j, "build")) {
+    Some(b) => if b > 0L { b } else { return Err("lkg.json build must be positive") }
+    None => return Err("lkg.json missing build")
+  }
+  let updated_at = json_i64(base_codec::json_get(j, "updatedAt")).unwrap_or(0L)
+  Ok(LkgRecord::{ build: build, updated_at: updated_at })
+}

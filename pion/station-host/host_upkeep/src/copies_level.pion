@@ -1,0 +1,369 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "station_replica"
+
+// This station's own copy of a workspace brought to another station that keeps it (station/src/replica/places.ts
+// `level` over peers.ts `PeerPlace`): what it lacks of the batches and the chats' files first, a partial head while
+// transcripts are still to send, the transcripts, the head, then what no head names any more goes. Asked on the copies
+// thread, one request waited for at a time; what the place holds is remembered between levellings (`Known`), so one
+// after a batch sends that batch and the head alone.
+
+// A batch, a head or a listing at most, as an answer's bytes (peers.ts `MOST`).
+let PLACE_MOST : Int = 268435456
+
+// What a place holds of this station's generation, as this station last left it there (places.ts `Known`).
+struct Known {
+  gen : String
+  batches : Map[String,Bool]
+  files : Map[String,Bool]
+  // The files the place's other generations name.
+  others : Map[String,Bool]
+  mut unverified : Bool
+  // The generations there whose head or manifest could not be read: nothing is dropped while any is; this one's own
+  // head, where it is among them, is put again (places.ts `unverifiedGens`).
+  unverified_gens : Map[String,Bool]
+  mut to : Int64
+  mut made : Int64
+  // The files a same-to whole head the place keeps names, kept by the drop (places.ts `keptTargetFiles`).
+  mut kept : Map[String,Bool]
+}
+
+// What bringing a place level found (places.ts `Levelled`): `behind` where the place holds what this station's own
+// copy does not; else how far it goes now, the files that could not be sent, what it holds now.
+enum Levelled {
+  Behind
+  Level(Int64, Int, Known)
+}
+
+// A request's failure: `unreached` where the other station could not be reached (peer.ts `NoLink`), never a refusal.
+struct Failed {
+  why : String
+  unreached : Bool
+}
+
+fn ask_place(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, request : base_codec::Json, bytes : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+  let queue = host_mesh::ReplyQueue::new(1)
+  let _ = plane.ask_to(Some(ws), peer, request, bytes, host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+  // (waited for a while at most, and no longer once the station stops: its copies wait for nothing then)
+  let mut waited = 0
+  while waited < 600 {
+    if stop.load() != 0 { return Err(Failed::{why:"station stopping",unreached:true}) }
+    match queue.recv_timeout(250L) {
+      Ok(Some(r)) => return match r.result { Ok(a) => Ok(a); Err(e) => Err(Failed::{why:e,unreached:r.unreached}) }
+      Ok(None) => return Err(Failed::{why:"station mesh stopped",unreached:true})
+      Err(_) => waited += 1
+    }
+  }
+  Err(Failed::{why:"peer request timed out",unreached:false})
+}
+
+fn req(method : String, ws : String, origin : String, more : Array[(String,base_codec::Json)]) -> base_codec::Json {
+  let fields = [("method",base_codec::json_str(method)),("workspace",base_codec::json_str(ws)),("origin",base_codec::json_str(origin))]
+  for f in more { fields.push(f) }
+  base_codec::json_obj(fields)
+}
+
+fn strs_json(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+// What the place holds of `origin`'s copy (peers.ts `PeerPlace.held`): only heads of that copy and generation.
+fn place_held(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, origin : String) -> Result[station_replica::Held, Failed] {
+  let got = ask_place(plane, stop, ws, peer, req("replica.held", ws, origin, [("whole",base_codec::json_bool(true))]), None)?
+  let bytes = match got.bytes() { Some(b) => b; None => return Ok(station_replica::nothing_held()) }
+  if bytes.length() > PLACE_MOST { return Err(Failed::{why:"too large",unreached:false}) }
+  let held = match base_codec::json_parse(bytes.to_string()) { Ok(j) => j; Err(_) => return Err(Failed::{why:"unreadable holdings",unreached:false}) }
+  let gens : Array[station_replica::Holding] = []
+  match jget(held, "gens") {
+    Arr(items) => { for g in items {
+      let gen = jstr(g, "gen")
+      if !station_replica::is_gen(gen) { continue }
+      let batches : Array[String] = []
+      for b in json_strings(jget(g, "batches")) { if station_replica::is_batch(b) { batches.push(b) } }
+      let head = match station_replica::as_head(jget(g, "head")) {
+        Some(h) if h.workspace == ws && h.origin == origin && h.gen == gen => Some(h)
+        _ => None
+      }
+      gens.push(station_replica::Holding::{gen:gen,head:head,batches:batches})
+    } }
+    _ => ()
+  }
+  let files : Array[String] = []
+  for f in json_strings(jget(held, "files")) { if station_replica::is_hash(f) { files.push(f) } }
+  Ok(station_replica::Held::{gens:gens,files:files,has_unverified_head:jtrue(held,"hasUnverifiedHead"),unverified_gens:json_strings(jget(held,"unverifiedGens"))})
+}
+
+// An object of `origin`'s copy the place keeps by its hash (peers.ts `PeerPlace.read`): None where it keeps none.
+fn place_object(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, origin : String, hash : String, most : Int) -> Result[Option[Bytes], String] {
+  match ask_place(plane, stop, ws, peer, req("replica.get", ws, origin, [("gen",base_codec::json_null()),("name",base_codec::json_str(hash)),("whole",base_codec::json_bool(true))]), None) {
+    Ok(a) => match a.bytes() { Some(b) if b.length() <= most => Ok(Some(b)); Some(_) => Err("too large"); None => Err("nothing sent of " + hash) }
+    Err(f) if !f.unreached && f.why.ends_with("is not kept here") => Ok(None)
+    Err(f) => Err(f.why)
+  }
+}
+
+// A manifest the place keeps, every part of it read from there (places.ts `placeObjectReader`): its chunks, and the
+// objects it is made of (its root and leaves).
+fn place_manifest(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, origin : String, root : String) -> Result[(Map[String,Int64], Array[String]), String] {
+  let loaded = station_replica::load_transcript_manifest(root, fn(hash : String, most : Int) -> Result[Option[Bytes], String] {
+    if !station_replica::is_hash(hash) { return Err("not a hash") }
+    place_object(plane, stop, ws, peer, origin, hash, most)
+  })?
+  let parts = [loaded.root_hash]
+  for l in loaded.leaf_hashes { parts.push(l) }
+  Ok((loaded.files, parts))
+}
+
+// Whether what the place holds was written by runs this station's own head does not account for (places.ts `behind`):
+// this station's data was rolled back.
+fn behind(own : station_replica::Head, held : station_replica::Held) -> Bool {
+  for g in held.gens {
+    let h = match g.head { Some(h) if h.origin == own.origin => h; _ => continue }
+    if g.gen != own.gen { if gen_made(g.gen) > gen_made(own.gen) { return true }; continue }
+    if h.runs.length() == 0 { continue }
+    let last = h.runs[h.runs.length() - 1]
+    let mut i = -1
+    for j in 0..<own.runs.length() { if own.runs[j].run == last.run { i = j; break } }
+    if i < 0 {
+      if h.to > 0L && !(own.runs.length() > 0 && h.to < own.runs[0].from) { return true }
+      continue
+    }
+    let end = if i + 1 < own.runs.length() { own.runs[i + 1].from - 1L } else { own.to }
+    if h.to > end { return true }
+  }
+  false
+}
+
+fn add_all(m : Map[String,Bool], files : Map[String,Int64]) -> Unit { for k in files.keys() { m.set(k,true) } }
+
+// The transcripts a compact head names (manifest.ts `loadLocalTranscriptFiles`): from `<replica>/manifests`, else from
+// the own copy's `head.json` where it encodes to that very manifest.
+fn own_transcripts(data : String, head : station_replica::Head) -> Result[Option[Map[String,Int64]], String] {
+  let root = match head.transcript_manifest { Some(m) => m; None => return Ok(head.transcript_files) }
+  let mut missing = false
+  let loaded = station_replica::load_transcript_manifest(root, fn(hash : String, most : Int) -> Result[Option[Bytes], String] {
+    if !station_replica::is_hash(hash) { return Err("not a hash") }
+    match read_own(data + "/replica/manifests/" + hash, most) {
+      Ok(None) => { missing = true; Ok(None) }
+      other => other
+    }
+  })
+  match loaded { Ok(r) => return Ok(Some(r.files)); Err(e) => if !missing { return Err(e) } }
+  let disk = match read_own(data + "/replica/own/" + head.workspace + "/" + head.gen + "/head.json", 268435456) {
+    Ok(Some(b)) => match base_codec::json_parse(b.to_string()) { Ok(j) => station_replica::as_head(j); Err(_) => None }
+    _ => None
+  }
+  match disk {
+    Some(d) if d.gen == head.gen && d.workspace == head.workspace && d.origin == head.origin => {
+      let tf = d.transcript_files.unwrap_or(Map::new())
+      match station_replica::encode_transcript_manifest(tf) {
+        Ok(e) if e.root_hash == root => Ok(Some(tf))
+        _ => Err("local transcript manifest " + root + " missing and own head.json does not match")
+      }
+    }
+    _ => Err("local transcript manifest " + root + " missing and own head.json unreadable")
+  }
+}
+
+fn known_from(own : station_replica::Head, held : station_replica::Held, manifest : (String) -> Result[(Map[String,Int64], Array[String]), String]) -> (Known, Option[station_replica::Head]) {
+  let mut holding : Option[station_replica::Holding] = None
+  let others : Map[String,Bool] = Map::new()
+  let mut unverified = held.has_unverified_head || held.unverified_gens.length() > 0
+  let unverified_gens : Map[String,Bool] = Map::new()
+  for g in held.unverified_gens { unverified_gens.set(g,true) }
+  for g in held.gens {
+    if g.gen == own.gen { holding = Some(g); continue }
+    match g.head {
+      None => { unverified = true; unverified_gens.set(g.gen,true) }
+      Some(h) => {
+        add_all(others, h.files)
+        match h.transcript_files { Some(tf) => add_all(others, tf); None => () }
+        // (a manifest's parts, read from the place: all of them kept; one that cannot be read keeps every file there)
+        match h.transcript_manifest {
+          Some(m) => match manifest(m) {
+            Ok((chunks, parts)) => { add_all(others, chunks); for x in parts { others.set(x,true) } }
+            Err(_) => { others.set(m,true); unverified = true; unverified_gens.set(g.gen,true) }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  let batches : Map[String,Bool] = Map::new()
+  let files : Map[String,Bool] = Map::new()
+  for f in held.files { files.set(f,true) }
+  let (to, made, head) = match holding {
+    Some(g) => {
+      for b in g.batches { batches.set(b,true) }
+      match g.head { Some(h) => (h.to, if h.partial { -1L } else { h.made }, Some(h)); None => (-1L, -1L, None) }
+    }
+    None => (-1L, -1L, None)
+  }
+  (Known::{gen:own.gen,batches:batches,files:files,others:others,unverified:unverified,unverified_gens:unverified_gens,to:to,made:made,kept:Map::new()}, head)
+}
+
+fn wire_head(own : station_replica::Head, tf : Option[Map[String,Int64]], partial_of : Option[Map[String,Bool]]) -> station_replica::Head {
+  match partial_of {
+    Some(held) => {
+      let held_map : Map[String,Bool] = Map::new()
+      for k in held.keys() { held_map.set(k,true) }
+      station_replica::partial_head(own, held_map, tf)
+    }
+    None => {
+      let inline = match tf { Some(m) if m.length() > 0 => Some(m); Some(_) if own.transcript_manifest is None => own.transcript_files; _ => None }
+      station_replica::Head::{..own,transcript_files:inline,transcript_manifest:None}
+    }
+  }
+}
+
+fn put_head(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, h : station_replica::Head) -> Result[Unit, Failed] {
+  let _ = ask_place(plane, stop, ws, peer, req("replica.put", ws, h.origin, [("gen",base_codec::json_str(h.gen)),("kind",base_codec::json_str("head")),("name",base_codec::json_str("head.json"))]), Some(station_replica::head_to_bytes(h)))?
+  Ok(())
+}
+
+// Brings `peer` level with this station's own copy whose head is `own` (places.ts `level`). `sources` says where each
+// lacking file is now (the export's `sources`); `progress` is told what the place holds after each step.
+fn level_place(w : World, plane : host_mesh::PlaneInbox, stop : AtomicInt, data : String, ws : String, peer : String, own : station_replica::Head, known : Option[Known], sources : (Array[String]) -> Result[Map[String,String], String], progress : (Known, Int) -> Unit) -> Result[Levelled, Failed] {
+  let origin = own.origin
+  let mut initial : Option[station_replica::Head] = None
+  let k = match known {
+    Some(k) if k.gen == own.gen => k
+    _ => {
+      let held = place_held(plane, stop, ws, peer, origin)?
+      if behind(own, held) { return Ok(Behind) }
+      let (k, h) = known_from(own, held, fn(m : String) -> Result[(Map[String,Int64], Array[String]), String] { place_manifest(plane, stop, ws, peer, origin, m) })
+      initial = h
+      k
+    }
+  }
+  let fail = fn(why : String) -> Failed { Failed::{why:why,unreached:false} }
+  let mut uploaded = 0
+  progress(k, 0)
+  for b in own.batches {
+    if k.batches.contains(b) { continue }
+    let bytes = match read_own(data + "/replica/own/" + ws + "/" + own.gen + "/log/" + b, PLACE_MOST) {
+      Ok(Some(x)) => x
+      Ok(None) => return Err(fail("ENOENT: batch " + b))
+      Err(e) => return Err(fail(e))
+    }
+    let _ = ask_place(plane, stop, ws, peer, req("replica.put", ws, origin, [("gen",base_codec::json_str(own.gen)),("kind",base_codec::json_str("batch")),("name",base_codec::json_str(b))]), Some(bytes))?
+    k.batches.set(b,true)
+    uploaded += 1
+    progress(k, uploaded)
+  }
+  let tf = match own_transcripts(data, own) { Ok(m) => m; Err(e) => return Err(fail(e)) }
+  let all_tf = tf.unwrap_or(Map::new())
+  // (the chats' own files first, then the transcripts: a transcript a file also names is the chat's)
+  let lacking_chat : Array[String] = []
+  let lacking_tr : Array[String] = []
+  let mut wanted = 0
+  for h in own.files.keys() { wanted += 1; if !k.files.contains(h) { lacking_chat.push(h) } }
+  for h in all_tf.keys() { if own.files.contains(h) { continue }; wanted += 1; if !k.files.contains(h) { lacking_tr.push(h) } }
+  let asked : Array[String] = []
+  for h in lacking_chat { asked.push(h) }
+  for h in lacking_tr { asked.push(h) }
+  let found = if asked.length() == 0 { Map::new() } else { match sources(asked) { Ok(m) => m; Err(e) => return Err(fail(e)) } }
+  let mut sendable_tr = 0
+  for h in lacking_tr { if found.contains(h) { sendable_tr += 1 } }
+  let mut missing = 0
+  let send = fn(hash : String, transcript : Bool) -> Result[Unit, Failed] {
+    let path = match found.get(hash) { Some(p) => p; None => { missing += 1; return Ok(()) } }
+    // (a file changed since the export named it, or one that cannot be read, is not sent: missing; a transcript's chunk
+    // gone meanwhile was folded into a newer head, which is gone on with, places.ts `isSkippableSendFileError`)
+    let bytes = match read_own(path, PLACE_MOST) {
+      Ok(Some(b)) => b
+      Ok(None) if transcript => return Err(fail("ENOENT: " + path))
+      Ok(None) => { missing += 1; return Ok(()) }
+      // (a link or not a file in its place is not sent, as one gone; any other failure to read it fails the level)
+      Err(e) if e.starts_with("a link") || e.starts_with("not a file") => { missing += 1; return Ok(()) }
+      Err(e) => return Err(fail(e))
+    }
+    if crypto::sha256_hex(bytes) != hash { missing += 1; return Ok(()) }
+    let _ = ask_place(plane, stop, ws, peer, req("replica.put", ws, origin, [("kind",base_codec::json_str("file")),("name",base_codec::json_str(hash))]), Some(bytes))?
+    k.files.set(hash,true)
+    uploaded += 1
+    progress(k, uploaded)
+    Ok(())
+  }
+  for h in lacking_chat { send(h, all_tf.contains(h))? }
+  // (the chats as far as they go now, before the transcripts still to send: a head naming only those held, partial)
+  if sendable_tr > 0 && k.to != own.to {
+    put_head(plane, stop, ws, peer, wire_head(own, tf, Some(k.files)))?
+    k.to = own.to
+    k.made = -1L
+    k.kept = Map::new()
+  }
+  for h in lacking_tr { send(h, true)? }
+  let mut preserve = false
+  let self_unverified = k.unverified_gens.contains(own.gen)
+  match initial {
+    Some(t) if t.to == own.to && !self_unverified => {
+      let same_core = station_replica::same_batches(own.batches, t.batches) && station_replica::same_file_map(own.files, t.files)
+      // (a compact head there compared by what its manifest names, read from the place; one not read covers nothing)
+      let target_tf = match t.transcript_manifest {
+        Some(m) => match place_manifest(plane, stop, ws, peer, origin, m) {
+          Ok((chunks, parts)) => {
+            let union : Map[String,Int64] = Map::new()
+            match t.transcript_files { Some(tf) => { for x in tf.keys() { union.set(x, tf[x]) } }; None => () }
+            for x in chunks.keys() { union.set(x, chunks[x]) }
+            for x in parts { k.kept.set(x, true) }
+            Some(union)
+          }
+          Err(_) => None
+        }
+        None => Some(t.transcript_files.unwrap_or(Map::new()))
+      }
+      if !t.partial {
+        match target_tf {
+          Some(ttf) if same_core && station_replica::is_subset_file_map(all_tf, ttf) => {
+            preserve = true
+            k.to = own.to
+            k.made = own.made
+            add_all(k.kept, t.files)
+            add_all(k.kept, ttf)
+          }
+          _ => return Err(fail("head conflict: existing same-to full head does not cover incoming head"))
+        }
+      } else {
+        match target_tf {
+          Some(ttf) if same_core && station_replica::is_subset_file_map(ttf, all_tf) => ()
+          _ => return Err(fail("head conflict: incoming head does not cover existing same-to partial head"))
+        }
+      }
+    }
+    _ => ()
+  }
+  if !preserve && (k.to != own.to || k.made != own.made || self_unverified) {
+    put_head(plane, stop, ws, peer, wire_head(own, tf, None))?
+    k.to = own.to
+    k.made = own.made
+    k.kept = Map::new()
+    if self_unverified {
+      let _ = k.unverified_gens.remove(own.gen)
+      if k.unverified_gens.length() == 0 { k.unverified = false }
+    }
+  }
+  let old_batches : Array[String] = []
+  for b in k.batches.keys() { if !station_common::str_array_contains(own.batches, b) { old_batches.push(b) } }
+  let old_files : Array[String] = []
+  if !k.unverified && k.files.length() > wanted - missing {
+    for f in k.files.keys() {
+      if !own.files.contains(f) && !all_tf.contains(f) && !k.others.contains(f) && !k.kept.contains(f) { old_files.push(f) }
+    }
+  }
+  let mut at = 0
+  while old_batches.length() > 0 || at < old_files.length() {
+    let end = if at + station_replica::drop_files_page < old_files.length() { at + station_replica::drop_files_page } else { old_files.length() }
+    let page : Array[String] = []
+    for i in at..<end { page.push(old_files[i]) }
+    let _ = ask_place(plane, stop, ws, peer, req("replica.drop", ws, origin, [("gen",base_codec::json_str(own.gen)),("batches",strs_json(old_batches)),("files",strs_json(page))]), None)?
+    for b in old_batches { let _ = k.batches.remove(b) }
+    old_batches.clear()
+    for f in page { let _ = k.files.remove(f) }
+    at = end
+  }
+  Ok(Level(own.to, missing, k))
+}

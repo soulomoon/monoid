@@ -3,7 +3,7 @@ import test from "node:test";
 import { harness } from "./harness.ts";
 import { LIMITS } from "../src/limits.ts";
 import { relayConns, relayLoad, type Load } from "../src/relay-metrics.ts";
-import { relayLoadView, type Sample } from "../src/relay-load-view.ts";
+import { relayLoadView, relayMinute, type Sample } from "../src/relay-load-view.ts";
 
 // A cron at a minute that is only the every-minute one's (not the hourly models' at :07, not a probe's): the real
 // clock's minute made the hourly catalog's fetch of models.dev run in the test at :07 (2026-11-08, run 42469996303).
@@ -26,6 +26,18 @@ test("a relay's load is read from iroh-relay's metrics and the lines relay-load.
   assert.deepEqual(relayLoad(METRICS), { sent: 1000, recv: 2000, frames: 185, packets: 90, dropped: 10, accepts: 7, disconnects: 2 });
   assert.deepEqual(relayLoad(`${METRICS}\nnode_rx 500\nnode_tx 600\nnode_load1 0.25\n`), { sent: 1000, recv: 2000, frames: 185, packets: 90, dropped: 10, accepts: 7, disconnects: 2, rx: 500, tx: 600, load1: 0.25 });
   assert.deepEqual(relayLoad(""), load({}));
+});
+
+test("a relay that checks relay tokens says how they went, each minute", () => {
+  const tokens = (valid: number, missing: number, invalid: number, denied: number) =>
+    [`relayserver_access_token_valid_total ${valid}`, `relayserver_access_token_missing_total ${missing}`, `relayserver_access_token_invalid_total ${invalid}`, `relayserver_access_token_denied_total ${denied}`].join("\n");
+  assert.equal(relayLoad(METRICS).tokens, undefined, "a relay from before them says none");
+  const before = relayLoad(`${METRICS}\n${tokens(10, 5, 1, 0)}`);
+  const after = relayLoad(`${METRICS}\n${tokens(14, 6, 3, 2)}`);
+  assert.deepEqual(after.tokens, { valid: 14, missing: 6, invalid: 3, denied: 2 });
+  const minute = relayMinute({ at: 1_800_000_000, load: before }, { at: 1_800_000_060, load: after });
+  assert.deepEqual([minute?.token_valid, minute?.token_missing, minute?.token_invalid, minute?.token_denied], [4, 1, 2, 2]);
+  assert.equal(relayMinute({ at: 1_800_000_000, load: relayLoad(METRICS) }, { at: 1_800_000_060, load: after })?.token_valid, undefined, "not across a relay from before them");
 });
 
 test("rates come from what the counters grew by, a restart counting from zero and a gap counting nothing", () => {
@@ -253,5 +265,42 @@ test("a relay's Worker from before, with no standing and its own frames a day, i
   const seen = await ranOut((budget) => budget.exhaustedAsBefore());
   for (const at of seen) {
     assert.deepEqual([at["log.running"], at["log.today_frames"], at["log.limit_frames"], at["log.full"], at.state], [false, "60000000", "60000000", "frames", "degraded"]);
+  }
+});
+
+test("a transient metrics scrape failure on still.fail's own relay reports scrape_error instead of running=false", async () => {
+  const got: any[] = [];
+  const h = await harness({ telemetry: async (request) => (got.push(JSON.parse(await request.text())), new Response("{}")) });
+  const api = (await h.mf.getWorker("api")) as unknown as { scheduled(options: { cron: string; scheduledTime: Date }): Promise<{ outcome: string }> };
+  const cron = async () => assert.equal((await api.scheduled({ cron: "* * * * *", scheduledTime: EVERY_MINUTE_ONLY })).outcome, "ok");
+  const own = new URL(h.origin).host;
+  const state = async () => ((await (await h.fetch("/v1/status")).json()) as { services: { name?: string; state: string }[] }).services.find((s) => s.name === own)?.state;
+  const minute = () => {
+    const lines = got.flatMap((b) => b.resourceLogs ?? []).flatMap((r: any) => r.scopeLogs[0].logRecords).filter((l: any) => l.body.stringValue === "relay minute");
+    return Object.fromEntries(lines.at(-1).attributes.map((a: any) => [a.key, a.value.intValue ?? a.value.boolValue ?? a.value.stringValue]));
+  };
+  try {
+    await cron();
+    assert.equal(minute()["log.running"], true);
+    assert.equal(minute()["log.scrape_error"], undefined);
+    assert.equal(await state(), "up");
+
+    const relays: any = await h.mf.getDurableObjectNamespace("RELAY", "relay");
+    await relays.get(relays.idFromName("primary")).failReads(1);
+    await cron();
+    const failed = minute();
+    assert.equal(failed["log.running"], undefined);
+    assert.equal(failed["log.open"], undefined);
+    assert.equal(failed["log.scrape_error"], "the relay process did not answer");
+    assert.equal(failed["log.full"], "none");
+    assert.equal(await state(), "up");
+
+    // Next minute recovers cleanly with running=true and no scrape_error.
+    await cron();
+    const recovered = minute();
+    assert.equal(recovered["log.running"], true);
+    assert.equal(recovered["log.scrape_error"], undefined);
+  } finally {
+    await h.close();
   }
 });

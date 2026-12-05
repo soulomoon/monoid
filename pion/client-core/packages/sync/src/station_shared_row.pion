@@ -1,0 +1,566 @@
+// The station's shared row projected for this viewer, as client/core-ts/src/chat-row.ts does.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "sql"
+import "views"
+
+struct SharedViewer {
+  me : String
+  selves : Array[String]
+  hidden_known : Bool
+  muted_known : Bool
+}
+
+struct StagedShared {
+  rows : Array[base_codec::Json]
+  reading : Int
+  fence : String
+}
+
+fn StationEvents::cancel_marks_retry(self : StationEvents) -> Unit {
+  match self.marks_retry {
+    Some(fiber) => { self.marks_retry = None; fiber.interrupt() }
+    None => ()
+  }
+}
+
+fn StationEvents::clear_shared_reconciliation(self : StationEvents) -> Unit {
+  self.cancel_marks_retry()
+  self.shared_epoch += 1L
+  self.shared_viewer = None
+  self.marks_pending = false
+  self.shared_list_read = false
+  self.shared_refetch = false
+  self.staged_shared = None
+  self.shared_events.clear()
+  self.marks_reads.clear()
+}
+
+fn StationEvents::put_shared_meta(self : StationEvents, b : sql::Burst, viewer : SharedViewer) -> sql::SqlResult[Unit] {
+  let selves : Array[base_codec::Json] = []
+  for alias in viewer.selves { selves.push(base_codec::json_str(alias)) }
+  match b.run(
+    "INSERT INTO shared_meta (station, me, selves, lang, hidden_known, muted_known) VALUES (?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(station) DO UPDATE SET me=excluded.me, selves=excluded.selves, lang=excluded.lang, hidden_known=excluded.hidden_known, muted_known=excluded.muted_known",
+    params=[base_codec::json_str(self.station), base_codec::json_str(viewer.me), base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(selves))),
+      base_codec::json_str(self.shared_lang), base_codec::json_int(if viewer.hidden_known { 1 } else { 0 }), base_codec::json_int(if viewer.muted_known { 1 } else { 0 })],
+  ) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+  }
+}
+
+fn StationEvents::shared_identity_changed(self : StationEvents, b : sql::Burst, viewer : SharedViewer) -> sql::SqlResult[Bool] {
+  let params = [base_codec::json_str(self.station)]
+  let meta = match b.all("SELECT me, selves FROM shared_meta WHERE station = ?", params=params) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => rows
+  }
+  if meta.length() > 0 && sql::col_text(meta[0], 0) == viewer.me {
+    let previous : Array[String] = []
+    match shared_object_from_sql(meta[0], 1) {
+      base_codec::Json::Arr(items) => {
+        for value in items {
+          match value {
+            base_codec::Json::Str(alias) => previous.push(alias)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if str_arrays_equal_cc(previous, viewer.selves) { return sql::SqlResult::Ok(false) }
+  }
+  match b.all("SELECT 1 FROM shared_sidecar WHERE station = ? LIMIT 1", params=params) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => sql::SqlResult::Ok(rows.length() > 0)
+  }
+}
+
+fn StationEvents::retold_shared_rows(self : StationEvents, rows : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  if self.shared_events.keys().length() == 0 { return rows }
+  let out : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  for row in rows {
+    let id = j_str(row, "id")
+    seen.set(id, true)
+    match self.shared_events.get(id) {
+      Some(Some(next)) => out.push(next)
+      Some(None) => ()
+      None => out.push(row)
+    }
+  }
+  for id in self.shared_events.keys() {
+    if seen.get(id).is_none() {
+      match self.shared_events.get(id) {
+        Some(Some(row)) => out.push(row)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+fn shared_field(row : base_codec::Json, key : String) -> base_codec::Json {
+  base_codec::json_get(row, key).unwrap_or(base_codec::json_null())
+}
+
+fn shared_items(row : base_codec::Json, key : String) -> Array[base_codec::Json] {
+  match shared_field(row, key) {
+    base_codec::Json::Arr(items) => items
+    _ => []
+  }
+}
+
+fn shared_object_column(value : base_codec::Json) -> base_codec::Json {
+  match value {
+    base_codec::Json::Obj(_) => base_codec::json_str(base_codec::json_stringify(value))
+    _ => base_codec::json_null()
+  }
+}
+
+fn shared_object_from_sql(row : Array[base_codec::Json], col : Int) -> base_codec::Json {
+  match base_codec::json_parse(sql::col_text(row, col)) {
+    base_codec::JsonParseResult::Ok(value) => value
+    _ => base_codec::json_null()
+  }
+}
+
+fn is_shared_chat_row(row : base_codec::Json) -> Bool {
+  j_has(row, "mineOf") || j_has(row, "named") || j_has(row, "said") || j_has(row, "answeredBy") || j_has(row, "digest")
+}
+
+fn shared_row_words(
+  row : base_codec::Json,
+  named : base_codec::Json,
+  quoted_only : Bool,
+  local_admin : Bool,
+  lang : String,
+) -> base_codec::Json {
+  let out = match named {
+    base_codec::Json::Obj(_) => j_set_field(row, "title", base_codec::json_str(views::chat_title_of_named(named, lang)))
+    _ => row
+  }
+  match shared_field(out, "last") {
+    base_codec::Json::Obj(fields) => {
+      let last = base_codec::json_obj(fields)
+      let mut worded = last
+      if quoted_only {
+        worded = j_set_field(j_without_keys(worded, ["quotedOnly"]), "text", base_codec::json_str(i18n::tr(lang, "station.chat.quotedOnly")))
+      }
+      if local_admin {
+        worded = j_set_field(worded, "authorName", base_codec::json_str(i18n::tr(lang, "station.author.admin")))
+      }
+      j_set_field(out, "last", worded)
+    }
+    _ => out
+  }
+}
+
+fn shared_legacy_preview(row : base_codec::Json) -> base_codec::Json {
+  let last = shared_field(row, "last")
+  if j_str(last, "authorKind") != "person" {
+    return row
+  }
+  let text = j_str(last, "text")
+  let author = j_str(last, "author")
+  let name = shared_field(last, "authorName")
+  let preview = if text.starts_with("<cmft-event ") { views::cmft_view_extract_preview(text) } else { None }
+  let mut worded = last
+  match preview {
+    Some((clean, sender)) => {
+      worded = j_set_field(worded, "text", base_codec::json_str(clean))
+      if views::cmft_view_is_generic_channel_author(author) {
+        return j_set_field(row, "last", j_set_field(worded, "authorName", base_codec::json_str(sender)))
+      }
+    }
+    None => ()
+  }
+  if author.starts_with("channel:") && (name is base_codec::Json::Null || j_str(last, "authorName") == author) {
+    worded = j_set_field(worded, "authorName", base_codec::json_str(views::cmft_view_channel_author_name(author)))
+  }
+  j_set_field(row, "last", worded)
+}
+
+fn project_shared_marks(
+  row : base_codec::Json,
+  said : base_codec::Json,
+  email : String,
+  selves : Array[String],
+  mark : (String, String) -> Option[String],
+  hidden_known : Bool,
+  muted_known : Bool,
+) -> base_codec::Json {
+  let pin = match base_codec::parse_int64_str(mark("pin", j_str(row, "id")).unwrap_or("")) {
+    Some(at) => base_codec::json_int64(at)
+    None => base_codec::json_null()
+  }
+  let mut out = j_set_field(row, "pinned", pin)
+  let thread = match j_opt_int64(row, "thread") {
+    Some(th) => th.to_string()
+    None => return j_set_field(out, "unread", base_codec::json_bool(false))
+  }
+  let read = base_codec::parse_int64_str(mark("read", thread).unwrap_or("")).unwrap_or(0L)
+  let author = j_str(said, "author")
+  let by_viewer = j_str(said, "authorKind") == "person" && viewer_matches_person(email, selves, base_codec::json_obj([("id", base_codec::json_str(author)), ("email", base_codec::json_str(author))]))
+  let seq = j_opt_int64(said, if by_viewer { "other" } else { "n" }).unwrap_or(0L)
+  out = j_set_field(out, "unread", base_codec::json_bool(seq > read))
+  out = j_set_field(out, "archiveReminderDismissed", base_codec::json_bool(mark("kept", thread) == Some("1")))
+  let hidden = mark("hidden", thread) == Some("1")
+  if hidden_known || hidden {
+    out = j_set_field(out, "hidden", base_codec::json_bool(hidden))
+  }
+  let muted = mark("muted", thread) == Some("1")
+  if muted_known || muted {
+    out = j_set_field(out, "muted", base_codec::json_bool(muted))
+  }
+  for field in ["card", "need", "decision"] {
+    match shared_field(out, field) {
+      base_codec::Json::Obj(fields) => {
+        let ask = base_codec::json_obj(fields)
+        let key = thread + ":" + j_int64(ask, "seq").to_string()
+        if mark("dismissed", key) == Some("1") {
+          out = j_set_field(out, field, j_set_field(ask, "dismissed", base_codec::json_bool(true)))
+        } else if j_has(ask, "dismissed") {
+          out = j_set_field(out, field, j_without_keys(ask, ["dismissed"]))
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn project_shared_chat_row(
+  payload : base_codec::Json,
+  named : base_codec::Json,
+  quoted_only : Bool,
+  local_admin : Bool,
+  lang : String,
+  email : String,
+  selves : Array[String],
+) -> base_codec::Json {
+  let kept = j_without_keys(payload, ["mineOf", "said", "answeredBy", "ws", "named", "digest"])
+  let mut row = shared_legacy_preview(shared_row_words(kept, named, quoted_only, local_admin, lang))
+  let mut mine = false
+  for person in shared_items(payload, "mineOf") {
+    if viewer_matches_person(email, selves, person) {
+      mine = true
+      break
+    }
+  }
+  row = j_set_field(row, "mine", base_codec::json_bool(mine))
+  if j_opt_int64(row, "thread").is_some() {
+    let answered : Array[base_codec::Json] = []
+    for answer in shared_items(payload, "answeredBy") {
+      if viewer_matches_person(email, selves, shared_field(answer, "by")) {
+        answered.push(j_without_keys(answer, ["by"]))
+      }
+    }
+    if answered.length() > 0 {
+      row = j_set_field(row, "answered", base_codec::json_arr(answered))
+    }
+  }
+  row
+}
+
+fn StationEvents::upsert_chat_shared_in_burst(self : StationEvents, b : sql::Burst, payload : base_codec::Json, held_marks : Option[Map[String, String]] = None, viewer : Option[SharedViewer] = None) -> sql::SqlResult[ChatPut] {
+  // Some old fixtures and stations send viewer-shaped rows under the shared event name.
+  if !is_shared_chat_row(payload) {
+    return upsert_chat_change_in_burst(b, self.station, payload)
+  }
+  let cid = j_str(payload, "id")
+  let named = shared_field(payload, "named")
+  let said = shared_field(payload, "said")
+  let last = shared_field(payload, "last")
+  let quoted_only = shared_field(last, "quotedOnly") is base_codec::Json::Bool(true)
+  let local_admin = shared_field(last, "authorName") is base_codec::Json::Null && j_str(last, "authorKind") == "person" && j_str(last, "author") == "local"
+  let digest = match j_opt_str(payload, "digest") {
+    Some(value) => value
+    None => protocol::digest(payload)
+  }
+  match b.run(
+    "INSERT INTO shared_sidecar (station, id, digest, said, named, quoted_only, local_admin) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(station, id) DO UPDATE SET digest=excluded.digest, said=excluded.said, named=excluded.named, quoted_only=excluded.quoted_only, local_admin=excluded.local_admin " +
+    "WHERE digest IS NOT excluded.digest OR said IS NOT excluded.said OR named IS NOT excluded.named OR quoted_only IS NOT excluded.quoted_only OR local_admin IS NOT excluded.local_admin",
+    params=[base_codec::json_str(self.station), base_codec::json_str(cid), base_codec::json_str(digest), shared_object_column(said), shared_object_column(named), base_codec::json_int(if quoted_only { 1 } else { 0 }), base_codec::json_int(if local_admin { 1 } else { 0 })],
+  ) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  let own = if viewer.is_some() { viewer } else { self.shared_viewer }
+  let (me, selves, hidden_known, muted_known) = match own {
+    Some(v) => (v.me, v.selves, v.hidden_known, v.muted_known)
+    None => {
+      let (hidden, muted) = self.shared_visibility_in_burst(b)
+      (self.viewer_email, [], hidden, muted)
+    }
+  }
+  let row = project_shared_chat_row(payload, named, quoted_only, local_admin, self.shared_lang, me, selves)
+  let mark = fn(kind : String, key : String) -> Option[String] {
+    match held_marks {
+      Some(marks) => marks.get(kind + ":" + key)
+      None => read_shared_mark_in_burst(b, self.station, kind, key)
+    }
+  }
+  upsert_chat_change_in_burst(b, self.station, project_shared_marks(row, said, me, selves, mark, hidden_known, muted_known))
+}
+
+fn StationEvents::shared_visibility_in_burst(self : StationEvents, b : sql::Burst) -> (Bool, Bool) {
+  match b.all("SELECT hidden_known, muted_known FROM shared_meta WHERE station = ?", params=[base_codec::json_str(self.station)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => (sql::col_int(rows[0], 0) != 0, sql::col_int(rows[0], 1) != 0)
+    _ => (false, false)
+  }
+}
+
+let shared_mark_points_sql : String =
+"SELECT m.kind, m.k, m.v FROM json_each(?1) AS keys CROSS JOIN shared_mark m " +
+"WHERE m.station = ?2 AND m.kind = json_extract(keys.value, '$[0]') AND m.k = json_extract(keys.value, '$[1]')"
+
+fn scoped_shared_mark_keys(rows : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let keys : Array[base_codec::Json] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(kind : String, key : String) -> Unit {
+    let unique = kind + ":" + key
+    if seen.get(unique).is_none() {
+      seen.set(unique, true)
+      keys.push(base_codec::json_arr([base_codec::json_str(kind), base_codec::json_str(key)]))
+    }
+  }
+  for row in rows {
+    add("pin", j_str(row, "id"))
+    match j_opt_int64(row, "thread") {
+      Some(thread) => {
+        let id = thread.to_string()
+        for kind in ["read", "kept", "hidden", "muted"] { add(kind, id) }
+        for field in ["card", "need", "decision"] {
+          match j_opt_int64(shared_field(row, field), "seq") {
+            Some(seq) => add("dismissed", id + ":" + seq.to_string())
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  keys
+}
+
+fn shared_marks_in_burst(
+  b : sql::Burst,
+  station : String,
+  keys : Option[Array[base_codec::Json]] = None,
+) -> sql::SqlResult[Map[String, String]] {
+  let address = base_codec::json_str(station)
+  let result = match keys {
+    Some(wanted) => b.all(shared_mark_points_sql, params=[base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(wanted))), address])
+    None => b.all("SELECT kind, k, v FROM shared_mark WHERE station = ?", params=[address])
+  }
+  match result {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => {
+      let marks : Map[String, String] = Map::new()
+      for row in rows {
+        marks.set(sql::col_text(row, 0) + ":" + sql::col_text(row, 1), sql::col_text(row, 2))
+      }
+      sql::SqlResult::Ok(marks)
+    }
+  }
+}
+
+fn StationEvents::reproject_shared_marks_in_burst(
+  self : StationEvents,
+  b : sql::Burst,
+  whole : Bool,
+  sessions : Array[String],
+  threads : Array[Int],
+  selves : Array[String],
+  hidden_known : Bool,
+  muted_known : Bool,
+  affected : Array[String],
+  seen : Map[String, Bool],
+) -> sql::SqlResult[Unit] {
+  let address = base_codec::json_str(self.station)
+  let rows = if whole {
+    b.all("SELECT c.json, s.said FROM shared_sidecar s CROSS JOIN chat c ON c.station = s.station AND c.id = s.id AND c.archived = 0 WHERE s.station = ?", params=[address])
+  } else {
+    let ids : Array[base_codec::Json] = []
+    for session in sessions { ids.push(base_codec::json_str(session)) }
+    let ts : Array[base_codec::Json] = []
+    for thread in threads { ts.push(base_codec::json_int(thread)) }
+    b.all(
+      "SELECT c.json, s.said FROM chat c CROSS JOIN shared_sidecar s ON s.station = c.station AND s.id = c.id " +
+      "WHERE c.station = ?1 AND c.archived = 0 AND c.id IN (SELECT value FROM json_each(?2)) " +
+      "UNION ALL SELECT c.json, s.said FROM chat c INDEXED BY chat_thread CROSS JOIN shared_sidecar s ON s.station = c.station AND s.id = c.id " +
+      "WHERE c.station = ?1 AND c.archived = 0 AND c.thread IN (SELECT value FROM json_each(?3)) AND c.id NOT IN (SELECT value FROM json_each(?2))",
+      params=[address, base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids))), base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ts)))],
+    )
+  }
+  let chats = match rows {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(xs) => xs
+  }
+  if chats.length() == 0 {
+    return sql::SqlResult::Ok(())
+  }
+  let held_rows : Array[base_codec::Json] = []
+  for chat in chats { held_rows.push(shared_object_from_sql(chat, 0)) }
+  let keys = if whole { None } else { Some(scoped_shared_mark_keys(held_rows)) }
+  let marks = match shared_marks_in_burst(b, self.station, keys=keys) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(m) => m
+  }
+  let mark = fn(kind : String, key : String) -> Option[String] { marks.get(kind + ":" + key) }
+  for i in 0..<chats.length() {
+    let projected = project_shared_marks(held_rows[i], shared_object_from_sql(chats[i], 1), self.viewer_email, selves, mark, hidden_known, muted_known)
+    match upsert_chat_change_in_burst(b, self.station, projected) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(put) => if put.changed { push_unique_str(affected, seen, put.id) }
+    }
+  }
+  sql::SqlResult::Ok(())
+}
+
+pub fn ClientCore::set_row_language(self : ClientCore, lang : String) -> Unit {
+  self.events.shared_lang = lang
+  for station in self.extra_events.keys() {
+    match self.extra_events.get(station) {
+      Some(ev) => ev.shared_lang = lang
+      None => ()
+    }
+  }
+  if self.lang == lang {
+    return
+  }
+  self.lang = lang
+  self.rows_memo.pending_listed.clear()
+  store::kept_for_language(self.db, lang)
+  let burst = sql::Burst::new(self.db)
+  let updated : Map[String, Array[String]] = Map::new()
+  let chats = match self.db.all(
+    "SELECT c.station, c.id, c.json, s.named, s.quoted_only, s.local_admin FROM shared_sidecar s " +
+    "CROSS JOIN chat c ON c.station = s.station AND c.id = s.id AND c.archived = 0 " +
+    "WHERE s.named IS NOT NULL OR s.quoted_only = 1 OR s.local_admin = 1",
+  ) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => rows
+    _ => return
+  }
+  let result = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for chat in chats {
+      let row = shared_object_from_sql(chat, 2)
+      let worded = shared_row_words(row, shared_object_from_sql(chat, 3), sql::col_int(chat, 4) == 1, sql::col_int(chat, 5) == 1, lang)
+      if !protocol::json_equal(row, worded) {
+        let station = sql::col_text(chat, 0)
+        let id = sql::col_text(chat, 1)
+        match b.run("UPDATE chat SET json = ? WHERE station = ? AND archived = 0 AND id = ?", params=[
+          base_codec::json_str(base_codec::json_stringify(worded)), base_codec::json_str(station), base_codec::json_str(id),
+        ]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => {
+            let ids = updated.get(station).unwrap_or([])
+            ids.push(id)
+            updated.set(station, ids)
+          }
+        }
+      }
+    }
+    sql::SqlResult::Ok(())
+  })
+  if result is sql::SqlResult::Ok(_) {
+    for station in updated.keys() {
+      self.outbox.tell(CoreEvent::ChatsChanged(station, updated.get(station).unwrap_or([])))
+    }
+  }
+}
+
+/// A full snapshot replaces the shared baseline. Legacy rows are outside that baseline.
+fn StationEvents::drop_unlisted_shared_in_burst(
+  self : StationEvents,
+  b : sql::Burst,
+  rows : Array[base_codec::Json],
+  changed : Array[String],
+) -> sql::SqlResult[Unit] {
+  let ids : Array[base_codec::Json] = []
+  for row in rows { ids.push(base_codec::json_str(j_str(row, "id"))) }
+  let params = [base_codec::json_str(self.station), base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))]
+  let missing = match b.all("SELECT id FROM shared_sidecar WHERE station = ? AND id NOT IN (SELECT value FROM json_each(?))", params=params) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(xs) => xs
+  }
+  for row in missing {
+    match self.drop_shared_row_in_burst(b, sql::col_text(row, 0), changed) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  sql::SqlResult::Ok(())
+}
+
+fn StationEvents::drop_shared_row_in_burst(self : StationEvents, b : sql::Burst, id : String, changed : Array[String]) -> sql::SqlResult[Unit] {
+  let key = base_codec::json_str(id)
+  let params = [base_codec::json_str(self.station), key]
+  match b.run("DELETE FROM shared_sidecar WHERE station = ? AND id = ?", params=params) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  match self.tell_rows_gone(b, "id = ?", [key]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  match b.run("DELETE FROM chat WHERE station = ? AND archived = 0 AND id = ?", params=params) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => {
+      changed.push(id)
+      sql::SqlResult::Ok(())
+    }
+  }
+}
+
+fn StationEvents::apply_retold_shared_removals(self : StationEvents, b : sql::Burst, changed : Array[String]) -> sql::SqlResult[Unit] {
+  for id in self.shared_events.keys() {
+    if self.shared_events.get(id) is Some(None) {
+      match self.drop_shared_row_in_burst(b, id, changed) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+  }
+  sql::SqlResult::Ok(())
+}
+
+fn StationEvents::apply_retold_shared_rows(
+  self : StationEvents,
+  b : sql::Burst,
+  viewer : SharedViewer,
+  changed : Array[String],
+) -> sql::SqlResult[Unit] {
+  for id in self.shared_events.keys() {
+    match self.shared_events.get(id) {
+      Some(Some(row)) => match self.upsert_chat_shared_in_burst(b, row, viewer=Some(viewer)) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(put) => {
+          if !put.archived && put.changed { self.tell_row(id, put.before, Some(put.after)) }
+          if put.changed { changed.push(id) }
+          match j_opt_str(row, "clientKey") {
+            Some(ck) => {
+              let cb = self.on_chat_client_key
+              match cb(b, id, ck) {
+                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                sql::SqlResult::Ok(_) => ()
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      Some(None) => match self.drop_shared_row_in_burst(b, id, changed) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+      None => ()
+    }
+  }
+  sql::SqlResult::Ok(())
+}

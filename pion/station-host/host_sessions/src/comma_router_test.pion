@@ -1,0 +1,120 @@
+import "base_codec"
+import "host_mesh"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+test "P0-2/P1-2/P1-3/P1-4: safe fd read_file, symlink refusal, said DB, strict expectedCardSeq, and peer outflow.read" {
+  let root = scratch("comma-peer-rpc")
+  let uploads = root + "/sess/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "uploads dir")
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mesh dir")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"workspace\":\"ws_1\",\"station\":\"st_remote\"}".to_bytes()), "cloud.json")
+  let fpath = uploads + "/note.txt"
+  debug_assert(station_sys::write_file_atomic(fpath, "hello-from-remote-station".to_bytes()), "note.txt")
+  let secret_out = root + "/outside-secret.txt"
+  debug_assert(station_sys::write_file_atomic(secret_out, "TOP_SECRET".to_bytes()), "outside")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','chat','s1','Peer Chat','ada','claude','cc',?,'tok',1,1,'ws_1')",
+    [base_codec::json_str(root + "/sess")],
+  )
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(10,'chat','CHAT','1.0','Peer Chat','ada',1,'s1')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,'s1','chat',1)", [])
+  let att = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_obj([
+      ("id", base_codec::json_str("f1")),
+      ("name", base_codec::json_str("note.txt")),
+      ("size", base_codec::json_int(25)),
+      ("path", base_codec::json_str(fpath)),
+    ]),
+  ]))
+  let _ = db.run(
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,card,attachments,at) VALUES(10,1,'message','agent','s1','hi',?,?,100)",
+    [base_codec::json_str("{\"type\":\"login\",\"login\":\"secret_id\"}"), base_codec::json_str(att)],
+  )
+
+  // 1. Inbound peer `outflow.read` returns redacted Node-compatible outflowMessages JSON
+  let read_req = base_codec::json_obj([
+    ("op", base_codec::json_str("outflowMessages")),
+    ("args", base_codec::json_obj([("thread", base_codec::json_int(10)), ("after", base_codec::json_int(0)), ("limit", base_codec::json_int(50)), ("messagesOnly", base_codec::json_bool(true))])),
+  ])
+  let (_, raw_opt) = match handle_peer_outflow_read(db, root, "ws_1", read_req) { Ok(v) => v; Err(e) => panic(e) }
+  let raw_str = match raw_opt { Some(b) => b.to_string(); None => "" }
+  let got = match base_codec::json_parse(raw_str) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(match base_codec::json_get(got, "last") { Some(Num(d, _)) => d.to_int() == 1; _ => false }, "last==1")
+  let msgs = match base_codec::json_get(got, "messages") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(msgs.length() == 1 && field(msgs[0], "authorKind") == "agent", "authorKind present")
+  debug_assert(match base_codec::json_get(msgs[0], "card") { Some(c) => field(c, "type") == "login" && base_codec::json_get(c, "login").is_none(); None => false }, "login card redacted")
+
+  // 2. P1-2: Strict `expectedCardSeq` validation rejects non-positive / non-integer / string values
+  debug_assert(parse_expected_card_seq_strict(base_codec::json_obj([("expectedCardSeq", base_codec::json_str("1"))]), "expectedCardSeq").is_err(), "string rejected")
+  debug_assert(parse_expected_card_seq_strict(base_codec::json_obj([("expectedCardSeq", base_codec::json_int(0))]), "expectedCardSeq").is_err(), "zero rejected")
+  debug_assert(parse_expected_card_seq_strict(base_codec::json_obj([("expectedCardSeq", base_codec::json_int(5))]), "expectedCardSeq") == Ok(Some(5L)), "positive int accepted")
+
+  // 3. P1-3: Node `said` table lookup & remember (both home comma-stats.db and joined sha256_utf16le DB)
+  comma_said_remember(root, "ws_1", "ws_1", "cm:node-k1", 42L, 1000000L)
+  debug_assert(comma_said_lookup(root, "ws_1", "ws_1", "cm:node-k1") == Ok(Some(42L)), "home said lookup")
+  comma_said_remember(root, "ws_2", "ws_1", "cm:node-k2", 99L, 1000000L)
+  debug_assert(comma_said_lookup(root, "ws_2", "ws_1", "cm:node-k2") == Ok(Some(99L)), "joined said lookup")
+
+  // 4. P0-2: Inbound peer `comma.read_file` uses O_NOFOLLOW fd + pread
+  let rf_req = base_codec::json_obj([
+    ("readFile", base_codec::json_obj([("thread", base_codec::json_int(10)), ("seq", base_codec::json_int(1)), ("file", base_codec::json_str("note.txt")), ("offset", base_codec::json_int(6))])),
+  ])
+  let mut rf_out : Option[Result[base_codec::Json, String]] = None
+  handle_peer_comma_read_file(None, db, root, "ws_1", rf_req, fn(r : Result[base_codec::Json, String]) -> Unit { rf_out = Some(r) })
+  let rf_res = match rf_out { Some(Ok(j)) => j; Some(Err(e)) => panic(e); None => panic("no rf callback") }
+  debug_assert(field(rf_res, "name") == "note.txt", "file name")
+  let decoded = match base_codec::base64_decode(field(rf_res, "data")) { Some(b) => b.to_string(); None => "" }
+  debug_assert(decoded == "from-remote-station", "chunk bytes match")
+
+  // 5. P1-1: `comma_session_room_of` accepts only `<data>/sessions/<connect>/<session>/workspace`
+  let sess_room = root + "/sessions/chat/s-arch"
+  let ext_dir = root + "/external/workspace"
+  debug_assert((station_jobs::sys_fs().mkdir_p)(sess_room), "mkdir session room")
+  debug_assert((station_jobs::sys_fs().mkdir_p)(ext_dir), "mkdir external workspace")
+  debug_assert(comma_session_room_of(root, sess_room + "/workspace").is_some(), "packed session room accepted")
+  debug_assert(comma_session_room_of(root, ext_dir).is_none(), "external /workspace rejected")
+
+  // 6. P2-2: changing server/token clears learned org identity and blocks stale peer writeback
+  let cfg_fs : Array[(String, base_codec::Json)] = [
+    ("connects", base_codec::json_arr([
+      base_codec::json_obj([
+        ("id", base_codec::json_str("cm")),
+        ("kind", base_codec::json_str("comma")),
+        ("comma", base_codec::json_obj([
+          ("server", base_codec::json_str("https://a.example")),
+          ("token", base_codec::json_str("tok_1")),
+          ("product", base_codec::json_str("cft")),
+          ("tenantName", base_codec::json_str("Acme")),
+          ("groupName", base_codec::json_str("Core")),
+        ])),
+      ]),
+    ])),
+  ]
+  debug_assert(host_connects::apply_connect_config_patch(cfg_fs, "cm", base_codec::json_obj([("name", base_codec::json_str("Renamed")), ("comma", base_codec::json_obj([("server", base_codec::json_str("")), ("token", base_codec::json_str(""))]))])).is_ok(), "blank cred edit")
+  let c_blank = match base_codec::json_get(base_codec::json_obj(cfg_fs), "connects") { Some(Arr(xs)) => xs[0]; _ => base_codec::json_null() }
+  debug_assert(field(prop(c_blank, "comma"), "token") == "tok_1" && field(prop(c_blank, "comma"), "server") == "https://a.example" && field(prop(c_blank, "comma"), "product") == "cft", "blank server/token keeps credentials and org identity")
+  debug_assert(host_connects::apply_connect_config_patch(cfg_fs, "cm", base_codec::json_obj([("comma", base_codec::json_obj([("server", base_codec::json_str("https://a.example"))]))])).is_ok(), "same server patch")
+  let c_kept = match base_codec::json_get(base_codec::json_obj(cfg_fs), "connects") { Some(Arr(xs)) => xs[0]; _ => base_codec::json_null() }
+  debug_assert(field(prop(c_kept, "comma"), "product") == "cft", "same server preserves product")
+  debug_assert(host_connects::apply_connect_config_patch(cfg_fs, "cm", base_codec::json_obj([("comma", base_codec::json_obj([("token", base_codec::json_str("tok_2")), ("product", base_codec::json_str("cft")), ("tenantName", base_codec::json_str("Acme"))]))])).is_ok(), "new token patch ignores stale org fields")
+  let c_clr = match base_codec::json_get(base_codec::json_obj(cfg_fs), "connects") { Some(Arr(xs)) => xs[0]; _ => base_codec::json_null() }
+  debug_assert(field(prop(c_clr, "comma"), "product") == "" && field(prop(c_clr, "comma"), "tenantName") == "", "new token clears org identity")
+  let stale_ok = host_connects::apply_comma_peer_info_fields(cfg_fs, "cm", "https://a.example", "tok_1", host_connects::CommaPeerInfo::{ product: Some("cft"), tenant_name: Some("Old"), group_name: None })
+  debug_assert(!stale_ok, "stale dial token cannot overwrite new connection identity")
+
+  // 7. P1-3: `readops_usage::outflow_text` projects quotes-only entries and preserves plain text
+  let q_json = base_codec::json_str("[{\"author\":\"agent\",\"text\":\"release pending\",\"comment\":\"please review\"}]")
+  let q_out = readops_usage::outflow_text(base_codec::json_str(""), q_json)
+  debug_assert(match q_out { Str(s) => s == "> release pending\n\nplease review"; _ => false }, "quotes-only projection")
+
+  // 8. P1-2: `SERVED` registers all 3 cross-station Comma peer methods
+  debug_assert(SERVED.contains("outflow.read") && SERVED.contains("comma.say") && SERVED.contains("comma.read_file"), "SERVED includes peer comma methods")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

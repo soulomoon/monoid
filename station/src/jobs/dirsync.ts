@@ -1,9 +1,9 @@
 // What of station_task's directory sync (`dir`) is Node's on the source: the queue the station's bulk requests to other
 // stations wait in (`Bulk`: a sync's packed pieces, a file's chunks), and, once a task ended, the patch of what its
 // command changed in the mirror (`patchOf`, of the files bringBack fetched). How a sync goes, and all of it but those,
-// is the MoonBit program's: the source's side (what the directory has, compared, packed and sent) in
-// station/mb src/reader/dirsync_source.mbt, the target's (the mirror's manifest, the pieces unpacked, the plan applied)
-// in src/reader/dirsync.mbt. What this file did of the sending before is test/dirsync-reference.ts, the tests'.
+// is the reader's: the source's side (what the directory has, compared, packed and sent) in
+// stillfail-pion, the target's (the mirror's manifest, the pieces unpacked, the plan applied)
+// in stillfail-pion. What this file did of the sending before is test/dirsync-reference.ts, the tests'.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";

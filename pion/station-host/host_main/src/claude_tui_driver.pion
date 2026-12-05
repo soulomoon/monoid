@@ -1,0 +1,377 @@
+// Production `TuiDriver` state machine & event router for `claude-tui` (`hook`, `mcp`, `run`).
+
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "station_hooks_tui"
+import "station_http"
+import "station_sys"
+
+let TUI_TOK_NOTIFY_OPEN : Int = 6101
+let TUI_TOK_NOTIFY_WRITE : Int = 6102
+let TUI_TOK_NOTIFY_READ : Int = 6103
+let TUI_TOK_NOTIFY_CLOSE : Int = 6104
+let TUI_TOK_HOOK_LISTEN : Int = 6111
+let TUI_TOK_HOOK_ACCEPT : Int = 6112
+let TUI_TOK_HOOK_READ : Int = 6113
+let TUI_TOK_HOOK_WRITE : Int = 6114
+let TUI_TOK_HOOK_CLOSE : Int = 6115
+let TUI_TOK_HOOK_LISTEN_CLOSE : Int = 6116
+
+let TUI_PTY_EVENT_ID : Int64 = 7101L
+let TUI_SIG_EVENT_ID : Int64 = 7102L
+let TUI_MAX_STDIN_LINE_BYTES : Int = 268435456
+let TUI_TERM_GRACE_MS : Int64 = 2000L
+
+struct HookConnBuf {
+  buf : Array[Byte]
+}
+
+struct TuiNotifyState {
+  mut seq : Int
+  mut active_seq : Int
+  mut done : Bool
+  mut failed : Option[String]
+  mut conn_id : Int
+  mut answer : Array[Byte]
+}
+
+struct TuiDriver {
+  mux : builders_core::ShellMux
+  http_client : station_http::HttpClient
+  line_reader : host_shim::LineReader
+  mut stdin_eof_seen : Bool
+  mut stdin_fatal_err : Bool
+  mut stdin_raw : Array[Byte]
+  mut collect_raw_stdin : Bool
+  mut next_mcp_req_id : Int
+  mcp_id_to_key : Map[Int, String]
+  mcp_key_to_call : Map[String, Int64]
+  mcp_aborted : Map[String, Bool]
+  mcp_queue : Array[station_hooks_tui::McpEvent]
+  mut mcp_queue_head : Int
+  notify : TuiNotifyState
+  mut hook_listen_id : Int
+  mut hook_listen_port : Int
+  mut hook_listen_done : Bool
+  mut hook_listen_err : Option[String]
+  mut hook_closed : Bool
+  hook_conns : Map[Int, HookConnBuf]
+  mut hook_pending_writes : Int
+  mut pty_child : Option[station_sys::ChildProcess]
+  mut pty_exited : Bool
+  mut sig_watching : Bool
+  mut term_signal : Int
+  mut term_grace_deadline_ms : Int64
+  mut deadline_active : Bool
+  mut deadline_gen : Int
+  mut deadline_at_ms : Int64
+  run_queue : Array[station_hooks_tui::TuiRunEvent]
+  mut run_queue_head : Int
+}
+
+fn tui_json_int_field(j : base_codec::Json, key : String) -> Option[Int] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn tui_find_newline(buf : Array[Byte]) -> Int {
+  for i in 0..<buf.length() {
+    if (buf[i].to_int() & 0xFF) == 10 { return i }
+  }
+  -1
+}
+
+fn TuiDriver::push_mcp(self : TuiDriver, ev : station_hooks_tui::McpEvent) -> Unit {
+  self.mcp_queue.push(ev)
+}
+
+fn TuiDriver::pop_mcp(self : TuiDriver) -> Option[station_hooks_tui::McpEvent] {
+  if self.mcp_queue_head >= self.mcp_queue.length() { return None }
+  let ev = self.mcp_queue[self.mcp_queue_head]
+  self.mcp_queue_head = self.mcp_queue_head + 1
+  if self.mcp_queue_head == self.mcp_queue.length() {
+    self.mcp_queue.clear()
+    self.mcp_queue_head = 0
+  }
+  Some(ev)
+}
+
+fn TuiDriver::push_run(self : TuiDriver, ev : station_hooks_tui::TuiRunEvent) -> Unit {
+  self.run_queue.push(ev)
+}
+
+fn TuiDriver::pop_run(self : TuiDriver) -> Option[station_hooks_tui::TuiRunEvent] {
+  if self.run_queue_head >= self.run_queue.length() { return None }
+  let ev = self.run_queue[self.run_queue_head]
+  self.run_queue_head = self.run_queue_head + 1
+  if self.run_queue_head == self.run_queue.length() {
+    self.run_queue.clear()
+    self.run_queue_head = 0
+  }
+  Some(ev)
+}
+
+fn TuiDriver::start_hook_accept(self : TuiDriver) -> Unit {
+  if self.hook_closed || self.hook_listen_id < 0 { return }
+  let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(self.hook_listen_id, TUI_TOK_HOOK_ACCEPT, 0L), "tcp.accept", "{\"id\":" + self.hook_listen_id.to_string() + "}", None)
+}
+
+fn TuiDriver::start_hook_read(self : TuiDriver, conn_id : Int) -> Unit {
+  let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(conn_id, TUI_TOK_HOOK_READ, 0L), "tcp.read", "{\"id\":" + conn_id.to_string() + "}", None)
+}
+
+fn TuiDriver::send_hook_tcp_close(self : TuiDriver, conn_id : Int) -> Unit {
+  let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(conn_id, TUI_TOK_HOOK_CLOSE, 0L), "tcp.close", "{\"id\":" + conn_id.to_string() + "}", None)
+}
+
+fn TuiDriver::close_notify_conn(self : TuiDriver, tag_seq : Int64) -> Unit {
+  if self.notify.conn_id >= 0 {
+    let cid = self.notify.conn_id
+    self.notify.conn_id = -1
+    let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(cid, TUI_TOK_NOTIFY_CLOSE, tag_seq), "tcp.close", "{\"id\":" + cid.to_string() + "}", None)
+  }
+}
+
+fn TuiDriver::handle_shell_done(self : TuiDriver, tok : builders_core::MuxToken, done : host_shim::ShellDone, is_mcp_mode : Bool) -> Unit {
+  match tok {
+    builders_core::MuxToken::Tagged(owner_id, kind, tag_seq) => {
+      if kind == station_http::CLIENT_TOK_FETCH && is_mcp_mode {
+        let key_opt = self.mcp_id_to_key.get(owner_id)
+        let _ = self.mcp_id_to_key.remove(owner_id)
+        match key_opt {
+          None => ()
+          Some(req_key) => {
+            let _ = self.mcp_key_to_call.remove(req_key)
+            let was_aborted = self.mcp_aborted.get(req_key).unwrap_or(false)
+            let _ = self.mcp_aborted.remove(req_key)
+            if was_aborted {
+              self.push_mcp(station_hooks_tui::McpEvent::HttpDone(req_key, station_hooks_tui::McpHttpResult::Aborted))
+            } else {
+              match station_http::decode_fetch_done(done) {
+                Ok(resp) => self.push_mcp(station_hooks_tui::McpEvent::HttpDone(req_key, station_hooks_tui::McpHttpResult::Response(resp.status, resp.body_text())))
+                Err(e) => self.push_mcp(station_hooks_tui::McpEvent::HttpDone(req_key, station_hooks_tui::McpHttpResult::Failed(e.message)))
+              }
+            }
+          }
+        }
+      } else if kind == TUI_TOK_NOTIFY_OPEN {
+        if tag_seq.to_int() != self.notify.active_seq {
+          match builders_core::decode_shell_done(done) {
+            Ok((Some(j), _)) => match tui_json_int_field(j, "id") {
+              Some(cid) => { let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(cid, TUI_TOK_NOTIFY_CLOSE, tag_seq), "tcp.close", "{\"id\":" + cid.to_string() + "}", None) }
+              None => ()
+            }
+            _ => ()
+          }
+          return
+        }
+        match builders_core::decode_shell_done(done) {
+          Err(e) => { self.notify.failed = Some(e.message); self.notify.done = true }
+          Ok((Some(j), _)) => match tui_json_int_field(j, "id") {
+            Some(cid) => self.notify.conn_id = cid
+            None => { self.notify.failed = Some("tcp.open returned no handle id"); self.notify.done = true }
+          }
+          Ok((None, _)) => { self.notify.failed = Some("tcp.open returned empty reply"); self.notify.done = true }
+        }
+      } else if kind == TUI_TOK_NOTIFY_WRITE {
+        if tag_seq.to_int() != self.notify.active_seq { return }
+        if done.error.length() > 0 {
+          self.notify.failed = Some(done.error)
+          self.notify.done = true
+          self.close_notify_conn(tag_seq)
+        } else if self.notify.conn_id >= 0 {
+          let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(self.notify.conn_id, TUI_TOK_NOTIFY_READ, tag_seq), "tcp.read", "{\"id\":" + self.notify.conn_id.to_string() + "}", None)
+        }
+      } else if kind == TUI_TOK_NOTIFY_READ {
+        if tag_seq.to_int() != self.notify.active_seq { return }
+        match builders_core::decode_shell_done(done) {
+          Err(e) => { self.notify.failed = Some(e.message); self.notify.done = true; self.close_notify_conn(tag_seq) }
+          Ok((_, bytes_opt)) => {
+            let is_end = match bytes_opt {
+              Some(b) if b.length() > 0 => { host_append_bytes(self.notify.answer, b); false }
+              _ => true
+            }
+            if is_end {
+              self.notify.done = true
+              self.close_notify_conn(tag_seq)
+            } else if self.notify.conn_id >= 0 {
+              let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(self.notify.conn_id, TUI_TOK_NOTIFY_READ, tag_seq), "tcp.read", "{\"id\":" + self.notify.conn_id.to_string() + "}", None)
+            }
+          }
+        }
+      } else if kind == TUI_TOK_HOOK_LISTEN {
+        match builders_core::decode_shell_done(done) {
+          Err(e) => { self.hook_listen_err = Some(e.message); self.hook_listen_done = true }
+          Ok((Some(j), _)) => match (tui_json_int_field(j, "id"), tui_json_int_field(j, "port")) {
+            (Some(lid), Some(port)) => {
+              self.hook_listen_id = lid
+              self.hook_listen_port = port
+              self.hook_listen_done = true
+              self.start_hook_accept()
+            }
+            _ => { self.hook_listen_err = Some("tcp.listen returned no id/port"); self.hook_listen_done = true }
+          }
+          Ok((None, _)) => { self.hook_listen_err = Some("tcp.listen returned empty reply"); self.hook_listen_done = true }
+        }
+      } else if kind == TUI_TOK_HOOK_ACCEPT {
+        if self.hook_closed {
+          match builders_core::decode_shell_done(done) {
+            Ok((Some(j), _)) => match tui_json_int_field(j, "id") { Some(cid) => self.send_hook_tcp_close(cid); None => () }
+            _ => ()
+          }
+          return
+        }
+        match builders_core::decode_shell_done(done) {
+          Ok((Some(j), _)) => {
+            match tui_json_int_field(j, "id") {
+              Some(cid) => { self.hook_conns.set(cid, HookConnBuf::{ buf: [] }); self.start_hook_read(cid) }
+              None => ()
+            }
+            self.start_hook_accept()
+          }
+          _ => {
+            if !self.hook_closed && self.hook_listen_id >= 0 && !done.error.contains("closed") && !done.error.contains("no handle") {
+              self.start_hook_accept()
+            }
+          }
+        }
+      } else if kind == TUI_TOK_HOOK_READ {
+        let conn = match self.hook_conns.get(owner_id) { Some(c) => c; None => return }
+        match builders_core::decode_shell_done(done) {
+          Err(_) => { let _ = self.hook_conns.remove(owner_id); self.send_hook_tcp_close(owner_id) }
+          Ok((_, bytes_opt)) => {
+            let is_end = match bytes_opt {
+              Some(b) if b.length() > 0 => { host_append_bytes(conn.buf, b); false }
+              _ => true
+            }
+            if conn.buf.length() > station_hooks_tui::TUI_HOOK_LINE_MAX {
+              let _ = self.hook_conns.remove(owner_id)
+              self.send_hook_tcp_close(owner_id)
+            } else if tui_find_newline(conn.buf) >= 0 {
+              self.push_run(station_hooks_tui::TuiRunEvent::HookLine(owner_id, host_byte_array_to_string(conn.buf)))
+            } else if is_end {
+              let _ = self.hook_conns.remove(owner_id)
+              self.send_hook_tcp_close(owner_id)
+            } else {
+              self.start_hook_read(owner_id)
+            }
+          }
+        }
+      } else if kind == TUI_TOK_HOOK_WRITE {
+        if self.hook_pending_writes > 0 { self.hook_pending_writes = self.hook_pending_writes - 1 }
+        self.send_hook_tcp_close(owner_id)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn TuiDriver::handle_host_event(self : TuiDriver, ev : host_shim::HostEvent, is_mcp_mode : Bool) -> Unit {
+  match ev {
+    host_shim::HostEvent::StdinData(chunk) => {
+      if self.collect_raw_stdin {
+        host_append_bytes(self.stdin_raw, chunk)
+      } else {
+        for item in self.line_reader.push(chunk) {
+          match item {
+            host_shim::LineItem::Line(line) => {
+              if is_mcp_mode { self.push_mcp(station_hooks_tui::McpEvent::StdinLine(line)) } else { self.push_run(station_hooks_tui::TuiRunEvent::StdinLine(line)) }
+            }
+            host_shim::LineItem::TooLong(limit) => {
+              self.stdin_fatal_err = true
+              let _ = host_shim::write_stderr(("claude-tui: stdin line exceeded max length (" + limit.to_string() + " bytes)\n").to_bytes())
+              if is_mcp_mode { self.push_mcp(station_hooks_tui::McpEvent::StdinEof) } else { self.push_run(station_hooks_tui::TuiRunEvent::StdinEof) }
+            }
+          }
+        }
+      }
+    }
+    host_shim::HostEvent::StdinEof => {
+      self.stdin_eof_seen = true
+      if !self.collect_raw_stdin {
+        match self.line_reader.flush() {
+          Some(host_shim::LineItem::Line(line)) => {
+            if is_mcp_mode { self.push_mcp(station_hooks_tui::McpEvent::StdinLine(line)) } else { self.push_run(station_hooks_tui::TuiRunEvent::StdinLine(line)) }
+          }
+          Some(host_shim::LineItem::TooLong(limit)) => {
+            self.stdin_fatal_err = true
+            let _ = host_shim::write_stderr(("claude-tui: stdin line exceeded max length (" + limit.to_string() + " bytes)\n").to_bytes())
+          }
+          None => ()
+        }
+        if is_mcp_mode { self.push_mcp(station_hooks_tui::McpEvent::StdinEof) } else { self.push_run(station_hooks_tui::TuiRunEvent::StdinEof) }
+      }
+    }
+    host_shim::HostEvent::ShellDone(_) => ()
+    host_shim::HostEvent::Sys(id, payload) => {
+      if id == TUI_PTY_EVENT_ID {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::ProcStderr(b)) => { let _ = host_shim::write_stderr(b) }
+          Some(station_sys::SysEvent::ProcExit(st)) => {
+            self.pty_exited = true
+            let (code_opt, sig_opt) = if st.signal != 0 {
+              (None, Some(if st.signal_name.length() > 0 { st.signal_name } else { "SIG" + st.signal.to_string() }))
+            } else {
+              (Some(st.code), None)
+            }
+            self.push_run(station_hooks_tui::TuiRunEvent::PtyExit(code_opt, sig_opt))
+          }
+          _ => ()
+        }
+      } else if id == TUI_SIG_EVENT_ID {
+        match station_sys::decode_sys_event(payload) {
+          Some(station_sys::SysEvent::Signal(sig, _)) => {
+            if (sig == station_sys::SIG_HUP || sig == station_sys::SIG_INT || sig == station_sys::SIG_TERM) && self.term_signal == 0 {
+              self.term_signal = sig
+              // timer: bounded graceful shutdown grace period after termination signal (2s)
+              self.term_grace_deadline_ms = host_shim::now_ms() + TUI_TERM_GRACE_MS
+              self.push_run(station_hooks_tui::TuiRunEvent::StdinEof)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+fn TuiDriver::step_once(self : TuiDriver, wait_ms : Int64, is_mcp_mode : Bool) -> Unit {
+  let _ = self.mux.step(wait_ms, fn(_ : String) -> Unit {}, fn() -> Unit {}, fn(tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
+    self.handle_shell_done(tok, done, is_mcp_mode)
+  })
+}
+
+fn TuiDriver::notify_local_hook_blocking(self : TuiDriver, port : Int, payload_line : String, is_mcp_mode : Bool) -> station_hooks_tui::HookNotifyResult {
+  if port <= 0 || port > 65535 { return station_hooks_tui::HookNotifyResult::Err("invalid STILLFAIL_TUI_PORT") }
+  self.notify.seq = self.notify.seq + 1
+  let seq = self.notify.seq
+  self.notify.active_seq = seq
+  self.notify.done = false
+  self.notify.failed = None
+  self.notify.conn_id = -1
+  self.notify.answer = []
+  let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(port, TUI_TOK_NOTIFY_OPEN, seq.to_int64()), "tcp.open", "{\"port\":" + port.to_string() + "}", None)
+  let mut wrote = false
+  // timer: bounded local loopback hook TCP roundtrip deadline (10s)
+  let deadline = host_shim::now_ms() + 10000L
+  while !self.notify.done && host_shim::now_ms() < deadline {
+    let rem = deadline - host_shim::now_ms()
+    let wait_ms = if rem < 25L { if rem > 0L { rem } else { 1L } } else { 25L }
+    self.step_once(wait_ms, is_mcp_mode)
+    if !wrote && self.notify.conn_id >= 0 && !self.notify.done {
+      wrote = true
+      let _ = self.mux.call_async_raw(builders_core::MuxToken::Tagged(self.notify.conn_id, TUI_TOK_NOTIFY_WRITE, seq.to_int64()), "tcp.write", "{\"id\":" + self.notify.conn_id.to_string() + "}", Some(payload_line.to_bytes()))
+    }
+  }
+  if !self.notify.done {
+    self.close_notify_conn(seq.to_int64())
+    return station_hooks_tui::HookNotifyResult::Err("local hook notify timed out")
+  }
+  match self.notify.failed {
+    Some(e) => station_hooks_tui::HookNotifyResult::Err(e)
+    None => station_hooks_tui::HookNotifyResult::Ok(host_byte_array_to_string(self.notify.answer))
+  }
+}

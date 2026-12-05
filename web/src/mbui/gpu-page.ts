@@ -5,7 +5,8 @@
 // the root (`data-theme`, else the system's); motion reduced as it set `data-reduced-motion`; the safe area by its vars
 // (--safe-top …), which mbui.html sets.
 import interLatin from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url";
-import { browserOf, chineseFor, guideFor, type Words } from "./gpu.ts";
+import { productOf } from "../../../client/i18n/brand.ts";
+import { browserOf, guideFor, langFor, type Words } from "./gpu.ts";
 
 // The card's corner is 26; what sits in its corners (the steps' panel, 重试) is 6 in from its edge, so theirs is 20.
 const STYLE = `
@@ -121,9 +122,10 @@ try {
 
 /** Puts the page up in place of the app (start.ts, where hasWebgl2 says no). */
 export function showGpuGuide(): void {
-  const zh = chineseFor(navigator.language || "", kept);
-  const g = guideFor(browserOf(navigator.userAgent, "brave" in navigator), zh);
-  document.documentElement.lang = zh ? "zh-CN" : "en";
+  const lang = langFor(navigator.language || "", kept);
+  // (the product this host is: monoid on monoid's, client/i18n/brand.ts)
+  const g = guideFor(browserOf(navigator.userAgent, "brave" in navigator), lang, productOf(location.hostname).name);
+  document.documentElement.lang = lang === "zh" ? "zh-CN" : lang;
   const style = el("style");
   style.textContent = STYLE;
   document.head.append(style);

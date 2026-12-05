@@ -1,0 +1,224 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+
+// The mesh directory's tables in the store (station_store `mesh_schema_ddl`, Node's store/mesh-schema.ts): relay
+// records as their issuers signed them (relay-records.ts `RelayRecords`), the registrations and one-use tokens this
+// station issues (enrollment.ts `RelayEnrollment`), and the scoped announcements (announcements.ts). Each write is one
+// `BEGIN IMMEDIATE` transaction, its capacity decided inside it.
+
+let TOKEN_TTL_MS : Int64 = 86400000L
+let TOKENS_MOST : Int64 = 32L
+let ACTIVE_MOST : Int64 = 32L
+let RECORDS_MOST : Int64 = 256L
+
+fn sql_said(e : sql_db::SqlError) -> String { e.message }
+
+fn first_of(t : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Result[Option[Map[String, base_codec::Json]], String] {
+  match t.first(sql, params) { Ok(r) => Ok(r); Err(e) => Err(e.message) }
+}
+
+fn run_of(t : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Result[Int, String] {
+  match t.run(sql, params) { Ok(n) => Ok(n); Err(e) => Err(e.message) }
+}
+
+fn text_of(row : Map[String, base_codec::Json], col : String) -> String {
+  match sql_db::row_val(row, col) { Str(s) => s; _ => "" }
+}
+
+fn int_of(row : Map[String, base_codec::Json], col : String) -> Int64 {
+  match sql_db::row_val(row, col) { Num(n, _) => n.to_int64(); _ => 0L }
+}
+
+/// The relay records kept for `sid`, as signed (scope-sync.ts `relayRecords` read).
+pub fn relay_records(db : sql_db::Db, sid : String) -> Result[Array[SignedRecord], String] {
+  let rows = match db.all("SELECT body, signature FROM mesh_relay_records WHERE scope=?1 ORDER BY node LIMIT 257", [base_codec::json_str(sid)]) {
+    Ok(r) => r
+    Err(e) => return Err(e.message)
+  }
+  if rows.length() > 256 { return Err("invalid stored relay directory") }
+  let out : Array[SignedRecord] = []
+  for r in rows { out.push(SignedRecord::{ body: text_of(r, "body"), signature: text_of(r, "signature") }) }
+  Ok(out)
+}
+
+/// relay-records.ts `RelayRecords.take`: kept where newer from the same issuer; another issuer's identity refused.
+/// Whether it changed what is kept.
+pub fn relay_take(db : sql_db::Db, signed : SignedRecord, sid : String, issuers : Array[String]) -> Result[Bool, String] {
+  let record = relay_record_of(signed, sid, issuers)?
+  db.tx_err(fn(t : sql_db::Db) -> Result[Bool, String] {
+    let old = first_of(t, "SELECT issuer, generation FROM mesh_relay_records WHERE scope=?1 AND node=?2", [base_codec::json_str(sid), base_codec::json_str(record.node)])?
+    match old {
+      Some(o) if text_of(o, "issuer") != record.issuer => return Err("relay identity already has another issuer")
+      Some(_) => ()
+      None => {
+        let n = match first_of(t, "SELECT COUNT(*) AS n FROM mesh_relay_records WHERE scope=?1", [base_codec::json_str(sid)])? { Some(r) => int_of(r, "n"); None => 0L }
+        if n >= RECORDS_MOST { return Err("too many relay identities in this scope") }
+      }
+    }
+    let changed = run_of(t,
+      "INSERT INTO mesh_relay_records(scope,node,issuer,generation,body,signature) VALUES(?1,?2,?3,?4,?5,?6) " +
+      "ON CONFLICT(scope,node) DO UPDATE SET generation=excluded.generation,body=excluded.body,signature=excluded.signature " +
+      "WHERE mesh_relay_records.issuer=excluded.issuer AND mesh_relay_records.generation<excluded.generation",
+      [base_codec::json_str(sid), base_codec::json_str(record.node), base_codec::json_str(record.issuer), sql_db::int64_to_json(record.generation),
+        base_codec::json_str(signed.body), base_codec::json_str(signed.signature)],
+    )?
+    Ok(changed == 1)
+  }, sql_said)
+}
+
+/// enrollment.ts `RelayEnrollment.issue`: a one-use token for a relay named `name`, valid a day, kept by its hash.
+pub fn relay_token_issue(db : sql_db::Db, issuer : String, sid : String, name : String, by : String, now : Int64, secret : Bytes) -> Result[base_codec::Json, String] {
+  if !is_mesh_key(sid) { return Err("invalid mesh identity or scope") }
+  let name = name.trim()
+  if name == "" || name.length() > 80 || by == "" || by.length() > 200 { return Err("invalid relay enrollment name or issuer attribution") }
+  let token = base_codec::base64url_encode(secret)
+  if token.length() != 43 { return Err("invalid relay enrollment token") }
+  let digest = crypto::sha256_hex(token.to_bytes())
+  let expires = now + TOKEN_TTL_MS
+  db.tx_err(fn(t : sql_db::Db) -> Result[base_codec::Json, String] {
+    let _ = run_of(t, "DELETE FROM mesh_relay_tokens WHERE scope=?1 AND expires<=?2", [base_codec::json_str(sid), sql_db::int64_to_json(now)])?
+    let n = match first_of(t, "SELECT COUNT(*) AS n FROM mesh_relay_tokens WHERE scope=?1", [base_codec::json_str(sid)])? { Some(r) => int_of(r, "n"); None => 0L }
+    if n >= TOKENS_MOST { return Err("too many pending relay enrollment tokens") }
+    let _ = run_of(t, "INSERT INTO mesh_relay_tokens(hash, scope, name, made_by, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+      [base_codec::json_str(digest), base_codec::json_str(sid), base_codec::json_str(name), base_codec::json_str(by), sql_db::int64_to_json(expires)])?
+    Ok(base_codec::json_obj([
+      ("token", base_codec::json_str(token)), ("expires", base_codec::json_int64(expires)), ("issuer", base_codec::json_str(issuer)), ("scope", base_codec::json_str(sid)),
+    ]))
+  }, sql_said)
+}
+
+fn is_enrollment_token(token : String) -> Bool {
+  if token.length() != 43 { return false }
+  for i in 0..<43 {
+    let c = token.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+    if !ok { return false }
+  }
+  true
+}
+
+/// enrollment.ts `RelayEnrollment.redeem`: one-use token redeemed atomically for `node` (authenticated by transport).
+pub fn relay_token_redeem(db : sql_db::Db, issuer : String, sid : String, token : String, node : String, now : Int64) -> Result[RelayRegistration, String] {
+  if !is_mesh_key(sid) || !is_mesh_key(node) { return Err("invalid mesh identity or scope") }
+  if !is_enrollment_token(token) { return Err("invalid relay enrollment token") }
+  let digest = crypto::sha256_hex(token.to_bytes())
+  db.tx_err(fn(t : sql_db::Db) -> Result[RelayRegistration, String] {
+    let pending = match first_of(t, "SELECT name, made_by FROM mesh_relay_tokens WHERE hash=?1 AND scope=?2 AND expires>?3",
+      [base_codec::json_str(digest), base_codec::json_str(sid), sql_db::int64_to_json(now)])? {
+      Some(p) => p
+      None => return Err("relay enrollment token is invalid, expired, or already used")
+    }
+    let old = first_of(t, "SELECT issuer, generation, revoked FROM mesh_relay_registrations WHERE scope=?1 AND node=?2",
+      [base_codec::json_str(sid), base_codec::json_str(node)])?
+    match old {
+      Some(o) if text_of(o, "issuer") != issuer => return Err("relay registration belongs to another issuer")
+      _ => ()
+    }
+    let counts = first_of(t, "SELECT COUNT(*) AS total, SUM(CASE WHEN revoked = 0 THEN 1 ELSE 0 END) AS active FROM mesh_relay_registrations WHERE scope=?1",
+      [base_codec::json_str(sid)])?
+    let total = match counts { Some(c) => int_of(c, "total"); None => 0L }
+    let active = match counts { Some(c) => int_of(c, "active"); None => 0L }
+    let was_revoked = match old { Some(o) => int_of(o, "revoked") != 0L; None => true }
+    if (old.is_none() && total >= RECORDS_MOST) || (was_revoked && active >= ACTIVE_MOST) {
+      return Err("workspace relay registration limit reached")
+    }
+    let generation = match old { Some(o) => int_of(o, "generation") + 1L; None => 1L }
+    if generation > 9007199254740991L { return Err("relay generation exhausted") }
+    let name = text_of(pending, "name")
+    let made_by = text_of(pending, "made_by")
+    let _ = run_of(t,
+      "INSERT INTO mesh_relay_registrations(scope, node, issuer, generation, name, made_by, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) " +
+      "ON CONFLICT(scope, node) DO UPDATE SET generation=excluded.generation, name=excluded.name, made_by=excluded.made_by, revoked=0",
+      [base_codec::json_str(sid), base_codec::json_str(node), base_codec::json_str(issuer), sql_db::int64_to_json(generation),
+        base_codec::json_str(name), base_codec::json_str(made_by)],
+    )?
+    let _ = run_of(t, "DELETE FROM mesh_relay_tokens WHERE hash=?1", [base_codec::json_str(digest)])?
+    Ok(RelayRegistration::{ sid, node, issuer, generation, name, made_by, revoked: 0 })
+  }, sql_said)
+}
+
+/// Reads this issuer's registration of `node` in `sid` for enrollment `resume`.
+pub fn relay_registration_read(db : sql_db::Db, issuer : String, sid : String, node : String) -> Result[Option[RelayRegistration], String] {
+  if !is_mesh_key(sid) || !is_mesh_key(node) { return Err("invalid mesh identity or scope") }
+  let old = first_of(db, "SELECT generation, name, made_by, revoked FROM mesh_relay_registrations WHERE scope=?1 AND node=?2 AND issuer=?3",
+    [base_codec::json_str(sid), base_codec::json_str(node), base_codec::json_str(issuer)])?
+  match old {
+    Some(o) => Ok(Some(RelayRegistration::{ sid, node, issuer, generation: int_of(o, "generation"), name: text_of(o, "name"), made_by: text_of(o, "made_by"), revoked: int_of(o, "revoked").to_int() }))
+    None => Ok(None)
+  }
+}
+
+/// enrollment.ts `RelayEnrollment.revoke`: this issuer's registration revoked, its generation raised once.
+pub fn relay_registration_revoke(db : sql_db::Db, issuer : String, sid : String, node : String) -> Result[RelayRegistration, String] {
+  if !is_mesh_key(sid) || !is_mesh_key(node) { return Err("invalid mesh identity or scope") }
+  db.tx_err(fn(t : sql_db::Db) -> Result[RelayRegistration, String] {
+    let old = match first_of(t, "SELECT generation, name, made_by, revoked FROM mesh_relay_registrations WHERE scope=?1 AND node=?2 AND issuer=?3",
+      [base_codec::json_str(sid), base_codec::json_str(node), base_codec::json_str(issuer)])? {
+      Some(o) => o
+      None => return Err("relay registration is not held by this issuer")
+    }
+    let generation = int_of(old, "generation") + (if int_of(old, "revoked") != 0L { 0L } else { 1L })
+    if generation > 9007199254740991L { return Err("relay generation exhausted") }
+    let _ = run_of(t, "UPDATE mesh_relay_registrations SET revoked=1, generation=?1 WHERE scope=?2 AND node=?3",
+      [sql_db::int64_to_json(generation), base_codec::json_str(sid), base_codec::json_str(node)])?
+    Ok(RelayRegistration::{ sid: sid, node, issuer, generation, name: text_of(old, "name"), made_by: text_of(old, "made_by"), revoked: 1 })
+  }, sql_said)
+}
+
+/// The announcements kept for `sid` of the stations `allowed` (announcements.ts `list`), each its newest.
+pub fn announcements(db : sql_db::Db, sid : String, allowed : Array[String]) -> Result[Array[SignedRecord], String] {
+  if allowed.length() > 256 { return Err("too many mesh identities") }
+  let rows = match db.all("SELECT node, body, signature FROM mesh_announcements WHERE scope=?1 ORDER BY node LIMIT 1024", [base_codec::json_str(sid)]) {
+    Ok(r) => r
+    Err(e) => return Err(e.message)
+  }
+  let out : Array[SignedRecord] = []
+  for r in rows {
+    if allowed.contains(text_of(r, "node")) { out.push(SignedRecord::{ body: text_of(r, "body"), signature: text_of(r, "signature") }) }
+  }
+  Ok(out)
+}
+
+/// announcements.ts `take`: kept where newer than what is kept. Whether it changed.
+pub fn announcement_take(db : sql_db::Db, signed : SignedRecord, sid : String, allowed : Array[String], minimum_generation : Int64) -> Result[Bool, String] {
+  let a = announcement_of(signed, sid, allowed, minimum_generation=minimum_generation)?
+  db.tx_err(fn(t : sql_db::Db) -> Result[Bool, String] {
+    let n = run_of(t,
+      "INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?1, ?2, ?3, ?4, ?5) " +
+      "ON CONFLICT(scope, node) DO UPDATE SET revision=excluded.revision, body=excluded.body, signature=excluded.signature " +
+      "WHERE excluded.revision > mesh_announcements.revision",
+      [base_codec::json_str(sid), base_codec::json_str(a.node), sql_db::int64_to_json(a.revision), base_codec::json_str(signed.body), base_codec::json_str(signed.signature)],
+    )?
+    Ok(n == 1)
+  }, sql_said)
+}
+
+/// announcements.ts `publish`: this station's descriptor announced, at a new revision only where it changed.
+pub fn announcement_publish(db : sql_db::Db, sid : String, node : String, descriptor : base_codec::Json, seed : Bytes) -> Result[(SignedRecord, Bool), String] {
+  let _ = descriptor_of(descriptor, sid, node)?
+  db.tx_err(fn(t : sql_db::Db) -> Result[(SignedRecord, Bool), String] {
+    let old = first_of(t, "SELECT revision, body, signature FROM mesh_announcements WHERE scope=?1 AND node=?2", [base_codec::json_str(sid), base_codec::json_str(node)])?
+    let revision = match old {
+      Some(o) => {
+        let kept = SignedRecord::{ body: text_of(o, "body"), signature: text_of(o, "signature") }
+        let same = match base_codec::json_parse(kept.body) {
+          Ok(v) => base_codec::json_stringify(base_codec::json_get(v, "descriptor").unwrap_or(base_codec::json_null())) == base_codec::json_stringify(descriptor)
+          Err(_) => false
+        }
+        if same { return Ok((kept, false)) }
+        int_of(o, "revision") + 1L
+      }
+      None => 1L
+    }
+    let signed = sign_announcement(sid, node, revision, descriptor, seed)?
+    let _ = announcement_of(signed, sid, [node])?
+    let _ = run_of(t,
+      "INSERT INTO mesh_announcements(scope, node, revision, body, signature) VALUES (?1, ?2, ?3, ?4, ?5) " +
+      "ON CONFLICT(scope, node) DO UPDATE SET revision=excluded.revision, body=excluded.body, signature=excluded.signature " +
+      "WHERE excluded.revision > mesh_announcements.revision",
+      [base_codec::json_str(sid), base_codec::json_str(node), sql_db::int64_to_json(revision), base_codec::json_str(signed.body), base_codec::json_str(signed.signature)],
+    )?
+    Ok((signed, true))
+  }, sql_said)
+}

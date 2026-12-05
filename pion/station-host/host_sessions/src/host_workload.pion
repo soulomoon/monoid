@@ -1,0 +1,251 @@
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+// 15-minute whole-machine CPU and memory sampler (station/src/api/host.ts `recordWorkloadBeat`, `flushWorkload`)
+// backed by station_store's `flush_host_15m` and `host_15m` table.
+// `run_host_load` feeds beats every 10 s and flushes on quarter rollover, every 60 s while active, and on shutdown;
+// `GET /usage/workload` calls `flush_now` on the sessions actor's own DB connection before reading `usageWorkload`.
+
+pub struct WorkloadState {
+  prev_cpu_at : Int64
+  prev_cpu_busy : Int64
+  prev_cpu_total : Int64
+  has_prev_cpu : Bool
+  prev_mem_at : Int64
+  has_prev_mem : Bool
+  held_used_kib : Int64
+  held_total_kib : Int64
+  held_sampled_at : Int64
+  has_held_mem : Bool
+  last_flush_at : Int64
+  last_flushed_q : Int64
+  has_flushed_q : Bool
+}
+
+pub struct PendingCpu {
+  start_ms : Int64
+  end_ms : Int64
+  busy_ratio : Double
+  peak_milli : Int64
+  cpus : Int
+}
+
+pub struct PendingMem {
+  start_ms : Int64
+  end_ms : Int64
+  used_kib : Int64
+  total_kib : Int64
+}
+
+pub struct WorkloadSampler {
+  st : Mutex[Array[WorkloadState]]
+  cpus : Mutex[Array[PendingCpu]]
+  mems : Mutex[Array[PendingMem]]
+}
+
+pub fn WorkloadSampler::new() -> WorkloadSampler {
+  let init = WorkloadState::{
+    prev_cpu_at: 0L, prev_cpu_busy: 0L, prev_cpu_total: 0L, has_prev_cpu: false,
+    prev_mem_at: 0L, has_prev_mem: false,
+    held_used_kib: 0L, held_total_kib: 0L, held_sampled_at: 0L, has_held_mem: false,
+    last_flush_at: -1000000000000L, last_flushed_q: 0L, has_flushed_q: false,
+  }
+  WorkloadSampler::{ st: Mutex::new([init]), cpus: Mutex::new([]), mems: Mutex::new([]) }
+}
+
+fn wl_clamp01(v : Double) -> Double { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+fn wl_memory_used(m : station_jobs::MemoryLoad) -> Option[(Int64, Int64)] {
+  match (m.total_bytes, m.available_bytes) {
+    (Some(total), Some(avail)) if total > 0L => Some((if total > avail { total - avail } else { 0L }, total))
+    _ => None
+  }
+}
+
+fn wl_needs_mem(s : WorkloadState, at : Int64, active : Bool) -> Bool {
+  if !s.has_held_mem || at - s.held_sampled_at > 1200000L { return true }
+  if active { return at - s.held_sampled_at >= station_store::HOST_ACTIVE_FLUSH_MS }
+  station_store::floor_quarter(at) != station_store::floor_quarter(s.held_sampled_at)
+}
+
+fn WorkloadSampler::note_sample(
+  self : WorkloadSampler,
+  at : Int64,
+  active : Bool,
+  cpus : Int,
+  cpu : Option[station_jobs::CpuSample],
+  mem : Option[(Int64, Int64)],
+  advance_if_held : Bool,
+) -> Bool {
+  let st_arr = self.st.lock()
+  let mut s = st_arr[0]
+  let cpu_arr = self.cpus.lock()
+  let mem_arr = self.mems.lock()
+  match cpu {
+    Some(c) if c.total_ms > 0L && cpus > 0 => {
+      let busy = if c.total_ms > c.idle_ms { c.total_ms - c.idle_ms } else { 0L }
+      if !s.has_prev_cpu || at > s.prev_cpu_at {
+        if s.has_prev_cpu {
+          let dt = at - s.prev_cpu_at
+          if dt > 0L && dt <= station_store::HOST_MAX_GAP_MS && c.total_ms >= s.prev_cpu_total {
+            let d_total = c.total_ms - s.prev_cpu_total
+            let ratio = if d_total > 0L { wl_clamp01((busy - s.prev_cpu_busy).to_double() / d_total.to_double()) } else { 0.0 }
+            let peak_milli = (ratio * cpus.to_double() * 1000.0 + 0.5).to_int64()
+            cpu_arr.push(PendingCpu::{ start_ms: s.prev_cpu_at, end_ms: at, busy_ratio: ratio, peak_milli: peak_milli, cpus: cpus })
+          }
+        }
+        s = WorkloadState::{ ..s, prev_cpu_at: at, prev_cpu_busy: busy, prev_cpu_total: c.total_ms, has_prev_cpu: true }
+      }
+    }
+    _ => ()
+  }
+  let need_m = wl_needs_mem(s, at, active)
+  if need_m {
+    match mem {
+      Some((used_b, total_b)) if total_b > 0L => {
+        if !s.has_prev_mem || at >= s.prev_mem_at {
+          let used_kib = if used_b > 0L { (used_b + 512L) / 1024L } else { 0L }
+          let total_kib = if (total_b + 512L) / 1024L > 1L { (total_b + 512L) / 1024L } else { 1L }
+          if s.has_prev_mem && s.has_held_mem {
+            let mdt = at - s.prev_mem_at
+            if mdt > 0L && mdt <= station_store::HOST_MAX_GAP_MS && at - s.held_sampled_at <= 1200000L {
+              mem_arr.push(PendingMem::{ start_ms: s.prev_mem_at, end_ms: at, used_kib: used_kib, total_kib: total_kib })
+            }
+          }
+          s = WorkloadState::{ ..s, held_used_kib: used_kib, held_total_kib: total_kib, held_sampled_at: at, has_held_mem: true, prev_mem_at: at, has_prev_mem: true }
+        }
+      }
+      _ => ()
+    }
+  } else if advance_if_held && s.has_held_mem {
+    if at - s.held_sampled_at > 1200000L {
+      s = WorkloadState::{ ..s, has_held_mem: false }
+    } else if s.has_prev_mem && at > s.prev_mem_at {
+      let mdt = at - s.prev_mem_at
+      if mdt > 0L && mdt <= station_store::HOST_MAX_GAP_MS {
+        mem_arr.push(PendingMem::{ start_ms: s.prev_mem_at, end_ms: at, used_kib: s.held_used_kib, total_kib: s.held_total_kib })
+      }
+      s = WorkloadState::{ ..s, prev_mem_at: at }
+    }
+  }
+  let cur_q = station_store::floor_quarter(at)
+  let pending = cpu_arr.length() > 0 || mem_arr.length() > 0
+  let due = pending && (!s.has_flushed_q || cur_q != s.last_flushed_q || (active && at - s.last_flush_at >= station_store::HOST_ACTIVE_FLUSH_MS))
+  st_arr[0] = s
+  self.mems.unlock()
+  self.cpus.unlock()
+  self.st.unlock()
+  due
+}
+
+fn WorkloadSampler::drain_to_db(self : WorkloadSampler, db : sql_db::Db, now_ms : Int64) -> Bool {
+  let cpu_arr = self.cpus.lock()
+  let mem_arr = self.mems.lock()
+  if cpu_arr.length() == 0 && mem_arr.length() == 0 {
+    self.mems.unlock()
+    self.cpus.unlock()
+    return false
+  }
+  let taken_cpus : Array[PendingCpu] = []
+  let c_segs : Array[station_store::CpuSegment] = []
+  for c in cpu_arr {
+    taken_cpus.push(c)
+    c_segs.push(station_store::CpuSegment::{ start_ms: c.start_ms, end_ms: c.end_ms, busy_ratio: c.busy_ratio, peak_milli: c.peak_milli, cpus: c.cpus })
+  }
+  let taken_mems : Array[PendingMem] = []
+  let m_segs : Array[station_store::MemSegment] = []
+  for m in mem_arr {
+    taken_mems.push(m)
+    m_segs.push(station_store::MemSegment::{ start_ms: m.start_ms, end_ms: m.end_ms, used_kib: m.used_kib, total_kib: m.total_kib })
+  }
+  cpu_arr.clear()
+  mem_arr.clear()
+  self.mems.unlock()
+  self.cpus.unlock()
+  // Perform SQLite write without holding any WorkloadSampler mutex.
+  let cur_q = station_store::floor_quarter(now_ms)
+  match station_store::flush_host_15m(db, c_segs, m_segs, now_ms) {
+    Ok(wrote) => {
+      let st_arr = self.st.lock()
+      st_arr[0] = WorkloadState::{ ..st_arr[0], last_flush_at: now_ms, last_flushed_q: cur_q, has_flushed_q: true }
+      self.st.unlock()
+      wrote
+    }
+    Err(_) => {
+      // Restore unsent segments in front of any newly sampled ones.
+      let c2 = self.cpus.lock()
+      let m2 = self.mems.lock()
+      for c in c2 { taken_cpus.push(c) }
+      c2.clear()
+      for c in taken_cpus { c2.push(c) }
+      for m in m2 { taken_mems.push(m) }
+      m2.clear()
+      for m in taken_mems { m2.push(m) }
+      self.mems.unlock()
+      self.cpus.unlock()
+      false
+    }
+  }
+}
+
+/// Records one host load beat (from `run_host_load`) and flushes into `host_15m` when due.
+pub fn WorkloadSampler::record_beat(
+  self : WorkloadSampler,
+  w : World,
+  db : Option[sql_db::Db],
+  sample : station_jobs::Load,
+  cpu : Option[station_jobs::CpuSample],
+) -> Bool {
+  let at = clock_now_ms(w)
+  let test_host = env_get(w, "STILLFAIL_TEST_HOST") == Some("1")
+  let active = match db { Some(d) => station_store::has_active_workload(d); None => false }
+  let cpus = if test_host { 4 } else { sample.cpus.unwrap_or(1) }
+  let mem = if test_host { Some((4000000000L, 8000000000L)) } else { wl_memory_used(sample.memory) }
+  let due = self.note_sample(at, active, cpus, cpu, mem, true)
+  if due {
+    match db { Some(d) => self.drain_to_db(d, clock_now_ms(w)); None => false }
+  } else {
+    false
+  }
+}
+
+/// Flushes already-buffered CPU/memory segments (plus any held memory tail up to `now_ms`) into `host_15m`
+/// without synchronously probing the host OS on the sessions actor thread.
+pub fn WorkloadSampler::flush_buffered(self : WorkloadSampler, db : sql_db::Db, now_ms : Int64) -> Unit {
+  let st_arr = self.st.lock()
+  let mut s = st_arr[0]
+  let mem_arr = self.mems.lock()
+  if s.has_held_mem && s.has_prev_mem && now_ms > s.prev_mem_at {
+    let mdt = now_ms - s.prev_mem_at
+    if now_ms - s.held_sampled_at > 1200000L {
+      s = WorkloadState::{ ..s, has_held_mem: false }
+    } else if mdt > 0L && mdt <= station_store::HOST_MAX_GAP_MS {
+      mem_arr.push(PendingMem::{ start_ms: s.prev_mem_at, end_ms: now_ms, used_kib: s.held_used_kib, total_kib: s.held_total_kib })
+      s = WorkloadState::{ ..s, prev_mem_at: now_ms }
+    }
+  }
+  st_arr[0] = s
+  self.mems.unlock()
+  self.st.unlock()
+  let _ = self.drain_to_db(db, now_ms)
+}
+
+/// Samples a final host load beat and flushes buffered segments into `host_15m` (called on `run_host_load` shutdown).
+pub fn WorkloadSampler::flush_now(self : WorkloadSampler, w : World, data : String, db : sql_db::Db) -> Unit {
+  let test_host = env_get(w, "STILLFAIL_TEST_HOST") == Some("1")
+  let at = clock_now_ms(w)
+  let active = station_store::has_active_workload(db)
+  if test_host {
+    let _ = self.note_sample(at, active, 4, None, Some((4000000000L, 8000000000L)), true)
+  } else {
+    let probe = station_jobs::live_sys_load_probe(
+      fn() -> station_jobs::RunningCounts { station_jobs::RunningCounts::{ remote_tasks: 0, jobs: 0, services: 0, turns: 0 } },
+      fn() -> Option[station_jobs::RelayLoad] { None },
+    )
+    let (sample, cpu) = station_jobs::measure(probe, data)
+    let _ = self.note_sample(at, active, sample.cpus.unwrap_or(1), cpu, wl_memory_used(sample.memory), true)
+  }
+  let _ = self.drain_to_db(db, clock_now_ms(w))
+}

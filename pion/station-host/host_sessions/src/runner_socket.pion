@@ -1,0 +1,163 @@
+import "base_codec"
+import "host_runtime"
+import "net"
+import "pieces"
+import "proc"
+
+extern "C" fn host_runner_connect(path : Ptr, pid : Int) -> Int
+extern "C" fn host_runner_write(fd : Int, line : Ptr, length : Int64) -> Int
+
+extern "C" fn host_runner_exit_handle(fd : Int) -> Int
+extern "C" fn host_runner_wait_exit(handle : Int) -> Unit
+
+struct RunnerSocket {
+  pid : Int
+  exit_handle : Int
+  fd : Int
+  reactor : host_runtime::Reactor[Int]
+  parts : pieces::Pieces
+  queue : Array[AgentOutput]
+  // Where its stdout stood as it was first handed on (-1: none yet), and how much of it was taken in since, whole lines
+  // alone: what is acknowledged, so a process taking the runner up after this one reads on from a line's start and
+  // nothing handed on and not taken in yet is lost (runner.ts `data`, which acknowledges a line once it is done).
+  mut out_from : Int64
+  mut taken : Int64
+  mut err : Int64
+}
+
+// `n` more bytes of its stdout, whole lines, taken in: acknowledged (with what of stderr came).
+fn RunnerSocket::consumed(self : RunnerSocket, n : Int64) -> Unit {
+  if n <= 0L || self.out_from < 0L { return }
+  self.taken = self.taken + n
+  let _ = self.send(runner_ack(self.out_from, self.taken, self.err))
+}
+
+// The acknowledgement of what came: stdout where its whole lines taken in stand (none handed on yet: 0, which the runner
+// keeps the greater of, native/runner `ack`), stderr all that came.
+fn runner_ack(out_from : Int64, taken : Int64, err : Int64) -> String {
+  RunnerAck::{op:"ack",out:if out_from < 0L { 0L } else { out_from+taken },err:err}.to_json()+"\n"
+}
+
+fn RunnerSocket::send(self : RunnerSocket, line : String) -> Result[Unit,String] {
+  if host_runner_write(self.fd,line.as_cstr(),line.to_bytes().length().to_int64()) < 0 { Err("runner connection closed") } else { Ok(()) }
+}
+
+enum AttachOutcome {
+  Attached(RunnerSocket)
+  CancelledAttached(RunnerSocket)
+  NaturalEof(String)
+  TimedOut(String)
+}
+
+fn runner_attach_ex(w : World, child : proc::Child, stop : host_runtime::CancelToken) -> AttachOutcome {
+  let parts = pieces::Pieces::new()
+  let mut until = clock_monotonic_us() + 30000000L
+  let mut draining_cancel = false
+  while clock_monotonic_us() < until {
+    if !draining_cancel && host_runtime::cancelled(stop) {
+      // Do NOT kill a handshaking parent before it emits `ready` or exits naturally:
+      // stillfail-runner forks+setsid first, so killing the parent mid-handshake can leave a detached daemon.
+      draining_cancel = true
+      let drain_end = clock_monotonic_us() + 5000000L
+      if drain_end < until { until = drain_end }
+    }
+    let read_res = match proc::child_read_stdout_timeout(w,child,8192,100) {
+      Ok(v) => v
+      Err(e) => return AttachOutcome::TimedOut(e)
+    }
+    match read_res {
+      Timeout => ()
+      Eof => return AttachOutcome::NaturalEof("runner closed before ready")
+      Data(bytes) => {
+        for line in parts.lines(bytes) {
+          let ready = match RunnerReady::from_json(line.to_string()) { Ok(f) => f; _ => continue }
+          if !ready.ready { continue }
+          return match runner_link(w,ready.socket,ready.runner,stop) {
+            Ok(link) => if draining_cancel || host_runtime::cancelled(stop) { AttachOutcome::CancelledAttached(link) } else { AttachOutcome::Attached(link) }
+            Err(e) => AttachOutcome::TimedOut(e)
+          }
+        }
+        if parts.size > 1048576 { return AttachOutcome::TimedOut("oversized runner ready frame") }
+      }
+    }
+  }
+  AttachOutcome::TimedOut(if draining_cancel { "agent stopped" } else { "runner did not start" })
+}
+
+// The runner `pid` serving on `socket` attached: what its agent says from what was acknowledged on.
+fn runner_link(w : World, socket : String, pid : Int, stop : host_runtime::CancelToken) -> Result[RunnerSocket,String] {
+  if pid<2 { return Err("invalid runner id") }
+  let fd = host_runner_connect(socket.as_cstr(),pid)
+  if fd < 0 { return Err("cannot connect to agent runner") }
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let reactor = match opened { Ok(r) => r; Err(e) => { tcp_close(w,fd); return Err(e) } }
+  let link = RunnerSocket::{pid:pid,exit_handle:host_runner_exit_handle(fd),fd:fd,reactor:reactor,parts:pieces::Pieces::new(),queue:[],out_from:-1L,taken:0L,err:0L}
+  if !reactor.add(w,fd,1,net::EV_READ) || link.send(RunnerCommand::{op:"attach",signal:None,group:None}.to_json()+"\n").is_err() { let _ = link.close(w); return Err("cannot attach to agent runner") }
+  Ok(link)
+}
+
+fn RunnerSocket::frame(self : RunnerSocket, raw : Bytes) -> Result[Unit,String] {
+  let frame = RunnerFrame::from_json(raw.to_string())?
+  if frame.op == "exit" { self.queue.push(Closed); return Ok(()) }
+  if frame.op != "out" { return Ok(()) }
+  let bytes = match base_codec::base64_decode_strict(frame.data.unwrap_or("")) { Some(b) => b; None => return Err("invalid runner output") }
+  let at = frame.at.unwrap_or(-1L)
+  if at<0L { return Err("invalid runner offset") }
+  match frame.stream {
+    Some("out") => { if self.out_from < 0L { self.out_from = at }; self.queue.push(Out(bytes)) }
+    Some("err") => {
+      self.err = at+bytes.length().to_int64()
+      self.queue.push(ErrorStream(bytes))
+      // (stderr acknowledged as it comes, so a process taking the runner up after this one is not given it again)
+      return self.send(runner_ack(self.out_from, self.taken, self.err))
+    }
+    _ => return Err("unknown runner stream")
+  }
+  Ok(())
+}
+
+fn RunnerSocket::read(self : RunnerSocket, w : World) -> Result[AgentOutput,String] {
+  while self.queue.length() == 0 {
+    for ev in self.reactor.wait(w,50)? {
+      match ev {
+        Cancelled => return Err("agent stopped")
+        Timeout => return Ok(Idle)
+        Source(_,_) => {
+          let buf = StringBuilder::new()
+          let n = tcp_read_nb(w,self.fd,buf,65536)
+          if n==net::IO_AGAIN { continue }
+          if n<=0 { return Ok(Closed) }
+          for line in self.parts.lines(buf.to_string().to_bytes()) { self.frame(line)? }
+          if self.parts.size>1048576 { return Err("oversized runner frame") }
+        }
+      }
+    }
+  }
+  let first=self.queue[0]
+  for i in 1..<self.queue.length() { self.queue[i-1]=self.queue[i] }
+  let _=self.queue.pop()
+  Ok(first)
+}
+
+// Let go of the runner, its agent left running (the station stops: the next process takes it up).
+fn RunnerSocket::leave(self : RunnerSocket, w : World) -> Unit {
+  let _ = self.send(RunnerCommand::{op:"leave",signal:None,group:None}.to_json()+"\n")
+  self.reactor.close(w)
+  tcp_close(w,self.fd)
+  // (its exit is not waited for: its handle let go too)
+  if self.exit_handle >= 0 { tcp_close(w,self.exit_handle) }
+}
+
+fn RunnerSocket::close(self : RunnerSocket, w : World) -> Bool {
+  let signal = RunnerCommand::{op:"signal",signal:Some("KILL"),group:Some(true)}
+  let done = RunnerCommand::{op:"done",signal:None,group:None}
+  let wrote_ok = self.send(signal.to_json()+"\n"+done.to_json()+"\n").is_ok()
+  self.reactor.close(w)
+  if wrote_ok {
+    host_runner_wait_exit(self.exit_handle)
+  } else if self.exit_handle >= 0 {
+    tcp_close(w,self.exit_handle)
+  }
+  tcp_close(w,self.fd)
+  wrote_ok && wait_pid_exited(self.pid, 3000L).is_ok()
+}

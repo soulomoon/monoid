@@ -1,7 +1,8 @@
 // What the agents spent, the machine's own sessions, the agents' memory and the machine itself
 // (admin/mod.rs: GET /usage, /machine-sessions, /machine-sessions/:runtime/:id, /memory, /host), and what
 // still.fail uses of the machine (GET /resources, POST /resources/processes/:pid/end).
-import { type Request, type Answer, error, json, param, Refused, segment } from "../request.ts";
+import { agyMachineRoot } from "../../read/machine.ts";
+import { type Request, type Answer, error, input, json, param, Refused, segment } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
 import { cpus, totalmem } from "node:os";
 import { NotEndable, type ResourceWatch } from "../../resources/watch.ts";
@@ -40,14 +41,14 @@ export const routes = (tools: Tools): Route[] => {
   const { read, host } = tools;
   return [
     // Sessions this machine's own Claude Code and Codex kept (in a terminal), to go on with one in a chat.
-    { method: "GET", pattern: /^\/machine-sessions$/, handle: async (r: Request) => read(r, "machineSessions", {}) },
+    { method: "GET", pattern: /^\/machine-sessions$/, handle: async (r: Request) => read(r, "machineSessions", agyMachineRoot(r.viewer)) },
     // One of them, to look at before going on with it: what was said, the latest `limit`. As the Rust matches its
     // segments (empty ones dropped, any after the third ignored).
     {
       method: "GET",
       pattern: /^\/+machine-sessions\/+([^/]+)\/+([^/]+)(?:\/.*)?$/,
       handle: async (r: Request, [runtime, id]: string[]) =>
-        read(r, "machineSession", { lang: r.lang, runtime: segment(runtime!), id: segment(id!), limit: param(r, "limit") }),
+        read(r, "machineSession", { ...agyMachineRoot(r.viewer), lang: r.lang, runtime: segment(runtime!), id: segment(id!), limit: param(r, "limit") }),
     },
     // The agents' memory, for the pages to show: the global one, and the shared skills (projects' memories among them).
     // A member of a workspace the station joined sees that workspace's.
@@ -59,6 +60,26 @@ export const routes = (tools: Tools): Route[] => {
         if (!tools.agents) return error(503, "station starting");
         if (typeof r.viewer.workspace !== "string") return error(400, "not a workspace id");
         return read(r, "memory", { workspace: r.viewer.workspace });
+      },
+    },
+    // A file of it as a person wrote it from the page (share/memory.ts `edit`): `{path, text, baseHash?}`. Read-only
+    // members are refused before it (admin.ts `readOnlyMay`).
+    {
+      method: "PUT",
+      pattern: /^\/memory$/,
+      handle: async (r: Request): Promise<Answer> => {
+        const memory = tools.agents?.memory;
+        if (!memory) return error(503, "station starting");
+        if (r.viewer.home === false && typeof r.viewer.workspace !== "string") return error(400, "not a workspace id");
+        // (a refusal answered as its status: the admin API takes anything a route throws for a 500)
+        try {
+          const { path, text, baseHash } = input(r);
+          const done = await memory.edit(r.viewer.home === false ? (r.viewer.workspace as string) : null, path, text, baseHash);
+          return json(200, JSON.stringify({ ok: true, ...done }));
+        } catch (e) {
+          if (e instanceof Refused) return error(e.status, e.message);
+          throw e;
+        }
       },
     },
     // The machine's state, at most ten seconds old.
@@ -77,8 +98,8 @@ export const routes = (tools: Tools): Route[] => {
   ];
 };
 
-/// GET /usage, the usage part's (usage/module.ts): `reading`, whether the counter is still reading what was spent.
-export const usageRoutes = ({ read }: Tools, reading: () => boolean): Route[] => [
+/// GET /usage and /usage/workload, the usage part's (usage/module.ts): `reading`, whether the counter is still reading what was spent.
+export const usageRoutes = ({ read, host }: Tools, reading: () => boolean): Route[] => [
   // A bounded page of one session's original calls; aggregates remain a separate, statistics-only read.
   {
     method: "GET",
@@ -120,6 +141,38 @@ export const usageRoutes = ({ read }: Tools, reading: () => boolean): Route[] =>
       // as the event it waits for.
       if ((r.headers["accept"] ?? "").includes("text/event-stream")) return followedUsage(r, run);
       return run(r);
+    },
+  },
+  {
+    method: "GET",
+    pattern: /^\/usage\/workload\/?$/,
+    handle: async (r: Request): Promise<Answer> => {
+      const from = cursorInteger(r, "from");
+      const to = cursorInteger(r, "to");
+      const stepMs = cursorInteger(r, "stepMs");
+      const rawAsOf = cursorInteger(r, "asOf");
+      if (from === null || to === null || stepMs === null) throw new Refused(400, "from, to and stepMs are required");
+      const quarter = 900_000n;
+      const maxSpan = 35n * 86_400_000n;
+      if (stepMs < quarter || stepMs % quarter !== 0n || from % quarter !== 0n || to % quarter !== 0n || to <= from || to - from > maxSpan) {
+        throw new Refused(400, "invalid workload window");
+      }
+      const buckets = (to - from + stepMs - 1n) / stepMs;
+      if (buckets > 160n) throw new Refused(400, "too many workload buckets");
+      const serverNow = BigInt(Math.trunc(wall.now()));
+      const upper = to < serverNow ? to : serverNow;
+      const requestedAsOf = rawAsOf ?? upper;
+      const asOf = requestedAsOf < from ? from : requestedAsOf > upper ? upper : requestedAsOf;
+      if (to > serverNow - quarter) {
+        await host.flushWorkload();
+      }
+      return read(r, "usageWorkload", {
+        from: String(from),
+        to: String(to),
+        stepMs: String(stepMs),
+        asOf: String(asOf),
+        viewer: r.viewer,
+      });
     },
   },
 ];

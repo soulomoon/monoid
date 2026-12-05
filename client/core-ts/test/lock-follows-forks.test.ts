@@ -11,7 +11,7 @@ import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, Signer, entryHash, next } from "../src/lock.ts";
 import { OTHERS_MS, fold, held, read } from "../src/views/lock.ts";
 import { ME, elsewhere, genesis, grant, rig } from "./lock-rig.ts";
-import { stationReplies } from "./station-fixture.ts";
+import { Status, stationReplies } from "./station-fixture.ts";
 
 const A = "aa".repeat(32);
 const S = "bb".repeat(32);
@@ -64,6 +64,8 @@ async function setUp(xWins = false, hashes = true) {
   const cloud = { asked: [] as string[] };
   stationReplies(r.host, (req) => {
     if (/\/v1\/workspaces\/ws\/(lock|devices)/.test(req.url)) cloud.asked.push(`${req.method} ${req.url.replace(/^.*\/v1\/workspaces\/ws/, "")}`);
+    // Read-only fork-choice tests: block background `lock.again` Cloud CAS writes while keeping GET reads working.
+    if (req.method === "POST" && /\/v1\/workspaces\/ws\/lock$/.test(req.url)) return new Status(503, { error: "down" });
     return r.cloud.reply(req);
   });
   const original = inner.stations.requests.call.bind(inner.stations.requests);

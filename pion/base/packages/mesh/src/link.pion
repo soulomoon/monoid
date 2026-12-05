@@ -354,6 +354,10 @@ pub struct Link {
   pin : Option[String]
   fibers : effect::EffectScope
   accepting : Accepting
+  // when its dial began (`Link.openedAt`: how long it has stood, `hot_settle_ms`)
+  opened_at : Int64
+  // the endpoint it was dialled from (the main one, or a pinned way's own: `Link.endpoint`)
+  pub endpoint : base_codec::Json
 }
 
 pub fn Link::admitted_k(self : Link, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
@@ -410,6 +414,9 @@ pub struct Reply {
   mut gone : Bool
   went : effect::Deferred[Bool]
   mut on_piece : Option[(Option[Bytes]) -> Unit]
+  /// Whether the frames the other end sends as datagrams under the token it was opened with are taken among its body
+  /// (`duplex_k`'s `media`).
+  pub datagrams : Bool
 }
 
 pub fn Reply::header(self : Reply, name : String) -> Option[String] {
@@ -521,9 +528,31 @@ pub fn Reply::rest_k(self : Reply, k : (effect::Exit[Bytes]) -> Unit, most : Int
   self.rest_loop(most, [], 0, k)
 }
 
+/// What a tap said (`istream.tap`): not tapped (its body read here as before), tapped, or tapped with the pointer said
+/// to the app from the shell too (`cursor`).
+pub enum Tapped {
+  NotTapped
+  Tapped
+  TappedCursor
+}
+
 pub fn Reply::tap_k(self : Reply, call : Int64, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+  self.tap_as_k(call, false, fn(ex : effect::Exit[Tapped]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(Tapped::NotTapped) => k(effect::Exit::Succeeded(false))
+      effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(true))
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+/// Its body read by the shell from here (`istream.tap`), what came past the reply handed to it first, for the app's
+/// call `call`; `cursor`: the page takes the pointer alone, said to it by the shell too. Not tapped where any of its body
+/// was taken already, or the shell refuses: what came past the reply kept for the next take.
+pub fn Reply::tap_as_k(self : Reply, call : Int64, cursor : Bool, k : (effect::Exit[Tapped]) -> Unit) -> Unit {
   if self.started || self.done || self.gone || call < 0.to_int64() {
-    k(effect::Exit::Succeeded(false))
+    k(effect::Exit::Succeeded(Tapped::NotTapped))
     return
   }
   let prefix = match self.carry {
@@ -531,30 +560,39 @@ pub fn Reply::tap_k(self : Reply, call : Int64, k : (effect::Exit[Bool]) -> Unit
     None => Bytes::new(0)
   }
   self.carry = None
+  let args : Array[(String, base_codec::Json)] = [("id", self.stream.id), ("call", base_codec::json_num(call.to_double()))]
+  if cursor {
+    args.push(("cursor", base_codec::json_bool(true)))
+  }
+  let restore = fn() -> Unit {
+    if prefix.length() > 0 && !self.started && !self.gone {
+      self.carry = Some(prefix)
+    }
+  }
   self.stream.sh.call_k(
     "istream.tap",
-    base_codec::json_obj([("id", self.stream.id), ("call", base_codec::json_num(call.to_double()))]),
+    base_codec::json_obj(args),
     fn(ex : effect::Exit[shell::Answer]) -> Unit {
       match ex {
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        effect::Exit::Interrupted => {
+          restore()
+          k(effect::Exit::Interrupted)
+        }
         effect::Exit::Succeeded(ans) => {
           match json_get_bool(ans.json, "tapped") {
             Some(true) => {
-              k(effect::Exit::Succeeded(true))
+              let with_cursor = json_get_bool(ans.json, "cursor") == Some(true)
+              k(effect::Exit::Succeeded(if with_cursor { Tapped::TappedCursor } else { Tapped::Tapped }))
               return
             }
             _ => ()
           }
-          if prefix.length() > 0 && !self.started && !self.gone {
-            self.carry = Some(prefix)
-          }
-          k(effect::Exit::Succeeded(false))
+          restore()
+          k(effect::Exit::Succeeded(Tapped::NotTapped))
         }
         effect::Exit::Failed(_) => {
-          if prefix.length() > 0 && !self.started && !self.gone {
-            self.carry = Some(prefix)
-          }
-          k(effect::Exit::Succeeded(false))
+          restore()
+          k(effect::Exit::Succeeded(Tapped::NotTapped))
         }
       }
     },
@@ -937,10 +975,11 @@ fn write_body_steps_k(
 
 fn Link::sent_k(
   self : Link,
-  head : String,
+  head : (Bool) -> String,
   body : Bytes,
   finish : Bool,
   wrote : Option[(Int) -> Unit],
+  media : Int64,
   k : (effect::Exit[Reply]) -> Unit,
 ) -> Unit {
   match self.ended_as_told() {
@@ -955,6 +994,7 @@ fn Link::sent_k(
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
       effect::Exit::Succeeded(stream) => {
+        let taking : Array[Bool] = [false]
         let on_fail = fn(ex : effect::Exit[Reply]) -> Unit {
           match ex {
             effect::Exit::Succeeded(r) => k(effect::Exit::Succeeded(r))
@@ -999,6 +1039,7 @@ fn Link::sent_k(
                                 gone: false,
                                 went: effect::Deferred::new(),
                                 on_piece: None,
+                                datagrams: taking[0],
                               },
                             ),
                           )
@@ -1022,22 +1063,47 @@ fn Link::sent_k(
             }
           }
         }
-        stream.write_k(head.to_bytes(), fn(hex : effect::Exit[Unit]) -> Unit {
-          match hex {
-            effect::Exit::Interrupted => on_fail(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => on_fail(effect::Exit::Failed(cut(e)))
-            effect::Exit::Succeeded(_) =>
-            match wrote {
-              Some(wfn) => write_body_steps_k(stream, body, 0, wfn, after_write)
-              None =>
-              if body.length() > 0 {
-                stream.write_k(body, after_write)
-              } else {
-                after_write(effect::Exit::Succeeded(()))
+        let write_head = fn() -> Unit {
+          stream.write_k(head(taking[0]).to_bytes(), fn(hex : effect::Exit[Unit]) -> Unit {
+            match hex {
+              effect::Exit::Interrupted => on_fail(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => on_fail(effect::Exit::Failed(cut(e)))
+              effect::Exit::Succeeded(_) =>
+              match wrote {
+                Some(wfn) => write_body_steps_k(stream, body, 0, wfn, after_write)
+                None =>
+                if body.length() > 0 {
+                  stream.write_k(body, after_write)
+                } else {
+                  after_write(effect::Exit::Succeeded(()))
+                }
               }
             }
-          }
-        })
+          })
+        }
+        // A token its frames' datagrams are taken under before its head goes (`istream.receiveMediaDatagrams`): the
+        // head made knowing whether they are; a shell that takes none (or refuses) leaves them on the stream.
+        if media > 0L {
+          self.sh.call_k(
+            "istream.receiveMediaDatagrams",
+            base_codec::json_obj([("id", stream.id), ("token", base_codec::json_int64(media))]),
+            fn(mex : effect::Exit[shell::Answer]) -> Unit {
+              match mex {
+                effect::Exit::Interrupted => on_fail(effect::Exit::Interrupted)
+                effect::Exit::Succeeded(ans) => {
+                  taking[0] = match ans.json {
+                    base_codec::Json::Bool(true) => true
+                    _ => false
+                  }
+                  write_head()
+                }
+                effect::Exit::Failed(_) => write_head()
+              }
+            },
+          )
+        } else {
+          write_head()
+        }
       }
     }
   })
@@ -1045,13 +1111,14 @@ fn Link::sent_k(
 
 fn Link::begin_k(
   self : Link,
-  head : String,
+  head : (Bool) -> String,
   body : Bytes,
   finish : Bool,
   wrote : Option[(Int) -> Unit],
   k : (effect::Exit[Reply]) -> Unit,
+  media : Int64 = 0L,
 ) -> Unit {
-  self.sent_k(head, body, finish, wrote, fn(ex : effect::Exit[Reply]) -> Unit {
+  self.sent_k(head, body, finish, wrote, media, fn(ex : effect::Exit[Reply]) -> Unit {
     match ex {
       effect::Exit::Failed(e) =>
       match self.refused {
@@ -1075,7 +1142,7 @@ pub fn Link::request_k(
 ) -> Unit {
   match head_of(method_name, path, headers, more) {
     Some((_, Some(err))) => k(effect::Exit::Failed(err))
-    Some((head, None)) => self.begin_k(head, body, true, wrote, k)
+    Some((head, None)) => self.begin_k(fn(_t : Bool) -> String { head }, body, true, wrote, k)
     None => k(effect::Exit::Failed(failed("cut")))
   }
 }
@@ -1087,28 +1154,82 @@ pub fn Link::duplex_k(
   k : (effect::Exit[(Reply, Out)]) -> Unit,
   headers : Array[(String, String)] = [],
   more : Array[(String, base_codec::Json)] = [],
+  media : Int64 = 0L,
+  more_of : Option[(Bool) -> Array[(String, base_codec::Json)]] = None,
 ) -> Unit {
-  match head_of(method_name, path, headers, more) {
+  // (`more_of`: the head line's own fields made knowing whether the datagrams under `media` are taken, `Reply.datagrams`)
+  let fields = fn(taking : Bool) -> Array[(String, base_codec::Json)] {
+    match more_of {
+      Some(f) => f(taking)
+      None => more
+    }
+  }
+  match head_of(method_name, path, headers, fields(false)) {
     Some((_, Some(err))) => k(effect::Exit::Failed(err))
-    Some((head, None)) =>
-    self.begin_k(head, Bytes::new(0), false, None, fn(ex : effect::Exit[Reply]) -> Unit {
-      match ex {
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
-        effect::Exit::Succeeded(reply) => {
-          let out = Out::{
-            stream: reply.stream,
-            let_go_fn: fn() -> Unit { reply.let_go(true) },
-            is_gone_fn: fn() -> Bool { reply.gone },
-            went: reply.went,
-            is_read_fn: fn() -> Bool { reply.done },
-            finished: false,
+    Some((first, None)) => {
+      let head = fn(taking : Bool) -> String {
+        match more_of {
+          None => first
+          Some(_) =>
+          match head_of(method_name, path, headers, fields(taking)) {
+            Some((h, None)) => h
+            _ => first
           }
-          k(effect::Exit::Succeeded((reply, out)))
         }
       }
-    })
+      self.begin_k(
+        head,
+        Bytes::new(0),
+        false,
+        None,
+        fn(ex : effect::Exit[Reply]) -> Unit {
+          match ex {
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            effect::Exit::Succeeded(reply) => {
+              let out = Out::{
+                stream: reply.stream,
+                let_go_fn: fn() -> Unit { reply.let_go(true) },
+                is_gone_fn: fn() -> Bool { reply.gone },
+                went: reply.went,
+                is_read_fn: fn() -> Bool { reply.done },
+                finished: false,
+              }
+              k(effect::Exit::Succeeded((reply, out)))
+            }
+          }
+        },
+        media=media,
+      )
+    }
     None => k(effect::Exit::Failed(failed("cut")))
+  }
+}
+
+/// A token a stream may take the frames the other end sends as datagrams under (`duplex_k`'s `media`), drawn at
+/// random; 0 where the shell's streams take none (`istream.datagrams`).
+pub fn Link::media_token(self : Link) -> Int64 {
+  match self.sh.ask("istream.datagrams", base_codec::json_obj([])) {
+    shell::AskResult::Ok(base_codec::Json::Bool(true)) => ()
+    _ => return 0L
+  }
+  let b = self.sh.random(4)
+  if b.length() < 4 {
+    return 0L
+  }
+  let v = (b[0].to_int().to_int64() << 24) | (b[1].to_int().to_int64() << 16) | (b[2].to_int().to_int64() << 8) | b[3].to_int().to_int64()
+  if v == 0L {
+    1L
+  } else {
+    v
+  }
+}
+
+/// Whether a view's sound may be asked as Opus: what taps it decodes it (`tap.opus`).
+pub fn Link::decodes_opus(self : Link) -> Bool {
+  match self.sh.ask("tap.opus", base_codec::json_obj([])) {
+    shell::AskResult::Ok(base_codec::Json::Bool(true)) => true
+    _ => false
   }
 }
 
@@ -1186,6 +1307,150 @@ pub fn Link::via(self : Link) -> Option[String] {
     }
   }
   None
+}
+
+/// A URL's host as WHATWG's `URL.host` says it (lower case, its port where it is not its scheme's own), none where it
+/// names no scheme and authority or no host.
+pub fn url_host(url : String) -> Option[String] {
+  let at = match str_find(url, "://") {
+    Some(i) => i
+    None => return None
+  }
+  let scheme = ascii_lower_of(url.slice(0, at))
+  let mut end = at + 3
+  while end < url.length() {
+    let c = url.code_unit_at(end)
+    if c == 47 || c == 63 || c == 35 || c == 92 {
+      break
+    }
+    end += 1
+  }
+  let mut authority = url.slice(at + 3, end)
+  let mut cut = -1
+  for i in 0..<authority.length() {
+    if authority.code_unit_at(i) == 64 {
+      cut = i
+    }
+  }
+  if cut >= 0 {
+    authority = authority.slice(cut + 1, authority.length())
+  }
+  let lower = ascii_lower_of(authority)
+  let mut colon = -1
+  for i in 0..<lower.length() {
+    let c = lower.code_unit_at(i)
+    if c == 58 {
+      colon = i
+    } else if c == 93 {
+      colon = -1
+    }
+  }
+  let (host, port) = if colon >= 0 { (lower.slice(0, colon), lower.slice(colon + 1, lower.length())) } else { (lower, "") }
+  if host.length() == 0 {
+    return None
+  }
+  let own = match scheme {
+    "http" | "ws" => "80"
+    "https" | "wss" => "443"
+    "ftp" => "21"
+    _ => ""
+  }
+  if port.length() == 0 || port == own { Some(host) } else { Some(host + ":" + port) }
+}
+
+fn ascii_lower_of(s : String) -> String {
+  let bytes = s.to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    if b >= 65 && b <= 90 {
+      sb.write_byte((b + 32) as Byte)
+    } else {
+      sb.write_byte(bytes[i])
+    }
+  }
+  sb.to_string()
+}
+
+fn str_find(s : String, part : String) -> Option[Int] {
+  let n = part.length()
+  if n == 0 {
+    return Some(0)
+  }
+  let mut i = 0
+  while i + n <= s.length() {
+    if s.slice(i, i + n) == part {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+/// The path iroh chose for this link (`Link.#chosen` of the TypeScript mesh): the one it marks selected; else, of
+/// those that carried packets, the busiest, a direct one before any relayed; else the only one, or the first where the
+/// link is pinned to a direct way or every one is direct.
+fn Link::chosen_path(self : Link) -> Option[base_codec::Json] {
+  let ps = self.paths()
+  for i in 0..<ps.length() {
+    if json_get_bool(ps[i], "selected") == Some(true) {
+      return Some(ps[i])
+    }
+  }
+  if ps.length() == 0 {
+    return None
+  }
+  let mut busiest : Option[base_codec::Json] = None
+  for i in 0..<ps.length() {
+    let p = ps[i]
+    let tx = int_of(base_codec::json_get(p, "txPackets"))
+    if tx <= 0L {
+      continue
+    }
+    let direct = json_get_str(p, "relay").is_none()
+    match busiest {
+      None => busiest = Some(p)
+      Some(b) => {
+        let b_direct = json_get_str(b, "relay").is_none()
+        if (direct && !b_direct) || (direct == b_direct && tx > int_of(base_codec::json_get(b, "txPackets"))) {
+          busiest = Some(p)
+        }
+      }
+    }
+  }
+  match busiest {
+    Some(b) => return Some(b)
+    None => ()
+  }
+  let pinned_direct = self.pin == Some(lan_name) || self.pin == Some(tailnet_name)
+  let mut all_direct = true
+  for i in 0..<ps.length() {
+    if json_get_str(ps[i], "relay").is_some() {
+      all_direct = false
+    }
+  }
+  if ps.length() == 1 || pinned_direct || all_direct { Some(ps[0]) } else { None }
+}
+
+/// How this link reaches its peer now, without its counts (`Link.way` of the TypeScript mesh): its path (`relay`,
+/// `direct`, or `tailnet` for a link pinned to the tailnet; none before iroh chose one and the link is pinned to no
+/// direct way) and the relay's host where it goes by one.
+pub fn Link::way(self : Link) -> (Option[String], Option[String]) {
+  let pinned_path : Option[String] = if self.pin == Some(tailnet_name) {
+    Some(tailnet_name)
+  } else if self.pin == Some(lan_name) {
+    Some(direct_name)
+  } else {
+    None
+  }
+  match self.chosen_path() {
+    None => (pinned_path, None)
+    Some(p) =>
+    match json_get_str(p, "relay") {
+      Some(r) => (Some("relay"), if r.length() > 0 { Some(url_host(r).unwrap_or(r)) } else { None })
+      None => (Some(if self.pin == Some(tailnet_name) { tailnet_name } else { direct_name }), None)
+    }
+  }
 }
 
 fn Link::brought(self : Link) -> Bool {

@@ -1,0 +1,1510 @@
+// A whole `RuntimeSession` in the test process: the real `ClientCore`, `CloudSync`, its commit hooks
+// (`wire_live_cloud_sync`), the session's hooks (`wire_core_session_hooks`) and the runtime's own glue
+// (`station_autodial.pion`, `device_identity.pion`, `cloud_wiring.pion`, `dispatch_to_core`), over a stood-in shell:
+// the account database a small in-memory one (`account_doc`, `workspace`; every other read none), the cloud and the
+// mesh calls held until the test answers them, and what the native bridge answers in an app kept in memory by
+// `native/core_runtime_test_host.c` (`pion.toml` `[link.test]`). No `libstillfail_shell`, no network, no clock.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "sync"
+import "views"
+
+extern "C" fn pion_rt_test_emitted_count(needle : Ptr, len : Int64) -> Int
+extern "C" fn pion_rt_test_emitted_clear() -> Unit
+extern "C" fn pion_rt_test_emitted_data() -> Ptr
+extern "C" fn pion_rt_test_emitted_len() -> Int64
+extern "C" fn pion_rt_test_accounts_set(p : Ptr, len : Int64) -> Unit
+extern "C" fn pion_rt_test_accounts_writes() -> Int
+extern "C" fn pion_rt_test_secure_gets() -> Int
+extern "C" fn pion_rt_test_secure_keep(key : Ptr, key_len : Int64, value : Ptr, len : Int64) -> Unit
+
+let IT_ORIGIN : String = "https://cloud.example"
+let IT_WS1 : String = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+let IT_WS2 : String = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+let IT_ST1 : String = "1111111111111111111111111111111111111111111111111111111111111111"
+let IT_ST2 : String = "2222222222222222222222222222222222222222222222222222222222222222"
+let IT_ST3 : String = "3333333333333333333333333333333333333333333333333333333333333333"
+
+fn emitted(needle : String) -> Int {
+  let b = needle.to_bytes()
+  let n = pion_rt_test_emitted_count(bytes_data_ptr(b), b.length().to_int64())
+  let _ = b.length()
+  n
+}
+
+/// The frames emitted since the session was made, one a line (for a failing check's message).
+fn emitted_text() -> String {
+  ptr_to_string(pion_rt_test_emitted_data(), pion_rt_test_emitted_len())
+}
+
+/// Apply the wire updates an unkeyed subscriber received since the last clear.
+fn emitted_view(id : Int64, previous : base_codec::Json = base_codec::Json::Null) -> base_codec::Json {
+  let mut value = previous
+  let prefix = "{\"id\":" + id.to_string() + ","
+  for line in emitted_text().split("\n") {
+    if !line.starts_with(prefix) {
+      continue
+    }
+    match base_codec::json_parse(line) {
+      base_codec::JsonParseResult::Ok(frame) => {
+        match base_codec::json_get(frame, "value") {
+          Some(v) => value = v
+          None => match base_codec::json_get(frame, "delta") {
+            Some(base_codec::Json::Arr(ops)) => value = protocol::apply(value, ops)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  value
+}
+
+/// Keep `value` sealed under `key` (`secure.*`, the only value kept).
+fn keep_sealed(key : String, value : Bytes) -> Unit {
+  let kb = key.to_bytes()
+  pion_rt_test_secure_keep(bytes_data_ptr(kb), kb.length().to_int64(), bytes_data_ptr(value), value.length().to_int64())
+  let _ = kb.length()
+  let _ = value.length()
+}
+
+fn set_accounts_file(text : String) -> Unit {
+  let b = text.to_bytes()
+  pion_rt_test_accounts_set(bytes_data_ptr(b), b.length().to_int64())
+  let _ = b.length()
+}
+
+/// One call the shell was asked and not yet answered.
+struct HeldCall {
+  id : Int64
+  op : String
+  args : base_codec::Json
+  // (what it carried beside its arguments: a bind's key, a store write's value)
+  bytes : Option[Bytes]
+  mut taken : Bool
+}
+
+/// The stood-in shell: its account database and the calls it holds.
+struct Harness {
+  rt : effect::Runtime
+  sh : shell::Shell
+  docs : Map[String, String]
+  workspaces : Map[String, String]
+  held : Array[HeldCall]
+  ran : Array[String]
+  // (databases whose `sql.open` fails, by name)
+  open_error : Map[String, String]
+  fail_open : Array[String]
+  // (each endpoint bound, by the id its bind was answered with: the id of the key it was bound with)
+  endpoints : Map[String, String]
+  // (`workspace_pref` rows, by `<workspace>\u{1}<key>`, and stations' overviews, by address)
+  prefs : Map[String, String]
+  overviews : Map[String, String]
+  // (stations' other documents (`memory\n<key>`), by `<address>\u{1}<kind>`)
+  station_docs : Map[String, String]
+  // (rows read by a statement whole, by the statement: a chat's entries, its thread, its row)
+  canned : Map[String, Array[base_codec::Json]]
+  // (statements a test answers itself, asked first: a transcript held by number)
+  extra_sql : Array[(String, Array[base_codec::Json]) -> Option[Array[base_codec::Json]]]
+  // (statements that fail, by their start)
+  fail_sql : Array[String]
+  // (each database opened by its handle, the next handle, and what was opened, closed and deleted, by name)
+  db_names : Map[Int, String]
+  mut next_db : Int
+  opens : Array[String]
+  closes : Array[String]
+  deleted : Array[String]
+  // (each open, close and delete in order, as `open:<name>`, `close:<name>`, `delete:<name>`)
+  db_log : Array[String]
+  // (the handles closed; the names each write (`sql.exec`, `sql.run`) went to; how many handles a delete found still
+  // open, which the shell's `sql.delete` drops from under their holders, and how many statements went to one after)
+  closed_ids : Map[Int, Bool]
+  dead_ids : Map[Int, Bool]
+  writes_to : Array[String]
+  mut dangling : Int
+  mut dead_uses : Int
+  // (databases whose `account_doc` is their own, by name: every other's is `docs`; and versions a database says)
+  own_docs : Map[String, Map[String, String]]
+  // (what each `account_doc` was last written as confirmed at, by its name: its third parameter)
+  confirmed : Map[String, String]
+  versions : Map[String, Int]
+  // (databases whose next `sql.delete` fails, once each)
+  fail_delete : Array[String]
+}
+
+/// The `account_doc` rows of the database a statement goes to.
+fn Harness::docs_of(self : Harness, args : base_codec::Json) -> Map[String, String] {
+  let name = match base_codec::json_get(args, "id") {
+    Some(base_codec::Json::Num(n, _)) => match self.db_names.get(n.to_int()) {
+      Some(nm) => nm
+      None => ""
+    }
+    _ => ""
+  }
+  match self.own_docs.get(name) {
+    Some(d) => d
+    None => self.docs
+  }
+}
+
+/// Where `entry` first stands in `db_log`, -1 where it does not.
+fn Harness::db_log_at(self : Harness, entry : String) -> Int {
+  for i in 0..<self.db_log.length() {
+    if self.db_log[i] == entry {
+      return i
+    }
+  }
+  -1
+}
+
+/// How many times `name` was opened, closed.
+fn Harness::opened_count(self : Harness, name : String) -> Int {
+  let mut n = 0
+  for x in self.opens {
+    if x == name {
+      n += 1
+    }
+  }
+  n
+}
+
+fn Harness::closed_count(self : Harness, name : String) -> Int {
+  let mut n = 0
+  for x in self.closes {
+    if x == name {
+      n += 1
+    }
+  }
+  n
+}
+
+fn Harness::db_name_of(self : Harness, args : base_codec::Json) -> String {
+  match base_codec::json_get(args, "id") {
+    Some(base_codec::Json::Num(n, _)) => match self.db_names.get(n.to_int()) {
+      Some(nm) => nm
+      None => ""
+    }
+    _ => ""
+  }
+}
+
+fn param_text(params : Array[base_codec::Json], i : Int) -> String {
+  if i < params.length() { sql::col_text(params, i) } else { "" }
+}
+
+fn Harness::sql(self : Harness, op : String, args : base_codec::Json) -> shell::AskResult {
+  if op == "iroh.endpointId" {
+    let id = match base_codec::json_get(args, "id") {
+      Some(j) => base_codec::json_stringify(j)
+      None => ""
+    }
+    return match self.endpoints.get(id) {
+      Some(e) => shell::AskResult::Ok(base_codec::json_str(e))
+      None => shell::AskResult::Err(shell::ShellError::{ message: "no such endpoint" })
+    }
+  }
+  if op == "sql.open" {
+    let name = match base_codec::json_get(args, "name") {
+      Some(base_codec::Json::Str(n)) => n
+      _ => ""
+    }
+    match self.open_error.get(name) { Some(e) => return shell::AskResult::Err(shell::ShellError::{message:e}); None => () }
+    if self.fail_open.contains(name) {
+      return shell::AskResult::Err(shell::ShellError::{ message: "cannot open " + name })
+    }
+    let id = self.next_db
+    self.next_db += 1
+    self.db_names.set(id, name)
+    self.opens.push(name)
+    self.db_log.push("open:" + name)
+    return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(id))]))
+  }
+  if op == "sql.close" {
+    self.closes.push(self.db_name_of(args))
+    self.db_log.push("close:" + self.db_name_of(args))
+    match base_codec::json_get(args, "id") {
+      Some(base_codec::Json::Num(n, _)) => self.closed_ids.set(n.to_int(), true)
+      _ => ()
+    }
+    return shell::AskResult::Ok(base_codec::json_null())
+  }
+  if op == "sql.delete" {
+    let dn = match base_codec::json_get(args, "name") {
+      Some(base_codec::Json::Str(n)) => n
+      _ => ""
+    }
+    let mut at = -1
+    for k in 0..<self.fail_delete.length() {
+      if at < 0 && self.fail_delete[k] == dn {
+        at = k
+      }
+    }
+    if at >= 0 {
+      self.fail_delete[at] = ""
+      return shell::AskResult::Err(shell::ShellError::{ message: "cannot delete " + dn })
+    }
+    match base_codec::json_get(args, "name") {
+      Some(base_codec::Json::Str(n)) => {
+        self.deleted.push(n)
+        self.db_log.push("delete:" + n)
+        // (as `client/shell/src/sql.rs` deletes: every handle of the file dropped, its rows gone)
+        let ids = self.db_names.keys()
+        for id in ids {
+          if self.db_names.get(id) == Some(n) && self.closed_ids.get(id).is_none() {
+            self.dangling += 1
+            self.dead_ids.set(id, true)
+          }
+        }
+        match self.own_docs.get(n) {
+          Some(d) => d.clear()
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    // (counted as the one SQL ask that carries no statement, `so_deletes`)
+    self.ran.push("")
+    return shell::AskResult::Ok(base_codec::json_null())
+  }
+  let stmt = match base_codec::json_get(args, "sql") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  self.ran.push(stmt)
+  match base_codec::json_get(args, "id") {
+    Some(base_codec::Json::Num(n, _)) => if self.dead_ids.get(n.to_int()).is_some() {
+      self.dead_uses += 1
+      return shell::AskResult::Err(shell::ShellError::{ message: "database handle dropped" })
+    }
+    _ => ()
+  }
+  // (a write, or a read that writes: a checkpoint, a vacuum, a pragma set)
+  if op == "sql.exec" || op == "sql.run" || stmt.starts_with("VACUUM") || stmt.starts_with("PRAGMA wal_checkpoint") || stmt.starts_with("PRAGMA incremental_vacuum") || (stmt.starts_with("PRAGMA") && stmt.contains("=")) {
+    self.writes_to.push(self.db_name_of(args))
+  }
+  for f in self.fail_sql {
+    if stmt.starts_with(f) {
+      return shell::AskResult::Err(shell::ShellError::{ message: "disk full" })
+    }
+  }
+  if op == "sql.exec" {
+    return shell::AskResult::Ok(base_codec::json_null())
+  }
+  let p = match base_codec::json_get(args, "params") {
+    Some(base_codec::Json::Arr(a)) => a
+    _ => []
+  }
+  let rows : Array[base_codec::Json] = []
+  if stmt == "PRAGMA user_version" {
+    match self.versions.get(self.db_name_of(args)) {
+      Some(v) => return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_int(v)])]))
+      None => ()
+    }
+  }
+  let docs = self.docs_of(args)
+  for f in self.extra_sql {
+    match f(stmt, p) {
+      Some(rs) => return if op == "sql.run" { shell::AskResult::Ok(base_codec::json_int(rs.length())) } else { shell::AskResult::Ok(base_codec::json_arr(rs)) }
+      None => ()
+    }
+  }
+  if stmt == "SELECT json FROM account_doc WHERE name = ?" {
+    match docs.get(param_text(p, 0)) {
+      Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(j)]))
+      None => ()
+    }
+  } else if stmt.starts_with("INSERT OR REPLACE INTO account_doc") {
+    docs.set(param_text(p, 0), param_text(p, 1))
+    self.confirmed.set(param_text(p, 0), if p.length() > 2 { base_codec::json_stringify(p[2]) } else { "" })
+  } else if stmt.starts_with("DELETE FROM account_doc WHERE name = ?") {
+    docs.remove(param_text(p, 0))
+  } else if stmt.starts_with("INSERT OR REPLACE INTO workspace (") {
+    self.workspaces.set(param_text(p, 0), param_text(p, 1))
+  } else if stmt == "SELECT id, json, confirmed FROM workspace WHERE id = ?" {
+    match self.workspaces.get(param_text(p, 0)) {
+      Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(param_text(p, 0)), base_codec::json_str(j), base_codec::json_null()]))
+      None => ()
+    }
+  } else if stmt == "SELECT json FROM workspace_pref WHERE workspace = ? AND key = ?" {
+    match self.prefs.get(param_text(p, 0) + "\u{1}" + param_text(p, 1)) {
+      Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(j)]))
+      None => ()
+    }
+  } else if stmt == "INSERT OR REPLACE INTO workspace_pref (workspace, key, json) VALUES (?, ?, ?)" {
+    self.prefs.set(param_text(p, 0) + "\u{1}" + param_text(p, 1), param_text(p, 2))
+  } else if stmt == "DELETE FROM workspace_pref WHERE workspace = ? AND key = ?" {
+    self.prefs.remove(param_text(p, 0) + "\u{1}" + param_text(p, 1))
+  } else if stmt.contains(" IS NOT NULL, ") && stmt.contains(" FROM station_part") {
+    match self.overviews.get(param_text(p, 0)) {
+      Some(text) => match base_codec::json_parse(text) {
+        base_codec::JsonParseResult::Ok(doc) => {
+          let part = if stmt.starts_with("SELECT profiles ") {
+            let mut selected = base_codec::Json::Null
+            match base_codec::json_get(doc, "profiles") {
+              Some(base_codec::Json::Arr(profiles)) => { for profile in profiles {
+                match base_codec::json_get(profile, "id") {
+                  Some(id) if "$." + base_codec::json_stringify(id) == param_text(p, 1) => { selected = profile }
+                  _ => ()
+                }
+              } }
+              _ => ()
+            }
+            selected
+          } else { doc }
+          rows.push(base_codec::json_arr([base_codec::json_int(1), base_codec::json_str(base_codec::json_stringify(part))]))
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  } else if stmt == "SELECT address, kind, json, confirmed FROM station WHERE address = ? AND kind = ?" {
+    if param_text(p, 1) == "overview" {
+      match self.overviews.get(param_text(p, 0)) {
+        Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(param_text(p, 0)), base_codec::json_str("overview"), base_codec::json_str(j), base_codec::json_null()]))
+        None => ()
+      }
+    } else {
+      match self.station_docs.get(param_text(p, 0) + "\u{1}" + param_text(p, 1)) {
+        Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(param_text(p, 0)), base_codec::json_str(param_text(p, 1)), base_codec::json_str(j), base_codec::json_null()]))
+        None => ()
+      }
+    }
+  } else if stmt == "INSERT OR REPLACE INTO station (address, kind, json, confirmed) VALUES (?, ?, ?, ?)" {
+    self.station_docs.set(param_text(p, 0) + "\u{1}" + param_text(p, 1), param_text(p, 2))
+  } else if stmt == "DELETE FROM station WHERE address = ? AND kind = ?" {
+    self.station_docs.remove(param_text(p, 0) + "\u{1}" + param_text(p, 1))
+  } else if stmt == store::sql_station_doc_delete_ws_kind() || stmt == store::sql_station_doc_delete_kind() {
+    let whole = stmt == store::sql_station_doc_delete_kind()
+    let ks = self.station_docs.keys()
+    for i in 0..<ks.length() {
+      let at = ks[i].index_of("\u{1}")
+      let addr = ks[i].slice(0, at)
+      let kind = ks[i].slice(at + 1, ks[i].length())
+      if (whole && kind == param_text(p, 0)) || (!whole && addr >= param_text(p, 0) && addr < param_text(p, 1) && kind == param_text(p, 2)) {
+        self.station_docs.remove(ks[i])
+      }
+    }
+  } else if stmt == "SELECT address, kind, json, confirmed FROM station WHERE kind = ? ORDER BY address" {
+    if param_text(p, 0) == "overview" {
+      let addrs = self.overviews.keys()
+      addrs.sort()
+      for i in 0..<addrs.length() {
+        match self.overviews.get(addrs[i]) {
+          Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(addrs[i]), base_codec::json_str("overview"), base_codec::json_str(j), base_codec::json_null()]))
+          None => ()
+        }
+      }
+    }
+  } else if self.canned.get(stmt).is_some() {
+    match self.canned.get(stmt) {
+      Some(rs) => {
+        for r in rs {
+          rows.push(r)
+        }
+      }
+      None => ()
+    }
+  } else if stmt == "SELECT id, json, confirmed FROM workspace ORDER BY id" {
+    let ids = self.workspaces.keys()
+    ids.sort()
+    for i in 0..<ids.length() {
+      match self.workspaces.get(ids[i]) {
+        Some(j) => rows.push(base_codec::json_arr([base_codec::json_str(ids[i]), base_codec::json_str(j), base_codec::json_null()]))
+        None => ()
+      }
+    }
+  }
+  if op == "sql.run" {
+    shell::AskResult::Ok(base_codec::json_int(0))
+  } else {
+    shell::AskResult::Ok(base_codec::json_arr(rows))
+  }
+}
+
+fn Harness::new(hub_key : Bool = false, hold_damage : Bool = false) -> Harness {
+  let rt = effect::Runtime::new()
+  let holder : Array[Harness] = []
+  let held : Array[HeldCall] = []
+  let marks : Map[String, Bytes] = Map::new()
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(id : Int64, op : String, args : base_codec::Json, b : Option[Bytes]) -> Unit {
+      match base_codec::json_get(args, "key") {
+        Some(base_codec::Json::Str(key)) if (key.starts_with("db-damaged/") || key.starts_with("former-imported/")) && !(hold_damage && op == "storage.set") => {
+          if op == "storage.get" {
+            match marks.get(key) {
+              Some(raw) => holder[0].sh.answer(id, base_codec::json_obj([]), bytes=Some(raw))
+              None => holder[0].sh.answer(id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+            }
+            return
+          }
+          if op == "storage.set" {
+            match b { Some(raw) => marks.set(key, raw); None => () }
+          } else if op == "storage.delete" { marks.remove(key) }
+          holder[0].sh.answer(id, base_codec::json_obj([]))
+          return
+        }
+        _ => ()
+      }
+      held.push(HeldCall::{ id: id, op: op, args: args, bytes: b, taken: false })
+    },
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if hub_key && op == "crypto.mldsa87Keygen" {
+        return shell::AskResult::Ok(base_codec::json_obj([
+          ("seed", base_codec::json_str(base_codec::hex_encode(Bytes::new(32)))),
+          ("publicKey", base_codec::json_str(base_codec::hex_encode(Bytes::new(2592)))),
+        ]))
+      }
+      holder[0].sql(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let h = Harness::{ rt: rt, sh: sh, docs: Map::new(), workspaces: Map::new(), held: held, ran: [], open_error: Map::new(), fail_open: [], endpoints: Map::new(), prefs: Map::new(), overviews: Map::new(), station_docs: Map::new(), canned: Map::new(), extra_sql: [], fail_sql: [], db_names: Map::new(), next_db: 1, opens: [], closes: [], deleted: [], db_log: [], closed_ids: Map::new(), dead_ids: Map::new(), writes_to: [], dangling: 0, dead_uses: 0, own_docs: Map::new(), confirmed: Map::new(), versions: Map::new(), fail_delete: [] }
+  holder.push(h)
+  h
+}
+
+fn call_url(c : HeldCall) -> String {
+  match base_codec::json_get(c.args, "url") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+// (header names as the cloud calls send them: `authorization` or `Authorization`)
+fn same_name(a : String, lower : String) -> Bool {
+  a == lower || (a.length() == lower.length() && a.length() > 0 && a.slice(1, a.length()) == lower.slice(1, lower.length()))
+}
+
+fn call_header(c : HeldCall, name : String) -> String {
+  match base_codec::json_get(c.args, "headers") {
+    Some(base_codec::Json::Arr(hs)) => {
+      for i in 0..<hs.length() {
+        match hs[i] {
+          base_codec::Json::Arr(kv) => if kv.length() == 2 && same_name(sql::col_text(kv, 0), name) {
+            return sql::col_text(kv, 1)
+          }
+          _ => ()
+        }
+      }
+      ""
+    }
+    Some(base_codec::Json::Obj(fs)) => {
+      for i in 0..<fs.length() {
+        if same_name(fs[i].0, name) {
+          match fs[i].1 {
+            base_codec::Json::Str(v) => return v
+            _ => ()
+          }
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+/// The held `fetch` of `url` (method and path), taken out of the held calls.
+fn Harness::take_fetch(self : Harness, url : String) -> Option[HeldCall] {
+  for i in 0..<self.held.length() {
+    let c = self.held[i]
+    if !c.taken && c.op == "fetch" && call_url(c) == url {
+      c.taken = true
+      return Some(c)
+    }
+  }
+  None
+}
+
+fn Harness::fetches_of(self : Harness, url : String) -> Int {
+  let mut n = 0
+  for i in 0..<self.held.length() {
+    if !self.held[i].taken && self.held[i].op == "fetch" && call_url(self.held[i]) == url {
+      n += 1
+    }
+  }
+  n
+}
+
+fn Harness::reply(self : Harness, c : HeldCall, status : Int, body : String) -> Unit {
+  self.sh.answer(
+    c.id,
+    base_codec::json_obj([
+      ("status", base_codec::json_int(status)),
+      ("headers", base_codec::json_arr([])),
+      ("redirected", base_codec::json_bool(false)),
+    ]),
+    bytes=Some(body.to_bytes()),
+  )
+  let _ = self.rt.run_ready()
+}
+
+/// The held `storage.get` of `key`, taken out of the held calls.
+fn Harness::take_storage_get(self : Harness, key : String) -> Option[HeldCall] {
+  for i in 0..<self.held.length() {
+    let c = self.held[i]
+    if !c.taken && c.op == "storage.get" {
+      match base_codec::json_get(c.args, "key") {
+        Some(base_codec::Json::Str(k)) => if k == key {
+          c.taken = true
+          return Some(c)
+        }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn me_json(sub : String, ws : Array[String]) -> String {
+  let items : Array[String] = []
+  for i in 0..<ws.length() {
+    items.push(
+      "{\"id\":\"" + ws[i] + "\",\"name\":\"W" + i.to_string() + "\",\"role\":\"owner\",\"created_at\":1700000000,\"stations\":1,\"members\":1}",
+    )
+  }
+  "{\"user\":{\"sub\":\"" + sub + "\",\"email\":\"alice@example.com\",\"name\":\"Alice\"},\"workspaces\":[" + items.join(",") +
+  "],\"relay_urls\":[\"https://r1.example\"]}"
+}
+
+fn workspace_json(ws : String, stations : Array[String]) -> String {
+  let items : Array[String] = []
+  for i in 0..<stations.length() {
+    items.push("{\"id\":\"" + stations[i] + "\",\"name\":\"S" + i.to_string() + "\",\"online\":true}")
+  }
+  "{\"id\":\"" + ws + "\",\"name\":\"W\",\"rev\":1,\"members\":[{\"sub\":\"u-a\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[" +
+  items.join(",") + "]}"
+}
+
+/// A session signed in as `u-a` (`s-a`, refresh `ref-a`) on the stood-in shell, wired as `start_runtime` wires one.
+fn signed_in_session(h : Harness, adb_first : Bool = false, db_name : String = "account-u-a") -> RuntimeSession {
+  pion_rt_test_emitted_clear()
+  let db = match sql::Sql::open(h.sh, db_name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic(e.to_string())
+  }
+  let cs = sync::CloudSync::new(h.sh, db, IT_ORIGIN, token="acc-a", bound_sub="u-a", bound_session="s-a")
+  let core = sync::ClientCore::new("", "", h.rt, db, offline_transport(), fn() -> Unit {}, conn_seq=Some(1L))
+  let a = AccountInfo::{
+    sub: "u-a",
+    email: "alice@example.com",
+    name: "Alice",
+    picture: "",
+    access: "acc-a",
+    refresh: "ref-a",
+    access_expires: 0L,
+    session: "s-a",
+  }
+  // (as `startup.pion` wires it: what this phone's adb keeps read before the account is bound)
+  if adb_first {
+    wire_adb_kept(core, h.sh)
+  }
+  // (`mount_startup_account`, its host reads answered: no pending purges, no person lock)
+  let _ = core.set_db_account_sub("u-a", host_purges_shared=false, host_purges_read=Some(sync::HostStorageRead::Absent))
+  core.set_viewer(a.email, sub=a.sub, role="member")
+  core.account_sessions.set(a.sub, a.session)
+  core.auth_store.register_account(views::StoredAccount::{
+    sub: a.sub,
+    email: a.email,
+    name: a.name,
+    picture: a.picture,
+    access: a.access,
+    refresh: a.refresh,
+    access_expires: a.access_expires,
+  })
+  let stored = views::StoredAccount::{
+    sub: a.sub,
+    email: a.email,
+    name: a.name,
+    picture: a.picture,
+    access: a.access,
+    refresh: a.refresh,
+    access_expires: a.access_expires,
+  }
+  let sids : Map[String, String] = Map::new()
+  sids.set(a.sub, a.session)
+  set_accounts_file(base_codec::json_stringify(sync::serialize_stored_accounts([stored], sessions=Some(sids))))
+  let sess = new_runtime_session("/it", 1L, h.sh, db, core, [a], Map::new(), Some(cs), IT_ORIGIN, 1L, false)
+  wire_core_session_hooks(sess)
+  wire_live_cloud_sync(sess, cs, "u-a", "s-a")
+  sess
+}
+
+/// The cloud's `/v1/me` read as `CloudSync` reads it on `/v1/events` connecting and on its events
+/// (`trigger_me_reconcile`), through the commit hooks `wire_live_cloud_sync` set.
+fn read_me(h : Harness, sess : RuntimeSession) -> Unit {
+  match sess.cloud {
+    Some(cs) => cs.trigger_me_reconcile()
+    None => panic("no cloud")
+  }
+  let _ = h.rt.run_ready()
+}
+
+fn answer_me(h : Harness, ws : Array[String]) -> Unit {
+  match h.take_fetch(IT_ORIGIN + "/v1/me") {
+    Some(c) => h.reply(c, 200, me_json("u-a", ws))
+    None => panic("no GET /v1/me held")
+  }
+}
+
+fn answer_workspace(h : Harness, ws : String, stations : Array[String]) -> Unit {
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + ws) {
+    Some(c) => h.reply(c, 200, workspace_json(ws, stations))
+    None => panic("no GET /v1/workspaces/" + ws + " held")
+  }
+}
+
+test "runtime: a cold start's /v1/me counts stations only; the workspace read after it links them" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  runtime_integration_must(reconcile_station_autodial(sess) == 0, "nothing cached: nothing to link at start")
+
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  // `/v1/me` says `"stations":1`: no station to dial of it, so the workspace's own view is read.
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS1) == 1, "GET /v1/workspaces/<ws> asked after /v1/me")
+  runtime_integration_must(sess.autodialed.keys().length() == 0 && sess.mesh_transports.keys().length() == 0, "nothing dialled of a count")
+
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let addr = IT_WS1 + "/" + IT_ST1
+  runtime_integration_must(sess.autodialed.get(addr).is_some(), "the listed station dialled")
+  runtime_integration_must(sess.mesh_transports.get(addr).is_some(), "over the mesh")
+  runtime_integration_must(sess.live_sync_enabled, "live sync started")
+
+  // Read again: the same view links nothing more.
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  runtime_integration_must(sess.autodialed.keys().length() == 1, "dialled once")
+}
+
+test "runtime Hub: an existing station can acquire a new grant after same-account sign-in" {
+  let url = "ws://localhost:8000/v1/hub/ws"
+  let h = Harness::new(hub_key=true)
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  let me = me_json("u-a", [IT_WS1])
+  rsm_answer_me(h, me.slice(0, me.length() - 1) + ",\"hub_url\":\"" + url + "\"}")
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let addr = IT_WS1 + "/" + IT_ST1
+  runtime_integration_must(sess.core.hub_routes().get(IT_WS1) == Some(url), "Hub route read from /v1/me")
+  let ctrl = match sess.mesh_transports.get(addr) {
+    Some(value) => value
+    None => panic("no mounted station")
+  }
+  let get_cred = fn(_ : String, _ : Bool, _ : sync::EndpointClaim, k : (effect::Exit[String]) -> Unit) -> Unit {
+    k(effect::Exit::Succeeded("member-grant"))
+  }
+  let transport = wrap_hub_station(sess, station_mesh_of(sess), ctrl, IT_WS1, addr, IT_ST1, offline_transport(), get_cred).transport()
+  let start = fn() -> Unit {
+    let _ = h.rt.fork_quiet_named("hub-test-request", fn(k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+      (transport.request_k)("GET", "/overview", [], Bytes::new(0), k)
+    })
+    let _ = h.rt.run_ready()
+  }
+  let endpoint = IT_ORIGIN + "/v1/hub/token"
+  start()
+  let old = match h.take_fetch(endpoint) {
+    Some(value) => value
+    None => panic("no original Hub grant request")
+  }
+
+  let _ = bump_runtime_session_gen(sess)
+  reconcile_hub_routes(sess)
+  h.reply(old, 200, "{\"hub_url\":\"" + url + "\",\"client_id\":\"old\",\"token\":\"grant\",\"workspaces\":[\"" + IT_WS1 + "\"]}")
+  for c in h.held {
+    runtime_integration_must(c.op != "ws.open" || call_url(c) != url, "old grant opened a Hub socket")
+  }
+  start()
+  let fresh = match h.take_fetch(endpoint) {
+    Some(value) => value
+    None => panic("mounted wrapper did not request a new grant")
+  }
+  runtime_integration_must(fresh.id != old.id, "separate grant request for the new session")
+  clear_hub_pool(sess)
+  let _ = h.rt.run_ready()
+}
+
+/// One message as the host sends it (`mb_core_send` -> `pion_core_runtime_send`), through `g_session`.
+fn send(h : Harness, sess : RuntimeSession, json : String) -> Unit {
+  g_session[0] = Some(sess)
+  let b = json.to_bytes()
+  let none = Bytes::new(0)
+  pion_core_runtime_send(bytes_data_ptr(b), b.length().to_int64(), bytes_data_ptr(none), 0L)
+  let _ = b.length()
+  let _ = h.rt.run_ready()
+}
+
+fn linked(sess : RuntimeSession, ws : String, st : String) -> Bool {
+  sess.mesh_transports.get(ws + "/" + st).is_some()
+}
+
+test "runtime: prefs.set otherWorkspaces and the workspace in view link and let go at once, never a station.connect one" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2, IT_ST3])
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1) && linked(sess, IT_WS2, IT_ST2) && linked(sess, IT_WS2, IT_ST3), "every listed station linked")
+  runtime_integration_must(sess.autodialed.keys().length() == 3, "all three by the cloud's lists")
+
+  // The host connects one itself (`station.connect`): it is the host's from now on.
+  send(h, sess, "{\"id\":5,\"call\":\"station.connect\",\"params\":{\"station\":\"" + IT_WS2 + "/" + IT_ST3 + "\",\"workspace\":\"" + IT_WS2 + "\",\"peerId\":\"" + IT_ST3 + "\"}}")
+  runtime_integration_must(sess.desired_mesh_stations.get(IT_WS2 + "/" + IT_ST3).is_some(), "the host's")
+  runtime_integration_must(emitted("\"id\":5,\"ok\"") == 1, "station.connect answered")
+
+  // Following only the workspace in view: the other's listed station let go at once, the host's kept.
+  send(h, sess, "{\"id\":6,\"call\":\"prefs.set\",\"params\":{\"otherWorkspaces\":\"off\",\"workspace\":\"" + IT_WS1 + "\"}}")
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1), "the workspace in view kept")
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodialed.get(IT_WS2 + "/" + IT_ST2).is_none(), "the other's let go")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST3), "the station.connect one never let go")
+
+  // Another workspace in view: its station linked again, the first's let go.
+  send(h, sess, "{\"id\":7,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS2 + "\"}}")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && sess.autodialed.get(IT_WS2 + "/" + IT_ST2).is_some(), "the new one's linked")
+  runtime_integration_must(!linked(sess, IT_WS1, IT_ST1), "the one left let go")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST3), "the station.connect one as the host made it")
+
+  // Following every workspace again: the one in view's stay linked, the other's dialed OTHER_WORKSPACE_DELAY_MS
+  // after them (`link.ts` `#waiting`), and, the one in view's links still opening, not before OTHER_WORKSPACE_MOST_MS.
+  send(h, sess, "{\"id\":8,\"call\":\"prefs.set\",\"params\":{\"otherWorkspaces\":null}}")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && linked(sess, IT_WS2, IT_ST3), "the workspace in view's linked")
+  runtime_integration_must(!linked(sess, IT_WS1, IT_ST1) && sess.autodial_waiting.get(IT_WS1 + "/" + IT_ST1).is_some(), "the other's waits")
+  h.rt.advance(views::OTHER_WORKSPACE_DELAY_MS - 1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS1, IT_ST1), "not before its wait ends")
+  h.rt.advance(1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS1, IT_ST1), "the one in view still having its first round: waits on")
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS - views::OTHER_WORKSPACE_DELAY_MS - 1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS1, IT_ST1), "not before OTHER_WORKSPACE_MOST_MS")
+  h.rt.advance(1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1) && sess.autodialed.get(IT_WS1 + "/" + IT_ST1).is_some(), "all linked again")
+  runtime_integration_must(sess.autodial_waiting.keys().length() == 0, "nothing waits")
+}
+
+test "runtime: a workspace not in view waits OTHER_WORKSPACE_DELAY_MS, switched to it is dialed at once; let go while waiting it dials nothing" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1), "the workspace in view's linked at once")
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "the other's waits")
+  // switched to it: dialed at once; its wait ends there and dials nothing more
+  send(h, sess, "{\"id\":4,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS2 + "\"}}")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_none(), "switched to: dialed at once")
+  h.rt.advance(views::OTHER_WORKSPACE_DELAY_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(sess.autodialed.keys().length() == 2, "dialed once each")
+}
+
+test "runtime: a workspace not in view is dialed only once the one in view had its first round, and by OTHER_WORKSPACE_MOST_MS whatever it does" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  let in_view = IT_WS1 + "/" + IT_ST1
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1) && !linked(sess, IT_WS2, IT_ST2), "the one in view's linked, the other's waits")
+  // the station in view still opening at OTHER_WORKSPACE_DELAY_MS: the other waits on
+  sess.core.note_station_link(in_view, sync::ConnectionState::Connecting)
+  h.rt.advance(views::OTHER_WORKSPACE_DELAY_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "waits while the one in view has not had its first round")
+  // reached (nothing to catch up on): told by its link moving, dialed then, not on a timer
+  sess.core.note_station_link(in_view, sync::ConnectionState::Connected)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.keys().length() == 0, "dialed as the one in view had its first round")
+}
+
+test "runtime: a station in view found down is a first round had; a workspace not in view dials at OTHER_WORKSPACE_DELAY_MS then" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  sess.core.note_station_link(IT_WS1 + "/" + IT_ST1, sync::ConnectionState::Disconnected("offline"))
+  h.rt.advance(views::OTHER_WORKSPACE_DELAY_MS - 1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2), "never before OTHER_WORKSPACE_DELAY_MS")
+  h.rt.advance(1)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2), "found down: no first round to wait on")
+}
+
+test "runtime: a workspace confirmed of the cloud while its stations' confirmation waits is read with the others after /v1/me" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  // IT_WS2's permissions confirmed again of the cloud (`workspace:` and `stations:`), its stations' still to come:
+  // no confirmation of the cloud reads it, so the reads after each /v1/me must.
+  let gen = sess.core.auth.workspace_auth_gen(IT_WS2).to_int64()
+  let _ = sess.core.membership.install_pending_auth_confirm(IT_WS2, gen, 0L, preconfirm_keys=["workspace:" + IT_WS2, "stations:" + IT_WS2])
+  runtime_integration_must(sess.core.membership.has_pending_auth_confirm(IT_WS2), "its stations' confirmation waits")
+  runtime_integration_must(!needs_workspace_cloud_confirm(sess, IT_WS2), "nothing of the cloud left to confirm")
+  send(h, sess, "{\"id\":9,\"call\":\"cloud.sync\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  answer_me(h, [IT_WS1, IT_WS2])
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS1) == 1, "the workspace cloud.sync reads, read once")
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) == 1, "the other read once beside it")
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2, IT_ST3])
+  // (answered once the account's sign-ins were read with it, `refreshAccount`)
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/sessions") {
+    Some(c) => h.reply(c, 200, "{\"sessions\":[]}")
+    None => panic("cloud.sync reads the account's sign-ins")
+  }
+  runtime_integration_must(emitted("\"id\":9,\"ok\"") == 1, "cloud.sync answered")
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) == 0, "and not again")
+  runtime_integration_must(h.workspaces.get(IT_WS2).is_some(), "its view committed")
+  match h.workspaces.get(IT_WS2) {
+    Some(v) => runtime_integration_must(v.contains(IT_ST3), "the station it added kept")
+    None => ()
+  }
+}
+
+test "runtime: a workspace whose replayed read ended in a 503 is read again once after /v1/me, never left unread" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  // IT_WS2's read answered 401: refreshed once, read again with the new token, and that answered 503
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) {
+    Some(c) => h.reply(c, 401, "{\"error\":\"token_expired\"}")
+    None => panic("no GET /v1/workspaces/<ws2>")
+  }
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(c) => h.reply(c, 200, "{\"access\":\"acc-a2\",\"refresh\":\"ref-a2\",\"access_expires\":1796003600}")
+    None => panic("no refresh")
+  }
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) {
+    Some(c) => {
+      runtime_integration_must(call_header(c, "authorization") == "Bearer acc-a2", "read again with the new token")
+      h.reply(c, 503, "{\"error\":\"unavailable\"}")
+    }
+    None => panic("no replayed GET /v1/workspaces/<ws2>")
+  }
+  runtime_integration_must(sess.pending_live_ws_replay_seq.get(IT_WS2).is_some(), "its replay still owed")
+  runtime_integration_must(!ws_confirm_out(sess, IT_WS2), "and no read of it out")
+  // The cloud back: the next /v1/me reads it, once
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) == 1, "read once")
+  answer_workspace(h, IT_WS2, [IT_ST2, IT_ST3])
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) == 0, "and not again")
+  match h.workspaces.get(IT_WS2) {
+    Some(v) => runtime_integration_must(v.contains(IT_ST3), "the station it added kept")
+    None => panic("its view not committed")
+  }
+}
+
+test "runtime: a station of a workspace left while it waits is dialed by nothing" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  runtime_integration_must(sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "waits")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  runtime_integration_must(sess.autodial_waiting.keys().length() == 0, "left: waits for nothing")
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodialed.get(IT_WS2 + "/" + IT_ST2).is_none(), "never dialed")
+}
+
+test "runtime: the ways a workspace's stations keep retune its links at once (mesh.setWays), never dialed again" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let addr = IT_WS1 + "/" + IT_ST1
+  let was = sess.autodialed.get(addr).unwrap_or("")
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1) && !was.contains("https://team.example.org"), "dialled with the cloud's view")
+  sess.core.ways_keep(IT_WS1, views::KeptWays::{ relays: [views::OwnRelay::{ url: "https://team.example.org", by: None }], off: ["lan"], at: 5.0, station: IT_ST1 })
+  let _ = drain_and_emit(sess)
+  let now = sess.autodialed.get(addr).unwrap_or("")
+  runtime_integration_must(now.contains("https://team.example.org") && now.contains("lan"), "dialled with the ways kept now: " + now)
+  // the cloud's view read again: the same link, nothing dialled again (its ways are the stations')
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  runtime_integration_must(sess.autodialed.get(addr).unwrap_or("") == now && reconcile_station_autodial(sess) == 0, "not dialled again")
+}
+
+/// Answer every held `storage.get` of `key` (the mesh reads the device's key too).
+fn reply_storage(h : Harness, key : String, value : Option[Bytes]) -> Unit {
+  let mut n = 0
+  while true {
+    match h.take_storage_get(key) {
+      Some(c) => {
+        n += 1
+        match value {
+          Some(b) => h.sh.answer(c.id, base_codec::json_obj([]), bytes=Some(b))
+          None => h.sh.answer(c.id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+        }
+        let _ = h.rt.run_ready()
+      }
+      None => break
+    }
+  }
+  if n == 0 {
+    panic("no storage.get of " + key + " held")
+  }
+}
+
+test "runtime: this device's keys read at start reach the lock and vaults topics subscribed" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  // (the workspace in view, as the app says it when one is shown)
+  send(h, sess, "{\"id\":19,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":20,\"subscribe\":{\"topic\":\"lock\",\"workspace\":\"" + IT_WS1 + "\"},\"keyed\":true}")
+  send(h, sess, "{\"id\":21,\"subscribe\":{\"topic\":\"vaults\",\"workspace\":\"" + IT_WS1 + "\"},\"keyed\":true}")
+  let lock_frames = emitted("\"id\":20,")
+  let vault_frames = emitted("\"id\":21,")
+  runtime_integration_must(lock_frames >= 1 && vault_frames >= 1, "both subscribed: " + emitted_text())
+  runtime_integration_must(emitted(RFC_PUB) == 0, "no device yet")
+
+  // As `start_runtime` starts it: the base key read from host storage, the signing key from `secure.*`
+  // (kept sealed, as an app that made one keeps it).
+  keep_sealed(SIGNER_KEY, seed_of_hex(OTHER_SEED))
+  let gets_before = pion_rt_test_secure_gets()
+  start_device_identity(sess)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(pion_rt_test_secure_gets() == gets_before + 1, "the sealed signing key asked of secure.*")
+  reply_storage(h, DEVICE_BASE_KEY, Some(seed_of_hex(RFC_SEED)))
+  runtime_integration_must(emitted(RFC_PUB) >= 1, "the device's id told: " + emitted_text())
+  runtime_integration_must(emitted("\"id\":20,") > lock_frames, "lock refreshed")
+
+  // `secure.*` answers on the next turn (`drain_and_emit`, outside any task): a sealed seed, taken once no plain
+  // file of an app from before is there; the signing key then reaches both topics.
+  let lock_after = emitted("\"id\":20,")
+  let vaults_after = emitted("\"id\":21,")
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  reply_storage(h, SIGNER_KEY, None)
+  let signer = match sess.identity {
+    Some(id) => {
+      runtime_integration_must(id.base_id() == RFC_PUB, "base read")
+      match id.signer_id() {
+        Some(s) => s
+        None => panic("no signer read")
+      }
+    }
+    None => panic("identity kept on the session")
+  }
+  runtime_integration_must(signer.length() > 0 && signer != RFC_PUB, "the signer is the sealed seed's")
+  // (the core has it: telling it the same changes nothing; with no lock read yet neither topic shows a signer, so
+  // neither sends a frame for it)
+  runtime_integration_must(!sess.core.set_device_identity(RFC_PUB, Some(signer)), "the core was told the signer")
+  runtime_integration_must(emitted("\"id\":20,") == lock_after && emitted("\"id\":21,") == vaults_after, "no frame for no change")
+
+  // A session stopped: what it read is wiped, and nothing is told after.
+  match sess.identity {
+    Some(id) => {
+      id.forget()
+      runtime_integration_must(id.signer_id().is_none(), "wiped")
+    }
+    None => ()
+  }
+}
+
+test "runtime: a 401 refreshes the account's token once and the cloud reads with it; a session ended meanwhile takes none" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  let writes_before = pion_rt_test_accounts_writes()
+
+  // `/v1/me` answered 401: the stored refresh token sent once, the rotated tokens kept, then used.
+  read_me(h, sess)
+  match h.take_fetch(IT_ORIGIN + "/v1/me") {
+    Some(c) => {
+      runtime_integration_must(call_header(c, "authorization") == "Bearer acc-a", "read with the stored token")
+      h.reply(c, 401, "{\"error\":\"unauthorized\"}")
+    }
+    None => panic("no /v1/me")
+  }
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/auth/refresh") == 1, "one refresh")
+  let bearer_before = sess.bearer_gen
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(c) => h.reply(c, 200, "{\"access\":\"acc-a2\",\"refresh\":\"ref-a2\",\"access_expires\":1796003600}")
+    None => panic("no refresh")
+  }
+  runtime_integration_must(pion_rt_test_accounts_writes() == writes_before + 1, "rotated tokens written to <dir>/accounts")
+  runtime_integration_must(sess.bearer_gen == bearer_before + 1L, "the live cloud client given the new token")
+  runtime_integration_must(emitted("acc-a2") == 0 && emitted("ref-a2") == 0, "no token in any frame")
+  read_me(h, sess)
+  match h.take_fetch(IT_ORIGIN + "/v1/me") {
+    Some(c) => {
+      runtime_integration_must(call_header(c, "authorization") == "Bearer acc-a2", "read again with the rotated token")
+      h.reply(c, 200, me_json("u-a", [IT_WS1]))
+    }
+    None => panic("no /v1/me after refresh")
+  }
+  runtime_integration_must(h.docs.get("me").is_some(), "committed")
+
+  // Another 401; the session ends (`session_gen` moves) while its refresh is out: what it brings is taken by no one.
+  read_me(h, sess)
+  match h.take_fetch(IT_ORIGIN + "/v1/me") {
+    Some(c) => h.reply(c, 401, "{}")
+    None => panic("no /v1/me")
+  }
+  let refresh = match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(c) => c
+    None => panic("no second refresh")
+  }
+  let writes_mid = pion_rt_test_accounts_writes()
+  let bearer_mid = sess.bearer_gen
+  let _ = bump_runtime_session_gen(sess)
+  h.reply(refresh, 200, "{\"access\":\"acc-a3\",\"refresh\":\"ref-a3\",\"access_expires\":1796007200}")
+  runtime_integration_must(pion_rt_test_accounts_writes() == writes_mid, "nothing written for an ended session")
+  runtime_integration_must(sess.bearer_gen == bearer_mid, "no token installed")
+  match sess.cloud {
+    Some(cs) => {
+      cs.trigger_me_reconcile()
+      let _ = h.rt.run_ready()
+      match h.take_fetch(IT_ORIGIN + "/v1/me") {
+        Some(c) => runtime_integration_must(call_header(c, "authorization") == "Bearer acc-a2", "still the token before")
+        None => panic("no /v1/me")
+      }
+    }
+    None => ()
+  }
+}
+
+/// A check kept in `--release` builds too.
+fn runtime_integration_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+test "runtime: newChat and pick are the core's, no stand-in: through the host's send a station picked, kept and a chat made on it" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1, IT_ST2])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  h.overviews.set(st1, "{\"accountSubsets\":true,\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-5-5\",\"claude-sonnet-5-5\"],\"check\":{\"state\":\"ok\"}}]}")
+  sess.station_online.set(st1, true)
+  sess.station_online.set(IT_WS1 + "/" + IT_ST2, true)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":10,\"subscribe\":{\"topic\":\"newChat\",\"scope\":\"" + IT_WS1 + "\"}}")
+  let first = emitted_text()
+  runtime_integration_must(emitted("\"id\":10,\"value\"") == 1 && emitted("\"model\":\"claude-opus-5-5\"") >= 1, "the core's page: " + first)
+  runtime_integration_must(emitted("new:chat-pion") == 0 && emitted("\"station\":{\"station\":\"" + st1 + "\"") >= 1, "never the stand-in: " + first)
+  send(h, sess, "{\"id\":11,\"subscribe\":{\"topic\":\"pick\",\"station\":\"" + st1 + "\",\"of\":\"new\"}}")
+  runtime_integration_must(emitted("\"id\":11,\"value\"") == 1 && emitted("\"model\":\"claude-sonnet-5-5\"") >= 1, "its control's panel: " + emitted_text())
+  // the second station picked: kept in the account's database, the page told again as the runtime drains
+  send(h, sess, "{\"id\":12,\"call\":\"newChat.pick\",\"params\":{\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + IT_ST2 + "\"}}")
+  runtime_integration_must(emitted("\"id\":12,\"ok\"") == 1, "picked: " + emitted_text())
+  runtime_integration_must(h.prefs.get(IT_WS1 + "\u{1}choice:last") == Some("\"" + IT_ST2 + "\""), "kept as the TypeScript core keeps it")
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("{\"id\":10,\"delta\":[{\"path\":[\"kept\"],\"set\":\"" + IT_ST2 + "\"}") == 1, "the page told: " + emitted_text())
+  // back to the first, Sonnet picked in its panel and saved, a chat made there with it
+  send(h, sess, "{\"id\":13,\"call\":\"newChat.pick\",\"params\":{\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + IT_ST1 + "\"}}")
+  send(h, sess, "{\"id\":14,\"call\":\"pick.set\",\"params\":{\"station\":\"" + st1 + "\",\"of\":\"new\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\"}}")
+  send(h, sess, "{\"id\":15,\"call\":\"pick.save\",\"params\":{\"station\":\"" + st1 + "\",\"of\":\"new\"}}")
+  runtime_integration_must(emitted("\"id\":15,\"ok\":{\"saved\":true}") == 1, "saved: " + emitted_text())
+  send(h, sess, "{\"id\":16,\"call\":\"newChat.create\",\"params\":{\"station\":\"" + st1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":16,\"ok\":{\"station\":\"" + st1 + "\",\"key\":\"new:chat-") == 1 && emitted("\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\"}") >= 1, "made: " + emitted_text())
+  match h.prefs.get(IT_WS1 + "\u{1}choice:frequent") {
+    Some(f) => runtime_integration_must(f.contains("\"model\":\"claude-sonnet-5-5\"") && f.contains("\"count\":1"), "counted: " + f)
+    None => runtime_integration_must(false, "counted among those used most")
+  }
+}
+
+test "runtime: newChat and pick told again as the workspace is read again, a chat's row changes and the language changes" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  sess.station_online.set(st1, true)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":20,\"subscribe\":{\"topic\":\"newChat\",\"scope\":\"" + IT_WS1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":20,\"value\"") == 1 && emitted("正在读取 S0 的 Profile") == 1, "its profiles being read: " + emitted_text())
+  // the workspace read again, a station more: the page told
+  sess.station_online.set(IT_WS1 + "/" + IT_ST2, true)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1, IT_ST2])
+  runtime_integration_must(emitted("{\"id\":20,\"delta\"") >= 1 && emitted(IT_ST2) >= 1, "told of the second station: " + emitted_text())
+  // a control asked before its station's overview came: told once a chat's row changes, nothing else said
+  send(h, sess, "{\"id\":21,\"subscribe\":{\"topic\":\"pick\",\"station\":\"" + st1 + "\",\"of\":\"new\"}}")
+  runtime_integration_must(emitted("\"id\":21,\"waiting\":true") == 1, "waits for the overview: " + emitted_text())
+  h.overviews.set(st1, "{\"sessionRuntimeChange\":true,\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-5-5\",\"claude-sonnet-5-5\"],\"check\":{\"state\":\"ok\"}}]}")
+  sess.core.outbox.tell(sync::CoreEvent::ChatsChanged(st1, ["s-1"]))
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("\"id\":21,\"value\"") == 1, "the panel told: " + emitted_text())
+  // the language changed: both said again in it
+  send(h, sess, "{\"id\":22,\"call\":\"prefs.set\",\"params\":{\"language\":\"en\"}}")
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("[\"saveText\"],\"set\":\"No change\"") == 1 && emitted("[\"station\",\"summary\"],\"set\":\"Online\"") == 1, "the panel in English: " + emitted_text())
+}
+
+test "runtime: the forms are the core's: opened and edited through the host's send, told as they change and as their station's overview does, let go of with the account" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  h.overviews.set(st1, "{\"agentEnv\":[{\"key\":\"A\",\"value\":\"1\"}],\"profiles\":[]}")
+  sess.station_online.set(st1, true)
+  pion_rt_test_emitted_clear()
+  let form = "\"station\":\"" + st1 + "\",\"form\":\"e\""
+  send(h, sess, "{\"id\":30,\"subscribe\":{\"topic\":\"agentEnvForm\"," + form + "}}")
+  runtime_integration_must(emitted("\"id\":30,\"value\":null") == 1, "none open: " + emitted_text())
+  send(h, sess, "{\"id\":31,\"call\":\"agentEnv.form.open\",\"params\":{" + form + "}}")
+  runtime_integration_must(emitted("\"id\":31,\"ok\"") == 1 && emitted("A=1") >= 2, "opened, its topic told as the runtime drains: " + emitted_text())
+  send(h, sess, "{\"id\":32,\"call\":\"agentEnv.form.edit\",\"params\":{" + form + ",\"input\":{\"text\":\"A=1\\nnot a pair\"}}}")
+  runtime_integration_must(emitted("\"id\":30,") >= 3 && emitted("\"errors\":1") == 1, "told as edited: " + emitted_text())
+  // its station's overview changed: a draft edited keeps its own words, the topic said again only where it changed
+  pion_rt_test_emitted_clear()
+  h.overviews.set(st1, "{\"agentEnv\":[{\"key\":\"A\",\"value\":\"2\"}],\"profiles\":[]}")
+  send(h, sess, "{\"id\":33,\"call\":\"agentEnv.form.edit\",\"params\":{" + form + ",\"input\":{\"reset\":true}}}")
+  runtime_integration_must(emitted("A=2") >= 2, "reset to the station's: " + emitted_text())
+  // the account let go of: its forms with it, the topic told none
+  pion_rt_test_emitted_clear()
+  sess.core.clear_account_scoped_runtime_state()
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("A=2") == 0 && emitted("{\"id\":30,") == 1, "told it is none, nothing of it said: " + emitted_text())
+  send(h, sess, "{\"id\":34,\"subscribe\":{\"topic\":\"agentEnvForm\"," + form + "}}")
+  runtime_integration_must(emitted("\"id\":34,\"value\":null") == 1, "none held for the account after: " + emitted_text())
+}
+
+test "runtime: the connect wizard and the add-profile pages told again as the workspace's permissions are confirmed after its station's" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  h.overviews.set(st1, "{\"comma\":true,\"feishuRegistrations\":[],\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-5-5\"],\"check\":{\"state\":\"ok\"}}]}")
+  sess.station_online.set(st1, true)
+  let form = "\"station\":\"" + st1 + "\",\"form\":\"w\""
+  send(h, sess, "{\"id\":40,\"call\":\"connect.flow.open\",\"params\":{" + form + "}}")
+  send(h, sess, "{\"id\":41,\"call\":\"profile.flow.open\",\"params\":{" + form + "}}")
+  // the workspace's permissions confirmed again; its station's confirmed first
+  let gen = sess.core.auth.workspace_auth_gen(IT_WS1).to_int64()
+  let _ = sess.core.membership.install_pending_auth_confirm(IT_WS1, gen, 2L)
+  let _ = sess.core.confirm_station_auth_key(IT_WS1, "chats:" + st1, gen, 2L)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":42,\"subscribe\":{\"topic\":\"connectFlow\"," + form + "}}")
+  send(h, sess, "{\"id\":43,\"subscribe\":{\"topic\":\"profileFlow\"," + form + "}}")
+  runtime_integration_must(emitted("\"id\":42,\"value\"") == 1 && emitted("\"id\":43,\"value\"") == 1, "shown once its station's are confirmed: " + emitted_text())
+  // then the workspace's: both told again
+  pion_rt_test_emitted_clear()
+  let _ = sess.core.confirm_cloud_auth_key(IT_WS1, "workspace:" + IT_WS1, gen, captured_cred_epoch=2L)
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("{\"id\":42,") >= 1 && emitted("{\"id\":43,") >= 1, "both told: " + emitted_text())
+}
+
+test "runtime: adbShare and adbCard are the core's, no stand-in: what is kept on the device read, the switch kept, told again with the account" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  wire_adb_kept(sess.core, h.sh)
+  let _ = h.rt.run_ready()
+  reply_storage(h, "adb-revoked", None)
+  reply_storage(h, "adb-grants", Some(("{\"" + st1 + "\":{\"sub\":\"u-a\",\"grants\":[{\"id\":\"r1\",\"chat\":\"c1\",\"reason\":\"look\",\"status\":\"pending\",\"at\":1}]}}").to_bytes()))
+  reply_storage(h, "adb-on", None)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":50,\"subscribe\":{\"topic\":\"adbShare\"}}")
+  runtime_integration_must(emitted("\"id\":50,\"value\"") == 1 && emitted("\"id\":\"r1\"") == 1 && emitted("\"known\":true") == 1, "what was kept shown: " + emitted_text())
+  runtime_integration_must(emitted("\"personal\":[{\"sub\":\"u-a\"") == 1, "the account's own lock beside it: " + emitted_text())
+  send(h, sess, "{\"id\":51,\"subscribe\":{\"topic\":\"adbCard\",\"station\":\"" + st1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":51,\"value\"") == 1 && emitted("\"lendable\":false") == 1, "the card: " + emitted_text())
+  send(h, sess, "{\"id\":52,\"call\":\"adb.on\",\"params\":{\"on\":true}}")
+  runtime_integration_must(emitted("\"id\":52,\"error\"") == 1 && emitted("\"code\":\"unsupported\"") == 1, "this core lends nowhere: " + emitted_text())
+  send(h, sess, "{\"id\":53,\"call\":\"adb.on\",\"params\":{\"on\":false}}")
+  runtime_integration_must(emitted("\"id\":53,\"ok\"") == 1 && h.storage_set_text("adb-on") == Some("false"), "the switch kept: " + emitted_text())
+  // the account let go of: the topic told again as the runtime refreshes what an account switch changes
+  pion_rt_test_emitted_clear()
+  sess.core.clear_account_scoped_runtime_state()
+  emit_account_switch_refresh(sess)
+  runtime_integration_must(emitted("{\"id\":50,") >= 1 && emitted("\"id\":\"r1\"") == 0, "told again, nothing of the account before: " + emitted_text())
+}
+
+test "runtime: adbShare as the runtime starts: what this phone's adb keeps read before the account is bound, the account's part shown once it is" {
+  let h = Harness::new()
+  let sess = signed_in_session(h, adb_first=true)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  let other = "{\"" + IT_WS2 + "/" + IT_ST2 + "\":{\"sub\":\"u-b\",\"grants\":[{\"id\":\"o1\",\"status\":\"pending\",\"at\":1}]}"
+  reply_storage(h, "adb-revoked", None)
+  reply_storage(h, "adb-grants", Some((other + ",\"" + st1 + "\":{\"sub\":\"u-a\",\"grants\":[{\"id\":\"r1\",\"chat\":\"c1\",\"reason\":\"look\",\"status\":\"pending\",\"at\":1}]}}").to_bytes()))
+  reply_storage(h, "adb-on", None)
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":60,\"subscribe\":{\"topic\":\"adbShare\"}}")
+  runtime_integration_must(emitted("\"id\":60,\"value\"") == 1 && emitted("\"id\":\"r1\"") == 1 && emitted("\"id\":\"o1\"") == 0, "the account's own shown, another's not: " + emitted_text())
+  runtime_integration_must(emitted("\"known\":true") == 1, "known: " + emitted_text())
+}
+
+test "runtime: a view and a streamed part held open over the linked station's mesh, cancelled through the host's send" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  runtime_integration_must(linked(sess, IT_WS1, IT_ST1), "linked over the mesh")
+  pion_rt_test_emitted_clear()
+  // a Farview tab's view: its stream asked over the mesh (a way both ways there), waited on
+  send(h, sess, "{\"id\":20,\"call\":\"farview.view\",\"params\":{\"station\":\"" + st1 + "\",\"screen\":\"browser:fv_1\",\"view\":\"v1\"}}")
+  runtime_integration_must(emitted("{\"id\":20,\"value\":{\"state\":{\"phase\":\"connecting\"}}}") == 1, "connecting: " + emitted_text())
+  runtime_integration_must(emitted("此处无法打开") == 0 && emitted("\"id\":20,\"ok\"") == 0, "held open, the mesh carrying it: " + emitted_text())
+  // a part of a file read as it comes
+  send(h, sess, "{\"id\":21,\"call\":\"station.file.part\",\"params\":{\"station\":\"" + st1 + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":10,\"stream\":true}}")
+  runtime_integration_must(emitted("\"id\":21,") == 0, "answered as it comes: " + emitted_text())
+  // cancelled: each answers `cancelled`, a second cancel nothing
+  send(h, sess, "{\"id\":20,\"cancel\":true}")
+  send(h, sess, "{\"id\":21,\"cancel\":true}")
+  runtime_integration_must(emitted("{\"id\":20,\"error\":{\"code\":\"cancelled\"") == 1 && emitted("{\"id\":21,\"error\":{\"code\":\"cancelled\"") == 1, "cancelled: " + emitted_text())
+  send(h, sess, "{\"id\":21,\"cancel\":true}")
+  runtime_integration_must(emitted("\"id\":21,") == 1, "a second cancel says nothing")
+  send(h, sess, "{\"id\":22,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}")
+  runtime_integration_must(emitted("{\"id\":22,\"error\":{\"code\":\"invalid_params\"") == 1, "no bytes: " + emitted_text())
+  let _ = drain_and_emit(sess)
+}
+
+test "runtime: memberships and stationDiag are the core's: the workspace's cloud list read as it commits, the station's stream as it drains" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let st1 = IT_WS1 + "/" + IT_ST1
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":30,\"subscribe\":{\"topic\":\"memberships\",\"station\":\"" + st1 + "\"}}")
+  runtime_integration_must(
+    emitted("\"id\":30,\"value\"") == 1 && emitted("当前云端版本暂不支持") == 1,
+    "a cloud from before its list said so: " + emitted_text(),
+  )
+  // the workspace read again with the cloud's list: told, no station asked for it (its link is not up)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + IT_WS1) {
+    Some(c) =>
+    h.reply(
+      c,
+      200,
+      "{\"id\":\"" + IT_WS1 + "\",\"name\":\"W\",\"rev\":2,\"members\":[{\"sub\":\"u-a\",\"email\":\"alice@example.com\",\"role\":\"owner\"}]," +
+      "\"stations\":[{\"id\":\"" + IT_ST1 + "\",\"name\":\"S0\",\"online\":true}],\"station_memberships\":[{\"id\":\"" + IT_ST1 + "\",\"workspaces\":[" +
+      "{\"workspace_name\":\"W\",\"home\":true,\"here\":true,\"owners\":[{\"name\":\"Alice\",\"email\":\"alice@example.com\"}]}," +
+      "{\"workspace_name\":\"Lab\",\"home\":false,\"owners\":[{\"name\":\"Bob\",\"email\":\"bob@example.com\"}]}]}]}",
+    )
+    None => panic("no GET /v1/workspaces held")
+  }
+  let _ = h.rt.run_ready()
+  runtime_integration_must(emitted("Bob (bob@example.com)") == 1 && emitted("\"id\":30,\"value\"") == 2, "the cloud's list told once: " + emitted_text())
+  // the station's stream missing: its diagnostics told as the runtime drains it
+  send(h, sess, "{\"id\":31,\"subscribe\":{\"topic\":\"stationDiag\",\"station\":\"" + st1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":31,\"value\"") == 1, "diagnostics: " + emitted_text())
+  sess.core.outbox.tell(sync::CoreEvent::ConnectionChanged(st1, sync::ConnectionState::Reconnecting(2000)))
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("已连续失败 1 次") >= 1, "a miss told: " + emitted_text())
+  runtime_integration_must(!is_station_online(sess, st1), "the stream not up")
+}
+
+test "runtime: a wait behind the workspace in view dials nothing once its session ends or its account is let go of" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  runtime_integration_must(sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "waits")
+  // the session ends (a sign-out, another account): its waits let go of
+  let _ = bump_runtime_session_gen(sess)
+  runtime_integration_must(sess.autodial_waiting.keys().length() == 0, "let go of with the session")
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodialed.get(IT_WS2 + "/" + IT_ST2).is_none(), "never dialed")
+  // a wait begun under an account the core has since let go of: dials nothing even where its entry stands
+  sess.autodial_waiting.clear()
+  let _ = reconcile_station_autodial(sess)
+  runtime_integration_must(sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "waits again")
+  sess.core.account_epoch += 1L
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2), "not dialed for another account")
+}
+
+test "runtime: the vault's host wired as the device's keys are read; vault calls answered through the host's send, later waves' refused" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  send(h, sess, "{\"id\":19,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  // (no host yet: this app keeps no keys)
+  send(h, sess, "{\"id\":30,\"call\":\"vault.state\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":30,\"ok\":{\"available\":false") == 1, "no keys kept before the host: " + emitted_text())
+  start_device_identity(sess)
+  let _ = h.rt.run_ready()
+  // the box key's public half read with nobody asked (`vault-box-pub`), its private half never in the background
+  let gets = pion_rt_test_secure_gets()
+  reply_storage(h, "vault-box-pub", None)
+  runtime_integration_must(pion_rt_test_secure_gets() == gets, "the box key never read unasked")
+  send(h, sess, "{\"id\":31,\"call\":\"vault.state\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":31,\"ok\":{\"available\":true") == 1, "this app keeps keys: " + emitted_text())
+  send(h, sess, "{\"id\":32,\"subscribe\":{\"topic\":\"vaults\",\"workspace\":\"" + IT_WS1 + "\"},\"keyed\":true}")
+  runtime_integration_must(emitted("\"id\":32,") >= 1, "the vaults topic answered")
+  send(h, sess, "{\"id\":33,\"call\":\"vault.withdraw\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  runtime_integration_must(emitted("\"id\":33,\"error\":{\"code\":\"unknown_call\"") == 1, "a later wave's call refused: " + emitted_text())
+  // (no signer on any lock yet: made nowhere, said why, nothing sent)
+  // (outside safe mode it waits for the person's own lock as read from the device: `lockRead`)
+  send(h, sess, "{\"id\":34,\"call\":\"vault.create\",\"params\":{\"workspace\":\"" + IT_WS1 + "\",\"name\":\"P\"}}")
+  runtime_integration_must(emitted("\"id\":34,") == 0, "waits for the person's own lock to be read: " + emitted_text())
+  // (what is kept beside it read: nothing kept)
+  let mut answered = true
+  while answered {
+    answered = false
+    for i in 0..<h.held.length() {
+      let c = h.held[i]
+      if !c.taken && c.op == "storage.get" {
+        c.taken = true
+        answered = true
+        h.sh.answer(c.id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+        let _ = h.rt.run_ready()
+      }
+    }
+  }
+  let _ = drain_and_emit(sess)
+  runtime_integration_must(emitted("\"id\":34,\"error\"") == 1 && emitted("PUT /vault/vaults") == 0, "refused: " + emitted_text())
+  match sess.identity {
+    Some(id) => id.forget()
+    None => ()
+  }
+}
+
+/// Every storage read held answered as none kept, and every write as written, until none is left.
+fn settle_storage(h : Harness) -> Unit {
+  let mut answered = true
+  while answered {
+    answered = false
+    for i in 0..<h.held.length() {
+      let c = h.held[i]
+      if !c.taken && (c.op == "storage.get" || c.op == "storage.set") {
+        c.taken = true
+        answered = true
+        if c.op == "storage.get" {
+          h.sh.answer(c.id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+        } else {
+          h.sh.answer(c.id, base_codec::json_obj([]))
+        }
+        let _ = h.rt.run_ready()
+      }
+    }
+  }
+}
+
+// ── Core Wave B3b-1, its third look: what waits for a station of a workspace not in view to be dialed ──
+
+test "runtime b3b1 r3: a workspace's view read first says how far its lock went: read once its stations behind the one in view are dialed, never before" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  let hash = "abababababababababababababababababababababababababababababababab"
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + IT_WS2) {
+    Some(c) => {
+      let v = workspace_json(IT_WS2, [IT_ST2])
+      h.reply(c, 200, v.slice(0, v.length() - 1) + ",\"lock\":{\"hash\":\"" + hash + "\"}}")
+    }
+    None => panic("no GET /v1/workspaces/<ws2> held")
+  }
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.get(IT_WS2 + "/" + IT_ST2).is_some(), "its station waits")
+  runtime_integration_must(sess.core.dials_later_in(IT_WS2), "said to wait before its lock is read")
+  runtime_integration_must(h.fetches_of(IT_ORIGIN + "/v1/workspaces/" + IT_WS2 + "/lock") == 0, "nothing of its lock read of the cloud while its station waits")
+  // dialed: what waited for it goes once its link is there
+  let at_go : Array[Bool] = []
+  sess.core.dialed_k(IT_WS2, fn() { at_go.push(linked(sess, IT_WS2, IT_ST2)) })
+  sess.core.note_station_link(IT_WS1 + "/" + IT_ST1, sync::ConnectionState::Disconnected("offline"))
+  h.rt.advance(views::OTHER_WORKSPACE_DELAY_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2), "dialed")
+  runtime_integration_must(at_go.length() == 1 && at_go[0], "what waited went once its station was linked, never before")
+}
+
+test "runtime b3b1 r3: a session ending lets what waits for a dial go, never telling it the station was dialed" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  let went = [0]
+  sess.core.dialed_k(IT_WS2, fn() { went[0] = went[0] + 1 })
+  runtime_integration_must(went[0] == 0, "waits for the dial")
+  let _ = bump_runtime_session_gen(sess)
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(went[0] == 0, "let go of: nothing read as it stops")
+}
+
+test "runtime b3b1 r3: switched to by client.focus within OTHER_WORKSPACE_DELAY_MS, a workspace's stations are dialed at once" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  runtime_integration_must(!linked(sess, IT_WS2, IT_ST2), "waits")
+  h.rt.advance(100)
+  send(h, sess, "{\"id\":4,\"call\":\"client.focus\",\"params\":{\"workspace\":\"" + IT_WS2 + "\"}}")
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.keys().length() == 0, "dialed at once as it is looked at")
+  h.rt.advance(views::OTHER_WORKSPACE_MOST_MS)
+  let _ = h.rt.run_ready()
+  runtime_integration_must(sess.autodialed.keys().length() == 2, "dialed once each")
+}
+
+test "runtime b3b1 r4: looked at by client.focus before its view came, a workspace's stations are dialed at once as it comes" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  send(h, sess, "{\"id\":3,\"call\":\"prefs.set\",\"params\":{\"workspace\":\"" + IT_WS1 + "\"}}")
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, [IT_ST1])
+  send(h, sess, "{\"id\":4,\"call\":\"client.focus\",\"params\":{\"workspace\":\"" + IT_WS2 + "\"}}")
+  answer_workspace(h, IT_WS2, [IT_ST2])
+  runtime_integration_must(linked(sess, IT_WS2, IT_ST2) && sess.autodial_waiting.keys().length() == 0, "the one looked at dialed at once")
+}

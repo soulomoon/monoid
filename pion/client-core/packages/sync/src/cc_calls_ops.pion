@@ -1,0 +1,370 @@
+// Operations answered over a transport rather than the outbox: cloud operations (`OpTarget::Cloud`) through
+// the host's cloud executor, and station reads (`GET`) straight over the station's mounted transport, 1:1
+// with `client/core-ts/src/core/execute.ts` (`op`, `cloud` target) and `client/core-ts/src/station/calls.ts`
+// (`handlers.op` -> `station/sync.ts` `perform`). Both answer later, through `emit_wire_out`.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+
+/// Set the host's cloud executor: `(sub, method, path, body, after_write, may_send, k)` runs one cloud operation as
+/// account `sub` (its token, a refresh and one retry on `401`, the session fence) and calls `k` once with its answer.
+/// `after_write`: a write whose answer waits on what it changed (`sync/cloud.ts` `afterWrite`: an operation's, and
+/// `rigs.ts` `env.cloud`'s `PATCH`), false where the TypeScript core asks the cloud bare (`provider.request`: an
+/// enrollment of `station.join` or `rig.add`, the push's removal). `may_send` is asked just before each request goes
+/// out (the first, and one sent again after a refresh): false, nothing goes (what it was asked under changed, or its
+/// deadline passed, while a token was refreshed).
+pub fn ClientCore::set_cloud_op_executor(
+  self : ClientCore,
+  exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit,
+) -> Unit {
+  self.cloud_op_exec = Some(exec)
+}
+
+fn ClientCore::reply_later(self : ClientCore, ev : protocol::CoreEvent) -> Unit {
+  let (j, b) = protocol::encode_core_event(ev)
+  self.emit_wire_out(j, bytes=b)
+}
+
+/// Whether a roster change of workspace `ws` as account `sub` cannot go to the cloud alone (`execute.ts`
+/// `hooks.roster` / `added` / `enrolled`, which sign it into the workspace's lock first): unless it is the
+/// mounted account's and its workspace is known out of safe mode, failing closed. Out of safe mode means: the lock held here
+/// (when one is) turned off, else none kept here and the cloud's whole view (`members` listed) not saying
+/// `locked`. A lock that could not be read or verified, a view missing, unreadable or partial, or another
+/// account (whose lock and view this core does not hold) refuse it.
+pub fn ClientCore::roster_change_refused(self : ClientCore, sub : String, ws : String) -> Bool {
+  if ws.length() == 0 || sub != self.membership.effective_sub() {
+    return true
+  }
+  let (corrupt, state, kept) = if ws == self.workspace {
+    let kept = self.lock_kept_entries_for(ws).length()
+    (self.lock_corrupt, self.lock_state, kept)
+  } else {
+    match self.get_or_restore_extra_lock(ws) {
+      Ok(sl) => (sl.lock_corrupt, sl.lock_state, sl.lock_kept_entries.length())
+      Err(_) => return true
+    }
+  }
+  if corrupt {
+    return true
+  }
+  match state {
+    Some(st) => return !st.disabled
+    None => if kept > 0 { return true }
+  }
+  match store::get_workspace(self.db, ws) {
+    sql::SqlResult::Ok(Some(row)) =>
+    match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(j) => {
+        match base_codec::json_get(j, "members") {
+          Some(base_codec::Json::Arr(_)) => ()
+          _ => return true
+        }
+        match base_codec::json_get(j, "locked") {
+          Some(base_codec::Json::Bool(false)) | None => false
+          _ => true
+        }
+      }
+      base_codec::JsonParseResult::Err(_) => true
+    }
+    _ => true
+  }
+}
+
+/// Answer a cloud operation (`ops.ts` `OpTarget::Cloud`) as account `sub` through the host's executor.
+/// Refused at once when no account is signed in, when the account is not one this core holds, or when no
+/// executor is wired (headless tests). A roster change `roster_change_refused` does not let through (the
+/// workspace in safe mode, or not known out of it) is signed into the lock first (`call_cloud_op_signed`,
+/// `execute.ts` `hooks.roster` / `added` / `enrolled`), or refused where this device does not sign it there.
+fn ClientCore::call_cloud_op(self : ClientCore, id : Int64, call_name : String, req : OpRequest, sub : String) -> Option[protocol::CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
+  }
+  let mut known = false
+  for i in 0..<self.auth_store.accounts.length() {
+    if self.auth_store.accounts[i].sub == sub {
+      known = true
+      break
+    }
+  }
+  if !known {
+    return Some(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
+  }
+  let locked_ws = match cloud_op_lock_workspace(req.method, req.path) {
+    Some(ws) => if self.roster_change_refused(sub, ws) {
+      // (where this device does not sign it there, refused before anything else: the lock must say it first)
+      match self.roster_managed(sub, ws) {
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+        Ok(_) => Some(ws)
+      }
+    } else {
+      None
+    }
+    None => None
+  }
+  let exec = match self.cloud_op_exec {
+    Some(e) => e
+    None =>
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+      code: "cloud_transport_required",
+      message: "cloud_op_requires_cloud_transport: " + call_name + " (account=" + sub + ")",
+    }))
+  }
+  // A locked workspace's roster: signed into its lock by this device first, or refused (`cc_lock_roster.pion`).
+  match locked_ws {
+    Some(ws) => return self.call_cloud_op_signed(id, req, sub, ws, exec)
+    None => ()
+  }
+  let epoch = self.account_epoch
+  exec(sub, req.method, req.path, req.body, true, fn() -> Bool { self.account_epoch == epoch }, fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    // An answer for an account the core has since let go of goes nowhere a later account sees.
+    if self.account_epoch != epoch {
+      self.reply_later(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
+      return
+    }
+    match res {
+      Ok(v) => {
+        // (an answer on a bug report: its replies read again, `execute.ts`' `feedbackChanged`)
+        if req.method == "POST" && req.path.starts_with("/v1/workspaces/") && req.path.contains("/feedback/") {
+          let rest = req.path.slice(15, req.path.length())
+          let slash = rest.index_of("/")
+          if slash > 0 {
+            match views::decode_uri_component(rest.slice(0, slash)) {
+              Some(w) => self.feedback_changed(w)
+              None => ()
+            }
+          }
+        }
+        self.reply_later(protocol::CoreEvent::Ok(id, v, None))
+      }
+      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+    }
+  })
+  None
+}
+
+/// The name a station goes by in its workspace's view (`views.ts` `stationName`), else its id.
+fn ClientCore::station_display_name(self : ClientCore, st : String) -> String {
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let sid = match st.index_of("/") {
+    i if i >= 0 => st.slice(i + 1, st.length())
+    _ => st
+  }
+  let listed = list_workspace_stations(self.db, ws)
+  for i in 0..<listed.length() {
+    if listed[i].id == sid && listed[i].name.length() > 0 {
+      return listed[i].name
+    }
+  }
+  sid
+}
+
+/// `^station\.[a-zA-Z]+\.[a-zA-Z.]+$` (`requests.ts` `httpError`).
+fn is_station_error_key(s : String) -> Bool {
+  if !s.starts_with("station.") {
+    return false
+  }
+  let rest = s.slice(8, s.length())
+  let dot = rest.index_of(".")
+  if dot <= 0 || dot >= rest.length() - 1 {
+    return false
+  }
+  for i in 0..<dot {
+    let c = rest.code_unit_at(i)
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      return false
+    }
+  }
+  for i in (dot + 1)..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46) {
+      return false
+    }
+  }
+  true
+}
+
+/// The error a station's refusal is said by (`station/requests.ts` `httpError`): its `code` when it is a
+/// word, else `http_<status>`; its `error` words, or that the request failed with the status.
+pub fn station_http_error(lang : String, status : Int, body : Bytes) -> protocol::CoreError {
+  let data = match base_codec::json_parse(bytes_to_str(body)) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => base_codec::json_obj([])
+  }
+  let code = match base_codec::json_get(data, "code") {
+    Some(base_codec::Json::Str(c)) => if is_error_word(c) { c } else { "http_" + status.to_string() }
+    _ => "http_" + status.to_string()
+  }
+  let failed = i18n::tr(lang, "station.core.requestFailed", [("status", status.to_string())])
+  let said = match base_codec::json_get(data, "error") {
+    // A refusal said by the key of its words (`station.files.notFound`…: `station/src/read/sessions.ts`) in this device's language.
+    Some(base_codec::Json::Str(e)) =>
+    if is_station_error_key(e) {
+      i18n::tr(lang, e)
+    } else if e.length() > 0 {
+      e
+    } else {
+      failed
+    }
+    _ => failed
+  }
+  // (a station older than this core talks to: `oldest.ts` `stationTooOld`'s words)
+  if status == 426 && code == "station_too_old" {
+    return protocol::CoreError::{ code: code, message: i18n::tr(lang, "station.core.stationTooOld") }
+  }
+  let eff_code = if status == 409 && base_codec::json_get(data, "moved").is_some() { "moved" } else { code }
+  protocol::CoreError::{ code: eff_code, message: said }
+}
+
+/// `^[a-z][a-z0-9_]*$` (`requests.ts` `httpError`).
+fn is_error_word(c : String) -> Bool {
+  if c.length() == 0 {
+    return false
+  }
+  for i in 0..<c.length() {
+    let u = c.code_unit_at(i)
+    let lower = u >= 97 && u <= 122
+    if i == 0 {
+      if !lower {
+        return false
+      }
+    } else if !(lower || (u >= 48 && u <= 57) || u == 95) {
+      return false
+    }
+  }
+  true
+}
+
+/// Answer a station read (`GET`) with one request over the station's mounted transport (`sync.ts` `perform`:
+/// its fallback on `404`), never through the outbox. Refused while the workspace's permissions are being
+/// confirmed again (`PendingAuthConfirm`), and an answer that comes after the workspace's access changed
+/// is dropped for the gate's error. An answer is shaped as the clients show it (`shape_station_answer`).
+fn ClientCore::call_station_read(self : ClientCore, id : Int64, call_name : String, req : OpRequest, st : String) -> Option[protocol::CoreEvent] {
+  let is_write = req.method != "GET"
+  if is_write {
+    match self.write_refused(st) {
+      Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+      None => ()
+    }
+  }
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  if ws.length() > 0 && self.membership.has_pending_auth_confirm(ws) {
+    return Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
+  }
+  let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
+  let transport = match self.local_outbox.transport_for(canon) {
+    Some(t) => Some(t)
+    None => self.local_outbox.transport_for(st)
+  }
+  let offline = protocol::CoreError::{
+    code: "offline",
+    message: i18n::tr(self.lang, "core-views.station.offline", [("name", self.station_display_name(st))]),
+  }
+  let tr = match transport {
+    Some(t) => t
+    None => return Some(protocol::CoreEvent::Err(id, offline))
+  }
+  let gen = self.auth.workspace_auth_gen(ws)
+  let epoch = self.account_epoch
+  let lang = self.lang
+  let still_readable = fn() -> Bool {
+    self.account_epoch == epoch &&
+    self.can_read_station(st) &&
+    (!is_write || self.write_refused(st).is_none()) &&
+    self.auth.workspace_auth_gen(ws) == gen &&
+    !(ws.length() > 0 && self.membership.has_pending_auth_confirm(ws))
+  }
+  let fence_err = fn() -> protocol::CoreError {
+    if is_write {
+      match self.write_refused(st) {
+        Some(e) => return e
+        None => ()
+      }
+    }
+    if ws.length() > 0 && self.membership.has_pending_auth_confirm(ws) && self.can_read_station(st) {
+      ClientCore::pending_confirm_err()
+    } else {
+      self.gate_err()
+    }
+  }
+  // (waited on until it is answered: what is brought after everything else yields to it)
+  let waiting = self.status_begin(st, req.method, req.path)
+  let finish = fn(ex : effect::Exit[HttpReply], fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.status_end(waiting, match ex {
+      effect::Exit::Succeeded(r) => r.body.length().to_int64()
+      _ => 0L
+    })
+    if !still_readable() {
+      self.reply_later(protocol::CoreEvent::Err(id, fence_err()))
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    let ev = match ex {
+      effect::Exit::Interrupted => protocol::CoreEvent::Err(id, host_failure(lang, "interrupted"))
+      effect::Exit::Failed(e) => {
+        let text = effect_error_text(e)
+        if text == "offline" { protocol::CoreEvent::Err(id, offline) } else { protocol::CoreEvent::Err(id, host_failure(lang, text)) }
+      }
+      effect::Exit::Succeeded(reply) =>
+      if reply.status >= 200 && reply.status < 300 {
+        let data = if reply.body.length() == 0 {
+          base_codec::json_obj([])
+        } else {
+          match base_codec::json_parse(bytes_to_str(reply.body)) {
+            base_codec::JsonParseResult::Ok(j) => j
+            base_codec::JsonParseResult::Err(_) => base_codec::json_obj([])
+          }
+        }
+        // what the clients show of it, put in as `station/calls.ts` `handlers.op` does
+        let shown = shape_station_answer(lang, req.method, req.path, data, self.rt.now(), self.utc_offset_min)
+        protocol::CoreEvent::Ok(id, shown, None)
+      } else {
+        protocol::CoreEvent::Err(id, station_http_error(lang, reply.status, reply.body))
+      }
+    }
+    self.reply_later(ev)
+    // (a file of the memory written, or refused for a version that moved on: the memory read again, `afterWrite`)
+    if call_name == "memory.put" {
+      match ex {
+        effect::Exit::Succeeded(reply) => if (reply.status >= 200 && reply.status < 300) || reply.status == 409 { self.memory_doc_written(st) }
+        _ => ()
+      }
+    }
+    if call_name == "move.start" || call_name == "move.back" || call_name == "move.stop" {
+      match ex {
+        effect::Exit::Succeeded(reply) => if reply.status >= 200 && reply.status < 300 { self.moves_again(st) }
+        _ => ()
+      }
+    }
+    fk(effect::Exit::Succeeded(()))
+  }
+  // (a write asked at once rather than queued, `memory.put`: its body as JSON)
+  let (headers, body) = match req.body {
+    Some(b) => ([("accept", "application/json"), ("content-type", "application/json")], base_codec::json_stringify(b).to_bytes())
+    None => ([("accept", "application/json")], Bytes::new(0))
+  }
+  let _ = self.rt.fork_quiet_named("station-read:" + st + ":" + call_name, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if !still_readable() {
+      self.status_end(waiting, 0L)
+      self.reply_later(protocol::CoreEvent::Err(id, fence_err()))
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    (tr.request_k)(req.method, req.path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      match (ex, req.fallback) {
+        (effect::Exit::Succeeded(reply), Some(fb)) => if reply.status == 404 && still_readable() {
+          (tr.request_k)(fb.method, fb.path, headers, Bytes::new(0), fn(ex2 : effect::Exit[HttpReply]) -> Unit {
+            finish(ex2, fk)
+          })
+        } else {
+          finish(ex, fk)
+        }
+        _ => finish(ex, fk)
+      }
+    })
+  })
+  None
+}

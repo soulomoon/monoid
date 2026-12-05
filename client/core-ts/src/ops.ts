@@ -3,7 +3,7 @@
 // (the effects declared beside each operation).
 import { CoreError } from "./error.ts";
 import { current, t } from "./i18n.ts";
-import { utf8 } from "./util.ts";
+import { isObject, utf8 } from "./util.ts";
 
 /// Where an operation goes: a station (its address), or still.fail cloud as a signed-in account.
 export type Target = { station: string } | { cloud: string };
@@ -93,6 +93,7 @@ export const PARAMS: Record<string, string> = {
   "move.back": "from:string module?:string item?:string all?:boolean",
   "move.stop": "",
   "station.restart": "",
+  "station.switchToMonoid": "",
   "station.resumeInterrupted": "keys?:strings",
   "station.dismissInterrupted": "keys?:strings",
   "context.setAfresh": "afreshWhenCold?:boolean afreshAbove?:number",
@@ -118,7 +119,7 @@ export const PARAMS: Record<string, string> = {
   "chat.relayPeople": "thread:number connect?:string channel?:string link?:string",
   "chat.skills": "session?:string runtime?:string preset?:string",
   "decision.dismiss": "thread:number seq:number",
-  "decision.close": "thread:number seq:number option:string",
+  "decision.close": "thread:number seq:number option:string optionId?:string",
   "chat.report": "thread:number seq:number",
   "session.new": "runtime?:string profile?:string profiles?:strings model?:string effort?:string fast?:boolean speed?:string tui?:boolean context?:number preset?:string",
   "preset.add": "name:string dirs:json instructions?:string autoStation?:boolean stations?:strings model?:json",
@@ -148,6 +149,14 @@ export const PARAMS: Record<string, string> = {
   "connect.delete": "id:string",
   "connect.reconnect": "id:string",
   "connect.move": "id:string to:string",
+  "connect.hubUpsert": "workspace:string id?:string revision?:number config:json",
+  "connect.hubDelete": "workspace:string id:string revision:number",
+  "connect.hubVerify": "workspace:string id:string",
+  "connect.hubReconnect": "workspace:string id:string",
+  "connect.hubAdmin": "workspace:string kind:string action:string id?:string params?:json",
+  "connect.hubMoveIn": "workspace:string station:string id:string",
+  "connect.hubMoveOut": "workspace:string station:string id:string revision:number",
+  "connect.hubResume": "workspace:string station:string id:string resume:string",
   "connect.bindSession": "connect:string session?:string title?:string",
   "connect.putSlackApp": "connect:string input?:json from?:json",
   "feishu.register": "domain?:string name?:string bind?:json mode?:string requireMention?:boolean threads?:boolean",
@@ -160,7 +169,7 @@ export const PARAMS: Record<string, string> = {
   "slack.verify": "connect?:string install?:string appToken?:string botToken?:string",
   "slack.makeApp": "team?:string settings?:json icon?:string",
   "slack.dropApp": "appId:string",
-  "slack.installed": "code?:string state?:string",
+  "slack.installed": "code?:string state?:string workspace?:string",
   "slack.addConfigToken": "refreshToken?:string",
   "slack.removeConfigToken": "team:string",
   "slack.people": "",
@@ -169,6 +178,7 @@ export const PARAMS: Record<string, string> = {
   "profile.add": "runtime?:string access?:json",
   "profile.useMachineLogin": "runtime?:string",
   "profile.put": "id:string input?:json",
+  "profile.setPriorities": "priorities:json",
   "profile.addModel": "id:string model:string",
   "profile.delete": "id:string",
   "profile.share": "id:string on?:boolean allow?:strings allowAuto?:boolean among?:strings",
@@ -181,6 +191,8 @@ export const PARAMS: Record<string, string> = {
   "profile.login": "id:string",
   "profile.cancelLogin": "id:string",
   "profile.loginCode": "id:string code?:string",
+  "profile.loginToken": "id:string token:string",
+  "profile.newClaudeToken": "token:string login?:string",
   "login.new": "runtime?:string access?:string service?:string",
   "login.code": "id:string code?:string",
   "login.drop": "id:string",
@@ -215,10 +227,11 @@ export const PARAMS: Record<string, string> = {
   "screen.location": "screen:string at?:string",
   "screen.statusBar": "screen:string tidy:boolean",
   "screen.push": "screen:string app:string text:string",
-  "signin.fill": "id:string login:json keep?:boolean",
+  "signin.fill": "id:string login:json keep?:boolean origin?:string",
   "signin.self": "id:string done?:boolean",
   "signin.deny": "id:string",
   "memory.get": "",
+  "memory.put": "path:string text:string baseHash?:string",
   "process.end": "pid:number session:string",
   "software.update": "id?:string repair?:boolean to?:string",
   "software.uninstall": "id:string",
@@ -240,6 +253,9 @@ export const PARAMS: Record<string, string> = {
   "machineLogin.browser": "id:string",
   "machineLogin.again": "id:string",
   "machineLogin.code": "id:string",
+  "gitIdentity.list": "",
+  "gitIdentity.set": "email?:string gitName?:string gitEmail?:string",
+  "gitIdentity.delete": "email?:string",
   "workspace.create": "name?:string invite_code?:string",
   "workspace.rename": "workspace:string name?:string emoji?:string icon?:string",
   "workspace.setRelays": "workspace:string relays?:strings",
@@ -284,10 +300,108 @@ export const PARAMS: Record<string, string> = {
   "admin.relayRemove": "url:string",
   "admin.createKey": "name:string days?:number",
   "admin.revokeKey": "id:string",
+  "admin.hubSet": "url?:string mode?:string",
+  "admin.hubRotateKey": "",
+  "admin.hubRotateReportToken": "",
+  "admin.workspaceSetHub": "workspace:string enabled:boolean",
 };
 
+type HubFields = Record<string, unknown>;
+
+export type HubConnectOperation = { workspace: string } & (
+  | { action: "admin"; body: HubFields }
+  | { action: "upsert"; id: string; revision: number; config: HubFields }
+  | { action: "delete"; id: string; revision: number }
+  | { action: "verify"; id: string }
+  | { action: "reconnect"; id: string }
+  | { action: "toHub"; station: string; id: string }
+  | { action: "toStation"; station: string; id: string; revision: number }
+  | { action: "resume"; station: string; id: string; resume: "finish" | "abort" }
+);
+
+const HUB_OPS = new Set([
+  "connect.hubUpsert", "connect.hubDelete", "connect.hubVerify", "connect.hubReconnect",
+  "connect.hubAdmin", "connect.hubMoveIn", "connect.hubMoveOut", "connect.hubResume",
+]);
+
+const HUB_SLACK_ACTIONS = new Set([
+  "createAppUrl", "groups", "overview", "addConfigToken", "deleteConfigToken", "verifySlackTokens",
+  "createApp", "deleteApp", "appSettings", "exportManifest", "editManifest", "updateManifest", "setIcon", "upgradeApp",
+]);
+const HUB_FEISHU_ACTIONS = new Set(["register.start", "register.status", "register.list", "register.cancel", "register.complete", "verify"]);
+
+export function hubOperation(name: string, raw: unknown): HubConnectOperation | null {
+  const params = isObject(raw) ? raw : {};
+  if (name === "slack.installed") {
+    const state = typeof params.state === "string" ? params.state : "";
+    const match = /^([^/~]+)\/hub~[^/~]+~[^/~]+$/.exec(state);
+    if (!match) {
+      if (state.split("~")[0]?.endsWith("/hub")) throw CoreError.invalid(t("core-logic.hubConnect.invalid"));
+      return null;
+    }
+    const { code, workspace } = params;
+    if (typeof code !== "string" || code === "" || (workspace !== undefined && workspace !== match[1])) {
+      throw CoreError.invalid(t("core-logic.hubConnect.invalid"));
+    }
+    return { workspace: match[1]!, action: "admin", body: { kind: "slack", action: "installApp", params: { state, code } } };
+  }
+  if (!HUB_OPS.has(name)) return null;
+  const { workspace } = params;
+  if (typeof workspace !== "string" || workspace === "" || workspace.includes("/")) throw CoreError.invalid(t("core-logic.hubConnect.invalid"));
+  const id = typeof params.id === "string" ? params.id : "";
+  const validId = /^[A-Za-z0-9_-]{1,128}$/.test(id);
+  const expectedRevision = () => {
+    const { revision } = params;
+    return typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
+  };
+  switch (name) {
+    case "connect.hubUpsert": {
+      const { config } = params;
+      const revision = expectedRevision();
+      if ((id === "" || validId && revision > 0) && isObject(config)) return { workspace, action: "upsert", id, revision, config };
+      break;
+    }
+    case "connect.hubDelete": {
+      const revision = expectedRevision();
+      if (validId && revision > 0) return { workspace, action: "delete", id, revision };
+      break;
+    }
+    case "connect.hubVerify":
+    case "connect.hubReconnect":
+      if (validId) return { workspace, action: name === "connect.hubVerify" ? "verify" : "reconnect", id };
+      break;
+    case "connect.hubAdmin": {
+      const { kind, action } = params;
+      const actions = kind === "slack" ? HUB_SLACK_ACTIONS : kind === "feishu" || kind === "lark" ? HUB_FEISHU_ACTIONS : null;
+      if (typeof action === "string" && actions?.has(action) && (id === "" || validId)) {
+        return { workspace, action: "admin", body: { kind, action, ...(id !== "" ? { connectId: id } : {}), params: params.params ?? {} } };
+      }
+      break;
+    }
+    case "connect.hubMoveIn": {
+      const { station } = params;
+      if (id !== "" && typeof station === "string") return { workspace, action: "toHub", station, id };
+      break;
+    }
+    case "connect.hubMoveOut": {
+      const { station } = params;
+      const revision = expectedRevision();
+      if (validId && typeof station === "string" && revision > 0) return { workspace, action: "toStation", station, id, revision };
+      break;
+    }
+    case "connect.hubResume": {
+      const { station, resume } = params;
+      if (id !== "" && typeof station === "string" && (resume === "finish" || resume === "abort")) {
+        return { workspace, action: "resume", station, id, resume };
+      }
+      break;
+    }
+  }
+  throw CoreError.invalid(t("core-logic.hubConnect.invalid"));
+}
+
 /// Writes that are not shown as under way (`doing`): quick and quiet.
-export const QUIET_WRITES = ["session.warm", "widget.setState", "login.drop"];
+export const QUIET_WRITES = ["session.warm", "widget.setState", "login.drop", "signin.fill"];
 
 
 /// The request of the operation `name`, with its params; null when there is no such operation. It throws (a
@@ -442,6 +556,9 @@ function stationOp(name: string, params: unknown): Request | null {
     // The station started again by its launcher (its routes/network.ts), managers only.
     case "station.restart":
       return op("POST", () => "/station/restart", null, OVERVIEW);
+    // Switch a legacy still.fail station's cloud origin to monoid (`app.monoid.build`), managers only.
+    case "station.switchToMonoid":
+      return op("POST", () => "/station/cloud-origin", { origin: "https://app.monoid.build" }, OVERVIEW);
     case "station.resumeInterrupted":
       return op("POST", () => "/sessions/resume-interrupted", p.has("keys") ? p.pick(["keys"]) : null, OVERVIEW);
     case "station.dismissInterrupted":
@@ -556,7 +673,9 @@ function stationOp(name: string, params: unknown): Request | null {
     }
     case "decision.close": {
       const thread = p.u64("thread");
-      const body = { n: p.u64("seq"), option: p.str("option") };
+      // (the option's id when its card gives one: the station decides by it, not by the words shown)
+      const optionId = p.word("optionId");
+      const body = { n: p.u64("seq"), option: p.str("option"), ...(optionId !== null && optionId !== "" ? { optionId } : {}) };
       return op("PUT", () => `/threads/${thread}/closed-card`, body, { kind: "session", key: null });
     }
     // A failure notice (its entry `seq`) sent to the still.fail team as a bug report: answered `{number, duplicate?}`.
@@ -687,6 +806,8 @@ function stationOp(name: string, params: unknown): Request | null {
       return op("POST", () => "/profiles/machine", p.pick(["runtime"]), OVERVIEW);
     case "profile.put":
       return op("PUT", () => `/profiles/${p.at("id")}`, profileInput(p.has("input") ? p.v.input : {}), OVERVIEW);
+    case "profile.setPriorities":
+      return op("PUT", () => "/profiles/priorities", { priorities: p.v.priorities }, OVERVIEW);
     case "profile.addModel":
       return op("PUT", () => `/profiles/${p.at("id")}`, { addModel: p.word("model") ?? "" }, OVERVIEW);
     case "profile.delete":
@@ -704,7 +825,9 @@ function stationOp(name: string, params: unknown): Request | null {
     case "profile.quota":
       return op("POST", () => `/profiles/${p.at("id")}/quota`, null, OVERVIEW);
     case "profile.check":
-      return op("POST", () => `/profiles/${p.at("id")}/check`, null, OVERVIEW);
+      // (`byPerson`: asked by a person, which starts a model server the station runs itself; the core's own check of an
+      // account never seen checked sends none, choose-calls.ts, as a core from before does)
+      return op("POST", () => `/profiles/${p.at("id")}/check`, { byPerson: true }, OVERVIEW);
     case "profile.fusion":
       return op("GET", () => `/profiles/${p.at("id")}/fusion`, null, NONE);
     case "profile.login":
@@ -713,6 +836,12 @@ function stationOp(name: string, params: unknown): Request | null {
       return op("DELETE", () => `/profiles/${p.at("id")}/login`, null, OVERVIEW);
     case "profile.loginCode":
       return op("POST", () => `/profiles/${p.at("id")}/login-code`, p.pick(["code"]), OVERVIEW);
+    // A Claude subscription signed in with a token pasted from `claude setup-token` rather than a code: an existing local
+    // one, or a new one (`login`: the sign-in under way it replaces, dropped by the station). The answer is `{id, overview}`.
+    case "profile.loginToken":
+      return op("POST", () => `/profiles/${p.at("id")}/login-token`, p.pick(["token"]), OVERVIEW);
+    case "profile.newClaudeToken":
+      return op("POST", () => "/profiles/claude-token", p.pick(["token", "login"]), OVERVIEW);
     case "login.new":
       return op("POST", () => "/logins", p.pick(["runtime", "access", "service"]), { kind: "login", id: null, from: null });
     // A code is taken only while its sign-in waits for one (or, a company's Google account with no licence, for its
@@ -818,6 +947,15 @@ function stationOp(name: string, params: unknown): Request | null {
           if (typeof v === "string" && v !== "") given[k] = v;
         }
       }
+      const origin = p.has("origin") ? p.str("origin").trim() : "";
+      if (origin !== "") {
+        return op(
+          "POST",
+          () => `/browser/sign-ins/${p.at("id")}/fill-for`,
+          { ...given, ...(p.has("keep") ? { keep: p.bool("keep") } : {}), site: origin, rule: { uri: origin, match: 1 } },
+          NONE,
+        );
+      }
       return op("POST", () => `/browser/sign-ins/${p.at("id")}/fill`, { ...given, ...(p.has("keep") ? { keep: p.bool("keep") } : {}) }, NONE);
     }
     case "signin.self":
@@ -826,6 +964,10 @@ function stationOp(name: string, params: unknown): Request | null {
       return op("POST", () => `/browser/sign-ins/${p.at("id")}/deny`, null, NONE);
     case "memory.get":
       return op("GET", () => "/memory", null, NONE);
+    // A file of the memory as a person wrote it (share/memory.ts `edit`); `baseHash` the version they edited, a 409
+    // where it changed since. The page's `memory` is read again after it.
+    case "memory.put":
+      return op("PUT", () => "/memory", p.pick(["path", "text", "baseHash"]), { kind: "memory" });
     // A chat's process ended from its station's 进程 (resources/watch.ts `end`): the page reads it again in a moment.
     case "process.end":
       return op("POST", () => `/resources/processes/${p.u64("pid")}/end`, p.pick(["session"]), NONE);
@@ -885,6 +1027,15 @@ function stationOp(name: string, params: unknown): Request | null {
     // Its page opened in the station's own browser, for the person to finish it there: `{screen}`, to open.
     case "machineLogin.browser":
       return op("POST", () => `/machine-logins/${p.at("id")}/browser`, null, NONE);
+    // Per-member Git commit identity bindings on this station.
+    case "gitIdentity.list":
+      return op("GET", () => "/git-identities", null, NONE);
+    case "gitIdentity.set":
+      return op("PUT", () => "/git-identities", p.pick(["email", "gitName", "gitEmail"]), NONE);
+    case "gitIdentity.delete": {
+      const email = p.word("email");
+      return op("DELETE", () => `/git-identities${email !== null ? `?email=${encode(email)}` : ""}`, null, NONE);
+    }
     default:
       return null;
   }
@@ -998,16 +1149,31 @@ function cloudOp(name: string, params: unknown): Request | null {
       return op("POST", () => "/v1/admin/keys", p.pick(["name", "days"]));
     case "admin.revokeKey":
       return op("POST", () => `/v1/admin/keys/${p.at("id")}/revoke`, null);
+    case "admin.hubSet":
+      return op("POST", () => "/v1/admin/hub", p.pick(["url", "mode"]));
+    case "admin.hubRotateKey":
+      return op("POST", () => "/v1/admin/hub/rotate-key", null);
+    case "admin.hubRotateReportToken":
+      return op("POST", () => "/v1/admin/hub/rotate-report-token", null);
+    case "admin.workspaceSetHub":
+      return op("POST", () => `/v1/admin/workspaces/${p.at("workspace")}/hub`, { enabled: p.bool("enabled") });
     default:
       return null;
   }
 }
 
-/// A profile's change as the station takes it: the models it may use (`models`) each once, in order, however they were
+/// A profile's change as the station takes it: `models` and `disabledModels` each once, in order, however they were
 /// ticked.
 export function profileInput(input: unknown): unknown {
-  if (input === null || typeof input !== "object" || !Array.isArray((input as { models?: unknown }).models)) return input;
-  const given = (input as { models: unknown[] }).models;
-  const models = [...new Set(given.filter((m): m is string => typeof m === "string"))].sort();
-  return { ...(input as object), models };
+  if (input === null || typeof input !== "object") return input;
+  const obj = input as { models?: unknown; disabledModels?: unknown };
+  const hasModels = Array.isArray(obj.models);
+  const hasDisabled = Array.isArray(obj.disabledModels);
+  if (!hasModels && !hasDisabled) return input;
+  const norm = (xs: unknown[]) => [...new Set(xs.filter((m): m is string => typeof m === "string"))].sort();
+  return {
+    ...(input as object),
+    ...(hasModels ? { models: norm(obj.models as unknown[]) } : {}),
+    ...(hasDisabled ? { disabledModels: norm(obj.disabledModels as unknown[]) } : {}),
+  };
 }

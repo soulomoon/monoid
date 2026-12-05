@@ -6,7 +6,7 @@
 # The groups by name, each checked to be the kind it should be, so a build never reaches external testers by a wrong id.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
-. "$D/../apps/mbui/scripts/testflight-product.sh"
+. "$D/../pion/app/scripts/testflight-product.sh"
 fail() { echo "testflight: $*" >&2; exit 1; }
 [[ ${RELEASE_BUILD:-} =~ ^[1-9][0-9]*$ ]] || fail 'no build number'
 [[ ${RELEASE_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'no version'
@@ -26,7 +26,7 @@ umask 077
 export API_PRIVATE_KEYS_DIR=$T/private_keys
 mkdir "$API_PRIVATE_KEYS_DIR"
 printf %s "$ASC_PRIVATE_KEY_B64" | base64 --decode > "$API_PRIVATE_KEYS_DIR/AuthKey_$ASC_KEY_ID.p8"
-. "$D/../apps/mbui/scripts/testflight-asc.sh"
+. "$D/../pion/app/scripts/testflight-asc.sh"
 summary() { echo "$*"; echo "$*" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 # Check the app record before adding a build to any group; an environment variable must never select another app.
 asc_token

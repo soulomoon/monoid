@@ -19,7 +19,7 @@ function seedCache(cacheDir: string, part: string, target: "linux-x64", file: st
   return k;
 }
 
-test("ensure --publish fans out cached parts to worker children and aborts a permanently stalled gh release upload with SIGKILL before retrying with --clobber", { skip: process.platform === "win32" }, (t) => {
+test("ensure --publish fans out cached parts to worker children and aborts a permanently stalled gh release upload with SIGKILL before cleaning starter asset and retrying without --clobber", { skip: process.platform === "win32" }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "native-upload-timeout-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cacheDir = join(dir, "cache");
@@ -28,8 +28,12 @@ test("ensure --publish fans out cached parts to worker children and aborts a per
   mkdirSync(binDir, { recursive: true });
   mkdirSync(stateDir, { recursive: true });
 
-  seedCache(cacheDir, "launcher", "linux-x64", "stillfail-station");
+  const launcherKey = seedCache(cacheDir, "launcher", "linux-x64", "stillfail-station");
   seedCache(cacheDir, "runner", "linux-x64", "stillfail-runner");
+  const launcherAsset = `launcher-linux-x64-${launcherKey}.tar.gz`;
+  const starterFile = join(stateDir, "launcher-starter");
+  const deleteLog = join(stateDir, "deletes.log");
+  writeFileSync(deleteLog, "");
 
   const uploadTimeoutMs = 500;
   const stallExit = 75;
@@ -37,6 +41,7 @@ test("ensure --publish fans out cached parts to worker children and aborts a per
   writeFileSync(preload, `
     import assert from "node:assert/strict";
     import childProcess from "node:child_process";
+    import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
 
     // Let the fake gh record the worker and write its response before the timed part starts.
@@ -49,15 +54,35 @@ test("ensure --publish fans out cached parts to worker children and aborts a per
       const response = spawn(program, args, { encoding: options.encoding });
       if (response.status !== ${stallExit}) return response;
 
+      writeFileSync(${JSON.stringify(starterFile)}, "1");
       const stalled = spawn("/bin/sh", ["-c", "trap '' TERM; exec tail -f /dev/null"], options);
       assert.equal(stalled.signal, "SIGKILL");
       return { ...stalled, stderr: response.stderr + (stalled.stderr || "") };
     };
     syncBuiltinESMExports();
 
-    globalThis.fetch = async (at) => {
+    globalThis.fetch = async (at, init) => {
       const url = new URL(at);
-      if (url.hostname === "api.github.com") return Response.json({ assets: [] });
+      if (url.hostname === "api.github.com") {
+        if (init?.method === "DELETE" && url.pathname === "/repos/AFK-surf/monoid/releases/assets/99") {
+          appendFileSync(${JSON.stringify(deleteLog)}, "99\\n");
+          rmSync(${JSON.stringify(starterFile)}, { force: true });
+          return new Response("", { status: 204 });
+        }
+        if (url.pathname === "/graphql") {
+          return Response.json({ data: { repository: { release: { a0: { nodes: [] }, a1: { nodes: [] } } } } });
+        }
+        if (url.pathname === "/repos/AFK-surf/monoid/releases/tags/native-artifacts") {
+          return Response.json({ id: 42, assets: [] });
+        }
+        if (url.pathname === "/repos/AFK-surf/monoid/releases/42/assets") {
+          const assets = existsSync(${JSON.stringify(starterFile)})
+            ? [{ id: 99, name: ${JSON.stringify(launcherAsset)}, created_at: "2026-12-05T00:00:00Z", size: 0, state: "starter" }]
+            : [];
+          return Response.json(assets);
+        }
+        return Response.json({ assets: [] });
+      }
       return new Response("", { status: 404 });
     };
   `);
@@ -65,9 +90,11 @@ test("ensure --publish fans out cached parts to worker children and aborts a per
   // Fake gh:
   // - Logs ONE=$STILLFAIL_NATIVE_ONE and PPID=$PPID for every call (proving cached parts fanned out to distinct child
   //   workers without any timing barrier or polling).
-  // - On try 1 of launcher (no --clobber), returns the partial response and asks the preload to run the stalled child.
+  // - On try 1 of launcher, returns the partial response and asks the preload to run the stalled child.
   const fakeGh = join(binDir, "gh");
   const logFile = join(stateDir, "gh.log");
+  const launcherTry = join(stateDir, "launcher.try");
+  writeFileSync(launcherTry, "0");
   writeFileSync(fakeGh, `#!/usr/bin/env bash
 set -euo pipefail
 printf 'ONE=%s PPID=%s %s\\n' "\${STILLFAIL_NATIVE_ONE:-}" "$PPID" "$*" >> ${JSON.stringify(logFile)}
@@ -80,7 +107,9 @@ if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
   base="$(basename "$file")"
   case "$base" in
     launcher-*)
-      if [[ " $* " != *" --clobber "* ]]; then
+      n=$(cat ${JSON.stringify(launcherTry)})
+      echo $((n + 1)) > ${JSON.stringify(launcherTry)}
+      if [ "$n" -eq 0 ]; then
         echo "partial upload stall" >&2
         exit ${stallExit}
       fi
@@ -105,7 +134,6 @@ exit 0
         STILLFAIL_NATIVE: "",
         STILLFAIL_NATIVE_ONE: "",
         STILLFAIL_NATIVE_INBOX: "",
-        STILLFAIL_NATIVE_READERS: "",
         STILLFAIL_NATIVE_CACHE: cacheDir,
         STILLFAIL_NATIVE_CACHE_MAX_BYTES: "0",
         STILLFAIL_NATIVE_UPLOAD_TIMEOUT_MS: String(uploadTimeoutMs),
@@ -129,8 +157,11 @@ exit 0
   const calls = readFileSync(logFile, "utf8").split("\n").filter(Boolean);
   const uploadCalls = calls.filter((c) => c.includes(" release upload "));
   assert.equal(uploadCalls.length, 3, calls.join("\n"));
-  const launcherFirst = uploadCalls.find((c) => c.includes("launcher-") && !c.includes("--clobber"));
-  const launcherRetry = uploadCalls.find((c) => c.includes("launcher-") && c.includes("--clobber"));
+  assert.ok(uploadCalls.every((c) => !c.includes("--clobber")), `must never pass --clobber:\n${uploadCalls.join("\n")}`);
+  assert.equal(readFileSync(deleteLog, "utf8").trim(), "99", "expected broken starter asset 99 deleted by ID before retry");
+  const launcherUploads = uploadCalls.filter((c) => c.includes("launcher-"));
+  assert.equal(launcherUploads.length, 2, calls.join("\n"));
+  const [launcherFirst, launcherRetry] = launcherUploads;
   const runnerUpload = uploadCalls.find((c) => c.includes("runner-"));
   assert.ok(launcherFirst?.startsWith("ONE=1 "), calls.join("\n"));
   assert.ok(launcherRetry?.startsWith("ONE=1 "), calls.join("\n"));

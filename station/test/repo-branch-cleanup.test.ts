@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { DISK_LOW_BYTES } from "../src/ops/disk.ts";
+import { hearLines, type Line } from "../src/ops/log.ts";
 import {
   BRANCH_MIN_AGE_MS,
   REPO_BRANCHES_EVERY_MS,
@@ -18,9 +19,12 @@ import {
   isProcessFile,
   keepAllSharedClonePacks,
   keepSharedClonePacks,
+  listSharedClones,
   pruneAllRepoBranches,
   pruneExpiredRepoBundles,
+  pruneRepoWorktrees,
   pruneStaleTempPacksIn,
+  repoBundleKey,
   runRepoGit,
   storageEntry,
 } from "../src/ops/storage.ts";
@@ -215,7 +219,7 @@ describe("shared clone packs", () => {
     assert.equal(git(repo, ["config", "--local", "--get-all", "gc.autodetach"]), "false");
     assert.equal(git(repo, ["config", "--local", "--get-all", "gc.auto"]), "0");
     assert.deepEqual(noAutoOf(repo), NO_AUTO);
-    assert.equal(first.length, 3, "maintenance.auto set, the two keys set twice made one");
+    assert.equal(first.length, 4, "maintenance.auto and repack.writeBitmaps set, the two keys set twice made one");
     const again: string[][] = [];
     await keepSharedClonePacks("r", repo, false, noGc(again));
     assert.deepEqual(again, [], "a clone already set takes no config lock");
@@ -287,9 +291,96 @@ describe("shared clone packs", () => {
     await keepAllSharedClonePacks(data, { daily: true, now });
     assert.ok(!existsSync(stale), "removed on the daily round");
   });
+
+  test("D120: partial clone with core.bare=true and linked worktree commits compacts packs cleanly without bitmap failure or leaked temp packs", async () => {
+    const data = makeTemp("sf-repo-packs-d120-");
+    const upstreamBare = join(data, "upstream.git");
+    const seed = join(data, "seed");
+    mkdirSync(upstreamBare, { recursive: true });
+    git(upstreamBare, ["init", "--bare", "-b", "main"]);
+    git(upstreamBare, ["config", "uploadpack.allowFilter", "true"]);
+    mkdirSync(seed, { recursive: true });
+    git(seed, ["init", "-b", "main"]);
+    writeFileSync(join(seed, "README.md"), "base\n");
+    git(seed, ["add", "README.md"]);
+    git(seed, ["commit", "-q", "-m", "init"]);
+    git(seed, ["remote", "add", "origin", upstreamBare]);
+    git(seed, ["push", "-q", "-u", "origin", "main"]);
+
+    // Shared clone as partial clone (--filter=blob:none --no-checkout) with core.bare=true.
+    const repo = join(data, "repos", "demo");
+    mkdirSync(join(data, "repos"), { recursive: true });
+    git(data, ["clone", "-q", "--filter=blob:none", "--no-checkout", `file://${upstreamBare}`, repo]);
+    git(repo, ["config", "core.bare", "true"]);
+
+    // Linked worktree with a local commit on top of the promisor commit.
+    const wt = join(data, "sessions", "chat", "c-d120", "workspace", "wt");
+    mkdirSync(dirname(wt), { recursive: true });
+    git(repo, ["worktree", "add", "-q", "-b", "local-work", wt]);
+    writeFileSync(join(wt, "local.txt"), "local worktree commit\n");
+    git(wt, ["add", "local.txt"]);
+    git(wt, ["commit", "-q", "-m", "local commit"]);
+
+    // Create >50 promisor packs in the partial clone via upstream commits + fetches (with un-fetched blobs).
+    for (let i = 0; i < 52; i++) {
+      writeFileSync(join(seed, `u${i}.txt`), `upstream-${i}\n`);
+      git(seed, ["add", `u${i}.txt`]);
+      git(seed, ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", `u${i}`]);
+      git(seed, ["push", "-q", "origin", "main"]);
+      git(repo, ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "origin", "main"]);
+    }
+
+    const packDir = join(repo, ".git", "objects", "pack");
+    const countPacks = () => readdirSync(packDir).filter((f) => f.startsWith("pack-") && f.endsWith(".pack")).length;
+    const tempPacks = () => readdirSync(packDir).filter((f) => /^(\.tmp-\d+-pack|tmp_)/.test(f));
+    assert.ok(countPacks() > 50, `expected >50 packs before gc, got ${countPacks()}`);
+
+    const ok = await keepSharedClonePacks("demo", repo, false);
+    assert.equal(ok, true, "keepSharedClonePacks must succeed on bare partial clone with linked worktree commits");
+    assert.equal(git(repo, ["config", "--local", "--get", "repack.writeBitmaps"]), "false");
+    assert.ok(countPacks() <= 3, `expected packs compacted, got ${countPacks()}`);
+    assert.deepEqual(tempPacks(), [], `expected zero leaked temp pack files, got ${tempPacks().join(", ")}`);
+  });
+
+  test("D120: gc failure warning includes sanitized error summary without leaking local paths", async () => {
+    const data = makeTemp("sf-repo-packs-log-");
+    const repo = initCloneWithRemote(join(data, "repos", "demo"), join(data, "remote.git"), Date.UTC(2026, 10, 26));
+    const lines: Line[] = [];
+    hearLines((l) => lines.push(l));
+    try {
+      const seenGcArgs: string[][] = [];
+      const fakeGit: typeof runRepoGit = async (dir, args, timeoutMs, background) => {
+        if (args.includes("gc") && args.includes("--auto")) {
+          seenGcArgs.push(args);
+          return {
+            ok: false,
+            stdout: "",
+            stderr:
+              "warning: Failed to write bitmap index. Packfile doesn't have full closure\n" +
+              "fatal: unable to create '/Users/secretuser/repos/demo/.git/gc.pid.lock': File exists\n" +
+              "fatal: failed to run repack at C:\\Users\\secretuser\\repos\\demo\\.git\\objects\\pack\\tmp_idx_abc\n",
+          };
+        }
+        return runRepoGit(dir, args, timeoutMs, background);
+      };
+      await keepAllSharedClonePacks(data, { daily: true, git: fakeGit });
+      assert.equal(seenGcArgs.length, 1);
+      assert.ok(seenGcArgs[0]!.includes("repack.writeBitmaps=false"), `expected -c repack.writeBitmaps=false in ${seenGcArgs[0]!.join(" ")}`);
+      const warn = lines.find((l) => l.level === "WARN" && l.message === "git gc --auto failed in shared clone");
+      assert.ok(warn, "expected WARN log on gc failure");
+      const errText = String(warn.fields.error ?? "");
+      assert.ok(errText.includes("fatal:"), `expected fatal summary in warn.fields.error, got: ${errText}`);
+      assert.ok(!errText.includes("secretuser"), `must not leak local user/path: ${errText}`);
+      assert.ok(!errText.includes("/Users/"), `must not leak unix path: ${errText}`);
+      assert.ok(!errText.includes("C:\\Users\\"), `must not leak windows path: ${errText}`);
+      assert.ok(errText.includes("<path>"), `expected redacted <path> placeholder: ${errText}`);
+    } finally {
+      hearLines(null);
+    }
+  });
 });
 
-/// The three settings that keep git from starting gc or maintenance by itself in a shared clone, as `git config` reads them.
+/// The four settings that keep git from starting gc/maintenance or writing bitmaps by itself in a shared clone, as `git config` reads them.
 function noAutoOf(repo: string): Record<string, string> {
   const of = (key: string) => {
     try {
@@ -298,9 +389,9 @@ function noAutoOf(repo: string): Record<string, string> {
       return "";
     }
   };
-  return { "gc.auto": of("gc.auto"), "gc.autodetach": of("gc.autodetach"), "maintenance.auto": of("maintenance.auto") };
+  return { "gc.auto": of("gc.auto"), "gc.autodetach": of("gc.autodetach"), "maintenance.auto": of("maintenance.auto"), "repack.writebitmaps": of("repack.writebitmaps") };
 }
-const NO_AUTO = { "gc.auto": "0", "gc.autodetach": "false", "maintenance.auto": "false" };
+const NO_AUTO = { "gc.auto": "0", "gc.autodetach": "false", "maintenance.auto": "false", "repack.writebitmaps": "false" };
 
 describe("PR B: shared clone local branch cleanup & repo-bundles", () => {
   test("STORAGE_MANIFEST registers repo-bundles (30d bounded-ephemeral) and isProcessFile matches expected paths", () => {
@@ -688,5 +779,122 @@ describe("PR B: relieveRepos relaxation (3d idle, process-file untracked, stale-
     } finally {
       await rig.close();
     }
+  });
+
+  test("P0: multi-level <data>/repos discovery, single-segment %2F repo-bundles, and GC round budget cursor", async () => {
+    const data = makeTemp("sf-nested-repos-");
+    const remotes = makeTemp("sf-nested-rem-");
+    const now = 1_800_000_000_000;
+
+    // Depth 1 (`flat`), depth 2 (`AFK-surf/monoid`), depth 4 (`gh/org/team/deep4`), depth 5 (`a/b/c/d/too-deep` ignored)
+    const flatRepo = initCloneWithRemote(join(data, "repos", "flat"), join(remotes, "flat.git"), now);
+    const orgRepo = initCloneWithRemote(join(data, "repos", "AFK-surf", "monoid"), join(remotes, "monoid.git"), now);
+    const deep4Repo = initCloneWithRemote(join(data, "repos", "gh", "org", "team", "deep4"), join(remotes, "deep4.git"), now);
+    initCloneWithRemote(join(data, "repos", "a", "b", "c", "d", "too-deep"), join(remotes, "deep5.git"), now);
+
+    // `.git` file (worktree) and bare repo (`HEAD` + `objects/`) under `repos/` must be skipped without descending
+    const wtFileDir = join(data, "repos", "AFK-surf", "wt-link");
+    mkdirSync(join(wtFileDir, "sub", ".git"), { recursive: true });
+    writeFileSync(join(wtFileDir, ".git"), "gitdir: /tmp/nowhere\n");
+    const bareDir = join(data, "repos", "AFK-surf", "bare.git");
+    mkdirSync(bareDir, { recursive: true });
+    git(bareDir, ["init", "--bare"]);
+    mkdirSync(join(bareDir, "nested", ".git"), { recursive: true });
+
+    const discovered = await listSharedClones(data);
+    assert.deepEqual(
+      discovered.map((c) => c.name),
+      ["flat", "AFK-surf/monoid", "gh/org/team/deep4"],
+      "discovers depth 1..4 clones deterministically while skipping depth 5, .git files, and bare repos",
+    );
+
+    // Stale worktree registration inside nested `AFK-surf/monoid` is pruned by `pruneRepoWorktrees`
+    mkdirSync(join(data, "sessions"), { recursive: true });
+    const goneWtAdmin = join(orgRepo, ".git", "worktrees", "wt-nested-gone");
+    mkdirSync(goneWtAdmin, { recursive: true });
+    writeFileSync(join(goneWtAdmin, "gitdir"), `${join(data, "sessions", "chat", "s1", "wt", ".git")}\n`);
+    const prunedWts = await pruneRepoWorktrees(data);
+    assert.deepEqual(prunedWts, ["AFK-surf/monoid/wt-nested-gone"]);
+
+    // 15d stale unpushed branch in nested `AFK-surf/monoid` bundles into `<data>/repo-bundles/AFK-surf%2Fmonoid/`
+    git(orgRepo, ["checkout", "-b", "nested-stale-15d", "main"]);
+    writeFileSync(join(orgRepo, "nested.ts"), "export const nested = 1;\n");
+    git(orgRepo, ["add", "nested.ts"]);
+    git(orgRepo, ["commit", "-m", "nested stale"], {
+      GIT_AUTHOR_DATE: isoSec(now - 15 * DAY),
+      GIT_COMMITTER_DATE: isoSec(now - 15 * DAY),
+    });
+    const nestedStaleSha = git(orgRepo, ["rev-parse", "HEAD"]);
+    git(orgRepo, ["checkout", "main"]);
+    ageBranchRef(orgRepo, "nested-stale-15d", now - 15 * DAY);
+
+    const summaries = await pruneAllRepoBranches(data, now);
+    const orgSum = summaries.find((s) => s.repo === "AFK-surf/monoid");
+    assert.ok(orgSum, "pruneAllRepoBranches visited nested AFK-surf/monoid");
+    assert.equal(orgSum!.deletedStaleBundled, 1);
+    const expectedBundleDir = join(data, "repo-bundles", repoBundleKey("AFK-surf/monoid"));
+    assert.ok(repoBundleKey("AFK-surf/monoid").startsWith(".r-AFK-surf_monoid~"), "nested key uses .r- namespace");
+    assert.equal(repoBundleKey("AFK-surf%2Fmonoid"), "AFK-surf%2Fmonoid", "legacy single-segment literal %2F unchanged");
+    assert.notEqual(repoBundleKey("AFK-surf/monoid"), repoBundleKey("AFK-surf%2Fmonoid"), "zero collision with legacy %2F");
+    assert.ok(existsSync(expectedBundleDir), "single-segment encoded bundle dir created");
+    const txtPath = orgSum!.bundlePath!.replace(/\.bundle$/, ".txt");
+    const manifest = readFileSync(txtPath, "utf8");
+    assert.ok(manifest.startsWith("# Clone: AFK-surf/monoid\n"), `manifest records original clone path: ${manifest}`);
+    git(orgRepo, ["fetch", orgSum!.bundlePath!, "refs/heads/*:refs/heads/*"]);
+    assert.equal(git(orgRepo, ["rev-parse", "refs/heads/nested-stale-15d"]), nestedStaleSha);
+    git(orgRepo, ["branch", "-D", "nested-stale-15d"]);
+
+    // Expiry removes expired `.bundle`/`.txt` and removes empty `AFK-surf%2Fmonoid` via non-recursive `rmdir`
+    setMtime(orgSum!.bundlePath!, now - 31 * DAY);
+    setMtime(txtPath, now - 31 * DAY);
+    const expired = await pruneExpiredRepoBundles(data, now);
+    assert.equal(expired.length, 2);
+    assert.equal(existsSync(expectedBundleDir), false, "empty encoded bundle dir removed");
+
+    // `keepAllSharedClonePacks`: Pass 1 configures ALL 3 clones even when Pass 2 `roundBudgetMs` stops after 1 GC,
+    // and `cursor` resumes at clone #2 on the next round!
+    let fakeWall = 1000;
+    const gcOrder: string[] = [];
+    const cursor = { index: 0 };
+    await keepAllSharedClonePacks(data, {
+      daily: true,
+      now,
+      cursor,
+      roundBudgetMs: 100,
+      elapsedMs: () => fakeWall,
+      git: async (dir, args, timeoutMs) => {
+        if (args.includes("gc") && args.includes("--auto")) {
+          gcOrder.push(dir);
+          fakeWall += 150; // exceed 100ms roundBudgetMs after 1st GC!
+          return { ok: true, stdout: "" };
+        }
+        return runRepoGit(dir, args, timeoutMs);
+      },
+    });
+    assert.equal(gcOrder.length, 1, "Pass 2 respected roundBudgetMs after 1 GC");
+    assert.equal(cursor.index, 1, "cursor advanced to next clone");
+    // Yet ALL 3 clones received Pass 1 `gc.auto=0`!
+    for (const r of [flatRepo, orgRepo, deep4Repo]) {
+      assert.equal(git(r, ["config", "--local", "--get", "gc.auto"]), "0", `Pass 1 configured ${r}`);
+    }
+
+    // Round 2 resumes from `cursor.index === 1` (`AFK-surf/monoid`)!
+    await keepAllSharedClonePacks(data, {
+      daily: true,
+      now,
+      cursor,
+      roundBudgetMs: 100,
+      elapsedMs: () => fakeWall,
+      git: async (dir, args, timeoutMs) => {
+        if (args.includes("gc") && args.includes("--auto")) {
+          gcOrder.push(dir);
+          fakeWall += 150;
+          return { ok: true, stdout: "" };
+        }
+        return runRepoGit(dir, args, timeoutMs);
+      },
+    });
+    assert.equal(gcOrder.length, 2);
+    assert.notEqual(gcOrder[0], gcOrder[1], "round-robin cursor advanced to second clone instead of starving behind first");
   });
 });

@@ -36,7 +36,7 @@ function* rest(at: number): Reading<Uint8Array> {
 /// What a picture's or a film's bytes say of it.
 export function* facts(): Reading<Facts | null> {
   const head = (yield* get(0, 32)) ?? (yield* rest(0));
-  if (head.length >= 8 && ascii(head, 4, "ftyp")) return yield* filmFacts();
+  if (head.length >= 8 && ascii(head, 4, "ftyp")) return (yield* filmFacts()) ?? (yield* heifFacts());
   if (head.length >= 4 && head[0] === 0xff && head[1] === 0xd8) return yield* jpegSize();
   return headerSize(head);
 }
@@ -163,8 +163,9 @@ export function exifTurned(b: Uint8Array): boolean | null {
   return null;
 }
 
-/// An MP4's or QuickTime film's facts: its first track with a picture's size (an audio track's tkhd says 0 by 0), its
-/// sides swapped where its matrix turns it a quarter; that track's length and how many frames it has (filmTime).
+/// An MP4's or QuickTime film's facts: its first video track's picture size (skipping non-video tracks like audio or
+/// subtitles when their handler says so, falling back to stsd when tkhd says 0 by 0), its sides swapped where its
+/// matrix turns it a quarter; that track's length and how many frames it has (filmTime).
 function* filmFacts(): Reading<Facts | null> {
   const moov = yield* child(0, Number.MAX_SAFE_INTEGER, "moov");
   if (!moov) return null;
@@ -173,25 +174,212 @@ function* filmFacts(): Reading<Facts | null> {
     const b = yield* boxAt(at, moov.end);
     if (!b) return null;
     if (b.type === "trak") {
-      const tkhd = yield* child(b.start, b.end, "tkhd");
-      const size = tkhd ? yield* trackSize(tkhd) : null;
-      if (size) return { ...size, ...(yield* filmTime(moov, b)) };
+      const mdia = yield* child(b.start, b.end, "mdia");
+      const kind = mdia ? yield* trackHandler(mdia) : null;
+      if (kind === null || kind === "vide") {
+        const tkhd = yield* child(b.start, b.end, "tkhd");
+        const header = tkhd ? yield* trackHeader(tkhd) : null;
+        let size = header ? (header.turned ? ok(header.height, header.width) : ok(header.width, header.height)) : null;
+        if (!size && kind === "vide" && mdia) {
+          const sample = yield* sampleSize(mdia);
+          if (sample) size = header?.turned ? ok(sample.height, sample.width) : ok(sample.width, sample.height);
+        }
+        if (size) return { ...size, ...(yield* filmTime(moov, b, mdia)) };
+      }
     }
     at = b.end;
   }
   return null;
 }
 
+type HeifProp =
+  | { kind: "ispe"; w: number; h: number }
+  | { kind: "irot"; turned: boolean }
+  | { kind: "clap"; w: number; h: number }
+  | { kind: "clap_bad" }
+  | null;
+
+/// An AVIF/HEIF still image's display size (`meta -> iprp -> ipco -> ispe` + `clap` + `irot`),
+/// resolving the primary item (`pitm` + `ipma`) when present. Never falls back to another item's
+/// `ispe` when `pitm` or `ipma` is present but unresolved (e.g. beyond the 256-entry scan cap).
+function* heifFacts(): Reading<Facts | null> {
+  const meta = yield* child(0, Number.MAX_SAFE_INTEGER, "meta");
+  if (!meta || meta.start + 4 > meta.end) return null;
+  const body = meta.start + 4;
+  let primaryId: number | null = null;
+  const pitm = yield* child(body, meta.end, "pitm");
+  if (pitm && pitm.start + 6 <= pitm.end) {
+    const pb = yield* get(pitm.start, Math.min(8, pitm.end - pitm.start));
+    if (pb) {
+      const v = new DataView(pb.buffer, pb.byteOffset, pb.byteLength);
+      if (pb[0] === 0 && pb.byteLength >= 6) primaryId = v.getUint16(4);
+      else if (pb[0]! >= 1 && pb.byteLength >= 8) primaryId = v.getUint32(4);
+    }
+  }
+  const iprp = yield* child(body, meta.end, "iprp");
+  if (!iprp) return null;
+  const ipco = yield* child(iprp.start, iprp.end, "ipco");
+  if (!ipco) return null;
+
+  const props: HeifProp[] = [];
+  let at = ipco.start;
+  for (let step = 0; step < STEPS && at < ipco.end; step++) {
+    const b = yield* boxAt(at, ipco.end);
+    if (!b) break;
+    if (b.type === "ispe" && b.start + 12 <= b.end) {
+      const raw = yield* get(b.start + 4, 8);
+      if (raw) {
+        const dv = new DataView(raw.buffer, raw.byteOffset, 8);
+        const w = dv.getUint32(0), h = dv.getUint32(4);
+        props.push(w > 0 && h > 0 ? { kind: "ispe", w, h } : null);
+      } else props.push(null);
+    } else if (b.type === "irot" && b.start + 1 <= b.end) {
+      const raw = yield* get(b.start, 1);
+      const angle = raw ? raw[0]! & 3 : 0;
+      props.push({ kind: "irot", turned: angle === 1 || angle === 3 });
+    } else if (b.type === "clap") {
+      if (b.start + 32 <= b.end) {
+        const raw = yield* get(b.start, 32);
+        if (raw) {
+          const dv = new DataView(raw.buffer, raw.byteOffset, 32);
+          const wn = dv.getUint32(0), wd = dv.getUint32(4);
+          const hn = dv.getUint32(8), hd = dv.getUint32(12);
+          const hod = dv.getUint32(20), vod = dv.getUint32(28);
+          if (wd > 0 && hd > 0 && hod > 0 && vod > 0 && wn > 0 && hn > 0 && wn % wd === 0 && hn % hd === 0) {
+            props.push({ kind: "clap", w: wn / wd, h: hn / hd });
+          } else {
+            props.push({ kind: "clap_bad" });
+          }
+        } else props.push({ kind: "clap_bad" });
+      } else {
+        props.push({ kind: "clap_bad" });
+      }
+    } else {
+      props.push(null);
+    }
+    at = b.end;
+  }
+
+  let hasIpma = false;
+  let ipmaAt = iprp.start;
+  for (let step = 0; step < STEPS && ipmaAt < iprp.end; step++) {
+    const b = yield* boxAt(ipmaAt, iprp.end);
+    if (!b) break;
+    if (b.type === "ipma") {
+      hasIpma = true;
+      if (primaryId !== null && b.start + 8 <= b.end) {
+        const len = Math.min(b.end - b.start, CHUNK);
+        const raw = yield* get(b.start, len);
+        if (raw) {
+          const matched = matchIpma(raw, primaryId, props);
+          if (matched !== undefined) return matched;
+        }
+      }
+    }
+    ipmaAt = b.end;
+  }
+  if (primaryId !== null || hasIpma) return null;
+
+  let size: { w: number; h: number } | null = null;
+  let ispeCount = 0;
+  for (const p of props) {
+    if (!p) continue;
+    if (p.kind === "clap" || p.kind === "clap_bad") return null;
+    if (p.kind === "ispe") {
+      ispeCount++;
+      if (ispeCount > 1) return null;
+      size = { w: p.w, h: p.h };
+    } else if (p.kind === "irot" && p.turned && size) {
+      size = { w: size.h, h: size.w };
+    }
+  }
+  return size ? ok(size.w, size.h) : null;
+}
+
+/// Returns `Facts` when `primaryId` resolved cleanly, `null` when `primaryId` was found but has
+/// invalid/unhandled transforms (e.g. malformed `clap`), or `undefined` when `primaryId` was not
+/// encountered in this `ipma` box.
+function matchIpma(raw: Uint8Array, primaryId: number, props: HeifProp[]): Facts | null | undefined {
+  if (raw.byteLength < 8) return undefined;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const version = raw[0]!;
+  const flags = (raw[1]! << 16) | (raw[2]! << 8) | raw[3]!;
+  const idBytes = version < 1 ? 2 : 4;
+  const wideProp = (flags & 1) !== 0;
+  const count = dv.getUint32(4);
+  let off = 8;
+  for (let i = 0; i < count && i < STEPS; i++) {
+    if (off + idBytes + 1 > raw.byteLength) break;
+    const itemId = idBytes === 2 ? dv.getUint16(off) : dv.getUint32(off);
+    off += idBytes;
+    const assocCount = raw[off++]!;
+    const propBytes = wideProp ? 2 : 1;
+    if (off + assocCount * propBytes > raw.byteLength) break;
+    if (itemId === primaryId) {
+      let w = 0, h = 0;
+      for (let j = 0; j < assocCount; j++) {
+        const idx = wideProp ? dv.getUint16(off + j * 2) & 0x7fff : raw[off + j]! & 0x7f;
+        if (idx < 1 || idx > props.length) return null;
+        const p = props[idx - 1];
+        if (!p) continue;
+        if (p.kind === "ispe") {
+          w = p.w;
+          h = p.h;
+        } else if (p.kind === "clap") {
+          if (w <= 0 || h <= 0 || p.w > w || p.h > h) return null;
+          w = p.w;
+          h = p.h;
+        } else if (p.kind === "clap_bad") {
+          return null;
+        } else if (p.kind === "irot" && p.turned) {
+          if (w <= 0 || h <= 0) return null;
+          const tmp = w;
+          w = h;
+          h = tmp;
+        }
+      }
+      return ok(w, h);
+    }
+    off += assocCount * propBytes;
+  }
+  return undefined;
+}
+
+/// A track's media handler type (`mdia/hdlr`, e.g. `"vide"`, `"soun"`, `"sbtl"`); null when absent.
+function* trackHandler(mdia: Box): Reading<string | null> {
+  const hdlr = yield* child(mdia.start, mdia.end, "hdlr");
+  if (!hdlr || hdlr.start + 12 > hdlr.end) return null;
+  const b = yield* get(hdlr.start + 8, 4);
+  return b ? String.fromCharCode(b[0]!, b[1]!, b[2]!, b[3]!) : null;
+}
+
+/// Visual sample entry dimensions (`mdia/minf/stbl/stsd` first entry, width/height at +24/+26) for video tracks whose
+/// `tkhd` leaves width/height at 0.
+function* sampleSize(mdia: Box): Reading<{ width: number; height: number } | null> {
+  const minf = yield* child(mdia.start, mdia.end, "minf");
+  const stbl = minf && (yield* child(minf.start, minf.end, "stbl"));
+  const stsd = stbl && (yield* child(stbl.start, stbl.end, "stsd"));
+  if (!stsd || stsd.start + 8 >= stsd.end) return null;
+  const entry = yield* boxAt(stsd.start + 8, stsd.end);
+  if (!entry || entry.start + 28 > entry.end) return null;
+  const b = yield* get(entry.start + 24, 4);
+  if (!b) return null;
+  const v = new DataView(b.buffer, b.byteOffset, 4);
+  const width = v.getUint16(0);
+  const height = v.getUint16(2);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
 /// A picture track's length in ms (its media header's, else the film's own: mvhd) and how many frames it has (its
 /// sample sizes' count: stsz, or stz2); none said of a film written in fragments (nothing in its header yet).
-function* filmTime(moov: Box, trak: Box): Reading<{ duration?: number; frames?: number }> {
+function* filmTime(moov: Box, trak: Box, mdia?: Box | null): Reading<{ duration?: number; frames?: number }> {
   const out: { duration?: number; frames?: number } = {};
-  const mdia = yield* child(trak.start, trak.end, "mdia");
-  const mdhd = mdia && (yield* child(mdia.start, mdia.end, "mdhd"));
+  const media = mdia !== undefined ? mdia : yield* child(trak.start, trak.end, "mdia");
+  const mdhd = media && (yield* child(media.start, media.end, "mdhd"));
   const mvhd = yield* child(moov.start, moov.end, "mvhd");
   const ms = (mdhd && (yield* timeOf(mdhd))) ?? (mvhd && (yield* timeOf(mvhd)));
   if (ms) out.duration = ms;
-  const minf = mdia && (yield* child(mdia.start, mdia.end, "minf"));
+  const minf = media && (yield* child(media.start, media.end, "minf"));
   const stbl = minf && (yield* child(minf.start, minf.end, "stbl"));
   if (stbl) {
     const sizes = (yield* child(stbl.start, stbl.end, "stsz")) ?? (yield* child(stbl.start, stbl.end, "stz2"));
@@ -221,8 +409,8 @@ function* timeOf(header: Box): Reading<number | null> {
   return ms > 0 && Number.isSafeInteger(ms) ? ms : null;
 }
 
-/// A track header's picture size (16.16 each), turned as its matrix says; null for a track with no picture.
-function* trackSize(tkhd: Box): Reading<Facts | null> {
+/// A track header's picture size (16.16 each) and whether its matrix turns it a quarter (90°/270°).
+function* trackHeader(tkhd: Box): Reading<{ width: number; height: number; turned: boolean } | null> {
   const version = yield* get(tkhd.start, 1);
   if (!version) return null;
   // after its version and flags, its times, id and duration (64-bit ones in version 1), 16 more, then the matrix
@@ -230,11 +418,15 @@ function* trackSize(tkhd: Box): Reading<Facts | null> {
   const b = yield* get(matrix, 44);
   if (!b || matrix + 44 > tkhd.end) return null;
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const a = v.getInt32(0);
+  const bm = v.getInt32(4);
+  const c = v.getInt32(12);
+  const d = v.getInt32(16);
   const width = Math.round(v.getUint32(36) / 65536);
   const height = Math.round(v.getUint32(40) / 65536);
-  // [a b u; c d v; x y w]: a quarter turn has a and d nothing
-  const turned = v.getInt32(0) === 0 && v.getInt32(16) === 0 && v.getInt32(4) !== 0;
-  return turned ? ok(height, width) : ok(width, height);
+  // [a b u; c d v; x y w]: a quarter turn has off-diagonal terms dominating diagonal terms
+  const turned = Math.abs(bm) + Math.abs(c) > Math.abs(a) + Math.abs(d);
+  return { width, height, turned };
 }
 
 /// A box: its type, where what it holds starts and where it ends.

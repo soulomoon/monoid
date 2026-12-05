@@ -10,7 +10,7 @@ import { hold } from "../updates/holds.ts";
 import type { Mode } from "./crypto.ts";
 import { type Held, valueOf } from "./keeper.ts";
 import { MODES } from "./plain.ts";
-import type { Proxy } from "./proxy.ts";
+import type { Proxy } from "../secret-run/proxy.ts";
 import { capture, runWith } from "./run.ts";
 
 /// A command run with a grant is stopped after this long, unless it asks for less (at most an hour).

@@ -305,7 +305,7 @@ export interface Job {
 }
 
 /** An action keys do (keymap.ts ACTIONS). */
-export type KeyActionName = "chat.switch" | "chat.new" | "chat.prev" | "chat.next" | "sidebar.toggle" | "nav.back" | "nav.forward" | "settings" | "shortcuts" | "zoom.in" | "zoom.out" | "zoom.reset" | "composer.focus" | "composer.file" | "chat.stop" | "chat.history" | "chat.jobs" | "chat.screen" | "chat.latest" | "chat.find" | "chat.outline" | "chat.said.prev" | "chat.said.next" | "chat.archive" | "panel.close" | "panel.tab.close" | "panel.tab.reopen" | "panel.tab.prev" | "panel.tab.next" | "files.preview";
+export type KeyActionName = "chat.switch" | "chat.new" | "chat.prev" | "chat.next" | "sidebar.toggle" | "nav.back" | "nav.forward" | "settings" | "shortcuts" | "zoom.in" | "zoom.out" | "zoom.reset" | "composer.focus" | "composer.file" | "chat.stop" | "chat.history" | "chat.jobs" | "chat.screen" | "chat.latest" | "chat.find" | "chat.outline" | "chat.said.prev" | "chat.said.next" | "composer.recall.older" | "composer.recall.newer" | "chat.archive" | "panel.close" | "panel.tab.close" | "panel.tab.reopen" | "panel.tab.prev" | "panel.tab.next" | "files.preview";
 
 /** Where an action works: anywhere in the app, in a chat, or in a folder of the files. */
 export type KeyGroupName = "global" | "chat" | "files";
@@ -385,8 +385,8 @@ export interface KeymapView {
 	send?: SendKeys;
 }
 
-/** A runtime: Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, GitHub Copilot or CodeBuddy Code. */
-export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "codebuddy";
+/** A runtime: Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, GitHub Copilot, Kiro or CodeBuddy Code. */
+export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "codebuddy";
 
 export interface LoginJob {
 	profile: string;
@@ -666,6 +666,11 @@ export interface Connect {
 	mode: ConnectMode;
 	requireMention: boolean;
 	bind: Bind;
+	/**
+	 * A Comma connect's Workers on a run of their own (`workerBind`, picked as `connect-worker:<id>`), or as
+	 * `bind` says (false, as its Routers always are); absent where its station takes none (core).
+	 */
+	workerBindOn?: boolean;
 	/** A Slack connect's tokens, masked (empty for another kind: a station sends them for clients from before). */
 	slack: SlackTokens;
 	/** A Feishu (Lark) connect's app; absent for another kind. */
@@ -684,6 +689,7 @@ export interface Connect {
 	startsOnAuto?: boolean;
 	/** Whether this station lets the connect be moved to another station of its workspace. */
 	moves?: boolean;
+	hubTransferPending?: boolean;
 	statusText: string;
 	/** online | busy | error | offline */
 	presence: Presence;
@@ -758,6 +764,8 @@ export interface QuotaCredits {
 	hasCredits: boolean;
 	unlimited: boolean;
 	balance?: string;
+	/** Past its included allowance the provider bills further use to a budget the account turned on (Copilot's additional budget). */
+	overage?: boolean;
 }
 
 /** A kind of reset of a subscription's limits, as offered. */
@@ -818,6 +826,11 @@ export interface Quota {
 	windows: QuotaWindow[];
 	detail?: string;
 	checkedAt: number;
+	/**
+	 * Its windows are what Claude Code told as a turn ran (a `claude setup-token` login's, which cannot ask its
+	 * provider), not read from the provider: when they were last seen (`time.seenAt`). None: read from the provider.
+	 */
+	seenAt?: number;
 	/** Its times in words, by field (`createdAt`, `lastActiveAt`, …). */
 	time?: Record<string, Stamp>;
 }
@@ -888,13 +901,15 @@ export interface Profile {
 	home: string;
 	homeExists: boolean;
 	model?: string;
-	/** The models it runs: those named in config.json, then the rest its check found. */
+	/** The models it runs: those named in config.json, then the rest its check found, minus those in `disabledModels`. */
 	models: string[];
 	/**
 	 * Those of its models named in config.json (by hand, or ticked on before every model its check found ran);
 	 * none from a station of before.
 	 */
 	named?: string[];
+	/** Models explicitly disabled on this profile (not run by this profile even when listed by its check). */
+	disabledModels?: string[];
 	/** Models changed by the pending change to those named; None when none is being saved. */
 	modelsSaving?: string[];
 	env: EnvVar[];
@@ -907,10 +922,17 @@ export interface Profile {
 	 * station older than the setting.
 	 */
 	backgroundOnMessage?: boolean;
+	/**
+	 * Whether Claude Code sessions on this profile may publish claude.ai Artifacts (on by default); absent on
+	 * non-Claude profiles or from a station older than the setting.
+	 */
+	claudeArtifacts?: boolean;
 	/** Optional active-session concurrency cap for this profile; None when unlimited or from an older station. */
 	maxConcurrentSessions?: number;
 	/** True while the default new-account protection cap is active; absent otherwise. */
 	newAccountProtection?: boolean;
+	/** Explicit priority for pay-as-you-go API key profiles (smaller integer = higher priority); absent when unset or from an older station. */
+	priority?: number;
 	/**
 	 * An Antigravity CLI subscription's: whether what its CLI leaves out of its quota is asked of Google's API with
 	 * its sign-in, as the CLI would; absent on other profiles and from a station of before the setting.
@@ -927,7 +949,7 @@ export interface Profile {
 	/** The first problem to resolve, with its next step; absent when nothing needs attention. */
 	trouble?: ProfileTrouble;
 	/**
-	 * The kind of account it is listed under: claude (Claude's subscription), chatgpt, grok (SuperGrok), kimi (Kimi Code signed in), opencode (OpenCode Go signed in), cursor (Cursor), devin (Devin), key (the rest). A station's
+	 * The kind of account it is listed under: claude (Claude's subscription), chatgpt, grok (SuperGrok), kimi (Kimi Code signed in), opencode (OpenCode Go signed in), cursor (Cursor), devin (Devin), key (the rest), local (a model server its station starts). A station's
 	 * profiles come by kind, in that order.
 	 */
 	group?: string;
@@ -982,6 +1004,8 @@ export interface Profile {
 	 * only), as its home's managers set it (`profile.put` `input.workspaces`); to a member of a joined one, that one.
 	 */
 	workspaces?: string[];
+	/** Workspaces (home or joined) where this profile is disabled on this station (`profile.put` `input.withheld`). */
+	withheld?: string[];
 	/**
 	 * The chats of the viewer's workspace may run on it (absent: a station of before it, which says so in `workspaces`
 	 * of joined ones only): a copy of another station's serves only the workspaces that station shares it in.
@@ -991,8 +1015,17 @@ export interface Profile {
 	kindText?: string;
 	/** The subscription tier as a name (Pro 200, Max); empty when unknown. */
 	planText?: string;
-	/** Who signing it in goes to: OpenCode, Kimi, Claude, Grok, Cursor, Devin, ChatGPT. */
+	/**
+	 * Who signing it in goes to: OpenCode, Kimi, Claude, Grok, Cursor, Devin, ChatGPT, GitHub (Copilot's), Google, Google
+	 * Colab, Kiro.
+	 */
 	signInProvider?: string;
+	/**
+	 * Its kind of sign-in, which steps' words the app shows for it: claude, chatgpt, grok, cursor, devin, copilot,
+	 * kiro, google, colab, opencode, kimi (empty: no subscription to sign in to; absent from a core of before it, whose app
+	 * tells them by `signInProvider`).
+	 */
+	signInKind?: string;
 	/** Its last check in a line: its detail (without the 可用 a working one starts with), or that it has none yet. */
 	checkLine?: string;
 }
@@ -1602,6 +1635,18 @@ export interface Overview {
 	 * older than it: not offered).
 	 */
 	consoleSignIn?: boolean;
+	/**
+	 * A Claude subscription can be signed in with a token pasted from `claude setup-token`. Absent from a station older
+	 * than it: not offered.
+	 */
+	claudeTokenSignIn?: boolean;
+	/**
+	 * A profile can enable or disable individual models (`profile.put` `disabledModels`). Absent from a station older
+	 * than it: checkboxes stay read-only with an update note.
+	 */
+	profileDisabledModels?: boolean;
+	/** An owned profile can be disabled per workspace (`profile.put` `withheld`), including the station's home workspace. Absent from a station older than it. */
+	profileWithheld?: boolean;
 	/** The station's and its runtimes' versions, and whether newer ones are out (none from a station older than them). */
 	updates?: SoftwareVersion[];
 	/** Its agents' processes, in a line. */
@@ -1654,8 +1699,8 @@ export interface Overview {
 	builtAt?: number;
 }
 
-/** How a workspace's board columns are grouped: by where each chat stands, by its station, or by who is in it. */
-export type BoardGroup = "state" | "station" | "person";
+/** How a workspace's board columns are grouped: by where each chat stands, by its station, by who is in it, or by project. */
+export type BoardGroup = "state" | "station" | "person" | "project";
 
 /**
  * A queued task's file, named by its composer id; its bytes are the device's draft store's where it was added,
@@ -1964,6 +2009,8 @@ export interface PrefsView {
 	 * orange.
 	 */
 	accent?: string;
+	/** Group the profile table by provider on this device unless set to off. */
+	profileProviderGroups?: string;
 	/**
 	 * The app's grounds on this device: `off` (white and greys in no hue, the accent alone coloured), or none for
 	 * grounds in the colour theme's hue.
@@ -1992,6 +2039,8 @@ export interface PrefsView {
 	 * marks the DHT as risky), or none for on.
 	 */
 	dht?: string;
+	/** Workspace IDs hidden from navigation on this device. Set an entry to null to show it again. */
+	hiddenWorkspaces?: Record<string, boolean>;
 	/**
 	 * Workspaces other than the one in view kept linked from this device: `off` (only the workspaces the apps
 	 * show are linked, the others when switched to), or none for on.
@@ -2051,6 +2100,8 @@ export interface PrefsView {
 	 * (JSON: [{station, path, name}]), whoever else browses there.
 	 */
 	driveFavorites?: Record<string, string>;
+	/** Workspace IDs in the order chosen on this device. New memberships follow them. */
+	workspaceOrder?: string[];
 	/**
 	 * Formerly pinned folders the person removed from their shortcuts on this device, by workspace (JSON places).
 	 * This leaves the station's existing pinned folders and access rules unchanged.
@@ -2190,6 +2241,8 @@ export interface PrefsView {
 	traced?: boolean;
 	/** Whether this app build is older than 7 days (`STALE_BUILD_MS`). Absent when fresh or in dev. */
 	staleBuild?: boolean;
+	/** Dismissed the workspace-migrated monoid suggestion card on this still.fail device (does not suppress active cross-brand mixing warnings). */
+	monoidHintDismissed?: boolean;
 	/** The product's name on this app's channel: still.fail or youdid.wtf (monoid or monoid.zone on monoid's cloud). */
 	productName?: string;
 	/**
@@ -2314,10 +2367,15 @@ export interface NoticeShown {
 	 */
 	reassignSession?: string;
 	/**
-	 * The session whose turn failed for the provider or the connection, or that the station stopped asking for a state,
-	 * while this exact notice can try it again (重试: `session.retry`).
+	 * The session whose turn failed for the provider or the connection, is queued at its account concurrency cap, or
+	 * that the station stopped asking for a state, while this exact notice can try it again (Retry: `session.retry`).
 	 */
 	againSession?: string;
+	/**
+	 * The session whose turn failed for a known external limit, context or refusal (`rate_limit`, `blocked`, `denied`,
+	 * `context`), while this exact notice can resume it now (继续: `session.retry`).
+	 */
+	continueSession?: string;
 	/**
 	 * One about a profile: where in `words` (UTF-16 units) what went wrong begins, after its ：: the link to that
 	 * profile's page. Absent otherwise.
@@ -2590,12 +2648,55 @@ export interface VaultAsk {
 	saveTargets?: VaultTarget[];
 }
 
+/** A matched personal item in the connected password manager. */
+export interface PasswordMatch {
+	id: string;
+	name: string;
+	kind: string;
+	/** Custom field names sent to the agent in the approval notice on Allow. */
+	noticeFields?: string[];
+	/** Custom field names exported to the approved command's environment (STILLFAIL_FIELD_*). */
+	envFields?: string[];
+}
+
+/** An agent's request to use an item from a third-party password manager. */
+export interface PasswordAsk {
+	/** Its id (`password.approve`, `password.deny`). */
+	request: string;
+	/** Requested item query (name or URI), if any. */
+	query?: string;
+	/** Requested URI or host, if any. */
+	uri?: string;
+	/** Requested credential kind: token | login | ssh_key. */
+	kind?: string;
+	reason: string;
+	/** Delivery mode: proxy | env | ssh | file. */
+	mode: string;
+	hosts?: string[];
+	howText?: string;
+	command?: string;
+	/** Decided: granted | denied | expired | withdrawn. Absent while waiting. */
+	status?: string;
+	/** Password manager provider name (e.g. bitwarden). */
+	provider?: string;
+	/** Matched item name once granted. */
+	matchedName?: string;
+	/** How it is answered on this device: approve | disconnected | locked | notFound | elsewhere | decided. */
+	answer?: string;
+	/** Best matched item on this device while unlocked. */
+	matchedItem?: PasswordMatch;
+}
+
 /** A site's sign-in asked of the person on a card, as it stands. */
 export interface SignInAsk {
 	/** Its id (`signin.fill`, `signin.self`, `signin.deny`). */
 	id: string;
-	/** The site, its host (github.com): the logins of the password manager asked for are this site's. */
+	/** The site's host (github.com), as on `main`, used by 1Password and system autofill. */
 	site: string;
+	/** The tab's exact secure origin (`https://github.com`, `https://www.example.com:8443`) for Bitwarden sign-in, absent on non-loopback HTTP or older cards. */
+	origin?: string;
+	/** Whether the chat's browser is Farview (absent on older cards is also treated as not offering Bitwarden). */
+	farview?: boolean;
 	reason: string;
 	/** The chat's tab it is signed in on, as a screen of the chat's station (browser:<id>), for the person to open. */
 	screen: string;
@@ -2650,6 +2751,8 @@ export interface MessageCard {
 	 * from before it did (the words say it).
 	 */
 	vaultAsk?: VaultAsk;
+	/** An agent's request for a third-party password manager item (station/src/passwords/): drawn in place of the post's words, answered with `password.approve` / `password.deny`. */
+	passwordAsk?: PasswordAsk;
 	/**
 	 * An agent's ask to sign in to a site (station/src/vault/signin.ts): drawn in place of the post's words, answered
 	 * with `signin.fill` (from this device's password manager), `signin.self`, `signin.deny` (the chat's station).

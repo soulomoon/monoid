@@ -1,0 +1,219 @@
+import "base_codec"
+import "host_runtime"
+import "proc"
+import "station_common"
+import "station_sys"
+
+// The repositories a move carries (station/src/move/repos.ts), as the station taking them answers `move.repo.*`: a
+// clone of the remote in the repository cache (`<data>/repos`; one there already is taken), what no remote has of it
+// fetched from a bundle sent along, and on a move back the clone removed where the move made it, never one that was
+// there before (`<data>/move/repos.json`, Node's `Made`: by remote, its directory and whether the move made it).
+
+// How shared clones are made (ops/repo-branches.ts `SHARED_REPO_CLONE_CONFIG_ARGS`).
+let SHARED_CLONE_ARGS : Array[String] = ["--config", "maintenance.auto=false", "--config", "gc.auto=0", "--config", "gc.autoDetach=false", "--config", "repack.writeBitmaps=false"]
+// How long a clone or a fetch may take here (repos.ts CLONE_WAIT_MS: the asker waits as long).
+let REPO_GIT_MS : Int = 3600000
+
+// Writes of `repos.json`, one at a time (the peers' threads and the clones under way).
+let MOVE_REPOS_LOCK : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+pub fn move_repos_dir(data : String) -> String { data + "/repos" }
+
+// `git` in `dir` as the station runs it (no prompt; the environment's repository left out), its output, or what it
+// said as it failed.
+pub fn repo_git(w : World, dir : String, args : Array[String], ms : Int = 60000) -> Result[String, String] {
+  let argv = ["env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_COMMON_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_TERMINAL_PROMPT=0", "git", "-C", dir]
+  for a in args { argv.push(a) }
+  let out : Array[Bytes] = []
+  let err : Array[Bytes] = []
+  let started = clock_monotonic_us() / 1000L
+  let code : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+  let ran = host_runtime::with_child(w, argv, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
+    let mut out_done = false
+    let mut err_done = false
+    while !(out_done && err_done) {
+      if clock_monotonic_us() / 1000L - started > ms.to_int64() { return Err("git took too long") }
+      if !err_done {
+        match proc::child_read_stderr_timeout(w, child, 65536, 0)? { Data(c) => err.push(c); Timeout => (); Eof => err_done = true }
+      }
+      if !out_done {
+        match proc::child_read_stdout_timeout(w, child, 65536, 100)? { Data(c) => out.push(c); Timeout => (); Eof => out_done = true }
+      }
+    }
+    match proc::child_wait(w, child)? {
+      Exited(c) => { let m = code.lock(); m.set("code", c); code.unlock() }
+      _ => { let m = code.lock(); m.set("code", -1); code.unlock() }
+    }
+    Ok(())
+  })
+  let said = station_common::bytes_concat_all(err).to_string()
+  match ran { Err(e) => return Err(if said.trim() != "" { said.trim() } else { e }); Ok(_) => () }
+  let m = code.lock()
+  let c = m.get("code").unwrap_or(-1)
+  code.unlock()
+  if c != 0 { return Err(if said.trim() != "" { said.trim() } else { "git exited " + c.to_string() }) }
+  Ok(station_common::bytes_concat_all(out).to_string())
+}
+
+// The clone here of remote `url` (None: none), as the cache's clones say their `origin`.
+pub fn repo_clone_of(w : World, data : String, url : String) -> Option[String] {
+  let names = station_sys::read_dir(move_repos_dir(data)).unwrap_or([])
+  let sorted = names.copy()
+  sorted.sort()
+  for name in sorted {
+    if name.starts_with(".") { continue }
+    let dir = move_repos_dir(data) + "/" + name
+    match repo_git(w, dir, ["remote", "get-url", "origin"]) { Ok(o) if o.trim() == url => return Some(dir); _ => () }
+  }
+  None
+}
+
+// `move.repo.have`: of the remotes asked (500 at most), whether a clone of each is here.
+pub fn move_repo_have(w : World, data : String, request : base_codec::Json) -> base_codec::Json {
+  let have : Array[(String, base_codec::Json)] = []
+  let urls = json_strings(jget(request, "urls"))
+  for i in 0..<urls.length() {
+    if i >= 500 { break }
+    have.push((urls[i], base_codec::json_bool(repo_clone_of(w, data, urls[i]).is_some())))
+  }
+  base_codec::json_obj([("have", base_codec::json_obj(have))])
+}
+
+fn repos_made_path(data : String) -> String { data + "/move/repos.json" }
+
+fn repos_made(w : World, data : String) -> Array[(String, base_codec::Json)] {
+  match read_json(w, repos_made_path(data)) { Ok(Obj(fs)) => fs; _ => [] }
+}
+
+fn repos_made_change(w : World, data : String, change : (Array[(String, base_codec::Json)]) -> Unit) -> Result[Unit, String] {
+  let _ = MOVE_REPOS_LOCK.lock()
+  let r = repos_made_write(w, data, change)
+  MOVE_REPOS_LOCK.unlock()
+  r
+}
+
+// (under MOVE_REPOS_LOCK)
+fn repos_made_write(w : World, data : String, change : (Array[(String, base_codec::Json)]) -> Unit) -> Result[Unit, String] {
+  let made = repos_made(w, data)
+  change(made)
+  let _ = station_sys::mkdir_p(data + "/move")
+  if station_sys::write_file_atomic(repos_made_path(data), base_codec::json_stringify(base_codec::json_obj(made)).to_bytes(), mode=420) { Ok(()) } else { Err("cannot keep the clones a move made") }
+}
+
+// Whether the move made the clone of `url` here (`move.repo.make` answers it of one there already).
+pub fn repo_made_here(w : World, data : String, url : String) -> Bool {
+  match base_codec::json_obj_get(repos_made(w, data), url) { Some(m) => base_codec::json_get(m, "made") is Some(Bool(true)); None => false }
+}
+
+// A clone of `url` made in the cache, named after `named` (another name where that one is taken), kept as made here.
+pub fn move_repo_clone(w : World, data : String, url : String, named : String) -> Result[Unit, String] {
+  let sb = StringBuilder::new()
+  for i in 0..<named.length() {
+    let c = named.code_unit_at(i)
+    let keep = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+    sb.write_string(if keep { named.slice(i, i + 1) } else { "-" })
+  }
+  let base = if sb.to_string() == "" { "repo" } else { sb.to_string() }
+  let repos = move_repos_dir(data)
+  let _ = station_sys::mkdir_p(repos)
+  let temp = ".cloning-" + random_hex(4)
+  let args = ["clone", "-q"]
+  for a in SHARED_CLONE_ARGS { args.push(a) }
+  args.push("--")
+  args.push(url)
+  args.push(temp)
+  let cloned = repo_git(w, repos, args, ms=REPO_GIT_MS)
+  match cloned { Err(e) => { repo_remove_tree(repos + "/" + temp); return Err(e) }; Ok(_) => () }
+  // (its name chosen, put there and kept as made in one hold: two clones made at once never take one name)
+  let _ = MOVE_REPOS_LOCK.lock()
+  let mut name = base
+  let mut n = 2
+  while station_sys::lstat_raw(repos + "/" + name).is_some() {
+    name = base + "-" + n.to_string()
+    n = n + 1
+  }
+  let placed = station_sys::rename(repos + "/" + temp, repos + "/" + name)
+  let kept = if placed {
+    repos_made_write(w, data, fn(made : Array[(String, base_codec::Json)]) -> Unit {
+      base_codec::json_obj_set(made, url, base_codec::json_obj([("dir", base_codec::json_str(repos + "/" + name)), ("made", base_codec::json_bool(true))]))
+    })
+  } else { Err("the clone of " + url + " could not be put in place") }
+  MOVE_REPOS_LOCK.unlock()
+  repo_remove_tree(repos + "/" + temp)
+  kept
+}
+
+// A clone refused for want of a login, in words that say what to do (None: another failure).
+pub fn clone_login(error : String, url : String, station : String, lang : Words) -> Option[String] {
+  let e = station_common::ascii_lower(error)
+  let mut login = false
+  for s in ["authentication failed", "could not read username", "terminal prompts disabled", "permission denied (publickey", "repository not found", "access denied"] {
+    if e.contains(s) { login = true }
+  }
+  if !login { return None }
+  Some(lang.tr("station.move.why.cloneLogin", [("station", station), ("url", url), ("host", url_host(url))]))
+}
+
+// The host a remote names (`scheme://[user@]host...`, `user@host:path`), else the remote itself.
+fn url_host(url : String) -> String {
+  let scheme = url.index_of("://")
+  if scheme > 0 {
+    let mut rest = url.slice(scheme + 3, url.length())
+    let slash = rest.index_of("/")
+    let at = rest.index_of("@")
+    if at >= 0 && (slash < 0 || at < slash) { rest = rest.slice(at + 1, rest.length()) }
+    let mut end = rest.length()
+    for i in 0..<rest.length() {
+      let c = rest.code_unit_at(i)
+      if c == 47 || c == 58 { end = i; break }
+    }
+    if end > 0 { return rest.slice(0, end) }
+    return url
+  }
+  let at = url.index_of("@")
+  let colon = url.index_of(":")
+  if at > 0 && colon > at + 1 { return url.slice(at + 1, colon) }
+  url
+}
+
+// How a clone there failed, as `move.repo.made` tells it: in this station's words where it has them.
+pub fn clone_failed(error : String, url : String, station : String, lang : Words) -> (String, Bool) {
+  match clone_login(error, url, station, lang) {
+    Some(said) => (said, true)
+    None => {
+      let lines = error.split("\n")
+      let mut last = error
+      for l in lines { if l != "" { last = l } }
+      ("the clone of " + url + " failed there: " + last, false)
+    }
+  }
+}
+
+// What a bundle sent along has of the clone of `url` fetched into it (heads and tags as they are there).
+pub fn move_repo_fetch(w : World, dir : String, bundle : String) -> Result[base_codec::Json, String] {
+  let r = repo_git(w, dir, ["fetch", "-q", "--update-head-ok", bundle, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], ms=REPO_GIT_MS)
+  let _ = station_sys::unlink(bundle)
+  let _ = r?
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+fn repo_remove_tree(dir : String) -> Unit {
+  match station_sys::lstat_raw(dir) {
+    Some(st) if st.starts_with("dir|") => {
+      for name in station_sys::read_dir(dir).unwrap_or([]) { repo_remove_tree(dir + "/" + name) }
+      let _ = station_sys::rmdir(dir)
+    }
+    Some(_) => { let _ = station_sys::unlink(dir) }
+    None => ()
+  }
+}
+
+// `move.repo.drop`: the clone of `url` removed where a move made it here, and no longer kept as made.
+pub fn move_repo_drop(w : World, data : String, url : String) -> Result[base_codec::Json, String] {
+  match base_codec::json_obj_get(repos_made(w, data), url) {
+    Some(m) if base_codec::json_get(m, "made") is Some(Bool(true)) => repo_remove_tree(jstr(m, "dir"))
+    _ => ()
+  }
+  repos_made_change(w, data, fn(made : Array[(String, base_codec::Json)]) -> Unit { let _ = obj_without(made, url) })?
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}

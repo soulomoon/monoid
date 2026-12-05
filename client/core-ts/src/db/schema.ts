@@ -225,6 +225,7 @@ export const overviewPartOf = (j: string) => `json_object(
   'running', ${j} -> '$.counts.running',
   'interrupted', ${j} -> '$.interrupted',
   'features', ${j} -> '$.features',
+  'move', ${j} -> '$.move',
   'slackUsers', CASE WHEN json_type(${j}, '$.slackUsers') = 'array'
     THEN json((SELECT json_group_array(u.value ORDER BY u.key) FROM json_each(${j}, '$.slackUsers') AS u WHERE u.type = 'text'))
     ELSE json_array() END,
@@ -253,19 +254,19 @@ export const overviewRowOf = (j: string) => `CASE WHEN json_type(${j}) = 'object
 
 /// What a chat's page reads of its station's overview, the JSON `j` (views.ts #chatOverview: its agents' connects,
 /// `#peopleOf`, `#shown`, `#whereIn`, `#sentElsewhere`, its station's update and context, the `beta` features it runs:
-/// `canTerminal`), as SQL: its `connects`, `disk`, `slackUsers`, `updates`, `feedback`, `context` and `features`, each
-/// as the overview has it, one absent left out; NULL
+/// `canTerminal`), as SQL: its `connects`, `disk`, `slackUsers`, `updates`, `feedback`, `context`, `features`, `move`
+/// and `continueFailed`, each as the overview has it, one absent left out; NULL
 /// where the overview is not an object. Kept apart from the list's part and the row's (`station_part.chat`): a chat's
 /// first answer read the whole overview of its station (25-27 KB of the real-size workspace's). Its agents' accounts
 /// are not in it: each agent's own profile is read alone (overviewProfilesOf).
 export const overviewChatOf = (j: string) => `CASE WHEN json_type(${j}) = 'object'
     THEN json((SELECT json_group_object(o.key, ${j} -> o.fullkey) FROM json_each(${j}) AS o
-      WHERE o.key IN ('connects', 'disk', 'slackUsers', 'updates', 'feedback', 'context', 'features', 'move')))
+      WHERE o.key IN ('connects', 'disk', 'slackUsers', 'updates', 'feedback', 'context', 'features', 'move', 'continueFailed')))
     END`;
 
 /// The fields of an overview a chat's page reads (overviewChatOf), for where it is made of an overview in the core (one
 /// shown with what is being done to it here: data.ts overviewChat).
-export const OVERVIEW_CHAT = ["connects", "disk", "slackUsers", "updates", "feedback", "context", "features", "move"] as const;
+export const OVERVIEW_CHAT = ["connects", "disk", "slackUsers", "updates", "feedback", "context", "features", "move", "continueFailed"] as const;
 
 /// An overview's profiles (the JSON `j`), each whole, by its id, as SQL: what a chat's agent reads of the one it runs
 /// on, read by its key (account.ts overviewProfile: `profiles -> '$."<id>"'`, SQLite taking that one of them), never
@@ -338,6 +339,13 @@ export const overviewSettingsOf = (j: string) => `CASE WHEN json_type(${j}) = 'o
 /// core (one shown with what is being done to it here: data.ts overviewSettings).
 export const OVERVIEW_SETTINGS = ["automaticDecisions", "archiving"] as const;
 
+/// A station's active cloud origin (`mesh.origin` when `mesh.state` is not `removed`), kept in a column of its own
+/// (`station_part.origin`) so `lockView` can detect monoid-migrated stations without reading whole overviews or
+/// invalidating on chat/count ticks.
+export const overviewOriginOf = (j: string) => `CASE WHEN json_type(${j}, '$.mesh.origin') = 'text' AND coalesce(${j} ->> '$.mesh.state', '') <> 'removed'
+    THEN ${j} -> '$.mesh.origin'
+    END`;
+
 /// Small, frequently changing columns of an overview's part kept in `station_part`.
 export const HOT_PART_COLUMNS: [string, (j: string) => string][] = [
   ["part", overviewPartOf],
@@ -347,6 +355,7 @@ export const HOT_PART_COLUMNS: [string, (j: string) => string][] = [
   ["software", overviewSoftwareOf],
   ["connects", overviewConnectsOf],
   ["settings", overviewSettingsOf],
+  ["origin", overviewOriginOf],
 ];
 /// Large, cold profile columns kept apart in `station_part_profiles` so high-frequency `part`/`row`/`chat` updates
 /// never rewrite 100–200 KB of unchanged profile overflow pages.
@@ -355,7 +364,7 @@ export const PROFILE_PART_COLUMNS: [string, (j: string) => string][] = [
   ["profiled", overviewProfiledOf],
 ];
 /// Each column of an overview's part (`station_part` and `station_part_profiles`) and how SQLite makes it of the overview's JSON.
-export const PART_COLUMNS: [string, (j: string) => string][] = [["part", overviewPartOf], ["row", overviewRowOf], ["chat", overviewChatOf], ["formerly", overviewFormerlyOf], ["profiles", overviewProfilesOf], ["profiled", overviewProfiledOf], ["software", overviewSoftwareOf], ["connects", overviewConnectsOf], ["settings", overviewSettingsOf]];
+export const PART_COLUMNS: [string, (j: string) => string][] = [["part", overviewPartOf], ["row", overviewRowOf], ["chat", overviewChatOf], ["formerly", overviewFormerlyOf], ["profiles", overviewProfilesOf], ["profiled", overviewProfiledOf], ["software", overviewSoftwareOf], ["connects", overviewConnectsOf], ["settings", overviewSettingsOf], ["origin", overviewOriginOf]];
 export const PROFILE_PART_SET = new Set(PROFILE_PART_COLUMNS.map(([c]) => c));
 export const partTableOf = (column: string): "station_part" | "station_part_profiles" => (PROFILE_PART_SET.has(column) ? "station_part_profiles" : "station_part");
 /// The revision of a column of the part (`<column>_rev`), beside it: raised by the triggers as its text changes, so that
@@ -625,6 +634,14 @@ const chatTriggers = (): [string, string][] => [
 /// whose JSON was read here (`state`), the bytes of that JSON. Zero where nothing was to be derived.
 export type ChatColumnsMade = { rows: number; read: number; bytes: number };
 
+/// The columns ensureChatColumns makes `chat_session` and `chat_thread` cover (the first schema made them of their keys
+/// alone): of `chat_session` those `named` and `namedMany` read of a chat found by its session; of `chat_thread` those
+/// `thread` and `overlaid` read of one found by its thread (else `chat_named_id`, covering them too, is walked instead,
+/// of the station's rows).
+const SESSION_COVERS = ["archived", "id", "ord", "title", "thread", "mine", "archived_mark"];
+const THREAD_COVERS = ["archived", "ord", "id"];
+const covers = (sql: string | undefined, columns: string[]): boolean => sql !== undefined && columns.every((c) => new RegExp(`[(,]\\s*${c}\\s*[,)]`).test(sql));
+
 /// The columns of a chat's record that only this core can say (`state`, `watched`: through Derive) or that SQLite
 /// makes of its JSON (CHAT_COLUMNS), each row marked with the derivation it was made by (`made`, CHAT_MADE), and the
 /// chats each session takes part in (`chat_agent`). This core's writer puts them with every record (account.ts
@@ -642,7 +659,8 @@ export function ensureChatColumns(sql: Sql, derive: (agents: unknown) => { state
   const recentSql = snap.indexes.get("chat_recent");
   const archiveSql = snap.indexes.get("chat_archive");
   const unmadeSql = snap.indexes.get("chat_unmade");
-  const requiredIndexes = ["chat_project", "chat_archived_at", "chat_marks", "chat_client", "chat_agent_row", "chat_tag_window", "chat_tag_station", "chat_tag_row"];
+  const sessionSql = snap.indexes.get("chat_session");
+  const requiredIndexes = ["chat_named_id", "chat_project", "chat_unread", "chat_archived_at", "chat_marks", "chat_client", "chat_agent_row", "chat_tag_window", "chat_tag_unread", "chat_tag_station", "chat_tag_row"];
   const legacyIndexes = ["chat_made", "chat_marked", "chat_running", "chat_desk"];
   const triggers = chatTriggers();
   if (
@@ -659,6 +677,8 @@ export function ensureChatColumns(sql: Sql, derive: (agents: unknown) => { state
     /\bstation\b/.test(archiveSql) &&
     unmadeSql !== undefined &&
     unmadeSql.includes(`(${CHAT_MADE}, ${CHAT_MADE_ALT})`) &&
+    covers(sessionSql, SESSION_COVERS) &&
+    covers(snap.indexes.get("chat_thread"), THREAD_COVERS) &&
     requiredIndexes.every((name) => snap.indexes.has(name)) &&
     legacyIndexes.every((name) => !snap.indexes.has(name)) &&
     triggers.every(([name, statement]) => {
@@ -715,9 +735,19 @@ export function ensureChatColumns(sql: Sql, derive: (agents: unknown) => { state
     const unmadeWas = sql.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chat_unmade'");
     if (unmadeWas.length > 0 && !String(unmadeWas[0]![0]).includes(`(${CHAT_MADE}, ${CHAT_MADE_ALT})`)) sql.exec("DROP INDEX chat_unmade");
     sql.exec("DROP INDEX IF EXISTS chat_made");
+    // (`chat_session` as the first schema made it, of (station, session) alone, and the primary key, of (station,
+    // archived, id) alone: a link's chat found by either (chat-reads.ts `named`, `namedMany`) read the table's row for
+    // its title, at the end of a row whose JSON goes on in overflow pages: 52–113 ms of a chat that leads hundreds opened
+    // on a phone, 2026-11-29. Made again covering what those reads name, and `chat_named_id` beside the primary key;
+    // `chat_thread` made again covering what reads by a thread name, so that they are not walked of `chat_named_id`)
+    const sessionWas = sql.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chat_session'");
+    if (sessionWas.length > 0 && !covers(String(sessionWas[0]![0]), SESSION_COVERS)) sql.exec("DROP INDEX chat_session");
+    const threadWas = sql.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chat_thread'");
+    if (threadWas.length > 0 && !covers(String(threadWas[0]![0]), THREAD_COVERS)) sql.exec("DROP INDEX chat_thread");
     sql.exec(`
       CREATE INDEX IF NOT EXISTS chat_recent ON chat (archived, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session) WHERE archived = 0;
       CREATE INDEX IF NOT EXISTS chat_project ON chat (archived, project, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session) WHERE archived = 0;
+      CREATE INDEX IF NOT EXISTS chat_unread ON chat (archived, unread, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session, project) WHERE archived = 0 AND unread = 1;
       CREATE INDEX IF NOT EXISTS chat_unmade ON chat (made) WHERE ${unmade};
       CREATE INDEX IF NOT EXISTS chat_archived_at ON chat (station, archived, archived_mark, archived_at DESC, thread, session) WHERE archived_mark = 1;
       CREATE INDEX IF NOT EXISTS chat_archive ON chat (archived, archived_mark, coalesce(archived_at, 0) DESC, station, ord, id, thread, session) WHERE archived = 1 AND archived_mark = 1;
@@ -726,6 +756,9 @@ export function ensureChatColumns(sql: Sql, derive: (agents: unknown) => { state
       DROP INDEX IF EXISTS chat_marked;
       DROP INDEX IF EXISTS chat_running;
       DROP INDEX IF EXISTS chat_desk;
+      CREATE INDEX IF NOT EXISTS chat_session ON chat (station, session, archived, id, ord, title, thread, mine, archived_mark);
+      CREATE INDEX IF NOT EXISTS chat_named_id ON chat (station, archived, id, ord, title, thread, mine, archived_mark);
+      CREATE INDEX IF NOT EXISTS chat_thread ON chat (station, thread, archived, ord, id) WHERE thread IS NOT NULL;
       CREATE INDEX IF NOT EXISTS chat_client ON chat (station, client_key) WHERE client_key IS NOT NULL;
       CREATE TABLE IF NOT EXISTS chat_agent (station TEXT NOT NULL, session TEXT NOT NULL, archived INTEGER NOT NULL, id TEXT NOT NULL, PRIMARY KEY (station, session, archived, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS chat_agent_row ON chat_agent (station, archived, id);
@@ -737,6 +770,7 @@ export function ensureChatColumns(sql: Sql, derive: (agents: unknown) => { state
         PRIMARY KEY (tag, archived, station, id)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS chat_tag_window ON chat_tag (archived, tag, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session, project) WHERE archived = 0;
+      CREATE INDEX IF NOT EXISTS chat_tag_unread ON chat_tag (archived, unread, tag, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session, project) WHERE archived = 0 AND unread = 1;
       CREATE INDEX IF NOT EXISTS chat_tag_station ON chat_tag (station, archived, tag, hidden, led, mine, watched, thread, session, project, state, pinned_at, last_active, tone, asks, unread) WHERE archived = 0;
       CREATE INDEX IF NOT EXISTS chat_tag_row ON chat_tag (station, archived, id);
     `);
@@ -800,6 +834,55 @@ export function ensureLetters(sql: Sql, snapshot?: SchemaSnapshot): void {
   sql.exec("CREATE TABLE IF NOT EXISTS letter (station TEXT NOT NULL, thread INTEGER NOT NULL, n INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (station, thread, n)) WITHOUT ROWID");
 }
 
+/// The numbers a log holds (a thread's entries and letters, a session's transcript), apart from its items: each item's
+/// JSON, kilobytes, is kept in the row beside its number (WITHOUT ROWID), so a log's numbers, span or count read by the
+/// primary key read every leaf page of it (a chat's letters four rows a page): a busy station's burst of letters read a
+/// thousand pages of each chat it named to say whether the chat was behind (`event.letters` 2.7 s of a phone's
+/// `chat.open`, `put.letter` 41 ms of it, 2026-12-04). These indexes hold the numbers alone (a page holds some 150
+/// chats' worth), so those reads are of them only (`logs.ts` `logNumbers`, `logSpan`, `logCount`). Built synchronously
+/// on open when a table is empty, and deferred to a one-time background step after first views (`Data.#ensureLogNumbers`)
+/// for non-empty upgrading tables while queries fall back to each table's primary key.
+export const LOG_NUMBERS: readonly (readonly [string, string])[] = [
+  ["entry_n", "CREATE INDEX IF NOT EXISTS entry_n ON entry (station, thread, n)"],
+  ["letter_n", "CREATE INDEX IF NOT EXISTS letter_n ON letter (station, thread, n)"],
+  ["transcript_n", "CREATE INDEX IF NOT EXISTS transcript_n ON transcript (station, session, i)"],
+];
+
+const LOG_NUMBER_TABLES: Readonly<Record<string, string>> = {
+  entry_n: "entry",
+  letter_n: "letter",
+  transcript_n: "transcript",
+};
+
+export function ensureLogNumbers(sql: Sql, snapshot?: SchemaSnapshot): void {
+  const has = (name: string) => snapshot ? snapshot.indexes.has(name) : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", [name]).length > 0;
+  for (const [name, statement] of LOG_NUMBERS) if (!has(name)) sql.exec(statement);
+}
+
+/// On open, create missing `LOG_NUMBERS` indexes synchronously only for empty tables (< 1 ms); return missing index
+/// names whose tables already hold rows so `Data.#ensureLogNumbers` builds them in the background after the first views
+/// (queries fall back to each table's primary key until its covering index lands).
+export function ensureLogNumbersOnOpen(sql: Sql, snapshot?: SchemaSnapshot): string[] {
+  const has = (name: string) => snapshot ? snapshot.indexes.has(name) : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", [name]).length > 0;
+  const deferred: string[] = [];
+  for (const [name, statement] of LOG_NUMBERS) {
+    if (has(name)) continue;
+    const table = LOG_NUMBER_TABLES[name]!;
+    if (sql.all(`SELECT 1 FROM ${table} WHERE station >= '' LIMIT 1`).length === 0) {
+      sql.exec(statement);
+    } else {
+      deferred.push(name);
+    }
+  }
+  return deferred;
+}
+
+/// Creates one `LOG_NUMBERS` index by name (background upgrade step after cold open).
+export function ensureLogNumberIndex(sql: Sql, name: string): void {
+  const entry = LOG_NUMBERS.find(([n]) => n === name);
+  if (entry) sql.exec(entry[1]);
+}
+
 /// Where a station said a chat of its went (`moved`: station/src/replica/handover.ts, its `409 moved`, `GET /moved`,
 /// `chat-moved`): by the station it left (`station`, its address) and the chat's session, the station it is on now (its
 /// address), its thread on the one it left (`thread`) and there (`there`); `came`, said by the one it went to (its row's
@@ -849,7 +932,7 @@ export function ensureSharedSidecar(sql: Sql, snapshot?: SchemaSnapshot): void {
 }
 
 /// What is kept of each log (a thread's entries, `entry`; an agent's transcript, `transcript`) as the device holds
-/// within its room (data.ts KEPT): when its chat was last opened here, and whether its items were let go for room.
+/// within its room (data.ts TRANSCRIPTS_KEPT_DESKTOP, TRANSCRIPTS_KEPT_PHONE): when its chat was last opened here, and whether its items were let go for room.
 /// Made where missing at every open, as `said`.
 export function ensureKept(sql: Sql, snapshot?: SchemaSnapshot): void {
   const has = snapshot ? snapshot.tables.has("log_use") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'log_use'").length > 0;
@@ -974,17 +1057,50 @@ export function ensureMdKept(sql: Sql): void {
 /// open, as `said`; answers whether it was made now (to be filled from the transcripts held).
 export function ensureSlackSaid(sql: Sql, snapshot?: SchemaSnapshot): boolean {
   const had = snapshot ? snapshot.tables.has("slack_said") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'slack_said'").length > 0;
-  if (had && sql.all("PRAGMA table_info(slack_said)").some((c) => c[1] === "refused")) return false;
+  const cols = had ? new Set(sql.all("PRAGMA table_info(slack_said)").map((c) => String(c[1]))) : null;
+  if (cols !== null && cols.has("refused") && cols.has("agent_identity")) return false;
+  // Upgrading an existing table that only lacks `agent_identity`: backfill outgoing rows in one atomic SQL statement
+  // via primary-key lookup on `transcript(station, session, i)` instead of scanning and JSON-parsing the entire
+  // `transcript` table (which can hold 256 MB–1 GB of unrelated tool outputs and blocked cold start for 10+ s).
+  // Incoming rows (`out = 0`) never carry `agent_identity`, and `slack_who` is unaffected.
+  if (cols !== null && cols.has("refused") && !cols.has("agent_identity")) {
+    sql.exec("BEGIN IMMEDIATE");
+    try {
+      sql.exec("ALTER TABLE slack_said ADD COLUMN agent_identity TEXT");
+      sql.exec(`UPDATE slack_said
+        SET agent_identity = (
+          SELECT CASE WHEN json_valid(t.json)
+            THEN CASE WHEN json_type(t.json, '$.agentIdentity') = 'object' THEN json_extract(t.json, '$.agentIdentity') END
+          END
+          FROM transcript AS t
+          WHERE t.station = slack_said.station
+            AND t.session = slack_said.session
+            AND t.i = slack_said.i
+        )
+        WHERE rowid > 0 AND out = 1 AND agent_identity IS NULL`);
+      sql.exec("COMMIT");
+    } catch (e) {
+      try {
+        sql.exec("ROLLBACK");
+      } catch {
+        // Rolled back already.
+      }
+      throw e;
+    }
+    return false;
+  }
   sql.exec(`CREATE TABLE IF NOT EXISTS slack_said (
     station TEXT NOT NULL, session TEXT NOT NULL, i INTEGER NOT NULL, k INTEGER NOT NULL, out INTEGER NOT NULL, call TEXT,
     user TEXT, who TEXT, at INTEGER NOT NULL, dest TEXT NOT NULL, text TEXT NOT NULL, failed INTEGER NOT NULL DEFAULT 0,
-    refused INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (station, session, i, k)
+    refused INTEGER NOT NULL DEFAULT 0, agent_identity TEXT, PRIMARY KEY (station, session, i, k)
   )`);
   // `refused`: the tool itself refused the call (its result an error, not Slack's answer), so nothing left the station.
-  // Added after the table was: then it is filled again, so that what was kept as failed says which it was.
-  const added = had && !sql.all("PRAGMA table_info(slack_said)").some((c) => c[1] === "refused");
-  if (added) sql.exec("ALTER TABLE slack_said ADD COLUMN refused INTEGER NOT NULL DEFAULT 0");
-  return !had || added;
+  // `agent_identity`: the model/effort/runtime of the running agent process when it sent an external post.
+  const addedRefused = cols !== null && !cols.has("refused");
+  if (addedRefused) sql.exec("ALTER TABLE slack_said ADD COLUMN refused INTEGER NOT NULL DEFAULT 0");
+  const addedIdentity = cols !== null && !cols.has("agent_identity");
+  if (addedIdentity) sql.exec("ALTER TABLE slack_said ADD COLUMN agent_identity TEXT");
+  return !had || addedRefused;
 }
 
 /// The Slack people a station's agents heard from (`slack_said`'s rows heard with a name), one row a person by their
@@ -1124,6 +1240,9 @@ export function migrate(sql: Sql): boolean {
       throw e;
     }
     version++;
+  }
+  if (sql.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'pending_station'").length === 0) {
+    sql.exec("CREATE INDEX IF NOT EXISTS pending_station ON pending (station, key)");
   }
   return true;
 }

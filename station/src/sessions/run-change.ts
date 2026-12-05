@@ -33,7 +33,7 @@ export function runChangeWords(change: RunChange, lang: Lang): string {
       case "runtime":
         return runtimeLabel(runtimeKind(r.runtime) ?? "claude");
       case "model":
-        return r.model === null ? tr(lang, "station.notice.runDefaultModel") : modelName(r.model);
+        return r.model === null ? tr(lang, "station.notice.runDefaultModel") : modelName(r.model, lang);
       case "effort":
         return r.effort ?? tr(lang, "station.notice.runDefaultEffort");
       case "fast":

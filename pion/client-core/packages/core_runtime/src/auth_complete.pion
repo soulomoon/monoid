@@ -1,0 +1,491 @@
+// `auth.complete`: the Cloud-verified OAuth code exchange and the staged, `login_gen`-fenced install
+// of the signed-in account.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+import "sync"
+import "views"
+
+/// Finalize a Cloud-verified OAuth token exchange (`POST <origin>/v1/auth/token`) with strict
+/// transactional ordering and unified `login_gen` fencing:
+/// 1. Stage candidate `account-<sanitized_sub>.db` (open + migrate) + async host pending purges
+///    BEFORE writing `accounts` (if DB open/migrate fails, 0 bytes written to `accounts`!).
+/// 2. Under the per-session coordinator mutex (and process-lifetime `<dir>/.core.lock`), re-verify
+///    `sess.login_gen` and `db_account_sub` compatibility BEFORE persisting `accounts` CAS (if raced
+///    or write fails, close staged DB and keep read gate CLOSED!).
+/// 3. After disk write succeeds: increment `login_gen`/`session_gen`/`bearer_gen`, atomically
+///    install ALL runtime holders (`sess.db`, `sess.core.db`, `sess.cloud`, `auth_store`, `viewer`,
+///    `unauthenticated = false`), and ONLY AS THE FINAL STEP emit `sess.core.auth.bump_all()`!
+fn finish_verified_auth_complete_k(
+  sess : RuntimeSession,
+  id : Int64,
+  req_login_gen : Int64,
+  req_origin : String,
+  new_stored : views::StoredAccount,
+  session_id : String,
+  return_to : String,
+  done : () -> Unit,
+  answer_null : Bool = false,
+  answer_account : Bool = false,
+) -> Unit {
+  if sess.login_gen != req_login_gen {
+    emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+    done()
+    return
+  }
+  match sess.core.db_account_sub {
+    Some(existing) => if existing != new_stored.sub {
+      add_signed_in_account_k(sess, id, existing, req_origin, new_stored, session_id, return_to, done, answer_null=answer_null, answer_account=answer_account)
+      return
+    }
+    None => ()
+  }
+  // Step 1: Stage fallible DB open/migration + async host purge reads BEFORE touching disk `accounts`!
+  runtime_stage_account_db_k(sess, new_stored.sub, fn(stage_res : Result[Option[StagedAccountDb], String]) -> Unit {
+    let staged_opt = match stage_res {
+      Err(msg) => {
+        let err_code = if msg.starts_with("account_sub_mismatch") { "account_sub_mismatch" } else { "sql_error" }
+        emit_call_err(id, err_code, msg)
+        done()
+        return
+      }
+      Ok(s) => s
+    }
+    if sess.login_gen != req_login_gen {
+      release_staged_db(sess, staged_opt)
+      emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+      done()
+      return
+    }
+    match sess.core.db_account_sub {
+      Some(existing) => if existing != new_stored.sub {
+        release_staged_db(sess, staged_opt)
+        emit_call_err(id, "account_sub_mismatch", "account_sub_mismatch: expected " + existing + ", got " + new_stored.sub)
+        done()
+        return
+      }
+      None => ()
+    }
+    // (signed out of while it was staged: made anew before anything is written of the sign-in; nothing written where
+    // that cannot be done)
+    let staged_opt = match staged_opt {
+      Some(st) => match restage_if_stale(sess, st) {
+        Ok(fresh) => Some(fresh)
+        Err(e) => {
+          emit_call_err(id, "sql_error", e)
+          done()
+          return
+        }
+      }
+      None => None
+    }
+    // Step 2: Under single-owner `refresh_coord` lock, verify `login_gen` & `db_account_sub` and
+    // atomically commit `[new_stored, ...others]` to `<dir>/accounts` (handling `-1` vs `-2` cleanly
+    // so memory and visible disk stay 100% consistent!).
+    let prev_accounts_snap : Array[Option[sync::HostStorageRead]] = [None]
+    sess.refresh_coord.upsert_account_cas_k(
+      fn(rk : (sync::HostStorageRead) -> Unit) -> Unit {
+        let rd = read_accounts_file_state(sess.dir)
+        prev_accounts_snap[0] = Some(rd)
+        match rd {
+          sync::HostStorageRead::Found(j) => rk(sync::HostStorageRead::Found(filter_rejected_tuples_from_doc(sess.rejected_tuples_in_memory, j, exempt_sub=new_stored.sub)))
+          other => rk(other)
+        }
+      },
+      fn(doc : base_codec::Json, wk : (Result[Unit, String]) -> Unit) -> Unit {
+        let filtered = filter_rejected_tuples_from_doc(sess.rejected_tuples_in_memory, doc, exempt_sub=new_stored.sub)
+        let rc = write_accounts_file_raw(sess.dir, filtered)
+        if rc == 0 {
+          sess.accounts_dir_sync_needed = false
+          wk(Ok(()))
+        } else if rc == -2 {
+          // Rename succeeded visibly, only dir fsync failed: retry `sync_dir` once!
+          if sync_accounts_dir(sess.dir) == 0 {
+            sess.accounts_dir_sync_needed = false
+            wk(Ok(()))
+          } else {
+            // Try rolling back `<dir>/accounts` to the filtered pre-login snapshot (never re-writing
+            // any 401-rejected tuple from `rejected_tuples_in_memory`, without exempting `new_stored.sub`):
+            // - `0`: rollback confirmed durable on disk -> fail closed (`storage_error`).
+            // - `-2`: rollback rename/unlink succeeded visibly on disk (only dir fsync failed) -> disk
+            //   now visibly holds the pre-login state, NEVER publish the unconfirmed new login!
+            // - `-1`: rollback failed BEFORE rename/unlink -> the newly verified login remains visibly
+            //   on disk, so activate it with `accounts_dir_sync_needed = true` to match visible disk.
+            let rb_rc = match prev_accounts_snap[0] {
+              Some(sync::HostStorageRead::Found(prev_j)) => {
+                let clean_prev = filter_rejected_tuples_from_doc(sess.rejected_tuples_in_memory, prev_j)
+                write_accounts_file_raw(sess.dir, clean_prev)
+              }
+              Some(sync::HostStorageRead::Absent) => {
+                let dbs = sess.dir.to_bytes()
+                let r = pion_core_accounts_remove_atomic(bytes_data_ptr(dbs), dbs.length().to_int64())
+                let _ = dbs.length()
+                r
+              }
+              _ => -1
+            }
+            if rb_rc == 0 {
+              sess.accounts_dir_sync_needed = false
+              wk(Err("dir_fsync_uncertain"))
+            } else if rb_rc == -2 {
+              sess.accounts_dir_sync_needed = true
+              wk(Err("dir_fsync_uncertain"))
+            } else {
+              log_runtime_warn("auth.complete dir fsync & rollback failed; keeping verified login active with pending dir sync")
+              sess.accounts_dir_sync_needed = true
+              wk(Ok(()))
+            }
+          }
+        } else {
+          wk(Err("accounts atomic write failed"))
+        }
+      },
+      new_stored,
+      session_id,
+      fn(ures : Result[(Array[views::StoredAccount], Map[String, String]), String]) -> Unit {
+        match ures {
+          Err(msg) => {
+            release_staged_db(sess, staged_opt)
+            let err_code = if msg == "login_expired" {
+              "login_expired"
+            } else if msg.starts_with("account_sub_mismatch") {
+              "account_sub_mismatch"
+            } else {
+              "storage_error"
+            }
+            emit_call_err(id, err_code, msg)
+            done()
+          }
+          Ok((all_accts, all_sessions)) => {
+            sess.rejected_tuples_in_memory.remove(new_stored.sub)
+            // Step 3: Install staged account DB, resolve account-owned default workspace/station,
+            // hydrate membership + pinned lock root + notify, and lift read gate!
+            match staged_opt {
+              Some(staged) => {
+                // (signed out of while it was staged: its old database deleted and an empty one staged in its place,
+                // never the old one mounted)
+                let st = match restage_if_stale(sess, staged) {
+                  Ok(s) => s
+                  Err(e) => {
+                    emit_call_err(id, "sql_error", e)
+                    done()
+                    return
+                  }
+                }
+                match install_staged_account_db(sess, st, new_stored.sub, session_id) {
+                  Err(e) => {
+                    emit_call_err(id, "sql_error", e)
+                    done()
+                    return
+                  }
+                  Ok(_) => ()
+                }
+              }
+              None => {
+                sess.core.membership.set_unauthenticated(false)
+                sess.core.membership.clear_session_invalidated()
+              }
+            }
+            cancel_startup_dir_sync_retry(sess)
+            sess.login_gen += 1L
+            sess.active_account_gen += 1L
+            let _ = bump_runtime_session_gen(sess)
+            sess.bearer_gen += 1L
+            sync_mem_accounts_from_list(sess, all_accts, all_sessions)
+            let verified_role = verified_viewer_role(sess.core)
+            sess.core.set_viewer(new_stored.email, sub=new_stored.sub, role=verified_role)
+            sess.core.login_flow.mark_completed(new_stored.sub, return_to)
+            persist_accounts_doc(sess.db, sess.core)
+            let eff_origin = if req_origin.length() > 0 { req_origin } else { sess.origin }
+            rebind_cloud_for_account(sess, eff_origin, new_stored.sub, session_id, new_stored.access)
+            let _ = attach_loopback_transport(sess)
+            reattach_desired_mesh_stations(sess)
+            let _ = reconcile_station_autodial(sess)
+            // (the person's own lock read as the account is known, `adb.ts` `accountsKnown`)
+            sess.core.personal_read_soon(None)
+            if sess.desired_live_sync && (sess.mesh_transports.keys().length() > 0 || is_loopback_http_url(sess.origin)) {
+              sess.live_sync_enabled = true
+              sess.core.start()
+            }
+            let _ = sess.core.auth.bump_all()
+            emit_account_switch_refresh(sess)
+            // NEVER expose `access_token`, `refresh_token`, `code`, or `verifier`!
+            let account_view = base_codec::json_obj([
+              ("sub", base_codec::json_str(new_stored.sub)),
+              ("email", base_codec::json_str(new_stored.email)),
+              ("name", base_codec::json_str(new_stored.name)),
+              ("picture", base_codec::json_str(new_stored.picture)),
+            ])
+            // (`dev.signIn` answers nothing more: `asks.ts` `devSignIn`)
+            let ok_ev = if answer_null {
+              protocol::CoreEvent::Ok(id, base_codec::Json::Null, None)
+            } else if answer_account {
+              // (`auth.password` answers the account alone: `execute.ts` `authPassword`)
+              protocol::CoreEvent::Ok(id, base_codec::json_obj([("account", account_view)]), None)
+            } else {
+              protocol::CoreEvent::Ok(id, base_codec::json_obj([
+                ("ok", base_codec::json_bool(true)),
+                ("account", account_view),
+                ("returnTo", base_codec::json_str(return_to)),
+              ]), None)
+            }
+            emit_reply(ok_ev)
+            done()
+          }
+        }
+      },
+      pre_write_check=Some(fn() -> Result[Unit, String] {
+        if sess.login_gen != req_login_gen {
+          return Err("login_expired")
+        }
+        match sess.core.db_account_sub {
+          Some(existing) => if existing != new_stored.sub {
+            return Err("account_sub_mismatch: expected " + existing + ", got " + new_stored.sub)
+          }
+          None => ()
+        }
+        Ok(())
+      }),
+    )
+  })
+}
+
+/// Another account signed in while `mounted` is (`accounts.ts` `#signedIn`: kept beside the accounts signed in here,
+/// none of them signed out): one account's database is mounted here at a time, so the one mounted is torn down whole
+/// first, as `account.switch` does (`account_switch.pion`), and the new one signed in and mounted in its place, first
+/// in `<dir>/accounts`. Where that sign-in fails and nothing else moved the session on meanwhile (`login_gen`), the
+/// account that was mounted is mounted again, so a failed second sign-in never leaves the person signed out.
+fn add_signed_in_account_k(
+  sess : RuntimeSession,
+  id : Int64,
+  mounted : String,
+  req_origin : String,
+  new_stored : views::StoredAccount,
+  session_id : String,
+  return_to : String,
+  done : () -> Unit,
+  answer_null : Bool = false,
+  answer_account : Bool = false,
+) -> Unit {
+  let mut was : Option[AccountInfo] = None
+  for i in 0..<sess.accounts.length() {
+    if sess.accounts[i].sub == mounted {
+      was = Some(sess.accounts[i])
+    }
+  }
+  // (whether live sync is wanted stays the person's; the stations linked stay the old account's: let go)
+  let live = sess.desired_live_sync
+  runtime_switch_to_unauth_memory_db(sess, clear_desired_stations=true)
+  sess.desired_live_sync = live
+  let torn_gen = sess.login_gen
+  finish_verified_auth_complete_k(sess, id, torn_gen, req_origin, new_stored, session_id, return_to, answer_null=answer_null, answer_account=answer_account, fn() -> Unit {
+    if sess.stopped || sess.login_gen != torn_gen || sess.core.db_account_sub.is_some() {
+      emit_account_mount_refresh(sess)
+      done()
+      return
+    }
+    match was {
+      Some(a) =>
+      switch_mounted_account_k(sess, a, fn(r : Result[Unit, (String, String)]) -> Unit {
+        match r {
+          Ok(_) => ()
+          Err((code, msg)) => log_runtime_warn("auth.complete: " + a.sub + " not mounted again (" + code + "): " + msg)
+        }
+        emit_account_mount_refresh(sess)
+        done()
+      })
+      None => {
+        emit_account_mount_refresh(sess)
+        done()
+      }
+    }
+  })
+}
+
+/// Complete an OAuth PKCE callback in production native ABI (`apps/mbui/src/sfcore/signin.mbt:432`
+/// & `client/core-ts/src/accounts.ts:230-252`):
+/// ALWAYS verifies callback state and exchanges `(code, code_verifier, redirect_uri)` via real
+/// Cloud `POST <origin>/v1/auth/token`! NEVER trusts caller-supplied `params.sub` / `params.email`
+/// / `params.access` to bypass Cloud verification!
+fn handle_auth_complete_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let outcome = match opt_str_param(params, "query") {
+    Some(q) => sess.core.login_flow.complete_oauth_query(q, lang=sess_lang(sess))
+    None => {
+      let cb_state = match opt_str_param(params, "state") { Some(s) => s; None => "" }
+      let code = opt_str_param(params, "code")
+      let err_opt = opt_str_param(params, "error")
+      sess.core.login_flow.complete_oauth_callback(cb_state, code, err_opt, lang=sess_lang(sess))
+    }
+  }
+  if !outcome.ok {
+    emit_call_err(id, outcome.error_code, outcome.recovery_hint)
+    return
+  }
+  let req_origin = if sess.origin.length() > 0 { sess.origin } else { sess.core.cloud_origin }
+  if outcome.code.length() == 0 || req_origin.length() == 0 {
+    emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+    return
+  }
+  let req_login_gen = sess.login_gen
+  let _ = sess.core.rt.fork_quiet_named("runtime:auth.complete", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sync::exchange_auth_code_k(
+      sess.sh,
+      req_origin,
+      outcome.code,
+      outcome.verifier,
+      outcome.redirect_uri,
+      fn(ex : effect::Exit[Result[sync::AuthTokenExchange, sync::CloudHttpError]]) -> Unit {
+        if sess.login_gen != req_login_gen {
+          emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+          fk(effect::Exit::Succeeded(()))
+          return
+        }
+        match ex {
+          effect::Exit::Succeeded(Ok(tok)) => {
+            if tok.subject.length() == 0 || tok.access_token.length() == 0 {
+              emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+              fk(effect::Exit::Succeeded(()))
+              return
+            }
+            let session_id = sync::generate_ulid(pion_core_wall_now_ms(), sess.sh.random(16))
+            let eff_name = if tok.name.length() > 0 { tok.name } else { tok.email }
+            let new_stored = views::StoredAccount::{
+              sub: tok.subject,
+              email: tok.email,
+              name: eff_name,
+              picture: tok.picture,
+              access: tok.access_token,
+              refresh: tok.refresh_token,
+              access_expires: tok.expires_at,
+            }
+            finish_verified_auth_complete_k(
+              sess,
+              id,
+              req_login_gen,
+              req_origin,
+              new_stored,
+              session_id,
+              outcome.return_to,
+              fn() -> Unit { fk(effect::Exit::Succeeded(())) },
+            )
+            return
+          }
+          _ => {
+            emit_call_err(id, "login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))
+          }
+        }
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+}
+
+/// `auth.password` (`client/core-ts/src/core/calls.ts` `authPassword`, `execute.ts`, `accounts.ts` `passwordSignIn`):
+/// signs in with an email and a password, only an account still.fail cloud set up for it (App Store review's,
+/// `cloud/src/password.ts`). The session is named `device_name`, else the device's name as `client.device` said it,
+/// else the product's (`prefs.ts` `deviceName`, `brand.name()`). The cloud's `401` is `login_wrong_password`, anything
+/// else short of tokens `login_failed`; with its tokens the account is kept and mounted as `auth.complete`'s is
+/// (`finish_verified_auth_complete_k`: under the `login_gen` it was asked under, beside the accounts signed in here),
+/// answered `{ account }`. The password goes into its one request alone: never into an answer, an error or a log.
+fn handle_auth_password_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let lang = sess_lang(sess)
+  // (params that are no object, or a password that is no string, are refused without saying them: `params.ts` `what`
+  // would, and either may be the password itself; none are read as `{}`)
+  match params {
+    base_codec::Json::Obj(_) | base_codec::Json::Null => ()
+    _ => {
+      emit_call_err(id, "invalid_params", i18n::tr(lang, "core-misc.params.invalid", [("error", "invalid type, expected struct")]))
+      return
+    }
+  }
+  match base_codec::json_get(params, "password") {
+    None | Some(base_codec::Json::Str(_)) => ()
+    Some(_) => {
+      emit_call_err(id, "invalid_params", i18n::tr(lang, "core-misc.params.invalid", [("error", "invalid type, expected a string")]))
+      return
+    }
+  }
+  let p = match sync::read_params(lang, params, [
+    sync::param("email", sync::ParamKind::Str, sync::ParamMode::Req),
+    sync::param("password", sync::ParamKind::Str, sync::ParamMode::Req),
+    sync::param("device_name", sync::ParamKind::Str, sync::ParamMode::Opt),
+  ]) {
+    Ok(p) => p
+    Err(e) => {
+      emit_call_err(id, e.code, e.message)
+      return
+    }
+  }
+  let req_origin = if sess.origin.length() > 0 { sess.origin } else { sess.core.cloud_origin }
+  let failed = fn() -> Unit { emit_call_err(id, "login_failed", i18n::tr(lang, "core-logic.accounts.login.password_failed")) }
+  if req_origin.length() == 0 {
+    failed()
+    return
+  }
+  let device_name = match sync::param_opt_str(p, "device_name") {
+    Some(n) => n
+    None => match password_device_name(sess) {
+      Some(n) => n
+      None => sync::brand_name(i18n::product_of(req_origin), sync::cloud_channel_is_beta(), sess.core.asks_own_app())
+    }
+  }
+  let req_login_gen = sess.login_gen
+  let _ = sess.core.rt.fork_quiet_named("runtime:auth.password", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sync::password_sign_in_k(sess.sh, req_origin, sync::param_str(p, "email"), sync::param_str(p, "password"), device_name, fn(ex : effect::Exit[sync::PasswordSignIn]) -> Unit {
+      if sess.login_gen != req_login_gen {
+        emit_call_err(id, "login_expired", i18n::tr(lang, "core-logic.accounts.login.expired"))
+        fk(effect::Exit::Succeeded(()))
+        return
+      }
+      match ex {
+        effect::Exit::Succeeded(sync::PasswordSignIn::Signed(tok)) => {
+          let new_stored = views::StoredAccount::{
+            sub: tok.subject,
+            email: tok.email,
+            name: tok.name,
+            picture: tok.picture,
+            access: tok.access_token,
+            refresh: tok.refresh_token,
+            access_expires: tok.expires_at,
+          }
+          let session_id = sync::generate_ulid(pion_core_wall_now_ms(), sess.sh.random(16))
+          finish_verified_auth_complete_k(
+            sess,
+            id,
+            req_login_gen,
+            req_origin,
+            new_stored,
+            session_id,
+            "",
+            fn() -> Unit { fk(effect::Exit::Succeeded(())) },
+            answer_account=true,
+          )
+          return
+        }
+        effect::Exit::Succeeded(sync::PasswordSignIn::Refused) =>
+        emit_call_err(id, "login_wrong_password", i18n::tr(lang, "core-logic.accounts.login.wrong_password"))
+        _ => failed()
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+/// The device's name as `client.device` said it (`prefs.ts` `deviceName`: the device prefs' `device.name`, none empty).
+fn password_device_name(sess : RuntimeSession) -> Option[String] {
+  let prefs = match store::get_device_prefs(sess.core.db) {
+    sql::SqlResult::Ok(j) => j
+    sql::SqlResult::Err(_) => return None
+  }
+  match base_codec::json_get(prefs, "device") {
+    Some(d) => match base_codec::json_get(d, "name") {
+      Some(base_codec::Json::Str(n)) => if n.length() > 0 { Some(n) } else { None }
+      _ => None
+    }
+    None => None
+  }
+}

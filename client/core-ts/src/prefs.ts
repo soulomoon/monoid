@@ -7,15 +7,15 @@ import { experimentalItemsOf, experimentalOf, featuresOf, isExperimentalFeature 
 import { railView } from "./rail.ts";
 import type { Data } from "./data.ts";
 import { CoreError } from "./error.ts";
-import { current, fromLocale, follows, setCurrent, t, tr, type Lang } from "./i18n.ts";
+import { LANGS, current, fromLocale, follows, isLang, setCurrent, t, tr, type Lang } from "./i18n.ts";
 import * as keymap from "./keymap.ts";
 import { SCREEN_BITRATES, SCREEN_FPS, type ScreenBitrate, type ScreenFps } from "./station/wire.ts";
 import { ofAddress } from "./workspace.ts";
 import { equal, isObject } from "./util.ts";
 import { isBuildStale, ownBuiltAt, setOwnBuild, setOwnBuiltAt, STALE_BUILD_MS } from "./station/oldest.ts";
 
-const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "dht", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "sendKey", "moveTo", "experimental", "reports"];
-const MAPS = ["listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "keys", "lastChat", "chatTabs", "dropFiles", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "resume", "lockNotice", "rails", "barsBy", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "moveTo", "experimental"];
+const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "profileProviderGroups", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "dht", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "workspaceOrder", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "monoidHintDismissed", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "sendKey", "moveTo", "experimental", "reports"];
+const MAPS = ["listFilter", "listGroups", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "keys", "lastChat", "chatTabs", "dropFiles", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "resume", "lockNotice", "rails", "barsBy", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "moveTo", "experimental"];
 const TABS_KEPT = 200;
 /// At most this many jobs kept as looked at in one workspace's bell.
 const JOBS_SEEN_KEPT = 200;
@@ -27,7 +27,7 @@ const GROUP_COLLAPSED_BYTES_MAX = 16384;
 const UTF8 = new TextEncoder();
 /// The drafts a workspace's 待派发 keeps on this device: the newest of them.
 const BOARD_DRAFTS_KEPT = 200;
-const BOARD_GROUPS = ["state", "station", "person"];
+const BOARD_GROUPS = ["state", "station", "person", "project"];
 const LIST_GROUPS = ["project"];
 
 /// Validated serialized `groupCollapsed` entry per workspace: JSON `{"d":bool,"x":string[]}`.
@@ -240,7 +240,7 @@ export function archiveHintOf(prefs: unknown): ArchiveHint {
 export const BAR_PLACES = ["chats", "files", "remote", "stations", "profiles", "connects", "usage", "archive", "vault"];
 /// At most this many places in one bar.
 export const BAR_SIZE = 4;
-const BARS_DEFAULT = { sets: [["chats", "files", "profiles", "stations"], ["remote", "archive", "usage", "connects"]], current: 0 };
+const BARS_DEFAULT = { sets: [["chats", "profiles", "stations", "files"], ["remote", "archive", "usage", "connects"]], current: 0 };
 
 /// A phone's bottom bars as kept, whole: each bar one to four known places, none twice in a bar; at least one bar; the
 /// one in view one of them. What is not that (nothing kept, a place this build does not know) reads as the default or
@@ -316,6 +316,7 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   }
   delete prefs.onlyDecisions;
   delete prefs.decisionsDeferred;
+  delete prefs.railUsage;
   // serde_json's Map iterates in key order.
   for (const field of Object.keys(patch).sort()) {
     const value = patch[field];
@@ -386,6 +387,7 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
         if (field === "boardViews" && entry !== "board") throw CoreError.invalid(t("core-misc.params.invalid", { error: `boardViews.${key}` }));
         if (field === "boardGroups" && !BOARD_GROUPS.includes(entry as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: `boardGroups.${key}` }));
         // (its empty columns left out: `false`; shown is none)
+        if (field === "hiddenWorkspaces" && entry !== true) throw CoreError.invalid(t("core-misc.params.invalid", { error: `hiddenWorkspaces.${key}` }));
         if (field === "boardShowEmpty" && entry !== false) throw CoreError.invalid(t("core-misc.params.invalid", { error: `boardShowEmpty.${key}` }));
         if (field === "boardDrafts") {
           const drafts = boardDraftsOf(entry);
@@ -432,9 +434,13 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("glass" in prefs && prefs.glass !== "frosted" && prefs.glass !== "solid") throw CoreError.invalid(t("core-misc.params.invalid", { error: "glass" }));
   if ("glassFrost" in prefs && !(typeof prefs.glassFrost === "string" && /^(0|[1-9][0-9]?|100)$/.test(prefs.glassFrost))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "glassFrost" }));
   if ("accent" in prefs && !(ACCENTS.includes(prefs.accent as string) || customHue(prefs.accent) !== null)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "accent" }));
+  if ("profileProviderGroups" in prefs && prefs.profileProviderGroups !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "profileProviderGroups" }));
   if ("groundTint" in prefs && prefs.groundTint !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "groundTint" }));
   if ("haptics" in prefs && prefs.haptics !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "haptics" }));
   if ("dht" in prefs && prefs.dht !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "dht" }));
+  if ("workspaceOrder" in prefs && (!Array.isArray(prefs.workspaceOrder) || prefs.workspaceOrder.some((id) => typeof id !== "string"))) {
+    throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspaceOrder" }));
+  }
   if ("otherWorkspaces" in prefs && prefs.otherWorkspaces !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "otherWorkspaces" }));
   if ("appUpdate" in prefs && prefs.appUpdate !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "appUpdate" }));
   if ("windowZoom" in prefs && !["50", "67", "75", "80", "90", "110", "125", "150", "175", "200"].includes(prefs.windowZoom as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "windowZoom" }));
@@ -464,7 +470,7 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("badgeKinds" in prefs && prefs.badgeKinds !== null && !isObject(prefs.badgeKinds)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "badgeKinds" }));
   if ("fillOff" in prefs && typeof prefs.fillOff !== "boolean") throw CoreError.invalid(t("core-misc.params.invalid", { error: "fillOff" }));
   if ("fillMax" in prefs && (typeof prefs.fillMax !== "number" || !Number.isSafeInteger(prefs.fillMax) || prefs.fillMax < 0)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "fillMax" }));
-  if ("language" in prefs && !(prefs.language === "zh" || prefs.language === "en")) throw CoreError.invalid(t("core-misc.params.language"));
+  if ("language" in prefs && !isLang(prefs.language)) throw CoreError.invalid(t("core-misc.params.language"));
   withLang(prefs);
   // The view's reader and typography are whole; the stored choices may omit fields that still follow the default.
   const shaped = conform("PrefsView", { ...prefs, ...(isObject(prefs.reader) ? { reader: readerOf(prefs.reader) } : {}), typography: typographyOf(prefs.typography, prefs.fonts) });
@@ -567,14 +573,11 @@ function appWords(lang: Lang, app: (typeof APPS)[number]): string {
   return tr(lang, `core-misc.device.${app}`, { brand: "", browser: "\u0000", more: "" }).split(" · ")[0] ?? "";
 }
 
-/// A device's name as `device` makes it, taken apart: which app it is (`group`, the same whichever language it was
-/// named in; `app`, its brand's in this language: still.fail 桌面版) and the machine it is on (左子健的 MacBook Air,
-/// Chrome · macOS; empty where it said none). A name `device` did not make (one given when it was approved, an older
-/// client's) is all machine, its app not known.
-export function deviceParts(label: string): { group: string | null; app: string | null; machine: string } {
+/// Finds the brand prefix and app token in a device label made by `device`, or null when the label names no known app.
+function deviceLabelMatch(label: string): { at: number; words: string; app: (typeof APPS)[number]; rawBrand: string } | null {
   // (its brand is what comes before the first of the apps' words in it: a web page's machine may end in Android)
   let found: { at: number; words: string; app: (typeof APPS)[number] } | null = null;
-  for (const lang of ["zh", "en"] as const) {
+  for (const lang of LANGS) {
     for (const app of APPS) {
       const words = appWords(lang, app);
       const before = label.indexOf(`${words} · `);
@@ -582,8 +585,30 @@ export function deviceParts(label: string): { group: string | null; app: string 
       if (at > 0 && (found === null || at < found.at)) found = { at, words, app };
     }
   }
-  if (found === null || label.slice(0, found.at).includes(" · ")) return { group: null, app: null, machine: label };
-  const appBrand = brand.clientName(label.slice(0, found.at));
+  if (found === null) return null;
+  const rawBrand = label.slice(0, found.at);
+  if (rawBrand.includes(" · ")) return null;
+  return { ...found, rawBrand };
+}
+
+/// Which product a device's label belongs to (`monoid` or `still.fail`), or null when the label names no known brand.
+/// Keeps legacy `"still.fail mbui"` classified as `"still.fail"` regardless of the current app's product.
+export function deviceBrand(label: string): "monoid" | "still.fail" | null {
+  const m = deviceLabelMatch(label);
+  if (m === null) return null;
+  if (m.rawBrand === "monoid" || m.rawBrand === "monoid.zone") return "monoid";
+  if (m.rawBrand === "still.fail" || m.rawBrand === "youdid.wtf" || m.rawBrand === "still.fail mbui") return "still.fail";
+  return null;
+}
+
+/// A device's name as `device` makes it, taken apart: which app it is (`group`, the same whichever language it was
+/// named in; `app`, its brand's in this language: still.fail 桌面版) and the machine it is on (左子健的 MacBook Air,
+/// Chrome · macOS; empty where it said none). A name `device` did not make (one given when it was approved, an older
+/// client's) is all machine, its app not known.
+export function deviceParts(label: string): { group: string | null; app: string | null; machine: string } {
+  const found = deviceLabelMatch(label);
+  if (found === null) return { group: null, app: null, machine: label };
+  const appBrand = brand.clientName(found.rawBrand);
   return { group: `${found.app} ${appBrand}`, app: appBrand + appWords(current(), found.app), machine: label.slice(found.at + found.words.length + 3) };
 }
 

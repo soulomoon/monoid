@@ -1,4 +1,5 @@
-// The world of lock-handover.test.ts and lock-state-invariants.test.ts: a workspace's chain this device's genesis (s1
+// The world of lock-handover.test.ts, lock-handover-crowd.test.ts, lock-handover-crowd-reads.test.ts, and
+// lock-state-invariants.test.ts: a workspace's chain this device's genesis (s1
 // the owner, this device its app; r2 bob an admin, r3 xena a member, each with an app device; stations A and B, the
 // station's own code) and each member's `person` binding to their own log; w2, another workspace of s1's, lists
 // station D, which takes nothing of `ws`. `setUp`'s options say what differs.
@@ -22,7 +23,7 @@ import { HostWire } from "../src/station/wire.ts";
 import { hex, utf8 } from "../src/util.ts";
 import { handOver, held, inForceOf, read } from "../src/views/lock.ts";
 import { serveTrusted, tryOne } from "../src/views/pair.ts";
-import { MbLockStation } from "./mb-lock-station.ts";
+import { LockStation } from "./lock-station.ts";
 import { grant, pipe, rig, withoutMesh } from "./lock-rig.ts";
 import { signIn } from "./helpers.ts";
 
@@ -157,7 +158,7 @@ export async function setUp(o: Opts = {}) {
     }
     return s;
   };
-  const made: MbLockStation[] = [];
+  const made: LockStation[] = [];
   if (o.unbound !== true) after(o.mine === "otherKey" ? other : signer, "person", { sub: "s1", person: gMe });
   const s1Phone = dev();
   if (o.unbound === true) after(signer, "device", { id: s1Phone.base.hex, sub: "s1", kind: "app", label: "s1's phone", sign_key: s1Phone.signer.id });
@@ -171,9 +172,9 @@ export async function setUp(o: Opts = {}) {
   if (o.noLog === true) after(first.app.signer, "moved", { root: first.genesis });
   r.cloud.chains.set("ws", chain);
   // Stations A and B, the station's own code, the chain pinned and the members' logs heard
-  const station = async (id: string): Promise<MbLockStation> => {
+  const station = async (id: string): Promise<LockStation> => {
     const data = mkdtempSync(join(tmpdir(), "lock-handover-"));
-    const c = await MbLockStation.create(data, { origin: "https://stillfail.test", station: id, workspace: "ws", workspace_name: "W", name: id.slice(0, 4), relay_url: "", relay_urls: [], grant_keys: g.keys, peers: ours.map((p, i) => ({ id: p, name: `s${i}` })), revocations: [] }, clock);
+    const c = await LockStation.create(data, { origin: "https://stillfail.test", station: id, workspace: "ws", workspace_name: "W", name: id.slice(0, 4), relay_url: "", relay_urls: [], grant_keys: g.keys, peers: ours.map((p, i) => ({ id: p, name: `s${i}` })), revocations: [] }, clock);
     if (o.noLog === true) {
       await c.takeLock(chain.slice(0, -1));
       await c.takeLock(chain, null, true);
@@ -191,7 +192,7 @@ export async function setUp(o: Opts = {}) {
     made.push(c);
     return c;
   };
-  const stations: { A: MbLockStation; B: MbLockStation; C?: MbLockStation } = { A: await station(A), B: await station(B), ...(o.third ? { C: await station(C) } : {}) };
+  const stations: { A: LockStation; B: LockStation; C?: LockStation } = { A: await station(A), B: await station(B), ...(o.third ? { C: await station(C) } : {}) };
   const nameOf = (id: string) => (id === A ? "A" : id === B ? "B" : id === C ? "C" : id === D ? "D" : null);
   const st = { silent: false, down: new Set<string>(o.down ?? []), old: new Set<string>(o.old ?? []), noCarried: new Set<string>(o.noCarried ?? []), noHeads: new Set<string>(o.noHeads ?? []), lockDown: new Set<string>(o.lockDown ?? []), dOld: o.dOld === true, dSince: Math.floor(clock() / 1000), asked: [] as Asked[], hook: null as null | (() => void) };
   const viewer = viewerOf("s1", { base }, "owner", "ws");
@@ -200,7 +201,7 @@ export async function setUp(o: Opts = {}) {
     const ps = pendingBuilds.splice(0, pendingBuilds.length);
     await Promise.all(ps);
   };
-  const route = (c: MbLockStation, method: string, path: string, body: unknown): Effect.Effect<unknown, CoreError> => {
+  const route = (c: LockStation, method: string, path: string, body: unknown): Effect.Effect<unknown, CoreError> => {
     const [p, q] = path.split("?") as [string, string | undefined];
     // (POST /lock/given is a read)
     if (st.silent && method === "POST" && p !== "/lock/given") return Effect.never;
@@ -239,14 +240,14 @@ export async function setUp(o: Opts = {}) {
     inner.stations.requests.call = ((addr: { toString(): string }, method: string, path: string, body: unknown, ...rest: unknown[]) => {
       const [ws, id] = addr.toString().split("/");
       const n = id === undefined ? null : nameOf(id);
-      if (path.startsWith("/lock") && n !== null && (n === "D" || (stations as Record<string, MbLockStation | undefined>)[n] !== undefined)) {
+      if (path.startsWith("/lock") && n !== null && (n === "D" || (stations as Record<string, LockStation | undefined>)[n] !== undefined)) {
         const at = `${ws}/${n}`;
         st.asked.push({ at, method, path, body: JSON.stringify(body ?? null) });
         // (D, w2's: its GET /lock/person, keeping no log of s1's, says it serves logs and the devices' builds unless `dOld`)
         if ((id === D || ws !== "ws") && method === "GET" && path === "/lock/person") return Effect.succeed(st.dOld ? { chains: [] } : { chains: [], serves: ["logs", "builds"], builds: { since: st.dSince, devices: {} } });
         if (id === D || ws !== "ws") return method === "POST" ? Effect.succeed({}) : Effect.fail(httpError(404, { error: "no route" }));
         if (st.down.has(at.slice(-1)) || (st.lockDown.has(n) && method === "GET" && /^\/lock(\?|$)/.test(path))) return Effect.fail(httpError(503, { error: "not reached" }));
-        return route((stations as Record<string, MbLockStation | undefined>)[n]!, method, path, body);
+        return route((stations as Record<string, LockStation | undefined>)[n]!, method, path, body);
       }
       return (original as (...x: unknown[]) => unknown)(addr, method, path, body, ...rest);
     }) as typeof inner.stations.requests.call;
@@ -291,8 +292,9 @@ export async function setUp(o: Opts = {}) {
     const prompts = await r.watch({ topic: "lockPrompts" });
     const [trusted, phone] = await pipe();
     const id = log.app.base.hex;
+    const email = inForceOf(inner, "ws").f.members.get(sub)?.email ?? o.view?.find((m) => m.sub === sub)?.email;
     inner.runner.fork(serveTrusted(inner, id, base.hex, trusted));
-    const first = await run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [{ ws: "ws", credential: g.credential("ws", id, sub) }], kind: "app", label: `${sub}'s app`, sign_key: log.app.signer.id, log: log.entries }), phone.next()));
+    const first = await run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [{ ws: "ws", credential: g.credential("ws", id, sub, undefined, undefined, email ? { email } : undefined) }], kind: "app", label: `${sub}'s app`, sign_key: log.app.signer.id, log: log.entries }), phone.next()));
     const answer = first.ok as { t: string };
     if (answer.t !== "code") return { answer, done: null };
     const code = ((await prompts()).pairing as { device: string; code: string }[]).find((p) => p.device === id)!.code;
@@ -319,15 +321,15 @@ export function d4Core(inner: any) {
   };
 }
 /// A station's state as the model's D4 has one (its own `locked`), rooted in `root`.
-export const d4Station = async (c: MbLockStation, root: string, now: number) => d4Old((await c.locked(null))!.state!, root, now);
+export const d4Station = async (c: LockStation, root: string, now: number) => d4Old((await c.locked(null))!.state!, root, now);
 export const admitted = (sub: string, d: { base: Key }, role: string) => ({ viewer: viewerOf(sub, d, role, "ws"), exp: 4102444800, iat: 0, sid: "s" });
 
 
 /// A device of `sub`'s (`k`) at a station's hello, as the mesh makes it: in, or refused with what the refusal tells it
 /// (station/src/mesh/serve.ts `refusalOf`: left out, whom to ask, whether the list names an app of `sub`'s).
-export const hello = async (c: MbLockStation, sub: string, k: Key, role: string): Promise<{ in: boolean; left?: { approvers: string[]; apps?: boolean } }> => {
+export const hello = async (c: LockStation, sub: string, k: Key, role: string): Promise<{ in: boolean; left?: { approvers: string[]; apps?: boolean } }> => {
   const v = viewerOf(sub, { base: k }, role, "ws");
-  const said = { lock: { device: k.hex, proof: v.lockDevice.proof } };
+  const said = { admitCheck: true, lock: { device: k.hex, proof: v.lockDevice.proof } };
   const res = await c.inLockBringing({ viewer: v, exp: 4102444800, iat: 0, sid: "" }, role, v.device, said, sub);
   if (res.ok) return { in: true };
   return { in: false, left: (res.body as { left?: { approvers: string[]; apps?: boolean } }).left };
@@ -362,4 +364,16 @@ export const asTheChain = async (w: Awaited<ReturnType<typeof setUp>>, before: R
     assert.equal(res.ok, true, `${sub}'s device ${d.base.hex.slice(0, 6)} let in by A: ${res.ok ? "" : res.message}`);
     if (res.ok) assert.equal(res.viewer.role, role, `${sub}'s device ${d.base.hex.slice(0, 6)} let in by A`);
   }
+};
+/// The chain moved as an owner's device moves it (`moved` signed by this device's signer), taken by every station.
+export const movedByStations = async (w: Awaited<ReturnType<typeof setUp>>) => {
+  w.after(w.signer, "moved", { root: w.gMe });
+  for (const c of Object.values(w.stations)) await c.takeLock([...w.chain], null, true);
+  await w.run(read(w.inner, "ws"));
+  assert.equal(held(w.inner, "ws")?.entries.at(-1)?.kind, "moved", "the chain held moved");
+};
+/// The devices station `c`'s state names that the state here does not (by id), and those here it does not.
+export const devicesApart = async (w: Awaited<ReturnType<typeof setUp>>, c: LockStation) => {
+  const here = inForceOf(w.inner, "ws").f.devices, there = (await c.locked(null))!.state!.devices;
+  return { missing: [...there.keys()].filter((id) => !here.has(id)).length, extra: [...here.keys()].filter((id) => !there.has(id)).length };
 };

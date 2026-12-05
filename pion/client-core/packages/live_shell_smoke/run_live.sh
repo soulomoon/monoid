@@ -16,10 +16,10 @@ if [ -f "$LIB_DIR/libstillfail_shell.so" ]; then
   SHELL_LIB="$LIB_DIR/libstillfail_shell.so"
 elif [ -f "$LIB_DIR/libstillfail_shell.dylib" ]; then
   SHELL_LIB="$LIB_DIR/libstillfail_shell.dylib"
-elif [ -f "$ROOT/apps/mbui/out/core/aarch64-apple-darwin/libstillfail_shell.a" ]; then
-  SHELL_LIB="$ROOT/apps/mbui/out/core/aarch64-apple-darwin/libstillfail_shell.a"
-  if [ -f "$ROOT/apps/mbui/out/core/shell-aarch64-apple-darwin.libs" ]; then
-    EXTRA_LIBS="$(tr '\n' ' ' < "$ROOT/apps/mbui/out/core/shell-aarch64-apple-darwin.libs")"
+elif [ -f "$ROOT/pion/app/out/core/aarch64-apple-darwin/libstillfail_shell.a" ]; then
+  SHELL_LIB="$ROOT/pion/app/out/core/aarch64-apple-darwin/libstillfail_shell.a"
+  if [ -f "$ROOT/pion/app/out/core/shell-aarch64-apple-darwin.libs" ]; then
+    EXTRA_LIBS="$(tr '\n' ' ' < "$ROOT/pion/app/out/core/shell-aarch64-apple-darwin.libs")"
   else
     EXTRA_LIBS="-framework Security -framework CoreFoundation -framework SystemConfiguration -liconv -lresolv"
   fi

@@ -5,6 +5,7 @@
 import type { Clock } from "effect";
 import { join } from "node:path";
 import { liveClock } from "../ops/fibers.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import type { Attachment } from "../store/store.ts";
 import type { ChatSurface, ThreadRef } from "./chat.ts";
 import { STILLFAIL_CONNECT } from "../store/rows.ts";
@@ -25,6 +26,46 @@ const FORMER_CHAT_KEY = STILLFAIL_CONNECT;
 /// new one.
 export const chatKey = (id: string, made: (key: string) => boolean = () => false) =>
   [FORMER_CHAT_KEY, CHAT_KEY].map((p) => `${p}:${id}`).find(made) ?? `${CHAT_KEY}:${id}`;
+/// Single source of truth for a session's 2-level room directory `<dataDir>/sessions/<connect>/<dir>`,
+/// shared by `Hub.createSession` and `Handover`.
+/// - Thread-scoped key `<connect>:<channel>:<threadTs>` -> `sessions/<connect>/<channel>-<threadTs.replace(".", "-")>`
+/// - Chat / single-session key `<connect>:<id>` -> `sessions/<connect>/<id>`
+export function sessionRoomDirOf(
+  dataDir: string,
+  key: string,
+  thread?: { connect?: string; channel: string; threadTs: string } | null,
+): string | null {
+  let connect: string;
+  let dirName: string;
+  if (thread != null) {
+    const at = key.indexOf(":");
+    connect = thread.connect ?? (at > 0 ? key.slice(0, at) : "");
+    dirName = `${thread.channel}-${thread.threadTs.replace(".", "-")}`;
+  } else {
+    const at = key.indexOf(":");
+    if (at <= 0) return null;
+    connect = key.slice(0, at);
+    const rest = key.slice(at + 1);
+    if (rest === "") return null;
+    const colon = rest.indexOf(":");
+    if (colon > 0) {
+      const channel = rest.slice(0, colon);
+      const threadTs = rest.slice(colon + 1);
+      if (threadTs === "") return null;
+      dirName = `${channel}-${threadTs.replace(".", "-")}`;
+    } else {
+      dirName = rest;
+    }
+  }
+  if (
+    connect === "" || connect === "." || connect === ".." || connect.includes("/") || connect.includes("\\") || connect.includes("\0") || connect.includes(":") ||
+    dirName === "" || dirName === "." || dirName === ".." || dirName.includes("/") || dirName.includes("\\") || dirName.includes("\0") || dirName.includes(":")
+  ) {
+    return null;
+  }
+  return join(dataDir, "sessions", connect, dirName);
+}
+
 /// Where a chat session's workspace is, under the station's data: `sessions/<its key's first part>/<the rest>`.
 export const chatWorkspace = (dataDir: string, key: string) => {
   const at = key.indexOf(":");
@@ -48,7 +89,7 @@ export class InternalChat implements ChatSurface {
   private names: (user: string) => string;
   private clock: Clock.Clock;
 
-  constructor(names: (user: string) => string = (user) => (user === "local" ? "管理员" : user), clock: Clock.Clock = liveClock) {
+  constructor(names: (user: string) => string = (user) => (user === "local" ? tr(stationLang(), "station.author.admin") : user), clock: Clock.Clock = liveClock) {
     this.names = names;
     this.clock = clock;
   }

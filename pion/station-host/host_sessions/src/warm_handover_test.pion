@@ -1,0 +1,235 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+test "R13 P1-1/P1-2/P2-1: disk runners truth, hold_for_move/Moved detach, cancel-drain SpawnedOutcome, and unreadable runners dir fail-closed" {
+  let dir = "/tmp/sf-warm-handoff-" + host_shim::wall_ms().to_string()
+  let runners = station_drivers::runners_dir(dir, "/")
+  let _ = station_sys::mkdir_p(runners)
+  let _ = station_sys::mkdir_p(dir + "/rig")
+  let _ = station_sys::write_file_atomic(dir + "/rig/grants.json", "{}".to_bytes())
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "schema")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s-handoff','chat','s','claude','cc','m','/tmp','tok-1',1,1000,1000,NULL)", []).is_ok(), "insert session")
+
+  let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
+  let ev_box = match ev_r { Ok(m) => m; Err(e) => panic(e) }
+  let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let owner = TurnOwner::{signin_values:Map::new(),memory:None,mcp:None,
+    opener: None,
+    cmft: CmftState::new(),
+    site_instructions: "",
+    rooms: RoomUses::new(), inbox_changed: false, assets: "",
+    notices: InboxNotices::new(), failed_input: Map::new(), quota_generation: Map::new(), warm: Map::new(), left: Map::new(),
+    warm_count: 0, warm_grace: 0L, accounts: Map::new(), events: ev_box,
+    active: Map::new(), box: req_box, data: dir, port: 0, nudging: Map::new(), stopping: Map::new(), progress_reminded: Map::new(), interrupted: Map::new(), read_back: Map::new(), waiting: Map::new(), archived: [], borrow: Borrowing::new(None),
+    comma_bridge: host_connects::CommaBridge::new(), group_bridge: host_connects::GroupBridge::new(), owner_active: OwnerActivity::new(), tar_waiters: Map::new(),
+    tar_lock_waiters: Map::new(), next_tar_id: usage_shell_id + 1L, stop: host_runtime::CancelToken::new(), copies: None, once: host_mesh::OnceBook::new(), names: Map::new()
+  }
+
+  // Spawn a real live runner process for `s-handoff` with unreachable socket.
+  let rjob = match jobs.start(station_jobs::JobStartRequest::{ session: "s-h-runner", name: "handoff-runner", command: "sleep 30", cwd: dir, port: None, watch: false, id: None, queued: false, screen: false, small: false, pipe_stdio: false }, host_shim::wall_ms()) {
+    Ok(j) => j
+    Err(e) => panic("spawn runner failed: " + e)
+  }
+  let rpid = match rjob.pgid { Some(p) => p; None => panic("expected rpid") }
+  let rstart = match station_sys::proc_start_time_ms(rpid) { Some(ms) => ms; None => panic("expected rstart") }
+  let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-handoff")
+  let _ = station_sys::write_file_atomic(runners + "/" + rid + ".json", ("{\"runner\":" + rpid.to_string() + ",\"startedAt\":" + rstart.to_string() + ",\"socket\":\"/nonexistent.sock\"}").to_bytes())
+
+  // (1) R13 P1-2: `finalize_spawned_exit` distinguishes AttachedLink, NaturalEof, and ForcedKill!
+  debug_assert(!finalize_spawned_exit(SpawnedOutcome::AttachedLink(false), true, runners, rid), "R13 P1-2: attached link_exited=false not overwritten by launcher child_wait")
+  debug_assert(finalize_spawned_exit(SpawnedOutcome::AttachedLink(true), true, runners, rid), "R13 P1-2: cancel-drain received ready and closed real daemon -> true")
+  debug_assert(!finalize_spawned_exit(SpawnedOutcome::NaturalEof, true, runners, rid), "R13 P1-2: NaturalEof with live runner json returns false")
+  debug_assert(finalize_spawned_exit(SpawnedOutcome::NaturalEof, true, runners, "claude-no-such-runner"), "R13 P1-2: NaturalEof with no runner json returns true")
+  // ForcedKill of a stuck non-ready parent MUST fail closed (false) even when `<id>.json` is ENOENT at that instant!
+  debug_assert(!finalize_spawned_exit(SpawnedOutcome::ForcedKill, true, runners, "claude-delayed-json"), "R13 P1-2: ForcedKill with transient ENOENT fails closed (false)")
+
+  // (2) R13 P1-1: Idle warm runner detached by `hold_for_move`/`Moved` (`detach_warm_for_retry`) + WarmClosed(retry_left=true)
+  // MUST remain tracked in `owner.left` and block whole-station downgrade until real process exits!
+  let wbox_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox = match wbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let wstop = host_runtime::CancelToken::new()
+  let wjoined : Channel[Bool] = Channel::new(1)
+  owner.warm.set("s-handoff", WarmRunner::{ id: station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-handoff"), stamp: "st-1", signature: "sig", box: wbox, stop: wstop, leave: host_runtime::CancelToken::new(), joined: wjoined, told: Channel::new(1), idle_at: 0L })
+  detach_warm_for_retry(owner, "s-handoff")
+  debug_assert(host_runtime::cancelled(wstop) && !owner.warm.contains("s-handoff") && owner.left.contains(rid), "R13 P1-1: detach_warm_for_retry cancels warm runner and records rid in owner.left")
+  handle_warm_closed(owner, "s-handoff", "st-1", true)
+  // Two consecutive whole-station downgrades MUST fail while live runner is on disk / in owner.left!
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_err(), "R13 P1-1: 1st downgrade fails while live detached runner stays alive")
+  debug_assert(owner.left.contains(rid), "R13 P1-1: rid retained after 1st downgrade")
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_err(), "R13 P1-1: 2nd downgrade also fails while live runner stays alive")
+  // Even if `owner.left` were empty (e.g. delayed `.json` appeared on disk after ForcedKill), disk scan STILL catches it!
+  let _ = owner.left.remove(rid)
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_err(), "R13 P1-1/P1-2: disk scan catches live/delayed runner json even when absent from owner.left")
+  // Once real process exits, downgrade succeeds and cleans disk `.json`!
+  let _ = station_sys::proc_kill(rpid, station_sys::SIG_KILL, true)
+  let _ = waitpid(rpid, ptr_null(), 0)
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_ok(), "R13 P1-1: downgrade succeeds after real runner exits")
+  debug_assert(!owner.left.contains(rid), "R13 P1-1: rid cleared after confirmed exit")
+
+  // (3) R13 P1-1: Missing `<data>/runners/` (ENOENT) returns Ok([]), while unreadable dir (chmod 0000) MUST fail closed!
+  debug_assert(match read_runners_dir_strict(dir + "/no-such-runners-dir") { Ok(xs) => xs.length() == 0; Err(_) => false }, "R13 P1-1: ENOENT runners dir returns Ok([])")
+  let _ = chmod(runners.as_cstr(), 0)
+  let unreadable_dir_res = apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L)
+  let _ = chmod(runners.as_cstr(), 493) // 0755 restore
+  debug_assert(unreadable_dir_res.is_err(), "R13 P1-1: unreadable runners/ dir fails closed on whole-station downgrade")
+
+  // (4) R12/R13 P1-1 (path B): wait_warm_runners_exited receiving Ok(Some(false)) hands off once to owner.left; late WarmClosed does NOT resurrect!
+  let wbox2_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(2)
+  let wbox2 = match wbox2_r { Ok(m) => m; Err(e) => panic(e) }
+  let wjoined2 : Channel[Bool] = Channel::new(1)
+  let _ = wjoined2.send(false)
+  owner.warm.set("s-handoff", WarmRunner::{ id: station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-handoff"), stamp: "st-2", signature: "sig", box: wbox2, stop: host_runtime::CancelToken::new(), leave: host_runtime::CancelToken::new(), joined: wjoined2, told: Channel::new(1), idle_at: 0L })
+  let res_false = wait_warm_runners_exited(owner, [("s-handoff", wjoined2)], timeout_ms=20L)
+  debug_assert(res_false.is_err() && !owner.warm.contains("s-handoff") && owner.left.contains(rid), "R12 P1-1: wait_warm_runners_exited(false) hands off to owner.left")
+  let _ = owner.left.remove(rid)
+  handle_warm_closed(owner, "s-handoff", "st-2", true)
+  debug_assert(!owner.left.contains(rid), "R12 P1-1: late WarmClosed does not resurrect already-handed-off runner")
+
+  // (5) R12/R13 P2-1: Cold-start `left_runners_sys` + `take_up_left_from` includes corrupt metadata fail-closed and blocks rig downgrade!
+  let corrupt_cold = runners + "/claude-cold-corrupt.json"
+  let _ = station_sys::write_file_atomic(corrupt_cold, "{corrupt-cold".to_bytes())
+  take_up_left_from(db, owner, 60000L, 1000L)
+  debug_assert(owner.left.contains("claude-cold-corrupt"), "R12 P2-1: cold-start corrupt metadata retained in owner.left")
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", true, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_err(), "R12 P2-1: corrupt cold-start metadata blocks whole-station downgrade")
+  debug_assert(station_sys::read_file_strict(corrupt_cold).is_ok(), "R12 P2-1: corrupt cold-start metadata preserved on disk")
+  let _ = unlink(corrupt_cold.as_cstr())
+  let _ = owner.left.remove("claude-cold-corrupt")
+
+  // (6) R14 P1-2: Mixed-mode dual-workspace (ws-a / ws-b) with EMPTY `owner.left` (simulating cold-start dir failure recovered):
+  // downgrading ONLY ws-a unconditionally checks/cleans ws-a's disk runner while leaving ws-b's live runner untouched!
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s-ws-a','chat','s','claude','cc','m','/tmp','tok-a',1,1000,1000,'ws-a'),('s-ws-b','chat','s','claude','cc','m','/tmp','tok-b',1,1000,1000,'ws-b')", []).is_ok(), "insert ws-a/ws-b sessions")
+  let job_a = match jobs.start(station_jobs::JobStartRequest::{ session: "s-ra", name: "ra", command: "sleep 30", cwd: dir, port: None, watch: false, id: None, queued: false, screen: false, small: false, pipe_stdio: false }, host_shim::wall_ms()) { Ok(j) => j; Err(e) => panic(e) }
+  let job_b = match jobs.start(station_jobs::JobStartRequest::{ session: "s-rb", name: "rb", command: "sleep 30", cwd: dir, port: None, watch: false, id: None, queued: false, screen: false, small: false, pipe_stdio: false }, host_shim::wall_ms()) { Ok(j) => j; Err(e) => panic(e) }
+  let pid_a = match job_a.pgid { Some(p) => p; None => panic("pid_a") }
+  let pid_b = match job_b.pgid { Some(p) => p; None => panic("pid_b") }
+  let start_a = match station_sys::proc_start_time_ms(pid_a) { Some(ms) => ms; None => panic("start_a") }
+  let start_b = match station_sys::proc_start_time_ms(pid_b) { Some(ms) => ms; None => panic("start_b") }
+  let rid_a = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-ws-a")
+  let rid_b = station_drivers::runner_id(station_drivers::RuntimeKind::Claude, "s-ws-b")
+  let _ = station_sys::write_file_atomic(runners + "/" + rid_a + ".json", ("{\"runner\":" + pid_a.to_string() + ",\"startedAt\":" + start_a.to_string() + "}").to_bytes())
+  let _ = station_sys::write_file_atomic(runners + "/" + rid_b + ".json", ("{\"runner\":" + pid_b.to_string() + ",\"startedAt\":" + start_b.to_string() + "}").to_bytes())
+  debug_assert(!owner.left.contains(rid_a) && !owner.left.contains(rid_b), "owner.left starts empty")
+  // Live ws-a runner blocks mixed-mode ws-a downgrade even when absent from owner.left!
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", false, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_err(), "R14 P1-2: mixed-mode catches ws-a disk runner even with empty owner.left")
+  let _ = station_sys::proc_kill(pid_a, station_sys::SIG_KILL, true)
+  let _ = waitpid(pid_a, ptr_null(), 0)
+  debug_assert(apply_rig_downgrade_in_actor(db, jobs, owner, dir, ["ws-a"], "ws-a", false, "{\"ws-a\":\"p1\"}", warm_wait_ms=20L).is_ok(), "R14 P1-2: mixed-mode succeeds once ws-a runner exits")
+  debug_assert(station_sys::read_file_strict(runners + "/" + rid_a + ".json").is_err(), "R14 P1-2: ws-a runner metadata cleaned")
+  debug_assert(!station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid_b, station_sys::SIG_PROBE, false)) && station_sys::read_file_strict(runners + "/" + rid_b + ".json").is_ok(), "R14 P1-2: ws-b live runner and metadata remain untouched")
+  let _ = station_sys::proc_kill(pid_b, station_sys::SIG_KILL, true)
+  let _ = waitpid(pid_b, ptr_null(), 0)
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "P1-2: end_cut_off_in_db preserves closed card about_n and promotes declared to final while retryable cut-off binds notice" {
+  let dir = "/tmp/sf-cut-off-card-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(10,'web','CHAT','1',1000)", []).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s-card','chat','CHAT/1','claude','cc','m','/tmp','tok-c',1,1000,1000,NULL),('s-plain','chat','CHAT/1','claude','cc','m','/tmp','tok-p',1,1000,1000,NULL)", []).is_ok(), "sessions")
+  // Seed message n=1 as a closed decision card
+  let (m1_n, _) = match station_store::insert_message_in_tx(db, station_store::NewMessage::{thread:10L,ts:None,author_kind:"agent",author:"a",agent_identity:None,text:Some("choose one"),attachments:None,quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:1000L}) {
+    Ok(p) => p
+    Err(e) => panic("msg1: " + e.message)
+  }
+  let m1_ts = station_store::format_message_ts(1000L, m1_n)
+  debug_assert(m1_n == 1L, "m1_n == 1")
+  debug_assert(db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(10,1,'user@example.com',1500)", []).is_ok(), "closed_card")
+  // Turn 1: need_human pointing at closed card n=1
+  debug_assert(db.run("INSERT INTO turns(id,session_key,thread,kind,started_at,declared,about_thread,about_n,about_ts) VALUES('t-card','s-card',10,'message',1000,'need_human',10,1,?1)", [base_codec::json_str(m1_ts)]).is_ok(), "turn card")
+  // Turn 2: ordinary interrupted turn with no card
+  debug_assert(db.run("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-plain','s-plain',10,'message',1000)", []).is_ok(), "turn plain")
+
+  debug_assert(end_cut_off_in_db(db, "s-card", "t-card", 2000L) is Ok(true), "end_cut_off card")
+  match db.first("SELECT outcome, detail, declared, about_n, about_ts FROM turns WHERE id='t-card'", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "outcome") == "aborted", "card outcome aborted")
+      debug_assert(text_column(r, "detail") == "other: cut off by restart", "card detail")
+      debug_assert(text_column(r, "declared") == "final", "closed card promoted to final")
+      debug_assert(match sql_db::row_val(r, "about_n") { Num(d, _) => d.to_int64() == 1L; _ => false }, "card about_n preserved at 1")
+      debug_assert(text_column(r, "about_ts") == m1_ts, "card about_ts preserved")
+    }
+    _ => panic("missing t-card")
+  }
+  match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=10", []) {
+    Ok(Some(r)) => debug_assert(match sql_db::row_val(r, "c") { Num(d, _) => d.to_int64() == 1L; _ => false }, "no extra notice inserted for card turn")
+    _ => panic("count messages")
+  }
+
+  debug_assert(end_cut_off_in_db(db, "s-plain", "t-plain", 2500L) is Ok(true), "end_cut_off plain")
+  debug_assert(end_cut_off_in_db(db, "s-plain", "t-plain", 2700L) is Ok(false), "retry does not end or notify again")
+  match db.first("SELECT outcome, detail, declared, about_n FROM turns WHERE id='t-plain'", []) {
+    Ok(Some(r)) => {
+      debug_assert(text_column(r, "outcome") == "aborted", "plain outcome aborted")
+      debug_assert(text_column(r, "detail") == "other: cut off by restart", "plain detail")
+      debug_assert(sql_db::row_val(r, "declared") is Null, "plain declared stays null")
+      debug_assert(match sql_db::row_val(r, "about_n") { Num(d, _) => d.to_int64() == 2L; _ => false }, "plain turn binds new cut-off notice n=2")
+    }
+    _ => panic("missing t-plain")
+  }
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "P2-4 & P2-5: member_status reads presence online, enforces 7-day waiting window, and excludes pending deliveries" {
+  let dir = "/tmp/sf-member-status-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir + "/run")
+  let _ = station_sys::write_file_atomic(dir + "/run/presence.json", "{\"online\":true,\"at\":1000}".to_bytes())
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  let now = host_shim::wall_ms()
+  let recent = now - 60000L
+  let stale = now - 8L * 24L * 60L * 60L * 1000L
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(20,'web','CHAT','20',?1)", [sql_db::int64_to_json(now)]).is_ok(), "thread")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('s-wait-ok','chat','CHAT/20','claude','cc','m','/tmp','t1',0,?1,?1,'ws1'),('s-wait-old','chat','CHAT/20','claude','cc','m','/tmp','t2',0,?1,?1,'ws1'),('s-wait-pend','chat','CHAT/20','claude','cc','m','/tmp','t3',0,?1,?1,'ws1')", [sql_db::int64_to_json(now)]).is_ok(), "sessions")
+  debug_assert(db.run("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,declared,need) VALUES('t-ok','s-wait-ok',20,'message',?1,?1,'need_human','approve'),('t-old','s-wait-old',20,'message',?2,?2,'need_human','old'),('t-pend','s-wait-pend',20,'message',?1,?1,'need_human','pending')", [sql_db::int64_to_json(recent), sql_db::int64_to_json(stale)]).is_ok(), "turns")
+  debug_assert(db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(20,1,'s-wait-pend',NULL)", []).is_ok(), "pending delivery")
+
+  let viewer = host_mesh::Viewer::{ sub: "u1", email: "u1@example.com", name: "U1", role: "owner", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+  debug_assert(presence_online_at(dir), "P2-4: presence.json online:true -> reached:true")
+  let tasks : Array[base_codec::Json] = []
+  let waiting = member_waiting_tasks(db, viewer, now, Map::new(), tasks)
+  debug_assert(waiting == 1, "P2-5: only recent session without pending delivery counted as waiting")
+  let tasks_json = base_codec::json_stringify(base_codec::json_arr(tasks))
+  debug_assert(tasks_json.contains("s-wait-ok") && !tasks_json.contains("s-wait-old") && !tasks_json.contains("s-wait-pend"), "P2-5: tasks includes only s-wait-ok")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "R4 P1: attachment-only person_thread_entry_json matches stored GET entries attachments" {
+  let dir = "/tmp/sf-att-entry-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 1) { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(30,'web','CHAT','30',1000)", []).is_ok(), "thread")
+  let att_raw = "[{\"name\":\"shot.png\",\"path\":\"/tmp/uploads/shot.png\",\"type\":\"image/png\",\"size\":123}]"
+  let (n, _) = match station_store::insert_message_in_tx(db, station_store::NewMessage::{thread:30L,ts:None,author_kind:"person",author:"u1@example.com",agent_identity:None,text:Some(""),attachments:Some(att_raw),quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:2000L}) {
+    Ok(p) => p
+    Err(e) => panic("insert: " + e.message)
+  }
+  let ts = station_store::format_message_ts(2000L, n)
+  let live_entry = person_thread_entry_json(30L, n, ts, "u1@example.com", "", Some(att_raw), 2000L)
+  let stored_att = match db.first("SELECT attachments FROM entries WHERE thread=30 AND n=?1", [sql_db::int64_to_json(n)]) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r, "attachments")) { Ok(v) => v; Err(e) => panic(e) }
+    _ => panic("missing stored entry")
+  }
+  debug_assert(base_codec::json_stringify(prop(live_entry, "attachments")) == base_codec::json_stringify(stored_att), "live thread event attachments must match stored entry attachments")
+  debug_assert(base_codec::json_stringify(prop(live_entry, "attachments")).contains("shot.png"), "attachment filename preserved")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

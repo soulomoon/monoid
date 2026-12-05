@@ -1,4 +1,4 @@
-// The MoonBit builders of an older store's edit and said lookups (station/mb, src/legacy) keep them up as said-worker.ts
+// The reader's builders of an older store's edit and said lookups (stillfail-pion) keep them up as said-worker.ts
 // does (`legacyEdits`, `legacySaid`): for the same store, step by step, the same answers and the same tables, with an
 // older writer changing messages and edits meanwhile; a store whose merged view must be switched first is left to the
 // station's writer (read/pool.ts `repairEdits`).
@@ -8,13 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { legacyEditsMaintenanceStep, legacyMergedReadReady } from "./reference/backfill/legacy-edits-build.ts";
 import { hasLegacySaid, installLegacySaid, legacySaidMaintenanceStep, legacySaidScanReady, legacySaidStep } from "./reference/backfill/legacy-said-build.ts";
 import { repairMergedEditLookup } from "../src/store/schema.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// What the said worker did for each kind's ask (read/said-worker.ts before the program took it).
 const worker = {
@@ -77,8 +77,8 @@ function tables(db: DatabaseSync, prefix: string): string {
 }
 
 for (const [kind, prefix] of [["legacy-edits", "legacy_edit"], ["legacy-said", "legacy_said"]] as [Kind, string][]) {
-  test(`the MoonBit builder keeps ${kind} up as the worker does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's builder keeps ${kind} up as the worker does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(), mb = old();
     const builder = new MbProcess(binary!, ["--builder", kind, "--db", mb.path]);
     try {
@@ -109,7 +109,7 @@ for (const [kind, prefix] of [["legacy-edits", "legacy_edit"], ["legacy-said", "
 }
 
 for (const [kind, prefix, step] of [["legacy-said", "legacy_said", legacySaidMaintenanceStep], ["legacy-edits", "legacy_edit", legacyEditsMaintenanceStep]] as const) {
-  test(`the MoonBit session backfill keeps ${kind} up after a handover as the TypeScript does`, async () => {
+  test(`the reader's session backfill keeps ${kind} up after a handover as the TypeScript does`, async () => {
     assert.notEqual(binary, null);
     const ts = old(), mb = old();
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);

@@ -16,7 +16,7 @@ import { Views, chatDerive, type ViewsEnv } from "../src/views/views.ts";
 type J = any;
 
 /// The views this rig routes to `Views` unless asked for every one of theirs (`all`); the rest it only notes as started.
-const VIEWS = new Set(["chats", "chatRow", "chatSearch", "stations", "stationNet", "connects", "connect", "connectCandidates", "chat", "history", "archive", "workspaceMarks", "chatJobs", "imageNear", "longJobs", "usage", "profiles", "profilesWhole", "profile"]);
+const VIEWS = new Set(["chats", "chatRow", "chatSearch", "stations", "stationNet", "connects", "connect", "connectCandidates", "chat", "history", "archive", "workspaceMarks", "chatJobs", "imageNear", "longJobs", "usage", "usageWorkload", "profiles", "profilesWhole", "profile"]);
 
 export class Router implements Source {
   views!: Views;
@@ -85,7 +85,7 @@ export function setup(options: RigOptions = {}) {
   // What the stations hold is in the account's database (data.ts), as in a core: the test writes it there.
   const data = new Data(host, runner, { owner: () => "s1", derive: chatDerive });
   Effect.runSync(data.open(["s1"]));
-  store.setHeld((topic) => data.shared(topic), (topic) => data.release(topic));
+  store.setHeld((topic, forUi) => (forUi ? data.held(topic) : data.shared(topic)), (topic) => data.release(topic));
   data.onChange((topic) => store.changed(topic));
   const router = new Router();
   const views = new Views({

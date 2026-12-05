@@ -1,4 +1,4 @@
-// The reads the station's own parts ask in the background, by the MoonBit reader (station/mb src/readops/background.mbt;
+// The reads the station's own parts ask in the background, by the reader (stillfail-pion;
 // read/pool.ts MOVED) as the worker reads them, on the same database: the sessions at work (a turn, a process, a job of
 // each kind, a wait; archived; before the running jobs' lookup is prepared), a week's archive-policy checks (failed,
 // recommended, past twenty chats an option, another workspace's, the home one's, before their lookups), and the people
@@ -8,14 +8,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads what the station asks in the background as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads what the station asks in the background as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-background-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const db = store.db;

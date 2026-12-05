@@ -1,7 +1,7 @@
 // Black-box stdio framing and lifecycle contract tests for any `stillfail-reader` binary.
 //
-// Targets `STILLFAIL_READER_CANDIDATE` when set, otherwise the shipped MoonBit `stillfail-reader`
-// (`mbReaderBinary()`). Never silently skips when the binary is missing.
+// Targets `STILLFAIL_READER_CANDIDATE` when set, otherwise the station's reader `stillfail-pion`
+// (`pionBinary()`). Never silently skips when the binary is missing.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, normalize, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 
 const CHILD_TIMEOUT_MS = 15_000;
 
@@ -19,10 +19,10 @@ function resolveCandidateBinary(): string {
     assert.ok(existsSync(injected), `STILLFAIL_READER_CANDIDATE does not exist: ${injected}`);
     return injected;
   }
-  const binary = mbReaderBinary();
+  const binary = pionBinary();
   assert.ok(
     binary !== null,
-    "stillfail-reader binary not found; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run reader -- ...`",
+    "stillfail-pion binary not found; set STILLFAIL_READER_CANDIDATE or run via `node ../scripts/native.ts run pion-reader -- ...`",
   );
   return binary;
 }

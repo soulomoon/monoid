@@ -153,10 +153,10 @@ test("a search remains available during handover and prepares its scope in the b
     const keys = (found: Awaited<ReturnType<typeof query>>) => found.groups.flatMap((group) => group.hits.map((hit) => hit.key));
     assert.deepEqual(keys(await query()), [`c:${thread}`]);
     assert.equal(writer.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'search_scope_meta'").get(), undefined);
-    priority[0] = 1;
+    Atomics.store(priority, 0, 1);
     previous.resolve();
     assert.deepEqual(keys(await query()), [`c:${thread}`], "a foreground write does not hold up the old read");
-    priority[0] = 0;
+    Atomics.store(priority, 0, 0);
     const waitReady = async () => {
       const end = Date.now() + 10_000;
       while (readSearchScopePage(writer.db, mine, null, thread, 10) === null) {
@@ -164,15 +164,28 @@ test("a search remains available during handover and prepares its scope in the b
         await delay(10);
       }
     };
+    const waitIdle = async () => {
+      const end = Date.now() + 10_000;
+      while (Atomics.load(priority, 1) !== 0) {
+        if (Date.now() >= end) throw new Error("search scope worker did not release backfill permit");
+        await delay(5);
+      }
+    };
     await waitReady();
     assert.deepEqual(readSearchScopePage(writer.db, mine, null, thread, 10), [thread]);
+    // Pause background backfill and wait for any in-flight lane step (e.g. members_done after threads_done)
+    // to finish before invalidating sessions, so repair cannot complete before the null-scope assertion and
+    // the fallback query below genuinely exercises the unrepaired path.
+    Atomics.store(priority, 0, 1);
+    await waitIdle();
     writer.db.prepare("UPDATE sessions SET ws = 'away' WHERE key = 's'").run();
     assert.equal(readSearchScopePage(writer.db, mine, null, thread, 10), null);
     assert.deepEqual(keys(await query()), [], "the old path checks the current session while repair waits");
+    Atomics.store(priority, 0, 0);
     await waitReady();
     assert.deepEqual(readSearchScopePage(writer.db, mine, null, thread, 10), []);
   } finally {
-    priority[0] = 0;
+    Atomics.store(priority, 0, 0);
     previous.resolve();
     await search.stop();
     writer.close();

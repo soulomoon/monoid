@@ -1,0 +1,154 @@
+import "base_codec"
+import "host_native"
+import "host_runtime"
+import "net"
+import "station_devices"
+
+extern "C" fn hd_device_mdns_open(query : Ptr, length : Int) -> Int
+extern "C" fn hd_device_mdns_close(fd : Int) -> Unit
+extern "C" fn hd_device_mdns_read(fd : Int, packet : Ptr, capacity : Int) -> Int
+
+fn android_mdns_query() -> Bytes {
+  let services = [station_devices::MDNS_SVC_REMOTE, station_devices::MDNS_SVC_ADB_CONNECT, station_devices::MDNS_SVC_ADB_PAIR]
+  let out : Array[Int] = [0,0,0,0,0,3,0,0,0,0,0,0]
+  for service in services {
+    for label in service.split(".") {
+      let raw = label.to_bytes()
+      out.push(raw.length())
+      for i in 0..<raw.length() { out.push(raw[i].to_int()) }
+    }
+    // End of name, PTR request, Internet class with unicast response requested.
+    let ptr_question = [0,0,12,128,1]
+    for b in ptr_question { out.push(b) }
+  }
+  let bytes = Bytes::new(out.length())
+  for i in 0..<out.length() { bytes[i] = out[i].to_byte() }
+  bytes
+}
+
+fn android_mdns_scan(w : World, stop : host_runtime::CancelToken, ms : Int) -> Array[station_devices::AndroidTvCandidate] {
+  let q = android_mdns_query()
+  let data = ptr_alloc(q.length().to_int64())
+  for i in 0..<q.length() { ptr_write_u8(data, i.to_int64(), q[i].to_int()) }
+  let fd = hd_device_mdns_open(data, q.length())
+  ptr_free(data)
+  if fd < 0 { return [] }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => { hd_device_mdns_close(fd); return [] } }
+  let records : Array[station_devices::ParsedMdnsRecords] = []
+  let packet = ptr_alloc(65536L)
+  if reactor.add(w, fd, fd, net::EV_READ) {
+    let deadline = clock_monotonic_us() + ms.to_int64() * 1000L
+    while records.length() < 512 && !host_runtime::cancelled(stop) {
+      let left = (deadline - clock_monotonic_us()) / 1000L
+      if left <= 0L { break }
+      let events = match reactor.wait(w, left.to_int()) { Ok(events) => events; Err(_) => break }
+      let mut ended = false
+      for event in events {
+        match event {
+          Source(_, _) => {
+            let length = hd_device_mdns_read(fd, packet, 65536)
+            if length > 0 { records.push(station_devices::parse_mdns_packet(bytes_from_ptr(packet, length))) }
+            else { ended = true }
+          }
+          Cancelled | Timeout => ended = true
+        }
+      }
+      if ended { break }
+    }
+    reactor.remove(w, fd)
+  }
+  ptr_free(packet)
+  reactor.close(w)
+  hd_device_mdns_close(fd)
+  station_devices::merge_mdns_records(records)
+}
+
+fn android_host_probe(w : World, stop : host_runtime::CancelToken, host : String, port : Int, timeout_ms : Int) -> Bool {
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { return false }
+  let connected = host_native::sock_dial(host, port, wake, timeout_ms)
+  host_runtime::unsubscribe(w, stop, wake)
+  match connected {
+    Ok(conn) => { host_native::sock_close(conn); true }
+    Err(_) => false
+  }
+}
+
+fn android_host_candidates(w : World, stop : host_runtime::CancelToken, spec : String, timeout_ms : Int) -> Array[station_devices::AndroidTvCandidate] {
+  let colons = spec.split(":").length() - 1
+  let has_port = if spec.starts_with("[") { spec.contains("]:") } else { colons == 1 }
+  let pair = if has_port { station_devices::host_port(spec) } else { None }
+  let (host, explicit) = match pair {
+    Some(p) if p.port > 0 && p.port <= 65535 => (p.host, Some(p.port))
+    _ => (if spec.starts_with("[") && spec.ends_with("]") { spec.slice(1,spec.length()-1) } else { spec }, None)
+  }
+  if host == "" || host.contains("\u{0}") { return [] }
+  let adb = explicit.unwrap_or(5555)
+  let remote_present : Channel[Bool] = Channel::new(1)
+  let adb_present : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { let _ = remote_present.send(android_host_probe(w, stop, host, 6467, timeout_ms)) })
+    spawn(s, fn() -> Unit { let _ = adb_present.send(android_host_probe(w, stop, host, adb, timeout_ms)) })
+  })
+  let has_remote = remote_present.recv().unwrap_or(false)
+  let has_adb = adb_present.recv().unwrap_or(false)
+  if !has_remote && !has_adb { return [] }
+  let protocols : Array[station_devices::AndroidTvCandidateProtocol] = []
+  if has_remote {
+    protocols.push(station_devices::AndroidTvCandidateProtocol::{
+      protocol:"atv_remote",pairing:"mandatory",port:Some(6466),pair_port:Some(6467),adb_mode:None,
+    })
+  }
+  if has_adb {
+    protocols.push(station_devices::AndroidTvCandidateProtocol::{
+      protocol:"adb",pairing:"optional",port:Some(adb),pair_port:None,adb_mode:Some(if adb == 5555 { "legacy_tcp" } else { "tls_wireless" }),
+    })
+  }
+  [station_devices::AndroidTvCandidate::{
+    identifier:if explicit.is_some() { host + ":" + adb.to_string() } else { host },
+    name:"Android TV (" + host + ")",address:host,model:"Android TV",
+    remote_port:if has_remote { Some(6466) } else { None },
+    adb_port:if has_adb { Some(adb) } else { None },
+    adb_pair_port:None,protocols,already_added:false,
+  }]
+}
+
+fn optional_scan_port(fields : Array[(String, base_codec::Json)], key : String, value : Option[Int]) -> Unit {
+  match value { Some(port) => fields.push((key, base_codec::json_int(port))); None => () }
+}
+
+fn android_candidate_json(card : station_devices::AndroidTvCandidate) -> base_codec::Json {
+  let protocols : Array[base_codec::Json] = []
+  for protocol in card.protocols {
+    let fields = [("protocol", base_codec::json_str(protocol.protocol)), ("pairing", base_codec::json_str(protocol.pairing))]
+    optional_scan_port(fields, "port", protocol.port)
+    optional_scan_port(fields, "pairPort", protocol.pair_port)
+    match protocol.adb_mode { Some(mode) => fields.push(("adbMode", base_codec::json_str(mode))); None => () }
+    protocols.push(base_codec::json_obj(fields))
+  }
+  let fields = [
+    ("identifier", base_codec::json_str(card.identifier)),
+    ("name", base_codec::json_str(card.name)),
+    ("address", base_codec::json_str(card.address)),
+    ("model", base_codec::json_str(card.model)),
+    ("protocols", base_codec::json_arr(protocols)),
+  ]
+  optional_scan_port(fields, "remotePort", card.remote_port)
+  optional_scan_port(fields, "adbPort", card.adb_port)
+  optional_scan_port(fields, "adbPairPort", card.adb_pair_port)
+  base_codec::json_obj(fields)
+}
+
+pub fn android_tv_scan(w : World, stop : host_runtime::CancelToken, host : String, timeout_ms : Option[Int]) -> Array[base_codec::Json] {
+  let cards = if host != "" {
+    let asked = timeout_ms.unwrap_or(2000)
+    android_host_candidates(w, stop, host, if asked > 5000 { 5000 } else if asked < 0 { 0 } else { asked })
+  } else {
+    let asked = timeout_ms.unwrap_or(2500)
+    android_mdns_scan(w, stop, if asked < 300 { 300 } else if asked > 10000 { 10000 } else { asked })
+  }
+  let out : Array[base_codec::Json] = []
+  for card in cards { out.push(android_candidate_json(card)) }
+  out
+}

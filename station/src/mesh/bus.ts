@@ -20,6 +20,8 @@ export class NoLink extends Error {}
 export const BYTES = Symbol("bytes");
 /// An optional check made immediately before a transport writes each piece.
 export const CHECK_BYTES = Symbol("check-bytes");
+/// Marks an inbound request admitted via unverified safe-mode bootstrap (mesh/peer.ts), never settable over JSON.
+export const BOOTSTRAP_PEER = Symbol("bootstrap-peer");
 export type Bytes = AsyncIterable<Buffer> & { [CHECK_BYTES]?: () => void };
 /// One connection's round trip now (its chosen path's), by the station it goes to.
 export type Rtt = { key: string; ms: number };
@@ -61,7 +63,7 @@ export const MESH_WAIT_MS = 30_000;
 const methodOf = (request: Json): string => (request !== null && typeof request === "object" && typeof request.method === "string" ? request.method : "");
 
 export class PeerBus {
-  private call: (PeerCall & { rtts?: () => Rtt[] }) | null = null;
+  private call: (PeerCall & { rtts?: () => Rtt[]; connected?: (key: string) => boolean }) | null = null;
   private attached: Promise<void>;
   private markAttached!: () => void;
   private readonly waitMs: number;
@@ -87,7 +89,7 @@ export class PeerBus {
   }
 
   /// The transport is there (mesh/mesh.ts): what waited for it is asked, what follows it starts.
-  attach(call: PeerCall & { rtts?: () => Rtt[] }): void {
+  attach(call: PeerCall & { rtts?: () => Rtt[]; connected?: (key: string) => boolean }): void {
     this.call = call;
     this.markAttached();
     for (const f of this.onAttach.splice(0)) f();
@@ -101,6 +103,11 @@ export class PeerBus {
   /// The round trip of each connection to another station now (none before the transport is there).
   rtts(): Rtt[] {
     return this.call?.rtts?.() ?? [];
+  }
+
+  /// Whether an open connection to station `key` is kept now (none before the transport is there).
+  connected(key: string): boolean {
+    return this.call?.connected?.(key) ?? false;
   }
 
   /// `f` once the transport is there (at once if it is).

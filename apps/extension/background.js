@@ -9,6 +9,27 @@
 const ORIGIN = "https://app.still.fail";
 const WIDTH = 420;
 const HEIGHT = 640;
+const POPUPS_KEY = "sharePopups";
+
+async function readPopups() {
+  try {
+    const data = await chrome.storage.session.get({ [POPUPS_KEY]: [] });
+    return new Set(Array.isArray(data[POPUPS_KEY]) ? data[POPUPS_KEY].filter((id) => typeof id === "number") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+async function writePopups(set) {
+  await chrome.storage.session.set({ [POPUPS_KEY]: [...set] }).catch(() => {});
+}
+
+chrome.windows.onRemoved.addListener((id) => {
+  void readPopups().then((set) => {
+    if (!set.delete(id)) return;
+    return writePopups(set);
+  });
+});
 
 /** Where still.fail is: the options page's (a dev cloud), else the app's. */
 async function origin() {
@@ -33,7 +54,12 @@ async function share({ url, title, text }) {
   const place = front && typeof front.left === "number" && typeof front.width === "number"
     ? { left: Math.round(front.left + (front.width - WIDTH) / 2), top: Math.round((front.top ?? 0) + 72) }
     : {};
-  await chrome.windows.create({ url: at, type: "popup", width: WIDTH, height: HEIGHT, focused: true, ...place });
+  const created = await chrome.windows.create({ url: at, type: "popup", width: WIDTH, height: HEIGHT, focused: true, ...place });
+  if (created?.id !== undefined) {
+    const set = await readPopups();
+    set.add(created.id);
+    await writePopups(set);
+  }
 }
 
 const MENU = [
@@ -79,10 +105,12 @@ const STAYS_MS = 1200;
  * which goes there as a link inside the app does (the page's `stillfailNavigate` message, cloud/CloudApp.tsx), else a
  * new tab. Then the small window closes. Only for still.fail itself (where the options say it is).
  */
-async function openInApp(open, popup) {
+async function openInApp(open, senderUrl, popup) {
   const at = new URL(open);
   const home = await origin();
-  if (at.origin !== home) throw new Error(`not ${home}`);
+  let from = null;
+  try { from = typeof senderUrl === "string" ? new URL(senderUrl).origin : null; } catch {}
+  if (from !== home || at.origin !== home) throw new Error(`not ${home}`);
   const path = at.pathname + at.search + at.hash;
   const tabs = await chrome.tabs.query({ url: `${home}/*`, windowType: "normal" }).catch(() => []);
   const tab = tabs.sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
@@ -99,12 +127,20 @@ async function openInApp(open, popup) {
     await chrome.tabs.create({ url: at.href, active: true, ...(front?.id !== undefined ? { windowId: front.id } : {}) });
     if (front?.id !== undefined) await chrome.windows.update(front.id, { focused: true });
   }
-  if (popup !== undefined) setTimeout(() => { chrome.windows.remove(popup).catch(() => {}); }, STAYS_MS);
+  if (popup !== undefined) {
+    const set = await readPopups();
+    if (set.has(popup)) {
+      set.delete(popup);
+      await writePopups(set);
+      const win = await chrome.windows.get(popup).catch(() => null);
+      if (win?.type === "popup") setTimeout(() => { chrome.windows.remove(popup).catch(() => {}); }, STAYS_MS);
+    }
+  }
 }
 
 // The small window's page, a chat picked (web/src/shareIn.ts openFromPopup).
 chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
   if (typeof message?.open !== "string") return false;
-  openInApp(message.open, sender.tab?.windowId).then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
+  openInApp(message.open, sender.url ?? sender.tab?.url, sender.tab?.windowId).then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
   return true;
 });

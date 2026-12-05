@@ -1,24 +1,15 @@
 // Background job lifecycle manager (`station/src/jobs/jobs.ts` & `station/src/jobs/preview.ts`)
 // built directly over `station_sys::ChildProcess`, `station_sys::random_hex`, and `admit`.
-//
-// Persistent process model (`startLasting` default, `pipe_stdio = false`):
-// - Jobs run in their own process group (`new_pgid = true`) with `stdio: ignore` via `JOB_WRAPPER`
-//   (`exec >>"$log" 2>&1; /bin/sh -c "$1"; code=$?; printf '%s' "$code" > "$2.tmp" && mv -f "$2.tmp" "$2"; exit "$code"`),
-//   so station restarts/handovers never break pipes or send SIGPIPE to jobs.
-// - Job metadata persists atomically (`0600`) to `<data>/jobs/state/<id>.json` so `relaunch()`
-//   adopts live jobs, reads `.exit` files for jobs that exited during restart, and relaunches gone ones.
-// - Optional piped mode (`pipe_stdio = true`) waits for `ProcExit` + `ProcStdoutEof` + `ProcStderrEof`
-//   before closing the child handle so trailing output is never dropped.
 
 import "admit"
 import "base_codec"
+import "station_common"
 import "nodepath"
 import "station_sys"
 
 pub let JOB_LOGS_KEPT_MS : Int64 = 1209600000.to_int64() // 14 days
 pub let JOB_FILES_ORPHAN_MS : Int64 = 3600000.to_int64() // 1 hour
 pub let JOB_LOG_LINES_DEFAULT : Int = 50
-pub let JOB_NOTICES_SHOWN : Int = 20
 pub let JOB_NOTIFY_BODY_LIMIT : Int = 64 * 1024
 pub let JOB_STOP_GRACE_MS : Int64 = 5000.to_int64()
 pub let STILL_OURS_TOLERANCE_MS : Int64 = 5000.to_int64()
@@ -126,6 +117,14 @@ pub fn job_state_is_up(s : JobState) -> Bool {
   }
 }
 
+pub fn job_state_to_store_str(s : JobState, has_port : Bool) -> String {
+  match s {
+    JobState::Stopping => "running"
+    JobState::Queued => if has_port { "exited" } else { "running" }
+    _ => job_state_to_str(s)
+  }
+}
+
 pub struct JobNotice {
   pub at : Int64
   pub text : String
@@ -148,9 +147,10 @@ pub struct JobRecord {
   pub mut restarts : Int
   pub log_path : String
   pub watch : Bool
-  pub queued : Bool
+  pub mut queued : Bool
   pub screen : Bool
   pub small : Bool
+  pub mut ran_at : Option[Int64]
   pub notices : Array[JobNotice]
   pub mut next_restart_at : Option[Int64]
   pub mut stop_deadline_at : Option[Int64]
@@ -210,124 +210,11 @@ pub fn JobRecord::to_json(self : JobRecord) -> base_codec::Json {
   base_codec::json_obj(fields)
 }
 
-fn job_state_persist_json(j : JobRecord) -> String {
-  let fields : Array[(String, base_codec::Json)] = [
-    ("id", base_codec::json_str(j.id)),
-    ("session", base_codec::json_str(j.session)),
-    ("name", base_codec::json_str(j.name)),
-    ("command", base_codec::json_str(j.command)),
-    ("cwd", base_codec::json_str(j.cwd)),
-    (
-      "port",
-      match j.port {
-        Some(p) => base_codec::json_int(p)
-        None => base_codec::json_null()
-      },
-    ),
-    ("token", base_codec::json_str(j.token)),
-    ("state", base_codec::json_str(job_state_to_str(j.state))),
-    (
-      "pgid",
-      match j.pgid {
-        Some(p) => base_codec::json_int(p)
-        None => base_codec::json_null()
-      },
-    ),
-    (
-      "exitCode",
-      match j.exit_code {
-        Some(c) => base_codec::json_int(c)
-        None => base_codec::json_null()
-      },
-    ),
-    ("startedAt", base_codec::json_int64(j.started_at)),
-    ("startTimeMs", opt_i64_json(j.start_time_ms)),
-    ("endedAt", opt_i64_json(j.ended_at)),
-    ("restarts", base_codec::json_int(j.restarts)),
-    ("log", base_codec::json_str(j.log_path)),
-    ("watch", base_codec::json_bool(j.watch)),
-    ("queued", base_codec::json_bool(j.queued)),
-    ("screen", base_codec::json_bool(j.screen)),
-    ("small", base_codec::json_bool(j.small)),
-  ]
-  base_codec::json_stringify(base_codec::json_obj(fields))
-}
-
-fn job_json_str(j : base_codec::Json, key : String) -> String {
-  match base_codec::json_get(j, key) {
-    Some(base_codec::Json::Str(s)) => s
-    _ => ""
-  }
-}
-
-fn job_json_bool(j : base_codec::Json, key : String) -> Bool {
-  match base_codec::json_get(j, key) {
-    Some(base_codec::Json::Bool(b)) => b
-    _ => false
-  }
-}
-
-fn parse_persisted_job(text : String) -> Option[JobRecord] {
-  let j = match base_codec::json_parse(text) {
-    base_codec::JsonParseResult::Ok(v) => v
-    _ => return None
-  }
-  let id = job_json_str(j, "id")
-  if id.length() == 0 {
-    return None
-  }
-  let port = match json_opt_i64(j, "port") {
-    Some(p) => Some(p.to_int())
-    None => None
-  }
-  let pgid = match json_opt_i64(j, "pgid") {
-    Some(p) => Some(p.to_int())
-    None => None
-  }
-  let exit_code = match json_opt_i64(j, "exitCode") {
-    Some(c) => Some(c.to_int())
-    None => None
-  }
-  let started_at = match json_opt_i64(j, "startedAt") {
-    Some(t) => t
-    None => 0.to_int64()
-  }
-  let restarts = match json_opt_i64(j, "restarts") {
-    Some(r) => r.to_int()
-    None => 0
-  }
-  Some(JobRecord::{
-    id: id,
-    session: job_json_str(j, "session"),
-    name: job_json_str(j, "name"),
-    command: job_json_str(j, "command"),
-    cwd: job_json_str(j, "cwd"),
-    port: port,
-    token: job_json_str(j, "token"),
-    state: job_state_from_str(job_json_str(j, "state")),
-    pgid: pgid,
-    start_time_ms: json_opt_i64(j, "startTimeMs"),
-    exit_code: exit_code,
-    started_at: started_at,
-    ended_at: json_opt_i64(j, "endedAt"),
-    restarts: restarts,
-    log_path: job_json_str(j, "log"),
-    watch: job_json_bool(j, "watch"),
-    queued: job_json_bool(j, "queued"),
-    screen: job_json_bool(j, "screen"),
-    small: job_json_bool(j, "small"),
-    notices: [],
-    next_restart_at: None,
-    stop_deadline_at: None,
-  })
-}
-
 pub struct EndpointReply {
   pub status : Int
   pub body : base_codec::Json
 }
 
-/// Process backend abstraction over `station_sys::ChildProcess`, env inheritance, and CSPRNG tokens.
 pub struct ProcBackend {
   pub spawn_proc : (Int64, station_sys::SpawnOptions) -> Result[station_sys::ChildProcess, String]
   pub kill_handle : (station_sys::ChildProcess, Int, Bool) -> Int
@@ -338,7 +225,6 @@ pub struct ProcBackend {
   pub random_token : () -> Result[String, String]
 }
 
-/// Production backend backed directly by `station_sys` (inherits full host env + 24-byte CSPRNG token).
 pub fn real_proc_backend() -> ProcBackend {
   ProcBackend::{
     spawn_proc: fn(event_id : Int64, opts : station_sys::SpawnOptions) -> Result[station_sys::ChildProcess, String] {
@@ -361,9 +247,7 @@ pub fn real_proc_backend() -> ProcBackend {
       let out : Array[String] = []
       for i in 0..<raw.length() {
         let entry = raw[i]
-        // Strip internal launcher front socket var so child jobs never steal the station's mesh endpoint
-        // (`station/src/ops/agent-env.ts:98`).
-        if !sj_starts_with(entry, "STILLFAIL_MESH_FRONT=") {
+        if !station_common::str_has_prefix(entry, "STILLFAIL_MESH_FRONT=") {
           out.push(entry)
         }
       }
@@ -386,8 +270,6 @@ pub struct JobStartRequest {
   pub queued : Bool
   pub screen : Bool
   pub small : Bool
-  /// Default `false` (`startLasting` persistent wrapper with `stdio: ignore` + `.exit` file).
-  /// Set `true` only when the caller explicitly wants stdout/stderr piped through `host_shim`.
   pub pipe_stdio : Bool
 }
 
@@ -419,36 +301,26 @@ pub struct JobManager {
   pub fs : FsPort
   pub backend : ProcBackend
   pub mut notify_url : String
-  pub on_notify : (String, String) -> Unit
-  pub on_remote_changed : (JobRecord) -> Unit
+  pub mut on_unfollowed : (String) -> Unit
+  pub mut on_notice_committed : (String) -> Unit
+  pub mut on_notify : (String, String) -> Unit
+  pub mut on_remote_changed : (JobRecord) -> Unit
+  pub mut on_job_changed : (JobRecord) -> Unit
+  /// A job's environment as its session's member would have it (jobs.ts `withJobGitIdentity`: their Git commit
+  /// identity); as built where none is given.
+  pub mut env_for : (String, Array[String]) -> Array[String]
   pub jobs : Map[String, JobRecord]
   pub job_ids : Array[String]
   pub token_to_job : Map[String, String]
   active_by_job : Map[String, ActiveJobProc]
   event_to_job : Map[Int64, String]
-  /// Jobs adopted across station restart (not direct children of this process).
   followed_jobs : Map[String, Int]
-  /// Lingering process groups after leader exit awaiting grace-period SIGKILL (`endGroup`).
+  kill_sent_jobs : Map[String, Bool]
   ending_groups : Map[Int, Int64]
   mut ending_group_pgids : Array[Int]
   pub mut screen_claims : Array[admit::Claim]
   pub mut next_seq : Int64
   pub mut next_event_id : Int64
-}
-
-pub fn JobManager::detach_all_for_handover(self : JobManager) -> Unit {
-  let keys = self.active_by_job.keys()
-  for i in 0..<keys.length() {
-    let k = keys[i]
-    match self.active_by_job.get(k) {
-      Some(active) => {
-        let _ = (self.backend.close_handle)(active.child)
-        self.event_to_job.remove(active.event_id)
-      }
-      None => ()
-    }
-    self.active_by_job.remove(k)
-  }
 }
 
 pub fn JobManager::new(
@@ -464,7 +336,6 @@ pub fn JobManager::new(
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "bin"]))
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "exit"]))
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "state"]))
-  // Install `stillfail-job` helper script with 0755 so running jobs can invoke `notify`/`screen`/`show`.
   let script_path = nodepath::join(fs.sep, [jobs_dir, "bin", JOB_COMMAND_NAME])
   let _ = (fs.write_file_mode)(script_path, JOB_COMMAND_SCRIPT.to_bytes(), 493, false)
   let _ = (fs.chmod)(script_path, 493)
@@ -474,14 +345,19 @@ pub fn JobManager::new(
     fs: fs,
     backend: backend,
     notify_url: notify_url,
+    on_unfollowed: fn(_ : String) -> Unit {},
+    on_notice_committed: fn(_ : String) -> Unit {},
     on_notify: on_notify,
     on_remote_changed: on_remote_changed,
+    on_job_changed: fn(_j : JobRecord) -> Unit {},
+    env_for: fn(_s : String, env : Array[String]) -> Array[String] { env },
     jobs: Map::new(),
     job_ids: [],
     token_to_job: Map::new(),
     active_by_job: Map::new(),
     event_to_job: Map::new(),
     followed_jobs: Map::new(),
+    kill_sent_jobs: Map::new(),
     ending_groups: Map::new(),
     ending_group_pgids: [],
     screen_claims: [],
@@ -491,12 +367,12 @@ pub fn JobManager::new(
 }
 
 fn default_job_name(name : String, command : String) -> String {
-  let trimmed = sj_trim(name)
+  let trimmed = station_common::trim_ascii(name)
   if trimmed.length() > 0 {
-    return if trimmed.length() > 60 { sj_slice_str(trimmed, 0, 60) } else { trimmed }
+    return if trimmed.length() > 60 { station_common::slice_bytes_str(trimmed.to_bytes(), 0, 60) } else { trimmed }
   }
-  let cmd_t = sj_trim(command)
-  let parts = sj_split_byte(cmd_t, 32)
+  let cmd_t = station_common::trim_ascii(command)
+  let parts = cmd_t.split(" ")
   if parts.length() > 0 && parts[0].length() > 0 {
     parts[0]
   } else {
@@ -512,7 +388,7 @@ fn JobManager::state_file(self : JobManager, id : String) -> String {
   nodepath::join(self.fs.sep, [self.jobs_dir, "state", id + ".json"])
 }
 
-fn JobManager::persist_job(self : JobManager, job : JobRecord) -> Unit {
+fn JobManager::persist_job(self : JobManager, job : JobRecord, notify : Bool = true) -> Unit {
   let path = self.state_file(job.id)
   let tmp = path + ".tmp"
   if (self.fs.write_file_mode)(tmp, job_state_persist_json(job).to_bytes(), 384, false) {
@@ -520,10 +396,11 @@ fn JobManager::persist_job(self : JobManager, job : JobRecord) -> Unit {
   } else {
     let _ = (self.fs.remove_file)(tmp)
   }
+  if notify {
+    (self.on_job_changed)(job)
+  }
 }
 
-/// Builds the full child environment by inheriting `backend.base_env()`, prepending `<data>/jobs/bin`
-/// to `PATH`, and overlaying `STILLFAIL_JOB_*` / `STILLFAIL_PEER_HTTP` / `PORT`.
 pub fn JobManager::build_env(self : JobManager, job : JobRecord) -> Array[String] {
   let bin_dir = nodepath::join(self.fs.sep, [self.jobs_dir, "bin"])
   let path_sep = if self.fs.sep == "\\" { ";" } else { ":" }
@@ -532,11 +409,11 @@ pub fn JobManager::build_env(self : JobManager, job : JobRecord) -> Array[String
   let mut saw_path = false
   for i in 0..<base.length() {
     let entry = base[i]
-    let eq = sj_index_of(entry, "=", 0)
+    let eq = entry.index_of("=")
     if eq <= 0 {
       continue
     }
-    let k = sj_slice_str(entry, 0, eq)
+    let k = station_common::slice_bytes_str(entry.to_bytes(), 0, eq)
     if k == "STILLFAIL_JOB_ID"
     || k == "STILLFAIL_JOB_TOKEN"
     || k == "STILLFAIL_JOB_NOTIFY"
@@ -553,7 +430,7 @@ pub fn JobManager::build_env(self : JobManager, job : JobRecord) -> Array[String
     }
     if k == "PATH" {
       saw_path = true
-      let rest = sj_slice_str(entry, eq + 1, entry.length())
+      let rest = station_common::slice_bytes_str(entry.to_bytes(), eq + 1, entry.length())
       let new_path = if rest.length() > 0 { bin_dir + path_sep + rest } else { bin_dir }
       env.push("PATH=" + new_path)
     } else {
@@ -567,16 +444,16 @@ pub fn JobManager::build_env(self : JobManager, job : JobRecord) -> Array[String
   env.push("STILLFAIL_JOB_TOKEN=" + job.token)
   env.push("STILLFAIL_JOB_NOTIFY=" + self.notify_url)
   if self.notify_url.length() > 0 {
-    let peer_url = if sj_ends_with(self.notify_url, "/jobs/notify") {
-      sj_slice_str(self.notify_url, 0, self.notify_url.length() - 12) + "/peer"
+    let peer_url = if station_common::str_has_suffix(self.notify_url, "/jobs/notify") {
+      station_common::slice_bytes_str(self.notify_url.to_bytes(), 0, self.notify_url.length() - 12) + "/peer"
     } else {
       ""
     }
     if peer_url.length() > 0 {
       env.push("STILLFAIL_PEER_HTTP=" + peer_url)
     }
-    let screen_url = if sj_ends_with(self.notify_url, "/notify") {
-      sj_slice_str(self.notify_url, 0, self.notify_url.length() - 7) + "/screen"
+    let screen_url = if station_common::str_has_suffix(self.notify_url, "/notify") {
+      station_common::slice_bytes_str(self.notify_url.to_bytes(), 0, self.notify_url.length() - 7) + "/screen"
     } else {
       self.notify_url + "/screen"
     }
@@ -586,7 +463,24 @@ pub fn JobManager::build_env(self : JobManager, job : JobRecord) -> Array[String
     Some(p) => env.push("PORT=" + p.to_string())
     None => ()
   }
-  env
+  if station_common::str_has_prefix(job.session, "remote:") { env } else { (self.env_for)(job.session, env) }
+}
+
+pub fn lasting_job_args(command : String, exit_path : String, log_path : String) -> Array[String] {
+  ["-c", "exec >>\"$3\" 2>&1; " + JOB_WRAPPER, JOB_COMMAND_NAME, command, exit_path, log_path]
+}
+
+pub fn JobManager::prepare_job_files(self : JobManager, job : JobRecord) -> String {
+  let _ = (self.fs.mkdir_p)(nodepath::dirname(self.fs.sep, job.log_path))
+  if !(self.fs.exists)(job.log_path) {
+    let _ = (self.fs.write_file_mode)(job.log_path, Bytes::new(0), 384, false)
+  }
+  let exit_p = self.exit_file(job.id)
+  let _ = (self.fs.mkdir_p)(nodepath::dirname(self.fs.sep, exit_p))
+  let _ = (self.fs.remove_file)(exit_p)
+  let _ = (self.fs.remove_file)(exit_p + ".tmp")
+  let _ = (self.fs.remove_file)(exit_p + ".lost")
+  exit_p
 }
 
 fn JobManager::spawn_job_record(
@@ -594,23 +488,16 @@ fn JobManager::spawn_job_record(
   job : JobRecord,
   now_ms : Int64,
   pipe_stdio : Bool,
+  notify_changed : Bool = true,
 ) -> Result[Int, String] {
-  let _ = (self.fs.mkdir_p)(nodepath::dirname(self.fs.sep, job.log_path))
-  if !(self.fs.exists)(job.log_path) {
-    let _ = (self.fs.write_file_mode)(job.log_path, Bytes::new(0), 384, false)
-  }
-  let exit_p = self.exit_file(job.id)
-  let _ = (self.fs.remove_file)(exit_p)
-  let _ = (self.fs.remove_file)(exit_p + ".tmp")
-  let _ = (self.fs.remove_file)(exit_p + ".lost")
+  let exit_p = self.prepare_job_files(job)
 
   let event_id = self.next_event_id
   self.next_event_id = self.next_event_id + 1.to_int64()
   let args = if pipe_stdio {
     ["-c", job.command]
   } else {
-    // Persistent startLasting wrapper: redirects stdout+stderr to log and writes exit code atomically.
-    ["-c", "exec >>\"$3\" 2>&1; " + JOB_WRAPPER, JOB_COMMAND_NAME, job.command, exit_p, job.log_path]
+    lasting_job_args(job.command, exit_p, job.log_path)
   }
   let opts = station_sys::SpawnOptions::{
     program: "/bin/sh",
@@ -629,7 +516,7 @@ fn JobManager::spawn_job_record(
       job.ended_at = Some(now_ms)
       job.next_restart_at = None
       job.stop_deadline_at = None
-      self.persist_job(job)
+      self.persist_job(job, notify=notify_changed)
       Err(msg)
     }
     Ok(child) => {
@@ -640,6 +527,7 @@ fn JobManager::spawn_job_record(
         None => Some(now_ms)
       }
       job.started_at = now_ms
+      job.ran_at = Some(now_ms)
       job.ended_at = None
       job.exit_code = None
       job.next_restart_at = None
@@ -658,13 +546,12 @@ fn JobManager::spawn_job_record(
         },
       )
       self.event_to_job.set(event_id, job.id)
-      self.persist_job(job)
+      self.persist_job(job, notify=notify_changed)
       Ok(child.pid)
     }
   }
 }
 
-/// Starts a new background job (or web service when `req.port` is `Some`).
 pub fn JobManager::start(
   self : JobManager,
   req : JobStartRequest,
@@ -687,9 +574,22 @@ pub fn JobManager::start(
       id
     }
     None => {
-      let seq = self.next_seq
-      self.next_seq = self.next_seq + 1.to_int64()
-      "job_" + seq.to_string()
+      let id_seed = match (self.backend.random_token)() {
+        Ok(t) => {
+          if t.length() < 8 {
+            return Err("random job id token too short")
+          }
+          station_common::slice_bytes_str(t.to_bytes(), 0, 8)
+        }
+        Err(e) => return Err("failed to generate job id: " + e)
+      }
+      let mut cand = "job_" + id_seed
+      while self.jobs.contains(cand) {
+        let seq = self.next_seq
+        self.next_seq = self.next_seq + 1.to_int64()
+        cand = "job_" + id_seed + "_" + seq.to_string()
+      }
+      cand
     }
   }
   let token = match (self.backend.random_token)() {
@@ -722,6 +622,7 @@ pub fn JobManager::start(
     queued: req.queued,
     screen: req.screen,
     small: req.small,
+    ran_at: None,
     notices: [],
     next_restart_at: None,
     stop_deadline_at: None,
@@ -729,21 +630,21 @@ pub fn JobManager::start(
   self.jobs.set(job_id, job)
   self.job_ids.push(job_id)
   self.token_to_job.set(token, job_id)
-  match self.spawn_job_record(job, now_ms, req.pipe_stdio) {
+  match self.spawn_job_record(job, now_ms, req.pipe_stdio, notify_changed=false) {
     Ok(_) => Ok(job)
     Err(e) => Err(e)
   }
 }
 
 fn JobManager::tell_job(self : JobManager, job : JobRecord, text : String) -> Unit {
-  if sj_starts_with(job.session, "remote:") {
+  if station_common::str_has_prefix(job.session, "remote:") {
     (self.on_remote_changed)(job)
   } else {
     (self.on_notify)(job.session, text)
   }
 }
 
-fn JobManager::read_exit_file(self : JobManager, id : String) -> Option[Int] {
+pub fn JobManager::read_exit_file(self : JobManager, id : String) -> Option[Int] {
   match (self.fs.read_file)(self.exit_file(id)) {
     Some(text) => {
       match sj_parse_int64(text) {
@@ -762,11 +663,18 @@ fn JobManager::finalize_job_exit(
   was_stopping : Bool,
   now_ms : Int64,
 ) -> Unit {
-  let ran_ms = (now_ms - job.started_at).to_double()
+  let run_start = match job.start_time_ms {
+    Some(t) => t
+    None => match job.ran_at {
+      Some(t) => t
+      None => job.started_at
+    }
+  }
+  let ran_ms = (now_ms - run_start).to_double()
   job.exit_code = exit_code
   job.ended_at = Some(now_ms)
   job.stop_deadline_at = None
-  // Clean up any lingering process-group members after leader exited (`endGroup`: SIGTERM + grace -> SIGKILL).
+  self.kill_sent_jobs.remove(job.id)
   match job.pgid {
     Some(pgid) => {
       if pgid > 0 && (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, true) == 0 {
@@ -781,9 +689,10 @@ fn JobManager::finalize_job_exit(
   }
   if was_stopping {
     job.state = JobState::Stopped
+    job.pgid = None
     job.next_restart_at = None
     self.persist_job(job)
-    if sj_starts_with(job.session, "remote:") {
+    if station_common::str_has_prefix(job.session, "remote:") {
       (self.on_remote_changed)(job)
     }
     return
@@ -803,11 +712,9 @@ fn JobManager::finalize_job_exit(
       self.tell_job(job, job_named(job) + " exited with code " + code_str + "; restarting.")
     }
     None => {
-      let ok_zero = match exit_code {
-        Some(0) => true
-        _ => false
-      }
-      job.state = if ok_zero { JobState::Exited } else { JobState::Failed }
+      // (ended by itself, whatever its code: `exited`, as Node's `#jobs` keeps it, the code saying how it went)
+      job.state = JobState::Exited
+      job.pgid = None
       self.persist_job(job)
       self.tell_job(job, job_named(job) + " ended with code " + code_str + ".")
     }
@@ -824,7 +731,6 @@ fn JobManager::maybe_complete_active(
     Some(st) => st
     None => return
   }
-  // In piped mode, wait until stdout EOF and stderr EOF both arrive before closing handle.
   if active.pipe_stdio && (!active.stdout_eof || !active.stderr_eof) {
     return
   }
@@ -835,8 +741,6 @@ fn JobManager::maybe_complete_active(
   self.finalize_job_exit(job, Some(status.code), was_stopping, now_ms)
 }
 
-/// Processes a `station_sys::SysEvent` delivered by the host event loop for `event_id`.
-/// Returns `true` if the event belonged to a tracked job.
 pub fn JobManager::handle_sys_event(
   self : JobManager,
   event_id : Int64,
@@ -858,13 +762,13 @@ pub fn JobManager::handle_sys_event(
   match ev {
     station_sys::SysEvent::ProcStdout(bytes) => {
       if bytes.length() > 0 {
-        let _ = (self.fs.append_file)(job.log_path, sj_bytes_to_str(bytes))
+        let _ = (self.fs.append_file)(job.log_path, (bytes).to_string())
       }
       true
     }
     station_sys::SysEvent::ProcStderr(bytes) => {
       if bytes.length() > 0 {
-        let _ = (self.fs.append_file)(job.log_path, sj_bytes_to_str(bytes))
+        let _ = (self.fs.append_file)(job.log_path, (bytes).to_string())
       }
       true
     }
@@ -887,10 +791,7 @@ pub fn JobManager::handle_sys_event(
   }
 }
 
-/// Checks whether a persisted `pgid` still belongs to `job` (`station/src/ops/group.ts` `stillOurs`):
-/// verifies the process start time matches within `STILL_OURS_TOLERANCE_MS` (5 seconds) so a reused
-/// PID is never adopted or signalled.
-fn JobManager::still_ours(self : JobManager, job : JobRecord, pgid : Int) -> Bool {
+pub fn JobManager::still_ours(self : JobManager, job : JobRecord, pgid : Int) -> Bool {
   if pgid <= 0 {
     return false
   }
@@ -904,294 +805,11 @@ fn JobManager::still_ours(self : JobManager, job : JobRecord, pgid : Int) -> Boo
       diff < STILL_OURS_TOLERANCE_MS && (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, true) == 0
     }
     None => {
-      // Leader exited; on Unix a pgid cannot be reused while any member remains.
       (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, true) == 0
     }
   }
 }
 
-/// Station restart/handover adoption (`jobs.ts` `relaunch`):
-/// loads persisted job records from `<data>/jobs/state/*.json`, checks `.exit` files and
-/// `still_ours(job, pgid)` (start-time check within 5s, preventing PID-reuse hijacking),
-/// adopts still-running jobs into `followed_jobs`, finalizes jobs that ended while the station
-/// was down, marks lost `remote_*` jobs as `Failed` (never re-spawning remote tasks), and
-/// relaunches non-remote jobs whose process died without an exit file (e.g. machine reboot).
-pub fn JobManager::relaunch(self : JobManager, now_ms : Int64) -> JobRelaunchReport {
-  let adopted : Array[String] = []
-  let finished : Array[String] = []
-  let relaunched : Array[String] = []
-  let state_dir = nodepath::join(self.fs.sep, [self.jobs_dir, "state"])
-  let files = match (self.fs.read_dir)(state_dir) {
-    Some(fs_list) => fs_list
-    None => return JobRelaunchReport::{ adopted: adopted, finished: finished, relaunched: relaunched }
-  }
-  for i in 0..<files.length() {
-    let fname = files[i]
-    if !sj_ends_with(fname, ".json") {
-      continue
-    }
-    let full = nodepath::join(self.fs.sep, [state_dir, fname])
-    let text = match (self.fs.read_file)(full) {
-      Some(t) => t
-      None => continue
-    }
-    let job = match parse_persisted_job(text) {
-      Some(j) => j
-      None => continue
-    }
-    if !self.jobs.contains(job.id) {
-      self.jobs.set(job.id, job)
-      self.job_ids.push(job.id)
-      if job.token.length() > 0 {
-        self.token_to_job.set(job.token, job.id)
-      }
-    }
-    if !job_state_is_up(job.state) {
-      continue
-    }
-    let was_stopping = match job.state {
-      JobState::Stopping => true
-      _ => false
-    }
-    let ours = match job.pgid {
-      Some(pgid) => self.still_ours(job, pgid)
-      None => false
-    }
-    match self.read_exit_file(job.id) {
-      Some(code) => {
-        if !ours {
-          job.pgid = None
-        }
-        self.finalize_job_exit(job, Some(code), was_stopping, now_ms)
-        finished.push(job.id)
-        continue
-      }
-      None => ()
-    }
-    if ours {
-      match job.pgid {
-        Some(pgid) => {
-          self.followed_jobs.set(job.id, pgid)
-          adopted.push(job.id)
-        }
-        None => ()
-      }
-    } else if was_stopping {
-      // Clear pgid so finalize_job_exit never signals a reused PID!
-      job.pgid = None
-      self.finalize_job_exit(job, None, true, now_ms)
-      finished.push(job.id)
-    } else if sj_starts_with(job.id, "remote_") || sj_starts_with(job.session, "remote:") {
-      // Remote tasks are never re-spawned after loss (`jobs*.mbt:787-791`).
-      job.pgid = None
-      job.exit_code = None
-      job.state = JobState::Failed
-      job.ended_at = Some(now_ms)
-      job.next_restart_at = None
-      job.stop_deadline_at = None
-      self.persist_job(job)
-      (self.on_remote_changed)(job)
-      finished.push(job.id)
-    } else {
-      // Non-remote process gone without exit file (machine restarted): relaunch in persistent mode.
-      job.pgid = None
-      job.restarts = job.restarts + 1
-      match self.spawn_job_record(job, now_ms, false) {
-        Ok(_) => {
-          relaunched.push(job.id)
-          self.tell_job(job, job_named(job) + " was started again after restart.")
-        }
-        Err(_) => ()
-      }
-    }
-  }
-  JobRelaunchReport::{
-    adopted: adopted,
-    finished: finished,
-    relaunched: relaunched,
-  }
-}
-
-/// Adopts a `JobRecord` hydrated from `stillfail.db` (e.g. a live job started by Node `RigLive`
-/// prior to handover that does not have a Pion `<data>/jobs/state/<id>.json` file).
-/// Follows live process groups via `followed_jobs` or reconciles `.exit` files / dead processes.
-pub fn JobManager::adopt_from_store(
-  self : JobManager,
-  rec : JobRecord,
-  now_ms : Int64,
-) -> Bool {
-  if self.jobs.contains(rec.id) {
-    return false
-  }
-  self.jobs.set(rec.id, rec)
-  self.job_ids.push(rec.id)
-  if rec.token.length() > 0 {
-    self.token_to_job.set(rec.token, rec.id)
-  }
-  if job_state_is_up(rec.state) {
-    match rec.pgid {
-      Some(pg) => {
-        if pg > 0 && self.still_ours(rec, pg) {
-          self.followed_jobs.set(rec.id, pg)
-          return true
-        }
-      }
-      None => ()
-    }
-    match self.read_exit_file(rec.id) {
-      Some(code) => {
-        rec.state = if code == 0 { JobState::Exited } else { JobState::Failed }
-        rec.exit_code = Some(code)
-        rec.ended_at = Some(now_ms)
-        rec.pgid = None
-        self.persist_job(rec)
-        (self.on_remote_changed)(rec)
-      }
-      None => {
-        match rec.state {
-          JobState::Queued => ()
-          _ => {
-            rec.state = JobState::Failed
-            rec.ended_at = Some(now_ms)
-            rec.pgid = None
-            self.persist_job(rec)
-            (self.on_remote_changed)(rec)
-          }
-        }
-      }
-    }
-  }
-  true
-}
-
-/// Checks adopted (followed) jobs for `.exit` file appearance or leader exit (`leaderGone`).
-pub fn JobManager::poll_followed(self : JobManager, now_ms : Int64) -> Array[String] {
-  let ended : Array[String] = []
-  for i in 0..<self.job_ids.length() {
-    let id = self.job_ids[i]
-    let pgid = match self.followed_jobs.get(id) {
-      Some(p) => p
-      None => continue
-    }
-    let job = match self.jobs.get(id) {
-      Some(j) => j
-      None => {
-        self.followed_jobs.remove(id)
-        continue
-      }
-    }
-    let was_stopping = match job.state {
-      JobState::Stopping => true
-      _ => false
-    }
-    match self.read_exit_file(id) {
-      Some(code) => {
-        self.followed_jobs.remove(id)
-        self.finalize_job_exit(job, Some(code), was_stopping, now_ms)
-        ended.push(id)
-        continue
-      }
-      None => ()
-    }
-    if (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, false) != 0 {
-      self.followed_jobs.remove(id)
-      let code = self.read_exit_file(id)
-      self.finalize_job_exit(job, code, was_stopping, now_ms)
-      ended.push(id)
-    }
-  }
-  ended
-}
-
-/// Restarts any web-service jobs whose backoff pause has elapsed.
-/// On spawn failure, `next_restart_at` is cleared so it never spin-loops.
-pub fn JobManager::tick_restarts(self : JobManager, now_ms : Int64) -> Array[String] {
-  let restarted : Array[String] = []
-  for i in 0..<self.job_ids.length() {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(job) => {
-        match job.next_restart_at {
-          Some(due) => {
-            if now_ms >= due && !self.active_by_job.contains(job.id) && !self.followed_jobs.contains(job.id) {
-              job.next_restart_at = None
-              match self.spawn_job_record(job, now_ms, false) {
-                Ok(_) => restarted.push(job.id)
-                Err(_) => ()
-              }
-            }
-          }
-          None => ()
-        }
-      }
-      None => ()
-    }
-  }
-  restarted
-}
-
-/// Escalates stopping jobs and lingering exited process groups (`endGroup`) past `JOB_STOP_GRACE_MS`
-/// from `SIG_TERM` to `SIG_KILL` on the process group.
-pub fn JobManager::tick_stops(self : JobManager, now_ms : Int64) -> Array[String] {
-  let escalated : Array[String] = []
-  for i in 0..<self.job_ids.length() {
-    let id = self.job_ids[i]
-    let job = match self.jobs.get(id) {
-      Some(j) => j
-      None => continue
-    }
-    match job.stop_deadline_at {
-      Some(deadline) => {
-        if now_ms < deadline {
-          continue
-        }
-        job.stop_deadline_at = None
-        match self.active_by_job.get(id) {
-          Some(active) => {
-            let _ = (self.backend.kill_handle)(active.child, station_sys::SIG_KILL, true)
-            escalated.push(id)
-          }
-          None => {
-            match self.followed_jobs.get(id) {
-              Some(pgid) => {
-                if self.still_ours(job, pgid) {
-                  let _ = (self.backend.kill_pid)(pgid, station_sys::SIG_KILL, true)
-                  escalated.push(id)
-                } else {
-                  self.followed_jobs.remove(id)
-                }
-              }
-              None => ()
-            }
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  // Escalate lingering process groups from `finalize_job_exit` (`endGroup`) past grace period.
-  let kept_pgids : Array[Int] = []
-  for i in 0..<self.ending_group_pgids.length() {
-    let pgid = self.ending_group_pgids[i]
-    match self.ending_groups.get(pgid) {
-      Some(deadline) => {
-        if (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, true) != 0 {
-          self.ending_groups.remove(pgid)
-        } else if now_ms >= deadline {
-          let _ = (self.backend.kill_pid)(pgid, station_sys::SIG_KILL, true)
-          self.ending_groups.remove(pgid)
-          escalated.push("pgid:" + pgid.to_string())
-        } else {
-          kept_pgids.push(pgid)
-        }
-      }
-      None => ()
-    }
-  }
-  self.ending_group_pgids = kept_pgids
-  escalated
-}
-
-/// Lists jobs (newest first), optionally filtered by session key.
 pub fn JobManager::list(self : JobManager, session_opt : Option[String] = None) -> Array[JobRecord] {
   let out : Array[JobRecord] = []
   let mut i = self.job_ids.length() - 1
@@ -1218,7 +836,7 @@ pub fn tail_text_lines(text : String, lines : Int) -> String {
   if lines <= 0 || text.length() == 0 {
     return ""
   }
-  let all = sj_split_byte(text, 10) // '\n'
+  let all = text.split("\n")
   let mut end = all.length()
   if end > 0 && all[end - 1].length() == 0 {
     end = end - 1
@@ -1244,6 +862,48 @@ fn count_newlines(b : Bytes) -> Int {
   n
 }
 
+/// Reads only from the tail of a validated non-symlink log file via `fs.read_range`, avoiding
+/// full-file loads on multi-GB logs.
+pub fn JobManager::read_log_file(
+  self : JobManager,
+  log_path : String,
+  lines : Int = JOB_LOG_LINES_DEFAULT,
+) -> Result[String, String] {
+  if lines <= 0 {
+    return Ok("")
+  }
+  let lst = match (self.fs.lstat)(log_path) {
+    Some(s) => s
+    None => return Ok("")
+  }
+  if lst.is_symlink() || !lst.is_file() {
+    return Err("refusing non-regular log file")
+  }
+  if lst.size <= 0.to_int64() {
+    return Ok("")
+  }
+  let mut window = TAIL_INIT_CHUNK
+  let mut text = ""
+  while true {
+    let clamped = if window > lst.size { lst.size } else { window }
+    let off = lst.size - clamped
+    let chunk = match (self.fs.read_range)(log_path, off, clamped) {
+      Some(b) => b
+      None => return Ok("")
+    }
+    let nl = count_newlines(chunk)
+    text = (chunk).to_string()
+    if off == 0.to_int64() || nl > lines || window >= TAIL_MAX_SCAN {
+      break
+    }
+    window = window * 2.to_int64()
+    if window > TAIL_MAX_SCAN {
+      window = TAIL_MAX_SCAN
+    }
+  }
+  Ok(tail_text_lines(text, lines))
+}
+
 /// Reads only from the tail of the job's log file via `fs.read_range`, avoiding full-file loads
 /// on multi-GB logs.
 pub fn JobManager::log(
@@ -1255,36 +915,7 @@ pub fn JobManager::log(
     Some(j) => j
     None => return Err("unknown job: " + id)
   }
-  if lines <= 0 {
-    return Ok("")
-  }
-  let st = match (self.fs.stat)(job.log_path) {
-    Some(s) => s
-    None => return Ok("")
-  }
-  if st.size <= 0.to_int64() {
-    return Ok("")
-  }
-  let mut window = TAIL_INIT_CHUNK
-  let mut text = ""
-  while true {
-    let clamped = if window > st.size { st.size } else { window }
-    let off = st.size - clamped
-    let chunk = match (self.fs.read_range)(job.log_path, off, clamped) {
-      Some(b) => b
-      None => return Ok("")
-    }
-    let nl = count_newlines(chunk)
-    text = sj_bytes_to_str(chunk)
-    if off == 0.to_int64() || nl > lines || window >= TAIL_MAX_SCAN {
-      break
-    }
-    window = window * 2.to_int64()
-    if window > TAIL_MAX_SCAN {
-      window = TAIL_MAX_SCAN
-    }
-  }
-  Ok(tail_text_lines(text, lines))
+  self.read_log_file(job.log_path, lines=lines)
 }
 
 /// Stops a job safely:
@@ -1309,7 +940,10 @@ pub fn JobManager::stop(
       job.state = JobState::Stopping
       let sig = if force_kill { station_sys::SIG_KILL } else { station_sys::SIG_TERM }
       let _ = (self.backend.kill_handle)(active.child, sig, true)
-      job.stop_deadline_at = if force_kill { None } else { Some(now_ms + JOB_STOP_GRACE_MS) }
+      if force_kill {
+        self.kill_sent_jobs.set(id, true)
+      }
+      job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
       self.persist_job(job)
       return Ok(job)
     }
@@ -1321,7 +955,10 @@ pub fn JobManager::stop(
         job.state = JobState::Stopping
         let sig = if force_kill { station_sys::SIG_KILL } else { station_sys::SIG_TERM }
         let _ = (self.backend.kill_pid)(pgid, sig, true)
-        job.stop_deadline_at = if force_kill { None } else { Some(now_ms + JOB_STOP_GRACE_MS) }
+        if force_kill {
+          self.kill_sent_jobs.set(id, true)
+        }
+        job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
         self.persist_job(job)
         return Ok(job)
       }
@@ -1332,6 +969,7 @@ pub fn JobManager::stop(
   // Not running (Queued backoff or already ended): never signal a stale pgid!
   if job_state_is_up(job.state) {
     job.state = JobState::Stopped
+    job.pgid = None
     job.ended_at = Some(now_ms)
     job.stop_deadline_at = None
     self.persist_job(job)
@@ -1353,7 +991,7 @@ pub fn JobManager::running_counts(self : JobManager) -> RunningCounts {
         if !job_state_is_up(j.state) {
           continue
         }
-        if sj_starts_with(j.id, "remote_") {
+        if station_common::str_has_prefix(j.id, "remote_") {
           remote_tasks = remote_tasks + 1
         } else {
           match j.port {
@@ -1373,461 +1011,20 @@ pub fn JobManager::running_counts(self : JobManager) -> RunningCounts {
   }
 }
 
-/// Handles `POST /jobs/notify` (`stillfail-job notify <words>`).
-pub fn JobManager::handle_notify(
-  self : JobManager,
-  authorization : String,
-  body : Bytes,
-  now_ms : Int64,
-) -> EndpointReply {
-  if body.length() > JOB_NOTIFY_BODY_LIMIT {
-    return EndpointReply::{
-      status: 400,
-      body: base_codec::json_obj([("error", base_codec::json_str("length limit exceeded"))]),
-    }
-  }
-  let token = if sj_starts_with(authorization, "Bearer ") {
-    sj_slice_str(authorization, 7, authorization.length())
-  } else {
-    ""
-  }
-  let job_id = match self.token_to_job.get(token) {
-    Some(id) => id
-    None => {
-      return EndpointReply::{
-        status: 400,
-        body: base_codec::json_obj([("error", base_codec::json_str("unknown job token"))]),
-      }
-    }
-  }
-  let job = match self.jobs.get(job_id) {
-    Some(j) => j
-    None => {
-      return EndpointReply::{
-        status: 400,
-        body: base_codec::json_obj([("error", base_codec::json_str("unknown job"))]),
-      }
-    }
-  }
-  let text = sj_trim(sj_bytes_to_str(body))
-  if text.length() == 0 {
-    return EndpointReply::{
-      status: 400,
-      body: base_codec::json_obj([("error", base_codec::json_str("empty notice"))]),
-    }
-  }
-  job.notices.push(JobNotice::{ at: now_ms, text: text })
-  self.tell_job(job, job_named(job) + ": " + text)
-  EndpointReply::{
-    status: 200,
-    body: base_codec::json_obj([("ok", base_codec::json_bool(true))]),
-  }
-}
-
-/// Handles `POST /jobs/screen` (`stillfail-job screen`: `take <pid>` / `give <pid>`).
-pub fn JobManager::handle_screen(
-  self : JobManager,
-  authorization : String,
-  body : String,
-  now_ms : Int64,
-  person_present : Bool = false,
-) -> EndpointReply {
-  let token = if sj_starts_with(authorization, "Bearer ") {
-    sj_slice_str(authorization, 7, authorization.length())
-  } else {
-    ""
-  }
-  let job_id = match self.token_to_job.get(token) {
-    Some(id) => id
-    None => {
-      return EndpointReply::{
-        status: 400,
-        body: base_codec::json_obj([("error", base_codec::json_str("unknown job token"))]),
-      }
-    }
-  }
-  let parts = sj_split_byte(sj_trim(body), 32)
-  if parts.length() != 2 {
-    return EndpointReply::{
-      status: 400,
-      body: base_codec::json_obj([("error", base_codec::json_str("take <pid> or give <pid>"))]),
-    }
-  }
-  let verb = parts[0]
-  let pid = match sj_parse_int64(parts[1]) {
-    Some(p) => if p > 0.to_int64() { p.to_int() } else { -1 }
-    None => -1
-  }
-  if pid <= 0 || (verb != "take" && verb != "give") {
-    return EndpointReply::{
-      status: 400,
-      body: base_codec::json_obj([("error", base_codec::json_str("take <pid> or give <pid>"))]),
-    }
-  }
-  if verb == "give" {
-    let next : Array[admit::Claim] = []
-    for i in 0..<self.screen_claims.length() {
-      let c = self.screen_claims[i]
-      if !(c.job == job_id && c.pid == pid) {
-        next.push(c)
-      }
-    }
-    self.screen_claims = next
-    return EndpointReply::{
-      status: 200,
-      body: base_codec::json_obj([("screen", base_codec::json_str("given"))]),
-    }
-  }
-
-  let mut exists = false
-  for i in 0..<self.screen_claims.length() {
-    let c = self.screen_claims[i]
-    if c.job == job_id && c.pid == pid {
-      exists = true
-      break
-    }
-  }
-  if !exists {
-    self.screen_claims.push(admit::Claim::{
-      job: job_id,
-      pid: pid,
-      at: now_ms.to_double(),
-      held: false,
-      since: None,
-    })
-  }
-  let screen_jobs : Array[String] = []
-  for i in 0..<self.job_ids.length() {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(j) => {
-        if j.screen && job_state_is_up(j.state) {
-          screen_jobs.push(j.id)
-        }
+/// Jobs taken off the record (jobs.ts `clearEnded`): what is kept of them here let go, never one still running.
+pub fn JobManager::forget(self : JobManager, ids : Array[String]) -> Unit {
+  for id in ids {
+    match self.jobs.get(id) {
+      Some(job) => {
+        if self.active_by_job.contains(id) { continue }
+        let _ = self.token_to_job.remove(job.token)
+        let _ = self.jobs.remove(id)
       }
       None => ()
     }
   }
-  self.screen_claims = admit::served(self.screen_claims, screen_jobs, now_ms.to_double(), person_present)
-  let mut mine_held = false
-  let mut place = 1
-  for i in 0..<self.screen_claims.length() {
-    let c = self.screen_claims[i]
-    if c.job == job_id && c.pid == pid {
-      mine_held = c.held
-      break
-    }
-    if !c.held {
-      place = place + 1
-    }
-  }
-  if mine_held {
-    EndpointReply::{
-      status: 200,
-      body: base_codec::json_obj([("screen", base_codec::json_str("yours"))]),
-    }
-  } else {
-    EndpointReply::{
-      status: 200,
-      body: base_codec::json_obj([
-        ("screen", base_codec::json_str("waiting")),
-        ("place", base_codec::json_int(place)),
-      ]),
-    }
-  }
-}
-
-fn log_file_job_id(name : String) -> Option[String] {
-  if sj_ends_with(name, ".log.1.tmp") {
-    Some(sj_slice_str(name, 0, name.length() - 10))
-  } else if sj_ends_with(name, ".log.1") {
-    Some(sj_slice_str(name, 0, name.length() - 6))
-  } else if sj_ends_with(name, ".log") {
-    Some(sj_slice_str(name, 0, name.length() - 4))
-  } else {
-    None
-  }
-}
-
-fn exit_file_job_id(name : String) -> Option[String] {
-  if name.length() == 0 {
-    return None
-  }
-  if sj_ends_with(name, ".lost") {
-    Some(sj_slice_str(name, 0, name.length() - 5))
-  } else if sj_ends_with(name, ".tmp") {
-    Some(sj_slice_str(name, 0, name.length() - 4))
-  } else {
-    Some(name)
-  }
-}
-
-fn state_file_job_id(name : String) -> Option[String] {
-  if sj_ends_with(name, ".json.tmp") {
-    Some(sj_slice_str(name, 0, name.length() - 9))
-  } else if sj_ends_with(name, ".json") {
-    Some(sj_slice_str(name, 0, name.length() - 5))
-  } else {
-    None
-  }
-}
-
-/// Rotates running job logs in place (`JOB_LOG_CAP`) and collects expired/orphan files in
-/// `jobs/logs/` (`.log`, `.log.1`, `.log.1.tmp`), `jobs/exit/` (`<id>`, `<id>.tmp`, `<id>.lost`),
-/// and `jobs/state/` (`<id>.json`, `<id>.json.tmp`).
-pub fn JobManager::upkeep(self : JobManager, now_ms : Int64) -> JobUpkeepResult {
-  let mut capped = 0
-  for i in 0..<self.job_ids.length() {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(j) => {
-        if job_state_is_up(j.state) {
-          match rotate_in_place(self.fs, j.log_path, JOB_LOG_CAP) {
-            Ok(true) => capped = capped + 1
-            _ => ()
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  let collected_map : Map[String, Bool] = Map::new()
-  let collected : Array[String] = []
-  let subs : Array[(String, Int)] = [("logs", 0), ("exit", 1), ("state", 2)]
-  for si in 0..<subs.length() {
-    let (sub, kind) = subs[si]
-    let dir = nodepath::join(self.fs.sep, [self.jobs_dir, sub])
-    let names = match (self.fs.read_dir)(dir) {
-      Some(ns) => ns
-      None => continue
-    }
-    for i in 0..<names.length() {
-      let name = names[i]
-      let id_opt = if kind == 0 {
-        log_file_job_id(name)
-      } else if kind == 1 {
-        exit_file_job_id(name)
-      } else {
-        state_file_job_id(name)
-      }
-      let id = match id_opt {
-        Some(v) => if v.length() > 0 { v } else { continue }
-        None => continue
-      }
-      let full = nodepath::join(self.fs.sep, [dir, name])
-      let should_remove = match self.jobs.get(id) {
-        Some(j) => {
-          if job_state_is_up(j.state) {
-            false
-          } else {
-            match j.ended_at {
-              Some(ended) => now_ms - ended >= JOB_LOGS_KEPT_MS
-              None => false
-            }
-          }
-        }
-        None => {
-          match (self.fs.lstat)(full) {
-            Some(st) => now_ms - st.mtime_ms >= JOB_FILES_ORPHAN_MS
-            None => false
-          }
-        }
-      }
-      if should_remove {
-        let _ = (self.fs.remove_file)(full)
-        if !collected_map.contains(id) {
-          collected_map.set(id, true)
-          collected.push(id)
-        }
-      }
-    }
-  }
-  JobUpkeepResult::{ capped: capped, collected: collected }
-}
-
-// ---------------------------------------------------------------------------
-// Preview target & WebSocket frame codec (`station/src/jobs/preview.ts`)
-// ---------------------------------------------------------------------------
-
-pub let PREVIEW_FRAME_TEXT : Int = 1
-pub let PREVIEW_FRAME_BINARY : Int = 2
-pub let PREVIEW_FRAME_CLOSE : Int = 8
-pub let PREVIEW_MAX_FRAME : Int = 16 * 1024 * 1024
-
-/// Parses `/preview/<port>/<path>` into `(port, target_path)`.
-pub fn preview_target(path : String) -> Option[(Int, String)] {
-  if !sj_starts_with(path, "/preview/") {
-    return None
-  }
-  let rest = sj_slice_str(path, 9, path.length())
-  let slash = sj_index_of(rest, "/", 0)
-  let (port_str, target) = if slash >= 0 {
-    (sj_slice_str(rest, 0, slash), sj_slice_str(rest, slash, rest.length()))
-  } else {
-    (rest, "/")
-  }
-  if port_str.length() == 0 || port_str.length() > 5 {
-    return None
-  }
-  let p_raw = port_str.to_bytes()
-  for i in 0..<p_raw.length() {
-    let b = p_raw[i].to_int() & 0xFF
-    if b < 48 || b > 57 {
-      return None
-    }
-  }
-  match sj_parse_int64(port_str) {
-    Some(n) => {
-      let port = n.to_int()
-      if port >= 1 && port <= 65535 {
-        Some((port, target))
-      } else {
-        None
-      }
-    }
-    None => None
-  }
-}
-
-pub fn preview_frame_encode(kind : Int, payload : Bytes) -> Bytes {
-  let len = payload.length()
-  let out = Bytes::new(5 + len)
-  out[0] = (kind & 0xFF) as Byte
-  out[1] = ((len >> 24) & 0xFF) as Byte
-  out[2] = ((len >> 16) & 0xFF) as Byte
-  out[3] = ((len >> 8) & 0xFF) as Byte
-  out[4] = (len & 0xFF) as Byte
-  for i in 0..<len {
-    out[5 + i] = payload[i]
-  }
-  out
-}
-
-pub fn preview_frame_decode(frame : Bytes) -> Option[(Int, Bytes)] {
-  if frame.length() < 5 {
-    return None
-  }
-  let kind = frame[0].to_int() & 0xFF
-  let b1 = frame[1].to_int() & 0xFF
-  let b2 = frame[2].to_int() & 0xFF
-  let b3 = frame[3].to_int() & 0xFF
-  let b4 = frame[4].to_int() & 0xFF
-  let len = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
-  if len < 0 || len > PREVIEW_MAX_FRAME || 5 + len != frame.length() {
-    return None
-  }
-  let payload = Bytes::new(len)
-  for i in 0..<len {
-    payload[i] = frame[5 + i]
-  }
-  Some((kind, payload))
-}
-
-fn join_preview_parts_exact(parts : Array[Bytes], total : Int) -> Bytes {
-  let out = Bytes::new(total)
-  let mut off = 0
-  for i in 0..<parts.length() {
-    let p = parts[i]
-    let n = p.length()
-    for j in 0..<n {
-      out[off + j] = p[j]
-    }
-    off = off + n
-  }
-  out
-}
-
-/// Single-join streaming 5-byte `[kind: u8, len: u32be]` reader for `station/src/jobs/preview.ts`
-/// `FrameReader` (`#9070`): joins multi-chunk frame bodies once at exact size and detects EOF inside a frame.
-pub struct PreviewFrameReader {
-  header : Bytes
-  mut header_bytes : Int
-  mut body_len : Int
-  mut body_left : Int
-  body_parts : Array[Bytes]
-  pub mut join_alloc_bytes : Int64
-}
-
-pub fn PreviewFrameReader::new() -> PreviewFrameReader {
-  PreviewFrameReader::{
-    header: Bytes::new(5),
-    header_bytes: 0,
-    body_len: 0,
-    body_left: 0,
-    body_parts: [],
-    join_alloc_bytes: 0L,
-  }
-}
-
-pub fn PreviewFrameReader::feed(
-  self : PreviewFrameReader,
-  chunk : Bytes,
-) -> Result[Array[(Int, Bytes)], String] {
-  let frames : Array[(Int, Bytes)] = []
-  let mut at = 0
-  let clen = chunk.length()
-  while at < clen {
-    if self.header_bytes < 5 {
-      let need = 5 - self.header_bytes
-      let avail = clen - at
-      let got = if avail < need { avail } else { need }
-      for i in 0..<got {
-        self.header[self.header_bytes + i] = chunk[at + i]
-      }
-      self.header_bytes = self.header_bytes + got
-      at = at + got
-      if self.header_bytes < 5 {
-        return Ok(frames)
-      }
-      let len = ((self.header[1].to_int() & 0xFF) << 24) |
-      ((self.header[2].to_int() & 0xFF) << 16) |
-      ((self.header[3].to_int() & 0xFF) << 8) |
-      (self.header[4].to_int() & 0xFF)
-      if len < 0 || len > PREVIEW_MAX_FRAME {
-        return Err("frame too long")
-      }
-      self.body_len = len
-      self.body_left = len
-    }
-    if self.body_left == 0 {
-      let kind = self.header[0].to_int() & 0xFF
-      self.header_bytes = 0
-      self.body_parts.clear()
-      frames.push((kind, Bytes::new(0)))
-      continue
-    }
-    let avail = clen - at
-    let take = if avail < self.body_left { avail } else { self.body_left }
-    let part = if at == 0 && take == clen { chunk } else { chunk.slice(at, at + take) }
-    at = at + take
-    self.body_left = self.body_left - take
-    if self.body_left > 0 {
-      if take > 0 {
-        self.body_parts.push(part)
-      }
-      return Ok(frames)
-    }
-    let payload = if self.body_parts.length() > 0 {
-      if take > 0 {
-        self.body_parts.push(part)
-      }
-      self.join_alloc_bytes = self.join_alloc_bytes + self.body_len.to_int64()
-      let joined = join_preview_parts_exact(self.body_parts, self.body_len)
-      self.body_parts.clear()
-      joined
-    } else {
-      part
-    }
-    let kind = self.header[0].to_int() & 0xFF
-    self.header_bytes = 0
-    frames.push((kind, payload))
-  }
-  Ok(frames)
-}
-
-/// Signal EOF on the preview stream: returns `Ok(())` between frames or `Err(...)` inside an incomplete frame.
-pub fn PreviewFrameReader::finish(self : PreviewFrameReader) -> Result[Unit, String] {
-  if self.header_bytes == 0 {
-    Ok(())
-  } else {
-    Err("the stream ended inside a frame")
-  }
+  let kept : Array[String] = []
+  for id in self.job_ids { if self.jobs.contains(id) { kept.push(id) } }
+  self.job_ids.truncate(0)
+  for id in kept { self.job_ids.push(id) }
 }

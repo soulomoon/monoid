@@ -1,0 +1,930 @@
+// Repo-scoped remote mirror slot pooling (`pool` / `poolSlug` hints, persistent `<room>/slots/<m>.json`
+// assignment & pre-mutation launch revocation, managed-ancestor handoff cleanliness check, and idle pool cap).
+
+import "base_codec"
+import "nodepath"
+import "station_common"
+
+pub let POOL_IDLE_MAX : Int = 2
+pub let POOL_EXTRA_IDLE_MS : Int64 = 1800000L // 30 minutes
+pub let COMMIT_LEASE_MS : Int64 = 600000L // 10 minutes
+pub let UPLOAD_LEASE_MS : Int64 = 1800000L // 30 minutes
+pub let PREPARE_CLAIM_MS : Int64 = 600000L // 10 minutes
+pub let HANDOFF_SCAN_BUDGET : Int = 4096
+
+pub struct SlotRecord {
+  pub pool : String
+  pub gen : Int
+  pub owner_key : String
+  pub owner_dir : String
+  pub assigned_at : Int64
+  pub runnable_sync_id : Option[String]
+  pub runnable_version : Option[Int]
+  pub synced_at : Option[Int64]
+  pub upload_at : Option[Int64]
+}
+
+pub fn ascii_lower_str(s : String) -> String {
+  let bs = s.to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int() & 0xFF
+    sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }) as Byte)
+  }
+  sb.to_string()
+}
+
+pub fn is_valid_pool_id(s : String) -> Bool {
+  station_common::is_lower_hex_len(s, 16)
+}
+
+fn is_windows_reserved_slot(name : String) -> Bool {
+  let parts = name.split(".")
+  let base = if parts.length() > 0 { ascii_lower_str(parts[0]) } else { "" }
+  base == "con" || base == "prn" || base == "aux" || base == "nul" ||
+  base == "com1" || base == "com2" || base == "com3" || base == "com4" || base == "com5" ||
+  base == "com6" || base == "com7" || base == "com8" || base == "com9" ||
+  base == "lpt1" || base == "lpt2" || base == "lpt3" || base == "lpt4" || base == "lpt5" ||
+  base == "lpt6" || base == "lpt7" || base == "lpt8" || base == "lpt9"
+}
+
+pub fn sanitize_pool_slug(raw : String) -> String {
+  let bs = raw.to_bytes()
+  let sb = StringBuilder::new()
+  let mut last_dash = false
+  let mut count = 0
+  for i in 0..<bs.length() {
+    if count >= 32 { break }
+    let b = bs[i].to_int() & 0xFF
+    let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+    if ok {
+      sb.write_byte(bs[i])
+      last_dash = b == 45
+      count = count + 1
+    } else if !last_dash && count > 0 {
+      sb.write_byte(45 as Byte)
+      last_dash = true
+      count = count + 1
+    }
+  }
+  let mut s = sb.to_string()
+  while s.starts_with(".") || s.starts_with("-") {
+    s = station_common::slice_bytes_str(s.to_bytes(), 1, s.to_bytes().length())
+  }
+  while s.ends_with(".") || s.ends_with("-") {
+    s = station_common::slice_bytes_str(s.to_bytes(), 0, s.to_bytes().length() - 1)
+  }
+  if s.length() == 0 || s == "." || s == ".." || s.index_of("..") >= 0 || is_windows_reserved_slot(s) {
+    "repo"
+  } else {
+    s
+  }
+}
+
+pub fn is_handoff_cache_dir(name : String) -> Bool {
+  name == "node_modules" || name == "target" || name == "_build" || name == ".build" ||
+  name == "DerivedData" || name == ".gradle" || name == ".next" || name == ".nuxt" ||
+  name == ".turbo" || name == ".cache" || name == ".venv" || name == "venv" ||
+  name == "__pycache__" || name == "Pods" || name == ".dart_tool" || name == "zig-cache" ||
+  name == "zig-out" || name == "CMakeFiles" || name == ".vite" || name == ".svelte-kit" ||
+  name == ".parcel-cache" || name == ".pytest_cache" || name == ".mypy_cache" ||
+  name == ".ruff_cache" || name == ".moon" || name == "build" || name.starts_with("cmake-build-")
+}
+
+pub fn split_rel_segments(rel : String) -> Array[String] {
+  let out : Array[String] = []
+  let s1 = rel.split("/")
+  for i in 0..<s1.length() {
+    let s2 = s1[i].split("\\")
+    for j in 0..<s2.length() {
+      if s2[j].length() > 0 { out.push(s2[j]) }
+    }
+  }
+  out
+}
+
+pub fn first_rel_segment(rel : String) -> String {
+  let parts = split_rel_segments(rel)
+  if parts.length() == 0 { "" } else { parts[0] }
+}
+
+pub fn rel_subpath_in_mirror(rel : String, mirror : String) -> Option[String] {
+  let parts = split_rel_segments(rel)
+  if parts.length() < 2 || ascii_lower_str(parts[0]) != ascii_lower_str(mirror) { return None }
+  let sb = StringBuilder::new()
+  for i in 1..<parts.length() {
+    if parts[i] == "." || parts[i] == ".." { return None }
+    if i > 1 { sb.write_byte(47 as Byte) }
+    sb.write_string(parts[i])
+  }
+  Some(sb.to_string())
+}
+
+pub fn task_uploads_in_mirror(task : RemoteTaskRecord, mirror : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let ks = task.uploads.keys()
+  for i in 0..<ks.length() {
+    match rel_subpath_in_mirror(ks[i], mirror) {
+      Some(sub) => out.set(sub, true)
+      None => ()
+    }
+  }
+  out
+}
+
+pub fn RemoteManager::slot_file_path(self : RemoteManager, room_id : String, mirror_name : String) -> String {
+  nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "slots", mirror_name + ".json"])
+}
+
+pub fn RemoteManager::read_slot(self : RemoteManager, room_id : String, mirror_name : String) -> Option[SlotRecord] {
+  let raw = match (self.fs.read_file)(self.slot_file_path(room_id, mirror_name)) {
+    Some(s) => s
+    None => return None
+  }
+  let j = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(v) => v
+    _ => return None
+  }
+  match j {
+    base_codec::Json::Obj(_) => ()
+    _ => return None
+  }
+  let pool = station_common::json_str_field(j, "pool").unwrap_or("")
+  let gen = match base_codec::json_get(j, "gen") { Some(base_codec::Json::Num(d, _)) => d.to_int(); _ => 0 }
+  let owner_key = station_common::json_str_field(j, "ownerKey").unwrap_or("")
+  let owner_dir = station_common::json_str_field(j, "ownerDir").unwrap_or("")
+  let assigned_at = match base_codec::json_get(j, "assignedAt") { Some(base_codec::Json::Num(d, _)) => d.to_int64(); _ => 0L }
+  let runnable_sync_id = match base_codec::json_get(j, "runnableSyncId") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let runnable_version = match base_codec::json_get(j, "runnableVersion") {
+    Some(base_codec::Json::Num(d, _)) => Some(d.to_int())
+    _ => None
+  }
+  let synced_at = match base_codec::json_get(j, "syncedAt") {
+    Some(base_codec::Json::Num(d, _)) => Some(d.to_int64())
+    _ => None
+  }
+  let upload_at = match base_codec::json_get(j, "uploadAt") {
+    Some(base_codec::Json::Num(d, _)) => Some(d.to_int64())
+    _ => None
+  }
+  Some(SlotRecord::{
+    pool: pool,
+    gen: gen,
+    owner_key: owner_key,
+    owner_dir: owner_dir,
+    assigned_at: assigned_at,
+    runnable_sync_id: runnable_sync_id,
+    runnable_version: runnable_version,
+    synced_at: synced_at,
+    upload_at: upload_at,
+  })
+}
+
+pub fn RemoteManager::write_slot(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+  slot : SlotRecord,
+) -> Result[Unit, String] {
+  let slots_dir = nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "slots"])
+  if !(self.fs.mkdir_p)(slots_dir) { return Err("failed to create slots directory") }
+  let path = self.slot_file_path(room_id, mirror_name)
+  let tmp = path + ".tmp"
+  let obj = base_codec::json_obj([
+    ("pool", base_codec::json_str(slot.pool)),
+    ("gen", base_codec::json_int(slot.gen)),
+    ("ownerKey", base_codec::json_str(slot.owner_key)),
+    ("ownerDir", base_codec::json_str(slot.owner_dir)),
+    ("assignedAt", base_codec::json_int64(slot.assigned_at)),
+    ("runnableSyncId", match slot.runnable_sync_id { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }),
+    ("runnableVersion", match slot.runnable_version { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }),
+    ("syncedAt", match slot.synced_at { Some(t) => base_codec::json_int64(t); None => base_codec::json_null() }),
+    ("uploadAt", match slot.upload_at { Some(t) => base_codec::json_int64(t); None => base_codec::json_null() }),
+  ])
+  let data = (base_codec::json_stringify(obj) + "\n").to_bytes()
+  if !(self.fs.write_file_mode)(tmp, data, 384, false) { return Err("failed to write slot file") }
+  if !(self.fs.rename)(tmp, path) {
+    let _ = (self.fs.remove_file)(tmp)
+    return Err("failed to rename slot file")
+  }
+  Ok(())
+}
+
+pub fn RemoteManager::remove_slot(self : RemoteManager, room_id : String, mirror_name : String) -> Unit {
+  let _ = (self.fs.remove_file)(self.slot_file_path(room_id, mirror_name))
+}
+
+fn manifest_submodules(manifest : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match manifest {
+    Some(mj) => match base_codec::json_get(mj, "submodules") {
+      Some(base_codec::Json::Arr(arr)) => {
+        for i in 0..<arr.length() {
+          match arr[i] {
+            base_codec::Json::Arr(tuple) => {
+              if tuple.length() >= 1 {
+                match tuple[0] {
+                  base_codec::Json::Str(p) => if p.length() > 0 { out.push(p) }
+                  _ => ()
+                }
+              }
+            }
+            base_codec::Json::Str(p) => if p.length() > 0 { out.push(p) }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  out
+}
+
+pub fn mirror_handoff_clean(
+  fs : FsPort,
+  mirror_root : String,
+  manifest : Option[base_codec::Json],
+  allowed_uploads : Map[String, Bool],
+) -> Bool {
+  match (fs.lstat)(mirror_root) {
+    None => return true
+    Some(st) => if !st.is_dir() || st.is_symlink() { return false }
+  }
+  let old_subs = manifest_submodules(manifest)
+  for i in 0..<old_subs.length() {
+    match safe_transfer_path(fs, mirror_root, old_subs[i], false) {
+      Ok(abs) => if (fs.lstat)(abs) is Some(_) { return false }
+      Err(_) => return false
+    }
+  }
+  let managed_files : Map[String, Bool] = Map::new()
+  let managed_dirs : Map[String, Bool] = Map::new()
+  managed_dirs.set("", true)
+  let add_managed = fn(rel : String) -> Unit {
+    managed_files.set(rel, true)
+    let parts = split_rel_segments(rel)
+    let mut cur = ""
+    let lim = if parts.length() > 0 { parts.length() - 1 } else { 0 }
+    for i in 0..<lim {
+      cur = if cur.length() == 0 { parts[i] } else { cur + "/" + parts[i] }
+      managed_dirs.set(cur, true)
+    }
+  }
+  match manifest {
+    Some(mj) => match base_codec::json_get(mj, "files") {
+      Some(base_codec::Json::Obj(entries)) => {
+        for i in 0..<entries.length() { add_managed(entries[i].0) }
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  let uks = allowed_uploads.keys()
+  for i in 0..<uks.length() { add_managed(uks[i]) }
+  let queue : Array[String] = [""]
+  let mut head = 0
+  let mut visited = 0
+  while head < queue.length() {
+    let dir_rel = queue[head]
+    head = head + 1
+    let abs = if dir_rel.length() == 0 { mirror_root } else { nodepath::join(fs.sep, [mirror_root, dir_rel]) }
+    let names = match (fs.read_dir)(abs) {
+      Some(ns) => ns
+      None => return false
+    }
+    for i in 0..<names.length() {
+      let name = names[i]
+      if name == "." || name == ".." { continue }
+      visited = visited + 1
+      if visited > HANDOFF_SCAN_BUDGET { return false }
+      let rel = if dir_rel.length() == 0 { name } else { dir_rel + "/" + name }
+      let child_abs = nodepath::join(fs.sep, [abs, name])
+      let st = match (fs.lstat)(child_abs) {
+        Some(s) => s
+        None => return false
+      }
+      if st.is_dir() && !st.is_symlink() {
+        if is_handoff_cache_dir(name) && !managed_dirs.contains(rel) { continue }
+        if managed_dirs.contains(rel) { queue.push(rel) } else { return false }
+      } else if !managed_files.contains(rel) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+pub fn dir_all_removed(
+  fs : FsPort,
+  mirror_root : String,
+  dir_rel : String,
+  remove_set : Map[String, Bool],
+) -> Bool {
+  let queue : Array[String] = [dir_rel]
+  let mut head = 0
+  let mut visited = 0
+  let mut removed_count = 0
+  while head < queue.length() {
+    let cur = queue[head]
+    head = head + 1
+    let abs = nodepath::join(fs.sep, [mirror_root, cur])
+    let names = match (fs.read_dir)(abs) {
+      Some(ns) => ns
+      None => return false
+    }
+    for i in 0..<names.length() {
+      let name = names[i]
+      if name == "." || name == ".." { continue }
+      visited = visited + 1
+      if visited > HANDOFF_SCAN_BUDGET { return false }
+      let rel = cur + "/" + name
+      let child_abs = nodepath::join(fs.sep, [abs, name])
+      let st = match (fs.lstat)(child_abs) {
+        Some(s) => s
+        None => return false
+      }
+      if st.is_dir() && !st.is_symlink() {
+        queue.push(rel)
+      } else if !remove_set.contains(rel) {
+        return false
+      } else {
+        removed_count = removed_count + 1
+      }
+    }
+  }
+  removed_count > 0
+}
+
+fn RemoteManager::read_manifest_json(self : RemoteManager, room_id : String, mirror_name : String) -> Option[base_codec::Json] {
+  let p = nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "mirrors", mirror_name + ".json"])
+  match (self.fs.read_file)(p) {
+    Some(raw) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => Some(j)
+      _ => None
+    }
+    None => None
+  }
+}
+
+pub fn RemoteManager::mirror_pool_and_dir(self : RemoteManager, room_id : String, mirror_name : String) -> (String, String) {
+  let mut pool = ""
+  let mut dir = ""
+  match self.read_manifest_json(room_id, mirror_name) {
+    Some(mj) => {
+      pool = station_common::json_str_field(mj, "pool").unwrap_or("")
+      dir = station_common::json_str_field(mj, "dir").unwrap_or("")
+    }
+    None => ()
+  }
+  if pool.length() == 0 || dir.length() == 0 {
+    match self.read_slot(room_id, mirror_name) {
+      Some(s) => {
+        if pool.length() == 0 { pool = s.pool }
+        if dir.length() == 0 { dir = s.owner_dir }
+      }
+      None => ()
+    }
+  }
+  (pool, dir)
+}
+
+fn RemoteManager::sync_is_fresh(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+  now_ms : Int64,
+) -> Bool {
+  let sdir = self.mirror_sync_dir(room_id, mirror_name)
+  let st_path = nodepath::join(self.fs.sep, [sdir, "state.json"])
+  match (self.fs.read_file)(st_path) {
+    Some(raw) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => {
+        let upd = match base_codec::json_get(j, "updatedAt") {
+          Some(base_codec::Json::Num(d, _)) => d.to_int64()
+          _ => 0L
+        }
+        if upd > 0L {
+          return now_ms - upd < MIRROR_RECENT_MS
+        }
+      }
+      _ => ()
+    }
+    None => return false
+  }
+  let mut latest = 0L
+  let probes = [
+    sdir,
+    st_path,
+    nodepath::join(self.fs.sep, [sdir, "plan.jsonl"]),
+    nodepath::join(self.fs.sep, [sdir, "blobs"]),
+  ]
+  for i in 0..<probes.length() {
+    match (self.fs.lstat)(probes[i]) {
+      Some(st) => if st.mtime_ms > latest { latest = st.mtime_ms }
+      None => ()
+    }
+  }
+  latest > 0L && now_ms - latest < MIRROR_RECENT_MS
+}
+
+pub fn RemoteManager::slot_busy_reason(
+  self : RemoteManager,
+  room_id : String,
+  mirror_name : String,
+  requester_key : String,
+  requester_dir : String,
+  now_ms : Int64,
+  for_prepare : Bool = false,
+) -> Option[String] {
+  let tasks_by_key : Map[String, RemoteTaskRecord] = Map::new()
+  for i in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[i]) {
+      Some(t) => {
+        if t.room_id != room_id { continue }
+        tasks_by_key.set(t.key, t)
+        if t.key == requester_key { continue }
+        let same_m = match t.mirror_name { Some(tm) => tm == mirror_name; None => false }
+        if !same_m { continue }
+        match t.state {
+          RemoteTaskState::Running | RemoteTaskState::Queued | RemoteTaskState::Stopping => {
+            return Some("task " + t.key + " is running in " + mirror_name + " on this station; wait for it or stop it")
+          }
+          RemoteTaskState::Syncing => {
+            if self.has_live_sync(room_id, mirror_name) && self.sync_is_fresh(room_id, mirror_name, now_ms) {
+              return Some("task " + t.key + " is syncing " + mirror_name + " on this station; wait for it to finish")
+            }
+          }
+          _ => ()
+        }
+        if t.pending_results {
+          return Some("task " + t.key + " is still bringing back its results from " + mirror_name + "; wait for its completion notice")
+        }
+      }
+      None => ()
+    }
+  }
+  let mpath = nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "work", mirror_name])
+  if self.path_has_live_remote_job(mpath) {
+    return Some("a task is running in " + mirror_name + " on this station; wait for it or stop it")
+  }
+  let sdir = self.mirror_sync_dir(room_id, mirror_name)
+  let st_path = nodepath::join(self.fs.sep, [sdir, "state.json"])
+  match (self.fs.read_file)(st_path) {
+    Some(raw) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => {
+        let skey = station_common::json_str_field(j, "key").unwrap_or("")
+        if skey != requester_key {
+          if self.sync_is_fresh(room_id, mirror_name, now_ms) {
+            let label = if skey.length() > 0 { skey } else { "another task" }
+            return Some("task " + label + " is syncing " + mirror_name + " on this station; wait for it to finish")
+          }
+        }
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  match self.read_slot(room_id, mirror_name) {
+    Some(slot) => {
+      if slot.owner_key.length() > 0 && slot.owner_key != requester_key {
+        let owner_unstarted = match tasks_by_key.get(slot.owner_key) {
+          Some(ot) => ot.job_id is None && !remote_task_is_done(ot.state)
+          None => false
+        }
+        if owner_unstarted {
+          match (slot.runnable_sync_id, slot.synced_at) {
+            (Some(_), Some(sa)) => {
+              if sa > 0L && now_ms - sa < COMMIT_LEASE_MS {
+                return Some("task " + slot.owner_key + " has synced " + mirror_name + " and is starting; wait for it")
+              }
+            }
+            _ => ()
+          }
+          match slot.upload_at {
+            Some(ua) => {
+              if ua > 0L && now_ms - ua < UPLOAD_LEASE_MS {
+                return Some("task " + slot.owner_key + " has uploaded inputs in " + mirror_name + "; wait for it or clean the mirror")
+              }
+            }
+            None => ()
+          }
+          if for_prepare && slot.owner_dir != requester_dir && slot.assigned_at > 0L && now_ms - slot.assigned_at < PREPARE_CLAIM_MS {
+            return Some("task " + slot.owner_key + " recently reserved " + mirror_name)
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+pub fn RemoteManager::room_has_exclusive_lease(self : RemoteManager, room_id : String, now_ms : Int64) -> Bool {
+  if self.room_has_active_tasks(room_id) { return true }
+  let tasks_by_key : Map[String, RemoteTaskRecord] = Map::new()
+  for i in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[i]) {
+      Some(t) => if t.room_id == room_id { tasks_by_key.set(t.key, t) }
+      None => ()
+    }
+  }
+  let slots_dir = nodepath::join(self.fs.sep, [self.root, "sessions", room_id, "slots"])
+  match (self.fs.read_dir)(slots_dir) {
+    Some(files) => {
+      for i in 0..<files.length() {
+        let f = files[i]
+        if !f.ends_with(".json") { continue }
+        let mname = station_common::slice_bytes_str(f.to_bytes(), 0, f.to_bytes().length() - 5)
+        match self.read_slot(room_id, mname) {
+          Some(slot) => {
+            if slot.owner_key.length() == 0 { continue }
+            let unstarted = match tasks_by_key.get(slot.owner_key) {
+              Some(ot) => ot.job_id is None && !remote_task_is_done(ot.state)
+              None => false
+            }
+            if !unstarted { continue }
+            match (slot.runnable_sync_id, slot.synced_at) {
+              (Some(_), Some(sa)) => if sa > 0L && now_ms - sa < COMMIT_LEASE_MS { return true }
+              _ => ()
+            }
+            match slot.upload_at {
+              Some(ua) => if ua > 0L && now_ms - ua < UPLOAD_LEASE_MS { return true }
+              None => ()
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+pub fn RemoteManager::select_pool_mirror(
+  self : RemoteManager,
+  room : RemoteRoomRecord,
+  dir : String,
+  pool : String,
+  pool_slug : String,
+  key : String,
+  now_ms : Int64,
+) -> (String, Int) {
+  let rid = room.room_id
+  let used_lower : Map[String, Bool] = Map::new()
+  let pool_members : Map[String, (String, Option[base_codec::Json], Option[SlotRecord])] = Map::new()
+  for i in 0..<self.task_keys.length() {
+    match self.tasks.get(self.task_keys[i]) {
+      Some(t) => if t.room_id == rid {
+        match t.mirror_name { Some(m) => used_lower.set(ascii_lower_str(m), true); None => () }
+      }
+      None => ()
+    }
+  }
+  match (self.fs.read_dir)(room.work_dir) {
+    Some(ns) => {
+      for i in 0..<ns.length() { if ns[i] != "." && ns[i] != ".." { used_lower.set(ascii_lower_str(ns[i]), true) } }
+    }
+    None => ()
+  }
+  let mirrors_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid, "mirrors"])
+  match (self.fs.read_dir)(mirrors_dir) {
+    Some(fs) => {
+      for i in 0..<fs.length() {
+        let f = fs[i]
+        if !f.ends_with(".json") { continue }
+        let mn = station_common::slice_bytes_str(f.to_bytes(), 0, f.to_bytes().length() - 5)
+        used_lower.set(ascii_lower_str(mn), true)
+        match self.read_manifest_json(rid, mn) {
+          Some(mj) => {
+            let nm = station_common::json_str_field(mj, "name").unwrap_or(mn)
+            let eff = if nm.length() > 0 { nm } else { mn }
+            used_lower.set(ascii_lower_str(eff), true)
+            if station_common::json_str_field(mj, "pool").unwrap_or("") == pool {
+              let slot = self.read_slot(rid, eff)
+              pool_members.set(eff, (station_common::json_str_field(mj, "dir").unwrap_or(""), Some(mj), slot))
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  let slots_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid, "slots"])
+  match (self.fs.read_dir)(slots_dir) {
+    Some(sfs) => {
+      for i in 0..<sfs.length() {
+        let f = sfs[i]
+        if !f.ends_with(".json") { continue }
+        let sn = station_common::slice_bytes_str(f.to_bytes(), 0, f.to_bytes().length() - 5)
+        used_lower.set(ascii_lower_str(sn), true)
+        match self.read_slot(rid, sn) {
+          Some(s) => {
+            if s.pool == pool && !pool_members.contains(sn) {
+              let mj = self.read_manifest_json(rid, sn)
+              let mdir = match mj {
+                Some(m) => {
+                  let d = station_common::json_str_field(m, "dir").unwrap_or("")
+                  if d.length() > 0 { d } else { s.owner_dir }
+                }
+                None => s.owner_dir
+              }
+              pool_members.set(sn, (mdir, mj, Some(s)))
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  let names = pool_members.keys()
+  sort_strings_asc(names)
+  for i in 0..<names.length() {
+    let name = names[i]
+    match pool_members.get(name) {
+      Some((mdir, _, slot)) => {
+        if mdir == dir {
+          if self.slot_busy_reason(rid, name, key, dir, now_ms, for_prepare=true) is None {
+            let gen = (match slot { Some(s) => s.gen; None => 0 }) + 1
+            let _ = self.write_slot(rid, name, SlotRecord::{
+              pool: pool, gen: gen, owner_key: key, owner_dir: dir, assigned_at: now_ms,
+              runnable_sync_id: None, runnable_version: None, synced_at: None, upload_at: None,
+            })
+            return (name, gen)
+          }
+          let sdir = match slot { Some(s) => s.owner_dir; None => "" }
+          if sdir == "" || sdir == dir {
+            return (name, 0)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let mut best_name : Option[String] = None
+  let mut best_used = -1L
+  let mut best_slot : Option[SlotRecord] = None
+  for i in 0..<names.length() {
+    let name = names[i]
+    match pool_members.get(name) {
+      Some((_, manifest, slot)) => {
+        if self.slot_busy_reason(rid, name, key, dir, now_ms, for_prepare=true) is Some(_) { continue }
+        let mroot = nodepath::join(self.fs.sep, [room.work_dir, name])
+        if !mirror_handoff_clean(self.fs, mroot, manifest, Map::new()) { continue }
+        let u0 = match self.mirrors_map.get(mirror_compound_key(rid, name)) { Some(mr) => mr.last_used_at; None => 0L }
+        let u1 = match slot {
+          Some(s) => {
+            let sa = match s.synced_at { Some(t) => t; None => 0L }
+            if sa > s.assigned_at { sa } else { s.assigned_at }
+          }
+          None => 0L
+        }
+        let lu = if u0 > u1 { u0 } else { u1 }
+        if best_name is None || lu > best_used {
+          best_name = Some(name)
+          best_used = lu
+          best_slot = slot
+        }
+      }
+      None => ()
+    }
+  }
+  match best_name {
+    Some(chosen) => {
+      let gen = (match best_slot { Some(s) => s.gen; None => 0 }) + 1
+      let _ = self.write_slot(rid, chosen, SlotRecord::{
+        pool: pool, gen: gen, owner_key: key, owner_dir: dir, assigned_at: now_ms,
+        runnable_sync_id: None, runnable_version: None, synced_at: None, upload_at: None,
+      })
+      return (chosen, gen)
+    }
+    None => ()
+  }
+  let our_pool_lower : Map[String, Bool] = Map::new()
+  for i in 0..<names.length() { our_pool_lower.set(ascii_lower_str(names[i]), true) }
+  let slug = sanitize_pool_slug(pool_slug)
+  let slug_l = ascii_lower_str(slug)
+  let pool6 = station_common::slice_bytes_str(pool.to_bytes(), 0, 6)
+  let base = if !used_lower.contains(slug_l) || our_pool_lower.contains(slug_l) { slug } else { slug + "-" + pool6 }
+  let mut cand = base
+  if used_lower.contains(ascii_lower_str(cand)) {
+    let mut n = 2
+    while true {
+      let next = base + "-s" + n.to_string()
+      if !used_lower.contains(ascii_lower_str(next)) { cand = next; break }
+      n = n + 1
+    }
+  }
+  let _ = self.write_slot(rid, cand, SlotRecord::{
+    pool: pool, gen: 1, owner_key: key, owner_dir: dir, assigned_at: now_ms,
+    runnable_sync_id: None, runnable_version: None, synced_at: None, upload_at: None,
+  })
+  (cand, 1)
+}
+
+pub fn RemoteManager::validate_upload_slot_before_write(
+  self : RemoteManager,
+  rec : RemoteTaskRecord,
+  rel : String,
+  now_ms : Int64,
+) -> Result[Unit, String] {
+  let top = first_rel_segment(rel)
+  if top.length() == 0 { return Ok(()) }
+  let top_l = ascii_lower_str(top)
+  let rid = rec.room_id
+  let mut target_slot : Option[String] = None
+  match rec.mirror_name {
+    Some(mn) => if ascii_lower_str(mn) == top_l { target_slot = Some(mn) }
+    None => ()
+  }
+  if target_slot is None {
+    let slots_dir = nodepath::join(self.fs.sep, [self.root, "sessions", rid, "slots"])
+    match (self.fs.read_dir)(slots_dir) {
+      Some(sfs) => {
+        for i in 0..<sfs.length() {
+          let f = sfs[i]
+          if f.ends_with(".json") {
+            let sn = station_common::slice_bytes_str(f.to_bytes(), 0, f.to_bytes().length() - 5)
+            if ascii_lower_str(sn) == top_l { target_slot = Some(sn); break }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if target_slot is None {
+    for i in 0..<self.task_keys.length() {
+      match self.tasks.get(self.task_keys[i]) {
+        Some(t) => if t.room_id == rid {
+          match t.mirror_name {
+            Some(mn) => if ascii_lower_str(mn) == top_l { target_slot = Some(mn); break }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  let slot_m = match target_slot { Some(s) => s; None => return Ok(()) }
+  let is_mine = match rec.mirror_name { Some(mn) => mn == slot_m; None => false }
+  if !is_mine {
+    return Err("cannot upload into mirror slot " + slot_m + " owned by another task")
+  }
+  let spec_dir = rec.dir_source.unwrap_or("")
+  match self.slot_busy_reason(rid, slot_m, rec.key, spec_dir, now_ms, for_prepare=false) {
+    Some(why) => return Err(why)
+    None => ()
+  }
+  match self.read_slot(rid, slot_m) {
+    Some(sj) => {
+      if sj.owner_key == rec.key && sj.gen == rec.slot_gen && rec.slot_gen > 0 {
+        let updated = SlotRecord::{
+          pool: sj.pool, gen: sj.gen, owner_key: sj.owner_key, owner_dir: sj.owner_dir,
+          assigned_at: sj.assigned_at, runnable_sync_id: sj.runnable_sync_id,
+          runnable_version: sj.runnable_version, synced_at: sj.synced_at, upload_at: Some(now_ms),
+        }
+        let _ = self.write_slot(rid, slot_m, updated)?
+        rec.upload_at = Some(now_ms)
+      } else if rec.slot_gen == 0 && sj.owner_dir == spec_dir {
+        let new_gen = sj.gen + 1
+        let updated = SlotRecord::{
+          pool: sj.pool, gen: new_gen, owner_key: rec.key, owner_dir: spec_dir,
+          assigned_at: now_ms, runnable_sync_id: None, runnable_version: None,
+          synced_at: None, upload_at: Some(now_ms),
+        }
+        let _ = self.write_slot(rid, slot_m, updated)?
+        rec.slot_gen = new_gen
+        rec.upload_at = Some(now_ms)
+      } else {
+        return Err("mirror slot was reassigned; prepare a new key to upload inputs")
+      }
+    }
+    None => {
+      match rec.pool {
+        Some(p) => {
+          let _ = self.write_slot(rid, slot_m, SlotRecord::{
+            pool: p, gen: 1, owner_key: rec.key, owner_dir: spec_dir,
+            assigned_at: now_ms, runnable_sync_id: None, runnable_version: None,
+            synced_at: None, upload_at: Some(now_ms),
+          })?
+          rec.slot_gen = 1
+          rec.upload_at = Some(now_ms)
+        }
+        None => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn RemoteManager::validate_start_slot(self : RemoteManager, rec : RemoteTaskRecord, now_ms : Int64) -> Result[Unit, String] {
+  if rec.uploads_invalidated {
+    return Err("uploaded inputs were removed when the mirror was evicted; upload inputs again before starting")
+  }
+  let mname = match rec.mirror_name { Some(m) => m; None => return Ok(()) }
+  if rec.job_id is Some(_) { return Ok(()) }
+  let rid = rec.room_id
+  let spec_dir = rec.dir_source.unwrap_or("")
+  match self.slot_busy_reason(rid, mname, rec.key, spec_dir, now_ms, for_prepare=false) {
+    Some(why) => return Err(why)
+    None => ()
+  }
+  let sdir = self.mirror_sync_dir(rid, mname)
+  let st_path = nodepath::join(self.fs.sep, [sdir, "state.json"])
+  match (rec.sync_id, (self.fs.read_file)(st_path)) {
+    (Some(my_sid), Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(j) => {
+        if station_common::json_str_field(j, "key").unwrap_or("") == rec.key
+        && station_common::json_str_field(j, "id").unwrap_or("") == my_sid {
+          self.evict_sync_entries_cache(sdir)
+          let _ = (self.fs.remove_dir_all)(sdir)
+        }
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  let slot = self.read_slot(rid, mname)
+  let manifest = self.read_manifest_json(rid, mname)
+  let manifest_pool = match manifest { Some(mj) => station_common::json_str_field(mj, "pool").unwrap_or(""); None => "" }
+  let manifest_owner = match manifest { Some(mj) => station_common::json_str_field(mj, "ownerKey").unwrap_or(""); None => "" }
+  let is_pooled = slot is Some(_) || manifest_pool.length() > 0 || rec.pool is Some(_)
+  if is_pooled {
+    let ok = match (slot, manifest, rec.sync_id, rec.sync_version) {
+      (Some(sj), Some(mj), Some(my_sid), Some(my_ver)) => {
+        let mver = match base_codec::json_get(mj, "version") { Some(base_codec::Json::Num(d, _)) => d.to_int(); _ => -1 }
+        let rsid = match sj.runnable_sync_id { Some(s) => s; None => "" }
+        let rver = match sj.runnable_version { Some(v) => v; None => -1 }
+        sj.owner_key == rec.key && sj.gen == rec.slot_gen && rec.slot_gen > 0
+        && my_sid.length() > 0 && rsid == my_sid && rver == my_ver && mver == my_ver
+      }
+      _ => false
+    }
+    if !ok { return Err("mirror slot ownership changed; start again to re-sync") }
+  } else if manifest_owner.length() > 0 {
+    let ok = match (manifest, rec.sync_id, rec.sync_version) {
+      (Some(mj), Some(my_sid), Some(my_ver)) => {
+        let mver = match base_codec::json_get(mj, "version") { Some(base_codec::Json::Num(d, _)) => d.to_int(); _ => -1 }
+        let mosid = station_common::json_str_field(mj, "ownerSyncId").unwrap_or("")
+        my_sid.length() > 0 && manifest_owner == rec.key && mosid == my_sid && mver == my_ver
+      }
+      _ => false
+    }
+    if !ok { return Err("mirror slot ownership changed; start again to re-sync") }
+  }
+  Ok(())
+}
+
+pub fn RemoteManager::pool_idle_excess_keys(self : RemoteManager, now_ms : Int64) -> Map[String, Bool] {
+  let excess : Map[String, Bool] = Map::new()
+  let by_group : Map[String, Array[(String, Int64)]] = Map::new()
+  for i in 0..<self.mirror_keys.length() {
+    let mk = self.mirror_keys[i]
+    match self.mirrors_map.get(mk) {
+      Some(m) => {
+        match m.state {
+          MirrorState::Idle => ()
+          _ => continue
+        }
+        if self.slot_busy_reason(m.room_id, m.name, "", "", now_ms, for_prepare=false) is Some(_) { continue }
+        let (pool, _) = self.mirror_pool_and_dir(m.room_id, m.name)
+        if pool.length() == 0 { continue }
+        let gk = m.room_id + ":" + pool
+        match by_group.get(gk) {
+          Some(arr) => arr.push((mk, m.last_used_at))
+          None => by_group.set(gk, [(mk, m.last_used_at)])
+        }
+      }
+      None => ()
+    }
+  }
+  let gkeys = by_group.keys()
+  for gi in 0..<gkeys.length() {
+    match by_group.get(gkeys[gi]) {
+      Some(arr) => {
+        if arr.length() <= POOL_IDLE_MAX { continue }
+        for i in 1..<arr.length() {
+          let cur = arr[i]
+          let mut j = i - 1
+          while j >= 0 && arr[j].1 < cur.1 {
+            arr[j + 1] = arr[j]
+            j = j - 1
+          }
+          arr[j + 1] = cur
+        }
+        for i in POOL_IDLE_MAX..<arr.length() {
+          let (mk, lu) = arr[i]
+          if now_ms - lu >= POOL_EXTRA_IDLE_MS { excess.set(mk, true) }
+        }
+      }
+      None => ()
+    }
+  }
+  excess
+}

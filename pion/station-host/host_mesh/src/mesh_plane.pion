@@ -1,0 +1,205 @@
+import "base_codec"
+import "mesh_door"
+import "station_common"
+import "station_mesh"
+
+// What the mesh directory (mesh_dir.pion, a thread of its own) asks of the plane, which alone holds the endpoint,
+// the cloud's word and the ways: each workspace's scope and roster (scope-sync.ts `#roster`), the endpoint's mesh
+// scopes configured and removed (`iroh.meshConfigure`, `iroh.meshRemove`) and what the front says of them as they
+// change (`meshScopes`); and the `relays` tool's changes to a workspace's ways (tools/relays.ts).
+
+pub fn PlaneInbox::mesh_rosters_to(self : PlaneInbox, to : Reply) -> Bool {
+  let message = PlaneMessage::MeshRosters(to)
+  if self.input.send(move message) { return true }
+  to.tell(Err("station mesh stopped"))
+  false
+}
+
+// `op` is `iroh.meshConfigure` or `iroh.meshRemove`, its args without the endpoint, which the plane adds.
+pub fn PlaneInbox::mesh_op_to(self : PlaneInbox, op : String, args : base_codec::Json, to : Reply) -> Bool {
+  let message = PlaneMessage::MeshOp(op, base_codec::json_stringify(args), to)
+  if self.input.send(move message) { return true }
+  to.tell(Err("station mesh stopped"))
+  false
+}
+
+// `to` told `{scopes}` each time the front says its scopes' descriptors changed.
+pub fn PlaneInbox::mesh_watch(self : PlaneInbox, to : Reply) -> Bool {
+  let message = PlaneMessage::MeshWatch(to)
+  self.input.send(move message)
+}
+
+// The `relays` tool's `list`, `add` or `remove` of `url` in `ws` by `by` (the url already reached as a relay).
+pub fn PlaneInbox::ways_relays_to(self : PlaneInbox, ws : String, action : String, url : String, by : String, to : Reply) -> Bool {
+  let message = PlaneMessage::WaysRelays(ws, action, url, by, to)
+  if self.input.send(move message) { return true }
+  to.tell(Err("station mesh stopped"))
+  false
+}
+
+// Enrollment answer from `MeshDir` back to `Plane` (mesh_enroll.pion).
+pub fn PlaneInbox::enroll_reply_to(self : PlaneInbox, eid : Int64, ok : Bool, line : String) -> Bool {
+  let message = PlaneMessage::EnrollReply(eid, ok, line)
+  self.input.send(move message)
+}
+
+// Push a newline-delimited directory snapshot transaction to an active `op: "watch"` relay stream.
+pub fn PlaneInbox::enroll_watch_push_to(self : PlaneInbox, eid : Int64, payload : String) -> Bool {
+  let message = PlaneMessage::EnrollWatchPush(eid, payload)
+  self.input.send(move message)
+}
+
+// Immediately close an active `op: "watch"` relay connection (e.g. on revocation or invalid update).
+pub fn PlaneInbox::enroll_watch_close_to(self : PlaneInbox, eid : Int64, code : Int, reason : String) -> Bool {
+  let message = PlaneMessage::EnrollWatchClose(eid, code, reason)
+  self.input.send(move message)
+}
+
+fn strs_json(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+/// Every full membership's scope and what its roster wants (scope-sync.ts `#roster`): this station and its peers, the
+/// workspace's relays and the global mesh relays its ways leave on, and how this station is dialed there.
+fn Plane::mesh_rosters(self : Plane, secs : Int64) -> base_codec::Json {
+  let store = self.client.store
+  let removed = store.removed()
+  let (origin, globals) = match store.state { Some(st) => (st.origin, st.mesh_relays.unwrap_or(base_codec::json_arr([]))); None => ("", base_codec::json_arr([])) }
+  let ways = self.effective_ways(secs)
+  let scopes : Array[base_codec::Json] = []
+  if !removed {
+    for m in store.full_memberships(secs.to_double()) {
+      let nodes = [self.client.key.id]
+      for p in m.peers {
+        let id = station_common::json_str_field(p, "id").unwrap_or("")
+        if id != "" && !nodes.contains(id) { nodes.push(id) }
+      }
+      let addr = self.dial_addr(m.workspace, self.client.key.id, secs)
+      scopes.push(base_codec::json_obj([
+        ("workspace", base_codec::json_str(m.workspace)), ("scope", base_codec::json_str(workspace_scope(origin, m.workspace))),
+        ("nodes", strs_json(nodes)), ("relayUrls", strs_json(ways.workspace_relays(m.workspace))),
+        ("off", strs_json(ways.view(m.workspace).off)), ("globals", globals),
+        ("viaHub", base_codec::json_bool(self.hub_carries(m.workspace, secs))),
+        ("endpoint", base_codec::json_obj([("id", base_codec::json_str(addr.id)), ("relays", strs_json(addr.relays)), ("disabledRelays", strs_json(addr.disabled_relays))])),
+      ]))
+    }
+  }
+  // Confirmed removal (`removed_at` set) must apply an empty scope list so `MeshDir` evicts stale scopes and closes
+  // active relay watches; ordinary temporary offline (`peers_current=false && !removed`) keeps current=false.
+  base_codec::json_obj([
+    ("station", base_codec::json_str(self.client.key.id)),
+    ("current", base_codec::json_bool((store.peers_current && store.state.is_some()) || removed)),
+    ("removed", base_codec::json_bool(removed)),
+    ("scopes", base_codec::json_arr(scopes)),
+  ])
+}
+
+// The endpoint's mesh operations under way, by the call each waits on, and those asked before it was bound.
+struct MeshOps {
+  calls : Map[Int64, Reply]
+  held : Array[(String, base_codec::Json, Reply)]
+  enroll : EnrollState
+}
+
+fn MeshOps::new() -> MeshOps { MeshOps::{ calls: Map::new(), held: [], enroll: EnrollState::new() } }
+
+fn Plane::mesh_op(self : Plane, op : String, args : base_codec::Json, to : Reply) -> Unit {
+  if op != "iroh.meshConfigure" && op != "iroh.meshRemove" { to.tell(Err("not a mesh operation")); return }
+  // (asked before the endpoint is bound: made once it is, as front.ts keeps the desired scopes for the endpoint to come)
+  if self.net.endpoint < 0L { self.mesh_ops.held.push((op, args, to)); return }
+  let fields = match args { Obj(fs) => fs; _ => [] }
+  let with_id = [("id", base_codec::json_int64(self.net.endpoint))]
+  for f in fields { if f.0 != "id" { with_id.push(f) } }
+  let serial = self.issue(mesh_door::ShellEnvelope::{ op, args: base_codec::json_obj(with_id), bytes: None })
+  self.mesh_ops.calls.set(serial, to)
+}
+
+// The endpoint bound: what waited for it asked now.
+fn Plane::mesh_ops_bound(self : Plane) -> Unit {
+  if self.net.endpoint < 0L || self.mesh_ops.held.length() == 0 { return }
+  let held = self.mesh_ops.held.to_imm()
+  self.mesh_ops.held.clear()
+  for h in held { let (op, args, to) = h; self.mesh_op(op, args, to) }
+}
+
+fn Plane::mesh_op_completed(self : Plane, d : host_shim::ShellDone) -> Bool {
+  let to = match self.mesh_ops.calls.get(d.id) { Some(r) => r; None => return false }
+  let _ = self.mesh_ops.calls.remove(d.id)
+  if d.error != "" { to.tell(Err(d.error)) } else { to.tell(Ok(PeerAnswer::of(decoded(d.json), None))) }
+  true
+}
+
+// The front's word on its scopes (front.ts `onMeshScopes`), handed to the directory.
+fn Plane::mesh_scopes_said(self : Plane, said : base_codec::Json) -> Unit {
+  match (self.mesh_watch, base_codec::json_get(said, "scopes")) {
+    (Some(to), Some(Arr(xs))) if xs.length() <= 32 => to.tell(Ok(PeerAnswer::of(base_codec::json_obj([("scopes", base_codec::json_arr(xs))]), None)))
+    _ => ()
+  }
+}
+
+/// tools/relays.ts `list`, `add` (ways.ts `addRelay`), `remove` (`removeRelay`): the workspace's ways as they stand,
+/// or as changed, kept and told as any change of them (`ways_changed`).
+fn Plane::ways_relays(self : Plane, ws : String, action : String, raw : String, by : String, now : Int64, secs : Int64, now_ms : Int64) -> Result[base_codec::Json, String] {
+  let seen = self.effective_ways(secs)
+  let ours = still_fails(self.client.store, secs)
+  let listed = fn(view : station_mesh::WaysRecord) -> base_codec::Json {
+    let own : Array[base_codec::Json] = []
+    for r in view.relays {
+      own.push(match r.by { Some(b) => base_codec::json_obj([("url", base_codec::json_str(r.url)), ("by", base_codec::json_str(b))]); None => base_codec::json_obj([("url", base_codec::json_str(r.url))]) })
+    }
+    base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("own", base_codec::json_arr(own)), ("still_fail", strs_json(ours)), ("off", strs_json(view.off))])
+  }
+  if action == "list" { return Ok(listed(seen.view(ws))) }
+  if action == "check" {
+    return match station_mesh::validate_relay_url(raw, insecure=self.ways.insecure) {
+      Some(u) => Ok(base_codec::json_obj([("url", base_codec::json_str(u))]))
+      None => Err("url: https://host[:port][/path], with no account, query or fragment")
+    }
+  }
+  let was = seen.view(ws)
+  let urls : Array[String] = []
+  for r in was.relays { urls.push(r.url) }
+  let url = if action == "add" {
+    let url = match station_mesh::validate_relay_url(raw, insecure=self.ways.insecure) {
+      Some(u) => u
+      None => return Err("not added: not a relay's URL: https://host[:port][/path], with no account, query or fragment")
+    }
+    for u in ours { if station_mesh::same_url(u) == station_mesh::same_url(url) { return Err("not added: that is one of still.fail's own relays, which every workspace has already") } }
+    if among(urls, url) { return Ok(listed(was)) }
+    if urls.length() >= station_mesh::MAX_OWN_RELAYS { return Err("not added: a workspace has at most 4 relays of its own: remove one first") }
+    urls.push(url)
+    url
+  } else if action == "remove" {
+    let url = station_mesh::validate_relay_url(raw, insecure=true).unwrap_or(raw)
+    if !among(urls, url) { return Err("not removed: not one of this workspace's own relays") }
+    let kept : Array[String] = []
+    for u in urls { if station_mesh::same_url(u) != station_mesh::same_url(url) { kept.push(u) } }
+    urls.clear()
+    for u in kept { urls.push(u) }
+    url
+  } else {
+    return Err("action: list, add, remove, enroll or revoke")
+  }
+  let prev = self.ways.record(ws)
+  match (prev, seen.record(ws)) { (None, Some(said)) => { let _ = self.ways.take(ws, said) }; _ => () }
+  match self.ways.set_relays(ws, urls, if by == "" { None } else { Some(by) }, now_ms) {
+    Err(msg) => {
+      self.ways.restore_record(ws, prev)
+      Err((if action == "add" { "not added: " } else { "not removed: " }) + msg)
+    }
+    Ok(rec) => match self.save_ways() {
+      Ok(_) => {
+        self.ways_changed(ws, now, secs)
+        let out = listed(rec)
+        match out { Obj(fs) => base_codec::json_obj_set(fs, if action == "add" { "added" } else { "removed" }, base_codec::json_str(url)); _ => () }
+        Ok(out)
+      }
+      Err(e) => {
+        self.ways.restore_record(ws, prev)
+        Err(e)
+      }
+    }
+  }
+}

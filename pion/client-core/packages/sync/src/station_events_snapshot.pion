@@ -1,0 +1,1038 @@
+// `StationEvents` snapshot ingestion: payload validation, jobs at a cut, thread entries and chat snapshots.
+
+import "base_codec"
+import "sql"
+import "store"
+
+/// Validate that a `GET /chats` snapshot payload is either a top-level JSON array `[...]`
+/// (`station/mb/src/readops/viewerrows.mbt:249`) OR an object containing a `"chats"` array.
+pub fn is_valid_chats_snapshot_payload(snapshot : base_codec::Json) -> Bool {
+  match snapshot {
+    base_codec::Json::Arr(_) => true
+    base_codec::Json::Obj(_) => match base_codec::json_get(snapshot, "chats") {
+      Some(base_codec::Json::Arr(_)) => true
+      _ => false
+    }
+    _ => false
+  }
+}
+
+let MAX_SAFE_JSON_INT : Int64 = 9007199254740991L
+
+let MAX_I32_JSON_INT : Int64 = 2147483647L
+
+/// Parse a strict non-negative decimal integer bounded by `[0, max_val]` with overflow protection.
+/// Rejects floats (`1.0`, `1.5`), scientific notation (`1e2`), signs, non-digits, NaN/Inf, and overflows.
+fn strict_non_neg_json_int_bounded(v : base_codec::Json, max_val : Int64) -> Option[Int64] {
+  match v {
+    base_codec::Json::Num(n, repr) => {
+      if n < 0.0 || n > max_val.to_double() || n != n.floor() {
+        return None
+      }
+      if repr.length() > 0 {
+        let bs = repr.to_bytes()
+        let mut acc : Int64 = 0L
+        let max_div10 = max_val / 10L
+        let max_mod10 = max_val % 10L
+        for i in 0..<bs.length() {
+          let b = bs[i].to_int() & 0xFF
+          if b < 48 || b > 57 {
+            return None
+          }
+          let d = (b - 48).to_int64()
+          if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            return None
+          }
+          acc = acc * 10L + d
+        }
+        Some(acc)
+      } else {
+        let iv = n.to_int64()
+        if iv >= 0L && iv <= max_val && iv.to_double() == n { Some(iv) } else { None }
+      }
+    }
+    _ => None
+  }
+}
+
+/// Strictly validate a `GET /threads/<id>/entries` `{last, entries}` payload aligned with
+/// `station/mb/src/readops/entries.mbt:370-392`:
+/// - Top-level MUST be a JSON Object with non-negative safe integer `last` (rejecting float/string/negative/overflow/missing)
+///   and JSON Array `entries`.
+/// - Every item in `entries` MUST be a JSON Object with exact 32-bit non-negative integer `thread == expected_thread`
+///   (rejecting cross-thread mixups, missing/non-integer/overflow `thread`) and 32-bit non-negative integer `n`.
+/// - Valid empty lists `{ "last": N, "entries": [] }` are accepted.
+pub fn is_valid_thread_entries_payload(payload : base_codec::Json, expected_thread : Int) -> Bool {
+  if expected_thread < 0 {
+    return false
+  }
+  match payload {
+    base_codec::Json::Obj(_) => ()
+    _ => return false
+  }
+  match base_codec::json_get(payload, "last") {
+    Some(lv) => if strict_non_neg_json_int_bounded(lv, MAX_SAFE_JSON_INT).is_none() { return false }
+    None => return false
+  }
+  let entries = match base_codec::json_get(payload, "entries") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return false
+  }
+  let expected_i64 = expected_thread.to_int64()
+  for i in 0..<entries.length() {
+    let item = entries[i]
+    match item {
+      base_codec::Json::Obj(_) => ()
+      _ => return false
+    }
+    match base_codec::json_get(item, "thread") {
+      Some(tv) => match strict_non_neg_json_int_bounded(tv, MAX_I32_JSON_INT) {
+        Some(t_i64) => if t_i64 != expected_i64 { return false }
+        None => return false
+      }
+      None => return false
+    }
+    match base_codec::json_get(item, "n") {
+      Some(nv) => if strict_non_neg_json_int_bounded(nv, MAX_I32_JSON_INT).is_none() { return false }
+      None => return false
+    }
+  }
+  true
+}
+
+/// Strictly validate a `GET /jobs?chats=0` response payload:
+/// top-level MUST be a JSON array (`[]` is valid), and every element MUST be an object with a
+/// non-empty string `"id"` (rejects malformed non-empty arrays like `[{"foo": 1}]`).
+pub fn is_valid_jobs_payload(payload : base_codec::Json) -> Bool {
+  let jobs_arr = match payload {
+    base_codec::Json::Arr(xs) => xs
+    _ => return false
+  }
+  for i in 0..<jobs_arr.length() {
+    let item = jobs_arr[i]
+    match item {
+      base_codec::Json::Obj(_) => ()
+      _ => return false
+    }
+    match base_codec::json_get(item, "id") {
+      Some(base_codec::Json::Str(s)) => if s.length() == 0 { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+/// Apply a validated `GET /jobs?chats=0` response captured at SSE sequence `cut_seq`:
+/// merges the snapshot with every SSE job op committed AFTER `cut_seq` (`jobs_sse_journal`) in
+/// commit order (so deleted jobs never resurrect, closed jobs never reopen, and newly started SSE
+/// jobs are never lost), persists the merged single truth in ONE `sql::Burst` transaction, and
+/// atomically updates in-memory authoritative jobs + `self.jobs` ONLY after SQLite COMMIT.
+pub fn StationEvents::apply_jobs_at_cut(
+  self : StationEvents,
+  payload : base_codec::Json,
+  token_gen : Int64,
+  cut_seq : Int64,
+) -> sql::SqlResult[Int] {
+  if token_gen != self.jobs_reset_gen {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "jobs_snapshot_stale_gen" })
+  }
+  if self.jobs_sse_journal_overflow {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "jobs_sse_journal_overflow" })
+  }
+  if !is_valid_jobs_payload(payload) {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "malformed_jobs_payload" })
+  }
+  let jobs = match payload {
+    base_codec::Json::Arr(xs) => xs
+    _ => []
+  }
+  let merged : Map[String, MergedJobRow] = Map::new()
+  let merged_order : Array[String] = []
+  let deleted_ids : Map[String, Bool] = Map::new()
+  let deleted_order : Array[String] = []
+
+  for i in 0..<jobs.length() {
+    let item = jobs[i]
+    let jid = match j_id_text(item, "id") { Some(s) => s; None => continue }
+    if merged.get(jid).is_some() {
+      continue
+    }
+    let sess = j_opt_str(item, "session")
+    let st = j_str(item, "state")
+    let open = st == "running" || (st == "exited" && !j_is_null_or_absent(item, "port")) || j_bool(item, "open")
+    let ord = j_double(item, "ord", fallback=(i + 1).to_double())
+    let chat = match base_codec::json_get(item, "chat") {
+      Some(base_codec::Json::Null) | None => None
+      Some(base_codec::Json::Str(s)) => Some(s)
+      Some(v) => Some(base_codec::json_stringify(v))
+    }
+    let job_only = j_without_keys(item, ["chat"])
+    let raw_sql = base_codec::json_stringify(job_only)
+    let view_json = j_set_field(item, "station", base_codec::json_str(self.station))
+    merged_order.push(jid)
+    merged.set(jid, MergedJobRow::{
+      id: jid,
+      session: sess,
+      open: open,
+      ord: ord,
+      chat: chat,
+      raw_sql: raw_sql,
+      view_json: view_json,
+    })
+  }
+
+  // Replay all SSE job mutations committed strictly AFTER `cut_seq` in exact commit order!
+  for i in 0..<self.jobs_sse_journal.length() {
+    let (seq, op) = self.jobs_sse_journal[i]
+    if seq <= cut_seq {
+      continue
+    }
+    match op {
+      StagedJobOp::Upsert(jid, open, sse_payload, status) => {
+        deleted_ids.remove(jid)
+        let prev_opt = merged.get(jid)
+        let ord = match prev_opt { Some(p) => p.ord; None => 0.0 }
+        let chat = match prev_opt { Some(p) => p.chat; None => status.chat }
+        let raw_sql = base_codec::json_stringify(j_without_keys(sse_payload, ["chat"]))
+        let view_json = j_set_field(sse_payload, "station", base_codec::json_str(self.station))
+        if prev_opt.is_none() {
+          merged_order.push(jid)
+        }
+        merged.set(jid, MergedJobRow::{
+          id: jid,
+          session: status.session,
+          open: open,
+          ord: ord,
+          chat: chat,
+          raw_sql: raw_sql,
+          view_json: view_json,
+        })
+      }
+      StagedJobOp::Remove(jid) => {
+        merged.remove(jid)
+        if deleted_ids.get(jid).is_none() {
+          deleted_order.push(jid)
+        }
+        deleted_ids.set(jid, true)
+      }
+    }
+  }
+
+  let job_events : Array[CoreEvent] = []
+  let tracked : Array[JobStatus] = []
+  let next_raw_jobs : Array[(String, base_codec::Json)] = []
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let mut count = 0
+    for i in 0..<merged_order.length() {
+      let jid = merged_order[i]
+      match merged.get(jid) {
+        None => continue
+        Some(row) => {
+          match b.run(sql_job_upsert(), params=[
+            base_codec::json_str(self.station),
+            base_codec::json_str(row.id),
+            opt_str_json(row.session),
+            base_codec::json_int(if row.open { 1 } else { 0 }),
+            base_codec::json_num(row.ord),
+            opt_str_json(row.chat),
+            base_codec::json_str(row.raw_sql),
+          ]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => {
+              tracked.push(JobStatus::{ id: row.id, session: row.session, open: row.open, chat: row.chat })
+              if row.open {
+                next_raw_jobs.push((row.id, row.view_json))
+              }
+              job_events.push(CoreEvent::JobChanged(self.station, row.id, row.open))
+              count += 1
+            }
+          }
+        }
+      }
+    }
+    for i in 0..<deleted_order.length() {
+      let did = deleted_order[i]
+      if deleted_ids.get(did).is_some() {
+        match b.run("DELETE FROM job WHERE station = ? AND id = ?", params=[
+          base_codec::json_str(self.station),
+          base_codec::json_str(did),
+        ]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => {
+            job_events.push(CoreEvent::JobChanged(self.station, did, false))
+          }
+        }
+      }
+    }
+    // Close any previously-open jobs absent from both the fresh snapshot and post-cut SSE replays:
+    // reconcile directly against SQLite `open = 1` rows (covering cold-boot / post-reset DB rows
+    // even when in-memory `self.job_order` is empty!) plus any tracked in-memory open jobs.
+    let closed_seen : Map[String, Bool] = Map::new()
+    match b.all("SELECT id, session, chat FROM job WHERE station = ? AND open = 1", params=[
+      base_codec::json_str(self.station),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(open_rows) => {
+        for i in 0..<open_rows.length() {
+          let old_id = sql::col_text(open_rows[i], 0)
+          if old_id.length() > 0 && merged.get(old_id).is_none() && deleted_ids.get(old_id).is_none() && closed_seen.get(old_id).is_none() {
+            closed_seen.set(old_id, true)
+            let old_sess = sql::col_opt_text(open_rows[i], 1)
+            let old_chat = sql::col_opt_text(open_rows[i], 2)
+            match store::job_close_in_burst(b, self.closed_jobs, self.station, old_id) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => {
+                tracked.push(JobStatus::{ id: old_id, session: old_sess, open: false, chat: old_chat })
+                job_events.push(CoreEvent::JobChanged(self.station, old_id, false))
+              }
+            }
+          }
+        }
+      }
+    }
+    for i in 0..<self.job_order.length() {
+      let old_id = self.job_order[i]
+      if merged.get(old_id).is_none() && deleted_ids.get(old_id).is_none() && closed_seen.get(old_id).is_none() {
+        match self.jobs.get(old_id) {
+          Some(old_j) => if old_j.open {
+            closed_seen.set(old_id, true)
+            match store::job_close_in_burst(b, self.closed_jobs, self.station, old_id) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => {
+                tracked.push(JobStatus::{ id: old_id, session: old_j.session, open: false, chat: old_j.chat })
+                job_events.push(CoreEvent::JobChanged(self.station, old_id, false))
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    sql::SqlResult::Ok(count)
+  })
+  match res {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(count) => {
+      self.authoritative_jobs_by_id.clear()
+      self.authoritative_jobs_order.clear()
+      for i in 0..<next_raw_jobs.length() {
+        let (jid, raw_j) = next_raw_jobs[i]
+        self.authoritative_jobs_by_id.set(jid, raw_j)
+        self.authoritative_jobs_order.push(jid)
+      }
+      self.authoritative_jobs_loaded = true
+      // (its jobs' list answered on this link: the cards shown of which nothing is held asked for, `jobUnheld`)
+      let listed = self.on_jobs_listed
+      listed()
+      if deleted_order.length() > 0 {
+        for i in 0..<deleted_order.length() {
+          let did = deleted_order[i]
+          if deleted_ids.get(did).is_some() {
+            self.jobs.remove(did)
+          }
+        }
+        let kept_ord : Array[String] = []
+        for i in 0..<self.job_order.length() {
+          if deleted_ids.get(self.job_order[i]).is_none() {
+            kept_ord.push(self.job_order[i])
+          }
+        }
+        self.job_order.clear()
+        for i in 0..<kept_ord.length() {
+          self.job_order.push(kept_ord[i])
+        }
+      }
+      for i in 0..<tracked.length() {
+        self.track_job(tracked[i])
+      }
+      for i in 0..<job_events.length() {
+        self.outbox.tell(job_events[i])
+      }
+      sql::SqlResult::Ok(count)
+    }
+  }
+}
+
+/// Apply a validated `GET /jobs?chats=0` response at the current SSE sequence cut point.
+pub fn StationEvents::apply_jobs(
+  self : StationEvents,
+  payload : base_codec::Json,
+) -> sql::SqlResult[Int] {
+  self.apply_jobs_at_cut(payload, self.jobs_reset_gen, self.jobs_sse_seq)
+}
+
+/// Apply a validated `GET /threads/<expected_thread>/entries` `{last, entries}` response in a single
+/// `sql::Burst` transaction, storing every entry under `expected_thread`. When `quiet` is false,
+/// emits `EntryAdded` into `outbox`; background history backfill passes `quiet=true` so cold sync
+/// does not flood `outbox` with thousands of unsubscribed entries.
+/// Never clears `dirty_threads` or mutates DB on malformed / cross-thread payloads.
+pub fn StationEvents::apply_thread_entries(
+  self : StationEvents,
+  expected_thread : Int,
+  payload : base_codec::Json,
+  quiet : Bool = false,
+) -> sql::SqlResult[Int] {
+  if !is_valid_thread_entries_payload(payload, expected_thread) {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "malformed_thread_entries" })
+  }
+  let entries = match base_codec::json_get(payload, "entries") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let before = self.db.write_generation()
+  let added_entries : Array[(Int, store::Entry, Option[String])] = []
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let mut count = 0
+    for i in 0..<entries.length() {
+      let item = entries[i]
+      let n = j_int(item, "n")
+      let raw = base_codec::json_stringify(item)
+      match b.run(sql_entry_put(), params=[
+        base_codec::json_str(self.station),
+        base_codec::json_int(expected_thread),
+        base_codec::json_int(n),
+        base_codec::json_str(raw),
+      ]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => {
+          let ck = match j_opt_str(item, "clientKey") {
+            Some(k) => Some(k)
+            None => j_opt_str(item, "idem")
+          }
+          match ck {
+            Some(key) => {
+              let cb = self.on_entry_client_key
+              match cb(b, expected_thread, n, key) {
+                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                sql::SqlResult::Ok(_) => ()
+              }
+            }
+            None => ()
+          }
+          if !quiet {
+            added_entries.push((expected_thread, store::Entry::of_json(n, item), ck))
+          }
+          count += 1
+        }
+      }
+    }
+    sql::SqlResult::Ok(count)
+  })
+  match res {
+    sql::SqlResult::Err(e) => {
+      self.burst_rolled_back()
+      sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok(count) => {
+      self.burst_committed()
+      match self.log_indices {
+        Some(cache) if !self.db.is_read_only() => {
+          let added : Array[Int] = []
+          for item in entries { added.push(j_int(item, "n")) }
+          cache.committed(log_index_key(self.station, expected_thread.to_string(), true), before, self.db.write_generation(), added, None)
+        }
+        _ => ()
+      }
+      for item in entries { (self.on_entry_written)(expected_thread, j_int(item, "n")) }
+      self.dirty_threads.remove(expected_thread)
+      if !quiet {
+        for i in 0..<added_entries.length() {
+          let (th, entry, ck) = added_entries[i]
+          self.outbox.tell(CoreEvent::EntryAdded(self.station, th, entry, ck))
+        }
+      }
+      sql::SqlResult::Ok(count)
+    }
+  }
+}
+
+/// Ingest an initial or refreshed snapshot (`GET /chats` top-level JSON array `[...]` matching
+/// `station/mb/src/readops/viewerrows.mbt:249`, OR `{chats, threads, entries, sessions, jobs}`
+/// object wrapper) in a single `sql::Burst` transaction and emit coalesced `CoreEvent` notifications.
+fn StationEvents::write_chat_listing_in_burst(
+  self : StationEvents,
+  b : sql::Burst,
+  chats : Array[base_codec::Json],
+  changed_chats : Array[String],
+  first : Array[Bool],
+  viewer : Option[SharedViewer] = None,
+) -> sql::SqlResult[Int] {
+  match chats_listed_in_burst(b, self.station) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(l) => first[0] = !l
+  }
+  let mut held_marks : Option[Map[String, String]] = None
+  for item in chats {
+    let put_res = if is_shared_chat_row(item) {
+      if held_marks.is_none() {
+        match shared_marks_in_burst(b, self.station) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(marks) => held_marks = Some(marks)
+        }
+      }
+      self.upsert_chat_shared_in_burst(b, item, held_marks=held_marks, viewer=viewer)
+    } else {
+      upsert_chat_change_in_burst(b, self.station, item)
+    }
+    match put_res {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(put) => {
+        if !put.archived { self.tell_row(put.id, put.before, Some(put.after)) }
+        changed_chats.push(put.id)
+        match j_opt_str(item, "clientKey") {
+          Some(ck) => {
+            let cb = self.on_chat_client_key
+            match cb(b, put.id, ck) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  let changed = if self.rows_told.length() > 0 { 1 } else { 0 }
+  match b.run("INSERT INTO list (station, list, confirmed, rev) VALUES (?, 'chats', NULL, ?) ON CONFLICT (station, list) DO UPDATE SET rev = rev + ?", params=[
+    base_codec::json_str(self.station), base_codec::json_int(changed), base_codec::json_int(changed),
+  ]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(chats.length())
+  }
+}
+
+pub fn StationEvents::apply_snapshot(
+  self : StationEvents,
+  snapshot : base_codec::Json,
+  shared_fence : Option[String] = None,
+) -> sql::SqlResult[Int] {
+  let changed_chats : Array[String] = []
+  let added_entries : Array[(Int, store::Entry, Option[String])] = []
+  let snap_events : Array[CoreEvent] = []
+  let (has_chats_arr, chats_arr) : (Bool, Array[base_codec::Json]) = match snapshot {
+    base_codec::Json::Arr(xs) => (true, xs)
+    base_codec::Json::Obj(_) => match base_codec::json_get(snapshot, "chats") {
+      Some(base_codec::Json::Arr(xs)) => (true, xs)
+      _ => (false, [])
+    }
+    _ => (false, [])
+  }
+  // A requested identity refresh replaces the baseline even when its empty answer uses the legacy envelope.
+  let mut authoritative = shared_fence.is_some() && (snapshot is base_codec::Json::Arr(_) || (has_chats_arr && self.shared_refetch))
+  let mut waiting = authoritative && self.marks_pending && chats_arr.length() == 0
+  let immediate : Array[base_codec::Json] = []
+  for row in chats_arr {
+    if shared_fence.is_some() && is_shared_chat_row(row) {
+      authoritative = true
+      if self.marks_pending {
+        waiting = true
+        continue
+      }
+    }
+    immediate.push(row)
+  }
+  let reconcile = authoritative && !waiting
+  let rows = if reconcile { self.retold_shared_rows(immediate) } else { immediate }
+  // (the station's rows read for the first time: where its notices start from, `account.ts` `#markListed`)
+  let first : Array[Bool] = [false]
+  self.rows_told_clear()
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let mut count = 0
+    if has_chats_arr && (!waiting || rows.length() > 0) {
+      if reconcile {
+        match self.apply_retold_shared_removals(b, changed_chats) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match self.drop_unlisted_shared_in_burst(b, rows, changed_chats) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+      match self.write_chat_listing_in_burst(b, rows, changed_chats, first) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(n) => count += n
+      }
+      if reconcile {
+        match self.shared_viewer {
+          Some(viewer) => match self.put_shared_meta(b, viewer) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => ()
+          }
+          None => ()
+        }
+      }
+    }
+    match base_codec::json_get(snapshot, "threads") {
+      Some(base_codec::Json::Arr(threads)) => {
+        for i in 0..<threads.length() {
+          match put_thread_in_burst(b, self.station, threads[i], Some(1)) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => count += 1
+          }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(snapshot, "entries") {
+      Some(base_codec::Json::Arr(entries)) => {
+        for i in 0..<entries.length() {
+          let item = entries[i]
+          let th = j_int(item, "thread")
+          let n = j_int(item, "n")
+          let raw = base_codec::json_stringify(item)
+          match b.run(sql_entry_put(), params=[
+            base_codec::json_str(self.station),
+            base_codec::json_int(th),
+            base_codec::json_int(n),
+            base_codec::json_str(raw),
+          ]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => {
+              let ck = match j_opt_str(item, "clientKey") {
+                Some(k) => Some(k)
+                None => j_opt_str(item, "idem")
+              }
+              match ck {
+                Some(key) => {
+                  let cb = self.on_entry_client_key
+                  match cb(b, th, n, key) {
+                    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                    sql::SqlResult::Ok(_) => ()
+                  }
+                }
+                None => ()
+              }
+              added_entries.push((th, store::Entry::of_json(n, item), ck))
+              count += 1
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(snapshot, "sessions") {
+      Some(base_codec::Json::Arr(sessions)) => {
+        for i in 0..<sessions.length() {
+          match self.put_summary_in_burst(b, sessions[i]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(Some((skey, running))) => {
+              snap_events.push(CoreEvent::SessionChanged(self.station, skey, running))
+              count += 1
+            }
+            sql::SqlResult::Ok(None) => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(snapshot, "jobs") {
+      Some(base_codec::Json::Arr(jobs)) => {
+        for i in 0..<jobs.length() {
+          let payload = jobs[i]
+          let jid = match j_id_text(payload, "id") { Some(s) => s; None => continue }
+          let sess = j_opt_str(payload, "session")
+          let st = j_str(payload, "state")
+          let open = st == "running" || (st == "exited" && !j_is_null_or_absent(payload, "port")) || j_bool(payload, "open")
+          let ord = j_double(payload, "ord")
+          let chat = match base_codec::json_get(payload, "chat") {
+            Some(base_codec::Json::Null) | None => None
+            Some(base_codec::Json::Str(s)) => Some(s)
+            Some(v) => Some(base_codec::json_stringify(v))
+          }
+          let job_only = j_without_keys(payload, ["chat"])
+          let raw = base_codec::json_stringify(job_only)
+          match b.run(sql_job_upsert(), params=[
+            base_codec::json_str(self.station),
+            base_codec::json_str(jid),
+            opt_str_json(sess),
+            base_codec::json_int(if open { 1 } else { 0 }),
+            base_codec::json_num(ord),
+            opt_str_json(chat),
+            base_codec::json_str(raw),
+          ]) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => {
+              self.track_job(JobStatus::{ id: jid, session: sess, open: open, chat: chat })
+              snap_events.push(CoreEvent::JobChanged(self.station, jid, open))
+              count += 1
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    sql::SqlResult::Ok(count)
+  })
+  match res {
+    sql::SqlResult::Err(e) => {
+      self.burst_rolled_back()
+      self.rows_told_clear()
+      sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok(count) => {
+      self.burst_committed()
+      match shared_fence {
+        Some(fence) if waiting => self.staged_shared = Some(StagedShared::{ rows: chats_arr, reading: self.heard_epoch(), fence })
+        Some(_) if reconcile => {
+          self.shared_refetch = false
+          self.staged_shared = None
+          self.shared_events.clear()
+        }
+        _ => ()
+      }
+      if changed_chats.length() > 0 {
+        self.outbox.tell(CoreEvent::ChatsChanged(self.station, changed_chats))
+      }
+      self.take_rows_told(first[0])
+      if changed_chats.length() > 0 {
+        match self.woke.on_chats_changed {
+          Some(cb) => cb(self.station, changed_chats)
+          None => ()
+        }
+      }
+      for i in 0..<added_entries.length() {
+        let (th, entry, ck) = added_entries[i]
+        (self.on_entry_written)(th, entry.n)
+        self.outbox.tell(CoreEvent::EntryAdded(self.station, th, entry, ck))
+      }
+      for i in 0..<snap_events.length() {
+        self.outbox.tell(snap_events[i])
+      }
+      sql::SqlResult::Ok(count)
+    }
+  }
+}
+
+/// A station's threads as its list says them (`GET /threads`, `sessions-threads.ts` `setThreads`): each one it lists
+/// put listed, those it lists no more out of the list (their rows kept), in one transaction. Whether it was written.
+pub fn StationEvents::put_threads_listed(self : StationEvents, list : Array[base_codec::Json]) -> Bool {
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let seen : Map[Int, Bool] = Map::new()
+    for view in list {
+      let id = match j_opt_u64(view, "id") {
+        Some(v) => v.to_int()
+        None => continue
+      }
+      if seen.get(id).is_some() {
+        continue
+      }
+      seen.set(id, true)
+      match put_thread_in_burst(b, self.station, view, Some(1)) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    match b.all("SELECT id FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(self.station)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        for r in rows {
+          let id = sql::col_int(r, 0)
+          if seen.get(id).is_none() {
+            match b.run("UPDATE thread SET listed = 0 WHERE station = ? AND id = ?", params=[base_codec::json_str(self.station), base_codec::json_int(id)]) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+          }
+        }
+      }
+    }
+    sql::SqlResult::Ok(seen.length())
+  })
+  match res {
+    sql::SqlResult::Ok(_) => true
+    sql::SqlResult::Err(_) => false
+  }
+}
+
+/// Collect local baseline `{ id -> digest }` from SQLite `shared_sidecar` for `POST /changed/shared`.
+pub fn StationEvents::read_shared_baseline_digests(self : StationEvents) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  match self.db.all(
+    "SELECT id, digest FROM shared_sidecar WHERE station = ? ORDER BY id",
+    params=[base_codec::json_str(self.station)],
+  ) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => {
+      for i in 0..<rows.length() {
+        out.push((sql::col_text(rows[i], 0), base_codec::json_str(sql::col_text(rows[i], 1))))
+      }
+      return out
+    }
+    _ => ()
+  }
+  match self.db.all(
+    "SELECT id FROM shared_sidecar WHERE station = ? AND id NOT IN (SELECT value FROM json_each(?))",
+    params=[base_codec::json_str(self.station), base_codec::json_str("[]")],
+  ) {
+    sql::SqlResult::Ok(rows) => {
+      for i in 0..<rows.length() {
+        let id = sql::col_text(rows[i], 0)
+        out.push((id, base_codec::json_str(id)))
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  out
+}
+
+fn StationEvents::drop_one_shared_in_burst(
+  self : StationEvents,
+  b : sql::Burst,
+  id : String,
+  changed : Array[String],
+) -> sql::SqlResult[Unit] {
+  let key = base_codec::json_str(id)
+  let st = base_codec::json_str(self.station)
+  match b.run("DELETE FROM shared_sidecar WHERE station = ? AND id = ?", params=[st, key]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  match self.tell_rows_gone(b, "id = ?", [key]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => ()
+  }
+  match b.run("DELETE FROM chat WHERE station = ? AND archived = ? AND id = ?", params=[st, base_codec::json_int(0), key]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => {
+      changed.push(id)
+      sql::SqlResult::Ok(())
+    }
+  }
+}
+
+/// Apply `POST /changed/shared` delta rows + `gone` IDs + concurrent `shared_events` inside an
+/// open `sql::Burst` transaction, touching ONLY the changed/gone rows (O(1) per changed row).
+fn StationEvents::apply_shared_delta_in_burst(
+  self : StationEvents,
+  b : sql::Burst,
+  changed_rows : Array[base_codec::Json],
+  gone_ids : Array[String],
+  viewer : SharedViewer,
+  affected : Array[String],
+) -> sql::SqlResult[Int] {
+  let seen : Map[String, Bool] = Map::new()
+  let mut count = 0
+  for i in 0..<gone_ids.length() {
+    let gid = gone_ids[i]
+    match self.shared_events.get(gid) {
+      Some(Some(_)) => continue
+      _ => ()
+    }
+    match self.drop_one_shared_in_burst(b, gid, affected) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => {
+        seen.set(gid, true)
+        count += 1
+      }
+    }
+  }
+  for i in 0..<changed_rows.length() {
+    let row = changed_rows[i]
+    let cid = j_str(row, "id")
+    match self.shared_events.get(cid) {
+      Some(None) => {
+        match self.drop_one_shared_in_burst(b, cid, affected) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => {
+            seen.set(cid, true)
+            count += 1
+          }
+        }
+        continue
+      }
+      Some(Some(newer)) => {
+        self.woke.shared_delta_projected += 1
+        match self.upsert_chat_shared_in_burst(b, newer, viewer=Some(viewer)) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(put) => {
+            seen.set(cid, true)
+            if put.changed {
+              self.woke.shared_delta_written += 1
+              affected.push(cid)
+              if !put.archived { self.tell_row(put.id, put.before, Some(put.after)) }
+            }
+            match j_opt_str(newer, "clientKey") {
+              Some(ck) => {
+                let cb = self.on_chat_client_key
+                match cb(b, put.id, ck) {
+                  sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                  sql::SqlResult::Ok(_) => ()
+                }
+              }
+              None => ()
+            }
+            count += 1
+          }
+        }
+        continue
+      }
+      None => ()
+    }
+    self.woke.shared_delta_projected += 1
+    match self.upsert_chat_shared_in_burst(b, row, viewer=Some(viewer)) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(put) => {
+        seen.set(cid, true)
+        if put.changed {
+          self.woke.shared_delta_written += 1
+          affected.push(cid)
+          if !put.archived { self.tell_row(put.id, put.before, Some(put.after)) }
+        }
+        match j_opt_str(row, "clientKey") {
+          Some(ck) => {
+            let cb = self.on_chat_client_key
+            match cb(b, put.id, ck) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+          }
+          None => ()
+        }
+        count += 1
+      }
+    }
+  }
+  for id in self.shared_events.keys() {
+    if seen.get(id).is_some() {
+      continue
+    }
+    match self.shared_events.get(id) {
+      Some(Some(row)) => {
+        self.woke.shared_delta_projected += 1
+        match self.upsert_chat_shared_in_burst(b, row, viewer=Some(viewer)) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(put) => {
+            seen.set(id, true)
+            if put.changed {
+              self.woke.shared_delta_written += 1
+              affected.push(id)
+              if !put.archived { self.tell_row(put.id, put.before, Some(put.after)) }
+            }
+            match j_opt_str(row, "clientKey") {
+              Some(ck) => {
+                let cb = self.on_chat_client_key
+                match cb(b, put.id, ck) {
+                  sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                  sql::SqlResult::Ok(_) => ()
+                }
+              }
+              None => ()
+            }
+            count += 1
+          }
+        }
+      }
+      Some(None) => {
+        match self.drop_one_shared_in_burst(b, id, affected) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => {
+            seen.set(id, true)
+            count += 1
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  sql::SqlResult::Ok(count)
+}
+
+/// Check whether local `shared_meta` baseline identity matches the current viewer (`sync.ts:3262-3267`).
+pub fn StationEvents::shared_baseline_identity_valid(self : StationEvents) -> Bool {
+  if self.viewer_email.length() == 0 {
+    return false
+  }
+  match self.db.all("SELECT me, selves FROM shared_meta WHERE station = ?", params=[base_codec::json_str(self.station)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => {
+      if sql::col_text(rows[0], 0) != self.viewer_email {
+        return false
+      }
+      if !self.marks_pending {
+        match self.shared_viewer {
+          Some(v) => {
+            let previous : Array[String] = []
+            match shared_object_from_sql(rows[0], 1) {
+              base_codec::Json::Arr(items) => {
+                for value in items {
+                  match value {
+                    base_codec::Json::Str(alias) => previous.push(alias)
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+            return str_arrays_equal_cc(previous, v.selves)
+          }
+          None => ()
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Apply or stage a `POST /changed/shared` `{ order, rows }` delta (already validated and diffed against `held`).
+/// Stages until whole viewer marks arrive when `marks_pending || shared_viewer.is_none()`.
+pub fn StationEvents::apply_shared_changed_delta(
+  self : StationEvents,
+  changed_rows : Array[base_codec::Json],
+  gone_ids : Array[String],
+  shared_fence : Option[String] = None,
+) -> sql::SqlResult[Int] {
+  let waiting = self.marks_pending || self.shared_viewer.is_none()
+  if waiting {
+    self.staged_shared = None
+    self.woke.staged_delta_changed = Some(changed_rows)
+    self.woke.staged_delta_gone = gone_ids
+    self.woke.staged_delta_fence = shared_fence.unwrap_or("")
+    self.woke.staged_delta_reading = self.heard_epoch()
+    return sql::SqlResult::Ok(changed_rows.length() + gone_ids.length())
+  }
+  let viewer = self.shared_viewer.unwrap_or(SharedViewer::{
+    me: self.viewer_email, selves: [], hidden_known: false, muted_known: false,
+  })
+  let affected : Array[String] = []
+  self.rows_told_clear()
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let n = match self.apply_shared_delta_in_burst(b, changed_rows, gone_ids, viewer, affected) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(c) => c
+    }
+    match self.put_shared_meta(b, viewer) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(n)
+    }
+  })
+  match res {
+    sql::SqlResult::Err(e) => {
+      self.burst_rolled_back()
+      self.rows_told_clear()
+      sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok(n) => {
+      self.burst_committed()
+      self.shared_refetch = false
+      self.staged_shared = None
+      self.shared_events.clear()
+      self.clear_staged_delta()
+      if affected.length() > 0 {
+        self.outbox.tell(CoreEvent::ChatsChanged(self.station, affected))
+      }
+      self.take_rows_told(false)
+      if affected.length() > 0 {
+        match self.woke.on_chats_changed {
+          Some(cb) => cb(self.station, affected)
+          None => ()
+        }
+      }
+      sql::SqlResult::Ok(n)
+    }
+  }
+}

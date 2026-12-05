@@ -8,20 +8,20 @@
 // its short one. So what would be lost is spent first without all sessions crowding onto one account and running its
 // five hours out together (2026-10-19: a dozen sessions moved from one account to the next, emptying each in turn).
 // Even, the one picked least recently. A session keeps its profile while it is usable (on another it starts afresh and
-// reads back what it needs: afresh.ts); on one nearly full it moves before a turn only when that loses little: its
-// runtime has just compacted its context, or is about to (`cheapToLeave`).
+// reads back what it needs: afresh.ts); a nearly full one alone never moves it (sessions bounced between accounts each
+// time one filled and another cleared), only one used up or at its session cap does (sessions/accounts.ts `runOn`).
 // Also the reasoning levels a model offers, which the pool's accounts decide.
 import { agyBaseModel } from "../agents/agy.ts";
 import { splitDevinFusion } from "../agents/devin.ts";
-import { type Profile, runs, sameModel } from "./config.ts";
-import { billedPerUse } from "../agents/profiles.ts";
+import { type Profile, refusesModel, runs, sameModel } from "./config.ts";
+import { billedPerUse, servedBy } from "../agents/profiles.ts";
 import { COMPACTED_FROM } from "../store/rows.ts";
 
 type Json = any;
 
 /// How a profile is doing: its last check and allowance (camelCase JSON), the
 /// account whose allowance it uses when known, and whether a turn ran into that allowance since it was last read.
-export type ProfileHealth = { check?: Json | null; quota?: Json | null; account?: string | null; spent?: boolean };
+export type ProfileHealth = { check?: Json | null; quota?: Json | null; account?: string | null; spent?: boolean; hostUnreachable?: boolean };
 
 export type PoolSignals = {
   health(id: string): ProfileHealth;
@@ -40,11 +40,21 @@ export type PoolSignals = {
 const DAY_MS = 24 * 60 * 60 * 1000;
 /// Maximum pace weight for a subscription profile with a configured session concurrency cap.
 export const CAPPED_ACCOUNT_MAX_PACE = 1;
-/// A short window this full puts its profile last, and its sessions move off it before their next turn when another
-/// has room: a session sent or kept there would soon run into it.
+/// A short window this full puts its profile last for new sessions and for sessions coming back from an API key (one
+/// sent there would soon run into it); sessions already on it stay.
 const CROWDED_PERCENT = 80;
+/// Usage at or above this percent leaves too little headroom (< 5%) to clear a post-rate-limit cooldown on a quota
+/// poll or to pull a session back off a billed-per-use fallback onto a nearly spent subscription.
+export const NEAR_EXHAUSTED_PERCENT = 96;
 /// The least weight: a profile with nothing to lose still takes a session when every other is busier.
 const MIN_WEIGHT = 0.01;
+
+/// Priority rank of an API key profile (smaller integer = higher priority; unset ranks after prioritized keys).
+export function apiKeyPriority(profile: Profile): number {
+  return typeof profile.priority === "number" && Number.isInteger(profile.priority) && profile.priority >= 0
+    ? profile.priority
+    : Number.POSITIVE_INFINITY;
+}
 
 /// Whether a subscription profile has a configured concurrency cap and has reached it.
 export function isSessionCapped(profile: Profile, cap: number | null | undefined, activeCount: number): boolean {
@@ -132,15 +142,58 @@ export function quotaUnavailable(health?: ProfileHealth): boolean {
   return health?.quota?.state === "unavailable";
 }
 
-/// Whether a profile can run now: it signs in, its key was not rejected, none of its windows is used up, and no turn
-/// ran into its allowance since. `now`: a used-up window whose refill is due by then no longer counts (the allowance
-/// is read every few minutes: a session woken at the refill would find its account still full).
-export function usable(health: ProfileHealth, now?: number): boolean {
-  return !health.spent && signsIn(health) && used(health.quota, now) < 100;
+/// Whether none of a profile's included windows is used up (counting windows past their refill time as empty).
+export function withinWindows(quota: Json | null | undefined, now?: number): boolean {
+  return used(quota, now) < 100;
 }
 
-/// A chosen model needs the profile to run it; no model means the profile's own default.
-export const serves = (profile: Profile, model: string | null | undefined): boolean => model === null || model === undefined || runs(profile, model);
+/// Whether a profile's quota has meaningful headroom below the near-exhausted cliff (counting windows past their
+/// refill time as empty; unknown / windowless quota counts as 50% and has headroom).
+export function hasHeadroom(quota: Json | null | undefined, now?: number): boolean {
+  return used(quota, now) < NEAR_EXHAUSTED_PERCENT;
+}
+
+/// Whether a subscription's quota is healthy enough to pull a session back off a billed-per-use fallback:
+/// either it has meaningful headroom below NEAR_EXHAUSTED_PERCENT, or it has usable overage credits.
+export function canReturnToPaid(quota: Json | null | undefined, now?: number): boolean {
+  return hasHeadroom(quota, now) || overageCredits(quota);
+}
+
+/// Whether a subscription quota reports usable overage credits beyond its included windows (e.g. ChatGPT / Codex credits,
+/// or a Copilot account's additional budget, but not Copilot's `remaining / entitlement` included-request counter).
+export function overageCredits(quota: Json | null | undefined): boolean {
+  if (quota?.state !== "ok") return false;
+  const c = quota?.credits;
+  if (c === null || typeof c !== "object" || c.hasCredits !== true) return false;
+  if (c.unlimited === true || c.overage === true) return true;
+  if (typeof c.balance !== "string" || c.balance.includes("/")) return false;
+  const cleaned = c.balance.trim().replace(/^\$/, "");
+  if (cleaned === "") return false;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0;
+}
+
+/// Whether a profile can run now: it signs in, its key was not rejected, either none of its windows is used up or it has
+/// usable overage credits, and no turn ran into its allowance since. `now`: a used-up window whose refill is due by then
+/// no longer counts (the allowance is read every few minutes: a session woken at the refill would find its account still full).
+export function usable(health: ProfileHealth, now?: number): boolean {
+  return !health.spent && signsIn(health) && (withinWindows(health.quota, now) || overageCredits(health.quota));
+}
+
+/// A chosen model needs the profile to run it; no model means the profile's own default (unless every model on the
+/// profile is disabled).
+export const serves = (profile: Profile, model: string | null | undefined): boolean =>
+  model === null || model === undefined || model === "" ? !refusesModel(profile, null) && !namesNoModel(profile) : runs(profile, model);
+
+/// A profile on a model server the station starts itself (Portato) that names no model: it has no default to run a
+/// chat that names none on (the server answers only for a model it is asked by name).
+const namesNoModel = (profile: Profile): boolean => servedBy(profile) !== undefined && (typeof profile.model !== "string" || profile.model === "");
+
+/// Whether `profile` can serve `model` among `candidates`, including the `strict = false` fallback (a connect bound
+/// before models were enabled). A profile that explicitly disabled `model` (or disabled every model when none was
+/// chosen) never takes that fallback.
+export const fitsModel = (candidates: readonly Profile[], profile: Profile, model: string | null | undefined): boolean =>
+  !refusesModel(profile, model) && (serves(profile, model) || !candidates.some((p) => serves(p, model)));
 
 function shortRoom(quota: Json | null | undefined, now: number): number {
   const windows = freshWindows(quota, now).filter((w) => typeof w.minutes === "number" && w.minutes > 0);
@@ -157,8 +210,13 @@ export function pickProfile(candidates: Profile[], model: string | null | undefi
   const rank = candidates.map((p) => [p, signals.health(p.id)] as const);
   let serving = rank.map((_, i) => i).filter((i) => serves(rank[i]![0], model));
   if (serving.length === 0) {
-    if (strict) throw new Error(`no profile has ${model ?? ""} enabled; enable it on a profile first`);
-    serving = rank.map((_, i) => i);
+    const missing = () =>
+      model !== null && model !== undefined && model !== ""
+        ? `no profile has ${model} enabled; enable it on a profile first`
+        : "no profile has any model enabled; enable a model on a profile first";
+    if (strict) throw new Error(missing());
+    serving = rank.map((_, i) => i).filter((i) => !refusesModel(rank[i]![0], model));
+    if (serving.length === 0) throw new Error(missing());
   }
   const now = signals.now();
   const capOf = (p: Profile) => (signals.maxSessions ? signals.maxSessions(p.id) : p.maxConcurrentSessions);
@@ -169,24 +227,34 @@ export function pickProfile(candidates: Profile[], model: string | null | undefi
   // None can run now: prefer one that at least signs in, as Accounts.runOn does. Otherwise repick can choose an
   // unreachable profile for its stale headroom, only for runOn to move straight back to the spent account.
   const signedIn = serving.filter((i) => signsIn(rank[i]![1]));
-  const healthy = (list: number[]) => list.filter((i) => !quotaUnavailable(rank[i]![1]));
+  const reachable = (list: number[]) => list.filter((i) => rank[i]![1].hostUnreachable !== true);
+  const healthy = (list: number[]) => list.filter((i) => !quotaUnavailable(rank[i]![1]) && rank[i]![1].hostUnreachable !== true);
   const uncapped = (list: number[]) => list.filter((i) => !isSessionCapped(rank[i]![0], capOf(rank[i]![0]), activeOf(rank[i]![0].id)));
   const paidHealthy = healthy(paid);
   const paidHealthyUncapped = uncapped(paidHealthy);
+  const paidReachable = reachable(paid);
+  const paidReachableUncapped = uncapped(paidReachable);
   const paidUncapped = uncapped(paid);
   const fitHealthy = healthy(fit);
+  const fitReachable = reachable(fit);
   const signedInHealthy = healthy(signedIn);
+  const signedInReachable = reachable(signedIn);
   // None signs in either: still one that runs its model, so the failure shows in the session. Within each tier, prefer
-  // profiles whose quota read succeeded over unavailable ones before falling back to a lower tier, and prefer uncapped
-  // subscriptions (all legacy accounts + capped accounts below their active-session limit) over capped ones.
+  // profiles whose host is reachable and whose quota read succeeded over degraded ones before falling back to a lower
+  // tier, and prefer uncapped subscriptions (all legacy accounts + capped accounts below their active-session limit)
+  // over capped ones.
   const pool =
     paidHealthyUncapped.length > 0 ? paidHealthyUncapped
+    : paidReachableUncapped.length > 0 ? paidReachableUncapped
     : paidUncapped.length > 0 ? paidUncapped
     : paidHealthy.length > 0 ? paidHealthy
+    : paidReachable.length > 0 ? paidReachable
     : paid.length > 0 ? paid
     : fitHealthy.length > 0 ? fitHealthy
+    : fitReachable.length > 0 ? fitReachable
     : fit.length > 0 ? fit
     : signedInHealthy.length > 0 ? signedInHealthy
+    : signedInReachable.length > 0 ? signedInReachable
     : signedIn.length > 0 ? signedIn
     : serving;
   const urgencies = new Map(
@@ -206,9 +274,19 @@ export function pickProfile(candidates: Profile[], model: string | null | undefi
   // Each profile's sessions over its weight, with the new one: the least is where it adds the least crowding.
   const share = (i: number) => (signals.load(rank[i]![0].id) + 1) / urgencies.get(i)!.weight;
   // A stable sort, as Rust's sort_by.
+  // Among billed-per-use (API key) profiles, respect user-configured priority strictly before load/recency.
   pool.sort((a, b) => {
+    const [pa, pb] = [rank[a]![0], rank[b]![0]];
+    const [billedA, billedB] = [billedPerUse(pa), billedPerUse(pb)];
+    if (billedA !== billedB) return Number(billedA) - Number(billedB);
+    if (billedA && billedB) {
+      const prioA = apiKeyPriority(pa);
+      const prioB = apiKeyPriority(pb);
+      if (prioA !== prioB) return prioA < prioB ? -1 : 1;
+    }
     const [ua, ub] = [urgencies.get(a)!, urgencies.get(b)!];
-    return Number(ua.crowded) - Number(ub.crowded) || share(a) - share(b) || signals.lastPicked(rank[a]![0].id) - signals.lastPicked(rank[b]![0].id);
+    const [overA, overB] = [!withinWindows(rank[a]![1].quota, now), !withinWindows(rank[b]![1].quota, now)];
+    return Number(overA) - Number(overB) || Number(ua.crowded) - Number(ub.crowded) || share(a) - share(b) || signals.lastPicked(pa.id) - signals.lastPicked(pb.id);
   });
   return rank[pool[0]!]![0];
 }
@@ -226,7 +304,7 @@ export function fallbackEfforts(runtime: string): string[] {
   if (runtime === "grok") return ["low", "medium", "high", "xhigh"];
   if (runtime === "codebuddy") return ["minimal", "low", "medium", "high", "xhigh", "max"];
   // Cursor's models say their effort in the model's own name (id[reasoning=…], agents/cursor.ts): none apart.
-  if (runtime === "cursor" || runtime === "hermes" || runtime === "agy") return [];
+  if (runtime === "cursor" || runtime === "hermes" || runtime === "agy" || runtime === "kiro") return [];
   // Devin's are its models' thinking levels (agents/devin.ts); a model's own list comes with it.
   if (runtime === "devin") return ["low", "medium", "high", "xhigh", "max"];
   // Pi's thinking levels (agents/pi.ts): it clamps one to what the model offers.

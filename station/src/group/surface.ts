@@ -642,7 +642,7 @@ export class GroupSurface extends ConnectedSurface {
       const replied = m?.replyTo ? this.byId.get(m.replyTo) : undefined;
       const firstOfTopic = e.topic !== LOBBY && (this.tails.get(stream)?.length ?? 0) <= 1 && !this.cut.has(stream);
       const addressed = space?.kind === "direct" || mentions(words, this.botName()) || replied?.author === this.botUserId() || (firstOfTopic && this.topicAboutBot(e.space, e.topic));
-      const files: InboundFile[] = filesOf(b.files).map((f) => ({ id: f.sha256, name: f.name || f.sha256, size: f.size, url: `${e.space}/${f.sha256}` }));
+      const files: InboundFile[] = filesOf(b.files).map((f) => ({ id: f.sha256, name: f.name || f.sha256, size: f.size, url: `${e.space}/${f.sha256}`, ...(f.width && f.height ? { width: f.width, height: f.height } : {}) }));
       // (what it answers, or where its topic was branched from: the message its reader is shown first)
       const origin = firstOfTopic && replied === undefined ? this.topics.get(`${e.space}/${e.topic}`)?.branchedFrom : undefined;
       const quoted = replied ?? (origin ? this.byId.get(origin) : undefined);
@@ -940,7 +940,7 @@ export class GroupSurface extends ConnectedSurface {
   }
 
   private messageOf(m: Said): ChatMessage {
-    const files: InboundFile[] = m.files.map((f) => ({ id: f.sha256, name: f.name || f.sha256, size: f.size, url: `${m.space}/${f.sha256}` }));
+    const files: InboundFile[] = m.files.map((f) => ({ id: f.sha256, name: f.name || f.sha256, size: f.size, url: `${m.space}/${f.sha256}`, ...(f.width && f.height ? { width: f.width, height: f.height } : {}) }));
     return { ts: String(m.aseq), user: m.author, text: m.text, fromBot: m.author === this.botUserId(), ...(files.length > 0 ? { files } : {}) };
   }
 

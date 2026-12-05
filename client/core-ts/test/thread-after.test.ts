@@ -55,3 +55,10 @@ test("letters coming in its own log of them bring on how many it has and how far
   assert.deepEqual(threadAfterLetters(held(), [{ n: 1 }]), { ...held(), letters: 1, lettersLast: 1 });
   assert.equal(threadAfterLetters(held({ lettersLast: 1 }), [{ n: 3 }]), null, "one left out before it");
 });
+
+test("what is held told again (a stream that resumed) leaves the summary as it is: the same object, nothing written again", () => {
+  const was = held({ letters: 3, lettersLast: 3 });
+  assert.equal(threadAfter(was, [said(2, "agent", "k", "好"), said(3, "agent", "k", "好")], "a@x"), was);
+  assert.equal(threadAfterLetters(was, [{ n: 2 }, { n: 3 }]), was);
+  assert.notEqual(threadAfterLetters(was, [{ n: 3 }, { n: 4 }]), was, "one after it: brought on");
+});

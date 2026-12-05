@@ -1,0 +1,761 @@
+import "form"
+import "http"
+import "lock"
+
+pub struct RigSelf {
+  pub person : String
+  pub owner : String
+  pub owner_email : String
+}
+
+pub struct WorkspaceLock {
+  pub mut pinned : Bool
+  pub mut disabled : Bool
+  pub mut moved : Option[String]
+  pub mut genesis : Option[String]
+  pub mut head : Option[String]
+  pub mut seq : Int64
+  entries : Array[LockEntry]
+  aside : Array[LockEntry]
+  by_hash : Map[String, LockEntry]
+  verified_stations : Map[String, Bool]
+}
+
+fn WorkspaceLock::new() -> WorkspaceLock {
+  WorkspaceLock::{
+    pinned: false,
+    disabled: false,
+    moved: None,
+    genesis: None,
+    head: None,
+    seq: -1L,
+    entries: [],
+    aside: [],
+    by_hash: Map::new(),
+    verified_stations: Map::new(),
+  }
+}
+
+pub fn WorkspaceLock::clone_lock(self : WorkspaceLock) -> WorkspaceLock {
+  let entries_copy : Array[LockEntry] = []
+  for e in self.entries {
+    entries_copy.push(e)
+  }
+  let aside_copy : Array[LockEntry] = []
+  for e in self.aside {
+    aside_copy.push(e)
+  }
+  let by_hash_copy : Map[String, LockEntry] = Map::new()
+  for k in self.by_hash.keys() {
+    match self.by_hash.get(k) {
+      Some(v) => by_hash_copy.set(k, v)
+      None => ()
+    }
+  }
+  let stations_copy : Map[String, Bool] = Map::new()
+  for k in self.verified_stations.keys() {
+    stations_copy.set(k, true)
+  }
+  WorkspaceLock::{
+    pinned: self.pinned,
+    disabled: self.disabled,
+    moved: self.moved,
+    genesis: self.genesis,
+    head: self.head,
+    seq: self.seq,
+    entries: entries_copy,
+    aside: aside_copy,
+    by_hash: by_hash_copy,
+    verified_stations: stations_copy,
+  }
+}
+
+// Checks ONLY the cryptographically verified winning active main chain (`self.entries`),
+// NEVER orphan/missing-parent entries or beaten forks in `aside`/`by_hash`.
+pub fn WorkspaceLock::active_chain_contains_hash(self : WorkspaceLock, hash : String) -> Bool {
+  for e in self.entries {
+    if e.hash == hash {
+      return true
+    }
+  }
+  false
+}
+
+pub fn WorkspaceLock::hashes(self : WorkspaceLock) -> Array[String] {
+  let out : Array[String] = []
+  for e in self.entries {
+    out.push(e.hash)
+  }
+  for e in self.aside {
+    out.push(e.hash)
+  }
+  out
+}
+
+pub fn WorkspaceLock::to_reply(self : WorkspaceLock, workspace : String, taken : Int, include_hashes : Bool) -> LockStateReply {
+  LockStateReply::{
+    workspace: workspace,
+    taken: taken,
+    seq: self.seq,
+    head: self.head,
+    genesis: self.genesis,
+    hashes: if include_hashes { self.hashes() } else { [] },
+    entries: [],
+  }
+}
+
+fn find_genesis_hash(jsons : Array[form::Json]) -> Result[String, String] {
+  for j in jsons {
+    let is_gen = match form::json_field(Some(j), "prev") {
+      Some(form::Json::Null) => true
+      _ => false
+    }
+    if is_gen {
+      return compute_entry_hash(j)
+    }
+  }
+  Err("no genesis entry found in lock chain")
+}
+
+// Cryptographically verify offered lock entries using pion/rules/packages/lock (`lock_chain` + `fold`).
+// Never trusts caller-supplied seq/hash/kind/disabled; verifies workspace match and derives all state
+// from the cryptographically verified LockState.
+pub fn WorkspaceLock::apply_entries(self : WorkspaceLock, expected_ws : String, offered : Array[LockEntry]) -> Result[Int, String] {
+  if offered.length() == 0 {
+    return Ok(0)
+  }
+  let c = mesh_lock_crypto()
+  let pool_jsons : Array[form::Json] = []
+  let pool_raws : Array[String] = []
+  let pool_hashes : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+
+  // Include all already-verified kept entries (main chain + aside).
+  for e in self.entries {
+    let j = form::parse_json(e.raw_json)?
+    let h = compute_entry_hash(j)?
+    if !seen.contains(h) {
+      seen.set(h, true)
+      pool_jsons.push(j)
+      pool_raws.push(e.raw_json)
+      pool_hashes.push(h)
+    }
+  }
+  for e in self.aside {
+    let j = form::parse_json(e.raw_json)?
+    let h = compute_entry_hash(j)?
+    if !seen.contains(h) {
+      seen.set(h, true)
+      pool_jsons.push(j)
+      pool_raws.push(e.raw_json)
+      pool_hashes.push(h)
+    }
+  }
+
+  let existing_count = pool_jsons.length()
+  for e in offered {
+    if e.raw_json.length() == 0 {
+      return Err("lock entry missing canonical rawJson")
+    }
+    let j = form::parse_json(e.raw_json)?
+    let h = compute_entry_hash(j)?
+    if e.hash.length() > 0 && e.hash != h {
+      return Err("lock entry hash mismatch")
+    }
+    if !seen.contains(h) {
+      seen.set(h, true)
+      pool_jsons.push(j)
+      pool_raws.push(e.raw_json)
+      pool_hashes.push(h)
+    }
+  }
+  let new_count = pool_jsons.length() - existing_count
+  if new_count == 0 {
+    return Ok(0)
+  }
+
+  let root = match self.genesis {
+    Some(g) => g
+    None => find_genesis_hash(pool_jsons)?
+  }
+
+  let chain = match lock::lock_chain(pool_jsons, root, lock::Votes::Roles, None, c) {
+    Ok(ch) => ch
+    Err(err) => return Err("lock chain verification failed: " + lock::error_msg(err))
+  }
+
+  // Reject if any newly offered entry failed signature/role/genesis verification (Off::NotValid).
+  for pair in chain.off {
+    let idx = pair.0
+    if idx >= existing_count {
+      match pair.1 {
+        lock::Off::NotValid(why) => return Err("lock entry rejected: " + why)
+        _ => ()
+      }
+    }
+  }
+
+  let verified_state = match lock::fold(chain.entries, None, c) {
+    Ok(st) => st
+    Err(err) => return Err("lock fold failed: " + lock::error_msg(err))
+  }
+  if expected_ws.length() > 0 && verified_state.ws != expected_ws {
+    return Err("lock chain workspace mismatch: got " + verified_state.ws + ", expected " + expected_ws)
+  }
+
+  // Rebuild state atomically from verified chain + verified LockState.
+  let new_entries : Array[LockEntry] = []
+  let new_by_hash : Map[String, LockEntry] = Map::new()
+  let in_chain : Map[Int, Bool] = Map::new()
+  for i in 0..<chain.entries.length() {
+    let idx = chain.at[i]
+    let h = chain.hashes[i]
+    in_chain.set(idx, true)
+    let le = LockEntry::{ seq: i.to_int64(), hash: h, raw_json: pool_raws[idx] }
+    new_entries.push(le)
+    new_by_hash.set(h, le)
+  }
+  let new_aside : Array[LockEntry] = []
+  for pair in chain.off {
+    let idx = pair.0
+    match pair.1 {
+      lock::Off::NoParent | lock::Off::Beaten(_, _) | lock::Off::Below(_) => {
+        if !in_chain.contains(idx) {
+          let h = pool_hashes[idx]
+          let le = LockEntry::{ seq: -1L, hash: h, raw_json: pool_raws[idx] }
+          new_aside.push(le)
+          new_by_hash.set(h, le)
+        }
+      }
+      _ => ()
+    }
+  }
+
+  let new_stations : Map[String, Bool] = Map::new()
+  for st_key in verified_state.stations.keys() {
+    new_stations.set(st_key, true)
+  }
+
+  self.entries.clear()
+  for e in new_entries {
+    self.entries.push(e)
+  }
+  self.aside.clear()
+  for e in new_aside {
+    self.aside.push(e)
+  }
+  self.by_hash.clear()
+  for k in new_by_hash.keys() {
+    match new_by_hash.get(k) {
+      Some(v) => self.by_hash.set(k, v)
+      None => ()
+    }
+  }
+  self.verified_stations.clear()
+  for k in new_stations.keys() {
+    self.verified_stations.set(k, true)
+  }
+  self.pinned = true
+  self.disabled = verified_state.disabled
+  self.moved = verified_state.moved
+  self.genesis = Some(verified_state.genesis)
+  self.head = Some(verified_state.head)
+  self.seq = verified_state.seq.to_int64()
+  Ok(new_count)
+}
+
+pub struct PeerAuthState {
+  pub self_id : String
+  mut home_workspace : Option[String]
+  mut removed : Bool
+  mut peers_current : Bool
+  rosters : Map[String, WorkspaceRoster]
+  locks : Map[String, WorkspaceLock]
+  pending_pins : Map[String, String]
+  rigs : Map[String, RigSelf]
+}
+
+pub fn PeerAuthState::new(self_id : String) -> PeerAuthState {
+  PeerAuthState::{
+    self_id: self_id,
+    home_workspace: None,
+    removed: false,
+    peers_current: true,
+    rosters: Map::new(),
+    locks: Map::new(),
+    pending_pins: Map::new(),
+    rigs: Map::new(),
+  }
+}
+
+pub fn PeerAuthState::set_peers_current(self : PeerAuthState, current : Bool) -> Unit {
+  self.peers_current = current
+}
+
+pub fn PeerAuthState::home(self : PeerAuthState) -> Option[String] {
+  self.home_workspace
+}
+
+pub fn PeerAuthState::set_removed(self : PeerAuthState, removed : Bool) -> Unit {
+  self.removed = removed
+}
+
+pub fn PeerAuthState::is_removed(self : PeerAuthState) -> Bool {
+  self.removed
+}
+
+pub fn PeerAuthState::any_lock_active(self : PeerAuthState) -> Bool {
+  for ws in self.locks.keys() {
+    match self.locks.get(ws) {
+      Some(l) => {
+        if l.pinned && !l.disabled {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  self.pending_pins.length() > 0
+}
+
+pub fn PeerAuthState::pending_pin(self : PeerAuthState, workspace : String) -> Option[String] {
+  self.pending_pins.get(workspace)
+}
+
+pub fn PeerAuthState::set_pending_pin(self : PeerAuthState, workspace : String, hash : String) -> Unit {
+  self.pending_pins.set(workspace, hash)
+}
+
+pub fn PeerAuthState::clear_pending_pin(self : PeerAuthState, workspace : String) -> Unit {
+  let _ = self.pending_pins.remove(workspace)
+}
+
+pub fn PeerAuthState::rig_self(self : PeerAuthState, workspace : String) -> Option[RigSelf] {
+  self.rigs.get(workspace)
+}
+
+pub fn PeerAuthState::set_rig_self(self : PeerAuthState, workspace : String, rig : RigSelf) -> Unit {
+  self.rigs.set(workspace, rig)
+}
+
+pub fn PeerAuthState::clear_rig_self(self : PeerAuthState, workspace : String) -> Unit {
+  let _ = self.rigs.remove(workspace)
+}
+
+pub fn PeerAuthState::is_rig_only(self : PeerAuthState) -> Bool {
+  if self.removed || self.home_workspace == None || self.rosters.length() == 0 {
+    return false
+  }
+  for ws in self.rosters.keys() {
+    if !self.rigs.contains(ws) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn PeerAuthState::get_lock_clone(self : PeerAuthState, workspace : String) -> WorkspaceLock {
+  match self.locks.get(workspace) {
+    Some(l) => l.clone_lock()
+    None => WorkspaceLock::new()
+  }
+}
+
+pub fn PeerAuthState::commit_workspace_state(
+  self : PeerAuthState,
+  roster : WorkspaceRoster,
+  verified_lock : WorkspaceLock,
+  becomes_home : Bool,
+  new_pending_pin : Option[String],
+  new_rig : Option[RigSelf],
+) -> Unit {
+  if becomes_home {
+    match self.home_workspace {
+      Some(old_home) => {
+        if old_home != roster.workspace {
+          match self.rosters.get(old_home) {
+            Some(r) => {
+              self.rosters.set(old_home, WorkspaceRoster::{ workspace: r.workspace, is_home: false, peers: r.peers })
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    self.home_workspace = Some(roster.workspace)
+  } else if roster.is_home || self.home_workspace == None {
+    self.home_workspace = Some(roster.workspace)
+  }
+  self.rosters.set(roster.workspace, roster)
+  match new_pending_pin {
+    Some(h) => {
+      if verified_lock.pinned && verified_lock.active_chain_contains_hash(h) {
+        self.locks.set(roster.workspace, verified_lock)
+        let _ = self.pending_pins.remove(roster.workspace)
+      } else {
+        // Never pin a different root while pending_pin is unsatisfied.
+        if !verified_lock.pinned {
+          self.locks.set(roster.workspace, verified_lock)
+        }
+        self.pending_pins.set(roster.workspace, h)
+      }
+    }
+    None => {
+      self.locks.set(roster.workspace, verified_lock)
+      let _ = self.pending_pins.remove(roster.workspace)
+    }
+  }
+  match new_rig {
+    Some(r) => self.rigs.set(roster.workspace, r)
+    None => {
+      if becomes_home {
+        let _ = self.rigs.remove(roster.workspace)
+      }
+    }
+  }
+}
+
+pub fn PeerAuthState::join_workspace(
+  self : PeerAuthState,
+  roster : WorkspaceRoster,
+  initial_entries : Array[LockEntry],
+) -> Result[LockStateReply, String] {
+  if roster.workspace.length() == 0 {
+    return Err("workspace id required")
+  }
+  // Validate lock entries on a candidate copy before mutating state.
+  let candidate = self.get_lock_clone(roster.workspace)
+  let taken = candidate.apply_entries(roster.workspace, initial_entries)?
+  match self.pending_pins.get(roster.workspace) {
+    Some(pin_h) => {
+      if candidate.pinned && !candidate.active_chain_contains_hash(pin_h) {
+        return Err("offered lock chain does not prove pending pin on active main chain")
+      }
+    }
+    None => ()
+  }
+  if roster.is_home || self.home_workspace == None {
+    self.home_workspace = Some(roster.workspace)
+  }
+  self.rosters.set(roster.workspace, roster)
+  self.locks.set(roster.workspace, candidate)
+  match self.pending_pins.get(roster.workspace) {
+    Some(pin_h) => {
+      if candidate.pinned && candidate.active_chain_contains_hash(pin_h) {
+        let _ = self.pending_pins.remove(roster.workspace)
+      }
+    }
+    None => ()
+  }
+  Ok(candidate.to_reply(roster.workspace, taken, true))
+}
+
+pub fn PeerAuthState::leave_workspace(self : PeerAuthState, workspace : String) -> Bool {
+  if !self.rosters.contains(workspace) {
+    return false
+  }
+  let _ = self.rosters.remove(workspace)
+  let _ = self.locks.remove(workspace)
+  let _ = self.pending_pins.remove(workspace)
+  let _ = self.rigs.remove(workspace)
+  if self.home_workspace == Some(workspace) {
+    self.home_workspace = None
+  }
+  true
+}
+
+// Authorize a peer for workspace operations.
+// - When `for_lock_sync == false`: blocks all normal peer capabilities while a workspace has an
+//   unverified pending pin, and enforces membership in the verified pinned lock's station set.
+// - When `for_lock_sync == true`: allows minimal lock-sync RPCs from roster peers so a pending
+//   pin can receive and verify its lock chain.
+pub fn PeerAuthState::authorize_peer(
+  self : PeerAuthState,
+  peer_id : String,
+  workspace : String,
+  for_lock_sync : Bool,
+) -> Result[PeerInfo, (Int, String)] {
+  if !self.peers_current {
+    return Err((503, "workspace stations are not current"))
+  }
+  if peer_id.length() == 0 {
+    return Err((403, "missing peer id"))
+  }
+  if peer_id == self.self_id {
+    return Err((400, "cannot target self station"))
+  }
+  let ws = if workspace.length() > 0 {
+    workspace
+  } else {
+    match self.home_workspace {
+      Some(h) => h
+      None => return Err((403, "no home workspace joined"))
+    }
+  }
+  let roster_peer = match self.rosters.get(ws) {
+    None => return Err((403, "workspace not joined: " + ws))
+    Some(r) => {
+      let mut found : Option[PeerInfo] = None
+      for p in r.peers {
+        if p.id == peer_id {
+          found = Some(p)
+          break
+        }
+      }
+      match found {
+        Some(p) => p
+        None => return Err((403, "peer " + peer_id + " is not authorized in workspace " + ws))
+      }
+    }
+  }
+  // Pending pin gate: refuse normal peer capabilities until a signed chain proves the pin.
+  if !for_lock_sync && self.pending_pins.contains(ws) {
+    return Err((403, "workspace lock pending pin verification"))
+  }
+  // Active pinned lock gate:
+  // 1) If the workspace lock moved to personal logs (`moved != None`), refuse all ordinary
+  //    peer capabilities (waiting state, station/src/cloud/state.ts:726-776) and allow only
+  //    lock sync with stations named by the chain.
+  // 2) Require peer_id in the cryptographically verified lock station roster.
+  match self.locks.get(ws) {
+    Some(l) => {
+      if l.pinned && !l.disabled {
+        if !for_lock_sync && l.moved != None {
+          return Err((403, "workspace lock moved to personal logs; waiting for target state"))
+        }
+        if !l.verified_stations.contains(peer_id) {
+          return Err((403, "peer " + peer_id + " is not admitted by pinned workspace lock"))
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(roster_peer)
+}
+
+fn find_in_roster(r : WorkspaceRoster, given : String, lower : String, by_id : Bool) -> Option[PeerInfo] {
+  for p in r.peers {
+    if by_id {
+      if p.id == given {
+        return Some(p)
+      }
+    } else if http::ascii_lower(p.name) == lower {
+      return Some(p)
+    }
+  }
+  None
+}
+
+pub fn PeerAuthState::resolve_peer(
+  self : PeerAuthState,
+  given : String,
+  preferred_ws : Option[String],
+) -> Result[(String, String), (Int, String)] {
+  if !self.peers_current {
+    return Err((503, "workspace stations are not current"))
+  }
+  if given == self.self_id {
+    return Err((400, given + " is this station"))
+  }
+  let lower = http::ascii_lower(given)
+  match preferred_ws {
+    Some(ws) => {
+      match self.rosters.get(ws) {
+        Some(r) => {
+          match find_in_roster(r, given, lower, true) {
+            Some(p) => return Ok((p.id, ws))
+            None => ()
+          }
+          match find_in_roster(r, given, lower, false) {
+            Some(p) => return Ok((p.id, ws))
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let matched_ids : Array[String] = []
+  let matched_ws : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for ws in self.rosters.keys() {
+    match self.rosters.get(ws) {
+      Some(r) => {
+        match find_in_roster(r, given, lower, true) {
+          Some(p) => {
+            if !seen.contains(p.id) {
+              seen.set(p.id, true)
+              matched_ids.push(p.id)
+              matched_ws.push(ws)
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  if matched_ids.length() == 0 {
+    for ws in self.rosters.keys() {
+      match self.rosters.get(ws) {
+        Some(r) => {
+          match find_in_roster(r, given, lower, false) {
+            Some(p) => {
+              if !seen.contains(p.id) {
+                seen.set(p.id, true)
+                matched_ids.push(p.id)
+                matched_ws.push(ws)
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if matched_ids.length() == 0 {
+    return Err((404, "no station " + given + " in joined workspaces"))
+  }
+  if matched_ids.length() > 1 {
+    return Err((409, "ambiguous station name: " + given))
+  }
+  if matched_ids[0] == self.self_id {
+    return Err((400, given + " is this station"))
+  }
+  Ok((matched_ids[0], matched_ws[0]))
+}
+
+pub fn PeerAuthState::lock_kept(self : PeerAuthState, workspace : String) -> Result[LockStateReply, (Int, String)] {
+  match self.locks.get(workspace) {
+    None => Err((403, "workspace not joined: " + workspace))
+    Some(l) => Ok(l.to_reply(workspace, 0, true))
+  }
+}
+
+pub fn PeerAuthState::lock_get_hashes(
+  self : PeerAuthState,
+  workspace : String,
+  want_hashes : Array[String],
+) -> Result[LockStateReply, (Int, String)] {
+  match self.locks.get(workspace) {
+    None => Err((403, "workspace not joined: " + workspace))
+    Some(l) => {
+      let found : Array[LockEntry] = []
+      let seen : Map[String, Bool] = Map::new()
+      for h in want_hashes {
+        if !seen.contains(h) {
+          match l.by_hash.get(h) {
+            Some(e) => {
+              seen.set(h, true)
+              found.push(e)
+            }
+            None => ()
+          }
+        }
+      }
+      Ok(LockStateReply::{
+        workspace: workspace,
+        taken: 0,
+        seq: l.seq,
+        head: l.head,
+        genesis: l.genesis,
+        hashes: [],
+        entries: found,
+      })
+    }
+  }
+}
+
+pub fn PeerAuthState::lock_get_after(
+  self : PeerAuthState,
+  workspace : String,
+  after_seq : Int64,
+) -> Result[LockStateReply, (Int, String)] {
+  match self.locks.get(workspace) {
+    None => Err((403, "workspace not joined: " + workspace))
+    Some(l) => {
+      let found : Array[LockEntry] = []
+      for e in l.entries {
+        if e.seq > after_seq {
+          found.push(e)
+        }
+      }
+      Ok(LockStateReply::{
+        workspace: workspace,
+        taken: 0,
+        seq: l.seq,
+        head: l.head,
+        genesis: l.genesis,
+        hashes: [],
+        entries: found,
+      })
+    }
+  }
+}
+
+pub fn PeerAuthState::lock_offer(
+  self : PeerAuthState,
+  peer_id : String,
+  workspace : String,
+  offered : Array[LockEntry],
+) -> Result[LockStateReply, (Int, String)] {
+  let _ = self.authorize_peer(peer_id, workspace, true)?
+  let candidate = self.get_lock_clone(workspace)
+  let taken = match candidate.apply_entries(workspace, offered) {
+    Ok(n) => n
+    Err(msg) => return Err((400, msg))
+  }
+  // Pending pin must be proven by the verified winning ACTIVE MAIN CHAIN (never aside/beaten fork).
+  // Never permanently pin a different root while pending_pin is unsatisfied.
+  match self.pending_pins.get(workspace) {
+    Some(pin_h) => {
+      if candidate.pinned && candidate.active_chain_contains_hash(pin_h) {
+        self.locks.set(workspace, candidate)
+        let _ = self.pending_pins.remove(workspace)
+      } else {
+        return Err((400, "offered chain does not prove pending pin on active main chain"))
+      }
+    }
+    None => {
+      self.locks.set(workspace, candidate)
+    }
+  }
+  Ok(candidate.to_reply(workspace, taken, true))
+}
+
+pub fn PeerAuthState::lock_diff_for_peer(
+  self : PeerAuthState,
+  workspace : String,
+  peer_hashes : Array[String],
+) -> Result[(Array[LockEntry], Array[String]), (Int, String)] {
+  match self.locks.get(workspace) {
+    None => Err((403, "workspace not joined: " + workspace))
+    Some(l) => {
+      let theirs : Map[String, Bool] = Map::new()
+      for h in peer_hashes {
+        theirs.set(h, true)
+      }
+      let to_send : Array[LockEntry] = []
+      for e in l.entries {
+        if !theirs.contains(e.hash) {
+          to_send.push(e)
+        }
+      }
+      for e in l.aside {
+        if !theirs.contains(e.hash) {
+          to_send.push(e)
+        }
+      }
+      let to_fetch : Array[String] = []
+      for h in peer_hashes {
+        if !l.by_hash.contains(h) {
+          to_fetch.push(h)
+        }
+      }
+      Ok((to_send, to_fetch))
+    }
+  }
+}

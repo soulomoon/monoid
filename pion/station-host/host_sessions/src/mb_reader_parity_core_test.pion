@@ -1,0 +1,582 @@
+import "base_codec"
+import "builders_core"
+import "host_shim"
+import "reader_data"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+// Real-SQLite parity tests in host_sessions for:
+// - station/test/mb-reader-mesh.test.ts
+// - station/test/mb-reader-jobs-ends.test.ts
+// - station/test/mb-reader-card-pages.test.ts
+// - station/test/mb-reader-cards.test.ts
+// - station/test/mb-reader-messages.test.ts
+// - station/test/mb-reader-background.test.ts
+
+fn mb_core_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("read_indexes: " + e) }
+  db
+}
+
+fn mb_core_client() -> builders_core::ShellClient {
+  builders_core::ShellClient::new(routed=Some(fn(_op : String, _raw : String, _payload : Option[Bytes]) -> Result[host_shim::ShellDone, builders_core::ShellError] {
+    Ok(host_shim::ShellDone::{ id: 1L, error: "ENOENT", json: "", bytes: None })
+  }))
+}
+
+fn mb_core_ask(
+  db : sql_db::Db,
+  op : String,
+  args : base_codec::Json,
+  lang~ : String = "en",
+) -> Result[String, (Int, String)] {
+  let asked = base_codec::json_obj([
+    ("op", base_codec::json_str(op)),
+    ("args", args),
+    ("lang", base_codec::json_str(lang)),
+    ("names", base_codec::json_arr([])),
+    ("processes", base_codec::json_arr([])),
+    ("clientKeys", base_codec::json_arr([])),
+  ])
+  let reader = reader_data::Reader::new(mb_core_client(), "/tmp", "/")
+  for _ in 0..<4 {
+    let got = db.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[reader_data::ReadResult, readops_core::ReadError] {
+      reader.answer_in_result(db, op, asked, readops_core::ReadSignals::new())
+    })
+    match got {
+      Ok(reader_data::ReadResult::PreSerialized(text)) => return Ok(text)
+      Ok(reader_data::ReadResult::JsonVal(j)) => return Ok(sql_db::stringify_json(j))
+      Err(readops_core::ReadError::Refused(503, m)) => match bring_on(db, m) {
+        Ok(true) => continue
+        Ok(false) => return Err((503, m))
+        Err(e) => return Err((503, e))
+      }
+      Err(readops_core::ReadError::Refused(status, m)) => return Err((status, m))
+      Err(e) => return Err((500, readops_core::read_error_message(e)))
+    }
+  }
+  Err((503, "bring_on exhausted"))
+}
+
+fn mb_core_ok(db : sql_db::Db, op : String, args : base_codec::Json) -> String {
+  match mb_core_ask(db, op, args) {
+    Ok(s) => s
+    Err((code, msg)) => panic(op + " failed (" + code.to_string() + "): " + msg)
+  }
+}
+
+fn mb_core_json(db : sql_db::Db, op : String, args : base_codec::Json) -> base_codec::Json {
+  let text = mb_core_ok(db, op, args)
+  match base_codec::json_parse(text) {
+    Ok(j) => j
+    Err(e) => panic(op + " invalid json: " + e)
+  }
+}
+
+fn mb_core_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+test "mb-reader-mesh: internalMeshControl isolates scopes, excludes revoked identities, and bounds batches at 256" {
+  let db = mb_core_db()
+  let sc = mb_core_repeat("ab", 32)
+  let other = mb_core_repeat("cd", 32)
+  let node = mb_core_repeat("ef", 32)
+  let issuer = mb_core_repeat("01", 32)
+
+  debug_assert(db.run("INSERT INTO mesh_announcements(scope,node,revision,body,signature) VALUES(?1,?2,1,'signed body','signature')", [base_codec::json_str(sc), base_codec::json_str(node)]).is_ok(), "ann scope")
+  debug_assert(db.run("INSERT INTO mesh_announcements(scope,node,revision,body,signature) VALUES(?1,?2,1,'foreign body','foreign signature')", [base_codec::json_str(other), base_codec::json_str(node)]).is_ok(), "ann other")
+
+  let ann1 = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("announcements")),
+    ("scope", base_codec::json_str(sc)),
+    ("nodes", base_codec::json_arr([base_codec::json_str(node)])),
+  ]))
+  debug_assert(ann1 == "[{\"body\":\"signed body\",\"signature\":\"signature\"}]", "scope announcements: " + ann1)
+
+  let ann_miss = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("announcements")),
+    ("scope", base_codec::json_str(sc)),
+    ("nodes", base_codec::json_arr([base_codec::json_str(issuer)])),
+  ]))
+  debug_assert(ann_miss == "[]", "missing node announcements: " + ann_miss)
+
+  let many : Array[base_codec::Json] = []
+  for _ in 0..<257 { many.push(base_codec::json_str(node)) }
+  let ann_over = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("announcements")),
+    ("scope", base_codec::json_str(sc)),
+    ("nodes", base_codec::json_arr(many)),
+  ]))
+  debug_assert(ann_over == "null", "257 nodes rejected as null: " + ann_over)
+
+  debug_assert(db.run("INSERT INTO mesh_relay_registrations(scope,node,issuer,generation,name,made_by,revoked) VALUES(?1,?2,?3,1,'relay','member',0)", [base_codec::json_str(sc), base_codec::json_str(node), base_codec::json_str(issuer)]).is_ok(), "reg")
+  let reg_ok = mb_core_json(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("registration")),
+    ("scope", base_codec::json_str(sc)),
+    ("node", base_codec::json_str(node)),
+    ("issuer", base_codec::json_str(issuer)),
+  ]))
+  match base_codec::json_get(reg_ok, "generation") {
+    Some(Num(v, _)) => debug_assert(v == 1.0, "generation == 1")
+    _ => panic("expected generation=1, got " + sql_db::stringify_json(reg_ok))
+  }
+
+  let reg_other_scope = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("registration")),
+    ("scope", base_codec::json_str(other)),
+    ("node", base_codec::json_str(node)),
+    ("issuer", base_codec::json_str(issuer)),
+  ]))
+  debug_assert(reg_other_scope == "null", "wrong scope null")
+
+  let reg_other_issuer = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("registration")),
+    ("scope", base_codec::json_str(sc)),
+    ("node", base_codec::json_str(node)),
+    ("issuer", base_codec::json_str(node)),
+  ]))
+  debug_assert(reg_other_issuer == "null", "wrong issuer null")
+
+  debug_assert(db.exec("UPDATE mesh_relay_registrations SET revoked = 1").is_ok(), "revoke")
+  let reg_revoked = mb_core_ok(db, "internalMeshControl", base_codec::json_obj([
+    ("kind", base_codec::json_str("registration")),
+    ("scope", base_codec::json_str(sc)),
+    ("node", base_codec::json_str(node)),
+    ("issuer", base_codec::json_str(issuer)),
+  ]))
+  debug_assert(reg_revoked == "null", "revoked registration null")
+  db.close()
+}
+
+test "mb-reader-jobs-ends: internalJobsEnds reads job_ends when complete=1 and falls back to jobs when complete=0" {
+  let db = mb_core_db()
+  let t0 = 1795580000000L
+  let add_job = fn(id : String, state : String, ended : Option[Int64]) {
+    let end_v = match ended { Some(v) => base_codec::json_int64(v); None => base_codec::json_null() }
+    debug_assert(db.run(
+      "INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,pgid,exit_code,started_at,ended_at,restarts,log,watch) VALUES(?1,'s1',?1,'true','/tmp',NULL,?2,?3,NULL,0,?4,?5,0,'/dev/null',0)",
+      [base_codec::json_str(id), base_codec::json_str("t-" + id), base_codec::json_str(state), base_codec::json_int64(t0 - 1000L), end_v],
+    ).is_ok(), "insert job " + id)
+  }
+  add_job("ended", "exited", Some(t0))
+  add_job("failed", "failed", Some(t0 + 1L))
+  add_job("running", "running", None)
+  add_job("remote_task", "exited", None)
+
+  // 1) Without job_ends_meta/job_ends tables: falls back cleanly to jobs
+  debug_assert(db.exec("DROP TABLE IF EXISTS job_ends_meta; DROP TABLE IF EXISTS job_ends").is_ok(), "drop job_ends")
+  let no_tbl = mb_core_ok(db, "internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("ended"), base_codec::json_str("failed")]))]))
+  debug_assert(no_tbl.contains("\"ended\"") && no_tbl.contains("\"failed\""), "no job_ends table fallback: " + no_tbl)
+
+  // 2) Install job_ends_meta + job_ends with complete=1 (fast path)
+  debug_assert(db.exec("CREATE TABLE job_ends_meta(id INTEGER PRIMARY KEY CHECK(id=1), complete INTEGER NOT NULL); CREATE TABLE job_ends(id TEXT PRIMARY KEY, state TEXT NOT NULL, ended_at INTEGER); INSERT INTO job_ends_meta(id,complete) VALUES(1,1); INSERT INTO job_ends(id,state,ended_at) SELECT id,state,ended_at FROM jobs").is_ok(), "install job_ends")
+  let meta_rows = match db.all("SELECT complete FROM job_ends_meta WHERE id = 1", []) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(meta_rows.length() == 1, "job_ends_meta row")
+  match meta_rows[0].get("complete") {
+    Some(Num(v, _)) => debug_assert(v == 1.0, "complete=1")
+    _ => panic("expected complete=1")
+  }
+
+  let empty_res = mb_core_ok(db, "internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([]))]))
+  debug_assert(empty_res == "{}", "empty ids -> {}")
+
+  let missing_res = mb_core_ok(db, "internalJobsEnds", base_codec::json_obj([("ids", base_codec::json_arr([base_codec::json_str("missing")]))]))
+  debug_assert(missing_res == "{}", "missing id omitted")
+
+  let all_ids = base_codec::json_arr([
+    base_codec::json_str("ended"),
+    base_codec::json_str("failed"),
+    base_codec::json_str("running"),
+    base_codec::json_str("remote_task"),
+  ])
+  let fast = mb_core_json(db, "internalJobsEnds", base_codec::json_obj([("ids", all_ids)]))
+  match base_codec::json_get(fast, "ended") {
+    Some(e) => {
+      match base_codec::json_get(e, "state") {
+        Some(Str(s)) => debug_assert(s == "exited", "ended state")
+        _ => panic("expected ended state")
+      }
+      match base_codec::json_get(e, "endedAt") {
+        Some(Num(v, _)) => debug_assert(v == t0.to_double(), "endedAt")
+        _ => panic("expected endedAt")
+      }
+    }
+    None => panic("missing ended")
+  }
+  match base_codec::json_get(fast, "failed") {
+    Some(e) => {
+      match base_codec::json_get(e, "state") {
+        Some(Str(s)) => debug_assert(s == "failed", "failed state")
+        _ => panic("expected failed state")
+      }
+      match base_codec::json_get(e, "endedAt") {
+        Some(Num(v, _)) => debug_assert(v == (t0 + 1L).to_double(), "failed endedAt == t0+1")
+        _ => panic("expected failed endedAt")
+      }
+    }
+    None => panic("missing failed")
+  }
+  match base_codec::json_get(fast, "running") {
+    Some(e) => match base_codec::json_get(e, "endedAt") {
+      Some(Null) => ()
+      _ => panic("running endedAt null")
+    }
+    None => panic("missing running")
+  }
+  match base_codec::json_get(fast, "remote_task") {
+    Some(e) => match base_codec::json_get(e, "endedAt") {
+      Some(Null) => ()
+      _ => panic("remote_task endedAt null")
+    }
+    None => panic("missing remote_task")
+  }
+
+  // Duplicate ids + missing id
+  let dup = mb_core_json(db, "internalJobsEnds", base_codec::json_obj([
+    ("ids", base_codec::json_arr([base_codec::json_str("running"), base_codec::json_str("missing"), base_codec::json_str("ended"), base_codec::json_str("ended")])),
+  ]))
+  debug_assert(base_codec::json_get(dup, "missing").is_none(), "missing omitted in dup")
+  debug_assert(base_codec::json_get(dup, "ended").is_some() && base_codec::json_get(dup, "running").is_some(), "dup keeps valid")
+
+  // Incomplete job_ends: stale job_ends must be ignored, deleted 'failed' read from jobs
+  debug_assert(db.exec("UPDATE job_ends_meta SET complete = 0; DELETE FROM job_ends WHERE id = 'failed'; UPDATE job_ends SET state = 'stale' WHERE id = 'ended'").is_ok(), "corrupt job_ends")
+  let fallback = mb_core_ok(db, "internalJobsEnds", base_codec::json_obj([("ids", all_ids)]))
+  debug_assert(fallback.contains("\"failed\""), "fallback reads failed from jobs: " + fallback)
+  debug_assert(!fallback.contains("stale"), "fallback ignores stale job_ends: " + fallback)
+  debug_assert(fallback.contains("\"exited\""), "fallback reads exited from jobs")
+  let fb_json = match base_codec::json_parse(fallback) { Ok(j) => j; Err(e) => panic(e) }
+  match base_codec::json_get(fb_json, "failed") {
+    Some(e) => match base_codec::json_get(e, "endedAt") {
+      Some(Num(v, _)) => debug_assert(v == (t0 + 1L).to_double(), "fallback failed endedAt == t0+1")
+      _ => panic("expected fallback failed endedAt")
+    }
+    None => panic("missing fallback failed")
+  }
+  db.close()
+}
+
+test "mb-reader-card-pages: internalCardEditPage and internalCardMessagePage paginate multi-page with and without entries_cards" {
+  let db = mb_core_db()
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'ember','CHAT','empty','empty',1),(2,'ember','CHAT','long','long',1),(3,'ember','CHAT','plain','plain',1)").is_ok(), "threads")
+  let card1 = "{\"type\":\"text\",\"adb\":{\"reason\":\"original\"}}"
+  let card2 = "{\"type\":\"text\",\"adb\":{\"reason\":\"old card\"}}"
+  let card_other = "{\"type\":\"text\"}"
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1,'message','card','agent','a','question',1,?1)", [base_codec::json_str(card1)]).is_ok(), "card 1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(2,2,'edit',1,'agent','a','old card',2,?1)", [base_codec::json_str(card2)]).is_ok(), "edit 2")
+  for n in 3..<83 {
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(2,?1,'edit',1,'agent','a','text',?1,NULL)", [base_codec::json_int(n)]).is_ok(), "text edit")
+  }
+  for n in 83..<163 {
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,card) VALUES(2,?1,'edit',?2,'agent','a','other',?1,?3)", [base_codec::json_int(n), base_codec::json_int(n + 1000), base_codec::json_str(card_other)]).is_ok(), "other card")
+  }
+  for n in 163..<1263 {
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,?1,'message',?2,'person','p','hi',?1)", [base_codec::json_int(n), base_codec::json_str("m" + n.to_string())]).is_ok(), "msg")
+  }
+  for n in 1..<701 {
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(3,?1,'message',?2,'person','p','hi',?1)", [base_codec::json_int(n), base_codec::json_str("p" + n.to_string())]).is_ok(), "plain")
+  }
+
+  let walk = fn(op : String, thread : Int, target : String) -> Array[String] {
+    let pages : Array[String] = []
+    let mut before : base_codec::Json = base_codec::json_null()
+    for _ in 0..<20 {
+      let raw = mb_core_ok(db, op, base_codec::json_obj([
+        ("thread", base_codec::json_int(thread)),
+        ("target", base_codec::json_str(target)),
+        ("before", before),
+      ]))
+      pages.push(raw)
+      let parsed = match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => panic(e) }
+      match base_codec::json_get(parsed, "kind") {
+        Some(Str("next")) => {
+          before = match base_codec::json_get(parsed, "before") { Some(b) => b; None => panic("missing before") }
+        }
+        _ => break
+      }
+    }
+    pages
+  }
+
+  // Empty & missing
+  let empty_edit = walk("internalCardEditPage", 1, "1")
+  debug_assert(empty_edit.length() == 1 && empty_edit[0].contains("\"end\""), "empty edit -> end")
+  let miss_msg = walk("internalCardMessagePage", 424242, "1")
+  debug_assert(miss_msg.length() == 1 && miss_msg[0].contains("\"end\""), "missing thread -> end")
+
+  // Indexed multi-page search on long chat
+  let long_edit = walk("internalCardEditPage", 2, "1")
+  debug_assert(long_edit.length() >= 2, "indexed edit pages >= 2")
+  debug_assert(long_edit[long_edit.length() - 1].contains("\"found\"") && long_edit[long_edit.length() - 1].contains("old card"), "found old card: " + long_edit[long_edit.length() - 1])
+
+  let long_msg = walk("internalCardMessagePage", 2, "1")
+  debug_assert(long_msg.length() >= 3, "message pages >= 3 (got " + long_msg.length().to_string() + ")")
+  debug_assert(long_msg[long_msg.length() - 1] == "{\"kind\":\"found\",\"n\":\"82\"}", "found exact latest edit n=82 for target 1: " + long_msg[long_msg.length() - 1])
+
+  // Explicit before cursor
+  let cur_msg = mb_core_ok(db, "internalCardMessagePage", base_codec::json_obj([
+    ("thread", base_codec::json_int(2)),
+    ("target", base_codec::json_str("1")),
+    ("before", base_codec::json_str("1")),
+  ]))
+  debug_assert(cur_msg.contains("\"end\""), "before=1 -> end")
+
+  // Drop entries_cards index: unindexed walk still finds card2, takes more pages
+  debug_assert(db.exec("DROP INDEX entries_cards").is_ok(), "drop entries_cards")
+  let unindexed_edit = walk("internalCardEditPage", 2, "1")
+  debug_assert(unindexed_edit.length() > long_edit.length(), "unindexed scans more pages")
+  debug_assert(unindexed_edit[unindexed_edit.length() - 1].contains("old card"), "unindexed still finds old card")
+  db.close()
+}
+
+test "mb-reader-cards: historyPendingCard, statePendingCard, and deliveryCardState handle waiting, answered, closed, legacy options, and broken JSON" {
+  let db = mb_core_db()
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','waiting','waiting',1),(2,'chat','CHAT','answered','answered',1),(3,'chat','CHAT','closed','closed',1),(4,'chat','CHAT','legacy','legacy',1),(5,'chat','CHAT','broken','broken',1),(6,'chat','CHAT','plain','plain',1)").is_ok(), "threads")
+  let opts_card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\"},{\"label\":\"no\"}]}"
+  let text_card = "{\"type\":\"text\",\"placeholder\":\"x\",\"2\":1,\"dup\":1}"
+  // 1: waiting (n=2 answered by n=3, n=4 waiting)
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1','person','a@x','ask me',10)").is_ok(), "w1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,2,'message','2','agent','s','first',20,?1)", [base_codec::json_str(opts_card)]).is_ok(), "w2")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,3,'message','3','person','a@x','answer one',30)").is_ok(), "w3")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(1,4,'message','4','agent','s','second',40,?1)", [base_codec::json_str(text_card)]).is_ok(), "w4")
+  // 2: answered
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(2,1,'message','5','agent','s','pick',50,?1)", [base_codec::json_str(opts_card)]).is_ok(), "a1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,2,'message','6','person','a@x','picked',60)").is_ok(), "a2")
+  // 3: closed
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(3,1,'message','7','agent','s','pick',70,?1)", [base_codec::json_str(opts_card)]).is_ok(), "c1")
+  debug_assert(db.exec("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(3,1,'a@x',1)").is_ok(), "close 3")
+  // 4: legacy options
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,options) VALUES(4,1,'message','8','agent','s','old pick',80,'[\"a\",\"b\"]')").is_ok(), "l1")
+  // 5: broken JSON card
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(5,1,'message','9','agent','s','bad card',90,'not json')").is_ok(), "b1")
+  // 6: plain
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(6,1,'message','10','person','a@x','hello',100),(6,2,'message','11','agent','s','hi',110)").is_ok(), "p")
+
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(1))])) == "4", "waiting pending n=4")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(2))])) == "null", "answered null")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(3))])) == "null", "closed null")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(4))])) == "1", "legacy options pending n=1")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(5))])) == "null", "broken json null")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(6))])) == "null", "plain null")
+  debug_assert(mb_core_ok(db, "historyPendingCard", base_codec::json_obj([("thread", base_codec::json_int(9999))])) == "null", "missing null")
+
+  let spc_all = mb_core_ok(db, "statePendingCard", base_codec::json_obj([
+    ("threads", base_codec::json_arr([base_codec::json_int(1), base_codec::json_int(2), base_codec::json_int(3), base_codec::json_int(4), base_codec::json_int(5), base_codec::json_int(6), base_codec::json_int(9999)])),
+  ]))
+  debug_assert(spc_all == "[4,1,\"8\"]", "statePendingCard returns latest pending [thread,n,ts] (legacy at=80 > waiting at=40): " + spc_all)
+  debug_assert(mb_core_ok(db, "statePendingCard", base_codec::json_obj([("threads", base_codec::json_arr([base_codec::json_int(6)]))])) == "null", "plain statePendingCard null")
+
+  let d_agent = mb_core_ok(db, "deliveryCardState", base_codec::json_obj([("thread", base_codec::json_int(1)), ("n", base_codec::json_int(4))]))
+  debug_assert(d_agent == "null", "agent card post deliveryCardState is null: " + d_agent)
+  let d_ans1 = mb_core_ok(db, "deliveryCardState", base_codec::json_obj([("thread", base_codec::json_int(1)), ("n", base_codec::json_int(3))]))
+  debug_assert(d_ans1.contains("\"ended\"") && d_ans1.contains("\"author\":\"s\"") && d_ans1.contains("\"ts\":\"2\""), "person reply n=3 answers card n=2 -> ended with author=s, ts=2: " + d_ans1)
+  let d_ans2 = mb_core_ok(db, "deliveryCardState", base_codec::json_obj([("thread", base_codec::json_int(2)), ("n", base_codec::json_int(2))]))
+  debug_assert(d_ans2.contains("\"ended\"") && d_ans2.contains("\"author\":\"s\"") && d_ans2.contains("\"ts\":\"5\""), "answered thread person reply -> ended with author=s, ts=5: " + d_ans2)
+  let d_miss = mb_core_ok(db, "deliveryCardState", base_codec::json_obj([("thread", base_codec::json_int(1)), ("n", base_codec::json_int(999))]))
+  debug_assert(d_miss == "null", "missing deliveryCardState -> null: " + d_miss)
+  db.close()
+}
+
+test "mb-reader-messages: pendingDeliveries, reviewPendingCard, and stateQuestion merge edits, letters, attachments, quotes, and survive dropped entries_edits" {
+  let db = mb_core_db()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','ember','s','claude','cc','/w','s',1,1,NULL)").is_ok(), "session")
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,title,created_at) VALUES(1,'chat','CHAT','a','a',1),(2,'chat','CHAT','b','b',1),(3,'chat','CHAT','c','c',1),(4,'chat','CHAT','d','d',1)").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1),(2,'s','ember',1),(3,'s','ember',1),(4,'s','ember',1)").is_ok(), "join")
+
+  let card_y = "{\"type\":\"options\",\"options\":[{\"label\":\"y\"}]}"
+  let card_x = "{\"type\":\"options\",\"options\":[{\"label\":\"x\"}]}"
+  let id_opus = "{\"model\":\"opus\",\"runtime\":\"claude\"}"
+  let att = "[{\"name\":\"f.png\",\"path\":\"/f.png\",\"size\":3,\"width\":10,\"height\":5}]"
+  let q_ok = "[{\"author\":\"s\",\"text\":\"which\",\"comment\":\"this\",\"ts\":\"2\"}]"
+  let q_bad = "[{\"author\":1}]"
+  let letter_in = "{\"way\":\"in\",\"title\":\"From X\",\"link\":null}"
+
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(4,1,'message','1','agent','s','pick one',10,?1)", [base_codec::json_str(card_y)]).is_ok(), "d1")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,agent_identity) VALUES(1,1,'message','2','agent','s','which one?',20,?1,?2)", [base_codec::json_str(card_x), base_codec::json_str(id_opus)]).is_ok(), "a1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,2,'message','3','agent','s','  question without a card  ',30)").is_ok(), "a2")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,attachments,quotes) VALUES(1,3,'message','4','person','a@x','hello',40,?1,?2)", [base_codec::json_str(att), base_codec::json_str(q_ok)]).is_ok(), "a3")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at,attachments,quotes) VALUES(1,4,'edit',3,'person','a@x','hello, edited',45,?1,?2)", [base_codec::json_str(att), base_codec::json_str(q_ok)]).is_ok(), "a3 edit")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,quotes) VALUES(2,1,'message','5','person','a@x','second chat',50,?1)", [base_codec::json_str(q_bad)]).is_ok(), "b1")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,2,'message','6','agent','s','   ',60)").is_ok(), "b2")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(3,1,'message','7','agent','other','not this session',70,'{\"type\":\"text\"}')").is_ok(), "c1")
+  debug_assert(db.exec("INSERT INTO deliveries(thread,n,session) VALUES(1,3,'s'),(2,1,'s')").is_ok(), "deliv")
+  debug_assert(db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'8','person','x@y','a letter',80,?1)", [base_codec::json_str(letter_in)]).is_ok(), "letter")
+  debug_assert(db.exec("INSERT INTO letter_deliveries(thread,n,session) VALUES(1,1,'s')").is_ok(), "ldeliv")
+
+  let pd = mb_core_ok(db, "pendingDeliveries", base_codec::json_obj([("key", base_codec::json_str("s"))]))
+  debug_assert(pd.contains("hello, edited"), "edited text merged: " + pd)
+  debug_assert(pd.contains("f.png"), "attachment preserved")
+  debug_assert(pd.contains("\"quotes\":[{\"author\":\"s\",\"text\":\"which\",\"comment\":\"this\",\"ts\":\"2\"}]"), "valid quote preserved: " + pd)
+  debug_assert(pd.contains("a letter") && pd.contains("\"apart\":true"), "letter merged with apart:true: " + pd)
+  debug_assert(mb_core_ok(db, "pendingDeliveries", base_codec::json_obj([("key", base_codec::json_str("nobody"))])) == "[]", "nobody -> []")
+
+  let rev_d = mb_core_ok(db, "reviewPendingCard", base_codec::json_obj([("thread", base_codec::json_int(4))]))
+  debug_assert(rev_d.contains("pick one"), "reviewPendingCard finds open card on thread 4: " + rev_d)
+  debug_assert(mb_core_ok(db, "reviewPendingCard", base_codec::json_obj([("thread", base_codec::json_int(1))])) == "null", "thread 1 card answered by person p1")
+
+  let threads_arg = base_codec::json_arr([base_codec::json_int(1), base_codec::json_int(2), base_codec::json_int(3), base_codec::json_int(4)])
+  let q_open = mb_core_ok(db, "stateQuestion", base_codec::json_obj([("key", base_codec::json_str("s")), ("threads", threads_arg), ("ts", base_codec::json_str("1"))]))
+  debug_assert(q_open.contains("\"found\""), "open1 stateQuestion found: " + q_open)
+  let q_blank = mb_core_ok(db, "stateQuestion", base_codec::json_obj([("key", base_codec::json_str("s")), ("threads", threads_arg), ("ts", base_codec::json_str("6"))]))
+  debug_assert(q_blank.contains("\"invalid\""), "blank message invalid: " + q_blank)
+  let q_nope = mb_core_ok(db, "stateQuestion", base_codec::json_obj([("key", base_codec::json_str("s")), ("threads", threads_arg), ("ts", base_codec::json_str("nope"))]))
+  debug_assert(q_nope.contains("\"missing\""), "nope missing: " + q_nope)
+
+  // Person replies on thread 4 -> closes open1 card
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(4,2,'message','9','person','a@x','y',90)").is_ok(), "reply d")
+  debug_assert(mb_core_ok(db, "reviewPendingCard", base_codec::json_obj([("thread", base_codec::json_int(4))])) == "null", "thread 4 card closed by reply")
+
+  // Drop entries_edits: bounded read still succeeds
+  debug_assert(db.exec("DROP INDEX IF EXISTS entries_edits").is_ok(), "drop entries_edits")
+  let pd2 = mb_core_ok(db, "pendingDeliveries", base_codec::json_obj([("key", base_codec::json_str("s"))]))
+  debug_assert(pd2.contains("hello, edited"), "bounded merge still reads edited text without entries_edits")
+  db.close()
+}
+
+test "mb-reader-background: sessionsAtWork, policyChecks, and recentConnectPeople work with and without lookup tables" {
+  let db = mb_core_db()
+  let add_sess = fn(key : String, at : Int, ws : Option[String]) {
+    let wsv = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+    debug_assert(db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,1,?2,?3)",
+      [base_codec::json_str(key), base_codec::json_int(at), wsv],
+    ).is_ok(), "sess " + key)
+  }
+  let keys = ["idle", "turn", "process", "service", "watcher", "ended", "waiting", "archived", "home-1"]
+  for i in 0..<keys.length() {
+    let k = keys[i]
+    add_sess(k, 10 + i, if k == "home-1" { None } else { Some("mine") })
+  }
+  debug_assert(db.exec("UPDATE sessions SET running = 1 WHERE key = 'turn'").is_ok(), "running")
+  debug_assert(db.exec("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES('service-job','service','svc','true','/',9000,'t1','running',1,0,'/dev/null',0),('watch-job','watcher','w','true','/',NULL,'t2','running',1,0,'/dev/null',1),('ended-job','ended','e','true','/',NULL,'t3','exited',1,0,'/dev/null',0)").is_ok(), "jobs")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('t','waiting','user',0,1,'completed','waiting')").is_ok(), "waiting turn")
+  debug_assert(db.exec("UPDATE sessions SET archived_at = 1 WHERE key = 'archived'").is_ok(), "archived")
+
+  let now = 1796000000000L
+  let since = now - 7L * 86400000L
+  for i in 0..<30 {
+    let k = "c" + i.to_string()
+    let ws : Option[String] = if i % 7 == 0 { Some("elsewhere") } else if i % 11 == 0 { None } else { Some("mine") }
+    add_sess(k, 100 + i, ws)
+    let res = if i % 5 == 0 {
+      "not json"
+    } else if i % 6 == 0 {
+      "{\"error\":\"x\"}"
+    } else if i % 2 == 0 {
+      "{\"result\":{\"selected\":\"complete\"},\"accepted\":" + (if i % 4 == 0 { "true" } else { "false" }) + "}"
+    } else {
+      "{\"result\":{\"selected\":\"human_needed\"},\"accepted\":false}"
+    }
+    debug_assert(db.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,?3)", [base_codec::json_str(k), base_codec::json_int64(now - 86400000L + i.to_int64()), base_codec::json_str(res)]).is_ok(), "check")
+  }
+  debug_assert(db.run("INSERT INTO decision_checks(session,created_at,result) VALUES('gone',?1,'{\"result\":{\"selected\":\"complete\"}}')", [base_codec::json_int64(now - 1000L)]).is_ok(), "gone check")
+
+  // Threads & recentConnectPeople
+  for n in 0..<12 {
+    let id = n + 1
+    let surf = if n % 4 == 0 { "ember" } else { "slack:T" }
+    let conn = if n % 3 == 0 { "other" } else { "team" }
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,?2,'C',?3,1)", [base_codec::json_int(id), base_codec::json_str(surf), base_codec::json_str(n.to_string())]).is_ok(), "t")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'agent',?2,1)", [base_codec::json_int(id), base_codec::json_str(conn)]).is_ok(), "ts")
+    if n % 4 == 0 {
+      debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','slack:team:U1','hi',?2),(?1,2,'message','person','someone@x','hi',?3)", [base_codec::json_int(id), base_codec::json_int(n + 1), base_codec::json_int(n + 2)]).is_ok(), "e ember")
+    } else if n != 5 {
+      debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person',?2,'hi',?3),(?1,2,'message','person','U0','hi',?4)", [base_codec::json_int(id), base_codec::json_str("U" + n.to_string()), base_codec::json_int(n + 1), base_codec::json_int(n + 2)]).is_ok(), "e slack")
+    }
+  }
+
+  let check_all = fn(label : String) {
+    let work = mb_core_ok(db, "sessionsAtWork", base_codec::json_obj([
+      ("processes", base_codec::json_arr([base_codec::json_str("process"), base_codec::json_str("nobody")])),
+    ]))
+    debug_assert(work.contains("\"key\":\"turn\""), label + ": turn")
+    debug_assert(work.contains("\"key\":\"process\""), label + ": process")
+    debug_assert(work.contains("\"key\":\"service\""), label + ": service")
+    debug_assert(work.contains("\"key\":\"watcher\""), label + ": watcher")
+    debug_assert(work.contains("\"key\":\"waiting\""), label + ": waiting")
+    debug_assert(!work.contains("\"key\":\"idle\"") && !work.contains("\"key\":\"ended\"") && !work.contains("\"key\":\"archived\""), label + ": excludes idle/ended/archived")
+
+    let pc = mb_core_ok(db, "policyChecks", base_codec::json_obj([
+      ("since", base_codec::json_int64(since)),
+      ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(true))])),
+    ]))
+    debug_assert(pc.contains("\"human_needed\""), label + ": human_needed in " + pc)
+    debug_assert(pc.contains("\"recommended\":true"), label + ": recommended in " + pc)
+
+    let people = mb_core_ok(db, "recentConnectPeople", base_codec::json_obj([
+      ("connect", base_codec::json_str("team")),
+      ("limit", base_codec::json_int(200)),
+    ]))
+    debug_assert(people.contains("\"U1\"") && people.contains("\"U0\""), label + ": people " + people)
+    let people_5 = mb_core_ok(db, "recentConnectPeople", base_codec::json_obj([
+      ("connect", base_codec::json_str("team")),
+      ("limit", base_codec::json_int(5)),
+    ]))
+    debug_assert(people_5.contains("\"U11\"") && !people_5.contains("\"U1\""), label + ": limit=5 bounds threads and excludes older U1: " + people_5)
+  }
+
+  check_all("with lookups")
+  // Before lookups are prepared: jobs falls back to jobs table; policyChecks returns null without decision_checks_lately
+  debug_assert(db.exec("DROP TABLE active_watch_jobs; DROP TABLE active_other_jobs; DROP INDEX decision_checks_lately").is_ok(), "drop lookups")
+  let work_no = mb_core_ok(db, "sessionsAtWork", base_codec::json_obj([
+    ("processes", base_codec::json_arr([base_codec::json_str("process"), base_codec::json_str("nobody")])),
+  ]))
+  debug_assert(work_no.contains("\"key\":\"watcher\"") && work_no.contains("\"key\":\"process\""), "without lookups: watcher & process")
+  let pc_no = mb_core_ok(db, "policyChecks", base_codec::json_obj([
+    ("since", base_codec::json_int64(since)),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("mine")), ("home", base_codec::json_bool(true))])),
+  ]))
+  debug_assert(pc_no == "null", "without decision_checks_lately: policyChecks returns null, got " + pc_no)
+  db.close()
+
+  // P1-1 regression: existing v13 DB (0 decision_checks rows, both indexes missing) self-heals via read_indexes()
+  let old_v13 = mb_core_db()
+  debug_assert(old_v13.exec("DROP INDEX decision_checks_lately; DROP INDEX decision_checks_session; PRAGMA user_version = 13").is_ok(), "simulate old v13")
+  match read_indexes(old_v13) { Ok(_) => (); Err(e) => panic("read_indexes on old v13: " + e) }
+  let healed = match old_v13.first("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('decision_checks_lately','decision_checks_session')", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => 0 }
+    _ => 0
+  }
+  debug_assert(healed == 2, "old v13 reopen heals both decision_checks indexes, got " + healed.to_string())
+  // Large-table guard: >=64 rows must NOT synchronously build indexes on reopen
+  debug_assert(old_v13.exec("DROP INDEX decision_checks_lately; DROP INDEX decision_checks_session").is_ok(), "drop again")
+  for i in 0..<64 {
+    debug_assert(old_v13.run("INSERT INTO decision_checks(session,created_at,result) VALUES(?1,?2,'{}')", [base_codec::json_str("s" + i.to_string()), base_codec::json_int(i)]).is_ok(), "seed 64")
+  }
+  match read_indexes(old_v13) { Ok(_) => (); Err(e) => panic("read_indexes on >=64 rows: " + e) }
+  let skipped_large = match old_v13.first("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('decision_checks_lately','decision_checks_session')", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(skipped_large == 0, ">=64 rows must not build indexes synchronously")
+  old_v13.close()
+}
+
+test "mb-read-indexes-legacy-readonly: read_indexes stays read-only under BEGIN IMMEDIATE when native or legacy_decision_*_meta covers both sides" {
+  let path = scratch("mb-read-indexes-legacy-readonly") + "/stillfail.db"
+  let db = match sql_db::Db::create(path, wait_ms=0) { Ok(x) => x; Err(e) => panic(e.message) }
+  match station_store::init_schema(db, 0) { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic(e) }
+  let writer = match sql_db::Db::create(path, wait_ms=0) { Ok(x) => x; Err(e) => panic(e.message) }
+  debug_assert(writer.exec("BEGIN IMMEDIATE").is_ok(), "writer1")
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("native indexes under writer: " + e) }
+  debug_assert(writer.exec("ROLLBACK").is_ok(), "rollback1")
+  match db.exec("DROP INDEX decision_checks_lately; CREATE TABLE legacy_decision_time(id INTEGER PRIMARY KEY,created_at INTEGER NOT NULL,session TEXT NOT NULL); CREATE INDEX legacy_decision_time_at ON legacy_decision_time(created_at,session); CREATE TABLE legacy_decision_time_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID; INSERT INTO legacy_decision_time_meta VALUES(1,1,1,NULL,NULL)") { Ok(_) => (); Err(e) => panic(e.message) }
+  match read_indexes(db) { Ok(_) => (); Err(e) => panic("without writer: " + e) }
+  debug_assert(writer.exec("BEGIN IMMEDIATE").is_ok(), "writer2")
+  let got_time = read_indexes(db)
+  let _ = writer.exec("ROLLBACK")
+  match got_time { Ok(_) => (); Err(e) => panic("complete legacy time + native session under writer: " + e) }
+  match db.exec("DROP INDEX decision_checks_session; CREATE TABLE legacy_decision_session_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL,cursor INTEGER,end_id INTEGER) WITHOUT ROWID; INSERT INTO legacy_decision_session_meta VALUES(1,1,1,NULL,NULL)") { Ok(_) => (); Err(e) => panic(e.message) }
+  debug_assert(writer.exec("BEGIN IMMEDIATE").is_ok(), "writer3")
+  let got_both = read_indexes(db)
+  let _ = writer.exec("ROLLBACK")
+  writer.close()
+  db.close()
+  match got_both { Ok(_) => (); Err(e) => panic("both legacy metas under writer: " + e) }
+}

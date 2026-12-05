@@ -1,0 +1,238 @@
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn wt_test_owner(d : String) -> TurnOwner {
+  let ev_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(4)
+  let ev_box = match ev_r { Ok(m) => m; Err(e) => panic(e) }
+  let req_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let req_box = match req_r { Ok(m) => m; Err(e) => panic(e) }
+  TurnOwner::{signin_values:Map::new(),memory:None,mcp:None,
+    opener: None,
+    cmft: CmftState::new(),
+    site_instructions: "",
+    rooms: RoomUses::new(),
+    inbox_changed: false,
+    assets: "",
+    notices: InboxNotices::new(), failed_input: Map::new(),
+    quota_generation: Map::new(),
+    warm: Map::new(),
+    left: Map::new(),
+    warm_count: 0,
+    warm_grace: 0L,
+    accounts: Map::new(),
+    events: ev_box,
+    active: Map::new(),
+    box: req_box,
+    data: d,
+    port: 0,
+    nudging: Map::new(), stopping: Map::new(), progress_reminded: Map::new(), interrupted: Map::new(), read_back: Map::new(),
+    waiting: Map::new(),
+    archived: [],
+    borrow: Borrowing::new(None),
+    comma_bridge: host_connects::CommaBridge::new(),
+    group_bridge: host_connects::GroupBridge::new(),
+    owner_active: OwnerActivity::new(),
+    tar_waiters: Map::new(),
+    tar_lock_waiters: Map::new(),
+    next_tar_id: usage_shell_id + 1L,
+    stop: host_runtime::CancelToken::new(),
+    copies: None,
+    once: host_mesh::OnceBook::new(),
+    names: Map::new(),
+  }
+}
+
+fn wt_setup_db(data : String) -> sql_db::Db {
+  debug_assert(station_sys::mkdir_p(data), "mkdir")
+  let db = match sql_db::Db::create(data + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "schema")
+  db
+}
+
+test "P1-1: watch=true arms with default 60s, re-arms while active watch job exists, and wakes when watch is gone or wait_watch=false" {
+  let data = scratch("wt-watch")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:w1','ember','chat:w1','claude','cc','m','/tmp','t1',0,100,100),('chat:wnull','ember','chat:wnull','claude','cc','m','/tmp','t2',0,100,100),('chat:wfalse','ember','chat:wfalse','claude','cc','m','/tmp','t3',0,100,100)", [])
+  // w1: watch=true with omitted seconds -> defaults to WATCH_WAIT_SECONDS (60s)
+  // wnull: wait_watch=NULL with seconds=10 -> checks active watch job before waking
+  // wfalse: wait_watch=0 (explicit false) -> never deferred by active watch job
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,outcome,declared,wait_seconds,wait_watch,started_at,ended_at) VALUES('tw1','chat:w1','message','completed','waiting',NULL,1,100,200),('twn','chat:wnull','message','completed','waiting',10,NULL,100,200),('twf','chat:wfalse','message','completed','waiting',10,0,100,200)", [])
+  // Active watch jobs for all three sessions
+  debug_assert(db.run("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES('j1','chat:w1','w','true','/tmp','jt1','running',100,'/tmp/j1.log',1),('j2','chat:wnull','w','true','/tmp','jt2','running',100,'/tmp/j2.log',1),('j3','chat:wfalse','w','true','/tmp','jt3','running',100,'/tmp/j3.log',1)", []).is_ok(), "insert watch jobs")
+
+  arm_waiting_after_turn(db, owner, "chat:w1", "tw1", 5000L)
+  arm_waiting_after_turn(db, owner, "chat:wnull", "twn", 5000L)
+  arm_waiting_after_turn(db, owner, "chat:wfalse", "twf", 5000L)
+
+  match owner.waiting.get("chat:w1") {
+    Some(t) => debug_assert(t.due_mono_ms == 65000L && t.seconds == 60L, "watch=true omitted seconds defaults to 60s")
+    None => panic("watch=true must arm timer")
+  }
+  let row_w1 = match db.first("SELECT * FROM turns WHERE id='tw1'", []) { Ok(Some(r)) => r; _ => panic("tw1") }
+  let row_wn = match db.first("SELECT * FROM turns WHERE id='twn'", []) { Ok(Some(r)) => r; _ => panic("twn") }
+  let row_wf = match db.first("SELECT * FROM turns WHERE id='twf'", []) { Ok(Some(r)) => r; _ => panic("twf") }
+
+  // Active watch job defers watch=true and wait_watch=NULL (re-arming), but NOT explicit watch=false.
+  debug_assert(defer_if_active_watch(db, owner, "chat:w1", row_w1, 60L, 70000L), "watch=true deferred while active watch runs")
+  match owner.waiting.get("chat:w1") {
+    Some(t) => debug_assert(t.due_mono_ms == 130000L, "watch=true re-armed by 60s")
+    None => panic("watch=true must stay armed")
+  }
+  debug_assert(defer_if_active_watch(db, owner, "chat:wnull", row_wn, 10L, 70000L), "wait_watch=NULL deferred while active watch runs")
+  debug_assert(!defer_if_active_watch(db, owner, "chat:wfalse", row_wf, 10L, 70000L), "explicit wait_watch=0 is never deferred")
+
+  // Once the watch job exits, defer_if_active_watch returns false so waitOver wakes the session.
+  let _ = db.run("UPDATE jobs SET state='exited', ended_at=300 WHERE id='j1'", [])
+  debug_assert(!defer_if_active_watch(db, owner, "chat:w1", row_w1, 60L, 130000L), "crashed/exited watch allows waitOver wakeup")
+
+  // Fractional seconds (< 1.0) clamp to 1s instead of truncating to 0.
+  debug_assert(clamp_wait_seconds(0.5) == 1L && clamp_wait_seconds(2.9) == 2L && clamp_wait_seconds(0.0) == 0L, "clamp_wait_seconds")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "P1-2: restore_waiting_timers recovers elapsed waits as 0ms, fills snapshot gaps from DB, and rejects failed/aborted outcomes" {
+  let data = scratch("wt-restore-p12")
+  let db = wt_setup_db(data)
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:snap','ember','chat:snap','claude','cc','m','/tmp','t1',0,100,100),('chat:gap_live','ember','chat:gap_live','claude','cc','m','/tmp','t2',0,100,100),('chat:gap_elapsed','ember','chat:gap_elapsed','claude','cc','m','/tmp','t3',0,100,100),('chat:failed','ember','chat:failed','claude','cc','m','/tmp','t4',0,100,100),('chat:overloaded','ember','chat:overloaded','claude','cc','m','/tmp','t5',0,100,100)", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,outcome,detail,declared,wait_seconds,wait_watch,started_at,ended_at) VALUES('ts','chat:snap','message','completed',NULL,'waiting',12,0,1000,10000),('tgl','chat:gap_live','message','completed',NULL,'waiting',15,0,1000,10000),('tge','chat:gap_elapsed','message','completed',NULL,'waiting',5,0,1000,1000),('tf','chat:failed','message','failed','other: boom','waiting',10,0,1000,10000),('to','chat:overloaded','message','failed','overloaded: busy','waiting',10,0,1000,10000)", [])
+
+  // Snapshot only includes chat:snap and chat:failed; gap_live, gap_elapsed, and overloaded are missing from snapshot.
+  let owner = wt_test_owner(data)
+  let snaps = [
+    left_snapshot("chat:snap", "claude", 100L, base_codec::json_null(), Some((4500L, 12L))),
+    left_snapshot("chat:failed", "claude", 100L, base_codec::json_null(), Some((3000L, 10L))),
+  ]
+  let hw = handed_waiting(snaps)
+  restore_waiting_timers(db, owner, hw, 12000L, 50000L)
+
+  // 1) chat:snap restored from snapshot with exact remaining ms.
+  match owner.waiting.get("chat:snap") {
+    Some(t) => debug_assert(t.due_mono_ms == 54500L && t.seconds == 12L, "snap restored")
+    None => panic("expected chat:snap")
+  }
+  // 2) chat:gap_live not in snapshot -> recovered from DB (ended 10000 + 15000 - 12000 = 13000ms).
+  match owner.waiting.get("chat:gap_live") {
+    Some(t) => debug_assert(t.due_mono_ms == 63000L && t.seconds == 15L, "gap_live recovered from DB")
+    None => panic("expected chat:gap_live recovered from DB")
+  }
+  // 3) chat:gap_elapsed elapsed while down (ended 1000 + 5000 - 12000 <= 0) -> clamped to 0ms (never dropped!).
+  match owner.waiting.get("chat:gap_elapsed") {
+    Some(t) => debug_assert(t.due_mono_ms == 50000L && t.seconds == 5L, "elapsed wait clamped to 0ms")
+    None => panic("expected elapsed wait recovered at 0ms")
+  }
+  // 4) chat:failed (outcome='failed', non-overloaded) rejected in BOTH snapshot and DB paths!
+  debug_assert(!owner.waiting.contains("chat:failed"), "failed turn must never wake")
+  // 5) chat:overloaded (outcome='failed', detail='overloaded: ...') IS eligible for retry wakeup.
+  match owner.waiting.get("chat:overloaded") {
+    Some(t) => debug_assert(t.due_mono_ms == 58000L && t.seconds == 10L, "overloaded retry wait recovered")
+    None => panic("expected overloaded retry wait")
+  }
+  // Handover export includes idle waiting sessions without runners and uses exact monotonic remaining ms.
+  let exported = left_running(db, data, 13000L, [], Map::new(), now_mono=51000L, waiting=Some(owner.waiting))
+  debug_assert(exported.length() == 4, "4 waiting sessions exported: " + exported.length().to_string())
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "P1-3 & P1-4: stopWait persists abort across restart, rooms.held preserves due timer until release, downgrade stops only target ws" {
+  let data = scratch("wt-stop-held")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at,ws) VALUES('chat:stop','ember','chat:stop','claude','cc','m','/tmp','t1',0,100,100,'ws1'),('chat:held','ember','chat:held','claude','cc','m','/tmp','t2',0,100,100,'ws1'),('chat:keep','ember','chat:keep','claude','cc','m','/tmp','t3',0,100,100,'ws2')", [])
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,outcome,declared,wait_seconds,wait_watch,started_at,ended_at) VALUES('ts','chat:stop','message','completed','waiting',20,0,1000,10000),('th','chat:held','message','completed','waiting',10,0,1000,10000),('tk','chat:keep','message','completed','waiting',25,0,1000,10000)", [])
+
+  arm_waiting_after_turn(db, owner, "chat:stop", "ts", 5000L)
+  arm_waiting_after_turn(db, owner, "chat:held", "th", 5000L)
+  arm_waiting_after_turn(db, owner, "chat:keep", "tk", 5000L)
+
+  // P1-3: stop_waiting_session clears memory AND persists stopWait in SQLite so restart never resurrects it.
+  debug_assert(stop_waiting_session(db, owner, "chat:stop"), "stop_waiting_session updated DB")
+  debug_assert(!owner.waiting.contains("chat:stop"), "removed from memory")
+  debug_assert(wait_left(db, "chat:stop", 11000L) == None, "wait_left is None after stopWait")
+  let owner_after_restart = wt_test_owner(data)
+  restore_waiting_timers(db, owner_after_restart, Map::new(), 11000L, 60000L)
+  debug_assert(!owner_after_restart.waiting.contains("chat:stop"), "stopped wait never resurrects on restart")
+
+  // P1-4: rooms.held skips busy-spin in waiting_delay_ms and keeps due timer armed until Release(key).
+  debug_assert(owner.rooms.start("chat:held", true), "hold chat:held")
+  // At mono=20000, chat:held (due 15000) is past due, chat:keep (due 30000) has 10000ms left.
+  debug_assert(waiting_delay_ms(owner, 20000L) == 10000L, "held due timer does not busy-spin at 0ms")
+  debug_assert(owner.waiting.contains("chat:held"), "held timer stays armed")
+  owner.rooms.end("chat:held")
+  debug_assert(waiting_delay_ms(owner, 20000L) == 0L, "once released, due timer fires immediately (0ms)")
+
+  // Per-workspace downgrade stops ws1 (including DB stopWait) and keeps ws2.
+  cancel_waiting_for_downgrade(db, owner, ["ws1"], "ws1", false)
+  debug_assert(!owner.waiting.contains("chat:held") && owner.waiting.contains("chat:keep"), "downgrade ws1 only")
+  debug_assert(wait_left(db, "chat:held", 11000L) == None, "downgraded session stopWait persisted")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}
+
+test "keep_usage attributes quota to active turn profile even after sessions.profile switches mid-turn" {
+  let data = scratch("wt-keep-usage")
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let tok_cc = "sk-ant-oat01-cc-token"
+  let tok_next = "sk-ant-oat01-next-token"
+
+  // Session switched its mutable `sessions.profile` to `next` while turn `t-run` is still running on `cc`.
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:u1','ember','chat:u1','claude','next','m','/tmp','tok',1,1000,1000)", [])
+  let steer_r : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(2)
+  let steer = match steer_r { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set("chat:u1", Running::{
+    progress_post: false,
+    pending: None,
+    tried: ["cc"],
+    profile: "cc",
+    prompt: "",
+    steerable: true,
+    input: steer,
+    unread: false,
+    held: Map::new(),
+    next_held: 0,
+    stop: host_runtime::CancelToken::new(),
+    turn: "t-run",
+    thread_id: 1L,
+    trigger_ts: "",
+  })
+
+  let tokens = TokenQuotas::new()
+  let gen_cc = crypto::sha256_hex(tok_cc.to_bytes())
+  let raw = "{\"rateLimitType\":\"five_hour\",\"utilization\":0.42,\"status\":\"allowed\"}"
+  let kept = match keep_usage_at(db, owner, tokens, "chat:u1", "t-run", gen_cc, raw, 1700000000000L, fn(id : String) -> Option[String] {
+    if id == "cc" { Some(tok_cc) } else if id == "next" { Some(tok_next) } else { None }
+  }) {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  match kept {
+    Some((pid, _)) => debug_assert(pid == "cc", "attributed to cc, got: " + pid)
+    None => panic("expected usage to be kept on cc")
+  }
+  let cc_row = match db.first("SELECT quota_json FROM profile_status WHERE profile='cc'", []) {
+    Ok(Some(r)) => text_column(r, "quota_json")
+    _ => panic("missing cc profile_status row")
+  }
+  debug_assert(cc_row.contains("\"usedPercent\":42"), "cc recorded 42%: " + cc_row)
+  let next_row = match db.first("SELECT quota_json FROM profile_status WHERE profile='next'", []) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(next_row.is_none(), "next must have no quota reading")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(data)
+}

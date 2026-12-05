@@ -1,0 +1,627 @@
+// Async `phone_send` aligned with Node `station/src/adb/send.ts:18-70`:
+// 1. Resolves relative paths against `workspace_dir` (never station cwd).
+// 2. Streams source file in 64 KiB chunks into a temp `.part` file while incrementally computing
+//    SHA-256 and checking `CancelToken` on every chunk (cleaning up `.part` immediately on cancel).
+// 3. Atomically renames into `<workspace>/uploads/<sha256_16>-<safe_name>` (with `read_staged_part` for ranged fetch).
+// 4. Opens a dedicated bidirectional stream on the phone's `PhoneTransport`, writes `{"fetch":{"key","name","size"}}\n`,
+//    half-closes (`shutdown(SHUT_WR)`), and reads NDJSON progress (`{"at":n}`), error (`{"error":...}`), or completion
+//    (`{"path":"..."}`) receipts off the actor loop with `CancelToken`.
+import "adb_wire_proto"
+import "host_runtime"
+import "net"
+import "sqlite_ffi"
+
+extern "C" fn hd_tcp_connect_nb(host : Ptr, port : Int) -> Int
+extern "C" fn hd_tcp_connect_finish(fd : Int) -> Int
+
+extern "C" fn hd_open_ro(path : Ptr) -> Int
+extern "C" fn hd_open_trunc_wo(path : Ptr) -> Int
+extern "C" fn hd_read_fd(fd : Int, buf : Ptr, cap : Int) -> Int
+extern "C" fn hd_write_fd(fd : Int, buf : Ptr, len : Int) -> Int
+extern "C" fn hd_pread_fd(fd : Int, buf : Ptr, cap : Int, offset : Int64) -> Int
+extern "C" fn hd_close_fd(fd : Int) -> Int
+extern "C" fn hd_file_size(path : Ptr) -> Int64
+extern "C" fn hd_mkdir_p(dir : Ptr) -> Int
+extern "C" fn hd_rename(src : Ptr, dst : Ptr) -> Int
+extern "C" fn hd_unlink(path : Ptr) -> Int
+extern "C" fn hd_sha256_new() -> Ptr
+extern "C" fn hd_sha256_update(ctx : Ptr, buf : Ptr, len : Int) -> Unit
+extern "C" fn hd_sha256_finish_hex(ctx : Ptr, out_hex : Ptr, cap : Int) -> Int
+extern "C" fn hd_sha256_free(ctx : Ptr) -> Unit
+
+pub struct PhoneSendRequest {
+  pub session_key : String
+  pub owner : String
+  pub workspace_dir : String
+  pub file_path : String
+  pub file_name : String
+  pub chunk_size : Int
+}
+
+pub struct StagedUpload {
+  pub name : String
+  pub size : Int64
+  pub staged_path : String
+}
+
+pub struct PhoneSendOutcome {
+  pub saved_path : String
+  pub staged_name : String
+  pub staged_path : String
+  pub size : Int64
+  pub last_at : Int64
+}
+
+pub struct PhoneSendHandle {
+  pub transfer_id : String
+  pub cancel_token : host_runtime::CancelToken
+  pub result_chan : Channel[Result[PhoneSendOutcome, String]]
+}
+
+fn sanitize_upload_basename(name : String) -> String {
+  let mut start = 0
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 47 || c == 92 {
+      start = i + 1
+    }
+  }
+  let base = name.slice(start, name.length())
+  let sb = StringBuilder::new()
+  for i in 0..<base.length() {
+    let c = base.code_unit_at(i)
+    if c == 47 || c == 92 || c < 32 {
+      sb.write_byte(95.to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  let out = sb.to_string()
+  if out.length() == 0 { "file" } else { out }
+}
+
+// Resolves `given` against `workspace_dir` if relative (`station/src/adb/send.ts:19`).
+pub fn resolve_send_source_path(workspace_dir : String, given : String) -> String {
+  if given.starts_with("/") {
+    given
+  } else if workspace_dir.ends_with("/") {
+    workspace_dir + given
+  } else {
+    workspace_dir + "/" + given
+  }
+}
+
+// Streams `source_path` in 64 KiB chunks into a temp `.part` file while computing streaming SHA-256
+// and checking `token` on every chunk (`station/src/adb/send.ts:18-35`). No full-file RAM load, no 50 MiB cap.
+pub fn stage_phone_send_file(
+  workspace_dir : String,
+  source_path : String,
+  display_name : String,
+  token : host_runtime::CancelToken,
+) -> Result[StagedUpload, String] {
+  if workspace_dir.length() == 0 {
+    return Err("session workspace_dir is required for staging phone_send")
+  }
+  if host_runtime::cancelled(token) {
+    return Err("cancelled")
+  }
+  let resolved = resolve_send_source_path(workspace_dir, source_path)
+  let file_sz = hd_file_size(resolved.as_cstr())
+  let _ = resolved.length()
+  if file_sz < 0L {
+    return Err("no such file: " + source_path)
+  }
+  let uploads_dir = workspace_dir + "/uploads"
+  let mk = hd_mkdir_p(uploads_dir.as_cstr())
+  let _ = uploads_dir.length()
+  if mk != 0 {
+    return Err("failed to create session uploads dir: " + uploads_dir)
+  }
+  let in_fd = hd_open_ro(resolved.as_cstr())
+  let _ = resolved.length()
+  if in_fd < 0 {
+    return Err("cannot open file for staging: " + resolved)
+  }
+  let tmp_name = random_id(".staging_", 0L) + ".part"
+  let tmp_path = uploads_dir + "/" + tmp_name
+  let out_fd = hd_open_trunc_wo(tmp_path.as_cstr())
+  let _ = tmp_path.length()
+  if out_fd < 0 {
+    let _ = hd_close_fd(in_fd)
+    return Err("cannot open staging temp file")
+  }
+  let sha = hd_sha256_new()
+  let buf = ptr_alloc(65536L)
+  let mut total = 0L
+  let mut err_msg = ""
+  while true {
+    if host_runtime::cancelled(token) {
+      err_msg = "cancelled"
+      break
+    }
+    let n = hd_read_fd(in_fd, buf, 65536)
+    if n < 0 {
+      err_msg = "failed reading source file during staging"
+      break
+    }
+    if n == 0 {
+      break
+    }
+    hd_sha256_update(sha, buf, n)
+    if hd_write_fd(out_fd, buf, n) != n {
+      err_msg = "failed writing staged temp file"
+      break
+    }
+    total = total + n.to_int64()
+  }
+  sqlite_ffi::free_ptr(buf)
+  let _ = hd_close_fd(in_fd)
+  let _ = hd_close_fd(out_fd)
+  if err_msg.length() > 0 {
+    hd_sha256_free(sha)
+    let _ = hd_unlink(tmp_path.as_cstr())
+    let _ = tmp_path.length()
+    return Err(err_msg)
+  }
+  let hex_buf = ptr_alloc(65L)
+  let hlen = hd_sha256_finish_hex(sha, hex_buf, 65)
+  hd_sha256_free(sha)
+  if hlen != 64 {
+    sqlite_ffi::free_ptr(hex_buf)
+    let _ = hd_unlink(tmp_path.as_cstr())
+    let _ = tmp_path.length()
+    return Err("failed finalizing sha256")
+  }
+  let full_hex = bytes_from_ptr(hex_buf, 64).to_string()
+  sqlite_ffi::free_ptr(hex_buf)
+  let prefix = full_hex.slice(0, 16)
+  let safe = sanitize_upload_basename(if display_name.length() > 0 { display_name } else { resolved })
+  let staged_name = prefix + "-" + safe
+  let staged_path = uploads_dir + "/" + staged_name
+  let ren = hd_rename(tmp_path.as_cstr(), staged_path.as_cstr())
+  let _ = tmp_path.length()
+  let _ = staged_path.length()
+  if ren != 0 {
+    let _ = hd_unlink(tmp_path.as_cstr())
+    let _ = tmp_path.length()
+    return Err("failed finalizing staged upload")
+  }
+  Ok(StagedUpload::{ name: staged_name, size: total, staged_path: staged_path })
+}
+
+// Bounded ranged reader for serving staged upload parts (`GET /sessions/:key/parts`).
+pub fn read_staged_part(staged_path : String, offset : Int64, length : Int) -> Result[Bytes, String] {
+  if offset < 0L || length < 0 {
+    return Err("invalid range")
+  }
+  if length == 0 {
+    return Ok(Bytes::new(0))
+  }
+  let fd = hd_open_ro(staged_path.as_cstr())
+  let _ = staged_path.length()
+  if fd < 0 {
+    return Err("staged upload not found")
+  }
+  let cap = if length > 1048576 { 1048576 } else { length }
+  let buf = ptr_alloc(cap.to_int64())
+  let n = hd_pread_fd(fd, buf, cap, offset)
+  let _ = hd_close_fd(fd)
+  if n < 0 {
+    sqlite_ffi::free_ptr(buf)
+    return Err("failed reading staged part")
+  }
+  let out = bytes_from_ptr(buf, n)
+  sqlite_ffi::free_ptr(buf)
+  Ok(out)
+}
+
+// One-way parent -> child cancel propagation without affecting parent when child cancels.
+fn link_parent_cancel(
+  w : World,
+  s : Scope,
+  caller_stop : Option[host_runtime::CancelToken],
+  send_tok : host_runtime::CancelToken,
+) -> Unit {
+  match caller_stop {
+    Some(parent) => {
+      if host_runtime::cancelled(parent) {
+        host_runtime::cancel(send_tok)
+      } else {
+        spawn(s, fn() -> Unit {
+          let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, parent)
+          match opened {
+            Ok(r) => {
+              let sub_fd = host_runtime::subscribe(send_tok)
+              if sub_fd >= 0 {
+                let _ = r.add(w, sub_fd, 1, net::EV_READ)
+                while !host_runtime::cancelled(send_tok) {
+                  match r.wait(w, 1000) {
+                    Ok(xs) => {
+                      let mut stop_loop = false
+                      for ev in xs {
+                        match ev {
+                          host_runtime::Ready::Cancelled => {
+                            host_runtime::cancel(send_tok)
+                            stop_loop = true
+                          }
+                          host_runtime::Ready::Source(1, _) => { stop_loop = true }
+                          _ => ()
+                        }
+                      }
+                      if stop_loop { break }
+                    }
+                    Err(_) => break
+                  }
+                }
+                let _ = r.remove(w, sub_fd)
+                host_runtime::unsubscribe(w, send_tok, sub_fd)
+              }
+              r.close(w)
+            }
+            Err(_) => {
+              if host_runtime::cancelled(parent) { host_runtime::cancel(send_tok) }
+            }
+          }
+        })
+      }
+    }
+    None => ()
+  }
+}
+
+// Non-blocking TCP connect guarded by Reactor EV_WRITE + CancelToken + deadline + SO_ERROR.
+pub fn connect_cancellable(
+  w : World,
+  host : String,
+  port : Int,
+  token : host_runtime::CancelToken,
+  timeout_ms : Int,
+) -> Result[Int, String] {
+  if host_runtime::cancelled(token) { return Err("cancelled") }
+  let fd = hd_tcp_connect_nb(host.as_cstr(), port)
+  let _ = host.length()
+  if fd < 0 { return Err("the phone did not take the file") }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let r = match opened {
+    Ok(v) => v
+    Err(e) => {
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  if !r.add(w, fd, 1, net::EV_WRITE) {
+    r.close(w)
+    tcp_close(w, fd)
+    return Err("cannot monitor phone connect socket")
+  }
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  while true {
+    if host_runtime::cancelled(token) {
+      r.remove(w, fd)
+      r.close(w)
+      tcp_close(w, fd)
+      return Err("cancelled")
+    }
+    let rem_us = deadline - clock_monotonic_us()
+    if rem_us <= 0L {
+      r.remove(w, fd)
+      r.close(w)
+      tcp_close(w, fd)
+      return Err("phone connect timed out")
+    }
+    let step_ms = if rem_us / 1000L > 250L { 250 } else { (rem_us / 1000L).to_int() + 1 }
+    match r.wait(w, step_ms) {
+      Ok(xs) => {
+        for ev in xs {
+          match ev {
+            host_runtime::Ready::Cancelled => {
+              r.remove(w, fd)
+              r.close(w)
+              tcp_close(w, fd)
+              return Err("cancelled")
+            }
+            host_runtime::Ready::Source(1, _) => {
+              r.remove(w, fd)
+              r.close(w)
+              if hd_tcp_connect_finish(fd) == 0 {
+                return Ok(fd)
+              }
+              tcp_close(w, fd)
+              return Err("the phone did not take the file")
+            }
+            host_runtime::Ready::Timeout => ()
+            _ => ()
+          }
+        }
+      }
+      Err(e) => {
+        r.remove(w, fd)
+        r.close(w)
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+  }
+  Err("phone connect timed out")
+}
+
+// Runs `fetchOnPhone` (`station/src/adb/send.ts:41-70`) off the actor thread:
+// opens a bidirectional stream on `PhoneTransport`, writes `{"fetch":{"key","name","size"}}\n`,
+// half-closes (`shutdown(SHUT_WR)`), and reads progress/error/path NDJSON receipts until completion.
+pub fn run_phone_send_worker(
+  w : World,
+  transport_host : String,
+  transport_port : Int,
+  session_key : String,
+  staged : StagedUpload,
+  token : host_runtime::CancelToken,
+  done_chan : Channel[Result[PhoneSendOutcome, String]],
+) -> Unit {
+  if host_runtime::cancelled(token) {
+    let _ = done_chan.send(Err("cancelled"))
+    return
+  }
+  if transport_port <= 0 {
+    let _ = done_chan.send(Err("phone has no active transport endpoint"))
+    return
+  }
+  let phone_fd = match connect_cancellable(w, transport_host, transport_port, token, 10000) {
+    Ok(fd) => fd
+    Err(e) => {
+      let _ = done_chan.send(Err(e))
+      return
+    }
+  }
+  run_phone_send_worker_on_fd(w, phone_fd, session_key, staged, token, done_chan)
+}
+
+pub fn run_phone_send_worker_on_fd(
+  w : World,
+  phone_fd : Int,
+  session_key : String,
+  staged : StagedUpload,
+  token : host_runtime::CancelToken,
+  done_chan : Channel[Result[PhoneSendOutcome, String]],
+) -> Unit {
+  let staged_name = staged.name
+  let staged_path = staged.staged_path
+  let total_size = staged.size
+  if host_runtime::cancelled(token) {
+    tcp_close(w, phone_fd)
+    let _ = done_chan.send(Err("cancelled"))
+    return
+  }
+  let fetch_line = adb_wire_proto::PhoneFetchEnvelope::{
+    fetch: adb_wire_proto::PhoneFetchMeta::{
+      key: session_key,
+      name: staged_name,
+      size: total_size,
+    },
+  }.to_json() + "\n"
+  match write_all_nosig(w, phone_fd, fetch_line, token, 10000) {
+    Err(e) => {
+      tcp_close(w, phone_fd)
+      let msg = if host_runtime::cancelled(token) { "cancelled" } else { "failed writing fetch header to phone: " + e }
+      let _ = done_chan.send(Err(msg))
+      return
+    }
+    Ok(_) => ()
+  }
+  let _ = hd_shutdown_wr(phone_fd)
+
+  let mut last_at = 0L
+  let mut carry = Bytes::new(0)
+  let mut result : Result[PhoneSendOutcome, String] = Err("the phone ended the fetch")
+  while !host_runtime::cancelled(token) {
+    let mut line_str = ""
+    let mut nl_idx = -1
+    for i in 0..<carry.length() {
+      if carry[i].to_int() == 10 {
+        nl_idx = i
+        break
+      }
+    }
+    if nl_idx >= 0 {
+      let lb = Bytes::new(nl_idx)
+      for i in 0..<nl_idx { lb[i] = carry[i] }
+      line_str = lb.to_string()
+      let rem = carry.length() - (nl_idx + 1)
+      let next_carry = Bytes::new(rem)
+      for j in 0..<rem { next_carry[j] = carry[nl_idx + 1 + j] }
+      carry = next_carry
+    } else {
+      match read_ndjson_line_with_carry(w, phone_fd, token, 15000) {
+        Ok((ln, more)) => {
+          line_str = if carry.length() > 0 { carry.to_string() + ln } else { ln }
+          carry = more
+        }
+        Err(e) => {
+          result = Err(if host_runtime::cancelled(token) { "cancelled" } else { e })
+          break
+        }
+      }
+    }
+    let reply = match adb_wire_proto::PhoneFetchReply::from_json(line_str) {
+      Ok(r) => r
+      Err(e) => {
+        result = Err("invalid phone fetch reply: " + e)
+        break
+      }
+    }
+    match reply.path {
+      Some(p) => {
+        result = Ok(PhoneSendOutcome::{
+          saved_path: p,
+          staged_name: staged_name,
+          staged_path: staged_path,
+          size: total_size,
+          last_at: last_at,
+        })
+        break
+      }
+      None => ()
+    }
+    match reply.error {
+      Some(err_msg) => {
+        result = Err(err_msg)
+        break
+      }
+      None => ()
+    }
+    match reply.at {
+      Some(at_val) => {
+        last_at = at_val
+      }
+      None => ()
+    }
+  }
+  if host_runtime::cancelled(token) {
+    result = Err("cancelled")
+  }
+  tcp_close(w, phone_fd)
+  let _ = done_chan.send(result)
+}
+
+fn handle_start_phone_send(
+  w : World,
+  s : Scope,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  store : DevicesStore,
+  phones : Map[String, ActivePhone],
+  sends : Map[String, ActiveSend],
+  seq : Int64,
+  now_ms : Int64,
+  req : PhoneSendRequest,
+  caller_stop : Option[host_runtime::CancelToken],
+  reply : Channel[Result[PhoneSendHandle, String]],
+) -> Unit {
+  let session_ws = match store.session_workspace(req.session_key) {
+    Ok(Some(ws)) if ws != "" => ws
+    Ok(_) => {
+      let _ = reply.send(Err("unknown session workspace"))
+      return
+    }
+    Err(e) => {
+      let _ = reply.send(Err("session workspace check failed: " + e))
+      return
+    }
+  }
+  let mut matched_grant_id = ""
+  let mut resolved_owner = ""
+  if req.owner.trim() == "" {
+    let live_grants = match store.load_live_phone_grants_for_session(req.session_key, now_ms) {
+      Ok(gs) => gs
+      Err(e) => {
+        let _ = reply.send(Err("grant check failed: " + e))
+        return
+      }
+    }
+    if live_grants.length() > 0 {
+      matched_grant_id = live_grants[0].id
+      resolved_owner = live_grants[0].owner
+    }
+  } else {
+    let live_grants = match store.load_live_phone_grants(req.owner, now_ms) {
+      Ok(gs) => gs
+      Err(e) => {
+        let _ = reply.send(Err("grant check failed: " + e))
+        return
+      }
+    }
+    for g in live_grants {
+      if g.session == req.session_key {
+        matched_grant_id = g.id
+        resolved_owner = g.owner
+        break
+      }
+    }
+  }
+  if matched_grant_id.length() == 0 {
+    let _ = reply.send(Err("This chat holds no phone grant: ask for the phone with device_use first."))
+    return
+  }
+  let owner_lc = ascii_lower(resolved_owner)
+  let mut thost = ""
+  let mut tport = 0
+  let mut use_reverse = false
+  let mut phone_key = ""
+  let mut phone_online = false
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) => {
+        if ph.alive.load() != 0 && ph.workspace == session_ws && ascii_lower(ph.owner_email) == owner_lc {
+          phone_online = true
+          thost = own_str(ph.transport_host)
+          tport = ph.transport_port
+          use_reverse = ph.reverse_handoff.is_some()
+          phone_key = own_str(ph.key)
+          break
+        }
+      }
+      None => ()
+    }
+  }
+  if !phone_online {
+    let _ = reply.send(Err(resolved_owner + "'s phone is not online in workspace"))
+    return
+  }
+  match store.touch_phone_grant(matched_grant_id, now_ms) {
+    Err(e) => { let _ = reply.send(Err(e)); return }
+    Ok(_) => ()
+  }
+  let tid = random_id("send_", seq)
+  let send_tok = host_runtime::CancelToken::new()
+  link_parent_cancel(w, s, caller_stop, send_tok)
+  let alive = AtomicInt::new(1)
+  let done : Channel[Result[PhoneSendOutcome, String]] = Channel::new(1)
+  sends.set(tid, ActiveSend::{ token: send_tok, alive: alive })
+  let send_host = own_str(thost)
+  let send_port = tport
+  let spawn_sess = own_str(req.session_key)
+  let spawn_ws_dir = own_str(req.workspace_dir)
+  let spawn_path = own_str(req.file_path)
+  let spawn_name = own_str(req.file_name)
+  let spawn_ws = own_str(session_ws)
+  let spawn_gid = own_str(matched_grant_id)
+  let spawn_use_rev = use_reverse
+  let spawn_phone_key = own_str(phone_key)
+  spawn(s, fn() -> Unit {
+    match stage_phone_send_file(spawn_ws_dir, spawn_path, spawn_name, send_tok) {
+      Err(e) => {
+        alive.store(0)
+        let _ = done.send(Err(e))
+      }
+      Ok(staged) => {
+        if spawn_use_rev {
+          let rep : Channel[Result[(Int, host_runtime::CancelToken, Channel[Result[Unit, String]]), String]] = Channel::new(1)
+          let cmd = DeviceCommand::OpenPhoneReverseTunnel(spawn_phone_key, spawn_ws, spawn_sess, spawn_gid, "fetch", false, Some(send_tok), 10000L, rep)
+          if !actor_mailbox.send(cmd) {
+            let _ = done.send(Err("devices actor stopped"))
+          } else {
+            match rep.recv().unwrap_or(Err("devices actor stopped")) {
+              Err(e) => { let _ = done.send(Err(e)) }
+              Ok((lfd, ctok, rdy)) => {
+                match await_reverse_tunnel_ready(w, lfd, ctok, rdy, 10000L) {
+                  Ok((rfd, rtok)) => {
+                    run_phone_send_worker_on_fd(w, rfd, spawn_sess, staged, rtok, done)
+                    host_runtime::cancel(rtok)
+                  }
+                  Err(e) => { let _ = done.send(Err(e)) }
+                }
+              }
+            }
+          }
+        } else {
+          run_phone_send_worker(w, send_host, send_port, spawn_sess, staged, send_tok, done)
+        }
+        alive.store(0)
+      }
+    }
+    host_runtime::cancel(send_tok)
+  })
+  let _ = reply.send(Ok(PhoneSendHandle::{
+    transfer_id: own_str(tid),
+    cancel_token: send_tok,
+    result_chan: done,
+  }))
+}

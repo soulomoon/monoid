@@ -1,0 +1,543 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+
+fn is_hex(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn is_uuid(s : String) -> Bool {
+  if s.length() != 36 { return false }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 { return false }
+    } else if !is_hex(c) {
+      return false
+    }
+  }
+  true
+}
+
+fn claude_uuid_id(name : String) -> Option[String] {
+  let base = if name.ends_with(".zst") { name.slice(0, name.length() - 4) } else { name }
+  if !base.ends_with(".jsonl") { return None }
+  let stem = base.slice(0, base.length() - 6)
+  if is_uuid(stem) { Some(stem) } else { None }
+}
+
+fn codex_uuid_id(name : String) -> Option[String] {
+  let base = if name.ends_with(".zst") { name.slice(0, name.length() - 4) } else { name }
+  if !base.ends_with(".jsonl") { return None }
+  let stem = base.slice(0, base.length() - 6)
+  if stem.length() == 36 && is_uuid(stem) { return Some(stem) }
+  if stem.length() > 37 && stem.code_unit_at(stem.length() - 37) == 45 {
+    let tail = stem.slice(stem.length() - 36, stem.length())
+    if is_uuid(tail) { return Some(tail) }
+  }
+  None
+}
+
+fn transcript_referenced(db : sql_db::Db, runtime : String, id : String) -> Result[Bool, String] {
+  let r1 = match db.first(
+    "SELECT 1 FROM sessions WHERE runtime_session_id=?1 AND (runtime=?2 OR original_runtime=?2) LIMIT 1",
+    [base_codec::json_str(id), base_codec::json_str(runtime)],
+  ) {
+    Ok(v) => v
+    Err(e) => return Err(e.message)
+  }
+  if r1.is_some() { return Ok(true) }
+  let r2 = match db.first(
+    "SELECT 1 FROM runtime_sessions WHERE id=?1 AND (runtime=?2 OR runtime IS NULL) LIMIT 1",
+    [base_codec::json_str(id), base_codec::json_str(runtime)],
+  ) {
+    Ok(v) => v
+    Err(e) => return Err(e.message)
+  }
+  Ok(r2.is_some())
+}
+
+fn dir_newest_mtime(w : World, dir : String, depth : Int) -> Option[Int64] {
+  if depth > 16 { return None }
+  let st = stat(dir)
+  if st.kind != 1 { return None }
+  let mut newest = st.mtime
+  for name in fs_list_dir(w, dir) {
+    let p = dir + "/" + name
+    let cst = stat(p)
+    if cst.kind < 0 || cst.kind == 3 { return None }
+    if cst.mtime > newest { newest = cst.mtime }
+    if cst.kind == 1 {
+      match dir_newest_mtime(w, p, depth + 1) {
+        Some(sub) => if sub > newest { newest = sub }
+        None => return None
+      }
+    }
+  }
+  Some(newest)
+}
+
+fn collect_worktrees_for_room(w : World, root : String, room_paths : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for clone in discover(w, root) {
+    let wts = clone.path + "/.git/worktrees"
+    if stat(wts).kind != 1 { continue }
+    for name in fs_list_dir(w, wts) {
+      let admin = wts + "/" + name
+      if stat(admin).kind != 1 || stat(admin + "/gitdir").kind != 2 { continue }
+      let target = fs_read(w, admin + "/gitdir").unwrap_or("").trim()
+      if !safe_absolute(target) { continue }
+      let resolved = resolved_parent(target).unwrap_or(target)
+      let mut matches = false
+      for rp in room_paths {
+        if within(target, rp) || within(resolved, rp) { matches = true; break }
+      }
+      if matches { out.push(admin) }
+    }
+  }
+  out
+}
+
+fn collect_live_room_refs(db : sql_db::Db) -> Result[(Map[String, Bool], Array[String]), String] {
+  let room_refs : Map[String, Bool] = Map::new()
+  let live_paths : Array[String] = []
+  let add_live_path = fn(p : String) -> Unit {
+    if p == "" { return }
+    live_paths.push(p)
+    match real(p) { Some(r) if r != p => live_paths.push(r); _ => () }
+  }
+  let add_ws = fn(ws : String) -> Unit {
+    if ws == "" { return }
+    let r = dirname_posix(ws)
+    room_refs.set(r, true)
+    match real(r) { Some(rr) => room_refs.set(rr, true); None => () }
+    add_live_path(ws)
+  }
+  let mut cursor = ""
+  while true {
+    let rows = match db.all("SELECT key, workspace, cwd FROM sessions WHERE key>? ORDER BY key LIMIT 256", [base_codec::json_str(cursor)]) {
+      Ok(rs) => rs
+      Err(e) => return Err(e.message)
+    }
+    for row in rows {
+      cursor = match row.get("key") { Some(Str(k)) => k; _ => "" }
+      match row.get("workspace") { Some(Str(ws)) => add_ws(ws); _ => () }
+      match row.get("cwd") { Some(Str(cwd)) => add_live_path(cwd); _ => () }
+    }
+    if rows.length() < 256 { break }
+  }
+  match db.all("SELECT cwd FROM jobs WHERE state='running' OR (state='exited' AND port IS NOT NULL)", []) {
+    Ok(rows) => {
+      for row in rows {
+        match row.get("cwd") {
+          Some(Str(p)) => add_live_path(p)
+          _ => ()
+        }
+      }
+    }
+    Err(e) => return Err(e.message)
+  }
+  Ok((room_refs, live_paths))
+}
+
+fn room_is_referenced(room_path : String, raw_room : String, room_refs : Map[String, Bool], live_paths : Array[String]) -> Bool {
+  if room_refs.contains(room_path) || room_refs.contains(raw_room) { return true }
+  for p in live_paths {
+    if within(p, room_path) || within(p, raw_room) || within(room_path, p) || within(raw_room, p) {
+      return true
+    }
+  }
+  false
+}
+
+// Validate that data/sessions is a real directory (never a symlink) canonically within real(data).
+fn validated_sessions_root(data : String) -> Result[Option[(String, String)], String] {
+  let root = match real(data) { Some(p) => p; None => return Ok(None) }
+  let raw_sessions = data + "/sessions"
+  let raw_st = stat(raw_sessions)
+  if raw_st.kind == 0 { return Ok(None) }
+  if raw_st.kind != 1 { return Err("invalid station sessions directory") }
+  let expected = root + "/sessions"
+  if stat(expected).kind != 1 { return Err("invalid station sessions directory") }
+  match real(raw_sessions) {
+    Some(rs) if rs == expected && real(expected) == Some(expected) && within(rs, root) => Ok(Some((root, rs)))
+    _ => Err("invalid station sessions directory")
+  }
+}
+
+fn confirm_orphan_unreferenced(db : sql_db::Db, room_path : String, raw_room : String) -> Result[Bool, String] {
+  let (refs, live) = collect_live_room_refs(db)?
+  Ok(!room_is_referenced(room_path, raw_room, refs, live))
+}
+
+pub fn prune_orphan_rooms_now(
+  w : World,
+  t : host_runtime::CancelToken,
+  db : sql_db::Db,
+  data : String,
+  now : Int64,
+  lease : (String, () -> Result[Unit, String]) -> Result[Bool, String],
+) -> Result[Array[String], String] {
+  let (root, real_sessions) = match validated_sessions_root(data)? {
+    Some(pair) => pair
+    None => return Ok([])
+  }
+  if handover_in(w, root) { return Ok([]) }
+  let raw_sessions = data + "/sessions"
+
+  let (room_refs, live_paths) = match collect_live_room_refs(db) {
+    Ok(v) => v
+    Err(_) => return Ok([])
+  }
+
+  let gone : Array[String] = []
+  let min_age = 86400000L
+  for connect in fs_list_dir(w, real_sessions) {
+    if gone.length() >= 32 { break }
+    if !safe_entry_name(connect) || connect.starts_with(".") { continue }
+    let connect_path = real_sessions + "/" + connect
+    if stat(connect_path).kind != 1 || real(connect_path) != Some(connect_path) || !within(connect_path, real_sessions) { continue }
+    for room in fs_list_dir(w, connect_path) {
+      if gone.length() >= 32 { break }
+      if host_runtime::cancelled(t) { return Err("orphan rooms cancelled") }
+      if !safe_entry_name(room) || room.starts_with(".") { continue }
+      let room_path = connect_path + "/" + room
+      let raw_room = raw_sessions + "/" + connect + "/" + room
+      let room_st = stat(room_path)
+      if room_st.kind != 1 || real(room_path) != Some(room_path) || !within(room_path, connect_path) { continue }
+      let ws_st = stat(room_path + "/workspace")
+      let mtime = if ws_st.kind > 0 && ws_st.mtime > room_st.mtime { ws_st.mtime } else { room_st.mtime }
+      if now - mtime < min_age { continue }
+      if room_is_referenced(room_path, raw_room, room_refs, live_paths) { continue }
+      match lease(room_path, fn() -> Result[Unit, String] {
+        if handover_in(w, root) { return Ok(()) }
+        if stat(room_path).kind != 1 || real(room_path) != Some(room_path) || !within(room_path, connect_path) { return Ok(()) }
+        if !confirm_orphan_unreferenced(db, room_path, raw_room)? { return Ok(()) }
+        let wts = collect_worktrees_for_room(w, root, [room_path, raw_room])
+        match remove_tree_under_root_cancellable(w, t, root, room_path, 60000) {
+          Ok(_) => {
+            for admin in wts {
+              if stat(admin + "/locked").kind == 0 {
+                let _ = remove_tree_under_root_cancellable(w, t, root, admin, 15000)
+              }
+            }
+            gone.push(connect + "/" + room)
+            Ok(())
+          }
+          Err(e) => Err(e)
+        }
+      }) {
+        Ok(_) => ()
+        Err(e) => {
+          if host_runtime::cancelled(t) { return Err("orphan rooms cancelled") }
+          io_eprintln(w, "orphan room prune for " + room_path + ": " + e)
+        }
+      }
+    }
+  }
+  Ok(gone)
+}
+
+fn walk_codex_files(w : World, dir : String, depth : Int, out : Array[(String, String, Int64)]) -> Unit {
+  if depth > 6 { return }
+  if stat(dir).kind != 1 { return }
+  for name in fs_list_dir(w, dir) {
+    if name.starts_with(".") { continue }
+    let p = dir + "/" + name
+    let st = stat(p)
+    if st.kind == 2 {
+      match codex_uuid_id(name) {
+        Some(id) => out.push((p, id, st.mtime))
+        None => ()
+      }
+    } else if st.kind == 1 {
+      walk_codex_files(w, p, depth + 1, out)
+    }
+  }
+}
+
+pub fn relieve_orphan_transcripts_now(w : World, t : host_runtime::CancelToken, db : sql_db::Db, data : String, now : Int64, low_bytes : Int64, full : Bool) -> Result[Array[String], String] {
+  if !full {
+    match disk_space(data) {
+      Some((free, _)) if free >= low_bytes => return Ok([])
+      _ => ()
+    }
+  }
+  let real_data = match real(data) { Some(p) => p; None => return Ok([]) }
+  let min_age = 7L * 86400000L
+  let claude_roots : Array[String] = []
+  let codex_roots : Array[String] = []
+
+  let tx_claude = real_data + "/transcripts/claude"
+  if stat(tx_claude).kind == 1 { claude_roots.push(tx_claude) }
+  let tx_codex = real_data + "/transcripts/codex"
+  if stat(tx_codex).kind == 1 { codex_roots.push(tx_codex) }
+
+  let homes_dir = real_data + "/homes"
+  if stat(homes_dir).kind == 1 {
+    for hname in fs_list_dir(w, homes_dir) {
+      if hname.starts_with(".") { continue }
+      let hp = homes_dir + "/" + hname
+      if stat(hp).kind != 1 { continue }
+      match real(hp) {
+        Some(rh) if within(rh, real_data) => {
+          if stat(rh + "/projects").kind == 1 { claude_roots.push(rh + "/projects") }
+          if stat(rh + "/sessions").kind == 1 { codex_roots.push(rh + "/sessions") }
+        }
+        _ => ()
+      }
+    }
+  }
+
+  let safe_inside = fn(p : String) -> Bool {
+    let st = stat(p)
+    if st.kind <= 0 || st.kind == 3 { return false }
+    match real(p) { Some(r) => within(r, real_data) && r != real_data; None => false }
+  }
+  let rel_of = fn(p : String) -> String {
+    if p.starts_with(real_data + "/") { p.slice(real_data.length() + 1, p.length()) } else { p }
+  }
+
+  let gone : Array[String] = []
+  let limit = if full { 1000000 } else { 64 }
+
+  for root in claude_roots {
+    if gone.length() >= limit { break }
+    for proj in fs_list_dir(w, root) {
+      if gone.length() >= limit { break }
+      if proj.starts_with(".") { continue }
+      let proj_path = root + "/" + proj
+      if stat(proj_path).kind != 1 { continue }
+      let files : Array[(String, String, Int64)] = []
+      let uuid_dirs : Array[(String, String)] = []
+      let main_present : Map[String, Bool] = Map::new()
+      for entry in fs_list_dir(w, proj_path) {
+        let p = proj_path + "/" + entry
+        let st = stat(p)
+        if st.kind == 2 {
+          match claude_uuid_id(entry) {
+            Some(id) => { main_present.set(id, true); files.push((p, id, st.mtime)) }
+            None => ()
+          }
+        } else if st.kind == 1 && is_uuid(entry) {
+          uuid_dirs.push((p, entry))
+        }
+      }
+      for item in files {
+        if gone.length() >= limit || host_runtime::cancelled(t) { break }
+        if !full { match disk_space(data) { Some((free, _)) if free >= low_bytes => break; _ => () } }
+        let (path, id, mtime) = item
+        if now - mtime < min_age { continue }
+        match transcript_referenced(db, "claude", id) {
+          Ok(true) => continue
+          Ok(false) => ()
+          Err(_) => return Ok(gone)
+        }
+        if !safe_inside(path) { continue }
+        if fs_remove(w, path) {
+          gone.push(rel_of(path))
+          let comp = proj_path + "/" + id
+          if safe_inside(comp) {
+            match dir_newest_mtime(w, comp, 0) {
+              Some(newest) if now - newest >= min_age => {
+                let _ = remove_tree_under_root_cancellable(w, t, real_data, comp, 60000)
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      for d in uuid_dirs {
+        if gone.length() >= limit || host_runtime::cancelled(t) { break }
+        if !full { match disk_space(data) { Some((free, _)) if free >= low_bytes => break; _ => () } }
+        let (path, id) = d
+        if main_present.contains(id) { continue }
+        match transcript_referenced(db, "claude", id) {
+          Ok(true) => continue
+          Ok(false) => ()
+          Err(_) => return Ok(gone)
+        }
+        if !safe_inside(path) { continue }
+        match dir_newest_mtime(w, path, 0) {
+          Some(newest) if now - newest >= min_age => {
+            if remove_tree_under_root_cancellable(w, t, real_data, path, 60000).is_ok() {
+              gone.push(rel_of(path))
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+
+  for root in codex_roots {
+    if gone.length() >= limit { break }
+    let files : Array[(String, String, Int64)] = []
+    walk_codex_files(w, root, 0, files)
+    for item in files {
+      if gone.length() >= limit || host_runtime::cancelled(t) { break }
+      if !full { match disk_space(data) { Some((free, _)) if free >= low_bytes => break; _ => () } }
+      let (path, id, mtime) = item
+      if now - mtime < min_age { continue }
+      match transcript_referenced(db, "codex", id) {
+        Ok(true) => continue
+        Ok(false) => ()
+        Err(_) => return Ok(gone)
+      }
+      if !safe_inside(path) { continue }
+      if fs_remove(w, path) { gone.push(rel_of(path)) }
+    }
+  }
+
+  Ok(gone)
+}
+
+fn keep_newest_files(w : World, dir : String, prefix : String, kept : Int) -> Unit {
+  if stat(dir).kind != 1 { return }
+  let dated : Array[(String, Int64)] = []
+  for name in fs_list_dir(w, dir) {
+    if !name.starts_with(prefix) { continue }
+    let st = stat(dir + "/" + name)
+    if st.kind > 0 { dated.push((name, st.mtime)) }
+  }
+  // Sort newest first
+  for i in 1..<dated.length() {
+    let cur = dated[i]
+    let mut j = i - 1
+    while j >= 0 && dated[j].1 < cur.1 {
+      dated[j + 1] = dated[j]
+      j -= 1
+    }
+    dated[j + 1] = cur
+  }
+  for i in kept..<dated.length() {
+    let p = dir + "/" + dated[i].0
+    let _ = fs_remove(w, p)
+  }
+}
+
+fn remove_stale_entries(w : World, t : host_runtime::CancelToken, data : String, dir : String, prefix : String, max_age : Int64, now : Int64) -> Unit {
+  if stat(dir).kind != 1 { return }
+  let real_data = real(data).unwrap_or(data)
+  for name in fs_list_dir(w, dir) {
+    if !name.starts_with(prefix) { continue }
+    let p = dir + "/" + name
+    let st = stat(p)
+    if st.kind <= 0 || now - st.mtime < max_age { continue }
+    if st.kind == 1 {
+      let rm_root = if p.starts_with(real_data + "/") { real_data } else { data }
+      let _ = remove_tree_under_root_cancellable(w, t, rm_root, p, 15000)
+    } else {
+      let _ = fs_remove(w, p)
+    }
+  }
+}
+
+fn clean_orphan_marks(w : World, dir : String) -> Unit {
+  if stat(dir).kind != 1 { return }
+  for name in fs_list_dir(w, dir) {
+    if !name.ends_with(".json") { continue }
+    let file = dir + "/" + name
+    let target = match fs_read(w, file) {
+      Ok(text) => match base_codec::json_parse(text) {
+        Ok(j) => match base_codec::json_get(j, "state") {
+          Some(st) => station_common::json_str_field(st, "path")
+          None => None
+        }
+        _ => None
+      }
+      Err(_) => None
+    }
+    let alive = match target {
+      Some(tp) if tp != "" => stat(tp).kind > 0 || stat(tp + ".zst").kind > 0
+      _ => false
+    }
+    if !alive { let _ = fs_remove(w, file) }
+  }
+}
+
+fn safe_entry_name(name : String) -> Bool {
+  name != "" && name != "." && name != ".." && !name.contains("/") && !name.contains("\x00")
+}
+
+fn clean_gone_board_files(w : World, t : host_runtime::CancelToken, data : String, dir : String, max_age : Int64, now : Int64) -> Unit {
+  if stat(dir).kind != 1 { return }
+  let real_data = real(data).unwrap_or(data)
+  let root = match real(dir) { Some(r) => r; None => return }
+  if !within(root, real_data) { return }
+  for person in fs_list_dir(w, root) {
+    if !safe_entry_name(person) { continue }
+    let pdir = root + "/" + person
+    // Step-by-step lstat + realpath check: refuse symlinked person/.gone/draft dirs.
+    if stat(pdir).kind != 1 || real(pdir) != Some(pdir) || !within(pdir, root) { continue }
+    let aside = pdir + "/.gone"
+    if stat(aside).kind != 1 || real(aside) != Some(aside) || !within(aside, pdir) { continue }
+    for draft in fs_list_dir(w, aside) {
+      if !safe_entry_name(draft) { continue }
+      let ddir = aside + "/" + draft
+      if stat(ddir).kind != 1 || real(ddir) != Some(ddir) || !within(ddir, aside) { continue }
+      let files = fs_list_dir(w, ddir)
+      let mut left = files.length()
+      for f in files {
+        if !safe_entry_name(f) { continue }
+        let fp = ddir + "/" + f
+        let st = stat(fp)
+        if st.kind <= 0 || now - st.mtime < max_age { continue }
+        let removed = if st.kind == 1 {
+          if real(fp) == Some(fp) && within(fp, ddir) {
+            remove_tree_under_root_cancellable(w, t, real_data, fp, 15000).is_ok()
+          } else {
+            false
+          }
+        } else {
+          // Regular file (kind 2) or symlink itself (kind 3): unlink without following.
+          fs_remove(w, fp)
+        }
+        if removed { left -= 1 }
+      }
+      if left <= 0 { let _ = rmdir(ddir.as_cstr()) }
+    }
+  }
+}
+
+pub fn run_upkeep_pass(w : World, t : host_runtime::CancelToken, data : String, now : Int64, lock : Mutex[Int]) -> Result[base_codec::Json, String] {
+  let wts = prune_repo_worktrees_all(w, t, data)?
+  let _ = lock.lock()
+  let fields = state_fields(w, data)
+  lock.unlock()
+  let state = base_codec::json_obj(fields?)
+  let last_branches = station_common::json_int64_field(state, "lastRepoBranchesAt").unwrap_or(-86400000L)
+  if now - last_branches >= 86400000L {
+    let _ = prune_repo_branches_all(w, t, data, now)?
+    let _ = lock.lock()
+    let saved = save_field(w, data, "lastRepoBranchesAt", base_codec::json_int64(now))
+    lock.unlock()
+    saved?
+  }
+  let _ = prune_expired_repo_bundles(w, data, now)
+  keep_newest_files(w, data, "config.json.bak-", 3)
+  remove_stale_entries(w, t, data, data + "/node", ".part-", 86400000L, now)
+  clean_orphan_marks(w, data + "/transcript-marks")
+  clean_gone_board_files(w, t, data, data + "/board-files", 86400000L, now)
+  let (free, total) = disk_space(data).unwrap_or((0L, 0L))
+  Ok(base_codec::json_obj([
+    ("free", base_codec::json_int64(free)),
+    ("total", base_codec::json_int64(total)),
+    ("prunedWorktrees", base_codec::json_int(wts.length())),
+  ]))
+}
+
+pub fn relieve_disk_status(data : String) -> base_codec::Json {
+  let (free, total) = disk_space(data).unwrap_or((0L, 0L))
+  let gib = 1073741824L
+  let tenth = total / 10L
+  let low = if tenth < 20L * gib { tenth } else { 20L * gib }
+  let soft = if tenth > 30L * gib { tenth } else { 30L * gib }
+  let tier = if free < low { "low" } else if free < soft { "soft" } else { "ok" }
+  base_codec::json_obj([
+    ("free", base_codec::json_int64(free)),
+    ("total", base_codec::json_int64(total)),
+    ("tier", base_codec::json_str(tier)),
+  ])
+}

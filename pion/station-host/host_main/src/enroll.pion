@@ -1,0 +1,110 @@
+import "host_native"
+import "host_mesh"
+import "json"
+import "station_cloud"
+import "station_rules_bridge"
+
+extern "C" fn host_cli_http(url : Ptr, bearer : Ptr, body : Ptr, len : Ptr, status : Ptr) -> Ptr
+
+fn post_cloud(url : String, body : String) -> Result[(Int,String),String] {
+  let info = ptr_alloc(8L)
+  let answer = host_cli_http(url.as_cstr(),"".as_cstr(),body.as_cstr(),info,ptr_offset(info,4L))
+  if ptr_is_null(answer) { ptr_free(info); return Err("cannot reach the enrollment service") }
+  let text = bytes_from_ptr(answer,ptr_read_i32(info,0L)).to_string()
+  let status = ptr_read_i32(info,4L)
+  ptr_free(info)
+  ptr_free(answer)
+  Ok((status,text))
+}
+
+fn enroll(w : World,args : Array[String],data : String) -> Result[String,String] {
+  let pos : Array[String] = []
+  let mut i = 2
+  while i<args.length() {
+    let a = args[i]
+    if a=="--provider" || a=="--lock" || a=="--rig" || a=="--data" || a=="--data-dir" || a=="--app" {
+      if i+1>=args.length() { return Err(a+" requires a value") }
+      i+=2
+      continue
+    }
+    if !a.starts_with("--") { pos.push(a) } else if a!="--stay" && a!="--join" && a!="--json" { return Err("unknown enrollment option") }
+    i+=1
+  }
+  if pos.length()!=2 || pos[1]=="" { return Err("usage: enroll ORIGIN TOKEN [--join | --stay]") }
+  let mut origin = pos[0]
+  while origin.ends_with("/") { origin=origin.slice(0,origin.length()-1) }
+  if !(origin.starts_with("https://") || origin.starts_with("http://")) { return Err("expected an HTTP or HTTPS origin") }
+  let lock = opt(args,"--lock")
+  let rig = opt(args,"--rig")
+  for h in [lock,rig] { match h { Some(value) if !host_mesh::is_lower_hex64(value) => return Err("expected a 64-character lowercase hex lock hash"); _ => () } }
+  let provider = opt(args,"--provider").unwrap_or("stillfail")
+  if provider!="comma" && provider!="stillfail" { return Err("unknown control plane provider") }
+  let key = station_cloud::StationKey::from_seed(seed(w,data+"/mesh")?)?
+  let fs = host_native::cloud_files(w)
+  let state = station_cloud::read_state(data,fs)?
+  let active = match state { Some(s) => s.workspace!="" && s.removed_at.is_none(); None => false }
+  let stay = args.contains("--stay") && !args.contains("--join") && active
+  let join = args.contains("--join") || stay
+  let ver = version(w,args)
+  let now = clock_now_ms(w)/1000L
+  let (ws,label,name,owner) = if join {
+    match state { Some(s) if !stay && s.origin!=origin => return Err("station joins only at "+s.origin); _ => () }
+    let j = station_cloud::join_workspace(data,fs,key,pos[1],ver,now,post_cloud,lock_hash=lock,at_machine=true,rig_person_hash=rig)?
+    (j.workspace,j.workspace_name,j.name,j.owner)
+  } else {
+    match state { Some(s) if active && s.rig.is_some()!=rig.is_some() => return Err("remove the station from its workspace before changing its mode"); _ => () }
+    let s = initial_enroll(data,fs,key,origin,pos[1],provider,lock,rig,ver,now)?
+    (s.workspace,s.workspace_name,s.name,match s.rig { Some(r) => Some(if r.owner_email!="" { r.owner_email } else { r.owner }); None => None })
+  }
+  let fields = [json::field("workspace",json::JsonValue::JStr(ws)),json::field("workspaceName",json::JsonValue::JStr(label)),json::field("name",json::JsonValue::JStr(name)),json::field("station",json::JsonValue::JStr(key.id)),json::field("joined",json::JsonValue::JBool(join))]
+  match owner { Some(o) => fields.push(json::field("owner",json::JsonValue::JStr(o))); None => () }
+  let mut said = name+" joined "+label+" ("+key.id.slice(0,12)+")"
+  if lock.is_some() {
+    let code = station_rules_bridge::short_code(key.id)
+    fields.push(json::field("code",json::JsonValue::JStr(code)))
+    said = said+"\nConfirm station code "+code
+  }
+  Ok(if args.contains("--json") { json::stringify(obj(fields)) } else { said })
+}
+
+fn initial_enroll(data : String,fs : station_cloud::CloudFs,key : station_cloud::StationKey,origin : String,token : String,provider : String,lock : Option[String],rig : Option[String],ver : String,now : Int64) -> Result[station_cloud::CloudState,String] {
+  let plane = station_cloud::spec_of(station_cloud::provider_of(provider))
+  let mut answer = obj([])
+  for prefix in plane.enroll_prefixes {
+    let sig = station_cloud::enroll_token_signature(prefix,origin,token,key.id,key)?
+    let fields = [json::field("token",json::JsonValue::JStr(token)),json::field("station",json::JsonValue::JStr(key.id)),json::field("signature",json::JsonValue::JStr(sig)),json::field("version",json::JsonValue::JStr(ver)),json::field("locks",json::JsonValue::JBool(true))]
+    if rig.is_some() { fields.push(json::field("rig",json::JsonValue::JBool(true))) }
+    let (status,raw) = post_cloud(origin+plane.enroll_path,json::stringify(obj(fields)))?
+    if status==401 && string_field(json::parse(raw).unwrap_or(obj([])),"error")=="invalid_signature" { continue }
+    if status<200 || status>=300 { return Err("enrollment service answered "+status.to_string()) }
+    answer=json::parse(raw)?
+    break
+  }
+  if string_field(answer,"workspace")=="" { return Err("enrollment service did not return a workspace") }
+  let fields = [json::field("origin",json::JsonValue::JStr(origin)),json::field("station",json::JsonValue::JStr(key.id))]
+  for k in ["workspace","workspace_name","name","relay_urls","relay_entries","relay_entry_targets","grant_keys"] { fields.push(json::field(k,field_value(answer,k))) }
+  let mut relay=string_field(answer,"relay_url")
+  if relay=="" && provider=="comma" {
+    match field_value(answer,"relay_urls") { JArr(urls) if urls.length()>0 => match urls[0] { JStr(url) => relay=url; _ => () }; _ => () }
+  }
+  fields.push(json::field("relay_url",json::JsonValue::JStr(relay)))
+  if provider=="comma" {
+    fields.push(json::field("provider",json::JsonValue::JStr(provider)))
+    fields.push(json::field("gateway_keys",field_value(answer,"gateway_keys")))
+  }
+  match rig {
+    Some(hash) => {
+      let r = field_value(answer,"rig")
+      if string_field(r,"owner")=="" { return Err("control plane did not return a rig owner") }
+      fields.push(json::field("rig",replace_field(r,"person",json::JsonValue::JStr(hash))))
+    }
+    None => ()
+  }
+  let s=station_cloud::parse_cloud_state(json::stringify(obj(fields)))?
+  let pending=station_cloud::pending_lock_path(data)
+  match lock { Some(h) => (fs.write_private_text)(pending,json::stringify(obj([json::field("hash",json::JsonValue::JStr(h))])))?; None => () }
+  station_cloud::write_state(data,s,fs)?
+  if (fs.exists)(station_cloud::lock_path(data)) && !station_cloud::reset_lock(data,fs,now) { return Err("cannot set aside the previous workspace lock") }
+  if lock.is_none() { (fs.remove_file)(pending)? }
+  Ok(s)
+}

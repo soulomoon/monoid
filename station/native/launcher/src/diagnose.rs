@@ -71,10 +71,10 @@ pub fn parse_linux_status(text: &str) -> (Option<u64>, Option<u64>) {
             if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
                 rss_bytes = Some(kb.saturating_mul(1024));
             }
-        } else if let Some(rest) = line.strip_prefix("Threads:") {
-            if let Some(count) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                threads = Some(count);
-            }
+        } else if let Some(rest) = line.strip_prefix("Threads:")
+            && let Some(count) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+        {
+            threads = Some(count);
         }
     }
     (rss_bytes, threads)
@@ -89,10 +89,10 @@ pub fn parse_linux_stack(text: &str) -> Option<String> {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("[<") {
-            if let Some(end) = rest.find(">]") {
-                line = rest[end + 2..].trim_start();
-            }
+        if let Some(rest) = line.strip_prefix("[<")
+            && let Some(end) = rest.find(">]")
+        {
+            line = rest[end + 2..].trim_start();
         }
         let Some(sym) = line.split_whitespace().next() else { continue };
         if sym.is_empty() {
@@ -127,10 +127,10 @@ pub fn parse_macos_ps(text: &str) -> MacosPs {
         return out;
     };
     let mut parts = line.split_whitespace();
-    if let Some(state) = parts.next() {
-        if !state.is_empty() {
-            out.proc_state = Some(truncate_utf8(state, 16).to_string());
-        }
+    if let Some(state) = parts.next()
+        && !state.is_empty()
+    {
+        out.proc_state = Some(truncate_utf8(state, 16).to_string());
     }
     if let Some(cpu) = parts.next().and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
         out.pcpu = Some(cpu);
@@ -355,10 +355,10 @@ pub fn collect(pid: i32) -> Map<String, Value> {
         return out;
     }
     let base = format!("/proc/{pid}");
-    if let Ok(stat) = std::fs::read_to_string(format!("{base}/stat")) {
-        if let Some(state) = parse_linux_stat(&stat) {
-            out.insert("procState".into(), state.into());
-        }
+    if let Ok(stat) = std::fs::read_to_string(format!("{base}/stat"))
+        && let Some(state) = parse_linux_stat(&stat)
+    {
+        out.insert("procState".into(), state.into());
     }
     if let Ok(wchan) = std::fs::read_to_string(format!("{base}/wchan")) {
         let wchan = wchan.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -378,10 +378,10 @@ pub fn collect(pid: i32) -> Map<String, Value> {
     if let Ok(entries) = std::fs::read_dir(format!("{base}/fd")) {
         out.insert("openFds".into(), (entries.count() as u64).into());
     }
-    if let Ok(stack) = std::fs::read_to_string(format!("{base}/stack")) {
-        if let Some(kernel_stack) = parse_linux_stack(&stack) {
-            out.insert("kernelStack".into(), kernel_stack.into());
-        }
+    if let Ok(stack) = std::fs::read_to_string(format!("{base}/stack"))
+        && let Some(kernel_stack) = parse_linux_stack(&stack)
+    {
+        out.insert("kernelStack".into(), kernel_stack.into());
     }
     out
 }
@@ -464,10 +464,10 @@ pub fn collect(pid: i32) -> Map<String, Value> {
         // `-file /dev/stdout` avoids macOS `sample` writing a full-path `.sample.txt` report to `/tmp`.
         let mut sample_cmd = Command::new("/usr/bin/sample");
         sample_cmd.args([&pid_arg, "1", "-mayDie", "-file", "/dev/stdout"]);
-        if let Some(sample_text) = run_bounded(sample_cmd, remaining) {
-            if let Some(stack) = parse_macos_sample_main_stack(&sample_text) {
-                out.insert("mainStack".into(), stack.into());
-            }
+        if let Some(sample_text) = run_bounded(sample_cmd, remaining)
+            && let Some(stack) = parse_macos_sample_main_stack(&sample_text)
+        {
+            out.insert("mainStack".into(), stack.into());
         }
     }
 

@@ -100,6 +100,29 @@ test("a Command Code key is tried at its chat completions, its model list answer
   await cc.close();
 });
 
+test("an OpenRouter key is read at /key, its model list answering any key", async (t) => {
+  const asked: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: { headers?: Record<string, string> }) => {
+    asked.push(url);
+    if (url === "https://openrouter.ai/api/v1/models") return new Response(JSON.stringify({ data: [{ id: "google/gemini-4-neon" }] }), { status: 200 });
+    if (url === "https://openrouter.ai/api/v1/key") {
+      if (init.headers?.authorization === "Bearer down") return new Response("{}", { status: 502 });
+      return init.headers?.authorization === "Bearer good"
+        ? new Response(JSON.stringify({ data: { label: "k" } }), { status: 200 })
+        : new Response(JSON.stringify({ error: { message: "User not found.", code: 401 } }), { status: 401 });
+    }
+    return new Response("{}", { status: 404 });
+  });
+  const via = { provider: "openrouter" };
+  const bad = await checkProfile({ ...base, kind: "api-provider", key: "revoked", via });
+  assert.deepEqual([bad.state, bad.detail], ["failed", "OpenRouter 拒绝了这个 key（401）"]);
+  assert.ok(!asked.includes("https://openrouter.ai/api/v1/models"), "the list not read for a refused key");
+  const good = await checkProfile({ ...base, kind: "api-provider", key: "good", via });
+  assert.deepEqual([good.state, good.models], ["ok", ["google/gemini-4-neon"]]);
+  const down = await checkProfile({ ...base, kind: "api-provider", key: "down", via });
+  assert.deepEqual([down.state, down.models], ["unknown", null], "a /key that does not answer is unchecked, never ok by the public list");
+});
+
 test("a subscription is checked by its runtime's own status command, in the profile's home", async () => {
   const m = machine({
     claude: `${sameAs("CLAUDE_CONFIG_DIR", "profile")} || exit 3; echo '{"loggedIn":true,"email":"a@x.com","subscriptionType":"max"}'`,
@@ -185,7 +208,7 @@ test("a Claude login kept but no longer renewable is one to sign in again; one n
   renewal = 503;
   assert.equal((await checked())[0], "ok");
   // The machine's login, the same.
-  const machineCheck = await checkProfile({ ...base, kind: "subscription", home, env: m.env, machine: true, machineToken: () => Promise.reject(new RenewRefused(401, "over")), urls });
+  const machineCheck = await checkProfile({ ...base, kind: "subscription", home, env: m.env, machine: true, machineToken: () => Promise.reject(new RenewRefused(401, undefined, undefined, "over")), urls });
   assert.deepEqual([machineCheck.state, machineCheck.detail], ["login", "over"]);
   await p.close();
 });

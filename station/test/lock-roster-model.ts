@@ -74,7 +74,7 @@ export const personDevice = (s: { base: Key; signer: Key; name: string }) => ({ 
 export type PDev = { key: string; id: string; label: string; sign_key?: string };
 export type PersonState = { sub: string; seq: number; devices: Map<string, PDev> };
 
-/// Why an entry does not follow a person log's state `ps` (the product's words where person.mbt has them), or null.
+/// Why an entry does not follow a person log's state `ps` (the product's words where stillfail-pion has them), or null.
 /// `genesis`, `device`, `device.remove` as `fold_person`; the `ws.*` kinds the model's: signed by a device on it, the
 /// body's shape.
 function refusal(ps: PersonState, e: Entry, h: string): string | null {

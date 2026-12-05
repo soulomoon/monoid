@@ -131,3 +131,87 @@ test("what was asked written of the grants' servers is not done before the disk 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("GrantServers.ensure does not cache null when adb is missing and starts on the same grant once adb appears", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "adb-servers-missing-"));
+  const adb = fakeAdb(dir);
+  const started: Server[] = [];
+  try {
+    // Sync null -> valid adb
+    let syncBin: string | null = null;
+    const syncServers = new GrantServers(() => syncBin);
+    assert.equal(await syncServers.ensure("g1"), null);
+    assert.deepEqual(syncServers.ids(), [], "missing adb must not poison the grant server map");
+
+    syncBin = adb;
+    const s1 = await syncServers.ensure("g1");
+    assert.ok(s1 !== null, "same grant id starts once adb is available");
+    started.push(s1);
+    assert.deepEqual(syncServers.ids(), ["g1"]);
+    const gone1 = new Promise((resolve) => s1.child.once("exit", resolve));
+    await syncServers.close();
+    await gone1;
+
+    // Async null -> valid adb
+    let asyncBin: string | null = null;
+    const asyncServers = new GrantServers(async () => asyncBin);
+    assert.equal(await asyncServers.ensure("g2"), null);
+    assert.deepEqual(asyncServers.ids(), [], "async null must be evicted from the grant server map");
+
+    asyncBin = adb;
+    const s2 = await asyncServers.ensure("g2");
+    assert.ok(s2 !== null, "same grant id starts after async null resolves");
+    started.push(s2);
+    assert.deepEqual(asyncServers.ids(), ["g2"]);
+    const gone2 = new Promise((resolve) => s2.child.once("exit", resolve));
+    await asyncServers.close();
+    await gone2;
+  } finally {
+    for (const s of started) s.child.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GrantServers.ensure evicts a rejected start promise and retries cleanly on the same grant", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "adb-servers-reject-"));
+  const adb = fakeAdb(dir);
+  const started: Server[] = [];
+  let fail = true;
+  const servers = new GrantServers(async () => {
+    if (fail) throw new Error("lookup boom");
+    return adb;
+  });
+  try {
+    await assert.rejects(() => servers.ensure("g1"), /lookup boom/);
+    assert.deepEqual(servers.ids(), [], "rejected start promise must not stay cached");
+
+    fail = false;
+    const s = await servers.ensure("g1");
+    assert.ok(s !== null, "same grant id starts after a rejected attempt");
+    started.push(s);
+    const gone = new Promise((resolve) => s.child.once("exit", resolve));
+    await servers.close();
+    await gone;
+
+    // Synchronous throw from adb getter rejects asynchronously without caching a failure.
+    let syncFail = true;
+    const syncServers = new GrantServers(() => {
+      if (syncFail) throw new Error("sync lookup boom");
+      return adb;
+    });
+    const pending = syncServers.ensure("g2");
+    await assert.rejects(() => pending, /sync lookup boom/);
+    assert.deepEqual(syncServers.ids(), [], "sync throw must not stay cached");
+
+    syncFail = false;
+    const s2 = await syncServers.ensure("g2");
+    assert.ok(s2 !== null, "same grant id starts after a sync throw");
+    started.push(s2);
+    const gone2 = new Promise((resolve) => s2.child.once("exit", resolve));
+    await syncServers.close();
+    await gone2;
+  } finally {
+    for (const s of started) s.child.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

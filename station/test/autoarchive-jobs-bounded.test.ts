@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { autoArchive, startAutoArchiveTimer } from "../src/sessions/lifecycle.ts";
+import { AUTO_ARCHIVE_CONTINUE_MS, AUTO_ARCHIVE_PER_PASS, autoArchive, startAutoArchiveTimer } from "../src/sessions/lifecycle.ts";
 import { installSessionUpJobs, sessionUpJobsReady, sessionUpJobsStep } from "./reference/backfill/session-up-jobs.ts";
 import { Store } from "../src/store/store.ts";
-import { Rig } from "./hub-fakes.ts";
+import { Rig, testClock } from "./hub-fakes.ts";
 
 function job(store: Store, id: string, session: string, state: "running" | "exited", port: number | null) {
   store.insertJob({ id, sessionKey: session, name: id, command: "true", cwd: "/", port, token: id,
@@ -188,4 +188,45 @@ test("the archive timer shares old-job preparation and checks finished sessions 
     stop();
     assert.equal(signal?.aborted, true);
   } finally { stop(); ready.resolve(); await r.close(); }
+});
+
+test("startAutoArchiveTimer paces large backlogs across passes and returns to the normal schedule once drained", async () => {
+  const tc = testClock();
+  await tc.adjust(10 * 86_400_000);
+  const r = new Rig({ clock: tc.clock });
+  r.config.autoArchiveMs = 86_400_000;
+  r.config.autoArchiveKeep = 0;
+  let timer: { ms: number; run: () => void } | null = null;
+  const time = { after(ms: number, run: () => void) {
+    const next = { ms, run }; timer = next;
+    return () => { if (timer === next) timer = null; };
+  } };
+  const currentTimer = () => timer;
+  const fire = (ms: number) => { const task = timer; assert.ok(task); assert.equal(task.ms, ms); timer = null; task.run(); };
+  let stop = () => {};
+  try {
+    const total = AUTO_ARCHIVE_PER_PASS + 3;
+    const keys = Array.from({ length: total }, (_, i) => `idle-${i}`);
+    for (const k of keys) session(r.store, k);
+    makeOld(r.store);
+    installSessionUpJobs(r.store.db);
+    for (const k of keys) while (!sessionUpJobsReady(r.store.db, k)) sessionUpJobsStep(r.store.db, k, 1);
+
+    stop = startAutoArchiveTimer(r.hub, time, {
+      prepareSaid: async () => {},
+      prepareSessionBindings: async () => {},
+      prepareSessionUpJobs: async () => {},
+    });
+
+    // Pass 1 archives only AUTO_ARCHIVE_PER_PASS sessions and schedules continuation in AUTO_ARCHIVE_CONTINUE_MS.
+    fire(60_000);
+    const afterFirst = keys.filter((k) => r.store.getSession(k)?.archivedAt !== null).length;
+    assert.equal(afterFirst, AUTO_ARCHIVE_PER_PASS);
+
+    // Pass 2 drains the remaining 3 sessions and returns to the regular 600s schedule.
+    fire(AUTO_ARCHIVE_CONTINUE_MS);
+    const afterSecond = keys.filter((k) => r.store.getSession(k)?.archivedAt !== null).length;
+    assert.equal(afterSecond, total);
+    assert.equal(currentTimer()?.ms, 600_000);
+  } finally { stop(); await r.close(); }
 });

@@ -341,7 +341,8 @@ test("an unreadable old request cannot stop another workspace's page", async () 
   put.run("w", "mine", JSON.stringify({ vault: PLAIN, owner: "alice@x.com", at: 1, item: "mine" }));
   const index = new UseIndex(db);
   try {
-    await assert.rejects(index.read("bad", PLAIN, "alice@x.com", 1), /malformed JSON/);
+    // (a body that is not JSON is never indexed: builders_vault and the triggers keep to json_valid)
+    assert.deepEqual(await index.read("bad", PLAIN, "alice@x.com", 1), []);
     const bodies = await index.read("w", PLAIN, "alice@x.com", 1);
     assert.equal((JSON.parse(bodies[0]!) as { item: string }).item, "mine");
   } finally {

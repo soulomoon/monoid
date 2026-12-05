@@ -245,7 +245,7 @@ test("tx rollback leaks zero StoreChange notifications, leftAt blocks propose, r
     // 2. Propose & resolve writes proposal_outcomes without mutating entries, and handover carries proposal_outcomes cleanly!
     const prop = JSON.parse(await r.call(session, "project_manage", { action: "propose", args: { name: "new-p", note: "n1" } }));
     r.store.resolveProposal(thread.id, prop.n, { action: "accept", name: "new-p", resolvedBy: "ada@example.com" });
-    // Before markProposalInfoSynced (info_synced = 0), both TS store and MoonBit reader still surface status: "pending"!
+    // Before markProposalInfoSynced (info_synced = 0), both TS store and the reader still surface status: "pending"!
     assert.equal(r.store.entriesBetween(thread.id, prop.n, prop.n)[0]?.proposal?.status, "pending");
     const unsyncedReaders = new Readers(r.dir, 1, undefined, 1);
     try {
@@ -267,14 +267,14 @@ test("tx rollback leaks zero StoreChange notifications, leftAt blocks propose, r
     const destEntry = rDest.store.entriesBetween(destThreadId, prop.n, prop.n)[0]!;
     assert.equal(destEntry.proposal?.status, "accepted");
     assert.equal(destEntry.proposal?.resolvedProject, "new-p");
-    // And MoonBit reader on rDest ALSO overlays proposal_outcomes!
+    // And the reader on rDest ALSO overlays proposal_outcomes!
     const readers = new Readers(rDest.dir, 1, undefined, 1);
     try {
       const mbEntries = JSON.parse(await readers.read("entries", { thread: destThreadId, params: {} }, "en"));
       const mbProp = mbEntries.entries.find((e: any) => e.n === prop.n);
       assert.equal(mbProp?.proposal?.status, "accepted");
       assert.equal(mbProp?.proposal?.resolvedProject, "new-p");
-      // Legacy schema without info_synced column must still read accepted cleanly in MoonBit reader!
+      // Legacy schema without info_synced column must still read accepted cleanly in the reader!
       rDest.store.db.exec("PRAGMA legacy_alter_table = ON; DROP TRIGGER IF EXISTS open_proposals_outcomes_ai; DROP TRIGGER IF EXISTS open_proposals_outcomes_ad; CREATE TABLE proposal_outcomes_old(thread INTEGER NOT NULL, n INTEGER NOT NULL, status TEXT NOT NULL, project TEXT, resolved_by TEXT, resolved_at INTEGER NOT NULL, PRIMARY KEY(thread, n)); INSERT INTO proposal_outcomes_old SELECT thread, n, status, project, resolved_by, resolved_at FROM proposal_outcomes; DROP TABLE proposal_outcomes; ALTER TABLE proposal_outcomes_old RENAME TO proposal_outcomes; PRAGMA legacy_alter_table = OFF;");
       const mbLegacy = JSON.parse(await readers.read("entries", { thread: destThreadId, params: {} }, "en"));
       const mbLegacyProp = mbLegacy.entries.find((e: any) => e.n === prop.n);
@@ -2083,9 +2083,7 @@ test("R7 final polish: open_proposals O(log N) & 0-scan entries, uncertain error
 
     // 1. open_proposals O(log N) lookup with 1,000 unrelated pending proposals + no entries_proposal index in schema
     const schemaTs = await readFile(join(process.cwd(), "src/store/schema.ts"), "utf8");
-    const schemaMbt = await readFile(join(process.cwd(), "mb/src/store_schema/schema.mbt"), "utf8");
     assert.equal(schemaTs.includes("entries_proposal"), false, "schema.ts must not create entries_proposal index on entries");
-    assert.equal(schemaMbt.includes("entries_proposal"), false, "schema.mbt must not create entries_proposal index on entries");
 
     const store = Store.open(join(dir, "open-prop.db"));
     try {
@@ -2471,9 +2469,7 @@ test("R8 P1-1..P1-5: Comma in-flight disconnect, cross-connect dual-bot echo, dr
 
     // 3. Handover dropImport deletes imported proposal_outcomes -> restores open_proposals so findPendingProposal hits & retry sends 0!
     const schemaTs = await readFile(join(process.cwd(), "src/store/schema.ts"), "utf8");
-    const schemaMbt = await readFile(join(process.cwd(), "mb/src/store_schema/schema.mbt"), "utf8");
     assert.ok(schemaTs.includes("open_proposals_outcomes_ad") && schemaTs.includes("open_proposals_sidecar_ad"));
-    assert.ok(schemaMbt.includes("open_proposals_outcomes_ad") && schemaMbt.includes("open_proposals_sidecar_ad"));
 
     const srcS = Store.open(join(dir, "r8-src.db"));
     const dstS = Store.open(join(dir, "r8-dst.db"));

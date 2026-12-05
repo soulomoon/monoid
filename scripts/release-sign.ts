@@ -10,10 +10,11 @@
 //       NODE_DIST: its words say `node` "" and a `nodeSha256` of 64 zeros, which every station from before takes (it
 //       asks for 64 hex digits) and hands its installer, which hands the release to the release's own installer before
 //       any Node, which, finding no NODE_VERSION, fetches none (cloud/src/install.ts).
-//   release-sign.ts file FILE --kind stillfail-desktop-win --build N [--raw RAW]
-//       FILE.sig: the signed words naming FILE (the Windows desktop app's installer) and, given RAW (its raw form:
-//       `FILE --raw RAW`, apps/mbui/windows/setup.c), `raw` {sha256, size}: what a delta to it makes, which the apps'
-//       core takes from these words alone (client/core-ts src/app-release.ts winReleaseWords; scripts/release-deltas.ts)
+//   release-sign.ts file FILE --kind stillfail-desktop-win|stillfail-desktop-mac|stillfail-desktop-linux --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive]
+//       FILE.sig: the signed words naming FILE (or NAME when the published filename differs from the local staging
+//       path), its SHA-256 and size, optional `min_os` / `expires`, and given RAW (or --raw-archive for `.zip` /
+//       `.tar.gz` archives), `raw` {sha256, size}: what a delta to it makes, verified by both client/core-ts
+//       (src/app-release.ts) and pion/updater (stillfail-updater).
 //   release-sign.ts keygen PRIVATE_FILE
 //       a new key: the private one written to PRIVATE_FILE (PEM), the public one (for RELEASE_KEYS) said
 // Without a key: in CI (CI set) an error; elsewhere, with --unsigned-ok, a warning and the feed unsigned (a release for
@@ -28,7 +29,7 @@ import { createReadStream, readFileSync, statSync, writeFileSync } from "node:fs
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGunzip } from "node:zlib";
-import { type Build, type ReleaseIncludedRef, RELEASE_KEYS, keyId, verifySigned } from "../shared/release-signed.ts";
+import { type Build, type ReleaseIncludedRef, type RescueBuild, RELEASE_KEYS, keyId, verifyRescueFeed, verifySigned } from "../shared/release-signed.ts";
 import { storedZip } from "./delta.ts";
 import { writeReleaseIncluded } from "./release-included.ts";
 
@@ -37,13 +38,14 @@ const flag = (name: string) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const positional = args.filter((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1]!.startsWith("--") && args[i - 1] !== "--unsigned-ok"));
+const BOOL_FLAGS = new Set(["--unsigned-ok", "--raw-archive"]);
+const positional = args.filter((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1]!.startsWith("--") && !BOOL_FLAGS.has(args[i - 1]!)));
 const fail = (why: string): never => {
   console.error(`release-sign: ${why}`);
   process.exit(1);
 };
 const usage = (): never => {
-  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | file FILE --kind KIND --build N [--raw RAW] | keygen PRIVATE_FILE");
+  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | rescue OUT --build N --commit SHA PLATFORM=FILE[,BUCKET_PATH]… | file FILE --kind KIND --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive] | keygen PRIVATE_FILE");
   process.exit(2);
 };
 
@@ -81,9 +83,12 @@ async function hashOut(program: string, list: string[]): Promise<string> {
   return hashed.sha256;
 }
 
-/// The Node binary in a Node of scripts/node-dist.sh: bin/node in its tarball; node.exe in nodejs.org's zip.
+/// The Node binary in a Node of scripts/node-dist.sh: bin/node in its tarball; node.exe in nodejs.org's zip (x64's or
+/// ARM64's, node-v<version>-win-<arch>.zip, under the directory of its name).
 const nodeBinarySha = (dist: string, version: string) =>
-  dist.endsWith(".zip") ? hashOut("unzip", ["-p", dist, `node-v${version}-win-x64/node.exe`]) : hashOut("tar", ["-xzOf", dist, "bin/node"]);
+  dist.endsWith(".zip")
+    ? hashOut("unzip", ["-p", dist, `node-v${version}-win-${/-win-arm64\.zip$/.test(dist) ? "arm64" : "x64"}/node.exe`])
+    : hashOut("tar", ["-xzOf", dist, "bin/node"]);
 
 /// What a build with no Node says of its Node binary: 64 hex digits, as stations from before require of every build.
 const NO_NODE = "0".repeat(64);
@@ -159,15 +164,66 @@ switch (positional[0]) {
     console.error(`release-sign: ${out}: ${version}${k ? `, signed by ${keyId(k.raw)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})${included ? ` + ${included.file}` : ""}`);
     break;
   }
+  case "rescue": {
+    const out = positional[1] ?? usage();
+    const n = build();
+    const commit = flag("--commit") ?? usage();
+    const given = positional.slice(2).map((g) => /^([a-z0-9-]+)=([^,]+)(?:,(.+))?$/.exec(g) ?? usage());
+    if (given.length === 0) usage();
+    const version = `0.1.${n}`;
+    const builds: Record<string, RescueBuild> = {};
+    const hashed = await Promise.all(given.map(([, , file]) => hashFile(file!)));
+    given.forEach(([, platform, file, bucketPath], i) => {
+      const h = hashed[i]!;
+      if (h.size !== statSync(file!).size) fail(`${file} changed while it was read`);
+      const ext = platform!.startsWith("win32-") ? ".exe" : "";
+      const bucket = bucketPath ?? `rescue/stillfail-rescue-${version}-${platform}${ext}`;
+      builds[platform!] = { file: bucket, sha256: h.sha256, size: h.size };
+    });
+    const k = keyOrNone();
+    const words = { kind: "stillfail-rescue-release" as const, version, build: n, commit, builds };
+    const feed = { version, build: n, commit, ...(k ? signed(words, k) : {}) };
+    if (k) verifyRescueFeed(feed, new Map([[keyId(k.raw), k.raw]]));
+    writeFileSync(out, `${JSON.stringify(feed)}\n`);
+    console.error(`release-sign: ${out}: rescue ${version}${k ? `, signed by ${keyId(k.raw)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})`);
+    break;
+  }
   case "file": {
     const file = positional[1] ?? usage();
     const kind = flag("--kind") ?? usage();
     const n = build();
+    const name = flag("--name") ?? basename(file);
+    if (!name || name === "." || name === ".." || /[\\/\0:]/.test(name)) fail(`invalid --name: ${name}`);
+    const minOs = flag("--min-os");
+    if (minOs !== undefined && !/^[0-9]+(\.[0-9]+){0,3}$/.test(minOs)) fail(`invalid --min-os: ${minOs}`);
+    const expiresRaw = flag("--expires");
+    let expires: number | undefined;
+    if (expiresRaw !== undefined) {
+      const parsed = Number(expiresRaw);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) fail(`invalid --expires: ${expiresRaw}`);
+      expires = parsed;
+    }
     const k = keyOrNone();
     if (!k) break;
     const rawFile = flag("--raw");
-    const [{ sha256, size }, raw] = await Promise.all([hashFile(file), rawFile === undefined ? null : hashFile(rawFile)]);
-    writeFileSync(`${file}.sig`, `${JSON.stringify(signed({ kind, version: `0.1.${n}`, build: n, file: basename(file), sha256, size, ...(raw ? { raw } : {}) }, k))}\n`);
+    const rawArchive = args.includes("--raw-archive");
+    if (rawFile !== undefined && rawArchive) fail("pass either --raw or --raw-archive, not both");
+    const [{ sha256, size }, raw] = await Promise.all([
+      hashFile(file),
+      rawFile !== undefined ? hashFile(rawFile) : rawArchive ? hashRaw(file) : null,
+    ]);
+    const words = {
+      kind,
+      version: `0.1.${n}`,
+      build: n,
+      file: name,
+      sha256,
+      size,
+      ...(minOs !== undefined ? { min_os: minOs } : {}),
+      ...(expires !== undefined ? { expires } : {}),
+      ...(raw ? { raw } : {}),
+    };
+    writeFileSync(`${file}.sig`, `${JSON.stringify(signed(words, k))}\n`);
     console.error(`release-sign: ${file}.sig: signed by ${keyId(k.raw)}`);
     break;
   }

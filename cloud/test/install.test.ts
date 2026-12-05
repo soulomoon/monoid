@@ -38,7 +38,7 @@ test("an update started inside the station restarts it in the background, and on
   const script = installScript("https://ember.test");
   // The drain waits for the caller's own turn: waiting on it there would wait on itself.
   assert.match(script, /if \[ -z "\$handed" \] && \[ -n "\$pid" \] && inside_station; then/);
-  assert.match(script, /set -m\n(  #.*\n)*  \( trap '' HUP; restart_and_finish; rm -rf "\$tmp" "\$lock_dir" \) > "\$cur\/run\/update.log" 2>&1 < \/dev\/null &\n  echo \$! > "\$lock_dir\/pid"\n  exit 0/);
+  assert.match(script, /set -m\n(  #.*\n)*  \( trap '' HUP[\s\S]*?my_lock_pid=\$\(cat "\$lock_dir\/pid"[\s\S]*?restart_and_finish\n  \) > "\$cur\/run\/update\.log" 2>&1 < \/dev\/null &\n  bg_pid=\$!/);
   assert.match(script, /cmp -s "\$tmp\/stillfail\/VERSION" "\$app\/VERSION" && same_service; then/);
 });
 
@@ -71,7 +71,17 @@ test("the releases bucket serves the station's releases and the apps' builds, an
   assert.equal(releaseType("desktop/web/../station.json"), null);
   assert.equal(releaseType("desktop/stillfail-0.1.2400-x64-win.exe"), "application/vnd.microsoft.portable-executable");
   assert.equal(releaseType("desktop/stillfail-beta-0.1.2400-x64-win.exe.blockmap"), "application/octet-stream");
-  assert.equal(releaseType("desktop/stillfail-0.1.2400-arm64-win.exe"), null);
+  // Windows on ARM64's (desktop-win-arm64): its installer, its signature, its raw form and deltas, beside x64's; no
+  // blockmap (no Electron app of its own ever had one)
+  assert.equal(releaseType("desktop/stillfail-0.1.2400-arm64-win.exe"), "application/vnd.microsoft.portable-executable");
+  assert.equal(releaseType("desktop/stillfail-beta-0.1.2400-arm64-win.exe.sig"), "application/json");
+  assert.equal(releaseType("desktop/monoid-beta-0.1.2400-arm64-win.exe.raw.zst"), "application/zstd");
+  assert.equal(releaseType("desktop/stillfail-0.1.2400-arm64-win.exe.from-2399.delta"), "application/octet-stream");
+  assert.equal(releaseType("desktop/stillfail-beta-0.1.2400-arm64-win.exe.blockmap"), null);
+  assert.equal(releaseType("desktop/stillfail-0.1.2400-riscv64-win.exe"), null);
+  for (const feed of ["win-arm64/latest.json", "win-arm64/beta/latest.json", "win-arm64/mbui/latest.json"]) assert.equal(releaseType(feed), "application/json", feed);
+  for (const feed of ["win-arm64/other/latest.json", "win-x86/latest.json", "win-arm64/beta/beta/latest.json"]) assert.equal(releaseType(feed), null, feed);
+  assert.equal(releaseType("win/stillfail-mbui-8147-arm64-win.exe"), "application/vnd.microsoft.portable-executable");
   assert.equal(releaseType("desktop/other.yml"), null);
   // The old app's feed is not served: it is replaced by hand.
   assert.equal(releaseType("desktop/latest-mac.yml"), null);
@@ -82,6 +92,9 @@ test("the releases bucket serves the station's releases and the apps' builds, an
   // The prebuilt native parts (scripts/native.ts prebuild / --publish-store), by part, target and key.
   assert.equal(releaseType("natives/shell-win32-x64-e873ee4f2e77b28f78c16a38.tar.gz"), "application/gzip");
   assert.equal(releaseType("natives/engine-win32-x64-95311552b24140105c1a54aa.tar.gz"), "application/gzip");
+  assert.equal(releaseType("natives/shell-win32-arm64-4ba2cc5ac5d9329e644c1d6e.tar.gz"), "application/gzip");
+  assert.equal(releaseType("natives/engine-win32-arm64-85a157ed45fbabe0ffa6a002.tar.gz"), "application/gzip");
+  assert.equal(releaseType("natives/ghostty-vt-win32-arm64-48a70fb6d46d0e20a8b0ce0a.tar.gz"), "application/gzip");
   assert.equal(releaseType("natives/shell-apple-ios-arm64-8c6004703d257fe6647bfbf4.tar.gz"), "application/gzip");
   assert.equal(releaseType("natives/shell-apple-ios-sim-arm64-1f35f3549d224a71d4f46a5b.tar.gz"), "application/gzip");
   assert.equal(releaseType("natives/ghostty-vt-ios-arm64-8f7b0b02bd7ae453ab1000ef.tar.gz"), "application/gzip");
@@ -112,6 +125,18 @@ test("the releases bucket serves the station's releases and the apps' builds, an
   assert.equal(sharedRelease("station/included/11125-0123456789abcdef.json"), true);
   assert.equal(releaseType("station/included/11125-bad.json"), null);
   assert.equal(sharedRelease("station/included/11125-bad.json"), false);
+  // Independent slow release channel for stillfail-rescue.
+  assert.equal(releaseType("rescue.json"), "application/json");
+  assert.equal(sharedRelease("rescue.json"), true);
+  assert.equal(releaseType("rescue/stillfail-rescue-0.1.12345-linux-x64"), "application/octet-stream");
+  assert.equal(releaseType("rescue/stillfail-rescue-0.1.12345-linux-arm64"), "application/octet-stream");
+  assert.equal(releaseType("rescue/stillfail-rescue-0.1.12345-darwin-arm64"), "application/octet-stream");
+  assert.equal(releaseType("rescue/stillfail-rescue-0.1.12345-win32-x64.exe"), "application/vnd.microsoft.portable-executable");
+  assert.equal(releaseType("rescue/stillfail-rescue-0.1.12345-win32-arm64.exe"), "application/vnd.microsoft.portable-executable");
+  assert.equal(sharedRelease("rescue/stillfail-rescue-0.1.12345-linux-x64"), true);
+  for (const bad of ["rescue/../station.json", "rescue/stillfail-rescue-0.1.12345-win32-x64", "rescue/stillfail-rescue-0.1.12345-win32-arm64", "rescue/stillfail-rescue-0.1.12345-win32-x86.exe", "rescue/other-linux-x64"]) {
+    assert.equal(releaseType(bad), null, bad);
+  }
 });
 
 test("install.sh does not short-circuit upToDate when OVERRIDE exists, and cleans app.before-replace on official update", () => {
@@ -161,7 +186,9 @@ esac
     const script = installer.replaceAll("/proc/sys/kernel/osrelease", osrelease);
     const done = spawnSync("sh", ["-c", script, "sh", ...args], {
       // Only these: not the caller's (an agent's STILLFAIL_DATA would aim it at the real station).
-      env: { HOME: home, PATH: `${stub}:/usr/bin:/bin:/usr/sbin:/sbin`, ...env } as unknown as NodeJS.ProcessEnv,
+      // Pure mock-stub tests disable the post-start `startedAt` wait (`STILLFAIL_START_WAIT=0`);
+      // health-gate tests override `STILLFAIL_START_WAIT` to a positive value to exercise the production gate.
+      env: { HOME: home, PATH: `${stub}:/usr/bin:/bin:/usr/sbin:/sbin`, STILLFAIL_START_WAIT: "0", ...env } as unknown as NodeJS.ProcessEnv,
       encoding: "utf8",
     });
     return { status: done.status, out: done.stdout + done.stderr, said: existsSync(join(home, "said")) ? readFileSync(join(home, "said"), "utf8") : "" };
@@ -334,7 +361,7 @@ test("a handover the new release cannot take leaves the station running on the o
       { mode: 0o755 },
     );
     // Not this process's child (the installer runs while this waits, so none is reaped here): one that has ended goes.
-    pid = Number(execFileSync("sh", ["-c", `"${fake}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
+    pid = Number(execFileSync("sh", ["-c", `"${fake}" --data "${data}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
     while (!existsSync(join(m.root, "listening"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     mkdirSync(join(data, "run"), { recursive: true });
     const said = `{"pid": ${pid}, "startedAt": 1700000000000, "handoff": 1, "drain": 1, "renew": 1}`;
@@ -351,7 +378,7 @@ test("a handover the new release cannot take leaves the station running on the o
     assert.doesNotMatch(update.said, /launchctl (bootout|bootstrap)/, "and is not restarted");
     assert.equal(readFileSync(join(data, "run", "station.json"), "utf8"), said);
   } finally {
-    if (pid) process.kill(pid, "SIGKILL");
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
     m.done();
   }
 });
@@ -372,7 +399,7 @@ test("a station whose launcher would not become the new release's own is restart
       `#!/bin/sh\ntrap 'echo handover >> "${m.root}/told"' USR2\ntrap 'echo drain >> "${m.root}/told"; echo idle > "${data}/run/drained"' USR1\ntouch "${m.root}/listening"\nwhile :; do sleep 0.2; done\n`,
       { mode: 0o755 },
     );
-    pid = Number(execFileSync("sh", ["-c", `"${fake}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
+    pid = Number(execFileSync("sh", ["-c", `"${fake}" --data "${data}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
     while (!existsSync(join(m.root, "listening"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     mkdirSync(join(data, "run"), { recursive: true });
     writeFileSync(join(data, "run", "station.json"), `{"pid": ${pid}, "startedAt": 1700000000000, "handoff": 1, "drain": 1, "channel": 1}`);
@@ -385,7 +412,7 @@ test("a station whose launcher would not become the new release's own is restart
     assert.match(update.said, /launchctl bootstrap/);
     assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "new\n");
   } finally {
-    if (pid) process.kill(pid, "SIGKILL");
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
     m.done();
   }
 });
@@ -416,7 +443,7 @@ test("in still.fail's container the installer starts no station, and a restart o
       `#!/bin/sh\ntrap 'echo drain >> "${m.root}/told"; echo idle > "${data}/run/drained"' USR1\ntrap 'echo end >> "${m.root}/told"; exit 0' TERM\ntouch "${m.root}/listening"\nwhile :; do sleep 0.2; done\n`,
       { mode: 0o755 },
     );
-    pid = Number(execFileSync("sh", ["-c", `"${fake}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
+    pid = Number(execFileSync("sh", ["-c", `"${fake}" --data "${data}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
     while (!existsSync(join(m.root, "listening"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     mkdirSync(join(data, "run"), { recursive: true });
     writeFileSync(join(data, "run", "station.json"), `{"pid": ${pid}, "startedAt": 1700000000000, "handoff": 1, "drain": 1}`);
@@ -738,7 +765,7 @@ while :; do sleep 0.2; done
     { mode: 0o755 },
   );
   // Not this process's child (the installer runs while this waits, so none is reaped here).
-  const pid = Number(execFileSync("sh", ["-c", `"${fake}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
+  const pid = Number(execFileSync("sh", ["-c", `"${fake}" --data "${data}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
   while (!existsSync(listening)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   return pid;
 }
@@ -771,7 +798,7 @@ test("a Node release updated to the MoonBit station keeps its Node while that ha
     assert.equal(realpathSync(join(app, "node")), realpathSync(join(data, "node", "v24.21.0")), "and still linked");
     assert.equal(readFileSync(join(app, "NODE_VERSION"), "utf8"), "24.21.0\n");
     assert.doesNotMatch(failed.said, /releases\/node\//, "no Node asked for");
-    process.kill(pids.pop()!, "SIGKILL");
+    try { process.kill(pids.pop()!, "SIGKILL"); } catch {}
 
     // the same release taken over: no Node left once the station runs on none
     pids.push(running(m, data, true));
@@ -795,7 +822,7 @@ test("a Node release updated to the MoonBit station keeps its Node while that ha
     assert.equal(execFileSync(join(app, "node", "bin", "node"), { encoding: "utf8" }), "v24.21.0\n");
     assert.deepEqual(readdirSync(join(data, "node")), ["v24.21.0"], "nothing half-made beside it");
   } finally {
-    for (const pid of pids) process.kill(pid, "SIGKILL");
+    for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch {} }
     m.done();
   }
 });
@@ -1282,7 +1309,7 @@ test("a data directory of its own moved to monoid's cloud keeps its still.fail s
       assert.doesNotMatch(handed.said, /launchctl (bootout|bootstrap)|systemctl --user (stop|restart|disable)/, `${os}: not restarted`);
       assert.ok(!existsSync(svc.monoid), os);
     } finally {
-      if (pid) process.kill(pid, "SIGKILL");
+      if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
       m.done();
     }
   }
@@ -1318,7 +1345,7 @@ test("a data directory run by both products' services is given back its still.fa
         assert.doesNotMatch(update.said, /(restart|enable) monoid-station/);
       }
     } finally {
-      if (pid) process.kill(pid, "SIGKILL");
+      if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
       m.done();
     }
   }
@@ -1423,7 +1450,10 @@ exec "${realMv}" "$@"
     installMvWrapper();
     const ok = m.run();
     assert.equal(ok.status, 0, ok.out);
-    const calls = readFileSync(mvLog, "utf8").trim().split("\n");
+    const calls = readFileSync(mvLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => !line.includes("/install.lock/"));
     assert.equal(calls.length, 3, calls.join("\n"));
     assert.match(calls[0]!, new RegExp(`/stillfail\\|${app}\\.new\\|pion=1$`));
     assert.equal(calls[1], `${app}|${app}.old|pion=1`);
@@ -1464,3 +1494,637 @@ exec "${realMv}" "$@"
     m.done();
   }
 });
+
+test("install.sh seeds stillfail-rescue outside app on first install and never overwrites it on subsequent station updates", () => {
+  const script = installScript("https://ember.test");
+  assert.match(script, /rescue_bin="\$rescue_dir\/bin\/current\/stillfail-rescue"/);
+  assert.match(script, /ExecStart="\$rescue_bin" run --data "\$data"/);
+  assert.match(script, /Environment="STILLFAIL_DATA=\$data"/);
+  assert.match(script, /OOMScoreAdjust=-500/);
+  assert.match(script, /Environment="MALLOC_ARENA_MAX=2"/);
+  assert.match(script, /RestartPreventExitStatus=0/);
+  assert.match(script, /<key>KeepAlive<\/key><dict><key>SuccessfulExit<\/key><false\/><\/dict>/);
+  assert.match(script, /<key>ThrottleInterval<\/key><integer>5<\/integer>/);
+  assert.match(script, /cmp -s "\$tmp\/rescue\.service" "\$unit_dir\/\$rescue_unit"/);
+  assert.match(script, /flock -n "\$rescue_dir\/rescue\.lock"/);
+
+  for (const os of ["mac", "linux"] as const) {
+    // Always run through `machine()` so stubbed launchctl/systemctl/uname intercept every service call
+    // and never touch the host user's LaunchAgents or systemd user manager.
+    const m = machine(os, true);
+    try {
+      const data = join(m.root, "data");
+      const pkgDir = join(m.root, "pkg");
+      mkdirSync(join(data, "mesh"), { recursive: true });
+      writeFileSync(join(data, "mesh", "cloud.json"), "{}");
+
+      const makeTarball = (ver: string, rescueScript: string): string => {
+        const src = join(pkgDir, `src-${ver}`);
+        rmSync(src, { recursive: true, force: true });
+        mkdirSync(join(src, "stillfail", "bin"), { recursive: true });
+        mkdirSync(join(src, "stillfail", "rescue"), { recursive: true });
+        writeFileSync(join(src, "stillfail", "VERSION"), `${ver}\n`);
+        writeFileSync(join(src, "stillfail", "BUILD"), `${ver === "v1" ? "100" : "101"}\n`);
+        writeFileSync(join(src, "stillfail", "bin", "stillfail"), "#!/bin/sh\nexit 0\n");
+        chmodSync(join(src, "stillfail", "bin", "stillfail"), 0o755);
+        writeFileSync(join(src, "stillfail", "rescue", "stillfail-rescue"), rescueScript);
+        chmodSync(join(src, "stillfail", "rescue", "stillfail-rescue"), 0o755);
+        const hand = join(m.root, `stillfail-handed.${ver}`);
+        mkdirSync(hand, { recursive: true });
+        const tar = join(hand, "stillfail.tar.gz");
+        execFileSync("tar", ["-czf", tar, "-C", src, "stillfail"]);
+        return tar;
+      };
+
+      const runWithArchive = (tar: string) =>
+        m.run([], { STILLFAIL_DATA: data, STILLFAIL_ARCHIVE: tar }, script);
+
+      const rescueBin = join(data, "rescue", "bin", "current", "stillfail-rescue");
+      const rescueService = os === "mac"
+        ? join(m.home, "Library", "LaunchAgents", "fail.still.rescue.plist")
+        : join(m.home, ".config", "systemd", "user", "stillfail-rescue.service");
+
+      // 1. Failing --self-check seed must be skipped without breaking main station install.
+      const r0 = runWithArchive(makeTarball("v0", "#!/bin/sh\nexit 1\n"));
+      assert.equal(r0.status, 0, `${os}: ${r0.out}`);
+      assert.equal(existsSync(rescueBin), false, `${os}: broken rescue binary must not be seeded`);
+      assert.equal(existsSync(rescueService), false, `${os}: broken rescue must not register a service`);
+
+      // 2. Valid seed on install populates <data>/rescue/bin/current/stillfail-rescue, VERSION, and its OS service.
+      writeFileSync(join(m.home, "said"), "");
+      const v1Body = "#!/bin/sh\n# rescue-v1\n[ \"$1\" = \"--self-check\" ] && echo ok && exit 0\nexit 0\n";
+      const r1 = runWithArchive(makeTarball("v1", v1Body));
+      assert.equal(r1.status, 0, `${os}: ${r1.out}`);
+      assert.equal(readFileSync(rescueBin, "utf8"), v1Body, os);
+      assert.equal(readFileSync(join(data, "rescue", "VERSION"), "utf8").trim(), "0.1.100", os);
+      assert.equal(existsSync(rescueService), true, `${os}: rescue service file written`);
+      if (os === "mac") {
+        assert.match(r1.said, /^launchctl bootstrap gui\/\d+ \S+fail\.still\.rescue\.plist$/m, os);
+      } else {
+        assert.match(r1.said, /^systemctl --user restart stillfail-rescue\.service$/m, os);
+      }
+
+      // 3. Routine station update to v2 MUST NOT overwrite existing rescue/bin/current/stillfail-rescue.
+      writeFileSync(join(m.home, "said"), "");
+      const v2Body = "#!/bin/sh\n# rescue-v2\n[ \"$1\" = \"--self-check\" ] && echo ok && exit 0\nexit 0\n";
+      const r2 = runWithArchive(makeTarball("v2", v2Body));
+      assert.equal(r2.status, 0, `${os}: ${r2.out}`);
+      assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8").trim(), "v2", os);
+      assert.equal(readFileSync(rescueBin, "utf8"), v1Body, `${os}: existing rescue binary must stay isolated from daily station updates`);
+      if (os === "mac") {
+        assert.doesNotMatch(r2.said, /launchctl bootout \S*fail\.still\.rescue/, `${os}: unchanged rescue plist is not booted out`);
+      } else {
+        assert.doesNotMatch(r2.said, /systemctl --user restart stillfail-rescue\.service/, `${os}: unchanged active rescue unit is not restarted`);
+      }
+    } finally {
+      m.done();
+    }
+  }
+});
+
+test("STILLFAIL_CONTAINER skips launchd and user systemd for both station and rescue even when both are available on PATH", () => {
+  const script = installScript("https://ember.test");
+  for (const os of ["mac", "linux"] as const) {
+    const m = machine(os, true);
+    const data = join(m.root, "data");
+    let pid = 0;
+    try {
+      const pkgDir = join(m.root, "pkg");
+      mkdirSync(join(data, "mesh"), { recursive: true });
+      writeFileSync(join(data, "mesh", "cloud.json"), "{}");
+
+      const makeTarball = (ver: string, rescueScript: string): string => {
+        const src = join(pkgDir, `src-${ver}`);
+        rmSync(src, { recursive: true, force: true });
+        mkdirSync(join(src, "stillfail", "bin"), { recursive: true });
+        mkdirSync(join(src, "stillfail", "rescue"), { recursive: true });
+        writeFileSync(join(src, "stillfail", "VERSION"), `${ver}\n`);
+        writeFileSync(join(src, "stillfail", "BUILD"), `${ver === "v1" ? "100" : "101"}\n`);
+        writeFileSync(join(src, "stillfail", "bin", "stillfail"), "#!/bin/sh\nexit 0\n");
+        chmodSync(join(src, "stillfail", "bin", "stillfail"), 0o755);
+        writeFileSync(join(src, "stillfail", "rescue", "stillfail-rescue"), rescueScript);
+        chmodSync(join(src, "stillfail", "rescue", "stillfail-rescue"), 0o755);
+        const hand = join(m.root, `stillfail-handed.${ver}`);
+        mkdirSync(hand, { recursive: true });
+        const tar = join(hand, "stillfail.tar.gz");
+        execFileSync("tar", ["-czf", tar, "-C", src, "stillfail"]);
+        return tar;
+      };
+
+      const v1Body = "#!/bin/sh\n# rescue-v1\n[ \"$1\" = \"--self-check\" ] && echo ok && exit 0\nexit 0\n";
+      const r1 = m.run([], { STILLFAIL_DATA: data, STILLFAIL_ARCHIVE: makeTarball("v1", v1Body), STILLFAIL_CONTAINER: "1" }, script);
+      assert.equal(r1.status, 0, `${os}: ${r1.out}`);
+      assert.doesNotMatch(r1.said, /launchctl|systemctl|loginctl/, `${os}: container mode must not call host service managers`);
+      assert.match(r1.out, /still\.fail 的容器|still\.fail's container/, os);
+      assert.equal(readFileSync(join(data, "rescue", "bin", "current", "stillfail-rescue"), "utf8"), v1Body, os);
+      assert.equal(readFileSync(join(data, "rescue", "VERSION"), "utf8").trim(), "0.1.100", os);
+      assert.equal(existsSync(join(m.home, "Library", "LaunchAgents")), false, `${os}: no LaunchAgents created`);
+      assert.equal(existsSync(join(m.home, ".config", "systemd")), false, `${os}: no systemd units created`);
+      assert.equal(existsSync(join(data, "stillfail.pid")), false, `${os}: container entrypoint starts station`);
+      assert.equal(existsSync(join(data, "rescue", "rescue.pid")), false, `${os}: container entrypoint supervises rescue`);
+
+      // Updating a running station in container mode drains and ends the station PID without calling launchctl/systemctl.
+      const fake = join(m.root, "stillfail-station");
+      writeFileSync(
+        fake,
+        `#!/bin/sh\ntrap 'echo drain >> "${m.root}/told"; echo idle > "${data}/run/drained"' USR1\ntrap 'echo end >> "${m.root}/told"; exit 0' TERM\ntouch "${m.root}/listening"\nwhile :; do sleep 0.2; done\n`,
+        { mode: 0o755 },
+      );
+      pid = Number(execFileSync("sh", ["-c", `"${fake}" --data "${data}" </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }));
+      while (!existsSync(join(m.root, "listening"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      mkdirSync(join(data, "run"), { recursive: true });
+      writeFileSync(join(data, "run", "station.json"), `{"pid": ${pid}, "startedAt": 1700000000000, "handoff": 1, "drain": 1}`);
+      writeFileSync(join(m.home, "said"), "");
+
+      const v2Body = "#!/bin/sh\n# rescue-v2\n[ \"$1\" = \"--self-check\" ] && echo ok && exit 0\nexit 0\n";
+      const r2 = m.run([], { STILLFAIL_DATA: data, STILLFAIL_ARCHIVE: makeTarball("v2", v2Body), STILLFAIL_CONTAINER: "1" }, script);
+      assert.equal(r2.status, 0, `${os}: ${r2.out}`);
+      assert.equal(readFileSync(join(m.root, "told"), "utf8"), "drain\nend\n", `${os}: drained and stopped station PID`);
+      assert.doesNotMatch(r2.said, /launchctl|systemctl|loginctl/, `${os}: container update must not call host service managers`);
+      assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8").trim(), "v2", os);
+      assert.equal(readFileSync(join(data, "rescue", "bin", "current", "stillfail-rescue"), "utf8"), v1Body, os);
+    } finally {
+      if (pid) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      m.done();
+    }
+  }
+});
+
+test("install.lock reclaims stale locks on boot_id or process-signature mismatch and ages empty locks by mtime", () => {
+  const m = machine("linux");
+  const data = join(m.home, ".stillfail");
+  const lockDir = join(data, "run", "install.lock");
+  try {
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+
+    // 1. Alive PID (this test process) with mismatched boot_id in meta -> reclaimed immediately.
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "meta"), "00000000-0000-0000-0000-000000000000\nMon Jan 1 00:00:00 2020 /bin/other\n");
+    writeFileSync(join(lockDir, "pid"), `${process.pid}\n`);
+    const r1 = m.run();
+    assert.equal(r1.status, 0, `stale boot_id lock must be reclaimed: ${r1.out}`);
+    assert.equal(existsSync(lockDir), false, "lock dir cleaned up on exit");
+
+    // 2. Alive PID with mismatched process signature (PID reuse) -> reclaimed immediately.
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, "meta"), "\nMon Jan 1 00:00:00 2020 /bin/unrelated-reused-pid\n");
+    writeFileSync(join(lockDir, "pid"), `${process.pid}\n`);
+    const r2 = m.run();
+    assert.equal(r2.status, 0, `reused PID lock must be reclaimed: ${r2.out}`);
+    assert.equal(existsSync(lockDir), false, "lock dir cleaned up on exit");
+
+    // 3. Empty lock dir with old mtime (>30s ago) -> reclaimed immediately without waiting 30s.
+    mkdirSync(lockDir, { recursive: true });
+    const oldTime = new Date(Date.now() - 60_000);
+    execFileSync("touch", ["-d", oldTime.toISOString(), lockDir]);
+    const r3 = m.run();
+    assert.equal(r3.status, 0, `aged empty lock dir must be reclaimed by mtime: ${r3.out}`);
+    assert.equal(existsSync(lockDir), false, "lock dir cleaned up on exit");
+  } finally {
+    m.done();
+  }
+});
+
+// Windows on ARM64's station (scripts/release.sh win32-arm64): its release, the test channel's, its Node (nodejs.org's
+// ARM64 zip), each served as x64's are, and still.fail's for another cloud to read.
+test("Windows on ARM64's station release, its kept archives and deltas, and its Node are served as x64's", () => {
+  const sha = "0123456789abcdef".repeat(4);
+  const zips = [
+    "stillfail-station-win32-arm64.zip", "beta/stillfail-station-win32-arm64.zip",
+    `station/archive/stable/8100-${sha}-win32-arm64.zip`, `station/archive/beta/8100-${sha}-win32-arm64.zip`,
+    "node/node-v24.22.1-win-arm64.zip",
+  ];
+  for (const file of zips) {
+    assert.equal(releaseType(file), "application/zip", file);
+    assert.ok(sharedRelease(file), `${file}: still.fail's`);
+  }
+  assert.equal(releaseType(`station/archive/beta/8164-${sha}-win32-arm64.from-8163-${sha.slice(0, 16)}.delta`), "application/octet-stream");
+  assert.equal(releaseType("node/node-v24.22.1-win-arm64.zip.sha256"), "text/plain; charset=utf-8");
+  for (const bad of ["stillfail-station-win32-arm64.tar.gz", "beta/stillfail-station-win32-x86.zip", "node/node-v24.22.1-win-x86.zip",
+    `station/archive/beta/8164-${sha}-win32-arm64.tar.gz`, "stillfail-station-win32-ia32.zip"]) {
+    assert.equal(releaseType(bad), null, bad);
+  }
+});
+
+test("non-handoff macOS restart rolls back app, LaunchAgent plist, and old Node when launchctl bootstrap fails", () => {
+  const m = machine("mac");
+  const data = join(m.home, ".stillfail");
+  const plist = join(m.home, "Library", "LaunchAgents", "fail.still.station.plist");
+  try {
+    assert.equal(m.run(["tok"]).status, 0);
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(data, "app", "VERSION"), "old-mac\n");
+    mkdirSync(join(data, "node", "v22.0.0"), { recursive: true });
+    writeFileSync(join(data, "node", "v22.0.0", "marker"), "keep-me");
+    const oldPlist = readFileSync(plist, "utf8").replace("</dict>", "  <!-- old-plist-marker -->\n</dict>");
+    writeFileSync(plist, oldPlist);
+
+    // Fail the first 5 bootstrap attempts (new release), then succeed on rollback bootstrap.
+    const countFile = join(m.root, "boot-count");
+    writeFileSync(
+      join(m.root, "stub", "launchctl"),
+      `#!/bin/sh\necho "launchctl $*" >> "$HOME/said"\n[ "$1" = print ] && exit 1\nif [ "$1" = bootstrap ]; then\n  n=$(cat "${countFile}" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  echo "$n" > "${countFile}"\n  [ "$n" -le 5 ] && exit 1\nfi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(m.home, "said"), "");
+    // Speed up sleep inside the bootstrap retry loop by stubbing sleep to no-op.
+    writeFileSync(join(m.root, "stub", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const upd = m.run([], {}, installScript("https://app.still.fail", "stable", "en"));
+    assert.equal(upd.status, 1, upd.out);
+    assert.match(upd.out, /rolled back to the previous version/);
+    assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-mac\n", "previous app restored");
+    assert.equal(existsSync(join(data, "app.old")), false, "no stray app.old left after restore");
+    assert.equal(existsSync(join(data, "node", "v22.0.0", "marker")), true, "old Node preserved on rollback");
+    assert.match(readFileSync(plist, "utf8"), /old-plist-marker/, "previous plist restored");
+    assert.equal(Number(readFileSync(countFile, "utf8").trim()), 6, "5 failed attempts + 1 rollback bootstrap");
+  } finally {
+    m.done();
+  }
+});
+
+test("non-handoff macOS launchd health gate waits past (never exited), commits on fresh startedAt, and rolls back on launcher-only or launchctl-print failure", () => {
+  for (const mode of ["never-exited-then-ready", "launcher-alive-no-startedAt", "print-fails-no-startedAt"] as const) {
+    const m = machine("mac");
+    const data = join(m.home, ".stillfail");
+    const plist = join(m.home, "Library", "LaunchAgents", "fail.still.station.plist");
+    try {
+      assert.equal(m.run(["tok"]).status, 0);
+      mkdirSync(join(data, "mesh"), { recursive: true });
+      mkdirSync(join(data, "run"), { recursive: true });
+      writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+      writeFileSync(join(data, "app", "VERSION"), "old-mac-gate\n");
+      writeFileSync(join(data, "run", "station.json"), JSON.stringify({ pid: process.pid, startedAt: 1700000000000 }));
+      const oldPlist = readFileSync(plist, "utf8").replace("</dict>", "  <!-- old-mac-gate-plist -->\n</dict>");
+      writeFileSync(plist, oldPlist);
+      writeFileSync(join(m.root, "stub", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const printCount = join(m.root, "print-count");
+      const bootFlag = join(m.root, "booted");
+      const stubBody =
+        mode === "never-exited-then-ready"
+          ? `if [ "$1" = bootstrap ]; then touch "${bootFlag}"; exit 0; fi
+if [ "$1" = print ]; then
+  [ -f "${bootFlag}" ] || exit 1
+  n=$(cat "${printCount}" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "${printCount}"
+  if [ "$n" -eq 2 ]; then
+    printf '{"pid": %s, "startedAt": 1700000009999}\\n' "${process.pid}" > "${join(data, "run", "station.json")}"
+  fi
+  echo "state = spawn scheduled"
+  echo "last exit code = (never exited)"
+  exit 0
+fi
+exit 0`
+          : mode === "launcher-alive-no-startedAt"
+            ? `if [ "$1" = bootstrap ]; then touch "${bootFlag}"; exit 0; fi
+if [ "$1" = print ]; then
+  [ -f "${bootFlag}" ] || exit 1
+  echo "state = running"
+  echo "pid = ${process.pid}"
+  exit 0
+fi
+exit 0`
+            : `if [ "$1" = print ]; then exit 1; fi
+exit 0`;
+      writeFileSync(join(m.root, "stub", "launchctl"), `#!/bin/sh\necho "launchctl $*" >> "$HOME/said"\n${stubBody}\n`, { mode: 0o755 });
+      writeFileSync(join(m.home, "said"), "");
+
+      const upd = m.run([], { STILLFAIL_START_WAIT: "3" }, installScript("https://app.still.fail", "stable", "en"));
+      if (mode === "never-exited-then-ready") {
+        assert.equal(upd.status, 0, upd.out);
+        assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "new\n", "committed new release after (never exited) -> startedAt");
+        assert.equal(existsSync(join(data, "app.old")), false, "app.old cleaned after verified readiness");
+      } else {
+        assert.equal(upd.status, 1, `${mode}: ${upd.out}`);
+        assert.match(upd.out, /rolled back to the previous version/, mode);
+        assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-mac-gate\n", `${mode}: rolled back without Node startedAt`);
+        assert.match(readFileSync(plist, "utf8"), /old-mac-gate-plist/, `${mode}: previous plist restored`);
+      }
+    } finally {
+      m.done();
+    }
+  }
+});
+
+test("non-handoff Linux systemd restart backs up unit before stopping, polls past activating, and rolls back when startedAt never advances", () => {
+  for (const mode of ["restart-exit", "state-failed", "state-activating-timeout", "unreadable-unit"] as const) {
+    const m = machine("linux", true);
+    const data = join(m.home, ".stillfail");
+    const unit = join(m.home, ".config", "systemd", "user", "stillfail-station.service");
+    try {
+      assert.equal(m.run(["tok"]).status, 0);
+      mkdirSync(join(data, "mesh"), { recursive: true });
+      writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+      writeFileSync(join(data, "app", "VERSION"), "old-systemd\n");
+      mkdirSync(join(data, "node", "v22.0.0"), { recursive: true });
+      writeFileSync(join(data, "node", "v22.0.0", "marker"), "keep-me");
+      const oldUnit = `${readFileSync(unit, "utf8")}# old-unit-marker\n`;
+      writeFileSync(unit, oldUnit);
+      writeFileSync(join(m.root, "stub", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      if (mode === "unreadable-unit") {
+        if (process.getuid?.() === 0) continue;
+        chmodSync(unit, 0o000);
+        writeFileSync(join(m.home, "said"), "");
+        const upd = m.run([], { STILLFAIL_START_WAIT: "2" }, installScript("https://app.still.fail", "stable", "en"));
+        chmodSync(unit, 0o644);
+        assert.equal(upd.status, 1, upd.out);
+        assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-systemd\n", "app untouched before stop/swap");
+        assert.equal(existsSync(join(data, "app.old")), false, "never swapped when unit backup failed");
+        assert.doesNotMatch(upd.said, /systemctl --user stop/, "never stopped station when unit backup failed");
+        continue;
+      }
+
+      const restartCount = join(m.root, "restart-count");
+      const stubBody =
+        mode === "restart-exit"
+          ? `if [ "$2" = restart ]; then\n  n=$(cat "${restartCount}" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  echo "$n" > "${restartCount}"\n  [ "$n" -eq 1 ] && exit 1\nfi\nexit 0\n`
+          : mode === "state-failed"
+            ? `if [ "$2" = show ]; then echo failed; exit 0; fi\nexit 0\n`
+            : `if [ "$2" = show ]; then echo activating; exit 0; fi\nexit 0\n`;
+      writeFileSync(join(m.root, "stub", "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "$HOME/said"\n${stubBody}`, { mode: 0o755 });
+      writeFileSync(join(m.home, "said"), "");
+
+      const upd = m.run([], { STILLFAIL_START_WAIT: "2" }, installScript("https://app.still.fail", "stable", "en"));
+      assert.equal(upd.status, 1, `${mode}: ${upd.out}`);
+      assert.match(upd.out, /rolled back to the previous version/, mode);
+      assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-systemd\n", `${mode}: previous app restored`);
+      assert.equal(existsSync(join(data, "app.old")), false, `${mode}: app.old moved back`);
+      assert.equal(existsSync(join(data, "node", "v22.0.0", "marker")), true, `${mode}: old Node preserved`);
+      assert.match(readFileSync(unit, "utf8"), /old-unit-marker/, `${mode}: previous unit restored`);
+      assert.match(upd.said, /systemctl --user daemon-reload[\s\S]*systemctl --user restart stillfail-station\.service/, mode);
+    } finally {
+      try { chmodSync(unit, 0o644); } catch {}
+      m.done();
+    }
+  }
+});
+
+test("non-handoff Linux nohup restart rolls back on both non-zero crash and premature exit 0 without startedAt", () => {
+  for (const exitCode of [1, 0] as const) {
+    const m = machine("linux", false);
+    const data = join(m.home, ".stillfail");
+    try {
+      assert.equal(m.run(["tok"]).status, 0);
+      mkdirSync(join(data, "mesh"), { recursive: true });
+      writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+      writeFileSync(join(data, "app", "VERSION"), "old-nohup\n");
+      writeFileSync(join(data, "app", "bin", "stillfail"), '#!/bin/sh\necho "old-bin $*" >> "$HOME/said"\n/bin/sleep 5\n', { mode: 0o755 });
+      mkdirSync(join(data, "node", "v22.0.0"), { recursive: true });
+      writeFileSync(join(data, "node", "v22.0.0", "marker"), "keep-me");
+      writeFileSync(join(m.root, "stub", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      writeFileSync(join(m.root, "release", "stillfail", "bin", "stillfail"), `#!/bin/sh\necho "broken-bin $*" >> "$HOME/said"\nexit ${exitCode}\n`, { mode: 0o755 });
+      execFileSync("tar", ["-czf", join(m.root, "release.tar.gz"), "-C", join(m.root, "release"), "stillfail"]);
+      writeFileSync(join(m.home, "said"), "");
+
+      const upd = m.run([], { STILLFAIL_START_WAIT: "2" }, installScript("https://app.still.fail", "stable", "en"));
+      assert.equal(upd.status, 1, `exit=${exitCode}: ${upd.out}`);
+      assert.match(upd.out, /rolled back to the previous version/, `exit=${exitCode}`);
+      assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-nohup\n", `exit=${exitCode}: previous app restored`);
+      assert.equal(existsSync(join(data, "node", "v22.0.0", "marker")), true, `exit=${exitCode}: old Node preserved`);
+    } finally {
+      if (existsSync(join(data, "stillfail.pid"))) {
+        try { process.kill(Number(readFileSync(join(data, "stillfail.pid"), "utf8").trim()), "SIGKILL"); } catch {}
+      }
+      m.done();
+    }
+  }
+});
+
+test("migrating from nohup to systemd removes the new unit and restarts restored old binary via nohup on failure", () => {
+  const m = machine("linux", true);
+  const data = join(m.home, ".stillfail");
+  const unit = join(m.home, ".config", "systemd", "user", "stillfail-station.service");
+  try {
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    mkdirSync(join(data, "app", "bin"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(data, "app", "VERSION"), "old-nohup-mig\n");
+    writeFileSync(join(data, "app", "bin", "stillfail"), `#!/bin/sh\necho "old-nohup-restarted" >> "${m.root}/restarted"\n/bin/sleep 5\n`, { mode: 0o755 });
+    writeFileSync(join(data, "stillfail.pid"), "999999\n");
+    writeFileSync(join(m.root, "stub", "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "$HOME/said"\n[ "$2" = restart ] && exit 1\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(m.root, "stub", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const upd = m.run([], { STILLFAIL_START_WAIT: "2" }, installScript("https://app.still.fail", "stable", "en"));
+    assert.equal(upd.status, 1, upd.out);
+    assert.match(upd.out, /rolled back to the previous version/);
+    assert.equal(readFileSync(join(data, "app", "VERSION"), "utf8"), "old-nohup-mig\n");
+    assert.equal(existsSync(unit), false, "newly created systemd unit removed on rollback");
+    assert.ok(existsSync(join(data, "stillfail.pid")), "restored old station relaunched via nohup");
+  } finally {
+    if (existsSync(join(data, "stillfail.pid"))) {
+      try { process.kill(Number(readFileSync(join(data, "stillfail.pid"), "utf8").trim()), "SIGKILL"); } catch {}
+    }
+    m.done();
+  }
+});
+
+test("nohup rollback waits for slow-exiting candidate holding flock(run/station.lock), and macOS nohup->launchd stops old nohup before bootstrap", () => {
+  const m = machine("linux", false);
+  const data = join(m.home, ".stillfail");
+  let restoredPid = 0;
+  try {
+    // 1. Linux nohup: candidate B holds real flock on run/station.lock and takes ~1.2s to exit on TERM;
+    //    rollback must wait for B to exit so restored A acquires the lock and stays alive.
+    assert.equal(m.run(["tok"]).status, 0);
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    mkdirSync(join(data, "run"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(data, "app", "VERSION"), "good-A\n");
+    const aAcquired = join(m.root, "a-locked");
+    const bPidFile = join(m.root, "b-slow.pid");
+    writeFileSync(
+      join(data, "app", "bin", "stillfail"),
+      `#!/bin/sh\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nif ! flock -n 9; then exit 42; fi\ntouch "${aAcquired}"\nsleep 15\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(m.root, "release", "stillfail", "VERSION"), "slow-B\n");
+    writeFileSync(
+      join(m.root, "release", "stillfail", "bin", "stillfail"),
+      `#!/bin/sh\necho $$ > "${bPidFile}"\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nflock -n 9 || exit 43\ntrap 'sleep 1.2; exit 0' TERM\nwhile :; do sleep 0.1; done\n`,
+      { mode: 0o755 },
+    );
+    execFileSync("tar", ["-czf", join(m.root, "release.tar.gz"), "-C", join(m.root, "release"), "stillfail"]);
+
+    const r = m.run([], { STILLFAIL_START_WAIT: "1" }, installScript("https://app.still.fail", "stable", "en"));
+    assert.notEqual(r.status, 0, "slow-B that never writes startedAt rolls back");
+    assert.match(r.out, /rolled back to the previous version|已回滚到原版本/, r.out);
+    assert.equal(existsSync(bPidFile), true);
+    const bPid = Number(readFileSync(bPidFile, "utf8").trim());
+    let bAlive = false;
+    try { process.kill(bPid, 0); bAlive = true; } catch {}
+    assert.equal(bAlive, false, "slow-B exited before rollback finished");
+    const end = Date.now() + 3000;
+    while (!existsSync(aAcquired) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    assert.equal(existsSync(aAcquired), true, "restored A acquired flock(run/station.lock) without colliding with slow-B");
+    restoredPid = Number(readFileSync(join(data, "stillfail.pid"), "utf8").trim());
+    let aAlive = false;
+    try { process.kill(restoredPid, 0); aAlive = true; } catch {}
+    assert.equal(aAlive, true, "restored A is alive");
+  } finally {
+    if (restoredPid) { try { process.kill(restoredPid, "SIGKILL"); } catch {} }
+    m.done();
+  }
+
+  // 2. macOS migrating from running nohup (stillfail.pid) to launchd: old nohup receives TERM and exits before bootstrap.
+  const mm = machine("mac");
+  const mData = join(mm.home, ".stillfail");
+  let oldMacPid = 0;
+  try {
+    mkdirSync(join(mData, "mesh"), { recursive: true });
+    mkdirSync(join(mData, "app", "bin"), { recursive: true });
+    writeFileSync(join(mData, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(mData, "app", "VERSION"), "mac-nohup-old\n");
+    const oldExited = join(mm.root, "mac-nohup-exited");
+    const stub = join(mData, "app", "bin", "stillfail");
+    writeFileSync(stub, `#!/bin/sh\ntrap 'touch "${oldExited}"; exit 0' TERM\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 });
+    oldMacPid = Number(execFileSync("sh", ["-c", `"${stub}" start </dev/null >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }).trim());
+    writeFileSync(join(mData, "stillfail.pid"), `${oldMacPid}\n`);
+    const mr = mm.run([], { STILLFAIL_START_WAIT: "0" });
+    assert.equal(mr.status, 0, mr.out);
+    assert.equal(existsSync(oldExited), true, "macOS launchd migration stopped existing nohup process before bootstrap");
+    assert.equal(existsSync(join(mData, "stillfail.pid")), false, "stale stillfail.pid removed");
+
+    // 3. Stale reused PID in stillfail.pid belonging to an unrelated process, a tail reading our binary path,
+    //    an unrelated program named stillfail-station, or a sibling station with a shared path prefix (.stillfail-secondary)
+    //    must NEVER receive TERM or KILL.
+    const sibDir = join(mm.home, ".stillfail-secondary");
+    mkdirSync(join(sibDir, "app", "mesh", "target", "release"), { recursive: true });
+    const sibBin = join(sibDir, "app", "mesh", "target", "release", "stillfail-station");
+    const sibSignaled = join(mm.root, "sib-signaled");
+    writeFileSync(sibBin, `#!/bin/sh\ntrap 'echo usr1 >> "${sibSignaled}"' USR1\ntrap 'echo usr2 >> "${sibSignaled}"' USR2\ntrap 'echo term >> "${sibSignaled}"; exit 0' TERM\nwhile :; do sleep 0.2; done\n`, { mode: 0o755 });
+    const bareSameName = join(mm.root, "stillfail-station");
+    writeFileSync(bareSameName, "#!/bin/sh\nwhile :; do sleep 0.2; done\n", { mode: 0o755 });
+    const sibProc = spawn(sibBin, ["--app", join(sibDir, "app"), "--data", sibDir], { stdio: "ignore" });
+    const bystanders = [
+      { label: "sleep", proc: spawn("sleep", ["30"], { stdio: "ignore" }) },
+      { label: "tail-bin", proc: spawn("tail", ["-f", join(mData, "app", "bin", "stillfail")], { stdio: "ignore" }) },
+      { label: "unrelated-same-basename", proc: spawn(bareSameName, [], { stdio: "ignore" }) },
+      { label: "sibling-prefix-launcher", proc: sibProc },
+    ];
+    try {
+      for (const { label, proc } of bystanders) {
+        writeFileSync(join(mData, "stillfail.pid"), `${proc.pid}\n`);
+        const mr2 = mm.run([], { STILLFAIL_START_WAIT: "0" });
+        assert.equal(mr2.status, 0, `${label}: ${mr2.out}`);
+        let alive = false;
+        try { process.kill(proc.pid!, 0); alive = true; } catch {}
+        assert.equal(alive, true, `${label}: unrelated/sibling process whose PID collided with stale stillfail.pid was not signaled`);
+      }
+      // Also verify a stale run/station.json (drain:1, handoff:1, renew:1) whose PID was reused by a sibling station
+      // sends ZERO USR1/USR2/TERM signals to that sibling station.
+      mkdirSync(join(mData, "run"), { recursive: true });
+      writeFileSync(join(mData, "run", "station.json"), `{"pid": ${sibProc.pid}, "startedAt": 1700000000001, "drain": 1, "handoff": 1, "renew": 1}\n`);
+      const mr3 = mm.run([], { STILLFAIL_START_WAIT: "0" });
+      assert.equal(mr3.status, 0, mr3.out);
+      assert.equal(existsSync(sibSignaled), false, "sibling station PID in stale station.json received zero USR1/USR2/TERM signals");
+    } finally {
+      for (const { proc } of bystanders) { try { proc.kill("SIGKILL"); } catch {} }
+    }
+  } finally {
+    if (oldMacPid) { try { process.kill(oldMacPid, "SIGKILL"); } catch {} }
+    mm.done();
+  }
+
+  // 4. Linux STILLFAIL_DATA containing spaces ("Station Data"): /proc/<pid>/cmdline NUL-delimited argv matching stops A and upgrades to B.
+  const ms = machine("linux", false);
+  const spaceData = join(ms.home, "Station Data");
+  let spaceOldPid = 0;
+  let spaceNewPid = 0;
+  try {
+    mkdirSync(join(spaceData, "mesh"), { recursive: true });
+    mkdirSync(join(spaceData, "run"), { recursive: true });
+    mkdirSync(join(spaceData, "app", "mesh", "target", "release"), { recursive: true });
+    mkdirSync(join(spaceData, "app", "bin"), { recursive: true });
+    writeFileSync(join(spaceData, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(spaceData, "app", "VERSION"), "space-A\n");
+    const spaceOldExe = join(spaceData, "app", "mesh", "target", "release", "stillfail-station");
+    writeFileSync(
+      spaceOldExe,
+      `#!/bin/sh\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nflock -n 9 || exit 44\ntrap 'sleep 0.4; exit 0' TERM\nwhile :; do sleep 0.1; done\n`,
+      { mode: 0o755 },
+    );
+    const spaceOldChild = spawn(spaceOldExe, ["run", "--app", join(spaceData, "app"), "--data", spaceData], {
+      env: { ...process.env, STILLFAIL_DATA: spaceData },
+      stdio: "ignore",
+    });
+    spaceOldPid = spaceOldChild.pid!;
+    writeFileSync(join(spaceData, "stillfail.pid"), `${spaceOldPid}\n`);
+    writeFileSync(join(spaceData, "run", "station.json"), `{"pid": ${spaceOldPid}, "startedAt": 1700000000001}\n`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+
+    const bBooted = join(ms.root, "space-b-booted");
+    writeFileSync(join(ms.root, "release", "stillfail", "VERSION"), "space-B\n");
+    writeFileSync(
+      join(ms.root, "release", "stillfail", "bin", "stillfail"),
+      `#!/bin/sh\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nflock -n 9 || exit 45\nprintf '{"pid": %s, "startedAt": 1700000088888}\\n' "$$" > "$STILLFAIL_DATA/run/station.json"\ntouch "${bBooted}"\nsleep 15\n`,
+      { mode: 0o755 },
+    );
+    execFileSync("tar", ["-czf", join(ms.root, "release.tar.gz"), "-C", join(ms.root, "release"), "stillfail"]);
+
+    const sr = ms.run([], { STILLFAIL_DATA: spaceData, STILLFAIL_START_WAIT: "5" }, installScript("https://app.still.fail", "stable", "en"));
+    assert.equal(sr.status, 0, `spaced STILLFAIL_DATA upgrade failed: ${sr.out}`);
+    assert.equal(existsSync(bBooted), true, "spaced STILLFAIL_DATA stopped A and booted B");
+    assert.equal(readFileSync(join(spaceData, "app", "VERSION"), "utf8"), "space-B\n");
+    spaceNewPid = Number(readFileSync(join(spaceData, "stillfail.pid"), "utf8").trim());
+
+    // 5. Symlinked STILLFAIL_DATA (e.g. after `stillfail move` leaves ~/.stillfail -> /mnt/disk/stillfail):
+    //    launcher argv carries resolved realpath (--app <real>/app --data <symlink>), and is_our_station_pid matches it.
+    const movedReal = join(ms.root, "moved-disk", "stillfail");
+    const movedLink = join(ms.home, ".stillfail-moved");
+    mkdirSync(join(movedReal, "mesh"), { recursive: true });
+    mkdirSync(join(movedReal, "run"), { recursive: true });
+    mkdirSync(join(movedReal, "app", "mesh", "target", "release"), { recursive: true });
+    mkdirSync(join(movedReal, "app", "bin"), { recursive: true });
+    symlinkSync(movedReal, movedLink);
+    writeFileSync(join(movedReal, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    writeFileSync(join(movedReal, "app", "VERSION"), "moved-A\n");
+    const movedRealExe = join(movedReal, "app", "mesh", "target", "release", "stillfail-station");
+    writeFileSync(
+      movedRealExe,
+      `#!/bin/sh\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nflock -n 9 || exit 46\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n`,
+      { mode: 0o755 },
+    );
+    const movedChild = spawn(movedRealExe, ["run", "--app", join(movedReal, "app"), "--data", movedLink], {
+      env: { ...process.env, STILLFAIL_DATA: movedLink },
+      stdio: "ignore",
+    });
+    const movedOldPid = movedChild.pid!;
+    let movedNewPid = 0;
+    try {
+      writeFileSync(join(movedReal, "stillfail.pid"), `${movedOldPid}\n`);
+      writeFileSync(join(movedReal, "run", "station.json"), `{"pid": ${movedOldPid}, "startedAt": 1700000000002}\n`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      const movedBooted = join(ms.root, "moved-b-booted");
+      writeFileSync(join(ms.root, "release", "stillfail", "VERSION"), "moved-B\n");
+      writeFileSync(
+        join(ms.root, "release", "stillfail", "bin", "stillfail"),
+        `#!/bin/sh\nexec 9>"$STILLFAIL_DATA/run/station.lock"\nflock -n 9 || exit 47\nprintf '{"pid": %s, "startedAt": 1700000099999}\\n' "$$" > "$STILLFAIL_DATA/run/station.json"\ntouch "${movedBooted}"\nsleep 15\n`,
+        { mode: 0o755 },
+      );
+      execFileSync("tar", ["-czf", join(ms.root, "release.tar.gz"), "-C", join(ms.root, "release"), "stillfail"]);
+      const mrMoved = ms.run([], { STILLFAIL_DATA: movedLink, STILLFAIL_START_WAIT: "5" }, installScript("https://app.still.fail", "stable", "en"));
+      assert.equal(mrMoved.status, 0, `symlinked STILLFAIL_DATA upgrade failed: ${mrMoved.out}`);
+      assert.equal(existsSync(movedBooted), true, "symlinked STILLFAIL_DATA stopped resolved-path A and booted B");
+      assert.equal(readFileSync(join(movedReal, "app", "VERSION"), "utf8"), "moved-B\n");
+      movedNewPid = Number(readFileSync(join(movedReal, "stillfail.pid"), "utf8").trim());
+    } finally {
+      try { process.kill(movedOldPid, "SIGKILL"); } catch {}
+      if (movedNewPid) { try { process.kill(movedNewPid, "SIGKILL"); } catch {} }
+    }
+  } finally {
+    if (spaceOldPid) { try { process.kill(spaceOldPid, "SIGKILL"); } catch {} }
+    if (spaceNewPid) { try { process.kill(spaceNewPid, "SIGKILL"); } catch {} }
+    ms.done();
+  }
+});
+

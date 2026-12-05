@@ -1,0 +1,132 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_devices"
+
+pub struct AndroidTvDevice {
+  pub id : String
+  pub workspace : String
+  pub target : String
+  pub protocols : Array[String]
+}
+
+struct AndroidAdbTarget { host : String; port : Int }
+
+fn adb_target(spec : String, fallback : Int) -> Result[AndroidAdbTarget,station_devices::AndroidTvError] {
+  let colons = spec.split(":").length()-1
+  let has_port = if spec.starts_with("[") { spec.contains("]:") } else { colons == 1 }
+  let (host,port) = if has_port {
+    match station_devices::host_port(spec) {
+      Some(p) => (p.host,p.port)
+      None => return Err(android_error("invalid_params","invalid Android TV address"))
+    }
+  } else {
+    (if spec.starts_with("[") && spec.ends_with("]") { spec.slice(1,spec.length()-1) } else { spec },fallback)
+  }
+  if host == "" || host.starts_with("-") || port < 1 || port > 65535 {
+    return Err(android_error("invalid_params","invalid Android TV address"))
+  }
+  let bytes = host.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if !(station_common::is_ascii_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+      c == 45 || c == 46 || c == 58 || c == 37 || c == 95) {
+      return Err(android_error("invalid_params","invalid Android TV address"))
+    }
+  }
+  Ok(AndroidAdbTarget::{host,port})
+}
+
+fn AndroidAdbTarget::serial(self : AndroidAdbTarget) -> String {
+  let host = if self.host.contains(":") { "["+self.host+"]" } else { self.host }
+  host+":"+self.port.to_string()
+}
+
+fn AndroidAdb::ensure_connected(self : AndroidAdb, w : World, stop : host_runtime::CancelToken, target : AndroidAdbTarget) -> Result[String,station_devices::AndroidTvError] {
+  let serial = target.serial()
+  let connect = self.exec(w,stop,["connect",serial],65536,20000)?
+  let output = station_common::ascii_lower(connect.details())
+  if connect.code != 0 || output.contains("unable to connect") || output.contains("failed to connect") || output.contains("refused") || output.contains("cannot connect") {
+    return Err(android_error("connect_failed","adb connect "+serial+" failed: "+connect.details()))
+  }
+  let state = self.exec(w,stop,["-s",serial,"get-state"],65536,20000)?
+  if state.details().contains("unauthorized") {
+    return Err(android_error("adb_unauthorized","TV ADB debugging is unauthorized; approve the prompt on the TV screen"))
+  }
+  if state.code != 0 || state.stdout.to_string().trim() != "device" {
+    return Err(android_error("connect_failed","adb device "+serial+" is not ready: "+state.details()))
+  }
+  Ok(serial)
+}
+
+fn android_adb_target(data : String, device : AndroidTvDevice, shot : Bool) -> Result[AndroidAdbTarget,station_devices::AndroidTvError] {
+  let credentials = match load_device_credentials(data,device.workspace,device.id) {
+    Ok(c) => c
+    Err(e) => return Err(android_error("internal_error",e))
+  }
+  if let Some(adb) = base_codec::json_get(credentials.unwrap_or(base_codec::json_null()),"adb") {
+    let host = station_common::json_str_field(adb,"host").unwrap_or("")
+    let port = station_common::json_int_field(adb,"port").unwrap_or(0)
+    let spec = if host.contains(":") { "["+host+"]" } else { host }
+    return adb_target(spec+":"+port.to_string(),5555)
+  }
+  for protocol in device.protocols { if protocol == "adb" { return adb_target(device.target,5555) } }
+  if shot {
+    Err(android_error("not_supported","screenshot requires the adb protocol to be paired on this Android TV"))
+  } else {
+    Err(android_error("auth_failed","Android TV has no paired ADB protocol (pair adb first)"))
+  }
+}
+
+pub struct AndroidTvPicture { pub png : Bytes; pub width : Int; pub height : Int }
+
+pub fn android_tv_screenshot(w : World, stop : host_runtime::CancelToken, data : String, device : AndroidTvDevice) -> Result[AndroidTvPicture,station_devices::AndroidTvError] {
+  let target = android_adb_target(data,device,true)?
+  with_android_adb(w,stop,data,fn(adb : AndroidAdb) -> Result[AndroidTvPicture,station_devices::AndroidTvError] {
+    let serial = adb.ensure_connected(w,stop,target)?
+    let result = adb.exec(w,stop,["-s",serial,"exec-out","screencap","-p"],station_devices::ATV_MAX_SCREENSHOT_BYTES,25000)?
+    if result.code != 0 { return Err(android_error("adb_failed","screencap failed: "+result.details())) }
+    let size = match station_devices::parse_png_dimensions(result.stdout) {
+      Ok(s) => s
+      Err(e) => return Err(android_error("invalid_screenshot",e))
+    }
+    Ok(AndroidTvPicture::{png:result.stdout,width:size.width,height:size.height})
+  })
+}
+
+pub fn android_tv_protocols(row : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  if let Some(Arr(protocols)) = base_codec::json_get(row,"protocols") {
+    for protocol in protocols {
+      if let Str(name) = protocol {
+        if station_devices::is_android_tv_protocol(name) { out.push(name) }
+      }
+    }
+  }
+  out
+}
+
+// The raw ADB client reaches the private server only through a device-bound guard.
+pub fn with_android_tv_adb_socket(w : World, stop : host_runtime::CancelToken, data : String, device : AndroidTvDevice, use : (Int) -> Result[Unit,String]) -> Result[Unit,station_devices::AndroidTvError] {
+  let target = android_adb_target(data,device,false)?
+  with_android_adb(w,stop,data,fn(adb : AndroidAdb) -> Result[Unit,station_devices::AndroidTvError] {
+    let serial = adb.ensure_connected(w,stop,target)?
+    let server = adb.socket_connect(w)
+    if server < 0 { return Err(android_error("adb_failed","the isolated ADB server did not take a connection")) }
+    let (mesh,peer) = match host_runtime::socketpair() {
+      Ok(fds) => fds
+      Err(e) => { tcp_close(w,server); return Err(android_error("adb_failed",e)) }
+    }
+    let mut result = Ok(())
+    scope(w,fn(s : Scope) -> Unit {
+      spawn(s,fn() -> Unit {
+        let _ = serve_android_adb_guard(w,stop,peer,server,serial)
+        tcp_close(w,peer)
+        tcp_close(w,server)
+      })
+      result = use(mesh)
+      host_runtime::cancel(stop)
+    })
+    match result { Ok(_) => Ok(()); Err(e) => Err(android_error("adb_failed",e)) }
+  })
+}

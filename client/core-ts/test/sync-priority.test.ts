@@ -188,7 +188,7 @@ const batchGets = (host: FakeHost) => host.requests.filter((r) => r.method === "
 
 test("a_history_batch_from_a_station_from_before_streams_is_read_whole_all_the_same", async () => {
   const { host, core } = await started(manyChats(60, 3), 0, undefined, (s) => void (s.batches.ndjson = false));
-  assert.deepEqual(batchGets(host).map((b) => b.length), [40, 21, 1]);
+  assert.deepEqual(batchGets(host).map((b) => b.length), [21, 10, 10, 10, 10]);
   for (const id of [1, 30, 60]) assert.deepEqual(core.inner.data.logNumbers("entry", ST, String(id)), [1, 2, 3]);
   assert.equal(core.inner.data.get({ topic: "session", station: ST, key: "k1" }) !== undefined, true);
   core.close();

@@ -1,10 +1,9 @@
 // GET /events (admin/mod.rs): every change to what the API shows, pushed as it happens (src/api/events.ts).
 import { type Request, error, param } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
-import { RUNTIME_KINDS } from "../../agents/runtime.ts";
-import { clientProfileServices, clientRuntimes } from "../runtime-compat.ts";
 import { jobSeen, sessionSeen } from "../seen.ts";
 import { readOnly } from "../../mesh/credential.ts";
+import { langOf } from "../../ops/i18n.ts";
 
 /// A query's values for `name`, in order (`asked.params`).
 const all = (r: Request, name: string) => r.query.filter(([k]) => k === name).map(([, v]) => v);
@@ -50,15 +49,11 @@ export const routes = ({ events, sessionExists, store }: Tools): Route[] => [
             .filter((key) => sessionExists(key) && (store === undefined || sessionSeen(store, r.viewer, key)))
             .slice(0, 16)
         : null;
-      // `overviewPatch=1`: client accepts top-level `overview-patch` deltas after its baseline; restricted to clients
-      // that declare full runtime & profile-services support so legacy `runtime-compat` streams always project full overviews.
-      const headers = r.headers ?? {};
-      const supported = clientRuntimes(headers);
-      const overviewPatch =
-        param(r, "overviewPatch") === "1" &&
-        RUNTIME_KINDS.every((k) => supported.has(k)) &&
-        clientProfileServices(headers);
-      return events.open(r.viewer, r.lang, param(r, "host") === "1", live, logs, param(r, "since") ?? null, param(r, "brief") === "1", logins, running, spare, overviewPatch);
+      // `overviewPatch=1`: client accepts top-level `overview-patch` deltas after its baseline; `runtime-compat.ts`
+      // projects `overview-patch` frames with the same `Overview` rules as full `overview`, so clients behind the
+      // station's newest runtime list stay on incremental patches instead of falling back to full broadcasts.
+      const overviewPatch = param(r, "overviewPatch") === "1";
+      return events.open(r.viewer, langOf(param(r, "lang") ?? r.lang), param(r, "host") === "1", live, logs, param(r, "since") ?? null, param(r, "brief") === "1", logins, running, spare, overviewPatch, { noping: param(r, "noping") === "1", signal: r.signal, hub: r.hubEvents });
     },
   },
 ];

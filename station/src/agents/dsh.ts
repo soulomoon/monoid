@@ -19,7 +19,8 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { facts } from "../accounts/catalog.ts";
 import { seesImages } from "../accounts/models.ts";
-import { Said, stationLang, tr } from "../ops/i18n.ts";
+import { Said } from "../ops/i18n.ts";
+import { code } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { peerHttpBase } from "../tools/http.ts";
 import { chars } from "./live.ts";
@@ -28,6 +29,7 @@ import { DSH_KEY, dshRoute, expandRoute, profileEnv, profileModel, type DshRoute
 import type { RunnerInfo } from "./runner.ts";
 import { cleanEnv, failureOf, uuid, type FailureReason, type OpenOptions, type TurnOutcome } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 type Env = Record<string, string | undefined>;
@@ -164,7 +166,7 @@ export async function sessionDir(home: string, sessionId: string): Promise<strin
 }
 
 /// What failed a turn, from dsh's error (its code first: AUTH, RATE_LIMIT, QUOTA, UNKNOWN_MODEL, …). What the program
-/// reads a process by does this (mb/src/dsh `classify_failure`, `outcome_of`); this is what it is held to.
+/// reads a process by does this (stillfail-pion `classify_failure`, `outcome_of`); this is what it is held to.
 export const classifyFailure = (code: string, text: string): FailureReason =>
   failureOf(`${code} ${text}`, { authCodes: ["auth", "missing_credential", "invalid_credential"], limit: ["insufficient balance"] });
 
@@ -183,7 +185,7 @@ export function outcomeOf(reason: Json): TurnOutcome {
 /// The turn as its handled lines leave it. `prompted`: a turn of ours is asked for and has not started yet.
 export type Turn = TurnState & { prompted: boolean };
 
-/// Its live steps as the program keeps them (mb/src/dsh `Live::state`): the steps open with what each is, a stream
+/// Its live steps as the program keeps them (stillfail-pion `Live::state`): the steps open with what each is, a stream
 /// block's call, where the turn stands with the model.
 export type DshLiveState = { open: [string, string][]; calls: [string, string][]; phase: string | null };
 
@@ -244,6 +246,7 @@ export class DshDriver extends OwnProcessDriver<DshSession> {
     env.DSH_TELEMETRY_MODE ??= "DISABLED";
     env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
     env[MCP_TOKEN_VAR] = options.mcpToken;
+    applyGitIdentityEnv(env, options.gitIdentity);
 
     const session = new DshSession(this, "", { busy: false, prompted: false, aborting: false, closed: false }, null, events);
     session.toolsUrl = options.mcpUrl;
@@ -263,7 +266,7 @@ export class DshDriver extends OwnProcessDriver<DshSession> {
       // connection refused there is this machine's own, and was told as the model provider's).
       if (error instanceof NoTools) {
         log.warn("agents::dsh", "dsh could not mount the station's tools", { session: options.key, error: error.message });
-        throw new Said(tr(stationLang(), "station.dsh.noTools"));
+        throw new Said(code("station.dsh.noTools"));
       }
       throw error;
     }
@@ -285,7 +288,7 @@ export class DshDriver extends OwnProcessDriver<DshSession> {
   }
 }
 
-/// A session: what its driver's lines do to its turn and its live steps is the program's to read (mb/src/dsh), which
+/// A session: what its driver's lines do to its turn and its live steps is the program's to read (stillfail-pion), which
 /// gives this the answers to its requests.
 export class DshSession extends OwnProcessSession<Turn> {
   constructor(driver: DshDriver, sessionId: string, turn: Turn, live: DshLiveState | null, events: Events) {

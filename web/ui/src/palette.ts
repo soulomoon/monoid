@@ -1,6 +1,5 @@
-// still.fail's colours, the one place they are written: the web's pages take them as CSS variables
-// (web/src/styles/global.css.ts) and the app as its palette (libs/ui/src/controls/palette_data.mbt, made from this by
-// scripts/palette.ts). "#RRGGBB" or "#RRGGBBAA"; tone(ink): a tone's ground, its ink at the theme's TONE opacity.
+// still.fail's colours: the web's pages take them as CSS variables (web/src/styles/global.css.ts); the app's palette
+// (pion/ui's sf palette_data.pion) is kept the same by hand, scripts/tokens.ts holding each ink to its contrast floor. "#RRGGBB" or "#RRGGBBAA"; tone(ink): a tone's ground, its ink at the theme's TONE opacity.
 
 /** A tone's ground: `ink` at the theme's opacity (TONE). */
 export type Tone = { tone: string };

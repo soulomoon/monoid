@@ -1,0 +1,148 @@
+import "host_runtime"
+import "base_codec"
+import "station_common"
+import "footprint"
+import "station_sys"
+
+extern "C" fn upkeep_sync(path : Ptr) -> Int
+extern "C" fn upkeep_lock_marker(path : Ptr, marker : Ptr) -> Int
+extern "C" fn upkeep_link(old : Ptr,new : Ptr) -> Int
+extern "C" fn upkeep_file_fingerprint(path : Ptr, buf : Ptr, cap : Int) -> Int
+extern "C" fn rename(old : Ptr,new : Ptr) -> Int
+
+// Hard link `from` to `to`, failing if `to` already exists (POSIX link / Win32 CreateHardLinkW).
+pub fn hard_link(from : String, to : String) -> Int {
+  let rc = upkeep_link(from.as_cstr(), to.as_cstr())
+  let _ = from.length()
+  let _ = to.length()
+  rc
+}
+
+// Nanosecond-resolution regular-file fingerprint: Ok(Some(fp)) for a regular file, Ok(None) ONLY on ENOENT,
+// Err("invalid_file") for symlink/dir/special, Err("unreadable") for other lstat errors (e.g. EACCES/ENOTDIR).
+pub fn file_fingerprint(path : String) -> Result[Option[String], String] {
+  let cap = 256
+  let buf = ptr_alloc(cap.to_int64())
+  let n = upkeep_file_fingerprint(path.as_cstr(), buf, cap)
+  let _ = path.length()
+  let res : Result[Option[String], String] = if n == 0 {
+    Ok(None)
+  } else if n == -2 {
+    Err("invalid_file")
+  } else if n < 0 {
+    Err("unreadable")
+  } else {
+    Ok(Some(bytes_from_ptr(buf, n).to_string()))
+  }
+  ptr_free(buf)
+  res
+}
+
+// Resolve the configured data prefix only. Links below sessions still have
+// to pass the workspace's exact canonical path check.
+fn archive_path(given_data : String,given : String) -> String {
+  let data = slashed(given_data)
+  let path = slashed(given)
+  if path.starts_with(data + "/sessions/") {
+    match real(data) { Some(root) => return root + path.slice(data.length(),path.length()); None => () }
+  }
+  path
+}
+
+// The session owner holds its archive lease for the entire call. Recheck the
+// lease after slow disk operations. Only canonical station rooms qualify.
+pub fn pack_workspace(w : World,t : host_runtime::CancelToken,data : String,workspace : String,ready : () -> Bool) -> Result[Unit,String] {
+  // (its tar, find and zstd are POSIX programs Windows lacks: the workspace stays as it is there, its transcripts packed)
+  if station_sys::os_name() == "win32" { return Err("workspace archives are not made on Windows yet") }
+  let ws = archive_path(data,workspace)
+  let room = match room_for(data,ws) { Some(r) => r; None => return Err("workspace has no station room") }
+  if ws != room + "/workspace" || real(ws) != Some(ws) { return Err("workspace path changed") }
+  if !ready() || host_runtime::cancelled(t) { return Err("archive cancelled") }
+  let archive = room + "/workspace.tar.zst"
+  let retiring = room + "/workspace.retiring"
+  if stat(archive).kind != 0 || stat(retiring).kind != 0 { return Err("inspect the existing workspace archive before packing") }
+  let ask = FootprintAsk::{path:ws,stop_after:2147483648L,max_entries:1000000,max_duration_ms:60000}
+  let measure = footprint::answer(ask.to_json(),"/")
+  if !station_common::json_bool_field(measure,"complete").unwrap_or(false) || station_common::json_int64_field(measure,"size").unwrap_or(2147483649L) > 2147483648L { return Err("workspace exceeds the archive budget") }
+  let locks : Array[String] = []
+  let temp = room + "/workspace.tar.zst.writing"
+  if stat(temp).kind != 0 { return Err("unfinished archive staging file exists") }
+  let result = write_archive(w,t,data,ws,room,temp,archive,retiring,ready,locks)
+  let _ = fs_remove(w,temp)
+  if result.is_err() && stat(archive).kind == 0 {
+    for path in locks {
+      if fs_read(w,path).unwrap_or("") == "still.fail archived workspace: " + room + "\n" { let _ = fs_remove(w,path) }
+    }
+  }
+  result
+}
+
+fn verify_archive_tree(w : World,t : host_runtime::CancelToken,trusted_root : String,ws : String,room : String,archive : String) -> Result[Unit,String] {
+  let verify_dir = room + "/workspace.verify"
+  let cleanup = host_runtime::CancelToken::new()
+  if stat(verify_dir).kind != 0 {
+    remove_tree_under_root_cancellable(w,cleanup,trusted_root,verify_dir,5000)?
+  }
+  if !fs_mkdir_p(w,verify_dir) { return Err("cannot create archive verification directory") }
+  let res = fn() -> Result[Unit,String] {
+    let _ = command(w,t,["env","-u","TAR_OPTIONS","tar","--zstd","-C",verify_dir,"-xf",archive],600000)?
+    compare_trees(w,t,ws,verify_dir,600000)
+  }()
+  let _ = remove_tree_under_root_cancellable(w,cleanup,trusted_root,verify_dir,5000)
+  res
+}
+
+fn write_archive(w : World,t : host_runtime::CancelToken,data : String,ws : String,room : String,temp : String,archive : String,retiring : String,ready : () -> Bool,locks : Array[String]) -> Result[Unit,String] {
+  // Walk links as links, refusing special files and mount crossings. The
+  // NUL-delimited manifest also catches entries added while tar was reading.
+  check_mounts(w,t,ws)?
+  let before = workspace_manifest(w,t,ws,60000)?
+  let dots = command(w,t,["find",ws,"-xdev","-type","f","-name",".git","-print0"],60000)?
+  let marker = "still.fail archived workspace: " + room + "\n"
+  let repos = real(data + "/repos")
+  for path in dots.split("\x00") {
+    if path == "" { continue }
+    let text = fs_read(w,path)?.trim()
+    if !text.starts_with("gitdir: ") { continue }
+    let given = text.slice(8,text.length())
+    let base = path.slice(0,path.length()-4)
+    let admin = match real(if given.starts_with("/") { given } else { base + given }) { Some(a) => a; None => continue }
+    if within(admin,ws) { continue }
+    let root = match repos { Some(r) => r; None => continue }
+    if !admin.starts_with(root + "/") { continue }
+    let parts = admin.slice(root.length()+1,admin.length()).split("/")
+    let n = parts.length()
+    if n < 4 || parts[n-3] != ".git" || parts[n-2] != "worktrees" { continue }
+    let backlink = fs_read(w,admin + "/gitdir")?.trim()
+    if archive_path(data,backlink) != path { return Err("worktree registration does not belong to this checkout") }
+    let locked = admin + "/locked"
+    let code = upkeep_lock_marker(locked.as_cstr(),marker.as_cstr())
+    if code < 0 { return Err("cannot protect archived worktree") }
+    if code == 1 || fs_read(w,locked).unwrap_or("") == marker { locks.push(locked) }
+  }
+  let encoded : Array[base_codec::Json] = []
+  for path in locks { encoded.push(base_codec::json_str(path)) }
+  fs_write_atomic_bytes(room + "/workspace-locks.json",base_codec::json_stringify(base_codec::json_arr(encoded)).to_bytes())?
+  if stat(temp).kind != 0 { return Err("workspace archive staging file already exists") }
+  let trusted_root = real(data).unwrap_or(data)
+  if upkeep_is_macos() == 1 {
+    let tar = ["env","-u","TAR_OPTIONS","tar","--zstd","--one-file-system","-C",ws,"-cf",temp,"."]
+    let _ = command(w,t,tar,600000)?
+    let _ = command(w,t,["zstd","-q","-t","--",temp],600000)?
+    verify_archive_tree(w,t,trusted_root,ws,room,temp)?
+  } else {
+    let tar = ["env","-u","TAR_OPTIONS","tar","--zstd","--format=gnu","--one-file-system","-C",ws,"-cf",temp,"."]
+    let _ = command(w,t,tar,600000)?
+    let _ = command(w,t,["zstd","-q","-t","--",temp],600000)?
+    let _ = command(w,t,["env","-u","TAR_OPTIONS","tar","--zstd","-C",ws,"-df",temp],600000)?
+  }
+  if before != workspace_manifest(w,t,ws,60000)? || !ready() || host_runtime::cancelled(t) { return Err("workspace changed during archive") }
+  if upkeep_sync(temp.as_cstr()) != 0 || upkeep_link(temp.as_cstr(),archive.as_cstr()) != 0 { return Err("cannot publish verified workspace archive") }
+  if upkeep_sync(room.as_cstr()) != 0 { return Err("cannot sync workspace archive") }
+  if rename(ws.as_cstr(),retiring.as_cstr()) != 0 { let _ = fs_remove(w,archive); return Err("cannot retire the workspace") }
+  if !fs_mkdir_p(w,ws) { return Err("restore the workspace from workspace.retiring") }
+  if upkeep_copy_mode(retiring.as_cstr(),ws.as_cstr()) != 0 { return Err("cannot copy workspace mode") }
+  if upkeep_sync(room.as_cstr()) != 0 { return Err("cannot sync the new workspace") }
+  remove_tree_under_root_cancellable(w,t,trusted_root,retiring,600000)?
+  Ok(())
+}

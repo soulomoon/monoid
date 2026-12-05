@@ -1,0 +1,187 @@
+import "base_codec"
+import "host_runtime"
+import "js_json"
+import "parse_cursor"
+import "pieces"
+import "proc"
+import "station_drivers"
+import "station_sys"
+
+// Cursor (`cursor`) host driver and shared Cursor-wire loop reused by GitHub Copilot
+// (`copilot->cursor` hosting). Reuses `station_drivers::build_cursor_launch` / `encode_cursor_*`
+// and `parse_cursor::Session`.
+
+fn find_cursor_sdk(w : World, data : String) -> Option[String] {
+  for cand in station_drivers::cursor_sdk_candidates(data, "/") {
+    if fs_exists(w, cand + "/package.json") {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+fn read_cursor_key(profile_home : String) -> Option[String] {
+  let path = profile_home + "/cursor/auth.json"
+  match station_sys::read_file_strict(path) {
+    Ok(b) => station_drivers::parse_cursor_auth_key(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn cursor_session_exists(w : World, profile_home : String, sid : String) -> Bool {
+  if !is_valid_bridge_session_id(sid) { return false }
+  fs_exists(w, station_drivers::cursor_session_file(profile_home, sid, "/"))
+}
+
+fn materialize_rules_folder(plan : station_drivers::RulesFolderPlan) -> Result[Unit, String] {
+  if !station_sys::mkdir_p(plan.rules_dir) {
+    return Err("cannot create rules directory for " + plan.runtime_name)
+  }
+  if !station_sys::write_file_atomic(plan.rule_file_path, plan.rule_text.to_bytes()) {
+    return Err("cannot write rules file for " + plan.runtime_name)
+  }
+  let _ = station_sys::unlink(plan.remove_agents_md_path)
+  match (plan.skills_source, plan.skills_link_path) {
+    (Some(src), Some(dst)) if src != "" && dst != "" => {
+      if station_sys::lstat_raw(dst).is_none() {
+        let _ = station_sys::symlink(src, dst, is_dir=true)
+      }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+fn cursor_prepare_launch(
+  profile_home : String,
+  skey : String,
+  instr : String,
+  skills : Option[String],
+) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(profile_home + "/cursor/sessions")
+  let plan = station_drivers::plan_cursor_rules_folder(profile_home, skey, instr, skills, "/")
+  materialize_rules_folder(plan)
+}
+
+fn run_cursor_bridge_turn(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  prompt : String,
+  stop : host_runtime::CancelToken,
+  input : RunnerInput,
+  label : String,
+) -> Result[Unit, String] {
+  let initial_text = bridge_prompt_text(prompt)?
+  let setup_json = spec.setup_json.unwrap_or("{}")
+  let redact = bridge_redact_tokens(spec)
+  let is_copilot = spec.runtime is station_drivers::RuntimeKind::Copilot
+  let kind = spec.runtime
+  let model_opt = optional(input.model)
+  bridge_spawn_and_run(w, spec, stop, fn(child : proc::Child) -> Result[Unit, String] {
+    write_line(w, child, station_drivers::encode_cursor_open(setup_json))?
+    let parts = pieces::Pieces::new()
+    let stderr_tail = StderrTail::new()
+    let session = parse_cursor::Session::new(
+      parse_cursor::Turn::{ busy: false, aborting: false },
+      parse_cursor::Live::new(),
+    )
+    let deadline = clock_monotonic_us() + BRIDGE_HANDSHAKE_TIMEOUT_US
+    let mut opened = false
+    let mut seq = 0
+    while !host_runtime::cancelled(stop) {
+      if !opened && clock_monotonic_us() >= deadline {
+        return Err(label + " did not open the session in time")
+      }
+      if opened {
+        match input.inbox.receive() {
+          Some(raw_steer) => {
+            let steer_text = match bridge_prompt_text(raw_steer) {
+              Ok(t) => t
+              Err(_) => raw_steer
+            }
+            seq = seq + 1
+            write_line(w, child, station_drivers::encode_cursor_steer(seq, steer_text))?
+            if !input.report(Request::Written(input.key, input.turn)) {
+              return Err("station stopped")
+            }
+            let _ = input.report(Request::Read(input.key, input.turn))
+          }
+          None => ()
+        }
+      }
+      let err = proc::child_read_stderr_timeout(w, child, 65536, 0)?
+      match err {
+        Data(eb) => stderr_tail.push(eb)
+        _ => ()
+      }
+      match proc::child_read_stdout_timeout(w, child, 16384, match err { Data(_) => 0; _ => 50 })? {
+        Data(bytes) => {
+          for raw in parts.lines(bytes) {
+            if raw.length() > BRIDGE_MAX_FRAME_BYTES {
+              return Err("oversized " + label + " frame")
+            }
+            let line = raw.to_string()
+            if !opened {
+              match parse_direct_open_reply(kind, line) {
+                Some(Ok(sid)) => {
+                  opened = true
+                  if !input.report(Request::RuntimeId(input.key, input.turn, sid)) {
+                    return Err("station stopped")
+                  }
+                  seq = seq + 1
+                  let prompted_evs = session.prompted()
+                  let _ = bridge_emit_events(input, prompted_evs, redact)?
+                  let frame = if is_copilot && input.compact {
+                    station_drivers::encode_copilot_compact("compact:" + seq.to_string())
+                  } else {
+                    station_drivers::encode_cursor_prompt(seq, initial_text, model_opt)
+                  }
+                  write_line(w, child, frame)?
+                  if !input.report(Request::Written(input.key, input.turn)) {
+                    return Err("station stopped")
+                  }
+                  continue
+                }
+                Some(Err(emsg)) => return Err(bridge_redact_str(emsg, redact))
+                None => continue
+              }
+            }
+            if is_copilot {
+              match base_codec::json_parse(line) {
+                Ok(j) if field(j, "note") == "compacted" => {
+                  let _ = input.report(Request::Notice(input.key, input.turn, "会话上下文已压缩"))
+                  continue
+                }
+                _ => ()
+              }
+            }
+            match js_json::parse(line) {
+              Ok(parsed) => {
+                let said = session.line(parsed)
+                match bridge_emit_events(input, said.events, redact)? {
+                  // (one that ends without a state is nudged by the sessions actor, in a turn of its own: nudge.pion)
+                  Some(BridgeTurnOutcome::Completed) => return Ok(())
+                  Some(other) => return bridge_outcome_to_result(other, label, redact)
+                  None => ()
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          if parts.size > BRIDGE_MAX_FRAME_BYTES {
+            return Err("oversized " + label + " frame")
+          }
+        }
+        Eof => {
+          let _ = bridge_emit_events(input, session.cut_short(), redact)
+          if !opened {
+            return Err(stderr_tail.format(label + " disconnected before opening session", redact))
+          }
+          return Err(stderr_tail.format(label + " disconnected before the turn ended", redact))
+        }
+        Timeout => ()
+      }
+    }
+    Err("agent stopped")
+  })
+}

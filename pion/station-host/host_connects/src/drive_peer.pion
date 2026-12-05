@@ -1,0 +1,130 @@
+import "base_codec"
+import "host_mesh"
+import "station_common"
+
+// What another station reads of this one's drive with a grant of this one's (station/src/drive/module.ts
+// `driveForPeer`): its names walked, a file under them (a part from an offset; asked `whole`, the next piece of it, the
+// reader asking again for the rest), the originals let go once moved. The transport says which station asks and that it
+// is of the workspace; the grant is what says a member asked for it.
+
+// How much of a file is read at once as it is sent whole.
+let DRIVE_PIECE : Int = 1048576
+
+fn names_granted(request : base_codec::Json, g : DriveGrant, all : Bool) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(request, "names") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(n) if g.names.contains(n) => out.push(n); _ => () } } }
+    _ => if all { for n in g.names { out.push(n) } }
+  }
+  out
+}
+
+fn json_safe_offset(request : base_codec::Json) -> Int64 {
+  match base_codec::json_get(request, "offset") {
+    Some(Num(d, _)) if d >= 0.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => d.to_int64()
+    _ => -1L
+  }
+}
+
+fn grant_join(a : String, b : String) -> String { if a == "" { b } else { a + "/" + b } }
+
+fn drive_peer_answer(w : World, data : String, key : Bytes, request : base_codec::Json, workspace : Option[String], now : Int64, list : Option[DriveLister]) -> Result[(base_codec::Json, Option[Bytes]), DriveErr] {
+  let g = drive_grant_verify(key, station_common::json_str_field(request, "grant"), workspace, now)?
+  let viewer = drive_grant_viewer(g)
+  match station_common::json_str_field(request, "method").unwrap_or("") {
+    "drive.walk" => {
+      let names = names_granted(request, g, true)
+      let items = walk_drive(w, data, viewer, g.root, g.path, names, g.anywhere, list.unwrap_or(drive_lister(w, data, viewer, g.anywhere)))?
+      let out : Array[base_codec::Json] = []
+      for i in items { out.push(base_codec::json_obj([("path", base_codec::json_str(i.path)), ("dir", base_codec::json_bool(i.dir)), ("size", base_codec::json_int64(i.size))])) }
+      Ok((base_codec::json_obj([("items", base_codec::json_arr(out))]), None))
+    }
+    "drive.part" => {
+      let path = station_common::json_str_field(request, "path").unwrap_or("")
+      let offset = json_safe_offset(request)
+      if !drive_grant_covers(g, path) || offset < 0L { return Err(d_err(403, "permission", "that is not what was granted")) }
+      let whole = station_common::json_bool_field(request, "whole") == Some(true)
+      let (bytes, total, mtime, _) = drive_op_read(w, data, viewer, g.root, grant_join(g.path, path), offset, (if whole { DRIVE_PIECE } else { TRANSFER_CHUNK }).to_int64(), g.anywhere)?
+      if !whole {
+        return Ok((base_codec::json_obj([("data", base_codec::json_str(base_codec::base64_encode(bytes))), ("size", base_codec::json_int64(total)), ("mtime", base_codec::json_int64(mtime))]), None))
+      }
+      // (a piece at a time: its bytes end before the file does, and the reader asks again from there)
+      Ok((base_codec::json_obj([("size", base_codec::json_int64(total)), ("mtime", base_codec::json_int64(mtime))]), Some(bytes)))
+    }
+    "drive.release" => {
+      if !g.allow_move { return Err(d_err(403, "permission", "that grant copies, and does not move")) }
+      for name in names_granted(request, g, false) { drive_remove_or_trash(w, data, viewer, g.root, grant_join(g.path, name), g.anywhere)? }
+      Ok((base_codec::json_obj([]), None))
+    }
+    m => Err(d_err(400, "invalid_request", "unknown method " + m))
+  }
+}
+
+// The answer, or why not as a refusal the other station is told (with the drive's code).
+// (`list`: how its folders are listed, the drive's own unless given)
+pub fn drive_for_peer(w : World, data : String, key : Bytes, request : base_codec::Json, workspace : Option[String], now : Int64, list : Option[DriveLister] = None) -> Result[(base_codec::Json, Option[Bytes]), String] {
+  match drive_peer_answer(w, data, key, request, workspace, now, list) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.code + ": " + e.message)
+  }
+}
+
+// The drive's part on the mesh: other stations' `drive.*` answered (two threads), and the transfers into this station
+// run on a thread of their own, reading another station's files through the plane.
+pub struct DriveService {
+  peers : host_mesh::PeerQueue
+  transfers : DriveTransfers
+}
+
+pub fn DriveService::start(w : World, s : Scope, state : DriveHttpState, plane : host_mesh::PlaneInbox) -> DriveService {
+  let svc = DriveService::{ peers: host_mesh::PeerQueue::new(), transfers: state.transfers }
+  let data = state.data
+  let peers = svc.peers
+  for _ in 0..<2 {
+    spawn(s, fn() -> Unit {
+      while true {
+        match peers.recv() {
+          Some(req) => {
+            if req.is_cancelled() { req.discard_spool(); continue }
+            let answer = match state.grant_key() {
+              Err(e) => Err(e)
+              Ok(key) => {
+                let request = match base_codec::json_parse(req.request) { Ok(v) => v; Err(_) => base_codec::json_null() }
+                drive_for_peer(w, data, key, request, Some(req.workspace), clock_now_ms(w))
+              }
+            }
+            match answer {
+              Ok((j, bytes)) => req.answer(Ok(host_mesh::PeerAnswer::of(j, bytes)))
+              Err(e) => req.answer(Err(e))
+            }
+          }
+          None => break
+        }
+      }
+    })
+  }
+  let transfers = svc.transfers
+  spawn(s, fn() -> Unit {
+    let at = TransferPlace::{
+      data: data,
+      list: fn(viewer : DriveViewer, anywhere : Bool) -> DriveLister { drive_lister(w, data, viewer, anywhere) },
+      remote: fn(t : DriveTransfer) -> TransferSource {
+        peer_source(t, fn(station : String, ws : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
+          match plane.ask(Some(ws), station, request, None) {
+            Ok(a) => Ok(a.json())
+            Err(e) => Err(e)
+          }
+        })
+      },
+      now: fn() -> Int64 { clock_now_ms(w) },
+    }
+    transfers.serve(w, at)
+  })
+  let _ = plane.serve(["drive."], base_codec::json_obj([("drive", base_codec::json_int(1))]), svc.peers, 0L)
+  svc
+}
+
+pub fn DriveService::stop(self : DriveService) -> Unit {
+  self.peers.close()
+  self.transfers.close()
+}

@@ -16,6 +16,8 @@ import type { Args } from "../sessions/args.ts";
 import { chatList, chatRead, elsewhere, linkedSession, readAfar, scopeOf, sessionHistory } from "../sessions/others.ts";
 import { suggestArchive } from "../sessions/review.ts";
 import { STILLFAIL_SURFACE } from "../store/store.ts";
+import { sessionUsage } from "../read/usage.ts";
+import type { UsageGroup } from "../store/usage.ts";
 import type { Tool } from "./mcp.ts";
 import { slackTools } from "./slack.ts";
 
@@ -28,7 +30,7 @@ export const CHAT_POST = {
     "properties": {
       "to": {
         "type": "string",
-        "description": "CHANNEL/THREAD_TS: the thread attribute of the message you are answering; or a Feishu chat_id (oc_…) to begin a conversation there."
+        "description": "CHANNEL/THREAD_TS of the message you answer; or a Feishu chat_id (oc_…), open_id (ou_…) or email."
       },
       "send": {
         "type": "string",
@@ -192,8 +194,7 @@ export const CHAT_STATE = {
       "seconds": {
         "type": "integer",
         "minimum": 10,
-        "maximum": 3600,
-        "description": "For waiting: how long until the work brings you back; if nothing has by then, you are asked again (not with watch). A fallback only: something must watch the work. Where it truly cannot be watched, the shortest it could take."
+        "description": "For waiting: how long until the work brings you back; if nothing has by then, you are asked again (not with watch). A fallback only: something must watch the work. Where it truly cannot be watched, the shortest it could take. More than 3600 is taken as 3600."
       },
       "for": {
         "type": "string",
@@ -415,7 +416,7 @@ export const CHAT_CREATE = {
       "runtime": {
         "type": "string",
         "enum": RUNTIME_KINDS,
-        "description": "Its agent's runtime (dsh: DeepSeek Harness, grok: Grok Build, cursor: Cursor, devin: Devin, hermes: Hermes Agent, agy: Antigravity CLI, pi: Pi, codebuddy: CodeBuddy). With a model and no runtime: the opener's runtime."
+        "description": "Its agent's runtime (dsh: DeepSeek Harness, grok: Grok Build, cursor: Cursor, devin: Devin, hermes: Hermes Agent, agy: Antigravity CLI, pi: Pi, copilot: GitHub Copilot, kiro: Kiro, codebuddy: CodeBuddy). With a model and no runtime: the opener's runtime."
       },
       "model": {
         "type": "string",
@@ -545,6 +546,21 @@ function afar(hub: Hub, key: string, tool: "chat_read" | "session_history", args
   return moved === null ? null : readAfar(hub, key, moved.station, tool, { ...args, chat: ref });
 }
 
+/// Arguments agents often name otherwise, read as the declared name where that is left out (never declared, so the tool
+/// lists keep their weight): session_send's `chat` for `to` and `message` for `text`, session_history's `session` for
+/// `chat` (Pion `whole_agents.pion` `aliased_tool_args`).
+export function aliased(args: Args, pairs: readonly (readonly [string, string])[]): Args {
+  let out: Args | null = null;
+  for (const [name, alias] of pairs) {
+    if (args[name] !== undefined || typeof args[alias] !== "string") continue;
+    out ??= { ...args };
+    out[name] = args[alias];
+  }
+  return out ?? args;
+}
+const SEND_ALIASES = [["to", "chat"], ["text", "message"]] as const;
+const HISTORY_ALIASES = [["chat", "session"]] as const;
+
 /// `run` with `args`' files (and with `links` its text's local links) in folders macOS protects copied first
 /// (conversations.ts `staged`), the copies removed after.
 function withStaged(hub: Hub, key: string, args: Args, links: boolean, run: (args: Args) => Promise<string>): Promise<string> {
@@ -565,6 +581,26 @@ function stagedRun(hub: Hub, key: string, args: Args, links: boolean, run: (args
 }
 
 /// The hub's tools, in the Rust station's order (slack_api, second, is slack.ts's).
+export const SESSION_USAGE = {
+  name: "session_usage",
+  description:
+    "This session's own model usage so far: tokens, calls and estimated cost in all and by the person each turn worked for. Read-only; costs are API list-price estimates, not a bill. How usage is attributed: skill stillfail-chats.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+
+/// What `session_usage` says of the calls behind it: estimated at the models' API list prices, never what was paid.
+export const USAGE_ESTIMATE =
+  "cost: estimated at the models' API list prices (a Fast call twice its model's), not a bill; a subscription account pays none of it per call. unpricedCalls: calls of a model with no list price, counted in tokens only. person \"system:auto\": automated / unattended turns no person's message started (a job ending, a watch or notice waking the chat, another agent's letter), never put on whoever spoke last.";
+
+/// Session `key`'s usage (`session_usage`): its calls in all and by whom each turn worked for (`person`; null: no one's
+/// turn, a background one before any person wrote), as the usage page counts them. Only this session's.
+export function sessionUsageOf(hub: Hub, key: string): string {
+  const byPerson = new Map<string | null, UsageGroup[]>();
+  for (const g of hub.store.usageOfSessionByPerson(key)) byPerson.set(g.person, [...(byPerson.get(g.person) ?? []), g]);
+  const people = [...byPerson].map(([person, groups]) => ({ person, ...sessionUsage(groups) })).sort((a, b) => b.cost - a.cost || b.modelCalls - a.modelCalls);
+  return JSON.stringify({ session: key, total: sessionUsage(hub.store.usageOfSession(key)), byPerson: people, note: USAGE_ESTIMATE });
+}
+
 export function chatTools(hub: Hub): Tool[] {
   return [
     {
@@ -593,10 +629,14 @@ export function chatTools(hub: Hub): Tool[] {
     { ...CHAT_HISTORY, run: (key, args) => chatHistory(hub, key, args) },
     { ...CHAT_LIST, run: async (key, args, signal) => chatList(hub, key, args, signal) },
     { ...CHAT_READ, run: (key, args) => afar(hub, key, "chat_read", args) ?? chatRead(hub, key, args, undefined, scopeOf(hub, key)) },
-    { ...SESSION_SEND, run: (key, args) => withStaged(hub, key, args, false, (a) => sessionSend(hub, key, a)) },
+    { ...SESSION_SEND, run: (key, args) => withStaged(hub, key, aliased(args, SEND_ALIASES), false, (a) => sessionSend(hub, key, a)) },
     { ...CHAT_CREATE, run: (key, args) => withStaged(hub, key, args, false, (a) => chatCreate(hub, key, a)) },
     { ...CHAT_ARCHIVE, run: (key, args) => chatArchive(hub, key, args) },
     { ...CHAT_CONFIGURE, run: (key, args) => chatConfigure(hub, key, args) },
-    { ...SESSION_HISTORY, run: async (key, args) => afar(hub, key, "session_history", args) ?? sessionHistory(hub, args, scopeOf(hub, key)) },
+    { ...SESSION_HISTORY, run: async (key, given) => {
+      const args = aliased(given, HISTORY_ALIASES);
+      return afar(hub, key, "session_history", args) ?? sessionHistory(hub, args, scopeOf(hub, key));
+    } },
+    { ...SESSION_USAGE, run: async (key) => sessionUsageOf(hub, key) },
   ];
 }

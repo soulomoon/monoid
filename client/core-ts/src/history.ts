@@ -2,6 +2,7 @@
 // client draws the same thing. Messages in and out, state marks and the agent's own words are boundaries; the tool
 // calls and thinking between two boundaries fold into one group, named by its latest call (shapes: HistoryView).
 import { agentsOf, args, doing, epochMs, importantCall, kindOf, type Known, tasksOf, told, toolName } from "./activity.ts";
+import { AGY_FILE_INPUT_NAME } from "./agy-file-input.ts";
 import * as format from "./format.ts";
 import * as brand from "./brand.ts";
 import { current, t } from "./i18n.ts";
@@ -36,6 +37,8 @@ export type Context = {
   /// The title of a chat a link names, as the device's lists have it (views.ts `chatTitleOfLink`), for the calls that
   /// name one (chat_read, session_history, session_send); absent: none known.
   chatTitle?: (link: string) => string | undefined;
+  /// The words of a message sent as a file to read (agy-file-input.ts), by the file's path; absent: none known.
+  agyText?: (path: string) => string | undefined;
   /// Where the trees of its Markdown are kept on the device (markdown.ts); absent: read here only.
   md?: MdStore;
   /// Its latest turn has not ended: a waiting state it said may still be taken back.
@@ -181,7 +184,7 @@ type Shown = {
   sig: Sig;
   deps: unknown[];
   md: [string, unknown][];
-  names: [0 | 1 | 2, string, string | undefined][];
+  names: [0 | 1 | 2 | 3, string, string | undefined][];
   out: J;
   final: J;
   turn: { at: number | null; time: string | null } | null;
@@ -196,9 +199,13 @@ const pages: Page[] = [];
 /// How much of a history was made afresh (items, not taken again): what history.test.ts holds the keeping to.
 export const historyMade = { items: 0 };
 
-/// Whether the chats an item named by their links are titled as they were: the device's lists are not its history's.
-function titlesSame(made: Shown, chatTitle: Context["chatTitle"]): boolean {
-  for (const [which, link, title] of made.names) if (which === 2 && chatTitle?.(link) !== title) return false;
+/// Whether the chats an item named by their links are titled as they were, and any words read of a message file
+/// (agy-file-input.ts) stand as they were: the device's lists and kept words are not its history's.
+function titlesSame(made: Shown, chatTitle: Context["chatTitle"], agyText: Context["agyText"]): boolean {
+  for (const [which, key, value] of made.names) {
+    if (which === 2 && chatTitle?.(key) !== value) return false;
+    if (which === 3 && agyText?.(key) !== value) return false;
+  }
   return true;
 }
 
@@ -207,13 +214,13 @@ function mdSame(made: Shown, store: MdStore | undefined): boolean {
   return true;
 }
 
-function pageOf(held: J[], from: number, sig: Sig, day: number | null, store: MdStore | undefined, chatTitle: Context["chatTitle"]): Page | null {
+function pageOf(held: J[], from: number, sig: Sig, day: number | null, store: MdStore | undefined, chatTitle: Context["chatTitle"], agyText: Context["agyText"]): Page | null {
   for (let p = 0; p < pages.length; p++) {
     const page = pages[p];
     if (page.from !== from || page.sig !== sig || page.day !== day || page.held.length !== held.length) continue;
     let all = true;
     for (let i = 0; i < held.length && all; i++) all = page.held[i] === held[i];
-    if (!all || !page.made.every((m) => mdSame(m, store) && titlesSame(m, chatTitle))) continue;
+    if (!all || !page.made.every((m) => mdSame(m, store) && titlesSame(m, chatTitle, agyText))) continue;
     if (p > 0) pages.unshift(...pages.splice(p, 1));
     return page;
   }
@@ -637,7 +644,7 @@ export function parsePrompt(text: string): [Sourced[], string] {
 
 /// Cleans station-injected prompt wrappers (`[Quote] From ...`, `Attached files:`, pasted-text instructions) in a
 /// received user message so the person's own words stay front and center in the execution history.
-export function cleanReceivedMessageText(raw: string): string {
+export function cleanReceivedMessageText(raw: string, agyText?: (path: string) => string | undefined): string {
   let cleaned = raw.replace(
     /(?:^|\n\n)\[Quote\] From [^\n]+:\n((?:>[^\n]*(?:\n|$))+)(?:Their comment on it:[ \t]*([^\n]*)(?:\n|$))?/g,
     (full, passage: string, comment?: string) => {
@@ -656,23 +663,36 @@ export function cleanReceivedMessageText(raw: string): string {
     },
   );
   cleaned = cleaned.replace(
-    /(?:\n\n|^)The user pasted text into the composer; its full contents are in these text attachments\. Read them as part of the user's message:\n(?:- [^\n]+(?:\n|$))+/g,
-    "",
+    /(?:\n\n|^)The user pasted text into the composer; its full contents are in these text attachments\. Read them as part of the user's message:\n(?:- [^\n]+(?:\n|$))+\n*/g,
+    (m) => (m.startsWith("\n\n") ? "\n\n" : ""),
   );
   cleaned = cleaned.replace(
     /(?:\n\n|^)Attached files:\n((?:- [^\n]+(?:\n|$))+)/g,
     (_full, list: string) => {
-      const names = list
-        .trim()
-        .split("\n")
-        .map((l) => {
-          const m = /^- (?:\/|[A-Za-z]:\\).*? \((.+), \d+ bytes\)$/.exec(l.trim());
-          if (m?.[1]) return m[1];
-          const p = l.replace(/^- /, "").trim();
-          return p.split(/[/\\]/).filter(Boolean).pop() || p;
-        })
-        .filter(Boolean);
-      return names.length > 0 ? `\n[附件: ${names.join(", ")}]` : "";
+      const names: string[] = [];
+      const inlined: string[] = [];
+      for (const rawLine of list.trim().split("\n")) {
+        const line = rawLine.trim();
+        const m = /^- ((?:\/|[A-Za-z]:\\).*?) \((.+), \d+ bytes\)$/.exec(line);
+        if (m?.[1] && m[2]) {
+          if (AGY_FILE_INPUT_NAME.test(m[2])) {
+            const words = agyText?.(m[1]);
+            if (words !== undefined) {
+              inlined.push(words);
+              continue;
+            }
+          }
+          names.push(m[2]);
+          continue;
+        }
+        const p = line.replace(/^- /, "").trim();
+        const base = p.split(/[/\\]/).filter(Boolean).pop() || p;
+        if (base) names.push(base);
+      }
+      const parts: string[] = [];
+      if (inlined.length > 0) parts.push(inlined.join("\n\n"));
+      if (names.length > 0) parts.push(t("core-logic.history.attached", { names: names.join(", ") }));
+      return parts.length > 0 ? `\n${parts.join("\n")}` : "";
     },
   );
   return cleaned.replace(/\n{3,}/g, "\n\n").trim();
@@ -786,7 +806,7 @@ function made(live: J, cx: Context, keep: boolean): J {
   const day = cx.now !== undefined ? format.localDay(cx.now, cx.offsetMin) : null;
   // The same entries in the same context: the items it showed, as they were (its steps in flight, its phase or its
   // usage are what changed).
-  let page = sig !== null ? pageOf(held, from, sig, day, cx.md, cx.chatTitle) : null;
+  let page = sig !== null ? pageOf(held, from, sig, day, cx.md, cx.chatTitle, cx.agyText) : null;
   if (page === null) {
     page = itemsOf(held, from, cx, sig, day);
     if (sig !== null) {
@@ -1099,12 +1119,15 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
     return true;
   };
   const namesSame = (m: Shown) => {
-    for (const [which, key, name] of m.names) if ((which === 2 ? known.chatTitle?.(key) : (which === 0 ? known.tasks : known.agents)?.get(key)) !== name) return false;
+    for (const [which, key, name] of m.names) {
+      const cur = which === 3 ? cx.agyText?.(key) : which === 2 ? known.chatTitle?.(key) : (which === 0 ? known.tasks : known.agents)?.get(key);
+      if (cur !== name) return false;
+    }
     return true;
   };
 
   const place = (address: string | null, message: string | null = null) => (address === null ? null : format.place(cx.threads, address, cx.offsetMin, cx.workspaces, message));
-  const render = (item: Item, first: number, last: number, md: [string, unknown][], names: [0 | 1 | 2, string, string | undefined][]): J => {
+  const render = (item: Item, first: number, last: number, md: [string, unknown][], names: [0 | 1 | 2 | 3, string, string | undefined][]): J => {
     // Each tree of Markdown given and each name looked up, to know that the item made of them stands.
     const mdOf = (text: string) => {
       const tree = markdown(text, cx.md);
@@ -1178,7 +1201,12 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
               from = { name, slackUser: null, bound: false };
             }
             // A person's words are drawn as they wrote them; an agent's are Markdown, as a chat's page reads them.
-            const said = mentions(cleanReceivedMessageText(m.text), cx);
+            const agyText = (path: string) => {
+              const text = cx.agyText?.(path);
+              names.push([3, path, text]);
+              return text;
+            };
+            const said = mentions(cleanReceivedMessageText(m.text, agyText), cx);
             return [{ key: m.ts, from, text: said, place: place(m.thread, m.slack ? m.ts : null), ...(m.agent ? { md: mdOf(said) } : {}) }];
           }),
         };
@@ -1270,7 +1298,7 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
     if (kept !== undefined && kept.sig === sig && sameDeps(kept.deps, deps) && namesSame(kept) && mdSame(kept, cx.md)) return kept;
     if (sig !== null) historyMade.items++;
     const md: [string, unknown][] = [];
-    const names: [0 | 1 | 2, string, string | undefined][] = [];
+    const names: [0 | 1 | 2 | 3, string, string | undefined][] = [];
     const out = render(item, first, last, md, names);
     const m: Shown = { sig: sig!, deps, md, names, out, final: out, turn: null };
     if (keyed) shownKept.set(head, m);
@@ -1403,9 +1431,9 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
   const fileBrief = (files: string[]): string => {
     const names = Array.from(new Set(files.map((f) => f.split(/[/\\]/).filter(Boolean).pop() || f))).filter(Boolean);
     if (names.length === 0) return "";
-    if (names.length === 1) return `（${names[0]}）`;
-    if (names.length === 2) return `（${names[0]}、${names[1]}）`;
-    return `（${names[0]}、${names[1]} 等）`;
+    if (names.length === 1) return t("core-logic.history.brief.one", { a: names[0] });
+    if (names.length === 2) return t("core-logic.history.brief.two", { a: names[0], b: names[1] });
+    return t("core-logic.history.brief.more", { a: names[0], b: names[1] });
   };
   const formatTitle = (list: [string, string[], number][]) => {
     const joined = list.map(([k, files, n]) => did(k, files.length === 0 ? n : files.length)).join(t("core-logic.history.did.sep"));
@@ -1477,10 +1505,10 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
     let stepHint = hint(callText, callTool);
     if (said === null && st.scriptCount !== undefined) {
       if (st.scriptCount >= 2) {
-        said = `执行脚本（含 ${st.scriptCount} 项调用）`;
+        said = t("core-logic.history.script.many", { n: st.scriptCount });
         if (st.scriptTools) stepHint = st.scriptTools;
       } else {
-        said = "执行脚本";
+        said = t("core-logic.history.script.one");
       }
     }
     if (said === null && (name === "Read" || name === "Edit" || name === "Write")) {
@@ -1490,7 +1518,7 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
         const baseName = slash >= 0 ? file.slice(slash + 1) : file;
         const dirName = slash > 0 ? file.slice(0, slash) : "";
         const range = name === "Read" ? lineRangeOf(callText) : null;
-        said = range !== null ? `${baseName} · ${range[0]}–${range[1]} 行` : baseName;
+        said = range !== null ? t("core-logic.history.read.range", { name: baseName, a: range[0], b: range[1] }) : baseName;
         stepHint = dirName;
       }
     }
@@ -1546,13 +1574,13 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
     const baseName = slash >= 0 ? file.slice(slash + 1) : file;
     const dirName = slash > 0 ? file.slice(0, slash) : "";
     const ranges = run.map((m) => lineRangeOf(text(steps[m].call))).filter((r): r is [number, number] => r !== null);
-    let rangeText = `共 ${run.length} 次`;
+    let rangeText = t("core-logic.history.read.times", { n: run.length });
     let minStart: number | undefined;
     let maxEnd: number | undefined;
     if (ranges.length > 0) {
       minStart = Math.min(...ranges.map((r) => r[0]));
       maxEnd = Math.max(...ranges.map((r) => r[1]));
-      rangeText = `${minStart}–${maxEnd} 行（共 ${run.length} 段）`;
+      rangeText = t("core-logic.history.read.segments", { a: minStart, b: maxEnd, n: run.length });
     }
     let totalTook = 0;
     for (const m of run) {
@@ -1632,7 +1660,7 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
     }
     const isBrief = run.some((m) => timeline[steps[m].call]?.brief === true || (steps[m].result !== null && timeline[steps[m].result!]?.brief === true));
     return {
-      said: `${baseName} · ${run.length} 处修改`,
+      said: t("core-logic.history.edit.count", { name: baseName, n: run.length }),
       name: "Edit",
       hint: dirName,
       meta: totalTook >= 50 ? format.duration(totalTook) : "",
@@ -1732,7 +1760,11 @@ function pair(timeline: J[]): { steps: Step[]; stepAt: Map<number, number> } {
     }
     const isLoop = /\b(?:for|while)\s*\(|\.\s*(?:map|forEach)\s*\(/.test(callText);
     const allPostOrMark = innerSteps.length > 0 && innerSteps.every((j) => beginsItem(timeline[steps[j].call]));
-    if ((innerSteps.length === 1 && !isLoop) || allPostOrMark) {
+    // A script that failed after the call it would fold into went well (the station says so: transcript.ts
+    // `printedWell`) keeps both: folded, the call would show the script's failure.
+    const innerResult = innerSteps.length > 0 ? steps[innerSteps[innerSteps.length - 1]].result : null;
+    const failedAfter = st.result !== null && timeline[st.result]?.ok === false && innerResult !== null && timeline[innerResult]?.ok === true;
+    if (((innerSteps.length === 1 && !isLoop) || allPostOrMark) && !failedAfter) {
       st.unwrapped = true;
       const target = steps[innerSteps[innerSteps.length - 1]];
       target.result = st.result;

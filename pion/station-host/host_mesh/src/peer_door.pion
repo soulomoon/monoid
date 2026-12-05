@@ -1,0 +1,267 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "mesh_door"
+import "station_common"
+import "http"
+import "net"
+
+// /peer/<station>/<port>/<path> on the agents' door (tools/http.ts, mesh/peer-http.ts): a web service of another
+// station of the workspace, for programs on this machine. The door hands the connection to a thread that sends the
+// request, its path made the service's, through the plane's gateway: a loopback listener the plane holds, which
+// carries each connection it takes on `stillfail/http/1` as a forwarded one (`tcp: true`, as peer_forward's), its
+// bytes a chunk at a time each way at the pace the slower side takes them. One request a connection: the door asks
+// the service to close it after its answer, and keeps a redirect to the service itself under its /peer path.
+
+let GATE_LINE_MOST : Int = 4096
+let HEAD_MOST : Int = 65536
+let PEER_IDLE_MS : Int = 600000
+// The other station connected or not within the plane's own bound (forward_plane.pion `TUNNEL_MS`) and some.
+let GATE_WAIT_MS : Int = 25000
+
+// The station named (its name or id) and port of a /peer request, and the service's path.
+struct PeerTarget {
+  given : String
+  station : String
+  port : Int
+  path : String
+}
+
+fn peer_target(raw : String) -> Option[PeerTarget] {
+  if !raw.starts_with("/peer/") { return None }
+  let rest = raw.slice(6, raw.length())
+  let slash = rest.index_of("/")
+  if slash <= 0 { return None }
+  let given = rest.slice(0, slash)
+  let after = rest.slice(slash + 1, rest.length())
+  let cut = after.index_of("/")
+  let q = after.index_of("?")
+  let end = if cut >= 0 && (q < 0 || cut < q) { cut } else if q >= 0 { q } else { after.length() }
+  let digits = after.slice(0, end)
+  if digits == "" || digits.length() > 5 { return None }
+  let mut port = 0
+  for i in 0..<digits.length() {
+    let d = digits.code_unit_at(i) - 48
+    if d < 0 || d > 9 { return None }
+    port = port * 10 + d
+  }
+  if port < 1 || port > 65535 { return None }
+  let tail = after.slice(end, after.length())
+  let path = if tail == "" { "/" } else if tail.starts_with("?") { "/" + tail } else { tail }
+  Some(PeerTarget::{ given: given, station: http::url_decode(given), port: port, path: path })
+}
+
+// What the request's Connection headers name, every one of them (a request may say it more than once), in lower case.
+fn connection_named(headers : Array[(String,String)]) -> Array[String] {
+  let named : Array[String] = []
+  for h in headers {
+    let (name,value) = h
+    if station_common::ascii_lower(name) != "connection" { continue }
+    for t in value.split(",") { named.push(station_common::ascii_lower(t.trim())) }
+  }
+  named
+}
+
+// Headers that are the door's connection's own, not the request's.
+fn hop(name : String) -> Bool {
+  match station_common::ascii_lower(name) {
+    "host" | "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "te" | "trailer" => true
+    _ => false
+  }
+}
+
+fn plain(status : String, text : String) -> String {
+  "HTTP/1.1 " + status + "\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: " + text.to_bytes().length().to_string() + "\r\nconnection: close\r\n\r\n" + text
+}
+
+// Mounts /peer on the agents' door.
+pub fn register_peer_door(routes : host_http::Routes, inbox : PlaneInbox) -> Unit {
+  let gate = inbox.gate
+  routes.prefix("/peer", host_http::Route::Hijack(fn(req : host_http::Request) -> host_http::HijackDecision {
+    let t = match peer_target(req.head.path) {
+      Some(t) => t
+      None => return host_http::HijackDecision::Reject(host_http::Reply::{ status: 404, body: "a web service of another station is /peer/<station name or id>/<port>/<path>\n" })
+    }
+    let port = gate.load()
+    if port <= 0 { return host_http::HijackDecision::Reject(host_http::Reply::{ status: 503, body: "this station is not on the mesh yet; try again shortly\n" }) }
+    let upgrade = station_common::ascii_lower(req.head.header("upgrade").unwrap_or("")) != ""
+    let head = StringBuilder::new()
+    head.write_string(req.head.method + " " + t.path + " HTTP/1.1\r\nhost: 127.0.0.1:" + t.port.to_string() + "\r\n")
+    // (and those its Connection header names: they are the door's hop too, but an upgrade's own)
+    let pairs : Array[(String,String)] = []
+    for h in req.head.headers { pairs.push((h.name,h.value)) }
+    let named = connection_named(pairs)
+    // (a body's length is never the door's to drop: such a request is refused whole)
+    if named.contains("content-length") || named.contains("transfer-encoding") { return host_http::HijackDecision::Reject(host_http::Reply::{ status: 400, body: "Connection may not name the body's length\n" }) }
+    for h in req.head.headers {
+      let n = station_common::ascii_lower(h.name)
+      let kept = if upgrade && (n == "connection" || n == "upgrade") { true } else { !hop(h.name) && !named.contains(n) }
+      if kept { head.write_string(h.name + ": " + h.value + "\r\n") }
+    }
+    if !upgrade { head.write_string("connection: close\r\n") }
+    head.write_string("\r\n")
+    let request = head.to_string()
+    let bodiless = req.head.content_length().unwrap_or(0L) == 0L && !req.head.is_chunked() && !upgrade
+    let line = base_codec::json_stringify(base_codec::json_obj([("station", base_codec::json_str(t.station)), ("port", base_codec::json_int(t.port))])) + "\n"
+    let under = "/peer/" + t.given + "/" + t.port.to_string()
+    host_http::HijackDecision::Accept(fn(w : World, fd : Int, initial : Bytes, token : host_runtime::CancelToken) -> Unit {
+      relay(w, fd, initial, token, port, line, request, bodiless, under)
+    })
+  }))
+}
+
+// What `fd` has to read (at most `most` bytes), waiting no longer than the station runs and `ms`: "" at its end,
+// when nothing came in time, or when the station stops.
+fn read_some(w : World, r : host_runtime::Reactor[Int], fd : Int, most : Int, ms : Int) -> String {
+  let events = match r.wait(w, ms) { Ok(events) => events; Err(_) => return "" }
+  for e in events { match e { Source(_, _) => return tcp_read(w, fd, most); _ => return "" } }
+  ""
+}
+
+// All of `text` written, however short the socket's writes (false: it is gone).
+fn write_all(w : World, fd : Int, text : String) -> Bool {
+  let mut rest = text
+  while rest.length() > 0 {
+    let n = tcp_write(w, fd, rest)
+    if n <= 0 { return false }
+    rest = rest.slice(n, rest.length())
+  }
+  true
+}
+
+fn read_line(w : World, r : host_runtime::Reactor[Int], fd : Int) -> String {
+  let sb = StringBuilder::new()
+  while sb.to_string().length() < GATE_LINE_MOST {
+    let chunk = read_some(w, r, fd, 1, GATE_WAIT_MS)
+    if chunk == "" || chunk == "\n" { break }
+    sb.write_string(chunk)
+  }
+  sb.to_string()
+}
+
+// One request through the gateway: its answer's head with a redirect to the service kept under its /peer path
+// (a request with a body or an upgrade is carried as it is from the start: its answer may come before its end).
+fn relay(w : World, fd : Int, initial : Bytes, token : host_runtime::CancelToken, port : Int, line : String, request : String, bodiless : Bool, under : String) -> Unit {
+  let gw = tcp_connect(w, "127.0.0.1", port)
+  if gw < 0 { let _ = write_all(w, fd, plain("503 Service Unavailable", "this station's way to the others is gone; try again shortly")); return }
+  let reactor : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+  let r = match reactor { Ok(r) => r; Err(_) => { tcp_close(w, gw); return } }
+  if !r.add(w, gw, 0, net::EV_READ) { r.close(w); tcp_close(w, gw); return }
+  let _ = write_all(w, gw, line)
+  let said = read_line(w, r, gw)
+  if said != "ok" {
+    let why = if said.starts_with("no ") { said.slice(3, said.length()) } else { "the other station could not be reached" }
+    let _ = write_all(w, fd, plain("502 Bad Gateway", why))
+    r.close(w)
+    tcp_close(w, gw)
+    return
+  }
+  if !write_all(w, gw, request + initial.to_string()) { r.close(w); tcp_close(w, gw); return }
+  if bodiless {
+    let got = StringBuilder::new()
+    while true {
+      let chunk = read_some(w, r, gw, 16384, PEER_IDLE_MS)
+      // (its end before the head's: what came, as it came)
+      if chunk == "" { let _ = write_all(w, fd, got.to_string()); break }
+      got.write_string(chunk)
+      let text = got.to_string()
+      let end = text.index_of("\r\n\r\n")
+      if end >= 0 || text.length() >= HEAD_MOST {
+        let _ = write_all(w, fd, if end >= 0 { kept_under(text.slice(0, end + 4), under) + text.slice(end + 4, text.length()) } else { text })
+        break
+      }
+    }
+  }
+  r.close(w)
+  let _ = host_runtime::io_copy_duplex(w, token, host_runtime::Stream::new(fd), host_runtime::Stream::new(gw), PEER_IDLE_MS)
+  tcp_close(w, gw)
+}
+
+// An answer's head, a redirect to the service itself kept under its /peer path (peer-http.ts `answerHeaders`).
+fn kept_under(head : String, under : String) -> String {
+  let lines = head.split("\r\n")
+  let out : Array[String] = []
+  for l in lines {
+    let colon = l.index_of(":")
+    if colon > 0 && station_common::ascii_lower(l.slice(0, colon)) == "location" {
+      let v = l.slice(colon + 1, l.length()).trim()
+      if v.starts_with("/") && !v.starts_with("//") { out.push(l.slice(0, colon) + ": " + under + v); continue }
+    }
+    out.push(l)
+  }
+  out.join("\r\n")
+}
+
+// ── the gateway, on the plane ──
+
+struct GateConn {
+  tcp : Int64
+  buf : StringBuilder
+}
+
+enum GateCall { GateListen; GateAccept; GateRead(GateConn) }
+
+struct Gate {
+  mut listener : Int64
+  calls : Map[Int64, GateCall]
+}
+
+fn Gate::new() -> Gate { Gate::{ listener: -1L, calls: Map::new() } }
+
+fn Plane::gate_issue(self : Plane, call : GateCall, op : String, fields : Array[(String, base_codec::Json)], bytes : Option[Bytes]) -> Unit {
+  let id = self.issue(mesh_door::ShellEnvelope::{ op: op, args: base_codec::json_obj(fields), bytes: bytes })
+  self.gate.calls.set(id, call)
+}
+
+fn Plane::gate_start(self : Plane) -> Unit {
+  self.inbox.listener_starting()
+  self.gate_issue(GateListen, "tcp.listen", [("port", base_codec::json_int(0))], None)
+}
+
+fn Plane::gate_completed(self : Plane, d : host_shim::ShellDone, now : Int64, secs : Int64) -> Bool {
+  let call = match self.gate.calls.get(d.id) { Some(c) => c; None => return false }
+  let _ = self.gate.calls.remove(d.id)
+  let value = decoded(d.json)
+  let handle = read_handle(value)
+  match call {
+    GateListen => {
+      let port = if d.error != "" || handle < 0L { 0 } else { station_common::json_int_field(value, "port").unwrap_or(0) }
+      self.inbox.listener_started(port, gateway=true)
+      if port <= 0 { return true }
+      self.gate.listener = handle
+      self.inbox.gate.store(port)
+      self.gate_issue(GateAccept, "tcp.accept", [("id", base_codec::json_int64(handle))], None)
+    }
+    GateAccept => {
+      if d.error != "" || handle < 0L { self.inbox.gate.store(0); return true }
+      let c = GateConn::{ tcp: handle, buf: StringBuilder::new() }
+      self.gate_issue(GateRead(c), "tcp.read", [("id", base_codec::json_int64(handle))], None)
+      self.gate_issue(GateAccept, "tcp.accept", [("id", base_codec::json_int64(self.gate.listener))], None)
+    }
+    GateRead(c) => {
+      let close = fn() -> Unit { let _ = self.issue(mesh_door::ShellEnvelope::{ op: "tcp.close", args: base_codec::json_obj([("id", base_codec::json_int64(c.tcp))]), bytes: None }) }
+      let chunk = match d.bytes { Some(b) if d.error == "" && b.length() > 0 => b.to_string(); _ => { close(); return true } }
+      c.buf.write_string(chunk)
+      let text = c.buf.to_string()
+      // (a door's line, nothing else: what a web page could send is refused)
+      if !text.starts_with("{") || text.length() > GATE_LINE_MOST { close(); return true }
+      let nl = text.index_of("\n")
+      if nl < 0 { self.gate_issue(GateRead(c), "tcp.read", [("id", base_codec::json_int64(c.tcp))], None); return true }
+      let asked = decoded(text.slice(0, nl))
+      let named = station_common::json_str_field(asked, "station").unwrap_or("")
+      let port = station_common::json_int_field(asked, "port").unwrap_or(0)
+      let refuse = fn(why : String) -> Unit {
+        let _ = self.issue(mesh_door::ShellEnvelope::{ op: "tcp.write", args: base_codec::json_obj([("id", base_codec::json_int64(c.tcp))]), bytes: Some(("no " + why + "\n").to_bytes()) })
+        close()
+      }
+      if named == "" || port < 1 || port > 65535 { refuse("a web service of another station is /peer/<station name or id>/<port>/<path>"); return true }
+      let row = match directory(self.client.store, self.client.key.id, None, named, secs) { Ok(r) => decoded(r); Err(e) => { refuse(e); return true } }
+      let id = station_common::json_str_field(row, "id").unwrap_or("")
+      if id == "" || id == self.client.key.id { refuse("no other station of this workspace is called " + named); return true }
+      let ws = match shared_workspace(self.client.store, None, id, secs) { Some(w) => w; None => { refuse("that station is not another station of this workspace"); return true } }
+      self.tunnel(ws, id, port, 0, c.tcp, None, now, secs, greet=true)
+    }
+  }
+  true
+}

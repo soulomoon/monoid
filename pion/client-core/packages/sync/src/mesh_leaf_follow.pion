@@ -1,0 +1,697 @@
+// A link admitted with `meshLeaf` following its workspace's leaf policy (`mesh-leaf.ts` `LeafLinks.linked`,
+// `#follow`): waiting its turn behind the link that owns the ingress, then owning it while its stream lasts, its
+// configs taken one at a time (the endpoint configured where it already is, stale attachments detached and the targets
+// in its lane attached again at once), then handing over (the lane it served kept for the dials waiting) and, the last
+// link of a workspace gone, the scope removed from the endpoint.
+
+import "base_codec"
+import "effect"
+import "mesh"
+
+/// A link admitted on `endpoint` (`answer` its admission) following the leaf policy of `address`'s workspace until it
+/// ends (`linked`): `k` told as it goes, its turn handed over or the scope removed first.
+pub fn LeafLinks::linked_k(
+  self : LeafLinks,
+  address : String,
+  link : mesh::Link,
+  endpoint : base_codec::Json,
+  answer : base_codec::Json,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  match base_codec::json_get(answer, "meshLeaf") {
+    Some(base_codec::Json::Bool(true)) => ()
+    _ => {
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  let at = address.index_of("/")
+  if at < 1 {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  let workspace = address.slice(0, at)
+  let slot = match self.slot_of(endpoint, workspace, true) {
+    Some(s) => s
+    None => {
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  slot.active_links += 1
+  let fails = [0]
+  self.attempt_k(slot, link, endpoint, fails, fn(ex : effect::Exit[Unit]) -> Unit {
+    effect::uninterruptible_k(fn(uk : (effect::Exit[Unit]) -> Unit) -> Unit { self.link_left(slot, endpoint, workspace, uk) }, fn(_u : effect::Exit[Unit]) -> Unit {
+      k(ex)
+    })
+  })
+}
+
+/// One turn of `link` at the ingress, then again after `LEAF_RETRY_MS` while its connection stands and it has not
+/// failed its first config `MAX_FOLLOW_INIT_FAILURES` times in a row (it then leaves the rotation until it reconnects).
+fn LeafLinks::attempt_k(
+  self : LeafLinks,
+  slot : LeafSlot,
+  link : mesh::Link,
+  endpoint : base_codec::Json,
+  fails : Array[Int],
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  self.turn_k(slot, link, endpoint, fails, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Failed(e) =>
+      if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES {
+        // timer: retry the failed stream while its connection remains open and not persistently failing initial config
+        effect::sleep_k(LEAF_RETRY_MS, fn(sex : effect::Exit[Unit]) -> Unit {
+          match sex {
+            effect::Exit::Succeeded(_) =>
+            if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES {
+              self.attempt_k(slot, link, endpoint, fails, k)
+            } else {
+              k(effect::Exit::Failed(e))
+            }
+            other => k(other)
+          }
+        })
+      } else {
+        k(effect::Exit::Failed(e))
+      }
+      other => k(other)
+    }
+  })
+}
+
+/// One turn (`attempt`): waits behind the owner (a stalled one aborted at once), then owns the ingress while its stream
+/// lasts, then hands it over.
+fn LeafLinks::turn_k(
+  self : LeafLinks,
+  slot : LeafSlot,
+  link : mesh::Link,
+  endpoint : base_codec::Json,
+  fails : Array[Int],
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  slot.waiters += 1
+  let waiting = [true]
+  let release = fn() -> Unit {
+    if waiting[0] {
+      waiting[0] = false
+      slot.waiters = if slot.waiters > 0 { slot.waiters - 1 } else { 0 }
+    }
+  }
+  let owned : Array[Option[LeafState]] = [None]
+  let had_config = [false]
+  let ended = fn(ex : effect::Exit[Unit]) -> Unit {
+    effect::uninterruptible_k(
+      fn(uk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        release()
+        match owned[0] {
+          None => {
+            notify_slot(slot)
+            uk(effect::Exit::Succeeded(()))
+          }
+          Some(o) => {
+            if had_config[0] {
+              fails[0] = 0
+            } else {
+              fails[0] += 1
+            }
+            // (its POST aborted before the lock is taken, so letting go never waits behind a dead POST)
+            abort_state(o)
+            slot.lock.with_permit_k(
+              fn(pk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                slot.lock_holder = "close:handover"
+                if leaf_state_is(slot.owner, o) {
+                  match o.config {
+                    Some(c) =>
+                    match leaf_policy_targets(c, o.link.peer, slot.descriptor) {
+                      Some(hp) => slot.handover_policy = Some(hp)
+                      None => ()
+                    }
+                    None => ()
+                  }
+                  slot.owner = None
+                  advance_epoch(slot)
+                }
+                o.config = None
+                slot.lock_holder = ""
+                pk(effect::Exit::Succeeded(()))
+              },
+              fn(_lex : effect::Exit[Unit]) -> Unit {
+                notify_slot(slot)
+                let _ = o.done.succeed(())
+                uk(effect::Exit::Succeeded(()))
+              },
+            )
+          }
+        }
+      },
+      fn(_u : effect::Exit[Unit]) -> Unit { k(ex) },
+    )
+  }
+  self.wait_turn_k(slot, fn(wex : effect::Exit[Unit]) -> Unit {
+    match wex {
+      effect::Exit::Succeeded(_) => ()
+      other => {
+        ended(other)
+        return
+      }
+    }
+    // (put back in the map where a prior owner removed the slot just before this woke)
+    let ek = base_codec::json_stringify(endpoint)
+    let by_ws = match self.slots.get(ek) {
+      Some(m) => m
+      None => {
+        let m : Map[String, LeafSlot] = Map::new()
+        self.slots.set(ek, m)
+        m
+      }
+    }
+    by_ws.set(slot.workspace, slot)
+    release()
+    slot.owner_gen += 1
+    let state = LeafState::{
+      link,
+      endpoint,
+      config: None,
+      done: effect::Deferred::new(),
+      abort: effect::Deferred::new(),
+      aborted: false,
+      stalled: false,
+      started_at: self.sh.rt.now(),
+      gen: slot.owner_gen,
+    }
+    owned[0] = Some(state)
+    slot.owner = Some(state)
+    advance_epoch(slot)
+    notify_slot(slot)
+    effect::race_first_k(
+      fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        self.follow_k(slot, state, fn() -> Unit {
+          had_config[0] = true
+          fails[0] = 0
+        }, rk)
+      },
+      fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        state.abort.wait_k(fn(aex : effect::Exit[Unit]) -> Unit {
+          match aex {
+            effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+            _ => rk(effect::Exit::Failed(leaf_error("leaf ingress aborted")))
+          }
+        })
+      },
+      ended,
+    )
+  })
+}
+
+/// Until no removal is under way and no link owns the ingress: a stalled owner aborted at once so this one takes over.
+fn LeafLinks::wait_turn_k(self : LeafLinks, slot : LeafSlot, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  match slot.removing {
+    Some(r) => {
+      r.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          _ => self.wait_turn_k(slot, k)
+        }
+      })
+      return
+    }
+    None => ()
+  }
+  match slot.owner {
+    None => k(effect::Exit::Succeeded(()))
+    Some(cur) => {
+      if cur.stalled {
+        abort_state(cur)
+      }
+      cur.done.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          _ => self.wait_turn_k(slot, k)
+        }
+      })
+    }
+  }
+}
+
+/// A link of the workspace gone: where it was the last, the scope taken off the endpoint under the lock, a barrier
+/// held meanwhile so a late link waits for the removal before it opens its stream. What could not be removed is kept
+/// on the slot for the next to reconcile.
+fn LeafLinks::link_left(self : LeafLinks, slot : LeafSlot, endpoint : base_codec::Json, workspace : String, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  slot.active_links = if slot.active_links > 0 { slot.active_links - 1 } else { 0 }
+  if slot.active_links > 0 {
+    notify_slot(slot)
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  slot.lock.with_permit_k(
+    fn(pk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      slot.lock_holder = "close:remove"
+      if slot.owner.is_some() || slot.active_links != 0 {
+        slot.lock_holder = ""
+        pk(effect::Exit::Succeeded(()))
+        return
+      }
+      let done : effect::Deferred[Unit] = effect::Deferred::new()
+      slot.removing = Some(done)
+      slot.removing_n += 1
+      let n = slot.removing_n
+      let removed = fn(ok : Bool) -> Unit {
+        // (cleared only once the endpoint let it go; else kept for a successor to reconcile before reusing)
+        if ok {
+          slot.sc = None
+          slot.descriptor = None
+          slot.attachments.clear()
+          slot.pending_detach.clear()
+          advance_epoch(slot)
+          // (a link come while the removal ran keeps the slot and its lane)
+          if slot.active_links == 0 {
+            slot.handover_policy = None
+            let ek = base_codec::json_stringify(endpoint)
+            match self.slots.get(ek) {
+              Some(m) =>
+              match m.get(workspace) {
+                Some(s) => if s.uid == slot.uid {
+                  m.remove(workspace)
+                  if m.keys().length() == 0 {
+                    self.slots.remove(ek)
+                  }
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+        if slot.removing_n == n {
+          slot.removing = None
+        }
+        let _ = done.succeed(())
+        slot.lock_holder = ""
+        pk(effect::Exit::Succeeded(()))
+      }
+      match (slot.sc, slot.descriptor) {
+        (Some(sc), Some(_)) =>
+        self.remove_k(
+          slot,
+          sc,
+          fn(rex : effect::Exit[base_codec::Json]) -> Unit {
+            match rex {
+              effect::Exit::Succeeded(_) => removed(true)
+              _ => removed(false)
+            }
+          },
+          clear=false,
+        )
+        _ => removed(true)
+      }
+    },
+    fn(_ex : effect::Exit[Unit]) -> Unit {
+      notify_slot(slot)
+      k(effect::Exit::Succeeded(()))
+    },
+  )
+}
+
+/// The ingress's policy stream (`#follow`): its first config within `FOLLOW_INIT_TIMEOUT_MS` (else stalled), then
+/// each as it comes; failed as it ends, breaks or says what does not read.
+fn LeafLinks::follow_k(self : LeafLinks, slot : LeafSlot, state : LeafState, on_config : () -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let init_deadline = self.sh.rt.now() + FOLLOW_INIT_TIMEOUT_MS.to_int64()
+  let held : Array[Option[mesh::Reply]] = [None]
+  let done = fn(ex : effect::Exit[Unit]) -> Unit {
+    match held[0] {
+      Some(r) => r.cancel()
+      None => ()
+    }
+    k(ex)
+  }
+  self.wait_init_k(state, init_deadline, fn(rk : (effect::Exit[mesh::Reply]) -> Unit) -> Unit {
+    self.request_k(state.link, "GET", "/events", Bytes::new(0), fn(rex : effect::Exit[mesh::Reply]) -> Unit {
+      match rex {
+        effect::Exit::Succeeded(r) => held[0] = Some(r)
+        _ => ()
+      }
+      rk(rex)
+    })
+  }, fn(ex : effect::Exit[mesh::Reply]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(reply) => {
+        held[0] = Some(reply)
+        if reply.status != 200 {
+          done(effect::Exit::Failed(leaf_error("leaf policy stream refused")))
+          return
+        }
+        self.follow_read(slot, state, reply, init_deadline, Bytes::new(0), on_config, done)
+      }
+      effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+    }
+  })
+}
+
+/// `eff` bounded by the first config's time while none came (`waitInit`): past it, the ingress marked stalled.
+fn LeafLinks::wait_init_k[X](self : LeafLinks, state : LeafState, deadline : Int64, eff : ((effect::Exit[X]) -> Unit) -> Unit, k : (effect::Exit[X]) -> Unit) -> Unit {
+  let remaining = deadline - self.sh.rt.now()
+  if remaining <= 0L {
+    state.stalled = true
+    k(effect::Exit::Failed(leaf_error("leaf policy stream timed out")))
+    return
+  }
+  effect::timeout_k(
+    // timer: bound waiting for initial leaf policy config so a stalled ingress yields ownership
+    remaining.to_int(),
+    eff,
+    fn(ex : effect::Exit[Option[X]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(x)) => k(effect::Exit::Succeeded(x))
+        effect::Exit::Succeeded(None) => {
+          state.stalled = true
+          k(effect::Exit::Failed(leaf_error("leaf policy stream timed out")))
+        }
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    },
+  )
+}
+
+/// The stream's next piece read and every whole line of it taken, one config at a time.
+fn LeafLinks::follow_read(
+  self : LeafLinks,
+  slot : LeafSlot,
+  state : LeafState,
+  reply : mesh::Reply,
+  init_deadline : Int64,
+  carry : Bytes,
+  on_config : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let take = fn(tk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit { reply.take_k(tk) }
+  let came = fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(None) => k(effect::Exit::Failed(leaf_error("leaf policy stream ended")))
+      effect::Exit::Succeeded(Some(chunk)) => {
+        if carry.length() + chunk.length() > LEAF_LIMIT {
+          k(effect::Exit::Failed(leaf_error("leaf policy exceeds bound")))
+          return
+        }
+        let joined = Bytes::new(carry.length() + chunk.length())
+        for i in 0..<carry.length() {
+          joined[i] = carry[i]
+        }
+        for i in 0..<chunk.length() {
+          joined[carry.length() + i] = chunk[i]
+        }
+        self.follow_lines(slot, state, reply, init_deadline, joined, on_config, k)
+      }
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(leaf_error(effect_error_text(e))))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  }
+  if state.config.is_none() {
+    self.wait_init_k(state, init_deadline, take, came)
+  } else {
+    take(came)
+  }
+}
+
+/// The whole lines of `carry` taken in order, each config applied before the next; the rest kept for the next piece.
+fn LeafLinks::follow_lines(
+  self : LeafLinks,
+  slot : LeafSlot,
+  state : LeafState,
+  reply : mesh::Reply,
+  init_deadline : Int64,
+  carry : Bytes,
+  on_config : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let mut end = -1
+  for i in 0..<carry.length() {
+    if carry[i].to_int() == 10 {
+      end = i
+      break
+    }
+  }
+  if end < 0 {
+    self.follow_read(slot, state, reply, init_deadline, carry, on_config, k)
+    return
+  }
+  let line = carry.slice(0, end)
+  let rest = carry.slice(end + 1, carry.length())
+  let config = match base_codec::json_parse(bytes_to_str(line)) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => {
+      k(effect::Exit::Failed(leaf_error(e)))
+      return
+    }
+  }
+  match leaf_config_refusal(config) {
+    Some(why) => {
+      k(effect::Exit::Failed(leaf_error(why)))
+      return
+    }
+    None => ()
+  }
+  self.apply_config_k(slot, state, config, on_config, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => self.follow_lines(slot, state, reply, init_deadline, rest, on_config, k)
+      other => k(other)
+    }
+  })
+}
+
+/// A config taken (`#follow`'s per line): under the lock the endpoint configured where it already was (another scope
+/// removed first), the config held, the handover lane noted; every stale attachment invalidated and its same-scope
+/// detach sent before any POST; then the targets in the lane attached again at once, outside the lock.
+fn LeafLinks::apply_config_k(self : LeafLinks, slot : LeafSlot, state : LeafState, config : base_codec::Json, on_config : () -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let owned_plan : Array[Array[(String, PostJob)]] = []
+  let finish = fn(ex : effect::Exit[Unit]) -> Unit {
+    for plan in owned_plan {
+      for p in plan {
+        let (target, job) = p
+        match slot.in_flight.get(target) {
+          Some(e) => if e.uid == job.entry.uid { slot.in_flight.remove(target) }
+          None => ()
+        }
+        let _ = job.entry.done.succeed(PostEnd::Retry)
+      }
+    }
+    owned_plan.clear()
+    k(ex)
+  }
+  slot.lock.with_permit_k(
+    fn(pk : (effect::Exit[Option[Array[(String, PostJob)]]]) -> Unit) -> Unit {
+      if !leaf_state_is(slot.owner, state) || state.aborted {
+        pk(effect::Exit::Succeeded(None))
+        return
+      }
+      slot.lock_holder = "follow:configure"
+      self.configure_step(slot, state, config, on_config, fn(ex : effect::Exit[Option[Array[(String, PostJob)]]]) -> Unit {
+        slot.lock_holder = ""
+        match ex {
+          effect::Exit::Succeeded(Some(plan)) => owned_plan.push(plan)
+          _ => ()
+        }
+        pk(ex)
+      })
+    },
+    fn(ex : effect::Exit[Option[Array[(String, PostJob)]]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(plan)) => {
+          let deadline = self.sh.rt.now() + ATTACH_TIMEOUT_MS.to_int64()
+          let posts : Array[((effect::Exit[PostEnd]) -> Unit) -> Unit] = []
+          for p in plan {
+            let (target, job) = p
+            posts.push(fn(ak : (effect::Exit[PostEnd]) -> Unit) -> Unit { self.post_and_commit_k(slot, state, target, job, deadline, ak) })
+          }
+          effect::all_k(posts, fn(aex : effect::Exit[Array[PostEnd]]) -> Unit { finish(leaf_unit_of(aex)) })
+        }
+        effect::Exit::Succeeded(None) => finish(effect::Exit::Succeeded(()))
+        effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+      }
+    },
+  )
+}
+
+fn leaf_unit_of[X](ex : effect::Exit[X]) -> effect::Exit[Unit] {
+  match ex {
+    effect::Exit::Succeeded(_) => effect::Exit::Succeeded(())
+    effect::Exit::Failed(e) => effect::Exit::Failed(e)
+    effect::Exit::Interrupted => effect::Exit::Interrupted
+  }
+}
+
+fn LeafLinks::configure_step(
+  self : LeafLinks,
+  slot : LeafSlot,
+  state : LeafState,
+  config : base_codec::Json,
+  on_config : () -> Unit,
+  k : (effect::Exit[Option[Array[(String, PostJob)]]]) -> Unit,
+) -> Unit {
+  advance_epoch(slot)
+  let previous = slot.sc
+  let configured = slot.descriptor.is_some()
+  let prior : Array[(String, base_codec::Json)] = []
+  let keys = slot.attachments.keys()
+  for t in keys {
+    match slot.attachments.get(t) {
+      Some(a) => prior.push((t, a))
+      None => ()
+    }
+  }
+  let sc = leaf_scope_of(config)
+  let held = fn(descriptor : Option[base_codec::Json]) -> Unit {
+    let initial = state.config.is_none()
+    state.config = Some(config)
+    if initial {
+      state.stalled = false
+    }
+    on_config()
+    match descriptor {
+      Some(d) => {
+        slot.descriptor = Some(d)
+        slot.sc = Some(sc)
+      }
+      None => ()
+    }
+    let ingress = state.link.peer
+    slot.handover_policy = leaf_policy_targets(config, ingress, slot.descriptor)
+    notify_slot(slot)
+    let desc = match descriptor {
+      Some(d) => d
+      None => {
+        k(effect::Exit::Succeeded(None))
+        return
+      }
+    }
+    let policy = leaf_field(base_codec::json_get(desc, "binding"), "policy")
+    let reattach : Array[String] = []
+    // Phase 1a: every stale cache entry invalidated and its same-scope detach noted before any detach or POST.
+    for p in prior {
+      let (target, attachment) = p
+      let a_issuer = base_codec::json_get(attachment, "issuer")
+      let issuer = {
+        let ps = leaf_peers(config)
+        let mut found : Option[base_codec::Json] = None
+        for x in ps {
+          let b = leaf_binding(x)
+          if found.is_none() && leaf_same_bytes(leaf_field(b, "endpoint"), leaf_field(a_issuer, "endpoint")) {
+            found = b
+          }
+        }
+        found
+      }
+      let owner_issuer = leaf_peer_binding(config, ingress)
+      let target_peer = leaf_peer_binding(config, target)
+      let same_owner = leaf_bytes_hex(leaf_field(a_issuer, "endpoint")) == ingress
+      let in_lane = leaf_truthy(leaf_field(owner_issuer, "transit")) &&
+      target_peer.is_some() &&
+      leaf_same_bytes(leaf_field(owner_issuer, "policy"), policy) &&
+      leaf_same_bytes(leaf_field(target_peer, "policy"), policy)
+      let expires_ok = match base_codec::json_get(config, "credentialExpiresUnixMs") {
+        None => true
+        Some(x) =>
+        match base_codec::json_get(attachment, "expires_unix_ms") {
+          Some(y) => base_codec::json_eq(x, y)
+          None => false
+        }
+      }
+      let same_generation = match (leaf_field(issuer, "generation"), leaf_field(a_issuer, "generation")) {
+        (Some(x), Some(y)) => base_codec::json_eq(x, y)
+        (None, None) => true
+        _ => false
+      }
+      let valid = previous == Some(sc) &&
+      same_owner &&
+      leaf_same_bytes(base_codec::json_get(attachment, "policy"), policy) &&
+      leaf_truthy(leaf_field(issuer, "transit")) &&
+      in_lane &&
+      same_generation &&
+      leaf_same_bytes(leaf_field(issuer, "neighbor"), leaf_field(a_issuer, "neighbor")) &&
+      expires_ok
+      if valid {
+        continue
+      }
+      slot.attachments.remove(target)
+      match previous {
+        Some(prev) => if prev == sc {
+          let id = base_codec::json_get(attachment, "id")
+          slot.pending_detach.set(leaf_detach_key(prev, id), PendingDetach::{ sc: prev, target, attachment_id: id.unwrap_or(base_codec::json_null()) })
+        }
+        None => ()
+      }
+      if in_lane && target != ingress {
+        reattach.push(target)
+      }
+    }
+    // Phase 1b: every same-scope detach sent (one an interrupted handover left among them) before any POST.
+    self.drain_detaches_k(slot, fn(dex : effect::Exit[Unit]) -> Unit {
+      match dex {
+        effect::Exit::Succeeded(_) => ()
+        other => {
+          k(match other {
+            effect::Exit::Failed(e) => effect::Exit::Failed(e)
+            _ => effect::Exit::Interrupted
+          })
+          return
+        }
+      }
+      let d = match slot.descriptor {
+        Some(d) => d
+        None => {
+          k(effect::Exit::Succeeded(None))
+          return
+        }
+      }
+      if reattach.length() == 0 || !leaf_state_is(slot.owner, state) || state.aborted {
+        k(effect::Exit::Succeeded(None))
+        return
+      }
+      let plan : Array[(String, PostJob)] = []
+      for target in reattach {
+        self.uids += 1
+        let entry = InFlightPost::{ uid: self.uids, epoch: slot.config_epoch, done: effect::Deferred::new() }
+        slot.in_flight.set(target, entry)
+        plan.push((target, PostJob::{ entry, epoch: slot.config_epoch, epoch_abort: slot.epoch_abort, sc, descriptor: d }))
+      }
+      k(effect::Exit::Succeeded(Some(plan)))
+    })
+  }
+  let configure = fn() -> Unit {
+    if !configured {
+      held(None)
+      return
+    }
+    self.configure_k(slot, config, fn(cex : effect::Exit[base_codec::Json]) -> Unit {
+      match cex {
+        effect::Exit::Succeeded(d) => held(Some(d))
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    })
+  }
+  match previous {
+    Some(prev) => if prev != sc && configured {
+      self.remove_k(slot, prev, fn(rex : effect::Exit[base_codec::Json]) -> Unit {
+        match rex {
+          effect::Exit::Succeeded(_) => {
+            slot.descriptor = None
+            slot.sc = None
+            slot.attachments.clear()
+            slot.pending_detach.clear()
+            configure()
+          }
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        }
+      })
+      return
+    }
+    None => ()
+  }
+  configure()
+}

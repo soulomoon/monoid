@@ -45,8 +45,10 @@ export function threadAfter(held: unknown, entries: readonly unknown[], me: stri
   const people = [...((get(held, "people") as J[] | undefined) ?? [])];
   let firstText = (get(held, "firstText") ?? null) as string | null;
   const mine = me.toLowerCase();
+  let went = false;
   for (const [at, e] of sorted) {
     if (at <= last) continue;
+    went = true;
     // What it covers goes on into what was said, none left out between.
     if (at !== last + 1) return null;
     if (e.kind === "message") {
@@ -79,6 +81,8 @@ export function threadAfter(held: unknown, entries: readonly unknown[], me: stri
     }
     last = at;
   }
+  // (all of it held already, told again as a stream resumed: the summary as it is, nothing written again)
+  if (!went) return held as J;
   return { ...(held as J), last, lastMessage, unread, people, firstText };
 }
 
@@ -93,7 +97,9 @@ export function threadAfterLetters(held: unknown, letters: readonly unknown[]): 
   const was = n(get(held, "lettersLast")) ?? 0;
   const top = Math.max(was, ...(ns as number[]));
   const fresh = (ns as number[]).filter((x) => x > was).sort((a, b) => a - b);
-  if (fresh.length > 0 && fresh[0]! > was + 1) return null;
+  // (all of them held already: the summary as it is)
+  if (fresh.length === 0) return held as J;
+  if (fresh[0]! > was + 1) return null;
   const before = (n(get(held, "letters")) ?? 0) - was;
   return { ...(held as J), letters: before + top, lettersLast: top };
 }

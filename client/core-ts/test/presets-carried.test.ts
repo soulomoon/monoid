@@ -1,6 +1,6 @@
 // A person's presets and starred models carried between a workspace's stations by their own devices
-// (src/views/presets.ts, src/presets-kept.ts), on the stations' own MoonBit code (station/mb/src/api_routes/presets.mbt,
-// station/mb/src/session_chats/presets.mbt via `harness-core-routes`): two stations that never talk and devices that
+// (src/views/presets.ts, src/presets-kept.ts), on the stations' own code (station/src in this
+// process via `harness-core-routes`, ./node-station.ts): two stations that never talk and devices that
 // each reach some of them come to the same records by the devices alone; a deletion is not brought back; what was
 // changed with a station away reaches it as its link opens; a station from before is read and written the old way and
 // shows nothing twice; someone else's preset is read at a press, picked, kept with its station away and copied; a chat
@@ -22,7 +22,7 @@ import { OTHERS_WAIT_MS, PresetViews, carryAll, install, likedKey, presetProject
 import { overview } from "./station-fixture.ts";
 import { Runner } from "../src/runtime.ts";
 import { FakeHost } from "../src/testing.ts";
-import { startHarness } from "./mb-harness.ts";
+import { startHarness } from "./harness.ts";
 
 const WS = "ws";
 const ME = { sub: "s1", email: "a@x.com", name: "阿一" };
@@ -85,7 +85,7 @@ function served(handlePromise: Promise<number>, told: string[] | null, viewer: V
 }
 
 /// A station of today, on its own code: its presets in a folder of its own, its stars in memory,
-/// and its per-user `/preset-projects` (served by Node Station; frozen `reader-harness` predates it).
+/// and its per-user `/preset-projects` (played here: the stand-in station answers no route of it).
 function station(id: string): Rig {
   const home = mkdtempSync(join(tmpdir(), "prc-home-"));
   const repos = mkdtempSync(join(tmpdir(), "prc-repos-"));

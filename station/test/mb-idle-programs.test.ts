@@ -1,4 +1,4 @@
-// What a station keeps running with nothing asked of it, where the MoonBit program is there: no reader thread at all
+// What a station keeps running with nothing asked of it, where the reader is there: no reader thread at all
 // (read/pool.ts: the program answers every read, a card's queued pages too, and one of its readers is kept), and none
 // of the programs a search, a live transcript's lookup, the vault's uses and the usage checker start: each goes once
 // nothing has been asked of it for its IDLE_MS (fired here by the test) or at once (`trimIdle`, Readers' too), and the
@@ -13,10 +13,10 @@ import { DatabaseSync } from "node:sqlite";
 import { mock, test } from "node:test";
 import { Effect, Layer } from "effect";
 import { wall } from "../src/ops/fibers.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Search } from "../src/search/search.ts";
-import { Previous, Paths, ReaderConfig, Readers as ReadersService, ReadersAndStore } from "../src/services.ts";
+import { Previous, Paths, Readers as ReadersService, ReadersAndStore } from "../src/services.ts";
 import { LiveLocator } from "../src/sessions/live-locator.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { MinuteReader } from "../src/usage/minute-reader.ts";
@@ -24,8 +24,8 @@ import { initializePendingIndex } from "../src/vault/pending-index.ts";
 import { initializeReboxIndex } from "../src/vault/rebox-index.ts";
 import { initializeUseIndex, UseIndex } from "../src/vault/use-index.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program is not built here" : false;
+const binary = pionBinary();
+const skip = binary === null ? "the reader is not built here" : false;
 const IDLE_MS = 60_000;
 
 /// Timers of the test's: `fire(ms)` fires those of `ms` armed and not called off; how many it fired.
@@ -72,7 +72,7 @@ const lines = (readers: Readers) => {
   return { asked: r.asked.slots.length, told: r.told.slots.length, pages: r.pages.slots.length, log: r.log.slots.length, moved: r.moved.slots.length, slots: r.moved.slots };
 };
 
-test("with the MoonBit program no reader thread is started: warmed, read, a card's pages and the log checkpointed; one reader kept", { skip }, async () => {
+test("with the reader no reader thread is started: warmed, read, a card's pages and the log checkpointed; one reader kept", { skip }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-idle-readers-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const t = timers();
@@ -127,7 +127,7 @@ test("the station's readers start no usage checker: made and warmed, it waits fo
       const readers = yield* ReadersService;
       assert.equal((readers as unknown as { minutes: MinuteReader | null }).minutes, null, "no checker made");
       assert.equal(running("usage-check"), 0, "no checker's program");
-    })).pipe(Effect.provide(ReadersAndStore.pipe(Layer.provide(Layer.succeed(ReaderConfig)(() => undefined)), Layer.provide(Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() })), Layer.provide(paths)))));
+    })).pipe(Effect.provide(ReadersAndStore.pipe(Layer.provide(Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() })), Layer.provide(paths)))));
   } finally {
     rmSync(data, { recursive: true, force: true });
   }

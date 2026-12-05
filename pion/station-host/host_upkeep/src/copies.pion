@@ -1,0 +1,469 @@
+import "base_codec"
+import "host_mesh"
+import "station_cloud"
+import "station_common"
+import "station_replica"
+
+// This station's copies as it keeps them going (station/src/replica/copies.ts `Copies`, module.ts): what the store
+// says changed gathered and handed to the export a moment later (`builders_replica`'s `replica-export`, a process the
+// main package runs: `ExportAsk`), what it wrote brought to the stations that keep this one's copies (rendezvous over
+// each workspace's stations, or the ones `backup.stations` names, the next one standing in while one is not reached),
+// those stations told this one is up and brought level as they say they are. One thread brings the copies; another
+// answers what this station keeps of others (`copies_serve.pion`). Nobody waits on either: what they are told is put
+// aside under a lock and they are woken once (`CopiesHandle::tell`). Copies are not handed over between keepers, read
+// back for a handoff. A separate worker sends the exported heads to S3.
+
+// What the store says is gathered this long before the export is told (copies.ts GATHER_MS); transcripts apart.
+let GATHER_MS : Int64 = 1000L
+let TRANSCRIPT_GATHER_MS : Int64 = 30000L
+// A place not brought level is tried again after this, twice as long each time (RETRY_MS, RETRY_MOST_MS).
+let RETRY_MS : Int64 = 5000L
+let RETRY_MOST_MS : Int64 = 600000L
+// How often this station's free disk is looked at (disk.ts DISK_EVERY_MS), and while it takes no copies for a low disk
+// (DISK_SOFT_EVERY_MS).
+let DISK_EVERY_MS : Int64 = 300000L
+let DISK_LOW_EVERY_MS : Int64 = 30000L
+
+// One ask of the export (runner.ts `Asked`): its line without `id` and `now`; told its `answer` as JSON, or why not.
+pub struct ExportAsk {
+  pub line : String
+  pub reply : Channel[Result[String,String]]
+}
+
+// The copies' thread as others reach it: what they tell it is kept aside (`said`, the answers of stations asked in
+// `replies`) and it is woken by one message at a time (`woken`), so a sender never waits on it, however slow a keeper.
+pub struct CopiesHandle {
+  s3 : S3Backup
+  wake : Channel[Bool]
+  woken : AtomicInt
+  said : Mutex[Array[String]]
+  replies : Mutex[Array[host_mesh::PeerReply]]
+  stop : AtomicInt
+  stop_token : host_runtime::CancelToken
+  // Whether this station takes no copies for now: its disk is low (`copies_serve.pion`, disk.ts `nextDiskLowPaused`).
+  disk_low : AtomicInt
+  peers : host_mesh::PeerQueue
+  answers : host_mesh::ReplyQueue
+  roster_latch : host_mesh::RosterLatch
+  roster_dirty : AtomicInt
+  // One chat of a copy kept here, read for a handoff (`copies_chat.pion`).
+  chats : ChatReads
+  // The backup & restore history the settings show (`copies_history.pion`).
+  history : CopyHistory
+  // A copy brought to be taken back asks for the station to start again (`copies_restore.pion`), which the main
+  // package does through the launcher (rig_cloud_sync.pion `request_launcher_handover`).
+  pub restarts : Channel[Bool]
+}
+
+// How a place for this station's copies stands (copies.ts `Keeping`).
+struct Keeping {
+  mut to : Int64
+  mut error : Option[String]
+  // Why: "offline", "old" or "error" (one that answers but whose copy failed).
+  mut reason : String
+  mut answers : Bool
+  mut tries : Int
+  mut known : Option[Known]
+  mut head : String
+  mut again_at : Int64
+  mut missing : Int
+  // Being brought level now; asked again meanwhile (copies.ts `busy`, `asked`).
+  mut busy : Bool
+  mut asked : Bool
+}
+
+struct Copies {
+  data : String
+  // The data directory as it really is (`real_data`): what is read of this station's own is read from there.
+  real : String
+  plane : host_mesh::PlaneInbox
+  handle : CopiesHandle
+  // Set once the station stops: nothing waited for goes on (`ask_place`, `export`).
+  stop : AtomicInt
+  exports : Channel[ExportAsk]
+  mut here : String
+  mut home : String
+  mut known_rosters : Bool
+  // Each workspace's other stations, as the plane said last.
+  of : Map[String,Array[String]]
+  mut workspaces : Array[String]
+  // What the rosters said when the copies were last worked out from them (module.ts `rosterNow`); "" till they were.
+  mut placed : String
+  mut said : String
+  mut places_due : Bool
+  // When the export is told where the station is again after it could not be, and how often it could not.
+  mut places_at : Int64
+  mut places_tries : Int
+  // When this station's free disk is looked at next (disk.ts DISK_EVERY_MS, DISK_SOFT_EVERY_MS while it takes no copies).
+  mut disk_at : Int64
+  mut backup : station_replica::NormalizedBackupConfig
+  told_sessions : Array[String]
+  told_threads : Array[Int64]
+  removed_sessions : Array[base_codec::Json]
+  removed_threads : Array[base_codec::Json]
+  marks : Array[base_codec::Json]
+  mut want_transcripts : Bool
+  mut gather_at : Int64
+  mut transcripts_at : Int64
+  mut retry_at : Int64
+  mut export_tries : Int
+  // Each workspace's head as the last pass said it.
+  heads : Map[String,station_replica::Head]
+  keeping : Map[String,Keeping]
+  // Levels under way, and the workspaces a pass meanwhile found with a newer head (levelled once those end).
+  mut levelling : Int
+  relevel : Map[String,Bool]
+  accepts : Map[String,Bool]
+  old : Map[String,Bool]
+  online : Map[String,Bool]
+  hellos : Map[Int64,(String,String)]
+  mut next : Int64
+}
+
+pub fn CopiesHandle::start(w : World, s : Scope, data : String, plane : host_mesh::PlaneInbox, exports : Channel[ExportAsk]) -> CopiesHandle {
+  let history = CopyHistory::load(data)
+  let s3 = S3Backup::start(w,s,data,exports,history)
+  let h = CopiesHandle::{s3:s3,wake:Channel::new(1),woken:AtomicInt::new(0),said:Mutex::new([]),replies:Mutex::new([]),stop:AtomicInt::new(0),stop_token:host_runtime::CancelToken::new(),disk_low:AtomicInt::new(0),peers:host_mesh::PeerQueue::new(),answers:host_mesh::ReplyQueue::new(128),roster_latch:host_mesh::RosterLatch::new(),roster_dirty:AtomicInt::new(0),chats:ChatReads::new(),history:history,restarts:Channel::new(1)}
+  let c = Copies::{data:data,real:real_data(data),plane:plane,handle:h,stop:h.stop,exports:exports,here:"",home:"",known_rosters:false,of:Map::new(),workspaces:[],placed:"",said:"",places_due:true,places_at:-1L,places_tries:0,disk_at:-1L,backup:station_replica::read_backup_config(base_codec::json_null()),told_sessions:[],told_threads:[],removed_sessions:[],removed_threads:[],marks:[],want_transcripts:false,gather_at:-1L,transcripts_at:-1L,retry_at:-1L,export_tries:0,heads:Map::new(),keeping:Map::new(),levelling:0,relevel:Map::new(),accepts:Map::new(),old:Map::new(),online:Map::new(),hellos:Map::new(),next:0L}
+  let kept = kept_root(real_data(data))
+  spawn(s,fn() -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else { serve_replica(w,data,kept,r,h) }; None => break } } })
+  spawn(s,fn() -> Unit { h.chats.serve(w,data) })
+  spawn(s,fn() -> Unit {
+    while true {
+      match h.answers.recv() {
+        Some(r) => { h.replies.lock().push(r); h.replies.unlock(); h.ring() }
+        None => break
+      }
+    }
+  })
+  spawn(s,fn() -> Unit {
+    while h.roster_latch.wait() {
+      if h.stop.load() != 0 { break }
+      h.roster_dirty.store(1)
+      h.ring()
+    }
+  })
+  spawn(s,fn() -> Unit { (move c).run(w) })
+  let _ = plane.serve(["replica."],base_codec::json_obj([("copies",base_codec::json_int(1))]),h.peers,0L)
+  let _ = plane.watch_rosters_latch(h.roster_latch)
+  h
+}
+
+pub fn CopiesHandle::stop(self : CopiesHandle) -> Unit {
+  if self.stop.fetch_add(1) != 0 { return }
+  host_runtime::cancel(self.stop_token)
+  self.roster_latch.close()
+  self.s3.close()
+  self.peers.close()
+  self.answers.close()
+  self.chats.close()
+  self.restarts.close()
+  self.wake.close()
+}
+
+// The copies' thread woken, once however often it is asked to be before it looks: only the sender that finds `woken`
+// at nought sends, into a channel of one that its thread empties before it clears `woken`, so no send ever waits.
+fn CopiesHandle::ring(self : CopiesHandle) -> Unit {
+  if self.woken.fetch_add(1) == 0 { let _ = self.wake.send(true) }
+}
+
+fn CopiesHandle::tell(self : CopiesHandle, item : String) -> Unit {
+  let said = self.said.lock()
+  // (a write noticed again before the last was looked at says nothing more)
+  if !(item == "p" && said.length() > 0 && said[said.length() - 1] == "p") { said.push(item) }
+  self.said.unlock()
+  self.ring()
+}
+
+// What the sessions program said changed in the store (store/rows.ts `StoreChange`), a JSON array.
+pub fn CopiesHandle::told(self : CopiesHandle, rows : String) -> Unit { self.tell("t" + rows) }
+
+// A chat's row changed in place by what wrote it (archived, renamed, its settings): its key.
+pub fn CopiesHandle::session(self : CopiesHandle, key : String) -> Unit { self.tell("s" + key) }
+
+// A chat deleted here: its key, its `ws` (empty: the home workspace) and the ids of the threads that went with it.
+pub fn CopiesHandle::removed(self : CopiesHandle, key : String, ws : String, threads : Array[Int64]) -> Unit {
+  let ids : Array[base_codec::Json] = []
+  for t in threads { ids.push(base_codec::json_int64(t)) }
+  self.tell("r" + base_codec::json_stringify(base_codec::json_obj([("key",base_codec::json_str(key)),("ws",base_codec::json_str(ws)),("threads",base_codec::json_arr(ids))])))
+}
+
+// Something was written to the store: a pass a moment from now.
+pub fn CopiesHandle::poke(self : CopiesHandle) -> Unit { self.tell("p") }
+
+pub fn CopiesHandle::config_changed(self : CopiesHandle) -> Unit {
+  self.s3.reconfigure()
+  self.tell("c")
+}
+
+// A station said it is up (`replica.hello`), or this station's taking copies changed (`peer` empty).
+fn CopiesHandle::heard(self : CopiesHandle, peer : String, ws : String, accept : Bool) -> Unit {
+  self.tell("h" + base_codec::json_stringify(base_codec::json_obj([("peer",base_codec::json_str(peer)),("ws",base_codec::json_str(ws)),("accept",base_codec::json_bool(accept))])))
+}
+
+fn Copies::run(self : Copies, w : World) -> Unit {
+  self.places_changed(w)
+  while self.stop.load() == 0 {
+    let now = clock_now_ms(w)
+    let wait = self.delay(now)
+    let got = if wait < 0L { match self.handle.wake.recv() { Some(_) => Ok(Some(true)); None => Ok(None) } } else { self.handle.wake.recv_timeout(wait) }
+    // (cleared only as its one message is taken: then the channel is empty, and the next sender's send never waits)
+    match got { Ok(None) => break; Ok(Some(_)) => self.handle.woken.store(0); Err(_) => () }
+    let said = self.handle.said.lock()
+    let items : Array[String] = []
+    for x in said { items.push(x) }
+    said.clear()
+    self.handle.said.unlock()
+    let replies = self.handle.replies.lock()
+    let answered : Array[host_mesh::PeerReply] = []
+    for r in replies { answered.push(r) }
+    replies.clear()
+    self.handle.replies.unlock()
+    let now = clock_now_ms(w)
+    for item in items { self.said(w,item,now) }
+    if self.handle.roster_dirty.load() != 0 {
+      self.handle.roster_dirty.store(0)
+      self.rosters_changed(w)
+    }
+    for r in answered {
+      if r.token == 0L { self.rosters_changed(w); continue }
+      match self.hellos.get(r.token) {
+        Some(asked) => { let _ = self.hellos.remove(r.token); let (ws,peer) = asked; self.hello_answered(w,ws,peer,r) }
+        None => ()
+      }
+    }
+    let now = clock_now_ms(w)
+    if self.transcripts_at >= 0L && self.transcripts_at <= now { self.transcripts_at = -1L; self.want_transcripts = true; self.gather_at = now }
+    if self.places_at >= 0L && self.places_at <= now { self.places_at = -1L; self.places_changed(w) }
+    // timer: local machine sampling (its free disk), so a station whose disk is no longer low takes copies again
+    if self.disk_at < 0L || self.disk_at <= now {
+      let low = disk_low_now(self.data,self.handle)
+      self.disk_at = now + (if low { DISK_LOW_EVERY_MS } else { DISK_EVERY_MS })
+    }
+    if (self.gather_at >= 0L && self.gather_at <= now) || (self.retry_at >= 0L && self.retry_at <= now) { self.pass(w) }
+    for key in self.keeping.keys() {
+      // (a level of one may let another go meanwhile)
+      let k = match self.keeping.get(key) { Some(k) => k; None => continue }
+      if k.again_at >= 0L && k.again_at <= clock_now_ms(w) {
+        k.again_at = -1L
+        let parts = key.split("\n")
+        if station_common::str_array_contains(self.targets(parts[0]),parts[1]) { self.level(w,parts[0],parts[1],true,true) }
+      }
+    }
+  }
+}
+
+fn earliest(a : Int64, b : Int64) -> Int64 { if a < 0L { b } else if b < 0L || a < b { a } else { b } }
+
+fn Copies::delay(self : Copies, now : Int64) -> Int64 {
+  let mut at = earliest(earliest(earliest(self.gather_at,self.transcripts_at),earliest(self.retry_at,self.places_at)),self.disk_at)
+  for key in self.keeping.keys() { match self.keeping.get(key) { Some(k) => at = earliest(at,k.again_at); None => () } }
+  if at < 0L { -1L } else if at <= now { 0L } else { at - now }
+}
+
+// One thing told (`CopiesHandle::tell`): its first letter says what it is.
+fn Copies::said(self : Copies, w : World, item : String, now : Int64) -> Unit {
+  if item == "" { return }
+  let rest = item.slice(1,item.length())
+  match item.slice(0,1) {
+    "t" => self.told(rest,now)
+    "s" => { self.told_sessions.push(rest); self.gather(now) }
+    "p" => self.gather(now)
+    "c" => {
+      self.read_backup(w)
+      for target in self.backup.s3 { if target.include_transcripts { self.want_transcripts = true } }
+      self.gather(now)
+    }
+    "r" => {
+      let j = match base_codec::json_parse(rest) { Ok(j) => j; Err(_) => return }
+      let ws = match jstr(j,"ws") { "" => base_codec::json_null(); s => base_codec::json_str(s) }
+      self.removed_sessions.push(base_codec::json_obj([("key",jget(j,"key")),("ws",ws)]))
+      match jget(j,"threads") { Arr(ids) => { for t in ids { self.removed_threads.push(base_codec::json_obj([("id",t),("ws",ws)])) } }; _ => () }
+      self.gather(now)
+      self.gather_transcripts(now)
+    }
+    "h" => match base_codec::json_parse(rest) {
+      // (this station's taking copies changed: its disk looked at again soon while it is low)
+      Ok(j) => if jstr(j,"peer") == "" { if !jtrue(j,"accept") { self.disk_at = now + DISK_LOW_EVERY_MS }; self.hello(w) } else { self.heard(w,jstr(j,"peer"),jstr(j,"ws"),jtrue(j,"accept")) }
+      Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+// ── the workspaces and their stations ──
+
+fn Copies::rosters(self : Copies) -> Unit {
+  let queue = host_mesh::ReplyQueue::new(1)
+  if !self.plane.rosters_to(host_mesh::Reply::{queue:queue,token:0L,wake:0L}) { return }
+  // (waited for in short steps, no longer once the station stops)
+  let mut waited = 0
+  let mut got : Option[base_codec::Json] = None
+  while got.is_none() {
+    if self.stop.load() != 0 || waited >= 40 { return }
+    match queue.recv_timeout(250L) {
+      Ok(Some(r)) => match r.result { Ok(a) => got = Some(a.json()); Err(_) => return }
+      Ok(None) => return
+      Err(_) => waited += 1
+    }
+  }
+  let j = match got { Some(x) => x; None => return }
+  self.said = base_codec::json_stringify(j)
+  self.known_rosters = jtrue(j,"current")
+  self.here = jstr(j,"station")
+  self.home = jstr(j,"home")
+  self.of.clear()
+  self.workspaces = []
+  match jget(j,"workspaces") {
+    Arr(items) => { for m in items {
+      let ws = jstr(m,"workspace")
+      if !station_replica::is_workspace(ws) { continue }
+      self.workspaces.push(ws)
+      self.of.set(ws,json_strings(jget(m,"stations")))
+    } }
+    _ => ()
+  }
+}
+
+// What this station is called in `ws` (`<data>/mesh/cloud.json`: the home workspace's name, else the joined one's).
+fn name_in(w : World, data : String, ws : String) -> String {
+  let text = match fs_read(w,data + "/mesh/cloud.json") { Ok(t) => t; Err(_) => return "" }
+  match station_cloud::parse_cloud_state(text) {
+    Ok(st) => {
+      if st.workspace == ws { return st.name }
+      for j in st.joined { if j.workspace == ws { return j.name } }
+      st.name
+    }
+    Err(_) => ""
+  }
+}
+
+// The plane said the workspaces' stations may have changed: worked out again where they did, or were not yet.
+fn Copies::rosters_changed(self : Copies, w : World) -> Unit {
+  self.rosters()
+  if self.said != self.placed || self.places_due { self.places_changed(w) }
+}
+
+// The workspaces or their stations changed, or the station started (copies.ts `placesChanged`): the export told where
+// it is, what is no longer this station's to keep let go, the stations told this one is up, a pass. Asked again with
+// the backoff while the export cannot be told: nothing of it is taken as done till it is.
+fn Copies::places_changed(self : Copies, w : World) -> Unit {
+  if self.placed == "" && self.said == "" { self.rosters() }
+  if !self.known_rosters || self.here == "" { return }
+  self.read_backup(w)
+  let list : Array[base_codec::Json] = []
+  for ws in self.workspaces { list.push(base_codec::json_obj([("workspace",base_codec::json_str(ws)),("name",base_codec::json_str(name_in(w,self.data,ws)))])) }
+  let places = base_codec::json_obj([("home",if self.home == "" { base_codec::json_null() } else { base_codec::json_str(self.home) }),("workspaces",base_codec::json_arr(list))])
+  match self.export(base_codec::json_obj([("type",base_codec::json_str("places")),("places",places)])) {
+    Ok(_) => ()
+    Err(e) => {
+      io_eprintln(w,"copies: the export not told where it is: " + e)
+      self.places_due = true
+      let wait = RETRY_MS * (1L << (if self.places_tries > 7 { 7 } else { self.places_tries }))
+      self.places_tries += 1
+      self.places_at = clock_now_ms(w) + (if wait > RETRY_MOST_MS { RETRY_MOST_MS } else { wait })
+      return
+    }
+  }
+  self.places_due = false
+  self.places_tries = 0
+  self.places_at = -1L
+  self.placed = self.said
+  kept_forget_workspaces(self.real,self.workspaces)
+  for key in self.keeping.keys() {
+    let parts = key.split("\n")
+    if !station_common::str_array_contains(self.workspaces,parts[0]) || !station_common::str_array_contains(self.targets(parts[0]),parts[1]) {
+      match self.keeping.get(key) { Some(k) if k.busy => (); _ => { let _ = self.keeping.remove(key) } }
+    }
+  }
+  self.pass(w)
+  self.hello(w)
+}
+
+// The station's `backup` settings (backup-config.ts), read again as the copies are worked out and at each pass.
+fn Copies::read_backup(self : Copies, w : World) -> Unit {
+  self.backup = station_replica::read_backup_config(match read_json(w,self.data + "/config.json") { Ok(j) => j; Err(_) => base_codec::json_null() })
+}
+
+// Whether this station takes copies of others now: it says so, and its disk is not low.
+fn Copies::accepting(self : Copies) -> Bool { self.backup.accept_others && self.handle.disk_low.load() == 0 }
+
+// Each other station of each workspace told this one is up (copies.ts `#hello`).
+fn Copies::hello(self : Copies, w : World) -> Unit {
+  for ws in self.workspaces {
+    for peer in self.of.get(ws).unwrap_or([]) {
+      if peer == self.here { continue }
+      self.next += 1L
+      self.hellos.set(self.next,(ws,peer))
+      let _ = self.plane.ask_to(Some(ws),peer,self.hello_request(w,ws),None,host_mesh::Reply::{queue:self.handle.answers,token:self.next,wake:0L})
+    }
+  }
+}
+
+fn Copies::hello_request(self : Copies, w : World, ws : String) -> base_codec::Json {
+  let formerly : Array[base_codec::Json] = []
+  for s in formerly_of(w,self.data) { formerly.push(base_codec::json_str(s)) }
+  base_codec::json_obj([("method",base_codec::json_str("replica.hello")),("workspace",base_codec::json_str(ws)),("formerly",base_codec::json_arr(formerly)),("acceptCopies",base_codec::json_bool(self.accepting()))])
+}
+
+// What a station answered to this one being up (copies.ts `#sayHello`): one that takes no copies any more has the next
+// station hold them.
+fn Copies::hello_answered(self : Copies, w : World, ws : String, peer : String, r : host_mesh::PeerReply) -> Unit {
+  match r.result {
+    Ok(a) => {
+      let _ = self.old.remove(peer)
+      self.online.set(peer,true)
+      let accepts = match base_codec::json_get(a.json(),"acceptCopies") { Some(Bool(false)) => false; _ => true }
+      let before = self.accepts.get(peer)
+      self.accepts.set(peer,accepts)
+      if !accepts && before != Some(false) && self.backup.mode == "auto" { self.level_all(w,ws) }
+    }
+    // (one that answers with a refusal is up but knows no `replica.*`: from before copies)
+    Err(_) if !r.unreached => self.old.set(peer,true)
+    Err(_) => { let _ = self.online.remove(peer) }
+  }
+}
+
+// Another station is up (`replica.hello`): what it holds asked of it again, and brought level where it keeps this
+// station's copies (copies.ts `heard`).
+fn Copies::heard(self : Copies, w : World, peer : String, ws : String, accept : Bool) -> Unit {
+  let _ = self.old.remove(peer)
+  self.online.set(peer,true)
+  self.accepts.set(peer,accept)
+  match self.keeping.get(ws + "\n" + peer) { Some(k) => k.known = None; None => () }
+  let keeps = self.backup.mode == "auto" && station_common::str_array_contains(self.keepers_of(ws),peer)
+  if accept && (station_common::str_array_contains(self.targets(ws),peer) || keeps) { self.level(w,ws,peer,true,true) }
+  else if !accept && self.backup.mode == "auto" { self.level_all(w,ws) }
+}
+
+// The stations `ws`'s copies of this one fall to (peers.ts `keepers`), whether reached or not.
+fn Copies::keepers_of(self : Copies, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in station_replica::ranked(ws,self.here,self.of.get(ws).unwrap_or([])) { if out.length() < station_replica::replica_copies { out.push(s) } }
+  out
+}
+
+// The stations that should hold this station's copies in `ws` now (copies.ts `#targets`): in "manual", the ones
+// `backup.stations` names that are of the workspace (none where it names none); in "auto", those it falls to, skipping
+// ones that take no copies, and while one of them is not reached, the next in the same order.
+fn Copies::targets(self : Copies, ws : String) -> Array[String] {
+  let out : Array[String] = []
+  if self.here == "" { return out }
+  let roster = self.of.get(ws).unwrap_or([])
+  if self.backup.mode == "manual" {
+    for s in self.backup.stations { if s != self.here && station_common::str_array_contains(roster,s) { out.push(s) } }
+    return out
+  }
+  let mut reached = 0
+  for s in station_replica::ranked(ws,self.here,roster) {
+    if self.accepts.get(s) == Some(false) { continue }
+    out.push(s)
+    match self.keeping.get(ws + "\n" + s) { Some(k) if k.error is Some(_) && !k.answers => (); _ => reached += 1 }
+    if reached >= station_replica::replica_copies { break }
+  }
+  out
+}
+
+fn Copies::level_all(self : Copies, w : World, ws : String) -> Unit {
+  for peer in self.targets(ws) { self.level(w,ws,peer,false,false) }
+}

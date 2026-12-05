@@ -1,5 +1,5 @@
 // What a move would send of each chat, in bytes, known before it starts (move/AGENTS.md): each session's room and
-// transcripts sized by the move's own gathering walk (carry.ts `sizesSoon`, the MoonBit program's: the same rules,
+// transcripts sized by the move's own gathering walk (carry.ts `sizesSoon`, the reader's: the same rules,
 // so the same files), kept a line a session (`move/sizes.log`, kept.ts `KeptLog`) against the session as it was then
 // (`stamp`: its last activity, archived or not, its last job and where that stands). A plan read tells what it read of
 // the chats (`seen`): a session whose stamp differs from its line's, or with none, is measured again by one pass in the
@@ -11,7 +11,8 @@ import { KeptLog } from "./kept.ts";
 
 /// A session's line: its bytes (at least, where `complete` is false), the stamp it was measured against, and where its
 /// things are (what the other station is asked to size of its own).
-export type SizeLine = { bytes: number; complete: boolean; stamp: string; room: string | null; transcripts: string[] };
+/// `transcriptBytes`: of `bytes`, what its runtimes ran by (none in a line from before it was measured apart).
+export type SizeLine = { bytes: number; transcriptBytes?: number; complete: boolean; stamp: string; room: string | null; transcripts: string[] };
 
 /// The sessions one batch of a pass sizes, and the most entries a session's walk takes (past it: at least).
 export const SIZES_BATCH = 50;
@@ -95,7 +96,7 @@ export class Sizes {
           const s = byKey.get(key);
           if (s === undefined) continue;
           this.measured++;
-          lines.push([key, { bytes: s.bytes, complete: s.complete, stamp, room: s.room, transcripts: s.transcripts }]);
+          lines.push([key, { bytes: s.bytes, ...(s.transcriptBytes !== undefined ? { transcriptBytes: s.transcriptBytes } : {}), complete: s.complete, stamp, room: s.room, transcripts: s.transcripts }]);
         }
         // (a batch's lines in one write; not kept, a write failing: known till the station stops, measured again after)
         await this.#log.many(lines).catch((e) => log.warn("move", "chats' sizes not kept", { error: (e as Error).message }));
@@ -118,6 +119,33 @@ export class Sizes {
 
   line(key: string): SizeLine | undefined {
     return this.#log.get(key);
+  }
+
+  /// What sessions `keys` ran by, in bytes (move/chats.ts asks before taking more than a gigabyte of it): of their
+  /// lines, one measured now where a session's is stale or has none measured apart. Null where a session's
+  /// could not be measured.
+  /// `fresh`: every one measured now (a move back, on a station whose plan never saw them change).
+  async historyOf(keys: string[], fresh = false): Promise<number | null> {
+    // (a session seen changed since its line, or with none measured apart: measured now, a move waiting on no pass)
+    const lacking = fresh ? keys : keys.filter((k) => this.#stale.has(k) || this.#log.get(k)?.transcriptBytes === undefined);
+    const now = new Map<string, number>();
+    if (lacking.length > 0) {
+      let got: Sized[] = [];
+      try {
+        got = await this.#d.measure(lacking);
+      } catch (e) {
+        log.warn("move", "a chat's history not measured", { sessions: lacking.length, error: (e as Error).message });
+        return null;
+      }
+      for (const s of got) if (s.transcriptBytes !== undefined) now.set(s.key, s.transcriptBytes);
+    }
+    let bytes = 0;
+    for (const k of keys) {
+      const b = now.get(k) ?? this.#log.get(k)?.transcriptBytes;
+      if (b === undefined) return null;
+      bytes += b;
+    }
+    return bytes;
   }
 
   /// Where chat `id`'s sessions' things are, for the other station's sizing of its own.

@@ -1,0 +1,732 @@
+// The `/events` stream across wakes and freezes, 1:1 with `client/core-ts/src/station/link.ts` (#9819): a stream silent
+// `STREAM_IDLE_MS` is let go (`idle`), but on a racing (mesh) wire one whose silence came of a frozen process or a wake
+// just before is given `POST_FREEZE_IDLE_MS` more first, as the connection under it may still be alive; a stream (or an
+// open) from before a wake that breaks within `POST_WAKE_HURRY_MS` of it is opened again at once, once a wake; and a
+// wake takes a reconnect out of its wait (`#noteWake`, `#wakeAge`, `#mayPostWakeHurry`, `#followBacks`).
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+import "wire"
+
+/// A station's streams carry a keepalive every 25 s; one silent this long is on a link that is gone.
+pub let STREAM_IDLE_MS : Int = 40000
+/// Overshoot past `STREAM_IDLE_MS` on an idle wait that shows the process was frozen rather than the stream silent.
+pub let STREAM_FREEZE_SLACK_MS : Int = 3000
+/// How much longer a silent stream on a racing wire is waited on after a freeze or a wake just before.
+pub let POST_FREEZE_IDLE_MS : Int = 8000
+/// How long after a wake a stream from before it that breaks is opened again at once instead of after `RECONNECT_MS`.
+pub let POST_WAKE_HURRY_MS : Int = 10000
+
+/// How a stream ended, as the next is opened after it.
+let ENDED_PLAIN : Int = 0
+let ENDED_IDLE : Int = 1
+let ENDED_IDLE_FROZEN : Int = 2
+let ENDED_REPLACED : Int = 3
+
+/// Telemetry span recorded for a station `/events` stream open (`stream-span.test.ts`).
+pub struct StreamSpanRecord {
+  pub name : String
+  pub status_code : Int
+  pub interrupted : Bool
+  pub stream : Bool
+}
+
+/// Default maximum number of SSE events processed per burst slice before flushing `heard` and yielding asynchronously
+/// so a waiting `chat.open` / page turn runs first (`client/core-ts/src/station/link.ts:1162-1175`).
+pub let DEFAULT_EVENTS_BURST_SLICE : Int = 16
+
+/// Bounded capacity for recorded stream spans when no external exporter is attached (`stream-span.test.ts`).
+let MAX_RECORDED_STREAM_SPANS : Int = 64
+
+/// Standalone span collector (holds NO reference to `ClientCore` or `StationEvents`, eliminating any RC cycle).
+struct StreamSpanCollector {
+  spans : Array[StreamSpanRecord]
+  mut sink : Option[(String, StreamSpanRecord) -> Unit]
+}
+
+fn StreamSpanCollector::new() -> StreamSpanCollector {
+  StreamSpanCollector::{ spans: [], sink: None }
+}
+
+/// The wakes a station's stream heard (`Link.lastWake`, `wakeGen`, `wakeAt`, `wakeMonoAt`).
+struct StreamWoke {
+  // the last wake taken (by the runtime's count of wakes), so one wake told twice counts once
+  mut last : Int
+  // the wakes that checked or suspected connections, counted
+  mut gen : Int
+  // when the last came, on the runtime's clock and on the wall clock
+  mut at : Option[Int64]
+  mut wall_at : Option[Int64]
+  // the last wake a stream was opened again at once for (at most once a wake, so a broken link still backs off)
+  mut hurried : Int
+  // the wall clock beside the runtime's (`host.nowMs` beside `monotonicMs`): a freeze the runtime's does not show
+  mut wall_now : Option[() -> Int64]
+  // a reconnect waiting: a wake takes it out of its wait; each wait numbered, so one ended late lets go of none after it
+  mut waiting : Option[effect::Deferred[Unit]]
+  mut wait_gen : Int
+  // the running stream's watch for silence
+  mut idle : Option[effect::Fiber[Unit]]
+  // the running stream's mesh healthChange watch (disabled when `via == "hub"`, #10279)
+  mut health_watch : Option[effect::Fiber[Unit]]
+  // optional mesh `wire.healthChange(up)` watcher
+  mut mesh_health_k : Option[(Bool, (effect::Exit[Bool]) -> Unit) -> Unit]
+  // optional stream open span sink (`stream-span.test.ts`) + acyclic bounded collector
+  mut on_stream_span : Option[(StreamSpanRecord) -> Unit]
+  span_collector : StreamSpanCollector
+  // station build seen on `/events` response headers and 404 "no route " cache for `POST /changed/shared`
+  mut station_build : String
+  mut shared_no_route_build : Option[String]
+  mut shared_changes_refused_at : Option[Int64]
+  mut staged_delta_changed : Option[Array[base_codec::Json]]
+  mut staged_delta_gone : Array[String]
+  mut staged_delta_fence : String
+  mut staged_delta_reading : Int
+  mut shared_delta_projected : Int
+  mut shared_delta_written : Int
+  // burst slicing for real async yield-boundary cursor flush + stale check (`event-burst.test.ts`)
+  mut burst_slice_limit : Int
+  mut burst_max_queue_len : Int
+  mut is_page_waiting : Option[() -> Bool]
+  mut on_burst_yield : Option[(Int, Option[String]) -> Unit]
+  // its latest stream's number, handed over or not (`Link.stream`, of `g_streams_opened`); 0 until one opens
+  mut stream : Int
+  // a stream of a workspace not in view opened again after a wake waits behind the one in view (`link.ts`
+  // `#behindInView`, the core's `behind_in_view_k`); none: at once
+  mut behind_in_view : Option[(() -> Unit) -> Unit]
+  // where the station's log was as a resumed stream joined (`stillfail-head`): what it tells up to it is told again
+  mut told_head : Option[String]
+  // whether the event handed on now was told again (`Told.event`'s `again`)
+  mut again_now : Bool
+  // committed chat ids (including archived rows) notified per burst so `fleet` & `chatRow` converge immediately
+  mut on_chats_changed : Option[(String, Array[String]) -> Unit]
+  mut on_burst_committed : Option[() -> Unit]
+  mut on_burst_rolled_back : Option[() -> Unit]
+}
+
+/// The streams opened of every station's, each numbered by it (`link.ts` `streamsOpened`): a station's stream made
+/// anew never takes a number another had.
+let g_streams_opened : Array[Int] = [0]
+
+fn StreamWoke::new() -> StreamWoke {
+  StreamWoke::{ last: -1, gen: 0, at: None, wall_at: None, hurried: 0, wall_now: None, waiting: None, wait_gen: 0, idle: None, health_watch: None, mesh_health_k: None, on_stream_span: None, span_collector: StreamSpanCollector::new(), station_build: "", shared_no_route_build: None, shared_changes_refused_at: None, staged_delta_changed: None, staged_delta_gone: [], staged_delta_fence: "", staged_delta_reading: 0, shared_delta_projected: 0, shared_delta_written: 0, burst_slice_limit: DEFAULT_EVENTS_BURST_SLICE, burst_max_queue_len: 0, is_page_waiting: None, on_burst_yield: None, stream: 0, behind_in_view: None, told_head: None, again_now: false, on_chats_changed: None, on_burst_committed: None, on_burst_rolled_back: None }
+}
+
+/// High-water mark of the SSE burst queue backing array length (for bounded-memory verification).
+pub fn StationEvents::burst_max_queue_len(self : StationEvents) -> Int {
+  self.woke.burst_max_queue_len
+}
+
+/// Validate JSON & workspace before coalescing each non-`lock` run of an incoming SSE chunk (`link.ts:1132-1155`).
+/// Preserves exact per-index cursor `id` ordering so cross-slice yields never advance `last_event_id` past
+/// events still queued in later slices, and invalid/cross-workspace events never clobber valid events.
+fn StationEvents::prepare_sse_chunk(self : StationEvents, raw_evs : Array[wire::Event]) -> Array[wire::Event] {
+  let evs : Array[wire::Event] = []
+  let seg : Array[wire::Event] = []
+  let is_valid_for_ws = fn(ev : wire::Event) -> Bool {
+    if ev.name == "workload" { return true }
+    if ev.data.length() == 0 { return false }
+    match base_codec::json_parse(ev.data) {
+      base_codec::JsonParseResult::Err(_) => false
+      base_codec::JsonParseResult::Ok(j) => match j_opt_str(j, "workspace") {
+        Some(ws) => ws.length() == 0 || ws == self.workspace
+        None => true
+      }
+    }
+  }
+  let flush_seg = fn() -> Unit {
+    if seg.length() == 0 { return }
+    let valid_seg : Array[wire::Event] = []
+    let valid_idx : Array[Int] = []
+    for ci in 0..<seg.length() {
+      if is_valid_for_ws(seg[ci]) {
+        valid_seg.push(seg[ci])
+        valid_idx.push(ci)
+      }
+    }
+    let coalesced = coalesce_sse_burst(valid_seg)
+    let by_orig : Map[Int, wire::Event] = Map::new()
+    for vi in 0..<coalesced.length() {
+      match coalesced[vi] {
+        Some(e) => by_orig.set(valid_idx[vi], e)
+        None => ()
+      }
+    }
+    for ci in 0..<seg.length() {
+      match by_orig.get(ci) {
+        Some(e) => evs.push(wire::Event::{ id: seg[ci].id, name: e.name, data: e.data })
+        None => match seg[ci].id {
+          Some(tid) => evs.push(wire::Event::{ id: Some(tid), name: "", data: "" })
+          None => ()
+        }
+      }
+    }
+    seg.clear()
+  }
+  for ri in 0..<raw_evs.length() {
+    if raw_evs[ri].name == "lock" {
+      flush_seg()
+      evs.push(raw_evs[ri])
+    } else {
+      seg.push(raw_evs[ri])
+    }
+  }
+  flush_seg()
+  evs
+}
+
+/// Clear all closure fields on `StreamWoke` during teardown (`dispose()`).
+fn StationEvents::clear_woke_callbacks(self : StationEvents) -> Unit {
+  self.woke.on_stream_span = None
+  self.woke.mesh_health_k = None
+  self.woke.is_page_waiting = None
+  self.woke.on_burst_yield = None
+  self.woke.on_chats_changed = None
+  self.woke.on_burst_committed = None
+  self.woke.on_burst_rolled_back = None
+  self.woke.span_collector.sink = None
+}
+
+fn StationEvents::burst_committed(self : StationEvents) -> Unit {
+  match self.woke.on_burst_committed {
+    Some(cb) => cb()
+    None => ()
+  }
+}
+
+fn StationEvents::burst_rolled_back(self : StationEvents) -> Unit {
+  match self.woke.on_burst_rolled_back {
+    Some(cb) => cb()
+    None => ()
+  }
+}
+
+/// Configure burst slicing + yield callback on `StationEvents`.
+pub fn StationEvents::set_burst_slice(self : StationEvents, limit : Int, on_yield : (Int, Option[String]) -> Unit) -> Unit {
+  self.woke.burst_slice_limit = if limit > 0 { limit } else { DEFAULT_EVENTS_BURST_SLICE }
+  self.woke.on_burst_yield = Some(on_yield)
+}
+
+/// Register a predicate reporting whether a page/chat open is waiting for its first value (`link.ts:1166`).
+pub fn StationEvents::set_page_waiting_hook(self : StationEvents, f : () -> Bool) -> Unit {
+  self.woke.is_page_waiting = Some(f)
+}
+
+/// Clear staged `POST /changed/shared` delta state.
+fn StationEvents::clear_staged_delta(self : StationEvents) -> Unit {
+  self.woke.staged_delta_changed = None
+  self.woke.staged_delta_gone = []
+  self.woke.staged_delta_fence = ""
+  self.woke.staged_delta_reading = 0
+}
+
+/// Whether either a whole shared snapshot or a `POST /changed/shared` delta is currently staged waiting for marks.
+pub fn StationEvents::has_staged_shared(self : StationEvents) -> Bool {
+  self.staged_shared.is_some() || self.woke.staged_delta_changed.is_some()
+}
+
+/// Read persisted `shared_meta.no_route_build` from SQLite (falling back to in-memory mirror when DB lacks the row).
+fn StationEvents::read_shared_no_route_build(self : StationEvents) -> Option[String] {
+  match self.db.all("SELECT no_route_build FROM shared_meta WHERE station = ?", params=[base_codec::json_str(self.station)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => {
+      let v = sql::col_text(rows[0], 0)
+      if v.length() > 0 {
+        self.woke.shared_no_route_build = Some(v)
+        return Some(v)
+      }
+      return self.woke.shared_no_route_build
+    }
+    _ => self.woke.shared_no_route_build
+  }
+}
+
+/// Persist `shared_meta.no_route_build` into SQLite and mirror in memory.
+fn StationEvents::set_shared_no_route_build(self : StationEvents, build : Option[String]) -> Unit {
+  self.woke.shared_no_route_build = build
+  let col = match build {
+    Some(b) => base_codec::json_str(b)
+    None => base_codec::json_null()
+  }
+  let _ = self.db.run("UPDATE shared_meta SET no_route_build = ? WHERE station = ?", params=[col, base_codec::json_str(self.station)])
+}
+
+/// Update station build seen on stream/response headers; clears build-keyed `POST /changed/shared` 404 cache on upgrade.
+pub fn StationEvents::note_station_build(self : StationEvents, build : String) -> Unit {
+  if build.length() == 0 || self.woke.station_build == build {
+    return
+  }
+  self.woke.station_build = build
+  self.woke.shared_changes_refused_at = None
+  match self.read_shared_no_route_build() {
+    Some(rb) if rb != build => self.set_shared_no_route_build(None)
+    _ => ()
+  }
+}
+
+/// Whether `POST /changed/shared` should currently be skipped due to a prior 404 `"no route "` (`sync.ts:3270-3272`).
+pub fn StationEvents::shared_no_route_refused(self : StationEvents, now_ms : Int64) -> Bool {
+  let db_no_route = self.read_shared_no_route_build()
+  let has_build = self.woke.station_build.length() > 0
+  let refused_by_build = has_build && db_no_route == Some(self.woke.station_build)
+  let refused_in_memory = match self.woke.shared_changes_refused_at {
+    Some(at) => now_ms - at < CHANGES_RETRY_MS
+    None => false
+  }
+  refused_by_build || (!has_build && refused_in_memory) || (has_build && db_no_route.is_none() && refused_in_memory)
+}
+
+pub fn StationEvents::mark_shared_no_route(self : StationEvents, now_ms : Int64) -> Unit {
+  self.woke.shared_changes_refused_at = Some(now_ms)
+  if self.woke.station_build.length() > 0 {
+    self.set_shared_no_route_build(Some(self.woke.station_build))
+  }
+}
+
+pub fn StationEvents::clear_shared_no_route(self : StationEvents) -> Unit {
+  self.woke.shared_changes_refused_at = None
+  if self.read_shared_no_route_build().is_some() {
+    self.set_shared_no_route_build(None)
+  }
+}
+
+/// Register a mesh `healthChange(up)` hook (`link.ts:1044`); disabled when the stream opens via Hub (`#10279`).
+pub fn StationEvents::set_mesh_health_watcher(self : StationEvents, f : (Bool, (effect::Exit[Bool]) -> Unit) -> Unit) -> Unit {
+  self.woke.mesh_health_k = Some(f)
+}
+
+/// Register a span callback invoked when a `/events` stream open finishes or is interrupted before opening.
+pub fn StationEvents::set_on_stream_span(self : StationEvents, f : (StreamSpanRecord) -> Unit) -> Unit {
+  self.woke.on_stream_span = Some(f)
+}
+
+/// The number of its latest stream, handed over from one still heard or not (`Link.stream`); 0 while none opened: what
+/// it tells again was told before it, and a read sent while it is the latest hears it (`personReadSince`).
+pub fn StationEvents::stream_no(self : StationEvents) -> Int {
+  self.woke.stream
+}
+
+/// A stream opened, a seamless handover too: numbered (`link.stream = ++streamsOpened`).
+fn StationEvents::stream_numbered(self : StationEvents) -> Unit {
+  g_streams_opened[0] = g_streams_opened[0] + 1
+  self.woke.stream = g_streams_opened[0]
+}
+
+/// Whether the event handed on now (`on_memory_event`) was told again as the stream resumed: what came while the device
+/// was not on it, up to where the station's log was as it joined (`link.ts` `upTo(id, head)`).
+pub fn StationEvents::event_told_again(self : StationEvents) -> Bool {
+  self.woke.again_now
+}
+
+/// How a stream opened again after a wake waits behind the workspace in view (`Told.later`, `#behindInView`).
+pub fn StationEvents::set_behind_in_view(self : StationEvents, f : (() -> Unit) -> Unit) -> Unit {
+  self.woke.behind_in_view = Some(f)
+}
+
+/// The stream opened again (`stream_loop_after_wait_k`, `k` its end) once it may after a wake: of a workspace not in
+/// view, behind those of the one in view (`OTHER_WORKSPACE_MOST_MS` at most, at once as it is switched to), as it was
+/// first dialed; else at once. Waited for in the stream's own task (`stream_fiber`), so a stop, a reset or a wake that
+/// interrupts it ends the wait too; what ends the wait may tell it from outside any task.
+fn StationEvents::behind_in_view_k(self : StationEvents, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let epoch = self.stream_epoch
+  match self.woke.behind_in_view {
+    Some(f) => {
+      let may : effect::Deferred[Unit] = effect::Deferred::new()
+      f(fn() { let _ = may.succeed(()) })
+      may.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          _ => self.stream_loop_after_wait_k(rt, k, epoch)
+        }
+      })
+    }
+    None => self.stream_loop_k(rt, k)
+  }
+}
+
+/// The wall clock to measure freezes by (`host.nowMs`); none: the runtime's alone.
+pub fn StationEvents::set_wall_clock(self : StationEvents, now : () -> Int64) -> Unit {
+  self.woke.wall_now = Some(now)
+}
+
+fn StationEvents::wall(self : StationEvents, rt : effect::Runtime) -> Int64 {
+  match self.woke.wall_now {
+    Some(f) => f()
+    None => rt.now()
+  }
+}
+
+/// How many wakes that checked or suspected connections this station's stream heard.
+pub fn StationEvents::wake_gen(self : StationEvents) -> Int {
+  self.woke.gen
+}
+
+/// Whether the stream goes over a racing wire (the mesh's, whose links are raced and replaced under it: `races`).
+fn StationEvents::races(self : StationEvents) -> Bool {
+  self.serving_link_getter.is_some()
+}
+
+/// A wake (`client.wake`), the `id`-th the runtime heard (`#noteWake`): one that checks or suspects connections
+/// (`counts`) is noted once, whichever way it is told; any takes a reconnect out of its wait (`#followBacks`' `woken`).
+pub fn StationEvents::note_wake(self : StationEvents, rt : effect::Runtime, id : Int, counts : Bool) -> Unit {
+  if counts && self.woke.last != id {
+    self.woke.last = id
+    self.woke.gen += 1
+    self.woke.at = Some(rt.now())
+    self.woke.wall_at = Some(self.wall(rt))
+  }
+  match self.woke.waiting {
+    Some(d) => {
+      self.woke.waiting = None
+      let _ = d.succeed(())
+    }
+    None => ()
+  }
+}
+
+/// How long since the last wake noted, by the runtime's clock where it went forward, else the wall clock's (`#wakeAge`).
+fn StationEvents::wake_age(self : StationEvents, rt : effect::Runtime) -> Option[Int64] {
+  match (self.woke.at, self.woke.wall_at) {
+    (Some(at), Some(wall_at)) => {
+      let mono = rt.now() - at
+      if mono >= 0L {
+        Some(mono)
+      } else {
+        let wall = self.wall(rt) - wall_at
+        Some(if wall >= 0L { wall } else { 0L })
+      }
+    }
+    _ => None
+  }
+}
+
+/// Whether a stream opened before a wake (`start_gen`) may be opened again at once, once a wake (`#mayPostWakeHurry`).
+fn StationEvents::may_post_wake_hurry(self : StationEvents, rt : effect::Runtime, start_gen : Int) -> Bool {
+  if self.woke.gen <= start_gen || self.woke.gen <= self.woke.hurried {
+    return false
+  }
+  match self.wake_age(rt) {
+    Some(age) => age <= POST_WAKE_HURRY_MS.to_int64()
+    None => false
+  }
+}
+
+/// Whether a stream that ended so (`ended`, `err` the failure it ended with, if any) is opened again at once rather
+/// than after the backoff: one replaced, one let go after a freeze's grace, or, from before a wake, one ended within
+/// `POST_WAKE_HURRY_MS` of it but by a refusal with a status (`link.ts` `again`).
+fn StationEvents::again_at_once(
+  self : StationEvents,
+  rt : effect::Runtime,
+  start_gen : Int,
+  ended : Int,
+  err : Option[effect::EffectError],
+) -> Bool {
+  if ended == ENDED_REPLACED || ended == ENDED_IDLE_FROZEN {
+    return true
+  }
+  let refused = match err {
+    Some(effect::EffectError::Custom(m)) => m.starts_with("events stream status ")
+    _ => false
+  }
+  if refused || !self.may_post_wake_hurry(rt, start_gen) {
+    return false
+  }
+  self.woke.hurried = self.woke.gen
+  true
+}
+
+/// Waits for the stream (begun on the runtime's clock at `began`, the wall clock's at `began_wall`) to go silent
+/// `STREAM_IDLE_MS` (`idle`): answered `true` where it was let go after a freeze's grace, `false` where after its plain
+/// silence. On a racing wire a wait that overshot by `STREAM_FREEZE_SLACK_MS` (the process frozen) waits
+/// `POST_FREEZE_IDLE_MS` more, and one a wake came in waits what is left of `POST_FREEZE_IDLE_MS` since it; anything heard
+/// meanwhile starts the wait over.
+fn StationEvents::idle_wait_k(
+  self : StationEvents,
+  rt : effect::Runtime,
+  began : Int64,
+  began_wall : Int64,
+  k : (effect::Exit[Bool]) -> Unit,
+) -> Unit {
+  let last = if self.heard_at > began { self.heard_at } else { began }
+  let last_wall = if self.heard_wall_at > began_wall { self.heard_wall_at } else { began_wall }
+  let due = last + STREAM_IDLE_MS.to_int64()
+  let now = rt.now()
+  if now < due {
+    // timer: a timeout
+    effect::sleep_k((due - now).to_int(), fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        _ => self.idle_wait_k(rt, began, began_wall, k)
+      }
+    })
+    return
+  }
+  if !self.races() {
+    k(effect::Exit::Succeeded(false))
+    return
+  }
+  let mono_elapsed = now - last
+  let wall_elapsed = self.wall(rt) - last_wall
+  let elapsed = if wall_elapsed > mono_elapsed { wall_elapsed } else { mono_elapsed }
+  let frozen = elapsed > (STREAM_IDLE_MS + STREAM_FREEZE_SLACK_MS).to_int64()
+  let age = self.wake_age(rt)
+  let woke_since = match self.woke.at {
+    Some(at) => at >= last
+    None => false
+  }
+  let recent = match age {
+    Some(a) => woke_since && a < POST_FREEZE_IDLE_MS.to_int64()
+    None => false
+  }
+  if !frozen && !recent {
+    k(effect::Exit::Succeeded(false))
+    return
+  }
+  let grace = if frozen {
+    POST_FREEZE_IDLE_MS
+  } else {
+    match age {
+      Some(a) => POST_FREEZE_IDLE_MS - a.to_int()
+      None => POST_FREEZE_IDLE_MS
+    }
+  }
+  // timer: a timeout
+  effect::sleep_k(grace, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      _ =>
+      if self.heard_at > last {
+        // (it spoke in the grace: the connection under it lives, its silence counted anew)
+        self.idle_wait_k(rt, began, began_wall, k)
+      } else {
+        k(effect::Exit::Succeeded(true))
+      }
+    }
+  })
+}
+
+/// A reconnect's wait let go of (a stop, a pause, a reset): its own end, when it comes, lets go of nothing after it.
+fn StationEvents::drop_wait(self : StationEvents) -> Unit {
+  self.woke.waiting = None
+  self.woke.wait_gen += 1
+}
+
+/// The running stream's watch for silence let go of (a stop, a pause, a new stream, its end).
+fn StationEvents::stop_idle_watch(self : StationEvents) -> Unit {
+  match self.woke.idle {
+    Some(f) => {
+      self.woke.idle = None
+      f.interrupt()
+    }
+    None => ()
+  }
+}
+
+/// The running stream's mesh healthChange watch let go of (a stop, a pause, Hub `via == "hub"`, its end).
+fn StationEvents::stop_health_watch(self : StationEvents) -> Unit {
+  match self.woke.health_watch {
+    Some(f) => {
+      self.woke.health_watch = None
+      f.interrupt()
+    }
+    None => ()
+  }
+}
+
+fn StationEvents::run_health_watch_k(
+  self : StationEvents,
+  health_k : (Bool, (effect::Exit[Bool]) -> Unit) -> Unit,
+  my_epoch : Int64,
+  up : Bool,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if self.stopped || self.stream_epoch != my_epoch {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  health_k(up, fn(ex : effect::Exit[Bool]) -> Unit {
+    match ex {
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      effect::Exit::Failed(_) => k(effect::Exit::Succeeded(()))
+      effect::Exit::Succeeded(next_up) => {
+        if self.stopped || self.stream_epoch != my_epoch {
+          k(effect::Exit::Succeeded(()))
+          return
+        }
+        if next_up && self.link.state == "reconnecting" {
+          self.link.opened()
+          self.set_state(ConnectionState::Connected)
+        } else if !next_up && self.link.state == "online" {
+          self.link.ended(true, true, false, None)
+          self.set_state(ConnectionState::Reconnecting(self.attempts))
+        }
+        self.run_health_watch_k(health_k, my_epoch, next_up, k)
+      }
+    }
+  })
+}
+
+/// A reconnect's wait (`delay` ms), cut short by a wake (`#followBacks`' `woken`): `true` where a wake ended it.
+fn StationEvents::wait_or_wake_k(self : StationEvents, delay : Int, k : (effect::Exit[Bool]) -> Unit) -> Unit {
+  let woken : effect::Deferred[Unit] = effect::Deferred::new()
+  self.woke.wait_gen += 1
+  let mine = self.woke.wait_gen
+  self.woke.waiting = Some(woken)
+  effect::race_first_k(
+    fn(rk : (effect::Exit[Bool]) -> Unit) -> Unit {
+      // timer: failure retry backoff on dropped or failed SSE stream (never periodic polling).
+      effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
+        match sex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          _ => rk(effect::Exit::Succeeded(false))
+        }
+      })
+    },
+    fn(rk : (effect::Exit[Bool]) -> Unit) -> Unit {
+      woken.wait_k(fn(wex : effect::Exit[Unit]) -> Unit {
+        match wex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          _ => rk(effect::Exit::Succeeded(true))
+        }
+      })
+    },
+    fn(ex : effect::Exit[Bool]) -> Unit {
+      // (its own wait alone: one interrupted late, a stream started anew meanwhile, never lets go of the next's)
+      if self.woke.wait_gen == mine {
+        self.woke.waiting = None
+      }
+      k(ex)
+    },
+  )
+}
+
+/// Drain queued SSE burst events in slices using an O(1) head cursor, flushing `heard` and yielding
+/// asynchronously (`effect::sleep_k(1)`) between slices so waiting page/chat opens run before the rest
+/// of a burst, and aborting immediately if the stream becomes stale while yielded (`link.ts:1162-1176`).
+fn StationEvents::drain_sse_burst_k(
+  self : StationEvents,
+  pending_evs : Array[wire::Event],
+  pending_head : Array[Int],
+  stream_cap : Option[WorkspaceCapability],
+  hub_watched : Array[Bool],
+  stream_link_uid_box : Array[Int],
+  my_epoch : Int64,
+  stream_account_epoch : Int64,
+  aborted : Array[Bool],
+  burst_draining : Array[Bool],
+  burst_told : Array[Int],
+  on_abort : () -> Unit,
+  on_drained : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
+    pending_evs.clear()
+    pending_head[0] = 0
+    burst_draining[0] = false
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  let rem = pending_evs.length() - pending_head[0]
+  if rem <= 0 {
+    pending_evs.clear()
+    pending_head[0] = 0
+    burst_draining[0] = false
+    on_drained()
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  let expected_uid = if hub_watched[0] { 0 } else { stream_link_uid_box[0] }
+  let limit = if self.woke.burst_slice_limit > 0 { self.woke.burst_slice_limit } else { DEFAULT_EVENTS_BURST_SLICE }
+  let mut processed = 0
+  let mut yielded_early = false
+  match self.woke.is_page_waiting {
+    Some(is_waiting) => {
+      while processed < limit && pending_head[0] < pending_evs.length() {
+        let one = [pending_evs[pending_head[0]]]
+        pending_head[0] += 1
+        match self.process_sse_chunk_with_cap(one, stream_cap, expected_link_uid=expected_uid, already_coalesced=true) {
+          Ok(true) => {
+            processed += 1
+            burst_told[0] += 1
+            if pending_head[0] < pending_evs.length() && is_waiting() {
+              yielded_early = true
+              break
+            }
+          }
+          Ok(false) | Err(_) => {
+            pending_evs.clear()
+            pending_head[0] = 0
+            burst_draining[0] = false
+            on_abort()
+            k(effect::Exit::Succeeded(()))
+            return
+          }
+        }
+      }
+    }
+    None => {
+      let take = if rem < limit { rem } else { limit }
+      let slice : Array[wire::Event] = []
+      let start = pending_head[0]
+      for i in start..<(start + take) {
+        slice.push(pending_evs[i])
+      }
+      pending_head[0] = start + take
+      match self.process_sse_chunk_with_cap(slice, stream_cap, expected_link_uid=expected_uid, already_coalesced=true) {
+        Ok(true) => {
+          processed = take
+          burst_told[0] += take
+        }
+        Ok(false) | Err(_) => {
+          pending_evs.clear()
+          pending_head[0] = 0
+          burst_draining[0] = false
+          on_abort()
+          k(effect::Exit::Succeeded(()))
+          return
+        }
+      }
+    }
+  }
+  if pending_head[0] < pending_evs.length() && (yielded_early || processed >= limit) {
+    // Amortized O(1) prefix compaction: keep backing array memory strictly O(current backlog) under sustained streams.
+    if pending_head[0] >= 64 && pending_head[0] * 2 >= pending_evs.length() {
+      let tail : Array[wire::Event] = []
+      for i in pending_head[0]..<pending_evs.length() {
+        tail.push(pending_evs[i])
+      }
+      pending_evs.clear()
+      for i in 0..<tail.length() {
+        pending_evs.push(tail[i])
+      }
+      pending_head[0] = 0
+    }
+    if pending_evs.length() > self.woke.burst_max_queue_len {
+      self.woke.burst_max_queue_len = pending_evs.length()
+    }
+    match self.woke.on_burst_yield {
+      Some(cb) => cb(burst_told[0], store::heard_read(self.db, self.workspace, self.heard_address()))
+      None => ()
+    }
+    effect::sleep_k(1, fn(sex : effect::Exit[Unit]) -> Unit {
+      match sex {
+        effect::Exit::Interrupted => {
+          pending_evs.clear()
+          pending_head[0] = 0
+          burst_draining[0] = false
+          k(effect::Exit::Interrupted)
+        }
+        _ => self.drain_sse_burst_k(
+          pending_evs, pending_head, stream_cap, hub_watched, stream_link_uid_box,
+          my_epoch, stream_account_epoch, aborted, burst_draining, burst_told, on_abort, on_drained, k,
+        )
+      }
+    })
+  } else {
+    pending_evs.clear()
+    pending_head[0] = 0
+    burst_draining[0] = false
+    on_drained()
+    k(effect::Exit::Succeeded(()))
+  }
+}

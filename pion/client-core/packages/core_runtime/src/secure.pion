@@ -1,0 +1,461 @@
+// still.fail's `secure.*` host calls for the Pion core (client/core-ts hosts/bridge.ts `secureGet`, `secureGetMany`,
+// `secureSet`, `secureDelete`, `securePast`, `secureAsk`), answered natively by `native/core_secure_apple.m` (the
+// Keychain, LocalAuthentication; still.fail's desktop app's sealed keys taken once), `native/core_secure_win.c` (DPAPI,
+// Windows Hello) or `native/core_secure_posix.c` (files of `<data>/secure`), as `native/core_secure.h` says.
+// Each call is answered once on the core's thread: its answer is queued natively, `mb_core_wake()` wakes the core, and
+// `secure_drain` (on every turn of `drain_and_emit`) hands it to the call's continuation.
+
+extern "C" fn pion_core_secure_open(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_core_secure_close() -> Unit
+extern "C" fn pion_core_secure_get(
+  id : Int64,
+  key : Ptr,
+  key_len : Int64,
+  user : Int,
+  reason : Ptr,
+  reason_len : Int64,
+) -> Unit
+extern "C" fn pion_core_secure_get_many(
+  id : Int64,
+  keys : Ptr,
+  keys_len : Int64,
+  user : Int,
+  reason : Ptr,
+  reason_len : Int64,
+) -> Unit
+extern "C" fn pion_core_secure_set(id : Int64, key : Ptr, key_len : Int64, user : Int, bytes : Ptr, bytes_len : Int64) -> Unit
+extern "C" fn pion_core_secure_delete(id : Int64, key : Ptr, key_len : Int64) -> Unit
+extern "C" fn pion_core_secure_past(id : Int64, key : Ptr, key_len : Int64) -> Unit
+extern "C" fn pion_core_secure_ask(id : Int64, reason : Ptr, reason_len : Int64) -> Unit
+extern "C" fn pion_core_secure_take(out_len : Ptr) -> Ptr
+extern "C" fn pion_core_secure_free(p : Ptr, len : Int64) -> Unit
+extern "C" fn pion_core_secure_test_asked() -> Int
+
+/// One answer: `kind` 0 JSON, 1 JSON and bytes, 2 an error (`text` the host's word).
+struct SecureFrame {
+  kind : Int
+  text : String
+  bytes : Bytes
+}
+
+let g_secure_waiting : Array[Map[Int64, (SecureFrame) -> Unit]] = [Map::new()]
+let g_secure_next : Array[Int64] = [0L]
+
+fn secure_waiting() -> Map[Int64, (SecureFrame) -> Unit] {
+  g_secure_waiting[0]
+}
+
+fn secure_call(k : (SecureFrame) -> Unit) -> Int64 {
+  g_secure_next[0] = g_secure_next[0] + 1L
+  let id = g_secure_next[0]
+  secure_waiting().set(id, k)
+  id
+}
+
+/// Name the data directory values are kept under (`<dir>/secure`); calls still unanswered are dropped.
+pub fn secure_open(dir : String) -> Bool {
+  secure_waiting().clear()
+  let b = dir.to_bytes()
+  let ok = pion_core_secure_open(bytes_data_ptr(b), b.length().to_int64()) != 0
+  let _ = b.length()
+  ok
+}
+
+/// Drop every call still unanswered, and its answer when it comes; the app's loopback listeners closed first
+/// (`app_calls.pion`).
+pub fn secure_close() -> Unit {
+  listen_close_all()
+  pion_core_secure_close()
+  secure_waiting().clear()
+}
+
+fn le(b : Bytes, at : Int, n : Int) -> Int64 {
+  let mut out = 0L
+  let mut i = n - 1
+  while i >= 0 {
+    out = (out << 8) | b[at + i].to_int().to_int64()
+    i -= 1
+  }
+  out
+}
+
+/// Hand each queued answer to its call: true when one was.
+pub fn secure_drain() -> Bool {
+  let mut any = false
+  while true {
+    let len_buf = ptr_alloc(8L)
+    ptr_write_i64(len_buf, 0L, 0L)
+    let p = pion_core_secure_take(len_buf)
+    let n = ptr_read_i64(len_buf, 0L)
+    ptr_free(len_buf)
+    if ptr_is_null(p) {
+      break
+    }
+    let raw = bytes_from_ptr(p, n.to_int())
+    pion_core_secure_free(p, n)
+    any = true
+    if raw.length() < 13 {
+      continue
+    }
+    let id = le(raw, 0, 8)
+    let tn = le(raw, 9, 4).to_int()
+    if 13 + tn > raw.length() {
+      continue
+    }
+    let frame = SecureFrame::{
+      kind: raw[8].to_int(),
+      text: bytes_to_str(raw.slice(13, 13 + tn)),
+      bytes: raw.slice(13 + tn, raw.length()),
+    }
+    match secure_waiting().get(id) {
+      Some(k) => {
+        secure_waiting().remove(id)
+        k(frame)
+      }
+      None => ()
+    }
+  }
+  any
+}
+
+fn is_none_json(text : String) -> Bool {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "none") {
+      Some(base_codec::Json::Bool(true)) => true
+      _ => false
+    }
+    base_codec::JsonParseResult::Err(_) => false
+  }
+}
+
+/// `{"sizes":[…]}`'s sizes (-1: none), or None when not that.
+fn sizes_of(text : String) -> Option[Array[Int]] {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "sizes") {
+      Some(base_codec::Json::Arr(items)) => {
+        let out : Array[Int] = []
+        for i in 0..<items.length() {
+          match items[i] {
+            base_codec::Json::Num(d, _) => out.push(d.to_int())
+            _ => return None
+          }
+        }
+        Some(out)
+      }
+      _ => None
+    }
+    base_codec::JsonParseResult::Err(_) => None
+  }
+}
+
+/// The values one after another of `sizes` (None for -1), or Err when they do not add up.
+fn split_values(sizes : Array[Int], all : Bytes) -> Result[Array[Option[Bytes]], String] {
+  let out : Array[Option[Bytes]] = []
+  let mut at = 0
+  for i in 0..<sizes.length() {
+    let n = sizes[i]
+    if n < 0 {
+      out.push(None)
+      continue
+    }
+    if at + n > all.length() {
+      return Err("secure: sizes past the bytes")
+    }
+    out.push(Some(all.slice(at, at + n)))
+    at += n
+  }
+  if at != all.length() {
+    return Err("secure: bytes past the sizes")
+  }
+  Ok(out)
+}
+
+/// What is wrong with `key`: 0 nothing, 1 none (empty), 2 it holds a NUL, a line feed or a carriage return (Apple's
+/// Keychain accounts are "<dir>\n<key>[\nuser]": a key with a line break could name another key's `user` account).
+/// The natives refuse the same keys (`cs_key_fault`).
+fn key_fault(key : String) -> Int {
+  let b = key.to_bytes()
+  if b.length() == 0 {
+    return 1
+  }
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c == 0 || c == 10 || c == 13 {
+      return 2
+    }
+  }
+  0
+}
+
+/// `op`'s refusal of `key`, or None when it is fine.
+fn key_refused(op : String, key : String) -> Option[String] {
+  let f = key_fault(key)
+  if f == 1 {
+    Some(op + ": no key")
+  } else if f == 2 {
+    Some(op + ": bad key")
+  } else {
+    None
+  }
+}
+
+/// The value kept under `key`, None when there is none; a `user` one only once the person said yes (`reason` in the
+/// prompt).
+pub fn secure_get_k(key : String, user : Bool, reason : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit {
+  match key_refused("secure.get", key) {
+    Some(why) => {
+      k(Err(why))
+      return
+    }
+    None => ()
+  }
+  let id = secure_call(fn(f : SecureFrame) -> Unit {
+    if f.kind == 2 {
+      k(Err(f.text))
+    } else if f.kind == 1 {
+      k(Ok(Some(f.bytes)))
+    } else if is_none_json(f.text) {
+      k(Ok(None))
+    } else {
+      k(Err("secure.get: neither bytes nor none"))
+    }
+  })
+  let kb = key.to_bytes()
+  let rb = reason.to_bytes()
+  pion_core_secure_get(id, bytes_data_ptr(kb), kb.length().to_int64(), if user { 1 } else { 0 }, bytes_data_ptr(rb), rb.length().to_int64())
+  let _ = kb.length()
+  let _ = rb.length()
+}
+
+/// The values kept under `keys` (None where none is), the person asked once for `user` ones.
+pub fn secure_get_many_k(
+  keys : Array[String],
+  user : Bool,
+  reason : String,
+  k : (Result[Array[Option[Bytes]], String]) -> Unit,
+) -> Unit {
+  let parts : Array[Bytes] = []
+  let mut total = 0
+  for i in 0..<keys.length() {
+    if key_fault(keys[i]) != 0 {
+      k(Err("secure.getMany: bad key"))
+      return
+    }
+    let b = keys[i].to_bytes()
+    parts.push(b)
+    total += b.length() + 1
+  }
+  let packed = Bytes::new(total)
+  let mut at = 0
+  for i in 0..<parts.length() {
+    let b = parts[i]
+    for j in 0..<b.length() {
+      packed[at + j] = b[j]
+    }
+    at += b.length()
+    packed[at] = 0 as Byte
+    at += 1
+  }
+  let id = secure_call(fn(f : SecureFrame) -> Unit {
+    if f.kind == 2 {
+      k(Err(f.text))
+      return
+    }
+    match sizes_of(f.text) {
+      Some(sizes) =>
+      if sizes.length() != keys.length() {
+        k(Err("secure.getMany: sizes not one a key"))
+      } else {
+        k(split_values(sizes, f.bytes))
+      }
+      None => k(Err("secure.getMany: no sizes"))
+    }
+  })
+  let rb = reason.to_bytes()
+  pion_core_secure_get_many(id, bytes_data_ptr(packed), packed.length().to_int64(), if user { 1 } else { 0 }, bytes_data_ptr(rb), rb.length().to_int64())
+  let _ = packed.length()
+  let _ = rb.length()
+}
+
+fn unit_answer(k : (Result[Unit, String]) -> Unit) -> (SecureFrame) -> Unit {
+  fn(f : SecureFrame) -> Unit {
+    if f.kind == 2 {
+      k(Err(f.text))
+    } else {
+      k(Ok(()))
+    }
+  }
+}
+
+/// Keep `value` under `key` (a `user` one asks nobody, but needs the device's lock set: `no_device_lock`).
+pub fn secure_set_k(key : String, user : Bool, value : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit {
+  match key_refused("secure.set", key) {
+    Some(why) => {
+      k(Err(why))
+      return
+    }
+    None => ()
+  }
+  let id = secure_call(unit_answer(k))
+  let kb = key.to_bytes()
+  pion_core_secure_set(id, bytes_data_ptr(kb), kb.length().to_int64(), if user { 1 } else { 0 }, bytes_data_ptr(value), value.length().to_int64())
+  let _ = kb.length()
+  let _ = value.length()
+}
+
+/// Forget both values under `key` (and those kept before it), whichever there is.
+pub fn secure_delete_k(key : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+  match key_refused("secure.delete", key) {
+    Some(why) => {
+      k(Err(why))
+      return
+    }
+    None => ()
+  }
+  let id = secure_call(unit_answer(k))
+  let kb = key.to_bytes()
+  pion_core_secure_delete(id, bytes_data_ptr(kb), kb.length().to_int64())
+  let _ = kb.length()
+}
+
+/// The `user: false` values kept under `key` where `secure_get_k` no longer finds them, newest first.
+pub fn secure_past_k(key : String, k : (Result[Array[Bytes], String]) -> Unit) -> Unit {
+  match key_refused("secure.past", key) {
+    Some(why) => {
+      k(Err(why))
+      return
+    }
+    None => ()
+  }
+  let id = secure_call(fn(f : SecureFrame) -> Unit {
+    if f.kind == 2 {
+      k(Err(f.text))
+      return
+    }
+    match sizes_of(f.text) {
+      Some(sizes) =>
+      match split_values(sizes, f.bytes) {
+        Ok(vs) => {
+          let out : Array[Bytes] = []
+          for i in 0..<vs.length() {
+            match vs[i] {
+              Some(v) => out.push(v)
+              None => {
+                k(Err("secure.past: a size of none"))
+                return
+              }
+            }
+          }
+          k(Ok(out))
+        }
+        Err(e) => k(Err(e))
+      }
+      None => k(Err("secure.past: no sizes"))
+    }
+  })
+  let kb = key.to_bytes()
+  pion_core_secure_past(id, bytes_data_ptr(kb), kb.length().to_int64())
+  let _ = kb.length()
+}
+
+/// Ok once the person said yes (`reason` in the prompt).
+pub fn secure_ask_k(reason : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+  let id = secure_call(unit_answer(k))
+  let rb = reason.to_bytes()
+  pion_core_secure_ask(id, bytes_data_ptr(rb), rb.length().to_int64())
+  let _ = rb.length()
+}
+
+fn secure_test_say(line : String) -> Unit {
+  log_runtime_warn("SECURE_TEST " + line)
+}
+
+fn bytes_same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// MBUI_SECURE_TEST=1 (as apple_core.mm's `mb_core_secure_test`, win_core.c's and linux_core.c's): a key with a line
+/// break refused, then secure.set, get
+/// (the same bytes), get as the person's ({none}, nobody asked), getMany, delete and get again ({none}) once, through
+/// the calls the core makes, its outcome as `SECURE_TEST …` lines on the core's log.
+pub fn secure_self_test(value : Bytes) -> Unit {
+  let key = "secure-test"
+  // a key with a line break is refused before it reaches the system's store
+  let refused : Array[Bool] = [false]
+  secure_get_k(key + "\nuser", false, "", fn(r : Result[Option[Bytes], String]) -> Unit {
+    refused[0] = match r {
+      Err(e) => e == "secure.get: bad key"
+      Ok(_) => false
+    }
+  })
+  secure_test_say("secure.get of a key with a line break " + (if refused[0] { "refused" } else { "NOT refused" }))
+  secure_set_k(key, false, value, fn(r : Result[Unit, String]) -> Unit {
+    match r {
+      Err(e) => secure_test_say("secure.set " + e + "\nSECURE_TEST FAILED")
+      Ok(_) => {
+        secure_test_say("secure.set {}")
+        secure_get_k(key, false, "", fn(g : Result[Option[Bytes], String]) -> Unit {
+          let same = match g {
+            Ok(Some(v)) => bytes_same(v, value)
+            _ => false
+          }
+          secure_test_say("secure.get " + (if same { "the same" } else { "NOT the same" }))
+          secure_get_k(key, true, "test", fn(u : Result[Option[Bytes], String]) -> Unit {
+            let apart = match u {
+              Ok(None) => true
+              _ => false
+            }
+            secure_test_say("secure.get as user's " + (if apart { "{\"none\":true}" } else { "NOT none" }))
+            secure_get_many_k([key, key + "-missing"], false, "", fn(m : Result[Array[Option[Bytes]], String]) -> Unit {
+              let many = match m {
+                Ok(vs) =>
+                vs.length() == 2 &&
+                (match vs[0] {
+                  Some(v) => bytes_same(v, value)
+                  None => false
+                }) &&
+                (match vs[1] {
+                  Some(_) => false
+                  None => true
+                })
+                Err(_) => false
+              }
+              secure_test_say("secure.getMany " + (if many { "ok" } else { "NOT ok" }))
+              secure_delete_k(key, fn(d : Result[Unit, String]) -> Unit {
+                let deleted = match d {
+                  Ok(_) => true
+                  Err(_) => false
+                }
+                secure_test_say("secure.delete " + (if deleted { "{}" } else { "failed" }))
+                secure_get_k(key, false, "", fn(a : Result[Option[Bytes], String]) -> Unit {
+                  let gone = match a {
+                    Ok(None) => true
+                    _ => false
+                  }
+                  secure_test_say("secure.get after delete " + (if gone { "{\"none\":true}" } else { "NOT none" }))
+                  let ok = refused[0] && same && apart && many && deleted && gone
+                  secure_test_say(if ok { "ok" } else { "FAILED" })
+                })
+              })
+            })
+          })
+        })
+      }
+    }
+  })
+}
+
+/// Whether MBUI_SECURE_TEST=1 asks for `secure_self_test` as the core starts.
+pub fn secure_test_asked() -> Bool {
+  pion_core_secure_test_asked() != 0
+}

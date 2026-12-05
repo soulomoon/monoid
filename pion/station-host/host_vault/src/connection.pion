@@ -1,0 +1,160 @@
+import "host_native"
+import "host_runtime"
+import "net"
+import "station_vault"
+
+extern "C" fn hn_random(buf : Ptr, n : Int64) -> Int
+
+fn entropy(n : Int) -> Result[Bytes, String] {
+  let p = ptr_alloc(n.to_int64())
+  let ok = hn_random(p, n.to_int64())
+  let bytes = if ok == 1 { bytes_from_ptr(p, n) } else { Bytes::new(0) }
+  ptr_free(p)
+  if ok == 1 { Ok(bytes) } else { Err("cannot get random bytes") }
+}
+
+fn remaining(end_us : Int64) -> Int {
+  let us = end_us - clock_monotonic_us()
+  if us <= 0L { 0 } else { ((us + 999L) / 1000L).to_int() }
+}
+
+// An accepted SSH agent client (a private Unix socket the run owns).
+struct Connection {
+  fd : Int
+  reactor : host_runtime::Reactor[Int]
+  stream : host_runtime::Stream
+  stop : host_runtime::CancelToken
+  end_us : Int64
+}
+
+fn Connection::open(w : World, fd : Int, stop : host_runtime::CancelToken, end_us : Int64) -> Result[Connection, String] {
+  let r : host_runtime::Reactor[Int] = host_runtime::Reactor::open(w, stop)?
+  if !tcp_set_nonblock(w, fd, true) || !r.add(w, fd, fd, net::EV_READ) {
+    r.close(w)
+    return Err("cannot watch socket")
+  }
+  Ok(Connection::{ fd: fd, reactor: r, stream: host_runtime::Stream::new(fd), stop: stop, end_us: end_us })
+}
+
+fn Connection::close(self : Connection, w : World) -> Unit { self.reactor.close(w) }
+
+fn Connection::check(self : Connection) -> Result[Unit, String] {
+  if host_runtime::cancelled(self.stop) { return Err("vault connection cancelled") }
+  if remaining(self.end_us) == 0 { return Err("vault connection timed out") }
+  Ok(())
+}
+
+fn Connection::wait_io(self : Connection, w : World, rc : Int) -> Result[Unit, String] {
+  self.check()?
+  if rc != -2 && rc != -3 { return Err("vault socket closed") }
+  if !self.reactor.interest(w, self.fd, rc == -2, rc == -3) { return Err("cannot watch vault socket") }
+  let events = self.reactor.wait(w, remaining(self.end_us))?
+  for event in events {
+    match event {
+      Source(_, _) => return Ok(())
+      _ => ()
+    }
+  }
+  Err("vault connection stopped")
+}
+
+fn Connection::read(self : Connection, w : World, n : Int) -> Result[String, String] {
+  while true {
+    self.check()?
+    let buf = StringBuilder()
+    let rc = tcp_read_nb(w, self.fd, buf, n)
+    if rc >= 0 { return Ok(buf.to_string()) }
+    self.wait_io(w, rc)?
+  }
+  Err("vault read failed")
+}
+
+fn Connection::write(self : Connection, w : World, data : String) -> Result[Unit, String] {
+  let mut off = 0
+  while off < data.length() || self.stream.pending() > 0 {
+    self.check()?
+    off = off + self.stream.enqueue_from(data, off)
+    if !self.stream.drain(w) { return Err("vault write failed") }
+    if self.stream.pending() > 0 { self.wait_io(w, -3)? }
+  }
+  Ok(())
+}
+
+// A proxy connection the shell holds (host_native's sockets): its TLS, both ways, is the shell's. What a read took
+// beyond what was asked waits in `pending`; a step is bounded by the run's cancellation and the connection's end.
+struct ShellConn {
+  mut id : Int64
+  stop : host_runtime::CancelToken
+  wake : Int
+  end_us : Int64
+  mut pending : Bytes
+}
+
+fn ShellConn::open(id : Int64, stop : host_runtime::CancelToken, end_us : Int64) -> Result[ShellConn, String] {
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 {
+    host_native::sock_close(id)
+    return Err("cannot subscribe to cancellation")
+  }
+  Ok(ShellConn::{ id: id, stop: stop, wake: wake, end_us: end_us, pending: Bytes::new(0) })
+}
+
+fn ShellConn::close(self : ShellConn, w : World) -> Unit {
+  // (a TLS session ends with its close_notify, as a peer waiting for it needs)
+  if !host_runtime::cancelled(self.stop) { host_native::sock_end(self.id) }
+  host_native::sock_close(self.id)
+  host_runtime::unsubscribe(w, self.stop, self.wake)
+}
+
+fn ShellConn::check(self : ShellConn) -> Result[Int, String] {
+  if host_runtime::cancelled(self.stop) { return Err("vault connection cancelled") }
+  let ms = remaining(self.end_us)
+  if ms == 0 { return Err("vault connection timed out") }
+  Ok(ms)
+}
+
+/// At most `n` bytes ("" at the end).
+fn ShellConn::read(self : ShellConn, n : Int) -> Result[String, String] {
+  if self.pending.length() == 0 {
+    let ms = self.check()?
+    self.pending = host_native::sock_read(self.id, self.wake, ms)?
+  }
+  let take = if self.pending.length() < n { self.pending.length() } else { n }
+  let out = self.pending.slice(0, take)
+  self.pending = self.pending.slice(take, self.pending.length())
+  Ok(out.to_string())
+}
+
+fn ShellConn::write(self : ShellConn, data : String) -> Result[Unit, String] {
+  if data.length() == 0 { return Ok(()) }
+  let ms = self.check()?
+  host_native::sock_write(self.id, data.to_bytes(), self.wake, ms)
+}
+
+/// The server side of TLS, the bytes read past the CONNECT head taken as its first.
+fn ShellConn::accept_tls(self : ShellConn, cert_pem : String, key_pem : String) -> Result[Unit, String] {
+  let ms = self.check()?
+  let pre = self.pending
+  self.pending = Bytes::new(0)
+  let old = self.id
+  // (the plain socket is the handshake's now, gone either way)
+  self.id = -1L
+  self.id = host_native::sock_tls_accept(old, cert_pem, key_pem, pre, self.wake, ms)?
+  Ok(())
+}
+
+/// An HTTP head; its `tail` is what came after it, which stays the request's.
+fn ShellConn::head(self : ShellConn) -> Result[station_vault::ParsedHttpRequest, String] {
+  let buf = StringBuilder()
+  while true {
+    let part = self.read(32768)?
+    if part == "" { return Err("incomplete HTTP header") }
+    buf.write_string(part)
+    match station_vault::parse_http_head(buf.to_string().to_bytes())? {
+      Some(req) => return Ok(req)
+      None => ()
+    }
+    if buf.length() > 32768 { return Err("HTTP headers too large") }
+  }
+  Err("incomplete HTTP header")
+}

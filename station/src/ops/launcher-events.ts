@@ -2,7 +2,7 @@
 // handover given up): station/native/launcher/src/lifecycle.rs `record` keeps each as a JSON line in
 // <data>/run/launcher-events.jsonl, and the station that comes up next says each in its log (so the log upload carries
 // it, src/ops/log-export.ts), once: it takes the file for itself first (a rename), so another process does not say them
-// again. MoonBit's station does the same (station/mb/src/station_main/launcher_events.mbt).
+// again. The Pion station does the same (pion/station-main).
 //
 // So is what ended a Node station by a fatal error (an exception nobody caught, a rejection nobody handled, the
 // station's fiber ending by itself): the launcher sees only that it exited with 1, and the log's upload (every 5 s) has

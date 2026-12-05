@@ -46,23 +46,39 @@ printf '1310\\n' > "$STILLFAIL_DATA/app/BUILD"
   const config = new ConfigFile(data);
   config.update((raw) => (raw.autoUpdate = true));
   const time = testClock();
-  const updates = new Updates({ app, data, config, origin: () => origin, env: { PATH: "/usr/bin:/bin" }, stationOnly: true, trusted, clock: time.clock });
+  // Match the 200 ms TestClock steps below so follow() reads update.exit via followLook even if fs.watch misses or lags.
+  const updates = new Updates({ app, data, config, origin: () => origin, env: { PATH: "/usr/bin:/bin" }, stationOnly: true, timing: { followLook: 200 }, trusted, clock: time.clock });
   t.after(async () => { await updates.close(); await new Promise<void>((resolve) => server.close(() => resolve())); rmSync(data, { recursive: true, force: true }); });
   const until = (predicate: () => boolean) => new Promise<void>((resolve) => {
     const off = updates.changes(() => { if (predicate()) { off(); resolve(); } });
     if (predicate()) { off(); resolve(); }
   });
   const exit = (code: string) => new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      watcher.close();
+      clearInterval(poll);
+      t.signal.removeEventListener("abort", aborted);
+    };
     const observed = () => {
+      if (settled) return;
       try {
         if (readFileSync(join(run, "update.exit"), "utf8").trim() !== code) return;
       } catch { return; }
-      watcher.close();
-      t.signal.removeEventListener("abort", aborted);
+      settled = true;
+      cleanup();
       resolve();
     };
     const watcher = watch(run, observed);
-    const aborted = () => { watcher.close(); reject(t.signal.reason); };
+    // Fallback poll so exit() does not rely solely on fs.watch delivery.
+    const poll = setInterval(observed, 50);
+    poll.unref();
+    const aborted = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(t.signal.reason);
+    };
     t.signal.addEventListener("abort", aborted, { once: true });
     observed();
   });

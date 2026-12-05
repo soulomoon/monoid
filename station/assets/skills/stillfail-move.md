@@ -38,14 +38,20 @@ How to go about it:
    item alone would stop here, what is lent there and what is stopped here (grouped by what it waits for). A module's
    items a page at a time: `plan {to, module, limit}` (at most 200; `more` names the last, give it as `after` for the
    next page); one item: `plan {to, module, item}`. `room` says the chats' files in bytes (as far as measured: a
-   plan read starts measuring what changed) and what is free there. A whole move that would not leave that station
-   20 GB (or a tenth of its disk) free is refused before anything moves, counting only what it lacks (a room it has
-   already is not sent again); so is each chat. Tell the person what you found before moving anything big.
+   plan read starts measuring what changed) and what is free there. Leaving that station less than 20 GB (or a tenth
+   of its disk) free is a reminder, not a limit: `room` says so (`belowFloor`) and the move still goes; only one that
+   would fill its disk (under 1 GB left, counting only what it lacks: a room it has already is not sent again) is
+   refused. Tell the person what you found before moving anything big.
 2. One chat (try an unimportant one first on real stations): `move {to, module: "chats", item: "<session key>"}`. An
    account it needs that is not there yet is named in the answer: move it first (`withNeeds: true` does it in order).
+   A chat whose execution history (its runtimes' transcripts, an Antigravity CLI's own store) is over 1 GB is refused
+   until the person chose: ask them, with an options card, whether it goes alone (`history: "without"`: its history
+   stays here and it goes on there afresh, reading its chat back) or with its history (`history: "with"`: slower, and
+   it takes that much of the other's disk), then move it again with their choice. Never choose for them.
 3. A batch: one `move` per item, or `withNeeds`. A whole station: `move {to, all: true}` posts a card in this chat that
    an owner or admin confirms in the still.fail app; then every item moves in order, those that cannot are listed with
-   why, and it stops at the first failure and says which. Connects and logins go last by their needs.
+   why, and it stops at the first failure and says which. Connects and logins go last by their needs. `history` holds
+   for every chat of it; without it, the chats over 1 GB of history are refused, named: ask, then move those again.
 4. `status {to}` says where each stands, as `plan` does (a summary; a module's items a page at a time).
 5. `station: <another station>` has that station do any of these with its own items (`all` excepted: ask from a
    chat there). `wait: false` refuses a chat that is in a turn rather than waiting for it.

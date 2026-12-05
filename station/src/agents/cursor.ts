@@ -25,6 +25,7 @@ import { expandRoute, profileEnv, profileModel } from "./profiles.ts";
 import { CommandMissing, type RunnerInfo } from "./runner.ts";
 import { cleanEnv, failureOf, uuid, type FailureReason, type OpenOptions, type TurnOutcome } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -96,7 +97,7 @@ export function rulesFolder(home: string, key: string, instructions: string, ski
   return folderOf(cursorHome(home), key, ".cursor", { file: "stillfail.mdc", text: rule }, "Cursor", skills);
 }
 
-/// What failed a turn, from the SDK's error (its code first). What the program reads a process by does this (mb/src/cursor
+/// What failed a turn, from the SDK's error (its code first). What the program reads a process by does this (stillfail-pion
 /// `outcome_of`); this is what it is held to.
 export const classifyFailure = (code: string, text: string): FailureReason => failureOf(`${code} ${text}`);
 
@@ -108,7 +109,7 @@ export function outcomeOf(end: Json): TurnOutcome {
   return { kind: "failed", reason: classifyFailure(String(end?.error?.code ?? ""), message), message: chars(message, 1000) };
 }
 
-/// Its live steps as the program keeps them (mb/src/cursor `Live::state`).
+/// Its live steps as the program keeps them (stillfail-pion `Live::state`).
 export type CursorLiveState = { open: [string, string][]; said: string | null; n: number; phase: string | null };
 
 /// A session as a next station takes it up.
@@ -153,6 +154,7 @@ export class CursorDriver extends OwnProcessDriver<CursorSession> {
     env.STILLFAIL_CURSOR_HOME = join(cursorHome(options.profile.home), SESSIONS, SDK_HOME);
     env.STILLFAIL_MCP_TOKEN = options.mcpToken;
     env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
+    applyGitIdentityEnv(env, options.gitIdentity);
     return env;
   }
 
@@ -205,7 +207,7 @@ export class CursorDriver extends OwnProcessDriver<CursorSession> {
   }
 }
 
-/// A session: what the bridge's lines do to its turn and its live steps is the program's to read (mb/src/cursor), which
+/// A session: what the bridge's lines do to its turn and its live steps is the program's to read (stillfail-pion), which
 /// gives this the answers to its requests.
 export class CursorSession extends OwnProcessSession {
   /// The model its next turn runs on (null: the agent's).

@@ -14,7 +14,11 @@
 //   timer deadline reached. It is woken by `mb_core_send`, `mb_core_wake`, its timer deadline, or
 //   `mb_core_stop`, and never polls.
 
+#ifdef _MSC_VER
+#include "win_pthread.h" // pion/base/packages/shell/native: no <pthread.h> or clock_gettime in the MSVC runtime
+#else
 #include <pthread.h>
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <time.h>
@@ -23,7 +27,6 @@
 #include <string.h>
 
 #include "core_api.h"
-#include "pion_rt.h"
 
 // ── Internal driver slot API (for Pion core or C test harness) ──
 
@@ -43,6 +46,11 @@ typedef void (*mb_core_driver_send_fn)(
 typedef void (*mb_core_driver_stop_fn)(void *user_ctx);
 
 typedef int (*mb_core_driver_screen_ack_fn)(double call, double ts, void *user_ctx);
+typedef int (*mb_core_driver_screen_ack_wait_fn)(
+    double call,
+    double ts,
+    uint32_t wait_us,
+    void *user_ctx);
 
 typedef int (*mb_core_driver_screen_input_fn)(
     double call,
@@ -89,6 +97,9 @@ void mb_core_register_driver(const mb_core_driver_t *driver);
 typedef int64_t (*mb_core_driver_wake_fn)(void *user_ctx);
 
 void mb_core_register_wake(mb_core_driver_wake_fn on_wake, void *user_ctx);
+void mb_core_register_screen_ack_wait(
+    mb_core_driver_screen_ack_wait_fn on_screen_ack_wait,
+    void *user_ctx);
 void mb_core_wake(void);
 int mb_core_emit(const char *json, size_t len, const uint8_t *bytes, size_t blen);
 int mb_core_deliver_media(
@@ -137,6 +148,8 @@ static core_msg_node_t *g_head = NULL;
 static core_msg_node_t *g_tail = NULL;
 
 static mb_core_driver_t g_driver = {NULL, NULL, NULL, NULL, NULL, NULL};
+static mb_core_driver_screen_ack_wait_fn g_screen_ack_wait = NULL;
+static void *g_screen_ack_wait_ctx = NULL;
 static mb_core_media_fn g_media_fn = NULL;
 
 static mb_core_driver_wake_fn g_wake_fn = NULL;
@@ -251,6 +264,8 @@ void mb_core_register_driver(const mb_core_driver_t *driver) {
         g_driver = *driver;
     } else {
         memset(&g_driver, 0, sizeof(g_driver));
+        g_screen_ack_wait = NULL;
+        g_screen_ack_wait_ctx = NULL;
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -597,6 +612,31 @@ int mb_core_screen_ack(double call, double ts) {
         return 0;
     }
     return fn(call, ts, ctx);
+}
+
+void mb_core_register_screen_ack_wait(
+    mb_core_driver_screen_ack_wait_fn on_screen_ack_wait,
+    void *user_ctx) {
+    pthread_mutex_lock(&g_lock);
+    g_screen_ack_wait = on_screen_ack_wait;
+    g_screen_ack_wait_ctx = on_screen_ack_wait != NULL ? user_ctx : NULL;
+    pthread_mutex_unlock(&g_lock);
+}
+
+int mb_core_screen_ack_wait(double call, double ts, uint32_t wait_us) {
+    pthread_mutex_lock(&g_lock);
+    mb_core_driver_screen_ack_wait_fn wait_fn = g_screen_ack_wait;
+    void *wait_ctx = g_screen_ack_wait_ctx;
+    mb_core_driver_screen_ack_fn fallback_fn = g_driver.on_screen_ack;
+    void *fallback_ctx = g_driver.user_ctx;
+    pthread_mutex_unlock(&g_lock);
+    if (wait_fn != NULL) {
+        return wait_fn(call, ts, wait_us, wait_ctx);
+    }
+    if (fallback_fn != NULL) {
+        return fallback_fn(call, ts, fallback_ctx);
+    }
+    return 0;
 }
 
 int mb_core_screen_input(double call, const uint8_t *json, size_t len) {

@@ -2,7 +2,7 @@ import { digest, nowSeconds, pastedSecret, randomSecret } from "../auth";
 import { verifyKeySignature } from "../grants";
 import type { MeshRelayEvents } from "../mesh-relay-events";
 import { meshRegistration, meshRelayMessage, type MeshRelay } from "../mesh-relay-registry";
-import { RELAY_TOKEN_TTL_SEC, relayPut, relayTokenOf, type RelayListed, type RelayTokenInput } from "../relay-registry";
+import { RELAY_TOKEN_TTL_SEC, relayPut, relayTokenOf, type QuarantineChange, type RelayListed, type RelayQuarantineRow, type RelayTokenInput } from "../relay-registry";
 import { ownRelay, relayUrl, sameUrl, type Listed, type Relays } from "../relays";
 import type { DirectoryDb, DirectoryHost } from "./db";
 import { fail, type Attachment } from "./types";
@@ -13,11 +13,20 @@ export class DirectoryRelays {
   #db: DirectoryDb;
   #host: DirectoryHost;
   #meshEvents: MeshRelayEvents;
+  /** In-memory set of currently quarantined relay URLs so normal 1-min `relayHeard` writes nothing to SQLite. */
+  #quarantined: Set<string> | null = null;
 
   constructor(db: DirectoryDb, host: DirectoryHost, meshEvents: MeshRelayEvents) {
     this.#db = db;
     this.#host = host;
     this.#meshEvents = meshEvents;
+  }
+
+  #quarantinedSet(): Set<string> {
+    if (this.#quarantined === null) {
+      this.#quarantined = new Set(this.#db.rows("SELECT url FROM relays WHERE quarantined_at IS NOT NULL").map((r) => r.url as string));
+    }
+    return this.#quarantined;
   }
 
   meshRelays(): MeshRelay[] {
@@ -72,8 +81,14 @@ export class DirectoryRelays {
     this.#db.run("DELETE FROM relay_tokens WHERE expires_at <= ?", now);
     return {
       own: ownRelay(this.#db.env),
-      relays: this.#db.rows("SELECT url, name, target, secret_hash, added_at, added_by FROM relays ORDER BY added_at, rowid").map((r) => ({
-        url: r.url as string, name: r.name as string, target: (r.target as string | null) ?? null, added_at: r.added_at as number, added_by: r.added_by as string, enrolled: r.secret_hash !== null,
+      relays: this.#db.rows("SELECT url, name, target, secret_hash, added_at, added_by, quarantined_at FROM relays ORDER BY added_at, rowid").map((r) => ({
+        url: r.url as string,
+        name: r.name as string,
+        target: (r.target as string | null) ?? null,
+        added_at: r.added_at as number,
+        added_by: r.added_by as string,
+        enrolled: r.secret_hash !== null,
+        quarantined_at: (r.quarantined_at as number | null) ?? null,
       })),
       // (`id`: the first 16 characters of its digest, to take it back by; never the token nor its whole digest)
       tokens: this.#db.rows("SELECT token_hash, name, url, target, expires_at FROM relay_tokens ORDER BY expires_at").map((r) => ({ id: (r.token_hash as string).slice(0, 16), name: r.name as string, url: (r.url as string | null) ?? null, target: (r.target as string | null) ?? null, expires_at: r.expires_at as number })),
@@ -93,8 +108,9 @@ export class DirectoryRelays {
     const put = relayPut(input, this.#db.relays(this.#host.meshRelays()), this.#db.env.PUBLIC_ORIGIN.startsWith("http:"));
     if (typeof put === "string") fail(400, put);
     const { url, name, target } = put as Listed;
-    this.#db.run(`INSERT INTO relays (url, name, target, added_at, added_by) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (url) DO UPDATE SET name = excluded.name, target = excluded.target`, url, name, target, nowSeconds(), by);
+    this.#db.run(`INSERT INTO relays (url, name, target, added_at, added_by, quarantined_at) VALUES (?, ?, ?, ?, ?, NULL)
+      ON CONFLICT (url) DO UPDATE SET name = excluded.name, target = excluded.target, quarantined_at = NULL`, url, name, target, nowSeconds(), by);
+    this.#quarantined?.delete(url);
     this.#relaysChanged();
     return put as Listed;
   }
@@ -107,6 +123,7 @@ export class DirectoryRelays {
       this.#db.run("DELETE FROM relays WHERE url = ? OR target = ?", found, found);
       this.#db.run("DELETE FROM relay_tokens WHERE url = ? OR target = ?", found, found);
     });
+    this.#quarantined = null;
     this.#relaysChanged();
   }
 
@@ -142,9 +159,10 @@ export class DirectoryRelays {
     const { name, target } = put as Listed;
     this.#db.ctx.storage.transactionSync(() => {
       this.#db.run("DELETE FROM relay_tokens WHERE token_hash = ?", hash);
-      this.#db.run(`INSERT INTO relays (url, name, target, secret_hash, added_at, added_by) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (url) DO UPDATE SET name = excluded.name, target = excluded.target, secret_hash = excluded.secret_hash`, (put as Listed).url, name, target, secretHash, nowSeconds(), `token:${row!.made_by as string}`);
+      this.#db.run(`INSERT INTO relays (url, name, target, secret_hash, added_at, added_by, quarantined_at) VALUES (?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT (url) DO UPDATE SET name = excluded.name, target = excluded.target, secret_hash = excluded.secret_hash, quarantined_at = NULL`, (put as Listed).url, name, target, secretHash, nowSeconds(), `token:${row!.made_by as string}`);
     });
+    this.#quarantined?.delete((put as Listed).url);
     this.#relaysChanged();
     return { url: (put as Listed).url, name, secret };
   }
@@ -153,13 +171,63 @@ export class DirectoryRelays {
    * Which relay of the list sent its counters (relay-load.ts): the one whose secret it came with; else, one listed
    * with no secret of its own (as the deploy's config listed them) named by `named`, believed by the address it came
    * from (`from`, which Cloudflare saw) being its URL's.
+   * A quarantined relay reporting load recovers immediately without waiting for the next probe cycle.
    */
   relayHeard(secretHash: string | null, named: string, from: string | null): string {
-    if (secretHash !== null) return (this.#db.one("SELECT url FROM relays WHERE secret_hash = ?", secretHash)?.url as string | undefined) ?? fail(403, "invalid_secret");
-    const row = this.#db.rows("SELECT url, secret_hash FROM relays WHERE target IS NULL").find((r) => sameUrl(r.url as string) === sameUrl(named)) ?? fail(400, "unknown_relay");
-    if (row!.secret_hash !== null) fail(403, "not_from_relay");
-    if (!from || new URL(row!.url as string).hostname.replace(/^\[|\]$/g, "") !== from) fail(403, "not_from_relay");
-    return row!.url as string;
+    let url: string;
+    if (secretHash !== null) {
+      url = (this.#db.one("SELECT url FROM relays WHERE secret_hash = ?", secretHash)?.url as string | undefined) ?? fail(403, "invalid_secret");
+    } else {
+      const row = this.#db.rows("SELECT url, secret_hash FROM relays WHERE target IS NULL").find((r) => sameUrl(r.url as string) === sameUrl(named)) ?? fail(400, "unknown_relay");
+      if (row!.secret_hash !== null) fail(403, "not_from_relay");
+      if (!from || new URL(row!.url as string).hostname.replace(/^\[|\]$/g, "") !== from) fail(403, "not_from_relay");
+      url = row!.url as string;
+    }
+    if (this.#quarantinedSet().has(url)) {
+      this.#db.run("UPDATE relays SET quarantined_at = NULL WHERE url = ?", url);
+      this.#quarantined!.delete(url);
+      this.#relaysChanged();
+    }
+    return url;
+  }
+
+  /** Current relay metadata needed for automatic dead-relay quarantine reconciliation. */
+  relayQuarantineState(): { own: string; relays: RelayQuarantineRow[] } {
+    return {
+      own: ownRelay(this.#db.env),
+      relays: this.#db.rows("SELECT url, target, added_at, quarantined_at FROM relays ORDER BY added_at, rowid").map((r) => ({
+        url: r.url as string,
+        target: (r.target as string | null) ?? null,
+        added_at: r.added_at as number,
+        quarantined_at: (r.quarantined_at as number | null) ?? null,
+      })),
+    };
+  }
+
+  /** Apply quarantine state transitions to `relays`; broadcasts `#relaysChanged()` only when at least one row flips. */
+  relaySetQuarantined(changes: QuarantineChange[]): QuarantineChange[] {
+    if (changes.length === 0) return [];
+    const applied: QuarantineChange[] = [];
+    this.#db.ctx.storage.transactionSync(() => {
+      for (const change of changes) {
+        const row = this.#db.one("SELECT quarantined_at FROM relays WHERE url = ? AND target IS NULL", change.url);
+        if (!row) continue;
+        const was = row.quarantined_at !== null;
+        const next = change.quarantined_at !== null;
+        if (was === next) continue;
+        this.#db.run("UPDATE relays SET quarantined_at = ? WHERE url = ?", change.quarantined_at, change.url);
+        applied.push(change);
+      }
+    });
+    if (applied.length > 0) {
+      const q = this.#quarantinedSet();
+      for (const change of applied) {
+        if (change.quarantined_at !== null) q.add(change.url);
+        else q.delete(change.url);
+      }
+      this.#relaysChanged();
+    }
+    return applied;
   }
 
   /** The list changed: every station connected is sent its state again (its relays in it), every device told to read

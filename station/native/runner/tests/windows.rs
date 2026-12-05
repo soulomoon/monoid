@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use base64::Engine;
@@ -21,6 +21,26 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_stillfail-runner");
+
+/// The runner as a command, Windows on ARM64's ghostty-vt.dll found on its PATH (runner/build.rs GHOSTTY_VT_BIN_DIR).
+fn runner_command() -> Command {
+    let mut command = Command::new(BIN);
+    command.env("PATH", runner_path(None));
+    command
+}
+
+/// PATH for the runner: `extra` first, then Windows on ARM64's ghostty-vt.dll directory, then the test's own PATH.
+fn runner_path(extra: Option<&Path>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(dir) = extra {
+        parts.push(dir.display().to_string());
+    }
+    if let Some(dir) = option_env!("GHOSTTY_VT_BIN_DIR") {
+        parts.push(dir.to_string());
+    }
+    parts.push(std::env::var("PATH").unwrap_or_default());
+    parts.join(";")
+}
 
 fn tmpdir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sfr-{}-{name}", std::process::id()));
@@ -79,7 +99,7 @@ impl Runner {
 
     fn start_with(name: &str, extra: &[&str], agent: &[String]) -> Runner {
         let dir = tmpdir(name);
-        let mut child = Command::new(BIN)
+        let mut child = runner_command()
             .args(["--dir", dir.to_str().unwrap(), "--id", "a"])
             .args(extra)
             .arg("--")
@@ -433,16 +453,16 @@ fn the_runner_and_its_agent_outlive_the_process_that_started_it() {
 #[test]
 fn a_start_that_fails_says_why_and_leaves_nothing() {
     let dir = tmpdir("fail");
-    let out = Command::new(BIN).args(["--dir", dir.to_str().unwrap(), "--id", "a", "--", r"C:\nonexistent\agent.exe"]).output().unwrap();
+    let out = runner_command().args(["--dir", dir.to_str().unwrap(), "--id", "a", "--", r"C:\nonexistent\agent.exe"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains(r"cannot start C:\nonexistent\agent.exe"), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&dir);
 
-    let usage = Command::new(BIN).args(["--id", "a", "--", "cmd"]).output().unwrap();
+    let usage = runner_command().args(["--id", "a", "--", "cmd"]).output().unwrap();
     assert_eq!(usage.status.code(), Some(2));
-    let bad = Command::new(BIN).args(["--dir", dir.to_str().unwrap(), "--id", r"a\b", "--", "cmd"]).output().unwrap();
+    let bad = runner_command().args(["--dir", dir.to_str().unwrap(), "--id", r"a\b", "--", "cmd"]).output().unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
 
@@ -453,7 +473,7 @@ fn a_pid_taken_by_a_later_process_does_not_hold_the_id() {
     let mut later = Command::new("cmd").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     // As a runner gone long ago left it, its pid given to a process started since.
     fs::write(dir.join("a.json"), json!({ "id": "a", "runner": later.id(), "startedAt": 1 }).to_string()).unwrap();
-    let mut child = Command::new(BIN).args(["--dir", dir.to_str().unwrap(), "--id", "a", "--"]).args(cmd("set /p x=")).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = runner_command().args(["--dir", dir.to_str().unwrap(), "--id", "a", "--"]).args(cmd("set /p x=")).stdout(Stdio::piped()).spawn().unwrap();
     let info = ready_line(child.stdout.take().unwrap());
     let runner = Runner { dir, info, child: Some(child) };
     assert_ne!(runner.pid("runner"), i64::from(later.id()));
@@ -464,7 +484,7 @@ fn a_pid_taken_by_a_later_process_does_not_hold_the_id() {
 #[test]
 fn a_second_runner_for_a_live_id_is_refused() {
     let runner = Runner::start("twice", "set /p x=");
-    let out = Command::new(BIN).args(["--dir", runner.dir.to_str().unwrap(), "--id", "a", "--", "cmd", "/c", "exit"]).output().unwrap();
+    let out = runner_command().args(["--dir", runner.dir.to_str().unwrap(), "--id", "a", "--", "cmd", "/c", "exit"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("already"));
     assert!(alive(runner.pid("pid")));
@@ -479,8 +499,8 @@ fn a_bare_name_is_found_on_path_as_a_shell_would_a_cmd_too() {
     // As npm's shims pass them on: `%*`, the arguments as Rust quoted them for cmd.
     fs::write(bin.join("sayit.cmd"), "@echo said %*\r\n").unwrap();
     let dir = tmpdir("pathext");
-    let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut child = Command::new(BIN)
+    let path = runner_path(Some(&bin));
+    let mut child = runner_command()
         .args(["--dir", dir.to_str().unwrap(), "--id", "a", "--", "sayit", "a b&c"])
         .env("PATH", path)
         .stdout(Stdio::piped())
@@ -509,8 +529,8 @@ fn an_npm_shim_runs_its_script_with_node_so_a_newline_in_an_argument_gets_throug
     fs::write(npm.join("said.cmd"), NPM_SHIM).unwrap();
     fs::write(bin.join("said.cmd"), format!("@echo off\r\n\"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n", npm.join("said.cmd").display())).unwrap();
     let dir = tmpdir("shim");
-    let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
-    let mut child = Command::new(BIN)
+    let path = runner_path(Some(&bin));
+    let mut child = runner_command()
         .args(["--dir", dir.to_str().unwrap(), "--id", "a", "--", "said", "two\nlines", "100%", "\"quoted\""])
         .env("PATH", path)
         .stdout(Stdio::piped())
@@ -522,6 +542,39 @@ fn an_npm_shim_runs_its_script_with_node_so_a_newline_in_an_argument_gets_throug
     client.send(json!({"op": "attach"}));
     let ([out, _], exit) = client.until_exit([0, 0]);
     assert_eq!(String::from_utf8_lossy(&out), r#"["two\nlines","100%","\"quoted\""]"#);
+    assert_eq!(exit["code"], 0);
+    let _ = fs::remove_dir_all(&bin);
+}
+
+#[test]
+fn a_bat_call_forwarder_with_comments_and_endlocal_unshims_multiline_args() {
+    let bin = tmpdir("bat-shim-bin");
+    let npm = bin.join("npm");
+    fs::create_dir_all(npm.join("node_modules").join("said")).unwrap();
+    fs::write(npm.join("node_modules").join("said").join("cli.js"), "process.stdout.write(JSON.stringify(process.argv.slice(2)))").unwrap();
+    fs::write(npm.join("said.cmd"), NPM_SHIM).unwrap();
+    fs::write(
+        bin.join("said.bat"),
+        format!(
+            "@echo off\r\nsetlocal\r\nREM forwarder\r\n:: comment\r\ncall \"{}\" %*\r\nendlocal\r\nexit /b %ERRORLEVEL%\r\n",
+            npm.join("said.cmd").display()
+        ),
+    )
+    .unwrap();
+    let dir = tmpdir("bat-shim");
+    let path = runner_path(Some(&bin));
+    let mut child = runner_command()
+        .args(["--dir", dir.to_str().unwrap(), "--id", "a", "--", "said", "two\nlines", "three\r\nlines"])
+        .env("PATH", path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let info = ready_line(child.stdout.take().unwrap());
+    let runner = Runner { dir, info, child: Some(child) };
+    let mut client = runner.connect();
+    client.send(json!({"op": "attach"}));
+    let ([out, _], exit) = client.until_exit([0, 0]);
+    assert_eq!(String::from_utf8_lossy(&out), r#"["two\nlines","three\r\nlines"]"#);
     assert_eq!(exit["code"], 0);
     let _ = fs::remove_dir_all(&bin);
 }
@@ -544,7 +597,7 @@ fn what_the_starter_holds_inheritable_is_not_held_by_the_runner_or_its_agent() {
 
 /// `--job`: a command and what it starts, held as a process group holds them on Unix.
 fn job(script: &str) -> Child {
-    Command::new(BIN).args(["--job", "--", "cmd", "/d", "/c", script]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    runner_command().args(["--job", "--", "cmd", "/d", "/c", script]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
 #[test]
@@ -569,7 +622,7 @@ fn a_job_ends_once_what_its_command_left_behind_has_ended_too() {
 fn ending_a_job_ends_what_its_command_left_behind_whose_parent_is_gone() {
     // PowerShell starts a ping, says its pid and exits: the ping's parent is gone, so no process tree has it.
     let script = "$p = Start-Process ping.exe -ArgumentList '-n','600','127.0.0.1' -NoNewWindow -PassThru -RedirectStandardOutput NUL; $p.Id";
-    let mut runner = Command::new(BIN)
+    let mut runner = runner_command()
         .args(["--job", "--", "powershell", "-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(Stdio::piped())
         .spawn()
@@ -629,7 +682,7 @@ fn a_pty_runs_a_program_in_conpty_and_answers_its_screen_and_resize() {
 fn relay_pty_runs_a_program_on_a_conpty_of_the_size_asked_on_the_runners_pipes() {
     // A sign-in's command that reads only from a terminal (platform/windows.ts terminalSoon): its output on the
     // runner's stdout, the runner's stdin typed into it.
-    let mut child = Command::new(BIN)
+    let mut child = runner_command()
         .args(["--relay-pty", "--size", "1000x40"])
         .args(cmd("mode con & set /p line=code: & echo GOT:%line%"))
         .stdin(Stdio::piped())

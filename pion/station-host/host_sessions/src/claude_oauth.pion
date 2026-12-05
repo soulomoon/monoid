@@ -1,0 +1,182 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+
+// A Claude login's current token, renewed without a prompt as accounts/oauth.ts `claudeOAuthToken` renews it: the one
+// kept unless it is `rejected` or lasts under five minutes, else renewed under Claude Code's own locks (its current one
+// in the config directory and its legacy one beside it), read again once locked, and saved back where it was (the
+// Keychain for the machine's login on macOS, else the file, 0600), never as a copy; a simultaneous sign-in or another
+// renewal wins over this one. Used for an allowance's reset and for reading an allowance (profile_reset.pion,
+// profile_quota.pion).
+
+let CLAUDE_OAUTH_CLIENT : String = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+let CLAUDE_KEYCHAIN : String = "Claude Code-credentials"
+let CLAUDE_MARGIN_MS : Int64 = 300000L
+let CLAUDE_LOCK_WAIT_MS : Int64 = 40000L
+
+struct ClaudeCreds {
+  data : base_codec::Json
+  keychain : Bool
+}
+
+// The machine's login's config directory: `~/.claude`.
+fn claude_machine_dir(w : World) -> String { env_get(w, "HOME").unwrap_or("") + "/.claude" }
+
+// The login kept at `dir` (oauth.ts `read`): the machine's in the Keychain first on macOS, one there unreadable refused
+// rather than taken from an older file.
+fn claude_creds_read(w : World, stop : host_runtime::CancelToken, dir : String, machine : Bool) -> Result[ClaudeCreds, String] {
+  if machine {
+    match host_upkeep::claude_keychain_text(w, stop)? {
+      Some(text) => match base_codec::json_parse(text) {
+        Ok(j) => return Ok(ClaudeCreds::{ data: j, keychain: true })
+        Err(_) => return Err("the machine's Claude Code login in the Keychain could not be read")
+      }
+      None => ()
+    }
+  }
+  match disk_json(w, dir + "/.credentials.json") {
+    Ok(j) => Ok(ClaudeCreds::{ data: j, keychain: false })
+    Err(_) => Err("no Claude Code login could be read")
+  }
+}
+
+// Its access token and when it runs out (0: it says no end).
+fn claude_access(c : ClaudeCreds) -> Option[(String, Int64)] {
+  let oauth = prop(c.data, "claudeAiOauth")
+  let token = field(oauth, "accessToken")
+  if token == "" { return None }
+  let at = match prop(oauth, "expiresAt") { Num(n, _) if n == n.floor() => n.to_int64(); _ => 0L }
+  Some((token, at))
+}
+
+fn claude_usable(c : ClaudeCreds, rejected : String, now : Int64, margin : Int64) -> Option[String] {
+  match claude_access(c) {
+    Some((token, at)) if token != rejected && (at == 0L || at - now > margin) => Some(token)
+    _ => None
+  }
+}
+
+// Claude Code's mkdir lock `path`, waited for up to 40 s (oauth.ts `RefreshLock.acquire`; one older than a minute is
+// a renewal that died holding it).
+fn claude_lock_waiting(w : World, stop : host_runtime::CancelToken, path : String) -> Bool {
+  let deadline = clock_now_ms(w) + CLAUDE_LOCK_WAIT_MS
+  while !host_runtime::cancelled(stop) {
+    if claude_lock(w, path) { return true }
+    if clock_now_ms(w) >= deadline { return false }
+    sleep_ms(w, 100)
+  }
+  false
+}
+
+// `rejected` ("" none): the token a provider refused, renewed first if it is still the current one.
+fn claude_oauth_token(w : World, stop : host_runtime::CancelToken, dir : String, machine : Bool, rejected : String, version : String) -> Result[String, String] {
+  claude_oauth_token_at(w, stop, claude_token_url(w), dir, machine, rejected, version)
+}
+
+// As `claude_oauth_token`, renewed at `url`.
+pub fn claude_oauth_token_at(w : World, stop : host_runtime::CancelToken, url : String, dir : String, machine : Bool, rejected : String, version : String) -> Result[String, String] {
+  let initial = claude_creds_read(w, stop, dir, machine)?
+  match claude_usable(initial, rejected, clock_now_ms(w), CLAUDE_MARGIN_MS) { Some(t) => return Ok(t); None => () }
+  let _ = station_sys::mkdir_p(dir)
+  let current = dir + "/.oauth_refresh.lock"
+  let legacy = station_sys::realpath(dir).unwrap_or(dir) + ".lock"
+  if !claude_lock_waiting(w, stop, current) { return Err("another renewal of this Claude login holds its lock") }
+  if !claude_lock_waiting(w, stop, legacy) {
+    let _ = station_sys::rmdir(current)
+    return Err("another renewal of this Claude login holds its lock")
+  }
+  let got = claude_renew(w, stop, url, dir, machine, rejected, version)
+  let _ = station_sys::rmdir(legacy)
+  let _ = station_sys::rmdir(current)
+  got
+}
+
+fn claude_token_url(w : World) -> String { env_get(w, "STILLFAIL_CLAUDE_TOKEN_URL").unwrap_or("https://platform.claude.com/v1/oauth/token") }
+
+fn sane_seconds(v : base_codec::Json) -> Option[Int64] {
+  match v { Num(n, _) if n == n.floor() && n > 0.0 && n < 4503599627370.0 => Some(n.to_int64()); _ => None }
+}
+
+// oauth.ts `renew`, its locks held.
+fn claude_renew(w : World, stop : host_runtime::CancelToken, url : String, dir : String, machine : Bool, rejected : String, version : String) -> Result[String, String] {
+  let creds = claude_creds_read(w, stop, dir, machine)?
+  match claude_usable(creds, rejected, clock_now_ms(w), CLAUDE_MARGIN_MS) { Some(t) => return Ok(t); None => () }
+  let oauth = prop(creds.data, "claudeAiOauth")
+  let refresh = field(oauth, "refreshToken")
+  if refresh == "" { return Err("the Claude login has run out and has nothing to renew it with") }
+  let client = if field(oauth, "clientId") != "" { field(oauth, "clientId") } else { CLAUDE_OAUTH_CLIENT }
+  let body : Array[(String, base_codec::Json)] = [
+    ("grant_type", base_codec::json_str("refresh_token")),
+    ("refresh_token", base_codec::json_str(refresh)),
+    ("client_id", base_codec::json_str(client)),
+  ]
+  let scopes : Array[String] = []
+  match prop(oauth, "scopes") { Arr(xs) => { for x in xs { match x { Str(s) => scopes.push(s); _ => () } } }; _ => () }
+  if scopes.length() > 0 { body.push(("scope", base_codec::json_str(scopes.join(" ")))) }
+  let hdrs = [("content-type", "application/json")]
+  if version != "" { hdrs.push(("user-agent", "claude-cli/" + version + " (external, cli)")) }
+  let answer = match host_connects::http_request_cancel(w, stop, "POST", url, hdrs, base_codec::json_stringify(base_codec::json_obj(body)), 30000) {
+    Ok((st, text, _)) if st >= 200 && st < 300 => match base_codec::json_parse(text) { Ok(j) => j; Err(_) => return Err("the Claude login's renewal answered nothing readable") }
+    Ok((st, _, _)) => {
+      // (a Claude Code using other locks may have won: its login is never erased or rolled back)
+      match claude_creds_read(w, stop, dir, machine) { Ok(latest) => match claude_usable(latest, rejected, clock_now_ms(w), CLAUDE_MARGIN_MS) { Some(t) => return Ok(t); None => () }; Err(_) => () }
+      return Err("the Claude login's renewal was refused (" + st.to_string() + ")")
+    }
+    Err(_) => return Err("the Claude login could not be renewed")
+  }
+  let token = field(answer, "access_token")
+  if token == "" { return Err("the Claude login's renewal gave no access token") }
+  let seconds = match sane_seconds(prop(answer, "expires_in")) { Some(s) => s; None => return Err("the Claude login's renewal said no expiry") }
+  let latest = claude_creds_read(w, stop, dir, machine)?
+  if latest.keychain != creds.keychain || field(prop(latest.data, "claudeAiOauth"), "refreshToken") != refresh {
+    // (a simultaneous sign-in wins over this renewal, even of another account)
+    match claude_usable(latest, "", clock_now_ms(w), 0L) { Some(t) => return Ok(t); None => return Err("the Claude login changed while it was renewed") }
+  }
+  let now = clock_now_ms(w)
+  let updated : Array[(String, base_codec::Json)] = match prop(latest.data, "claudeAiOauth") { Obj(f) => f; _ => [] }
+  base_codec::json_obj_set(updated, "accessToken", base_codec::json_str(token))
+  base_codec::json_obj_set(updated, "expiresAt", base_codec::json_int64(now + seconds * 1000L))
+  if field(answer, "refresh_token") != "" { base_codec::json_obj_set(updated, "refreshToken", base_codec::json_str(field(answer, "refresh_token"))) }
+  match prop(answer, "scope") {
+    Str(s) => {
+      let kept : Array[base_codec::Json] = []
+      for part in s.split(" ") { if part.trim() != "" { kept.push(base_codec::json_str(part.trim())) } }
+      base_codec::json_obj_set(updated, "scopes", base_codec::json_arr(kept))
+    }
+    _ => ()
+  }
+  match sane_seconds(prop(answer, "refresh_token_expires_in")) { Some(s) => base_codec::json_obj_set(updated, "refreshTokenExpiresAt", base_codec::json_int64(now + s * 1000L)); None => () }
+  let whole : Array[(String, base_codec::Json)] = match latest.data { Obj(f) => f; _ => [] }
+  base_codec::json_obj_set(whole, "claudeAiOauth", base_codec::json_obj(updated))
+  let text = base_codec::json_stringify(base_codec::json_obj(whole))
+  let mut saved = false
+  for attempt in 0..<3 {
+    if attempt > 0 { sleep_ms(w, 100) }
+    if claude_creds_save(w, stop, dir, latest.keychain, text) { saved = true; break }
+  }
+  if !saved { return Err("the renewed Claude login could not be saved") }
+  Ok(token)
+}
+
+// Saved where it was read (oauth.ts `save`): the file, 0600, or the Keychain item with `security -i`, the secret kept
+// off argv.
+fn claude_creds_save(w : World, stop : host_runtime::CancelToken, dir : String, keychain : Bool, text : String) -> Bool {
+  if !keychain { return station_sys::write_file_atomic(dir + "/.credentials.json", text.to_bytes(), mode=384) }
+  let account = match run_status_cmd(w, stop, ["/usr/bin/id", "-un"], Map::new(), [], dir) { Some((0, out, _)) => out.trim(); _ => return false }
+  if account == "" || account.contains("\"") || account.contains("\\") || account.contains("\n") || account.contains("\r") { return false }
+  let input = "add-generic-password -U -a \"" + account + "\" -s \"" + CLAUDE_KEYCHAIN + "\" -X \"" + base_codec::hex_encode(text.to_bytes()) + "\"\n"
+  let child = match proc::child_spawn(w, ["security", "-i"], proc::SpawnOptions::{ ..proc::spawn_options(), cwd: dir }) { Ok(c) => c; Err(_) => return false }
+  let wrote = match proc::child_write_stdin_str(w, child, input) { Ok(n) => n == input.length(); Err(_) => false }
+  proc::child_close_stdin(w, child)
+  let deadline = clock_monotonic_us() / 1000L + 10000L
+  let mut ended = false
+  while !ended && clock_monotonic_us() / 1000L < deadline {
+    match proc::child_read_stdout_timeout(w, child, 4096, 100) { Ok(Eof) | Err(_) => ended = true; _ => () }
+  }
+  if !ended { let _ = proc::child_kill_tree(w, child) }
+  let status = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  wrote && match status { Ok(Exited(0)) => true; _ => false }
+}

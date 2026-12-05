@@ -14,6 +14,7 @@ import type { CardAt } from "../parts.ts";
 import type { Need } from "../move/module.ts";
 import type { Outcome, Plan, Scheduler, Selection } from "../move/scheduler.ts";
 import type { Tool } from "./mcp.ts";
+import { choiceConfirms } from "../store/card-choice.ts";
 
 type Json = any;
 
@@ -25,7 +26,7 @@ export const MOVE_TOOL = {
   name: "station_move",
   description:
     "Move this station's chats, accounts, jobs and connects to another station of its workspace, one item or all, and back. Read skill stillfail-move first: it says each option. " +
-    "plan {to}: a summary; module (after, limit) pages, item one. move {to, module, item}: one item (a chat: its session key); withNeeds: its needs first; all: everything, once a card is confirmed in the app. " +
+    "plan {to}: a summary; module (after, limit) pages, item one. move {to, module, item}: one item (a chat: its session key); withNeeds: its needs first; all: everything, once a card is confirmed in the app; history: with/without a chat's execution history (ask the person where a chat has over 1 GB of it). " +
     "back {module, item, to}: back here. status: where each stands. stop: the move under way stops.",
   inputSchema: {
     type: "object",
@@ -36,6 +37,7 @@ export const MOVE_TOOL = {
       item: { type: "string" },
       withNeeds: { type: "boolean" },
       arriveStopped: { type: "boolean" },
+      history: { type: "string", enum: ["with", "without"] },
       all: { type: "boolean" },
       station: { type: "string" },
       wait: { type: "boolean" },
@@ -48,7 +50,9 @@ export const MOVE_TOOL = {
 };
 
 /// An all-moving asked, waiting for its card's choice.
-type Ask = { id: string; session: string; ws: string; to: string; toName: string; state: "asked" | "confirmed" | "declined"; thread: number | null; ts: string | null; by: string | null };
+/// `confirm`: the label of the option that confirms it, as its card was posted (in the station's language then).
+/// `history`: as station_move said it (a chat's execution history going along or not).
+type Ask = { id: string; session: string; ws: string; to: string; toName: string; state: "asked" | "confirmed" | "declined"; thread: number | null; ts: string | null; by: string | null; confirm?: string; history?: "with" | "without" };
 
 export type MoveAsksDeps = {
   data: string;
@@ -169,7 +173,7 @@ export class MoveAsks {
   /// The tool's work for workspace `ws` (`session`: the chat asking here; null: asked by another station).
   async toolIn(ws: string, session: string | null, args: Json): Promise<Json> {
     this.#d.setWait?.(args.wait !== false);
-    const sel: Selection = { module: typeof args.module === "string" ? args.module : undefined, item: typeof args.item === "string" ? args.item : undefined, withNeeds: args.withNeeds === true, all: args.all === true, arriveStopped: args.arriveStopped === true };
+    const sel: Selection = { module: typeof args.module === "string" ? args.module : undefined, item: typeof args.item === "string" ? args.item : undefined, withNeeds: args.withNeeds === true, all: args.all === true, arriveStopped: args.arriveStopped === true, askHistory: true, ...(args.history === "with" || args.history === "without" ? { history: args.history } : {}) };
     switch (args.action) {
       case "plan":
       case "status": {
@@ -182,7 +186,7 @@ export class MoveAsks {
         if (why) throw new Refused(why);
         if (sel.all === true) {
           if (session === null) throw new Refused("moving all of a station is confirmed on a card in a chat on it");
-          return await this.#askAll(session, ws, to);
+          return await this.#askAll(session, ws, to, sel.history);
         }
         if (sel.module === undefined || sel.item === undefined) throw new Refused("move: name the module and the item (station_move plan lists them), or all");
         return await this.#soon(session, `move of ${sel.module} ${sel.item} to ${to.name}`, async () => {
@@ -225,22 +229,23 @@ export class MoveAsks {
     return { summary: { ...summaryOf(plan, this.#d.scheduler.stopped()), ...(room !== null ? { room } : {}) }, say: `${planWords(plan, to?.name ?? "", status)}${room !== null ? ` ${roomWords(room)}` : ""}` };
   }
 
-  async #askAll(session: string, ws: string, to: { id: string; name: string }): Promise<Json> {
+  async #askAll(session: string, ws: string, to: { id: string; name: string }, history?: "with" | "without"): Promise<Json> {
     const plan = await this.#d.scheduler.plan(ws, to.id);
     const lang = stationLang();
-    const a: Ask = { id: `m_${randomBytes(6).toString("hex")}`, session, ws, to: to.id, toName: to.name, state: "asked", thread: null, ts: null, by: null };
+    const a: Ask = { id: `m_${randomBytes(6).toString("hex")}`, session, ws, to: to.id, toName: to.name, state: "asked", thread: null, ts: null, by: null, ...(history !== undefined ? { history } : {}) };
     const confirm = tr(lang, "station.move.card.confirm");
     const card = {
       type: "options",
       options: [
-        { label: confirm, detail: tr(lang, "station.move.card.confirmDetail"), action: "close", recommended: true },
-        { label: tr(lang, "station.move.card.decline"), detail: tr(lang, "station.move.card.declineDetail"), action: "close" },
+        { id: "confirm", label: confirm, detail: tr(lang, "station.move.card.confirmDetail"), action: "close", recommended: true },
+        { id: "decline", label: tr(lang, "station.move.card.decline"), detail: tr(lang, "station.move.card.declineDetail"), action: "close" },
       ],
       move: { ask: a.id, to: to.id, toName: to.name },
     };
     const posted = await this.#d.cards.post(session, tr(lang, "station.move.card.title", { to: to.name, n: String(plan.items.filter((x) => x.state !== "there").length) }), card);
     a.thread = posted?.thread ?? null;
     a.ts = posted?.ts ?? null;
+    a.confirm = confirm;
     this.#asks = [...this.#asks.filter((x) => !(x.session === session && x.state === "asked")), a].slice(-20);
     await this.#save();
     return { ask: a.id, card: "posted", say: `A card is in this chat: an owner or admin of the workspace confirms it (${confirm}) in the still.fail app; nothing moves until then. You are told what came of it. The plan: ${planWords(plan, to.name, false)}` };
@@ -259,11 +264,13 @@ export class MoveAsks {
     return null;
   }
 
-  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt): void {
+  /// Confirmed by the option's id when the card gives one (cards from before ids: by the label it was posted with).
+  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt, optionId?: string): void {
     const a = this.#askAt(card, at);
     if (a === null || a.state !== "asked") return;
     a.by = viewer.email;
-    if (option.trim() !== tr(stationLang(), "station.move.card.confirm")) {
+    const confirmed = choiceConfirms(option, a.confirm ?? tr(stationLang(), "station.move.card.confirm"), optionId);
+    if (!confirmed) {
       a.state = "declined";
       void this.#save();
       this.#d.notify(a.session, `${viewer.email} chose ${option.trim()} on the card: nothing was moved.`);
@@ -271,7 +278,7 @@ export class MoveAsks {
     }
     a.state = "confirmed";
     void this.#save();
-    this.#running = this.#d.scheduler.move(a.ws, a.to, { all: true, follow: ["jobs"] }, viewer.email).then(
+    this.#running = this.#d.scheduler.move(a.ws, a.to, { all: true, follow: ["jobs"], askHistory: true, ...(a.history !== undefined ? { history: a.history } : {}) }, viewer.email).then(
       (out) => this.#d.notify(a.session, `${viewer.email} confirmed moving everything to ${a.toName}. ${outcomeWords(out, "moved to", a.toName)}`),
       (e) => this.#d.notify(a.session, `${viewer.email} confirmed moving everything to ${a.toName}, but it did not begin: ${(e as Error).message}`),
     );
@@ -378,7 +385,8 @@ export function outcomeOf(out: Outcome): Json {
 /// What a move would send and what is free there, in words.
 export function roomWords(r: Json): string {
   const known = r.measuring > 0 ? `${r.known} of ${r.of} chats measured, ${r.measuring} being measured` : `all ${r.of} chats measured`;
-  const there = typeof r.freeThere === "string" ? ` ${r.freeThere} free there, ${r.floorThere} of it kept free; what is in place there already is not sent again, so a whole move asks it first what it has of each room.` : "";
+  const below = r.belowFloor === true ? ` Moving them would leave less than ${r.floorThere} free there, the room it should keep: a reminder, not a limit (only a full disk is refused), so tell the person before moving.` : "";
+  const there = typeof r.freeThere === "string" ? ` ${r.freeThere} free there, ${r.floorThere} of it should stay free; what is in place there already is not sent again, so a whole move asks it first what it has of each room.${below}` : "";
   return `Their files: ${r.sends} (${known}).${there}`;
 }
 

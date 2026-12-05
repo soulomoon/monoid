@@ -1,0 +1,146 @@
+test "P2-2: replica exporter actor trims idle child and restarts on demand via Ensure" {
+  let mut next_pid = 100
+  let mut spawns = 0
+  let mut closes = 0
+  let mut dead_pid = 0
+  let pid_of = fn(p : Int) -> Int { p }
+  let is_alive = fn(p : Int) -> Bool { p != dead_pid }
+  let spawn_fn = fn() -> Result[Int, String] {
+    spawns = spawns + 1
+    next_pid = next_pid + 1
+    Ok(next_pid)
+  }
+  let close_fn = fn(_p : Int) -> Result[Unit, String] {
+    closes = closes + 1
+    Ok(())
+  }
+
+  // 1. Initial live exporter (pid 101)
+  let mut alive : Option[Int] = match spawn_fn() { Ok(p) => Some(p); Err(e) => panic(e) }
+  debug_assert(alive == Some(101) && spawns == 1, "initial exporter started")
+
+  // 2. First Trim releases the idle exporter -> replies 1, closes=1, alive=None
+  let r_trim1 : Channel[Int] = Channel::new(1)
+  let (a1, k1) = step_exporter_cmd(ExporterCmd::Trim(r_trim1), alive, pid_of, is_alive, spawn_fn, close_fn)
+  alive = a1
+  debug_assert(k1 && alive.is_none() && r_trim1.recv() == Some(1) && closes == 1, "first Trim released exporter")
+
+  // 3. Second Trim when already trimmed -> replies 0, no extra close
+  let r_trim2 : Channel[Int] = Channel::new(1)
+  let (a2, k2) = step_exporter_cmd(ExporterCmd::Trim(r_trim2), alive, pid_of, is_alive, spawn_fn, close_fn)
+  alive = a2
+  debug_assert(k2 && alive.is_none() && r_trim2.recv() == Some(0) && closes == 1, "second Trim is no-op")
+
+  // 4. Ensure restarts a fresh exporter on demand -> replies Ok(102), spawns=2, alive=Some(102)
+  let r_ens1 : Channel[Result[Int, String]] = Channel::new(1)
+  let (a3, k3) = step_exporter_cmd(ExporterCmd::Ensure(r_ens1), alive, pid_of, is_alive, spawn_fn, close_fn)
+  alive = a3
+  debug_assert(k3 && alive == Some(102) && r_ens1.recv() == Some(Ok(102)) && spawns == 2, "Ensure respawned exporter on demand")
+
+  // 5. Repeat Ensure reuses running exporter (no duplicate spawn)
+  let r_ens2 : Channel[Result[Int, String]] = Channel::new(1)
+  let (a4, k4) = step_exporter_cmd(ExporterCmd::Ensure(r_ens2), alive, pid_of, is_alive, spawn_fn, close_fn)
+  alive = a4
+  debug_assert(k4 && alive == Some(102) && r_ens2.recv() == Some(Ok(102)) && spawns == 2, "Ensure reuses live exporter")
+
+  // 5b. R13 P2-3: If cached exporter exited unexpectedly (`is_alive == false`), Ensure closes dead handle and respawns fresh PID!
+  dead_pid = 102
+  let r_ens3 : Channel[Result[Int, String]] = Channel::new(1)
+  let (a4b, k4b) = step_exporter_cmd(ExporterCmd::Ensure(r_ens3), alive, pid_of, is_alive, spawn_fn, close_fn)
+  alive = a4b
+  debug_assert(k4b && alive == Some(103) && r_ens3.recv() == Some(Ok(103)) && spawns == 3 && closes == 2, "R13 P2-3: Ensure detects dead exporter and respawns fresh pid")
+
+  // 6. Stop closes restarted exporter cleanly and ends actor loop
+  let r_stop : Channel[Result[Unit, String]] = Channel::new(1)
+  let (a5, k5) = step_exporter_cmd(ExporterCmd::Stop(r_stop), alive, pid_of, is_alive, spawn_fn, close_fn)
+  debug_assert(!k5 && a5.is_none() && r_stop.recv() == Some(Ok(())) && closes == 3, "Stop closes restarted exporter")
+}
+
+test "P1-7: disabled ExporterHandle (no reader) fails fast across 10 consecutive calls with zero blocking" {
+  let disabled = ExporterHandle::new(false)
+  let started = clock_monotonic_us()
+  let mut i = 0
+  while i < 10 {
+    let ens = ensure_exporter_running(disabled)
+    debug_assert(ens.is_err(), "ensure_exporter_running returns unavailable error when no reader")
+    let (rel, progs) = trim_exporter_idle(disabled)
+    debug_assert(rel == 0L && progs.length() == 0, "trim_exporter_idle returns 0 immediately when no reader")
+    i = i + 1
+  }
+  let elapsed_ms = (clock_monotonic_us() - started) / 1000L
+  debug_assert(elapsed_ms < 500L, "10 consecutive calls returned immediately without blocking on channel")
+}
+
+test "W16B.12: slow replica exporter killed and reaped during normal shutdown returns Ok(()) with warning" {
+  // 1. Slow exporter misses grace window, gets SIGKILLed, actor reaps it and reports forced exit -> Ok(())
+  let ended1 : Channel[Result[Unit, String]] = Channel::new(1)
+  let pid1 = AtomicInt::new(4242)
+  let mut killed_pid = 0
+  let warnings : Array[String] = []
+  let res1 = stop_exporter_shutdown(
+    ended1,
+    pid1,
+    true,
+    5L,
+    5L,
+    5,
+    fn(p : Int) -> Unit {
+      killed_pid = p
+      pid1.store(0)
+      let _ = ended1.send(Err("replica exporter exited with an error"))
+    },
+    fn(msg : String) -> Unit { warnings.push(msg) },
+  )
+  debug_assert(res1 == Ok(()), "normal shutdown SIGKILL + reap must return Ok(())")
+  debug_assert(killed_pid == 4242, "SIGKILL sent to exporter pid")
+  debug_assert(warnings.length() == 1 && warnings[0].contains("killed and reaped"), "warning logged on forced shutdown reap")
+
+  // 2. Unreapable exporter (never sends on `ended` within kill budget) -> Err
+  let ended2 : Channel[Result[Unit, String]] = Channel::new(1)
+  let pid2 = AtomicInt::new(4343)
+  let mut kill_count = 0
+  let res2 = stop_exporter_shutdown(
+    ended2,
+    pid2,
+    true,
+    5L,
+    5L,
+    2,
+    fn(_p : Int) -> Unit { kill_count = kill_count + 1 },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res2 == Err("replica exporter did not end in time"), "unreaped exporter must still fail")
+  debug_assert(kill_count == 2, "kill attempted up to max_kill_attempts")
+
+  // 3. Reap failure (`wait failed`) during normal shutdown -> Err
+  let ended3 : Channel[Result[Unit, String]] = Channel::new(1)
+  let pid3 = AtomicInt::new(4444)
+  let res3 = stop_exporter_shutdown(
+    ended3,
+    pid3,
+    true,
+    5L,
+    5L,
+    3,
+    fn(_p : Int) -> Unit {
+      let _ = ended3.send(Err("replica exporter wait failed: ECHILD"))
+    },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res3 == Err("replica exporter wait failed: ECHILD"), "wait failure must propagate as Err")
+
+  // 4. Non-shutdown (`stopped = false`) timeout + kill -> Err
+  let ended4 : Channel[Result[Unit, String]] = Channel::new(1)
+  let pid4 = AtomicInt::new(4545)
+  let res4 = stop_exporter_shutdown(
+    ended4,
+    pid4,
+    false,
+    5L,
+    5L,
+    3,
+    fn(_p : Int) -> Unit { let _ = ended4.send(Ok(())) },
+    fn(_msg : String) -> Unit { () },
+  )
+  debug_assert(res4 == Err("replica exporter did not end in time"), "non-shutdown timeout must fail")
+}

@@ -82,10 +82,11 @@ test("drafts_changed_in_an_open_panel_make_no_lent_model_again", async () => {
   }
   const makes = (made.get("pick") ?? 0) - before;
   assert.equal(makes, 10, "the panel made again for each draft");
-  // (the new chat's page's models alone, made again with it: its own station's, as the panel has them, made once for
-  // its overview while the minute is the same; main made every model of every profile each other station lends again
-  // too)
-  assert.equal(workSince(from).models, (made.get("newChat") ?? 0) - pages, "the page's models alone");
+  // (none: the new chat's page, made again with it, takes its own station's as the panel has them, made once for its
+  // overview while the minute is the same; main made every model of every profile each other station lends again too,
+  // and the page's own station's each time)
+  assert.ok((made.get("newChat") ?? 0) - pages > 0, "the page made again");
+  assert.equal(workSince(from).models, 0, "no models made again");
   const after = t.store.get(PICK) as J;
   assert.deepEqual(after.options.filter((o: J) => o.availability === "borrowable").map((o: J) => [o.model, o.borrow]), lendable.map((o: J) => [o.model, o.borrow]));
 });
@@ -103,7 +104,7 @@ test("the_panels_models_are_those_every_stations_page_with_its_models_would_give
   const own = models(overview, now);
   const was = [...sourced(own, overview, whole), ...borrowable(whole, CHAT.station, own, null, now)];
   const pick = t.store.get(PICK) as J;
-  const options = pick.options.map(({ usual: _u, usualText: _t, liked: _l, ...o }: J) => o);
+  const options = pick.options.map(({ usual: _u, usualText: _t, usualMost: _m, liked: _l, ...o }: J) => o);
   assert.ok(was.some((o) => o.availability === "borrowable"));
   assert.deepEqual(JSON.parse(JSON.stringify(options)), JSON.parse(JSON.stringify(was)));
 });

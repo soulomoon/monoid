@@ -192,7 +192,9 @@ test("its_latest_lines_end_with_what_it_does_now_while_it_works", () => {
   const lines = (agent: unknown, l: unknown) => latestOf(agent, l).map((r) => `${r.key} ${r.text}${r.now ? " now" : ""}`);
   // At work: what it does now is the last of the three, the oldest thing done gives way.
   assert.deepEqual(lines({ status: "running" }, live("写报告")), ["1 装依赖", "2 跑测试", "now 写报告 now"]);
-  assert.deepEqual(lines({ status: "queued" }, { timeline: [], activity: { now: { key: "k", text: "排队中" } } }), ["now 排队中 now"]);
+  // Queued: no turn is running yet, so the card does not append live activity fallback ("处理中") under "排队中".
+  assert.deepEqual(lines({ status: "queued" }, live("处理中")), ["0 拉代码", "1 装依赖", "2 跑测试"]);
+  assert.deepEqual(lines({ status: "queued" }, { timeline: [], activity: { now: { key: "busy", text: "处理中" } } }), []);
   // What it does now is the last thing done already: said once.
   assert.deepEqual(lines({ status: "running" }, live("跑测试")), ["0 拉代码", "1 装依赖", "2 跑测试"]);
   // Not at work: only what it did.

@@ -7,11 +7,11 @@
 // gone). A vault is written on one station (its host) and copied to the
 // others by its members' devices (`?copy=1`: a later version than the one held, not necessarily the next; one not later
 // is answered with the one held, unchanged), so that agents on any station may ask for its secrets.
-import { type LockState, type Member, admit } from "../../../../shared/lock.ts";
+import { type LockState, type Member, admit, allDeviceEntries } from "../../../../shared/lock.ts";
 import type { Viewer } from "../../mesh/credential.ts";
 import {
   type BoxCert, type DiscoverableVault, type Item, type JoinAsk, type JoinDismiss, type KeyAsk, type Vault,
-  TAG, askOk, certOk, itemOk, itemSupersedes, joinAskOk, joinDismissOk, signedOk, signerOf, usableBoxKey, vaultOk, vaultSupersedes,
+  TAG, askOk, askOwners, certOk, certOwners, itemOk, itemSupersedes, joinAskOk, joinDismissOk, signedOk, signersOf, usableBoxKey, vaultOk, vaultSupersedes,
 } from "../../vault/crypto.ts";
 import { isDeletedVaultWrite, type VaultStore } from "../../vault/store.ts";
 import type { Route } from "../admin.ts";
@@ -25,6 +25,10 @@ export type VaultDeps = {
   lock(workspace: string, viewer?: Viewer): LockState | null;
   /// The personal chains selected for each member outside security mode (cloud/vault-lock.ts `personalVaultChains`).
   chains?(workspace: string): Record<string, unknown[]>;
+  /// All kept personal-lock chains of `sub` on this station outside security mode (for `GET /vault/boxes` `ownChains`).
+  ownChains?(workspace: string, sub: string): unknown[][];
+  /// Non-chosen chains in each member's connected succession component outside security mode (`GET /vault/boxes` `chainPaths`).
+  chainPaths?(workspace: string): Record<string, unknown[][]>;
   events?: Events;
   /// Wait for an older station's writes to stop; undefined means the handover is already complete.
   beforeWrite?(): false | Promise<boolean> | undefined;
@@ -88,8 +92,8 @@ function discoverableWorkspaceVaults(vaults: VaultStore, l: LockState, viewerSub
     accept: (v) => {
       if (v.ws !== l.ws || v.deleted || v.scope !== "workspace" || !Array.isArray(v.members) || v.members.includes(viewerSub)) return false;
       if (!signedOk(v, TAG.vault)) return false;
-      const signer = signerOf(l, v.sig?.key);
-      return signer !== null && isAdminRole(l.members.get(signer.sub)?.role);
+      const signers = typeof v.sig?.key === "string" ? signersOf(l, v.sig.key) : [];
+      return signers.some((s) => isAdminRole(l.members.get(s.sub)?.role));
     },
   });
 }
@@ -105,9 +109,8 @@ function adminSubsOf(l: LockState, v: Vault): string[] {
 function workspaceCheckLock(l: LockState, prev: Vault | null, next: Vault): LockState {
   if (l.genesis !== "" || next.scope !== "workspace" || (prev !== null && prev.scope !== "workspace")) return l;
   if (!Array.isArray(next.members) || typeof next.sig?.key !== "string") return l;
-  const signer = signerOf(l, next.sig.key);
-  const role = signer === null ? undefined : l.members.get(signer.sub)?.role;
-  if (role !== "owner" && role !== "admin") return l;
+  const signers = signersOf(l, next.sig.key);
+  if (!signers.some((s) => isAdminRole(l.members.get(s.sub)?.role))) return l;
   let members: Map<string, Member> | null = null;
   for (const m of next.members) {
     if (typeof m !== "string" || m === "" || m.length > 200) continue;
@@ -118,7 +121,7 @@ function workspaceCheckLock(l: LockState, prev: Vault | null, next: Vault): Lock
   return members === null ? l : { ...l, members };
 }
 
-export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: VaultDeps): Route[] => {
+export const routes = ({ vaults, lock, chains, ownChains, chainPaths, events, boxed, beforeWrite }: VaultDeps): Route[] => {
   /// The lock of the viewer's workspace, or the refusal.
   const locked = (r: Request): LockState | Answer => lock(r.viewer.workspace, r.viewer) ?? NEEDS_LOCK();
   const isAnswer = (v: LockState | Answer): v is Answer => "status" in v;
@@ -162,17 +165,17 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
         for (const h of held as Vault[]) {
           if (h === null || typeof h !== "object" || typeof h.id !== "string" || h.ws !== r.viewer.workspace || !Array.isArray(h.members) || !h.members.includes(r.viewer.sub)) continue;
           if (!signedOk(h, TAG.vault)) continue;
-          const signer = signerOf(l, h.sig.key);
-          if (signer === null) continue;
+          const signers = typeof h.sig?.key === "string" ? signersOf(l, h.sig.key) : [];
+          if (signers.length === 0) continue;
           const isWs = h.scope === "workspace";
-          const role = l.members.get(signer.sub)?.role;
-          if (isWs ? !isAdminRole(role) : signer.sub !== h.owner) continue;
+          const matching = signers.filter((s) => isWs ? isAdminRole(l.members.get(s.sub)?.role) : s.sub === h.owner);
+          if (matching.length === 0) continue;
           const v = vaults.vault(l.ws, h.id);
           if (v === null) continue;
           if ((v.scope ?? null) !== (h.scope ?? null)) continue;
           if (!Number.isSafeInteger(h.seq) || h.seq > v.seq) continue;
           if (isWs) {
-            if (!v.members.includes(signer.sub) && signer.sub !== v.owner && signer.sub === r.viewer.sub) continue;
+            if (!matching.some((s) => v.members.includes(s.sub) || s.sub === v.owner || s.sub !== r.viewer.sub)) continue;
           } else if (v.owner !== h.owner) {
             continue;
           }
@@ -233,8 +236,8 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
           // takeover semantics in `rules/src/vault/vault.mbt`) so lagging stations always catch up across key rotations
           // and newly-added admins without requiring an unbreakable historical trail.
           if (prev !== null && prev.scope === "workspace" && !copy) {
-            const signer = typeof next.sig?.key === "string" ? signerOf(checkLock, next.sig.key) : null;
-            if (signer === null || !prev.members.includes(signer.sub) || !isAdminRole(l.members.get(signer.sub)?.role)) {
+            const signers = typeof next.sig?.key === "string" ? signersOf(checkLock, next.sig.key) : [];
+            if (!signers.some((s) => prev.members.includes(s.sub) && isAdminRole(l.members.get(s.sub)?.role))) {
               return viewerSeesPrev
                 ? refuse(403, "vault_not_admin", "only an existing managing admin of this workspace vault may update it")
                 : refuse(404, "vault_unknown", "no such vault here, or not one of yours");
@@ -253,7 +256,7 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
           }
           const scopeChanged = (next.scope ?? null) !== (prev?.scope ?? null);
           const ownerChanged = prev !== null && next.owner !== prev.owner &&
-            !(next.scope === "workspace" && prev.scope === "workspace" && signerOf(l, next.sig?.key)?.sub === next.owner);
+            !(next.scope === "workspace" && prev.scope === "workspace" && typeof next.sig?.key === "string" && signersOf(l, next.sig.key).some((s) => s.sub === next.owner && isAdminRole(l.members.get(s.sub)?.role)));
           const why = sibling
             ? vaultOk(checkLock, null, next, true) ?? (scopeChanged ? "a vault's scope does not change" : ownerChanged ? "a vault's owner does not change" : null)
             : vaultOk(checkLock, prev, next, copy);
@@ -293,7 +296,12 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
           if (writeRes === "conflict") continue;
           tell("vault", next, `vault\0${next.id}`, members(next));
           const gone = (prev?.members ?? []).filter((m) => !next.members.includes(m));
-          const goneDevices = gone.length === 0 ? [] : [...l.devices.values()].filter((d) => gone.includes(d.sub)).map((d) => d.id);
+          let goneDevices: string[] = [];
+          if (gone.length > 0) {
+            const allDevs = allDeviceEntries(l);
+            const keptDevs = new Set(allDevs.filter((e) => next.members.includes(e.device.sub)).map((e) => e.device.id));
+            goneDevices = [...new Set(allDevs.filter((e) => gone.includes(e.device.sub) && !keptDevs.has(e.device.id)).map((e) => e.device.id))];
+          }
           if (!next.deleted) vaults.pruneAsks(next.ws, next.id, next.keys, goneDevices);
           if (gone.length > 0) tell("vault-gone", { id: next.id, vault: next }, `vault-gone\0${next.id}`, { workspace: next.ws, subs: gone });
           if (next.scope === "workspace") {
@@ -381,7 +389,17 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
           const rawChains = chains?.(l.ws) ?? {};
           const memberChains: Record<string, unknown[]> = {};
           for (const [sub, ch] of Object.entries(rawChains)) if (l.members.has(sub)) memberChains[sub] = ch;
-          return json(200, JSON.stringify({ boxes: kept, chains: memberChains, roles }));
+          const viewerOwnChains = r.viewer.sub ? (ownChains?.(l.ws, r.viewer.sub) ?? []) : [];
+          const rawPaths = chainPaths?.(l.ws) ?? {};
+          const memberPaths: Record<string, unknown[][]> = {};
+          for (const [sub, ps] of Object.entries(rawPaths)) if (l.members.has(sub) && ps.length > 0) memberPaths[sub] = ps;
+          return json(200, JSON.stringify({
+            boxes: kept,
+            chains: memberChains,
+            roles,
+            ...(viewerOwnChains.length > 0 ? { ownChains: viewerOwnChains } : {}),
+            ...(Object.keys(memberPaths).length > 0 ? { chainPaths: memberPaths } : {}),
+          }));
         }
         return json(200, JSON.stringify({ boxes: kept }));
       },
@@ -400,9 +418,18 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
         if (!usableBoxKey(cert.box)) return refuse(400, "vault_invalid", "a box certificate's box is a canonical usable x25519 key");
         // Published by the device itself, as the lock admits it: a signing key alone (an admin's, who put a device in
         // under someone's name) does not publish a box that the person's secrets would be sealed to.
-        if (deviceOf(l, r) !== cert.device) return refuse(403, "vault_not_device", "a device publishes its own box certificate");
+        if (deviceOf(l, r) !== cert.device || !certOwners(l, cert).includes(r.viewer.sub)) return refuse(403, "vault_not_device", "a device publishes its own box certificate");
+        const signerKey = typeof cert.sig?.key === "string" ? cert.sig.key : "";
+        const devSigners: string[] = [];
+        const primarySigner = l.devices.get(cert.device)?.sign_key;
+        if (primarySigner) devSigners.push(primarySigner);
+        for (const extra of l.extraDevices ?? []) {
+          if (extra.device.id === cert.device && extra.device.sign_key && !devSigners.includes(extra.device.sign_key)) {
+            devSigners.push(extra.device.sign_key);
+          }
+        }
         for (let attempt = 0; attempt < 3; attempt++) {
-          const held = vaults.boxSnapshot(l.ws, cert.device), had = held?.value ?? null;
+          const held = vaults.boxSnapshot(l.ws, cert.device, signerKey), had = held?.value ?? null;
           // An older one than held changes nothing, including when it was replaced during this write.
           if (had !== null && had.at > cert.at) {
             // A prior attempt may have stored this newer certificate but been unable to finish reboxing its saves.
@@ -410,8 +437,8 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
               return refuse(503, "vault_busy", "the box certificate or a pending request changed while it was being reboxed");
             return json(200, JSON.stringify({ box: had }));
           }
-          if (!vaults.putBoxIf(cert, held?.body ?? null)) continue;
-          tell("vault-box", cert, `vault-box\0${cert.device}`, { workspace: cert.ws });
+          if (!vaults.putBoxIf(cert, held?.body ?? null, devSigners)) continue;
+          tell("vault-box", cert, `vault-box\0${cert.device}\0${signerKey}`, { workspace: cert.ws });
           if (boxed?.(l, cert) === false) return refuse(503, "vault_busy", "the box certificate or a pending request changed while it was being reboxed");
           return json(200, JSON.stringify({ box: cert }));
         }
@@ -430,14 +457,18 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
         if (of !== undefined && seen.length === 0) return refuse(404, "vault_unknown", "no such vault here, or not one of yours");
         const byId = new Map(seen.map((v) => [v.id, v]));
         const activeDevices = [...l.devices.keys()];
+        const activeSigners = new Set<string>();
+        for (const d of l.devices.values()) if (d.sign_key) activeSigners.add(d.sign_key);
+        for (const extra of l.extraDevices ?? []) if (extra.device.sign_key) activeSigners.add(extra.device.sign_key);
         const kept = vaults.asksForVaults(l.ws, [...byId.keys()], 256, {
           devices: activeDevices,
+          signers: [...activeSigners],
           perVault: 64,
           accept: (a) => {
-            if (askOk(l, a) !== null) return false;
+            const owners = askOwners(l, a);
+            if (owners.length === 0) return false;
             const v = byId.get(a.vault);
-            const owner = l.devices.get(a.device)?.sub;
-            if (v === undefined || owner === undefined || !v.members.includes(owner)) return false;
+            if (v === undefined || !owners.some((sub) => v.members.includes(sub))) return false;
             return !v.keys.some((k) => k.cert.device === a.device && k.cert.box === a.box);
           },
         });
@@ -455,18 +486,33 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
         const next = body(r) as KeyAsk;
         const why = askOk(l, next);
         if (why !== null) return refuse(400, "vault_invalid", why);
-        if (deviceOf(l, r) !== next.device) return refuse(403, "vault_not_device", "a device publishes its own key ask");
+        if (deviceOf(l, r) !== next.device || !askOwners(l, next).includes(r.viewer.sub)) return refuse(403, "vault_not_device", "a device publishes its own key ask");
+        const signerKey = typeof next.sig?.key === "string" ? next.sig.key : "";
+        const devSigners: string[] = [];
+        const primarySigner = l.devices.get(next.device)?.sign_key;
+        if (primarySigner) devSigners.push(primarySigner);
+        for (const extra of l.extraDevices ?? []) {
+          if (extra.device.id === next.device && extra.device.sign_key && !devSigners.includes(extra.device.sign_key)) {
+            devSigners.push(extra.device.sign_key);
+          }
+        }
         for (let attempt = 0; attempt < 3; attempt++) {
           const heldVault = vaults.vaultSnapshot(l.ws, next.vault), vault = heldVault?.value ?? null;
           if (vault === null || !sees(vault, r.viewer) || vault.deleted) return refuse(404, "vault_unknown", "no such vault here, or not one of yours");
+          if (next.to !== undefined) {
+            const canTarget = vault.scope === "workspace"
+              ? vault.members.includes(next.to) && isAdminRole(l.members.get(next.to)?.role)
+              : next.to === vault.owner;
+            if (!canTarget) return refuse(400, "vault_ask_target_invalid", "the key ask's target cannot manage this vault");
+          }
           if (vault.keys.some((k) => k.cert.device === next.device && k.cert.box === next.box)) {
             return json(200, JSON.stringify({ ask: next }));
           }
-          const held = vaults.askSnapshot(l.ws, next.vault, next.device), had = held?.value ?? null;
+          const held = vaults.askSnapshot(l.ws, next.vault, next.device, signerKey), had = held?.value ?? null;
           // An older-or-equal valid ask changes nothing; an invalidated ask (e.g. rotated signing key) is always replaced.
           if (had !== null && had.at >= next.at && askOk(l, had) === null) return json(200, JSON.stringify({ ask: had }));
-          if (!vaults.putAskIf(next, heldVault!.body, held?.body ?? null)) continue;
-          tell("vault-ask", next, `vault-ask\0${next.vault}\0${next.device}`, { workspace: vault.ws, subs: vault.members, vault: vault.id });
+          if (!vaults.putAskIf(next, heldVault!.body, held?.body ?? null, devSigners)) continue;
+          tell("vault-ask", next, `vault-ask\0${next.vault}\0${next.device}\0${signerKey}`, { workspace: vault.ws, subs: vault.members, vault: vault.id });
           return json(200, JSON.stringify({ ask: next }));
         }
         return refuse(503, "vault_busy", "the key ask changed while it was being written");
@@ -582,10 +628,10 @@ export const routes = ({ vaults, lock, chains, events, boxed, beforeWrite }: Vau
             return json(200, JSON.stringify({ join: next, alreadyMember: true }));
           }
           if (next.state === "pending") {
-            // Require the station to already hold a verified BoxCert for `(next.device, next.box)` so admin approval
-            // can wrap the vault key immediately without a zero-key gap.
-            const heldBox = vaults.box(l.ws, next.device);
-            if (heldBox === null || heldBox.box !== next.box || certOk(l, heldBox) !== null) {
+            // Require the station to already hold a verified BoxCert for `(next.device, next.box)` owned by `next.sub`
+            // so admin approval can wrap the vault key immediately without a zero-key gap.
+            const hasBox = vaults.boxesFor(l.ws, [next.device]).some((c) => c.box === next.box && certOwners(l, c).includes(next.sub));
+            if (!hasBox) {
               return refuse(409, "vault_box_missing", "publish this device's box certificate before requesting to join");
             }
           }

@@ -1,0 +1,369 @@
+// Single authoritative SQLite store for Rig owner personal lock chains keyed by `genesis`
+// (`rig_person_chains`) and Rig grant idle-usage timestamps (`rig_grant_usage`).
+// No per-Rig in-memory chain copy exists: every chain update, grant approval, and cold-start
+// reload goes through `advance_person_chain` / `load_verified_person_chain` (`station/src/rig/grants.ts:243-267`).
+import "base_codec"
+import "form"
+import "sqlite_ffi"
+
+extern "C" fn hd_open_ro_strict(path : Ptr) -> Int
+
+fn query_person_chain_raw(db : sqlite_ffi::Db, genesis : String) -> Result[Option[String], String] {
+  let stmt = match db.prepare("SELECT chain_json FROM rig_person_chains WHERE genesis = ?1") {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let _ = stmt.bind_text(1, genesis)
+  let rc = stmt.step()
+  if rc == sqlite_ffi::SQLITE_ROW {
+    let v = stmt.column_text(0)
+    let _ = stmt.finalize()
+    Ok(Some(v))
+  } else if rc == sqlite_ffi::SQLITE_DONE {
+    let _ = stmt.finalize()
+    Ok(None)
+  } else {
+    let _ = stmt.finalize()
+    Err("load rig_person_chains failed: " + db.errmsg())
+  }
+}
+
+pub fn DevicesStore::load_verified_person_chain(
+  self : DevicesStore,
+  genesis : String,
+  owner_sub : String,
+) -> Result[Option[VerifiedPersonChain], String] {
+  match query_person_chain_raw(self.db, genesis)? {
+    None => Ok(None)
+    Some(cj) => {
+      let vc = merge_person_lock_chain(None, cj, owner_sub, genesis)?
+      Ok(Some(vc))
+    }
+  }
+}
+
+// Single authoritative monotonic entry point keyed by `genesis`:
+// In one `BEGIN IMMEDIATE` transaction, loads the currently persisted chain for `genesis`,
+// verifies `brought_json` is a valid monotonic prefix/extension (rejecting forks or wrong genesis),
+// persists ONLY when strictly advancing (never overwriting with an older chain), and returns the
+// authoritative latest `VerifiedPersonChain`.
+pub fn DevicesStore::advance_person_chain(
+  self : DevicesStore,
+  genesis : String,
+  owner_sub : String,
+  brought_json : String,
+  updated_at : Int64,
+) -> Result[VerifiedPersonChain, String] {
+  let out : Array[VerifiedPersonChain] = []
+  self.with_immediate_tx(fn() -> Result[Unit, String] {
+    let kept : Option[VerifiedPersonChain] = match query_person_chain_raw(self.db, genesis)? {
+      None => None
+      Some(prev_json) => Some(merge_person_lock_chain(None, prev_json, owner_sub, genesis)?)
+    }
+    let prev_len = match kept {
+      Some(p) => p.entries.length()
+      None => 0
+    }
+    let merged = merge_person_lock_chain(kept, brought_json, owner_sub, genesis)?
+    if merged.entries.length() > prev_len {
+      let stmt = match self.db.prepare(
+        "INSERT INTO rig_person_chains (genesis, owner, chain_json, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(genesis) DO UPDATE SET owner = excluded.owner, chain_json = excluded.chain_json, updated_at = excluded.updated_at",
+      ) {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = stmt.bind_text(1, genesis)
+      let _ = stmt.bind_text(2, owner_sub)
+      let _ = stmt.bind_text(3, merged.to_json_array())
+      let _ = stmt.bind_int64(4, updated_at)
+      let rc = stmt.step()
+      let _ = stmt.finalize()
+      if rc != sqlite_ffi::SQLITE_DONE {
+        return Err("advance_person_chain save failed: " + self.db.errmsg())
+      }
+    }
+    out.push(merged)
+    Ok(())
+  })?
+  Ok(out[0])
+}
+
+// Unfiltered full-table scan of ALL `rig_requests` rows (ignoring workspace, rig_id, status, and exp)
+// so a newer personal lock chain stored on an expired or cross-rig row is NEVER missed during reload.
+pub fn DevicesStore::load_all_rig_request_chains(self : DevicesStore) -> Result[Array[(String, String)], String] {
+  let stmt = match self.db.prepare("SELECT id, body FROM rig_requests") {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let out : Array[(String, String)] = []
+  while true {
+    let rc = stmt.step()
+    if rc == sqlite_ffi::SQLITE_DONE { break }
+    if rc != sqlite_ffi::SQLITE_ROW {
+      let _ = stmt.finalize()
+      return Err("load_all_rig_request_chains failed: " + self.db.errmsg())
+    }
+    let row_id = stmt.column_text(0)
+    let body = stmt.column_text(1)
+    let parsed = match base_codec::json_parse(body) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(e) => {
+        let _ = stmt.finalize()
+        return Err("corrupt rig_requests body for " + row_id + ": " + e)
+      }
+    }
+    match base_codec::json_get(parsed, "chain") {
+      Some(base_codec::Json::Null) => ()
+      Some(c_val) => out.push((row_id, base_codec::json_stringify(c_val)))
+      None => ()
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(out)
+}
+
+// Reads an optional regular file strictly: ONLY `ENOENT` returns `Ok(None)`; permission denied,
+// directory, or any read I/O failure returns `Err` so callers fail closed (`rig.held = true`).
+fn read_optional_file_strict(path : String) -> Result[Option[String], String] {
+  let fd = hd_open_ro_strict(path.as_cstr())
+  let _ = path.length()
+  if fd == -2 { return Ok(None) }
+  if fd < 0 { return Err("failed to open " + path + " (non-ENOENT error)") }
+  let cap = 16384
+  let buf = ptr_alloc(cap.to_int64())
+  let acc : Array[Bytes] = []
+  let mut total = 0
+  let mut read_err = ""
+  while true {
+    let n = hd_read_fd(fd, buf, cap)
+    if n < 0 {
+      read_err = "failed to read " + path
+      break
+    }
+    if n == 0 { break }
+    let chunk = bytes_from_ptr(buf, n)
+    total = total + chunk.length()
+    acc.push(chunk)
+  }
+  let _ = hd_close_fd(fd)
+  sqlite_ffi::free_ptr(buf)
+  if read_err.length() > 0 { return Err(read_err) }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for chunk in acc {
+    for i in 0..<chunk.length() {
+      out[off + i] = chunk[i]
+    }
+    off = off + chunk.length()
+  }
+  Ok(Some(out.to_string()))
+}
+
+// Optionally imports a legacy Node `rig/grants.json` (both multi-workspace `chains[genesis]`
+// and legacy single-workspace top-level `chain` formats, aligned with `station/src/rig/grants.ts:695-706`
+// and `pion/station-main/packages/station_rig/src/grants_store.pion:386-419`).
+// Only `ENOENT` is treated as absent; any I/O error, malformed JSON, or invalid structure returns `Err`.
+pub fn DevicesStore::import_legacy_rig_grants_json(
+  self : DevicesStore,
+  path : String,
+  target_genesis : String,
+  owner_sub : String,
+  now_secs : Int64,
+) -> Result[Option[VerifiedPersonChain], String] {
+  if path.length() == 0 { return Ok(None) }
+  let raw = match read_optional_file_strict(path)? {
+    None => return Ok(None)
+    Some(s) => s
+  }
+  let root = match form::parse_json(raw) {
+    Ok(form::Json::Obj(m)) => m
+    Ok(_) => return Err("legacy rig/grants.json root must be a JSON object")
+    Err(e) => return Err("legacy rig/grants.json parse failed: " + e)
+  }
+  match form::json_obj_get(root, "chains") {
+    Some(form::Json::Obj(cs)) => {
+      for i in 0..<cs.length() {
+        match cs[i].1 {
+          form::Json::Arr(_) => ()
+          _ => return Err("corrupt legacy rig/grants.json field chains." + cs[i].0 + ": expected JSON array")
+        }
+      }
+      match form::json_obj_get(cs, target_genesis) {
+        Some(form::Json::Arr(xs)) => {
+          if xs.length() == 0 { return Ok(None) }
+          let vc = self.advance_person_chain(
+            target_genesis,
+            owner_sub,
+            form::json_stringify(form::Json::Arr(xs)),
+            now_secs,
+          )?
+          Ok(Some(vc))
+        }
+        _ => Ok(None)
+      }
+    }
+    Some(form::Json::Null) | None => {
+      match form::json_obj_get(root, "chain") {
+        None | Some(form::Json::Null) => Ok(None)
+        Some(form::Json::Arr(xs)) => {
+          if xs.length() == 0 { return Ok(None) }
+          let cj = form::json_stringify(form::Json::Arr(xs))
+          if chain_matches_genesis(cj, target_genesis)? {
+            let vc = self.advance_person_chain(target_genesis, owner_sub, cj, now_secs)?
+            Ok(Some(vc))
+          } else {
+            Ok(None)
+          }
+        }
+        Some(_) => Err("corrupt legacy rig/grants.json field chain: expected JSON array")
+      }
+    }
+    Some(_) => Err("corrupt legacy rig/grants.json field chains: expected JSON object")
+  }
+}
+
+fn rig_usage_key(workspace : String, request_id : String) -> String {
+  workspace + "\n" + request_id
+}
+
+pub fn DevicesStore::save_rig_grant_last_used(
+  self : DevicesStore,
+  workspace : String,
+  request_id : String,
+  last_used_at_secs : Int64,
+) -> Result[Unit, String] {
+  let key = rig_usage_key(workspace, request_id)
+  self.with_immediate_tx(fn() -> Result[Unit, String] {
+    let stmt = match self.db.prepare(
+      "INSERT INTO rig_grant_usage (request_id, last_used_at) VALUES (?1, ?2) ON CONFLICT(request_id) DO UPDATE SET last_used_at = CASE WHEN excluded.last_used_at > rig_grant_usage.last_used_at THEN excluded.last_used_at ELSE rig_grant_usage.last_used_at END",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    let _ = stmt.bind_text(1, key)
+    let _ = stmt.bind_int64(2, last_used_at_secs)
+    let rc = stmt.step()
+    let _ = stmt.finalize()
+    if rc != sqlite_ffi::SQLITE_DONE {
+      return Err("save_rig_grant_last_used failed: " + self.db.errmsg())
+    }
+    Ok(())
+  })
+}
+
+fn load_rig_usage_raw(db : sqlite_ffi::Db, key : String) -> Result[Option[Int64], String] {
+  let stmt = match db.prepare("SELECT last_used_at FROM rig_grant_usage WHERE request_id = ?1") {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let _ = stmt.bind_text(1, key)
+  let rc = stmt.step()
+  if rc == sqlite_ffi::SQLITE_ROW {
+    let v = stmt.column_int64(0)
+    let _ = stmt.finalize()
+    Ok(Some(v))
+  } else if rc == sqlite_ffi::SQLITE_DONE {
+    let _ = stmt.finalize()
+    Ok(None)
+  } else {
+    let _ = stmt.finalize()
+    Err("load_rig_grant_last_used failed: " + db.errmsg())
+  }
+}
+
+pub fn DevicesStore::load_rig_grant_last_used(
+  self : DevicesStore,
+  workspace : String,
+  request_id : String,
+) -> Result[Option[Int64], String] {
+  load_rig_usage_raw(self.db, rig_usage_key(workspace, request_id))
+}
+
+// One-time deterministic migration for legacy bare `request_id` rows (no workspace prefix `\n`):
+// Migrates a bare row to `(ws, request_id)` and deletes the bare row ONLY when `rig_requests`
+// uniquely identifies its owning workspace; rows with no or ambiguous ownership are never
+// migrated or read (each workspace strictly falls back to its own `<data>/rig/grants.json`).
+fn DevicesStore::migrate_legacy_rig_grant_usage(self : DevicesStore) -> Result[Unit, String] {
+  // Fast path: avoid acquiring a write lock when no legacy bare rows exist so a station
+  // opening an already-migrated DB during handover never blocks on another process's write lock.
+  let probe = match self.db.prepare(
+    "SELECT 1 FROM rig_grant_usage WHERE instr(request_id, char(10)) = 0 LIMIT 1",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(sql_err(e))
+  }
+  let probe_rc = probe.step()
+  let _ = probe.finalize()
+  if probe_rc == sqlite_ffi::SQLITE_DONE {
+    return Ok(())
+  }
+  if probe_rc != sqlite_ffi::SQLITE_ROW {
+    return Err("check legacy rig_grant_usage failed: " + self.db.errmsg())
+  }
+  self.with_immediate_tx(fn() -> Result[Unit, String] {
+    let stmt = match self.db.prepare(
+      "SELECT request_id, last_used_at FROM rig_grant_usage WHERE instr(request_id, char(10)) = 0",
+    ) {
+      Ok(s) => s
+      Err(e) => return Err(sql_err(e))
+    }
+    let legacy : Array[(String, Int64)] = []
+    while true {
+      let rc = stmt.step()
+      if rc == sqlite_ffi::SQLITE_DONE { break }
+      if rc != sqlite_ffi::SQLITE_ROW {
+        let _ = stmt.finalize()
+        return Err("scan legacy rig_grant_usage failed: " + self.db.errmsg())
+      }
+      legacy.push((stmt.column_text(0), stmt.column_int64(1)))
+    }
+    let _ = stmt.finalize()
+    if legacy.length() == 0 { return Ok(()) }
+    for item in legacy {
+      let (bare_id, ts) = item
+      let q = match self.db.prepare("SELECT DISTINCT ws FROM rig_requests WHERE id = ?1") {
+        Ok(s) => s
+        Err(e) => return Err(sql_err(e))
+      }
+      let _ = q.bind_text(1, bare_id)
+      let owners : Array[String] = []
+      while true {
+        let rc = q.step()
+        if rc == sqlite_ffi::SQLITE_DONE { break }
+        if rc != sqlite_ffi::SQLITE_ROW {
+          let _ = q.finalize()
+          return Err("lookup rig_requests owner failed: " + self.db.errmsg())
+        }
+        let ws = q.column_text(0)
+        if ws.length() > 0 { owners.push(ws) }
+      }
+      let _ = q.finalize()
+      if owners.length() == 1 {
+        let up = match self.db.prepare(
+          "INSERT INTO rig_grant_usage (request_id, last_used_at) VALUES (?1, ?2) ON CONFLICT(request_id) DO UPDATE SET last_used_at = CASE WHEN excluded.last_used_at > rig_grant_usage.last_used_at THEN excluded.last_used_at ELSE rig_grant_usage.last_used_at END",
+        ) {
+          Ok(s) => s
+          Err(e) => return Err(sql_err(e))
+        }
+        let _ = up.bind_text(1, rig_usage_key(owners[0], bare_id))
+        let _ = up.bind_int64(2, ts)
+        let rc_up = up.step()
+        let _ = up.finalize()
+        if rc_up != sqlite_ffi::SQLITE_DONE {
+          return Err("migrate rig_grant_usage upsert failed: " + self.db.errmsg())
+        }
+        let del = match self.db.prepare("DELETE FROM rig_grant_usage WHERE request_id = ?1") {
+          Ok(s) => s
+          Err(e) => return Err(sql_err(e))
+        }
+        let _ = del.bind_text(1, bare_id)
+        let rc_del = del.step()
+        let _ = del.finalize()
+        if rc_del != sqlite_ffi::SQLITE_DONE {
+          return Err("migrate rig_grant_usage delete failed: " + self.db.errmsg())
+        }
+      }
+    }
+    Ok(())
+  })
+}

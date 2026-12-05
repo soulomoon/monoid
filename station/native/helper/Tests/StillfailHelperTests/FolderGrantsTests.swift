@@ -137,3 +137,14 @@ func filesShouldRestartHandlesStaleGrantAndEpermRefusals() {
   ))
   #expect(freshCalls == 2)
 }
+
+@Test
+func appProtectionOffReadsAmfiBootArgAsXnuDoes() {
+  #expect(Files.appProtectionOff(bootArgs: "debug=0x8 -v amfi_get_out_of_my_way=1 lp-sip0=2050"))
+  #expect(Files.appProtectionOff(bootArgs: "amfi_get_out_of_my_way"))
+  #expect(Files.appProtectionOff(bootArgs: "amfi_get_out_of_my_way=0x1"))
+  #expect(!Files.appProtectionOff(bootArgs: ""))
+  #expect(!Files.appProtectionOff(bootArgs: "-v amfi_get_out_of_my_way=0"))
+  #expect(!Files.appProtectionOff(bootArgs: "amfi_get_out_of_my_way=1 amfi_get_out_of_my_way=0"))
+  #expect(!Files.appProtectionOff(bootArgs: "amfi_get_out_of_my_way_not=1 xamfi_get_out_of_my_way=1"))
+}

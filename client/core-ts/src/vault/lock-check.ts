@@ -19,11 +19,13 @@ import { ed25519Ok, p256Ok } from "./verified.ts";
 /// they had never had an own one that signs (their first). An admin may put a device in under any member's name: it
 /// connects, and its signature counts for nothing, in the lock or a vault (views/vault.ts `certs`).
 export type Device = { id: string; sub: string; kind: "app" | "web"; sign_key?: string; exp?: number; by?: string; own: boolean };
+export type ExtraDevice = { device: Device; signKeys: string[] };
 /// `cloudKeys`: the keys the cloud signs member credentials with, as the lock names them (a JWKS). `passkeys`: whose
 /// each is, by its key, and whether their own. `signed`: the members who have had an own device that signs or an own
 /// passkey since they were last made members. `signKeys`: the signing keys each device has had in it (a vault's keys may
-/// be sealed under a certificate an earlier one signed).
-export type Checked = { ws: string; head: string; genesis: string; members: Map<string, string>; devices: Map<string, Device>; passkeys: Map<string, { sub: string; own: boolean }>; signed: Set<string>; signKeys: Map<string, string[]>; origins: string[]; rp_id: string; disabled: boolean; cloudKeys: unknown };
+/// be sealed under a certificate an earlier one signed). `extraDevices`: additional per-member `(device, signKeys)`
+/// entries when distinct members claim the same device id, kept separate so no member can overwrite another's slot.
+export type Checked = { ws: string; head: string; genesis: string; members: Map<string, string>; devices: Map<string, Device>; extraDevices?: ExtraDevice[]; ownSub?: string; passkeys: Map<string, { sub: string; own: boolean }>; signed: Set<string>; signKeys: Map<string, string[]>; origins: string[]; rp_id: string; disabled: boolean; cloudKeys: unknown };
 
 const unhex = (h: string) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
 function refuse(why: string): never {
@@ -110,15 +112,29 @@ export function checkLock(entries: Entry[], now: number): Checked {
 /// people's logs make, `state4_js`, src/lock-moved.ts `inForce`, which is in the shape of a folded chain's), the rules'
 /// own object kept for it (`signerIn`), as station/src/cloud/lock.ts `taken` makes a station's of either; throws why
 /// there is none.
-export function checkedOf(out: any): Checked {
+export function checkedOf(out: any, ownSub?: string | null): Checked {
   if ("error" in out) return refuse(out.error);
   const t = out.state;
+  const extraDevices: ExtraDevice[] | undefined = Array.isArray(t.extraDevices) && t.extraDevices.length > 0
+    ? t.extraDevices.map((row: any) => ({
+      device: {
+        id: row.device.id, sub: row.device.sub, kind: row.device.kind,
+        ...(row.device.sign_key !== undefined ? { sign_key: row.device.sign_key } : {}),
+        ...(row.device.exp !== undefined ? { exp: row.device.exp } : {}),
+        ...(row.device.by !== undefined ? { by: row.device.by } : {}),
+        own: row.device.own,
+      },
+      signKeys: Array.isArray(row.signKeys) ? row.signKeys : [],
+    }))
+    : undefined;
   const s: Checked = {
     ws: t.ws, head: t.head, genesis: t.genesis, origins: t.origins, rp_id: t.rp_id, disabled: t.disabled, cloudKeys: t.cloud_keys,
     members: new Map(t.members.map(([sub, m]: [string, { role: string }]) => [sub, m.role])),
     devices: new Map(t.devices.map(([id, d]: [string, any]) => [id, {
       id: d.id, sub: d.sub, kind: d.kind, ...(d.sign_key !== undefined ? { sign_key: d.sign_key } : {}), ...(d.exp !== undefined ? { exp: d.exp } : {}), ...(d.by !== undefined ? { by: d.by } : {}), own: d.own,
     }])),
+    ...(extraDevices !== undefined ? { extraDevices } : {}),
+    ...(typeof ownSub === "string" && ownSub !== "" ? { ownSub } : {}),
     passkeys: new Map(t.passkeys.map(([key, p]: [string, { sub: string; own: boolean }]) => [key, { sub: p.sub, own: p.own }])),
     signed: new Set(t.signed), signKeys: new Map(t.signKeys),
   };

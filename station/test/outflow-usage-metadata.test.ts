@@ -38,7 +38,7 @@ for (const count of [4, 40]) test(`a usage export keeps its rows without reading
     assert.equal(Object.keys(page.threads).length, count);
     assert.deepEqual(exported.rows, page.rows.map((r: any) => ({
       day: r.day, thread: r.thread, session: r.session, person: r.person, account: r.profile, runtime: r.runtime, model: r.model,
-      calls: r.calls, input: r.input, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, output: r.output, cost: r.cost,
+      fast: false, calls: r.calls, input: r.input, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, output: r.output, cost: r.cost,
     })));
     assert.ok(exported.rows.every((row: any) => row.cost > 0));
     assert.deepEqual(exported.people, { "ann@x": { name: null, email: "ann@x", via: "cloud" } });

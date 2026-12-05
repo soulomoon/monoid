@@ -1,5 +1,5 @@
 // The station's queue for other stations' tasks in Jobs itself (which task starts by what is measured, who has the
-// screen: station/mb/src/admit, its tests there), on a TestClock and a machine the test says.
+// screen: stillfail-pion, its tests there), on a TestClock and a machine the test says.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -84,7 +84,7 @@ async function looks(clock: { move: (ms: number) => Promise<void> }, check: () =
 }
 
 const FOREVER = "tail -f /dev/null";
-/// How long a command holds the screen before its agent is told, while another waits (admit.mbt `held_long_ms`).
+/// How long a command holds the screen before its agent is told, while another waits (stillfail-pion `held_long_ms`).
 const HELD_LONG_MS = 10 * 60_000;
 
 describe("the queue", { skip: WINDOWS && "jobs' groups and sh" }, () => {

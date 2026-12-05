@@ -1,0 +1,812 @@
+// A station's files read onto this device: a chat's file a part at a time (`GET /sessions/<key>/parts`), a part of a
+// file of its drive (`GET /drive/read`), a chat's file whole from a station from before parts (`GET
+// /sessions/<key>/files`), 1:1 with `client/core-ts/src/station/requests.ts` (`filePart`, `driveRead`, `file`),
+// `client/core-ts/src/station/whole-file.ts` (`once`) and `client/core-ts/src/station/calls.ts` (`keptFirst`,
+// `handlers.stationFilePart`, `handlers.driveRead`). Every request goes over the station's mounted transport only
+// while the station may be read now (`station_read_open`: readable, its workspace's permissions not being confirmed
+// again), and its answer is taken only while the account, the station's readability and its workspace's `authGen`
+// are what they were as it was asked (else `auth_stale`, nothing of it kept). Readers of the same file share what is
+// out for it (`FileRanges`) and what is kept of it (`DriveKept`).
+// A part's answer is read as it comes (`StationStreams.read_k`, `station_file_stream`): its pieces go to the readers
+// of its range as they come (`FileRanges`), so a call's `progress` and `stream` are told as they come
+// (`cc_calls_files.pion`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "views"
+
+/// A part fetched at a time (as the pages read a big file), `views/downloads.ts` `DOWNLOAD_PART`.
+pub let DOWNLOAD_PART : Int64 = 4194304L
+
+/// The reads of stations' files under way: a chat's files' parts, drives' files' parts (`requests.ts` `#chatParts`,
+/// `#driveParts`), and whole files on their way with those waiting for each (`whole-file.ts` `once`).
+struct StationFiles {
+  chat_parts : FileRanges
+  drive_parts : FileRanges
+  wholes : Map[String, WholeRead]
+  /// `station.file` asked of one file at once, answered once for all (`whole-file.ts` `once`).
+  asks : Map[String, FileAsk]
+  /// Stations found from before preview parts (`stillfail-preview` not said): their previews read whole.
+  preview_whole : Map[String, Bool]
+  /// The reads begun, numbered (`WholeRead.id`, `FileAsk.id`).
+  mut next_id : Int64
+}
+
+/// A whole file on its way: those waiting for it, those told how far it has come (and how far it came last), and what
+/// stops its request.
+struct WholeRead {
+  /// Which read it is (`whole-file.ts` `going.get(key) === made`): one ended takes only its own entry away.
+  id : Int64
+  waiting : Array[(Result[(String, Bytes), FileFail]) -> Unit]
+  heard : Array[(Int64, Option[Int64]) -> Unit]
+  mut last : Option[(Int64, Option[Int64])]
+  mut stop : () -> Unit
+}
+
+fn StationFiles::new() -> StationFiles {
+  StationFiles::{ chat_parts: FileRanges::new(), drive_parts: FileRanges::new(), wholes: Map::new(), asks: Map::new(), preview_whole: Map::new(), next_id: 0L }
+}
+
+/// Every read under way let go (the account they were asked for is no longer mounted): each request stopped, each
+/// asker answered `err`, nothing of them shared with what the next account reads.
+fn StationFiles::clear(self : StationFiles, err : FileFail) -> Unit {
+  self.chat_parts.clear(err)
+  self.drive_parts.clear(err)
+  let keys = self.wholes.keys()
+  let reads : Array[WholeRead] = []
+  for i in 0..<keys.length() {
+    match self.wholes.get(keys[i]) {
+      Some(w) => reads.push(w)
+      None => ()
+    }
+  }
+  self.wholes.clear()
+  for i in 0..<reads.length() {
+    (reads[i].stop)()
+    for j in 0..<reads[i].waiting.length() {
+      (reads[i].waiting[j])(Err(err))
+    }
+  }
+  let ask_keys = self.asks.keys()
+  let asks : Array[FileAsk] = []
+  for i in 0..<ask_keys.length() {
+    match self.asks.get(ask_keys[i]) {
+      Some(a) => asks.push(a)
+      None => ()
+    }
+  }
+  self.asks.clear()
+  // (what was found of the account's stations is the account's)
+  self.preview_whole.clear()
+  for i in 0..<asks.length() {
+    let stops = asks[i].stops
+    for j in 0..<stops.length() {
+      (stops[j])()
+    }
+    stops.clear()
+    for j in 0..<asks[i].waiting.length() {
+      (asks[i].waiting[j])(Err(err))
+    }
+  }
+}
+
+fn StationFiles::take_id(self : StationFiles) -> Int64 {
+  self.next_id = self.next_id + 1L
+  self.next_id
+}
+
+fn file_fail(e : protocol::CoreError, status : Int) -> FileFail {
+  FileFail::{ error: e, status: status }
+}
+
+fn reply_header(reply : HttpReply, name : String) -> Option[String] {
+  for i in 0..<reply.headers.length() {
+    if ascii_lower(reply.headers[i].0) == name {
+      return Some(reply.headers[i].1)
+    }
+  }
+  None
+}
+
+/// A whole number a header says, where it says a safe one.
+fn header_int(reply : HttpReply, name : String) -> Option[Int64] {
+  match reply_header(reply, name) {
+    Some(s) => {
+      let t = s.trim()
+      if t.length() == 0 || t.length() > 16 {
+        return None
+      }
+      let mut n = 0L
+      for i in 0..<t.length() {
+        let c = t.code_unit_at(i)
+        if c < 48 || c > 57 {
+          return None
+        }
+        n = n * 10L + (c - 48).to_int64()
+      }
+      Some(n)
+    }
+    None => None
+  }
+}
+
+/// A station from before a route answers `404` with `no route …` (`requests.ts` `isNoRoute`).
+fn is_no_route(body : Bytes) -> Bool {
+  match base_codec::json_parse(bytes_to_str(body)) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "error") {
+      Some(base_codec::Json::Str(e)) => e.starts_with("no route ")
+      _ => false
+    }
+    base_codec::JsonParseResult::Err(_) => false
+  }
+}
+
+fn ClientCore::file_unreadable(self : ClientCore) -> protocol::CoreError {
+  protocol::CoreError::{ code: "io", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }
+}
+
+/// One request of station `st` for a file (`requests.ts` `exchange`): sent only while the station may be read now and
+/// its transport is mounted, its answer taken only while what it was asked under stands. What it gives back stops it
+/// (nothing answered after). Not `quiet` (the core's own, in the background), it is waited on (`status_begin`) until
+/// it is answered or stopped.
+fn ClientCore::station_file_request(
+  self : ClientCore,
+  st : String,
+  method_name : String,
+  path : String,
+  body : Bytes,
+  label : String,
+  k : (Result[HttpReply, FileFail]) -> Unit,
+  quiet : Bool = false,
+  no_hedge : Bool = false,
+) -> () -> Unit {
+  let none = fn() -> Unit { () }
+  if !self.station_is_accounts(st) {
+    k(Err(file_fail(self.gate_err(), 0)))
+    return none
+  }
+  if !self.station_read_open(st) {
+    k(Err(file_fail(ClientCore::pending_confirm_err(), 0)))
+    return none
+  }
+  let tr = match self.station_transport_of(st) {
+    Some(t) => t
+    None => {
+      // (not reached: its link not up here, as a mesh dial that does not reach it)
+      k(Err(file_fail(protocol::CoreError::{
+        code: "mesh",
+        message: i18n::tr(self.lang, "core-views.station.offline", [("name", self.station_display_name(st))]),
+      }, 0)))
+      return none
+    }
+  }
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  let epoch = self.account_epoch
+  let over : Array[Bool] = [false]
+  let headers : Array[(String, String)] = if method_name == "GET" { [] } else { [("content-type", "application/json")] }
+  let waiting : Array[StatusWaiting] = []
+  if !quiet {
+    waiting.push(self.status_begin(st, method_name, path))
+  }
+  let ended = fn(n : Int64) -> Unit {
+    if waiting.length() > 0 {
+      self.status_end(waiting[0], n)
+    }
+  }
+  let fiber = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)(method_name, path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if over[0] {
+        return
+      }
+      over[0] = true
+      ended(match ex {
+        effect::Exit::Succeeded(r) => r.body.length().to_int64()
+        _ => 0L
+      })
+      let stands = self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) && self.station_is_accounts(st)
+      if !stands {
+        k(Err(file_fail(protocol::CoreError::{ code: "auth_stale", message: ClientCore::pending_confirm_err().message }, 0)))
+        return
+      }
+      match ex {
+        effect::Exit::Succeeded(reply) => k(Ok(reply))
+        effect::Exit::Failed(e) => k(Err(file_fail(host_failure(self.lang, effect_error_text(e)), 0)))
+        effect::Exit::Interrupted => k(Err(file_fail(host_failure(self.lang, "interrupted"), 0)))
+      }
+    })
+  })
+  fn() -> Unit {
+    if !over[0] {
+      over[0] = true
+      ended(0L)
+      fiber.interrupt()
+    }
+  }
+}
+
+/// `GET /sessions/<key>/parts?name=&offset=&length=` answered (`requests.ts` `#filePart`): what the file is, `received`
+/// bytes of it having come (where the station does not say its size).
+fn ClientCore::chat_part_answer(self : ClientCore, offset : Int64, received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
+  let reply = match r {
+    Ok(x) => x
+    Err(f) => return Err(f)
+  }
+  if reply.status == 404 && is_no_route(reply.body) {
+    return Err(file_fail(protocol::CoreError::{ code: "unsupported", message: i18n::tr(self.lang, "station.core.fileOldStation", []) }, 404))
+  }
+  if reply.status != 200 {
+    if reply.status == 404 {
+      return Err(file_fail(protocol::CoreError::{ code: "http_404", message: i18n::tr(self.lang, "station.core.fileUnreadable", []) }, 404))
+    }
+    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status))
+  }
+  let total = match header_int(reply, "stillfail-total") {
+    Some(t) => t
+    None => offset + received
+  }
+  Ok(PartHead::{ type_: reply_header(reply, "content-type").unwrap_or(""), total: total, mtime: None })
+}
+
+/// `GET /drive/read?root=&path=&offset=&length=` answered (`requests.ts` `#driveRead`).
+fn ClientCore::drive_part_answer(self : ClientCore, offset : Int64, received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
+  let reply = match r {
+    Ok(x) => x
+    Err(f) => return Err(f)
+  }
+  if reply.status == 404 && is_no_route(reply.body) {
+    return Err(file_fail(protocol::CoreError::{ code: "unsupported", message: i18n::tr(self.lang, "station.core.driveOldStation", []) }, 404))
+  }
+  if reply.status != 200 {
+    return Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status))
+  }
+  let total = match header_int(reply, "stillfail-total") {
+    Some(t) => t
+    None => offset + received
+  }
+  Ok(PartHead::{ type_: reply_header(reply, "content-type").unwrap_or(""), total: total, mtime: header_int(reply, "stillfail-mtime") })
+}
+
+/// What a `200` answer's head says the file is (`requests.ts` `onHead`): only where it says its whole size.
+fn part_head_of(status : Int, headers : Array[(String, String)], drive : Bool) -> Option[PartHead] {
+  if status != 200 {
+    return None
+  }
+  let reply = HttpReply::{ status: status, headers: headers, body: Bytes::new(0) }
+  match header_int(reply, "stillfail-total") {
+    Some(total) =>
+    Some(PartHead::{
+      type_: reply_header(reply, "content-type").unwrap_or(""),
+      total: total,
+      mtime: if drive { header_int(reply, "stillfail-mtime") } else { None },
+    })
+    None => None
+  }
+}
+
+/// One part of a station's file asked (`requests.ts` `exchange` with `take`/`onHead`): a `200` answer's pieces to
+/// `take` as they come and what it says the file is to `said` as it begins; its end to `done` (`answer` makes it of
+/// the answer's head, any other status's body, and how many bytes came). Sent and taken as `station_file_stream` is.
+fn ClientCore::part_fetch(
+  self : ClientCore,
+  st : String,
+  path : String,
+  label : String,
+  drive : Bool,
+  quiet : Bool,
+  answer : (Int64, Result[HttpReply, FileFail]) -> Result[PartHead, FileFail],
+  take : (Bytes) -> Unit,
+  said : (PartHead) -> Unit,
+  done : (Result[PartHead, FileFail]) -> Unit,
+  no_hedge : Bool = false,
+) -> () -> Unit {
+  let received : Array[Int64] = [0L]
+  self.station_file_stream(
+    st,
+    "GET",
+    path,
+    label,
+    fn(status : Int, headers : Array[(String, String)]) -> Unit {
+      match part_head_of(status, headers, drive) {
+        Some(h) => said(h)
+        None => ()
+      }
+    },
+    fn(piece : Bytes) -> Unit {
+      received[0] = received[0] + piece.length().to_int64()
+      take(piece)
+    },
+    fn(r : Result[HttpReply, FileFail]) -> Unit { done(answer(received[0], r)) },
+    quiet=quiet,
+    no_hedge=no_hedge,
+  )
+}
+
+/// One streamed request of station `st` for a file: sent and taken as `station_file_request` is, its answer read as it
+/// comes. A `200` answer's body goes to `take` piece by piece (none of it in the reply `k` is given), any other's is
+/// kept for `k`. Each piece is taken only while what it was asked under stands: else the request is let go and `k`
+/// told `auth_stale` (nothing more of it handed on).
+fn ClientCore::station_file_stream(
+  self : ClientCore,
+  st : String,
+  method_name : String,
+  path : String,
+  label : String,
+  on_head : (Int, Array[(String, String)]) -> Unit,
+  take : (Bytes) -> Unit,
+  k : (Result[HttpReply, FileFail]) -> Unit,
+  quiet : Bool = false,
+  no_hedge : Bool = false,
+) -> () -> Unit {
+  let none = fn() -> Unit { () }
+  if !self.station_is_accounts(st) {
+    k(Err(file_fail(self.gate_err(), 0)))
+    return none
+  }
+  if !self.station_read_open(st) {
+    k(Err(file_fail(ClientCore::pending_confirm_err(), 0)))
+    return none
+  }
+  let streams = match self.station_streams_of(st) {
+    Some(s) => s
+    None => {
+      // (not reached: its link not up here, as a mesh dial that does not reach it)
+      k(Err(file_fail(protocol::CoreError::{
+        code: "mesh",
+        message: i18n::tr(self.lang, "core-views.station.offline", [("name", self.station_display_name(st))]),
+      }, 0)))
+      return none
+    }
+  }
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  let epoch = self.account_epoch
+  let over : Array[Bool] = [false]
+  let headers : Array[(String, String)] = if method_name == "GET" { [] } else { [("content-type", "application/json")] }
+  // (one kept up in the background keeps its station no more active: said to the wire alone, never sent)
+  if no_hedge {
+    headers.push((NO_HEDGE_HEADER, "1"))
+  }
+  let waiting : Array[StatusWaiting] = []
+  if !quiet {
+    waiting.push(self.status_begin(st, method_name, path))
+  }
+  let came : Array[Int64] = [0L]
+  let status : Array[Int] = [0]
+  let head_said : Array[Array[(String, String)]] = [[]]
+  let other : Array[Bytes] = []
+  let stands = fn() -> Bool {
+    self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) && self.station_is_accounts(st)
+  }
+  let fibers : Array[effect::Fiber[Unit]] = []
+  let end = fn(r : Result[HttpReply, FileFail]) -> Unit {
+    if over[0] {
+      return
+    }
+    over[0] = true
+    if waiting.length() > 0 {
+      self.status_end(waiting[0], came[0])
+    }
+    k(r)
+  }
+  let stale = fn() -> Unit {
+    end(Err(file_fail(protocol::CoreError::{ code: "auth_stale", message: ClientCore::pending_confirm_err().message }, 0)))
+    if fibers.length() > 0 {
+      fibers[0].interrupt()
+    }
+  }
+  let fiber = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(
+      streams,
+      method_name,
+      path,
+      headers,
+      Bytes::new(0),
+      fn(s : Int, h : Array[(String, String)]) -> Unit {
+        if over[0] {
+          return
+        }
+        if !stands() {
+          stale()
+          return
+        }
+        status[0] = s
+        head_said[0] = h
+        on_head(s, h)
+      },
+      fn(piece : Bytes) -> Unit {
+        if over[0] {
+          return
+        }
+        if !stands() {
+          stale()
+          return
+        }
+        came[0] = came[0] + piece.length().to_int64()
+        if status[0] == 200 {
+          take(piece)
+        } else {
+          other.push(piece)
+        }
+      },
+      fn(ex : effect::Exit[Unit]) -> Unit {
+        fk(effect::Exit::Succeeded(()))
+        if over[0] {
+          return
+        }
+        if !stands() {
+          stale()
+          return
+        }
+        match ex {
+          effect::Exit::Succeeded(_) =>
+          end(Ok(HttpReply::{ status: status[0], headers: head_said[0], body: join_pieces(other) }))
+          effect::Exit::Failed(e) => end(Err(file_fail(host_failure(self.lang, effect_error_text(e)), 0)))
+          effect::Exit::Interrupted => end(Err(file_fail(host_failure(self.lang, "interrupted"), 0)))
+        }
+      },
+    )
+  })
+  fibers.push(fiber)
+  fn() -> Unit {
+    if !over[0] {
+      over[0] = true
+      if waiting.length() > 0 {
+        self.status_end(waiting[0], 0L)
+      }
+      fiber.interrupt()
+    }
+  }
+}
+
+/// A part of a chat's file and its whole size (`requests.ts` `filePart`), shared with every other reader of it.
+/// `heard`: how many of its bytes came so far; `sink`: its bytes handed over as they come (none in its answer).
+fn ClientCore::file_part_k(
+  self : ClientCore,
+  st : String,
+  key : String,
+  name : String,
+  offset : Int64,
+  length : Int64,
+  k : (Result[PartGot, FileFail]) -> Unit,
+  quiet : Bool = false,
+  no_hedge : Bool = false,
+  heard : Option[(Int64) -> Unit] = None,
+  sink : Option[(Bytes) -> Unit] = None,
+  said : Option[(PartHead) -> Unit] = None,
+) -> RangeRead {
+  let rkey = base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(st), base_codec::json_str(key), base_codec::json_str(name)]))
+  let fetch = RangeFetch::{
+    run: fn(at : Int64, count : Int64, no_hedge : Bool, take : (Bytes) -> Unit, said : (PartHead) -> Unit, done : (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit) {
+      let path = "/sessions/" + encode_uri_component(key) + "/parts?name=" + encode_uri_component(name) + "&offset=" + at.to_string() + "&length=" + count.to_string()
+      self.part_fetch(st, path, "file.part", false, quiet, fn(received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
+        self.chat_part_answer(at, received, r)
+      }, take, said, done, no_hedge=no_hedge)
+    },
+  }
+  self.station_files.chat_parts.read(rkey, offset, length, fetch, no_hedge, self.lang, k, heard=heard, sink=sink, said=said)
+}
+
+/// A part of a file of a station's drive, its whole size and time (`requests.ts` `driveRead`), shared with every other
+/// reader of the same version of it (`version`: as its folder said it is). `heard`, `sink`: as `file_part_k`'s.
+fn ClientCore::drive_read_k(
+  self : ClientCore,
+  st : String,
+  root : String,
+  path : String,
+  offset : Int64,
+  length : Int64,
+  version : Option[(Int64, Int64)],
+  k : (Result[PartGot, FileFail]) -> Unit,
+  quiet : Bool = false,
+  no_hedge : Bool = false,
+  heard : Option[(Int64) -> Unit] = None,
+  sink : Option[(Bytes) -> Unit] = None,
+  said : Option[(PartHead) -> Unit] = None,
+) -> RangeRead {
+  let v = match version {
+    Some((m, s)) => base_codec::json_arr([base_codec::json_int64(m), base_codec::json_int64(s)])
+    None => base_codec::json_null()
+  }
+  let rkey = base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(st), base_codec::json_str(root), base_codec::json_str(path), v]))
+  let fetch = RangeFetch::{
+    run: fn(at : Int64, count : Int64, no_hedge : Bool, take : (Bytes) -> Unit, said : (PartHead) -> Unit, done : (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit) {
+      let asked = "/drive/read?root=" + encode_uri_component(root) + "&path=" + encode_uri_component(path) + "&offset=" + at.to_string() + "&length=" + count.to_string()
+      self.part_fetch(st, asked, "drive.read", true, quiet, fn(received : Int64, r : Result[HttpReply, FileFail]) -> Result[PartHead, FileFail] {
+        self.drive_part_answer(at, received, r)
+      }, take, said, done, no_hedge=no_hedge)
+    },
+  }
+  self.station_files.drive_parts.read(rkey, offset, length, fetch, no_hedge, self.lang, k, heard=heard, sink=sink, said=said)
+}
+
+fn join_pieces(pieces : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for i in 0..<pieces.length() {
+    n += pieces[i].length()
+  }
+  let out = Bytes::new(n)
+  let mut o = 0
+  for i in 0..<pieces.length() {
+    let p = pieces[i]
+    for j in 0..<p.length() {
+      out[o + j] = p[j]
+    }
+    o += p.length()
+  }
+  out
+}
+
+/// What a part read with `keep` brings: what it is, its bytes, and the station's last answer (None: all of it was kept).
+struct KeptFirstGot {
+  type_ : String
+  bytes : Bytes
+  got : Option[PartGot]
+}
+
+/// The reads of one part out now, for what may stop it (the core's own, `cc_fill.pion`): once `stopped`, each is let go
+/// and none more is asked (`file_held_read`).
+pub struct FileHeld {
+  mut stopped : Bool
+  reads : Array[RangeRead]
+}
+
+pub fn FileHeld::new() -> FileHeld {
+  FileHeld::{ stopped: false, reads: [] }
+}
+
+/// Every read of it let go (only the last reader of a range stops its request), none asked after.
+pub fn FileHeld::stop(self : FileHeld) -> Unit {
+  self.stopped = true
+  for i in 0..<self.reads.length() {
+    self.reads[i].cancel()
+  }
+  self.reads.clear()
+}
+
+/// `read` asked, unless what holds it was stopped (then nothing is asked, and it is never answered).
+fn file_held_read(held : Option[FileHeld], read : () -> RangeRead) -> RangeRead {
+  match held {
+    None => read()
+    Some(h) =>
+    if h.stopped {
+      RangeRead::{ done: true, leave: fn() -> Unit { () } }
+    } else {
+      let r = read()
+      if !r.done {
+        h.reads.push(r)
+      }
+      r
+    }
+  }
+}
+
+/// A part read with `keep` (`calls.ts` `keptFirst`): from `offset`, `length` bytes of a file `size` long, each stretch
+/// kept here (`look`) taken from here, and only each stretch between them not kept (to `next(at, end)`) asked of the
+/// station (`read(at, length, before, take, said, k)`: `before` bytes of the part had already, its bytes to `take` as
+/// they come, what the station says it is to `said`). The part goes on in its order, kept and fetched alike, to `sink`
+/// (none in the answer then), else counted to `heard`. What comes is kept (`keep`, where the station says it is the
+/// file kept: before the next stretch is looked at for the core's own `quiet` read, beside it otherwise) as each read
+/// ends and as it stops short: what came is not read again. The station saying the file is another than the one kept
+/// (`same` not so), what was kept is not put beside what it brings: the part read again whole from the station, or
+/// (bytes of it handed to `sink` already) not had. A read not answered (`mesh`, `timeout`, and this core's `host`: the
+/// transport's own failure) goes on from what came of it, twice at most.
+fn ClientCore::kept_first_k(
+  self : ClientCore,
+  offset : Int64,
+  length : Int64,
+  quiet : Bool,
+  size : Int64,
+  look : (Int64, Int64, (Option[KeptBytes]) -> Unit) -> Unit,
+  next : (Int64, Int64) -> Int64,
+  read : (Int64, Int64, Int64, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead,
+  keep : (PartHead, Int64, Bytes, () -> Unit) -> Unit,
+  same : (PartHead) -> Bool,
+  k : (Result[KeptFirstGot, FileFail]) -> Unit,
+  heard : Option[(Int64) -> Unit] = None,
+  sink : Option[(Bytes) -> Unit] = None,
+) -> Unit {
+  let _ = self
+  let cap = if offset + length < size { offset + length } else { size }
+  let end = if offset > cap { offset } else { cap }
+  let out : Array[Bytes] = []
+  let type_ : Array[String] = []
+  let got : Array[PartGot] = []
+  let from_here : Array[Bool] = [false]
+  let retries : Array[Int] = [0]
+  let answered = fn(t : String) -> Unit {
+    k(Ok(KeptFirstGot::{
+      type_: t,
+      bytes: if sink.is_some() { Bytes::new(0) } else { join_pieces(out) },
+      got: if got.length() > 0 { Some(got[got.length() - 1]) } else { None },
+    }))
+  }
+  let changed = fn() -> Unit {
+    k(Err(FileFail::{ error: protocol::CoreError::{ code: "changed", message: i18n_file_unreadable(self.lang) }, status: 0 }))
+  }
+  self.kept_first_step(KeptFirst::{ offset, length, quiet, end, look, next, read, keep, same, k, heard, sink, out, type_, got, from_here, retries, answered, changed }, offset)
+}
+
+/// What `kept_first_k` carries from one stretch to the next.
+struct KeptFirst {
+  offset : Int64
+  length : Int64
+  quiet : Bool
+  end : Int64
+  look : (Int64, Int64, (Option[KeptBytes]) -> Unit) -> Unit
+  next : (Int64, Int64) -> Int64
+  read : (Int64, Int64, Int64, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead
+  keep : (PartHead, Int64, Bytes, () -> Unit) -> Unit
+  same : (PartHead) -> Bool
+  k : (Result[KeptFirstGot, FileFail]) -> Unit
+  heard : Option[(Int64) -> Unit]
+  sink : Option[(Bytes) -> Unit]
+  out : Array[Bytes]
+  type_ : Array[String]
+  got : Array[PartGot]
+  from_here : Array[Bool]
+  retries : Array[Int]
+  answered : (String) -> Unit
+  changed : () -> Unit
+}
+
+/// `kept_first_k`'s stretch from `at`: taken from here where kept, else asked of the station, a call of its own each
+/// (never a closure kept where it reads itself back, which would keep the read and all it reached).
+fn ClientCore::kept_first_step(self : ClientCore, kf : KeptFirst, at : Int64) -> Unit {
+  let offset = kf.offset
+  let length = kf.length
+  let quiet = kf.quiet
+  let end = kf.end
+  let look = kf.look
+  let next = kf.next
+  let read = kf.read
+  let keep = kf.keep
+  let same = kf.same
+  let k = kf.k
+  let heard = kf.heard
+  let sink = kf.sink
+  let out = kf.out
+  let type_ = kf.type_
+  let got = kf.got
+  let from_here = kf.from_here
+  let retries = kf.retries
+  let answered = kf.answered
+  let changed = kf.changed
+  if at >= end {
+    answered(if type_.length() > 0 { type_[0] } else { "" })
+    return
+  }
+  look(at, end - at, fn(here : Option[KeptBytes]) -> Unit {
+    match here {
+      Some(h) => if h.bytes.length() > 0 {
+        from_here[0] = true
+        if type_.length() == 0 {
+          type_.push(h.type_)
+        }
+        // (handed to `sink` as it is: nothing of it held for the answer)
+        if sink.is_none() {
+          out.push(h.bytes)
+        }
+        let past = at + h.bytes.length().to_int64()
+        match sink {
+          Some(f) => f(h.bytes)
+          None => ()
+        }
+        match heard {
+          Some(f) => f(past - offset)
+          None => ()
+        }
+        self.kept_first_step(kf, past)
+        return
+      }
+      None => ()
+    }
+    let n = next(at, end)
+    let to = if n > at + 1L { n } else { at + 1L }
+    // (the last stretch asked as the part asks, to its end: a station's file longer than said is read as it is)
+    let ask = if to == end { offset + length - at } else { to - at }
+    let pieces : Array[Bytes] = []
+    let head : Array[PartHead] = []
+    let sent : Array[Int64] = [0L]
+    let _ = read(at, ask, at - offset, fn(piece : Bytes) -> Unit {
+      sent[0] = sent[0] + piece.length().to_int64()
+      pieces.push(piece)
+      if sink.is_none() {
+        out.push(piece)
+      }
+      match sink {
+        Some(f) => f(piece)
+        None => ()
+      }
+    }, fn(h : PartHead) -> Unit {
+      if head.length() == 0 {
+        head.push(h)
+      }
+    }, fn(res : Result[PartGot, FileFail]) -> Unit {
+      let said : Option[PartHead] = match res {
+        Ok(a) => Some(a.head)
+        Err(_) => if head.length() > 0 { Some(head[0]) } else { None }
+      }
+      let came = join_pieces(pieces)
+      // (what came is kept as the read ends, cut short or not)
+      let kept_then = fn(go_on : () -> Unit) -> Unit {
+        match said {
+          Some(h) => if came.length() > 0 {
+            if quiet {
+              // (the core's own read has it kept before it ends: what it looks at next is past it)
+              keep(h, at, came, go_on)
+            } else {
+              keep(h, at, came, fn() -> Unit { () })
+              go_on()
+            }
+            return
+          }
+          None => ()
+        }
+        go_on()
+      }
+      match res {
+        Err(f) =>
+        kept_then(fn() -> Unit {
+          let code = f.error.code
+          let head_same = match said {
+            Some(h) => same(h)
+            None => true
+          }
+          if (code == "mesh" || code == "timeout" || code == "host") && head_same && retries[0] < 2 {
+            retries[0] = retries[0] + 1
+            match said {
+              Some(h) => if type_.length() == 0 {
+                type_.push(h.type_)
+              }
+              None => ()
+            }
+            self.kept_first_step(kf, at + sent[0])
+            return
+          }
+          k(Err(f))
+        })
+        Ok(answer) =>
+        kept_then(fn() -> Unit {
+          if got.length() > 0 {
+            got[0] = answer
+          } else {
+            got.push(answer)
+          }
+          if !same(answer.head) {
+            // another file than the one kept: none of what was kept goes with it
+            if from_here[0] && sink.is_some() {
+              changed()
+              return
+            }
+            if from_here[0] || at > offset {
+              let whole : Array[Bytes] = []
+              let _ = read(offset, length, 0L, fn(piece : Bytes) -> Unit { whole.push(piece) }, fn(_ : PartHead) -> Unit { () }, fn(again : Result[PartGot, FileFail]) -> Unit {
+                match again {
+                  Err(f) => k(Err(f))
+                  Ok(a) => k(Ok(KeptFirstGot::{ type_: a.head.type_, bytes: join_pieces(whole), got: Some(a) }))
+                }
+              })
+              return
+            }
+            answered(answer.head.type_)
+            return
+          }
+          type_.clear()
+          type_.push(answer.head.type_)
+          let n_came = sent[0]
+          // (the station's file ends here: nothing past it to ask)
+          if n_came == 0L || at + n_came >= answer.head.total {
+            answered(answer.head.type_)
+            return
+          }
+          self.kept_first_step(kf, at + n_came)
+        })
+      }
+    })
+  })
+}

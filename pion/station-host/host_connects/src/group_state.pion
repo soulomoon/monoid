@@ -1,0 +1,744 @@
+import "base_codec"
+import "connects_proto"
+import "crypto"
+import "group_proto"
+import "host_runtime"
+import "http"
+
+// Real-time Group iroh `im/2` Worker: handshake, control-stream ping/stale detection,
+// `/events` SSE + `/sync` catch-up, signed `POST /events`, cards (`decision.ask`/`decision.resolve`),
+// edits (`msg.edit`), `O_NOFOLLOW` file upload/download off the SSE loop, and config hot-reload.
+
+struct GroupHlc {
+  mut ms : Int64
+  mut n : Int64
+}
+
+fn GroupHlc::new() -> GroupHlc { GroupHlc::{ ms: 0L, n: 0L } }
+
+fn GroupHlc::next(self : GroupHlc, wall : Int64) -> (Int64, Int64) {
+  if wall > self.ms {
+    self.ms = wall
+    self.n = 0L
+  } else {
+    self.n = self.n + 1L
+  }
+  (self.ms, self.n)
+}
+
+fn GroupHlc::saw(self : GroupHlc, ms : Int64, n : Int64) -> Unit {
+  if ms > self.ms || (ms == self.ms && n > self.n) {
+    self.ms = ms
+    self.n = n
+  }
+}
+
+struct GroupSpace {
+  id : String
+  kind : String
+  name : String
+  members : Array[String]
+}
+
+struct GroupTopic {
+  mut title : String
+  branched_from : String
+}
+
+struct GroupSaid {
+  id : String
+  space : String
+  topic : String
+  aseq : Int64
+  author : String
+  mut text : String
+  files_json : String
+  reply_to : String
+  mut deleted : Bool
+}
+
+struct GroupAsked {
+  ts : String
+  id : String
+  options : Array[String]
+}
+
+struct GroupWorkerState {
+  connect_id : String
+  server : String
+  key_hex : String
+  eff_ws : String
+  bind_runtime : String
+  bind_profile : String
+  seed : Bytes
+  device_id : String
+  mut bot_user_id : String
+  mut bot_name : String
+  mut joined : Bool
+  hlc : GroupHlc
+  threads : GroupThreadsStore
+  space_rows : Map[String, GroupSpace]
+  topics : Map[String, GroupTopic]
+  cursors : Map[String, Int64]
+  floors : Map[String, Int64]
+  provisional : Map[String, Bool]
+  whole : Map[String, Bool]
+  tails : Map[String, Array[GroupSaid]]
+  by_id : Map[String, GroupSaid]
+  by_aseq : Map[String, GroupSaid]
+  cut : Map[String, Bool]
+  members : Map[String, String]
+  asks : Map[String, (String, String)]
+  asked : Map[String, GroupAsked]
+  closed_ids : Array[String]
+}
+
+fn GroupWorkerState::new(data : String, cfg : LiveConnectConfig, eff_ws : String, seed : Bytes, device_id : String, threads_lock : Mutex[Int]) -> GroupWorkerState {
+  GroupWorkerState::{
+    connect_id: cfg.id,
+    server: cfg.group_server,
+    key_hex: cfg.group_key,
+    eff_ws: eff_ws,
+    bind_runtime: cfg.bind_runtime,
+    bind_profile: cfg.bind_profile,
+    seed: seed,
+    device_id: device_id,
+    bot_user_id: cfg.group_member_id,
+    bot_name: if cfg.group_name != "" { cfg.group_name } else { cfg.group_bot_name },
+    joined: cfg.group_code == "" && (cfg.group_member_id != "" || cfg.group_bound != ""),
+    hlc: GroupHlc::new(),
+    threads: GroupThreadsStore::load(data + "/group-threads.json", lock=Some(threads_lock)),
+    space_rows: Map::new(),
+    topics: Map::new(),
+    cursors: Map::new(),
+    floors: Map::new(),
+    provisional: Map::new(),
+    whole: Map::new(),
+    tails: Map::new(),
+    by_id: Map::new(),
+    by_aseq: Map::new(),
+    cut: Map::new(),
+    members: Map::new(),
+    asks: Map::new(),
+    asked: Map::new(),
+    closed_ids: [],
+  }
+}
+
+fn GroupWorkerState::cursor(self : GroupWorkerState, space : String) -> Int64 {
+  match self.cursors.get(space) {
+    Some(c) => c
+    None => match self.threads.space(self.connect_id, space) { Some(s) => s.aseq; None => 0L }
+  }
+}
+
+fn GroupWorkerState::is_closed_decision(self : GroupWorkerState, id : String) -> Bool {
+  self.closed_ids.contains(id)
+}
+
+fn GroupWorkerState::close_decision(self : GroupWorkerState, id : String) -> Unit {
+  let _ = self.asks.remove(id)
+  if !self.closed_ids.contains(id) {
+    self.closed_ids.push(id)
+    if self.closed_ids.length() > 256 {
+      let trimmed : Array[String] = []
+      for i in 1..<self.closed_ids.length() { trimmed.push(self.closed_ids[i]) }
+      self.closed_ids.clear()
+      for x in trimmed { self.closed_ids.push(x) }
+    }
+  }
+}
+
+fn GroupWorkerState::heard_member(self : GroupWorkerState, m : base_codec::Json) -> Unit {
+  let id = j_str(m, "id")
+  let name = j_str(m, "name")
+  if id != "" && name != "" { self.members.set(id, name) }
+}
+
+fn GroupWorkerState::heard_space(self : GroupWorkerState, j : base_codec::Json) -> Option[GroupSpace] {
+  let id = j_str(j, "id")
+  if id == "" { return None }
+  let kind = if j_str(j, "kind") == "direct" { "direct" } else { "space" }
+  let name = j_str(j, "name")
+  let members : Array[String] = []
+  match base_codec::json_get(j, "members") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => members.push(s); _ => () } } }
+    _ => ()
+  }
+  let sp = GroupSpace::{ id: id, kind: kind, name: name, members: members }
+  self.space_rows.set(id, sp)
+  Some(sp)
+}
+
+fn GroupWorkerState::left_space(self : GroupWorkerState, space : String) -> Unit {
+  let _ = self.space_rows.remove(space)
+  let _ = self.cursors.remove(space)
+  let _ = self.floors.remove(space)
+  let _ = self.provisional.remove(space)
+  let _ = self.whole.remove(space)
+  let prefix = space + "/"
+  for k in self.tails.keys() {
+    if k != space && !k.starts_with(prefix) { continue }
+    match self.tails.get(k) {
+      Some(xs) => {
+        for m in xs {
+          let _ = self.by_id.remove(m.id)
+          let _ = self.by_aseq.remove(space + "#" + m.aseq.to_string())
+        }
+      }
+      None => ()
+    }
+    let _ = self.tails.remove(k)
+    let _ = self.cut.remove(k)
+  }
+  for k in self.topics.keys() {
+    if k.starts_with(prefix) { let _ = self.topics.remove(k) }
+  }
+  self.threads.forget(self.connect_id, space)
+}
+
+fn parse_stamped(j : base_codec::Json) -> Option[(String, group_proto::GroupEventFrame, Int64)] {
+  let ev_json = match base_codec::json_get(j, "event") { Some(v) => v; None => return None }
+  let claimed_id = j_str(j, "id")
+  let aseq = match base_codec::json_get(j, "aseq") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  if aseq < 1L || claimed_id == "" { return None }
+  let frame = match group_proto::GroupEventFrame::from_json(base_codec::json_stringify(ev_json)) {
+    Ok(f) => f
+    Err(_) => return None
+  }
+  let computed = match verify_group_event(frame) { Ok(id) => id; Err(_) => return None }
+  if computed != claimed_id { return None }
+  Some((computed, frame, aseq))
+}
+
+fn GroupWorkerState::fold(self : GroupWorkerState, ev_id : String, e : group_proto::GroupEventFrame, aseq : Int64) -> Bool {
+  if e.device == self.device_id {
+    self.threads.said(self.connect_id, e.space, e.dseq, ev_id)
+  }
+  let b = e.body
+  if e.kind == "space.create" {
+    if self.space_rows.get(e.space).is_none() {
+      let members : Array[String] = []
+      match base_codec::json_get(b, "members") {
+        Some(Arr(xs)) => { for x in xs { match x { Str(s) => members.push(s); _ => () } } }
+        _ => ()
+      }
+      let kind = if e.space.starts_with("d_") { "direct" } else { "space" }
+      self.space_rows.set(e.space, GroupSpace::{ id: e.space, kind: kind, name: j_str(b, "name"), members: members })
+    }
+    return false
+  }
+  if e.kind == "space.members" {
+    match self.space_rows.get(e.space) {
+      Some(had) => {
+        let gone : Map[String, Bool] = Map::new()
+        match base_codec::json_get(b, "remove") {
+          Some(Arr(xs)) => { for x in xs { match x { Str(s) => gone.set(s, true); _ => () } } }
+          _ => ()
+        }
+        if j_bool(b, "leave", false) { gone.set(e.author, true) }
+        let next_m : Array[String] = []
+        for m in had.members { if gone.get(m).is_none() && !next_m.contains(m) { next_m.push(m) } }
+        match base_codec::json_get(b, "add") {
+          Some(Arr(xs)) => { for x in xs { match x { Str(s) if gone.get(s).is_none() && !next_m.contains(s) => next_m.push(s); _ => () } } }
+          _ => ()
+        }
+        let nname = match base_codec::json_get(b, "name") { Some(Str(s)) => s; _ => had.name }
+        self.space_rows.set(e.space, GroupSpace::{ id: had.id, kind: had.kind, name: nname, members: next_m })
+      }
+      None => ()
+    }
+    return false
+  }
+  if e.kind == "topic.open" {
+    let tid = j_str(b, "topic")
+    if tid != "" {
+      self.topics.set(e.space + "/" + tid, GroupTopic::{ title: j_str(b, "title"), branched_from: j_str(b, "branched_from") })
+    }
+    return false
+  }
+  if e.kind == "topic.patch" {
+    let tid = j_str(b, "topic")
+    match self.topics.get(e.space + "/" + tid) {
+      Some(t) => match base_codec::json_get(b, "title") { Some(Str(s)) => { t.title = s }; _ => () }
+      None => ()
+    }
+    return false
+  }
+  if e.kind == "msg.post" || e.kind == "decision.ask" {
+    let m = GroupSaid::{
+      id: ev_id,
+      space: e.space,
+      topic: e.topic,
+      aseq: aseq,
+      author: e.author,
+      text: j_str(b, "text"),
+      files_json: inbound_files_json(e.space, b),
+      reply_to: j_str(b, "reply_to"),
+      deleted: false,
+    }
+    let skey = group_stream_key(e.space, e.topic)
+    let tail = match self.tails.get(skey) { Some(xs) => xs; None => { let xs : Array[GroupSaid] = []; self.tails.set(skey, xs); xs } }
+    tail.push(m)
+    if tail.length() > GROUP_TAIL_MOST {
+      let gone = tail[0]
+      let rest : Array[GroupSaid] = []
+      for i in 1..<tail.length() { rest.push(tail[i]) }
+      self.tails.set(skey, rest)
+      let _ = self.by_id.remove(gone.id)
+      let _ = self.by_aseq.remove(gone.space + "#" + gone.aseq.to_string())
+      self.cut.set(skey, true)
+    }
+    self.by_id.set(m.id, m)
+    self.by_aseq.set(e.space + "#" + aseq.to_string(), m)
+    return true
+  }
+  if e.kind == "msg.edit" {
+    match self.by_id.get(j_str(b, "target")) {
+      Some(m) if m.author == e.author && !m.deleted => { m.text = j_str(b, "text") }
+      _ => ()
+    }
+    return false
+  }
+  if e.kind == "msg.unsend" {
+    match self.by_id.get(j_str(b, "target")) {
+      Some(m) if m.author == e.author => { m.deleted = true; m.text = "" }
+      _ => ()
+    }
+    return false
+  }
+  false
+}
+
+fn GroupWorkerState::topic_about_bot(self : GroupWorkerState, space : String, topic : String) -> Bool {
+  if topic == GROUP_LOBBY { return false }
+  let t = match self.topics.get(space + "/" + topic) { Some(v) => v; None => return false }
+  if group_mentions(t.title, self.bot_name) { return true }
+  if t.branched_from == "" { return false }
+  match self.by_id.get(t.branched_from) {
+    Some(from) => from.author == self.bot_user_id || group_mentions(from.text, self.bot_name)
+    None => false
+  }
+}
+
+fn GroupWorkerState::answered_card(self : GroupWorkerState, stream : String, words : String) -> String {
+  let waiting = match self.asked.get(stream) { Some(v) => v; None => return words }
+  let _ = self.asked.remove(stream)
+  self.close_decision(waiting.id)
+  let trimmed = words.trim()
+  if trimmed.length() >= 1 && trimmed.length() <= 2 {
+    match base_codec::parse_int64_str(trimmed) {
+      Some(n) if n >= 1L && n.to_int() <= waiting.options.length() => return waiting.options[n.to_int() - 1]
+      _ => ()
+    }
+  }
+  words
+}
+
+fn inbound_files_json(space : String, body : base_codec::Json) -> String {
+  let out : Array[base_codec::Json] = []
+  match base_codec::json_get(body, "files") {
+    Some(Arr(xs)) => {
+      for f in xs {
+        let sha = j_str(f, "sha256")
+        if sha.length() != 64 { continue }
+        let name = j_str(f, "name")
+        let sz = whole_i64(f, "size")
+        let w = whole_i64(f, "width")
+        let h = whole_i64(f, "height")
+        let ffields : Array[(String, base_codec::Json)] = [
+          ("id", base_codec::json_str(sha)),
+          ("name", base_codec::json_str(if name != "" { name } else { sha })),
+          ("size", base_codec::json_int64(sz)),
+          ("url", base_codec::json_str(space + "/" + sha)),
+        ]
+        if w > 0L && h > 0L {
+          ffields.push(("width", base_codec::json_int64(w)))
+          ffields.push(("height", base_codec::json_int64(h)))
+        }
+        out.push(base_codec::json_obj(ffields))
+      }
+    }
+    _ => ()
+  }
+  if out.length() == 0 { "" } else { base_codec::json_stringify(base_codec::json_arr(out)) }
+}
+
+fn GroupWorkerState::to_hub(self : GroupWorkerState, bridge : GroupBridge, e : group_proto::GroupEventFrame, aseq : Int64) -> Result[Unit, String] {
+  if e.author == self.bot_user_id { return Ok(()) }
+  let stream = group_stream_key(e.space, e.topic)
+  let ts = aseq.to_string()
+  if e.kind == "msg.post" || e.kind == "decision.ask" {
+    let words = j_str(e.body, "text")
+    let sp_kind = match self.space_rows.get(e.space) { Some(s) => s.kind; None => "space" }
+    let m_opt = self.by_aseq.get(e.space + "#" + ts)
+    let replied = match m_opt {
+      Some(m) if m.reply_to != "" => self.by_id.get(m.reply_to)
+      _ => None
+    }
+    let tail_len = match self.tails.get(stream) { Some(xs) => xs.length(); None => 0 }
+    let first_of_topic = e.topic != GROUP_LOBBY && tail_len <= 1 && self.cut.get(stream).is_none()
+    let replied_to_bot = match replied { Some(r) => r.author == self.bot_user_id; None => false }
+    let addressed = sp_kind == "direct" ||
+    group_mentions(words, self.bot_name) ||
+    replied_to_bot ||
+    (first_of_topic && self.topic_about_bot(e.space, e.topic))
+    let own_files_j = inbound_files_json(e.space, e.body)
+    let raw_parent : Option[GroupSaid] = match replied {
+      Some(r) => Some(r)
+      None => if first_of_topic {
+        match self.topics.get(e.space + "/" + e.topic) {
+          Some(t) if t.branched_from != "" => self.by_id.get(t.branched_from)
+          _ => None
+        }
+      } else {
+        None
+      }
+    }
+    let quoted_ts = match replied {
+      Some(r) => r.aseq.to_string()
+      None => match raw_parent { Some(o) => o.aseq.to_string(); None => "" }
+    }
+    // P1-4: include parent text & attachments for any non-deleted, non-bot quoted/branched parent
+    // (including same-topic replies to messages sent before the session existed); group_live.pion
+    // only prepends them when the quoted ts is absent from the thread's SQLite entries (hub.ts:1857, surface.ts:1037).
+    let (quoted_text, quoted_files_j) = match raw_parent {
+      Some(p) if !p.deleted && p.author != self.bot_user_id => (p.text, p.files_json)
+      _ => ("", "")
+    }
+    let answered = self.answered_card(stream, words)
+    let _ = bridge.call_rpc(
+      self.connect_id,
+      GroupRpcKind::InboundMessage(
+        self.eff_ws,
+        self.server,
+        self.key_hex,
+        e.space,
+        e.topic,
+        ts,
+        e.author,
+        answered,
+        addressed,
+        own_files_j,
+        quoted_ts,
+        quoted_text,
+        quoted_files_j,
+        self.bind_runtime,
+        self.bind_profile,
+      ),
+    )?
+    return Ok(())
+  }
+  if e.kind == "msg.edit" {
+    let target = j_str(e.body, "target")
+    match self.by_id.get(target) {
+      Some(m) if m.author == e.author && !m.deleted => {
+        let _ = bridge.call_rpc(
+          self.connect_id,
+          GroupRpcKind::InboundEdited(self.eff_ws, self.server, self.key_hex, e.space, e.topic, m.aseq.to_string(), j_str(e.body, "text")),
+        )?
+      }
+      _ => ()
+    }
+    return Ok(())
+  }
+  if e.kind == "decision.resolve" {
+    let target = j_str(e.body, "target")
+    let asked_opt = self.asks.get(target)
+    let known_opt = self.by_id.get(target)
+    if self.is_closed_decision(target) { return Ok(()) }
+    match (asked_opt, known_opt) {
+      (None, Some(k)) if k.author != self.bot_user_id => return Ok(())
+      _ => ()
+    }
+    let _ = self.asks.remove(target)
+    match asked_opt {
+      Some((st_key, _)) => match self.asked.get(st_key) { Some(w) if w.id == target => { let _ = self.asked.remove(st_key) }; _ => () }
+      None => ()
+    }
+    let sp_kind = match self.space_rows.get(e.space) { Some(s) => s.kind; None => "space" }
+    let addressed = asked_opt.is_some() || known_opt.is_some() || sp_kind == "direct"
+    let _ = bridge.call_rpc(
+      self.connect_id,
+      GroupRpcKind::InboundMessage(
+        self.eff_ws,
+        self.server,
+        self.key_hex,
+        e.space,
+        e.topic,
+        ts,
+        e.author,
+        j_str(e.body, "choice"),
+        addressed,
+        "",
+        "",
+        "",
+        "",
+        self.bind_runtime,
+        self.bind_profile,
+      ),
+    )?
+  }
+  Ok(())
+}
+
+fn GroupWorkerState::heard(self : GroupWorkerState, link : GroupLink, bridge : GroupBridge, j : base_codec::Json, streamed : Bool) -> Result[Unit, String] {
+  let aseq = whole_i64(j, "aseq")
+  let space = match base_codec::json_get(j, "event") { Some(ev) => j_str(ev, "space"); None => "" }
+  if aseq < 1L || space == "" { return Ok(()) }
+  let at = self.cursor(space)
+  if aseq <= at {
+    match self.floors.get(space) {
+      Some(fl) if streamed && self.provisional.get(space).is_some() && aseq <= fl => {
+        match parse_stamped(j) {
+          Some((_, e, a)) => self.to_hub(bridge, e, a)?
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    return Ok(())
+  }
+  if aseq > at + 1L {
+    if streamed { self.sync(link, bridge, false)? }
+    return Ok(())
+  }
+  let (ev_id, e, a) = match parse_stamped(j) {
+    Some(v) => v
+    None => {
+      self.cursors.set(space, aseq)
+      self.threads.took(self.connect_id, space, aseq)
+      return Ok(())
+    }
+  }
+  if e.hlc.length() >= 2 { self.hlc.saw(e.hlc[0], e.hlc[1]) }
+  let is_msg = self.fold(ev_id, e, a)
+  let floor = self.floors.get(space).unwrap_or(0L)
+  // P1-8: only advance cursor and persisted aseq after inbound delivery succeeds or is explicitly ignored.
+  if a > floor { self.to_hub(bridge, e, a)? }
+  self.cursors.set(space, aseq)
+  self.threads.took(self.connect_id, space, a, stream=if is_msg { Some(group_stream_key(space, e.topic)) } else { None })
+  Ok(())
+}
+
+fn GroupWorkerState::sync(self : GroupWorkerState, link : GroupLink, bridge : GroupBridge, first : Bool) -> Result[Unit, String] {
+  while true {
+    let since_fields : Array[(String, base_codec::Json)] = []
+    let seen : Map[String, Bool] = Map::new()
+    for id in self.threads.spaces_keys(self.connect_id) {
+      seen.set(id, true)
+      since_fields.push((id, base_codec::json_int64(self.cursor(id))))
+    }
+    for id in self.cursors.keys() {
+      if seen.get(id).is_none() {
+        since_fields.push((id, base_codec::json_int64(self.cursor(id))))
+      }
+    }
+    let ans = link.ask_json("POST", "/sync", Some(base_codec::json_obj([("since", base_codec::json_obj(since_fields))])))?
+    if ans.status != 200 { return Err("sync returned " + ans.status.to_string()) }
+    let said = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+    match base_codec::json_get(said, "left") {
+      Some(Arr(xs)) => { for x in xs { match x { Str(id) => self.left_space(id); _ => () } } }
+      _ => ()
+    }
+    match base_codec::json_get(said, "spaces") {
+      Some(Arr(xs)) => {
+        for sj in xs {
+          match self.heard_space(sj) {
+            Some(sp) if self.threads.space(self.connect_id, sp.id).is_none() && self.floors.get(sp.id).is_none() => {
+              let fl = whole_i64(sj, "last_aseq")
+              self.floors.set(sp.id, fl)
+              if first { self.provisional.set(sp.id, true) }
+              self.whole.set(sp.id, true)
+              self.cursors.set(sp.id, 0L)
+              self.threads.took(self.connect_id, sp.id, fl)
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(said, "dseq") {
+      Some(Obj(ds)) => {
+        for kv in ds {
+          match kv.1 { Num(d, _) if d >= 0.0 => self.threads.said(self.connect_id, kv.0, d.to_int64(), ""); _ => () }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(said, "events") {
+      Some(Arr(evs)) => { for ej in evs { self.heard(link, bridge, ej, false)? } }
+      _ => ()
+    }
+    if !j_bool(said, "more", false) { return Ok(()) }
+  }
+  Ok(())
+}
+
+fn GroupWorkerState::take_sse(self : GroupWorkerState, link : GroupLink, bridge : GroupBridge, ev : String, data : String) -> Result[Unit, String] {
+  let told = match base_codec::json_parse(data) { Ok(j) => j; Err(_) => return Ok(()) }
+  if ev == "event" {
+    match base_codec::json_get(told, "stamped") {
+      Some(st) => self.heard(link, bridge, st, true)?
+      None => ()
+    }
+  } else if ev == "space" {
+    match self.heard_space(told) {
+      Some(sp) if self.threads.space(self.connect_id, sp.id).is_none() && self.floors.get(sp.id).is_none() => {
+        let fl = whole_i64(told, "last_aseq")
+        self.floors.set(sp.id, fl)
+        self.whole.set(sp.id, true)
+        self.cursors.set(sp.id, 0L)
+        self.threads.took(self.connect_id, sp.id, fl)
+        self.sync(link, bridge, false)?
+      }
+      _ => ()
+    }
+  } else if ev == "left" {
+    let sp = j_str(told, "space")
+    if sp != "" { self.left_space(sp) }
+  } else if ev == "member" {
+    self.heard_member(told)
+  } else if ev == "stop" {
+    let sp = j_str(told, "space")
+    if self.space_rows.get(sp).is_none() { return Ok(()) }
+    let target = j_str(told, "target")
+    if target != "" && target != self.bot_user_id { return Ok(()) }
+    let raw_topic = j_str(told, "topic")
+    let topic = if raw_topic != "" { raw_topic } else { GROUP_LOBBY }
+    let mts = j_str(told, "message_ts")
+    let _ = bridge.call_rpc(self.connect_id, GroupRpcKind::InboundStop(self.eff_ws, self.server, self.key_hex, sp, topic, mts))
+  }
+  Ok(())
+}
+
+// ── Saying & Cards ──
+
+enum GroupSayResult {
+  Taken(String, Int64)
+  Refused(String)
+}
+
+fn GroupWorkerState::say(
+  self : GroupWorkerState,
+  w : World,
+  link : GroupLink,
+  bridge : GroupBridge,
+  space : String,
+  topic : String,
+  kind : String,
+  body : base_codec::Json,
+  deadline_ms : Int64 = 0L,
+  cancelled : Option[AtomicInt] = None,
+) -> Result[GroupSayResult, String] {
+  for again in 0..<2 {
+    match cancelled {
+      Some(c) if group_op_expired(deadline_ms, c) => return Err("group post cancelled/timed out")
+      _ => ()
+    }
+    let (prev_dseq, prev_id) = match self.threads.space(self.connect_id, space) {
+      Some(k) => (k.dseq, k.prev)
+      None => (0L, "")
+    }
+    let (h0, h1) = self.hlc.next(clock_now_ms(w))
+    let frame = sign_group_event(self.seed, group_proto::GroupEventFrame::{
+      v: 2,
+      space: space,
+      author: self.bot_user_id,
+      device: self.device_id,
+      dseq: prev_dseq + 1L,
+      hlc: [h0, h1],
+      prev: prev_id,
+      topic: topic,
+      kind: kind,
+      enc: 0,
+      body: body,
+      sig: None,
+    })?
+    let ev_id = group_event_id(frame)
+    self.threads.said(self.connect_id, space, frame.dseq, ev_id)
+    let ev_raw = "{\"events\":[" + frame.to_json() + "]}"
+    let ans = link.ask_bytes("POST", "/events", Some(ev_raw.to_bytes()), "application/json")?
+    if ans.status != 200 {
+      return Err("the anchor did not take the message (" + ans.status.to_string() + ")")
+    }
+    let parsed = match base_codec::json_parse(ans.body.to_string()) { Ok(j) => j; Err(e) => return Err(e) }
+    let r = match base_codec::json_get(parsed, "results") {
+      Some(Arr(xs)) if xs.length() > 0 => xs[0]
+      _ => base_codec::json_null()
+    }
+    match base_codec::json_get(r, "aseq") {
+      Some(Num(d, _)) => return Ok(GroupSayResult::Taken(ev_id, d.to_int64()))
+      _ => ()
+    }
+    let why = j_str(r, "why")
+    if why == "dseq" && again == 0 {
+      self.sync(link, bridge, false)?
+      continue
+    }
+    return Ok(GroupSayResult::Refused(if why != "" { why } else { "refused" }))
+  }
+  Ok(GroupSayResult::Refused("refused"))
+}
+
+// ── SSE Line Parser (exact match for `SseLines` in `station/src/group/link.ts:222-250`) ──
+
+pub struct GroupSseParser {
+  mut carry : String
+}
+
+pub fn GroupSseParser::new() -> GroupSseParser {
+  GroupSseParser::{ carry: "" }
+}
+
+pub fn GroupSseParser::feed(self : GroupSseParser, chunk : String) -> Array[(String, String)] {
+  self.carry = self.carry + chunk
+  let out : Array[(String, String)] = []
+  while true {
+    let end = self.carry.index_of("\n\n")
+    if end < 0 { break }
+    let block = self.carry.slice(0, end)
+    self.carry = self.carry.slice(end + 2, self.carry.length())
+    let mut ev = ""
+    let data_lines : Array[String] = []
+    for line in block.split("\n") {
+      if line.starts_with(":") { continue }
+      let at = line.index_of(":")
+      let (f, v) = if at < 0 {
+        (line, "")
+      } else {
+        let raw_v = line.slice(at + 1, line.length())
+        let trimmed_v = if raw_v.starts_with(" ") { raw_v.slice(1, raw_v.length()) } else { raw_v }
+        (line.slice(0, at), trimmed_v)
+      }
+      if f == "event" { ev = v }
+      else if f == "data" { data_lines.push(v) }
+    }
+    if ev == "" && data_lines.length() > 0 { ev = "message" }
+    if ev != "" {
+      out.push((ev, data_lines.join("\n")))
+    }
+  }
+  out
+}
+
+pub fn group_code_hash(code : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<code.length() {
+    let c = code.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 45 { continue }
+    let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+    sb.write_byte(up as Byte)
+  }
+  crypto::sha256_hex(sb.to_string().to_bytes())
+}
+
+pub fn group_device_of_key(key_hex : String) -> Option[String] {
+  if key_hex.length() != 64 { return None }
+  let seed = match decode_hex_bytes(key_hex) { Ok(b) if b.length() == 32 => b; _ => return None }
+  match crypto::ed25519_public_key(seed) {
+    Ok(pk) => Some(crypto::bytes_to_hex(pk))
+    Err(_) => None
+  }
+}

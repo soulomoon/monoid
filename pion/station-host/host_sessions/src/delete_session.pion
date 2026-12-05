@@ -1,0 +1,387 @@
+import "base_codec"
+import "builders_usage"
+import "crypto"
+import "host_connects"
+import "host_http"
+import "host_passwords"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// (Windows' real paths have `\` between their names, station_sys::realpath's both)
+fn del_within(path : String, root : String) -> Bool {
+  path == root || path.starts_with(root + "/") || (station_sys::os_name() == "win32" && path.starts_with(root + "\\"))
+}
+
+fn del_dirname(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && path.code_unit_at(end - 1) == 47 { end -= 1 }
+  let trimmed = path.slice(0, end)
+  let mut slash = -1
+  for i in 0..<trimmed.length() {
+    if trimmed.code_unit_at(i) == 47 { slash = i }
+  }
+  if slash <= 0 { "/" } else { trimmed.slice(0, slash) }
+}
+
+fn del_run_cmd(w : World, args : Array[String]) -> Bool {
+  match host_runtime::with_child(w, args, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
+    match proc::child_wait(w, child) {
+      Ok(Exited(0)) => Ok(())
+      _ => Err("command failed")
+    }
+  }) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+fn session_room_under_data(data : String, ws : String) -> Option[String] {
+  if ws == "" { return None }
+  let real_data = station_sys::realpath(data).unwrap_or(data)
+  let raw_sessions = data + "/sessions"
+  let real_sessions = station_sys::realpath(raw_sessions).unwrap_or(real_data + "/sessions")
+  let check_ws = station_sys::realpath(ws).unwrap_or(ws)
+  let base = if check_ws.starts_with(real_sessions + "/") {
+    real_sessions
+  } else if ws.starts_with(raw_sessions + "/") {
+    raw_sessions
+  } else {
+    return None
+  }
+  let target = if base == real_sessions { check_ws } else { ws }
+  let rel = target.slice(base.length() + 1, target.length())
+  let parts = rel.split("/")
+  if parts.length() < 2 || parts[0] == "" || parts[1] == "" { return None }
+  Some(base + "/" + parts[0] + "/" + parts[1])
+}
+
+fn remove_room_worktrees(w : World, data : String, room_paths : Array[String]) -> Unit {
+  let real_data = station_sys::realpath(data).unwrap_or(data)
+  let repos = real_data + "/repos"
+  if !fs_exists(w, repos) { return }
+  let queue = [repos]
+  let mut idx = 0
+  let mut visited = 0
+  while idx < queue.length() && visited < 4096 {
+    let dir = queue[idx]
+    idx += 1
+    for name in fs_list_dir(w, dir) {
+      if visited >= 4096 { break }
+      visited += 1
+      if name.starts_with(".") { continue }
+      let p = dir + "/" + name
+      let raw = station_sys::lstat_raw(p).unwrap_or("")
+      if !raw.starts_with("dir|") { continue }
+      let wts = p + "/.git/worktrees"
+      if fs_exists(w, wts) {
+        for wt_name in fs_list_dir(w, wts) {
+          let admin = wts + "/" + wt_name
+          if fs_exists(w, admin + "/locked") { continue }
+          let target = fs_read(w, admin + "/gitdir").unwrap_or("").trim()
+          if target == "" { continue }
+          let mut hit = false
+          for rp in room_paths {
+            if del_within(target, rp) { hit = true; break }
+          }
+          if hit {
+            let _ = host_upkeep::remove_tree_under_root(real_data, admin)
+          }
+        }
+      } else if !fs_exists(w, p + "/.git") {
+        queue.push(p)
+      }
+    }
+  }
+}
+
+fn transcript_used_elsewhere(db : sql_db::Db, runtime : String, id : String, except_key : String) -> Bool {
+  match db.first(
+    "SELECT 1 FROM sessions WHERE key<>?1 AND runtime_session_id=?2 AND (runtime=?3 OR original_runtime=?3) LIMIT 1",
+    [base_codec::json_str(except_key), base_codec::json_str(id), base_codec::json_str(runtime)],
+  ) {
+    Ok(Some(_)) => return true
+    _ => ()
+  }
+  match db.first(
+    "SELECT 1 FROM runtime_sessions WHERE session_key<>?1 AND id=?2 AND (runtime=?3 OR runtime IS NULL) LIMIT 1",
+    [base_codec::json_str(except_key), base_codec::json_str(id), base_codec::json_str(runtime)],
+  ) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn collect_session_sources(db : sql_db::Db, key : String, default_runtime : String, default_profile : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(rt : String, id : String, prof : String) -> Unit {
+    if rt == "" || id == "" { return }
+    let k = rt + "\n" + id
+    if !seen.contains(k) {
+      seen.set(k, true)
+      out.push((rt, id, prof))
+    }
+  }
+  match db.first("SELECT runtime, original_runtime, runtime_session_id, profile FROM sessions WHERE key=?", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      let id = text_column(r, "runtime_session_id")
+      let rt = text_column(r, "runtime")
+      let orig = text_column(r, "original_runtime")
+      let prof = text_column(r, "profile")
+      if id != "" {
+        add(if rt != "" { rt } else { default_runtime }, id, if prof != "" { prof } else { default_profile })
+        if orig != "" && orig != rt { add(orig, id, prof) }
+      }
+    }
+    _ => ()
+  }
+  match db.all("SELECT id, profile, runtime FROM runtime_sessions WHERE session_key=?", [base_codec::json_str(key)]) {
+    Ok(rows) => {
+      for r in rows {
+        let id = text_column(r, "id")
+        let rt = text_column(r, "runtime")
+        let prof = text_column(r, "profile")
+        add(if rt != "" { rt } else { default_runtime }, id, if prof != "" { prof } else { default_profile })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn profile_homes_in_data(w : World, data : String, real_data : String) -> Array[String] {
+  let out : Array[String] = []
+  let homes = real_data + "/homes"
+  if fs_exists(w, homes) {
+    for name in fs_list_dir(w, homes) {
+      if name.starts_with(".") { continue }
+      let hp = homes + "/" + name
+      match station_sys::realpath(hp) {
+        Some(rh) if del_within(rh, real_data) => out.push(rh)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+fn claude_project_dirs(w : World, real_data : String, places : Array[String]) -> Array[String] {
+  let dirs : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add_dir = fn(d : String) -> Unit {
+    if !seen.contains(d) && fs_exists(w, d) {
+      seen.set(d, true)
+      dirs.push(d)
+    }
+  }
+  let roots : Array[String] = [real_data + "/transcripts/claude"]
+  for h in profile_homes_in_data(w, real_data, real_data) {
+    roots.push(h + "/projects")
+  }
+  for place in places {
+    if place == "" { continue }
+    let slug = builders_usage::claude_project(place)
+    for root in roots { add_dir(root + "/" + slug) }
+    match station_sys::realpath(place) {
+      Some(rp) if rp != place => {
+        let rslug = builders_usage::claude_project(rp)
+        for root in roots { add_dir(root + "/" + rslug) }
+      }
+      _ => ()
+    }
+  }
+  dirs
+}
+
+fn remove_if_inside_data(w : World, path : String, real_data : String, is_dir : Bool) -> Unit {
+  let raw = match station_sys::lstat_raw(path) {
+    None => return
+    Some(s) => s
+  }
+  if raw.starts_with("symlink|") { return }
+  if is_dir && !raw.starts_with("dir|") { return }
+  if !is_dir && !raw.starts_with("file|") { return }
+  match station_sys::realpath(path) {
+    Some(rp) if del_within(rp, real_data) && rp != real_data => {
+      if is_dir {
+        let _ = host_upkeep::remove_tree_under_root(real_data, rp)
+      } else {
+        let _ = fs_remove(w, rp)
+      }
+    }
+    _ => ()
+  }
+}
+
+pub fn pack_session_history(w : World, data : String, key : String) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let res = fn() -> Result[Unit, String] {
+    let row = match db.first("SELECT runtime, profile, workspace, cwd FROM sessions WHERE key=?", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => r
+      Ok(None) => return Ok(())
+      Err(e) => return Err(e.message)
+    }
+    let real_data = station_sys::realpath(data).unwrap_or(data)
+    let rt = text_column(row, "runtime")
+    let prof = text_column(row, "profile")
+    let ws = text_column(row, "workspace")
+    let cwd = text_column(row, "cwd")
+    let places : Array[String] = []
+    if ws != "" { places.push(ws) }
+    if cwd != "" && cwd != ws { places.push(cwd) }
+    let sources = collect_session_sources(db, key, rt, prof)
+    for src in sources {
+      let (srt, sid, _) = src
+      if srt == "claude" {
+        for proj_dir in claude_project_dirs(w, real_data, places) {
+          let plain = proj_dir + "/" + sid + ".jsonl"
+          if fs_exists(w, plain) && !fs_exists(w, plain + ".zst") {
+            match station_sys::realpath(plain) {
+              Some(rp) if del_within(rp, real_data) => {
+                // (a transcript left unpacked keeps its chat from being marked cold, to be packed the next round, as
+                // Node's packHistory leaves it: never marked cold over a zstd that failed or is not there)
+                if !del_run_cmd(w, ["zstd", "-q", "-f", "--rm", "--", rp]) { return Err("transcript not packed: " + rp) }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+    Ok(())
+  }()
+  db.close()
+  res
+}
+
+fn delete_local_session(
+  w : World,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  key : String,
+  connects : Option[host_connects::ConnectsHandle],
+  passwords : Option[host_passwords::PasswordsService],
+  copies : Option[host_upkeep::CopiesHandle],
+) -> host_http::Reply {
+  cancel_waiting(owner,key)
+  match (removed_of(db,key), delete_session(w,db,jobs,owner,key)) {
+    (gone,Ok(outcome)) => {
+      owner.notices.clear(key)
+      end_archived_site_signins(w,db,owner,key)
+      if let Some(browser) = connects { browser.archive_browser(key) }
+      release_archived_passwords(passwords,key,clock_now_ms(w))
+      tell_removed(copies,db,key,gone)
+      reply(200,base_codec::json_stringify(base_codec::json_obj([("ok",base_codec::json_bool(true)),("workspace",base_codec::json_str(outcome))])))
+    }
+    (_,Err(e)) => reply(if e.starts_with("unknown session") { 404 } else { 409 },base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(e))])))
+  }
+}
+
+fn delete_session(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, key : String) -> Result[String, String] {
+  if owner.rooms.held(key) { return Err("workspace maintenance in progress") }
+  if !owner.rooms.start(key, true) {
+    return Err("workspace maintenance in progress")
+  }
+  let res = delete_session_locked(w, db, jobs, owner, key)
+  owner.rooms.end(key)
+  res
+}
+
+fn delete_session_locked(w : World, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, key : String) -> Result[String, String] {
+  let row = match db.first("SELECT runtime, profile, workspace, cwd FROM sessions WHERE key=?", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err("unknown session " + key)
+    Err(e) => return Err(e.message)
+  }
+  match owner.warm.get(key) { Some(run) => host_runtime::cancel(run.stop); None => () }
+  match owner.active.get(key) { Some(run) => host_runtime::cancel(run.stop); None => () }
+  for j in jobs.list(Some(key)) {
+    if station_jobs::job_state_is_up(j.state) {
+      let _ = jobs.stop(j.id, clock_now_ms(w), true)
+    }
+  }
+  let rt = text_column(row, "runtime")
+  let prof = text_column(row, "profile")
+  let ws = text_column(row, "workspace")
+  let cwd = text_column(row, "cwd")
+  let places : Array[String] = []
+  if ws != "" { places.push(ws) }
+  if cwd != "" && cwd != ws { places.push(cwd) }
+
+  // Check exclusivity BEFORE deleting the DB row so other sessions' workspace/cwd
+  // and other sessions' active jobs referencing this room are detected.
+  let mut room_exclusive = exclusive_paths(db, key)
+  if room_exclusive && ws != "" {
+    let real_ws = station_sys::realpath(ws).unwrap_or(ws)
+    for j in jobs.list() {
+      if j.session == key { continue }
+      if same_room(j.cwd, real_ws) && (station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || j.stop_deadline_at.is_some()) {
+        room_exclusive = false
+        break
+      }
+    }
+  }
+
+  let real_data = station_sys::realpath(owner.data).unwrap_or(owner.data)
+  let sources = collect_session_sources(db, key, rt, prof)
+  let exclusive_files : Array[String] = []
+  let exclusive_dirs : Array[String] = []
+  let proj_dirs = claude_project_dirs(w, real_data, places)
+  for src in sources {
+    let (srt, sid, _) = src
+    if transcript_used_elsewhere(db, srt, sid, key) { continue }
+    if srt == "claude" {
+      for pdir in proj_dirs {
+        let base = pdir + "/" + sid
+        exclusive_files.push(base + ".jsonl")
+        exclusive_files.push(base + ".jsonl.zst")
+        exclusive_dirs.push(base)
+      }
+    }
+  }
+
+  let st = station_store::Store::{ db: db, path: owner.data + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new() }
+  match st.delete_session(key) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+
+  let limit_file = owner.data + "/workspace-limits/" + crypto::sha256_hex(key.to_bytes()) + ".json"
+  let _ = fs_remove(w, limit_file)
+
+  for f in exclusive_files { remove_if_inside_data(w, f, real_data, false) }
+  for d in exclusive_dirs { remove_if_inside_data(w, d, real_data, true) }
+
+  if !room_exclusive {
+    return Ok("shared_kept")
+  }
+  match session_room_under_data(owner.data, ws) {
+    Some(room) => {
+      let ws_dir = room + "/workspace"
+      let canonical_ok = match station_sys::realpath(ws) {
+        Some(real_ws) => real_ws == ws_dir
+        None => !fs_exists(w, ws_dir)
+      }
+      if !canonical_ok { return Ok("shared_kept") }
+      let room_paths = [room]
+      let raw_room = del_dirname(ws)
+      if raw_room != room { room_paths.push(raw_room) }
+      remove_room_worktrees(w, owner.data, room_paths)
+      let rm_root = if room.starts_with(real_data + "/") { real_data } else { owner.data }
+      if host_upkeep::remove_tree_under_root(rm_root, room).is_err() {
+        return Err("failed to remove session room " + room)
+      }
+      Ok("deleted")
+    }
+    None => Ok("deleted")
+  }
+}

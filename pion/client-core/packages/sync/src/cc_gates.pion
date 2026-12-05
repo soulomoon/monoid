@@ -1,0 +1,345 @@
+// Read gates: workspace/station/key confirmation and consistent chat target resolution.
+
+import "base_codec"
+import "protocol"
+import "sql"
+import "store"
+
+pub fn ClientCore::can_read_workspace(self : ClientCore, ws : String) -> Bool {
+  self.membership.is_workspace_readable(ws)
+}
+
+pub fn ClientCore::can_read_station(self : ClientCore, st : String) -> Bool {
+  self.membership.is_station_readable(st, fallback_ws=self.workspace)
+}
+
+/// Whether `(ws, resource_key)` is permitted to read cached data: requires BOTH coarse workspace
+/// membership/revocation gate AND post-downgrade `PendingAuthConfirm` confirmation.
+pub fn ClientCore::can_read_confirmed_key(
+  self : ClientCore,
+  ws : String,
+  resource_key : String,
+) -> Bool {
+  if !self.can_read_workspace(ws) {
+    return false
+  }
+  if ws.length() == 0 {
+    return true
+  }
+  let cur_gen = self.auth.workspace_auth_gen(ws).to_int64()
+  self.membership.is_auth_key_confirmed(ws, resource_key, cur_gen)
+}
+
+/// Whether station `st` and `resource_key` (e.g. `chats:<st>`, `chat:<st>/<th>`, `chatJobs:<st>/<th>`)
+/// are permitted to read cached data after any downgrade boundary.
+pub fn ClientCore::can_read_station_key(
+  self : ClientCore,
+  st : String,
+  resource_key : String,
+) -> Bool {
+  if !self.can_read_station(st) {
+    return false
+  }
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  if ws.length() == 0 {
+    return true
+  }
+  let cur_gen = self.auth.workspace_auth_gen(ws).to_int64()
+  self.membership.is_auth_key_confirmed(ws, resource_key, cur_gen)
+}
+
+fn ClientCore::pending_confirm_err() -> protocol::CoreError {
+  protocol::CoreError::{
+    code: "auth_confirm_pending",
+    message: "Workspace permissions changed and are being re-confirmed. Wait for confirmation to finish, or refresh the workspace and retry.",
+  }
+}
+
+fn ClientCore::refresh_subs_for_confirmed_key(
+  self : ClientCore,
+  ws : String,
+  resource_key : String,
+) -> Unit {
+  let subs = self.router.active_subs_snapshot()
+  for i in 0..<subs.length() {
+    let (sid, topic) = subs[i]
+    let matches = confirmed_key_refreshes(ws, resource_key, topic.name)
+    if matches {
+      self.router.invalidate_sub_cache_by_id(sid)
+      match self.router.refresh_sub_force(sid) {
+        Some((t, sev)) => {
+          let (j, b) = self.encode_sub_event(t, sev)
+          self.emit_wire_out(j, bytes=b)
+        }
+        None => ()
+      }
+      // (what its station is asked as it is shown, not asked while the permissions were confirmed again: asked now)
+      if self.shown_again_on_confirm(topic, ws, resource_key) {
+        self.topic_shown(topic)
+      }
+    }
+  }
+  if resource_key.starts_with("chats:") {
+    // [Opus P1-2 + Codex P1-4] After `/chats` lands and confirms `chats:<st>`, any active
+    // `(station, session)` or moved `chat` / `chatJobs` subscription whose thread was previously
+    // unresolved can now resolve its target thread and trigger deduped confirmation refresh!
+    let st = resource_key.slice(6, resource_key.length())
+    if st.length() > 0 {
+      self.refresh_active_station_topic_keys(st)
+    }
+  }
+  match self.on_auth_key_confirmed {
+    Some(cb) => cb(ws, resource_key)
+    None => ()
+  }
+}
+
+/// Confirm a Station-side resource key (`chats:<st>`, `chat:<st>/<th>`, `chatJobs:<st>/<th>`, `jobs:<st>`)
+/// ONLY when `read_gen == pending.gen` AND `admitted_cred_epoch >= pending.required_cred_epoch`.
+pub fn ClientCore::confirm_station_auth_key(
+  self : ClientCore,
+  ws : String,
+  resource_key : String,
+  read_gen : Int64,
+  admitted_cred_epoch : Int64,
+) -> Bool {
+  if self.auth.workspace_auth_gen(ws).to_int64() != read_gen {
+    return false
+  }
+  if self.membership.confirm_station_auth_key(ws, resource_key, read_gen, admitted_cred_epoch) {
+    self.refresh_subs_for_confirmed_key(ws, resource_key)
+    // (its downloads waiting on the confirmation go on)
+    if resource_key.starts_with("chats:") {
+      self.downloads_station_back(resource_key.slice(6, resource_key.length()))
+      self.fill_station_back(resource_key.slice(6, resource_key.length()))
+    }
+    true
+  } else {
+    false
+  }
+}
+
+/// Confirm a Cloud-side resource key (`workspace:<ws>`, `stations:<ws>`) ONLY from a post-boundary
+/// full `/v1/workspaces/<ws>` response.
+pub fn ClientCore::confirm_cloud_auth_key(
+  self : ClientCore,
+  ws : String,
+  resource_key : String,
+  read_gen : Int64,
+  req_seq : Int64 = 0L,
+  captured_cred_epoch : Int64 = 0L,
+) -> Bool {
+  if self.auth.workspace_auth_gen(ws).to_int64() != read_gen {
+    return false
+  }
+  if self.membership.confirm_cloud_auth_key(
+    ws,
+    resource_key,
+    read_gen,
+    req_seq=req_seq,
+    captured_cred_epoch=captured_cred_epoch,
+  ) {
+    self.refresh_subs_for_confirmed_key(ws, resource_key)
+    true
+  } else {
+    false
+  }
+}
+
+fn ClientCore::lookup_session_for_thread(self : ClientCore, station : String, th : Int) -> Option[String] {
+  let mut sess_opt : Option[String] = None
+  match store::get_chat_by_thread(self.db, station, th) {
+    sql::SqlResult::Ok(Some(rec)) => {
+      if rec.id.length() > 0 {
+        sess_opt = Some(rec.id)
+      }
+      match base_codec::json_parse(rec.json) {
+        base_codec::JsonParseResult::Ok(cj) => match proto_str(cj, "session") {
+          Some(sk) => if sk.length() > 0 { sess_opt = Some(sk) }
+          None => ()
+        }
+        base_codec::JsonParseResult::Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  sess_opt
+}
+
+fn ClientCore::lookup_thread_for_session(self : ClientCore, station : String, sk : String) -> Option[Int] {
+  if sk.length() == 0 {
+    return None
+  }
+  let rec_opt = match store::get_chat_by_session(self.db, station, sk) {
+    sql::SqlResult::Ok(Some(r)) => Some(r)
+    _ => match store::get_chat_by_key(self.db, station, 0, sk) {
+      sql::SqlResult::Ok(Some(r)) => Some(r)
+      _ => None
+    }
+  }
+  match rec_opt {
+    Some(rec) => match base_codec::json_parse(rec.json) {
+      base_codec::JsonParseResult::Ok(cj) => proto_int(cj, "thread")
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    None => None
+  }
+}
+
+/// Resolve moved chat destination via `store::resolve_chat_now` / `resolve_chat_now_by_thread`
+/// so callers authorize BOTH input and final resolved station/workspace!
+pub fn ClientCore::resolve_moved_chat_target(
+  self : ClientCore,
+  st : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> (String, Option[Int], Option[String]) {
+  let mut cur_st = st
+  let mut cur_th = thread
+  let mut cur_sess = session
+  match session {
+    Some(sk) => if sk.length() > 0 {
+      match store::resolve_chat_now(self.db, cur_st, sk) {
+        sql::SqlResult::Ok(Some(loc)) => {
+          cur_st = loc.station
+          cur_sess = Some(loc.session)
+          match loc.thread {
+            Some(mt) => { cur_th = Some(mt) }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    None => match thread {
+      Some(th) => match store::resolve_chat_now_by_thread(self.db, cur_st, th) {
+        sql::SqlResult::Ok(Some(loc)) => {
+          cur_st = loc.station
+          if loc.session.length() > 0 {
+            cur_sess = Some(loc.session)
+          }
+          match loc.thread {
+            Some(mt) => { cur_th = Some(mt) }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  (cur_st, cur_th, cur_sess)
+}
+
+/// Unified draft/composer authorization:
+/// - `new:<ws>` (or `chat == "new"`): authorizes workspace `<ws>` directly via `can_read_workspace(ws)`
+///   (NEVER treats `<ws>` as a bare station falling back to `self.workspace`!).
+/// - `<station>:<chat>`: resolves moved chat target and authorizes BOTH input AND final resolved station!
+pub fn ClientCore::can_read_draft_target(
+  self : ClientCore,
+  key_opt : Option[String],
+  raw_st : String,
+  chat : String,
+) -> Bool {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return false
+  }
+  match key_opt {
+    Some(k) => {
+      if k.starts_with("new:") {
+        let ws = k.slice(4, k.length())
+        return ws.length() > 0 && self.can_read_workspace(ws)
+      }
+      match draft_at_key(k) {
+        Some((st, ch)) => {
+          if ch == "new" {
+            return st.length() > 0 && self.can_read_workspace(st)
+          }
+          if !self.can_read_station(st) {
+            return false
+          }
+          let (final_st, _, _) = self.resolve_moved_chat_target(st, None, Some(ch))
+          if final_st != st && !self.can_read_station(final_st) {
+            return false
+          }
+          let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
+          if canon.length() > 0 && canon != st {
+            let (canon_final, _, _) = self.resolve_moved_chat_target(canon, None, Some(ch))
+            if canon_final != canon && !self.can_read_station(canon_final) {
+              return false
+            }
+          }
+          return true
+        }
+        None => return false
+      }
+    }
+    None => ()
+  }
+  if chat == "new" {
+    return raw_st.length() > 0 && self.can_read_workspace(raw_st)
+  }
+  if raw_st.length() == 0 {
+    return false
+  }
+  if !self.can_read_station(raw_st) {
+    return false
+  }
+  if chat.length() > 0 {
+    let (final_st, _, _) = self.resolve_moved_chat_target(raw_st, None, Some(chat))
+    if final_st != raw_st && !self.can_read_station(final_st) {
+      return false
+    }
+  }
+  true
+}
+
+/// Validate single-chat selector consistency when BOTH `thread` and `session` are provided,
+/// and return the single resolved `(final_station, final_thread, final_session)` target across
+/// `moved` redirections so gate checks and view projection use the exact same target.
+pub fn ClientCore::resolve_consistent_chat_target(
+  self : ClientCore,
+  st : String,
+  thread : Option[Int],
+  session : Option[String],
+) -> Result[(String, Option[Int], Option[String]), String] {
+  match (thread, session) {
+    (Some(th), Some(sk)) if sk.length() > 0 => {
+      let (st_by_th, th_by_th, sess_by_th) = self.resolve_moved_chat_target(st, Some(th), None)
+      let (st_by_sk, th_by_sk, sess_by_sk) = self.resolve_moved_chat_target(st, None, Some(sk))
+      if st_by_th != st_by_sk {
+        return Err("chat_selector_mismatch: thread and session resolve to different stations")
+      }
+      let db_th_for_sk = match th_by_sk {
+        Some(t) => Some(t)
+        None => self.lookup_thread_for_session(st_by_sk, sk)
+      }
+      let eff_th = match th_by_th {
+        Some(t) => t
+        None => th
+      }
+      match db_th_for_sk {
+        Some(t2) => if t2 != eff_th {
+          return Err("chat_selector_mismatch: thread " + eff_th.to_string() + " disagrees with session " + sk)
+        }
+        None => ()
+      }
+      let db_sk_for_th = match sess_by_th {
+        Some(s) => Some(s)
+        None => self.lookup_session_for_thread(st_by_th, eff_th)
+      }
+      let eff_sk = match sess_by_sk {
+        Some(s) => s
+        None => sk
+      }
+      match db_sk_for_th {
+        Some(s2) => if s2.length() > 0 && s2 != eff_sk {
+          return Err("chat_selector_mismatch: session " + eff_sk + " disagrees with thread " + eff_th.to_string())
+        }
+        None => ()
+      }
+      Ok((st_by_th, Some(eff_th), Some(eff_sk)))
+    }
+    _ => Ok(self.resolve_moved_chat_target(st, thread, session))
+  }
+}

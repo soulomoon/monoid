@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StatementSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { ensureConversationChat } from "../src/sessions/lifecycle.ts";
 import { activeConversationMembers, birthThreadsOf } from "../src/store/conversations.ts";
 import { Store } from "../src/store/store.ts";
@@ -12,7 +12,7 @@ import { backfillConversationsStep } from "../src/sessions/conversation-backfill
 import { Rig } from "./hub-fakes.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 const counted = { rows: 0, calls: 0, on: false };
 const proto = StatementSync.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
@@ -159,7 +159,7 @@ test("Review #5, #6, #7: dangling threads.home fallback, stable unchatted agents
     store.joinThread(t.id, "a3:C1:50.1", "a3");
     store.db.prepare("UPDATE sessions SET last_active_at = 9999 WHERE key = 'a3:C1:50.1'").run();
 
-    // #7: Archived pagination cross-page boundary (page size = 1 in reference, and 31 items in MoonBit reader).
+    // #7: Archived pagination cross-page boundary (page size = 1 in reference, and 31 items in the reader).
     const tArch = store.openThread("slack:T1", "C2", "60.1", "Archived Pair", "U1");
     store.insertSession({ key: "arch1:C2:60.1", connect: "a1", scope: "thread", runtime: "claude", profile: "cc", workspace: "/w/ar1", token: "tar1", createdAt: 100, lastActiveAt: 100 });
     store.insertSession({ key: "arch2:C2:60.1", connect: "a2", scope: "thread", runtime: "claude", profile: "cc", workspace: "/w/ar2", token: "tar2", createdAt: 200, lastActiveAt: 200 });
@@ -218,7 +218,7 @@ test("Review #5, #6, #7: dangling threads.home fallback, stable unchatted agents
       assert.ok("a1:C1:50.1" in scopedMarks.pins, `expected folded anchor pin in scoped chatMarks, got ${JSON.stringify(scopedMarks.pins)}`);
       assert.equal("survivor" in scopedMarks.pins, false, "out-of-scope pin must be excluded");
 
-      // Also verify TS reference reader pagination matches MoonBit reader (zero duplicates across pages).
+      // Also verify TS reference reader pagination matches the reader (zero duplicates across pages).
       const rp1 = JSON.parse(await refReaders.read("chats", { viewer, archived: true, page: "" }, "en")) as { rows: { id: string }[]; next: string | null };
       assert.ok(rp1.next !== null, "expected second page in reference reader");
       const rp2 = JSON.parse(await refReaders.read("chats", { viewer, archived: true, page: rp1.next }, "en")) as { rows: { id: string }[]; next: string | null };
@@ -293,7 +293,7 @@ test("narrowed home-chat row id: multi-member conversation uses anchor even when
   }
 });
 
-test("MoonBit conversation-backfill builder settles legacy thread pairs and lone sessions end-to-end", { skip: binary === null ? "MoonBit reader not built" : false }, async () => {
+test("the reader's conversation-backfill builder settles legacy thread pairs and lone sessions end-to-end", { skip: binary === null ? "MoonBit reader not built" : false }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "mb-conv-backfill-"));
   const dbPath = join(dir, "stillfail.db");
   const store = Store.open(dbPath, join(dir, "archive"));

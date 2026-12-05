@@ -75,6 +75,7 @@ final class Permissions {
       }
       guard let pane = grant.pane else { return }
       flow.resetDroppedApps()
+      NSApp.yieldActivation(toApplicationWithBundleIdentifier: "com.apple.systempreferences")
       // This app is what macOS grants: what is dragged in.
       flow.authorize(pane: pane, suggestedAppURLs: [Bundle.main.bundleURL])
     }
@@ -88,15 +89,7 @@ final class Permissions {
     }
     previous = NSWorkspace.shared.frontmostApplication
     let host = NSHostingController(rootView: PermissionsView(model: model, onClose: { [weak self] in self?.windowController?.window?.performClose(nil) }))
-    let window = NSWindow(contentViewController: host)
-    window.title = model.word("title", "still.fail")
-    window.styleMask = [.titled, .closable, .fullSizeContentView]
-    window.titleVisibility = .hidden
-    window.titlebarAppearsTransparent = true
-    window.isMovableByWindowBackground = true
-    window.isReleasedWhenClosed = false
-    window.level = .floating
-    window.center()
+    let window = Self.makeWindow(contentViewController: host, title: model.word("title", "still.fail"))
     delegate.closed = { [weak self] in self?.closed() }
     window.delegate = delegate
     let controller = NSWindowController(window: window)
@@ -106,6 +99,24 @@ final class Permissions {
     NSApp.activate(ignoringOtherApps: true)
     controller.showWindow(nil)
     model.startPolling()
+  }
+
+  /// Normal window level: System Settings and macOS permission prompts are normal-level windows and sheets, so a
+  /// floating window would stay above and cover them when a person clicks Allow.
+  static let windowLevel: NSWindow.Level = .normal
+  static let windowStyleMask: NSWindow.StyleMask = [.titled, .closable, .fullSizeContentView]
+
+  static func makeWindow(contentViewController: NSViewController, title: String) -> NSWindow {
+    let window = NSWindow(contentViewController: contentViewController)
+    window.title = title
+    window.styleMask = Self.windowStyleMask
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.isMovableByWindowBackground = true
+    window.isReleasedWhenClosed = false
+    window.level = Self.windowLevel
+    window.center()
+    return window
   }
 
   private func closed() {
@@ -150,7 +161,7 @@ final class PermissionsModel: ObservableObject {
   var paths: [String: String] = [:]
   /// A folder's grant refused before: its Allow opens System Settings.
   @Published var denied: Set<Grant> = []
-  var onAuthorize: ((Grant) -> Void)?
+  var onAuthorize: (@MainActor (Grant) -> Void)?
   var onRowsChanged: (([Row]) -> Void)?
   var onAllGranted: (() -> Void)?
   private var active: Grant?

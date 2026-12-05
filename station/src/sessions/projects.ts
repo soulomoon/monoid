@@ -6,7 +6,7 @@ import { stat } from "node:fs/promises";
 import { Refused as HttpRefused } from "../api/request.ts";
 import { Refused } from "../jobs/remote.ts";
 import { wall } from "../ops/fibers.ts";
-import { stationLang } from "../ops/i18n.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import {
   ensureProjectRegistered,
   normalizeNote,
@@ -724,7 +724,7 @@ export async function formatWorkspaceProjectsDelta(
   toldMap: Map<string, ProjectsToldState>,
 ): Promise<{ text: string; markTold: () => void } | null> {
   if (!hub.projectsOn()) return null;
-  const ws = hub.wsOf(key);
+  const ws = hub.store.sessionWs(key) ?? hub.workspaces()[0] ?? null;
   const home = hub.homeWorkspace();
   const wsKey = ws ?? home ?? "";
   const now = hub.store.now();
@@ -870,32 +870,19 @@ function isDefinitelyNotSent(err: unknown): boolean {
 /// External messages always embed the stable `proposal.id` marker (`#proposal=<id>` on the link, or `[#<id>]` without link)
 /// so echo & history reconciliation never mis-attaches a proposal onto an unrelated or older message.
 export function renderProposalText(hub: Hub, thread: ThreadRow, key: string, proposal: ProjectProposal): string {
-  const zh = stationLang() === "zh";
+  const lang = stationLang();
   const isExternal = thread.surface !== STILLFAIL_SURFACE;
-  const lines: string[] = [];
+  const lines: string[] = [tr(lang, "station.proposal.title", { name: proposal.name })];
   if (isExternal) {
     const baseLink = hub.link(thread.home ?? key);
     const withThread = baseLink !== undefined && thread.home === null
       ? `${baseLink}${baseLink.includes("?") ? "&" : "?"}thread=${thread.id}`
       : baseLink;
     const link = withThread !== undefined ? `${withThread}#proposal=${encodeURIComponent(proposal.id)}` : undefined;
-    if (zh) {
-      lines.push(`建议新建项目「${proposal.name}」。`);
-      lines.push(link ? `请在 still.fail 中确认：${link}` : `请在 still.fail 中确认该新建项目提案 [#${proposal.id}]。`);
-    } else {
-      lines.push(`Proposed creating project "${proposal.name}".`);
-      lines.push(link ? `Confirm in still.fail: ${link}` : `Please confirm this project proposal in still.fail [#${proposal.id}].`);
-    }
+    lines.push(link ? tr(lang, "station.proposal.confirmLink", { link }) : tr(lang, "station.proposal.confirmId", { id: proposal.id }));
   } else {
-    if (zh) {
-      lines.push(`建议新建项目「${proposal.name}」。`);
-      if (proposal.note !== undefined) lines.push(`说明：${proposal.note}`);
-      if (proposal.refs !== undefined && proposal.refs.length > 0) lines.push(`参考：${proposal.refs.join("、")}`);
-    } else {
-      lines.push(`Proposed creating project "${proposal.name}".`);
-      if (proposal.note !== undefined) lines.push(`Note: ${proposal.note}`);
-      if (proposal.refs !== undefined && proposal.refs.length > 0) lines.push(`Refs: ${proposal.refs.join(", ")}`);
-    }
+    if (proposal.note !== undefined) lines.push(tr(lang, "station.proposal.note", { note: proposal.note }));
+    if (proposal.refs !== undefined && proposal.refs.length > 0) lines.push(tr(lang, "station.proposal.refs", { refs: proposal.refs.join(tr(lang, "station.proposal.refsSep")) }));
   }
   return lines.join("\n");
 }

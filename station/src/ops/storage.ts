@@ -28,6 +28,8 @@ import { walkBounded, yieldLoop } from "./walk.ts";
 import { log } from "./log.ts";
 import {
   BRANCH_MIN_AGE_MS,
+  MAX_REPO_DISCOVERY_DEPTH,
+  MAX_REPO_DISCOVERY_ENTRIES,
   PROCESS_DIR_SEGMENTS,
   PROCESS_FILE_RE,
   REPO_BRANCHES_EVERY_MS,
@@ -37,22 +39,49 @@ import {
   REPO_GIT_TIMEOUT_MS,
   SHARED_REPO_CLONE_CONFIG_ARGS,
   STALE_BRANCH_MS,
+  type DiscoveredClone,
   type RepoBranchCleanupSummary,
   type RepoGitRun,
   isProcessFile,
   keepAllSharedClonePacks,
   keepSharedClonePacks,
+  listSharedClones,
   pruneAllRepoBranches,
   pruneExpiredRepoBundles,
   pruneRepoBranchesIn,
   pruneStaleTempPacksIn,
+  repoBundleKey,
   runRepoGit,
 } from "./repo-branches.ts";
+import { type MachineRole, resolveMachineRole } from "./disk.ts";
+import {
+  EXTERNAL_CACHES_EVERY_MS,
+  EXTERNAL_CACHES_PRESSURE_MS,
+  EXTERNAL_NO_GAIN_BACKOFF_MS,
+  EXTERNAL_NO_GAIN_BYTES,
+  MBC_IDLE_LOW_MS,
+  MBC_IDLE_OK_MS,
+  MBC_IDLE_SOFT_MS,
+  type DedicatedCacheCleanResult,
+  type FlockAttempt,
+  type NoGainState,
+  type TryFlockFn,
+  cleanDedicatedCaches,
+} from "./host-caches.ts";
 import { ARCHIVE_WORKTREE_LOCK_PREFIX, collectWorktreeRegistrations, removeWorktreeRegistrations, unlockWorktrees } from "../sessions/archive.ts";
 import { UPKEEP_STATE_FILE, patchUpkeepState, readUpkeepState } from "./upkeep-state.ts";
 
 export {
   BRANCH_MIN_AGE_MS,
+  EXTERNAL_CACHES_EVERY_MS,
+  EXTERNAL_CACHES_PRESSURE_MS,
+  EXTERNAL_NO_GAIN_BACKOFF_MS,
+  EXTERNAL_NO_GAIN_BYTES,
+  MAX_REPO_DISCOVERY_DEPTH,
+  MAX_REPO_DISCOVERY_ENTRIES,
+  MBC_IDLE_LOW_MS,
+  MBC_IDLE_OK_MS,
+  MBC_IDLE_SOFT_MS,
   PROCESS_DIR_SEGMENTS,
   PROCESS_FILE_RE,
   REPO_BRANCHES_EVERY_MS,
@@ -62,15 +91,23 @@ export {
   REPO_GIT_TIMEOUT_MS,
   SHARED_REPO_CLONE_CONFIG_ARGS,
   STALE_BRANCH_MS,
+  type DedicatedCacheCleanResult,
+  type DiscoveredClone,
+  type FlockAttempt,
+  type NoGainState,
   type RepoBranchCleanupSummary,
   type RepoGitRun,
+  type TryFlockFn,
+  cleanDedicatedCaches,
   isProcessFile,
   keepAllSharedClonePacks,
   keepSharedClonePacks,
+  listSharedClones,
   pruneAllRepoBranches,
   pruneExpiredRepoBundles,
   pruneRepoBranchesIn,
   pruneStaleTempPacksIn,
+  repoBundleKey,
   runRepoGit,
 };
 
@@ -146,6 +183,7 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "repo-index.json", class: "bounded-ephemeral", what: "the repositories found on the machine", maxBytes: 64 * MiB },
   { name: UPKEEP_STATE_FILE, class: "bounded-ephemeral", what: "persistent timestamps and idle-rebuildable memo for periodic upkeep", maxBytes: MiB, reclaim: "Upkeep / Hub: rewritten in place, idleMeasured capped at 4096" },
   { name: "remote-connects.json", class: "authoritative", what: "connects of other stations (connects/keys.ts)" },
+  { name: "connects-directory.json", class: "authoritative", what: "the workspaces' connect directory, no secrets (connects/directory.ts)" },
   { name: "comma-tasks.json", class: "authoritative", what: "Comma's tasks" },
   { name: "comma-stats.db", class: "authoritative", what: "Comma's statistics" },
   { name: "comma-stats.db-*", class: "authoritative", what: "Comma's statistics' log and shared memory" },
@@ -185,6 +223,7 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "share", class: "authoritative", what: "the memory's versions shared between stations" },
   { name: "xshare", class: "authoritative", what: "chats shared with other workspaces" },
   { name: "mesh", class: "authoritative", what: "the station's key and what the cloud said" },
+  { name: "rescue", class: "authoritative", what: "offline rescue plane identity, trust snapshot, peer cache, and audit log (rescue/)" },
   { name: "vault", class: "authoritative", what: "the vault's state" },
   { name: "logins", class: "authoritative", what: "logins in progress and kept" },
   { name: "replica", class: "authoritative", what: "this station's copies off the machine (replica/)" },
@@ -197,7 +236,7 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "resources", class: "bounded-ephemeral", what: "resource samples", maxBytes: 64 * MiB },
   { name: "Trash", class: "authoritative", what: "files the drive put in the trash" },
   // Process state and logs.
-  { name: "run", class: "bounded-ephemeral", what: "what runs (runners, pids, sockets, the update's log)", reclaim: "Upkeep: runner sweep, update.log cut" },
+  { name: "run", class: "bounded-ephemeral", what: "what runs (runners, pids, sockets, the update's log, macOS Kiro per-profile HOME symlink shims under run/kiro-home, ephemeral Copilot model-discovery homes under run/copilot-models-*)", reclaim: "Upkeep: runner sweep, update.log cut, stale run/copilot-models-* removeStale; accounts/index.ts deleteProfile removes run/kiro-home/<hash>" },
   { name: "jobs", class: "bounded-ephemeral", what: "jobs' logs and exit files", maxAgeMs: 14 * DAY, reclaim: "jobs/jobs.ts capLogs, collect" },
   { name: "remote", class: "session-bound", what: "other stations' tasks here and tasks started from here", reclaim: "jobs/remote.ts sweep, relieve, budget, expire" },
   { name: "thumbs", class: "bounded-ephemeral", what: "thumbnails of images", maxBytes: THUMBS_CAP, reclaim: "Upkeep capByAge" },
@@ -349,7 +388,8 @@ export async function capByAge(dir: string, maxBytes: number): Promise<number> {
 }
 
 /// The readings kept of transcripts (transcript-marks/, read/transcripts.ts) whose transcript is gone, removed; and those
-/// that do not read. The names removed.
+/// that do not read. A transcript put away (its `.zst` beside, sessions/archive.ts) is not gone: its reading is what spares
+/// a reader reading the whole of it again (59 s for one chat's 35 put away). The names removed.
 export async function orphanMarks(dir: string): Promise<string[]> {
   const gone: string[] = [];
   for (const n of await readdir(dir).catch(() => [] as string[])) {
@@ -361,7 +401,7 @@ export async function orphanMarks(dir: string): Promise<string[]> {
     } catch {
       path = null;
     }
-    const there = typeof path === "string" && (await stat(path).then(() => true, () => false));
+    const there = typeof path === "string" && ((await stat(path).then(() => true, () => false)) || (await stat(`${path}.zst`).then(() => true, () => false)));
     if (there) continue;
     await rm(file, { force: true }).catch(() => undefined);
     gone.push(n);
@@ -369,14 +409,14 @@ export async function orphanMarks(dir: string): Promise<string[]> {
   return gone;
 }
 
-/// Removes stale git worktree registrations in `<data>/repos/*/.git/worktrees/*` whose `gitdir` target no longer exists:
+/// Removes stale git worktree registrations in `<data>/repos/**/.git/worktrees/*` whose `gitdir` target no longer exists:
 /// - unlocked registrations whose `gitdir` target lies under this station's `<data>/sessions`;
 /// - locked registrations whose `locked` file carries this station's archive lock prefix (`ARCHIVE_WORKTREE_LOCK_PREFIX`),
 ///   where BOTH the archived room path in `locked` and the `gitdir` target lie outside this station's `<data>/sessions`
 ///   (foreign registrations from a clone migrated from another machine).
 export async function pruneRepoWorktrees(data: string): Promise<string[]> {
-  const realRepos = await realpath(join(data, "repos")).catch(() => null);
-  if (realRepos === null) return [];
+  const clones = await listSharedClones(data);
+  if (clones.length === 0) return [];
   const rawSessions = clean(join(data, "sessions"));
   const realSessions = await realpath(join(data, "sessions")).catch(() => null);
   const withinLocalSessions = async (rawPath: string): Promise<boolean> => {
@@ -385,12 +425,16 @@ export async function pruneRepoWorktrees(data: string): Promise<string[]> {
     const real = await realpath(norm).catch(() => null);
     return real !== null && (within(real, rawSessions) || (realSessions !== null && within(real, realSessions)));
   };
+  const probeLstat = async (p: string) => {
+    try {
+      return { state: "present" as const, st: await lstat(p) };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return code === "ENOENT" || code === "ENOTDIR" ? { state: "missing" as const } : { state: "error" as const };
+    }
+  };
   const gone: string[] = [];
-  for (const repoName of await readdir(realRepos).catch(() => [] as string[])) {
-    if (repoName.startsWith(".")) continue;
-    const repoPath = join(realRepos, repoName);
-    const repoSt = await lstat(repoPath).catch(() => null);
-    if (repoSt === null || !repoSt.isDirectory() || repoSt.isSymbolicLink()) continue;
+  for (const { name: repoName, path: repoPath } of clones) {
     const wtRoot = join(repoPath, ".git", "worktrees");
     const wtRootSt = await lstat(wtRoot).catch(() => null);
     if (wtRootSt === null || !wtRootSt.isDirectory() || wtRootSt.isSymbolicLink()) continue;
@@ -402,12 +446,13 @@ export async function pruneRepoWorktrees(data: string): Promise<string[]> {
       if (rawTarget === "" || !isAbsolute(rawTarget)) continue;
       const target = clean(rawTarget);
       const lockedPath = join(adminDir, "locked");
-      const lockedSt = await lstat(lockedPath).catch(() => null);
-      if (lockedSt === null) {
+      const lockedProbe = await probeLstat(lockedPath);
+      if (lockedProbe.state === "error") continue;
+      if (lockedProbe.state === "missing") {
         const underSessions = inside(target, rawSessions) || (realSessions !== null && inside(target, realSessions));
         if (!underSessions) continue;
       } else {
-        if (!lockedSt.isFile()) continue;
+        if (!lockedProbe.st.isFile()) continue;
         const lockedText = await readFile(lockedPath, "utf8").catch(() => null);
         if (lockedText === null || !lockedText.startsWith(ARCHIVE_WORKTREE_LOCK_PREFIX)) continue;
         const lockedRoom = lockedText.slice(ARCHIVE_WORKTREE_LOCK_PREFIX.length).trim();
@@ -415,7 +460,8 @@ export async function pruneRepoWorktrees(data: string): Promise<string[]> {
         if (await withinLocalSessions(lockedRoom)) continue;
         if (await withinLocalSessions(rawTarget)) continue;
       }
-      if (await lstat(target).then(() => true, () => false)) continue;
+      const targetProbe = await probeLstat(target);
+      if (targetProbe.state !== "missing") continue;
       const removed = await rm(adminDir, { recursive: true, force: true }).then(() => true, () => false);
       if (removed) gone.push(`${repoName}/${wtName}`);
     }
@@ -811,6 +857,15 @@ export type UpkeepParts = {
   clonesActive?: () => boolean;
   /// Optional git runner override for repo branch cleanup (tests).
   repoGit?: RepoGitRun;
+  /// Optional live `config.json` reader for resolving `"machine": "personal" | "dedicated"`.
+  rawConfig?: () => unknown;
+  /// Optional overrides for dedicated host cache tests (`homeDir`, `tryLock`, `freeBytes`).
+  dedicatedCacheOptions?: {
+    homeDir?: string;
+    uid?: number | null;
+    tryLock?: TryFlockFn;
+    freeBytes?: (path: string) => Promise<number>;
+  };
 };
 
 /// The station's own files held to their bounds (the manifest's `reclaim`): every UPKEEP_EVERY_MS (`timer: a sample
@@ -822,12 +877,41 @@ export class Upkeep {
   #stateLoaded = false;
   #lastOrphanRoomsAt: number | null = null;
   #lastRepoBranchesAt: number | null = null;
+  #lastExternalCachesAt: number | null = null;
+  readonly #externalNoGain: NoGainState = { until: 0 };
+  readonly #gcCursor = { index: 0 };
+  #lastRoleKey: string | null = null;
+  #currentRole: MachineRole = "personal";
+  readonly #dailySeedPending = { value: false };
+  readonly #pendingDailyRepos = new Set<string>();
   /// The shared clones whose last gc failed or was stopped (keepAllSharedClonePacks `failed`).
   readonly #gcFailed = new Set<string>();
 
   constructor(parts: UpkeepParts) {
     this.#parts = parts;
     this.#time = new Fibers("upkeep", parts.clock);
+  }
+
+  async #ensureLoaded(): Promise<void> {
+    if (this.#stateLoaded) return;
+    const saved = await readUpkeepState(this.#parts.data);
+    if (this.#lastRepoBranchesAt === null) this.#lastRepoBranchesAt = saved.lastRepoBranchesAt;
+    if (this.#lastOrphanRoomsAt === null) this.#lastOrphanRoomsAt = saved.lastOrphanRoomsAt;
+    if (this.#lastExternalCachesAt === null) this.#lastExternalCachesAt = saved.lastExternalCachesAt;
+    this.#stateLoaded = true;
+  }
+
+  async #resolveRole(): Promise<MachineRole> {
+    const raw = this.#parts.rawConfig?.();
+    const machineVal =
+      raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>).machine : undefined;
+    const key = machineVal === undefined ? "<unset>" : JSON.stringify(machineVal);
+    if (key === this.#lastRoleKey) return this.#currentRole;
+    const resolved = await resolveMachineRole(raw, this.#parts.data);
+    this.#lastRoleKey = key;
+    this.#currentRole = resolved.machine;
+    log.info("upkeep", "resolved host machine role", { machine: resolved.machine, source: resolved.source });
+    return resolved.machine;
   }
 
   start(): void {
@@ -850,23 +934,33 @@ export class Upkeep {
   }
 
   /// What is made again when asked for, let go of sooner: the disk is getting full (ops/disk.ts `diskTier`).
-  async renewables(now: number): Promise<void> {
+  async renewables(now: number, tier: "soft" | "low" = "soft"): Promise<void> {
     const { data } = this.#parts;
     await this.#step("thumbs", () => capByAge(join(data, "thumbs"), THUMBS_CAP / 4));
     await this.#step("node parts", () => removeStale(join(data, "node"), ".part-", HOUR, now));
     await this.#step("config backups", () => keepNewest(data, "config.json.bak-", CONFIG_BACKUPS_KEPT));
     await this.#step("transcript marks", () => orphanMarks(join(data, "transcript-marks")));
+    const role = await this.#resolveRole();
+    if (role === "dedicated") {
+      await this.#ensureLoaded();
+      if (this.#lastExternalCachesAt === null || now - this.#lastExternalCachesAt >= EXTERNAL_CACHES_PRESSURE_MS) {
+        this.#lastExternalCachesAt = now;
+        await this.#step("dedicated host caches", () =>
+          cleanDedicatedCaches(data, "dedicated", tier, now, {
+            ...this.#parts.dedicatedCacheOptions,
+            noGain: this.#externalNoGain,
+            isDedicated: async () => (await this.#resolveRole()) === "dedicated",
+          }),
+        );
+        await patchUpkeepState(data, { lastExternalCachesAt: now });
+      }
+    }
   }
 
   async #round(): Promise<void> {
     const { data, runners, jobs, remote, checkpoint } = this.#parts;
     const now = this.#time.now();
-    if (!this.#stateLoaded) {
-      const saved = await readUpkeepState(data);
-      if (this.#lastRepoBranchesAt === null) this.#lastRepoBranchesAt = saved.lastRepoBranchesAt;
-      if (this.#lastOrphanRoomsAt === null) this.#lastOrphanRoomsAt = saved.lastOrphanRoomsAt;
-      this.#stateLoaded = true;
-    }
+    await this.#ensureLoaded();
     await this.#step("station log", () => rotateInPlace(join(data, "stillfail.log"), STATION_LOG_CAP));
     await this.#step("update log", () => rotateInPlace(join(data, "run", "update.log"), UPDATE_LOG_CAP));
     if (runners) await this.#step("runners", () => runners(now));
@@ -878,13 +972,14 @@ export class Upkeep {
     if (checkpoint) await this.#step("database log", () => walCheckpoint(join(data, "stillfail.db-wal"), checkpoint));
     await this.#step("thumbs", () => capByAge(join(data, "thumbs"), THUMBS_CAP));
     await this.#step("node parts", () => removeStale(join(data, "node"), ".part-", NODE_PART_MS, now));
+    await this.#step("copilot model homes", () => removeStale(join(data, "run"), "copilot-models-", NODE_PART_MS, now));
     await this.#step("config backups", () => keepNewest(data, "config.json.bak-", CONFIG_BACKUPS_KEPT));
     await this.#step("transcript marks", () => orphanMarks(join(data, "transcript-marks")));
     await this.#step("board files", () => goneBoardFiles(join(data, "board-files"), BOARD_FILES_GONE_MS, now));
     await this.#step("repo worktrees", () => pruneRepoWorktrees(data));
     await this.#step("repo bundles", () => pruneExpiredRepoBundles(data, now));
     let stateChanged = false;
-    const statePatch: { lastRepoBranchesAt?: number; lastOrphanRoomsAt?: number } = {};
+    const statePatch: { lastRepoBranchesAt?: number; lastOrphanRoomsAt?: number; lastExternalCachesAt?: number } = {};
     const daily = this.#lastRepoBranchesAt === null || now - this.#lastRepoBranchesAt >= REPO_BRANCHES_EVERY_MS;
     if (daily) {
       this.#lastRepoBranchesAt = now;
@@ -893,7 +988,6 @@ export class Upkeep {
       await this.#step("repo branches", () =>
         pruneAllRepoBranches(data, now, {
           clonesActive: this.#parts.clonesActive,
-          pruneWorktrees: pruneRepoWorktrees,
           git: this.#parts.repoGit,
         }),
       );
@@ -905,7 +999,31 @@ export class Upkeep {
       const store = this.#parts.orphans;
       await this.#step("orphan session rooms", () => pruneOrphanRooms(data, now, store));
     }
-    await this.#step("repo packs", () => keepAllSharedClonePacks(data, { daily, now, failed: this.#gcFailed, clonesActive: this.#parts.clonesActive, git: this.#parts.repoGit }));
+    await this.#step("repo packs", () =>
+      keepAllSharedClonePacks(data, {
+        daily,
+        dailySeedPending: this.#dailySeedPending,
+        dailyPending: this.#pendingDailyRepos,
+        now,
+        failed: this.#gcFailed,
+        clonesActive: this.#parts.clonesActive,
+        git: this.#parts.repoGit,
+        cursor: this.#gcCursor,
+      }),
+    );
+    const liveRole = await this.#resolveRole();
+    if (liveRole === "dedicated" && (this.#lastExternalCachesAt === null || now - this.#lastExternalCachesAt >= EXTERNAL_CACHES_EVERY_MS)) {
+      this.#lastExternalCachesAt = now;
+      statePatch.lastExternalCachesAt = now;
+      stateChanged = true;
+      await this.#step("dedicated host caches", () =>
+        cleanDedicatedCaches(data, "dedicated", "ok", now, {
+          ...this.#parts.dedicatedCacheOptions,
+          noGain: this.#externalNoGain,
+          isDedicated: async () => (await this.#resolveRole()) === "dedicated",
+        }),
+      );
+    }
     if (stateChanged) await patchUpkeepState(data, statePatch);
   }
 

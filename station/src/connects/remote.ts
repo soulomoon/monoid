@@ -12,7 +12,8 @@
 // RemoteSurface asking the station it runs on, and whose people and channels go into its own names books; one it was
 // moved to has it in config.json under that same id. So a chat's session, and the thread it is in, keep the connect's
 // id as the connect moves. A Comma connect's Tasks run where the connect is (its protocol keeps them in its station's
-// store), as does a single-session connect's one session.
+// store), but those Comma asks to run on another station (comma/relayed.ts, on its own requests), as does a
+// single-session connect's one session.
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -49,6 +50,13 @@ export const ROUTE = "connect.route";
 export const BOTS = "connect.bots";
 /// The connects a station runs, as another of the workspace asks before one is added (one connect, one station).
 export const LIST = "connect.list";
+/// Claims of the workspace's connect directory (connects/directory.ts) a station made or took: told to the others.
+export const CLAIM = "connect.claim";
+/// The workspace's connect directory exchanged both ways (the asker's in the request, the other's in the answer): as a
+/// station starts before it connects its connects, and as it hears from one it did not tell its latest.
+export const DIRECTORY = "connect.directory";
+/// The threads of a connect whose chats run on the station asked, as a station that took the connect over asks them.
+export const THREADS_OWNED = "connect.threadsOwned";
 
 /// The kinds whose chats run on other stations: Slack's and Feishu's. A Comma connect's Tasks stay where it is.
 export const ROUTED: readonly ConnectKind[] = ["slack", "feishu"];
@@ -166,6 +174,16 @@ async function bytesIn(bytes: Bytes, limit: number): Promise<Buffer> {
 
 /// A file a chat posts or fetches through another station: at most this.
 const FILE_MAX = 1024 * 1024 * 1024;
+/// Bounded per-surface cache for remote person/channel metadata lookups.
+const REMOTE_NAME_CACHE_CAP = 2000;
+
+function cachePut<V>(map: Map<string, V>, key: string, value: V): void {
+  if (!map.has(key) && map.size >= REMOTE_NAME_CACHE_CAP) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 /// A connect of another station as the hub here uses it: each call asks that station (`connect.call`), what it said of
 /// the connect answers the rest. Its names go into this station's names book of its kind.
@@ -181,6 +199,10 @@ export class RemoteSurface implements ChatSurface {
   private readonly here: () => string;
   /// The files of the answers `api` gave, as that station read them.
   private readonly files = new WeakMap<object, InboundFile[]>();
+  private readonly userNames = new Map<string, string>();
+  private readonly userEmails = new Map<string, string>();
+  private readonly userByEmail = new Map<string, string>();
+  private readonly channelNames = new Map<string, string>();
 
   constructor(id: string, known: Known, station: string, described: Described, ask: Ask, names: NameBook | null, here: () => string = () => "") {
     this.id = id;
@@ -240,7 +262,7 @@ export class RemoteSurface implements ChatSurface {
   }
 
   /// Each file sent to the connect's station as the bytes after a call of its own: the files as that station keeps them.
-  private async uploadFiles(files: Attachment[]): Promise<Attachment[]> {
+  protected async uploadFiles(files: Attachment[], _channel: string): Promise<unknown[]> {
     const there: Attachment[] = [];
     for (const file of files) {
       const size = (await stat(file.path)).size;
@@ -253,7 +275,7 @@ export class RemoteSurface implements ChatSurface {
 
   /// Its files go first, and the post names them as that station keeps them.
   async post(thread: ThreadRef, message: string, files: Attachment[], card?: Json | null): Promise<string> {
-    const there = await this.uploadFiles(files);
+    const there = await this.uploadFiles(files, thread.channel);
     return String(await this.call("post", [thread, message, there, card ?? null]));
   }
 
@@ -290,17 +312,82 @@ export class RemoteSurface implements ChatSurface {
     return answer;
   }
 
-  userName(user: string): Promise<string | null> {
-    return this.call("userName", [user]);
+  async userName(user: string): Promise<string | null> {
+    const cached = this.userNames.get(user);
+    if (cached !== undefined) return cached;
+    const bookName = this.names?.cachedPerson(personKey(this.place(), user))?.name ?? "";
+    if (bookName !== "") {
+      cachePut(this.userNames, user, bookName);
+      return bookName;
+    }
+    try {
+      const got = await this.call("userName", [user]);
+      if (typeof got === "string" && got !== "") {
+        cachePut(this.userNames, user, got);
+        return got;
+      }
+      return null;
+    } catch (error) {
+      log.warn("connects", "a call to the connect's station did not go", { connect: this.id, op: "userName", error: (error as Error).message });
+      return null;
+    }
   }
-  userEmail(user: string): Promise<string | null> {
-    return this.call("userEmail", [user]);
+  async userEmail(user: string): Promise<string | null> {
+    const cached = this.userEmails.get(user);
+    if (cached !== undefined) return cached;
+    const bookEmail = this.names?.cachedPerson(personKey(this.place(), user))?.email ?? "";
+    if (bookEmail !== "") {
+      cachePut(this.userEmails, user, bookEmail);
+      return bookEmail;
+    }
+    try {
+      const got = await this.call("userEmail", [user]);
+      if (typeof got === "string" && got !== "") {
+        cachePut(this.userEmails, user, got);
+        return got;
+      }
+      return null;
+    } catch (error) {
+      log.warn("connects", "a call to the connect's station did not go", { connect: this.id, op: "userEmail", error: (error as Error).message });
+      return null;
+    }
   }
-  userOf(email: string): Promise<string | null> {
-    return this.call("userOf", [email]);
+  async userOf(email: string): Promise<string | null> {
+    const key = email.trim().toLowerCase();
+    if (key === "") return null;
+    const cached = this.userByEmail.get(key);
+    if (cached !== undefined) return cached;
+    try {
+      const got = await this.call("userOf", [email]);
+      if (typeof got === "string" && got !== "") {
+        cachePut(this.userByEmail, key, got);
+        return got;
+      }
+      return null;
+    } catch (error) {
+      log.warn("connects", "a call to the connect's station did not go", { connect: this.id, op: "userOf", error: (error as Error).message });
+      return null;
+    }
   }
-  channelName(channel: string): Promise<string | null> {
-    return this.call("channelName", [channel]);
+  async channelName(channel: string): Promise<string | null> {
+    const cached = this.channelNames.get(channel);
+    if (cached !== undefined) return cached;
+    const bookChannel = this.names?.cachedChannel(channelKey(this.place(), channel));
+    if (typeof bookChannel === "string" && bookChannel !== "") {
+      cachePut(this.channelNames, channel, bookChannel);
+      return bookChannel;
+    }
+    try {
+      const got = await this.call("channelName", [channel]);
+      if (typeof got === "string" && got !== "") {
+        cachePut(this.channelNames, channel, got);
+        return got;
+      }
+      return null;
+    } catch (error) {
+      log.warn("connects", "a call to the connect's station did not go", { connect: this.id, op: "channelName", error: (error as Error).message });
+      return null;
+    }
   }
   places(): Promise<Place[]> {
     return this.call("places", []);
@@ -315,7 +402,7 @@ export class RemoteSurface implements ChatSurface {
     if (before && (files.length > 0 || (card !== undefined && card !== null))) {
       throw new Error("the station that runs this connect needs an update before chat_post can attach files or a card to a new conversation's first message");
     }
-    const there = await this.uploadFiles(files);
+    const there = await this.uploadFiles(files, channel);
     const begun = await this.call("begin", [channel, message, title, there, card ?? null]);
     const thread = begun?.thread;
     if (before && ROUTED.includes(this.d.kind) && this.d.mode !== "single-session" && typeof thread?.channel === "string" && typeof thread?.threadTs === "string" && this.here() !== "") {
@@ -447,6 +534,7 @@ export function answerCall(surface: (connect: Known, workspace: string | undefin
 /// that is (<data>/remote-connects.json, kept so that a chat of one has its surface as the station starts, before the next
 /// event comes): by their ids here.
 export class RemoteConnects {
+  private readonly surfaceFor?: (id: string, known: Known, remote: Remote, names: NameBook | null) => RemoteSurface | undefined;
   private readonly file: PrivateFile;
   private readonly known = new Map<string, Remote>();
   private readonly surfaces = new Map<string, RemoteSurface>();
@@ -458,11 +546,13 @@ export class RemoteConnects {
   private loaded = false;
   private readonly loading: Promise<void>;
 
-  constructor(data: string, here: () => string, ask: Ask, names: (kind: ConnectKind) => NameBook | null) {
+  constructor(data: string, here: () => string, ask: Ask, names: (kind: ConnectKind) => NameBook | null,
+    surfaceFor?: (id: string, known: Known, remote: Remote, names: NameBook | null) => RemoteSurface | undefined) {
     this.file = new PrivateFile(join(data, REMOTE_FILE));
     this.here = here;
     this.ask = ask;
     this.names = names;
+    this.surfaceFor = surfaceFor;
     this.loading = this.load(data);
   }
 
@@ -491,13 +581,69 @@ export class RemoteConnects {
   }
 
   /// What the connect's station (`station`) said of it now: kept, and its surface made again when that changed.
-  learn(id: string, station: string, described: Described) {
+  learn(id: string, station: string, described: Described, connectId?: string) {
     const had = this.known.get(id);
-    const next: Remote = { station, described };
+    const next: Remote = { station, described, ...(connectId === undefined ? {} : { connectId }) };
     if (had !== undefined && JSON.stringify(had) === JSON.stringify(next)) return;
     this.known.set(id, next);
     this.surfaces.delete(id);
     this.save(id);
+  }
+
+  #hubWrites = Promise.resolve();
+
+  learnHub(id: string, workspace: string, described: Described, connectId: string): Promise<void> {
+    const write = this.#hubWrites.then(() => this.#learnHub(id, workspace, described, connectId));
+    this.#hubWrites = write.catch(() => {});
+    return write;
+  }
+
+  async #learnHub(id: string, workspace: string, described: Described, connectId: string): Promise<void> {
+    await this.loading;
+    const existing = this.known.get(id);
+    if (existing !== undefined && (existing.station !== "hub" || existing.described.workspace !== workspace)) throw new Error("This connector is already named by another workspace or station");
+    const next = { station: "hub", described, connectId };
+    if (JSON.stringify(existing) === JSON.stringify(next)) return;
+    this.known.set(id, next);
+    this.surfaces.delete(id);
+    try {
+      await this.file.write(JSON.stringify(Object.fromEntries(this.known)) + "\n");
+    } catch (error) {
+      if (this.known.get(id) === next) {
+        if (existing === undefined) this.known.delete(id);
+        else this.known.set(id, existing);
+      }
+      throw error;
+    }
+  }
+
+  hubConnectId(id: string, workspace: string): string | null {
+    const record = this.known.get(id);
+    return record?.station === "hub" && record.described.workspace === workspace ? record.connectId ?? null : null;
+  }
+
+  hubAlias(workspace: string, connectId: string): string | null {
+    for (const [id, record] of this.known) {
+      if (record.station === "hub" && record.described.workspace === workspace && record.connectId === connectId) return id;
+    }
+    return null;
+  }
+
+  forgetHub(id: string): Promise<void> {
+    const write = this.#hubWrites.then(async () => {
+      const had = this.known.get(id);
+      if (had?.station !== "hub") return;
+      this.known.delete(id);
+      this.surfaces.delete(id);
+      try {
+        await this.file.write(JSON.stringify(Object.fromEntries(this.known)) + "\n");
+      } catch (error) {
+        this.known.set(id, had);
+        throw error;
+      }
+    });
+    this.#hubWrites = write.catch(() => {});
+    return write;
   }
 
   /// The connect runs on `station` now (moved there); none of this station's any more when that is this one.
@@ -518,7 +664,9 @@ export class RemoteConnects {
     if (had !== undefined) return had;
     const r = this.known.get(id);
     if (r === undefined) return undefined;
-    const made = new RemoteSurface(id, knownOf(id, this.here()), r.station, r.described, this.ask, this.names(r.described.kind), this.here);
+    const known = r.connectId === undefined ? knownOf(id, this.here()) : { id: r.connectId, origin: "hub" };
+    const names = this.names(r.described.kind);
+    const made = this.surfaceFor?.(id, known, r, names) ?? new RemoteSurface(id, known, r.station, r.described, this.ask, names, this.here);
     this.surfaces.set(id, made);
     return made;
   }
@@ -539,7 +687,7 @@ export class RemoteConnects {
 }
 
 /// A connect of another station, as remote-connects.json keeps it: where it runs, what that station said of it.
-export type Remote = { station: string; described: Described };
+export type Remote = { station: string; described: Described; connectId?: string };
 
 
 /// The connects of other stations kept in `data`, by remote id; none when the file is not there or does not read.

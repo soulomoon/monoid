@@ -95,10 +95,7 @@ impl Station {
             .env("STILLFAIL_NODE", node())
             .env("STILLFAIL_LAUNCHER_TIMES", times)
             .env_remove("STILLFAIL_DATA")
-            .env_remove("STILLFAIL_MB_READER")
             .env_remove("STILLFAIL_PION_READER")
-            .env_remove("STILLFAIL_READER_MESH")
-            .env_remove("STILLFAIL_READER_ENGINE")
             .env_remove("STILLFAIL_CONFIG")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -365,8 +362,7 @@ fn release_launcher(station: &Station, script: &str) {
     let dir = station.app.join("mesh/target/release");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("stillfail-station");
-    std::fs::write(&path, format!("#!/bin/sh\nBUILT='{BUILT}'\n{script}")).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exec_script(&path, &format!("#!/bin/sh\nBUILT='{BUILT}'\n{script}"));
 }
 
 #[test]
@@ -648,6 +644,11 @@ fn with_parent_it_stops_once_the_parent_is_gone() {
     until("Node to end", || (!alive(node)).then_some(()));
 }
 
+/// Where the release has the front's program (front.rs).
+const FRONT_IN_APP: &str = "station/stillfail-pion";
+/// What a front program's stand-in answers `--version` with (front.rs probes it for `mesh`), then runs as the front.
+const SAYS_MESH: &str = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'stillfail-pion 0.1.0 modes:footprint,mesh'; exit 0; fi\n";
+
 /// A stand-in for the front (front.rs) in the release: it says where it listens and how it hands streams (this
 /// release's way), appends its pid to <data>/fronts and runs until its stdin (the launcher's) ends.
 fn release_front(station: &Station) {
@@ -656,10 +657,12 @@ fn release_front(station: &Station) {
 
 /// One that says `more` after where it listens (nothing: a front from before `streams`).
 fn release_front_saying(station: &Station, more: &str) {
-    let path = station.app.join("station/stillfail-reader");
+    let path = station.app.join(FRONT_IN_APP);
     let fronts = station.data.join("fronts");
-    std::fs::write(&path, format!("#!/bin/sh\n# --builder mesh --socket S --shell-dir D\necho $$ >> '{}'\nprintf '{{\"listening\":\"%s\"{}}}\\n' \"$4\"\nexec cat > /dev/null\n", fronts.display(), more)).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exec_script(
+        &path,
+        &format!("{SAYS_MESH}# --builder mesh --socket S --shell-dir D\necho $$ >> '{}'\nprintf '{{\"listening\":\"%s\"{}}}\\n' \"$4\"\nexec cat > /dev/null\n", fronts.display(), more),
+    );
 }
 
 impl Station {
@@ -914,7 +917,7 @@ fn rolled_back_to_a_release_without_the_front(name: &str, script: &str) {
     station.up();
     let fronts = station.fronts();
     assert_eq!(fronts.len(), 1);
-    std::fs::remove_file(station.app.join("station/stillfail-reader")).unwrap();
+    std::fs::remove_file(station.app.join(FRONT_IN_APP)).unwrap();
     release_launcher(&station, script);
     station.conf("version=0.2.0\n");
     station.signal(libc::SIGUSR2);
@@ -947,7 +950,7 @@ fn a_release_rolled_back_to_one_without_the_front_whose_launcher_takes_over_has_
 /// with its stdin. Its pid.
 fn orphan_front(station: &Station) -> i32 {
     let socket = station.data.join("run/front.sock");
-    let script = "sh -c 'trap \"\" HUP TERM; while :; do sleep 1; done' stillfail-reader --builder mesh --socket \"$1\" --shell-dir \"$1.d\" </dev/null >/dev/null 2>&1 & echo $!";
+    let script = "sh -c 'trap \"\" HUP TERM; while :; do sleep 1; done' an-older-front --builder mesh --socket \"$1\" --shell-dir \"$1.d\" </dev/null >/dev/null 2>&1 & echo $!";
     let out = output(Command::new("/bin/sh").arg("-c").arg(script).arg("sh").arg(&socket).stdin(Stdio::null()));
     let pid: i32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
     assert!(alive(pid));
@@ -1010,10 +1013,12 @@ fn a_front_left_from_before_is_ended_by_the_launcher_that_takes_over_and_the_one
 fn a_front_that_does_not_end_with_its_stdin_is_killed_as_the_launcher_stops() {
     let mut station = Station::new("frontstuck");
     // a front whose thread reading stdin is held: its end of the pipe is never read
-    let path = station.app.join("station/stillfail-reader");
+    let path = station.app.join(FRONT_IN_APP);
     let fronts = station.data.join("fronts");
-    std::fs::write(&path, format!("#!/bin/sh\necho $$ >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec sleep 1000000\n", fronts.display())).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exec_script(
+        &path,
+        &format!("{SAYS_MESH}echo $$ >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec sleep 1000000\n", fronts.display()),
+    );
     station.start("");
     station.up();
     let front = station.fronts()[0];
@@ -1103,10 +1108,9 @@ fn a_front_given_up_is_started_again_and_the_node_serving_hands_over_to_one_link
 
 /// A front in the release that answers on its socket (fixtures/front.cjs, on the tests' Node).
 fn release_answering_front(station: &Station) {
-    let path = station.app.join("station/stillfail-reader");
+    let path = station.app.join(FRONT_IN_APP);
     let js = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/front.cjs");
-    std::fs::write(&path, format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", node(), js.display())).unwrap();
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exec_script(&path, &format!("{SAYS_MESH}exec '{}' '{}' \"$@\"\n", node(), js.display()));
 }
 
 impl Station {
@@ -1169,12 +1173,12 @@ fn the_launcher_lives_through_telling_a_node_whose_end_of_the_control_socket_clo
     until("the Node gone", || (!alive(node)).then_some(()));
 }
 
-/// The front program the release has (station/mb's reader), where the test is given one (STILLFAIL_TEST_READER: `node
-/// scripts/native.ts file reader`); else the test says it skips.
-fn reader() -> Option<PathBuf> {
-    let given = std::env::var_os("STILLFAIL_TEST_READER").map(PathBuf::from).filter(|p| p.is_file());
+/// The front program the release has (`stillfail-pion`), where the test is given one (STILLFAIL_TEST_PION); else the
+/// test says it skips.
+fn pion_program() -> Option<PathBuf> {
+    let given = std::env::var_os("STILLFAIL_TEST_PION").map(PathBuf::from).filter(|p| p.is_file());
     if given.is_none() {
-        eprintln!("skipped: no STILLFAIL_TEST_READER (the reader program to run as the front)");
+        eprintln!("skipped: no STILLFAIL_TEST_PION (the Pion program to run as the front)");
     }
     given
 }
@@ -1191,16 +1195,16 @@ fn ask_front(socket: &Path, line: &str) -> String {
 
 #[test]
 fn the_release_s_front_answers_an_ask_it_has_no_operation_for_and_lives_through_writing_to_a_closed_socket() {
-    let Some(program) = reader() else { return };
+    let Some(program) = pion_program() else { return };
     let mut station = Station::new("realfront");
-    std::os::unix::fs::symlink(&program, station.app.join("station/stillfail-reader")).unwrap();
+    std::os::unix::fs::symlink(&program, station.app.join(FRONT_IN_APP)).unwrap();
     station.start("");
     station.up();
     let socket = station.data.join("run/front.sock");
     let front = until("the front listening", || {
         let log = station.launcher_log();
         let at = log.find("the front listens (pid ")?;
-        log[at + 23..].split(')').next()?.parse::<i32>().ok()
+        log[at + 23..].split([',', ')']).next()?.parse::<i32>().ok()
     });
     // What the launcher asks it (front.rs `answers`): an answer of the same id, an error.
     let said: Value = serde_json::from_str(&ask_front(&socket, "{\"id\":1,\"op\":\"answers\"}\n")).unwrap();
@@ -1225,170 +1229,40 @@ fn the_release_s_front_answers_an_ask_it_has_no_operation_for_and_lives_through_
     until("the front to end with the launcher", || (!alive(front)).then_some(()));
 }
 
-impl Station {
-    /// A release of the MoonBit station alone (scripts/station-bundle.sh): no `node/`, no `station/main.js`, only
-    /// `station/stillfail-reader`, here a stand-in program that is both the front (`--builder mesh …`: fixtures/front.cjs)
-    /// and the station (`run …` and every other command: fixtures/main.js, copied outside the release as a CommonJS
-    /// script, beside no package.json that says otherwise). The launcher is
-    /// given a Node that is not there, so nothing it starts can be run on Node.
-    fn moonbit(name: &str) -> Station {
-        let station = Station::new(name);
-        std::fs::remove_file(station.app.join("station/main.js")).unwrap();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let program = station.app.join("station/stillfail-reader");
-        let main = station.dir.join("stand-in.cjs");
-        std::fs::copy(fixtures.join("main.js"), &main).unwrap();
-        std::fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in --builder) exec '{node}' '{front}' \"$@\" ;; esac\nexec '{node}' '{main}' \"$@\"\n",
-                node = node(),
-                front = fixtures.join("front.cjs").display(),
-                main = main.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert!(!station.app.join("node").exists() && !station.app.join("station/main.js").exists());
-        station
-    }
-
-    fn moonbit_command(&self, times: &str) -> Command {
-        let mut command = self.command(times);
-        command.env("STILLFAIL_NODE", self.dir.join("no-node-here"));
-        command
-    }
-
-    fn start_moonbit(&mut self, times: &str) {
-        let child = spawn(self.moonbit_command(times).args(self.run_args()));
-        self.launcher = Some(child);
-    }
-}
-
-#[test]
-fn a_release_of_the_moonbit_station_alone_runs_it_with_the_same_arguments_and_its_front() {
-    let mut station = Station::moonbit("mb-ports");
-    station.start_moonbit("");
-    let said = station.up();
-    assert_eq!(said["pid"], station.pid());
-    assert_eq!(said["version"], "0.1.0");
-    let (mcp, admin) = station.ports();
-    let first = station.started()[0];
-    assert_ne!(first, station.pid());
-    // The release's program itself (exec'd by the stand-in: the same process), told what Node was told.
-    let (app, data) = (station.app.display(), station.data.display());
-    assert_eq!(station.log()[0].2, format!("start run --app {app} --data {data} --launcher-fds 3,4,5 --launcher-carries --launcher-heartbeat --launcher-installer"));
-    assert!(station.said(first, "heartbeat asked"));
-    assert_eq!(ask(mcp).unwrap(), format!("{first} mcp"));
-    assert_eq!(ask(admin).unwrap(), format!("{first} admin"));
-    // The same program as its front, the station told it.
-    let socket = station.data.join("run/front.sock");
-    until("the station to say its front", || station.log().into_iter().any(|(_, p, w)| p == first && w.starts_with("front ")).then_some(()));
-    assert!(station.said(first, &format!("front {}", socket.display())), "{:?}", station.log());
-    assert_eq!(station.fronts().len(), 1);
-    assert!(!station.launcher_log().contains("no-node-here"), "{}", station.launcher_log());
-    station.signal(libc::SIGTERM);
-    assert!(station.wait().success());
-    assert!(station.said(first, "got stop") && station.said(first, "exit"));
-}
-
-#[test]
-fn the_moonbit_station_is_handed_over_on_sigusr2_carrying_what_it_held_and_drains_and_stops_as_node_did() {
-    let mut station = Station::moonbit("mb-handover");
-    station.start_moonbit("");
-    station.up();
-    let old = answered_by(station.mcp());
-    station.conf("version=0.2.0\n");
-    station.signal(libc::SIGUSR2);
-    let after = until("station.json of the new version", || station.station_json().filter(|s| s["version"] == "0.2.0"));
-    assert_eq!(after["pid"], station.pid(), "the pid stays");
-    let new = *station.started().last().unwrap();
-    assert_ne!(new, old);
-    assert_eq!(answered_by(station.mcp()), new);
-    assert_eq!(answered_by(station.admin()), new);
-    assert!(station.said_at(new, "ready") < station.said_at(old, "got handover"));
-    assert!(station.said(old, "exit") && !alive(old));
-    until("what the old one held carried over", || station.said(new, &format!(r#"got carried {{"from":{old}}}"#)).then_some(()));
-    assert!(station.file("handoff-failed").is_none());
-    // One front all along, told to the new one.
-    assert_eq!(station.fronts().len(), 1);
-    assert!(station.said(new, &format!("front {}", station.data.join("run/front.sock").display())));
-    // SIGUSR1: drained; SIGHUP: passed on; SIGTERM: stopped.
-    station.signal(libc::SIGUSR1);
-    until("run/drained", || station.file("drained").filter(|d| d == "idle\n"));
-    assert!(station.said(new, "got drain"));
-    station.signal(libc::SIGHUP);
-    until("hup", || station.said(new, "got hup").then_some(()));
-    assert_eq!(answered_by(station.admin()), new);
-    let fronts = station.fronts();
-    station.signal(libc::SIGTERM);
-    assert!(station.wait().success());
-    assert!(station.said(new, "got stop"));
-    until("the front to end with the launcher", || (!alive(fronts[0])).then_some(()));
-}
-
-#[test]
-fn the_moonbit_station_s_commands_are_its_own_with_the_same_arguments_and_its_release_is_found_above_the_launcher() {
-    let station = Station::moonbit("mb-exec");
-    let (app, data) = (station.app.to_str().unwrap(), station.data.to_str().unwrap());
-    let run = |command: &mut Command, args: &[&str]| {
-        let child = spawn(command.args(args).stdout(Stdio::piped()));
-        let pid = child.id();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(7), "{args:?}");
-        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
-        // Exec'd: the same process.
-        assert_eq!(said["pid"], pid, "{args:?}");
-        said
-    };
-    for args in [vec!["status", "--app", app, "--data", data], vec!["update", "--beta", "--app", app, "--data", data], vec!["heap", "--app", app, "--data", data], vec!["id", "--app", app, "--data", data]] {
-        let said = run(&mut station.moonbit_command(""), &args);
-        assert_eq!(said["args"], serde_json::json!(args));
-    }
-    // With no --app (bin/stillfail gives none to `status`): the release above the launcher, as an update lays it out.
-    let dir = station.app.join("mesh/target/release");
-    std::fs::create_dir_all(&dir).unwrap();
-    let launcher = dir.join("stillfail-station");
-    std::fs::copy(BUILT, &launcher).unwrap();
-    let mut command = Command::new(&launcher);
-    command.env_remove("STILLFAIL_DATA").env_remove("STILLFAIL_NODE").env_remove("STILLFAIL_MB_READER").stdin(Stdio::null());
-    let said = run(&mut command, &["heap", "--data", data]);
-    assert_eq!(said["args"], serde_json::json!(["heap", "--data", data]));
-}
-
-/// Installs an executable script atomically via temp file + rename.
+/// Installs an executable script atomically via a short-lived child process so the parent test binary never holds a
+/// writable fd across concurrent `fork()` calls (preventing Linux `ETXTBSY`). Spawns via `spawn()` so `FORKS`
+/// protects concurrent macOS socket creation from inheriting listening fds.
 fn write_exec_script(path: &Path, body: &str) {
+    use std::io::Write;
     static SCRIPT_SEQ: AtomicUsize = AtomicUsize::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     let tmp = path.with_extension(format!("tmp-{}", SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&tmp, body).unwrap();
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    std::fs::rename(&tmp, path).unwrap();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "cat > \"$1\" && chmod 0755 \"$1\" && mv \"$1\" \"$2\"", "sh"])
+        .arg(&tmp)
+        .arg(path)
+        .stdin(Stdio::piped());
+    let mut child = spawn(&mut cmd);
+    let write_err = child.stdin.take().unwrap().write_all(body.as_bytes()).err();
+    let status = child.wait().expect("wait sh writing test script");
+    assert!(status.success(), "write_exec_script failed for {}: {status} (write: {write_err:?})", path.display());
+    assert!(write_err.is_none(), "write_exec_script write failed for {}: {write_err:?}", path.display());
 }
 
-/// Installs tagged MB and Pion front stand-ins that append "<tag> <pid>" to `<data>/fronts-engines`.
-fn install_dual_fronts(station: &Station, pion_version: &str, pion_fail_listen: bool) {
+/// Installs a Pion front stand-in answering `--version` with `version` that appends "pion <pid>" to
+/// `<data>/fronts-engines` (or, `fail_listen`, exits before it listens).
+fn install_pion_front(station: &Station, version: &str, fail_listen: bool) {
     let log_file = station.data.join("fronts-engines");
-    write_exec_script(
-        &station.app.join("station/stillfail-reader"),
-        &format!(
-            "#!/bin/sh\necho \"mb $$\" >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec cat > /dev/null\n",
-            log_file.display()
-        ),
-    );
-    let pion_run = if pion_fail_listen {
+    let run = if fail_listen {
         "exit 1\n".to_string()
     } else {
-        format!(
-            "echo \"pion $$\" >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec cat > /dev/null\n",
-            log_file.display()
-        )
+        format!("echo \"pion $$\" >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec cat > /dev/null\n", log_file.display())
     };
     write_exec_script(
-        &station.app.join("station/stillfail-pion"),
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\n{}",
-            pion_version, pion_run
-        ),
+        &station.app.join(FRONT_IN_APP),
+        &format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{version}'\n  exit 0\nfi\n{run}"),
     );
 }
 
@@ -1409,20 +1283,35 @@ fn write_config(station: &Station, json_text: &str) {
     std::fs::rename(&tmp, station.data.join("config.json")).unwrap();
 }
 
+impl Station {
+    fn node_said_front(&self, node: i32) -> String {
+        until("the Node to say its front", || self.log().into_iter().find(|(_, p, w)| *p == node && w.starts_with("front ")).map(|(_, _, w)| w))
+    }
+}
+
 #[test]
-fn pion_front_starts_when_config_selects_pion() {
-    let mut station = Station::new("front-pion-start");
-    install_dual_fronts(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
+fn a_config_whose_readers_say_mb_runs_the_pion_front_and_keeps_it_across_handovers() {
+    let mut station = Station::new("front-readers-mb");
+    install_pion_front(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
+    // As the rescue stations' config.json has it, and once the way to roll the front back: no engine choice now.
+    write_config(&station, r#"{"http":{"port":0},"readers":{"*":"mb"}}"#);
     station.start("");
     station.up();
     let socket = station.data.join("run/front.sock");
     let first = station.started()[0];
-    until("node to log front", || station.log().into_iter().any(|(_, p, w)| p == first && w.starts_with("front ")).then_some(()));
-    assert!(station.said(first, &format!("front {}", socket.display())));
+    assert_eq!(station.node_said_front(first), format!("front {}", socket.display()));
     let entries = front_engine_log(&station);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0].0, "pion");
+    assert!(alive(entries[0].1));
+    // Saying "mb" for the front itself, then a handover: the same front, told to the new Node.
+    write_config(&station, r#"{"http":{"port":0},"readers":{"*":"mb","mesh":"mb"}}"#);
+    station.conf("version=0.2.0\n");
+    station.signal(libc::SIGUSR2);
+    until("handover to 0.2.0", || station.station_json().filter(|s| s["version"] == "0.2.0"));
+    let second = *station.started().last().unwrap();
+    assert_eq!(station.node_said_front(second), format!("front {}", socket.display()));
+    assert_eq!(front_engine_log(&station), entries);
     assert!(alive(entries[0].1));
     station.signal(libc::SIGTERM);
     assert!(station.wait().success());
@@ -1430,58 +1319,9 @@ fn pion_front_starts_when_config_selects_pion() {
 }
 
 #[test]
-fn sigusr2_switches_front_engine_between_mb_and_pion() {
-    let mut station = Station::new("front-sigusr2-switch");
-    install_dual_fronts(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
-    station.start("");
-    station.up();
-    let socket = station.data.join("run/front.sock");
-    let initial = front_engine_log(&station);
-    assert_eq!(initial.len(), 1);
-    assert_eq!(initial[0].0, "mb");
-    let mb1 = initial[0].1;
-    assert!(alive(mb1));
-
-    // Switch mb -> pion via config.json + SIGUSR2.
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
-    station.conf("version=0.2.0\n");
-    station.signal(libc::SIGUSR2);
-    until("handover to 0.2.0", || station.station_json().filter(|s| s["version"] == "0.2.0"));
-    let after_pion = front_engine_log(&station);
-    assert_eq!(after_pion.len(), 2, "{after_pion:?}");
-    assert_eq!(after_pion[1].0, "pion");
-    let pion1 = after_pion[1].1;
-    until("old mb front gone", || (!alive(mb1)).then_some(()));
-    assert!(alive(pion1));
-    let node2 = *station.started().last().unwrap();
-    until("node2 to log front", || station.log().into_iter().any(|(_, p, w)| p == node2 && w.starts_with("front ")).then_some(()));
-    assert!(station.said(node2, &format!("front {}", socket.display())));
-
-    // Roll back pion -> mb via config.json + SIGUSR2.
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"mb"}}"#);
-    station.conf("version=0.3.0\n");
-    station.signal(libc::SIGUSR2);
-    until("handover to 0.3.0", || station.station_json().filter(|s| s["version"] == "0.3.0"));
-    let after_mb = front_engine_log(&station);
-    assert_eq!(after_mb.len(), 3, "{after_mb:?}");
-    assert_eq!(after_mb[2].0, "mb");
-    let mb2 = after_mb[2].1;
-    until("old pion front gone", || (!alive(pion1)).then_some(()));
-    assert!(alive(mb2));
-    let node3 = *station.started().last().unwrap();
-    until("node3 to log front", || station.log().into_iter().any(|(_, p, w)| p == node3 && w.starts_with("front ")).then_some(()));
-    assert!(station.said(node3, &format!("front {}", socket.display())));
-
-    station.signal(libc::SIGTERM);
-    assert!(station.wait().success());
-    until("final mb front gone", || (!alive(mb2)).then_some(()));
-}
-
-#[test]
 fn renew_persists_pion_engine_and_keeps_front_when_unchanged() {
     let mut station = Station::new("front-pion-renew");
-    install_dual_fronts(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
+    install_pion_front(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
     station.start("");
     station.up();
     let initial = front_engine_log(&station);
@@ -1489,12 +1329,12 @@ fn renew_persists_pion_engine_and_keeps_front_when_unchanged() {
     assert_eq!(initial[0].0, "pion");
     let pion_pid = initial[0].1;
 
-    // Trigger launcher renew with unchanged engine: Pion front must stay alive and not restart.
+    // Trigger launcher renew: the Pion front must stay alive and not restart.
     release_launcher(&station, "exec \"$BUILT\" \"$@\"\n");
     station.conf("version=0.2.0\n");
     station.signal(libc::SIGUSR2);
     until("renew handover to 0.2.0", || station.station_json().filter(|s| s["version"] == "0.2.0"));
-    assert_eq!(front_engine_log(&station), initial, "unchanged Pion front must not be restarted across renew");
+    assert_eq!(front_engine_log(&station), initial, "the Pion front must not be restarted across renew");
     assert!(alive(pion_pid));
 
     station.signal(libc::SIGTERM);
@@ -1503,80 +1343,53 @@ fn renew_persists_pion_engine_and_keeps_front_when_unchanged() {
 }
 
 #[test]
-fn pion_probe_failure_and_listen_failure_fall_back_to_mb() {
-    // Subcase A: --version lacks exact `mesh` (only `mesh2`) -> falls back to MB and keeps MB across SIGUSR2.
-    let mut station_probe = Station::new("front-pion-probe-fb");
-    install_dual_fronts(&station_probe, "stillfail-pion 0.1.0 modes:footprint,mesh2", false);
-    write_config(&station_probe, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
-    station_probe.start("");
-    station_probe.up();
-    let entries_a = front_engine_log(&station_probe);
-    assert_eq!(entries_a.len(), 1, "{entries_a:?}");
-    assert_eq!(entries_a[0].0, "mb");
-    assert!(alive(entries_a[0].1));
-    station_probe.conf("version=0.2.0\n");
-    station_probe.signal(libc::SIGUSR2);
-    until("handover A to 0.2.0", || station_probe.station_json().filter(|s| s["version"] == "0.2.0"));
-    assert_eq!(front_engine_log(&station_probe), entries_a, "fallback MB front must not restart on SIGUSR2");
-    assert!(alive(entries_a[0].1));
-    station_probe.signal(libc::SIGTERM);
-    assert!(station_probe.wait().success());
-    until("mb fallback A gone", || (!alive(entries_a[0].1)).then_some(()));
-
-    // Subcase B: --version advertises `mesh`, but Pion exits before listening -> falls back to MB and keeps MB across SIGUSR2.
-    let mut station_listen = Station::new("front-pion-listen-fb");
-    install_dual_fronts(&station_listen, "stillfail-pion 0.1.0 modes:footprint,mesh", true);
-    write_config(&station_listen, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
-    station_listen.start("");
-    station_listen.up();
-    let entries_b = front_engine_log(&station_listen);
-    assert_eq!(entries_b.len(), 1, "{entries_b:?}");
-    assert_eq!(entries_b[0].0, "mb");
-    assert!(alive(entries_b[0].1));
-    station_listen.conf("version=0.2.0\n");
-    station_listen.signal(libc::SIGUSR2);
-    until("handover B to 0.2.0", || station_listen.station_json().filter(|s| s["version"] == "0.2.0"));
-    assert_eq!(front_engine_log(&station_listen), entries_b, "fallback MB front must not restart on SIGUSR2");
-    assert!(alive(entries_b[0].1));
-    station_listen.signal(libc::SIGTERM);
-    assert!(station_listen.wait().success());
-    until("mb fallback B gone", || (!alive(entries_b[0].1)).then_some(()));
-}
-
-#[test]
-fn pion_only_install_rolls_back_to_direct_bind_on_sigusr2() {
-    let mut station = Station::new("front-pion-only-rollback");
-    let log_file = station.data.join("fronts-engines");
-    // Only install stillfail-pion (no stillfail-reader in app/station).
-    write_exec_script(
-        &station.app.join("station/stillfail-pion"),
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'stillfail-pion 0.1.0 modes:footprint,mesh\\n'\n  exit 0\nfi\necho \"pion $$\" >> '{}'\nprintf '{{\"listening\":\"%s\",\"streams\":8}}\\n' \"$4\"\nexec cat > /dev/null\n",
-            log_file.display()
-        ),
-    );
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"pion"}}"#);
+fn a_front_of_the_launcher_before_pion_only_fronts_taken_up_at_renew_is_replaced_by_the_pion_front() {
+    let mut station = Station::new("front-take-up-old");
+    install_pion_front(&station, "stillfail-pion 0.1.0 modes:footprint,mesh", false);
     station.start("");
     station.up();
     let initial = front_engine_log(&station);
     assert_eq!(initial.len(), 1, "{initial:?}");
-    assert_eq!(initial[0].0, "pion");
-    let pion_pid = initial[0].1;
-    assert!(alive(pion_pid));
-
-    // Roll back to "mb" on a Pion-only install: Pion front must end and the next Node must bind directly (`front none`).
-    write_config(&station, r#"{"http":{"port":0},"readers":{"mesh":"mb"}}"#);
+    let old = initial[0].1;
+    // The release's launcher, given what this one hands on as a launcher before Pion-only fronts wrote it for the front
+    // it ran there (`"engine":"mb"`, the reader's `--builder mesh`).
+    release_launcher(
+        &station,
+        "n=$#; take=0\nfor a in \"$@\"; do\n  if [ $take = 1 ]; then a=$(printf '%s' \"$a\" | sed 's/\"engine\":\"pion\"/\"engine\":\"mb\"/; s/\"requested\":\"pion\"/\"requested\":\"mb\"/'); take=0; fi\n  [ \"$a\" = --resume ] && take=1\n  set -- \"$@\" \"$a\"\ndone\nshift $n\nexec \"$BUILT\" \"$@\"\n",
+    );
     station.conf("version=0.2.0\n");
     station.signal(libc::SIGUSR2);
-    until("handover to 0.2.0", || station.station_json().filter(|s| s["version"] == "0.2.0"));
-    until("pion front ended on rollback", || (!alive(pion_pid)).then_some(()));
-    let node2 = *station.started().last().unwrap();
-    until("node2 to log front", || station.log().into_iter().any(|(_, p, w)| p == node2 && w.starts_with("front ")).then_some(()));
-    assert!(station.said(node2, "front none"), "{:?}", station.log());
-    assert_eq!(front_engine_log(&station), initial, "no second front started");
-
+    until("renew handover to 0.2.0", || station.station_json().filter(|s| s["version"] == "0.2.0"));
+    let after = front_engine_log(&station);
+    assert_eq!(after.len(), 2, "the old front replaced once by a Pion one: {after:?} {}", station.launcher_log());
+    assert_eq!(after[1].0, "pion");
+    let new = after[1].1;
+    until("the old front gone", || (!alive(old)).then_some(()));
+    assert!(alive(new));
+    assert!(station.launcher_log().contains(r#"runs engine "mb", not the release's pion"#), "{}", station.launcher_log());
+    let node = *station.started().last().unwrap();
+    assert_eq!(station.node_said_front(node), format!("front {}", station.data.join("run/front.sock").display()));
+    assert_eq!(station.file("front.pid").map(|p| p.trim().to_string()), Some(new.to_string()));
     station.signal(libc::SIGTERM);
     assert!(station.wait().success());
+    until("the Pion front to end with the launcher", || (!alive(new)).then_some(()));
+}
+
+#[test]
+fn a_pion_program_that_fails_its_probe_or_does_not_listen_leaves_nodes_binding_the_endpoint_themselves() {
+    // `--version` without an exact `mesh` (only `mesh2`), and one that passes its probe but exits before listening.
+    for (name, version, fail_listen) in [("front-pion-probe-fails", "stillfail-pion 0.1.0 modes:footprint,mesh2", false), ("front-pion-no-listen", "stillfail-pion 0.1.0 modes:footprint,mesh", true)] {
+        let mut station = Station::new(name);
+        install_pion_front(&station, version, fail_listen);
+        station.start("");
+        station.up();
+        let first = station.started()[0];
+        assert_eq!(station.node_said_front(first), "front none", "{}", station.launcher_log());
+        assert!(front_engine_log(&station).is_empty());
+        assert_eq!(station.file("front.pid"), None);
+        station.signal(libc::SIGTERM);
+        assert!(station.wait().success());
+    }
 }
 
 #[test]

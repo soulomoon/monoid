@@ -99,7 +99,7 @@ function listen() {
 const ends = (events: RuntimeEvent[]) => events.filter((e) => e.type === "turnEnded");
 const ended = (k: number) => (events: RuntimeEvent[]) => ends(events).length >= k;
 const deltas = (events: RuntimeEvent[]) => events.flatMap((e) => (e.type === "live" && e.event.kind === "delta" ? [e.event.text] : []));
-/// What the deltas said, joined: read by the MoonBit program, an item's that come together are told as one.
+/// What the deltas said, joined: read by the reader, an item's that come together are told as one.
 const said = (events: RuntimeEvent[]) => deltas(events).join("");
 const outcome = (events: RuntimeEvent[], k = 0) => (ends(events)[k] as Extract<RuntimeEvent, { type: "turnEnded" }>).outcome;
 const starts = (dump: string) => readFileSync(dump, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -215,6 +215,33 @@ describe("the Codex driver", { concurrency: true }, () => {
     assert.deepEqual(start.params.config.mcp_servers, { configured: { enabled: false } });
     await session.dispose();
   });
+
+  test("a text-only request disables plugins without configuring their MCP servers", async () => {
+    const d = driver();
+    const p = profile();
+    p.env = { ...(p.env as Record<string, string>), FAKE_MCP_PLUGIN: "1", FAKE_MCP_CONFIGURED: "1" };
+    const session = await d.open(options(p, { textOnly: true }), listen().push);
+    const start = stdin(p.dump).find((m) => m.method === "thread/start");
+    assert.equal(start.params.config["features.plugins"], false);
+    assert.deepEqual(start.params.config.mcp_servers, { configured: { enabled: false } });
+    await session.dispose();
+  });
+
+  for (const apps of ["synthetic", "configured"]) {
+    test(`a text-only request disables tools with a ${apps} codex_apps server`, async () => {
+      const d = driver();
+      const p = profile();
+      p.env = { ...(p.env as Record<string, string>), FAKE_CODEX_APPS: apps, FAKE_MCP_CONFIGURED: "1" };
+      const session = await d.open(options(p, { textOnly: true }), listen().push);
+      const start = stdin(p.dump).find((m) => m.method === "thread/start");
+      assert.equal(start.params.config["features.apps"], false);
+      const disabled = { enabled: false };
+      assert.deepEqual(start.params.config.mcp_servers, apps === "synthetic"
+        ? { configured: disabled }
+        : { configured: disabled, codex_apps: disabled });
+      await session.dispose();
+    });
+  }
 
   test("a text-only request disables servers added by the working directory before sending any text", async () => {
     const d = driver();
@@ -465,11 +492,11 @@ describe("the Codex driver", { concurrency: true }, () => {
     }
     assert.deepEqual(outcome(events, 0), { kind: "failed", reason: "auth", message: "unauthorized: token expired" });
     assert.deepEqual(outcome(events, 1), { kind: "failed", reason: "rate_limit", message: "usage limit reached" });
-    assert.deepEqual(outcome(events, 2), { kind: "failed", reason: "model", message: "model not supported" });
-    // (each `codexErrorInfo`'s reason as the TypeScript station told it: mb/src/codex, its tests, from codex-cases.ts)
+    assert.deepEqual(outcome(events, 2), { kind: "failed", reason: "model_unsupported", message: "model not supported" });
+    // (each `codexErrorInfo`'s reason as the TypeScript station told it: stillfail-pion its tests, from codex-cases.ts)
   });
 
-  // The program reads each thread's notifications (mb/src/codex): what a session is told is what the TypeScript station
+  // The program reads each thread's notifications (stillfail-pion): what a session is told is what the TypeScript station
   // made of the same lines of the app-server's output (codex-reference.ts), but for its words told together.
   test("a session is told what the TypeScript station made of its thread's notifications", async () => {
     const d = driver();

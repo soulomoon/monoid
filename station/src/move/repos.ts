@@ -11,8 +11,8 @@ import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile }
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Refused, withBytes, type Bytes } from "../mesh/bus.ts";
 import { fileBytes } from "../mesh/files.ts";
-import { stationLang, tr } from "../ops/i18n.ts";
-import { type Item, type ItemState, type Module, type PlanReads, type Progress, Said, unanswered, notAnswered } from "./module.ts";
+import { code, type NoticeCode, render } from "../ops/notice-code.ts";
+import { type Item, type ItemState, type Module, type PlanReads, type Progress, unanswered, notAnswered } from "./module.ts";
 import type { Told } from "./told.ts";
 import { SHARED_REPO_CLONE_CONFIG_ARGS } from "../ops/repo-branches.ts";
 
@@ -57,11 +57,15 @@ export async function worktreesKept(dir: string): Promise<{ repo: string; url: s
 }
 
 /// A clone refused for want of a login, in words that say what to do (null: another failure).
-export function cloneLogin(error: string, url: string, station: string): string | null {
+export function cloneLogin(error: string, url: string, station: string): NoticeCode | null {
   if (!/Authentication failed|could not read Username|terminal prompts disabled|Permission denied \(publickey|Repository not found|access denied/i.test(error)) return null;
   const host = /^[a-z]+:\/\/(?:[^@/]*@)?([^/:]+)/i.exec(url)?.[1] ?? /^[^@]+@([^:]+):/.exec(url)?.[1] ?? url;
-  return tr(stationLang(), "station.move.why.cloneLogin", { station, url, host });
+  return code("station.move.why.cloneLogin", { station, url, host });
 }
+
+/// How a clone there failed, as `move.repo.made` tells it: the station's own words (`said`), else the error as it came.
+type CloneFailed = { error: string; said: boolean };
+const madeOf = (c: NoticeCode): CloneFailed => ({ error: render(c), said: true });
 
 /// The remote of the canonical clone a linked worktree at `dir` hangs on (its `.git` a file naming it), as its config
 /// says it: null for a directory that is none.
@@ -192,17 +196,18 @@ export class ReposModule implements Module {
     if (repo === undefined) throw new Error(`repository ${item.label} is not here`);
     const url = item.id.slice(5);
     // (cloned there by itself, told back as it ends: a clone of minutes waits on no request's answer)
-    const told = new Promise<{ error: string; said: boolean } | null>((resolve) => this.#cloning.set(url, { done: resolve }));
+    const told = new Promise<CloneFailed | null>((resolve) => this.#cloning.set(url, { done: resolve }));
     let late = () => {};
     const there = this.#d.name?.(to) ?? to.slice(0, 12);
-    const deadline = new Promise<{ error: string; said: boolean } | null>((resolve) => (late = this.#d.after?.(CLONE_WAIT_MS, () => resolve({ error: tr(stationLang(), "station.move.why.cloneLate", { url, station: there, minutes: CLONE_WAIT_MS / 60_000 }), said: true })) ?? (() => {}))); // timer: a deadline for the clone there
+    const deadline = new Promise<CloneFailed | null>((resolve) => (late = this.#d.after?.(CLONE_WAIT_MS, () => resolve(madeOf(code("station.move.why.cloneLate", { url, station: there, minutes: CLONE_WAIT_MS / 60_000 })))) ?? (() => {}))); // timer: a deadline for the clone there
     try {
       const made = await this.#d.ask(to, { method: "move.repo.make", url, name: basename(repo) });
       if (made?.cloning === true) {
         const failed = await Promise.race([told, deadline]);
         // (a clone refused for want of a login says what to do, `cloneLogin`; anything else is the error as it came,
-        // said in the station's words by the scheduler and logged: move/module.ts `sayOf`)
-        if (failed !== null) throw failed.said ? new Said(failed.error) : new Error(failed.error);
+        // said in the station's words by the scheduler and logged: move/module.ts `sayOf`; the other station's own words
+        // are said as they came)
+        if (failed !== null) throw failed.said ? new Refused(failed.error) : new Error(failed.error);
       }
     } finally {
       late();
@@ -303,7 +308,7 @@ export class ReposModule implements Module {
           () => null,
           (e: Error) => {
             const said = cloneLogin(e.message, url, this.#d.name?.(this.#d.here()) ?? this.#d.here()?.slice(0, 12) ?? "");
-            return said !== null ? { error: said, said: true } : { error: `the clone of ${url} failed there: ${e.message.split("\n").filter(Boolean).at(-1) ?? e.message}`, said: false };
+            return said !== null ? madeOf(said) : { error: `the clone of ${url} failed there: ${e.message.split("\n").filter(Boolean).at(-1) ?? e.message}`, said: false };
           },
         ).then((failed) => this.#d.ask(peer, { method: "move.repo.made", url, ...(failed !== null ? failed : {}) }).catch(() => {}));
         this.#clones.set(url, clone.finally(() => this.#clones.delete(url)));

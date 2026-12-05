@@ -1,5 +1,5 @@
 import { devicePage, escape } from "./page";
-import { cloudProduct, requestLang, setCloud, tr, type Lang } from "./i18n.ts";
+import { cloudProduct, legalPrefix, requestLang, setCloud, tr, type Lang } from "./i18n.ts";
 import { asOrigin } from "./guests.ts";
 import { asProductOf } from "./here.ts";
 import { appleAccount, appleAuthorizeUrl, appleConfigured, appleIdentity, appleName, sealAppleToken } from "./apple";
@@ -129,7 +129,7 @@ function redirect(location: string, cookies: string): Response {
 /** A link to one of the legal pages on the current product's site (terms, privacy; en/ the English), opened beside the sign-in. */
 function legalLink(lang: Lang, page: "terms" | "privacy"): string {
   const site = cloudProduct().id === "monoid" ? "https://monoid.build" : "https://still.fail";
-  return `<a href="${site}/${lang === "zh" ? "" : "en/"}${page}" target="_blank" rel="noopener">${tr(lang, `cloud.login.choose.${page}`)}</a>`;
+  return `<a href="${site}/${legalPrefix(lang)}${page}" target="_blank" rel="noopener">${tr(lang, `cloud.login.choose.${page}`)}</a>`;
 }
 
 /** One login attempt, single-use callback and PKCE code, removed on its alarm. */

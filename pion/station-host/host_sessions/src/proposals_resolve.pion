@@ -1,0 +1,500 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Inline project-creation proposal resolution (POST /threads/:id/proposals/:id/resolve, api/routes/projects.ts +
+// store.ts `resolveProposal`). Records the decision in `proposal_outcomes` without mutating append-only `entries`,
+// reconciles crash-interrupted accepts against PROJECTS.jsonl, syncs project registration, and emits SSE updates.
+
+struct UnsyncedAccept {
+  project : String
+  resolved_at : Int64
+  op_id : String
+}
+
+struct ProposalInfoSync {
+  needed : Bool
+  note : Option[base_codec::Json]
+  refs : Option[base_codec::Json]
+  op_id : Option[String]
+}
+
+struct AcceptFields {
+  final_name : String
+  db_note : Option[String]
+  out_note : Option[base_codec::Json]
+  db_refs : Option[String]
+  out_refs : Option[base_codec::Json]
+}
+
+struct ResolveOutcome {
+  proposal : base_codec::Json
+  thread : base_codec::Json
+  already_resolved : Bool
+  emit_now : Bool
+  info_sync : ProposalInfoSync
+}
+
+fn proposal_uuid() -> String {
+  match station_sys::random_hex(16) {
+    Ok(h) if h.length() >= 32 => h.slice(0,8) + "-" + h.slice(8,12) + "-" + h.slice(12,16) + "-" + h.slice(16,20) + "-" + h.slice(20,32)
+    Ok(h) => h
+    Err(_) => "00000000-0000-0000-0000-000000000000"
+  }
+}
+
+fn decode_info_note(v : base_codec::Json) -> Option[base_codec::Json] {
+  match v {
+    Str(s) => if s == "" { Some(base_codec::json_null()) } else { Some(base_codec::json_str(s)) }
+    _ => None
+  }
+}
+
+fn decode_info_refs(v : base_codec::Json) -> Option[base_codec::Json] {
+  match v {
+    Str(raw) => match base_codec::json_parse(raw) {
+      Ok(Arr(xs)) => {
+        let out : Array[base_codec::Json] = []
+        for x in xs {
+          match x { Str(s) if s.trim() != "" => out.push(base_codec::json_str(s.trim())); _ => () }
+        }
+        if out.length() == 0 { Some(base_codec::json_null()) } else { Some(base_codec::json_arr(out)) }
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn merge_proposal_outcome(cur : base_codec::Json, status : String, project : Option[String], resolved_by : Option[String], resolved_at : Option[Int64]) -> base_codec::Json {
+  let fs : Array[(String,base_codec::Json)] = match cur { Obj(xs) => xs.copy(); _ => [] }
+  base_codec::json_obj_set(fs,"status",base_codec::json_str(status))
+  match project {
+    Some(p) => base_codec::json_obj_set(fs,"resolvedProject",base_codec::json_str(p))
+    None => ()
+  }
+  match resolved_by {
+    Some(by) if by != "" => base_codec::json_obj_set(fs,"resolvedBy",base_codec::json_str(by))
+    _ => ()
+  }
+  match resolved_at {
+    Some(at) => base_codec::json_obj_set(fs,"resolvedAt",base_codec::json_int64(at))
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+fn normalize_accept_fields(cur : base_codec::Json, name : Option[String], note : Option[base_codec::Json], refs : Option[base_codec::Json]) -> Result[AcceptFields,String] {
+  let raw_name = match name { Some(n) => n; None => field(cur,"name") }
+  let final_name = station_store::normalize_project(raw_name)?
+  if final_name == "" { return Err("project name is required to accept a proposal") }
+  let (db_note,out_note) = match note {
+    None => {
+      let cur_note = field(cur,"note").trim()
+      if cur_note != "" { (Some(cur_note),Some(base_codec::json_str(cur_note))) } else { (None,None) }
+    }
+    Some(Null) => (Some(""),Some(base_codec::json_null()))
+    Some(Str(s)) => {
+      let t = s.trim()
+      if t == "" { (Some(""),Some(base_codec::json_null())) } else { (Some(t),Some(base_codec::json_str(t))) }
+    }
+    Some(_) => (Some(""),Some(base_codec::json_null()))
+  }
+  let (db_refs,out_refs) = match refs {
+    None => match base_codec::json_get(cur,"refs") {
+      Some(Arr(xs)) => {
+        let clean : Array[String] = []
+        for x in xs { match x { Str(s) if s.trim() != "" => clean.push(s.trim()); _ => () } }
+        if clean.length() > 0 {
+          let arr = strs(clean)
+          (Some(js_stringify(arr)),Some(arr))
+        } else { (None,None) }
+      }
+      _ => (None,None)
+    }
+    Some(Null) => (Some("[]"),Some(base_codec::json_null()))
+    Some(Arr(xs)) => {
+      let clean : Array[String] = []
+      for x in xs { match x { Str(s) if s.trim() != "" => clean.push(s.trim()); _ => () } }
+      if clean.length() == 0 {
+        (Some("[]"),Some(base_codec::json_null()))
+      } else {
+        let arr = strs(clean)
+        (Some(js_stringify(arr)),Some(arr))
+      }
+    }
+    Some(_) => (Some("[]"),Some(base_codec::json_null()))
+  }
+  Ok(AcceptFields::{final_name,db_note,out_note,db_refs,out_refs})
+}
+
+fn get_unsynced_accept_outcome(db : sql_db::Db, tid : base_codec::Json, n : base_codec::Json) -> Result[Option[UnsyncedAccept],sql_db::SqlError] {
+  match db.first("SELECT project, resolved_at, info_op_id FROM proposal_outcomes WHERE thread = ?1 AND n = ?2 AND status = 'accepted' AND info_synced = 0 AND info_op_id IS NOT NULL AND info_op_id != ''",[tid,n])? {
+    Some(r) => {
+      let project = text_column(r,"project")
+      let op_id = text_column(r,"info_op_id")
+      if project == "" || op_id == "" { return Ok(None) }
+      let resolved_at = match sql_db::row_val(r,"resolved_at") { Num(v,_) => v.to_int64(); _ => 0L }
+      Ok(Some(UnsyncedAccept::{project,resolved_at,op_id}))
+    }
+    None => Ok(None)
+  }
+}
+
+fn is_same_unsynced_accept_intent(db : sql_db::Db, tid : base_codec::Json, n : base_codec::Json, action : String, name : Option[String], note : Option[base_codec::Json], refs : Option[base_codec::Json]) -> Bool {
+  if action != "accept" { return false }
+  let outcome = match db.first("SELECT status, project, info_note, info_refs, info_synced FROM proposal_outcomes WHERE thread = ?1 AND n = ?2",[tid,n]) {
+    Ok(Some(r)) => r
+    _ => return false
+  }
+  if text_column(outcome,"status") != "accepted" { return false }
+  let synced = match sql_db::row_val(outcome,"info_synced") { Num(v,_) => v.to_int(); _ => 1 }
+  if synced != 0 { return false }
+  let entry_row = match db.first("SELECT COALESCE(e.proposal, ep.proposal) AS eff_proposal FROM entries e LEFT JOIN entry_proposals ep ON ep.thread = e.thread AND ep.n = e.n WHERE e.thread = ?1 AND e.n = ?2",[tid,n]) {
+    Ok(Some(r)) => r
+    _ => return false
+  }
+  let cur = match readops_core::parsed_proposal(sql_db::row_val(entry_row,"eff_proposal")) { Some(p) => p; None => return false }
+  match normalize_accept_fields(cur,name,note,refs) {
+    Ok(inc) => {
+      let ex_note = match sql_db::row_val(outcome,"info_note") { Str(s) => Some(s); _ => None }
+      let ex_refs = match sql_db::row_val(outcome,"info_refs") { Str(s) => Some(s); _ => None }
+      inc.final_name == text_column(outcome,"project") && inc.db_note == ex_note && inc.db_refs == ex_refs
+    }
+    Err(_) => false
+  }
+}
+
+fn mark_proposal_info_synced(db : sql_db::Db, tid : base_codec::Json, n : base_codec::Json, status : String, project : String, resolved_at : Option[Int64], op_id : Option[String]) -> Result[(Bool,Bool),sql_db::SqlError] {
+  db.tx(fn(t : sql_db::Db) -> Result[(Bool,Bool),sql_db::SqlError] {
+    let row = match t.first("SELECT status, project, resolved_at, info_synced, info_op_id FROM proposal_outcomes WHERE thread = ?1 AND n = ?2",[tid,n])? {
+      Some(r) => r
+      None => return Ok((false,false))
+    }
+    let synced = match sql_db::row_val(row,"info_synced") { Num(v,_) => v.to_int(); _ => 1 }
+    if synced != 0 { return Ok((false,false)) }
+    let r_status = text_column(row,"status")
+    if r_status != status { return Ok((false,false)) }
+    if text_column(row,"project") != project { return Ok((false,false)) }
+    match resolved_at {
+      Some(at) => {
+        let cur_at = match sql_db::row_val(row,"resolved_at") { Num(v,_) => v.to_int64(); _ => -1L }
+        if cur_at != at { return Ok((false,false)) }
+      }
+      None => ()
+    }
+    match op_id {
+      Some(id) => if text_column(row,"info_op_id") != id { return Ok((false,false)) }
+      None => ()
+    }
+    let changed = t.run("UPDATE proposal_outcomes SET info_synced = 1 WHERE thread = ?1 AND n = ?2 AND info_synced = 0",[tid,n])?
+    let updated = changed > 0
+    Ok((updated,updated && r_status == "accepted"))
+  })
+}
+
+fn emit_proposal_resolved(events : MemberEvents, tid : base_codec::Json) -> Unit {
+  events.tell("thread",base_codec::json_obj([("id",tid),("entries",base_codec::json_arr([]))]),base_codec::json_obj([("sees",base_codec::json_obj([("thread",tid)]))]),None)
+  events.tell("chat-changed",base_codec::json_obj([("thread",tid)]),base_codec::json_obj([("sees",base_codec::json_obj([("thread",tid)]))]),None)
+  events.changed([base_codec::json_obj([("type",base_codec::json_str("thread")),("id",tid)])])
+}
+
+fn resolve_proposal_in_db(db : sql_db::Db, raw_thread : String, raw_entry : String, tid : base_codec::Json, n_json : base_codec::Json, action : String, name : Option[String], target : Option[String], note : Option[base_codec::Json], refs : Option[base_codec::Json], mark_cross : Bool, resolved_by : String, now : Int64) -> Result[ResolveOutcome,(Int,String)] {
+  let tx_res = db.tx(fn(t : sql_db::Db) -> Result[ResolveOutcome,sql_db::SqlError] {
+    let thread_row = match t.first("SELECT * FROM threads WHERE id = ?1",[tid])? {
+      Some(r) => r
+      None => return Err(reject("unknown thread " + raw_thread))
+    }
+    let entry_row = match t.first("SELECT e.*, COALESCE(e.proposal, ep.proposal) AS eff_proposal FROM entries e LEFT JOIN entry_proposals ep ON ep.thread = e.thread AND ep.n = e.n WHERE e.thread = ?1 AND e.n = ?2",[tid,n_json])? {
+      Some(r) => r
+      None => return Err(reject("unknown entry " + raw_thread + ":" + raw_entry))
+    }
+    let cur = match readops_core::parsed_proposal(sql_db::row_val(entry_row,"eff_proposal")) {
+      Some(p) => p
+      None => return Err(reject("entry " + raw_thread + ":" + raw_entry + " has no project proposal"))
+    }
+    let mut replacing_unsynced = false
+    match t.first("SELECT status, project, resolved_by, resolved_at, info_note, info_refs, info_synced, info_op_id FROM proposal_outcomes WHERE thread = ?1 AND n = ?2",[tid,n_json])? {
+      Some(ex) => {
+        let ex_status = text_column(ex,"status")
+        let ex_synced = match sql_db::row_val(ex,"info_synced") { Num(v,_) => v.to_int(); _ => 1 }
+        let ex_op_id = text_column(ex,"info_op_id")
+        let has_replaceable = ex_op_id != ""
+        let replaceable = ex_status == "accepted" && ex_synced == 0 && has_replaceable
+        let mut same_replay = false
+        if replaceable && action == "accept" {
+          let inc = match normalize_accept_fields(cur,name,note,refs) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+          let ex_note = match sql_db::row_val(ex,"info_note") { Str(s) => Some(s); _ => None }
+          let ex_refs = match sql_db::row_val(ex,"info_refs") { Str(s) => Some(s); _ => None }
+          same_replay = inc.final_name == text_column(ex,"project") && inc.db_note == ex_note && inc.db_refs == ex_refs
+        }
+        if !replaceable || same_replay {
+          let ex_proj = match sql_db::row_val(ex,"project") { Str(s) => Some(s); _ => None }
+          let ex_by = match sql_db::row_val(ex,"resolved_by") { Str(s) => Some(s); _ => None }
+          let ex_at = match sql_db::row_val(ex,"resolved_at") { Num(v,_) => Some(v.to_int64()); _ => None }
+          let merged = merge_proposal_outcome(cur,ex_status,ex_proj,ex_by,ex_at)
+          let rp = field(merged,"resolvedProject")
+          let needed = ex_synced == 0 && rp != ""
+          let sync = ProposalInfoSync::{
+            needed,
+            note:decode_info_note(sql_db::row_val(ex,"info_note")),
+            refs:decode_info_refs(sql_db::row_val(ex,"info_refs")),
+            op_id:if has_replaceable { Some(ex_op_id) } else { None },
+          }
+          return Ok(ResolveOutcome::{proposal:merged,thread:readops_core::thread_json(thread_row),already_resolved:true,emit_now:false,info_sync:sync})
+        }
+        replacing_unsynced = true
+      }
+      None => ()
+    }
+    if field(cur,"status") != "pending" {
+      return Ok(ResolveOutcome::{
+        proposal:cur,
+        thread:readops_core::thread_json(thread_row),
+        already_resolved:true,
+        emit_now:false,
+        info_sync:ProposalInfoSync::{needed:false,note:None,refs:None,op_id:None},
+      })
+    }
+    let mut status = "dismissed"
+    let mut resolved_project : Option[String] = None
+    let mut db_note : Option[String] = None
+    let mut db_refs : Option[String] = None
+    let mut out_note : Option[base_codec::Json] = None
+    let mut out_refs : Option[base_codec::Json] = None
+    if action == "accept" {
+      let norm = match normalize_accept_fields(cur,name,note,refs) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+      status = "accepted"
+      resolved_project = Some(norm.final_name)
+      db_note = norm.db_note
+      out_note = norm.out_note
+      db_refs = norm.db_refs
+      out_refs = norm.out_refs
+    } else if action == "reassign" {
+      let raw_target = match target { Some(s) => s; None => name.unwrap_or("") }
+      let tgt = match station_store::normalize_project(raw_target) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+      if tgt == "" { return Err(reject("target project name is required to reassign")) }
+      status = "reassigned"
+      resolved_project = Some(tgt)
+      match note {
+        None => ()
+        Some(Null) => { db_note = Some(""); out_note = Some(base_codec::json_null()) }
+        Some(Str(s)) => {
+          let tr = s.trim()
+          if tr == "" { db_note = Some(""); out_note = Some(base_codec::json_null()) }
+          else { db_note = Some(tr); out_note = Some(base_codec::json_str(tr)) }
+        }
+        Some(_) => { db_note = Some(""); out_note = Some(base_codec::json_null()) }
+      }
+      match refs {
+        None => ()
+        Some(Null) => { db_refs = Some("[]"); out_refs = Some(base_codec::json_null()) }
+        Some(Arr(xs)) => {
+          let clean : Array[String] = []
+          for x in xs { match x { Str(s) if s.trim() != "" => clean.push(s.trim()); _ => () } }
+          if clean.length() == 0 { db_refs = Some("[]"); out_refs = Some(base_codec::json_null()) }
+          else {
+            let arr = strs(clean)
+            db_refs = Some(js_stringify(arr))
+            out_refs = Some(arr)
+          }
+        }
+        Some(_) => { db_refs = Some("[]"); out_refs = Some(base_codec::json_null()) }
+      }
+      let _ = t.run("UPDATE threads SET project = ?1, project_locked = 1 WHERE id = ?2",[base_codec::json_str(tgt),tid])?
+    } else {
+      status = "dismissed"
+      if mark_cross { resolved_project = Some("") }
+    }
+    let info_synced = if status == "dismissed" { 1 } else { 0 }
+    let info_op_id : Option[String] = if status == "accepted" { Some("proposal:" + proposal_uuid()) } else { None }
+    let j_opt = fn(o : Option[String]) -> base_codec::Json { match o { Some(s) => base_codec::json_str(s); None => base_codec::json_null() } }
+    if replacing_unsynced {
+      let _ = t.run(
+        "UPDATE proposal_outcomes SET status = ?1, project = ?2, resolved_by = ?3, resolved_at = ?4, info_note = ?5, info_refs = ?6, info_synced = ?7, info_op_id = ?8 WHERE thread = ?9 AND n = ?10",
+        [base_codec::json_str(status),j_opt(resolved_project),base_codec::json_str(resolved_by),sql_db::int64_to_json(now),j_opt(db_note),j_opt(db_refs),base_codec::json_int(info_synced),j_opt(info_op_id),tid,n_json],
+      )?
+    } else {
+      let _ = t.run(
+        "INSERT INTO proposal_outcomes (thread, n, status, project, resolved_by, resolved_at, info_note, info_refs, info_synced, info_op_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [tid,n_json,base_codec::json_str(status),j_opt(resolved_project),base_codec::json_str(resolved_by),sql_db::int64_to_json(now),j_opt(db_note),j_opt(db_refs),base_codec::json_int(info_synced),j_opt(info_op_id)],
+      )?
+    }
+    let _ = t.run("DELETE FROM open_proposals WHERE thread = ?1 AND n = ?2",[tid,n_json])?
+    let resolved = merge_proposal_outcome(cur,status,resolved_project,Some(resolved_by),Some(now))
+    let updated_thread = match t.first("SELECT * FROM threads WHERE id = ?1",[tid])? {
+      Some(r) => readops_core::thread_json(r)
+      None => readops_core::thread_json(thread_row)
+    }
+    Ok(ResolveOutcome::{
+      proposal:resolved,
+      thread:updated_thread,
+      already_resolved:false,
+      emit_now:status != "accepted" || info_synced == 1,
+      info_sync:ProposalInfoSync::{needed:info_synced == 0,note:out_note,refs:out_refs,op_id:info_op_id},
+    })
+  })
+  match tx_res {
+    Ok(v) => Ok(v)
+    Err(e) => {
+      let status = if e.message.starts_with("unknown thread") || e.message.starts_with("unknown entry") || e.message.contains("has no project proposal") { 404 } else if e.code == -1 { 400 } else { 500 }
+      Err((status,e.message))
+    }
+  }
+}
+
+fn resolve_proposal_route(db : sql_db::Db, events : MemberEvents, home : String, ws : String, resolved_by_email : String, resolved_by_sub : String, raw_thread : String, raw_entry : String, body : String, now : Int64) -> host_http::Reply {
+  if !digits(raw_thread) || !digits(raw_entry) { return said(400,"thread and entry must be positive integers") }
+  let thread_id = base_codec::parse_int64_str(raw_thread).unwrap_or(0L)
+  let entry_n = base_codec::parse_int64_str(raw_entry).unwrap_or(0L)
+  if thread_id <= 0L || entry_n <= 0L { return said(400,"thread and entry must be positive integers") }
+  let b = match projects_body(body) { Ok(b) => b; Err(r) => return r }
+  let action = match prop(b,"action") {
+    Str(s) if s == "accept" || s == "reassign" || s == "dismiss" => s
+    _ => return said(400,"action must be \"accept\", \"reassign\" or \"dismiss\"")
+  }
+  let name = match base_codec::json_get(b,"name") {
+    None => None
+    Some(Str(s)) => Some(s)
+    Some(_) => return said(400,"name must be a string")
+  }
+  let target = match base_codec::json_get(b,"target") {
+    None => None
+    Some(Str(s)) => Some(s)
+    Some(_) => return said(400,"target must be a string")
+  }
+  let raw_note = match given_note(b) { Ok(n) => n; Err(e) => return said(400,e) }
+  let raw_refs = match given_refs(b) { Ok(r) => r; Err(e) => return said(400,e) }
+  let norm_note = match raw_note {
+    None => None
+    Some(Null) => Some(base_codec::json_null())
+    Some(v) => match normalize_note(v,true) {
+      Ok(Some(s)) => Some(base_codec::json_str(s))
+      Ok(None) => Some(base_codec::json_null())
+      Err(e) => return said(400,e)
+    }
+  }
+  let norm_refs = match raw_refs {
+    None => None
+    Some(Null) => Some(base_codec::json_null())
+    Some(v) => match normalize_refs(v,true) {
+      Ok(Some(xs)) => Some(strs(xs))
+      Ok(None) => Some(base_codec::json_null())
+      Err(e) => return said(400,e)
+    }
+  }
+  let mark_cross = prop(b,"markCross") is Bool(true)
+  let resolved_by = if resolved_by_email != "" { resolved_by_email } else if resolved_by_sub != "" { resolved_by_sub } else { "member" }
+  if action == "accept" && home == "" { return said(503,"agent home is not configured") }
+  let tid = sql_db::int64_to_json(thread_id)
+  let n_json = sql_db::int64_to_json(entry_n)
+  let unsynced_opt = match get_unsynced_accept_outcome(db,tid,n_json) {
+    Ok(v) => v
+    Err(e) => return said(503,"cannot verify pending project registration: " + e.message)
+  }
+  match unsynced_opt {
+    Some(unsynced) => {
+      if home == "" { return said(503,"agent home is not configured; cannot verify pending project registration") }
+      let state = match check_proposal_info_applied(home,unsynced.op_id) {
+        Ok(s) => s
+        Err(e) => return said(503,"cannot verify pending project registration: " + e)
+      }
+      if state == "applied" {
+        match mark_proposal_info_synced(db,tid,n_json,"accepted",unsynced.project,Some(unsynced.resolved_at),Some(unsynced.op_id)) {
+          Ok((true,emit)) => {
+            if emit { emit_proposal_resolved(events,tid) }
+            let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+            let _ = prune_applied_op_ids(home,[unsynced.op_id],keep)
+          }
+          Ok((false,_)) => ()
+          Err(e) => return said(503,"cannot mark pending project registration synced: " + e.message)
+        }
+      } else if state == "uncertain" {
+        if !is_same_unsynced_accept_intent(db,tid,n_json,action,name,norm_note,norm_refs) {
+          return said(503,"PROJECTS.jsonl contains unparseable lines; cannot verify pending project registration before replacing it")
+        }
+      }
+    }
+    None => ()
+  }
+  let mut res = match resolve_proposal_in_db(db,raw_thread,raw_entry,tid,n_json,action,name,target,norm_note,norm_refs,mark_cross,resolved_by,now) {
+    Ok(r) => r
+    Err((code,msg)) => return said(code,msg)
+  }
+  if res.emit_now { emit_proposal_resolved(events,tid) }
+  let mut info_error : Option[String] = None
+  if res.info_sync.needed {
+    let target_project = field(res.proposal,"resolvedProject")
+    if target_project != "" {
+      if home == "" {
+        info_error = Some("agent home is not configured")
+      } else {
+        let resolved_at = match prop(res.proposal,"resolvedAt") { Num(v,_) => v; _ => now.to_double() }
+        match apply_proposal_info(home,target_project,res.info_sync.note,res.info_sync.refs,resolved_at,res.info_sync.op_id) {
+          Ok((_,changed,_)) => {
+            if changed { tell_projects(events,ws) }
+            let ra_i64 = match prop(res.proposal,"resolvedAt") { Num(v,_) => Some(v.to_int64()); _ => None }
+            match mark_proposal_info_synced(db,tid,n_json,field(res.proposal,"status"),target_project,ra_i64,res.info_sync.op_id) {
+              Ok((true,emit)) => {
+                if emit { emit_proposal_resolved(events,tid) }
+                match res.info_sync.op_id {
+                  Some(id) => {
+                    let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+                    let _ = prune_applied_op_ids(home,[id],keep)
+                  }
+                  None => ()
+                }
+              }
+              Ok((false,_)) => {
+                // Concurrent decision already settled this proposal: re-read authoritative state.
+                match (
+                  db.first("SELECT COALESCE(e.proposal, ep.proposal) AS eff_proposal FROM entries e LEFT JOIN entry_proposals ep ON ep.thread = e.thread AND ep.n = e.n WHERE e.thread = ?1 AND e.n = ?2",[tid,n_json]),
+                  db.first("SELECT status, project, resolved_by, resolved_at FROM proposal_outcomes WHERE thread = ?1 AND n = ?2",[tid,n_json]),
+                  db.first("SELECT * FROM threads WHERE id = ?1",[tid]),
+                ) {
+                  (Ok(Some(er)),Ok(Some(po)),Ok(Some(tr))) => match readops_core::parsed_proposal(sql_db::row_val(er,"eff_proposal")) {
+                    Some(base_p) => {
+                      let ex_proj = match sql_db::row_val(po,"project") { Str(s) => Some(s); _ => None }
+                      let ex_by = match sql_db::row_val(po,"resolved_by") { Str(s) => Some(s); _ => None }
+                      let ex_at = match sql_db::row_val(po,"resolved_at") { Num(v,_) => Some(v.to_int64()); _ => None }
+                      res = ResolveOutcome::{
+                        proposal:merge_proposal_outcome(base_p,text_column(po,"status"),ex_proj,ex_by,ex_at),
+                        thread:readops_core::thread_json(tr),
+                        already_resolved:true,
+                        emit_now:false,
+                        info_sync:res.info_sync,
+                      }
+                    }
+                    None => ()
+                  }
+                  _ => ()
+                }
+              }
+              Err(e) => info_error = Some("cannot mark project registration synced: " + e.message)
+            }
+          }
+          Err(e) => info_error = Some(e)
+        }
+      }
+    }
+  }
+  let client_proposal = match info_error {
+    Some(_) if field(res.proposal,"status") == "accepted" => {
+      let fs : Array[(String,base_codec::Json)] = match res.proposal { Obj(xs) => xs.copy(); _ => [] }
+      base_codec::json_obj_set(fs,"status",base_codec::json_str("pending"))
+      base_codec::json_obj(fs)
+    }
+    _ => res.proposal
+  }
+  let out : Array[(String,base_codec::Json)] = [
+    ("proposal",client_proposal),
+    ("thread",res.thread),
+    ("alreadyResolved",base_codec::json_bool(res.already_resolved)),
+  ]
+  match info_error { Some(e) => out.push(("infoError",base_codec::json_str(e))); None => () }
+  reply(200,js_stringify(base_codec::json_obj(out)))
+}

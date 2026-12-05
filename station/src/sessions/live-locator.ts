@@ -1,13 +1,12 @@
-// The live view's source and path lookup, off the main thread: by the MoonBit program (station/mb, src/locate;
+// The live view's source and path lookup, off the main thread: by the reader (stillfail-pion;
 // `--builder live-locator`), or what a test gives in its place (`reference`: the locator as a thread looked before,
 // test/workers/live-locator-worker.ts). Only a bounded batch of source ids and path hints crosses back at a time; the
 // source snapshot is taken before the filesystem is touched.
 import { join, sep } from "node:path";
 import type { Clock } from "effect";
 import { Fibers, wall } from "../ops/fibers.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelection, resolveReaderSelectionAsync, resolveReaderSelectionOrPending } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { type TelemetryEngine, readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import { onTranscriptHintsChanged, transcriptLocationHints } from "../read/transcript.ts";
 import { locationIdentity, type LiveLocation, type LiveLocationIdentity, type LiveLocationProfile, type LiveSession, type LiveSource, type LocateMessage, type LocateReply, type LocateRequest } from "./live-location-protocol.ts";
 
@@ -55,13 +54,11 @@ export class LiveLocator {
   private readonly session: (key: string) => LiveSession | null;
   private readonly profiles: () => readonly LiveLocationProfile[];
   private readonly reference: ((data: string) => Locating) | undefined;
-  private readonly readers: ReaderSelectConfig | (() => ReaderSelectConfig) | undefined;
   private readonly time: Fibers;
 
   constructor(data: string, session: (key: string) => LiveSession | null,
-    profiles: () => readonly LiveLocationProfile[], reference?: (data: string) => Locating, clock?: Clock.Clock,
-    readers?: ReaderSelectConfig | (() => ReaderSelectConfig)) {
-    this.data = data; this.session = session; this.profiles = profiles; this.reference = reference; this.readers = readers;
+    profiles: () => readonly LiveLocationProfile[], reference?: (data: string) => Locating, clock?: Clock.Clock) {
+    this.data = data; this.session = session; this.profiles = profiles; this.reference = reference;
     this.time = new Fibers("live locator", clock);
     this.unlisten = onTranscriptHintsChanged((id) => {
       for (const request of this.active.values()) {
@@ -109,10 +106,10 @@ export class LiveLocator {
     else request.resolve(value);
   }
 
-  private start(resolved?: ResolvedReaderSelection): Locating {
+  private start(resolved?: string): Locating {
     if (this.reference !== undefined) return this.listen(this.reference(this.data));
-    const sel = resolved ?? resolveReaderSelection("live-locator", { config: this.readers, logAt: "live-locator" });
-    return this.listen(new MbProcess(sel.primaryBinary, ["--builder", "live-locator", "--db", join(this.data, "stillfail.db"), "--data", this.data, "--sep", sep], { engine: engineOfSelection(sel), fallbackMode: fallbackModeOf(sel.selection), breaker: breakerOfSelection(sel) }));
+    const sel = resolved ?? readerBinary();
+    return this.listen(new MbProcess(sel, ["--builder", "live-locator", "--db", join(this.data, "stillfail.db"), "--data", this.data, "--sep", sep]));
   }
 
   private listen(worker: Locating): Locating {
@@ -128,25 +125,10 @@ export class LiveLocator {
     if (this.worker === null && this.reference === undefined && this.waiting.length > 0 && this.active.size < IN_FLIGHT) {
       let sel;
       try {
-        sel = resolveReaderSelectionOrPending("live-locator", { config: this.readers, logAt: "live-locator" });
+        sel = readerBinary();
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         for (const req of this.waiting.splice(0)) this.finish(req, err);
-        return;
-      }
-      if (sel.pending) {
-        const pending = resolveReaderSelectionAsync("live-locator", { config: this.readers, logAt: "live-locator" }).then(
-          () => {
-            if (this.starting === pending) this.starting = null;
-            if (!this.closed && this.retiring === null && this.waiting.length > 0) this.pump();
-          },
-          (error) => {
-            if (this.starting === pending) this.starting = null;
-            const err = error instanceof Error ? error : new Error(String(error));
-            for (const req of this.waiting.splice(0)) this.finish(req, err);
-          },
-        );
-        this.starting = pending;
         return;
       }
       try {

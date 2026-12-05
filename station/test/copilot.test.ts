@@ -7,7 +7,8 @@
 // history and usage readers read them, a steer into the running turn, cancel, compaction, another model and effort,
 // and the session resumed by a next process.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -87,20 +88,53 @@ describe("the Copilot driver's rules", () => {
     assert.doesNotMatch(rules, /mcp__stillfail__/);
   });
 
-  test("its models: GitHub's chat models with no policy or an enabled one; none disabled, unconfigured or not for chat", () => {
+  test("its models: usable chat models only; excludes hidden picker models, non-tool models, disabled/unconfigured policies and non-chat entries", () => {
     const chat = { type: "chat" };
     const body = {
       data: [
-        { id: "gpt-5.4", policy: { state: "enabled" }, capabilities: chat },
-        { id: "gemini-4-hydrogen", model_picker_enabled: true, capabilities: chat },
+        { id: "gpt-5.4", model_picker_enabled: true, policy: { state: "enabled" }, capabilities: chat },
+        { id: "gemini-4-hydrogen", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: true } } },
         { id: "grok-4.7", policy: null, capabilities: chat },
-        { id: "claude-opus-5-5", policy: { state: "disabled" }, capabilities: chat },
-        { id: "o9", policy: { state: "unconfigured" }, capabilities: chat },
-        { id: "text-embedding-3", capabilities: { type: "embeddings" } },
+        { id: "gpt-4", model_picker_enabled: false, capabilities: chat },
+        { id: "gpt-4o-mini", model_picker_enabled: false, policy: { state: "enabled" }, capabilities: chat },
+        { id: "gpt-4-no-tools", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: false } } },
+        { id: "claude-opus-5-5", model_picker_enabled: true, policy: { state: "disabled" }, capabilities: chat },
+        { id: "o9", model_picker_enabled: true, policy: { state: "unconfigured" }, capabilities: chat },
+        { id: "text-embedding-3", model_picker_enabled: true, capabilities: { type: "embeddings" } },
+        { id: "", policy: { state: "enabled" }, capabilities: chat },
         { policy: { state: "enabled" }, capabilities: chat },
+        { id: "gpt-5.4", model_picker_enabled: true, policy: { state: "enabled" }, capabilities: chat },
       ],
     };
     assert.deepEqual(chatModels(body), ["gpt-5.4", "gemini-4-hydrogen", "grok-4.7"]);
+    // Direct array from Copilot SDK client.listModels() (capabilities.type may be omitted).
+    assert.deepEqual(
+      chatModels([
+        { id: "gemini-4-hydrogen", capabilities: { supports: { tool_calls: true } } },
+        { id: "gpt-5.4", policy: { state: "enabled" } },
+        { id: "gpt-4", model_picker_enabled: false },
+        { id: "gpt-4-no-tools", capabilities: { type: "chat", supports: { tool_calls: false } } },
+        { id: "gpt-4-no-tools-camel", capabilities: { supports: { toolCalls: false } } },
+        { id: "claude-opus-5-5", policy: { state: "disabled" } },
+        { id: "o9", policy: { state: "unconfigured" } },
+        { id: "text-embedding-3", capabilities: { type: "embeddings" } },
+      ]),
+      ["gemini-4-hydrogen", "gpt-5.4"],
+    );
+    // GitHub /meta { models: { data: [...] } } catalog shape.
+    assert.deepEqual(
+      chatModels({
+        models: {
+          data: [
+            { id: "gpt-5.4", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: true } } },
+            { id: "gpt-4", model_picker_enabled: false, capabilities: chat },
+            { id: "gpt-4-no-tools", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: false } } },
+            { id: "text-embedding-3", capabilities: { type: "embeddings" } },
+          ],
+        },
+      }),
+      ["gpt-5.4"],
+    );
     assert.deepEqual(chatModels(null), []);
     assert.deepEqual(chatModels({ data: "none" }), []);
   });
@@ -210,6 +244,151 @@ describe("the Copilot driver", { concurrency: true }, () => {
   test("with no SDK installed in the station's runtimes the session waits for it as for a missing command", async () => {
     const d = driver();
     await assert.rejects(d.open(options(), () => {}), (e: Error) => e instanceof CommandMissing);
+  });
+
+  test("models(): local profiles use SDK bridge via stdin (no token in env) and clean up temp home; borrowed profiles stay in-memory via /meta with 401 renewal and /models fallback", async () => {
+    let httpCalls = 0;
+    let metaMode: "ok" | "404" = "ok";
+    const metaSeen: Array<{ url?: string; auth?: string; integration?: string | string[]; harness?: string | string[] }> = [];
+    const httpCatalog = createServer((req, res) => {
+      httpCalls++;
+      metaSeen.push({
+        url: req.url,
+        auth: req.headers.authorization,
+        integration: req.headers["copilot-integration-id"],
+        harness: req.headers["copilot-harness-id"],
+      });
+      if (req.url === "/meta") {
+        if (metaMode === "404") {
+          res.writeHead(404).end();
+          return;
+        }
+        if (req.headers.authorization === "Bearer stale-lease") {
+          res.writeHead(401).end();
+          return;
+        }
+        if (req.headers.authorization === "Bearer fresh-lease") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            models: {
+              data: [
+                { id: "gpt-4", model_picker_enabled: false, capabilities: { type: "chat" } },
+                { id: "gpt-4-no-tools", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: false } } },
+                { id: "gpt-5.4", model_picker_enabled: true, policy: { state: "enabled" }, capabilities: { type: "chat", supports: { tool_calls: true } } },
+              ],
+            },
+          }));
+          return;
+        }
+        res.writeHead(403).end();
+        return;
+      }
+      if (req.url === "/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          data: [
+            { id: "gpt-4", model_picker_enabled: false, capabilities: { type: "chat" } },
+            { id: "gpt-4-no-tools", model_picker_enabled: true, capabilities: { type: "chat", supports: { tool_calls: false } } },
+            { id: "gemini-4-hydrogen", model_picker_enabled: true, capabilities: { type: "chat" } },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => httpCatalog.listen(0, "127.0.0.1", resolve));
+    servers.push(httpCatalog);
+    const addr = httpCatalog.address();
+    assert.ok(addr && typeof addr !== "string");
+    const api = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Local profile SDK bridge succeeds: token comes via stdin (NOT in env), machine tokens scrubbed, temp home cleaned up.
+    const okBridge = join(data, "models-ok-bridge.mjs");
+    writeFileSync(okBridge, [
+      "import { readFileSync } from 'node:fs';",
+      "if (process.argv[2] !== '--models') process.exit(2);",
+      "if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.COPILOT_GITHUB_TOKEN || process.env.COPILOT_HOME || process.env.STILLFAIL_COPILOT_TOKEN) process.exit(3);",
+      "const input = JSON.parse(readFileSync(0, 'utf8'));",
+      "if (input.token !== 'gho_profile' || typeof input.home !== 'string' || !input.home.includes('copilot-models-')) process.exit(4);",
+      "console.log(JSON.stringify({ models: [",
+      "  { id: 'gemini-4-hydrogen', capabilities: { type: 'chat', supports: { tool_calls: true } } },",
+      "  { id: 'gpt-5.4', policy: { state: 'enabled' }, capabilities: { type: 'chat' } },",
+      "  { id: 'gpt-4', model_picker_enabled: false, capabilities: { type: 'chat' } },",
+      "  { id: 'gpt-4-no-tools', capabilities: { type: 'chat', supports: { tool_calls: false } } },",
+      "  { id: 'claude-opus-5-5', policy: { state: 'disabled' }, capabilities: { type: 'chat' } },",
+      "  { id: 'o9', policy: { state: 'unconfigured' }, capabilities: { type: 'chat' } },",
+      "] }));",
+    ].join("\n"));
+    const o1 = options();
+    const d1 = new CopilotDriver({ data, bridge: okBridge, sdk: data, api });
+    drivers.push(d1);
+    assert.deepEqual(await d1.models(o1.profile), ["gemini-4-hydrogen", "gpt-5.4"]);
+    assert.equal(httpCalls, 0);
+    const runDir = join(data, "run");
+    assert.deepEqual(existsSync(runDir) ? readdirSync(runDir).filter((n) => n.startsWith("copilot-models-")) : [], []);
+
+    // 2. Borrowed profile: stays strictly in Node memory (never spawns bridge), queries /meta with copilot-sdk headers, renews lease once on 401.
+    const trapMarker = join(data, "borrowed-spawned.marker");
+    const trapBridge = join(data, "models-trap-bridge.mjs");
+    writeFileSync(trapBridge, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(trapMarker)}, 'leaked'); process.exit(99);`);
+    const rejected: Array<string | undefined> = [];
+    const o2 = options({}, null);
+    o2.profile.share = { borrowed: true };
+    const d2 = new CopilotDriver({
+      data,
+      bridge: trapBridge,
+      sdk: data,
+      lend: async (_p, prev) => {
+        rejected.push(prev);
+        return { token: prev ? "fresh-lease" : "stale-lease", api, expiresAt: 1e15 };
+      },
+    });
+    drivers.push(d2);
+    assert.deepEqual(await d2.models(o2.profile), ["gpt-5.4"]);
+    assert.deepEqual(rejected, [undefined, "stale-lease"]);
+    assert.equal(existsSync(trapMarker), false, "borrowed models() must never spawn child bridge");
+    assert.ok(metaSeen.some((r) => r.url === "/meta" && r.auth === "Bearer fresh-lease" && r.integration === "copilot-sdk" && r.harness === "copilot-sdk"));
+
+    // 2b. Borrowed profile falls back in-memory to /models when /meta returns 404.
+    metaMode = "404";
+    assert.deepEqual(await d2.models(o2.profile), ["gemini-4-hydrogen"]);
+    assert.equal(existsSync(trapMarker), false);
+    metaMode = "ok";
+    const callsAfterBorrowed = httpCalls;
+
+    // 3. Local profile 401 from SDK throws immediately (does NOT fall back to HTTP /models).
+    const authFailBridge = join(data, "models-401-bridge.mjs");
+    writeFileSync(authFailBridge, [
+      "console.log(JSON.stringify({ error: 'Request models.list failed: {\"kind\":\"http\",\"status\":401}' }));",
+      "process.exit(1);",
+    ].join("\n"));
+    const d3 = new CopilotDriver({ data, bridge: authFailBridge, sdk: data, api });
+    drivers.push(d3);
+    await assert.rejects(d3.models(o1.profile), /GitHub Copilot models: 401/);
+    assert.equal(httpCalls, callsAfterBorrowed);
+
+    // 4. Non-auth SDK failure falls back to HTTP /models with tightened chatModels().
+    const brokenBridge = join(data, "models-broken-bridge.mjs");
+    writeFileSync(brokenBridge, "console.error('sdk crashed'); process.exit(1);");
+    const d4 = new CopilotDriver({ data, bridge: brokenBridge, sdk: data, api });
+    drivers.push(d4);
+    assert.deepEqual(await d4.models(o1.profile), ["gemini-4-hydrogen"]);
+    assert.equal(httpCalls, callsAfterBorrowed + 1);
+
+    // 5. SDK bridge timeout kills process group, removes temp home under <data>/run/, and falls back to HTTP /models.
+    const hangBridge = join(data, "models-hang-bridge.mjs");
+    writeFileSync(hangBridge, "setInterval(() => {}, 60_000);");
+    const dTimeout = new CopilotDriver({ data, bridge: hangBridge, sdk: data, api, modelsTimeoutMs: 250 });
+    drivers.push(dTimeout);
+    assert.deepEqual(await dTimeout.models(o1.profile), ["gemini-4-hydrogen"]);
+    assert.equal(httpCalls, callsAfterBorrowed + 2);
+    assert.deepEqual(readdirSync(runDir).filter((n) => n.startsWith("copilot-models-")), []);
+
+    // 6. Missing SDK falls back to HTTP /models with tightened chatModels().
+    const d5 = new CopilotDriver({ data, api });
+    drivers.push(d5);
+    assert.deepEqual(await d5.models(o1.profile), ["gemini-4-hydrogen"]);
+    assert.equal(httpCalls, callsAfterBorrowed + 3);
   });
 });
 
@@ -339,5 +518,38 @@ describe("the Copilot driver on GitHub's SDK", { concurrency: false, skip: noSdk
     const resumed = model.requests.at(-1)!.body;
     assert.match(JSON.stringify(resumed.messages), /hello again/);
     await again.dispose();
+  });
+
+  test("models() through the real Copilot SDK excludes model_picker_enabled: false, tool_calls: false, and disabled/unconfigured policies", async () => {
+    const seen: Array<{ url?: string; integration?: string | string[] }> = [];
+    const meta = createServer((req, res) => {
+      seen.push({ url: req.url, integration: req.headers["copilot-integration-id"] });
+      if (req.url === "/meta") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          models: {
+            data: [
+              { id: "gpt-4", name: "GPT-4", vendor: "OpenAI", version: "gpt-4", model_picker_enabled: false, capabilities: { type: "chat", family: "gpt-4", limits: { max_context_window_tokens: 8192 }, supports: { tool_calls: true } }, supported_endpoints: ["/chat/completions"] },
+              { id: "gpt-4-no-tools", name: "GPT-4 No Tools", vendor: "OpenAI", version: "gpt-4", model_picker_enabled: true, capabilities: { type: "chat", family: "gpt-4", limits: { max_context_window_tokens: 8192 }, supports: { tool_calls: false } }, supported_endpoints: ["/chat/completions"] },
+              { id: "gpt-5.4", name: "GPT-5.4", vendor: "OpenAI", version: "gpt-5.4", model_picker_enabled: true, policy: { state: "enabled" }, capabilities: { type: "chat", family: "gpt-5.4", limits: { max_context_window_tokens: 128000 }, supports: { tool_calls: true } }, supported_endpoints: ["/chat/completions", "/responses"] },
+              { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", vendor: "Google", version: "gemini-4-hydrogen", model_picker_enabled: true, capabilities: { type: "chat", family: "gemini-4", limits: { max_context_window_tokens: 128000 }, supports: { tool_calls: true } }, supported_endpoints: ["/chat/completions"] },
+              { id: "claude-opus-5-5", name: "Claude Opus 5.5", vendor: "Anthropic", version: "claude-opus-5-5", model_picker_enabled: true, policy: { state: "disabled" }, capabilities: { type: "chat", family: "claude-opus", limits: { max_context_window_tokens: 200000 }, supports: { tool_calls: true } }, supported_endpoints: ["/chat/completions"] },
+              { id: "o9", name: "o9", vendor: "OpenAI", version: "o9", model_picker_enabled: true, policy: { state: "unconfigured" }, capabilities: { type: "chat", family: "o9", limits: { max_context_window_tokens: 128000 }, supports: { tool_calls: true } }, supported_endpoints: ["/responses"] },
+            ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => meta.listen(0, "127.0.0.1", resolve));
+    servers.push(meta);
+    const addr = meta.address();
+    assert.ok(addr && typeof addr !== "string");
+    const d = new CopilotDriver({ data, sdk, api: `http://127.0.0.1:${addr.port}` });
+    drivers.push(d);
+    const models = await d.models(options().profile);
+    assert.deepEqual([...models].sort(), ["gemini-4-hydrogen", "gpt-5.4"]);
+    assert.ok(seen.some((r) => r.url === "/meta" && r.integration === "copilot-sdk"));
   });
 });

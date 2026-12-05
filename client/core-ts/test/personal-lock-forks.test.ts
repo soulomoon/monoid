@@ -19,20 +19,48 @@ const SUB = "s1";
 const STATION = "ws/st";
 const short = (e: Entry) => entryHash(e).slice(0, 6);
 
-/// A cloud that keeps one chain (down unless told).
+/// A cloud linear CAS coordinator (up by default).
 function cloud() {
   const kept = { entries: [] as Entry[] };
-  const say = { down: true };
+  const say = { down: false };
+  const headOf = (es: Entry[]) => (es.length === 0 ? null : { seq: es.length - 1, hash: entryHash(es.at(-1)!), genesis: entryHash(es[0]!) });
   return {
     kept,
     say,
     call: (_sub: string, method: string, _path: string, body: unknown) =>
-      Effect.suspend(() => say.down ? Effect.fail(new CoreError("network", "the cloud is down")) : Effect.sync(() => {
-        if (method === "GET") return { entries: kept.entries };
-        const adding = (body as { entries: Entry[] }).entries;
-        kept.entries = adding[0]!.seq === 0 ? adding : [...kept.entries.slice(0, adding[0]!.seq), ...adding];
-        return { entries: kept.entries };
-      })) as Effect.Effect<unknown, CoreError>,
+      Effect.suspend(() => {
+        if (say.down) return Effect.fail(new CoreError("network", "the cloud is down"));
+        if (method === "GET") return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
+        const adding = (body as { entries?: Entry[] })?.entries ?? [];
+        if (adding.length === 0) return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
+        if (adding[0]!.seq === 0) {
+          if (kept.entries.length > 0 && entryHash(kept.entries[0]!) !== entryHash(adding[0]!)) {
+            const err = new CoreError("lock_exists", "personal lock already exists", 409);
+            err.data = { head: headOf(kept.entries), entries: [...kept.entries] };
+            return Effect.fail(err);
+          }
+          kept.entries = [...adding];
+          return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
+        }
+        let next = [...kept.entries];
+        for (const e of adding) {
+          if (e.seq < next.length) {
+            if (entryHash(next[e.seq]!) !== entryHash(e)) {
+              const err = new CoreError("lock_conflict", "personal lock conflict", 409);
+              err.data = { head: headOf(kept.entries), entries: [...kept.entries] };
+              return Effect.fail(err);
+            }
+          } else if (e.seq === next.length && e.prev === (next.length > 0 ? entryHash(next.at(-1)!) : null)) {
+            next.push(e);
+          } else {
+            const err = new CoreError("lock_conflict", "personal lock conflict", 409);
+            err.data = { head: headOf(kept.entries), entries: [...kept.entries] };
+            return Effect.fail(err);
+          }
+        }
+        kept.entries = next;
+        return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
+      }) as Effect.Effect<unknown, CoreError>,
   };
 }
 
@@ -45,6 +73,10 @@ function stations() {
     say,
     env: {
       read: (_sub: string, _at?: string) => Effect.sync(() => say.chains.map((c) => [...c])),
+      // (every one of them answers each read)
+      answered: (_sub: string) => true,
+      // (what it answers is its word, views/lock.ts `personalStations` `words`)
+      words: (_sub: string) => ({ required: ["st"], said: new Map([["st", say.chains]]) }),
       bring: (_sub: string, chain: Entry[]) =>
         Effect.suspend(() => {
           if (say.follow) say.chains = [chain];
@@ -170,10 +202,11 @@ test("a station behind, or one whose entries do not verify, changes nothing; a l
   assert.equal(w.said(w.a.lock.entries(SUB)), "g,P,X");
 });
 
-test("an entry signed here while a read moved the chain pinned to another branch loses its place there: the branch pinned, the entry signed again after it (personal-lock-signs-again.test.ts)", async () => {
+test("an entry signed here while cloud moved to another winning branch loses its place there: the branch pinned, the entry signed again after it (personal-lock-signs-again.test.ts)", async () => {
   const w = await setUp();
-  // A read lands as a station takes the entry brought: the stations moved to Y.
-  w.st.say.taking = () => Effect.andThen(Effect.sync(() => { w.st.say.follow = false; w.st.say.chains = [[w.g, w.P, w.Y, w.Z]]; }), w.a.lock.refresh(SUB));
+  // Cloud moved to winning branch [g, P, Y, Z] before this device commits; 409 conflict carries the branch, device pins it and re-signs.
+  w.c.kept.entries = [w.g, w.P, w.Y, w.Z];
+  w.st.say.chains = [[w.g, w.P, w.Y, w.Z]];
   const out = await w.a.runner.run(Effect.result(w.a.lock.addDevice(SUB, other("66"), "why")));
   assert.equal(out._tag, "Success", JSON.stringify(out));
   const pinned = w.a.lock.entries(SUB);

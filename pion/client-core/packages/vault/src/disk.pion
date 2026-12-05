@@ -1,0 +1,686 @@
+// What the vault keeps on the device beside the TypeScript core, read so that neither core loses the other's: the
+// host storage records of `client/core-ts/src/views/vault.ts` (`vault-pending-rec-cert-*`: `VaultRecoveryState`;
+// `vault-box-at-*`: a box certificate's `at` watermark; `vault-prereg-at-*`) and the workspace's `vault` record
+// (`Held`, kept as `workspace_pref(ws, "vault")`) and a vault's `vaultItems` record. Read fail-closed: nothing kept is
+// none, and a record that is there but cannot be read (not JSON, not the shape written, a version not known) is an
+// error that names it, never none, so nothing is written over it and no key is made anew in its place. Where the
+// TypeScript core reads such a record as none (`parseVaultRecoveryState`, `readPreRegLastAt`), this core refuses it.
+// A `Held` field this core does not know is kept as it is and written back with the rest. JSON is read as `JSON.parse`
+// reads it (RFC 8259: no leading zeros, no raw control characters) and written back as it came (`base_codec`, its
+// numbers' own text kept); a record whose text is not UTF-8 throughout, or holds a lone surrogate's escape (which no
+// read here could write back as it was), is refused.
+
+import "base_codec"
+import "form"
+
+/// A record kept that cannot be read: its key and why.
+#derive(Eq)
+pub struct VaultDiskError {
+  key : String
+  why : String
+}
+
+pub fn VaultDiskError::to_string(self : VaultDiskError) -> String {
+  "vault_disk_unreadable: " + self.key + ": " + self.why
+}
+
+fn disk_err[T](key : String, why : String) -> Result[T, VaultDiskError] {
+  Err(VaultDiskError::{ key, why })
+}
+
+/// `vault-pending-rec-cert-<hex sub>-<hex ws>` (`pendingRecoveryCertAs`).
+pub fn pending_recovery_cert_key(sub : String, ws : String) -> String {
+  "vault-pending-rec-cert-" + hex_utf8(sub) + "-" + hex_utf8(ws)
+}
+
+/// `vault-box-at-<hex ws>-<hex device>[-<hex sub>]` (`lastBoxAtAs`).
+pub fn box_at_key(ws : String, device : String, sub : String) -> String {
+  let base = "vault-box-at-" + hex_utf8(ws) + "-" + hex_utf8(device)
+  if sub == "" { base } else { base + "-" + hex_utf8(sub) }
+}
+
+/// `vault-prereg-at-<hex sub>` (`preRegAtKey`).
+pub fn prereg_at_key(sub : String) -> String {
+  "vault-prereg-at-" + hex_utf8(sub)
+}
+
+/// `b` as text where it is UTF-8 throughout (none where a byte does not belong to a whole character).
+fn strict_utf8(b : Bytes) -> Option[String] {
+  let mut i = 0
+  let n = b.length()
+  while i < n {
+    let c = b[i].to_int()
+    let (need, lo, hi) = if c < 0x80 {
+      (0, 0x80, 0xBF)
+    } else if c >= 0xC2 && c <= 0xDF {
+      (1, 0x80, 0xBF)
+    } else if c == 0xE0 {
+      (2, 0xA0, 0xBF)
+    } else if c == 0xED {
+      (2, 0x80, 0x9F)
+    } else if c >= 0xE1 && c <= 0xEF {
+      (2, 0x80, 0xBF)
+    } else if c == 0xF0 {
+      (3, 0x90, 0xBF)
+    } else if c == 0xF4 {
+      (3, 0x80, 0x8F)
+    } else if c >= 0xF1 && c <= 0xF3 {
+      (3, 0x80, 0xBF)
+    } else {
+      return None
+    }
+    for k in 1..<(need + 1) {
+      if i + k >= n {
+        return None
+      }
+      let d = b[i + k].to_int()
+      let (l, h) = if k == 1 { (lo, hi) } else { (0x80, 0xBF) }
+      if d < l || d > h {
+        return None
+      }
+    }
+    i += need + 1
+  }
+  Some(utf8_text(b))
+}
+
+fn hex4(t : String, at : Int) -> Int {
+  if at + 4 > t.length() {
+    return -1
+  }
+  let mut v = 0
+  for k in 0..<4 {
+    let c = t.code_unit_at(at + k)
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+    if d < 0 {
+      return -1
+    }
+    v = v * 16 + d
+  }
+  v
+}
+
+/// Whether a string of `t`'s JSON escapes a lone surrogate (`\ud800` with no low half after it, or a low half alone).
+fn lone_surrogate_escaped(t : String) -> Bool {
+  let n = t.length()
+  let mut i = 0
+  let mut in_str = false
+  while i < n {
+    let c = t.code_unit_at(i)
+    if !in_str {
+      if c == 34 {
+        in_str = true
+      }
+      i += 1
+      continue
+    }
+    if c == 34 {
+      in_str = false
+      i += 1
+      continue
+    }
+    if c != 92 {
+      i += 1
+      continue
+    }
+    if i + 1 < n && t.code_unit_at(i + 1) == 117 {
+      let u = hex4(t, i + 2)
+      if u >= 0xD800 && u <= 0xDBFF {
+        let follows = i + 7 < n && t.code_unit_at(i + 6) == 92 && t.code_unit_at(i + 7) == 117
+        let low = if follows { hex4(t, i + 8) } else { -1 }
+        if low < 0xDC00 || low > 0xDFFF {
+          return true
+        }
+        i += 12
+        continue
+      }
+      if u >= 0xDC00 && u <= 0xDFFF {
+        return true
+      }
+      i += 6
+      continue
+    }
+    i += 2
+  }
+  false
+}
+
+/// A record kept, read strictly, the one way every record kept here is read: UTF-8 throughout, no lone surrogate's
+/// escape, `JSON.parse`'s RFC 8259 (`base_codec`); a record of JSON `null` is refused (only nothing kept is none).
+fn kept_json(key : String, text : String) -> Result[base_codec::Json, VaultDiskError] {
+  if strict_utf8(text.to_bytes()).is_none() {
+    return disk_err(key, "not UTF-8")
+  }
+  if lone_surrogate_escaped(text) {
+    return disk_err(key, "a lone surrogate escaped")
+  }
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Null) => disk_err(key, "null where a record is kept")
+    base_codec::JsonParseResult::Ok(j) => Ok(j)
+    base_codec::JsonParseResult::Err(e) => disk_err(key, "not JSON (" + e + ")")
+  }
+}
+
+fn kept_json_bytes(key : String, raw : Bytes) -> Result[base_codec::Json, VaultDiskError] {
+  match strict_utf8(raw) {
+    Some(t) => kept_json(key, t)
+    None => disk_err(key, "not UTF-8")
+  }
+}
+
+/// What is kept of `key` (a device record's text), read as every record kept here is (`kept_json`).
+pub fn kept_record(key : String, text : String) -> Result[base_codec::Json, VaultDiskError] {
+  kept_json(key, text)
+}
+
+fn bj_to_form(j : base_codec::Json) -> form::Json {
+  match j {
+    base_codec::Json::Null => form::Json::Null
+    base_codec::Json::Bool(b) => form::Json::Bool(b)
+    base_codec::Json::Num(d, _) => form::Json::Num(d)
+    base_codec::Json::Str(x) => form::Json::Str(x)
+    base_codec::Json::Arr(xs) => {
+      let out : Array[form::Json] = []
+      for x in xs {
+        out.push(bj_to_form(x))
+      }
+      form::Json::Arr(out)
+    }
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, form::Json)] = []
+      for f in fs {
+        out.push((f.0, bj_to_form(f.1)))
+      }
+      form::Json::Obj(out)
+    }
+  }
+}
+
+/// Whether `j`'s `v` is the 1 every record is written with.
+fn bj_v1(j : base_codec::Json) -> Bool {
+  match bj_get(j, "v") {
+    Some(base_codec::Json::Num(d, _)) => d == 1.0
+    _ => false
+  }
+}
+
+/// Whether `j`'s `sig` is a signature's shape as a kept version's is (`record_sig_shape_ok`: its key, alg and signature
+/// as the rules' `sig_shape` asks, any field beside them kept).
+fn bj_sig_ok(j : base_codec::Json) -> Bool {
+  match bj_get(j, "sig") {
+    Some(sig) => record_sig_shape_ok(bj_to_form(sig))
+    None => false
+  }
+}
+
+fn bj_get(j : base_codec::Json, key : String) -> Option[base_codec::Json] {
+  base_codec::json_get(j, key)
+}
+
+fn bj_str(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn bj_is_obj(j : base_codec::Json) -> Bool {
+  match j {
+    base_codec::Json::Obj(_) => true
+    _ => false
+  }
+}
+
+fn bj_is_num(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Num(_, _)) => true
+    _ => false
+  }
+}
+
+fn bj_is_str(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Str(_)) => true
+    _ => false
+  }
+}
+
+fn bj_is_arr(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Arr(_)) => true
+    _ => false
+  }
+}
+
+fn bj_is_obj_at(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Obj(_)) => true
+    _ => false
+  }
+}
+
+/// A person's vault recovery keys on this device (`VaultRecoveryState`): which recovery key each vault made or
+/// reconciled here is sealed to, and those whose certificate is not yet confirmed kept by a station.
+#derive(Eq)
+pub struct VaultRecoveryState {
+  ws : String
+  by_vault : Array[(String, String)]
+  pending : Array[(String, String)]
+}
+
+/// The recovery state kept for `(sub, ws)` (`readVaultRecoveryStateStrict`): none where nothing is kept; the shape
+/// written (`{v: 1, ws, byVault, pending}`) or the one before it (`{v: 1, ws, vaultId, recoveryPub}`). A record that
+/// says either of the shape written's fields is read by them alone, never by the one before's beside them; anything
+/// else is refused.
+pub fn recovery_state_of(sub : String, ws : String, raw : Option[Bytes]) -> Result[Option[VaultRecoveryState], VaultDiskError] {
+  let key = pending_recovery_cert_key(sub, ws)
+  let bytes = match raw {
+    None => return Ok(None)
+    Some(b) => b
+  }
+  let j = match kept_json_bytes(key, bytes) {
+    Ok(j) => j
+    Err(e) => return Err(e)
+  }
+  if !bj_is_obj(j) {
+    return disk_err(key, "not an object")
+  }
+  match bj_get(j, "v") {
+    Some(base_codec::Json::Num(d, _)) => if d != 1.0 { return disk_err(key, "a version not known") }
+    Some(_) => return disk_err(key, "a version not known")
+    None => return disk_err(key, "no version")
+  }
+  if bj_str(j, "ws") != Some(ws) {
+    return disk_err(key, "another workspace's")
+  }
+  let bv = bj_get(j, "byVault")
+  let pend = bj_get(j, "pending")
+  if bv.is_none() && pend.is_none() {
+    return match (bj_str(j, "vaultId"), bj_str(j, "recoveryPub")) {
+      (Some(v), Some(p)) => Ok(Some(VaultRecoveryState::{ ws, by_vault: [(v, p)], pending: [(v, p)] }))
+      _ => disk_err(key, "neither {byVault, pending} nor {vaultId, recoveryPub}")
+    }
+  }
+  let by_vault : Array[(String, String)] = []
+  match bv {
+    Some(base_codec::Json::Obj(fs)) => {
+      for f in fs {
+        match f.1 {
+          base_codec::Json::Str(p) => by_vault.push((f.0, p))
+          _ => return disk_err(key, "a vault's recovery key is not text")
+        }
+      }
+    }
+    _ => return disk_err(key, "its byVault is not an object")
+  }
+  let pending : Array[(String, String)] = []
+  match pend {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match (bj_str(x, "vaultId"), bj_str(x, "recoveryPub")) {
+          (Some(v), Some(p)) => pending.push((v, p))
+          _ => return disk_err(key, "a pending recovery certificate is not {vaultId, recoveryPub}")
+        }
+      }
+    }
+    _ => return disk_err(key, "its pending is not a list")
+  }
+  Ok(Some(VaultRecoveryState::{ ws, by_vault, pending }))
+}
+
+/// The recovery state as the TypeScript core writes it (`JSON.stringify({v: 1, ws, byVault, pending})`).
+pub fn recovery_state_text(s : VaultRecoveryState) -> String {
+  let bv : Array[(String, base_codec::Json)] = []
+  for x in s.by_vault {
+    bv.push((x.0, base_codec::json_str(x.1)))
+  }
+  let pend : Array[base_codec::Json] = []
+  for x in s.pending {
+    pend.push(base_codec::json_obj([("vaultId", base_codec::json_str(x.0)), ("recoveryPub", base_codec::json_str(x.1))]))
+  }
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("v", base_codec::json_int(1)),
+      ("ws", base_codec::json_str(s.ws)),
+      ("byVault", base_codec::json_obj(bv)),
+      ("pending", base_codec::json_arr(pend)),
+    ]),
+  )
+}
+
+/// A whole number written as its decimal digits, below `Number.MAX_SAFE_INTEGER`.
+fn watermark_of(key : String, raw : Option[Bytes], most : Int64) -> Result[Int64, VaultDiskError] {
+  let bytes = match raw {
+    None => return Ok(-1L)
+    Some(b) => b
+  }
+  // (its text trimmed as JavaScript's `trim` does, then `/^\d+$/`)
+  let units = form::utf16_units(utf8_text(bytes))
+  let mut a = 0
+  let mut b = units.length()
+  while a < b && js_space(units[a]) {
+    a += 1
+  }
+  while b > a && js_space(units[b - 1]) {
+    b -= 1
+  }
+  if a == b {
+    return disk_err(key, "corrupt watermark")
+  }
+  let mut n = 0L
+  for i in a..<b {
+    let c = units[i]
+    if c < 48 || c > 57 || n > 900719925474099L {
+      return disk_err(key, "corrupt watermark")
+    }
+    n = n * 10L + (c - 48).to_int64()
+  }
+  if n > most {
+    return disk_err(key, "corrupt watermark")
+  }
+  Ok(n)
+}
+
+/// A box certificate's highest `at` kept for `(ws, device, sub)` (`allocateBoxCertAt`'s `readWm`): -1 for none kept,
+/// refused where it is not a whole number below `Number.MAX_SAFE_INTEGER` (the next is to stay safe).
+pub fn box_at_of(ws : String, device : String, sub : String, raw : Option[Bytes]) -> Result[Int64, VaultDiskError] {
+  watermark_of(box_at_key(ws, device, sub), raw, 9007199254740990L)
+}
+
+/// The latest `at` a pre-registration was published with (`readPreRegLastAt`): 0 for none kept, `Number.MAX_SAFE_INTEGER`
+/// at most as the TypeScript core takes it; refused (where the TypeScript core reads 0) where it is not a whole number.
+pub fn prereg_at_of(sub : String, raw : Option[Bytes]) -> Result[Int64, VaultDiskError] {
+  match watermark_of(prereg_at_key(sub), raw, 9007199254740991L) {
+    Ok(n) => Ok(if n < 0L { 0L } else { n })
+    Err(e) => Err(e)
+  }
+}
+
+/// A watermark as it is written (`String(n)`).
+pub fn watermark_text(n : Int64) -> String {
+  n.to_string()
+}
+
+/// The next `at` a box certificate is signed with (`allocateBoxCertAt`): above what is known before, what this run
+/// signed (-1: none) and what is kept (-1: none), and `now_s` where that is higher; refused near the safe limit.
+pub fn next_box_at(known_prev_at : Int64, signed_here : Int64, kept : Int64, now_s : Int64) -> Result[Int64, String] {
+  let mut prev = known_prev_at
+  if signed_here > prev {
+    prev = signed_here
+  }
+  if kept > prev {
+    prev = kept
+  }
+  if prev >= 9007199254740990L {
+    return Err("invalid: box cert watermark overflow")
+  }
+  let at = if now_s > prev + 1L { now_s } else { prev + 1L }
+  if at >= 9007199254740991L {
+    return Err("invalid: box cert watermark overflow")
+  }
+  Ok(at)
+}
+
+/// A workspace's `vault` record as kept (`Held`): its fields in order, each of the shape written.
+pub struct VaultHeld {
+  fields : Array[(String, base_codec::Json)]
+}
+
+fn each_value(j : base_codec::Json, ok : (base_codec::Json) -> Bool) -> Bool {
+  match j {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if !ok(f.1) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn each_item(j : base_codec::Json, ok : (base_codec::Json) -> Bool) -> Bool {
+  match j {
+    base_codec::Json::Arr(xs) => {
+      for x in xs {
+        if !ok(x) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn is_str_v(j : base_codec::Json) -> Bool {
+  bj_is_str(Some(j))
+}
+
+fn is_num_v(j : base_codec::Json) -> Bool {
+  bj_is_num(Some(j))
+}
+
+fn is_bool_v(j : base_codec::Json) -> Bool {
+  match j {
+    base_codec::Json::Bool(_) => true
+    _ => false
+  }
+}
+
+/// A vault's version as kept (`Vault`) of workspace `ws` and id `id` (the key it is kept by): `v: 1`, its number,
+/// epoch, members, keys and a signature of the shape written. Its signature is checked as it is used, not here.
+fn vault_leaf_ok(ws : String, id : String, j : base_codec::Json) -> Bool {
+  bj_is_obj(j) && bj_v1(j) && bj_str(j, "ws") == Some(ws) && bj_str(j, "id") == Some(id) && bj_is_num(bj_get(j, "seq")) &&
+  bj_is_num(bj_get(j, "epoch")) && bj_is_arr(bj_get(j, "members")) && bj_is_arr(bj_get(j, "keys")) && bj_sig_ok(j)
+}
+
+/// An item's version as kept (`Item`) of workspace `ws`, vault `vault_id` and id `id`: `v: 1`, its version, epoch,
+/// ciphertext and a signature of the shape written.
+fn item_leaf_ok(ws : String, vault_id : String, id : String, j : base_codec::Json) -> Bool {
+  bj_is_obj(j) && bj_v1(j) && bj_str(j, "ws") == Some(ws) && bj_str(j, "vault") == Some(vault_id) && bj_str(j, "id") == Some(id) &&
+  bj_is_num(bj_get(j, "version")) && bj_is_num(bj_get(j, "epoch")) && bj_is_str(bj_get(j, "ct")) && bj_sig_ok(j)
+}
+
+/// Whether a vault's version a station gave is of the shape this core keeps (`vault_leaf_ok` by its own id): only
+/// such a one is put among what is kept, so one malformed version never makes the whole record unreadable.
+pub fn vault_record_shape_ok(ws : String, j : base_codec::Json) -> Bool {
+  match bj_str(j, "id") {
+    Some(id) => vault_leaf_ok(ws, id, j)
+    None => false
+  }
+}
+
+/// Whether an item's version a station gave is of the shape kept for vault `vault_id` (`item_leaf_ok` by its own id).
+pub fn item_record_shape_ok(ws : String, vault_id : String, j : base_codec::Json) -> Bool {
+  match bj_str(j, "id") {
+    Some(id) => item_leaf_ok(ws, vault_id, id, j)
+    None => false
+  }
+}
+
+/// Vaults kept by their ids (`vaults`, `later`), each of `ws` and its key.
+fn vaults_by_id_ok(ws : String, v : base_codec::Json) -> Bool {
+  match v {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if !vault_leaf_ok(ws, f.0, f.1) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Vaults kept by id, then by epoch (`before`, `reanchorBefore`): each of `ws`, its id the outer key and its epoch
+/// the inner one.
+fn vaults_by_epoch_ok(ws : String, v : base_codec::Json) -> Bool {
+  match v {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        match f.1 {
+          base_codec::Json::Obj(eps) => {
+            for e in eps {
+              // (its epoch a whole number its key names as `String(epoch)` does, whatever its own text: `3`, `3.0`, `3e0`)
+              let epoch_said = match bj_get(e.1, "epoch") {
+                Some(base_codec::Json::Num(d, _)) =>
+                if d == d.floor() && d >= 0.0 && d <= 9007199254740991.0 { d.to_int64().to_string() } else { "" }
+                _ => ""
+              }
+              if !vault_leaf_ok(ws, f.0, e.1) || epoch_said == "" || epoch_said != e.0 {
+                return false
+              }
+            }
+          }
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// What a station holds of a vault (`Holding`): its version and its items' versions.
+fn holding_ok(j : base_codec::Json) -> Bool {
+  bj_is_obj(j) && bj_is_num(bj_get(j, "seq")) && (match bj_get(j, "items") { Some(it) => each_value(it, is_num_v); None => false })
+}
+
+fn obj_v(j : base_codec::Json) -> Bool {
+  bj_is_obj(j)
+}
+
+fn pending_person_recovery_ok(j : base_codec::Json) -> Bool {
+  each_item(j, fn(x) {
+    bj_is_obj(x) && (match x { base_codec::Json::Obj(fs) => fs.length() == 4; _ => false }) &&
+    bj_is_str(bj_get(x, "wsTag")) && bj_is_str(bj_get(x, "root")) && bj_is_str(bj_get(x, "pub")) && bj_is_str(bj_get(x, "sig"))
+  })
+}
+
+/// Whether `v`, the value of the `Held` field `key`, is of the shape written; a field not known is taken as it is.
+fn held_field_ok(ws : String, key : String, v : base_codec::Json) -> Bool {
+  match key {
+    "vaults" | "later" => vaults_by_id_ok(ws, v)
+    "before" | "reanchorBefore" => vaults_by_epoch_ok(ws, v)
+    "on" => each_value(v, fn(x) { each_value(x, holding_ok) })
+    "boxes" | "requests" | "plain" | "discoverable" => each_value(v, obj_v)
+    "at" | "asked" | "refused" | "memberRoles" => each_value(v, is_str_v)
+    "keeps" | "plainOn" => each_item(v, is_str_v)
+    "hidden" => each_value(v, is_num_v)
+    "incompleteReanchor" => each_value(v, is_bool_v)
+    "uses" | "crossUses" | "memberChains" | "ownStationChains" => each_value(v, fn(x) { each_item(x, obj_v) })
+    "extraBoxes" | "asks" | "joins" | "joinDismisses" => each_value(v, fn(x) { each_value(x, obj_v) })
+    "unrecoverableReanchor" => each_value(v, fn(x) { each_value(x, is_num_v) })
+    "extraAsks" => each_value(v, fn(x) { each_value(x, fn(y) { each_value(y, obj_v) }) })
+    "pendingPersonRecovery" => pending_person_recovery_ok(v)
+    "plainLasts" => bj_is_obj(v)
+    _ => true
+  }
+}
+
+/// A workspace's `vault` record (`held`): none kept is an empty one; one kept must be an object whose every known
+/// field is of the shape written, else it is refused whole (`vault_disk_unreadable`), never read as empty.
+pub fn held_of(ws : String, raw : Option[String]) -> Result[VaultHeld, VaultDiskError] {
+  let key = "vault:" + ws
+  let text = match raw {
+    None => return Ok(VaultHeld::{ fields: [] })
+    Some(t) => t
+  }
+  let fs = match kept_json(key, text) {
+    Ok(base_codec::Json::Obj(fs)) => fs
+    Ok(_) => return disk_err(key, "not an object")
+    Err(e) => return Err(e)
+  }
+  for f in fs {
+    if !held_field_ok(ws, f.0, f.1) {
+      return disk_err(key, "its " + f.0 + " is not of the shape written")
+    }
+  }
+  Ok(VaultHeld::{ fields: fs })
+}
+
+/// A field of the record; none where it has none.
+pub fn VaultHeld::get(self : VaultHeld, field : String) -> Option[base_codec::Json] {
+  base_codec::json_obj_get(self.fields, field)
+}
+
+/// The record with `field` set (a copy; the record read stays as it was).
+pub fn VaultHeld::with(self : VaultHeld, field : String, v : base_codec::Json) -> VaultHeld {
+  let fs : Array[(String, base_codec::Json)] = []
+  for f in self.fields {
+    fs.push(f)
+  }
+  base_codec::json_obj_set(fs, field, v)
+  VaultHeld::{ fields: fs }
+}
+
+/// The record without `field` (a copy).
+pub fn VaultHeld::without(self : VaultHeld, field : String) -> VaultHeld {
+  let fs : Array[(String, base_codec::Json)] = []
+  for f in self.fields {
+    if f.0 != field {
+      fs.push(f)
+    }
+  }
+  VaultHeld::{ fields: fs }
+}
+
+/// The record as it is written, every field it was read with kept, its numbers as they were written.
+pub fn VaultHeld::text(self : VaultHeld) -> String {
+  base_codec::json_stringify(base_codec::json_obj(self.fields))
+}
+
+/// The public 24-word attestations waiting to be pinned on `person:<sub>` (`pendingPersonRecovery`):
+/// `(wsTag, root, pub, sig)`.
+pub fn VaultHeld::pending_person_recovery(self : VaultHeld) -> Array[(String, String, String, String)] {
+  let out : Array[(String, String, String, String)] = []
+  match self.get("pendingPersonRecovery") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match (bj_str(x, "wsTag"), bj_str(x, "root"), bj_str(x, "pub"), bj_str(x, "sig")) {
+          (Some(t), Some(r), Some(p), Some(s)) => out.push((t, r, p, s))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// The verified pre-replace versions of `vault_id` kept for re-anchoring (`reanchorBefore[vault]`), by epoch.
+pub fn VaultHeld::reanchor_before(self : VaultHeld, vault_id : String) -> Array[(String, base_codec::Json)] {
+  match self.get("reanchorBefore") {
+    Some(r) =>
+    match bj_get(r, vault_id) {
+      Some(base_codec::Json::Obj(eps)) => eps
+      _ => []
+    }
+    None => []
+  }
+}
+
+/// A vault's items as kept (`vaultItems` `<ws>/<vault>`): none kept is none; one kept must be an object of items of
+/// the shape written (id, version, epoch, ciphertext, signature), else it is refused whole.
+pub fn items_of(ws : String, vault_id : String, raw : Option[String]) -> Result[Array[(String, base_codec::Json)], VaultDiskError] {
+  let key = "vaultItems:" + ws + "/" + vault_id
+  let text = match raw {
+    None => return Ok([])
+    Some(t) => t
+  }
+  match kept_json(key, text) {
+    Ok(base_codec::Json::Obj(fs)) => {
+      for f in fs {
+        if !item_leaf_ok(ws, vault_id, f.0, f.1) {
+          return disk_err(key, "item " + f.0 + " is not of the shape written")
+        }
+      }
+      Ok(fs)
+    }
+    Ok(_) => disk_err(key, "not an object")
+    Err(e) => Err(e)
+  }
+}

@@ -24,8 +24,15 @@ const A = "ws/st";
 const B = "ws/st2";
 
 /// `from`: the station it says it came from (its agent's summary's, as B's are to say it: the report's ask of the station).
-type Row = { id: string; thread: number; title: string; at: number; from?: string };
-const rowOf = (r: Row) => ({ id: r.id, session: r.id, thread: r.thread, title: r.title, agents: r.from === undefined ? [] : [{ key: r.id, from: r.from }], last: { seq: 1 }, unread: false, mine: true, lastActiveAt: r.at, connect: null, origin: null });
+/// `running`: its agent in a turn. `opened`, `opener`: the chats its agent opened and the one that opened it, as its
+/// station's row names them (chat_create: station/src/sessions/opened.ts).
+type Row = { id: string; thread: number; title: string; at: number; from?: string; running?: boolean; opened?: J[]; opener?: J };
+const rowOf = (r: Row) => ({
+  id: r.id, session: r.id, thread: r.thread, title: r.title,
+  agents: r.from === undefined && r.running !== true ? [] : [{ key: r.id, ...(r.from !== undefined ? { from: r.from } : {}), ...(r.running === true ? { process: "running" } : {}) }],
+  last: { seq: 1 }, unread: false, mine: true, lastActiveAt: r.at, connect: null, origin: null,
+  ...(r.opened !== undefined ? { opened: r.opened } : {}), ...(r.opener !== undefined ? { opener: r.opener } : {}),
+});
 
 /// The two stations as the test has them: what each lists, what each says went elsewhere (`GET /moved`), whether A is
 /// reached, and what each was sent (method and path, with the body).
@@ -196,6 +203,89 @@ test("a_chat_whose_station_went_off_before_it_said_so_is_listed_where_it_came", 
   apply(host, after);
   assert.deepEqual(listed(after, 1), [[B, "k1", "在 mini"]]);
   again.core.close();
+});
+
+// A chat a chat's agent leads (chat_create for me: the leader's row's `opened`, `led`) handed to another station. The
+// leader's station names it as it was opened all along, as its own (its `opened_chats` row keeps child_station ''), and
+// lists no row of it any more: under its leader it is shown where it is now, as it stands there (B's row), never on the
+// station it left with nothing of where it stands (which the app folded among the ended ones: one at work gone from
+// view).
+const LEADER: Row = { id: "k1", thread: 7, title: "领导", at: 5000, opened: [{ session: "k2", title: "开的时候的名字", led: true }] };
+const LED_ON_B: Row = { id: "k2", thread: 21, title: "子任务（在 mini）", at: 6000, running: true, opener: { station: "st", session: "k1", led: true } };
+
+/// The leader's page's sub-chats (ChatView `opened`) as [station, session, title, mark, led].
+const ledOf = (values: Map<number, unknown>, id: number) => ((v(values, id)?.opened ?? []) as J[]).map((o) => [o.station, o.session, o.title, o.mark ?? null, o.led ?? false]);
+
+/// A station showing a chat as it does once one is handed to it (station/src/store/store.ts showChat): its session and
+/// its row told on its stream.
+function shows(s: { pushOn: (at: [string, string], name: string, data: unknown) => void }, station: string, row: Row) {
+  const of = chatsOf([rowOf(row)]);
+  s.pushOn([AT, station], "session", (of["GET /sessions"] as J[])[0]);
+  s.pushOn([AT, station], "chat-shared", (of["GET /chats?shared=1"] as J[])[0]);
+}
+
+test("a_chat_led_from_another_that_went_to_another_station_is_listed_under_its_leader_where_it_is_as_it_stands_there", async () => {
+  const w = world();
+  const onA: Row = { id: "k2", thread: 8, title: "子任务", at: 4000, running: true, opener: { session: "k1", led: true } };
+  w.rows.st = [LEADER, onA];
+  const s = await rig(w);
+  const values = new Map<number, unknown>();
+  subscribe(s.core, s.ui, 1, { topic: "chat", station: A, thread: 7, session: null });
+  await settle(s.host);
+  apply(s.host, values);
+  assert.deepEqual(ledOf(values, 1), [[A, "k2", "子任务", "run", true]]);
+  // Handed to B: B shows it (its leader named by A's id); A lists it no longer and says where it went.
+  w.rows.st = [LEADER];
+  w.rows.st2 = [LED_ON_B];
+  shows(s, "st2", LED_ON_B);
+  s.pushOn([AT, "st"], "chat-shared-removed", { id: "k2" });
+  s.pushOn([AT, "st"], "chat-moved", movedTo("k2", "st2", 8, 21));
+  await settle(s.host);
+  apply(s.host, values);
+  assert.deepEqual(ledOf(values, 1), [[B, "k2", "子任务（在 mini）", "run", true]]);
+  // Back on A, A saying so: under its leader on A again.
+  w.rows.st = [LEADER, onA];
+  w.rows.st2 = [];
+  s.pushOn([AT, "st2"], "chat-shared-removed", { id: "k2" });
+  s.pushOn([AT, "st"], "chat-moved", movedTo("k2", null, null, null));
+  shows(s, "st", onA);
+  await settle(s.host);
+  apply(s.host, values);
+  assert.deepEqual(ledOf(values, 1), [[A, "k2", "子任务", "run", true]]);
+  s.core.close();
+});
+
+test("a_chat_led_from_another_whose_new_station_says_it_came_is_listed_under_its_leader_there", async () => {
+  // A device that never heard the leader's station say it went (that station quiet about it): B's copy saying it came
+  // from A (its agent's summary's `from`, db/chats.ts #came) is enough, as it is for the lists.
+  const w = world();
+  w.rows.st = [LEADER];
+  w.rows.st2 = [{ ...LED_ON_B, from: "st" }];
+  const s = await rig(w);
+  const values = new Map<number, unknown>();
+  subscribe(s.core, s.ui, 1, { topic: "chat", station: A, thread: 7, session: null });
+  await settle(s.host);
+  apply(s.host, values);
+  assert.deepEqual(ledOf(values, 1), [[B, "k2", "子任务（在 mini）", "run", true]]);
+  s.core.close();
+});
+
+test("searching_a_leaders_sub_chats_finds_one_that_went_to_another_station_there_and_asks_that_station", async () => {
+  const w = world();
+  w.rows.st = [LEADER];
+  w.rows.st2 = [LED_ON_B];
+  w.moved.st = [{ ...movedTo("k2", "st2", 8, 21), at: 1000 }];
+  const s = await rig(w);
+  const values = new Map<number, unknown>();
+  subscribe(s.core, s.ui, 1, { topic: "chatSubchats", station: A, thread: 7, session: null, q: "mini" });
+  await settle(s.host);
+  apply(s.host, values);
+  // (by its title as B's row says it)
+  assert.deepEqual(((v(values, 1)?.items ?? []) as J[]).map((o) => [o.station, o.session, o.title]), [[B, "k2", "子任务（在 mini）"]]);
+  // (and its messages asked of B, where they are: never of A, which has none of it)
+  const searched = s.host.requests.filter((r) => r.url.includes("/admin/api/search?")).map(stationOf);
+  assert.deepEqual([...new Set(searched)], ["st2"]);
+  s.core.close();
 });
 
 test("a_link_to_a_chat_on_the_station_it_left_opens_it_where_it_is", async () => {

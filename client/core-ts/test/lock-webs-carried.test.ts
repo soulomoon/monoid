@@ -24,7 +24,7 @@ import { type Entry, type Signer, entryHash, next } from "../src/lock.ts";
 import { httpError } from "../src/station/requests.ts";
 import { hex, utf8 } from "../src/util.ts";
 import { held, inForceOf, read } from "../src/views/lock.ts";
-import { MbLockStation } from "./mb-lock-station.ts";
+import { LockStation } from "./lock-station.ts";
 import { grant, rig, withoutMesh } from "./lock-rig.ts";
 
 type J = any;
@@ -102,9 +102,9 @@ async function setUp(o: { flag?: boolean; bare?: boolean } = {}) {
   after(owner.app.signer, "device", web(WO, "s1", "s1's browser, by the owner", now + 10 * DAY));
   after(signer, "device", web(WR, "r2", "r2's browser", now + 10 * DAY));
   r.cloud.chains.set("ws", chain);
-  const station = async (id: string): Promise<MbLockStation> => {
+  const station = async (id: string): Promise<LockStation> => {
     const data = mkdtempSync(join(tmpdir(), "lock-webs-carried-"));
-    const c = await MbLockStation.create(data, { origin: "https://stillfail.test", station: id, workspace: "ws", workspace_name: "W", name: id.slice(0, 4), relay_url: "", relay_urls: [], grant_keys: g.keys, peers: [A, B].map((p, i) => ({ id: p, name: `s${i}` })), revocations: [] }, clock);
+    const c = await LockStation.create(data, { origin: "https://stillfail.test", station: id, workspace: "ws", workspace_name: "W", name: id.slice(0, 4), relay_url: "", relay_urls: [], grant_keys: g.keys, peers: [A, B].map((p, i) => ({ id: p, name: `s${i}` })), revocations: [] }, clock);
     await c.takeLock(chain);
     for (const l of [owner, r2]) await c.bring(l, false, "ws");
     // (s1's log, as their app brought it as it came to the station)
@@ -171,7 +171,7 @@ async function setUp(o: { flag?: boolean; bare?: boolean } = {}) {
     assert.equal(held(inner, "ws")?.entries.at(-1)?.kind, "moved", "the chain held moved");
   };
   /// A web page of s1's (`k`) at a station's hello: in, or refused with what the refusal tells it.
-  const page = async (c: MbLockStation, k: Key): Promise<{ in: boolean; left?: J }> => {
+  const page = async (c: LockStation, k: Key): Promise<{ in: boolean; left?: J }> => {
     const v = viewerOf("s1", { base: k }, "admin", "ws");
     const said = { lock: { device: k.hex, proof: v.lockDevice.proof } };
     const res = await c.inLockBringing({ viewer: v, exp: 4102444800, iat: 0, sid: "" }, "admin", v.device, said, "s1");

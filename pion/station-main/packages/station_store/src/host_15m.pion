@@ -1,0 +1,573 @@
+// 1:1 Pion port of `station/src/store/host-15m.ts`:
+// 15-minute whole-machine CPU and memory aggregates (`host_15m`, 35-day retention) with independent monotonic
+// `cpu_last_at` and `mem_last_at` watermarks so SIGUSR2 handovers, retries, and 15s/60s beat flushes never double-count
+// or truncate pending segments.
+
+import "base_codec"
+import "sql_db"
+
+pub let HOST_QUARTER_MS : Int64 = 900000L
+pub let HOST_RETENTION_QUARTERS : Int64 = 3360L // 35 days * 96 quarters/day
+pub let HOST_MAX_GAP_MS : Int64 = 60000L
+pub let HOST_ACTIVE_FLUSH_MS : Int64 = 60000L
+pub let HOST_CPU_WINDOW_MS : Int64 = 60000L
+pub let HOST_CPU_BEAT_MS : Int64 = 15000L
+
+pub struct CpuSegment {
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub busy_ratio : Double
+  pub peak_milli : Int64
+  pub cpus : Int
+}
+
+pub struct MemSegment {
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub used_kib : Int64
+  pub total_kib : Int64
+}
+
+pub fn floor_quarter(ms : Int64) -> Int64 {
+  if ms >= 0L {
+    ms / HOST_QUARTER_MS
+  } else {
+    (ms - HOST_QUARTER_MS + 1L) / HOST_QUARTER_MS
+  }
+}
+
+fn h15_max64(a : Int64, b : Int64) -> Int64 {
+  if a >= b { a } else { b }
+}
+
+fn h15_min64(a : Int64, b : Int64) -> Int64 {
+  if a <= b { a } else { b }
+}
+
+fn h15_clamp01(v : Double) -> Double {
+  if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+fn h15_round_i64(v : Double) -> Int64 {
+  if v >= 0.0 {
+    (v + 0.5).to_int64()
+  } else {
+    (v - 0.5).to_int64()
+  }
+}
+
+struct QuarterDelta {
+  mut cpus : Int
+  mut mem_total_kib : Int64
+  cpu : Array[CpuSegment]
+  mem : Array[MemSegment]
+}
+
+fn sort_i64_asc(arr : Array[Int64]) -> Unit {
+  for i in 1..<arr.length() {
+    let cur = arr[i]
+    let mut j = i
+    while j > 0 && cur < arr[j - 1] {
+      arr[j] = arr[j - 1]
+      j = j - 1
+    }
+    arr[j] = cur
+  }
+}
+
+fn split_into_quarters(
+  cpu_segs : Array[CpuSegment],
+  mem_segs : Array[MemSegment],
+) -> (Array[Int64], Map[String, QuarterDelta]) {
+  let by_q : Map[String, QuarterDelta] = Map::new()
+  let q_keys : Array[Int64] = []
+  let ensure = fn(q : Int64) -> QuarterDelta {
+    let k = q.to_string()
+    match by_q.get(k) {
+      Some(d) => d
+      None => {
+        let d = QuarterDelta::{ cpus: 0, mem_total_kib: 0L, cpu: [], mem: [] }
+        by_q.set(k, d)
+        q_keys.push(q)
+        d
+      }
+    }
+  }
+
+  for i in 0..<cpu_segs.length() {
+    let seg = cpu_segs[i]
+    let mut cur = seg.start_ms
+    let end_ms = seg.end_ms
+    if end_ms <= cur || seg.cpus <= 0 {
+      continue
+    }
+    while cur < end_ms {
+      let q = floor_quarter(cur)
+      let q_end = (q + 1L) * HOST_QUARTER_MS
+      let slice_end = h15_min64(end_ms, q_end)
+      let d = ensure(q)
+      d.cpus = seg.cpus
+      d.cpu.push(CpuSegment::{
+        start_ms: cur,
+        end_ms: slice_end,
+        busy_ratio: h15_clamp01(seg.busy_ratio),
+        peak_milli: h15_max64(0L, seg.peak_milli),
+        cpus: seg.cpus,
+      })
+      cur = slice_end
+    }
+  }
+
+  for i in 0..<mem_segs.length() {
+    let seg = mem_segs[i]
+    let mut cur = seg.start_ms
+    let end_ms = seg.end_ms
+    if end_ms <= cur || seg.total_kib <= 0L {
+      continue
+    }
+    while cur < end_ms {
+      let q = floor_quarter(cur)
+      let q_end = (q + 1L) * HOST_QUARTER_MS
+      let slice_end = h15_min64(end_ms, q_end)
+      let d = ensure(q)
+      d.mem_total_kib = seg.total_kib
+      d.mem.push(MemSegment::{
+        start_ms: cur,
+        end_ms: slice_end,
+        used_kib: h15_max64(0L, seg.used_kib),
+        total_kib: h15_max64(0L, seg.total_kib),
+      })
+      cur = slice_end
+    }
+  }
+
+  sort_i64_asc(q_keys)
+  (q_keys, by_q)
+}
+
+/// Commit `cpu_segs` and `mem_segs` into `host_15m` idempotently against each quarter's `cpu_last_at` and `mem_last_at`,
+/// and prune quarters older than 35 days (`cur_quarter - 3360`). Returns whether any row changed.
+pub fn flush_host_15m(
+  db : sql_db::Db,
+  cpu_segs : Array[CpuSegment],
+  mem_segs : Array[MemSegment],
+  now_ms : Int64,
+) -> Result[Bool, sql_db::SqlError] {
+  let (quarters, by_q) = split_into_quarters(cpu_segs, mem_segs)
+  if quarters.length() == 0 {
+    return Ok(false)
+  }
+  let cutoff_quarter = floor_quarter(now_ms) - HOST_RETENTION_QUARTERS
+  with_write_tx(db, "st_flush_host_15m", fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let mut wrote = false
+    for qi in 0..<quarters.length() {
+      let q = quarters[qi]
+      if q < cutoff_quarter {
+        continue
+      }
+      let delta = match by_q.get(q.to_string()) {
+        Some(d) => d
+        None => continue
+      }
+      let q_start = q * HOST_QUARTER_MS
+      let existing = t.first(
+        "SELECT cpu_last_at, cpu_up_ms, cpu_core_ms, cpu_peak_milli, mem_last_at, mem_up_ms, mem_kib_ms, mem_peak_kib, cpus, mem_total_kib FROM host_15m WHERE quarter = ?1",
+        [sql_db::int64_to_json(q)],
+      )?
+
+      let mut cpu_last_at = q_start
+      let mut cpu_up_ms = 0L
+      let mut cpu_core_ms = 0L
+      let mut cpu_peak_milli = 0L
+      let mut mem_last_at = q_start
+      let mut mem_up_ms = 0L
+      let mut mem_kib_ms = 0L
+      let mut mem_peak_kib = 0L
+      let mut cpus = 0
+      let mut mem_total_kib = 0L
+
+      match existing {
+        Some(ex) => {
+          cpu_last_at = row_i64(ex, "cpu_last_at", q_start)
+          cpu_up_ms = row_i64(ex, "cpu_up_ms", 0L)
+          cpu_core_ms = row_i64(ex, "cpu_core_ms", 0L)
+          cpu_peak_milli = row_i64(ex, "cpu_peak_milli", 0L)
+          mem_last_at = row_i64(ex, "mem_last_at", q_start)
+          mem_up_ms = row_i64(ex, "mem_up_ms", 0L)
+          mem_kib_ms = row_i64(ex, "mem_kib_ms", 0L)
+          mem_peak_kib = row_i64(ex, "mem_peak_kib", 0L)
+          cpus = row_i64(ex, "cpus", 0L).to_int()
+          mem_total_kib = row_i64(ex, "mem_total_kib", 0L)
+        }
+        None => ()
+      }
+
+      let mut changed = false
+      for ci in 0..<delta.cpu.length() {
+        let c = delta.cpu[ci]
+        let eff_start = h15_max64(c.start_ms, h15_max64(cpu_last_at, q_start))
+        if c.end_ms > eff_start {
+          let dt = c.end_ms - eff_start
+          cpu_up_ms = h15_min64(HOST_QUARTER_MS, cpu_up_ms + dt)
+          cpu_core_ms = cpu_core_ms + h15_round_i64(c.busy_ratio * c.cpus.to_double() * dt.to_double())
+          cpu_peak_milli = h15_max64(cpu_peak_milli, c.peak_milli)
+          cpu_last_at = c.end_ms
+          cpus = c.cpus
+          changed = true
+        }
+      }
+      for mi in 0..<delta.mem.length() {
+        let m = delta.mem[mi]
+        let eff_start = h15_max64(m.start_ms, h15_max64(mem_last_at, q_start))
+        if m.end_ms > eff_start {
+          let dt = m.end_ms - eff_start
+          mem_up_ms = h15_min64(HOST_QUARTER_MS, mem_up_ms + dt)
+          mem_kib_ms = mem_kib_ms + m.used_kib * dt
+          mem_peak_kib = h15_max64(mem_peak_kib, m.used_kib)
+          mem_last_at = m.end_ms
+          mem_total_kib = m.total_kib
+          changed = true
+        }
+      }
+
+      if changed {
+        match t.run(
+          "INSERT INTO host_15m (quarter, cpu_last_at, cpu_up_ms, cpu_core_ms, cpu_peak_milli, mem_last_at, mem_up_ms, mem_kib_ms, mem_peak_kib, cpus, mem_total_kib)" +
+          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)" +
+          " ON CONFLICT (quarter) DO UPDATE SET" +
+          " cpu_last_at = excluded.cpu_last_at," +
+          " cpu_up_ms = excluded.cpu_up_ms," +
+          " cpu_core_ms = excluded.cpu_core_ms," +
+          " cpu_peak_milli = excluded.cpu_peak_milli," +
+          " mem_last_at = excluded.mem_last_at," +
+          " mem_up_ms = excluded.mem_up_ms," +
+          " mem_kib_ms = excluded.mem_kib_ms," +
+          " mem_peak_kib = excluded.mem_peak_kib," +
+          " cpus = CASE WHEN excluded.cpus > 0 THEN excluded.cpus ELSE host_15m.cpus END," +
+          " mem_total_kib = CASE WHEN excluded.mem_total_kib > 0 THEN excluded.mem_total_kib ELSE host_15m.mem_total_kib END",
+          [
+            sql_db::int64_to_json(q),
+            sql_db::int64_to_json(cpu_last_at),
+            sql_db::int64_to_json(cpu_up_ms),
+            sql_db::int64_to_json(cpu_core_ms),
+            sql_db::int64_to_json(cpu_peak_milli),
+            sql_db::int64_to_json(mem_last_at),
+            sql_db::int64_to_json(mem_up_ms),
+            sql_db::int64_to_json(mem_kib_ms),
+            sql_db::int64_to_json(mem_peak_kib),
+            base_codec::json_int(cpus),
+            sql_db::int64_to_json(mem_total_kib),
+          ],
+        ) {
+          Ok(_) => wrote = true
+          Err(e) => return Err(e)
+        }
+      }
+    }
+    match t.run("DELETE FROM host_15m WHERE quarter < ?1", [sql_db::int64_to_json(cutoff_quarter)]) {
+      Ok(_) => Ok(wrote)
+      Err(e) => Err(e)
+    }
+  })
+}
+
+pub fn prune_host_15m(db : sql_db::Db, now_ms : Int64) -> Result[Unit, sql_db::SqlError] {
+  let cutoff_quarter = floor_quarter(now_ms) - HOST_RETENTION_QUARTERS
+  with_write_tx(db, "st_prune_host_15m", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run("DELETE FROM host_15m WHERE quarter < ?1", [sql_db::int64_to_json(cutoff_quarter)]) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+}
+
+/// Fast index-only check for whether any session turn or compute job (excluding watch/port) is currently running.
+pub fn has_active_workload(db : sql_db::Db) -> Bool {
+  match db.first(
+    "SELECT (EXISTS (SELECT 1 FROM sessions INDEXED BY sessions_running WHERE running = 1 LIMIT 1)" +
+    " OR EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_state WHERE state = 'running' AND COALESCE(queued, 0) = 0 AND pgid IS NOT NULL AND COALESCE(watch, 0) = 0 AND port IS NULL LIMIT 1)) AS active",
+    [],
+  ) {
+    Ok(Some(r)) => row_i64(r, "active", 0L) != 0L
+    _ => false
+  }
+}
+
+struct CpuTickPoint {
+  at_ms : Int64
+  busy_ticks : Int64
+  total_ticks : Int64
+}
+
+struct HeldMemory {
+  used_kib : Int64
+  total_kib : Int64
+  sampled_at : Int64
+}
+
+/// In-memory beat accumulator matching `HostWorkloadAccumulator` in `station/src/store/host-15m.ts`.
+pub struct HostWorkloadAccumulator {
+  mut prev_cpu : Option[CpuTickPoint]
+  window_cpu : Array[CpuTickPoint]
+  mut prev_mem_at : Option[Int64]
+  mut held_mem : Option[HeldMemory]
+  mut last_flush_at : Int64
+  mut last_flushed_quarter : Option[Int64]
+  cpu_buf : Array[CpuSegment]
+  mem_buf : Array[MemSegment]
+}
+
+pub fn HostWorkloadAccumulator::new() -> HostWorkloadAccumulator {
+  HostWorkloadAccumulator::{
+    prev_cpu: None,
+    window_cpu: [],
+    prev_mem_at: None,
+    held_mem: None,
+    last_flush_at: -1000000000000L,
+    last_flushed_quarter: None,
+    cpu_buf: [],
+    mem_buf: [],
+  }
+}
+
+fn HostWorkloadAccumulator::window_busy(self : HostWorkloadAccumulator, at_ms : Int64, busy_ticks : Int64, total_ticks : Int64) -> Option[Double] {
+  let mut first : Option[CpuTickPoint] = None
+  for i in 0..<self.window_cpu.length() {
+    if at_ms - self.window_cpu[i].at_ms <= HOST_CPU_WINDOW_MS + HOST_CPU_BEAT_MS {
+      first = Some(self.window_cpu[i])
+      break
+    }
+  }
+  let res = match first {
+    Some(f) => {
+      let elapsed = at_ms - f.at_ms
+      let dt = total_ticks - f.total_ticks
+      if elapsed >= 1000L && dt > 0L {
+        Some(h15_clamp01((busy_ticks - f.busy_ticks).to_double() / dt.to_double()))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+  self.window_cpu.push(CpuTickPoint::{ at_ms: at_ms, busy_ticks: busy_ticks, total_ticks: total_ticks })
+  while self.window_cpu.length() > 1 && at_ms - self.window_cpu[1].at_ms >= HOST_CPU_WINDOW_MS {
+    let next : Array[CpuTickPoint] = []
+    for i in 1..<self.window_cpu.length() {
+      next.push(self.window_cpu[i])
+    }
+    self.window_cpu.clear()
+    for i in 0..<next.length() {
+      self.window_cpu.push(next[i])
+    }
+  }
+  res
+}
+
+pub fn HostWorkloadAccumulator::note_cpu_ticks(
+  self : HostWorkloadAccumulator,
+  at_ms : Int64,
+  busy_ticks : Int64,
+  total_ticks : Int64,
+  cpus : Int,
+) -> Unit {
+  if cpus <= 0 || total_ticks <= 0L {
+    return
+  }
+  match self.prev_cpu {
+    Some(prev) => if at_ms <= prev.at_ms { return }
+    None => ()
+  }
+  let win_busy = self.window_busy(at_ms, busy_ticks, total_ticks)
+  match self.prev_cpu {
+    Some(prev) => {
+      let dt = at_ms - prev.at_ms
+      if dt > 0L && dt <= HOST_MAX_GAP_MS && total_ticks >= prev.total_ticks {
+        let d_total = total_ticks - prev.total_ticks
+        let ratio = if d_total > 0L {
+          h15_clamp01((busy_ticks - prev.busy_ticks).to_double() / d_total.to_double())
+        } else {
+          0.0
+        }
+        let peak_ratio = match win_busy {
+          Some(w) => h15_clamp01(w)
+          None => if dt >= 14000L { ratio } else { 0.0 }
+        }
+        let peak_milli = h15_round_i64(peak_ratio * cpus.to_double() * 1000.0)
+        self.cpu_buf.push(CpuSegment::{
+          start_ms: prev.at_ms,
+          end_ms: at_ms,
+          busy_ratio: ratio,
+          peak_milli: peak_milli,
+          cpus: cpus,
+        })
+      }
+    }
+    None => ()
+  }
+  self.prev_cpu = Some(CpuTickPoint::{ at_ms: at_ms, busy_ticks: busy_ticks, total_ticks: total_ticks })
+  self.advance_held_memory(at_ms)
+}
+
+pub fn HostWorkloadAccumulator::note_memory(
+  self : HostWorkloadAccumulator,
+  at_ms : Int64,
+  used_bytes : Int64,
+  total_bytes : Int64,
+) -> Unit {
+  if total_bytes <= 0L {
+    return
+  }
+  match self.prev_mem_at {
+    Some(pm) => if at_ms < pm { return }
+    None => ()
+  }
+  let used_kib = h15_max64(0L, (used_bytes + 512L) / 1024L)
+  let total_kib = h15_max64(1L, (total_bytes + 512L) / 1024L)
+  match (self.prev_mem_at, self.held_mem) {
+    (Some(pm), Some(hm)) => {
+      let mdt = at_ms - pm
+      if mdt > 0L && mdt <= HOST_MAX_GAP_MS && at_ms - hm.sampled_at <= 1200000L {
+        self.mem_buf.push(MemSegment::{ start_ms: pm, end_ms: at_ms, used_kib: used_kib, total_kib: total_kib })
+      }
+    }
+    _ => ()
+  }
+  self.held_mem = Some(HeldMemory::{ used_kib: used_kib, total_kib: total_kib, sampled_at: at_ms })
+  self.prev_mem_at = Some(at_ms)
+}
+
+pub fn HostWorkloadAccumulator::advance_held_memory(self : HostWorkloadAccumulator, at_ms : Int64) -> Unit {
+  match self.held_mem {
+    Some(hm) => {
+      if at_ms - hm.sampled_at > 1200000L {
+        self.held_mem = None
+        return
+      }
+      match self.prev_mem_at {
+        Some(pm) => {
+          if at_ms <= pm {
+            return
+          }
+          let mdt = at_ms - pm
+          if mdt > 0L && mdt <= HOST_MAX_GAP_MS {
+            self.mem_buf.push(MemSegment::{ start_ms: pm, end_ms: at_ms, used_kib: hm.used_kib, total_kib: hm.total_kib })
+          }
+        }
+        None => ()
+      }
+      self.prev_mem_at = Some(at_ms)
+    }
+    None => ()
+  }
+}
+
+pub fn HostWorkloadAccumulator::needs_memory_sample(self : HostWorkloadAccumulator, at_ms : Int64, active : Bool) -> Bool {
+  match self.held_mem {
+    None => true
+    Some(hm) => {
+      if active {
+        at_ms - hm.sampled_at >= HOST_ACTIVE_FLUSH_MS
+      } else {
+        floor_quarter(at_ms) != floor_quarter(hm.sampled_at)
+      }
+    }
+  }
+}
+
+pub fn HostWorkloadAccumulator::should_flush_on_beat(self : HostWorkloadAccumulator, at_ms : Int64, active : Bool) -> Bool {
+  if self.cpu_buf.length() == 0 && self.mem_buf.length() == 0 {
+    return false
+  }
+  let cur_q = floor_quarter(at_ms)
+  match self.last_flushed_quarter {
+    None => return true
+    Some(lq) => if cur_q != lq { return true }
+  }
+  active && at_ms - self.last_flush_at >= HOST_ACTIVE_FLUSH_MS
+}
+
+pub fn HostWorkloadAccumulator::has_pending(self : HostWorkloadAccumulator) -> Bool {
+  self.cpu_buf.length() > 0 || self.mem_buf.length() > 0
+}
+
+pub fn HostWorkloadAccumulator::has_cpu_baseline(self : HostWorkloadAccumulator, at_ms : Int64) -> Bool {
+  match self.prev_cpu {
+    Some(p) => at_ms - p.at_ms <= HOST_MAX_GAP_MS
+    None => false
+  }
+}
+
+pub fn HostWorkloadAccumulator::has_baseline(self : HostWorkloadAccumulator, at_ms : Int64) -> Bool {
+  let mem_ok = match self.held_mem {
+    Some(hm) => at_ms - hm.sampled_at <= 1200000L
+    None => false
+  }
+  self.has_cpu_baseline(at_ms) && mem_ok
+}
+
+pub fn HostWorkloadAccumulator::take_pending_in_memory(
+  self : HostWorkloadAccumulator,
+  now_ms : Int64,
+) -> (Array[CpuSegment], Array[MemSegment], Bool) {
+  let cur_q = floor_quarter(now_ms)
+  let quarter_changed = match self.last_flushed_quarter {
+    Some(lq) => cur_q != lq
+    None => false
+  }
+  let cpus : Array[CpuSegment] = []
+  for i in 0..<self.cpu_buf.length() {
+    cpus.push(self.cpu_buf[i])
+  }
+  let mems : Array[MemSegment] = []
+  for i in 0..<self.mem_buf.length() {
+    mems.push(self.mem_buf[i])
+  }
+  self.cpu_buf.clear()
+  self.mem_buf.clear()
+  if cpus.length() > 0 || mems.length() > 0 {
+    self.last_flush_at = now_ms
+  }
+  self.last_flushed_quarter = Some(cur_q)
+  (cpus, mems, quarter_changed)
+}
+
+pub fn HostWorkloadAccumulator::drain_to(
+  self : HostWorkloadAccumulator,
+  db : sql_db::Db,
+  now_ms : Int64,
+) -> Result[(Bool, Bool), sql_db::SqlError] {
+  let cur_q = floor_quarter(now_ms)
+  let quarter_changed = match self.last_flushed_quarter {
+    Some(lq) => cur_q != lq
+    None => false
+  }
+  if self.cpu_buf.length() == 0 && self.mem_buf.length() == 0 {
+    self.last_flushed_quarter = Some(cur_q)
+    return Ok((false, quarter_changed))
+  }
+  let cpus : Array[CpuSegment] = []
+  for i in 0..<self.cpu_buf.length() {
+    cpus.push(self.cpu_buf[i])
+  }
+  let mems : Array[MemSegment] = []
+  for i in 0..<self.mem_buf.length() {
+    mems.push(self.mem_buf[i])
+  }
+  match flush_host_15m(db, cpus, mems, now_ms) {
+    Ok(wrote) => {
+      self.cpu_buf.clear()
+      self.mem_buf.clear()
+      self.last_flush_at = now_ms
+      self.last_flushed_quarter = Some(cur_q)
+      Ok((wrote, quarter_changed))
+    }
+    Err(e) => Err(e)
+  }
+}

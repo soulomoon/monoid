@@ -1,0 +1,150 @@
+import "base_codec"
+import "builders_vault"
+import "host_runtime"
+import "net"
+import "sql_db"
+
+pub struct VaultActor {
+  reads : host_runtime::Mailbox[Read]
+  path : String
+  stop : host_runtime::CancelToken
+  held : Mutex[Map[String, Held]]
+  unsaved : Mutex[Map[String, String]]
+}
+
+// Run on a request thread. The member door checks its current lock and vault
+// membership again after the worker returns, before releasing the page.
+pub fn VaultActor::uses(self : VaultActor, q : UsesQuery, token : host_runtime::CancelToken, member_allowed : () -> Bool) -> VaultReply {
+  match validate_query(q, member_allowed) {
+    Some(early) => return early
+    None => ()
+  }
+  let result : Channel[VaultReply] = Channel::new(1)
+  if !self.reads.send(Read::{
+    query: q, cancel: token, result: ReplyTo::Direct(result)
+  }) {
+    return reply(499, "vault stopped")
+  }
+  let page = result.recv().unwrap_or(reply(499, "vault stopped"))
+  if q.vault != "plain" && !member_allowed() { return empty_page() }
+  page
+}
+
+fn write_indexes(path : String, queue : Channel[Prepare], ready : Channel[Bool]) -> Unit {
+  let db = match sql_db::Db::create(path, wait_ms=2000) {
+    Ok(db) => db
+    Err(_) => {
+      let _ = ready.send(false)
+      return
+    }
+  }
+  let installed = ensure_vault_use_index_schema(db).is_ok()
+  let _ = ready.send(installed)
+  if installed {
+    // Hot startup may overlap the previous host's WAL writer. Probe after
+    // readiness and retry a busy upgrade on the next preparation request.
+    let mut checked_triggers = match has_legacy_lookup_triggers(db) {
+      Ok(false) => true
+      Ok(true) => db.tx(upgrade_lookup_triggers).is_ok()
+      Err(_) => false
+    }
+    while true {
+      let req = match queue.recv() {
+        None => break
+        Some(req) => req
+      }
+      if !checked_triggers {
+        match db.tx(upgrade_lookup_triggers) {
+          Ok(_) => checked_triggers = true
+          Err(e) => { let _ = req.done.send(sql_db::is_busy(e)); continue }
+        }
+      }
+      let step = builders_vault::backfill_use_preparation(db, base_codec::json_str(req.ws))
+      let retryable = match step {
+        Ok(_) => true
+        Err(Sql(e)) => sql_db::is_busy(e)
+        _ => false
+      }
+      let _ = req.done.send(retryable)
+    }
+  }
+  db.close()
+}
+
+fn reader(w : World, path : String, box : host_runtime::Mailbox[Read], writer : Channel[Prepare], stop : host_runtime::CancelToken, ready : Channel[Bool]) -> Unit {
+  let db = match sql_db::Db::attach(path) {
+    Ok(db) => db
+    Err(_) => {
+      let _ = ready.send(false)
+      return
+    }
+  }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match opened {
+    Ok(r) => r
+    Err(_) => {
+      db.close()
+      let _ = ready.send(false)
+      return
+    }
+  }
+  let installed = db.exec("PRAGMA query_only = ON").is_ok() && reactor.add(w, box.fd, 0, net::EV_READ)
+  let _ = ready.send(installed)
+  if installed {
+    while !host_runtime::cancelled(stop) {
+      let batch = match reactor.wait(w, -1) {
+        Ok(xs) => xs
+        Err(_) => break
+      }
+      for event in batch {
+        match event {
+          Source(_, _) => match box.receive() {
+            Some(job) => {
+              let page = read_page(db, writer, job, stop)
+              deliver(job, page)
+            }
+            None => ()
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  box.stop()
+  while true {
+    match box.receive() {
+      Some(job) => { deliver(job, reply(499, "vault stopped")) }
+      None => break
+    }
+  }
+  reactor.close(w)
+  db.close()
+}
+
+// The workers open their own SQLite connections. Closing the scope joins them
+// before the mailbox descriptor is released.
+pub fn with_vault(w : World, path : String, run : (VaultActor) -> Unit) -> Result[Unit, String] {
+  let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(32)
+  let box = opened?
+  let writer : Channel[Prepare] = Channel::new(1)
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop = host_runtime::CancelToken::new()
+  let started = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { write_indexes(path, writer, ready) })
+    if ready.recv() == Some(true) {
+      scope(w, fn(rs : Scope) -> Unit {
+        spawn(rs, fn() -> Unit { reader(w, path, box, writer, stop, ready) })
+        if ready.recv() == Some(true) {
+          spawn(rs, fn() -> Unit { recover_grants(w,path,stop) })
+          started.store(1)
+          run(VaultActor::{ reads: box, path: path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()) })
+        }
+        host_runtime::cancel(stop)
+      })
+    }
+    writer.close()
+  })
+  box.release(w)
+  if started.load() == 1 { Ok(()) } else { Err("cannot start vault actor") }
+}

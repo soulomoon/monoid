@@ -1,0 +1,313 @@
+import "base_codec"
+import "crypto"
+import "host_native"
+import "station_cloud"
+import "station_sys"
+
+// The agents' memory, one for every station of a workspace (share/memory.ts `MemorySync`): its MEMORY.md,
+// PROJECTS.jsonl and team skills kept level between the stations over the station transport (`memory.get`,
+// `memory.blobs`, `memory.put`), each workspace's apart. What is of the files (reading, hashing, blobs, merging) is the
+// memory's program's (memory_program.pion); what the station decides of them is here, on the memory's own thread,
+// which alone touches them (a workspace's looks, merges and writes one at a time, as Node's `#lane`).
+
+let EMPTY_MEMORY : Array[String] = ["", "# still.fail memory", "# ember memory"]
+
+fn is_empty_memory(text : String) -> Bool { EMPTY_MEMORY.contains(text.trim()) }
+
+// A file only its owner may read: this machine's alone, never shared.
+fn private_mode(mode : Int) -> Bool { (mode & 63) == 0 }
+
+struct MemStat {
+  kind : String
+  mode : Int
+}
+
+fn mem_stat(path : String) -> Option[MemStat] {
+  match station_sys::lstat_raw(path) {
+    Some(raw) => {
+      let parts = raw.split("|")
+      if parts.length() < 5 { return None }
+      let mode = if parts.length() >= 7 { match base_codec::parse_int64_str(parts[6]) { Some(v) => v.to_int() & 4095; None => 420 } } else if parts[2] == "1" { 493 } else { 420 }
+      Some(MemStat::{ kind: parts[0], mode: mode })
+    }
+    None => None
+  }
+}
+
+fn sha_hex(b : Bytes) -> String { crypto::sha256_hex(b) }
+
+fn dirname_of(p : String) -> String {
+  let parts = p.split("/")
+  if parts.length() <= 1 { return "." }
+  let keep : Array[String] = []
+  for i in 0..<(parts.length() - 1) { keep.push(parts[i]) }
+  let d = keep.join("/")
+  if d == "" { "/" } else { d }
+}
+
+fn rmdir_up(full : String, stop_at : String) -> Unit {
+  let mut d = dirname_of(full)
+  while d.length() > stop_at.length() {
+    if !station_sys::rmdir(d) { break }
+    d = dirname_of(d)
+  }
+}
+
+fn write_file_as(path : String, content : Bytes, mode : Int) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(dirname_of(path))
+  if !station_sys::write_file_atomic(path, content, mode=mode) { return Err("cannot write " + path) }
+  let _ = station_sys::chmod(path, mode)
+  Ok(())
+}
+
+// What the memory's thread holds.
+struct Memory {
+  data : String
+  program : MemoryProgram
+  kept : Map[String, Kept]
+  // Clean `#mend` signature per workspace when `asides` returned empty.
+  mended_clean : Map[String, String]
+  // Workspaces whose files changed since their last look (a watch, a write the station did not make).
+  dirty : Map[String, Bool]
+  // Whose PROJECTS.jsonl changed (told the sessions actor's search: `onProjectsChanged`).
+  mut projects_changed : Array[String]
+}
+
+fn Memory::root(self : Memory) -> String { self.data + "/share/memory" }
+
+fn Memory::blobs(self : Memory) -> String { self.root() + "/blobs" }
+
+fn Memory::store(self : Memory, w : World) -> station_cloud::CloudStore {
+  station_cloud::CloudStore::open(self.data, host_native::cloud_files(w))
+}
+
+fn Memory::me(self : Memory, w : World) -> String {
+  match self.store(w).state { Some(s) => s.station; None => "" }
+}
+
+fn Memory::home_ws(self : Memory, w : World) -> Option[String] { self.store(w).home() }
+
+// The agents' home (config.json `agentHome`, in the data directory where it is not absolute).
+fn Memory::agent_home(self : Memory, w : World) -> String {
+  let agent = match read_json(w, self.data + "/config.json") { Ok(c) => match base_codec::json_get(c, "agentHome") { Some(Str(a)) if a != "" => a; _ => "agent" }; Err(_) => "agent" }
+  if agent.starts_with("/") { agent } else { self.data + "/" + agent }
+}
+
+// `workspaceAgentHome`: the home workspace's is the agents' home itself, a joined one's `workspaces/<id>` (made).
+fn Memory::home(self : Memory, w : World, ws : String) -> String {
+  let root = self.agent_home(w)
+  match self.home_ws(w) {
+    Some(h) if h != ws && memory_ws_id(ws) => {
+      let dir = root + "/workspaces/" + ws
+      let _ = station_sys::mkdir_p(dir)
+      if !fs_exists(w, dir + "/MEMORY.md") { let _ = write_file_as(dir + "/MEMORY.md", "# still.fail memory\n".to_bytes(), 420) }
+      dir
+    }
+    _ => root
+  }
+}
+
+// `#at`: where `dir` is in the agents' home, as `Kept.dir` says it.
+fn Memory::at(self : Memory, w : World, dir : String) -> String {
+  let root = self.agent_home(w)
+  if dir == root { "" } else if dir.starts_with(root + "/") { dir.slice(root.length() + 1, dir.length()) } else { dir }
+}
+
+// `#nameOf`: a station's name in `ws` as its roster says.
+fn Memory::name_of(self : Memory, w : World, ws : String, station : String) -> String {
+  let store = self.store(w)
+  match store.membership(ws, clock_now_ms(w).to_double() / 1000.0) {
+    Some(m) => {
+      for p in m.peers {
+        match (base_codec::json_get(p, "id"), base_codec::json_get(p, "name")) { (Some(Str(id)), Some(Str(n))) if id == station && n.trim() != "" => return n.trim(); _ => () }
+      }
+    }
+    None => ()
+  }
+  match store.state { Some(s) if s.station == station && s.name.trim() != "" => return s.name.trim(); _ => () }
+  if station.length() > 8 { station.slice(0, 8) } else { station }
+}
+
+// `#state`: what is kept of `ws` (read from its file the first time), and whether nothing was.
+fn Memory::state(self : Memory, w : World, ws : String) -> (Kept, Bool) {
+  match self.kept.get(ws) { Some(k) => return (k, false); None => () }
+  let path = self.root() + "/" + ws + ".json"
+  let (kept, fresh) = match fs_read(w, path) {
+    Ok(text) => match base_codec::json_parse(text) { Ok(raw) => (kept_of(raw), false); Err(_) => (Kept::{ clock: 0L, files: Map::new(), dir: None }, true) }
+    Err(_) => (Kept::{ clock: 0L, files: Map::new(), dir: None }, true)
+  }
+  self.kept.set(ws, kept)
+  (kept, fresh)
+}
+
+fn Memory::save(self : Memory, ws : String) -> Unit {
+  match self.kept.get(ws) {
+    Some(k) => {
+      let _ = station_sys::mkdir_p(self.root())
+      let _ = station_sys::write_file_atomic(self.root() + "/" + ws + ".json", base_codec::json_stringify(k.to_json()).to_bytes(), mode=384)
+    }
+    None => ()
+  }
+}
+
+// `#tick`: a clock past what it was, now, and `at_least`.
+fn Memory::tick(self : Memory, w : World, ws : String, at_least : Int64) -> Int64 {
+  let k = match self.kept.get(ws) { Some(k) => k; None => return at_least }
+  let mut c = k.clock + 1L
+  let now = clock_now_ms(w)
+  if now > c { c = now }
+  if at_least > c { c = at_least }
+  k.clock = c
+  c
+}
+
+fn Memory::content(self : Memory, w : World, hash : String) -> Option[Bytes] {
+  if hash == "" { return None }
+  match fs_read_bytes(w, self.blobs() + "/" + hash) { Ok(b) if sha_hex(b) == hash => Some(b); _ => None }
+}
+
+fn Memory::keep_blob(self : Memory, w : World, hash : String, bytes : Bytes) -> Unit {
+  let path = self.blobs() + "/" + hash
+  if !fs_exists(w, path) { let _ = write_file_as(path, bytes, 384) }
+}
+
+fn Memory::bytes_of(self : Memory, w : World, hash : String, given : Map[String, Bytes]) -> Option[Bytes] {
+  match given.get(hash) { Some(b) => Some(b); None => match fs_read_bytes(w, self.blobs() + "/" + hash) { Ok(b) => Some(b); Err(_) => None } }
+}
+
+// A file found by the program's `scan`.
+struct Found {
+  hash : String
+  size : Int64
+  mode : Int
+  mtime : Int64
+  empty : Bool
+}
+
+// `#read`: the memory's files in `dir` as they are now (in the order read) and the paths held as they were.
+fn Memory::read(self : Memory, w : World, dir : String, kept : Kept) -> Result[(Array[(String, Found)], Array[String]), String] {
+  let hashes : Array[(String, base_codec::Json)] = []
+  for p in kept.files.keys() { match kept.files.get(p) { Some(r) => hashes.push((p, base_codec::json_str(r.hash))); None => () } }
+  let strs = fn(xs : Array[String]) -> base_codec::Json { let o : Array[base_codec::Json] = []; for x in xs { o.push(base_codec::json_str(x)) }; base_codec::json_arr(o) }
+  let a = self.program.ask(w, "scan", [
+    ("dir", base_codec::json_str(dir)), ("blobs", base_codec::json_str(self.blobs())), ("kept", base_codec::json_obj(hashes)),
+    ("builtin", strs(builtin_skills())), ("skipped", strs(skipped_names())), ("fileMost", base_codec::json_int(MEMORY_FILE_MOST)),
+    ("skillMost", base_codec::json_int(MEMORY_SKILL_MOST)), ("skillFiles", base_codec::json_int(MEMORY_SKILL_FILES)),
+  ])?
+  let files : Array[(String, Found)] = []
+  match base_codec::json_get(a, "files") {
+    Some(Arr(xs)) => { for f in xs {
+      let num = fn(k : String) -> Int64 { match base_codec::json_get(f, k) { Some(Num(d, _)) => d.to_int64(); _ => 0L } }
+      let path = match base_codec::json_get(f, "path") { Some(Str(p)) => p; _ => continue }
+      files.push((path, Found::{ hash: match base_codec::json_get(f, "hash") { Some(Str(h)) => h; _ => "" }, size: num("size"), mode: num("mode").to_int(), mtime: num("mtime"), empty: base_codec::json_get(f, "empty") is Some(Bool(true)) }))
+    } }
+    _ => ()
+  }
+  let held : Array[String] = []
+  match base_codec::json_get(a, "held") { Some(Arr(xs)) => { for h in xs { match h { Str(s) => held.push(s); _ => () } } }; _ => () }
+  Ok((files, held))
+}
+
+fn is_held(held : Array[String], path : String) -> Bool {
+  if held.contains(path) { return true }
+  for h in held { if h.ends_with("/") && path.starts_with(h) { return true } }
+  false
+}
+
+// `#look`: records made of what changed in `ws`'s files since the last look; whether any did.
+fn Memory::look(self : Memory, w : World, ws : String) -> Result[Bool, String] {
+  let (kept, was_fresh) = self.state(w, ws)
+  let me = self.me(w)
+  if me == "" { return Ok(false) }
+  let dir = self.home(w, ws)
+  let placed = self.placed(w, ws, dir, was_fresh)?
+  let fresh = !placed && was_fresh
+  let (files, held) = self.read(w, dir, kept)?
+  let mut changed = false
+  let mut projects = false
+  let seen : Map[String, Bool] = Map::new()
+  for pf in files {
+    let (path, f) = pf
+    seen.set(path, true)
+    let rec = kept.files.get(path)
+    match rec { Some(r) if r.hash == f.hash => continue; _ => () }
+    if rec.is_none() && path == "MEMORY.md" && f.empty { continue }
+    let origin = fresh && rec.is_none()
+    let at = if origin { self.tick(w, ws, f.mtime) } else { self.tick(w, ws, match rec { None => 0L; Some(r) => r.at + 1L }) }
+    kept.files.set(path, Rec::{ hash: f.hash, at: at, by: me, prev: match rec { None => []; Some(r) => rec_after(r, []) }, size: f.size, mode: f.mode, origin: origin })
+    changed = true
+    if path == MEMORY_PROJECTS && !origin { projects = true }
+  }
+  for path in kept.files.keys() {
+    let r = match kept.files.get(path) { Some(r) => r; None => continue }
+    if r.hash == "" || seen.contains(path) || is_held(held, path) { continue }
+    kept.files.set(path, Rec::{ hash: "", at: self.tick(w, ws, r.at + 1L), by: me, prev: rec_after(r, []), size: 0L, mode: r.mode, origin: false })
+    changed = true
+    if path == MEMORY_PROJECTS { projects = true }
+  }
+  if self.mend(w, ws)? { changed = true }
+  if changed || was_fresh { self.save(ws) }
+  if projects { self.projects_changed.push(ws) }
+  let _ = self.dirty.remove(ws)
+  Ok(changed)
+}
+
+// `#placed`: `ws`'s files brought to `dir` where they were last looked at elsewhere; whether it was so.
+fn Memory::placed(self : Memory, w : World, ws : String, dir : String, fresh : Bool) -> Result[Bool, String] {
+  let kept = match self.kept.get(ws) { Some(k) => k; None => return Ok(false) }
+  let at = self.at(w, dir)
+  match kept.dir { Some(d) if d == at => return Ok(false); _ => () }
+  let was = kept.dir
+  if was.is_none() && !(fresh && self.claimed(w, ws, at)) {
+    kept.dir = Some(at)
+    if !fresh { self.save(ws) }
+    return Ok(false)
+  }
+  let aside = self.root() + "/aside/" + ws + "-" + clock_now_ms(w).to_string()
+  let (files, held) = match self.read(w, dir, kept) { Ok(x) => x; Err(e) => { let _ = self.kept.remove(ws); return Err(e) } }
+  for pf in files {
+    let (path, f) = pf
+    if f.empty { continue }
+    match kept.files.get(path) { Some(r) if r.hash == f.hash => continue; _ => () }
+    let full = dir + "/" + path
+    if path == "MEMORY.md" && is_empty_memory(match fs_read(w, full) { Ok(t) => t; Err(_) => "\u{0}" }) { continue }
+    let _ = station_sys::mkdir_p(dirname_of(aside + "/" + path))
+    if !station_sys::rename(full, aside + "/" + path) { let _ = self.kept.remove(ws); return Err("cannot move " + full + " aside") }
+    if path.starts_with("skills/") { rmdir_up(full, dir + "/skills") }
+  }
+  let found : Map[String, String] = Map::new()
+  for pf in files { found.set(pf.0, pf.1.hash) }
+  for path in kept.files.keys() {
+    let r = match kept.files.get(path) { Some(r) => r; None => continue }
+    if r.hash == "" || found.get(path) == Some(r.hash) { continue }
+    let old = match was { Some(d) => match fs_read_bytes(w, self.agent_home(w) + (if d == "" { "" } else { "/" + d }) + "/" + path) { Ok(b) => Some(b); Err(_) => None }; None => None }
+    let content = match self.content(w, r.hash) { Some(c) => Some(c); None => match old { Some(b) if sha_hex(b) == r.hash => Some(b); _ => None } }
+    match content {
+      Some(c) if !is_held(held, path) => {
+        match write_file_as(dir + "/" + path, c, r.mode) { Ok(_) => (); Err(e) => { let _ = self.kept.remove(ws); return Err(e) } }
+        self.keep_blob(w, r.hash, c)
+      }
+      _ => { let _ = kept.files.remove(path) }
+    }
+  }
+  kept.dir = Some(at)
+  let _ = self.mended_clean.remove(ws)
+  self.save(ws)
+  Ok(true)
+}
+
+// `#claimed`: whether another workspace's records say `at` is where its files are.
+fn Memory::claimed(self : Memory, w : World, ws : String, at : String) -> Bool {
+  let names = match station_sys::read_dir(self.root()) { Some(n) => n; None => return false }
+  for name in names {
+    if !name.ends_with(".json") { continue }
+    let other = name.slice(0, name.length() - 5)
+    if other == ws { continue }
+    let dir = match self.kept.get(other) {
+      Some(k) => k.dir
+      None => match fs_read(w, self.root() + "/" + name) { Ok(t) => match base_codec::json_parse(t) { Ok(j) => match base_codec::json_get(j, "dir") { Some(Str(d)) => Some(d); _ => None }; Err(_) => None }; Err(_) => None }
+    }
+    if dir == Some(at) { return true }
+  }
+  false
+}

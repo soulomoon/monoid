@@ -181,7 +181,7 @@ test("options card -> propose -> normal message -> accept/reassign/dismiss prese
     assert.equal(infoStillClean.projects["billing-v2"]?.note, "Billing & subscriptions");
     assert.equal(infoStillClean.projects["stale-other"], undefined);
 
-    // Dismiss WITHOUT markCross (markCross: false) writes NULL project in proposal_outcomes, leaves threads.project & project_locked untouched, and reads identically via MoonBit reader!
+    // Dismiss WITHOUT markCross (markCross: false) writes NULL project in proposal_outcomes, leaves threads.project & project_locked untouched, and reads identically via the reader!
     const [, tDismiss] = await newSession(r.hub, { runtime: "claude", model: "claude-opus-4-6", createdBy: "ada@example.com", ws: "ws-1" });
     r.store.setThreadClassification(tDismiss.id, { project: "existing-p", force: true });
     const [pDisN] = r.store.insertMessage({
@@ -664,7 +664,7 @@ test("instructions & migrations gate projects on FEATURES.projects; long-session
   }
 });
 
-test("MoonBit stillfail-reader emits project, projectLocked, tags, and proposal across chats, changed, thread, entries, and stateQuestion", async () => {
+test("the reader (stillfail-pion) emits project, projectLocked, tags, and proposal across chats, changed, thread, entries, and stateQuestion", async () => {
   const r = withModels(new Rig({ link: true, workspaces: ["ws-1"], projectsOn: () => true }));
   const readers = new Readers(r.dir, 1, undefined, 1);
   try {
@@ -680,7 +680,7 @@ test("MoonBit stillfail-reader emits project, projectLocked, tags, and proposal 
     await settle();
 
     const viewer = { sub: "u1", email: "ada@example.com", name: "Ada", role: "member", workspace: "ws-1", device: "d1" };
-    // 1. GET /chats (via MoonBit reader)
+    // 1. GET /chats (via the reader)
     const chats = JSON.parse(await readers.read("chats", { viewer, archived: false }, "en")) as any[];
     const byId = Object.fromEntries(chats.map((c) => [c.id, c]));
     assert.equal("project" in byId[sNone], false);
@@ -690,20 +690,20 @@ test("MoonBit stillfail-reader emits project, projectLocked, tags, and proposal 
     assert.equal(byId[sNamed].project, "still.fail");
     assert.deepEqual(byId[sNamed].tags, ["backend", "pr1"]);
 
-    // 2. POST /changed/chats (via MoonBit reader)
+    // 2. POST /changed/chats (via the reader)
     const changed = JSON.parse(await readers.read("changed", { op: "chats", args: { viewer, archived: false }, id: "id", held: {} }, "en"));
     const changedById = Object.fromEntries(changed.rows.map((c: any) => [c.id, c]));
     assert.equal(changedById[sNamed].project, "still.fail");
     assert.deepEqual(changedById[sNamed].tags, ["backend", "pr1"]);
     assert.equal(changedById[sCross].project, "");
 
-    // 3. GET /threads/:id (via MoonBit reader)
+    // 3. GET /threads/:id (via the reader)
     const threadView = JSON.parse(await readers.read("thread", { viewer, id: tNamed.id }, "en"));
     assert.equal(threadView.project, "still.fail");
     assert.equal(threadView.projectLocked, true);
     assert.deepEqual(threadView.tags, ["backend", "pr1"]);
 
-    // 4. GET /threads/:id/entries (via MoonBit reader)
+    // 4. GET /threads/:id/entries (via the reader)
     const entries = JSON.parse(await readers.read("entries", { viewer, thread: tNamed.id, params: [] }, "en"));
     const propEntry = entries.entries.find((e: any) => e.n === prop.n);
     assert.equal(propEntry.kind, "message");
@@ -714,7 +714,7 @@ test("MoonBit stillfail-reader emits project, projectLocked, tags, and proposal 
     assert.equal(propEntry.proposal?.note, "New project note");
     assert.deepEqual(propEntry.proposal?.refs, ["https://github.com/AFK-surf/monoid"]);
 
-    // 5. stateQuestion (via MoonBit reader) returns { kind: "proposal" }
+    // 5. stateQuestion (via the reader) returns { kind: "proposal" }
     const sq = JSON.parse(await readers.read("stateQuestion", { key: sNamed, threads: [tNamed.id], ts: prop.ts }, "en"));
     assert.deepEqual(sq, { kind: "proposal" });
 

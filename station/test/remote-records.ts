@@ -1,5 +1,5 @@
-// A remote task's record written as a test's fixture (the station's records are the MoonBit program's to write:
-// mb/src/reader/remote_files.mbt `write_json`): whole, renamed into place, there once this returns.
+// A remote task's record written as a test's fixture (the station's records are the reader's to write:
+// stillfail-pion `write_json`): whole, renamed into place, there once this returns.
 import { randomBytes } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import type { Json } from "../src/store/store.ts";

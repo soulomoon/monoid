@@ -1,5 +1,5 @@
 // A chat's speed. `fast` remains the wire field older clients know; an explicit speed takes precedence.
-import { key } from "./shapes/model.ts";
+import { key } from "./shapes/model-key.ts";
 
 export type ModelSpeed = "standard" | "fast" | "ultrafast";
 

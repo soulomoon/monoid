@@ -4,7 +4,7 @@
 // CLI's ACP server: the SDK says each model call's usage, steers a message into the running turn, compacts on request,
 // changes model and effort between turns, and lets the station refuse a subagent's call before it is made, none of which
 // that server does. The bridge speaks Cursor's lines (cursor-bridge.mjs), so the station's program reads it as Cursor's
-// (`hosting`, mb/src/cursor), and keeps Cursor's transcript, read by the same history and usage readers.
+// (`hosting`, stillfail-pion), and keeps Cursor's transcript, read by the same history and usage readers.
 //
 // Behaviour pinned against @microsoft/copilot-sdk 2.0.1 (its runtime 1.0.114):
 // - the SDK is installed by the station's updater into its own npm prefix (`sdkPrefix`, updates.ts readCopilot) with
@@ -20,11 +20,14 @@
 //   bridge (`ownConfig`): a profile is given what it was given, never the machine's own ~/.copilot;
 // - every tool runs without approvals, but a subagent's call of a speaking tool (tools/mcp.ts `SPEAKS`, slack_api's
 //   writes), refused by the SDK's pre-tool hook on the `agentId` the runtime gives it.
-import { access, mkdir, readFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
+import { endCommand, startCommand } from "../ops/processes.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 import { peerHttpBase } from "../tools/http.ts";
 import { SLACK_SPOKEN, SPEAKS } from "../tools/mcp.ts";
 import { type Events, type Replayed, OwnProcessDriver, OwnProcessSession, type TurnState, parseLine } from "./own-process.ts";
@@ -121,14 +124,46 @@ export async function copilotToken(profile: OpenOptions["profile"]): Promise<str
   return kept === "" ? undefined : kept;
 }
 
-/// The chat models of GitHub's model catalog this account may use. GitHub leaves `policy` out of many models it lets
-/// the account use (no plan setting governs them); only a stated policy other than "enabled" (disabled by the plan,
-/// or not yet turned on in the account's settings) keeps a model out.
+function usableModel(m: Json, requireChatType: boolean): boolean {
+  if (typeof m?.id !== "string" || m.id === "") return false;
+  if (m?.policy != null && m.policy.state !== "enabled") return false;
+  if (m?.model_picker_enabled === false) return false;
+  const type = m?.capabilities?.type;
+  if (requireChatType ? type !== "chat" : type !== undefined && type !== "chat") return false;
+  const supports = m?.capabilities?.supports;
+  if (supports?.tool_calls === false || supports?.toolCalls === false) return false;
+  return true;
+}
+
+function sdkHttpStatus(message: string): number | null {
+  const match = /"status"\s*:\s*(\d{3})/.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+/// The chat models this account may use, from Copilot SDK's `listModels()` array, GitHub's `/meta` catalog
+/// (`{ models: { data } }`), or `/models` (`{ data }`). GitHub leaves `policy` out of many models it lets the account
+/// use (no plan setting governs them); a stated policy other than "enabled", `model_picker_enabled: false` (e.g.
+/// legacy `gpt-4` that the Copilot runtime rejects as unavailable), `supports.tool_calls: false`, or a non-chat model
+/// keeps an entry out.
 export function chatModels(body: Json): string[] {
-  const data = Array.isArray(body?.data) ? body.data : [];
-  return data
-    .filter((m: Json) => (m?.policy == null || m.policy.state === "enabled") && m?.capabilities?.type === "chat" && typeof m?.id === "string")
-    .map((m: Json) => m.id as string);
+  const list = Array.isArray(body)
+    ? body
+    : Array.isArray(body?.models?.data)
+      ? body.models.data
+      : Array.isArray(body?.data)
+        ? body.data
+        : [];
+  const requireChatType = !Array.isArray(body);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of list) {
+    if (!usableModel(m, requireChatType)) continue;
+    const id = m.id as string;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 
 /// What a profile with no token of its own is told when a session would open on it.
@@ -150,6 +185,10 @@ export type CopilotDriverOptions = {
   /// The driver and the SDK's package (tests give their own): the station's when not given.
   bridge?: string;
   sdk?: string;
+  /// API origin override (tests: local mock server for `models()`).
+  api?: string;
+  /// Timeout for one-shot SDK model discovery (tests override for fast timeout verification).
+  modelsTimeoutMs?: number;
   /// What `open` tells the bridge besides (tests: a model provider of their own).
   extra?: Record<string, unknown>;
 };
@@ -159,6 +198,8 @@ export class CopilotDriver extends OwnProcessDriver<CopilotSession> {
   private readonly node: string;
   private readonly bridge: string;
   private readonly sdk: string | undefined;
+  private readonly api: string | undefined;
+  private readonly modelsTimeoutMs: number;
   private readonly extra: Record<string, unknown>;
 
   constructor(options: CopilotDriverOptions) {
@@ -167,6 +208,8 @@ export class CopilotDriver extends OwnProcessDriver<CopilotSession> {
     this.node = options.node ?? process.execPath;
     this.bridge = options.bridge ?? BRIDGE;
     this.sdk = options.sdk;
+    this.api = options.api;
+    this.modelsTimeoutMs = options.modelsTimeoutMs ?? 35_000;
     this.extra = options.extra ?? {};
   }
 
@@ -179,24 +222,167 @@ export class CopilotDriver extends OwnProcessDriver<CopilotSession> {
     return { kind: "cursor" as const };
   }
 
-  /// Every chat model this GitHub account may use: GitHub's Copilot model catalog, with the profile's token. The
-  /// profile's check offers these, and a chat may pick any of them.
+  /// Every chat model this GitHub account may use.
+  /// - Local profiles ask `@microsoft/copilot-sdk` (`client.listModels()` via `copilot-bridge.mjs --models`, passing
+  ///   the token over stdin so it stays out of child env), falling back to filtered `GET /models` on missing SDK or
+  ///   non-auth errors.
+  /// - Borrowed profiles keep the expiring Copilot API lease strictly in Node memory (never spawning a child process
+  ///   with the lease credential, per `share/AGENTS.md`): they query `GET /meta` with `copilot-integration-id:
+  ///   copilot-sdk` (the exact endpoint `listModels()` uses) and fall back in-memory to `GET /models`.
   async models(profile: OpenOptions["profile"]): Promise<string[]> {
-    const lease = borrowedCopilot(profile) ? await this.borrow(profile) : null;
-    const token = lease?.token ?? await copilotToken(profile);
+    if (borrowedCopilot(profile)) return this.borrowedModels(profile);
+    const token = await copilotToken(profile);
     if (token === undefined) return [];
-    const catalog = (api: string, token: string) => fetch(api + "/models", {
+    const apiOverride = this.api;
+    const sdk = this.sdk ?? (await findSdk(this.data));
+    if (sdk !== null) {
+      const listed = await this.sdkModels(profile, sdk, token, apiOverride);
+      if (listed.ok) return chatModels(listed.models);
+      if (listed.authError) throw new Error(`GitHub Copilot models: ${listed.status ?? listed.error}`);
+      log.warn("agents::copilot", "Copilot SDK listModels failed; falling back to model catalog", { profile: profile.id, error: listed.error });
+    }
+    const answer = await fetch((apiOverride ?? "https://api.githubcopilot.com") + "/models", {
       redirect: "error",
       headers: { authorization: `Bearer ${token}`, "copilot-integration-id": "vscode-chat", accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
     });
-    let answer = await catalog(lease?.api ?? "https://api.githubcopilot.com", token);
-    if (lease && answer.status === 401) {
-      await answer.body?.cancel();
-      const next = await this.borrow(profile, lease.token);
-      answer = await catalog(next.api, next.token);
-    }
     if (!answer.ok) throw new Error(`GitHub Copilot models: ${answer.status}`);
     return chatModels((await answer.json().catch(() => null)) as Json);
+  }
+
+  /// Borrowed Copilot profiles keep their expiring lease credential strictly in Node memory (never passed to a child
+  /// process). Query `/meta` with the SDK's integration headers first, renewing once on 401, and fall back to `/models`
+  /// only for non-auth failures.
+  private async borrowedModels(profile: OpenOptions["profile"]): Promise<string[]> {
+    let lease = await this.borrow(profile);
+    let renewed = false;
+    const apiOverride = this.api;
+    const fetchWithLease = async (path: string, headers: Record<string, string>) => {
+      const send = (l: CopilotLease) => fetch((apiOverride ?? l.api) + path, {
+        redirect: "error",
+        headers: { authorization: `Bearer ${l.token}`, accept: "application/json", ...headers },
+        signal: AbortSignal.timeout(15_000),
+      });
+      let answer = await send(lease);
+      if (answer.status === 401 && !renewed) {
+        await answer.body?.cancel();
+        renewed = true;
+        lease = await this.borrow(profile, lease.token);
+        answer = await send(lease);
+      }
+      return answer;
+    };
+    try {
+      const meta = await fetchWithLease("/meta", {
+        "copilot-integration-id": "copilot-sdk",
+        "copilot-harness-id": "copilot-sdk",
+      });
+      if (meta.status === 401 || meta.status === 403) {
+        await meta.body?.cancel();
+        throw new Error(`GitHub Copilot models: ${meta.status}`);
+      }
+      if (meta.ok) {
+        const body = (await meta.json().catch(() => null)) as Json;
+        if (Array.isArray(body) || Array.isArray(body?.models?.data) || Array.isArray(body?.data)) {
+          return chatModels(body);
+        }
+        log.warn("agents::copilot", "Copilot /meta returned unexpected catalog shape; falling back to /models", { profile: profile.id });
+      } else {
+        await meta.body?.cancel();
+        log.warn("agents::copilot", "Copilot /meta failed; falling back to /models", { profile: profile.id, status: meta.status });
+      }
+    } catch (error: any) {
+      if (/^GitHub Copilot models: (401|403)\b/.test(String(error?.message ?? ""))) throw error;
+      log.warn("agents::copilot", "Copilot /meta request failed; falling back to /models", { profile: profile.id, error: String(error?.message ?? error) });
+    }
+    const answer = await fetchWithLease("/models", { "copilot-integration-id": "vscode-chat" });
+    if (!answer.ok) throw new Error(`GitHub Copilot models: ${answer.status}`);
+    return chatModels((await answer.json().catch(() => null)) as Json);
+  }
+
+  private modelsEnv(profile: OpenOptions["profile"], sdk: string): Record<string, string> {
+    const env: Record<string, string> = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(profile, "copilot"), "model-discovery") });
+    delete env.COPILOT_GITHUB_TOKEN;
+    delete env.GITHUB_COPILOT_API_TOKEN;
+    delete env.COPILOT_API_URL;
+    delete env.STILLFAIL_COPILOT_TOKEN;
+    env.STILLFAIL_COPILOT_SDK = sdk;
+    return env;
+  }
+
+  private async sdkModels(
+    profile: OpenOptions["profile"],
+    sdk: string,
+    token: string,
+    api?: string,
+  ): Promise<{ ok: true; models: Json[] } | { ok: false; error: string; status: number | null; authError: boolean }> {
+    const runDir = join(this.data, "run");
+    await mkdir(runDir, { recursive: true });
+    const home = await mkdtemp(join(runDir, "copilot-models-"));
+    let stdout = "";
+    let stderr = "";
+    let failed: string | null = null;
+    try {
+      await new Promise<void>((resolve) => {
+        const child = startCommand(this.node, [this.bridge, "--models"], {
+          env: this.modelsEnv(profile, sdk),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const maxStdout = 4 * 1024 * 1024;
+        const maxStderr = 256 * 1024;
+        let outBytes = 0;
+        let errBytes = 0;
+        const stop = wall.after(this.modelsTimeoutMs, () => {
+          failed = `Copilot SDK listModels timed out after ${this.modelsTimeoutMs}ms`;
+          endCommand(child, "SIGKILL");
+        });
+        const finish = () => {
+          stop();
+          resolve();
+        };
+        child.stdout?.on("data", (chunk: Buffer) => {
+          if (outBytes >= maxStdout) return;
+          const slice = outBytes + chunk.length > maxStdout ? chunk.subarray(0, maxStdout - outBytes) : chunk;
+          outBytes += slice.length;
+          stdout += slice.toString("utf8");
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          if (errBytes >= maxStderr) return;
+          const slice = errBytes + chunk.length > maxStderr ? chunk.subarray(0, maxStderr - errBytes) : chunk;
+          errBytes += slice.length;
+          stderr += slice.toString("utf8");
+        });
+        child.on("error", (err) => {
+          failed = String(err?.message ?? err);
+          finish();
+        });
+        child.on("close", (code, signal) => {
+          if (failed === null && (code !== 0 || signal !== null)) {
+            failed = `Copilot SDK bridge exited (${signal ?? code})`;
+          }
+          finish();
+        });
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(JSON.stringify({ token, ...(api !== undefined && api !== "" ? { api } : {}), home }) + "\n");
+      });
+    } finally {
+      await rm(home, { recursive: true, force: true }).catch(() => {});
+    }
+    const line = stdout.split("\n").map((l) => l.trim()).filter(Boolean).at(-1);
+    if (line !== undefined) {
+      try {
+        const parsed = JSON.parse(line) as Json;
+        if (Array.isArray(parsed?.models)) return { ok: true, models: parsed.models };
+        if (typeof parsed?.error === "string") {
+          const status = sdkHttpStatus(parsed.error);
+          const authError = status === 401 || status === 403 || /Not authenticated/i.test(parsed.error);
+          return { ok: false, error: parsed.error, status, authError };
+        }
+      } catch {}
+    }
+    const error = failed ?? (stderr.trim() || "Copilot SDK returned no model list");
+    const status = sdkHttpStatus(error);
+    return { ok: false, error, status, authError: status === 401 || status === 403 || /Not authenticated/i.test(error) };
   }
 
   private borrow(profile: OpenOptions["profile"], rejected?: string) {
@@ -217,6 +403,7 @@ export class CopilotDriver extends OwnProcessDriver<CopilotSession> {
     env.STILLFAIL_COPILOT_SDK = sdk;
     env.STILLFAIL_MCP_TOKEN = options.mcpToken;
     env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
+    applyGitIdentityEnv(env, options.gitIdentity);
     return env;
   }
 
@@ -279,7 +466,7 @@ export class CopilotDriver extends OwnProcessDriver<CopilotSession> {
   }
 }
 
-/// A session: what the bridge's lines do to its turn and its live steps is the program's to read (mb/src/cursor), which
+/// A session: what the bridge's lines do to its turn and its live steps is the program's to read (stillfail-pion), which
 /// gives this the answers to its requests and the bridge's notes.
 export class CopilotSession extends OwnProcessSession {
   /// The model and effort its turns run on (null: the runtime's).

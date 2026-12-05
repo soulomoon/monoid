@@ -1,0 +1,367 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+import "station_store"
+import "station_sys"
+
+fn machine_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "install station_store schema")
+  db
+}
+
+fn machine_put(path : String, text : String) -> Unit {
+  let dirs = path.split("/")
+  dirs.truncate(dirs.length() - 1)
+  debug_assert(station_sys::mkdir_p(dirs.join("/")), "folder made")
+  debug_assert(station_sys::write_file_atomic(path, text.to_bytes()), "written " + path)
+}
+
+fn machine_read(path : String) -> String {
+  match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => "" }
+}
+
+fn seed_agy_source(agy_root : String, id : String, log_body : String) -> String {
+  let source = agy_root + "/conversations/" + id + ".db"
+  let log = agy_root + "/brain/" + id + "/.system_generated/logs/transcript.jsonl"
+  debug_assert(station_sys::mkdir_p(agy_root + "/conversations"), "conv dir")
+  let sdb = match sql_db::Db::create(source) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(sdb.exec("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT); INSERT INTO trajectory_meta VALUES ('" + id + "', '" + id + "');").is_ok(), "seed agy db")
+  sdb.close()
+  machine_put(log, log_body)
+  source
+}
+
+test "a machine session gone on with is found by its runtime's id, including threadless agy reuse and cross-workspace ws preservation" {
+  let db = machine_db()
+  debug_assert(going_chat(db, "claude", "abc").unwrap_or(None).is_none(), "none gone on with")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,title) VALUES('chat:c1','ember','chat:c1','claude','p','/w','t',0,5,'abc','My Title')", []).is_ok(), "session")
+  match going_chat(db, "claude", "abc") {
+    Ok(Some(gs)) => {
+      debug_assert(gs.key == "chat:c1" && gs.thread.is_none() && !gs.archived && gs.ws == "", "threadless session preserved")
+    }
+    _ => panic("threadless session should still be reported")
+  }
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(7,'chat','CHAT','100.000001',0,'chat:c1')", []).is_ok(), "its chat")
+  match going_chat(db, "claude", "abc") {
+    Ok(Some(gs)) => {
+      debug_assert(gs.key == "chat:c1", gs.key)
+      debug_assert(gs.thread == Some(7L), "thread 7")
+      debug_assert(!gs.archived, "not archived")
+      debug_assert(gs.ws == "", gs.ws)
+    }
+    _ => panic("found by its runtime's id")
+  }
+  debug_assert(going_chat(db, "codex", "abc").unwrap_or(None).is_none(), "another runtime's id is another session")
+  debug_assert(db.run("UPDATE sessions SET runtime_session_id='def', archived_at=42 WHERE key='chat:c1'", []).is_ok(), "went on anew")
+  debug_assert(db.run("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:c1','abc',NULL,1,'claude')", []).is_ok(), "ran in")
+  match going_chat(db, "claude", "abc") {
+    Ok(Some(gs)) => {
+      debug_assert(gs.key == "chat:c1", gs.key)
+      debug_assert(gs.archived, "archived flag reported")
+    }
+    _ => panic("found by a conversation it left")
+  }
+  // P1-3: home-workspace agy session without a home thread is reused via open_existing_chat
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,title,ws) VALUES('chat:ag-home','ember','chat:ag-home','agy','ag','/w','t-ag1',0,6,'ag-id-1','Agy Home',NULL)", []).is_ok(), "agy home")
+  match going_chat(db, "agy", "ag-id-1") {
+    Ok(Some(gs)) => {
+      debug_assert(gs.key == "chat:ag-home" && gs.thread.is_none() && gs.ws == "" && gs.title == Some("Agy Home"), "threadless home agy")
+      let (tid, fresh) = match open_existing_chat(db, gs.key, "u@example.com", gs.title, 1000L) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(fresh && tid > 0L, "opened home thread for threadless agy")
+      let (tid2, fresh2) = match open_existing_chat(db, gs.key, "u@example.com", gs.title, 1001L) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(!fresh2 && tid2 == tid, "idempotent reuse of opened thread")
+      match going_chat(db, "agy", "ag-id-1") {
+        Ok(Some(gs2)) => debug_assert(gs2.thread == Some(tid), "subsequent going_chat sees opened thread")
+        _ => panic("expected thread after open_existing_chat")
+      }
+    }
+    _ => panic("expected threadless home agy")
+  }
+  // P1-3: cross-workspace agy session without a home thread still reports ws='w2' so agyInUse rejects it
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id,title,ws) VALUES('chat:ag-w2','ember','chat:ag-w2','agy','ag','/w','t-ag2',0,7,'ag-id-2','Agy W2','w2')", []).is_ok(), "agy w2")
+  match going_chat(db, "agy", "ag-id-2") {
+    Ok(Some(gs)) => debug_assert(gs.key == "chat:ag-w2" && gs.thread.is_none() && gs.ws == "w2", "cross-workspace threadless agy keeps ws")
+    _ => panic("expected cross-workspace threadless agy")
+  }
+  db.close()
+}
+
+test "a Codex session's rollouts are copied under the station's transcripts, rejecting traversal, symlinks and cancellation" {
+  let dir = scratch("machine-copy")
+  let root = dir + "/codex/sessions"
+  let id = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000"
+  let main = root + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl"
+  machine_put(main, "{\"a\":1}\n")
+  machine_put(root + "/2026/12/02/rollout-2026-12-02T10-00-00-" + id + "_2.jsonl", "{\"b\":2}\n")
+  machine_put(root + "/2026/12/02/rollout-2026-12-02T11-00-00-0199ffff-0000-0000-0000-000000000000.jsonl", "{\"other\":3}\n")
+  let roots = base_codec::json_stringify(base_codec::json_obj([("roots", base_codec::json_obj([("claude", base_codec::json_str(dir + "/claude")), ("codex", base_codec::json_str(root + "/"))]))]))
+  let found = MachineFound::{ runtime: "codex", id: id, cwd: dir, title: None, model: None, path: main }
+  let shared = dir + "/data/transcripts/codex"
+  let stop = host_runtime::CancelToken::new()
+  match copy_transcript(roots, found, shared, stop) {
+    Ok(copy) => debug_assert(copy == shared + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl", copy)
+    Err(e) => panic(e)
+  }
+  debug_assert(machine_read(shared + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl") == "{\"a\":1}\n", "its rollout copied")
+  debug_assert(machine_read(shared + "/2026/12/02/rollout-2026-12-02T10-00-00-" + id + "_2.jsonl") == "{\"b\":2}\n", "every rollout of its thread")
+  debug_assert(station_sys::lstat_raw(shared + "/2026/12/02/rollout-2026-12-02T11-00-00-0199ffff-0000-0000-0000-000000000000.jsonl").is_none(), "another thread's not")
+  debug_assert(machine_read(main) == "{\"a\":1}\n", "the machine's own kept")
+  // traversal and out-of-root paths refused
+  let elsewhere = MachineFound::{ ..found, path: dir + "/elsewhere/" + id + ".jsonl" }
+  debug_assert(copy_transcript(roots, elsewhere, shared, stop).is_err(), "out-of-root refused")
+  let dotdot = MachineFound::{ ..found, path: root + "/../escape.jsonl" }
+  debug_assert(copy_transcript(roots, dotdot, shared, stop).is_err(), ".. traversal refused")
+  debug_assert(relative_under(root + "/", root + "/a/./b.jsonl").is_err(), ". segment refused")
+  debug_assert(relative_under(root + "/", root + "/a//b.jsonl").is_err(), "empty segment refused")
+  // symlink under source root pointing outside must be refused
+  let outside = dir + "/outside.jsonl"
+  machine_put(outside, "{\"secret\":1}\n")
+  debug_assert(station_sys::symlink(outside, root + "/2026/12/01/link.jsonl"), "src symlink created")
+  let sym_src = MachineFound::{ ..found, path: root + "/2026/12/01/link.jsonl" }
+  debug_assert(copy_transcript(roots, sym_src, shared, stop).is_err(), "source symlink escape refused")
+  // symlink intermediate directory under target shared must be refused
+  let shared_sym = dir + "/data/transcripts/codex-sym"
+  let escape_dir = dir + "/escape-target"
+  debug_assert(station_sys::mkdir_p(shared_sym), "shared_sym dir")
+  debug_assert(station_sys::mkdir_p(escape_dir), "escape_dir")
+  debug_assert(station_sys::symlink(escape_dir, shared_sym + "/2026"), "target dir symlink created")
+  debug_assert(copy_transcript(roots, found, shared_sym, stop).is_err(), "target symlink dir escape refused")
+  // P2-1: symlinked CODEX_HOME root must still copy primary and companion rollouts cleanly
+  let sym_codex_home = dir + "/codex-symlink"
+  debug_assert(station_sys::symlink(dir + "/codex", sym_codex_home), "codex symlink created")
+  let sym_root = sym_codex_home + "/sessions"
+  let sym_roots = base_codec::json_stringify(base_codec::json_obj([("roots", base_codec::json_obj([("claude", base_codec::json_str(dir + "/claude")), ("codex", base_codec::json_str(sym_root))]))]))
+  let sym_found = MachineFound::{ ..found, path: sym_root + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl" }
+  let shared_sym_root = dir + "/data/transcripts/codex-from-symlink-root"
+  match copy_transcript(sym_roots, sym_found, shared_sym_root, stop) {
+    Ok(copy) => debug_assert(copy == shared_sym_root + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl", copy)
+    Err(e) => panic("symlinked CODEX_HOME copy failed: " + e)
+  }
+  debug_assert(machine_read(shared_sym_root + "/2026/12/01/rollout-2026-12-01T10-00-00-" + id + ".jsonl") == "{\"a\":1}\n", "symlinked root primary copied")
+  debug_assert(machine_read(shared_sym_root + "/2026/12/02/rollout-2026-12-02T10-00-00-" + id + "_2.jsonl") == "{\"b\":2}\n", "symlinked root companion copied")
+  // cancelled token aborts before copying
+  host_runtime::cancel(stop)
+  debug_assert(copy_transcript(roots, found, shared + "-cancel", stop).is_err(), "cancelled copy aborted")
+}
+
+test "in-process agy machine import snapshots SQLite, streams UTF-8 across 64 KiB boundary, publishes via hard links and discards on shutdown" {
+  let dir = scratch("agy-import")
+  let data = dir + "/data"
+  let agy_root = dir + "/machine/.gemini/antigravity-cli"
+  let id = "11111111-2222-3333-4444-555555555555"
+  // Build a >64 KiB transcript where multi-byte UTF-8 (Chinese + 4-byte emoji) straddles byte 65536
+  let mut pad = "a"
+  for _ in 0..<16 { pad = pad + pad }
+  let pad = pad.slice(0, 65500)
+  let log_body = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>" + pad + "中文边界🚀测试</USER_REQUEST>\",\"created_at\":\"2026-12-05T06:00:00.000Z\"}\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"回复完成🎉\",\"created_at\":\"2026-12-05T06:00:01.000Z\"}\n"
+  let source = seed_agy_source(agy_root, id, log_body)
+  let profile_home = data + "/homes/agy-p"
+  let stop = host_runtime::CancelToken::new()
+  // nanosecond fingerprint: ENOENT -> Ok(None), regular file -> Ok(Some), symlink -> Err("invalid_file")
+  match host_upkeep::file_fingerprint(source + "-nonexistent") { Ok(None) => (); _ => panic("ENOENT should be Ok(None)") }
+  match host_upkeep::file_fingerprint(source) { Ok(Some(fp)) => debug_assert(fp.contains("."), fp); _ => panic("regular file fingerprint") }
+  debug_assert(station_sys::symlink(source, dir + "/sym.db"), "symlink created")
+  match host_upkeep::file_fingerprint(dir + "/sym.db") { Err("invalid_file") => (); _ => panic("symlink should be invalid_file") }
+  match agy_fingerprint(dir + "/sym.db", false) { Err("invalid_file") => (); _ => panic("agy_fingerprint symlink should be invalid_file") }
+  // macOS ancestor-symlink regression (/tmp -> /private/tmp, /var -> /private/var): regular file under symlinked
+  // ancestor directory must pass agy_fingerprint and agy_import_files_unlocked.
+  let alias_parent = dir + "/tmp-alias"
+  debug_assert(station_sys::symlink(dir + "/machine", alias_parent), "ancestor symlink created")
+  let alias_source = alias_parent + "/.gemini/antigravity-cli/conversations/" + id + ".db"
+  match agy_fingerprint(alias_source, false) { Ok(Some(_)) => (); _ => panic("regular file under symlinked ancestor should pass") }
+  let alias_home = data + "/homes/agy-alias"
+  let alias_staged = match agy_import_files_unlocked(id, alias_source, alias_home, stop) {
+    Ok((_, st)) => st
+    Err(code) => panic("agy import under symlinked ancestor failed: " + code)
+  }
+  debug_assert(agy_cleanup_staging(alias_staged), "cleanup alias staging")
+  // busy when -journal exists
+  machine_put(source + "-journal", "busy")
+  match agy_import_files_unlocked(id, source, profile_home, stop) { Err("busy") => (); _ => panic("journal should be busy") }
+  debug_assert(station_sys::unlink(source + "-journal"), "rm journal")
+  // happy path + streaming UTF-8 verification
+  let staged = match agy_import_files_unlocked(id, source, profile_home, stop) {
+    Ok((transcript, st)) => {
+      debug_assert(transcript == profile_home + "/agy/sessions/" + id + ".jsonl", transcript)
+      st
+    }
+    Err(code) => panic("agy import failed: " + code)
+  }
+  debug_assert(agy_cleanup_staging(staged), "cleanup staging")
+  let pub_db = station_drivers::agy_gemini_dir(profile_home, "/") + "/antigravity-cli/conversations/" + id + ".db"
+  let pub_log = profile_home + "/agy/sessions/" + id + ".jsonl"
+  debug_assert(station_sys::lstat_raw(pub_db).is_some(), "published native db")
+  let hist = machine_read(pub_log)
+  debug_assert(hist.contains("中文边界🚀测试"), "multi-byte UTF-8 across 64 KiB boundary preserved")
+  debug_assert(hist.contains("回复完成🎉"), "assistant UTF-8 preserved")
+  debug_assert(station_sys::lstat_raw(staged.db_stage).is_none(), "db staging cleaned")
+  debug_assert(station_sys::lstat_raw(staged.log_stage).is_none(), "log staging cleaned")
+  // second import into same profile fails with already_in_profile (collision) without deleting published files
+  match agy_import_files_unlocked(id, source, profile_home, stop) { Err("already_in_profile") => (); _ => panic("duplicate should be already_in_profile") }
+  debug_assert(station_sys::lstat_raw(pub_db).is_some(), "published db kept on collision")
+  debug_assert(station_sys::lstat_raw(pub_log).is_some(), "published log kept on collision")
+  // importing into same library fails
+  match agy_import_files_unlocked(id, pub_db, profile_home, stop) { Err("same_library") => (); _ => panic("same library should be same_library") }
+  // P1-5: shutdown drain (refuse_stopping) discards published agy hard links and staging dirs
+  let profile_home2 = data + "/homes/agy-p2"
+  let staged2 = match agy_import_files_unlocked(id, source, profile_home2, stop) {
+    Ok((_, st)) => st
+    Err(code) => panic("second profile import failed: " + code)
+  }
+  let found2 = MachineFound::{ runtime: "agy", id: id, cwd: "", title: None, model: None, path: source }
+  refuse_stopping(Request::GoingOn(1L, BroughtHere(found2, "ag2", profile_home2, None, None, Some(staged2))))
+  debug_assert(station_sys::lstat_raw(staged2.db_final).is_none(), "shutdown drain removed unpublished db")
+  debug_assert(station_sys::lstat_raw(staged2.transcript_final).is_none(), "shutdown drain removed unpublished log")
+  debug_assert(station_sys::lstat_raw(staged2.db_stage).is_none(), "shutdown drain removed db staging")
+  debug_assert(station_sys::lstat_raw(staged2.log_stage).is_none(), "shutdown drain removed log staging")
+  // P1-1: unique-nonce staging dirs + stale rollback cannot delete a newer import's published files or staging dir
+  let staged3 = match agy_import_files_unlocked(id, source, profile_home2, stop) {
+    Ok((_, st)) => st
+    Err(code) => panic("third profile import failed: " + code)
+  }
+  debug_assert(staged3.db_stage != staged2.db_stage && staged3.log_stage != staged2.log_stage, "unique nonce staging dirs")
+  // Re-running discard on stale staged2 must detect collision and leave staged3's published files & staging intact
+  debug_assert(agy_import_discard(staged2), "stale discard sees collision on newer published files")
+  debug_assert(station_sys::lstat_raw(staged3.db_final).is_some(), "newer published db untouched by stale discard")
+  debug_assert(station_sys::lstat_raw(staged3.transcript_final).is_some(), "newer published log untouched by stale discard")
+  debug_assert(station_sys::lstat_raw(staged3.db_stage).is_some(), "newer staging dir untouched by stale discard")
+  debug_assert(agy_cleanup_staging(staged3), "cleanup staging3")
+}
+
+test "P1-1: interrupted/unregistered agy import recovers partial and full publish while preserving unrelated collision files" {
+  let dir = scratch("agy-crash-recovery")
+  let agy_root = dir + "/machine/.gemini/antigravity-cli"
+  let id = "44444444-5555-6666-7777-888888888888"
+  let log_body = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>recover me</USER_REQUEST>\",\"created_at\":\"2026-12-05T06:00:00.000Z\"}\n"
+  let source = seed_agy_source(agy_root, id, log_body)
+  let stop = host_runtime::CancelToken::new()
+
+  // Case (1): DB published via staging hard link, transcript NOT published, session unregistered -> retry recovers & succeeds
+  let home1 = dir + "/homes/case1"
+  let st1 = match agy_import_files_unlocked(id, source, home1, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic(c) }
+  // Simulate crash after publishing db_final only (remove transcript_final while keeping both nonce staging dirs)
+  debug_assert(station_sys::unlink(st1.transcript_final), "remove transcript_final to simulate partial publish")
+  debug_assert(station_sys::lstat_raw(st1.db_final).is_some() && station_sys::lstat_raw(st1.transcript_final).is_none(), "partial state")
+  let st1_retry = match agy_import_files_unlocked(id, source, home1, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic("case 1 retry failed: " + c) }
+  debug_assert(station_sys::lstat_raw(st1_retry.db_final).is_some() && station_sys::lstat_raw(st1_retry.transcript_final).is_some(), "case 1 recovered both files")
+  debug_assert(station_sys::lstat_raw(st1.db_stage).is_none(), "case 1 old staging cleaned")
+  debug_assert(agy_cleanup_staging(st1_retry), "cleanup st1_retry")
+
+  // Case (2): Both DB and transcript published via staging hard links, session unregistered -> retry recovers & succeeds
+  let home2 = dir + "/homes/case2"
+  let st2 = match agy_import_files_unlocked(id, source, home2, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic(c) }
+  debug_assert(station_sys::lstat_raw(st2.db_final).is_some() && station_sys::lstat_raw(st2.transcript_final).is_some(), "both published")
+  let st2_retry = match agy_import_files_unlocked(id, source, home2, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic("case 2 retry failed: " + c) }
+  debug_assert(station_sys::lstat_raw(st2_retry.db_final).is_some() && station_sys::lstat_raw(st2_retry.transcript_final).is_some(), "case 2 recovered both files")
+  debug_assert(station_sys::lstat_raw(st2.db_stage).is_none() && station_sys::lstat_raw(st2.log_stage).is_none(), "case 2 old stagings cleaned")
+  debug_assert(agy_cleanup_staging(st2_retry), "cleanup st2_retry")
+
+  // Case (3): Unrelated collision file at target (no matching staging inode) -> MUST return already_in_profile and leave file untouched
+  let home3 = dir + "/homes/case3"
+  let conv3 = station_drivers::agy_gemini_dir(home3, "/") + "/antigravity-cli/conversations"
+  let foreign_db = conv3 + "/" + id + ".db"
+  machine_put(foreign_db, "FOREIGN-DATA-KEEP-ME")
+  // Even if a stale staging dir exists with a different inode, foreign_db MUST NOT be deleted
+  machine_put(conv3 + "/.machine-import-" + id + "-deadbeef/native.db", "OTHER-INODE")
+  match agy_import_files_unlocked(id, source, home3, stop, registered=false) {
+    Err("already_in_profile") => ()
+    Ok(_) => panic("case 3 must refuse unrelated collision")
+    Err(c) => panic("case 3 unexpected err: " + c)
+  }
+  debug_assert(machine_read(foreign_db) == "FOREIGN-DATA-KEEP-ME", "case 3 foreign collision file preserved untouched")
+
+  // P1-2: if target file cannot be unlinked (e.g. read-only parent dir), discard MUST return clean=false and
+  // preserve the staging dir intact so subsequent recovery still recognizes inode ownership and succeeds.
+  let home4 = dir + "/homes/case4"
+  let st4 = match agy_import_files_unlocked(id, source, home4, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic(c) }
+  // Make conversations dir read+exec only (0500) so unlinking db_final fails with EACCES
+  debug_assert(station_sys::chmod(st4.conversations, 320), "chmod 0500 conversations")
+  let (clean4, coll4) = agy_import_discard_verified(st4)
+  debug_assert(!clean4 && !coll4, "discard must report incomplete when target cannot be unlinked")
+  debug_assert(station_sys::lstat_raw(st4.db_final).is_some(), "db_final still exists under 0500 dir")
+  debug_assert(station_sys::lstat_raw(st4.db_stage + "/native.db").is_some(), "staging proof MUST be preserved when target unlink fails")
+  // Restore write permission (0700): recovery still sees inode match, unlinks db_final, cleans staging, and retry succeeds
+  debug_assert(station_sys::chmod(st4.conversations, 448), "chmod 0700 conversations")
+  let st4_retry = match agy_import_files_unlocked(id, source, home4, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic("case 4 recovery failed: " + c) }
+  debug_assert(station_sys::lstat_raw(st4_retry.db_final).is_some() && station_sys::lstat_raw(st4_retry.transcript_final).is_some(), "case 4 retry published both")
+  debug_assert(station_sys::lstat_raw(st4.db_stage).is_none(), "case 4 old staging removed after recovery")
+  debug_assert(agy_cleanup_staging(st4_retry), "case 4 cleanup staging")
+
+  // R7 P1: if parent dir is 0000 so lstat_raw_err itself fails with EACCES (not ENOENT), discard MUST return
+  // clean=false without treating EACCES as ENOENT or deleting staging; once 0700 is restored, discard cleans up.
+  let home5 = dir + "/homes/case5"
+  let st5 = match agy_import_files_unlocked(id, source, home5, stop, registered=false) { Ok((_, s)) => s; Err(c) => panic(c) }
+  debug_assert(station_sys::chmod(st5.conversations, 0), "chmod 0000 conversations")
+  let (clean5, coll5) = agy_import_discard_verified(st5)
+  debug_assert(!clean5 && !coll5, "lstat EACCES must return clean=false and not collision")
+  debug_assert(station_sys::chmod(st5.conversations, 448), "chmod 0700 conversations")
+  debug_assert(station_sys::lstat_raw(st5.db_stage + "/native.db").is_some(), "staging proof preserved across lstat EACCES")
+  let (clean5_after, coll5_after) = agy_import_discard_verified(st5)
+  debug_assert(clean5_after && !coll5_after, "discard succeeds once 0700 restored")
+  debug_assert(station_sys::lstat_raw(st5.db_final).is_none() && station_sys::lstat_raw(st5.db_stage).is_none(), "target and staging both removed")
+}
+
+test "P1-1: agy ownership stays held across deferred rollback until AgyReleased wakes concurrent waiter" {
+  let door = MachineDoor::new()
+  let found = MachineFound::{ runtime: "agy", id: "33333333-4444-5555-6666-777777777777", cwd: "", title: None, model: None, path: "/tmp/x.db" }
+  // Ticket 1 acquires exclusive ownership
+  debug_assert(door.agy_try_acquire(1L, found), "ticket 1 acquires")
+  // Suppose going_chat failed on ticket 1 and deferred CleanupAgy(Some(1L), staged, true):
+  // ticket 1 has answered its HTTP ask, but ownership is NOT released yet while rollback runs.
+  // Concurrent ticket 2 arrives and MUST queue instead of starting a new import.
+  debug_assert(!door.agy_try_acquire(2L, found), "ticket 2 queued while ticket 1 rollback in flight")
+  debug_assert(door.agy_owner.get(1L) == Some(found.id), "ticket 1 still owns id")
+  // Only when CleanupAgy finishes and delivers AgyReleased for ticket 1 are waiters released.
+  let waiters = door.agy_take_waiters(1L)
+  debug_assert(waiters.length() == 1 && waiters[0].0 == 2L, "ticket 2 woken only after AgyReleased")
+  debug_assert(door.agy_inflight.get(found.id).is_none() && door.agy_owner.get(1L).is_none(), "ownership cleared")
+  // Ticket 2 can now acquire cleanly
+  debug_assert(door.agy_try_acquire(2L, found), "ticket 2 acquires after ticket 1 rollback done")
+}
+
+test "filter_machine_reply hides station session keys belonging to other workspaces" {
+  let db = machine_db()
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:home','ember','chat:home','claude','p','/w','t',0,5,NULL)", []).is_ok(), "home sess")
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('chat:w2','ember','chat:w2','claude','p','/w','t2',0,6,'w2')", []).is_ok(), "w2 sess")
+  let home_viewer = host_mesh::Viewer::{ sub: "u1", email: "a@example.com", name: "A", role: "owner", workspace: "w1", home: true, device: "d1", lock_base: None, lock_proof: None }
+  let w2_viewer = host_mesh::Viewer::{ sub: "u2", email: "b@example.com", name: "B", role: "owner", workspace: "w2", home: false, device: "d2", lock_base: None, lock_proof: None }
+  let list_raw = reply(200, "{\"sessions\":[{\"id\":\"s1\",\"session\":\"chat:home\"},{\"id\":\"s2\",\"session\":\"chat:w2\"}]}")
+  let home_list = filter_machine_reply(db, home_viewer, list_raw, true)
+  debug_assert(home_list.body.contains("\"chat:home\"") && !home_list.body.contains("\"chat:w2\""), home_list.body)
+  let w2_list = filter_machine_reply(db, w2_viewer, list_raw, true)
+  debug_assert(w2_list.body.contains("\"chat:w2\"") && !w2_list.body.contains("\"chat:home\""), w2_list.body)
+  let one_raw = reply(200, "{\"session\":{\"id\":\"s2\",\"session\":\"chat:w2\"},\"entries\":[]}")
+  let home_one = filter_machine_reply(db, home_viewer, one_raw, false)
+  debug_assert(!home_one.body.contains("\"chat:w2\""), home_one.body)
+  let w2_one = filter_machine_reply(db, w2_viewer, one_raw, false)
+  debug_assert(w2_one.body.contains("\"chat:w2\""), w2_one.body)
+  db.close()
+}
+
+test "hand_on delivers completion to mailbox and discards staged agy files when mailbox is stopped" {
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let mbox = match opened { Ok(m) => m; Err(e) => panic(e) }
+  let stop = host_runtime::CancelToken::new()
+  let job = MemberMachine::{ data: "", lang: "en", roots: "{}", step: Sought(7L, "claude", "id1"), box: mbox, stop: stop }
+  job.hand_on(7L, NotGoneOn(404, "{}"))
+  match mbox.receive() {
+    Some(Request::GoingOn(t, NotGoneOn(code, body))) => debug_assert(t == 7L && code == 404 && body == "{}", "expected GoingOn 7")
+    _ => panic("expected GoingOn 7")
+  }
+  // Stopping the mailbox causes hand_on to return false and discard staged agy files
+  let dir = scratch("hand-on-stop")
+  let agy_root = dir + "/machine/.gemini/antigravity-cli"
+  let id = "22222222-3333-4444-5555-666666666666"
+  let source = seed_agy_source(agy_root, id, "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n")
+  let profile_home = dir + "/homes/ag"
+  let staged = match agy_import_files_unlocked(id, source, profile_home, stop) { Ok((_, st)) => st; Err(c) => panic(c) }
+  mbox.stop()
+  let found = MachineFound::{ runtime: "agy", id: id, cwd: "", title: None, model: None, path: source }
+  job.hand_on(8L, BroughtHere(found, "ag", profile_home, None, None, Some(staged)))
+  debug_assert(station_sys::lstat_raw(staged.db_final).is_none(), "stopped mailbox discarded db")
+  debug_assert(station_sys::lstat_raw(staged.transcript_final).is_none(), "stopped mailbox discarded log")
+}

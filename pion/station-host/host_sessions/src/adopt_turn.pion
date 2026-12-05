@@ -1,0 +1,278 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+
+// A turn the process before left under way on a runner it left running (hub.ts `adopt` of a snapshot's turn, `takeUp`'s
+// of a turn marked running whose runner is found): its output read on here from what that process acknowledged, to its
+// end, as the turn it is, and steered as one begun here is. One whose runner is gone, or cannot be reached, is ended as
+// a turn the restart cut off, never left open.
+
+// The turn of `key` left under way: the one the handover names while it is open, else (no handover named it: the
+// process before crashed) the latest one of a session marked running while it is open.
+fn turn_left_under_way(db : sql_db::Db, key : String, named : Option[String]) -> Option[String] {
+  let k = base_codec::json_str(key)
+  match named {
+    Some(id) => match db.first("SELECT 1 FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [base_codec::json_str(id), k]) {
+      Ok(Some(_)) => return Some(id)
+      _ => ()
+    }
+    None => ()
+  }
+  let running = match db.first("SELECT running FROM sessions WHERE key=?1 AND archived_at IS NULL", [k]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "running") { Num(n, _) => n != 0.0; _ => false }
+    _ => false
+  }
+  if !running { return None }
+  match db.first("SELECT id,ended_at FROM turns WHERE session_key=?1 ORDER BY started_at DESC LIMIT 1", [k]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "ended_at") { Null => Some(text_column(r, "id")); _ => None }
+    _ => None
+  }
+}
+
+// The profile the process of `key`'s runtime session `id` was started on (hub.ts `adoptOne`'s `ranOn`, store.ts
+// `ranOn`), which the session may have been moved off since; `profile` (the session's now) where none is kept.
+fn ran_on(db : sql_db::Db, key : String, id : String, profile : String) -> String {
+  if id == "" { return profile }
+  match db.first("SELECT profile FROM runtime_sessions WHERE session_key=?1 AND id=?2", [base_codec::json_str(key), base_codec::json_str(id)]) {
+    Ok(Some(r)) => { let p = text_column(r, "profile"); if p != "" { p } else { profile } }
+    _ => profile
+  }
+}
+
+// `row` with `profile` the one its process runs on.
+fn row_on(row : Map[String, base_codec::Json], profile : String) -> Map[String, base_codec::Json] {
+  let on : Map[String, base_codec::Json] = Map::new()
+  for k in row.keys() { on.set(k, row[k]) }
+  on.set("profile", base_codec::json_str(profile))
+  on
+}
+
+// The login a Claude runner of `profile` runs on, as this station's profiles say it (launch.pion's `plan`): its home and
+// its setup token, if any, for a token renewal the turn asks for. Nothing of it is read from the process or the handover.
+fn login_of(w : World, data : String, profile : String) -> (String, Option[String]) {
+  match profile_config(w, data, profile, "claude") {
+    Ok(p) => (p.home, claude_token(w, p).unwrap_or(None))
+    Err(_) => ("", None)
+  }
+}
+
+// As the station starts, after the runners left were found (`take_up_left`): each turn left under way on one is
+// followed; every other turn left under way (one `handed` names, or a running session's) is ended as cut off.
+fn adopt_left_turns(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, handed : Map[String, String]) -> Unit {
+  let runners = station_drivers::runners_dir(owner.data, "/")
+  let ids : Array[String] = []
+  for id in owner.left.keys() { ids.push(id) }
+  for id in ids {
+    let key = match owner.left.get(id) { Some(l) if l.key != "" => l.key; _ => continue }
+    match turn_left_under_way(db, key, handed.get(key)) {
+      Some(turn) => match follow_left_turn(w, s, db, owner, runners, id, key, turn) {
+        Ok(_) => ()
+        Err(why) => {
+          io_eprintln(w, "handover: a turn left under way not taken up (" + why + ")")
+          end_cut_off(w, e, db, owner, key, turn)
+        }
+      }
+      None => ()
+    }
+  }
+  // (what no process here runs, whatever its runtime, a handover named or not: the store says what was under way, and
+  // its runner, if any was left, is gone or ended by now, warm.pion `end_foreign_runners`)
+  let rest : Map[String, Bool] = Map::new()
+  for key in handed.keys() { rest.set(key, false) }
+  match db.all("SELECT key FROM sessions WHERE running=1 AND archived_at IS NULL", []) {
+    Ok(rows) => { for r in rows { rest.set(text_column(r, "key"), true) } }
+    Err(err) => io_eprintln(w, "handover: the sessions marked running not read: " + err.message)
+  }
+  for key in rest.keys() {
+    if owner.active.contains(key) { continue }
+    match turn_left_under_way(db, key, handed.get(key)) {
+      Some(turn) => end_cut_off(w, e, db, owner, key, turn)
+      // (marked running between a turn and the nudge after it, or mid-compaction crash: nothing runs it now)
+      None if rest[key] => {
+        match e.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(false)]) {
+          Ok(_) => ()
+          Err(why) => io_eprintln(w, "handover: a session left marked running: " + why)
+        }
+        let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+          let _ = t.run("UPDATE sessions SET context_before=NULL WHERE key=?1 AND context_before IS NOT NULL", [base_codec::json_str(key)])?
+          Ok(())
+        })
+      }
+      None => ()
+    }
+  }
+}
+
+let RESTART_CUT_OFF_NOTICE : String = "the station started again and could not take up the agent's process; its turn was ended"
+
+fn end_cut_off_in_db(db : sql_db::Db, key : String, turn : String, at : Int64) -> Result[Bool, sql_db::SqlError] {
+  db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let row = match t.first("SELECT thread, declared, about_n FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL", [base_codec::json_str(turn), base_codec::json_str(key)])? {
+      Some(r) => r
+      None => return Ok(false)
+    }
+    let tid = match sql_db::row_val(row, "thread") { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
+    let prev_declared = text_column(row, "declared")
+    let has_about = !(sql_db::row_val(row, "about_n") is Null)
+    // 1:1 with `station/src/store/store.ts:5434-5448` `endCutOff`:
+    // clear `waiting`, preserve card `declared` & `about_*`, and promote already-closed cards to `final`.
+    let _ = t.run(
+      "UPDATE turns SET ended_at=?1, outcome='aborted', detail='other: cut off by restart', declared=CASE WHEN declared='waiting' THEN NULL ELSE declared END, wait_seconds=CASE WHEN declared='waiting' THEN NULL ELSE wait_seconds END WHERE id=?2 AND session_key=?3 AND ended_at IS NULL",
+      [sql_db::int64_to_json(at), base_codec::json_str(turn), base_codec::json_str(key)],
+    )?
+    let _ = t.run(
+      "UPDATE turns SET declared='final', wait_seconds=NULL WHERE id=?1 AND session_key=?2 AND ended_at=?3 AND detail='other: cut off by restart' AND declared IN ('block','need_help','need_human','need_decision') AND about_n IS NOT NULL AND EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread=turns.about_thread AND c.n=turns.about_n)",
+      [base_codec::json_str(turn), base_codec::json_str(key), sql_db::int64_to_json(at)],
+    )?
+    // Only bind a new cut-off retry notice when the turn has no preserved state/card (retryable cut-off).
+    let retryable_cut_off = (prev_declared == "" || prev_declared == "waiting") && !has_about
+    if retryable_cut_off && tid > 0L {
+      let msg = station_store::NewMessage::{thread:tid,ts:None,author_kind:"station",author:"station",agent_identity:None,text:Some(RESTART_CUT_OFF_NOTICE),attachments:None,quotes:None,declared:None,client:None,card:None,options:None,proposal:None,at:at}
+      let (n, _) = station_store::insert_message_in_tx(t, msg)?
+      let ts = station_store::format_message_ts(at, n)
+      let _ = t.run(
+        "UPDATE turns SET about_thread=?1, about_n=?2, about_ts=?3 WHERE id=?4 AND session_key=?5",
+        [sql_db::int64_to_json(tid), sql_db::int64_to_json(n), base_codec::json_str(ts), base_codec::json_str(turn), base_codec::json_str(key)],
+      )?
+    }
+    let _ = t.run("UPDATE sessions SET running=0 WHERE key=?1", [base_codec::json_str(key)])?
+    Ok(true)
+  })
+}
+
+fn end_cut_off(w : World, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Unit {
+  let at = clock_now_ms(w)
+  match end_cut_off_in_db(db, key, turn, at) {
+    Ok(true) => {
+      let _ = e.store("setRunning", [base_codec::json_str(key), base_codec::json_bool(false)])
+      // (offered to be taken up again, or let be, by a person: session_actions.pion `resume_interrupted`)
+      owner.interrupted.set(key, true)
+      let turn_tid = match db.first("SELECT thread FROM turns WHERE id=?1", [base_codec::json_str(turn)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "thread") { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
+        _ => 0L
+      }
+      group_notify_live(owner.group_bridge, db, home_workspace(w, owner.data).unwrap_or(""), key, turn_tid, "")
+      match owner.opener {
+        Some(tell) => tell(turn,key,"failed",RESTART_CUT_OFF_NOTICE)
+        None => ()
+      }
+    }
+    Ok(false) => ()
+    Err(err) => io_eprintln(w, "handover: a turn cut off not ended: " + err.message)
+  }
+}
+
+// The turn `turn` of `key` under way on runner `id`: attached to and followed on a thread of its own, held as a warm
+// runner whose signature no turn matches, so nothing else is written to it but the turn's steers. Once it ends, the
+// runner is let go again and kept as one left (`Request::FollowedEnded`): the next turn takes it up as any left one,
+// checked to run as its session would now (warm_agents.pion `runs_as`). Antigravity CLI and DeepSeek Harness are
+// followed as their session's launch now says them (`plan`), on the session open on their process.
+fn follow_left_turn(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, runners : String, id : String, key : String, turn : String) -> Result[Unit, String] {
+  let row = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err("its session is gone")
+    Err(err) => return Err(err.message)
+  }
+  let kind = match warm_kind_of_id(id) { Some(k) => k; None => return Err("its runtime is not followed here") }
+  let profile = ran_on(db, key, text_column(row, "runtime_session_id"), text_column(row, "profile"))
+  // (Claude Code's login as the profile says it now; another runtime's whole launch, as a turn now would have it on the
+  // profile its process was started on, which the session may have been moved off since: hub.ts `adoptOne`'s `ranOn`)
+  let (home, token, planned) = match kind {
+    station_drivers::RuntimeKind::Claude => { let (h, t) = login_of(w, owner.data, profile); (h, t, None) }
+    _ => {
+      let (spec, h, _) = plan(w, db, owner.data, owner.assets, owner.port, owner.site_instructions, row_on(row, profile), None)?
+      (h, None, Some(spec))
+    }
+  }
+  let said = match owner.left.get(id) { Some(l) => l.agent; None => "" }
+  if !still_open(w, kind, home, text_column(row, "runtime_session_id")) { return Err("its conversation is gone from its runtime's store") }
+  let (socket, pid) = match read_left_runner(runners, id, true)? { Some(found) => found; None => return Err("its runner is gone") }
+  // (told the station's tools where a station before had them: its turn goes on there, reaching nobody, and its process
+  // is not kept for the next; a turn of its own on one told this door follows, hub.ts `toolsAt`, TOOLS_LOST)
+  let env = match left_agent_env(runners, id) { Some((_, was)) => Some(was); None => None }
+  let lost = tools_moved(said, env, "http://127.0.0.1:" + owner.port.to_string() + "/mcp")
+  let slot_box : host_runtime::Mailbox[WarmTurn] = host_runtime::Mailbox::new(1)?
+  let slot = WarmRunner::{ id: id, stamp: turn, signature: "", box: slot_box, stop: host_runtime::CancelToken::new(), leave: host_runtime::CancelToken::new(), joined: Channel::new(1), told: Channel::new(1), idle_at: -1L }
+  let link = match runner_link(w, socket, pid, slot.stop) {
+    Ok(l) => l
+    Err(why) => { slot.box.release(w); return Err(why) }
+  }
+  let made : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let steer = match made {
+    Ok(m) => m
+    Err(why) => { let _ = link.leave(w); slot.box.release(w); return Err(why) }
+  }
+  let thread = match db.first("SELECT thread FROM turns WHERE id=?1", [base_codec::json_str(turn)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "thread") { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let turn_stop = host_runtime::CancelToken::new()
+  let input = RunnerInput::{ compact: false, data: owner.data, profile_home: home, mcp_url: "http://127.0.0.1:" + owner.port.to_string() + "/mcp", credential: text_column(row, "token"), model: asked_model(w, owner.data, row_on(row, profile)), effort: text_column(row, "effort"), instructions: "", resume: text_column(row, "runtime_session_id"), sessions: owner.box, inbox: steer, events: owner.events, key: key, turn: turn, stop: turn_stop }
+  let _ = owner.left.remove(id)
+  if lost { owner.nudging.set(key, Nudging::{ count: 0, answer: "", since: base_codec::json_null(), lost: true }) }
+  owner.warm.set(key, slot)
+  // (the turn asked to stop ends with its process, as `start_runner`'s does: Claude Code's goes on warm)
+  owner.active.set(key, Running::{ progress_post: false, pending: None, tried: [profile], profile: profile, prompt: "", steerable: true, stop: if kind is Claude { turn_stop } else { slot.stop }, turn: turn, input: steer, unread: false, held: Map::new(), next_held: 0, thread_id: thread, trigger_ts: "" })
+  owner.borrow.adopt_slot(w, owner.data, key, profile)
+  owner.borrow.sync_local_active(owner)
+  let stop = slot.stop
+  let leave = slot.leave
+  let box = slot.box
+  let joined = slot.joined
+  let told = slot.told
+  spawn(s, fn() -> Unit {
+    let link = move link
+    let planned = move planned
+    let env = match left_agent_env(runners, id) { Some((_, e)) => e; None => [] }
+    let followed = WarmTurn::{ input: input, prompt: "", warm_only: false }
+    // (what a Claude process holds is not known: the profile's token now may be one rotated since it started)
+    let agent = match planned {
+      Some(spec) => warm_agent(w, spec, id, link, followed, stop, leave, true, said, env, true)
+      None => Ok(claude_agent(w, link_io(w, link), token, false, env_value(env, "STILLFAIL_RUNTIME_SESSION_ID")))
+    }
+    let result = match agent { Ok(a) => (a.turn)(followed); Err(why) => Err(why) }
+    input.inbox.stop()
+    // (done, or the station stopping: the runner let go for whoever takes it up next; else ended with its turn)
+    let kept = (host_runtime::cancelled(leave) || (result.is_ok() && !lost)) && match agent { Ok(a) => (a.leavable)(); Err(_) => false }
+    match agent { Ok(a) => { let snap = (a.close)(kept); if kept { let _ = told.send(snap) } }; Err(_) => () }
+    let exited = if kept { link.leave(w); false } else { link.close(w) }
+    host_runtime::cancel(stop)
+    box.stop()
+    box.release(w)
+    followed_end(fn(r : Request) -> Bool { input.report(r) }, joined, key, turn, result, kept, exited)
+  })
+  Ok(())
+}
+
+// How a followed turn's thread ends: its end and where its runner went told the sessions actor as one request, only then
+// `joined`, so one waiting on `joined` as the station stops (handover_file.pion `settle_for_handover`) finds both in its
+// mailbox at once, never a slot let go with its turn's end still to come.
+fn followed_end(report : (Request) -> Bool, joined : Channel[Bool], key : String, turn : String, result : Result[Unit, String], kept : Bool, exited : Bool) -> Unit {
+  let _ = report(Request::FollowedEnded(key, turn, kept, exited, match result { Err(why) => Some(why); Ok(_) => None }))
+  let _ = joined.send(exited)
+}
+
+// A request as the sessions actor takes it: a followed turn's end (`FollowedEnded`) has its slot let go (kept as a runner
+// left, for as long as an idle one is, or let go as a warm one's) in the same step as it becomes the turn's `Ended`.
+fn followed_taken(owner : TurnOwner, req : Option[Request]) -> Option[Request] {
+  match req {
+    Some(FollowedEnded(key, turn, kept, exited, error)) => {
+      if kept { left_followed(owner, key, turn) } else { handle_warm_closed(owner, key, turn, !exited) }
+      Some(Ended(key, turn, error))
+    }
+    other => other
+  }
+}
+
+// A followed turn's runner let go (`follow_left_turn`): kept as one left, for as long as an idle one is.
+fn left_followed(owner : TurnOwner, key : String, stamp : String) -> Unit {
+  match owner.warm.get(key) {
+    Some(r) if r.stamp == stamp => {
+      let _ = owner.warm.remove(key)
+      let said = match r.told.try_recv() { Ok(Some(t)) => t; _ => "" }
+      owner.leave_runner(r.id, key, clock_monotonic_us() / 1000L + owner.warm_grace, agent=said)
+    }
+    _ => ()
+  }
+}

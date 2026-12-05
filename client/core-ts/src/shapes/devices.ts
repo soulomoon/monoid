@@ -145,6 +145,7 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["untilText", opt("String"), { said: true }],
     ["checkingText", opt("String"), { said: true, doc: "While `checking`, once the trusted device asks its person there: where to look." }],
     ["showing", vec("String"), { default: true, said: true, doc: "The devices showing the code, by name." }],
+    ["unverifiedText", opt("String"), { said: true, doc: "Joining a lock the stations keep beside the one this device is on (views/pair.ts `personalBegin`'s `elsewhere`): `showing`'s names are the stations' word alone, said so, with what to do." }],
   ], { doc: "How far this device's try to join the person's own lock got." }),
   AdbPersonal: struct([
     ["sub", "String"],
@@ -152,6 +153,7 @@ export const DEVICE_SHAPES: Record<string, Shape> = {
     ["standing", "String", { doc: "`none` (no lock yet), `member`, `outside` (a lock this device is not on), `replaced` (the cloud has another than the one pinned here)." }],
     ["devices", vec("AdbPersonalDevice"), { default: true }],
     ["approvers", vec("LockApprover"), { default: true, doc: "The trusted devices on this account's own lock that can approve this device (when `standing` is `outside`)." }],
+    ["approversUnverifiedText", opt("String"), { said: true, doc: "`approvers` are several geneses' devices the stations keep, none pinned here, or of a lock kept elsewhere (views/pair.ts `Trying`'s `unverified`, `elsewhere`): their names are the stations' word alone, said so, with what to do." }],
     ["pair", opt("AdbPersonalPair")],
     ["pending", vec("LockPending"), { default: true, doc: "The changes this device made to it that no station of theirs took yet, oldest first." }],
     ["pendingText", opt("String"), { doc: "Their heading, while there are any." }],

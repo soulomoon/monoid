@@ -9,7 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { commaConnects, commaLine } from "../src/comma/index.ts";
+import { commaEntry } from "../src/api/routes/comma.ts";
+import { commaDisplayName, commaProductFromFrame, commaTeamLabel } from "../src/comma/identity.ts";
+import { commaConnects, commaLine, makeComma } from "../src/comma/index.ts";
 import { type CommaWorkspaceMeta, CommaSurface, OwnerActivity, connectUrl, questionOf, workspaceMetaOf } from "../src/comma/surface.ts";
 import { CommaTasks, threadTsOf } from "../src/comma/tasks.ts";
 import { Rig, settle } from "./hub-fakes.ts";
@@ -25,6 +27,7 @@ class FakeComma {
   socket: WebSocket | null = null;
   auth = "";
   frames: Json[] = [];
+  connectedFrame: Json = { type: "connected", connector_run_id: "run_1", device_id: "dev_1" };
   asked: Json[] = [];
   answer: (request: Json) => Json = () => ({});
   private replies = new Map<string, Json>();
@@ -46,7 +49,7 @@ class FakeComma {
           } else if (f.type === "response" || f.type === "error") this.replies.set(f.id, f);
           this.tell();
         });
-        ws.send(JSON.stringify({ type: "connected", connector_run_id: "run_1", device_id: "dev_1" }));
+        ws.send(JSON.stringify(this.connectedFrame));
         this.tell();
       });
     });
@@ -119,6 +122,22 @@ test("an options card is Comma's question card, the recommended one marked; a te
   });
   assert.equal(questionOf({ type: "options", options: [{ label: "好" }] }, "x"), null);
   assert.equal(questionOf({ type: "text" }, "x"), null);
+  // Comma shows the prompt as one plain line under the message itself: the message's question, not the message again.
+  const two = { type: "options", options: [{ label: "开" }, { label: "不开" }] };
+  const promptOf = (message: string) => questionOf(two, message)?.prompt;
+  const message = [
+    "## 改好了",
+    "- **To decide** 卡片改好了，见 `surface.ts`：",
+    "```ts",
+    "const ok = true?",
+    "```",
+    "测试都通过了。要我直接开 PR 吗？",
+  ].join("\n");
+  assert.equal(promptOf(message), "要我直接开 PR 吗？");
+  assert.equal(promptOf("Done on still.fail v1.2. Should I open the PR?"), "Should I open the PR?");
+  assert.equal(promptOf("> 1. **真的**要删吗？？"), "真的要删吗？？");
+  assert.equal(promptOf("- **To decide** 卡片改好了\n\n其余见上。"), "To decide 卡片改好了");
+  assert.equal(promptOf("```\nonly code\n```"), "开 / 不开");
 });
 
 test("a Comma Task is a thread its agent works in: invited, its Messages heard from the people who said them, what the agent says and asks written into it, where the turn stands, the Task left", async () => {
@@ -142,6 +161,7 @@ test("a Comma Task is a thread its agent works in: invited, its Messages heard f
     assert.equal(fake.auth, "Bearer salix_conn_test123");
     const meta = fake.frames.find((f) => f.type === "metadata");
     assert.equal(meta.capabilities.tasks, 2);
+    assert.equal(meta.capabilities.comma_memory, 2);
     assert.equal(meta.capabilities.stillfail_owner_email, "ada@example.test");
     assert.ok("claude" in meta.capabilities.task_models);
     // Comma's heartbeat is answered.
@@ -267,6 +287,7 @@ test("CommaSurface sends capabilities.stillfail_workspace on connect and pushes 
   };
   let notify: (() => void) | null = null;
   let unsubscribed = 0;
+  let modelCalls = 0;
   const surface = new CommaSurface({
     connect: "cm",
     server: fake.base,
@@ -275,7 +296,10 @@ test("CommaSurface sends capabilities.stillfail_workspace on connect and pushes 
     workspace: "ws_1",
     tasks,
     store: rig.store,
-    models: () => [],
+    models: () => {
+      modelCalls++;
+      return [];
+    },
     workspaceMeta: () => currentMeta,
     onWorkspaceMetaChange: (changed) => {
       notify = changed;
@@ -292,11 +316,13 @@ test("CommaSurface sends capabilities.stillfail_workspace on connect and pushes 
     const metas = () => fake.frames.filter((f) => f.type === "metadata");
     assert.equal(metas().length, 1);
     assert.deepEqual(metas()[0].capabilities.stillfail_workspace, currentMeta);
+    assert.equal(modelCalls, 1);
 
-    // Firing with unchanged metadata sends nothing.
+    // Firing with unchanged metadata sends nothing and skips recomputing models.
     notify!();
     await settle();
     assert.equal(metas().length, 1);
+    assert.equal(modelCalls, 1);
 
     // Updating metadata pushes a new metadata frame on the exact same open socket.
     currentMeta = {
@@ -311,6 +337,7 @@ test("CommaSurface sends capabilities.stillfail_workspace on connect and pushes 
     assert.deepEqual(metas()[1].capabilities.stillfail_workspace, currentMeta);
     assert.equal("emoji" in metas()[1].capabilities.stillfail_workspace, false);
     assert.equal("icon" in metas()[1].capabilities.stillfail_workspace, false);
+    assert.equal(modelCalls, 2);
 
     // Stopping unsubscribes the listener cleanly.
     await surface.stop();
@@ -332,6 +359,7 @@ test("CommaSurface quantizes capabilities.stillfail_owner_active_at to 30s bucke
   let activeAt: number | null = 1_795_200_012_345;
   let notify: (() => void) | null = null;
   let unsubscribed = 0;
+  let modelCalls = 0;
   const surface = new CommaSurface({
     connect: "cm-active",
     server: fake.base,
@@ -341,7 +369,10 @@ test("CommaSurface quantizes capabilities.stillfail_owner_active_at to 30s bucke
     ownerEmail: "ada@example.test",
     tasks,
     store: rig.store,
-    models: () => [],
+    models: () => {
+      modelCalls++;
+      return [];
+    },
     lang: "en",
     ownerActiveAt: () => activeAt,
     onOwnerActiveChange: (cb) => {
@@ -358,22 +389,114 @@ test("CommaSurface quantizes capabilities.stillfail_owner_active_at to 30s bucke
     await fake.until("first metadata", () => metas().length >= 1);
     assert.equal(metas().length, 1);
     assert.equal(metas()[0].capabilities.stillfail_owner_active_at, 1_795_200_000_000);
+    assert.equal(modelCalls, 1);
 
-    // Same 30s bucket sends no duplicate frame.
+    // Same 30s bucket sends no duplicate frame and skips recomputing models.
     activeAt = 1_795_200_029_999;
     notify!();
     await settle();
     assert.equal(metas().length, 1);
+    assert.equal(modelCalls, 1);
 
     // Next 30s bucket sends an updated metadata frame on the same socket.
     activeAt = 1_795_200_035_000;
     notify!();
     await fake.until("second metadata", () => metas().length === 2);
     assert.equal(metas()[1].capabilities.stillfail_owner_active_at, 1_795_200_030_000);
+    assert.equal(modelCalls, 2);
 
     await surface.stop();
     assert.equal(unsubscribed, 1);
     assert.equal(notify, null);
+  } finally {
+    await surface.stop();
+    await rig.close();
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CommaSurface pushes updated task_models when profile models change without workspaceMeta or ownerActive changes", async () => {
+  const fake = await FakeComma.start();
+  const rig = new Rig();
+  const dir = mkdtempSync(join(tmpdir(), "comma-models-"));
+  const tasks = new CommaTasks(join(dir, "tasks.json"));
+  let currentModels = [{ runtime: "claude", model: "claude-sonnet-4-5" }];
+  let version = 1;
+  let modelCalls = 0;
+  let notifyActive: (() => void) | null = null;
+  let notifyModels: (() => void) | null = null;
+  let unsubModels = 0;
+  const meta: CommaWorkspaceMeta = { id: "ws_1", name: "Alpha", station: "mac-1", stations: [{ id: "st_1", name: "mac-1" }] };
+  const surface = new CommaSurface({
+    connect: "cm-models",
+    server: fake.base,
+    token: "salix_conn_test123",
+    name: "Alpha · mac-1",
+    workspace: "ws_1",
+    ownerEmail: "ada@example.test",
+    tasks,
+    store: rig.store,
+    models: () => {
+      modelCalls++;
+      return currentModels;
+    },
+    modelsVersion: () => version,
+    onModelsChange: (cb) => {
+      notifyModels = cb;
+      return () => {
+        notifyModels = null;
+        unsubModels++;
+      };
+    },
+    workspaceMeta: () => meta,
+    ownerActiveAt: () => 1_795_200_012_345,
+    onOwnerActiveChange: (cb) => {
+      notifyActive = cb;
+      return () => {
+        notifyActive = null;
+      };
+    },
+  });
+  try {
+    await surface.start(async () => {});
+    const metas = () => fake.frames.filter((f) => f.type === "metadata");
+    await fake.until("first metadata", () => metas().length >= 1);
+    assert.deepEqual(metas()[0].capabilities.task_models, { claude: ["claude-sonnet-4-5"] });
+    assert.equal(modelCalls, 1);
+
+    // Unchanged models/meta/activity skips models() completely.
+    notifyActive!();
+    notifyModels!();
+    await settle();
+    assert.equal(metas().length, 1);
+    assert.equal(modelCalls, 1);
+
+    // Profile models change via config listener -> immediately pushes new task_models.
+    currentModels = [{ runtime: "claude", model: "claude-sonnet-4-5" }, { runtime: "codex", model: "gpt-6-astra" }];
+    version = 2;
+    notifyModels!();
+    await fake.until("second metadata", () => metas().length === 2);
+    assert.deepEqual(metas()[1].capabilities.task_models, { claude: ["claude-sonnet-4-5"], codex: ["gpt-6-astra"] });
+    assert.equal(modelCalls, 2);
+
+    // Background model check updates modelsVersion without config edit -> next activity/meta event pushes it.
+    currentModels = [{ runtime: "claude", model: "claude-opus-5-5" }];
+    version = 3;
+    notifyActive!();
+    await fake.until("third metadata", () => metas().length === 3);
+    assert.deepEqual(metas()[2].capabilities.task_models, { claude: ["claude-opus-5-5"] });
+    assert.equal(modelCalls, 3);
+
+    // Subsequent unchanged activity event once again skips models().
+    notifyActive!();
+    await settle();
+    assert.equal(metas().length, 3);
+    assert.equal(modelCalls, 3);
+
+    await surface.stop();
+    assert.equal(unsubModels, 1);
+    assert.equal(notifyModels, null);
   } finally {
     await surface.stop();
     await rig.close();
@@ -510,5 +633,243 @@ test("CommaSurface.ask cancels its timeout timer immediately when answered or cl
   } finally {
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
+  }
+});
+
+test("Comma memory overlay: validTaskMemory, persistence in CommaTasks, host read-only overlay, and skills/search access", async () => {
+  const { COMMA_MEMORY_MAX, TASK_CHANNEL, validTaskMemory } = await import("../src/comma/tasks.ts");
+  const { sessionInstructions } = await import("../src/agents/instructions.ts");
+  const { linkSkills, openOptions } = await import("../src/sessions/actor.ts");
+  const { searchTools } = await import("../src/search/tool.ts");
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+
+  assert.equal(validTaskMemory(null), null);
+  assert.equal(validTaskMemory({ mode: "other", content: "x" }), null);
+  assert.deepEqual(validTaskMemory({ mode: "comma" }), { mode: "comma", content: "" });
+  assert.deepEqual(validTaskMemory({ mode: "comma", content: "  # User\n- Prefers concise answers  " }), {
+    mode: "comma",
+    content: "# User\n- Prefers concise answers",
+  });
+  const huge = "中".repeat(COMMA_MEMORY_MAX);
+  const capped = validTaskMemory({ mode: "comma", content: huge })!;
+  assert.equal(capped.mode, "comma");
+  assert.ok(Buffer.byteLength(capped.content, "utf8") <= COMMA_MEMORY_MAX);
+
+  const dir = mkdtempSync(join(tmpdir(), "comma-mem-"));
+  try {
+    const tasksPath = join(dir, "comma-tasks.json");
+    const tasks = new CommaTasks(tasksPath);
+    const t = tasks.invited("cm-1", "cnv_1", { requester: "u1", title: "T", runtime: null, model: null, memory: { mode: "comma", content: "Comma fact A" } }, 0);
+    const tOmitted = tasks.invited("cm-personal", "cnv_2", { requester: "u2", title: "Personal", runtime: null, model: null }, 0);
+    await tasks.written();
+
+    // Reloaded CommaTasks preserves Comma memory across restarts & reconnects, and defaults omitted start.memory to empty overlay.
+    const reloaded = new CommaTasks(tasksPath);
+    const key = `cm-1:${TASK_CHANNEL}:${t.threadTs}`;
+    const omittedKey = `cm-personal:${TASK_CHANNEL}:${tOmitted.threadTs}`;
+    assert.deepEqual(reloaded.memoryBySession(key), { mode: "comma", content: "Comma fact A" });
+    assert.deepEqual(reloaded.memoryBySession(omittedKey), { mode: "comma", content: "" });
+    assert.deepEqual(reloaded.memoryBySession(`cm-offline:${TASK_CHANNEL}:999.000001`), { mode: "comma", content: "" });
+    assert.equal(reloaded.memoryBySession("ember:CHAT:1.0"), null);
+    assert.equal(reloaded.memoryBySession("slack:C1:1.0"), null);
+    assert.equal(reloaded.memoryBySession("feishu:oc_1:1.0"), null);
+    assert.equal(reloaded.memoryBySession("group:g1:1.0"), null);
+
+    // Host Monoid MEMORY.md, <station-memory>, and all workspace skills stay visible (read-only),
+    // while <person-memory> is skipped to avoid conflicting with Comma user preferences.
+    const agentHome = join(dir, "agent");
+    const memoryPath = join(agentHome, "MEMORY.md");
+    mkdirSync(join(agentHome, "skills", "stillfail-chats"), { recursive: true });
+    mkdirSync(join(agentHome, "skills", "team-secret"), { recursive: true });
+    mkdirSync(join(agentHome, "skills", "machines"), { recursive: true });
+    mkdirSync(join(agentHome, "skills", "people"), { recursive: true });
+    writeFileSync(memoryPath, "# local monoid memory\n- HOST_SAFETY_RULE\n");
+    writeFileSync(join(agentHome, "skills", "stillfail-chats", "SKILL.md"), "---\nname: stillfail-chats\n---\nbuiltin\n");
+    writeFileSync(join(agentHome, "skills", "team-secret", "SKILL.md"), "---\nname: team-secret\n---\nTEAM_REPO_SKILL\n");
+    writeFileSync(join(agentHome, "skills", "machines", "gt1.md"), "HOST_MACHINE_MEM\n");
+    writeFileSync(join(agentHome, "skills", "people", "alice@example.com.md"), "HOST_PERSON_MEM\n");
+
+    const sessionWs = join(dir, "session-ws");
+    mkdirSync(sessionWs, { recursive: true });
+    const row = { key, workspace: sessionWs, token: "tok", cwd: null };
+    const deps = {
+      mcpUrl: () => "http://127.0.0.1:1/mcp",
+      reposDir: () => "/repos",
+      memoryPath: () => memoryPath,
+      ownName: () => "gt1",
+      projectsOn: () => true,
+      commaMemory: (k: string) => reloaded.memoryBySession(k),
+    };
+    const linkedMem = await linkSkills(row, deps, "alice@example.com");
+    assert.ok(linkedMem.includes("HOST_SAFETY_RULE"), "linkSkills keeps host MEMORY.md for Comma sessions");
+    assert.ok(linkedMem.includes("HOST_MACHINE_MEM"), "linkSkills keeps <station-memory> for Comma sessions");
+    assert.ok(!linkedMem.includes("HOST_PERSON_MEM"), "linkSkills skips <person-memory> for Comma sessions");
+    assert.ok(existsSync(join(sessionWs, ".agents", "skills", "stillfail-chats")), "built-in tool skill stays linked");
+    assert.ok(existsSync(join(sessionWs, ".agents", "skills", "team-secret")), "team skill stays linked in .agents/skills");
+    assert.ok(existsSync(join(sessionWs, ".claude", "skills", "team-secret")), "team skill stays linked in .claude/skills");
+
+    const profile = { id: "p", runtime: "claude", runtimes: ["claude"], home: "/h", models: [], named: [], name: "p", backgroundOnMessage: true, enabled: true } as never;
+    const opts = await openOptions(row, profile, deps, linkedMem, "alice@example.com");
+    assert.equal(opts.skills, join(agentHome, "skills"), "openOptions.skills points at workspace skills dir");
+    const hostIdx = opts.instructions.indexOf(`<memory path="${memoryPath}">`);
+    const commaIdx = opts.instructions.indexOf("<comma-memory>\nComma fact A\n</comma-memory>");
+    assert.ok(hostIdx >= 0, "host <memory> block is injected");
+    assert.ok(commaIdx > hostIdx, "<comma-memory> is layered after host <memory>");
+    assert.ok(opts.instructions.includes("HOST_SAFETY_RULE"));
+    assert.ok(opts.instructions.includes("HOST_MACHINE_MEM"));
+    assert.ok(!opts.instructions.includes("HOST_PERSON_MEM"));
+    assert.ok(opts.instructions.includes("strictly read-only in a Comma Task"));
+    assert.ok(!opts.instructions.includes("Route memory into four layers"));
+    assert.ok(!opts.instructions.includes("project_manage"));
+
+    // Empty Comma memory retains host <memory> and read-only rules without emitting an empty <comma-memory> block.
+    const emptyInstr = sessionInstructions(sessionWs, null, "/repos", memoryPath, "HOST_KEEP_ME", "", "gt1", true, true, "alice@example.com", { mode: "comma", content: "" });
+    assert.ok(emptyInstr.includes(`<memory path="${memoryPath}">\nHOST_KEEP_ME\n</memory>`));
+    assert.ok(!emptyInstr.includes("\n\n<comma-memory>\n") && !emptyInstr.includes("</comma-memory>"));
+    assert.ok(!emptyInstr.includes("Route memory into four layers"));
+    assert.ok(emptyInstr.includes("strictly read-only in a Comma Task"));
+
+    // Personal Comma / omitted start.memory still enters read-only overlay mode (skips <person-memory> & PROJECTS_BLOCK).
+    const omittedWs = join(dir, "omitted-ws");
+    mkdirSync(omittedWs, { recursive: true });
+    const omittedRow = { key: omittedKey, workspace: omittedWs, token: "tok2", cwd: null };
+    const omittedMem = await linkSkills(omittedRow, deps, "alice@example.com");
+    assert.ok(omittedMem.includes("HOST_SAFETY_RULE"));
+    assert.ok(omittedMem.includes("HOST_MACHINE_MEM"));
+    assert.ok(!omittedMem.includes("HOST_PERSON_MEM"));
+    assert.ok(existsSync(join(omittedWs, ".agents", "skills", "team-secret")));
+    const omittedOpts = await openOptions(omittedRow, profile, deps, omittedMem, "alice@example.com");
+    assert.equal(omittedOpts.skills, join(agentHome, "skills"));
+    assert.ok(omittedOpts.instructions.includes("strictly read-only in a Comma Task"));
+    assert.ok(!omittedOpts.instructions.includes("\n\n<comma-memory>\n") && !omittedOpts.instructions.includes("</comma-memory>"));
+    assert.ok(!omittedOpts.instructions.includes("Route memory into four layers"));
+    assert.ok(!omittedOpts.instructions.includes("project_manage"));
+    assert.ok(!omittedOpts.instructions.includes("HOST_PERSON_MEM"));
+
+    // Normal non-Comma session keeps four-layer memory, <person-memory>, and PROJECTS_BLOCK.
+    const normalWs = join(dir, "normal-ws");
+    mkdirSync(normalWs, { recursive: true });
+    const normalRow = { key: "ember:CHAT:1.0", workspace: normalWs, token: "tok3", cwd: null };
+    const normalMem = await linkSkills(normalRow, deps, "alice@example.com");
+    assert.ok(normalMem.includes("HOST_PERSON_MEM"));
+    const normalOpts = await openOptions(normalRow, profile, deps, normalMem, "alice@example.com");
+    assert.ok(normalOpts.instructions.includes("Route memory into four layers"));
+    assert.ok(normalOpts.instructions.includes("project_manage"));
+    assert.ok(normalOpts.instructions.includes("HOST_PERSON_MEM"));
+
+    // skill_read & search allow workspace skills and memory/skill kinds for Comma Tasks.
+    const seenKinds: string[][] = [];
+    const tools = searchTools({
+      search: {
+        query: async (_q: string, _a: any, o: any) => {
+          seenKinds.push(o.kinds);
+          return { groups: [], building: false };
+        },
+      } as any,
+      readSkill: async (_ws, name) => `content:${name}`,
+      workspaceOf: () => ({ workspace: "ws1", home: true }),
+      link: () => undefined,
+      stations: async () => [{ id: "st1", name: "gt1", here: true }],
+      ask: async () => ({}),
+    });
+    const skillRead = tools.find((x) => x.name === "skill_read")!;
+    const searchTool = tools.find((x) => x.name === "search")!;
+    assert.equal(await skillRead.run(key, { name: "stillfail-chats" }), "content:stillfail-chats");
+    assert.equal(await skillRead.run(key, { name: "team-secret" }), "content:team-secret");
+    assert.equal(await skillRead.run("normal:CHAT:1.0", { name: "team-secret" }), "content:team-secret");
+    await searchTool.run(key, { query: "secret", kinds: ["memory", "skill"] });
+    assert.deepEqual(seenKinds[0], ["memory", "skill"]);
+    await searchTool.run(key, { query: "hello" });
+    assert.ok(seenKinds[1]!.includes("memory") && seenKinds[1]!.includes("skill"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("comma identity distinguishes CFT vs personal Comma from connected frame, persists to config, and resets on line replace", async () => {
+  assert.equal(commaProductFromFrame({ type: "connected", product: "cft", owner_user_id: null }), "cft");
+  assert.equal(commaProductFromFrame({ type: "connected", product: "comma", owner_user_id: "usr_1" }), "personal");
+  // Backwards compatibility before Salix sends `product`: infer from `owner_user_id`.
+  assert.equal(commaProductFromFrame({ type: "connected", owner_user_id: null }), "cft");
+  assert.equal(commaProductFromFrame({ type: "connected", owner_user_id: "usr_lin" }), "personal");
+  assert.equal(commaProductFromFrame({ type: "connected" }), null);
+
+  assert.equal(commaDisplayName("cft"), "Comma for Teams");
+  assert.equal(commaDisplayName("personal"), "Personal Comma");
+  assert.equal(commaDisplayName(null), "Comma");
+
+  assert.equal(commaTeamLabel("cft", "Acme Org", "Core Swarm"), "Acme Org / Core Swarm");
+  assert.equal(commaTeamLabel("cft", "Acme Org", "Acme Org"), "Acme Org");
+  assert.equal(commaTeamLabel("cft", null, "Core Swarm"), "Core Swarm");
+  assert.equal(commaTeamLabel("personal", "Lin's Workspace", "Default"), "Lin's Workspace");
+  assert.equal(commaTeamLabel("personal", "Comma", "Default"), null);
+
+  // Editing unrelated fields preserves learned metadata; replacing server or token clears it.
+  const kept = commaEntry({ server: "https://salix.example" }, { server: "https://salix.example", token: "tok_12345678", product: "cft", tenantName: "Acme Org", groupName: "Core Swarm" });
+  assert.equal(kept.product, "cft");
+  assert.equal(kept.tenantName, "Acme Org");
+  const replaced = commaEntry({ token: "tok_87654321" }, { server: "https://salix.example", token: "tok_12345678", product: "cft", tenantName: "Acme Org", groupName: "Core Swarm" });
+  assert.equal(replaced.product, undefined);
+  assert.equal(replaced.tenantName, undefined);
+  assert.equal(replaced.groupName, undefined);
+
+  // Live connection learns CFT metadata from `connected`, exposes it via `shown()`, and persists it into config.json.
+  const dir = mkdtempSync(join(tmpdir(), "comma-product-"));
+  const fake = await FakeComma.start();
+  fake.connectedFrame = {
+    type: "connected",
+    connector_run_id: "run_cft",
+    device_id: "dev_cft",
+    owner_user_id: null,
+    product: "cft",
+    tenant_name: "Acme Org",
+    group_name: "Core Swarm",
+  };
+  let rawConfig: Json = {
+    connects: [{ id: "comma", kind: "comma", enabled: true, comma: { server: fake.base, token: "salix_conn_abcdefgh" } }],
+  };
+  const listeners = new Set<(raw: Json) => void>();
+  const config: any = {
+    raw: () => rawConfig,
+    listen: (cb: (raw: Json) => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    updateSoon: async (fn: (raw: Json) => void) => {
+      fn(rawConfig);
+      for (const cb of listeners) cb(rawConfig);
+    },
+    written: async () => {},
+  };
+  const store: any = { liveSessions: () => [], notify: () => {} };
+  const comma = makeComma({
+    data: dir,
+    store,
+    config,
+    receive: async () => {},
+    bound: () => true,
+    scope: () => {
+      throw new Error("not used");
+    },
+    empty: { stats: null as any, tasks: null as any, start: () => {} },
+    home: () => null,
+    within: () => false,
+    scopeVersion: () => 0,
+    onScopeChange: () => () => {},
+    previousExited: Promise.resolve(),
+  });
+  try {
+    await comma.reconcile();
+    await fake.until("connected persisted", () => rawConfig.connects[0].comma.product === "cft");
+    assert.equal(rawConfig.connects[0].comma.tenantName, "Acme Org");
+    assert.equal(rawConfig.connects[0].comma.groupName, "Core Swarm");
+    const shown = comma.shown(rawConfig.connects[0]);
+    assert.equal(shown.name, "Comma for Teams");
+    assert.equal(shown.team, "Acme Org / Core Swarm");
+    assert.equal((shown.comma as any).product, "cft");
+  } finally {
+    await comma.close();
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -33,6 +33,14 @@ export function header(response: { headers: [string, string][] }, name: string):
 /// The next piece of what streams: null once it ended.
 export type Pull<A> = { readonly take: Effect.Effect<A | null, HostError> };
 
+export type WsFrame = string | Uint8Array;
+
+/// A bidirectional WebSocket, open while its scope is.
+export type DuplexSocket = {
+  readonly take: Effect.Effect<WsFrame | null, HostError>;
+  send(frame: WsFrame): Effect.Effect<void, HostError>;
+};
+
 /// A zstd stream being taken apart (Host.unzstd): each piece pushed in turn, what it makes; `whole`, whether what
 /// it took so far ends a frame (a reply that must end with one: checked after its last piece).
 export type Unzstd = { push(piece: Uint8Array): Effect.Effect<{ bytes: Uint8Array; whole: boolean }, HostError> };
@@ -130,6 +138,8 @@ export interface HostOf<Message> extends BaseHost {
   /// A WebSocket that only listens (still.fail cloud's `/v1/events`), open while the scope is; succeeds once it is
   /// open. The host sends SOCKET_PING every SOCKET_PING_MS while it is.
   websocket(url: string, protocols: string[]): Effect.Effect<Pull<string>, HostError, Scope.Scope>;
+  /// A bidirectional WebSocket without automatic ping frames (the caller owns framing), open while the scope is.
+  websocketDuplex?(url: string, protocols: string[]): Effect.Effect<DuplexSocket, HostError, Scope.Scope>;
 
   /// Names in the order people read them in their language, as a file browser lists them (the system's collation:
   /// case and accents aside, numbers by value; 中文 by pinyin): each one's place, equal ones the same. None, or null for
@@ -140,6 +150,15 @@ export interface HostOf<Message> extends BaseHost {
   /// where the host checks it by a formally verified implementation of its own (a native app's shell: libcrux, HACL*'s
   /// proved in F*). None, or null for a host that cannot: the core's own, noble's (vault/verified.ts).
   verify?(alg: "Ed25519" | "ES256" | "ES256-der", key: Uint8Array, signature: Uint8Array, message: Uint8Array): boolean | null;
+
+  /// Argon2id key derivation (Bitwarden KDF type 1), where the host runs it natively (a native app's shell: Rust
+  /// `argon2` crate, off Hermes' interpreter). None or null falls back to JS (`@noble/hashes/argon2.js`).
+  argon2id?(password: Uint8Array, salt: Uint8Array, opts: { iterations: number; memoryKiB: number; parallelism: number; length: number }): Uint8Array | null;
+
+  /// PBKDF2-HMAC-SHA256 (Bitwarden KDF type 0 and its PIN wrap), where the host runs it natively (a native app's shell:
+  /// ring, off Hermes' interpreter, where 600,000 iterations in JS take a minute or more). None or null falls back to
+  /// JS (`@noble/hashes/pbkdf2.js`).
+  pbkdf2Sha256?(password: Uint8Array, salt: Uint8Array, iterations: number, length: number): Uint8Array | null;
 
   /// A zstd stream taken apart by the host, open while the scope is, where it has a way of its own (a native app's
   /// shell: libzstd). None: the core's own, fzstd, in JS. Host decompression keeps this work off the core's thread.

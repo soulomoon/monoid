@@ -13,7 +13,10 @@ import { render } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { addWords, I18nRoot, t, type Words } from "@stillfail/ui/i18n.ts";
 import zhPages from "../../../client/i18n/catalog/zh/web-pages.json" with { type: "json" };
+import zhTwPages from "../../../client/i18n/catalog/zh-TW/web-pages.json" with { type: "json" };
 import enPages from "../../../client/i18n/catalog/en/web-pages.json" with { type: "json" };
+import jaPages from "../../../client/i18n/catalog/ja/web-pages.json" with { type: "json" };
+import koPages from "../../../client/i18n/catalog/ko/web-pages.json" with { type: "json" };
 import { core } from "../core/react.ts";
 import { NAME } from "../channel.ts";
 import { accounts, signInHere, takeSignedIn } from "./core.ts";
@@ -23,7 +26,7 @@ import { Field } from "@stillfail/ui/parts.tsx";
 import { StandActions, StandPage } from "@stillfail/ui/standPage.tsx";
 import * as own from "./connect.css.ts";
 
-addWords({ zh: zhPages as Words, en: enPages as Words });
+addWords({ zh: zhPages as Words, "zh-TW": zhTwPages as Words, en: enPages as Words, ja: jaPages as Words, ko: koPages as Words });
 
 /** A workspace, with the account (`sub`) that manages it: a call to the cloud goes as that account. */
 type Workspace = { id: string; name: string; email: string; account: string };

@@ -295,7 +295,7 @@ function appScheme(): string {
 /// /w/…/chats/… or /o/… page, or /w/…/login/…, as the app takes one the system opens it with), as it loads and as the
 /// browser goes back or forward to another; the app's own page names nothing. On initial load in a desktop browser,
 /// also hands the link to the desktop app via its URL scheme (`stillfail://…`, `stillfail-beta://…`) so a link clicked
-/// in Slack or another app opens the installed desktop app (and `youdid.wtf` when it is the one installed).
+/// in Slack or another app opens the matching desktop app channel (`still.fail` vs `youdid.wtf`).
 function tellLink(initial = false): void {
   const p = location.pathname;
   if (p === "/" || p === "/mbui.html" || p === "/mbui" || p === "/share") return;

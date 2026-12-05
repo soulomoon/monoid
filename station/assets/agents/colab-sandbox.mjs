@@ -36,7 +36,8 @@ export const REFUSED_MS = 60_000;
 /// A task that cannot get a VM waits this long at most, then fails saying so.
 export const WAIT_MS = 30 * 60_000;
 /// The CLI's version the pool installs.
-export const CLI = "google-colab-cli==0.8.0";
+export const CLI = "google-colab-cli==0.8.1";
+const CLI_VERSION = CLI.slice(CLI.indexOf("==") + 2);
 const CLI_ENV = { PYTHON_KEYRING_BACKEND: "keyrings.alt.file.PlaintextKeyring", COLAB_CLI_ASSIGN_RETRIES: "0", NO_COLOR: "1" };
 
 const KEYRING_SEED_PY = [
@@ -44,8 +45,16 @@ const KEYRING_SEED_PY = [
   'keyring.set_password("google-colab-cli", "oauth_token", pathlib.Path(sys.argv[1]).read_text())',
 ].join("\n");
 
+const CLI_CHECK_PY = [
+  "import importlib.metadata, keyrings.alt, sys",
+  "sys.exit(0 if importlib.metadata.version('google-colab-cli') == sys.argv[1] else 1)",
+].join("\n");
+
+export const PYTHON_CANDIDATES = ["python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3"];
+
 const say = (s) => process.stderr.write(`[colab] ${s}\n`);
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const procError = (r) => `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() || (r.error ? r.error.message : (r.signal ? `killed by ${r.signal}` : `exited ${r.status ?? 1}`));
 
 // ── the pool's state ──
 
@@ -73,16 +82,14 @@ export function syncKeyring(pool, account, opts = {}) {
     timeout: 60_000,
   });
   if ((r.status ?? 1) !== 0) {
-    throw new Error(`failed to sync Colab keyring for ${account.id}: ${`${r.stdout ?? ""}${r.stderr ?? ""}`.trim().slice(-400)}`);
+    throw new Error(`failed to sync Colab keyring for ${account.id}: ${procError(r).slice(-400)}`);
   }
   writeFileSync(metaFile, `${stamp}\n`, { mode: 0o600 });
   return true;
 }
 
-/// Runs `f` on the pool's state under its lock (a directory: made atomically; one left by a process gone is taken).
-export function locked(pool, io, f) {
-  mkdirSync(pool, { recursive: true });
-  const lock = join(pool, "lock");
+function withDirLock(lock, staleMs, io, f) {
+  mkdirSync(dirname(lock), { recursive: true });
   for (;;) {
     try {
       mkdirSync(lock);
@@ -94,11 +101,20 @@ export function locked(pool, io, f) {
       try { holder = Number(readFileSync(join(lock, "pid"), "utf8")); } catch {}
       let age = 0;
       try { age = io.now() - statSync(lock).mtimeMs; } catch {}
-      if ((holder > 0 && !io.alive(holder)) || age > 60_000) rmSync(lock, { recursive: true, force: true });
+      if ((holder > 0 && !io.alive(holder)) || age > staleMs) rmSync(lock, { recursive: true, force: true });
       else io.sleep(50);
     }
   }
   try {
+    return f();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+/// Runs `f` on the pool's state under its lock (a directory: made atomically; one left by a process gone is taken).
+export function locked(pool, io, f) {
+  return withDirLock(join(pool, "lock"), 60_000, io, () => {
     const file = join(pool, "state.json");
     let st = {};
     try { st = JSON.parse(readFileSync(file, "utf8")); } catch {}
@@ -109,9 +125,7 @@ export function locked(pool, io, f) {
     writeFileSync(file + ".tmp", JSON.stringify(st, null, 1));
     renameSync(file + ".tmp", file);
     return out;
-  } finally {
-    rmSync(lock, { recursive: true, force: true });
-  }
+  });
 }
 
 const vmFile = (pool, vm) => join(pool, "vms", `${vm}.json`);
@@ -134,7 +148,8 @@ export function realIo(pool) {
       const r = spawnSync(join(pool, "venv", "bin", "colab"), ["--config", vm === null ? join(home, "probe.json") : vmFile(pool, vm), ...args], {
         env: { ...process.env, ...CLI_ENV, HOME: home }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 300_000,
       });
-      return { code: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+      const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+      return { code: r.status ?? 1, out: out || (r.error ? r.error.message : "") };
     },
   };
 }
@@ -295,20 +310,37 @@ export function reap(pool, accounts, io) {
 
 // ── the CLI and the VM ──
 
-/// The Colab CLI installed in the pool, where it is not yet (Python 3.10 or newer is needed).
-function ensureCli(pool) {
-  if (existsSync(join(pool, "venv", "bin", "colab"))) return;
-  say("installing the Colab CLI (once)");
-  mkdirSync(pool, { recursive: true });
-  const python = ["python3.13", "python3.12", "python3.11", "python3.10", "python3"].find((p) => spawnSync(p, ["-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).status === 0);
-  if (python === undefined) throw new Error("the Colab CLI needs Python 3.10 or newer on this station: install it, then start the task again");
-  const run = (cmd, args) => {
-    const r = spawnSync(cmd, args, { stdio: ["ignore", "inherit", "inherit"] });
-    if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")} failed`);
-  };
-  rmSync(join(pool, "venv"), { recursive: true, force: true });
-  run(python, ["-m", "venv", join(pool, "venv")]);
-  run(join(pool, "venv", "bin", "pip"), ["install", "-q", CLI, "keyrings.alt"]);
+const cliReady = (venv, run) => {
+  const colabBin = join(venv, "bin", "colab");
+  const pythonBin = join(venv, "bin", "python");
+  if (!existsSync(colabBin) || !existsSync(pythonBin)) return false;
+  return run(pythonBin, ["-c", CLI_CHECK_PY, CLI_VERSION], { stdio: IGNORED, timeout: 15_000 }).status === 0;
+};
+
+/// The Colab CLI installed in the pool, rebuilt when missing, broken (such as a dangling Python symlink), or on
+/// another version than `CLI` (Python 3.10 or newer is needed). Returns `true` when it installed or rebuilt the venv.
+export function ensureCli(pool, opts = {}) {
+  const io = opts.io ?? realIo(pool);
+  const run = opts.run ?? io.run;
+  const venv = join(pool, "venv");
+  const lock = join(pool, "venv.lock");
+  if (!existsSync(lock) && cliReady(venv, run)) return false;
+  return withDirLock(lock, 300_000, io, () => {
+    if (cliReady(venv, run)) return false;
+    const hadColab = existsSync(join(venv, "bin", "colab"));
+    say(hadColab ? `rebuilding the Colab CLI venv for ${CLI}` : "installing the Colab CLI (once)");
+    const candidates = opts.pythons ?? PYTHON_CANDIDATES;
+    const python = candidates.find((p) => run(p, ["-c", "import sys; sys.exit(sys.version_info < (3, 10))"], { stdio: IGNORED, timeout: 15_000 }).status === 0);
+    if (python === undefined) throw new Error("the Colab CLI needs Python 3.10 or newer on this station: install it, then start the task again");
+    const runStep = (cmd, args) => {
+      const r = run(cmd, args, { stdio: ["ignore", "inherit", "inherit"] });
+      if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")} failed${r.error ? `: ${r.error.message}` : ""}`);
+    };
+    rmSync(venv, { recursive: true, force: true });
+    runStep(python, ["-m", "venv", venv]);
+    runStep(join(venv, "bin", "pip"), ["install", "-q", CLI, "keyrings.alt"]);
+    return true;
+  });
 }
 
 function ensureKey(pool) {
@@ -350,7 +382,7 @@ export function sshTo(pool, vm, accountId, sock = null) {
 export const MUX_PERSIST_S = 240;
 /// Waits before starting a master again after Colab refused (429) or the connection broke (a VM just started).
 export const MUX_RETRY_MS = [2000, 5000];
-const TRANSIENT = /\b429\b|too many requests|rate.?limit|kex_exchange_identification|connection (?:closed|reset|refused|timed out)|timed out|UNKNOWN port/i;
+const TRANSIENT = /\b429\b|too many requests|rate.?limit|kex_exchange_identification|connection (?:closed|reset|refused|timed out)|timed out|UNKNOWN port|unexpected_eof|eof occurred/i;
 const IGNORED = ["ignore", "ignore", "ignore"];
 
 /// The master connection's socket for `vm`: short, as a Unix socket's path is at most 104 bytes on macOS (ssh adds
@@ -497,6 +529,12 @@ async function main() {
     if (what === "run") process.exit(await runTask(o));
     if (what === "reap") {
       if (!existsSync(join(o.pool, "venv", "bin", "colab"))) return;
+      if (!existsSync(join(o.pool, "venv", "bin", "python"))) {
+        let hasVms = false;
+        try { hasVms = Object.keys(JSON.parse(readFileSync(join(o.pool, "state.json"), "utf8")).vms ?? {}).length > 0; } catch {}
+        if (!hasVms) return;
+        ensureCli(o.pool);
+      }
       reap(o.pool, o.accounts ?? [], realIo(o.pool));
       return;
     }

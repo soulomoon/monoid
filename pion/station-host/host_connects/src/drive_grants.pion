@@ -1,0 +1,126 @@
+import "base_codec"
+import "crypto"
+import "station_common"
+
+extern "C" fn hc_path_write_private(path : Ptr, data : Ptr, len : Int) -> Int
+
+// What a station lets another one read of its drive for a member (station/src/drive/grants.ts): a grant it signs when
+// the member asks (POST /drive/grant, checked as any of their reads is), which the member hands to the station the
+// files go to. That station reads the files with it over the station transport (`drive.walk`, `drive.part`,
+// `drive.release`), and this one checks its own signature, the workspace it was granted in, and that what is read is
+// under the names granted, before it reads anything as that member would. The key is the data directory's own
+// (`drive-grant.key`), the one Node keeps, so a grant either engine signed is checked by the other after a handover.
+
+// A grant is good for this long: a transfer that waited (its station away) is taken up again within it.
+pub let DRIVE_GRANT_MS : Int64 = 604800000L
+
+pub struct DriveGrant {
+  // The workspace it was asked in, and whether that is the station's own (whose pinned folders a read-only member reads).
+  pub workspace : String
+  pub home : Bool
+  pub by : String
+  // Whether the member reaches every folder here (and so may move what they copy).
+  pub anywhere : Bool
+  pub root : String
+  pub path : String
+  pub names : Array[String]
+  pub allow_move : Bool
+  pub expires : Int64
+}
+
+fn drive_grant_json(g : DriveGrant) -> base_codec::Json {
+  let names : Array[base_codec::Json] = []
+  for n in g.names { names.push(base_codec::json_str(n)) }
+  base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("workspace", base_codec::json_str(g.workspace)),
+    ("home", base_codec::json_bool(g.home)),
+    ("by", base_codec::json_str(g.by)),
+    ("anywhere", base_codec::json_bool(g.anywhere)),
+    ("root", base_codec::json_str(g.root)),
+    ("path", base_codec::json_str(g.path)),
+    ("names", base_codec::json_arr(names)),
+    ("move", base_codec::json_bool(g.allow_move)),
+    ("expires", base_codec::json_int64(g.expires)),
+  ])
+}
+
+// The station's key for its grants, made the first time (never sent anywhere).
+pub fn drive_grant_key(data : String) -> Result[Bytes, String] {
+  let path = data + "/drive-grant.key"
+  match read_file_bytes(path) {
+    Ok(key) if key.length() >= 32 => return Ok(key)
+    _ => ()
+  }
+  let key = match base_codec::hex_decode(random_hex_result(32)?) { Some(k) => k; None => return Err("cannot make the drive's grant key") }
+  if !write_private_bytes(path, key) { return Err("cannot keep the drive's grant key") }
+  // (another thread may have made one first: the one on disk is the key)
+  match read_file_bytes(path) {
+    Ok(kept) if kept.length() >= 32 => Ok(kept)
+    _ => Ok(key)
+  }
+}
+
+// Owner-only (0600), put in place whole.
+fn write_private_bytes(path : String, data : Bytes) -> Bool {
+  let s = data.to_string()
+  hc_path_write_private(path.as_cstr(), s.as_cstr(), data.length()) == 0
+}
+
+pub fn drive_grant_sign(key : Bytes, g : DriveGrant) -> String {
+  let body = base_codec::base64url_encode(base_codec::json_stringify(drive_grant_json(g)).to_bytes())
+  body + "." + base_codec::base64url_encode(crypto::hmac_sha256(key, body.to_bytes()))
+}
+
+fn refuse_grant() -> DriveErr { d_err(403, "permission", "that is not a grant of this station's") }
+
+// What `grant` says, when this station signed it, it has not expired, and it was granted in `workspace` (None: any).
+pub fn drive_grant_verify(key : Bytes, grant : Option[String], workspace : Option[String], now : Int64) -> Result[DriveGrant, DriveErr] {
+  let text = match grant { Some(t) => t; None => return Err(refuse_grant()) }
+  let parts = text.split(".")
+  if parts.length() < 2 || parts[0] == "" || parts[1] == "" { return Err(refuse_grant()) }
+  let body = parts[0]
+  let got = match base_codec::base64url_decode(parts[1]) { Some(b) => b; None => return Err(refuse_grant()) }
+  if !crypto::constant_time_eq(got, crypto::hmac_sha256(key, body.to_bytes())) { return Err(refuse_grant()) }
+  let raw = match base_codec::base64url_decode(body) { Some(b) => b; None => return Err(refuse_grant()) }
+  let j = match base_codec::json_parse(raw.to_string()) { Ok(v) => v; Err(_) => return Err(refuse_grant()) }
+  if station_common::json_int64_field(j, "v") != Some(1L) { return Err(refuse_grant()) }
+  let names : Array[String] = []
+  match base_codec::json_get(j, "names") {
+    Some(Arr(xs)) => { for x in xs { match x { Str(s) => names.push(s); _ => return Err(refuse_grant()) } } }
+    _ => return Err(refuse_grant())
+  }
+  let g = DriveGrant::{
+    workspace: station_common::json_str_field(j, "workspace").unwrap_or(""),
+    home: station_common::json_bool_field(j, "home").unwrap_or(false),
+    by: station_common::json_str_field(j, "by").unwrap_or(""),
+    anywhere: station_common::json_bool_field(j, "anywhere").unwrap_or(false),
+    root: station_common::json_str_field(j, "root").unwrap_or(""),
+    path: station_common::json_str_field(j, "path").unwrap_or(""),
+    names: names,
+    allow_move: station_common::json_bool_field(j, "move").unwrap_or(false),
+    expires: station_common::json_int64_field(j, "expires").unwrap_or(0L),
+  }
+  if g.expires < now { return Err(d_err(403, "permission", "that grant has expired")) }
+  match workspace {
+    Some(ws) if ws != g.workspace => return Err(refuse_grant())
+    _ => ()
+  }
+  Ok(g)
+}
+
+// Whether `path` (relative to the folder the names are in) is one of the names granted or under one.
+pub fn drive_grant_covers(g : DriveGrant, path : String) -> Bool {
+  let parts = path.split("/")
+  if parts.length() == 0 || !g.names.contains(parts[0]) { return false }
+  for p in parts {
+    if p == "" || p == "." || p == ".." { return false }
+  }
+  true
+}
+
+// The drive as the member a grant names reads it: their workspace's pinned folders, every folder only for a home member
+// who may write.
+pub fn drive_grant_viewer(g : DriveGrant) -> DriveViewer {
+  DriveViewer::{ ..DriveViewer::for_workspace(g.workspace, g.home, g.anywhere), who: g.by, watch: false }
+}

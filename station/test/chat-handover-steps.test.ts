@@ -4,6 +4,7 @@
 // longer than ANSWER_MS on the test's clock (`answerMs`); the work the station asked does (a placing, a gathering, git,
 // a removal) held for HOLD_MS, far past it.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
@@ -364,6 +365,9 @@ const BOUNDED: Record<string, string> = {
   "move.setting.values": "config.json",
   "move.setting.take": "config.json",
   "move.setting.drop": "config.json",
+  // (heard from: the connect directory exchanged with a station not told its latest; connects/directory.ts)
+  "connect.directory": "the workspace's connect directory: one small claim a connect, no secret",
+  "connect.claim": "the claims an act made: one a connect",
 };
 
 /// How long each piece of work is held in a round: twice an answer's time, so that any request waiting on it fails (a
@@ -381,24 +385,25 @@ async function round(n: number) {
   const room = a.rig.session(key).workspace;
   for (let i = 0; i < n; i++) writeFileSync(join(room, `f${i}.md`), `file ${i}`);
   const repo = withWorktree(a, key);
-  /// The requests to each station open now, and the work begun inside each.
-  const open = new Map<Station, Set<{ method: string; work: number }>>();
+  /// The request currently running on a station, tracked by async context so detached background cleanup
+  /// from an earlier completed request (e.g. a failed handover's `drop.files` reaching `dropping()` while a
+  /// subsequent `handover.begin` is open) is never misattributed to an unrelated concurrent request.
+  const requestScope = new AsyncLocalStorage<{ station: Station; method: string; work: number; open: boolean }>();
   const most: Record<string, number> = {};
   for (const s of [a, b]) {
-    open.set(s, new Set());
     const handle = s.bus.handle.bind(s.bus);
     s.bus.handle = ((ws: string, peer: string, request: Json) => {
-      const it = { method: String(request?.method ?? ""), work: 0 };
-      open.get(s)!.add(it);
+      const it = { station: s, method: String(request?.method ?? ""), work: 0, open: true };
       const done = () => {
-        open.get(s)!.delete(it);
+        it.open = false;
         most[it.method] = Math.max(most[it.method] ?? 0, it.work);
       };
-      return handle(ws, peer, request).finally(done);
+      return requestScope.run(it, () => handle(ws, peer, request).finally(done));
     }) as typeof s.bus.handle;
   }
   const held = async (s: Station) => {
-    for (const it of open.get(s)!) it.work++;
+    const it = requestScope.getStore();
+    if (it !== undefined && it.station === s && it.open) it.work++;
     await w.get(s.id).fibers.sleep(ROUND_HOLD_MS);
   };
   for (const s of [a, b]) {
@@ -418,6 +423,7 @@ async function round(n: number) {
     assert.equal((await a.moves.scheduler.move(WS, B, { module: "repos", item: repo })).failed, null, "the repository moved");
     a.fails.add("counts");
     assert.notEqual((await a.moves.scheduler.move(WS, B, { module: "chats", item: key })).failed, null, "a hand-over failed");
+    assert.equal(a.fails.has("counts"), false, "the hand-over failed at counts, not earlier");
     const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
     assert.equal(out.failed, null, JSON.stringify(out.failed));
     assert.equal((await a.moves.scheduler.back(WS, B, { module: "chats", item: key })).failed, null, "the chat back");
@@ -496,4 +502,115 @@ test("station_move asked of a station from before told steps: it answers the req
 test("station_move asked of another station that refuses it: the refusal comes back in its words", async () => {
   const w = world([A, B], { answerMs: true });
   await assert.rejects(toolAcross(w)({ action: "move", to: "B", module: "chats", item: "chat:c-none" }), /c-none/);
+});
+
+test("owed handover.drop and move.unused on synchronous bus.heard callbacks never ping-pong or overflow the stack", async () => {
+  const w = world([A, B]);
+  const a = w.get(A);
+  const b = w.get(B);
+  const { key } = await stillfailChat(a);
+  // Seed an owed `move.unused` on B toward A (as left behind after a borrowed-profile chat drops/leaves while A is unreachable).
+  mkdirSync(join(b.rig.dir, "move"), { recursive: true });
+  writeFileSync(join(b.rig.dir, "move", "unused-owed.json"), JSON.stringify(["sh-cc\n" + A]));
+  await b.moves.close();
+  b.moves = b.make();
+  await b.moves.start();
+  const holdUnused = hold();
+  let unusedInFlight = 0;
+  let maxUnusedInFlight = 0;
+  let dropInFlight = 0;
+  let maxDropInFlight = 0;
+  const origHandleA = a.bus.handle.bind(a.bus);
+  a.bus.handle = ((ws: string, peer: string, request: Json) => {
+    if (request?.method === "move.unused") {
+      unusedInFlight++;
+      maxUnusedInFlight = Math.max(maxUnusedInFlight, unusedInFlight);
+      // Hold the first `move.unused` open until `handover.drop` arrives so `b.#unusedOwed` is still
+      // non-empty during A's failed-handover drop, deterministically exercising the `bus.heard` cycle.
+      const held = unusedInFlight === 1 ? holdUnused.wait() : Promise.resolve();
+      return held.then(() => origHandleA(ws, peer, request)).finally(() => void unusedInFlight--);
+    }
+    return origHandleA(ws, peer, request);
+  }) as typeof a.bus.handle;
+  const origHandleB = b.bus.handle.bind(b.bus);
+  b.bus.handle = ((ws: string, peer: string, request: Json) => {
+    if (request?.method === "handover.drop") {
+      dropInFlight++;
+      maxDropInFlight = Math.max(maxDropInFlight, dropInFlight);
+      return origHandleB(ws, peer, request).finally(() => {
+        dropInFlight--;
+        holdUnused.release();
+      });
+    }
+    return origHandleB(ws, peer, request);
+  }) as typeof b.bus.handle;
+
+  // Fail at counts so A owes `handover.drop` to B while B owes `move.unused` to A: previously
+  // `a.#drop -> b.bus.handle -> b.#tellUnused -> a.bus.handle -> a.handover.reached -> a.#go -> a.#drop`
+  // recursed synchronously until V8 threw `RangeError: Maximum call stack size exceeded`.
+  a.fails.add("counts");
+  const failed = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+  assert.notEqual(failed.failed, null, "first move fails at injected counts fault");
+  assert.equal(a.fails.has("counts"), false, "counts fault was consumed");
+  await w.quiet();
+  assert.equal(maxUnusedInFlight, 1, "at most one move.unused in flight per owed share");
+  assert.equal(maxDropInFlight, 1, "at most one handover.drop in flight per failed handover");
+  const retry = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+  await w.quiet();
+  assert.equal(retry.failed, null, JSON.stringify(retry.failed));
+  assert.deepEqual(inSightOn(w, key), ["B"]);
+});
+
+test("Handover.#fail still sends handover.drop after an overlapping in-flight #go run finishes without clearing dropOwed", async () => {
+  const w = world([A, B]);
+  const a = w.get(A);
+  const b = w.get(B);
+  const { key } = await stillfailChat(a);
+  await a.moves.start();
+  await b.moves.start();
+  // Trigger `reached(B)` as soon as `#fail` persists `dropOwed = true` (before `rm(scratch)` finishes),
+  // and fail that overlapping drop attempt once so `#fail` arrives while `#runs` holds a failing run.
+  let lostOnce = true;
+  let drops = 0;
+  const origHandleB = b.bus.handle.bind(b.bus);
+  b.bus.handle = ((ws: string, peer: string, request: Json) => {
+    if (request?.method === "handover.drop") {
+      drops++;
+      if (lostOnce) {
+        lostOnce = false;
+        // Stay in `#runs` until `#fail` finishes `rm(scratch)` and reaches line 1430, then fail once.
+        return new Promise<Json>((_, reject) => {
+          const waitRm = () => {
+            if (process.getActiveResourcesInfo().some((r) => r === "FSReqPromise" || r === "FSReqCallback" || r === "CloseReq")) setImmediate(waitRm);
+            else setImmediate(() => reject(new Error("transient drop failure")));
+          };
+          setImmediate(waitRm);
+        });
+      }
+    }
+    return origHandleB(ws, peer, request);
+  }) as typeof b.bus.handle;
+  // Fire `reached(B)` inside `releaseChat` (right after `#fail` persists `dropOwed = true` and before `rm(scratch)`),
+  // guaranteeing an overlapping `#go(o)` run is in `#runs` when `#fail` reaches the drop step.
+  let kicked = false;
+  const origRelease = a.rig.hub.releaseChat.bind(a.rig.hub);
+  a.rig.hub.releaseChat = ((k: string) => {
+    const res = origRelease(k);
+    if (!kicked && a.moves.handover.outOf(key)?.dropOwed === true) {
+      kicked = true;
+      a.moves.handover.reached(B);
+    }
+    return res;
+  }) as typeof a.rig.hub.releaseChat;
+  a.fails.add("counts");
+  const failed = await a.moves.scheduler.move(WS, B, { module: "chats", item: key });
+  assert.notEqual(failed.failed, null, "hand-over fails at counts");
+  assert.equal(a.fails.has("counts"), false, "counts fault consumed");
+  assert.equal(kicked, true, "overlapping reached(B) fired before rm(scratch)");
+  // Without awaiting the overlapping `#runs` entry and re-issuing `#go(o)` while `dropOwed` is true,
+  // `#fail` would return with `dropOwed === true` and `drops === 1` (deferred to retry backoff).
+  assert.equal(a.moves.handover.outOf(key)?.dropOwed, false, "dropOwed cleared before #fail returns");
+  assert.equal(drops, 2, "second drop sent immediately after overlapping in-flight run ended");
+  await w.quiet();
+  assert.deepEqual(b.moves.handover.ins().map((i) => i.step), ["dropped"]);
 });

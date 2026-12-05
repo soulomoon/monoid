@@ -21,12 +21,13 @@ import { setCloud, type Lang } from "./i18n.ts";
 import { MeshRelayEvents } from "./mesh-relay-events";
 import type { MeshRelay } from "./mesh-relay-registry";
 import type { Shows } from "./noticeText";
-import type { RelayListed, RelayTokenInput } from "./relay-registry";
+import type { QuarantineChange, RelayListed, RelayQuarantineRow, RelayTokenInput } from "./relay-registry";
 import type { Listed, Relays, relays } from "./relays";
-import type { AccountEvent, AdminAuditEntry, AdminFeedback, AdminKeyView, AdminPending, AdminUser, AdminWorkspace, DeviceView, FeedbackStatus, InviteCodeView, LockHead, LockRequestView, MeView, PendingInvitation, ProvisionKeyView, Role, StationEvent, WorkspaceFeedback, WorkspaceSummary, WorkspaceView } from "./types";
+import type { AccountEvent, AdminAuditEntry, AdminFeedback, AdminHubConfig, AdminKeyView, AdminPending, AdminUser, AdminWorkspace, DeviceView, FeedbackStatus, HubPublicKeyEntry, InviteCodeView, LockHead, LockRequestView, MeView, PendingInvitation, ProvisionKeyView, Role, StationEvent, WorkspaceFeedback, WorkspaceSummary, WorkspaceView } from "./types";
 import { DirectoryAdmin } from "./directory/admin";
 import { DirectoryDb, type DirectoryHost } from "./directory/db";
 import { DirectoryFeedback } from "./directory/feedback";
+import { DirectoryHub, type HubTokenMaterial } from "./directory/hub";
 import { DirectoryLocks } from "./directory/locks";
 import { DirectoryMembers } from "./directory/members";
 import { DirectoryRelays } from "./directory/relays";
@@ -56,6 +57,7 @@ export class Directory extends DurableObject<Env> {
   #members: DirectoryMembers;
   #admin: DirectoryAdmin;
   #feedback: DirectoryFeedback;
+  #hub: DirectoryHub;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -68,6 +70,7 @@ export class Directory extends DurableObject<Env> {
       tellEphemeral: (subs, ...events) => this.#sockets.tellEphemeral(subs, ...events),
       tellAll: (event, station, how) => this.tellAll(event, station, how),
       tellStations: (event) => this.tellStations(event),
+      sendPrimaryAccount: (sub, event) => this.#sockets.sendPrimaryAccount(sub, event),
       deliver: (kind, key, body, how) => this.#sockets.deliver(kind, key, body, how),
       delivered: () => this.#sockets.delivered(),
       send: (kind, key, body) => this.send(kind, key, body),
@@ -77,6 +80,8 @@ export class Directory extends DurableObject<Env> {
       disconnect: (station) => this.#sockets.disconnect(station),
       frame: (station) => this.#sockets.frame(station),
       said: (station, message, send) => this.#sockets.said(station, message, send),
+      authorizePersonLockAsks: (station, raw) => this.#sockets.authorizePersonLockAsks(station, raw),
+      wakePersonLocks: (stations, subs) => this.#sockets.wakePersonLocks(stations, subs),
       adminChanged: (...lists) => this.#admin.adminChanged(...lists),
       adminSubs: () => this.#admin.adminSubs(),
       betaTold: (sub) => this.#admin.betaTold(sub),
@@ -84,8 +89,9 @@ export class Directory extends DurableObject<Env> {
       setMayCreate: (sub, on) => this.setMayCreate(sub, on),
       inviteCodes: () => this.inviteCodes(),
       keepCounts: (force) => this.#admin.keepCounts(force),
-      changed: (workspace, list, also, only) => this.#workspaces.changed(workspace, list, also, only),
-      view: (sub, id, kept) => this.#workspaces.view(sub, id, kept),
+      changed: (workspace, list, also, only, stations, membershipsChanged) => this.#workspaces.changed(workspace, list, also, only, stations, membershipsChanged),
+      notifyStationPeers: (workspace, skip) => this.#workspaces.notifyStationPeers(workspace, skip),
+      view: (sub, id, kept, includeMemberships) => this.#workspaces.view(sub, id, kept, includeMemberships),
       removeWorkspace: (id) => this.#workspaces.remove(id),
       standard: (sub) => this.#workspaces.standard(sub),
       memberCap: (workspace) => this.#workspaces.memberCap(workspace),
@@ -106,9 +112,12 @@ export class Directory extends DurableObject<Env> {
       lockTurnedOff: (workspace, genesis, after) => this.#locks.lockTurnedOff(workspace, genesis, after),
       lockAfter: (workspace, after) => this.#locks.lockAfter(workspace, after),
       appendLockInternal: (workspace, raw, fork) => this.#locks.appendLockInternal(workspace, raw, fork),
+      stationSeesSub: (station, sub, workspace) => this.#locks.stationSeesSub(station, sub, workspace),
       resetFixesMarked: () => this.#feedback.resetFixesMarked(),
       resetDevicesSeen: (of) => this.#locks.resetDevicesSeen(of),
       flushDevices: (force) => this.#locks.flushDevices(force),
+      hubUrlFor: (hubEnabled) => this.#hub.urlForWorkspace(hubEnabled),
+      stationHubFor: (rows) => this.#hub.stationHubFor(rows),
     };
     this.#locks = new DirectoryLocks(this.#db, host, this.lockSeen);
     this.#relays = new DirectoryRelays(this.#db, host, this.#meshEvents);
@@ -118,6 +127,7 @@ export class Directory extends DurableObject<Env> {
     this.#members = new DirectoryMembers(this.#db, host);
     this.#admin = new DirectoryAdmin(this.#db, host, () => counted.get(this));
     this.#feedback = new DirectoryFeedback(this.#db, host);
+    this.#hub = new DirectoryHub(this.#db, host);
 
     initSchema(this.#db, { freePlan: () => this.migrateFreePlan(), stationMembers: () => this.migrateStationMembers() });
     if (sockets.where(env) === "objects") this.handOff();
@@ -332,12 +342,28 @@ export class Directory extends DurableObject<Env> {
     return this.#locks.lock(sub, workspace, after);
   }
 
-  appendLock(sub: string, workspace: string, entries: unknown, keep = false): Promise<{ head: LockHead | null }> {
-    return this.#locks.appendLock(sub, workspace, entries, keep);
+  appendLock(
+    sub: string,
+    workspace: string,
+    entries: unknown,
+    keep = false,
+    cas = false,
+  ): Promise<{ head: LockHead | null } | { refused: string; status: number; head: LockHead | null; entries: any[] }> {
+    return this.#locks.appendLock(sub, workspace, entries, keep, cas);
   }
 
-  clearLock(sub: string, workspace: string): void {
-    this.#locks.clearLock(sub, workspace);
+  personalLockChanged(sub: string, head: LockHead | null, notifyAccount = true): void {
+    this.#locks.personalLockChanged(sub, head, notifyAccount);
+  }
+
+  clearLock(
+    sub: string,
+    workspace: string,
+    genesis?: string,
+    head?: string,
+    resets?: unknown,
+  ): Promise<{ ok: true } | { refused: string; status: number; head: LockHead | null; entries: any[] }> {
+    return this.#locks.clearLock(sub, workspace, genesis, head, resets);
   }
 
   recordDevice(sub: string, workspace: string, device: string, said: { base?: string; kind?: string; label?: string }): ReturnType<typeof relays> {
@@ -434,6 +460,10 @@ export class Directory extends DurableObject<Env> {
     return this.#stations.stationSaid(station, message);
   }
 
+  stationPersonLockAsks(station: string, message: string) {
+    return this.#stations.stationPersonLockAsks(station, message);
+  }
+
   memberRole(sub: string, workspace: string): Role {
     return this.#stations.memberRole(sub, workspace);
   }
@@ -506,6 +536,14 @@ export class Directory extends DurableObject<Env> {
 
   relayHeard(secretHash: string | null, named: string, from: string | null): string {
     return this.#relays.relayHeard(secretHash, named, from);
+  }
+
+  relayQuarantineState(): { own: string; relays: RelayQuarantineRow[] } {
+    return this.#relays.relayQuarantineState();
+  }
+
+  relaySetQuarantined(changes: QuarantineChange[]): QuarantineChange[] {
+    return this.#relays.relaySetQuarantined(changes);
   }
 
   // ── admin, operators, audit, and move ───────────────────────────────────
@@ -632,6 +670,44 @@ export class Directory extends DurableObject<Env> {
 
   verifyAdminKey(keyHash: string): { id: string; name: string; prefix: string; created_by: string; created_by_email: string } | null {
     return this.#admin.verifyAdminKey(keyHash);
+  }
+
+  // ── Monoid Hub (admin-managed config, workspace allowlist, dynamic ML-DSA-87 signing keys) ──
+
+  hubKeys(): { keys: HubPublicKeyEntry[] } {
+    return this.#hub.keys();
+  }
+
+  adminHubConfig(): AdminHubConfig {
+    return this.#hub.adminConfig(this.env.PUBLIC_ORIGIN);
+  }
+
+  adminSetHubConfig(by: string, input: { url?: unknown; mode?: unknown }): AdminHubConfig {
+    return this.#hub.setConfig(by, input, this.env.PUBLIC_ORIGIN.startsWith("http://"), this.env.PUBLIC_ORIGIN);
+  }
+
+  adminRotateHubKey(by: string): AdminHubConfig {
+    return this.#hub.rotateKey(by, this.env.PUBLIC_ORIGIN);
+  }
+
+  adminRotateHubReportToken() {
+    return this.#hub.rotateReportToken(this.env.PUBLIC_ORIGIN);
+  }
+
+  verifyHubReportToken(hashHex: string): boolean {
+    return this.#hub.verifyHubReportToken(hashHex);
+  }
+
+  adminSetWorkspaceHub(workspace: string, enabled: boolean): { id: string; hub_enabled: boolean } {
+    return this.#hub.setWorkspaceHub(workspace, enabled);
+  }
+
+  hubTokenContextForUser(sub: string, requestedWs: string | null): HubTokenMaterial {
+    return this.#hub.tokenMaterialForUser(sub, requestedWs);
+  }
+
+  hubTokenContextForStation(station: string): HubTokenMaterial {
+    return this.#hub.tokenMaterialForStation(station);
   }
 
   // ── bug reports (feedback) ──────────────────────────────────────────────

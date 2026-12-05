@@ -40,6 +40,7 @@ const tempdir = () => {
 
 const DAY = 24 * 60 * 60_000;
 const FROM = Date.UTC(2026, 10, 1);
+const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const usageRow = (day: string, session: string, person: string, calls = 1) => ({
   day, session, thread: 7, person, account: "cc", runtime: "claude", model: "claude-opus-5-5", calls, input: 10, cacheRead: 0, cacheWrite: 0, output: 5, cost: 0.01,
 });
@@ -189,7 +190,14 @@ test("connected, the station sends Comma what it lacks of the statistics, and ag
   let builds = 0;
   let previousExited!: () => void;
   const previous = new Promise<void>((resolve) => { previousExited = resolve; });
-  const stats = CommaStats.at(dir, async () => (builds++, { stations: [here([usageRow("2026-11-02", "a", "ann@x")], {}, [chat(7, "need_human")])], unread: [] }), quiet, previous, LOCKED_MS);
+  let buildFrom = FROM;
+  let buildDay = "2026-11-02";
+  const stats = CommaStats.at(dir, async (from, to) => {
+    builds++;
+    buildFrom = from;
+    buildDay = dayOf(to);
+    return { stations: [here([usageRow(buildDay, "a", "ann@x")], {}, [chat(7, "need_human")])], unread: [] };
+  }, quiet, previous, LOCKED_MS);
   const old = new DatabaseSync(join(dir, "comma-stats.db"));
   let locked = false;
   let guardAttempts = 0;
@@ -248,17 +256,17 @@ test("connected, the station sends Comma what it lacks of the statistics, and ag
     ]);
 
     // Changed: the next page carries only what changed.
-    stats.apply([here([usageRow("2026-11-02", "a", "ann@x", 2)], {}, [chat(7, "need_human")])], [], FROM);
+    stats.apply([here([usageRow(buildDay, "a", "ann@x", 2)], {}, [chat(7, "need_human")])], [], buildFrom);
     const before = pages.length;
     await until(() => held.through === stats.stats.rev());
     assert.deepEqual(pages.slice(before).flatMap((p) => p.rows).map((r: Json) => r.row.calls), [2]);
 
     // A Comma that does not take the pages: no more are sent.
     refuse = true;
-    stats.apply([here([usageRow("2026-11-02", "a", "ann@x", 3)], {}, [chat(7, "need_human")])], [], FROM);
+    stats.apply([here([usageRow(buildDay, "a", "ann@x", 3)], {}, [chat(7, "need_human")])], [], buildFrom);
     await until(() => pages.at(-1)?.through === stats.stats.rev());
     const last = pages.length;
-    stats.apply([here([usageRow("2026-11-02", "a", "ann@x", 4)], {}, [chat(7, "need_human")])], [], FROM);
+    stats.apply([here([usageRow(buildDay, "a", "ann@x", 4)], {}, [chat(7, "need_human")])], [], buildFrom);
     await new Promise((r) => setTimeout(r, 1500));
     assert.equal(pages.length, last);
   } finally {
@@ -871,14 +879,15 @@ test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage
 
   const stats = CommaStats.at(
     tempdir(),
-    async (_from, _to, options) => {
+    async (_from, to, options) => {
       const includeUsage = options?.usage !== false;
       calls.push(includeUsage);
       if (includeUsage) {
+        const day = dayOf(to);
         const unread = peerUsageMissing ? ["st-peer"] : [];
         const stations: StationRows[] = [
-          here([usageRow("2026-11-02", "s1", "ann@x", costCalls)], {}, [chat(10, chatState)]),
-          ...(peerUsageMissing ? [] : [{ station: "st-peer", ...here([usageRow("2026-11-02", "s2", "bob@x")], {}, [chat(20, "all_done")]) }]),
+          here([usageRow(day, "s1", "ann@x", costCalls)], {}, [chat(10, chatState)]),
+          ...(peerUsageMissing ? [] : [{ station: "st-peer", ...here([usageRow(day, "s2", "bob@x")], {}, [chat(20, "all_done")]) }]),
         ];
         return { stations, unread };
       }

@@ -95,7 +95,7 @@ test("a writable chat shared from another workspace cannot be archived locally o
   try {
     const [caller] = await newSession(r.hub, web("one"));
     const [other] = await newSession(r.hub, web("two"));
-    r.store.setChatShare(other, [{ workspace: "one", name: "One" }], true, "ada@example.com");
+    r.store.setChatShare(other, [{ workspace: "one", name: "One" }], true, "ada@example.com", r.store.shareCandidates(other)[0]?.id ?? null);
     const link = r.hub.link(other)!;
     assert.match(await r.refused(caller, "chat_archive", { chat: link }), /another workspace/);
     await assert.rejects(archiveForPeer(r.hub, { chat: link }, "one"), /another workspace/);

@@ -5,7 +5,7 @@ import { Effect, Layer } from "effect";
 import { routes } from "../api/routes/search.ts";
 import { rootsOf } from "../drive/drive.ts";
 import { Agents } from "../sessions/agents.ts";
-import { ControlPlane, Events, HelperFolders, Own, Parts, Paths, Peers, Previous, ReaderConfig, Readers, StationConfig, Store } from "../services.ts";
+import { ControlPlane, Events, HelperFolders, MeshSide, Own, Parts, Paths, Peers, Previous, Readers, StationConfig, Store } from "../services.ts";
 import { SKILL_READ, type SkillCatalog, formatSkillFromCatalog, skillForPeer } from "./skills.ts";
 import { SEARCH, searchForPeer, searchTools } from "./tool.ts";
 import { FileSearch } from "./files.ts";
@@ -19,8 +19,8 @@ export const SearchLive = Layer.effectDiscard(
     const helperFiles = yield* HelperFolders;
     const store = yield* Store;
     const previous = yield* Previous;
-    const readerConfig = yield* ReaderConfig;
     const bus = yield* Peers;
+    const meshSide = yield* MeshSide;
     const events = yield* Events;
     const cloud = (yield* ControlPlane).state;
     const parts = yield* Parts;
@@ -28,7 +28,7 @@ export const SearchLive = Layer.effectDiscard(
     // The machine's files too, never what is the station's own (ops/own.ts).
     const search = new Search({
       data,
-      backfill: { previousGone: previous.exited, priority: store.backfillPriority, readers: readerConfig },
+      backfill: { previousGone: previous.exited, priority: store.backfillPriority },
       files: new FileSearch({
         protect: () => own.paths(),
         roots: (ws) => rootsOf(config.raw(), ws),
@@ -77,6 +77,12 @@ export const SearchLive = Layer.effectDiscard(
             .map((e: any) => ({ id: e.id, name: typeof e.name === "string" ? e.name : e.id, here: e.id === station }));
         },
         ask: (station, request) => bus.ask(station, request),
+        connected: (station) => bus.connected(station),
+        onPeerHeard: (cb) => bus.heard(cb),
+        fanout: async (workspace, request, timeoutMs) => {
+          const client = meshSide.hub?.current?.client;
+          return client === undefined || !client.connected() ? null : client.fanoutAsk(workspace, request, { timeoutMs });
+        },
       }),
     );
   }),

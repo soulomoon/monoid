@@ -1,0 +1,242 @@
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "net"
+import "terminals_proto"
+
+fn hub_read_until(w : World, fd : Int, needle : String, max_rounds : Int) -> String {
+  let tok = host_runtime::CancelToken::new()
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
+  let r = match opened {
+    Ok(x) => x
+    Err(_) => return ""
+  }
+  if !r.add(w, fd, 1, net::EV_READ) { r.close(w); return "" }
+  let mut rx = ""
+  // (`max_rounds` of 100 ms each, by the clock: a flood of small reads, as a slow runner's shell redrawing its prompt
+  // on every resize gives, takes no rounds of its own and never cuts the wait short)
+  let deadline = clock_monotonic_us() / 1000L + max_rounds.to_int64() * 100L
+  let mut ended = false
+  while !ended && clock_monotonic_us() / 1000L < deadline && !rx.contains(needle) {
+    match r.wait(w, 100) {
+      Ok(xs) => {
+        for ev in xs {
+          match ev {
+            host_runtime::Ready::Source(1, _) => {
+              let sb = StringBuilder()
+              let n = tcp_read_nb(w, fd, sb, 16384)
+              if n == 0 { ended = true } else if n > 0 { rx = rx + sb.to_string() }
+            }
+            _ => ()
+          }
+        }
+      }
+      Err(_) => break
+    }
+  }
+  r.close(w)
+  rx
+}
+
+fn hub_extract_term_id(rx : String) -> String {
+  let key = "\"id\":\""
+  let idx = rx.index_of(key)
+  if idx < 0 { return "" }
+  let start = idx + key.length()
+  let rest = rx.slice(start, rx.length())
+  let end = rest.index_of("\"")
+  if end < 0 { "" } else { rest.slice(0, end) }
+}
+
+fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : String) -> Result[Unit, String] {
+  let mut err_msg : Option[String] = None
+  let offered_flag = AtomicInt::new(0) // starts stable (0)
+  let _ = host_connects::with_connects(w, base + "/hub_actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { err_msg = Some("tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_of = fn(req : host_http::Request) -> host_connects::TerminalViewer {
+      match req.head.header("x-test-role") {
+        Some("rw") => host_connects::TerminalViewer::{ name: "alice", email: "alice@example.com", workspace: "ws-hub", read_only: false }
+        Some("ro") => host_connects::TerminalViewer::{ name: "bob", email: "bob@example.com", workspace: "ws-hub", read_only: true }
+        Some("other") => host_connects::TerminalViewer::{ name: "eve", email: "eve@example.com", workspace: "ws-other", read_only: false }
+        _ => host_connects::TerminalViewer::{ name: "", email: "", workspace: "", read_only: true }
+      }
+    }
+    host_connects::ConnectsRoutes::new(h.clone(), viewer_of)
+    .with_offered(fn() -> Bool { offered_flag.load() != 0 })
+    .register(routes)
+    let head_json = terminals_proto::TerminalHead::{
+      terminal: terminals_proto::TerminalHeadInner::{
+        cols: 80, rows: 24, control: Some(true), taken: Some(true), cwd: Some("/tmp"), chat: None,
+      },
+    }.to_json()
+
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      if ready.recv() != Some(true) {
+        err_msg = Some("host_http failed to start")
+        host_runtime::cancel(http_tok)
+        return
+      }
+
+      // (1) P0: Stable channel (offered == false) MUST return 404 and NOT spawn any PTY.
+      let stable_req = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
+      match http_req_all(w, port, stable_req) {
+        Ok(resp) => if !resp.contains("404") { err_msg = Some("expected 404 on stable channel, got: " + resp) }
+        Err(e) => { err_msg = Some(e) }
+      }
+      if err_msg.is_some() { host_runtime::cancel(http_tok); return }
+
+      // Switch to beta channel (`offered == true`).
+      offered_flag.store(1)
+
+      // (2) Open new terminal as RW member and emit marker `HUB_REPLAY`.
+      let fd1 = tcp_connect(w, "127.0.0.1", port)
+      if fd1 < 0 { err_msg = Some("connect fd1 failed"); host_runtime::cancel(http_tok); return }
+      let _ = tcp_write(w, fd1, stable_req)
+      let _ = tcp_set_nonblock(w, fd1, true)
+      let rx1 = hub_read_until(w, fd1, "\"cols\":80", 30)
+      let term_id = hub_extract_term_id(rx1)
+      if term_id == "" || !rx1.contains("\"types\":true") {
+        err_msg = Some("expected terminal id + types:true, got: " + rx1)
+        tcp_close(w, fd1)
+        host_runtime::cancel(http_tok)
+        return
+      }
+      let _ = tcp_write(w, fd1, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' HUB_ REPLAY\n"))
+      let out1 = hub_read_until(w, fd1, "HUB_REPLAY", 30)
+      if !out1.contains("HUB_REPLAY") {
+        err_msg = Some("expected HUB_REPLAY from PTY, got: " + out1)
+        tcp_close(w, fd1)
+        host_runtime::cancel(http_tok)
+        return
+      }
+
+      // (3) Read-only viewer spectates existing terminal: gets types:false + scrollback replay; input is IGNORED.
+      let fd_ro = tcp_connect(w, "127.0.0.1", port)
+      if fd_ro < 0 { err_msg = Some("connect fd_ro failed"); tcp_close(w, fd1); host_runtime::cancel(http_tok); return }
+      let ro_req = "POST /admin/api/terminals/" + term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: ro\r\n\r\n" + head_json + "\n"
+      let _ = tcp_write(w, fd_ro, ro_req)
+      let _ = tcp_set_nonblock(w, fd_ro, true)
+      let rx_ro = hub_read_until(w, fd_ro, "HUB_REPLAY", 30)
+      if !rx_ro.contains("\"types\":false") || !rx_ro.contains("HUB_REPLAY") {
+        err_msg = Some("viewer spectate missing types:false or scrollback replay: " + rx_ro)
+        tcp_close(w, fd_ro); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd_ro, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' RO_ INJECT\n"))
+      let ro_after = hub_read_until(w, fd_ro, "RO_INJECT", 4)
+      if ro_after.contains("RO_INJECT") {
+        err_msg = Some("read-only viewer input must never reach PTY")
+        tcp_close(w, fd_ro); tcp_close(w, fd1); host_runtime::cancel(http_tok); return
+      }
+      tcp_close(w, fd_ro)
+
+      // (4) RW client disconnects -> PTY stays alive; reconnect to same term_id gets scrollback + live shell!
+      tcp_close(w, fd1)
+      let fd2 = tcp_connect(w, "127.0.0.1", port)
+      if fd2 < 0 { err_msg = Some("connect fd2 failed"); host_runtime::cancel(http_tok); return }
+      let reconn_req = "POST /admin/api/terminals/" + term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
+      let _ = tcp_write(w, fd2, reconn_req)
+      let _ = tcp_set_nonblock(w, fd2, true)
+      let rx2 = hub_read_until(w, fd2, "HUB_REPLAY", 30)
+      if !rx2.contains("HUB_REPLAY") || !rx2.contains("\"types\":true") {
+        err_msg = Some("reconnect missing scrollback or types:true: " + rx2)
+        tcp_close(w, fd2); host_runtime::cancel(http_tok); return
+      }
+      let _ = tcp_write(w, fd2, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' AFTER_ RECONN\n"))
+      let out2 = hub_read_until(w, fd2, "AFTER_RECONN", 30)
+      if !out2.contains("AFTER_RECONN") {
+        err_msg = Some("reconnected PTY not alive: " + out2)
+        tcp_close(w, fd2); host_runtime::cancel(http_tok); return
+      }
+      tcp_close(w, fd2)
+
+      // (5) Unknown term_id and cross-workspace term_id MUST return 404 (never create new PTY).
+      let unk_req = "POST /admin/api/terminals/does-not-exist/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
+      match http_req_all(w, port, unk_req) {
+        Ok(resp) => if !resp.contains("404") { err_msg = Some("expected 404 for unknown term id, got: " + resp) }
+        Err(e) => { err_msg = Some(e) }
+      }
+      if err_msg.is_none() {
+        let xws_req = "POST /admin/api/terminals/" + term_id + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: other\r\n\r\n" + head_json + "\n"
+        match http_req_all(w, port, xws_req) {
+          Ok(resp) => if !resp.contains("404") { err_msg = Some("expected 404 for cross-workspace term id, got: " + resp) }
+          Err(e) => { err_msg = Some(e) }
+        }
+      }
+
+      // (6) P1-A: Slow viewer never reads while term_id floods output -> MUST NOT stall a second terminal or shutdown!
+      if err_msg.is_none() {
+        let fd_slow = tcp_connect(w, "127.0.0.1", port)
+        let fd_flood = tcp_connect(w, "127.0.0.1", port)
+        if fd_slow >= 0 && fd_flood >= 0 {
+          let _ = tcp_write(w, fd_slow, ro_req)
+          let _ = tcp_write(w, fd_flood, reconn_req)
+          let _ = tcp_set_nonblock(w, fd_flood, true)
+          let _ = hub_read_until(w, fd_flood, "\"types\":true", 20)
+          // Flood >1100 lines into term_id while fd_slow never reads a byte.
+          let _ = tcp_write(w, fd_flood, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "i=0; while [ $i -lt 1100 ]; do printf 'FLOOD-%d\\n' $i; i=$((i+1)); done; printf 'FLOOD_END\\n'\n"))
+          // Meanwhile open a completely independent second terminal and verify it responds immediately!
+          let fd_other = tcp_connect(w, "127.0.0.1", port)
+          if fd_other < 0 {
+            err_msg = Some("connect fd_other failed")
+          } else {
+            let _ = tcp_write(w, fd_other, stable_req)
+            let _ = tcp_set_nonblock(w, fd_other, true)
+            let rx_o = hub_read_until(w, fd_other, "\"types\":true", 20)
+            let term2 = hub_extract_term_id(rx_o)
+            let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' OTHER_ OK\n"))
+            let out_o = hub_read_until(w, fd_other, "OTHER_OK", 20)
+            if term2 == "" || !out_o.contains("OTHER_OK") {
+              err_msg = Some("second terminal stalled by slow viewer on first terminal: " + out_o)
+            } else {
+              // (7) P1-B: Displaced view input after takeover & post-exit write must not leak or corrupt fd!
+              let fd_take = tcp_connect(w, "127.0.0.1", port)
+              if fd_take >= 0 {
+                let take_req = "POST /admin/api/terminals/" + term2 + "/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_json + "\n"
+                let _ = tcp_write(w, fd_take, take_req)
+                let _ = tcp_set_nonblock(w, fd_take, true)
+                let rx_t = hub_read_until(w, fd_take, "\"types\":true", 20)
+                if !rx_t.contains("\"types\":true") {
+                  err_msg = Some("takeover view did not acquire typing control")
+                } else {
+                  let _ = tcp_write(w, fd_other, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' DISPLACED_ LEAK\n"))
+                  let leak = hub_read_until(w, fd_take, "DISPLACED_LEAK", 4)
+                  if leak.contains("DISPLACED_LEAK") {
+                    err_msg = Some("displaced view input leaked to PTY after takeover")
+                  } else {
+                    let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "exit 0\n"))
+                    let _ = hub_read_until(w, fd_take, "\"ended\":", 30)
+                    let _ = tcp_write(w, fd_take, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "post-exit-noop\n"))
+                  }
+                }
+                tcp_close(w, fd_take)
+              }
+            }
+            tcp_close(w, fd_other)
+          }
+        }
+        if fd_slow >= 0 { tcp_close(w, fd_slow) }
+        if fd_flood >= 0 { tcp_close(w, fd_flood) }
+      }
+
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  match err_msg { Some(m) => Err(m); None => Ok(()) }
+}

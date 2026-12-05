@@ -1,4 +1,4 @@
-// The MoonBit checker of the kept statistics' coverage (station/mb, src/usage) answers as the minute worker did (its
+// The reader's checker of the kept statistics' coverage (stillfail-pion) answers as the minute worker did (its
 // checks, `reference`): in the same states of the remote tasks and chat statistics, for the same viewers, the same
 // answers. (What was spent is counted as it is written, store/usage-15m.ts: nothing of it to check.)
 import assert from "node:assert/strict";
@@ -7,13 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import type { InWorkspace } from "../src/store/rows.ts";
 import { Store } from "../src/store/store.ts";
 import { usageChatStatsReady } from "../src/store/usage-chat-stats.ts";
 import { MinuteReader } from "../src/usage/minute-reader.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 const viewers = [null, { workspace: "A", home: false }, { workspace: "A", home: true }, { workspace: "B", home: false }];
 
@@ -55,8 +55,8 @@ const states: [string, string][] = [
 ];
 
 for (const [name, sql] of states) {
-  test(`the MoonBit checker answers as the minute worker: ${name}`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's checker answers as the minute worker: ${name}`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const dir = mkdtempSync(join(tmpdir(), "mb-usage-check-"));
     const path = join(dir, "stillfail.db");
     const store = Store.open(path, join(dir, "archive"));

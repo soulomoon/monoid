@@ -3,7 +3,7 @@
 // the browser kept (started once, closed when idle, started again when it dies in use) on a test clock. The real
 // Chrome is side/browser.test.ts's.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -21,7 +21,7 @@ import { Gate } from "../src/browser/gate.ts";
 import { expired, keptOf, ofSites, siteCookies, stateOf } from "../src/browser/signins.ts";
 import { passkeyOf, sitePasskeys } from "../src/browser/passkeys.ts";
 import type { Cdp, CdpEvent } from "../src/browser/cdp.ts";
-import { type ChromeHost, type Running, chromeArgs, headfulAgent, parseActivePort, readState } from "../src/browser/chrome.ts";
+import { type ChromeHost, type Running, chromeArgs, headfulAgent, parseActivePort, parseSingletonLock, readState } from "../src/browser/chrome.ts";
 import { Owners } from "../src/browser/owners.ts";
 import { browserDoor, sessionOfPath, sessionPath } from "../src/browser/proxy.ts";
 import { Tabs } from "../src/browser/tabs.ts";
@@ -1643,4 +1643,12 @@ test("a tab that crashes is told with Chrome's word for it; a target no tab is, 
   cdp.emit("Target.targetCrashed", { targetId: "W", status: "crashed", errorCode: 11 });
   assert.deepEqual(crashed, [["A", "killed"]]);
   t.close();
+});
+
+test("parseSingletonLock parses <hostname>-<pid> including hyphenated hostnames and rejects invalid targets", () => {
+  assert.deepEqual(parseSingletonLock("Studio.local-48123"), { host: "Studio.local", pid: 48123 });
+  assert.deepEqual(parseSingletonLock("tokyo-mac-studio-0.local-99"), { host: "tokyo-mac-studio-0.local", pid: 99 });
+  for (const bad of ["", "-123", "host-", "host-0", "host-012", "host-abc", "nopid"]) {
+    assert.equal(parseSingletonLock(bad), null, JSON.stringify(bad));
+  }
 });

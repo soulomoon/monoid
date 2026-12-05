@@ -12,6 +12,7 @@ import { nameOf, peerNamed } from "../mesh/peer-http.ts";
 import { log } from "../ops/log.ts";
 import { Agents } from "../sessions/agents.ts";
 import { sender } from "../sessions/messages.ts";
+import { sees } from "../store/rows.ts";
 import { ControlPlane, Events, Parts, Paths, Peers, Readers, ScreenRegistry, Store } from "../services.ts";
 import { act, againNotice, endedNotice, loginTools, promptNotice, type Where } from "./tool.ts";
 import { Logins, slackPage, type Starter } from "./index.ts";
@@ -67,7 +68,7 @@ export const LoginsLive = Layer.effectDiscard(
       logins.changes((change) => {
         const login = logins.get(change.login);
         if (!login) return;
-        events.machineLogins({ login }, { login: Logins.limited(login) }, `login\0${login.id}`);
+        events.machineLogins({ login }, { login: Logins.limited(login) }, `login\0${login.id}`, login.workspace ?? null);
         // Asking something again after its person's browser step (az picking a subscription, say): its agent answers. An
         // agent whose call waits on it is told by that call.
         const asks = login.waiting && login.paste !== true && login.endedAt === undefined && logins.hadBrowserStep(login.id);
@@ -130,13 +131,17 @@ export const LoginsLive = Layer.effectDiscard(
       hub.logins = null;
     }));
     // A login's screen, followed on the event streams (`login=`).
-    events.follow({ loginScreen: (id, send) => logins.follow(id, send) });
+    events.follow({ loginScreen: (id, send, viewer) => {
+      const login = logins.get(id);
+      return login !== null && sees(viewer, login.workspace ?? null) ? logins.follow(id, send) : () => {};
+    } });
     parts.routes(routes(() => logins));
     parts.routes(pageRoutes(() => logins, () => accounts));
     // The chat's starter: whom the agent works for.
     const starterOf = (session: string): Starter => {
       const row = store.getSession(session);
-      const email = row?.createdBy ?? "";
+      // (a platform's starter, `slack:<connect>:<user>`, by the email it said of them: sessions/starter.ts)
+      const email = hub.memberEmailOf(session) ?? row?.createdBy ?? "";
       // Its chat's name, as the chat list calls it (sender).
       let chatTitle: string | null = null;
       try {

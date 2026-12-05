@@ -2,7 +2,7 @@
 // in, an item's ciphertext, the recovery words. The stations check the same (station/src/vault/crypto.ts, on node's
 // crypto); both are tested on the same values (station/test/fixtures/vault-vectors.json).
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { x25519 } from "@noble/curves/ed25519.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
@@ -17,7 +17,7 @@ export type Sig = { key: string; alg: "Ed25519" | "ES256"; sig: string };
 export type BoxCert = { v: 1; ws: string; device: string; box: string; recovery?: string; at: number; sig: Sig };
 /// A device's explicit per-vault key authorization request (`vault.ask`), signed separately under `TAG.ask` so
 /// automatic box-certificate publishing never triggers prompts and asks never bloat `Vault.keys`.
-export type KeyAsk = { v: 1; ws: string; vault: string; device: string; box: string; at: number; sig: Sig };
+export type KeyAsk = { v: 1; ws: string; vault: string; device: string; box: string; to?: string; at: number; sig: Sig };
 /// A non-member workspace user's explicit request to join (or withdraw from requesting) a shared workspace vault,
 /// structurally isolated from `KeyAsk` so join requests never trigger global `lockPrompts` popups.
 export type JoinAsk = {
@@ -58,6 +58,7 @@ const ED_KEY_RE = /^ed25519:[0-9a-f]{64}$/;
 const ED_SIG_RE = /^[0-9a-f]{128}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const ASK_KEYS = new Set(["v", "ws", "vault", "device", "box", "at", "sig"]);
+const ASK_KEYS_WITH_TO = new Set(["v", "ws", "vault", "device", "box", "to", "at", "sig"]);
 const JOIN_KEYS = new Set(["v", "ws", "vault", "sub", "device", "box", "state", "at", "sig"]);
 const JOIN_DISMISS_KEYS = new Set(["v", "ws", "vault", "sub", "upTo", "at", "sig"]);
 const SIG_KEYS = new Set(["key", "alg", "sig"]);
@@ -67,7 +68,20 @@ export type AskLockView = {
   members: ReadonlyMap<string, unknown>;
   devices: ReadonlyMap<string, { sub: string; kind: string; own: boolean; sign_key?: string }>;
   signKeys: ReadonlyMap<string, readonly string[]>;
+  extraDevices?: readonly { device: { id: string; sub: string; kind: string; own: boolean; sign_key?: string }; signKeys: readonly string[] }[];
 };
+
+function askEntriesFor(lock: AskLockView, id: string): { device: { sub: string; kind: string; own: boolean; sign_key?: string }; signKeys: readonly string[] }[] {
+  const out: { device: { sub: string; kind: string; own: boolean; sign_key?: string }; signKeys: readonly string[] }[] = [];
+  const d = lock.devices.get(id);
+  if (d !== undefined) out.push({ device: d, signKeys: lock.signKeys.get(id) ?? [] });
+  if (lock.extraDevices !== undefined) {
+    for (const row of lock.extraDevices) {
+      if (row.device.id === id) out.push(row);
+    }
+  }
+  return out;
+}
 
 function sigShapeOk(sig: unknown): sig is Sig {
   if (sig === null || typeof sig !== "object" || Array.isArray(sig)) return false;
@@ -112,32 +126,52 @@ export function usableBoxKey(pub: string): boolean {
 }
 
 /// Why a standalone per-vault key ask record is invalid for `lock`, or null when valid: exact fixed shape
-/// `{v: 1, ws, vault, device, box, at, sig}` with no extra fields, signed under `TAG.ask` by the device's own
+/// `{v: 1, ws, vault, device, box, to?, at, sig}` with no extra fields, signed under `TAG.ask` by the device's own
 /// lock signing key (`ever`: also accepting historical signing keys of that device).
 export function askOk(lock: AskLockView, raw: unknown, ever = false): string | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return "a key ask is an object";
   const keys = Object.keys(raw);
-  if (keys.length !== ASK_KEYS.size || !keys.every((k) => ASK_KEYS.has(k))) {
-    return "a key ask is {v: 1, ws, vault, device, box, at, sig}";
+  const shapeOk =
+    (keys.length === ASK_KEYS.size && keys.every((k) => ASK_KEYS.has(k)))
+    || (keys.length === ASK_KEYS_WITH_TO.size && keys.every((k) => ASK_KEYS_WITH_TO.has(k)));
+  if (!shapeOk) {
+    return "a key ask is {v: 1, ws, vault, device, box, to?, at, sig}";
   }
   const a = raw as Partial<KeyAsk>;
-  if (a.v !== 1 || a.ws !== lock.ws) return "a key ask is {v: 1, ws, vault, device, box, at, sig} of this workspace";
+  if (a.v !== 1 || a.ws !== lock.ws) return "a key ask is {v: 1, ws, vault, device, box, to?, at, sig} of this workspace";
   if (typeof a.vault !== "string" || !VAULT_ID_RE.test(a.vault)) return "a key ask's vault is v_<ULID>";
   if (typeof a.device !== "string" || !HEX32_RE.test(a.device)) return "a key ask's device is a 32-byte hex id";
   if (typeof a.box !== "string" || !BOX.test(a.box)) return "a key ask's box is an x25519 key";
+  if (a.to !== undefined && (typeof a.to !== "string" || a.to === "" || a.to.length > 200)) return "a key ask's to is invalid";
   if (typeof a.at !== "number" || !Number.isSafeInteger(a.at) || a.at < 0) return "a key ask's at is a whole number";
   if (!sigShapeOk(a.sig)) return "a key ask's sig is invalid";
-  const d = lock.devices.get(a.device);
-  if (d === undefined || d.kind !== "app" || !lock.members.has(d.sub)) {
+  const entries = askEntriesFor(lock, a.device);
+  const appDevs = entries.filter((e) => e.device.kind === "app" && lock.members.has(e.device.sub));
+  if (appDevs.length === 0) {
     return "the key ask's device is not an app device in the lock";
   }
-  if (!ever && !d.own) return "the key ask's device was put in the lock by someone else, not its person";
-  const had = ever ? (lock.signKeys.get(a.device) ?? []) : [];
-  if (d.sign_key !== a.sig.key && !(ever && had.includes(a.sig.key))) {
+  const ownDevs = appDevs.filter((e) => ever || e.device.own);
+  if (ownDevs.length === 0) return "the key ask's device was put in the lock by someone else, not its person";
+  if (!ownDevs.some((e) => e.device.sign_key === a.sig!.key || (ever && e.signKeys.includes(a.sig!.key)))) {
     return "a key ask is signed by its own device's key";
   }
   if (!signedOk(a as KeyAsk, TAG.ask)) return "the key ask's signature is invalid";
   return null;
+}
+
+/// Every member `sub` whose app device on `lock` owns a valid `KeyAsk` (`[]` when invalid).
+export function askOwners(lock: AskLockView, raw: unknown, ever = false): string[] {
+  if (askOk(lock, raw, ever) !== null) return [];
+  const a = raw as KeyAsk;
+  const out: string[] = [];
+  for (const e of askEntriesFor(lock, a.device)) {
+    if (e.device.kind !== "app" || !lock.members.has(e.device.sub)) continue;
+    if (!ever && !e.device.own) continue;
+    if (e.device.sign_key === a.sig.key || (ever && e.signKeys.includes(a.sig.key))) {
+      if (!out.includes(e.device.sub)) out.push(e.device.sub);
+    }
+  }
+  return out;
 }
 
 /// Why a standalone workspace-vault join ask record is invalid for `lock`, or null when valid.
@@ -156,13 +190,15 @@ export function joinAskOk(lock: AskLockView, raw: unknown, ever = false): string
   if (a.state !== "pending" && a.state !== "cancelled") return "a join ask's state is pending or cancelled";
   if (typeof a.at !== "number" || !Number.isSafeInteger(a.at) || a.at < 0) return "a join ask's at is a whole number";
   if (!sigShapeOk(a.sig)) return "a join ask's sig is invalid";
-  const d = lock.devices.get(a.device);
-  if (d === undefined || d.kind !== "app" || d.sub !== a.sub || !lock.members.has(d.sub)) {
+  const entry = askEntriesFor(lock, a.device).find(
+    (e) => e.device.kind === "app" && e.device.sub === a.sub && lock.members.has(e.device.sub),
+  );
+  if (entry === undefined) {
     return "the join ask's device is not an app device of that member in the lock";
   }
-  if (!ever && !d.own) return "the join ask's device was put in the lock by someone else, not its person";
-  const had = ever ? (lock.signKeys.get(a.device) ?? []) : [];
-  if (d.sign_key !== a.sig.key && !(ever && had.includes(a.sig.key))) {
+  if (!ever && !entry.device.own) return "the join ask's device was put in the lock by someone else, not its person";
+  const had = ever ? entry.signKeys : [];
+  if (entry.device.sign_key !== a.sig.key && !(ever && had.includes(a.sig.key))) {
     return "a join ask is signed by its own device's key";
   }
   if (!signedOk(a as JoinAsk, TAG.join)) return "the join ask's signature is invalid";
@@ -189,14 +225,23 @@ export function joinDismissOk(
   if (typeof d.upTo !== "number" || !Number.isSafeInteger(d.upTo) || d.upTo < 0) return "a join dismiss's upTo is a whole number";
   if (typeof d.at !== "number" || !Number.isSafeInteger(d.at) || d.at < 0) return "a join dismiss's at is a whole number";
   if (!sigShapeOk(d.sig)) return "a join dismiss's sig is invalid";
-  let signerSub: string | null = null;
+  let authorized = false;
   for (const dev of lock.devices.values()) {
-    if (dev.kind === "app" && dev.own && dev.sign_key === d.sig.key) {
-      signerSub = dev.sub;
+    if (dev.kind === "app" && dev.own && dev.sign_key === d.sig.key && lock.members.has(dev.sub) && vault.members.includes(dev.sub) && isAdmin(dev.sub)) {
+      authorized = true;
       break;
     }
   }
-  if (signerSub === null || !vault.members.includes(signerSub) || !isAdmin(signerSub)) {
+  if (!authorized && lock.extraDevices !== undefined) {
+    for (const row of lock.extraDevices) {
+      const dev = row.device;
+      if (dev.kind === "app" && dev.own && dev.sign_key === d.sig.key && lock.members.has(dev.sub) && vault.members.includes(dev.sub) && isAdmin(dev.sub)) {
+        authorized = true;
+        break;
+      }
+    }
+  }
+  if (!authorized) {
     return "only a managing admin of this workspace vault may dismiss join requests";
   }
   if (!signedOk(d as JoinDismiss, TAG.joinDismiss)) return "the join dismiss's signature is invalid";
@@ -204,7 +249,7 @@ export function joinDismissOk(
 }
 export type Vault = {
   v: 1; ws: string; id: string; seq: number; owner: string; name: string; members: string[]; epoch: number;
-  keys: { cert: BoxCert; wrapped: string }[]; recovery?: string; at: number; sig: Sig;
+  keys: { cert: BoxCert; wrapped: string }[]; recovery?: string; recoveryPub?: string; recoveryEpoch?: number; at: number; sig: Sig;
   /// Absent or personal: personal vault; `workspace`: shared workspace vault managed by workspace owners/admins.
   scope?: "workspace";
   /// The longest grant its items are given for, where an item's listing says none (absent: any).
@@ -441,6 +486,54 @@ export function decrypt(key: Uint8Array, ct: string, context: string): Uint8Arra
 export function recoveryPair(entropy: Uint8Array): { pub: string; priv: Uint8Array } {
   const priv = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery/1"), 32);
   return { pub: boxPublic(priv), priv };
+}
+
+export const PERSON_RECOVERY_PUB_TAG = "stillfail-person-recovery-pub/1";
+export const PERSON_RECOVERY_SUCCEED_TAG = "stillfail-person-succeed/1";
+
+/// Per-workspace recovery tag (`t`, 64-hex) stored on `person:<sub>`. Omits the literal workspace id from personal-lock
+/// entries; Cloud (which already knows `(sub, ws)` membership) can still link `t` to a workspace.
+export function recoveryWsTag(sub: string, ws: string): string {
+  return hex(sha256(utf8(`stillfail-person-recovery-ws/1:${sub}:${ws}`)));
+}
+
+/// The Ed25519 signing key pair derived from the 24 recovery words' entropy (attests `recovery_pub` and
+/// `recovery_succeeds` on `person:<sub>` for per-workspace post-replace recovery without trusting Cloud).
+export function recoverySignPair(entropy: Uint8Array): { pub: string; seed: Uint8Array } {
+  const seed = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery-sign/1"), 32);
+  return { pub: `ed25519:${hex(ed25519.getPublicKey(seed))}`, seed };
+}
+
+/// Signs `recovery_pub` on `person:<sub>` (`seq >= 1`) binding `(sub, wsTag, genesis, pub)` to the 24-word private key.
+export function signPersonRecoveryPub(seed: Uint8Array, sub: string, wsTag: string, genesis: string): string {
+  const pub = `ed25519:${hex(ed25519.getPublicKey(seed))}`;
+  const digest = sha256(utf8(canonical({ v: 1, sub, t: wsTag, genesis, pub })));
+  return hex(ed25519.sign(concat(utf8(`${PERSON_RECOVERY_PUB_TAG}\0`), digest), seed));
+}
+
+/// Signs `recovery_succeeds` on `person:<sub>` (`seq >= 1`) proving `newRoot` supersedes `prevRoot` under `(sub, wsTag)`.
+export function signPersonSucceed(seed: Uint8Array, sub: string, wsTag: string, prevRoot: string, newRoot: string): string {
+  const digest = sha256(utf8(canonical({ v: 1, sub, t: wsTag, root: prevRoot, genesis: newRoot })));
+  return hex(ed25519.sign(concat(utf8(`${PERSON_RECOVERY_SUCCEED_TAG}\0`), digest), seed));
+}
+
+/// Deterministic replacement DEK for post-replace 24-word re-anchoring: binds both the 24-word entropy (unknown to
+/// compromised old devices) and the previous epoch's DEK so concurrent recoveries on partitioned stations from the
+/// same epoch derive the exact same `nextEpoch` key and never orphan items across tie-breaks.
+export function recoveryNextKey(
+  entropy: Uint8Array,
+  oldKey: Uint8Array,
+  ws: string,
+  vault: string,
+  nextEpoch: number,
+): Uint8Array {
+  return hkdf(
+    sha256,
+    concat(entropy, oldKey),
+    new Uint8Array(0),
+    utf8(`stillfail-vault-recover-key/1\0${ws}\0${vault}\0${nextEpoch}`),
+    32,
+  );
 }
 
 /// 32 bytes as BIP-39's 24 English words (the last carries 8 bits of their sha256).

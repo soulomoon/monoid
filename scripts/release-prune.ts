@@ -31,6 +31,8 @@ export const FEEDS = [
   "desktop/stillfail-mac.yml", "desktop/stillfail.yml", "android/latest.json", "android/mbui/latest.json", "mac/mbui/latest.json",
   "mac/latest.json", "mac/beta/latest.json", "win/mbui/latest.json", "win/latest.json", "win/beta/latest.json",
   "linux/mbui/latest.json", "linux-arm64/mbui/latest.json", "station.json", "station-beta.json",
+  // (Windows on ARM64's: its installers beside x64's, desktop/…-arm64-win.exe and win/stillfail-mbui-…-arm64-win.exe)
+  "win-arm64/latest.json", "win-arm64/beta/latest.json", "win-arm64/mbui/latest.json",
 ];
 /** An installer: its name before and after the version, and the version; then what goes with it (.blockmap, .sig, its
  * raw form, a delta to it) when it is one. */
@@ -60,7 +62,7 @@ const SYMBOLS_SECONDS = 30 * 24 * 3600;
 /** The station's readers and opt-in Pion station main built, copied into the prebuilt store (scripts/native.ts store-sync), and how long they
  * stay after they were put: a stable release of up to a few days before fetches its own. One main still builds with is
  * copied again by its next run. The store's other parts (prebuilt by hand or shell libraries: shell, shell-apple-station, engine, ghostty-vt…) never go. */
-const READER_NATIVE = /^natives\/(?:(?:pion-)?reader|station-pion)-(darwin-arm64|linux-x64|linux-arm64|win32-x64)-[0-9a-f]{24}\.tar\.gz$/;
+const READER_NATIVE = /^natives\/(?:(?:pion-)?reader|station-pion)-(darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64)-[0-9a-f]{24}\.tar\.gz$/;
 const READER_NATIVE_SECONDS = 14 * 24 * 3600;
 /** The station's archives under their own names, and their deltas (scripts/release-deltas.ts). */
 const STATION_ARCHIVE = /^station\/archive\/(stable|beta)\/(\d+)-([0-9a-f]{64})-([a-z0-9-]+?)(\.tar\.gz|\.zip|\.from-\d+-[0-9a-f]{16}\.delta)$/;

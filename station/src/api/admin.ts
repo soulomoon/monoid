@@ -10,7 +10,6 @@ import { type ScreenHub, ScreenRefused } from "../screens/hub.ts";
 import { USER_TAB_ID } from "../screens/source.ts";
 import type { SimDebug } from "../screens/sim-debug.ts";
 import type { Readers } from "../read/pool.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import type { PackedProgram } from "../sessions/packed-mb.ts";
 import { HttpError } from "../read/views.ts";
 import { toEntry } from "../store/rows.ts";
@@ -34,6 +33,7 @@ import { routes as contextSettings } from "./routes/context.ts";
 import { routes as presetRoutes } from "./routes/presets.ts";
 import { routes as presetProjectRoutes } from "./routes/preset-projects.ts";
 import { routes as progressRoutes } from "./routes/progress.ts";
+import { routes as workspaceSettingsRoutes } from "./routes/workspace-settings.ts";
 import { routes as starRoutes } from "./routes/stars.ts";
 import { routes as boardRoutes } from "./routes/board.ts";
 import { routes as diagnosticsSettings } from "./routes/diagnostics.ts";
@@ -97,9 +97,7 @@ export type Tools = {
   agents?: AgentsParts;
   /// The part whose own kind of options card `card` is (parts.ts `cardChoice`): who may choose on it, and what then.
   cardChoice?(card: unknown): CardChoice | undefined;
-  /// Live `config.json` `readers` snapshot getter for `--builder packed` reads.
-  readerConfig?: () => ReaderSelectConfig;
-  /// Station-scoped `--builder packed` program bound to this station's `ReaderConfig`.
+  /// Station-scoped `--builder packed` program.
   packed?: PackedProgram;
 };
 
@@ -112,8 +110,6 @@ export type AdminDeps = {
   /// config.json, the data directory and where the station stands with its control plane, for the platform's routes
   /// (the drive, the device tools, the workspaces); the agents' when not given (tests).
   config?: ConfigFile;
-  /// Live `config.json` `readers` snapshot getter.
-  readerConfig?: () => ReaderSelectConfig;
   /// Station-scoped `--builder packed` program.
   packed?: PackedProgram;
   data?: string;
@@ -183,12 +179,11 @@ export class Admin {
         return agentsNow();
       },
       cardChoice: (card) => deps.parts?.cardChoiceOf(card),
-      readerConfig: deps.readerConfig,
       packed: deps.packed,
     };
     this.tools = tools;
     this.routes = [...chats(tools), ...projectRoutes(tools, cloud), ...usage(tools), ...sessions(tools), ...events(tools), ...marks(tools), ...hub(tools),
-      ...(config ? networkSettings({ config, changed: () => deps.events?.overviewChanged(), ...(data !== undefined ? { restart: pageRestart(data, deps.restartFront) } : {}) }) : []),
+      ...(config ? networkSettings({ config, ...(cloud ? { cloud } : {}), changed: () => deps.events?.overviewChanged(), ...(data !== undefined ? { restart: pageRestart(data, deps.restartFront) } : {}) }) : []),
       ...(config ? deviceTools({ config, changed: () => deps.events?.overviewChanged() }) : []),
       ...(cloud && data !== undefined ? workspaces({ cloud, data, changed: () => deps.events?.overviewChanged() }) : []),
       ...(config && data !== undefined
@@ -295,6 +290,17 @@ export class Admin {
       denied.headers[BUILD_HEADER] = stationBuild();
       return runtimeCompatible(r, denied);
     }
+    // A write with a key is done once, however often it is asked; the key is isolated by viewer, workspace, method, and path.
+    const key = Object.entries(r.headers).find(([k]) => k.toLowerCase() === ONCE_KEY)?.[1];
+    // (not a read that sends what the client holds, or several reads in one: a retry reads again, and an answer as it
+    // comes is never held whole to be kept)
+    const keyed = key !== undefined && key !== "" && key.length <= 200 && r.method !== "GET" && r.method !== "HEAD" && !READS.test(r.path);
+    const messageSend = r.method === "POST" && SEND_PATH.test(r.path);
+    if (keyed && messageSend) {
+      // The mesh can reach this process before the hub has read the predecessor's kept sends.
+      const takenUp = this.tools.agents?.takenUp;
+      if (takenUp !== undefined) await takenUp;
+    }
     // Check workspace ownership BEFORE idempotency replay so another workspace can never replay a handed-over KeptSend.
     const hidden = this.deps.store ? elsewhere(this.deps.store, r.path, r.viewer) : null;
     if (hidden !== null) {
@@ -304,13 +310,8 @@ export class Admin {
       denied.headers[BUILD_HEADER] = stationBuild();
       return runtimeCompatible(r, denied);
     }
-    // A write with a key is done once, however often it is asked; the key is isolated by viewer, workspace, method, and path.
-    const key = Object.entries(r.headers).find(([k]) => k.toLowerCase() === ONCE_KEY)?.[1];
-    // (not a read that sends what the client holds, or several reads in one: a retry reads again, and an answer as it
-    // comes is never held whole to be kept)
-    const keyed = key !== undefined && key !== "" && key.length <= 200 && r.method !== "GET" && r.method !== "HEAD" && !READS.test(r.path);
     const slotKey = `${r.viewer.email}\0${r.viewer.workspace ?? ""}\0${r.method}\0${r.path}\0${key}`;
-    const legacySendKey = r.method === "POST" && SEND_PATH.test(r.path) ? `${r.viewer.email}\0\0POST\0${r.path}\0${key}` : null;
+    const legacySendKey = messageSend ? `${r.viewer.email}\0\0POST\0${r.path}\0${key}` : null;
     const projectRenameBodyHash =
       r.method === "POST" && /^\/projects\/(rename|merge)$/.test(r.path)
         ? createHash("sha256").update(r.body).digest("hex")
@@ -357,6 +358,35 @@ export class Admin {
     return out;
   }
 
+  /// All settled 2xx keyed message writes kept in memory for local daemon handover (`handover.json`),
+  /// keeping each thread's local numeric id unchanged so retries after a Node <-> Pion cutover never double-commit.
+  keptSendsAll(): KeptSend[] {
+    const out: KeptSend[] = [];
+    const now = (this.deps.clock ?? liveClock).currentTimeMillisUnsafe();
+    for (const [k, slot] of this.slots) {
+      if (slot.at === null || now - slot.at >= ONCE_KEEP_MS) continue;
+      const parts = k.split("\0");
+      const [viewer, ws, method, path, key] = parts.length >= 5 ? parts : [parts[0], "", "POST", parts[1], parts[2]];
+      if (method !== "POST") continue;
+      const threadStr = path === undefined ? undefined : SEND_PATH.exec(path)?.[1];
+      const threadId = threadStr === undefined ? NaN : Number(decodeURIComponent(threadStr));
+      if (!Number.isInteger(threadId) || threadId <= 0 || key === undefined) continue;
+      const kept = this.#settled.get(slot);
+      if (kept === undefined || kept.status < 200 || kept.status >= 300) continue;
+      out.push({
+        viewer: viewer!,
+        thread: threadId,
+        key,
+        at: slot.at,
+        status: kept.status,
+        headers: kept.headers,
+        body: kept.body.toString("base64"),
+        ...(ws ? { workspace: ws } : {}),
+      });
+    }
+    return out;
+  }
+
   /// What another station kept of the messages of a chat it handed here (`keptSends` there), kept here as if written
   /// here, for the rest of their time: over a refusal kept meanwhile (the chat was not shown here yet), never over a
   /// write of this station's own.
@@ -375,7 +405,7 @@ export class Admin {
   /// Each kept slot's answer, as it settled (a slot's promise cannot be looked into).
   readonly #settled = new WeakMap<Slot, Kept>();
 
-  /// A person's message the MoonBit program writes (mesh/served.ts `say`): as `once` keeps a keyed write's answer,
+  /// A person's message the reader writes (mesh/served.ts `say`): as `once` keeps a keyed write's answer,
   /// asked before it is written (`kept`: the first one's answer, given again), with the timestamp it is written at
   /// (the hub's, one clock for every message) and what to settle the key with once answered; refused as POST
   /// /threads/:id/messages refuses (routes/hub.ts: the station starting, or moving away from the asker's workspace).
@@ -384,12 +414,14 @@ export class Admin {
     const agents = typeof this.deps.agents === "function" ? this.deps.agents() : this.deps.agents;
     const store = this.deps.store ?? agents?.hub.store;
     if (store === undefined || agents === undefined) return refused(503, "station starting");
+    const keyed = key !== null && key !== "" && key.length <= 200;
+    if (keyed) await agents.takenUp;
     if (viewer.workspace !== null && agents.hub.quietIn(viewer.workspace)) return refused(503, tr(lang, "station.retire.moving"));
     // (a chat handed to another station: answered where it went, as POST /threads/:id/messages answers it, never written here)
     const thread = SEND_PATH.exec(path)?.[1];
     const moved = thread === undefined || !/^\d+$/.test(decodeURIComponent(thread)) ? null : movedAnswer(store, Number(decodeURIComponent(thread)), lang);
     if (moved !== null) return { refused: moved as Kept };
-    if (key === null || key === "" || key.length > 200) return { ts: agents.hub.nextTs(), settle: () => {} };
+    if (!keyed) return { ts: agents.hub.nextTs(), settle: () => {} };
     const legacySendKey = `${viewer.email}\0\0POST\0${path}\0${key}`;
     const slotKey = this.slots.has(legacySendKey) ? legacySendKey : `${viewer.email}\0${viewer.workspace ?? ""}\0POST\0${path}\0${key}`;
     const now = (this.deps.clock ?? liveClock).currentTimeMillisUnsafe();
@@ -421,7 +453,7 @@ export class Admin {
     };
   }
 
-  /// A person's message the MoonBit program wrote (`row`, as the entries table has it): told the store's followers
+  /// A person's message the reader wrote (`row`, as the entries table has it): told the store's followers
   /// as the store's own write is told, and delivered to the chat's sessions as `say` delivers it (sessions/lifecycle.ts).
   saidElsewhere(thread: number, n: number, text: string, row: Record<string, unknown>) {
     const agents = typeof this.deps.agents === "function" ? this.deps.agents() : this.deps.agents;
@@ -615,6 +647,8 @@ export function agentsRoutes(agents: AgentsParts, deps: { store?: Store; events?
           place: () => agents.place(),
           entry: (kind) => agents.connectKinds?.get(kind)?.entry,
           heldBy: agents.heldBy,
+          busy: (id) => agents.workspaceConnects?.busy(id) ?? false,
+          claimedElsewhere: (ws, id) => agents.workspaceConnects?.claimedElsewhere(ws, id) ?? null,
           reconnect: async (kind, id) => void (await agents.connectKinds?.get(kind)?.reconnect(id)),
         })
       : []),
@@ -624,6 +658,7 @@ export function agentsRoutes(agents: AgentsParts, deps: { store?: Store; events?
     ...(agents.hub ? presetRoutes({ presets: agents.hub.presets, reposDir: () => agents.hub.reposDir(), index: agents.hub.repoIndex, clones: agents.hub.clones, changed: () => deps.events?.presetsChanged() }) : []),
     ...(agents.hub ? starRoutes({ kept: agents.hub.store, told: (ws, sub) => deps.events?.tell("stars", { workspace: ws }, `stars\0${ws}\0${sub}`, { workspace: ws, subs: [sub] }) }) : []),
     ...(agents.hub ? progressRoutes({ kept: agents.hub.store, told: (ws, sub) => deps.events?.tell("progress", { workspace: ws }, `progress\0${ws}\0${sub}`, { workspace: ws, subs: [sub] }) }) : []),
+    ...(agents.hub ? workspaceSettingsRoutes({ kept: agents.hub.store, told: (ws) => deps.events?.tell("workspaceSettings", { workspace: ws }, `workspaceSettings\0${ws}`, { workspace: ws }) }) : []),
     ...(agents.hub
       ? presetProjectRoutes({
           kept: agents.hub.store,

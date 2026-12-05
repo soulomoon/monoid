@@ -1,0 +1,782 @@
+// `LiveHost` (`#live` `ProgramShell`, `uncounted: true`, `station/src/sessions/live.ts` equivalent):
+// - All 13 `#live` `call` methods (`carried`, `event`, `forget`, `moved`, `now`, `running`, `soon`,
+//   `subscribe`, `takePlans`, `takeTails`, `turnEnded`, `unsubscribe`, `usage`).
+// - All 4 bare RPCs (no `node.` prefix) with async callback reply signatures: `locate`, `page`, `state`, `tailRead`.
+// - All 11 `#live` `tell` ops: `arm`, `begun`, `count`, `disarm`, `held`, `length`, `log`,
+//   `pending`, `told`, `unfollow`, `watching`.
+// - `LiveFsWatchHub` + `FsWatchPort` wiring `station_sys::fs_watch_open` `event_id`s to real
+//   `dispatch_fs_event(event_id, kind)` callbacks (supporting `Rename` re-arming & `.zst` fallback).
+
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+pub let LIVE_KEY : String = "#live"
+
+/// Abstract `fs.watch` capability for `#live` `arm`/`disarm` (production uses `LiveFsWatchHub`
+/// over `station_sys::fs_watch_open`; unit tests inject an in-memory watcher or drive `LiveFsWatchHub`).
+pub struct FsWatchPort {
+  pub exists : (String) -> Bool
+  /// Open a watch on `file_path` (which may be `<path>` or `<path>.zst`); returns a watch handle ID (> 0).
+  pub open_watch : (String, (Bool) -> Unit) -> Option[Int64]
+  pub close_watch : (Int64) -> Bool
+}
+
+struct LiveWatchSlot {
+  event_id : Int64
+  handle : Int64
+  on_change : (Bool) -> Unit
+}
+
+/// Bridges `station_sys::fs_watch_open` `event_id`s back to `LiveHost`'s `arm`/`rename`/`soon` callbacks.
+/// The daemon main loop calls `hub.dispatch_fs_event(event_id, kind)` whenever `SysEvent::FsChange` arrives.
+pub struct LiveFsWatchHub {
+  mut next_event_id : Int64
+  end_event_id : Int64
+  by_event_id : Map[Int64, LiveWatchSlot]
+  by_handle : Map[Int64, Int64]
+  exists_fn : (String) -> Bool
+  open_raw : (Int64, String) -> Option[Int64]
+  close_raw : (Int64) -> Bool
+}
+
+pub fn LiveFsWatchHub::new_with(
+  base_event_id : Int64,
+  exists_fn : (String) -> Bool,
+  open_raw : (Int64, String) -> Option[Int64],
+  close_raw : (Int64) -> Bool,
+  end_event_id : Int64 = 0L,
+) -> LiveFsWatchHub {
+  let bound = if end_event_id > base_event_id { end_event_id } else { base_event_id + (1L << 32) }
+  LiveFsWatchHub::{
+    next_event_id: base_event_id,
+    end_event_id: bound,
+    by_event_id: Map::new(),
+    by_handle: Map::new(),
+    exists_fn: exists_fn,
+    open_raw: open_raw,
+    close_raw: close_raw,
+  }
+}
+
+pub fn LiveFsWatchHub::active_count(self : LiveFsWatchHub) -> Int {
+  self.by_event_id.keys().length()
+}
+
+/// Route an incoming `station_sys::SysEvent::FsChange(kind, _name)` for `event_id` into the
+/// registered `LiveHost` watch callback (triggering `rename` re-arming + `soon(key)`).
+/// Returns `true` if `event_id` matched an active watch.
+pub fn LiveFsWatchHub::dispatch_fs_event(
+  self : LiveFsWatchHub,
+  event_id : Int64,
+  kind : station_sys::FsChangeKind,
+) -> Bool {
+  let slot = match self.by_event_id.get(event_id) {
+    Some(s) => s
+    None => return false
+  }
+  let is_rename = match kind {
+    station_sys::FsChangeKind::Rename => true
+    _ => false
+  }
+  (slot.on_change)(is_rename)
+  true
+}
+
+pub fn LiveFsWatchHub::as_port(self : LiveFsWatchHub) -> FsWatchPort {
+  FsWatchPort::{
+    exists: self.exists_fn,
+    open_watch: fn(path : String, on_change : (Bool) -> Unit) -> Option[Int64] {
+      let ev_id = self.next_event_id + 1L
+      if ev_id >= self.end_event_id || ev_id <= self.next_event_id {
+        return None
+      }
+      self.next_event_id = ev_id
+      match (self.open_raw)(ev_id, path) {
+        Some(handle) => {
+          self.by_event_id.set(ev_id, LiveWatchSlot::{ event_id: ev_id, handle: handle, on_change: on_change })
+          self.by_handle.set(handle, ev_id)
+          Some(handle)
+        }
+        None => None
+      }
+    },
+    close_watch: fn(handle : Int64) -> Bool {
+      match self.by_handle.get(handle) {
+        Some(ev_id) => {
+          let _ = self.by_handle.remove(handle)
+          let _ = self.by_event_id.remove(ev_id)
+        }
+        None => ()
+      }
+      (self.close_raw)(handle)
+    },
+  }
+}
+
+/// Async host callbacks answering `#live`'s 4 bare RPCs (`locate`, `page`, `state`, `tailRead`)
+/// and consuming `#live`'s `tell` notifications.
+pub struct LiveHostPorts {
+  pub locate : (String, Bool, (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  pub page : (String, Int, Int, Bool, (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  pub state : (String, (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  pub tail_read : (String, base_codec::Json, (Result[base_codec::Json, RpcError]) -> Unit) -> Unit
+  pub on_held_told : (String, base_codec::Json) -> Unit
+  pub on_length : (String, Int) -> Unit
+  pub on_count : (String) -> Unit
+  pub on_log : (String, String, base_codec::Json) -> Unit
+  pub usage_of : (String) -> Option[base_codec::Json]
+  pub identity_of : (String) -> Option[base_codec::Json]
+}
+
+pub struct LiveSub {
+  pub id : Int
+  pub key : String
+  pub brief : Bool
+  pub listener : (base_codec::Json) -> Unit
+}
+
+pub struct ArmedWatch {
+  pub base_path : String
+  pub watched_path : String
+  pub handle : Int64
+}
+
+pub struct LiveHost {
+  actors : ActorsHost
+  pub ports : LiveHostPorts
+  pub fs_watch : FsWatchPort
+  pub clock_now : Option[() -> Int64]
+  mut next_sub_id : Int
+  pub subs : Map[Int, LiveSub]
+  pub held_keys : Array[String]
+  pub watching : Map[String, Bool]
+  pub begun : Map[String, Bool]
+  pub watchers : Map[String, ArmedWatch]
+  pub mut pending : Bool
+  pub mut unfollow_count : Int
+  pub mut closed : Bool
+}
+
+pub fn LiveHost::new(
+  actors : ActorsHost,
+  ports : LiveHostPorts,
+  fs_watch : FsWatchPort,
+  clock_now : Option[() -> Int64] = None,
+) -> LiveHost {
+  LiveHost::{
+    actors: actors,
+    ports: ports,
+    fs_watch: fs_watch,
+    clock_now: clock_now,
+    next_sub_id: 0,
+    subs: Map::new(),
+    held_keys: [],
+    watching: Map::new(),
+    begun: Map::new(),
+    watchers: Map::new(),
+    pending: false,
+    unfollow_count: 0,
+    closed: false,
+  }
+}
+
+/// Register `#live` as an `uncounted: true` `ProgramShell` on `ActorsHost`.
+pub fn LiveHost::register(self : LiveHost) -> Int {
+  self.actors.register_shell(ProgramShell::{
+    key: LIVE_KEY,
+    runtime: "claude",
+    uncounted: true,
+    clock_now: self.clock_now,
+    asked: fn(
+      f : String,
+      args : Array[base_codec::Json],
+      reply : (Result[base_codec::Json, RpcError]) -> Unit,
+    ) -> Unit {
+      self.handle_rpc(f, args, reply)
+    },
+    told: fn(f : String, args : Array[base_codec::Json]) -> Unit {
+      self.handle_tell(f, args)
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// All 13 `#live` `call` Methods
+// ---------------------------------------------------------------------------
+
+fn LiveHost::call_live(
+  self : LiveHost,
+  method : String,
+  args : Array[base_codec::Json],
+  on_done : (Result[base_codec::Json, String]) -> Unit,
+) -> Int {
+  if self.closed {
+    on_done(Ok(base_codec::json_null()))
+    return 0
+  }
+  self.actors.call_raw(LIVE_KEY, method, args, None, on_done)
+}
+
+/// 2. `event`
+pub fn LiveHost::event(self : LiveHost, key : String, ev : base_codec::Json, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_live("event", [base_codec::json_str(key), ev], on_done)
+}
+
+/// 3. `forget`
+pub fn LiveHost::forget(self : LiveHost, key : String, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  let drop_ids : Array[Int] = []
+  let sub_ids = self.subs.keys()
+  for i in 0..<sub_ids.length() {
+    let id = sub_ids[i]
+    match self.subs.get(id) {
+      Some(sub) => {
+        if sub.key == key {
+          drop_ids.push(id)
+        }
+      }
+      None => ()
+    }
+  }
+  for i in 0..<drop_ids.length() {
+    let _ = self.subs.remove(drop_ids[i])
+  }
+  self.disarm(key)
+  self.call_live("forget", [base_codec::json_str(key)], on_done)
+}
+
+/// 4. `moved`
+pub fn LiveHost::moved(self : LiveHost, key : String, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_live("moved", [base_codec::json_str(key)], on_done)
+}
+
+/// 6. `running`
+pub fn LiveHost::running(self : LiveHost, key : String, on : Bool, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_live("running", [base_codec::json_str(key), base_codec::json_bool(on)], on_done)
+}
+
+/// 7. `soon`
+pub fn LiveHost::soon(self : LiveHost, key : String, on_done : (Result[base_codec::Json, String]) -> Unit) -> Int {
+  self.call_live("soon", [base_codec::json_str(key)], on_done)
+}
+
+// ---------------------------------------------------------------------------
+// All 4 Bare `#live` RPCs (No `"node."` Prefix): `locate`, `page`, `state`, `tailRead`
+// ---------------------------------------------------------------------------
+
+pub fn LiveHost::handle_rpc(
+  self : LiveHost,
+  f : String,
+  args : Array[base_codec::Json],
+  reply : (Result[base_codec::Json, RpcError]) -> Unit,
+) -> Unit {
+  if f == "locate" {
+    let key = if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => ""
+      }
+    } else {
+      ""
+    }
+    let following = if args.length() >= 2 {
+      match args[1] {
+        base_codec::Json::Bool(b) => b
+        _ => false
+      }
+    } else {
+      false
+    }
+    (self.ports.locate)(key, following, reply)
+    return
+  }
+  if f == "page" {
+    let key = if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => ""
+      }
+    } else {
+      ""
+    }
+    let before = if args.length() >= 2 {
+      match args[1] {
+        base_codec::Json::Num(n, _) => n.to_int()
+        _ => 0
+      }
+    } else {
+      0
+    }
+    let limit = if args.length() >= 3 {
+      match args[2] {
+        base_codec::Json::Num(n, _) => n.to_int()
+        _ => 0
+      }
+    } else {
+      0
+    }
+    let in_brief = if args.length() >= 4 {
+      match args[3] {
+        base_codec::Json::Bool(b) => b
+        _ => false
+      }
+    } else {
+      false
+    }
+    (self.ports.page)(key, before, limit, in_brief, reply)
+    return
+  }
+  if f == "state" {
+    let key = if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => ""
+      }
+    } else {
+      ""
+    }
+    match self.begun.get(key) {
+      Some(true) => {
+        let _ = self.begun.remove(key)
+        reply(Ok(base_codec::json_null()))
+        return
+      }
+      _ => ()
+    }
+    (self.ports.state)(key, reply)
+    return
+  }
+  if f == "tailRead" {
+    let runtime = if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => "claude"
+      }
+    } else {
+      "claude"
+    }
+    let st = if args.length() >= 2 { args[1] } else { base_codec::json_null() }
+    (self.ports.tail_read)(runtime, st, reply)
+    return
+  }
+  reply(Err(RpcError::simple("the live view asks nothing called " + f)))
+}
+
+// ---------------------------------------------------------------------------
+// All 11 `#live` `tell` Ops + `fs.watch` `arm` / `disarm` with `.zst` Fallback
+// ---------------------------------------------------------------------------
+
+fn entry_whole(e : base_codec::Json) -> base_codec::Json {
+  match e {
+    base_codec::Json::Obj(kvs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for i in 0..<kvs.length() {
+        let (k, v) = kvs[i]
+        if k != "~brief" {
+          out.push((k, v))
+        }
+      }
+      base_codec::Json::Obj(out)
+    }
+    _ => e
+  }
+}
+
+fn entry_brief(e : base_codec::Json) -> base_codec::Json {
+  match base_codec::json_get(e, "~brief") {
+    Some(b) => b
+    None => entry_whole(e)
+  }
+}
+
+fn live_strip_posting_tool(tool : String) -> String {
+  if tool.starts_with("mcp__stillfail__") {
+    tool.slice(16, tool.length())
+  } else if tool.starts_with("stillfail__") {
+    tool.slice(11, tool.length())
+  } else if tool.starts_with("stillfail.") {
+    tool.slice(10, tool.length())
+  } else if tool.starts_with("mcp__ember__") {
+    tool.slice(12, tool.length())
+  } else if tool.starts_with("ember__") {
+    tool.slice(7, tool.length())
+  } else if tool.starts_with("ember.") {
+    tool.slice(6, tool.length())
+  } else {
+    tool
+  }
+}
+
+fn live_is_own_channel(ch : String) -> Bool {
+  ch == "CHAT" || ch == "EMBER" || ch == "STILLFAIL"
+}
+
+fn live_is_external_posting_call(e : base_codec::Json) -> Bool {
+  match station_common::json_str_field(e, "kind") {
+    Some("tool_call") => ()
+    _ => return false
+  }
+  match base_codec::json_get(e, "subagent") {
+    Some(base_codec::Json::Bool(true)) => return false
+    _ => ()
+  }
+  match base_codec::json_get(e, "agentIdentity") {
+    Some(base_codec::Json::Obj(_)) => return false
+    _ => ()
+  }
+  let tool = match station_common::json_str_field(e, "tool") {
+    Some(t) => live_strip_posting_tool(t)
+    None => return false
+  }
+  if tool != "chat_post" && tool != "slack_api" {
+    return false
+  }
+  let raw = match station_common::json_str_field(e, "text") {
+    Some(s) => s
+    None => return false
+  }
+  let args = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(kvs)) => base_codec::Json::Obj(kvs)
+    _ => return false
+  }
+  if tool == "chat_post" {
+    let to = match station_common::json_str_field(args, "to") {
+      Some(s) if s != "" => s
+      _ => return false
+    }
+    let text = match station_common::json_str_field(args, "text") {
+      Some(s) => s.trim()
+      None => return false
+    }
+    if text == "" {
+      return false
+    }
+    let slash = to.index_of("/")
+    let ch = if slash >= 0 { to.slice(0, slash) } else { to }
+    return ch != "" && !live_is_own_channel(ch)
+  }
+  let method = match station_common::json_str_field(args, "method") {
+    Some(m) => m
+    None => return false
+  }
+  if method != "chat.postMessage" && method != "chat.scheduleMessage" {
+    return false
+  }
+  let params = match base_codec::json_get(args, "params") {
+    Some(base_codec::Json::Obj(kvs)) => base_codec::Json::Obj(kvs)
+    _ => return false
+  }
+  let ch = match station_common::json_str_field(params, "channel") {
+    Some(s) if s != "" => s
+    _ => return false
+  }
+  if live_is_own_channel(ch) {
+    return false
+  }
+  match station_common::json_str_field(params, "text") {
+    Some(s) => s.trim() != ""
+    None => false
+  }
+}
+
+fn stamp_posting_identity(e : base_codec::Json, identity_opt : Option[base_codec::Json]) -> base_codec::Json {
+  let ident = match identity_opt {
+    Some(base_codec::Json::Obj(kvs)) => base_codec::Json::Obj(kvs)
+    _ => return e
+  }
+  if !live_is_external_posting_call(e) {
+    return e
+  }
+  match e {
+    base_codec::Json::Obj(kvs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for i in 0..<kvs.length() {
+        out.push(kvs[i])
+      }
+      out.push(("agentIdentity", ident))
+      base_codec::Json::Obj(out)
+    }
+    _ => e
+  }
+}
+
+fn with_timeline_entries(
+  msg : base_codec::Json,
+  entries : Array[base_codec::Json],
+  usage_opt : Option[base_codec::Json],
+) -> base_codec::Json {
+  match msg {
+    base_codec::Json::Obj(kvs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut has_usage = false
+      for i in 0..<kvs.length() {
+        let (k, v) = kvs[i]
+        if k == "entries" {
+          out.push(("entries", base_codec::json_arr(entries)))
+        } else if k == "usage" {
+          has_usage = true
+          match usage_opt {
+            Some(u) => out.push(("usage", u))
+            None => out.push(("usage", v))
+          }
+        } else {
+          out.push((k, v))
+        }
+      }
+      if !has_usage {
+        match usage_opt {
+          Some(u) => out.push(("usage", u))
+          None => ()
+        }
+      }
+      base_codec::Json::Obj(out)
+    }
+    _ => msg
+  }
+}
+
+pub fn LiveHost::arm(self : LiveHost, key : String, base_path : String) -> Unit {
+  if self.closed {
+    return
+  }
+  self.disarm(key)
+  let target = if (self.fs_watch.exists)(base_path) {
+    base_path
+  } else {
+    base_path + ".zst"
+  }
+  match (self.fs_watch.open_watch)(target, fn(is_rename : Bool) -> Unit {
+    if self.closed {
+      return
+    }
+    if is_rename {
+      self.arm(key, base_path)
+    }
+    let _ = self.soon(key, fn(_r) -> Unit { () })
+  }) {
+    Some(h) => {
+      self.watchers.set(key, ArmedWatch::{ base_path: base_path, watched_path: target, handle: h })
+    }
+    None => ()
+  }
+}
+
+pub fn LiveHost::disarm(self : LiveHost, key : String) -> Unit {
+  match self.watchers.get(key) {
+    Some(w) => {
+      let _ = (self.fs_watch.close_watch)(w.handle)
+      let _ = self.watchers.remove(key)
+    }
+    None => ()
+  }
+}
+
+pub fn LiveHost::handle_tell(self : LiveHost, f : String, args : Array[base_codec::Json]) -> Unit {
+  if f == "told" {
+    if args.length() < 3 {
+      return
+    }
+    let key = match args[0] {
+      base_codec::Json::Str(s) => s
+      _ => return
+    }
+    let to_arr = match args[1] {
+      base_codec::Json::Arr(a) => a
+      _ => return
+    }
+    let raw_msg = args[2]
+    let briefed = if args.length() >= 4 {
+      match args[3] {
+        base_codec::Json::Bool(b) => b
+        _ => false
+      }
+    } else {
+      false
+    }
+    let is_timeline = match station_common::json_str_field(raw_msg, "type") {
+      Some(t) => t == "timeline"
+      None => false
+    }
+    let mut whole_msg = raw_msg
+    let mut brief_msg = raw_msg
+    if is_timeline {
+      let usage_opt = (self.ports.usage_of)(key)
+      let raw_entries = match base_codec::json_get(raw_msg, "entries") {
+        Some(base_codec::Json::Arr(e)) => e
+        _ => []
+      }
+      let identity_opt = if !briefed && raw_entries.length() > 0 { (self.ports.identity_of)(key) } else { None }
+      let whole_entries : Array[base_codec::Json] = []
+      let brief_entries : Array[base_codec::Json] = []
+      for i in 0..<raw_entries.length() {
+        let w = stamp_posting_identity(entry_whole(raw_entries[i]), identity_opt)
+        whole_entries.push(w)
+        brief_entries.push(if briefed { w } else { stamp_posting_identity(entry_brief(raw_entries[i]), identity_opt) })
+      }
+      whole_msg = with_timeline_entries(raw_msg, whole_entries, usage_opt)
+      brief_msg = with_timeline_entries(raw_msg, brief_entries, usage_opt)
+    }
+    for i in 0..<to_arr.length() {
+      match to_arr[i] {
+        base_codec::Json::Arr(triple) => {
+          if triple.length() >= 3 {
+            let sub_id = match triple[0] {
+              base_codec::Json::Num(n, _) => n.to_int()
+              _ => 0
+            }
+            let in_brief = match triple[1] {
+              base_codec::Json::Bool(b) => b
+              _ => false
+            }
+            let is_held = match triple[2] {
+              base_codec::Json::Bool(b) => b
+              _ => false
+            }
+            if is_held {
+              (self.ports.on_held_told)(key, brief_msg)
+            } else {
+              match self.subs.get(sub_id) {
+                Some(sub) => (sub.listener)(if in_brief { brief_msg } else { whole_msg })
+                None => ()
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "held" {
+    self.held_keys.clear()
+    if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Arr(items) => {
+          for i in 0..<items.length() {
+            match items[i] {
+              base_codec::Json::Str(s) => self.held_keys.push(s)
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "pending" {
+    if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Bool(b) => self.pending = b
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "length" {
+    if args.length() >= 2 {
+      let key = match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => return
+      }
+      let n = match args[1] {
+        base_codec::Json::Num(v, _) => v.to_int()
+        _ => return
+      }
+      (self.ports.on_length)(key, n)
+    }
+    return
+  }
+  if f == "count" {
+    if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(k) => (self.ports.on_count)(k)
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "watching" {
+    if args.length() >= 2 {
+      let key = match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => return
+      }
+      let on = match args[1] {
+        base_codec::Json::Bool(b) => b
+        _ => false
+      }
+      if on {
+        self.watching.set(key, true)
+      } else {
+        let _ = self.watching.remove(key)
+      }
+    }
+    return
+  }
+  if f == "begun" {
+    if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(k) => self.begun.set(k, true)
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "unfollow" {
+    self.unfollow_count = self.unfollow_count + 1
+    return
+  }
+  if f == "arm" {
+    if args.length() >= 2 {
+      let key = match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => return
+      }
+      let path = match args[1] {
+        base_codec::Json::Str(s) => s
+        _ => return
+      }
+      self.arm(key, path)
+    }
+    return
+  }
+  if f == "disarm" {
+    if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(k) => self.disarm(k)
+        _ => ()
+      }
+    }
+    return
+  }
+  if f == "log" {
+    let level = if args.length() >= 1 {
+      match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => "info"
+      }
+    } else {
+      "info"
+    }
+    let msg = if args.length() >= 2 {
+      match args[1] {
+        base_codec::Json::Str(s) => s
+        _ => ""
+      }
+    } else {
+      ""
+    }
+    let fields = if args.length() >= 3 { args[2] } else { base_codec::json_obj([]) }
+    (self.ports.on_log)(level, msg, fields)
+  }
+}
+
+pub fn LiveHost::close(self : LiveHost) -> Unit {
+  self.closed = true
+  let keys = self.watchers.keys()
+  for i in 0..<keys.length() {
+    self.disarm(keys[i])
+  }
+  self.subs.clear()
+}

@@ -8,7 +8,7 @@ import type { Traces } from "../mesh/traces.ts";
 /// people (chat_post, into still.fail chats and Slack, with its files), slack_api (as the workspace's Slack bot) and
 /// job_start, and the peer stations' tools (peer_forward too). The rest only read the station's own records, record the turn's state
 /// (chat_state) or stop something (job_stop), and stay open.
-export const OUTWARD = ["chat_post", "slack_api", "job_start", "station_list", "station_task", "station_file", "peer_forward", "project_manage"];
+export const OUTWARD = ["chat_post", "slack_api", "job_start", "station_list", "station_task", "station_file", "station_rescue", "peer_forward", "project_manage"];
 
 /// What a refused outward call says.
 export const UNBOUND_REFUSAL =
@@ -75,6 +75,14 @@ export const EVERY_TURN = ["chat_post", "chat_state"];
 /// it: a subagent starts a job or a task as its parent would, and chat_state lands nowhere outside the station.
 /// A new tool is sorted into these or out of them in test/speaks.test.ts.
 export const SPEAKS = ["chat_post", "chat_state", "session_send", "chat_create", "chat_leave", "chat_archive", "chat_configure", "project_manage"];
+/// The tools for still.fail's own chats that a host-isolated session (comma/cmft.ts `hostIsolated`) is neither
+/// declared nor let call: posting, a chat's title, project and settings, and leaving or archiving a chat contradict the
+/// contract its owner gives it (it answers only through the owner's MCP tools). It keeps chat_state (how its turns
+/// end), chat_create and session_send (the owner's contract names the workspace's own chats) and the rest. Pion
+/// `speaks.pion` `host_chat_tools` is the same list.
+export const HOST_CHAT_TOOLS = ["chat_post", "chat_configure", "project_manage", "chat_leave", "chat_archive"];
+export const HOST_CHAT_TOOL_SET: ReadonlySet<string> = new Set(HOST_CHAT_TOOLS);
+
 /// The one that speaks only where its method writes (a post, an edit, a reaction, a direct message, as the session's
 /// Slack bot): its own agent's alone as those above are, while a subagent reads Slack as its parent does, so a driver
 /// keeps its subagents from the writes and lets the rest through.
@@ -181,6 +189,27 @@ export function indirectTool(rest: readonly Tool[], room = Infinity): Tool {
   };
 }
 
+/// A refusal of a tool called through INDIRECT, with the tool's parameters as its schema says them, descriptions left
+/// out (Pion `mcp_server.pion` `with_parameters`).
+export function withParameters(message: string, tool: Tool): string {
+  return `${message}\n\n${tool.name} takes: ${JSON.stringify(undescribed(tool.inputSchema))}`;
+}
+
+/// A refusal's content (`Tool.content`'s) with the tool's parameters added to its first text, every item kept
+/// (Pion `mcp_server.pion` `with_parameters`).
+export function withParametersIn(content: readonly Content[], tool: Tool): Content[] {
+  const at = content.findIndex((c) => c.type === "text");
+  if (at < 0) return [...content, { type: "text", text: withParameters("", tool).trimStart() }];
+  return content.map((c, i) => (i === at && c.type === "text" ? { ...c, text: withParameters(c.text, tool) } : c));
+}
+
+const undescribed = (schema: unknown): unknown => {
+  if (Array.isArray(schema)) return schema.map(undescribed);
+  if (schema === null || typeof schema !== "object") return schema;
+  // (a description's text, never a parameter named description)
+  return Object.fromEntries(Object.entries(schema).filter(([k, v]) => !(k === "description" && typeof v === "string")).map(([k, v]) => [k, undescribed(v)]));
+};
+
 const firstSentence = (text: string) => {
   const m = /^.*?[.:](?=\s|$)/s.exec(text);
   return (m ? m[0] : text).replace(/\s+/g, " ").slice(0, 160);
@@ -206,6 +235,14 @@ export function typed(args: Record<string, unknown>, schema: unknown): Record<st
   return out ?? args;
 }
 
+export type SessionToolsSnapshot = {
+  tools: readonly Tool[];
+  /// Server names mounted per-session (e.g. `"cft"`): any global tool prefixed `<name>__` is hidden for this session.
+  shadowedServers?: ReadonlySet<string>;
+  /// The station's own tools this session is neither declared nor let call (`HOST_CHAT_TOOLS` for a host-isolated one).
+  withheld?: ReadonlySet<string>;
+};
+
 export class McpEndpoint {
   /// The tools as they are now: the agents' own and the station's parts' (parts.ts), which say theirs as they are made.
   private tools: () => readonly Tool[];
@@ -220,6 +257,7 @@ export class McpEndpoint {
   private traces?: () => Traces | null;
   private runtimeOf?: (session: string) => string | undefined;
   private dynamicTools?: (session: string) => Promise<readonly Tool[]>;
+  private sessionTools?: (session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot;
 
   constructor(
     resolve: (token: string) => string | undefined,
@@ -230,6 +268,7 @@ export class McpEndpoint {
       traces?: () => Traces | null;
       runtimeOf?: (session: string) => string | undefined;
       dynamicTools?: (session: string) => Promise<readonly Tool[]>;
+      sessionTools?: (session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot;
     },
   ) {
     this.tools = typeof tools === "function" ? tools : () => tools;
@@ -239,15 +278,46 @@ export class McpEndpoint {
     this.traces = options?.traces;
     this.runtimeOf = options?.runtimeOf;
     this.dynamicTools = options?.dynamicTools;
+    this.sessionTools = options?.sessionTools;
+  }
+
+  /// Installs or clears the per-session isolated MCP tool provider (e.g. CMFT v2 `session_mcp`).
+  setSessionTools(provider: ((session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot) | undefined): void {
+    this.sessionTools = provider;
+  }
+
+  private async readSessionTools(session: string): Promise<SessionToolsSnapshot> {
+    if (!this.sessionTools) return { tools: [] };
+    try {
+      return await this.sessionTools(session);
+    } catch {
+      return { tools: [] };
+    }
+  }
+
+  private isShadowedGlobal(name: string, shadowed?: ReadonlySet<string>): boolean {
+    if (!shadowed || shadowed.size === 0) return false;
+    const sep = name.indexOf("__");
+    return sep > 0 && shadowed.has(name.slice(0, sep));
+  }
+
+  private mergeTools(base: readonly Tool[], extra: readonly Tool[], scoped: SessionToolsSnapshot): Tool[] {
+    const sessTools = scoped.tools;
+    const shadowed = scoped.shadowedServers;
+    const withheld = scoped.withheld;
+    const sessNames = new Set(sessTools.map((t) => t.name));
+    const keptBase = base.filter((t) => !sessNames.has(t.name) && !this.isShadowedGlobal(t.name, shadowed) && withheld?.has(t.name) !== true);
+    const seen = new Set(keptBase.map((t) => t.name));
+    for (const t of sessTools) seen.add(t.name);
+    const keptExtra = extra.filter((t) => !seen.has(t.name) && !this.isShadowedGlobal(t.name, shadowed));
+    return [...keptBase, ...sessTools, ...keptExtra];
   }
 
   /// The tools a session is declared: all of them, or those within its runtime's budget and INDIRECT for the rest;
   /// the EVERY_TURN ones with its runtime's `loaded`, whose bytes its budget counts. A runtime that needs nothing is
   /// declared them byte for byte as before there was any of this: some validate or weigh what they are given.
-  private listed(session: string, extra: readonly Tool[] = []): Declared[] {
-    const base = this.tools();
-    const seen = new Set(base.map((t) => t.name));
-    const merged = extra.length === 0 ? base : [...base, ...extra.filter((t) => !seen.has(t.name))];
+  private listed(session: string, extra: readonly Tool[] = [], scoped: SessionToolsSnapshot = { tools: [] }): Declared[] {
+    const merged = this.mergeTools(this.tools(), extra, scoped);
     const visible = merged.filter((t) => !HIDDEN.includes(t.name));
     const { budget, loaded } = this.listing?.(session) ?? {};
     const say = (t: Tool): Declared => (loaded !== undefined && EVERY_TURN.includes(t.name) ? { ...declared(t), _meta: loaded } : declared(t));
@@ -290,21 +360,24 @@ export class McpEndpoint {
         return reply({ result: {} });
       case "tools/list": {
         this.heardBy.set(session, this.heard(session) + 1);
-        const extra = this.dynamicTools ? await this.dynamicTools(session).catch(() => []) : [];
-        return reply({ result: { tools: this.listed(session, extra) } });
+        const [extra, scoped] = await Promise.all([
+          this.dynamicTools ? this.dynamicTools(session).catch(() => []) : Promise.resolve([]),
+          this.readSessionTools(session),
+        ]);
+        return reply({ result: { tools: this.listed(session, extra, scoped) } });
       }
       case "tools/call": {
         this.heardBy.set(session, this.heard(session) + 1);
         let name = typeof params?.name === "string" ? params.name : "";
         let given = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
+        const scoped = await this.readSessionTools(session);
         // One left undeclared, called through INDIRECT: its description and parameters, or its run as any call's; no
         // name, the list of them (its declaration may name none, `indirectTool`).
         let reached: Tool | undefined;
         if (name === INDIRECT && !this.tools().some((t) => t.name === INDIRECT)) {
           // (those a third-party MCP server of another station gives are listed and reached as the station's own)
           const extra = this.dynamicTools ? await this.dynamicTools(session).catch(() => []) : [];
-          const own = this.tools();
-          const all = [...own, ...extra.filter((t) => !own.some((o) => o.name === t.name))].filter((t) => t.name !== INDIRECT);
+          const all = this.mergeTools(this.tools(), extra, scoped).filter((t) => t.name !== INDIRECT);
           if (given.name === undefined || given.name === null || given.name === "") {
             const lines = all.filter((t) => !HIDDEN.includes(t.name)).map((t) => `${t.name}: ${firstSentence(t.description)}`);
             return reply({ result: { content: [{ type: "text", text: lines.join("\n") }] } });
@@ -318,7 +391,10 @@ export class McpEndpoint {
           given = args;
           reached = named;
         }
-        const tool = reached ?? this.tools().find((t) => t.name === name);
+        const tool =
+          reached ??
+          scoped.tools.find((t) => t.name === name) ??
+          (this.isShadowedGlobal(name, scoped.shadowedServers) || scoped.withheld?.has(name) === true ? undefined : this.tools().find((t) => t.name === name));
         if (!tool) return reply({ error: { code: -32602, message: `unknown tool ${name}` } });
         if (OUTWARD.includes(name) || tool.outward === true) {
           const why = this.gate?.(session);
@@ -341,7 +417,8 @@ export class McpEndpoint {
           if (tool.content) {
             const { content, isError } = await tool.content(session, args, signal);
             if (span && traces) traces.endInternal(span, "mcp.tool", toolAttrs(isError ? "tool_error" : undefined), isError === true, { alwaysKeep: false, slowMs: 500 });
-            return reply({ result: { content, ...(isError ? { isError: true } : {}) } });
+            const said = isError === true && reached !== undefined ? withParametersIn(content, reached) : content;
+            return reply({ result: { content: said, ...(isError ? { isError: true } : {}) } });
           }
           const said = await tool.run(session, args, signal);
           if (span && traces) traces.endInternal(span, "mcp.tool", toolAttrs(), false, { alwaysKeep: false, slowMs: 500 });
@@ -351,7 +428,10 @@ export class McpEndpoint {
         } catch (error) {
           if (span && traces) traces.endInternal(span, "mcp.tool", toolAttrs(signal?.aborted ? "aborted" : "error"), true, { alwaysKeep: false, slowMs: 500 });
           if (!signal?.aborted) log.warn("mcp", "tool call failed", { session, tool: name, error: (error as Error).message });
-          return reply({ result: { content: [{ type: "text", text: (error as Error).message }], isError: true } });
+          // Reached through INDIRECT, its parameters were never declared: said with the refusal, so the next try is not
+          // a guess (agents guessed 6 to 12 times).
+          const said = reached !== undefined && !signal?.aborted ? withParameters((error as Error).message, reached) : (error as Error).message;
+          return reply({ result: { content: [{ type: "text", text: said }], isError: true } });
         }
       }
       default:

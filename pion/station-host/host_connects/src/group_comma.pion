@@ -1,0 +1,376 @@
+import "base64"
+import "base_codec"
+import "comma_proto"
+import "connects_proto"
+import "group_proto"
+
+// ── Group IM Channel (im/2 + signed POST /events matching station/src/group/event.ts) ──
+
+pub struct GroupChannel {
+  pub connect_id : String
+  pub device_seed : Bytes
+  pub mut member : String
+  pub mut owner : Bool
+  pub mut joined : Bool
+  pub space_dseq : Map[String, Int64]
+  pub space_prev : Map[String, String]
+  pub inbox : Array[group_proto::GroupEventFrame]
+}
+
+pub fn GroupChannel::new(connect_id : String, device_seed : Bytes) -> GroupChannel {
+  GroupChannel::{
+    connect_id: connect_id,
+    device_seed: device_seed,
+    member: "",
+    owner: false,
+    joined: false,
+    space_dseq: Map::new(),
+    space_prev: Map::new(),
+    inbox: [],
+  }
+}
+
+pub fn GroupChannel::encode_hello(self : GroupChannel, credential : String, name : Option[String]) -> String {
+  let _ = self.connect_id
+  let req = group_proto::GroupHelloReq::{ credential: credential, name: name }
+  req.to_json() + "\n"
+}
+
+pub fn GroupChannel::apply_hello_response(self : GroupChannel, line : String) -> Result[Unit, String] {
+  let resp = group_proto::GroupHelloResp::from_json(line.trim())?
+  if !resp.ok {
+    let why = resp.why.unwrap_or(resp.error.unwrap_or("refused"))
+    return Err(why)
+  }
+  self.member = resp.member.unwrap_or("")
+  self.owner = resp.owner.unwrap_or(false)
+  self.joined = resp.joined.unwrap_or(false)
+  Ok(())
+}
+
+// Verifies both event ID (when stamped `{id, event}`) and Ed25519 signature against `device`
+// (matching station/src/group/event.ts:136 `stampedOf` / `verified`).
+pub fn GroupChannel::ingest_event_line(self : GroupChannel, line : String) -> Result[group_proto::GroupEventFrame, String] {
+  let trimmed = line.trim()
+  let parsed = match base_codec::json_parse(trimmed) {
+    Ok(j) => j
+    Err(e) => return Err(e)
+  }
+  let (claimed_id, ev) : (Option[String], group_proto::GroupEventFrame) = match parsed {
+    Obj(fields) => {
+      let mut has_event = false
+      let mut cid : Option[String] = None
+      let mut ev_json : Option[base_codec::Json] = None
+      for kv in fields {
+        if kv.0 == "id" {
+          match kv.1 { Str(s) => { cid = Some(s) }; _ => () }
+        } else if kv.0 == "event" {
+          has_event = true
+          ev_json = Some(kv.1)
+        }
+      }
+      if has_event {
+        let ej = match ev_json { Some(j) => j; None => return Err("missing event") }
+        let frame = group_proto::GroupEventFrame::from_json(base_codec::json_stringify(ej))?
+        (cid, frame)
+      } else {
+        (None, group_proto::GroupEventFrame::from_json(trimmed)?)
+      }
+    }
+    _ => return Err("expected group event json object")
+  }
+  let computed_id = verify_group_event(ev)?
+  match claimed_id {
+    Some(id) if id != computed_id => return Err("group event id mismatch")
+    _ => ()
+  }
+  self.inbox.push(ev)
+  Ok(ev)
+}
+
+pub fn GroupChannel::build_signed_post_events(
+  self : GroupChannel,
+  space : String,
+  topic : String,
+  kind : String,
+  body : base_codec::Json,
+  hlc_ms : Int64,
+  hlc_n : Int64,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  let dseq = self.space_dseq.get(space).unwrap_or(0L) + 1L
+  let prev = self.space_prev.get(space).unwrap_or("")
+  let ev = sign_group_event(self.device_seed, group_proto::GroupEventFrame::{
+    v: 2,
+    space: space,
+    author: self.member,
+    device: "",
+    dseq: dseq,
+    hlc: [hlc_ms, hlc_n],
+    prev: prev,
+    topic: topic,
+    kind: kind,
+    enc: 0,
+    body: body,
+    sig: None,
+  })?
+  self.space_dseq.set(space, dseq)
+  self.space_prev.set(space, group_event_id(ev))
+  Ok(connects_proto::ConnectOutboundBuilt::{
+    method: "POST",
+    url: "/events",
+    auth_header: "",
+    content_type: "application/json",
+    body: "{\"events\":[" + ev.to_json() + "]}",
+  })
+}
+
+// ── Comma WS Channel (station/src/comma/surface.ts + station/src/device/tools.ts:286,298,303,320) ──
+
+pub struct CommaFsListEntry {
+  pub name : String
+  pub entry_type : String
+  pub size : Int64
+  pub mtime_ms : Int64
+}
+
+pub struct CommaToolExecutor {
+  pub fs_read : (String, Int64, Int) -> Result[(Bytes, Int64, Bool), String]
+  pub fs_write : (String, Bytes, Bool) -> Result[Int64, String]
+  pub fs_list : (String) -> Result[Array[CommaFsListEntry], String]
+  pub exec_cmd : (String) -> Result[String, String]
+}
+
+pub struct CommaChannel {
+  pub connect_id : String
+  pub workspace : String
+  pub mut access : comma_proto::CommaToolsAccess
+  pub tasks : Map[String, comma_proto::CommaTaskCursor]
+  mut next_req_seq : Int
+}
+
+pub fn CommaChannel::new(
+  connect_id : String,
+  workspace : String,
+  access : comma_proto::CommaToolsAccess,
+) -> CommaChannel {
+  CommaChannel::{
+    connect_id: connect_id,
+    workspace: workspace,
+    access: access,
+    tasks: Map::new(),
+    next_req_seq: 1,
+  }
+}
+
+pub fn CommaChannel::track_task(self : CommaChannel, task : String, fetched : Int64, answered : Int64) -> Unit {
+  self.tasks.set(task, comma_proto::CommaTaskCursor::{ task: task, fetched: fetched, answered: answered })
+}
+
+// Matches station/src/comma/surface.ts:623,673: {id, type: "request", method: "task.hello", params: {tasks}}.
+pub fn CommaChannel::build_task_hello(self : CommaChannel) -> comma_proto::CommaWsEnvelope {
+  let req_id = "comma-" + self.next_req_seq.to_string()
+  self.next_req_seq = self.next_req_seq + 1
+  let list : Array[base_codec::Json] = []
+  for k in self.tasks.keys() {
+    match self.tasks.get(k) {
+      Some(cur) => list.push(base_codec::json_obj([
+        ("task", base_codec::json_str(cur.task)),
+        ("fetched", base_codec::json_int64(cur.fetched)),
+      ]))
+      None => ()
+    }
+  }
+  comma_proto::CommaWsEnvelope::{
+    id: req_id,
+    msg_type: "request",
+    method: "task.hello",
+    params: base_codec::json_obj([("tasks", base_codec::json_arr(list))]),
+  }
+}
+
+pub fn comma_tool_is_read_op(op : String) -> Bool {
+  op == "fs.read" ||
+  op == "fs.list" ||
+  op == "fs.stat" ||
+  op == "runtime.probe" ||
+  op == "process.list" ||
+  op == "process.tail" ||
+  op == "session.status"
+}
+
+pub fn comma_tool_is_known_op(op : String) -> Bool {
+  comma_tool_is_read_op(op) ||
+  op == "exec" ||
+  op == "fs.write" ||
+  op == "process.start" ||
+  op == "process.write" ||
+  op == "process.stop" ||
+  op == "session.start" ||
+  op == "session.say"
+}
+
+pub fn comma_tool_permitted(access : comma_proto::CommaToolsAccess, op : String) -> Bool {
+  match access {
+    Off => false
+    Read => comma_tool_is_read_op(op)
+    Full => comma_tool_is_known_op(op)
+  }
+}
+
+fn json_str_field(obj : base_codec::Json, key : String) -> Option[String] {
+  match obj {
+    Obj(fields) => {
+      for kv in fields {
+        if kv.0 == key {
+          return match kv.1 {
+            Str(s) => Some(s)
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn json_bool_field(obj : base_codec::Json, key : String) -> Option[Bool] {
+  match obj {
+    Obj(fields) => {
+      for kv in fields {
+        if kv.0 == key {
+          return match kv.1 {
+            Bool(b) => Some(b)
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn json_int64_field(obj : base_codec::Json, key : String) -> Option[Int64] {
+  match obj {
+    Obj(fields) => {
+      for kv in fields {
+        if kv.0 == key {
+          return match kv.1 {
+            Num(v, _) => Some(v.to_int64())
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+// Matches station/src/mesh/tools.ts:46-53 & station/src/device/tools.ts:286,298,303:
+// Request: {op, id?, context: {workspace, ...}, args: {...}}
+// Response: {ok: true, result} | {ok: false, error: {code, message}}
+pub fn CommaChannel::handle_tool_request(
+  self : CommaChannel,
+  req : comma_proto::CommaToolRequest,
+  exec : CommaToolExecutor,
+) -> comma_proto::CommaToolResponse {
+  if req.op == "" {
+    return comma_tool_err("invalid_request", "a request names its op")
+  }
+  match req.context.workspace {
+    Some(ws) if ws == self.workspace && ws != "" => ()
+    _ => return comma_tool_err("forbidden", "the request is for another workspace than this station's")
+  }
+  if !comma_tool_is_known_op(req.op) {
+    return comma_tool_err("unknown_op", "unknown op: " + req.op)
+  }
+  if !comma_tool_permitted(self.access, req.op) {
+    return comma_tool_err("forbidden", "tools.access refuses op " + req.op)
+  }
+  if req.op == "runtime.probe" {
+    let data = base_codec::json_obj([
+      ("protocol", base_codec::json_str(COMMA_TOOLS_PROTOCOL)),
+      ("tasksVersion", base_codec::json_int(COMMA_TASKS_VERSION)),
+    ])
+    return comma_tool_ok(data)
+  }
+  if req.op == "fs.read" {
+    let path = match json_str_field(req.args, "path") {
+      Some(p) if p != "" => p
+      _ => return comma_tool_err("invalid_request", "path is required")
+    }
+    let offset = json_int64_field(req.args, "offset").unwrap_or(0L)
+    let raw_len = json_int64_field(req.args, "length").unwrap_or(65536L).to_int()
+    let length = if raw_len < 0 { 0 } else if raw_len > 65536 { 65536 } else { raw_len }
+    return match (exec.fs_read)(path, offset, length) {
+      Ok((chunk, size, eof)) => comma_tool_ok(base_codec::json_obj([
+        ("content_base64", base_codec::json_str(base64::encode(chunk))),
+        ("size", base_codec::json_int64(size)),
+        ("eof", base_codec::json_bool(eof)),
+      ]))
+      Err(e) => comma_tool_err("failed", e)
+    }
+  }
+  if req.op == "fs.write" {
+    let path = match json_str_field(req.args, "path") {
+      Some(p) if p != "" => p
+      _ => return comma_tool_err("invalid_request", "path is required")
+    }
+    let b64 = match json_str_field(req.args, "content_base64") {
+      Some(s) => s
+      None => return comma_tool_err("invalid_request", "content_base64 is required")
+    }
+    let bytes = match base64::decode(b64) {
+      Ok(b) => b
+      Err(_) => return comma_tool_err("invalid_request", "content_base64 is not valid base64")
+    }
+    let append = json_bool_field(req.args, "append").unwrap_or(false)
+    return match (exec.fs_write)(path, bytes, append) {
+      Ok(sz) => comma_tool_ok(base_codec::json_obj([("size", base_codec::json_int64(sz))]))
+      Err(e) => comma_tool_err("failed", e)
+    }
+  }
+  if req.op == "fs.list" {
+    let path = json_str_field(req.args, "path").unwrap_or("")
+    return match (exec.fs_list)(path) {
+      Ok(entries) => {
+        let arr : Array[base_codec::Json] = []
+        for entry in entries {
+          arr.push(base_codec::json_obj([
+            ("name", base_codec::json_str(entry.name)),
+            ("type", base_codec::json_str(entry.entry_type)),
+            ("size", base_codec::json_int64(entry.size)),
+            ("mtime_ms", base_codec::json_int64(entry.mtime_ms)),
+          ]))
+        }
+        comma_tool_ok(base_codec::json_obj([("entries", base_codec::json_arr(arr))]))
+      }
+      Err(e) => comma_tool_err("failed", e)
+    }
+  }
+  if req.op == "exec" {
+    let cmd = match json_str_field(req.args, "command") {
+      Some(c) if c != "" => c
+      _ => return comma_tool_err("invalid_request", "command is required")
+    }
+    return match (exec.exec_cmd)(cmd) {
+      Ok(out) => comma_tool_ok(base_codec::json_obj([("stdout", base_codec::json_str(out))]))
+      Err(e) => comma_tool_err("failed", e)
+    }
+  }
+  comma_tool_err("unimplemented", "no handler wired for op " + req.op)
+}
+
+fn comma_tool_ok(result : base_codec::Json) -> comma_proto::CommaToolResponse {
+  comma_proto::CommaToolResponse::{ ok: true, result: Some(result), error: None }
+}
+
+fn comma_tool_err(code : String, message : String) -> comma_proto::CommaToolResponse {
+  comma_proto::CommaToolResponse::{
+    ok: false,
+    result: None,
+    error: Some(comma_proto::CommaToolError::{ code: code, message: message }),
+  }
+}

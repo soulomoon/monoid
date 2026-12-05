@@ -428,6 +428,49 @@ test("non-safe-mode workspace vault: a teammate's device set up by itself prompt
   assert.deepEqual(asks.map((a) => [a.vault, a.isOwnDevice, a.at]), [[wsVault.id, false, 2200]]);
 });
 
+// FB-88: outside security mode, creating a workspace vault without an explicit member list must only include current
+// workspace members and prune any stale personal chains cached from another workspace.
+test("non-safe-mode workspace vault creation ignores and prunes out-of-workspace member chains (FB-88)", async () => {
+  const aliceSeed = fill(101), bobSeed = fill(102), outsiderSeed = fill(103);
+  const alicePSeed = fill(104), bobPSeed = fill(105), outsiderPSeed = fill(106);
+  const aliceDev = "a1".repeat(32);
+  const bobDev = "b1".repeat(32);
+  const outsiderDev = "c1".repeat(32);
+  const aliceKey = edKey(aliceSeed), bobKey = edKey(bobSeed), outsiderKey = edKey(outsiderSeed);
+  const aliceChain = makePersonalChain("alice", { devId: aliceDev, personalSeed: alicePSeed, signKeyId: aliceKey.id, label: "Alice Mac" });
+  const bobChain = makePersonalChain("bob", { devId: bobDev, personalSeed: bobPSeed, signKeyId: bobKey.id, label: "Bob Mac" });
+  const outsiderChain = makePersonalChain("outsider", { devId: outsiderDev, personalSeed: outsiderPSeed, signKeyId: outsiderKey.id, label: "Old Workspace Mac" });
+  const wsMembers = [
+    { sub: "alice", email: "alice@example.com", name: "Alice Chen", role: "owner" },
+    { sub: "bob", email: "bob@example.com", name: "Bob Lin", role: "member" },
+  ];
+  const st = sharedStation({
+    safeMode: false,
+    roles: { alice: "owner", bob: "member", outsider: "member" },
+    chains: { alice: aliceChain, bob: bobChain, outsider: outsiderChain },
+  });
+  const alice = await makeMemberDevice({
+    sub: "alice", email: "alice@example.com", devId: aliceDev, deviceName: "Alice Mac",
+    signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChain,
+  });
+  // Simulate pre-fix local cache holding a leaked member chain & role from a previous workspace.
+  const prevHeld = (alice.core.inner.data.record("vault", "ws") as Record<string, unknown> | undefined) ?? {};
+  alice.core.inner.data.put("vault", "ws", {
+    ...prevHeld,
+    memberChains: { ...((prevHeld.memberChains as Record<string, unknown>) ?? {}), outsider: outsiderChain },
+    memberRoles: { ...((prevHeld.memberRoles as Record<string, unknown>) ?? {}), outsider: "member" },
+  });
+  await alice.sync();
+  await alice.ask("vault.setup");
+  const wsVault = await alice.ask("vault.create", { name: "团队密钥库", scope: "workspace" });
+  const saved = st.vaults.get(wsVault.id);
+  assert.ok(saved, "workspace vault should be saved on station");
+  assert.deepEqual([...saved.members].sort(), ["alice", "bob"], "outsider chain must never enter workspace vault");
+  const stored = alice.core.inner.data.record("vault", "ws") as { memberChains?: Record<string, unknown>; memberRoles?: Record<string, unknown> };
+  assert.equal(stored.memberChains?.outsider, undefined, "stale out-of-workspace memberChain should be pruned");
+  assert.equal(stored.memberRoles?.outsider, undefined, "stale out-of-workspace memberRole should be pruned");
+});
+
 test("pairing flow: LockPair.thisDeviceCode === LockPairing.deviceCode, build, willSign, and handoverVaults match actual handover", async () => {
   const aliceSeed1 = fill(61), aliceSeed2 = fill(62);
   const alicePSeed1 = fill(71), alicePSeed2 = fill(72);
@@ -516,6 +559,7 @@ test("pairing flow: LockPair.thisDeviceCode === LockPairing.deviceCode, build, w
   assert.equal(shown[0].device, aliceDev2);
   assert.equal(shown[0].deviceCode, reqPair.thisDeviceCode, "approver deviceCode must match requester thisDeviceCode");
   assert.equal(shown[0].build, "0.1.10600");
+  assert.equal(shown[0].ownRequest, true);
   assert.equal(shown[0].willSign, true);
   assert.ok(Array.isArray(shown[0].handoverVaults), "expected handoverVaults preview");
   assert.equal(shown[0].handoverVaults.length, 2);

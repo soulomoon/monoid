@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/jobs.ts's.
 //
 // Background jobs as the pages read them (the Rust station's jobs.rs `shown`, `output_at`, `tail`; admin/views.rs
@@ -86,7 +86,7 @@ export function readExit(path: string): number | null {
 }
 
 /// The watches running, by session, as the station's own store has them (the pages' `watch` of a watching chat's agent
-/// is the MoonBit reader's): the watches' names (oldest first), since when the first runs, when one last gave word
+/// is the reader's): the watches' names (oldest first), since when the first runs, when one last gave word
 /// (`at`: its latest notice, else its start; a notice is news to the pages, output is not).
 export function watching(store: StationStore): Map<string, { names: string[]; since: number; at: number }> {
   const by = new Map<string, StationJobRow[]>();

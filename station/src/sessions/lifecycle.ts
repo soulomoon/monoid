@@ -6,16 +6,20 @@ import { modelSpeed, type ModelSpeed } from "../../../client/core-ts/src/model-s
 import { latest as latestNote } from "../agents/migrations.ts";
 import { COPY as PRESET_COPY_FILE, NoPreset, type PresetCopy, keepCopy, presetRefusal } from "./presets.ts";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { agyConversations } from "../agents/agy.ts";
+import { withAgyMachineFiles } from "./agy-machine.ts";
+import { cloneFile } from "../ops/clone.ts";
 import { DISK_LOW_BYTES } from "../ops/disk.ts";
 import { PlaceRefused } from "../ops/places.ts";
 import { log } from "../ops/log.ts";
 import { tr, type Lang, stationLang } from "../ops/i18n.ts";
+import { code, render } from "../ops/notice-code.ts";
 import { clean, inside, samePath, within } from "../ops/paths.ts";
 import { RELIEVE_FULL_EVERY_MS, pruneRepoWorktrees, relieveOrphanTranscripts, treeBytes } from "../ops/storage.ts";
 import { IDLE_MEASURED_MAX, emptyUpkeepState, patchUpkeepState } from "../ops/upkeep-state.ts";
-import { REPO_GIT_TIMEOUT_MS, type RepoGitRun, isProcessFile, pruneRepoBranchesIn, runRepoGit } from "../ops/repo-branches.ts";
+import { REPO_GIT_TIMEOUT_MS, type RepoGitRun, isProcessFile, listSharedClones, pruneRepoBranchesIn, runRepoGit } from "../ops/repo-branches.ts";
 import { checkContext } from "./context-cap.ts";
 import { type MachineSession, type Roots, ROLLOUT_DEPTH, ROLLOUT_ENTRIES, extension, rolloutOf } from "../read/machine.ts";
 import { usageNow } from "../read/usage.ts";
@@ -28,11 +32,13 @@ import { sessionBindingsReady } from "../store/session-bindings-index.ts";
 import { archiveMarksReady } from "../store/archive-mark-index.ts";
 import type { SessionChange } from "./accounts.ts";
 import { runChanged, runShown } from "./run-change.ts";
+import { legacyClaudeTmp } from "./cold.ts";
 import { collectWorktreeRegistrations, jsonlFilesSoon, packed, removeWorktreeRegistrations, unlockWorktrees, withLock } from "./archive.ts";
 import { agentHomes } from "./agent-home.ts";
 import { safeUrl } from "./clones.ts";
 import { roomOfSoon } from "./footprint.ts";
-import { noProfileHere, type Profile, type Runtime, runs, runtimeNamed, runtimeTitle } from "./config.ts";
+import { noProfileHere, type Profile, type Runtime, runtimeNamed, runtimeTitle } from "./config.ts";
+import { serves } from "./pool.ts";
 import { billedPerUse, FAST_RUNTIMES } from "../agents/profiles.ts";
 import { migratePresetProjectsByRenames, parsePresetProjectsMeta } from "../api/routes/preset-projects.ts";
 import { ensureProjectRegistered } from "../projects/info.ts";
@@ -317,7 +323,9 @@ async function sessionMade(hub: Hub, key: string, client: string | null, options
         const there = all.find((p) => p.id === id);
         throw new Error(there ? tr(lang, "station.profile.notHere", { profile: there.name }) : `no ${runtime} profile ${id}`);
       }
-      if (model !== null && !runs(found, model)) throw new Error(tr(lang, "station.profile.modelOff", { profile: found.name, model }));
+      if (!serves(found, model)) {
+        throw new Error(model !== null ? tr(lang, "station.profile.modelOff", { profile: found.name, model }) : `profile "${found.name}" has all models disabled`);
+      }
       subset.push(found);
     }
     candidatePool = subset;
@@ -365,7 +373,7 @@ async function sessionMade(hub: Hub, key: string, client: string | null, options
     runtimeSessionId: null,
     token: newToken(),
     createdAt: now,
-    toldNotes: latestNote({ projectsOn: hub.deps.projectsOn?.() ?? false }),
+    toldNotes: latestNote({ projectsOn: hub.deps.projectsOn?.() ?? true }),
     lastActiveAt: now,
     ws: options.ws ?? null,
   });
@@ -402,7 +410,7 @@ export async function configure(hub: Hub, key: string, change: SessionChange, la
   const supportsUltrafast = wantsUltrafast && runtime === "codex" && (fixed
     ? account !== null && hub.accounts.supportsUltrafast(account, model)
     : hub.profilesIn(row.ws ?? null).some((p) => p.runtimes.includes("codex") && (!kept?.length || kept.includes(p.id))
-      && (model === null || runs(p, model)) && hub.accounts.supportsUltrafast(p, model)));
+      && serves(p, model) && hub.accounts.supportsUltrafast(p, model)));
   const speed = change.speed !== undefined ? change.speed : change.fast !== undefined || runtime !== row.runtime || (row.speed === "ultrafast" && !supportsUltrafast) ? null : row.speed ?? null;
   checkSpeed(runtime, speed, supportsUltrafast, lang);
   const movedRuntime = runtime !== row.runtime && typeof profile === "string";
@@ -774,7 +782,8 @@ export const LEFT_PACK_MAX_PER_ROUND = 16;
 
 /// Packs the transcripts of runtime sessions that unarchived sessions went on from (another account: afresh.ts), a few
 /// pages of every session's runtime sessions a round, going on from where the last round stopped (`leftPackCursor`).
-/// Each is packed once nothing of it was written for a while (cold.ts `packLeft`). Returns the bytes let go.
+/// Each is packed once nothing of it was written for a while (cold.ts `packLeft`), and its temporary files let go a while
+/// after it was left (`dropLeftTmp`). Returns the bytes let go.
 export async function packLeftSegments(
   hub: Hub,
   now: number,
@@ -795,7 +804,7 @@ export async function packLeftSegments(
       hub.leftPackCursor = { key: r.key, id: r.id };
       if (r.archivedAt !== null || r.current === null || r.current === r.id) continue;
       try {
-        const bytes = await cold.packLeft(r.key, r.id, now);
+        const bytes = (await cold.packLeft(r.key, r.id, now)) + ((await cold.dropLeftTmp?.(r.key, r.id, now)) ?? 0);
         if (bytes > 0) {
           packed++;
           freed += bytes;
@@ -1087,13 +1096,9 @@ export async function relieveRepos(
   }
 
   const now = hub.now();
+  const discovered = await listSharedClones(dataDir);
   const candidates: { name: string; path: string; rawPath: string; mtime: number }[] = [];
-  for (const name of await readdir(realRepos).catch(() => [] as string[])) {
-    if (name.startsWith(".")) continue;
-    const repoPath = join(realRepos, name);
-    const rawPath = join(rawRepos, name);
-    const st = await lstat(repoPath).catch(() => null);
-    if (st === null || !st.isDirectory() || st.isSymbolicLink()) continue;
+  for (const { name, path: repoPath, rawPath } of discovered) {
     // Condition 4: no worktree registrations remaining (including locked ones).
     const worktrees = await readdir(join(repoPath, ".git", "worktrees")).catch((e: NodeJS.ErrnoException) => (e.code === "ENOENT" ? [] : null));
     if (worktrees === null || worktrees.length > 0) continue;
@@ -1159,15 +1164,34 @@ export async function relieveRepos(
     if (hub.clones.hasActive() || (!full && (await free()) >= low)) break;
     const { bytes } = await treeBytes(cand.path);
     await rm(cand.path, { recursive: true, force: true });
+    // Tidy empty intermediate namespace directories up to `<data>/repos` via non-recursive `rmdir`.
+    for (let cur = dirname(cand.path); inside(cur, realRepos); cur = dirname(cur)) {
+      const ok = await rmdir(cur).then(() => true, () => false);
+      if (!ok) break;
+    }
     log.info("hub", "reclaimed unused shared clone", { path: cand.path, remote: safeUrl(remoteUrl), freed: bytes });
     removed.push(cand.name);
   }
   return removed;
 }
 
+/// How long a reply its chat's starter has not read keeps an idle chat out of the archive. Past it the chat is put away
+/// all the same: shown again, it comes back. Why: chats a person never came back to read held 90 GB on one station.
+export const UNREAD_HOLDS_MS = 7 * 86_400_000;
+
+/// Whether a chat's starter reads it in still.fail (an account's email), so their read position can ever move. A Slack
+/// or Feishu starter (`slack:…`, `<station>:ou_…`) never reads here, and what they have not read keeps nothing.
+export const readsHere = (starter: string): boolean => !starter.includes(":");
+
+/// Maximum idle conversations/chats auto-archived in a single timer pass (`startAutoArchiveTimer`). Keeps large
+/// backlogs (e.g. after a rule change or turning auto-archive on) from flooding the main thread with thousands of
+/// synchronous SQLite writes in one tick; remaining eligible items follow after `AUTO_ARCHIVE_CONTINUE_MS`.
+export const AUTO_ARCHIVE_PER_PASS = 8;
+export const AUTO_ARCHIVE_CONTINUE_MS = 5_000;
+
 /// Archives what has idled past autoArchiveMs (counted from its last activity, or from being shown again by hand) and is
 /// done: nothing running or waiting to be heard, no background job or service of its own still up (a watch above all),
-/// not stopped at a block for someone, nothing its chat's starter has not read, and no single-session connect feeding
+/// not stopped at a block for someone, nothing its chat's starter has not read (`readsHere`, for `UNREAD_HOLDS_MS`), and no single-session connect feeding
 /// it. Anything new said brings it back. Returns when the next one not idle long enough yet will have (null: none, or
 /// auto-archiving off): what is idle but not done by now is not on a clock, so it is looked at again after a while.
 /// A session heard only in Slack goes after slackArchiveMs even when stopped at a block: nobody answers it from here.
@@ -1177,7 +1201,7 @@ export async function relieveRepos(
 /// however many it joined.
 export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: number) => void, prepareBindings?: () => void,
   prepareJobs?: (session: string) => void, prepareMarks?: () => void, prepareLast?: (thread: number) => void,
-  look?: ArchiveLook): number | null {
+  look?: ArchiveLook, limit = Infinity): number | null {
   const { store } = hub;
   const { autoArchiveMs: after, slackArchiveMs, autoArchiveReviewed, autoArchiveKeep, automaticDecisions } = hub.config();
   if (after <= 0 && slackArchiveMs <= 0) return null;
@@ -1188,11 +1212,15 @@ export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: numb
     if (due > now && (next === null || due < next)) next = due;
     return due <= now;
   };
-  const unread = (t: ThreadRow) => {
-    if (t.createdBy === null || t.surface !== STILLFAIL_SURFACE) return false;
+  // What its starter has not read keeps a chat here (`unreadHolds`); `quietSince` is read only for one with something
+  // unread (null: not known yet, which holds it).
+  const unread = (t: ThreadRow, quietSince: () => (number | null | undefined)[] | null) => {
+    if (t.createdBy === null || t.surface !== STILLFAIL_SURFACE || !readsHere(t.createdBy)) return false;
     const answer = store.unreadForArchive(t.createdBy, t.id);
     if (answer === null) { prepareUnread?.(t.id); return true; }
-    return answer;
+    if (!answer) return false;
+    const at = quietSince();
+    return at === null || !idle(at, UNREAD_HOLDS_MS);
   };
   // A reader's look (`look`): what it read of every session shown and chat of its own, and of those idle long enough
   // what the rest needs; nothing of them is read here but of those archived.
@@ -1262,9 +1290,11 @@ export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: numb
     const lingering = slack && quietLong && !workingNow;
     if (!done && !lingering) continue;
     if (!lingering && !threads.every((t) => recommended(t.thread.id))) continue;
-    if (threads.some((t) => f.kept!.includes(t.thread.id) || unread(t.thread))) continue;
+    if (threads.some((t) => f.kept!.includes(t.thread.id) || unread(t.thread, () => [s.lastActiveAt, s.shownAt]))) continue;
     lookPassed.set(s.key, { row: s, convMembers: f.convMembers });
   }
+  let archived = 0;
+  let more = false;
   const archivedLook = new Set<string>();
   for (const [k, item] of lookPassed) {
     const anchor = item.row.conv ?? k;
@@ -1272,8 +1302,10 @@ export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: numb
     archivedLook.add(anchor);
     const members = item.convMembers ?? store.membersOf(anchor);
     if (members.length > 0 && members.every((m) => lookPassed.has(m))) {
+      if (archived >= limit) { more = true; break; }
       log.info("hub", "archiving an idle session", { session: anchor });
       archiveBy(hub, anchor, true, AUTO, lookPassed.get(anchor)?.row, members);
+      archived++;
     }
   }
   const livePassed = new Map<string, SessionRow>();
@@ -1292,7 +1324,7 @@ export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: numb
     const lingering = slack && quietLong && !working(s.key);
     if (!done && !lingering) continue;
     if (!lingering && !threads.every((t) => recommended(t.thread.id))) continue;
-    if (threads.some((t) => kept(t.thread.id) || unread(t.thread))) continue;
+    if (threads.some((t) => kept(t.thread.id) || unread(t.thread, () => [s.lastActiveAt, s.shownAt]))) continue;
     livePassed.set(s.key, s);
   }
   const archivedLive = new Set<string>();
@@ -1302,22 +1334,37 @@ export function autoArchive(hub: Hub, now: number, prepareUnread?: (thread: numb
     archivedLive.add(anchor);
     const members = store.membersOf(anchor);
     if (members.length > 0 && members.every((m) => livePassed.has(m))) {
+      if (archived >= limit) { more = true; break; }
       log.info("hub", "archiving an idle session", { session: anchor });
       archiveBy(hub, anchor, true, AUTO, livePassed.get(anchor));
+      archived++;
     }
   }
-  for (const t of own) {
-    // (A reader's look gives those idle long enough and not kept alone.)
-    if (look === undefined) {
-      if (kept(t.id)) continue;
-      const said = store.lastMessageAtForArchive(t.id);
-      if (!said.known) { prepareLast?.(t.id); continue; }
-      if (!idle([t.createdAt, said.at, t.shownAt])) continue;
+  if (!more) {
+    for (const t of own) {
+      // (A reader's look gives those idle long enough and not kept alone.)
+      let said: { known: boolean; at: number | null } | null = null;
+      if (look === undefined) {
+        if (kept(t.id)) continue;
+        said = store.lastMessageAtForArchive(t.id);
+        if (!said.known) { prepareLast?.(t.id); continue; }
+        if (!idle([t.createdAt, said.at, t.shownAt])) continue;
+      }
+      const quietSince = () => {
+        said ??= store.lastMessageAtForArchive(t.id);
+        return said.known ? [t.createdAt, said.at, t.shownAt] : null;
+      };
+      if (unread(t, quietSince) || !recommended(t.id)) continue;
+      if (store.threadSessions(t.id).some((m) => pinned(m.session) || busy(m.session))) continue;
+      if (archived >= limit) { more = true; break; }
+      log.info("hub", "archiving an idle chat", { thread: t.id });
+      store.setThreadHidden(t.id, true, AUTO);
+      archived++;
     }
-    if (unread(t) || !recommended(t.id)) continue;
-    if (store.threadSessions(t.id).some((m) => pinned(m.session) || busy(m.session))) continue;
-    log.info("hub", "archiving an idle chat", { thread: t.id });
-    store.setThreadHidden(t.id, true, AUTO);
+  }
+  if (more) {
+    const soon = now + AUTO_ARCHIVE_CONTINUE_MS;
+    next = next === null || soon < next ? soon : next;
   }
   return next;
 }
@@ -1367,11 +1414,11 @@ export function startAutoArchiveTimer(hub: Hub, time: { after(ms: number, run: (
     let missingMarks = false;
     try {
       next = autoArchive(hub, hub.now(), (thread) => missing.add(thread), () => { missingBindings = true; }, (session) => missingJobs.add(session),
-        () => { missingMarks = true; }, (thread) => missingLast.add(thread), look);
+        () => { missingMarks = true; }, (thread) => missingLast.add(thread), look, AUTO_ARCHIVE_PER_PASS);
     } catch (error) {
       log.warn("hub", "auto-archiving failed", { error: (error as Error).message });
     }
-    schedule(Math.min(600_000, next === null ? Infinity : next - hub.now()));
+    schedule(Math.min(600_000, next === null ? Infinity : Math.max(0, next - hub.now())));
     if (!preparingLast && missingLast.size && readers.prepareArchiveLast) {
       preparingLast = true;
       void readers.prepareArchiveLast([...missingLast], cancel.signal).then(() => {
@@ -1452,21 +1499,39 @@ export async function deleteSession(hub: Hub, key: string) {
   const realData = await realpath(dataDir).catch(() => null);
   const exclusiveFiles: string[] = [];
   const exclusiveDirs: string[] = [];
+  const exclusiveAgy = new Map<string, string[]>();
+  const addAgyExclusive = (id: string, path: string) => {
+    const list = exclusiveAgy.get(id);
+    if (list) list.push(path);
+    else exclusiveAgy.set(id, [path]);
+  };
   if (realData !== null) {
     for (const source of sources) {
       if (hub.store.transcriptReferenced(source.runtime, source.id, key)) continue;
       const runtime = runtimeNamed(source.runtime);
       if (!runtime) continue;
       const found = (await transcriptPathsSoon(runtime, dataDir, homesFirst(profiles, source.profile), [source.id], places)).paths[0];
-      if (found === undefined) continue;
-      const parent = await realpath(dirname(found)).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : Promise.reject(error)));
-      if (parent === null || !within(parent, realData)) continue;
-      const logical = join(parent, basename(found));
-      exclusiveFiles.push(logical);
-      if (runtime === "claude") {
-        const subDir = join(parent, basename(found, ".jsonl"));
-        await jsonlFilesSoon(subDir, exclusiveFiles);
-        exclusiveDirs.push(subDir);
+      if (found !== undefined) {
+        const parent = await realpath(dirname(found)).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+        if (parent !== null && within(parent, realData)) {
+          const logical = join(parent, basename(found));
+          if (runtime === "agy") addAgyExclusive(source.id, logical);
+          else exclusiveFiles.push(logical);
+          if (runtime === "claude") {
+            const subDir = join(parent, basename(found, ".jsonl"));
+            await jsonlFilesSoon(subDir, exclusiveFiles);
+            exclusiveDirs.push(subDir);
+          }
+        }
+      }
+      if (runtime === "agy" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(source.id)) {
+        for (const home of homesFirst(profiles, source.profile)) {
+          const convDir = await realpath(agyConversations(home)).catch(() => null);
+          if (convDir === null || !within(convDir, realData)) continue;
+          for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+            addAgyExclusive(source.id, join(convDir, `${source.id}.db${suffix}`));
+          }
+        }
       }
     }
   }
@@ -1476,7 +1541,7 @@ export async function deleteSession(hub: Hub, key: string) {
   await rm(transcriptCopy(hub, key), { force: true });
   await forgetMarksSoon(marksDir(dataDir), transcripts);
   if (realData !== null) {
-    for (const logical of new Set(exclusiveFiles)) {
+    const removeExclusive = async (logical: string) => {
       for (const candidate of [logical, packed(logical)]) {
         const st = await lstat(candidate).catch(() => null);
         if (st === null || st.isSymbolicLink()) continue;
@@ -1484,6 +1549,19 @@ export async function deleteSession(hub: Hub, key: string) {
         if (realPath === null || !within(realPath, realData)) continue;
         await rm(candidate, { force: true }).catch((error) => log.warn("hub", "exclusive transcript not removed", { session: key, path: candidate, error: (error as Error).message }));
       }
+    };
+    for (const logical of new Set(exclusiveFiles)) {
+      await removeExclusive(logical);
+    }
+    if (exclusiveAgy.size > 0) {
+      const agyLockDir = sharedTranscripts(dataDir, "agy");
+      await mkdir(agyLockDir, { recursive: true });
+      await withLock(agyLockDir, async () => {
+        for (const [agyId, paths] of exclusiveAgy) {
+          if (hub.store.sessionOfRuntime("agy", agyId) !== null) continue;
+          for (const logical of new Set(paths)) await removeExclusive(logical);
+        }
+      });
     }
     for (const dir of new Set(exclusiveDirs)) {
       const st = await lstat(dir).catch(() => null);
@@ -1501,6 +1579,9 @@ export async function deleteSession(hub: Hub, key: string) {
       const worktrees = await collectWorktreeRegistrations(room);
       await unlockWorktrees(room);
       await rm(room, { recursive: true, force: true });
+      // (with its tmp/ went what Claude keeps of it now; what it kept in the machine's /tmp before, too)
+      const legacy = row.cwd ? null : legacyClaudeTmp(row.workspace);
+      if (legacy !== null) await rm(legacy, { recursive: true, force: true }).catch(() => undefined);
       const rawRoom = clean(dirname(row.workspace));
       await removeWorktreeRegistrations(worktrees, rawRoom === room ? [room] : [room, rawRoom]);
     });
@@ -1542,25 +1623,31 @@ async function copyTranscript(roots: Roots, session: MachineSession, shared: str
     const to = join(shared, under(from));
     await mkdir(dirname(to), { recursive: true });
     const partial = to.replace(/\.jsonl$/, "") + ".jsonl.part";
-    await copyFile(from, partial);
+    await cloneFile(from, partial);
     await rename(partial, to);
   }
   return join(shared, under(session.path));
 }
 
-/// Goes on in a chat with a session the machine's own Claude Code or Codex kept (run in a terminal). Its transcript is
-/// copied into the shared transcripts (the original is left as it was, and can go on in the terminal on its own); the
-/// new session resumes it, running in the directory it ran in. The chat starts with a note of where it came from,
-/// linking to the session's execution history, which shows what was said before (it is not copied into the chat). A
-/// session already going on with it is that one's chat, brought back if archived. `ws`: the workspace the new chat is in
-/// (null: the home one's).
+/// Opens the existing chat, or copies a local session into a new one. Claude Code and Codex keep their working
+/// directory. Antigravity imports its native database and text history into a station profile and uses the chat's
+/// working directory. Each chat links to the conversation as it was at import.
 export async function continueMachineSession(hub: Hub, roots: Roots, found: MachineSession, createdBy: string, lang: Lang = stationLang(), ws: string | null = null): Promise<[string, ThreadRow]> {
+  if (found.runtime !== "agy") return continueFound(hub, roots, found, createdBy, lang, ws);
+  if (ws !== null) throw new Error(tr(lang, "station.session.agyHomeOnly"));
+  const dir = sharedTranscripts(hub.config().dataDir, "agy");
+  await mkdir(dir, { recursive: true });
+  return withLock(dir, () => continueFound(hub, roots, found, createdBy, lang, ws));
+}
+
+async function continueFound(hub: Hub, roots: Roots, found: MachineSession, createdBy: string, lang: Lang, ws: string | null): Promise<[string, ThreadRow]> {
   const { store } = hub;
   const runtime = found.runtime;
   // One it went on in (a runtime session left for a new one included).
   const going = store.sessionOfRuntime(runtime, found.id);
   if (going) {
-    const thread = store.homeChat(going.key);
+    if (runtime === "agy" && going.ws != null) throw new Error(tr(lang, "station.session.agyInUse"));
+    const thread = store.homeChat(going.key) ?? (runtime === "agy" ? openChat(hub, going.key, createdBy, going.title) : null);
     if (thread) {
       if (going.archivedAt !== null) {
         // Its files come back before its runtime starts in any case: a failure here is only told.
@@ -1573,9 +1660,9 @@ export async function continueMachineSession(hub: Hub, roots: Roots, found: Mach
   }
   // Looked at as ops/places.ts does: never on this thread in a folder macOS protects (still.fail Helper asked instead).
   try {
-    await hub.places.directory(found.cwd, { lang });
+    if (found.runtime !== "agy") await hub.places.directory(found.cwd, { lang });
   } catch (e) {
-    if (e instanceof PlaceRefused && (e.code === "gone" || e.code === "not_a_directory")) throw new Error(tr(lang, "station.session.cwdGone", { cwd: found.cwd }));
+    if (e instanceof PlaceRefused && (e.reason === "gone" || e.reason === "not_a_directory")) throw new Error(tr(lang, "station.session.cwdGone", { cwd: found.cwd }));
     throw e;
   }
   // Looked at again, in case it was continued meanwhile.
@@ -1592,46 +1679,52 @@ export async function continueMachineSession(hub: Hub, roots: Roots, found: Mach
   const keptModel = found.model !== null && profiles.some((p) => p.models.includes(found.model!)) ? found.model : null;
   const profile = hub.accounts.pick(profiles, keptModel, false);
   const model = keptModel ?? profile.model ?? profile.models[0] ?? null;
-  const copy = await copyTranscript(roots, found, sharedTranscripts(config.dataDir, runtime));
-  // Where its execution history is when it comes here: its last entry, counted as the history reads it (from the shared
-  // place, read/transcript.ts `transcriptPathsSoon`), by the readers, not on this thread.
-  const entries = await hub.live.counted(runtime, copy);
-  const last = entries > 0 ? entries - 1 : null;
-  const key = newChatKey();
-  const workspace = chatWorkspace(config.dataDir, key);
-  await mkdir(workspace, { recursive: true });
-  await mkdir(join(config.dataDir, "repos"), { recursive: true });
-  const now = hub.now();
-  const titleOf = found.title ?? found.first;
-  const title = titleOf !== null ? Array.from(titleOf).slice(0, 80).join("") : null;
-  store.insertSession({
-    key,
-    connect: INTERNAL_CONNECT,
-    scope: "all",
-    title,
-    createdBy,
-    runtime,
-    profile: profile.id,
-    profilePinned: false,
-    model,
-    effort: null,
-    fast: null,
-    workspace,
-    cwd: found.cwd,
-    runtimeSessionId: found.id,
-    token: newToken(),
-    createdAt: now,
-    toldNotes: latestNote({ projectsOn: hub.deps.projectsOn?.() ?? false }),
-    lastActiveAt: now,
-    ...(ws !== null ? { ws } : {}),
-  });
-  log.info("hub", "session continued from the machine's own", { session: key, runtime, profile: profile.id, from: found.id, cwd: found.cwd });
-  const thread = openChat(hub, key, createdBy, title);
-  // What was said before stays in its transcript: the note links to the session's execution history, which shows it, at
-  // where it was when it came here (the pages open `?history=<session>&entry=<n>` links there).
-  const at = last !== null ? `&entry=${last}` : "";
-  const note = tr(lang, "station.session.continued", { runtime: runtimeTitle(runtime), cwd: found.cwd, link: `?history=${key}${at}` });
-  store.insertMessage({ thread: thread.id, ts: hub.nextTs(), authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text: note });
-  store.setRead(createdBy, thread.id, store.lastEntry(thread.id));
-  return [key, thread];
+  const imported = async (copy: string): Promise<[string, ThreadRow]> => {
+    // Where its execution history is when it comes here: its last entry, counted as the history reads it (from the shared
+    // place, read/transcript.ts `transcriptPathsSoon`), by the readers, not on this thread.
+    const entries = await hub.live.counted(runtime, copy);
+    const last = entries > 0 ? entries - 1 : null;
+    const key = newChatKey();
+    const workspace = chatWorkspace(config.dataDir, key);
+    await mkdir(workspace, { recursive: true });
+    await mkdir(join(config.dataDir, "repos"), { recursive: true });
+    const now = hub.now();
+    const titleOf = found.title ?? found.first;
+    const title = titleOf !== null ? Array.from(titleOf).slice(0, 80).join("") : null;
+    store.insertSession({
+      key,
+      connect: INTERNAL_CONNECT,
+      scope: "all",
+      title,
+      createdBy,
+      runtime,
+      profile: profile.id,
+      profilePinned: false,
+      model,
+      effort: null,
+      fast: null,
+      workspace,
+      cwd: found.cwd || null,
+      runtimeSessionId: found.id,
+      token: newToken(),
+      createdAt: now,
+      toldNotes: latestNote({ projectsOn: hub.deps.projectsOn?.() ?? true }),
+      lastActiveAt: now,
+      ...(ws !== null ? { ws } : {}),
+    });
+    log.info("hub", "session continued from the machine's own", { session: key, runtime, profile: profile.id, from: found.id, cwd: found.cwd });
+    const thread = openChat(hub, key, createdBy, title);
+    // What was said before stays in its transcript: the note links to the session's execution history, which shows it, at
+    // where it was when it came here (the pages open `?history=<session>&entry=<n>` links there).
+    const at = last !== null ? `&entry=${last}` : "";
+    const origin = { runtime: runtimeTitle(runtime), link: `?history=${key}${at}` };
+    const notice = runtime === "agy" ? code("station.session.imported", origin) : code("station.session.continued", { ...origin, cwd: found.cwd });
+    store.insertMessage({ thread: thread.id, ts: hub.nextTs(), authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text: render(notice, lang), notice });
+    store.setRead(createdBy, thread.id, store.lastEntry(thread.id));
+    return [key, thread];
+  };
+  if (runtime === "agy") {
+    return withAgyMachineFiles(found.id, found.path, profile.home, lang, imported, () => store.sessionOfRuntime("agy", found.id) !== null);
+  }
+  return imported(await copyTranscript(roots, found, sharedTranscripts(config.dataDir, runtime)));
 }

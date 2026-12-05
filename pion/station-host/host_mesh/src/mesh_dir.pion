@@ -1,0 +1,309 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+
+// The workspaces' mesh directory (mesh/scope-sync.ts `ScopeSync`, scope-directory.ts `ScopeDirectory`): a thread of
+// its own with its own connection to the store. Each full workspace is a scope of the endpoint's mesh, its roster
+// this station, its peers and the relays their issuers registered there; the endpoint is configured with the peers'
+// signed announcements (`iroh.meshConfigure`, through the plane), this station's own announced as the endpoint
+// describes it, and both kept level with each peer by `meshRelays.exchange` then `meshScopes.exchange`, only as a
+// roster or a record changes. Membership comes from the control plane's roster alone: a signed record never grants it.
+
+pub enum MeshDirMsg {
+  Peer(PeerRequest)
+  Heard(PeerReply)
+  Changed
+  // Hub state for `ws` (`scope` or `relays`) changed (scope-sync.ts `hubChanged`).
+  HubChanged(String)
+  // Incoming `stillfail/mesh-enrollment/1` request: enroll_id, authenticated remote node, JSON line.
+  Enroll(Int64, String, String)
+  // Active `op: "watch"` relay subscription events from `Plane`.
+  WatchUpdate(Int64, String)
+  WatchFlushed(Int64)
+  WatchClosed(Int64)
+  // The `relays` tool: action (`list`, `revoke`, `enroll`), workspace, node, name, by; answered as JSON text.
+  Tool(String, String, String, String, String, Channel[Result[String, String]])
+}
+
+pub struct MeshDirHandle {
+  input : Channel[MeshDirMsg]
+  peers : PeerQueue
+  answers : ReplyQueue
+  latch : RosterLatch
+}
+
+struct DirScope {
+  workspace : String
+  sid : String
+  // The roster's stations (this one first), and what the relay records add to them with their generations.
+  members : Array[String]
+  nodes : Array[String]
+  generations : Map[String, Int64]
+  relay_urls : Array[String]
+  globals : base_codec::Json
+  endpoint : base_codec::Json
+  records : Array[SignedRecord]
+  via_hub : Bool
+}
+
+enum DirAsked {
+  AskedRosters
+  Configure(String, String)
+  Remove(String)
+  Exchange(String, Int)
+  Revoke(String, String, Int64, String, Channel[Result[String, String]])
+}
+
+struct MeshDir {
+  db : sql_db::Db
+  seed : Bytes
+  id : String
+  plane : PlaneInbox
+  answers : ReplyQueue
+  said : Array[String]
+  scopes : Map[String, DirScope]
+  by_ws : Map[String, String]
+  applied : Map[String, String]
+  known : Array[String]
+  jobs : Map[String, DirJob]
+  asks : Map[Int64, DirAsked]
+  watchers : Map[Int64, RelayWatcher]
+  mut next : Int64
+  mut active : Int
+  mut configuring : Bool
+  mut reconcile_again : Bool
+  mut asking_rosters : Bool
+  mut rosters_again : Bool
+  mut last_rosters : base_codec::Json
+  mut roster_wait : Int64
+  mut roster_due : Int64
+  mut old_front : Bool
+  // The endpoint answered one of the directory's operations: it is on the mesh, its peers may be asked.
+  mut on_mesh : Bool
+}
+
+let MESH_SCOPES_TOKEN : Int64 = -2L
+
+// The station's seed as the directory's thread takes it (bytes never cross threads).
+pub fn seed_hex(seed : Bytes) -> String { crypto::bytes_to_hex(seed) }
+
+pub fn MeshDirHandle::start(w : World, s : Scope, data : String, seed_hex : String, plane : PlaneInbox) -> MeshDirHandle {
+  let h = MeshDirHandle::{ input: Channel::new(256), peers: PeerQueue::new(), answers: ReplyQueue::new(128), latch: RosterLatch::new() }
+  spawn(s, fn() -> Unit { while true { match h.peers.recv() { Some(r) => if r.is_cancelled() { r.discard_spool() } else if !h.input.send(Peer(r)) { break }; None => break } } })
+  spawn(s, fn() -> Unit { while true { match h.answers.recv() { Some(r) => if !h.input.send(Heard(r)) { break }; None => break } } })
+  spawn(s, fn() -> Unit { while h.latch.wait() { if !h.input.send(MeshDirMsg::Changed) { break } } })
+  spawn(s, fn() -> Unit {
+    let seed = match crypto::hex_to_bytes(seed_hex) { Some(b) if b.length() == 32 => b; _ => { io_eprintln(w, "mesh directory: no station key"); return } }
+    let id = match crypto::ed25519_public_key(seed) { Ok(p) => crypto::bytes_to_hex(p); Err(_) => { io_eprintln(w, "mesh directory: no station key"); return } }
+    let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => { io_eprintln(w, "mesh directory: " + e.message); return } }
+    let dir = MeshDir::{
+      db, seed, id, plane, answers: h.answers, said: [], scopes: Map::new(), by_ws: Map::new(), applied: Map::new(), known: [], jobs: Map::new(),
+      asks: Map::new(), watchers: Map::new(), next: 0L, active: 0, configuring: false, reconcile_again: false, asking_rosters: false, rosters_again: false,
+      last_rosters: base_codec::json_null(), roster_wait: 0L, roster_due: -1L, old_front: false, on_mesh: false,
+    }
+    dir.run(w, h)
+    db.close()
+  })
+  let _ = plane.mesh_dir.lock()
+  plane.mesh_dir.set(Some(h.input))
+  plane.mesh_dir.unlock()
+  let _ = plane.serve(["meshScopes.exchange", "meshRelays.exchange", "meshRelays.revoke"], base_codec::json_obj([]), h.peers, 0L)
+  let _ = plane.watch_rosters_latch(h.latch)
+  let _ = plane.mesh_watch(Reply::{ queue: h.answers, token: MESH_SCOPES_TOKEN, wake: 0L })
+  h
+}
+
+pub fn MeshDirHandle::stop(self : MeshDirHandle) -> Unit {
+  self.latch.close()
+  self.peers.close()
+  self.answers.close()
+  self.input.close()
+}
+
+// The `relays` tool's ask of the directory, waited for on the caller's thread (a wait pool's, never an actor's).
+pub fn PlaneInbox::mesh_tool(self : PlaneInbox, action : String, ws : String, node : String, name : String, by : String) -> Result[String, String] {
+  let input = match self.mesh_dir.lock() { Some(i) => Some(i); None => None }
+  self.mesh_dir.unlock()
+  let input = match input { Some(i) => i; None => return Err("native mesh relay control is not available") }
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  if !input.send(Tool(action, ws, node, name, by, reply)) { return Err("mesh directory stopped") }
+  match reply.recv_timeout(75000L) { Ok(Some(r)) => r; Ok(None) => Err("mesh directory stopped"); Err(_) => Err("mesh directory did not answer") }
+}
+
+fn MeshDir::run(self : MeshDir, w : World, h : MeshDirHandle) -> Unit {
+  self.ask_rosters()
+  while true {
+    let now = clock_monotonic_us() / 1000L
+    let wait = self.delay(now)
+    let got = if wait < 0L { match h.input.recv() { Some(m) => Ok(Some(m)); None => Ok(None) } } else { h.input.recv_timeout(wait) }
+    match got {
+      Ok(None) => break
+      Err(_) => ()
+      Ok(Some(Peer(req))) => self.serve(req, now)
+      Ok(Some(Heard(r))) if r.token == MESH_SCOPES_TOKEN => self.scopes_said(r.result)
+      Ok(Some(Heard(r))) => match self.asks.get(r.token) {
+        Some(a) => { let _ = self.asks.remove(r.token); self.heard(a, r, clock_monotonic_us() / 1000L) }
+        None => ()
+      }
+      Ok(Some(Changed)) => self.ask_rosters()
+      Ok(Some(HubChanged(ws))) => self.hub_changed(ws)
+      Ok(Some(Enroll(eid, remote, line))) => self.enroll(eid, remote, line)
+      Ok(Some(WatchUpdate(eid, line))) => self.watch_update(eid, line)
+      Ok(Some(WatchFlushed(eid))) => self.watch_flushed(eid)
+      Ok(Some(WatchClosed(eid))) => self.watch_closed(eid)
+      Ok(Some(Tool(action, ws, node, name, by, reply))) => self.tool(action, ws, node, name, by, reply)
+    }
+    let now = clock_monotonic_us() / 1000L
+    if self.roster_due >= 0L && now >= self.roster_due { self.roster_due = -1L; self.ask_rosters() }
+    self.pump(now)
+    for line in self.said { io_eprintln(w, "mesh directory: " + line) }
+    self.said.clear()
+  }
+  self.watchers_close_all()
+  for token in self.asks.keys() {
+    match self.asks[token] { Revoke(_, _, _, _, reply) => { let _ = reply.send(Err("station stopping")) }; _ => () }
+  }
+}
+
+fn MeshDir::delay(self : MeshDir, now : Int64) -> Int64 {
+  let mut best = if self.roster_due >= 0L { if self.roster_due > now { self.roster_due - now } else { 0L } } else { -1L }
+  for key in self.jobs.keys() {
+    let j = self.jobs[key]
+    if !j.running && j.due > now && (best < 0L || j.due - now < best) { best = j.due - now }
+  }
+  best
+}
+
+fn MeshDir::ask(self : MeshDir, what : DirAsked) -> Reply {
+  self.next += 1L
+  self.asks.set(self.next, what)
+  Reply::{ queue: self.answers, token: self.next, wake: 0L }
+}
+
+fn MeshDir::ask_rosters(self : MeshDir) -> Unit {
+  if self.asking_rosters { self.rosters_again = true; return }
+  self.asking_rosters = true
+  let _ = self.plane.mesh_rosters_to(self.ask(AskedRosters))
+}
+
+fn MeshDir::heard(self : MeshDir, a : DirAsked, r : PeerReply, now : Int64) -> Unit {
+  match a {
+    AskedRosters => {
+      self.asking_rosters = false
+      match r.result {
+        Ok(v) => {
+          self.last_rosters = v.json()
+          match self.apply_rosters() {
+            Ok(_) => ()
+            Err(e) => self.roster_failed(e, now)
+          }
+        }
+        Err(e) => self.roster_failed(e, now)
+      }
+      if self.rosters_again { self.rosters_again = false; self.ask_rosters() }
+    }
+    Configure(sid, word) => self.configured(sid, word, r.result, now)
+    Remove(sid) => {
+      self.configuring = false
+      match r.result {
+        Ok(_) => {
+          self.on_mesh = true
+          let left : Array[String] = []
+          for k in self.known { if k != sid { left.push(k) } }
+          self.known.clear()
+          for k in left { self.known.push(k) }
+          let _ = self.applied.remove(sid)
+        }
+        Err(e) => { self.front_failed(e, now); return }
+      }
+      self.reconcile()
+    }
+    Exchange(key, run) => self.exchange_heard(key, run, r, now)
+    Revoke(ws, node, generation, issuer, reply) => self.revoke_heard(ws, node, generation, issuer, reply, r.result)
+  }
+}
+
+// scope-sync.ts `#retryRoster`: the directory applied again after a pause that grows to a minute.
+fn MeshDir::roster_failed(self : MeshDir, why : String, now : Int64) -> Unit {
+  self.said.push("mesh directory update failed: " + why)
+  if why.contains("no operation mesh") { self.old_front = true; return }
+  self.roster_wait = if self.roster_wait == 0L { 1000L } else if self.roster_wait * 2L > 60000L { 60000L } else { self.roster_wait * 2L }
+  // timer: retry failed native directory application with backoff
+  self.roster_due = now + self.roster_wait
+}
+
+fn MeshDir::front_failed(self : MeshDir, why : String, now : Int64) -> Unit {
+  if why.contains("no operation mesh") {
+    if !self.old_front { self.said.push("the front is from before meshConfigure: the mesh directory waits for a front that takes it") }
+    self.old_front = true
+    return
+  }
+  self.roster_failed(why, now)
+}
+
+fn strs(v : base_codec::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(v, key) { Some(Arr(xs)) => { for x in xs { match x { Str(s) => out.push(s); _ => () } } }; _ => () }
+  out
+}
+
+/// global-relays.ts `globalRelaysOf`, as the scope's ways leave them on (`ours` off: none; `mesh:<node>` off: not it).
+fn global_relays(raw : base_codec::Json, off : Array[String]) -> Result[base_codec::Json, String] {
+  let xs = match raw { Arr(xs) if xs.length() <= 32 => xs; Null => []; _ => return Err("invalid global mesh registry") }
+  if off.contains("ours") { return Ok(base_codec::json_arr([])) }
+  let seen : Array[String] = []
+  let out : Array[base_codec::Json] = []
+  for r in xs {
+    let node = station_common::json_str_field(r, "node").unwrap_or("")
+    let addr = base_codec::json_get(r, "address").unwrap_or(base_codec::json_null())
+    if !is_mesh_key(node) || seen.contains(node) || station_common::json_str_field(addr, "id") != Some(node) { return Err("invalid global mesh relay") }
+    seen.push(node)
+    if !off.contains("mesh:" + node) { out.push(r) }
+  }
+  Ok(base_codec::json_arr(out))
+}
+
+/// scope-sync.ts `#roster`: each workspace's scope, its roster and the relay records of issuers still on it.
+fn MeshDir::apply_rosters(self : MeshDir) -> Result[Unit, String] {
+  let r = self.last_rosters
+  if !(base_codec::json_get(r, "current") is Some(Bool(true))) { return Ok(()) }
+  let next : Map[String, DirScope] = Map::new()
+  let items = match base_codec::json_get(r, "scopes") { Some(Arr(xs)) if xs.length() <= 32 => xs; _ => return Err("too many or duplicate mesh scopes") }
+  for item in items {
+    let sid = station_common::json_str_field(item, "scope").unwrap_or("")
+    let ws = station_common::json_str_field(item, "workspace").unwrap_or("")
+    let members = strs(item, "nodes")
+    if !is_mesh_key(sid) || next.contains(sid) || members.length() > 256 || !members.contains(self.id) { return Err("invalid mesh roster") }
+    for n in members { if !is_mesh_key(n) { return Err("invalid mesh roster") } }
+    let globals = global_relays(base_codec::json_get(item, "globals").unwrap_or(base_codec::json_null()), strs(item, "off"))?
+    let nodes : Array[String] = []
+    for n in members { nodes.push(n) }
+    let generations : Map[String, Int64] = Map::new()
+    let admitted : Array[SignedRecord] = []
+    for signed in relay_records(self.db, sid)? {
+      // (an issuer removed from the station roster can no longer grant transit)
+      let issuer = match base_codec::json_parse(signed.body) { Ok(v) => station_common::json_str_field(v, "issuer").unwrap_or(""); Err(_) => "" }
+      if !members.contains(issuer) { continue }
+      let record = relay_record_of(signed, sid, members)?
+      admitted.push(signed)
+      if record.revoked == 0 {
+        if !nodes.contains(record.node) { nodes.push(record.node) }
+        generations.set(record.node, record.generation)
+      }
+    }
+    match globals { Arr(gs) => { for g in gs { if nodes.contains(station_common::json_str_field(g, "node").unwrap_or("")) { return Err("conflicting or excessive mesh identities") } }; if nodes.length() + gs.length() > 256 { return Err("conflicting or excessive mesh identities") } }; _ => () }
+    next.set(sid, DirScope::{
+      workspace: ws, sid, members, nodes, generations, relay_urls: strs(item, "relayUrls"), globals,
+      endpoint: base_codec::json_get(item, "endpoint").unwrap_or(base_codec::json_null()), records: admitted,
+      via_hub: station_common::json_bool_field(item, "viaHub").unwrap_or(false),
+    })
+  }
+  self.scopes.clear()
+  self.by_ws.clear()
+  for sid in next.keys() { self.scopes.set(sid, next[sid]); self.by_ws.set(next[sid].workspace, sid) }
+  self.jobs_for_rosters()
+  self.reconcile()
+  self.watchers_notify("")
+  Ok(())
+}

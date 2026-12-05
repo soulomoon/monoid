@@ -115,12 +115,14 @@ export type DirectoryLoad = {
   bytes: number;
 };
 
+export type PersonLockAsk = { sub: string; root?: string; genesis?: string; after: number; named: string | null };
+
 /** What each of the directory's calls serves, as its load is counted (adminLoad); "other" for one not listed. */
 export const FAMILIES: Record<string, string> = {
   accountFor: "signin", appleAccount: "signin", linkApple: "signin", upsertUser: "signin", joinBySignIn: "signin", openToSignIn: "admin",
   me: "me", invitationsFor: "me", setOwnPicture: "me", deleteAccount: "me", revokeSessions: "me",
   isBeta: "beta",
-  seen: "sockets", closed: "sockets", stationConnected: "sockets", stationState: "sockets", stationLeft: "sockets", stationSaid: "sockets",
+  seen: "sockets", closed: "sockets", stationConnected: "sockets", stationState: "sockets", stationLeft: "sockets", stationSaid: "sockets", stationPersonLockAsks: "sockets",
   fetch: "sockets", webSocketMessage: "sockets", webSocketClose: "sockets", webSocketError: "sockets",
   enroll: "stations", isStation: "stations", verifyProvisionKey: "stations", createProvisionedEnrollment: "stations", pushTargets: "stations", addFeedback: "stations", fixedForStation: "stations", fixedUntold: "stations", reporterReply: "stations", toldFixed: "stations", markFixed: "stations",
   registerPush: "push", unregisterPush: "push", dropPush: "push", pushApps: "push",
@@ -132,16 +134,22 @@ for (const name of ["workspace", "createWorkspace", "updateWorkspace", "deleteWo
 for (const name of ["adminUsers", "setMayCreate", "adminPending", "setPending", "removePending", "setBlocked", "setBeta", "adminDeleteWorkspace", "adminCreateWorkspace", "adminSetLimits",
   "adminEnrollment", "adminWorkspaces", "inviteCodes", "createInviteCode", "revokeInviteCode", "adminFeedback", "setFeedbackStatus", "replyToFeedback", "adminLoad", "noteOperator", "isAdminAccount",
   "adminFeedbackItem", "adminAddOwners", "adminRemoveAdded", "recordAudit", "adminAudit", "auditName",
-  "adminKeys", "createAdminKey", "revokeAdminKey", "verifyAdminKey"]) FAMILIES[name] = "admin";
+  "adminKeys", "createAdminKey", "revokeAdminKey", "verifyAdminKey",
+  "adminHubConfig", "adminSetHubConfig", "adminRotateHubKey", "adminSetWorkspaceHub"]) FAMILIES[name] = "admin";
+FAMILIES.hubKeys = "me";
+FAMILIES.hubTokenContextForUser = "me";
+FAMILIES.hubTokenContextForStation = "stations";
 /** The tables that are this object's own, not moved into another cloud: its sockets' generations, the outbox to the
  * objects (made again as things change), its counts, the views as last told (`#told`: begun again by the next change,
  * at a version above any before), who opened its console (noteOperator: noted again as they open the other's), and
  * what its operators changed there (recordAudit: the console's own record, begun again in the other). */
-export const MOVE_SKIPPED = new Set(["outbox", "live", "hits", "told", "operators", "admin_audit"]);
+export const MOVE_SKIPPED = new Set(["outbox", "live", "hits", "told", "operators", "admin_audit", "hub_config"]);
 for (const name of ["moveExport", "moveImport", "moveAccounts"]) FAMILIES[name] = "admin";
 // The relays' list: the operator's (a relay's counters and its enrolling are "other"); the cron's reading of it.
 for (const name of ["relayList", "relayPut", "relayRemove", "relayToken", "relayTokenRevoke"]) FAMILIES[name] = "admin";
 FAMILIES.relaysNow = "broadcast";
+FAMILIES.relayQuarantineState = "broadcast";
+FAMILIES.relaySetQuarantined = "broadcast";
 /** What it runs for itself rather than being called for. */
 export const UNCOUNTED = new Set(["constructor", "handOff", "migrateStationMembers", "migrateFreePlan", "send", "settled", "sweep"]);
 
@@ -207,8 +215,9 @@ export function cleanPicture(value: unknown, origins: string[]): string | null {
   return typeof value === "string" && origins.some((origin) => isIconUrl(origin, value)) ? value : null;
 }
 
-/** What a workspace's view says alike to every member (directory.ts `#alike`), as kept to be told against. */
-export type AlikeView = Omit<WorkspaceView, "role" | "rev" | "rigs" | "lock_requests"> & { rigs: RigView[] };
+/** What a workspace's view says alike to every member (directory.ts `#alike`), as kept to be told against.
+ * `station_memberships` is deliberately excluded so it is never stored in `told`, diffed into pushed frames, or returned by mutations. */
+export type AlikeView = Omit<WorkspaceView, "role" | "rev" | "rigs" | "lock_requests" | "station_memberships"> & { rigs: RigView[] };
 
 /** Updated alike snapshot and told revision returned by `changed()` so callers can reuse them in `view()`. */
 export type ChangedView = { now: AlikeView; rev: number };
@@ -216,14 +225,14 @@ export type ChangedView = { now: AlikeView; rev: number };
 /** A view's lists, each by the key of its entries (what a device patches by). */
 const KEYED = { members: "sub", stations: "id", rigs: "id", invitations: "id", added: "email" } as const;
 
-/** What changed from `before` to `now`, told so (AccountEvent `workspace`): a manager's with the invitations and the
- * added, anyone else's without, as their views are. */
+/** What changed from `before` to `now`, told so (AccountEvent `workspace`): a manager's with the invitations and
+ * added, anyone else's without, as their views are (`station_memberships` is never pushed). */
 export function viewTold(before: AlikeView, now: AlikeView, manager: boolean): ViewTold {
   const told: Required<ViewTold> = { set: {}, unset: [], put: {}, gone: {} };
   const was = before as unknown as Record<string, unknown>;
   const is = now as unknown as Record<string, unknown>;
   for (const key of new Set([...Object.keys(was), ...Object.keys(is)])) {
-    if (key in KEYED) continue;
+    if (key === "station_memberships" || key in KEYED) continue;
     if (!(key in is)) told.unset.push(key);
     else if (JSON.stringify(was[key]) !== JSON.stringify(is[key])) told.set[key] = is[key];
   }

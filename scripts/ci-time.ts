@@ -30,7 +30,30 @@ type Step = { name: string; started_at: string | null; completed_at: string | nu
 type Job = { name: string; conclusion: string | null; started_at: string | null; completed_at: string | null; steps?: Step[] };
 type Run = { head_branch: string; head_sha: string; run_attempt: number; html_url: string; run_started_at: string };
 
-const api = <T>(path: string): T => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", maxBuffer: 64 << 20 }));
+const TRANSIENT_API_ERROR =
+  /\bHTTP (?:50[0234]|429)\b|\b(?:50[0234] (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|connection reset by peer|i\/o timeout|TLS handshake timeout|error connecting to api\.github\.com|ECONNRESET|ETIMEDOUT|socket hang up)\b/i;
+
+export function retryApi<T>(fn: () => T, opts?: { attempts?: number; sleepMs?: (ms: number) => void }): T {
+  const attempts = opts?.attempts ?? 4;
+  const sleep = opts?.sleepMs ?? ((ms: number) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  });
+  let lastErr: unknown;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = `${(err as { message?: string })?.message ?? ""}\n${(err as { stderr?: string })?.stderr ?? ""}`;
+      if (i === attempts || !TRANSIENT_API_ERROR.test(msg)) throw err;
+      sleep(i * 2000);
+    }
+  }
+  throw lastErr;
+}
+
+const api = <T>(path: string): T =>
+  retryApi(() => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", maxBuffer: 64 << 20 })));
 const secs = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 1000);
 
 export function timing(id: string, attempt?: number) {

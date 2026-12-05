@@ -92,7 +92,7 @@ function built(request: Request, answer: Response): Response {
   return answer;
 }
 
-/** The app's scripts that the build brotlis at the highest level beside them (apps/mbui/scripts/web-app.sh). */
+/** The app's scripts that the build brotlis at the highest level beside them (pion/app/scripts/web-app.sh). */
 const PACKED = /^\/mbui\/(app|host)\.js$/;
 
 /**

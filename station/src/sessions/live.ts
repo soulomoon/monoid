@@ -1,7 +1,7 @@
 // Live view of sessions: what a running turn is doing, told at its turning points (the phase, each step starting and
 // ending), how fast the model writes, what a session has going in the background and its checklist, and the
-// transcript's entries as each is written whole. It runs in the sessions' MoonBit program (station/mb, reader
-// `--sessions`, mb/src/reader/live.mbt), as the pseudo-actor `#live` of the hub's program, where a Claude session's
+// transcript's entries as each is written whole. It runs in the sessions' program (stillfail-pion, reader
+// `--sessions`, stillfail-pion), as the pseudo-actor `#live` of the hub's program, where a Claude session's
 // events are read; this is Node's shell of it (`LiveHub`): it says the program what the station tells it (another
 // runtime's events, a session at work, a listener, a deleted session) and answers what the program asks of it: where a
 // session's transcripts are, a read of what one gained, a page of its past and where the readers' reading of it stands
@@ -16,9 +16,8 @@ import { join } from "node:path";
 import type { BackgroundTask, LiveEvent, PlanItem } from "../agents/runtime.ts";
 import { liveClock, wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { type Answer, MbReader, engineOfSelection, fallbackModeOf, resolveReaderSelectionAsync } from "../read/mb-reader.ts";
-import { type TelemetryEngine, readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
+import { type Answer, MbReader, readerBinary } from "../read/mb-reader.ts";
+import { readerTelemetry } from "../read/reader-telemetry.ts";
 import type { TailState, TimelineEntry, TranscriptRef } from "../read/transcript.ts";
 import { type SessionUsage, noUsage } from "../read/usage.ts";
 import type { RuntimeKind } from "../agents/runtime.ts";
@@ -43,11 +42,11 @@ export type LiveMessage =
 
 export type Listener = (message: LiveMessage) => void;
 
-/// How long a session is still followed once its turn is over (`running`; live.mbt `held_after_ms`).
+/// How long a session is still followed once its turn is over (`running`; stillfail-pion `held_after_ms`).
 export const HELD_AFTER_MS = 2 * 60_000;
 
 /// Where a session's history is read off the main thread (the readers: sessions/agents.ts): where the reading of its
-/// transcripts stands there (mb/src/history `Tail` `snapshot`; null: none found), to go on from; and up to `limit`
+/// transcripts stands there (stillfail-pion `Tail` `snapshot`; null: none found), to go on from; and up to `limit`
 /// entries just before `before`, in brief or whole, with the index of the first and how many there are (`end`).
 export type History = {
   state(key: string): Promise<TailState[] | null>;
@@ -62,11 +61,11 @@ export type Locate = (key: string) => Promise<Located> | Located;
 export type AsyncLocate = (key: string, signal: AbortSignal) => Promise<Located>;
 
 /// A read of one transcript on from where its reading stood (none: from its start), with where it stands after (the
-/// readers' `tailRead`, mb/src/history `tail_read`): each entry told otherwise in brief carries that beside it
+/// readers' `tailRead`, stillfail-pion `tail_read`): each entry told otherwise in brief carries that beside it
 /// (`~brief`); a state that says `entries: false` is only counted.
 export type TailRead = (runtime: RuntimeKind, state: TailState | { path: string; runtime: RuntimeKind; entries?: false }) => Promise<{ start: number; entries: TimelineEntry[]; state: TailState }>;
 
-/// A session's checklist as carried over to the next station process (live.mbt `carried_plans`).
+/// A session's checklist as carried over to the next station process (stillfail-pion `carried_plans`).
 export type CarriedPlan = { key: string; at: number; items: (PlanItem & { id?: string })[]; creating: [string, number][] };
 
 /// What the program knows the live view's shell by.
@@ -105,8 +104,19 @@ export class LiveHub {
   #count: { of: (key: string) => SessionUsage | null; ask: (key: string) => void; flush?: (key: string) => Promise<void> } | null = null;
   /// Where what the sessions at work say goes (api/events.ts: every stream whose viewer sees them).
   heldTold: ((key: string, message: LiveMessage) => void) | null = null;
+  readonly #heldListeners = new Set<(key: string, message: LiveMessage) => void>();
+
+  /// Subscribes an additional observer to live events of running sessions (e.g. CMFT v2 draft streaming).
+  addHeldListener(listener: (key: string, message: LiveMessage) => void): () => void {
+    this.#heldListeners.add(listener);
+    return () => {
+      this.#heldListeners.delete(listener);
+    };
+  }
   /// Where each watched transcript's length goes as it changes (the store: its session's summary says it).
   lengths: ((key: string, n: number) => void) | null = null;
+  /// Running process identity (`actor.messageIdentity()`) for stamping live outbound platform posting tool calls.
+  identityOf: ((key: string) => { model: string | null; effort: string | null; runtime: string } | null) | null = null;
   /// Where a transcript's past is read (agents.ts: the readers); none (tests): here.
   history: History | null = null;
   /// Where what a watched transcript gains is read (agents.ts: the readers); none: the program's reader of its own.
@@ -365,15 +375,24 @@ export class LiveHub {
         let briefOf = (m: Json) => m;
         if (message?.type === "timeline") {
           message.usage = this.#usageOf(key);
-          const whole = (message.entries as Json[]).map(wholeOf);
-          const briefs = briefed ? whole : (message.entries as Json[]).map(briefOfRead);
+          const rawEntries = message.entries as Json[];
+          const identity = !briefed && rawEntries.length > 0 ? (this.identityOf?.(key) ?? null) : null;
+          const whole = rawEntries.map((e) => stampPostingIdentity(wholeOf(e), identity));
+          const briefs = briefed ? whole : rawEntries.map((e) => stampPostingIdentity(briefOfRead(e), identity));
           message.entries = whole;
           briefOf = (m: Json) => ({ ...m, entries: briefs });
         }
         for (const [id, inBrief, held] of to) {
           try {
-            if (held) this.heldTold?.(key, briefOf(message));
-            else {
+            if (held) {
+              const out = briefOf(message);
+              this.heldTold?.(key, out);
+              for (const fn of this.#heldListeners) {
+                try {
+                  fn(key, out);
+                } catch {}
+              }
+            } else {
               const sub = this.#subs.get(id);
               if (sub !== undefined) sub.listener(inBrief ? briefOf(message) : message);
             }
@@ -471,7 +490,7 @@ export class LiveHub {
   }
 }
 
-/// Where an entry read for the live view carries how it is told in brief (mb/src/history `brief`, which says it best of
+/// Where an entry read for the live view carries how it is told in brief (stillfail-pion `brief`, which says it best of
 /// the entry it read itself), where that is not the entry itself.
 const BRIEF = "~brief";
 /// An entry as read, whole.
@@ -479,15 +498,52 @@ const wholeOf = ({ [BRIEF]: _, ...e }: Json): TimelineEntry => e;
 /// An entry as read, in brief.
 const briefOfRead = (e: Json): TimelineEntry => e[BRIEF] ?? wholeOf(e);
 
-/// The MoonBit program's reader of the live view's own, where no readers are given (a test's): what a transcript
+const OWN_CHANNELS = new Set(["CHAT", "EMBER", "STILLFAIL"]);
+
+function stripPostingToolPrefix(tool: string): string {
+  for (const prefix of ["mcp__stillfail__", "stillfail__", "stillfail.", "mcp__ember__", "ember__", "ember."]) {
+    if (tool.startsWith(prefix)) return tool.slice(prefix.length);
+  }
+  return tool;
+}
+
+function isExternalPostingCall(e: Json): boolean {
+  if (e === null || typeof e !== "object" || e.kind !== "tool_call" || e.subagent === true) return false;
+  if (e.agentIdentity !== undefined && e.agentIdentity !== null) return false;
+  if (typeof e.tool !== "string" || typeof e.text !== "string") return false;
+  const tool = stripPostingToolPrefix(e.tool);
+  if (tool !== "chat_post" && tool !== "slack_api") return false;
+  let args: Json;
+  try {
+    args = JSON.parse(e.text);
+  } catch {
+    return false;
+  }
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return false;
+  if (tool === "chat_post") {
+    if (typeof args.to !== "string" || args.to === "" || typeof args.text !== "string" || args.text.trim() === "") return false;
+    const slash = args.to.indexOf("/");
+    const ch = slash >= 0 ? args.to.slice(0, slash) : args.to;
+    return ch !== "" && !OWN_CHANNELS.has(ch);
+  }
+  if (args.method !== "chat.postMessage" && args.method !== "chat.scheduleMessage") return false;
+  const p = args.params;
+  if (p === null || typeof p !== "object" || Array.isArray(p)) return false;
+  return typeof p.channel === "string" && p.channel !== "" && !OWN_CHANNELS.has(p.channel) && typeof p.text === "string" && p.text.trim() !== "";
+}
+
+function stampPostingIdentity(e: TimelineEntry, identity: { model: string | null; effort: string | null; runtime: string } | null): TimelineEntry {
+  if (identity === null || !isExternalPostingCall(e)) return e;
+  return { ...e, agentIdentity: identity };
+}
+
+/// The reader program's reader of the live view's own, where no readers are given (a test's): what a transcript
 /// gained read there as the readers read it (`tailRead`), off the main thread. Started as it is asked, on a directory of
 /// its own with an empty database (it reads transcripts, nothing of the station's store), and ended as soon as nothing
 /// is asked of it: one left running would outlive what started it (a test that never closes its hub).
 export class OwnReader {
   #dir: Promise<string> | null = null;
   #reader: MbReader | null = null;
-  #starting: Promise<MbReader> | null = null;
-  readonly #readers: ReaderSelectConfig | (() => ReaderSelectConfig) | undefined;
   /// What is asked and not answered yet, of which process.
   readonly #waiting = new Map<number, { reader: MbReader; resolve: (answer: Json) => void; reject: (error: Error) => void; at: number }>();
   #next = 0;
@@ -495,10 +551,6 @@ export class OwnReader {
   /// Readers being ended and not gone yet (one ended as its last answer came): `close` waits for them before it takes
   /// their directory away, a database of theirs still open in it.
   readonly #ending = new Set<Promise<unknown>>();
-
-  constructor(readers?: ReaderSelectConfig | (() => ReaderSelectConfig)) {
-    this.#readers = readers;
-  }
 
   tailRead(runtime: RuntimeKind, state: TailState | { path: string; runtime?: RuntimeKind; entries?: false }): Promise<{ start: number; entries: Json[]; state: TailState }> {
     return this.#ask("tailRead", { runtime, state });
@@ -508,8 +560,7 @@ export class OwnReader {
     if (this.#closed) throw new Error("the live view is closed");
     const dir = await (this.#dir ??= this.#made());
     if (this.#closed) throw new Error("the live view is closed");
-    const reader = this.#reader ?? (await (this.#starting ??= this.#startAsync(dir)));
-    if (this.#closed) throw new Error("the live view is closed");
+    const reader = this.#reader ??= this.#start(readerBinary(), dir);
     const id = ++this.#next;
     const at = wall.now();
     const answered = new Promise<Json>((resolve, reject) => this.#waiting.set(id, { reader, resolve, reject, at }));
@@ -523,21 +574,8 @@ export class OwnReader {
     return dir;
   }
 
-  async #startAsync(dir: string): Promise<MbReader> {
-    try {
-      const sel = await resolveReaderSelectionAsync("data", { config: this.#readers, logAt: "live" });
-      if (this.#closed) throw new Error("the live view is closed");
-      if (this.#reader !== null) return this.#reader;
-      const reader = this.#start(sel.primaryBinary, dir, engineOfSelection(sel), fallbackModeOf(sel.selection));
-      this.#reader = reader;
-      return reader;
-    } finally {
-      this.#starting = null;
-    }
-  }
-
-  #start(binary: string, dir: string, engine?: TelemetryEngine, fallbackMode?: string): MbReader {
-    const reader = new MbReader(binary, dir, { engine, fallbackMode });
+  #start(binary: string, dir: string): MbReader {
+    const reader = new MbReader(binary, dir);
     const ended = (error: Error) => {
       if (this.#reader === reader) this.#reader = null;
       const now = wall.now();

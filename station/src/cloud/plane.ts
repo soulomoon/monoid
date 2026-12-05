@@ -24,6 +24,8 @@ export type ControlPlaneShape = {
   /// A batch of notices (at most 50) for people's devices.
   /// `workspace`: a joined one's notices; absent, the home one's, as planes before that read.
   readonly notify: (notices: Notice[], workspace?: string) => Effect.Effect<void, Error>;
+  /// Obtains a Cloud-signed post-quantum ML-DSA-87 `monoid-hub+jwt` bound to this station's ML-DSA-87 `pkSha256`.
+  readonly hubToken: (pkSha256: string) => Effect.Effect<{ hub_url: string; token: string; expires_at: number; workspaces: string[] }, Error>;
   /// A batch of the mesh's spans; dropped where the provider takes none.
   readonly traces: (spans: unknown[]) => Effect.Effect<void, Error>;
   /// A batch of the station's log (OTLP JSON, ops/log-export.ts); dropped where the provider takes none.
@@ -94,6 +96,24 @@ export function makeControlPlane({ state, changes, key, up, provider, traceResou
           const plane = spec();
           // Signed over "<tag>:<origin>:<station>:<ts>:<sha256 of the body, hex>".
           await signedPost(state, key, plane.notifyPath, plane.notifyTag, workspace === undefined ? { notices } : { notices, workspace }, plane.name, plane.provider === "stillfail" ? state.request : fetch);
+        },
+        catch: (e) => e as Error,
+      }),
+    hubToken: (pkSha256) =>
+      Effect.tryPromise({
+        try: async () => {
+          const plane = spec();
+          if (plane.provider !== "stillfail") throw new Error("hub token is only issued by still.fail cloud");
+          const answer = await signedPost(state, key, "/v1/stations/hub/token", "stillfail-station-hub-token-v1", { pk_sha256: pkSha256 }, plane.name, state.request);
+          if (!answer || typeof answer.token !== "string" || typeof answer.hub_url !== "string" || typeof answer.expires_at !== "number") {
+            throw new Error("malformed station hub token response");
+          }
+          return {
+            hub_url: answer.hub_url,
+            token: answer.token,
+            expires_at: answer.expires_at,
+            workspaces: Array.isArray(answer.workspaces) ? answer.workspaces.filter((w: unknown): w is string => typeof w === "string") : [],
+          };
         },
         catch: (e) => e as Error,
       }),

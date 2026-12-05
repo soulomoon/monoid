@@ -1,4 +1,4 @@
-// chat_list searched (`searchChatList`) by the MoonBit reader (station/mb src/readops/search_chats.mbt; read/pool.ts
+// chat_list searched (`searchChatList`) by the reader (stillfail-pion; read/pool.ts
 // MOVED) as the worker searches it, on the same database: matches by a chat's title, its automatic one, its first
 // words, its latest words as edited, a session's key or title, letters of other cases; the station's, the home
 // workspace's and another's; limits of none, one and more; with and without the edits' index.
@@ -7,14 +7,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader searches chat_list as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader searches chat_list as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-search-chats-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   for (const [key, ws, title] of [["alpha-1", "home", "Deploy Bot"], ["beta-2", null, null], ["gamma-3", "w", "Ünïcode İstanbul"]] as const)

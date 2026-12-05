@@ -1,0 +1,90 @@
+import "host_runtime"
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+// The handover owner supplies the session and its existing station_store
+// thread/profile mappings. The pages carry the same three tables as Node.
+pub struct UsagePage {
+  pub table : String
+  pub rows : Array[Map[String,base_codec::Json]]
+}
+
+fn export_usage(db : sql_db::Db,workspace : String,home : String,key : String,accept : (UsagePage) -> Result[Unit,String]) -> Result[Unit,String] {
+  let fail = fn(e : sql_db::SqlError) -> String { e.message }
+  db.read_snapshot_err(fail,fn() -> Result[Unit,String] {
+    let session = base_codec::json_str(key)
+    match db.first("SELECT 1 FROM sessions WHERE key=? AND COALESCE(ws,?)=?",[session,base_codec::json_str(home),base_codec::json_str(workspace)]) {
+      Ok(Some(_)) if workspace != "" => ()
+      Ok(_) => return Err("session is outside the handover workspace")
+      Err(e) => return Err(e.message)
+    }
+    for table in ["usage","usage_files","session_usage"] {
+      let mut after : Option[base_codec::Json] = None
+      while true {
+        let rows = match station_store::chat_page(db,table,session,limit=station_store::HANDOVER_PAGE,after_cursor=after) {
+          Ok(rows) => rows; Err(e) => return Err(e.message)
+        }
+        if rows.length() == 0 { break }
+        let last = rows[rows.length()-1]
+        after = Some(if table == "usage" { base_codec::json_arr([sql_db::row_val(last,"at"),sql_db::row_val(last,"id")]) } else { sql_db::row_val(last,"path") })
+        accept(UsagePage::{table:table,rows:rows})?
+        if rows.length() < station_store::HANDOVER_PAGE { break }
+      }
+    }
+    Ok(())
+  })
+}
+
+// Run inside the transaction which imports the chat. A page error propagates
+// to that transaction, including a failure while reading the export.
+pub fn import_usage_in_tx(db : sql_db::Db,initial : station_store::HandoverImportState,key : String,read_pages : ((UsagePage) -> Result[Unit,String]) -> Result[Unit,String]) -> Result[station_store::HandoverImportState,String] {
+  if !initial.ws.starts_with("coming:") || initial.ws.length() == 7 { return Err("usage import needs a staged chat") }
+  if db.autocommit() { return Err("chat import requires a write transaction") }
+  match db.first("SELECT 1 FROM sessions WHERE key=? AND ws=?",[base_codec::json_str(key),base_codec::json_str(initial.ws)]) {
+    Ok(Some(_)) => (); Ok(None) => return Err("no destination session in this handover"); Err(e) => return Err(e.message)
+  }
+  let mut state = initial
+  read_pages(fn(p : UsagePage) -> Result[Unit,String] {
+    if p.table != "usage" && p.table != "usage_files" && p.table != "session_usage" { return Err("unexpected usage table") }
+    if p.rows.length() > station_store::HANDOVER_PAGE { return Err("usage page too large") }
+    for r in p.rows {
+      if p.table == "usage_files" {
+        let raw = match r.get("path") { Some(Str(path)) if path != "" => path; _ => return Err("invalid transcript path") }
+        let path = station_store::moved_path(raw,initial.from_data,initial.to_data)
+        match db.first("SELECT 1 FROM usage_files WHERE path=? AND session IS NOT ?",[base_codec::json_str(path),base_codec::json_str(key)]) {
+          Ok(Some(_)) => return Err("transcript belongs to another session"); Err(e) => return Err(e.message); _ => ()
+        }
+      }
+      match r.get("session") { Some(Str(s)) if s == key => (); _ => return Err("usage belongs to another session") }
+    }
+    match station_store::import_rows_in_tx(db,state,p.table,p.rows) {
+      Ok(pair) => { let (_,next) = pair; state = next; Ok(()) }
+      Err(e) => Err(e.message)
+    }
+  })?
+  Ok(state)
+}
+
+pub fn UpkeepHandle::export_chat_usage(self : UpkeepHandle,workspace : String,home : String,key : String,accept : (UsagePage) -> Result[Unit,String]) -> Result[Unit,String] {
+  if host_runtime::cancelled(self.token) { return Err("upkeep stopped") }
+  let db = match sql_db::Db::attach(self.database) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let result = export_usage(db,workspace,home,key,fn(p : UsagePage) -> Result[Unit,String] {
+    if host_runtime::cancelled(self.token) { return Err("upkeep stopped") }
+    accept(p)
+  })
+  db.close()
+  result
+}
+
+pub fn UpkeepHandle::import_chat_usage(self : UpkeepHandle,ctx : station_store::HandoverImportState,key : String,read_pages : ((UsagePage) -> Result[Unit,String]) -> Result[Unit,String]) -> Result[station_store::HandoverImportState,String] {
+  if host_runtime::cancelled(self.token) { return Err("upkeep stopped") }
+  let db = match sql_db::Db::attach(self.database) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let result = db.tx_err(fn(t : sql_db::Db) -> Result[station_store::HandoverImportState,String] {
+    let next = import_usage_in_tx(t,ctx,key,read_pages)?
+    if host_runtime::cancelled(self.token) { return Err("upkeep stopped") }
+    Ok(next)
+  },fn(e : sql_db::SqlError) -> String { e.message })
+  db.close()
+  result
+}

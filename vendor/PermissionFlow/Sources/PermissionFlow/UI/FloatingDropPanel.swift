@@ -6,6 +6,11 @@ import SwiftUI
 @available(macOS 13.0, *)
 @MainActor
 final class FloatingDropPanel: NSPanel {
+    /// stillfail: which edge of System Settings the panel attaches to without covering it.
+    enum PlacementEdge: Equatable {
+        case below, right, left, above
+    }
+
     private weak var panelController: PermissionFlowController?
     private let hostingView: NSHostingView<AnyView>
     private let sizingView: NSHostingView<AnyView>
@@ -16,6 +21,7 @@ final class FloatingDropPanel: NSPanel {
     /// the user is actively interacting with.
     private let sidebarWidth: CGFloat = 230
     private let screenInset: CGFloat = 12
+    private let panelGap: CGFloat = 8
     private let minimumPanelHeight: CGFloat = 96
     private let sizingHeightLimit: CGFloat = 4096
 
@@ -123,6 +129,45 @@ final class FloatingDropPanel: NSPanel {
         orderFrontRegardless()
     }
 
+    /// stillfail: fallback placement at the bottom center of the active screen when System Settings cannot be tracked,
+    /// avoiding the middle of the screen where System Settings' permission list normally sits.
+    func showAtScreenBottom() {
+        stopLaunchAnimation()
+        isAnimatingLaunch = false
+        alphaValue = 1
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = Self.bottomFallbackFrame(
+            in: screenFrame,
+            panelWidth: initialPanelWidth,
+            screenInset: screenInset,
+            measureHeight: { self.measuredPanelHeight(for: $0) }
+        )
+        if panelController?.panelPlacementEdge != .below {
+            panelController?.panelPlacementEdge = .below
+        }
+        setFrame(frame, display: true)
+        orderFrontRegardless()
+    }
+
+    /// stillfail: pure geometry for the tracking-timeout fallback at the bottom center of the visible screen.
+    static func bottomFallbackFrame(
+        in screenFrame: CGRect,
+        panelWidth: CGFloat = 420,
+        screenInset: CGFloat = 12,
+        measureHeight: (CGFloat) -> CGFloat
+    ) -> CGRect {
+        let width = min(panelWidth, max(1, screenFrame.width - (screenInset * 2)))
+        let height = measureHeight(width)
+        let minXBound = screenFrame.minX + screenInset
+        let maxXBound = screenFrame.maxX - screenInset - width
+        let x = minXBound <= maxXBound
+            ? max(minXBound, min(screenFrame.midX - (width * 0.5), maxXBound))
+            : minXBound
+        let y = screenFrame.minY + screenInset
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
     /// Displays the panel at the source frame used to start the launch motion.
     /// This is used before the target System Settings frame is known.
     func show(at sourceFrameInScreen: CGRect) {
@@ -191,54 +236,97 @@ final class FloatingDropPanel: NSPanel {
         }
 
         stopLaunchAnimation()
-        setFrame(target, display: false)
+        setFrame(target, display: true)
         orderFrontRegardless()
     }
 
     /// Calculates the final panel frame relative to the System Settings window.
-    /// The panel aligns to the trailing content area, stays underneath the
-    /// window, and is clamped to the visible frame of the matching screen.
+    /// stillfail: prefers below System Settings; when space below is too short and clamping would push the floating
+    /// panel over System Settings, falls back to right, left, or above so it does not cover the permission list.
     private func targetFrame(for settingsFrame: CGRect) -> CGRect {
         let screenFrame = NSScreen.screens
             .first(where: { $0.frame.intersects(settingsFrame) })?
             .visibleFrame ?? settingsFrame
 
-        // The helper panel is anchored to the trailing content area of System
-        // Settings rather than the full window width because the leading
-        // sidebar is not the user's active target.
-        let contentMinX = settingsFrame.minX + sidebarWidth
-        let availableContentWidth = max(240, settingsFrame.width - sidebarWidth)
-        let width = min(availableContentWidth, screenFrame.width - (screenInset * 2))
-        let height = measuredPanelHeight(for: width)
-
-        // This is the place to tune visual attachment if the panel feels too
-        // far from the bottom edge of System Settings.
-        //
-        // Current behavior:
-        //   y = settingsFrame.minY - height
-        // means "place the panel immediately below the tracked window frame".
-        //
-        // If the tracked frame still includes some visual framing/shadow, the
-        // panel will look separated by that amount. A manual tweak such as:
-        //
-        //   y = settingsFrame.minY - height + 28
-        //
-        // is effectively saying "treat the bottom 28pt as non-visual spacing
-        // and pull the panel upward".
-        //
-        // This is usually a better place for that adjustment than
-        // SettingsWindowTracker.appKitScreenFrame(...), because the intent here
-        // is clearly visual alignment of the floating panel, not coordinate
-        // conversion of the tracked window.
-        var origin = CGPoint(
-            x: contentMinX,
-            y: settingsFrame.minY - height
+        let resolved = Self.resolveTargetFrame(
+            for: settingsFrame,
+            in: screenFrame,
+            sidebarWidth: sidebarWidth,
+            screenInset: screenInset,
+            gap: panelGap,
+            measureHeight: { self.measuredPanelHeight(for: $0) }
         )
+        if panelController?.panelPlacementEdge != resolved.edge {
+            panelController?.panelPlacementEdge = resolved.edge
+        }
+        return resolved.frame
+    }
 
-        origin.x = max(screenFrame.minX + screenInset, min(origin.x, screenFrame.maxX - width - screenInset))
-        origin.y = max(screenFrame.minY + screenInset, min(origin.y, screenFrame.maxY - height - screenInset))
+    /// stillfail: pure geometry resolver shared by live layout and unit tests.
+    static func resolveTargetFrame(
+        for settingsFrame: CGRect,
+        in screenFrame: CGRect,
+        sidebarWidth: CGFloat = 230,
+        screenInset: CGFloat = 12,
+        gap: CGFloat = 8,
+        minimumSideWidth: CGFloat = 240,
+        measureHeight: (CGFloat) -> CGFloat
+    ) -> (frame: CGRect, edge: PlacementEdge) {
+        func clamp(_ value: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+            lo <= hi ? max(lo, min(value, hi)) : lo
+        }
 
-        return CGRect(origin: origin, size: CGSize(width: width, height: height))
+        let maxUsableWidth = max(1, screenFrame.width - (screenInset * 2))
+        let contentMinX = settingsFrame.minX + sidebarWidth
+        let availableContentWidth = max(minimumSideWidth, settingsFrame.width - sidebarWidth)
+        let width = min(availableContentWidth, maxUsableWidth)
+        let height = measureHeight(width)
+
+        let minXBound = screenFrame.minX + screenInset
+        let maxXBound = screenFrame.maxX - screenInset
+        let minYBound = screenFrame.minY + screenInset
+        let maxYBound = screenFrame.maxY - screenInset
+
+        // 1. Below System Settings (original alignment) when it fits without overlapping the window.
+        let belowY = settingsFrame.minY - height
+        if belowY >= minYBound && belowY + height <= maxYBound {
+            let x = clamp(contentMinX, minXBound, maxXBound - width)
+            return (CGRect(x: x, y: belowY, width: width, height: height), .below)
+        }
+
+        // 2. Right of System Settings when enough horizontal space exists.
+        let rightStart = settingsFrame.maxX + gap
+        let availableRight = maxXBound - rightStart
+        if availableRight >= minimumSideWidth {
+            let sideWidth = min(width, availableRight)
+            let sideHeight = measureHeight(sideWidth)
+            let y = clamp(settingsFrame.minY, minYBound, maxYBound - sideHeight)
+            return (CGRect(x: rightStart, y: y, width: sideWidth, height: sideHeight), .right)
+        }
+
+        // 3. Left of System Settings when enough horizontal space exists.
+        let leftLimit = settingsFrame.minX - gap
+        let availableLeft = leftLimit - minXBound
+        if availableLeft >= minimumSideWidth {
+            let sideWidth = min(width, availableLeft)
+            let sideHeight = measureHeight(sideWidth)
+            let x = leftLimit - sideWidth
+            let y = clamp(settingsFrame.minY, minYBound, maxYBound - sideHeight)
+            return (CGRect(x: x, y: y, width: sideWidth, height: sideHeight), .left)
+        }
+
+        // 4. Above System Settings when space exists above.
+        let aboveY = settingsFrame.maxY + gap
+        if aboveY + height <= maxYBound {
+            let x = clamp(contentMinX, minXBound, maxXBound - width)
+            return (CGRect(x: x, y: aboveY, width: width, height: height), .above)
+        }
+
+        // 5. Fallback when System Settings fills every side of the screen: sit at top-right so the permission list
+        // and +/- controls near the bottom remain unobstructed.
+        let x = clamp(maxXBound - width, minXBound, maxXBound - width)
+        let y = clamp(maxYBound - height, minYBound, maxYBound - height)
+        return (CGRect(x: x, y: y, width: width, height: height), .above)
     }
 
     /// Builds the starting frame for the launch animation around the source UI

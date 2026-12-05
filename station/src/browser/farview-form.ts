@@ -4,8 +4,9 @@
 // button clicked. Over the tab's agent port (farview-agent.ts), so what is typed is on no command line and in no log.
 import { randomBytes } from "node:crypto";
 import { askTab, evalIn } from "./farview-agent.ts";
-import { isSecureAutofillUrl, sameSiteHost } from "./psl.ts";
-import { FINDER, type FormAsks, type FormField, LOOK_SCRIPT, type SignInForm } from "./signin-form.ts";
+import type { LoginRule } from "./login-match.ts";
+import { isSecureAutofillUrl } from "./psl.ts";
+import { FINDER, type FormAsks, type FormField, LOOK_SCRIPT, type SignInForm, onSite } from "./signin-form.ts";
 import { hostOf } from "./view.ts";
 
 const nonce = () => randomBytes(8).toString("hex");
@@ -55,9 +56,16 @@ export class FarviewForm implements SignInForm {
     return hostOf(await this.url());
   }
 
-  async on(site: string): Promise<boolean> {
+  /// As signin-form.ts TabForm's: decided on the address read once, its origin locked for what is typed until the next.
+  /// Bitwarden `fill-for` (which passes a `rule`) is refused on Farview because Farview's `act:type` cannot verify the
+  /// origin atomically with the write.
+  async on(site: string, rule?: LoginRule): Promise<boolean> {
+    if (rule !== undefined) {
+      this.#expectedOrigin = null;
+      return false;
+    }
     const url = await this.url();
-    if (!isSecureAutofillUrl(url) || !sameSiteHost(hostOf(url), site)) {
+    if (!onSite(url, site)) {
       this.#expectedOrigin = null;
       return false;
     }
@@ -65,12 +73,12 @@ export class FarviewForm implements SignInForm {
     return true;
   }
 
+  /// The origin `on` decided on, while the tab is still on it (never one taken in its place: nothing before `on`).
   async #currentOrigin(): Promise<string | null> {
+    if (this.#expectedOrigin === null) return null;
     const url = await this.url();
-    if (!isSecureAutofillUrl(url)) return null;
-    const origin = new URL(url).origin;
-    if (this.#expectedOrigin !== null && origin !== this.#expectedOrigin) return null;
-    return origin;
+    if (!isSecureAutofillUrl(url) || new URL(url).origin !== this.#expectedOrigin) return null;
+    return this.#expectedOrigin;
   }
 
   async look(): Promise<FormAsks> {

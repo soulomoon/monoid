@@ -14,9 +14,11 @@ import { test } from "node:test";
 import { Effect } from "effect";
 import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, Signer, entryHash, next } from "../src/lock.ts";
-import { ASKED_MS, TAKEN_MS, held, pendingHeld, read } from "../src/views/lock.ts";
+import { CLOUD_WRITE_MS } from "../src/lock-pending.ts";
+import { held, pendingHeld, read } from "../src/views/lock.ts";
 import { call } from "./helpers.ts";
 import { ME, PHONE, elsewhere, genesis, grant, rig } from "./lock-rig.ts";
+import { jsonResponse } from "../src/testing.ts";
 import { stationLater } from "./station-fixture.ts";
 
 const A = "aa".repeat(32);
@@ -104,11 +106,21 @@ async function setUp(ids: string[]) {
   await run(inner.adb.personal().makeKey());
   await run(read(inner, "ws"));
   assert.equal(held(inner, "ws")?.head?.seq, 0);
-  const cloud = { posted: 0, hang: false };
+  const cloud = { posted: 0, hang: false, refuse: null as { status: number; code: string; message: string } | null, before: null as (() => void) | null };
   stationLater(r.host, (req) => {
     if (req.method !== "POST" || new URL(req.url).pathname !== "/v1/workspaces/ws/lock") return undefined;
     cloud.posted++;
-    return cloud.hang ? new Promise(() => {}) : undefined;
+    if (cloud.before !== null) {
+      const fn = cloud.before;
+      cloud.before = null;
+      fn();
+    }
+    if (cloud.hang) return new Promise(() => {});
+    if (cloud.refuse !== null) {
+      const ref = cloud.refuse;
+      return Promise.resolve(jsonResponse(ref.status, { error: ref.code, message: ref.message }));
+    }
+    return undefined;
   });
   // Another device's entry at the place this one signs next.
   const another = () => me!.sign(next("ws", stations.get(ids[0]!)!.head(), 1001, "member", { sub: "s3", email: "c@x.com", role: "member" }));
@@ -154,34 +166,58 @@ function refused(what: string, ms: number | null, answer: Record<string, unknown
 }
 const removedLast = (c: Entry[]) => c.at(-1)!.kind === "device.remove" && (c.at(-1)!.body as { id: string }).id === PHONE;
 
-test("an entry the lock's station refuses (another device's at its place): its lock read again, signed again after that entry, taken; the cloud never sent the one refused", async (t) => {
+test("an entry cloud CAS refuses (another device's at its place): 1-RTT 409 chain verified, signed again after that entry, committed to cloud and brought to station", async (t) => {
   const { r, inner, stations, cloud, another } = await setUp([A]);
   const st = stations.get(A)!;
-  st.say.pending = another();
+  cloud.before = () => {
+    const e = another();
+    r.cloud.chains.set("ws", [...r.cloud.chains.get("ws")!, e]);
+    st.chain.push(e);
+  };
   const { ms, answer } = await removePhone(r);
   t.diagnostic(`answered after ${ms} ms`);
   assert.ok(answer !== undefined && "ok" in answer, said("removeDevice", ms, answer));
   assert.equal(st.chain.length, 3);
-  assert.ok(removedLast(st.chain) && st.chain.at(-1)!.seq === 2, "signed after the other device's entry, taken by the station");
-  assert.deepEqual(held(inner, "ws")!.entries.map(entryHash), st.chain.map(entryHash), "held as the station keeps it");
-  await r.host.time.pass(500);
-  assert.equal(cloud.posted, 1, "the cloud sent only the one taken, behind");
-  assert.ok(removedLast(r.cloud.chains.get("ws")!) && r.cloud.chains.get("ws")!.length === 2, "the cloud's chain: the one signed again alone");
+  assert.ok(removedLast(st.chain) && st.chain.at(-1)!.seq === 2, "signed after the other device's entry, brought to station");
+  assert.deepEqual(held(inner, "ws")!.entries.map(entryHash), st.chain.map(entryHash), "held as cloud and station keep it");
+  assert.equal(cloud.posted, 2, "first attempt hit 409 conflict, second committed linearly");
+  assert.ok(removedLast(r.cloud.chains.get("ws")!) && r.cloud.chains.get("ws")!.length === 3);
 });
 
-test("refused by the lock's rules (its lock read again moves nothing), the cloud's POST unanswered: the call fails at once in the station's words, the cloud not sent it", async (t) => {
+test("refused by cloud rules (unmoved): fails immediately with lock_refused, zero pending", async (t) => {
   const { r, stations, cloud } = await setUp([A]);
-  stations.get(A)!.say.refuse = new CoreError("http_409", RULES, 409);
-  cloud.hang = true;
+  cloud.refuse = { status: 409, code: "lock_refused", message: RULES };
   const { ms, answer } = await removePhone(r);
   t.diagnostic(`refused after ${ms} ms`);
   assert.notEqual(ms, null, `no answer in ${LIMIT_MS} ms`);
-  refused("removeDevice, the cloud's POST unanswered", ms, answer, RULES);
+  refused("removeDevice, cloud rules refusal", ms, answer, "lock_refused");
   assert.ok(ms! <= 50, `answered after ${ms} ms`);
-  assert.equal(cloud.posted, 0);
+  assert.equal(cloud.posted, 1);
+  assert.equal(pendingHeld(r.core.inner, "ws").length, 0);
+  assert.equal(stations.get(A)!.chain.length, 1, "station never received refused entry");
 });
 
-test("a station refusing for another reason (another lock kept since; this device not let in): pending, the cloud not sent it", async (t) => {
+test("cloud unavailable (503) or hanging past CLOUD_WRITE_MS: fails closed with zero pending", async (t) => {
+  // 503 unavailable
+  const w1 = await setUp([A]);
+  w1.cloud.refuse = { status: 503, code: "unavailable", message: "cloud down" };
+  const r1 = await removePhone(w1.r);
+  assert.ok(r1.answer !== undefined && "error" in r1.answer, said("503", r1.ms, r1.answer));
+  assert.equal(pendingHeld(w1.r.core.inner, "ws").length, 0, "no offline pending");
+  assert.equal(held(w1.r.core.inner, "ws")!.entries.length, 1, "chain unchanged");
+
+  // Hanging past CLOUD_WRITE_MS
+  const w2 = await setUp([A]);
+  w2.cloud.hang = true;
+  const r2 = await removePhone(w2.r);
+  t.diagnostic(`cloud hang failed after ${r2.ms} ms`);
+  assert.ok(r2.answer !== undefined && "error" in r2.answer, said("hang", r2.ms, r2.answer));
+  assert.ok(r2.ms! >= CLOUD_WRITE_MS - 3_500 && r2.ms! <= CLOUD_WRITE_MS + 1_000, `timed out near CLOUD_WRITE_MS (${r2.ms} ms)`);
+  assert.equal(pendingHeld(w2.r.core.inner, "ws").length, 0, "no offline pending");
+  assert.equal(held(w2.r.core.inner, "ws")!.entries.length, 1, "chain unchanged");
+});
+
+test("a station refusing for another reason (another lock kept since; lock_unconfirmed): cloud CAS still commits immediately with zero pending", async (t) => {
   for (const why of ["another lock", "lock_unconfirmed"]) {
     const { r, stations, cloud } = await setUp([A]);
     const st = stations.get(A)!;
@@ -190,71 +226,22 @@ test("a station refusing for another reason (another lock kept since; this devic
     const { ms, answer } = await removePhone(r);
     t.diagnostic(`${why}: answered after ${ms} ms`);
     assert.ok(answer !== undefined && "ok" in answer, said(why, ms, answer));
-    assert.ok((answer as { ok: { pending?: unknown } }).ok.pending !== undefined, `${why}: answered as pending`);
-    assert.equal(cloud.posted, 0, why);
-    assert.equal(held(r.core.inner, "ws")!.entries.length, 1, `${why}: not held`);
-    assert.deepEqual(pendingHeld(r.core.inner, "ws").map((x) => x.entry.kind), ["device.remove"], why);
+    assert.equal((answer as { ok: { pending?: unknown } }).ok.pending, undefined, `${why}: committed via cloud CAS, not pending`);
+    assert.equal(cloud.posted, 1, why);
+    assert.equal(held(r.core.inner, "ws")!.entries.length, 2, `${why}: held immediately upon cloud CAS commit`);
+    assert.equal(pendingHeld(r.core.inner, "ws").length, 0, `${why}: zero pending`);
   }
 });
 
-test("one station takes the entry, another refuses it: the call succeeds, the cloud sent it behind", async (t) => {
-  const { r, stations, cloud, another } = await setUp([A, B]);
-  const b = stations.get(B)!;
-  b.say.pending = another();
-  b.say.delay = 100;
-  const { ms, answer } = await removePhone(r);
-  t.diagnostic(`answered after ${ms} ms`);
-  assert.ok(answer !== undefined && "ok" in answer, said("one took it", ms, answer));
-  assert.ok(removedLast(stations.get(A)!.chain), "A took it");
-  await r.host.time.pass(500);
-  assert.equal(cloud.posted, 1, "sent to the cloud behind");
-  assert.ok(removedLast(r.cloud.chains.get("ws")!));
-});
-
-test("one station refuses the entry, another takes it a moment after: the call succeeds, the refusal not its answer", async (t) => {
-  const { r, stations, another } = await setUp([A, B]);
-  const a = stations.get(A)!;
-  a.say.pending = another();
-  stations.get(B)!.say.delay = 100;
-  const { ms, answer } = await removePhone(r);
-  t.diagnostic(`answered after ${ms} ms`);
-  assert.ok(answer !== undefined && "ok" in answer, said("one took it after the other refused", ms, answer));
-  assert.ok(removedLast(stations.get(B)!.chain), "B took it");
-  assert.ok(ms! >= 100 && ms! <= 150, `answered after ${ms} ms`);
-});
-
-test("within a call's wait, one station refusing at 1 s by the lock's rules and the other silent: the refusal is the call's answer once its wait is over, the cloud not sent the entry", async (t) => {
+test("cloud CAS commits while one station is silent/slow and another is reachable: reachable station receives fast-path update", async (t) => {
   const { r, stations, cloud } = await setUp([A, B]);
-  const a = stations.get(A)!;
-  a.say.refuse = new CoreError("http_409", RULES, 409);
-  a.say.delay = 1_000;
   stations.get(B)!.say.silent = true;
-  const { ms, answer } = await removePhone(r);
-  t.diagnostic(`refused after ${ms} ms`);
-  refused("removeDevice, B silent", ms, answer, RULES);
-  assert.ok(ms! >= ASKED_MS && ms! <= ASKED_MS + 50, `answered after ${ms} ms`);
-  await r.host.time.pass(500);
-  assert.equal(cloud.posted, 0);
-});
-
-test("the same refusal coming at 5 s, past the call's wait: pending at the wait's end, then signed again after A's entry and taken (the gap closed)", async (t) => {
-  // Past the wait the cloud was asked too and took the entry at once; A's refusal at 5 s could not unsend it, and the
-  // cloud's chain forked from A's. Now the entry is pending at 3 s, the cloud not sent it; A's refusal has A read and
-  // what is pending decided again (views/lock.ts `deliver`): signed again after A's entry, which is about someone else.
-  const { r, stations, cloud, another } = await setUp([A, B]);
-  const a = stations.get(A)!;
-  a.say.pending = another();
-  a.say.delay = 5_000;
-  stations.get(B)!.say.silent = true;
+  stations.get(A)!.say.delay = 100;
   const { ms, answer } = await removePhone(r);
   t.diagnostic(`answered after ${ms} ms`);
-  assert.ok(answer !== undefined && "ok" in answer, said("refused at 5 s", ms, answer));
-  assert.ok(ms! >= ASKED_MS && ms! <= ASKED_MS + 50, `answered after ${ms} ms`);
-  assert.equal(cloud.posted, 0, "the cloud not sent it at the wait's end");
-  // (A refuses at 5 s; with B silent, what A said is gone by once the stations' wait is over, TAKEN_MS from the bring,
-  // a refusal not ending it; then it is signed again, and A takes it 5 s on, as it takes everything here)
-  await r.host.time.pass(TAKEN_MS + 5_000);
-  assert.deepEqual(a.chain.map((e) => e.kind), ["genesis", "member", "device.remove"], "A took it after another device's");
-  assert.equal(pendingHeld(r.core.inner, "ws").length, 0);
-  assert.equal(cloud.posted, 1, "the cloud sent it once A took it");
+  assert.ok(answer !== undefined && "ok" in answer, said("fast-path A while B silent", ms, answer));
+  assert.ok(removedLast(stations.get(A)!.chain), "A took fast-path update");
+  assert.ok(ms! >= 100 && ms! <= 250, `answered after ${ms} ms`);
+  assert.equal(cloud.posted, 1, "committed to cloud CAS first");
+  assert.ok(removedLast(r.cloud.chains.get("ws")!));
 });

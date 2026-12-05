@@ -1,0 +1,539 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_tools"
+
+test "CMFT R2 P1-1: mcp_only hides host_chat_tools in list, indirect station_tool lookup, and call while keeping chat_state" {
+  for name in station_tools::host_chat_tools() {
+    debug_assert(mcp_tool_hidden_for_session(true, name), "isolated hides " + name)
+    debug_assert(!mcp_tool_hidden_for_session(false, name), "non-isolated keeps " + name)
+    debug_assert(mcp_indirect_decl(true, name).is_err(), "indirect station_tool lookup blocks " + name)
+    debug_assert(mcp_indirect_decl(false, name).is_ok(), "non-isolated indirect lookup allows " + name)
+  }
+  debug_assert(!mcp_tool_hidden_for_session(true, "chat_state"), "chat_state remains allowed in mcp_only")
+  debug_assert(mcp_indirect_decl(true, "chat_state").is_ok(), "indirect station_tool lookup allows chat_state")
+}
+
+test "CMFT R2 P1-4: drop and stop_all synchronously cancel live MCP connections even without pool slots" {
+  let state = CmftState::new()
+  let spec = CmftMcpSpec::{ name: "cft", kind: "http", url: "http://127.0.0.1:9999/mcp", headers: [("Authorization", "Bearer t1")] }
+  state.mount("channel:c:cm:t1", [spec], 1000L)
+  let c1 = state.servers["channel:c:cm:t1"]["cft"].conn
+  debug_assert(!host_runtime::cancelled(c1.stop), "active before drop")
+  state.drop("channel:c:cm:t1")
+  debug_assert(host_runtime::cancelled(c1.stop), "drop synchronously cancels conn.stop")
+  debug_assert(!state.mounted("channel:c:cm:t1"), "session removed on drop")
+
+  state.mount("channel:c:cm:t2", [spec], 1000L)
+  let c2 = state.servers["channel:c:cm:t2"]["cft"].conn
+  debug_assert(!host_runtime::cancelled(c2.stop), "active before stop_all")
+  state.stop_all()
+  debug_assert(host_runtime::cancelled(c2.stop), "stop_all synchronously cancels all live connections")
+  debug_assert(!state.mounted("channel:c:cm:t2"), "all sessions cleared on stop_all")
+
+  // Already-cancelled station_stop marks new connections cancelled immediately.
+  let dead = host_runtime::CancelToken::new()
+  host_runtime::cancel(dead)
+  let c3 = CmftMcpConn::new(spec, dead)
+  debug_assert(host_runtime::cancelled(c3.stop), "new conn inherits cancelled station_stop")
+}
+
+test "CMFT R2 P1-5: legacy sse transport is rejected during dispatch validation before persistence" {
+  let servers = base_codec::json_obj([
+    (
+      "legacy",
+      base_codec::json_obj([
+        ("type", base_codec::json_str("sse")),
+        ("url", base_codec::json_str("https://cue.example/sse")),
+        ("auth", base_codec::json_str("bearer")),
+        ("token", base_codec::json_str("tok")),
+      ]),
+    ),
+  ])
+  match cmft_validate_session_mcp(servers, "https://cue.example") {
+    Err(e) => debug_assert(e.contains("SSE") && e.contains("http"), "explicit SSE rejection: " + e)
+    Ok(_) => panic("legacy sse transport must be rejected before dispatch ACK")
+  }
+}
+
+test "CMFT R2 P1-6: completed duplicate dispatch has no pending delivery and does not overwrite newer MCP config" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "core schema")
+  debug_assert(cmft_ensure_tables(db).is_ok(), "cmft schema")
+  let key = "channel:c:cm:t_cold"
+  let now = 1700001000000L
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at) VALUES(?1,'channel','all','T','u','claude','cc','/tmp','tok',?2,?2)",
+      [base_codec::json_str(key), sql_db::int64_to_json(now)],
+    ).is_ok(),
+    "seed session",
+  )
+  let tid = match cmft_home_thread(db, key, "T", "u", now) { Ok(id) => id; Err(e) => panic(e) }
+  let done_entry = station_store::NewMessage::{
+    thread: tid, ts: Some("m_old"), author_kind: "person", author: "u", agent_identity: None, text: Some("old"),
+    attachments: None, quotes: None, declared: None, client: Some("m_old"), card: None, options: None, proposal: None, at: now,
+  }
+  let (n1, _) = match db.tx(fn(t : sql_db::Db) -> Result[(Int64, Bool), sql_db::SqlError] {
+    station_store::insert_message_in_tx(t, done_entry, deliver_to=[key])
+  }) { Ok(v) => v; Err(e) => panic(e.message) }
+  // Still pending right after insert -> true.
+  debug_assert(cmft_inbound_delivery_pending(db, key, "m_old"), "pending delivery detected")
+  // Mark delivered -> completed duplicate must report false (no-op on replay).
+  debug_assert(
+    db.run("UPDATE deliveries SET delivered_at=?1 WHERE thread=?2 AND n=?3 AND session=?4", [sql_db::int64_to_json(now + 10L), sql_db::int64_to_json(tid), sql_db::int64_to_json(n1), base_codec::json_str(key)]).is_ok(),
+    "mark delivered",
+  )
+  debug_assert(!cmft_inbound_delivery_pending(db, key, "m_old"), "completed delivery is no longer pending")
+  db.close()
+}
+
+test "CMFT R2 P2-7: mount re-handshakes after failure with refreshed bearer and cancels old conn on URL change" {
+  let state = CmftState::new()
+  let key = "channel:c:cm:t_remount"
+  let spec1 = CmftMcpSpec::{ name: "cft", kind: "http", url: "http://127.0.0.1:9001/mcp", headers: [("Authorization", "Bearer bad")] }
+  state.mount(key, [spec1], 1000L)
+  let first_conn = state.servers[key]["cft"].conn
+  // Simulate failed handshake (e.g. expired bearer).
+  state.servers[key]["cft"].settled = true
+  state.servers[key]["cft"].failed = true
+  // Same URL with refreshed bearer MUST cancel old conn and create a fresh connection for re-handshake.
+  let spec1_refreshed = CmftMcpSpec::{ name: "cft", kind: "http", url: "http://127.0.0.1:9001/mcp", headers: [("Authorization", "Bearer good")] }
+  state.mount(key, [spec1_refreshed], 2000L)
+  let second_conn = state.servers[key]["cft"].conn
+  debug_assert(host_runtime::cancelled(first_conn.stop), "failed old conn cancelled on remount")
+  debug_assert(!host_runtime::cancelled(second_conn.stop), "new conn is live")
+
+  // Mark second conn healthy, then change URL under the same name -> old conn must be cancelled & replaced.
+  state.servers[key]["cft"].settled = true
+  state.servers[key]["cft"].failed = false
+  let spec2 = CmftMcpSpec::{ name: "cft", kind: "http", url: "http://127.0.0.1:9002/mcp", headers: [("Authorization", "Bearer good")] }
+  state.mount(key, [spec2], 3000L)
+  let third_conn = state.servers[key]["cft"].conn
+  debug_assert(host_runtime::cancelled(second_conn.stop), "old conn cancelled when same name changes URL")
+  debug_assert(third_conn.url == "http://127.0.0.1:9002/mcp", "new URL mounted")
+}
+
+test "CMFT R2 P2-8: cmft.usage is buffered when worker is missing/closed and flushed first on recovery" {
+  let state = CmftState::new()
+  let bridge = host_connects::CommaBridge::new()
+  // No worker registered yet: usage must be queued, not dropped.
+  cmft_send_usage_on(state, bridge, "cm", "{\"id\":\"u1\"}")
+  cmft_send_usage_on(state, bridge, "cm", "{\"id\":\"u2\"}")
+  debug_assert(state.pending_usage.get("cm").unwrap_or([]).length() == 2, "two usage reports buffered")
+
+  // Register a closed worker channel: still buffered, nothing lost.
+  let dead_ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(4)
+  dead_ch.close()
+  bridge.register_worker("cm", dead_ch)
+  cmft_send_usage_on(state, bridge, "cm", "{\"id\":\"u3\"}")
+  debug_assert(state.pending_usage.get("cm").unwrap_or([]).length() == 3, "three usage reports buffered on closed worker")
+
+  // Worker recovers: sending u4 flushes u1, u2, u3 first, then u4 in exact FIFO order.
+  let live_ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  bridge.register_worker("cm", live_ch)
+  cmft_send_usage_on(state, bridge, "cm", "{\"id\":\"u4\"}")
+  debug_assert(!state.pending_usage.contains("cm"), "pending queue drained on recovery")
+  let got : Array[String] = []
+  while true {
+    match live_ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => got.push(raw)
+      _ => break
+    }
+  }
+  debug_assert(got == ["{\"id\":\"u1\"}", "{\"id\":\"u2\"}", "{\"id\":\"u3\"}", "{\"id\":\"u4\"}"], "FIFO order preserved")
+}
+
+fn cmft_test_turn(seq : Int64, key : String) -> CmftTurn {
+  CmftTurn::{
+    seq, key, thread_key: "t1", connect_id: "cm", project_id: "p1", agent_id: "a1", cft_session_id: "s1", role: "router",
+    conversation_id: "cv1", runtime: "claude", model: "claude-sonnet-4-5", started_at: 1000L, after_at: 0L, after_rowid: 0L,
+    base: CmftUsage::{ input: 0L, output: 0L, cache_read: 0L, cache_write: 0L, cache_write_long: 0L },
+    buckets: Map::new(), tool_calls: 1, preview: "", last_draft_ms: 0L, last_sent: "", suppress: false,
+    text_steps: [], tool_steps: [], heartbeat_at: 0L,
+  }
+}
+
+fn cmft_test_usage_db(key : String) -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec(station_store::core_schema_ddl()).is_ok(), "core schema")
+  debug_assert(
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS usage_totals (session TEXT NOT NULL, runtime TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, calls INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session, runtime, model, fast)) WITHOUT ROWID;",
+    ).is_ok(),
+    "usage_totals schema",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,workspace,token,created_at,last_active_at) VALUES(?1,'channel','all','T','u','claude','cc','claude-sonnet-4-5','/tmp','tok',1000,1000)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed session",
+  )
+  db
+}
+
+test "CMFT R4 P1-1: per-session settling gate holds turn 2 until turn 1 flushes so turn 1 gets 120/45 and turn 2 gets 80/30" {
+  let key = "channel:c:cm:t_r4_exact"
+  let other_key = "channel:c:cm:t_r4_other"
+  let db = cmft_test_usage_db(key)
+  let counter = UsageCounter::new()
+  let state = CmftState::new()
+  state.counter = Some(counter)
+  let bridge = host_connects::CommaBridge::new()
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  bridge.register_worker("cm", ch)
+
+  // Turn 1 finishes while UsageCounter flush is still held.
+  let g1 = counter.changed_seq(key)
+  state.settling.push(CmftSettling::{ turn: cmft_test_turn(1L, key), turn_id: "t1", ended_at: 2000L, flush_gen: g1, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+  debug_assert(state.has_settling(key), "turn 1 in settling blocks turn 2 for the same session")
+  debug_assert(!state.has_settling(other_key), "settling never blocks other CMFT sessions")
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5000L), "tick does not drain while flush is pending")
+  debug_assert(ch.try_recv().is_err(), "no usage emitted while turn 1 flush is pending")
+
+  // Counter flushes turn 1's usage (120 input, 45 output) -> turn 1 settles and unblocks turn 2.
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,1,120,10,5,0,45)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed turn 1 usage_totals",
+  )
+  counter.mark_flushed([(key, g1)])
+  debug_assert(cmft_settle_tick_on(db, state, bridge, 5100L), "turn 1 drained on flush")
+  debug_assert(!state.has_settling(key), "session unblocked for turn 2 once turn 1 settled")
+
+  // Turn 2 now starts after turn 1 settled, reading turn 1's settled baseline (120/45), then finishes with delayed flush.
+  let (t2_base, t2_buckets) = match cmft_read_usage(db, key) { Ok(v) => v; Err(e) => panic(e) }
+  let t2 = cmft_test_turn(2L, key)
+  cmft_advance_turn_baseline(t2, t2_base, t2_buckets)
+  let g2 = counter.changed_seq(key)
+  state.settling.push(CmftSettling::{ turn: t2, turn_id: "t2", ended_at: 3000L, flush_gen: g2, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+  debug_assert(state.has_settling(key), "turn 2 in settling blocks turn 3")
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5200L), "turn 2 waits for g2 flush")
+
+  // Counter flushes cumulative session usage = 200 input, 75 output (+80/+30 for turn 2).
+  debug_assert(
+    db.run(
+      "UPDATE usage_totals SET calls=2, input=200, cache_read=14, cache_write=7, output=75 WHERE session=?1",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "update usage_totals for turn 2",
+  )
+  counter.mark_flushed([(key, g2)])
+  debug_assert(cmft_settle_tick_on(db, state, bridge, 5300L), "turn 2 drained on flush")
+  debug_assert(!state.has_settling(key), "settling empty after turn 2")
+
+  let got : Array[(Int64, Int64)] = []
+  while true {
+    match ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => {
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+        let inp = match base_codec::json_get(j, "input_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        let outp = match base_codec::json_get(j, "output_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        got.push((inp, outp))
+      }
+      _ => break
+    }
+  }
+  debug_assert(got.length() == 2, "two usage events emitted")
+  debug_assert(got[0] == (120L, 45L), "turn 1 attributed exact 120/45")
+  debug_assert(got[1] == (80L, 30L), "turn 2 attributed exact 80/30")
+  db.close()
+}
+
+test "CMFT R4 P1-2: SQL read error in cmft_read_usage after counter flush stays queued with backoff and emits once on recovery" {
+  let key = "channel:c:cm:t_r4_sqlerr"
+  let db = cmft_test_usage_db(key)
+  let counter = UsageCounter::new()
+  let state = CmftState::new()
+  state.counter = Some(counter)
+  let bridge = host_connects::CommaBridge::new()
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  bridge.register_worker("cm", ch)
+
+  let g1 = counter.changed_seq(key)
+  state.settling.push(CmftSettling::{ turn: cmft_test_turn(1L, key), turn_id: "t1", ended_at: 2000L, flush_gen: g1, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+  // UsageCounter generation ALREADY succeeded, but SQLite read fails during settlement.
+  counter.mark_flushed([(key, g1)])
+  debug_assert(db.exec("DROP TABLE usage_totals;").is_ok(), "drop usage_totals to inject SQL read error")
+
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5000L), "SQL read error does not drain settling")
+  debug_assert(ch.try_recv().is_err(), "never emit 0-token usage on SQL read error")
+  debug_assert(state.settling.length() == 1 && state.settling[0].retry_at_mono == 6000L, "settling kept with 1s retry backoff")
+  debug_assert(state.has_settling(key), "session remains blocked while SQL read retry is pending")
+
+  // Before backoff elapses, tick stays quiet.
+  debug_assert(!cmft_settle_tick_on(db, state, bridge, 5500L), "respects backoff before retry")
+  debug_assert(ch.try_recv().is_err(), "still zero usage emitted before recovery")
+
+  // Database table recovers with real non-zero usage; next tick after backoff emits exactly once.
+  debug_assert(
+    db.exec(
+      "CREATE TABLE usage_totals (session TEXT NOT NULL, runtime TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, calls INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session, runtime, model, fast)) WITHOUT ROWID;",
+    ).is_ok(),
+    "restore usage_totals",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,1,150,12,6,0,60)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed recovered usage_totals",
+  )
+  debug_assert(cmft_settle_tick_on(db, state, bridge, 6000L), "drains once SQL read recovers")
+  debug_assert(state.settling.length() == 0, "settling queue empty after successful emit")
+
+  let mut emitted = 0
+  while true {
+    match ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => {
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+        let inp = match base_codec::json_get(j, "input_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        let outp = match base_codec::json_get(j, "output_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        debug_assert(inp == 150L && outp == 60L, "exact non-zero usage emitted on recovery")
+        emitted = emitted + 1
+      }
+      _ => break
+    }
+  }
+  debug_assert(emitted == 1, "exactly one cmft.usage emitted")
+  db.close()
+}
+
+test "CMFT R4 wakeup: settling turn with retry_at_mono == 0 arms bounded actor delay instead of -1" {
+  let key = "channel:c:cm:t_r4_wake"
+  let state = CmftState::new()
+  debug_assert(cmft_turns_delay_on(state, 5000L) == -1L, "idle state has no delay")
+  state.settling.push(CmftSettling::{ turn: cmft_test_turn(1L, key), turn_id: "t1", ended_at: 2000L, flush_gen: 1L, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+  let d = cmft_turns_delay_on(state, 5000L)
+  debug_assert(d >= 0L && d <= CMFT_USAGE_SETTLE_POLL_MS, "settling turn waiting for flush guarantees bounded actor wakeup")
+  state.settling[0].retry_at_mono = 6200L
+  debug_assert(cmft_turns_delay_on(state, 5000L) == 1200L, "backoff retry_at_mono still governs exact retry delay")
+}
+
+test "CMFT R5 P1-1: compact_chat and retry_failed reject settling CMFT session before writing turns or starting runner" {
+  let key = "channel:c:cm:t_r5_gate"
+  let db = cmft_test_usage_db(key)
+  debug_assert(cmft_ensure_tables(db).is_ok(), "cmft schema")
+  debug_assert(
+    db.run(
+      "INSERT INTO cloud_channel_sessions(chat_key,transport,connect_id,thread_key,outbound_mode,meta_json,session_mcp_json,updated_at) VALUES(?1,'connect','cm','t_r5_gate','mcp_only','{}','{}',1000)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed cloud_channel_sessions",
+  )
+  let tid = match cmft_home_thread(db, key, "T", "u", 1000L) { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(
+    db.run(
+      "INSERT INTO turns(id,session_key,kind,outcome,declared,thread,about_thread,about_n,started_at,ended_at) VALUES('t_prev',?1,'message','failed','need_human',?2,?2,1,1000,1500)",
+      [base_codec::json_str(key), sql_db::int64_to_json(tid)],
+    ).is_ok(),
+    "seed prior failed turn",
+  )
+
+  let owner = wt_test_owner("/tmp/cmft-r5-gate")
+  // Session is no longer in `owner.active`, but its previous turn is still settling (flush held).
+  owner.cmft.settling.push(CmftSettling::{ turn: cmft_test_turn(1L, key), turn_id: "t_prev", ended_at: 1500L, flush_gen: 1L, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+
+  match compact_chat_preflight(db, owner, key) {
+    Err(e) => debug_assert(e == "session is busy", "compact rejected while settling: " + e)
+    Ok(_) => panic("compact_chat must reject settling CMFT session")
+  }
+  let retry_body = "{\"thread\":" + tid.to_string() + ",\"seq\":1}"
+  match retry_failed_preflight(db, owner, key, retry_body) {
+    Err((code, e)) => debug_assert(code == 409 && e == "session is busy", "retry_failed rejected while settling: " + e)
+    Ok(_) => panic("retry_failed must reject settling CMFT session")
+  }
+  let cnt = match db.first("SELECT COUNT(*) AS n FROM turns WHERE session_key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => row_int(r, "n"); _ => -1L }
+  debug_assert(cnt == 1L, "no new turn row written while settling")
+  debug_assert(owner.active.get(key).is_none(), "no runner started while settling")
+
+  // Once settling drains, both preflights pass.
+  owner.cmft.settling.clear()
+  debug_assert(compact_chat_preflight(db, owner, key).is_ok(), "compact allowed after settling drains")
+  debug_assert(retry_failed_preflight(db, owner, key, retry_body).is_ok(), "retry_failed allowed after settling drains")
+  db.close()
+}
+
+test "CMFT R6: single-read deliver_pending prepare fails closed on cloud_channel_sessions/usage_totals error without failed_input and recovers cleanly" {
+  let key = "channel:c:cm:t_r6_prep"
+  let db = cmft_test_usage_db(key)
+  debug_assert(cmft_ensure_tables(db).is_ok(), "cmft schema")
+  debug_assert(
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS handed_over (session TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS letters (thread INTEGER, n INTEGER, at INTEGER, text TEXT); CREATE TABLE IF NOT EXISTS letter_deliveries (session TEXT, thread INTEGER, n INTEGER, delivered_at INTEGER);",
+    ).is_ok(),
+    "pending_batches auxiliary schema",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO cloud_channel_sessions(chat_key,transport,connect_id,thread_key,outbound_mode,meta_json,session_mcp_json,updated_at) VALUES(?1,'connect','cm','t_r6_prep','mcp_only','{}','{}',1000)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed cloud_channel_sessions",
+  )
+  let tid = match cmft_home_thread(db, key, "T", "u", 1000L) { Ok(id) => id; Err(e) => panic(e) }
+  let msg = station_store::NewMessage::{
+    thread: tid, ts: Some("m_r6"), author_kind: "person", author: "u", agent_identity: None, text: Some("hello"),
+    attachments: None, quotes: None, declared: None, client: Some("m_r6"), card: None, options: None, proposal: None, at: 1000L,
+  }
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[(Int64, Bool), sql_db::SqlError] {
+      station_store::insert_message_in_tx(t, msg, deliver_to=[key])
+    }).is_ok(),
+    "queue pending delivery",
+  )
+  let srow = match db.first("SELECT * FROM sessions WHERE key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => panic("session row") }
+
+  // Fresh owner (empty in-memory `reported`, simulating restart/takeover).
+  let owner = wt_test_owner("/tmp/cmft-r6-prep")
+  let counter = UsageCounter::new()
+  owner.cmft.counter = Some(counter)
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  owner.comma_bridge.register_worker("cm", ch)
+
+  // 1) Transient cloud_channel_sessions SQL error must NOT fold to None or poison failed_input.
+  debug_assert(db.exec("DROP TABLE cloud_channel_sessions;").is_ok(), "inject cloud_channel_sessions read error")
+  debug_assert(deliver_pending_cmft_prepare(db, owner, key, 5000L).is_err(), "cloud_channel_sessions SQL error propagates as Err")
+  debug_assert(!owner.failed_input.contains(key), "failed_input not poisoned on cloud_channel_sessions error")
+  debug_assert(owner.cmft.baseline_retry_mono == 6000L, "1s retry backoff armed")
+  debug_assert(cmft_turns_delay_on(owner.cmft, 5000L) == 1000L, "actor wakeup delay armed for retry")
+  match pending_batches(db, owner.notices) {
+    Ok(bs) => debug_assert(bs.length() == 1, "expected 1 pending batch, got " + bs.length().to_string())
+    Err(e) => panic("pending_batches error: " + e.message)
+  }
+
+  // Restore cloud_channel_sessions, then inject usage_totals SQL error.
+  debug_assert(cmft_ensure_tables(db).is_ok(), "restore cloud_channel_sessions")
+  debug_assert(
+    db.run(
+      "INSERT INTO cloud_channel_sessions(chat_key,transport,connect_id,thread_key,outbound_mode,meta_json,session_mcp_json,updated_at) VALUES(?1,'connect','cm','t_r6_prep','mcp_only','{}','{}',1000)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "re-seed cloud_channel_sessions",
+  )
+  debug_assert(db.exec("DROP TABLE usage_totals;").is_ok(), "inject usage_totals read error")
+  debug_assert(deliver_pending_cmft_prepare(db, owner, key, 6000L).is_err(), "usage_totals SQL error propagates as Err")
+  debug_assert(!owner.failed_input.contains(key), "failed_input not poisoned on usage_totals error")
+  debug_assert(!owner.cmft.turns.contains(key), "no zero-baseline turn opened on SQL error")
+
+  // 2) Restore usage_totals with 1000/400 historical tokens: original pending message prepares cleanly without new input.
+  debug_assert(
+    db.exec(
+      "CREATE TABLE usage_totals (session TEXT NOT NULL, runtime TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, calls INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session, runtime, model, fast)) WITHOUT ROWID;",
+    ).is_ok(),
+    "restore usage_totals",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,5,1000,0,0,0,400)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed historical 1000/400 usage",
+  )
+  let prep = match deliver_pending_cmft_prepare(db, owner, key, 7000L) {
+    Ok(Some(p)) => p
+    Ok(None) => panic("expected Some(CmftPrepared) for CMFT connect session")
+    Err(e) => panic("expected recovery Ok: " + e)
+  }
+
+  // 3) Prove ZERO second DB read: even if both tables vanish before cmft_turn_started_on, it starts cleanly using `prep`.
+  debug_assert(db.exec("DROP TABLE cloud_channel_sessions; DROP TABLE usage_totals;").is_ok(), "prove no second DB read")
+  cmft_turn_started_on(db, owner.cmft, owner.comma_bridge, key, srow, Some(prep), 3000L, 7000L)
+  let t = owner.cmft.turns[key]
+  debug_assert(t.base.input == 1000L && t.base.output == 400L, "baseline captured historical 1000/400 from single read")
+  let _ = owner.cmft.turns.remove(key)
+
+  // 4) Restore usage_totals with current turn delta (+120/+45 -> 1120/445); settlement reports exact (120, 45).
+  debug_assert(
+    db.exec(
+      "CREATE TABLE usage_totals (session TEXT NOT NULL, runtime TEXT NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL, calls INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_long INTEGER NOT NULL, output INTEGER NOT NULL, PRIMARY KEY (session, runtime, model, fast)) WITHOUT ROWID;",
+    ).is_ok(),
+    "recreate usage_totals for settle",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,6,1120,0,0,0,445)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed settled 1120/445 usage",
+  )
+  let g1 = counter.changed_seq(key)
+  owner.cmft.settling.push(CmftSettling::{ turn: t, turn_id: "t_r6", ended_at: 4000L, flush_gen: g1, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+  counter.mark_flushed([(key, g1)])
+  debug_assert(cmft_settle_tick_on(db, owner.cmft, owner.comma_bridge, 7100L), "turn settles cleanly")
+
+  let mut usage_events = 0
+  while true {
+    match ch.try_recv() {
+      Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => {
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+        let inp = match base_codec::json_get(j, "input_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        let outp = match base_codec::json_get(j, "output_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+        debug_assert(inp == 120L && outp == 45L, "only current turn delta 120/45 reported, historical 1000/400 excluded")
+        usage_events = usage_events + 1
+      }
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(usage_events == 1, "exactly one cmft.usage emitted")
+  db.close()
+}
+
+test "CMFT R3 P1-2: counter read failure or slow wait never emits fake final usage and retries with backoff until recovery" {
+  let key = "channel:c:cm:t_r3_retry"
+  let db = cmft_test_usage_db(key)
+  let counter = UsageCounter::new()
+  let state = CmftState::new()
+  state.counter = Some(counter)
+  let bridge = host_connects::CommaBridge::new()
+  let ch : Channel[host_connects::CommaOutboundCmd] = Channel::new(8)
+  bridge.register_worker("cm", ch)
+
+  let g1 = counter.changed_seq(key)
+  state.settling.push(CmftSettling::{ turn: cmft_test_turn(1L, key), turn_id: "t1", ended_at: 2000L, flush_gen: g1, retry_at_mono: 0L, backoff_ms: CMFT_USAGE_RETRY_MIN_MS })
+
+  // Even after 60s of pending wait, never emit a fake 0-token final or drop the settling turn.
+  cmft_settle_tick_on(db, state, bridge, 65000L)
+  debug_assert(ch.try_recv().is_err(), "no fake final emitted while pending past 60s")
+  debug_assert(state.settling.length() == 1, "settling item preserved while pending")
+
+  // Counter reports schema/read failure: flushed_at does NOT advance, retry backoff is armed, zero fake usage emitted.
+  counter.mark_failed([(key, g1)])
+  debug_assert(counter.flushed_at(key) == 0L, "failure does not advance flushed generation")
+  cmft_settle_tick_on(db, state, bridge, 66000L)
+  debug_assert(ch.try_recv().is_err(), "no fake final emitted on failure")
+  debug_assert(state.settling.length() == 1 && state.settling[0].retry_at_mono == 67000L, "backoff armed for 1s")
+
+  // Once backoff elapses, tick re-requests counter.changed_seq(key) with a fresh generation.
+  cmft_settle_tick_on(db, state, bridge, 67000L)
+  let g2 = state.settling[0].flush_gen
+  debug_assert(g2 > g1 && state.settling[0].retry_at_mono == 0L, "retry scheduled new generation")
+
+  // Counter recovers and writes real usage_totals -> full tokens emitted cleanly.
+  debug_assert(
+    db.run(
+      "INSERT INTO usage_totals(session,runtime,model,fast,calls,input,cache_read,cache_write,cache_write_long,output) VALUES(?1,'claude','claude-sonnet-4-5',0,1,150,12,6,0,60)",
+      [base_codec::json_str(key)],
+    ).is_ok(),
+    "seed recovered usage_totals",
+  )
+  counter.mark_flushed([(key, g2)])
+  cmft_settle_tick_on(db, state, bridge, 67100L)
+  debug_assert(state.settling.length() == 0, "settling cleared on recovery")
+  match ch.try_recv() {
+    Ok(Some(host_connects::CommaOutboundCmd::Notify("cmft.usage", raw))) => {
+      let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+      let inp = match base_codec::json_get(j, "input_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      let outp = match base_codec::json_get(j, "output_tokens") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+      debug_assert(inp == 150L && outp == 60L, "full recovered tokens emitted")
+    }
+    _ => panic("expected recovered cmft.usage")
+  }
+  db.close()
+}

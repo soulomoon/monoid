@@ -116,12 +116,12 @@ test("a directory in a protected folder is asked of still.fail Helper, not looke
   assert.deepEqual(helper.asked, [{ op: "files.stat", path: dir, follow: true, roots: [join(h, "Desktop")], protect: [] }]);
   // One the helper says is gone, or a file: refused as that.
   const gone = new Places({ mac: true, home: h, helper: fakeHelper(() => Promise.reject(Object.assign(new Error("no such file"), { code: "ENOENT" }))) });
-  await assert.rejects(gone.directory(dir, { lang: "en" }), (e: any) => e instanceof PlaceRefused && e.code === "gone" && e.message.includes(dir));
+  await assert.rejects(gone.directory(dir, { lang: "en" }), (e: any) => e instanceof PlaceRefused && e.reason === "gone" && e.message.includes(dir));
   const file = new Places({ mac: true, home: h, helper: fakeHelper(() => ({ dir: false, file: true })) });
-  await assert.rejects(file.directory(dir, { lang: "zh" }), (e: any) => e.code === "not_a_directory" && e.message === `${dir} 不是文件夹`);
+  await assert.rejects(file.directory(dir, { lang: "zh" }), (e: any) => e.reason === "not_a_directory" && e.message === `${dir} 不是文件夹`);
   // Off macOS nothing is protected: looked at directly, as before.
   const elsewhere = new Places({ mac: false, home: h, helper });
-  await assert.rejects(elsewhere.directory(dir, { lang: "en" }), (e: any) => e.code === "gone");
+  await assert.rejects(elsewhere.directory(dir, { lang: "en" }), (e: any) => e.reason === "gone");
   assert.equal(helper.asked.length, 1);
   rmSync(h, { recursive: true });
 });
@@ -164,8 +164,8 @@ test("with no helper, a protected folder is looked at by a child process, killed
   const asked = places.directory(dir, { lang: "en", agent: true });
   // Asked again meanwhile: the same look, not a second process.
   const again = places.directory(dir, { lang: "en", agent: true });
-  await assert.rejects(asked, (e: any) => e instanceof PlaceRefused && e.code === "timeout" && e.message.startsWith(`Couldn't check ${dir} within 1 seconds. macOS protects this folder`));
-  await assert.rejects(again, (e: any) => e.code === "timeout");
+  await assert.rejects(asked, (e: any) => e instanceof PlaceRefused && e.reason === "timeout" && e.message.startsWith(`Couldn't check ${dir} within 1 seconds. macOS protects this folder`));
+  await assert.rejects(again, (e: any) => e.reason === "timeout");
   ticking = false;
   assert.ok(ticks > 10, `the station's thread went on meanwhile (${ticks})`);
   assert.equal(pids.length, 1);
@@ -185,7 +185,7 @@ test("with no helper, a protected folder that answers is used as the child found
   });
   const places = new Places({ mac: true, home: h, helper, probe: nodeProbe, started: (pid) => pids.push(pid) });
   assert.equal(await places.directory(dir, { lang: "en" }), dir);
-  await assert.rejects(places.directory(join(h, "Library", "Mobile Documents", "nope"), { lang: "zh" }), (e: any) => e.code === "gone" && e.message.endsWith("不存在"));
+  await assert.rejects(places.directory(join(h, "Library", "Mobile Documents", "nope"), { lang: "zh" }), (e: any) => e.reason === "gone" && e.message.endsWith("不存在"));
   assert.equal(helper.asked.length, 0);
   assert.equal(pids.length, 2);
   for (const pid of pids) assert.throws(() => process.kill(pid, 0), (e: any) => e.code === "ESRCH");
@@ -239,7 +239,7 @@ test("a grant the helper lacks refuses naming the folder, its window put up once
   const places = new Places({ mac: true, home: h, helper: helper.files });
   // A person's: in their words, where to allow it.
   await assert.rejects(places.directory(dir, { lang: "zh" }), (e: any) => {
-    assert.ok(e instanceof PlaceRefused && e.code === "grant" && e.grant === "desktop" && e.window === "up");
+    assert.ok(e instanceof PlaceRefused && e.reason === "grant" && e.grant === "desktop" && e.window === "up");
     assert.ok(e.message.startsWith(`station 需要「桌面」（${top}）的权限才能使用 ${dir}。`), e.message);
     return true;
   });
@@ -248,7 +248,7 @@ test("a grant the helper lacks refuses naming the folder, its window put up once
   for (const b of both) {
     assert.equal(b.status, "rejected");
     const e = (b as PromiseRejectedResult).reason;
-    assert.equal(e.code, "grant");
+    assert.equal(e.reason, "grant");
     assert.ok(e.message.includes(`needs permission for Desktop (${top})`), e.message);
     assert.ok(e.message.includes("call the permissions tool with request=desktop, post what it says with chat_post kind=need_human"), e.message);
   }
@@ -283,7 +283,7 @@ test("a file attached from a protected folder is copied by still.fail Helper, or
   assert.deepEqual(copied, [path]);
   assert.deepEqual(scopes, [{ roots: [join(h, "Desktop")], protect: [] }]);
   // Over what may be attached: refused, nothing left behind.
-  await assert.rejects(places.file(path, into, { lang: "en", agent: true }, 2), (e: any) => e.code === "too_large");
+  await assert.rejects(places.file(path, into, { lang: "en", agent: true }, 2), (e: any) => e.reason === "too_large");
   assert.equal(readdirSync(into).length, 1);
   // One outside them: itself, for its caller to look at as before.
   assert.equal(await places.file(join(h, "a.txt"), into, { lang: "en" }, 50), join(h, "a.txt"));

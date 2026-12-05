@@ -1,4 +1,4 @@
-// Messages read merged with their latest edit by the MoonBit reader (station/mb src/readops/messages.mbt; read/pool.ts
+// Messages read merged with their latest edit by the reader (stillfail-pion; read/pool.ts
 // MOVED) as the worker reads them: a session's undelivered messages and letters (`pendingDeliveries`), the question a
 // need names (`stateQuestion`), a chat's card still waiting with its post (`reviewPendingCard`); on messages edited,
 // with files and quotes (right and wrong), letters in and out, agents' identities, cards answered and not.
@@ -7,14 +7,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads merged messages as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads merged messages as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-messages-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   store.insertSession({ key: "s", connect: "ember", runtime: "claude", profile: "cc", workspace: "/w", token: "s", createdAt: 1, lastActiveAt: 1, ws: null } as Parameters<Store["insertSession"]>[0]);

@@ -1,4 +1,4 @@
-// The MoonBit reader (station/mb, read/mb-reader.ts) answers what it has been moved to as the worker it replaces
+// The reader (stillfail-pion, read/mb-reader.ts) answers what it has been moved to as the worker it replaces
 // answers it: the same reads on the same database, step by step, give the same answers.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,16 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbReader, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbReader, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import type { Answer, Ready } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// The checkpoints' answers on a database written and read the same way each time, by the reader `mb` names (the
-/// MoonBit one's program, or none: the worker).
+/// reader's program, or none: the worker).
 async function checkpoints(mb: string | null): Promise<unknown[]> {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-"));
   const path = join(data, "stillfail.db");
@@ -48,7 +48,7 @@ async function checkpoints(mb: string | null): Promise<unknown[]> {
   }
 }
 
-test("the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)", () => {
+test("the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)", () => {
   assert.notEqual(binary, null);
 });
 

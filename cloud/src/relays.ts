@@ -8,44 +8,54 @@ import type { MeshRelay } from "./mesh-relay-registry";
 // through (经中继北京).
 import type { WayView } from "./types";
 
-/** One relay of the cloud's list: a relay, or (`target`) a way into the relay at `target` for devices alone, through a
- * machine their line reaches well and whose line to that relay is good (Beijing's to Hong Kong's: a phone in the
- * mainland reaches Beijing well, a station in Tokyo Hong Kong; 2026-10-08, bft). `name` "" is none. */
-export type Listed = { url: string; name: string; target: string | null };
+/** One relay of the cloud's list: a relay, or (`target`) a way into the relay at `target` through a
+ * machine whose line to that relay is good (Beijing's to Hong Kong's: a phone or station in the
+ * mainland reaches Beijing well, a peer in Tokyo Hong Kong; 2026-10-08, bft). `name` "" is none.
+ * `quarantined` marks a dead official relay temporarily excluded from active distribution until it
+ * reports load again or passes a reachability probe (relay-registry.ts). */
+export type Listed = { url: string; name: string; target: string | null; quarantined?: boolean };
 /** The relays as the cloud has them: its own and its list. */
 export type Relays = { own: string; listed: Listed[]; mesh?: MeshRelay[] };
 
 /** This cloud's own relay. */
 export const ownRelay = (env: { PUBLIC_ORIGIN: string; RELAY_URL?: string }): string => env.RELAY_URL || env.PUBLIC_ORIGIN;
 
-/** The relays a station and a device home on: the cloud's own first, then its list's, each once. */
+/** Active relays a station and a device home on: the cloud's own first, then its non-quarantined list, each once. */
 export const relayUrls = (r: Relays): string[] => {
+  const out = [r.own];
+  for (const l of r.listed) if (l.target === null && !l.quarantined && !out.some((u) => sameUrl(u) === sameUrl(l.url))) out.push(l.url);
+  return out;
+};
+
+/** Every listed relay including quarantined ones (for probing, admin console, and target validation). */
+export const allRelayUrls = (r: Relays): string[] => {
   const out = [r.own];
   for (const l of r.listed) if (l.target === null && !out.some((u) => sameUrl(u) === sameUrl(l.url))) out.push(l.url);
   return out;
 };
 
-/** What a station or a device is told about the relays: the one, as before, all of them, and the names of those named.
- * A device (`device`) is told of the ways into them as well, as `relay_entries`, and `relay_entry_targets` which relay
+/** What a station or a device is told about the relays: the one, as before, all active ones, and the names of those named.
+ * When `includeEntries` is true, also tells of the ways into them as `relay_entries`, and `relay_entry_targets` which relay
  * is on the other side of each. An entry is not another relay: putting both among `relay_urls` registers the same key
- * twice and the connections displace each other. New clients choose an entrance within the relay connection; older
- * ones dial each entry on an endpoint of its own. A station is not told the entries. */
-export function relays(r: Relays, device = false): { mesh_relays?: MeshRelay[]; relay_url: string; relay_urls: string[]; relay_names: Record<string, string>; relay_entries?: string[]; relay_entry_targets?: Record<string, string> } {
+ * twice and the connections displace each other. New clients and stations choose an entrance within the relay connection;
+ * older ones ignore `relay_entries` or dial each entry on an endpoint of its own. */
+export function relays(r: Relays, includeEntries = false): { mesh_relays?: MeshRelay[]; relay_url: string; relay_urls: string[]; relay_names: Record<string, string>; relay_entries?: string[]; relay_entry_targets?: Record<string, string> } {
   const own = relayUrls(r);
   const isOwn = (url: string) => own.some((u) => sameUrl(u) === sameUrl(url));
   const entries: string[] = [];
   const targets: Record<string, string> = {};
-  if (device) {
+  if (includeEntries) {
     for (const l of r.listed) {
-      if (l.target === null || isOwn(l.url) || entries.some((u) => sameUrl(u) === sameUrl(l.url))) continue;
-      entries.push(l.url);
+      if (l.target === null || l.quarantined || isOwn(l.url) || entries.some((u) => sameUrl(u) === sameUrl(l.url))) continue;
       const relay = own.find((u) => sameUrl(u) === sameUrl(l.target!));
-      if (relay !== undefined) targets[l.url] = relay;
+      if (relay === undefined) continue;
+      entries.push(l.url);
+      targets[l.url] = relay;
     }
   }
   const named = (url: string) => r.listed.find((l) => sameUrl(l.url) === sameUrl(url) && l.name !== "")?.name;
   const names = Object.fromEntries([...own, ...entries].flatMap((url) => (named(url) ? [[url, named(url)!]] : [])));
-  return { ...(r.mesh?.length ? { mesh_relays: r.mesh } : {}), relay_url: own[0]!, relay_urls: own, relay_names: names, ...(device ? { relay_entries: entries, relay_entry_targets: targets } : {}) };
+  return { ...(r.mesh?.length ? { mesh_relays: r.mesh } : {}), relay_url: own[0]!, relay_urls: own, relay_names: names, ...(includeEntries ? { relay_entries: entries, relay_entry_targets: targets } : {}) };
 }
 
 /** What a relay is called: its name on the list, else its host. */

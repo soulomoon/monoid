@@ -1,27 +1,32 @@
 // What a session's actor is and asks of the station: its types (what a turn declares, a snapshot handed to the next
 // station, what it needs of the store, a chat surface and the hub), and the station's side of what it does that is not
 // the program's yet (formatting what the agent is handed, its prompt, opening its runtime session, the station's
-// notices). The actor itself runs in the MoonBit program (mb/src/reader/actor_run.mbt), the hub holding a shell of
+// notices). The actor itself runs in the reader (stillfail-pion), the hub holding a shell of
 // each (mb-actor.ts) that answers it with these.
 import { presetCopyOf, presetInstructions } from "./presets.ts";
-import { RenewRefused } from "../accounts/console.ts";
+import { RenewRefused, ShareNotLent } from "../accounts/console.ts";
 import { markNotice } from "./chat.ts";
 import { sessionSkills } from "./agent-home.ts";
 import { extractSlashInvocations, formatSkillInvocations, type ResolvedSkill } from "./skills.ts";
 import { writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { sessionTmpDir } from "./footprint.ts";
 import { Clock } from "effect";
 import type { MbActor } from "./mb-actor.ts";
 import type { AgentDriver, AgentSession, BackgroundTask, FailureReason, LiveEvent, OpenOptions, Profile, RuntimeEvent, TurnOutcome } from "../agents/runtime.ts";
-import { afresh as afreshNote, backgroundStopped, cleared, continuedHere, formatCardChoices, formatInbound, formatWidgetModels, personTag, readMemory, resumeLost, sessionInstructions } from "../agents/instructions.ts";
+import type { SessionGitIdentity } from "../ops/git-identity.ts";
+import { type CommaMemory, afresh as afreshNote, backgroundStopped, cleared, continuedHere, formatCardChoices, formatInbound, formatWidgetModels, isolatedSessionInstructions, personTag, readMemory, resumeLost, sessionInstructions } from "../agents/instructions.ts";
+import { platform } from "../platform/index.ts";
 import { hasUntold, latest as latestNote, nextTold, untold } from "../agents/migrations.ts";
-import { unreadableDirAsync, unreadableDirMessage } from "../ops/files.ts";
+import { unreadableDirAsync, unreadableDirCode } from "../ops/files.ts";
 import { Places } from "../ops/places.ts";
 import { log } from "../ops/log.ts";
+import { chars } from "../agents/live.ts";
 import { Said, tr, stationLang } from "../ops/i18n.ts";
-import { failureOf, modelLimitOf, runtimeKind, runtimeLabel, type RuntimeKind } from "../agents/runtime.ts";
+import { type Coded, code, coded, failedCode, type NoticeCode, reasonOf, render, unitsCut } from "../ops/notice-code.ts";
+import { failureOf, modelLimitOf, ModelUnsupportedError, runtimeKind, runtimeLabel, type RuntimeKind } from "../agents/runtime.ts";
 import { CommandMissing } from "../agents/runner.ts";
-import { type CardChoice, type DeliveryCardState, type Handed, type MessageRow, type PendingMessage, type RunChange } from "../store/rows.ts";
+import { type CardChoice, type DeliveryCardState, type Handed, type MessageRow, type PendingMessage, type RunChange, type SessionRow } from "../store/rows.ts";
 import { PostBlocksUnavailable } from "../store/post-blocks.ts";
 import { WidgetSourcesUnavailable } from "../store/widget-sources.ts";
 import { STATION_AUTHOR, STILLFAIL_SURFACE } from "../store/rows.ts";
@@ -45,13 +50,20 @@ export const timed = (text: string, now: number) => `[Delivered at ${new Date(no
 
 
 /// The reasons a failed turn can be taken up again by a press of its notice's 重试 (`retryFailed`), as a person's reply
-/// would: what failed was the provider's or the connection's, or not said (`other`), and nothing of the person's (an
-/// account's sign-in, its allowance, a refusal) has to change first.
-const AGAIN = ["network", "model", "other", "exited"];
+/// would: what failed was the provider's or the connection's, or not said (`other`).
+const AGAIN = ["network", "model", "model_unsupported", "other", "exited"];
+
+/// The reasons a failed turn can be resumed by a press of its notice's 继续 (`retryFailed`): clearly external limits or
+/// refusals where the person can resume once ready rather than reporting a still.fail bug.
+const CONTINUE = ["rate_limit", "blocked", "denied", "context"];
 
 /// A turn that failed for one of `AGAIN`'s reasons and waits on nothing: its notice offers 重试.
 const failedAgain = (turn: { outcome: string | null; declared: string | null; detail: string | null }) =>
   turn.outcome === "failed" && turn.declared === null && AGAIN.some((reason) => (turn.detail ?? "").startsWith(`${reason}:`));
+
+/// A turn that failed for one of `CONTINUE`'s reasons and waits on nothing: its notice offers 继续.
+const failedContinue = (turn: { outcome: string | null; declared: string | null; detail: string | null }) =>
+  turn.outcome === "failed" && turn.declared === null && CONTINUE.some((reason) => (turn.detail ?? "").startsWith(`${reason}:`));
 
 /// A turn that completed in no state after the station stopped asking it again (`giveUp`): its notice (回复即可继续)
 /// offers 重试 too, as every notice that says a reply goes on does (the user, 2026-11-14).
@@ -61,9 +73,9 @@ const givenUp = (turn: { outcome: string | null; declared: string | null }) => t
 export const cutOffByRestart = (turn: { outcome: string | null; declared: string | null; detail: string | null }) =>
   turn.outcome === "aborted" && turn.declared === null && turn.detail === "other: cut off by restart";
 
-/// A turn its notice's 重试 takes up again.
+/// A turn its notice's 重试 or 继续 takes up again.
 export const retryable = (turn: { outcome: string | null; declared: string | null; detail: string | null }) =>
-  failedAgain(turn) || givenUp(turn) || cutOffByRestart(turn);
+  failedAgain(turn) || failedContinue(turn) || givenUp(turn) || cutOffByRestart(turn);
 
 
 export type TurnFor = { profile: string | null; person: string | null; thread: number | null };
@@ -89,7 +101,7 @@ export type SessionStore = {
   postsAfter(key: string, messages: readonly { thread: number; n: number }[]): (string | null)[];
   cardEndedByMessage(thread: number, n: number): [MessageRow, any] | null;
   pendingCard(thread: number): [MessageRow, any] | null;
-  /// What a turn that said no state asked (actor_run.mbt `on_turn_ended`, mb-actor.ts `cardAsks`, `keepAsk`): the
+  /// What a turn that said no state asked (stillfail-pion `on_turn_ended`, mb-actor.ts `cardAsks`, `keepAsk`): the
   /// session's recent threads, an agent's question there, and whether a card there was closed since (ms).
   recentSessionThreads(session: string): { threads: { thread: { id: number } }[] };
   askingMessage(thread: number, about: number | null, during: [number, number]): [MessageRow, MessageRow[]] | null;
@@ -161,7 +173,7 @@ export type SessionDeps = {
   chat(connect: string): Surface | undefined;
   driver(runtime: RuntimeKind): AgentDriver;
   /// The profile a session's runtime starts on now: its own while usable, else another that can take it on (`holding`:
-  /// its process has work going in the background, kept on an account nearly full; `across`: before a turn, so another
+  /// its process has work going in the background, kept on its account unless that cannot run it; `across`: before a turn, so another
   /// runtime's when none of its own can run it, accounts.ts `runOn`; `forceCap`: bypasses account concurrency caps).
   runOn(key: string, holding?: boolean, across?: boolean, forceCap?: boolean): Profile & { spelling?(model: string): string | null };
   /// Async version of `runOn` that claims a cross-station concurrency slot when the chosen profile is borrowed.
@@ -170,8 +182,11 @@ export type SessionDeps = {
   releaseClaim?(key: string): void;
   /// A turn ran into the allowance of `ranOn`, the profile its process was started on (null: the session's own), or
   /// `model`'s own limit there (that model alone passed over on it): the profile left and the one moved to, when it moved,
+  /// `{ retry, credit: true }` when a billed-per-use key should wait and retry before failing over,
   /// or `{ paused: "session_cap", ... }` when only capped accounts remain.
-  spend(key: string, ranOn: string | null, model?: string | null): [string, string] | { paused: "session_cap"; profile: string; profileId: string; active: number; cap: number } | null;
+  spend(key: string, ranOn: string | null, model?: string | null, message?: string, reason?: string, tried?: readonly string[]): [string, string] | { paused: "session_cap"; profile: string; profileId: string; active: number; cap: number } | { retry: number; credit: true } | null;
+  /// A turn completed on session `key`: clears transient credit-failure strikes on its profile.
+  turnSucceeded?(key: string): void;
   /// When session `key`'s profile, its allowance run out, is expected to run again (absent: in an hour).
   refillsAt?(key: string): number;
   /// A runtime failed to sign in on `profile`: it is checked again (the pool passes over one whose login is over);
@@ -186,24 +201,38 @@ export type SessionDeps = {
   /// Its processes of `runtime` on `ranOn` (null: its own profile) kept missing the station's tools (FB-66): the profile
   /// left and the one taken when it moved to another, else null (its chat told why, hub.ts `toolsUnreachable`).
   toolsUnreachable?(key: string, ranOn: string | null, runtime: string): Promise<[string, string] | null> | [string, string] | null;
+  /// Posts a one-time notice in `key`'s chat when its subscription profile enters overage-credit spending.
+  noteOverageCredits?(key: string, knownRow?: SessionRow | null): Promise<void> | void;
   mcpUrl(): string;
   /// How many requests session `key`'s token made of the agents' MCP endpoint (mcp.ts `heard`); absent where unknown.
   toolsHeard?(key: string): number;
   reposDir(): string;
   /// Session `key`'s MEMORY.md: its workspace's (agent-home.ts `workspaceAgentHome`).
   memoryPath(key: string): string;
+  /// Comma-managed memory for session `key` (`task.invite` `start.memory`), or null when the station owns memory.
+  commaMemory?(key: string): CommaMemory | null;
   /// What the deployment adds to every session's instructions (instructions.ts `readSiteInstructions`); none by default.
   siteInstructions?(): string;
+  /// Per-session extra instructions (e.g. CMFT v2 `cloud_channel_sessions.system_instructions`); empty by default.
+  extraInstructions?(key: string): string;
+  /// Whether session `key` is host-isolated (a CMFT `mcp_only` session, comma/cmft.ts `hostIsolated`): told only
+  /// `isolatedSessionInstructions` and its `extraInstructions`, never still.fail's chat rules, notes, workspace
+  /// `MEMORY.md` or a person's memory. Its workspace's skills are still linked where it runs. False by default.
+  hostIsolated?(key: string): boolean;
+  /// Full `<cmft-event>` prompt text for a `channel:*` inbound message stored separately from display `entries.text`.
+  channelPromptText?(key: string, msgId: string): string | null;
   /// This station's name (what its agents are told they run on); "" where it has none.
   ownName?(): string;
   /// Whether moving to another station is on here (every station's; a test's may say not): its skill named in the instructions.
   moveOn?(): boolean;
-  /// Whether workspace project classification (`FEATURES.projects`) is active on this station.
+  /// Whether workspace project classification is active on this station (on by default since 2026-12-04; tests may opt out).
   projectsOn?(): boolean;
   /// The workspace of a session that says none of its own.
   homeWorkspace?(): string | null;
   /// The email of who started the session on a platform (Slack, Feishu), where the platform shares it.
   starterEmail?(key: string): Promise<string | null>;
+  /// Per-member Git commit identity resolved for a member email (null: use station default).
+  gitIdentity?(person: string, key?: string): SessionGitIdentity | null | Promise<SessionGitIdentity | null>;
   /// Compact (<= 1 KB) workspace projects/tags delta header for normal message delivery when first seen or changed.
   untoldProjects?(key: string): Promise<{ text: string; markTold: () => void } | null>;
   maxNudges(): number;
@@ -212,7 +241,7 @@ export type SessionDeps = {
   backgroundOnMessage(key: string): boolean;
   /// Where the runtime's live steps go, for whoever watches the session (and that it went on in a new runtime session).
   live?: { event(key: string, event: LiveEvent): void; turnEnded(key: string): Promise<void> | void; moved?(key: string): void };
-  /// Records an internal trace span emitted by the MoonBit `--sessions` program (`agent.open`, `turn.run`).
+  /// Records an internal trace span emitted by the reader's `--sessions` program (`agent.open`, `turn.run`).
   emitTrace?(payload: unknown): void;
   /// What it is told when it goes on on `to` in a new runtime session rather than take up `id` (last run on `was`, when
   /// the store does not know); null: it takes it up (sessions/afresh.ts).
@@ -245,8 +274,10 @@ export type SessionDeps = {
   /// Turns are held (the station is about to stop or hand over, or is out of the session's workspace): none starts,
   /// messages stay pending.
   held(key: string): boolean;
-  /// What a chat stopped by a move answers, once a stop, as a person speaks in it (null: nothing now).
-  stoppedNotice?(key: string): string | null;
+  /// What a chat stopped by a move answers, once a stop, as a person speaks in it (null: nothing now): its words, or
+  /// with `coded` (a program that takes codes asks so) its words and their code (ops/notice-code.ts). The program posts
+  /// it "⚠️ " first, its code then marked failed. A program from before asks without `coded` and is given words.
+  stoppedNotice?(key: string, coded?: boolean): string | Coded | null;
   /// Stopped while it waits: ends the session's jobs that would bring it back.
   stopJobs(key: string): Promise<void>;
   /// Archived: ends every job and service of the session.
@@ -274,7 +305,9 @@ export type Snapshot = {
   agent: unknown | null;
   turn: { id: string; authRetried: boolean; codexRetried?: boolean; by: TurnFor; declared: string | null; wait: number | null;
     /// Tool calls begun and not ended (once steered to check its wait: since then; optional: a station from before does not say).
-    openTools?: string[] } | null;
+    openTools?: string[];
+    /// Tool calls started in this turn (optional: a station from before does not say).
+    toolsCount?: number } | null;
   /// Undeclared turn end deferred while the session was held (optional: a station from before does not say).
   deferredEnd?: { lost: boolean; unheard?: boolean; recorded: string | null } | null;
   workingFor: Working[];
@@ -290,6 +323,16 @@ export type Snapshot = {
   silentWaitingMs?: number | null;
   progressRemindedMs?: number | null;
   nudges: number;
+  /// Consecutive silent-stall reopens without tool progress (optional: a station from before does not say).
+  stallRetries?: number;
+  /// Total silent-stall reopens across the current prompt chain (optional: a station from before does not say).
+  stallReopens?: number;
+  /// `stallRetries` at the start of the current turn for confirmed `loadReplay` rollback (optional: a station from before does not say).
+  turnStallRetriesStart?: number;
+  /// Original prompt text of the current turn for zero-output stall resends (optional: a station from before does not say).
+  turnText?: string;
+  /// Whether the current turn had produced real output before handover (optional: a station from before does not say).
+  turnHadOutput?: boolean;
   stopRequested: boolean;
   /// Its allowance ran out with no account to move to: how long until it goes on (optional: a station from before
   /// it does not say).
@@ -322,7 +365,7 @@ const defaultPlaces = () => (places ??= new Places());
 /// The most of the agent's last words shown in its place.
 export const FALLBACK_MOST = 4000;
 
-/// A session's actor as the hub holds it: run by the MoonBit program (mb-actor.ts `MbActor`).
+/// A session's actor as the hub holds it: run by the reader (mb-actor.ts `MbActor`).
 export type Actor = MbActor;
 
 // ── what the actor asks of the station (mb-actor.ts answers the program with these) ────────────────────────────
@@ -330,20 +373,22 @@ export type Actor = MbActor;
 /// The station's own words (not the agent's) go to the thread people spoke in last, and are recorded there; one about
 /// a profile (`profile`, its id) is linked to that profile's page, one about a runtime not installed (`runtime`)
 /// offers to install it; one that its run changed keeps how (`change`).
-export async function postNotice(deps: SessionDeps, key: string, text: string, profile: string | null = null, runtime: RuntimeKind | null = null, recorded?: (where: [number, number, string]) => void, change?: RunChange) {
+export async function postNotice(deps: SessionDeps, key: string, text: string, profile: string | null = null, runtime: RuntimeKind | null = null, recorded?: (where: [number, number, string]) => void, change?: RunChange, notice?: NoticeCode | null): Promise<boolean> {
   const store = deps.store;
   const latest = store.latestThread(key);
   const chat = latest ? deps.chat(latest.connect) : undefined;
   if (!latest || !chat) {
     log.warn("session", "no thread to post a notice to", { session: key, text });
-    return;
+    return false;
   }
   try {
     const ts = await chat.post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, markNotice(text), []);
-    const [n] = store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, profile, runtime, attachments: [], quotes: [], declared: null, client: null, card: null, options: null, agentIdentity: null, ...(change !== undefined ? { change } : {}) });
+    const [n] = store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, profile, runtime, attachments: [], quotes: [], declared: null, client: null, card: null, options: null, agentIdentity: null, ...(change !== undefined ? { change } : {}), ...(notice ? { notice } : {}) });
     recorded?.([latest.thread.id, n, ts]);
+    return true;
   } catch (error) {
     log.warn("session", "notice failed", { session: key, error: (error as Error).message });
+    return false;
   }
 }
 /// What the thread people spoke in last ends with, where the station said it: nothing said since (actor.ts `saidLast`).
@@ -461,7 +506,7 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
     throw abortedBy(how.signal);
   }
   // (a login found over as it opens is said as the profile it is of, for the program to go on on another: mb-actor.ts
-  // `errorOf`, actor_run.mbt `open_over`)
+  // `errorOf` `open_over`)
   try {
     const row = store.getSession(key);
     if (!row) throw new Error(`session ${key} disappeared`);
@@ -475,13 +520,18 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
     // Its context cleared by hand (clear): no runtime session now, those before on record. A new one, told so; one
     // continued from a terminal is given still.fail's instructions as a new session is (no cache of its own to keep).
     const wasCleared = row.runtimeSessionId === null && (store.runtimeSessions?.(key).length ?? 0) > 0;
-    if (wasCleared && row.cwd) base.instructions = sessionInstructions(row.workspace, row.cwd, deps.reposDir(), deps.memoryPath(key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? false, person);
+    const cm = deps.commaMemory?.(key) ?? null;
+    const extra = deps.extraInstructions?.(key)?.trim() ?? "";
+    if (wasCleared && row.cwd && !isolatedOf(deps, key)) {
+      const baseInstr = sessionInstructions(row.workspace, row.cwd, deps.reposDir(), deps.memoryPath(key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? true, person, cm);
+      base.instructions = extra === "" ? baseInstr : `${baseInstr}\n\n${extra}`;
+    }
     // A runtime started where the station may not read exits at once with nothing to say why (macOS privacy protection
     // on a session continued in ~/Documents): told as it is instead. A directory someone named (one continued from a
     // terminal) is looked at as ops/places.ts does, never on this thread in a folder macOS protects (still.fail Helper
     // asked for it, its window put up for a grant it lacks); the session's own workspace is the station's.
     if (row.cwd) await (deps.places ?? defaultPlaces()).directory(row.cwd, { lang: stationLang() });
-    else if (await unreadableDirAsync(base.cwd)) throw new Said(unreadableDirMessage(stationLang(), base.cwd));
+    else if (await unreadableDirAsync(base.cwd)) throw new Said(unreadableDirCode(base.cwd));
     const generation = how.generation();
     let agent: AgentSession;
     // (its signal the driver's too: one opening again after a failure gives up with it, AgyDriver.begin)
@@ -540,7 +590,7 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
     return { ...told, session: agent, generation, identity: { runtime, model: row.model ?? null, effort: row.effort ?? null }, profile: profile.id };
   } catch (error) {
     deps.releaseClaim?.(key);
-    if (error instanceof RenewRefused && error.profileId === null) error.profileId = profile.id;
+    if ((error instanceof RenewRefused || error instanceof ShareNotLent || error instanceof ModelUnsupportedError) && error.profileId === null) error.profileId = profile.id;
     throw error;
   }
 }
@@ -550,7 +600,7 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
 /// failure says is the network, the account, the provider or a limit. Resuming again later may well work, so the
 /// conversation is kept rather than left for a new one.
 export function isNonSessionOpenError(error: unknown): boolean {
-  if (error instanceof Said || error instanceof CommandMissing || error instanceof OpenAborted) return true;
+  if (error instanceof Said || error instanceof CommandMissing || error instanceof OpenAborted || error instanceof ModelUnsupportedError) return true;
   if ((error as { missing?: unknown } | null)?.missing === true) return true;
   // (its process not starting in time, the runner's or the runtime's own: nothing of the conversation)
   if (/timed out|did not start within/i.test((error as Error | null)?.message ?? String(error))) return true;
@@ -564,11 +614,14 @@ export function isNonSessionOpenError(error: unknown): boolean {
 export async function promptFor(deps: SessionDeps, key: string, now: number, handed: string, lost: boolean, stopped: string | null, afresh: string | null, compacted: boolean): Promise<string> {
   const store = deps.store;
   const row = store.getSession(key);
+  await deps.noteOverageCredits?.(key, row);
   // (who it is for looked up once, only where instructions are written out)
   let personAsked: Promise<string> | null = null;
   const person = () => (personAsked ??= row ? personOf(row, deps) : Promise.resolve(""));
+  const cm = deps.commaMemory?.(key) ?? null;
+  const isolated = isolatedOf(deps, key);
   // A session begun in a terminal and continued here: its first turn here says so, with how still.fail works.
-  const continued = row && row.cwd && !store.hasTurns(key) ? continuedHere(sessionInstructions(row.workspace, row.cwd, deps.reposDir(), deps.memoryPath(key), await deps.linkSkills(row, await person()), deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? false, await person())) : null;
+  const continued = row && row.cwd && !isolated && !store.hasTurns(key) ? continuedHere(sessionInstructions(row.workspace, row.cwd, deps.reposDir(), deps.memoryPath(key), await deps.linkSkills(row, await person()), deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? true, await person(), cm)) : null;
   let prompt = lost ? `${(await deps.resumeLost?.(key)) ?? resumeLost(key, [])}\n\n${handed}` : handed;
   if (stopped !== null) prompt = `${stopped}\n\n${prompt}`;
   // Gone on in a new conversation, or compacted: in a long chat, told to read back what people said in it.
@@ -577,20 +630,21 @@ export async function promptFor(deps: SessionDeps, key: string, now: number, han
   if (afresh !== null) prompt = `${afresh}\n\n${prompt}`;
   if (continued !== null) prompt = `${continued}\n\n${prompt}`;
   // What changed in how it works since it was last told (migrations): once, before what it is handed.
-  const projectsOn = deps.projectsOn?.() ?? false;
+  const projectsOn = deps.projectsOn?.() ?? true;
   const latest = latestNote({ projectsOn });
   const told = store.toldNotes(key) ?? latest;
   if (hasUntold(told, { projectsOn })) {
-    const full = row ? join(row.workspace, ".stillfail-instructions.md") : "";
-    if (row) {
+    // (a host-isolated session is never told still.fail's notes: they are about its chat rules; marked told)
+    const full = row && !isolated ? join(row.workspace, ".stillfail-instructions.md") : "";
+    if (row && !isolated) {
       try {
         const preset = row.cwd ? null : await presetCopyOf(row.workspace);
         const memory = await deps.linkSkills(row, await person());
-        await writeFile(full, sessionInstructions(row.workspace, row.cwd ?? null, deps.reposDir(), deps.memoryPath(key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, projectsOn, await person()) + (preset ? presetInstructions(preset) : ""));
+        await writeFile(full, sessionInstructions(row.workspace, row.cwd ?? null, deps.reposDir(), deps.memoryPath(key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, projectsOn, await person(), cm) + (preset ? presetInstructions(preset) : ""));
       } catch {}
     }
     store.setToldNotes(key, nextTold(told, { projectsOn }));
-    const notesText = untold(told, full, { projectsOn });
+    const notesText = isolated ? "" : untold(told, full, { projectsOn });
     if (notesText !== "") prompt = `${notesText}\n\n${prompt}`;
   }
   return timed(prompt, now);
@@ -611,7 +665,7 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
       continue;
     }
     if (m.message.authorKind !== "person") continue;
-    const name = await deps.chat(m.connect)?.userName?.(m.message.author);
+    const name = await deps.chat(m.connect)?.userName?.(m.message.author).catch(() => null);
     if (name) names.set(m.message.author, name);
   }
   // What the agent is called in each connect these came through: the bot's name there and its mention.
@@ -666,7 +720,18 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
       for (const [n, files] of store.deferredFiles(tid, ns)) deferred.set(`${tid}:${n}`, files);
     }
   }
-  let text = formatInbound(said, newThreads, names, selves, posts, cards, key, deferred);
+  const inboundSaid = key.startsWith("channel:") && deps.channelPromptText
+    ? said.map((m) => {
+        if (m.message?.authorKind !== "person" || typeof m.message?.ts !== "string") return m;
+        const prompt = deps.channelPromptText!(key, m.message.ts);
+        if (prompt === null || prompt === "") return m;
+        const next = { ...m, message: { ...m.message, text: prompt } };
+        if (posts.has(m)) posts.set(next, posts.get(m)!);
+        if (cards.has(m)) cards.set(next, cards.get(m)!);
+        return next;
+      })
+    : said;
+  let text = formatInbound(inboundSaid, newThreads, names, selves, posts, cards, key, deferred);
   if (deps.sessionSkills) {
     const humanTexts = said
       .filter((m) => m.message?.authorKind === "person" && typeof m.message?.text === "string")
@@ -696,7 +761,8 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
 /// was sent then, so it has not heard: store.ts closeCard), and what marks those told once it has been handed.
 export async function handedWithChoices(deps: SessionDeps, key: string, now: number, text: string): Promise<[string, () => void]> {
   const store = deps.store;
-  const projects = deps.projectsOn?.() === true && deps.untoldProjects ? await deps.untoldProjects(key).catch(() => null) : null;
+  const commaManaged = (deps.commaMemory?.(key) ?? null) !== null;
+  const projects = !commaManaged && !isolatedOf(deps, key) && (deps.projectsOn?.() ?? true) && deps.untoldProjects ? await deps.untoldProjects(key).catch(() => null) : null;
   const withProjects = (rest: string, told: () => void): [string, () => void] => {
     if (projects === null) return [rest, told];
     return [rest === "" ? projects.text : `${projects.text}\n\n${rest}`, () => (told(), projects.markTold())];
@@ -719,7 +785,7 @@ async function choicesWith(deps: SessionDeps, key: string, now: number, text: st
   for (const c of chose) {
     if (names.has(c.by)) continue;
     const via = store.threadSessions(c.thread).find((m) => m.session === key)?.connect;
-    const name = via === undefined ? undefined : await deps.chat(via)?.userName?.(c.by);
+    const name = via === undefined ? undefined : await deps.chat(via)?.userName?.(c.by).catch(() => null);
     if (name) names.set(c.by, name);
   }
   const said = formatCardChoices(chose, names, now);
@@ -746,14 +812,21 @@ function agentName(deps: SessionDeps, key: string, thread: number): string {
 }
 
 
+/// Whether session `key` is host-isolated (`SessionDeps.hostIsolated`).
+function isolatedOf(deps: Pick<SessionDeps, "hostIsolated">, key: string): boolean {
+  return deps.hostIsolated?.(key) === true;
+}
+
 /// How a session's runtime session is opened (or taken up) on `profile`: its directory, model as the profile spells it,
 /// effort, instructions and MCP token.
 /// What a session's process opening needs off the station's thread, before `openOptions`: its workspace's skills where
 /// it runs (agent-home.ts), kept up with each time it is opened or retuned (a session continued from a terminal runs in
 /// the person's own project, given none), and its workspace's memory as it is now, which it gives back, with `person`'s
 /// own (`personOf`).
-export async function linkSkills(row: any, deps: Pick<SessionDeps, "memoryPath" | "ownName">, person = ""): Promise<string> {
-  const memory = readMemory(deps.memoryPath(row.key), deps.ownName?.() ?? "", person);
+export async function linkSkills(row: any, deps: Pick<SessionDeps, "memoryPath" | "ownName" | "commaMemory" | "hostIsolated">, person = ""): Promise<string> {
+  const commaManaged = (deps.commaMemory?.(row.key) ?? null) !== null;
+  // (a host-isolated session is given no memory: nothing read)
+  const memory = isolatedOf(deps, row.key) ? Promise.resolve("") : readMemory(deps.memoryPath(row.key), deps.ownName?.() ?? "", commaManaged ? "" : person);
   if (!row.cwd) {
     try {
       await sessionSkills(row.workspace, join(dirname(deps.memoryPath(row.key)), "skills"));
@@ -779,13 +852,18 @@ export async function personOf(row: any, deps: Pick<SessionDeps, "starterEmail">
 }
 
 /// `memory`: its workspace's memory as `linkSkills` gave it. `person`: who it is for (`personOf`).
-export async function openOptions(row: any, profile: Profile & { spelling?(model: string): string | null }, deps: Pick<SessionDeps, "mcpUrl" | "reposDir" | "memoryPath" | "siteInstructions" | "ownName" | "moveOn" | "projectsOn">, memory: string, person = ""): Promise<OpenOptions> {
+export async function openOptions(row: any, profile: Profile & { spelling?(model: string): string | null }, deps: Pick<SessionDeps, "mcpUrl" | "reposDir" | "memoryPath" | "siteInstructions" | "extraInstructions" | "hostIsolated" | "ownName" | "moveOn" | "projectsOn" | "commaMemory" | "gitIdentity">, memory: string, person = ""): Promise<OpenOptions> {
+  const cm = deps.commaMemory?.(row.key) ?? null;
+  const extra = deps.extraInstructions?.(row.key)?.trim() ?? "";
   const skills = row.cwd ? undefined : join(dirname(deps.memoryPath(row.key)), "skills");
   // The model as this profile spells it (openai/gpt-6-astra on a router for gpt-6-astra).
   const model = row.model ? (profile.spelling?.(row.model) ?? row.model) : undefined;
   // What its chat was opened with (presets.ts): told after the station's own instructions (its folders' skills are in
   // its workspace already).
-  const preset = row.cwd ? null : await presetCopyOf(row.workspace);
+  const isolated = isolatedOf(deps, row.key);
+  const preset = row.cwd || isolated ? null : await presetCopyOf(row.workspace);
+  const gitIdentity = person !== "" && deps.gitIdentity ? await deps.gitIdentity(person, row.key) : null;
+  const baseInstructions = isolated ? isolatedSessionInstructions(row.workspace, deps.reposDir(), deps.ownName?.() ?? "", platform.os) : row.cwd ? "" : sessionInstructions(row.workspace, null, deps.reposDir(), deps.memoryPath(row.key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? true, person, cm) + (preset ? presetInstructions(preset) : "");
   return {
     key: row.key,
     profile,
@@ -796,11 +874,13 @@ export async function openOptions(row: any, profile: Profile & { spelling?(model
     ...(row.tui ? { tui: true } : {}),
     ...(typeof row.fast === "boolean" ? { fast: row.fast } : {}),
     // A session continued from a terminal keeps the system prompt it began with (its cache holds).
-    instructions: row.cwd ? "" : sessionInstructions(row.workspace, null, deps.reposDir(), deps.memoryPath(row.key), memory, deps.siteInstructions?.(), deps.ownName?.(), deps.moveOn?.() ?? true, deps.projectsOn?.() ?? false, person) + (preset ? presetInstructions(preset) : ""),
+    instructions: extra === "" ? baseInstructions : baseInstructions === "" ? extra : `${baseInstructions}\n\n${extra}`,
     ...(skills !== undefined ? { skills } : {}),
+    ...(row.cwd || basename(row.workspace) !== "workspace" ? {} : { tmpDir: sessionTmpDir(row.workspace) }),
     mcpToken: row.token,
     mcpUrl: deps.mcpUrl(),
     route: row.key,
+    ...(gitIdentity !== null ? { gitIdentity } : {}),
   };
 }
 
@@ -817,12 +897,24 @@ export const codexTooOld = (message: string) => /\bmodel requires a newer versio
 /// alone told people nothing (2026-11-05). A model's own limit names the model: "额度已用完" beside quota bars with room
 /// left read as a mistake (#4365).
 export function failureNotice(outcome: TurnOutcome): string {
-  if (outcome.kind !== "failed") return "";
-  const model = outcome.reason === "rate_limit" ? modelLimitOf(outcome.message) : null;
-  if (model !== null) return `⚠️ ${withSaid(t("station.notice.modelLimit", { model }), outcome.message)}`;
-  const key = outcome.reason === "rate_limit" ? "rateLimit" : outcome.reason === "other" ? "failed" : outcome.reason;
-  const why = outcome.reason === "model" || outcome.reason === "other" ? firstLine(outcome.message) : "";
-  return `⚠️ ${withSaid(why === "" ? t(`station.notice.${key}`) : t(`station.notice.${key}Why`, { why }), outcome.message)}`;
+  return failureNoticeCoded(outcome).text;
+}
+
+/// `failureNotice`, with its code (ops/notice-code.ts; the runtime's first line a quote in it): none where the turn did
+/// not fail.
+export function failureNoticeCoded(outcome: TurnOutcome): { text: string; code: NoticeCode | null } {
+  if (outcome.kind !== "failed") return { text: "", code: null };
+  const reason = outcome.reason as string;
+  const model = reason === "rate_limit" ? modelLimitOf(outcome.message) : null;
+  if (model !== null) return failedWith(code("station.notice.modelLimit", { model }), outcome.message);
+  const key = reason === "rate_limit" ? "rateLimit" : reason === "other" ? "failed" : reason === "model_unsupported" ? "model" : reason;
+  const why = reason === "model" || reason === "model_unsupported" || reason === "other" ? firstLine(outcome.message) : "";
+  return failedWith(why === "" ? code(`station.notice.${key}`) : code(`station.notice.${key}Why`, { why }), outcome.message);
+}
+
+/// A failure's notice: "⚠️ ", its code's words, what failed said under them (`withSaid`); its code marked failed.
+function failedWith(c: NoticeCode, said: string): Coded {
+  return { text: `⚠️ ${withSaid(render(c), said)}`, code: failedCode(c) };
 }
 
 /// How a turn's detail begins where its failure's words named no limit and its allowance asked again showed one: the
@@ -841,13 +933,20 @@ export function shownLimitOf(detail: string | null): string | null | undefined {
 
 /// The notice of such a failure: what the allowance shows, and the press that moves it (`reassign`).
 export function limitShownNotice(model: string | null, said: string): string {
-  return `⚠️ ${withSaid(model === null ? t("station.notice.limitShownAccount") : t("station.notice.limitShown", { model }), said)}`;
+  return limitShownNoticeCoded(model, said).text;
 }
 
-/// The first line of what failed said, short enough for a notice's line and a push.
+/// `limitShownNotice`, with its code.
+export function limitShownNoticeCoded(model: string | null, said: string): Coded {
+  return failedWith(model === null ? code("station.notice.limitShownAccount") : code("station.notice.limitShown", { model }), said);
+}
+
+/// The first line of what failed said, short enough for a notice's line and a push: over `FIRST_LINE` UTF-16 units,
+/// its first ones but one (never half a surrogate pair) and "…", as the Pion station cuts it (sessions_host_words.pion
+/// `words_first_line`).
 function firstLine(said: string): string {
   const line = said.trim().split("\n")[0]!.trim();
-  return line.length > FIRST_LINE ? `${line.slice(0, FIRST_LINE - 1).trimEnd()}…` : line;
+  return line.length > FIRST_LINE ? `${unitsCut(line, FIRST_LINE - 1).trimEnd()}…` : line;
 }
 const FIRST_LINE = 200;
 
@@ -860,29 +959,53 @@ export function withSaid(words: string, said: string): string {
 
 /// That its compaction failed, as its chat is told it.
 export function compactFailedNotice(outcome: TurnOutcome & { kind: "failed" }): string {
-  // Claude Code's own reason for compacting nothing is one people can act on.
-  const why = /not enough messages/i.test(outcome.message) ? t("station.context.tooShort") : failureWords(outcome.reason);
-  return `⚠️ ${withSaid(t("station.notice.compactFailed", { why }), outcome.message)}`;
+  return compactFailedNoticeCoded(outcome).text;
 }
 
-/// A failure's reason in a few words, after what failed ("Couldn't compact the context: …").
-const failureWords = (reason: FailureReason) => t(`station.failure.${reason === "rate_limit" ? "rateLimit" : reason}`);
+/// `compactFailedNotice`, with its code.
+export function compactFailedNoticeCoded(outcome: TurnOutcome & { kind: "failed" }): Coded {
+  // Claude Code's own reason for compacting nothing is one people can act on.
+  const why = /not enough messages/i.test(outcome.message) ? code("station.context.tooShort") : failureCode(outcome.reason);
+  return failedWith(code("station.notice.compactFailed", { why }), outcome.message);
+}
+
+/// A failure's reason in a few words, after what failed ("Couldn't compact the context: …"), as a code.
+const failureCode = (reason: FailureReason | "model_unsupported"): NoticeCode =>
+  code(`station.failure.${reason === "rate_limit" ? "rateLimit" : reason === "model_unsupported" ? "model" : reason}`);
 
 /// Why its agent could not start, as its chat is told it: the station's own words as they are (`Said`); else what the
 /// error means where that is the account, the provider or the network, and otherwise only that it could not.
 export function cannotStartWords(error: unknown): string {
-  if (error instanceof Said) return t("station.notice.cannotStartWhy", { why: error.message });
+  return cannotStartWordsCoded(error).text;
+}
+
+/// `cannotStartWords`, with its code: a `Said`'s own nested as its reason (its words as it said them in the text).
+export function cannotStartWordsCoded(error: unknown): Coded {
+  if (error instanceof Said) return { text: t("station.notice.cannotStartWhy", { why: error.message }), code: code("station.notice.cannotStartWhy", { why: reasonOf(error) }) };
   const reason = failureOf((error as Error)?.message ?? "");
-  const words = reason === "auth" || reason === "refused" || reason === "blocked" || reason === "network" ? t("station.notice.cannotStartWhy", { why: failureWords(reason) }) : t("station.notice.cannotStart");
-  return withSaid(words, (error as Error)?.message ?? "");
+  const c = reason === "auth" || reason === "refused" || reason === "blocked" || reason === "network" ? code("station.notice.cannotStartWhy", { why: failureCode(reason) }) : code("station.notice.cannotStart");
+  return { text: withSaid(render(c), (error as Error)?.message ?? ""), code: c };
 }
 
 /// Compaction that could not begin, in words: the station's own as they are, else what kind of failure it was.
 export function compactFailed(error: unknown): string {
-  if (error instanceof Said) return t("station.notice.compactFailed", { why: error.message });
-  log.warn("session", "compaction could not begin", { error: (error as Error)?.message ?? String(error) });
-  return t("station.notice.compactFailed", { why: failureWords(failureOf((error as Error)?.message ?? "")) });
+  return compactFailedCoded(error).text;
 }
+
+/// `compactFailed`, with its code.
+export function compactFailedCoded(error: unknown): Coded {
+  if (error instanceof Said) return { text: t("station.notice.compactFailed", { why: error.message }), code: code("station.notice.compactFailed", { why: reasonOf(error) }) };
+  log.warn("session", "compaction could not begin", { error: (error as Error)?.message ?? String(error) });
+  return coded(code("station.notice.compactFailed", { why: failureCode(failureOf((error as Error)?.message ?? "")) }));
+}
+
+/// That Codex updated still does not take the model, with what it said: the notice and its code.
+export function codexStillOldCoded(said: string): Coded {
+  return failedWith(code("station.notice.codexStillOld"), said);
+}
+
+/// An agent's last words as a quote (at most FALLBACK_MOST of them).
+export const quoted = (said: string) => chars(said, FALLBACK_MOST).split("\n").map((line) => `> ${line}`).join("\n");
 
 /// Who wrote a message, as a creator reference: their email on the page, their Slack user through the connect it came by.
 export const personRef = (m: any) => (m.surface === STILLFAIL_SURFACE ? m.message.author : `slack:${m.connect}:${m.message.author}`);

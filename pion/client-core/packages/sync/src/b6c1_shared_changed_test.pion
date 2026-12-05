@@ -1,0 +1,641 @@
+// Wave B6c-1 R3 parity tests for `shared-changed.test.ts` and `rows-changed.test.ts`
+// strictly against the REAL Station `POST /changed/shared` wire protocol (`{ held }` -> `{ order, rows }`)
+// and real `SyncScheduler` + `StationEvents` production call chains.
+
+import "base_codec"
+import "effect"
+import "outbox"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+
+fn b6c1_sc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("b6c1_shared_changed_test failed: " + msg)
+  }
+}
+
+/// SQLite-faithful wrapper over `SimAccountDb` that also handles `shared_sidecar` `(id, digest)`
+/// and `shared_meta.no_route_build` persistence identically to real SQLite (`schema.pion:179-186`).
+struct ScDbHarness {
+  db : sql::Sql
+  sim : SimAccountDb
+  digests : Map[String, String]
+  no_route_builds : Map[String, String]
+  chat_writes : Array[Int]
+}
+
+fn ScDbHarness::new(rt : effect::Runtime, name : String) -> ScDbHarness {
+  let sim = SimAccountDb::new(rt)
+  let digests : Map[String, String] = Map::new()
+  let no_route_builds : Map[String, String] = Map::new()
+  let chat_writes : Array[Int] = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      let params = match base_codec::json_get(args, "params") {
+        Some(base_codec::Json::Arr(a)) => a
+        _ => []
+      }
+      let p_str = fn(idx : Int) -> String {
+        if idx < params.length() {
+          match params[idx] {
+            base_codec::Json::Str(s) => s
+            _ => ""
+          }
+        } else {
+          ""
+        }
+      }
+      if op == "sql.run" {
+        if stmt.starts_with("INSERT INTO shared_sidecar") {
+          digests.set(p_str(0) + ":" + p_str(1), p_str(2))
+        } else if stmt == "DELETE FROM shared_sidecar WHERE station = ? AND id = ?" {
+          digests.remove(p_str(0) + ":" + p_str(1))
+        } else if stmt == "UPDATE shared_meta SET no_route_build = ? WHERE station = ?" {
+          let val_s = p_str(0)
+          if val_s.length() > 0 {
+            no_route_builds.set(p_str(1), val_s)
+          } else {
+            no_route_builds.remove(p_str(1))
+          }
+          return shell::AskResult::Ok(base_codec::json_obj([("changes", base_codec::json_int(1))]))
+        } else if stmt.starts_with("INSERT OR REPLACE INTO chat") || stmt.starts_with("INSERT INTO chat") || stmt.starts_with("DELETE FROM chat") {
+          chat_writes[0] += 1
+        }
+      } else if op == "sql.all" {
+        if stmt == "SELECT id, digest FROM shared_sidecar WHERE station = ? ORDER BY id" {
+          let prefix = p_str(0) + ":"
+          let rows : Array[base_codec::Json] = []
+          for k in digests.keys() {
+            if k.starts_with(prefix) {
+              let id = k.slice(prefix.length(), k.length())
+              let d = digests.get(k).unwrap_or("")
+              rows.push(base_codec::json_arr([base_codec::json_str(id), base_codec::json_str(d)]))
+            }
+          }
+          return shell::AskResult::Ok(base_codec::json_arr(rows))
+        } else if stmt == "SELECT no_route_build FROM shared_meta WHERE station = ?" {
+          match no_route_builds.get(p_str(0)) {
+            Some(b) => return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_arr([base_codec::json_str(b)])]))
+            None => return shell::AskResult::Ok(base_codec::json_arr([]))
+          }
+        }
+      }
+      sim.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  ScDbHarness::{ db, sim, digests, no_route_builds, chat_writes }
+}
+
+fn b6c1_sc_row(id : String, title : String, at : Double) -> base_codec::Json {
+  let raw = base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("thread", base_codec::json_int(10)),
+    ("title", base_codec::json_str(title)),
+    ("updatedAt", base_codec::json_num(at)),
+    ("said", base_codec::json_obj([("alice@example.com", base_codec::json_int(1))])),
+    ("named", base_codec::json_obj([("alice@example.com", base_codec::json_str("Alice"))])),
+    ("last", base_codec::json_obj([
+      ("author", base_codec::json_str("alice@example.com")),
+      ("authorKind", base_codec::json_str("person")),
+      ("authorName", base_codec::json_str("Alice")),
+      ("text", base_codec::json_str("hi")),
+    ])),
+  ])
+  j_set_field(raw, "digest", base_codec::json_str(protocol::digest(raw)))
+}
+
+/// Real Station `POST /changed/shared` server logic (`station/src/api/routes/changed.ts`):
+/// parses `{ held }`, returns 400 if missing/invalid, else returns `{ order, rows }` with only differing rows.
+fn b6c1_station_changed_reply(
+  body : Bytes,
+  truth : Array[base_codec::Json],
+  headers : Array[(String, String)] = [],
+) -> HttpReply {
+  let parsed = match base_codec::json_parse(bytes_to_str(body)) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return HttpReply::{ status: 400, headers, body: "bad json".to_bytes() }
+  }
+  let held = match base_codec::json_get(parsed, "held") {
+    Some(h) if h is base_codec::Json::Obj(_) => h
+    _ => return HttpReply::{ status: 400, headers, body: "held: each held row's digest by its id".to_bytes() }
+  }
+  let order : Array[base_codec::Json] = []
+  let rows : Array[base_codec::Json] = []
+  for i in 0..<truth.length() {
+    let r = truth[i]
+    let id = j_str(r, "id")
+    let d = j_str(r, "digest")
+    order.push(base_codec::json_str(id))
+    let client_d = match base_codec::json_get(held, id) {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    if client_d != d {
+      rows.push(r)
+    }
+  }
+  let reply = base_codec::json_obj([
+    ("order", base_codec::json_arr(order)),
+    ("rows", base_codec::json_arr(rows)),
+  ])
+  HttpReply::{ status: 200, headers, body: base_codec::json_stringify(reply).to_bytes() }
+}
+
+fn b6c1_seed_baseline(ev : StationEvents, rows : Array[base_codec::Json]) -> Unit {
+  ev.viewer_email = "alice@example.com"
+  let viewer = SharedViewer::{ me: "alice@example.com", selves: ["alice@example.com"], hidden_known: true, muted_known: true }
+  ev.shared_viewer = Some(viewer)
+  ev.marks_pending = false
+  let burst = sql::Burst::new(ev.db)
+  let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for i in 0..<rows.length() {
+      let _ = ev.upsert_chat_shared_in_burst(b, rows[i], viewer=Some(viewer))
+    }
+    ev.put_shared_meta(b, viewer)
+  })
+}
+
+fn b6c1_fetch_sync(rt : effect::Runtime, sy : SyncScheduler) -> effect::Exit[Int] {
+  let out : Array[Option[effect::Exit[Int]]] = [None]
+  let _ = rt.fork_quiet_named("b6c1-snap", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sy.fetch_snapshot_k(effect::priority_shown(), fn(ex : effect::Exit[Int]) -> Unit {
+      out[0] = Some(ex)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  match out[0] {
+    Some(e) => e
+    None => panic("b6c1_fetch_sync did not settle")
+  }
+}
+
+fn b6c1_fetch_marks(rt : effect::Runtime, sy : SyncScheduler) -> effect::Exit[Array[String]] {
+  let out : Array[Option[effect::Exit[Array[String]]]] = [None]
+  let _ = rt.fork_quiet_named("b6c1-marks", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sy.fetch_marks_k(effect::priority_shown(), fn(ex : effect::Exit[Array[String]]) -> Unit {
+      out[0] = Some(ex)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  match out[0] {
+    Some(e) => e
+    None => panic("b6c1_fetch_marks did not settle")
+  }
+}
+
+fn b6c1_stored_chats(sim : SimAccountDb, station : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let prefix = station + ":0:"
+  for k in sim.chats.keys() {
+    if k.starts_with(prefix) {
+      let id = k.slice(prefix.length(), k.length())
+      let row_json = match sim.chats.get(k) {
+        Some(v) => v.json
+        None => ""
+      }
+      out.push((id, row_json))
+    }
+  }
+  out
+}
+
+test "b6c1 shared-changed [1][2]: real {held} -> {order,rows} wire protocol, gone derivation, and incomplete order fallback" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "b6c1-sc-wire")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let seen_reqs : Array[String] = []
+  let last_post_body : Array[String] = [""]
+  let truth : Array[base_codec::Json] = [
+    b6c1_sc_row("c1", "One v2", 200.0),
+    b6c1_sc_row("c3", "Three", 300.0),
+  ]
+  let incomplete_mode : Array[Bool] = [false]
+  let tr = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      seen_reqs.push(m + " " + p)
+      if m == "POST" && p == "/changed/shared" {
+        last_post_body[0] = bytes_to_str(body)
+        if incomplete_mode[0] {
+          // order mentions "c999" which is neither in rows nor in client's held -> must fall back to GET /chats?shared=1
+          let bad = base_codec::json_obj([
+            ("order", base_codec::json_arr([base_codec::json_str("c1"), base_codec::json_str("c999")])),
+            ("rows", base_codec::json_arr([])),
+          ])
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(bad).to_bytes() }))
+        } else {
+          k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, truth)))
+        }
+      } else if m == "GET" && p == "/chats?shared=1" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(base_codec::json_arr(truth)).to_bytes() }))
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected " + m + " " + p)))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/st-wire", h.db, ob, tr)
+  b6c1_seed_baseline(ev, [b6c1_sc_row("c1", "One", 100.0), b6c1_sc_row("c2", "Two", 110.0)])
+  let sy = SyncScheduler::new("ws", "ws/st-wire", ev, tr)
+  match b6c1_fetch_sync(rt, sy) {
+    effect::Exit::Succeeded(_) => ()
+    _ => b6c1_sc_must(false, "POST /changed/shared should succeed")
+  }
+  b6c1_sc_must(seen_reqs.length() == 1 && seen_reqs[0] == "POST /changed/shared", "sent only POST /changed/shared")
+  // Verify exact real wire body: MUST have "held" and MUST NOT have "digests"
+  match base_codec::json_parse(last_post_body[0]) {
+    base_codec::JsonParseResult::Ok(j) => {
+      b6c1_sc_must(base_codec::json_get(j, "held").is_some(), "request body has top-level held")
+      b6c1_sc_must(base_codec::json_get(j, "digests").is_none(), "request body does NOT have digests")
+    }
+    _ => b6c1_sc_must(false, "valid JSON body")
+  }
+  // Verify c2 derived as gone and deleted, c1 updated, c3 added
+  b6c1_sc_must(h.sim.chats.get("ws/st-wire:0:c2").is_none(), "c2 derived as gone and deleted")
+  b6c1_sc_must(h.sim.chats.get("ws/st-wire:0:c1").is_some() && h.sim.chats.get("ws/st-wire:0:c3").is_some(), "c1 & c3 present")
+  // Incomplete order must fall back to GET /chats?shared=1
+  incomplete_mode[0] = true
+  seen_reqs.clear()
+  match b6c1_fetch_sync(rt, sy) {
+    effect::Exit::Succeeded(_) => ()
+    _ => b6c1_sc_must(false, "incomplete order fallback should succeed")
+  }
+  b6c1_sc_must(seen_reqs.length() == 2 && seen_reqs[0] == "POST /changed/shared" && seen_reqs[1] == "GET /chats?shared=1", "incomplete order fell back to GET /chats?shared=1")
+}
+
+test "b6c1 shared-changed [3][4][13]: 404 no-route persisted in shared_meta.no_route_build, 404 plain/403 non-degrade, 413 single fallback" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "b6c1-sc-err")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let mode : Array[String] = ["404_no_route"]
+  let build_hdr : Array[String] = ["build-100"]
+  let seen : Array[String] = []
+  let now_ms : Array[Int64] = [1000L]
+  let row1 = b6c1_sc_row("c1", "One", 100.0)
+  let tr = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      seen.push(m + " " + p)
+      let hdrs = if build_hdr[0].length() > 0 { [(BUILD_HEADER, build_hdr[0])] } else { [] }
+      if m == "POST" && p == "/changed/shared" {
+        if mode[0] == "404_no_route" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: hdrs, body: "no route POST /changed/shared".to_bytes() }))
+        } else if mode[0] == "404_plain" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: hdrs, body: "workspace not found".to_bytes() }))
+        } else if mode[0] == "413" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 413, headers: hdrs, body: "request too large".to_bytes() }))
+        } else if mode[0] == "403" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 403, headers: hdrs, body: "forbidden".to_bytes() }))
+        } else {
+          k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, [row1], headers=hdrs)))
+        }
+      } else if m == "GET" && p == "/chats?shared=1" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: hdrs, body: base_codec::json_stringify(base_codec::json_arr([row1])).to_bytes() }))
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected")))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/st-err", h.db, ob, tr)
+  ev.woke.wall_now = Some(fn() -> Int64 { now_ms[0] })
+  ev.note_station_build("build-100")
+  b6c1_seed_baseline(ev, [row1])
+  let sy = SyncScheduler::new("ws", "ws/st-err", ev, tr)
+  // 1) 404 "no route " persists shared_meta.no_route_build and falls back to GET /chats?shared=1
+  let _ = b6c1_fetch_sync(rt, sy)
+  b6c1_sc_must(seen.length() == 2 && seen[0] == "POST /changed/shared" && seen[1] == "GET /chats?shared=1", "404 no route fell back")
+  b6c1_sc_must(h.no_route_builds.get("ws/st-err") == Some("build-100"), "persisted no_route_build=build-100 in shared_meta")
+  // 2) Same build skips POST /changed/shared
+  seen.clear()
+  let _ = b6c1_fetch_sync(rt, sy)
+  b6c1_sc_must(seen.length() == 1 && seen[0] == "GET /chats?shared=1", "same build skipped POST /changed/shared")
+  // 3) Build upgrade clears no_route_build and re-probes POST /changed/shared
+  ev.note_station_build("build-101")
+  build_hdr[0] = "build-101"
+  mode[0] = "413"
+  seen.clear()
+  let _ = b6c1_fetch_sync(rt, sy)
+  b6c1_sc_must(seen.length() == 2 && seen[0] == "POST /changed/shared" && seen[1] == "GET /chats?shared=1", "413 fell back once")
+  b6c1_sc_must(h.no_route_builds.get("ws/st-err").is_none(), "413 did NOT persist no_route_build")
+  // 4) 403 NEVER degrades to GET /chats?shared=1
+  mode[0] = "403"
+  seen.clear()
+  match b6c1_fetch_sync(rt, sy) {
+    effect::Exit::Failed(_) => ()
+    _ => b6c1_sc_must(false, "403 must fail without degrading")
+  }
+  b6c1_sc_must(seen.length() == 1 && seen[0] == "POST /changed/shared", "403 did NOT call GET /chats?shared=1")
+  // 5) Plain 404 (without "no route " prefix) NEVER degrades or caches
+  mode[0] = "404_plain"
+  seen.clear()
+  match b6c1_fetch_sync(rt, sy) {
+    effect::Exit::Failed(_) => ()
+    _ => b6c1_sc_must(false, "plain 404 must fail without degrading")
+  }
+  b6c1_sc_must(seen.length() == 1 && h.no_route_builds.get("ws/st-err").is_none(), "plain 404 did not degrade or cache")
+}
+
+test "b6c1 shared-changed [7][8][11][12]: delta-first staging, heard cursor, auth confirm, and selves-change discard" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "b6c1-sc-stage")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let marks_selves : Array[Array[String]] = [["alice@example.com"]]
+  let marks_status : Array[Int] = [503]
+  let confirmed : Array[String] = []
+  let row1 = b6c1_sc_row("c1", "One", 100.0)
+  let row2 = b6c1_sc_row("c2", "Two", 200.0)
+  let tr = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      if m == "POST" && p == "/changed/shared" {
+        k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, [row1, row2])))
+      } else if m == "GET" && p.starts_with("/chats?marks=1") {
+        if marks_status[0] != 200 {
+          k(effect::Exit::Succeeded(HttpReply::{ status: marks_status[0], headers: [], body: "unavailable".to_bytes() }))
+        } else {
+          let sv : Array[base_codec::Json] = []
+          for s in marks_selves[0] { sv.push(base_codec::json_str(s)) }
+          let mj = base_codec::json_obj([
+            ("selves", base_codec::json_arr(sv)),
+            ("reads", base_codec::json_obj([])),
+            ("pins", base_codec::json_obj([])),
+            ("hidden", base_codec::json_arr([])),
+            ("muted", base_codec::json_arr([])),
+          ])
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(mj).to_bytes() }))
+        }
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected " + m + " " + p)))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/st-stage", h.db, ob, tr)
+  b6c1_seed_baseline(ev, [row1])
+  let sy = SyncScheduler::new("ws", "ws/st-stage", ev, tr)
+  sy.set_on_resource_confirmed(fn(res : String, _g : Int64, _a : Int64) -> Unit { confirmed.push(res) })
+  // Start a fresh reading with marks_pending=true (simulating cold reconnect where delta arrives before marks)
+  let epoch = ev.heard_reading()
+  ev.marks_pending = true
+  ev.cursor.heard("ev.10")
+  match b6c1_fetch_sync(rt, sy) {
+    effect::Exit::Succeeded(_) => ()
+    _ => b6c1_sc_must(false, "delta fetch succeeded and staged")
+  }
+  ev.heard_shared_snapshot(epoch, true)
+  // Staged: NOT committed to chat yet, NOT confirmed yet, heard cursor NOT written yet!
+  b6c1_sc_must(ev.has_staged_shared(), "delta is staged while marks_pending")
+  b6c1_sc_must(h.sim.chats.get("ws/st-stage:0:c2").is_none(), "c2 not written to chat before marks commit")
+  b6c1_sc_must(confirmed.length() == 0, "chats resource NOT confirmed while delta staged")
+  b6c1_sc_must(store::heard_read(h.db, "ws", "ws/st-stage").is_none(), "heard cursor NOT written while delta staged")
+  // Marks 503 fails: staged delta still held, still unconfirmed
+  match b6c1_fetch_marks(rt, sy) {
+    effect::Exit::Failed(_) => ()
+    _ => b6c1_sc_must(false, "marks 503 must fail")
+  }
+  b6c1_sc_must(ev.has_staged_shared() && confirmed.length() == 0, "marks 503 keeps delta staged and unconfirmed")
+  // Marks 200 with unchanged selves commits staged delta, advances heard, and confirms chats!
+  marks_status[0] = 200
+  match b6c1_fetch_marks(rt, sy) {
+    effect::Exit::Succeeded(_) => ()
+    effect::Exit::Failed(e) => b6c1_sc_must(false, "marks 200 should commit staged delta: " + effect_error_text(e))
+    effect::Exit::Interrupted => b6c1_sc_must(false, "marks 200 interrupted")
+  }
+  b6c1_sc_must(!ev.has_staged_shared(), "staged delta cleared after marks commit")
+  b6c1_sc_must(h.sim.chats.get("ws/st-stage:0:c2").is_some(), "c2 committed to chat on marks 200")
+  b6c1_sc_must(confirmed.length() == 1 && confirmed[0] == "chats:ws/st-stage", "notify_resource_confirmed fired for chats on staged delta commit")
+  // Now test selves identity change: staged delta MUST be discarded, shared_refetch=true, NO confirm
+  confirmed.clear()
+  let _ = ev.heard_reading()
+  ev.marks_pending = true
+  let _ = b6c1_fetch_sync(rt, sy)
+  b6c1_sc_must(ev.has_staged_shared(), "delta staged before selves-change marks")
+  marks_selves[0] = ["alice@example.com", "alice-alias@example.com"]
+  let _ = b6c1_fetch_marks(rt, sy)
+  b6c1_sc_must(ev.shared_refetch, "selves change sets shared_refetch=true and discards staged delta")
+  b6c1_sc_must(confirmed.length() == 0, "selves change must NOT confirm chats resource")
+}
+
+test "b6c1 rows-changed [1][3]: incremental delta matches independent fresh rebuild and keeps O(1) SQL writes" {
+  let rt = effect::Runtime::new()
+  // 1) Multi-step content equivalence against an independent fresh full-rebuild StationEvents
+  let h_inc = ScDbHarness::new(rt, "b6c1-rc-inc")
+  let ob_inc : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let truth_box : Array[Array[base_codec::Json]] = [[
+    b6c1_sc_row("c1", "Alpha", 100.0),
+    b6c1_sc_row("c2", "Beta", 110.0),
+    b6c1_sc_row("c3", "Gamma", 120.0),
+  ]]
+  let tr_inc = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      if m == "POST" && p == "/changed/shared" {
+        k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, truth_box[0])))
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected")))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev_inc = StationEvents::new("ws", "ws/st-rc", h_inc.db, ob_inc, tr_inc)
+  b6c1_seed_baseline(ev_inc, truth_box[0])
+  let sy_inc = SyncScheduler::new("ws", "ws/st-rc", ev_inc, tr_inc)
+  let steps : Array[Array[base_codec::Json]] = [
+    [b6c1_sc_row("c1", "Alpha v2", 200.0), b6c1_sc_row("c2", "Beta", 110.0), b6c1_sc_row("c3", "Gamma", 120.0)],
+    [b6c1_sc_row("c1", "Alpha v2", 200.0), b6c1_sc_row("c3", "Gamma", 120.0), b6c1_sc_row("c4", "Delta", 250.0)],
+    [b6c1_sc_row("c4", "Delta v2", 300.0)],
+  ]
+  for si in 0..<steps.length() {
+    truth_box[0] = steps[si]
+    match b6c1_fetch_sync(rt, sy_inc) {
+      effect::Exit::Succeeded(_) => ()
+      _ => b6c1_sc_must(false, "step " + si.to_string() + " delta failed")
+    }
+    // Independent fresh rebuild from scratch on a clean DB
+    let h_fresh = ScDbHarness::new(rt, "b6c1-rc-fresh-" + si.to_string())
+    let ob_fresh : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+    let ev_fresh = StationEvents::new("ws", "ws/st-rc", h_fresh.db, ob_fresh, tr_inc)
+    b6c1_seed_baseline(ev_fresh, steps[si])
+    let inc_rows = b6c1_stored_chats(h_inc.sim, "ws/st-rc")
+    let fresh_rows = b6c1_stored_chats(h_fresh.sim, "ws/st-rc")
+    b6c1_sc_must(inc_rows.length() == fresh_rows.length(), "step " + si.to_string() + " row count matches fresh rebuild")
+    for fi in 0..<fresh_rows.length() {
+      let (fid, fjson) = fresh_rows[fi]
+      let inc_val = match h_inc.sim.chats.get("ws/st-rc:0:" + fid) {
+        Some(v) => v.json
+        None => ""
+      }
+      b6c1_sc_must(inc_val == fjson, "step " + si.to_string() + " row " + fid + " matches fresh rebuild byte-for-byte")
+    }
+  }
+  // 2) Fixed O(1) SQL write count for 1 changed row at N=10 vs N=40
+  let sizes = [10, 40]
+  let sql_writes_per_size : Array[Int] = []
+  for si in 0..<sizes.length() {
+    let n = sizes[si]
+    let h_s = ScDbHarness::new(rt, "b6c1-rc-scale-" + n.to_string())
+    let ob_s : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+    let base_rows : Array[base_codec::Json] = []
+    let next_rows : Array[base_codec::Json] = []
+    for i in 0..<n {
+      let id = "chat-" + i.to_string()
+      base_rows.push(b6c1_sc_row(id, "Title " + i.to_string(), 100.0 + i.to_double()))
+      if i == 0 {
+        next_rows.push(b6c1_sc_row(id, "Title 0 UPDATED", 999.0))
+      } else {
+        next_rows.push(b6c1_sc_row(id, "Title " + i.to_string(), 100.0 + i.to_double()))
+      }
+    }
+    let tr_s = StationTransport::{
+      request_k: fn(m, p, _hdr, body, k) -> Unit {
+        if m == "POST" && p == "/changed/shared" {
+          k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, next_rows)))
+        } else {
+          k(effect::Exit::Failed(effect::EffectError::Custom("unexpected")))
+        }
+      },
+      stream_k: fn(_p, _h, _c, _k) -> Unit {},
+    }
+    let ev_s = StationEvents::new("ws", "ws/st-scale", h_s.db, ob_s, tr_s)
+    b6c1_seed_baseline(ev_s, base_rows)
+    h_s.chat_writes[0] = 0
+    ev_s.woke.shared_delta_projected = 0
+    ev_s.woke.shared_delta_written = 0
+    let sy_s = SyncScheduler::new("ws", "ws/st-scale", ev_s, tr_s)
+    let _ = b6c1_fetch_sync(rt, sy_s)
+    b6c1_sc_must(ev_s.woke.shared_delta_projected == 1 && ev_s.woke.shared_delta_written == 1, "only 1 row projected & written at N=" + n.to_string())
+    sql_writes_per_size.push(h_s.chat_writes[0])
+  }
+  b6c1_sc_must(sql_writes_per_size[0] == sql_writes_per_size[1] && sql_writes_per_size[0] == 1, "SQL chat writes stayed constant (1) from N=10 to N=40")
+}
+
+test "b6c1 shared-changed r3-review: delta notifies row observer" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "review-notice")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, b, k) -> Unit { k(effect::Exit::Succeeded(b6c1_station_changed_reply(b, [b6c1_sc_row("c", "new", 20.0)]))) },
+    stream_k: fn(_p, _h, _cb, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/s", h.db, ob, tr)
+  b6c1_seed_baseline(ev, [b6c1_sc_row("c", "old", 10.0)])
+  let rows = [0]
+  ev.set_on_rows_changed(fn(_st, changes, _first) -> Unit { rows[0] += changes.length() })
+  let result = b6c1_fetch_sync(rt, SyncScheduler::new("ws", "ws/s", ev, tr))
+  b6c1_sc_must(result is effect::Exit::Succeeded(_), "snapshot failed")
+  b6c1_sc_must(rows[0] == 1, "expected one notified row, got " + rows[0].to_string())
+}
+
+test "b6c1 shared-changed r3-review: stale staged delta cannot confirm chats across serving link change" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "b6c1-sc-stage-stale")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let marks_selves : Array[Array[String]] = [["alice@example.com"]]
+  let marks_status : Array[Int] = [503]
+  let confirmed : Array[String] = []
+  let row1 = b6c1_sc_row("c1", "One", 100.0)
+  let row2 = b6c1_sc_row("c2", "Two", 200.0)
+  let tr = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      if m == "POST" && p == "/changed/shared" {
+        k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, [row1, row2])))
+      } else if m == "GET" && p.starts_with("/chats?marks=1") {
+        if marks_status[0] != 200 {
+          k(effect::Exit::Succeeded(HttpReply::{ status: marks_status[0], headers: [], body: "unavailable".to_bytes() }))
+        } else {
+          let sv : Array[base_codec::Json] = []
+          for s in marks_selves[0] { sv.push(base_codec::json_str(s)) }
+          let mj = base_codec::json_obj([
+            ("selves", base_codec::json_arr(sv)),
+            ("reads", base_codec::json_obj([])),
+            ("pins", base_codec::json_obj([])),
+            ("hidden", base_codec::json_arr([])),
+            ("muted", base_codec::json_arr([])),
+          ])
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(mj).to_bytes() }))
+        }
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected " + m + " " + p)))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/st-stage", h.db, ob, tr)
+  b6c1_seed_baseline(ev, [row1])
+  let sy = SyncScheduler::new("ws", "ws/st-stage", ev, tr)
+  sy.set_on_resource_confirmed(fn(res : String, _g : Int64, _a : Int64) -> Unit { confirmed.push(res) })
+  let uid = [1]
+  sy.set_serving_link_getter(fn() -> (Int, Int64) { (uid[0], 1L) })
+  let epoch = ev.heard_reading()
+  ev.marks_pending = true
+  let _ = b6c1_fetch_sync(rt, sy)
+  ev.heard_shared_snapshot(epoch, true)
+  b6c1_sc_must(ev.has_staged_shared() && confirmed.length() == 0, "delta is staged on first serving link")
+  uid[0] = 2
+  marks_status[0] = 200
+  match b6c1_fetch_marks(rt, sy) {
+    effect::Exit::Succeeded(_) => ()
+    _ => b6c1_sc_must(false, "marks failed")
+  }
+  b6c1_sc_must(ev.shared_refetch, "discarded stale staged delta sets shared_refetch=true")
+  b6c1_sc_must(h.sim.chats.get("ws/st-stage:0:c2").is_none(), "stale row discarded")
+  b6c1_sc_must(confirmed.length() == 0, "expected no confirmation after discarded delta; got " + confirmed.length().to_string())
+}
+
+test "b6c1 shared-changed [14]: transient 503 retries with bounded backoff without degrading to whole" {
+  let rt = effect::Runtime::new()
+  let h = ScDbHarness::new(rt, "b6c1-sc-retry")
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let attempts = [0]
+  let whole_gets = [0]
+  let row1 = b6c1_sc_row("c1", "One v2", 200.0)
+  let tr = StationTransport::{
+    request_k: fn(m, p, _hdr, body, k) -> Unit {
+      if m == "POST" && p == "/changed/shared" {
+        attempts[0] += 1
+        if attempts[0] < 2 {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "busy".to_bytes() }))
+        } else {
+          k(effect::Exit::Succeeded(b6c1_station_changed_reply(body, [row1])))
+        }
+      } else if m == "GET" && p == "/chats?shared=1" {
+        whole_gets[0] += 1
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "[]".to_bytes() }))
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::Custom("unexpected")))
+      }
+    },
+    stream_k: fn(_p, _h, _c, _k) -> Unit {},
+  }
+  let ev = StationEvents::new("ws", "ws/st-retry", h.db, ob, tr)
+  b6c1_seed_baseline(ev, [b6c1_sc_row("c1", "One", 100.0)])
+  let sy = SyncScheduler::new("ws", "ws/st-retry", ev, tr)
+  let out : Array[Option[effect::Exit[Int]]] = [None]
+  let _ = rt.fork_quiet_named("b6c1-retry", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sy.fetch_snapshot_k(effect::priority_shown(), fn(ex : effect::Exit[Int]) -> Unit {
+      out[0] = Some(ex)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  rt.advance(100)
+  let _ = rt.run_ready()
+  b6c1_sc_must(attempts[0] == 2, "retried POST /changed/shared once after 100ms backoff, got " + attempts[0].to_string())
+  b6c1_sc_must(whole_gets[0] == 0, "transient 503 did NOT degrade to GET /chats?shared=1")
+  match out[0] {
+    Some(effect::Exit::Succeeded(_)) => ()
+    _ => b6c1_sc_must(false, "retry should succeed on attempt 2")
+  }
+}

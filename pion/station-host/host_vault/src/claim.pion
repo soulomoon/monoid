@@ -1,0 +1,153 @@
+import "base_codec"
+import "sql_db"
+import "jscase"
+import "station_vault"
+
+fn empty_imm_strings() -> ImmArray[String] {
+  let a : Array[String] = []
+  a.to_imm()
+}
+
+pub struct RunGrant {
+  id : String
+  mode : String
+  hosts : ImmArray[String]
+  secret : String
+  signer : String
+  device : String
+  sign_key : String
+  filename : String
+  variable : String
+  username : String
+  version : String
+  locked : Bool
+  pub until : Int64
+  // The station its commands run on (`request.runOn`), none: this one.
+  run_on : String
+  run_on_name : String
+  // What the station it runs on is sent (`vault.run`): the secret, and the grant's timeout.
+  secret_json : String
+  timeout_json : String
+  // Additional hidden values (e.g. hidden Bitwarden custom fields in env mode) to redact from output.
+  extra_scrub : ImmArray[String]
+}
+
+// A grant's secret as another station sent it with a command (`vault.run`): `secret` its kind, name and fields.
+pub fn RunGrant::incoming(id : String, mode : String, hosts : Array[String], secret : base_codec::Json) -> Result[RunGrant, String] {
+  let f = base_codec::json_get(secret, "fields").unwrap_or(base_codec::Json::Null)
+  let value = match value_field(field(secret, "kind")) { Some(n) => field(f, n); None => "" }
+  if value == "" { return Err("the secret holds no value") }
+  Ok(RunGrant::{
+    id: id, mode: mode, hosts: hosts.to_imm(), secret: value, signer: "", device: "", sign_key: "", filename: field(f, "filename"), variable: "", username: field(f, "username"),
+    version: "", locked: false, until: 0L, run_on: "", run_on_name: "", secret_json: "", timeout_json: "",
+    extra_scrub: empty_imm_strings(),
+  })
+}
+
+fn integer(j : base_codec::Json, k : String) -> Option[Int64] {
+  match base_codec::json_get(j, k) {
+    Some(Num(n, _)) => if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n {
+      Some(n.to_int64())
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+fn grant_row(tx : sql_db::Db, ws : String, id : String, session : String) -> Result[base_codec::Json, GrantError] {
+  match tx.first("SELECT g.body FROM vault_grants g LEFT JOIN vault_requests r ON r.ws=g.ws AND r.id=g.id WHERE g.ws=? AND g.id=? AND g.session=? AND (r.id IS NULL OR (r.status='granted' AND r.session=g.session))", [text(ws), text(id), text(session)]) {
+    Ok(Some(row)) => from_row(row, "body")
+    Ok(None) => match tx.first("SELECT 1 FROM vault_grants WHERE ws=? AND id=? AND session<>?",[text(ws),text(id),text(session)]) {
+      Ok(Some(_)) => Err(Refused(403,"this grant is another session's"))
+      Ok(None) => Err(Refused(403,"no such grant here: ask again"))
+      Err(_) => Err(Storage)
+    }
+    Err(_) => Err(Storage)
+  }
+}
+
+// Claim exactly one invocation across processes, including after a handover.
+pub fn claim_plain(db : sql_db::Db, caller : Caller, home : String, id : String, mode : String, now : Int64, plain_allowed : () -> Bool) -> Result[RunGrant, GrantError] {
+  db.tx_err(fn(tx : sql_db::Db) -> Result[RunGrant, GrantError] {
+    let session = authenticate(tx, caller, home)?
+    if !plain_allowed() { return Err(Refused(403, "plain library unavailable")) }
+    let stored = grant_row(tx, caller.workspace, id, session)?
+    let grant = base_codec::json_get(stored, "grant").unwrap_or(base_codec::Json::Null)
+    let request = base_codec::json_get(stored, "request").unwrap_or(base_codec::Json::Null)
+    let item_id = field(grant, "item")
+    if field(grant, "ws") != caller.workspace || field(request, "ws") != caller.workspace || field(grant, "request") != id || field(request, "id") != id || field(request, "session") != session || field(request, "vault") != "plain" || field(grant, "vault") != "plain" || field(request, "item") != item_id || field(request, "mode") != mode || field(grant, "mode") != mode {
+      return Err(Refused(403, "grant does not match the request"))
+    }
+    let on = base_codec::json_get(request,"runOn").unwrap_or(base_codec::Json::Null)
+    let run_on = match on { Null => ""; _ => field(on,"id") }
+    if run_on == "" && !(on is Null) { return Err(Refused(403,"this grant must run on its approved station")) }
+    let exp = integer(grant, "exp").unwrap_or(0L)
+    let until = integer(stored, "until").unwrap_or(exp)
+    let scope_name = field(grant, "scope")
+    let uses = integer(stored, "uses").unwrap_or(-1L)
+    if exp <= 0L || until <= now || uses < 0L || uses >= 9007199254740991L || scope_rank(scope_name) == 0 {
+      return Err(Refused(403, "grant expired or spent"))
+    }
+    if scope_name == "once" && uses != 0L { return Err(Refused(403,"this grant was for one use and is used: ask again")) }
+    let item = load_item(tx, caller.workspace, item_id)?
+    let hosts = arr(grant, "hosts")
+    if item.owner != field(request, "owner") || (item.lasts != "" && scope_rank(item.lasts) < scope_rank(scope_name)) {
+      return Err(Refused(403, "item authorization changed"))
+    }
+    check_listing(item, mode, hosts)?
+    let timeout = base_codec::json_get(grant, "timeout").unwrap_or(base_codec::Json::Null)
+    let seconds = integer(timeout, "seconds").unwrap_or(0L)
+    let idle = field(timeout, "kind") == "idle"
+    if idle && (scope_name == "once" || seconds < 1L || seconds > (if scope_name == "hour" {
+      3600L
+    } else {
+      2592000L
+    })) {
+      return Err(Refused(403, "invalid idle timeout"))
+    }
+    let variable = field(item.listing,"env")
+    if variable != "" && !station_vault::is_valid_env_name(variable) { return Err(Refused(400,"invalid item environment variable")) }
+    let next = if idle && now + seconds > until { now + seconds } else { until }
+    let sql = if idle {
+      "UPDATE vault_grants SET body=json_set(body,'$.uses',?4,'$.until',?5) WHERE ws=?1 AND id=?2 AND session=?3"
+    } else {
+      "UPDATE vault_grants SET body=json_set(body,'$.uses',?4) WHERE ws=?1 AND id=?2 AND session=?3"
+    }
+    let params = [text(caller.workspace), text(id), text(session), base_codec::json_int64(uses + 1L)]
+    if idle { params.push(base_codec::json_int64(next)) }
+    match tx.run(sql, params) {
+      Ok(1) => ()
+      _ => return Err(Storage)
+    }
+    Ok(RunGrant::{
+      id: id, mode: mode, hosts: hosts.to_imm(), locked:false, signer:"",device:"",sign_key:"", secret: item.value, variable:variable, filename:item.filename, username:item.username, version: base_codec::json_stringify(grant), until: next,
+      run_on: run_on, run_on_name: field(on,"name"), secret_json: base_codec::json_stringify(item.secret), timeout_json: base_codec::json_stringify(timeout),
+      extra_scrub: empty_imm_strings(),
+    })
+  }, storage)
+}
+
+pub fn run_active(db : sql_db::Db, caller : Caller, home : String, run : RunGrant, now : Int64, plain_allowed : () -> Bool) -> Bool {
+  if !plain_allowed() { return false }
+  db.read_snapshot_err(storage, fn() -> Result[Bool, GrantError] {
+    let session = authenticate(db, caller, home)?
+    let stored = grant_row(db, caller.workspace, run.id, session)?
+    let grant = base_codec::json_get(stored, "grant").unwrap_or(base_codec::Json::Null)
+    let request = base_codec::json_get(stored, "request").unwrap_or(base_codec::Json::Null)
+    if base_codec::json_stringify(grant) != run.version || integer(stored, "until").unwrap_or(integer(grant, "exp").unwrap_or(0L)) <= now {
+      return Ok(false)
+    }
+    let item = load_item(db, caller.workspace, field(grant, "item"))?
+    check_listing(item, run.mode, run.hosts.to_array())?
+    Ok(item.owner == field(request, "owner") && item.value == run.secret && (item.lasts == "" || scope_rank(item.lasts) >= scope_rank(field(grant, "scope"))))
+  }).unwrap_or(false)
+}
+
+pub fn revoke_plain(db : sql_db::Db, ws : String, id : String, member_email : String) -> Result[Bool, GrantError] {
+  if !valid_workspace(ws) || member_email == "" { return Err(Refused(403, "owner identity required")) }
+  match db.run("DELETE FROM vault_grants WHERE ws=? AND id=? AND json_extract(body,'$.request.owner')=? AND json_extract(body,'$.grant.vault')='plain'", [text(ws), text(id), text(jscase::lower(member_email))]) {
+    Ok(n) => Ok(n == 1)
+    Err(_) => Err(Storage)
+  }
+}

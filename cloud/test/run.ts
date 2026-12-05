@@ -6,13 +6,44 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { run } from "node:test";
+import { spec } from "node:test/reporters";
 import { BUNDLES_ENV, writeBundles } from "./bundles.ts";
 
+// Measured on Linux x64 (pvg-office-1, 2026-12-04, all 51 files, 4-way, sum 574.2 s): run the heaviest files first so
+// install.test.ts (~112 s) and feedback.test.ts (~46 s) start at t=0 rather than mid-alphabet at the tail.
+// Like scripts/core-slice.sh, re-measure periodically as test files grow or are renamed (missing names are skipped).
+const SLOW_FIRST = [
+  "test/install.test.ts",
+  "test/feedback.test.ts",
+  "test/workspaces.test.ts",
+  "test/lifecycle.test.ts",
+  "test/revoked-events.test.ts",
+  "test/telemetry.test.ts",
+  "test/memberships.test.ts",
+  "test/sockets.test.ts",
+  "test/events.test.ts",
+  "test/admin.test.ts",
+  "test/rigs.test.ts",
+  "test/relay.test.ts",
+  "test/added-mail.test.ts",
+  "test/push.test.ts",
+  "test/lock-forks.test.ts",
+];
+
 const args = process.argv.slice(2);
+const flags = args.filter((a) => a.startsWith("-"));
 const named = args.filter((a) => !a.startsWith("-"));
 // Each file by name, never a glob: a process naming one test file is taken for that file's by scripts/check.sh
 // (`open_tests`), which signals it to say what hung.
-const files = named.length > 0 ? named : readdirSync("test").filter((f) => f.endsWith(".test.ts")).sort().map((f) => `test/${f}`);
+const files = (() => {
+  if (named.length > 0) return named;
+  const all = new Set(readdirSync("test").filter((f) => f.endsWith(".test.ts")).sort().map((f) => `test/${f}`));
+  const ordered: string[] = [];
+  for (const f of SLOW_FIRST) if (all.delete(f)) ordered.push(f);
+  for (const f of all) ordered.push(f);
+  return ordered;
+})();
 
 // Each harness's Miniflare keeps its Durable Objects' SQLite in a directory of its own under the temporary directory,
 // and SQLite syncs every write it commits: on a Linux disk (CI's, a btrfs one) that was half of a test's time
@@ -34,14 +65,54 @@ try {
   mkdirSync(bundles);
   mkdirSync(temporary);
   await writeBundles(bundles);
-  const child = spawn(process.execPath, ["--import", "tsx", "--test", "--test-timeout=60000", ...args.filter((a) => a.startsWith("-")), ...files], {
-    stdio: "inherit",
-    env: { ...process.env, [BUNDLES_ENV]: bundles, ...(memory ? { TMPDIR: temporary } : {}) },
-  });
-  // ^C and a runner's stop reach the tests too (one process group); this waits for them to end before cleaning up.
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));
-  code = await new Promise<number>((resolve) => child.on("exit", (exit, signal) => resolve(exit ?? (signal ? 128 : 1))));
+  if (flags.length === 0) {
+    // Node's --test CLI sorts positional files alphabetically; run() preserves our longest-first order.
+    process.env[BUNDLES_ENV] = bundles;
+    if (memory) process.env.TMPDIR = temporary;
+    const parsedJobs = Number(process.env.STILLFAIL_NODE_TEST_JOBS);
+    const concurrency = Number.isInteger(parsedJobs) && parsedJobs > 0 ? parsedJobs : true;
+    const controller = new AbortController();
+    let signalled = false;
+    const onSignal = () => {
+      signalled = true;
+      controller.abort();
+    };
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, onSignal);
+    let failed = false;
+    try {
+      const stream = run({
+        files,
+        concurrency,
+        timeout: 60000,
+        execArgv: ["--import", "tsx"],
+        signal: controller.signal,
+      });
+      stream.on("test:fail", () => { failed = true; });
+      stream.on("error", (error) => {
+        if (!signalled) console.error(error);
+        failed = true;
+      });
+      const out = stream.compose(spec);
+      out.pipe(process.stdout);
+      await new Promise<void>((resolve) => {
+        out.on("end", resolve);
+        out.on("close", resolve);
+        out.on("error", () => { failed = true; resolve(); });
+      });
+    } finally {
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.off(signal, onSignal);
+    }
+    code = signalled ? 128 : failed ? 1 : 0;
+  } else {
+    const child = spawn(process.execPath, ["--import", "tsx", "--test", "--test-timeout=60000", ...flags, ...files], {
+      stdio: "inherit",
+      env: { ...process.env, [BUNDLES_ENV]: bundles, ...(memory ? { TMPDIR: temporary } : {}) },
+    });
+    // ^C and a runner's stop reach the tests too (one process group); this waits for them to end before cleaning up.
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));
+    code = await new Promise<number>((resolve) => child.on("exit", (exit, signal) => resolve(exit ?? (signal ? 128 : 1))));
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
-process.exit(code);
+process.exitCode = code;

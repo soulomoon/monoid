@@ -1,5 +1,5 @@
-// The sessions' actors run in the MoonBit program (station/mb's reader `--sessions`, mb/src/reader/actors.mbt and
-// actor_run.mbt): each session's state and its serial queue are there. This is what the hub holds of each (`MbActor`):
+// The sessions' actors run in the reader (stillfail-pion `--sessions`, stillfail-pion and
+// stillfail-pion): each session's state and its serial queue are there. This is what the hub holds of each (`MbActor`):
 // what it is asked it says to the program (`call`, answered `returned`), with its runtime session's events as they come
 // (`event`); what the program asks of the station it answers (`rpc`): the store, the hub's deps, its runtime sessions
 // (kept here by a number, `handle`), its chats, and the words and formats of what agents are told (actor.ts's
@@ -13,24 +13,25 @@ import { Said, stationLang } from "../ops/i18n.ts";
 import { SessionsProgram, sessionsBinaryAvailable, type ProgramUser } from "../agents/mb-program.ts";
 import type { HostedProcess, Router } from "../agents/mb-agents.ts";
 import { CommandMissing } from "../agents/runner.ts";
-import { RenewRefused } from "../accounts/console.ts";
-import { modelLimitOf, runtimeKind, runtimeLabel, type AgentSession, type RuntimeEvent, type RuntimeKind } from "../agents/runtime.ts";
-import { chars } from "../agents/live.ts";
+import { RenewRefused, ShareNotLent } from "../accounts/console.ts";
+import { modelLimitOf, ModelUnsupportedError, runtimeKind, runtimeLabel, type AgentSession, type RuntimeEvent, type RuntimeKind } from "../agents/runtime.ts";
 import * as instructions from "../agents/instructions.ts";
 import { handedOf, type MessageRow, type PendingMessage, type RunChange } from "../store/rows.ts";
 import { runChangeWords } from "./run-change.ts";
 import {
-  FALLBACK_MOST, SPENT_BEFORE, cannotStartWords, codexTooOld, compactFailed, compactFailedNotice, failureNotice, formatDelivery,
-  OpenAborted, handedWithChoices, lastStationSaid, limitShownNotice, openAgent, personRef, postNotice, promptFor, retuneAgent, shownLimitOf,
-  t, timed, withSaid, type DeclaredState, type SessionDeps, type Snapshot,
+  SPENT_BEFORE, cannotStartWords, cannotStartWordsCoded, codexStillOldCoded, codexTooOld, compactFailed, compactFailedCoded, compactFailedNotice,
+  compactFailedNoticeCoded, failureNotice, failureNoticeCoded, formatDelivery, OpenAborted, handedWithChoices, lastStationSaid, limitShownNotice,
+  limitShownNoticeCoded, openAgent, personRef, postNotice, promptFor, quoted, retuneAgent, shownLimitOf, t, timed,
+  type DeclaredState, type SessionDeps, type Snapshot,
 } from "./actor.ts";
+import { code, validCode } from "../ops/notice-code.ts";
 
 type Json = any;
 
 /// Every line between the station and the program, written to stderr (looking at what a session did).
 const TRACE = process.env.STILLFAIL_ACTORS_TRACE === "1";
 
-/// What the program last told of an actor (actors.mbt `mirror`).
+/// What the program last told of an actor (stillfail-pion `mirror`).
 type Mirror = {
   queued: number;
   seen: number;
@@ -104,7 +105,6 @@ export class ActorsProgram {
     data: string,
     clock: Clock.Clock,
     store: { told(changes: any[]): void; db: any } | null,
-    maxConcurrentTurns = 0,
     procOverride?: Pick<SessionsProgram, "use" | "post" | "hold" | "release" | "kill">,
   ) {
     this.#clock = clock;
@@ -114,11 +114,10 @@ export class ActorsProgram {
     this.#proc.use(this.#user);
     programs.add(this);
     endAll();
-    // Where the station's database is, for what of the store an actor reads and writes itself (actor_store.mbt); one in
+    // Where the station's database is, for what of the store an actor reads and writes itself; one in
     // memory (a test's) is this process's alone, asked as the rest is. Said first: the program's actors begin here.
     const main = store === null ? undefined : (store.db.prepare("PRAGMA database_list").all() as { name: string; file: string }[]).find((d) => d.name === "main");
     this.post({ db: main !== undefined && main.file !== "" ? main.file : null });
-    if (maxConcurrentTurns > 0) this.setMaxConcurrentTurns(maxConcurrentTurns);
   }
 
   /// Test-only constructor backed by an in-process stub `SessionsProgram`.
@@ -127,7 +126,7 @@ export class ActorsProgram {
     clock: Clock.Clock,
     store: { told(changes: any[]): void; db: any } | null = null,
   ): ActorsProgram {
-    return new ActorsProgram("", clock, store, 0, proc);
+    return new ActorsProgram("", clock, store, proc);
   }
 
   #lost(code: number) {
@@ -151,15 +150,9 @@ export class ActorsProgram {
   }
 
   /// The program for a hub on `data`, where it is built (none: a checkout that did not build it runs no session).
-  static open(data: string, clock: Clock.Clock, store: { told(changes: any[]): void; db: any } | null = null, maxConcurrentTurns = 0): ActorsProgram | null {
-    if (!sessionsBinaryAvailable(data) && process.env.STILLFAIL_REQUIRE_PION_SESSIONS !== "1") return null;
-    return new ActorsProgram(data, clock, store, maxConcurrentTurns);
-  }
-
-  /// Updates the maximum concurrent running turns in the sessions program without restarting.
-  setMaxConcurrentTurns(n: number) {
-    const limit = typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-    this.post({ maxConcurrentTurns: limit });
+  static open(data: string, clock: Clock.Clock, store: { told(changes: any[]): void; db: any } | null = null): ActorsProgram | null {
+    if (!sessionsBinaryAvailable(data)) return null;
+    return new ActorsProgram(data, clock, store);
   }
 
   /// Wakes queued sessions waiting on per-account concurrency caps (e.g. after config or quota changes).
@@ -581,15 +574,20 @@ function errorOf(error: unknown, runtime: RuntimeKind): Json {
     id,
     message,
     said: error instanceof Said,
+    // (its code, the station's words a client says in its reader's language: ops/notice-code.ts)
+    ...(error instanceof Said && error.code !== null ? { code: error.code } : {}),
     missing: error instanceof CommandMissing && error.command === runtime,
     runtime,
     // (what it is, for the program to tell apart a peer's refusal from a request that did not get through: bus.ts)
     kind: (error as Error)?.constructor?.name ?? "Error",
-    // (given up, and why: the program's own `openAbort`, actor_run.mbt `open_abort_reason`)
+    // (given up, and why: the program's own `openAbort` `open_abort_reason`)
     ...(error instanceof OpenAborted ? { openAbort: error.why } : {}),
     // (a login over, and on which profile where known: the program goes on on another profile, as after a turn
-    // refused, actor_run.mbt `open_over`)
-    ...(error instanceof RenewRefused ? { auth: true, ...(error.profileId ? { authProfile: error.profileId } : {}) } : {}),
+    // refused `open_over`)
+    ...(error instanceof RenewRefused || error instanceof ShareNotLent ? { auth: true, ...(error.profileId ? { authProfile: error.profileId } : {}) } : {}),
+    // (a model rejected while opening, and on which profile where known: the program cools it down and goes on on
+    // another profile, as after a turn refused `model_unsupported`)
+    ...(error instanceof ModelUnsupportedError ? { modelUnsupported: true, ...(error.profileId ? { modelUnsupportedProfile: error.profileId } : {}) } : {}),
     ...cap,
   };
 }
@@ -599,10 +597,12 @@ function errorOf(error: unknown, runtime: RuntimeKind): Json {
 const errors = new Map<number, unknown>();
 let errorsNext = 0;
 
-/// An error the program was told, as it was here.
-function errorBack(error: Json): Error {
+/// An error the program was told, as it was here: the station's own words (`said`) by their code, saying what they
+/// said; one a program from before codes gives with none (or none valid) still the station's words, said as they were.
+export function errorBack(error: Json): Error {
   const message = typeof error?.message === "string" ? error.message : String(error);
-  return error?.said === true ? new Said(message) : new Error(message);
+  if (error?.said !== true) return new Error(message);
+  return validCode(error.code) ? new Said(error.code, undefined, message) : new Said(null, undefined, message);
 }
 
 /// A session's actor as the hub holds it, run by the program.
@@ -622,12 +622,16 @@ export class MbActor {
   readonly #agents = new Map<number, { generation: number; session: AgentSession; heard?: number; nudgeHeard?: number }>();
   #generation = 0;
   #closed = false;
+  #draining = false;
+  #onHandoverOpenAborted: (() => void) | null = null;
+  #warming = 0;
+  #compacting = 0;
   /// What is being read and formatted for it (`pendingAndFormat`): given up at once on a stop or a suspension.
   #formatAbort: AbortController | null = null;
   /// Its runtime sessions being opened (`open`), by the program's number for the ask: each given up as the program gives
   /// it up (`node.cancelOpen`: a stop, a suspension, a close, its deadline), never here before it has (a stop's failure
-  /// read there before its stop, as a start that failed), but for its close (`#closing`).
-  readonly #openAborts = new Map<number, AbortController>();
+  /// read there before its stop, as a start that failed), but for its close (`#closing`) or handover (`beginHandover`).
+  readonly #openAborts = new Map<number, { abort: AbortController; forTurn: boolean }>();
   /// What marks what people chose told, once what it was handed with is (`withChoices`); a state's write, by its turn's
   /// tool (`stateForTurn`); what its live view reads as a turn ends (`turnEnded`); a Codex update's, as it began.
   readonly #told = new Map<number, () => void>();
@@ -778,12 +782,24 @@ export class MbActor {
   takeWait() { return this.#call("takeWait").then(() => undefined); }
   takeRefill() { return this.#call("takeRefill").then(() => undefined); }
   release() { return this.#call("release").then(() => undefined); }
-  warm() { return this.#call("warm").then(() => undefined); }
+  async warm() {
+    this.#warming++;
+    try { await this.#call("warm"); }
+    finally { this.#warming--; }
+  }
   changed(restart = false) { return this.#call("changed", [restart]).then(() => undefined); }
   /// Ends its process if idle; `force` (its session archived) even with work left in its background (`holding`).
   evict(force = false) { return this.#call("evict", [force]).then(() => undefined); }
-  compact(say = false): Promise<string | null> { return this.#call("compact", [say]); }
-  compactToCap() { return this.#call("compactToCap").then(() => undefined); }
+  async compact(say = false): Promise<string | null> {
+    this.#compacting++;
+    try { return await this.#call("compact", [say]); }
+    finally { this.#compacting--; }
+  }
+  async compactToCap() {
+    this.#compacting++;
+    try { await this.#call("compactToCap"); }
+    finally { this.#compacting--; }
+  }
   clear(say = false, readBack = false): Promise<string | null> { return this.#call("clear", [say, readBack]); }
   /// `why`: what is said of it (actor.ts `suspend`).
   suspend(why = "the station is in no workspace") {
@@ -881,11 +897,24 @@ export class MbActor {
     this.#onStateChange?.();
   }
 
+  /// Handover is draining: abort any in-flight or newly requested `node.open` so handover does not block waiting for a
+  /// runtime process that may be connecting back to `/mcp` while the station is stopping.
+  beginHandover(onTurnOpenAborted?: () => void) {
+    this.#draining = true;
+    this.#onHandoverOpenAborted = onTurnOpenAborted ?? null;
+    const opening = [...this.#openAborts.values()];
+    this.#openAborts.clear();
+    for (const entry of opening) {
+      if (entry.forTurn) this.#onHandoverOpenAborted?.();
+      entry.abort.abort("handover");
+    }
+  }
+
   /// Gives up every runtime session being opened for it (`open`), as `why` (the program's `openAbort`).
   #abortOpens(why = "closed") {
     const opening = [...this.#openAborts.values()];
     this.#openAborts.clear();
-    for (const abort of opening) abort.abort(why);
+    for (const entry of opening) entry.abort.abort(why);
   }
 
   async dispose() {
@@ -900,8 +929,8 @@ export class MbActor {
 
   // ── its runtime sessions' events ─────────────────────────────────────────────────────────────────────────────
 
-  /// Its runtime session's process, read in this program, gives the actor its events there (agents.mbt `tell`,
-  /// actors.mbt `routed`): each batch of them is had here first (`#event`), then said taken.
+  /// Its runtime session's process, read in this program, gives the actor its events there (stillfail-pion `tell`,
+  /// stillfail-pion `routed`): each batch of them is had here first (`#event`), then said taken.
   #route(session: AgentSession, generation: number) {
     const s = session as AgentSession & { route?: (router: Router | null) => void };
     s.route?.({ program: this.#program.program, took: (batch) => this.#took(batch, s, generation) });
@@ -941,7 +970,10 @@ export class MbActor {
           this.#mirror = { ...this.#mirror, unread: [] };
           this.#routing.cleared = true;
         }
-      } else if (event.type === "turnEnded") this.#routing.outcome = event.outcome;
+      } else if (event.type === "turnEnded") {
+        if (event.outcome.kind === "completed") this.#deps.turnSucceeded?.(this.key);
+        this.#routing.outcome = event.outcome;
+      }
       return;
     }
     if (event.type === "live") {
@@ -963,6 +995,7 @@ export class MbActor {
       return;
     }
     if (event.type === "turnEnded") {
+      if (event.outcome.kind === "completed") this.#deps.turnSucceeded?.(this.key);
       // What it wrote last is read (off the main thread) and told before the turn is said to be over.
       const read = ++this.#next;
       this.#reads.set(read, this.#deps.live?.turnEnded(this.key));
@@ -999,7 +1032,7 @@ export class MbActor {
         // (given up by the program: its stop, suspension, close or deadline; `open` ends what comes of it)
         const id = args[0];
         if (typeof id !== "number") return this.#abortOpens("cancelled");
-        this.#openAborts.get(id)?.abort("cancelled");
+        this.#openAborts.get(id)?.abort.abort("cancelled");
         this.#openAborts.delete(id);
         return;
       }
@@ -1062,7 +1095,7 @@ export class MbActor {
       case "words": return this.#words(args[0], args.slice(1));
       case "uuid": return crypto.randomUUID();
       // A turn that ended with no state on a card it posted (since `started`), still waiting: it ends need_human on it
-      // (store/card-kinds.ts; actor_run.mbt `on_turn_ended`). Whether it does.
+      // (store/card-kinds.ts; stillfail-pion `on_turn_ended`). Whether it does.
       case "cardAsks": {
         const [id, started] = args as [string, number | null];
         let found: MessageRow | null = null;
@@ -1123,6 +1156,12 @@ export class MbActor {
       case "pendingAndFormat": return this.#pendingAndFormat(args[0] === true);
       case "open": {
         const [stopped, readBack, profile, forceCap, asked] = args;
+        const forTurn = this.#warming === 0 && this.#compacting === 0;
+        if (this.#closed) throw new OpenAborted("closed");
+        if (this.#draining) {
+          if (forTurn) this.#onHandoverOpenAborted?.();
+          throw new OpenAborted("handover");
+        }
         let generation = 0;
         let openingRuntime: RuntimeKind = this.runtime;
         this.#openingRuntime = openingRuntime;
@@ -1130,8 +1169,7 @@ export class MbActor {
         // (the program's number for this ask: what it gives it up by, `node.cancelOpen`)
         const id = typeof asked === "number" ? asked : -(++this.#next);
         const abort = new AbortController();
-        if (this.#closed) abort.abort("closed");
-        this.#openAborts.set(id, abort);
+        this.#openAborts.set(id, { abort, forTurn });
         let opened: Awaited<ReturnType<typeof openAgent>>;
         try {
           opened = await openAgent(deps, this.key, {
@@ -1153,7 +1191,7 @@ export class MbActor {
           this.runtime = openingRuntime;
           throw error;
         } finally {
-          if (this.#openAborts.get(id) === abort) this.#openAborts.delete(id);
+          if (this.#openAborts.get(id)?.abort === abort) this.#openAborts.delete(id);
           this.#openingRuntime = null;
         }
         // (given up as it came: never its actor's, ended at once)
@@ -1181,7 +1219,7 @@ export class MbActor {
       // (not even to list them: its MCP connection failed as it opened, 2026-11-19 with the station out of file
       // handles), is one that lost them: why, else null. Not a Codex app-server's, shared by sessions and opened before.
       // How many requests the station's tools have heard on the session's token: one that lost them, heard more by its
-      // turn's end, reached them again (actor_run.mbt `tools_lost_heard`).
+      // turn's end, reached them again (stillfail-pion `tools_lost_heard`).
       case "toolsHeard": return deps.toolsHeard?.(this.key) ?? null;
       case "toolsUnheard": {
         if (deps.toolsHeard === undefined) return null;
@@ -1204,9 +1242,9 @@ export class MbActor {
         return session?.outlived?.() === true;
       }
       case "notice": {
-        const [text, profile, runtime, change, about, quiet] = args;
+        const [text, profile, runtime, change, about, quiet, notice] = args;
         const recorded = typeof about === "string" ? (where: [number, number, string]) => { deps.store.setAbout(about, where); if (!quiet) deps.store.notify(this.key); } : undefined;
-        await postNotice(deps, this.key, text, profile ?? null, runtime ?? null, recorded, change ?? undefined);
+        await postNotice(deps, this.key, text, profile ?? null, runtime ?? null, recorded, change ?? undefined, validCode(notice) ? notice : null);
         return null;
       }
       case "saidLast": return lastStationSaid(deps, this.key);
@@ -1252,11 +1290,12 @@ export class MbActor {
         this.#codex.delete(id);
         // (not holding its queue during the install: its end is told it)
         void Promise.resolve().then(async () => {
-          if (before?.matches && !(await before.matches())) throw new Error(t("station.notice.codexDifferentPath"));
+          if (before?.matches && !(await before.matches())) throw new Said(code("station.notice.codexDifferentPath"));
           await deps.updateOldCodex!(before?.version ?? null);
         }).then(
           () => { if (!this.#closed) this.#post({ codexUpdated: id }); },
-          (error) => { if (!this.#closed) this.#post({ codexUpdated: id, why: (error as Error)?.message || String(error) }); },
+          // (why, and its code where it is the station's own words: else the error's words are quoted as they are)
+          (error) => { if (!this.#closed) this.#post({ codexUpdated: id, why: (error as Error)?.message || String(error), ...(error instanceof Said && error.code !== null ? { whyCode: error.code } : {}) }); },
         );
         return null;
       }
@@ -1267,8 +1306,8 @@ export class MbActor {
   /// What instructions.ts and actor.ts say, by name.
   #words(name: string, args: Json[]): Json | Promise<Json> {
     switch (name) {
-      case "GO_ON_AFTER_AUTH": case "GO_ON_AFTER_CODEX_UPDATE": case "GO_ON_AFTER_FAILED": case "GO_ON_AFTER_OVERLOADED":
-      case "GO_ON_AFTER_UNANSWERED": case "GO_ON_AFTER_REFILL": case "GO_ON_AFTER_SPENT": case "NUDGE": case "RESUME_AFTER_RESTART":
+      case "GO_ON_AFTER_AUTH": case "GO_ON_AFTER_CODEX_UPDATE": case "GO_ON_AFTER_FAILED": case "GO_ON_AFTER_CONTINUE": case "GO_ON_AFTER_OVERLOADED":
+      case "GO_ON_AFTER_UNANSWERED": case "GO_ON_AFTER_REFILL": case "GO_ON_AFTER_SPENT": case "GO_ON_AFTER_STALL": case "NUDGE": case "RESUME_AFTER_RESTART":
       case "TOOLS_LOST": case "BACKGROUND_STOPPED_WAITING":
         return (instructions as Json)[name];
       case "nameUntitled": return instructions.nameUntitled(args[0]);
@@ -1284,13 +1323,28 @@ export class MbActor {
       case "compactFailedNotice": return compactFailedNotice(args[0]);
       case "failureNotice": return failureNotice(args[0]);
       case "limitShownNotice": return limitShownNotice(args[0], args[1]);
-      case "codexStillOld": return `⚠️ ${withSaid(t("station.notice.codexStillOld"), args[0])}`;
+      case "codexStillOld": return codexStillOldCoded(args[0]).text;
       case "codexTooOld": return codexTooOld(args[0]);
       case "modelLimitOf": return modelLimitOf(args[0]);
       case "spentBefore": return SPENT_BEFORE;
-      case "quoted": return chars(args[0], FALLBACK_MOST).split("\n").map((line) => `> ${line}`).join("\n");
+      case "quoted": return quoted(args[0]);
+      // (the words with their code, `{text, code}`, for a notice: ops/notice-code.ts)
+      case "coded": return this.#coded(args[0], args.slice(1));
     }
     throw new Error(`no words named ${name}`);
+  }
+
+  /// `#words`'s words of `name` with their code (ops/notice-code.ts), as a notice keeps them.
+  #coded(name: string, args: Json[]): Json {
+    switch (name) {
+      case "failureNotice": return failureNoticeCoded(args[0]);
+      case "limitShownNotice": return limitShownNoticeCoded(args[0], args[1]);
+      case "compactFailedNotice": return compactFailedNoticeCoded(args[0]);
+      case "compactFailed": return compactFailedCoded(errorBack(args[0]));
+      case "cannotStartWords": return cannotStartWordsCoded(errorBack(args[0]));
+      case "codexStillOld": return codexStillOldCoded(args[0]);
+    }
+    throw new Error(`no coded words named ${name}`);
   }
 
   /// What a session silent in its waits for `silentMs` (last reminded `remindedMs` ago, null not yet) is told, as the

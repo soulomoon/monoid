@@ -1,16 +1,16 @@
-// The MoonBit builder of the sessions' binding lookup (station/mb, src/bindings) copies the old bindings as
+// The reader's builder of the sessions' binding lookup (stillfail-pion) copies the old bindings as
 // `sessionBindingsStep` does: the same bindings, batch by batch, give the same answers and the same tables.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { SessionBindingsBuilder } from "../src/read/session-bindings-builder.ts";
 import { installSessionBindingsIndex, sessionBindingsReady, sessionBindingsStep } from "./reference/backfill/session-bindings-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose bindings are from before their lookup: 700 of them over 90 sessions, some with no
 /// connection, some gone again (gaps), the lookup installed over them, nothing copied.
@@ -36,8 +36,8 @@ function tables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder copies the old bindings batch by batch as sessionBindingsStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder copies the old bindings batch by batch as sessionBindingsStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "session-bindings", "--db", mb.path]);
   try {

@@ -40,7 +40,7 @@
 // - `stillfail-station channel` reaches this process as the launcher's `{"op":"hup"}` (it holds SIGHUP for it):
 //   `answerChannelAsk`.
 
-import { CLOUD_ORIGIN, CloudTransport, cloudEntry } from "../cloud/transport.ts";
+import { CANONICAL_CLOUD_ORIGINS, CloudTransport, cloudEntry } from "../cloud/transport.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { type FSWatcher, createReadStream, createWriteStream, realpathSync, watch } from "node:fs";
@@ -49,7 +49,8 @@ import { dirname, join, parse } from "node:path";
 import { type Clock, Effect, Fiber, Schedule } from "effect";
 import { Fibers } from "../ops/fibers.ts";
 import type { ConfigFile } from "../ops/config.ts";
-import { type Lang, stationLang, tr } from "../ops/i18n.ts";
+import { type Lang, Said, stationLang, tr } from "../ops/i18n.ts";
+import { code } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { forgetShellPaths, withShellCommand } from "../ops/shell-path.ts";
 import type { RuntimeKind } from "../agents/runtime.ts";
@@ -302,7 +303,10 @@ export class Updates {
   readonly data: string;
   private config: ConfigFile;
   private cloudTransport: CloudTransport;
-  private cloudRequest = (url: string, init?: RequestInit): Promise<Response> => this.origin() === CLOUD_ORIGIN ? this.cloudTransport.fetch(url, init) : fetch(url, init);
+  private cloudRequest = (url: string, init?: RequestInit): Promise<Response> => {
+    const origin = this.origin();
+    return typeof origin === "string" && CANONICAL_CLOUD_ORIGINS.has(origin) ? this.cloudTransport.fetch(url, init) : fetch(url, init);
+  };
   private origin: () => string | null | undefined;
   private env: Env;
   private registry: string;
@@ -323,7 +327,7 @@ export class Updates {
   private nodeVersion: Promise<string> | null = null;
   /// The asks of `stillfail-station channel` answered one after another (two SIGHUPs never interleave).
   private answering: Promise<void> = Promise.resolve();
-  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty(), codebuddy: empty() };
+  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty(), kiro: empty(), codebuddy: empty() };
   private checkedAt: number | null = null;
   private checking: Promise<void> | null = null;
   /// The reading asked for while one went on, after it (`check`).
@@ -799,6 +803,11 @@ export class Updates {
     if (kind === "codebuddy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: null, note: { key: "station.updates.codebuddyExternal" } };
     // The Antigravity CLI says no latest version but to itself (`agy update`, which gets it).
     if (kind === "agy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: found ? ((await howToUpdateSoon(kind, found, env)) as How) : ((await howToInstallSoon(kind, this.env)) as How) };
+    // Kiro CLI checks and applies updates via `kiro-cli update`.
+    if (kind === "kiro") {
+      const how = found ? await howToUpdateSoon(kind, found, env) : await howToInstallSoon(kind, this.env);
+      return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: how instanceof Unable ? null : how, note: how instanceof Unable ? { key: how.key, args: how.args } : null };
+    }
     try {
       // Devin's builds are its installer's, said in its manifest; the others' npm packages.
       const said = await fetchJson(kind === "devin" ? this.devinManifest : `${this.registry}/${kindPackage(kind)}/latest`);
@@ -1190,8 +1199,8 @@ export class Updates {
     }
     await this.codexRecovery;
     const actual = this.items.codex.version;
-    if (actual === null) throw refused(lang, "station.notice.codexVersionUnknown");
-    if (runningVersion !== null && !newer(runningVersion, actual)) throw refused(lang, "station.notice.codexNoNewVersion");
+    if (actual === null) throw new Said(code("station.notice.codexVersionUnknown"), lang);
+    if (runningVersion !== null && !newer(runningVersion, actual)) throw new Said(code("station.notice.codexNoNewVersion"), lang);
   }
 
   private async updateOldCodexOnce(runningVersion: string | null, lang: Lang) {
@@ -1209,8 +1218,8 @@ export class Updates {
     await this.update("codex", lang);
     await this.waitForCodexUpdate(lang);
     const after = this.items.codex.version;
-    if (after === null) throw refused(lang, "station.notice.codexVersionUnknown");
-    if (before !== null && !newer(before, after)) throw refused(lang, "station.notice.codexNoNewVersion");
+    if (after === null) throw new Said(code("station.notice.codexVersionUnknown"), lang);
+    if (before !== null && !newer(before, after)) throw new Said(code("station.notice.codexNoNewVersion"), lang);
   }
 
   private waitForCodexUpdate(lang: Lang): Promise<void> {

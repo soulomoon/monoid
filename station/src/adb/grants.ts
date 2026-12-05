@@ -7,7 +7,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CardOutcomeSaver } from "../store/card-outbox.ts";
 import { UNDECIDED, threadAddress } from "../agents/instructions.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import { CARD_OCCUPIED, cardPlace, postCard } from "../sessions/card-place.ts";
+import { starterOf } from "../sessions/starter.ts";
 import { STILLFAIL_SURFACE, type SessionThread } from "../store/store.ts";
 
 /// How long a grant lasts (2026-11-10: a device's timeouts, idle or fixed, as a vault's): `hour` fixed an hour, `idle`
@@ -19,12 +21,13 @@ export const SCOPES: Scope[] = ["hour", "idle", "eight", "chat"];
 export const LASTS: Record<Scope, number> = { hour: 3600, idle: 30 * 86400, eight: 8 * 3600, chat: 30 * 86400 };
 /// An idle grant ends once its chat has used the phone for nothing this long (ms).
 export const IDLE_FOR_MS = 3600_000;
-const SCOPE_WORDS: Record<Scope, { label: string; detail: string }> = {
-  hour: { label: "本对话 1 小时内", detail: "1 小时内这个对话的 agent 可以用这台手机" },
-  idle: { label: "闲置 1 小时后失效", detail: "这个对话 1 小时不用这台手机就失效，最长 30 天" },
-  eight: { label: "本对话 8 小时内", detail: "8 小时内这个对话的 agent 可以用这台手机" },
-  chat: { label: "本对话直到归档", detail: "这个对话归档或删除前都能用，最长 30 天" },
-};
+/// A card option's words (`station.adb.card.*`), said in the station's language as the card is posted. A decision goes
+/// by the request and its scope (`decide`), never by these words.
+const word = (label: string, detail: string): { label: string; detail: string } => ({ label: tr(stationLang(), `station.adb.card.${label}`), detail: tr(stationLang(), `station.adb.card.${detail}`) });
+const SCOPE_KEY: Record<Scope, string> = { hour: "scopeHour", idle: "scopeIdle", eight: "scopeEight", chat: "scopeChat" };
+const scopeWords = (s: Scope) => word(SCOPE_KEY[s], `${SCOPE_KEY[s]}Detail`);
+/// Why a grant ended, in the station's language (`station.adb.ended.*`).
+const endedWhy = (why: "archived" | "expired" | "idle" | "revoked" | "released"): string => tr(stationLang(), `station.adb.ended.${why}`);
 /// Whether `s` is a scope.
 export const isScope = (s: unknown): s is Scope => SCOPES.includes(s as Scope);
 
@@ -115,6 +118,8 @@ export type GrantsDeps = {
     chat(connect: string): { post(where: { channel: string; threadTs: string }, text: string, files: string[]): Promise<string> };
     shared(thread: number, n: number, session: string, text: string): void;
     notify(session: string, text: string): void;
+    /// The email a platform said of a session's starter (hub.ts `memberEmailOf`, sessions/starter.ts).
+    memberEmailOf?(session: string): string | null;
   };
   /// The station's home workspace, for sessions from before workspace membership was recorded.
   home(): string | null;
@@ -143,7 +148,7 @@ export class PhoneGrants {
       if ((c.type === "sessionRemoved" || c.type === "session") && typeof c.key === "string" && this.#ended(c.key)) {
         // A removed session's row is already gone; the change carries its workspace.
         const workspace = c.type === "sessionRemoved" ? (c.ws ?? this.#d.home()) : undefined;
-        for (const r of this.#bySession(c.key)) this.#end(r, "对话已归档", workspace);
+        for (const r of this.#bySession(c.key)) this.#end(r, endedWhy("archived"), workspace);
       } else if (c.type === "thread" && typeof c.id === "number" && this.#titles.size > 0) {
         // A renamed chat changes its list entry even when no adb command is run.
         // Only requests whose titles have been shown can need an update. Seek those ids rather than reading every
@@ -249,12 +254,12 @@ export class PhoneGrants {
   #live(r: PhoneRequest): boolean {
     if (r.status !== "granted") return r.status === "pending";
     if ((r.exp ?? 0) <= this.#secs() || this.#ended(r.session)) {
-      this.#end(r, (r.exp ?? 0) <= this.#secs() ? "授权已到期" : "对话已归档");
+      this.#end(r, endedWhy((r.exp ?? 0) <= this.#secs() ? "expired" : "archived"));
       return false;
     }
     // (an idle one: since it was last used, or granted)
     if (r.scope === "idle" && (r.lastUsedAt ?? (r.exp! - LASTS.idle) * 1000) + IDLE_FOR_MS <= this.#d.now()) {
-      this.#end(r, "闲置超时");
+      this.#end(r, endedWhy("idle"));
       return false;
     }
     return true;
@@ -287,7 +292,7 @@ export class PhoneGrants {
 
   /// The person a session works for: whoever started its chat.
   starter(session: string): string | null {
-    return this.#d.hub.store.starter(session);
+    return starterOf(this.#d.hub, session);
   }
 
   /// phone_use: a grant of this session's already live, or a request asked in its chat: not waited for (the agent's turn
@@ -385,9 +390,10 @@ export class PhoneGrants {
   async #post(session: string, thread: SessionThread, r: PhoneRequest, requireEmpty = false, signal?: AbortSignal): Promise<string | null> {
     const stillfail = thread.thread.surface === STILLFAIL_SURFACE;
     // (asked of someone the chat's agent does not work for: they are named, so the chat sees whose phone it asks)
-    const starter = this.#d.hub.store.starter(session)?.toLowerCase() ?? null;
-    const whose = starter === r.owner ? "你的手机" : `${r.owner} 的手机`;
-    const text = [`申请调试${whose}：${r.reason}`, ...(stillfail ? [] : ["请在 still.fail 安卓 app 中批准。"])].join("\n\n");
+    const starter = starterOf(this.#d.hub, session)?.toLowerCase() ?? null;
+    const lang = stationLang();
+    const whose = starter === r.owner ? tr(lang, "station.adb.yourPhone") : tr(lang, "station.adb.phoneOf", { owner: r.owner });
+    const text = [tr(lang, "station.adb.card.title", { whose, reason: r.reason }), ...(stillfail ? [] : [tr(lang, "station.adb.card.hint")])].join("\n\n");
     // Every scope, idle an hour recommended (`lasts`: `chat`, all of them, as an app from before reads it).
     const scopes = SCOPES;
     const best = "idle";
@@ -395,7 +401,7 @@ export class PhoneGrants {
     const card = stillfail
       ? {
           type: "options",
-          options: [...scopes.map((s) => ({ ...SCOPE_WORDS[s], ...(s === best ? { recommended: true } : {}) })), { label: "拒绝", detail: "通知 agent 已拒绝" }],
+          options: [...scopes.map((s) => ({ ...scopeWords(s), ...(s === best ? { recommended: true } : {}) })), word("deny", "denyDetail")],
           assignee: r.owner,
           // The request as the app draws it; its outcome added once decided.
           adb: { request: r.id, reason: r.reason, lasts },
@@ -533,7 +539,7 @@ export class PhoneGrants {
     if (r === null || this.#workspace(r) !== workspace) return "no such request";
     if (r.owner !== email.toLowerCase()) return "only its owner takes a grant back";
     if (r.status !== "granted" && r.status !== "pending") return `the request is ${r.status} already`;
-    this.#end(r, "已收回");
+    this.#end(r, endedWhy("revoked"));
     return null;
   }
 
@@ -543,7 +549,7 @@ export class PhoneGrants {
   /// `owner`: that person's phone alone (none: every one).
   release(session: string, owner?: string): PhoneRequest[] {
     const ended = this.#bySession(session).filter((r) => (owner === undefined || r.owner === owner.toLowerCase()) && this.#live(r));
-    for (const r of ended) this.#end(r, "agent 已交还", undefined, false);
+    for (const r of ended) this.#end(r, endedWhy("released"), undefined, false);
     return ended;
   }
 

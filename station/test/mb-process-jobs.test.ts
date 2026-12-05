@@ -1,4 +1,4 @@
-// The MoonBit session backfill makes the running-process-jobs lookup and brings an older store's running jobs across
+// The reader's session backfill makes the running-process-jobs lookup and brings an older store's running jobs across
 // as `installProcessJobs` and `processJobsStep` do: the same schema, answers and rows, batch by batch, with jobs
 // written meanwhile, and the walk started over when the schema changes between batches.
 import assert from "node:assert/strict";
@@ -6,11 +6,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { installProcessJobs, processJobsStep } from "./reference/backfill/process-jobs.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const addSql = `INSERT OR REPLACE INTO jobs(rowid,id,token,session_key,state,pgid,name,command,cwd,port,started_at,log)
   VALUES(?,?,?,?,?,?,?,'','',?,?, '')`;
 
@@ -52,8 +52,8 @@ function tables(store: Store): string {
     db.prepare("SELECT version, complete, CAST(cursor AS TEXT) AS cursor, CAST(end_rowid AS TEXT) AS end_rowid FROM process_job_meta").all()]);
 }
 
-test("the MoonBit session backfill makes and fills the process jobs lookup as the TypeScript does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's session backfill makes and fills the process jobs lookup as the TypeScript does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
   try {

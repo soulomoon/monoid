@@ -1,5 +1,5 @@
-// An agent's checklist as each runtime says it: read from its transcript's plan calls by the live view (mb/src/reader/
-// live.mbt `read_plan`, told in its `work`), or as an ACP runtime's `plan` update says it (agents/acp.ts).
+// An agent's checklist as each runtime says it: read from its transcript's plan calls by the live view (stillfail-pion
+// stillfail-pion `read_plan`, told in its `work`), or as an ACP runtime's `plan` update says it (agents/acp.ts).
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

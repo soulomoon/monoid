@@ -1,0 +1,1290 @@
+// Approving face to face over the mesh itself: two `mesh::Mesh` of their own keys on a simulated network (the
+// mesh package's `sim_test.pion` `SimNet`, the same stand-in shells, copied here as `PmNet`), the trusted core taking
+// `pair_alpn` connections (`pair_take_loop`), the new core connecting by id (`pair_connect_k`), every byte of the
+// exchange going over the streams `pair_stream_duplex` makes. Checks panic, so they hold under `--release` too.
+
+import "base_codec"
+import "crypto"
+import "effect"
+import "form"
+import "lock"
+import "mesh"
+import "shell"
+import "sql"
+
+fn pm_next_uid() -> Int {
+  PM_UID[0] += 1
+  PM_UID[0]
+}
+
+let PM_UID : Array[Int] = [0]
+
+let pm_idle_ms : Int = 30000
+
+fn pm_round_i64(x : Double) -> Int64 {
+  if x >= 0.0 {
+    (x + 0.5).floor().to_int64()
+  } else {
+    -(-x + 0.5).floor().to_int64()
+  }
+}
+
+fn pm_str_array_contains(a : Array[String], x : String) -> Bool {
+  for i in 0..<a.length() {
+    if a[i] == x {
+      return true
+    }
+  }
+  false
+}
+
+fn pm_hex_bytes(data : Bytes) -> String {
+  crypto::bytes_to_hex(data)
+}
+
+fn pm_json_get_str(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn pm_json_get_num(j : base_codec::Json, key : String) -> Option[Double] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, _)) => Some(n)
+    _ => None
+  }
+}
+
+fn pm_json_get_bool(j : base_codec::Json, key : String) -> Option[Bool] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn pm_json_get_arr(j : base_codec::Json, key : String) -> Option[Array[base_codec::Json]] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Arr(a)) => Some(a)
+    _ => None
+  }
+}
+
+/// A relay's key as the mesh keeps it (`relay_key`): a bare origin given its slash.
+fn pm_relay_key(relay : String) -> String {
+  let text = relay.trim()
+  let mut slashes = 0
+  for i in 0..<text.length() {
+    if text.code_unit_at(i) == 47 {
+      slashes += 1
+    }
+  }
+  if text.contains("://") && slashes == 2 {
+    text + "/"
+  } else {
+    text
+  }
+}
+
+struct PmWay {
+  name : String
+  relay : Bool
+  mut ms : Int
+  bps : Double
+  mut down : Bool
+  owner : Option[String]
+}
+
+struct PmEnd {
+  uid : Int
+  side : Int
+  id : String
+  relays : Array[String]
+  relay_only : Bool
+  alpns : Array[String]
+  mut closed : Bool
+  accepts : Array[Int64]
+  coming : Array[PmConn]
+  conns : Array[PmConn]
+}
+
+struct PmFlow {
+  came : Array[Option[Bytes]]
+  mut reader : Option[Int64]
+  mut reset : Bool
+  mut read_end : Bool
+  mut stopper : Option[Int64]
+}
+
+struct PmStream {
+  uid : Int
+  conn : PmConn
+  handles : Array[Int]
+  flows : Array[PmFlow]
+  finished : Array[Bool]
+  mut announced : Bool
+}
+
+struct PmConn {
+  uid : Int
+  ends : Array[PmEnd]
+  handles : Array[Int]
+  way : PmWay
+  alpn : String
+  ended : Array[Option[base_codec::Json]]
+  forgot : Array[Bool]
+  waits : Array[Array[Int64]]
+  rx : Array[Double]
+  tx : Array[Double]
+  busy : Array[Int64]
+  offered : Array[Array[PmStream]]
+  accepting : Array[Array[Int64]]
+  streams : Array[PmStream]
+}
+
+enum PmHandle {
+  End(PmEnd)
+  Conn(PmConn, Int)
+  Stream(PmStream, Int)
+}
+
+struct PmDialWait {
+  side : Int
+  call_id : Int64
+  end : PmEnd
+}
+
+struct PmNet {
+  rt : effect::Runtime
+  shells : Array[shell::Shell]
+  handles : Array[Map[Int, PmHandle]]
+  last : Array[Int]
+  ways : Map[String, PmWay]
+  mut dials : Array[PmDialWait]
+  said : Array[Array[String]]
+  mut taps : Option[Bool]
+  tapped : Array[String]
+  keys : Array[Array[Bytes]]
+  mut next_draw : Int
+}
+
+fn PmNet::new() -> PmNet {
+  let rt = effect::Runtime::new()
+  let net = PmNet::{
+    rt: rt,
+    shells: [],
+    handles: [Map::new(), Map::new()],
+    last: [0, 0],
+    ways: Map::new(),
+    dials: [],
+    said: [[], []],
+    taps: None,
+    tapped: [],
+    keys: [[], []],
+    next_draw: 0,
+  }
+  for side in 0..<2 {
+    let s = side
+    let sh = shell::Shell::stood_in(
+      rt,
+      fn(id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+        net.call(s, id, op, args, bytes)
+      },
+      fn(op : String, args : base_codec::Json) -> shell::AskResult { net.ask(s, op, args) },
+      fn(n : Int) -> Bytes {
+        net.next_draw += 1
+        let out = Bytes::new(n)
+        for i in 0..<n {
+          out[i] = ((0x40 + s * 16 + net.next_draw + i) & 0xFF) as Byte
+        }
+        out
+      },
+    )
+    net.shells.push(sh)
+  }
+  net
+}
+
+fn PmNet::relay(self : PmNet, url : String, ms : Int, bps : Double = 0.0) -> PmWay {
+  let w = PmWay::{ name: pm_relay_key(url), relay: true, ms: ms, bps: bps, down: false, owner: None }
+  self.ways.set(w.name, w)
+  w
+}
+
+fn PmNet::direct(self : PmNet, addr : String, owner : String, ms : Int, bps : Double = 0.0) -> PmWay {
+  let w = PmWay::{ name: addr, relay: false, ms: ms, bps: bps, down: false, owner: Some(owner) }
+  self.ways.set(addr, w)
+  w
+}
+
+fn PmNet::give(self : PmNet, side : Int, h : PmHandle) -> Int {
+  self.last[side] += 1
+  let id = self.last[side]
+  self.handles[side].set(id, h)
+  id
+}
+
+fn PmNet::later(self : PmNet, ms : Int64, f : () -> Unit) -> Unit {
+  if ms <= 0.to_int64() {
+    f()
+  } else {
+    self.rt.after(ms.to_int(), f)
+  }
+}
+
+fn PmNet::ends(self : PmNet) -> Array[PmEnd] {
+  let out : Array[PmEnd] = []
+  for side in 0..<2 {
+    let ks = self.handles[side].keys()
+    for i in 0..<ks.length() {
+      match self.handles[side].get(ks[i]) {
+        Some(PmHandle::End(e)) => out.push(e)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+fn PmNet::route(self : PmNet, end : PmEnd, addr : base_codec::Json) -> Option[(PmWay, PmEnd)] {
+  let id = match pm_json_get_str(addr, "id") {
+    Some(s) => s
+    None => return None
+  }
+  let all_ends = self.ends()
+  let mut target : Option[PmEnd] = None
+  for i in 0..<all_ends.length() {
+    let e = all_ends[i]
+    if e.id == id && !e.closed && e.side != end.side {
+      target = Some(e)
+      break
+    }
+  }
+  let tgt = match target {
+    Some(t) => t
+    None => return None
+  }
+  if !end.relay_only {
+    match pm_json_get_arr(addr, "ips") {
+      Some(ips) => {
+        let mut best : Option[PmWay] = None
+        for i in 0..<ips.length() {
+          match ips[i] {
+            base_codec::Json::Str(ip) =>
+            match self.ways.get(ip) {
+              Some(w) =>
+              if !w.down {
+                let owns = match w.owner {
+                  Some(o) => o == id
+                  None => false
+                }
+                if owns {
+                  match best {
+                    None => best = Some(w)
+                    Some(b) =>
+                    if w.ms < b.ms {
+                      best = Some(w)
+                    }
+                  }
+                }
+              }
+              None => ()
+            }
+            _ => ()
+          }
+        }
+        match best {
+          Some(w) => return Some((w, tgt))
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  let asked : Array[String] = []
+  match pm_json_get_arr(addr, "relays") {
+    Some(rs) => {
+      for i in 0..<rs.length() {
+        match rs[i] {
+          base_codec::Json::Str(r) => asked.push(pm_relay_key(r))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  for i in 0..<end.relays.length() {
+    let r = end.relays[i]
+    if pm_str_array_contains(asked, r) && pm_str_array_contains(tgt.relays, r) {
+      match self.ways.get(r) {
+        Some(w) =>
+        if !w.down {
+          return Some((w, tgt))
+        }
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+fn pm_handle_id(args : base_codec::Json) -> Int {
+  match pm_json_get_num(args, "id") {
+    Some(n) => n.to_int()
+    None => 0
+  }
+}
+
+fn PmNet::ask(self : PmNet, side : Int, op : String, args : base_codec::Json) -> shell::AskResult {
+  let h = pm_handle_id(args)
+  if op == "fetch.cancel" {
+    let cid = match pm_json_get_num(args, "id") {
+      Some(n) => n.to_int64()
+      None => 0.to_int64()
+    }
+    let kept : Array[PmDialWait] = []
+    for i in 0..<self.dials.length() {
+      let d = self.dials[i]
+      if d.side == side && d.call_id == cid {
+        self.shells[side].refuse(cid, "cancelled")
+      } else {
+        kept.push(d)
+      }
+    }
+    self.dials = kept
+    return shell::AskResult::Ok(base_codec::json_obj([]))
+  }
+  if op == "iroh.endpointId" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::End(e)) => return shell::AskResult::Ok(base_codec::json_str(e.id))
+      _ => return shell::AskResult::Err(shell::ShellError::{ message: "no endpoint" })
+    }
+  }
+  if op == "iroh.relayStatus" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::End(e)) => {
+        let arr : Array[base_codec::Json] = []
+        for i in 0..<e.relays.length() {
+          let r = e.relays[i]
+          let up = match self.ways.get(r) {
+            Some(w) => !w.down
+            None => false
+          }
+          arr.push(base_codec::json_obj([("url", base_codec::json_str(r)), ("connected", base_codec::json_bool(up))]))
+        }
+        return shell::AskResult::Ok(base_codec::json_arr(arr))
+      }
+      _ => return shell::AskResult::Ok(base_codec::json_arr([]))
+    }
+  }
+  if op == "iroh.addAddr" {
+    return shell::AskResult::Ok(base_codec::json_obj([]))
+  }
+  if op == "conn.remoteId" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) => return shell::AskResult::Ok(base_codec::json_str(c.ends[1 - role].id))
+      _ => return shell::AskResult::Err(shell::ShellError::{ message: "no conn" })
+    }
+  }
+  if op == "conn.closeReason" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) =>
+      match c.ended[role] {
+        Some(j) => return shell::AskResult::Ok(j)
+        None => return shell::AskResult::Ok(base_codec::json_null())
+      }
+      _ => return shell::AskResult::Err(shell::ShellError::{ message: "no conn" })
+    }
+  }
+  if op == "conn.paths" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, _)) => {
+        let fields : Array[(String, base_codec::Json)] = [
+          ("id", base_codec::json_str(c.way.name)),
+          ("selected", base_codec::json_bool(true)),
+          ("rttMs", base_codec::json_int(c.way.ms * 2)),
+          ("txPackets", base_codec::json_int(1)),
+          ("lostPackets", base_codec::json_int(0)),
+        ]
+        if c.way.relay {
+          fields.push(("relay", base_codec::json_str(c.way.name)))
+        } else {
+          fields.push(("ip", base_codec::json_str(c.way.name)))
+        }
+        return shell::AskResult::Ok(base_codec::json_arr([base_codec::json_obj(fields)]))
+      }
+      _ => return shell::AskResult::Ok(base_codec::json_arr([]))
+    }
+  }
+  if op == "conn.stats" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) =>
+      return shell::AskResult::Ok(
+        base_codec::json_obj([("rxBytes", base_codec::json_num(c.rx[role])), ("txBytes", base_codec::json_num(c.tx[role]))]),
+      )
+      _ => return shell::AskResult::Ok(base_codec::json_obj([("rxBytes", base_codec::json_int(0)), ("txBytes", base_codec::json_int(0))]))
+    }
+  }
+  shell::AskResult::Err(shell::ShellError::{ message: "no such op: " + op })
+}
+
+fn PmNet::deliver_at(self : PmNet, conn : PmConn, role : Int, n : Int) -> Int64 {
+  let now = self.rt.now()
+  let start = if conn.busy[role] > now { conn.busy[role] } else { now }
+  let xfer = if conn.way.bps > 0.0 && n > 0 {
+    pm_round_i64(n.to_double() / conn.way.bps * 1000.0)
+  } else {
+    0.to_int64()
+  }
+  conn.busy[role] = start + xfer
+  (start + xfer - now) + conn.way.ms.to_int64()
+}
+
+fn PmNet::end_conn_side(self : PmNet, conn : PmConn, role : Int, why : base_codec::Json) -> Unit {
+  if conn.ended[role].is_some() {
+    return
+  }
+  conn.ended[role] = Some(why)
+  let side = conn.ends[role].side
+  let ws = conn.waits[role]
+  conn.waits[role] = []
+  for i in 0..<ws.length() {
+    self.shells[side].answer(ws[i], why)
+  }
+  let acc = conn.accepting[role]
+  conn.accepting[role] = []
+  for i in 0..<acc.length() {
+    self.shells[side].refuse(acc[i], "connection closed")
+  }
+  for i in 0..<conn.streams.length() {
+    let st = conn.streams[i]
+    let recv_flow = st.flows[1 - role]
+    match recv_flow.reader {
+      Some(rid) => {
+        recv_flow.reader = None
+        self.shells[side].refuse(rid, "connection closed")
+      }
+      None => ()
+    }
+    let send_flow = st.flows[role]
+    match send_flow.stopper {
+      Some(sid) => {
+        send_flow.stopper = None
+        self.shells[side].refuse(sid, "connection closed")
+      }
+      None => ()
+    }
+  }
+}
+
+fn PmNet::maybe_drop_stream(self : PmNet, st : PmStream, role : Int) -> Unit {
+  let h = st.handles[role]
+  if h == 0 {
+    return
+  }
+  let recv_done = st.flows[1 - role].read_end || st.flows[1 - role].reset
+  let send_done = st.finished[role] || st.flows[role].reset
+  if recv_done && send_done {
+    let side = st.conn.ends[role].side
+    self.handles[side].remove(h)
+    st.handles[role] = 0
+  }
+}
+
+fn PmNet::deliver_stream_chunk(self : PmNet, st : PmStream, from_role : Int, chunk : Option[Bytes]) -> Unit {
+  let to_role = 1 - from_role
+  if st.conn.ended[to_role].is_some() || st.flows[from_role].reset {
+    return
+  }
+  let to_side = st.conn.ends[to_role].side
+  if !st.announced {
+    st.announced = true
+    if st.conn.accepting[to_role].length() > 0 {
+      let cid = st.conn.accepting[to_role][0]
+      let rest : Array[Int64] = []
+      for i in 1..<st.conn.accepting[to_role].length() {
+        rest.push(st.conn.accepting[to_role][i])
+      }
+      st.conn.accepting[to_role] = rest
+      let shid = self.give(to_side, PmHandle::Stream(st, to_role))
+      st.handles[to_role] = shid
+      self.shells[to_side].answer(cid, base_codec::json_obj([("id", base_codec::json_int(shid))]))
+    } else {
+      st.conn.offered[to_role].push(st)
+    }
+  }
+  let flow = st.flows[from_role]
+  match chunk {
+    Some(b) => st.conn.rx[to_role] = st.conn.rx[to_role] + b.length().to_double()
+    None => ()
+  }
+  match flow.reader {
+    Some(rid) => {
+      flow.reader = None
+      match chunk {
+        Some(b) => self.shells[to_side].answer(rid, base_codec::json_obj([]), bytes=Some(b))
+        None => {
+          flow.read_end = true
+          self.shells[to_side].answer(rid, base_codec::json_obj([]), bytes=None)
+          match flow.stopper {
+            Some(sid) => {
+              flow.stopper = None
+              self.shells[st.conn.ends[from_role].side].answer(sid, base_codec::json_obj([]))
+            }
+            None => ()
+          }
+          self.maybe_drop_stream(st, to_role)
+        }
+      }
+    }
+    None => flow.came.push(chunk)
+  }
+}
+
+fn PmNet::call(self : PmNet, side : Int, id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+  let h = pm_handle_id(args)
+  self.said[side].push(op + " " + h.to_string())
+  if op == "iroh.bind" {
+    let key = match bytes {
+      Some(b) => b
+      None => Bytes::new(32)
+    }
+    self.keys[side].push(key)
+    let ep_id = crypto::sha256_hex(key)
+    let relays : Array[String] = []
+    match pm_json_get_arr(args, "relayUrls") {
+      Some(rs) => {
+        for i in 0..<rs.length() {
+          match rs[i] {
+            base_codec::Json::Str(r) => relays.push(pm_relay_key(r))
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    let relay_only = match pm_json_get_bool(args, "relayOnly") {
+      Some(b) => b
+      None => false
+    }
+    let alpns : Array[String] = []
+    match pm_json_get_arr(args, "alpns") {
+      Some(as_) => {
+        for i in 0..<as_.length() {
+          match as_[i] {
+            base_codec::Json::Str(a) => alpns.push(a)
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    let end = PmEnd::{
+      uid: pm_next_uid(),
+      side: side,
+      id: ep_id,
+      relays: relays,
+      relay_only: relay_only,
+      alpns: alpns,
+      closed: false,
+      accepts: [],
+      coming: [],
+      conns: [],
+    }
+    let eid = self.give(side, PmHandle::End(end))
+    self.shells[side].answer(id, base_codec::json_obj([("id", base_codec::json_int(eid))]))
+    return
+  }
+  if op == "iroh.close" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::End(end)) => {
+        end.closed = true
+        self.handles[side].remove(h)
+        let kept_dials : Array[PmDialWait] = []
+        for i in 0..<self.dials.length() {
+          let d = self.dials[i]
+          if d.end.uid == end.uid {
+            self.shells[d.side].refuse(d.call_id, "endpoint closed")
+          } else {
+            kept_dials.push(d)
+          }
+        }
+        self.dials = kept_dials
+        for i in 0..<end.accepts.length() {
+          self.shells[side].answer(end.accepts[i], base_codec::json_obj([("end", base_codec::json_bool(true))]))
+        }
+        end.accepts.clear()
+        for i in 0..<end.conns.length() {
+          let c = end.conns[i]
+          let role = if c.ends[0].uid == end.uid { 0 } else { 1 }
+          self.end_conn_side(c, role, base_codec::json_obj([("kind", base_codec::json_str("local")), ("reason", base_codec::json_str("closed"))]))
+          let ch = c.handles[role]
+          if ch != 0 {
+            self.handles[side].remove(ch)
+            c.handles[role] = 0
+          }
+        }
+      }
+      _ => ()
+    }
+    self.shells[side].answer(id, base_codec::json_obj([]))
+    return
+  }
+  if op == "iroh.networkChange" || op == "iroh.setRelayEntries" {
+    self.shells[side].answer(id, base_codec::json_obj([]))
+    return
+  }
+  if op == "iroh.accept" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::End(end)) => {
+        if end.closed {
+          self.shells[side].answer(id, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+          return
+        }
+        if end.coming.length() > 0 {
+          let c = end.coming[0]
+          let rest : Array[PmConn] = []
+          for i in 1..<end.coming.length() {
+            rest.push(end.coming[i])
+          }
+          end.coming.clear()
+          for i in 0..<rest.length() {
+            end.coming.push(rest[i])
+          }
+          self.shells[side].answer(
+            id,
+            base_codec::json_obj([("id", base_codec::json_int(c.handles[1])), ("alpn", base_codec::json_str(c.alpn))]),
+          )
+        } else {
+          end.accepts.push(id)
+        }
+      }
+      _ => self.shells[side].answer(id, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+    }
+    return
+  }
+  if op == "iroh.connect" {
+    let end = match self.handles[side].get(h) {
+      Some(PmHandle::End(e)) => e
+      _ => {
+        self.shells[side].refuse(id, "no endpoint")
+        return
+      }
+    }
+    if end.closed {
+      self.shells[side].refuse(id, "endpoint closed")
+      return
+    }
+    let alpn_hex = match bytes {
+      Some(b) => pm_hex_bytes(b)
+      None => ""
+    }
+    let addr = match base_codec::json_get(args, "addr") {
+      Some(a) => a
+      None => base_codec::json_null()
+    }
+    match self.route(end, addr) {
+      None => {
+        self.dials.push(PmDialWait::{ side: side, call_id: id, end: end })
+      }
+      Some((way, target)) => {
+        if !pm_str_array_contains(target.alpns, alpn_hex) {
+          self.shells[side].refuse(id, "alpn not accepted")
+          return
+        }
+        let rtt = (way.ms * 2).to_int64()
+        let dw = PmDialWait::{ side: side, call_id: id, end: end }
+        self.dials.push(dw)
+        self.later(rtt, fn() -> Unit {
+          // Check if cancelled or closed meanwhile
+          let mut alive = false
+          let kept : Array[PmDialWait] = []
+          for i in 0..<self.dials.length() {
+            let d = self.dials[i]
+            if d.side == side && d.call_id == id {
+              alive = true
+            } else {
+              kept.push(d)
+            }
+          }
+          self.dials = kept
+          if !alive || end.closed || target.closed || way.down {
+            if alive {
+              self.shells[side].refuse(id, "unreached")
+            }
+            return
+          }
+          let c = PmConn::{
+            uid: pm_next_uid(),
+            ends: [end, target],
+            handles: [0, 0],
+            way: way,
+            alpn: alpn_hex,
+            ended: [None, None],
+            forgot: [false, false],
+            waits: [[], []],
+            rx: [0.0, 0.0],
+            tx: [0.0, 0.0],
+            busy: [0.to_int64(), 0.to_int64()],
+            offered: [[], []],
+            accepting: [[], []],
+            streams: [],
+          }
+          let h0 = self.give(end.side, PmHandle::Conn(c, 0))
+          let h1 = self.give(target.side, PmHandle::Conn(c, 1))
+          c.handles[0] = h0
+          c.handles[1] = h1
+          end.conns.push(c)
+          target.conns.push(c)
+          if target.accepts.length() > 0 {
+            let aid = target.accepts[0]
+            let rest : Array[Int64] = []
+            for i in 1..<target.accepts.length() {
+              rest.push(target.accepts[i])
+            }
+            target.accepts.clear()
+            for i in 0..<rest.length() {
+              target.accepts.push(rest[i])
+            }
+            self.shells[target.side].answer(
+              aid,
+              base_codec::json_obj([("id", base_codec::json_int(h1)), ("alpn", base_codec::json_str(alpn_hex))]),
+            )
+          } else {
+            target.coming.push(c)
+          }
+          self.shells[end.side].answer(id, base_codec::json_obj([("id", base_codec::json_int(h0))]))
+        })
+      }
+    }
+    return
+  }
+  if op == "conn.closed" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) =>
+      match c.ended[role] {
+        Some(why) => self.shells[side].answer(id, why)
+        None => c.waits[role].push(id)
+      }
+      _ => self.shells[side].answer(id, base_codec::json_obj([("kind", base_codec::json_str("other")), ("reason", base_codec::json_str("no conn"))]))
+    }
+    return
+  }
+  if op == "conn.close" {
+    let reason = match pm_json_get_str(args, "reason") {
+      Some(r) => r
+      None => "closed"
+    }
+    let forget = match pm_json_get_bool(args, "forget") {
+      Some(b) => b
+      None => false
+    }
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) => {
+        self.end_conn_side(
+          c,
+          role,
+          base_codec::json_obj([("kind", base_codec::json_str("local")), ("reason", base_codec::json_str(reason))]),
+        )
+        let delay = if c.way.down { pm_idle_ms.to_int64() } else { c.way.ms.to_int64() }
+        let far_why = if c.way.down {
+          base_codec::json_obj([("kind", base_codec::json_str("timeout")), ("reason", base_codec::json_str(""))])
+        } else {
+          base_codec::json_obj([("kind", base_codec::json_str("application")), ("reason", base_codec::json_str(reason))])
+        }
+        self.later(delay, fn() -> Unit { self.end_conn_side(c, 1 - role, far_why) })
+        if forget {
+          c.forgot[role] = true
+          self.handles[side].remove(h)
+          c.handles[role] = 0
+          for i in 0..<c.streams.length() {
+            let shid = c.streams[i].handles[role]
+            if shid != 0 {
+              self.handles[side].remove(shid)
+              c.streams[i].handles[role] = 0
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    self.shells[side].answer(id, base_codec::json_obj([]))
+    return
+  }
+  if op == "conn.openBi" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) => {
+        if c.ended[role].is_some() {
+          self.shells[side].refuse(id, "connection closed")
+          return
+        }
+        let st = PmStream::{
+          uid: pm_next_uid(),
+          conn: c,
+          handles: [0, 0],
+          flows: [
+            PmFlow::{ came: [], reader: None, reset: false, read_end: false, stopper: None },
+            PmFlow::{ came: [], reader: None, reset: false, read_end: false, stopper: None },
+          ],
+          finished: [false, false],
+          announced: false,
+        }
+        let shid = self.give(side, PmHandle::Stream(st, role))
+        st.handles[role] = shid
+        c.streams.push(st)
+        self.shells[side].answer(id, base_codec::json_obj([("id", base_codec::json_int(shid))]))
+      }
+      _ => self.shells[side].refuse(id, "no conn")
+    }
+    return
+  }
+  if op == "conn.acceptBi" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Conn(c, role)) => {
+        if c.ended[role].is_some() {
+          self.shells[side].refuse(id, "connection closed")
+          return
+        }
+        if c.offered[role].length() > 0 {
+          let st = c.offered[role][0]
+          let rest : Array[PmStream] = []
+          for i in 1..<c.offered[role].length() {
+            rest.push(c.offered[role][i])
+          }
+          c.offered[role] = rest
+          let shid = self.give(side, PmHandle::Stream(st, role))
+          st.handles[role] = shid
+          self.shells[side].answer(id, base_codec::json_obj([("id", base_codec::json_int(shid))]))
+        } else {
+          c.accepting[role].push(id)
+        }
+      }
+      _ => self.shells[side].refuse(id, "no conn")
+    }
+    return
+  }
+  if op == "istream.write" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Stream(st, role)) => {
+        if st.conn.ended[role].is_some() || st.flows[role].reset || st.finished[role] {
+          self.shells[side].refuse(id, "stream closed")
+          return
+        }
+        let data = match bytes {
+          Some(b) => b
+          None => Bytes::new(0)
+        }
+        st.conn.tx[role] = st.conn.tx[role] + data.length().to_double()
+        if !st.conn.way.down {
+          let delay = self.deliver_at(st.conn, role, data.length())
+          self.later(delay, fn() -> Unit { self.deliver_stream_chunk(st, role, Some(data)) })
+        }
+        self.shells[side].answer(id, base_codec::json_obj([]))
+      }
+      _ => self.shells[side].refuse(id, "no stream")
+    }
+    return
+  }
+  if op == "istream.finish" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Stream(st, role)) => {
+        if st.conn.ended[role].is_some() || st.flows[role].reset || st.finished[role] {
+          self.shells[side].refuse(id, "stream closed")
+          return
+        }
+        st.finished[role] = true
+        if !st.conn.way.down {
+          let delay = self.deliver_at(st.conn, role, 0)
+          self.later(delay, fn() -> Unit { self.deliver_stream_chunk(st, role, None) })
+        }
+        self.maybe_drop_stream(st, role)
+        self.shells[side].answer(id, base_codec::json_obj([]))
+      }
+      _ => self.shells[side].refuse(id, "no stream")
+    }
+    return
+  }
+  if op == "istream.read" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Stream(st, role)) => {
+        let flow = st.flows[1 - role]
+        if flow.reset {
+          self.shells[side].refuse(id, "stream reset")
+          return
+        }
+        if flow.came.length() > 0 {
+          let chunk = flow.came[0]
+          let rest : Array[Option[Bytes]] = []
+          for i in 1..<flow.came.length() {
+            rest.push(flow.came[i])
+          }
+          flow.came.clear()
+          for i in 0..<rest.length() {
+            flow.came.push(rest[i])
+          }
+          match chunk {
+            Some(b) => self.shells[side].answer(id, base_codec::json_obj([]), bytes=Some(b))
+            None => {
+              flow.read_end = true
+              self.shells[side].answer(id, base_codec::json_obj([]), bytes=None)
+              match flow.stopper {
+                Some(sid) => {
+                  flow.stopper = None
+                  self.shells[st.conn.ends[1 - role].side].answer(sid, base_codec::json_obj([]))
+                }
+                None => ()
+              }
+              self.maybe_drop_stream(st, role)
+            }
+          }
+        } else if st.conn.ended[role].is_some() {
+          self.shells[side].refuse(id, "connection closed")
+        } else {
+          flow.reader = Some(id)
+        }
+      }
+      _ => self.shells[side].refuse(id, "no stream")
+    }
+    return
+  }
+  if op == "istream.reset" {
+    let code = match pm_json_get_num(args, "code") {
+      Some(n) => n.to_int()
+      None => 0
+    }
+    match self.handles[side].get(h) {
+      Some(PmHandle::Stream(st, role)) => {
+        st.flows[0].reset = true
+        st.flows[1].reset = true
+        self.handles[side].remove(h)
+        st.handles[role] = 0
+        let far_role = 1 - role
+        let far_side = st.conn.ends[far_role].side
+        let delay = if st.conn.way.down { pm_idle_ms.to_int64() } else { st.conn.way.ms.to_int64() }
+        self.later(delay, fn() -> Unit {
+          match st.flows[role].reader {
+            Some(rid) => {
+              st.flows[role].reader = None
+              self.shells[far_side].refuse(rid, "reset")
+            }
+            None => ()
+          }
+          match st.flows[far_role].stopper {
+            Some(sid) => {
+              st.flows[far_role].stopper = None
+              self.shells[far_side].answer(sid, base_codec::json_obj([("code", base_codec::json_int(code))]))
+            }
+            None => ()
+          }
+        })
+      }
+      _ => ()
+    }
+    self.shells[side].answer(id, base_codec::json_obj([]))
+    return
+  }
+  if op == "istream.stopped" {
+    match self.handles[side].get(h) {
+      Some(PmHandle::Stream(st, role)) => {
+        let flow = st.flows[role]
+        if flow.read_end {
+          self.shells[side].answer(id, base_codec::json_obj([]))
+        } else if flow.reset {
+          self.shells[side].answer(id, base_codec::json_obj([("code", base_codec::json_int(0))]))
+        } else {
+          flow.stopper = Some(id)
+        }
+      }
+      _ => self.shells[side].refuse(id, "no stream")
+    }
+    return
+  }
+  if op == "istream.tap" {
+    let call_n = match pm_json_get_num(args, "call") {
+      Some(n) => n.to_int64()
+      None => 0.to_int64()
+    }
+    let pref = match bytes {
+      Some(b) => wire::utf8_decode_lossy(b)
+      None => ""
+    }
+    self.tapped.push(h.to_string() + " " + call_n.to_string() + " " + pref)
+    match self.taps {
+      Some(t) => self.shells[side].answer(id, base_codec::json_obj([("tapped", base_codec::json_bool(t))]))
+      None => self.shells[side].refuse(id, "no such op")
+    }
+    return
+  }
+  self.shells[side].refuse(id, "no such op: " + op)
+}
+
+// ── Simulated peer Door running on the server Mesh ──
+
+let PM_R1 : String = "https://r1.sim/"
+
+fn pm_mem_store() -> mesh::Store {
+  let data : Map[String, Bytes] = Map::new()
+  mesh::Store::{
+    get_k: fn(key : String, k : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(data.get(key)))
+    },
+    set_k: fn(key : String, value : Bytes, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      data.set(key, value)
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+}
+
+fn pm_mesh(net : PmNet, side : Int, binding : mesh::Binding) -> mesh::Mesh {
+  let got : Array[Option[mesh::Mesh]] = [None]
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    mesh::Mesh::make_k(net.shells[side], pm_mem_store(), mesh::Options::new(pair_alpn_text(), [PM_R1]), fn(ex : effect::Exit[mesh::Mesh]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(m) => got[0] = Some(m)
+        _ => ()
+      }
+      k(effect::Exit::Succeeded(()))
+    }, binding=binding)
+  })
+  for _ in 0..<20 {
+    net.rt.advance(5)
+  }
+  match got[0] {
+    Some(m) => m
+    None => panic("the mesh was not made")
+  }
+}
+
+fn pm_settle(rt : effect::Runtime) -> Unit {
+  for _ in 0..<300 {
+    rt.advance(5)
+  }
+}
+
+/// A core signed in as alice in `PT_WS`, its lock held as `chain`, this device `id` signing with `sign`.
+fn pm_core(rt : effect::Runtime, name : String, chain : Array[form::Json], id : String, sign : Bytes, st : LwStation) -> ClientCore {
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open: " + e.to_string())
+  }
+  let core = ClientCore::new(PT_WS, PT_WS + "/" + PT_ST, rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core.membership.set_role(PT_WS, "owner")
+  match core.apply_lock_chain(chain, lw_hash(chain[0])) {
+    Ok(_) => ()
+    Err(e) => panic("chain: " + e)
+  }
+  let _ = core.set_device_identity(id, Some(ed25519_key_id(sign)))
+  core.set_lock_signer(Some(fn(b : Bytes) -> Option[Bytes] {
+    let (_, sig) = mesh::ed25519_sign(sign, b)
+    Some(sig)
+  }))
+  core.set_pair_random(pt_random(name.length() * 31 + 7))
+  core
+}
+
+test "pair over the mesh: the trusted device's endpoint takes pair_alpn, the new device connects by id, and it is signed in" {
+  let net = PmNet::new()
+  let _ = net.relay(PM_R1, 10)
+  let k = pt_keys()
+  let t_mesh = pm_mesh(net, 1, pair_mesh_binding())
+  let n_mesh = pm_mesh(net, 0, mesh::Binding::none())
+  let t_id = t_mesh.device_id()
+  let n_id = n_mesh.device_id()
+  pt_must(t_id.length() == 64 && n_id.length() == 64 && t_id != n_id, "two endpoints of their own keys")
+  // the lock names the trusted device by its mesh id, as the stations admit it
+  let g = lw_entry(k.a1_sign, PT_WS, 0, None, 0.0, "genesis", form::Json::Obj([
+    ("owner", lw_s("u-alice")),
+    ("origins", form::Json::Arr([lw_s("https://app.still.fail")])),
+    ("rp_id", lw_s("app.still.fail")),
+    ("cloud_keys", pt_cloud_keys(k)),
+    ("members", form::Json::Arr([form::Json::Obj([("sub", lw_s("u-alice")), ("email", lw_s("alice@example.com")), ("role", lw_s("owner"))])])),
+    ("devices", form::Json::Arr([form::Json::Obj([
+      ("id", lw_s(t_id)),
+      ("sub", lw_s("u-alice")),
+      ("kind", lw_s("app")),
+      ("label", lw_s("Alice Mac")),
+      ("sign_key", lw_s(ed25519_key_id(k.a1_sign))),
+    ])])),
+    ("passkeys", form::Json::Arr([])),
+    ("stations", form::Json::Arr([form::Json::Obj([("key", lw_s(PT_ST)), ("name", lw_s("Station One"))])])),
+    ("gateways", form::Json::Arr([])),
+  ]))
+  let t_station = LwStation::new(net.rt)
+  let trusted = pm_core(net.rt, "pm-trusted", [g], t_id, k.a1_sign, t_station)
+  let t_cloud = LwCloud::new(net.rt)
+  t_cloud.wire(trusted)
+  let fresh = pm_core(net.rt, "pm-new", [g], n_id, k.n_sign, LwStation::new(net.rt))
+  let n_cloud = LwCloud::new(net.rt)
+  n_cloud.wire(fresh)
+  trusted.pair_take_loop(t_mesh, fn() -> Bool { true }, fn() -> Unit { () })
+  let dialled : Array[String] = []
+  fresh.set_pair_host(PairHost::new(
+    fn(ws : String, ck : (Result[String, PairCredError]) -> Unit) -> Unit {
+      ck(Ok(pt_jwt(k.cloud, ws, n_id, "u-alice", "alice@example.com", 4000000000.0)))
+    },
+    fn(id : String, _wss : Array[String], dk : (Result[PairDuplex, String]) -> Unit) -> Unit {
+      dialled.push(id)
+      pair_connect_k(net.rt, n_mesh, id, fn() -> Unit { () }, dk)
+    },
+  ))
+  pt_call(fresh, 1, "lock.pair", pt_ws_param(PT_WS))
+  pm_settle(net.rt)
+  pt_must(pt_ok(pt_answer(fresh, 1)), "lock.pair answered")
+  pt_must(dialled.length() == 1 && dialled[0] == t_id, "the trusted device dialled by its id")
+  let p = pt_pairing(trusted)
+  pt_must(p.length() == 1, "the trusted device shows a code")
+  // who asks is the connection's own key, proved by the mesh
+  pt_must(pt_js(p[0], "device") == "\"" + n_id + "\"", "the new device as its endpoint proved it")
+  let code = pt_code(trusted)
+  pt_must(pt_pair_state(fresh, PT_WS) == "code", "the new device is told a code is shown")
+  pt_call(fresh, 2, "lock.pairCode", pt_code_param(PT_WS, code))
+  pm_settle(net.rt)
+  pt_must(t_cloud.waiting() == 1, "the trusted device committed the entry")
+  t_cloud.reply(200, base_codec::json_obj([]))
+  pm_settle(net.rt)
+  let posted = lw_posted_entries(t_cloud.asked[0].3)
+  t_station.reply(200, "{\"head\":{\"seq\":1,\"hash\":\"" + lw_hash(posted[0]) + "\"}}")
+  pm_settle(net.rt)
+  while n_cloud.waiting() > 0 {
+    n_cloud.reply(200, lw_chain_json(trusted.lock_kept_entries()))
+    pm_settle(net.rt)
+  }
+  pt_must(pt_ok(pt_answer(fresh, 2)), "approved over the mesh")
+  match lock::fold(trusted.lock_kept_entries(), Some(1.0), native_lock_crypto()) {
+    Ok(st) => match st.devices.get(n_id) {
+      Some(d) => pt_must(d.sub == "u-alice" && d.sign_key == Some(ed25519_key_id(k.n_sign)), "the new device in, signing with its key")
+      None => panic("not signed in")
+    }
+    Err(e) => panic("chain: " + lock::error_msg(e))
+  }
+  pt_must(fresh.lock_kept_entries().length() == 2, "the new device holds the chain naming it")
+  pt_must(pt_pairing(trusted).length() == 0, "the prompt gone")
+}
+
+test "pair over the mesh: lines go one at a time in order, and the stream is finished only after the last" {
+  let net = PmNet::new()
+  let _ = net.relay(PM_R1, 10)
+  let t_mesh = pm_mesh(net, 1, pair_mesh_binding())
+  let n_mesh = pm_mesh(net, 0, mesh::Binding::none())
+  let _ = net.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    t_mesh.incoming_k(fn(ex : effect::Exit[Option[mesh::Incoming]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(inc)) =>
+        inc.accept_k(fn(aex : effect::Exit[Option[mesh::Inbound]]) -> Unit {
+          match aex {
+            effect::Exit::Succeeded(Some(inbound)) => {
+              let d = pair_stream_duplex(net.rt, inbound, fn() -> Unit { inc.close(reason="done") }, true, fn() -> Unit { () })
+              for i in 0..<30 {
+                d.send(base_codec::json_obj([("n", base_codec::json_int(i)), ("pad", base_codec::json_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))]))
+              }
+              d.close()
+            }
+            _ => ()
+          }
+          fk(effect::Exit::Succeeded(()))
+        })
+        _ => fk(effect::Exit::Succeeded(()))
+      }
+    })
+  })
+  let got : Array[String] = []
+  let ended = [false]
+  pair_connect_k(net.rt, n_mesh, t_mesh.device_id(), fn() -> Unit { () }, fn(r : Result[PairDuplex, String]) -> Unit {
+    match r {
+      Ok(d) => {
+        d.listen(fn(m : Option[base_codec::Json]) -> Unit {
+          match m {
+            Some(j) => got.push(pt_js(j, "n"))
+            None => ended[0] = true
+          }
+        })
+        // (the other end reads a stream only once this end opened it with a word)
+        d.send(base_codec::json_obj([("t", base_codec::json_str("hello"))]))
+      }
+      Err(e) => panic("connect: " + e)
+    }
+  })
+  pm_settle(net.rt)
+  pt_must(got.length() == 30, "every line came: " + got.length().to_string())
+  for i in 0..<30 {
+    pt_must(got[i] == i.to_string(), "in order at " + i.to_string() + ": " + got[i])
+  }
+  pt_must(ended[0], "then the end of the stream")
+}
+
+test "pair over the mesh: a line past PAIR_MAX_HELLO_BYTES is the stream's end, newline or not" {
+  let net = PmNet::new()
+  let _ = net.relay(PM_R1, 10)
+  let t_mesh = pm_mesh(net, 1, pair_mesh_binding())
+  let n_mesh = pm_mesh(net, 0, mesh::Binding::none())
+  let got : Array[Option[base_codec::Json]] = []
+  let _ = net.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    t_mesh.incoming_k(fn(ex : effect::Exit[Option[mesh::Incoming]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(inc)) =>
+        inc.accept_k(fn(aex : effect::Exit[Option[mesh::Inbound]]) -> Unit {
+          match aex {
+            effect::Exit::Succeeded(Some(inbound)) => {
+              let d = pair_stream_duplex(net.rt, inbound, fn() -> Unit { inc.close() }, true, fn() -> Unit { () })
+              d.listen(fn(m : Option[base_codec::Json]) -> Unit { got.push(m) })
+            }
+            _ => ()
+          }
+          fk(effect::Exit::Succeeded(()))
+        })
+        _ => fk(effect::Exit::Succeeded(()))
+      }
+    })
+  })
+  let big = StringBuilder::new()
+  for _ in 0..<(PAIR_MAX_HELLO_BYTES + 100) {
+    big.write_string("x")
+  }
+  pair_connect_k(net.rt, n_mesh, t_mesh.device_id(), fn() -> Unit { () }, fn(r : Result[PairDuplex, String]) -> Unit {
+    match r {
+      Ok(d) => d.send(base_codec::json_obj([("t", base_codec::json_str("hello")), ("pad", base_codec::json_str(big.to_string()))]))
+      Err(e) => panic("connect: " + e)
+    }
+  })
+  pm_settle(net.rt)
+  pt_must(got.length() == 1, "one word heard: " + got.length().to_string())
+  pt_must(got[0].is_none(), "the too long line taken as the end, never parsed")
+}
+
+test "pair over the mesh: a connection that opens no stream is let go after PAIR_HELLO_MS" {
+  let net = PmNet::new()
+  let _ = net.relay(PM_R1, 10)
+  let k = pt_keys()
+  let t_mesh = pm_mesh(net, 1, pair_mesh_binding())
+  let n_mesh = pm_mesh(net, 0, mesh::Binding::none())
+  let g = pt_genesis(k, PT_WS, [])
+  let trusted = pm_core(net.rt, "pm-idle", [g], t_mesh.device_id(), k.a1_sign, LwStation::new(net.rt))
+  trusted.pair_take_loop(t_mesh, fn() -> Bool { true }, fn() -> Unit { () })
+  let gone = [false]
+  let _ = net.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    n_mesh.connect_k(t_mesh.device_id(), pair_alpn_text(), fn(ex : effect::Exit[mesh::Incoming]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(inc) => {
+          let _ = net.rt.fork_quiet(fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
+            inc.closed_k(fn(_ : effect::Exit[mesh::Closed]) -> Unit {
+              gone[0] = true
+              ck(effect::Exit::Succeeded(()))
+            })
+          })
+        }
+        _ => ()
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  pm_settle(net.rt)
+  pt_must(!gone[0], "kept while it may still open its stream")
+  for _ in 0..<(PAIR_HELLO_MS / 1000 + 2) {
+    net.rt.advance(1000)
+  }
+  pm_settle(net.rt)
+  pt_must(gone[0], "let go once PAIR_HELLO_MS passed with no stream")
+}

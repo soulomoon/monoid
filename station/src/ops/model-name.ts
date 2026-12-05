@@ -1,6 +1,7 @@
 // A model as people call it, and who made it (client/core-ts format.ts `makerOf`): the accounts'
 // pages and published snapshots name models so, and draw their makers' marks.
 import { modelKey } from "../read/usage.ts";
+import { type Lang, stationLang, tr } from "./i18n.ts";
 
 const CLAUDE = ["fable", "opus", "sonnet", "haiku"];
 const BRANDS: Record<string, string> = {
@@ -21,16 +22,11 @@ function joined(words: string[]): string[] {
   return out;
 }
 
-const EFFORT_SHORT: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最高",
-};
+/// The short words of a Devin level (`station.effort.*`), in `lang`: none for a level that has none.
+const effortShort = (level: string, lang: Lang): string | undefined => (["low", "medium", "high", "xhigh", "max"].includes(level) ? tr(lang, `station.effort.${level}`) : undefined);
 const DEVIN_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-function namedModel(base: string): string | undefined {
+function namedModel(base: string, lang: Lang): string | undefined {
   if (base.startsWith("fusion-")) {
     const splitAt = base.indexOf("-sidekick-");
     if (splitAt > "fusion-".length) {
@@ -41,9 +37,9 @@ function namedModel(base: string): string | undefined {
         const leadBase = leadEffort !== undefined ? leadRaw.slice(0, -leadEffort.length - 1) : leadRaw;
         const sideEffort = DEVIN_LEVELS.find((l) => sideRaw.endsWith(`-${l}`) && sideRaw.length > l.length + 1);
         const sideBase = sideEffort !== undefined ? sideRaw.slice(0, -sideEffort.length - 1) : sideRaw;
-        const lead = namedModel(leadBase) ?? leadBase;
-        const side = namedModel(sideBase) ?? sideBase;
-        const sideLvl = sideEffort !== undefined ? (EFFORT_SHORT[sideEffort] ?? word(sideEffort)) : undefined;
+        const lead = namedModel(leadBase, lang) ?? leadBase;
+        const side = namedModel(sideBase, lang) ?? sideBase;
+        const sideLvl = sideEffort !== undefined ? (effortShort(sideEffort, lang) ?? word(sideEffort)) : undefined;
         return sideLvl !== undefined ? `${lead} + ${side} (${sideLvl})` : `${lead} + ${side}`;
       }
     }
@@ -73,11 +69,11 @@ function namedModel(base: string): string | undefined {
 
 /// A model as people call it: Opus 5.5, GPT-6 Astra, o4 Mini, DeepSeek V4 Pro; one of a family not known here reads as
 /// it is spelled.
-export function modelName(id: string): string {
+export function modelName(id: string, lang: Lang = stationLang()): string {
   const k = modelKey(id);
   const at = k.indexOf("[");
   const [base, context] = at >= 0 ? [k.slice(0, at), k.slice(at + 1).replace(/\]+$/, "").toUpperCase()] : [k, ""];
-  const named = namedModel(base);
+  const named = namedModel(base, lang);
   if (named === undefined) return id.trim();
   return context === "" ? named : `${named} ${context}`;
 }

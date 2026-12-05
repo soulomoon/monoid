@@ -97,10 +97,32 @@ export class PlainStore {
   readonly #db: DatabaseSync;
   #itemRead: ReturnType<DatabaseSync["prepare"]> | undefined;
   #lastsRead: ReturnType<DatabaseSync["prepare"]> | undefined;
+  readonly #listeners = new Set<(ws: string) => void>();
+  readonly #pendingNotify = new Set<string>();
+  #notifyQueued = false;
 
   constructor(db: DatabaseSync) {
     this.#db = db;
     db.exec(SCHEMA);
+  }
+
+  /// Notifies `f` whenever a plain item or lasts limit in workspace `ws` changes.
+  onChange(f: (ws: string) => void): () => void {
+    this.#listeners.add(f);
+    return () => this.#listeners.delete(f);
+  }
+
+  #notify(ws: string) {
+    if (this.#listeners.size === 0) return;
+    this.#pendingNotify.add(ws);
+    if (this.#notifyQueued) return;
+    this.#notifyQueued = true;
+    queueMicrotask(() => {
+      this.#notifyQueued = false;
+      const workspaces = [...this.#pendingNotify];
+      this.#pendingNotify.clear();
+      for (const w of workspaces) for (const f of [...this.#listeners]) f(w);
+    });
   }
 
   /// `owner`'s items in a workspace (deleted ones too: a version saying so).
@@ -143,21 +165,24 @@ export class PlainStore {
   setLasts(ws: string, owner: string, lasts: unknown, at: unknown): string | null {
     if (!SCOPES.includes(lasts as Scope)) return "lasts is once, hour or chat";
     if (!Number.isSafeInteger(at)) return "at is unix seconds";
-    this.#db
+    const res = this.#db
       .prepare("INSERT INTO vault_plain_lasts (ws, owner, lasts, at) VALUES (?, ?, ?, ?) ON CONFLICT (ws, owner) DO UPDATE SET lasts = excluded.lasts, at = excluded.at WHERE excluded.at >= vault_plain_lasts.at")
       .run(ws, owner, lasts as Scope, at as number);
+    if (Number(res.changes) > 0) this.#notify(ws);
     return null;
   }
 
   /// An item let go of whole, no version kept (what a move put here, taken back: move/vault.ts).
   forget(ws: string, id: string): void {
     this.#db.prepare("DELETE FROM vault_plain WHERE ws = ? AND id = ?").run(ws, id);
+    this.#notify(ws);
   }
 
   /// A new version, in place of the one before; a deleted one keeps nothing of what it held.
   put(i: PlainItem): void {
     const kept: PlainItem = i.deleted ? { ws: i.ws, id: i.id, owner: i.owner, version: i.version, kind: i.kind, name: "", fields: {}, notes: "", at: i.at, deleted: true } : i;
     this.#db.prepare("INSERT INTO vault_plain (ws, id, owner, version, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (ws, id) DO UPDATE SET version = excluded.version, body = excluded.body").run(i.ws, i.id, i.owner, i.version, JSON.stringify(kept));
+    this.#notify(i.ws);
   }
 }
 

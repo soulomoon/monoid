@@ -1,0 +1,211 @@
+// The same operation paths as `comma.ts` request, over the host's current session.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "sync"
+import "views"
+
+fn comma_op_path(method : String, path : String) -> Option[String] {
+  let parts = path.split("/")
+  if parts.length() < 5 || parts[1] != "v1" || parts[2] != "workspaces" || parts[3] == "" {
+    return None
+  }
+  let base = "/v1/comma/workspaces/" + parts[3] + "/stations"
+  if method == "POST" && parts.length() == 5 && parts[4] == "enrollments" {
+    return Some(base + "/enrollments")
+  }
+  if (method == "PATCH" || method == "DELETE") && parts.length() == 6 && parts[4] == "stations" && parts[5] != "" {
+    return Some(base + "/" + parts[5])
+  }
+  None
+}
+
+fn comma_cloud_op_k(sess : RuntimeSession, comma : CommaProvider, sub : String, method : String, path : String, body : Option[base_codec::Json], k : (Result[base_codec::Json, protocol::CoreError]) -> Unit, after_write : Bool, may_send : () -> Bool) -> Unit {
+  let bare = path.split("?")[0]
+  if bare == "/v1/push" { k(Ok(base_codec::json_obj([]))); return }
+  let target = match comma_op_path(method, bare) {
+    Some(p) => p
+    None => { k(Err(comma_unsupported(sess_lang(sess), method + " " + bare))); return }
+  }
+  let workspace = views::decode_uri_component(bare.split("/")[3]).unwrap_or("")
+  let gen = comma.generation
+  let still = fn() -> Bool {
+    !sess.stopped && !comma.identifying && comma.generation == gen && sess.core.db_account_sub == Some(sub) &&
+    sess.core.can_read_workspace(workspace) && !sess.core.membership.has_pending_auth_confirm(workspace) && may_send()
+  }
+  let send_body = if method == "DELETE" { None } else if method == "POST" && body.is_none() { Some(base_codec::json_obj([])) } else { body }
+  comma_fetch_k(sess, comma, method, target, send_body, still, fn(res : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
+    match res {
+      Ok(value) if after_write => answer_within_reread(sess, value, fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        if sess.stopped { return }
+        if still() { k(res) } else { k(Err(sync::signed_out_error(sess_lang(sess)))) }
+      }, fn(done : () -> Unit) -> Unit { comma_workspace_read_k(sess, comma, workspace, done) })
+      Ok(value) => k(Ok(value))
+      Err((_, e)) => k(Err(e))
+    }
+    let _ = drain_and_emit(sess)
+  })
+}
+
+/// Provider-specific authorization and existing cloud RPCs. Station calls still run through ClientCore.
+fn handle_comma_call(sess : RuntimeSession, id : Int64, call_name : String, params : base_codec::Json) -> Bool {
+  let comma = match sess.comma { Some(c) => c; None => return false }
+  let lang = sess_lang(sess)
+  match call_name {
+    "auth.begin" | "auth.complete" | "auth.password" | "dev.signIn" => {
+      emit_call_err(id, "unsupported", i18n::tr(lang, "core-misc.comma.sign_in"))
+      return true
+    }
+    "push.key" => {
+      let e = comma_unsupported(lang, "Web Push")
+      emit_call_err(id, e.code, e.message)
+      return true
+    }
+    "auth.signOut" => {
+      let sub = match opt_str_param(params, "account") {
+        Some(s) => s
+        None => {
+          emit_call_err(id, "invalid_params", i18n::tr(lang, "core-misc.params.missing", [("field", "account")]))
+          return true
+        }
+      }
+      comma.signouts.push((id, sub))
+      comma_continue(sess, comma)
+      return true
+    }
+    "auth.refresh" | "cloud.sync" => {
+      let e = comma_unsupported(lang, call_name)
+      emit_call_err(id, e.code, e.message)
+      return true
+    }
+    "auth.deleteAccount" => {
+      let e = comma_unsupported(lang, "DELETE /v1/me")
+      emit_call_err(id, e.code, e.message)
+      return true
+    }
+    _ => ()
+  }
+  // still.fail safe-mode enrollment and roster mutations do not apply to Comma's account provider.
+  match sync::ops_request(call_name, params) {
+    sync::OpResult::Ok(req) => match req.target {
+      sync::OpTarget::Cloud(sub) => {
+        comma_cloud_op_k(sess, comma, sub, req.method, req.path, req.body, fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+          match res {
+            Ok(value) => emit_reply(protocol::CoreEvent::Ok(id, value, None))
+            Err(e) => emit_call_err(id, e.code, e.message)
+          }
+        }, true, fn() -> Bool { true })
+        true
+      }
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn comma_kept_credential(doc : base_codec::Json, device : String, session : String, now : Int64) -> Option[sync::MemberCredential] {
+  if opt_str_param(doc, "device") != Some(device) || opt_str_param(doc, "session").unwrap_or(session) != session { return None }
+  match sync::comma_member_credential(doc) {
+    Ok(c) if c.expires_at > now + 60L => Some(c)
+    _ => None
+  }
+}
+
+fn comma_credential_doc(device : String, session : String, c : sync::MemberCredential) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("device", base_codec::json_str(device)), ("credential", base_codec::json_str(c.credential)),
+    ("issued_at", base_codec::json_int64(c.issued_at)), ("expires_at", base_codec::json_int64(c.expires_at)),
+    ("relay_url", base_codec::json_str(c.relay_url)),
+  ]
+  if session != "" { fields.push(("session", base_codec::json_str(session))) }
+  if c.relay_token != "" {
+    fields.push(("relay_token", base_codec::json_str(c.relay_token)))
+    fields.push(("relay_token_expires_at", base_codec::json_int64(c.relay_token_expires_at)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn comma_finish_credential(comma : CommaProvider, flight : String, result : effect::Exit[sync::MemberCredential]) -> Unit {
+  match comma.credentials.get(flight) {
+    None => ()
+    Some(answer) => {
+      comma.credentials.remove(flight)
+      let _ = answer.succeed(result)
+    }
+  }
+}
+
+fn runtime_comma_credential_k(sess : RuntimeSession, comma : CommaProvider, ws : String, device : String, fresh : Bool, k : (effect::Exit[sync::MemberCredential]) -> Unit) -> Unit {
+  let sub = sess.core.membership.effective_sub()
+  let sid = session_now(sess, sub).unwrap_or("")
+  let gen = comma.generation
+  let epoch = sess.core.membership.cred_epoch_of(ws)
+  let key = "credential/" + sub + "/" + ws
+  let still = fn() -> Bool {
+    comma_workspace_stands(sess, comma, ws, gen, epoch) &&
+    sess.core.membership.effective_sub() == sub && session_now(sess, sub).unwrap_or("") == sid
+  }
+  let changed : effect::Exit[sync::MemberCredential] = effect::Exit::Failed(effect::EffectError::Custom("account_context_changed"))
+  storage_get_json_k(sess.sh, key, fn(read : Result[Option[base_codec::Json], String]) -> Unit {
+    if !still() { k(changed); return }
+    let now = sess.sh.rt.now() / 1000L
+    let kept = match read {
+      Ok(Some(doc)) if !fresh && !sess.core.queued_credential_keys().contains(key) => comma_kept_credential(doc, device, sid, now)
+      _ => None
+    }
+    match kept {
+      Some(c) if now - c.issued_at < sync::CREDENTIAL_FOR_S => { k(effect::Exit::Succeeded(c)); return }
+      _ => ()
+    }
+    let flight = base_codec::json_stringify(base_codec::json_arr([
+      base_codec::json_str(sub), base_codec::json_str(sid), base_codec::json_str(ws), base_codec::json_str(device),
+      base_codec::json_int64(gen), base_codec::json_int64(epoch),
+    ]))
+    let pending = comma.credentials.get(flight)
+    let answer = match pending {
+      Some(shared) => shared
+      None => {
+        let shared : effect::Deferred[effect::Exit[sync::MemberCredential]] = effect::Deferred::new()
+        comma.credentials.set(flight, shared)
+        shared
+      }
+    }
+    if pending.is_none() {
+      comma_request_credential(sess, comma, ws, device, sid, key, flight, still)
+    }
+    match kept {
+      Some(c) => k(effect::Exit::Succeeded(c))
+      None => answer.wait_k(fn(ex : effect::Exit[effect::Exit[sync::MemberCredential]]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(reply) if still() => k(reply)
+          effect::Exit::Succeeded(_) => k(changed)
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        }
+      })
+    }
+  })
+}
+
+fn comma_request_credential(sess : RuntimeSession, comma : CommaProvider, ws : String, device : String, sid : String, key : String, flight : String, still : () -> Bool) -> Unit {
+  let body = base_codec::json_obj([("device", base_codec::json_str(device))])
+  let send = fn() -> Bool { still() && !comma.identifying }
+  let changed : effect::Exit[sync::MemberCredential] = effect::Exit::Failed(effect::EffectError::Custom("account_context_changed"))
+  comma_fetch_k(sess, comma, "POST", comma_workspace_path(ws) + "/station-credential", Some(body), send, fn(result : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
+    if !still() { comma_finish_credential(comma, flight, changed); return }
+    let parsed = match result {
+      Ok(doc) => sync::comma_member_credential(doc)
+      Err((_, e)) => Err(e.code)
+    }
+    match parsed {
+      Err(e) => comma_finish_credential(comma, flight, effect::Exit::Failed(effect::EffectError::Custom(e)))
+      Ok(c) if sess.core.queued_credential_keys().contains(key) => comma_finish_credential(comma, flight, effect::Exit::Succeeded(c))
+      Ok(c) => storage_put_json_k(sess.sh, key, Some(comma_credential_doc(device, sid, c)), fn(_ : Result[Unit, String]) -> Unit {
+        let reply = if still() { effect::Exit::Succeeded(c) } else { changed }
+        comma_finish_credential(comma, flight, reply)
+      })
+    }
+  })
+}

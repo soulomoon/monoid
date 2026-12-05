@@ -1,0 +1,297 @@
+import "base_codec"
+import "host_connects"
+import "host_shim"
+import "sql_db"
+import "station_sys"
+
+// Group iroh `im/2` shell router and outbound post / inbound file download helpers.
+
+let GROUP_SHELL_MIN : Int64 = -8999999999999999999L
+let GROUP_SHELL_MAX : Int64 = -8000000000000000000L
+
+struct GroupShellRouter {
+  waiters : Mutex[Map[Int64, Channel[host_connects::GroupShellDone]]]
+  next_seq : AtomicInt
+}
+
+fn GroupShellRouter::new() -> GroupShellRouter {
+  GroupShellRouter::{
+    waiters: Mutex::new(Map::new()),
+    next_seq: AtomicInt::new(0),
+  }
+}
+
+fn GroupShellRouter::clone(self : GroupShellRouter) -> GroupShellRouter {
+  GroupShellRouter::{ waiters: self.waiters, next_seq: self.next_seq }
+}
+
+fn GroupShellRouter::alloc_id(self : GroupShellRouter) -> Int64 {
+  let seq = self.next_seq.fetch_add(1)
+  GROUP_SHELL_MIN + (seq & 0x3fffffff).to_int64()
+}
+
+fn GroupShellRouter::start_forwarder(self : GroupShellRouter, s : Scope, transport : host_connects::GroupShellTransport) -> Unit {
+  let router = self.clone()
+  let rx = transport.req_tx
+  spawn(s, fn() -> Unit {
+    while true {
+      match rx.recv() {
+        None => break
+        Some(req) => {
+          let id = router.alloc_id()
+          let m = router.waiters.lock()
+          m.set(id, req.reply)
+          router.waiters.unlock()
+          let bytes_opt : Option[Bytes] = match req.bytes_b64 {
+            Some(s) => base_codec::base64_decode(s)
+            None => None
+          }
+          host_shim::shell_call(id, req.op, req.args_json, bytes_opt)
+        }
+      }
+    }
+  })
+}
+
+fn GroupShellRouter::complete(self : GroupShellRouter, d : host_shim::ShellDone) -> Unit {
+  let m = self.waiters.lock()
+  let ch_opt = m.get(d.id)
+  let _ = m.remove(d.id)
+  self.waiters.unlock()
+  match ch_opt {
+    Some(ch) => {
+      let b64 = match d.bytes { Some(b) => Some(base_codec::base64_encode(b)); None => None }
+      let _ = ch.send(host_connects::GroupShellDone::{ error: optional(d.error), json: optional(d.json), bytes_b64: b64 })
+    }
+    None => ()
+  }
+}
+
+fn GroupShellRouter::close_all(self : GroupShellRouter) -> Unit {
+  let m = self.waiters.lock()
+  for id in m.keys() {
+    match m.get(id) {
+      Some(ch) => {
+        let _ = ch.send(host_connects::GroupShellDone::{ error: Some("station stopping"), json: None, bytes_b64: None })
+      }
+      None => ()
+    }
+  }
+  m.clear()
+  self.waiters.unlock()
+}
+
+fn group_post_message(
+  w : World,
+  bridge : host_connects::GroupBridge,
+  data : String,
+  session : String,
+  identity : String,
+  state : String,
+  connect_id : String,
+  want_ws : String,
+  space : String,
+  thread_ts : String,
+  text : String,
+  card_raw : Option[String],
+  files : Array[String],
+  edit_ts : Option[String] = None,
+) -> Result[String, String] {
+  let topic = host_connects::group_topic_of_thread(space, thread_ts)
+  let timeout_ms = host_connects::group_post_timeout_ms(w)
+  let meta = host_connects::GroupPostMeta::{ session: session, identity: identity, state: state }
+  match edit_ts {
+    Some(ets) if ets != "" => {
+      let deadline_ms = clock_monotonic_us() / 1000L + timeout_ms
+      let cancelled = AtomicInt::new(0)
+      let reply : Channel[Result[Unit, String]] = Channel::new(1)
+      if !bridge.send_outbound(connect_id, host_connects::GroupOutboundCmd::Edit(want_ws, space, topic, ets, text, meta, deadline_ms, cancelled, reply)) {
+        return Err("group connect " + connect_id + " is not connected")
+      }
+      match reply.recv_timeout(timeout_ms) {
+        Ok(Some(r)) => r?
+        _ => {
+          cancelled.store(1)
+          return Err("group worker timed out")
+        }
+      }
+      return Ok(ets)
+    }
+    _ => ()
+  }
+  let out_files : Array[host_connects::GroupOutFile] = []
+  if files.length() > 0 {
+    let wdb = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => return Err(e.message)
+    }
+    let root_dir = match wdb.first("SELECT workspace FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(session)]) {
+      Ok(Some(r)) => text_column(r, "workspace")
+      _ => ""
+    }
+    wdb.close()
+    if root_dir == "" {
+      return Err("session workspace not found")
+    }
+    for p in files {
+      match relative_under_dir(p, root_dir) {
+        Some(rel) => out_files.push(host_connects::GroupOutFile::{ root_dir: root_dir, rel_path: rel, name: comma_basename(p) })
+        None => return Err("file path must be inside session workspace: " + p)
+      }
+    }
+  }
+  let deadline_ms = clock_monotonic_us() / 1000L + timeout_ms
+  let cancelled = AtomicInt::new(0)
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  if !bridge.send_outbound(connect_id, host_connects::GroupOutboundCmd::Post(want_ws, space, topic, text, card_raw, out_files.to_imm(), meta, deadline_ms, cancelled, reply)) {
+    return Err("group connect " + connect_id + " is not connected")
+  }
+  match reply.recv_timeout(timeout_ms) {
+    Ok(Some(r)) => r
+    _ => {
+      cancelled.store(1)
+      Err("group worker timed out")
+    }
+  }
+}
+
+fn group_download_inbound_files(
+  w : World,
+  bridge : host_connects::GroupBridge,
+  data : String,
+  session : String,
+  to_thread : String,
+  file_ids : Array[String],
+) -> Result[Array[String], String] {
+  let wdb = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let info = wdb.first(
+    "SELECT t.id, t.channel, m.connect, s.workspace, COALESCE(s.ws, ?3) AS eff_ws FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND t.channel||'/'||t.thread_ts=?2 AND t.surface LIKE 'group:%' LIMIT 1",
+    [base_codec::json_str(session), base_codec::json_str(to_thread), base_codec::json_str(home_ws)],
+  )
+  let row = match info {
+    Ok(Some(r)) => r
+    _ => { wdb.close(); return Err("group thread not found") }
+  }
+  let tid = match sql_db::row_val(row, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+  let space = text_column(row, "channel")
+  let connect_id = text_column(row, "connect")
+  let sess_ws_dir = text_column(row, "workspace")
+  let eff_ws = text_column(row, "eff_ws")
+  let specs : Array[(String, String, String)] = []
+  for fid in file_ids {
+    let df = wdb.first(
+      "SELECT name, upload_name FROM deferred_files WHERE thread=?1 AND file_id=?2 ORDER BY n DESC LIMIT 1",
+      [sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+    )
+    match df {
+      Ok(Some(dr)) => {
+        let up = text_column(dr, "upload_name")
+        let nm = { let s = text_column(dr, "name"); if s != "" { s } else { fid } }
+        let upload_name = if up != "" { up } else { host_connects::group_safe_upload_name(fid, nm) }
+        specs.push((fid, nm, upload_name))
+      }
+      _ => {
+        wdb.close()
+        return Err("no unfetched file " + fid + " in " + to_thread)
+      }
+    }
+  }
+  let paths : Array[String] = []
+  let now = clock_now_ms(w)
+  for spec in specs {
+    let (fid, fname, upload_name) = spec
+    let rel_upload = "uploads/" + upload_name
+    let (saved, fsize) = match station_sys::file_open_ro_under_nofollow(sess_ws_dir, rel_upload) {
+      Ok(rf) => {
+        let sz = rf.size
+        rf.close()
+        (sess_ws_dir + "/" + rel_upload, sz)
+      }
+      Err(_) => {
+        let reply : Channel[Result[String, String]] = Channel::new(1)
+        if !bridge.send_outbound(connect_id, host_connects::GroupOutboundCmd::DownloadFile(eff_ws, space, fid, sess_ws_dir, upload_name, reply)) {
+          wdb.close()
+          return Err("group connect " + connect_id + " is not connected")
+        }
+        let dl_path = match reply.recv_timeout(300000L) {
+          Ok(Some(Ok(p))) => p
+          Ok(Some(Err(e))) => { wdb.close(); return Err(e) }
+          _ => { wdb.close(); return Err("group download timed out") }
+        }
+        let sz = match station_sys::file_open_ro_under_nofollow(sess_ws_dir, rel_upload) {
+          Ok(rf) => { let s = rf.size; rf.close(); s }
+          Err(_) => 0L
+        }
+        (dl_path, sz)
+      }
+    }
+    let att_obj = base_codec::json_obj([
+      ("name", base_codec::json_str(fname)),
+      ("path", base_codec::json_str(saved)),
+      ("size", sql_db::int64_to_json(fsize)),
+    ])
+    // P1-3: strictly propagate DB transaction errors; never claim fetch succeeded if attachment persistence failed.
+    let tx_res = wdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let ns = t.all(
+        "SELECT DISTINCT n FROM deferred_files WHERE thread=?1 AND file_id=?2 AND resolved_at IS NULL ORDER BY n LIMIT 500",
+        [sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+      )?
+      for nr in ns {
+        let orig_n = row_id(nr, "n")?
+        let orig = match t.first(
+          "SELECT author_kind, author, text, attachments, quotes FROM entries WHERE thread=?1 AND n=?2 AND kind='message' LIMIT 1",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(orig_n)],
+        )? {
+          Some(r) => r
+          None => continue
+        }
+        let latest = t.first(
+          "SELECT text, attachments FROM entries WHERE thread=?1 AND target=?2 AND n>?2 AND kind='edit' ORDER BY n DESC LIMIT 1",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(orig_n)],
+        )?
+        let cur_text = match latest { Some(lr) => text_column(lr, "text"); None => text_column(orig, "text") }
+        let cur_att_raw = match latest { Some(lr) => text_column(lr, "attachments"); None => text_column(orig, "attachments") }
+        let cur_atts : Array[base_codec::Json] = match base_codec::json_parse(cur_att_raw) { Ok(Arr(xs)) => xs; _ => [] }
+        let mut already = false
+        for a in cur_atts { if field(a, "path") == saved { already = true; break } }
+        if !already {
+          cur_atts.push(att_obj)
+          let next_n = match t.first("SELECT COALESCE(MAX(n),0)+1 AS next_n FROM entries WHERE thread=?1", [sql_db::int64_to_json(tid)])? {
+            Some(r) => match sql_db::row_val(r, "next_n") { Num(d, _) => d.to_int64(); _ => orig_n + 1L }
+            None => orig_n + 1L
+          }
+          let quotes_v = sql_db::row_val(orig, "quotes")
+          let _ = t.run(
+            "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,attachments,quotes,at,target) VALUES(?1,?2,'edit',NULL,?3,?4,?5,?6,?7,?8,?9)",
+            [
+              sql_db::int64_to_json(tid),
+              sql_db::int64_to_json(next_n),
+              base_codec::json_str(text_column(orig, "author_kind")),
+              base_codec::json_str(text_column(orig, "author")),
+              base_codec::json_str(cur_text),
+              base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(cur_atts))),
+              quotes_v,
+              sql_db::int64_to_json(now),
+              sql_db::int64_to_json(orig_n),
+            ],
+          )?
+        }
+      }
+      let _ = t.run(
+        "UPDATE deferred_files SET resolved_at=?1 WHERE thread=?2 AND file_id=?3 AND resolved_at IS NULL",
+        [sql_db::int64_to_json(now), sql_db::int64_to_json(tid), base_codec::json_str(fid)],
+      )?
+      Ok(())
+    })
+    match tx_res {
+      Ok(_) => paths.push(saved)
+      Err(e) => { wdb.close(); return Err("failed to record resolved attachment: " + e.message) }
+    }
+  }
+  wdb.close()
+  Ok(paths)
+}

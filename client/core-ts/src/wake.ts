@@ -26,11 +26,16 @@ export class Wake {
   readonly away: number;
   readonly network: boolean;
   readonly retry: boolean;
-  constructor(at: number, away: number, network: boolean, retry: boolean) {
+  readonly target: string | null;
+  constructor(at: number, away: number, network: boolean, retry: boolean, target: string | null = null) {
     this.at = at;
     this.away = away;
     this.network = network;
     this.retry = retry;
+    this.target = target;
+  }
+  forTarget(target: string): boolean {
+    return this.target === null || this.target === target;
   }
   left(): number {
     return this.at - this.away;
@@ -114,13 +119,13 @@ export const RESEND_MS = 2_000;
 /// never reaching still.fail cloud, as the phone's network changed under it; the same asked again went through.
 export function resentOnce<A>(wakes: Wakes, ask: Effect.Effect<A, HostError>): Effect.Effect<A, HostError> {
   return Effect.catch(ask, () =>
-    Effect.raceFirst(Effect.asVoid(wakes.next), Effect.sleep(RESEND_MS)).pipe(Effect.andThen(ask)), // timer: a retry after a failure
+    Effect.raceFirst(Effect.asVoid(wakes.until((w) => w.target === null)), Effect.sleep(RESEND_MS)).pipe(Effect.andThen(ask)), // timer: a retry after a failure
   );
 }
 
 /// `pending`, unless a wake says it went out before the UI was away: then an error.
 export function unlessDropped<A, R>(wakes: Wakes, sent: number, pending: Effect.Effect<A, HostError, R>): Effect.Effect<A, HostError, R> {
-  const dropped = wakes.until((w) => w.dropsRequest(sent)).pipe(Effect.flatMap((w) => Effect.fail(new HostError(w.network ? NETWORK : DROPPED))));
+  const dropped = wakes.until((w) => w.target === null && w.dropsRequest(sent)).pipe(Effect.flatMap((w) => Effect.fail(new HostError(w.network ? NETWORK : DROPPED))));
   return Effect.raceFirst(pending, dropped);
 }
 
@@ -141,7 +146,7 @@ export function hedged<A>(wakes: Wakes, host: Pick<BaseHost, "nowMs">, ask: Effe
       });
       yield* Effect.forkScoped(attempt);
       const again: Effect.Effect<never> = Effect.flatMap(
-        wakes.until((w) => w.hedgesRequest(sent)),
+        wakes.until((w) => w.target === null && w.hedgesRequest(sent)),
         (w) =>
           Effect.suspend(() => {
             sent = w.at;
@@ -157,7 +162,7 @@ export function hedged<A>(wakes: Wakes, host: Pick<BaseHost, "nowMs">, ask: Effe
 /// A pull that ends with an error at a wake when it heard nothing while the UI was away.
 export function quietEnds<A>(host: Pick<BaseHost, "nowMs">, wakes: Wakes, pull: Pull<A>): Pull<A> {
   let heard = host.nowMs();
-  const gone = Effect.suspend(() => wakes.until((w) => w.dropsStream(heard))).pipe(Effect.flatMap((w) => Effect.fail(new HostError(w.reason()))));
+  const gone = Effect.suspend(() => wakes.until((w) => w.target === null && w.dropsStream(heard))).pipe(Effect.flatMap((w) => Effect.fail(new HostError(w.reason()))));
   return {
     take: Effect.raceFirst(
       pull.take.pipe(
@@ -208,6 +213,9 @@ export class WakingHost<Message = never> implements HostOf<Message> {
   readonly unzstd?: HostOf<Message>["unzstd"];
   readonly ed25519Sign?: HostOf<Message>["ed25519Sign"];
   readonly verify?: HostOf<Message>["verify"];
+  readonly argon2id?: HostOf<Message>["argon2id"];
+  readonly pbkdf2Sha256?: HostOf<Message>["pbkdf2Sha256"];
+  readonly websocketDuplex?: HostOf<Message>["websocketDuplex"];
 
   constructor(inner: HostOf<Message>, wakes: Wakes, hedge?: string) {
     this.inner = inner;
@@ -239,6 +247,9 @@ export class WakingHost<Message = never> implements HostOf<Message> {
     // A signature: the device's, at once.
     if (inner.ed25519Sign) this.ed25519Sign = (seed, message) => inner.ed25519Sign!(seed, message);
     if (inner.verify) this.verify = (alg, key, signature, message) => inner.verify!(alg, key, signature, message);
+    if (inner.argon2id) this.argon2id = (password, salt, opts) => inner.argon2id!(password, salt, opts);
+    if (inner.pbkdf2Sha256) this.pbkdf2Sha256 = (password, salt, iterations, length) => inner.pbkdf2Sha256!(password, salt, iterations, length);
+    if (inner.websocketDuplex) this.websocketDuplex = (url, protocols) => Effect.suspend(() => unlessDropped(this.wakes, this.inner.nowMs(), inner.websocketDuplex!(url, protocols)));
   }
 
   /// Names in the order people read them: the system's, at once (the files page's: drive-browse.ts).

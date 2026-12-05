@@ -1,0 +1,711 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "lock"
+import "station_cloud"
+import "station_rules_bridge"
+
+// Adversarial and regression unit tests for R2 lock & mesh parity fixes:
+// P1-1 (unpinned peer put/offer refusal), P1-2 (atomic moved pin failure injection),
+// P1-3 (GET /lock/bodies empty when unpinned/reset), P1-5 (offline peer retry + reconnect catch-up),
+// P1-6 (8-chain per-person quota + person-resets room grant), P2-1 (duplex 426 floor + hash cache key),
+// P2-2 (authenticated device ID binding + GET /lock/person builds).
+
+struct FaultFs {
+  files : Map[String, String]
+  mut fail_suffix : String
+  mut fail_read_suffix : String
+  mut fail_remove_suffix : String
+}
+
+fn FaultFs::new() -> FaultFs {
+  FaultFs::{ files: Map::new(), fail_suffix: "", fail_read_suffix: "", fail_remove_suffix: "" }
+}
+
+fn FaultFs::as_fs(self : FaultFs) -> station_cloud::CloudFs {
+  station_cloud::CloudFs::{
+    read_text: fn(p : String) -> Result[Option[String], String] {
+      if self.fail_read_suffix.length() > 0 && p.ends_with(self.fail_read_suffix) {
+        return Err("injected read failure on " + p)
+      }
+      Ok(self.files.get(p))
+    },
+    write_private_text: fn(p : String, text : String) -> Result[Unit, String] {
+      if self.fail_suffix.length() > 0 && p.ends_with(self.fail_suffix) {
+        return Err("injected disk failure on " + p)
+      }
+      self.files.set(p, text)
+      Ok(())
+    },
+    remove_file: fn(p : String) -> Result[Unit, String] {
+      if self.fail_remove_suffix.length() > 0 && p.ends_with(self.fail_remove_suffix) {
+        return Err("injected remove failure on " + p)
+      }
+      let _ = self.files.remove(p)
+      Ok(())
+    },
+    rename_file: fn(from : String, to : String) -> Result[Unit, String] {
+      match self.files.get(from) {
+        Some(v) => { self.files.set(to, v); let _ = self.files.remove(from) }
+        None => ()
+      }
+      Ok(())
+    },
+    exists: fn(p : String) -> Bool { self.files.contains(p) },
+    mkdir_p: fn(_ : String) -> Result[Unit, String] { Ok(()) },
+  }
+}
+
+fn lp_seed(tag : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 { b[i] = ((tag * 17 + i * 31 + 7) & 0xFF) as Byte }
+  b
+}
+
+fn lp_pub_hex(seed : Bytes) -> String {
+  match crypto::ed25519_public_key(seed) { Ok(pk) => base_codec::hex_encode(pk); Err(_) => "" }
+}
+
+fn lp_person_genesis(sub : String, seed : Bytes, label : String) -> form::Json {
+  let pk_hex = lp_pub_hex(seed)
+  let body = form::Json::Obj([
+    ("sub", form::Json::Str(sub)),
+    ("device", form::Json::Obj([
+      ("key", form::Json::Str("ed25519:" + pk_hex)),
+      ("id", form::Json::Str(pk_hex)),
+      ("label", form::Json::Str(label)),
+      ("sign_key", form::Json::Str("ed25519:" + pk_hex)),
+    ])),
+  ])
+  let (_, raw) = match sign_lock_entry_json("person:" + sub, 0L, None, "genesis", form::json_stringify(body), seed) {
+    Ok(p) => p
+    Err(_) => ("", "{}")
+  }
+  match form::parse_json(raw) { Ok(j) => j; Err(_) => form::Json::Null }
+}
+
+fn lp_person_say(sub : String, seed : Bytes, gen_entry : form::Json, prev_entry : form::Json, seq : Int64, ws : String, kind : String, extra : Array[(String, form::Json)], prev_body_h : Option[String], salt : String) -> (form::Json, form::Json) {
+  let gen_h = station_cloud::hash_of_entry(gen_entry)
+  let prev_h = station_cloud::hash_of_entry(prev_entry)
+  let t = station_rules_bridge::ws_tag(ws, gen_h)
+  let bf : Array[(String, form::Json)] = [("ws", form::Json::Str(ws)), ("kind", form::Json::Str(kind))]
+  for kv in extra { bf.push(kv) }
+  bf.push(("prev", match prev_body_h { Some(ph) => form::Json::Str(ph); None => form::Json::Null }))
+  bf.push(("salt", form::Json::Str(salt)))
+  let body_obj = form::Json::Obj(bf)
+  let bh = match station_rules_bridge::body_hash(body_obj) { Some(h) => h; None => "" }
+  let ws_body = form::Json::Obj([("t", form::Json::Str(t)), ("h", form::Json::Str(bh))])
+  let (_, raw) = match sign_lock_entry_json("person:" + sub, seq, Some(prev_h), "ws", form::json_stringify(ws_body), seed) {
+    Ok(p) => p
+    Err(_) => ("", "{}")
+  }
+  let entry = match form::parse_json(raw) { Ok(j) => j; Err(_) => form::Json::Null }
+  (entry, body_obj)
+}
+
+fn lp_proof(ws : String, seed : Bytes, ep : String) -> String {
+  match crypto::ed25519_sign(seed, endpoint_signed_bytes(ws, ep)) {
+    Ok(sig) => base_codec::hex_encode(sig)
+    Err(_) => ""
+  }
+}
+
+test "P1-1: unpinned station refuses peer lock.put and lock.offer (cannot establish first trust root)" {
+  let fs = FaultFs::new()
+  let st_id = lp_pub_hex(lp_seed(1))
+  let ws = "ws-p1-1"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_id + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"s1\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(store.chain(ws=None) is None, "starts unpinned")
+  let owner_seed = lp_seed(2)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_id], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "genesis"); return } }
+  let gen_j = match base_codec::json_parse(gen.raw_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let put_req = base_codec::json_obj([("method", base_codec::json_str("lock.put")), ("entries", base_codec::json_arr([gen_j]))])
+  match handle_peer_lock_rpc_in_store(store, ws, put_req, 1700000010L) {
+    Some(Err(msg)) => debug_assert(msg.contains("no workspace lock"), "put refused on unpinned: " + msg)
+    _ => debug_assert(false, "lock.put must fail on unpinned station")
+  }
+  debug_assert(store.chain(ws=None) is None, "still unpinned after peer lock.put")
+  let offer_req = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr([gen_j]))])
+  match handle_peer_lock_rpc_in_store(store, ws, offer_req, 1700000010L) {
+    Some(Err(msg)) => debug_assert(msg.contains("no workspace lock"), "offer refused on unpinned: " + msg)
+    _ => debug_assert(false, "lock.offer must fail on unpinned station")
+  }
+  debug_assert(store.chain(ws=None) is None, "still unpinned after peer lock.offer")
+}
+
+test "P1-2 & P1-3: moved pin is atomic on log/body failure and GET /lock/bodies returns empty when unpinned" {
+  let fs = FaultFs::new()
+  let st_id = lp_pub_hex(lp_seed(10))
+  let ws = "ws-p1-2"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_id + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"s1\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let owner_seed = lp_seed(11)
+  let owner_pk = lp_pub_hex(owner_seed)
+  let ep = lp_pub_hex(lp_seed(12))
+  let p_gen = lp_person_genesis("alice", owner_seed, "alice-app")
+  let p_gen_h = station_cloud::hash_of_entry(p_gen)
+  let (e_open, b_open) = lp_person_say("alice", owner_seed, p_gen, p_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://still.fail")])),
+    ("rp_id", form::Json::Str("still.fail")),
+    ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+    ("email", form::Json::Str("alice@x")),
+  ], None, "0123456789abcdef0123456789abcdef")
+  let open_h = station_rules_bridge::body_hash(b_open).unwrap_or("")
+  let (e_st, b_st) = lp_person_say("alice", owner_seed, p_gen, e_open, 2L, ws, "station", [("key", form::Json::Str(st_id))], Some(open_h), "fedcba9876543210fedcba9876543210")
+  let gen_ws = match make_signed_genesis(ws, "alice", "alice@x", [st_id], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "ws gen"); return } }
+  let moved_ws = match make_signed_moved(ws, 1L, gen_ws.hash, p_gen_h, owner_seed) { Ok(m) => m; Err(_) => { debug_assert(false, "moved"); return } }
+  let ws_entries = [
+    match form::parse_json(gen_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+    match form::parse_json(moved_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+  ]
+  let said = form::Json::Obj([
+    ("entries", form::Json::Arr(ws_entries)),
+    ("logs", form::Json::Arr([form::Json::Arr([p_gen, e_open, e_st])])),
+    ("bodies", form::Json::Arr([b_open, b_st])),
+  ])
+  let viewer = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws, owner_seed, ep)) }
+  // 1) Inject disk failure on person-chains.json -> pin fails with ZERO dirty residue!
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  let pc_path = station_cloud::person_chains_path("/d")
+  let b_path = station_cloud::bodies_path("/d", ws)
+  fs.fail_suffix = "person-chains.json"
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said, 1700000020.0) {
+    Err((500, _)) => ()
+    _ => debug_assert(false, "expected 500 when person-chains write fails")
+  }
+  debug_assert(store.chain(ws=None) is None, "lock.json must stay unpinned after person-chains failure")
+  debug_assert(!fs.files.contains(pc_path) && store.person_chains.length() == 0, "P1-1: no dirty person-chains after person-chains failure")
+  debug_assert(!fs.files.contains(b_path), "P1-1: no dirty bodies after person-chains failure")
+  // 2) Inject disk failure on bodies.json -> pin fails AND rolls back person-chains.json + memory!
+  fs.fail_suffix = ".bodies.json"
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said, 1700000020.0) {
+    Err((500, _)) => ()
+    Err((st, msg)) => debug_assert(false, "expected 500 when bodies write fails, got " + st.to_string() + ": " + msg)
+    Ok(n) => debug_assert(false, "expected 500 when bodies write fails, got Ok(" + n.to_string() + ")")
+  }
+  debug_assert(store.chain(ws=None) is None, "lock.json must stay unpinned after bodies failure")
+  debug_assert(!fs.files.contains(pc_path) && store.person_chains.length() == 0, "P1-1: person-chains rolled back after bodies failure")
+  debug_assert(!fs.files.contains(b_path), "P1-1: no dirty bodies file after bodies failure")
+  // 3) Inject disk failure on lock.json -> pin fails AND rolls back BOTH person-chains.json AND .bodies.json!
+  fs.fail_suffix = "lock.json"
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said, 1700000020.0) {
+    Err(_) => ()
+    Ok(n) => debug_assert(false, "expected failure when lock.json write fails, got Ok(" + n.to_string() + ")")
+  }
+  debug_assert(store.chain(ws=None) is None, "lock.json stays unpinned after lock.json write failure")
+  debug_assert(!fs.files.contains(pc_path) && store.person_chains.length() == 0, "P1-1: person-chains rolled back after lock.json failure")
+  debug_assert(!fs.files.contains(b_path), "P1-1: bodies file rolled back after lock.json failure")
+  let reopened = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(reopened.chain(ws=None) is None && reopened.person_chains.length() == 0 && reopened.bodies(ws=None).values().length() == 0, "P1-1: restart sees zero dirty residue")
+  // 4) Clear fault -> IN-PROCESS retry on the SAME `store` instance (without reopening) MUST succeed and write bodies to disk!
+  fs.fail_suffix = ""
+  debug_assert(store.bodies(ws=None).values().length() == 0, "R4 P1-1: in-memory LockBodies cache restored on rollback")
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said, 1700000020.0) {
+    Ok(2) => ()
+    Err((_, e)) => debug_assert(false, "in-process retry moved pin should succeed: " + e)
+    _ => debug_assert(false, "expected 2 entries taken")
+  }
+  debug_assert(fs.files.contains(b_path), "R4 P1-1: in-process retry persisted bodies file to disk")
+  debug_assert(gives_device(store, None, 1700000020.0), "pinned moved lock serves bodies")
+  // Restart reload sees the exact same valid pinned state + bodies!
+  let after_restart = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(after_restart.chain(ws=None) is Some(_) && after_restart.bodies(ws=None).values().length() == 2, "R4 P1-1: restart reads identical pinned state and bodies")
+  let _ = fs.files.remove("/d/mesh/lock.json")
+  let _ = after_restart.reload_lock_if_changed(1700000025.0)
+  debug_assert(!gives_device(after_restart, None, 1700000025.0), "P1-3: unpinned/reset station must NOT serve old bodies")
+}
+
+test "P1-2: moved pin exempts essential logs but rejects extraneous logs past 8-chain quota before writing" {
+  let fs = FaultFs::new()
+  let st_id = lp_pub_hex(lp_seed(70))
+  let ws = "ws-p1-2-quota"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_id + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"s1\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  // Fill bob's quota to 8 countable chains.
+  for i in 0..<8 {
+    let g = lp_person_genesis("bob", lp_seed(80 + i), "bob-dev-" + i.to_string())
+    debug_assert(take_person_chain(store, "bob", ws, [g], false, 1700000010.0).is_ok(), "bob chain " + i.to_string())
+  }
+  let owner_seed = lp_seed(71)
+  let owner_pk = lp_pub_hex(owner_seed)
+  let ep = lp_pub_hex(lp_seed(72))
+  let p_gen = lp_person_genesis("alice", owner_seed, "alice-app")
+  let p_gen_h = station_cloud::hash_of_entry(p_gen)
+  let (e_open, b_open) = lp_person_say("alice", owner_seed, p_gen, p_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://still.fail")])),
+    ("rp_id", form::Json::Str("still.fail")),
+    ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+    ("email", form::Json::Str("alice@x")),
+  ], None, "1123456789abcdef0123456789abcdef")
+  let open_h = station_rules_bridge::body_hash(b_open).unwrap_or("")
+  let (e_st, b_st) = lp_person_say("alice", owner_seed, p_gen, e_open, 2L, ws, "station", [("key", form::Json::Str(st_id))], Some(open_h), "22dcba9876543210fedcba9876543210")
+  let gen_ws = match make_signed_genesis(ws, "alice", "alice@x", [st_id], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "ws gen"); return } }
+  let moved_ws = match make_signed_moved(ws, 1L, gen_ws.hash, p_gen_h, owner_seed) { Ok(m) => m; Err(_) => { debug_assert(false, "moved"); return } }
+  let ws_entries = [
+    match form::parse_json(gen_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+    match form::parse_json(moved_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+  ]
+  // Bundle an extraneous 9th chain for bob alongside alice's essential root log.
+  let bob_extra = lp_person_genesis("bob", lp_seed(95), "bob-extra-9")
+  let said_extra = form::Json::Obj([
+    ("entries", form::Json::Arr(ws_entries)),
+    ("logs", form::Json::Arr([form::Json::Arr([p_gen, e_open, e_st]), form::Json::Arr([bob_extra])])),
+    ("bodies", form::Json::Arr([b_open, b_st])),
+  ])
+  let viewer = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws, owner_seed, ep)) }
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said_extra, 1700000020.0) {
+    Err((409, msg)) => debug_assert(msg == PERSON_FULL, "P1-2: extraneous log past quota must fail with PERSON_FULL: " + msg)
+    _ => debug_assert(false, "P1-2: moved pin with extraneous over-quota log must be rejected")
+  }
+  debug_assert(store.chain(ws=None) is None && store.person_chains.length() == 8, "P1-2: rejected moved pin wrote nothing")
+}
+
+test "P1-6: personal chain quota enforces 8 chains per person and person-resets grants +1 room" {
+  let fs = FaultFs::new()
+  let st_id = lp_pub_hex(lp_seed(20))
+  let ws = "ws-p1-6"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_id + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"s1\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  for i in 0..<8 {
+    let g = lp_person_genesis("alice", lp_seed(30 + i), "dev-" + i.to_string())
+    match take_person_chain(store, "alice", ws, [g], false, 1700000030.0) {
+      Ok(_) => ()
+      Err((_, e)) => debug_assert(false, "chain " + i.to_string() + " should succeed: " + e)
+    }
+  }
+  // 9th chain MUST be refused with 409 PERSON_FULL.
+  let g9 = lp_person_genesis("alice", lp_seed(40), "dev-9")
+  match take_person_chain(store, "alice", ws, [g9], false, 1700000031.0) {
+    Err((409, msg)) => debug_assert(msg == PERSON_FULL, "expected PERSON_FULL: " + msg)
+    _ => debug_assert(false, "9th personal chain must be rejected at quota 8")
+  }
+  // Grant +1 room via person-resets.json (as `lock reset --person alice` writes it).
+  fs.files.set(station_cloud::person_resets_path("/d"), "{\"asks\":[{\"sub\":\"alice\",\"id\":\"req-1\"}]}")
+  match take_person_chain(store, "alice", ws, [g9], false, 1700000032.0) {
+    Ok(_) => ()
+    Err((_, e)) => debug_assert(false, "9th chain must succeed after room grant: " + e)
+  }
+  // 10th chain is rejected again once the granted room is spent.
+  let g10 = lp_person_genesis("alice", lp_seed(41), "dev-10")
+  match take_person_chain(store, "alice", ws, [g10], false, 1700000033.0) {
+    Err((409, msg)) => debug_assert(msg == PERSON_FULL, "expected PERSON_FULL on 10th: " + msg)
+    _ => debug_assert(false, "10th personal chain must be rejected after room spent")
+  }
+}
+
+test "P1-5: offline peer sync arms exponential backoff retry and catches up on reconnect" {
+  let fs = FaultFs::new()
+  let st_a = lp_pub_hex(lp_seed(50))
+  let st_b = lp_pub_hex(lp_seed(51))
+  let ws = "ws-p1-5"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  let owner_seed = lp_seed(52)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let gen_f = match form::parse_json(gen.raw_json) { Ok(j) => j; Err(_) => form::Json::Null }
+  let _ = store.keep_lock([gen_f], Some(1700000010.0), ws=None, fork=false)
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(), front: None, forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(), client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: lp_seed(50), id: st_a }),
+    version: "0.1.9300", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L, queued: [], next: 0L, last: "",
+    said: [], watchers: [], roster_latches: [], said_watchers: [], synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(), lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(), tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  let fp = lock_kept_fingerprint(store, None).unwrap_or("")
+  let key = lock_sync_key(ws, st_b)
+  // Simulate failed lock.kept (peer offline) -> arms retry with 5000ms backoff.
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(1L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: fp, phase: LockSyncPhase::Kept })
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 1L, result: Err("peer offline"), unreached: true })
+  plane.drain_lock_sync_replies(1000L, 1700000010L)
+  debug_assert(!plane.lock_sync.inflight.contains(key), "inflight cleared on failure")
+  match plane.lock_sync.retries.get(key) {
+    Some((wait, due)) => debug_assert(wait == LOCK_SYNC_RETRY_MS && due == 6000L, "backoff 5000ms armed")
+    None => debug_assert(false, "retry must be armed after offline failure")
+  }
+  // Simulate peer reconnecting and answering lock.kept with matching hashes -> clears retry and marks level!
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(2L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: fp, phase: LockSyncPhase::Kept })
+  let kept_ok = base_codec::json_obj([
+    ("seq", base_codec::json_int(0)),
+    ("hash", base_codec::json_str(gen.hash)),
+    ("genesis", base_codec::json_str(gen.hash)),
+    ("hashes", base_codec::json_arr([base_codec::json_str(gen.hash)])),
+  ])
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 2L, result: Ok(PeerAnswer::of(kept_ok, None)), unreached: false })
+  plane.drain_lock_sync_replies(7000L, 1700000016L)
+  debug_assert(!plane.lock_sync.retries.contains(key), "retry cleared on catch-up")
+  debug_assert(plane.lock_sync.level.get(key) == Some(fp), "level recorded after catch-up")
+}
+
+test "P2-1 & P2-2: authenticated device id binding, floor cache hash key, and person builds" {
+  let fs = FaultFs::new()
+  let ws = "ws-p2"
+  let owner_seed = lp_seed(60)
+  let owner_pk = lp_pub_hex(owner_seed)
+  let ep = lp_pub_hex(lp_seed(61))
+  let forged_base = lp_pub_hex(lp_seed(62))
+  let bad_sig = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  let v_forged = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(forged_base), lock_proof: Some(bad_sig) }
+  debug_assert(authenticated_device_id(v_forged) == ep, "P2-2: unverified lock_base must fall back to viewer.device")
+  let v_valid = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws, owner_seed, ep)) }
+  debug_assert(authenticated_device_id(v_valid) == owner_pk, "P2-2: verified lock_base is used")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  let p_gen = lp_person_genesis("alice", owner_seed, "alice-app")
+  let _ = take_person_chain(store, "alice", ws, [p_gen], false, 1700000040.0)
+  let builds = DeviceBuilds::new()
+  builds.saw(store, owner_pk, Some(9250L), 1700000040L)
+  let pb = builds.of_person_devices(store, "alice", 1700000040.0)
+  debug_assert(form::json_stringify(pb).contains("9250"), "P2-2: person builds includes device build")
+  // P2-1: moved_floor_cache_key changes when tail entry hash changes at the same chain length.
+  let k1 = moved_floor_cache_key(store, None, "head-a")
+  let p_gen2 = lp_person_genesis("alice", lp_seed(63), "alice-fork")
+  store.set_person_chains([(station_cloud::hash_of_entry(p_gen), [p_gen2])])
+  let k2 = moved_floor_cache_key(store, None, "head-a")
+  debug_assert(k1 != k2, "P2-1: floor cache key must change when entry hash changes at same length")
+  // P2-1 (R3): legacy endpoint-admitted device records under admitted `lock_id` (`serve.ts:760`), not `viewer.device`.
+  let legacy_lock_id = lp_pub_hex(lp_seed(64))
+  let v_legacy = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: None, lock_proof: None }
+  debug_assert(authenticated_device_id(v_legacy, lock_id=Some(legacy_lock_id)) == legacy_lock_id, "P2-1 R3: admitted lock_id takes precedence over viewer.device")
+}
+
+test "P1-3, P1-4, P1-5, P2-2: offerOff, Get persist-failure retry, 160-peer zero-deadlock burst, and idle tick skip" {
+  let fs = FaultFs::new()
+  let st_a = lp_pub_hex(lp_seed(100))
+  let st_b = lp_pub_hex(lp_seed(101))
+  let ws = "ws-r3-sync"
+  // 1) P1-4: Get branch keep_lock failure MUST NOT call lock_sync_done; retry succeeds when disk recovers.
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  store.peers_current = true
+  let owner_seed = lp_seed(102)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let gen_f = match form::parse_json(gen.raw_json) { Ok(j) => j; Err(_) => form::Json::Null }
+  let _ = store.keep_lock([gen_f], Some(1700000010.0), ws=None, fork=false)
+  let st_c = lp_pub_hex(lp_seed(103))
+  let e1 = match make_signed_station_add(ws, 1L, gen.hash, st_c, "gamma", owner_seed) { Ok(p) => p; Err(_) => { debug_assert(false, "e1"); return } }
+  let e1_h = e1.hash
+  let e1_b = match base_codec::json_parse(e1.raw_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(), front: None, forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(), client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: lp_seed(100), id: st_a }),
+    version: "0.1.9300", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L, queued: [], next: 0L, last: "",
+    said: [], watchers: [], roster_latches: [], said_watchers: [], synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(), lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(), tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  let fp0 = lock_kept_fingerprint(store, None).unwrap_or("")
+  let key = lock_sync_key(ws, st_b)
+  // Inject disk failure on lock.json when Get reply arrives -> MUST arm retry and NOT set level!
+  fs.fail_suffix = "lock.json"
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(10L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: fp0, phase: LockSyncPhase::Get })
+  let get_ans = base_codec::json_obj([("entries", base_codec::json_arr([e1_b]))])
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 10L, result: Ok(PeerAnswer::of(get_ans, None)), unreached: false })
+  plane.drain_lock_sync_replies(2000L, 1700000020L)
+  debug_assert(plane.lock_sync.level.get(key) is None, "P1-4: level must NOT be set when keep_lock fails")
+  debug_assert(plane.lock_sync.retries.contains(key), "P1-4: retry must be armed when keep_lock fails")
+  // Clear disk fault -> retry Get succeeds, persists seq=1, clears retry, records level!
+  fs.fail_suffix = ""
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(11L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: fp0, phase: LockSyncPhase::Get })
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 11L, result: Ok(PeerAnswer::of(get_ans, None)), unreached: false })
+  plane.drain_lock_sync_replies(8000L, 1700000026L)
+  // lock_sync_done cleared the prior retry and recorded fp0; then mark_lock_sync_dirty triggered
+  // a fresh sync for the new seq=1 state (resetting backoff to 5000ms rather than doubling to 10000ms).
+  debug_assert(plane.lock_sync.level.get(key) == Some(fp0), "P1-4: level recorded after keep_lock succeeds")
+  match plane.lock_sync.retries.get(key) {
+    Some((wait, _)) => debug_assert(wait == LOCK_SYNC_RETRY_MS, "P1-4: prior retry cleared before new seq=1 sync")
+    None => ()
+  }
+  match store.chain(ws=None) {
+    Some(kl) => match kl.state { Some(s) => debug_assert(s.seq == 1.0, "P1-4: missing entry persisted at seq=1"); None => debug_assert(false, "state") }
+    None => debug_assert(false, "chain")
+  }
+  // 2) P1-3: accept signed disable -> store.chain is None, store.lock_off is Some -> sync_locks_look dispatches OffKept!
+  let dis_raw = match sign_lock_entry_json(ws, 2L, Some(e1_h), "disable", "{}", owner_seed) { Ok((_, r)) => r; Err(_) => "{}" }
+  let dis_f = match form::parse_json(dis_raw) { Ok(j) => j; Err(_) => form::Json::Null }
+  let _ = store.keep_lock([dis_f], Some(1700000030.0), ws=None, fork=false)
+  debug_assert(store.chain(ws=None) is None, "P1-3: chain is None after disable")
+  let off = match store.lock_off(ws=None) { Some(o) => o; None => { debug_assert(false, "P1-3: lock_off must be present after disable"); return } }
+  let off_fp = lock_off_fingerprint(off).unwrap_or("")
+  let named = stations_of_off(off)
+  debug_assert(named.contains(st_a) && named.contains(st_b), "P1-3: stations_of_off names pre-disable stations")
+  // Endpoint is -1L (offline), so sync_locks_look attempts OffKept and arms retry synchronously (zero channel push).
+  plane.mark_lock_sync_dirty()
+  plane.sync_locks_tick(9000L, 1700000031L)
+  debug_assert(plane.lock_sync.retries.contains(key), "P1-3: offerOff attempted for disabled lock and armed retry when offline")
+  debug_assert(!plane.lock_sync.dirty, "P2-2: dirty cleared after scan")
+  // P2-2: idle tick before retry due does not re-scan.
+  debug_assert(!plane.has_due_lock_sync_retry(9500L), "P2-2: retry not yet due at 9500ms")
+  plane.sync_locks_tick(9500L, 1700000031L)
+  // Simulate peer answering OffKept with still-active genesis+e1 -> station issues OffOffer (fails synchronously -> retry armed, never deadlocks).
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(12L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffKept })
+  let peer_active_kept = base_codec::json_obj([
+    ("seq", base_codec::json_int(1)),
+    ("hash", base_codec::json_str(e1_h)),
+    ("genesis", base_codec::json_str(gen.hash)),
+    ("hashes", base_codec::json_arr([base_codec::json_str(gen.hash), base_codec::json_str(e1_h)])),
+  ])
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 12L, result: Ok(PeerAnswer::of(peer_active_kept, None)), unreached: false })
+  plane.drain_lock_sync_replies(15000L, 1700000037L)
+  debug_assert(plane.lock_sync.retries.contains(key), "P1-3: OffKept transitioned to OffOffer and handled offline refusal cleanly")
+  // 3) P1-5: 160 peers burst (> 128 channel capacity) with unavailable transport MUST NOT deadlock!
+  let burst_fs = FaultFs::new()
+  let burst_st = lp_pub_hex(lp_seed(150))
+  let sb = StringBuilder::new()
+  let burst_ids : Array[String] = [burst_st]
+  sb.write_string("{\"origin\":\"http://127.0.0.1\",\"station\":\"")
+  sb.write_string(burst_st)
+  sb.write_string("\",\"workspace\":\"ws-burst\",\"workspace_name\":\"B\",\"name\":\"b0\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[")
+  for i in 0..<160 {
+    if i > 0 { sb.write_string(",") }
+    let pid = lp_pub_hex(lp_seed(200 + i))
+    burst_ids.push(pid)
+    sb.write_string("{\"id\":\"")
+    sb.write_string(pid)
+    sb.write_string("\",\"name\":\"p")
+    sb.write_string(i.to_string())
+    sb.write_string("\",\"ips\":[]}")
+  }
+  sb.write_string("],\"revocations\":[]}")
+  burst_fs.files.set("/b/mesh/cloud.json", sb.to_string())
+  let bstore = station_cloud::CloudStore::open("/b", burst_fs.as_fs())
+  bstore.peers_current = true
+  let bgen = match make_signed_genesis("ws-burst", "alice", "alice@x", burst_ids, lp_seed(151)) { Ok(g) => g; Err(_) => { debug_assert(false, "bgen"); return } }
+  let bgen_f = match form::parse_json(bgen.raw_json) { Ok(j) => j; Err(_) => form::Json::Null }
+  let _ = bstore.keep_lock([bgen_f], Some(1700000010.0), ws=None, fork=false)
+  let bplane = Plane::{
+    hub: HubRuntime::new("", "", "", bstore.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(), front: None, forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(), client: station_cloud::PresenceClient::new(bstore, station_cloud::StationKey::{ seed: lp_seed(150), id: burst_st }),
+    version: "0.1.9300", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L, queued: [], next: 0L, last: "",
+    said: [], watchers: [], roster_latches: [], said_watchers: [], synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(), lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(), tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  // Must return immediately without blocking on 128-slot replies channel!
+  bplane.sync_locks_look(1000L, 1700000010L)
+  debug_assert(bplane.lock_sync.retries.length() == 160, "P1-5: all 160 synchronous transport failures handled directly without channel deadlock")
+  match bplane.lock_sync.replies.recv_timeout(0L) {
+    Ok(None) | Err(_) => ()
+    Ok(Some(_)) => debug_assert(false, "P1-5: synchronous failures must not enqueue into replies channel")
+  }
+}
+
+test "P1-1: moved pin rejects brought log beaten by longer local person-chain fork before any disk write" {
+  let fs = FaultFs::new()
+  let st_id = lp_pub_hex(lp_seed(170))
+  let ws = "ws-p1-1-fork"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_id + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"s1\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let owner_seed = lp_seed(171)
+  let owner_pk = lp_pub_hex(owner_seed)
+  let ep = lp_pub_hex(lp_seed(172))
+  let p_gen = lp_person_genesis("alice", owner_seed, "alice-app")
+  let p_gen_h = station_cloud::hash_of_entry(p_gen)
+  // Longer local branch (seq 1..3) on another workspace tag beats the shorter brought branch (seq 1..2).
+  let (l1, _) = lp_person_say("alice", owner_seed, p_gen, p_gen, 1L, "ws-other", "open", [("email", form::Json::Str("alice@x"))], None, "aa000000000000000000000000000001")
+  let (l2, _) = lp_person_say("alice", owner_seed, p_gen, l1, 2L, "ws-other", "open", [("email", form::Json::Str("alice@x"))], None, "aa000000000000000000000000000002")
+  let (l3, _) = lp_person_say("alice", owner_seed, p_gen, l2, 3L, "ws-other", "open", [("email", form::Json::Str("alice@x"))], None, "aa000000000000000000000000000003")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(take_person_chain(store, "alice", "ws-other", [p_gen, l1, l2, l3], true, 1700000010.0).is_ok(), "seed longer local branch")
+  let (e_open, b_open) = lp_person_say("alice", owner_seed, p_gen, p_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://still.fail")])),
+    ("rp_id", form::Json::Str("still.fail")),
+    ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+    ("email", form::Json::Str("alice@x")),
+  ], None, "bb000000000000000000000000000001")
+  let open_h = station_rules_bridge::body_hash(b_open).unwrap_or("")
+  let (e_st, b_st) = lp_person_say("alice", owner_seed, p_gen, e_open, 2L, ws, "station", [("key", form::Json::Str(st_id))], Some(open_h), "bb000000000000000000000000000002")
+  let gen_ws = match make_signed_genesis(ws, "alice", "alice@x", [st_id], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "ws gen"); return } }
+  let moved_ws = match make_signed_moved(ws, 1L, gen_ws.hash, p_gen_h, owner_seed) { Ok(m) => m; Err(_) => { debug_assert(false, "moved"); return } }
+  let ws_entries = [
+    match form::parse_json(gen_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+    match form::parse_json(moved_ws.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+  ]
+  let said = form::Json::Obj([
+    ("entries", form::Json::Arr(ws_entries)),
+    ("logs", form::Json::Arr([form::Json::Arr([p_gen, e_open, e_st])])),
+    ("bodies", form::Json::Arr([b_open, b_st])),
+  ])
+  let viewer = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws, owner_seed, ep)) }
+  let pc_before = fs.files.get(station_cloud::person_chains_path("/d")).unwrap_or("")
+  match pin_moved_lock_in_store(store, st_id, viewer, None, ws_entries, said, 1700000020.0) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "P1-1: brought log beaten by longer local fork must be rejected")
+  }
+  debug_assert(store.chain(ws=None) is None, "P1-1: lock.json stays unpinned on fork-choice refusal")
+  debug_assert(!fs.files.contains(station_cloud::bodies_path("/d", ws)), "P1-1: bodies file untouched on fork-choice refusal")
+  debug_assert(fs.files.get(station_cloud::person_chains_path("/d")).unwrap_or("") == pc_before, "P1-1: person-chains.json untouched on fork-choice refusal")
+}
+
+test "R4 P1-2, P1-3, P2-1: joined lock_off full Plane admission (check+answer_head), OffGet I/O retry, and stale retry pruning" {
+  let fs = FaultFs::new()
+  let st_a = lp_pub_hex(lp_seed(180))
+  let st_b = lp_pub_hex(lp_seed(181))
+  let ws_home = "ws-r4-home"
+  let ws_joined = "ws-r4-joined"
+  fs.files.set(
+    "/d/mesh/cloud.json",
+    "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws_home + "\",\"workspace_name\":\"H\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[],\"joined\":[{\"workspace\":\"" + ws_joined + "\",\"workspace_name\":\"J\",\"name\":\"alpha\",\"locked\":true,\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}]}",
+  )
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  store.peers_current = true
+  let owner_seed = lp_seed(182)
+  let gen = match make_signed_genesis(ws_joined, "alice", "alice@x", [st_a, st_b], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let gen_f = match form::parse_json(gen.raw_json) { Ok(j) => j; Err(_) => form::Json::Null }
+  let dis_raw = match sign_lock_entry_json(ws_joined, 1L, Some(gen.hash), "disable", "{}", owner_seed) { Ok((_, r)) => r; Err(_) => "{}" }
+  let dis_f = match form::parse_json(dis_raw) { Ok(j) => j; Err(_) => form::Json::Null }
+  debug_assert(store.keep_lock([gen_f], Some(1700000010.0), ws=Some(ws_joined), fork=false).is_ok(), "pin joined")
+  debug_assert(store.keep_lock([dis_f], Some(1700000011.0), ws=Some(ws_joined), fork=false).is_ok(), "disable joined")
+  debug_assert(store.chain(ws=Some(ws_joined)) is None && store.lock_off(ws=Some(ws_joined)) is Some(_), "joined is lock_off")
+  // P1-2: ordinary `eligible` rejects joined lock_off (locked=true, chain=None), while `peer_exchange_eligible(..., true)` admits it!
+  debug_assert(eligible(store, ws_joined, st_b, 1700000015L) is None, "ordinary eligible rejects joined lock_off")
+  debug_assert(peer_exchange_eligible(store, st_a, ws_joined, st_b, 1700000015L, true) is Some(_), "R4 P1-2: shared admission admits joined lock_off")
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(), front: None, forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(), client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: lp_seed(180), id: st_a }),
+    version: "0.1.9300", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L, queued: [], next: 0L, last: "",
+    said: [], watchers: [], roster_latches: [], said_watchers: [], synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(), lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(), tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  let off = match store.lock_off(ws=Some(ws_joined)) { Some(o) => o; None => { debug_assert(false, "off"); return } }
+  let off_fp = lock_off_fingerprint(off).unwrap_or("")
+  let key = lock_sync_key(ws_joined, st_b)
+  // Simulate an active in-flight OffKept exchange: peer_exchanges_check MUST NOT cancel it, and answer_head MUST deliver it!
+  let reply_to = Reply::{ queue: plane.lock_sync.replies, token: 42L, wake: 0L }
+  let q = exchange_for(st_b, ws_joined, Bytes::new(0), None, None, Some(reply_to), 1L, Read, 100000L)
+  q.allow_lock_off = true
+  plane.net.active.set(99L, q)
+  plane.peer_exchanges_check(1700000015L)
+  debug_assert(!host_runtime::cancelled(q.cancel) && plane.net.active.contains(99L), "R4 P1-2: peer_exchanges_check keeps allow_lock_off exchange alive")
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(42L, LockSyncPending::{ ws: ws_joined, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffKept })
+  let kept_head = base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("result", base_codec::json_obj([
+      ("seq", base_codec::json_int(0)),
+      ("hash", base_codec::json_str(gen.hash)),
+      ("genesis", base_codec::json_str(gen.hash)),
+      ("hashes", base_codec::json_arr([base_codec::json_str(gen.hash)])),
+    ])),
+  ])
+  plane.answer_head(q, kept_head, 1700000015L)
+  plane.drain_lock_sync_replies(3000L, 1700000015L)
+  // OffKept delivered via answer_head -> detected peer lacks disable -> transitioned to OffOffer (failed offline -> retry armed).
+  debug_assert(plane.lock_sync.retries.contains(key), "R4 P1-2: answer_head delivered OffKept and triggered OffOffer")
+  // R4 P1-3: OffGet with reviving entries + disk I/O failure MUST arm retry and NOT call lock_sync_done!
+  let st_c = lp_pub_hex(lp_seed(183))
+  let st_d = lp_pub_hex(lp_seed(184))
+  let r1 = match make_signed_station_add(ws_joined, 1L, gen.hash, st_c, "c", owner_seed) { Ok(e) => e; Err(_) => { debug_assert(false, "r1"); return } }
+  let r2 = match make_signed_station_add(ws_joined, 2L, r1.hash, st_d, "d", owner_seed) { Ok(e) => e; Err(_) => { debug_assert(false, "r2"); return } }
+  let r1_b = match base_codec::json_parse(r1.raw_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let r2_b = match base_codec::json_parse(r2.raw_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let off_get_ans = base_codec::json_obj([("entries", base_codec::json_arr([r1_b, r2_b]))])
+  fs.fail_suffix = ".off"
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(43L, LockSyncPending::{ ws: ws_joined, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffGet })
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 43L, result: Ok(PeerAnswer::of(off_get_ans, None)), unreached: false })
+  plane.drain_lock_sync_replies(10000L, 1700000022L)
+  debug_assert(plane.lock_sync.level.get(key) is None, "R4 P1-3: OffGet I/O failure must NOT mark lock_sync_done")
+  debug_assert(plane.lock_sync.retries.contains(key), "R4 P1-3: OffGet I/O failure keeps retry armed")
+  // Clear disk fault -> OffGet retry persists aside cleanly and marks level!
+  fs.fail_suffix = ""
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(44L, LockSyncPending::{ ws: ws_joined, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffGet })
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 44L, result: Ok(PeerAnswer::of(off_get_ans, None)), unreached: false })
+  plane.drain_lock_sync_replies(25000L, 1700000037L)
+  debug_assert(plane.lock_sync.level.get(key) == Some(off_fp) && !plane.lock_sync.retries.contains(key), "R4 P1-3: OffGet retry succeeds after disk recovery")
+  // R4 P2-1: stale retry for departed peer is pruned by sync_locks_look!
+  let stale_key = lock_sync_key(ws_joined, lp_pub_hex(lp_seed(199)))
+  plane.lock_sync.retries.set(stale_key, (5000L, 1L))
+  plane.mark_lock_sync_dirty()
+  plane.sync_locks_look(30000L, 1700000042L)
+  debug_assert(!plane.lock_sync.retries.contains(stale_key), "R4 P2-1: departed peer retry pruned")
+  // R5 P2-1: inbound accepted gate allows peer sharing only a disabled joined workspace, rejects unknown peer.
+  debug_assert(peer_has_off_eligible(store, st_a, st_b), "R5 P2-1: accepted gate allows joined lock_off peer")
+  debug_assert(!peer_has_off_eligible(store, st_a, lp_pub_hex(lp_seed(198))), "R5 P2-1: accepted gate rejects unknown peer")
+  // R5 P1-2: read_off I/O failure during OffGet MUST arm retry and NOT call lock_sync_done!
+  let _ = plane.lock_sync.level.remove(key)
+  let _ = plane.lock_sync.retries.remove(key)
+  fs.fail_read_suffix = ".off"
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(45L, LockSyncPending::{ ws: ws_joined, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffGet })
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 45L, result: Ok(PeerAnswer::of(off_get_ans, None)), unreached: false })
+  plane.drain_lock_sync_replies(40000L, 1700000052L)
+  debug_assert(plane.lock_sync.level.get(key) is None && plane.lock_sync.retries.contains(key), "R5 P1-2: OffGet read_off I/O failure arms retry")
+  fs.fail_read_suffix = ""
+}
+
+test "R5 P1-1 & P1-3: disable writes .off before removing lock.json, and moved-pin read failure preserves existing files" {
+  let fs = FaultFs::new()
+  let st_a = lp_pub_hex(lp_seed(210))
+  let ws = "ws-r5-disable"
+  fs.files.set("/d/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/d", fs.as_fs())
+  let owner_seed = lp_seed(211)
+  let owner_pk = lp_pub_hex(owner_seed)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let gen_f = match form::parse_json(gen.raw_json) { Ok(j) => j; Err(_) => form::Json::Null }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner_seed) { Ok((_, r)) => r; Err(_) => "{}" }
+  let dis_f = match form::parse_json(dis_raw) { Ok(j) => j; Err(_) => form::Json::Null }
+  debug_assert(store.keep_lock([gen_f], Some(1700000010.0), ws=None, fork=false).is_ok(), "pin active lock")
+  // 1) Inject .off write failure -> disable fails, lock.json untouched, both memory and reopen keep active lock!
+  fs.fail_suffix = ".off"
+  debug_assert(store.keep_lock([dis_f], Some(1700000011.0), ws=None, fork=false).is_err(), "R5 P1-1: disable fails when .off write fails")
+  fs.fail_suffix = ""
+  debug_assert(store.chain(ws=None) is Some(_), "R5 P1-1: memory keeps active lock after .off write failure")
+  let reopen1 = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(reopen1.chain(ws=None) is Some(_), "R5 P1-1: restart recovers active lock after .off write failure")
+  // 2) Inject lock.json remove failure -> .off written first, both memory and restart see disabled + lock_off (never both None)!
+  fs.fail_remove_suffix = "lock.json"
+  debug_assert(reopen1.keep_lock([dis_f], Some(1700000012.0), ws=None, fork=false).is_ok(), "R5 P1-1: disable committed by .off even when lock.json removal fails")
+  fs.fail_remove_suffix = ""
+  debug_assert(reopen1.chain(ws=None) is None && reopen1.lock_off(ws=None) is Some(_), "R5 P1-1: memory is disabled with lock_off")
+  let reopen2 = station_cloud::CloudStore::open("/d", fs.as_fs())
+  debug_assert(reopen2.chain(ws=None) is None && reopen2.lock_off(ws=None) is Some(_), "R5 P1-1: restart recovers disabled state with lock_off even if lock.json remove failed")
+  // 3) R5 P1-3: moved-pin snapshot read failure aborts immediately without deleting existing person-chains.json!
+  let fs2 = FaultFs::new()
+  let ws2 = "ws-r5-read"
+  fs2.files.set("/m/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws2 + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store2 = station_cloud::CloudStore::open("/m", fs2.as_fs())
+  let ep = lp_pub_hex(lp_seed(212))
+  let p_gen = lp_person_genesis("alice", owner_seed, "alice-app")
+  let p_gen_h = station_cloud::hash_of_entry(p_gen)
+  let (e_open, b_open) = lp_person_say("alice", owner_seed, p_gen, p_gen, 1L, ws2, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://still.fail")])),
+    ("rp_id", form::Json::Str("still.fail")),
+    ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])),
+    ("email", form::Json::Str("alice@x")),
+  ], None, "cc000000000000000000000000000001")
+  let open_h = station_rules_bridge::body_hash(b_open).unwrap_or("")
+  let (e_st, b_st) = lp_person_say("alice", owner_seed, p_gen, e_open, 2L, ws2, "station", [("key", form::Json::Str(st_a))], Some(open_h), "cc000000000000000000000000000002")
+  let gen2 = match make_signed_genesis(ws2, "alice", "alice@x", [st_a], owner_seed) { Ok(g) => g; Err(_) => { debug_assert(false, "gen2"); return } }
+  let moved2 = match make_signed_moved(ws2, 1L, gen2.hash, p_gen_h, owner_seed) { Ok(m) => m; Err(_) => { debug_assert(false, "moved2"); return } }
+  let ws2_entries = [
+    match form::parse_json(gen2.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+    match form::parse_json(moved2.raw_json) { Ok(j) => j; Err(_) => form::Json::Null },
+  ]
+  let said2 = form::Json::Obj([("entries", form::Json::Arr(ws2_entries)), ("logs", form::Json::Arr([form::Json::Arr([p_gen, e_open, e_st])])), ("bodies", form::Json::Arr([b_open, b_st]))])
+  let viewer2 = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws2, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws2, owner_seed, ep)) }
+  let pc_path2 = station_cloud::person_chains_path("/m")
+  fs2.files.set(pc_path2, "{\"existing\":true}")
+  fs2.fail_read_suffix = "person-chains.json"
+  match pin_moved_lock_in_store(store2, st_a, viewer2, None, ws2_entries, said2, 1700000020.0) {
+    Err((500, _)) => ()
+    _ => debug_assert(false, "R5 P1-3: snapshot read error must abort moved pin with 500")
+  }
+  fs2.fail_read_suffix = ""
+  debug_assert(fs2.files.get(pc_path2) == Some("{\"existing\":true}"), "R5 P1-3: existing person-chains.json preserved on snapshot read error")
+  debug_assert(store2.chain(ws=None) is None, "R5 P1-3: lock.json stays unpinned on snapshot read error")
+}

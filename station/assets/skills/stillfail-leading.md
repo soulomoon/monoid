@@ -1,6 +1,6 @@
 ---
 name: stillfail-leading
-description: Lead other chats or subagents toward one goal (chat_create for me, a domain split among chats): keep a goal ledger, set what counts as done before handing work out, check their claims before passing them on, report by the goal. Read it before you hand out such work and before you tell people what came back.
+description: "Lead other chats or subagents toward one goal (chat_create for me, a domain split among chats): keep a goal ledger, set what counts as done before handing work out, check their claims before passing them on, report by the goal. Read it before you hand out such work and before you tell people what came back."
 ---
 
 # Leading chats and subagents

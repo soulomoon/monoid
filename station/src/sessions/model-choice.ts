@@ -3,7 +3,8 @@
 // workspace. Not its opener's: the opener can run on another station or a model no profile runs here. The most
 // used one has to lead clearly, used at least twice as often as any other; when another is close to it (or none was
 // used, and the profiles lead with more than one), nobody guesses: the agent is told them, to ask (the user's rule: 差距不大就要问).
-import { type Runtime, type Profile, sameModel } from "./config.ts";
+import { type Runtime, type Profile } from "./config.ts";
+import { modelKey } from "../read/usage.ts";
 
 /// What is counted: the starter's chats over this long.
 export const USED_WITHIN_MS = 30 * 86_400_000;
@@ -15,25 +16,34 @@ export type Used = { runtime: string; model: string | null; n: number };
 
 export type Choice = { pick: Candidate } | { ask: { candidate: Candidate; n: number }[] };
 
+const candidateKey = (runtime: string, model: string | null): string =>
+  model === null ? `${runtime}\0` : `${runtime}\0\x01${modelKey(model)}`;
+
 /// The models the profiles run, each once (in their order), of `runtime` when given; with `leads`, only the one each
 /// runs first (the model it names, else the first it runs: what a chat on it runs unless told otherwise).
 export function candidates(profiles: Profile[], runtime: Runtime | null, leads = false): Candidate[] {
   const out: Candidate[] = [];
-  const has = (c: Candidate) => out.some((o) => o.runtime === c.runtime && (o.model === null || c.model === null ? o.model === c.model : sameModel(o.model, c.model)));
+  const seen = new Set<string>();
   for (const p of profiles) {
     const runs = leads ? [p.model ?? p.models[0]].filter((m) => m !== undefined) : p.models;
     for (const r of p.runtimes) {
       if (runtime !== null && r !== runtime) continue;
-      for (const c of runs.length > 0 ? runs.map((m): Candidate => ({ runtime: r, model: m })) : [{ runtime: r, model: null }]) if (!has(c)) out.push(c);
+      if (runs.length > 0) {
+        for (const m of runs) {
+          const key = candidateKey(r, m);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ runtime: r, model: m });
+        }
+      } else {
+        const key = candidateKey(r, null);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ runtime: r, model: null });
+      }
     }
   }
   return out;
-}
-
-/// The candidate a chat that ran (runtime, model) counts for: the one with its model, else its runtime's default.
-function counted(cands: Candidate[], u: Used): number {
-  const named = u.model === null ? -1 : cands.findIndex((c) => c.runtime === u.runtime && c.model !== null && sameModel(c.model, u.model!));
-  return named >= 0 ? named : cands.findIndex((c) => c.runtime === u.runtime && c.model === null);
 }
 
 /// The one to run: used at least twice as often as any other. Else those to ask about: the most used and those close to
@@ -41,9 +51,23 @@ function counted(cands: Candidate[], u: Used): number {
 /// profile runs many models): the one, else all of them asked about.
 export function choose(cands: Candidate[], used: Used[], leads: Candidate[] = cands): Choice {
   if (cands.length === 1) return { pick: cands[0]! };
+  const namedIndex = new Map<string, number>();
+  const defaultIndex = new Map<string, number>();
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i]!;
+    if (c.model === null) {
+      if (!defaultIndex.has(c.runtime)) defaultIndex.set(c.runtime, i);
+    } else {
+      const k = candidateKey(c.runtime, c.model);
+      if (!namedIndex.has(k)) namedIndex.set(k, i);
+    }
+  }
   const n = cands.map(() => 0);
   for (const u of used) {
-    const i = counted(cands, u);
+    const i =
+      (u.model !== null ? namedIndex.get(candidateKey(u.runtime, u.model)) : undefined) ??
+      defaultIndex.get(u.runtime) ??
+      -1;
     if (i >= 0) n[i]! += u.n;
   }
   const most = Math.max(0, ...n);
@@ -64,7 +88,13 @@ export const FEW_MOST = 12;
 /// 「能出来，但模型太多了」).
 export function few<C extends { runtime: string; model: string | null }>(all: C[], used: Used[], named: { runtime: string; model: string | null }[]): C[] {
   if (all.length <= FEW_MOST) return all;
-  const at = (c: { runtime: string; model: string | null }) => all.findIndex((o) => o.runtime === c.runtime && (o.model === null || c.model === null ? o.model === c.model : sameModel(o.model, c.model)));
+  const index = new Map<string, number>();
+  for (let i = 0; i < all.length; i++) {
+    const o = all[i]!;
+    const k = candidateKey(o.runtime, o.model);
+    if (!index.has(k)) index.set(k, i);
+  }
+  const at = (c: { runtime: string; model: string | null }) => index.get(candidateKey(c.runtime, c.model)) ?? -1;
   const n = all.map(() => 0);
   for (const u of used) {
     const i = at(u);

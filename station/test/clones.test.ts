@@ -49,12 +49,12 @@ test("a clone answers at once, runs git so that it asks nobody, and comes into t
   await settle();
   assert.equal(git.runs.length, 1);
   const [run] = git.runs;
-  assert.deepEqual(run!.args.slice(0, 14), [
+  assert.deepEqual(run!.args.slice(0, 16), [
     "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "clone", "--quiet",
-    "--config", "maintenance.auto=false", "--config", "gc.auto=0", "--config", "gc.autoDetach=false",
+    "--config", "maintenance.auto=false", "--config", "gc.auto=0", "--config", "gc.autoDetach=false", "--config", "repack.writeBitmaps=false",
     "--", "https://github.com/acme/app.git",
   ]);
-  assert.match(run!.args[14]!, /\/\.cloning-c-[0-9a-f]+$/);
+  assert.match(run!.args[16]!, /\/\.cloning-c-[0-9a-f]+$/);
   assert.equal(run!.env.GIT_TERMINAL_PROMPT, "0");
   assert.equal(run!.env.GIT_SSH_COMMAND, "ssh -oBatchMode=yes -oStrictHostKeyChecking=accept-new");
   assert.ok(!existsSync(join(repos, ".cloning-old")), "what a stopped station left is removed");

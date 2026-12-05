@@ -14,6 +14,7 @@ import { access, appendFile, lstat, open, readdir, readFile, rename, rm, stat, w
 import { join, sep } from "node:path";
 import { Clock, Effect, Exit, FiberSet, Schedule, Scope } from "effect";
 import { startEnv } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv, resolveMemberEmail, resolveSessionGitIdentity } from "../ops/git-identity.ts";
 import { liveClock } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { JOB_LOG_CAP, rotateInPlace } from "../ops/storage.ts";
@@ -23,6 +24,7 @@ import { platform } from "../platform/index.ts";
 import { type ColabAccount, type Sandbox, type SandboxPlace, isColab, sandboxCommand } from "../agents/sandbox.ts";
 import { outputAt, tail } from "../read/jobs.ts";
 import { ActorsProgram } from "../sessions/mb-actor.ts";
+import type { JobEnd } from "../store/job-ends.ts";
 import { type JobRow, type Json, type ProcessRow, type Store } from "../store/store.ts";
 import { endGroup, groupAlive, pidAlive, signalGroup, stillOurs } from "../ops/group.ts";
 import type { Pressure, Why } from "./admit.ts";
@@ -34,7 +36,7 @@ export const JOB_LOGS_KEPT_MS = 14 * 24 * 3600_000;
 /// How many of its files (or reads of the store) `collect` goes through before it gives the loop back once.
 export const COLLECT_YIELD_EVERY = 32;
 /// How many of a directory's files `collect` looks up in the store at once (one `jobsEnds` query each, as
-/// jobs_host/jobs.mbt).
+/// stillfail-pion).
 export const COLLECT_BATCH_SIZE = 500;
 /// A job's files whose job the store no longer has (its session deleted, its record cleared) kept this long.
 export const JOB_FILES_ORPHAN_MS = 3600_000;
@@ -166,6 +168,11 @@ export type JobsOptions = {
   machine?: Machine;
   /// The program the hub's actors run in (sessions/hub.ts `program`): the jobs' too. None: one of their own.
   program?: ActorsProgram | null;
+  /// How `collect` reads its files' jobs' ends (the readers', off the station's thread: read/pool.ts `jobsEnds`). None:
+  /// the store's, on it (tests).
+  jobsEnds?: (ids: readonly string[]) => Promise<Record<string, JobEnd>>;
+  /// The station's home workspace (for resolving Git commit identity on home-workspace sessions whose row has no `ws`).
+  homeWorkspace?: () => string | null;
 };
 
 /// What the program knows the jobs' shell by (as it knows an actor by its session).
@@ -243,15 +250,31 @@ type Running = {
 };
 
 /// The station's background jobs. What they are and do (a start's checks, the queue, the screen, an end told and a
-/// service started again, a stop, a restart's taking up) is the MoonBit program's (station/mb's reader `--sessions`,
-/// mb/src/reader/jobs.mbt and admit.mbt), as the pseudo-actor `#jobs` of the program the hub's actors run in (its own
+/// service started again, a stop, a restart's taking up) is the reader's (stillfail-pion `--sessions`,
+/// stillfail-pion), as the pseudo-actor `#jobs` of the program the hub's actors run in (its own
 /// where none is given: a rig's, a test's). This is what of them is the machine's, which the program asks for: a
 /// command started in a group of its own and followed to its end, a signal sent, a log read, the memory and a person
 /// at the machine looked at, the store; and what the station asks of them, said to the program.
+export async function applyJobGitIdentity(
+  data: string,
+  store: Pick<Store, "getSession">,
+  sessionKey: string,
+  env: NodeJS.ProcessEnv,
+  fallbackWorkspace?: string | null,
+): Promise<void> {
+  if (sessionKey.startsWith("remote:")) return;
+  const row = store.getSession(sessionKey);
+  const member = resolveMemberEmail(row?.createdBy);
+  const workspace = row?.ws ?? fallbackWorkspace ?? null;
+  if (member !== null && workspace !== null) applyGitIdentityEnv(env, await resolveSessionGitIdentity(data, workspace, member));
+}
+
 export class Jobs {
   readonly store: Store;
+  private readonly readJobsEnds: (ids: readonly string[]) => Promise<Record<string, JobEnd>>;
   readonly dir: string;
   private readonly data: string;
+  private readonly homeWorkspace: () => string | null;
   private notify: Notify;
   private link: Link;
   /// Where `stillfail-job notify` posts (the MCP endpoint's /jobs/notify).
@@ -287,11 +310,14 @@ export class Jobs {
 
   constructor(options: JobsOptions) {
     this.store = options.store;
+    // (looked up on each call, not bound once: a test may replace the store's)
+    this.readJobsEnds = options.jobsEnds ?? (async (ids) => this.store.jobsEnds(ids));
     this.notify = options.notify;
     this.link = options.link;
     const dir = join(options.data, "jobs");
     this.dir = dir;
     this.data = options.data;
+    this.homeWorkspace = options.homeWorkspace ?? (() => null);
     for (const sub of ["logs", "bin", "exit"]) mkdirSync(join(dir, sub), { recursive: true }); // sync: once, as Jobs is made, before the station serves
     // Runnable by name from any shell (on Windows from cmd or PowerShell, Codex's shell there, too).
     const script = join(dir, "bin", JOB_COMMAND_NAME);
@@ -311,7 +337,7 @@ export class Jobs {
     const given = options.program ?? null;
     const program = given ?? ActorsProgram.open(options.data, clock ?? liveClock);
     // (the program is built for every system the station runs on: a checkout that did not build it runs no job)
-    if (program === null) throw new Error("the station's MoonBit program is not built here (station/mb: build.sh): no job can run");
+    if (program === null) throw new Error("the station's reader is not built here (pion/station/scripts/build.sh): no job can run");
     this.program = program;
     this.own = given === null;
     program.shell({ key: JOBS_KEY, runtime: "claude", asked: (f, args) => this.asked(f, args), told: (f, args) => this.told(f, args) });
@@ -457,7 +483,7 @@ export class Jobs {
   }
 
   /// A remote task supplies a stable id. Its caller serializes starts; an existing record is never spawned again.
-  /// `queue`: it waits in the station's queue (jobs/admit.mbt) when there is no room for it now; `screen`: it uses the
+  /// `queue`: it waits in the station's queue (stillfail-pion) when there is no room for it now; `screen`: it uses the
   /// screen, one such at a time. `sandbox`: a sandbox's task, run in the chat's sandbox there (agents/sandbox.ts),
   /// never queued here: it takes nothing of this machine's.
   async startId(
@@ -554,6 +580,11 @@ export class Jobs {
     return running;
   }
 
+  /// How many jobs run here now.
+  runningCount(): number {
+    return this.running.size;
+  }
+
   /// Whether its process is still the station's to end: so until its end is taken in (`ended`), after the store says it ended.
   isRunning(id: string): boolean {
     return this.running.has(id);
@@ -631,7 +662,7 @@ export class Jobs {
         if (need.length > 0) {
           let found: Record<string, { state: string; endedAt: number | null }>;
           try {
-            found = this.store.jobsEnds(need);
+            found = await this.readJobsEnds(need);
           } catch (error) {
             // (the store could not say: nothing of these files is removed, and they are looked at again next time)
             log.warn("jobs", "jobs' ends not read: their files kept for now", { jobs: need.length, error: (error as Error).message });
@@ -675,6 +706,7 @@ export class Jobs {
     await rm(this.lostFile(job.id), { force: true });
     // With the variables the station's owners set for what it starts for its agents (ops/agent-env.ts).
     const env: NodeJS.ProcessEnv = { ...platform.prependPath(startEnv(), join(this.dir, "bin")), ...extra };
+    await applyJobGitIdentity(this.data, this.store, job.sessionKey, env, this.homeWorkspace());
     env.STILLFAIL_JOB_ID = job.id;
     env.STILLFAIL_JOB_TOKEN = job.token;
     env.STILLFAIL_JOB_NOTIFY = this.notifyUrl;

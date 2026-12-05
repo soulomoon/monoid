@@ -1,0 +1,786 @@
+import "base_codec"
+import "connects_proto"
+import "host_runtime"
+import "http"
+import "station_connects"
+
+pub struct ConnectInboundEvent {
+  pub kind : String
+  pub connect_id : String
+  pub workspace : String
+  pub surface : String
+  pub channel : String
+  pub thread_ts : String
+  pub message_ts : String
+  pub author : String
+  pub text : String
+  pub is_mention : Bool
+  pub bind_runtime : String
+  pub bind_profile : String
+}
+
+fn ws_read_once(handle : Int64, cancel_fd : Int, timeout_ms : Int) -> (Int, Bytes) {
+  let op_ptr = ptr_alloc(4L)
+  let len_ptr = ptr_alloc(4L)
+  ptr_write_i32(op_ptr, 0L, -2)
+  ptr_write_i32(len_ptr, 0L, 0)
+  let raw = hc_ws_read_frame(handle, cancel_fd, timeout_ms, op_ptr, len_ptr)
+  let op = ptr_read_i32(op_ptr, 0L)
+  let n = ptr_read_i32(len_ptr, 0L)
+  ptr_free(op_ptr)
+  ptr_free(len_ptr)
+  if ptr_is_null(raw) {
+    return (op, Bytes::new(0))
+  }
+  let out = if n > 0 { bytes_from_ptr(raw, n) } else { Bytes::new(0) }
+  ptr_free(raw)
+  (op, out)
+}
+
+fn ws_write_bytes(handle : Int64, opcode : Int, data : Bytes) -> Bool {
+  let s = data.to_string()
+  hc_ws_write_frame(handle, opcode, s.as_cstr(), data.length()) == 0
+}
+
+fn sleep_cancellable(w : World, stop : host_runtime::CancelToken, ms : Int64) -> Unit {
+  let end = clock_monotonic_us() + ms * 1000L
+  while !host_runtime::cancelled(stop) && clock_monotonic_us() < end {
+    let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+    match opened {
+      Ok(r) => {
+        let left = (end - clock_monotonic_us()) / 1000L
+        let wait = if left > 100L { 100 } else if left < 1L { 1 } else { left.to_int() }
+        let _ = r.wait(w, wait)
+        r.close(w)
+      }
+      Err(_) => break
+    }
+  }
+}
+
+fn run_slack_worker(
+  w : World,
+  data : String,
+  cfg : LiveConnectConfig,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let base = slack_base_url(w)
+  let mut backoff = 500L
+  while !host_runtime::cancelled(stop) {
+    // 1. auth.test with botToken
+    let auth_res = http_request_cancel(
+      w,
+      stop,
+      "POST",
+      base + "/auth.test",
+      [
+        ("Authorization", "Bearer " + cfg.slack_bot_token),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+      ],
+      "",
+      15000,
+    )
+    if host_runtime::cancelled(stop) { break }
+    let (team_id, team_name, bot_uid, auth_user) = match auth_res {
+      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+        Ok(j) if j_bool(j, "ok", false) => (j_str(j, "team_id"), j_str(j, "team"), j_str(j, "user_id"), j_str(j, "user"))
+        _ => {
+          let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("auth.test failed"))
+          sleep_cancellable(w, stop, backoff)
+          backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+          continue
+        }
+      }
+      _ => {
+        let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("auth.test unreachable"))
+        sleep_cancellable(w, stop, backoff)
+        backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+        continue
+      }
+    }
+    sync_slack_identity(w, stop, data, cfg.id, base, cfg.slack_bot_token, team_id, team_name, bot_uid, auth_user, on_change)
+    if host_runtime::cancelled(stop) { break }
+    // 2. apps.connections.open with appToken
+    let open_res = http_request_cancel(
+      w,
+      stop,
+      "POST",
+      base + "/apps.connections.open",
+      [
+        ("Authorization", "Bearer " + cfg.slack_app_token),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+      ],
+      "",
+      15000,
+    )
+    if host_runtime::cancelled(stop) { break }
+    let ws_url = match open_res {
+      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+        Ok(j) if j_bool(j, "ok", false) => j_str(j, "url")
+        _ => ""
+      }
+      _ => ""
+    }
+    if ws_url == "" {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("connections.open failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    let ws = hc_ws_connect(ws_url.as_cstr(), 15000)
+    if ws == 0L {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("ws connect failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    backoff = 500L
+    let cancel_fd = host_runtime::subscribe(stop)
+    while !host_runtime::cancelled(stop) {
+      let (op, data) = ws_read_once(ws, cancel_fd, 5000)
+      if op == -1 { continue }
+      if op < 0 || op == 8 { break }
+      if op != 1 { continue }
+      let text = data.to_string()
+      match base_codec::json_parse(text) {
+        Ok(msg) => {
+          let mtype = j_str(msg, "type")
+          if mtype == "hello" {
+            let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(bot_uid))
+            let _ = on_change.send(true)
+          } else if mtype == "disconnect" {
+            break
+          } else if mtype == "interactive" {
+            // A card's button pressed (surface.ts): acknowledged at once (Slack waits 3 s), then handed on as the
+            // press it is (`slack-press`, its payload whole) for the sessions actor to take as the person's answer.
+            let eid = j_str(msg, "envelope_id")
+            if eid != "" {
+              let ack = base_codec::json_stringify(base_codec::json_obj([("envelope_id", base_codec::json_str(eid))]))
+              let _ = ws_write_bytes(ws, 1, ack.to_bytes())
+            }
+            let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
+            if j_str(payload, "type") == "block_actions" {
+              let ptid = j_str(base_codec::json_get(payload, "team").unwrap_or(base_codec::json_null()), "id")
+              let ev_item = ConnectInboundEvent::{
+                kind: "slack-press",
+                connect_id: cfg.id,
+                workspace: cfg.workspace,
+                surface: "slack:" + (if ptid != "" { ptid } else { team_id }),
+                channel: "",
+                thread_ts: "",
+                message_ts: "",
+                author: j_str(base_codec::json_get(payload, "user").unwrap_or(base_codec::json_null()), "id"),
+                text: base_codec::json_stringify(payload),
+                is_mention: true,
+                bind_runtime: cfg.bind_runtime,
+                bind_profile: cfg.bind_profile,
+              }
+              let _ = inbound.send(move ev_item)
+            }
+          } else if mtype == "events_api" {
+            let eid = j_str(msg, "envelope_id")
+            if eid != "" {
+              let ack = base_codec::json_stringify(base_codec::json_obj([("envelope_id", base_codec::json_str(eid))]))
+              let _ = ws_write_bytes(ws, 1, ack.to_bytes())
+            }
+            let payload = base_codec::json_get(msg, "payload").unwrap_or(base_codec::json_null())
+            let ev = base_codec::json_get(payload, "event").unwrap_or(base_codec::json_null())
+            let etype = j_str(ev, "type")
+            let subtype = j_str(ev, "subtype")
+            let ev_bot = j_str(ev, "bot_id")
+            let ev_user = j_str(ev, "user")
+            if (etype == "app_mention" || etype == "message") && subtype == "" && ev_bot == "" && ev_user != "" && ev_user != bot_uid {
+              let ch = j_str(ev, "channel")
+              let ts = j_str(ev, "ts")
+              let tts = j_str(ev, "thread_ts")
+              let root_ts = if tts != "" { tts } else { ts }
+              let ev_text = j_str(ev, "text")
+              let ev_team = j_str(payload, "team_id")
+              let tid = if ev_team != "" { ev_team } else { team_id }
+              let is_at = etype == "app_mention" || (bot_uid != "" && ev_text.contains("<@" + bot_uid + ">"))
+              let ev_item = ConnectInboundEvent::{
+                kind: "slack",
+                connect_id: cfg.id,
+                workspace: cfg.workspace,
+                surface: "slack:" + tid,
+                channel: ch,
+                thread_ts: root_ts,
+                message_ts: ts,
+                author: ev_user,
+                text: ev_text,
+                is_mention: is_at,
+                bind_runtime: cfg.bind_runtime,
+                bind_profile: cfg.bind_profile,
+              }
+              let _ = inbound.send(move ev_item)
+            } else if etype == "message" && subtype == "message_changed" {
+              // (a person's message changed on Slack: kept as its edit, never sent on to the agent; surface.ts)
+              let changed = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
+              let ts = j_str(changed, "ts")
+              if ts != "" && j_str(changed, "user") != bot_uid {
+                let tts = j_str(changed, "thread_ts")
+                let ev_team = j_str(payload, "team_id")
+                let edit = ConnectInboundEvent::{
+                  kind: "slack-edit", connect_id: cfg.id, workspace: cfg.workspace,
+                  surface: "slack:" + (if ev_team != "" { ev_team } else { team_id }), channel: j_str(ev, "channel"),
+                  thread_ts: if tts != "" { tts } else { ts }, message_ts: ts, author: j_str(changed, "user"), text: j_str(changed, "text"),
+                  is_mention: false, bind_runtime: cfg.bind_runtime, bind_profile: cfg.bind_profile,
+                }
+                let _ = inbound.send(move edit)
+              }
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
+    hc_ws_close(ws)
+    if !host_runtime::cancelled(stop) {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
+      let _ = on_change.send(true)
+      sleep_cancellable(w, stop, backoff)
+    }
+  }
+}
+
+fn feishu_fetch_bot_open_id(
+  w : World,
+  stop : host_runtime::CancelToken,
+  base : String,
+  tenant_token : String,
+) -> String {
+  match http_request_cancel(w, stop, "GET", base + "/open-apis/bot/v3/info", [("Authorization", "Bearer " + tenant_token)], "", 10000) {
+    Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+      Ok(bj) => {
+        let code_ok = match base_codec::json_get(bj, "code") { Some(Num(n, _)) => n == 0.0; _ => false }
+        if !code_ok { return "" }
+        let bot = match base_codec::json_get(bj, "bot") {
+          Some(Obj(fs)) => base_codec::json_obj(fs)
+          _ => base_codec::json_get(base_codec::json_get(bj, "data").unwrap_or(base_codec::json_null()), "bot").unwrap_or(base_codec::json_null())
+        }
+        j_str(bot, "open_id")
+      }
+      Err(_) => ""
+    }
+    _ => ""
+  }
+}
+
+fn run_feishu_worker(
+  w : World,
+  data_dir : String,
+  cfg : LiveConnectConfig,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let mut backoff = 500L
+  let chat_topics : Map[String, Bool] = Map::new()
+  let mut bot_open_id = cfg.feishu_bot_open_id
+  while !host_runtime::cancelled(stop) {
+    // 1. Fetch tenant_access_token
+    let tenant_token = match feishu_tenant_token_cancel(w, stop, base, cfg.feishu_app_id, cfg.feishu_app_secret) {
+      Ok(tok) => tok
+      Err(_) => {
+        if host_runtime::cancelled(stop) { break }
+        let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("tenant token failed"))
+        sleep_cancellable(w, stop, backoff)
+        backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+        continue
+      }
+    }
+    // 1b. Resolve bot open_id if not already cached or persisted in config.json.
+    let mut bot_info_next_us = 0L
+    if bot_open_id == "" {
+      bot_open_id = feishu_fetch_bot_open_id(w, stop, base, tenant_token)
+      if host_runtime::cancelled(stop) { break }
+    }
+    // 2. Request WS endpoint
+    let ep_body = base_codec::json_stringify(base_codec::json_obj([
+      ("AppID", base_codec::json_str(cfg.feishu_app_id)),
+      ("AppSecret", base_codec::json_str(cfg.feishu_app_secret)),
+    ]))
+    let ws_url = match http_request_cancel(w, stop, "POST", base + "/callback/ws/endpoint", [("Content-Type", "application/json; charset=utf-8")], ep_body, 15000) {
+      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+        Ok(j) => j_str(base_codec::json_get(j, "data").unwrap_or(base_codec::json_null()), "URL")
+        Err(_) => ""
+      }
+      _ => ""
+    }
+    if host_runtime::cancelled(stop) { break }
+    if ws_url == "" {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("ws endpoint failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    let ws = hc_ws_connect(ws_url.as_cstr(), 15000)
+    if ws == 0L {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("feishu ws connect failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    backoff = 500L
+    let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(cfg.feishu_app_id))
+    let _ = on_change.send(true)
+    let cancel_fd = host_runtime::subscribe(stop)
+    while !host_runtime::cancelled(stop) {
+      let (op, data) = ws_read_once(ws, cancel_fd, 5000)
+      if op == -1 {
+        if bot_open_id == "" && clock_monotonic_us() >= bot_info_next_us {
+          let oid = feishu_fetch_bot_open_id(w, stop, base, tenant_token)
+          if host_runtime::cancelled(stop) { break }
+          if oid != "" { bot_open_id = oid } else { bot_info_next_us = clock_monotonic_us() + 5000000L }
+        }
+        continue
+      }
+      if op < 0 || op == 8 { break }
+      if op != 2 { continue }
+      match feishu_frame_decode(data) {
+        Ok(frame) => {
+          if frame.method == FEISHU_DATA {
+            let ack_bytes = feishu_frame_ack(frame)
+            let _ = ws_write_bytes(ws, 2, ack_bytes)
+            if frame.payload.length() > 0 {
+              match base_codec::json_parse(frame.payload.to_string()) {
+                Ok(env) => {
+                  let hdr = base_codec::json_get(env, "header").unwrap_or(base_codec::json_null())
+                  if j_str(hdr, "event_type") == "im.message.receive_v1" {
+                    let ev = base_codec::json_get(env, "event").unwrap_or(base_codec::json_null())
+                    let msg = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
+                    if bot_open_id == "" && j_str(msg, "chat_type") != "p2p" && clock_monotonic_us() >= bot_info_next_us {
+                      let oid = feishu_fetch_bot_open_id(w, stop, base, tenant_token)
+                      if host_runtime::cancelled(stop) { break }
+                      if oid != "" { bot_open_id = oid } else { bot_info_next_us = clock_monotonic_us() + 5000000L }
+                    }
+                    match station_connects::feishu_parse_message(ev, bot_open_id) {
+                      None => ()
+                      Some(parsed) => {
+                        let msg_thread_id = parsed.topic.unwrap_or("")
+                        let root_id = parsed.root_id.unwrap_or("")
+                        let is_topic_group = if msg_thread_id != "" && !parsed.p2p {
+                          let fallback = !cfg.feishu_threads && feishu_threads_topic_root(data_dir, cfg.id, root_id).is_none()
+                          feishu_chat_topic_cached(chat_topics, parsed.chat_id, fn() -> Option[base_codec::Json] {
+                            match http_request_cancel(w, stop, "GET", base + "/open-apis/im/v1/chats/" + url_encode_form_part(parsed.chat_id), [("Authorization", "Bearer " + tenant_token)], "", 10000) {
+                              Ok((st, body, _)) if st >= 200 && st < 300 => feishu_parse_chat_info_ok(body)
+                              _ => None
+                            }
+                          }, fallback)
+                        } else { false }
+                        let thread_ts = feishu_inbound_thread_ts(data_dir, cfg.id, parsed.chat_id, parsed.message_id, msg_thread_id, root_id, parsed.p2p, is_topic_group, cfg.feishu_threads, cfg.feishu_direct_threads, parsed.addressed, parsed.fresh)
+                        let tenant = j_str(hdr, "tenant_key")
+                        let surface = if tenant != "" { "feishu:" + tenant } else { "feishu" }
+                        let ev_item = ConnectInboundEvent::{
+                          kind: "feishu",
+                          connect_id: cfg.id,
+                          workspace: cfg.workspace,
+                          surface: surface,
+                          channel: parsed.chat_id,
+                          thread_ts: thread_ts,
+                          message_ts: parsed.message_id,
+                          author: if parsed.user != "" { parsed.user } else { "feishu-user" },
+                          text: parsed.text,
+                          is_mention: parsed.addressed,
+                          bind_runtime: cfg.bind_runtime,
+                          bind_profile: cfg.bind_profile,
+                        }
+                        let _ = inbound.send(move ev_item)
+                      }
+                    }
+                  }
+                }
+                Err(_) => ()
+              }
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
+    hc_ws_close(ws)
+    if !host_runtime::cancelled(stop) {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
+      let _ = on_change.send(true)
+      sleep_cancellable(w, stop, backoff)
+    }
+  }
+}
+
+// What the station's live connects are told (`start_live_connects`).
+pub enum ConnectsCtl {
+  // Run as config.json says now: one added started, one gone stopped and no longer listed.
+  Reload
+  // Synchronous reload: waits for removed Slack/Feishu workers to exit before replying.
+  ReloadSync(Channel[Bool])
+  // These connects (\n-joined ids) stopped taking what their platforms say, each worker ended (bounded), then
+  // `inbound` told so after what they took before it: an event of kind "drained" naming the token given ("undrained"
+  // where one did not end in time).
+  Pause(String,String)
+  // Those paused run again as config.json says.
+  Resume
+  // This one paused runs again as config.json says, the others staying paused.
+  ResumeOne(String)
+  // This connect connected again as config.json says now (its worker ended, then started anew: its tokens read again,
+  // routes/connects.ts `reconnect`); one paused stays so.
+  Reconnect(String)
+}
+
+// How long a paused connect's worker is waited for to end (its socket closed, nothing more taken).
+let PAUSE_WAIT_MS : Int64 = 15000L
+
+// This station's connects, each run by a worker of its own, run again as config.json says as told (`ConnectsCtl`).
+// Ends, its workers with it, as the station stops (`stop`) or `ctl` is closed.
+pub fn start_live_connects(
+  w : World,
+  s : Scope,
+  data : String,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+  ctl : Channel[ConnectsCtl],
+  comma_bridge : Option[CommaBridge] = None,
+  comma_host : Option[CommaHostInfo] = None,
+  group_bridge : Option[GroupBridge] = None,
+  group_shell : Option[GroupShellTransport] = None,
+) -> Unit {
+  let running : Map[String, Worker] = Map::new()
+  let paused : Map[String, Bool] = Map::new()
+  let comma = CommaRun::{bridge:comma_bridge,host:comma_host,stop:stop}
+  run_connects(w, s, data, handle, inbound, on_change, running, paused, Some(comma))
+  match comma_bridge {
+    Some(bridge) => {
+      let sup_h = handle.clone()
+      let sup_b = bridge.clone()
+      let sup_hi = comma_host.unwrap_or(CommaHostInfo::default())
+      spawn(s, fn() -> Unit {
+        let mut seen_ver = sup_b.reconcile_ver.load()
+        scope(w, fn(inner : Scope) -> Unit {
+          while !host_runtime::cancelled(stop) {
+            let cur_ver = sup_b.reconcile_ver.load()
+            if cur_ver != seen_ver {
+              seen_ver = cur_ver
+              let latest = read_connects_config(w, data)
+              for c in latest {
+                if c.kind == "comma" && !c.enabled {
+                  // P2-1: disabling a connect clears its 401/403 signature so re-enabling later can retry.
+                  sup_b.clear_auth_failed(c.id)
+                  continue
+                }
+                if c.kind == "comma" && c.enabled && c.comma_server != "" && c.comma_token != "" {
+                  let sig = comma_scope_signature(data, c)
+                  // P1-1: never spin-respawn a connect whose exact config signature failed with 401/403.
+                  if sup_b.is_auth_failed(c.id, sig) { continue }
+                  sup_b.clear_auth_failed(c.id)
+                  sup_h.register_channel(c.id, connects_proto::ConnectKind::Comma, c.enabled, c.comma_token, c.comma_server)
+                  if !sup_b.has_worker(c.id) {
+                    let wh = sup_h.clone()
+                    let wb = sup_b.clone()
+                    let whi = sup_hi
+                    let wc = c
+                    spawn(inner, fn() -> Unit {
+                      run_comma_worker(w, data, move wc, move whi, move wh, move wb, on_change, stop)
+                    })
+                  }
+                }
+              }
+            }
+            sleep_cancellable(w, stop, 100L)
+          }
+        })
+      })
+    }
+    None => ()
+  }
+  match (group_bridge, group_shell) {
+    (Some(gbridge), Some(gshell)) => {
+      let sup_h = handle.clone()
+      let sup_gb = gbridge.clone()
+      let sup_gs = gshell.clone()
+      spawn(s, fn() -> Unit {
+        // Start with seen_ver = -1 so initial connects are reconciled immediately on startup,
+        // and track per-connect `(enabled, sig)` so unchanged connects keep their live state (P2-1).
+        let mut seen_ver = -1
+        let seen_state : Map[String, String] = Map::new()
+        scope(w, fn(inner : Scope) -> Unit {
+          while !host_runtime::cancelled(stop) {
+            let cur_ver = sup_gb.reconcile_ver.load()
+            if cur_ver != seen_ver {
+              seen_ver = cur_ver
+              let latest = read_connects_config(w, data)
+              let present : Map[String, Bool] = Map::new()
+              for c in latest {
+                if c.kind != "group" { continue }
+                present.set(c.id, true)
+                let sig = group_scope_signature(data, c)
+                let state_key = (if c.enabled { "1:" } else { "0:" }) + sig
+                let changed = seen_state.get(c.id) != Some(state_key)
+                if !c.enabled {
+                  if changed {
+                    sup_gb.clear_auth_failed(c.id)
+                    sup_gb.disconnect_worker(c.id, "connect disabled")
+                    sup_h.register_channel(c.id, connects_proto::ConnectKind::Group, false, c.group_key, c.group_server)
+                    seen_state.set(c.id, state_key)
+                  }
+                  continue
+                }
+                if !group_has_credentials(c) {
+                  if changed {
+                    sup_h.register_channel(c.id, connects_proto::ConnectKind::Group, true, "", c.group_server)
+                    seen_state.set(c.id, state_key)
+                  }
+                  continue
+                }
+                if sup_gb.is_auth_failed(c.id, sig) {
+                  if changed { seen_state.set(c.id, state_key) }
+                  continue
+                }
+                if changed {
+                  sup_gb.clear_auth_failed(c.id)
+                  let _ = sup_gb.begin_disconnect(c.id)
+                  sup_h.register_group_status(c)
+                  seen_state.set(c.id, state_key)
+                }
+                if !sup_gb.has_worker(c.id) {
+                  let wh = sup_h.clone()
+                  let wb = sup_gb.clone()
+                  let wtr = sup_gs.clone()
+                  let wc = c
+                  spawn(inner, fn() -> Unit {
+                    run_group_worker(w, data, move wc, move wh, move wb, move wtr, on_change, stop)
+                  })
+                }
+              }
+              for old_id in seen_state.keys() {
+                if present.get(old_id).is_none() {
+                  sup_gb.clear_auth_failed(old_id)
+                  sup_gb.disconnect_worker(old_id, "connect removed")
+                  sup_h.unregister_channel(old_id)
+                  let _ = seen_state.remove(old_id)
+                }
+              }
+            }
+            sleep_cancellable(w, stop, 100L)
+          }
+        })
+      })
+    }
+    _ => ()
+  }
+  spawn(s, fn() -> Unit {
+    let kept = move running
+    let held = move paused
+    // (config.json read again: one gone from it stopped and no longer listed, one new started; those paused stay so)
+    let reload = fn(wait_removed : Bool) -> Bool {
+      let mut all_stopped = true
+      let now : Array[String] = []
+      for cfg in read_connects_config(w, data) { now.push(cfg.id) }
+      for id in kept.keys() {
+        if !now.contains(id) {
+          match kept.get(id) {
+            Some(wk) => {
+              host_runtime::cancel(wk.stop)
+              if wait_removed {
+                match wk.ended {
+                  Some(ch) => match ch.recv_timeout(5000L) { Ok(Some(_)) => (); _ => { all_stopped = false } }
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
+          let _ = kept.remove(id)
+        }
+      }
+      // (every one the registry lists that config.json no longer has let go, whether a worker ran it or not)
+      for id in registered(handle) { if !now.contains(id) { handle.unregister_channel(id) } }
+      // (Comma and Group connects are not among them: their supervisors alone start/reconcile them)
+      run_connects(w, s, data, handle, inbound, on_change, kept, held, None)
+      match group_bridge { Some(gb) => gb.reconcile_connects(); None => () }
+      let _ = on_change.send(true)
+      all_stopped
+    }
+    while !host_runtime::cancelled(stop) {
+      match ctl.recv() {
+        Some(Reload) => if !host_runtime::cancelled(stop) { let _ = reload(false) }
+        Some(ReloadSync(done)) => {
+          let ok = if !host_runtime::cancelled(stop) { reload(true) } else { true }
+          let _ = done.send(ok)
+        }
+        Some(Resume) => if !host_runtime::cancelled(stop) {
+          // (those paused started again where config.json still has them, as new)
+          for id in held.keys() { let _ = kept.remove(id) }
+          held.clear()
+          let _ = reload(false)
+        }
+        Some(ResumeOne(id)) => if !host_runtime::cancelled(stop) && held.contains(id) {
+          let _ = held.remove(id)
+          let _ = kept.remove(id)
+          let _ = reload(false)
+        }
+        Some(Reconnect(id)) => if !host_runtime::cancelled(stop) && !held.contains(id) {
+          match kept.get(id) {
+            Some(wk) => {
+              host_runtime::cancel(wk.stop)
+              match wk.ended { Some(ch) => { let _ = ch.recv_timeout(PAUSE_WAIT_MS) }; None => () }
+              let _ = kept.remove(id)
+            }
+            None => ()
+          }
+          let _ = reload(false)
+        }
+        Some(Pause(ids, token)) => {
+          let mut all = true
+          for id in ids.split("\n") {
+            if id == "" { continue }
+            held.set(id, true)
+            // (its worker ended, still registered: config.json says later whether it stays here)
+            match kept.get(id) {
+              Some(wk) => {
+                host_runtime::cancel(wk.stop)
+                match wk.ended { Some(ch) => match ch.recv_timeout(PAUSE_WAIT_MS) { Ok(Some(_)) => (); _ => all = false }; None => () }
+                kept.set(id, Worker::{stop:wk.stop,ended:None})
+              }
+              None => ()
+            }
+          }
+          // (told after all its workers ended: what they took is ahead of this in `inbound`; one that did not end in
+          // time told so, never as drained)
+          let _ = inbound.send(drained_event(if all { "drained" } else { "undrained" },token))
+        }
+        None => break
+      }
+    }
+    for id in kept.keys() { match kept.get(id) { Some(wk) => host_runtime::cancel(wk.stop); None => () } }
+  })
+}
+
+// A connect's worker: what stops it and, one that runs, where its end is told.
+struct Worker {
+  stop : host_runtime::CancelToken
+  ended : Option[Channel[Bool]]
+}
+
+// What tells the sessions actor a pause it asked for is done (`Pause`).
+fn drained_event(kind : String, token : String) -> ConnectInboundEvent {
+  ConnectInboundEvent::{kind:kind,connect_id:token,workspace:"",surface:"",channel:"",thread_ts:"",message_ts:"",author:"",text:"",is_mention:false,bind_runtime:"",bind_profile:""}
+}
+
+// The connects the registry lists now, by id.
+fn registered(handle : ConnectsHandle) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_parse(handle.overviews_json()) {
+    Ok(j) => match base_codec::json_get(j, "connects") { Some(Arr(cs)) => { for c in cs { let id = j_str(c, "id"); if id != "" { out.push(id) } } }; _ => () }
+    Err(_) => ()
+  }
+  out
+}
+
+// The connects of this station's whose move to another is under way (host_upkeep `connects_move.pion`, its records in
+// `<data>/replica/connects-moving/`), by id.
+fn moving_away(w : World, data : String) -> Array[String] {
+  let out : Array[String] = []
+  let dir = data + "/replica/connects-moving"
+  for name in fs_list_dir(w, dir) {
+    if !name.ends_with(".json") { continue }
+    match fs_read(w, dir + "/" + name) {
+      Ok(t) => match base_codec::json_parse(t) { Ok(j) => { let id = j_str(j, "id"); if id != "" { out.push(id) } }; Err(_) => () }
+      Err(_) => ()
+    }
+  }
+  out
+}
+
+// The connects of config.json not run yet (`running`) nor paused registered, and a worker started for each enabled one;
+// Comma's only as the station starts (`comma`); Group's are owned exclusively by the Group supervisor.
+fn run_connects(
+  w : World,
+  s : Scope,
+  data : String,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  running : Map[String, Worker],
+  paused : Map[String, Bool],
+  comma : Option[CommaRun],
+) -> Unit {
+  let configs = read_connects_config(w, data)
+  let away = moving_away(w, data)
+  for cfg in configs {
+    // (one whose move to another station is not settled yet takes nothing here: that one may hold it already)
+    if running.contains(cfg.id) || paused.contains(cfg.id) || away.contains(cfg.id) { continue }
+    if cfg.kind == "group" { continue }
+    if cfg.kind == "comma" && comma is None { continue }
+    let kind_enum = match cfg.kind {
+      "slack" => connects_proto::ConnectKind::Slack
+      "feishu" => connects_proto::ConnectKind::Feishu
+      "group" => connects_proto::ConnectKind::Group
+      _ => connects_proto::ConnectKind::Comma
+    }
+    let tok = if cfg.kind == "slack" {
+      cfg.slack_bot_token
+    } else if cfg.kind == "comma" {
+      cfg.comma_token
+    } else {
+      cfg.feishu_app_secret
+    }
+    let base = if cfg.kind == "slack" {
+      slack_base_url(w)
+    } else if cfg.kind == "comma" {
+      cfg.comma_server
+    } else {
+      feishu_base_url(w, cfg.feishu_domain)
+    }
+    handle.register_channel(cfg.id, kind_enum, cfg.enabled, tok, base)
+    let own = host_runtime::CancelToken::new()
+    let slack = cfg.enabled && cfg.kind == "slack" && cfg.slack_app_token != "" && cfg.slack_bot_token != ""
+    let feishu = cfg.enabled && cfg.kind == "feishu" && cfg.feishu_app_id != "" && cfg.feishu_app_secret != ""
+    let ended : Option[Channel[Bool]] = if slack || feishu { Some(Channel::new(1)) } else { None }
+    running.set(cfg.id, Worker::{stop:own,ended:ended})
+    match ended {
+      Some(done) => {
+        let h = handle.clone()
+        let c = cfg
+        spawn(s, fn() -> Unit {
+          if slack { run_slack_worker(w, data, move c, move h, inbound, on_change, own) } else { run_feishu_worker(w, data, move c, move h, inbound, on_change, own) }
+          let _ = done.send(true)
+        })
+      }
+      None => ()
+    }
+    // (a Comma connect runs for as long as the station does: a whole move takes none)
+    if cfg.enabled && cfg.kind == "comma" && cfg.comma_server != "" && cfg.comma_token != "" {
+      match comma {
+        Some(run) => match run.bridge {
+          Some(bridge) => {
+            let h = handle.clone()
+            let c = cfg
+            let b = bridge.clone()
+            let hi = run.host.unwrap_or(CommaHostInfo::default())
+            let stop = run.stop
+            spawn(s, fn() -> Unit {
+              run_comma_worker(w, data, move c, move hi, move h, move b, on_change, stop)
+            })
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+// What runs a Comma connect: its bridge and host, the station's stop.
+struct CommaRun {
+  bridge : Option[CommaBridge]
+  host : Option[CommaHostInfo]
+  stop : host_runtime::CancelToken
+}

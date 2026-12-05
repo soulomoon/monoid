@@ -1,0 +1,1091 @@
+// What a UI asks the core to find out, 1:1 with `client/core-ts/src/asks.ts` and `asks-parse.ts` (`link.parse` is
+// `cc_calls_composer.pion`'s): whether a newer app is out (`app.update`: the newest build of the platform's feed, its
+// beta's on the test channel, newer than the build asking, with what it brings this app and the delta from that build;
+// a desktop feed's words checked by `vault_core`'s `app_release.pion`), a picture (`picture`: fetched once, those
+// asking together sharing the one fetch, kept on the device and answered from there after, its bytes beside the answer;
+// one that cannot be had answered with what stands in for it), the buddies a Slack app can wear (`buddies`). A dev
+// cloud's sign-in (`dev.signIn`) is `core_runtime`'s, which holds the accounts. What it asks of the network and keeps on
+// the device goes through the host (`set_asks_host`); with none set, nothing is asked and the calls say so.
+
+import "base_codec"
+import "i18n"
+import "present"
+import "protocol"
+import "vault_core"
+
+/// How many pictures are held in memory, and how many failures are remembered.
+pub let PICTURES : Int = 256
+
+/// The bytes the pictures held in memory may take.
+pub let PICTURES_MEM_BYTES : Int64 = 16777216L
+
+/// A picture that could not be fetched is not asked for again for this long.
+pub let PICTURE_RETRY_MS : Int64 = 600000L
+
+/// The record of the pictures kept on the device (`picture-<name>` each).
+pub let PICTURES_KEY : String = "pictures"
+
+/// The most pictures kept on the device, and the bytes they may take.
+pub let PICTURES_KEPT : Int = 256
+
+pub let PICTURES_BYTES : Int64 = 33554432L
+
+/// An answer of the network as the host gives it.
+pub struct AskReply {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+/// What the asks need of the host (`Host`'s `fetch`, `storageGet` / `storageSet` / `storageDelete`, `nowMs`, `beta`):
+/// a request answered whatever its status (`Err` only where none came), the device's storage, the wall clock and whether
+/// it runs on the test channel.
+pub struct AsksHost {
+  pub fetch_k : (String, String, Array[(String, String)], Option[Bytes], (Result[AskReply, String]) -> Unit) -> Unit
+  pub kept : KeptHost
+  pub now_ms : () -> Int64
+  pub beta : Bool
+  /// Where a picture is fetched from in place of its own address (`host.pictureVia`, the web's relay); none: its own.
+  pub picture_via : Option[(String) -> String]
+}
+
+/// The newest release of a feed as read: when, the release (conformed, none where none was taken), its deltas, and when
+/// its signed words stop being taken.
+struct ReleaseKept {
+  at : Int64
+  release : Option[base_codec::Json]
+  deltas : Option[vault_core::Deltas]
+  expires : Option[Int64]
+}
+
+/// A picture held or being fetched (`PictureEntry`): those waiting on it, and once fetched, what it is.
+struct PictureEntry {
+  url : String
+  gen : Int
+  mut settled : Bool
+  mut bytes : Int64
+  mut got : Option[(String, Bytes)]
+  waiters : Array[(Result[Option[(String, Bytes)], protocol::CoreError]) -> Unit]
+}
+
+/// What the asks hold for the run.
+struct AsksState {
+  mut host : Option[AsksHost]
+  /// The product's own app (no `client` named by `client.device`): on the test channel, its builds are its platform's
+  /// beta feed (`brand.testApp`).
+  mut own_app : Bool
+  releases : Map[String, ReleaseKept]
+  /// How many times a release was said to be out: a read begun before keeps nothing (`release_out`).
+  mut release_gen : Int
+  pictures : Array[PictureEntry]
+  mut picture_gen : Int
+  mut picture_bytes : Int64
+  picture_failed : Array[(String, Int64, protocol::CoreError)]
+  mut kept : Option[present::PicturesKept]
+  mut kept_reading : Bool
+  kept_waiters : Array[(present::PicturesKept) -> Unit]
+  changed : Array[(String, String)]
+  mut taking : Bool
+  taking_waiters : Array[() -> Unit]
+  accounts_was : Map[String, String]
+  mut accounts_known : Bool
+}
+
+fn AsksState::new() -> AsksState {
+  AsksState::{
+    host: None,
+    own_app: true,
+    releases: Map::new(),
+    release_gen: 0,
+    pictures: [],
+    picture_gen: 0,
+    picture_bytes: 0L,
+    picture_failed: [],
+    kept: None,
+    kept_reading: false,
+    kept_waiters: [],
+    changed: [],
+    taking: false,
+    taking_waiters: [],
+    accounts_was: Map::new(),
+    accounts_known: false,
+  }
+}
+
+/// The host the asks and the changelog go through.
+pub fn ClientCore::set_asks_host(self : ClientCore, host : AsksHost) -> Unit {
+  self.asks.host = Some(host)
+}
+
+fn ClientCore::asks_now(self : ClientCore) -> Int64 {
+  match self.asks.host {
+    Some(h) => (h.now_ms)()
+    None => self.rt.now()
+  }
+}
+
+fn no_asks_host(lang : String) -> protocol::CoreError {
+  host_failure(lang, "no host")
+}
+
+/// `parseAsk`'s `text`: a string that is not empty, else `invalid_params` naming it.
+fn ask_text(lang : String, params : base_codec::Json, field : String) -> Result[String, protocol::CoreError] {
+  match base_codec::json_get(params, field) {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { return Ok(s) }
+    _ => ()
+  }
+  Err(invalid_params(i18n::tr(lang, "core-misc.params.missing", [("field", field)])))
+}
+
+/// The asks' calls (`asks.ts` `run`): `app.update`, `picture`, `buddies`. Answered later where they wait on the network.
+fn ClientCore::call_ask(self : ClientCore, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  match call_name {
+    "buddies" => Some(protocol::CoreEvent::Ok(id, present::ask_buddies(), None))
+    "picture" => {
+      let url = match ask_text(self.lang, params, "url") {
+        Ok(u) => u
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+      }
+      let kept_only = match base_codec::json_get(params, "kept") {
+        Some(base_codec::Json::Bool(true)) => true
+        _ => false
+      }
+      let answer = fn(r : Result[(String, Bytes), protocol::CoreError]) -> Unit {
+        match r {
+          Ok((kind, bytes)) => self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([("type", base_codec::json_str(kind))]), Some(bytes)))
+          Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+        }
+      }
+      if kept_only { self.picture_kept_k(url, answer) } else { self.picture_k(url, answer) }
+      None
+    }
+    _ => {
+      // `app.update`
+      let platform = match ask_text(self.lang, params, "platform") {
+        Ok(p) => p
+        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+      }
+      let version = match base_codec::json_get(params, "versionCode") {
+        Some(base_codec::Json::Num(d, _)) => if d == d.floor() && d - d == 0.0 { d } else { return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.missing", [("field", "versionCode")])))) }
+        _ => return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.missing", [("field", "versionCode")]))))
+      }
+      let now = match base_codec::json_get(params, "now") {
+        Some(base_codec::Json::Bool(true)) => true
+        _ => false
+      }
+      // (keys: release keys the app takes beside its own, its environment's STILLFAIL_RELEASE_KEYS)
+      let keys : Array[String] = []
+      match base_codec::json_get(params, "keys") {
+        Some(base_codec::Json::Arr(xs)) => {
+          for x in xs {
+            match x {
+              base_codec::Json::Str(k) => if k.length() > 0 { keys.push(k) }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let beta = match self.asks.host {
+        Some(h) => h.beta && self.asks.own_app
+        None => false
+      }
+      self.app_update_k(platform, version, now, beta, keys, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        match r {
+          Ok(v) => self.reply_later(protocol::CoreEvent::Ok(id, v, None))
+          Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+        }
+      })
+      None
+    }
+  }
+}
+
+/// still.fail cloud says a release is out: the newest of each feed is read again when next asked (`released`).
+fn ClientCore::asks_released(self : ClientCore) -> Unit {
+  self.asks.releases.clear()
+  self.asks.release_gen += 1
+}
+
+/// Whether the product's own app (no `client` named): as the device last said it is, at start (`prefs.followApp`),
+/// until `client.device` says so again.
+pub fn ClientCore::asks_follow_app(self : ClientCore, own_app : Bool) -> Unit {
+  self.asks.own_app = own_app
+}
+
+// ── app.update ──
+
+fn release_version_code(release : Option[base_codec::Json]) -> Option[Double] {
+  match release {
+    Some(r) => match base_codec::json_get(r, "versionCode") {
+      Some(base_codec::Json::Num(d, _)) => Some(d)
+      _ => None
+    }
+    None => None
+  }
+}
+
+/// The newest build of `platform`'s feed (its beta feed, `<platform>/beta`, where `beta`) when newer than `version`,
+/// with what it brings this app (`news`) and the delta from `version` where the feed offers one (`update`).
+pub fn ClientCore::app_update_k(self : ClientCore, platform : String, version : Double, now : Bool, beta : Bool, keys : Array[String], k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+  self.newest_k(platform, version, now, beta, keys, fn(r : Result[Option[(base_codec::Json, Option[vault_core::Deltas], Option[Int64])], protocol::CoreError]) -> Unit {
+    match r {
+      Err(e) => k(Err(e))
+      Ok(None) => k(Ok(base_codec::Json::Null))
+      Ok(Some((release, deltas, expires))) => {
+        let to = match release_version_code(Some(release)) {
+          Some(d) => d
+          None => 0.0
+        }
+        self.changelog_brings_k(version, to, fn(news : Array[String]) -> Unit {
+          // (its signed words past their time while what it brings was read: none offered)
+          match expires {
+            Some(e) => if self.asks_now() > e {
+              k(Ok(base_codec::Json::Null))
+              return
+            }
+            None => ()
+          }
+          let lines : Array[base_codec::Json] = []
+          for l in news {
+            lines.push(base_codec::json_str(l))
+          }
+          let delta = match vault_core::delta_from(deltas, version.to_int64()) {
+            Some(d) => if version == version.floor() { d } else { base_codec::Json::Null }
+            None => base_codec::Json::Null
+          }
+          let out : Array[(String, base_codec::Json)] = []
+          let mut news_put = false
+          let mut delta_put = false
+          match release {
+            base_codec::Json::Obj(fields) => {
+              for f in fields {
+                if f.0 == "news" {
+                  out.push(("news", base_codec::json_arr(lines)))
+                  news_put = true
+                } else if f.0 == "delta" {
+                  out.push(("delta", delta))
+                  delta_put = true
+                } else {
+                  out.push(f)
+                }
+              }
+            }
+            _ => ()
+          }
+          if !news_put {
+            out.push(("news", base_codec::json_arr(lines)))
+          }
+          if !delta_put {
+            out.push(("delta", delta))
+          }
+          k(Ok(base_codec::json_obj(out)))
+        })
+      }
+    }
+  })
+}
+
+/// Where a feed's newest release is kept: by the feed and the keys taken beside the release keys (in order, each once).
+fn release_slot(feed : String, keys : Array[String]) -> String {
+  let sorted : Array[String] = []
+  for k in keys {
+    if !sorted.contains(k) {
+      sorted.push(k)
+      // (put in its place: each before it smaller)
+      let mut i = sorted.length() - 1
+      while i > 0 && sorted[i] < sorted[i - 1] {
+        let t = sorted[i - 1]
+        sorted[i - 1] = sorted[i]
+        sorted[i] = t
+        i -= 1
+      }
+    }
+  }
+  let ks : Array[base_codec::Json] = []
+  for k in sorted {
+    ks.push(base_codec::json_str(k))
+  }
+  // (as JSON: no feed or key can make another's slot)
+  base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(feed), base_codec::json_arr(ks)]))
+}
+
+/// What was kept of a feed, when newer than `version` and not past its words' time (`#newest`'s `newer`).
+fn newer_of(kept : Option[ReleaseKept], version : Double, time : Int64) -> Option[(base_codec::Json, Option[vault_core::Deltas], Option[Int64])] {
+  match kept {
+    None => None
+    Some(r) => {
+      match r.expires {
+        Some(e) => if time > e {
+          return None
+        }
+        None => ()
+      }
+      match r.release {
+        Some(rel) => match release_version_code(Some(rel)) {
+          Some(code) => if code > version { Some((rel, r.deltas, r.expires)) } else { None }
+          None => None
+        }
+        None => None
+      }
+    }
+  }
+}
+
+fn ClientCore::newest_k(self : ClientCore, platform : String, version : Double, now : Bool, beta : Bool, keys : Array[String], k : (Result[Option[(base_codec::Json, Option[vault_core::Deltas], Option[Int64])], protocol::CoreError]) -> Unit) -> Unit {
+  let feed = if beta { platform + "/beta" } else { platform }
+  // (kept by the keys taken beside the release keys too: a build taken by a key one asking adds is never another's)
+  let slot = release_slot(feed, keys)
+  let time = self.asks_now()
+  let gen = self.asks.release_gen
+  let kept = self.asks.releases.get(slot)
+  // (what was read is kept until still.fail cloud says a release is out, or its signed `expires` passes; the person's
+  // own check always asks anew)
+  match kept {
+    Some(r) => if !now && (match r.expires { Some(e) => time <= e; None => true }) {
+      k(Ok(newer_of(kept, version, time)))
+      return
+    }
+    None => ()
+  }
+  let host = match self.asks.host {
+    Some(h) => h
+    None => {
+      if now {
+        k(Err(no_asks_host(self.lang)))
+      } else {
+        k(Ok(newer_of(kept, version, time)))
+      }
+      return
+    }
+  }
+  self.asks.releases.set(slot, match kept {
+    Some(r) => ReleaseKept::{ at: time, release: r.release, deltas: r.deltas, expires: r.expires }
+    None => ReleaseKept::{ at: time, release: None, deltas: None, expires: None }
+  })
+  let url = join_base_url(self.cloud_origin, "/releases/" + feed + "/latest.json")
+  let lang = self.lang
+  (host.fetch_k)("GET", url, [("cache-control", "no-cache")], None, fn(got : Result[AskReply, String]) -> Unit {
+    let reply = match got {
+      Err(said) => {
+        // (not read: asked again the next time it is asked for; nothing put back once a release was said out since)
+        if self.asks.release_gen == gen {
+          match kept {
+            Some(r) => self.asks.releases.set(slot, r)
+            None => self.asks.releases.remove(slot)
+          }
+        }
+        if now {
+          let e = host_failure(lang, said)
+          k(Err(protocol::CoreError::{ code: "app_update", message: i18n::tr(lang, "core-misc.ask.update_failed", [("error", e.message)]) }))
+        } else {
+          k(Ok(newer_of(kept, version, time)))
+        }
+        return
+      }
+      Ok(r) => r
+    }
+    let raw : Option[base_codec::Json] = if reply.status == 200 {
+      match base_codec::json_parse(vault_core::utf8_text(reply.body)) {
+        base_codec::JsonParseResult::Ok(j) => Some(j)
+        base_codec::JsonParseResult::Err(_) => None
+      }
+    } else {
+      None
+    }
+    let got_release = feed_release(platform, raw, keys, time)
+    if got_release.refused && now {
+      k(Err(protocol::CoreError::{ code: "app_update", message: i18n::tr(lang, "core-misc.ask.update_unsigned") }))
+      return
+    }
+    if now && got_release.release.is_none() {
+      k(Err(protocol::CoreError::{ code: "app_update", message: i18n::tr(lang, "core-misc.ask.update_retry") }))
+      return
+    }
+    let read = match got_release.release {
+      Some(rel) => Some(ReleaseKept::{ at: time, release: Some(rel), deltas: got_release.deltas, expires: got_release.expires })
+      None => kept
+    }
+    // (a read begun before a release was said out answers what it read, and keeps nothing)
+    if self.asks.release_gen == gen {
+      match got_release.release {
+        Some(_) => match read {
+          Some(r) => self.asks.releases.set(slot, r)
+          None => ()
+        }
+        None => ()
+      }
+    }
+    k(Ok(newer_of(read, version, self.asks_now())))
+  })
+}
+
+/// What a feed read says (`#newest` past its read): its release as conformed (`AppRelease`), none where none is
+/// taken (not one, or its words do not verify: `refused`), its deltas and when its signed words stop being taken.
+pub struct FeedRelease {
+  pub release : Option[base_codec::Json]
+  pub deltas : Option[vault_core::Deltas]
+  pub expires : Option[Int64]
+  pub refused : Bool
+}
+
+/// `platform`'s feed as read (`raw`, none where it was not a 200 of JSON) at `time` (ms), the keys `keys` taken beside
+/// the release keys (`#newest`).
+pub fn feed_release(platform : String, raw : Option[base_codec::Json], keys : Array[String], time : Int64) -> FeedRelease {
+  // (`delta` is the answer's, picked for the build asking: never the feed's own)
+  let shaped = match raw {
+    Some(base_codec::Json::Obj(fields)) => {
+      let with_delta : Array[(String, base_codec::Json)] = []
+      let mut put = false
+      for f in fields {
+        if f.0 == "delta" {
+          if !put {
+            with_delta.push(("delta", base_codec::Json::Null))
+            put = true
+          }
+        } else {
+          with_delta.push(f)
+        }
+      }
+      if !put {
+        with_delta.push(("delta", base_codec::Json::Null))
+      }
+      present::conform_ty(present::SchTy::Named("AppRelease"), base_codec::Json::Obj(with_delta))
+    }
+    Some(other) => present::conform_ty(present::SchTy::Named("AppRelease"), other)
+    None => None
+  }
+  let release = match shaped {
+    Some(base_codec::Json::Null) => None
+    other => other
+  }
+  let release_build = match release_version_code(release) {
+    Some(d) => d.to_int64()
+    None => 0L
+  }
+  let verdict = vault_core::release_verdict(platform, raw, release.is_some(), release_build, keys, floor_div_ms(time))
+  match verdict {
+    vault_core::ReleaseVerdict::Why(_) => FeedRelease::{ release: None, deltas: None, expires: None, refused: true }
+    _ =>
+    match release {
+      Some(rel) => FeedRelease::{
+        release: Some(rel),
+        deltas: Some(vault_core::feed_deltas(raw, Some(rel), vault_core::verdict_deltas_make(verdict))),
+        expires: vault_core::verdict_expires_ms(verdict),
+        refused: false,
+      }
+      None => FeedRelease::{ release: None, deltas: None, expires: None, refused: false }
+    }
+  }
+}
+
+/// `Math.floor(ms / 1000)`.
+fn floor_div_ms(ms : Int64) -> Int64 {
+  if ms >= 0L { ms / 1000L } else { (ms - 999L) / 1000L }
+}
+
+// ── picture ──
+
+fn picture_failed_err(lang : String, error : String) -> protocol::CoreError {
+  protocol::CoreError::{ code: "picture", message: i18n::tr(lang, "core-misc.ask.picture_failed", [("error", error)]) }
+}
+
+fn bad_picture_url(lang : String) -> protocol::CoreError {
+  invalid_params(i18n::tr(lang, "core-misc.ask.bad_picture_url"))
+}
+
+fn ClientCore::picture_entry(self : ClientCore, url : String) -> Option[PictureEntry] {
+  for e in self.asks.pictures {
+    if e.url == url {
+      return Some(e)
+    }
+  }
+  None
+}
+
+fn ClientCore::picture_drop(self : ClientCore, url : String) -> Unit {
+  let rest : Array[PictureEntry] = []
+  for e in self.asks.pictures {
+    if e.url != url {
+      rest.push(e)
+    }
+  }
+  self.asks.pictures.clear()
+  for e in rest {
+    self.asks.pictures.push(e)
+  }
+}
+
+/// Whether `entry` is the one held for its address (`#pictures.get(url) === own`).
+fn ClientCore::picture_is_held(self : ClientCore, entry : PictureEntry) -> Bool {
+  for e in self.asks.pictures {
+    if e.url == entry.url {
+      return e.gen == entry.gen
+    }
+  }
+  false
+}
+
+/// Past either bound, the least lately had of those settled go, but `keep_url`'s (`#trimPictures`).
+fn ClientCore::trim_pictures(self : ClientCore, keep_url : String) -> Unit {
+  if self.asks.pictures.length() <= PICTURES && self.asks.picture_bytes <= PICTURES_MEM_BYTES {
+    return
+  }
+  let rest : Array[PictureEntry] = []
+  for e in self.asks.pictures {
+    rest.push(e)
+  }
+  let out : Array[PictureEntry] = []
+  let mut size = rest.length()
+  for e in rest {
+    if size <= PICTURES && self.asks.picture_bytes <= PICTURES_MEM_BYTES {
+      out.push(e)
+      continue
+    }
+    if e.url == keep_url || !e.settled {
+      out.push(e)
+      continue
+    }
+    size -= 1
+    self.asks.picture_bytes -= e.bytes
+  }
+  self.asks.pictures.clear()
+  for e in out {
+    self.asks.pictures.push(e)
+  }
+}
+
+fn ClientCore::picture_failed_of(self : ClientCore, url : String) -> Option[(Int64, protocol::CoreError)] {
+  for f in self.asks.picture_failed {
+    if f.0 == url {
+      return Some((f.1, f.2))
+    }
+  }
+  None
+}
+
+fn ClientCore::picture_failed_put(self : ClientCore, url : String, at : Int64, e : protocol::CoreError) -> Unit {
+  if self.asks.picture_failed.length() >= PICTURES {
+    drop_failed_at(self.asks.picture_failed, 0)
+  }
+  for i in 0..<self.asks.picture_failed.length() {
+    if self.asks.picture_failed[i].0 == url {
+      self.asks.picture_failed[i] = (url, at, e)
+      return
+    }
+  }
+  self.asks.picture_failed.push((url, at, e))
+}
+
+fn ClientCore::picture_failed_drop(self : ClientCore, url : String) -> Unit {
+  for i in 0..<self.asks.picture_failed.length() {
+    if self.asks.picture_failed[i].0 == url {
+      drop_failed_at(self.asks.picture_failed, i)
+      return
+    }
+  }
+}
+
+/// A picture by its address, fetched once (those asking together share the one fetch) and kept: one kept is answered
+/// from the device. One that cannot be had is answered with what stands in for it, when something does (`picture`).
+pub fn ClientCore::picture_k(self : ClientCore, url : String, k : (Result[(String, Bytes), protocol::CoreError]) -> Unit) -> Unit {
+  let lang = self.lang
+  if !present::ask_picture_url_ok(url) {
+    k(Err(bad_picture_url(lang)))
+    return
+  }
+  match self.picture_failed_of(url) {
+    Some((at, e)) => if self.asks_now() - at < PICTURE_RETRY_MS {
+      self.stand_in_k(url, e, k)
+      return
+    }
+    None => ()
+  }
+  let (entry, fresh) = match self.picture_entry(url) {
+    Some(e) => {
+      // (the most lately had)
+      self.picture_drop(url)
+      self.asks.pictures.push(e)
+      (e, false)
+    }
+    None => {
+      self.asks.picture_gen += 1
+      let own = PictureEntry::{ url, gen: self.asks.picture_gen, settled: false, bytes: 0L, got: None, waiters: [] }
+      self.asks.pictures.push(own)
+      self.trim_pictures(url)
+      (own, true)
+    }
+  }
+  let taken = fn(got : Result[Option[(String, Bytes)], protocol::CoreError]) -> Unit {
+    match got {
+      Err(e) => {
+        if self.picture_is_held(entry) {
+          self.picture_drop(url)
+          self.asks.picture_bytes -= entry.bytes
+        }
+        self.picture_failed_put(url, self.asks_now(), e)
+        self.stand_in_k(url, e, k)
+      }
+      // (let go before it was had: fetched again by whoever asks)
+      Ok(None) => self.picture_k(url, k)
+      Ok(Some(p)) => {
+        self.picture_failed_drop(url)
+        k(Ok(p))
+      }
+    }
+  }
+  if entry.settled {
+    match entry.got {
+      Some(p) => taken(Ok(Some(p)))
+      None => taken(Ok(None))
+    }
+    return
+  }
+  entry.waiters.push(taken)
+  if fresh {
+    self.picture_fetch(entry)
+  }
+}
+
+fn ClientCore::picture_fetch(self : ClientCore, own : PictureEntry) -> Unit {
+  let url = own.url
+  let lang = self.lang
+  let settle = fn(fetched : Result[(String, Bytes), protocol::CoreError]) -> Unit {
+    let waiting : Array[(Result[Option[(String, Bytes)], protocol::CoreError]) -> Unit] = []
+    for w in own.waiters {
+      waiting.push(w)
+    }
+    own.waiters.clear()
+    match fetched {
+      Ok((kind, bytes)) => {
+        own.settled = true
+        own.bytes = bytes.length().to_int64()
+        own.got = Some((kind, bytes))
+        if self.picture_is_held(own) {
+          self.asks.picture_bytes += own.bytes
+          self.trim_pictures(url)
+        }
+        for w in waiting {
+          w(Ok(Some((kind, bytes))))
+        }
+      }
+      Err(e) => {
+        if self.picture_is_held(own) {
+          self.picture_drop(url)
+          self.asks.picture_bytes -= own.bytes
+        }
+        for w in waiting {
+          w(Err(e))
+        }
+      }
+    }
+  }
+  self.kept_picture_k(present::ask_picture_name(url), fn(kept : Option[(String, Bytes)]) -> Unit {
+    match kept {
+      Some(p) => settle(Ok(p))
+      None =>
+      match self.asks.host {
+        None => settle(Err(picture_failed_err(lang, no_asks_host(lang).message)))
+        Some(host) =>
+        (host.fetch_k)("GET", match host.picture_via { Some(via) => via(url); None => url }, [], None, fn(got : Result[AskReply, String]) -> Unit {
+          match got {
+            Err(said) => settle(Err(picture_failed_err(lang, host_failure(lang, said).message)))
+            Ok(r) => if r.status != 200 {
+              settle(Err(picture_failed_err(lang, r.status.to_string())))
+            } else {
+              let kind = match ask_header(r.headers, "content-type") {
+                Some(t) => t
+                None => ""
+              }
+              self.keep_picture_k(url, kind, r.body, fn() -> Unit { settle(Ok((kind, r.body))) })
+            }
+          }
+        })
+      }
+    }
+  })
+}
+
+/// A header's value by its name, whatever its case (`header`).
+fn ask_header(headers : Array[(String, String)], name : String) -> Option[String] {
+  let want = ascii_lower(name)
+  for h in headers {
+    if ascii_lower(h.0) == want {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+/// A picture by its address as the device holds it, never waiting on the network: kept (or what stands in for it),
+/// else none (no bytes, the kind ""), its fetch set off meanwhile so that the asking that follows shares it
+/// (`pictureKept`).
+pub fn ClientCore::picture_kept_k(self : ClientCore, url : String, k : (Result[(String, Bytes), protocol::CoreError]) -> Unit) -> Unit {
+  if !present::ask_picture_url_ok(url) {
+    k(Err(bad_picture_url(self.lang)))
+    return
+  }
+  self.kept_picture_k(present::ask_picture_name(url), fn(kept : Option[(String, Bytes)]) -> Unit {
+    match kept {
+      Some(p) => {
+        k(Ok(p))
+        return
+      }
+      None => ()
+    }
+    match self.picture_failed_of(url) {
+      Some((at, e)) => if self.asks_now() - at < PICTURE_RETRY_MS {
+        self.stand_in_k(url, e, fn(r : Result[(String, Bytes), protocol::CoreError]) -> Unit {
+          match r {
+            Ok(p) => k(Ok(p))
+            Err(_) => k(Ok(("", Bytes::new(0))))
+          }
+        })
+        return
+      }
+      None => ()
+    }
+    if self.picture_entry(url).is_none() {
+      self.picture_k(url, fn(_ : Result[(String, Bytes), protocol::CoreError]) -> Unit { () })
+    }
+    k(Ok(("", Bytes::new(0))))
+  })
+}
+
+/// Follows the accounts' pictures (`follow`): one changed has its last one stand in for it until it is had (its new
+/// address not reached yet, as a Google account's where Google cannot be). The first list said is where it begins.
+pub fn ClientCore::asks_accounts_said(self : ClientCore, accounts : Array[(String, String)]) -> Unit {
+  if !self.asks.accounts_known {
+    self.asks.accounts_known = true
+    for a in accounts {
+      self.asks.accounts_was.set(a.0, a.1)
+    }
+    return
+  }
+  for a in accounts {
+    let (sub, picture) = a
+    let before = self.asks.accounts_was.get(sub)
+    self.asks.accounts_was.set(sub, picture)
+    match before {
+      Some(b) => if b.length() > 0 && picture.length() > 0 && b != picture {
+        self.asks.changed.push((b, picture))
+        self.take_changed_k(fn() -> Unit { () })
+      }
+      None => ()
+    }
+  }
+}
+
+/// The accounts' pictures changed, taken in turn (`#takeChanged`): one at a time, those waiting after it.
+fn ClientCore::take_changed_k(self : ClientCore, k : () -> Unit) -> Unit {
+  if self.asks.taking {
+    self.asks.taking_waiters.push(fn() -> Unit { self.take_changed_k(k) })
+    return
+  }
+  self.asks.taking = true
+  let todo : Array[(String, String)] = []
+  for c in self.asks.changed {
+    todo.push(c)
+  }
+  self.asks.changed.clear()
+  self.take_changed_from(todo, 0, k)
+}
+
+/// The accounts' pictures changed taken one after another from `i` (a call of its own each, holding no loop of
+/// closures: what a picture's answer holds is let go of as it ends).
+fn ClientCore::take_changed_from(self : ClientCore, todo : Array[(String, String)], i : Int, k : () -> Unit) -> Unit {
+  if i >= todo.length() {
+    self.asks.taking = false
+    k()
+    if self.asks.taking_waiters.length() > 0 {
+      let next = self.asks.taking_waiters[0]
+      let rest : Array[() -> Unit] = []
+      for j in 1..<self.asks.taking_waiters.length() {
+        rest.push(self.asks.taking_waiters[j])
+      }
+      self.asks.taking_waiters.clear()
+      for w in rest {
+        self.asks.taking_waiters.push(w)
+      }
+      next()
+    }
+    return
+  }
+  self.picture_replaced_k(todo[i].0, todo[i].1, fn() -> Unit { self.take_changed_from(todo, i + 1, k) })
+}
+
+/// `now` is the picture `before` was: until `now` is had, `before` (when kept) is answered for it (`replaced`).
+pub fn ClientCore::picture_replaced_k(self : ClientCore, before : String, now : String, k : () -> Unit) -> Unit {
+  self.pictures_index_k(fn(kept : present::PicturesKept) -> Unit {
+    let from = present::ask_picture_name(before)
+    let to = present::ask_picture_name(now)
+    let other = if present::ask_has_kept(kept, from) { Some(from) } else { present::ask_stand_in_of(kept, from) }
+    match other {
+      Some(o) => if !present::ask_has_kept(kept, to) {
+        present::ask_set_stand_in(kept, to, o)
+        self.write_pictures_index_k(kept, k)
+        return
+      }
+      None => ()
+    }
+    k()
+  })
+}
+
+/// What stands in for `url`, or `error` (`#standIn`).
+fn ClientCore::stand_in_k(self : ClientCore, url : String, error : protocol::CoreError, k : (Result[(String, Bytes), protocol::CoreError]) -> Unit) -> Unit {
+  self.take_changed_k(fn() -> Unit {
+    self.pictures_index_k(fn(kept : present::PicturesKept) -> Unit {
+      match present::ask_stand_in_of(kept, present::ask_picture_name(url)) {
+        None => k(Err(error))
+        Some(other) =>
+        self.kept_picture_k(other, fn(p : Option[(String, Bytes)]) -> Unit {
+          match p {
+            Some(x) => k(Ok(x))
+            None => k(Err(error))
+          }
+        })
+      }
+    })
+  })
+}
+
+/// What is kept on the device, read once (`#index`).
+fn ClientCore::pictures_index_k(self : ClientCore, k : (present::PicturesKept) -> Unit) -> Unit {
+  match self.asks.kept {
+    Some(kept) => {
+      k(kept)
+      return
+    }
+    None => ()
+  }
+  self.asks.kept_waiters.push(k)
+  if self.asks.kept_reading {
+    return
+  }
+  self.asks.kept_reading = true
+  let done = fn(raw : Option[base_codec::Json]) -> Unit {
+    let kept = match self.asks.kept {
+      Some(x) => x
+      None => {
+        let x = present::ask_read_kept(raw)
+        self.asks.kept = Some(x)
+        x
+      }
+    }
+    self.asks.kept_reading = false
+    let waiting : Array[(present::PicturesKept) -> Unit] = []
+    for w in self.asks.kept_waiters {
+      waiting.push(w)
+    }
+    self.asks.kept_waiters.clear()
+    for w in waiting {
+      w(kept)
+    }
+  }
+  match self.asks.host {
+    None => done(None)
+    Some(host) =>
+    (host.kept.get_k)(PICTURES_KEY, fn(r : Result[Option[Bytes], String]) -> Unit {
+      match r {
+        Ok(Some(b)) =>
+        match base_codec::json_parse(vault_core::utf8_text(b)) {
+          base_codec::JsonParseResult::Ok(j) => done(Some(j))
+          base_codec::JsonParseResult::Err(_) => done(None)
+        }
+        _ => done(None)
+      }
+    })
+  }
+}
+
+/// Writes what is kept down, best effort (`#writeIndex`).
+fn ClientCore::write_pictures_index_k(self : ClientCore, kept : present::PicturesKept, k : () -> Unit) -> Unit {
+  let doc = present::ask_kept_json(kept)
+  match self.asks.host {
+    None => k()
+    Some(host) => (host.kept.set_k)(PICTURES_KEY, base_codec::json_stringify(doc).to_bytes(), fn(_ : Result[Unit, String]) -> Unit { k() })
+  }
+}
+
+/// A kept picture by its name, now the most lately had; none when none is (`#keptPicture`).
+fn ClientCore::kept_picture_k(self : ClientCore, name : String, k : (Option[(String, Bytes)]) -> Unit) -> Unit {
+  self.pictures_index_k(fn(kept : present::PicturesKept) -> Unit {
+    let mut at = -1
+    for i in 0..<kept.kept.length() {
+      if at < 0 && kept.kept[i].0 == name {
+        at = i
+      }
+    }
+    if at < 0 {
+      k(None)
+      return
+    }
+    let host = match self.asks.host {
+      Some(h) => h
+      None => {
+        k(None)
+        return
+      }
+    }
+    (host.kept.get_k)("picture-" + name, fn(r : Result[Option[Bytes], String]) -> Unit {
+      let bytes = match r {
+        Ok(Some(b)) => b
+        _ => {
+          k(None)
+          return
+        }
+      }
+      let mut cut = -1
+      for i in 0..<bytes.length() {
+        if cut < 0 && bytes[i].to_int() == 10 {
+          cut = i
+        }
+      }
+      if cut < 0 {
+        k(None)
+        return
+      }
+      // (written down with the next one kept: a picture had is not a write; looked for again, as another may have moved it)
+      let mut now_at = -1
+      for i in 0..<kept.kept.length() {
+        if now_at < 0 && kept.kept[i].0 == name {
+          now_at = i
+        }
+      }
+      if now_at >= 0 {
+        let e = kept.kept[now_at]
+        drop_kept_at(kept.kept, now_at)
+        kept.kept.push(e)
+      }
+      let kind_b = Bytes::new(cut)
+      for i in 0..<cut {
+        kind_b[i] = bytes[i]
+      }
+      let rest = Bytes::new(bytes.length() - cut - 1)
+      for i in 0..<rest.length() {
+        rest[i] = bytes[cut + 1 + i]
+      }
+      k(Some((vault_core::utf8_text(kind_b), rest)))
+    })
+  })
+}
+
+/// Keeps a picture fetched, best effort: the least lately had go past the bounds (`#keep`).
+fn ClientCore::keep_picture_k(self : ClientCore, url : String, kind : String, body : Bytes, k : () -> Unit) -> Unit {
+  self.pictures_index_k(fn(kept : present::PicturesKept) -> Unit {
+    let host = match self.asks.host {
+      Some(h) => h
+      None => {
+        k()
+        return
+      }
+    }
+    let name = present::ask_picture_name(url)
+    let head = without_newlines(kind) + "\n"
+    let head_b = head.to_bytes()
+    let total = head_b.length() + body.length()
+    if total.to_int64() > PICTURES_BYTES {
+      k()
+      return
+    }
+    let bytes = Bytes::new(total)
+    for i in 0..<head_b.length() {
+      bytes[i] = head_b[i]
+    }
+    for i in 0..<body.length() {
+      bytes[head_b.length() + i] = body[i]
+    }
+    (host.kept.set_k)("picture-" + name, bytes, fn(w : Result[Unit, String]) -> Unit {
+      match w {
+        Err(_) => {
+          k()
+          return
+        }
+        Ok(_) => ()
+      }
+      let rest : Array[(String, Int64)] = []
+      for e in kept.kept {
+        if e.0 != name {
+          rest.push(e)
+        }
+      }
+      rest.push((name, total.to_int64()))
+      kept.kept.clear()
+      for e in rest {
+        kept.kept.push(e)
+      }
+      present::ask_drop_stand_in(kept, name)
+      let mut sum = 0L
+      for e in kept.kept {
+        sum += e.1
+      }
+      let gone : Array[String] = []
+      while kept.kept.length() > PICTURES_KEPT || sum > PICTURES_BYTES {
+        let (g, size) = kept.kept[0]
+        drop_kept_at(kept.kept, 0)
+        sum -= size
+        gone.push(g)
+      }
+      self.pictures_gone_k(host, kept, gone, 0, k)
+    })
+  })
+}
+
+fn drop_failed_at(xs : Array[(String, Int64, protocol::CoreError)], at : Int) -> Unit {
+  let rest : Array[(String, Int64, protocol::CoreError)] = []
+  for i in 0..<xs.length() {
+    if i != at {
+      rest.push(xs[i])
+    }
+  }
+  xs.clear()
+  for x in rest {
+    xs.push(x)
+  }
+}
+
+fn drop_kept_at(xs : Array[(String, Int64)], at : Int) -> Unit {
+  let rest : Array[(String, Int64)] = []
+  for i in 0..<xs.length() {
+    if i != at {
+      rest.push(xs[i])
+    }
+  }
+  xs.clear()
+  for x in rest {
+    xs.push(x)
+  }
+}
+
+/// `kind.replaceAll("\n", "")`.
+fn without_newlines(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c != 10 {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+/// Whether a cloud is a dev cloud on this machine (`present::ask_dev_cloud`), for `core_runtime`'s `dev.signIn`.
+pub fn ask_dev_cloud(origin : String) -> Bool {
+  present::ask_dev_cloud(origin)
+}
+
+/// Bytes read as `TextDecoder` reads them (`vault_core::utf8_text`), for `core_runtime`.
+pub fn ask_text_of(b : Bytes) -> String {
+  vault_core::utf8_text(b)
+}
+
+/// The pictures past the bounds let go of from `i`, one after another, then what is kept written down (a call of its
+/// own each, holding no loop of closures: the body just kept is let go of as it ends).
+fn ClientCore::pictures_gone_k(self : ClientCore, host : AsksHost, kept : present::PicturesKept, gone : Array[String], i : Int, k : () -> Unit) -> Unit {
+  if i >= gone.length() {
+    self.write_pictures_index_k(kept, k)
+    return
+  }
+  (host.kept.delete_k)("picture-" + gone[i], fn(_ : Result[Unit, String]) -> Unit { self.pictures_gone_k(host, kept, gone, i + 1, k) })
+}

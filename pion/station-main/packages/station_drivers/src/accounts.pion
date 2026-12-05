@@ -1,15 +1,14 @@
-// Accounts, model catalog, multi-vendor quota & reset parsing (`claude`, `codex`,
-// `agy`, `opencode`, `kimi`, `colab`, `cursor`, `copilot`), pace weights, cooldowns,
-// and profile selection / failover with local + cross-station `maxConcurrentSessions`
-// slot coordination.
+import "station_common"
+// Accounts, model catalog, stored quota & overage-credit helpers, pace weights,
+// cooldowns, and profile selection / failover with local + cross-station
+// `maxConcurrentSessions` slot coordination.
 
 import "base_codec"
 import "crypto"
 
-pub let DAY_MINUTES : Int = 1440
-pub let WEEK_MINUTES : Int = 10080
 pub let DAY_MS : Int64 = 86400000L
 pub let CROWDED_PERCENT : Int = 80
+pub let NEAR_EXHAUSTED_PERCENT : Int = 96
 pub let MIN_WEIGHT : Double = 0.01
 pub let CAPPED_ACCOUNT_MAX_PACE : Double = 1.0
 pub let DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS : Int = 8
@@ -46,7 +45,7 @@ pub fn ModelCatalogStore::new() -> ModelCatalogStore {
 }
 
 pub fn normalize_model_key(model : String) -> String {
-  let mut s = ascii_lower(str_trim(model))
+  let mut s = station_common::ascii_lower(station_common::trim_ascii(model))
   let slash = last_index_of_byte(s, 47)
   if slash >= 0 {
     s = str_slice_bytes(s, slash + 1, s.to_bytes().length())
@@ -121,16 +120,6 @@ pub enum ResetKind {
   Credit
 }
 
-pub fn reset_kind_to_str(k : ResetKind) -> String {
-  match k {
-    ResetKind::Session => "session"
-    ResetKind::Weekly => "weekly"
-    ResetKind::Model => "model"
-    ResetKind::Full => "full"
-    ResetKind::Credit => "credit"
-  }
-}
-
 pub struct QuotaReset {
   pub id : String
   pub kind : ResetKind
@@ -139,11 +128,21 @@ pub struct QuotaReset {
   pub usable : Bool
 }
 
+pub struct QuotaCredits {
+  pub has_credits : Bool
+  pub unlimited : Bool
+  pub balance : Option[String]
+  /// Past its included allowance the provider bills further use to a budget the account turned on (Copilot's
+  /// additional budget), so a used-up window does not stop it (`overage`).
+  pub overage : Bool
+}
+
 pub struct ProfileQuota {
   pub state : String // "ok" | "unsupported" | "unavailable" | "blocked"
   pub windows : Array[QuotaWindow]
   pub scoped : Array[QuotaWindow]
   pub resets : Array[QuotaReset]
+  pub credits : Option[QuotaCredits]
   pub extra_usage : Option[Bool]
   pub detail : Option[String]
   pub checked_at : Int64
@@ -160,6 +159,7 @@ pub struct ProfileHealth {
   pub check : Option[ProfileCheck]
   pub quota : Option[ProfileQuota]
   pub spent : Bool
+  pub host_unreachable : Bool
 }
 
 pub fn ProfileHealth::ok(windows : Array[QuotaWindow]) -> ProfileHealth {
@@ -170,11 +170,13 @@ pub fn ProfileHealth::ok(windows : Array[QuotaWindow]) -> ProfileHealth {
       windows: windows,
       scoped: [],
       resets: [],
+      credits: None,
       extra_usage: None,
       detail: None,
       checked_at: 0L,
     }),
     spent: false,
+    host_unreachable: false,
   }
 }
 
@@ -197,260 +199,6 @@ pub fn percent_clamped(n : Double) -> Int {
   }
 }
 
-pub fn window_label(minutes : Option[Int], fallback : String) -> String {
-  match minutes {
-    None => fallback
-    Some(m) => {
-      if m <= 0 {
-        return fallback
-      }
-      if m <= 360 {
-        return round_half_away(m.to_double() / 60.0).to_string() + " 小时"
-      }
-      if m >= 6 * DAY_MINUTES && m <= 8 * DAY_MINUTES {
-        return "每周"
-      }
-      if m >= 27 * DAY_MINUTES {
-        return "每月"
-      }
-      round_half_away(m.to_double() / DAY_MINUTES.to_double()).to_string() + " 天"
-    }
-  }
-}
-
-pub fn is_account_blocked(text : String) -> Bool {
-  let lower = ascii_lower(text)
-  any_contains(
-    lower,
-    [
-      "on hold",
-      "restricted",
-      "suspend",
-      "disabled",
-      "deactivat",
-      "banned",
-      "terminated",
-      "violat",
-      "can't receive replies",
-      "cannot receive replies",
-      "verification portal",
-    ],
-  )
-}
-
-/// Parse Claude OAuth usage response (5-hour, weekly, scoped Fable, extra_usage,
-/// and `juniper_tide` / `cedar_ember` limit resets).
-pub fn parse_claude_usage(body : base_codec::Json) -> ProfileQuota {
-  let windows : Array[QuotaWindow] = []
-  let keys : Array[(String, String, Int)] = [
-    ("five_hour", "5 小时", 300),
-    ("seven_day", "每周", WEEK_MINUTES),
-    ("seven_day_opus", "每周 · Opus", WEEK_MINUTES),
-    ("seven_day_sonnet", "每周 · Sonnet", WEEK_MINUTES),
-  ]
-  for i in 0..<keys.length() {
-    let (k, label, mins) = keys[i]
-    match json_get_field(body, k) {
-      Some(obj) => {
-        match json_get_num(obj, "utilization") {
-          Some(u) => {
-            windows.push(QuotaWindow::{
-              label: label,
-              used_percent: percent_clamped(u),
-              resets_at: parse_epoch_ms(json_get_field(obj, "resets_at")),
-              minutes: Some(mins),
-              model_scope: None,
-            })
-          }
-          None => ()
-        }
-      }
-      None => ()
-    }
-  }
-  let scoped : Array[QuotaWindow] = []
-  match json_get_arr(body, "limits") {
-    Some(arr) => {
-      for i in 0..<arr.length() {
-        let item = arr[i]
-        if !opt_str_eq(json_get_str(item, "group"), Some("weekly")) {
-          continue
-        }
-        let name = match json_get_field(item, "scope") {
-          Some(sc) => match json_get_field(sc, "model") {
-            Some(m) => json_get_str(m, "display_name")
-            None => None
-          }
-          None => None
-        }
-        match name {
-          Some(nm) => {
-            let trimmed = str_trim(nm)
-            if trimmed != "" {
-              let pct = match json_get_num(item, "percent") {
-                Some(p) => percent_clamped(p)
-                None => 0
-              }
-              scoped.push(QuotaWindow::{
-                label: "每周 · " + trimmed,
-                used_percent: pct,
-                resets_at: parse_epoch_ms(json_get_field(item, "resets_at")),
-                minutes: Some(WEEK_MINUTES),
-                model_scope: Some(trimmed),
-              })
-            }
-          }
-          None => ()
-        }
-      }
-    }
-    None => ()
-  }
-  let extra_usage = match json_get_field(body, "extra_usage") {
-    Some(eu) => json_get_bool(eu, "is_enabled")
-    None => None
-  }
-  let resets : Array[QuotaReset] = []
-  match json_get_field(body, "juniper_tide") {
-    Some(tide) => {
-      if opt_bool_eq(json_get_bool(tide, "eligible"), Some(true)) &&
-      opt_str_eq(json_get_str(tide, "arm"), Some("reset")) &&
-      opt_bool_eq(json_get_bool(tide, "available"), Some(true)) {
-        resets.push(QuotaReset::{ id: "session", kind: ResetKind::Session, model: None, left: 1, usable: true })
-      }
-    }
-    None => ()
-  }
-  match json_get_field(body, "cedar_ember") {
-    Some(ember) => {
-      if opt_bool_eq(json_get_bool(ember, "eligible"), Some(true)) {
-        match json_get_arr(ember, "grants") {
-          Some(grants) => {
-            for i in 0..<grants.length() {
-              let g = grants[i]
-              let left = match json_get_num(g, "resets_left") {
-                Some(n) => n.to_int()
-                None => 0
-              }
-              if left <= 0 || opt_bool_eq(json_get_bool(g, "paused"), Some(true)) {
-                continue
-              }
-              let kind = if opt_bool_eq(json_get_bool(g, "gives_back_weekly"), Some(true)) || opt_str_eq(json_get_str(g, "type"), Some("fable")) {
-                ResetKind::Model
-              } else if opt_str_eq(json_get_str(g, "type"), Some("session")) {
-                ResetKind::Session
-              } else if opt_str_eq(json_get_str(g, "type"), Some("weekly")) {
-                ResetKind::Weekly
-              } else {
-                ResetKind::Full
-              }
-              let usable_now = opt_bool_eq(json_get_bool(g, "usable_now"), Some(true))
-              let m = match kind {
-                ResetKind::Model => Some("Fable")
-                _ => None
-              }
-              resets.push(QuotaReset::{
-                id: reset_kind_to_str(kind),
-                kind: kind,
-                model: m,
-                left: left,
-                usable: usable_now,
-              })
-            }
-          }
-          None => ()
-        }
-      }
-    }
-    None => ()
-  }
-  ProfileQuota::{
-    state: "ok",
-    windows: windows,
-    scoped: scoped,
-    resets: resets,
-    extra_usage: extra_usage,
-    detail: None,
-    checked_at: 0L,
-  }
-}
-
-/// Parse Codex `account/rateLimits/read` windows (`primary`, `secondary`).
-pub fn parse_codex_windows(result : base_codec::Json) -> Array[QuotaWindow] {
-  let limits = match json_get_field(result, "rateLimits") {
-    Some(rl) => rl
-    None => result
-  }
-  let out : Array[QuotaWindow] = []
-  let pairs : Array[(String, String, Int)] = [("primary", "5 小时", 300), ("secondary", "每周", WEEK_MINUTES)]
-  for i in 0..<pairs.length() {
-    let (k, fallback, def_mins) = pairs[i]
-    match json_get_field(limits, k) {
-      Some(w) => {
-        let mins = match json_get_num(w, "windowDurationMins") {
-          Some(n) => if n > 0.0 { n.to_int() } else { def_mins }
-          None => def_mins
-        }
-        let used = match json_get_num(w, "usedPercent") {
-          Some(u) => percent_clamped(u)
-          None => 0
-        }
-        out.push(QuotaWindow::{
-          label: window_label(Some(mins), fallback),
-          used_percent: used,
-          resets_at: parse_epoch_ms(json_get_field(w, "resetsAt")),
-          minutes: Some(mins),
-          model_scope: None,
-        })
-      }
-      None => ()
-    }
-  }
-  out
-}
-
-pub fn agy_scope_for_model(model : String) -> String {
-  let bare = normalize_model_key(model)
-  if bare == "" || str_starts_with(bare, "gemini") || str_starts_with(bare, "gemma") {
-    "gemini"
-  } else {
-    "3p"
-  }
-}
-
-/// Kimi token renewal due check: less than half its life left (min 5 minutes).
-pub fn kimi_due(expires_at : Int64, life_ms : Int64, now_ms : Int64) -> Bool {
-  let half = life_ms / 2L
-  let margin = if half > 300000L { half } else { 300000L }
-  expires_at - now_ms < margin
-}
-
-/// Parse Colab `/tun/m/ccu-info` stripping Google's `)]}'\n` XSSI prefix.
-pub fn parse_colab_ccu_info(raw : String) -> Option[(Double, Double, Int)] {
-  let clean = if str_starts_with(raw, ")]}'\n") {
-    str_slice_bytes(raw, 5, raw.to_bytes().length())
-  } else {
-    raw
-  }
-  let v = match base_codec::json_parse(clean) {
-    base_codec::JsonParseResult::Ok(parsed) => parsed
-    base_codec::JsonParseResult::Err(_) => return None
-  }
-  let balance = match json_get_num(v, "currentBalance") {
-    Some(n) => n
-    None => 0.0
-  }
-  let rate = match json_get_num(v, "consumptionRateHourly") {
-    Some(n) => n
-    None => 0.0
-  }
-  let count = match json_get_num(v, "assignmentsCount") {
-    Some(n) => n.to_int()
-    None => 0
-  }
-  Some((balance, rate, count))
-}
-
 fn parse_epoch_ms(item : Option[base_codec::Json]) -> Option[Int64] {
   match item {
     Some(base_codec::Json::Num(n, _)) => {
@@ -462,23 +210,6 @@ fn parse_epoch_ms(item : Option[base_codec::Json]) -> Option[Int64] {
     }
     _ => None
   }
-}
-
-pub fn spend_scopes(runtime : String, model : String) -> Array[String] {
-  let bare = normalize_model_key(model)
-  if runtime == "claude" && (str_contains(bare, "fable") || str_contains(bare, "mythos")) {
-    return ["Fable", ""]
-  }
-  if runtime == "agy" {
-    if bare == "" || str_starts_with(bare, "gemini") || str_starts_with(bare, "gemma") {
-      if str_contains(bare, "argon") {
-        return ["gemini", "Argon"]
-      }
-      return ["gemini"]
-    }
-    return ["3p"]
-  }
-  [""]
 }
 
 // ---------------------------------------------------------------------------
@@ -507,15 +238,6 @@ pub fn AccountCooldowns::mark(self : AccountCooldowns, profile_id : String, unti
     }
   }
   self.entries.push(AccountCooldown::{ profile_id: profile_id, until_ms: until_ms, reason: reason })
-}
-
-pub fn AccountCooldowns::is_cooling(self : AccountCooldowns, profile_id : String, now_ms : Int64) -> Bool {
-  for i in 0..<self.entries.length() {
-    if self.entries[i].profile_id == profile_id && self.entries[i].until_ms > now_ms {
-      return true
-    }
-  }
-  false
 }
 
 /// Injectable signals for profile selection, including local + cross-station
@@ -668,30 +390,122 @@ pub fn quota_unavailable(h : ProfileHealth) -> Bool {
   }
 }
 
-pub fn profile_usable(h : ProfileHealth, now_ms : Int64) -> Bool {
-  !h.spent && signs_in(h) && quota_used_max(h.quota, now_ms) < 100
+pub fn quota_within_windows(quota : Option[ProfileQuota], now_ms : Int64) -> Bool {
+  quota_used_max(quota, now_ms) < 100
 }
 
-pub fn profile_serves_model(p : Profile, model : Option[String]) -> Bool {
-  match model {
-    None => true
-    Some(m) => {
-      if m == "" {
-        return true
+fn parse_positive_credit_balance(raw : String) -> Bool {
+  if station_common::str_contains(raw, "/") {
+    return false
+  }
+  let mut s = station_common::trim_ascii(raw)
+  if station_common::str_has_prefix(s, "$") {
+    s = station_common::trim_ascii(str_slice_bytes(s, 1, s.to_bytes().length()))
+  }
+  if s == "" {
+    return false
+  }
+  let bs = s.to_bytes()
+  let mut seen_dot = false
+  let mut seen_digit = false
+  let mut seen_nonzero = false
+  for i in 0..<bs.length() {
+    let c = bs[i].to_int() & 0xFF
+    if c == 46 {
+      if seen_dot {
+        return false
       }
-      let target = normalize_model_key(m)
-      match p.model {
-        Some(pm) => if normalize_model_key(pm) == target { return true }
-        None => ()
+      seen_dot = true
+    } else if c >= 48 && c <= 57 {
+      seen_digit = true
+      if c > 48 {
+        seen_nonzero = true
       }
-      for i in 0..<p.models.length() {
-        if normalize_model_key(p.models[i]) == target {
-          return true
-        }
-      }
-      false
+    } else {
+      return false
     }
   }
+  seen_digit && seen_nonzero
+}
+
+pub fn quota_overage_credits(quota : Option[ProfileQuota]) -> Bool {
+  match quota {
+    Some(q) => {
+      if q.state != "ok" {
+        return false
+      }
+      match q.credits {
+        Some(c) => {
+          if !c.has_credits {
+            return false
+          }
+          if c.unlimited || c.overage {
+            return true
+          }
+          match c.balance {
+            Some(bal) => parse_positive_credit_balance(bal)
+            None => false
+          }
+        }
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+pub fn profile_usable(h : ProfileHealth, now_ms : Int64) -> Bool {
+  !h.spent && signs_in(h) && (quota_within_windows(h.quota, now_ms) || quota_overage_credits(h.quota))
+}
+
+/// Parses a persisted `profile_status.quota_json` string into `ProfileQuota`.
+pub fn parse_stored_profile_quota(raw : String) -> Option[ProfileQuota] {
+  let obj = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return None
+  }
+  let state = match station_common::json_str_field(obj, "state") {
+    Some(s) => s
+    None => return None
+  }
+  let windows = parse_quota_windows(base_codec::json_get(obj, "windows"))
+  let scoped = parse_quota_windows(base_codec::json_get(obj, "scoped"))
+  let credits = match base_codec::json_get(obj, "credits") {
+    Some(c) => {
+      let has = match station_common::json_bool_field(c, "hasCredits") {
+        Some(b) => b
+        None => false
+      }
+      let unlim = match station_common::json_bool_field(c, "unlimited") {
+        Some(b) => b
+        None => false
+      }
+      let bal = match station_common::json_str_field(c, "balance") {
+        Some(s) => Some(s)
+        None => match json_get_num(c, "balance") {
+          Some(n) => Some(n.to_string())
+          None => None
+        }
+      }
+      let overage = station_common::json_bool_field(c, "overage") == Some(true)
+      Some(QuotaCredits::{ has_credits: has, unlimited: unlim, balance: bal, overage: overage })
+    }
+    None => None
+  }
+  let checked_at = match parse_epoch_ms(base_codec::json_get(obj, "checkedAt")) {
+    Some(ms) => ms
+    None => 0L
+  }
+  Some(ProfileQuota::{
+    state: state,
+    windows: windows,
+    scoped: scoped,
+    resets: [],
+    credits: credits,
+    extra_usage: None,
+    detail: station_common::json_str_field(obj, "detail"),
+    checked_at: checked_at,
+  })
 }
 
 /// Pick the best profile matching `station/src/sessions/pool.ts` `pickProfile`,
@@ -710,21 +524,28 @@ pub fn pick_profile(
   let mut serving : Array[Int] = []
   for i in 0..<candidates.length() {
     let p = candidates[i]
-    healths.push((signals.health_fn)(p.id))
+    healths.push(health_for_model((signals.health_fn)(p.id), p, model))
     if profile_serves_model(p, model) {
       serving.push(i)
     }
   }
   if serving.length() == 0 {
-    if strict {
-      let name = match model {
-        Some(m) => m
-        None => ""
+    let missing = fn() -> String {
+      match model {
+        Some(m) if m.length() > 0 => "no profile has " + m + " enabled; enable it on a profile first"
+        _ => "no profile has any model enabled; enable a model on a profile first"
       }
-      return Err("no profile has " + name + " enabled; enable it on a profile first")
+    }
+    if strict {
+      return Err(missing())
     }
     for i in 0..<candidates.length() {
-      serving.push(i)
+      if !profile_refuses_model(candidates[i], model) {
+        serving.push(i)
+      }
+    }
+    if serving.length() == 0 {
+      return Err(missing())
     }
   }
   let now = signals.now_ms
@@ -745,10 +566,20 @@ pub fn pick_profile(
       }
     }
   }
+  let filter_reachable = fn(list : Array[Int]) -> Array[Int] {
+    let out : Array[Int] = []
+    for k in 0..<list.length() {
+      if !healths[list[k]].host_unreachable {
+        out.push(list[k])
+      }
+    }
+    out
+  }
   let filter_healthy = fn(list : Array[Int]) -> Array[Int] {
     let out : Array[Int] = []
     for k in 0..<list.length() {
-      if !quota_unavailable(healths[list[k]]) {
+      let h = healths[list[k]]
+      if !quota_unavailable(h) && !h.host_unreachable {
         out.push(list[k])
       }
     }
@@ -772,24 +603,36 @@ pub fn pick_profile(
   }
   let paid_healthy = filter_healthy(paid)
   let paid_healthy_uncapped = filter_uncapped(paid_healthy)
+  let paid_reachable = filter_reachable(paid)
+  let paid_reachable_uncapped = filter_uncapped(paid_reachable)
   let paid_uncapped = filter_uncapped(paid)
   let fit_healthy = filter_healthy(fit)
+  let fit_reachable = filter_reachable(fit)
   let signed_in_healthy = filter_healthy(signed_in)
+  let signed_in_reachable = filter_reachable(signed_in)
 
   let pool = if paid_healthy_uncapped.length() > 0 {
     paid_healthy_uncapped
+  } else if paid_reachable_uncapped.length() > 0 {
+    paid_reachable_uncapped
   } else if paid_uncapped.length() > 0 {
     paid_uncapped
   } else if paid_healthy.length() > 0 {
     paid_healthy
+  } else if paid_reachable.length() > 0 {
+    paid_reachable
   } else if paid.length() > 0 {
     paid
   } else if fit_healthy.length() > 0 {
     fit_healthy
+  } else if fit_reachable.length() > 0 {
+    fit_reachable
   } else if fit.length() > 0 {
     fit
   } else if signed_in_healthy.length() > 0 {
     signed_in_healthy
+  } else if signed_in_reachable.length() > 0 {
+    signed_in_reachable
   } else if signed_in.length() > 0 {
     signed_in
   } else {
@@ -827,6 +670,13 @@ fn effective_urgency(p : Profile, h : ProfileHealth, signals : PoolSignals) -> U
   u
 }
 
+pub fn api_key_priority(p : Profile) -> Int {
+  match p.priority {
+    Some(n) if n >= 0 => n
+    _ => 2147483647
+  }
+}
+
 fn rank_better(
   candidates : Array[Profile],
   healths : Array[ProfileHealth],
@@ -836,6 +686,23 @@ fn rank_better(
 ) -> Bool {
   let pa = candidates[a]
   let pb = candidates[b]
+  let ba = billed_per_use(pa)
+  let bb = billed_per_use(pb)
+  if ba != bb {
+    return !ba
+  }
+  if ba && bb {
+    let prio_a = api_key_priority(pa)
+    let prio_b = api_key_priority(pb)
+    if prio_a != prio_b {
+      return prio_a < prio_b
+    }
+  }
+  let over_a = !quota_within_windows(healths[a].quota, signals.now_ms)
+  let over_b = !quota_within_windows(healths[b].quota, signals.now_ms)
+  if over_a != over_b {
+    return !over_a
+  }
   let ua = effective_urgency(pa, healths[a], signals)
   let ub = effective_urgency(pb, healths[b], signals)
   if ua.crowded != ub.crowded {
@@ -847,23 +714,6 @@ fn rank_better(
     return share_a < share_b
   }
   (signals.last_picked_fn)(pa.id) < (signals.last_picked_fn)(pb.id)
-}
-
-/// Failover to the next best profile after `failed_id` hit a limit or error.
-pub fn failover_profile(
-  candidates : Array[Profile],
-  failed_id : String,
-  model : Option[String],
-  signals : PoolSignals,
-  strict : Bool,
-) -> Result[Profile, String] {
-  let rest : Array[Profile] = []
-  for i in 0..<candidates.length() {
-    if candidates[i].id != failed_id {
-      rest.push(candidates[i])
-    }
-  }
-  pick_profile(rest, model, signals, strict)
 }
 
 /// 1:1 aligned with `station/src/sessions/config.ts` `profilesFor`:
@@ -916,54 +766,4 @@ pub fn pick_profile_for_workspace_checked(
     Err(e) => return Err(e)
   }
   pick_profile_for_workspace(profiles, runtime, workspace, home_workspace, model, signals, strict)
-}
-
-// ---------------------------------------------------------------------------
-// Antigravity CLI `directQuota` policy (`f5bbb1cbf3` #8859)
-// ---------------------------------------------------------------------------
-
-/// Default for `agyQuota(..., direct)`: `false` unless explicitly turned on (`Some(true)`).
-pub fn agy_quota_uses_direct(direct : Option[Bool]) -> Bool {
-  match direct {
-    Some(true) => true
-    _ => false
-  }
-}
-
-/// Whether `profile` should use direct Google Cloud Code API quota fallback beside `agy -p /usage`.
-/// Only true for Antigravity CLI subscription profiles with `direct_quota == true`.
-pub fn agy_direct_quota_enabled(p : Profile) -> Bool {
-  let is_agy = match p.runtime {
-    Some(r) => runtime_kind_eq(r, RuntimeKind::Agy)
-    None => false
-  }
-  access_kind_eq(p.access_kind, AccessKind::Subscription) && is_agy && p.direct_quota
-}
-
-/// Resolve `directQuota` on profile save (`station/src/accounts/index.ts`):
-/// returns `Some(true)` only when explicitly turned on (or preserved `true`); returns `None`
-/// when `false` or omitted so only the default's opposite (`true`) is written to `config.json`.
-pub fn agy_direct_quota_for_save(given : Option[Bool], existing : Option[Bool]) -> Option[Bool] {
-  let resolved = match given {
-    Some(b) => b
-    None => match existing {
-      Some(true) => true
-      _ => false
-    }
-  }
-  if resolved { Some(true) } else { None }
-}
-
-/// Overview view value for `directQuota`: `Some(p.direct_quota)` only for Antigravity CLI
-/// subscription profiles, `None` (omitted) for all other profiles.
-pub fn agy_direct_quota_view(p : Profile) -> Option[Bool] {
-  let is_agy = match p.runtime {
-    Some(r) => runtime_kind_eq(r, RuntimeKind::Agy)
-    None => false
-  }
-  if access_kind_eq(p.access_kind, AccessKind::Subscription) && is_agy {
-    Some(p.direct_quota)
-  } else {
-    None
-  }
 }

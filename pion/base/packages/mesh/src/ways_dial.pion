@@ -1,0 +1,481 @@
+// Opening and racing the ways to a peer.
+
+import "effect"
+import "base_codec"
+import "shell"
+
+fn Mesh::dial_main_way_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  k : (effect::Exit[Link]) -> Unit,
+) -> Unit {
+  self.dialling_main += 1
+  self.open_k(place, credentials, false, fn(ex : effect::Exit[Link]) -> Unit {
+    self.dialling_main -= 1
+    self.eased()
+    match ex {
+      effect::Exit::Failed(e) =>
+      match opening_timeout_of(e) {
+        Some(_) => k(effect::Exit::Failed(failed("no_answer")))
+        None => k(effect::Exit::Failed(e))
+      }
+      other => k(other)
+    }
+  })
+}
+
+fn Mesh::dial_main_raced_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  traceparent : String = "",
+) -> Unit {
+  self.dialling_main += 1
+  self.open_k(
+    place,
+    credentials,
+    fresh,
+    fn(ex : effect::Exit[Link]) -> Unit {
+      self.dialling_main -= 1
+      self.eased()
+      match ex {
+        effect::Exit::Succeeded(link) => {
+          self.stuck = false
+          self.note_dial(place, false)
+          k(effect::Exit::Succeeded(link))
+        }
+        effect::Exit::Failed(e) => {
+          match opening_timeout_of(e) {
+            Some(connected) => {
+              if !connected {
+                self.stuck = true
+              }
+              self.note_dial(place, true)
+            }
+            None => ()
+          }
+          k(effect::Exit::Failed(e))
+        }
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    },
+    traceparent=traceparent,
+  )
+}
+
+// A relay that timed out before connecting may work again after four minutes or on a new network.
+fn Mesh::live_relays(self : Mesh, candidates : Array[String], other_way : Bool) -> Array[String] {
+  let now = self.now_ms()
+  let live : Array[String] = []
+  for way in candidates {
+    let key = relay_key(way)
+    if is_single_relay(way) {
+      match self.dead_relays.get(key) {
+        Some(until) => if until > now { continue } else { self.dead_relays.remove(key) }
+        None => ()
+      }
+    }
+    live.push(way)
+  }
+  if live.length() == 0 && !other_way { candidates } else { live }
+}
+
+fn Mesh::dial_pinned_k(
+  self : Mesh,
+  place : Place,
+  way : String,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  traceparent : String = "",
+) -> Unit {
+  let generation = self.network_generation
+  let key = relay_key(way)
+  self.dialing += 1
+  let finish = fn(ex : effect::Exit[Link]) -> Unit {
+    self.dialing -= 1
+    match ex {
+      effect::Exit::Succeeded(link) => k(effect::Exit::Succeeded(link))
+      effect::Exit::Interrupted => {
+        self.release_pinned()
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Failed(e) => {
+        self.release_pinned()
+        match opening_timeout_of(e) {
+          Some(_) => k(effect::Exit::Failed(failed("no_answer")))
+          None => k(effect::Exit::Failed(e))
+        }
+      }
+    }
+  }
+  self.pinned_endpoint_k(way, fn(pex : effect::Exit[Option[base_codec::Json]]) -> Unit {
+    match pex {
+      effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+      effect::Exit::Succeeded(None) => finish(effect::Exit::Failed(failed("unreached")))
+      effect::Exit::Succeeded(Some(endpoint)) => {
+        if self.closed || !self.links.contains(place.map_key()) {
+          finish(effect::Exit::Failed(failed("closed")))
+          return
+        }
+        self.open_k(place, credentials, fresh, fn(ex : effect::Exit[Link]) -> Unit {
+          if is_single_relay(way) && self.network_generation == generation {
+            match ex {
+              effect::Exit::Succeeded(_) => {
+                self.dead_relays.remove(key)
+                self.relay_timeouts.remove(key)
+              }
+              effect::Exit::Failed(e) => match opening_timeout_of(e) {
+                Some(false) => {
+                  let failures = self.relay_timeouts.get(key).unwrap_or(0) + 1
+                  if failures >= 2 || !self.on_a_relay(endpoint) {
+                    self.dead_relays.set(key, self.now_ms() + 240000L)
+                    self.relay_timeouts.remove(key)
+                  } else { self.relay_timeouts.set(key, failures) }
+                }
+                _ => ()
+              }
+              _ => ()
+            }
+          }
+          finish(ex)
+        }, on=Some((way, endpoint)), traceparent=traceparent)
+      }
+    }
+  })
+}
+
+fn Mesh::pinned_endpoint_k(self : Mesh, way : String, k : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
+  match self.pinned.get(way) {
+    Some(one) => {
+      one.ready.wait_k(k)
+      return
+    }
+    None => ()
+  }
+  let uid = next_uid()
+  let one = Pinned::{ uid: uid, ready: effect::Deferred::new(), endpoint: None }
+  self.pinned.set(way, one)
+  let at_address = way == lan_name || way == tailnet_name
+  let key = if at_address { self.sh.random(32) } else { pinned_key(self.pinned_prefix, self.secret, way) }
+  // (the LAN's, the tailnet's: on no relay, dialling addresses alone; a fence's: at home on its relays alone, with IP
+  // transports, paths punched through them; a relay's own: on it alone, relays only)
+  let fence = self.fences.get(way)
+  let relays : Array[String] = if at_address {
+    []
+  } else {
+    match fence {
+      Some(rs) => rs
+      None => [way]
+    }
+  }
+  let relay_only = !at_address && fence.is_none()
+  // (the relay token handed on to it as it is bound; one come meanwhile given it once it is: `relay_token.pion`)
+  let handed = if at_address { "" } else { self.relay_token_for(key) }
+  effect::uninterruptible_k(
+    fn(uk : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
+      bind_k(self.sh, relays, relay_only, Binding::none(), [], key, relay_token=handed, relay_allowlist=Some(relays), dht=!at_address, fn(bex : effect::Exit[base_codec::Json]) -> Unit {
+        let ours = !self.closed && match self.pinned.get(way) {
+          Some(now) => now.uid == uid
+          None => false
+        }
+        match bex {
+          effect::Exit::Succeeded(endpoint) =>
+          if ours {
+            one.endpoint = Some(endpoint)
+            if !at_address {
+              let now = self.relay_token_for(key)
+              if now != handed {
+                self.give_pinned_relay_token(way, endpoint, now)
+              }
+            }
+            let _ = one.ready.succeed(Some(endpoint))
+            uk(effect::Exit::Succeeded(Some(endpoint)))
+          } else {
+            self.sh.tell("iroh.close", base_codec::json_obj([("id", endpoint), ("forget", base_codec::json_bool(true))]))
+            let _ = one.ready.succeed(None)
+            uk(effect::Exit::Succeeded(None))
+          }
+          _ => {
+            if ours {
+              self.pinned.remove(way)
+            }
+            let _ = one.ready.succeed(None)
+            uk(effect::Exit::Succeeded(None))
+          }
+        }
+      })
+    },
+    k,
+  )
+}
+
+fn Mesh::release_pinned(self : Mesh) -> Unit {
+  if self.dialing != 0 {
+    return
+  }
+  let used : Map[String, Bool] = Map::new()
+  let note = fn(link : Link) -> Unit {
+    match link.pin {
+      Some(p) =>
+      if link.usable() {
+        used.set(p, true)
+      }
+      None => ()
+    }
+  }
+  let wks = self.ways_of.keys()
+  for i in 0..<wks.length() {
+    match self.ways_of.get(wks[i]) {
+      Some(ws) => {
+        for j in 0..<ws.all.length() {
+          note(ws.all[j].link)
+        }
+      }
+      None => ()
+    }
+  }
+  let lks = self.links.keys()
+  for i in 0..<lks.length() {
+    match self.links.get(lks[i]) {
+      Some(op) =>
+      match op.result {
+        Some(Opened::Open(l)) => note(l)
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  for i in 0..<self.retiring.length() {
+    note(self.retiring[i])
+  }
+  let pks = self.pinned.keys()
+  for i in 0..<pks.length() {
+    let way = pks[i]
+    if !used.contains(way) {
+      match self.pinned.get(way) {
+        Some(p) =>
+        match p.endpoint {
+          Some(ep) => {
+            self.pinned.remove(way)
+            self.sh.tell("iroh.close", base_codec::json_obj([("id", ep), ("forget", base_codec::json_bool(true))]))
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn Mesh::dial_at(
+  self : Mesh,
+  place : Place,
+  kind : String,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  traceparent : String = "",
+) -> Option[((effect::Exit[Link]) -> Unit) -> Unit] {
+  let at = self.said_at(place, kind)
+  let ws = self.ways_at(place)
+  if at.length() == 0 || self.is_off(place, kind) || ws.at_dialling.contains(kind) {
+    return None
+  }
+  let live = self.live_ways(place)
+  for i in 0..<live.length() {
+    match live[i].link.pin {
+      Some(p) =>
+      if p == kind {
+        return None
+      }
+      None => ()
+    }
+  }
+  ws.tried.set(kind, str_join(at, " "))
+  ws.at_dialled_at.set(kind, self.now_ms())
+  ws.at_dialling.set(kind, true)
+  Some(fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+    self.dial_pinned_k(
+      place,
+      kind,
+      credentials,
+      fresh,
+      fn(ex : effect::Exit[Link]) -> Unit {
+        ws.at_dialling.remove(kind)
+        tk(ex)
+      },
+      traceparent=traceparent,
+    )
+  })
+}
+
+fn Mesh::dial_at_if(
+  self : Mesh,
+  place : Place,
+  kind : String,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+) -> Unit {
+  let at = self.said_at(place, kind)
+  if self.closed || !self.links.contains(place.map_key()) || at.length() == 0 {
+    return
+  }
+  let ws = self.ways_at(place)
+  let joined = str_join(at, " ")
+  match ws.tried.get(kind) {
+    Some(prev) =>
+    if prev == joined {
+      let last = ws.at_dialled_at.get(kind)
+      let again = if kind == lan_name {
+        self.since(ws.direct_at) < direct_recall_ms.to_int64() && self.since(last) >= redial_main_ms.to_int64()
+      } else {
+        ws.tailnet_answered && self.since(last) >= explore_ms.to_int64()
+      }
+      if !again {
+        return
+      }
+    }
+    None => ()
+  }
+  match self.dial_at(place, kind, credentials, false) {
+    Some(dial) => {
+      let _ = self.fibers.fork_named("mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        self.each_adopted_k(place, [dial], fk)
+      })
+    }
+    None => ()
+  }
+}
+
+struct DialAllState {
+  mut winner : Option[Link]
+  mut taken : Bool
+  mut left : Int
+  mut main_failure : Option[effect::EffectError]
+}
+
+fn Mesh::dial_all_k(
+  self : Mesh,
+  place : Place,
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit,
+  fresh : Bool,
+  k : (effect::Exit[Link]) -> Unit,
+  traceparent : String = "",
+  wake : Bool = false,
+  suspect : Option[Suspect] = None,
+) -> Unit {
+  let ws = self.ways_at(place)
+  let now = self.now_ms()
+  ws.explored_at = Some(now)
+  let attempts : Array[(Bool, ((effect::Exit[Link]) -> Unit) -> Unit)] = []
+  if self.main_on(place) {
+    ws.main_dialled_at = Some(now)
+    let unanswered = self.unanswered_straight(place)
+    let lost = ws.lost_main
+    ws.lost_main = false
+    if !unanswered && !lost {
+      // A slow main dial tries other relays after a shorter grace when the device just woke.
+      if self.since(ws.lan_at) >= lan_recall_ms.to_int64() {
+        let hedges = self.pick_hedge_relays(place, 2, suspect)
+        if hedges.length() > 0 {
+          let grace = if self.wake_dial(wake) { wake_hedge_dial_ms } else { hedge_dial_ms }
+          self.dial_hedged_k(place, credentials, fresh, hedges, grace, k, traceparent=traceparent)
+          return
+        }
+      }
+      self.open_k(place, credentials, fresh, k, traceparent=traceparent)
+      return
+    }
+    attempts.push((true, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+      self.dial_main_raced_k(place, credentials, fresh, tk, traceparent=traceparent)
+    }))
+    let candidates = if unanswered { self.ways_for(place) } else { self.pinnable(place) }
+    let relays = self.live_relays(candidates, true)
+    for i in 0..<relays.length() {
+      let r = relays[i]
+      attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent)
+      }))
+    }
+  } else {
+    let kinds = [lan_name, tailnet_name]
+    for i in 0..<kinds.length() {
+      match self.dial_at(place, kinds[i], credentials, fresh, traceparent=traceparent) {
+        Some(dial) => attempts.push((false, dial))
+        None => ()
+      }
+    }
+    let pins = self.live_relays(self.pinnable(place), attempts.length() > 0)
+    for i in 0..<pins.length() {
+      let r = pins[i]
+      attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent)
+      }))
+    }
+  }
+  if attempts.length() == 0 {
+    k(effect::Exit::Failed(failed("all_off")))
+    return
+  }
+  if attempts.length() == 1 {
+    let (_, f) = attempts[0]
+    f(k)
+    return
+  }
+  let won : effect::Deferred[Link] = effect::Deferred::new()
+  let st = DialAllState::{ winner: None, taken: false, left: attempts.length(), main_failure: None }
+  for i in 0..<attempts.length() {
+    let (is_main, dial) = attempts[i]
+    let _ = self.fibers.fork_named("mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      dial(fn(ex : effect::Exit[Link]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+          effect::Exit::Succeeded(link) => {
+            if st.taken || st.winner.is_some() {
+              self.adopt_way(place, link)
+            } else {
+              st.winner = Some(link)
+              let _ = won.succeed(link)
+            }
+            fk(effect::Exit::Succeeded(()))
+          }
+          effect::Exit::Failed(e) => {
+            if is_main {
+              st.main_failure = Some(e)
+            }
+            st.left -= 1
+            if st.left == 0 {
+              let err = match st.main_failure {
+                Some(mf) => mf
+                None => e
+              }
+              let _ = won.fail(err)
+            }
+            fk(effect::Exit::Succeeded(()))
+          }
+        }
+      })
+    })
+  }
+  won.wait_k(fn(ex : effect::Exit[Link]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(link) => {
+        st.taken = true
+        k(effect::Exit::Succeeded(link))
+      }
+      other => {
+        if !st.taken {
+          st.taken = true
+          match st.winner {
+            Some(link) => self.adopt_way(place, link)
+            None => ()
+          }
+        }
+        k(other)
+      }
+    }
+  })
+}

@@ -41,14 +41,15 @@ type Cloud = "answers" | "never";
 type Rig = Awaited<ReturnType<typeof rig>>;
 type Outcome = { ms: number | null; ok: boolean; said: unknown };
 
-/// The calls, what each needs to be done: `either` the station or the cloud taking what it signs, `cloud` the cloud
-/// (the roster is the cloud's), `none` nothing (a read answered from what is held).
-const CALLS: { name: string; needs: "either" | "cloud" | "none"; make: (s: Setup) => Promise<Outcome> }[] = [
+/// The calls, what each needs to be done: under Cloud-first coordination, every lock mutation needs `cloud`
+/// (fail-closed when Cloud is unreachable; stations receive fast-path updates without blocking commits), and `none`
+/// for reads answered from what is held.
+const CALLS: { name: string; needs: "cloud" | "none"; make: (s: Setup) => Promise<Outcome> }[] = [
   { name: "lock.state", needs: "none", make: (s) => timedCall(s, "lock.state", { workspace: "ws" }) },
-  { name: "lock.removeDevice", needs: "either", make: (s) => timedCall(s, "lock.removeDevice", { workspace: "ws", device: PHONE }) },
-  { name: "lock.renew", needs: "either", make: (s) => timedCall(s, "lock.renew", { workspace: "ws", device: WEB }) },
-  { name: "lock.disable", needs: "either", make: (s) => timedCall(s, "lock.disable", { workspace: "ws" }) },
-  { name: "approved face to face", needs: "either", make: (s) => s.approve() },
+  { name: "lock.removeDevice", needs: "cloud", make: (s) => timedCall(s, "lock.removeDevice", { workspace: "ws", device: PHONE }) },
+  { name: "lock.renew", needs: "cloud", make: (s) => timedCall(s, "lock.renew", { workspace: "ws", device: WEB }) },
+  { name: "lock.disable", needs: "cloud", make: (s) => timedCall(s, "lock.disable", { workspace: "ws" }) },
+  { name: "approved face to face", needs: "cloud", make: (s) => s.approve() },
   { name: "workspace.setRole", needs: "cloud", make: (s) => timedCall(s, "workspace.setRole", { workspace: "ws", member: "s2", role: "admin" }) },
   { name: "workspace.addMembers", needs: "cloud", make: (s) => timedCall(s, "workspace.addMembers", { workspace: "ws", role: "admin", emails: ["d@x.com"] }) },
   { name: "workspace.removeMember", needs: "cloud", make: (s) => timedCall(s, "workspace.removeMember", { workspace: "ws", member: "s2" }) },
@@ -61,16 +62,14 @@ const CALLS: { name: string; needs: "either" | "cloud" | "none"; make: (s: Setup
 const KNOWN: Record<string, string> = {};
 
 /// Whether the call is to be done in this cell.
-function done(needs: "either" | "cloud" | "none", st: Station, cloud: Cloud): boolean {
+function done(needs: "cloud" | "none", _st: Station, cloud: Cloud): boolean {
   if (needs === "none") return true;
-  if (needs === "cloud" || st === "none") return cloud === "answers";
-  // (what no station took by the call's wait answers as pending, whatever the cloud does: views/lock.ts `Lock.append`)
-  return true;
+  return cloud === "answers";
 }
 
-/// How long the call may take in this cell: done, as the one that takes it answers; failing, once neither did.
+/// How long the call may take in this cell: done, as the one that takes it answers; failing, once Cloud times out.
 function bound(ok: boolean, st: Station, cloud: Cloud): number {
-  if (!ok) return st === "none" ? CLOUD_WRITE_MS + REREAD_WAIT_MS + SLACK_MS : ASKED_MS + TAKEN_MS + REREAD_WAIT_MS + SLACK_MS;
+  if (!ok) return st === "none" ? CLOUD_WRITE_MS + REREAD_WAIT_MS + SLACK_MS : ASKED_MS + CLOUD_WRITE_MS + REREAD_WAIT_MS + SLACK_MS;
   // (no station to wait for: the cloud's answer is the call's)
   if (st === "none") return SLACK_MS;
   if (st === "now") return ASKED_MS + SLACK_MS;

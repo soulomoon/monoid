@@ -44,6 +44,11 @@ test("a thing said whole is kept as it was last said, what adds to a thing every
   assert.equal(log.state().bytes, log.after("1f2e3d4c.0").reduce((sum, e) => sum + e.text.length, 0));
 });
 
+test("a station keeps what it told four hours, 50,000 events and 32 MB", () => {
+  // (an hour, or a busy station's 20,000 events, and a desktop away read its station again whole, 2026-12-02)
+  assert.deepEqual([KEPT_MS, KEPT_MOST, KEPT_BYTES], [4 * 3_600_000, 50_000, 32 * 1024 * 1024]);
+});
+
 test("what is kept is bounded by age, number and size, and what is let go cannot be gone on from", () => {
   // By age.
   const old = new EventLog<string>("1f2e3d4c");
@@ -61,13 +66,14 @@ test("what is kept is bounded by age, number and size, and what is let go cannot
   // By size; a thing said whole again and again takes the room of one.
   const big = new EventLog<string>("1f2e3d4c");
   const text = "x".repeat(1024 * 1024);
-  for (let i = 0; i < 20; i++) big.append("overview", { text }, "a", 0, "overview\0a");
-  assert.deepEqual(ids(big, "1f2e3d4c.0"), [20]);
-  for (let i = 0; i < 20; i++) big.append("thread", { text }, "all", 0);
+  const past = Math.ceil(KEPT_BYTES / text.length) + 4;
+  for (let i = 0; i < past; i++) big.append("overview", { text }, "a", 0, "overview\0a");
+  assert.deepEqual(ids(big, "1f2e3d4c.0"), [past]);
+  for (let i = 0; i < past; i++) big.append("thread", { text }, "all", 0);
   assert.ok(big.state().bytes <= KEPT_BYTES);
-  assert.equal(big.has("1f2e3d4c.20"), false);
+  assert.equal(big.has(`1f2e3d4c.${past}`), false);
   assert.ok(big.has(`1f2e3d4c.${big.state().forgotten}`));
-  assert.deepEqual(ids(big, `1f2e3d4c.${big.state().forgotten}`), Array.from({ length: 40 - big.state().forgotten }, (_, i) => big.state().forgotten + 1 + i));
+  assert.deepEqual(ids(big, `1f2e3d4c.${big.state().forgotten}`), Array.from({ length: 2 * past - big.state().forgotten }, (_, i) => big.state().forgotten + 1 + i));
 });
 
 test("a log told what it keeps is bounded by that, a handed-over one too, and by the station's in what it is not told", () => {

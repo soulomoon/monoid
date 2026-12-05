@@ -66,7 +66,7 @@ export function parseNettop(text: string): Map<number, { in: number; out: number
   return out;
 }
 
-/// The resident bytes of the MoonBit programs this process runs (MbProcess.live) and all under them, in `table`.
+/// The resident bytes of the reader programs this process runs (MbProcess.live) and all under them, in `table`.
 export function programsIn(table: readonly ProcessInfo[] | null, pids: readonly number[]): { bytes: number; count: number } {
   if (table === null) return { bytes: 0, count: pids.length };
   const { byPid, children } = treeOf(table);
@@ -82,7 +82,7 @@ export function programsIn(table: readonly ProcessInfo[] | null, pids: readonly 
   return { bytes, count: pids.length };
 }
 
-/// The resident bytes of the front in `table` (the MoonBit or Pion program the launcher keeps the station's endpoint in,
+/// The resident bytes of the front in `table` (the reader program the launcher keeps the station's endpoint in,
 /// native/launcher/src/front.rs): matched first by `<data>/run/front.pid` (verified as a child of `launcher`, so custom
 /// binary overrides are covered too), else by the launcher's child running `stillfail-reader` or `stillfail-pion`
 /// (Linux's ps cuts a command's name to 15 bytes). Null where there is no launcher, no table or no front.

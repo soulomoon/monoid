@@ -1,0 +1,296 @@
+import "base_codec"
+import "host_runtime"
+import "net"
+import "proc"
+import "station_common"
+import "station_sys"
+
+pub struct DesktopPicture {
+  pub width : Int
+  pub height : Int
+  pub jpeg : Bytes
+}
+
+enum DesktopWire { Helper; Simulator(SimulatorInput); LinuxNative; LinuxPortal }
+
+pub struct DesktopFrames {
+  wire : DesktopWire
+  read : (Int) -> Result[Option[Bytes],String]
+  write : (String) -> Result[Unit,String]
+  stop : host_runtime::CancelToken
+  options : DesktopVideoOptions
+  header : Bytes
+  mut buffer : Bytes
+  mut at : Int
+  mut pending : Option[Bytes]
+  mut filled : Int
+  mut codec : String
+  mut config : String
+  mut width : Int
+  mut height : Int
+  mut started : Bool
+  mut asked : Bool
+}
+
+fn screen_u32(raw : Bytes, at : Int) -> Int64 {
+  (raw[at].to_int().to_int64()<<24) | (raw[at+1].to_int().to_int64()<<16) | (raw[at+2].to_int().to_int64()<<8) | raw[at+3].to_int().to_int64()
+}
+
+pub fn screen_packet(kind : Int, payload : String) -> String {
+  let n = payload.to_bytes().length()
+  let head = Bytes::new(5)
+  head[0] = kind.to_byte()
+  head[1] = (n>>24).to_byte()
+  head[2] = ((n>>16)&255).to_byte()
+  head[3] = ((n>>8)&255).to_byte()
+  head[4] = (n&255).to_byte()
+  head.to_string()+payload
+}
+
+fn DesktopFrames::fill(self : DesktopFrames, data : Bytes, until : Int64) -> Result[Bool,String] {
+  while self.filled < data.length() {
+    if self.at == self.buffer.length() {
+      let remaining = (until-clock_monotonic_us()+999L)/1000L
+      if remaining <= 0L { return Ok(false) }
+      self.buffer = match self.read(remaining.to_int())? { Some(bytes) => bytes; None => return Ok(false) }
+      self.at = 0
+      if self.buffer.length() == 0 { return Err("the desktop helper closed before sending a picture") }
+    }
+    let have = self.buffer.length() - self.at
+    let left = data.length()-self.filled
+    let want = if have < left { have } else { left }
+    for i in 0..<want { data[self.filled+i] = self.buffer[self.at+i] }
+    self.filled += want
+    self.at += want
+  }
+  self.filled = 0
+  Ok(true)
+}
+
+fn DesktopFrames::record(self : DesktopFrames, until : Int64) -> Result[Option[(Int,Bytes)],String] {
+  let payload = match self.pending {
+    Some(data) => data
+    None => {
+      if !self.fill(self.header,until)? { return Ok(None) }
+      let size = screen_u32(self.header,1)
+      if size > 16777216L { return Err("the desktop helper sent an oversized frame") }
+      let data = Bytes::new(size.to_int())
+      self.pending = Some(data)
+      data
+    }
+  }
+  if !self.fill(payload,until)? { return Ok(None) }
+  self.pending = None
+  Ok(Some((self.header[0].to_int(),payload)))
+}
+
+fn desktop_meta(bytes : Bytes) -> Result[base_codec::Json,String] {
+  match base_codec::json_parse(bytes.to_string()) {
+    Ok(Obj(fields)) => Ok(base_codec::json_obj(fields))
+    _ => Err("the desktop helper sent invalid picture metadata")
+  }
+}
+
+fn DesktopFrames::dimensions(self : DesktopFrames, width : Int, height : Int, description : Bytes) -> Result[Unit,String] {
+  if width < 1 || height < 1 || width > 16384 || height > 16384 { return Err("the desktop helper sent an invalid picture size") }
+  self.width = width
+  self.height = height
+  self.config = screen_video_config(self.codec,width,height,description)
+  Ok(())
+}
+
+fn DesktopFrames::metadata(self : DesktopFrames, bytes : Bytes) -> Result[Unit,String] {
+  let doc = desktop_meta(bytes)?
+  let kind = station_common::json_str_field(doc,"type").unwrap_or("")
+  if let Some(e) = station_common::json_str_field(doc,"error") { return Err(e) }
+  if kind == "error" || kind == "input_error" {
+    return Err(station_common::json_str_field(doc,"message").unwrap_or("the desktop helper refused input"))
+  }
+  if let Some(codec) = station_common::json_str_field(doc,"codec") {
+    if !self.options.codecs.contains(codec) { return Err(NO_DESKTOP_CODEC) }
+    self.codec = codec
+  }
+  match self.wire {
+    LinuxPortal if kind == "ready" && !self.started => {
+      let fields = self.options.fields("jpeg")
+      fields.push(("op",base_codec::json_str("start")))
+      if self.options.fps == 0 { fields.push(input_int("fps",15)) }
+      self.write(base_codec::json_stringify(base_codec::json_obj(fields))+"\n")?
+      self.started = true
+    }
+    _ => ()
+  }
+  if kind == "picture" {
+    self.dimensions(station_common::json_int_field(doc,"width").unwrap_or(0),station_common::json_int_field(doc,"height").unwrap_or(0),Bytes::new(0))?
+  }
+  Ok(())
+}
+
+fn DesktopFrames::video(self : DesktopFrames, first : Bool, force : Bool) -> Result[Option[ScreenVideo],String] {
+  if !(self.wire is LinuxPortal) {
+    if force { self.write(screen_packet(2,""))? }
+    if !self.asked { self.write(screen_packet(1,""))?; self.asked = true }
+  }
+  let until = clock_monotonic_us()+if first { if self.wire is Simulator(_) { 30000000L } else { 10000000L } } else { 1000L }
+  while !host_runtime::cancelled(self.stop) {
+    let (kind,data) = match self.record(until)? { Some(frame) => frame; None => return Ok(None) }
+    match self.wire {
+      LinuxPortal => {
+        if kind == 1 { self.metadata(data)? }
+        if kind == 2 {
+          if self.config == "" { return Err("the desktop helper sent a picture without its size") }
+          return Ok(Some(jpeg_screen_video(self.width,self.height,data)))
+        }
+      }
+      _ => {
+        if kind == 1 { self.metadata(data)? }
+        if kind == 2 {
+          if data.length() < 8 || data.length() > 65536 { return Err("the desktop helper sent an invalid configuration") }
+          self.dimensions(screen_u32(data,0).to_int(),screen_u32(data,4).to_int(),data.slice(8,data.length()))?
+        }
+        if kind == 3 && data.length() > 9 {
+          if self.config == "" { return Err("the desktop helper sent a picture without its size") }
+          self.asked = false
+          return Ok(Some(ScreenVideo::{config:self.config,payload:data.to_string()}))
+        }
+      }
+    }
+  }
+  Err("station stopping")
+}
+
+pub fn DesktopFrames::picture(self : DesktopFrames) -> Result[DesktopPicture,String] {
+  let video = match self.video(true,true)? { Some(video) => video; None => return Err("the desktop did not send a picture in time") }
+  let bytes = video.payload.to_bytes()
+  let jpeg = bytes.slice(9,bytes.length())
+  if jpeg.length() < 4 || jpeg[0].to_int() != 255 || jpeg[1].to_int() != 216 { return Err("the desktop helper did not send a JPEG picture") }
+  Ok(DesktopPicture::{width:self.width,height:self.height,jpeg})
+}
+
+pub fn DesktopFrames::input(self : DesktopFrames, mac : base_codec::Json, linux : base_codec::Json, portal : base_codec::Json) -> Result[Unit,String] {
+  match self.wire {
+    Helper => self.write(screen_packet(3,base_codec::json_stringify(mac)))
+    Simulator(input) => {
+      for op in input.convert(portal) { self.write(screen_packet(3,base_codec::json_stringify(op)))? }
+      Ok(())
+    }
+    LinuxNative => self.write(screen_packet(3,base_codec::json_stringify(linux)))
+    LinuxPortal => self.write(base_codec::json_stringify(base_codec::json_obj([("op",base_codec::json_str("input")),("event",portal)]))+"\n")
+  }
+}
+
+fn desktop_pipe(stop : host_runtime::CancelToken, wire : DesktopWire, options : DesktopVideoOptions, codec : String, read : (Int) -> Result[Option[Bytes],String], write : (String) -> Result[Unit,String]) -> DesktopFrames {
+  DesktopFrames::{wire,read,write,stop,options,header:Bytes::new(5),buffer:Bytes::new(0),at:0,pending:None,filled:0,codec,config:"",width:0,height:0,started:false,asked:false}
+}
+
+pub fn[T] with_desktop_frames(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], assets : String, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let options = DesktopVideoOptions::{codecs:["jpeg"],peek:false,width:1280,height:1280,fps:0,bitrate:0,gamut:false,chroma:false}
+  with_desktop_video(w,stop,helper,assets,options,use)
+}
+
+fn[T] with_desktop_video(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], assets : String, options : DesktopVideoOptions, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let os = station_sys::os_name()
+  if os == "darwin" {
+    return match helper {
+      Some(helper) => with_mac_frames(w,stop,helper,options,use)
+      None => Err("still.fail Helper is not installed on this Mac")
+    }
+  }
+  if os != "linux" { return Err("this station has no supported desktop screen") }
+  with_linux_frames(w,stop,assets,options,use)
+}
+
+fn[T] with_mac_frames(w : World, stop : host_runtime::CancelToken, helper : DesktopHelper, options : DesktopVideoOptions, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let at = helper.status(w,stop)?
+  if desktop_grant_state(at,"capture") != "granted" {
+    return Err("Screen Recording is not granted to still.fail Helper. Ask for it with the `permissions` tool (request capture).")
+  }
+  let codec = options.choose(["h265","h264","jpeg"])?
+  let fields = options.fields(codec)
+  fields.push(("token",base_codec::json_str(helper_token(helper.data)?)))
+  fields.push(("op",base_codec::json_str("screen.view")))
+  let where = base_codec::json_get(at,"display").unwrap_or(base_codec::json_null())
+  if base_codec::json_get(where,"id") is Some(id) { fields.push(("display",id)) }
+  with_mac_helper_frames(w,stop,helper,options,codec,fields,Helper,use)
+}
+
+fn[T] with_simulator_frames(w : World, stop : host_runtime::CancelToken, helper : DesktopHelper, options : DesktopVideoOptions, device : SimulatorScreen, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  helper.ensure(w,stop)?
+  let codec = options.choose(["h265","h264","jpeg"])?
+  let fields = options.fields(codec)
+  fields.push(input_word("token",helper_token(helper.data)?))
+  fields.push(input_word("op","simulator.view"))
+  fields.push(input_word("udid",device.udid))
+  let input = SimulatorInput::{edge:-1,held:0,temporary:Map::new()}
+  with_mac_helper_frames(w,stop,helper,options,codec,fields,Simulator(input),use)
+}
+
+pub fn[T] with_simulator_pictures(w : World, stop : host_runtime::CancelToken, helper : Option[DesktopHelper], device : SimulatorScreen, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let helper = match helper { Some(helper) => helper; None => return Err("still.fail Helper is not installed on this Mac") }
+  let options = DesktopVideoOptions::{codecs:["jpeg"],peek:false,width:4096,height:4096,fps:0,bitrate:0,gamut:false,chroma:false}
+  with_simulator_frames(w,stop,helper,options,device,use)
+}
+
+fn[T] with_mac_helper_frames(w : World, stop : host_runtime::CancelToken, helper : DesktopHelper, options : DesktopVideoOptions, codec : String, fields : Array[(String,base_codec::Json)], wire : DesktopWire, use : (DesktopFrames) -> Result[T,String]) -> Result[T,String] {
+  let path = helper.data+"/helper/helper.sock"
+  let fd = hc_helper_dial(path.as_cstr())
+  let _ = path.length()
+  if fd < 0 { return Err("cannot reach still.fail Helper for the screen") }
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let result = match opened {
+    Ok(reactor) => {
+      let write = fn(text : String) -> Result[Unit,String] { write_helper_screen(w,reactor,fd,text) }
+      let read = fn(wait : Int) -> Result[Option[Bytes],String] { read_helper_screen(w,reactor,fd,wait) }
+      let result = if reactor.add(w,fd,0,net::EV_READ) {
+        match write(base_codec::json_stringify(base_codec::json_obj(fields))+"\n") {
+          Ok(_) => use(desktop_pipe(stop,wire,options,codec,read,write))
+          Err(e) => Err(e)
+        }
+      } else { Err("cannot watch still.fail Helper's screen") }
+      reactor.close(w)
+      result
+    }
+    Err(e) => Err(e)
+  }
+  tcp_close(w,fd)
+  result
+}
+
+fn write_helper_screen(w : World, reactor : host_runtime::Reactor[Int], fd : Int, message : String) -> Result[Unit,String] {
+  let stream = host_runtime::Stream::new(fd)
+  if !stream.enqueue(message) || !reactor.interest(w,fd,false,true) { return Err("desktop input message is too large") }
+  let until = clock_monotonic_us()+3000000L
+  while stream.pending() > 0 {
+    let left = (until-clock_monotonic_us()+999L)/1000L
+    if left <= 0L { return Err("still.fail Helper did not take the desktop input") }
+    for event in reactor.wait(w,left.to_int())? {
+      match event {
+        Source(_,_) => if !stream.drain(w) { return Err("cannot write to the desktop helper") }
+        Cancelled => return Err("station stopping")
+        Timeout => return Err("still.fail Helper did not take the desktop input")
+      }
+    }
+  }
+  Ok(())
+}
+
+fn read_helper_screen(w : World, reactor : host_runtime::Reactor[Int], fd : Int, wait : Int) -> Result[Option[Bytes],String] {
+  if !reactor.interest(w,fd,true,false) { return Err("cannot watch still.fail Helper's desktop") }
+  let until = clock_monotonic_us()+wait.to_int64()*1000L
+  while clock_monotonic_us() < until {
+    let left = (until-clock_monotonic_us()+999L)/1000L
+    for event in reactor.wait(w,left.to_int())? {
+      match event {
+        Source(_,_) => {
+          let buf = StringBuilder()
+          let n = tcp_read_nb(w,fd,buf,32768)
+          if n >= 0 { return Ok(Some(buf.to_string().to_bytes())) }
+          if n != net::IO_AGAIN { return Err("cannot read still.fail Helper's desktop") }
+        }
+        Cancelled => return Err("station stopping")
+        Timeout => return Ok(None)
+      }
+    }
+  }
+  Ok(None)
+}

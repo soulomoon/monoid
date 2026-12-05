@@ -1,6 +1,6 @@
-// In-memory reader/builder engine telemetry for comparing `mb` (MoonBit) vs `pion` (Pion)
+// In-memory reader/builder telemetry of the station's `stillfail-pion` programs
 // across RSS, latency (P50/P95/Max/Avg), throughput/errors, cold-start (`ready`), and
-// stability (unexpected exits, stdin stalls, fallbacks, stderr) in Cloud Logging OTel logs.
+// stability (unexpected exits, stdin stalls, stderr) in Cloud Logging OTel logs.
 //
 // Invariants:
 // - Zero external dependencies, zero extra subprocesses, zero main-thread sync I/O.
@@ -10,7 +10,7 @@ import { wall } from "../ops/fibers.ts";
 import { type ProcessInfo, treeOf } from "../platform/index.ts";
 import type { LiveProgram } from "./mb-reader.ts";
 
-export type TelemetryEngine = "pion" | "mb";
+export type TelemetryEngine = "pion";
 
 export type ProgramIdentity = {
   readonly engine: TelemetryEngine;
@@ -29,9 +29,7 @@ export type RssBreakdown = {
   readonly totalBytes: number;
   readonly totalCount: number;
   readonly pionRssBytes: number | null;
-  readonly mbRssBytes: number | null;
   readonly pionProcs: number;
-  readonly mbProcs: number;
 };
 
 export type EngineModeSummary = {
@@ -42,7 +40,6 @@ export type EngineModeSummary = {
   readonly unexpectedExits: number;
   readonly stalls: number;
   readonly stderrLines: number;
-  readonly fallbacks: number;
   readonly ops: number;
   readonly errors: number;
   readonly p50Ms?: number;
@@ -76,7 +73,7 @@ export function classifyProgram(binary: string, args: readonly string[]): Progra
     }
   }
   const normalized = base.toLowerCase().endsWith(".exe") ? base.slice(0, -4).toLowerCase() : base.toLowerCase();
-  const engine: TelemetryEngine = normalized.startsWith("stillfail-pion") ? "pion" : "mb";
+  const engine: TelemetryEngine = "pion";
 
   let mode = "other";
   const builderAt = args.indexOf("--builder");
@@ -161,7 +158,6 @@ type Bucket = {
   unexpectedExits: number;
   stalls: number;
   stderrLines: number;
-  fallbacks: number;
   ops: number;
   errors: number;
   readonly latency: BoundedSamples;
@@ -174,7 +170,7 @@ type Bucket = {
   peakRssBytes: number | null;
 };
 
-/// Compute RSS breakdown across `(engine, mode)` and top-level `pion` vs `mb` totals
+/// Compute RSS breakdown across `(engine, mode)` and the top-level `pion` total
 /// from a process table snapshot, reusing a single `treeOf(table)` pass so each process
 /// and its descendants are counted at most once (matching `resources/module.ts` `programsIn`).
 /// When `table === null` and `live.length > 0`, RSS values are `null` (unavailable) rather than `0`.
@@ -190,9 +186,7 @@ export function programsByEngineMode(
   const grouped = new Map<string, { engine: TelemetryEngine; mode: string; liveCount: number; rssBytes: number | null }>();
   let totalBytes = 0;
   let pionRssBytes: number | null = tree !== null ? 0 : null;
-  let mbRssBytes: number | null = tree !== null ? 0 : null;
   let pionProcs = 0;
-  let mbProcs = 0;
 
   for (const prog of live) {
     const id = prog.engine !== undefined && prog.mode !== undefined
@@ -205,8 +199,7 @@ export function programsByEngineMode(
       grouped.set(key, entry);
     }
     entry.liveCount++;
-    if (id.engine === "pion") pionProcs++;
-    else mbProcs++;
+    pionProcs++;
 
     if (tree !== null) {
       let bytes = 0;
@@ -220,8 +213,7 @@ export function programsByEngineMode(
       }
       totalBytes += bytes;
       entry.rssBytes = (entry.rssBytes ?? 0) + bytes;
-      if (id.engine === "pion") pionRssBytes = (pionRssBytes ?? 0) + bytes;
-      else mbRssBytes = (mbRssBytes ?? 0) + bytes;
+      pionRssBytes = (pionRssBytes ?? 0) + bytes;
     }
   }
 
@@ -230,9 +222,7 @@ export function programsByEngineMode(
     totalBytes,
     totalCount: live.length,
     pionRssBytes,
-    mbRssBytes,
     pionProcs,
-    mbProcs,
   };
 }
 
@@ -241,9 +231,7 @@ const EMPTY_RSS: RssBreakdown = {
   totalBytes: 0,
   totalCount: 0,
   pionRssBytes: 0,
-  mbRssBytes: 0,
   pionProcs: 0,
-  mbProcs: 0,
 };
 
 export class ReaderTelemetry {
@@ -269,7 +257,6 @@ export class ReaderTelemetry {
         unexpectedExits: 0,
         stalls: 0,
         stderrLines: 0,
-        fallbacks: 0,
         ops: 0,
         errors: 0,
         latency: new BoundedSamples(this.#maxSamples),
@@ -300,11 +287,6 @@ export class ReaderTelemetry {
 
   recordStderr(engine: TelemetryEngine, mode: string): void {
     this.#bucket(engine, mode).stderrLines++;
-  }
-
-  /// Record a fallback from requested `pion` back to `mb` when an MB process is actually spawned.
-  recordFallback(mode: string): void {
-    this.#bucket("pion", mode).fallbacks++;
   }
 
   recordReady(engine: TelemetryEngine, mode: string, wallMs: number, loadedMs?: number, openedMs?: number): void {
@@ -373,7 +355,6 @@ export class ReaderTelemetry {
         b.spawns > 0 ||
         b.ops > 0 ||
         b.errors > 0 ||
-        b.fallbacks > 0 ||
         b.unexpectedExits > 0 ||
         b.stalls > 0 ||
         b.stderrLines > 0 ||
@@ -400,7 +381,6 @@ export class ReaderTelemetry {
           unexpectedExits: b.unexpectedExits,
           stalls: b.stalls,
           stderrLines: b.stderrLines,
-          fallbacks: b.fallbacks,
           ops: b.ops,
           errors: b.errors,
           ...(lat !== null ? { p50Ms: lat.p50, p95Ms: lat.p95, maxMs: lat.max, avgMs: lat.avg } : {}),
@@ -419,7 +399,6 @@ export class ReaderTelemetry {
       b.unexpectedExits = 0;
       b.stalls = 0;
       b.stderrLines = 0;
-      b.fallbacks = 0;
       b.ops = 0;
       b.errors = 0;
       b.latency.reset();

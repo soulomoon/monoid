@@ -1,8 +1,8 @@
 // A session's context as its last calls left it, kept bounded beside its totals (usage_totals.compact_context, the
 // totals row usage_minute_scope points to): the last five main-thread calls and whether the last two turns compacted,
 // so that what a session's context holds is read in a row, not out of its calls (store/usage.ts `lastContexts`,
-// store.ts `recentlyCompacted`, `savedContext`). Its writers (`noteCompactContexts`, the MoonBit usage counter's
-// mb/src/usagecount/record.mbt) mark each call they recorded so (usage.compact_counted = 1); one any other writer made
+// store.ts `recentlyCompacted`, `savedContext`). Its writers (`noteCompactContexts`, the reader's usage counter's
+// stillfail-pion) mark each call they recorded so (usage.compact_counted = 1); one any other writer made
 // (a station from before) or changed leaves the context uncertain until five calls after it rebuild it.
 //
 // What the agents spent is added up by quarter hour apart (store/usage-15m.ts); the minute statistics this file kept

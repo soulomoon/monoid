@@ -1,4 +1,4 @@
-// The reader thread the MoonBit program's answers are compared with (test/reference-worker.ts).
+// The reader thread the reader's answers are compared with (test/reference-worker.ts).
 import { Worker } from "node:worker_threads";
 import { Readers } from "../src/read/pool.ts";
 

@@ -1,5 +1,5 @@
 // The sending side of station_task's directory sync as the station's TypeScript did it before it moved into the
-// MoonBit program (station/mb src/reader/dirsync_source.mbt): what a directory has to sync (`listLocal`), the mirror
+// reader program (stillfail-pion): what a directory has to sync (`listLocal`), the mirror
 // brought up to date (`syncDir`) and its contents sent (`sendBlobs`). Nothing of the station runs it: it is what the
 // tests compare the program's listing and requests with (test/mb-dirsync.test.ts), as it was at the move (#6512's
 // station/src/jobs/dirsync.ts), its comments kept.

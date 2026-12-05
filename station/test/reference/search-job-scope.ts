@@ -1,5 +1,5 @@
-// The search's candidate scopes as the station prepared and read them in TypeScript before they were the MoonBit
-// program's (src/search/scope-builder.ts, station/mb src/searchscope): the tests' only, what mb-search-scope.test.ts and
+// The search's candidate scopes as the station prepared and read them in TypeScript before they were the reader's
+// program's (src/search/scope-builder.ts, stillfail-pion): the tests' only, what mb-search-scope.test.ts and
 // the search-*.test.ts hold the program to.
 import type { DatabaseSync } from "node:sqlite";
 import type { Asker } from "../../src/search/match.ts";

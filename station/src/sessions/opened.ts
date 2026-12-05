@@ -10,6 +10,7 @@ import { modelSpeed } from "../../../client/core-ts/src/model-speed.ts";
 // was uncertain is the agent's to repeat with the same key, which gives the chat made then rather than another.
 import { log } from "../ops/log.ts";
 import { tr, stationLang } from "../ops/i18n.ts";
+import { code, coded, reasonOf, unitsCut } from "../ops/notice-code.ts";
 import { threadAddress } from "../agents/instructions.ts";
 import type { SessionThread } from "../store/store.ts";
 import { type Args, jsString } from "./args.ts";
@@ -17,9 +18,9 @@ import { attach } from "./conversations.ts";
 import type { Hub } from "./hub.ts";
 import { INTERNAL_CONNECT } from "./internal.ts";
 import { type NewChat, newSession } from "./lifecycle.ts";
-import { chatNamed, postFrom, sender } from "./messages.ts";
+import { chatNamed, METHOD, type PeerMessageRequest, postFrom, sender } from "./messages.ts";
 import { Refused } from "../jobs/remote.ts";
-import { fromBefore, linkedStation, peersOf, sessionThreadOf } from "./others.ts";
+import { type DeliveryTarget, fromBefore, linkedStation, linkedWorkspace, type PeerSender, peersOf, scopeOf, sendDelivery, sessionThreadOf } from "./others.ts";
 import { sendable, sendAlong } from "./peer-files.ts";
 import { RUNTIME_KINDS, type RuntimeKind } from "../agents/runtime.ts";
 import { USED_WITHIN_MS, askWhich, candidates, choose } from "./model-choice.ts";
@@ -89,7 +90,22 @@ function keyOr(args: Json): string | null {
   }
 }
 
-/// The person who started session `key`'s chat (whom a chat it opens goes to).
+/// Whom a chat session `key` opens goes to: the person its latest turn of a person's works for (store.ts `startTurnFor`:
+/// whose message it answers; the automated turns no one's message started are passed over), so a chat opened in a
+/// chat of several people is the asker's, not whoever started the chat first; one whose turns never worked for anyone,
+/// its chat's starter.
+function openerOf(hub: Hub, key: string): string {
+  const person = hub.store.latestTurnPerson(key);
+  return person !== null && person !== "" ? person : starterOf(hub, key);
+}
+
+/// The account `email` is, where one account alone is known by it here (`session_creators`), else none.
+function uniqueSub(hub: Hub, email: string): string | null {
+  const looked = hub.store.lookupCreatorSubByEmail(email);
+  return looked.kind === "unique" ? looked.sub : null;
+}
+
+/// The person who started session `key`'s chat.
 function starterOf(hub: Hub, key: string): string {
   let thread = null;
   try {
@@ -216,10 +232,10 @@ function opened(made: Made, station: string | null, again: boolean, led: boolean
 async function sayOpened(hub: Hub, key: string, title: string, link: string | null, led: boolean) {
   const latest = hub.store.latestThread(key);
   if (!latest) return;
-  const text = tr(stationLang(), led ? "station.session.opened" : "station.session.openedForPerson", { chat: chatNamed(latest.thread.surface, title, link) });
+  const { text, code: notice } = coded(code(led ? "station.session.opened" : "station.session.openedForPerson", { chat: chatNamed(latest.thread.surface, title, link) }));
   try {
     const ts = await hub.chat(latest.connect).post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, markNotice(text), []);
-    hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [] });
+    hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [], notice });
   } catch (error) {
     log.warn("hub", "an opened chat was not said in its opener's", { session: key, error: (error as Error).message });
   }
@@ -265,7 +281,7 @@ function oneByKey<T>(hub: Hub, id: string, f: () => Promise<T>): Promise<T> {
 }
 
 /// A call to another station over the mesh (`peersOf`).
-type PeerCall = (station: string, request: Json) => Promise<Json>;
+type PeerCall = PeerSender;
 
 /// chat_create from session `key`.
 export async function chatCreate(hub: Hub, key: string, args: Args): Promise<string> {
@@ -315,7 +331,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
     throw new Error(`the preset ${preset.name} opens its chats only on station${bindsTo.length > 1 ? "s" : ""} ${bindsTo.join(", ")}: name one of them as station`);
   }
 
-  const createdBy = starterOf(hub, key);
+  const createdBy = openerOf(hub, key);
   const [from, fromLink] = sender(hub, key);
   // Its first message here, with its files, unless it has come already.
   const sendHere = (child: string, thread: SessionThread) => firstMessageInTurn(hub, thread.thread.id, async () => {
@@ -328,9 +344,13 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   const sendThere = async (call: PeerCall, made: Json, child: string, link: string | null) => {
     if (made?.said === true) return;
     try {
-      const message: Json = { method: "session.message", session: key, to: child, text, from: { title: from, link: fromLink }, opened: true };
-      if (files.length > 0) message.files = await sendAlong(call, there!, key, child, files);
-      await call(there!, message);
+      const toWorkspace = (link !== null ? linkedWorkspace(link) : null) ?? scopeOf(hub, key) ?? (fromLink !== null ? linkedWorkspace(fromLink) : null) ?? hub.wsOf(null);
+      if (toWorkspace === null || toWorkspace === "") throw new Error("cannot determine target workspace for opened chat");
+      const remote: DeliveryTarget = { station: there!, session: child, toWorkspace };
+      const deliver = (station: string, req: Parameters<typeof sendDelivery>[2]) => sendDelivery(call, station, req);
+      const message: PeerMessageRequest = { method: METHOD, session: key, to: remote.session, toWorkspace: remote.toWorkspace, text, from: { title: from, link: fromLink }, opened: true };
+      if (files.length > 0) message.files = await sendAlong(deliver, remote, key, files);
+      await deliver(remote.station, message);
     } catch (error) {
       throw new Error(`opened ${link ?? child} on station ${there}, but its first message was not sent: ${(error as Error).message}. Call chat_create again with the same key: it sends it once, if it has not arrived`);
     }
@@ -371,7 +391,8 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   //    - `"unique"` -> use that `sub`
   //    - `"ambiguous"` -> keep `null` (never guess or fall back to `preset.owner`)
   //    - `"none"` -> ONLY if `preset` was created by the exact same `createdBy` email, use `preset.owner`
-  let callerSub: string | null = hub.store.sessionCreatorSub(row.key);
+  // (the opener's own: where the chat is opened for someone other than its session's creator, theirs by their email)
+  let callerSub: string | null = createdBy === starterOf(hub, key) ? hub.store.sessionCreatorSub(row.key) : uniqueSub(hub, createdBy);
   if (callerSub === null && preset !== null && createdBy.trim() !== "") {
     const looked = hub.store.lookupCreatorSubByEmail(createdBy);
     if (looked.kind === "unique") {
@@ -431,7 +452,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
     hub.store.insertOpened({ childStation: "", child, parentStation: "", parent: key, key: k, title, link, openerTitle: from, led });
     const thread: SessionThread = { thread: chat, connect: INTERNAL_CONNECT };
     await sendHere(child, thread);
-    await sayOpened(hub, key, title ?? text.split("\n")[0]!.slice(0, 60), link, led);
+    await sayOpened(hub, key, title ?? unitsCut(text.split("\n")[0]!, 60), link, led);
     return opened({ session: child, link, thread: addressOf(thread) }, null, false, led);
   }
 
@@ -480,7 +501,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   // (`noticeForPeer`, which finds it by this record), before the message's own answer comes back here.
   hub.store.insertOpened({ childStation: there, child, parentStation: "", parent: key, key: k, title, link, led });
   // Said once, with its record: a retry with this key finds the record and says nothing again.
-  await sayOpened(hub, key, title ?? text.split("\n")[0]!.slice(0, 60), link, led);
+  await sayOpened(hub, key, title ?? unitsCut(text.split("\n")[0]!, 60), link, led);
   // Its first message, unless it already came (an earlier call with this key opened the chat and sent it).
   await sendThere(call, made, child, link);
   return opened(result, there, false, led);
@@ -566,36 +587,58 @@ function notice(title: string, link: string | null, state: Settled, words: strin
   return `The chat you opened, ${chat}, ${ended}. Read it with chat_read; write to its agent with session_send to its link.`;
 }
 
+/// How many stations a notice follows its opener through (`movedTo`), each handed it on since.
+export const MOVED_HOPS = 4;
+
 /// A turn of session `key` ended: its opener, if an agent opened its chat, is told how (on this station or its own).
+/// An opener handed to another station since is told there: this one's own handed away, by where it went (`handedTo`);
+/// another station's, by where that one says it went (`movedTo`, FB-109); its row then names that station ('' this one).
 export function settled(hub: Hub, key: string, state: Settled, words: string | null) {
   const opener = hub.store.openerOf(key);
   if (opener === null) return;
   // (opened for its person: its opener is told nothing of it)
   if (opener.led === false) return;
   const [title, link] = sender(hub, key);
-  if (opener.parentStation === "") {
+  const here = () => {
     hub.store.setOpenedState("", key, state);
     try {
       hub.notify(opener.parent, notice(title, link, state, words, opener.led));
     } catch (error) {
       log.warn("hub", "the opener of a chat was not told", { session: key, opener: opener.parent, error: (error as Error).message });
     }
-    return;
+  };
+  let station = opener.parentStation;
+  if (station === "") {
+    const handed = hub.store.handedTo(opener.parent);
+    if (handed === null || hub.store.liveOf([opener.parent]).length > 0) return here();
+    station = handed.station;
+    hub.store.setOpenerStation(key, station);
   }
   const call = peersOf(hub, key);
   const tell = async () => {
     if (!call) throw new Error("other stations cannot be reached from this one yet");
-    await call(opener.parentStation, { method: NOTICE, session: key, to: opener.parent, state, words, title });
+    for (let hop = 0; hop < MOVED_HOPS; hop++) {
+      const answer = await call(station, { method: NOTICE, session: key, to: opener.parent, state, words, title });
+      const moved = typeof answer?.movedTo === "string" && answer.movedTo !== "" ? (answer.movedTo as string) : null;
+      if (moved === null) return;
+      const self = moved === hub.station();
+      hub.store.setOpenerStation(key, self ? "" : moved);
+      log.info("hub", "the opener of a chat was handed to another station: told there", { session: key, opener: opener.parent, from: station, to: moved });
+      if (self) return here();
+      station = moved;
+    }
+    throw new Error(`its opener was handed on more than ${MOVED_HOPS} times`);
   };
   // Not sent again: said in the chat instead, where its people (and the opener, reading it) see it.
   tell().catch(async (error) => {
-    log.warn("hub", "the opener of a chat on another station was not told", { session: key, station: opener.parentStation, error: (error as Error).message });
+    log.warn("hub", "the opener of a chat on another station was not told", { session: key, station, error: (error as Error).message });
     const latest = hub.store.latestThread(key);
     if (!latest) return;
     const text = tr(stationLang(), "station.session.openerNotTold", { error: (error as Error).message });
+    const notice = code("station.session.openerNotTold", { error: reasonOf(error) });
     try {
       const ts = await hub.chat(latest.connect).post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, markNotice(text), []);
-      hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [] });
+      hub.store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [], notice });
     } catch {}
   });
 }
@@ -605,6 +648,11 @@ export function settled(hub: Hub, key: string, state: Settled, words: string | n
 export function noticeForPeer(hub: Hub, peer: string, request: Json, ws: string | null = null): Json {
   const child = typeof request?.session === "string" ? request.session : "";
   const parent = typeof request?.to === "string" ? request.to : "";
+  // (its opener handed to another station since: where it went, for that station to tell it there, FB-109)
+  const handed = hub.store.handedTo(parent);
+  if (handed !== null && hub.store.liveOf([parent]).length === 0 && (ws === null || (handed.ws ?? hub.workspaces()[0] ?? null) === ws)) {
+    return { told: false, movedTo: handed.station };
+  }
   if (ws !== null && !hub.inWorkspace(parent, ws)) throw new Error(`${parent} opened no chat ${child} on that station`);
   const state = request?.state;
   if (!["all_done", "need_human", "failed", "stopped"].includes(state)) throw new Error("state must be all_done, need_human, failed or stopped");

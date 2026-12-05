@@ -6,7 +6,7 @@ import { apply as applyOps } from "../src/delta.ts";
 import { CoreError } from "../src/error.ts";
 import type { HttpRequest } from "../src/host.ts";
 import type { StationWire } from "../src/station/wire.ts";
-import { type Entry, Signer, entryHash, next, shortCode } from "../src/lock.ts";
+import { type Entry, Signer, entryHash, next, parseLockResetReceipt, shortCode, verifyLockResetReceipt } from "../src/lock.ts";
 import { type InForce, bodyHash, inForce, made, wsTag } from "../src/lock-moved.ts";
 import type { FakeHost } from "../src/testing.ts";
 import { base64url as toB64url, hex, utf8 } from "../src/util.ts";
@@ -58,6 +58,9 @@ export function lockCloud() {
     return c.length === 0 ? null : { seq: c.length - 1, hash: entryHash(c.at(-1)!), genesis: entryHash(c[0]!) };
   };
   const reply = (req: HttpRequest): unknown => {
+    if (req.method === "POST" && /\/v1\/auth\/refresh$/.test(req.url)) {
+      return { access_token: "tok", refresh_token: "r0", subject: "s1", email: "a@x.com", expires_at: 2_500_000_000 };
+    }
     const d = /\/v1\/workspaces\/([^/]+)\/devices$/.exec(req.url);
     if (d && req.method === "GET") {
       const list = devices.get(decodeURIComponent(d[1]!));
@@ -78,8 +81,32 @@ export function lockCloud() {
       requests.set(ws, [...(requests.get(ws) ?? []).filter((x) => x.base !== body.base), r]);
       return r;
     }
-    // (the owner lets the lock kept here go: cloud/src/directory.ts `clearLock`)
+    // (the owner lets the lock kept here go: cloud/src/directory/locks.ts `clearLock`, conditional on `?genesis=` and `?head=`; conditional deletes on moved locks refuse with 409)
     if (req.method === "DELETE") {
+      const sp = new URL(req.url).searchParams;
+      const genesis = sp.has("genesis") ? (sp.get("genesis") ?? "") : undefined;
+      const wantHead = sp.has("head") ? (sp.get("head") ?? "") : undefined;
+      const cur = chains.get(ws) ?? [];
+      if (genesis !== undefined && (genesis.length === 0 || (cur.length > 0 && entryHash(cur[0]!) !== genesis))) {
+        return new Status(409, { error: "lock_exists", head: head(ws), entries: cur });
+      }
+      if (wantHead !== undefined && (wantHead.length === 0 || (cur.length > 0 && entryHash(cur.at(-1)!) !== wantHead))) {
+        return new Status(409, { error: "lock_exists", head: head(ws), entries: cur });
+      }
+      const conditional = genesis !== undefined || wantHead !== undefined;
+      if (conditional && cur.length > 0 && cur.at(-1)?.kind === "moved") {
+        const curGen = entryHash(cur[0]!);
+        const rawResets = body?.resets;
+        if (!Array.isArray(rawResets) || rawResets.length === 0 || rawResets.length > 64) {
+          return new Status(409, { error: "lock_exists", head: head(ws), entries: cur });
+        }
+        for (const item of rawResets) {
+          const parsed = parseLockResetReceipt(item);
+          if (parsed === null || verifyLockResetReceipt(ws, parsed.station, curGen, parsed) === null) {
+            return new Status(409, { error: "lock_exists", head: head(ws), entries: cur });
+          }
+        }
+      }
       chains.delete(ws);
       return { ok: true };
     }
@@ -87,15 +114,36 @@ export function lockCloud() {
       const after = Number(new URL(req.url).searchParams.get("after") ?? -1);
       return { head: head(ws), entries: (chains.get(ws) ?? []).filter((e) => e.seq > after) };
     }
-    for (const e of body.entries as Entry[]) {
-      chains.set(ws, [...(chains.get(ws) ?? []), e]);
+    const cur = chains.get(ws) ?? [];
+    const incoming = body.entries as Entry[];
+    let nextChain = [...cur];
+    for (const e of incoming) {
+      const h = entryHash(e);
+      if (e.kind === "genesis" && e.seq === 0 && e.prev === null) {
+        if (nextChain.length > 0 && entryHash(nextChain[0]!) === h) continue;
+        if (nextChain.length > 0 && nextChain.at(-1)!.kind !== "disable") {
+          return new Status(409, { error: "lock_exists", head: head(ws), entries: cur });
+        }
+        nextChain = [e];
+        posted.push({ ws, kind: e.kind, id: (e.body as { id?: string }).id });
+        continue;
+      }
+      if (e.seq < nextChain.length) {
+        if (entryHash(nextChain[e.seq]!) === h) continue;
+        return new Status(409, { error: "lock_fork", head: head(ws), entries: cur });
+      }
+      if (nextChain.length === 0 || e.seq !== nextChain.length || e.prev !== entryHash(nextChain.at(-1)!)) {
+        return new Status(409, { error: "lock_does_not_follow", head: head(ws), entries: cur });
+      }
+      nextChain.push(e);
       posted.push({ ws, kind: e.kind, id: (e.body as { id?: string }).id });
     }
+    chains.set(ws, nextChain);
     if (lose.posts > 0) {
       lose.posts--;
       return new Status(502, { error: "bad gateway" });
     }
-    return { ok: true };
+    return { head: head(ws) };
   };
   return { chains, requests, devices, posted, asked, lose, head, reply };
 }
@@ -161,9 +209,9 @@ export async function rig(locks: (signer: Signer) => Record<string, Entry>, befo
 export function grant() {
   const seed = new Uint8Array(32).fill(7);
   const jwk = { kty: "OKP", crv: "Ed25519", kid: "k1", x: toB64url(ed25519.getPublicKey(seed)) };
-  const credential = (ws: string, device: string, sub: string, exp = 4102444800, role = "member") => {
+  const credential = (ws: string, device: string, sub: string, exp = 4102444800, role = "member", claims?: { email?: string; name?: string }) => {
     const head = toB64url(utf8(JSON.stringify({ alg: "EdDSA", typ: "stillfail-member+jwt", kid: "k1" })));
-    const body = toB64url(utf8(JSON.stringify({ iss: "stillfail-cloud", sub, email: `${sub}@x.com`, name: sub === "s2" ? "李二" : sub, ws, role, device, exp })));
+    const body = toB64url(utf8(JSON.stringify({ iss: "stillfail-cloud", sub, email: claims?.email ?? `${sub}@x.com`, name: claims?.name ?? (sub === "s2" ? "李二" : sub), ws, role, device, exp })));
     return `${head}.${body}.${toB64url(ed25519.sign(utf8(`${head}.${body}`), seed))}`;
   };
   return { keys: { keys: [jwk] }, credential };

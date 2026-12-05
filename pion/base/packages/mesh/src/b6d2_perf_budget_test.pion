@@ -1,0 +1,314 @@
+import "effect"
+import "base_codec"
+import "shell"
+
+fn b6_blackhole_ready(net : SimNet) -> Unit {
+  let original = net.shells[0]
+  net.shells[0] = shell::Shell::stood_in(net.rt,
+    fn(id, op, args, bytes) { net.call(0, id, op, args, bytes) },
+    fn(op, args) {
+      if op == "iroh.relayStatus" {
+        // Forwarding is blackholed on r1, but its established relay socket is still reported up.
+        match net.handles[0].get(sim_handle_id(args)) {
+          Some(SimHandle::End(ep)) => {
+            let rows : Array[base_codec::Json] = []
+            for url in ep.relays {
+              let connected = url == relay_key(sim_r1) || match net.ways.get(url) {
+                Some(way) => !way.down
+                None => false
+              }
+              rows.push(base_codec::json_obj([("url", base_codec::json_str(url)), ("connected", base_codec::json_bool(connected))]))
+            }
+            return shell::AskResult::Ok(base_codec::json_arr(rows))
+          }
+          _ => ()
+        }
+      }
+      net.ask(0, op, args)
+    },
+    fn(n) { original.random(n) })
+}
+
+// The simulated device's main endpoint has only the first relay. The server also accepts
+// the other two, which the client knows by the station's published relay list.
+test "conn.cold_dead_primary: admit over a fallback in 3000-3600 ms, at most four dials" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let _ = net.relay(sim_r2, 25)
+  let _ = net.relay(woke_r3, 55)
+  let relays = [sim_r1, sim_r2, woke_r3]
+  let (client, server, _, _) = sim_make_pair(net, [sim_r1], [sim_r2, woke_r3])
+  let start = net.rt.now()
+  let admitted = [-1L]
+  let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    client.link_k(server.device_id(), sim_creds("cold"), fn(ex : effect::Exit[Link]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(l) => {
+          l.admitted_k(fn(answer) {
+            match answer {
+              effect::Exit::Succeeded(_) => admitted[0] = net.rt.now() - start
+              _ => ()
+            }
+            k(effect::Exit::Succeeded(()))
+          })
+        }
+        _ => k(effect::Exit::Succeeded(()))
+      }
+    }, theirs=Some(relays))
+  })
+  ht_advance(net, 3600)
+  woke_must(admitted[0] >= 3000L && admitted[0] <= 3600L, "cold admission latency " + admitted[0].to_string())
+  woke_must(net.connects.length() >= 2 && net.connects.length() <= 4, "cold dials " + net.connects.length().to_string())
+  woke_close(net, client, server)
+}
+
+test "conn.long_wake_half_open_main: replace the unresponsive link on another relay within 1450 ms" {
+  let net = SimNet::new()
+  b6_blackhole_ready(net)
+  let first = net.relay(sim_r1, 20)
+  let _ = net.relay(sim_r2, 25)
+  let cleared = [0L]
+  let pinned = [false]
+  let trace = Trace::{ peer_key: "peer", start_fn: fn(name, _) {
+    let sp = Span::none()
+    Span::{ traceparent: None, set_fn: sp.set_fn, fail_fn: sp.fail_fn, end_fn: sp.end_fn, own_fn: fn(key, v) {
+      if name == "mesh.wake" && key == "dead_relays_cleared" {
+        match v { SpanValue::Int(n) => cleared[0] = n; _ => () }
+      }
+      if name == "mesh.race" && key == "pinned" {
+        match v { SpanValue::Flag(b) => pinned[0] = b; _ => () }
+      }
+    } }
+  } }
+  let (client, server, _, _) = sim_make_pair(net, [sim_r1], [sim_r1, sim_r2], trace=trace)
+  let peer = server.device_id()
+  let old = woke_link(net, client, peer, theirs=Some([sim_r2]))
+  net.rt.advance(tick_ms * 2 + 200)
+  // A second station stops accepting connections while the relay sockets still report up.
+  let (sleeping, _) = b6_station(net, [sim_r1, sim_r2])
+  let absent = sleeping.device_id()
+  let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { sleeping.close_k(k) })
+  for _ in 0..<2 {
+    let _ = net.rt.fork_quiet(fn(k : (effect::Exit[Link]) -> Unit) -> Unit {
+      client.link_k(absent, sim_creds("sleep"), k, theirs=Some([sim_r1, sim_r2]), off=Some([direct_name]))
+    })
+    ht_advance(net, 15000)
+  }
+  woke_must(client.live_relays([sim_r2], true).length() == 0, "second station did not poison the fallback")
+  first.down = true
+  client.wake(away_ms=60000L)
+  ht_advance(net, 1450)
+  match client.current(peer) {
+    Some(link) => woke_must(link.uid != old.uid && opt_str_is(link.via(), sim_r2), "half-open main stayed selected")
+    None => panic("no link after wake")
+  }
+  woke_must(cleared[0] >= 1L && pinned[0], "wake must clear dead relays and win on a pinned way")
+  woke_close(net, client, server)
+}
+
+test "power.zero_link_zero_timers: a mesh with no links wakes at most once per minute" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let (store, _) = make_mem_store()
+  let health = [0]
+  let trace = Trace::{ peer_key: "", start_fn: fn(name, _) {
+    if name == "mesh.health" { health[0] += 1 }
+    Span::none()
+  } }
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], store, Options::new(sim_alpn, [sim_r1], hot_relays=2), k, trace=trace)
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("mesh did not open")
+  }
+  let until = net.rt.now() + 1800000L
+  let mut wakes = 0
+  while net.rt.now() < until {
+    let next = net.rt.next_timer().unwrap_or(until + 1L)
+    if next > until {
+      net.rt.advance((until - net.rt.now()).to_int())
+      break
+    }
+    let delay = next - net.rt.now()
+    woke_must(delay >= 60000L, "idle timer after " + delay.to_string() + " ms")
+    net.rt.advance(delay.to_int())
+    wakes += 1
+  }
+  woke_must(wakes <= 30 && health[0] == 0, "zero-link wakeups or health reports")
+  let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { client.close_k(k) })
+}
+
+fn b6_station(net : SimNet, relays : Array[String]) -> (Mesh, SimDoor) {
+  let (store, _) = make_mem_store()
+  let server = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[1], store, Options::new(sim_alpn, relays), k,
+      binding=Binding::{ lookup: false, takes: [sim_alpn], entries: [] })
+  }) {
+    effect::Exit::Succeeded(m) => m
+    _ => panic("station bind failed")
+  }
+  let door = SimDoor::new(server)
+  let _ = door.start(net.rt)
+  let _ = net.rt.run_ready()
+  (server, door)
+}
+
+test "conn.multi_station_wake_storm: one notification races five stations, all still usable" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let _ = net.relay(sim_r2, 35)
+  let relays = [sim_r1, sim_r2]
+  let raced = [-1L]
+  let trace = Trace::{ peer_key: "peer", start_fn: fn(name, _) {
+    let sp = Span::none()
+    if name != "mesh.wake" { return sp }
+    Span::{ traceparent: None, set_fn: sp.set_fn, fail_fn: sp.fail_fn, end_fn: sp.end_fn, own_fn: fn(key, value) {
+      if key == "links_raced" {
+        match value { SpanValue::Int(n) => raced[0] = n; _ => () }
+      }
+    } }
+  } }
+  let (store, _) = make_mem_store()
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], store, Options::new(sim_alpn, relays, hot_relays=2), k, trace=trace)
+  }) { effect::Exit::Succeeded(m) => m; _ => panic("client bind failed") }
+  let servers : Array[Mesh] = []
+  for _ in 0..<5 {
+    let (station, _) = b6_station(net, relays)
+    servers.push(station)
+    let link = woke_link(net, client, station.device_id(), theirs=Some(relays))
+    match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { link.admitted_k(k) }) {
+      effect::Exit::Succeeded(_) => ()
+      _ => panic("station did not admit client")
+    }
+  }
+  let told = woke_told(net)
+  client.wake(away_ms=60000L)
+  ht_advance(net, 2000)
+  woke_must(woke_told(net) - told == 1 && raced[0] == 5L, "wake did not coalesce or race all five")
+  for station in servers {
+    match client.current(station.device_id()) {
+      Some(link) => woke_must(link.usable(), "station lost on wake")
+      None => panic("station missing after wake")
+    }
+  }
+  let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { client.close_k(k) })
+  for station in servers {
+    let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { station.close_k(k) })
+  }
+}
+
+test "conn.wedged_main_rebind: the dead endpoint is rebound and admits within 11500 ms" {
+  let net = SimNet::new()
+  let _ = net.relay(sim_r1, 20)
+  let original = net.shells[0]
+  let first = [-1]
+  let frozen_uid = [-1]
+  let binds = [0]
+  let reconnects = [0]
+  net.shells[0] = shell::Shell::stood_in(net.rt, fn(id, op, args, bytes) {
+    if op == "iroh.bind" && !json_get_bool(args, "relayOnly").unwrap_or(false) { binds[0] += 1 }
+    let handle = sim_handle_id(args)
+    if op == "iroh.networkChange" && first[0] == handle && json_get_bool(args, "reconnectRelays").unwrap_or(false) {
+      reconnects[0] += 1
+    }
+    if first[0] >= 0 {
+      if op == "iroh.connect" && handle == first[0] { return }
+      match net.handles[0].get(handle) {
+        Some(SimHandle::Stream(st, role)) => if st.conn.ends[role].uid == frozen_uid[0] {
+          if op == "istream.write" { net.shells[0].answer(id, base_codec::json_obj([])); return }
+          if op == "istream.read" { return }
+        }
+        _ => ()
+      }
+    }
+    net.call(0, id, op, args, bytes)
+  }, fn(op, args) { net.ask(0, op, args) }, fn(n) { original.random(n) })
+  let (client, station, _, _) = sim_make_pair(net, [sim_r1], [sim_r1])
+  let link = woke_link(net, client, station.device_id())
+  first[0] = sim_handle_id(base_codec::json_obj([("id", client.endpoint)]))
+  match net.handles[0].get(first[0]) {
+    Some(SimHandle::End(ep)) => frozen_uid[0] = ep.uid
+    _ => panic("missing main endpoint")
+  }
+  let since = net.rt.now()
+  client.wake(away_ms=600000L)
+  while link.usable() && net.rt.now() - since < 11500L { ht_advance(net, 50) }
+  woke_must(!link.usable(), "old endpoint survived the wedge")
+  let fresh = woke_link(net, client, station.device_id())
+  match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { fresh.admitted_k(k) }) {
+    effect::Exit::Succeeded(_) => ()
+    _ => panic("replacement did not admit")
+  }
+  woke_must(net.rt.now() - since <= 11500L && binds[0] == 2 && reconnects[0] >= 1, "rebind budget or relay notification")
+  woke_close(net, client, station)
+}
+
+test "power.steady_idle_wakeup_budget: three idle stations on five relays for fifteen minutes" {
+  let net = SimNet::new()
+  let relays = [sim_r1, sim_r2, ht_r3, "https://r4.sim/", "https://r5.sim/"]
+  let paths : Array[base_codec::Json] = []
+  for i in 0..<relays.length() {
+    let _ = net.relay(relays[i], 10 + i * 10)
+    paths.push(ht_path("p" + i.to_string(), relays[i], 20 + i * 20, i == 0, 100, 0))
+  }
+  net.paths = Some(paths)
+  let idle = [false]
+  let reports = [0]
+  let counts : Map[String, Int64] = Map::new()
+  let trace = Trace::{ peer_key: "peer", start_fn: fn(name, _) {
+    let span = Span::none()
+    if name != "mesh.health" { return span }
+    reports[0] += 1
+    Span::{ traceparent: None, set_fn: span.set_fn, fail_fn: span.fail_fn, end_fn: span.end_fn,
+      own_fn: fn(key, value) { match value { SpanValue::Int(n) => counts.set(key, n); _ => () } } }
+  } }
+  let (store, _) = make_mem_store()
+  let opts = Options::new(sim_alpn, relays, hot_relays=2, idle=Some(fn(_ : String) -> Bool { idle[0] }))
+  let client = match run_sync(net.rt, fn(k : (effect::Exit[Mesh]) -> Unit) -> Unit {
+    Mesh::make_k(net.shells[0], store, opts, k, trace=trace)
+  }) { effect::Exit::Succeeded(m) => m; _ => panic("client bind failed") }
+  let stations : Array[Mesh] = []
+  let doors : Array[SimDoor] = []
+  for _ in 0..<3 {
+    let (station, door) = b6_station(net, relays)
+    stations.push(station)
+    doors.push(door)
+    let l = woke_link(net, client, station.device_id(), theirs=Some(relays))
+    match run_sync(net.rt, fn(k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit { l.admitted_k(k) }) {
+      effect::Exit::Succeeded(_) => ()
+      _ => panic("station did not admit")
+    }
+  }
+  idle[0] = true
+  ht_advance(net, hot_settle_ms + 4 * tick_ms)
+  let pings = fn() -> Int {
+    let mut sum = 0
+    for door in doors { sum += door.seen_creds.length() }
+    sum
+  }
+  let before = pings()
+  let dials = net.connects.length()
+  let duration = 900000 + idle_tick_ms
+  ht_advance(net, duration)
+  let seen = pings() - before
+  woke_must(seen > 0 && seen * 60000 * 10 <= 23 * 3 * duration, "wire pings " + seen.to_string())
+  woke_must(net.connects.length() == dials && reports[0] == 0, "idle redial or background health report")
+  // Replay the relay operations actually sent to the shell, independently of mesh.hot.
+  let active : Map[String, Bool] = Map::new()
+  for url in relays { active.set(url, true) }
+  for op in net.relay_ops {
+    for url in relays {
+      if op == "iroh.removeRelay " + url { active.remove(url) }
+      if op == "iroh.insertRelay " + url { active.set(url, true) }
+    }
+  }
+  woke_must(active.length() >= 1 && active.length() <= 2, "active main relays " + active.length().to_string())
+  let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { client.close_k(k) })
+  woke_must(reports[0] == 1 && counts.get("steer_pings").unwrap_or(0L) >= seen.to_int64(), "missing ping telemetry")
+  woke_must(counts.get("idle_ticks").unwrap_or(0L) >= 80L, "idle ticks below budget")
+  woke_must(counts.get("pinned_endpoints").unwrap_or(-1L) == 0L && counts.get("hot_relays").unwrap_or(-1L) == active.length().to_int64(), "relay telemetry")
+  for station in stations {
+    let _ = run_sync(net.rt, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit { station.close_k(k) })
+  }
+}

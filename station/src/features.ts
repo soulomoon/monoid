@@ -18,10 +18,12 @@ export function stationFeature(id: FeatureId, raw: unknown, app: string, registr
   return featureOnChannel(id, channelOf(raw, app), registry);
 }
 
-/// What the overview's `features` says of features graduated since, for apps from before that still decide by it:
-/// moving to another station, on every channel since 2026-11-21 (apps from before offer 迁移 only where it is said).
-/// Goes 7 days after the apps that read `move.offered` instead ship.
-export const GRADUATED_SAID = ["stationMove"] as const;
+/// What the overview's `features` says of features graduated since, for apps from before and to distinguish stations
+/// that offer them from older stable ones:
+/// - `terminal`, `projects`: on every channel since 2026-12-04 (removable along with client `stationHasCapability` /
+///   `station_capability` checks once `OLDEST_STATION` passes this graduation release)
+/// - `stationMove`: on every channel since 2026-11-21
+export const GRADUATED_SAID = ["terminal", "projects", "stationMove"] as const;
 
 /// Those on here, as the overview's `features` says them.
 export function stationFeatures(raw: unknown, app: string, registry: Record<string, FeatureSpec> = FEATURES): string[] {

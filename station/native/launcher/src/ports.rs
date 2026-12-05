@@ -75,10 +75,10 @@ pub fn admin(data: &Path, port: u16, named: bool, own: bool, english: bool) -> R
 /// error. Bound with `bind` (a test's, for a port no other program can take meanwhile). The port remembered is passed
 /// over whatever keeps it from being had; the usual one says why it cannot be, unless it is only taken.
 fn listen_first(remembered: Option<u16>, usual: Option<u16>, named: bool, taken: impl Fn() -> String, mut bind: impl FnMut(u16) -> std::io::Result<TcpListener>) -> Result<TcpListener, String> {
-    if let Some(port) = remembered.filter(|&p| Some(p) != usual && !named) {
-        if let Ok(listener) = bind(port) {
-            return Ok(listener);
-        }
+    if let Some(port) = remembered.filter(|&p| Some(p) != usual && !named)
+        && let Ok(listener) = bind(port)
+    {
+        return Ok(listener);
     }
     if let Some(port) = usual {
         match bind(port) {
@@ -126,7 +126,7 @@ mod tests {
         let got = listen(taken, false, String::new).unwrap().local_addr().unwrap().port();
         assert!(got != taken && got > 0);
         assert_eq!(listen(taken, true, || "taken".into()).unwrap_err(), "taken");
-        let config = Config { port: taken, named: true, english: false, moonbit: false };
+        let config = Config { port: taken, named: true, english: false };
         let data = temp("named");
         assert!(mcp(&data, &config, true).unwrap_err().contains("已被别的程序占用"));
         std::fs::remove_dir_all(&data).unwrap();
@@ -164,7 +164,7 @@ mod tests {
         // check-mac, 2026-11-17: 49183 had again as 49192).
         let (sock, other) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
         let (port, usual) = (sock.local_addr().unwrap().port(), other.local_addr().unwrap().port());
-        let config = Config { port: usual, named: false, english: true, moonbit: false };
+        let config = Config { port: usual, named: false, english: true };
         // A station on another data directory never tries the usual port: any free one.
         let mut asked = vec![];
         let first = mcp_with(&data, &config, false, binder(vec![(0, sock)], &mut asked)).unwrap();

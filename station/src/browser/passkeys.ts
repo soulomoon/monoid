@@ -16,6 +16,8 @@ export type Passkey = { credentialId: string; rpId: string; privateKey: string; 
 
 /// What DevTools says when a tab's page is in another environment than the one asked of (it navigated).
 const MOVED = /not been enabled|matching the ID/;
+/// What DevTools says when a tab/session/credential is already gone.
+const GONE = /not been enabled|matching the ID|Target closed|No target with given id|Session with given id not found|Could not find.*credential|No credential/i;
 
 const OPTIONS = {
   protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
@@ -167,12 +169,19 @@ export class Authenticators {
   }
 
   /// The passkeys of `sites` (or all, when `sites` is omitted) in `ctx`, as they are now (their counts read again).
-  async read(ctx: string, sites?: string[]): Promise<Passkey[]> {
+  /// When `strict` is true, non-gone CDP errors propagate so revocation cleanup fails closed instead of assuming empty.
+  async read(ctx: string, sites?: string[], strict = false): Promise<Passkey[]> {
     await Promise.all([...this.#making.values()]);
     const keys = this.#keys.get(ctx) ?? new Map<string, Passkey>();
     for (const t of this.#tabs.values()) {
       if (t.ctx !== ctx || t.id === "") continue;
-      const { credentials } = await this.#cdp.send("WebAuthn.getCredentials", { authenticatorId: t.id }, t.session).catch(() => ({ credentials: [] }));
+      let credentials: unknown[] | undefined;
+      try {
+        ({ credentials } = await this.#cdp.send("WebAuthn.getCredentials", { authenticatorId: t.id }, t.session));
+      } catch (e) {
+        if (strict && !GONE.test((e as Error).message)) throw e;
+        credentials = [];
+      }
       for (const c of credentials ?? []) {
         const p = passkeyOf(c);
         if (p === null) continue;
@@ -195,14 +204,21 @@ export class Authenticators {
   }
 
   /// The passkeys of `sites` taken out of `ctx` (each of its tabs, and what is kept for it): what they were.
+  /// Removes from live tabs before forgetting in memory so a transient CDP failure keeps credentials trackable for retry.
   async takeOut(ctx: string, sites: string[]): Promise<Passkey[]> {
-    const out = await this.read(ctx, sites);
-    const held = this.#keys.get(ctx);
-    for (const p of out) held?.delete(p.credentialId);
+    const out = await this.read(ctx, sites, true);
     for (const t of this.#tabs.values()) {
       if (t.ctx !== ctx || t.id === "") continue;
-      for (const p of out) await this.#cdp.send("WebAuthn.removeCredential", { authenticatorId: t.id, credentialId: p.credentialId }, t.session).catch(() => {});
+      for (const p of out) {
+        try {
+          await this.#cdp.send("WebAuthn.removeCredential", { authenticatorId: t.id, credentialId: p.credentialId }, t.session);
+        } catch (e) {
+          if (!GONE.test((e as Error).message)) throw e;
+        }
+      }
     }
+    const held = this.#keys.get(ctx);
+    for (const p of out) held?.delete(p.credentialId);
     return out;
   }
 

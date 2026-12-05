@@ -304,7 +304,7 @@ test("restore filters by --targets, downloads chunks concurrently in order, and 
   const { createHash } = await import("node:crypto");
   const { archiveTarget, resolveTargets, restore } = await import(pathToFileURL(script).href);
 
-  assert.equal(archiveTarget(`reader-harness-linux-x64-${"0".repeat(24)}.tar.gz`), "linux-x64");
+  assert.equal(archiveTarget(`pion-harness-linux-x64-${"0".repeat(24)}.tar.gz`), "linux-x64");
   assert.equal(archiveTarget(`reader-darwin-arm64-${"1".repeat(24)}.tar.gz`), "darwin-arm64");
   assert.equal(archiveTarget(`shell-ios-sim-arm64-${"2".repeat(24)}.tar.gz`), "ios-sim-arm64");
   assert.equal(archiveTarget(`iroh-wasm-wasm32-${"3".repeat(24)}.tar.gz`), "wasm32");
@@ -317,7 +317,7 @@ test("restore filters by --targets, downloads chunks concurrently in order, and 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sha = "c".repeat(40);
   const mkReceipt = (n: number) => `1700000000-${sha}/00000000-0000-4000-8000-00000000000${n}`;
-  const linuxName = `reader-harness-linux-x64-${"a".repeat(24)}.tar.gz`;
+  const linuxName = `pion-harness-linux-x64-${"a".repeat(24)}.tar.gz`;
   const macName = `reader-darwin-arm64-${"b".repeat(24)}.tar.gz`;
   const wasmName = `iroh-wasm-wasm32-${"c".repeat(24)}.tar.gz`;
   const unknownName = `mystery-tool-${"d".repeat(24)}.tar.gz`;
@@ -475,6 +475,47 @@ test("restore filters by --targets, downloads chunks concurrently in order, and 
   assert.match(cliBad.stderr, /Usage: native-handoff\.mjs/);
 });
 
+test("restore takes Windows on ARM64's slot manifests and every target's rescue slot", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { restore } = await import(pathToFileURL(script).href);
+  const dir = mkdtempSync(join(tmpdir(), "native-handoff-arm64-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sha = "d".repeat(40);
+  const mkReceipt = (n: number) => `1700000000-${sha}/00000000-0000-4000-8000-00000000000${n}`;
+  const archives: [manifest: string, name: string, bytes: string][] = [
+    ["natives-win32-arm64-shell.r2.json", `shell-station-win32-arm64-${"a".repeat(24)}.tar.gz`, "shell-bytes"],
+    ["natives-win32-arm64-mesh.r2.json", `mesh-win32-arm64-${"b".repeat(24)}.tar.gz`, "mesh-bytes"],
+    ["natives-win32-arm64-rescue.r2.json", `rescue-win32-arm64-${"c".repeat(24)}.tar.gz`, "rescue-bytes"],
+    ["natives-win32-arm64-other.r2.json", `runner-win32-arm64-${"d".repeat(24)}.tar.gz`, "runner-bytes"],
+    ["natives-win32-arm64-readers.r2.json", `pion-reader-win32-arm64-${"e".repeat(24)}.tar.gz`, "reader-bytes"],
+    ["natives-win32-arm64.r2.json", `launcher-win32-arm64-${"f".repeat(24)}.tar.gz`, "launcher-bytes"],
+  ];
+  const served = new Map<string, string>();
+  archives.forEach(([manifest, name, bytes], i) => {
+    served.set(`00000000000${i}`, bytes);
+    writeFileSync(join(dir, manifest), JSON.stringify([{ name, sha256: createHash("sha256").update(bytes).digest("hex"), chunks: [mkReceipt(i)] }]));
+  });
+  const prevFetch = globalThis.fetch;
+  const prevDns = process.env.STILLFAIL_DIRECT_DNS;
+  const prevCache = process.env.STILLFAIL_NATIVE_CACHE;
+  process.env.STILLFAIL_DIRECT_DNS = "";
+  process.env.STILLFAIL_NATIVE_CACHE = "";
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    if (prevDns === undefined) delete process.env.STILLFAIL_DIRECT_DNS;
+    else process.env.STILLFAIL_DIRECT_DNS = prevDns;
+    if (prevCache === undefined) delete process.env.STILLFAIL_NATIVE_CACHE;
+    else process.env.STILLFAIL_NATIVE_CACHE = prevCache;
+  });
+  globalThis.fetch = (async (at: string | URL) => {
+    const path = new URL(String(at)).pathname;
+    const bytes = served.get(path.slice(-12));
+    return bytes === undefined ? new Response("missing", { status: 404 }) : new Response(bytes);
+  }) as typeof fetch;
+  await restore(dir, sha, { targets: "win32-arm64", concurrency: 2 });
+  for (const [, name, bytes] of archives) assert.equal(readFileSync(join(dir, name), "utf8"), bytes, name);
+});
+
 test("restore escalates direct routeMs across retries when STILLFAIL_DIRECT_DNS is set", async (t) => {
   const prevDns = process.env.STILLFAIL_DIRECT_DNS;
   const prevCache = process.env.STILLFAIL_NATIVE_CACHE;
@@ -523,8 +564,8 @@ test("restore skips archives already in STILLFAIL_NATIVE_CACHE, excludes parts, 
   const { existsSync } = await import("node:fs");
   const { archiveMeta, restore } = await import(pathToFileURL(script).href);
 
-  assert.deepEqual(archiveMeta(`reader-harness-linux-x64-${"a".repeat(24)}.tar.gz`), {
-    part: "reader-harness",
+  assert.deepEqual(archiveMeta(`pion-harness-linux-x64-${"a".repeat(24)}.tar.gz`), {
+    part: "pion-harness",
     target: "linux-x64",
     key: "a".repeat(24),
   });
@@ -549,7 +590,7 @@ test("restore skips archives already in STILLFAIL_NATIVE_CACHE, excludes parts, 
   const harnessKey = "3".repeat(24);
   const cachedName = `reader-linux-x64-${cachedKey}.tar.gz`;
   const partialName = `pion-reader-linux-x64-${partialKey}.tar.gz`;
-  const harnessName = `reader-harness-linux-x64-${harnessKey}.tar.gz`;
+  const harnessName = `pion-harness-linux-x64-${harnessKey}.tar.gz`;
 
   // Populate a complete cache entry (with manifest.json) and an incomplete directory (without manifest.json).
   mkdirSync(join(cacheDir, "reader", `linux-x64-${cachedKey}`), { recursive: true });
@@ -582,14 +623,14 @@ test("restore skips archives already in STILLFAIL_NATIVE_CACHE, excludes parts, 
   await restore(inbox, sha, {
     targets: "host",
     host: "linux-x64",
-    excludeParts: "reader-harness",
+    excludeParts: "pion-harness",
     cacheDir,
     backoffMs: () => 1,
     fetcher: async (at: string | URL, _init?: RequestInit, opts?: { routeMs?: number }) => {
       const path = new URL(String(at)).pathname;
       fetched.push({ path, routeMs: opts?.routeMs });
       if (path.endsWith("000000000010")) throw new Error("cached archive should not be fetched");
-      if (path.endsWith("000000000012")) throw new Error("excluded reader-harness should not be fetched");
+      if (path.endsWith("000000000012")) throw new Error("excluded pion-harness should not be fetched");
       if (fetched.length <= 2) {
         throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       }
@@ -652,10 +693,294 @@ test("restore skips archives already in STILLFAIL_NATIVE_CACHE, excludes parts, 
   const cliMock = `globalThis.fetch = async (at) => { throw new Error("unexpected fetch " + at); };`;
   const cliRes = spawnSync(
     process.execPath,
-    ["--import", "data:text/javascript," + encodeURIComponent(cliMock), script, "get", cliInbox, sha, "--targets", "all", "--exclude-parts", "reader-harness, mesh"],
+    ["--import", "data:text/javascript," + encodeURIComponent(cliMock), script, "get", cliInbox, sha, "--targets", "all", "--exclude-parts", "pion-harness, mesh"],
     { encoding: "utf8", env: { ...process.env, STILLFAIL_DIRECT_DNS: "", STILLFAIL_NATIVE_CACHE: "" }, timeout: 10_000 },
   );
   assert.equal(cliRes.status, 0, cliRes.stderr);
   assert.throws(() => readFileSync(join(cliInbox, harnessName)), { code: "ENOENT" });
   assert.throws(() => readFileSync(join(cliInbox, lockedName)), { code: "ENOENT" });
+});
+
+test("uploadToR2 retries transient 5xx/429/network failures (including 412 after commit) within deadline without retrying 4xx/redirects or leaking signatures", async (t) => {
+  const { createServer: createHttp } = await import("node:http");
+  const { uploadToR2 } = await import(pathToFileURL(script).href);
+  const prevDns = process.env.STILLFAIL_DIRECT_DNS;
+  const prevFetch = globalThis.fetch;
+  const prevStderrWrite = process.stderr.write.bind(process.stderr);
+  let stderr = "";
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  process.env.STILLFAIL_DIRECT_DNS = "";
+  t.after(() => {
+    process.stderr.write = prevStderrWrite;
+    globalThis.fetch = prevFetch;
+    if (prevDns === undefined) delete process.env.STILLFAIL_DIRECT_DNS;
+    else process.env.STILLFAIL_DIRECT_DNS = prevDns;
+  });
+
+  const sha = "e".repeat(40);
+  const receipt = `1700000000-${sha}/4c2b3e5d-e7a3-4c28-b7f1-fa96b9305844`;
+  const url = `https://${"b".repeat(32)}.r2.cloudflarestorage.com/stillfail-releases/staged/ci-natives/${receipt}?X-Amz-Signature=private-signature`;
+  const body = Buffer.from("part");
+
+  // 1. Transient HTTP 503 then 200 succeeds on attempt 2.
+  let calls = 0;
+  await uploadToR2(url, receipt, body, {
+    backoffMs: () => 1,
+    fetcher: async () => new Response("private-signature", { status: ++calls === 1 ? 503 : 200 }),
+  });
+  assert.equal(calls, 2);
+
+  // 2. Network error then HTTP 412 (preceding attempt committed) succeeds on attempt 2.
+  calls = 0;
+  await uploadToR2(url, receipt, body, {
+    backoffMs: () => 1,
+    fetcher: async () => {
+      if (++calls === 1) throw new Error("socket closed for private-signature");
+      return new Response(null, { status: 412 });
+    },
+  });
+  assert.equal(calls, 2);
+
+  // 3. HTTP 429 then 502 then 200 succeeds on attempt 3.
+  calls = 0;
+  const statuses = [429, 502, 200];
+  await uploadToR2(url, receipt, body, {
+    backoffMs: () => 1,
+    fetcher: async () => new Response(null, { status: statuses[calls++] ?? 200 }),
+  });
+  assert.equal(calls, 3);
+
+  // 4. Persistent HTTP 503 exhausts all 3 attempts and never leaks signature.
+  calls = 0;
+  await assert.rejects(
+    () => uploadToR2(url, receipt, body, {
+      backoffMs: () => 1,
+      fetcher: async () => {
+        calls++;
+        return new Response("private-signature", { status: 503 });
+      },
+    }),
+    (err: Error) => {
+      assert.equal(err.message, "R2 upload returned HTTP 503");
+      assert.doesNotMatch(err.message, /private-signature/);
+      return true;
+    },
+  );
+  assert.equal(calls, 3);
+
+  // 5. Non-retryable HTTP 403 fails immediately on attempt 1 without retry or signature leak.
+  calls = 0;
+  await assert.rejects(
+    () => uploadToR2(url, receipt, body, {
+      backoffMs: () => 1,
+      fetcher: async () => {
+        calls++;
+        return new Response("private-signature", { status: 403 });
+      },
+    }),
+    (err: Error) => {
+      assert.equal(err.message, "R2 upload returned HTTP 403");
+      assert.doesNotMatch(err.message, /private-signature/);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+
+  // 6. Both direct-request redirect errors and native fetch redirect: "error" fail immediately without retry.
+  calls = 0;
+  await assert.rejects(
+    () => uploadToR2(url, receipt, body, {
+      backoffMs: () => 1,
+      fetcher: async () => {
+        calls++;
+        throw Object.assign(new Error("HTTP 302: redirected private-signature"), { status: 302, redirect: true });
+      },
+    }),
+    (err: Error) => {
+      assert.equal(err.message, "The direct R2 upload did not respond");
+      assert.doesNotMatch(err.message, /private-signature/);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+
+  const redirectServer = createHttp((_req, res) => res.writeHead(302, { location: "https://elsewhere.example/" }).end());
+  redirectServer.listen(0, "127.0.0.1");
+  await once(redirectServer, "listening");
+  t.after(() => redirectServer.close());
+  const redirectPort = (redirectServer.address() as { port: number }).port;
+  calls = 0;
+  await assert.rejects(
+    () => uploadToR2(url, receipt, body, {
+      backoffMs: () => 1,
+      fetcher: async (_at: string | URL, init?: RequestInit) => {
+        calls++;
+        return prevFetch(`http://127.0.0.1:${redirectPort}/`, { method: "PUT", body, redirect: init?.redirect ?? "error" });
+      },
+    }),
+    /The direct R2 upload did not respond/,
+  );
+  assert.equal(calls, 1);
+
+  // 7. Under STILLFAIL_DIRECT_DNS, outer AbortSignal is preserved, routeMs stays bounded (<= 15 s), and deadlineMs caps retries before presigned URL expiry.
+  process.env.STILLFAIL_DIRECT_DNS = "223.5.5.5";
+  const seen: { hasSignal: boolean; routeMs: number | undefined; usualMs: number | undefined }[] = [];
+  await uploadToR2(url, receipt, body, {
+    timeoutsMs: [35_000, 35_000],
+    backoffMs: () => 1,
+    fetcher: async (_at: string | URL, init?: RequestInit, opts?: { routeMs?: number; usualMs?: number }) => {
+      seen.push({ hasSignal: init?.signal !== undefined, routeMs: opts?.routeMs, usualMs: opts?.usualMs });
+      return new Response(null, { status: seen.length === 1 ? 503 : 200 });
+    },
+  });
+  assert.deepEqual(seen, [
+    { hasSignal: true, routeMs: 15_000, usualMs: 35_000 },
+    { hasSignal: true, routeMs: 15_000, usualMs: 35_000 },
+  ]);
+
+  let fakeNow = 0;
+  calls = 0;
+  await assert.rejects(
+    () => uploadToR2(url, receipt, body, {
+      timeoutsMs: [35_000, 35_000, 35_000],
+      deadlineMs: 95_000,
+      backoffMs: () => 1000,
+      now: () => fakeNow,
+      fetcher: async () => {
+        calls++;
+        fakeNow += 94_500;
+        return new Response(null, { status: 503 });
+      },
+    }),
+    /R2 upload returned HTTP 503/,
+  );
+  assert.equal(calls, 1, "must not start a retry once remaining budget would cross the presigned URL deadline");
+
+  // 8. Real fetchHandoff route cache: 403 preserves preferredRoutes, while retryable 429 invalidates it before retrying.
+  process.env.STILLFAIL_DIRECT_DNS = "invalid";
+  let nextStatuses = [200, 403, 200, 429, 200];
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => new Response("private-signature", { status: nextStatuses[fetchCalls++] ?? 200 })) as typeof fetch;
+  const dnsFails = () => stderr.match(/resolving .* at invalid failed/g)?.length ?? 0;
+
+  stderr = "";
+  await uploadToR2(url, receipt, body, { backoffMs: () => 1 });
+  assert.equal(dnsFails(), 1, "first upload populates preferredRoutes via usual fallback");
+  await assert.rejects(() => uploadToR2(url, receipt, body, { backoffMs: () => 1 }), /R2 upload returned HTTP 403/);
+  assert.equal(dnsFails(), 1, "403 uses cached preferredRoutes and does not retry");
+  await uploadToR2(url, receipt, body, { backoffMs: () => 1 });
+  assert.equal(dnsFails(), 1, "403 left preferredRoutes intact");
+  await uploadToR2(url, receipt, body, { backoffMs: () => 1 });
+  assert.equal(dnsFails(), 2, "429 invalidated preferredRoutes so retry re-probed direct routes");
+  assert.equal(fetchCalls, 5);
+  assert.doesNotMatch(stderr, /private-signature/);
+});
+
+test("defaultNativeCache matches scripts/native.ts defaults and restore reuses the OS default cache when STILLFAIL_NATIVE_CACHE is unset", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { existsSync } = await import("node:fs");
+  const { defaultNativeCache } = await import(pathToFileURL(script).href);
+
+  assert.equal(defaultNativeCache("darwin", {}, "/Users/ci"), join("/Users/ci", "Library/Caches/stillfail-native"));
+  assert.equal(defaultNativeCache("linux", {}, "/home/ci"), join("/home/ci", ".cache", "stillfail-native"));
+  assert.equal(defaultNativeCache("linux", { XDG_CACHE_HOME: "/xdg" }, "/home/ci"), join("/xdg", "stillfail-native"));
+  assert.equal(defaultNativeCache("linux", { XDG_CACHE_HOME: "" }, "/home/ci"), join("/home/ci", ".cache", "stillfail-native"));
+  assert.equal(defaultNativeCache("win32", {}, "/Users/ci"), join("/Users/ci", "AppData/Local", "stillfail-native"));
+  assert.equal(defaultNativeCache("win32", { LOCALAPPDATA: "/local" }, "/Users/ci"), join("/local", "stillfail-native"));
+  assert.equal(defaultNativeCache("darwin", { STILLFAIL_NATIVE_CACHE: "/custom" }, "/Users/ci"), "/custom");
+  assert.equal(defaultNativeCache("darwin", { STILLFAIL_NATIVE_CACHE: "" }, "/Users/ci"), "");
+
+  // End-to-end CLI check: with STILLFAIL_NATIVE_CACHE unset, `restore` finds an already-cached archive in the OS
+  // default cache under HOME/XDG_CACHE_HOME and skips fetching it from R2.
+  const dir = mkdtempSync(join(tmpdir(), "native-handoff-default-cache-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fakeHome = join(dir, "home");
+  const inbox = join(dir, "inbox");
+  mkdirSync(fakeHome);
+  mkdirSync(inbox);
+  const sha = "f".repeat(40);
+  const key = "9".repeat(24);
+  const name = `shell-apple-station-darwin-arm64-${key}.tar.gz`;
+  const receipt = `1700000000-${sha}/00000000-0000-4000-8000-000000000021`;
+  const cacheDir = defaultNativeCache(process.platform, {}, fakeHome);
+  mkdirSync(join(cacheDir, "shell-apple-station", `darwin-arm64-${key}`), { recursive: true });
+  writeFileSync(join(cacheDir, "shell-apple-station", `darwin-arm64-${key}`, "manifest.json"), "{}\n");
+  writeFileSync(join(inbox, "natives-mac-shell-station.r2.json"), JSON.stringify([
+    { name, sha256: createHash("sha256").update("unused").digest("hex"), chunks: [receipt] },
+  ]));
+
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, STILLFAIL_DIRECT_DNS: "" };
+  delete env.STILLFAIL_NATIVE_CACHE;
+  delete env.XDG_CACHE_HOME;
+  delete env.LOCALAPPDATA;
+  const cliMock = `globalThis.fetch = async (at) => { throw new Error("unexpected R2 fetch " + at); };`;
+  const run = spawnSync(
+    process.execPath,
+    ["--import", "data:text/javascript," + encodeURIComponent(cliMock), script, "get", inbox, sha, "--targets", "darwin-arm64"],
+    { encoding: "utf8", env, timeout: 10_000 },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Already in native cache: shell-apple-station-darwin-arm64-/);
+  assert.equal(existsSync(join(cacheDir, ".access", "shell-apple-station", `darwin-arm64-${key}`)), true);
+  assert.throws(() => readFileSync(join(inbox, name)), { code: "ENOENT" });
+});
+
+test("restore recovers promptly when a stalled fetch or body read ignores its AbortSignal", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { restore } = await import(pathToFileURL(script).href);
+  const dir = mkdtempSync(join(tmpdir(), "native-handoff-ignore-abort-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sha = "a".repeat(40);
+  const name = `mbui-realsize-${"1".repeat(24)}.tar.gz`;
+  const chunk0 = Buffer.from("chunk-zero-payload");
+  const chunk1 = Buffer.from("chunk-one-payload");
+  const full = Buffer.concat([chunk0, chunk1]);
+  const digest = createHash("sha256").update(full).digest("hex");
+  const r0 = `1700000000-${sha}/00000000-0000-4000-8000-000000000101`;
+  const r1 = `1700000000-${sha}/00000000-0000-4000-8000-000000000102`;
+  writeFileSync(join(dir, "natives.r2.json"), JSON.stringify([{ name, sha256: digest, chunks: [r0, r1] }]));
+
+  const calls = new Map<string, number>();
+  await restore(dir, sha, {
+    cacheDir: "",
+    getTimeoutsMs: [40, 200],
+    backoffMs: () => 5,
+    fetcher: async (at: string) => {
+      const n = (calls.get(at) ?? 0) + 1;
+      calls.set(at, n);
+      if (at.endsWith(r0) && n === 1) {
+        // Simulate a wedged fetch() that completely ignores init.signal.
+        return await new Promise<Response>(() => {});
+      }
+      if (at.endsWith(r1) && n === 1) {
+        // Simulate headers arriving promptly while arrayBuffer() stalls and ignores signal.
+        return { ok: true, status: 200, arrayBuffer: () => new Promise<ArrayBuffer>(() => {}) } as unknown as Response;
+      }
+      const bytes = at.endsWith(r0) ? chunk0 : chunk1;
+      return new Response(bytes, { status: 200 });
+    },
+  });
+  assert.equal(calls.get(`https://app.still.fail/releases/ci-natives/${r0}`), 2);
+  assert.equal(calls.get(`https://app.still.fail/releases/ci-natives/${r1}`), 2);
+  assert.deepEqual(readFileSync(join(dir, name)), full);
+
+  // CLI exit check: a ref'd handle left behind by a retried fetch cannot pin the CLI open after restore finishes.
+  const cliDir = mkdtempSync(join(tmpdir(), "native-handoff-cli-exit-"));
+  t.after(() => rmSync(cliDir, { recursive: true, force: true }));
+  writeFileSync(join(cliDir, "natives.r2.json"), JSON.stringify([{ name, sha256: digest, chunks: [r0, r1] }]));
+  const cliMock = `
+    setInterval(() => {}, 60_000);
+    globalThis.fetch = async (at) => new Response(Buffer.from(String(at).endsWith(${JSON.stringify(r0)}) ? "chunk-zero-payload" : "chunk-one-payload"), { status: 200 });
+  `;
+  const run = spawnSync(
+    process.execPath,
+    ["--import", "data:text/javascript," + encodeURIComponent(cliMock), script, "get", cliDir, sha],
+    { encoding: "utf8", env: { ...process.env, STILLFAIL_DIRECT_DNS: "", STILLFAIL_NATIVE_CACHE: "" }, timeout: 5_000 },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Verified from R2: mbui-realsize-/);
+  assert.deepEqual(readFileSync(join(cliDir, name)), full);
 });

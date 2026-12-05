@@ -1,0 +1,285 @@
+import "base_codec"
+import "host_runtime"
+import "lock"
+import "proc"
+import "sql_db"
+import "station_sys"
+import "station_vault"
+
+pub struct VaultDoor {
+  pub actor : VaultActor
+  // The host resolves this against the caller's current enrollment and lock.
+  pub station : String
+  pub stop : host_runtime::CancelToken
+  pub data : String
+}
+
+struct Capture {
+  text : StringBuilder
+  mut count : Int
+  mut cut : Bool
+}
+
+fn Capture::push(self : Capture,b : Bytes) -> Unit {
+  let left = 65536 - self.count
+  let n = if b.length() > left { self.cut = true; left } else { b.length() }
+  if n > 0 {
+    self.text.write_string(b.slice(0,n).to_string())
+    self.count += n
+  }
+}
+
+// How a grant's command ended (run.ts `Ran`): what another station is told back of one it sent (`vault.done`).
+pub struct Ran {
+  pub code : Option[Int]
+  pub signal : String
+  pub output : String
+  pub cut : Bool
+  pub timed_out : Bool
+}
+
+// What the agent is told of it (secrets.ts `said`).
+pub fn Ran::said(self : Ran) -> String {
+  let end = if self.timed_out { "stopped: it ran too long" } else {
+    match self.code { Some(c) => "exit code " + c.to_string(); None => "ended by " + self.signal }
+  }
+  end + (if self.cut { " (output cut in the middle)" } else { "" }) + "\n" + self.output
+}
+
+pub fn Ran::to_json(self : Ran) -> base_codec::Json {
+  base_codec::json_obj([
+    ("code",match self.code { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }),
+    ("signal",if self.signal == "" { base_codec::json_null() } else { base_codec::json_str(self.signal) }),
+    ("output",base_codec::json_str(self.output)),("cut",base_codec::json_bool(self.cut)),("timedOut",base_codec::json_bool(self.timed_out)),
+  ])
+}
+
+// How a command another station ran ended, as it said (`vault.done` `result`).
+pub fn Ran::from_json(j : base_codec::Json) -> Option[Ran] {
+  let output = match base_codec::json_get(j,"output") { Some(Str(s)) => s; _ => return None }
+  let code = match base_codec::json_get(j,"code") { Some(Num(n,_)) if n.to_int().to_double() == n => Some(n.to_int()); _ => None }
+  Some(Ran::{code:code,signal:field(j,"signal"),output:output,cut:base_codec::json_get(j,"cut") is Some(Bool(true)),timed_out:base_codec::json_get(j,"timedOut") is Some(Bool(true))})
+}
+
+fn signal_name(sig : Int) -> String {
+  match sig { 1 => "SIGHUP"; 2 => "SIGINT"; 6 => "SIGABRT"; 9 => "SIGKILL"; 13 => "SIGPIPE"; 15 => "SIGTERM"; _ => "signal " + sig.to_string() }
+}
+
+fn nul_boundary_error(command : String, env : Map[String,String]) -> Option[String] {
+  if command.contains("\x00") {
+    return Some("refused to start command: command contains a NUL byte")
+  }
+  for k in env.keys() {
+    let v = env.get(k).unwrap_or("")
+    if k.contains("\x00") {
+      return Some("refused to start command: environment variable name contains a NUL byte")
+    }
+    if v.contains("\x00") {
+      return Some("refused to start command: environment variable " + k + " contains a NUL byte")
+    }
+  }
+  None
+}
+
+fn run_command(w : World, grant : RunGrant, command : String, cwd : String, env : Map[String,String], deadline : Int64, stop : host_runtime::CancelToken, active : () -> Bool = fn() -> Bool { true }) -> Result[Ran,String] {
+  match nul_boundary_error(command, env) {
+    Some(err) => return Err(err)
+    None => ()
+  }
+  let options = proc::SpawnOptions::{..proc::spawn_options(),env_set:env,clear_env:true,cwd:cwd}
+  let out = Capture::{text:StringBuilder::new(),count:0,cut:false}
+  let mut code : Option[Int] = None
+  let mut signal = ""
+  let mut timed_out = false
+  // (Git's sh on Windows, found by the run's environment, then the station's; none: what to do, as the output)
+  let sh = match host_runtime::posix_shell(w,env,station_sys::os_name() == "win32") {
+    Ok(v) => v
+    Err(why) => return Ok(Ran::{code:None,signal:"",output:why,cut:false,timed_out:false})
+  }
+  if host_runtime::cancelled(stop) || !active() { return Err("the grant expired or was taken back") }
+  let ran = host_runtime::with_child(w,[sh,"-c","exec 2>&1\n" + command],options,fn(child : proc::Child) -> Result[Unit,String] {
+    proc::child_close_stdin(w,child)
+    let scrub = grant.scrubber()
+    while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline && active() {
+      match proc::child_read_stdout_timeout(w,child,16384,100)? {
+        Data(b) => out.push(scrub.push(b))
+        Eof => {
+          match proc::child_try_wait(w,child)? {
+            Some(Exited(c)) => { code = Some(c); break }
+            Some(Signaled(sig)) => { signal = signal_name(sig); break }
+            None => sleep_ms(w,10)
+          }
+        }
+        _ => ()
+      }
+    }
+    timed_out = code.is_none() && signal == "" && !host_runtime::cancelled(stop) && active() && clock_monotonic_us() >= deadline
+    out.push(scrub.end())
+    Ok(())
+  })
+  match ran { Ok(_) => (); Err(_) => return Err("could not run the approved command") }
+  Ok(Ran::{code:code,signal:signal,output:out.text.to_string(),cut:out.cut,timed_out:timed_out})
+}
+
+pub fn grant_error(e : GrantError) -> String {
+  match e { Refused(_,why) => why; Storage => "vault storage unavailable" }
+}
+
+// A grant's command for the station it was granted on (`runOn`): what that station is asked (`vault.run`, its id,
+// workspace and session added by the asker), and how to tell it the grant is still on (`vault.used`).
+pub struct Remote {
+  pub station : String
+  pub name : String
+  pub request : String
+  // Its grant times out: that station must say it can keep to that (`vault.capabilities`).
+  pub timed : Bool
+  pub caller : Caller
+  pub home : String
+  pub grant : RunGrant
+}
+
+// While a grant's command may use its secret: as the grant held here says (its session's caller and the home
+// workspace), or, one another station sent, until the second it expires at (0 once that station took it back).
+pub enum Keep {
+  Held(Caller, String)
+  Sent(Mutex[Int64])
+}
+
+pub fn VaultDoor::keeps(self : VaultDoor,w : World,keep : Keep,grant : RunGrant) -> Bool {
+  match keep {
+    Held(caller,home) => self.active(w,caller,home,grant)
+    Sent(until) => sent_grant_active(w,until)
+  }
+}
+
+pub enum Run {
+  Here(String)
+  Elsewhere(Remote)
+}
+
+// secret_run: `command` with grant `id` (secrets.ts `run`), here in `cwd`; a grant for commands on another station
+// is claimed here and handed back to be sent there, `under` the session's directory there.
+pub fn VaultDoor::run(self : VaultDoor,w : World,caller : Caller,home : String,id : String,command : String,cwd : String,under : String,station : String,env : String,seconds : Int64,base : Array[(String,String)]) -> Result[Run,String] {
+  if id == "" || command.trim() == "" || command.contains("\x00") { return Err("grant and command are required") }
+  if env != "" && !station_vault::is_valid_env_name(env) { return Err("env must be a variable name") }
+  let db = match sql_db::Db::attach(self.actor.path) { Ok(db) => db; Err(_) => return Err("vault storage unavailable") }
+  let plain = fn() -> Bool { plain_library(w,self.data,caller.workspace) }
+  let local = plain()
+  if !local && workspace_lock(w,self.data,self.station,caller.workspace).is_none() { db.close(); return Err("workspace authorization unavailable") }
+  let mode = match read_mode(self.actor,db,caller,home,id,local) {
+    Ok(m) if m == "env" || m == "ssh" || m == "proxy" || m == "file" => m
+    Ok(_) => { db.close(); return Err("this grant cannot be used for a shell command") }
+    Err(e) => { db.close(); return Err(grant_error(e)) }
+  }
+  let claim = if local {
+    claim_plain(db,caller,home,id,mode,clock_now_ms(w)/1000L,plain)
+  } else {
+    self.actor.claim_locked(caller,home,id,mode,clock_now_ms(w)/1000L)
+  }
+  db.close()
+  let grant = match claim { Ok(g) => g; Err(e) => return Err(grant_error(e)) }
+  let asked = station.trim()
+  if asked != "" && asked != grant.run_on && asked != grant.run_on_name {
+    return Err(if grant.run_on != "" { "This grant is for commands on " + grant.run_on_name + ": run them there (station \"" + grant.run_on_name + "\", or none), or ask again." } else { "This grant is for commands on this station: to run them on " + asked + ", ask again with secret_use {station: \"" + asked + "\"}." })
+  }
+  let variable = if env == "" { grant.variable } else { env }
+  if variable != "" && !station_vault::is_valid_env_name(variable) { return Err("invalid grant environment variable") }
+  if grant.run_on != "" {
+    let timeout = match base_codec::json_parse(grant.timeout_json) { Ok(v) => v; Err(_) => base_codec::Json::Null }
+    let secret = match base_codec::json_parse(grant.secret_json) { Ok(v) => v; Err(_) => return Err("vault storage unavailable") }
+    let fields : Array[(String,base_codec::Json)] = [("grant",base_codec::json_str(id)),("command",base_codec::json_str(command)),("under",base_codec::json_str(under)),
+      ("timeoutMs",base_codec::json_int64(seconds*1000L)),("mode",base_codec::json_str(grant.mode)),("hosts",strings(grant.hosts.to_array())),("secret",secret),("expires",base_codec::json_int64(grant.until))]
+    if variable != "" { fields.push(("env",base_codec::json_str(variable))) }
+    let timed = !(timeout is Null)
+    if timed { fields.push(("grantTimeout",timeout)) }
+    return Ok(Elsewhere(Remote::{station:grant.run_on,name:grant.run_on_name,request:base_codec::json_stringify(base_codec::json_obj(fields)),timed:timed,caller:caller,home:home,grant:grant}))
+  }
+  if !self.active(w,caller,home,grant) { return Err("this grant ran out: ask again") }
+  match self.execute(w,grant,command,cwd,variable,seconds,base,Held(caller,home)) { Ok(r) => Ok(Here(r.said())); Err(e) => Err(e) }
+}
+
+// Whether a grant sent to another station is still on, renewed by its use there (`vault.used`): until when.
+pub fn VaultDoor::used(self : VaultDoor,w : World,remote : Remote) -> Option[Int64] {
+  if self.active(w,remote.caller,remote.home,remote.grant) { Some(remote.grant.until) } else { None }
+}
+
+// A grant's command run here with its secret given as its mode says, while `active` (incoming.ts `runWith`).
+pub fn VaultDoor::execute(self : VaultDoor,w : World,grant : RunGrant,command : String,cwd : String,variable : String,seconds : Int64,base : Array[(String,String)],keep : Keep) -> Result[Ran,String] {
+  if grant.mode == "env" {
+    let active = match keep {
+      Sent(until) => fn() -> Bool { sent_grant_active(w, until) }
+      Held(_, _) => fn() -> Bool { true }
+    }
+    return execute_env(w,grant,command,cwd,variable,seconds,base,self.stop,active)
+  }
+  let vars = command_env(grant,base)
+  let end = clock_monotonic_us() + seconds*1000000L
+  if grant.mode == "file" { return file_command(w,grant,command,cwd,variable,vars,end,self.stop) }
+  if grant.mode == "ssh" || grant.mode == "proxy" { return self.socket_command(w,grant,command,cwd,variable,vars,end,keep) }
+  Err("this grant cannot be used for a shell command")
+}
+
+fn command_env(grant : RunGrant, base : Array[(String,String)]) -> Map[String,String] {
+  let vars : Map[String,String] = Map::new()
+  for pair in station_vault::filter_base_env(base) { let (k,v) = pair; vars.set(k,v) }
+  if grant.username != "" { vars.set("STILLFAIL_USERNAME",grant.username) }
+  vars
+}
+
+pub fn sent_grant_active(w : World, until : Mutex[Int64]) -> Bool {
+  let end = until.lock()
+  until.unlock()
+  end > clock_now_ms(w)/1000L
+}
+
+pub fn execute_env(w : World, grant : RunGrant, command : String, cwd : String, variable : String, seconds : Int64, base : Array[(String,String)], stop : host_runtime::CancelToken, active : () -> Bool) -> Result[Ran,String] {
+  if variable != "" && !station_vault::is_valid_env_name(variable) { return Err("env must be a variable name") }
+  let vars = command_env(grant,base)
+  vars.set("STILLFAIL_SECRET",grant.secret)
+  if variable != "" { vars.set(variable,grant.secret) }
+  run_command(w,grant,command,cwd,vars,clock_monotonic_us()+seconds*1000000L,stop,active=active)
+}
+
+fn read_mode(actor : VaultActor,db : sql_db::Db,caller : Caller,home : String,id : String,plain : Bool) -> Result[String,GrantError] {
+  if plain {
+    let session = authenticate(db,caller,home)?
+    let row = grant_row(db,caller.workspace,id,session)?
+    return Ok(field(base_codec::json_get(row,"grant").unwrap_or(base_codec::json_null()),"mode"))
+  }
+  with_held(actor,fn(conn : sql_db::Db,held : Map[String,Held]) -> Result[String,GrantError] {
+    let session = authenticate(conn,caller,home)?
+    match held.get(held_key(caller.workspace,id)) {
+      Some(Granted(g,_,_)) if g.session == session => Ok(g.mode)
+      Some(Granted(_,_,_)) => Err(Refused(403,"this grant is another session's"))
+      _ => Err(Refused(403,"no such grant here: secret_list shows the grants you hold (a restart of the station forgets them; ask again)"))
+    }
+  })
+}
+
+fn grant_device_active(state : lock::LockState, grant : RunGrant) -> Bool {
+  if !state.members.contains(grant.signer) { return false }
+  match state.devices.get(grant.device) {
+    Some(d) if d.sub == grant.signer && d.kind == "app" && d.own && d.sign_key == Some(grant.sign_key) => return true
+    _ => ()
+  }
+  for ei in 0..<state.extra_devices.length() {
+    let (d, _) = state.extra_devices[ei]
+    if d.id == grant.device && d.sub == grant.signer && d.kind == "app" && d.own && d.sign_key == Some(grant.sign_key) {
+      return true
+    }
+  }
+  false
+}
+
+fn VaultDoor::active(self : VaultDoor,w : World,caller : Caller,home : String,grant : RunGrant) -> Bool {
+  let plain = fn() -> Bool { plain_library(w,self.data,caller.workspace) }
+  if grant.locked {
+    let state = match workspace_lock(w,self.data,self.station,caller.workspace) { Some(st) => st; None => return false }
+    if !grant_device_active(state, grant) { return false }
+    return self.actor.locked_active(caller,home,grant,clock_now_ms(w)/1000L)
+  }
+  let db = match sql_db::Db::attach(self.actor.path) { Ok(d) => d; Err(_) => return false }
+  let ok = run_active(db,caller,home,grant,clock_now_ms(w)/1000L,plain)
+  db.close()
+  ok
+}

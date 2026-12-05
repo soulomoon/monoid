@@ -1,0 +1,104 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+
+extern "C" fn pipe(fds : Ptr) -> Int
+extern "C" fn close(fd : Int) -> Int
+
+test "preview upstream head strips Authorization, Proxy-Authorization, and X-Stillfail headers" {
+  let headers = [
+    ("Authorization", "Bearer super-secret-token"),
+    ("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+    ("X-Stillfail-Viewer", "alice@example.com"),
+    ("Traceparent", "00-abc-def-01"),
+    ("Accept-Encoding", "gzip, br"),
+    ("X-Custom-Header", "keep-me"),
+  ]
+  let head = build_upstream_preview_head("GET", "/hello", 8080, headers, 0)
+  debug_assert(!head.contains("super-secret-token"), "Authorization stripped")
+  debug_assert(!head.contains("Authorization"), "Authorization header name stripped")
+  debug_assert(!head.contains("Proxy-Authorization"), "Proxy-Authorization stripped")
+  debug_assert(!head.contains("X-Stillfail-Viewer"), "X-Stillfail-* stripped")
+  debug_assert(!head.contains("Traceparent"), "Traceparent stripped")
+  debug_assert(head.contains("Accept-Encoding: identity\r\n"), "Accept-Encoding forced to identity")
+  debug_assert(head.contains("X-Custom-Header: keep-me\r\n"), "safe headers preserved")
+}
+
+test "preview body reader rejects oversized Content-Length and invalid chunked encoding" {
+  match read_preview_req_body(-1, Bytes::new(0), MAX_PREVIEW_REQ_BODY + 1L, false, -1) {
+    Err((status, _)) => debug_assert(status.starts_with("413"), "oversized returns 413")
+    Ok(_) => panic("oversized body must be rejected")
+  }
+  match read_preview_req_body(-1, Bytes::new(0), -5L, false, -1) {
+    Err((status, _)) => debug_assert(status.starts_with("400"), "negative length returns 400")
+    Ok(_) => panic("negative length must be rejected")
+  }
+  match read_preview_req_body(-1, "ZZZZ\r\nbad\r\n".to_bytes(), 0L, true, -1) {
+    Err((status, _)) => debug_assert(status.starts_with("400"), "malformed chunk returns 400")
+    Ok(_) => panic("malformed chunk must be rejected")
+  }
+}
+
+test "preview host_fd_pump exits within 1s when CancelToken fires on stalled socket" {
+  // Use a real OS pipe pair to simulate a stalled upstream + a cancel fd that fires immediately.
+  let up_fds = ptr_alloc(8L)
+  let cl_fds = ptr_alloc(8L)
+  let ca_fds = ptr_alloc(8L)
+  debug_assert(pipe(up_fds) == 0 && pipe(cl_fds) == 0 && pipe(ca_fds) == 0, "pipes opened")
+  let up_r = ptr_read_i32(up_fds, 0L)
+  let up_w = ptr_read_i32(up_fds, 4L)
+  let cl_r = ptr_read_i32(cl_fds, 0L)
+  let cl_w = ptr_read_i32(cl_fds, 4L)
+  let ca_r = ptr_read_i32(ca_fds, 0L)
+  let ca_w = ptr_read_i32(ca_fds, 4L)
+  let _ = host_fd_set_nonblocking(up_r)
+  let _ = host_fd_set_nonblocking(cl_w)
+  // Trigger cancellation pipe immediately
+  let b = ptr_alloc(1L)
+  ptr_write_u8(b, 0L, 1)
+  let _ = write(ca_w, b, 1)
+  ptr_free(b)
+  let started = clock_monotonic_us()
+  let rc = host_fd_pump(up_r, cl_w, ca_r)
+  let elapsed_ms = (clock_monotonic_us() - started) / 1000L
+  debug_assert(rc == 0 && elapsed_ms < 1000L, "pump exits cleanly < 1s on cancel")
+  for fd in [up_r, up_w, cl_r, cl_w, ca_r, ca_w] { let _ = close(fd) }
+  ptr_free(up_fds)
+  ptr_free(cl_fds)
+  ptr_free(ca_fds)
+}
+
+test "preview host_tcp_connect_cancellable aborts immediately on CancelToken and rejects invalid port" {
+  let ca_fds = ptr_alloc(8L)
+  debug_assert(pipe(ca_fds) == 0, "cancel pipe opened")
+  let ca_r = ptr_read_i32(ca_fds, 0L)
+  let ca_w = ptr_read_i32(ca_fds, 4L)
+  // Trigger cancellation before/during connect
+  let b = ptr_alloc(1L)
+  ptr_write_u8(b, 0L, 1)
+  let _ = write(ca_w, b, 1)
+  ptr_free(b)
+  let started = clock_monotonic_us()
+  let rc = host_tcp_connect_cancellable(1, ca_r, 15000)
+  let elapsed_ms = (clock_monotonic_us() - started) / 1000L
+  debug_assert(rc == -2 && elapsed_ms < 1000L, "cancelled connect returns -2 immediately")
+  debug_assert(host_tcp_connect_cancellable(0, -1, 1000) == -1, "port 0 rejected")
+  let _ = close(ca_r)
+  let _ = close(ca_w)
+  ptr_free(ca_fds)
+}
+
+test "search_cache_key isolates workspace and home flag across rapid switches" {
+  let v_home = host_upkeep::UpkeepViewer::{ workspace: "ws-a", home: true, scopes: ["read"], email: "", lang: "", manage: false }
+  let v_other = host_upkeep::UpkeepViewer::{ workspace: "ws-b", home: false, scopes: ["read"], email: "", lang: "", manage: false }
+  let v_same_ws_nonhome = host_upkeep::UpkeepViewer::{ workspace: "ws-a", home: false, scopes: ["read"], email: "", lang: "", manage: false }
+  let k1 = search_cache_key("alice", "report", v_home, 10)
+  let k2 = search_cache_key("alice", "report", v_other, 10)
+  let k3 = search_cache_key("alice", "report", v_same_ws_nonhome, 10)
+  debug_assert(k1 != k2, "different workspace produces distinct cache key")
+  debug_assert(k1 != k3, "different home flag produces distinct cache key")
+  let cache : Map[String, (Int64, String)] = Map::new()
+  cache.set(k1, (1000L, "{\"ws\":\"ws-a\"}"))
+  debug_assert(cache.get(k2).is_none(), "switching to ws-b within 5s must not hit ws-a cache")
+  debug_assert(cache.get(k3).is_none(), "switching home=false within 5s must not hit home=true cache")
+}

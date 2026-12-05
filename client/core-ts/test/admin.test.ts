@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { holdLanguage } from "../src/i18n.ts";
 import { admin, feedback, list, overview, sources, user, workspace } from "../src/views/admin.ts";
+import { request } from "../src/ops.ts";
 import { CoreError } from "../src/error.ts";
 import { relays } from "../src/views/admin-relays.ts";
 
@@ -120,10 +121,13 @@ test("an unlimited station count is shown without a cap and the admin can set on
   assert.deepEqual(page.limits, { members: 2, stations: null });
   delete input.workspaces[0].stations_unlimited;
   input.workspaces[0].station_seats = 64;
+  input.workspaces[0].rig_seats = 256;
   page = workspace("w1", input, users(), NOW);
   assert.equal(page.stationCount, "2 / 64");
+  assert.equal(page.rigCount, "0 / 256");
   assert.deepEqual(page.limits, { members: 2, stations: 64 });
   delete input.workspaces[0].station_seats;
+  delete input.workspaces[0].rig_seats;
   assert.equal(workspace("w1", input, users(), NOW).limits, null, "an older cloud gives no station limit");
 });
 
@@ -372,7 +376,17 @@ test("a_machine_in_several_workspaces_is_counted_once_and_those_that_only_run_ta
   assert.equal(count(list("workspaces", v, "", null, null, null, NOW), "bare"), 0);
   const page = workspace("w2", v, users(), NOW);
   assert.deepEqual(page.rigs.map((r: J) => [r.name, r.ownerTitle, r.version, r.outdated, r.state]), [["ci-runner", "Ann", "0.1.1213", false, "online"]]);
-  assert.equal(page.stationCount, "2");
+  assert.equal(page.stationCount, "1");
+  assert.equal(page.rigCount, "1");
+  assert.equal(list("workspaces", v, "ci-runner", null, null, null, NOW).rows[0].line, "前成员 创建 · 0 人 · 1 台 station · 1 台 Rig");
+  v.workspaces[1].station_seats = 64;
+  // Older cloud without rig_seats still counted rigs against station_seats.
+  let capped = workspace("w2", v, users(), NOW);
+  assert.deepEqual([capped.stationCount, capped.rigCount], ["2 / 64", "1"]);
+  // Current cloud sends separate caps for full stations and rigs.
+  v.workspaces[1].rig_seats = 256;
+  capped = workspace("w2", v, users(), NOW);
+  assert.deepEqual([capped.stationCount, capped.rigCount], ["1 / 64", "1 / 256"]);
   assert.equal(workspace("w1", v, users(), NOW).stations[0].outdated, true);
   assert.deepEqual(ids(list("workspaces", v, "ci-runner", null, null, null, NOW)), ["w2"]);
 });
@@ -401,7 +415,7 @@ test("the_operators_changes_are_listed_by_kind_in_words_and_found_by_who_and_wha
     ["标记反馈 · FB-12", "feedback-monitor · 已修复"],
     ["开通测试版 · bob@y.io", "ann@x.io"],
   ]);
-  assert.deepEqual(all.filters.map((f: J) => [f.id, f.count]), [["all", 3], ["users", 1], ["workspaces", 0], ["codes", 0], ["feedback", 1], ["relays", 1], ["keys", 0]]);
+  assert.deepEqual(all.filters.map((f: J) => [f.id, f.count]), [["all", 3], ["users", 1], ["workspaces", 0], ["codes", 0], ["feedback", 1], ["relays", 1], ["keys", 0], ["hub", 0]]);
   assert.deepEqual(ids(list("audit", audit, "", "relays", null, null, NOW)), ["a3"]);
   assert.deepEqual(ids(list("audit", audit, "bob", null, null, null, NOW)), ["a1"]);
   assert.deepEqual(ids(list("audit", audit, "测试版", null, null, null, NOW)), ["a1"]);
@@ -509,4 +523,47 @@ test("audit_formats_key_create_and_revoke_entries", () => {
     ["生成密钥 · CI Bot", "alice@x.io · sfa_22222222 · 永不过期"],
     ["生成密钥 · Ops CLI", "alice@x.io · sfa_11111111 · 90 天内有效"],
   ]);
+});
+
+test("Hub load reads the account's on-demand list and formats the selected range", () => {
+  const topic = { topic: "adminHubLoad", account: "a", range: "week" };
+  assert.deepEqual(sources(topic), [{ topic: "admin", account: "a", list: "hub/load" }]);
+  const raw = {
+    at: NOW,
+    now: { pods_online: 1, pods_total: 2, active_stations: 11, active_clients: 21, active_streams: 7, bytes_in: 1000, bytes_out: 2000 },
+    today: { bytes_in: 12_000, bytes_out: 34_000, streams_rst: 3, outbox_overflows: 1 },
+    pods: [
+      { id: "hub-0", at: NOW, online: true, nats_connected: true, active_stations: 11, now: {} },
+      { id: "hub-1", at: NOW - 500, online: false, nats_connected: true },
+      { id: "hub-2", at: NOW - 15, online: false, nats_connected: false },
+    ],
+    day: { start: NOW, step: 300, bytes_in: [3, 2], bytes_out: [1, null] },
+    week: { start: NOW, step: 3600, bytes_in: [4, 6], bytes_out: [null, 5], active_stations: [5, 11], active_clients: [4, 21], streams_opened: [4, 3], errors: [null, 2] },
+  };
+  const read = (account: string, list: string) => {
+    assert.equal(account, "a");
+    assert.equal(list, "hub/load");
+    return { ok: raw };
+  };
+  const view = admin(topic, read, NOW * 1000, 480) as J;
+  assert.equal(view.ok.range, "week");
+  assert.equal(view.ok.empty, false);
+  assert.deepEqual(view.ok.numbers.map((n: J) => n.value), ["1 / 2", "11", "21", "7", "45 KB", "1.0 KB/s / 2.0 KB/s", "3 / 1"]);
+  assert.deepEqual(view.ok.charts.map((c: J) => c.series.map((s: J) => s.values)), [
+    [[null, 5], [4, 6]], [[5, 11], [4, 21]], [[4, 3], [null, 2]],
+  ]);
+  assert.deepEqual(view.ok.pods.map((p: J) => [p.id, p.state]), [["hub-0", "online"], ["hub-1", "offline"], ["hub-2", "error"]]);
+  const day = admin({ ...topic, range: "day" }, read, NOW * 1000, 480) as J;
+  assert.equal(day.ok.range, "day");
+  assert.deepEqual(day.ok.charts[0].series[0].values, [1, null]);
+  assert.equal((admin(topic, () => ({ ok: { at: null } }), NOW * 1000, 480) as J).ok.empty, true);
+});
+
+test("Hub report token rotation routes a bodyless POST to the operator's cloud", () => {
+  const call = request("admin.hubRotateReportToken", { account: "operator", report_token: "ignored" });
+  assert.equal(call?.method, "POST");
+  assert.equal(call.path, "/v1/admin/hub/rotate-report-token");
+  assert.equal(call.body, null);
+  assert.deepEqual(call.target, { cloud: "operator" });
+  assert.throws(() => request("admin.hubRotateReportToken", {}), CoreError);
 });

@@ -36,6 +36,11 @@ test("each libmbui.so frame gets its function and offset; other lines as they ar
   for (const i of [0, 1, 2, 3, 8]) assert.equal(out[i], lines[i]);
 });
 
+test("the pure-Pion UI's APK: its libinvar_android.so frames are named the same", () => {
+  const line = "      #00 pc 0000000000101234  /data/app/~~a==/fail.still.android.beta-b==/lib/arm64/libinvar_android.so (BuildId: 0123abcd)";
+  assert.equal(symbolize(line, parseSymbols(SYMBOLS)), `${line} moonbit_drop_object+0x34`);
+});
+
 test("the command: a symbols file, plain or xz'd, and the tombstone from a file or stdin", (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "crash-symbols-test-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));

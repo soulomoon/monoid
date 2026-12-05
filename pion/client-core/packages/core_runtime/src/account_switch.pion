@@ -1,0 +1,392 @@
+// Another account's database mounted in place of the one in use (`account.switch` across accounts), and an account
+// signed out (`auth.signOut`, `client/core-ts/src/accounts.ts` `signOut`: `POST /v1/auth/logout` with its refresh
+// token, `{ all: false }`, whatever it answers; then the account forgotten where its session and refresh still match,
+// `#forgetIfMatches`; its database closed and deleted, `data.ts` `accounts`).
+//
+// One account's database is mounted at a time here (`ClientCore.db_account_sub`). Switching tears the mounted one down
+// whole first, exactly as a session ended by the cloud does (`runtime_switch_to_unauth_memory_db`: its `CloudSync`
+// stopped and its credentials dropped, its station links closed, its caches cleared, its database closed, every
+// generation fenced), and only then opens, migrates and installs the other's (`runtime_stage_account_db_k`,
+// `install_staged_account_db`) and binds the cloud to it, as a sign-in does (`auth_complete.pion`): nothing of one
+// account is ever read or written under the other. The account switched to goes first in `<dir>/accounts`, so a
+// restart mounts it.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "shell"
+import "sql"
+import "sync"
+import "views"
+
+/// What `account.switch` of `acct` (its `sub` or email) comes to: answered by the core (the account mounted, or one
+/// not signed in here, which it refuses), or another account's database to mount.
+enum SwitchPlan {
+  ByCore
+  Mount(AccountInfo)
+}
+
+fn switch_plan(accounts : Array[AccountInfo], mounted : Option[String], acct : String) -> SwitchPlan {
+  if acct.length() == 0 {
+    return SwitchPlan::ByCore
+  }
+  for i in 0..<accounts.length() {
+    let a = accounts[i]
+    if a.sub == acct || (a.email.length() > 0 && a.email == acct) {
+      return match mounted {
+        Some(m) => if m == a.sub { SwitchPlan::ByCore } else { SwitchPlan::Mount(a) }
+        None => SwitchPlan::Mount(a)
+      }
+    }
+  }
+  SwitchPlan::ByCore
+}
+
+/// What signing `sub` out leaves: the accounts still signed in, and what is mounted then (`Some(None)`: nothing, the
+/// session unauthenticated; `Some(Some(a))`: `a`, the first left; `None`: the mounted one stays, another was signed out).
+fn sign_out_plan(accounts : Array[AccountInfo], mounted : Option[String], sub : String) -> (Array[AccountInfo], Option[Option[AccountInfo]]) {
+  let left : Array[AccountInfo] = []
+  for i in 0..<accounts.length() {
+    if accounts[i].sub != sub {
+      left.push(accounts[i])
+    }
+  }
+  let was_mounted = match mounted {
+    Some(m) => m == sub
+    None => false
+  }
+  if !was_mounted {
+    return (left, None)
+  }
+  (left, Some(if left.length() > 0 { Some(left[0]) } else { None }))
+}
+
+fn stored_of(a : AccountInfo) -> views::StoredAccount {
+  views::StoredAccount::{
+    sub: a.sub,
+    email: a.email,
+    name: a.name,
+    picture: a.picture,
+    access: a.access,
+    refresh: a.refresh,
+    access_expires: a.access_expires,
+  }
+}
+
+fn account_view_json(a : AccountInfo) -> base_codec::Json {
+  base_codec::json_obj([
+    ("sub", base_codec::json_str(a.sub)),
+    ("email", base_codec::json_str(a.email)),
+    ("name", base_codec::json_str(a.name)),
+    ("picture", base_codec::json_str(a.picture)),
+  ])
+}
+
+/// Mount `target`'s database in place of whatever is mounted: the mounted account torn down whole first, then the
+/// target's opened, installed, put first in `<dir>/accounts`, and the cloud and its stations bound to it. `done` with
+/// `Err((code, message))` where the target's database could not be opened or installed, or a sign-in or another
+/// switch overtook it (`login_gen`); the session is then left unauthenticated, nothing of either account shown.
+fn switch_mounted_account_k(sess : RuntimeSession, target : AccountInfo, done : (Result[Unit, (String, String)]) -> Unit) -> Unit {
+  // (the stations linked stay the old account's: let go; whether live sync is wanted stays the person's)
+  let live = sess.desired_live_sync
+  // (it moves `login_gen` on: an `auth.complete` or another switch in flight ends here, and this one is fenced by
+  // what it is after it)
+  runtime_switch_to_unauth_memory_db(sess, clear_desired_stations=true)
+  sess.desired_live_sync = live
+  let req_login_gen = sess.login_gen
+  // (and the target signed out, or signed in again, meanwhile: a sign-out of an account not mounted moves no
+  // `login_gen`, and nothing of a sign-in signed out is mounted or written back)
+  let expired = fn() -> Bool {
+    sess.stopped || sess.login_gen != req_login_gen || session_now(sess, target.sub) != Some(target.session)
+  }
+  // (its storage reads and its `<dir>/accounts` write are shell calls, made from inside a task)
+  let _ = sess.core.rt.fork_quiet_named("runtime:account.switch", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    switch_stage_k(sess, target, expired, fn(r : Result[Unit, (String, String)]) -> Unit {
+      done(r)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+fn switch_stage_k(sess : RuntimeSession, target : AccountInfo, expired : () -> Bool, done : (Result[Unit, (String, String)]) -> Unit) -> Unit {
+  runtime_stage_account_db_k(sess, target.sub, fn(stage : Result[Option[StagedAccountDb], String]) -> Unit {
+    let staged = match stage {
+      Err(msg) => {
+        done(Err(("sql_error", msg)))
+        return
+      }
+      Ok(None) => {
+        done(Err(("account_sub_mismatch", "account_sub_mismatch: a database is still mounted")))
+        return
+      }
+      Ok(Some(st)) => st
+    }
+    if expired() {
+      pool_unstage(sess, staged.sub, staged.gen)
+      done(Err(("login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))))
+      return
+    }
+    let host = runtime_make_refresh_host(sess, target.sub, sess.session_gen, false, sess.origin)
+    sess.refresh_coord.promote_account_cas_k(
+      host.read_accounts_k,
+      host.write_accounts_k,
+      stored_of(target),
+      target.session,
+      fn(ures : Result[(Array[views::StoredAccount], Map[String, String], views::StoredAccount, String), String]) -> Unit {
+        if expired() {
+          pool_unstage(sess, staged.sub, staged.gen)
+          done(Err(("login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))))
+          return
+        }
+        // (the cloud bound with what disk holds of it: a refresh may have rotated its tokens since `target` was read)
+        let (access, session) = match ures {
+          Ok((all_accts, all_sessions, head, head_sid)) => {
+            sync_mem_accounts_from_list(sess, all_accts, all_sessions)
+            (head.access, head_sid)
+          }
+          Err(msg) => {
+            // (taken off disk meanwhile: never mounted, its staging let go)
+            if msg.starts_with(sync::ACCOUNT_GONE) {
+              pool_unstage(sess, staged.sub, staged.gen)
+              done(Err(("login_expired", i18n::tr(sess_lang(sess), "core-logic.accounts.login.expired"))))
+              return
+            }
+            // (which account a restart mounts is all that is lost: the switch goes on)
+            log_runtime_warn("account.switch: <dir>/accounts not reordered: " + msg)
+            (target.access, target.session)
+          }
+        }
+        match install_staged_account_db(sess, staged, target.sub, session) {
+          Err(e) => {
+            done(Err(("sql_error", e)))
+            return
+          }
+          Ok(_) => ()
+        }
+        sess.login_gen += 1L
+        sess.active_account_gen += 1L
+        let _ = bump_runtime_session_gen(sess)
+        sess.bearer_gen += 1L
+        let _ = sess.core.auth_store.switch_account(target.sub, lang=sess_lang(sess))
+        sess.core.set_viewer(target.email, sub=target.sub, role=verified_viewer_role(sess.core))
+        persist_accounts_doc(sess.db, sess.core)
+        rebind_cloud_for_account(sess, sess.origin, target.sub, session, access)
+        let _ = attach_loopback_transport(sess)
+        let _ = reconcile_station_autodial(sess)
+        if sess.desired_live_sync && (sess.mesh_transports.keys().length() > 0 || is_loopback_http_url(sess.origin)) {
+          sess.live_sync_enabled = true
+          sess.core.start()
+        }
+        // (the person's own lock read as the account is known, `adb.ts` `accountsKnown`)
+        sess.core.personal_read_soon(None)
+        let _ = sess.core.auth.bump_all()
+        done(Ok(()))
+      },
+    )
+  })
+}
+
+/// Every runtime topic a mounted account's change changes.
+fn emit_account_mount_refresh(sess : RuntimeSession) -> Unit {
+  emit_account_switch_refresh(sess)
+  emit_topic_refresh(sess, "prefs")
+  emit_topic_refresh(sess, "vaults")
+}
+
+/// `account.switch` of an account signed in here but not mounted: its database mounted (`switch_mounted_account_k`),
+/// answered `{ ok, account }`. Answers false, untouched, where the core answers it (the account mounted already,
+/// or one not signed in here).
+fn handle_account_switch_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Bool {
+  let acct = match opt_str_param(params, "account") {
+    Some(s) => s
+    None => match opt_str_param(params, "id") {
+      Some(s) => s
+      None => match opt_str_param(params, "email") {
+        Some(s) => s
+        None => ""
+      }
+    }
+  }
+  let target = match switch_plan(sess.accounts, sess.core.db_account_sub, acct) {
+    SwitchPlan::ByCore => return false
+    SwitchPlan::Mount(a) => a
+  }
+  switch_mounted_account_k(sess, target, fn(r : Result[Unit, (String, String)]) -> Unit {
+    match r {
+      Ok(_) =>
+      emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("ok", base_codec::json_bool(true)),
+        ("account", account_view_json(target)),
+      ]), None))
+      Err((code, msg)) => emit_call_err(id, code, msg)
+    }
+    emit_account_mount_refresh(sess)
+  })
+  true
+}
+
+/// `POST <origin>/v1/auth/logout` with `refresh` as its bearer, `{ all: false }` (`accounts.ts` `signOut`), then `k`
+/// whatever it answered.
+fn cloud_logout_k(sess : RuntimeSession, refresh : String, k : () -> Unit) -> Unit {
+  if sess.origin.length() == 0 || refresh.length() == 0 {
+    k()
+    return
+  }
+  let base = if sess.origin.ends_with("/") { sess.origin.slice(0, sess.origin.length() - 1) } else { sess.origin }
+  let body = base_codec::json_stringify(base_codec::json_obj([("all", base_codec::json_bool(false))])).to_bytes()
+  // (a shell call is made from inside a task: the rest of the sign-out runs on in it)
+  let _ = sess.core.rt.fork_quiet_named("runtime:auth.signOut", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sess.sh.fetch_k(
+      "POST",
+      base + "/v1/auth/logout",
+      [("content-type", "application/json"), ("authorization", "Bearer " + refresh)],
+      Some(body),
+      fn(_ : effect::Exit[shell::FetchResponse]) -> Unit {
+        k()
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+}
+
+/// The session `sub` is signed in with here now ("" for none).
+fn session_now(sess : RuntimeSession, sub : String) -> Option[String] {
+  for i in 0..<sess.accounts.length() {
+    if sess.accounts[i].sub == sub {
+      return Some(sess.accounts[i].session)
+    }
+  }
+  None
+}
+
+/// `auth.signOut` (`{ account }`, its `sub`): signed out at the cloud, then forgotten as `accounts.ts`
+/// `#forgetIfMatches` forgets it with `matchRefresh` false: only while it is still signed in here with the session
+/// signed out, whatever its refresh token became meanwhile, and taken off disk where disk holds that session
+/// (`forget_account_cas_k`), here alone where disk holds none; signed in again meanwhile (another session, here or on
+/// disk), nothing of it is forgotten. Forgotten, its database is closed and deleted, and if it was mounted the first
+/// account left takes its place, or none and the session is unauthenticated. One not signed in here: nothing to do.
+/// Answers null; `storage_error` where `<dir>/accounts` could not be read or written (it stays).
+fn handle_sign_out_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let sub = match opt_str_param(params, "account") {
+    Some(s) => s
+    None => {
+      emit_call_err(id, "invalid_params", i18n::tr(sess_lang(sess), "core-misc.params.missing", [("field", "account")]))
+      return
+    }
+  }
+  let mut found : Option[AccountInfo] = None
+  for i in 0..<sess.accounts.length() {
+    if sess.accounts[i].sub == sub {
+      found = Some(sess.accounts[i])
+      break
+    }
+  }
+  match found {
+    Some(acct) => sign_out_found(sess, id, acct)
+    None => emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+  }
+}
+
+/// Sign `acct` out as `auth.signOut` does once it is found (`accounts.ts` `signOut`): at the cloud, whatever it answers,
+/// then forgotten by its session alone, the first account left mounted in its place where it was the one mounted, its
+/// database deleted; answered `null` (`auth.deleteAccount` after the cloud deleted it too).
+fn sign_out_found(sess : RuntimeSession, id : Int64, acct : AccountInfo) -> Unit {
+  let sub = acct.sub
+  let req_session_gen = sess.session_gen
+  // (the account's pre-registration for a first vault taken back at once, mounted or not, never waiting on the cloud:
+  // `clearAccountPreReg`, `cc_vault_prereg.pion`; the stations told only while that account is mounted)
+  // (no pre-registration of theirs made or sent again until the sign-out is over, however it ends)
+  sess.core.prereg_block(sub)
+  sess.core.prereg_withdraw_k(sub, fn() -> Unit {
+    let _ = drain_and_emit(sess)
+  })
+  cloud_logout_k(sess, acct.refresh, fn() -> Unit {
+    let k_over = fn() -> Unit { sess.core.prereg_unblock(sub) }
+    if sess.stopped {
+      k_over()
+      return
+    }
+    // (signed in again while the sign-out was out: the new session is not the one signed out)
+    if session_now(sess, sub) != Some(acct.session) {
+      k_over()
+      emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+      return
+    }
+    let host = runtime_make_refresh_host(sess, sub, req_session_gen, false, sess.origin)
+    sess.refresh_coord.forget_account_cas_k(host.read_accounts_k, host.write_accounts_k, sub, acct.session, fn(res : Result[sync::ForgetOutcome, String]) -> Unit {
+      if sess.stopped {
+        k_over()
+        return
+      }
+      match res {
+        Err(msg) => {
+          k_over()
+          emit_call_err(id, "storage_error", msg)
+          return
+        }
+        Ok(sync::ForgetOutcome::Replaced) => {
+          k_over()
+          emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          return
+        }
+        Ok(_) => ()
+      }
+      if session_now(sess, sub) != Some(acct.session) {
+        k_over()
+        emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        return
+      }
+      let former_ws = match account_me_kept(sess, sub) {
+        Ok(Some(me)) => me_workspace_ids(me)
+        _ => []
+      }
+      let queued = sess.core.forget_account_credentials(sub, former_ws)
+      match queued { Ok(_) => drain_credential_deletes(sess); Err(e) => log_runtime_warn(e) }
+      let (left, next) = sign_out_plan(sess.accounts, sess.core.db_account_sub, sub)
+      let _ = sess.core.auth_store.sign_out(sub)
+      let left_stored : Array[views::StoredAccount] = []
+      let left_sessions : Map[String, String] = Map::new()
+      for i in 0..<left.length() {
+        left_stored.push(stored_of(left[i]))
+        if left[i].session.length() > 0 {
+          left_sessions.set(left[i].sub, left[i].session)
+        }
+      }
+      sync_mem_accounts_from_list(sess, left_stored, left_sessions)
+      // (closed and deleted by the pool once nothing holds it: never while a switch to it holds it staged, never once
+      // it is signed in here again)
+      let forget_db = fn() -> Unit { pool_forget_db(sess, sub) }
+      let answered = fn() -> Unit {
+        k_over()
+        emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        emit_account_mount_refresh(sess)
+      }
+      match next {
+        None => {
+          // (another account signed out: the one mounted stays)
+          forget_db()
+          persist_accounts_doc(sess.db, sess.core)
+          answered()
+        }
+        Some(None) => {
+          runtime_switch_to_unauth_memory_db(sess, clear_desired_stations=true)
+          forget_db()
+          persist_accounts_doc(sess.db, sess.core)
+          answered()
+        }
+        Some(Some(other)) => {
+          switch_mounted_account_k(sess, other, fn(r : Result[Unit, (String, String)]) -> Unit {
+            match r {
+              Ok(_) => ()
+              Err((code, msg)) => log_runtime_warn("auth.signOut: " + other.sub + " not mounted (" + code + "): " + msg)
+            }
+            answered()
+          })
+          // (taken down at once as the switch began: its database let go of now, before anything signs it in again)
+          forget_db()
+        }
+      }
+    })
+  })
+}

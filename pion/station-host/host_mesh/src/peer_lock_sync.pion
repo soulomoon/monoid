@@ -1,0 +1,740 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+import "station_rules_bridge"
+
+// Peer-to-peer workspace lock sync over `stillfail/station/2` (`lock.head`, `lock.kept`, `lock.get`,
+// `lock.put`, `lock.offer`), plus bilateral hash-based reconciliation (`followLock`) with reply
+// draining and bounded exponential backoff retry, aligned 1:1 with `station/src/mesh/lock-sync.ts`.
+
+let LOCK_SYNC_RETRY_MS : Int64 = 5000L
+let LOCK_SYNC_RETRY_MOST_MS : Int64 = 600000L
+let LOCK_SYNC_MAX_INFLIGHT : Int = 32
+let LOCK_OFF_NOT_REENABLED : String = "this lock was turned off by its owner here; it is not taken again"
+
+enum LockSyncPhase {
+  Kept
+  Offer(Array[String])
+  Get
+  Head
+  Put
+  OffKept
+  OffOffer(Array[String])
+  OffGet
+}
+
+struct LockSyncPending {
+  ws : String
+  peer : String
+  kept_fp : String
+  phase : LockSyncPhase
+}
+
+struct LockSyncState {
+  replies : ReplyQueue
+  mut serial : Int64
+  mut dirty : Bool
+  mut rescan_on_free : Bool
+  busy_keys : Map[String, Bool]
+  mut draining : Bool
+  level : Map[String, String]
+  inflight : Map[String, Bool]
+  retries : Map[String, (Int64, Int64)]
+  pending : Map[Int64, LockSyncPending]
+  // Each person's own lock and the bodies, brought level beside the workspace's (`peer_person_sync.pion`).
+  persons : PersonSync
+}
+
+fn LockSyncState::new() -> LockSyncState {
+  LockSyncState::{
+    replies: ReplyQueue::new(128),
+    serial: 0L,
+    dirty: true,
+    rescan_on_free: false,
+    busy_keys: Map::new(),
+    draining: false,
+    level: Map::new(),
+    inflight: Map::new(),
+    retries: Map::new(),
+    pending: Map::new(),
+    persons: PersonSync::new(),
+  }
+}
+
+fn lock_sync_key(ws : String, peer : String) -> String { ws + "|" + peer }
+
+fn off_eligible(store : station_cloud::CloudStore, self_id : String, ws : String, id : String) -> Option[base_codec::Json] {
+  if !store.peers_current || store.removed() { return None }
+  let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+  let off = match store.lock_off_checked(ws=ws_opt) {
+    Ok(Some(o)) if o.entries.length() > 0 => o
+    _ => return None
+  }
+  let named = stations_of_off(off)
+  if !named.contains(self_id) || !named.contains(id) { return None }
+  let st = match store.state { Some(s) => s; None => return None }
+  if ws == st.workspace {
+    for p in st.peers { if station_common::json_str_field(p, "id") == Some(id) { return Some(p) } }
+  } else {
+    for j in st.joined {
+      if j.workspace == ws {
+        for p in j.peers { if station_common::json_str_field(p, "id") == Some(id) { return Some(p) } }
+      }
+    }
+  }
+  None
+}
+
+fn peer_has_off_eligible(store : station_cloud::CloudStore, self_id : String, id : String) -> Bool {
+  match store.state {
+    Some(st) => {
+      if off_eligible(store, self_id, st.workspace, id).is_some() { return true }
+      for j in st.joined { if off_eligible(store, self_id, j.workspace, id).is_some() { return true } }
+      false
+    }
+    None => false
+  }
+}
+
+// Single source of truth for peer admission across dial (`ask_start`), response (`answer_head`),
+// inbound (`request_head`), and in-flight revalidation (`peer_exchanges_check`).
+fn peer_exchange_eligible(
+  store : station_cloud::CloudStore,
+  self_id : String,
+  ws : String,
+  id : String,
+  secs : Int64,
+  allow_lock_off : Bool,
+) -> Option[base_codec::Json] {
+  match eligible(store, ws, id, secs) {
+    Some(p) => Some(p)
+    None => if allow_lock_off { off_eligible(store, self_id, ws, id) } else { None }
+  }
+}
+
+fn stations_of_off(off : station_cloud::Kept) -> Map[String, Bool] {
+  let before : Array[form::Json] = []
+  for e in off.entries {
+    if station_cloud::entry_kind(e) == "disable" { break }
+    before.push(e)
+  }
+  let out : Map[String, Bool] = Map::new()
+  if before.length() == 0 { return out }
+  match station_rules_bridge::fold(before, None) {
+    Ok(s) => { for sk in s.stations.keys() { out.set(sk, true) } }
+    Err(_) => ()
+  }
+  out
+}
+
+fn lock_off_fingerprint(off : station_cloud::Kept) -> Option[String] {
+  if off.entries.length() == 0 { return None }
+  let tail_h = station_cloud::hash_of_entry(off.entries[off.entries.length() - 1])
+  Some("off:" + tail_h + ":" + off.aside.length().to_string())
+}
+
+fn lock_kept_entries(store : station_cloud::CloudStore, ws_opt : Option[String]) -> Array[form::Json] {
+  match store.chain(ws=ws_opt) {
+    Some(kl) => {
+      let out : Array[form::Json] = []
+      for e in kl.entries { out.push(e) }
+      for e in kl.aside { out.push(e) }
+      out
+    }
+    None => []
+  }
+}
+
+fn lock_kept_fingerprint(store : station_cloud::CloudStore, ws_opt : Option[String]) -> Option[String] {
+  match store.chain(ws=ws_opt) {
+    Some(kl) => {
+      let sb = StringBuilder::new()
+      for e in kl.entries { sb.write_string(station_cloud::hash_of_entry(e)); sb.write_string(",") }
+      sb.write_string("|")
+      for e in kl.aside { sb.write_string(station_cloud::hash_of_entry(e)); sb.write_string(",") }
+      Some(sb.to_string())
+    }
+    None => None
+  }
+}
+
+// Pure inbound lock RPC handler (`lock.head`, `lock.kept`, `lock.get`, `lock.put`, `lock.offer`).
+// P1-1: Never allows a peer to establish the first trust root on an unpinned station.
+// `lock.put` rejects unpinned stations unconditionally; `lock.offer` on an unpinned station is
+// permitted ONLY to revive a locally recorded `lock_off` chain with non-genesis entries.
+fn handle_peer_lock_rpc_in_store(
+  store : station_cloud::CloudStore,
+  ws : String,
+  req : base_codec::Json,
+  secs : Int64,
+) -> Option[Result[(base_codec::Json, Bool), String]] {
+  let method = station_common::json_str_field(req, "method").unwrap_or("")
+  if method != "lock.head" && method != "lock.kept" && method != "lock.get" && method != "lock.put" && method != "lock.offer" {
+    return None
+  }
+  let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+  let now_d = secs.to_double()
+  let kept_items : Array[station_mesh::LockEntryItem] = []
+  let mut seq = -1
+  let mut head : Option[String] = None
+  let mut genesis : Option[String] = None
+  match store.chain(ws=ws_opt) {
+    Some(kl) => {
+      match kl.state {
+        Some(st) => { seq = st.seq.to_int(); head = Some(st.head); genesis = Some(st.genesis) }
+        None => ()
+      }
+      for e in kl.entries {
+        kept_items.push(station_mesh::LockEntryItem::{
+          hash: station_cloud::hash_of_entry(e),
+          seq: station_cloud::entry_seq(e).to_int(),
+          raw: station_rules_bridge::form_to_base(e),
+        })
+      }
+      for e in kl.aside {
+        kept_items.push(station_mesh::LockEntryItem::{
+          hash: station_cloud::hash_of_entry(e),
+          seq: station_cloud::entry_seq(e).to_int(),
+          raw: station_rules_bridge::form_to_base(e),
+        })
+      }
+    }
+    None => ()
+  }
+  let mut mutated = false
+  let parse_entries = fn(raw_entries : Array[base_codec::Json]) -> Result[Array[form::Json], String] {
+    let entries : Array[form::Json] = []
+    for r in raw_entries {
+      match station_rules_bridge::as_entry(station_rules_bridge::base_to_form(r)) {
+        Some(e) => entries.push(e)
+        None => return Err("a malformed lock entry")
+      }
+    }
+    Ok(entries)
+  }
+  let current_wr = fn(taken : Int) -> station_mesh::LockWriteResult {
+    let mut next_seq = -1
+    let mut next_hash : Option[String] = None
+    match store.chain(ws=ws_opt) {
+      Some(kl) => match kl.state {
+        Some(st) => { next_seq = st.seq.to_int(); next_hash = Some(st.head) }
+        None => ()
+      }
+      None => ()
+    }
+    station_mesh::LockWriteResult::{ taken: taken, seq: next_seq, hash: next_hash }
+  }
+  let on_put = fn(raw_entries : Array[base_codec::Json]) -> Result[station_mesh::LockWriteResult, String] {
+    if store.chain(ws=ws_opt) is None {
+      return Err("this station has no workspace lock")
+    }
+    let entries = parse_entries(raw_entries)?
+    if entries.length() == 0 { return Ok(current_wr(0)) }
+    let took = store.keep_lock(entries, Some(now_d), ws=ws_opt, fork=true)?
+    if took.taken > 0 { mutated = true }
+    Ok(current_wr(took.taken))
+  }
+  let on_offer = fn(raw_entries : Array[base_codec::Json]) -> Result[station_mesh::LockWriteResult, String] {
+    let entries = parse_entries(raw_entries)?
+    if store.chain(ws=ws_opt) is None {
+      let off = match store.lock_off_checked(ws=ws_opt)? {
+        Some(o) if o.entries.length() > 0 => o
+        _ => return Err("this station has no workspace lock")
+      }
+      if entries.length() == 0 || station_cloud::entry_prev(entries[0]) is None {
+        return Err("this station has no workspace lock")
+      }
+      let combined : Array[form::Json] = [off.entries[0]]
+      for e in entries { combined.push(e) }
+      match store.keep_lock(combined, Some(now_d), ws=ws_opt, fork=true) {
+        Ok(took) => {
+          if took.taken > 0 { mutated = true }
+          return Ok(current_wr(took.taken))
+        }
+        Err(e) if e == LOCK_OFF_NOT_REENABLED => return Ok(station_mesh::LockWriteResult::{ taken: 0, seq: -1, hash: None })
+        Err(e) => return Err(e)
+      }
+    }
+    if entries.length() == 0 { return Ok(current_wr(0)) }
+    let took = store.keep_lock(entries, Some(now_d), ws=ws_opt, fork=true)?
+    if took.taken > 0 { mutated = true }
+    Ok(current_wr(took.taken))
+  }
+  let chain_after = fn(after : Int64) -> Array[base_codec::Json] {
+    let out : Array[base_codec::Json] = []
+    for e in store.lock_after(after, ws=ws_opt) { out.push(station_rules_bridge::form_to_base(e)) }
+    out
+  }
+  match station_mesh::answer_lock(seq, head, genesis, kept_items, req, on_put, on_offer, chain_after=Some(chain_after)) {
+    Ok(res) => Some(Ok((res, mutated)))
+    Err(e) => Some(Err(e))
+  }
+}
+
+fn Plane::mark_lock_sync_dirty(self : Plane) -> Unit {
+  self.lock_sync.dirty = true
+  self.lock_sync.persons.dirty = true
+}
+
+fn Plane::has_due_lock_sync_retry(self : Plane, now : Int64) -> Bool {
+  for k in self.lock_sync.retries.keys() {
+    if self.lock_sync.busy_keys.contains(k) { continue }
+    match self.lock_sync.retries.get(k) {
+      Some((_, due_at)) if now >= due_at => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Plane::sync_locks_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  if !self.lock_sync.dirty && !self.has_due_lock_sync_retry(now) { return }
+  self.sync_locks_look(now, secs)
+}
+
+fn Plane::handle_peer_lock_rpc(self : Plane, ws : String, req : base_codec::Json, now : Int64, secs : Int64) -> Option[Result[base_codec::Json, String]] {
+  match handle_peer_lock_rpc_in_store(self.client.store, ws, req, secs) {
+    None => None
+    Some(Err(e)) => Some(Err(e))
+    Some(Ok((res, mutated))) => {
+      if mutated {
+        self.members_changed(secs)
+        self.mark_lock_sync_dirty()
+        self.sync_locks_look(now, secs)
+      }
+      Some(Ok(res))
+    }
+  }
+}
+
+fn lock_sync_phase_is_off(phase : LockSyncPhase) -> Bool {
+  match phase {
+    OffKept | OffOffer(_) | OffGet => true
+    _ => false
+  }
+}
+
+// P1-5: Never push synchronous transport refusals back into our own bounded `replies` channel.
+// If `ask_start` fails synchronously (endpoint not ready, busy, ineligible), invoke `lock_sync_fail`
+// directly on the same thread with zero channel send.
+fn Plane::lock_sync_issue(self : Plane, ws : String, peer : String, kept_fp : String, phase : LockSyncPhase, req : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  self.lock_sync.serial += 1L
+  let token = self.lock_sync.serial
+  let allow_off = lock_sync_phase_is_off(phase)
+  match self.ask_start(Some(ws), peer, req, None, None, Reply::{ queue: self.lock_sync.replies, token: token, wake: 0L }, now, secs, allow_lock_off=allow_off) {
+    Ok(_) => self.lock_sync.pending.set(token, LockSyncPending::{ ws: ws, peer: peer, kept_fp: kept_fp, phase: phase })
+    Err((why, _)) if why == PEER_TRANSPORT_BUSY => {
+      let k = lock_sync_key(ws, peer)
+      let _ = self.lock_sync.inflight.remove(k)
+      self.lock_sync.busy_keys.set(k, true)
+    }
+    Err(_) => self.lock_sync_fail(ws, peer, now)
+  }
+}
+
+fn Plane::lock_sync_fail(self : Plane, ws : String, peer : String, now : Int64) -> Unit {
+  let k = lock_sync_key(ws, peer)
+  let _ = self.lock_sync.inflight.remove(k)
+  let _ = self.lock_sync.busy_keys.remove(k)
+  let wait = match self.lock_sync.retries.get(k) {
+    Some((prev_w, _)) => {
+      let doubled = prev_w * 2L
+      if doubled > LOCK_SYNC_RETRY_MOST_MS { LOCK_SYNC_RETRY_MOST_MS } else { doubled }
+    }
+    None => LOCK_SYNC_RETRY_MS
+  }
+  self.lock_sync.retries.set(k, (wait, now + wait))
+}
+
+fn Plane::lock_sync_done(self : Plane, ws : String, peer : String, kept_fp : String) -> Unit {
+  let k = lock_sync_key(ws, peer)
+  let _ = self.lock_sync.inflight.remove(k)
+  let _ = self.lock_sync.busy_keys.remove(k)
+  let _ = self.lock_sync.retries.remove(k)
+  self.lock_sync.level.set(k, kept_fp)
+}
+
+// A workspace whose lock cannot be read now: nothing is asked of its peers, but each one on its roster (as the plane
+// told it, not as the unreadable lock filters it to none) keeps a retry, due again with backoff, so the exchange runs
+// by itself once the disk reads again (no other event needed).
+fn Plane::lock_sync_hold(self : Plane, ws : String, peers : Array[base_codec::Json], active_keys : Map[String, Bool], now : Int64) -> Unit {
+  for p in peers {
+    let pid = station_common::json_str_field(p, "id").unwrap_or("")
+    if pid.length() == 0 || pid == self.client.key.id { continue }
+    let k = lock_sync_key(ws, pid)
+    active_keys.set(k, true)
+    let _ = self.lock_sync.level.remove(k)
+    if self.lock_sync.inflight.contains(k) { continue }
+    match self.lock_sync.retries.get(k) {
+      Some((_, due_at)) if now < due_at => continue
+      _ => ()
+    }
+    self.lock_sync_fail(ws, pid, now)
+  }
+}
+
+// P1-3 + P1-5 + P2-2: Reconcile pinned workspaces AND locally-disabled (`lock_off`) workspaces
+// (joined ones too), pre-draining `replies` and capping global in-flight requests to `LOCK_SYNC_MAX_INFLIGHT`.
+fn Plane::sync_locks_look(self : Plane, now : Int64, secs : Int64) -> Unit {
+  if !self.lock_sync.draining { self.drain_lock_sync_replies(now, secs) }
+  let store = self.client.store
+  let now_d = secs.to_double()
+  // Each target (the workspace, its lock's key, its roster as the plane told it) is taken without reading a lock:
+  // whom to reach is decided below from the one read of what is kept, never from a roster a lock filtered earlier.
+  let targets : Array[(String, Option[String], Array[base_codec::Json])] = []
+  match store.state {
+    Some(st) if st.workspace != "" && !store.removed() => {
+      targets.push((st.workspace, None, store.roster_peers(None)))
+      let seen_ws : Map[String, Bool] = Map::new()
+      for j in st.joined {
+        if j.workspace != st.workspace && !seen_ws.contains(j.workspace) {
+          targets.push((j.workspace, Some(j.workspace), j.peers))
+          seen_ws.set(j.workspace, true)
+        }
+      }
+    }
+    _ => ()
+  }
+  let active_keys : Map[String, Bool] = Map::new()
+  let mut capped = false
+  let mut deferred = false
+  for tgt in targets {
+    let (ws, ws_opt, roster) = tgt
+    // One read of what is kept a round: a lock read as broken (it or its `.off` unreadable now) or a `.off` that
+    // cannot be read holds every roster peer's retry; nothing below reads the disk again.
+    let kept = store.chain(ws=ws_opt)
+    let off = match kept {
+      Some(kl) if kl.state is None => { self.lock_sync_hold(ws, roster, active_keys, now); continue }
+      Some(_) => None
+      None => match store.lock_off_checked(ws=ws_opt) {
+        Ok(o) => o
+        Err(_) => { self.lock_sync_hold(ws, roster, active_keys, now); continue }
+      }
+    }
+    match kept {
+      Some(kl) => {
+        let kept_fp = match lock_kept_fingerprint(store, ws_opt) { Some(fp) => fp; None => continue }
+        // A lock in force filters whom to reach by its stations; one read as broken holds; none in force (a moved
+        // chain its root's log turned off) or one disabled leaves the roster as it is.
+        let allowed : Option[Map[String, Bool]] = match store.locked(now_d, ws=ws_opt) {
+          Some(eff) => match eff.state {
+            Some(ls) if !ls.disabled => {
+              if !ls.stations.contains(self.client.key.id) { continue }
+              let map : Map[String, Bool] = Map::new()
+              for sk in ls.stations.keys() { map.set(sk, true) }
+              Some(map)
+            }
+            Some(_) => None
+            None => { self.lock_sync_hold(ws, roster, active_keys, now); continue }
+          }
+          None => None
+        }
+        let _ = kl
+        for p in roster {
+          let pid = station_common::json_str_field(p, "id").unwrap_or("")
+          if pid.length() == 0 || pid == self.client.key.id { continue }
+          match allowed { Some(ap) if !ap.contains(pid) => continue; _ => () }
+          let k = lock_sync_key(ws, pid)
+          active_keys.set(k, true)
+          if self.lock_sync.inflight.contains(k) {
+            if self.lock_sync.level.get(k) != Some(kept_fp) { deferred = true }
+            continue
+          }
+          if self.lock_sync.level.get(k) == Some(kept_fp) { continue }
+          if self.lock_sync.busy_keys.contains(k) { continue }
+          if self.lock_sync.inflight.length() >= LOCK_SYNC_MAX_INFLIGHT { capped = true; continue }
+          match self.lock_sync.retries.get(k) {
+            Some((_, due_at)) if now < due_at => continue
+            _ => ()
+          }
+          self.lock_sync.inflight.set(k, true)
+          let req = base_codec::json_obj([("method", base_codec::json_str("lock.kept"))])
+          self.lock_sync_issue(ws, pid, kept_fp, LockSyncPhase::Kept, req, now, secs)
+        }
+      }
+      None => {
+        // P1-3: `offerOff` outbound path for a lock turned off here (`lock-sync.ts:105, 205-211`).
+        let off = match off { Some(o) if o.entries.length() > 0 => o; _ => continue }
+        let named = stations_of_off(off)
+        if !named.contains(self.client.key.id) { continue }
+        let word = match lock_off_fingerprint(off) { Some(w) => w; None => continue }
+        for p in roster {
+          let pid = station_common::json_str_field(p, "id").unwrap_or("")
+          if pid.length() == 0 || pid == self.client.key.id || !named.contains(pid) { continue }
+          let k = lock_sync_key(ws, pid)
+          active_keys.set(k, true)
+          if self.lock_sync.inflight.contains(k) {
+            if self.lock_sync.level.get(k) != Some(word) { deferred = true }
+            continue
+          }
+          if self.lock_sync.level.get(k) == Some(word) { continue }
+          if self.lock_sync.busy_keys.contains(k) { continue }
+          if self.lock_sync.inflight.length() >= LOCK_SYNC_MAX_INFLIGHT { capped = true; continue }
+          match self.lock_sync.retries.get(k) {
+            Some((_, due_at)) if now < due_at => continue
+            _ => ()
+          }
+          self.lock_sync.inflight.set(k, true)
+          let req = base_codec::json_obj([("method", base_codec::json_str("lock.kept"))])
+          self.lock_sync_issue(ws, pid, word, LockSyncPhase::OffKept, req, now, secs)
+        }
+      }
+    }
+  }
+  // P2-1: Prune stale retry entries for peers/workspaces that left the target roster.
+  for rk in self.lock_sync.retries.keys() {
+    if !active_keys.contains(rk) && !self.lock_sync.inflight.contains(rk) {
+      let _ = self.lock_sync.retries.remove(rk)
+    }
+  }
+  let drop_busy : Array[String] = []
+  for bk in self.lock_sync.busy_keys.keys() {
+    if !active_keys.contains(bk) { drop_busy.push(bk) }
+  }
+  for bk in drop_busy { let _ = self.lock_sync.busy_keys.remove(bk) }
+  self.lock_sync.rescan_on_free = deferred
+  self.lock_sync.dirty = capped
+}
+
+// Drain completed lock-sync peer replies without blocking (called on every Plane loop tick).
+fn Plane::drain_lock_sync_replies(self : Plane, now : Int64, secs : Int64) -> Unit {
+  if self.lock_sync.draining { return }
+  self.lock_sync.draining = true
+  let store = self.client.store
+  let now_d = secs.to_double()
+  let mut any_freed = false
+  while true {
+    let reply = match self.lock_sync.replies.recv_timeout(0L) {
+      Ok(Some(r)) => r
+      _ => break
+    }
+    let pend = match self.lock_sync.pending.get(reply.token) {
+      Some(p) => { let _ = self.lock_sync.pending.remove(reply.token); p }
+      None => continue
+    }
+    let ws = pend.ws
+    let peer = pend.peer
+    let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+    match reply.result {
+      Err(err) => {
+        if pend.phase is LockSyncPhase::Kept && err.contains("unknown lock method") {
+          let req = base_codec::json_obj([("method", base_codec::json_str("lock.head"))])
+          self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Head, req, now, secs)
+        } else if pend.phase is LockSyncPhase::OffKept && err.contains("unknown lock method") {
+          self.lock_sync_done(ws, peer, pend.kept_fp)
+          any_freed = true
+        } else {
+          self.lock_sync_fail(ws, peer, now)
+          any_freed = true
+        }
+      }
+      Ok(ans) => {
+        let j = ans.json()
+        match pend.phase {
+          LockSyncPhase::Kept => {
+            let mine_st = match store.chain(ws=ws_opt) { Some(kl) => kl.state; None => None }
+            let mine_gen = match mine_st { Some(s) => s.genesis; None => "" }
+            let their_gen = station_common::json_str_field(j, "genesis").unwrap_or("")
+            if mine_gen == "" || (their_gen != "" && their_gen != mine_gen) {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+              continue
+            }
+            let theirs : Map[String, Bool] = Map::new()
+            let their_list : Array[String] = []
+            match base_codec::json_get(j, "hashes") {
+              Some(Arr(hs)) => {
+                for h in hs {
+                  match h { Str(s) if s.length() > 0 => { theirs.set(s, true); their_list.push(s) }; _ => () }
+                }
+              }
+              _ => ()
+            }
+            let mine_entries = lock_kept_entries(store, ws_opt)
+            let have : Map[String, Bool] = Map::new()
+            let lacks : Array[base_codec::Json] = []
+            for e in mine_entries {
+              let eh = station_cloud::hash_of_entry(e)
+              have.set(eh, true)
+              if !theirs.contains(eh) { lacks.push(station_rules_bridge::form_to_base(e)) }
+            }
+            let want : Array[String] = []
+            for th in their_list { if !have.contains(th) { want.push(th) } }
+            if lacks.length() > 0 {
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr(lacks))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Offer(want), req, now, secs)
+            } else if want.length() > 0 {
+              let wh : Array[base_codec::Json] = []
+              for w in want { wh.push(base_codec::json_str(w)) }
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.get")), ("hashes", base_codec::json_arr(wh))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Get, req, now, secs)
+            } else {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+            }
+          }
+          LockSyncPhase::Offer(want) => {
+            if want.length() > 0 {
+              let wh : Array[base_codec::Json] = []
+              for w in want { wh.push(base_codec::json_str(w)) }
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.get")), ("hashes", base_codec::json_arr(wh))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Get, req, now, secs)
+            } else {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+            }
+          }
+          LockSyncPhase::Get => {
+            // P1-4: Only mark synced when `keep_lock` succeeds; disk/persistence error MUST arm backoff retry.
+            let mut persist_ok = true
+            match base_codec::json_get(j, "entries") {
+              Some(Arr(arr)) if arr.length() > 0 => {
+                let entries : Array[form::Json] = []
+                for r in arr {
+                  match station_rules_bridge::as_entry(station_rules_bridge::base_to_form(r)) {
+                    Some(e) => entries.push(e)
+                    None => { persist_ok = false; break }
+                  }
+                }
+                if persist_ok && entries.length() > 0 && store.chain(ws=ws_opt) is Some(_) {
+                  match store.keep_lock(entries, Some(now_d), ws=ws_opt, fork=true) {
+                    Ok(t) => if t.taken > 0 { self.members_changed(secs); self.mark_lock_sync_dirty() }
+                    Err(_) => persist_ok = false
+                  }
+                }
+              }
+              _ => ()
+            }
+            if persist_ok {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+            } else {
+              self.lock_sync_fail(ws, peer, now)
+            }
+            any_freed = true
+          }
+          LockSyncPhase::Head => {
+            let theirs_seq = station_common::json_int_field(j, "seq").unwrap_or(-1)
+            let mine_seq = match store.chain(ws=ws_opt) { Some(kl) => match kl.state { Some(s) => s.seq.to_int(); None => -1 }; None => -1 }
+            if theirs_seq >= 0 && theirs_seq < mine_seq {
+              let after_es : Array[base_codec::Json] = []
+              for e in store.lock_after(theirs_seq.to_int64(), ws=ws_opt) { after_es.push(station_rules_bridge::form_to_base(e)) }
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.put")), ("entries", base_codec::json_arr(after_es))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Put, req, now, secs)
+            } else if theirs_seq > mine_seq && mine_seq >= 0 {
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.get")), ("after", base_codec::json_int(mine_seq))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::Get, req, now, secs)
+            } else {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+            }
+          }
+          LockSyncPhase::Put => { self.lock_sync_done(ws, peer, pend.kept_fp); any_freed = true }
+          LockSyncPhase::OffKept => {
+            let off = match store.lock_off_checked(ws=ws_opt) {
+              Ok(Some(o)) if o.entries.length() > 0 => o
+              Ok(_) => { self.lock_sync_done(ws, peer, pend.kept_fp); any_freed = true; continue }
+              // `.off` unreadable now: what the peer lacks is unknown, so the exchange is due again, never done.
+              Err(_) => { self.lock_sync_fail(ws, peer, now); any_freed = true; continue }
+            }
+            let genesis = station_cloud::hash_of_entry(off.entries[0])
+            let their_seq = station_common::json_int_field(j, "seq").unwrap_or(-1)
+            let their_gen = station_common::json_str_field(j, "genesis").unwrap_or("")
+            let their_hashes = match base_codec::json_get(j, "hashes") { Some(Arr(hs)) => Some(hs); _ => None }
+            if their_seq < 0 || their_gen != genesis || their_hashes is None {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+              continue
+            }
+            let theirs : Map[String, Bool] = Map::new()
+            let their_list : Array[String] = []
+            match their_hashes {
+              Some(hs) => {
+                for h in hs {
+                  match h { Str(s) if s.length() > 0 => { theirs.set(s, true); their_list.push(s) }; _ => () }
+                }
+              }
+              None => ()
+            }
+            let mine : Array[form::Json] = []
+            for e in off.entries { mine.push(e) }
+            for e in off.aside { mine.push(e) }
+            let have : Map[String, Bool] = Map::new()
+            let lacks : Array[base_codec::Json] = []
+            for e in mine {
+              let eh = station_cloud::hash_of_entry(e)
+              have.set(eh, true)
+              if !theirs.contains(eh) { lacks.push(station_rules_bridge::form_to_base(e)) }
+            }
+            let want : Array[String] = []
+            for th in their_list { if !have.contains(th) { want.push(th) } }
+            if lacks.length() > 0 {
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr(lacks))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::OffOffer(want), req, now, secs)
+            } else if want.length() > 0 {
+              let wh : Array[base_codec::Json] = []
+              for w in want { wh.push(base_codec::json_str(w)) }
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.get")), ("hashes", base_codec::json_arr(wh))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::OffGet, req, now, secs)
+            } else {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+            }
+          }
+          LockSyncPhase::OffOffer(want) => {
+            if want.length() > 0 {
+              let wh : Array[base_codec::Json] = []
+              for w in want { wh.push(base_codec::json_str(w)) }
+              let req = base_codec::json_obj([("method", base_codec::json_str("lock.get")), ("hashes", base_codec::json_arr(wh))])
+              self.lock_sync_issue(ws, peer, pend.kept_fp, LockSyncPhase::OffGet, req, now, secs)
+            } else {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+              any_freed = true
+            }
+          }
+          LockSyncPhase::OffGet => {
+            // P1-2 & P1-3: Distinguish `.off` read I/O failure from absence, and only swallow
+            // the lock-rule refusal (`LOCK_OFF_NOT_REENABLED`); disk/I/O errors MUST retry.
+            let mut persist_ok = true
+            let off_opt = match store.lock_off_checked(ws=ws_opt) {
+              Ok(v) => v
+              Err(_) => { persist_ok = false; None }
+            }
+            match (base_codec::json_get(j, "entries"), off_opt) {
+              (Some(Arr(arr)), Some(off)) if arr.length() > 0 && off.entries.length() > 0 => {
+                let combined : Array[form::Json] = [off.entries[0]]
+                for r in arr {
+                  match station_rules_bridge::as_entry(station_rules_bridge::base_to_form(r)) {
+                    Some(e) => combined.push(e)
+                    None => { persist_ok = false; break }
+                  }
+                }
+                if persist_ok && combined.length() > 1 {
+                  match store.keep_lock(combined, Some(now_d), ws=ws_opt, fork=true) {
+                    Ok(t) if t.taken > 0 => { self.members_changed(secs); self.mark_lock_sync_dirty() }
+                    Ok(_) => ()
+                    Err(e) if e == LOCK_OFF_NOT_REENABLED => ()
+                    Err(_) => persist_ok = false
+                  }
+                }
+              }
+              _ => ()
+            }
+            if persist_ok {
+              self.lock_sync_done(ws, peer, pend.kept_fp)
+            } else {
+              self.lock_sync_fail(ws, peer, now)
+            }
+            any_freed = true
+          }
+        }
+      }
+    }
+  }
+  self.lock_sync.draining = false
+  if any_freed && (self.lock_sync.dirty || self.lock_sync.rescan_on_free) {
+    self.lock_sync.rescan_on_free = false
+    self.sync_locks_look(now, secs)
+  }
+}

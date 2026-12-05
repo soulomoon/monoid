@@ -25,13 +25,13 @@ A face, and words with one orange dot (2026-10-29).
 |---|---|
 | mark, wordmarks, favicons, illustrations | `web/public/` (`mark*.svg`, `wordmark*.svg`, `favicon*.svg`, `illus-*.svg`) |
 | app icons as drawn | `design/brand/icon-*.svg` |
-| mbui's launcher (its colours per app, values-night's the white face; youdid.wtf's face its own, under the tape), marks and illustrations | `apps/mbui/android/app/src/*/res` |
-| macOS, iOS, Windows and Linux icons | the face's shapes in `apps/mbui/scripts/mac-icon.swift` (it draws them; the .ico and the .png it made are kept in `apps/mbui/windows/` and `apps/mbui/linux/`) |
+| the Android app's launcher (its colours per app, values-night's the white face; youdid.wtf's face its own, under the tape), marks and illustrations | `pion/app/android/app/src/*/res` |
+| macOS, iOS, Windows and Linux icons | the face's shapes in `pion/app/scripts/mac-icon.swift` (it draws them; the .ico and the .png it made are kept in `pion/app/windows/` and `pion/app/linux/`) |
 | with `png`: the web app's icons, the link previews' card, still.fail Helper's, the browser extension's | `web/public/*.png`, `station/native/helper/icon.png`, `apps/extension/icons/` |
 
     pip install fonttools brotli uharfbuzz
     python3 design/brand/make.py [png]      (png: CHROME a headless Chrome, e.g. Playwright's chrome-headless-shell)
 
-After it: mbui's drawables (in apps/mbui, `scripts/drawables ../.. > ../../libs/ui/src/controls/drawable_data.mbt`) and, when
-mac-icon.swift changed, Windows' and Linux's icons (on a Mac, `swift apps/mbui/scripts/mac-icon.swift --ico
-apps/mbui/windows/AppIcon-<its hash>.ico` and `--png apps/mbui/linux/AppIcon-<its hash>.png`, the ones before removed).
+After it: the app's drawables (`pion/ui`'s sf drawables, kept the same by hand) and, when mac-icon.swift changed,
+Windows' and Linux's icons (on a Mac, `swift pion/app/scripts/mac-icon.swift --ico pion/app/windows/AppIcon-<its hash>.ico`
+and `--png pion/app/linux/AppIcon-<its hash>.png`, the ones before removed).

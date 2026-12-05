@@ -15,9 +15,10 @@ import { memory } from "./reference/memory.ts";
 import { workspaceAgentHome } from "../src/sessions/agent-home.ts";
 import { profilesFor } from "../src/sessions/config.ts";
 import { sessionKey } from "../src/sessions/hub.ts";
-import { newSession } from "../src/sessions/lifecycle.ts";
+import { ensureConversationChat, newSession } from "../src/sessions/lifecycle.ts";
 import { linkSkills, openOptions } from "../src/sessions/actor.ts";
 import { fromPeer } from "../src/sessions/messages.ts";
+import { fileForPeer } from "../src/sessions/peer-files.ts";
 import { createForPeer } from "../src/sessions/opened.ts";
 import { stationLang, tr } from "../src/ops/i18n.ts";
 import { remoteTools } from "../src/tools/remote.ts";
@@ -50,6 +51,7 @@ async function twoWorkspaces() {
     const ws = member(cloud, target, workspace);
     asked.push([target, ws, request]);
     if (request?.method === "describe") return { protocol: 1, tasks: true };
+    if (request?.method === "projects.names") return { projects: [] };
     if (request?.method === "session.message") return { thread: "CHAT/1.1" };
     if (request?.method === "task.list") return { tasks: [] };
     throw new Error(`unexpected ${request?.method}`);
@@ -76,6 +78,8 @@ async function twoWorkspaces() {
   await settle();
   const one = sessionKey("cl", "C1", m.threadTs);
   const [two] = await newSession(rig.hub, { runtime: "claude", createdBy: "b@x", ws: W2, title: "plan of two" });
+  await settle();
+  asked.length = 0;
   const close = async () => {
     await remote.close();
     await jobs.shutdown();
@@ -112,14 +116,14 @@ test("chat_list and chat_read show a session its own workspace's chats; another'
   assert.match(await rig.refused(one, "session_send", { to: linkTwo, text: "hi" }), /not shared with your workspace/);
   assert.match(await rig.refused(two, "chat_read", { chat: "C1/" + one.split(":")[2] }), /no conversation/);
   // Shared with W1 to read: listed there as shared, read by its link, not written to.
-  rig.store.setChatShare(two, [{ workspace: W1, name: "One" }], false, "b@x");
+  rig.store.setChatShare(two, [{ workspace: W1, name: "One" }], false, "b@x", rig.store.shareCandidates(two)[0]?.id ?? null);
   const shared = await rig.call(one, "chat_list", {});
   assert.ok(shared.includes(`${linkTwo} (shared from workspace "Two", read only)`), shared);
   assert.ok(!(await rig.call(two, "chat_list", {})).includes("Shared with this workspace"));
   assert.ok((await rig.call(one, "chat_read", { chat: linkTwo })).startsWith("Conversation"));
   assert.match(await rig.refused(one, "session_send", { to: linkTwo, text: "hi" }), /read only/);
   // To write: sent.
-  rig.store.setChatShare(two, [{ workspace: W1, name: "One" }], true, "b@x");
+  rig.store.setChatShare(two, [{ workspace: W1, name: "One" }], true, "b@x", rig.store.shareCandidates(two)[0]?.id ?? null);
   assert.match(await rig.call(one, "session_send", { to: linkTwo, text: "hi from one" }), /^Sent to/);
   // (a letter: in that chat's own log of them, store/schema.ts LETTERS)
   assert.ok(rig.letters(rig.store.homeChat(two)!.id).at(-1)!.text.endsWith("hi from one"));
@@ -128,6 +132,79 @@ test("chat_list and chat_read show a session its own workspace's chats; another'
   assert.deepEqual(t.xshare.address("H", { method: "session.read", workspace: W2 }), { method: "session.read", workspace: "W9", as: W2 });
   assert.deepEqual(t.xshare.address("H", { method: "session.read", workspace: W1 }), { method: "session.read", workspace: W1 });
   assert.deepEqual(t.xshare.address("A", { method: "session.read", workspace: W1 }), { method: "session.read", workspace: W1 });
+}));
+
+test("a share gives one chat: another workspace reads, writes and fetches the files of that chat alone", () => withTwo(async (t) => {
+  const { rig, one, two } = t;
+  const address = (key: string) => {
+    const h = rig.store.homeChat(key)!;
+    return `${h.channel}/${h.threadTs}`;
+  };
+  // W2's `two` has a chat of its own, not shared, with a file in it, and takes part in `three`'s chat, shared with W1.
+  const [three] = await newSession(rig.hub, { runtime: "claude", createdBy: "b@x", ws: W2, title: "shared plan of three" });
+  const sharedChat = rig.store.homeChat(three)!;
+  assert.ok(rig.store.joinThread(sharedChat.id, two, rig.store.threadSessions(sharedChat.id)[0]!.connect));
+  writeFileSync(join(rig.session(two).workspace, "private.txt"), "private");
+  writeFileSync(join(rig.session(two).workspace, "public.txt"), "public");
+  await rig.call(two, "chat_post", { to: address(two), text: "only for W2", files: ["private.txt"] });
+  await rig.call(two, "chat_post", { to: address(three), text: "for W1 too", files: ["public.txt"] });
+  const privateFile = rig.said(rig.store.homeChat(two)!.id).at(-1)!.attachments[0]!;
+  const publicFile = rig.said(sharedChat.id).at(-1)!.attachments[0]!;
+  rig.store.setChatShare(three, [{ workspace: W1, name: "One" }], false, "b@x", rig.store.shareCandidates(three)[0]?.id ?? null);
+  // By `two`'s link (its own chat, not shared), W1 is refused, though `two` takes part in the shared chat.
+  assert.match(await rig.refused(one, "chat_read", { chat: rig.hub.link(two)! }), /not shared with your workspace/);
+  // The shared chat reads, and tells nothing of the other chats its agents take part in.
+  const read = await rig.call(one, "chat_read", { chat: rig.hub.link(three)! });
+  assert.ok(read.startsWith("Conversation") && read.includes("for W1 too") && !read.includes("only for W2") && !read.includes("also takes part in"), read);
+  // No execution history: it spans every chat of the session.
+  assert.match(await rig.refused(one, "session_history", { chat: rig.hub.link(three)! }), /execution history is not shared/);
+  // Files: the shared chat's, not those of the other chats of its agents.
+  const asked = (path: string) => fileForPeer(rig.hub, { chat: rig.hub.link(three)!, path }, W1);
+  assert.equal((await asked(publicFile.path)).size, "public".length);
+  await assert.rejects(asked(privateFile.path), /not a file of that chat/);
+  // W2's own session still reads `two`'s chat and its history.
+  assert.ok((await rig.call(three, "chat_read", { chat: rig.hub.link(two)! })).includes("only for W2"));
+}));
+
+test("a conversation whose first agent has a chat of its own is not shared by itself: the share would give that chat", () => withTwo(async (t) => {
+  const { rig, one, two } = t;
+  // `two` (W2) has its own chat and is the first agent of a conversation of no session's own.
+  const other = rig.store.homeChat(two)!;
+  assert.equal(rig.store.shareThread(two), null, "no share: no chat");
+  rig.store.setChatShare(two, [{ workspace: W1, name: "One" }], false, "b@x", other.id);
+  const thread = rig.store.openThread("slack", "C9", "1700.000100", null, "b@x");
+  assert.ok(rig.store.joinThread(thread.id, two, "cl"));
+  // The share gives the chat it was given for, never the conversation, though that goes by `two` too.
+  assert.equal(rig.store.shareThread(two)?.id, other.id);
+  const read = await rig.call(one, "chat_read", { chat: rig.hub.link(two)! });
+  assert.ok(read.startsWith(`Conversation ${other.channel}/${other.threadTs}`) && !read.includes("C9"), read);
+  // A thread address of it is refused: W1 is given the link of the chat shared, nothing else.
+  assert.match(await rig.refused(one, "chat_read", { chat: "C9/1700.000100" }), /no conversation/);
+}));
+
+test("a share keeps the chat it was given: a later chat of its agent, or where it was last, takes nothing of it", () => withTwo(async (t) => {
+  const { rig, one, two } = t;
+  // W1's Slack thread, by its agent `one`, shared with W2 to write in.
+  const first = rig.store.homeChat(one) ?? rig.store.sessionThreads(one)[0]!.thread;
+  assert.deepEqual(rig.store.shareCandidates(one).map((c) => c.id), [first.id]);
+  rig.store.setChatShare(one, [{ workspace: W2, name: "Two" }], true, "a@x", first.id);
+  // Later `one` takes part in another conversation (its latest) and gets a page of its own: neither is the share's.
+  const later = rig.store.openThread("slack", "C1", "1900.000100", null, "a@x");
+  assert.ok(rig.store.joinThread(later.id, one, "cl"));
+  const page = ensureConversationChat(rig.hub, one, "a@x", null);
+  assert.ok(page.id > first.id && later.id > first.id);
+  assert.equal(rig.store.shareThread(one)?.id, first.id);
+  assert.deepEqual(rig.store.shareCandidates(one).map((c) => c.id).sort(), [first.id, later.id, page.id].sort());
+  // A W2 session writing by the share writes in the chat shared, not where `one` was last.
+  const sent = await rig.call(two, "session_send", { to: rig.hub.link(one)!, text: "for the shared chat" });
+  assert.ok(sent.startsWith("Sent to") && sent.includes(`${first.channel}/${first.threadTs}`) && !sent.includes("1900.000100"), sent);
+  assert.ok(rig.letters(first.id).at(-1)!.text.endsWith("for the shared chat"));
+  assert.equal(rig.letters(later.id).length, 0);
+  // A share kept with no chat (from before the chat was kept with it) gives none.
+  rig.store.setChatShare(one, [], false, "");
+  rig.store.setChatShare(one, [{ workspace: W2, name: "Two" }], true, "a@x");
+  assert.equal(rig.store.shareThread(one), null);
+  assert.match(await rig.refused(two, "chat_read", { chat: rig.hub.link(one)! }), /not shared with your workspace|not on this station/);
 }));
 
 test("station_list lists a station safe mode leaves out, saying why it cannot be called; naming it is refused the same", () => withTwo(async (t) => {
@@ -200,6 +277,14 @@ test("a session runs on the profiles allowed in its workspace (all but those wit
   const connect = { ...rig.config.connects[0]!, workspace: W2 };
   assert.deepEqual(profilesFor(rig.config, connect, W1).map((p) => p.id), ["cc2"]);
   assert.deepEqual(profilesFor(rig.config, rig.config.connects[0]!, W1).map((p) => p.id), ["cc", "cc2"]);
+  // Withholding the home workspace W1 blocks W1 sessions and connects while keeping W2 working.
+  rig.edit((raw) => {
+    raw.profiles[0].withheld = [W1];
+    raw.profiles[1 + 1].withheld = [];
+  });
+  await assert.rejects(async () => await newSession(rig.hub, { runtime: "claude", createdBy: "a@x", ws: W1, profile: "cc" }, "en"), /isn't available to this workspace/);
+  assert.deepEqual(profilesFor(rig.config, rig.config.connects[0]!, W1).map((p) => p.id), ["cc2"]);
+  assert.deepEqual(profilesFor(rig.config, connect, W1).map((p) => p.id), ["cc", "cc2"]);
 }));
 
 test("each workspace has its own memory and skills: a session gets its workspace's, the pages the viewer's", () => withTwo(async (t) => {

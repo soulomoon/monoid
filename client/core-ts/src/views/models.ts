@@ -2,7 +2,7 @@
 // on and their models, what a session can be moved to and who runs it, what is worth a look about a session, an
 // account's allowance in a few words.
 import * as format from "../format.ts";
-import { t } from "../i18n.ts";
+import { current as language, t } from "../i18n.ts";
 import * as jobs from "../jobs.ts";
 import * as present from "../present.ts";
 import * as model from "../shapes/model.ts";
@@ -71,13 +71,13 @@ export function attention(overview: J, session: J, now: number): J[] {
     const quota = quotaFor(get(p, "quota"), str(get(session, "model")) ?? str(get(p, "model")));
     if (get(quota, "state") === "ok") {
       const wins = arr(get(quota, "windows"));
-      const marks = format.windowMarks(wins.map((w) => format.windowName(str(get(w, "label")) ?? "")));
+      const marks = format.windowMarksFor(wins);
       for (let i = 0; i < wins.length; i++) {
         const w = wins[i]!;
         const used = typeof get(w, "usedPercent") === "number" ? w.usedPercent : 0;
         const left0 = 100 - used;
         if (left0 > LOW_LEFT) continue;
-        const label = format.windowName(str(get(w, "label")) ?? "");
+        const label = format.windowNameFor(w);
         const left = format.round(Math.max(left0, 0));
         const resets = get(w, "resetsAt");
         const until = typeof resets === "number" && Number.isInteger(resets) ? resets : null;
@@ -264,13 +264,23 @@ function profileLines(profiles: J[], runtime: string, m: string | null, current:
   });
 }
 
+const servingMade = new WeakMap<object, Map<string, J>>();
 /// The overview as the chats of `workspace` run on it: with the profiles the station says
 /// they may (`serves`), else (a station of before it) those whose `workspaces` name it in one it joined (`joined`), every
-/// one in its home.
+/// one in its home. Made once for that overview, workspace and `joined`, the same object, so what is made of it
+/// (`stationModels`) is taken again rather than made again: a new object each time made every station's models again on
+/// every new chat's page (twice each station with a preset's model, and again as any station's meters moved).
 export function servingIn(overview: J, workspace: string, joined: boolean): J {
   const profiles = get(overview, "profiles");
   if (!Array.isArray(profiles)) return overview;
-  return { ...overview, profiles: profiles.filter((p) => get(p, "enabled") !== false && profileServes(p, workspace, joined)) };
+  const key = `${joined ? 1 : 0}${workspace}`;
+  let made = servingMade.get(overview);
+  const was = made?.get(key);
+  if (was !== undefined) return was;
+  const serving = sharedValue({ ...overview, profiles: profiles.filter((p) => get(p, "enabled") !== false && profileServes(p, workspace, joined)) });
+  if (made === undefined) servingMade.set(overview, (made = new Map()));
+  made.set(key, serving);
+  return serving;
 }
 
 /// The models the station can run, each with the runtimes it runs on.
@@ -309,17 +319,58 @@ export function models(overview: J, now: number): J[] {
     const i = RUNTIMES.indexOf(r);
     return i < 0 ? Number.MAX_SAFE_INTEGER : i;
   };
+  // Subscriptions / included plans always rank ahead of pay-as-you-go API keys; among API keys, smaller explicit
+  // priority wins so selecting a model served by multiple providers across runtimes defaults to the top-priority key.
+  const isSubscription = (p: J) => {
+    const a = get(p, "access");
+    const kind = str(get(a, "kind"));
+    return kind === "subscription" || get(a, "login") === true;
+  };
+  const keyPrio = (p: J) => {
+    const n = get(p, "priority");
+    return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+  };
+  const compareProfiles = (a: J, b: J) => {
+    const sa = isSubscription(a);
+    const sb = isSubscription(b);
+    if (sa !== sb) return sa ? -1 : 1;
+    if (!sa && !sb) {
+      const pa = keyPrio(a);
+      const pb = keyPrio(b);
+      if (pa !== pb) return pa < pb ? -1 : 1;
+    }
+    return 0;
+  };
+  const bestRank = (list: J[]): [number, number] => {
+    let tier = 2;
+    let prio = Number.POSITIVE_INFINITY;
+    for (const p of list) {
+      const t = isSubscription(p) ? 0 : 1;
+      const pr = t === 0 ? 0 : keyPrio(p);
+      if (t < tier || (t === tier && pr < prio)) {
+        tier = t;
+        prio = pr;
+      }
+    }
+    return [tier, prio];
+  };
   const keys = sortedSet(new Set(on.keys())).sort(model.compareOrder);
   return keys.map((key) => {
     const { runtimes: rs, backs, ids, profiles } = on.get(key)!;
     const [m, spelled] = spellings(key, ids);
-    const rts = sortedSet(rs).sort((a, b) => order(a) - order(b));
+    const rts = sortedSet(rs).sort((a, b) => {
+      const [ta, pa] = bestRank(profiles.get(a) ?? []);
+      const [tb, pb] = bestRank(profiles.get(b) ?? []);
+      if (ta !== tb) return ta - tb;
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      return order(a) - order(b);
+    });
     const spent = backs.every((b) => b !== null) ? backs.reduce<number>((min, b) => Math.min(min, b as number), Infinity) : null;
     const efforts: Record<string, J> = {};
     const contexts: Record<string, number[]> = {};
     const accounts: Record<string, J> = {};
     for (const r of rts) {
-      const offered = profiles.get(r) ?? [];
+      const offered = [...(profiles.get(r) ?? [])].sort(compareProfiles);
       efforts[r] = commonEfforts(offered, r, m);
       contexts[r] = contextSteps(overview, r, spelled);
       accounts[r] = profileLines(offered, r, m, null, now);
@@ -366,10 +417,24 @@ export function quotaFor(quota: J, m: string | null): J {
 
 const modelWords = (s: string): string[] => s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w !== "");
 
+/// Whether a subscription quota reports usable overage credits beyond its included windows.
+export function overageCredits(quota: J): boolean {
+  if (get(quota, "state") !== "ok") return false;
+  const c = get(quota, "credits");
+  if (c === null || typeof c !== "object" || Array.isArray(c) || get(c, "hasCredits") !== true) return false;
+  if (get(c, "unlimited") === true || get(c, "overage") === true) return true;
+  const bal = get(c, "balance");
+  if (typeof bal !== "string" || bal.includes("/")) return false;
+  const cleaned = bal.trim().replace(/^\$/, "");
+  if (cleaned === "") return false;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0;
+}
+
 /// When an allowance (quotaFor's, of the model asked about) with a window used up can be run on again; null when
-/// nothing of it is used up.
+/// nothing of it is used up or usable overage credits cover it.
 export function spentUntil(quota: J): number | null {
-  if (get(quota, "state") !== "ok") return null;
+  if (get(quota, "state") !== "ok" || overageCredits(quota)) return null;
   const full = arr(get(quota, "windows"))
     .filter((w) => typeof get(w, "usedPercent") === "number" && w.usedPercent >= 100)
     .map((w) => (typeof get(w, "resetsAt") === "number" ? w.resetsAt : Infinity));
@@ -387,9 +452,9 @@ export function quotaLine(quota: J): J {
   }
   const shown = windows
     .map((w) => {
-      const label = format.windowName(str(get(w, "label")) ?? "");
+      const label = format.windowNameFor(w);
       const [left, level] = present.leftLevel(typeof get(w, "usedPercent") === "number" ? w.usedPercent : 0);
-      return { label, left, level, order: format.windowMark(label)[1] };
+      return { label, left, level, order: format.windowMarkFor(w)[1] };
     })
     .sort((a, b) => a.order - b.order);
   let low: (typeof shown)[number] | null = null;
@@ -423,7 +488,7 @@ export function machineMeta(session: J, now: number, offsetMin = 0): J {
   const parts = cwd.split(/[/\\]/).filter((x) => x !== "");
   return {
     ...session,
-    meta: [runtime, short, ago].filter((x) => x !== null).join(" · "),
+    meta: [runtime, short, ago].filter((x) => x !== null && x !== "").join(" · "),
     where: short,
     folder: short === "~" ? "~" : (parts[parts.length - 1] ?? short),
     day: at === null ? "" : format.dayLabel(at, now, offsetMin),
@@ -435,7 +500,7 @@ export function machineMeta(session: J, now: number, offsetMin = 0): J {
 // ── the workspace's models on a station ( 借用) ──
 
 /// A station of the workspace as `stations` lists it: its address, id, name, whether it is up, and its overview.
-type StationOf = { station: string; id: string; name: string; online: boolean; joined: boolean; overview: J; emoji: string | null; icon: string | null };
+type StationOf = { station: string; id: string; name: string; online: boolean; joined: boolean; unprotected: boolean; overview: J; emoji: string | null; icon: string | null };
 
 /// A station as an option names it: its name, and its mark where the workspace gave it one.
 const markOf = (s: StationOf | undefined, name: string): J => ({ name: s?.name ?? name, ...(s?.emoji ? { emoji: s.emoji } : {}), ...(s?.icon ? { icon: s.icon } : {}) });
@@ -443,7 +508,7 @@ const markOf = (s: StationOf | undefined, name: string): J => ({ name: s?.name ?
 const stationsOf = (stations: J): StationOf[] =>
   arr(stations).flatMap((s) =>
     typeof get(s, "station") === "string" && typeof get(s, "id") === "string"
-      ? [{ station: s.station, id: s.id, name: str(get(s, "name")) ?? s.id.slice(0, 8), online: get(s, "online") === true, joined: get(s, "joined") === true, overview: get(s, "overview"), emoji: str(get(s, "emoji")), icon: str(get(s, "icon")) }]
+      ? [{ station: s.station, id: s.id, name: str(get(s, "name")) ?? s.id.slice(0, 8), online: get(s, "online") === true, joined: get(s, "joined") === true, unprotected: get(s, "unprotected") === true, overview: get(s, "overview"), emoji: str(get(s, "emoji")), icon: str(get(s, "icon")) }]
       : [],
   );
 
@@ -476,7 +541,7 @@ export function borrowable(stations: J, here: string, have: J[], runtime: string
   const ownHere = copiesHere(self.overview);
   const out: J[] = [];
   for (const s of all) {
-    if (s.station === here || !s.online || s.joined || get(s.overview, "sharing") !== true) continue;
+    if (s.station === here || !s.online || s.joined || s.unprotected !== self.unprotected || get(s.overview, "sharing") !== true) continue;
     for (const p of profilesOf(s.overview)) {
       if (!lent(p, ownHere)) continue;
       const share = get(p, "share");
@@ -522,7 +587,7 @@ const copiesHere = (overview: J): Set<string> => new Set(allProfilesOf(overview)
 /// The models profile `p` of a station with `overview` would lend (`models` of the overview with it alone), made once
 /// for that overview and profile, the same objects, while the minute of `now` is the one they were made at: every
 /// draft changed in a model control's panel made every model of every profile every other station up could lend again.
-const lentMade = new WeakMap<object, WeakMap<object, { minute: number; list: readonly J[] }>>();
+const lentMade = new WeakMap<object, WeakMap<object, { minute: number; lang: string; list: readonly J[] }>>();
 function lentModels(overview: J, p: J, now: number): readonly J[] {
   const lone = (): J[] => models({ ...overview, profiles: [p] }, now);
   if (!isObject(overview) || !isObject(p)) return lone();
@@ -530,9 +595,9 @@ function lentModels(overview: J, p: J, now: number): readonly J[] {
   let byProfile = lentMade.get(overview);
   if (byProfile === undefined) lentMade.set(overview, (byProfile = new WeakMap()));
   const was = byProfile.get(p);
-  if (was !== undefined && was.minute === minute) return was.list;
+  if (was !== undefined && was.minute === minute && was.lang === language()) return was.list;
   const list = sharedValue(lone());
-  byProfile.set(p, { minute, list });
+  byProfile.set(p, { minute, lang: language(), list });
   return list;
 }
 
@@ -540,14 +605,14 @@ function lentModels(overview: J, p: J, now: number): readonly J[] {
 /// `now` is the one they were made at: a preset that names a model asked each station up whether it runs it, every
 /// station's models made again (six times) each time the new chat's page was, 40 ms in Hermes on a Mac with four
 /// stations of eight accounts, against 2 ms with no preset: a second and more on a phone before its model showed.
-const stationMade = new WeakMap<object, { minute: number; list: readonly J[] }>();
+const stationMade = new WeakMap<object, { minute: number; lang: string; list: readonly J[] }>();
 export function stationModels(overview: J, now: number): readonly J[] {
   if (!isObject(overview)) return models(overview, now);
   const minute = Math.floor(now / 60_000);
   const was = stationMade.get(overview);
-  if (was !== undefined && was.minute === minute) return was.list;
+  if (was !== undefined && was.minute === minute && was.lang === language()) return was.list;
   const list = sharedValue(models(overview, now));
-  stationMade.set(overview, { minute, list });
+  stationMade.set(overview, { minute, lang: language(), list });
   return list;
 }
 
@@ -568,9 +633,10 @@ export function lends(stations: J, here: string, overviewOf: (station: string) =
   const all = arr(stations).filter((s) => typeof get(s, "station") === "string" && typeof get(s, "id") === "string");
   const self = all.find((s) => s.station === here);
   if (self === undefined || get(self, "joined") === true) return false;
+  const selfUnprotected = get(self, "unprotected") === true;
   const ownHere = copiesHere(overviewOf(here));
   return all.some((s) => {
-    if (s.station === here || get(s, "online") !== true || get(s, "joined") === true || !isObject(get(s, "overview"))) return false;
+    if (s.station === here || get(s, "online") !== true || get(s, "joined") === true || (get(s, "unprotected") === true) !== selfUnprotected || !isObject(get(s, "overview"))) return false;
     const o = overviewOf(s.station);
     return get(o, "sharing") === true && profilesOf(o).some((p) => lent(p, ownHere) && arr(get(p, "models")).some((m) => typeof m === "string"));
   });

@@ -1,0 +1,257 @@
+// Jobs over are kept few (#10013), 1:1 with `client/core-ts/src/db/jobs.ts` (`CLOSED_JOBS_KEPT`, `closedWritten`,
+// `#close`, `putJob`'s `keepClosed`, `pruneClosed`) and `client/core-ts/src/db/schema.ts` `giveBackRoomStep`: an
+// account's database keeps at most `CLOSED_JOBS_KEPT` jobs with `open = 0`, the latest written by `rowid` (a job
+// going over is written anew, so a dev server up for days is among the latest as it ends), never one shown; the rest
+// let go of `CLOSED_JOBS_STEP` rows at a time, walking the table by `rowid` (no index, no new index, no schema
+// version), and the pages they took given back to the device after. Kept whole, every job any station told of took one
+// device 297,000 rows, 848 MB.
+
+import "base_codec"
+import "sql"
+
+/// How many jobs over an account's database keeps, the latest written (`db/jobs.ts` `CLOSED_JOBS_KEPT`).
+pub let CLOSED_JOBS_KEPT : Int = 200
+/// How many jobs over one step of letting them go looks at (`data.ts` `CLOSED_JOBS_STEP`): a transaction of a few
+/// hundred rows.
+pub let CLOSED_JOBS_STEP : Int = 500
+/// How many free pages one step of giving room back returns to the device (`schema.ts` `ROOM_BACK_PAGES`).
+pub let ROOM_BACK_PAGES : Int = 256
+
+/// Jobs written over since they were last let go of (`JobsStore.closedWritten`), one count an account's database,
+/// shared by its stations' writers.
+pub struct ClosedJobsCount {
+  mut written : Int
+  /// Told as `CLOSED_JOBS_KEPT` more were written (`data.ts` `#written`'s `closedJobsWritten() >= CLOSED_JOBS_KEPT`):
+  /// what it starts runs after the write that told it.
+  pub mut on_full : () -> Unit
+}
+
+pub fn ClosedJobsCount::new() -> ClosedJobsCount {
+  ClosedJobsCount::{ written: 0, on_full: fn() -> Unit { () } }
+}
+
+/// More jobs over written.
+pub fn ClosedJobsCount::wrote(self : ClosedJobsCount, n : Int) -> Unit {
+  self.written += n
+  if self.written >= CLOSED_JOBS_KEPT {
+    let full = self.on_full
+    full()
+  }
+}
+
+/// How many were written since the last let go (`take`: counted from now on, `closedJobsWritten(true)`).
+pub fn ClosedJobsCount::count(self : ClosedJobsCount, take : Bool) -> Int {
+  let n = self.written
+  if take {
+    self.written = 0
+  }
+  n
+}
+
+/// `#close`: an open job's row over now, written anew (`INSERT OR REPLACE` of itself), a new `rowid`, the latest.
+pub fn sql_job_close_anew() -> String {
+  "INSERT OR REPLACE INTO job (station, id, session, open, ord, chat, json) SELECT station, id, session, 0, ord, chat, json FROM job WHERE station = ? AND id = ?"
+}
+
+/// A job of station `station` over now, its row written anew in burst `b` and counted (`#close`).
+pub fn job_close_in_burst(b : sql::Burst, count : ClosedJobsCount, station : String, id : String) -> sql::SqlResult[Unit] {
+  match b.run(sql_job_close_anew(), params=[base_codec::json_str(station), base_codec::json_str(id)]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => {
+      count.wrote(1)
+      sql::SqlResult::Ok(())
+    }
+  }
+}
+
+/// The ids of station `station`'s open jobs of session `session` (`closeSessionJobs`' `found`).
+pub fn open_jobs_of_session(b : sql::Burst, station : String, session : String) -> sql::SqlResult[Array[String]] {
+  match b.all("SELECT id FROM job WHERE station = ? AND open = 1 AND session = ?", params=[
+    base_codec::json_str(station),
+    base_codec::json_str(session),
+  ]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => {
+      let out : Array[String] = []
+      for r in rows {
+        out.push(sql::col_text(r, 0))
+      }
+      sql::SqlResult::Ok(out)
+    }
+  }
+}
+
+/// A job as held, of its row (`db.job`): none where no row is held or it is not JSON.
+pub fn job_held(db : sql::Sql, station : String, id : String) -> Option[base_codec::Json] {
+  match db.all("SELECT json FROM job WHERE station = ? AND id = ?", params=[base_codec::json_str(station), base_codec::json_str(id)]) {
+    sql::SqlResult::Ok(rows) => if rows.length() > 0 {
+      match base_codec::json_parse(sql::col_text(rows[0], 0)) {
+        base_codec::JsonParseResult::Ok(j) => Some(j)
+        _ => None
+      }
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+fn kept_num(rows : Array[Array[base_codec::Json]]) -> Option[Int64] {
+  if rows.length() == 0 || rows[0].length() == 0 {
+    return None
+  }
+  match rows[0][0] {
+    base_codec::Json::Num(n, repr) =>
+    match base_codec::parse_int64_str(repr) {
+      Some(v) => Some(v)
+      None => Some(n.to_int64())
+    }
+    _ => None
+  }
+}
+
+/// What a step of letting go came to (`pruneClosed`): the `rowid` it reached, or none left past those kept.
+pub enum PruneStep {
+  Reached(Int64)
+  Over
+}
+
+/// `pruneClosed`: one step of letting go of the jobs over past the latest `CLOSED_JOBS_KEPT` written (by `rowid`), the
+/// oldest first, of those after `after` (the `rowid` the step before reached), at most `most`, sparing those `spared`
+/// (shown), in one transaction of its own. Its reads walk the table's own order from either end, no index, and stop
+/// at once: of a database within them, one short look.
+pub fn prune_closed_jobs(db : sql::Sql, after : Int64, most : Int, spared : (String, String) -> Bool) -> sql::SqlResult[PruneStep] {
+  // (a newer core's database, held read-only: nothing let go of)
+  if db.is_read_only() {
+    return sql::SqlResult::Ok(PruneStep::Over)
+  }
+  let edge = match db.all("SELECT rowid FROM job NOT INDEXED WHERE open = 0 ORDER BY rowid DESC LIMIT 1 OFFSET ?", params=[base_codec::json_int(CLOSED_JOBS_KEPT - 1)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => match kept_num(rows) {
+      Some(v) => v
+      None => return sql::SqlResult::Ok(PruneStep::Over)
+    }
+  }
+  let found = match db.all("SELECT rowid, station, id FROM job NOT INDEXED WHERE rowid > ? AND rowid < ? AND open = 0 ORDER BY rowid LIMIT ?", params=[
+    base_codec::json_int64(after),
+    base_codec::json_int64(edge),
+    base_codec::json_int(most),
+  ]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => rows
+  }
+  if found.length() == 0 {
+    return sql::SqlResult::Ok(PruneStep::Over)
+  }
+  let burst = sql::Burst::new(db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for r in found {
+      if spared(sql::col_text(r, 1), sql::col_text(r, 2)) {
+        continue
+      }
+      match b.run("DELETE FROM job WHERE rowid = ?", params=[r[0]]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    sql::SqlResult::Ok(())
+  })
+  match res {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => match kept_num([found[found.length() - 1]]) {
+      Some(v) => sql::SqlResult::Ok(PruneStep::Reached(v))
+      None => sql::SqlResult::Ok(PruneStep::Over)
+    }
+  }
+}
+
+fn room_one(db : sql::Sql, q : String) -> Int64 {
+  match db.all(q) {
+    sql::SqlResult::Ok(rows) => match kept_num(rows) { Some(v) => v; None => 0L }
+    _ => 0L
+  }
+}
+
+/// How many pages of the database's file are free (`AccountDb.freelistPages`).
+pub fn freelist_pages(db : sql::Sql) -> Int64 {
+  room_one(db, "PRAGMA freelist_count")
+}
+
+/// `schema.ts` `giveBackRoomStep`: a database made before is rewritten once (`VACUUM`) to keep its free pages at the
+/// end (`auto_vacuum` INCREMENTAL); then only those free are cut off, `pages` at a time, the WAL truncated once none
+/// remain. Answers whether more free pages remain for a following step.
+pub fn give_back_room_step(db : sql::Sql, pages : Int, min_free : Int64) -> Bool {
+  // (a newer core's database, held read-only: its file left as it is, no `VACUUM` nor checkpoint sent)
+  if db.is_read_only() {
+    return false
+  }
+  if room_one(db, "PRAGMA auto_vacuum") != 2L {
+    let _ = db.exec("PRAGMA auto_vacuum = INCREMENTAL")
+    let _ = db.exec("VACUUM")
+    let _ = db.all("PRAGMA wal_checkpoint(TRUNCATE)")
+    return false
+  }
+  let before = freelist_pages(db)
+  if before < min_free {
+    return false
+  }
+  let _ = db.exec("PRAGMA incremental_vacuum(" + (if pages < 1 { 1 } else { pages }).to_string() + ")")
+  let after = freelist_pages(db)
+  if after > 0L && after < before {
+    return true
+  }
+  if after < before {
+    let _ = db.all("PRAGMA wal_checkpoint(TRUNCATE)")
+  }
+  false
+}
+
+/// A job read for its card (`Data.set` of `job`: `putJob(station, job, false)`), written as one over, its row anew
+/// (the latest), what was held of it kept (its order, its chat), and counted.
+pub fn job_put_shown(db : sql::Sql, count : ClosedJobsCount, station : String, job : base_codec::Json) -> sql::SqlResult[Unit] {
+  let id = match base_codec::json_get(job, "id") {
+    Some(base_codec::Json::Str(s)) => s
+    Some(base_codec::Json::Num(_, repr)) => repr
+    _ => return sql::SqlResult::Ok(())
+  }
+  let session = match base_codec::json_get(job, "session") {
+    Some(base_codec::Json::Str(s)) => base_codec::json_str(s)
+    _ => base_codec::json_null()
+  }
+  let json = base_codec::json_stringify(job)
+  let burst = sql::Burst::new(db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    let was = match b.all("SELECT ord, json, chat, open FROM job WHERE station = ? AND id = ?", params=[base_codec::json_str(station), base_codec::json_str(id)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(rows[0]) } else { None }
+    }
+    match was {
+      Some(r) => if sql::col_text(r, 1) == json && sql::col_int(r, 3) == 0 {
+        return sql::SqlResult::Ok(false)
+      }
+      None => ()
+    }
+    let ord = match was { Some(r) => r[0]; None => base_codec::json_int(0) }
+    let chat = match was { Some(r) => r[2]; None => base_codec::json_null() }
+    match b.run("INSERT OR REPLACE INTO job (station, id, session, open, ord, chat, json) VALUES (?, ?, ?, 0, ?, ?, ?)", params=[
+      base_codec::json_str(station),
+      base_codec::json_str(id),
+      session,
+      ord,
+      chat,
+      base_codec::json_str(json),
+    ]) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(true)
+    }
+  })
+  match res {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(wrote) => {
+      if wrote {
+        count.wrote(1)
+      }
+      sql::SqlResult::Ok(())
+    }
+  }
+}

@@ -1,7 +1,8 @@
 // What a move would send of each chat, known before it starts (move/sizes.ts): sized by the move's own gathering walk,
 // kept a line a session against the session as it was, measured again only where that changed; a whole move refused
-// before anything is held where what it would add there does not leave the floor free, counting what the other station
-// has in place already (a room left there by a retirement); each chat refused the same way by what it lacks there.
+// before anything is held where what it would add there would fill that disk (under HEADROOM left), counting what the
+// other station has in place already (a room left there by a retirement); each chat refused the same way by what it
+// lacks there. Going below the floor (`floorOf`) is a reminder, not a limit: it goes.
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,9 +10,11 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { type Sized, gatherSoon, sizesSoon } from "../src/replica/carry.ts";
 import { FLOOR_MIN } from "../src/replica/handover.ts";
+import { HEADROOM } from "../src/replica/retire.ts";
 import { moved } from "../src/replica/restore.ts";
 import { SIZES_BATCH, Sizes } from "../src/move/sizes.ts";
 import { say } from "../src/sessions/lifecycle.ts";
+import { roomWords } from "../src/tools/move.ts";
 import { WS, A, B, world, endTurn, stillfailChat } from "./move-world.ts";
 
 type Json = any;
@@ -166,9 +169,9 @@ test("a chat's trip asks no more of the other than its files need: what it lacks
   assert.ok(ample > 0 && tight > ample, `lacking asked ${ample} times with room to spare, ${tight} where it had to be asked first`);
 });
 
-/// A station of one chat whose room holds `bytes` more, B with FLOOR_MIN and `margin` free; with `copy`, B holds a copy of
-/// the chat's room at the same place (a retirement's leftover).
-async function full(bytes: number, margin: number, copy: boolean) {
+/// A station of one chat whose room holds `bytes` more, B with `base` (HEADROOM, a full disk) and `margin` free; with
+/// `copy`, B holds a copy of the chat's room at the same place (a retirement's leftover).
+async function full(bytes: number, margin: number, copy: boolean, base = HEADROOM) {
   const w = world();
   const a = w.get(A);
   const b = w.get(B);
@@ -180,18 +183,18 @@ async function full(bytes: number, margin: number, copy: boolean) {
     mkdirSync(dirname(there), { recursive: true });
     cpSync(dirname(ws), there, { recursive: true, preserveTimestamps: true });
   }
-  b.free = FLOOR_MIN + margin;
+  b.free = base + margin;
   const toB: string[] = [];
   w.tamper((to, r) => (to === B && typeof r?.method === "string" && toB.push(r.method), r));
   return { w, a, b, key, toB };
 }
 
-test("a whole move that would leave less than the floor there is refused before anything is held, in numbers; a room there already is not counted again, and it goes", async () => {
+test("a whole move that would fill that disk is refused before anything is held, in numbers; a room there already is not counted again, and it goes", async () => {
   // (200 KB to send, 50 KB above the floor there)
   const no = await full(200 * 1024, 50 * 1024, false);
   const error = await no.a.moves.scheduler.move(WS, B, { all: true, follow: ["jobs"] }).then(() => null, (e: Error) => e.message);
   await no.w.quiet();
-  assert.match(error ?? "", /Moving all \d+ chats would add about 0\.0 GB to B, which has 20\.0 GB free: that would leave less than the 20\.0 GB kept free there\. Free about 0\.0 GB there|全部迁走 \d+ 个对话会在「B」上多占大约 0\.0 GB/);
+  assert.match(error ?? "", /Moving all \d+ chats would add about 0\.0 GB to B, which has 1\.0 GB free: that would leave less than the 1\.0 GB kept free there\. Free about 0\.0 GB there|全部迁走 \d+ 个对话会在「B」上多占大约 0\.0 GB/);
   assert.ok(no.toB.includes("move.sizes"), "B asked what it has of the rooms");
   assert.ok(!no.toB.some((m) => m.startsWith("handover.") || m.startsWith("share.")), `nothing held or asked to be taken: ${no.toB.join(" ")}`);
   assert.equal(no.a.rig.store.handedTo(no.key), null);
@@ -205,17 +208,41 @@ test("a whole move that would leave less than the floor there is refused before 
   assert.equal(yes.a.rig.store.handedTo(yes.key)?.station, B, JSON.stringify(out));
 });
 
-test("one chat goes only where what it lacks there leaves the floor free: refused by its bytes where the other has none of it, taken where a copy of its room is there", async () => {
+test("one chat goes only where what it lacks there does not fill that disk: refused by its bytes where the other has none of it, taken where a copy of its room is there", async () => {
   const no = await full(200 * 1024, 50 * 1024, false);
   const error = await no.a.moves.handover.handOver(no.key, B).then(() => null, (e: Error) => e.message);
   await no.w.quiet();
-  assert.match(error ?? "", /has 20\.0 GB free and this chat needs 0\.0 GB, which would leave less than the 20\.0 GB kept free there|要留出的 20\.0 GB/);
+  assert.match(error ?? "", /has 1\.0 GB free and this chat needs 0\.0 GB, which would leave less than the 1\.0 GB kept free there|要留出的 1\.0 GB/);
   assert.ok(!no.toB.includes("handover.put"), "nothing of it sent");
   assert.equal(no.a.rig.store.handedTo(no.key), null);
   const yes = await full(200 * 1024, 50 * 1024, true);
   assert.equal(await yes.a.moves.handover.handOver(yes.key, B).then(() => null, (e: Error) => e.message), null);
   await yes.w.quiet();
   assert.equal(yes.a.rig.store.handedTo(yes.key)?.station, B);
+});
+
+test("below the floor there is a reminder, not a limit: a whole move and one chat both go", async () => {
+  const all = await full(200 * 1024, 50 * 1024, false, FLOOR_MIN);
+  const out = await all.a.moves.scheduler.move(WS, B, { all: true, follow: ["jobs"] }).then((o) => o, (e: Error) => ({ notBegun: e.message, failed: null }));
+  await all.w.quiet();
+  assert.equal((out as Json).notBegun, undefined, "not refused below the floor");
+  assert.equal(out.failed, null, JSON.stringify(out.failed));
+  assert.equal(all.a.rig.store.handedTo(all.key)?.station, B, JSON.stringify(out));
+  const one = await full(200 * 1024, 50 * 1024, false, FLOOR_MIN);
+  assert.equal(await one.a.moves.handover.handOver(one.key, B).then(() => null, (e: Error) => e.message), null);
+  await one.w.quiet();
+  assert.equal(one.a.rig.store.handedTo(one.key)?.station, B);
+});
+
+test("station_move's room says going below the floor there is a reminder, only where it would", async () => {
+  const yes = await full(200 * 1024, 0, false, FLOOR_MIN - 1024 ** 3);
+  const below = await yes.a.moves.room(WS, B, [yes.key]);
+  assert.equal(below.belowFloor, true, JSON.stringify(below));
+  assert.match(roomWords(below), /a reminder, not a limit/);
+  const no = await full(200 * 1024, 30 * 1024 ** 3, false, FLOOR_MIN);
+  const above = await no.a.moves.room(WS, B, [no.key]);
+  assert.equal(above.belowFloor, undefined, JSON.stringify(above));
+  assert.doesNotMatch(roomWords(above), /reminder/);
 });
 
 test("a station that says nothing of its disk or its rooms (one from before) is refused no whole move by a sum", async () => {

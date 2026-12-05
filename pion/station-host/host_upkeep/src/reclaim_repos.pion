@@ -1,0 +1,567 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+
+pub struct RepoBranchSummary {
+  pub repo : String
+  pub deleted_remote : Int
+  pub deleted_cherry : Int
+  pub deleted_merged : Int
+  pub deleted_process_only : Int
+  pub deleted_stale_bundled : Int
+  pub bundle_path : Option[String]
+}
+
+pub fn RepoBranchSummary::to_json_value(self : RepoBranchSummary) -> base_codec::Json {
+  base_codec::json_obj([
+    ("repo", base_codec::json_str(self.repo)),
+    ("deletedRemote", base_codec::json_int(self.deleted_remote)),
+    ("deletedCherry", base_codec::json_int(self.deleted_cherry)),
+    ("deletedMerged", base_codec::json_int(self.deleted_merged)),
+    ("deletedProcessOnly", base_codec::json_int(self.deleted_process_only)),
+    ("deletedStaleBundled", base_codec::json_int(self.deleted_stale_bundled)),
+    ("bundlePath", match self.bundle_path { Some(p) => base_codec::json_str(p); None => base_codec::json_null() }),
+  ])
+}
+
+pub fn prune_repo_worktrees_all(w : World, t : host_runtime::CancelToken, data : String) -> Result[Array[String], String] {
+  let root = match real(data) { Some(p) => p; None => return Ok([]) }
+  let removed : Array[String] = []
+  for clone in discover(w, root) {
+    if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+    match prune_worktrees_named(w, t, root, clone.path, clone.name) {
+      Ok(items) => { for item in items { removed.push(item) } }
+      Err(e) => {
+        if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+        io_eprintln(w, "worktree upkeep for " + clone.name + ": " + e)
+      }
+    }
+  }
+  Ok(removed)
+}
+
+fn branch_last_changed(w : World, t : host_runtime::CancelToken, repo : String, ref_name : String) -> Int64 {
+  if git(w, t, repo, ["reflog", "exists", ref_name]).is_ok() {
+    let line = git(w, t, repo, ["reflog", "show", "-1", "--date=unix", "--format=%gd", ref_name]).unwrap_or("").trim()
+    let marker = line.index_of("@{")
+    if marker >= 0 && line.ends_with("}") {
+      match base_codec::parse_int64_str(line.slice(marker + 2, line.length() - 1)) {
+        Some(sec) if sec > 0L => return sec * 1000L
+        _ => ()
+      }
+    }
+  }
+  let s = stat(repo + "/.git/" + ref_name)
+  if s.kind == 2 { s.mtime } else { 0L }
+}
+
+pub fn prune_repo_branches_in(w : World, t : host_runtime::CancelToken, data : String, clone : Clone, now : Int64) -> Result[RepoBranchSummary, String] {
+  let repo = clone.path
+  let keep = protected_refs(w, t, repo)?
+  let refs = git(w, t, repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(committerdate:unix)", "refs/heads"])?
+  let remotes_res = git(w, t, repo, ["for-each-ref", "--format=%(refname)", "refs/remotes"])
+  let remote_ok = remotes_res.is_ok()
+  let remote_names : Map[String, Bool] = Map::new()
+  match remotes_res {
+    Ok(text) => {
+      for line in text.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("refs/remotes/") { continue }
+        let rest = l.slice(13, l.length())
+        let slash = rest.index_of("/")
+        if slash > 0 {
+          let name = rest.slice(slash + 1, rest.length())
+          if name != "" && name != "HEAD" { remote_names.set(name, true) }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  let mut base = ""
+  match git(w, t, repo, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]) {
+    Ok(s) if s.trim() != "" => base = s.trim()
+    _ => {
+      if git(w, t, repo, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).is_ok() {
+        base = "origin/main"
+      } else if git(w, t, repo, ["rev-parse", "--verify", "-q", "refs/remotes/origin/master"]).is_ok() {
+        base = "origin/master"
+      }
+    }
+  }
+  let tree = if base == "" { "" } else { git(w, t, repo, ["rev-parse", "-q", base + "^{tree}"]).unwrap_or("").trim() }
+
+  let mut del_remote = 0
+  let mut del_cherry = 0
+  let mut del_merged = 0
+  let mut del_proc = 0
+  let mut del_stale = 0
+  let mut bundle_out : Option[String] = None
+  let mut checked = 0
+  let stale : Array[BranchTip] = []
+
+  for line in refs.split("\n") {
+    if host_runtime::cancelled(t) { return Err("repo upkeep cancelled") }
+    let f = line.trim().split("\t")
+    if f.length() != 3 || !f[0].starts_with("refs/heads/") || keep.contains(f[0]) { continue }
+    if checked >= 500 { break }
+    checked += 1
+    let ref_name = f[0]
+    let sha = f[1]
+    let short_name = ref_name.slice(11, ref_name.length())
+    let changed = branch_last_changed(w, t, repo, ref_name)
+    if now - changed < 86400000L { continue }
+    let tip = BranchTip::{ ref: ref_name, sha: sha }
+
+    // 5a. Tip already on a remote
+    if git(w, t, repo, ["rev-list", "--count", "-n", "1", ref_name, "--not", "--remotes"]).unwrap_or("").trim() == "0" {
+      if protect_and_delete(w, t, repo, tip) { del_remote += 1 }
+      continue
+    }
+
+    if base != "" {
+      // 5b. Patch already upstream (no '+' lines from git cherry)
+      match git(w, t, repo, ["cherry", base, ref_name]) {
+        Ok(lines) => {
+          let mut pending = false
+          for cl in lines.split("\n") {
+            if cl.starts_with("+") { pending = true }
+          }
+          if !pending {
+            if protect_and_delete(w, t, repo, tip) { del_cherry += 1 }
+            continue
+          }
+        }
+        Err(_) => ()
+      }
+
+      // 5c. Merge-tree matches default branch tree
+      if tree != "" {
+        match git(w, t, repo, ["merge-tree", "--write-tree", base, ref_name]) {
+          Ok(mt) => {
+            let first = mt.split("\n")[0].trim()
+            if first == tree {
+              if protect_and_delete(w, t, repo, tip) { del_merged += 1 }
+              continue
+            }
+          }
+          Err(_) => ()
+        }
+      }
+
+      // 5d. Empty diff or process-only files since merge-base
+      let ancestor = git(w, t, repo, ["merge-base", base, ref_name]).unwrap_or("").trim()
+      if ancestor != "" {
+        match git(w, t, repo, ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--name-only", "-z", ancestor, ref_name]) {
+          Ok(raw) => {
+            let mut only_proc = true
+            for path in raw.split("\x00") {
+              if path != "" && !process_file(path) { only_proc = false; break }
+            }
+            if only_proc {
+              if protect_and_delete(w, t, repo, tip) { del_proc += 1 }
+              continue
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+
+    // 7. Stale unpushed branch (> 14 days, no same-named remote branch)
+    let commit_sec = base_codec::parse_int64_str(f[2]).unwrap_or(0L)
+    if remote_ok && !remote_names.contains(short_name) && commit_sec > 0L && now - commit_sec * 1000L >= 1209600000L {
+      stale.push(tip)
+    }
+  }
+
+  if stale.length() > 0 {
+    let dir = data + "/repo-bundles/" + repo_bundle_key(clone.name)
+    if fs_mkdir_p(w, dir) && real(dir) == Some(dir) {
+      let stem = dir + "/" + now.to_string() + "-" + clock_monotonic_us().to_string()
+      let file = stem + ".bundle"
+      let args = ["bundle", "create", file]
+      for tip in stale { args.push(tip.ref) }
+      args.push("--not")
+      args.push("--remotes")
+      let ok = match git(w, t, repo, args) {
+        Ok(_) => match git(w, t, repo, ["bundle", "verify", file]) {
+          Ok(_) => match git(w, t, repo, ["bundle", "list-heads", file]) {
+            Ok(head_text) => {
+              let heads = head_text.split("\n")
+              let manifest = StringBuilder()
+              let mut all_ok = true
+              for tip in stale {
+                if !heads.contains(tip.sha + " " + tip.ref) { all_ok = false; break }
+                manifest.write_string(tip.ref.slice(11, tip.ref.length()) + " " + tip.sha + "\n")
+              }
+              if all_ok {
+                manifest.write_string("# Restore: git fetch " + file + " 'refs/heads/*:refs/heads/*'\n")
+                match fs_write_atomic_bytes(stem + ".txt", manifest.to_string().to_bytes()) {
+                  Ok(_) => upkeep_sync(file.as_cstr()) == 0 && upkeep_sync((stem + ".txt").as_cstr()) == 0 && upkeep_sync(dir.as_cstr()) == 0
+                  Err(_) => false
+                }
+              } else { false }
+            }
+            Err(_) => false
+          }
+          Err(_) => false
+        }
+        Err(_) => false
+      }
+      if ok {
+        bundle_out = Some(file)
+        for tip in stale {
+          if protect_and_delete(w, t, repo, tip) { del_stale += 1 }
+        }
+      } else {
+        let _ = fs_remove(w, file)
+      }
+    }
+  }
+
+  Ok(RepoBranchSummary::{
+    repo: clone.name,
+    deleted_remote: del_remote,
+    deleted_cherry: del_cherry,
+    deleted_merged: del_merged,
+    deleted_process_only: del_proc,
+    deleted_stale_bundled: del_stale,
+    bundle_path: bundle_out,
+  })
+}
+
+pub fn prune_repo_branches_all(w : World, t : host_runtime::CancelToken, data : String, now : Int64) -> Result[Array[RepoBranchSummary], String] {
+  let root = match real(data) { Some(p) => p; None => return Ok([]) }
+  let out : Array[RepoBranchSummary] = []
+  for clone in discover(w, root) {
+    if host_runtime::cancelled(t) { return Err("repo upkeep cancelled") }
+    match prune_repo_branches_in(w, t, root, clone, now) {
+      Ok(s) => out.push(s)
+      Err(e) => {
+        if host_runtime::cancelled(t) { return Err("repo upkeep cancelled") }
+        io_eprintln(w, "branch upkeep for " + clone.name + ": " + e)
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub fn prune_expired_repo_bundles(w : World, data : String, now : Int64) -> Array[String] {
+  let root = match real(data) { Some(p) => p; None => return [] }
+  let bundles_dir = root + "/repo-bundles"
+  if stat(bundles_dir).kind != 1 { return [] }
+  let gone : Array[String] = []
+  let max_age = 30L * 86400000L
+  for clone_name in fs_list_dir(w, bundles_dir) {
+    if clone_name.starts_with(".") && !clone_name.starts_with(".r-") { continue }
+    let clone_dir = bundles_dir + "/" + clone_name
+    if stat(clone_dir).kind != 1 { continue }
+    let entries = fs_list_dir(w, clone_dir)
+    let mut left = entries.length()
+    for fname in entries {
+      if !fname.ends_with(".bundle") && !fname.ends_with(".txt") { continue }
+      let fpath = clone_dir + "/" + fname
+      let st = stat(fpath)
+      if st.kind != 2 || now - st.mtime < max_age { continue }
+      if fs_remove(w, fpath) {
+        gone.push(clone_name + "/" + fname)
+        left -= 1
+      }
+    }
+    if left <= 0 && fs_list_dir(w, clone_dir).length() == 0 {
+      let _ = rmdir(clone_dir.as_cstr())
+    }
+  }
+  gone
+}
+
+fn is_recoverable_remote_url(raw : String) -> Bool {
+  let url = raw.trim()
+  if url == "" { return false }
+  let lower = station_common::ascii_lower(url)
+  if lower.starts_with("file:") || url.starts_with("/") || url.starts_with("./") || url.starts_with("../") || url == "." || url == ".." || url.starts_with("\\\\") {
+    return false
+  }
+  if url.length() >= 3 && url.code_unit_at(1) == 58 && (url.code_unit_at(2) == 47 || url.code_unit_at(2) == 92) {
+    return false
+  }
+  for scheme in ["https://", "http://", "ssh://", "git://"] {
+    if lower.starts_with(scheme) {
+      let rest = url.slice(scheme.length(), url.length())
+      let slash = rest.index_of("/")
+      return slash > 0 && slash + 1 < rest.length()
+    }
+  }
+  let at = url.index_of("@")
+  let colon = url.index_of(":")
+  if at > 0 && colon > at + 1 && colon + 1 < url.length() {
+    if colon + 1 < url.length() && url.code_unit_at(colon + 1) == 58 { return false }
+    return !url.contains(" ") && !url.contains("\t")
+  }
+  false
+}
+
+fn repo_last_touched_ms(repo_path : String) -> Option[Int64] {
+  let mut latest : Option[Int64] = None
+  for rel in [".git/HEAD", ".git/FETCH_HEAD", ".git/index", ".git/logs/HEAD"] {
+    let st = stat(repo_path + "/" + rel)
+    if st.kind > 0 {
+      latest = match latest {
+        Some(prev) => if st.mtime > prev { Some(st.mtime) } else { Some(prev) }
+        None => Some(st.mtime)
+      }
+    }
+  }
+  latest
+}
+
+enum StrictJson {
+  Missing
+  Bad
+  Valid(base_codec::Json)
+}
+
+fn read_json_object_strict(w : World, path : String) -> StrictJson {
+  let st = stat(path)
+  if st.kind == 0 { return StrictJson::Missing }
+  if st.kind < 0 { return StrictJson::Bad }
+  match fs_read(w, path) {
+    Err(_) => StrictJson::Bad
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(Obj(fs)) => StrictJson::Valid(base_codec::json_obj(fs))
+      _ => StrictJson::Bad
+    }
+  }
+}
+
+fn agent_homes_list(w : World, data : String) -> Option[Array[String]] {
+  let homes : Array[String] = []
+  let mut base = data + "/agent"
+  let cfg_path = data + "/config.json"
+  match read_json_object_strict(w, cfg_path) {
+    Bad => return None
+    Missing => ()
+    Valid(cfg) => match station_common::json_str_field(cfg, "agentHome") {
+      Some(ah) if ah.trim() != "" => {
+        let trimmed = ah.trim()
+        base = if trimmed.starts_with("/") { trimmed } else { data + "/" + trimmed }
+      }
+      _ => ()
+    }
+  }
+  homes.push(base)
+  let ws_dir = base + "/workspaces"
+  if stat(ws_dir).kind == 1 {
+    for name in fs_list_dir(w, ws_dir) {
+      if name.starts_with(".") { continue }
+      let p = ws_dir + "/" + name
+      if stat(p).kind == 1 { homes.push(p) }
+    }
+  }
+  Some(homes)
+}
+
+struct RepoCand {
+  clone : Clone
+  raw_path : String
+  mtime : Int64
+}
+
+fn dirname_posix(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && path.code_unit_at(end - 1) == 47 { end -= 1 }
+  let trimmed = path.slice(0, end)
+  let mut slash = -1
+  for i in 0..<trimmed.length() {
+    if trimmed.code_unit_at(i) == 47 { slash = i }
+  }
+  if slash <= 0 { "/" } else { trimmed.slice(0, slash) }
+}
+
+pub fn relieve_repos_now(w : World, t : host_runtime::CancelToken, db : sql_db::Db, data : String, now : Int64, low_bytes : Int64) -> Result[Array[String], String] {
+  match disk_space(data) {
+    Some((free, _)) if free < low_bytes => ()
+    _ => return Ok([])
+  }
+  let _ = prune_repo_worktrees_all(w, t, data)?
+  let root = match real(data) { Some(p) => p; None => return Ok([]) }
+  let real_repos = match real(root + "/repos") { Some(p) => p; None => return Ok([]) }
+
+  let refs : Array[String] = []
+  let add_ref = fn(p : String) -> Unit {
+    if p == "" { return }
+    refs.push(p)
+    match real(p) { Some(r) if r != p => refs.push(r); _ => () }
+  }
+
+  let homes = match agent_homes_list(w, data) { Some(h) => h; None => return Ok([]) }
+  for home in homes {
+    match read_json_object_strict(w, home + "/presets.json") {
+      Bad => return Ok([])
+      Missing => continue
+      Valid(obj) => match base_codec::json_get(obj, "presets") {
+        None | Some(Null) => ()
+        Some(Arr(presets)) => {
+          for preset in presets {
+            match base_codec::json_get(preset, "dirs") {
+              Some(Arr(dirs)) => {
+                for dir in dirs {
+                  match station_common::json_str_field(dir, "path") { Some(p) => add_ref(p); None => () }
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => return Ok([])
+      }
+    }
+  }
+
+  let mut after_key = ""
+  while true {
+    let rows = match db.all("SELECT key, workspace, cwd, archived_at FROM sessions WHERE key>? ORDER BY key LIMIT 256", [base_codec::json_str(after_key)]) {
+      Ok(rs) => rs
+      Err(_) => return Ok([])
+    }
+    for row in rows {
+      after_key = match row.get("key") { Some(Str(k)) => k; _ => "" }
+      let ws = match row.get("workspace") { Some(Str(s)) => s; _ => "" }
+      let cwd = match row.get("cwd") { Some(Str(s)) => s; _ => "" }
+      add_ref(ws)
+      add_ref(cwd)
+      let archived = match row.get("archived_at") { Some(Null) | None => false; _ => true }
+      if !archived && ws != "" {
+        match read_json_object_strict(w, ws + "/.stillfail-preset.json") {
+          Bad => return Ok([])
+          Missing => ()
+          Valid(obj) => match base_codec::json_get(obj, "dirs") {
+            Some(Arr(dirs)) => {
+              for dir in dirs {
+                let elsewhere = station_common::json_str_field(dir, "elsewhere").unwrap_or("")
+                if elsewhere == "" {
+                  match station_common::json_str_field(dir, "path") { Some(p) => add_ref(p); None => () }
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    if rows.length() < 256 { break }
+  }
+
+  match db.all("SELECT cwd FROM jobs WHERE state='running' OR (state='exited' AND port IS NOT NULL)", []) {
+    Ok(rows) => { for row in rows { match row.get("cwd") { Some(Str(p)) => add_ref(p); _ => () } } }
+    Err(_) => return Ok([])
+  }
+
+  match read_json_object_strict(w, data + "/move/repos.json") {
+    Bad => return Ok([])
+    Missing => ()
+    Valid(Obj(entries)) => {
+      for pair in entries {
+        let (_, v) = pair
+        match station_common::json_str_field(v, "dir") { Some(d) => add_ref(d); None => () }
+      }
+    }
+    Valid(_) => ()
+  }
+
+  let repo_idle_ms = 3L * 86400000L
+  let cands : Array[RepoCand] = []
+  for clone in discover(w, root) {
+    let raw_path = data + "/repos/" + clone.name
+    let wt_dir = clone.path + "/.git/worktrees"
+    if stat(wt_dir).kind == 1 && fs_list_dir(w, wt_dir).length() > 0 { continue }
+    let mut is_ref = false
+    for r in refs {
+      if within(r, clone.path) || within(r, raw_path) { is_ref = true; break }
+    }
+    if is_ref { continue }
+    match repo_last_touched_ms(clone.path) {
+      Some(mt) if now - mt >= repo_idle_ms => cands.push(RepoCand::{ clone: clone, raw_path: raw_path, mtime: mt })
+      _ => ()
+    }
+  }
+
+  // Insertion sort candidates oldest-first (LRU)
+  for i in 1..<cands.length() {
+    let cur = cands[i]
+    let mut j = i - 1
+    while j >= 0 && cands[j].mtime > cur.mtime {
+      cands[j + 1] = cands[j]
+      j -= 1
+    }
+    cands[j + 1] = cur
+  }
+
+  let removed : Array[String] = []
+  for cand in cands {
+    if host_runtime::cancelled(t) { return Err("relieve repos cancelled") }
+    match disk_space(data) {
+      Some((free, _)) if free < low_bytes => ()
+      _ => break
+    }
+    let remotes_raw = match git(w, t, cand.clone.path, ["remote"]) { Ok(s) => s; Err(_) => continue }
+    let remotes : Array[String] = []
+    for line in remotes_raw.split("\n") {
+      let r = line.trim()
+      if r != "" { remotes.push(r) }
+    }
+    if remotes.length() == 0 { continue }
+    let primary = if remotes.contains("origin") { "origin" } else { remotes[0] }
+    let url = match git(w, t, cand.clone.path, ["remote", "get-url", primary]) { Ok(u) => u.trim(); Err(_) => continue }
+    if !is_recoverable_remote_url(url) { continue }
+
+    let _ = prune_repo_branches_in(w, t, root, cand.clone, now)
+
+    match git(w, t, cand.clone.path, ["rev-list", "--count", "--all", "HEAD", "--not", "--remotes"]) {
+      Ok(s) if s.trim() == "0" => ()
+      _ => continue
+    }
+    match git(w, t, cand.clone.path, ["for-each-ref", "refs/stash"]) {
+      Ok(s) if s.trim() == "" => ()
+      _ => continue
+    }
+    let status_out = match git(w, t, cand.clone.path, ["-c", "core.quotepath=false", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]) {
+      Ok(s) => s
+      Err(_) => continue
+    }
+    let mut dirty = false
+    for line in status_out.split("\n") {
+      if line == "" { continue }
+      if !line.starts_with("?? ") { dirty = true; break }
+      let rel = line.slice(3, line.length()).trim()
+      if !process_file(rel) { dirty = true; break }
+    }
+    if dirty { continue }
+
+    let wt_dir = cand.clone.path + "/.git/worktrees"
+    if stat(wt_dir).kind == 1 && fs_list_dir(w, wt_dir).length() > 0 { continue }
+    match repo_last_touched_ms(cand.clone.path) {
+      Some(mt) if mt == cand.mtime => ()
+      _ => continue
+    }
+    match disk_space(data) {
+      Some((free, _)) if free < low_bytes => ()
+      _ => break
+    }
+    if real(cand.clone.path) != Some(cand.clone.path) || !within(cand.clone.path, real_repos) { continue }
+    match remove_tree_under_root_cancellable(w, t, root, cand.clone.path, 60000) {
+      Ok(_) => {
+        let mut cur = dirname_posix(cand.clone.path)
+        while cur != real_repos && within(cur, real_repos) {
+          if rmdir(cur.as_cstr()) != 0 { break }
+          cur = dirname_posix(cur)
+        }
+        removed.push(cand.clone.name)
+      }
+      Err(_) => ()
+    }
+  }
+  Ok(removed)
+}

@@ -1,0 +1,798 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn sanitize_path_segment(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+    sb.write_byte((if ok { c } else { 95 }) as Byte)
+  }
+  let out = sb.to_string()
+  if out == "" || out == "." || out == ".." { "s" } else { out }
+}
+
+fn resolve_connect_profile(data : String, want_runtime : String, want_profile : String) -> (String, String, Option[String]) {
+  let rt = if want_runtime != "" { want_runtime } else { "claude" }
+  match station_sys::read_file_strict(data + "/config.json") {
+    Ok(raw_bytes) => match base_codec::json_parse(raw_bytes.to_string()) {
+      Ok(cfg) => match base_codec::json_get(cfg, "profiles") {
+        Some(Arr(ps)) => {
+          if want_profile != "" {
+            for p in ps {
+              if field(p, "id") == want_profile {
+                let prt = field(p, "runtime")
+                let m = optional(field(p, "model"))
+                return (if prt != "" { prt } else { rt }, want_profile, m)
+              }
+            }
+          }
+          for p in ps {
+            if field(p, "runtime") == rt {
+              let pid = field(p, "id")
+              if pid != "" { return (rt, pid, optional(field(p, "model"))) }
+            }
+          }
+        }
+        _ => ()
+      }
+      Err(_) => ()
+    }
+    Err(_) => ()
+  }
+  (rt, if want_profile != "" { want_profile } else { "cc" }, None)
+}
+
+// Workspace-isolated thread lookup: NEVER joins a session from workspace B into a thread
+// that has any session from workspace A (preventing cross-workspace history leakage via
+// `thread_in_workspace` + `GET /threads/:id/entries`). If `(base_surface, channel, thread_ts)`
+// is already occupied by another workspace, allocates a dedicated `base_surface + "@" + scope`
+// surface (which still matches `slack:%` / `feishu%` and satisfies UNIQUE(surface, channel, thread_ts)).
+fn find_workspace_thread_in_tx(
+  t : sql_db::Db,
+  base_surface : String,
+  channel : String,
+  thread_ts : String,
+  target_ws_str : String,
+  home_ws_str : String,
+  connect_id : String,
+) -> Result[(Option[(Int64, String)], String), sql_db::SqlError] {
+  let ws_scope = if target_ws_str != "" { target_ws_str } else { connect_id }
+  let scoped_surf = base_surface + "@" + ws_scope
+  let owned = t.first(
+    "SELECT t.id, t.hidden_by FROM threads t WHERE t.channel=?1 AND t.thread_ts=?2 AND (t.surface=?3 OR t.surface=?4) AND EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=t.id AND ((?5<>'' AND COALESCE(s.ws,?6)=?5) OR (?5='' AND m.connect=?7))) AND NOT EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=t.id AND ((?5<>'' AND COALESCE(s.ws,?6)<>?5) OR (?5='' AND m.connect<>?7))) ORDER BY t.id DESC LIMIT 1",
+    [
+      base_codec::json_str(channel),
+      base_codec::json_str(thread_ts),
+      base_codec::json_str(base_surface),
+      base_codec::json_str(scoped_surf),
+      base_codec::json_str(target_ws_str),
+      base_codec::json_str(home_ws_str),
+      base_codec::json_str(connect_id),
+    ],
+  )?
+  match owned {
+    Some(r) => return Ok((Some((row_id(r, "id")?, text_column(r, "hidden_by"))), base_surface))
+    None => ()
+  }
+  let occupied = t.first(
+    "SELECT 1 FROM threads WHERE surface=?1 AND channel=?2 AND thread_ts=?3 LIMIT 1",
+    [base_codec::json_str(base_surface), base_codec::json_str(channel), base_codec::json_str(thread_ts)],
+  )?
+  let create_surf = match occupied { Some(_) => scoped_surf; None => base_surface }
+  Ok((None, create_surf))
+}
+
+// Handles an inbound Slack or Feishu message event on the sessions actor thread.
+// Returns true if a new deliverable message was inserted so the actor runs deliver_pending.
+fn handle_connect_inbound_in_db(
+  db : sql_db::Db,
+  data : String,
+  home_ws : Option[String],
+  now : Int64,
+  ev : host_connects::ConnectInboundEvent,
+  hub_description : base_codec::Json = base_codec::json_null(),
+) -> Result[Bool, String] {
+  if ev.channel == "" || ev.thread_ts == "" { return Ok(false) }
+  let single = field(hub_description,"mode") == "single-session"
+  let hub_bind = prop(hub_description,"bind")
+  let target_ws = if ev.workspace != "" { Some(ev.workspace) } else { home_ws }
+  let home_ws_str = home_ws.unwrap_or("")
+  let target_ws_str = target_ws.unwrap_or("")
+  let ws_json = match target_ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  if ev.kind == "slack-edit" { return edit_inbound_in_db(db, now, ev, target_ws_str, home_ws_str) }
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let default_key = ev.connect_id + ":" + ev.channel + ":" + ev.thread_ts
+    let key = if single {
+      let args = [base_codec::json_str(ev.connect_id),base_codec::json_str(home_ws_str),base_codec::json_str(target_ws_str)]
+      let binding = t.first("SELECT b.session_key FROM bindings b JOIN sessions s ON s.key=b.session_key WHERE b.connect=?1 AND COALESCE(s.ws,?2)=?3 LIMIT 1",args)?
+      match binding {
+        Some(row) => text_column(row,"session_key")
+        None => {
+          // A handover carries the session with its connector alias, including those from hosts that kept no binding.
+          match t.first("SELECT key FROM sessions WHERE connect=?1 AND COALESCE(ws,?2)=?3 AND scope='all' ORDER BY created_at LIMIT 1",args)? {
+            Some(row) => text_column(row,"key")
+            None => ev.connect_id + ":s-" + host_upkeep::random_hex(8)
+          }
+        }
+      }
+    } else { default_key }
+    let (existing_opt, create_surf) = find_workspace_thread_in_tx(
+      t,
+      ev.surface,
+      ev.channel,
+      ev.thread_ts,
+      target_ws_str,
+      home_ws_str,
+      ev.connect_id,
+    )?
+    let mut tid = 0L
+    let mut target_key = key
+    let ensure_session_in_tx = fn() -> Result[Bool, sql_db::SqlError] {
+      match t.first("SELECT archived_by, connect, COALESCE(ws, ?2) AS eff_ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(home_ws_str)])? {
+        Some(sr) => {
+          if text_column(sr, "archived_by") == "manual" { return Ok(false) }
+          if text_column(sr, "connect") != ev.connect_id || (target_ws_str != "" && text_column(sr, "eff_ws") != target_ws_str) {
+            return Ok(false)
+          }
+          Ok(true)
+        }
+        None => {
+          let (rt, prof, model_opt) = resolve_connect_profile(data, ev.bind_runtime, ev.bind_profile)
+          let token = match station_sys::random_hex(32) { Ok(s) => s; Err(e) => return Err(reject(e)) }
+          let wd = data + "/sessions/" + sanitize_path_segment(ev.connect_id) + "/" + sanitize_path_segment(key) + "/workspace"
+          if !station_sys::mkdir_p(wd) { return Err(reject("could not create connect workspace")) }
+          let model = match optional(field(hub_bind,"model")) { Some(m) => Some(m); None => model_opt }
+          let mval = match model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+          let effort = prop(hub_bind,"effort")
+          let at = sql_db::int64_to_json(now)
+          let _ = t.run(
+            "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?13,?3,?4,?5,?6,?7,?12,?8,?9,?10,?10,?11)",
+            [
+              base_codec::json_str(key),
+              base_codec::json_str(ev.connect_id),
+              base_codec::json_str(ev.channel),
+              base_codec::json_str(ev.author),
+              base_codec::json_str(rt),
+              base_codec::json_str(prof),
+              mval,
+              base_codec::json_str(wd),
+              base_codec::json_str(token),
+              at,
+              ws_json,
+              effort,
+              base_codec::json_str(if single { "all" } else { key }),
+            ],
+          )?
+          if single { let _ = t.run("INSERT OR REPLACE INTO bindings(connect,session_key) VALUES(?1,?2)",[base_codec::json_str(ev.connect_id),base_codec::json_str(key)])? }
+          Ok(true)
+        }
+      }
+    }
+    match existing_opt {
+      Some((found_tid, hidden_by)) => {
+        if hidden_by == "manual" { return Ok(false) }
+        tid = found_tid
+        // Strictly scope existing session lookup to BOTH (m.connect, session workspace)
+        // so inbound messages never cross connects or workspaces.
+        let joined = t.first(
+          "SELECT m.session, m.left_at, s.archived_by, s.archived_at FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=?1 AND m.connect=?2 AND (?3='' OR COALESCE(s.ws,?4)=?3) ORDER BY m.joined_at DESC LIMIT 1",
+          [
+            sql_db::int64_to_json(tid),
+            base_codec::json_str(ev.connect_id),
+            base_codec::json_str(target_ws_str),
+            base_codec::json_str(home_ws_str),
+          ],
+        )?
+        match joined {
+          Some(jrow) => {
+            target_key = text_column(jrow, "session")
+            if text_column(jrow, "archived_by") == "manual" { return Ok(false) }
+            if !matches_null(sql_db::row_val(jrow, "left_at")) {
+              if !ev.is_mention { return Ok(false) }
+              let _ = t.run("UPDATE thread_sessions SET left_at=NULL WHERE thread=?1 AND session=?2", [sql_db::int64_to_json(tid), base_codec::json_str(target_key)])?
+            }
+          }
+          None => {
+            if !ev.is_mention { return Ok(false) }
+            if !ensure_session_in_tx()? { return Ok(false) }
+            let _ = t.run(
+              "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+              [sql_db::int64_to_json(tid), base_codec::json_str(key), base_codec::json_str(ev.connect_id), sql_db::int64_to_json(now)],
+            )?
+          }
+        }
+      }
+      None => {
+        if !ev.is_mention { return Ok(false) }
+        if !ensure_session_in_tx()? { return Ok(false) }
+        let at = sql_db::int64_to_json(now)
+        let inserted = match t.first(
+          "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,?2,?3,?4,?5,?6,?7) RETURNING id",
+          [
+            base_codec::json_str(create_surf),
+            base_codec::json_str(ev.channel),
+            base_codec::json_str(ev.thread_ts),
+            base_codec::json_str(ev.channel),
+            base_codec::json_str(ev.author),
+            at,
+            base_codec::json_str(key),
+          ],
+        )? {
+          Some(r) => r
+          None => return Err(reject("could not open connect thread"))
+        }
+        tid = row_id(inserted, "id")?
+        let _ = t.run(
+          "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+          [sql_db::int64_to_json(tid), base_codec::json_str(key), base_codec::json_str(ev.connect_id), at],
+        )?
+      }
+    }
+    let msg = station_store::NewMessage::{
+      thread: tid,
+      ts: optional(ev.message_ts),
+      author_kind: "person",
+      author: ev.author,
+      agent_identity: None,
+      text: Some(ev.text),
+      attachments: None,
+      quotes: None,
+      declared: None,
+      client: None,
+      card: None,
+      options: None,
+      proposal: None,
+      at: now,
+    }
+    let _ = station_store::insert_message_in_tx(t, msg, deliver_to=[target_key])?
+    Ok(true)
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn handle_connect_inbound(w : World, db : sql_db::Db, data : String, ev : host_connects::ConnectInboundEvent) -> Bool {
+  match handle_connect_inbound_in_db(db, data, home_workspace(w, data), clock_now_ms(w), ev) {
+    Ok(v) => v
+    Err(e) => { io_eprintln(w, "connect inbound error: " + e); false }
+  }
+}
+
+fn parse_files_arg(args : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(args, "files") {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x { Str(s) if s.trim() != "" => out.push(s.trim()); _ => () }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn parse_feishu_new_target(raw_to : String) -> Option[String] {
+  let t = raw_to.trim()
+  if !t.starts_with("oc_") && !t.starts_with("ou_") { return None }
+  let slash = t.index_of("/")
+  if slash < 0 {
+    return Some(t)
+  }
+  let after = t.slice(slash + 1, t.length()).trim()
+  if after == "" {
+    Some(t.slice(0, slash).trim())
+  } else {
+    None
+  }
+}
+
+// Enforces Slack thread ownership for write methods (aligned with
+// station/src/sessions/conversations.ts:1028-1039).
+// Returns Ok((channel, resolved_thread_ts)) or Err(reason).
+pub fn check_slack_write_owner(
+  db : sql_db::Db,
+  session : String,
+  connect_id : String,
+  method : String,
+  params : base_codec::Json,
+) -> Result[(String, String), String] {
+  if !host_connects::is_slack_write_method(method) { return Ok(("", "")) }
+  let ch1 = field(params, "channel").trim()
+  let channel = if ch1 != "" { ch1 } else { field(params, "channel_id").trim() }
+  if channel == "" { return Ok(("", "")) }
+  let named = field(params, "thread_ts").trim()
+  let ts1 = field(params, "ts").trim()
+  let about = if ts1 != "" { ts1 } else { field(params, "timestamp").trim() }
+  let thread_ts = if named != "" {
+    named
+  } else if about != "" {
+    match db.first(
+      "SELECT t.thread_ts FROM entries e JOIN threads t ON t.id=e.thread WHERE t.surface LIKE 'slack:%' AND t.channel=?1 AND e.ts=?2 ORDER BY t.id DESC LIMIT 1",
+      [base_codec::json_str(channel), base_codec::json_str(about)],
+    ) {
+      Ok(Some(r)) => {
+        let found = text_column(r, "thread_ts")
+        if found != "" { found } else { about }
+      }
+      _ => about
+    }
+  } else {
+    ""
+  }
+  if thread_ts != "" {
+    let taken = match db.first(
+      "SELECT m.session FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE t.surface LIKE 'slack:%' AND t.channel=?1 AND t.thread_ts=?2 AND m.connect=?3 AND m.left_at IS NULL AND s.archived_at IS NULL AND m.session<>?4 LIMIT 1",
+      [
+        base_codec::json_str(channel),
+        base_codec::json_str(thread_ts),
+        base_codec::json_str(connect_id),
+        base_codec::json_str(session),
+      ],
+    ) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+    if taken {
+      return Err(channel + "/" + thread_ts + " is another session's conversation: this session cannot write there")
+    }
+  }
+  Ok((channel, thread_ts))
+}
+
+fn run_connect_api_job(w : World, job : ConnectApiJob) -> Unit {
+  let body = if host_runtime::cancelled(job.stop) {
+    text_result("station stopping", true)
+  } else {
+    let pjson = match base_codec::json_parse(job.params_raw) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+    let res = match job.hub {
+      Some(plane) => hub_connect_api(job,plane,pjson)
+      None if job.is_slack => host_connects::slack_api_call(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.method_arg, pjson)
+      None => host_connects::feishu_api_call(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.method_arg, pjson)
+    }
+    match res {
+      Ok(resp) => {
+        if job.is_slack && host_connects::is_slack_write_method(job.method_arg) && job.slack_channel != "" {
+          record_slack_write_outcome(w, job, pjson, resp)
+        }
+        let final_resp = if job.is_slack && job.save_files { save_slack_api_files(w, job, resp) } else { resp }
+        text_result(final_resp, false)
+      }
+      Err(e) => text_result(e, true)
+    }
+  }
+  let rpc = RpcResult::{
+    jsonrpc: "2.0",
+    id: match base_codec::json_parse(job.rid) { Ok(v) => v; Err(_) => base_codec::json_null() },
+    result: body,
+  }
+  let _ = job.done.send(reply(200, rpc.to_json()))
+}
+
+fn record_slack_write_outcome(w : World, job : ConnectApiJob, pjson : base_codec::Json, resp : String) -> Unit {
+  let parsed = match base_codec::json_parse(resp) { Ok(v) => v; Err(_) => return }
+  let result_ts = field(parsed, "ts").trim()
+  let result_ch = field(parsed, "channel").trim()
+  let root = if job.slack_thread_ts != "" { job.slack_thread_ts } else { result_ts }
+  if root == "" { return }
+  let where_ch = if job.slack_thread_ts == "" && result_ch != "" { result_ch } else { job.slack_channel }
+  // Resolve Slack team_id-backed surface so outbound threads match inbound `slack:<team_id>` routing.
+  let mut resolved_surf = ""
+  let wdb = match sql_db::Db::attach(job.data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(_) => return }
+  match wdb.first(
+    "SELECT t.surface FROM thread_sessions m JOIN threads t ON t.id=m.thread WHERE m.connect=?1 AND t.surface LIKE 'slack:%' ORDER BY t.id DESC LIMIT 1",
+    [base_codec::json_str(job.connect_id)],
+  ) {
+    Ok(Some(sr)) => resolved_surf = text_column(sr, "surface")
+    _ => ()
+  }
+  if resolved_surf == "" {
+    resolved_surf = match host_connects::slack_auth_team_id(w, job.data, job.connect_id, job.want_ws, job.home_ws) {
+      Some(tid) => "slack:" + tid
+      None => "slack:" + job.connect_id
+    }
+  }
+  let eff_ws = if job.want_ws != "" { job.want_ws } else { job.home_ws }
+  let now = clock_now_ms(w)
+  let _ = wdb.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let (existing_opt, create_surf) = find_workspace_thread_in_tx(
+      t,
+      resolved_surf,
+      where_ch,
+      root,
+      eff_ws,
+      job.home_ws,
+      job.connect_id,
+    )?
+    let tid = match existing_opt {
+      Some((found_tid, _)) => found_tid
+      None => {
+        let at = sql_db::int64_to_json(now)
+        match t.first(
+          "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,?2,?3,?4,?5,?6,?7) RETURNING id",
+          [
+            base_codec::json_str(create_surf),
+            base_codec::json_str(where_ch),
+            base_codec::json_str(root),
+            base_codec::json_str(where_ch),
+            base_codec::json_str(job.session),
+            at,
+            base_codec::json_str(job.session),
+          ],
+        )? {
+          Some(r) => row_id(r, "id")?
+          None => return Ok(())
+        }
+      }
+    }
+    let _ = t.run(
+      "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+      [sql_db::int64_to_json(tid), base_codec::json_str(job.session), base_codec::json_str(job.connect_id), sql_db::int64_to_json(now)],
+    )?
+    if job.method_arg == "chat.postMessage" && result_ts != "" {
+      let msg = station_store::NewMessage::{
+        thread: tid,
+        ts: Some(result_ts),
+        author_kind: "agent",
+        author: job.session,
+        agent_identity: Some(job.identity),
+        text: Some(field(pjson, "text")),
+        attachments: None,
+        quotes: None,
+        declared: None,
+        client: None,
+        card: None,
+        options: None,
+        proposal: None,
+        at: now,
+      }
+      let _ = station_store::insert_message_in_tx(t, msg)?
+    }
+    Ok(())
+  })
+  wdb.close()
+}
+
+fn persist_group_outbound_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  session : String,
+  identity : String,
+  state : String,
+  card_raw : Option[String],
+  edit_ts_opt : Option[String],
+  posted_ts : String,
+  text : String,
+  now : Int64,
+) -> Result[Int64, sql_db::SqlError] {
+  match edit_ts_opt {
+    Some(ets) if ets != "" => append_group_edit_in_tx(t, tid, ets, "agent", session, text, now)
+    _ => {
+      if posted_ts != "" {
+        match station_store::message_number_at(t, tid, posted_ts)? {
+          Some(n) => return Ok(n)
+          None => ()
+        }
+      }
+      let msg = station_store::NewMessage::{
+        thread: tid,
+        ts: optional(posted_ts),
+        author_kind: "agent",
+        author: session,
+        agent_identity: if identity != "" { Some(identity) } else { None },
+        text: Some(text),
+        attachments: None,
+        quotes: None,
+        declared: optional(state),
+        client: None,
+        card: card_raw,
+        options: None,
+        proposal: None,
+        at: now,
+      }
+      let (inserted_n, _) = station_store::insert_message_in_tx(t, msg)?
+      Ok(inserted_n)
+    }
+  }
+}
+
+fn run_connect_post_job(w : World, job : ConnectPostJob) -> Unit {
+  let body = if host_runtime::cancelled(job.stop) {
+    text_result("station stopping", true)
+  } else {
+    let remote = remote_connect_post(job.stop, job.plane, job.data, job.want_ws, job.connect_id, job.channel, job.reply_ts_opt.unwrap_or(""), job.text, job.card_raw, job.files.to_array())
+    let post_res : Result[String, String] = if remote is Some(_) { remote.unwrap_or(Err("")) } else if job.is_group {
+      group_post_message(w, job.group_bridge, job.data, job.session, job.identity, job.state, job.connect_id, job.want_ws, job.channel, job.reply_ts_opt.unwrap_or(""), job.text, job.card_raw, job.files.to_array(), edit_ts=job.edit_ts_opt)
+    } else if job.is_comma {
+      let card_opt = match job.card_raw {
+        Some(cr) => match base_codec::json_parse(cr) { Ok(v) => Some(v); Err(_) => None }
+        None => None
+      }
+      comma_post_message(w, job.comma_bridge, job.data, job.connect_id, job.want_ws, job.reply_ts_opt.unwrap_or(""), job.session, job.text, card_opt, job.files.to_array())
+    } else if job.is_slack {
+      slack_post_with_card(w, job)
+    } else {
+      let card_opt = match job.card_raw {
+        Some(cr) => match base_codec::json_parse(cr) { Ok(v) => Some(v); Err(_) => None }
+        None => None
+      }
+      host_connects::feishu_post_message(w, job.data, job.connect_id, job.want_ws, job.home_ws, job.channel, job.reply_ts_opt, job.text, job.files.to_array(), card_opt)
+    }
+    match post_res {
+      Err(e) => text_result(e, true)
+      Ok(posted_ts) => {
+        let parsed_args = match base_codec::json_parse(job.args_str) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+        let now = clock_now_ms(w)
+        let db_res : Result[String, String] = match sql_db::Db::attach(job.data + "/stillfail.db", wait_ms=5000) {
+          Err(e) => Err(e.message)
+          Ok(wdb) => {
+            let tx_out = wdb.tx(fn(t : sql_db::Db) -> Result[String, sql_db::SqlError] {
+              let mut tid = job.existing_tid
+              let mut created_new = false
+              if tid == 0L {
+                created_new = true
+                let at = sql_db::int64_to_json(now)
+                let th_row = match t.first(
+                  "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES('feishu',?1,?2,?3,?4,?5,?6) RETURNING id",
+                  [
+                    base_codec::json_str(job.channel),
+                    base_codec::json_str(posted_ts),
+                    base_codec::json_str(field(parsed_args, "title")),
+                    base_codec::json_str(job.session),
+                    at,
+                    base_codec::json_str(job.session),
+                  ],
+                )? {
+                  Some(r) => r
+                  None => return Err(reject("could not open feishu thread"))
+                }
+                tid = row_id(th_row, "id")?
+                let _ = t.run(
+                  "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+                  [sql_db::int64_to_json(tid), base_codec::json_str(job.session), base_codec::json_str(job.connect_id), at],
+                )?
+              }
+              let mut n = 0L
+              if job.is_group {
+                n = persist_group_outbound_in_tx(t, tid, job.session, job.identity, job.state, job.card_raw, job.edit_ts_opt, posted_ts, job.text, now)?
+              } else {
+                let msg = station_store::NewMessage::{
+                  thread: tid,
+                  ts: optional(posted_ts),
+                  author_kind: "agent",
+                  author: job.session,
+                  agent_identity: Some(job.identity),
+                  text: Some(job.text),
+                  attachments: None,
+                  quotes: None,
+                  declared: optional(job.state),
+                  client: None,
+                  card: job.card_raw,
+                  options: None,
+                  proposal: None,
+                  at: now,
+                }
+                let (inserted_n, _) = station_store::insert_message_in_tx(t, msg)?
+                n = inserted_n
+              }
+              if job.kind != "" && job.turn_id != "" {
+                let ts_final = if posted_ts != "" { posted_ts } else { station_store::format_message_ts(now, n) }
+                let _ = t.run(
+                  "UPDATE turns SET declared=?1,need=?2,wait_seconds=?3,wait_for=?4,wait_watch=?5,about_thread=?6,about_n=?7,about_ts=?8 WHERE id=?9 AND ended_at IS NULL",
+                  [
+                    base_codec::json_str(job.state),
+                    base_codec::json_str(job.why),
+                    prop(parsed_args, "seconds"),
+                    prop(parsed_args, "for"),
+                    prop(parsed_args, "watch"),
+                    sql_db::int64_to_json(tid),
+                    sql_db::int64_to_json(n),
+                    base_codec::json_str(ts_final),
+                    base_codec::json_str(job.turn_id),
+                  ],
+                )?
+              }
+              if created_new {
+                Ok("Posted to " + job.channel + "/" + posted_ts + " (now one of your conversations)." + (if job.kind == "" { "" } else { " Recorded state " + job.kind + "." }))
+              } else {
+                Ok("Posted to " + job.to + (if job.kind == "" { "." } else { ", and recorded state " + job.kind + "." }))
+              }
+            })
+            wdb.close()
+            match tx_out { Ok(s) => Ok(s); Err(e) => Err(e.message) }
+          }
+        }
+        match db_res {
+          Ok(msg_out) => {
+            if job.box.send(Request::PostProgress(job.session, job.is_progress)) { wake() }
+            text_result(msg_out, false)
+          }
+          Err(e) => text_result(e, true)
+        }
+      }
+    }
+  }
+  let result = match job.signin {
+    Some((id,success)) => {
+      if prop(body,"isError") is Bool(true) {
+        if job.box.send(Request::SiteSigninPostFailed(id)) { wake() }
+        body
+      } else { text_result(success,false) }
+    }
+    None => body
+  }
+  let rpc = RpcResult::{
+    jsonrpc: "2.0",
+    id: match base_codec::json_parse(job.rid) { Ok(v) => v; Err(_) => base_codec::json_null() },
+    result,
+  }
+  let _ = job.done.send(reply(200, rpc.to_json()))
+}
+
+// Checks whether a `chat_post` targets a Slack or Feishu connect (existing thread or new Feishu chat).
+// Returns:
+//   None -> normal `chat` surface (caller should handle with `guarded_post`).
+//   Some(Some(res)) -> immediate synchronous error/reply.
+//   Some(None) -> dispatched asynchronously on `connect_pool` (will answer `done`).
+fn try_post_connect_async(
+  w : World,
+  stop : host_runtime::CancelToken,
+  connect_pool : WaitPool,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  session : String,
+  workspace : Option[String],
+  id : base_codec::Json,
+  args : base_codec::Json,
+  done : host_http::Pending,
+  plane : Option[host_mesh::PlaneInbox] = None,
+  signin : Option[(String,String)] = None,
+  target : Option[Map[String,base_codec::Json]] = None,
+) -> Option[Option[base_codec::Json]] {
+  let to = field(args, "to").trim()
+  if to == "" { return None }
+  let sender = base_codec::json_str(session)
+  // First check if `to` matches an existing non-'chat' thread for this session.
+  let existing = if target.is_some() { target } else { match db.first(
+    "SELECT t.id, t.surface, t.channel, t.thread_ts, m.connect, s.model, s.effort, s.runtime FROM thread_sessions m JOIN sessions s ON s.key=m.session JOIN threads t ON t.id=m.thread WHERE m.session=?1 AND m.left_at IS NULL AND s.archived_at IS NULL AND t.channel||'/'||t.thread_ts=?2 AND t.surface!='chat' AND COALESCE(t.hidden_by,'')!='manual' LIMIT 1",
+    [sender, base_codec::json_str(to)],
+  ) {
+    Ok(r) => r
+    Err(_) => None
+  } }
+  let new_feishu = if existing.is_none() { parse_feishu_new_target(to) } else { None }
+  if existing.is_none() && new_feishu.is_none() { return None }
+  match existing { Some(row) if field(args, "withdraw") != "" => return Some(Some(withdraw_card(w, db, session, row, field(args, "withdraw")))); _ => () }
+
+  let text = field(args, "text")
+  let kind = field(args, "kind")
+  let state = match kind {
+    "all_done" => "final"
+    "need_human" => "block"
+    "waiting" => "waiting"
+    "" => ""
+    _ => return Some(Some(text_result("declare all_done, need_human or waiting", true)))
+  }
+  let why = field(args, match kind { "need_human" => "need"; "waiting" => "for"; _ => "done" })
+  if kind != "" && why.trim() == "" { return Some(Some(text_result("give a reason for this state", true))) }
+  if kind == "waiting" {
+    match prop(args, "seconds") {
+      Num(n, _) if n > 0.0 && n <= 43200.0 => ()
+      _ => return Some(Some(text_result("give a wait in seconds", true)))
+    }
+  }
+  let about = match prop(args, "about") {
+    Null => None
+    Str(ts) if ts.trim() != "" => Some(ts.trim())
+    _ => return Some(Some(text_result("about needs a state and a message timestamp", true)))
+  }
+  if new_feishu.is_some() && about.is_some() {
+    return Some(Some(text_result("about must be the ts of a message in an existing conversation (leave about out when starting a new Feishu chat)", true)))
+  }
+  // (a card goes with the words that ask it: conversations.ts)
+  if text.trim() == "" { return Some(Some(text_result(if prop(args, "card") is Null { "a post needs text" } else { "text is required with a card: what it asks and the facts it turns on, so it can be answered from this message alone" }, true))) }
+  let turn_id = match db.first("SELECT id FROM turns WHERE session_key=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1", [sender]) {
+    Ok(Some(r)) => text_column(r, "id")
+    _ => ""
+  }
+  if kind != "" && turn_id == "" {
+    return Some(Some(text_result("no active turn", true)))
+  }
+  let sess_row = match db.first("SELECT connect, model, effort, runtime FROM sessions WHERE key=?1 AND archived_at IS NULL LIMIT 1", [sender]) {
+    Ok(Some(r)) => r
+    _ => return Some(Some(text_result("unknown chat", true)))
+  }
+  let session_connect = text_column(sess_row, "connect")
+  let identity = base_codec::json_stringify(base_codec::json_obj([
+    ("model", sql_db::row_val(sess_row, "model")),
+    ("effort", sql_db::row_val(sess_row, "effort")),
+    ("runtime", sql_db::row_val(sess_row, "runtime")),
+  ]))
+  let card_raw : Option[String] = match prop(args, "card") {
+    Null => None
+    v => Some(base_codec::json_stringify(v))
+  }
+  let files_imm = parse_files_arg(args).to_imm()
+  let rid = base_codec::json_stringify(id)
+  let home_ws = home_workspace(w, owner.data).unwrap_or("")
+  let want_ws = workspace.unwrap_or(home_ws)
+  let (is_slack, is_comma, is_group, connect_id, channel, reply_ts_opt, existing_tid) = match existing {
+    Some(row) => {
+      let surf = text_column(row, "surface")
+      let cid = text_column(row, "connect")
+      let ch = text_column(row, "channel")
+      let tts = text_column(row, "thread_ts")
+      let tid_n = match sql_db::row_val(row, "id") { Num(d, _) => d.to_int64(); _ => 0L }
+      (surf.starts_with("slack:"), surf.starts_with("comma:"), surf.starts_with("group:"), if cid != "" { cid } else { session_connect }, ch, Some(tts), tid_n)
+    }
+    None => (false, false, false, if session_connect != "" && session_connect != "chat" { session_connect } else { "" }, new_feishu.unwrap_or(""), None, 0L)
+  }
+  let edit_ts_opt = optional(field(args, "edit").trim())
+  let job = ConnectPostJob::{
+    stop: stop,
+    plane: plane,
+    data: owner.data,
+    box: owner.box,
+    comma_bridge: owner.comma_bridge.clone(),
+    group_bridge: owner.group_bridge.clone(),
+    session: session,
+    connect_id: connect_id,
+    want_ws: want_ws,
+    home_ws: home_ws,
+    is_slack: is_slack,
+    is_comma: is_comma,
+    is_group: is_group,
+    channel: channel,
+    reply_ts_opt: reply_ts_opt,
+    edit_ts_opt: edit_ts_opt,
+    existing_tid: existing_tid,
+    to: to,
+    text: text,
+    files: files_imm,
+    card_raw: card_raw,
+    kind: kind,
+    state: state,
+    why: why,
+    turn_id: turn_id,
+    identity: identity,
+    is_progress: kind == "",
+    args_str: base_codec::json_stringify(args),
+    signin,
+    rid: rid,
+    done: done,
+  }
+  if connect_pool.submit(Job::ConnectPost(job)) {
+    return Some(None)
+  }
+  Some(Some(text_result("connect outbound pool busy; retry shortly", true)))
+}
+
+fn run_connect_fetch_job(w : World, job : ConnectFetchJob) -> Unit {
+  let body = if host_runtime::cancelled(job.stop) {
+    text_result("station stopping", true)
+  } else {
+    let dl = if job.is_group {
+      group_download_inbound_files(w, job.group_bridge, job.data, job.session, job.to_thread, job.file_ids.to_array())
+    } else {
+      comma_download_inbound_files(w, job.comma_bridge, job.data, job.session, job.to_thread, job.file_ids.to_array())
+    }
+    match dl {
+      Ok(paths) => text_result("Fetched files:\n" + paths.join("\n"), false)
+      Err(e) => text_result(e, true)
+    }
+  }
+  let rpc = RpcResult::{
+    jsonrpc: "2.0",
+    id: match base_codec::json_parse(job.rid) { Ok(v) => v; Err(_) => base_codec::json_null() },
+    result: body,
+  }
+  let _ = job.done.send(reply(200, rpc.to_json()))
+}

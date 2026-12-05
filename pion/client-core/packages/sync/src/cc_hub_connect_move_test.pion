@@ -1,0 +1,178 @@
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+
+test "Hub Slack OAuth state identifies its workspace without changing Station callbacks" {
+  let hub = hub_test_json("{\"state\":\"ws/hub~A123~nonce\"}")
+  let station = hub_test_json("{\"state\":\"ws/st~A123~nonce\"}")
+  hub_must(hub_slack_workspace("slack.installed", hub) == "ws", "Hub OAuth is scoped to ws")
+  hub_must(hub_slack_workspace("slack.installed", station) == "", "Station OAuth keeps its existing path")
+  hub_must(hub_slack_workspace("slack.installed", hub_test_json("{\"state\":\"ws/hub~A123\"}")) == "", "missing nonce")
+}
+
+test "Station transfer imports threads before enabling Hub and rolls back on refusal" {
+  for reject in [false, true] {
+    let steps : Array[String] = []
+    let complete : Array[Bool] = []
+    let io = HubConnectIo::{
+      lang: "en",
+      hub: fn(method, fields, reply) {
+        let json = base_codec::json_obj(fields)
+        steps.push(method)
+        match method {
+          "connect.list" => reply(Ok(hub_test_json("{\"connects\":[]}")))
+          "connect.upsert" if j_bool(hub_field(json, "config"), "enabled") && reject =>
+          reply(Err(HubConnectFault::{ error: protocol::CoreError::{ code: "duplicate", message: "duplicate" }, refused: true }))
+          "connect.upsert" => reply(Ok(hub_test_json("{\"revision\":4}")))
+          "connect.admin" => {
+            hub_must(j_str(json, "action") == "importThreads", "provider thread import")
+            reply(Ok(base_codec::Json::Null))
+          }
+          "connect.route" => {
+            hub_must(j_str(json, "station") == "st1", "thread route")
+            reply(Ok(base_codec::Json::Null))
+          }
+          _ => reply(Ok(base_codec::Json::Null))
+        }
+      },
+      station: fn(id, phase, body, reply) {
+        hub_must(id == "local", "original Station connector")
+        steps.push(phase)
+        if phase == "prepare" {
+          reply(Ok(hub_test_json("{\"id\":\"shared\",\"token\":\"demo\",\"config\":{},\"feishuThreads\":{},\"threads\":[{\"channel\":\"channel\",\"threadTs\":\"ts\",\"station\":\"st1\"}]}")))
+        } else {
+          hub_must(j_str(body, "token") == "demo", "Station handoff token")
+          reply(Ok(base_codec::Json::Null))
+        }
+      },
+    }
+    hub_move_in(io, "local", fn(r : Result[base_codec::Json, HubConnectFault]) {
+      complete.push(match r { Ok(json) => j_str(json, "id") == "shared"; Err(_) => false })
+    })
+    let prefix = ["prepare", "connect.list", "connect.upsert", "connect.admin", "connect.route", "connect.upsert"]
+    if reject { prefix.push("abort"); prefix.push("connect.delete") }
+    else { prefix.push("finish") }
+    hub_must(steps == prefix && complete == [!reject], "transfer and rollback sequence")
+  }
+}
+
+test "Hub transfer waits for lease release before exporting and deleting" {
+  let rt = effect::Runtime::new()
+  let steps : Array[String] = []
+  let completed : Array[String] = []
+  let mut reads = 0
+  let io = HubConnectIo::{
+    lang: "en",
+    hub: fn(method, fields, reply) {
+      steps.push(method)
+      match method {
+        "connect.list" => {
+          reads += 1
+          let row = base_codec::json_obj([
+            ("connectId", base_codec::json_str("shared")), ("revision", base_codec::json_int(if reads == 1 { 4 } else { 5 })),
+            ("enabled", base_codec::json_bool(reads == 1)), ("leaseHeld", base_codec::json_bool(reads < 3)),
+          ])
+          reply(Ok(base_codec::json_obj([("connects", base_codec::json_arr([row]))])))
+        }
+        "connect.upsert" => reply(Ok(hub_test_json("{\"revision\":5}")))
+        "connect.admin" => reply(Ok(hub_test_json("{\"result\":{\"connectId\":\"shared\",\"revision\":5,\"config\":{},\"feishuThreads\":{}}}")))
+        "connect.delete" => {
+          let args = base_codec::json_obj(fields)
+          hub_must(j_int64(args, "expectedRev") == 5L, "delete uses exported revision")
+          hub_must(j_bool(args, "cleanup"), "delete clears Hub thread routes")
+          reply(Ok(base_codec::Json::Null))
+        }
+        _ => panic("unexpected Hub call")
+      }
+    },
+    station: fn(id, phase, body, reply) {
+      steps.push(phase)
+      hub_must(id == "shared" && hub_field(body, "feishuThreads") is base_codec::Json::Obj(_), "Station imports provider threads")
+      reply(Ok(hub_test_json("{\"id\":\"local\"}")))
+    },
+  }
+  let _ = rt.fork(fn(end : (effect::Exit[Unit]) -> Unit) {
+    hub_move_out(io, "shared", 4L, fn(r : Result[base_codec::Json, HubConnectFault]) {
+      match r { Ok(value) => completed.push(j_str(value, "id")); Err(_) => panic("transfer failed") }
+      end(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  hub_must(steps == ["connect.list", "connect.upsert", "connect.list"], "lease is still held")
+  rt.advance(250)
+  hub_must(steps == ["connect.list", "connect.upsert", "connect.list", "connect.list", "connect.admin", "import", "connect.delete"], "lease cleared before import")
+  hub_must(completed == ["local"], "local connector is returned")
+}
+
+test "Hub edits preserve settings omitted by the caller" {
+  let config = hub_test_json("{\"settings\":{\"botName\":\"Renamed\"},\"mode\":\"single-session\"}")
+  let cases = [
+    ("{\"settings\":{\"domain\":\"lark\",\"threads\":true,\"directThreads\":false,\"botName\":\"Original\"}}",
+      "{\"settings\":{\"domain\":\"lark\",\"threads\":true,\"directThreads\":false,\"botName\":\"Renamed\"},\"mode\":\"single-session\"}"),
+    ("{\"settings\":{\"team\":{\"id\":\"T123\",\"name\":\"Example\"},\"botImage\":\"https://example.com/bot.png\",\"botName\":\"Original\"}}",
+      "{\"settings\":{\"team\":{\"id\":\"T123\",\"name\":\"Example\"},\"botImage\":\"https://example.com/bot.png\",\"botName\":\"Renamed\"},\"mode\":\"single-session\"}"),
+  ]
+  for item in cases {
+    let previous = hub_test_json(item.0)
+    let patch = hub_connect_settings_patch(config, previous)
+    hub_must(base_codec::json_eq(patch, hub_test_json(item.1)), "other setting fields survive the name change")
+    hub_must(j_str(hub_field(previous, "settings"), "botName") == "Original", "cached settings stay unchanged")
+  }
+}
+
+test "Hub member summaries fit the connector shape" {
+  let row = hub_test_json("{\"connectId\":\"shared\",\"kind\":\"lark\",\"state\":\"connected\",\"leaseHeld\":true}")
+  let shown = present::as_shaped("Connect", hub_connect_shown(row, "en"))
+  hub_must(j_str(shown, "id") == "shared" && j_str(shown, "presence") == "online", "connector remains in the list")
+  hub_must(j_str(shown, "name") == "Lark" && j_str(shown, "placeText") == "Lark" && j_str(shown, "runtimeText") == "", "only show known configuration")
+  hub_must(j_str(hub_field(shown, "feishu"), "appSecret") == "", "the view never needs credentials")
+}
+
+test "Hub delete waits for a running connector to stop and uses its new revision" {
+  for removed_while_waiting in [false, true] {
+    let rt = effect::Runtime::new()
+    let revisions : Array[Int64] = []
+    let completed : Array[Bool] = []
+    let mut listed = 0
+    let io = HubConnectIo::{
+      lang: "en",
+      hub: fn(method, fields, reply) {
+        match method {
+          "connect.delete" => {
+            let args = base_codec::json_obj(fields)
+            revisions.push(j_int64(args, "expectedRev"))
+            hub_must(j_bool(args, "cleanup"), "delete clears thread routes")
+            if revisions.length() == 1 {
+              reply(Err(HubConnectFault::{ error: protocol::CoreError::{ code: "unavailable", message: "connector is stopping" }, refused: true }))
+            } else {
+              reply(Ok(base_codec::Json::Null))
+            }
+          }
+          "connect.list" => {
+            listed += 1
+            let row = base_codec::json_obj([
+              ("connectId", base_codec::json_str("shared")), ("revision", base_codec::json_int(8)),
+              ("enabled", base_codec::json_bool(false)), ("leaseHeld", base_codec::json_bool(listed == 1)),
+            ])
+            let rows = if removed_while_waiting && listed > 1 { [] } else { [row] }
+            reply(Ok(base_codec::json_obj([("connects", base_codec::json_arr(rows))])))
+          }
+          _ => panic("unexpected Hub call")
+        }
+      },
+      station: fn(_, _, _, _) { panic("no Station call expected") },
+    }
+    let _ = rt.fork(fn(end : (effect::Exit[Unit]) -> Unit) {
+      hub_delete(io, "shared", 5L, fn(r : Result[base_codec::Json, HubConnectFault]) {
+        completed.push(r is Ok(_))
+        end(effect::Exit::Succeeded(()))
+      })
+    })
+    let _ = rt.run_ready()
+    hub_must(revisions == [5L], "no delete retry until the lease releases")
+    rt.advance(250)
+    hub_must(revisions == (if removed_while_waiting { [5L] } else { [5L, 8L] }), "only delete a row still present using its new revision")
+    hub_must(completed == [true], "deleting an already removed connector succeeds")
+  }
+}

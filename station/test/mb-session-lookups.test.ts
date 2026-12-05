@@ -1,4 +1,4 @@
-// The MoonBit session backfill makes and fills the sessions' directory lookup (`installSessionDirectories`,
+// The reader's session backfill makes and fills the sessions' directory lookup (`installSessionDirectories`,
 // `sessionDirectoriesStep`) and the chat shares' deadlines (`installChatShareIndex`, `chatShareIndexStep`) as the
 // TypeScript does: the same schema, answers and rows, batch by batch, with sessions and shares written meanwhile,
 // shares JavaScript would not read exactly kept uncertain as it keeps them.
@@ -7,12 +7,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { chatShareIndexStep, installChatShareIndex } from "./reference/backfill/chat-share-index.ts";
 import { installSessionDirectories, sessionDirectoriesStep } from "./reference/backfill/session-directory.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const HOUR = 3_600_000;
 
 /// Shares as stores keep them, plain and not: no `used`, `used` as a fraction or past 2^53, not JSON, not a list,
@@ -82,8 +82,8 @@ const kinds = [
 ] as const;
 
 for (const [kind, step, prefixes] of kinds) {
-  test(`the MoonBit session backfill makes and fills the ${kind} lookup as the TypeScript does`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's session backfill makes and fills the ${kind} lookup as the TypeScript does`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(), mb = old();
     const builder = new MbProcess(binary!, ["--builder", "session-backfill", "--db", mb.path]);
     try {

@@ -1,0 +1,243 @@
+import "base_codec"
+import "sql_db"
+import "station_common"
+import "station_drivers"
+import "station_jobs"
+
+// What a CMFT v2 `cmft.dispatch` session runs on (comma/cmft.ts): the connect's bind (a Worker's own `workerBind`), what
+// Cue's frame says over it (`resolveCmftConnectTarget`), the account of this station's that runs it
+// (`pickRuntimeAndProfile`, `inferRuntimeForModel`) and the reasoning level it may take (`resolveAllowedEffort`); the
+// target's fingerprint kept in the session's `meta_json` so a session converges only when its target changed.
+
+let CMFT_EFFORTS : Array[String] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+let CMFT_APPLIED_TARGET_SIG_KEY : String = "_applied_target_sig"
+
+struct CmftBind {
+  runtime : String
+  model : Option[String]
+  effort : String
+  // (sorted, each once: one pool in another order is the same target)
+  profiles : Option[Array[String]]
+}
+
+struct CmftTarget {
+  runtime : String
+  model : Option[String]
+  effort : String
+  profiles : Option[Array[String]]
+  from_bind : Bool
+}
+
+struct CmftPick {
+  runtime : String
+  profile : String
+  model : Option[String]
+  pinned : Bool
+  profiles : Option[Array[String]]
+}
+
+fn cmft_normalize_effort(raw : String) -> Option[String] {
+  let t = station_common::ascii_lower(raw.trim())
+  if CMFT_EFFORTS.contains(t) { Some(t) } else { None }
+}
+
+/// `isCmftWorker`: as `metadata.role` says, else by the thread key (`cmft:worker:…`).
+fn cmft_is_worker(metadata : base_codec::Json, thread_key : String) -> Bool {
+  let role = station_common::ascii_lower(field(metadata, "role").trim())
+  if role != "" { role == "worker" } else { thread_key.starts_with("cmft:worker:") }
+}
+
+/// `connectBindFor`: a Worker's `workerBind` where it has one, else the connect's `bind`.
+fn cmft_connect_bind(cfg : base_codec::Json, connect_id : String, worker : Bool) -> Option[CmftBind] {
+  for c in values(prop(cfg, "connects")) {
+    if field(c, "id") != connect_id { continue }
+    let bind = match (worker, prop(c, "workerBind")) { (true, Obj(fs)) => base_codec::json_obj(fs); _ => prop(c, "bind") }
+    if !(bind is Obj(_)) { return None }
+    let listed : Array[String] = []
+    for p in string_items(prop(bind, "profiles")) { if !listed.contains(p) { listed.push(p) } }
+    station_jobs::sort_strings_asc(listed)
+    let profiles = if listed.length() > 0 { Some(listed) } else if field(bind, "profile") != "" { Some([field(bind, "profile")]) } else { None }
+    return Some(CmftBind::{ runtime: field(bind, "runtime"), model: optional(field(bind, "model")), effort: field(bind, "effort"), profiles })
+  }
+  None
+}
+
+/// `resolveCmftConnectTarget`: Cue's runtime, model and effort over the connect's bind, never carrying the bind's model,
+/// effort or accounts to another runtime or model.
+fn cmft_resolve_target(runtime : String, model : String, effort : String, bind : Option[CmftBind], infer : (String, String) -> String) -> CmftTarget {
+  let (mr, mm, me) = (runtime.trim(), model.trim(), effort.trim())
+  let b = match bind {
+    None => {
+      let inferred = if mr == "" && mm != "" { infer(mm, "") } else { mr }
+      return CmftTarget::{ runtime: inferred, model: optional(mm), effort: me, profiles: None, from_bind: false }
+    }
+    Some(b) => b
+  }
+  let br = b.runtime.trim()
+  if mr == "" && mm == "" { return CmftTarget::{ runtime: br, model: b.model, effort: if me != "" { me } else { b.effort }, profiles: b.profiles, from_bind: true } }
+  if mr != "" && mr != br { return CmftTarget::{ runtime: mr, model: optional(mm), effort: me, profiles: None, from_bind: true } }
+  if mr != "" {
+    if mm != "" {
+      let same = b.model == Some(mm)
+      return CmftTarget::{ runtime: mr, model: Some(mm), effort: if me != "" { me } else if same { b.effort } else { "" }, profiles: if same { b.profiles } else { None }, from_bind: true }
+    }
+    return CmftTarget::{ runtime: mr, model: b.model, effort: if me != "" { me } else { b.effort }, profiles: b.profiles, from_bind: true }
+  }
+  let inferred = infer(mm, br)
+  let same = inferred == br && b.model == Some(mm)
+  CmftTarget::{ runtime: inferred, model: Some(mm), effort: if me != "" { me } else if same { b.effort } else { "" }, profiles: if same { b.profiles } else { None }, from_bind: true }
+}
+
+fn strs_json(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(base_codec::json_str(x)) }
+  base_codec::json_arr(out)
+}
+
+/// `cmftTargetSignature`: `[runtime, model, effort, accounts]`, as Node writes it (a hand-over keeps it).
+fn cmft_target_signature(t : CmftTarget) -> String {
+  base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_str(t.runtime), base_codec::json_str(t.model.unwrap_or("")), base_codec::json_str(t.effort),
+    strs_json(t.profiles.unwrap_or([])),
+  ]))
+}
+
+/// `matchesCmftTarget`: the session landed on the target's runtime, model and effort where it names them, on one of
+/// its accounts where it binds any.
+fn cmft_matches_target(row : Map[String, base_codec::Json], t : CmftTarget) -> Bool {
+  let effort = cmft_normalize_effort(t.effort)
+  (t.runtime == "" || text_column(row, "runtime") == t.runtime) &&
+  (t.model.is_none() || optional(text_column(row, "model")) == t.model) &&
+  (effort.is_none() || optional(text_column(row, "effort")) == effort) &&
+  (match t.profiles { Some(ps) if ps.length() > 0 => ps.contains(text_column(row, "profile")); _ => true })
+}
+
+fn cmft_read_target_sig(meta_json : String) -> Option[String] {
+  match base_codec::json_parse(meta_json) { Ok(j) => match prop(j, CMFT_APPLIED_TARGET_SIG_KEY) { Str(s) => Some(s); _ => None }; Err(_) => None }
+}
+
+/// `mergeSessionMetaJson`: what Cue said of the session now over what it said before (empty values left out), and the
+/// target applied where one is given.
+fn cmft_merge_meta(prev_json : String, incoming : base_codec::Json, applied : Option[String]) -> String {
+  let merged : Array[(String, base_codec::Json)] = match base_codec::json_parse(prev_json) { Ok(Obj(fs)) => fs; _ => [] }
+  match incoming {
+    Obj(fs) => { for it__ in fs { let (k, v) = it__;
+      if k == CMFT_APPLIED_TARGET_SIG_KEY || v is Null || v is Str("") { continue }
+      base_codec::json_obj_set(merged, k, v)
+    } }
+    _ => ()
+  }
+  match applied { Some(sig) => base_codec::json_obj_set(merged, CMFT_APPLIED_TARGET_SIG_KEY, base_codec::json_str(sig)); None => () }
+  base_codec::json_stringify(base_codec::json_obj(merged))
+}
+
+/// `resolveChannelInstructions`: Cue's instructions replace those kept when they are said and their revision (a digest,
+/// not ordered) or, at revision 0, their words changed.
+fn cmft_instructions(prev : Option[(Int64, String)], rev : Int64, instr : String) -> (Int64, String, Bool) {
+  let has = instr.trim() != ""
+  match prev {
+    None => (rev, instr, has)
+    Some((prev_rev, prev_instr)) => if has && (rev != prev_rev || (rev == 0L && instr != prev_instr)) { (rev, instr, true) } else { (prev_rev, prev_instr, false) }
+  }
+}
+
+// ── the accounts of this station a dispatch's session may run on ──
+
+struct CmftAccount {
+  id : String
+  runtimes : Array[String]
+}
+
+/// The enabled accounts of config.json that chats of `ws` may run on (`p.enabled !== false && allowedIn`), in order.
+fn cmft_accounts(w : World, data : String, cfg : base_codec::Json, ws : Option[String], home : Option[String]) -> Array[CmftAccount] {
+  let out : Array[CmftAccount] = []
+  for raw in values(prop(cfg, "profiles")) {
+    let id = field(raw, "id")
+    if id == "" || prop(raw, "enabled") is Bool(false) || !profile_serves_ws(raw, ws, home) || !borrowed_serves(w, data, id, ws, home) { continue }
+    let runtimes = string_items(prop(raw, "runtimes"))
+    if runtimes.length() == 0 && field(raw, "runtime") != "" { runtimes.push(field(raw, "runtime")) }
+    out.push(CmftAccount::{ id, runtimes })
+  }
+  out
+}
+
+/// `serves`: account `id` runs `model` (none: any) on `runtime`.
+fn cmft_serves(cfg : base_codec::Json, data : String, a : CmftAccount, runtime : String, model : Option[String]) -> Bool {
+  if !a.runtimes.contains(runtime) { return false }
+  match parse_profile_config(cfg, data, a.id, runtime) { Ok(p) => station_drivers::profile_serves_model(p, model); Err(_) => false }
+}
+
+/// `inferRuntimeForModel`: `preferred` where an account runs `model` on it, else the first runtime of the first account
+/// that runs it, else `preferred`.
+fn cmft_infer_runtime(cfg : base_codec::Json, data : String, accounts : Array[CmftAccount], model : String, preferred : String) -> String {
+  if station_drivers::runtime_kind_from_str(preferred).is_some() {
+    for a in accounts { if cmft_serves(cfg, data, a, preferred, Some(model)) { return preferred } }
+  }
+  for a in accounts {
+    if a.runtimes.length() == 0 { continue }
+    let first = a.runtimes[0]
+    match parse_profile_config(cfg, data, a.id, first) { Ok(p) if station_drivers::profile_serves_model(p, Some(model)) => return first; _ => () }
+  }
+  preferred
+}
+
+/// `pickRuntimeAndProfile`: the target's runtime on an account that runs its model, else one that runs the runtime
+/// (its model dropped), else the first account's first runtime; among the accounts it binds where it binds any.
+fn cmft_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, ws : Option[String], accounts : Array[CmftAccount], runtime : String, model : Option[String], bound : Option[Array[String]]) -> Result[CmftPick, String] {
+  let bound_ids = bound.unwrap_or([])
+  let pick_from = fn(rt : String, pool : Array[CmftAccount], m : Option[String]) -> CmftPick {
+    let fits : Array[String] = []
+    for a in pool { if bound_ids.contains(a.id) { fits.push(a.id) } }
+    let listed = if fits.length() > 0 { fits } else { let all : Array[String] = []; for a in pool { all.push(a.id) }; all }
+    let id = if fits.length() == 1 { fits[0] } else {
+      match select_profile(w, db, owner, rt, m, ws, listed, [], false) { Ok(p) => p.id; Err(_) => listed[0] }
+    }
+    let kept = if bound_ids.length() > 0 { Some(bound_ids) } else { None }
+    CmftPick::{ runtime: rt, profile: id, model: m, pinned: bound_ids.length() == 1 && bound_ids[0] == id, profiles: kept }
+  }
+  if station_drivers::runtime_kind_from_str(runtime).is_some() {
+    let fits_model : Array[CmftAccount] = []
+    let fits_rt : Array[CmftAccount] = []
+    for a in accounts {
+      if cmft_serves(cfg, owner.data, a, runtime, model) { fits_model.push(a) }
+      if a.runtimes.contains(runtime) { fits_rt.push(a) }
+    }
+    if fits_model.length() > 0 { return Ok(pick_from(runtime, fits_model, model)) }
+    if fits_rt.length() > 0 { return Ok(pick_from(runtime, fits_rt, None)) }
+  }
+  for a in accounts {
+    if a.runtimes.length() == 0 { continue }
+    let rt = a.runtimes[0]
+    let fits : Array[CmftAccount] = []
+    for c in accounts { if c.runtimes.contains(rt) { fits.push(c) } }
+    return Ok(pick_from(rt, fits, None))
+  }
+  Err("no enabled agent profile is available in this workspace for cmft.dispatch")
+}
+
+/// pool.ts `fallbackEfforts`: a runtime's usual reasoning levels.
+fn cmft_fallback_efforts(runtime : String) -> Array[String] {
+  match runtime {
+    "codex" => ["minimal", "low", "medium", "high", "xhigh"]
+    "dsh" => ["low", "medium", "high", "max"]
+    "grok" => ["low", "medium", "high", "xhigh"]
+    "cursor" | "hermes" | "agy" | "kiro" => []
+    _ => ["low", "medium", "high", "xhigh", "max"]
+  }
+}
+
+/// `resolveAllowedEffort`: the level asked, normalized, where the account it runs on offers it for the model (the
+/// levels its check reported, `modelEfforts`, else the runtime's usual ones; none known: any).
+fn cmft_allowed_effort(db : sql_db::Db, runtime : String, model : Option[String], raw : String, profile : String) -> Option[String] {
+  let level = cmft_normalize_effort(raw)?
+  if station_drivers::runtime_kind_from_str(runtime).is_none() { return None }
+  let reported = match db.first("SELECT check_json FROM profile_status WHERE profile=?1", [base_codec::json_str(profile)]) {
+    Ok(Some(r)) => match (base_codec::json_parse(text_column(r, "check_json")), model) {
+      (Ok(check), Some(m)) => match prop(prop(prop(check, "modelEfforts"), runtime), m) { Arr(xs) => Some(string_items(base_codec::json_arr(xs))); _ => None }
+      _ => None
+    }
+    _ => None
+  }
+  let allowed = reported.unwrap_or(cmft_fallback_efforts(runtime))
+  if allowed.length() > 0 && !allowed.contains(level) { None } else { Some(level) }
+}

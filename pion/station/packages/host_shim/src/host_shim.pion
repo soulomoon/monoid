@@ -7,6 +7,8 @@ extern "C" fn sth_start(shell_dir : Ptr, start_stdin : Int) -> Int
 extern "C" fn sth_stop() -> Unit
 extern "C" fn sth_shell_active() -> Int
 extern "C" fn sth_wait(ms : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_wait_side(ms : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_set_side_range(lo : Int64, hi : Int64) -> Unit
 extern "C" fn sth_write_stdout(data : Ptr, len : Int64) -> Int
 extern "C" fn sth_write_stderr(data : Ptr, len : Int64) -> Int
 extern "C" fn sth_shell_call(
@@ -20,6 +22,7 @@ extern "C" fn sth_shell_call(
 ) -> Unit
 extern "C" fn sth_shell_sync(op : Ptr, json : Ptr, json_len : Int64, out_len : Ptr) -> Ptr
 extern "C" fn sth_read_file_slice(path : Ptr, from : Int64, length : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_sha256_hex(data : Ptr, len : Int64, out_hex : Ptr) -> Unit
 extern "C" fn sth_args(out_len : Ptr) -> Ptr
 extern "C" fn sth_pid() -> Int
 extern "C" fn sth_exit(code : Int) -> Unit
@@ -29,6 +32,8 @@ extern "C" fn sth_rss_bytes() -> Int64
 extern "C" fn sth_open_fd_count() -> Int
 extern "C" fn sth_open_thread_count() -> Int
 extern "C" fn sth_build_info(out_len : Ptr) -> Ptr
+extern "C" fn sth_disable_thp() -> Unit
+extern "C" fn sth_malloc_trim() -> Unit
 extern "C" fn sth_free(ptr : Ptr) -> Unit
 
 pub struct ShellDone {
@@ -45,12 +50,9 @@ pub enum HostEvent {
   Sys(Int64, Bytes)
 }
 
+// Raw bytes as a string (no UTF-8 validation), one runtime copy.
 fn bytes_to_str(b : Bytes) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<b.length() {
-    sb.write_byte(b[i])
-  }
-  sb.to_string()
+  b.to_string()
 }
 
 fn slice_bytes(b : Bytes, start : Int, len : Int) -> Bytes {
@@ -58,12 +60,7 @@ fn slice_bytes(b : Bytes, start : Int, len : Int) -> Bytes {
     return Bytes::new(0)
   }
   let end = if start + len > b.length() { b.length() } else { start + len }
-  let actual = end - start
-  let out = Bytes::new(actual)
-  for i in 0..<actual {
-    out[i] = b[start + i]
-  }
-  out
+  b.slice(start, end)
 }
 
 fn read_u64_le(b : Bytes, off : Int) -> Int64 {
@@ -164,6 +161,30 @@ pub fn wait(ms : Int64) -> Option[HostEvent] {
   decode_event(frame)
 }
 
+// The side lane's next event (`set_side_range`), waiting `ms` at most (-1: until one comes or the shell stops).
+pub fn wait_side(ms : Int64) -> Option[HostEvent] {
+  let out_len = ptr_alloc(8.to_int64())
+  ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+  let p = sth_wait_side(ms, out_len)
+  let n = ptr_read_i64(out_len, 0.to_int64())
+  sth_free(out_len)
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      sth_free(p)
+    }
+    return None
+  }
+  let frame = bytes_from_ptr(p, n.to_int())
+  sth_free(p)
+  decode_event(frame)
+}
+
+// Shell completions whose id is in [lo, hi] go to a lane of their own, taken by `wait_side` on a thread of its own,
+// never by `wait`; lo > hi closes it, what it held handed to `wait` in order.
+pub fn set_side_range(lo : Int64, hi : Int64) -> Unit {
+  sth_set_side_range(lo, hi)
+}
+
 pub fn write_stdout(data : Bytes) -> Bool {
   if data.length() == 0 {
     return true
@@ -190,7 +211,7 @@ pub fn write_stderr_line(line : String) -> Bool {
   write_stderr((line + "\n").to_bytes())
 }
 
-fn escape_line_separators(s : String) -> String {
+pub fn escape_line_separators(s : String) -> String {
   let raw = s.to_bytes()
   let n = raw.length()
   let mut found = false
@@ -227,6 +248,252 @@ fn escape_line_separators(s : String) -> String {
     j = j + 1
   }
   sb.to_string()
+}
+
+fn write_fffd(sb : StringBuilder) -> Unit {
+  sb.write_byte(0xEF as Byte)
+  sb.write_byte(0xBF as Byte)
+  sb.write_byte(0xBD as Byte)
+}
+
+pub fn is_utf8_cont(b : Int) -> Bool {
+  (b & 0xC0) == 0x80
+}
+
+/// First byte offset where `buf` contains invalid UTF-8, or `-1` if `buf` is entirely valid UTF-8.
+pub fn first_invalid_utf8_offset(buf : Bytes) -> Int {
+  let end = buf.length()
+  let mut i = 0
+  while i < end {
+    let b0 = buf[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= end || !is_utf8_cont(buf[i + 1].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= end {
+        return i
+      }
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let lo1 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+      let hi1 = if b0 == 0xED { 0x9F } else { 0xBF }
+      if b1 < lo1 || b1 > hi1 || !is_utf8_cont(buf[i + 2].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= end {
+        return i
+      }
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let lo1 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+      let hi1 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+      if b1 < lo1 ||
+      b1 > hi1 ||
+      !is_utf8_cont(buf[i + 2].to_int() & 0xFF) ||
+      !is_utf8_cont(buf[i + 3].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 4
+    } else {
+      return i
+    }
+  }
+  -1
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over `b[start..end]`
+/// (maximal subpart of ill-formed subsequence -> U+FFFD).
+pub fn decode_utf8_lossy_range(b : Bytes, start : Int, end : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = start
+  while i < end {
+    let b0 = b[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      sb.write_byte(b0 as Byte)
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if is_utf8_cont(b1) {
+          sb.write_byte(b0 as Byte)
+          sb.write_byte(b1 as Byte)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      let lo1 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+      let hi1 = if b0 == 0xED { 0x9F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if is_utf8_cont(b2) {
+              sb.write_byte(b0 as Byte)
+              sb.write_byte(b1 as Byte)
+              sb.write_byte(b2 as Byte)
+              i = i + 3
+              continue
+            }
+          }
+          write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      let lo1 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+      let hi1 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if is_utf8_cont(b2) {
+              if i + 3 < end {
+                let b3 = b[i + 3].to_int() & 0xFF
+                if is_utf8_cont(b3) {
+                  sb.write_byte(b0 as Byte)
+                  sb.write_byte(b1 as Byte)
+                  sb.write_byte(b2 as Byte)
+                  sb.write_byte(b3 as Byte)
+                  i = i + 4
+                  continue
+                }
+              }
+              write_fffd(sb)
+              i = i + 3
+              continue
+            }
+          }
+          write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else {
+      write_fffd(sb)
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over `Bytes`, with zero-copy fast path for valid UTF-8.
+pub fn decode_utf8_lossy_bytes(buf : Bytes) -> String {
+  let bad = first_invalid_utf8_offset(buf)
+  if bad < 0 {
+    return buf.to_string()
+  }
+  let sb = StringBuilder::new()
+  for k in 0..<bad {
+    sb.write_byte(buf[k])
+  }
+  sb.write_string(decode_utf8_lossy_range(buf, bad, buf.length()))
+  sb.to_string()
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over a byte array.
+pub fn decode_utf8_lossy_arr(buf : Array[Byte]) -> String {
+  let raw = Bytes::new(buf.length())
+  for i in 0..<buf.length() {
+    raw[i] = buf[i]
+  }
+  decode_utf8_lossy_bytes(raw)
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+fn parse_hex4_at(s : String, pos : Int) -> Option[Int] {
+  if pos + 4 > s.length() {
+    return None
+  }
+  let mut v = 0
+  for k in 0..<4 {
+    let d = hex_val(s.code_unit_at(pos + k))
+    if d < 0 {
+      return None
+    }
+    v = (v << 4) | d
+  }
+  Some(v)
+}
+
+/// Whether a JSON text contains any lone UTF-16 surrogate `\uD800`..`\uDFFF` escape inside strings.
+pub fn has_lone_surrogate(line : String) -> Bool {
+  let n = line.length()
+  let mut i = 0
+  let mut in_str = false
+  while i < n {
+    let c = line.code_unit_at(i)
+    if !in_str {
+      if c == 34 {
+        in_str = true
+      }
+      i = i + 1
+    } else if c == 34 {
+      in_str = false
+      i = i + 1
+    } else if c == 92 {
+      if i + 1 >= n {
+        return false
+      }
+      let esc = line.code_unit_at(i + 1)
+      if esc == 117 {
+        match parse_hex4_at(line, i + 2) {
+          None => i = i + 2
+          Some(u) => {
+            if u >= 0xD800 && u <= 0xDBFF {
+              if i + 12 <= n && line.code_unit_at(i + 6) == 92 && line.code_unit_at(i + 7) == 117 {
+                match parse_hex4_at(line, i + 8) {
+                  Some(lo) => {
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                      i = i + 12
+                    } else {
+                      return true
+                    }
+                  }
+                  None => return true
+                }
+              } else {
+                return true
+              }
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+              return true
+            } else {
+              i = i + 6
+            }
+          }
+        }
+      } else {
+        i = i + 2
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  false
 }
 
 /// Format a `mb-reader` framed JSON header line with `bytes` last and U+2028/U+2029 escaped
@@ -350,6 +617,16 @@ pub fn read_file_slice(path : String, from : Int64, length : Option[Int64]) -> F
   }
   sth_free(p)
   FileSlice::Ok(out)
+}
+
+/// SHA-256 of `b` as lowercase hex, computed natively (`sth_sha256_hex`).
+pub fn sha256_hex(b : Bytes) -> String {
+  let out = ptr_alloc(65.to_int64())
+  sth_sha256_hex(bytes_data_ptr(b), b.length().to_int64(), out)
+  let _ = b.length()
+  let hex = bytes_from_ptr(out, 64).to_string()
+  sth_free(out)
+  hex
 }
 
 pub fn args() -> Array[String] {
@@ -492,6 +769,16 @@ pub fn LineReader::push(self : LineReader, chunk : Bytes) -> Array[LineItem] {
   items
 }
 
+/// Disable Transparent Huge Pages for this process on Linux (`PR_SET_THP_DISABLE`).
+/// Inherited across fork/exec: call only from leaf processes that never spawn user children (e.g. mesh front).
+pub fn disable_thp() -> Unit {
+  sth_disable_thp()
+}
+
+pub fn malloc_trim() -> Unit {
+  sth_malloc_trim()
+}
+
 pub fn LineReader::flush(self : LineReader) -> Option[LineItem] {
   if self.overflowed {
     self.carry = []
@@ -511,4 +798,61 @@ pub fn LineReader::flush(self : LineReader) -> Option[LineItem] {
   }
   self.carry = []
   Some(LineItem::Line(sb.to_string()))
+}
+
+pub fn slice_bytes_range(b : Bytes, start : Int, end : Int) -> Bytes {
+  let n = b.length()
+  let s0 = if start < 0 { 0 } else if start > n { n } else { start }
+  let e0 = if end < s0 { s0 } else if end > n { n } else { end }
+  slice_bytes(b, s0, e0 - s0)
+}
+
+pub fn abs_double(d : Double) -> Double {
+  if d < 0.0 { -d } else { d }
+}
+
+pub fn opt_str_eq(a : Option[String], b : Option[String]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => x == y
+    (None, None) => true
+    _ => false
+  }
+}
+
+pub fn slice_bytes_str(b : Bytes, start : Int, end : Int) -> String {
+  let n = b.length()
+  let s0 = if start < 0 { 0 } else if start > n { n } else { start }
+  let e0 = if end < s0 { s0 } else if end > n { n } else { end }
+  if s0 >= e0 {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in s0..<e0 {
+    sb.write_byte(b[i])
+  }
+  sb.to_string()
+}
+
+pub fn str_slice_bytes(s : String, start : Int, end : Int) -> String {
+  slice_bytes_str(s.to_bytes(), start, end)
+}
+
+pub fn join_strings(parts : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+pub fn str_arr_contains(arr : Array[String], target : String) -> Bool {
+  for i in 0..<arr.length() {
+    if arr[i] == target {
+      return true
+    }
+  }
+  false
 }

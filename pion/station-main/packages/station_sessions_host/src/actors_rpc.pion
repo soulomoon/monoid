@@ -1,0 +1,929 @@
+// `ActorsHost` inbound frame dispatch, RPC routing, worker exit teardown, and batch router.
+
+import "base_codec"
+import "builders_core"
+import "js_json"
+import "station_common"
+
+pub fn ActorsHost::on_transport_frame(self : ActorsHost, frame : SaidFrame) -> Unit {
+  match base_codec::json_get(frame.head, "ready") {
+    Some(base_codec::Json::Bool(true)) => {
+      self.ready = true
+      return
+    }
+    _ => ()
+  }
+  match base_codec::json_get(frame.head, "active") {
+    Some(_) => self.handle_actors_frame(frame.head)
+    None => {
+      match self.on_agent_frame {
+        Some(cb) => cb(frame)
+        None => ()
+      }
+    }
+  }
+}
+
+fn ActorsHost::clock_for_timer_target(self : ActorsHost, on_key : Option[String]) -> Int64 {
+  match on_key {
+    Some(k) => {
+      match self.active_by_key.get(k) {
+        Some(oid) => {
+          match self.targets.get(oid) {
+            Some(TargetKind::Shell(sh)) => {
+              match sh.clock_now {
+                Some(clk) => return clk()
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  self.now()
+}
+
+fn ActorsHost::handle_actors_frame(self : ActorsHost, said : base_codec::Json) -> Unit {
+  match station_common::json_int_field(said, "seen") {
+    Some(s) => self.seen = s
+    None => ()
+  }
+  match station_common::json_int_field(said, "active") {
+    Some(a) => self.active = a
+    None => ()
+  }
+  match base_codec::json_get(said, "quiet") {
+    Some(base_codec::Json::Bool(true)) => {
+      self.quiet_count = self.quiet_count + 1
+      return
+    }
+    _ => ()
+  }
+  match base_codec::json_get(said, "changes") {
+    Some(base_codec::Json::Arr(changes)) => {
+      match self.on_changes {
+        Some(cb) => cb(changes)
+        None => ()
+      }
+      return
+    }
+    _ => ()
+  }
+  match station_common::json_int_field(said, "after") {
+    Some(tid) => {
+      let ms = station_common::json_int64_field(said, "ms").unwrap_or(0.to_int64())
+      let on_key = station_common::json_str_field(said, "on")
+      let base_now = self.clock_for_timer_target(on_key)
+      self.timers.set(tid, PendingTimer::{
+        id: tid,
+        fire_at_ms: base_now + ms,
+        on_key: on_key,
+      })
+      return
+    }
+    None => ()
+  }
+  match station_common::json_int_field(said, "cancel") {
+    Some(tid) => {
+      let _ = self.timers.remove(tid)
+      return
+    }
+    None => ()
+  }
+  match station_common::json_str_field(said, "tell") {
+    Some(tell_name) => {
+      if tell_name == "store.deliverySettled" {
+        match base_codec::json_get(said, "args") {
+          Some(base_codec::Json::Arr(args)) => {
+            if args.length() >= 1 {
+              match args[0] {
+                base_codec::Json::Num(n, _) => {
+                  self.clear_provisional_delivery(n.to_int())
+                  return
+                }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  match station_common::json_int_field(said, "returned") {
+    Some(cid) => {
+      match self.pending_calls.get(cid) {
+        Some(call) => {
+          let _ = self.pending_calls.remove(cid)
+          match call.owner_id {
+            Some(oid) => {
+              self.dec_pending_call(oid)
+              self.maybe_prune_retired(oid)
+            }
+            None => ()
+          }
+          match call.state_write_token {
+            Some(tok) => self.cleanup_state_write_on_return(tok)
+            None => ()
+          }
+          match station_common::json_str_field(said, "error") {
+            Some(err_msg) => {
+              // Recover lossless structured error via `cause.id` if present (`mb-actor.ts:415-417`).
+              self.last_recovered_error = None
+              match base_codec::json_get(said, "cause") {
+                Some(cause_obj) => {
+                  match station_common::json_int_field(cause_obj, "id") {
+                    Some(eid) => {
+                      match self.error_registry.get(eid) {
+                        Some(orig) => {
+                          let _ = self.error_registry.remove(eid)
+                          remove_int_first(self.error_order, eid)
+                          self.last_recovered_error = Some(orig)
+                        }
+                        None => ()
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                None => ()
+              }
+              (call.on_done)(Err(err_msg))
+            }
+            None => {
+              let result_v = (base_codec::json_get(said, "value")).unwrap_or(base_codec::json_null())
+              (call.on_done)(Ok(result_v))
+            }
+          }
+        }
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match station_common::json_str_field(said, "mirror") {
+    Some(mkey) => {
+      match self.active_by_key.get(mkey) {
+        Some(oid) => {
+          match self.targets.get(oid) {
+            Some(TargetKind::SessionActor(actor)) => {
+              match base_codec::json_get(said, "state") {
+                Some(st) => {
+                  let prev_ps = actor.process_state()
+                  let prev_settled = actor.settled()
+                  let prev_turn = actor.mirror.turn
+                  let mut next = mirror_from_json(st, actor.runtime, self.now())
+                  if next.seen < actor.read_at {
+                    next = Mirror::{ ..next, unread: [] }
+                  }
+                  actor.mirror = next
+                  actor.runtime = next.runtime
+                  if next.turn != prev_turn {
+                    match self.on_actor_turn_change {
+                      Some(cb) => cb(mkey, prev_turn, next.turn)
+                      None => ()
+                    }
+                  }
+                  if actor.process_state() != prev_ps || actor.settled() != prev_settled {
+                    match actor.on_state_change {
+                      Some(cb) => cb()
+                      None => ()
+                    }
+                  }
+                }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match station_common::json_int_field(said, "rpc") {
+    Some(rpc_id) => {
+      self.handle_rpc(rpc_id, said)
+      return
+    }
+    None => ()
+  }
+  match station_common::json_str_field(said, "tell") {
+    Some(tell_op) => {
+      let actor_key = match station_common::json_str_field(said, "actor") {
+        Some(k) => k
+        None => return
+      }
+      let args = match base_codec::json_get(said, "args") {
+        Some(base_codec::Json::Arr(a)) => a
+        _ => []
+      }
+      match self.active_by_key.get(actor_key) {
+        Some(oid) => {
+          match self.targets.get(oid) {
+            Some(TargetKind::SessionActor(actor)) => (actor.ports.on_tell)(tell_op, args)
+            Some(TargetKind::Shell(shell)) => (shell.told)(tell_op, args)
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn ActorsHost::handle_rpc(self : ActorsHost, rpc_id : Int, said : base_codec::Json) -> Unit {
+  let actor_key = (station_common::json_str_field(said, "actor")).unwrap_or("")
+  let fallback_rt = self.runtime_of_key(actor_key)
+  let fn_name = match station_common::json_str_field(said, "fn") {
+    Some(f) => f
+    None => {
+      let err = RpcError::simple("missing rpc fn")
+      let eid = self.record_error(err)
+      let _ = self.post_answer_error(rpc_id, err.to_json(eid, fallback_rt))
+      return
+    }
+  }
+  let args = match base_codec::json_get(said, "args") {
+    Some(base_codec::Json::Arr(a)) => a
+    _ => []
+  }
+
+  let strict_provisional_undo = fn_name == "store.markUndelivered" &&
+  args.length() >= 3 &&
+  match args[2] {
+    base_codec::Json::Num(_, _) => true
+    _ => false
+  }
+
+  let mut target_id : Option[Int] = if actor_key.length() > 0 {
+    self.active_by_key.get(actor_key)
+  } else {
+    None
+  }
+
+  if (fn_name == "agent.dispose" || fn_name == "agent.steer") && args.length() >= 1 {
+    match args[0] {
+      base_codec::Json::Num(h, _) => {
+        match self.handle_owners.get(h.to_int()) {
+          Some(owner_id) => target_id = Some(owner_id)
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  } else if fn_name == "node.stateWrite" && args.length() >= 3 {
+    match args[2] {
+      base_codec::Json::Num(tok, _) => {
+        match self.state_write_owners.get(tok.to_int()) {
+          Some(owner_id) => target_id = Some(owner_id)
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  } else if strict_provisional_undo {
+    let batch_id = match args[2] {
+      base_codec::Json::Num(n, _) => n.to_int()
+      _ => -1
+    }
+    target_id = self.provisional_deliveries.get(batch_id)
+  }
+
+  let no_target = match target_id {
+    None => true
+    Some(_) => false
+  }
+  if !strict_provisional_undo && no_target && actor_key.length() > 0 && is_cleanup_after_forget_rpc(fn_name) {
+    target_id = self.latest_retired(actor_key)
+  }
+
+  let oid = match target_id {
+    Some(id) => id
+    None => {
+      if fn_name == "node.stateWrite" && args.length() >= 3 {
+        match args[2] {
+          base_codec::Json::Num(tok, _) => {
+            match self.state_write_outcomes.get(tok.to_int()) {
+              Some(out) => {
+                if out.committed {
+                  let _ = self.post_answer_value(rpc_id, base_codec::json_null())
+                  return
+                }
+                let err = RpcError::state_write_timed_out()
+                let eid = self.record_error(err)
+                let _ = self.post_answer_error(rpc_id, err.to_json(eid, fallback_rt))
+                return
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      let err = RpcError::actor_closed()
+      let eid = self.record_error(err)
+      let _ = self.post_answer_error(rpc_id, err.to_json(eid, fallback_rt))
+      return
+    }
+  }
+
+  let target = match self.targets.get(oid) {
+    Some(t) => t
+    None => {
+      let err = RpcError::actor_closed()
+      let eid = self.record_error(err)
+      let _ = self.post_answer_error(rpc_id, err.to_json(eid, fallback_rt))
+      return
+    }
+  }
+
+  let counted = match target {
+    TargetKind::Shell(sh) => if sh.uncounted { 0 } else { 1 }
+    TargetKind::SessionActor(_) => 1
+  }
+  self.answering = self.answering + counted
+  let cur_ans = self.answering_by_actor.get(oid).unwrap_or(0)
+  self.answering_by_actor.set(oid, cur_ans + 1)
+  remove_int_first(self.retired_idle_order, oid)
+
+  // Register provisional delivery on 3-arg `store.markDelivered(key, nonEmptyIds, batchId)`.
+  let prov_batch_opt : Option[Int] = if (fn_name == "store.markDelivered" || fn_name == "store.markUndelivered") && args.length() >= 3 {
+    match args[2] {
+      base_codec::Json::Num(n, _) => Some(n.to_int())
+      _ => None
+    }
+  } else {
+    None
+  }
+  if fn_name == "store.markDelivered" && args.length() >= 3 {
+    let non_empty_ids = match args[1] {
+      base_codec::Json::Arr(ids) => ids.length() > 0
+      _ => false
+    }
+    if non_empty_ids {
+      match prov_batch_opt {
+        Some(bid) => self.register_provisional_delivery(bid, oid)
+        None => ()
+      }
+    }
+  }
+
+  let runtime = match target {
+    TargetKind::SessionActor(a) => a.runtime
+    TargetKind::Shell(sh) => sh.runtime
+  }
+
+  // Idempotent once-only async reply callback: `answering` stays elevated until `reply` is invoked!
+  let once = ReplyOnceGuard::{ replied: false }
+  let reply = fn(res : Result[base_codec::Json, RpcError]) -> Unit {
+    if once.replied {
+      return
+    }
+    once.replied = true
+    match res {
+      Ok(result_v) => {
+        if strict_provisional_undo {
+          match prov_batch_opt {
+            Some(bid) => self.clear_provisional_delivery(bid)
+            None => ()
+          }
+        }
+        self.finish_answering(oid, counted)
+        if !self.closed {
+          let _ = self.post_answer_value(rpc_id, result_v)
+        }
+      }
+      Err(err) => {
+        if fn_name == "store.markDelivered" || fn_name == "store.markUndelivered" {
+          match prov_batch_opt {
+            Some(bid) => self.clear_provisional_delivery(bid)
+            None => ()
+          }
+        }
+        self.finish_answering(oid, counted)
+        if !self.closed {
+          let eid = self.record_error(err)
+          let _ = self.post_answer_error(rpc_id, err.to_json(eid, runtime))
+        }
+      }
+    }
+  }
+
+  match target {
+    TargetKind::Shell(sh) => (sh.asked)(fn_name, args, reply)
+    TargetKind::SessionActor(actor) => {
+      actor.last_call_id = rpc_id
+      self.dispatch_actor_rpc(actor, fn_name, args, reply)
+    }
+  }
+}
+
+pub fn is_cleanup_after_forget_rpc(fn_name : String) -> Bool {
+  fn_name == "store.markUndelivered" || fn_name == "node.stateWrite" || fn_name == "agent.dispose" || fn_name == "agent.steer"
+}
+
+fn ActorsHost::dispatch_actor_rpc(
+  self : ActorsHost,
+  actor : ActorShell,
+  fn_name : String,
+  args : Array[base_codec::Json],
+  reply : (Result[base_codec::Json, RpcError]) -> Unit,
+) -> Unit {
+  if fn_name == "t" {
+    (actor.ports.node_call)("t", args, reply)
+    return
+  }
+  let dot = fn_name.index_of(".")
+  if dot < 0 {
+    reply(Err(RpcError::simple("unknown actor rpc: " + fn_name)))
+    return
+  }
+  let fb = fn_name.to_bytes()
+  let part = station_common::slice_bytes_str(fb, 0, dot)
+  let name = station_common::slice_bytes_str(fb, dot + 1, fb.length())
+
+  // Channel 1: `store.*`
+  if part == "store" {
+    if (name == "markDelivered" || name == "markUndelivered") && args.length() >= 2 {
+      (actor.ports.store_call)(name, [args[0], args[1]], reply)
+      return
+    }
+    (actor.ports.store_call)(name, args, reply)
+    return
+  }
+
+  // Channel 2: `deps.*`
+  if part == "deps" {
+    if !(actor.ports.deps_call)(name, args, reply) {
+      if name == "canAuthRetry" {
+        reply(Ok(base_codec::json_bool(true)))
+      } else {
+        reply(Ok(base_codec::json_null()))
+      }
+    }
+    return
+  }
+
+  // Channel 3: `agent.*`
+  if part == "agent" {
+    if args.length() < 1 {
+      reply(Err(RpcError::simple("agent rpc missing handle")))
+      return
+    }
+    let handle = match args[0] {
+      base_codec::Json::Num(n, _) => n.to_int()
+      _ => {
+        reply(Err(RpcError::simple("agent rpc invalid handle")))
+        return
+      }
+    }
+    let sess = match actor.agents.get(handle) {
+      Some(s) => s
+      None => {
+        reply(Err(RpcError::simple("no runtime session " + handle.to_string())))
+        return
+      }
+    }
+    if name == "busy" {
+      reply(Ok(base_codec::json_bool((sess.busy)())))
+      return
+    }
+    if name == "holding" {
+      reply(Ok(base_codec::json_bool((sess.background)().length() > 0)))
+      return
+    }
+    if name == "background" {
+      reply(Ok(base_codec::json_arr((sess.background)())))
+      return
+    }
+    if name == "mcpUrl" {
+      match (sess.mcp_url)() {
+        Some(u) => reply(Ok(base_codec::json_str(u)))
+        None => reply(Ok(base_codec::json_null()))
+      }
+      return
+    }
+    if name == "canCompact" {
+      reply(Ok(base_codec::json_bool((sess.can_compact)())))
+      return
+    }
+    if name == "dispose" {
+      let _ = actor.agents.remove(handle)
+      self.unregister_handle(handle, actor.instance_id)
+      (sess.dispose)(fn(r : Result[Unit, RpcError]) -> Unit {
+        match r {
+          Ok(_) => reply(Ok(base_codec::json_null()))
+          Err(e) => reply(Err(e))
+        }
+      })
+      return
+    }
+    let rest : Array[base_codec::Json] = []
+    for i in 1..<args.length() {
+      rest.push(args[i])
+    }
+    (sess.call_method)(name, rest, reply)
+    return
+  }
+
+  // Channel 4: `node.*` (incl. async `node.stateWrite` & `node.words`)
+  if part == "node" {
+    if name == "stateWrite" && args.length() >= 3 {
+      let tok = match args[2] {
+        base_codec::Json::Num(n, _) => n.to_int()
+        _ => -1
+      }
+      match self.state_write_outcomes.get(tok) {
+        Some(out) => {
+          if out.committed {
+            reply(Ok(base_codec::json_null()))
+          } else {
+            reply(Err(RpcError::state_write_timed_out()))
+          }
+          return
+        }
+        None => ()
+      }
+      match self.state_write_records.get(tok) {
+        Some(rec) => {
+          self.attempt_state_write_once(rec, reply)
+          return
+        }
+        None => {
+          reply(Err(RpcError::state_write_timed_out()))
+          return
+        }
+      }
+    }
+    if name == "words" {
+      if args.length() < 1 {
+        reply(Err(RpcError::simple("node.words missing key")))
+        return
+      }
+      let wkey = match args[0] {
+        base_codec::Json::Str(s) => s
+        _ => {
+          reply(Err(RpcError::simple("node.words invalid key")))
+          return
+        }
+      }
+      let rest : Array[base_codec::Json] = []
+      for i in 1..<args.length() {
+        rest.push(args[i])
+      }
+      (actor.ports.words_call)(wkey, rest, reply)
+      return
+    }
+    (actor.ports.node_call)(fn_name, args, reply)
+    return
+  }
+
+  reply(Err(RpcError::simple("unknown actor rpc: " + fn_name)))
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle: `forget`, Retired LRU Pruning, Provisional Deliveries, Fail-Stop
+// ---------------------------------------------------------------------------
+
+pub fn ActorsHost::forget(self : ActorsHost, key : String, instance_id : Int, retain_if_idle : Bool = true) -> Unit {
+  match self.active_by_key.get(key) {
+    Some(cur) => {
+      if cur != instance_id {
+        return
+      }
+      let _ = self.active_by_key.remove(key)
+    }
+    None => return
+  }
+  let has_obligation = self.has_obligation(instance_id)
+  if !has_obligation && !retain_if_idle {
+    let _ = self.retired_retain_if_idle.remove(instance_id)
+    let _ = self.targets.remove(instance_id)
+    return
+  }
+  if retain_if_idle {
+    self.retired_retain_if_idle.set(instance_id, true)
+  } else {
+    let _ = self.retired_retain_if_idle.remove(instance_id)
+  }
+  let list = match self.retired_by_key.get(key) {
+    Some(arr) => arr
+    None => {
+      let arr : Array[Int] = []
+      self.retired_by_key.set(key, arr)
+      arr
+    }
+  }
+  remove_int_first(list, instance_id)
+  list.push(instance_id)
+  if !has_obligation {
+    remove_int_first(self.retired_idle_order, instance_id)
+    self.retired_idle_order.push(instance_id)
+    self.evict_idle_retired()
+  }
+}
+
+/// Unexpected worker exit teardown (Contract Invariant 4):
+/// 1. Reject all in-flight `call` waiters with `"sessions worker exited"`.
+/// 2. Fail all pending uncommitted `/mcp` `stateForTurn` requests with HTTP `503` & delete records.
+/// 3. Notify sibling `AgentsHost` (if attached) so pending freezes/replays settle cleanly.
+/// 4. Invoke `on_close_db` cleanly.
+/// 5. Trigger `on_fail_stop(70)` ONCE and LAST (NEVER killing live `stillfail-runner` processes).
+pub fn ActorsHost::on_worker_exited(self : ActorsHost, code : Int) -> Unit {
+  let unexpected = !self.closed
+  self.closed = true
+  self.on_actor_turn_change = None
+  self.timers.clear()
+  // 1. Reject in-flight calls
+  let calls : Array[PendingCall] = []
+  let call_ids = self.pending_calls.keys()
+  for i in 0..<call_ids.length() {
+    match self.pending_calls.get(call_ids[i]) {
+      Some(c) => calls.push(c)
+      None => ()
+    }
+  }
+  self.pending_calls.clear()
+  for i in 0..<calls.length() {
+    if unexpected {
+      (calls[i].on_done)(Err("sessions worker exited"))
+    } else {
+      (calls[i].on_done)(Ok(base_codec::json_null()))
+    }
+  }
+  // 2. Fail pending uncommitted `/mcp` stateWrite requests with 503 & free closures
+  let sw_tokens = self.state_write_records.keys()
+  for i in 0..<sw_tokens.length() {
+    match self.state_write_records.get(sw_tokens[i]) {
+      Some(rec) => {
+        rec.retry_at_ms = None
+        rec.pending_rpc_reply = None
+        self.finish_state_write_record(rec, false, 503)
+      }
+      None => ()
+    }
+  }
+  // 3. Notify sibling hosts (AgentsHost, JobsHost, RemoteHost, LiveHost) idempotently
+  self.notify_exit_listeners_once(code)
+  self.handle_owners.clear()
+  self.state_write_owners.clear()
+  self.provisional_deliveries.clear()
+  self.provisional_by_actor.clear()
+  self.pending_calls_by_actor.clear()
+  self.answering_by_actor.clear()
+  self.answering = 0
+  if unexpected {
+    // 4. Close host SQLite handle cleanly
+    match self.on_close_db {
+      Some(cb) => cb()
+      None => ()
+    }
+    // 5. Fail-stop exit(70) ONCE and LAST
+    if !self.fail_stop_fired {
+      self.fail_stop_fired = true
+      match self.on_fail_stop {
+        Some(cb) => cb(70)
+        None => ()
+      }
+    }
+  }
+}
+
+pub fn ActorsHost::close(self : ActorsHost) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.on_actor_turn_change = None
+  self.timers.clear()
+  let calls : Array[PendingCall] = []
+  let call_ids = self.pending_calls.keys()
+  for i in 0..<call_ids.length() {
+    match self.pending_calls.get(call_ids[i]) {
+      Some(c) => calls.push(c)
+      None => ()
+    }
+  }
+  self.pending_calls.clear()
+  for i in 0..<calls.length() {
+    (calls[i].on_done)(Ok(base_codec::json_null()))
+  }
+  let sw_tokens = self.state_write_records.keys()
+  for i in 0..<sw_tokens.length() {
+    match self.state_write_records.get(sw_tokens[i]) {
+      Some(rec) => {
+        rec.retry_at_ms = None
+        rec.pending_rpc_reply = None
+        self.finish_state_write_record(rec, false, 503)
+      }
+      None => ()
+    }
+  }
+  self.notify_exit_listeners_once(0)
+  (self.transport.close)()
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+fn ActorsHost::dec_pending_call(self : ActorsHost, oid : Int) -> Unit {
+  match self.pending_calls_by_actor.get(oid) {
+    Some(n) => {
+      if n <= 1 {
+        let _ = self.pending_calls_by_actor.remove(oid)
+      } else {
+        self.pending_calls_by_actor.set(oid, n - 1)
+      }
+    }
+    None => ()
+  }
+}
+
+fn ActorsHost::finish_answering(self : ActorsHost, oid : Int, counted : Int) -> Unit {
+  self.answering = self.answering - counted
+  if self.answering < 0 {
+    self.answering = 0
+  }
+  match self.answering_by_actor.get(oid) {
+    Some(n) => {
+      if n <= 1 {
+        let _ = self.answering_by_actor.remove(oid)
+      } else {
+        self.answering_by_actor.set(oid, n - 1)
+      }
+    }
+    None => ()
+  }
+  self.maybe_prune_retired(oid)
+}
+
+fn ActorsHost::register_provisional_delivery(self : ActorsHost, batch_id : Int, owner_id : Int) -> Unit {
+  match self.provisional_deliveries.get(batch_id) {
+    Some(prev) => {
+      if prev != owner_id {
+        self.clear_provisional_delivery(batch_id)
+      }
+    }
+    None => ()
+  }
+  self.provisional_deliveries.set(batch_id, owner_id)
+  let arr = match self.provisional_by_actor.get(owner_id) {
+    Some(a) => a
+    None => {
+      let a : Array[Int] = []
+      self.provisional_by_actor.set(owner_id, a)
+      a
+    }
+  }
+  if !int_list_contains(arr, batch_id) {
+    arr.push(batch_id)
+  }
+  remove_int_first(self.retired_idle_order, owner_id)
+}
+
+fn ActorsHost::clear_provisional_delivery(self : ActorsHost, batch_id : Int) -> Unit {
+  let owner_id = match self.provisional_deliveries.get(batch_id) {
+    Some(o) => o
+    None => return
+  }
+  let _ = self.provisional_deliveries.remove(batch_id)
+  match self.provisional_by_actor.get(owner_id) {
+    Some(arr) => {
+      remove_int_first(arr, batch_id)
+      if arr.length() == 0 {
+        let _ = self.provisional_by_actor.remove(owner_id)
+      }
+    }
+    None => ()
+  }
+  self.maybe_prune_retired(owner_id)
+}
+
+fn ActorsHost::has_obligation(self : ActorsHost, oid : Int) -> Bool {
+  let p = match self.pending_calls_by_actor.get(oid) {
+    Some(n) => n > 0
+    None => false
+  }
+  let a = match self.answering_by_actor.get(oid) {
+    Some(n) => n > 0
+    None => false
+  }
+  let prov = match self.provisional_by_actor.get(oid) {
+    Some(arr) => arr.length() > 0
+    None => false
+  }
+  p || a || prov
+}
+
+fn ActorsHost::latest_retired(self : ActorsHost, key : String) -> Option[Int] {
+  match self.retired_by_key.get(key) {
+    Some(arr) => {
+      if arr.length() == 0 { None } else { Some(arr[arr.length() - 1]) }
+    }
+    None => None
+  }
+}
+
+fn ActorsHost::remove_retired(self : ActorsHost, oid : Int) -> Unit {
+  remove_int_first(self.retired_idle_order, oid)
+  let _ = self.retired_retain_if_idle.remove(oid)
+  let key_opt = match self.targets.get(oid) {
+    Some(TargetKind::SessionActor(a)) => Some(a.key)
+    Some(TargetKind::Shell(sh)) => Some(sh.key)
+    None => None
+  }
+  match key_opt {
+    Some(k) => {
+      match self.retired_by_key.get(k) {
+        Some(arr) => {
+          remove_int_first(arr, oid)
+          if arr.length() == 0 {
+            let _ = self.retired_by_key.remove(k)
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let _ = self.targets.remove(oid)
+}
+
+fn ActorsHost::evict_idle_retired(self : ActorsHost) -> Unit {
+  while self.retired_idle_order.length() > MAX_IDLE_RETIRED_ACTORS {
+    let oldest = self.retired_idle_order[0]
+    self.remove_retired(oldest)
+  }
+}
+
+fn ActorsHost::maybe_prune_retired(self : ActorsHost, oid : Int) -> Unit {
+  let key_opt = match self.targets.get(oid) {
+    Some(TargetKind::SessionActor(a)) => Some(a.key)
+    Some(TargetKind::Shell(sh)) => Some(sh.key)
+    None => None
+  }
+  match key_opt {
+    Some(k) => {
+      match self.active_by_key.get(k) {
+        Some(cur) => {
+          if cur == oid {
+            return
+          }
+        }
+        None => ()
+      }
+    }
+    None => return
+  }
+  if self.has_obligation(oid) {
+    return
+  }
+  let retain = self.retired_retain_if_idle.get(oid).unwrap_or(false)
+  if !retain {
+    self.remove_retired(oid)
+    return
+  }
+  remove_int_first(self.retired_idle_order, oid)
+  self.retired_idle_order.push(oid)
+  self.evict_idle_retired()
+}
+
+fn remove_int_first(arr : Array[Int], target : Int) -> Unit {
+  let n = arr.length()
+  let mut idx = -1
+  for i in 0..<n {
+    if arr[i] == target {
+      idx = i
+      break
+    }
+  }
+  if idx < 0 {
+    return
+  }
+  let mut j = idx
+  while j + 1 < n {
+    arr[j] = arr[j + 1]
+    j = j + 1
+  }
+  let _ = arr.pop()
+}
+
+fn int_list_contains(arr : Array[Int], target : Int) -> Bool {
+  for i in 0..<arr.length() {
+    if arr[i] == target {
+      return true
+    }
+  }
+  false
+}

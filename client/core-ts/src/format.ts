@@ -177,13 +177,15 @@ export function refillsInLang(lang: Lang, ms: number, now: number): string {
   return h === 0 ? tr(lang, "core-logic.format.refill.days", { n: Math.trunc(hours / 24) }) : tr(lang, "core-logic.format.refill.days_hours", { n: Math.trunc(hours / 24), h });
 }
 
-/// A quota window's label in the viewer's language: the station names them in Chinese (5 小时, 每周 · Opus, 每月, 3 天);
+/// A quota window's label in the viewer's language: the station names them in Chinese (5 小时, 每周 · Opus, 每月, 3 天, 试用, 赠送);
 /// one it does not name so is shown as it is.
 export function windowName(label: string, lang: Lang = current()): string {
   const m = /^([0-9]+) (小时|天)(.*)$/.exec(label);
   if (m) return tr(lang, m[2] === "小时" ? "core-logic.format.window.hours" : "core-logic.format.window.days", { n: Number(m[1]) }) + m[3];
   if (label.startsWith("每周")) return tr(lang, "core-logic.format.window.weekly") + label.slice(2);
   if (label.startsWith("每月")) return tr(lang, "core-logic.format.window.monthly") + label.slice(2);
+  if (label.startsWith("试用")) return tr(lang, "core-logic.format.window.trial") + label.slice(2);
+  if (label.startsWith("赠送")) return tr(lang, "core-logic.format.window.bonus") + label.slice(2);
   return label;
 }
 
@@ -230,6 +232,130 @@ export function windowMarks(labels: string[]): [string, number][] {
     const of = label.indexOf(" · ");
     if (of < 0) return [m, order];
     const [len] = windowMark(label.slice(0, of));
+    return [`${m} ${len}`, (groups.get(m) ?? 0) * 10 + order];
+  });
+}
+
+/// What a station says a window is (station/src/accounts/profiles.ts `QuotaWindowKind`): a few hours' or days' (its
+/// length in `minutes`), a week's, a month's, a trial's, a bonus's, a plain limit, or premium requests.
+export type QuotaWindowKind = "rolling" | "weekly" | "monthly" | "trial" | "bonus" | "limit" | "premium";
+/// A window as a station tells it, of which a name and a mark read its Chinese `label` (all a station from before `kind`
+/// says), what it is (`kind`, `minutes`) and whose (`group`: a model's or a pool's, Opus, Gemini).
+export type QuotaWindowInput = {
+  label?: unknown;
+  kind?: unknown;
+  group?: unknown;
+  minutes?: unknown;
+};
+
+const WINDOW_KINDS: readonly string[] = ["rolling", "weekly", "monthly", "trial", "bonus", "limit", "premium"] satisfies QuotaWindowKind[];
+
+const windowLabelOf = (w: QuotaWindowInput | null | undefined): string => (typeof w?.label === "string" ? w.label : "");
+
+/// What its station says a window is, where that names it: null where it did not say (a station from before `kind`),
+/// said a kind this core does not know, or a few hours' with no length. Then its label says.
+function windowKindOf(w: QuotaWindowInput | null | undefined): QuotaWindowKind | null {
+  const kind = typeof w?.kind === "string" && WINDOW_KINDS.includes(w.kind) ? (w.kind as QuotaWindowKind) : null;
+  if (kind !== "rolling") return kind;
+  const minutes = w?.minutes;
+  return typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 ? kind : null;
+}
+
+/// A window's name and mark by what it is, whosever it is; null where its station did not say (windowKindOf).
+function windowBase(w: QuotaWindowInput | null | undefined, lang: Lang): { name: string; mark: [string, number] } | null {
+  switch (windowKindOf(w)) {
+    case "rolling": {
+      const minutes = w!.minutes as number;
+      if (minutes <= 60 * 6) {
+        const n = round(minutes / 60);
+        return { name: tr(lang, "core-logic.format.window.hours", { n }), mark: [`${n}H`, 0] };
+      }
+      const n = round(minutes / 60 / 24);
+      return { name: tr(lang, "core-logic.format.window.days", { n }), mark: [`${n}D`, 1] };
+    }
+    case "weekly":
+      return { name: tr(lang, "core-logic.format.window.weekly"), mark: ["W", 2] };
+    case "monthly":
+      return { name: tr(lang, "core-logic.format.window.monthly"), mark: ["M", 3] };
+    case "trial": {
+      const t = tr(lang, "core-logic.format.window.trial");
+      return { name: t, mark: [t, 1] };
+    }
+    case "bonus": {
+      const t = tr(lang, "core-logic.format.window.bonus");
+      return { name: t, mark: [t, 1] };
+    }
+    case "premium": {
+      const t = tr(lang, "core-logic.format.window.premium");
+      return { name: t, mark: [t, 1] };
+    }
+    case "limit": {
+      const t = tr(lang, "core-logic.format.window.limit");
+      return { name: t, mark: [t, 1] };
+    }
+    default:
+      return null;
+  }
+}
+
+/// Whose a window is: what its station said, else, where it did not say what the window is, what its label says after
+/// ` · ` (每周 · Opus); "" the account's own.
+function windowGroupOf(w: QuotaWindowInput | null | undefined): string {
+  if (typeof w?.group === "string" && w.group.trim() !== "") return w.group.trim();
+  if (windowKindOf(w) !== null) return "";
+  const label = windowLabelOf(w);
+  const of = label.indexOf(" · ");
+  return of >= 0 ? label.slice(of + 3).trim() : "";
+}
+
+/// A window's mark by its length alone, whosever it is (5H, W): what tells two of one group apart.
+function windowLengthMark(w: QuotaWindowInput | null | undefined, lang: Lang): [string, number] {
+  const base = windowBase(w, lang);
+  if (base !== null) return base.mark;
+  const label = windowLabelOf(w);
+  const of = label.indexOf(" · ");
+  return windowMark(of >= 0 ? label.slice(0, of) : label);
+}
+
+/// A window's name in the viewer's language, of what its station says it is and whose (5 hours · Gemini, Weekly ·
+/// Opus); of its label alone where it did not say (windowName).
+export function windowNameFor(w: QuotaWindowInput | null | undefined, lang: Lang = current()): string {
+  const base = windowBase(w, lang);
+  if (base === null) return windowName(windowLabelOf(w), lang);
+  const group = windowGroupOf(w);
+  return group !== "" ? `${base.name} · ${group}` : base.name;
+}
+
+/// A window's mark and where it goes among the others (windowMark), of what its station says it is and whose: one of a
+/// group marked by the group, after the account's of its length.
+export function windowMarkFor(w: QuotaWindowInput | null | undefined, lang: Lang = current()): [string, number] {
+  const base = windowBase(w, lang);
+  if (base === null) return windowMark(windowLabelOf(w));
+  const group = windowGroupOf(w);
+  return group !== "" ? [group, base.mark[1]] : base.mark;
+}
+
+/// The marks of an allowance's windows, as windowMarks makes them of their labels: two of one group (5 hours · Gemini
+/// and Weekly · Gemini) told apart by their length, and on a multi-pool allowance (every window a group's) each group's
+/// windows together, in the order the groups appear.
+export function windowMarksFor(windows: readonly (QuotaWindowInput | null | undefined)[], lang: Lang = current()): [string, number][] {
+  const raw = windows.map((w) => windowMarkFor(w, lang));
+  const counts = new Map<string, number>();
+  for (const [m] of raw) counts.set(m, (counts.get(m) ?? 0) + 1);
+  const groups = new Map<string, number>();
+  for (const [m] of raw) {
+    if ((counts.get(m) ?? 0) > 1 && !groups.has(m)) groups.set(m, groups.size);
+  }
+  if (groups.size > 0 && windows.every((w) => windowGroupOf(w) !== "")) {
+    groups.clear();
+    for (const [m] of raw) {
+      if (!groups.has(m)) groups.set(m, groups.size);
+    }
+  }
+  return windows.map((w, i) => {
+    const [m, order] = raw[i]!;
+    if (!groups.has(m) || windowGroupOf(w) === "") return [m, order];
+    const [len] = windowLengthMark(w, lang);
     return [`${m} ${len}`, (groups.get(m) ?? 0) * 10 + order];
   });
 }
@@ -490,10 +616,10 @@ export function efforts(runtime: string): string[] {
 }
 
 /// The runtimes a chat can run on, in the order they are offered.
-export const RUNTIMES = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"];
+export const RUNTIMES = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"];
 
 /// The runtimes by name, the same in every language.
-const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness", grok: "Grok Build", cursor: "Cursor", devin: "Devin", hermes: "Hermes Agent", agy: "Antigravity CLI", pi: "Pi", copilot: "GitHub Copilot", codebuddy: "CodeBuddy Code" };
+const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness", grok: "Grok Build", cursor: "Cursor", devin: "Devin", hermes: "Hermes Agent", agy: "Antigravity CLI", pi: "Pi", copilot: "GitHub Copilot", kiro: "Kiro", codebuddy: "CodeBuddy Code" };
 
 export function runtimeLabel(runtime: string): string {
   return RUNTIME_NAMES[runtime] ?? "Claude Code";
@@ -502,7 +628,7 @@ export function runtimeLabel(runtime: string): string {
 /// The runtimes by their short names (the app's accounts page's tags): said where how a model runs follows its name in
 /// a model control's panel, and only there; everywhere else, its control and its menu among them, the full name, where
 /// the short one is learned from (the user, 2026-11-10: 「agent runtime 可以用缩写，比如 CC，DSH」).
-const RUNTIME_SHORT: Record<string, string> = { claude: "CC", codex: "Codex", dsh: "DSH", grok: "GROK", cursor: "Cursor", devin: "Devin", hermes: "Hermes", agy: "AGY", pi: "Pi", copilot: "Copilot", codebuddy: "CodeBuddy" };
+const RUNTIME_SHORT: Record<string, string> = { claude: "CC", codex: "Codex", dsh: "DSH", grok: "GROK", cursor: "Cursor", devin: "Devin", hermes: "Hermes", agy: "AGY", pi: "Pi", copilot: "Copilot", kiro: "Kiro", codebuddy: "CodeBuddy" };
 
 export function runtimeShort(runtime: string): string {
   return RUNTIME_SHORT[runtime] ?? "CC";
@@ -556,6 +682,7 @@ export function failureText(detail: string): string {
     case "denied":
       return said("core-logic.format.failure.denied");
     case "model":
+    case "model_unsupported":
       return said("core-logic.format.failure.model");
     case "exited":
       return said("core-logic.format.failure.exited");

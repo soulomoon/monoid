@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
+import { StationAddr } from "../src/station/addr.ts";
 import { BACK_AWAY_MS, BACK_WATCH_MS } from "../src/station/back.ts";
 import { parseJson } from "../src/util.ts";
 import { STREAM_AWAY_MS, Wake } from "../src/wake.ts";
@@ -99,6 +100,27 @@ test("a_return_before_the_last_is_over_ends_it", async () => {
     s.push("overview", {}, "abcdef.60");
     await s.host.time.pass(100, 50);
     assert.deepEqual((await backs()).map((b) => b.end).sort(), ["again", "event"]);
+  } finally {
+    s.core.close();
+  }
+});
+
+test("station_back_records_wake_http_fanout_and_transport_path", async () => {
+  const { s, wake, backs } = await fixture();
+  try {
+    s.push("overview", {}, "abcdef.40");
+    await s.host.time.pass(STREAM_AWAY_MS + 1_000, 500);
+    wake(40_000);
+    await s.host.time.pass(500, 50);
+    // Issue a real station HTTP request during the wake window to verify end-to-end fanout tracking.
+    const req = s.core.inner.stations.requests.call(StationAddr.parse("ws/st"), "GET", "/overview", null);
+    await Effect.runPromise(req);
+    s.push("overview", {}, "abcdef.41");
+    await s.host.time.pass(100, 50);
+    const [back] = await backs();
+    assert.equal(back!.end, "event");
+    assert.ok(Number(back!.requests) >= 1, `expected back.requests >= 1, got ${back!.requests}`);
+    assert.ok(Number(back!.bytes) > 0, `expected back.bytes > 0, got ${back!.bytes}`);
   } finally {
     s.core.close();
   }

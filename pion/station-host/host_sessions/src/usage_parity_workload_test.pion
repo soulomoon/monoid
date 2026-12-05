@@ -1,0 +1,155 @@
+import "base_codec"
+import "readops_local"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+// Parity tests for station/test/usage-workload.test.ts:
+// - host_15m monotonic cpu_last_at / mem_last_at watermarks, >60s sleep gap discard, held memory advance, 35-day retention
+// - sub-quarter cpuComplete / memComplete rejecting disjoint 30s+30s coverage and accepting full 60s coverage
+// - turns & jobs reconstruction: workspace visibility, latest-turn ordering, legacy start proofs, standingCount, DST 167h window
+// - WorkloadSampler retains buffered segments on write failure, ignores non-monotonic timestamps, and never leaks post-asOf data.
+
+let WL_Q0 : Int64 = 1795860000000L // aligned to 900_000 ms
+let WL_Q_MS : Int64 = 900000L
+
+fn wl_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn wl_i64(r : Map[String, base_codec::Json], k : String) -> Int64 {
+  match sql_db::row_val(r, k) { Num(d, _) => d.to_int64(); _ => -1L }
+}
+
+test "usage-workload: host_15m enforces independent monotonic watermarks, >60s gap discard, held mem advance, and 35-day retention" {
+  let db = wl_db()
+  // 1. Overlapping handover write: [0, 300s] followed by [150s, 450s] covers 450s total (never 600s);
+  //    memory [150s, 300s] <= mem_last_at (300s) is idempotently skipped.
+  debug_assert(
+    match station_store::flush_host_15m(
+      db,
+      [station_store::CpuSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 300000L, busy_ratio: 0.5, peak_milli: 4000L, cpus: 8 }],
+      [station_store::MemSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 300000L, used_kib: 16000000L, total_kib: 64000000L }],
+      WL_Q0 + 300000L,
+    ) { Ok(true) => true; _ => false },
+    "first flush",
+  )
+  debug_assert(
+    match station_store::flush_host_15m(
+      db,
+      [station_store::CpuSegment::{ start_ms: WL_Q0 + 150000L, end_ms: WL_Q0 + 450000L, busy_ratio: 0.5, peak_milli: 6000L, cpus: 8 }],
+      [station_store::MemSegment::{ start_ms: WL_Q0 + 150000L, end_ms: WL_Q0 + 300000L, used_kib: 32000000L, total_kib: 64000000L }],
+      WL_Q0 + 450000L,
+    ) { Ok(true) => true; _ => false },
+    "overlapping flush",
+  )
+  let row = match db.first("SELECT * FROM host_15m WHERE quarter = ?1", [sql_db::int64_to_json(WL_Q0 / WL_Q_MS)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing host_15m row")
+  }
+  debug_assert(wl_i64(row, "cpu_last_at") == WL_Q0 + 450000L, "cpu_last_at")
+  debug_assert(wl_i64(row, "cpu_up_ms") == 450000L, "cpu_up_ms")
+  debug_assert(wl_i64(row, "cpu_core_ms") == 4L * 450000L, "cpu_core_ms")
+  debug_assert(wl_i64(row, "cpu_peak_milli") == 6000L, "cpu_peak_milli")
+  debug_assert(wl_i64(row, "mem_last_at") == WL_Q0 + 300000L, "mem_last_at unchanged")
+  debug_assert(wl_i64(row, "mem_up_ms") == 300000L, "mem_up_ms unchanged")
+  debug_assert(wl_i64(row, "mem_kib_ms") == 16000000L * 300000L, "mem_kib_ms unchanged")
+
+  // 2. Sampler discards >60s sleep gaps and advances held memory cleanly on flush_buffered.
+  let sampler = WorkloadSampler::new()
+  let mem_bytes = Some((20480000000L, 65536000000L))
+  let _ = sampler.note_sample(WL_Q0 + 450000L, true, 8, Some(station_jobs::CpuSample::{ total_ms: 1000L, idle_ms: 900L, at_ms: WL_Q0 + 450000L }), mem_bytes, true)
+  let _ = sampler.note_sample(WL_Q0 + 465000L, true, 8, Some(station_jobs::CpuSample::{ total_ms: 1100L, idle_ms: 950L, at_ms: WL_Q0 + 465000L }), mem_bytes, true)
+  // 120s sleep gap (> 60s): must not add 120s to cpu_up_ms or mem_up_ms.
+  let _ = sampler.note_sample(WL_Q0 + 585000L, true, 8, Some(station_jobs::CpuSample::{ total_ms: 1200L, idle_ms: 1000L, at_ms: WL_Q0 + 585000L }), mem_bytes, true)
+  sampler.flush_buffered(db, WL_Q0 + 595000L)
+  let row2 = match db.first("SELECT * FROM host_15m WHERE quarter = ?1", [sql_db::int64_to_json(WL_Q0 / WL_Q_MS)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing host_15m row2")
+  }
+  debug_assert(wl_i64(row2, "cpu_up_ms") == 450000L + 15000L, "120s gap discarded from cpu_up_ms")
+  debug_assert(wl_i64(row2, "mem_up_ms") == 300000L + 15000L + 10000L, "held memory advanced 15s + 10s, gap discarded")
+  debug_assert(wl_i64(row2, "mem_last_at") == WL_Q0 + 595000L, "mem_last_at advanced")
+
+  // 3. 35-day retention pruning (3360 quarters).
+  let future = WL_Q0 + 3365L * WL_Q_MS
+  let _ = station_store::flush_host_15m(
+    db,
+    [station_store::CpuSegment::{ start_ms: future, end_ms: future + 15000L, busy_ratio: 0.25, peak_milli: 2000L, cpus: 8 }],
+    [],
+    future + 15000L,
+  )
+  debug_assert(match db.first("SELECT 1 FROM host_15m WHERE quarter = ?1", [sql_db::int64_to_json(WL_Q0 / WL_Q_MS)]) { Ok(None) => true; _ => false }, "35-day old quarter pruned")
+  db.close()
+}
+
+test "usage-workload: sub-quarter cpuComplete/memComplete rejects disjoint 30s+30s coverage and accepts full 60s coverage" {
+  let db_a = wl_db()
+  let db_b = wl_db()
+  let db_full = wl_db()
+  let _ = station_store::flush_host_15m(db_a, [station_store::CpuSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 30000L, busy_ratio: 0.5, peak_milli: 4000L, cpus: 8 }], [station_store::MemSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 30000L, used_kib: 8000000L, total_kib: 32000000L }], WL_Q0 + 30000L)
+  let _ = station_store::flush_host_15m(db_b, [station_store::CpuSegment::{ start_ms: WL_Q0 + 30000L, end_ms: WL_Q0 + 60000L, busy_ratio: 0.5, peak_milli: 4000L, cpus: 8 }], [station_store::MemSegment::{ start_ms: WL_Q0 + 30000L, end_ms: WL_Q0 + 60000L, used_kib: 8000000L, total_kib: 32000000L }], WL_Q0 + 60000L)
+  let _ = station_store::flush_host_15m(db_full, [station_store::CpuSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 60000L, busy_ratio: 0.5, peak_milli: 4000L, cpus: 8 }], [station_store::MemSegment::{ start_ms: WL_Q0, end_ms: WL_Q0 + 60000L, used_kib: 8000000L, total_kib: 32000000L }], WL_Q0 + 60000L)
+
+  let args = base_codec::json_obj([
+    ("from", base_codec::json_str(WL_Q0.to_string())),
+    ("to", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+    ("stepMs", base_codec::json_str(WL_Q_MS.to_string())),
+    ("asOf", base_codec::json_str((WL_Q0 + 60000L).to_string())),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-1")), ("home", base_codec::json_bool(true))])),
+  ])
+  let bucket0 = fn(db : sql_db::Db) -> base_codec::Json {
+    let res = match readops_local::usage_workload(db, args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+    match base_codec::json_get(res, "buckets") { Some(Arr(xs)) if xs.length() == 1 => xs[0]; _ => panic("expected 1 bucket") }
+  }
+  let ba = bucket0(db_a)
+  let bb = bucket0(db_b)
+  let bf = bucket0(db_full)
+  debug_assert(prop(ba, "cpuComplete") is Bool(false) && prop(ba, "memComplete") is Bool(false), "A stopped at 30s < asOf 60s")
+  debug_assert(prop(bb, "cpuComplete") is Bool(false) && prop(bb, "memComplete") is Bool(false), "B started at 30s, missing [0, 30s)")
+  debug_assert(prop(bf, "cpuComplete") is Bool(true) && prop(bf, "memComplete") is Bool(true), "Full covers [0, 60s)")
+  db_a.close()
+  db_b.close()
+  db_full.close()
+}
+
+test "usage-workload: turns/jobs workspace visibility, DST 167h window, and sampler write-failure retention" {
+  let db = wl_db()
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s_home','chat','s','T','u','claude','cc','/w','t1',1,1,NULL),('s_other','chat','s','T','u','claude','cc','/w','t2',1,1,'ws-other')", [])
+  // Insert completed turns in home and other workspace plus a title-only turn (excluded).
+  let _ = db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at) VALUES('t1','s_home','turn',?1,?2),('t2','s_home','title',?1,?2),('t3','s_other','turn',?1,?2)", [sql_db::int64_to_json(WL_Q0), sql_db::int64_to_json(WL_Q0 + 60000L)])
+  // DST 167-hour week window (stepMs = 2h -> 84 buckets, last bucket 1h) must be accepted by usage_workload.
+  let dst_args = base_codec::json_obj([
+    ("from", base_codec::json_str(WL_Q0.to_string())),
+    ("to", base_codec::json_str((WL_Q0 + 167L * 3600000L).to_string())),
+    ("stepMs", base_codec::json_str((7200000L).to_string())),
+    ("asOf", base_codec::json_str((WL_Q0 + 167L * 3600000L).to_string())),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-1")), ("home", base_codec::json_bool(true))])),
+  ])
+  let res = match readops_local::usage_workload(db, dst_args) { Ok(j) => j; Err(e) => panic("DST 167h rejected: " + read_err(e)) }
+  let buckets = match base_codec::json_get(res, "buckets") { Some(Arr(xs)) => xs; _ => [] }
+  debug_assert(buckets.length() == 84, "84 two-hour buckets for 167h DST week")
+  // Only s_home's non-title turn counts in bucket 0 (agentPeak == 1, not 2 or 3).
+  debug_assert(ad_num(buckets[0], "agentPeak") == 1L, "only visible non-title turn counted")
+
+  // WorkloadSampler retains buffered segments on SQLite write failure and succeeds on retry.
+  let sampler = WorkloadSampler::new()
+  let _ = sampler.note_sample(WL_Q0, true, 4, Some(station_jobs::CpuSample::{ total_ms: 1000L, idle_ms: 500L, at_ms: WL_Q0 }), Some((2000000000L, 8000000000L)), true)
+  let _ = sampler.note_sample(WL_Q0 + 15000L, true, 4, Some(station_jobs::CpuSample::{ total_ms: 2000L, idle_ms: 1000L, at_ms: WL_Q0 + 15000L }), Some((2000000000L, 8000000000L)), true)
+  // Non-monotonic timestamp is ignored.
+  let _ = sampler.note_sample(WL_Q0 + 5000L, true, 4, Some(station_jobs::CpuSample::{ total_ms: 2500L, idle_ms: 1200L, at_ms: WL_Q0 + 5000L }), Some((2000000000L, 8000000000L)), true)
+  // Force write failure by dropping host_15m temporarily on a separate DB.
+  let bad_db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(!sampler.drain_to_db(bad_db, WL_Q0 + 15000L), "write failure returns false")
+  bad_db.close()
+  // Retry on valid DB succeeds with retained segments!
+  debug_assert(sampler.drain_to_db(db, WL_Q0 + 15000L), "retry drains retained segments")
+  let saved = match db.first("SELECT cpu_up_ms, mem_up_ms FROM host_15m WHERE quarter = ?1", [sql_db::int64_to_json(WL_Q0 / WL_Q_MS)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing retained host_15m row")
+  }
+  debug_assert(wl_i64(saved, "cpu_up_ms") == 15000L && wl_i64(saved, "mem_up_ms") == 15000L, "retained segments flushed cleanly")
+  db.close()
+}

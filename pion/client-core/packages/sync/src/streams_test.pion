@@ -1,0 +1,721 @@
+// What a call says as it comes (`{id, value}` beside its bytes), the calls a page holds open and cancels, the views of a
+// station's Farview tab and terminal over a stream both ways, and a chat classified from here, through the wire
+// (`handle_wire`) on a virtual clock with a stand-in station whose answers and streams the test drives (no sockets, no
+// sleeps). Every check panics on its own, kept in `--release`.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn sx_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+/// A streamed request held by the test: its path, its head and pieces given as the test says, its end.
+struct SxRead {
+  path : String
+  headers : Array[(String, String)]
+  on_head : (Int, Array[(String, String)]) -> Unit
+  on_piece : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+}
+
+/// A stream both ways held by the test: what opened it, what it was told, whether it was let go of.
+struct SxDuplex {
+  path : String
+  more : String
+  wrote : Array[Bytes]
+  takes : Array[(effect::Exit[Option[Bytes]]) -> Unit]
+  mut closed : Bool
+  /// How many times its reader asked for a piece.
+  mut asked : Int
+}
+
+fn SxDuplex::give(self : SxDuplex, piece : Bytes) -> Unit {
+  sx_must(self.takes.length() > 0, "a read waiting on " + self.path)
+  let t = self.takes[self.takes.length() - 1]
+  self.takes.clear()
+  t(effect::Exit::Succeeded(Some(piece)))
+}
+
+fn SxDuplex::end(self : SxDuplex) -> Unit {
+  if self.takes.length() > 0 {
+    let t = self.takes[self.takes.length() - 1]
+    self.takes.clear()
+    t(effect::Exit::Succeeded(None))
+  }
+}
+
+struct SxStation {
+  reads : Array[SxRead]
+  opens : Array[SxDuplex]
+  /// Opens held until answered (`answer_open`): their `k`.
+  open_ks : Array[(effect::Exit[StationDuplex]) -> Unit]
+  mut duplex : Bool
+  /// A screen's view's own way (`screen_k`): none, opened as any stream both ways; else whether what taps it decodes
+  /// Opus and the token its frames are taken under as datagrams (0: none).
+  mut screen : Option[(Bool, Int64)]
+  /// What the shell's tap answers (none: no tap), whether it holds its answer for the test (`tap_ks`), and each tap
+  /// asked (`<call> <cursor>`).
+  mut tap_says : Option[mesh::Tapped]
+  mut tap_held : Bool
+  tap_ks : Array[(mesh::Tapped) -> Unit]
+  taps : Array[String]
+  /// Each screen open's `peek`.
+  peeks : Array[Bool]
+  /// The replacement each screen stream waits on (`replaced_k`), by the order they opened.
+  replaced : Array[(effect::Exit[Unit]) -> Unit]
+}
+
+fn SxStation::new() -> SxStation {
+  SxStation::{ reads: [], opens: [], open_ks: [], duplex: true, screen: None, tap_says: None, tap_held: false, tap_ks: [], taps: [], peeks: [], replaced: [] }
+}
+
+fn SxStation::streams(self : SxStation) -> StationStreams {
+  StationStreams::{
+    read_k: fn(
+      _m : String,
+      path : String,
+      h : Array[(String, String)],
+      _b : Bytes,
+      on_head : (Int, Array[(String, String)]) -> Unit,
+      on_piece : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      self.reads.push(SxRead::{ path, headers: h, on_head, on_piece, k })
+    },
+    duplex_k: if self.duplex {
+      Some(fn(
+        _m : String,
+        path : String,
+        _h : Array[(String, String)],
+        more : Array[(String, base_codec::Json)],
+        k : (effect::Exit[StationDuplex]) -> Unit,
+      ) -> Unit {
+        self.opens.push(SxDuplex::{ path, more: base_codec::json_stringify(base_codec::json_obj(more)), wrote: [], takes: [], closed: false, asked: 0 })
+        self.open_ks.push(k)
+      })
+    } else {
+      None
+    },
+    screen_k: match self.screen {
+      None => None
+      Some((opus, token)) =>
+      Some(fn(
+        path : String,
+        _h : Array[(String, String)],
+        peek : Bool,
+        ask_of : (Bool, Int64) -> base_codec::Json,
+        k : (effect::Exit[ScreenSocket]) -> Unit,
+      ) -> Unit {
+        self.peeks.push(peek)
+        let taken = if peek { 0L } else { token }
+        self.opens.push(SxDuplex::{ path, more: base_codec::json_stringify(base_codec::json_obj([("screen", ask_of(opus, taken))])), wrote: [], takes: [], closed: false, asked: 0 })
+        self.open_ks.push(fn(ex : effect::Exit[StationDuplex]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(d) =>
+            k(effect::Exit::Succeeded(ScreenSocket::{
+              d,
+              tap_k: match self.tap_says {
+                None => None
+                Some(said) =>
+                Some(fn(call : Int64, cursor : Bool, tk : (mesh::Tapped) -> Unit) -> Unit {
+                  self.taps.push(call.to_string() + " " + cursor.to_string())
+                  if self.tap_held {
+                    self.tap_ks.push(tk)
+                  } else {
+                    tk(said)
+                  }
+                })
+              },
+              datagrams: taken > 0L,
+              replaced_k: Some(fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit { self.replaced.push(rk) }),
+              link: None,
+            }))
+            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          }
+        })
+      })
+    },
+  }
+}
+
+/// The latest open answered with `status` (a refusal's body `said`).
+fn SxStation::answer_open(self : SxStation, status : Int, said : String) -> SxDuplex {
+  let d = self.opens[self.opens.length() - 1]
+  let k = self.open_ks[self.open_ks.length() - 1]
+  let body : Array[Bytes] = if status == 200 { [] } else { [said.to_bytes()] }
+  k(effect::Exit::Succeeded(StationDuplex::{
+    status,
+    headers: [],
+    take_k: fn(tk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+      d.asked += 1
+      if body.length() > 0 {
+        let b = body[0]
+        body.clear()
+        tk(effect::Exit::Succeeded(Some(b)))
+      } else if d.closed || status != 200 {
+        tk(effect::Exit::Succeeded(None))
+      } else {
+        d.takes.push(tk)
+      }
+    },
+    write_k: fn(bytes : Bytes, wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      d.wrote.push(bytes)
+      wk(effect::Exit::Succeeded(()))
+    },
+    close: fn() -> Unit { d.closed = true },
+  }))
+  d
+}
+
+fn sx_core(rt : effect::Runtime, st : FileStation, sx : SxStation) -> ClientCore {
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(sx.streams()))
+  core
+}
+
+/// Everything said since, as JSON with the bytes beside it.
+fn sx_said(core : ClientCore) -> Array[(String, Option[Bytes])] {
+  core.drain_pending_wire_events()
+}
+
+fn sx_of(evs : Array[(String, Option[Bytes])], id : Int) -> Array[(String, Option[Bytes])] {
+  let needle = "{\"id\":" + id.to_string() + ","
+  let out : Array[(String, Option[Bytes])] = []
+  for i in 0..<evs.length() {
+    if evs[i].0.starts_with(needle) {
+      out.push(evs[i])
+    }
+  }
+  out
+}
+
+fn sx_bytes(b : Option[Bytes]) -> String {
+  match b {
+    Some(x) => bytes_to_str(x)
+    None => "<none>"
+  }
+}
+
+fn sx_part_headers(total : Int64) -> Array[(String, String)] {
+  [("content-type", "text/plain"), ("stillfail-total", total.to_string())]
+}
+
+test "streams: a part read with `stream` says each piece beside {loaded} as it comes, its answer none beside it" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  let first = dl_call(core, 1, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":10,\"stream\":true}")
+  sx_must(first == "", "answered as it comes: " + first)
+  let _ = rt.run_ready()
+  sx_must(sx.reads.length() == 1 && sx.reads[0].path == "/sessions/k/parts?name=n&offset=0&length=10", "one part asked: " + sx.reads.length().to_string())
+  sx_must(st.seen.length() == 0, "nothing asked whole")
+  let r = sx.reads[0]
+  (r.on_head)(200, sx_part_headers(10L))
+  (r.on_piece)("abcd".to_bytes())
+  let evs = sx_of(sx_said(core), 1)
+  sx_must(evs.length() == 1 && evs[0].0 == "{\"id\":1,\"value\":{\"loaded\":4}}" && sx_bytes(evs[0].1) == "abcd", "the first piece: " + evs.length().to_string())
+  (r.on_piece)("efghij".to_bytes())
+  (r.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  let rest = sx_of(sx_said(core), 1)
+  sx_must(rest.length() == 2, "a piece and the answer: " + rest.length().to_string())
+  sx_must(rest[0].0 == "{\"id\":1,\"value\":{\"loaded\":10}}" && sx_bytes(rest[0].1) == "efghij", "the second piece: " + rest[0].0)
+  sx_must(rest[1].0 == "{\"id\":1,\"ok\":{\"type\":\"text/plain\",\"total\":10}}" && rest[1].1.is_none(), "answered, nothing beside it: " + rest[1].0)
+  sx_must(core.open_calls.calls.length() == 0, "no longer open")
+}
+
+test "streams: a part read with `progress` says {loaded} as it comes, its bytes beside its answer" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  let _ = dl_call(core, 2, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/d\",\"path\":\"a.txt\",\"offset\":0,\"length\":6,\"progress\":true}")
+  let _ = rt.run_ready()
+  let r = sx.reads[0]
+  sx_must(r.path == "/drive/read?root=%2Fd&path=a.txt&offset=0&length=6", "asked: " + r.path)
+  (r.on_head)(200, [("content-type", "text/plain"), ("stillfail-total", "6"), ("stillfail-mtime", "42")])
+  (r.on_piece)("abc".to_bytes())
+  (r.on_piece)("def".to_bytes())
+  (r.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  let evs = sx_of(sx_said(core), 2)
+  sx_must(evs.length() == 3, "two of how much came and the answer: " + evs.length().to_string())
+  sx_must(evs[0].0 == "{\"id\":2,\"value\":{\"loaded\":3}}" && evs[0].1.is_none(), "loaded 3: " + evs[0].0)
+  sx_must(evs[1].0 == "{\"id\":2,\"value\":{\"loaded\":6}}", "loaded 6: " + evs[1].0)
+  sx_must(evs[2].0 == "{\"id\":2,\"ok\":{\"type\":\"text/plain\",\"total\":6,\"mtime\":42}}" && sx_bytes(evs[2].1) == "abcdef", "answered with the bytes: " + evs[2].0)
+  sx_must(core.open_calls.calls.length() == 0, "a part read without `stream` is never held open")
+}
+
+test "streams: a streamed part cancelled says `cancelled`, lets its request go, and nothing after it is said" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  let _ = dl_call(core, 3, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":10,\"stream\":true}")
+  let _ = rt.run_ready()
+  let r = sx.reads[0]
+  (r.on_head)(200, sx_part_headers(10L))
+  (r.on_piece)("ab".to_bytes())
+  let _ = sx_said(core)
+  let _ = core.handle_wire("{\"id\":3,\"cancel\":true}")
+  let evs = sx_of(sx_said(core), 3)
+  sx_must(evs.length() == 1 && evs[0].0.contains("\"code\":\"cancelled\"") && evs[0].0.contains("已取消"), "cancelled: " + evs.length().to_string())
+  sx_must(core.station_files.chat_parts.active("[\"" + DL_ST + "\",\"k\",\"n\"]") == 0, "its range let go")
+  (r.on_piece)("cd".to_bytes())
+  (r.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  sx_must(sx_of(sx_said(core), 3).length() == 0, "nothing said after")
+  // a call not held open is not stopped by a cancel
+  let _ = core.handle_wire("{\"id\":99,\"cancel\":true}")
+  sx_must(sx_said(core).length() == 0, "a cancel of none says nothing")
+}
+
+test "streams: a streamed part whose workspace's authorization moves, or whose account goes, ends `auth_stale` at once" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  let _ = dl_call(core, 4, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"n\",\"offset\":0,\"length\":10,\"stream\":true}")
+  let _ = rt.run_ready()
+  let r = sx.reads[0]
+  (r.on_head)(200, sx_part_headers(10L))
+  let _ = sx_said(core)
+  let _ = core.auth.bump_workspace(OPS_WS)
+  let evs = sx_of(sx_said(core), 4)
+  sx_must(evs.length() == 1 && evs[0].0.contains("\"code\":\"auth_stale\""), "ended at the boundary: " + evs.length().to_string())
+  (r.on_piece)("abcd".to_bytes())
+  (r.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  sx_must(sx_of(sx_said(core), 4).length() == 0, "nothing of it said after")
+  // the account let go of
+  let _ = dl_call(core, 5, "station.file.part", "{\"station\":\"" + DL_ST + "\",\"key\":\"k\",\"name\":\"m\",\"offset\":0,\"length\":10,\"stream\":true}")
+  let _ = rt.run_ready()
+  sx_must(core.open_calls.calls.length() == 1, "open")
+  let _ = sx_said(core)
+  core.clear_account_scoped_runtime_state()
+  sx_must(core.open_calls.calls.length() == 0 && core.open_calls.views.length() == 0, "nothing of the account left open")
+  let gone = sx_of(sx_said(core), 5)
+  sx_must(gone.length() == 1 && gone[0].0.contains("\"code\":\"auth_stale\""), "told `auth_stale` as the account went: " + gone.length().to_string())
+}
+
+test "streams: a part read with `stream` and `keep` hands what is kept first, then the station's pieces, keeping them" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let sx = SxStation::new()
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(sx.streams()))
+  let id = DL_ST + "\n/d\nv.mp4"
+  let dk = core.drive_kept
+  let done : Array[Bool] = [false]
+  dk.keep_k(id, "played", 7L, 8L, "video/mp4", 0L, "0123".to_bytes(), fn() -> Unit { done[0] = true })
+  let _ = rt.run_ready()
+  sx_must(done[0], "kept planted")
+  let _ = dl_call(core, 6, "drive.read", "{\"station\":\"" + DL_ST + "\",\"root\":\"/d\",\"path\":\"v.mp4\",\"offset\":0,\"length\":8,\"stream\":true,\"keep\":\"played\",\"mtime\":7,\"size\":8}")
+  let _ = rt.run_ready()
+  let first = sx_of(sx_said(core), 6)
+  sx_must(first.length() >= 1 && first[0].0 == "{\"id\":6,\"value\":{\"loaded\":4}}" && sx_bytes(first[0].1) == "0123", "what is kept first: " + first.length().to_string())
+  sx_must(sx.reads.length() == 1 && sx.reads[0].path.contains("offset=4&length=4"), "only what is not kept asked")
+  let r = sx.reads[0]
+  (r.on_head)(200, [("content-type", "video/mp4"), ("stillfail-total", "8"), ("stillfail-mtime", "7")])
+  (r.on_piece)("4567".to_bytes())
+  (r.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  let rest = sx_of(sx_said(core), 6)
+  sx_must(rest.length() == 2 && rest[0].0 == "{\"id\":6,\"value\":{\"loaded\":8}}" && sx_bytes(rest[0].1) == "4567", "the station's piece: " + rest.length().to_string())
+  sx_must(rest[1].0 == "{\"id\":6,\"ok\":{\"type\":\"video/mp4\",\"total\":8,\"mtime\":7}}" && rest[1].1.is_none(), "answered: " + rest[1].0)
+  sx_must(kept.kept_bytes(id) == 8L, "what came kept")
+}
+
+fn sx_farview(core : ClientCore, id : Int) -> Unit {
+  let _ = dl_call(core, id, "farview.view", "{\"station\":\"" + DL_ST + "\",\"screen\":\"browser:fv_1\",\"view\":\"v1\"}")
+}
+
+test "streams: farview.view holds the tab's stream, says what comes beside {data}, and farview.send writes to it" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_farview(core, 10)
+  let _ = rt.run_ready()
+  sx_must(sx.opens.length() == 1 && sx.opens[0].path == "/farview/browser%3Afv_1" && sx.opens[0].more == "{\"farview\":{\"screen\":\"browser:fv_1\"}}", "opened: " + sx.opens.length().to_string())
+  let d = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let evs = sx_of(sx_said(core), 10)
+  sx_must(evs.length() == 2 && evs[0].0 == "{\"id\":10,\"value\":{\"state\":{\"phase\":\"connecting\"}}}" && evs[1].0 == "{\"id\":10,\"value\":{\"state\":{\"phase\":\"live\",\"opens\":1}}}", "connecting, then live: " + evs.length().to_string())
+  d.give("hello".to_bytes())
+  let came = sx_of(sx_said(core), 10)
+  sx_must(came.length() == 1 && came[0].0 == "{\"id\":10,\"value\":{\"data\":true}}" && sx_bytes(came[0].1) == "hello", "the host's bytes beside {data}")
+  // what the page says goes to the stream, in order
+  let sent = core.handle_wire("{\"id\":11,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}", bytes=Some("hi".to_bytes()))
+  sx_must(match sent { Some((t, _)) => t == "{\"id\":11,\"ok\":null}"; None => false }, "sent")
+  sx_must(d.wrote.length() == 1 && bytes_to_str(d.wrote[0]) == "hi", "written to the stream")
+  // a second view of the same name refused; one with no bytes refused
+  let again = dl_call(core, 12, "farview.view", "{\"station\":\"" + DL_ST + "\",\"screen\":\"browser:fv_1\",\"view\":\"v1\"}")
+  sx_must(again.contains("这个网页视图已经打开了"), "open already: " + again)
+  let empty = core.handle_wire("{\"id\":13,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}")
+  sx_must(match empty { Some((t, _)) => t.contains("缺少 bytes"); None => false }, "no bytes")
+  // the stream drops: reconnecting, opened again after its wait, a new conversation
+  d.end()
+  let _ = rt.run_ready()
+  let dropped = sx_of(sx_said(core), 10)
+  sx_must(dropped.length() == 1 && dropped[0].0.contains("\"phase\":\"reconnecting\""), "reconnecting")
+  let lost = core.handle_wire("{\"id\":14,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}", bytes=Some("x".to_bytes()))
+  sx_must(match lost { Some((t, _)) => t == "{\"id\":14,\"ok\":null}"; None => false } && d.wrote.length() == 1, "said while none is open goes nowhere")
+  rt.advance(499)
+  let _ = rt.run_ready()
+  sx_must(sx.opens.length() == 1, "not before its wait")
+  rt.advance(1)
+  let _ = rt.run_ready()
+  sx_must(sx.opens.length() == 2, "opened again")
+  let d2 = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let live2 = sx_of(sx_said(core), 10)
+  sx_must(live2.length() == 1 && live2[0].0.contains("\"opens\":2"), "live again: " + live2.length().to_string())
+  // cancelled: let go of, `cancelled`, the view closed
+  let _ = core.handle_wire("{\"id\":10,\"cancel\":true}")
+  let ended = sx_of(sx_said(core), 10)
+  sx_must(ended.length() == 1 && ended[0].0.contains("\"cancelled\"") && d2.closed, "cancelled and let go of")
+  let after = core.handle_wire("{\"id\":15,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}", bytes=Some("x".to_bytes()))
+  sx_must(match after { Some((t, _)) => t.contains("not_found") && t.contains("这个网页视图已经关闭"); None => false }, "closed")
+}
+
+test "streams: farview.view of a tab gone, of a station from before, or with no stream both ways here says so and answers null" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_farview(core, 20)
+  let _ = rt.run_ready()
+  let _ = sx.answer_open(404, "{\"error\":\"no route POST /admin/api/farview/x\"}")
+  let _ = rt.run_ready()
+  let evs = sx_of(sx_said(core), 20)
+  sx_must(evs.length() == 3 && evs[1].0.contains("\"phase\":\"outdated\"") && evs[2].0 == "{\"id\":20,\"ok\":null}", "a station from before: " + evs.length().to_string())
+  let _ = dl_call(core, 21, "farview.view", "{\"station\":\"" + DL_ST + "\",\"screen\":\"browser:fv_2\",\"view\":\"v2\"}")
+  let _ = rt.run_ready()
+  let _ = sx.answer_open(403, "{\"error\":\"read only\"}")
+  let _ = rt.run_ready()
+  let denied = sx_of(sx_said(core), 21)
+  sx_must(denied.length() == 3 && denied[1].0.contains("\"phase\":\"denied\"") && denied[1].0.contains("read only"), "denied")
+  // no stream both ways (a station not on the mesh)
+  let st2 = FileStation::new()
+  let sx2 = SxStation::new()
+  sx2.duplex = false
+  let core2 = sx_core(rt, st2, sx2)
+  sx_farview(core2, 22)
+  let none = sx_of(sx_said(core2), 22)
+  sx_must(none.length() == 3 && none[1].0.contains("\"phase\":\"failed\"") && none[1].0.contains("此处无法打开 station 的网页"), "no wire: " + none.length().to_string())
+  // not answered in time: tried again, then failed
+  let st3 = FileStation::new()
+  let sx3 = SxStation::new()
+  let core3 = sx_core(rt, st3, sx3)
+  sx_farview(core3, 23)
+  let _ = rt.run_ready()
+  rt.advance(SOCKET_OPEN_MS)
+  let _ = rt.run_ready()
+  let slow = sx_of(sx_said(core3), 23)
+  sx_must(slow.length() == 2 && slow[1].0.contains("\"phase\":\"reconnecting\""), "not answered in time: tried again")
+}
+
+test "streams: a view whose workspace's authorization moves ends `auth_stale`, its stream let go of" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_farview(core, 30)
+  let _ = rt.run_ready()
+  let d = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let _ = sx_said(core)
+  let _ = core.auth.bump_workspace(OPS_WS)
+  let evs = sx_of(sx_said(core), 30)
+  sx_must(evs.length() == 1 && evs[0].0.contains("auth_stale") && d.closed, "ended and let go of")
+  d.end()
+  rt.advance(60000)
+  let _ = rt.run_ready()
+  sx_must(sx.opens.length() == 1 && sx_of(sx_said(core), 30).length() == 0, "never opened again")
+}
+
+fn sx_terminals(core : ClientCore, list : String) -> Unit {
+  core.station_memory_said("terminals", DL_ST, match base_codec::json_parse("{\"terminals\":" + list + "}") {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => panic("json")
+  })
+}
+
+fn sx_frame(kind : Int, text : String) -> Bytes {
+  terminal_frame(kind, text.to_bytes())
+}
+
+test "streams: terminal.view opens a listed terminal, says its screen, output and state, and types once it may" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_terminals(core, "[{\"id\":\"t1\",\"by\":\"lin\",\"cwd\":\"/w\"}]")
+  let _ = dl_call(core, 40, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"t1\",\"view\":\"tv\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  sx_must(sx.opens.length() == 1 && sx.opens[0].path == "/terminals/t1/view" && sx.opens[0].more == "{\"terminal\":{\"cols\":80,\"rows\":24,\"control\":true}}", "opened: " + sx.opens[0].more)
+  let d = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let opened = sx_of(sx_said(core), 40)
+  sx_must(opened.length() == 2 && opened[0].0.contains("\"phase\":\"connecting\"") && opened[1].0.contains("\"phase\":\"live\""), "connecting, live")
+  // input before the station says it types goes nowhere
+  let _ = core.handle_wire("{\"id\":41,\"call\":\"terminal.input\",\"params\":{\"view\":\"tv\",\"text\":\"ls\"}}")
+  sx_must(d.wrote.length() == 0, "not typing yet")
+  // a screen, two runs of output merged, then its state, in one piece
+  let piece = join_chunks([sx_frame(1, "SCR"), sx_frame(2, "ab"), sx_frame(2, "cd"), sx_frame(3, "{\"types\":true,\"typing\":\"lin\",\"looking\":[\"lin\"],\"cols\":100,\"rows\":30,\"cwd\":\"/w\",\"inband\":true}")])
+  d.give(piece)
+  let evs = sx_of(sx_said(core), 40)
+  sx_must(evs.length() == 3, "screen, output, state: " + evs.length().to_string())
+  sx_must(evs[0].0 == "{\"id\":40,\"value\":{\"screen\":true}}" && sx_bytes(evs[0].1) == "SCR", "screen")
+  sx_must(evs[1].0 == "{\"id\":40,\"value\":{\"out\":true}}" && sx_bytes(evs[1].1) == "abcd", "output merged")
+  sx_must(evs[2].0 == "{\"id\":40,\"value\":{\"state\":{\"phase\":\"live\",\"id\":\"t1\",\"types\":true,\"typing\":\"lin\",\"looking\":[\"lin\"],\"cols\":100,\"rows\":30,\"cwd\":\"/w\"}}}", "state: " + evs[2].0)
+  // typing now: framed input, a resize, an in-band take
+  let _ = core.handle_wire("{\"id\":42,\"call\":\"terminal.input\",\"params\":{\"view\":\"tv\",\"text\":\"ls\"}}")
+  sx_must(d.wrote.length() == 1 && d.wrote[0].length() == 7 && d.wrote[0][0].to_int() == 16 && d.wrote[0][4].to_int() == 2, "input framed")
+  let _ = core.handle_wire("{\"id\":43,\"call\":\"terminal.resize\",\"params\":{\"view\":\"tv\",\"cols\":90,\"rows\":20}}")
+  sx_must(d.wrote.length() == 2 && d.wrote[1][0].to_int() == 17 && bytes_to_str(d.wrote[1].slice(5, d.wrote[1].length())) == "{\"cols\":90,\"rows\":20}", "resize framed")
+  let _ = core.handle_wire("{\"id\":44,\"call\":\"terminal.take\",\"params\":{\"view\":\"tv\"}}")
+  sx_must(d.wrote.length() == 3 && d.wrote[2][0].to_int() == 18 && bytes_to_str(d.wrote[2].slice(5, d.wrote[2].length())) == "{\"control\":true,\"taken\":true,\"cols\":90,\"rows\":20}", "take in-band")
+  let bad = core.handle_wire("{\"id\":45,\"call\":\"terminal.resize\",\"params\":{\"view\":\"tv\",\"cols\":1,\"rows\":20}}")
+  sx_must(match bad { Some((t, _)) => t.contains("缺少 cols"); None => false }, "size refused")
+  // it ends: said, and as its stream ends the call answers null
+  d.give(sx_frame(3, "{\"types\":false,\"ended\":{\"code\":0}}"))
+  let ended = sx_of(sx_said(core), 40)
+  sx_must(ended.length() == 1 && ended[0].0.contains("\"phase\":\"ended\"") && ended[0].0.contains("\"ended\":{\"code\":0,\"signal\":null}"), "ended: " + ended[0].0)
+  d.end()
+  let _ = rt.run_ready()
+  let last = sx_of(sx_said(core), 40)
+  sx_must(last.length() == 1 && last[0].0 == "{\"id\":40,\"ok\":null}", "answered null")
+  let gone = core.handle_wire("{\"id\":46,\"call\":\"terminal.input\",\"params\":{\"view\":\"tv\",\"text\":\"x\"}}")
+  sx_must(match gone { Some((t, _)) => t.contains("这个终端视图已经关闭"); None => false }, "closed")
+}
+
+test "streams: terminal.view of a terminal not listed is gone; a new one is not opened by a read-only member" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_terminals(core, "[]")
+  let _ = dl_call(core, 50, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"t9\",\"view\":\"a\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  sx_must(st.seen.length() == 1 && st.seen[0] == "GET /terminals", "read again for it: " + st.seen.join(" | "))
+  st.reply(200, [], "{\"terminals\":[]}".to_bytes())
+  let _ = rt.run_ready()
+  let gone = sx_of(sx_said(core), 50)
+  sx_must(gone.length() == 3 && gone[1].0.contains("\"phase\":\"gone\"") && gone[1].0.contains("此终端已结束") && gone[2].0 == "{\"id\":50,\"ok\":null}", "gone: " + gone.length().to_string())
+  sx_must(sx.opens.length() == 0, "never opened")
+  let _ = store::upsert_workspace(core.db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":2,\"role\":\"viewer\",\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}", confirmed=Some(1000L))
+  let _ = dl_call(core, 51, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"new\",\"view\":\"b\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  let denied = sx_of(sx_said(core), 51)
+  sx_must(denied.length() == 3 && denied[1].0.contains("\"phase\":\"denied\"") && sx.opens.length() == 0, "denied: " + denied.length().to_string())
+  // the station refuses its terminals: an open view ends denied
+  let _ = store::upsert_workspace(core.db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"name\":\"W\",\"rev\":3,\"role\":\"member\",\"members\":[],\"stations\":[{\"id\":\"st1\",\"name\":\"Tokyo\",\"online\":true}]}", confirmed=Some(1000L))
+  sx_terminals(core, "[{\"id\":\"t2\",\"by\":\"lin\",\"cwd\":\"/\"}]")
+  let _ = dl_call(core, 52, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"t2\",\"view\":\"c\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  let d = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let _ = sx_said(core)
+  core.read_station_memory("terminals", DL_ST)
+  let _ = rt.run_ready()
+  st.reply(403, [], "{\"error\":\"no\"}".to_bytes())
+  let _ = rt.run_ready()
+  let refused = sx_of(sx_said(core), 52)
+  sx_must(refused.length() == 2 && refused[0].0.contains("\"phase\":\"denied\"") && refused[1].0 == "{\"id\":52,\"ok\":null}" && d.closed, "denied as it was refused: " + refused.length().to_string())
+}
+
+fn sx_chats(core : ClientCore, id : Int) -> String {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"chats\",\"scope\":\"" + OPS_WS + "\"}}") {
+    Some((txt, _)) => {
+      let _ = core.handle_wire("{\"id\":" + id.to_string() + ",\"unsubscribe\":true}")
+      txt
+    }
+    None => ""
+  }
+}
+
+test "streams: chat.classify shows the row's project and tags at once, takes them back where refused, holds them till the rows change" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+  let _ = core.events.apply_snapshot(base_codec::json_obj([
+    ("chats", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("c-1")), ("session", base_codec::json_str("c-1")), ("thread", base_codec::json_int(11)), ("title", base_codec::json_str("Chat 1")), ("lastActiveAt", base_codec::json_int64(2000L)), ("project", base_codec::json_str("old"))]),
+    ])),
+  ]))
+  let before = sx_chats(core, 60)
+  sx_must(before.contains("\"project\":\"old\"") && !before.contains("projectLocked"), "the station's: " + before)
+  // refused: as it was
+  let _ = dl_call(core, 61, "chat.classify", "{\"station\":\"" + DL_ST + "\",\"thread\":11,\"project\":\"monoid\",\"tags\":[\"pion\",\"\"]}")
+  let shown = sx_chats(core, 62)
+  sx_must(shown.contains("\"project\":\"monoid\"") && shown.contains("\"projectLocked\":true") && shown.contains("\"tags\":[\"pion\"]"), "at once: " + shown)
+  let _ = rt.run_ready()
+  sx_must(st.seen.length() == 1 && st.seen[0] == "PUT /threads/11/classification", "asked: " + st.seen.join(" | "))
+  st.reply(403, [], "{\"error\":\"read only\"}".to_bytes())
+  let _ = rt.run_ready()
+  let (refused, _) = dl_answer(core, 61)
+  sx_must(refused.contains("\"error\"") && refused.contains("read only"), "refused: " + refused)
+  let back = sx_chats(core, 63)
+  sx_must(back.contains("\"project\":\"old\"") && !back.contains("projectLocked"), "as it was: " + back)
+  // done: held till the station's rows change; a project named read again into the info
+  let _ = dl_call(core, 64, "chat.classify", "{\"station\":\"" + DL_ST + "\",\"thread\":11,\"project\":null}")
+  let _ = rt.run_ready()
+  st.reply(200, [], "{\"ok\":true}".to_bytes())
+  let _ = rt.run_ready()
+  let (done, _) = dl_answer(core, 64)
+  sx_must(done == "{\"id\":64,\"ok\":{\"ok\":true}}", "done: " + done)
+  let held = sx_chats(core, 65)
+  sx_must(!held.contains("\"project\"") && held.contains("\"projectLocked\":true"), "held: " + held)
+  sx_must(st.seen.length() == 2, "no project named: nothing read again")
+  core.classify_rows_changed(DL_ST)
+  let settled = sx_chats(core, 66)
+  sx_must(settled.contains("\"project\":\"old\"") && !settled.contains("projectLocked"), "as the station says it now: " + settled)
+  match store::list_changing_for_station(core.db, DL_ST) {
+    sql::SqlResult::Ok(rows) => sx_must(rows.length() == 0, "nothing left in changing")
+    sql::SqlResult::Err(_) => sx_must(false, "read changing")
+  }
+  // params
+  sx_must(dl_call(core, 67, "chat.classify", "{\"station\":\"" + DL_ST + "\"}").contains("缺少 thread"), "thread")
+}
+
+test "streams: a download's part tells how far it came as it comes; cut short, what came is kept and never asked again" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let kept = KeptSim::new(rt)
+  let core = dl_core(rt, st, kept)
+  let sx = SxStation::new()
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(sx.streams()))
+  let size = 1000L
+  let _ = dl_start_drive(core, 1, size, 5L)
+  let _ = rt.run_ready()
+  sx_must(sx.reads.length() == 1 && sx.reads[0].path == "/drive/read?root=%2Fdata&path=docs%2Fbig.bin&offset=0&length=1000", "asked: " + sx.reads.length().to_string())
+  let r = sx.reads[0]
+  (r.on_head)(200, [("content-type", "application/octet-stream"), ("stillfail-total", "1000"), ("stillfail-mtime", "5")])
+  (r.on_piece)(dl_bytes(0L, 400L))
+  let going = dl_list(core, 90)
+  sx_must(going.contains("\"loaded\":400"), "how far it came: " + going)
+  // the link breaks mid-part: what came kept
+  (r.k)(effect::Exit::Failed(effect::EffectError::Custom("reset")))
+  let _ = rt.run_ready()
+  sx_must(kept.kept_bytes(DL_DRIVE_ID) == 400L, "what came kept: " + kept.kept_bytes(DL_DRIVE_ID).to_string())
+  // asked again after its wait: only what is not kept
+  rt.advance(DOWNLOAD_AGAIN_MS)
+  let _ = rt.run_ready()
+  sx_must(sx.reads.length() == 2 && sx.reads[1].path.contains("offset=400&length=600"), "only the rest asked: " + sx.reads[sx.reads.length() - 1].path)
+  let r2 = sx.reads[1]
+  (r2.on_head)(200, [("content-type", "application/octet-stream"), ("stillfail-total", "1000"), ("stillfail-mtime", "5")])
+  (r2.on_piece)(dl_bytes(400L, 600L))
+  (r2.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  let ready = dl_list(core, 91)
+  sx_must(ready.contains("\"state\":\"ready\"") && kept.kept_bytes(DL_DRIVE_ID) == size, "ready: " + ready)
+}
+
+test "streams: a terminal view ended as its stream opens lets that stream go" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let sx = SxStation::new()
+  let core = sx_core(rt, st, sx)
+  sx_terminals(core, "[{\"id\":\"t1\",\"by\":\"lin\",\"cwd\":\"/w\"}]")
+  let _ = dl_call(core, 80, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"t1\",\"view\":\"tv\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  let _ = sx_said(core)
+  // the workspace no longer the account's as the stream opens (no boundary told first)
+  let _ = core.db.run("DELETE FROM workspace WHERE id = ?", params=[base_codec::json_str(OPS_WS)])
+  let d = sx.answer_open(200, "")
+  let _ = rt.run_ready()
+  let evs = sx_of(sx_said(core), 80)
+  sx_must(evs.length() == 1 && evs[0].0.contains("auth_stale"), "ended: " + evs.length().to_string())
+  sx_must(d.closed, "the stream it opened let go of")
+}
+
+test "streams: a download's part answered whole keeps nothing more as it is let go of after" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  let cuts : Array[Int] = [0]
+  let answered : Array[Int] = [0]
+  let ks : Array[(Result[PartGot, FileFail]) -> Unit] = []
+  let takes : Array[(Bytes) -> Unit] = []
+  let saids : Array[(PartHead) -> Unit] = []
+  let read = core.download_received_part(
+    fn(_h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, k : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+      takes.push(take)
+      saids.push(said)
+      ks.push(k)
+      RangeRead::{ done: false, leave: fn() -> Unit { () } }
+    },
+    fn(_ : Int64) -> Unit { () },
+    fn(_ : PartHead, _ : Bytes, done : () -> Unit) -> Unit {
+      cuts[0] = cuts[0] + 1
+      done()
+    },
+    fn(r : Result[(PartHead, Bytes), FileFail]) -> Unit {
+      match r {
+        Ok((_, b)) => if b.length() == 3 { answered[0] = answered[0] + 1 }
+        Err(_) => ()
+      }
+    },
+  )
+  let head = PartHead::{ type_: "text/plain", total: 3L, mtime: None }
+  (saids[0])(head)
+  (takes[0])("abc".to_bytes())
+  (ks[0])(Ok(PartGot::{ head, bytes: Bytes::new(0) }))
+  sx_must(answered[0] == 1 && read.done, "answered whole, over")
+  read.cancel()
+  sx_must(cuts[0] == 0, "nothing kept again as it is let go of")
+  // cut short, it is kept once only
+  let read2 = core.download_received_part(
+    fn(_h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, k : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+      takes.push(take)
+      saids.push(said)
+      ks.push(k)
+      RangeRead::{ done: false, leave: fn() -> Unit { () } }
+    },
+    fn(_ : Int64) -> Unit { () },
+    fn(_ : PartHead, _ : Bytes, done : () -> Unit) -> Unit {
+      cuts[0] = cuts[0] + 1
+      done()
+    },
+    fn(_ : Result[(PartHead, Bytes), FileFail]) -> Unit { () },
+  )
+  (saids[1])(head)
+  (takes[1])("ab".to_bytes())
+  read2.cancel()
+  read2.cancel()
+  sx_must(cuts[0] == 1, "kept once: " + cuts[0].to_string())
+}
+
+test "streams: a workspace let go of lets go of what was classified on its stations, its rows too" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+  let _ = dl_call(core, 90, "chat.classify", "{\"station\":\"" + DL_ST + "\",\"thread\":3,\"tags\":[\"a\"]}")
+  let _ = rt.run_ready()
+  sx_must(core.classify_changes.length() == 1 && st.waiting() == 1, "held, asked")
+  match core.drop_workspace(OPS_WS) {
+    Ok(_) => ()
+    Err(e) => panic("drop: " + e)
+  }
+  sx_must(core.classify_changes.length() == 0, "let go of")
+  match store::list_changing_for_station(core.db, DL_ST) {
+    sql::SqlResult::Ok(rows) => sx_must(rows.length() == 0, "its rows gone")
+    sql::SqlResult::Err(_) => sx_must(false, "read")
+  }
+  st.reply(200, [], "{}".to_bytes())
+  let _ = rt.run_ready()
+  sx_must(core.classify_changes.length() == 0, "its answer after takes nothing back")
+}

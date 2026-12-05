@@ -1,0 +1,293 @@
+import "base_codec"
+import "pieces"
+import "host_runtime"
+import "proc"
+import "station_common"
+import "station_drivers"
+
+fn acp_call(io : AgentIo, id : String, method : String, params : base_codec::Json) -> Result[Unit,String] {
+  (io.write)(station_drivers::acp_rpc_frame(id,method,params)+"\n")
+}
+
+// An ACP runtime's process as a session's turns go on it (acp.ts `AcpSession`): its lines, what came of a line not
+// whole yet, the transcript the station keeps, the background state it follows, and the session opened on it ("" until
+// one is: a turn on it then opens one, else it is prompted at once), with what it was opened with (acp_warm.pion).
+struct AcpProcess {
+  io : AgentIo
+  parts : pieces::Pieces
+  kept : KeptTranscript
+  state : AgyState
+  mut session : String
+  // The models it offers and the one it runs (session/new's `models`; Null where not known), the one it opened on.
+  mut models : base_codec::Json
+  mut default_model : String
+  // The station's tools it was opened with ("" where not known), and the request the turn under way answers ("" idle).
+  mut tools : String
+  mut owner : String
+  // Whether a turn is opening its session or setting it up, its prompt not written yet: no next process could follow it.
+  mut opening : Bool
+}
+
+fn AcpProcess::new(io : AgentIo, spec : station_drivers::DriverLaunchSpec, input : RunnerInput, state : AgyState) -> AcpProcess {
+  AcpProcess::{io:io,parts:pieces::Pieces::new(),kept:KeptTranscript::new(input.profile_home,station_drivers::runtime_kind_to_str(spec.runtime)),state:state,session:"",models:base_codec::json_null(),default_model:"",tools:"",owner:"",opening:false}
+}
+
+// One turn of an ACP runtime (acp.ts: Antigravity CLI, Devin, Hermes Agent, Kiro, Grok Build), its process started for
+// it: `initialize` (what the runtime asks then: acp_runtimes.pion `initialized`), `session/load` of the session it
+// keeps or `session/new`, what it runs with (`opened`), then the prompt, ended by its answer.
+fn acp_turn(w : World, child : proc::Child, spec : station_drivers::DriverLaunchSpec, prompt : String, input : RunnerInput, stop : host_runtime::CancelToken) -> Result[Unit,String] {
+  let p = AcpProcess::new(child_io(w,child,100,stop),spec,input,agy_state(spec,input.data,input.key)?)
+  let result = acp_exchange(Some(w),p,spec,prompt,input,stop)
+  match result { Err(e) => p.kept.cut_short(host_runtime::cancelled(stop),e); Ok(_) => () }
+  p.state.close(w)
+  result
+}
+
+// What the runtime says of a request it refused (acp.ts `errorText`), its secrets taken out.
+fn acp_refusal(run : AcpRun, method : String, error : base_codec::Json) -> String {
+  let message = field(error,"message")
+  let text = if message != "" { if message.starts_with("Internal error: ") { message.slice(16,message.length()) } else { message } } else { base_codec::json_stringify(error) }
+  let data = prop(error,"data")
+  let more = match data { Str(s) => ": " + s; _ => { let m = field(data,"message"); if m != "" { ": " + m } else { let d = field(data,"details"); if d != "" { ": " + d } else { "" } } } }
+  head_chars(bridge_redact_str(run.label + " " + method + ": " + text + more,run.secrets),1000)
+}
+
+// Where a turn's opening is (0 initialize, 1 its asks before the session, 2 the session opened, 3 its asks after, 4 the
+// prompt given): the request whose answer comes next, the asks still to send after it, the session it is.
+struct AcpOpening {
+  mut stage : Int
+  mut waiting : AcpAsk
+  asks : Array[AcpAsk]
+  // (how many of `asks` were sent)
+  mut sent : Int
+  mut session : String
+  // (whether the session asked for is one loaded again: a new one's transcript is opened by its first line)
+  mut loading : Bool
+  mut retried : Bool
+  mut prompt_id : String
+}
+
+fn acp_ask(id : String, method : String, params : base_codec::Json, optional~ : Bool = false) -> AcpAsk {
+  AcpAsk::{id:id,method:method,params:params,optional:optional}
+}
+
+// `session/new` or (`load`) `session/load`'s params: the working directory, the station's tools, what the runtime takes
+// besides (acp.ts `opening`, `meta`).
+fn acp_opening(spec : station_drivers::DriverLaunchSpec, run : AcpRun, session : String, load : Bool) -> base_codec::Json {
+  let mcp = match base_codec::json_parse(spec.mcp_config_json.unwrap_or("[]")) { Ok(j) => j; Err(_) => base_codec::json_arr([]) }
+  let o = [("cwd",base_codec::json_str(spec.cwd)),("mcpServers",mcp)]
+  for pair in run.opening { o.push(pair) }
+  match run.meta { Some(m) => o.push(("_meta",m)); None => () }
+  if load { o.push(("sessionId",base_codec::json_str(session))) }
+  base_codec::json_obj(o)
+}
+
+fn AcpOpening::send(self : AcpOpening, io : AgentIo, ask : AcpAsk) -> Result[Unit,String] {
+  self.waiting = ask
+  acp_call(io,ask.id,ask.method,ask.params)
+}
+
+// The next of the opening's requests, else (stage 1) the session opened or (stage 3) the prompt given.
+fn AcpOpening::next(self : AcpOpening, w : Option[World], p : AcpProcess, spec : station_drivers::DriverLaunchSpec, run : AcpRun, input : RunnerInput, said : String) -> Result[Unit,String] {
+  if self.sent < self.asks.length() { self.sent = self.sent + 1; return self.send(p.io,self.asks[self.sent-1]) }
+  if self.stage == 1 {
+    self.stage = 2
+    let can_resume = match w { Some(world) => run.resumable(world,input,self.session); None => false }
+    if !can_resume { self.session = "" }
+    self.loading = self.session != ""
+    return self.send(p.io,acp_ask("open",if self.loading { "session/load" } else { "session/new" },acp_opening(spec,run,self.session,self.loading)))
+  }
+  self.stage = 4
+  // (open now: its next turns are prompted on it at once, unless the station's tools are told elsewhere by then)
+  p.session = self.session
+  p.tools = input.mcp_url
+  let blocks = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(run.prompt_text(said)))])])
+  // (the prompt goes by its own id, `prompt:` and a fresh UUID, as acp.ts names it)
+  self.prompt_id = "prompt:" + match w { Some(world) => new_id(world); None => fresh_id() }
+  p.owner = self.prompt_id
+  p.opening = false
+  p.kept.prompted(self.prompt_id,said)
+  self.send(p.io,acp_ask(self.prompt_id,"session/prompt",base_codec::json_obj([("sessionId",base_codec::json_str(self.session)),("prompt",blocks)])))?
+  if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") }
+  Ok(())
+}
+
+// A turn on `p`: its session opened first where none is open on it, then the prompt given (`prompt` "" for a turn already
+// under way on a process taken up, adopt_turn.pion: nothing written, its answer read as whatever prompt's it is).
+fn acp_exchange(w : Option[World], p : AcpProcess, spec : station_drivers::DriverLaunchSpec, prompt : String, input : RunnerInput, stop : host_runtime::CancelToken) -> Result[Unit,String] {
+  let run = AcpRun::of(spec,input)
+  let said = if prompt == "" { "" } else { prompt_text(UserInput::from_json(prompt)?.message) }
+  let state = p.state
+  let kept = p.kept
+  let init = [("protocolVersion",base_codec::json_int(1)),("clientCapabilities",base_codec::json_obj([])),("clientInfo",base_codec::json_obj([("name",base_codec::json_str("still.fail")),("version",base_codec::json_str("1"))]))]
+  match run.meta { Some(m) => init.push(("_meta",m)); None => () }
+  let o = AcpOpening::{stage:0,waiting:acp_ask("init","initialize",base_codec::json_obj(init)),asks:[],sent:0,session:input.resume,loading:false,retried:false,prompt_id:""}
+  if prompt != "" { p.opening = true }
+  if p.session == "" {
+    o.send(p.io,o.waiting)?
+  } else if prompt != "" && p.tools != "" && p.tools != input.mcp_url {
+    // (the station's tools told elsewhere since it opened, a station of another port taking it up: its session opened
+    // again on this process with the tools as they are now, a new one where it will not load)
+    o.stage = 1
+    o.session = p.session
+    o.next(w,p,spec,run,input,said)?
+  } else if prompt != "" {
+    o.stage = 3
+    o.session = p.session
+    // (another model or thinking level asked since: set in the running process first, agy.ts `retune`)
+    match acp_retune(run,p)? { Some(ask) => o.asks.push(ask); None => () }
+    o.next(w,p,spec,run,input,said)?
+  } else {
+    // (followed: the answer of the request the turn under way is owned by, acp.ts `handed`, else of whichever prompt)
+    o.stage = 4
+    o.session = p.session
+    o.waiting = acp_ask(p.owner,"session/prompt",base_codec::json_null())
+    kept.session.turn.busy = true
+  }
+  // host_sessions has no stall reopen loop yet; keep the 15-minute ceiling here until it does.
+  let stall = station_drivers::AcpTurnGuard::with_stall_ms(spec.runtime, station_drivers::ACP_STALL_MS)
+  stall.stop.busy = true
+  let _ = stall.arm_stall(clock_monotonic_us()/1000L)
+  while true {
+    if state.fd>=0 && host_agy_changed(state.fd)>0 {
+      let before = stall.background_count
+      state.sync(match w { Some(world) => clock_now_ms(world); None => 0L })
+      stall.background_count = state.tracker.background().length()
+      if before != stall.background_count { let _ = stall.arm_stall(clock_monotonic_us()/1000L) }
+    }
+    if stall.tick(clock_monotonic_us()/1000L).is_some() { return Err("agent stalled while waiting for model output") }
+    match (p.io.read)()? {
+      Out(bytes) => {
+        let (lines, taken) = whole_lines(p.parts,bytes)
+        for raw in lines {
+          let frame = match base_codec::json_parse(raw.to_string()) { Ok(f) => f; _ => continue }
+          let method = field(frame,"method")
+          if method == "session/update" { run.updated(kept,prop(frame,"params"),o.session,o.prompt_id) }
+          let pid = o.prompt_id
+          let sid = o.session
+          kept.heard(raw.to_string(),fn() -> Unit { run.answered(kept,pid,frame,sid) })
+          let now = clock_monotonic_us()/1000L
+          let _ = stall.arm_stall(now)
+          if method != "" {
+            if method == "session/update" {
+              let update = prop(prop(frame,"params"),"update")
+              let call = field(update,"toolCallId")
+              let event = field(update,"sessionUpdate")
+              if event == "tool_call" && call != "" { stall.open_calls.push(call) }
+              if event == "tool_call_update" && (field(update,"status") == "completed" || field(update,"status") == "failed") {
+                for i in 0..<stall.open_calls.length() { if stall.open_calls[i] == call { stall.open_calls[i] = stall.open_calls[stall.open_calls.length()-1]; let _ = stall.open_calls.pop(); break } }
+              }
+            } else if method == "session/request_permission" && !matches_null(prop(frame,"id")) {
+              (p.io.write)(base_codec::json_stringify(acp_permit(prop(frame,"id"),prop(prop(frame,"params"),"options")))+"\n")?
+            } else if !matches_null(prop(frame,"id")) {
+              // (what it asks of its own, a question or a plan to approve, is answered in the chat: acp.ts)
+              let denied = RpcFailure::{jsonrpc:"2.0",id:prop(frame,"id"),error:RpcError::{code:-32601,message:method+" is not supported"}}
+              (p.io.write)(denied.to_json()+"\n")?
+            }
+            continue
+          }
+          match prop(frame,"id") {
+            Str(id) if id == o.waiting.id || (o.waiting.id == "" && o.stage == 4 && (id.starts_with("prompt:") || id.starts_with("steer:"))) => ()
+            _ => continue
+          }
+          let res = prop(frame,"result")
+          if !matches_null(prop(frame,"error")) {
+            // (a conversation it would not load goes on in a new one, as Node opens one afresh: agy.ts `starting`)
+            if o.stage == 2 && o.loading && !o.retried {
+              o.retried = true
+              o.session = ""
+              o.loading = false
+              o.send(p.io,acp_ask("open","session/new",acp_opening(spec,run,"",false)))?
+              continue
+            }
+            let refused = acp_refusal(run,o.waiting.method,prop(frame,"error"))
+            if o.waiting.method == "session/set_model" && acp_is_model_unsupported(refused) {
+              return Err("model_unsupported")
+            }
+            if !o.waiting.optional { return Err(refused) }
+            o.next(w,p,spec,run,input,said)?
+            continue
+          }
+          if o.stage == 0 {
+            for ask in run.initialized(res)? { o.asks.push(ask) }
+            o.stage = 1
+          } else if o.stage == 2 {
+            o.session = optional(field(res,"sessionId")).unwrap_or(o.session)
+            if !run.session_valid(o.session) { return Err("invalid ACP session id") }
+            // (what it runs on checked before the session id is kept anywhere: agy.ts `ready` AgyNoCatalog)
+            for ask in run.opened(o.session,res)? { o.asks.push(ask) }
+            p.opened_on(res)
+            if run.keeps { kept.named(o.session,spec.cwd,!o.loading,header=run.header) }
+            state.tracker.session_id = o.session
+            state.sync(match w { Some(world) => clock_now_ms(world); None => 0L })
+            stall.background_count = state.tracker.background().length()
+            if !input.report(Request::RuntimeId(input.key,input.turn,o.session)) { return Err("station stopped") }
+            o.stage = 3
+          } else if o.stage == 3 {
+            p.answered(o.waiting)
+            for ask in run.followed(o.waiting,res,o.session) { o.asks.push(ask) }
+          } else if o.stage == 4 {
+            p.owner = ""
+            stall.on_turn_ended()
+            (p.io.consumed)(taken)
+            match field(res,"stopReason") {
+              "end_turn" => return match w { Some(world) => state.wait_idle(world,input,stop,p.io.pid); None => Ok(()) }
+              "refusal" => return Err("the model refused")
+              _ => return Err("agent interrupted the ACP turn")
+            }
+          }
+          o.next(w,p,spec,run,input,said)?
+        }
+        (p.io.consumed)(taken)
+        if p.parts.size>1048576 { return Err("oversized ACP frame") }
+      }
+      ErrorStream(_) | Idle => ()
+      Closed => return Err("ACP agent disconnected")
+    }
+  }
+  Err("agent stopped")
+}
+
+// A permission the runtime asks for a step (acp.ts `permit`): the station's agents run unattended, so the one-time
+// allowance it offers is taken, else the request is cancelled.
+fn acp_permit(id : base_codec::Json, options : base_codec::Json) -> base_codec::Json {
+  let mut chosen = ""
+  match options { Arr(xs) => { for o in xs { if field(o,"kind") == "allow_once" { chosen = field(o,"optionId"); break } } }; _ => () }
+  let outcome = if chosen == "" { base_codec::json_obj([("outcome",base_codec::json_str("cancelled"))]) } else {
+    base_codec::json_obj([("outcome",base_codec::json_str("selected")),("optionId",base_codec::json_str(chosen))])
+  }
+  base_codec::json_obj([("jsonrpc",base_codec::json_str("2.0")),("id",id),("result",base_codec::json_obj([("outcome",outcome)]))])
+}
+
+// Whether a `session/set_model` refusal indicates the account does not offer the requested model.
+fn acp_is_model_unsupported(msg : String) -> Bool {
+  let lower = station_common::ascii_lower(msg)
+  lower.contains("unknown model id") || lower.contains("model not supported") || lower.contains("unsupported model") || lower.contains("model_not_found")
+}
+
+// The ACP `modelId` for the chat's model at its thinking level among the ones offered (agy.ts `agyVariant`, the models
+// `agyModels` lists, the current first): the runtime's current one where no level is asked and it is of the same
+// family; `Some("")` for none asked; `Some(model)` when no models are listed; `None` when `models` lists a non-empty
+// catalog that omits the requested model.
+fn agy_model_id_opt(model : String, effort : String, models : base_codec::Json) -> Option[String] {
+  if model == "" { return Some("") }
+  let current = field(models,"currentModelId")
+  let offered = agy_offered(models)
+  let (base, inline) = station_drivers::agy_base_model(model)
+  let level = if station_drivers::agy_levels().contains(effort) { Some(effort) } else { inline }
+  if level.is_none() && current.trim() != "" {
+    let (current_base, _) = station_drivers::agy_base_model(current)
+    if current_base == base { return Some(current) }
+  }
+  if offered.length() == 0 { return Some(model) }
+  station_drivers::agy_variant(model,optional(effort),offered)
+}
+
+// The models it offers, the current first (agy.ts `agyModels`).
+fn agy_offered(models : base_codec::Json) -> Array[String] {
+  let current = field(models,"currentModelId")
+  let offered : Array[String] = []
+  if current.trim() != "" { offered.push(current) }
+  match prop(models,"availableModels") { Arr(xs) => { for x in xs { let id = field(x,"modelId"); if id.trim() != "" && !offered.contains(id) { offered.push(id) } } }; _ => () }
+  offered
+}

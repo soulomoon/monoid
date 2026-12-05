@@ -2,8 +2,8 @@
 
 The first slice of still.fail's client core in MoonBit, on the base (`libs/base`): what the TypeScript core
 (`client/core-ts`) does, written again where the app is to run it in its own process instead of in Hermes. Nothing
-runs it yet. A moon module of its own, `client_core`, whose workspace (`moon.work`) takes the base and mbui (for
-`effect`).
+runs it yet. A moon module of its own, `client_core`, whose workspace (`moon.work`) takes the base (its `effect`
+among it).
 
 ## Its parts
 
@@ -20,16 +20,16 @@ runs it yet. A moon module of its own, `client_core`, whose workspace (`moon.wor
   `MdStore` and written in one transaction after (`MdStore::flush_turn`, by the core's turn, and as it closes). Its
   trees are read in one statement (`MdStore::preload`), and the statements it runs do not grow with the chats the
   account holds (`src/store/cold_open_wbtest.mbt` holds all three).
-- What the core hands the window goes through `FrameOutbox`: `tell` from the core's runtime, `take` from mbui's
-  `@ui.on_frame_take`, its `wake` mbui's `@ui.wake_frame`. Nothing is serialised between the two.
+- What the core hands the window goes through `FrameOutbox`: `tell` from the core's runtime, `take` from the frame's
+  side, its `wake` the window's. Nothing is serialised between the two.
 - What it shares with the TypeScript core (the tables, `md_kept`'s keys `md_key`, how many rows a message takes at
   least) is the same as there: change both together.
-- A package here imports the base, mbui's `effect` and MoonBit's core; never mbui's UI packages.
+- A package here imports the base (its `effect` among it) and MoonBit's core alone.
 
 ## Working here
 
-- Never run `moon check` or `moon info` on the whole workspace, nor `moon fmt` (it would rewrite mbui's and the base's
-  files). By package, writing no interface: `moon check --no-mbti --target native src/store` (and `--target js`),
+- Never run `moon check` or `moon info` on the whole workspace, nor `moon fmt` (it would rewrite the base's files).
+  By package, writing no interface: `moon check --no-mbti --target native src/store` (and `--target js`),
   `moon test --target native src/store`. `scripts/check.sh` runs every package on both.
 - A compiler warning is an error or off (`moon.mod`'s `warnings`, the base's line).
 - Tests run on a database stood in (`src/store/fake_wbtest.mbt`: `@shell.Shell::stood_in` answering the statements

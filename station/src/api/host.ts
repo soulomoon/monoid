@@ -15,6 +15,8 @@ import { platform } from "../platform/index.ts";
 import { cpuShare, type Ticks } from "../platform/cpu-share.ts";
 import { type Gpu, Gpus } from "../jobs/gpu.ts";
 import type { EgressLook } from "./egress.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { HostWorkloadAccumulator, hasActiveWorkload } from "../store/host-15m.ts";
 
 export type { Ticks };
 /// The ticks last seen, and when.
@@ -141,6 +143,11 @@ export class Host {
   private reading: Promise<any> | null = null;
   private sampling: Promise<any> | null = null;
   private cpu = new CpuWindow();
+  private workload = new HostWorkloadAccumulator();
+  private workloadDb: DatabaseSync | null = null;
+  private onWorkloadFlush: (() => void) | null = null;
+  private memSampling: Promise<void> | null = null;
+  private flushingWorkload: Promise<void> | null = null;
 
   private read: typeof hostInfo;
   private egress: Pick<EgressLook, "now" | "follow"> | null;
@@ -154,6 +161,124 @@ export class Host {
     this.egress = process.env.STILLFAIL_TEST_HOST === "1" ? null : egress;
   }
 
+  /// Attaches the station's primary store connection and optional event callback so `follow()` persists `host_15m`
+  /// samples without adding any extra timer, and flushes cleanly on handover/shutdown or right before workload reads.
+  attachWorkloadStore(db: DatabaseSync | null, onFlush?: () => void): void {
+    this.workloadDb = db;
+    this.onWorkloadFlush = onFlush ?? null;
+    if (db !== null && db.isOpen && !this.workload.hasBaseline(wall.now())) {
+      void this.seedWorkloadBaseline();
+    }
+  }
+
+  private async seedWorkloadBaseline(): Promise<void> {
+    try {
+      const at = wall.now();
+      if (!this.workload.hasCpuBaseline(at)) {
+        const ticks = await platform.host.cpuTicks();
+        if (ticks !== null) {
+          const tickAt = wall.now();
+          const n = process.env.STILLFAIL_TEST_HOST === "1" ? 4 : availableParallelism();
+          this.cpu.note(tickAt, ticks);
+          const recent = this.cpu.busy(tickAt, ticks);
+          this.workload.noteCpu(tickAt, ticks, recent?.busy ?? null, n);
+        }
+      }
+      if (this.workload.needsMemorySample(at, false)) {
+        await this.sampleMemoryAt(at);
+      }
+    } catch {
+      // Never block startup on host telemetry seeding.
+    }
+  }
+
+  private async sampleMemoryAt(at: number): Promise<void> {
+    if (process.env.STILLFAIL_TEST_HOST === "1") {
+      this.workload.noteMemory(at, 4_000_000_000, 8_000_000_000);
+      return;
+    }
+    if (this.cached !== null && at - this.cached.at < 10_000) {
+      const cm = this.cached.info?.memory;
+      if (cm && cm.known !== false && typeof cm.usedBytes === "number" && typeof cm.totalBytes === "number" && cm.totalBytes > 0 && cm.usedBytes >= 0) {
+        this.workload.noteMemory(at, cm.usedBytes, cm.totalBytes);
+        return;
+      }
+    }
+    this.memSampling ??= platform.host.sample().then((sample) => {
+      const m = sample?.memory;
+      if (m && m.known !== false && typeof m.usedBytes === "number" && typeof m.totalBytes === "number" && m.totalBytes > 0 && m.usedBytes >= 0) {
+        const sampleAt = this.workload.hasMemoryBaseline() ? wall.now() : Math.min(at, wall.now());
+        this.workload.noteMemory(sampleAt, m.usedBytes, m.totalBytes);
+      }
+    }, () => {}).finally(() => { this.memSampling = null; });
+    await this.memSampling;
+  }
+
+  private recordWorkloadBeat(at: number, ticks: Ticks | null): void {
+    const n = process.env.STILLFAIL_TEST_HOST === "1" ? 4 : availableParallelism();
+    const recent = this.cpu.busy(at, ticks);
+    this.workload.noteCpu(at, ticks, recent?.busy ?? null, n);
+    const db = this.workloadDb;
+    if (db === null || !db.isOpen) {
+      if (this.workload.needsMemorySample(at, false)) {
+        void this.sampleMemoryAt(at);
+      }
+      return;
+    }
+    let active = false;
+    try { active = hasActiveWorkload(db); } catch { return; }
+    const flushIfDue = (nowAt: number) => {
+      if (this.workloadDb !== db || !db.isOpen) return;
+      if (!this.workload.shouldFlushOnBeat(nowAt, active)) return;
+      try {
+        const { wrote, quarterChanged } = this.workload.drainTo(db, nowAt);
+        if (wrote || quarterChanged) this.onWorkloadFlush?.();
+      } catch {
+        // Transient SQLITE_BUSY during handover: segments remain buffered for the next beat.
+      }
+    };
+    if (this.workload.needsMemorySample(at, active)) {
+      void this.sampleMemoryAt(at).then(() => flushIfDue(wall.now()));
+    } else {
+      flushIfDue(at);
+    }
+  }
+
+  /// Flushes any buffered in-memory CPU and memory tail at monotonic `wall.now()` into `host_15m` before answering a
+  /// live workload read or handing over to the next station process. Pre-read flushes never emit `workload` SSE events.
+  async flushWorkload(opts?: { notify?: boolean }): Promise<void> {
+    const db = this.workloadDb;
+    if (db === null || !db.isOpen) return;
+    const notify = opts?.notify === true;
+    this.flushingWorkload ??= (async () => {
+      try {
+        const ticks = process.env.STILLFAIL_TEST_HOST === "1" ? null : await platform.host.cpuTicks();
+        const at = wall.now();
+        if (ticks !== null) {
+          this.cpu.note(at, ticks);
+          const recent = this.cpu.busy(at, ticks);
+          this.workload.noteCpu(at, ticks, recent?.busy ?? null, availableParallelism());
+        }
+        let active = false;
+        try { active = hasActiveWorkload(db); } catch {}
+        if (this.workload.needsMemorySample(at, active)) {
+          await this.sampleMemoryAt(at);
+        } else {
+          this.workload.advanceHeldMemory(at);
+        }
+        if (db.isOpen && this.workload.hasPending()) {
+          const { wrote, quarterChanged } = this.workload.drainTo(db, wall.now());
+          if (notify && (wrote || quarterChanged)) this.onWorkloadFlush?.();
+        }
+      } catch {
+        // Never block reads or shutdown on host telemetry errors.
+      }
+    })().finally(() => {
+      this.flushingWorkload = null;
+    });
+    await this.flushingWorkload;
+  }
+
   /// Notes the CPUs' ticks now and every CPU_EVERY_MS after, until the returned function is called. Ticks read off the
   /// main thread (/proc/stat) are noted as they come, one read at a time: a beat that finds one still out lets it be,
   /// and one that comes after the stop is not noted. Where its traffic leaves is followed as long (EgressLook.follow).
@@ -161,12 +286,16 @@ export class Host {
     const stopEgress = this.egress?.follow() ?? (() => {});
     let stopped = false;
     let reading = false;
+    const handleTicks = (at: number, read: Ticks | null) => {
+      this.cpu.note(at, read);
+      this.recordWorkloadBeat(at, read);
+    };
     const note = () => {
       if (reading) return;
       const ticks = platform.host.cpuTicks();
-      if (!(ticks instanceof Promise)) return this.cpu.note(wall.now(), ticks);
+      if (!(ticks instanceof Promise)) return handleTicks(wall.now(), ticks);
       reading = true;
-      void ticks.then((read) => { if (!stopped) this.cpu.note(wall.now(), read); }, () => {}).finally(() => (reading = false));
+      void ticks.then((read) => { if (!stopped) handleTicks(wall.now(), read); }, () => {}).finally(() => (reading = false));
     };
     note();
     const stop = wall.every(CPU_EVERY_MS, note); // timer: a sample of this machine (its CPUs)
@@ -174,6 +303,7 @@ export class Host {
       stopped = true;
       stop();
       stopEgress();
+      void this.flushWorkload();
     };
   }
 

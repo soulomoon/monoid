@@ -1,0 +1,548 @@
+import "base_codec"
+import "form"
+import "station_cloud"
+import "station_mesh"
+
+// The record of a lock turned off here (`<lock>.off`) read in three states (kept, none, unreadable or broken) by the
+// store, the peer sync and the member door: an unreadable one is never taken as none, a retry it holds outlives its
+// backoff, and a `disable` committed by `.off` is answered as done even when the stale lock.json stays.
+
+fn lo_plane(store : station_cloud::CloudStore, tag : Int, id : String, online : Bool) -> Plane {
+  let net = PeerTransport::new()
+  // Online: dials go to a mesh front not linked yet (held, never sent), so each request stays an exchange the test
+  // answers itself from the other station's plane.
+  if online { net.endpoint = 1L }
+  Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: net, front: if online { Some(FrontLink::new("/lo" + tag.to_string() + "/front.sock", tag)) } else { None },
+    forwards: Forwards::new(), members: Members::new(), gate: Gate::new(),
+    inbox: PlaneInbox::new(), client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: lp_seed(tag), id: id }),
+    version: "0.1.9300", serial: 0L, stale_open: false, opening: 0L, reading: 0L, sending: 0L, queued: [], next: 0L, last: "",
+    said: [], watchers: [], roster_latches: [], said_watchers: [], synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(), lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []), ways_sync: WaysSyncState::new(), tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+}
+
+// Carry every request `from` has open to `to` as the wire would: `to` serves it (`request_head`'s lock path) and
+// `from` is told its answer. Returns how many were carried.
+fn lo_carry(from : Plane, to : Plane, now : Int64, secs : Int64) -> Int {
+  let ids : Array[Int64] = []
+  for id in from.net.active.keys() { ids.push(id) }
+  let mut carried = 0
+  for id in ids {
+    let q = match from.net.active.get(id) { Some(q) => q; None => continue }
+    let _ = from.net.active.remove(id)
+    let line = q.head.to_string()
+    let env = match base_codec::json_parse(line.slice(0, line.length() - 1)) {
+      Ok(j) => match station_mesh::decode_peer_request(j) { Ok(e) => e; Err(_) => continue }
+      Err(_) => continue
+    }
+    let result = match to.handle_peer_lock_rpc(env.workspace, env.request, now, secs) {
+      Some(Ok(res)) => Ok(PeerAnswer::of(res, None))
+      Some(Err(why)) => Err(why)
+      None => Err("unknown lock method")
+    }
+    match q.answer { Some(r) => { q.answer = None; deliver(r, result) }; None => () }
+    carried = carried + 1
+  }
+  carried
+}
+
+// Both stations exchange until neither has a request open.
+fn lo_settle(a : Plane, b : Plane, now : Int64, secs : Int64) -> Unit {
+  for _ in 0..<64 {
+    let n = lo_carry(a, b, now, secs) + lo_carry(b, a, now, secs)
+    a.drain_lock_sync_replies(now, secs)
+    b.drain_lock_sync_replies(now, secs)
+    if n == 0 && a.net.active.length() == 0 && b.net.active.length() == 0 { return }
+  }
+  debug_assert(false, "the two stations kept exchanging")
+}
+
+// Every entry a store keeps of `ws`'s lock, pinned or turned off, by hash.
+fn lo_kept(store : station_cloud::CloudStore, ws_opt : Option[String]) -> Array[String] {
+  let all : Array[form::Json] = []
+  match store.chain(ws=ws_opt) {
+    Some(kl) => { for e in kl.entries { all.push(e) }; for e in kl.aside { all.push(e) } }
+    None => match store.lock_off_checked(ws=ws_opt) {
+      Ok(Some(o)) => { for e in o.entries { all.push(e) }; for e in o.aside { all.push(e) } }
+      _ => ()
+    }
+  }
+  let hs : Array[String] = []
+  for e in all { hs.push(station_cloud::hash_of_entry(e)) }
+  hs.sort()
+  hs
+}
+
+fn lo_entry(raw : String) -> form::Json {
+  match form::parse_json(raw) { Ok(j) => j; Err(_) => form::Json::Null }
+}
+
+test "an OffGet read failure keeps its retry past a backoff and both stations converge once .off reads again" {
+  let st_a = lp_pub_hex(lp_seed(230))
+  let st_b = lp_pub_hex(lp_seed(231))
+  let st_c = lp_pub_hex(lp_seed(232))
+  let ws_home = "ws-lo-home"
+  let ws = "ws-lo-joined"
+  // A: the lock of ws joined there, turned off. B: ws at home, still pinned, with an entry A never saw.
+  let fs_a = FaultFs::new()
+  fs_a.files.set("/a/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws_home + "\",\"workspace_name\":\"H\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[],\"joined\":[{\"workspace\":\"" + ws + "\",\"workspace_name\":\"J\",\"name\":\"alpha\",\"locked\":true,\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}]}")
+  let fs_b = FaultFs::new()
+  fs_b.files.set("/b/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_b + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"J\",\"name\":\"beta\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + st_a + "\",\"name\":\"alpha\",\"ips\":[]}],\"revocations\":[]}")
+  let store_a = station_cloud::CloudStore::open("/a", fs_a.as_fs())
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_a.peers_current = true
+  store_b.peers_current = true
+  let owner = lp_seed(233)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let e1 = match make_signed_station_add(ws, 1L, gen.hash, st_c, "gamma", owner) { Ok(e) => e; Err(_) => { debug_assert(false, "e1"); return } }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  debug_assert(store_a.keep_lock([lo_entry(gen.raw_json)], Some(1700000100.0), ws=Some(ws), fork=false).is_ok(), "A pins")
+  debug_assert(store_a.keep_lock([lo_entry(dis_raw)], Some(1700000101.0), ws=Some(ws), fork=false).is_ok(), "A turns it off")
+  debug_assert(store_b.keep_lock([lo_entry(gen.raw_json), lo_entry(e1.raw_json)], Some(1700000101.0), ws=None, fork=false).is_ok(), "B pins with e1")
+  let a = lo_plane(store_a, 230, st_a, true)
+  let b = lo_plane(store_b, 231, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  // OffKept, then OffOffer of the disable (B lacks it) wanting e1 (A lacks it), then OffGet of e1.
+  a.sync_locks_look(1000L, 1700000110L)
+  debug_assert(a.lock_sync.inflight.contains(key), "A asks B what it keeps")
+  for _ in 0..<2 {
+    let _ = lo_carry(a, b, 1000L, 1700000110L)
+    a.drain_lock_sync_replies(1000L, 1700000110L)
+  }
+  let mut asking_get = false
+  for t in a.lock_sync.pending.keys() {
+    match a.lock_sync.pending.get(t) { Some(p) if p.phase is LockSyncPhase::OffGet => asking_get = true; _ => () }
+  }
+  debug_assert(asking_get, "A asks B for e1 (OffGet)")
+  // `.off` unreadable as B's answer comes: the OffGet arms a retry, never done.
+  fs_a.fail_read_suffix = ".off"
+  let _ = lo_carry(a, b, 1000L, 1700000110L)
+  a.drain_lock_sync_replies(1000L, 1700000110L)
+  debug_assert(a.lock_sync.level.get(key) is None, "OffGet read failure is not done")
+  let due1 = match a.lock_sync.retries.get(key) { Some((w, d)) => { debug_assert(w == LOCK_SYNC_RETRY_MS, "first backoff"); d }; None => { debug_assert(false, "OffGet read failure arms a retry"); return } }
+  // Past the backoff, `.off` still unreadable: the joined workspace stays a target, the retry is kept and backs off.
+  a.sync_locks_tick(due1 + 1L, 1700000120L)
+  debug_assert(a.net.active.length() == 0, "nothing is asked while .off cannot be read")
+  let due2 = match a.lock_sync.retries.get(key) {
+    Some((w, d)) => { debug_assert(w == LOCK_SYNC_RETRY_MS * 2L, "backoff doubled"); d }
+    None => { debug_assert(false, "retry kept past its deadline while .off is unreadable"); return }
+  }
+  debug_assert(a.lock_sync.level.get(key) is None, "no level while unreadable")
+  // The disk reads again: the due retry alone brings the exchange back, and both stations converge.
+  fs_a.fail_read_suffix = ""
+  a.sync_locks_tick(due2 + 1L, 1700000140L)
+  debug_assert(a.net.active.length() > 0, "the due retry asks B again by itself")
+  lo_settle(a, b, due2 + 1L, 1700000140L)
+  b.sync_locks_tick(due2 + 2L, 1700000141L)
+  lo_settle(a, b, due2 + 2L, 1700000141L)
+  debug_assert(!a.lock_sync.retries.contains(key) && a.lock_sync.level.get(key) is Some(_), "A done with B")
+  debug_assert(!b.lock_sync.retries.contains(lock_sync_key(ws, st_a)), "B holds no retry for A")
+  let kept_a = lo_kept(store_a, Some(ws))
+  let kept_b = lo_kept(store_b, None)
+  // Both turned off by the same disable; B keeps e1 aside (its branch lost to the disable), A all it had.
+  let dis_h = station_cloud::hash_of_entry(lo_entry(dis_raw))
+  let tail = fn(st : station_cloud::CloudStore, w : Option[String]) -> String {
+    match st.lock_off_checked(ws=w) { Ok(Some(o)) => station_cloud::hash_of_entry(o.entries[o.entries.length() - 1]); _ => "" }
+  }
+  debug_assert(store_a.chain(ws=Some(ws)) is None && store_b.chain(ws=None) is None, "both turned off")
+  debug_assert(tail(store_a, Some(ws)) == dis_h && tail(store_b, None) == dis_h, "by the same disable")
+  for h in kept_a { debug_assert(kept_b.contains(h), "B keeps all A keeps") }
+  debug_assert(kept_b.contains(e1.hash) && kept_b.length() == 3, "B keeps e1 aside")
+}
+
+test "an OffKept answer met by an unreadable .off backs off instead of being done" {
+  let st_a = lp_pub_hex(lp_seed(240))
+  let st_b = lp_pub_hex(lp_seed(241))
+  let ws = "ws-lo-offkept"
+  let fs = FaultFs::new()
+  fs.files.set("/k/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/k", fs.as_fs())
+  store.peers_current = true
+  let owner = lp_seed(242)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  debug_assert(store.keep_lock([lo_entry(gen.raw_json)], Some(1700000200.0), ws=None, fork=false).is_ok(), "pin")
+  debug_assert(store.keep_lock([lo_entry(dis_raw)], Some(1700000201.0), ws=None, fork=false).is_ok(), "turn off")
+  let plane = lo_plane(store, 240, st_a, false)
+  let key = lock_sync_key(ws, st_b)
+  let off_fp = match store.lock_off_checked(ws=None) { Ok(Some(o)) => lock_off_fingerprint(o).unwrap_or(""); _ => { debug_assert(false, "off"); return } }
+  fs.fail_read_suffix = ".off"
+  plane.lock_sync.inflight.set(key, true)
+  plane.lock_sync.pending.set(7L, LockSyncPending::{ ws: ws, peer: st_b, kept_fp: off_fp, phase: LockSyncPhase::OffKept })
+  let kept = base_codec::json_obj([
+    ("seq", base_codec::json_int(0)), ("hash", base_codec::json_str(gen.hash)), ("genesis", base_codec::json_str(gen.hash)),
+    ("hashes", base_codec::json_arr([base_codec::json_str(gen.hash)])),
+  ])
+  let _ = plane.lock_sync.replies.send(PeerReply::{ token: 7L, result: Ok(PeerAnswer::of(kept, None)), unreached: false })
+  plane.drain_lock_sync_replies(500L, 1700000210L)
+  debug_assert(plane.lock_sync.level.get(key) is None, "OffKept read failure is not done")
+  debug_assert(plane.lock_sync.retries.contains(key) && !plane.lock_sync.inflight.contains(key), "OffKept read failure backs off")
+  // Inbound, an offer meeting the unreadable record is refused with the read error, never "no workspace lock".
+  let add = match make_signed_station_add(ws, 1L, gen.hash, lp_pub_hex(lp_seed(243)), "c", owner) { Ok(e) => e; Err(_) => { debug_assert(false, "add"); return } }
+  let add_b = match base_codec::json_parse(add.raw_json) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let offer = base_codec::json_obj([("method", base_codec::json_str("lock.offer")), ("entries", base_codec::json_arr([add_b]))])
+  match handle_peer_lock_rpc_in_store(store, ws, offer, 1700000211L) {
+    Some(Err(e)) => debug_assert(e.contains("injected read failure"), "inbound offer refused with the read error")
+    _ => debug_assert(false, "inbound offer over an unreadable .off is refused")
+  }
+  fs.fail_read_suffix = ""
+}
+
+test "read_lock and keep_lock never take a lock.json that .off may name as pinned while .off is unreadable or broken" {
+  let st_a = lp_pub_hex(lp_seed(250))
+  let ws = "ws-lo-store"
+  let fs = FaultFs::new()
+  fs.files.set("/s/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/s", fs.as_fs())
+  let owner = lp_seed(251)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let gen_f = lo_entry(gen.raw_json)
+  let dis_f = lo_entry(match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" })
+  let lock_file = station_cloud::lock_path("/s")
+  let off_file = station_cloud::turned_off_path(lock_file)
+  debug_assert(store.keep_lock([gen_f], Some(1700000300.0), ws=None, fork=false).is_ok(), "pin")
+  // The disable is committed by `.off`; the stale lock.json stays (its removal failed) and is no active lock.
+  fs.fail_remove_suffix = "lock.json"
+  debug_assert(store.keep_lock([dis_f], Some(1700000301.0), ws=None, fork=false).is_ok(), "disable committed")
+  fs.fail_remove_suffix = ""
+  debug_assert(fs.files.contains(lock_file) && fs.files.contains(off_file), "stale lock.json beside .off")
+  let off_text = fs.files.get(off_file).unwrap_or("")
+  // `.off` unreadable: reopened, the stale lock.json admits nobody (not pinned, not unpinned) and nothing pins it.
+  fs.fail_read_suffix = ".off"
+  let r1 = station_cloud::CloudStore::open("/s", fs.as_fs())
+  match r1.chain(ws=None) {
+    Some(kl) => debug_assert(kl.state is None && kl.entries.length() == 0, "unreadable .off: a lock that admits nobody")
+    None => debug_assert(false, "unreadable .off is not taken as no lock")
+  }
+  debug_assert(r1.lock_off_checked(ws=None).is_err(), "lock_off_checked says the record is unreadable")
+  debug_assert(r1.keep_lock([gen_f], Some(1700000302.0), ws=None, fork=true).is_err(), "nothing taken while .off is unreadable")
+  // Broken `.off` (cut short): the same, without any read error.
+  fs.fail_read_suffix = ""
+  fs.files.set(off_file, "{\"genesis\":[\"" + gen.hash)
+  let r2 = station_cloud::CloudStore::open("/s", fs.as_fs())
+  debug_assert(r2.chain(ws=None) is Some(_) && r2.lock_off_checked(ws=None).is_err(), "broken .off: admits nobody, said broken")
+  debug_assert(r2.keep_lock([gen_f], Some(1700000303.0), ws=None, fork=true).is_err(), "nothing taken while .off is broken")
+  // `.off` reads again: the same store follows it at once (no restart): turned off, its record offered again.
+  fs.files.set(off_file, off_text)
+  debug_assert(r2.chain(ws=None) is None, "turned off once .off reads")
+  match r2.lock_off_checked(ws=None) {
+    Ok(Some(o)) => debug_assert(o.entries.length() == 2, "record of genesis and disable")
+    _ => debug_assert(false, "record read again")
+  }
+  debug_assert(r2.keep_lock([gen_f], Some(1700000304.0), ws=None, fork=false).is_err(), "its genesis is not pinned again")
+  // No lock.json at all: an unreadable `.off` still refuses a first pin of a genesis it may name.
+  let _ = fs.files.remove(lock_file)
+  fs.fail_read_suffix = ".off"
+  let r3 = station_cloud::CloudStore::open("/s", fs.as_fs())
+  debug_assert(r3.chain(ws=None) is None, "no lock.json: unpinned")
+  match r3.keep_lock([gen_f], Some(1700000305.0), ws=None, fork=false) {
+    Err(e) => debug_assert(e.contains("injected read failure"), "the read error, retried later")
+    Ok(_) => debug_assert(false, "a genesis turned off here is not pinned again over an unreadable .off")
+  }
+  fs.fail_read_suffix = ""
+  debug_assert(r3.chain(ws=None) is None && fs.files.get(off_file) == Some(off_text), ".off untouched")
+}
+
+test "a disable committed by .off answers 200 and tells the stations even when the stale lock.json stays" {
+  let st_a = lp_pub_hex(lp_seed(260))
+  let st_b = lp_pub_hex(lp_seed(261))
+  let ws = "ws-lo-door"
+  let fs = FaultFs::new()
+  fs.files.set("/m/mesh/cloud.json", "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + st_a + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"alpha\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + st_b + "\",\"name\":\"beta\",\"ips\":[]}],\"revocations\":[]}")
+  let store = station_cloud::CloudStore::open("/m", fs.as_fs())
+  store.peers_current = true
+  let owner = lp_seed(262)
+  let owner_pk = lp_pub_hex(owner)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  debug_assert(store.keep_lock([lo_entry(gen.raw_json)], Some(1700000400.0), ws=None, fork=false).is_ok(), "pin")
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  let plane = lo_plane(store, 260, st_a, false)
+  let ep = lp_pub_hex(lp_seed(263))
+  let viewer = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(owner_pk), lock_proof: Some(lp_proof(ws, owner, ep)) }
+  fs.fail_remove_suffix = "lock.json"
+  let (status, body) = plane.lock_route(viewer, "POST", "", "{\"entries\":[" + dis_raw + "]}", 1000L, 1700000410L)
+  fs.fail_remove_suffix = ""
+  debug_assert(status == 200 && body.contains("\"taken\":1"), "committed disable answered 200")
+  debug_assert(store.chain(ws=None) is None && store.lock_off(ws=None) is Some(_), "store turned off")
+  // The change is told across stations: the offer of the record to B is under way (offline here: its retry armed).
+  debug_assert(plane.lock_sync.retries.contains(lock_sync_key(ws, st_b)), "lock change told to the stations")
+  let (s2, b2) = plane.lock_route(viewer, "GET", "", "", 1001L, 1700000411L)
+  debug_assert(s2 == 200 && b2.contains("\"head\":null"), "GET /lock: turned off despite the stale lock.json")
+  let reopened = station_cloud::CloudStore::open("/m", fs.as_fs())
+  debug_assert(reopened.chain(ws=None) is None && reopened.lock_off(ws=None) is Some(_), "restart: turned off by .off")
+}
+
+// Two stations with `ws` at home, each with the other on its roster.
+fn lo_pair_files(ws : String, st_a : String, st_b : String) -> (FaultFs, FaultFs) {
+  let cloud = fn(me : String, name : String, peer : String, peer_name : String) -> String {
+    "{\"origin\":\"http://127.0.0.1\",\"station\":\"" + me + "\",\"workspace\":\"" + ws + "\",\"workspace_name\":\"T\",\"name\":\"" + name + "\",\"relay_url\":\"\",\"relay_urls\":[],\"grant_keys\":{\"keys\":[]},\"peers\":[{\"id\":\"" + peer + "\",\"name\":\"" + peer_name + "\",\"ips\":[]}],\"revocations\":[]}"
+  }
+  let fs_a = FaultFs::new()
+  fs_a.files.set("/a/mesh/cloud.json", cloud(st_a, "alpha", st_b, "beta"))
+  let fs_b = FaultFs::new()
+  fs_b.files.set("/b/mesh/cloud.json", cloud(st_b, "beta", st_a, "alpha"))
+  (fs_a, fs_b)
+}
+
+// A store whose `.off` reads fail while `on`: the next `fail_left` of them, then any after `ok_left` succeeded.
+struct FlakyOff {
+  mut on : Bool
+  mut fail_left : Int
+  mut ok_left : Int
+}
+
+fn FlakyOff::wrap(self : FlakyOff, fs : station_cloud::CloudFs) -> station_cloud::CloudFs {
+  station_cloud::CloudFs::{ ..fs, read_text: fn(p : String) -> Result[Option[String], String] {
+    if self.on && p.ends_with(".off") {
+      if self.fail_left > 0 { self.fail_left = self.fail_left - 1; return Err("flaky .off read") }
+      if self.ok_left == 0 { return Err("flaky .off read") }
+      self.ok_left = self.ok_left - 1
+    }
+    (fs.read_text)(p)
+  } }
+}
+
+test "a stale home lock.json beside an unreadable .off keeps every roster peer's retry past each backoff, then converges" {
+  let st_a = lp_pub_hex(lp_seed(270))
+  let st_b = lp_pub_hex(lp_seed(271))
+  let ws = "ws-lo-stale"
+  let (fs_a, fs_b) = lo_pair_files(ws, st_a, st_b)
+  let store_a = station_cloud::CloudStore::open("/a", fs_a.as_fs())
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_b.peers_current = true
+  let owner = lp_seed(272)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  debug_assert(store_a.keep_lock([lo_entry(gen.raw_json)], Some(1700000500.0), ws=None, fork=false).is_ok(), "A pins")
+  fs_a.fail_remove_suffix = "lock.json"
+  debug_assert(store_a.keep_lock([lo_entry(dis_raw)], Some(1700000501.0), ws=None, fork=false).is_ok(), "A turns it off")
+  fs_a.fail_remove_suffix = ""
+  debug_assert(store_b.keep_lock([lo_entry(gen.raw_json)], Some(1700000501.0), ws=None, fork=false).is_ok(), "B pins")
+  // A restarts with its `.off` unreadable: the stale lock.json admits nobody, so no peer is there to reach.
+  fs_a.fail_read_suffix = ".off"
+  let reopened = station_cloud::CloudStore::open("/a", fs_a.as_fs())
+  reopened.peers_current = true
+  let ms = reopened.memberships(1700000510.0)
+  debug_assert(ms.length() == 1 && ms[0].peers.length() == 0, "the broken lock filters every peer out")
+  debug_assert(reopened.roster_peers(None).length() == 1, "the roster still names B")
+  let a = lo_plane(reopened, 270, st_a, true)
+  let b = lo_plane(store_b, 271, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  a.sync_locks_look(1000L, 1700000510L)
+  let mut due = match a.lock_sync.retries.get(key) {
+    Some((w, d)) => { debug_assert(w == LOCK_SYNC_RETRY_MS, "first backoff"); d }
+    None => { debug_assert(false, "B's retry is held from the roster"); return }
+  }
+  // Past each deadline, still unreadable: kept, nothing asked, the backoff doubling.
+  for n in [2L, 4L] {
+    a.sync_locks_tick(due + 1L, 1700000520L)
+    debug_assert(a.net.active.length() == 0, "nothing asked while .off cannot be read")
+    due = match a.lock_sync.retries.get(key) {
+      Some((w, d)) => { debug_assert(w == LOCK_SYNC_RETRY_MS * n, "backoff grows"); d }
+      None => { debug_assert(false, "retry kept past its deadline"); return }
+    }
+  }
+  // `.off` reads again: the due retry alone offers the disable, and B turns its lock off too.
+  fs_a.fail_read_suffix = ""
+  a.sync_locks_tick(due + 1L, 1700000540L)
+  debug_assert(a.net.active.length() > 0, "the due retry asks B by itself")
+  lo_settle(a, b, due + 1L, 1700000540L)
+  debug_assert(!a.lock_sync.retries.contains(key) && a.lock_sync.level.get(key) is Some(_), "A done with B")
+  debug_assert(reopened.chain(ws=None) is None && store_b.chain(ws=None) is None, "both turned off")
+}
+
+test "an .off read failing right after one that succeeded keeps the retry, which backs off and converges" {
+  let st_a = lp_pub_hex(lp_seed(280))
+  let st_b = lp_pub_hex(lp_seed(281))
+  let ws = "ws-lo-flaky"
+  let (fs_a, fs_b) = lo_pair_files(ws, st_a, st_b)
+  let flaky = FlakyOff::{ on: false, fail_left: 0, ok_left: 0 }
+  let store_a = station_cloud::CloudStore::open("/a", flaky.wrap(fs_a.as_fs()))
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_a.peers_current = true
+  store_b.peers_current = true
+  let owner = lp_seed(282)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  debug_assert(store_a.keep_lock([lo_entry(gen.raw_json)], Some(1700000600.0), ws=None, fork=false).is_ok(), "A pins")
+  debug_assert(store_a.keep_lock([lo_entry(dis_raw)], Some(1700000601.0), ws=None, fork=false).is_ok(), "A turns it off")
+  debug_assert(store_b.keep_lock([lo_entry(gen.raw_json)], Some(1700000601.0), ws=None, fork=false).is_ok(), "B pins")
+  let a = lo_plane(store_a, 280, st_a, true)
+  let b = lo_plane(store_b, 281, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  flaky.on = true
+  a.sync_locks_look(1000L, 1700000610L)
+  let due1 = match a.lock_sync.retries.get(key) { Some((_, d)) => d; None => { debug_assert(false, "retry held"); return } }
+  // Past it, one `.off` read succeeds and every one after fails: the round reads it once, the retry stays.
+  flaky.ok_left = 1
+  a.sync_locks_tick(due1 + 1L, 1700000620L)
+  debug_assert(a.lock_sync.retries.contains(key), "the retry is not dropped by a second read failing")
+  let _ = lo_carry(a, b, due1 + 1L, 1700000620L)
+  a.drain_lock_sync_replies(due1 + 1L, 1700000620L)
+  let due2 = match a.lock_sync.retries.get(key) {
+    Some((w, d)) => { debug_assert(w == LOCK_SYNC_RETRY_MS * 2L && !a.lock_sync.inflight.contains(key), "backs off"); d }
+    None => { debug_assert(false, "retry kept while .off fails"); return }
+  }
+  flaky.on = false
+  a.sync_locks_tick(due2 + 1L, 1700000640L)
+  lo_settle(a, b, due2 + 1L, 1700000640L)
+  debug_assert(!a.lock_sync.retries.contains(key) && a.lock_sync.level.get(key) is Some(_), "A done with B")
+  debug_assert(store_b.chain(ws=None) is None, "B turned off by A's disable")
+}
+
+test "a lock read as broken over an .off read error is pinned again once the disk says there is no .off" {
+  let st_a = lp_pub_hex(lp_seed(290))
+  let ws = "ws-lo-back"
+  let (fs, _) = lo_pair_files(ws, st_a, lp_pub_hex(lp_seed(291)))
+  let store = station_cloud::CloudStore::open("/a", fs.as_fs())
+  let owner = lp_seed(292)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  debug_assert(store.keep_lock([lo_entry(gen.raw_json)], Some(1700000700.0), ws=None, fork=false).is_ok(), "pin")
+  fs.fail_read_suffix = ".off"
+  let r = station_cloud::CloudStore::open("/a", fs.as_fs())
+  match r.chain(ws=None) { Some(kl) => debug_assert(kl.state is None, "broken while .off cannot be read"); None => debug_assert(false, "not unpinned") }
+  fs.fail_read_suffix = ""
+  debug_assert(!fs.files.contains(station_cloud::turned_off_path(station_cloud::lock_path("/a"))), "there is no .off")
+  match r.chain(ws=None) {
+    Some(kl) => debug_assert(kl.state is Some(_) && kl.entries.length() == 1, "the same store pins its lock again")
+    None => debug_assert(false, "still pinned")
+  }
+}
+
+test "a disk that reads again in the middle of a round never drops a held retry: the disable still reaches the peer" {
+  let st_a = lp_pub_hex(lp_seed(310))
+  let st_b = lp_pub_hex(lp_seed(311))
+  let ws = "ws-lo-midround"
+  let (fs_a, fs_b) = lo_pair_files(ws, st_a, st_b)
+  let flaky = FlakyOff::{ on: false, fail_left: 0, ok_left: 0 }
+  let fs = flaky.wrap(fs_a.as_fs())
+  let store_a = station_cloud::CloudStore::open("/a", fs)
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_b.peers_current = true
+  let owner = lp_seed(312)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let dis_raw = match sign_lock_entry_json(ws, 1L, Some(gen.hash), "disable", "{}", owner) { Ok((_, r)) => r; Err(_) => "{}" }
+  debug_assert(store_a.keep_lock([lo_entry(gen.raw_json)], Some(1700000900.0), ws=None, fork=false).is_ok(), "A pins")
+  fs_a.fail_remove_suffix = "lock.json"
+  debug_assert(store_a.keep_lock([lo_entry(dis_raw)], Some(1700000901.0), ws=None, fork=false).is_ok(), "A turns it off")
+  fs_a.fail_remove_suffix = ""
+  debug_assert(store_b.keep_lock([lo_entry(gen.raw_json)], Some(1700000901.0), ws=None, fork=false).is_ok(), "B pins")
+  // Restarted with `.off` unreadable: the stale lock.json is read as broken and B's retry is held.
+  flaky.on = true
+  let reopened = station_cloud::CloudStore::open("/a", fs)
+  reopened.peers_current = true
+  let a = lo_plane(reopened, 310, st_a, true)
+  let b = lo_plane(store_b, 311, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  a.sync_locks_look(1000L, 1700000910L)
+  let due = match a.lock_sync.retries.get(key) { Some((_, d)) => d; None => { debug_assert(false, "retry held"); return } }
+  // The due round: the first `.off` read fails, every one after reads the record. Nothing drops the retry.
+  flaky.fail_left = 1
+  flaky.ok_left = 1000
+  a.sync_locks_tick(due + 1L, 1700000920L)
+  debug_assert(a.lock_sync.retries.contains(key) || a.lock_sync.inflight.contains(key), "B's retry outlives the round")
+  // With no other event, the next due retry offers the disable and B turns its lock off.
+  for _ in 0..<3 {
+    let at = match a.lock_sync.retries.get(key) { Some((_, d)) => d + 1L; None => due + 2L }
+    a.sync_locks_tick(at, 1700000930L)
+    lo_settle(a, b, at, 1700000930L)
+  }
+  debug_assert(!a.lock_sync.retries.contains(key) && a.lock_sync.level.get(key) is Some(_), "A done with B")
+  debug_assert(reopened.chain(ws=None) is None && store_b.chain(ws=None) is None, "both turned off by the same disable")
+}
+
+test "a pinned moved chain whose root's log turned it off still exchanges lock.kept with its roster" {
+  let st_a = lp_pub_hex(lp_seed(320))
+  let st_b = lp_pub_hex(lp_seed(321))
+  let ws = "ws-lo-moved-off"
+  let (fs_a, fs_b) = lo_pair_files(ws, st_a, st_b)
+  let owner = lp_seed(322)
+  let ep = lp_pub_hex(lp_seed(323))
+  let p_gen = lp_person_genesis("alice", owner, "alice-app")
+  let (e_open, b_open) = lp_person_say("alice", owner, p_gen, p_gen, 1L, ws, "open", [
+    ("origins", form::Json::Arr([form::Json::Str("https://still.fail")])), ("rp_id", form::Json::Str("still.fail")),
+    ("cloud_keys", form::Json::Obj([("keys", form::Json::Arr([]))])), ("email", form::Json::Str("alice@x")),
+  ], None, "0123456789abcdef0123456789abcdef")
+  let open_h = station_rules_bridge::body_hash(b_open).unwrap_or("")
+  let (e_st, b_st) = lp_person_say("alice", owner, p_gen, e_open, 2L, ws, "station", [("key", form::Json::Str(st_a))], Some(open_h), "fedcba9876543210fedcba9876543210")
+  let st_h = station_rules_bridge::body_hash(b_st).unwrap_or("")
+  let (e_off, b_off) = lp_person_say("alice", owner, p_gen, e_st, 3L, ws, "off", [], Some(st_h), "00112233445566778899aabbccddeeff")
+  let gen_ws = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "ws gen"); return } }
+  let moved = match make_signed_moved(ws, 1L, gen_ws.hash, station_cloud::hash_of_entry(p_gen), owner) { Ok(m) => m; Err(_) => { debug_assert(false, "moved"); return } }
+  let entries = [lo_entry(gen_ws.raw_json), lo_entry(moved.raw_json)]
+  let said = form::Json::Obj([
+    ("entries", form::Json::Arr(entries)),
+    ("logs", form::Json::Arr([form::Json::Arr([p_gen, e_open, e_st, e_off])])),
+    ("bodies", form::Json::Arr([b_open, b_st, b_off])),
+  ])
+  let viewer = Viewer::{ sub: "alice", email: "alice@x", name: "alice", role: "owner", workspace: ws, device: ep, home: true, lock_base: Some(lp_pub_hex(owner)), lock_proof: Some(lp_proof(ws, owner, ep)) }
+  let store_a = station_cloud::CloudStore::open("/a", fs_a.as_fs())
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_a.peers_current = true
+  store_b.peers_current = true
+  for pair in [(store_a, st_a), (store_b, st_b)] {
+    let (st, id) = pair
+    match pin_moved_lock_in_store(st, id, viewer, None, entries, said, 1700001000.0) {
+      Ok(_) => ()
+      Err((_, e)) => { debug_assert(false, "moved pin: " + e); return }
+    }
+  }
+  match store_a.chain(ws=None) { Some(kl) => debug_assert(kl.state is Some(_), "the moved chain is pinned"); None => debug_assert(false, "pinned") }
+  debug_assert(store_a.locked(1700001010.0, ws=None) is None, "its root's log turned it off: no lock in force")
+  let a = lo_plane(store_a, 320, st_a, true)
+  let b = lo_plane(store_b, 321, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  a.sync_locks_look(1000L, 1700001010L)
+  debug_assert(a.lock_sync.inflight.contains(key) && a.net.active.length() > 0, "lock.kept asked of B, not held")
+  lo_settle(a, b, 1000L, 1700001010L)
+  debug_assert(!a.lock_sync.retries.contains(key) && a.lock_sync.level.get(key) is Some(_), "A done with B")
+}
+
+test "a local lock change arriving while lock.offer is in flight syncs as soon as the offer answers" {
+  let st_a = lp_pub_hex(lp_seed(330))
+  let st_b = lp_pub_hex(lp_seed(331))
+  let st_c = lp_pub_hex(lp_seed(332))
+  let st_d = lp_pub_hex(lp_seed(334))
+  let ws = "ws-lo-inflight-change"
+  let (fs_a, fs_b) = lo_pair_files(ws, st_a, st_b)
+  let owner = lp_seed(333)
+  let gen = match make_signed_genesis(ws, "alice", "alice@x", [st_a, st_b], owner) { Ok(g) => g; Err(_) => { debug_assert(false, "gen"); return } }
+  let e1 = match make_signed_station_add(ws, 1L, gen.hash, st_c, "gamma", owner) { Ok(e) => e; Err(_) => { debug_assert(false, "e1"); return } }
+  let e2 = match make_signed_station_add(ws, 2L, e1.hash, st_d, "delta", owner) { Ok(e) => e; Err(_) => { debug_assert(false, "e2"); return } }
+  let store_a = station_cloud::CloudStore::open("/a", fs_a.as_fs())
+  let store_b = station_cloud::CloudStore::open("/b", fs_b.as_fs())
+  store_a.peers_current = true
+  store_b.peers_current = true
+  debug_assert(store_a.keep_lock([lo_entry(gen.raw_json), lo_entry(e1.raw_json)], Some(1700000100.0), ws=None, fork=false).is_ok(), "A pins gen+e1")
+  debug_assert(store_b.keep_lock([lo_entry(gen.raw_json)], Some(1700000100.0), ws=None, fork=false).is_ok(), "B pins gen")
+  let a = lo_plane(store_a, 330, st_a, true)
+  let b = lo_plane(store_b, 331, st_b, true)
+  let key = lock_sync_key(ws, st_b)
+  a.sync_locks_look(1000L, 1700000110L)
+  // Carry lock.kept -> A transitions to LockSyncPhase::Offer sending e1 to B.
+  debug_assert(lo_carry(a, b, 1000L, 1700000110L) == 1, "carry lock.kept")
+  a.drain_lock_sync_replies(1000L, 1700000110L)
+  let mut offering = false
+  for t in a.lock_sync.pending.keys() {
+    match a.lock_sync.pending.get(t) { Some(p) if p.phase is LockSyncPhase::Offer(_) => offering = true; _ => () }
+  }
+  debug_assert(offering && a.lock_sync.inflight.contains(key), "lock.offer(e1) in flight")
+  // Re-scanning while lock.offer(e1) is in flight with no new change must keep dirty false (no main-loop spin).
+  a.sync_locks_look(1000L, 1700000110L)
+  debug_assert(!a.lock_sync.dirty, "no main-loop spin while lock.offer is in flight")
+  // A newer local lock entry e2 arrives while lock.offer(e1) is still in flight; sync_locks_look keeps dirty false and arms rescan_on_free.
+  debug_assert(store_a.keep_lock([lo_entry(e2.raw_json)], Some(1700000105.0), ws=None, fork=false).is_ok(), "A adds e2")
+  a.mark_lock_sync_dirty()
+  a.sync_locks_look(1000L, 1700000110L)
+  debug_assert(a.lock_sync.inflight.contains(key) && !a.lock_sync.dirty && a.lock_sync.rescan_on_free, "rescan_on_free armed with dirty false while lock.offer is in flight")
+  // Completing lock.offer(e1) must immediately start a follow-up sync for e2.
+  debug_assert(lo_carry(a, b, 1000L, 1700000110L) == 1, "carry lock.offer(e1)")
+  a.drain_lock_sync_replies(1000L, 1700000110L)
+  debug_assert(a.lock_sync.inflight.contains(key) && a.net.active.length() == 1, "follow-up lock.kept started immediately")
+  lo_settle(a, b, 1000L, 1700000110L)
+  debug_assert(lo_kept(store_b, None) == lo_kept(store_a, None) && lo_kept(store_b, None).length() == 3, "B converged to gen + e1 + e2")
+}

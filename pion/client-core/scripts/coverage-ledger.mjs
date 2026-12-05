@@ -2,7 +2,7 @@
 // Real quantitative coverage ledger for `pion/client-core` against the true denominators:
 //   - All Topics declared in `client/core-ts/src/protocol.ts` (`TOPICS`)
 //   - All Ops declared in `client/core-ts/src/ops.ts` (`PARAMS`)
-//   - All real `apps/mbui` `sfreplay` recordings (`e2e/traces/*.trace` + `e2e/tapes/*.trace`)
+//   - All real `sfreplay` recordings (`e2e/traces/*.trace` + `e2e/tapes/*.trace`)
 //
 // Zero hardcoded counts: every number is parsed directly from live source files and recordings,
 // strictly separating `real` (SQLite/views/state-machine backed), `static-stub` / `stub`
@@ -107,7 +107,36 @@ function extractAllPionFnBodies(src, fnSignatureGlobalPattern) {
 }
 
 /**
- * Extract call-name routing branches (`call_name == "..."`, `op == "..."`, or `"foo.bar" =>`
+ * Extract topic-name routing branches (`topic.name == "..."`, or `"foo" =>` inside `match topic.name`)
+ * from a code slice.
+ */
+function extractTopicDispatchNames(code) {
+  const out = extractStringComparisons(code, "topic\\.name");
+  for (const body of extractAllPionFnBodies(code, /\bmatch\s+topic\.name\b/g)) {
+    const armRe = /"([a-zA-Z0-9_]+)"\s*=>/g;
+    let am;
+    while ((am = armRe.exec(body)) !== null) out.add(am[1]);
+  }
+  return out;
+}
+
+/**
+ * The string literals of every `match` arm in `body`, each of an arm's alternatives too (`"a" | "b" =>`).
+ */
+function extractArmNames(body, namePattern = "[a-zA-Z0-9_.-]+") {
+  const out = new Set();
+  const armRe = new RegExp(`((?:"${namePattern}"\\s*\\|\\s*)*"${namePattern}")\\s*=>`, "g");
+  let am;
+  while ((am = armRe.exec(body)) !== null) {
+    const litRe = new RegExp(`"(${namePattern})"`, "g");
+    let lm;
+    while ((lm = litRe.exec(am[1])) !== null) out.add(lm[1]);
+  }
+  return out;
+}
+
+/**
+ * Extract call-name routing branches (`call_name == "..."`, `op == "..."`, or `"foo.bar" =>` and its alternatives
  * inside `match call_name` / `match op`) from a code slice.
  */
 function extractCallDispatchNames(code) {
@@ -116,9 +145,34 @@ function extractCallDispatchNames(code) {
     for (const s of extractStringComparisons(code, v)) out.add(s);
     const matchRe = new RegExp(`\\bmatch\\s+${v}\\b`, "g");
     for (const body of extractAllPionFnBodies(code, matchRe)) {
-      const armRe = /"([a-zA-Z0-9_.-]+)"\s*=>/g;
-      let am;
-      while ((am = armRe.exec(body)) !== null) out.add(am[1]);
+      for (const n of extractArmNames(body)) out.add(n);
+    }
+  }
+  return out;
+}
+
+/**
+ * The calls a call predicate routes to its handler by their `name` (`fn is_<kind>_call(name)`, `handle_call`'s
+ * `if is_picker_call(call_name)`): `name == "..."` (never a field's, `t.name == "..."`), a `match name` arm's
+ * alternatives, and a prefix it takes (`name.starts_with("chat.tabs.")`) with the actions its handler checks the rest
+ * against (`[...].contains(action)` in the same file), as `cc_calls_pickers.pion`'s `chat.tabs.*` reads them.
+ */
+function extractPredicateCallNames(code) {
+  const out = new Set();
+  const fnRe = /\bfn\s+(?:ClientCore::)?is_[a-z0-9_]*call[a-z0-9_]*\b/g;
+  const actions = new Set();
+  const listRe = /\[((?:\s*"[a-zA-Z0-9_]+"\s*,?)+)\]\.contains\(action\)/g;
+  let lm;
+  while ((lm = listRe.exec(code)) !== null) {
+    for (const m of lm[1].matchAll(/"([a-zA-Z0-9_]+)"/g)) actions.add(m[1]);
+  }
+  for (const body of extractAllPionFnBodies(code, fnRe)) {
+    for (const m of body.matchAll(/(?<![.\w])name\s*==\s*"([^"]+)"/g)) out.add(m[1]);
+    for (const inner of extractAllPionFnBodies(body, /\bmatch\s+name\b/g)) {
+      for (const n of extractArmNames(inner)) out.add(n);
+    }
+    for (const pm of body.matchAll(/\bname\.starts_with\("([a-zA-Z0-9_.-]+\.)"\)/g)) {
+      for (const a of actions) out.add(pm[1] + a);
     }
   }
   return out;
@@ -161,7 +215,7 @@ function scanPionRouting(repoRoot) {
   for (const f of syncFiles) {
     const src = fs.readFileSync(f, "utf8");
     for (const body of extractAllPionFnBodies(src, /\bfn\s+ClientCore::evaluate_[a-zA-Z0-9_]*\b/g)) {
-      for (const t of extractStringComparisons(body, "topic\\.name")) clientCoreTopics.add(t);
+      for (const t of extractTopicDispatchNames(body)) clientCoreTopics.add(t);
     }
   }
 
@@ -169,14 +223,20 @@ function scanPionRouting(repoRoot) {
   for (const f of protocolFiles) {
     const src = fs.readFileSync(f, "utf8");
     for (const body of extractAllPionFnBodies(src, /\bfn\s+Slice1Router::evaluate_[a-zA-Z0-9_]*\b/g)) {
-      for (const t of extractStringComparisons(body, "topic\\.name")) routerTopics.add(t);
+      for (const t of extractTopicDispatchNames(body)) routerTopics.add(t);
     }
   }
+
+  // Topics `core_runtime` answers itself for real (`topics.pion` `evaluate_runtime_topic`: `chats`, `chat`,
+  // `stations` with the runtime's own host, `loginSessions`), apart from the static stubs of `handle_runtime_subscribe`.
+  const runtimeTopicsPath = path.join(repoRoot, "pion/client-core/packages/core_runtime/src/topics.pion");
+  const runtimeTopicsSrc = fs.existsSync(runtimeTopicsPath) ? fs.readFileSync(runtimeTopicsPath, "utf8") : "";
+  const runtimeRealTopics = extractTopicDispatchNames(extractPionFnBody(runtimeTopicsSrc, /fn\s+evaluate_runtime_topic\b/));
 
   const runtimeSubBody = extractPionFnBody(coreRuntimeSrc, /fn\s+handle_runtime_subscribe\b/);
   const runtimeStaticStubTopics = extractStringComparisons(runtimeSubBody, "tname");
 
-  const implementedTopics = new Set([...clientCoreTopics, ...routerTopics]);
+  const implementedTopics = new Set([...clientCoreTopics, ...routerTopics, ...runtimeRealTopics]);
   const liveRealTopics = new Set([...implementedTopics].filter((t) => !runtimeStaticStubTopics.has(t)));
   const shadowedTopics = new Set([...implementedTopics].filter((t) => runtimeStaticStubTopics.has(t)));
 
@@ -190,6 +250,12 @@ function scanPionRouting(repoRoot) {
   for (const f of syncFiles) {
     const src = fs.readFileSync(f, "utf8");
     for (const c of extractCallDispatchNames(src)) clientCoreCalls.add(c);
+    for (const c of extractPredicateCallNames(src)) clientCoreCalls.add(c);
+  }
+  // (the calls `views` answers for `sync`, routed by a predicate of its own: `words_scan.pion` `is_words_call`)
+  for (const f of viewFiles) {
+    const src = fs.readFileSync(f, "utf8");
+    for (const c of extractPredicateCallNames(src)) clientCoreCalls.add(c);
   }
 
   const routerCalls = new Set();
@@ -249,14 +315,59 @@ function scanPionRouting(repoRoot) {
 }
 
 /**
- * Scan all real `sfreplay` recordings in `apps/mbui/e2e/traces/*.trace` and `apps/mbui/e2e/tapes/*.trace`,
- * plus flow test files in `apps/mbui/src/sfreplay/flows/` and kept fixtures in `apps/mbui/src/sfkept/`.
+ * The topics the native app subscribes to somewhere in its own sources: the pure-Pion app (`pion/app/packages`,
+ * `.pion`); tests, fixtures, real-size
+ * and replay sweeps and the storybook left out. A subscription reads `topic("<name>"`, `(core.topic)("<name>"`,
+ * `hold(src, scope, "<name>"` or `sub…(…, "<name>"`. Throws where it holds no source, so a tree moved or
+ * deleted is never read as an app that subscribes to nothing.
+ */
+function scanUiSubscribedTopics(repoRoot, names) {
+  const skipDir = /^(sffixture|sfrealsize|sfreplay|sfreplay_flows|sfstorybook|sfstories|sfapptest|sfapp_realsize|sfapp_pages_test|sf_smoke|sfkept|sfscreens|sffilm)$/;
+  const texts = [];
+  const walk = (dir, ext) => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (!skipDir.test(e.name)) walk(full, ext);
+      } else if (e.name.endsWith(ext) && !/(_test|_wbtest|fixture)/.test(e.name)) {
+        texts.push(fs.readFileSync(full, "utf8"));
+      }
+    }
+  };
+  walk(path.join(repoRoot, "pion/app/packages"), ".pion");
+  if (texts.length === 0) throw new Error("coverage-ledger: no app source found under pion/app/packages");
+  const all = texts.join("\n");
+  const out = new Set();
+  for (const name of names) {
+    const q = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?:topic\\)?\\(\\s*"${q}"|\\bhold\\([^"\\n]*"${q}"|\\bsub[a-z_]*\\([^"\\n]*"${q}")`);
+    if (re.test(all)) out.add(name);
+  }
+  return out;
+}
+
+/**
+ * What a protocol item missing here is to the native app (`pion/app`): `admin_web_only` (the operator's
+ * console, `web/src/admin/`, alone asks `admin*` topics and `admin.*` operations), `core_ts_internal_source` (a topic
+ * the TypeScript core's own views read, `protocol.ts` `STATION_TOPICS` / `VIEWS` among them, that the app never
+ * subscribes to and no recording asks), else null: one the app asks and this core does not answer yet.
+ */
+function exemptOf(kind, name, uiTopics, replayCount) {
+  if (kind === "topic" ? name.startsWith("admin") : name.startsWith("admin.")) return "admin_web_only";
+  if (kind === "topic" && !uiTopics.has(name) && replayCount === 0) return "core_ts_internal_source";
+  return null;
+}
+
+/**
+ * Scan all real `sfreplay` recordings in `pion/app/e2e/traces/*.trace` and `pion/app/e2e/tapes/*.trace`,
+ * plus flow test files in `pion/app/packages/sfreplay_flows/src/` and kept fixtures in `pion/app/packages/sfkept/src/`.
  */
 function scanSfreplayRecordings(repoRoot) {
-  const tracesDir = path.join(repoRoot, "apps/mbui/e2e/traces");
-  const tapesDir = path.join(repoRoot, "apps/mbui/e2e/tapes");
-  const flowsDir = path.join(repoRoot, "apps/mbui/src/sfreplay/flows");
-  const sfkeptDir = path.join(repoRoot, "apps/mbui/src/sfkept");
+  const tracesDir = path.join(repoRoot, "pion/app/e2e/traces");
+  const tapesDir = path.join(repoRoot, "pion/app/e2e/tapes");
+  const flowsDir = path.join(repoRoot, "pion/app/packages/sfreplay_flows/src");
+  const sfkeptDir = path.join(repoRoot, "pion/app/packages/sfkept/src");
 
   const traceFiles = fs.existsSync(tracesDir)
     ? fs.readdirSync(tracesDir).filter((f) => f.endsWith(".trace")).sort()
@@ -265,10 +376,10 @@ function scanSfreplayRecordings(repoRoot) {
     ? fs.readdirSync(tapesDir).filter((f) => f.endsWith(".trace")).sort()
     : [];
   const flowFiles = fs.existsSync(flowsDir)
-    ? fs.readdirSync(flowsDir).filter((f) => f.endsWith(".mbt")).sort()
+    ? fs.readdirSync(flowsDir).filter((f) => f.endsWith(".pion")).sort()
     : [];
   const sfkeptFiles = fs.existsSync(sfkeptDir)
-    ? fs.readdirSync(sfkeptDir).filter((f) => f.endsWith(".json") || f.endsWith(".mbt")).sort()
+    ? fs.readdirSync(sfkeptDir).filter((f) => f.endsWith(".json") || f.endsWith(".pion")).sort()
     : [];
 
   const replays = []; // { id, kind, topics: Set<string>, calls: Set<string>, clientMessages: number }
@@ -278,7 +389,7 @@ function scanSfreplayRecordings(repoRoot) {
   const callMsgCount = new Map();
   let replayClientMessagesChecked = 0;
 
-  // 1. JSONL full core traces (`apps/mbui/e2e/traces/*.trace`)
+  // 1. JSONL full core traces (`pion/app/e2e/traces/*.trace`)
   for (const f of traceFiles) {
     const full = path.join(tracesDir, f);
     const lines = fs.readFileSync(full, "utf8").split("\n");
@@ -315,7 +426,7 @@ function scanSfreplayRecordings(repoRoot) {
     replays.push({ id: `traces/${f}`, kind: "trace", topics: tSet, calls: cSet, clientMessages: msgCount });
   }
 
-  // 2. JSON motion tapes (`apps/mbui/e2e/tapes/*.trace`)
+  // 2. JSON motion tapes (`pion/app/e2e/tapes/*.trace`)
   for (const f of tapeFiles) {
     const full = path.join(tapesDir, f);
     let obj;
@@ -513,6 +624,7 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
 
   const pion = scanPionRouting(repoRoot);
   const replay = scanSfreplayRecordings(repoRoot);
+  const uiTopics = scanUiSubscribedTopics(repoRoot, allProtocolTopics);
 
   // Classify all 121 protocol TOPICS:
   // If intercepted by `core_runtime.pion` `handle_runtime_subscribe`, live clients receive the
@@ -526,15 +638,17 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     else status = "missing";
 
     const sources = [];
-    if (pion.clientCoreTopics.has(name)) sources.push("sync/client_core.pion");
-    if (pion.routerTopics.has(name)) sources.push("protocol/protocol.pion");
+    if (pion.clientCoreTopics.has(name)) sources.push("sync/cc_*.pion");
+    if (pion.routerTopics.has(name)) sources.push("protocol/router.pion");
     if (inRuntimeStub) sources.push("core_runtime/core_runtime.pion#handle_runtime_subscribe");
 
+    const replayCount = replay.topicReplayCount.get(name) || 0;
     return {
       name,
       status,
+      exempt: status === "missing" ? exemptOf("topic", name, uiTopics, replayCount) : null,
       shadowedByRuntimeIntercept: inImplemented && inRuntimeStub,
-      replayCount: replay.topicReplayCount.get(name) || 0,
+      replayCount,
       messageCount: replay.topicMsgCount.get(name) || 0,
       sources,
     };
@@ -558,15 +672,17 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     else if (inImplemented) status = "real";
 
     const sources = [];
-    if (pion.clientCoreCalls.has(name)) sources.push("sync/client_core.pion");
-    if (pion.routerCalls.has(name)) sources.push("protocol/protocol.pion");
+    if (pion.clientCoreCalls.has(name)) sources.push("sync/cc_*.pion");
+    if (pion.routerCalls.has(name)) sources.push("protocol/router.pion");
     if (inRuntimeStub) sources.push("core_runtime/core_runtime.pion#pion_core_runtime_send");
 
+    const replayCount = replay.callReplayCount.get(name) || 0;
     return {
       name,
       status,
+      exempt: status === "missing" ? exemptOf("op", name, uiTopics, replayCount) : null,
       shadowedByRuntimeIntercept: inImplemented && inRuntimeStub,
-      replayCount: replay.callReplayCount.get(name) || 0,
+      replayCount,
       messageCount: replay.callMsgCount.get(name) || 0,
       sources,
     };
@@ -635,6 +751,12 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
   const topicsShadowedByRuntimeStub = topics.filter((t) => t.shadowedByRuntimeIntercept).map((t) => t.name);
   const topicsMissing = topics.filter((t) => t.status === "missing").length;
 
+  const exemptCount = (items, why) => items.filter((x) => x.exempt === why).length;
+  const topicsAdminWebOnly = exemptCount(topics, "admin_web_only");
+  const topicsCoreTsInternal = exemptCount(topics, "core_ts_internal_source");
+  const opsAdminWebOnly = exemptCount(ops, "admin_web_only");
+  const nativeTopicsTotal = topics.length - topicsAdminWebOnly - topicsCoreTsInternal;
+  const nativeOpsTotal = ops.length - opsAdminWebOnly;
   const opsReal = ops.filter((o) => o.status === "real").length;
   const opsStub = ops.filter((o) => o.status === "stub").length;
   const opsMissing = ops.filter((o) => o.status === "missing").length;
@@ -691,6 +813,16 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     opsStub,
     opsMissing,
     opsRealPct: Number(((opsReal / ops.length) * 100).toFixed(2)),
+    uiSubscribedTopics: [...uiTopics].sort(),
+    topicsAdminWebOnly,
+    topicsCoreTsInternal,
+    opsAdminWebOnly,
+    nativeTopicsTotal,
+    nativeTopicsMissing: topicsMissing - topicsAdminWebOnly - topicsCoreTsInternal,
+    nativeTopicsRealPct: Number(((topicsReal / nativeTopicsTotal) * 100).toFixed(2)),
+    nativeOpsTotal,
+    nativeOpsMissing: opsMissing - opsAdminWebOnly,
+    nativeOpsRealPct: Number(((opsReal / nativeOpsTotal) * 100).toFixed(2)),
     replaysTotal: replay.replaysTotal,
     replayTracesCount: replay.replayTracesCount,
     replayTapesCount: replay.replayTapesCount,
@@ -736,6 +868,11 @@ function formatTextReport(ledger) {
   lines.push(
     `   Total: ${ledger.topicsTotal} | real: ${ledger.topicsReal} (${pct(ledger.topicsReal, ledger.topicsTotal)}) | static-stub: ${ledger.topicsStaticStub} (${pct(ledger.topicsStaticStub, ledger.topicsTotal)}) | missing: ${ledger.topicsMissing} (${pct(ledger.topicsMissing, ledger.topicsTotal)})`,
   );
+  const exemptNames = (items, why) => items.filter((x) => x.exempt === why).map((x) => x.name);
+  lines.push(
+    `   missing by what they are to the native app: admin_web_only ${ledger.topicsAdminWebOnly} (${exemptNames(ledger.topics, "admin_web_only").join(", ")}) | core_ts_internal_source ${ledger.topicsCoreTsInternal} (${exemptNames(ledger.topics, "core_ts_internal_source").join(", ")}) | asked by the app ${ledger.nativeTopicsMissing} (${ledger.topics.filter((t) => t.status === "missing" && t.exempt === null).map((t) => t.name).join(", ")})`,
+  );
+  lines.push(`   native app: ${ledger.topicsReal}/${ledger.nativeTopicsTotal} real (${ledger.nativeTopicsRealPct}%)`);
   const realTopicNames = ledger.topics.filter((t) => t.status === "real").map((t) => t.name);
   const stubTopicNames = ledger.topics.filter((t) => t.status === "static-stub").map((t) => t.name);
   lines.push(`   real (${realTopicNames.length}): ${realTopicNames.join(", ")}`);
@@ -756,6 +893,10 @@ function formatTextReport(ledger) {
   lines.push(
     `   Total: ${ledger.opsTotal} | real: ${ledger.opsReal} (${pct(ledger.opsReal, ledger.opsTotal)}) | stub: ${ledger.opsStub} (${pct(ledger.opsStub, ledger.opsTotal)}) | missing: ${ledger.opsMissing} (${pct(ledger.opsMissing, ledger.opsTotal)})`,
   );
+  lines.push(
+    `   missing by what they are to the native app: admin_web_only ${ledger.opsAdminWebOnly} | asked by the app ${ledger.nativeOpsMissing} (${ledger.ops.filter((o) => o.status === "missing" && o.exempt === null).map((o) => o.name).join(", ") || "none"})`,
+  );
+  lines.push(`   native app: ${ledger.opsReal}/${ledger.nativeOpsTotal} real (${ledger.nativeOpsRealPct}%)`);
   const realOpNames = ledger.ops.filter((o) => o.status === "real").map((o) => o.name);
   lines.push(`   real in PARAMS (${realOpNames.length}): ${realOpNames.join(", ") || "(none)"}`);
   lines.push(
@@ -773,7 +914,7 @@ function formatTextReport(ledger) {
   }
   lines.push("");
 
-  lines.push("3. Real `apps/mbui` `sfreplay` Recordings:");
+  lines.push("3. Real `sfreplay` Recordings:");
   lines.push(
     `   Recordings: ${ledger.replaysTotal} total (${ledger.replayTracesCount} e2e/traces/*.trace + ${ledger.replayTapesCount} e2e/tapes/*.trace) | flow tests: ${ledger.replayFlowsCount} | sfkept files: ${ledger.sfkeptFilesCount} | ClientMessages: ${ledger.replayClientMessagesChecked}`,
   );

@@ -1,0 +1,805 @@
+import "base_codec"
+import "connects_proto"
+import "host_runtime"
+import "http"
+
+// Comma protocol types, workspace scope guards, metadata framing, and inbound RPC dispatch.
+// Split from `comma_worker.pion` to keep each file focused and <= 650 lines.
+
+let COMMA_ASK_TIMEOUT_MS : Int64 = 30000L
+let COMMA_FILE_POST_TIMEOUT_MS : Int64 = 1800000L
+let COMMA_FILE_CHUNK_BYTES : Int64 = 262144L
+
+pub struct CommaHostInfo {
+  pub os : String
+  pub arch : String
+  pub hostname : String
+  pub version : String
+}
+
+pub fn CommaHostInfo::default() -> CommaHostInfo {
+  CommaHostInfo::{ os: "linux", arch: "x64", hostname: "stillfail", version: "0.1.0" }
+}
+
+pub enum CommaConnState {
+  Disconnected
+  Connecting
+  Handshaking
+  Connected
+  Reconnecting(Int, Int64)
+  Stopped(String)
+}
+
+pub enum CommaRpcKind {
+  // (task, thread_ts, connect_ws, requester, title, runtime, model, bind_runtime, bind_profile, links_json)
+  Invite(String, String, String, String, String, Option[String], Option[String], String, String, String)
+  // (task, thread_ts, connect_ws, start_json, msgs_json, links_json, bind_runtime, bind_profile, answered)
+  Put(String, String, String, String, String, String, String, String, Int64)
+  // (task, thread_ts, connect_ws)
+  Status(String, String, String)
+  // (task, thread_ts, connect_ws)
+  Leave(String, String, String)
+  // (thread_ts, connect_ws) -> "1" iff existing SQLite session belongs to connect_ws
+  VerifyTaskWorkspace(String, String)
+  // (connect_id, connect_ws, owner_email)
+  Capabilities(String, String, String)
+  // (dial_server, dial_token, product, tenant_name, group_name) -> persisted via host_upkeep::update_config
+  PersistPeerInfo(String, String, Option[String], Option[String], Option[String])
+  // (connect_ws, task_ref, after, limit)
+  RouterRead(String, String, Int64, Int)
+  // (connect_ws, task_ref, seq, file, offset)
+  RouterReadFile(String, String, Int64, String, Int64)
+  // (connect_ws, task_ref, text, key, requester, close_card, expected_card_seq, requester_email)
+  RouterSay(String, String, String, String, String, Bool, Option[Int64], String)
+  // (connect_ws, server, params_json): a CMFT v2 `cmft.dispatch` (comma/cmft.ts `dispatch`)
+  CmftDispatch(String, String, String)
+  // A Task that runs on another station of the workspace (`start.station`, comma/relayed.ts): what Comma asked of it,
+  // asked there as `comma.task`. (connect_ws, station, op, task, params_json)
+  Relay(String, String, String, String, String)
+}
+
+pub struct CommaInboundRpc {
+  pub connect_id : String
+  pub kind : CommaRpcKind
+  pub reply : Channel[Result[String, String]]
+}
+
+pub struct CommaOutFile {
+  pub index : Int
+  pub name : String
+  pub path : String
+  pub size : Int64
+}
+
+pub enum CommaOutboundCmd {
+  // (workspace, task, session, text, key, declared, question_raw, files, reply)
+  PostTask(String, String, String, String, String, Option[String], Option[String], ImmArray[CommaOutFile], Channel[Result[String, String]])
+  // (workspace, task, session, seq, msg_id_opt, index, expected_size, dest_path, reply)
+  DownloadFile(String, String, String, Int64, Option[String], Int, Int64, String, Channel[Result[Unit, String]])
+  PushMetadata
+  Disconnect(String)
+  // (method, params_json): a notification (`cmft.usage`, `cmft.draft`; surface.ts `sendNotification`)
+  Notify(String, String)
+  // A request asked of Comma as it is, answered with its result's JSON (another station's `comma.task_back`).
+  // (workspace, method, params_json, timeout_ms, reply)
+  Ask(String, String, String, Int64, Channel[Result[String, String]])
+}
+
+// What a relayed connect's sessions here ask of Comma (`<connect>@<station>`, comma/relayed.ts): no socket of its own,
+// it goes through the connect's station (host_sessions `comma_relay.pion`).
+pub struct CommaRelayedOut {
+  pub connect_id : String
+  pub cmd : CommaOutboundCmd
+}
+
+pub struct CommaBridge {
+  pub rpc_in : Channel[CommaInboundRpc]
+  pub meta_ver : AtomicInt
+  pub reconcile_ver : AtomicInt
+  // What is asked of the index keeper (comma_index_io.pion), and a count raised each time an index changed.
+  pub index_in : Channel[CommaIndexAsk]
+  pub index_ver : AtomicInt
+  // 1 while a keeper serves `index_in`: none (a part's tests), no index is sent.
+  pub index_kept : AtomicInt
+  // Changes here not yet taken by the keeper, chats' and spending's: one `Changed` stands for all of them.
+  pub index_fast : AtomicInt
+  pub index_usage : AtomicInt
+  workers : Mutex[Map[String, Channel[CommaOutboundCmd]]]
+  auth_failed : Mutex[Map[String, String]]
+  pub relayed_out : Channel[CommaRelayedOut]
+}
+
+pub fn CommaBridge::new() -> CommaBridge {
+  CommaBridge::{
+    rpc_in: Channel::new(64),
+    meta_ver: AtomicInt::new(0),
+    reconcile_ver: AtomicInt::new(0),
+    index_in: Channel::new(256),
+    index_ver: AtomicInt::new(0),
+    index_kept: AtomicInt::new(0),
+    index_fast: AtomicInt::new(0),
+    index_usage: AtomicInt::new(0),
+    workers: Mutex::new(Map::new()),
+    auth_failed: Mutex::new(Map::new()),
+    relayed_out: Channel::new(64),
+  }
+}
+
+pub fn CommaBridge::clone(self : CommaBridge) -> CommaBridge {
+  CommaBridge::{
+    rpc_in: self.rpc_in,
+    meta_ver: self.meta_ver,
+    reconcile_ver: self.reconcile_ver,
+    index_in: self.index_in,
+    index_ver: self.index_ver,
+    index_kept: self.index_kept,
+    index_fast: self.index_fast,
+    index_usage: self.index_usage,
+    workers: self.workers,
+    auth_failed: self.auth_failed,
+    relayed_out: self.relayed_out,
+  }
+}
+
+pub fn CommaBridge::set_auth_failed(self : CommaBridge, connect_id : String, sig : String) -> Unit {
+  let m = self.auth_failed.lock()
+  m.set(connect_id, sig)
+  self.auth_failed.unlock()
+}
+
+pub fn CommaBridge::clear_auth_failed(self : CommaBridge, connect_id : String) -> Unit {
+  let m = self.auth_failed.lock()
+  let _ = m.remove(connect_id)
+  self.auth_failed.unlock()
+}
+
+pub fn CommaBridge::is_auth_failed(self : CommaBridge, connect_id : String, sig : String) -> Bool {
+  let m = self.auth_failed.lock()
+  let matched = match m.get(connect_id) {
+    Some(prev) => prev == sig
+    None => false
+  }
+  self.auth_failed.unlock()
+  matched
+}
+
+pub fn CommaBridge::register_worker(self : CommaBridge, connect_id : String, ch : Channel[CommaOutboundCmd]) -> Unit {
+  let m = self.workers.lock()
+  m.set(connect_id, ch)
+  self.workers.unlock()
+}
+
+pub fn CommaBridge::unregister_worker(self : CommaBridge, connect_id : String) -> Unit {
+  let m = self.workers.lock()
+  let _ = m.remove(connect_id)
+  self.workers.unlock()
+}
+
+pub fn CommaBridge::has_worker(self : CommaBridge, connect_id : String) -> Bool {
+  let m = self.workers.lock()
+  let ok = m.get(connect_id).is_some()
+  self.workers.unlock()
+  ok
+}
+
+pub fn CommaBridge::reconcile_connects(self : CommaBridge) -> Unit {
+  let _ = self.reconcile_ver.fetch_add(1)
+}
+
+pub fn CommaBridge::send_outbound(self : CommaBridge, connect_id : String, cmd : CommaOutboundCmd) -> Result[Unit, String] {
+  let m = self.workers.lock()
+  let ch_opt = m.get(connect_id)
+  self.workers.unlock()
+  match ch_opt {
+    Some(ch) => if ch.send(move cmd) { Ok(()) } else { Err("comma connect " + connect_id + " is closed") }
+    None if connect_id.contains("@") => if self.relayed_out.send(CommaRelayedOut::{ connect_id: connect_id, cmd: move cmd }) { Ok(()) } else { Err("comma connect " + connect_id + " is closed") }
+    None => Err("comma connect " + connect_id + " is not connected")
+  }
+}
+
+// A chat here moved (`fast`) or the agents spent: the keeper told once until it takes it, never waited on.
+pub fn CommaBridge::nudge_index(self : CommaBridge, fast : Bool) -> Unit {
+  let n = if fast { self.index_fast } else { self.index_usage }
+  if self.index_kept.load() > 0 && n.fetch_add(1) == 0 { let _ = self.index_in.send(CommaIndexAsk::Changed("", fast)) }
+}
+
+// The keeper taking the changes `nudge_index` told: those after it are told anew.
+pub fn CommaBridge::took_changes(self : CommaBridge, fast : Bool) -> Unit {
+  let n = if fast { self.index_fast } else { self.index_usage }
+  while true { let left = n.load(); if left == 0 { break }; let _ = n.fetch_add(-left) }
+}
+
+// Lock-free, non-blocking coalesced metadata signal: increments monotonic version counter (never blocks sessions actor).
+pub fn CommaBridge::push_metadata_all(self : CommaBridge) -> Unit {
+  let _ = self.meta_ver.fetch_add(1)
+}
+
+pub fn CommaBridge::disconnect(self : CommaBridge, connect_id : String, reason : String) -> Unit {
+  let _ = self.send_outbound(connect_id, CommaOutboundCmd::Disconnect(reason))
+}
+
+pub fn CommaBridge::start_rpc(self : CommaBridge, connect_id : String, kind : CommaRpcKind) -> Result[Channel[Result[String, String]], String] {
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let rpc = CommaInboundRpc::{ connect_id: connect_id, kind: move kind, reply: reply }
+  if !self.rpc_in.send(move rpc) {
+    return Err("sessions actor unavailable")
+  }
+  Ok(reply)
+}
+
+pub fn CommaBridge::call_rpc(self : CommaBridge, connect_id : String, kind : CommaRpcKind) -> Result[String, String] {
+  let reply = self.start_rpc(connect_id, move kind)?
+  match reply.recv() {
+    Some(r) => r
+    None => Err("sessions actor closed")
+  }
+}
+
+fn json_is_null(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    None => true
+    Some(Null) => true
+    _ => false
+  }
+}
+
+fn json_non_neg_i64(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(Num(d, _)) => {
+      let v = d.to_int64()
+      if v >= 0L && v.to_double() == d { Some(v) } else { None }
+    }
+    _ => None
+  }
+}
+
+// Reads `<data>/mesh/cloud.json` to determine whether this station is currently a full member
+// of the connect's workspace (home or joined), returning `(in_scope, effective_workspace)`.
+pub fn comma_workspace_in_scope(data : String, connect_ws : String) -> (Bool, String) {
+  let raw = match read_file_bytes(data + "/mesh/cloud.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return (false, "")
+  }
+  let cloud = match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(_) => return (false, "")
+  }
+  let home = j_str(cloud, "workspace").trim()
+  if home == "" || !json_is_null(base_codec::json_get(cloud, "removed_at")) {
+    return (false, "")
+  }
+  let target = if connect_ws != "" { connect_ws } else { home }
+  // Check rig_due
+  match base_codec::json_get(cloud, "rig_due") {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x { Str(s) if s == target => return (false, target); _ => () }
+      }
+    }
+    _ => ()
+  }
+  if target == home {
+    return (json_is_null(base_codec::json_get(cloud, "rig")), home)
+  }
+  match base_codec::json_get(cloud, "joined") {
+    Some(Arr(members)) => {
+      for m in members {
+        if j_str(m, "workspace").trim() == target {
+          return (json_is_null(base_codec::json_get(m, "rig")), target)
+        }
+      }
+    }
+    _ => ()
+  }
+  (false, target)
+}
+
+pub fn comma_scope_signature(data : String, cfg : LiveConnectConfig) -> String {
+  let (in_scope, eff_ws) = comma_workspace_in_scope(data, cfg.workspace)
+  cfg.comma_server + "\n" + cfg.comma_token + "\n" + cfg.workspace + "\n" + eff_ws + "\n" +
+  (if in_scope { "1" } else { "0" }) + "\n" + cfg.owner_email
+}
+
+fn ws_send_json(ws : Int64, j : base_codec::Json) -> Bool {
+  let raw = base_codec::json_stringify(j)
+  ws_write_bytes(ws, 1, raw.to_bytes())
+}
+
+fn ws_send_response(ws : Int64, id : String, result : base_codec::Json) -> Unit {
+  let _ = ws_send_json(ws, base_codec::json_obj([
+    ("type", base_codec::json_str("response")),
+    ("id", base_codec::json_str(id)),
+    ("result", result),
+  ]))
+}
+
+fn ws_send_error(ws : Int64, id : String, message : String) -> Unit {
+  let _ = ws_send_json(ws, base_codec::json_obj([
+    ("type", base_codec::json_str("error")),
+    ("id", base_codec::json_str(id)),
+    ("error", base_codec::json_str(message)),
+  ]))
+}
+
+fn build_metadata_frame(
+  cfg : LiveConnectConfig,
+  host : CommaHostInfo,
+  caps_json_str : String,
+) -> base_codec::Json {
+  let caps_info = match base_codec::json_parse(caps_json_str) {
+    Ok(j) => j
+    Err(_) => base_codec::json_obj([])
+  }
+  let task_models = match base_codec::json_get(caps_info, "task_models") {
+    Some(Obj(fs)) => base_codec::json_obj(fs)
+    _ => base_codec::json_obj([])
+  }
+  let cfields : Array[(String, base_codec::Json)] = [
+    ("scope", base_codec::json_str("")),
+    ("persistent_processes", base_codec::json_bool(false)),
+    ("computer_use_tool", base_codec::json_bool(false)),
+    ("host_access_required", base_codec::json_bool(false)),
+    ("execution_boundary", base_codec::json_str("stillfail-connect")),
+    ("runtime_probe", base_codec::json_bool(false)),
+    ("tasks", base_codec::json_int(2)),
+    ("comma_memory", base_codec::json_int(2)),
+    ("task_models", task_models),
+  ]
+  // (the indexes offered where a keeper sends them: surface.ts `capabilities`)
+  if base_codec::json_get(caps_info, "stats_index") is Some(Num(_, _)) {
+    cfields.push(("stats_index", base_codec::json_int(1)))
+    cfields.push(("task_index", base_codec::json_int(1)))
+  }
+  // (CMFT v2 where the sessions say it is served and the connect is in scope: surface.ts `capabilities`)
+  if base_codec::json_get(caps_info, "cmft_v2") is Some(Num(_, _)) {
+    cfields.push(("cmft_v2", base_codec::json_int(1)))
+    cfields.push(("session_scoped_mcp", base_codec::json_int(1)))
+  }
+  cfields.push(("task_say_cas", base_codec::json_int(1)))
+  cfields.push(("task_read_file", base_codec::json_int(1)))
+  if cfg.owner_email != "" {
+    cfields.push(("stillfail_owner_email", base_codec::json_str(cfg.owner_email)))
+  }
+  match base_codec::json_get(caps_info, "stillfail_owner_active_at") {
+    Some(Num(d, _)) => cfields.push(("stillfail_owner_active_at", base_codec::json_num(d)))
+    _ => ()
+  }
+  match base_codec::json_get(caps_info, "stillfail_workspace") {
+    Some(Obj(wfs)) => cfields.push(("stillfail_workspace", base_codec::json_obj(wfs)))
+    _ => ()
+  }
+  let sys_host = if cfg.name != "" && cfg.name != cfg.id { cfg.name } else { host.hostname }
+  base_codec::json_obj([
+    ("type", base_codec::json_str("metadata")),
+    ("capabilities", base_codec::json_obj(cfields)),
+    ("skills", base_codec::json_arr([])),
+    ("system_info", base_codec::json_obj([
+      ("os", base_codec::json_str(host.os)),
+      ("arch", base_codec::json_str(host.arch)),
+      ("hostname", base_codec::json_str(sys_host)),
+    ])),
+  ])
+}
+
+fn find_live_comma_cfg(w : World, data : String, id : String) -> Option[LiveConnectConfig] {
+  for c in read_connects_config(w, data) {
+    if c.id == id && c.kind == "comma" {
+      return Some(c)
+    }
+  }
+  None
+}
+
+fn check_live_in_scope(w : World, data : String, cfg : LiveConnectConfig, expected_ws : String) -> Bool {
+  if expected_ws == "" { return false }
+  let now = match find_live_comma_cfg(w, data, cfg.id) {
+    Some(c) if c.enabled && c.comma_server == cfg.comma_server && c.comma_token == cfg.comma_token && c.workspace == cfg.workspace => c
+    _ => return false
+  }
+  let (in_scope, cur_ws) = comma_workspace_in_scope(data, now.workspace)
+  in_scope && cur_ws == expected_ws
+}
+
+enum TaskWsCheck {
+  Verified
+  NotOwned
+  Failed(String)
+}
+
+// Strict 3-state workspace ownership check: legacy Node records (`workspace == ""`) MUST be verified
+// against their existing SQLite session before use; RPC or bind write errors fail closed (never `NotOwned`/`gone`).
+fn check_record_workspace(
+  store_path : String,
+  cfg : LiveConnectConfig,
+  eff_ws : String,
+  bridge : CommaBridge,
+  rec : CommaTaskRecord,
+) -> TaskWsCheck {
+  if eff_ws == "" { return TaskWsCheck::Failed("missing effective workspace") }
+  if rec.workspace != "" {
+    return if rec.workspace == eff_ws { TaskWsCheck::Verified } else { TaskWsCheck::NotOwned }
+  }
+  match bridge.call_rpc(cfg.id, CommaRpcKind::VerifyTaskWorkspace(rec.thread_ts, eff_ws)) {
+    Err(e) => TaskWsCheck::Failed(e)
+    Ok("1") => match comma_tasks_bind_workspace(store_path, cfg.id, rec.task, eff_ws) {
+      Ok(_) => TaskWsCheck::Verified
+      Err(e) => TaskWsCheck::Failed(e)
+    }
+    Ok(_) => TaskWsCheck::NotOwned
+  }
+}
+
+struct PostingEntry {
+  task : String
+  files : ImmArray[CommaOutFile]
+}
+
+struct InflightInbound {
+  req_id : String
+  conn_gen : Int64
+  dial_eff_ws : String
+  scope_err : String
+  reply : Channel[Result[String, String]]
+}
+
+fn enqueue_async_rpc(
+  inflight : Array[InflightInbound],
+  ws : Int64,
+  req_id : String,
+  conn_gen : Int64,
+  eff_ws : String,
+  bridge : CommaBridge,
+  connect_id : String,
+  kind : CommaRpcKind,
+  scope_err : String,
+) -> Unit {
+  match bridge.start_rpc(connect_id, move kind) {
+    Ok(reply) => inflight.push(InflightInbound::{ req_id: req_id, conn_gen: conn_gen, dial_eff_ws: eff_ws, scope_err: scope_err, reply: reply })
+    Err(e) => ws_send_error(ws, req_id, e)
+  }
+}
+
+fn handle_comma_request(
+  w : World,
+  data : String,
+  ws : Int64,
+  cfg : LiveConnectConfig,
+  eff_ws : String,
+  conn_gen : Int64,
+  bridge : CommaBridge,
+  posting : Map[String, PostingEntry],
+  inflight : Array[InflightInbound],
+  req_id : String,
+  method : String,
+  params : base_codec::Json,
+) -> Unit {
+  if !check_live_in_scope(w, data, cfg, eff_ws) {
+    ws_send_error(ws, req_id, "the workspace is handing over; retry")
+    return
+  }
+  if relay_comma_request(w, data, ws, cfg, eff_ws, conn_gen, bridge, inflight, req_id, method, params) { return }
+  let store_path = data + "/comma-tasks.json"
+  if method == "task.invite" {
+    let task = j_str(params, "task").trim()
+    if task == "" { ws_send_error(ws, req_id, "task is required"); return }
+    if j_bool(params, "replace", false) { ws_send_error(ws, req_id, "still.fail does not replace a running task session"); return }
+    let start_j = match base_codec::json_get(params, "start") {
+      Some(Obj(fs)) => base_codec::json_obj(fs)
+      _ => { ws_send_error(ws, req_id, "start is required"); return }
+    }
+    let requester = j_str(start_j, "requester").trim()
+    let title = j_str(start_j, "title").trim()
+    let runtime = match base_codec::json_get(start_j, "runtime") { Some(Str(s)) if s.trim() != "" => Some(s.trim()); _ => None }
+    let model = match base_codec::json_get(start_j, "model") { Some(Str(s)) if s.trim() != "" => Some(s.trim()); _ => None }
+    let memory = match base_codec::json_get(start_j, "memory") { Some(v) => comma_valid_memory(v); None => None }
+    let answered = json_non_neg_i64(params, "answered").unwrap_or(0L)
+    let links_opt = match base_codec::json_get(params, "links") { Some(v) => comma_valid_links(v); None => None }
+    let links_json = match links_opt { Some(ls) => base_codec::json_stringify(comma_links_to_json(ls)); None => "" }
+    // P0-1: if an existing record is present (including legacy `workspace == ""`), verify ownership BEFORE invite
+    // so an unverified/foreign task can never inherit old memory/links/cursors or bind to this workspace.
+    match CommaTasksStore::load_strict(w, store_path) {
+      Err(e) => { ws_send_error(ws, req_id, e); return }
+      Ok(st) => match st.get(cfg.id, task) {
+        Some(old) => match check_record_workspace(store_path, cfg, eff_ws, bridge, old) {
+          TaskWsCheck::Verified => ()
+          TaskWsCheck::NotOwned => { ws_send_error(ws, req_id, "task belongs to a different workspace"); return }
+          TaskWsCheck::Failed(e) => { ws_send_error(ws, req_id, e); return }
+        }
+        None => ()
+      }
+    }
+    let tts = comma_thread_ts_of(task)
+    match bridge.call_rpc(cfg.id, CommaRpcKind::Invite(task, tts, eff_ws, requester, title, runtime, model, cfg.bind_runtime, cfg.bind_profile, links_json)) {
+      Err(e) => { ws_send_error(ws, req_id, e); return }
+      Ok(_) => ()
+    }
+    let start = CommaTaskStart::{ requester: requester, title: title, runtime: runtime, model: model, memory: memory, extra: [] }
+    match comma_tasks_invited(store_path, cfg.id, task, start, answered, links_opt, workspace=eff_ws) {
+      Ok(rec) => ws_send_response(ws, req_id, base_codec::json_obj([
+        ("session", base_codec::json_str(cfg.id + ":TASK:" + rec.thread_ts)),
+        ("thread", base_codec::json_str("TASK/" + rec.thread_ts)),
+      ]))
+      Err(e) => ws_send_error(ws, req_id, e)
+    }
+    return
+  }
+
+  if method == "task.put" {
+    let task = j_str(params, "task").trim()
+    if task == "" { ws_send_error(ws, req_id, "task is required"); return }
+    let rec = match CommaTasksStore::load_strict(w, store_path) {
+      Err(e) => { ws_send_error(ws, req_id, e); return }
+      Ok(st) => match st.get(cfg.id, task) {
+        Some(r) => match check_record_workspace(store_path, cfg, eff_ws, bridge, r) {
+          TaskWsCheck::Verified => r
+          TaskWsCheck::Failed(e) => { ws_send_error(ws, req_id, e); return }
+          TaskWsCheck::NotOwned => {
+            ws_send_response(ws, req_id, base_codec::json_obj([
+              ("unknown", base_codec::json_bool(true)),
+              ("gone", base_codec::json_bool(true)),
+            ]))
+            return
+          }
+        }
+        None => {
+          ws_send_response(ws, req_id, base_codec::json_obj([
+            ("unknown", base_codec::json_bool(true)),
+            ("gone", base_codec::json_bool(true)),
+          ]))
+          return
+        }
+      }
+    }
+    if rec.left {
+      ws_send_response(ws, req_id, base_codec::json_obj([("gone", base_codec::json_bool(true))]))
+      return
+    }
+    let param_through = json_non_neg_i64(params, "through")
+    let param_answered = json_non_neg_i64(params, "answered")
+    let eff_answered = match param_answered { Some(a) if a > rec.answered => a; _ => rec.answered }
+    let links_opt = match base_codec::json_get(params, "links") { Some(v) => comma_valid_links(v); None => None }
+    let eff_links = match links_opt { Some(ls) => Some(ls); None => rec.links }
+    let links_json = match eff_links { Some(ls) => base_codec::json_stringify(comma_links_to_json(ls)); None => "" }
+    let msgs_json = match base_codec::json_get(params, "messages") {
+      Some(Arr(xs)) => base_codec::json_stringify(base_codec::json_arr(xs))
+      _ => "[]"
+    }
+    let sfields : Array[(String, base_codec::Json)] = [
+      ("requester", base_codec::json_str(rec.start.requester)),
+      ("title", base_codec::json_str(rec.start.title)),
+    ]
+    match rec.start.runtime { Some(v) => sfields.push(("runtime", base_codec::json_str(v))); None => () }
+    match rec.start.model { Some(v) => sfields.push(("model", base_codec::json_str(v))); None => () }
+    let start_json = base_codec::json_stringify(base_codec::json_obj(sfields))
+    match bridge.call_rpc(cfg.id, CommaRpcKind::Put(task, rec.thread_ts, eff_ws, start_json, msgs_json, links_json, cfg.bind_runtime, cfg.bind_profile, eff_answered)) {
+      Err(e) => ws_send_error(ws, req_id, e)
+      Ok(_) => match comma_tasks_given(store_path, cfg.id, task, param_through, param_answered, links_opt) {
+        Err(e) => ws_send_error(ws, req_id, e)
+        Ok(_) => ws_send_response(ws, req_id, base_codec::json_obj([
+          ("through", match param_through { Some(th) => base_codec::json_num(th.to_double()); None => base_codec::json_null() }),
+        ]))
+      }
+    }
+    return
+  }
+
+  if method == "task.status" {
+    let task = j_str(params, "task").trim()
+    let rec = match CommaTasksStore::load_strict(w, store_path) {
+      Err(e) => { ws_send_error(ws, req_id, e); return }
+      Ok(st) => match st.get(cfg.id, task) {
+        Some(r) if !r.left => match check_record_workspace(store_path, cfg, eff_ws, bridge, r) {
+          TaskWsCheck::Verified => r
+          TaskWsCheck::Failed(e) => { ws_send_error(ws, req_id, e); return }
+          TaskWsCheck::NotOwned => {
+            ws_send_response(ws, req_id, base_codec::json_obj([
+              ("state", base_codec::json_str("gone")),
+              ("pending", base_codec::json_int(0)),
+              ("for_ms", base_codec::json_null()),
+              ("last_failure", base_codec::json_null()),
+            ]))
+            return
+          }
+        }
+        _ => {
+          ws_send_response(ws, req_id, base_codec::json_obj([
+            ("state", base_codec::json_str("gone")),
+            ("pending", base_codec::json_int(0)),
+            ("for_ms", base_codec::json_null()),
+            ("last_failure", base_codec::json_null()),
+          ]))
+          return
+        }
+      }
+    }
+    match bridge.call_rpc(cfg.id, CommaRpcKind::Status(task, rec.thread_ts, eff_ws)) {
+      Ok(raw) => match base_codec::json_parse(raw) {
+        Ok(j) => ws_send_response(ws, req_id, j)
+        Err(e) => ws_send_error(ws, req_id, e)
+      }
+      Err(e) => ws_send_error(ws, req_id, e)
+    }
+    return
+  }
+
+  if method == "task.leave" {
+    let task = j_str(params, "task").trim()
+    let belongs = match CommaTasksStore::load_strict(w, store_path) {
+      Err(e) => { ws_send_error(ws, req_id, e); return }
+      Ok(st) => match st.get(cfg.id, task) {
+        Some(r) => match check_record_workspace(store_path, cfg, eff_ws, bridge, r) {
+          TaskWsCheck::Verified => true
+          TaskWsCheck::NotOwned => false
+          TaskWsCheck::Failed(e) => { ws_send_error(ws, req_id, e); return }
+        }
+        None => false
+      }
+    }
+    if belongs {
+      match comma_tasks_mark_left(store_path, cfg.id, task) {
+        Err(e) => { ws_send_error(ws, req_id, e); return }
+        Ok(Some(rec)) => match bridge.call_rpc(cfg.id, CommaRpcKind::Leave(task, rec.thread_ts, eff_ws)) {
+          Err(e) => { ws_send_error(ws, req_id, e); return }
+          Ok(_) => ()
+        }
+        Ok(None) => ()
+      }
+    }
+    ws_send_response(ws, req_id, base_codec::json_obj([]))
+    return
+  }
+
+  if method == "task.posted_file" {
+    let key = j_str(params, "key")
+    let task = j_str(params, "task")
+    let index = match json_non_neg_i64(params, "index") { Some(v) => v.to_int(); None => -1 }
+    let offset = json_non_neg_i64(params, "offset").unwrap_or(0L)
+    let entry = match posting.get(key) {
+      Some(e) if e.task == task && index >= 0 => e
+      _ => { ws_send_response(ws, req_id, base_codec::json_obj([("missing", base_codec::json_str("no such post"))])); return }
+    }
+    let mut found_file : Option[CommaOutFile] = None
+    for f in entry.files {
+      if f.index == index { found_file = Some(f); break }
+    }
+    let f = match found_file {
+      Some(v) => v
+      None => { ws_send_response(ws, req_id, base_codec::json_obj([("missing", base_codec::json_str("no such file"))])); return }
+    }
+    match read_range_path(f.path, offset, COMMA_FILE_CHUNK_BYTES) {
+      Ok((chunk, total, _)) => ws_send_response(ws, req_id, base_codec::json_obj([
+        ("name", base_codec::json_str(f.name)),
+        ("size", base_codec::json_num(total.to_double())),
+        ("offset", base_codec::json_num(offset.to_double())),
+        ("data", base_codec::json_str(base_codec::base64_encode(chunk))),
+      ]))
+      Err(_) => ws_send_response(ws, req_id, base_codec::json_obj([("missing", base_codec::json_str("no longer on its station"))]))
+    }
+    return
+  }
+
+  if method == "task.read" {
+    let task_ref = j_str(params, "task").trim()
+    let after = json_non_neg_i64(params, "after").unwrap_or(0L)
+    let limit_raw = json_non_neg_i64(params, "limit").unwrap_or(100L)
+    let limit = if limit_raw <= 0L { 100 } else if limit_raw > 100L { 100 } else { limit_raw.to_int() }
+    enqueue_async_rpc(inflight, ws, req_id, conn_gen, eff_ws, bridge, cfg.id, CommaRpcKind::RouterRead(eff_ws, task_ref, after, limit), "the workspace changed while reading")
+    return
+  }
+
+  if method == "task.read_file" {
+    let task_ref = j_str(params, "task").trim()
+    let seq = match base_codec::json_get(params, "seq") {
+      Some(Num(d, _)) if d >= 1.0 && d.to_int64().to_double() == d => d.to_int64()
+      _ => { ws_send_error(ws, req_id, "seq must be a positive integer"); return }
+    }
+    let file = j_str(params, "file")
+    if file.trim() == "" { ws_send_error(ws, req_id, "file is required"); return }
+    let offset = match base_codec::json_get(params, "offset") {
+      None | Some(Null) => 0L
+      Some(Num(d, _)) if d >= 0.0 && d.to_int64().to_double() == d => d.to_int64()
+      _ => { ws_send_error(ws, req_id, "offset must be a non-negative integer"); return }
+    }
+    enqueue_async_rpc(inflight, ws, req_id, conn_gen, eff_ws, bridge, cfg.id, CommaRpcKind::RouterReadFile(eff_ws, task_ref, seq, file, offset), "the workspace changed while reading")
+    return
+  }
+
+  if method == "task.say" {
+    let said = j_str(params, "text").trim()
+    if said == "" { ws_send_error(ws, req_id, "text is required"); return }
+    let expected_card_seq : Option[Int64] = match base_codec::json_get(params, "expected_card_seq") {
+      None | Some(Null) => None
+      Some(Num(d, _)) if d >= 1.0 && d.to_int64().to_double() == d => Some(d.to_int64())
+      _ => { ws_send_error(ws, req_id, "expected_card_seq must be a positive integer"); return }
+    }
+    let req_name = j_str(params, "requester_name").trim()
+    let req_id_str = j_str(params, "requester").trim()
+    let who = if req_name != "" { req_name } else if req_id_str != "" { req_id_str } else { "Router" }
+    let req_email = normalize_owner_email(j_str(params, "requester_email"))
+    let task_ref = j_str(params, "task").trim()
+    let say_key = j_str(params, "key").trim()
+    let close_card = j_bool(params, "close_card", false)
+    enqueue_async_rpc(inflight, ws, req_id, conn_gen, eff_ws, bridge, cfg.id, CommaRpcKind::RouterSay(eff_ws, task_ref, said, say_key, who, close_card, expected_card_seq, req_email), "the workspace changed while writing")
+    return
+  }
+
+  if method == "cmft.dispatch" {
+    enqueue_async_rpc(inflight, ws, req_id, conn_gen, eff_ws, bridge, cfg.id, CommaRpcKind::CmftDispatch(eff_ws, cfg.comma_server, base_codec::json_stringify(params)), "the workspace changed while dispatching")
+    return
+  }
+
+  ws_send_error(ws, req_id, method + " is not something a still.fail station does")
+}
+
+// Comma peer identity helpers (station/src/comma/identity.ts).
+pub fn comma_product_of(v : String) -> Option[String] {
+  if v == "cft" { Some("cft") }
+  else if v == "personal" || v == "comma" { Some("personal") }
+  else { None }
+}
+
+pub fn comma_peer_from_frame(frame : base_codec::Json) -> CommaPeerInfo {
+  let explicit = comma_product_of(j_str(frame, "product").trim())
+  let product = match explicit {
+    Some(p) => Some(p)
+    None => match base_codec::json_get(frame, "owner_user_id") {
+      Some(Str(s)) if s.trim() != "" => Some("personal")
+      Some(Null) => Some("cft")
+      _ => None
+    }
+  }
+  let tn = j_str(frame, "tenant_name").trim()
+  let gn = j_str(frame, "group_name").trim()
+  CommaPeerInfo::{
+    product: product,
+    tenant_name: if tn != "" { Some(tn) } else { None },
+    group_name: if gn != "" { Some(gn) } else { None },
+  }
+}
+
+pub fn comma_display_name(product : Option[String]) -> String {
+  match product {
+    Some("cft") => "Comma for Teams"
+    Some("personal") => "Personal Comma"
+    _ => "Comma"
+  }
+}
+
+pub fn comma_team_label(
+  product : Option[String],
+  tenant_name : Option[String],
+  group_name : Option[String],
+) -> Option[String] {
+  let t = match tenant_name { Some(s) if s.trim() != "" => Some(s.trim()); _ => None }
+  let g = match group_name { Some(s) if s.trim() != "" => Some(s.trim()); _ => None }
+  match product {
+    Some("cft") => match (t, g) {
+      (Some(tv), Some(gv)) if http::ascii_lower(tv) != http::ascii_lower(gv) => Some(tv + " / " + gv)
+      (_, Some(gv)) => Some(gv)
+      (Some(tv), None) => Some(tv)
+      (None, None) => None
+    }
+    Some("personal") => {
+      let ct = match t { Some(tv) if http::ascii_lower(tv) != "comma" => Some(tv); _ => None }
+      let cg = match g { Some(gv) if http::ascii_lower(gv) != "default" && http::ascii_lower(gv) != "comma" => Some(gv); _ => None }
+      match (ct, cg) {
+        (Some(tv), Some(gv)) if http::ascii_lower(tv) != http::ascii_lower(gv) => Some(tv + " / " + gv)
+        (Some(tv), _) => Some(tv)
+        (None, Some(gv)) => Some(gv)
+        (None, None) => None
+      }
+    }
+    _ => match (t, g) {
+      (Some(tv), Some(gv)) if http::ascii_lower(tv) != http::ascii_lower(gv) => Some(tv + " / " + gv)
+      (Some(tv), _) => Some(tv)
+      (None, Some(gv)) => Some(gv)
+      (None, None) => None
+    }
+  }
+}
+
+pub fn mask_comma_token(s : String) -> String {
+  if s == "" { return "" }
+  if s.length() <= 4 { return "••••" }
+  "••••" + s.slice(s.length() - 4, s.length())
+}

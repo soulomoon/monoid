@@ -1,0 +1,393 @@
+import "base_codec"
+import "builders_vault"
+import "form"
+import "js_json"
+import "jscase"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+fn up_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)")
+  let _ = db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)")
+  let _ = db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)")
+  let _ = db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)")
+  match ensure_vault_use_index_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let _ = db.exec(
+    "CREATE TABLE IF NOT EXISTS vault_pending_lookup (ws TEXT NOT NULL, id TEXT NOT NULL, by_owner INTEGER NOT NULL, target TEXT, at INTEGER, PRIMARY KEY (ws, id)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_pending_backfill (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_pending_duplicates_v2 (ws TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (ws, id)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_pending_audit_v2 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_pending_nul_v3 (ws TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (ws, id)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_pending_nul_audit_v3 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_rebox_lookup (ws TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (ws, id)) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS vault_rebox_backfill (id INTEGER PRIMARY KEY CHECK (id = 1), after_ws TEXT, after_id TEXT, done INTEGER NOT NULL);" +
+    "INSERT OR IGNORE INTO vault_rebox_backfill (id, after_ws, after_id, done) VALUES (1, NULL, NULL, 0);",
+  )
+  db
+}
+
+fn up_put_req(db : sql_db::Db, ws : String, id : String, status : String, body : String) -> Unit {
+  match db.run("INSERT OR REPLACE INTO vault_requests(ws,id,session,status,body) VALUES(?,?,'s1',?,?)", [text(ws), text(id), text(status), text(body)]) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+fn up_read_uses(db : sql_db::Db, ws : String, vault_id : String, owner : Option[String], limit : Int) -> Array[(String, String)] {
+  while match builders_vault::backfill_use_preparation(db, text(ws)) {
+    Ok(done) => !done
+    Err(_) => panic("backfill_use_preparation failed")
+  } {}
+  let q = builders_vault::UseRead::{
+    ws: text(ws),
+    vault: js_json::utf16_units(vault_id),
+    owner: match owner {
+      Some(o) => Some(js_json::utf16_units(o))
+      None => None
+    },
+    limit: base_codec::json_int(limit),
+  }
+  match builders_vault::try_read_uses_with_status(db, q) {
+    Ok(Some(rows)) => rows
+    _ => panic("try_read_uses_with_status failed")
+  }
+}
+
+test "parity(vault-uses-index): builders_vault backfill_use_preparation, per-owner plain limit, workspace isolation, changed request moves in/out" {
+  let db = up_db()
+  // Plain library limit applies per owner, not globally across other people
+  for i in 0..<20 {
+    up_put_req(db, "w1", "r_bob_" + i.to_string(), "granted", "{\"ws\":\"w1\",\"id\":\"r_bob_" + i.to_string() + "\",\"vault\":\"plain\",\"owner\":\"bob@x.test\",\"item\":\"b" + i.to_string() + "\",\"at\":" + (1000 + i).to_string() + ",\"mode\":\"env\",\"status\":\"granted\"}")
+  }
+  up_put_req(db, "w1", "r_alice_1", "granted", "{\"ws\":\"w1\",\"id\":\"r_alice_1\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"item\":\"a1\",\"at\":100,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w1", "r_alice_2", "denied", "{\"ws\":\"w1\",\"id\":\"r_alice_2\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"item\":\"a2\",\"at\":200,\"mode\":\"env\",\"status\":\"denied\"}")
+  up_put_req(db, "w2", "r_other_ws", "granted", "{\"ws\":\"w2\",\"id\":\"r_other_ws\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"item\":\"o1\",\"at\":300,\"mode\":\"env\",\"status\":\"granted\"}")
+  // Backfilling w1 does NOT backfill w2
+  let rows = up_read_uses(db, "w1", "plain", Some("alice@x.test"), 1)
+  debug_assert(rows.length() == 1 && rows[0].0 == "denied" && rows[0].1.contains("\"a2\""), "per-owner limit=1 gets alice's newest")
+  debug_assert(db.first("SELECT 1 FROM vault_use_backfill WHERE ws='w2'", []).unwrap_or(None).is_none(), "w2 not backfilled by w1 read")
+  // Changed request moves in and out of indexed page
+  up_put_req(db, "w1", "r_alice_2", "pending", "{\"ws\":\"w1\",\"id\":\"r_alice_2\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"item\":\"a2\",\"at\":200,\"mode\":\"env\",\"status\":\"pending\"}")
+  let rows2 = up_read_uses(db, "w1", "plain", Some("alice@x.test"), 5)
+  debug_assert(rows2.length() == 1 && rows2[0].1.contains("\"a1\""), "reverted to pending removed from uses")
+  // Background next workspace backfill finishes w2
+  while match builders_vault::backfill_next_workspace(db) { Ok(done) => !done; Err(_) => panic("next_ws") } {}
+  debug_assert(db.first("SELECT done FROM vault_use_backfill_all WHERE id=1", []).unwrap_or(None).is_some(), "all workspaces backfilled")
+  db.close()
+}
+
+test "parity(vault-use-ambiguity): vault_use_ambiguous_v2 merges corrected and ordinary uses, surrogates/NUL/empty identity, batch audit rollback, rowid replace" {
+  let db = up_db()
+  // Ordinary use + duplicate-key ambiguous use merged in (at DESC, id DESC) order
+  up_put_req(db, "w", "r1", "granted", "{\"ws\":\"w\",\"id\":\"r1\",\"vault\":\"v1\",\"item\":\"i1\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r2", "granted", "{\"ws\":\"w\",\"id\":\"r2\",\"vault\":\"other\",\"vault\":\"v1\",\"item\":\"i2\",\"at\":20,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r3", "granted", "{\"ws\":\"w\",\"id\":\"r3\",\"vault\":\"v1\",\"item\":\"i3\",\"at\":15,\"mode\":\"env\",\"status\":\"granted\"}")
+  let rows = up_read_uses(db, "w", "v1", None, 2)
+  debug_assert(rows.length() == 2 && rows[0].1.contains("\"i2\"") && rows[1].1.contains("\"i3\""), "merged in at DESC order with limit=2")
+  // Empty vault and embedded NUL identity remain distinct from prefixes
+  up_put_req(db, "w", "r_empty", "granted", "{\"ws\":\"w\",\"id\":\"r_empty\",\"vault\":\"\",\"item\":\"empty\",\"at\":5,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r_nul", "granted", "{\"ws\":\"w\",\"id\":\"r_nul\",\"vault\":\"a\\u0000b\",\"item\":\"nul\",\"at\":6,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r_pref", "granted", "{\"ws\":\"w\",\"id\":\"r_pref\",\"vault\":\"a\",\"item\":\"pref\",\"at\":7,\"mode\":\"env\",\"status\":\"granted\"}")
+  let empty_rows = up_read_uses(db, "w", "", None, 10)
+  debug_assert(empty_rows.length() == 1 && empty_rows[0].1.contains("\"empty\""), "empty vault exact match")
+  let pref_rows = up_read_uses(db, "w", "a", None, 10)
+  debug_assert(pref_rows.length() == 1 && pref_rows[0].1.contains("\"pref\""), "prefix does not match NUL vault")
+  // Large timestamp stays readable
+  up_put_req(db, "w", "r_big", "granted", "{\"ws\":\"w\",\"id\":\"r_big\",\"vault\":\"vbig\",\"vault\":\"vbig\",\"item\":\"big\",\"at\":9007199254740991,\"mode\":\"env\",\"status\":\"granted\"}")
+  let big_rows = up_read_uses(db, "w", "vbig", None, 5)
+  debug_assert(big_rows.length() == 1 && big_rows[0].1.contains("\"big\""), "large timestamp readable")
+  // Failed ambiguity repair rolls back cleanly and succeeds on retry
+  up_put_req(db, "w_afail", "ra", "granted", "{\"ws\":\"w_afail\",\"id\":\"ra\",\"vault\":\"x\",\"vault\":\"va\",\"item\":\"a\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  let _ = db.exec("CREATE TRIGGER fail_use_ambig BEFORE INSERT ON vault_use_ambiguous_v2 BEGIN SELECT RAISE(ABORT,'ambig fail'); END")
+  let mut saw_err = false
+  for _step in 0..<4 {
+    match builders_vault::backfill_use_preparation(db, text("w_afail")) {
+      Err(_) => { saw_err = true; break }
+      Ok(true) => break
+      Ok(false) => ()
+    }
+  }
+  debug_assert(saw_err, "ambig trigger aborts")
+  let _ = db.exec("DROP TRIGGER fail_use_ambig")
+  debug_assert(up_read_uses(db, "w_afail", "va", None, 5).length() == 1, "retry succeeds after rollback")
+  // Rowid replacement (recursive OFF & ON) does not return unrelated use
+  for rec in ["OFF", "ON"] {
+    let _ = db.exec("PRAGMA recursive_triggers=" + rec)
+    up_put_req(db, "w_rr", "r_old", "granted", "{\"ws\":\"w_rr\",\"id\":\"r_old\",\"vault\":\"x\",\"vault\":\"v_rr\",\"item\":\"old\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+    let _ = up_read_uses(db, "w_rr", "v_rr", None, 5)
+    let rowid = match db.first("SELECT rowid AS n FROM vault_requests WHERE ws='w_rr' AND id='r_old'", []) { Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => panic("n") }; _ => panic("rowid") }
+    let _ = db.run("INSERT OR REPLACE INTO vault_requests(rowid,ws,id,session,status,body) VALUES(?,'w_rr','r_new','s1','granted',?)", [base_codec::json_int(rowid), text("{\"ws\":\"w_rr\",\"id\":\"r_new\",\"vault\":\"v_other\",\"item\":\"new\",\"at\":20,\"mode\":\"env\",\"status\":\"granted\"}")])
+    let after = up_read_uses(db, "w_rr", "v_rr", None, 5)
+    debug_assert(after.length() == 0, "rowid replacement leaves no stale use")
+    let _ = db.run("DELETE FROM vault_requests WHERE ws='w_rr'", [])
+  }
+  db.close()
+}
+
+test "parity(vault-use-duplicate): duplicate vault/owner/save/at and NUL-suffixed vault key follow last parsed value via use_page and builders_vault" {
+  let db = up_db()
+  // Duplicate vault: last wins
+  up_put_req(db, "w", "r_dup_v", "granted", "{\"ws\":\"w\",\"id\":\"r_dup_v\",\"vault\":\"mine\",\"vault\":\"theirs\",\"item\":\"r_dup_v\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  debug_assert(up_read_uses(db, "w", "mine", None, 10).length() == 0, "mine does not see theirs")
+  debug_assert(up_read_uses(db, "w", "theirs", None, 10).length() == 1, "theirs sees last vault")
+  // NUL-suffixed vault property ignored
+  up_put_req(db, "w", "r_nul_v", "granted", "{\"ws\":\"w\",\"id\":\"r_nul_v\",\"vault\\u0000ignored\":\"mine\",\"vault\":\"theirs\",\"item\":\"r_nul_v\",\"at\":11,\"mode\":\"env\",\"status\":\"granted\"}")
+  debug_assert(up_read_uses(db, "w", "mine", None, 10).length() == 0, "NUL-suffixed vault ignored")
+  debug_assert(up_read_uses(db, "w", "theirs", None, 10).length() == 2, "real vault matched")
+  // Duplicate owner on plain: last wins
+  up_put_req(db, "w", "r_dup_o", "granted", "{\"ws\":\"w\",\"id\":\"r_dup_o\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"owner\":\"bob@x.test\",\"item\":\"r_dup_o\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  debug_assert(up_read_uses(db, "w", "plain", Some("alice@x.test"), 10).length() == 0, "first owner excluded")
+  debug_assert(up_read_uses(db, "w", "plain", Some("bob@x.test"), 10).length() == 1, "last owner matched")
+  // Duplicate save: save:null then save:{typed:true} is a save (excluded); reverse is a use (included)
+  up_put_req(db, "w", "r_save", "granted", "{\"ws\":\"w\",\"id\":\"r_save\",\"vault\":\"vsave\",\"save\":null,\"save\":{\"typed\":true},\"item\":\"save\",\"at\":10,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r_use", "granted", "{\"ws\":\"w\",\"id\":\"r_use\",\"vault\":\"vsave\",\"save\":{\"typed\":true},\"save\":null,\"item\":\"use\",\"at\":9,\"mode\":\"env\",\"status\":\"granted\"}")
+  let save_rows = up_read_uses(db, "w", "vsave", None, 10)
+  let page = use_page(db, save_rows, "vsave", "")
+  debug_assert(page.body.contains("\"use\"") && !page.body.contains("\"save\""), page.body)
+  // Duplicate at: last at wins for page limit
+  up_put_req(db, "w", "r_old_at", "granted", "{\"ws\":\"w\",\"id\":\"r_old_at\",\"vault\":\"vat\",\"item\":\"old\",\"at\":100,\"at\":1,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r_new_at", "granted", "{\"ws\":\"w\",\"id\":\"r_new_at\",\"vault\":\"vat\",\"item\":\"new\",\"at\":50,\"mode\":\"env\",\"status\":\"granted\"}")
+  let at_rows = up_read_uses(db, "w", "vat", None, 1)
+  debug_assert(at_rows.length() == 1 && at_rows[0].1.contains("\"new\""), "last at wins for limit=1")
+  db.close()
+}
+
+test "parity(vault-pending-and-json-path-guard): backfill_pending_preparation bounded batches, duplicate/NUL audits, rollback, owner vs member, surrogates" {
+  let db = up_db()
+  up_put_req(db, "w", "p1", "pending", "{\"ws\":\"w\",\"id\":\"p1\",\"vault\":\"plain\",\"owner\":\"alice@x.test\",\"at\":10}")
+  up_put_req(db, "w", "p2", "pending", "{\"ws\":\"w\",\"id\":\"p2\",\"vault\":\"v1\",\"owner\":\"alice@x.test\",\"save\":{\"typed\":true},\"at\":20}")
+  up_put_req(db, "w", "p3", "pending", "{\"ws\":\"w\",\"id\":\"p3\",\"vault\":\"v1\",\"owner\":\"alice@x.test\",\"at\":30}")
+  up_put_req(db, "w", "p4", "granted", "{\"ws\":\"w\",\"id\":\"p4\",\"vault\":\"v1\",\"at\":40}")
+  // Duplicate & NUL-suffixed keys in pending requests
+  up_put_req(db, "w", "p_dup", "pending", "{\"ws\":\"w\",\"id\":\"p_dup\",\"vault\":\"v1\",\"vault\":\"v2\",\"at\":50}")
+  up_put_req(db, "w", "p_nul", "pending", "{\"ws\":\"w\",\"id\":\"p_nul\",\"vault\\u0000x\":\"v1\",\"vault\":\"v2\",\"at\":60}")
+  debug_assert(match builders_vault::pending_preparation_complete(db, text("w"), false, true) { Ok(false) => true; _ => false }, "not complete before backfill")
+  while match builders_vault::backfill_pending_preparation(db, text("w"), false, true) { Ok(done) => !done; Err(_) => panic("pending backfill") } {}
+  debug_assert(match builders_vault::pending_preparation_complete(db, text("w"), false, true) { Ok(true) => true; _ => false }, "complete after bounded batches")
+  // Plain and save are by_owner=1, normal encrypted use is by_owner=0, granted excluded
+  let p1_by = match db.first("SELECT by_owner FROM vault_pending_lookup WHERE ws='w' AND id='p1'", []) { Ok(Some(r)) => match r.get("by_owner") { Some(Num(n, _)) => n.to_int(); _ => -1 }; _ => -1 }
+  let p2_by = match db.first("SELECT by_owner FROM vault_pending_lookup WHERE ws='w' AND id='p2'", []) { Ok(Some(r)) => match r.get("by_owner") { Some(Num(n, _)) => n.to_int(); _ => -1 }; _ => -1 }
+  let p3_by = match db.first("SELECT by_owner FROM vault_pending_lookup WHERE ws='w' AND id='p3'", []) { Ok(Some(r)) => match r.get("by_owner") { Some(Num(n, _)) => n.to_int(); _ => -1 }; _ => -1 }
+  debug_assert(p1_by == 1 && p2_by == 1 && p3_by == 0, "owner vs member pending classification")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_lookup WHERE ws='w' AND id='p4'", []).unwrap_or(None).is_none(), "decided request excluded from pending lookup")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_duplicates_v2 WHERE ws='w' AND id='p_dup'", []).unwrap_or(None).is_some(), "duplicate pending flagged")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_nul_v3 WHERE ws='w' AND id='p_nul'", []).unwrap_or(None).is_some(), "NUL-suffixed pending flagged")
+  // Failed batch rolls back cursor and entries together
+  up_put_req(db, "w_err", "pe1", "pending", "{\"ws\":\"w_err\",\"id\":\"pe1\",\"vault\":\"v1\",\"at\":10}")
+  let _ = db.exec("CREATE TRIGGER fail_pend BEFORE INSERT ON vault_pending_lookup BEGIN SELECT RAISE(ABORT,'pend err'); END")
+  debug_assert(builders_vault::backfill_pending_preparation(db, text("w_err"), false, true).is_err(), "failed pending batch")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_backfill WHERE ws='w_err'", []).unwrap_or(None).is_none(), "pending cursor rolled back")
+  let _ = db.exec("DROP TRIGGER fail_pend")
+  while match builders_vault::backfill_pending_preparation(db, text("w_err"), false, true) { Ok(done) => !done; Err(_) => panic("retry") } {}
+  debug_assert(match builders_vault::pending_preparation_complete(db, text("w_err"), false, true) { Ok(true) => true; _ => false }, "retry succeeds")
+  // Lone surrogates remain distinct in js_json UTF-16LE encoding (vault-pending-unicode)
+  let hi = match js_json::parse("\"\\ud800\"") { Ok(Str(u)) => u; _ => panic("hi") }
+  let lo = match js_json::parse("\"\\udc00\"") { Ok(Str(u)) => u; _ => panic("lo") }
+  let rep = match js_json::parse("\"\\ufffd\"") { Ok(Str(u)) => u; _ => panic("rep") }
+  debug_assert(!js_json::units_eq(hi, lo) && !js_json::units_eq(hi, rep) && !js_json::units_eq(lo, rep), "surrogates remain distinct")
+  db.close()
+}
+
+test "parity(vault-rebox-index): builders_vault backfill_rebox bounded batches, rollback on trigger error, pending-only recovery across workspaces" {
+  let db = up_db()
+  up_put_req(db, "w1", "r1", "pending", "{\"ws\":\"w1\",\"id\":\"r1\",\"vault\":\"v1\",\"at\":10}")
+  up_put_req(db, "w1", "r2", "granted", "{\"ws\":\"w1\",\"id\":\"r2\",\"vault\":\"v1\",\"at\":20}")
+  up_put_req(db, "w2", "r3", "pending", "{\"ws\":\"w2\",\"id\":\"r3\",\"vault\":\"v2\",\"at\":30}")
+  // Failed batch rolls back cursor and lookup
+  let _ = db.exec("CREATE TRIGGER fail_rebox BEFORE INSERT ON vault_rebox_lookup BEGIN SELECT RAISE(ABORT,'rebox fail'); END")
+  debug_assert(builders_vault::backfill_rebox(db, limit=1).is_err(), "rebox trigger aborts")
+  debug_assert(db.first("SELECT 1 FROM vault_rebox_lookup", []).unwrap_or(None).is_none(), "rebox lookup rolled back")
+  let _ = db.exec("DROP TRIGGER fail_rebox")
+  while match builders_vault::backfill_rebox(db, limit=1) { Ok(done) => !done; Err(_) => panic("rebox") } {}
+  let rows = match db.all("SELECT ws, id FROM vault_rebox_lookup ORDER BY ws, id", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  debug_assert(rows.length() == 2 && row_text(rows[0], "id") == "r1" && row_text(rows[1], "id") == "r3", "only pending rows across workspaces indexed")
+  db.close()
+}
+
+test "parity(vault-plain-read): two WAL connections see committed plain_put/plain_set_lasts changes and respect BEGIN snapshot isolation" {
+  let suffix = match entropy(6) { Ok(b) => base_codec::hex_encode(b); Err(_) => "pr" }
+  let path = "/tmp/vault_parity_plain_read_" + suffix + ".sqlite"
+  let db1 = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db1.exec("PRAGMA journal_mode=WAL; DROP TABLE IF EXISTS vault_plain; DROP TABLE IF EXISTS vault_plain_lasts;")
+  let _ = db1.exec(schema())
+  let db2 = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let mk = fn(ver : Int, name : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("ws", text("w")), ("id", text("i")), ("owner", text("owner@example.com")),
+      ("version", base_codec::json_int(ver)), ("kind", text("token")), ("name", text(name)),
+      ("fields", base_codec::json_obj([("value", text("test-only"))])), ("notes", text("")), ("at", base_codec::json_int(ver + 1)),
+    ])
+  }
+  debug_assert(plain_put(db2, mk(0, "first")).is_ok(), "put v0")
+  debug_assert(match plain_set_lasts(db2, "w", "owner@example.com", Some(text("once")), Some(base_codec::json_int(1))) { Ok(None) => true; _ => false }, "set lasts once")
+  let read_name = fn(d : sql_db::Db) -> String {
+    match d.first("SELECT body FROM vault_plain WHERE ws='w' AND id='i'", []) {
+      Ok(Some(r)) => match base_codec::json_parse(row_text(r, "body")) { Ok(j) => field(j, "name"); _ => "" }
+      _ => ""
+    }
+  }
+  debug_assert(read_name(db1) == "first", "db1 sees first")
+  debug_assert(plain_lasts(db1, "w", "owner@example.com") == Some(("once", 1L)), "db1 sees once")
+  debug_assert(plain_lasts(db1, "other", "owner@example.com") is None, "other ws isolated")
+  // Snapshot isolation: db1 holds read snapshot while db2 updates
+  let snap_ok = db1.read_snapshot_err(fn(e : sql_db::SqlError) -> String { e.message }, fn() -> Result[Bool, String] {
+    let before = read_name(db1)
+    let _ = plain_put(db2, mk(1, "second"))
+    let _ = plain_set_lasts(db2, "w", "owner@example.com", Some(text("hour")), Some(base_codec::json_int(2)))
+    let during = read_name(db1)
+    let lasts_during = plain_lasts(db1, "w", "owner@example.com")
+    Ok(before == "first" && during == "first" && lasts_during == Some(("once", 1L)))
+  })
+  debug_assert(snap_ok == Ok(true), "snapshot saw first during concurrent write")
+  debug_assert(read_name(db1) == "second" && plain_lasts(db1, "w", "owner@example.com") == Some(("hour", 2L)), "after snapshot sees second")
+  db2.close()
+  db1.close()
+}
+
+test "parity(vault-listings-and-starter): list_plain, listing_owner platform vs app email, cross-workspace browse/collision/index plan" {
+  let db = up_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@example.com',NULL)", [])
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_slack','w1','tok_s','slack:c1:U0SLACK1',NULL)", [])
+  let _ = db.run("INSERT INTO threads(id,surface) VALUES(1,'chat')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session) VALUES(1,'s1')", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,1,'message','person','bob@example.com','hi',NULL,10)", [])
+  // listing_owner resolves starter, participant email, and rejects non-participant
+  debug_assert(match listing_owner(db, "s1", "") { Ok(v) => v == "alice@example.com"; _ => false }, "default starter")
+  debug_assert(match listing_owner(db, "s1", "BOB@example.com") { Ok(v) => v == "bob@example.com"; _ => false }, "participant email allowed")
+  debug_assert(listing_owner(db, "s1", "carol@example.com").is_err(), "non-participant refused")
+  debug_assert(match listing_owner(db, "s_slack", "") { Ok(v) => v == "slack:c1:u0slack1"; _ => false }, "platform starter returned lowercased")
+  // list_plain excludes deleted items and other owners, includes cross-workspace listed items
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i_live','alice@example.com',0,?)", [text("{\"id\":\"i_live\",\"owner\":\"alice@example.com\",\"listing\":{\"name\":\"Live\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i_del','alice@example.com',1,?)", [text("{\"id\":\"i_del\",\"owner\":\"alice@example.com\",\"deleted\":true,\"listing\":{\"name\":\"Deleted\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i_bob','bob@example.com',0,?)", [text("{\"id\":\"i_bob\",\"owner\":\"bob@example.com\",\"listing\":{\"name\":\"BobOnly\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  let listed = match list_plain(db, Caller::{ token: "tok1", workspace: "w1" }, "w1", "", 1000L) { Ok(s) => s; Err(e) => panic(grant_error(e)) }
+  debug_assert(listed.contains("Live") && !listed.contains("Deleted") && !listed.contains("BobOnly"), listed)
+  // EXPLAIN QUERY PLAN for vault_cross_use_lookup uses vault_cross_use_owner index
+  let plan = match db.all("EXPLAIN QUERY PLAN SELECT id FROM vault_cross_use_lookup WHERE ws=? AND owner=? ORDER BY at DESC, id DESC LIMIT 10", [text("w1"), text("alice@example.com")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut uses_cross_idx = false
+  for r in plan { if row_text(r, "detail").contains("vault_cross_use_owner") { uses_cross_idx = true } }
+  debug_assert(uses_cross_idx, "vault_cross_use_lookup uses indexed plan")
+  db.close()
+}
+
+test "parity(vault-uses-title-bounded): use_page resolves chatTitle boundedly via home thread, latest_thread_rows, incompatible meta fallback, removed session, and per-page cache" {
+  let db = match sql_db::Db::create("") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let _ = db.exec(
+    "CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, title TEXT, conv TEXT, archived_at INTEGER);" +
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, title TEXT, auto_title TEXT, home TEXT);" +
+    "CREATE INDEX threads_home ON threads (home) WHERE home IS NOT NULL;" +
+    "CREATE TABLE thread_sessions (thread INTEGER, session TEXT, joined_at INTEGER DEFAULT 0, PRIMARY KEY (thread, session));" +
+    "CREATE INDEX thread_sessions_session ON thread_sessions (session);" +
+    "CREATE TABLE latest_thread_meta (id INTEGER PRIMARY KEY, version INTEGER NOT NULL);" +
+    "CREATE TABLE latest_thread_scopes (session TEXT PRIMARY KEY, complete INTEGER NOT NULL);" +
+    "CREATE TABLE latest_thread_rows (session TEXT NOT NULL, has_last INTEGER NOT NULL, last_delivery INTEGER NOT NULL, joined_at INTEGER NOT NULL, member_rowid INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (session, has_last, last_delivery, joined_at, member_rowid)) WITHOUT ROWID;",
+  )
+  match ensure_vault_use_index_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  let _ = db.run("INSERT INTO latest_thread_meta(id,version) VALUES(1,1)", [])
+  // 1. Session with own home thread (manual title beats auto_title and session title)
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,title,conv) VALUES('s_own','w','t1','a@x','Fallback Own','')", [])
+  let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(10,'chat','Own chat','Auto Own','s_own')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(10,'s_own',1)", [])
+  up_put_req(db, "w", "r_own_1", "granted", "{\"ws\":\"w\",\"id\":\"r_own_1\",\"vault\":\"v1\",\"item\":\"i1\",\"session\":\"s_own\",\"at\":100,\"mode\":\"env\",\"status\":\"granted\"}")
+  up_put_req(db, "w", "r_own_2", "granted", "{\"ws\":\"w\",\"id\":\"r_own_2\",\"vault\":\"v1\",\"item\":\"i2\",\"session\":\"s_own\",\"at\":101,\"mode\":\"env\",\"status\":\"granted\"}")
+  // 2. Home thread with auto_title only: auto_title ("Agent title") MUST beat sessions.title ("Session label")
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,title,conv) VALUES('s_auto','w','t_auto','a@x','Session label','')", [])
+  let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(11,'chat',NULL,'Agent title','s_auto')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(11,'s_auto',1)", [])
+  up_put_req(db, "w", "r_auto", "granted", "{\"ws\":\"w\",\"id\":\"r_auto\",\"vault\":\"v1\",\"item\":\"i_auto\",\"session\":\"s_auto\",\"at\":101,\"mode\":\"env\",\"status\":\"granted\"}")
+  // 3. Non-home multi-thread session with 400 historical memberships + prepared latest_thread_rows:
+  //    home query MUST start at threads_home without scanning thread_sessions_session, and latest picks "old-0"
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,title,conv) VALUES('s_multi','w','t2','a@x','Session Multi','')", [])
+  let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(20,'slack','first',NULL,NULL)", [])
+  let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(21,'slack','old-0',NULL,NULL)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(20,'s_multi',1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(21,'s_multi',2)", [])
+  for n in 0..<400 {
+    let tid = 1000 + n
+    let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(?,'slack',?,NULL,NULL)", [base_codec::json_int(tid), text("hist-" + n.to_string())])
+    let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(?,'s_multi',?)", [base_codec::json_int(tid), base_codec::json_int(n)])
+  }
+  let _ = db.run("INSERT INTO latest_thread_scopes(session,complete) VALUES('s_multi',1)", [])
+  let _ = db.run("INSERT INTO latest_thread_rows(session,has_last,last_delivery,joined_at,member_rowid,thread) VALUES('s_multi',1,1,1,1,20)", [])
+  let _ = db.run("INSERT INTO latest_thread_rows(session,has_last,last_delivery,joined_at,member_rowid,thread) VALUES('s_multi',1,2,2,2,21)", [])
+  up_put_req(db, "w", "r_multi", "granted", "{\"ws\":\"w\",\"id\":\"r_multi\",\"vault\":\"v1\",\"item\":\"i3\",\"session\":\"s_multi\",\"at\":102,\"mode\":\"env\",\"status\":\"granted\"}")
+  // 4. Unprepared session with 1 live thread + 400 dangling thread_sessions rows pointing to missing threads:
+  //    MUST NOT scan all 400 rows or misclassify as single-member; falls back to sessions.title ("Dangling Fallback")
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,title,conv) VALUES('s_dangling','w','t_dang','a@x','Dangling Fallback','')", [])
+  let _ = db.run("INSERT INTO threads(id,surface,title,auto_title,home) VALUES(30,'slack','Live Only',NULL,NULL)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(30,'s_dangling',1)", [])
+  for n in 0..<400 {
+    let _ = db.run("INSERT INTO thread_sessions(thread,session,joined_at) VALUES(?,'s_dangling',?)", [base_codec::json_int(9000 + n), base_codec::json_int(2 + n)])
+  }
+  up_put_req(db, "w", "r_dangling", "granted", "{\"ws\":\"w\",\"id\":\"r_dangling\",\"vault\":\"v1\",\"item\":\"i_dangling\",\"session\":\"s_dangling\",\"at\":102,\"mode\":\"env\",\"status\":\"granted\"}")
+  // 5. Removed session -> chatTitle: null
+  up_put_req(db, "w", "r_gone", "granted", "{\"ws\":\"w\",\"id\":\"r_gone\",\"vault\":\"v1\",\"item\":\"i4\",\"session\":\"s_removed\",\"at\":103,\"mode\":\"env\",\"status\":\"granted\"}")
+  let rows = up_read_uses(db, "w", "v1", None, 10)
+  let page = use_page(db, rows, "v1", "")
+  let parsed = match base_codec::json_parse(page.body) { Ok(v) => v; Err(e) => panic(e) }
+  let arr = match base_codec::json_get(parsed, "uses") { Some(Arr(xs)) => xs; _ => panic("uses array") }
+  let by_item : Map[String, Option[String]] = Map::new()
+  for u in arr {
+    let it = field(u, "item")
+    let ct = match base_codec::json_get(u, "chatTitle") { Some(Str(s)) => Some(s); _ => None }
+    by_item.set(it, ct)
+  }
+  debug_assert(by_item.get("i1") == Some(Some("Own chat")), "i1 exact chatTitle")
+  debug_assert(by_item.get("i2") == Some(Some("Own chat")), "i2 exact chatTitle")
+  debug_assert(by_item.get("i_auto") == Some(Some("Agent title")), "auto_title beats sessions.title")
+  debug_assert(by_item.get("i3") == Some(Some("old-0")), "i3 exact chatTitle")
+  debug_assert(by_item.get("i_dangling") == Some(Some("Dangling Fallback")), "dangling memberships do not misclassify as single-member")
+  debug_assert(by_item.get("i4") == Some(None), "removed session chatTitle is null")
+  // 5. Incompatible latest_thread_meta version=2 keeps session title without sorting memberships
+  let _ = db.run("UPDATE latest_thread_meta SET version=2 WHERE id=1", [])
+  let page_incompat = use_page(db, rows, "v1", "")
+  let parsed2 = match base_codec::json_parse(page_incompat.body) { Ok(v) => v; Err(e) => panic(e) }
+  let arr2 = match base_codec::json_get(parsed2, "uses") { Some(Arr(xs)) => xs; _ => panic("uses2") }
+  let by_item2 : Map[String, Option[String]] = Map::new()
+  for u in arr2 {
+    let it = field(u, "item")
+    let ct = match base_codec::json_get(u, "chatTitle") { Some(Str(s)) => Some(s); _ => None }
+    by_item2.set(it, ct)
+  }
+  debug_assert(by_item2.get("i3") == Some(Some("Session Multi")), "incompatible meta falls back to sessions.title")
+  debug_assert(by_item2.get("i1") == Some(Some("Own chat")), "home thread still resolved directly")
+  // 6. Production EXPLAIN QUERY PLAN on HOME_THREAD_TITLE_SQL (with 400 memberships) starts at threads_home (never scans thread_sessions_session)
+  let home_plan = match db.all("EXPLAIN QUERY PLAN " + HOME_THREAD_TITLE_SQL, [text("s_multi"), text("s_multi")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let mut hp_txt = ""
+  for r in home_plan { hp_txt = hp_txt + row_text(r, "detail") + "\n" }
+  debug_assert(hp_txt.starts_with("SEARCH t USING INDEX threads_home") && !hp_txt.contains("thread_sessions_session"), hp_txt)
+  // 7. Production EXPLAIN QUERY PLAN on latest_thread_rows uses PRIMARY KEY without TEMP B-TREE
+  let plan = match db.all("EXPLAIN QUERY PLAN SELECT t.title, t.auto_title FROM latest_thread_rows r CROSS JOIN thread_sessions m ON m.session = r.session AND m.thread = r.thread CROSS JOIN threads t ON t.id = r.thread WHERE r.session = ?1 ORDER BY r.has_last DESC, r.last_delivery DESC, r.joined_at DESC, r.member_rowid DESC LIMIT 1", [text("s_multi")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let mut p_txt = ""
+  for r in plan { p_txt = p_txt + row_text(r, "detail") + "\n" }
+  debug_assert(p_txt.contains("SEARCH r USING PRIMARY KEY") && !p_txt.contains("TEMP B-TREE"), p_txt)
+  // 8. Production EXPLAIN QUERY PLAN on SINGLE_MEMBERSHIP_SQL uses thread_sessions_session index without TEMP B-TREE
+  let sm_plan = match db.all("EXPLAIN QUERY PLAN " + SINGLE_MEMBERSHIP_SQL, [text("s_dangling")]) {
+    Ok(rs) => rs
+    Err(e) => panic(e.message)
+  }
+  let mut sm_txt = ""
+  for r in sm_plan { sm_txt = sm_txt + row_text(r, "detail") + "\n" }
+  debug_assert(sm_txt.contains("thread_sessions_session") && !sm_txt.contains("TEMP B-TREE"), sm_txt)
+  db.close()
+}

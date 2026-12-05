@@ -25,7 +25,24 @@
   items and box certificates). `fold_person` keeps the last `sign_key` said and every one said; `state4` names an app
   device by it, never by its `key` (the lead, 2026-11-13: nothing the workspace signer signed checked out against a
   moved state). One whose log says none is listed and signs nothing of the workspace's, but by the signer the chain as
-  it moved names it with (below).
+  it moved names it with (below). When two distinct members' `person:<sub>` logs claim the same device ID or `sign_key`,
+  `state4` isolates the colliding `(sub, id)` entries in `LockState.extra_devices` (omitted from JSON when empty) instead
+  of overwriting `devices` or mixing `sign_keys`, and `lock::admit` / `vault::signers_of` / `cert_ok` / `vault_ok` /
+  `item_ok` evaluate all matching `(sub, id)` entries order-independently across both MoonBit (`rules/`) and Pion
+  (`pion/rules/`). Personal locks (`person:<sub>`, `rules/src/lock/person.mbt` & `pion/rules/packages/lock/src/person.pion`)
+  also carry optional backward-compatible fields on `kind: "device"` entries (`seq >= 1`, ignored by pre-6C-2 nodes) for
+  per-workspace 24-word recovery root succession keyed by `t = sha256("stillfail-person-recovery-ws/1:" + sub + ":" + ws)`
+  (omitting the literal workspace ID from `person:<sub>`, though linkable by Cloud which already knows membership `(sub, ws)`):
+  `recovery_pub` (`{t, pub: "ed25519:...", sig}` signed by the HKDF-derived 24-word Ed25519 key under
+  `"stillfail-person-recovery-pub/1"` over canonical `{v: 1, sub, t, genesis, pub}`, strictly single-key immutable once
+  set per `(sub, ws)` — never changeable, appendable, or unsigned-revocable by a device key, so a lost/compromised old
+  device cannot block recovery, append a competing key, or revert an accepted replacement; note that first-pinning a key
+  on a pre-existing root without `recovery_pub` is TOFU until the owner sets up or recovers once, and each chain caps
+  distinct workspace tags at `max_recovery_tags` = 64) and `recovery_succeeds`
+  (`{t, roots: [{root, sig}]}` signed by that pinned `recovery_pubs[t]` key under `"stillfail-person-succeed/1"` over
+  canonical `{v: 1, sub, t, root, genesis}`), enabling stations and peers to deterministically advance personal-lock root
+  selection across the connected succession component (`A -> B -> C` and concurrent `B1`/`B2`) without trusting vault
+  epochs or station-fabricated chains.
 - Once a chain moved, the station and the core read it with `state4_moved` and `roster_moved`, as it moved beside the
   logs (the model's D6, the lead's, 2026-11-14): what the logs have not said yet of someone it named, it still says
   (`roster.mbt` `Carried`, `state4.mbt` `carry_of`), so `moved` alone hands it over, nobody waited for or asked. A
@@ -67,4 +84,13 @@
   from before reads such a removal as nothing: a core says one only where every station the list names says
   `rootout` in its `serves`. `open` and `off` follow the person: bound by a real admit, the newest of them in force on
   that log counts where it says any (its settings likewise), else the root's; so they turn safe mode off and on again
-  from their devices now, and nobody else does. `rules/protocol/lock.spthy` is unchanged: nothing new is signed.
+  from their devices now, and nobody else does. `rules/protocol/lock.spthy` also models signed station reset receipts
+  (`stillfail-lock-reset-v1:<ws>:<station>:<genesis>:<at>`, `a_reset_receipt_can_be_accepted`,
+  `reset_receipt_is_stations`) against an untrusted cloud and cross-protocol station signatures (any new signature made
+  with a station's `secret.key` must start with a fixed constant domain tag distinct from `stillfail-lock-reset-v1:`);
+  `rules/protocol/person.spthy` also models first-time personal-vault TOFU pre-registration, batch genesis approval,
+  and Device B root-code comparison (`a_tofu_flow_can_complete`, `tofu_tuple_is_bases`, `pinned_compared_is_begun`)
+  under the untrusted-cloud coordinator model, with corresponding planted negative checks (including cross-root
+  `pdevice` replay and separate reset-receipt unsigned / ws / genesis / wrong-key / tag-confusion checks) in
+  `rules/protocol/check.sh` (Tamarin lemmas for the `recovery_pub` / `recovery_succeeds` personal-lock recovery
+  extensions are tracked as a follow-up).

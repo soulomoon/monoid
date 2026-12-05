@@ -22,6 +22,7 @@ import { PENDING_MOST, type Pending } from "../src/lock-pending.ts";
 import type { Topic } from "../src/protocol.ts";
 import { PAGE } from "../src/station/channel-kinds.ts";
 import { localDay } from "../src/views/usage.ts";
+import { workloadWindow } from "../src/views/usage-workload.ts";
 import { MOVE_PAGE, MOVE_SHOWN_MOST, freeText, moveLimit, moveShown, moveWhy } from "../src/move.ts";
 import { hostOf, link, overview, rows, sessions, threads, workspace } from "./views-rig.ts";
 
@@ -296,7 +297,7 @@ function profileOf(now: number, station: number, n: number, kind: string, k: num
   const home = `/Users/${owner.email.split("@")[0]}/.stillfail/profiles/${id}`;
   const used = Array.from({ length: (n * 3) % 5 }, (_, j) => `k-${STATIONS[station]!.id}-${(n * 7 + j * 11) % ROWS_UP}`);
   const base = {
-    id, home, homeExists: true, named: [] as string[], env: [] as J[], usedBy: used, machine: false, enabled: n !== 19, fast: false, backgroundOnMessage: true, ...(k === 1 ? { maxConcurrentSessions: 8 } : {}), login: null,
+    id, home, homeExists: true, named: [] as string[], env: [] as J[], usedBy: used, machine: false, enabled: n !== 19, fast: false, backgroundOnMessage: true, ...(k === 1 ? { maxConcurrentSessions: 8 } : {}), ...(station === 0 && kind === "claude" && k === 1 ? { withheld: ["ws-other"] } : {}), login: null,
     workspaces: [] as string[], serves: true,
   };
   // (one Claude subscription of the workspace's signed out: its check says so, it has no allowance)
@@ -347,14 +348,14 @@ function profileOf(now: number, station: number, n: number, kind: string, k: num
     case "openrouter":
       return {
         ...base, name: k === 0 ? "OpenRouter" : "OpenRouter · 实验", runtime: "claude", runtimes: ["claude", "codex"], access: { kind: "api-provider", key: "sk-or-v1-…9e1c", provider: "openrouter" },
-        // (one named by hand that OpenRouter does not list: what can be taken off)
-        model: "anthropic/claude-sonnet-5", models: [...ROUTER_MODELS, "deepseek/deepseek-v4-1"], named: [...ROUTER_MODELS.slice(0, 4), "deepseek/deepseek-v4-1"], loginCommand: "",
+        // (one named by hand that OpenRouter does not list: what can be taken off; one disabled on this profile)
+        model: "anthropic/claude-sonnet-5", models: [...ROUTER_MODELS.slice(0, -1), "deepseek/deepseek-v4-1"], named: [...ROUTER_MODELS.slice(0, 4), "deepseek/deepseek-v4-1"], disabledModels: ROUTER_MODELS.slice(-1), loginCommand: "",
         check: check(now, ROUTER_MODELS, "可用 · 列出了 312 个模型", { decision: { state: "ok", detail: "可用于自动决策：google/gemini-4-flash", model: "google/gemini-4-flash", provider: "openrouter" } }),
         quota: { state: "ok", credits: { hasCredits: true, unlimited: false, balance: "$41.18" }, windows: [], checkedAt: now - 15 * MIN },
       };
     case "anthropic":
       return {
-        ...base, name: "Anthropic API", runtime: "claude", runtimes: ["claude"], access: { kind: "anthropic-api", key: "sk-ant-api03-…Qx7A" }, model: "claude-sonnet-5", models: CLAUDE_MODELS.slice(0, 3), loginCommand: "",
+        ...base, name: "Anthropic API", runtime: "claude", runtimes: ["claude"], access: { kind: "anthropic-api", key: "sk-ant-api03-…Qx7A" }, model: "claude-sonnet-5", models: CLAUDE_MODELS.slice(0, 2), disabledModels: CLAUDE_MODELS.slice(2, 3), loginCommand: "",
         check: check(now, CLAUDE_MODELS.slice(0, 3), "可用 · API key", { modelEfforts: efforts("claude", CLAUDE_MODELS.slice(0, 3), CLAUDE_EFFORTS) }), quota: { state: "unsupported", windows: [], checkedAt: now - 15 * MIN },
       };
     case "opencode":
@@ -481,6 +482,8 @@ export function overviewOf(now: number, station: number): J {
         : { runtime: "codex", installed: true, loggedIn: false, usable: true, text: "Codex 未登录" },
     ],
     sharing: true,
+    profileDisabledModels: true,
+    profileWithheld: true,
     consoleSignIn: true,
     accountSubsets: true,
     updates: [
@@ -812,7 +815,8 @@ export function outlinedEdit(base: number, at: number): [number, J] {
 function detailOf(now: number, key: string, i: number): J {
   return {
     session: sessionOf(now, 0, key, i),
-    threads: [threadOf(now, 0, 0)],
+    // (the chat's agent in the Slack thread it posts to too, `transcriptOf`)
+    threads: [threadOf(now, 0, 0), ...(key === CHAT.keys[0] ? [threadOf(now, 0, 1)] : [])],
     // (its jobs, as station/src/read/sessions.ts gives them with the session)
     jobs: jobsOf(now, 0).filter((j) => j.session === key),
     turns: Array.from({ length: 40 }, (_, t) => ({ id: `turn-${key}-${t}`, kind: "chat", outcome: "done", declared: "final", ending: "all_done", detail: null, startedAt: now - (40 - t) * 30 * MIN, endedAt: now - (40 - t) * 30 * MIN + 9 * MIN })),
@@ -935,10 +939,26 @@ export function resourcesOf(now: number, station: number, more = 0): J {
 /// the chat with the last `chat` of its messages read.
 /// The workspace as still.fail cloud lists it (`/v1/workspaces/:id`): its stations and members.
 function workspaceOf(now: number): J {
+  const ownOwner = { name: PEOPLE[0].name, email: PEOPLE[0].email };
+  const peerOwners = [
+    { name: PEOPLE[1].name, email: PEOPLE[1].email },
+    { name: PEOPLE[2].name, email: PEOPLE[2].email },
+  ];
+  // Two stations per copy (`willow`, `studio`) are shared with peer workspaces so `station_memberships` and repeated
+  // owner lists are weighed in `topic-bytes.test.ts` and `topic-work.test.ts` (single-workspace stations are omitted).
+  const shared = STATIONS.filter((s) => s.id.startsWith("willow") || s.id.startsWith("studio"));
   return {
     id: "ws", name: "Acme", role: "owner",
     stations: STATIONS.map((s, i) => ({ id: s.id, name: s.name, last_seen: Math.trunc(now / 1000) - (i < UP_COUNT ? 5 : 3 * 86400), version: "0.1.7018", ...(s.emoji ? { emoji: s.emoji } : {}) })),
     members: PEOPLE.map((p, i) => ({ sub: p.sub, email: p.email, name: p.name, role: i === 0 ? "owner" : i < 3 ? "admin" : "member", picture: i % 2 === 0 ? slackPicture(i) : "" })),
+    station_memberships: shared.map((s, i) => ({
+      id: s.id,
+      workspaces: [
+        { workspace_name: "Acme", home: true, here: true, owners: [ownOwner] },
+        { workspace_name: OTHER_WORKSPACE.name, home: false, owners: [ownOwner] },
+        ...(i % 2 === 0 ? [{ workspace_name: "周末项目", home: false, owners: peerOwners }] : []),
+      ],
+    })),
   };
 }
 
@@ -1755,7 +1775,71 @@ export function more(now: number): [Topic, unknown][] {
   out.push([{ topic: "stationSearch", station: CHAT.station, q: SEARCH, kind: "chat,message", limit: 200 }, subchatSearchOf(now)]);
   for (const [topic, value] of peeks(now)) out.push([topic, value]);
   for (const asked of MOVES_ASKED) out.push([{ topic: "stationMove", station: CHAT.station, ...asked }, moveOf(now, asked)]);
+  for (const days of [7, 30] as const) {
+    const w = workloadWindow(days, undefined, now, () => 0);
+    for (const [st, at] of UP.entries()) {
+      out.push([{ topic: "stationWorkload", station: at, from: w.from, to: w.to, stepMs: w.stepMs }, workloadOf(now, st, days)]);
+    }
+  }
   return out;
+}
+
+/// What up station `st` answers `GET /usage/workload` for `days` (`7` or `30`), deterministic from `now`.
+export function workloadOf(now: number, st: number, days: 7 | 30, bump = 0): J {
+  const w = workloadWindow(days, undefined, now, () => 0);
+  const info = STATIONS[st]!;
+  const memTotalKib = info.memGb * 1024 * 1024;
+  const hostSince = st === 2 ? now - 12 * DAY : now - 35 * DAY;
+  const buckets: J[] = [];
+  let idx = 0;
+  for (let b0 = w.from; b0 < w.to; b0 += w.stepMs, idx++) {
+    const b1 = Math.min(b0 + w.stepMs, w.to);
+    const started = b0 < now;
+    const isCurrent = started && b1 > now;
+    const wave = (idx * 7 + st * 3) % 11;
+    const agentAvgMilli = started ? (wave % 3 === 0 ? 0 : 600 + wave * 320 + (isCurrent && st === 0 ? 500 * bump : 0)) : 0;
+    const jobAvgMilli = started && wave % 4 !== 0 ? 250 + (wave % 5) * 280 : 0;
+    const taskAvgMilli = started && wave % 5 === 2 ? 400 + st * 150 : 0;
+    const agentPeak = agentAvgMilli > 0 ? Math.max(1, Math.ceil(agentAvgMilli / 900)) : 0;
+    const jobPeak = jobAvgMilli > 0 ? Math.max(1, Math.ceil(jobAvgMilli / 800)) : 0;
+    const taskPeak = taskAvgMilli > 0 ? Math.max(1, Math.ceil(taskAvgMilli / 800)) : 0;
+    const totalPeak = started ? agentPeak + jobPeak + taskPeak + (isCurrent && st === 0 ? bump : 0) : 0;
+    const hasHost = started && b1 > hostSince;
+    const complete = hasHost && b0 >= hostSince && b1 <= now;
+    const cpuBase = Math.min(info.cpus * 950, 1200 + wave * 650 + st * 400 + (isCurrent && st === 0 ? 800 * bump : 0));
+    const cpuPeak = Math.min(info.cpus * 1000, cpuBase + 1800);
+    const memRatio = st === 1 && wave === 9 ? 0.92 : 0.42 + (wave * 0.035);
+    const memBase = Math.round(memTotalKib * Math.min(0.88, memRatio - 0.06)) + (isCurrent && st === 0 ? 256 * 1024 * bump : 0);
+    const memPeak = Math.round(memTotalKib * Math.min(0.96, memRatio));
+    buckets.push({
+      at: b0,
+      end: b1,
+      agentAvgMilli,
+      agentPeak,
+      jobAvgMilli,
+      jobPeak,
+      taskAvgMilli,
+      taskPeak,
+      totalPeak,
+      cpuAvgMilli: hasHost ? cpuBase : null,
+      cpuPeakMilli: hasHost ? cpuPeak : null,
+      cpuComplete: complete,
+      memAvgKib: hasHost ? memBase : null,
+      memPeakKib: hasHost ? memPeak : null,
+      memComplete: complete,
+    });
+  }
+  return {
+    from: w.from,
+    to: w.to,
+    stepMs: w.stepMs,
+    asOf: Math.min(w.to, Math.max(w.from, now)),
+    standingCount: st === 0 ? 2 : 0,
+    hostSince,
+    cpus: info.cpus,
+    memTotalKib,
+    buckets,
+  };
 }
 
 export function subchatSearchOf(now: number, seq = 2): J {
@@ -1877,6 +1961,39 @@ function peeks(now: number): [Topic, unknown][] {
     [{ topic: "filePeek", station: at, key, path: PEEKS.picture }, { path: `/Users/maple/.stillfail/sessions/chat/${key}/workspace/${PEEKS.picture}`, name: "bench-full.png", size: 256 * 1024, mtime: now - HOUR, type: "image/png", kind: "image", image: { type: "image/png", data: noise(256 * 1024, 3) } }],
     [{ topic: "filePeek", station: at, key, path: PEEKS.text }, { path: `/Users/maple/src/app/${PEEKS.text}`, name: "views.ts", size: 212_331, mtime: now - 2 * HOUR, type: "text/plain", kind: "text", lines: { start: 1, text: Array.from({ length: 12 }, (_, i) => `${"  ".repeat(i % 4)}${pick(LINES, i)}`.slice(0, 240) + (i % 3 === 0 ? "…" : "")) } }],
     [{ topic: "messagePeek", station: at, thread: PEEKS.message.thread, seq: PEEKS.message.seq }, { entries: [{ thread: PEEKS.message.thread, n: PEEKS.message.seq, kind: "message", ts: `${PEEKS.message.thread}.${PEEKS.message.seq}`, authorKind: "agent", author: keyOf(0, 12), authorName: null, text: LONG.join("\n\n"), at: now - 5 * HOUR }], end: true }],
+    [{ topic: "chatPeek", station: at, session: key }, {
+      id: key,
+      session: key,
+      thread: PEEKS.message.thread,
+      title: "Opus 代码评审：列表行高首帧优化 PR #5244",
+      agents: [{ runtime: "claude", agentText: "Claude Code · Opus 5.5" }],
+      last: { seq: PEEKS.message.seq, by: { mine: false }, preview: "结论 列表掉帧的根因是每一帧都在重新测量行高，已修复并补齐基准。" },
+      unread: false,
+      station: at,
+      stationName: "Maple",
+      archived: true,
+      lastActiveAt: now - 5 * HOUR,
+      people: [{ id: PEOPLE[0].email, email: PEOPLE[0].email, shown: { name: PEOPLE[0].name, mine: true } }],
+      tags: ["ui"],
+      xshare: { to: [OTHER_WORKSPACE.id], write: false },
+      foundMarks: [{ from: 0, to: 2 }],
+      decision: {
+        seq: PEEKS.message.seq,
+        title: "确认归档",
+        options: [{ label: "归档" }],
+        card: {
+          type: "options",
+          options: [{ label: "归档" }],
+          vaultAsk: {
+            name: "stripe",
+            reason: "测试调用",
+            mode: "proxy",
+            hosts: ["api.stripe.com"],
+            saveTargets: [{ id: "personal", name: "个人" }],
+          },
+        },
+      },
+    }],
   ];
 }
 

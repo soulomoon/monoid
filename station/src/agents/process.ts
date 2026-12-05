@@ -1,5 +1,5 @@
 // A runtime process under a runner (./runner.ts), as the drivers find, end and take one up; the process itself is read
-// and written by the station's MoonBit program (./mb-agents.ts `HostedProcess`).
+// and written by the station's reader (./mb-agents.ts `HostedProcess`).
 //
 // Taking up: lines this station has handled are acknowledged once handled, so a next station is sent exactly the rest.
 // After a crash there is no snapshot; `ackedOffset` says up to where the dead station had handled, which the program
@@ -9,6 +9,7 @@ import { open, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { keyPart } from "./sandbox-name.ts";
+import { groupAlive, pidAlive } from "../ops/group.ts";
 import { log } from "../ops/log.ts";
 import { Lines, RunnerConnection, listeningSoon, liveRunner, runnerOf, runnersDir, type Exit, type RunnerInfo } from "./runner.ts";
 import { wall } from "../ops/fibers.ts";
@@ -36,23 +37,7 @@ export function describeExit(exit: Exit): string {
   return exit.signal ? `signal ${exit.signal}` : "unknown";
 }
 
-export function groupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-const pidAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+export { groupAlive };
 
 /// A runner of this id that keeps its process still (its socket there: one on its way out has let it go).
 export const findRunner = async (data: string, id: string): Promise<RunnerInfo | undefined> => {
@@ -71,7 +56,16 @@ function socketOf(conn: RunnerConnection): import("node:net").Socket {
 /// start), none started under its id since. Also waits for a runner already exiting after unlinking its socket so a new
 /// runner started under the same id does not collide with its still-present `.json` sentinel. Whether there was a live
 /// listening runner to end.
-export async function endRunner(data: string, id: string, label: string, only?: RunnerInfo): Promise<boolean> {
+export async function endRunner(
+  data: string,
+  id: string,
+  label: string,
+  only?: RunnerInfo,
+  timing?: { termGrace?: () => Promise<void>; killWait?: () => Promise<void>; pollSleep?: (ms: number) => Promise<void> },
+): Promise<boolean> {
+  const termGrace = timing?.termGrace ?? (() => sleep(2000));
+  const killWait = timing?.killWait ?? (() => sleep(1000));
+  const pollSleep = timing?.pollSleep ?? sleep;
   const info = await runnerOf(data, id);
   if (!info || info.id !== id || (only !== undefined && (info.runner !== only.runner || info.startedAt !== only.startedAt))) return false;
   if (!(await liveRunner(info))) return false;
@@ -83,14 +77,18 @@ export async function endRunner(data: string, id: string, label: string, only?: 
     const closed = new Promise<void>((resolve) => sock.once("close", () => resolve()));
     sock.on("error", () => {});
     conn.signal("TERM", true);
-    await Promise.race([conn.exited, closed, sleep(2000)]);
-    if (!sock.destroyed && groupAlive(info.pgid)) conn.signal("KILL", true);
-    if (!sock.destroyed) await Promise.race([conn.exited, closed, sleep(1000)]);
+    const exited = await Promise.race([
+      conn.exited.then(() => true),
+      closed.then(() => false),
+      termGrace().then(() => false),
+    ]);
+    if (!sock.destroyed && (!exited || groupAlive(info.pgid))) conn.signal("KILL", true);
+    if (!sock.destroyed) await Promise.race([conn.exited, closed, killWait()]);
     conn.done();
   } else {
     log.info("agents::process", "waiting for an exiting runner to finish", { label, runner: info.runner });
   }
-  for (let i = 0; i < 300 && pidAlive(info.runner); i++) await sleep(10);
+  for (let i = 0; i < 300 && pidAlive(info.runner); i++) await pollSleep(10);
   return listening;
 }
 

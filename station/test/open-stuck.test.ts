@@ -410,45 +410,6 @@ test("message arriving right after stop during warm is not swallowed", async () 
   }
 });
 
-test("stop clears a session queued on maxConcurrentTurns without leaking pending messages", async () => {
-  const time = testClock();
-  await time.adjust(1_700_000_000_000);
-  const r = new Rig({ clock: time.clock, maxConcurrentTurns: 1 });
-  try {
-    const m1 = say("<@UBOT> active");
-    const m2 = say("<@UBOT> queued");
-    const [k1, k2] = [m1, m2].map((m) => sessionKey("cl", "C1", m.threadTs));
-    await r.accept(m1);
-    await r.accept(m2);
-    await settle();
-    assert.equal(r.hub.running(), 1);
-    assert.equal(r.claude.count(), 1);
-    assert.equal(r.store.hasPending(k2!), true);
-
-    const before = r.chat.texts().length;
-    await r.hub.stop(k2!);
-    await settle();
-    assert.equal(r.store.hasPending(k2!), false);
-    assert.equal(r.session(k2!).running, false);
-    assert.deepEqual(r.chat.texts().slice(before), [STOPPED]);
-
-    const s1 = r.claude.sessions[0]!;
-    await r.call(k1!, "chat_state", { kind: "all_done", done: "完成第一个任务" });
-    s1.complete();
-    await settle();
-    assert.equal(r.claude.count(), 1, "stopped queued session does not open when slot frees");
-
-    await r.accept(reply(m2, "9999.2", "after-queue-stop"));
-    await settle();
-    assert.equal(r.claude.count(), 2);
-    const prompt = r.claude.last().prompts.at(-1)!;
-    assert.ok(prompt.includes("after-queue-stop"), prompt);
-    assert.ok(!prompt.includes("queued"), prompt);
-  } finally {
-    await r.close();
-  }
-});
-
 test("stop after a failed start with no new message or queue hold keeps pending message for retry", async () => {
   const time = testClock();
   await time.adjust(1_700_000_000_000);

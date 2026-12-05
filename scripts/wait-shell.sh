@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# Pre-waiter for pion-station.yml and pion-station-main.yml: waits for same-SHA
+# pipeline.yml (and on main, main-natives-linux.yml) native builds of the given
+# <part>:<target> specs before downstream test/build jobs fan out.
+#
+# Usage: bash scripts/wait-shell.sh <part:target>...
+# Expects JOB_END, GITHUB_REPOSITORY, GITHUB_REF, GITHUB_SHA, and GH_TOKEN.
+#
+# All network probes (both `native.ts missing` and `gh api`) share a single hard
+# cap at JOB_END - 11 so an outer `with-timeout.sh @$((JOB_END - 5))` never kills
+# an active handoff with exit 124.
+#
+# Exit policy (consistent across settled and deadline exits, on main and branches):
+# - All watched targets published/settled with zero failures -> exit 0.
+# - Deadline reached with zero failures and EVERY still-missing target actively
+#   building (`in_progress` or `completed success` awaiting propagation) -> exit 0
+#   (clean handoff to downstream jobs).
+# - Any watched target permanently failed/cancelled/unplanned without publishing,
+#   or deadline reached while any still-missing target is still queued -> exit 1
+#   (fail fast instead of fanning out doomed downstream jobs).
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: wait-shell.sh <part:target>..." >&2
+  exit 2
+fi
+: "${JOB_END:?JOB_END must be set}"
+
+poll_sleep="${WAIT_SHELL_POLL_SLEEP:-15}"
+no_run_grace="${WAIT_SHELL_NO_RUN_GRACE:-25}"
+reserve="${WAIT_SHELL_RESERVE:-16}"
+for val in "$poll_sleep" "$no_run_grace" "$reserve"; do
+  if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+    echo "wait-shell: invalid numeric setting: $val" >&2
+    exit 2
+  fi
+done
+
+deadline=$(( JOB_END - reserve ))
+# Hard ceiling shared by every probe (6 s before outer JOB_END - 5, covering with-timeout.sh's 5 s grace).
+probe_cap=$(( JOB_END - 11 ))
+
+run_bounded() {
+  if [ "$(date +%s)" -ge "$probe_cap" ]; then
+    return 124
+  fi
+  if [ -f scripts/with-timeout.sh ]; then
+    bash scripts/with-timeout.sh "@$probe_cap" "$@"
+  else
+    "$@"
+  fi
+}
+
+api() { run_bounded gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2"; }
+
+slot_of() {
+  case "$1" in
+    shell-station) echo "shell" ;;
+    mesh) echo "mesh" ;;
+    rescue) echo "rescue" ;;
+    *) echo "other" ;;
+  esac
+}
+
+pipe_job_state() {
+  local json="$1" part="$2" target="$3" slot
+  slot="$(slot_of "$part")"
+  printf '%s' "$json" | jq -r \
+    --arg a "natives-build ($target · $slot)" \
+    --arg b "natives-build ($target)" \
+    --arg part "$part" \
+    'def pick(xs):
+       xs | map("\(.status) \(.conclusion // "")")
+          | (map(select(. == "completed success"))[0]
+             // map(select(startswith("completed ") and . != "completed skipped"))[0]
+             // map(select(startswith("in_progress ")))[0]
+             // .[0] // empty);
+     ([.jobs[]? | select(.name == $a)] as $dedicated
+      | if ($dedicated | length) > 0 then pick($dedicated)
+        elif $part == "shell-station" then empty
+        else pick([.jobs[]? | select(.name == $b)]) end)' 2>/dev/null || true
+}
+
+main_pub_job_state() {
+  local json="$1" part="$2" target="$3" slot
+  slot="$(slot_of "$part")"
+  printf '%s' "$json" | jq -r \
+    --arg a "publish ($target · $slot)" \
+    '[.jobs[]? | select(.name == $a) | "\(.status) \(.conclusion // "")"]
+     | (map(select(. == "completed success"))[0]
+        // map(select(startswith("completed ") and . != "completed skipped"))[0]
+        // map(select(startswith("in_progress ")))[0]
+        // .[0] // empty)' 2>/dev/null || true
+}
+
+spec_is_building() {
+  local pst="$1" mst="$2"
+  case "$pst" in "in_progress "*|"completed success") return 0 ;; esac
+  case "$mst" in "in_progress "*|"completed success") return 0 ;; esac
+  return 1
+}
+
+all_specs_building() {
+  local pjson="$1" mjson="$2"
+  shift 2
+  local spec part target pst mst
+  for spec in "$@"; do
+    part="${spec%%:*}"
+    target="${spec#*:}"
+    pst=""
+    mst=""
+    [ -n "$pjson" ] && pst="$(pipe_job_state "$pjson" "$part" "$target")"
+    [ -n "$mjson" ] && mst="$(main_pub_job_state "$mjson" "$part" "$target")"
+    if ! spec_is_building "$pst" "$mst"; then
+      echo 0
+      return 0
+    fi
+  done
+  echo 1
+}
+
+if ! missing="$(run_bounded node scripts/native.ts missing "$@")"; then
+  echo "warning: initial native.ts missing failed; watching all requested targets"
+  missing="$(printf '%s\n' "$@")"
+fi
+if [ -z "$missing" ]; then
+  echo "all watched native targets already published"
+  exit 0
+fi
+
+remaining=()
+for spec in $missing; do
+  remaining+=("$spec")
+done
+echo "waiting for same-SHA native targets: ${remaining[*]}"
+
+t0=$SECONDS
+tick=0
+pipe_run=""
+pipe_status=""
+pipe_conclusion=""
+mn_run=""
+mn_status=""
+mn_conclusion=""
+all_remaining_building=0
+has_complete_obs=0
+last_pipe_jobs_json=""
+last_mn_jobs_json=""
+
+while :; do
+  now=$(date +%s)
+  if [ "$now" -ge "$deadline" ]; then
+    break
+  fi
+
+  if [ "$GITHUB_REF" = refs/heads/main ] && [ "$tick" -gt 0 ]; then
+    rc=0
+    missing_now="$(run_bounded node scripts/native.ts missing "${remaining[@]}")" || rc=$?
+    if [ "$rc" -eq 124 ]; then
+      break
+    fi
+    if [ "$rc" -eq 0 ]; then
+      if [ -z "$missing_now" ]; then
+        echo "(all watched native targets published after $((SECONDS - t0)) s)"
+        exit 0
+      fi
+      filtered=()
+      for spec in "${remaining[@]}"; do
+        if printf '%s\n' "$missing_now" | grep -qx "$spec"; then
+          filtered+=("$spec")
+        fi
+      done
+      if [ "${#filtered[@]}" -eq 0 ]; then
+        echo "(all watched native targets published after $((SECONDS - t0)) s)"
+        exit 0
+      fi
+      remaining=("${filtered[@]}")
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      break
+    fi
+  fi
+
+  # Refresh pipeline.yml run metadata (re-queried if not yet found or still active).
+  if [ -z "$pipe_run" ] || [ "$pipe_status" != completed ]; then
+    rc=0
+    pipe_info="$(api "actions/workflows/pipeline.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+      '.workflow_runs[0] | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
+    [ "$rc" -eq 124 ] && break
+    read -r p_id p_st p_con <<< "${pipe_info:-}"
+    if [ -n "${p_id:-}" ]; then
+      pipe_run="$p_id"
+      pipe_status="${p_st:-}"
+      pipe_conclusion="${p_con:-}"
+    fi
+  fi
+
+  pipe_jobs_json=""
+  natives_state=""
+  if [ -n "$pipe_run" ]; then
+    rc=0
+    pipe_jobs_json="$(run_bounded gh api "repos/$GITHUB_REPOSITORY/actions/runs/$pipe_run/jobs?per_page=100" 2>/dev/null)" || rc=$?
+    [ "$rc" -eq 124 ] && break
+    natives_state="$(printf '%s' "$pipe_jobs_json" | jq -r '[.jobs[]? | select(.name == "natives") | "\(.status) \(.conclusion // "")"][0] // empty' 2>/dev/null || true)"
+  fi
+
+  if [ "$GITHUB_REF" = refs/heads/main ]; then
+    if [ -z "$mn_run" ] || [ "$mn_status" != completed ]; then
+      rc=0
+      mn_info="$(api "actions/workflows/main-natives-linux.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+        '.workflow_runs[0] | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
+      [ "$rc" -eq 124 ] && break
+      read -r m_id m_st m_con <<< "${mn_info:-}"
+      if [ -n "${m_id:-}" ]; then
+        mn_run="$m_id"
+        mn_status="${m_st:-}"
+        mn_conclusion="${m_con:-}"
+      fi
+    fi
+
+    mn_jobs_json=""
+    if [ -n "$mn_run" ]; then
+      rc=0
+      mn_jobs_json="$(run_bounded gh api "repos/$GITHUB_REPOSITORY/actions/runs/$mn_run/jobs?per_page=100" 2>/dev/null)" || rc=$?
+      [ "$rc" -eq 124 ] && break
+    fi
+
+    if [ -z "$pipe_run" ] && [ -z "$mn_run" ] && [ $((SECONDS - t0)) -ge "$no_run_grace" ]; then
+      echo "no same-SHA pipeline or main-natives-linux run found after $((SECONDS - t0)) s (e.g. workflow_dispatch); continuing"
+      exit 0
+    fi
+
+    tick_all_building=1
+    any_pending=0
+    dead_specs=()
+    for spec in "${remaining[@]}"; do
+      part="${spec%%:*}"
+      target="${spec#*:}"
+      pst=""
+      mst=""
+      [ -n "$pipe_jobs_json" ] && pst="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
+      [ -n "$mn_jobs_json" ] && mst="$(main_pub_job_state "$mn_jobs_json" "$part" "$target")"
+      spec_building=0
+      if spec_is_building "$pst" "$mst"; then
+        spec_building=1
+      else
+        tick_all_building=0
+      fi
+      # Check whether either workflow still has an active or queued chance to build this spec.
+      pipe_alive=0
+      if [ -n "$pipe_run" ] && [ "$pipe_status" != completed ]; then
+        case "$pst" in
+          completed*) ;;
+          *)
+            case "$natives_state" in
+              completed*) ;;
+              *) pipe_alive=1 ;;
+            esac ;;
+        esac
+      fi
+      mn_alive=0
+      if [ -n "$mn_run" ] && [ "$mn_status" != completed ]; then
+        case "$mst" in
+          completed*) ;;
+          *) mn_alive=1 ;;
+        esac
+      elif [ -z "$mn_run" ] && [ $((SECONDS - t0)) -lt "$no_run_grace" ]; then
+        mn_alive=1
+      fi
+      if [ "$spec_building" -eq 1 ] || [ "$pipe_alive" -eq 1 ] || [ "$mn_alive" -eq 1 ]; then
+        any_pending=1
+      else
+        dead_specs+=("$spec")
+      fi
+    done
+
+    if [ "$any_pending" -eq 0 ]; then
+      rc=0
+      missing_final="$(run_bounded node scripts/native.ts missing "${remaining[@]}")" || rc=$?
+      if [ "$rc" -eq 0 ] && [ -z "$missing_final" ]; then
+        echo "(all watched native targets published after $((SECONDS - t0)) s)"
+        exit 0
+      fi
+      echo "::error::same-SHA builders finished without publishing ${remaining[*]} (pipeline=${pipe_run:-none}:${pipe_status:-none}/${pipe_conclusion:-none}, main-natives-linux=${mn_run:-none}:${mn_status:-none}/${mn_conclusion:-none})"
+      exit 1
+    fi
+    if [ "${#dead_specs[@]}" -gt 0 ]; then
+      # One or more watched targets already failed permanently across both workflows while others
+      # are still building: verify whether those dead targets actually landed before failing fast.
+      rc=0
+      missing_dead="$(run_bounded node scripts/native.ts missing "${dead_specs[@]}")" || rc=$?
+      [ "$rc" -eq 124 ] && { all_remaining_building=0; break; }
+      if [ "$rc" -eq 0 ]; then
+        if [ -n "$missing_dead" ]; then
+          echo "::error::same-SHA builders failed/cancelled without publishing ${dead_specs[*]} (pipeline=${pipe_run:-none}:${pipe_status:-none}/${pipe_conclusion:-none}, main-natives-linux=${mn_run:-none}:${mn_status:-none}/${mn_conclusion:-none}); failing fast"
+          exit 1
+        fi
+        # All dead_specs are already published; prune them from remaining and recompute with spec_is_building.
+        kept=()
+        for spec in "${remaining[@]}"; do
+          if ! printf '%s\n' "${dead_specs[@]}" | grep -qx "$spec"; then
+            kept+=("$spec")
+          fi
+        done
+        if [ "${#kept[@]}" -eq 0 ]; then
+          echo "(all watched native targets published after $((SECONDS - t0)) s)"
+          exit 0
+        fi
+        remaining=("${kept[@]}")
+        tick_all_building="$(all_specs_building "$pipe_jobs_json" "$mn_jobs_json" "${remaining[@]}")"
+      fi
+    fi
+    all_remaining_building="$tick_all_building"
+    has_complete_obs=1
+    last_pipe_jobs_json="$pipe_jobs_json"
+    last_mn_jobs_json="$mn_jobs_json"
+  else
+    # PR branch: wait for same-SHA pipeline.yml natives-build receipt artifacts.
+    if [ -n "$pipe_run" ]; then
+      any_non_queued=0
+      for spec in "${remaining[@]}"; do
+        part="${spec%%:*}"
+        target="${spec#*:}"
+        pst="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
+        case "$pst" in
+          "in_progress "*|completed*) any_non_queued=1 ;;
+        esac
+      done
+      arts_json=""
+      if [ "$any_non_queued" -eq 1 ]; then
+        rc=0
+        arts_json="$(run_bounded gh api "repos/$GITHUB_REPOSITORY/actions/runs/$pipe_run/artifacts?per_page=100" 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 124 ] && break
+      fi
+      next_remaining=()
+      bad_specs=()
+      tick_all_building=1
+      for spec in "${remaining[@]}"; do
+        part="${spec%%:*}"
+        target="${spec#*:}"
+        slot="$(slot_of "$part")"
+        pst="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
+        art=""
+        if [ -n "$arts_json" ]; then
+          if [ "$part" = shell-station ]; then
+            art="$(printf '%s' "$arts_json" | jq -r \
+              --arg a "natives-$target-$slot-$GITHUB_SHA" \
+              '[.artifacts[]? | select((.expired | not) and .name == $a) | .name][0] // empty' 2>/dev/null || true)"
+          else
+            art="$(printf '%s' "$arts_json" | jq -r \
+              --arg a "natives-$target-$slot-$GITHUB_SHA" \
+              --arg b "natives-$target-$GITHUB_SHA" \
+              '[.artifacts[]? | select((.expired | not) and (.name == $a or .name == $b)) | .name][0] // empty' 2>/dev/null || true)"
+          fi
+        fi
+        if [ -n "$art" ] || [ "$pst" = "completed success" ]; then
+          continue
+        fi
+        case "$pst" in
+          completed*)
+            bad_specs+=("$spec") ;;
+          "in_progress "*)
+            next_remaining+=("$spec") ;;
+          *)
+            if [ "$pipe_status" = completed ]; then
+              bad_specs+=("$spec")
+            else
+              case "$natives_state" in
+                completed*)
+                  bad_specs+=("$spec") ;;
+                *)
+                  tick_all_building=0
+                  next_remaining+=("$spec") ;;
+              esac
+            fi ;;
+        esac
+      done
+      if [ "${#bad_specs[@]}" -gt 0 ]; then
+        # Confirm each failed/unplanned target is still genuinely missing before failing fast:
+        # main may have published the same content key while this PR waited, causing pipeline.yml
+        # to rightly skip natives (`completed skipped`).
+        rc=0
+        missing_bad="$(run_bounded node scripts/native.ts missing "${bad_specs[@]}")" || rc=$?
+        [ "$rc" -eq 124 ] && { all_remaining_building=0; break; }
+        if [ "$rc" -ne 0 ] || [ -n "$missing_bad" ]; then
+          still_bad="${missing_bad:-${bad_specs[*]}}"
+          still_bad="$(printf '%s' "$still_bad" | tr '\n' ' ' | sed 's/ *$//')"
+          echo "::error::same-SHA pipeline did not build still-missing $still_bad (run $pipe_run, natives=${natives_state:-none}); failing fast instead of fanning out doomed downstream jobs"
+          exit 1
+        fi
+      fi
+      if [ "${#next_remaining[@]}" -eq 0 ]; then
+        echo "(all watched native targets settled after $((SECONDS - t0)) s: run $pipe_run)"
+        exit 0
+      fi
+      remaining=("${next_remaining[@]}")
+      all_remaining_building="$tick_all_building"
+      has_complete_obs=1
+      last_pipe_jobs_json="$pipe_jobs_json"
+      last_mn_jobs_json=""
+    elif [ $((SECONDS - t0)) -ge "$no_run_grace" ]; then
+      echo "no same-SHA pipeline run found after $((SECONDS - t0)) s (e.g. workflow_dispatch); continuing"
+      exit 0
+    fi
+  fi
+
+  tick=$((tick + 1))
+  rem=$(( deadline - $(date +%s) ))
+  if [ "$rem" -le 0 ]; then
+    break
+  fi
+  [ "$rem" -gt "$poll_sleep" ] && rem=$poll_sleep
+  sleep "$rem"
+done
+
+# Bounded final publication check (both main and PR branches) under shared probe_cap (JOB_END - 11):
+# confirm what downstream still lacks and recompute handoff readiness against that narrowed set.
+rc=0
+missing_final="$(run_bounded node scripts/native.ts missing "${remaining[@]}" 2>/dev/null)" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  if [ -z "$missing_final" ]; then
+    echo "(all watched native targets published after $((SECONDS - t0)) s)"
+    exit 0
+  fi
+  filtered=()
+  for spec in "${remaining[@]}"; do
+    if printf '%s\n' "$missing_final" | grep -qx "$spec"; then
+      filtered+=("$spec")
+    fi
+  done
+  if [ "${#filtered[@]}" -eq 0 ]; then
+    echo "(all watched native targets published after $((SECONDS - t0)) s)"
+    exit 0
+  fi
+  remaining=("${filtered[@]}")
+  if [ "$has_complete_obs" -eq 1 ]; then
+    all_remaining_building="$(all_specs_building "$last_pipe_jobs_json" "$last_mn_jobs_json" "${remaining[@]}")"
+  fi
+fi
+
+if [ "$all_remaining_building" -eq 1 ]; then
+  echo "wait-shell reached job budget while upstream build is in_progress; handing off cleanly to downstream jobs"
+  exit 0
+fi
+
+echo "::error::wait-shell reached job budget without all missing targets actively building: ${remaining[*]} (pipeline=${pipe_run:-none}:${pipe_status:-none}/${pipe_conclusion:-none}, main-natives-linux=${mn_run:-none}:${mn_status:-none}/${mn_conclusion:-none}); failing fast instead of fanning out doomed downstream jobs"
+exit 1

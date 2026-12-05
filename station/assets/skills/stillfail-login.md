@@ -54,3 +54,5 @@ Before starting:
 - The agents' own runtimes (Claude Code, Codex) are signed in from the station's accounts page, not with this tool.
 
 After it ends, check it worked (the status command again) and say which account and project or org it is on.
+
+For `gh` on a shared station: sign in a dedicated bot or machine GitHub account for the agents rather than a person's own account, and use `git_identity` so each member's commits carry their own `user.name` and `user.email`.

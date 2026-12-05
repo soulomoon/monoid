@@ -21,12 +21,12 @@ after(async () => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 
-function station() {
+function station(jobsEnds?: (store: Store, ids: readonly string[]) => Promise<Record<string, { state: string; endedAt: number | null }>>) {
   const dir = mkdtempSync(join(tmpdir(), "remote-budget-"));
   dirs.push(dir);
   const store = Store.open(":memory:");
   const jobs = new Jobs({ store, data: dir, notify: () => {}, link: () => null });
-  const remote = new Remote({ data: dir, store, jobs, notify: () => {}, version: "0.1.1" });
+  const remote = new Remote({ data: dir, store, jobs, notify: () => {}, version: "0.1.1", ...(jobsEnds ? { jobsEnds: (ids) => jobsEnds(store, ids) } : {}) });
   cleanup.push(async () => {
     await remote.close();
     await jobs.shutdown();
@@ -166,6 +166,40 @@ describe("remote's budget", { concurrency: true }, () => {
     assert.deepEqual(batchSizes.sort((a, b) => b - a), [500, 50]);
     for (let i = 0; i < 10; i++) assert.equal(existsSync(join(incoming, `task${i}`)), false);
     for (let i = 10; i < N; i++) assert.equal(existsSync(join(incoming, `task${i}`)), true);
+  });
+
+  test("expire asks its tasks' ends of the readers when given them, never the store on the station's thread", async () => {
+    const batchSizes: number[] = [];
+    let ends: ((ids: readonly string[]) => Record<string, { state: string; endedAt: number | null }>) | null = null;
+    const r = station(async (_store, ids) => {
+      batchSizes.push(ids.length);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return ends!(ids);
+    });
+    ends = r.store.jobsEnds.bind(r.store);
+    let onThread = 0;
+    r.store.jobsEnds = (ids: readonly string[]) => (onThread++, ends!(ids));
+    const now = Date.now();
+    const incoming = join(r.remote.root, "incoming");
+    mkdirSync(incoming, { recursive: true });
+    const N = 520;
+    const expiredAt = now - TASKS_KEPT_MS - 60_000;
+    for (let i = 0; i < N; i++) {
+      const name = `task${i}`;
+      mkdirSync(join(incoming, name), { recursive: true });
+      writeFileSync(join(incoming, name, "task.json"), "{}");
+      r.store.insertJob({
+        id: `remote_${name}`, sessionKey: "remote:ws:peer-a:s", name, command: "true", cwd: r.dir,
+        port: null, token: `t-${i}`, state: "exited", pgid: null, exitCode: 0,
+        startedAt: expiredAt - 1000, endedAt: i < 5 ? expiredAt : now - 60_000,
+        restarts: 0, log: join(r.dir, `${name}.log`), watch: false,
+      });
+    }
+    assert.equal(await r.remote.expire(now), 5);
+    assert.equal(onThread, 0, "the store not read on the station's thread");
+    assert.deepEqual(batchSizes.sort((a, b) => b - a), [500, 20]);
+    for (let i = 0; i < 5; i++) assert.equal(existsSync(join(incoming, `task${i}`)), false);
+    for (let i = 5; i < N; i++) assert.equal(existsSync(join(incoming, `task${i}`)), true);
   });
 
   test("when a tree last changed is not looked for past its bound, nor on another disk", async () => {

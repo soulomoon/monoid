@@ -75,6 +75,7 @@ export const HISTORY_SHAPES: Record<string, Shape> = {
   ], { doc: "A session with its threads and turns (`session` topic).", keepNone: true }),
   ChatAgent: struct([
     ["session", "Session"],
+    ["fastText", opt("String"), { skipNone: true, doc: "Fast or Ultrafast for the speed mark next to the composer." }],
     ["status", "Status"],
     ["badge", opt("Badge")],
     ["connect", opt("AgentConnect")],

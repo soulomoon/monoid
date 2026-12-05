@@ -28,7 +28,7 @@ const ST = "5a".repeat(32);
 const OLDER = "9a".repeat(32);
 
 test("a device not in the lock waits and asks nothing by itself", async () => {
-  const r = await rig((_me) => ({ ws: genesis("ws", elsewhere(), false) }), (host) => {
+  const r = await rig((_me) => ({ ws: genesis("ws", elsewhere(), true, [], {}, "ef".repeat(32)) }), (host) => {
     // No key kept yet, and the keychain refusing to keep one (a host whose `secure.*` does not work).
     host.secureSet = () => Effect.fail(new HostError("secure.set is not supported"));
     const get = host.secureGet!;
@@ -122,15 +122,17 @@ test("a station's refusal names the workspace and the code to approve, where the
 });
 
 
-test("a change to the lock answers though its one station is offline, not once every station of the lock has heard: pending, the cloud not sent it", async () => {
+test("a change to the lock commits via Cloud CAS even when its one station is offline: held immediately, zero pending", async () => {
   // `st` is protected, and never answers what it is brought: offline.
   const r = await rig((me) => ({ ws: genesis("ws", me, true, [{ key: ST, name: "studio" }], {}, ME, [phone]) }), (host) => {
     stationLater(host, (req) => (req.method === "POST" && req.url.endsWith("/admin/api/lock") ? new Promise(() => {}) : undefined));
   }, ST);
   const done = await r.ask("lock.removeDevice", { workspace: "ws", device: PHONE });
-  assert.equal(done.pending.state, "waiting");
-  assert.deepEqual(r.cloud.posted, []);
-  assert.deepEqual(pendingHeld(r.core.inner, "ws").map((p) => [p.entry.kind, (p.entry.body as { id: string }).id]), [["device.remove", PHONE]]);
+  assert.equal(done.pending, undefined);
+  assert.equal(done.head.seq, 1);
+  assert.deepEqual(r.cloud.posted.map((p) => [p.kind, p.id]), [["device.remove", PHONE]]);
+  assert.equal(pendingHeld(r.core.inner, "ws").length, 0);
+  assert.ok(!fold(held(r.core.inner, "ws")!.entries).devices.has(PHONE));
 });
 
 test("a change the cloud kept, its answer lost on the way back: done, not said to have failed", async () => {
@@ -145,7 +147,7 @@ test("a change the cloud kept, its answer lost on the way back: done, not said t
 
 test("a web page whose approval ran out waits to be approved again, and a station's refusal says so, not that the station has not heard", async () => {
   // This device a web page of s1's in the lock, its 30 days over (the stations refuse it: "this device's confirmation ran out").
-  const r = await rig(() => ({ ws: genesis("ws", elsewhere(), false, [], {}, ME, [{ id: ME, sub: "s1", kind: "web", label: "Chrome", exp: 2000 }]) }));
+  const r = await rig(() => ({ ws: genesis("ws", elsewhere(), true, [], {}, "ef".repeat(32), [{ id: ME, sub: "s1", kind: "web", label: "Chrome", exp: 2000 }]) }));
   const lock = await r.watch({ topic: "lock", workspace: "ws" });
   const me = (await lock()).me;
   assert.deepEqual([me.confirmed, me.waiting], [false, true], "it waits, as one not in the lock");
@@ -166,8 +168,9 @@ test("a station that takes none of the workspace's members, the lock turned on a
   r.core.inner.stations.requests.call = ((addr: { station: string }, method: string, path: string, ...rest: unknown[]) =>
     addr.station === ST && method === "GET" && path.startsWith("/lock") ? Effect.fail(new CoreError("lock_station", t("core-logic.mesh.lock_station.unpinned"))) : (call as any)(addr, method, path, ...rest)) as never;
   const done = await r.ask("lock.joinStation", { workspace: "ws", station: ST });
-  // (pending until the station shows it took it; the cloud, its only way there, sent it all the same)
-  assert.equal(done.pending.state, "waiting");
+  // Committed via Cloud CAS immediately (station pins from the cloud when it syncs); zero pending.
+  assert.equal(done.pending, undefined);
+  assert.equal(done.head.seq, 1);
   assert.deepEqual(r.cloud.chains.get("ws")!.slice(1).map((e) => [e.kind, (e.body as { key: string }).key]), [["station", ST]]);
 });
 
@@ -316,7 +319,7 @@ test("a change the cloud answers too many requests for is asked again a while la
 
 test("the lock moved on while the cloud answers too many requests: read again a while later, not left behind until it moves again", async () => {
   const owner = elsewhere();
-  const r = await rig(() => ({ ws: genesis("ws", owner, false, [], {}, ME, [phone]) }));
+  const r = await rig(() => ({ ws: genesis("ws", owner, true, [], {}, "ef".repeat(32), [phone]) }));
   await r.watch({ topic: "lock", workspace: "ws" });
   const g = r.cloud.chains.get("ws")![0]!;
   const sign = (e: ReturnType<typeof next>): Entry => ({ ...e, sig: { key: owner.id, alg: "Ed25519", sig: owner.signBytes(new Uint8Array([...utf8("stillfail-lock/1 sig\0"), ...unhex(entryHash(e))])) } });
@@ -347,7 +350,7 @@ test("a station that refused this device is tried again as its person's own lock
 
 test("the lock says its devices and people in words, as every page shows them", async () => {
   // This app signs; the other member's older web page is in it too.
-  const older = { id: "ed25519:" + "cd".repeat(32), sub: "s2", kind: "web", label: "", endpoints: ["e1"] };
+  const older = { id: "cd".repeat(32), sub: "s2", kind: "web", label: "", endpoints: [OLDER] };
   const r = await rig((me) => ({ ws: genesis("ws", me, true, [], {}, ME, [older]) }));
   const v = await (await r.watch({ topic: "lock", workspace: "ws" }))();
   const owner = v.members.find((m: { sub: string }) => m.sub === "s1");
@@ -451,24 +454,21 @@ test("a member or a station taken out of a locked workspace, or a member given a
   answer(r);
   await r.watch({ topic: "lock", workspace: "ws" });
   // (an admin the cloud made a member would still sign as one in the lock)
-  // (its one station offline: each entry pending, signed before the cloud is asked, and the cloud not sent it)
-  const last = () => { const p = pendingHeld(r.core.inner, "ws").at(-1)!; return [p.entry.kind, p.entry.body]; };
+  // (its one station offline: each entry commits via Cloud CAS before the cloud's roster is asked, zero pending)
+  const last = () => { const e = held(r.core.inner, "ws")!.entries.at(-1)!; return [e.kind, e.body]; };
   await r.ask("workspace.setRole", { account: "s1", workspace: "ws", member: "s2", role: "admin" });
   assert.deepEqual(last(), ["member", { sub: "s2", email: "b@x.com", role: "admin" }]);
-  assert.deepEqual(said, ["cloud PATCH /v1/workspaces/ws/members/s2"]);
+  assert.deepEqual(said, ["lock", "cloud PATCH /v1/workspaces/ws/members/s2"]);
   said.length = 0;
   await r.ask("workspace.removeMember", { account: "s1", workspace: "ws", member: "s2" });
   assert.deepEqual(last(), ["member.remove", { sub: "s2" }]);
-  assert.deepEqual(said, ["cloud DELETE /v1/workspaces/ws/members/s2"], "out of the lock (pending) before the cloud is asked");
+  assert.deepEqual(said, ["lock", "cloud DELETE /v1/workspaces/ws/members/s2"], "committed in the lock via Cloud CAS before the cloud roster is asked");
   said.length = 0;
   await r.ask("workspace.removeStation", { account: "s1", workspace: "ws", station: ST });
-  // (its one station: the lock names none after its removal, which is the cloud's then, as a lock that never named one
-  // is, before the cloud is asked; and what was pending is brought there then)
   assert.equal(said[0], "lock");
   assert.ok(said.includes(`cloud DELETE /v1/workspaces/ws/stations/${ST}`), said.join());
   await r.host.time.pass(1_000);
   assert.ok(held(r.core.inner, "ws")!.entries.some((e) => e.kind === "station.remove" && (e.body as { key: string }).key === ST));
-  // (nothing left pending or failed: the role given and the removal brought in the order made, each as if made then)
   assert.deepEqual(pendingHeld(r.core.inner, "ws").map((p) => [p.entry.kind, p.state]), []);
   assert.ok(!fold(held(r.core.inner, "ws")!.entries).members.has("s2"), "s2 out");
   // One the lock does not name: the cloud's alone.
@@ -514,8 +514,8 @@ test("people added to a locked workspace are in its lock with the role given: by
     });
   }, ST);
   await r.watch({ topic: "lock", workspace: "ws" });
-  // (its one station offline: what is signed is pending, the cloud not sent it)
-  const last = (n: number) => pendingHeld(r!.core.inner, "ws").slice(-n).map((p) => [p.entry.kind, p.entry.body]);
+  // (its one station offline: entries commit immediately via Cloud CAS, zero pending)
+  const last = (n: number) => held(r!.core.inner, "ws")!.entries.slice(-n).map((e) => [e.kind, e.body]);
 
   await r.ask("workspace.addMembers", { account: "s1", workspace: "ws", role: "admin", emails: ["C@x.com", "d@x.com", "b@x.com"] });
   // (b@x.com the cloud had already, and the lock has as a member: left as they are)
@@ -528,23 +528,21 @@ test("people added to a locked workspace are in its lock with the role given: by
   await r.ask("workspace.setRole", { account: "s1", workspace: "ws", member: "s4", role: "admin" });
   assert.deepEqual(last(1), [["member", { sub: "s4", email: "e@x.com", role: "admin" }]]);
 
-  // Their first device approved: the role they were added with, the name held for them taken out.
+  // Their first device approved: the role they were added with, the name held for them taken out via `member.remove`.
   const admitted = r.core.inner.runner.run(new Lock(r.core.inner, "ws", "s1", null).admit("s5", "d@x.com"));
   let over = false;
   void admitted.then(() => (over = true));
   await r.host.time.passUntil(20000, () => over);
   await admitted;
-  // (the name held for them only pending: that adding dropped, their role from it)
-  assert.deepEqual(last(1), [["member", { sub: "s5", email: "d@x.com", role: "admin" }]]);
-  const named = () => pendingHeld(r!.core.inner, "ws").filter((p) => (p.entry.body as { sub?: string }).sub === "pending:d@x.com").length;
-  assert.equal(named(), 0);
+  assert.deepEqual(last(2), [["member", { sub: "s5", email: "d@x.com", role: "admin" }], ["member.remove", { sub: "pending:d@x.com" }]]);
+  assert.equal(fold(held(r!.core.inner, "ws")!.entries).members.has("pending:d@x.com"), false);
 
-  // One added and taken back before they signed in: the adding dropped, nothing signed.
+  // One added and taken back before they signed in: added on Cloud CAS, then removed by `member.remove`.
   await r.ask("workspace.addMembers", { account: "s1", workspace: "ws", role: "admin", emails: ["d@x.com"] });
-  assert.equal(named(), 1);
+  assert.equal(fold(held(r!.core.inner, "ws")!.entries).members.has("pending:d@x.com"), true);
   await r.ask("workspace.removeAdded", { account: "s1", workspace: "ws", email: "d@x.com" });
-  assert.equal(named(), 0);
-  assert.equal(r.cloud.chains.get("ws")!.length, 1);
+  assert.equal(fold(held(r!.core.inner, "ws")!.entries).members.has("pending:d@x.com"), false);
+  assert.equal(pendingHeld(r!.core.inner, "ws").length, 0);
 });
 
 // Nothing waits on a member with only a web page (the owner, 2026-11-14: 无感迁移; 「开了安全模式那就需要 app」): the
@@ -555,7 +553,7 @@ test("safe mode on, not upgraded: a web page whose person has no app is told not
   const page = { id: ME, sub: "s1", kind: "web", label: "Chrome", exp: 4_000_000_000 };
   const theirs = { id: "ee".repeat(32), sub: "s2", kind: "web", label: "Chrome", exp: 4_000_000_000 };
   const lockOf = async (role: string) => {
-    const r = await rig(() => ({ ws: genesis("ws", elsewhere(), false, [], {}, ME, [page, theirs]) }), (host) => void (host.appKeys = false), undefined, [], undefined, [], { role });
+    const r = await rig(() => ({ ws: genesis("ws", elsewhere(), true, [], {}, "ef".repeat(32), [page, theirs]) }), (host) => void (host.appKeys = false), undefined, [], undefined, [], { role });
     const lock = await r.watch({ topic: "lock", workspace: "ws" });
     return await lock();
   };

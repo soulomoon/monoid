@@ -12,6 +12,8 @@ export class DocsStore {
   #parts = false;
   /// Whether cold profile columns live in `station_part_profiles` (vs legacy `station_part` on an older read-only DB).
   #profileParts = false;
+  /// Whether `workspace_pref` exists (always true on migrated writable DBs; checked on read-only DBs).
+  #workspacePref = true;
   /// Which table holds each overview part column this database keeps (`station_part` or `station_part_profiles`).
   readonly #tableOf = new Map<string, "station_part" | "station_part_profiles">();
   /// The profiles read of each station's overview, one by one (overviewProfile): let go of as its profiles change.
@@ -39,6 +41,7 @@ export class DocsStore {
     for (const r of this.#parts ? sql.all("PRAGMA table_info(station_part)") : []) this.#tableOf.set(String(r[1]), "station_part");
     this.#profileParts = snapshot ? snapshot.tables.has("station_part_profiles") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_part_profiles'").length > 0;
     for (const r of this.#profileParts ? sql.all("PRAGMA table_info(station_part_profiles)") : []) this.#tableOf.set(String(r[1]), "station_part_profiles");
+    this.#workspacePref = snapshot ? snapshot.tables.has("workspace_pref") : sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_pref'").length > 0;
   }
 
   /// The account's own documents (`me`, `login_sessions`, `admin/<list>`).
@@ -58,12 +61,35 @@ export class DocsStore {
     return this.#doc(K("ws", id), "SELECT json FROM workspace WHERE id = ?", [id]);
   }
 
+  /// Cross-workspace `station_memberships` stored beside `workspace` (in `workspace_pref`) so views that read
+  /// `workspace` for members/stations/role never pay to read repeated peer owner lists from SQLite.
+  workspaceMemberships(id: string): J {
+    if (!this.#workspacePref) return undefined;
+    return this.workspacePref(id, "station_memberships");
+  }
+
   putWorkspace(id: string, value: J, confirmed: number | null): void {
-    this.#putDoc(K("ws", id), value, { table: "workspace", keys: ["id"], of: [id], confirmed }, { topic: "workspace", workspace: id });
+    const topic: Topic = { topic: "workspace", workspace: id };
+    if (this.#workspacePref && isObject(value) && "station_memberships" in value) {
+      const { station_memberships, ...rest } = value;
+      this.#env.write(() => {
+        this.#putDoc(K("ws", id), rest, { table: "workspace", keys: ["id"], of: [id], confirmed }, topic);
+        this.putWorkspacePref(id, "station_memberships", station_memberships === undefined ? undefined : station_memberships, topic);
+      });
+      return;
+    }
+    this.#env.write(() => {
+      if (this.#workspacePref) this.putWorkspacePref(id, "station_memberships", undefined, topic);
+      this.#putDoc(K("ws", id), value, { table: "workspace", keys: ["id"], of: [id], confirmed }, topic);
+    });
   }
 
   dropWorkspace(id: string): void {
-    this.#dropDoc(K("ws", id), "DELETE FROM workspace WHERE id = ?", [id], { topic: "workspace", workspace: id });
+    const topic: Topic = { topic: "workspace", workspace: id };
+    this.#env.write(() => {
+      if (this.#workspacePref) this.putWorkspacePref(id, "station_memberships", undefined, null);
+      this.#dropDoc(K("ws", id), "DELETE FROM workspace WHERE id = ?", [id], topic);
+    });
   }
 
   workspaceIds(): string[] {
@@ -136,6 +162,12 @@ export class DocsStore {
   /// undefined while no overview is held or it is not an object: kept beside its part (`station_part.settings`).
   overviewSettings(station: string): J {
     return this.#overviewColumn(station, "settings");
+  }
+
+  /// A station's active cloud origin (`mesh.origin` when not `removed`, schema.ts overviewOriginOf): kept beside its
+  /// part (`station_part.origin`).
+  overviewOrigin(station: string): J {
+    return this.#overviewColumn(station, "origin");
   }
 
   /// The profile `id` of a station's overview, whole, undefined where it has none such (schema.ts overviewProfilesOf):

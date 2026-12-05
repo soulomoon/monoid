@@ -9,11 +9,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CoreError, HostError, dateClockSeconds } from "../src/error.ts";
-import { has, saidBy, setCurrent, t, tr, words, type Lang, type Words } from "../src/lang.ts";
+import { LANGS, has, saidBy, setCurrent, t, tr, words, type Lang, type Words } from "../src/lang.ts";
 import { endpointId } from "../src/mesh.ts";
 import { GONE } from "../src/wake-words.ts";
 
-const LANGS = ["zh", "en"] as const;
 /// The base's own words, as they are written.
 const own = (lang: Lang): Record<string, string> => JSON.parse(readFileSync(new URL(`../src/lang.${lang}.json`, import.meta.url), "utf8"));
 /// still.fail's catalog, every part of a language: each key with its text and the part it is in.
@@ -54,10 +53,13 @@ test("every word of the base's own is said as it is written, the same keys and n
     }
   }
   assert.ok(n > 0, "the base's words were read empty");
-  assert.deepEqual(Object.keys(own("en")).sort(), Object.keys(own("zh")).sort());
-  for (const [key, text] of Object.entries(own("zh"))) assert.deepEqual(names(own("en")[key]!), names(text), key);
-  assert.equal(tr("zh", "core-logic.mesh.station_removed"), tr("zh", "core-logic.mesh.closed_by_station", { reason: "station_removed" }));
-  assert.equal(tr("en", "core-logic.mesh.station_removed"), tr("en", "core-logic.mesh.closed_by_station", { reason: "station_removed" }));
+  for (const lang of LANGS) {
+    if (lang !== "zh") {
+      assert.deepEqual(Object.keys(own(lang)).sort(), Object.keys(own("zh")).sort(), lang);
+      for (const [key, text] of Object.entries(own("zh"))) assert.deepEqual(names(own(lang)[key]!), names(text), `${lang} ${key}`);
+    }
+    assert.equal(tr(lang, "core-logic.mesh.station_removed"), tr(lang, "core-logic.mesh.closed_by_station", { reason: "station_removed" }), lang);
+  }
   // Nothing of still.fail's catalog is loaded: a key of the core's own parts is shown as the key.
   for (const key of ["core-logic.accounts.login.cancelled", "core-logic.mesh.lock_unconfirmed", "core-misc.host.crashed", "common.report.title", "station.core.connecting"]) {
     assert.deepEqual([has("zh", key), has("en", key), tr("en", key)], [false, false, key], key);
@@ -108,7 +110,7 @@ test("a program on the base gives its own words, any of the base's in its place,
     assert.deepEqual([tr("zh", key, { reason: "x" }), tr("en", key, { reason: "x" })], ["IM 服务器没让你进：x", "No entry: x"]);
   } finally {
     setCurrent("zh");
-    words({ zh: own("zh") as Words, en: own("en") as Words });
+    words(Object.fromEntries(LANGS.map((l) => [l, own(l) as Words])));
   }
   for (const lang of LANGS) for (const [k, text] of Object.entries(own(lang))) assert.equal(tr(lang, k), text, `${lang} ${k}`);
   saidBy((text) => text.replace("IM", "another"));

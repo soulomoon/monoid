@@ -1,7 +1,7 @@
 // Only the test bundler imports this entry: the relay Worker (src/relay-worker.ts) with a stand-in for the relay
 // process (an echo, or TEST_RELAY, counting like iroh-relay's metrics) and ways to look into its budget.
 import { DurableObject } from "cloudflare:workers";
-import worker, { RelayBudget as ProductionRelayBudget } from "../src/relay-worker";
+import worker, { RelayBudget as ProductionRelayBudget, relayTokenOf } from "../src/relay-worker";
 import type { BudgetStanding, Quota } from "../src/relay";
 import { clock, nowSeconds } from "../src/auth";
 import { LIMITS } from "../src/limits";
@@ -56,6 +56,11 @@ export class RelayBudget extends ProductionRelayBudget {
 export class Relay extends DurableObject<{ TEST_RELAY?: Fetcher }> {
   /** Upgrades held until release(), while a test holds them (hold()); null: none held. */
   private held: (() => void)[] | null = null;
+  /** The `authorization` each upgrade reaching it carried (null: none). */
+  private authorizations: (string | null)[] = [];
+  heardAuthorizations() {
+    return this.authorizations;
+  }
   private arrivals: { n: number; resolve: () => void }[] = [];
   private closings: { n: number; resolve: () => void }[] = [];
   private destroyed = 0;
@@ -155,9 +160,13 @@ export class Relay extends DurableObject<{ TEST_RELAY?: Fetcher }> {
         this.wake();
       });
     }
-    if (request.headers.has("authorization") || request.headers.has("cookie") || new URL(request.url).search) {
+    // Only a relay token goes on to the relay process (relay-worker.ts relayTokenOf), as a bearer: no account's
+    // credential, cookie or query.
+    const authorization = request.headers.get("authorization");
+    if ((authorization !== null && relayTokenOf(new Request("http://relay/", { headers: { authorization } }), new URL("http://relay/")) === null) || request.headers.has("cookie") || new URL(request.url).search) {
       return new Response("credential leak", { status: 500 });
     }
+    this.authorizations.push(authorization);
     this.running = true;
     if (this.env.TEST_RELAY) {
       return this.env.TEST_RELAY.fetch(request);

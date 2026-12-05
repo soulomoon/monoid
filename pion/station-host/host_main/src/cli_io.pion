@@ -1,0 +1,293 @@
+// Child-process capture, clean git env, verbatim directory copy, and recursive removal helpers
+// for `host_main` production CLI ports (`update_cli.pion`).
+
+import "nodepath"
+import "proc"
+import "station_ops"
+import "station_sys"
+
+fn host_append_bytes(dst : Array[Byte], src : Bytes) -> Unit {
+  for i in 0..<src.length() { dst.push(src[i]) }
+}
+
+fn host_byte_array_to_bytes(buf : Array[Byte]) -> Bytes {
+  let out = Bytes::new(buf.length())
+  for i in 0..<buf.length() { out[i] = buf[i] }
+  out
+}
+
+fn host_byte_array_to_string(buf : Array[Byte]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<buf.length() { sb.write_byte(buf[i]) }
+  sb.to_string()
+}
+
+fn host_run_child_capture(
+  w : World,
+  argv : Array[String],
+  cwd : String,
+  env_set : Map[String, String],
+  clear_env : Bool,
+  stdin_bytes : Option[Bytes],
+  timeout_ms : Int64,
+) -> Result[(Int, Bytes, Bytes), String] {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_set: env_set, clear_env: clear_env }
+  let child = proc::child_spawn(w, move argv, move opts)?
+  match stdin_bytes {
+    Some(data) => {
+      if data.length() > 0 {
+        match proc::child_write_stdin(w, child, data) {
+          Ok(_) => ()
+          Err(e) => {
+            let _ = proc::child_kill_tree(w, child)
+            let _ = proc::child_wait(w, child)
+            proc::child_close(w, child)
+            return Err("failed to write child stdin: " + e)
+          }
+        }
+      }
+      proc::child_close_stdin(w, child)
+    }
+    None => proc::child_close_stdin(w, child)
+  }
+  let stdout_buf : Array[Byte] = []
+  let stderr_buf : Array[Byte] = []
+  let mut stdout_eof = false
+  let mut stderr_eof = false
+  let mut got_data = false
+  let mut exited = false
+  let mut exit_code = 128
+  let mut timed_out = false
+  let deadline = if timeout_ms > 0L { clock_monotonic_us() + timeout_ms * 1000L } else { 0L }
+  while !exited {
+    if deadline > 0L && clock_monotonic_us() >= deadline {
+      timed_out = true
+      break
+    }
+    let step = if deadline > 0L {
+      let rem_ms = (deadline - clock_monotonic_us() + 999L) / 1000L
+      if rem_ms <= 0L { 1 } else if rem_ms > 20L { 20 } else { rem_ms.to_int() }
+    } else {
+      20
+    }
+    let idle_wait = if got_data { 1 } else if !stdout_eof && !stderr_eof { 2 } else { step }
+    got_data = false
+    if !stdout_eof {
+      match proc::child_read_stdout_timeout(w, child, 8192, idle_wait) {
+        Ok(Data(bs)) if bs.length() > 0 => {
+          host_append_bytes(stdout_buf, bs)
+          got_data = true
+        }
+        Ok(Timeout) => ()
+        _ => stdout_eof = true
+      }
+    }
+    if !stderr_eof {
+      let err_wait = if got_data { 1 } else if !stdout_eof { 2 } else { step }
+      match proc::child_read_stderr_timeout(w, child, 8192, err_wait) {
+        Ok(Data(bs)) if bs.length() > 0 => {
+          host_append_bytes(stderr_buf, bs)
+          got_data = true
+        }
+        Ok(Timeout) => ()
+        _ => stderr_eof = true
+      }
+    }
+    if !got_data {
+      match proc::child_try_wait(w, child) {
+        Ok(Some(st)) => {
+          exited = true
+          exit_code = match st {
+            proc::ExitStatus::Exited(c) => c
+            proc::ExitStatus::Signaled(s) => 128 + s
+            _ => 128
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  if timed_out {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    return Err("command timed out after " + timeout_ms.to_string() + "ms")
+  }
+  if !exited {
+    match proc::child_wait(w, child) {
+      Ok(proc::ExitStatus::Exited(c)) => exit_code = c
+      Ok(proc::ExitStatus::Signaled(s)) => exit_code = 128 + s
+      _ => ()
+    }
+  }
+  while !stdout_eof {
+    match proc::child_read_stdout_timeout(w, child, 8192, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => host_append_bytes(stdout_buf, bs)
+      _ => stdout_eof = true
+    }
+  }
+  while !stderr_eof {
+    match proc::child_read_stderr_timeout(w, child, 8192, 10) {
+      Ok(Data(bs)) if bs.length() > 0 => host_append_bytes(stderr_buf, bs)
+      _ => stderr_eof = true
+    }
+  }
+  proc::child_close(w, child)
+  Ok((exit_code, host_byte_array_to_bytes(stdout_buf), host_byte_array_to_bytes(stderr_buf)))
+}
+
+fn host_is_git_repo_env_key(k : String) -> Bool {
+  k == "GIT_DIR" ||
+  k == "GIT_WORK_TREE" ||
+  k == "GIT_INDEX_FILE" ||
+  k == "GIT_COMMON_DIR" ||
+  k == "GIT_OBJECT_DIRECTORY" ||
+  k == "GIT_ALTERNATE_OBJECT_DIRECTORIES" ||
+  k == "GIT_PREFIX"
+}
+
+fn host_build_clean_git_env(extra_env : Option[Map[String, String]]) -> Map[String, String] {
+  let merged : Map[String, String] = Map::new()
+  for entry in station_sys::env_all() {
+    let eq = entry.index_of("=")
+    if eq > 0 {
+      let k = entry.slice(0, eq)
+      if !host_is_git_repo_env_key(k) {
+        merged.set(k, entry.slice(eq + 1, entry.length()))
+      }
+    }
+  }
+  match extra_env {
+    Some(m) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(v) => merged.set(k, v)
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  merged
+}
+
+fn host_lstat_kind(path : String) -> (Bool, Bool, Bool) {
+  match station_sys::lstat_raw(path) {
+    None => (false, false, false)
+    Some(raw) => (true, raw.starts_with("dir|"), raw.starts_with("link|"))
+  }
+}
+
+fn host_remove_tree_force(path : String) -> Result[Unit, String] {
+  let (exists, is_dir, is_link) = host_lstat_kind(path)
+  if !exists { return Ok(()) }
+  if is_link {
+    return if station_sys::unlink(path) { Ok(()) } else { Err("failed to remove symlink: " + path) }
+  }
+  if !is_dir {
+    return if station_sys::unlink(path) { Ok(()) } else { Err("failed to remove file: " + path) }
+  }
+  let stack : Array[(String, Bool)] = [(path, false)]
+  let mut steps = 0
+  while stack.length() > 0 && steps < 500000 {
+    let idx = stack.length() - 1
+    let (cur, expanded) = stack[idx]
+    let _ = stack.pop()
+    steps = steps + 1
+    if expanded {
+      let _ = station_sys::rmdir(cur)
+      continue
+    }
+    stack.push((cur, true))
+    let _ = station_sys::chmod(cur, 448)
+    match station_sys::read_dir(cur) {
+      Some(names) => {
+        for name in names {
+          let child = nodepath::join("/", [cur, name])
+          let (ce, cd, cl) = host_lstat_kind(child)
+          if ce {
+            if cd && !cl { stack.push((child, false)) } else { let _ = station_sys::unlink(child) }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let (still_exists, _, _) = host_lstat_kind(path)
+  if still_exists { Err("failed to remove tree: " + path) } else { Ok(()) }
+}
+
+fn host_copy_dir_verbatim(ops_fs : station_ops::OpsFs, src : String, dst : String, depth : Int) -> Result[Unit, String] {
+  if depth > 64 { return Err("directory nesting too deep: " + src) }
+  let meta = match (ops_fs.lstat)(src) {
+    Ok(m) => m
+    Err(e) => return Err(station_ops::fs_err_msg(e))
+  }
+  if meta.is_link {
+    let target = match (ops_fs.readlink)(src) {
+      Ok(t) => t
+      Err(e) => return Err("readlink failed for " + src + ": " + station_ops::fs_err_msg(e))
+    }
+    let target_is_dir = station_sys::is_dir_symlink(src)
+    let parent = nodepath::dirname("/", dst)
+    if parent != "" && parent != "." && parent != dst {
+      match (ops_fs.mkdir_p)(parent) {
+        Ok(_) => ()
+        Err(e) => return Err(station_ops::fs_err_msg(e))
+      }
+    }
+    let _ = (ops_fs.remove)(dst)
+    return if station_sys::symlink(target, dst, target_is_dir) { Ok(()) } else { Err("symlink failed for " + dst) }
+  }
+  if meta.is_dir {
+    match (ops_fs.mkdir_p)(dst) {
+      Ok(_) => ()
+      Err(e) => return Err(station_ops::fs_err_msg(e))
+    }
+    let dir_mode = meta.mode & 4095
+    // Lock down to 0700 while populating children (eliminates any 0755 traversal window and allows populating 0500 dirs).
+    if !station_sys::chmod(dst, 448) {
+      return Err("chmod failed for staging directory: " + dst)
+    }
+    let names = match (ops_fs.readdir)(src) {
+      Ok(ns) => ns
+      Err(e) => return Err(station_ops::fs_err_msg(e))
+    }
+    for name in names {
+      let _ = host_copy_dir_verbatim(ops_fs, nodepath::join("/", [src, name]), nodepath::join("/", [dst, name]), depth + 1)?
+    }
+    if dir_mode > 0 && !station_sys::chmod(dst, dir_mode) {
+      return Err("chmod failed for directory: " + dst)
+    }
+    return Ok(())
+  }
+  if !meta.is_file {
+    return Err("Cannot copy special file (FIFO/socket/device): " + src)
+  }
+  let data = match (ops_fs.read_bytes)(src) {
+    Ok(b) => b
+    Err(e) => return Err(station_ops::fs_err_msg(e))
+  }
+  let parent = nodepath::dirname("/", dst)
+  if parent != "" && parent != "." && parent != dst {
+    match (ops_fs.mkdir_p)(parent) {
+      Ok(_) => ()
+      Err(e) => return Err(station_ops::fs_err_msg(e))
+    }
+  }
+  match (ops_fs.lstat)(dst) {
+    Ok(dm) => if dm.is_link { let _ = (ops_fs.remove)(dst) }
+    Err(_) => ()
+  }
+  let perms = meta.mode & 511
+  let mode = if perms > 0 { perms } else { 420 }
+  match (ops_fs.write_bytes)(dst, data, mode) {
+    Ok(_) => {
+      if !station_sys::chmod(dst, mode) {
+        return Err("chmod failed for file: " + dst)
+      }
+      Ok(())
+    }
+    Err(e) => Err(station_ops::fs_err_msg(e))
+  }
+}

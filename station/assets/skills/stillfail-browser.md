@@ -1,6 +1,6 @@
 ---
 name: stillfail-browser
-description: Use the station's own browser (this chat's own environment in it: Chrome, or Farview) for web work that needs a login or should look like a person's browser (sites, dashboards, consoles, anything behind a sign-in), ask a person to sign in or solve a captcha in it, and keep and reuse sign-ins through the vault.
+description: "Use the station's own browser (this chat's own environment in it: Chrome, or Farview) for web work that needs a login or should look like a person's browser (sites, dashboards, consoles, anything behind a sign-in), ask a person to sign in or solve a captcha in it, and keep and reuse sign-ins through the vault."
 ---
 
 # The station's browser

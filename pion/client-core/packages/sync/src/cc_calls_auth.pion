@@ -1,0 +1,350 @@
+// Sign-in, vault approvals, presets and account switching calls.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+// ── Batch 2 calls: auth / vault / preset ──
+/// `auth.begin`.
+fn ClientCore::call_auth_begin(self : ClientCore, req : protocol::CoreRequest, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  self.auth_seq += 1
+  let redirect_uri = match proto_str(params, "redirect_uri") {
+    Some(s) => s
+    None =>
+    match proto_str(params, "redirectUri") {
+      Some(s) => s
+      None => "stillfail://auth/callback"
+    }
+  }
+  let return_to = match proto_str(params, "return_to") {
+    Some(s) => s
+    None =>
+    match proto_str(params, "returnTo") {
+      Some(s) => s
+      None => "/"
+    }
+  }
+  let origin = match proto_str(params, "cloud_origin") {
+    Some(s) => if s.length() > 0 { s } else { self.cloud_origin }
+    None =>
+    match proto_str(params, "origin") {
+      Some(s) => if s.length() > 0 { s } else { self.cloud_origin }
+      None => self.cloud_origin
+    }
+  }
+  let device_name = match proto_str(params, "device_name") {
+    Some(s) => s
+    None =>
+    match proto_str(params, "name") {
+      Some(s) => s
+      // (as `execute.ts` `authBegin` names it: the device's name, else the product's, `brand.name()`)
+      None => match self.prefs_device_name() {
+        Some(n) => n
+        None => self.brand_name_now()
+      }
+    }
+  }
+  // Each 32 bytes the host drew, as `accounts.ts` `#secret`: still.fail cloud takes no other `state` or verifier
+  // (`cloud/src/auth.ts` `validSecret`).
+  let draw = fn() -> Bytes { self.db.shell.random(32) }
+  let (state_tok, verifier) = match (views::login_secret(draw), views::login_secret(draw)) {
+    (Some(st), Some(v)) => (st, v)
+    _ =>
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+      code: "login_failed",
+      message: i18n::tr(self.lang, "core-logic.accounts.login.failed"),
+    }))
+  }
+  let url = self.login_flow.begin_oauth(origin, state_tok, verifier, redirect_uri, return_to, device_name)
+  // NEVER expose PKCE `verifier`!
+  return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+    ("url", base_codec::json_str(url)),
+    ("state", base_codec::json_str(state_tok)),
+  ]), None))
+  self.router.handle(req)
+}
+
+/// `auth.complete`.
+fn ClientCore::call_auth_complete(self : ClientCore, req : protocol::CoreRequest, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let outcome = match proto_str(params, "query") {
+    Some(q) => self.login_flow.complete_oauth_query(q, lang=self.lang)
+    None => {
+      let cb_state = match proto_str(params, "state") {
+        Some(s) => s
+        None => ""
+      }
+      let code = proto_str(params, "code")
+      let err_opt = proto_str(params, "error")
+      self.login_flow.complete_oauth_callback(cb_state, code, err_opt, lang=self.lang)
+    }
+  }
+  if !outcome.ok {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+      code: outcome.error_code,
+      message: outcome.recovery_hint,
+    }))
+  }
+  let sub = match proto_str(params, "sub") { Some(s) => s; None => "" }
+  let email = match proto_str(params, "email") { Some(s) => s; None => "" }
+  if sub.length() > 0 && email.length() > 0 {
+    // Enforce immutable account/DB binding BEFORE mutating auth_store, viewer, or account_doc!
+    match self.db_account_sub {
+      Some(existing) => if existing != sub {
+        return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+          code: "account_sub_mismatch",
+          message: "account_sub_mismatch: expected " + existing + ", got " + sub,
+        }))
+      }
+      None => ()
+    }
+    let name = match proto_str(params, "name") { Some(s) => s; None => email }
+    let picture = match proto_str(params, "picture") { Some(s) => s; None => "" }
+    let access = match proto_str(params, "access") { Some(s) => s; None => "" }
+    let refresh = match proto_str(params, "refresh") { Some(s) => s; None => "" }
+    // TS `accounts.ts:10, 299` stores `access_expires` in Unix epoch SECONDS.
+    let exp = match base_codec::json_get(params, "access_expires") {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => match base_codec::json_get(params, "accessExpires") {
+        Some(base_codec::Json::Num(n, _)) => n.to_int64()
+        _ => (self.rt.now() / 1000L) + 3600L
+      }
+    }
+    let new_acct = views::StoredAccount::{
+      sub: sub,
+      email: email,
+      name: name,
+      picture: picture,
+      access: access,
+      refresh: refresh,
+      access_expires: exp,
+    }
+    // Build candidate accounts snapshot with the active signed-in account at index 0
+    // and persist BEFORE mutating auth_store or opening gate!
+    let cand_accounts : Array[views::StoredAccount] = [new_acct]
+    for i in 0..<self.auth_store.accounts.length() {
+      if self.auth_store.accounts[i].sub != sub {
+        cand_accounts.push(self.auth_store.accounts[i])
+      }
+    }
+    let cand_sessions : Map[String, String] = Map::new()
+    let sks = self.account_sessions.keys()
+    for i in 0..<sks.length() {
+      match self.account_sessions.get(sks[i]) {
+        Some(v) => cand_sessions.set(sks[i], v)
+        None => ()
+      }
+    }
+    match proto_str(params, "session") {
+      Some(sid) => if sid.length() > 0 { cand_sessions.set(sub, sid) }
+      None => ()
+    }
+    let persisted = serialize_stored_accounts(cand_accounts, sessions=Some(cand_sessions))
+    match self.on_accounts_persisted {
+      Some(hook) => match hook(persisted) {
+        Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+          code: "storage_error",
+          message: msg,
+        }))
+        Ok(_) => ()
+      }
+      None => ()
+    }
+    match proto_str(params, "session") {
+      Some(sid) => if sid.length() > 0 { self.account_sessions.set(sub, sid) }
+      None => ()
+    }
+    if access.length() > 0 {
+      self.membership.clear_session_invalidated()
+      self.membership.set_unauthenticated(false)
+    }
+    self.auth_store.register_account(new_acct)
+    self.set_viewer(email, sub=sub)
+    self.login_flow.mark_completed(sub, outcome.return_to)
+    let _ = store::put_account_doc(self.db, "accounts", base_codec::json_stringify(views::project_accounts_topic(self.auth_store)))
+  }
+  // NEVER expose `verifier`, `access`, or `refresh`!
+  return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("returnTo", base_codec::json_str(outcome.return_to)),
+    ("state", self.login_flow.to_json()),
+  ]), None))
+  self.router.handle(req)
+}
+
+/// `auth.cancel`.
+fn ClientCore::call_auth_cancel(self : ClientCore, req : protocol::CoreRequest, id : Int64) -> Option[protocol::CoreEvent] {
+  self.login_flow.cancel(lang=self.lang)
+  return Some(protocol::CoreEvent::Ok(id, self.login_flow.to_json(), None))
+  self.router.handle(req)
+}
+
+/// `preset.copy`.
+fn ClientCore::call_preset_copy(self : ClientCore, req : protocol::CoreRequest, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let src_id = match proto_str(params, "id") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "missing id" }))
+  }
+  let mut found : Option[views::PresetRecord] = None
+  for i in 0..<self.other_presets_held.length() {
+    if self.other_presets_held[i].id == src_id {
+      found = Some(self.other_presets_held[i])
+      break
+    }
+  }
+  if found.is_none() {
+    for i in 0..<self.presets_held.length() {
+      if self.presets_held[i].id == src_id {
+        found = Some(self.presets_held[i])
+        break
+      }
+    }
+  }
+  match found {
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: "preset not found" }))
+    Some(src) => {
+      let new_id = match proto_str(params, "newId") {
+        Some(s) => s
+        None => src.id + "-copy-" + self.rt.now().to_string()
+      }
+      let new_name = proto_str(params, "name")
+      let copied = views::copy_preset(
+        src,
+        new_id,
+        self.viewer_sub,
+        self.viewer_marks.me,
+        self.station,
+        self.rt.now(),
+        new_name=new_name,
+      )
+      self.presets_held.push(copied)
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("id", base_codec::json_str(copied.id)),
+        ("name", base_codec::json_str(copied.name)),
+        ("mine", base_codec::json_bool(true)),
+        ("editable", base_codec::json_bool(true)),
+      ]), None))
+    }
+  }
+}
+
+/// `account.switch`.
+fn ClientCore::call_account_switch(self : ClientCore, req : protocol::CoreRequest, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let acct = match proto_str(params, "account") {
+    Some(s) => s
+    None => match proto_str(params, "id") {
+      Some(s) => s
+      None => match proto_str(params, "email") {
+        Some(s) => s
+        None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "missing account" }))
+      }
+    }
+  }
+  if acct.length() == 0 {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "empty account" }))
+  }
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+      code: "account_sub_mismatch",
+      message: "account switch requires reopening the target account database",
+    }))
+  }
+  if self.auth_store.accounts.length() > 0 {
+    // Resolve by `sub` or `email` against signed-in accounts; refuse unknown accounts without writing `active_account`.
+    let mut found_account = false
+    let mut target_sub = ""
+    let mut target_email = ""
+    for i in 0..<self.auth_store.accounts.length() {
+      let a = self.auth_store.accounts[i]
+      if a.sub == acct || a.email == acct {
+        found_account = true
+        target_sub = a.sub
+        target_email = a.email
+        break
+      }
+    }
+    if !found_account {
+      return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: "account not found: " + acct }))
+    }
+    // Strictly require `self.db_account_sub == Some(target_sub)` (NEVER bind `:memory:` or a mismatched DB!).
+    match self.db_account_sub {
+      Some(open_sub) => {
+        if open_sub != target_sub {
+          return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+            code: "account_sub_mismatch",
+            message: "account switch requires reopening the target account database",
+          }))
+        }
+      }
+      None => {
+        return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+          code: "account_sub_mismatch",
+          message: "account switch requires reopening the target account database",
+        }))
+      }
+    }
+    match self.auth_store.switch_account(target_sub, lang=self.lang) {
+      Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: msg }))
+      Ok(_) => {
+        if target_email.length() > 0 {
+          self.set_viewer(target_email, sub=target_sub)
+        }
+      }
+    }
+  } else {
+    // When `auth_store` is empty, verify against persisted `account_doc("accounts")` if populated.
+    let mut resolved_sub = acct
+    match store::get_account_doc(self.db, "accounts") {
+      sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+        base_codec::JsonParseResult::Ok(j) => {
+          let items = match j {
+            base_codec::Json::Arr(xs) => xs
+            base_codec::Json::Obj(_) => match base_codec::json_get(j, "accounts") {
+              Some(base_codec::Json::Arr(xs)) => xs
+              _ => []
+            }
+            _ => []
+          }
+          if items.length() > 0 {
+            let mut found = false
+            for i in 0..<items.length() {
+              let it = items[i]
+              let s = match proto_str(it, "sub") { Some(v) => v; None => match proto_str(it, "id") { Some(v) => v; None => "" } }
+              let e = match proto_str(it, "email") { Some(v) => v; None => "" }
+              if s == acct || e == acct {
+                found = true
+                if s.length() > 0 { resolved_sub = s }
+                break
+              }
+            }
+            if !found {
+              return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "not_found", message: "account not found: " + acct }))
+            }
+          }
+        }
+        base_codec::JsonParseResult::Err(_) => ()
+      }
+      _ => ()
+    }
+    match self.db_account_sub {
+      Some(open_sub) => {
+        if open_sub != resolved_sub {
+          return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+            code: "account_sub_mismatch",
+            message: "account switch requires reopening the target account database",
+          }))
+        }
+      }
+      None => {
+        return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{
+          code: "account_sub_mismatch",
+          message: "account switch requires reopening the target account database",
+        }))
+      }
+    }
+  }
+  return self.router.handle(req)
+  self.router.handle(req)
+}

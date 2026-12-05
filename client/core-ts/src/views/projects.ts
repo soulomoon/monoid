@@ -7,7 +7,7 @@ import { handlers } from "../core/execute.ts";
 import type { Data } from "../data.ts";
 import { CHAT_READS } from "../db/chat-reads.ts";
 import { CoreError } from "../error.ts";
-import { stationFeature } from "../features.ts";
+import { stationHasCapability } from "../features.ts";
 import { t } from "../i18n.ts";
 import { StationAddr } from "../station/addr.ts";
 import { Priority } from "../sync/scheduler.ts";
@@ -702,7 +702,7 @@ function stationProjectsEnabled(inner: Inner, address: string): boolean | null {
   const ov = overviewOf(inner, address);
   if (!isObject(ov)) return null;
   if (!Array.isArray(ov.features)) return null;
-  return stationFeature(ov, "projects");
+  return stationHasCapability(ov, "projects");
 }
 
 export function viewerRoleIn(inner: Inner, ws: string): string | null {

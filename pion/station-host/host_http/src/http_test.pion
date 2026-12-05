@@ -1,0 +1,102 @@
+import "http1"
+import "host_runtime"
+
+fn accepted(host : String, extra : String) -> Bool {
+  let raw = "GET /health HTTP/1.1\r\nHost: " + host + "\r\n" + extra + "\r\n"
+  match http1::parse_request(raw.to_bytes()) {
+    Ok(Complete(req, _)) => allowed(req, 1234)
+    _ => false
+  }
+}
+
+test "loopback authority must name this listener and have no Origin" {
+  for h in ["LOCALHOST:01234","127.0.0.1:1234","[::1]:1234"] { debug_assert(accepted(h,""),h) }
+  for h in ["localhost","example.test:1234","localhost:1235","localhost:1234.example","localhost:+1234"] { debug_assert(!accepted(h,""),h) }
+  for extra in ["Origin: null\r\n","Origin:\r\n","Host: localhost:1234\r\n"] { debug_assert(!accepted("localhost:1234",extra),"deny") }
+}
+
+test "replay retains contiguous IDs across rollover and handover" {
+  let h = History::new()
+  for i in 0..<66 { let _ = h.publish("health",i.to_string()).unwrap_or("") }
+  let copy = from_snapshot(h.snapshot()).unwrap_or(History::new())
+  debug_assert(copy.replay(Some("65")) == "event: health\nid: 66\ndata: 65\n\n","resume")
+  debug_assert(copy.replay(Some("66")) == "" && copy.replay(None) == "", "caught up")
+  debug_assert(copy.replay(Some("1")).starts_with("event: missed\n"),"outside window")
+  debug_assert(copy.publish("ok\nbad","x").is_err(),"invalid name")
+  debug_assert(copy.publish("health","ok").unwrap_or("").contains("id: 67\n"),"continues")
+  debug_assert(from_snapshot("null").is_err(), "invalid snapshot")
+}
+
+fn History::replay(self : History, id : Option[String]) -> String {
+  let out = StringBuilder()
+  let mut cursor = self.cursor(id)
+  while true { match self.next(cursor) {
+    None => break
+    Some(e) => { out.write_string(frame(e).unwrap_or("")); cursor = e.seq }
+  } }
+  out.to_string()
+}
+
+// A request whose body's length is ambiguous or not a length is refused whole (the door answers it 400, `serve`):
+// never read by one framing here and another by whatever it is handed to.
+test "ambiguous or invalid body framing is refused before any route" {
+  let refused = fn(extra : String) -> Bool {
+    let raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n" + extra + "\r\n"
+    match http1::parse_request(raw.to_bytes()) { Err(_) => true; _ => false }
+  }
+  debug_assert(refused("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"), "TE then CL")
+  debug_assert(refused("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"), "CL then TE")
+  debug_assert(refused("Content-Length: -1\r\n"), "negative")
+  debug_assert(refused("Content-Length: 5\r\nContent-Length: 6\r\n"), "two lengths")
+  debug_assert(refused("Content-Length: 0x10\r\n"), "not decimal")
+  debug_assert(refused("Content-Length: 1 2\r\n"), "two numbers")
+  debug_assert(!refused("Content-Length: 5\r\n"), "a length")
+}
+
+fn held_client(fd : Int) -> Client {
+  Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: 0L, answered: false, json_reply: false, streaming: false, response: "", offset: 0, read_eof: false, held: 0L}
+}
+
+test "MCP replies carry JSON media type and notifications have no body" {
+  let c = held_client(5)
+  c.json_reply = true
+  for status in ["200","400","401","500"] {
+    reply(c,status,"{}")
+    debug_assert(c.response.contains("\r\nContent-Type: application/json\r\n"),c.response)
+  }
+  reply_raw(c,200,[("Retry-After","1")],"{}")
+  debug_assert(c.response.contains("\r\nContent-Type: application/json\r\n"),c.response)
+  reply_raw(c,200,[("content-type","text/plain")],"{}")
+  debug_assert(!c.response.contains("application/json"),c.response)
+  reply(c,"202","")
+  debug_assert(c.response.ends_with("Content-Length: 0\r\n\r\n") && !c.response.contains("Content-Type"),c.response)
+}
+
+// A `Later` handler answering while it still runs on the HTTP actor (a refusal at once: a queue full, a part
+// stopping) is written to its client there, never sent to the actor's own `answers`: full, that send would wait on the
+// one actor that empties it.
+test "a reply given while a Later handler runs is written at once, never through the actor's own full answers" {
+  let opened : Result[host_runtime::Mailbox[Answered], String] = host_runtime::Mailbox::new(1)
+  let answers = match opened { Ok(b) => b; Err(e) => { debug_assert(false, e); return } }
+  // (full: one answer the actor has not taken yet)
+  debug_assert(answers.try_send(Answered::{client:9,serial:1L,reply:Reply::{status:200,body:""},headers:[]}), "filled")
+  let c = held_client(5)
+  held_later(c, answers, 7L, fn(done : Pending) -> Unit {
+    debug_assert(done.send(Reply::{status:503,body:"busy"}), "kept")
+    debug_assert(!done.send(Reply::{status:200,body:"twice"}), "one reply a request")
+  })
+  debug_assert(c.held == 0L && c.answered && c.response.starts_with("HTTP/1.1 503 ") && c.response.ends_with("\r\n\r\nbusy"), c.response)
+  let raw = held_client(6)
+  held_later(raw, answers, 8L, fn(done : Pending) -> Unit { let _ = done.send_raw(503, [("Retry-After", "1")], "") })
+  debug_assert(raw.held == 0L && raw.response.contains("Retry-After: 1\r\n"), raw.response)
+  // (the full mailbox left as it was: nothing of these went there)
+  match answers.try_recv() { Ok(Some(a)) => debug_assert(a.client == 9, "the one before"); _ => debug_assert(false, "kept") }
+  debug_assert(answers.try_recv() is Ok(None) || answers.try_recv() is Err(_), "nothing more")
+  // (one answered after its handler returned goes through `answers`, to the actor, as before)
+  let later = held_client(10)
+  let kept : Array[Pending] = []
+  held_later(later, answers, 11L, fn(done : Pending) -> Unit { kept.push(done) })
+  debug_assert(later.held == 11L && !later.answered, "held open")
+  debug_assert(kept[0].send(Reply::{status:200,body:"done"}), "told the actor")
+  match answers.try_recv() { Ok(Some(a)) => debug_assert(a.client == 10 && a.serial == 11L && a.reply.body == "done", "through answers"); _ => debug_assert(false, "sent") }
+}

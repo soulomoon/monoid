@@ -1,0 +1,206 @@
+import "base_codec"
+import "host_runtime"
+
+struct ChromeSiteAuthenticator {
+  stop : host_runtime::CancelToken
+  live : AtomicInt
+}
+
+struct SiteKeyTab {
+  context : String
+  auth : String
+  breakpoint : String
+}
+
+struct SiteKeySocket {
+  conn : Int64
+  wake : Int
+  mut next : Int
+  events : Array[base_codec::Json]
+  mut overflow : Bool
+}
+
+fn ChromeHost::ensure_site_authenticator(self : ChromeHost, w : World, children : Scope, ws : String) -> Result[Unit,String] {
+  if let Some(auth) = self.site_auth {
+    if auth.live.load() != 0 { return Ok(()) }
+  }
+  let auth = ChromeSiteAuthenticator::{stop:host_runtime::CancelToken::new(),live:AtomicInt::new(1)}
+  let ready : Channel[Result[Unit,String]] = Channel::new(1)
+  let contexts = self.site_passkeys
+  self.site_auth = Some(auth)
+  spawn(children,fn() -> Unit { run_site_keys(w,ws,contexts,auth,ready) })
+  match ready.recv_timeout(6500L) {
+    Ok(Some(answer)) => answer
+    _ => {
+      host_runtime::cancel(auth.stop)
+      self.site_auth = None
+      Err("Chrome's passkey listener did not start")
+    }
+  }
+}
+
+fn context_passkeys(contexts : Mutex[Map[String,Mutex[Map[String,String]]]], context : String) -> Option[Mutex[Map[String,String]]] {
+  let state = contexts.lock()
+  let keys = state.get(context)
+  contexts.unlock()
+  keys
+}
+
+fn ChromeHost::drop_site_context(self : ChromeHost, w : World, session : String) -> Unit {
+  if let Some(context) = self.contexts.get(session) {
+    self.contexts.remove(session)
+    let state = self.site_passkeys.lock()
+    state.remove(context)
+    self.site_passkeys.unlock()
+    if let Some(p) = self.running() {
+      let _ = chrome_cdp_call(w,p,"Target.disposeBrowserContext",base_codec::json_obj([input_word("browserContextId",context)]))
+    }
+  }
+}
+
+fn SiteKeySocket::hear(self : SiteKeySocket, doc : base_codec::Json) -> Unit {
+  let method = tab_string(doc,"method")
+  if method == "Target.attachedToTarget" || method == "Target.detachedFromTarget" || method == "Debugger.paused" || method.starts_with("WebAuthn.credential") {
+    if self.events.length() >= 1024 { self.overflow = true }
+    else { self.events.push(doc) }
+  }
+}
+
+fn SiteKeySocket::ask(self : SiteKeySocket, sid : String, method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+  self.next += 1
+  chrome_cdp_exchange(self.conn,self.wake,method,base_codec::json_obj(fields),call_id=self.next,session=sid,heard=fn(doc : base_codec::Json) -> Unit { self.hear(doc) })
+}
+
+fn SiteKeySocket::resume(self : SiteKeySocket, sid : String, method : String) -> Unit {
+  if self.ask(sid,method,[]).is_err() {
+    // Detaching releases a pause if Chrome did not accept the resume command.
+    let _ = self.ask("","Target.detachFromTarget",[input_word("sessionId",sid)])
+  }
+}
+
+// Chrome can remove a frame's authenticator when another DevTools session
+// leaves. Pause once at the start of each top-level document to check it.
+fn site_key_breakpoint(socket : SiteKeySocket, sid : String) -> Result[String,String] {
+  let script = "stillfail-passkey-"+sid+".js"
+  let _ = socket.ask(sid,"Page.enable",[])?
+  let _ = socket.ask(sid,"Debugger.enable",[])?
+  // This CDP session pauses only in its own script. Interactive debugging
+  // sessions keep their own pause rules.
+  let pattern = "^(?!stillfail-passkey-"+sid+"[.]js$).*"
+  let blackbox = socket.ask(sid,"Debugger.setBlackboxPatterns",[("patterns",base_codec::json_arr([base_codec::json_str(pattern)]))])
+  if let Err(e) = blackbox {
+    let _ = socket.ask(sid,"Debugger.disable",[])
+    return Err(e)
+  }
+  let breakpoint = socket.ask(sid,"Debugger.setBreakpointByUrl",[input_int("lineNumber",1),input_word("url",script)])?
+  let source = "if (window === window.top) {\n  Boolean(window);\n}\n//# sourceURL="+script
+  let _ = socket.ask(sid,"Page.addScriptToEvaluateOnNewDocument",[input_word("source",source),input_word("worldName","stillfail-passkeys")])?
+  Ok(tab_string(breakpoint,"breakpointId"))
+}
+
+fn site_key_document(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], contexts : Mutex[Map[String,Mutex[Map[String,String]]]], sid : String, args : base_codec::Json) -> Unit {
+  let tab = match tabs.get(sid) { Some(tab) => tab; None => return }
+  let hits = match base_codec::json_get(args,"hitBreakpoints") { Some(Arr(hits)) => hits; _ => return }
+  if tab.breakpoint == "" || !hits.contains(base_codec::json_str(tab.breakpoint)) { return }
+  if let Some(keys) = context_passkeys(contexts,tab.context) {
+    let present = socket.ask(sid,"WebAuthn.setAutomaticPresenceSimulation",[input_word("authenticatorId",tab.auth),("enabled",base_codec::json_bool(true))])
+    if present.is_err() {
+      let request = fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] { socket.ask(sid,method,fields) }
+      if let Ok(auth) = chrome_login_authenticator(request,keys) { tabs.set(sid,SiteKeyTab::{..tab,auth}) }
+    }
+  }
+  socket.resume(sid,"Debugger.resume")
+}
+
+fn site_key_tab(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], contexts : Mutex[Map[String,Mutex[Map[String,String]]]], args : base_codec::Json) -> Unit {
+  let sid = tab_string(args,"sessionId")
+  if sid == "" { return }
+  let target = base_codec::json_get(args,"targetInfo").unwrap_or(base_codec::json_null())
+  let context = tab_string(target,"browserContextId")
+  if let Some(keys) = context_passkeys(contexts,context) {
+    let request = fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+      socket.ask(sid,method,fields)
+    }
+    let auth = chrome_login_authenticator(request,keys).unwrap_or("")
+    // Keep the same session for credentials and the new document breakpoint.
+    tabs.set(sid,SiteKeyTab::{context,auth,breakpoint:site_key_breakpoint(socket,sid).unwrap_or("")})
+  }
+  // Release all paused pages, including user tabs and isolated profile logins.
+  if base_codec::json_get(args,"waitingForDebugger") is Some(Bool(true)) {
+    socket.resume(sid,"Runtime.runIfWaitingForDebugger")
+  }
+}
+
+fn site_key_event(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], contexts : Mutex[Map[String,Mutex[Map[String,String]]]], doc : base_codec::Json) -> Unit {
+  let method = tab_string(doc,"method")
+  let args = base_codec::json_get(doc,"params").unwrap_or(base_codec::json_null())
+  match method {
+    "Target.attachedToTarget" => site_key_tab(socket,tabs,contexts,args)
+    "Target.detachedFromTarget" => tabs.remove(tab_string(args,"sessionId"))
+    "Debugger.paused" => site_key_document(socket,tabs,contexts,tab_string(doc,"sessionId"),args)
+    "WebAuthn.credentialAdded" | "WebAuthn.credentialAsserted" | "WebAuthn.credentialUpdated" => {
+      let sid = tab_string(doc,"sessionId")
+      if let Some(tab) = tabs.get(sid) {
+        if tab.auth != tab_string(args,"authenticatorId") { return }
+        let value = base_codec::json_get(args,"credential").unwrap_or(base_codec::json_null())
+        if let (Some(key),Some(keys)) = (chrome_login_passkey(value),context_passkeys(contexts,tab.context)) {
+          share_site_key(socket,tabs,keys,sid,tab.context,key)
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn share_site_key(socket : SiteKeySocket, tabs : Map[String,SiteKeyTab], keys : Mutex[Map[String,String]], sid : String, context : String, key : base_codec::Json) -> Unit {
+  let raw = base_codec::json_stringify(key)
+  let set = keys.lock()
+  let id = tab_string(key,"credentialId")
+  let old = set.get(id)
+  let count = match old {
+    Some(text) => match base_codec::json_parse(text) { Ok(doc) => site_key_count(doc); Err(_) => -1.0 }
+    None => -1.0
+  }
+  if site_key_count(key) >= count { set.set(id,raw) }
+  keys.unlock()
+  if old.is_some() { return }
+  for other in tabs.keys() {
+    let tab = tabs[other]
+    if other == sid || tab.context != context { continue }
+    chrome_install_passkey(fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+      socket.ask(other,method,fields)
+    },tab.auth,raw)
+  }
+}
+
+fn run_site_keys(w : World, ws : String, contexts : Mutex[Map[String,Mutex[Map[String,String]]]], auth : ChromeSiteAuthenticator, ready : Channel[Result[Unit,String]]) -> Unit {
+  let conn = hc_ws_connect(ws.as_cstr(),3000)
+  let _ = ws.length()
+  if conn == 0L { auth.live.store(0); let _ = ready.send(Err("the browser's DevTools did not answer")); return }
+  let wake = host_runtime::subscribe(auth.stop)
+  if wake < 0 { hc_ws_close(conn); auth.live.store(0); let _ = ready.send(Err("the browser is stopping")); return }
+  let socket = SiteKeySocket::{conn,wake,next:1,events:[],overflow:false}
+  let tabs : Map[String,SiteKeyTab] = Map::new()
+  let filter = [base_codec::json_obj([input_word("type","page")]),base_codec::json_obj([("exclude",base_codec::json_bool(true))])]
+  let attached = socket.ask("","Target.setAutoAttach",[("autoAttach",base_codec::json_bool(true)),("flatten",base_codec::json_bool(true)),
+    ("waitForDebuggerOnStart",base_codec::json_bool(true)),("filter",base_codec::json_arr(filter))])
+  match attached {
+    Ok(_) => {
+      let _ = ready.send(Ok(()))
+      while !host_runtime::cancelled(auth.stop) && !socket.overflow {
+        let pending = socket.events.copy()
+        socket.events.clear()
+        for doc in pending { site_key_event(socket,tabs,contexts,doc) }
+        if socket.events.length() > 0 { continue }
+        let (op,bytes) = ws_read_once(conn,wake,0)
+        if op < 0 || op == 8 { break }
+        if op == 1 && base_codec::json_parse(bytes.to_string()) is Ok(doc) { site_key_event(socket,tabs,contexts,doc) }
+      }
+    }
+    Err(e) => { let _ = ready.send(Err(e)) }
+  }
+  host_runtime::unsubscribe(w,auth.stop,wake)
+  // Closing the sole auto-attach session releases any outstanding pauses.
+  hc_ws_close(conn)
+  auth.live.store(0)
+}

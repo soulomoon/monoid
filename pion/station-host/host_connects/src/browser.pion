@@ -1,0 +1,271 @@
+import "browser_proto"
+import "crypto"
+import "host_runtime"
+import "signin_proto"
+
+pub let BROWSER_TOOL_NAME : String = "browser"
+pub let SIGN_IN_TOOL_NAME : String = "sign_in"
+
+// Matches Node `station/src/browser/farview.ts`: sha256(session).slice(0, 24).
+pub fn browser_chat_dir_name(session : String) -> String {
+  let hex = crypto::sha256_hex(session.to_bytes())
+  if hex.length() >= 24 { hex.slice(0, 24) } else { hex }
+}
+
+pub fn browser_chat_dir_path(data_dir : String, session : String) -> String {
+  data_dir + "/browser/farview/" + browser_chat_dir_name(session)
+}
+
+// Explicit card delivery/withdrawal callbacks for `sign_in` (never fabricated silently).
+pub struct SignInCardSink {
+  pub post_card : (signin_proto::SignInCardState) -> Result[String, String]
+  pub withdraw_card : (String, signin_proto::SignInCardState) -> Result[Unit, String]
+}
+
+pub struct FarviewTabProc {
+  pub id : String
+  pub number : Int
+  profile_id : String
+  pub tab_dir : String
+  pub url : String
+  pub agent_port : Int
+  pub frame_port : Int
+  pub token : host_runtime::CancelToken
+  pub exited : AtomicInt
+  pub done : Channel[Bool]
+  inherited : Option[InheritedFarview]
+}
+
+pub struct BrowserManager {
+  pub data_dir : String
+  pub farview_bin : String
+  pub card_sink : Option[SignInCardSink]
+  stop : host_runtime::CancelToken
+  notices : Option[host_runtime::Mailbox[BrowserCmd]]
+  views : ScreenViews
+  chrome : ChromeHost
+  tabs : Map[String, Array[FarviewTabProc]]
+  sign_ins : Map[String, signin_proto::SignInCardState]
+  mut next_card_seq : Int
+}
+
+pub fn BrowserManager::new(data_dir : String, farview_bin : String, card_sink : Option[SignInCardSink], users : Option[UserBrowserScreens] = None, stop : host_runtime::CancelToken = host_runtime::CancelToken::new(), notices : Option[host_runtime::Mailbox[BrowserCmd]] = None, views : ScreenViews = ScreenViews::new()) -> BrowserManager {
+  let book = match users { Some(book) => book; None => UserBrowserScreens::load(data_dir,false) }
+  BrowserManager::{
+    data_dir: data_dir,
+    farview_bin: farview_bin,
+    card_sink: card_sink,
+    stop,
+    notices,views,
+    chrome: ChromeHost::new(data_dir,book,stop),
+    tabs: Map::new(),
+    sign_ins: Map::new(),
+    next_card_seq: 1,
+  }
+}
+
+pub fn BrowserManager::running(self : BrowserManager) -> Array[(String,Int)] {
+  let out : Array[(String,Int)] = []
+  for key in self.tabs.keys() { let n = self.tabs_info(key).length(); if n > 0 { out.push((key,n)) } }
+  out
+}
+
+fn BrowserManager::stop_session(self : BrowserManager, session : String) -> Result[Unit,String] {
+  let list = self.tabs.get(session).unwrap_or([])
+  for tab in list { host_runtime::cancel(tab.token) }
+  for tab in list { tab.wait_ended()? }
+  let _ = self.tabs.remove(session)
+  Ok(())
+}
+
+pub fn BrowserManager::stop_all(self : BrowserManager) -> Unit {
+  self.chrome.stop()
+  for k in self.tabs.keys() {
+    match self.tabs.get(k) {
+      Some(list) => {
+        for t in list {
+          host_runtime::cancel(t.token)
+        }
+      }
+      None => ()
+    }
+  }
+  self.tabs.clear()
+}
+
+// ── sign_in MCP Tool Contract (wired to SignInCardSink post/withdraw callbacks) ──
+
+fn sign_in_key(session : String, site : String) -> String {
+  session + "\n" + site
+}
+
+fn valid_signin_site(site : String) -> Bool {
+  let s = site.trim()
+  if s == "" || !s.contains(".") || s.starts_with(".") || s.ends_with(".") { return false }
+  if s.contains("/") || s.contains(":") || s.contains(" ") || s.contains("\t") { return false }
+  true
+}
+
+pub fn BrowserManager::handle_sign_in(
+  self : BrowserManager,
+  req : signin_proto::SignInRequest,
+) -> Result[signin_proto::SignInCardState, String] {
+  if req.session == "" { return Err("session is required") }
+  if !valid_signin_site(req.site) { return Err("site is the site's host (for example github.com)") }
+  let sink = match self.card_sink {
+    Some(s) => s
+    None => return Err("sign_in card sink is not configured")
+  }
+  let key = sign_in_key(req.session, req.site)
+  let chat_dir = browser_chat_dir_path(self.data_dir, req.session)
+  if req.cancel == Some(true) {
+    let existing = match self.sign_ins.get(key) {
+      Some(c) => c
+      None => return Err("no open sign_in for " + req.site)
+    }
+    let closed = signin_proto::SignInCardState::{
+      id: existing.id,
+      session: existing.session,
+      site: existing.site,
+      chat_dir: existing.chat_dir,
+      status: signin_proto::SignInStatus::Cancelled,
+      card_open: false,
+      card_ts: existing.card_ts,
+      reason: existing.reason,
+      tab: existing.tab,
+      message: "sign_in card withdrawn for " + req.site,
+    }
+    match existing.card_ts {
+      Some(ts) => (sink.withdraw_card)(ts, closed)?
+      None => ()
+    }
+    self.sign_ins.set(key, closed)
+    return Ok(closed)
+  }
+  if req.done == Some(true) {
+    let existing = match self.sign_ins.get(key) {
+      Some(c) => c
+      None => return Err("no open sign_in for " + req.site)
+    }
+    let done_card = signin_proto::SignInCardState::{
+      id: existing.id,
+      session: existing.session,
+      site: existing.site,
+      chat_dir: existing.chat_dir,
+      status: signin_proto::SignInStatus::Completed,
+      card_open: false,
+      card_ts: existing.card_ts,
+      reason: existing.reason,
+      tab: existing.tab,
+      message: "sign_in completed for " + req.site,
+    }
+    match existing.card_ts {
+      Some(ts) => (sink.withdraw_card)(ts, done_card)?
+      None => ()
+    }
+    self.sign_ins.set(key, done_card)
+    return Ok(done_card)
+  }
+  match req.stuck {
+    Some(what) if what != "" => {
+      let existing = match self.sign_ins.get(key) {
+        Some(c) => c
+        None => return Err("no open sign_in for " + req.site)
+      }
+      let draft = signin_proto::SignInCardState::{
+        id: existing.id,
+        session: existing.session,
+        site: existing.site,
+        chat_dir: existing.chat_dir,
+        status: signin_proto::SignInStatus::Stuck,
+        card_open: true,
+        card_ts: existing.card_ts,
+        reason: Some(what),
+        tab: existing.tab,
+        message: "sign_in stuck: " + what,
+      }
+      let ts = (sink.post_card)(draft)?
+      let stuck_card = signin_proto::SignInCardState::{
+        id: draft.id,
+        session: draft.session,
+        site: draft.site,
+        chat_dir: draft.chat_dir,
+        status: draft.status,
+        card_open: true,
+        card_ts: Some(ts),
+        reason: draft.reason,
+        tab: draft.tab,
+        message: draft.message,
+      }
+      self.sign_ins.set(key, stuck_card)
+      return Ok(stuck_card)
+    }
+    _ => ()
+  }
+  if req.reask == Some(true) {
+    let existing = match self.sign_ins.get(key) {
+      Some(c) => c
+      None => return Err("no sign_in to reask for " + req.site)
+    }
+    let draft = signin_proto::SignInCardState::{
+      id: existing.id,
+      session: existing.session,
+      site: existing.site,
+      chat_dir: existing.chat_dir,
+      status: signin_proto::SignInStatus::Pending,
+      card_open: true,
+      card_ts: existing.card_ts,
+      reason: existing.reason,
+      tab: existing.tab,
+      message: "reasked sign_in card " + existing.id,
+    }
+    let ts = (sink.post_card)(draft)?
+    let reopened = signin_proto::SignInCardState::{
+      id: draft.id,
+      session: draft.session,
+      site: draft.site,
+      chat_dir: draft.chat_dir,
+      status: draft.status,
+      card_open: true,
+      card_ts: Some(ts),
+      reason: draft.reason,
+      tab: draft.tab,
+      message: draft.message,
+    }
+    self.sign_ins.set(key, reopened)
+    return Ok(reopened)
+  }
+  let id = "signin-" + self.next_card_seq.to_string()
+  self.next_card_seq = self.next_card_seq + 1
+  let draft = signin_proto::SignInCardState::{
+    id: id,
+    session: req.session,
+    site: req.site,
+    chat_dir: chat_dir,
+    status: signin_proto::SignInStatus::Pending,
+    card_open: true,
+    card_ts: None,
+    reason: req.reason,
+    tab: req.tab,
+    message: "created sign_in card " + id + " for " + req.site,
+  }
+  let ts = (sink.post_card)(draft)?
+  let card = signin_proto::SignInCardState::{
+    id: draft.id,
+    session: draft.session,
+    site: draft.site,
+    chat_dir: draft.chat_dir,
+    status: draft.status,
+    card_open: true,
+    card_ts: Some(ts),
+    reason: draft.reason,
+    tab: draft.tab,
+    message: draft.message,
+  }
+  self.sign_ins.set(key, card)
+  Ok(card)
+}
+
+pub fn BrowserManager::get_sign_in(self : BrowserManager, session : String, site : String) -> Option[signin_proto::SignInCardState] {
+  self.sign_ins.get(sign_in_key(session, site))
+}

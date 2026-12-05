@@ -1,0 +1,658 @@
+// Bitwarden custom-field decryption, approval-card disclosure, and host/URI matching helpers,
+// split out from `bitwarden.pion` by domain (1:1 with `client/core-ts/src/passwords/bitwarden.ts`).
+
+import "base_codec"
+import "vault_core"
+
+fn utf8_cp_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 {
+    return (b0, 1)
+  }
+  if (b0 & 0xe0) == 0xc0 && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1)
+    if (b1 & 0xc0) == 0x80 {
+      return (((b0 & 0x1f) << 6) | (b1 & 0x3f), 2)
+    }
+  } else if (b0 & 0xf0) == 0xe0 && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 {
+      return (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f), 3)
+    }
+  } else if (b0 & 0xf8) == 0xf0 && i + 3 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    let b3 = s.code_unit_at(i + 3)
+    if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
+      return (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), 4)
+    }
+  }
+  (b0, 1)
+}
+
+/// Fold ASCII control characters (including CR, LF, NUL, ESC) and Unicode line/paragraph
+/// separators (U+2028, U+2029) in a custom field name into spaces and trim.
+pub fn sanitize_custom_field_name(raw : String) -> String {
+  let sb = StringBuilder::new()
+  let mut in_ctrl = false
+  let mut span = -1
+  let mut i = 0
+  let n = raw.length()
+  while i < n {
+    let (cp, step) = utf8_cp_at(raw, i)
+    if cp < 32 || cp == 127 || cp == 0x2028 || cp == 0x2029 {
+      if span >= 0 {
+        sb.write_string(raw.slice(span, i))
+        span = -1
+      }
+      if !in_ctrl {
+        sb.write_char(' ')
+        in_ctrl = true
+      }
+    } else {
+      in_ctrl = false
+      if span < 0 {
+        span = i
+      }
+    }
+    i += step
+  }
+  if span >= 0 {
+    sb.write_string(raw.slice(span, n))
+  }
+  vault_core::js_trim(sb.to_string())
+}
+
+/// Decrypt cipher-level `fields[]` (`decryptCustomFields`): only known numeric types 0 (text), 1 (hidden), 2 (boolean).
+fn decrypt_custom_fields(raw_fields : Option[base_codec::Json], key : SymmetricKey) -> Array[BitwardenCustomField] {
+  let arr = match raw_fields {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return []
+  }
+  let out : Array[BitwardenCustomField] = []
+  for item in arr {
+    let fs = match item {
+      base_codec::Json::Obj(fs) => fs
+      _ => continue
+    }
+    let field_type = match field(fs, "type") {
+      Some(base_codec::Json::Num(n, _)) => n
+      _ => continue
+    }
+    if field_type != 0.0 && field_type != 1.0 && field_type != 2.0 {
+      continue
+    }
+    let raw_name = match safe_decrypt_field(field(fs, "name"), key) {
+      Some(n) => n
+      None => continue
+    }
+    let value = match nonempty(safe_decrypt_field(field(fs, "value"), key)) {
+      Some(v) => v
+      None => continue
+    }
+    let name = sanitize_custom_field_name(raw_name)
+    if name.length() == 0 {
+      continue
+    }
+    out.push(BitwardenCustomField::{ name: name, value: value, hidden: field_type == 1.0 })
+  }
+  out
+}
+
+fn custom_field_env_suffix(name : String) -> String {
+  let upper = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let sb = StringBuilder::new()
+  let mut in_sep = false
+  let mut started = false
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    let idx = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 90 {
+      10 + (c - 65)
+    } else if c >= 97 && c <= 122 {
+      10 + (c - 97)
+    } else {
+      -1
+    }
+    if idx >= 0 {
+      if in_sep && started {
+        sb.write_char('_')
+      }
+      in_sep = false
+      started = true
+      sb.write_string(upper.slice(idx, idx + 1))
+    } else {
+      in_sep = true
+    }
+  }
+  sb.to_string()
+}
+
+/// Filter custom fields on the approving device to the exact subset disclosed on the card for `mode`.
+/// Hidden fields are excluded unless `mode == "env"`, UTF-8 byte length >= 4, and their env suffix is unique.
+pub fn filter_custom_fields_for_grant(
+  fields : Array[BitwardenCustomField],
+  mode : String,
+) -> Array[BitwardenCustomField] {
+  if fields.length() == 0 {
+    return []
+  }
+  let cleaned : Array[(String, String, Bool, String)] = []
+  let allow_hidden_env = mode == "env"
+  for f in fields {
+    let name = sanitize_custom_field_name(f.name)
+    if name.length() == 0 || f.value.length() == 0 {
+      continue
+    }
+    if f.hidden {
+      if !allow_hidden_env || f.value.to_bytes().length() < 4 {
+        continue
+      }
+    }
+    let suffix = custom_field_env_suffix(name)
+    if f.hidden && suffix.length() == 0 {
+      continue
+    }
+    cleaned.push((name, f.value, f.hidden, suffix))
+  }
+  let counts : Map[String, Int] = Map::new()
+  for f in cleaned {
+    if f.3.length() > 0 {
+      counts.set(f.3, counts.get(f.3).unwrap_or(0) + 1)
+    }
+  }
+  let out : Array[BitwardenCustomField] = []
+  for f in cleaned {
+    if f.2 && counts.get(f.3).unwrap_or(0) != 1 {
+      continue
+    }
+    out.push(BitwardenCustomField::{ name: f.0, value: f.1, hidden: f.2 })
+  }
+  out
+}
+
+/// Compute `(noticeFields, envFields)` matching `customFieldDisclosure` in `bitwarden.ts`.
+pub fn custom_field_disclosure(fields : Array[BitwardenCustomField], mode : String) -> (Array[String], Array[String]) {
+  let kept = filter_custom_fields_for_grant(fields, mode)
+  if kept.length() == 0 {
+    return ([], [])
+  }
+  let counts : Map[String, Int] = Map::new()
+  let suffixes : Array[String] = []
+  for f in kept {
+    let suffix = custom_field_env_suffix(f.name)
+    suffixes.push(suffix)
+    if suffix.length() > 0 {
+      counts.set(suffix, counts.get(suffix).unwrap_or(0) + 1)
+    }
+  }
+  let notice_fields : Array[String] = []
+  let env_fields : Array[String] = []
+  for i in 0..<kept.length() {
+    let f = kept[i]
+    let suffix = suffixes[i]
+    if !f.hidden {
+      notice_fields.push(f.name)
+    }
+    if suffix.length() > 0 && counts.get(suffix).unwrap_or(0) == 1 {
+      env_fields.push(f.name)
+    }
+  }
+  (notice_fields, env_fields)
+}
+
+/// Serialize custom fields filtered for `mode` as the `fields.custom` JSON string carried inside `PasswordSecret`.
+pub fn custom_fields_json_string(fields : Array[BitwardenCustomField], mode : String) -> Option[String] {
+  let kept = filter_custom_fields_for_grant(fields, mode)
+  if kept.length() == 0 {
+    return None
+  }
+  let arr : Array[base_codec::Json] = []
+  for f in kept {
+    arr.push(base_codec::json_obj([
+      ("name", base_codec::json_str(f.name)),
+      ("value", base_codec::json_str(f.value)),
+      ("hidden", base_codec::json_bool(f.hidden)),
+    ]))
+  }
+  Some(base_codec::json_stringify(base_codec::json_arr(arr)))
+}
+
+// ── Host / URI matching helpers ──
+
+struct ParsedHostRef {
+  scheme : String
+  user : String
+  raw_user : String
+  host : String
+  port : String
+}
+
+fn is_scheme_char(c : Int, first : Bool) -> Bool {
+  if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) {
+    return true
+  }
+  if first {
+    return false
+  }
+  (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+}
+
+fn bw_all_digits(s : String, start : Int) -> Bool {
+  if start >= s.length() {
+    return false
+  }
+  for i in start..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn find_char(s : String, ch : Int) -> Int {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == ch {
+      return i
+    }
+  }
+  -1
+}
+
+fn find_last_char(s : String, ch : Int) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == ch {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn find_scheme_sep(s : String) -> Int {
+  if s.length() < 4 {
+    return -1
+  }
+  for i in 0..<(s.length() - 2) {
+    if s.code_unit_at(i) == 58 && s.code_unit_at(i + 1) == 47 && s.code_unit_at(i + 2) == 47 {
+      return i
+    }
+  }
+  -1
+}
+
+fn parse_host_ref(raw : String) -> ParsedHostRef {
+  let trimmed = vault_core::js_trim(raw)
+  if trimmed.length() == 0 {
+    return ParsedHostRef::{ scheme: "", user: "", raw_user: "", host: "", port: "" }
+  }
+  let mut scheme = ""
+  let mut rest = trimmed
+  let sep = find_scheme_sep(trimmed)
+  if sep > 0 {
+    let mut ok = true
+    for i in 0..<sep {
+      if !is_scheme_char(trimmed.code_unit_at(i), i == 0) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      scheme = vault_core::js_lower(trimmed.slice(0, sep))
+      rest = trimmed.slice(sep + 3, trimmed.length())
+    }
+  }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  let auth = rest.slice(0, end)
+  let mut user = ""
+  let mut raw_user = ""
+  let mut hostport_raw = auth
+  let at = find_last_char(auth, 64)
+  if at >= 0 {
+    let userinfo = auth.slice(0, at)
+    let colon = find_char(userinfo, 58)
+    raw_user = if colon >= 0 { userinfo.slice(0, colon) } else { userinfo }
+    user = vault_core::js_lower(raw_user)
+    hostport_raw = auth.slice(at + 1, auth.length())
+  }
+  let hostport = vault_core::js_lower(hostport_raw)
+  let mut host = hostport
+  let mut port = ""
+  if hostport.starts_with("[") {
+    let close = find_char(hostport, 93)
+    if close > 0 {
+      if close + 1 == hostport.length() {
+        host = hostport
+      } else if hostport.code_unit_at(close + 1) == 58 && bw_all_digits(hostport, close + 2) {
+        host = hostport.slice(0, close + 1)
+        port = hostport.slice(close + 2, hostport.length())
+      }
+    }
+  } else {
+    let colon = find_char(hostport, 58)
+    if colon > 0 && colon == find_last_char(hostport, 58) && bw_all_digits(hostport, colon + 1) {
+      host = hostport.slice(0, colon)
+      port = hostport.slice(colon + 1, hostport.length())
+    }
+  }
+  ParsedHostRef::{ scheme: scheme, user: user, raw_user: raw_user, host: host, port: port }
+}
+
+fn host_ref_precision_bonus(q : ParsedHostRef, c : ParsedHostRef, item_raw_user : String) -> Int {
+  let mut bonus = 0
+  if q.port != "" {
+    if c.port == q.port {
+      bonus += 2
+    } else if c.port != "" {
+      bonus -= 2
+    }
+  } else if c.port == "" {
+    bonus += 1
+  }
+  if q.user != "" {
+    let cand_raw = if c.raw_user != "" { c.raw_user } else { item_raw_user }
+    let cand_lower = vault_core::js_lower(cand_raw)
+    if cand_raw != "" && cand_raw == q.raw_user {
+      bonus += 2
+    } else if cand_lower != "" && cand_lower == q.user {
+      bonus += 1
+    }
+  }
+  bonus
+}
+
+fn schemes_compatible(q_scheme : String, item_scheme : String) -> Bool {
+  if q_scheme == "" || item_scheme == "" {
+    return true
+  }
+  if q_scheme == item_scheme {
+    return true
+  }
+  (q_scheme == "http" || q_scheme == "https") && (item_scheme == "http" || item_scheme == "https")
+}
+
+fn is_numeric_host(host : String) -> Bool {
+  if host.length() == 0 {
+    return false
+  }
+  for i in 0..<host.length() {
+    let c = host.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || c == 46) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_plausible_custom_host(host : String, allow_single_label : Bool) -> Bool {
+  if host.length() == 0 || host.length() > 253 {
+    return false
+  }
+  if host.starts_with("[") && host.ends_with("]") && host.length() > 2 {
+    return true
+  }
+  if host.starts_with(".") || host.ends_with(".") || host.starts_with("-") || host.ends_with("-") {
+    return false
+  }
+  let mut has_dot = false
+  let mut prev_dot = false
+  for i in 0..<host.length() {
+    let c = host.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46
+    if !ok {
+      return false
+    }
+    if c == 46 {
+      if prev_dot {
+        return false
+      }
+      has_dot = true
+      prev_dot = true
+    } else {
+      prev_dot = false
+    }
+  }
+  allow_single_label || has_dot
+}
+
+fn is_token_sep(c : Int) -> Bool {
+  c == 9 ||
+  c == 10 ||
+  c == 11 ||
+  c == 12 ||
+  c == 13 ||
+  c == 32 ||
+  c == 44 ||
+  c == 59 ||
+  c == 0x00a0 ||
+  c == 0x1680 ||
+  (c >= 0x2000 && c <= 0x200a) ||
+  c == 0x2028 ||
+  c == 0x2029 ||
+  c == 0x202f ||
+  c == 0x205f ||
+  c == 0x3000 ||
+  c == 0xfeff
+}
+
+fn split_host_tokens(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = -1
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let (cp, step) = utf8_cp_at(s, i)
+    if is_token_sep(cp) {
+      if start >= 0 {
+        out.push(s.slice(start, i))
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+    i += step
+  }
+  if start >= 0 {
+    out.push(s.slice(start, n))
+  }
+  out
+}
+
+fn is_host_custom_field_name(name : String) -> Bool {
+  let n = vault_core::js_lower(vault_core::js_trim(name))
+  n == "host" || n == "server" || n == "hostname"
+}
+
+fn ssh_ref_mismatch(q : ParsedHostRef, c : ParsedHostRef, item_raw_user : String, ssh_mode : Bool) -> Bool {
+  if !ssh_mode && q.scheme != "ssh" {
+    return false
+  }
+  if q.raw_user != "" {
+    let cand_raw = if c.raw_user != "" { c.raw_user } else { item_raw_user }
+    if cand_raw != "" && cand_raw != q.raw_user {
+      return true
+    }
+  }
+  let c_port = if c.port != "" { c.port } else { "22" }
+  let q_port = if q.port != "" { q.port } else { "22" }
+  if c_port != q_port {
+    return true
+  }
+  false
+}
+
+fn uri_host_score(q : ParsedHostRef, item : BitwardenItem, ssh_mode : Bool) -> Int {
+  let mut best = 0
+  let is_ssh = ssh_mode || q.scheme == "ssh"
+  let effective_q_scheme = if q.scheme != "" { q.scheme } else if ssh_mode { "ssh" } else { "" }
+  let item_raw_user = match item.username {
+    Some(u) => vault_core::js_trim(u)
+    None => ""
+  }
+  let item_user = vault_core::js_lower(item_raw_user)
+  for u in item.uris {
+    let p = parse_host_ref(u)
+    if p.host == "" {
+      continue
+    }
+    if !schemes_compatible(effective_q_scheme, p.scheme) {
+      continue
+    }
+    if ssh_ref_mismatch(q, p, item_raw_user, ssh_mode) {
+      continue
+    }
+    if q.user != "" {
+      let u_user = if p.user != "" { p.user } else { item_user }
+      if u_user != "" && u_user != q.user {
+        continue
+      }
+    }
+    let base = if p.host == q.host {
+      80
+    } else if !is_ssh && !is_numeric_host(p.host) && !is_numeric_host(q.host) && (q.host.ends_with("." + p.host) || p.host.ends_with("." + q.host)) {
+      40
+    } else {
+      0
+    }
+    let s = if base > 0 { base + host_ref_precision_bonus(q, p, item_raw_user) } else { 0 }
+    if s > best {
+      best = s
+    }
+  }
+  best
+}
+
+fn custom_field_host_score(q : ParsedHostRef, item : BitwardenItem, ssh_mode : Bool) -> Int {
+  if item.fields.length() == 0 {
+    return 0
+  }
+  let mut best = 0
+  let has_real_uris = item.uris.length() > 0
+  let is_ssh = ssh_mode || q.scheme == "ssh"
+  let effective_q_scheme = if q.scheme != "" { q.scheme } else if ssh_mode { "ssh" } else { "" }
+  let q_is_web = q.scheme == "http" || q.scheme == "https"
+  let item_raw_user = match item.username {
+    Some(u) => vault_core::js_trim(u)
+    None => ""
+  }
+  let item_user = vault_core::js_lower(item_raw_user)
+  for field in item.fields {
+    if field.hidden {
+      continue
+    }
+    let host_field_name = is_host_custom_field_name(field.name)
+    for tok in split_host_tokens(field.value) {
+      if tok.length() == 0 {
+        continue
+      }
+      let c = parse_host_ref(tok)
+      if !host_field_name && c.scheme == "" && c.user == "" {
+        continue
+      }
+      let user_matches_query = q.user != "" && c.user != "" && (if is_ssh { c.raw_user == q.raw_user } else { c.user == q.user })
+      let allow_single_label = c.scheme != "" || c.port != "" || user_matches_query
+      if !is_plausible_custom_host(c.host, allow_single_label) {
+        continue
+      }
+      if c.scheme == "" && c.user != "" && q_is_web {
+        continue
+      }
+      if !schemes_compatible(effective_q_scheme, c.scheme) {
+        continue
+      }
+      if ssh_ref_mismatch(q, c, item_raw_user, ssh_mode) {
+        continue
+      }
+      if has_real_uris {
+        let scheme_match = effective_q_scheme != "" && c.scheme != "" && effective_q_scheme == c.scheme
+        if !scheme_match && !user_matches_query {
+          continue
+        }
+        if q.user == "" && c.user != "" {
+          continue
+        }
+      }
+      if q.user != "" {
+        let c_user = if c.user != "" { c.user } else { item_user }
+        if c_user != "" && c_user != q.user {
+          continue
+        }
+      }
+      let base = if c.host == q.host {
+        30
+      } else if !is_ssh && c.user == "" && !is_numeric_host(c.host) && !is_numeric_host(q.host) && (q.host.ends_with("." + c.host) || c.host.ends_with("." + q.host)) {
+        12
+      } else {
+        0
+      }
+      let s = if base > 0 { base + host_ref_precision_bonus(q, c, item_raw_user) } else { 0 }
+      if s > best {
+        best = s
+      }
+    }
+  }
+  best
+}
+
+fn has_explicit_target_conflict(q : ParsedHostRef, item : BitwardenItem, ssh_mode : Bool) -> Bool {
+  let is_ssh = ssh_mode || q.scheme == "ssh"
+  let q_is_web = q.scheme == "http" || q.scheme == "https"
+  let item_raw_user = match item.username {
+    Some(u) => vault_core::js_trim(u)
+    None => ""
+  }
+  let item_user = vault_core::js_lower(item_raw_user)
+  if q.user != "" && item_raw_user != "" {
+    if is_ssh {
+      if item_raw_user != q.raw_user {
+        return true
+      }
+    } else if item_user != q.user {
+      return true
+    }
+  }
+  for u in item.uris {
+    if parse_host_ref(u).host != "" {
+      return true
+    }
+  }
+  for field in item.fields {
+    if field.hidden {
+      continue
+    }
+    let host_field_name = is_host_custom_field_name(field.name)
+    for tok in split_host_tokens(field.value) {
+      if tok.length() == 0 {
+        continue
+      }
+      let c = parse_host_ref(tok)
+      if !host_field_name && c.scheme == "" && c.user == "" {
+        continue
+      }
+      let allow_single_label = c.scheme != "" || c.port != "" || (is_ssh && c.user != "")
+      if !is_plausible_custom_host(c.host, allow_single_label) {
+        continue
+      }
+      if c.scheme == "" && c.user != "" && q_is_web {
+        continue
+      }
+      if !is_ssh && q.user == "" && c.scheme == "" && c.port == "" && c.user != "" {
+        continue
+      }
+      return true
+    }
+  }
+  false
+}

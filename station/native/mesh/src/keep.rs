@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, endpoint::presets::Minimal};
+use iroh::{Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets::Minimal};
 
 /// What the station and its keepers speak: nothing, only the connection is wanted.
 const ALPN: &[u8] = b"stillfail/keep/1";
@@ -28,12 +28,26 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a probe's endpoint may take to be on the relay, and the station to reach it there.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The station endpoint's relay token as it is now (`relayToken` / `insertRelay`'s `token`), none where it has none.
+pub type Token = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// `relay` alone, for an endpoint of the station's own under the key `aux` (a keeper, a probe): the station's relay
+/// token handed on to it (iroh_relay::delegate), as still.fail's relays admit only the endpoint a token names.
+fn alone_on(endpoint: &Endpoint, relay: &RelayUrl, aux: &SecretKey, token: Option<String>) -> RelayMode {
+    let config = RelayConfig::from(relay.clone());
+    let config = match token {
+        Some(token) => config.with_auth_token(iroh_relay::delegate::delegate(endpoint.secret_key(), &token, aux.public())),
+        None => config,
+    };
+    RelayMode::Custom(RelayMap::from_iter([config]))
+}
+
 /// Holds the station on one relay for good, starting over (with backoff) whenever the hold breaks.
-pub async fn keep(endpoint: Endpoint, relay: RelayUrl) {
+pub async fn keep(endpoint: Endpoint, relay: RelayUrl, token: Token) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        if let Err(error) = hold(&endpoint, &relay).await {
+        if let Err(error) = hold(&endpoint, &relay, token()).await {
             crate::log::info(&format!("mesh: not held on {relay}: {error:#}"));
         }
         if started.elapsed() >= MAX_BACKOFF {
@@ -45,10 +59,12 @@ pub async fn keep(endpoint: Endpoint, relay: RelayUrl) {
 }
 
 /// One hold: a keeper on the relay, the station connected to it through the relay, until that connection ends.
-async fn hold(endpoint: &Endpoint, relay: &RelayUrl) -> Result<()> {
+async fn hold(endpoint: &Endpoint, relay: &RelayUrl, token: Option<String>) -> Result<()> {
+    let key = SecretKey::generate();
     let keeper = Endpoint::builder(Minimal)
+        .secret_key(key.clone())
         .clear_ip_transports()
-        .relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([relay.clone()])))
+        .relay_mode(alone_on(endpoint, relay, &key, token))
         .alpns(vec![ALPN.to_vec()]);
     let keeper = keeper
         .bind()
@@ -100,10 +116,12 @@ impl ProbeResult {
 /// relay alone (as a keeper is), dialed by the station's through the relay. The relay answering its HTTP ping says
 /// nothing of the station's link there; this does, and tells a station that is no longer reached (its endpoint stuck)
 /// from a network that is down.
-pub async fn probe(endpoint: &Endpoint, relay: &RelayUrl) -> ProbeResult {
+pub async fn probe(endpoint: &Endpoint, relay: &RelayUrl, token: Option<String>) -> ProbeResult {
+    let key = SecretKey::generate();
     let Ok(probe) = Endpoint::builder(Minimal)
+        .secret_key(key.clone())
         .clear_ip_transports()
-        .relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([relay.clone()])))
+        .relay_mode(alone_on(endpoint, relay, &key, token))
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
@@ -132,3 +150,39 @@ pub async fn probe(endpoint: &Endpoint, relay: &RelayUrl) -> ProbeResult {
     result
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keeper or a probe on one relay carries the station's relay token handed on to its own key, which only the
+    /// station's key signs and only its key may use; with no token, none.
+    #[tokio::test]
+    async fn an_endpoint_of_the_stations_own_is_handed_its_relay_token() {
+        let station = Endpoint::builder(Minimal).secret_key(SecretKey::from_bytes(&[41; 32])).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let relay: RelayUrl = "https://relay.example.test/".parse().unwrap();
+        let aux = SecretKey::from_bytes(&[42; 32]);
+        let RelayMode::Custom(map) = alone_on(&station, &relay, &aux, Some("h.p.s".into())) else { panic!("not on the relay alone") };
+        assert_eq!(map.len(), 1);
+        let handed = map.get(&relay).unwrap().auth_token.clone().unwrap();
+        let (token, signature) = iroh_relay::delegate::split(&handed).unwrap();
+        assert_eq!(token, "h.p.s");
+        assert!(station.id().verify(&iroh_relay::delegate::message(aux.public(), token), &signature).is_ok());
+        assert!(station.id().verify(&iroh_relay::delegate::message(station.id(), token), &signature).is_err());
+        let RelayMode::Custom(bare) = alone_on(&station, &relay, &aux, None) else { panic!("not on the relay alone") };
+        assert_eq!(bare.get(&relay).unwrap().auth_token, None);
+        station.close().await;
+    }
+
+    /// What iroh hands on is byte for byte what the stations hand their rescue (Node `rescueRelayToken`, Pion
+    /// `station_cloud::rescue_relay_token`: station/test/rescue-trust.test.ts and rescue_trust_test.pion hold this vector).
+    #[test]
+    fn the_stations_hand_on_as_iroh_does() {
+        let station = SecretKey::from_bytes(&[0x44; 32]);
+        let rescue = SecretKey::from_bytes(&[0x55; 32]).public();
+        assert_eq!(hex::encode(rescue.as_bytes()), "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242");
+        assert_eq!(
+            iroh_relay::delegate::delegate(&station, "h.p.s", rescue),
+            "h.p.s~NaCUPVxwq2YelzcYh2oeS0hC56hmXw5Ej9e4__fA7bl_-XSEwqWzx-Jv4rah_waAgQ0ruNGVO1aOn9CrHg0PAw"
+        );
+    }
+}

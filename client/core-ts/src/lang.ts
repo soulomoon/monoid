@@ -9,18 +9,34 @@
 // A key a language lacks is said in Chinese; one neither has is shown as the key. `{name}` takes the value given as
 // `name`; words that change with a number (`{"one", "other"}`) are chosen by `n`.
 import en from "./lang.en.json" with { type: "json" };
+import ja from "./lang.ja.json" with { type: "json" };
+import ko from "./lang.ko.json" with { type: "json" };
 import zh from "./lang.zh.json" with { type: "json" };
+import zhTw from "./lang.zh-TW.json" with { type: "json" };
 
-export type Lang = "zh" | "en";
+export const LANGS = ["zh", "zh-TW", "en", "ja", "ko"] as const;
+export type Lang = (typeof LANGS)[number];
 export type Words = Record<string, string | { one?: string; other?: string }>;
 
-const CATALOG: Record<Lang, Words> = { zh: { ...zh }, en: { ...en } };
+const CATALOG: Record<Lang, Words> = {
+  zh: { ...zh },
+  "zh-TW": { ...zhTw },
+  en: { ...en },
+  ja: { ...ja },
+  ko: { ...ko },
+};
+
+export function isLang(v: unknown): v is Lang {
+  return typeof v === "string" && (LANGS as readonly string[]).includes(v);
+}
 
 /// A program's own words, each language's, given as its module is first run: its own keys, and a key of the base's
 /// (or one given before) said as it is given here from then on, in each language that gives it.
-export function words(more: Record<Lang, Words>): void {
-  Object.assign(CATALOG.zh, more.zh);
-  Object.assign(CATALOG.en, more.en);
+export function words(more: Partial<Record<Lang, Words>>): void {
+  for (const lang of LANGS) {
+    const part = more[lang];
+    if (part) Object.assign(CATALOG[lang], part);
+  }
 }
 
 /// How every word is said, before its `{names}` are filled; none given: as it is written.
@@ -32,11 +48,18 @@ export function saidBy(by: (text: string) => string): void {
   SAID = by;
 }
 
-/// From a setting or a locale (`zh`, `zh-CN`, `en-US`, …): Chinese for Chinese, English for any other; Chinese when
-/// nothing is said.
+/// From a setting or a locale (`zh`, `zh-CN`, `zh-TW`, `ja`, `ko`, `en-US`, …): Traditional Chinese for `zh-Hant` /
+/// TW / HK / MO, Simplified Chinese for other Chinese or empty, Japanese for `ja`, Korean for `ko`, English for any
+/// other.
 export function fromLocale(locale: string): Lang {
-  const l = locale.trim().toLowerCase();
-  return l === "" || l.startsWith("zh") ? "zh" : "en";
+  const l = locale.trim().toLowerCase().replaceAll("_", "-");
+  if (l === "") return "zh";
+  if (l.startsWith("zh-hans")) return "zh";
+  if (l.startsWith("zh-hant") || l === "zh-tw" || l === "zh-hk" || l === "zh-mo" || l.startsWith("zh-tw-") || l.startsWith("zh-hk-") || l.startsWith("zh-mo-")) return "zh-TW";
+  if (l.startsWith("zh")) return "zh";
+  if (l === "ja" || l.startsWith("ja-")) return "ja";
+  if (l === "ko" || l.startsWith("ko-")) return "ko";
+  return "en";
 }
 
 let CURRENT: Lang = "zh";
@@ -78,7 +101,8 @@ function shown(v: unknown): string {
 
 /// The words for `key` in `lang`, with `args` put in.
 export function tr(lang: Lang, key: string, args?: Args): string {
-  const found = CATALOG[lang][key] ?? CATALOG.zh[key];
+  const fallback = lang === "ja" || lang === "ko" ? (CATALOG.en[key] ?? CATALOG.zh[key]) : CATALOG.zh[key];
+  const found = CATALOG[lang][key] ?? fallback;
   let text: string;
   if (typeof found === "string") text = found;
   else if (found && typeof found === "object") {

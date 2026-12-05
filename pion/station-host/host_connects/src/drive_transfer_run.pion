@@ -1,0 +1,345 @@
+import "base_codec"
+import "station_common"
+
+// Running the transfers into this station (station/src/drive/transfers.ts `#run`): what is copied is walked first (the
+// folders and files under the names given, as the source finds them; links not followed), each name already where it
+// goes answered as the page asked (replaced, the one there to the trash first; kept beside under a name of its own;
+// skipped), then each file put together beside where it goes as an upload is and put there whole. A move lets the
+// originals go once every file is in place.
+
+// At most this many things in one transfer.
+pub let TRANSFER_MOST_ITEMS : Int = 100000
+// Progress is written to disk at most this often while a file goes (every file's end is written).
+let TRANSFER_SAVE_EVERY_MS : Int64 = 2000L
+// The most one read of another station's file gives (jobs/remote.ts `CHUNK`).
+pub let TRANSFER_CHUNK : Int = 262144
+// The most one read of this station's own file gives.
+let TRANSFER_LOCAL_PART : Int = 4194304
+
+// Where the files come from: walked, read a part at a time (its bytes, the file's size and time), and let go of (a
+// move) once all are in place. Errors are said in words, as the transfer keeps them.
+pub struct TransferSource {
+  pub station : Option[String]
+  pub part : Int
+  pub walk : (Array[String]) -> Result[Array[TransferItem], String]
+  pub read : (String, Int64, Int) -> Result[(Bytes, Int64, Int64), String]
+  pub release : (Array[String]) -> Result[Unit, String]
+}
+
+fn join2(a : String, b : String) -> String { if a == "" { b } else if b == "" { a } else { a + "/" + b } }
+
+fn top_name(path : String) -> String { path.split("/")[0] }
+
+// A name beside those taken, as Finder keeps both: `a 2.txt`, `a 3.txt`; a folder `b 2`.
+pub fn free_name(name : String, dir : Bool, taken : (String) -> Bool) -> String {
+  let dot = if dir { -1 } else { last_dot_index(name) }
+  let (stem, ext) = if dot > 0 { (name.slice(0, dot), name.slice(dot, name.length())) } else { (name, "") }
+  let mut n = 2
+  while true {
+    let next = stem + " " + n.to_string() + ext
+    if !taken(next) { return next }
+    n = n + 1
+  }
+  name
+}
+
+// A folder of the drive listed (its entries, each `name`, `dir`, `size`), and whether it was cut short.
+pub struct DriveLister {
+  pub list : (String, String) -> Result[(Array[base_codec::Json], Bool), DriveErr]
+}
+
+// A drive error said in words, as a transfer keeps it.
+fn said[T](r : Result[T, DriveErr]) -> Result[T, String] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(e.message) }
+}
+
+pub fn drive_lister(w : World, data : String, viewer : DriveViewer, anywhere : Bool) -> DriveLister {
+  DriveLister::{ list: fn(root : String, path : String) -> Result[(Array[base_codec::Json], Bool), DriveErr] {
+    let listed = drive_op_list(w, data, viewer, root, path, anywhere)?
+    let entries = match base_codec::json_get(listed, "entries") { Some(Arr(xs)) => xs; _ => [] }
+    Ok((entries, station_common::json_bool_field(listed, "truncated").unwrap_or(false)))
+  } }
+}
+
+// The folders and files under `names` of `path` in a drive, as the asker reaches them: folders before what is in them,
+// links left out, at most TRANSFER_MOST_ITEMS.
+pub fn walk_drive(w : World, data : String, viewer : DriveViewer, root : String, path : String, names : Array[String], anywhere : Bool, list : DriveLister) -> Result[Array[TransferItem], DriveErr] {
+  let items : Array[TransferItem] = []
+  for name in names {
+    if name == "" || name.contains("/") || name == "." || name == ".." { return Err(d_err(400, "invalid_request", "a name, not a path")) }
+    let e = drive_op_stat(w, data, viewer, root, join2(path, name), anywhere)?
+    walk_one(root, path, name, e, items, list)?
+  }
+  Ok(items)
+}
+
+fn walk_one(root : String, path : String, rel : String, e : base_codec::Json, items : Array[TransferItem], list : DriveLister) -> Result[Unit, DriveErr] {
+  if items.length() >= TRANSFER_MOST_ITEMS { return Err(d_err(413, "too_large", "more than " + TRANSFER_MOST_ITEMS.to_string() + " files and folders")) }
+  if station_common::json_bool_field(e, "dir").unwrap_or(false) {
+    items.push(TransferItem::{ path: rel, dir: true, size: 0L })
+    let (entries, truncated) = (list.list)(root, join2(path, rel))?
+    if truncated { return Err(d_err(413, "too_large", rel + ": too many entries to list; select fewer files or smaller folders")) }
+    for c in entries { walk_one(root, path, join2(rel, station_common::json_str_field(c, "name").unwrap_or("")), c, items, list)? }
+  } else {
+    items.push(TransferItem::{ path: rel, dir: false, size: station_common::json_int64_field(e, "size").unwrap_or(0L) })
+  }
+  Ok(())
+}
+
+// This station's own drive as a source, as the asker reaches it.
+pub fn local_source(w : World, data : String, viewer : DriveViewer, root : String, path : String, anywhere : Bool, list : DriveLister) -> TransferSource {
+  TransferSource::{
+    station: None,
+    part: TRANSFER_LOCAL_PART,
+    walk: fn(names : Array[String]) -> Result[Array[TransferItem], String] { said(walk_drive(w, data, viewer, root, path, names, anywhere, list)) },
+    read: fn(rel : String, offset : Int64, length : Int) -> Result[(Bytes, Int64, Int64), String] {
+      match drive_op_read(w, data, viewer, root, join2(path, rel), offset, length.to_int64(), anywhere) {
+        Ok((bytes, total, mtime, _)) => Ok((bytes, total, mtime))
+        Err(e) => Err(e.message)
+      }
+    },
+    release: fn(names : Array[String]) -> Result[Unit, String] {
+      for name in names { said(drive_remove_or_trash(w, data, viewer, root, join2(path, name), anywhere))? }
+      Ok(())
+    },
+  }
+}
+
+// Another station's drive as a source (drive/module.ts `peerSource`): read over the station transport with its grant,
+// a part each request (`drive.part` without `whole`, which every station answers, so no answer is held whole here).
+pub fn peer_source(t : DriveTransfer, ask : (String, String, base_codec::Json) -> Result[base_codec::Json, String]) -> TransferSource {
+  let station = t.from_station.unwrap_or("")
+  let ws = t.workspace
+  let base = fn(method : String, more : Array[(String, base_codec::Json)]) -> base_codec::Json {
+    let fs : Array[(String, base_codec::Json)] = [("workspace", base_codec::json_str(ws)), ("grant", base_codec::json_str(t.from_grant.unwrap_or(""))), ("method", base_codec::json_str(method))]
+    for m in more { fs.push(m) }
+    base_codec::json_obj(fs)
+  }
+  let names_json = fn(names : Array[String]) -> base_codec::Json {
+    let out : Array[base_codec::Json] = []
+    for n in names { out.push(base_codec::json_str(n)) }
+    base_codec::json_arr(out)
+  }
+  TransferSource::{
+    station: Some(station),
+    part: TRANSFER_CHUNK,
+    walk: fn(names : Array[String]) -> Result[Array[TransferItem], String] {
+      let got = ask(station, ws, base("drive.walk", [("names", names_json(names))]))?
+      let items : Array[TransferItem] = []
+      match base_codec::json_get(got, "items") {
+        Some(Arr(xs)) => {
+          for x in xs { items.push(TransferItem::{ path: station_common::json_str_field(x, "path").unwrap_or(""), dir: station_common::json_bool_field(x, "dir").unwrap_or(false), size: station_common::json_int64_field(x, "size").unwrap_or(0L) }) }
+        }
+        _ => ()
+      }
+      Ok(items)
+    },
+    read: fn(path : String, offset : Int64, _length : Int) -> Result[(Bytes, Int64, Int64), String] {
+      let got = ask(station, ws, base("drive.part", [("path", base_codec::json_str(path)), ("offset", base_codec::json_int64(offset))]))?
+      let size = match station_common::json_int64_field(got, "size") { Some(s) => s; None => return Err(station + " answered no part of " + path) }
+      let data = match station_common::json_str_field(got, "data") { Some(d) => d; None => return Err(station + " answered no part of " + path) }
+      let bytes = base_codec::base64_decode(data).unwrap_or(Bytes::new(0))
+      Ok((bytes, size, station_common::json_int64_field(got, "mtime").unwrap_or(0L)))
+    },
+    release: fn(names : Array[String]) -> Result[Unit, String] {
+      let _ = ask(station, ws, base("drive.release", [("names", names_json(names))]))?
+      Ok(())
+    },
+  }
+}
+
+// What a run needs of where it runs: the station's data directory, the drive's listing, another station's source, and
+// the clock.
+pub struct TransferPlace {
+  pub data : String
+  pub list : (DriveViewer, Bool) -> DriveLister
+  pub remote : (DriveTransfer) -> TransferSource
+  pub now : () -> Int64
+}
+
+fn transfer_viewer(t : DriveTransfer) -> DriveViewer {
+  DriveViewer::{ ..DriveViewer::for_workspace(t.workspace, t.home, t.anywhere), who: t.by, watch: false }
+}
+
+// Every transfer waiting, run one after another until none is left (or they are closed).
+pub fn DriveTransfers::run_pending(self : DriveTransfers, w : World, at : TransferPlace) -> Unit {
+  while !self.is_closed() {
+    match self.next() {
+      Some(t) => {
+        self.run_one(w, at, t)
+        self.finished(t.id)
+      }
+      None => return
+    }
+  }
+}
+
+// The thread that runs them: as one is asked or taken up, until they are closed.
+pub fn DriveTransfers::serve(self : DriveTransfers, w : World, at : TransferPlace) -> Unit {
+  while !self.is_closed() {
+    self.woken.store(0)
+    self.run_pending(w, at)
+    match self.wake.recv() { Some(_) => (); None => return }
+  }
+}
+
+fn DriveTransfers::end(self : DriveTransfers, t : DriveTransfer, state : String, error : Option[String], now : Int64) -> Unit {
+  t.state = state
+  match error { Some(e) => t.error = Some(e); None => () }
+  t.ended_at = Some(now)
+  let _ = self.keep(t, false)
+}
+
+fn DriveTransfers::run_one(self : DriveTransfers, w : World, at : TransferPlace, t : DriveTransfer) -> Unit {
+  let viewer = transfer_viewer(t)
+  let list = (at.list)(viewer, t.anywhere)
+  let source = match t.from_station { None => local_source(w, at.data, viewer, t.from_root, t.from_path, t.anywhere, list); Some(_) => (at.remote)(t) }
+  let stopped = fn() -> Bool { self.stopped(t.id) }
+  match self.run_steps(w, at, t, viewer, list, source, stopped) {
+    Ok(_) => ()
+    Err(message) => if !stopped() { self.end(t, "failed", Some(message), (at.now)()) }
+  }
+}
+
+fn DriveTransfers::run_steps(self : DriveTransfers, w : World, at : TransferPlace, t : DriveTransfer, viewer : DriveViewer, list : DriveLister, source : TransferSource, stopped : () -> Bool) -> Result[Unit, String] {
+  if t.from_station.is_none() { said(separate(w, at.data, t, viewer))? }
+  if stopped() { return Ok(()) }
+  if t.items.length() == 0 {
+    t.state = "walking"
+    let _ = self.keep(t, false)
+    let names : Array[String] = []
+    for n in t.from_names { if t.conflict(n) != "skip" { names.push(n) } }
+    let items = (source.walk)(names)?
+    if stopped() { return Ok(()) }
+    said(place(w, at.data, t, viewer, list, items, stopped))?
+    if stopped() { return Ok(()) }
+    t.items = items
+    let mut total = 0L
+    for i in items { total = total + i.size }
+    t.total = total
+    t.state = "copying"
+    let _ = self.keep(t, false)
+  }
+  let mut last_save = (at.now)()
+  while t.done < t.items.length() {
+    if stopped() { return Ok(()) }
+    let item = t.items[t.done]
+    let name = top_name(item.path)
+    let placed = t.placed_as(name).unwrap_or(name)
+    let to = join2(t.to_path, placed + item.path.slice(name.length(), item.path.length()))
+    if item.dir {
+      let _ = said(drive_op_mkdir(w, at.data, viewer, t.to_root, to, t.anywhere))?
+    } else {
+      let id = (if t.id.length() > 32 { t.id.slice(0, 32) } else { t.id }) + "-" + t.done.to_string()
+      let mut mtime : Option[Int64] = None
+      while true {
+        let (bytes, size, got_mtime) = (source.read)(item.path, t.at, source.part)?
+        // Changed meanwhile: from its start again, at its size now.
+        match mtime {
+          Some(m) if m != got_mtime => { t.copied = t.copied - t.at; t.at = 0L; mtime = None; continue }
+          _ => ()
+        }
+        mtime = Some(got_mtime)
+        if size != item.size {
+          t.total = t.total + size - item.size
+          item.size = size
+        }
+        match drive_op_upload(w, at.data, viewer, t.to_root, to, id, t.at, size, bytes, false, t.anywhere) {
+          Ok((have, entry)) => {
+            t.copied = t.copied + have - t.at
+            t.at = have
+            if entry.is_some() || t.at >= size { break }
+          }
+          // The station has less of it than this transfer thought (restarted before its last part was synced): from there.
+          Err(e) if e.code == "upload_lost" && e.have.is_some() => {
+            let have = e.have.unwrap_or(0L)
+            t.copied = t.copied - (t.at - have)
+            t.at = have
+            continue
+          }
+          Err(e) => return Err(e.message)
+        }
+        if stopped() { return Ok(()) }
+        let now = (at.now)()
+        if now - last_save >= TRANSFER_SAVE_EVERY_MS {
+          last_save = now
+          let _ = self.keep(t, false)
+        }
+      }
+    }
+    if stopped() { return Ok(()) }
+    t.done = t.done + 1
+    t.at = 0L
+    let _ = self.keep(t, false)
+  }
+  if t.move_files {
+    let names : Array[String] = []
+    for p in t.placed { names.push(p.0) }
+    (source.release)(names)?
+  }
+  self.end(t, "done", None, (at.now)())
+  Ok(())
+}
+
+fn path_key(path : String) -> String { drive_path_key(path) }
+
+// Where a path is read (`found`: links followed) and removed (`entry`: its folder as found, then its own name).
+fn locate(w : World, data : String, viewer : DriveViewer, root : String, rel : String, anywhere : Bool) -> Result[(String, String), DriveErr] {
+  let (_, _, full) = resolve_drive_target(w, data, viewer, root, rel, anywhere, false)?
+  let parent = drive_parent_dir(full)
+  let entry = match path_realpath_opt(parent) { Some(p) if rel != "" => drive_join(p, drive_base_name(full)); _ => path_realpath_opt(full).unwrap_or(full) }
+  Ok((path_realpath_opt(full).unwrap_or(entry), entry))
+}
+
+// A local copy must not replace what it still reads; a move must not put its result inside what it later removes. Every
+// selected source is checked before any destination is changed, by their real paths (roots may be aliases).
+fn separate(w : World, data : String, t : DriveTransfer, viewer : DriveViewer) -> Result[Unit, DriveErr] {
+  let inside = fn(path : String, dir : String) -> Bool { path_within(path_key(path), path_key(dir)) }
+  let (into, _) = locate(w, data, viewer, t.to_root, t.to_path, t.anywhere)?
+  let names : Array[String] = []
+  for n in t.from_names { if t.conflict(n) != "skip" { names.push(n) } }
+  let sources : Array[(String, String)] = []
+  for n in names { sources.push(locate(w, data, viewer, t.from_root, join2(t.from_path, n), t.anywhere)?) }
+  for s in sources {
+    if inside(into, s.0) { return Err(d_err(400, "invalid_request", "choose a different destination folder: a folder cannot go into itself")) }
+  }
+  for n in names {
+    // Keeping both chooses a fresh name in `place`; a resumed copy already knows that name.
+    if t.conflict(n) == "keep" && t.placed_as(n).is_none() { continue }
+    let (_, to_entry) = locate(w, data, viewer, t.to_root, join2(t.to_path, t.placed_as(n).unwrap_or(n)), t.anywhere)?
+    for s in sources {
+      if inside(s.1, to_entry) || inside(s.0, to_entry) {
+        return Err(d_err(400, "invalid_request", "choose a different destination or keep both: replacing it would remove a source"))
+      }
+    }
+  }
+  Ok(())
+}
+
+// Where each name goes: its own name, one kept beside (`keep`), or the one there let go first (`replace`).
+fn place(w : World, data : String, t : DriveTransfer, viewer : DriveViewer, list : DriveLister, items : Array[TransferItem], stopped : () -> Bool) -> Result[Unit, DriveErr] {
+  let (entries, _) = (list.list)(t.to_root, t.to_path)?
+  let there : Map[String, Bool] = Map::new()
+  for e in entries { there.set(path_key(station_common::json_str_field(e, "name").unwrap_or("")), true) }
+  for name in t.from_names {
+    if stopped() { return Ok(()) }
+    let answer = t.conflict(name)
+    if answer == "skip" { continue }
+    let mut dir = false
+    for i in items { if i.path == name { dir = i.dir; break } }
+    let here = there.get(path_key(name)) == Some(true)
+    if here && answer == "keep" {
+      let as_name = free_name(name, dir, fn(n : String) -> Bool { there.get(path_key(n)) == Some(true) })
+      t.place(name, as_name)
+      there.set(path_key(as_name), true)
+      continue
+    }
+    if here && answer == "replace" {
+      drive_remove_or_trash(w, data, viewer, t.to_root, join2(t.to_path, name), t.anywhere)?
+    } else if here {
+      return Err(d_err(409, "exists", name + ": there is already one by that name"))
+    }
+    t.place(name, name)
+  }
+  Ok(())
+}

@@ -66,6 +66,9 @@ export type OverviewPool = {
   /// How many more accounts of its usual plan, full, it would take not to go without, the week foreseen and the weeks
   /// after it (`neededFor`); none where it does not go without.
   neededAccounts: number | null;
+  /// The subscription tier `neededAccounts` counts in (most common `planText` among active accounts of that tier's
+  /// weight); absent when `neededAccounts` is null or no single tier name is known.
+  neededPlan?: string;
   /// How fast its models wrote (tokens a second, to a tenth; -1 where none of their calls was timed then): Claude's, Fable's,
   /// Codex's and Gemini's alone, by the models their calls named (`speedPool`), none where nothing was timed at all.
   speed?: PoolSpeed;
@@ -224,8 +227,9 @@ function speedOf(took: { quarters: Took; hours: Took } | undefined, now: number)
   return [...speed.quarters, ...speed.hours, ...speed.days].some((v) => v >= 0) ? speed : undefined;
 }
 
-/// One window of an account's allowance, as its station or an hour of it says it.
-type Win = { label: string; scope: string; used: number; resetsAt: number | null; minutes: number | null; mark: string; kind: Kind };
+/// One window of an account's allowance, as its station or an hour of it says it (`rawKind`: what the station says it
+/// is, station/src/accounts/profiles.ts `QuotaWindowKind`, "" where it did not say).
+type Win = { label: string; scope: string; used: number; resetsAt: number | null; minutes: number | null; mark: string; rawKind: string; kind: Kind };
 type Kind = "long" | "short";
 /// An hour an account's allowance was read in: when, and its windows.
 type Snap = { at: number; windows: Win[] };
@@ -235,6 +239,7 @@ type Hours = { snaps: Snap[]; spend: Map<string, Map<number, number>> };
 /// An account as a pool takes it.
 type Slot = {
   weight: number;
+  plan: string;
   broken: boolean;
   ready: boolean;
   long: Win | null;
@@ -284,9 +289,12 @@ export function normScope(scope: string, label = ""): string {
   return at < 0 ? "" : normScopeOf(label.slice(at + 3)) ?? "";
 }
 
-/// Whether a window is a week's (or a month's) or a few hours'.
-function kindOfFields(minutes: number | null, mark: string, label: string): Kind {
+/// Whether a window is a week's (or a month's) or a few hours': by its length, else by what its station says it is,
+/// else by its mark or its label (a station from before `kind`).
+function kindOfFields(rawKind: string, minutes: number | null, mark: string, label: string): Kind {
   if (minutes !== null) return minutes >= 1440 ? "long" : "short";
+  if (rawKind === "weekly" || rawKind === "monthly") return "long";
+  if (rawKind === "rolling") return "short";
   if (mark === "W" || mark === "M") return "long";
   if (mark === "5H" || mark === "2H" || mark === "3D") return "short";
   const l = label.toLowerCase();
@@ -303,12 +311,18 @@ function winOf(w: J): Win | null {
   const label = str(w.label);
   const minutes = num(w.minutes);
   const mark = str(w.mark);
-  return { label, scope: normScope(str(w.scope), label), used: clamp(used, 0, 100), resetsAt: num(w.resetsAt), minutes, mark, kind: kindOfFields(minutes, mark, label) };
+  const rawKind = str(w.kind);
+  return {
+    label, scope: normScope(str(w.scope), label), used: clamp(used, 0, 100), resetsAt: num(w.resetsAt), minutes, mark, rawKind,
+    kind: kindOfFields(rawKind, minutes, mark, label),
+  };
 }
 
 /// A long window's cycle in hours.
 function cycleOf(w: Win): number {
   if (w.minutes !== null && w.minutes >= 1440) return w.minutes / 60;
+  if (w.rawKind === "monthly") return 720;
+  if (w.rawKind === "weekly") return 168;
   const l = w.label.toLowerCase();
   return w.mark === "M" || l.includes("每月") || l.includes("month") ? 720 : 168;
 }
@@ -447,7 +461,7 @@ function slot(item: J, hours: Hours, now: number, scope: string, long: Win | nul
   const lockedHours = o.lockedHours ?? 0;
   const gate = o.gate ?? null;
   const ready = !broken && usable && (long === null || long.used < 100) && (short === null || short.used < 100) && (gate === null || gate.used < 100) && lockedHours <= 0;
-  return { weight: o.weight ?? planWeight(item), broken, ready, long: exact(long, hours, now), short: exact(short, hours, now), lockedHours, gate: exact(gate, hours, now), scope, hours };
+  return { weight: o.weight ?? planWeight(item), plan: str(item?.profile?.planText).trim(), broken, ready, long: exact(long, hours, now), short: exact(short, hours, now), lockedHours, gate: exact(gate, hours, now), scope, hours };
 }
 
 /// Whether a gate resets with its window (Claude's week and its Fable week: the same moment, a millisecond apart):
@@ -458,6 +472,13 @@ const gatedTogether = (long: Win | null, gate: Win | null): boolean =>
 /// Each pool's accounts (`items`), and its slots made of them as asked, with their hours (`h`): a pool kept
 /// (`poolKept`) reads none of its accounts' hours.
 function poolSpecs(items: J[], now: number): PoolRows[] {
+  const active = items.filter((i) => {
+    const members = Array.isArray(i?.members) && i.members.length > 0 ? i.members : null;
+    const allDisabled = members !== null
+      ? members.every((m: J) => m?.enabled === false || m?.serves === false)
+      : i?.profile?.enabled === false || i?.profile?.serves === false;
+    return !(allDisabled && i?.usable !== true);
+  });
   const main = (i: J): [Win | null, Win | null] => {
     const ws = windowsOf(i);
     return [find(ws, "", "long"), find(ws, "", "short")];
@@ -467,7 +488,7 @@ function poolSpecs(items: J[], now: number): PoolRows[] {
   // (an Antigravity account's Claude / GPT serve no Claude Code or Codex session: the station's pool never runs one
   // of those on it, sessions/pool.ts, so it is none of their pools')
   const own = (group: string, title: string) => {
-    const mine = items.filter((i) => groupOf(i) === group);
+    const mine = active.filter((i) => groupOf(i) === group);
     specs.push({ title, items: mine, slots: (h) => mine.map((i) => {
       const [long, short] = main(i);
       return slot(i, h(i), now, "", long, short);
@@ -476,7 +497,7 @@ function poolSpecs(items: J[], now: number): PoolRows[] {
   own("claude", "Claude");
   // Fable: a model's own week, on accounts whose week of their own must have room too.
   const fableOf = (i: J): Win | null => windowsOf(i).find((w) => w.scope === "Fable") ?? null;
-  const fable = items.filter((i) => fableOf(i) !== null || (groupOf(i) === "claude" && needsFix(i)));
+  const fable = active.filter((i) => fableOf(i) !== null || (groupOf(i) === "claude" && needsFix(i)));
   specs.push({ title: "Fable", items: fable, slots: (h) => fable.map((i) => {
     const mine = fableOf(i);
     const [week, short] = main(i);
@@ -489,7 +510,7 @@ function poolSpecs(items: J[], now: number): PoolRows[] {
     const ws = windowsOf(i);
     return [find(ws, "gemini", "long"), find(ws, "gemini", "short")];
   };
-  const gemini = items.filter((i) => {
+  const gemini = active.filter((i) => {
     if (groupOf(i) !== "agy" || i?.profile?.access?.kind === "service") return false;
     const [long, short] = geminiOf(i);
     // (an allowance read that has no Gemini window: an account of none, not one to wait for)
@@ -499,8 +520,8 @@ function poolSpecs(items: J[], now: number): PoolRows[] {
     const [long, short] = geminiOf(i);
     return slot(i, h(i), now, "gemini", long, short);
   }) });
-  for (const [group, title] of [["grok", "SuperGrok"], ["kimi", "Kimi Code"], ["opencode", "OpenCode Go"], ["cursor", "Cursor"], ["devin", "Devin"], ["copilot", "GitHub Copilot"]] as const) {
-    const mine = items.filter((i) => groupOf(i) === group);
+  for (const [group, title] of [["grok", "SuperGrok"], ["kimi", "Kimi Code"], ["opencode", "OpenCode Go"], ["cursor", "Cursor"], ["devin", "Devin"], ["copilot", "GitHub Copilot"], ["kiro", "Kiro"]] as const) {
+    const mine = active.filter((i) => groupOf(i) === group);
     specs.push({ title, items: mine, slots: (h) => mine.map((i) => {
       const [long, short] = main(i);
       return slot(i, h(i), now, "", long, short, { weight: 1 });
@@ -1141,7 +1162,9 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
   // pace asks 3); where nothing is left now, the cycles' so far if faster: an hour it could not spend in is no pace
   // of its)
   const pace = Math.max(base, nowAvail <= 0.3 ? cycleAvg : 0);
-  const neededAccounts = overPace ? neededFor(active, shares, weight, tanks, demandArr, pace, exactOnly) : null;
+  const needed = overPace ? neededFor(active, shares, weight, tanks, demandArr, pace, exactOnly) : null;
+  const neededAccounts = needed?.count ?? null;
+  const neededPlan = needed?.plan;
   // (over it, or going without within the week: said against the faster of now's pace and the week's, never above
   // -0.1, so it falls as either rises)
   const net = sustainable - recent;
@@ -1159,6 +1182,7 @@ function poolOf(spec: PoolSpec, now: number, offsetMin: number, exactOnly = fals
     starveSpans,
     hourlyNet,
     neededAccounts,
+    ...(neededPlan !== undefined ? { neededPlan } : {}),
   };
 }
 
@@ -1172,13 +1196,36 @@ function mode(xs: number[]): number | null {
   return best;
 }
 
+/// The single most common non-empty `planText` among active accounts of `unitWeight`, or undefined when none is known
+/// or two distinct tier names tie.
+function planForWeight(active: Slot[], unitWeight: number): string | undefined {
+  const counts = new Map<string, number>();
+  for (const s of active) {
+    if (s.weight !== unitWeight || s.plan === "") continue;
+    counts.set(s.plan, (counts.get(s.plan) ?? 0) + 1);
+  }
+  let best: string | undefined;
+  let most = 0;
+  let tied = false;
+  for (const [plan, c] of counts) {
+    if (c > most) {
+      best = plan;
+      most = c;
+      tied = false;
+    } else if (c === most) {
+      tied = true;
+    }
+  }
+  return tied ? undefined : best;
+}
+
 /// The fewest accounts of the pool's usual plan (its accounts' most common weight, cycle and five hours, a five hours
 /// the share of its week its own are read to be), each full and its week begun now, that put beside its own keep it
 /// from going without: the week foreseen (`demand`) goes without by no more than `NEEDED_SLACK` in all, and their
 /// cycles give back what it asks an hour on the whole (`pace`), so the weeks after go on so. Each is reckoned at the
 /// pool's shares with them in (`scale`), as the pools made again of those accounts would be. None (null) where it
 /// goes without by no more than that as it is; most `NEEDED_MOST`.
-function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank[], demandArr: Float64Array, pace: number, exactOnly = false): number | null {
+function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank[], demandArr: Float64Array, pace: number, exactOnly = false): { count: number; plan?: string } | null {
   const unitWeight = mode(active.map((s) => s.weight))!;
   const unitShare = (unitWeight / weight) * 100;
   const unitCycle = mode(active.flatMap((s) => (s.long !== null ? [cycleOf(s.long)] : []))) ?? 168;
@@ -1201,6 +1248,10 @@ function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank
     return simulateTotalUnmet(tanks, k, unitShare, unitCycle, unitShort, demandArr, scale, NEEDED_SLACK, exactOnly);
   };
   if (canKeepUp(0)) return null;
+  const result = (count: number) => {
+    const plan = planForWeight(active, unitWeight);
+    return plan !== undefined ? { count, plan } : { count };
+  };
   // (lo: so few do not keep it from going without; hi: so many do)
   let lo = 0;
   const slope = unitShare * (1 / unitCycle - 0.005 / 100);
@@ -1208,14 +1259,14 @@ function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank
     const kExact = (pace + 0.005 - existingSteady) / slope;
     const kMin = Math.min(NEEDED_MOST, Math.max(0, Math.floor(kExact) - 1));
     if (kMin > 0 && !canKeepUp(kMin)) {
-      if (kMin >= NEEDED_MOST) return NEEDED_MOST;
+      if (kMin >= NEEDED_MOST) return result(NEEDED_MOST);
       lo = kMin;
     }
   }
   let step = 1;
   let hi = Math.min(NEEDED_MOST, lo + step);
   while (!canKeepUp(hi)) {
-    if (hi >= NEEDED_MOST) return NEEDED_MOST;
+    if (hi >= NEEDED_MOST) return result(NEEDED_MOST);
     lo = hi;
     step *= 2;
     hi = Math.min(NEEDED_MOST, lo + step);
@@ -1225,7 +1276,7 @@ function neededFor(active: Slot[], shares: number[], weight: number, tanks: Tank
     if (canKeepUp(mid)) hi = mid;
     else lo = mid;
   }
-  return hi;
+  return result(hi);
 }
 
 /// What a pool made of its rows reads of each (`poolSpecs`, `slot`, `windowsOf`, `needsFix`, `planWeight`: its kind,
@@ -1234,7 +1285,7 @@ function rowRead(i: J): string {
   const members = Array.isArray(i?.members) ? i.members : [];
   const qState = i?.profile?.quota?.state;
   const state = qState === "ok" || qState === "blocked" ? qState : "";
-  const windows = windowsOf(i).map((w) => [w.scope, w.mark, w.label, w.used, w.resetsAt, w.minutes]);
+  const windows = windowsOf(i).map((w) => [w.scope, w.mark, w.label, w.used, w.resetsAt, w.minutes, w.rawKind]);
   return JSON.stringify([str(i?.group), needsFix(i), str(i?.profile?.planText), i?.usable === true, state, windows, members.map((m: J) => [str(m?.station), str(m?.profileId)])]);
 }
 

@@ -1,0 +1,234 @@
+import "base_codec"
+import "browser_proto"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "signin_proto"
+import "sql_db"
+
+enum BrowserCmd {
+  BrowserScreenRequest(String,String,host_http::Pending)
+  OpenBrowserView(String,Bool,Bool,Channel[Result[BrowserViewOpen,(Int,String)]])
+  AgentBrowserScreens(Channel[Result[ImmArray[BrowserScreenInfo],String]])
+  OpenChrome(String,Channel[Result[ChromeProxyInfo,String]])
+  SigninTabFor(String,String,String,Channel[Result[SigninTab,String]])
+  CaptureBrowserState(String,ImmArray[String],Bool,Channel[Result[String,String]])
+  OpenLoginPage(LoginPageAsk,Channel[Result[String,String]])
+  SweepArchives
+  FarviewNotice(String,String,FarviewTabEvent)
+  SweepLoginPages
+  LoginScreens(String,Channel[Result[ImmArray[BrowserScreenInfo],String]])
+  CloseLoginScreen(String,String,Channel[Result[Unit,String]])
+  HandleBrowser(String,Channel[Result[String,String]])
+  HandleSignIn(String,Channel[Result[String,String]])
+}
+
+fn run_browser_actor(w : World, data : String, farview : String, sink : Option[SignInCardSink], box : host_runtime::Mailbox[BrowserCmd], archives : Mutex[Map[String,Bool]], stop : host_runtime::CancelToken, ready : Channel[Bool], users : UserBrowserScreens, snapshot : Mutex[ImmArray[(String,Int)]], views : ScreenViews) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let reactor = match opened {
+    Ok(r) => r
+    Err(_) => { box.stop(); let _ = ready.send(false); return }
+  }
+  if !reactor.add(w,box.fd,0,net::EV_READ) {
+    box.stop()
+    reactor.close(w)
+    let _ = ready.send(false)
+    return
+  }
+  let browser = BrowserManager::new(data,farview,sink,users=Some(users),stop=stop,notices=Some(box),views=views)
+  let _ = ready.send(true)
+  scope(w,fn(proc_scope : Scope) -> Unit {
+    browser.resume_farview(w,proc_scope)
+    while !host_runtime::cancelled(stop) {
+      let batch = match reactor.wait(w,-1) { Ok(xs) => xs; Err(_) => break }
+      for event in batch {
+        if host_runtime::cancelled(stop) { break }
+        if event is Source(_,_) && box.receive() is Some(cmd) {
+          let refresh = sweep_browser_archives(w,browser,archives)
+          let update = changes_browser_screens(cmd)
+          let prior = browser.chrome.login_tabs.length()
+          dispatch_browser_cmd(w,proc_scope,browser,cmd)
+          browser.chrome.sweep_login_tabs(w)
+          if refresh || update || browser.chrome.login_tabs.length() != prior { views.changed() }
+          let _ = snapshot.lock()
+          snapshot.set(browser.running().to_imm())
+          snapshot.unlock()
+        }
+      }
+    }
+    stop_browser_mailbox(box)
+    let _ = sweep_browser_archives(w,browser,archives)
+    browser.stop_all()
+    let _ = snapshot.lock()
+    snapshot.set([])
+    snapshot.unlock()
+  })
+  reactor.close(w)
+}
+
+// Record retirements independently of the bounded command queue. A full
+// queue already wakes the owner, which takes these before the next command.
+pub fn ConnectsHandle::archive_browser(self : ConnectsHandle, session : String) -> Unit {
+  self.browser_archives.lock().set(session,true)
+  self.browser_archives.unlock()
+  let _ = self.browser.try_send(SweepArchives)
+}
+
+fn sweep_browser_archives(w : World, browser : BrowserManager, archives : Mutex[Map[String,Bool]]) -> Bool {
+  let pending = archives.lock()
+  let sessions = pending.keys()
+  pending.clear()
+  archives.unlock()
+  for session in sessions {
+    if let Err(e) = browser.archive_session(w,session) {
+      io_eprintln(w,"could not remove an archived chat's browser: "+e)
+    }
+  }
+  sessions.length() > 0
+}
+
+fn BrowserManager::archive_session(self : BrowserManager, w : World, session : String) -> Result[Unit,String] {
+  self.stop_session(session)?
+  self.chrome.drop_site_context(w,session)
+  for key in self.sign_ins.keys() { if key.starts_with(session+"\n") { self.sign_ins.remove(key) } }
+  let dir = browser_chat_dir_path(self.data_dir,session)
+  if !fs_exists(w,dir) { return Ok(()) }
+  self.reap_inherited_farview(w,session)?
+  let _ = host_upkeep::command(w,host_runtime::CancelToken::new(),["rm","-rf","--",dir],5000)?
+  Ok(())
+}
+
+fn changes_browser_screens(cmd : BrowserCmd) -> Bool {
+  match cmd {
+    BrowserScreenRequest(_,_,_) | OpenLoginPage(_,_) | CloseLoginScreen(_,_,_) | HandleBrowser(_,_) | FarviewNotice(_,_,_) => true
+    _ => false
+  }
+}
+
+pub fn browser_live_session(data : String, session : String) -> Bool {
+  let db = match sql_db::Db::attach(data+"/stillfail.db") { Ok(db) => db; Err(_) => return false }
+  let known = db.first("SELECT 1 AS known FROM sessions WHERE key=?1 AND archived_at IS NULL LIMIT 1",[base_codec::json_str(session)]) is Ok(Some(_))
+  db.close()
+  known
+}
+
+fn dispatch_browser_cmd(w : World, proc_scope : Scope, browser : BrowserManager, cmd : BrowserCmd) -> Unit {
+  match cmd {
+    FarviewNotice(session,id,event) => {
+      if let Err(e) = browser.farview_notice(w,proc_scope,session,id,event) { io_eprintln(w,"Farview could not update a tab: "+e) }
+    }
+    BrowserScreenRequest(path,raw,done) => {
+      let doc = match base_codec::json_parse(raw) { Ok(doc) => doc; Err(_) => base_codec::json_null() }
+      let response = browser_user_action(w,proc_scope,browser.chrome,path,doc)
+      let _ = done.send(if host_runtime::cancelled(browser.chrome.stopping) { screen_admin_error(503,"connects actor stopped") } else { response })
+    }
+    OpenBrowserView(id,read_only,peek,reply) => { let _ = reply.send(browser.open_screen(w,proc_scope,id,read_only,peek)) }
+    AgentBrowserScreens(reply) => {
+      let _ = reply.send(match browser.agent_screens(w) { Ok(rows) => Ok(rows.to_imm()); Err(e) => Err(e) })
+    }
+    OpenChrome(session,reply) => {
+      let result = if browser_live_session(browser.data_dir,session) { browser.chrome.proxy(w,proc_scope,session) } else { Err("no such chat session") }
+      let _ = reply.send(result)
+    }
+    SigninTabFor(session,id,site,reply) => {
+      let result = if browser_live_session(browser.data_dir,session) { browser.signin_tab(w,session,id,site) } else { Err("no such chat session") }
+      let _ = reply.send(match result {
+        Ok(tab) if tab.agent == 0 => {
+          let keys = context_passkeys(browser.chrome.site_passkeys,tab.context)
+          Ok(SigninTab::{..tab,keys})
+        }
+        other => other
+      })
+    }
+    CaptureBrowserState(session,sites,station,reply) => { let _ = reply.send(browser.browser_vault_state(w,proc_scope,session,sites,station)) }
+    OpenLoginPage(ask,reply) => { let _ = reply.send(browser.chrome.login_page(w,proc_scope,ask)) }
+    SweepArchives | SweepLoginPages => ()
+    LoginScreens(workspace,reply) => { let _ = reply.send(browser.chrome.login_screens(w,workspace)) }
+    CloseLoginScreen(target,workspace,reply) => { let _ = reply.send(browser.chrome.close_login_screen(w,target,workspace)) }
+    HandleBrowser(raw, reply) => {
+      let res = match browser_proto::BrowserToolRequest::from_json(raw) {
+        Ok(req) if !browser_live_session(browser.data_dir,req.session) => Err("no such chat session")
+        Ok(req) => match browser.handle_browser_tool(w, proc_scope, req) {
+          Ok(st) => Ok(st.to_json())
+          Err(e) => Err(e)
+        }
+        Err(e) => Err(e)
+      }
+      let _ = reply.send(res)
+    }
+    HandleSignIn(raw, reply) => {
+      let res = match signin_proto::SignInRequest::from_json(raw) {
+        Ok(req) => match browser.handle_sign_in(req) {
+          Ok(st) => Ok(st.to_json())
+          Err(e) => Err(e)
+        }
+        Err(e) => Err(e)
+      }
+      let _ = reply.send(res)
+    }
+  }
+}
+
+fn stop_browser_mailbox(box : host_runtime::Mailbox[BrowserCmd]) -> Unit {
+  box.stop()
+  while box.receive() is Some(cmd) { reject_browser_cmd(cmd) }
+}
+
+fn reject_browser_cmd(cmd : BrowserCmd) -> Unit {
+  let error = "connects actor stopped"
+  match cmd {
+    FarviewNotice(_,_,_) => ()
+    BrowserScreenRequest(_,_,done) => { let _ = done.send(screen_admin_error(503,error)) }
+    OpenBrowserView(_,_,_,reply) => { let _ = reply.send(Err((503,error))) }
+    AgentBrowserScreens(reply) => { let _ = reply.send(Err(error)) }
+    OpenChrome(_,reply) => { let _ = reply.send(Err(error)) }
+    SigninTabFor(_,_,_,reply) => { let _ = reply.send(Err(error)) }
+    CaptureBrowserState(_,_,_,reply) => { let _ = reply.send(Err(error)) }
+    SweepArchives | SweepLoginPages => ()
+    LoginScreens(_,reply) => { let _ = reply.send(Err(error)) }
+    CloseLoginScreen(_,_,reply) => { let _ = reply.send(Err(error)) }
+    OpenLoginPage(_,reply) | HandleBrowser(_,reply) | HandleSignIn(_,reply) => { let _ = reply.send(Err(error)) }
+  }
+}
+
+pub fn ConnectsHandle::handle_browser(
+  self : ConnectsHandle,
+  req : browser_proto::BrowserToolRequest,
+) -> Result[browser_proto::BrowserToolResponse, String] {
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::HandleBrowser(req.to_json(), ch)) { return Err("connects actor stopped") }
+  let raw = ch.recv().unwrap_or(Err("connects actor stopped"))?
+  browser_proto::BrowserToolResponse::from_json(raw)
+}
+
+pub fn ConnectsHandle::handle_browser_json(self : ConnectsHandle, raw : String) -> Result[String, String] {
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::HandleBrowser(raw, ch)) { return Err("connects actor stopped") }
+  ch.recv().unwrap_or(Err("connects actor stopped"))
+}
+
+pub fn ConnectsHandle::handle_sign_in_json(self : ConnectsHandle, raw : String) -> Result[String, String] {
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::HandleSignIn(raw, ch)) { return Err("connects actor stopped") }
+  ch.recv().unwrap_or(Err("connects actor stopped"))
+}
+
+// The browser tabs each chat has open now (its key, how many: `GET /status` `edge.browser.running`).
+pub fn ConnectsHandle::browsers_running(self : ConnectsHandle) -> Array[(String,Int)] {
+  let snapshot = self.running_browsers.lock()
+  self.running_browsers.unlock()
+  let out : Array[(String,Int)] = []
+  for item in snapshot { out.push(item) }
+  out
+}
+
+pub fn ConnectsHandle::handle_sign_in(
+  self : ConnectsHandle,
+  req : signin_proto::SignInRequest,
+) -> Result[signin_proto::SignInCardState, String] {
+  let ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::HandleSignIn(req.to_json(), ch)) { return Err("connects actor stopped") }
+  let raw = ch.recv().unwrap_or(Err("connects actor stopped"))?
+  signin_proto::SignInCardState::from_json(raw)
+}

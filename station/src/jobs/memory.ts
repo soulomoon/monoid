@@ -12,15 +12,16 @@
 // - Critical: the largest unit stopped (SIGTERM, SIGKILL after STOP_GRACE_MS); another only SETTLE_MS later, if it is
 //   still critical. An orphaned command goes first.
 // - An orphaned command: what a runtime's command started that outlived it (its shell gone, it was left to the system),
-//   still its session's (each process of a command is remembered with its name while it is seen). Nothing waits on
-//   it: under pressure the largest over TOLD_MIN is stopped, one a look, its agent told.
+//   still its session's (either remembered from an earlier look, or discovered by a working directory inside the
+//   station's session/remote roots when it detached before the first poll or survived a station restart). Nothing waits
+//   on it: under pressure the largest over TOLD_MIN is stopped, one a look, its agent told.
 // - The agents' own commands queue as other stations' tasks do (jobs/admit.ts): under pressure only the earliest big
 //   command (over PAUSED_MIN) of the runtimes runs on, the others paused (SIGSTOP), their agents told; once the pressure
 //   is gone they go on (SIGCONT), the earliest first, one a look. What is paused is written down (`savePaused`) so a
 //   station that ends or restarts meanwhile lets them go on (close, `resumeSaved`).
 //
-// Looked at every WATCH_MS, every PRESSED_MS under pressure, when the memory is read exactly (macOS: the processes'
-// footprint, which counts what is compressed or swapped out, where resident memory does not).
+// Looked at once on start, then every WATCH_MS, every PRESSED_MS under pressure, when the memory is read exactly
+// (macOS: the processes' footprint, which counts what is compressed or swapped out, where resident memory does not).
 //
 // What the kernel kills for memory itself (Linux's OOM killer, which can come before this watch sees any pressure: a
 // hypervisor out of memory for the guest, a cgroup's limit) is heard as the kernel logs it (/dev/kmsg, `kernelKills`):
@@ -29,7 +30,7 @@
 // service, every process of which has the service's oom_score_adj), each look raises its units' processes to
 // OOM_FIRST (`killFirst`); the runtimes and the station keep theirs.
 import { spawn } from "node:child_process";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -59,6 +60,8 @@ export const TOLD_PRESSED = 3;
 export const PAUSED_MIN = 2 * 1024 ** 3;
 /// The oom_score_adj (Linux: -1000..1000, higher killed first) of what the agents run, over the station's own.
 export const OOM_FIRST = 500;
+/// Maximum unclaimed high-memory processes whose cwds are inspected per look for detached session/remote orphans.
+export const DETACHED_SCAN_MAX = 64;
 
 /// A unit's agent told when it is over this: an eighth of the machine's memory, 2 GiB at least.
 export const limitOf = (totalBytes: number): number => Math.max(2 * 1024 ** 3, Math.floor(totalBytes / 8));
@@ -82,7 +85,198 @@ export type Unit = {
 export type Remembered = { session: string | null; command: string; label: string };
 
 export type WatchedJob = { id: string; session: string; pgid: number; label: string };
-export type WatchedAgent = { pid: number; session: string | null };
+export type WatchedAgent = { pid: number; runner?: number; session: string | null };
+
+/// Linux cgroup v2 memory accounting for the station's own cgroup: anonymous bytes and member PIDs.
+export type CgroupMemory = { anonBytes: number; pids: ReadonlySet<number> };
+
+function normalizeRoot(root: string): string | null {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  return trimmed === "" ? null : trimmed;
+}
+
+function withinRoot(dir: string, normalizedRoot: string): boolean {
+  return dir === normalizedRoot || dir.startsWith(`${normalizedRoot}/`) || dir.startsWith(`${normalizedRoot}\\`);
+}
+
+/// The unified cgroup v2 path from `/proc/self/cgroup` (`0::<path>`); null for the root cgroup, cgroup v1, or bad paths.
+export function cgroupV2Path(procCgroup: string): string | null {
+  for (const line of procCgroup.split("\n")) {
+    if (!line.startsWith("0::")) continue;
+    const rel = line.slice(3).trim();
+    if (rel === "" || rel === "/" || !rel.startsWith("/") || rel.split("/").includes("..")) return null;
+    return rel;
+  }
+  return null;
+}
+
+/// Parses `anon <bytes>` from Linux cgroup v2 `memory.stat`; null if missing.
+export function parseCgroupAnon(memoryStat: string): number | null {
+  for (const line of memoryStat.split("\n")) {
+    const m = /^anon\s+(\d+)\s*$/.exec(line);
+    if (m) {
+      const n = Number(m[1]);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    }
+  }
+  return null;
+}
+
+/// Parses PIDs from Linux cgroup v2 `cgroup.procs`.
+export function parseCgroupPids(cgroupProcs: string): Set<number> {
+  const pids = new Set<number>();
+  for (const line of cgroupProcs.split("\n")) {
+    const n = Number(line.trim());
+    if (Number.isInteger(n) && n > 0) pids.add(n);
+  }
+  return pids;
+}
+
+/// Reads the station's Linux cgroup v2 anonymous memory and member PIDs; null off Linux, on root cgroup, or on error.
+export async function readSelfCgroupMemory(): Promise<CgroupMemory | null> {
+  const rel = await readFile("/proc/self/cgroup", "utf8").then(cgroupV2Path, () => null);
+  if (rel === null) return null;
+  const base = `/sys/fs/cgroup${rel}`;
+  const [statText, procsText] = await Promise.all([
+    readFile(`${base}/memory.stat`, "utf8").catch(() => null),
+    readFile(`${base}/cgroup.procs`, "utf8").catch(() => null),
+  ]);
+  if (statText === null) return null;
+  const anonBytes = parseCgroupAnon(statText);
+  if (anonBytes === null) return null;
+  return { anonBytes, pids: procsText === null ? new Set() : parseCgroupPids(procsText) };
+}
+
+/// Unclaimed, non-station, non-agent process subtrees over `minBytes` whose working directories should be inspected for
+/// detached session/remote orphans (processes that escaped before the first poll or survived a station restart).
+export function detachedOrphanCandidates(
+  table: readonly ProcessInfo[],
+  agents: readonly WatchedAgent[],
+  self: number,
+  claimed: ReadonlySet<number>,
+  skip?: ReadonlyMap<number, string>,
+  minBytes = TOLD_MIN,
+  maxCandidates = DETACHED_SCAN_MAX,
+): { candidates: number[]; protectedPids: Set<number> } {
+  const { byPid, children } = treeOf(table);
+  const protectedPids = new Set<number>(claimed);
+  protectedPids.add(1);
+  const protectAncestors = (start: number) => {
+    let cur: number | undefined = start;
+    while (cur !== undefined && cur > 0 && !protectedPids.has(cur)) {
+      protectedPids.add(cur);
+      const next: number | undefined = byPid.get(cur)?.ppid;
+      cur = next !== undefined && next !== cur ? next : undefined;
+    }
+  };
+  protectAncestors(self);
+  for (const a of agents) {
+    protectAncestors(a.pid);
+    if (a.runner !== undefined) protectAncestors(a.runner);
+  }
+  // Protect internal station children (readers, serve, builders, git, kmsg) without crossing into runners/agents/jobs.
+  for (const queue = [...(children.get(self) ?? [])]; queue.length > 0; ) {
+    const pid = queue.pop()!;
+    if (protectedPids.has(pid) || !byPid.has(pid)) continue;
+    protectedPids.add(pid);
+    queue.push(...(children.get(pid) ?? []));
+  }
+
+  const memo = new Map<number, number>();
+  const visiting = new Set<number>();
+  const subtreeBytes = (pid: number): number => {
+    const hit = memo.get(pid);
+    if (hit !== undefined) return hit;
+    if (visiting.has(pid)) return 0;
+    const proc = byPid.get(pid);
+    if (proc === undefined) return 0;
+    visiting.add(pid);
+    let total = proc.bytes;
+    for (const child of children.get(pid) ?? []) {
+      if (!protectedPids.has(child)) total += subtreeBytes(child);
+    }
+    visiting.delete(pid);
+    memo.set(pid, total);
+    return total;
+  };
+
+  const scored: { pid: number; bytes: number }[] = [];
+  for (const proc of table) {
+    if (protectedPids.has(proc.pid)) continue;
+    if (skip?.get(proc.pid) === proc.command) continue;
+    const bytes = subtreeBytes(proc.pid);
+    if (bytes >= minBytes) scored.push({ pid: proc.pid, bytes });
+  }
+  scored.sort((a, b) => b.bytes - a.bytes || a.pid - b.pid);
+  return { candidates: scored.slice(0, maxCandidates).map((s) => s.pid), protectedPids };
+}
+
+/// Promotes topmost unclaimed processes whose working directory lies inside `roots` (station session/remote dirs) into
+/// orphan units covering each process's entire unclaimed subtree.
+export function detachedOrphanUnits(
+  table: readonly ProcessInfo[],
+  protectedPids: ReadonlySet<number>,
+  cwds: ReadonlyMap<number, string>,
+  roots: readonly string[],
+  sessionAt: (dir: string) => string | null,
+): Unit[] {
+  const normalizedRoots = roots.map(normalizeRoot).filter((r): r is string => r !== null);
+  if (normalizedRoots.length === 0 || cwds.size === 0) return [];
+  const { byPid, children } = treeOf(table);
+  const matched = new Set<number>();
+  for (const [pid, dir] of cwds) {
+    if (protectedPids.has(pid) || !byPid.has(pid)) continue;
+    if (normalizedRoots.some((root) => withinRoot(dir, root))) matched.add(pid);
+  }
+  if (matched.size === 0) return [];
+
+  const hasMatchedAncestor = (pid: number): boolean => {
+    const seen = new Set<number>([pid]);
+    let cur = byPid.get(pid)?.ppid;
+    while (cur !== undefined && cur > 0 && !protectedPids.has(cur) && !seen.has(cur)) {
+      if (matched.has(cur)) return true;
+      seen.add(cur);
+      cur = byPid.get(cur)?.ppid;
+    }
+    return false;
+  };
+
+  const taken = new Set<number>(protectedPids);
+  const under = (root: number): number[] => {
+    const out: number[] = [];
+    for (const queue = [root]; queue.length > 0; ) {
+      const pid = queue.pop()!;
+      if (taken.has(pid) || !byPid.has(pid)) continue;
+      taken.add(pid);
+      out.push(pid);
+      queue.push(...(children.get(pid) ?? []));
+    }
+    return out;
+  };
+
+  const owners = new Map<string, string | null>();
+  const units: Unit[] = [];
+  for (const pid of matched) {
+    if (hasMatchedAncestor(pid)) continue;
+    const pids = under(pid);
+    if (pids.length === 0) continue;
+    const bytes = pids.reduce((n, id) => n + (byPid.get(id)?.bytes ?? 0), 0);
+    const big = pids.reduce((b, id) => ((byPid.get(id)?.bytes ?? 0) > (byPid.get(b)?.bytes ?? 0) ? id : b), pid);
+    const program = (byPid.get(big)?.command ?? "").split("/").at(-1) || "a command";
+    const dir = cwds.get(pid)!;
+    if (!owners.has(dir)) owners.set(dir, sessionAt(dir));
+    units.push({
+      key: `orphan:${pid}`,
+      session: owners.get(dir)!,
+      job: null,
+      label: `command ${program} (pid ${pid}, left running after its shell ended)`,
+      pids,
+      bytes,
+      orphan: true,
+    });
+  }
+  return units;
+}
 
 /// The units of `table`: the jobs' groups first, then the commands each runtime started (children of `agents`' pids).
 export function unitsOf(table: readonly ProcessInfo[], jobs: readonly WatchedJob[], agents: readonly WatchedAgent[], self: number,
@@ -130,7 +324,8 @@ export function unitsOf(table: readonly ProcessInfo[], jobs: readonly WatchedJob
     const was = remembered.get(proc.pid)!;
     const pids = under([proc.pid]);
     if (pids.length === 0) continue;
-    const program = proc.command.split("/").at(-1) || "a command";
+    const big = pids.reduce((b, pid) => ((byPid.get(pid)?.bytes ?? 0) > (byPid.get(b)?.bytes ?? 0) ? pid : b), proc.pid);
+    const program = (byPid.get(big)?.command ?? proc.command).split("/").at(-1) || "a command";
     units.push({ key: `orphan:${proc.pid}`, session: was.session, job: null, label: `command ${program} (pid ${proc.pid}, left running after its shell ended)`, pids, bytes: sum(pids), orphan: true });
   }
   return units;
@@ -161,6 +356,15 @@ export type MemoryOptions = {
   freeBytes?(): number;
   /// Makes the kernel kill these processes before the station's own when it runs out of memory (`oomFirst`).
   killFirst?(pids: number[]): void;
+  /// Directories owned exclusively by station sessions/tasks (e.g. `<data>/sessions`, `<data>/remote`): unclaimed
+  /// high-memory process subtrees whose cwd lies inside one are promoted to orphan units even if detached before a look
+  /// or left behind across a station restart.
+  orphanRoots?: readonly string[] | (() => Promise<readonly string[]>);
+  /// Reads the station's Linux cgroup v2 anonymous memory and member PIDs for unattributed-memory pressure diagnostics.
+  cgroup?: () => Promise<CgroupMemory | null>;
+  /// Done once before the first look, which waits for it (its failure only logged): letting go what a station before
+  /// this one paused (`resumeSaved`) must end before this one pauses and writes down its own.
+  beforeFirstLook?: () => Promise<void>;
 };
 
 /// A process the kernel's OOM killer killed: its pid and its name as the kernel gives it (at most 15 characters).
@@ -182,11 +386,14 @@ export class MemoryWatch {
   #told = new Map<string, number>();
   /// The units told while the memory is under pressure (each once while it lasts).
   #toldPressed = new Set<string>();
-  #pressed = false;
+  #pressedLevel: "high" | "critical" | null = null;
   #lastStop: number | null = null;
   #stopping = new Set<string>();
   /// The processes of the runtimes' commands as last seen, to know what one left behind (unitsOf's orphans).
   #remembered = new Map<number, Remembered>();
+  /// Unclaimed processes already checked whose cwd was outside `orphanRoots` (cleared on pressure escalation).
+  #nonOrphan = new Map<number, string>();
+  #resolvedOrphanRoots: readonly string[] | null = null;
   /// The look each unit was first seen at: which command came first.
   #since = new Map<string, number>();
   #looks = 0;
@@ -197,13 +404,29 @@ export class MemoryWatch {
   #seen = new Map<number, Unit>();
   #seenBefore = new Map<number, Unit>();
   #unhear: () => void = () => {};
+  #inFlight: Promise<Pressure | null> | null = null;
+  #beforeFirstLook: (() => Promise<void>) | null;
 
   constructor(options: MemoryOptions) {
     this.#o = options;
     this.#fibers = new Fibers("memory", options.clock);
+    this.#beforeFirstLook = options.beforeFirstLook ?? null;
   }
 
-  /// Looks every WATCH_MS (PRESSED_MS under pressure) until closed.
+  async #orphanRoots(): Promise<readonly string[]> {
+    const raw = this.#o.orphanRoots;
+    if (raw === undefined) return [];
+    if (typeof raw !== "function") return raw;
+    if (this.#resolvedOrphanRoots === null) {
+      const resolved = await raw().catch(() => [] as readonly string[]);
+      this.#resolvedOrphanRoots = resolved;
+      return resolved;
+    }
+    return this.#resolvedOrphanRoots;
+  }
+
+  /// Looks at once, then every WATCH_MS (PRESSED_MS under pressure) until closed: a station started again after one
+  /// froze finds what still eats the memory without waiting a round.
   start(): void {
     this.#unhear = this.#o.kills?.((kill) => void this.killed(kill)) ?? (() => {});
     const next = (ms: number) =>
@@ -215,7 +438,7 @@ export class MemoryWatch {
           next(pressure === "high" || pressure === "critical" ? PRESSED_MS : WATCH_MS);
         }
       });
-    next(WATCH_MS);
+    next(0);
   }
 
   /// Lets go on what a station before this one paused and wrote down (it ended or restarted meanwhile).
@@ -234,13 +457,57 @@ export class MemoryWatch {
     return this.#fibers.close();
   }
 
-  /// One look: what the system says of its memory, the units, who is told, what is stopped.
-  async look(): Promise<Pressure | null> {
+  /// One look: what the system says of its memory, the units, who is told, what is stopped. A look asked for while one
+  /// runs is that one: two at once would tell and stop twice.
+  look(): Promise<Pressure | null> {
+    return (this.#inFlight ??= this.#look().finally(() => {
+      this.#inFlight = null;
+    }));
+  }
+
+  async #look(): Promise<Pressure | null> {
+    const before = this.#beforeFirstLook;
+    if (before !== null) {
+      this.#beforeFirstLook = null;
+      try {
+        await before();
+      } catch (error) {
+        log.warn("memory", "before the first look", { error: (error as Error).message });
+      }
+    }
     const pressure = await this.#o.pressure().catch(() => null);
     const pressed = pressure === "high" || pressure === "critical";
+    const escalated = pressed && (this.#pressedLevel === null || (pressure === "critical" && this.#pressedLevel !== "critical"));
     const table = await this.#o.table(pressed).catch(() => null);
     if (table === null) return pressure;
-    const units = unitsOf(table, this.#o.jobs(), await this.#o.agents(), this.#o.self, this.#remembered).sort((a, b) => b.bytes - a.bytes);
+    const byPid = new Map(table.map((p) => [p.pid, p]));
+    if (escalated) this.#nonOrphan.clear();
+    else for (const pid of this.#nonOrphan.keys()) if (!byPid.has(pid)) this.#nonOrphan.delete(pid);
+    const jobs = this.#o.jobs();
+    const agents = await this.#o.agents();
+    const units = unitsOf(table, jobs, agents, this.#o.self, this.#remembered);
+    const roots = await this.#orphanRoots();
+    if (roots.length > 0) {
+      const claimed = new Set(units.flatMap((u) => u.pids));
+      const { candidates, protectedPids } = detachedOrphanCandidates(table, agents, this.#o.self, claimed, this.#nonOrphan);
+      if (candidates.length > 0) {
+        const cwds = await this.#o.cwds(candidates).catch(() => null);
+        if (cwds !== null) {
+          const detached = detachedOrphanUnits(table, protectedPids, cwds, roots, this.#o.sessionAt);
+          const detachedPids = new Set(detached.flatMap((u) => u.pids));
+          for (const pid of candidates) {
+            // Also cache candidates whose cwd could not be read (e.g. root-owned macOS WindowServer), so idle looks
+            // do not respawn `lsof` every WATCH_MS; pressure escalation clears #nonOrphan to re-check them.
+            if (!detachedPids.has(pid)) {
+              const proc = byPid.get(pid);
+              if (proc !== undefined) this.#nonOrphan.set(pid, proc.command);
+            }
+          }
+          units.push(...detached);
+        }
+      }
+    }
+    units.sort((a, b) => b.bytes - a.bytes);
     const present = new Set(units.map((u) => u.key));
     this.#o.killFirst?.(units.flatMap((u) => u.pids));
     this.#seenBefore = this.#seen;
@@ -273,13 +540,42 @@ export class MemoryWatch {
 
     this.#remember(table, units);
     if (!pressed) {
-      this.#pressed = false;
+      this.#pressedLevel = null;
       this.#toldPressed.clear();
       await this.#resumeEarliest(units);
       return pressure;
     }
-    if (!this.#pressed) log.warn("memory", "the memory is under pressure", { pressure, largest: units.slice(0, TOLD_PRESSED).map((u) => [u.label, u.bytes]) });
-    this.#pressed = true;
+    if (escalated) {
+      const fields: Record<string, unknown> = {
+        pressure,
+        largest: units.slice(0, TOLD_PRESSED).map((u) => [u.label, u.bytes]),
+      };
+      const cg = this.#o.cgroup ? await this.#o.cgroup().catch(() => null) : null;
+      if (cg !== null) {
+        const unitsBytes = units.reduce((sum, u) => sum + u.bytes, 0);
+        const unitPids = new Set(units.flatMap((u) => u.pids));
+        const unattributedProcs = table
+          .filter((p) => cg.pids.has(p.pid) && !unitPids.has(p.pid) && p.bytes > 0)
+          .sort((a, b) => b.bytes - a.bytes || a.pid - b.pid);
+        // Sum RSS of non-unit processes in the station cgroup so `unattributedBytes` uses the same RSS basis as
+        // `unitsBytes` and `largestUnattributed` (falling back to `cgroupAnonBytes - unitsBytes` if `cgroup.procs`
+        // was unavailable). `cgroupAnonBytes` is logged beside them for kernel-level anonymous accounting.
+        const unattributedBytes =
+          cg.pids.size > 0
+            ? unattributedProcs.reduce((sum, p) => sum + p.bytes, 0)
+            : Math.max(0, cg.anonBytes - unitsBytes);
+        fields.cgroupAnonBytes = cg.anonBytes;
+        fields.unitsBytes = unitsBytes;
+        fields.unattributedBytes = unattributedBytes;
+        if (unattributedBytes >= TOLD_MIN && unattributedProcs.length > 0) {
+          fields.largestUnattributed = unattributedProcs
+            .slice(0, TOLD_PRESSED)
+            .map((p) => [`${(p.command || "a process").split("/").at(-1)} (pid ${p.pid})`, p.bytes]);
+        }
+      }
+      log.warn("memory", "the memory is under pressure", fields);
+    }
+    this.#pressedLevel = pressure;
     for (const u of units.slice(0, TOLD_PRESSED)) {
       if (u.bytes < TOLD_MIN || this.#toldPressed.has(u.key) || this.#stopping.has(u.key)) continue;
       this.#toldPressed.add(u.key);
@@ -510,7 +806,7 @@ export function liveMemory(o: { data: string; store: Store; jobs: Jobs; notify: 
     if (!found.has(dir)) found.set(dir, sessionIn(store.listSessions(), dir));
     return found.get(dir)!;
   };
-  // What a station before this one paused and wrote down goes on (it ended or restarted before it let them).
+  // What a station before this one paused and wrote down goes on before the first look (resumePausedBefore).
   const pausedFile = join(o.data, "run", "paused-commands.json");
   const watch = new MemoryWatch({
     clock: o.clock,
@@ -524,7 +820,7 @@ export function liveMemory(o: { data: string; store: Store; jobs: Jobs; notify: 
     totalBytes: () => totalmem(),
     cwds: (pids) => platform.cwds(pids),
     jobs: () => watchedJobs(store, o.processJobs),
-    agents: async () => (await runnersWithSessions(o.data, whose)).map((r) => ({ pid: r.pid, session: r.session })),
+    agents: async () => (await runnersWithSessions(o.data, whose)).map((r) => ({ pid: r.pid, runner: r.runner, session: r.session })),
     // Among the sessions shown first; every session ever only for a directory none of them has (an archived one's),
     // and what that found kept: under memory pressure (the whole while on a station) the watch looks every few seconds, and
     // every session read each time held the main thread 3.2 s (2026-11-02).
@@ -548,22 +844,46 @@ export function liveMemory(o: { data: string; store: Store; jobs: Jobs; notify: 
       } catch {}
     },
     self: process.pid,
-    ...(platform.os === "linux" ? { kills: kernelKills, killFirst: oomFirst() } : {}),
+    orphanRoots: async () => {
+      const realData = await realpath(o.data).catch(() => null);
+      const bases = realData !== null && realData !== o.data ? [o.data, realData] : [o.data];
+      const out = new Set<string>();
+      for (const base of bases) {
+        for (const dir of [join(base, "sessions"), join(base, "remote")]) {
+          out.add(dir);
+          const real = await realpath(dir).catch(() => null);
+          if (real !== null) out.add(real);
+        }
+      }
+      return [...out];
+    },
+    ...(platform.os === "linux" ? { kills: kernelKills, killFirst: oomFirst(), cgroup: readSelfCgroupMemory } : {}),
     freeBytes: () => freemem(),
     savePaused: async (pids) => {
       if (pids.length === 0) await rm(pausedFile, { force: true });
       else await writeFile(pausedFile, JSON.stringify(pids));
     },
+    beforeFirstLook: () => resumePausedBefore(pausedFile, (pids) => watch.resumeSaved(pids)),
   });
-  void readFile(pausedFile, "utf8").then(
-    async (text) => {
-      const pids = JSON.parse(text) as unknown;
-      if (Array.isArray(pids)) watch.resumeSaved(pids.filter((pid): pid is number => Number.isInteger(pid) && pid > 1));
-      await rm(pausedFile, { force: true });
-    },
-    () => undefined,
-  ).catch((error) => log.warn("memory", "what was paused not read", { error: (error as Error).message }));
   return watch;
+}
+
+/// Lets go on what a station before this one paused and wrote down in `file` (it ended or restarted before it let
+/// them), then removes the file: before the first look, so it never lets go or removes what this station pauses.
+export async function resumePausedBefore(file: string, resume: (pids: number[]) => void): Promise<void> {
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch {
+    return;
+  }
+  try {
+    const pids = JSON.parse(text) as unknown;
+    if (Array.isArray(pids)) resume(pids.filter((pid): pid is number => Number.isInteger(pid) && pid > 1));
+  } catch (error) {
+    log.warn("memory", "what was paused not read", { error: (error as Error).message });
+  }
+  await rm(file, { force: true });
 }
 
 /// The processes the kernel kills for memory from now on, as it logs them (Linux's /dev/kmsg, read by `cat`: a read of

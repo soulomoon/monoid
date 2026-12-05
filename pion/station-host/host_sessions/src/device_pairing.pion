@@ -1,0 +1,378 @@
+import "base_codec"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+let DEVICE_PAIR_TTL : Int64 = 300000L
+let DEVICE_PAIR_LIMIT : Int = 64
+
+struct DevicePairDesk {
+  inbox : Channel[(String, host_mesh::MemberAsk)]
+  closing : AtomicInt
+  queued : AtomicInt
+  completed : Mutex[Map[String, ReadyDevicePair]]
+}
+
+struct ReadyDevicePair {
+  kind : String
+  workspace : String
+  identifier : String
+  address : String
+  model : String
+  protocols : ImmArray[String]
+  credentials : String
+  expires : Int64
+}
+
+struct DevicePair {
+  kind : String
+  id : String
+  workspace : String
+  identifier : String
+  address : String
+  mut model : String
+  protocols : Array[String]
+  mut adb : Option[host_devices::AndroidAdbPair]
+  mut remote : Option[host_devices::AndroidRemotePair]
+  adb_port : Option[Int]
+  pair_port : Option[Int]
+  adb_mode : String
+  mut prompt_stop : Option[host_runtime::CancelToken]
+  credentials : Array[(String,base_codec::Json)]
+  mut index : Int
+  mut token : String
+  mut device_pin : Bool
+  mut expires : Int64
+}
+
+struct DevicePairActor {
+  w : World
+  data : String
+  script : String
+  stop : host_runtime::CancelToken
+  mut worker : Option[proc::Child]
+  sessions : Map[String,DevicePair]
+  completed : Mutex[Map[String,ReadyDevicePair]]
+}
+
+fn pair_time() -> Int64 { clock_monotonic_us() / 1000L }
+
+fn DevicePairDesk::start(w : World, s : Scope, data : String, assets : String, stop : host_runtime::CancelToken) -> DevicePairDesk {
+  let inbox : Channel[(String,host_mesh::MemberAsk)] = Channel::new(16)
+  let completed : Mutex[Map[String,ReadyDevicePair]] = Mutex::new(Map::new())
+  let closing = AtomicInt::new(0)
+  let queued = AtomicInt::new(0)
+  spawn(s,fn() -> Unit {
+    let actor = DevicePairActor::{w,data,script:assets+"/airplay-worker.py",stop,worker:None,sessions:Map::new(),completed}
+    scope(w,fn(workers : Scope) -> Unit {
+      while closing.load() == 0 && !host_runtime::cancelled(stop) {
+        let wait = actor.expire_due()
+        let item = if wait < 0L { inbox.recv() } else { match inbox.recv_timeout(wait) { Ok(item) => item; Err(_) => None } }
+        match item {
+          Some((op,ask)) => {
+            let _ = queued.fetch_add(-1)
+            let response = if host_runtime::cancelled(stop) { said(503,"station stopping") } else { actor.route(workers,op,ask) }
+            ask.answer(response.status,"application/json",response.body)
+          }
+          None => ()
+        }
+      }
+      for id in actor.sessions.keys() { actor.sessions[id].close_links() }
+      actor.close_worker()
+    })
+    while inbox.try_recv() is Ok(Some((_,ask))) {
+      ask.answer(503,"application/json",base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str("station stopping"))])))
+    }
+  })
+  DevicePairDesk::{inbox,closing,queued,completed}
+}
+
+fn DevicePairActor::close_worker(self : DevicePairActor) -> Unit {
+  if self.worker is Some(child) {
+    proc::child_close_stdin(self.w,child)
+    let deadline = clock_monotonic_us() + 750000L
+    while clock_monotonic_us() < deadline {
+      if proc::child_try_wait(self.w,child) is Ok(Some(_)) { break }
+      // timer: let the external worker dismiss PIN dialogs before ending its process group.
+      sleep_ms(self.w,25)
+    }
+    let _ = proc::child_kill_tree(self.w,child)
+    let _ = proc::child_wait(self.w,child)
+    proc::child_close(self.w,child)
+    self.worker = None
+  }
+}
+
+struct DevicePairError { code : String; message : String }
+
+fn pair_error(code : String, message : String) -> DevicePairError {
+  DevicePairError::{code,message}
+}
+
+fn DevicePairActor::request(self : DevicePairActor, method : String, params : base_codec::Json) -> Result[base_codec::Json,DevicePairError] {
+  let worker = match self.worker {
+    Some(child) => child
+    None => {
+      let env = host_upkeep::airplay_environment(self.w,self.stop,self.data)
+      let python = match env.ready_python { Some(p) => p; None => return Err(pair_error("pyatv_missing","pyatv not installed; use the station's AirPlay installer")) }
+      let child = match proc::child_spawn(self.w,[python,"-u",self.script],proc::spawn_options()) {
+        Ok(child) => child
+        Err(e) => return Err(pair_error("worker_failed",e))
+      }
+      self.worker = Some(child)
+      child
+    }
+  }
+  match host_devices::airplay_request(self.w,self.stop,worker,method,params,12000) {
+    Ok(Ok(answer)) => Ok(answer)
+    Ok(Err(e)) => Err(pair_error(e.code,e.message))
+    Err(e) => {
+      self.close_worker()
+      for id in self.sessions.keys() { self.sessions[id].token = "" }
+      Err(pair_error("worker_failed",e))
+    }
+  }
+}
+
+fn string_array(items : Array[String]) -> base_codec::Json {
+  let fields : Array[base_codec::Json] = []
+  for value in items { fields.push(base_codec::json_str(value)) }
+  base_codec::json_arr(fields)
+}
+
+fn DevicePair::step(self : DevicePair) -> base_codec::Json {
+  let done = self.index >= self.protocols.length()
+  let paired : Array[String] = []
+  for item in self.credentials { paired.push(item.0) }
+  let fields = [
+    ("pairId",base_codec::json_str(self.id)),("done",base_codec::json_bool(done)),("pairedProtocols",string_array(paired)),
+  ]
+  if done {
+    fields.push(("protocols",string_array(self.protocols)))
+    if self.kind == "android_tv" && self.model != "" { fields.push(("model",base_codec::json_str(self.model))) }
+  }
+  else {
+    fields.push(("step",base_codec::json_int(self.index+1)))
+    fields.push(("total",base_codec::json_int(self.protocols.length())))
+    fields.push(("protocol",base_codec::json_str(self.protocols[self.index])))
+    fields.push(("deviceProvidesPin",base_codec::json_bool(self.device_pin)))
+    if let Some(remote) = self.remote { fields.push(("pairPort",base_codec::json_int(remote.port))) }
+    if let Some(adb) = self.adb {
+      fields.push(("adbMode",base_codec::json_str(adb.mode)))
+      fields.push(("adbPort",base_codec::json_int(adb.adb_port)))
+      if let Some(port) = adb.pair_port { fields.push(("pairPort",base_codec::json_int(port))) }
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+fn DevicePairActor::begin(self : DevicePairActor, s : Scope, pair : DevicePair) -> Result[Unit,DevicePairError] {
+  if pair.kind == "android_tv" {
+    let address = if pair.address == "" { pair.identifier } else { pair.address }
+    if pair.protocols[pair.index] == "atv_remote" {
+      match host_devices::android_remote_pair(self.w,self.stop,address,pair.pair_port) {
+        Ok(remote) => { pair.remote = Some(remote); pair.device_pin = true; return Ok(()) }
+        Err(e) => return Err(pair_error(e.code,e.message))
+      }
+    }
+    let adb = match host_devices::android_adb_pair(self.w,address,pair.adb_port,pair.pair_port,pair.adb_mode) {
+      Ok(step) => step
+      Err(e) => return Err(pair_error(e.code,e.message))
+    }
+    pair.adb = Some(adb)
+    pair.device_pin = adb.mode == "tls_wireless"
+    if !pair.device_pin {
+      let stop = host_runtime::CancelToken::new()
+      pair.prompt_stop = Some(stop)
+      let w = self.w
+      let data = self.data
+      spawn(s,fn() -> Unit { adb.prompt(w,stop,data) })
+    }
+    return Ok(())
+  }
+  let fields = [("identifier",base_codec::json_str(pair.identifier)),("protocol",base_codec::json_str(pair.protocols[pair.index]))]
+  if pair.address != "" { fields.push(("address",base_codec::json_str(pair.address))) }
+  let result = self.request("pair_start",base_codec::json_obj(fields))?
+  let token = field(result,"pairToken")
+  if token == "" { return Err(pair_error("pair_failed","AirPlay worker did not return a pairing token")) }
+  pair.token = token
+  pair.device_pin = base_codec::json_get(result,"deviceProvidesPin") is Some(Bool(true))
+  Ok(())
+}
+
+fn DevicePairActor::complete(self : DevicePairActor, pair : DevicePair) -> Unit {
+  let paired : Array[String] = []
+  for item in pair.credentials { paired.push(item.0) }
+  self.completed.lock().set(pair.id, ReadyDevicePair::{
+    kind:pair.kind,workspace:pair.workspace,identifier:pair.identifier,address:pair.address,model:pair.model,protocols:paired.to_imm(),
+    credentials:base_codec::json_stringify(base_codec::json_obj(pair.credentials)),expires:pair.expires,
+  })
+  self.completed.unlock()
+}
+
+fn DevicePairActor::start(self : DevicePairActor, s : Scope, workspace : String, body : base_codec::Json) -> Result[base_codec::Json,DevicePairError] {
+  let identifier = field(body,"identifier").trim()
+  if identifier == "" { return Err(pair_error("invalid_params","identifier is required")) }
+  if self.sessions.length() >= DEVICE_PAIR_LIMIT { return Err(pair_error("busy","too many active device pairing sessions")) }
+  let kind = if field(body,"kind").trim() == "android_tv" { "android_tv" } else { "airplay" }
+  let protocols : Array[String] = []
+  if base_codec::json_get(body,"protocols") is Some(Arr(items)) {
+    for item in items {
+      if let Str(protocol) = item {
+        let valid = if kind == "android_tv" { station_devices::is_android_tv_protocol(protocol) } else { station_devices::is_airplay_protocol(protocol) }
+        if valid && !protocols.contains(protocol) { protocols.push(protocol) }
+      }
+    }
+  }
+  let random = match station_sys::random_hex(12) { Ok(id) => id; Err(e) => return Err(pair_error("internal_error",e)) }
+  let id = if kind == "android_tv" { "atv_"+random } else { random }
+  let pair = DevicePair::{kind,id,workspace,identifier,address:field(body,"address").trim(),model:field(body,"model").trim(),
+    protocols,credentials:[],index:0,token:"",device_pin:false,expires:0L,adb:None,remote:None,
+    adb_port:station_common::json_int_field(body,"adbPort"),pair_port:station_common::json_int_field(body,"pairPort"),
+    adb_mode:field(body,"adbMode"),prompt_stop:None}
+  if protocols.length() > 0 { self.begin(s,pair)? }
+  pair.expires = pair_time() + DEVICE_PAIR_TTL
+  self.sessions.set(id,pair)
+  if protocols.length() == 0 { self.complete(pair) }
+  Ok(pair.step())
+}
+
+fn DevicePairActor::finish(self : DevicePairActor, s : Scope, workspace : String, body : base_codec::Json) -> Result[base_codec::Json,DevicePairError] {
+  let id = field(body,"pairId").trim()
+  let pair = match self.sessions.get(id) {
+    Some(pair) if pair.workspace == workspace => pair
+    _ => return Err(pair_error("invalid_pair_id","pairing session not found or expired"))
+  }
+  if pair.index >= pair.protocols.length() {
+    let kept = self.completed.lock().contains(id)
+    self.completed.unlock()
+    return if kept { Ok(pair.step()) } else { Err(pair_error("invalid_pair_id","pairing session not found or expired")) }
+  }
+  pair.expires = pair_time() + DEVICE_PAIR_TTL
+  let skip = base_codec::json_get(body,"skip") is Some(Bool(true))
+  if !skip && pair.kind == "android_tv" && pair.adb.is_none() && pair.remote.is_none() { self.begin(s,pair)? }
+  if skip { self.cancel_token(pair) }
+  else if let Some(remote) = pair.remote {
+    let result = remote.finish(self.w,self.stop,field(body,"pin"))
+    if remote.closed { pair.remote = None }
+    match result {
+      Ok(paired) => {
+        pair.credentials.push(("atv_remote",paired.credentials))
+        if pair.model == "" { pair.model = paired.model }
+      }
+      Err(e) => return Err(pair_error(e.code,e.message))
+    }
+  }
+  else if let Some(adb) = pair.adb {
+    let pin = field(body,"pin")
+    let pair_port = station_common::json_int_field(body,"pairPort")
+    let adb_port = station_common::json_int_field(body,"adbPort")
+    match adb.finish(self.w,self.stop,self.data,pin,pair_port,adb_port) {
+      Ok(result) => {
+        pair.credentials.push(("adb",result.credentials))
+        if pair.model == "" { pair.model = result.model }
+        pair.stop_prompt()
+      }
+      Err(e) => return Err(pair_error(e.code,e.message))
+    }
+  } else {
+    if pair.token == "" { self.begin(s,pair)? }
+    let fields = [("pairToken",base_codec::json_str(pair.token))]
+    pair.token = ""
+    if base_codec::json_get(body,"pin") is Some(Str(pin)) { fields.push(("pin",base_codec::json_str(pin))) }
+    let result = self.request("pair_finish",base_codec::json_obj(fields))?
+    let credentials = field(result,"credentials")
+    if credentials == "" { return Err(pair_error("pair_failed","pairing produced no credentials")) }
+    pair.credentials.push((pair.protocols[pair.index],base_codec::json_str(credentials)))
+  }
+  pair.adb = None
+  pair.index += 1
+  if pair.index < pair.protocols.length() { self.begin(s,pair)? }
+  pair.expires = pair_time() + DEVICE_PAIR_TTL
+  if pair.index >= pair.protocols.length() { self.complete(pair) }
+  Ok(pair.step())
+}
+
+fn DevicePair::stop_prompt(self : DevicePair) -> Unit {
+  if let Some(token) = self.prompt_stop { host_runtime::cancel(token) }
+  self.prompt_stop = None
+}
+
+fn DevicePair::close_links(self : DevicePair) -> Unit {
+  self.stop_prompt()
+  if let Some(remote) = self.remote { remote.close() }
+  self.remote = None
+}
+
+fn DevicePairActor::cancel_token(self : DevicePairActor, pair : DevicePair) -> Unit {
+  pair.close_links()
+  if pair.token == "" { return }
+  let token = pair.token
+  pair.token = ""
+  let _ = self.request("pair_cancel",base_codec::json_obj([("pairToken",base_codec::json_str(token))]))
+}
+
+fn DevicePairActor::forget(self : DevicePairActor, pair : DevicePair) -> Unit {
+  let _ = self.sessions.remove(pair.id)
+  let _ = self.completed.lock().remove(pair.id)
+  self.completed.unlock()
+  self.cancel_token(pair)
+}
+
+fn DevicePairDesk::submit(self : DevicePairDesk, op : String, ask : host_mesh::MemberAsk) -> Bool {
+  if self.closing.load() != 0 { return false }
+  if self.queued.fetch_add(1) < 16 && self.inbox.send((op,ask)) { return true }
+  let _ = self.queued.fetch_add(-1)
+  false
+}
+
+fn DevicePairDesk::close(self : DevicePairDesk) -> Unit {
+  self.closing.store(1)
+  self.inbox.close()
+}
+
+fn DevicePairActor::expire_due(self : DevicePairActor) -> Int64 {
+  let now = pair_time()
+  let mut next = -1L
+  for id in self.sessions.keys() {
+    let pair = self.sessions[id]
+    let consumed = if pair.index < pair.protocols.length() { false } else {
+      let kept = self.completed.lock().contains(id)
+      self.completed.unlock()
+      !kept
+    }
+    if pair.expires <= now || consumed { self.forget(pair) }
+    else if next < 0L || pair.expires < next { next = pair.expires }
+  }
+  if next < 0L {
+    self.close_worker()
+    -1L
+  } else { next - now }
+}
+
+fn DevicePairActor::route(self : DevicePairActor, s : Scope, op : String, ask : host_mesh::MemberAsk) -> host_http::Reply {
+  let ws = ask.viewer.workspace
+  let body = ask.json()
+  let result = match op {
+    "start" => self.start(s,ws,body)
+    "finish" => self.finish(s,ws,body)
+    _ => {
+      match self.sessions.get(field(body,"pairId").trim()) {
+        Some(pair) if pair.workspace == ws => self.forget(pair)
+        _ => ()
+      }
+      Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+    }
+  }
+  match result {
+    Ok(step) => reply(200,base_codec::json_stringify(step))
+    Err(e) if e.code == "busy" => said(503,e.message)
+    Err(e) => device_admin_error(e.code,e.message)
+  }
+}

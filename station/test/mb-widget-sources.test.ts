@@ -1,16 +1,16 @@
-// The MoonBit builder of the widgets' sources (station/mb, src/widgets) prepares an old thread's messages as
+// The reader's builder of the widgets' sources (stillfail-pion) prepares an old thread's messages as
 // `widgetSourcesStep` does: the same messages, batch by batch, give the same answers and the same tables.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { WidgetSourcesBuilder } from "../src/read/widget-sources-builder.ts";
 import { installWidgetSources, widgetSourcesReady, widgetSourcesStep } from "./reference/backfill/widget-sources.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose messages are from before the widgets' index: a long thread (600 messages, some with
 /// files, some with malformed attachments, some letters, and entries that are not messages) and a short one.
@@ -46,8 +46,8 @@ function tables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder prepares an old thread's widget sources batch by batch as widgetSourcesStep does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder prepares an old thread's widget sources batch by batch as widgetSourcesStep does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "widget-sources", "--db", mb.path]);
   try {

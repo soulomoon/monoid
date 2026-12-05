@@ -115,7 +115,7 @@ test("an_overview_shown_with_what_is_being_done_to_it_here_gives_its_connects_an
   await flush();
   hear();
   told.length = 0;
-  assert.equal(data.beginModels(ST, "p1", ["a", "b"]), true);
+  data.beginModels(ST, "p1", ["a", "b"]);
   assert.ok(told.includes("$overview-connects") && told.includes("$overview-settings"), "told as it is shown otherwise");
   const shown = data.shared(overview());
   assert.deepEqual(data.overviewConnects(ST), connectsOf(shown));

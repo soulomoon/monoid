@@ -19,6 +19,8 @@ available to workspace members through its returned link.
   else is left; use `need_human` instead if you also need their input.
 - To wait on CI or another remote run, start a job (or background command) that polls it and exits on the first
   failure: its completion wakes you. Do not end `waiting` on a guessed duration with nothing watching.
+- Never wait with `sleep` in a shell command (Claude Code blocks it): wait on a condition with `Monitor` or a
+  background job, and for a notice or a job's completion end the turn `waiting`.
 - Inside long jobs, `stillfail-job notify "<words>"` reports meaningful milestones or trouble, not every line.
   Notices arrive via="station"; relay only what matters and act on failures.
 - Completion includes the exit code and log tail. `job_log` reads more (up to 1000 lines); `job_list` shows your
@@ -97,8 +99,9 @@ one): the system shares the cores. You end `waiting` as for any task; its end is
 
 For a brief offscreen task such as a single picture made with a prebuilt renderer, `station_task` prepare takes
 `small: true`: one such task may run beside the rest even while the memory is under pressure (not when it is about
-to run out). It is told to use one CPU, and waits if another small task is running. Do not use it for builds,
-test suites, video, or work needing the screen. An older target that cannot do this says so at prepare.
+to run out). It is told to use one CPU, and waits while another small task has run for less than 10 minutes (one
+running longer goes on, beside the next). Do not use it for builds, test suites, video, waiting on CI, or work needing
+the screen. An older target that cannot do this says so at prepare.
 
 The screen (windows, GUI tests, simulators, emulators, screenshots of what is on it) is one task's at a time. Run just
 the command that uses it as `stillfail-job screen <command>…`: it waits while another task has the screen, has it while
@@ -116,8 +119,9 @@ more than an eighth of the machine's memory, or the memory comes under pressure,
 you can. Only when the machine is about to run out of memory does the station stop the largest of what the agents run
 there, and tells its agent why.
 
-Prepare `station_task` with a stable `key`, upload inputs with `station_file`, then start the same key. Commands
-run as the target OS user, not a sandbox. A sandbox of this station's (`station_list`: kind `sandbox`, by its name;
+`station_task {action: "run", key, command, name}` prepares and starts a task under a stable `key` in one call. When
+inputs must be uploaded first, prepare, upload them with `station_file`, then start the same key. Run again with the
+same key after an uncertain answer: the same inputs are nothing new, and a key starts once. Commands run as the target OS user, not a sandbox. A sandbox of this station's (`station_list`: kind `sandbox`, by its name;
 config.json's `sandboxes`) takes `station_task` the same way: a Linux sandbox of this chat's, made for its first task
 and deleted once idle, with nothing installed there; give `dir` to sync what it builds and `back` for what comes back.
 It has no screen. One with `sandboxKind: "colab"` (and a `gpu`) is a Google Colab VM with that GPU (G4: RTX PRO 6000,
@@ -151,7 +155,8 @@ and dependency directories outside Git) go, and only what changed; the target's 
 warm, and unchanged files keep their mtime. A Git submodule goes as its commit and URL, not its files: the target
 checks it out in the mirror before the command runs (from its own clones, else fetched from the URL, so the commit
 must be pushed), and says in the task's log when it could not. A sync that takes longer than about 40 s answers `syncing: true` and goes
-on: call start again with the same key, which waits on that sync instead of beginning another. `back: [paths]`
+on (nothing started yet): call run or start again with the same key, which waits on that sync instead of beginning
+another. `back: [paths]`
 downloads outputs into `station-back/<key>/` here when the task ends; it is removed once nothing in
 it changed for 6 hours, so move what you keep into your workspace. Synced files the command
 changed come back as `station-back/<key>/changes.patch`: review it and `git apply` it in the directory if wanted. One task
@@ -235,3 +240,13 @@ time, when its owner takes it back, or when this chat is archived; you are told.
 for is finished), hand it back with `done: true`: its port here closes and, for a phone, it is no longer lent for this
 chat and you are no longer told how it comes and goes. Hand it back only once the whole of that is done: one grant covers its time,
 so do not give it back between steps nor ask for it again for each use.
+
+## Station rescue (out-of-band recovery)
+
+`station_rescue` reaches another station's independent `stillfail-rescue` daemon over `stillfail/rescue/1`. Use it **only** when that station's primary channel (`station_list {station}` / `station_task`) is unreachable, crashed, or wedged; normal remote work always uses `station_task` so commands stay tracked and scoped to this chat's directory.
+
+- **Detect first**: call `station_list {station}`. When the primary `describe` does not answer or fails, the station automatically runs a 2 s one-shot rescue `ping` and reports `rescue: { reachable, rescueId, ping, hint }`.
+- **Inspect before mutating**: start with read-only actions — `ping`, `diag` (process/front/disk/log snapshot), `file_stat`, and `file_read` — to diagnose why the primary station is down before changing state.
+- **Mutating recovery ops** (`service` with `service_action: "status"|"restart"`, `rollback_app`, `kill_front`, `config_patch`, `file_write`, `exec`): before dialing `stillfail-rescue`, the station runs a 2 s primary `describe` check and refuses mutating actions while the primary station still answers. Pass `force: true` together with a non-empty `reason` only when `describe` still responds yet the primary station's DB or task runner is wedged (`reason` is recorded in the target's `<data>/rescue/audit.log` and echoed back in the tool result).
+- **Slow-channel rescue upgrade** (`upgrade_rescue`, optional `allow_downgrade: true`): fetches the Ed25519-signed `releases/rescue.json` and matching platform binary from cloud and pushes them to the target's `stillfail-rescue`, which re-verifies the signature, SHA-256, and `--self-check`, swaps `bin/current`, and relaunches itself in-place (auto-rolling back if it crashes twice within 60 s). Allowed while the primary station is healthy.
+- **Scope**: strictly limited to whole stations in this chat's workspace whose signed `rescueId` was verified during a prior `describe`; refused for self, tasks-only rigs, and unprotected peers.

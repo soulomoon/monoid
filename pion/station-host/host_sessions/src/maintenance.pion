@@ -1,0 +1,257 @@
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "base_codec"
+import "station_jobs"
+import "station_sys"
+
+// Orthogonal lock state per room/chat:
+// - `counts`: positive = shared commands outliving HTTP handler; -1 = exclusive maintenance / in-flight handover.
+// - `stopped`: true = chat arrived stopped waiting for its account (cleared ONLY by ReleaseStopped).
+// A chat is held (never scheduled by deliver_pending / waiting timers) while EITHER lock is active.
+struct RoomUses {
+  counts : Mutex[Map[String,Int]]
+  stopped : Mutex[Map[String,Bool]]
+}
+
+fn RoomUses::new() -> RoomUses {
+  RoomUses::{counts:Mutex::new(Map::new()),stopped:Mutex::new(Map::new())}
+}
+
+fn RoomUses::start(self : RoomUses,key : String,exclusive : Bool) -> Bool {
+  let counts = self.counts.lock()
+  let n = counts.get(key).unwrap_or(0)
+  let ok = if exclusive { n == 0 } else { n >= 0 }
+  if ok { counts.set(key,if exclusive { -1 } else { n+1 }) }
+  self.counts.unlock()
+  ok
+}
+
+fn RoomUses::start_stopped(self : RoomUses,key : String) -> Bool {
+  let stopped = self.stopped.lock()
+  stopped.set(key,true)
+  self.stopped.unlock()
+  true
+}
+
+fn RoomUses::end(self : RoomUses,key : String) -> Unit {
+  let counts = self.counts.lock()
+  let n = counts.get(key).unwrap_or(0)
+  if n > 1 { counts.set(key,n-1) } else { let _ = counts.remove(key) }
+  self.counts.unlock()
+}
+
+fn RoomUses::end_stopped(self : RoomUses,key : String) -> Unit {
+  let stopped = self.stopped.lock()
+  let _ = stopped.remove(key)
+  self.stopped.unlock()
+}
+
+fn RoomUses::held(self : RoomUses,key : String) -> Bool {
+  let counts = self.counts.lock()
+  let excl = counts.get(key) == Some(-1)
+  self.counts.unlock()
+  if excl { return true }
+  let stopped = self.stopped.lock()
+  let is_stopped = stopped.contains(key)
+  self.stopped.unlock()
+  is_stopped
+}
+
+fn RoomUses::held_path(self : RoomUses, path : String) -> Bool {
+  if path == "" { return false }
+  let counts = self.counts.lock()
+  let mut hit = false
+  for k in counts.keys() {
+    if counts.get(k) == Some(-1) && k.starts_with("/") && same_room(path, k) {
+      hit = true
+      break
+    }
+  }
+  self.counts.unlock()
+  hit
+}
+
+fn lease_orphan_path(jobs : station_jobs::JobManager, owner : TurnOwner, room_path : String) -> Bool {
+  if room_path == "" { return false }
+  let real_room = station_sys::realpath(room_path).unwrap_or(room_path)
+  for j in jobs.list() {
+    if !same_room(j.cwd, real_room) { continue }
+    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() {
+      return false
+    }
+  }
+  owner.rooms.start(real_room, true)
+}
+
+pub fn orphan_room_lease(box : host_runtime::Mailbox[Request]) -> (String, () -> Result[Unit, String]) -> Result[Bool, String] {
+  fn(room_path : String, work : () -> Result[Unit, String]) -> Result[Bool, String] {
+    let real_room = station_sys::realpath(room_path).unwrap_or(room_path)
+    let reply : Channel[Bool] = Channel::new(1)
+    if !box.send(Request::LeasePath(real_room, reply)) { return Err("station stopping") }
+    wake()
+    if reply.recv() != Some(true) { return Ok(false) }
+    let res = match work() {
+      Ok(_) => Ok(true)
+      Err(e) => Err(e)
+    }
+    let _ = box.send(Request::Release(real_room))
+    wake()
+    res
+  }
+}
+
+fn same_room(path : String,ws : String) -> Bool {
+  if path == "" { return false }
+  let real = station_sys::realpath(path).unwrap_or(path)
+  real == ws || real.starts_with(ws + "/") || ws.starts_with(real + "/")
+}
+
+fn lease_room(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,at : Int64,archived : Bool) -> Bool {
+  if owner.active.contains(key) || owner.warm.contains(key) { return false }
+  let check = if archived { "archived_at=?2" } else { "last_active_at=?2 AND archived_at IS NULL" }
+  let args = [base_codec::json_str(key),base_codec::json_int64(at)]
+  let row = match db.first("SELECT workspace FROM sessions WHERE key=?1 AND COALESCE(running,0)=0 AND " + check,args) { Ok(Some(r)) => r; _ => return false }
+  let ws = match station_sys::realpath(text_column(row,"workspace")) { Some(s) => s; None => return false }
+  for j in jobs.list() {
+    if j.session != key && !same_room(j.cwd,ws) { continue }
+    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() { return false }
+  }
+  owner.rooms.start(key,true)
+}
+
+// A chat held while it is handed over (sessions/hub.ts `holdChat`): not in a turn, its warm runner ended, then leased as
+// an idle room is, so no turn starts until it is let go.
+fn hold_for_move(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String) -> Bool {
+  if owner.active.contains(key) { return false }
+  detach_warm_for_retry(owner,key)
+  let at = match db.first("SELECT last_active_at FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => match sql_db::row_val(r,"last_active_at") { Num(d,_) => d.to_int64(); _ => return false }; _ => return false }
+  lease_room(db,jobs,owner,key,at,false)
+}
+
+// A chat held because it arrived stopped: orthogonal to maintenance/handover (`counts = -1`) and idempotent.
+fn hold_for_stopped(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String) -> Bool {
+  if owner.rooms.held(key) {
+    // Already stopped: idempotent. Already held for maintenance/handover: still mark stopped orthogonally.
+    if owner.active.contains(key) { return false }
+    return owner.rooms.start_stopped(key)
+  }
+  if owner.active.contains(key) { return false }
+  detach_warm_for_retry(owner,key)
+  let row = match db.first("SELECT workspace FROM sessions WHERE key=?1 AND COALESCE(running,0)=0 AND archived_at IS NULL",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return false }
+  let ws = match station_sys::realpath(text_column(row,"workspace")) { Some(s) => s; None => return false }
+  for j in jobs.list() {
+    if j.session != key && !same_room(j.cwd,ws) { continue }
+    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() { return false }
+  }
+  owner.rooms.start_stopped(key)
+}
+
+fn handle_hold_stopped(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,ch : Channel[Bool]) -> Unit {
+  let held = hold_for_stopped(db,jobs,owner,key)
+  if held { cancel_waiting(owner,key) }
+  let _ = ch.send(held)
+}
+
+fn handle_release(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,owner : TurnOwner,key : String,serving : Bool) -> Unit {
+  owner.rooms.end(key)
+  if !owner.rooms.held(key) {
+    match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+    if serving { fire_due_waiting(w,s,engine,db,owner,clock_monotonic_us()/1000L) }
+  }
+}
+
+fn handle_release_stopped(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,owner : TurnOwner,key : String,serving : Bool) -> Unit {
+  owner.rooms.end_stopped(key)
+  if !owner.rooms.held(key) {
+    match deliver_pending(w,s,engine,db,owner) { Err(e) => io_eprintln(w,e); _ => () }
+    if serving { fire_due_waiting(w,s,engine,db,owner,clock_monotonic_us()/1000L) }
+  }
+}
+
+// Install stopped holds synchronously at actor startup BEFORE Serving / deliver_pending can schedule any waiting chat.
+fn restore_arrived_holds(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,data : String,warn : (String) -> Unit) -> Unit {
+  for kv in host_upkeep::arrived_stopped(data) {
+    let key = kv.0
+    if hold_for_stopped(db,jobs,owner,key) {
+      cancel_waiting(owner,key)
+    } else {
+      match db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND s.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key)",[base_codec::json_str(key)]) {
+        Ok(Some(_)) => {
+          if owner.rooms.start_stopped(key) { cancel_waiting(owner,key) } else { warn("move: could not hold arrived-stopped chat " + key + " at startup") }
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+fn exclusive_paths(db : sql_db::Db,key : String) -> Bool {
+  let ws = match db.first("SELECT workspace FROM sessions WHERE key=?",[base_codec::json_str(key)]) {
+    Ok(Some(row)) => match station_sys::realpath(text_column(row,"workspace")) { Some(p) => p; None => return false }
+    _ => return false
+  }
+  // Other sessions may share this room through an explicit cwd or a symlink.
+  let mut after = ""
+  while true {
+    let rows = match db.all("SELECT key,workspace,cwd FROM sessions WHERE key>?1 AND key<>?2 ORDER BY key LIMIT 256",[base_codec::json_str(after),base_codec::json_str(key)]) { Ok(rs) => rs; _ => return false }
+    for r in rows {
+      if same_room(text_column(r,"workspace"),ws) || same_room(text_column(r,"cwd"),ws) { return false }
+      after = text_column(r,"key")
+    }
+    if rows.length() < 256 { break }
+  }
+  true
+}
+
+fn with_room(data : String,box : host_runtime::Mailbox[Request],rooms : RoomUses,key : String,at : Int64,archived : Bool,work : () -> Result[Unit,String]) -> Result[Bool,String] {
+  let reply : Channel[Bool] = Channel::new(1)
+  if !box.send(Request::Lease(key,at,archived,reply)) { return Err("station stopping") }
+  wake()
+  if reply.recv() != Some(true) { return Ok(false) }
+  let result = match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(db) => {
+      let only = exclusive_paths(db,key)
+      db.close()
+      if only { match work() { Ok(_) => Ok(true); Err(e) => Err(e) } } else { Ok(false) }
+    }
+    Err(e) => Err(e.message)
+  }
+  rooms.end(key)
+  if box.send(Request::Serving) { wake() }
+  result
+}
+
+pub fn session_maintenance_for_box(w : World, data : String, box : host_runtime::Mailbox[Request]) -> host_upkeep::SessionMaintenance {
+  let with_lease = fn(key : String, at : Int64, archived : Bool, work : () -> Result[Unit, String]) -> Result[Bool, String] {
+    let reply : Channel[Bool] = Channel::new(1)
+    if !box.send(Request::Lease(key, at, archived, reply)) { return Err("station stopping") }
+    wake()
+    if reply.recv() != Some(true) { return Ok(false) }
+    let result = match sql_db::Db::attach(data + "/stillfail.db") {
+      Ok(db) => {
+        let only = exclusive_paths(db, key)
+        db.close()
+        if only { match work() { Ok(_) => Ok(true); Err(e) => Err(e) } } else { Ok(false) }
+      }
+      Err(e) => Err(e.message)
+    }
+    let _ = box.send(Request::Release(key))
+    wake()
+    result
+  }
+  host_upkeep::SessionMaintenance::{
+    with_idle: fn(k : String, at : Int64, action : () -> Result[Unit, String]) -> Result[Bool, String] { with_lease(k, at, false, action) },
+    with_archived: fn(k : String, at : Int64, action : () -> Result[Unit, String]) -> Result[Bool, String] { with_lease(k, at, true, action) },
+    pack_history: fn(k : String, _t : host_runtime::CancelToken) -> Result[Unit, String] { pack_session_history(w, data, k) },
+  }
+}
+
+fn patrol_rooms(w : World,data : String,box : host_runtime::Mailbox[Request],rooms : RoomUses,limits : host_upkeep::WorkspaceWatch,stop : host_runtime::CancelToken) -> Unit {
+  let owner = host_upkeep::SessionMaintenance::{
+    with_idle:fn(k : String,at : Int64,action : () -> Result[Unit,String]) -> Result[Bool,String] { with_room(data,box,rooms,k,at,false,action) },
+    with_archived:fn(k : String,at : Int64,action : () -> Result[Unit,String]) -> Result[Bool,String] { with_room(data,box,rooms,k,at,true,action) },
+    pack_history:fn(k : String,_t : host_runtime::CancelToken) -> Result[Unit,String] { pack_session_history(w,data,k) }
+  }
+  match host_upkeep::patrol_sessions(w,stop,data,owner,0L,fn(db : sql_db::Db,now : Int64) -> Result[Unit,String] { measure_working(w,db,box,limits,now,stop) }) { Err(e) => io_eprintln(w,e); _ => () }
+}

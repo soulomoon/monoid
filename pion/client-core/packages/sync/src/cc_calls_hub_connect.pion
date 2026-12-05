@@ -1,0 +1,242 @@
+import "base_codec"
+import "effect"
+import "i18n"
+import "present"
+import "protocol"
+
+struct HubConnectFault {
+  error : protocol::CoreError
+  refused : Bool
+}
+
+struct HubConnectIo {
+  hub : (String, Array[(String, base_codec::Json)], (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit
+  station : (String, String, base_codec::Json, (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit
+  lang : String
+}
+
+fn is_hub_connect_call(name : String) -> Bool {
+  match name {
+    "connect.hubUpsert" | "connect.hubDelete" | "connect.hubVerify" | "connect.hubReconnect"
+    | "connect.hubAdmin" | "connect.hubMoveIn" | "connect.hubMoveOut" | "connect.hubResume" => true
+    _ => false
+  }
+}
+
+fn hub_slack_workspace(name : String, params : base_codec::Json) -> String {
+  if name != "slack.installed" { return "" }
+  let parts = j_str(params, "state").split("~")
+  if parts.length() != 3 || parts[1] == "" || parts[2] == "" { return "" }
+  let address = parts[0].split("/")
+  if address.length() == 2 && address[1] == "hub" { address[0] } else { "" }
+}
+
+fn hub_connect_id(id : String) -> Bool {
+  if id == "" || id.length() > 128 { return false }
+  for n in 0..<id.length() {
+    let c = id.code_unit_at(n)
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) { return false }
+  }
+  true
+}
+
+fn hub_admin_action(kind : String, action : String) -> Bool {
+  if kind == "slack" {
+    return match action {
+      "createAppUrl" | "groups" | "overview" | "addConfigToken" | "deleteConfigToken" | "verifySlackTokens"
+      | "createApp" | "deleteApp" | "appSettings" | "exportManifest" | "editManifest"
+      | "updateManifest" | "setIcon" | "upgradeApp" => true
+      _ => false
+    }
+  }
+  if kind != "feishu" && kind != "lark" { return false }
+  match action {
+    "register.start" | "register.status" | "register.list" | "register.cancel" | "register.complete" | "verify" => true
+    _ => false
+  }
+}
+
+fn hub_connect_fault(lang : String, code : String) -> HubConnectFault {
+  let message = match code {
+    "hub_connectors_unavailable" => i18n::tr(lang, "core-logic.hubConnect.unavailable")
+    "hub_migration_pending" => i18n::tr(lang, "core-logic.hubConnect.pending")
+    "hub_connector_changed" => i18n::tr(lang, "core-logic.hubConnect.changed")
+    "hub_resume_old_station" => i18n::tr(lang, "core-logic.hubConnect.resumeOld")
+    "hub_connector_stopping" => i18n::tr(lang, "core-logic.hubConnect.stopping")
+    _ => i18n::tr(lang, "core-logic.hubConnect.invalid")
+  }
+  HubConnectFault::{ error: protocol::CoreError::{ code: code, message: message }, refused: false }
+}
+
+fn ClientCore::call_hub_connect(self : ClientCore, id : Int64, name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let oauth_ws = hub_slack_workspace(name, params)
+  let ws = if oauth_ws != "" { oauth_ws } else { j_str(params, "workspace") }
+  let lang = self.lang
+  let unavailable = hub_connect_fault(lang, "hub_connectors_unavailable").error
+  let invalid = hub_connect_fault(lang, "invalid_params").error
+  if oauth_ws != "" && j_opt_str(params, "workspace").unwrap_or(oauth_ws) != oauth_ws {
+    return Some(protocol::CoreEvent::Err(id, invalid))
+  }
+  let pool = self.hub_connects.pool
+  if !self.hub_can_manage(ws) || (name != "connect.hubResume" && pool.is_none()) {
+    return Some(protocol::CoreEvent::Err(id, unavailable))
+  }
+  let st = j_str(params, "station")
+  let cid = j_str(params, "id")
+  let revision = j_int64(params, "revision")
+  let moving = name == "connect.hubMoveIn" || name == "connect.hubMoveOut" || name == "connect.hubResume"
+  if moving && (!st.starts_with(ws + "/") || !self.can_read_station(st) || cid == "") {
+    return Some(protocol::CoreEvent::Err(id, invalid))
+  }
+  let target = (if name == "connect.hubMoveOut" { ws + "/hub" } else { st }) + "/" + cid
+  if moving && self.hub_connects.moving.get(target).is_some() {
+    return Some(protocol::CoreEvent::Err(id, hub_connect_fault(lang, "hub_migration_pending").error))
+  }
+  let epoch = self.account_epoch
+  let gen = self.auth.workspace_auth_gen(ws)
+  let may = fn() -> Bool {
+    self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.hub_can_manage(ws)
+  }
+  let io = HubConnectIo::{
+    lang,
+    hub: fn(kind, fields, k) {
+      let pool = match pool {
+        Some(p) => p
+        None => { k(Err(HubConnectFault::{ error: unavailable, refused: false })); return }
+      }
+      pool.connector_request_k(ws, kind, fields, may, fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(j) if may() => {
+            if j_str(j, "type") == "error" {
+              let e = protocol::CoreError::{ code: j_str(j, "code"), message: j_opt_str(j, "error").unwrap_or(unavailable.message) }
+              k(Err(HubConnectFault::{ error: e, refused: true }))
+            } else {
+              k(Ok(j))
+            }
+          }
+          _ => k(Err(HubConnectFault::{ error: unavailable, refused: false }))
+        }
+      })
+    },
+    station: fn(connect_id, phase, body, k) {
+      let path = "/connects/" + present::encode_uri_component(connect_id) + "/hub/" + phase
+      let refused = fn(e : protocol::CoreError) { k(Err(HubConnectFault::{ error: e, refused: false })) }
+      if !may() || !self.station_send_k(st, "POST", path, body, "hub-connect-move", fn(got : StationGot) -> Unit {
+        match got {
+          StationGot::Answered(status, value) if status >= 200 && status < 300 => k(Ok(value))
+          StationGot::Answered(409, value) if name == "connect.hubResume" && j_str(value, "error") == "Prepare this connector move again" =>
+          refused(hub_connect_fault(lang, "hub_resume_old_station").error)
+          StationGot::Answered(status, value) => refused(station_http_error(lang, status, base_codec::json_stringify(value).to_bytes()))
+          StationGot::NotAnswered(_) => refused(unavailable)
+        }
+      }, on_drop=fn() { refused(unavailable) }, may=may) {
+        refused(unavailable)
+      }
+    },
+  }
+  let report = fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    if moving && self.account_epoch == epoch {
+      self.hub_connects.moving.remove(target)
+      match self.station_events(st) { Some(events) => events.read_overview_again(); None => () }
+    }
+    match pool {
+      Some(p) if may() => self.hub_connector_changed(ws, p.connectors_available(ws))
+      _ => ()
+    }
+    match r {
+      Ok(value) if may() => self.reply_later(protocol::CoreEvent::Ok(id, value, None))
+      Err(e) if may() => self.reply_later(protocol::CoreEvent::Err(id, e.error))
+      _ => self.reply_later(protocol::CoreEvent::Err(id, unavailable))
+    }
+  }
+  let admin = fn(kind : String, action : String, body : base_codec::Json, connect_id : String) -> Unit {
+    let fields = [
+      ("kind", base_codec::json_str(kind)), ("action", base_codec::json_str(action)), ("params", body),
+    ]
+    if connect_id != "" { fields.push(("connectId", base_codec::json_str(connect_id))) }
+    (io.hub)("connect.admin", fields, fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+      report(hub_result_map(r, fn(j) {
+        let result = hub_field(j, "result")
+        if action == "register.start" || action == "register.status" {
+          let uri = j_str(result, "url")
+          if uri != "" { return j_set_field(result, "qr", present::qr_code(uri).unwrap_or(base_codec::Json::Null)) }
+        }
+        result
+      }))
+    })
+  }
+  match name {
+    "slack.installed" if oauth_ws != "" && j_str(params, "code") != "" =>
+    admin("slack", "installApp", base_codec::json_obj([("state", hub_field(params, "state")), ("code", hub_field(params, "code"))]), "")
+    "connect.hubAdmin" => {
+      let kind = j_str(params, "kind")
+      let action = j_str(params, "action")
+      if !hub_admin_action(kind, action) || (cid != "" && !hub_connect_id(cid)) { return Some(protocol::CoreEvent::Err(id, invalid)) }
+      admin(kind, action, hub_field(params, "params"), cid)
+    }
+    "connect.hubUpsert" if present::cj_is_obj(hub_field(params, "config")) && (cid == "" || hub_connect_id(cid) && revision > 0L) => {
+      let connect_id = if cid != "" { cid } else { generate_ulid(self.rt.now(), self.vault_random(16)) }
+      let mut config = hub_field(params, "config")
+      if cid != "" && present::cj_is_obj(hub_field(config, "settings")) {
+        let snapshot = match self.hub_connector_snapshot(ws) {
+          Some(value) => value
+          None => return Some(protocol::CoreEvent::Err(id, hub_connect_fault(lang, "hub_connector_changed").error))
+        }
+        let mut matched = false
+        for row in snapshot.rows {
+          if j_str(row, "connectId") == cid && j_int64(row, "revision") == revision {
+            config = hub_connect_settings_patch(config, row)
+            matched = true
+            break
+          }
+        }
+        if !matched { return Some(protocol::CoreEvent::Err(id, hub_connect_fault(lang, "hub_connector_changed").error)) }
+      }
+      let fields = [("connectId", base_codec::json_str(connect_id)), ("expectedRev", base_codec::json_int64(revision)), ("config", config)]
+      (io.hub)("connect.upsert", fields, fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit { report(hub_result_map(r, fn(_) { base_codec::json_obj([("id", base_codec::json_str(connect_id))]) })) })
+    }
+    "connect.hubDelete" if hub_connect_id(cid) && revision > 0L =>
+    hub_delete(io, cid, revision, report)
+    "connect.hubVerify" | "connect.hubReconnect" if hub_connect_id(cid) =>
+    (io.hub)(if name == "connect.hubVerify" { "connect.verify" } else { "connect.reconnect" }, [("connectId", base_codec::json_str(cid))], report)
+    "connect.hubMoveIn" => {
+      self.hub_connects.moving.set(target, true)
+      hub_move_in(io, cid, report)
+    }
+    "connect.hubMoveOut" if hub_connect_id(cid) && revision > 0L => {
+      self.hub_connects.moving.set(target, true)
+      hub_move_out(io, cid, revision, report)
+    }
+    "connect.hubResume" if j_str(params, "resume") == "finish" || j_str(params, "resume") == "abort" => {
+      self.hub_connects.moving.set(target, true)
+      (io.station)(cid, j_str(params, "resume"), base_codec::json_obj([("resume", base_codec::json_bool(true))]), report)
+    }
+    _ => return Some(protocol::CoreEvent::Err(id, invalid))
+  }
+  None
+}
+
+// Hub applies a shallow patch at the config level.
+fn hub_connect_settings_patch(config : base_codec::Json, previous : base_codec::Json) -> base_codec::Json {
+  guard hub_field(config, "settings") is base_codec::Json::Obj(updates) else { return config }
+  let mut settings = match hub_field(previous, "settings") {
+    object if present::cj_is_obj(object) => object
+    _ => base_codec::json_obj([])
+  }
+  for field in updates { settings = j_set_field(settings, field.0, field.1) }
+  j_set_field(config, "settings", settings)
+}
+
+fn hub_field(j : base_codec::Json, key : String) -> base_codec::Json {
+  base_codec::json_get(j, key).unwrap_or(base_codec::Json::Null)
+}
+
+fn hub_result_map(
+  value : Result[base_codec::Json, HubConnectFault],
+  f : (base_codec::Json) -> base_codec::Json,
+) -> Result[base_codec::Json, HubConnectFault] {
+  match value {
+    Ok(j) => Ok(f(j))
+    Err(e) => Err(e)
+  }
+}

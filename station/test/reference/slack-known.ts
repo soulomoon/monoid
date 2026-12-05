@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/slack-known.ts's.
 //
 // What Slack calls people and channels, as the readers know it: the station's names book (<data>/slack-names.json,

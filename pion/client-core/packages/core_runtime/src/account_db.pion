@@ -1,0 +1,570 @@
+// Account-owned SQLite databases and host storage: `account-<sub>` names, `storage.get`/`storage.set`
+// JSON documents, open + migrate, staging a signed-in account's DB before `<dir>/accounts` is written,
+// installing it, and the signed-out `:memory:` DB.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "shell"
+import "shell_native"
+import "sql"
+import "store"
+import "sync"
+
+/// Strictly resolve an account's default workspace from its OWN database's workspace list:
+/// device-level `prefs["workspace"]` is ONLY accepted if it exists in `store::list_workspaces(db)`
+/// AND (when `core_opt` is given) passes `core.can_read_workspace(ws)`.
+/// Prevents a prior account's device preference from EVER leaking into a different account!
+fn resolve_account_default_workspace(
+  db : sql::Sql,
+  prefs : Map[String, base_codec::Json],
+  core_opt : Option[sync::ClientCore] = None,
+) -> String {
+  let ws_rows = match store::list_workspaces(db) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(_) => []
+  }
+  let readable = fn(ws_id : String) -> Bool {
+    if ws_id.length() == 0 {
+      return false
+    }
+    match core_opt {
+      Some(c) => c.can_read_workspace(ws_id)
+      None => true
+    }
+  }
+  let pref_ws = match prefs.get("workspace") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  if pref_ws.length() > 0 {
+    for i in 0..<ws_rows.length() {
+      if ws_rows[i].id == pref_ws && readable(pref_ws) {
+        return pref_ws
+      }
+    }
+  }
+  for i in 0..<ws_rows.length() {
+    if readable(ws_rows[i].id) {
+      return ws_rows[i].id
+    }
+  }
+  "ws-default"
+}
+
+fn resolve_default_station_for_ws(db : sql::Sql, ws : String) -> String {
+  if ws.length() == 0 || ws == "ws-default" {
+    return "st-local"
+  }
+  let cloud_sts = sync::list_workspace_stations(db, ws)
+  if cloud_sts.length() > 0 {
+    return ws + "/" + cloud_sts[0].id
+  }
+  match store::list_stations(db, kind="overview") {
+    sql::SqlResult::Ok(st_rows) => {
+      let prefix = ws + "/"
+      for i in 0..<st_rows.length() {
+        if st_rows[i].address.starts_with(prefix) {
+          return st_rows[i].address
+        }
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  "st-local"
+}
+
+fn hex_digit(n : Int) -> String {
+  let chars = "0123456789abcdef"
+  chars.slice(n, n + 1)
+}
+
+/// Match `client/core-ts/src/data.ts` `dbName(sub)`: `"account-"` + UTF-8 bytes
+/// keeping `[A-Za-z0-9-]` and escaping others as `_xx`.
+fn encode_account_db_name(sub : String) -> String {
+  let bs = sub.to_bytes()
+  let sb = StringBuilder::new()
+  sb.write_string("account-")
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int()
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+    if ok {
+      sb.write_byte(bs[i])
+    } else {
+      sb.write_string("_")
+      sb.write_string(hex_digit((b / 16) % 16))
+      sb.write_string(hex_digit(b % 16))
+    }
+  }
+  sb.to_string()
+}
+
+enum StorageRead {
+  Found(base_codec::Json)
+  Absent
+  ReadError(String)
+}
+
+/// Read one JSON document from host storage (`storage.get`) synchronously during startup,
+/// strictly distinguishing confirmed `Absent` (`{"none": true}`), valid `Found(Json)`, and
+/// `ReadError` (I/O failure, timeout, empty payload, or corrupt JSON) so callers never
+/// overwrite unreadable/damaged device records (such as TS `device/auth` `capRev:*` entries).
+fn read_storage_json_state(sh : shell::Shell, key : String) -> StorageRead {
+  let done_flag : Array[Bool] = [false]
+  let raw_out : Array[Option[Bytes]] = [None]
+  let none_out : Array[Bool] = [false]
+  let err_out : Array[Option[String]] = [None]
+  let _ = sh.rt.fork_quiet_named("startup:storage.get", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sh.call_k(
+      "storage.get",
+      base_codec::json_obj([("key", base_codec::json_str(key))]),
+      fn(ex : effect::Exit[shell::Answer]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(ans) => {
+            match base_codec::json_get(ans.json, "none") {
+              Some(base_codec::Json::Bool(true)) => { none_out[0] = true }
+              _ => { raw_out[0] = ans.bytes }
+            }
+          }
+          effect::Exit::Failed(e) => { err_out[0] = Some("storage.get failed for " + key + ": " + effect_err_msg(e)) }
+          effect::Exit::Interrupted => { err_out[0] = Some("storage.get interrupted for " + key) }
+        }
+        done_flag[0] = true
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  let _ = shell_native::drain_until(sh, fn() -> Bool { done_flag[0] }, timeout_ms=2000.to_int64())
+  if !done_flag[0] {
+    return StorageRead::ReadError("storage.get timed out for " + key)
+  }
+  match err_out[0] {
+    Some(msg) => return StorageRead::ReadError(msg)
+    None => ()
+  }
+  if none_out[0] {
+    return StorageRead::Absent
+  }
+  match raw_out[0] {
+    Some(bs) => {
+      if bs.length() == 0 {
+        return StorageRead::ReadError("empty storage payload for " + key)
+      }
+      match base_codec::json_parse(bytes_to_str(bs)) {
+        base_codec::JsonParseResult::Ok(j) => StorageRead::Found(j)
+        base_codec::JsonParseResult::Err(e) => StorageRead::ReadError("corrupt storage json for " + key + ": " + e)
+      }
+    }
+    None => StorageRead::ReadError("storage.get returned neither bytes nor none for " + key)
+  }
+}
+
+/// Read one JSON document from host storage (`storage.get`) synchronously during startup.
+fn read_storage_json(sh : shell::Shell, key : String) -> Option[base_codec::Json] {
+  match read_storage_json_state(sh, key) {
+    StorageRead::Found(j) => Some(j)
+    _ => None
+  }
+}
+
+/// Write one JSON document to host storage (`storage.set`) synchronously, propagating errors.
+fn write_storage_json(sh : shell::Shell, key : String, doc : base_codec::Json) -> Result[Unit, String] {
+  let done_flag : Array[Bool] = [false]
+  let err_out : Array[Option[String]] = [None]
+  let payload = base_codec::json_stringify(doc).to_bytes()
+  let _ = sh.rt.fork_quiet_named("prefs:storage.set", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sh.call_k(
+      "storage.set",
+      base_codec::json_obj([("key", base_codec::json_str(key))]),
+      bytes=Some(payload),
+      fn(ex : effect::Exit[shell::Answer]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => ()
+          effect::Exit::Failed(_) => { err_out[0] = Some("storage.set failed for key: " + key) }
+          effect::Exit::Interrupted => { err_out[0] = Some("storage.set interrupted") }
+        }
+        done_flag[0] = true
+        fk(effect::Exit::Succeeded(()))
+      },
+    )
+  })
+  let _ = shell_native::drain_until(sh, fn() -> Bool { done_flag[0] }, timeout_ms=2000.to_int64())
+  if !done_flag[0] {
+    return Err("storage.set timed out for key: " + key)
+  }
+  match err_out[0] {
+    Some(msg) => Err(msg)
+    None => Ok(())
+  }
+}
+
+/// Pure non-blocking async read of one JSON document from host storage (`storage.get`),
+/// NEVER pumping `shell_native::drain_until`.
+fn read_storage_json_state_k(
+  sh : shell::Shell,
+  key : String,
+  k : (sync::HostStorageRead) -> Unit,
+  called : (Int64) -> Unit = fn(_ : Int64) -> Unit {},
+) -> Unit {
+  sh.call_k(
+    "storage.get",
+    base_codec::json_obj([("key", base_codec::json_str(key))]),
+    fn(ex : effect::Exit[shell::Answer]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(ans) => {
+          match base_codec::json_get(ans.json, "none") {
+            Some(base_codec::Json::Bool(true)) => k(sync::HostStorageRead::Absent)
+            _ => match ans.bytes {
+              Some(bs) => {
+                if bs.length() == 0 {
+                  k(sync::HostStorageRead::ReadError("empty storage payload for " + key))
+                } else {
+                  match base_codec::json_parse(bytes_to_str(bs)) {
+                    base_codec::JsonParseResult::Ok(j) => k(sync::HostStorageRead::Found(j))
+                    base_codec::JsonParseResult::Err(e) => k(sync::HostStorageRead::ReadError("corrupt storage json for " + key + ": " + e))
+                  }
+                }
+              }
+              None => k(sync::HostStorageRead::ReadError("storage.get returned neither bytes nor none for " + key))
+            }
+          }
+        }
+        effect::Exit::Failed(e) => k(sync::HostStorageRead::ReadError("storage.get failed for " + key + ": " + effect_err_msg(e)))
+        effect::Exit::Interrupted => k(sync::HostStorageRead::ReadError("storage.get interrupted for " + key))
+      }
+    },
+    called=called,
+  )
+}
+
+/// Pure non-blocking async write of one JSON document to host storage (`storage.set`),
+/// NEVER pumping `shell_native::drain_until`.
+fn write_storage_json_k(
+  sh : shell::Shell,
+  key : String,
+  doc : base_codec::Json,
+  k : (Result[Unit, String]) -> Unit,
+) -> Unit {
+  kept_storage_set_k(sh, key, base_codec::json_stringify(doc).to_bytes(), k)
+}
+
+/// Open and run all required schema migrations / covering indexes on an account DB (`:memory:` or `account-<sub>`).
+fn open_and_migrate_account_db(sh : shell::Shell, db_name : String, dir : String = "") -> Result[sql::Sql, String] {
+  match open_account_db_slot(sh, db_name, dir=dir) {
+    Ok((db, _)) => Ok(db)
+    Err(e) => Err(e)
+  }
+}
+
+/// `open_and_migrate_account_db` with whether a newer core wrote it (`open_account_db`'s `read_only`): such a one is
+/// opened as it is, nothing migrated, made or indexed in it.
+fn open_checked_account_db(sh : shell::Shell, db_name : String) -> Result[(sql::Sql, Bool), String] {
+  let acct = match store::open_account_db(sh, db_name, slack_read=Some(sync::slack_read_item)) {
+    sql::SqlResult::Ok(a) => a
+    sql::SqlResult::Err(e) => return Err("open_account_db failed: " + e.to_string())
+  }
+  if acct.read_only {
+    return Ok((acct.db, true))
+  }
+  let objects : Map[String, String] = Map::new()
+  match acct.db.all("SELECT name, sql FROM sqlite_master WHERE name IN ('md_kept','md_kept_used','md_kept_of','chat_recent','chat_marks','chat_client','chat_marked')") {
+    sql::SqlResult::Err(_) => () // Fall back to checking and making the objects separately.
+    sql::SqlResult::Ok(rows) => {
+      for row in rows { objects.set(sql::col_text(row, 0), sql::col_text(row, 1)) }
+    }
+  }
+  if !objects.get("md_kept").is_some() || !objects.get("md_kept_used").is_some() || !objects.get("md_kept_of").is_some() {
+    match store::ensure_md_kept(acct.db) {
+      sql::SqlResult::Err(e) => {
+        acct.db.close()
+        return Err("ensure_md_kept failed: " + e.to_string())
+      }
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  let recent = objects.get("chat_recent").unwrap_or("")
+  if recent.contains("WHERE archived = 0") && objects.get("chat_client").is_some() &&
+  objects.get("chat_marks").is_some() && !objects.get("chat_marked").is_some() {
+    return Ok((acct.db, false))
+  }
+  // Ensure derived `chat` columns (`hidden`, `led`, `watched`) and covering `chat_recent` index exist.
+  match acct.db.all("PRAGMA table_info(chat)") {
+    sql::SqlResult::Ok(cols) => {
+      let mut has_hidden = false
+      let mut has_led = false
+      let mut has_watched = false
+      for i in 0..<cols.length() {
+        let cname = sql::col_text(cols[i], 1)
+        if cname == "hidden" {
+          has_hidden = true
+        } else if cname == "led" {
+          has_led = true
+        } else if cname == "watched" {
+          has_watched = true
+        }
+      }
+      if !has_hidden {
+        let _ = acct.db.exec("ALTER TABLE chat ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+      }
+      if !has_led {
+        let _ = acct.db.exec("ALTER TABLE chat ADD COLUMN led INTEGER NOT NULL DEFAULT 0")
+      }
+      if !has_watched {
+        let _ = acct.db.exec("ALTER TABLE chat ADD COLUMN watched INTEGER NOT NULL DEFAULT 0")
+      }
+      if recent.length() > 0 && !recent.contains("WHERE archived = 0") {
+        let _ = acct.db.exec("DROP INDEX chat_recent")
+      }
+      let _ = acct.db.exec(
+        "CREATE INDEX IF NOT EXISTS chat_recent ON chat (archived, pinned_at DESC, last_active DESC, station, ord, id, mine, hidden, led, watched, thread, session) WHERE archived = 0;\n" +
+        "CREATE INDEX IF NOT EXISTS chat_client ON chat (station, client_key) WHERE client_key IS NOT NULL;\n" +
+        "CREATE INDEX IF NOT EXISTS chat_marks ON chat (station, archived, id, tone, asks) WHERE archived = 0 AND (tone IS NOT NULL OR asks = 1);\n" +
+        "DROP INDEX IF EXISTS chat_marked;"
+      )
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  Ok((acct.db, false))
+}
+
+struct StagedAccountDb {
+  /// Whose database it is, and which opening of it: held by the session's pool (`account_pool.pion`) for this staging.
+  sub : String
+  gen : Int
+  new_db : sql::Sql
+  host_purges_read : sync::HostStorageRead
+  host_purges_shared : Bool
+  person_lock_opt : Option[base_codec::Json]
+}
+
+/// A staging given up: its database let go of by the pool where its account is not signed in here (one signed in
+/// stays held, never closed under another reader of it).
+fn release_staged_db(sess : RuntimeSession, staged_opt : Option[StagedAccountDb]) -> Unit {
+  match staged_opt {
+    Some(st) => pool_unstage(sess, st.sub, st.gen)
+    None => ()
+  }
+}
+
+/// Stage `account-<sanitized_sub>.db` (the pool's handle, else opened and migrated into it: one handle a file) and
+/// load host `pending_purges` + `person_lock` asynchronously BEFORE writing `<dir>/accounts` during verified login!
+fn runtime_stage_account_db_k(
+  sess : RuntimeSession,
+  subject : String,
+  k : (Result[Option[StagedAccountDb], String]) -> Unit,
+) -> Unit {
+  if subject.length() == 0 {
+    k(Err("account_sub_mismatch: empty subject"))
+    return
+  }
+  match sess.core.db_account_sub {
+    Some(existing) => {
+      if existing != subject {
+        k(Err("account_sub_mismatch: expected " + existing + ", got " + subject))
+      } else {
+        k(Ok(None))
+      }
+      return
+    }
+    None => ()
+  }
+  let (new_db, new_gen) = match pool_stage(sess, subject) {
+    Ok(slot) => (slot.db, slot.gen)
+    Err(e) => {
+      k(Err(e))
+      return
+    }
+  }
+  let sub_host_key = sync::host_pending_purges_key_for_sub(subject)
+  let finish_with_purges = fn(host_purges_read : sync::HostStorageRead, is_shared : Bool) -> Unit {
+    read_storage_json_state_k(sess.sh, sync::person_lock_storage_key(subject), fn(prd : sync::HostStorageRead) -> Unit {
+      let person_lock_opt = match prd {
+        sync::HostStorageRead::Found(pj) => Some(pj)
+        _ => None
+      }
+      k(Ok(Some(StagedAccountDb::{
+        sub: subject,
+        gen: new_gen,
+        new_db: new_db,
+        host_purges_read: host_purges_read,
+        host_purges_shared: is_shared,
+        person_lock_opt: person_lock_opt,
+      })))
+    })
+  }
+  read_storage_json_state_k(sess.sh, sub_host_key, fn(rd : sync::HostStorageRead) -> Unit {
+    match rd {
+      sync::HostStorageRead::Found(j) => finish_with_purges(sync::HostStorageRead::Found(j), false)
+      sync::HostStorageRead::Absent => {
+        read_storage_json_state_k(sess.sh, sync::HOST_PENDING_PURGES_KEY, fn(srd : sync::HostStorageRead) -> Unit {
+          match srd {
+            sync::HostStorageRead::Found(sj) => finish_with_purges(sync::HostStorageRead::Found(sj), true)
+            sync::HostStorageRead::Absent => finish_with_purges(sync::HostStorageRead::Absent, false)
+            sync::HostStorageRead::ReadError(reason) => {
+              log_runtime_warn("shared pending purges unreadable (" + reason + "); falling back to SQLite meta")
+              finish_with_purges(sync::HostStorageRead::ReadError(reason), true)
+            }
+          }
+        })
+      }
+      sync::HostStorageRead::ReadError(reason) => {
+        log_runtime_warn("per-account pending purges unreadable (" + reason + "); falling back to SQLite meta")
+        finish_with_purges(sync::HostStorageRead::ReadError(reason), false)
+      }
+    }
+  })
+}
+
+/// A staging whose handle may no longer be mounted (`pool_staged_valid`: a sign-out came while it was staged) made
+/// anew for a sign-in that goes on: its hold let go, the database deleted as owed and opened empty
+/// (`AccountDbPool::open`), what was read of the host beside it kept; `Err` where that cannot be done, nothing mounted.
+fn restage_if_stale(sess : RuntimeSession, st : StagedAccountDb) -> Result[StagedAccountDb, String] {
+  if pool_staged_valid(sess, st.sub, st.gen) {
+    return Ok(st)
+  }
+  pool_unstage(sess, st.sub, st.gen)
+  match pool_stage(sess, st.sub) {
+    Err(e) => Err(e)
+    Ok(slot) =>
+    Ok(StagedAccountDb::{
+      sub: st.sub,
+      gen: slot.gen,
+      new_db: slot.db,
+      host_purges_read: st.host_purges_read,
+      host_purges_shared: st.host_purges_shared,
+      person_lock_opt: st.person_lock_opt,
+    })
+  }
+}
+
+/// Immediately tear down the signed-in account context and switch ALL runtime + core DB holders
+/// back to a fresh unauthenticated `:memory:` DB (0 cached data or outbound frame leakage).
+fn runtime_switch_to_unauth_memory_db(
+  sess : RuntimeSession,
+  clear_desired_stations : Bool = true,
+) -> Unit {
+  sess.login_gen += 1L
+  let _ = bump_runtime_session_gen(sess)
+  sess.bearer_gen += 1L
+  if clear_desired_stations {
+    sess.desired_mesh_stations.clear()
+    sess.desired_live_sync = false
+  }
+  match sess.cloud {
+    Some(cs) => {
+      cs.clear_all_credentials()
+      cs.clear_token()
+      cs.stop()
+    }
+    None => ()
+  }
+  sess.cloud = None
+  sess.live_sync_enabled = false
+  sess.active_account_gen += 1L
+  clear_runtime_ephemeral_caches(sess)
+
+  // (the account database mounted stays the pool's, open while its account is signed in: only the `:memory:` one
+  // before it is closed, `set_mem`; one no longer signed in let go of by `pool_reconcile`)
+  match open_and_migrate_account_db(sess.sh, ":memory:") {
+    Ok(new_mem_db) => {
+      let _ = store::put_account_doc(new_mem_db, "conn_seq", sess.device_conn_seq.to_string())
+      sess.core.switch_to_unauthenticated_db(new_mem_db)
+      sess.db = new_mem_db
+      sess.pool.set_mem(new_mem_db)
+      pool_reconcile(sess)
+    }
+    Err(_) => {
+      // Fail-closed even if `:memory:` open unexpectedly fails: keep session invalidated + unauthenticated!
+      sess.core.clear_account_scoped_runtime_state()
+      sess.core.db_account_sub = None
+      sess.core.membership.set_unauthenticated(true)
+      sess.core.membership.mark_session_invalidated()
+      let _ = sess.core.auth.bump_all()
+    }
+  }
+}
+
+/// Convert runtime `StorageRead` to `sync::HostStorageRead` preserving strict `Absent` vs `ReadError`.
+fn to_host_storage_read(sr : StorageRead) -> sync::HostStorageRead {
+  match sr {
+    StorageRead::Found(j) => sync::HostStorageRead::Found(j)
+    StorageRead::Absent => sync::HostStorageRead::Absent
+    StorageRead::ReadError(m) => sync::HostStorageRead::ReadError(m)
+  }
+}
+
+/// Install a staged account DB as the session's live DB: seed its empty `prefs` from device prefs
+/// (Codex P2-1, skipping `"workspace"`), take its language, switch every DB holder to it, hydrate the
+/// account's pinned lock root, and resolve the default workspace/station strictly from the new DB
+/// (P1-1 + P1-5). `Err` with the staged DB closed when `switch_account_db` refuses it, and nothing mounted where the
+/// staging no longer holds a handle that may be (`pool_staged_valid`: deleted or owed a deletion since, a sign-out
+/// having come while it was staged).
+fn install_staged_account_db(sess : RuntimeSession, st : StagedAccountDb, sub : String, session : String) -> Result[Unit, String] {
+  if st.sub != sub || !pool_staged_valid(sess, sub, st.gen) {
+    pool_unstage(sess, st.sub, st.gen)
+    return Err("account_db_stale: " + sub + "'s database was signed out while it was staged")
+  }
+  let new_db = st.new_db
+  let _ = store::put_account_doc(new_db, "conn_seq", sess.device_conn_seq.to_string())
+  match store::get_device_prefs(new_db) {
+    sql::SqlResult::Ok(base_codec::Json::Obj(existing_fs)) => {
+      if existing_fs.length() == 0 && sess.prefs.keys().length() > 0 {
+        let seed_pairs : Array[(String, base_codec::Json)] = []
+        let pks = sess.prefs.keys()
+        for i in 0..<pks.length() {
+          if pks[i] == "workspace" {
+            continue
+          }
+          match sess.prefs.get(pks[i]) {
+            Some(v) => seed_pairs.push((pks[i], v))
+            None => ()
+          }
+        }
+        if seed_pairs.length() > 0 {
+          let _ = store::put_account_doc(new_db, "prefs", base_codec::json_stringify(base_codec::json_obj(seed_pairs)))
+        }
+      }
+    }
+    _ => ()
+  }
+  clear_runtime_ephemeral_caches(sess)
+  match sess.core.switch_account_db(
+    new_db,
+    sub,
+    host_purges_shared=st.host_purges_shared,
+    host_purges_read=Some(st.host_purges_read),
+    emit_auth_boundary=false,
+  ) {
+    Err(e) => {
+      pool_unstage(sess, sub, st.gen)
+      return Err(e)
+    }
+    Ok(_) => ()
+  }
+  sess.db = new_db
+  let _ = sess.core.replay_pending_me(sub, session)
+  match store::get_device_prefs(new_db) {
+    sql::SqlResult::Ok(pj) => match base_codec::json_get(pj, "lang") {
+      Some(base_codec::Json::Str(s)) => { sess.core.set_row_language(i18n::normalize_lang(s)) }
+      _ => ()
+    }
+    _ => ()
+  }
+  // (mounted: the staging's hold let go, the pool keeping it as the account's; the `:memory:` one before it closed)
+  pool_unstage(sess, sub, st.gen)
+  sess.pool.drop_mem()
+  match st.person_lock_opt {
+    Some(pjson) => { let _ = sess.core.load_person_lock_json(pjson, sub) }
+    // (nothing read from the disk, or a read that failed: what this run pinned of them and has not written yet is
+    // still the person's, given to the rules and written again)
+    None => sess.core.merge_person_writes(sub)
+  }
+  // Rebinding `(target_st, target_ws)` also hydrates `target_ws`'s pinned lock root.
+  let target_ws = resolve_account_default_workspace(new_db, sess.prefs, core_opt=Some(sess.core))
+  let target_st = resolve_default_station_for_ws(new_db, target_ws)
+  sess.core.rebind_default_station(target_st, target_ws)
+  // (what this account asked and had not saved goes on)
+  sess.core.start_md_upgrade()
+  sess.core.downloads_resume()
+  Ok(())
+}

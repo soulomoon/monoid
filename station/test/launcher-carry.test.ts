@@ -55,17 +55,25 @@ test("what is carried over goes only to a launcher that carries it, and what the
     const control = launcher(["run", "--launcher-pipe", now.path, "--launcher-ports", "1,2", "--launcher-carries"]);
     const socket = await now.connected;
     assert.equal(control.carries, true);
+    assert.equal(control.handedOver?.(), false, "handedOver is false before carried arrives");
     control.carry({ vault: { held: [1] } });
     await until(() => now.lines.length === 1);
     assert.deepEqual(now.lines, [{ carry: { vault: { held: [1] } } }]);
+    // Non-carried ops must not flip handedOver.
+    const firstHup = new Promise<void>((resolve) => control.on("hup", resolve));
+    socket.write(JSON.stringify({ op: "hup" }) + "\n");
+    await firstHup;
+    assert.equal(control.handedOver?.(), false, "non-carried ops leave handedOver false");
     // Carried over before anyone takes it: kept for the one that does.
-    // (The lines are heard in order: once the hup after it is, so is it.)
-    const heard = new Promise<void>((resolve) => control.on("hup", resolve));
-    socket.write(JSON.stringify({ op: "carried", carried: { vault: { held: [2] } } }) + "\n" + JSON.stringify({ op: "hup" }) + "\n");
+    // (The lines are heard in order: once the drain after it is, so is it.)
+    const heard = new Promise<void>((resolve) => control.on("drain", resolve));
+    socket.write(JSON.stringify({ op: "carried", carried: { vault: { held: [2] } } }) + "\n" + JSON.stringify({ op: "drain" }) + "\n");
     await heard;
+    assert.equal(control.handedOver?.(), true, "handedOver becomes true once carried arrives");
     const took: unknown[] = [];
     control.carried((what) => took.push(what));
     assert.deepEqual(took, [{ vault: { held: [2] } }]);
+    assert.equal(launcher(["run"]).handedOver?.(), false, "standalone mode reports handedOver false");
   } finally {
     stops.splice(0).forEach((stop) => stop());
     rmSync(dir, { recursive: true, force: true });

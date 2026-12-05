@@ -1,0 +1,557 @@
+// `client/core-ts/test/comma.test.ts`, through the runtime's provider startup, subscriptions and call dispatcher.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "protocol"
+import "store"
+import "sync"
+
+let TEST_COMMA_ORIGIN : String = "https://comma.test"
+let TEST_COMMA_ME : String = "{\"user\":{\"id\":\"usr_1\",\"email\":\"ada@example.com\",\"name\":\"Ada\"},\"workspaces\":[{\"id\":\"ws1\",\"name\":\"Team\",\"role\":\"owner\"}],\"relay_urls\":[\"https://relay.comma.test\"]}"
+let TEST_COMMA_STATIONS : String = "{\"stations\":[{\"id\":\"st\",\"name\":\"studio\",\"version\":\"0.1.9\",\"online\":false}]}"
+let TEST_COMMA_ACCOUNT : String = "{\"sub\":\"usr_1\",\"email\":\"ada@example.com\",\"name\":\"Ada\",\"picture\":\"\"}"
+
+struct CommaRig {
+  h : Harness
+  sess : RuntimeSession
+  disk : Map[String, Bytes]
+  faults : Array[(String, String)]
+  lease : Array[Option[String]]
+  read_next : Array[((effect::Exit[Option[Bytes]]) -> Unit)]
+  closes : Array[Int]
+}
+
+fn comma_test_must(ok : Bool, msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn comma_test_some[T](value : Option[T], label : String) -> T {
+  match value { Some(v) => v; None => panic("missing " + label) }
+}
+
+fn comma_test_json(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic(e)
+  }
+}
+
+fn CommaRig::new(transport : Bool = false, kept : Bool = false, pending : Bool = false, setup : (CommaRig) -> Unit = fn(_ : CommaRig) -> Unit {}) -> CommaRig {
+  pion_rt_test_emitted_clear()
+  let h = Harness::new()
+  let disk : Map[String, Bytes] = Map::new()
+  if kept { disk.set(COMMA_ACCOUNT_KEY, TEST_COMMA_ACCOUNT.to_bytes()) }
+  if pending {
+    disk.set(COMMA_PENDING_SIGNOUT_KEY, "{\"kind\":\"sub\",\"sub\":\"usr_1\",\"session\":\"\",\"dbDeleted\":false}".to_bytes())
+  }
+  let lease : Array[Option[String]] = [Some("sess-1")]
+  let read_next : Array[((effect::Exit[Option[Bytes]]) -> Unit)] = []
+  let closes = [0]
+  let db = match open_and_migrate_account_db(h.sh, ":memory:") { Ok(d) => d; Err(e) => panic(e) }
+  let core = sync::ClientCore::new("", "", h.rt, db, offline_transport(), fn() -> Unit {}, conn_seq=Some(1L))
+  core.membership.set_unauthenticated(true)
+  let sess = new_runtime_session("", 0L, h.sh, db, core, [], Map::new(), None, "", 1L, false)
+  wire_core_session_hooks(sess)
+  wire_asks_host(core, h.sh, false)
+  let mode = if transport {
+    CommaSession::Transport(CommaTransport::{
+      fetch_k: fn(method : String, url : String, headers : Array[(String, String)], body : Option[Bytes], k : (effect::Exit[shell::FetchResponse]) -> Unit) -> Unit {
+        comma_test_must(!headers.contains(("authorization", "Bearer sess-1")), "transport saw a core-supplied token")
+        for header in headers {
+          let (key, _) = header comma_test_must(key != "authorization", "host transport owns the bearer") }
+        h.sh.fetch_k(method, url, headers, body, k)
+      },
+      open_k: fn(url : String, headers : Array[(String, String)], k : (effect::Exit[CommaStream]) -> Unit) -> Unit {
+        comma_test_must(url == TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations/events", "events route")
+        for header in headers {
+          let (key, _) = header comma_test_must(key != "authorization", "SSE host transport owns the bearer") }
+        k(effect::Exit::Succeeded(CommaStream::{
+          status: 200,
+          next_k: fn(next : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit { read_next.push(next) },
+          close: fn() -> Unit { closes[0] += 1; read_next.clear() },
+        }))
+      },
+    })
+  } else {
+    CommaSession::Bearer(fn(k : (Result[String, String]) -> Unit) -> Unit {
+      match lease[0] { Some(value) => k(Ok(value)); None => k(Err("signed out")) }
+    })
+  }
+  let r = CommaRig::{ h: h, sess: sess, disk: disk, faults: [], lease: lease, read_next: read_next, closes: closes }
+  let provider = CommaProvider::new(CommaOptions::{ origin: TEST_COMMA_ORIGIN + "/", session: mode })
+  sess.comma = Some(provider)
+  setup(r)
+  core.changelog_start()
+  start_comma_session(sess, provider)
+  r.storage()
+  r
+}
+
+fn CommaRig::storage(self : CommaRig) -> Unit {
+  let _ = self.h.rt.run_ready()
+  let mut pending = true
+  while pending {
+    pending = false
+    for c in self.h.held {
+      if c.taken || !c.op.starts_with("storage.") { continue }
+      let key = opt_str_param(c.args, "key").unwrap_or("")
+      c.taken = true
+      pending = true
+      if self.faults.contains((c.op, key)) {
+        self.h.sh.refuse(c.id, "test storage failure: " + key)
+        continue
+      }
+      if c.op == "storage.get" {
+        match self.disk.get(key) {
+          Some(b) => self.h.sh.answer(c.id, base_codec::json_obj([]), bytes=Some(b))
+          None => self.h.sh.answer(c.id, base_codec::json_obj([("none", base_codec::json_bool(true))]))
+        }
+      } else {
+        if c.op == "storage.set" {
+          match c.bytes { Some(b) => self.disk.set(key, b); None => panic("storage.set bytes") }
+        } else if c.op == "storage.delete" { self.disk.remove(key) }
+        self.h.sh.answer(c.id, base_codec::json_obj([]))
+      }
+    }
+    let _ = self.h.rt.run_ready()
+  }
+}
+
+fn CommaRig::fetch(self : CommaRig, path : String) -> HeldCall {
+  self.storage()
+  match self.h.take_fetch(TEST_COMMA_ORIGIN + path) {
+    Some(c) => c
+    None => panic("missing Comma fetch " + path)
+  }
+}
+
+fn CommaRig::answer(self : CommaRig, path : String, body : String, status : Int = 200) -> HeldCall {
+  let req = self.fetch(path)
+  self.h.reply(req, status, body)
+  self.storage()
+  req
+}
+
+fn CommaRig::start(self : CommaRig) -> Unit {
+  let _ = self.answer("/v1/comma/stations/me", TEST_COMMA_ME)
+  let _ = self.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+  comma_test_must(self.sess.core.db_account_sub == Some("usr_1"), "Comma mounted usr_1")
+  comma_test_must(runtime_workspace_owner(self.sess, "ws1") == Some("usr_1"), "Comma owns ws1")
+}
+
+fn CommaRig::event(self : CommaRig, text : String) -> Unit {
+  comma_test_must(self.read_next.length() > 0, "workspace stream pull")
+  let next = self.read_next[self.read_next.length() - 1]
+  self.read_next.clear()
+  next(effect::Exit::Succeeded(Some(text.to_bytes())))
+  self.storage()
+}
+
+fn CommaRig::station(self : CommaRig) -> sync::CloudStation {
+  let stations = sync::list_workspace_stations(self.sess.db, "ws1")
+  if stations.length() != 1 { panic("workspace station count: " + stations.length().to_string()) }
+  stations[0]
+}
+
+fn CommaRig::credential(self : CommaRig) -> Array[effect::Exit[sync::MemberCredential]] {
+  let result : Array[effect::Exit[sync::MemberCredential]] = []
+  match self.sess.comma {
+    Some(comma) => runtime_comma_credential_k(self.sess, comma, "ws1", "dev", false, fn(ex : effect::Exit[sync::MemberCredential]) -> Unit { result.push(ex) })
+    None => panic("Comma provider absent")
+  }
+  self.storage()
+  result
+}
+
+fn comma_test_credential(ex : Array[effect::Exit[sync::MemberCredential]], expected : String) -> Unit {
+  comma_test_must(ex.length() == 1, "credential callback count")
+  match ex[0] {
+    effect::Exit::Succeeded(c) => {
+      comma_test_must(c.credential == expected, "credential: " + c.credential)
+      comma_test_must(c.relay_url == "https://relay.comma.test", "credential relay")
+    }
+    _ => panic("expected member credential")
+  }
+}
+
+test "B6e3b Comma 1: answers map into still.fail cloud shapes" {
+  let me = comma_test_some(sync::comma_cloud_me(comma_test_json(TEST_COMMA_ME)), "me")
+  let want = comma_test_json("{\"user\":{\"id\":\"usr_1\",\"email\":\"ada@example.com\",\"name\":\"Ada\",\"picture\":\"\"},\"workspaces\":[{\"id\":\"ws1\",\"name\":\"Team\",\"role\":\"owner\"}],\"invitations\":[],\"relay_urls\":[\"https://relay.comma.test\"],\"relay_url\":\"https://relay.comma.test\"}")
+  comma_test_must(base_codec::json_stringify(me.raw) == base_codec::json_stringify(want), "me shape")
+  comma_test_must(sync::comma_cloud_me(comma_test_json("{\"workspaces\":[]}")).is_none(), "missing user")
+  let ws = sync::comma_cloud_workspace("ws1", comma_test_json("{\"stations\":[{\"id\":\"st\",\"name\":\"s\"},{\"name\":\"no id\"}]}"), me.raw)
+  comma_test_must(base_codec::json_stringify(ws.raw) == "{\"id\":\"ws1\",\"name\":\"Team\",\"role\":\"owner\",\"stations\":[{\"id\":\"st\",\"name\":\"s\"}],\"members\":[],\"invitations\":[]}", "workspace shape")
+  match sync::comma_member_credential(comma_test_json("{\"credential\":\"c\",\"issued_at\":1,\"expires_at\":2,\"relay_urls\":[\"https://r\"]}")) {
+    Ok(c) => comma_test_must(c.credential == "c" && c.issued_at == 1L && c.expires_at == 2L && c.relay_url == "https://r", "credential shape")
+    Err(e) => panic(e)
+  }
+  match sync::comma_member_credential(comma_test_json("{\"credential\":\"c\"}")) {
+    Ok(_) => panic("accepted an incomplete credential")
+    Err(_) => ()
+  }
+}
+
+test "B6e3b Comma 2: the host bearer owns accounts, workspaces, stations and relays" {
+  let r = CommaRig::new()
+  r.start()
+  comma_test_must(bytes_to_str(comma_test_some(r.disk.get(COMMA_ACCOUNT_KEY), "kept account")) == TEST_COMMA_ACCOUNT, "TS account shape on disk")
+  comma_test_must(r.station().name == "studio", "station name")
+  comma_test_must(r.sess.core.station_mesh_ways().0 == ["https://relay.comma.test"], "cloud relays in account database")
+  send(r.h, r.sess, "{\"id\":2,\"subscribe\":{\"topic\":\"accounts\"}}")
+  comma_test_must(emitted("ada@example.com") > 0, "accounts subscription")
+  let mut streams = 0
+  for c in r.h.held {
+    if c.op == "fetch" || c.op == "stream.open" {
+      if call_url(c).ends_with("/v1/changelog") {
+        comma_test_must(call_header(c, "authorization") == "", "changelog never sees the Comma session")
+        continue
+      }
+      comma_test_must(call_url(c).starts_with(TEST_COMMA_ORIGIN + "/v1/comma/"), "foreign request " + call_url(c))
+      comma_test_must(call_header(c, "authorization") == "Bearer sess-1", "session bearer")
+      if c.op == "stream.open" { streams += 1 }
+    }
+  }
+  comma_test_must(streams == 1, "workspace event stream")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma 3: app transport owns authentication for fetch and events" {
+  let r = CommaRig::new(transport=true)
+  r.start()
+  r.event("event: station\ndata: {\"id\":\"st\",\"online\":true}\n\n")
+  comma_test_must(r.station().online, "transport event reached the workspace database")
+  let result = r.credential()
+  let _ = r.answer("/v1/comma/workspaces/ws1/station-credential", "{\"credential\":\"c1\",\"issued_at\":0,\"expires_at\":2592000,\"relay_urls\":[\"https://relay.comma.test\"]}")
+  comma_test_credential(result, "c1")
+  stop_runtime_session(r.sess)
+  comma_test_must(r.closes[0] == 1, "stop closes host transport exactly once")
+}
+
+test "B6e3b Comma 4: station event patches in place, station list event reads again" {
+  let r = CommaRig::new(transport=true)
+  r.start()
+  comma_test_must(!r.station().online, "station starts offline")
+  r.h.rt.advance(2000)
+  r.event("event: station\ndata: {\"id\":\"st\",\"online\":true}\n\n")
+  comma_test_must(r.station().online, "station patched online")
+  let url = TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations"
+  comma_test_must(r.h.fetches_of(url) == 0, "individual station event must not fetch")
+  r.h.rt.advance(1000)
+  r.event("event: station\ndata: {\"id\":\"st\",\"online\":true}\n\n")
+  let time = r.h.rt.now() / 1000L
+  let kept = r.h.workspaces.get("ws1").unwrap_or("")
+  comma_test_must(kept.index_of("\"last_seen\":" + time.to_string()) >= 0, "an already-online station's heartbeat advances last_seen")
+  comma_test_must(r.h.fetches_of(url) == 0, "last_seen update stays local")
+  r.event("event: stations\ndata: {}\n\n")
+  comma_test_must(r.h.fetches_of(url) == 1, "list event reads once")
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+  r.event(": heartbeat\n\n")
+  comma_test_must(r.h.fetches_of(url) == 0, "heartbeat does not refresh workspace")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma 5: the credential cache renews at a day and serves an older valid credential offline" {
+  let r = CommaRig::new()
+  r.start()
+  let path = "/v1/comma/workspaces/ws1/station-credential"
+  let result = r.credential()
+  let concurrent = r.credential()
+  comma_test_must(result.length() == 0 && concurrent.length() == 0, "both cache misses wait for the POST")
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + path) == 1, "two cache misses share one POST")
+  let request = r.answer(path, "{\"credential\":\"c1\",\"issued_at\":0,\"expires_at\":2592000,\"relay_urls\":[\"https://relay.comma.test\"]}")
+  comma_test_must(bytes_to_str(comma_test_some(request.bytes, "credential body")) == "{\"device\":\"dev\"}", "Comma credential request body")
+  comma_test_must(call_header(request, "authorization") == "Bearer sess-1", "credential uses the host session")
+  comma_test_credential(result, "c1")
+  comma_test_credential(concurrent, "c1")
+  comma_test_credential(r.credential(), "c1")
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + path) == 0, "fresh credential served from storage")
+  let key = "credential/usr_1/ws1"
+  r.disk.set(key, "{\"device\":\"dev\",\"credential\":\"old\",\"issued_at\":-172800,\"expires_at\":86400,\"relay_url\":\"https://relay.comma.test\"}".to_bytes())
+  let offline = r.credential()
+  let also_offline = r.credential()
+  comma_test_credential(offline, "old")
+  comma_test_credential(also_offline, "old")
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + path) == 1, "one renewal while both dials proceed")
+  let _ = r.answer(path, "{}", status=503)
+  comma_test_credential(offline, "old")
+  r.disk.set(key, "{\"device\":\"dev\",\"credential\":\"expired\",\"issued_at\":-172800,\"expires_at\":-1}".to_bytes())
+  let expired = r.credential()
+  let _ = r.answer(path, "{}", status=503)
+  match expired[0] { effect::Exit::Failed(_) => (); _ => panic("expired credential used") }
+  r.disk.set(key, "{\"device\":\"dev\",\"credential\":\"old\",\"issued_at\":-172800,\"expires_at\":86400,\"relay_url\":\"https://relay.comma.test\"}".to_bytes())
+  comma_test_credential(r.credential(), "old")
+  let _ = r.answer(path, "{\"credential\":\"c2\",\"issued_at\":0,\"expires_at\":2592000,\"relay_urls\":[\"https://relay.comma.test\"]}")
+  comma_test_credential(r.credential(), "c2")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma 6: workspace operations and unsupported calls use the normal RPC dispatcher" {
+  let r = CommaRig::new()
+  r.start()
+  send(r.h, r.sess, "{\"id\":1,\"call\":\"workspace.enroll\",\"params\":{\"account\":\"usr_1\",\"workspace\":\"ws1\",\"name\":\"mini\"}}")
+  let enroll = r.answer("/v1/comma/workspaces/ws1/stations/enrollments", "{\"token\":\"t\",\"command\":\"install\",\"expires_at\":1}")
+  comma_test_must(opt_str_param(enroll.args, "method") == Some("POST"), "enrollment verb")
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+  comma_test_must(emitted("\"token\":\"t\"") == 1, "enrollment value")
+  send(r.h, r.sess, "{\"id\":2,\"call\":\"workspace.renameStation\",\"params\":{\"account\":\"usr_1\",\"workspace\":\"ws1\",\"station\":\"st\",\"name\":\"studio 2\"}}")
+  let rename = r.answer("/v1/comma/workspaces/ws1/stations/st", "{}")
+  comma_test_must(opt_str_param(rename.args, "method") == Some("PATCH"), "rename verb")
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+  send(r.h, r.sess, "{\"id\":3,\"call\":\"workspace.removeStation\",\"params\":{\"account\":\"usr_1\",\"workspace\":\"ws1\",\"station\":\"st\"}}")
+  let remove = r.answer("/v1/comma/workspaces/ws1/stations/st", "{}")
+  comma_test_must(opt_str_param(remove.args, "method") == Some("DELETE"), "remove verb")
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", "{\"stations\":[]}")
+  let before = r.h.held.length()
+  send(r.h, r.sess, "{\"id\":4,\"call\":\"workspace.invite\",\"params\":{\"account\":\"usr_1\",\"workspace\":\"ws1\",\"role\":\"member\",\"email\":\"bob@example.com\"}}")
+  send(r.h, r.sess, "{\"id\":5,\"call\":\"auth.begin\",\"params\":{\"redirect_uri\":\"https://example.com/callback\",\"return_to\":\"/\"}}")
+  comma_test_must(emitted("\"code\":\"unsupported\"") == 2 && r.h.held.length() == before, "unmapped operations are refused before I/O")
+  comma_test_must(emitted("\"id\":2,\"ok\":{}") == 1 && emitted("\"id\":3,\"ok\":{}") == 1, "rename and remove answers")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma 7: an absent host bearer is signed_out and a server 401 forgets the kept account" {
+  let r = CommaRig::new(kept=true)
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1"), "kept account is mounted before network response")
+  r.lease[0] = None
+  let comma = comma_test_some(r.sess.comma, "provider")
+  let header_errors : Array[String] = []
+  comma_headers_k(comma, "en", [], fn(result : Result[Array[(String, String)], protocol::CoreError]) -> Unit {
+    match result { Err(e) => header_errors.push(e.code); _ => panic("absent bearer generated headers") }
+  })
+  comma_test_must(header_errors == ["signed_out"], "absent bearer error")
+  let _ = r.answer("/v1/comma/stations/me", "{\"error\":\"unauthorized\"}", status=401)
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.sess.accounts.length() == 0, "server signed out the account")
+  comma_test_must(r.disk.get(COMMA_ACCOUNT_KEY).is_none() && r.disk.get(COMMA_SESSION_KEY).is_none(), "kept account and session removed")
+  comma_test_must(r.h.deleted.contains(encode_account_db_name("usr_1")), "signed-out account SQLite deleted")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma runtime: app session replacement remounts SQLite and fences the old stream" {
+  let r = CommaRig::new(transport=true)
+  r.start()
+  let old = r.sess.db
+  let late = r.read_next[0]
+  let auth = r.sess.core.auth.global_gen()
+  let vault = r.sess.core.auth.vault_global_gen()
+  let active = r.sess.active_account_gen
+  let _ = store::put_account_doc(old, "comma-test", "\"old\"")
+  g_session[0] = Some(r.sess)
+  refresh_comma_runtime()
+  let _ = r.answer("/v1/comma/stations/me", "{\"user\":{\"id\":\"usr_2\",\"email\":\"b@example.com\",\"name\":\"Bea\"},\"workspaces\":[],\"relay_urls\":[]}")
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_2") && old.is_closed(), "new SQLite binding and old handle closure")
+  comma_test_must(r.h.deleted.contains(encode_account_db_name("usr_1")) && r.h.opens.contains(encode_account_db_name("usr_2")), "old database deleted and new database opened")
+  comma_test_must(r.closes[0] == 1, "old SSE closed")
+  comma_test_must(r.sess.active_account_gen > active, "switch advances active account generation")
+  comma_test_must(r.sess.core.auth.global_gen() > auth && r.sess.core.auth.vault_global_gen() > vault, "switch advances global auth and vault generations")
+  late(effect::Exit::Succeeded(Some("event: stations\ndata: {}\n\n".to_bytes())))
+  r.storage()
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations") == 0, "old event did not reread under new session")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma runtime: a slow Comma request publishes and clears its cloud badge" {
+  let r = CommaRig::new()
+  send(r.h, r.sess, "{\"id\":6,\"subscribe\":{\"topic\":\"status\"}}")
+  r.h.rt.advance(sync::STATUS_SLOW_MS.to_int())
+  let _ = drain_and_emit(r.sess)
+  comma_test_must(emitted(" cloud") > 0, "status shows the cloud wait")
+  let shown = emitted_view(6L)
+  pion_rt_test_emitted_clear()
+  let _ = r.answer("/v1/comma/stations/me", "{\"user\":{\"id\":\"usr_1\",\"email\":\"ada@example.com\"}}")
+  let _ = drain_and_emit(r.sess)
+  let cleared = emitted_view(6L, previous=shown)
+  let items = base_codec::json_get(cleared, "items").unwrap_or(base_codec::json_null())
+  comma_test_must(base_codec::json_stringify(items) == "[]", "status clears the cloud wait")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma runtime: the station still receives comma.createConnect" {
+  let r = CommaRig::new()
+  r.start()
+  let station = rlh_station()
+  r.sess.core.attach_station_transport("ws1/st", station.transport(), workspace="ws1")
+  r.sess.core.note_station_link("ws1/st", sync::ConnectionState::Connected)
+  send(r.h, r.sess, "{\"id\":10,\"call\":\"comma.createConnect\",\"params\":{\"station\":\"ws1/st\",\"line\":\"example\",\"bind\":{\"runtime\":\"claude\"}}}")
+  comma_test_must(station.count("/comma/connects") == 1, "station mutation used its own transport")
+  station.answer("/comma/connects", 200, "{}")
+  let _ = r.h.rt.run_ready()
+  let _ = drain_and_emit(r.sess)
+  comma_test_must(emitted("\"id\":10,\"ok\"") == 1, "station mutation answered")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma runtime: a pending sign-out deletes the old SQLite DB before reading the app session" {
+  let r = CommaRig::new(kept=true, pending=true)
+  let db = encode_account_db_name("usr_1")
+  comma_test_must(!r.h.opens.contains(db) && r.h.deleted.contains(db), "old DB was purged before mount")
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.disk.get(COMMA_PENDING_SIGNOUT_KEY).is_none(), "old identity was cleared")
+  r.start()
+  comma_test_must(r.h.db_log_at("delete:" + db) < r.h.db_log_at("open:" + db), "a new sign-in opens a fresh database")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: offline startup mounts and dials the cached account" {
+  let auth_before : Array[(Int, Int)] = []
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    auth_before.push((rig.sess.core.auth.global_gen(), rig.sess.core.auth.vault_global_gen()))
+    rig.lease[0] = None
+    let docs : Map[String, String] = Map::new()
+    docs.set("me", me_json("usr_1", ["ws1"]))
+    rig.h.own_docs.set(encode_account_db_name("usr_1"), docs)
+    rig.h.workspaces.set("ws1", workspace_json("ws1", [IT_ST1]))
+  })
+  let (before_auth, before_vault) = auth_before[0]
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1"), "cached account mounts offline")
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/stations/me") == 0, "host has no bearer")
+  comma_test_must(r.sess.autodialed.contains("ws1/" + IT_ST1), "station dials from SQLite without a cloud read")
+  comma_test_must(r.sess.core.auth.global_gen() > before_auth && r.sess.core.auth.vault_global_gen() > before_vault, "cold mount advances both global generations")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: unread account storage preserves credentials until identity is confirmed" {
+  let key = "credential/usr_1/ws1"
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    rig.faults.push(("storage.get", COMMA_ACCOUNT_KEY))
+    rig.disk.set(key, "kept".to_bytes())
+    rig.sess.core.set_device_choice(comma_test_json("{\"credWorkspaces/usr_1\":[\"ws1\"]}"))
+    rig.sess.core.set_on_device_choice_saved(fn(_ : base_codec::Json) -> Result[Unit, String] { Ok(()) })
+  })
+  let me = r.fetch("/v1/comma/stations/me")
+  comma_test_must(r.sess.core.db_account_sub.is_none(), "the account read failed")
+  comma_test_must(r.disk.get(key).is_some() && !r.sess.core.queued_credential_keys().contains(key), "unknown identity leaves credentials alone")
+  r.faults.clear()
+  r.h.reply(me, 200, TEST_COMMA_ME)
+  r.storage()
+  let _ = r.answer("/v1/comma/workspaces/ws1/stations", TEST_COMMA_STATIONS)
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1") && r.disk.get(key).is_some(), "confirmed account keeps its credentials")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: sign-out finishes before a hung identify request and rejects its late answer" {
+  let r = CommaRig::new(kept=true)
+  let me = r.fetch("/v1/comma/stations/me")
+  send(r.h, r.sess, "{\"id\":22,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":22,\"ok\":null") == 1, "local sign-out answers before the network")
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.h.deleted.contains(encode_account_db_name("usr_1")), "local SQLite is already deleted")
+  r.h.reply(me, 200, TEST_COMMA_ME)
+  r.storage()
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.disk.get(COMMA_ACCOUNT_KEY).is_none(), "late identify cannot remount")
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations") == 0, "late identify starts no workspace work")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: sign-out can recover a previously unread account locally" {
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    rig.faults.push(("storage.get", COMMA_ACCOUNT_KEY))
+  })
+  let me = r.fetch("/v1/comma/stations/me")
+  comma_test_must(r.sess.core.db_account_sub.is_none(), "account was not mounted")
+  r.faults.clear()
+  send(r.h, r.sess, "{\"id\":23,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":23,\"ok\":null") == 1, "a local read lets sign-out finish while identify hangs")
+  comma_test_must(r.h.deleted.contains(encode_account_db_name("usr_1")), "the kept account's database was deleted")
+  r.h.reply(me, 200, TEST_COMMA_ME)
+  r.storage()
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.disk.get(COMMA_ACCOUNT_KEY).is_none(), "late identify cannot restore the unread account")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: each host SSE heartbeat restarts the sixty-second idle deadline" {
+  let r = CommaRig::new(transport=true)
+  r.start()
+  r.h.rt.advance(59000)
+  r.event(": heartbeat\n\n")
+  let late = r.read_next[0]
+  r.h.rt.advance(59999)
+  comma_test_must(r.closes[0] == 0, "heartbeat resets the deadline")
+  r.h.rt.advance(1)
+  comma_test_must(r.closes[0] == 1, "an idle host stream is closed")
+  r.h.rt.advance(sync::cloud_ws_backoff_ms(0))
+  r.start()
+  comma_test_must(r.read_next.length() == 1, "identify opens a replacement")
+  late(effect::Exit::Succeeded(Some("event: stations\ndata: {}\n\n".to_bytes())))
+  r.storage()
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/workspaces/ws1/stations") == 0, "late idle stream cannot refresh the replacement")
+  stop_runtime_session(r.sess)
+  r.h.rt.advance(60000)
+  comma_test_must(r.closes[0] == 2 && r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/stations/me") == 0, "stop closes the replacement and cancels its deadline")
+}
+
+test "B6e3b Comma R2: account replacement purges the mounted old database even if its account key vanished" {
+  let r = CommaRig::new(kept=true)
+  r.start()
+  r.disk.remove(COMMA_ACCOUNT_KEY)
+  g_session[0] = Some(r.sess)
+  refresh_comma_runtime()
+  let _ = r.answer("/v1/comma/stations/me", "{\"user\":{\"id\":\"usr_2\",\"email\":\"b@example.com\"}}")
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_2"), "replacement mounted")
+  comma_test_must(r.h.deleted.contains(encode_account_db_name("usr_1")), "old SQLite deleted without its kept key")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R2: a completed sign-out marker that cannot be cleared leaves the replacement mountable" {
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    rig.disk.set(COMMA_PENDING_SIGNOUT_KEY, "{\"kind\":\"sub\",\"sub\":\"former\",\"session\":\"old\",\"dbDeleted\":true}".to_bytes())
+    rig.faults.push(("storage.delete", COMMA_PENDING_SIGNOUT_KEY))
+  })
+  comma_test_must(r.disk.get(COMMA_PENDING_SIGNOUT_KEY).is_some(), "failed marker deletion is represented on disk")
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1"), "marker cleanup does not block a kept account")
+  comma_test_must(!r.h.deleted.contains(encode_account_db_name("usr_1")), "completed marker cannot purge the replacement")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R3: deferred device choice hydration preserves mounted user's offline credential" {
+  let key = "credential/usr_1/ws1"
+  let r = CommaRig::new(kept=true, setup=fn(rig : CommaRig) -> Unit {
+    rig.sess.core.set_device_choice_unread()
+    rig.disk.set("device/choice", "{\"credWorkspaces/usr_1\":[\"ws1\"]}".to_bytes())
+    rig.disk.set(key, "{\"device\":\"dev\",\"credential\":\"kept\",\"issued_at\":0,\"expires_at\":86400}".to_bytes())
+    rig.sess.core.set_on_device_choice_saved(fn(doc : base_codec::Json) -> Result[Unit, String] {
+      rig.disk.set("device/choice", base_codec::json_stringify(doc).to_bytes())
+      Ok(())
+    })
+    let _ = reconcile_station_autodial(rig.sess)
+  })
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1"), "cached account failed to mount")
+  comma_test_must(r.disk.contains(key), "cached account mounted but hydration removed its credential")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R3: host session replacement proceeds during a stalled identification" {
+  let r = CommaRig::new(kept=true, transport=true)
+  let old = r.fetch("/v1/comma/stations/me")
+  g_session[0] = Some(r.sess)
+  refresh_comma_runtime()
+  r.storage()
+  comma_test_must(r.h.fetches_of(TEST_COMMA_ORIGIN + "/v1/comma/stations/me") == 1, "host refresh starts a replacement request immediately")
+  let _ = r.answer("/v1/comma/stations/me", "{\"user\":{\"id\":\"usr_2\",\"email\":\"b@example.com\"}}")
+  r.h.reply(old,200,TEST_COMMA_ME)
+  r.storage()
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_2"), "late identification replaced the new account")
+  stop_runtime_session(r.sess)
+}
+
+test "B6e3b Comma R3: retrying explicit signout completes cleanup after a transient marker write error" {
+  let r = CommaRig::new(kept=true)
+  r.start()
+  r.faults.push(("storage.set", COMMA_PENDING_SIGNOUT_KEY))
+  send(r.h, r.sess, "{\"id\":60,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":60,\"error\":{\"code\":\"storage_error\"") == 1, "marker write failure must reach the caller")
+  comma_test_must(r.sess.core.db_account_sub == Some("usr_1") && r.disk.contains(COMMA_ACCOUNT_KEY), "marker must be durable before unmount")
+  comma_test_must(!r.h.deleted.contains(encode_account_db_name("usr_1")), "marker write failure must not delete the database")
+  r.faults.clear()
+  r.h.fail_delete.push(encode_account_db_name("usr_1"))
+  send(r.h, r.sess, "{\"id\":61,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":61,\"error\":{\"code\":\"storage_error\"") == 1, "database delete failure must reach the caller")
+  comma_test_must(r.sess.core.db_account_sub.is_none() && r.disk.contains(COMMA_PENDING_SIGNOUT_KEY), "failed deletion leaves a replayable marker")
+  send(r.h, r.sess, "{\"id\":62,\"call\":\"auth.signOut\",\"params\":{\"account\":\"usr_1\"}}")
+  r.storage()
+  comma_test_must(emitted("\"id\":62,\"ok\":null") == 1, "retry did not answer")
+  comma_test_must(!r.disk.contains(COMMA_ACCOUNT_KEY) && r.h.deleted.contains(encode_account_db_name("usr_1")), "successful retry left persisted account=" + r.disk.contains(COMMA_ACCOUNT_KEY).to_string() + " and database deleted=" + r.h.deleted.contains(encode_account_db_name("usr_1")).to_string())
+  stop_runtime_session(r.sess)
+}

@@ -16,7 +16,8 @@ public final class PermissionFlowController: ObservableObject {
     @Published public private(set) var droppedApps: [URL]
 
     /// The permission pane currently being guided.
-    @Published public private(set) var currentPane: PermissionFlowPane?
+    /// stillfail: internal(set) so unit tests can exercise panel views for a pane without launching System Settings.
+    @Published public internal(set) var currentPane: PermissionFlowPane?
 
     /// Drives the visibility of the "reopen settings" action.
     @Published var isSettingsFrontmost = false
@@ -27,6 +28,9 @@ public final class PermissionFlowController: ObservableObject {
     /// Drives the header icon animation while the app card is being dragged.
     @Published var isDraggingApp = false
 
+    /// stillfail: edge of System Settings where the floating panel sits, so the header arrow points at the window.
+    @Published var panelPlacementEdge: FloatingDropPanel.PlacementEdge = .below
+
     /// Drives the locale environment used by the floating SwiftUI panel.
     @Published public private(set) var localeIdentifier: String?
 
@@ -36,13 +40,42 @@ public final class PermissionFlowController: ObservableObject {
     private let tracker = SettingsWindowTracker()
 
     private var panel: FloatingDropPanel?
+    /// stillfail: tracks whether showPanel() is active so lazy panel creation and queued tracker callbacks respect closePanel().
+    private var isFlowActive = false
+    /// stillfail: exposed for tests checking whether the panel stays hidden until System Settings is tracked.
+    var isPanelVisible: Bool { panel?.isVisible == true }
+    /// stillfail: deadline fallback so the drag panel appears at screen bottom if System Settings frame tracking stalls.
+    static let trackingFallbackDelay: TimeInterval = 1.5
+    private let scheduleFallback: (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
+    private let presentFallback: (PermissionFlowController) -> Void
+    private var cancelFallback: (() -> Void)?
     private var pendingLaunchSourceFrame: CGRect?
     private var previousFrontmostApplicationPID: pid_t?
     private var previousFrontmostApplicationBundleIdentifier: String?
     private var cancellables = Set<AnyCancellable>()
 
-    public init(configuration: PermissionFlowConfiguration = .init()) {
+    public convenience init(configuration: PermissionFlowConfiguration = .init()) {
+        self.init(
+            configuration: configuration,
+            scheduleFallback: { delay, action in
+                // stillfail: timer: deadline fallback if System Settings frame tracking does not report a window.
+                let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
+                    Task { @MainActor in action() }
+                }
+                return { timer.invalidate() }
+            },
+            presentFallback: { $0.ensurePanel().showAtScreenBottom() }
+        )
+    }
+
+    init(
+        configuration: PermissionFlowConfiguration = .init(),
+        scheduleFallback: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void,
+        presentFallback: @escaping (PermissionFlowController) -> Void = { $0.ensurePanel().showAtScreenBottom() }
+    ) {
         self.configuration = configuration
+        self.scheduleFallback = scheduleFallback
+        self.presentFallback = presentFallback
         self.droppedApps = configuration.requiredAppURLs.uniqueAppURLs()
         self.localeIdentifier = configuration.localeIdentifier
 
@@ -78,33 +111,37 @@ public final class PermissionFlowController: ObservableObject {
         SystemSettings.open(url: pane.settingsURL)
 
         Self.activeController = self
-        showPanel()
+        // stillfail: start tracking before showing so an already-open System Settings frame is known immediately,
+        // and cold launches wait for the tracked frame instead of flashing a centered floating panel over the window.
         tracker.startTracking(promptIfNeeded: configuration.promptForAccessibilityTrust)
+        showPanel()
     }
 
     /// Shows the panel immediately. If the target System Settings frame is
     /// already known, the panel is positioned or animated into place at once.
     public func showPanel() {
-        if panel == nil {
-            panel = FloatingDropPanel(controller: self)
-        }
-
-        guard let panel else { return }
+        isFlowActive = true
 
         if let settingsFrame = tracker.currentFrame {
-            presentPanel(panel, for: settingsFrame)
+            presentPanel(for: settingsFrame)
             return
         }
 
         if let sourceFrame = pendingLaunchSourceFrame {
-            panel.show(at: sourceFrame)
-        } else {
-            panel.center()
-            panel.show()
+            cancelTrackingFallback()
+            ensurePanel().show(at: sourceFrame)
+            return
         }
+        // stillfail: without a tracked System Settings frame or source frame, keep the panel hidden until
+        // tracker.onFrameChange delivers the real settingsFrame. If tracking stalls (for example System Settings
+        // is on another Space), fall back to the bottom of the screen after trackingFallbackDelay so the user is
+        // never stranded without the drag card.
+        armTrackingFallback()
     }
 
     public func closePanel(returnToPreviousApp: Bool = false) {
+        isFlowActive = false
+        cancelTrackingFallback()
         tracker.stopTracking()
         panel?.close()
         panel = nil
@@ -181,8 +218,8 @@ public final class PermissionFlowController: ObservableObject {
     private func bindTrackerCallbacks() {
         tracker.onFrameChange = { [weak self] frame in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.presentPanel(self.panel, for: frame)
+                guard let self, self.isFlowActive else { return }
+                self.presentPanel(for: frame)
             }
         }
         tracker.onTrackingEnded = { [weak self] in
@@ -233,8 +270,16 @@ public final class PermissionFlowController: ObservableObject {
             .activate(options: [.activateIgnoringOtherApps])
     }
 
-    private func presentPanel(_ panel: FloatingDropPanel?, for settingsFrame: CGRect) {
-        guard let panel else { return }
+    private func ensurePanel() -> FloatingDropPanel {
+        if let panel { return panel }
+        let created = FloatingDropPanel(controller: self)
+        panel = created
+        return created
+    }
+
+    private func presentPanel(for settingsFrame: CGRect) {
+        cancelTrackingFallback()
+        let panel = ensurePanel()
 
         if let sourceFrame = pendingLaunchSourceFrame {
             panel.present(from: sourceFrame, to: settingsFrame)
@@ -242,6 +287,20 @@ public final class PermissionFlowController: ObservableObject {
         } else {
             panel.snap(to: settingsFrame)
         }
+    }
+
+    private func armTrackingFallback() {
+        cancelTrackingFallback()
+        cancelFallback = scheduleFallback(Self.trackingFallbackDelay) { [weak self] in
+            guard let self, self.isFlowActive, !self.isPanelVisible else { return }
+            self.cancelFallback = nil
+            self.presentFallback(self)
+        }
+    }
+
+    private func cancelTrackingFallback() {
+        cancelFallback?()
+        cancelFallback = nil
     }
 
     private func updateFrontmostAppState() {

@@ -1,0 +1,1089 @@
+// The vault through the public `handle_wire` entry, on a virtual clock with a stand-in station that keeps vaults as the
+// station's routes do (`/vault/*`), a stand-in host keeping this device's box key (`VaultHost`) and alice's workspace in
+// safe mode (`lw_core`): a vault made, an item kept, read, opened, the vault locked, deleted; the stations brought what
+// they lack; a record that cannot be read never written over; every answer taken only under the account, authorization
+// and vault it was asked under. Every check is a `panic` of its own (`vt_must`), kept in release builds.
+
+import "base_codec"
+import "effect"
+import "form"
+import "mesh"
+import "protocol"
+import "sql"
+import "store"
+import "vault_core"
+
+fn vt_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+/// A station keeping vaults (`station/src/api/routes/vault.ts` in brief): the next version of each vault and item
+/// taken, a copy (`?copy=1`) of any later one, a version not the next refused `vault_conflict`.
+struct VtStation {
+  vaults : Map[String, base_codec::Json]
+  items : Map[String, base_codec::Json]
+  boxes : Array[base_codec::Json]
+  plain : Map[String, base_codec::Json]
+  requests : Array[base_codec::Json]
+  seen : Array[String]
+  bodies : Array[String]
+  mut down : Bool
+  mut no_vaults : Bool
+  held : Array[() -> Unit]
+  mut hold : Bool
+  // (a plain item's read answered 2xx with no item; an item's write or copy answered 2xx with no item, or with one
+  // missing its ciphertext and signature)
+  mut plain_no_item : Bool
+  mut items_no_receipt : Bool
+  mut broken_receipt : Bool
+  // (an item's write answered with a later tombstone of it, signed by what this hands back; an older one it holds)
+  tomb : Array[(base_codec::Json) -> base_codec::Json]
+  mut stale_receipt : Bool
+  // (asks to join, their dismissals and key asks it keeps; a decision told of a request it no longer has refused)
+  joins : Array[base_codec::Json]
+  dismisses : Array[base_codec::Json]
+  asks : Array[base_codec::Json]
+  mut gone : Bool
+  // (an item's write refused as a station failing would)
+  mut refuse_items : Bool
+  // (a certificate's and a key ask's receipt given back with its fields in another order)
+  mut reorder : Bool
+  // (what a key ask's write is answered with next, in order, in place of its own receipt)
+  ask_said : Array[(Int, base_codec::Json)]
+  // (what a route not of the vault answers, `<method> <path>` to its status and body)
+  routes : Map[String, (Int, String)]
+  // (what `GET /vault/boxes` says beside the certificates: `chains`, `ownChains`, `chainPaths`)
+  boxes_more : Array[(String, base_codec::Json)]
+}
+
+fn VtStation::new() -> VtStation {
+  VtStation::{
+    vaults: Map::new(),
+    items: Map::new(),
+    boxes: [],
+    plain: Map::new(),
+    requests: [],
+    seen: [],
+    bodies: [],
+    down: false,
+    no_vaults: false,
+    held: [],
+    hold: false,
+    plain_no_item: false,
+    items_no_receipt: false,
+    broken_receipt: false,
+    tomb: [],
+    stale_receipt: false,
+    joins: [],
+    dismisses: [],
+    asks: [],
+    gone: false,
+    refuse_items: false,
+    reorder: false,
+    ask_said: [],
+    routes: Map::new(),
+    boxes_more: [],
+  }
+}
+
+fn vt_reply(status : Int, body : base_codec::Json) -> effect::Exit[HttpReply] {
+  effect::Exit::Succeeded(HttpReply::{ status: status, headers: [], body: base_codec::json_stringify(body).to_bytes() })
+}
+
+fn vt_query(p : String, k : String) -> Option[String] {
+  match p.index_of("?") {
+    i if i >= 0 => {
+      for part in p.slice(i + 1, p.length()).split("&") {
+        if part.starts_with(k + "=") {
+          return Some(part.slice(k.length() + 1, part.length()))
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// `j`'s fields in the reverse order (the same record, written otherwise).
+fn vt_reordered(j : base_codec::Json) -> base_codec::Json {
+  let fs = vj_fields(Some(j))
+  let out : Array[(String, base_codec::Json)] = []
+  let mut i = fs.length() - 1
+  while i >= 0 {
+    out.push(fs[i])
+    i -= 1
+  }
+  base_codec::json_obj(out)
+}
+
+fn VtStation::answer(self : VtStation, m : String, p : String, body : base_codec::Json) -> effect::Exit[HttpReply] {
+  let path = match p.index_of("?") {
+    i if i >= 0 => p.slice(0, i)
+    _ => p
+  }
+  match self.routes.get(m + " " + path) {
+    Some((status, text)) => return effect::Exit::Succeeded(HttpReply::{ status: status, headers: [], body: text.to_bytes() })
+    None => ()
+  }
+  let copy = vt_query(p, "copy") == Some("1")
+  let list = fn(m : Map[String, base_codec::Json], keep : (base_codec::Json) -> Bool) -> base_codec::Json {
+    let out : Array[base_codec::Json] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(v) => if keep(v) { out.push(v) }
+        None => ()
+      }
+    }
+    base_codec::json_arr(out)
+  }
+  match (m, path) {
+    ("GET", "/vault/plain") => {
+      let rows : Array[base_codec::Json] = []
+      for k in self.plain.keys() {
+        match self.plain.get(k) {
+          Some(r) => {
+            let fs : Array[(String, base_codec::Json)] = []
+            for f in vj_fields(Some(r)) {
+              if f.0 != "fields" {
+                fs.push(f)
+              }
+            }
+            rows.push(base_codec::json_obj(fs))
+          }
+          None => ()
+        }
+      }
+      vt_reply(200, base_codec::json_obj([("items", base_codec::json_arr(rows))]))
+    }
+    ("GET", "/vault/plain/item") =>
+    if self.plain_no_item {
+      vt_reply(200, base_codec::json_obj([]))
+    } else {
+      match self.plain.get(match vt_query(p, "id") { Some(x) => x; None => "" }) {
+        Some(r) => vt_reply(200, base_codec::json_obj([("item", r)]))
+        None => vt_reply(404, base_codec::json_obj([("error", base_codec::json_str("no item")), ("code", base_codec::json_str("vault_unknown"))]))
+      }
+    }
+    ("PUT", "/vault/plain") => {
+      let id = vj_text(body, "id")
+      self.plain.set(id, body)
+      vt_reply(200, base_codec::json_obj([("item", body)]))
+    }
+    ("GET", "/vault/requests") => vt_reply(200, base_codec::json_obj([("requests", base_codec::json_arr(self.requests))]))
+    ("GET", "/vault/vaults") =>
+    if self.no_vaults {
+      vt_reply(409, base_codec::json_obj([("error", base_codec::json_str("no lock pinned")), ("code", base_codec::json_str("vault_needs_lock"))]))
+    } else {
+      vt_reply(200, base_codec::json_obj([("vaults", list(self.vaults, fn(_v : base_codec::Json) -> Bool { true }))]))
+    }
+    ("GET", "/vault/items") => {
+      let only = vt_query(p, "vault")
+      vt_reply(200, base_codec::json_obj([("items", list(self.items, fn(i : base_codec::Json) -> Bool {
+        match only {
+          Some(o) => vj_field(i, "vault") == Some(o)
+          None => true
+        }
+      }))]))
+    }
+    ("GET", "/vault/boxes") => {
+      let fs : Array[(String, base_codec::Json)] = [("boxes", base_codec::json_arr(self.boxes))]
+      for f in self.boxes_more {
+        fs.push(f)
+      }
+      vt_reply(200, base_codec::json_obj(fs))
+    }
+    ("PUT", "/vault/boxes") => {
+      self.boxes.push(body)
+      vt_reply(200, base_codec::json_obj([("box", if self.reorder { vt_reordered(body) } else { body })]))
+    }
+    ("GET", "/vault/asks") => vt_reply(200, base_codec::json_obj([("asks", base_codec::json_arr(self.asks))]))
+    ("PUT", "/vault/asks") => {
+      if self.ask_said.length() > 0 {
+        let said = self.ask_said[0]
+        let rest = self.ask_said.copy()
+        self.ask_said.clear()
+        for i in 1..<rest.length() {
+          self.ask_said.push(rest[i])
+        }
+        return vt_reply(said.0, said.1)
+      }
+      self.asks.push(body)
+      vt_reply(200, base_codec::json_obj([("ask", if self.reorder { vt_reordered(body) } else { body })]))
+    }
+    ("GET", "/vault/joins") => vt_reply(200, base_codec::json_obj([("joins", base_codec::json_arr(self.joins)), ("dismisses", base_codec::json_arr(self.dismisses))]))
+    ("PUT", "/vault/joins") => {
+      self.joins.push(body)
+      vt_reply(200, base_codec::json_obj([("join", body)]))
+    }
+    ("PUT", "/vault/joins/dismiss") => {
+      self.dismisses.push(body)
+      vt_reply(200, base_codec::json_obj([("dismiss", body)]))
+    }
+    ("POST", "/vault/grants") | ("POST", "/vault/denials") | ("POST", "/vault/saves") | ("POST", "/vault/described") | ("POST", "/vault/removed") |
+    ("POST", "/vault/browses") =>
+    if self.gone {
+      vt_reply(409, base_codec::json_obj([("error", base_codec::json_str("no such request")), ("code", base_codec::json_str("vault_refused"))]))
+    } else {
+      vt_reply(200, base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+    }
+    ("GET", "/vault/uses") => vt_reply(200, base_codec::json_obj([("uses", base_codec::json_arr([]))]))
+    ("GET", "/vault/cross-uses") => vt_reply(200, base_codec::json_obj([("uses", base_codec::json_arr([]))]))
+    ("POST", "/vault/vaults/latest") => vt_reply(200, base_codec::json_obj([("vaults", base_codec::json_arr([]))]))
+    ("PUT", "/vault/vaults") => {
+      let id = vj_text(body, "id")
+      let next_ok = match self.vaults.get(id) {
+        None => copy || vj_num(body, "seq") == 0L
+        Some(had) => if copy { vj_num(body, "seq") > vj_num(had, "seq") } else { vj_num(body, "seq") == vj_num(had, "seq") + 1L }
+      }
+      if !next_ok {
+        return vt_reply(409, base_codec::json_obj([("error", base_codec::json_str("not the next")), ("code", base_codec::json_str("vault_conflict"))]))
+      }
+      self.vaults.set(id, body)
+      vt_reply(200, base_codec::json_obj([("vault", body)]))
+    }
+    ("PUT", "/vault/items") => {
+      if self.refuse_items {
+        return vt_reply(500, base_codec::json_obj([("error", base_codec::json_str("disk full"))]))
+      }
+      let key = vj_text(body, "vault") + "/" + vj_text(body, "id")
+      let next_ok = match self.items.get(key) {
+        None => copy || vj_num(body, "version") == 0L
+        Some(had) => if copy { vj_num(body, "version") > vj_num(had, "version") } else { vj_num(body, "version") == vj_num(had, "version") + 1L }
+      }
+      if !next_ok {
+        return vt_reply(409, base_codec::json_obj([("error", base_codec::json_str("not the next")), ("code", base_codec::json_str("vault_conflict"))]))
+      }
+      if self.items_no_receipt {
+        return vt_reply(200, base_codec::json_obj([]))
+      }
+      if self.tomb.length() > 0 {
+        let t = (self.tomb[0])(body)
+        self.items.set(key, t)
+        return vt_reply(200, base_codec::json_obj([("item", t)]))
+      }
+      if self.stale_receipt {
+        match self.items.get(key) {
+          Some(had) => return vt_reply(200, base_codec::json_obj([("item", had)]))
+          None => ()
+        }
+      }
+      if self.broken_receipt {
+        return vt_reply(200, base_codec::json_obj([("item", base_codec::json_obj([("v", base_codec::json_int(1)), ("ws", base_codec::json_str(vj_text(body, "ws"))), ("vault", base_codec::json_str(vj_text(body, "vault"))), ("id", base_codec::json_str(vj_text(body, "id"))), ("version", base_codec::json_int64(vj_num(body, "version"))), ("epoch", base_codec::json_int64(vj_num(body, "epoch")))]))]))
+      }
+      self.items.set(key, body)
+      vt_reply(200, base_codec::json_obj([("item", body)]))
+    }
+    _ => vt_reply(404, base_codec::json_obj([("error", base_codec::json_str("no route " + p))]))
+  }
+}
+
+fn VtStation::transport(self : VtStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, p : String, _h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      self.seen.push(m + " " + p)
+      self.bodies.push(bytes_to_str(b))
+      if self.down {
+        k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+        return
+      }
+      let body = if b.length() == 0 {
+        base_codec::json_null()
+      } else {
+        match base_codec::json_parse(bytes_to_str(b)) {
+          base_codec::JsonParseResult::Ok(j) => j
+          base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+        }
+      }
+      let ans = self.answer(m, p, body)
+      if self.hold {
+        self.held.push(fn() -> Unit { k(ans) })
+      } else {
+        k(ans)
+      }
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+fn VtStation::count(self : VtStation, prefix : String) -> Int {
+  let mut n = 0
+  for s in self.seen {
+    if s.starts_with(prefix) {
+      n += 1
+    }
+  }
+  n
+}
+
+/// A stand-in host keeping this device's box key: the person asked as its private half is read (`asked`), refusing
+/// where told (`refuse`), holding the read where told (`hold`).
+struct VtHost {
+  storage : Map[String, Bytes]
+  secure : Map[String, Bytes]
+  asked : Array[String]
+  mut refuse : Option[String]
+  mut hold : Bool
+  held : Array[() -> Unit]
+  mut drawn : Int
+  // (the storage's writes refused with these words while set)
+  mut fail_set : Option[String]
+  // (what went out on the net, and what each URL answers)
+  fetched : Array[(String, String)]
+  answers : Map[String, String]
+  // (the storage's reads and the net's answers held in `held` while set)
+  mut hold_get : Bool
+  mut hold_fetch : Bool
+  // (the storage's writes held in `held` while set, written as let go of)
+  mut hold_set : Bool
+  // (every key the storage was read of, in order)
+  gets : Array[String]
+  // (the storage's reads refused with these words while set)
+  mut fail_get : Option[String]
+  // (the secure storage's deletions held in `held` while set)
+  mut hold_delete : Bool
+  // (while set, `hold_get` holds the reads of this key alone)
+  mut hold_only : Option[String]
+}
+
+fn VtHost::new() -> VtHost {
+  VtHost::{ storage: Map::new(), secure: Map::new(), asked: [], refuse: None, hold: false, held: [], drawn: 0, fail_set: None, fetched: [], answers: Map::new(), hold_get: false, hold_fetch: false, hold_set: false, gets: [], fail_get: None, hold_delete: false, hold_only: None }
+}
+
+fn VtHost::host(self : VtHost) -> VaultHost {
+  VaultHost::{
+    storage_get: fn(key : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit {
+      self.gets.push(key)
+      match self.fail_get {
+        Some(w) => {
+          k(Err(w))
+          return
+        }
+        None => ()
+      }
+      if self.hold_get && (match self.hold_only { Some(o) => o == key; None => true }) {
+        // (what is kept as it was asked: a write after it is not seen by it)
+        let then = self.storage.get(key)
+        self.held.push(fn() -> Unit { k(Ok(then)) })
+      } else {
+        k(Ok(self.storage.get(key)))
+      }
+    },
+    storage_set: fn(key : String, v : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit {
+      match self.fail_set {
+        Some(w) => {
+          k(Err(w))
+          return
+        }
+        None => ()
+      }
+      if self.hold_set {
+        self.held.push(fn() -> Unit {
+          self.storage.set(key, v)
+          k(Ok(()))
+        })
+        return
+      }
+      self.storage.set(key, v)
+      k(Ok(()))
+    },
+    storage_delete: fn(key : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+      self.storage.remove(key)
+      k(Ok(()))
+    },
+    secure_get: fn(key : String, reason : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit {
+      self.asked.push(reason)
+      let answer = fn() -> Unit {
+        match self.refuse {
+          Some(w) => k(Err(w))
+          None =>
+          match self.secure.get(key) {
+            Some(b) => {
+              // (a copy: the core wipes what it is given)
+              let c = Bytes::new(b.length())
+              for i in 0..<b.length() {
+                c[i] = b[i]
+              }
+              k(Ok(Some(c)))
+            }
+            None => k(Ok(None))
+          }
+        }
+      }
+      if self.hold {
+        self.held.push(answer)
+      } else {
+        answer()
+      }
+    },
+    secure_set: fn(key : String, v : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit {
+      let c = Bytes::new(v.length())
+      for i in 0..<v.length() {
+        c[i] = v[i]
+      }
+      self.secure.set(key, c)
+      k(Ok(()))
+    },
+    secure_delete: fn(key : String, k : (Result[Unit, String]) -> Unit) -> Unit {
+      if self.hold_delete {
+        self.held.push(fn() -> Unit {
+          self.secure.remove(key)
+          k(Ok(()))
+        })
+        return
+      }
+      match self.fail_set {
+        Some(w) => k(Err(w))
+        None => {
+          self.secure.remove(key)
+          k(Ok(()))
+        }
+      }
+    },
+    random: fn(n : Int) -> Bytes {
+      self.drawn += 1
+      let b = Bytes::new(n)
+      for i in 0..<n {
+        b[i] = ((self.drawn * 31 + i * 7 + 1) & 0xFF) as Byte
+      }
+      b
+    },
+    fetch: fn(_m : String, url : String, _h : Array[(String, String)], body : Bytes, k : (Result[(Int, Bytes), String]) -> Unit) -> Unit {
+      self.fetched.push((url, bytes_to_str(body)))
+      let answer = fn() -> Unit {
+        match self.answers.get(url) {
+          Some(a) => k(Ok((200, a.to_bytes())))
+          None => k(Err("offline"))
+        }
+      }
+      if self.hold_fetch {
+        self.held.push(answer)
+      } else {
+        answer()
+      }
+    },
+  }
+}
+
+fn vt_box_priv() -> Bytes {
+  lw_seed(97)
+}
+
+fn vt_box_pub() -> String {
+  match vault_core::box_public(vt_box_priv()) {
+    Ok(p) => p
+    Err(e) => panic("box: " + e)
+  }
+}
+
+/// This device's (alice's first app's) box certificate, signed with its lock key.
+fn vt_cert(k : LwKeys, at : Int) -> base_codec::Json {
+  let rec = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(LW_WS)),
+    ("device", form::Json::Str(lw_pub_hex(k.a1_base))),
+    ("box", form::Json::Str(vt_box_pub())),
+    ("at", form::Json::Num(at.to_double())),
+  ])
+  match vault_core::sign_record(k.a1_sign, vault_core::tag_box, rec) {
+    Ok(r) => form_to_codec(r)
+    Err(e) => panic("cert: " + e)
+  }
+}
+
+/// Alice's core (`lw_core`'s: her workspace in safe mode, this device her first app) over `st`, keeping keys through `h`,
+/// the box key kept there already.
+fn vt_core(rt : effect::Runtime, name : String, st : VtStation, h : VtHost) -> ClientCore {
+  let k = lw_keys()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open: " + e.to_string())
+  }
+  let core = ClientCore::new(LW_WS, LW_WS + "/" + LW_ST, rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core.membership.set_role(LW_WS, "owner")
+  let g = lw_genesis(k, LW_WS)
+  match core.apply_lock_chain([g], lw_hash(g)) {
+    Ok(_) => ()
+    Err(e) => panic("genesis: " + e)
+  }
+  let _ = core.set_device_identity(lw_pub_hex(k.a1_base), Some(ed25519_key_id(k.a1_sign)))
+  core.set_lock_signer(Some(fn(b : Bytes) -> Option[Bytes] {
+    let (_, sig) = mesh::ed25519_sign(k.a1_sign, b)
+    Some(sig)
+  }))
+  let raw = "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"members\":[{\"sub\":\"u-alice\",\"email\":\"alice@example.com\",\"name\":\"Alice\",\"role\":\"owner\"},{\"sub\":\"u-bob\",\"email\":\"bob@example.com\",\"name\":\"Bob\",\"role\":\"member\"}],\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"Station One\"}]}"
+  let _ = core.db.run(sql_workspace_put(), params=[base_codec::json_str(LW_WS), base_codec::json_str(raw), base_codec::json_int64(1000L)])
+  h.secure.set("vault-box", vt_box_priv())
+  h.storage.set("vault-box-pub", vt_box_pub().to_bytes())
+  core.set_vault_host(h.host())
+  st.boxes.push(vt_cert(k, 100))
+  core
+}
+
+fn vt_addr() -> String {
+  LW_WS + "/" + LW_ST
+}
+
+fn vt_call(core : ClientCore, id : Int, name : String, params : String) -> base_codec::Json {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"" + name + "\",\"params\":" + params + "}") {
+    Some((txt, _)) =>
+    match base_codec::json_parse(txt) {
+      base_codec::JsonParseResult::Ok(j) => return j
+      base_codec::JsonParseResult::Err(_) => panic("answer: " + txt)
+    }
+    None => ()
+  }
+  let _ = core.rt.run_ready()
+  let evs = core.drain_pending_wire_events()
+  for i in 0..<evs.length() {
+    match base_codec::json_parse(evs[i].0) {
+      base_codec::JsonParseResult::Ok(j) =>
+      match base_codec::json_get(j, "id") {
+        Some(base_codec::Json::Num(n, _)) => if n.to_int() == id { return j }
+        _ => ()
+      }
+      base_codec::JsonParseResult::Err(_) => ()
+    }
+  }
+  base_codec::json_null()
+}
+
+fn vt_ok(a : base_codec::Json) -> base_codec::Json {
+  match base_codec::json_get(a, "ok") {
+    Some(v) => v
+    None => panic("not ok: " + base_codec::json_stringify(a))
+  }
+}
+
+fn vt_code(a : base_codec::Json) -> String {
+  match base_codec::json_get(a, "error") {
+    Some(e) => vj_text(e, "code")
+    None => ""
+  }
+}
+
+fn vt_topic(core : ClientCore, id : Int, topic : String, more : String) -> String {
+  match core.handle_wire("{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"" + topic + "\",\"workspace\":\"" + LW_WS + "\"" + more + "}}") {
+    Some((txt, _)) => txt
+    None => ""
+  }
+}
+
+fn vt_ws() -> String {
+  "\"workspace\":\"" + LW_WS + "\""
+}
+
+/// A vault made of what `core` holds: its id.
+fn vt_made(core : ClientCore, st : VtStation) -> String {
+  let made = vt_ok(vt_call(core, 10, "vault.create", "{" + vt_ws() + ",\"name\":\"Personal\"}"))
+  let id = vj_text(made, "id")
+  vt_must(id.starts_with("v_") && st.vaults.get(id).is_some(), "made on the station: " + base_codec::json_stringify(made))
+  id
+}
+
+test "vault: made, an item kept and opened, locked, opened again only as the person is asked, deleted" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-main", st, h)
+  // shown: the station read, this device's certificate vouched for by the lock: set up, nothing made yet
+  let first = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  vt_must(st.count("GET /vault/vaults") >= 1 && st.count("GET /vault/boxes") >= 1, "read as shown: " + st.seen.join(" | "))
+  let shown = vt_topic(core, 2, "vaults", "")
+  vt_must(shown.contains("\"setUp\":true") && shown.contains("\"canSign\":true") && shown.contains("\"vaults\":[]"), "set up, none yet: " + shown + " / " + first)
+  // made: its key sealed to this device's box key, held, and kept unsealed a while
+  let id = vt_made(core, st)
+  let v = match st.vaults.get(id) {
+    Some(x) => x
+    None => panic("no vault")
+  }
+  vt_must(vault_keys(v).length() == 1 && vj_text(v, "owner") == "u-alice", "sealed to this device alone: " + base_codec::json_stringify(v))
+  let row = vt_topic(core, 3, "vaults", "")
+  vt_must(row.contains("\"name\":\"Personal\"") && row.contains("\"keyed\":true") && row.contains("\"open\":true") && row.contains("\"stationName\":\"Station One\""), "shown keyed and open: " + row)
+  // an item kept: encrypted, its secret nowhere on the wire
+  let put = vt_ok(vt_call(core, 11, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"token\",\"name\":\"GH\",\"fields\":{\"value\":\"s3cret-tok\"}},\"listing\":{\"name\":\"GH\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[],\"env\":\"GH_TOKEN\"}}"))
+  vt_must(vj_num(put, "version") == 0L, "version 0: " + base_codec::json_stringify(put))
+  for b in st.bodies {
+    vt_must(!b.contains("s3cret-tok"), "no secret on the wire: " + b)
+  }
+  vt_must(h.asked.length() == 0, "nobody asked while its key is unsealed here")
+  let items = vt_topic(core, 4, "vaultItems", ",\"vault\":\"" + id + "\"")
+  vt_must(items.contains("\"name\":\"GH\"") && items.contains("\"open\":true") && items.contains("\"kindText\""), "listed by name: " + items)
+  // locked: the key wiped, the vault's generation moved on; the listing alone shown
+  let _ = vt_ok(vt_call(core, 12, "vault.lock", "{" + vt_ws() + "}"))
+  vt_must(core.vault.keys.length() == 0, "every key let go of")
+  let locked = vt_topic(core, 5, "vaultItems", ",\"vault\":\"" + id + "\"")
+  vt_must(locked.contains("\"open\":false") && locked.contains("\"name\":\"GH\""), "shut, its listing's name: " + locked)
+  // opened: the person asked once, the plain as kept, its fields as its page shows them
+  let opened = vt_ok(vt_call(core, 13, "vault.open", "{" + vt_ws() + ",\"item\":\"" + vj_text(put, "id") + "\"}"))
+  vt_must(h.asked.length() == 1, "asked once: " + h.asked.join(" | "))
+  match base_codec::json_get(opened, "plain") {
+    Some(p) => vt_must(base_codec::json_stringify(p).contains("s3cret-tok"), "its plain: " + base_codec::json_stringify(p))
+    None => panic("no plain")
+  }
+  vt_must(base_codec::json_get(opened, "shown").is_some() && vj_text(opened, "kindText").length() > 0, "shown and its kind in words: " + base_codec::json_stringify(opened))
+  // the person saying no: nothing opened
+  let _ = vt_ok(vt_call(core, 14, "vault.lock", "{" + vt_ws() + "}"))
+  h.refuse = Some("user_cancelled")
+  let refused = vt_call(core, 15, "vault.open", "{" + vt_ws() + ",\"item\":\"" + vj_text(put, "id") + "\"}")
+  vt_must(vt_code(refused).length() > 0 && base_codec::json_get(refused, "ok").is_none(), "refused: " + base_codec::json_stringify(refused))
+  vt_must(core.vault.keys.length() == 0, "nothing kept")
+  h.refuse = None
+  // its longest grant set, the item deleted, then the vault
+  let _ = vt_ok(vt_call(core, 16, "vault.setLasts", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"lasts\":\"hour\"}"))
+  match st.vaults.get(id) {
+    Some(x) => vt_must(vj_text(x, "lasts") == "hour" && vj_num(x, "seq") == 1L, "next version: " + base_codec::json_stringify(x))
+    None => panic("gone")
+  }
+  let del = vt_ok(vt_call(core, 17, "vault.deleteItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"item\":\"" + vj_text(put, "id") + "\"}"))
+  vt_must(vj_num(del, "version") == 1L, "deleted as its next version")
+  let none_left = vt_topic(core, 6, "vaultItems", ",\"vault\":\"" + id + "\"")
+  vt_must(none_left.contains("\"items\":[]"), "no item left: " + none_left)
+  // (another item kept, its key unsealed again, the person asked: the vault deleted with an item in it)
+  let _ = vt_ok(vt_call(core, 19, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"token\",\"name\":\"B\",\"fields\":{\"value\":\"b\"}}}"))
+  vt_must(core.vault.keys.length() == 1, "unsealed again")
+  let gone = vt_ok(vt_call(core, 18, "vault.delete", "{" + vt_ws() + ",\"vault\":\"" + id + "\"}"))
+  vt_must(vj_text(gone, "deleted") == id, "deleted")
+  vt_must(core.vault.keys.length() == 0, "its key let go of with it")
+  match st.vaults.get(id) {
+    Some(x) => vt_must(vj_true(x, "deleted") && vault_keys(x).length() == 0 && vj_num(x, "epoch") == 1L, "deleted, keyed to none: " + base_codec::json_stringify(x))
+    None => panic("gone")
+  }
+  let after = vt_topic(core, 7, "vaults", "")
+  vt_must(after.contains("\"vaults\":[]"), "none shown: " + after)
+}
+
+test "vault: what a station says is checked against the lock; a forged vault, item or certificate is never held over what is" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-forged", st, h)
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  let id = vt_made(core, st)
+  let good = match st.vaults.get(id) {
+    Some(x) => x
+    None => panic("no vault")
+  }
+  // a version of the same seq signed by bob's key (not its owner's device): told by the stream, not taken
+  let fs = vj_fields(Some(good)).copy()
+  base_codec::json_obj_set(fs, "name", base_codec::json_str("Forged"))
+  base_codec::json_obj_set(fs, "seq", base_codec::json_int(1))
+  let forged = match vault_core::sign_record(lw_keys().b_sign, vault_core::tag_vault, codec_to_form(base_codec::json_obj(fs))) {
+    Ok(r) => form_to_codec(r)
+    Err(e) => panic(e)
+  }
+  core.station_memory_told(vt_addr(), "vault", forged)
+  let _ = rt.run_ready()
+  let shown = vt_topic(core, 2, "vaults", "")
+  vt_must(shown.contains("\"name\":\"Personal\"") && !shown.contains("Forged"), "the forged later version not held: " + shown)
+  // an item of no signer of the vault's told: not listed
+  let item = base_codec::json_obj([
+    ("v", base_codec::json_int(1)), ("ws", base_codec::json_str(LW_WS)), ("vault", base_codec::json_str(id)), ("id", base_codec::json_str("i_forged")),
+    ("version", base_codec::json_int(0)), ("epoch", base_codec::json_int(0)), ("ct", base_codec::json_str("AAAA")),
+    ("listing", base_codec::json_obj([("name", base_codec::json_str("Evil")), ("kind", base_codec::json_str("token")), ("modes", base_codec::json_arr([])), ("hosts", base_codec::json_arr([]))])),
+    ("at", base_codec::json_int(5)),
+  ])
+  let signed_item = match vault_core::sign_record(lw_seed(201), vault_core::tag_item, codec_to_form(item)) {
+    Ok(r) => form_to_codec(r)
+    Err(e) => panic(e)
+  }
+  core.station_memory_told(vt_addr(), "vault-item", signed_item)
+  let _ = rt.run_ready()
+  // (kept as heard, never listed: the page lists only items the rules take)
+  let listed = vt_topic(core, 3, "vaultItems", ",\"vault\":\"" + id + "\"")
+  vt_must(!listed.contains("Evil") || listed.contains("\"items\":[]"), "the forged item: " + listed)
+  // a request pending told: shown waiting; settled: gone, never shown again
+  let req = base_codec::json_obj([
+    ("id", base_codec::json_str("r1")), ("vault", base_codec::json_str(id)), ("item", base_codec::json_str("i1")), ("session", base_codec::json_str("s1")),
+    ("chat", base_codec::json_str("c1")), ("mode", base_codec::json_str("env")), ("reason", base_codec::json_str("deploy")), ("hosts", base_codec::json_arr([])),
+    ("at", base_codec::json_int(9)), ("status", base_codec::json_str("pending")),
+  ])
+  st.requests.push(req)
+  core.station_memory_told(vt_addr(), "vault-request", req)
+  let _ = rt.run_ready()
+  let waiting = vt_topic(core, 4, "vaults", "")
+  vt_must(waiting.contains("\"id\":\"r1\"") && waiting.contains("\"statusBad\":true"), "the request waits: " + waiting)
+  let settled = vj_fields(Some(req)).copy()
+  base_codec::json_obj_set(settled, "status", base_codec::json_str("granted"))
+  st.requests.clear()
+  core.station_memory_told(vt_addr(), "vault-request", base_codec::json_obj(settled))
+  let _ = rt.run_ready()
+  vt_must(!vt_topic(core, 5, "vaults", "").contains("\"id\":\"r1\""), "settled, gone")
+  // (a full read of the station listing it as pending again, behind, shows nothing settled here)
+  st.requests.push(req)
+  let _ = vt_topic(core, 6, "vaults", "")
+  let _ = rt.run_ready()
+  vt_must(!vt_topic(core, 7, "vaults", "").contains("\"id\":\"r1\""), "never shown again once answered here")
+}
+
+test "vault: a record kept that cannot be read is never written over; the pages and calls fail closed" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-corrupt", st, h)
+  let bad = "{\"vaults\":{\"v_x\":{\"v\":2}}}"
+  let _ = store::put_workspace_pref(core.db, LW_WS, "vault", bad)
+  let shown = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  vt_must(shown.contains("vault_disk_unreadable") && !shown.contains("\"vaults\":[]"), "the page's error, never none: " + shown)
+  match store::get_workspace_pref(core.db, LW_WS, "vault") {
+    sql::SqlResult::Ok(Some(t)) => vt_must(t == bad, "kept as it was after a station's read: " + t)
+    _ => panic("gone")
+  }
+  let made = vt_call(core, 2, "vault.create", "{" + vt_ws() + ",\"name\":\"P\"}")
+  vt_must(vt_code(made) == "vault_disk_unreadable" && st.count("PUT /vault/vaults") == 0, "refused, nothing sent: " + base_codec::json_stringify(made))
+  // a vault's items kept that cannot be read: listed as none, never written over by what a station says
+  let _ = store::delete_workspace_pref(core.db, LW_WS, "vault")
+  let _ = vt_topic(core, 3, "vaults", "")
+  let _ = rt.run_ready()
+  let id = vt_made(core, st)
+  let bad_items = "{\"i_1\":{\"v\":1,\"ws\":\"other\"}}"
+  let _ = store::put_workspace_pref(core.db, LW_WS, "vaultItems:" + id, bad_items)
+  let put = vt_call(core, 4, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"token\",\"name\":\"T\",\"fields\":{\"value\":\"x\"}}}")
+  let _ = put
+  match store::get_workspace_pref(core.db, LW_WS, "vaultItems:" + id) {
+    sql::SqlResult::Ok(Some(t)) => vt_must(t == bad_items, "items kept as they were: " + t)
+    _ => panic("items gone")
+  }
+}
+
+test "vault: an answer after the account, the authorization or the vault moved keeps nothing and says auth_stale" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-fence", st, h)
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  let id = vt_made(core, st)
+  let put = vt_ok(vt_call(core, 2, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"token\",\"name\":\"GH\",\"fields\":{\"value\":\"tok-1\"}}}"))
+  let item = vj_text(put, "id")
+  // the vault locked while the person is asked: the key unsealed then never kept, the open refused
+  let _ = vt_ok(vt_call(core, 3, "vault.lock", "{" + vt_ws() + "}"))
+  h.hold = true
+  let none = core.handle_wire("{\"id\":4,\"call\":\"vault.open\",\"params\":{" + vt_ws() + ",\"item\":\"" + item + "\"}}")
+  vt_must(none.is_none(), "answered later")
+  let _ = core.auth.bump_vault(LW_WS, vault_id=id)
+  h.hold = false
+  let answer = h.held[0]
+  answer()
+  let _ = rt.run_ready()
+  let evs = core.drain_pending_wire_events()
+  let mut stale = false
+  for e in evs {
+    if e.0.contains("\"id\":4") && e.0.contains("auth_stale") {
+      stale = true
+    }
+  }
+  vt_must(stale, "auth_stale: " + evs.length().to_string())
+  vt_must(core.vault.keys.length() == 0, "nothing kept")
+  // the vault's generation moved while its write is on its way: the station's receipt holds nothing here
+  st.hold = true
+  let _ = core.handle_wire("{\"id\":6,\"call\":\"vault.setLasts\",\"params\":{" + vt_ws() + ",\"vault\":\"" + id + "\",\"lasts\":\"hour\"}}")
+  let _ = rt.run_ready()
+  let _ = core.auth.bump_vault(LW_WS, vault_id=id)
+  st.hold = false
+  let waiting = st.held.copy()
+  st.held.clear()
+  for p in waiting {
+    p()
+  }
+  let _ = rt.run_ready()
+  let evs2 = core.drain_pending_wire_events()
+  let mut stale2 = false
+  for e in evs2 {
+    if e.0.contains("\"id\":6") && e.0.contains("auth_stale") {
+      stale2 = true
+    }
+  }
+  vt_must(stale2, "the receipt after the vault moved: auth_stale")
+  match store::get_workspace_pref(core.db, LW_WS, "vault") {
+    sql::SqlResult::Ok(Some(t)) => vt_must(!t.contains("\"lasts\":\"hour\""), "nothing held of it: " + t)
+    _ => panic("gone")
+  }
+  // the account let go of while a write is on its way to the station: what it answers holds nothing
+  st.hold = true
+  let _ = core.handle_wire("{\"id\":5,\"call\":\"vault.setLasts\",\"params\":{" + vt_ws() + ",\"vault\":\"" + id + "\",\"lasts\":\"once\"}}")
+  let _ = rt.run_ready()
+  core.clear_account_scoped_runtime_state()
+  st.hold = false
+  let pending = st.held.copy()
+  st.held.clear()
+  for p in pending {
+    p()
+  }
+  let _ = rt.run_ready()
+  match store::get_workspace_pref(core.db, LW_WS, "vault") {
+    sql::SqlResult::Ok(Some(t)) => vt_must(!t.contains("\"lasts\":\"once\""), "nothing written of the account let go of: " + t)
+    _ => ()
+  }
+  // (the write on its way is answered, never left waiting: its answer dropped is `auth_stale`)
+  let mut stale3 = false
+  for e in core.drain_pending_wire_events() {
+    if e.0.contains("\"id\":5") && e.0.contains("auth_stale") {
+      stale3 = true
+    }
+  }
+  vt_must(stale3, "the write whose account went: auth_stale")
+}
+
+test "vault: a station that keeps no copy is brought what it lacks; one refusing vaults is said so" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-spread", st, h)
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  let id = vt_made(core, st)
+  let _ = vt_ok(vt_call(core, 2, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"token\",\"name\":\"A\",\"fields\":{\"value\":\"a\"}}}"))
+  // the station loses what it held (restored from before): read again, it is brought the vault and item as copies
+  st.vaults.clear()
+  st.items.clear()
+  core.station_stream_opened(vt_addr())
+  let _ = rt.run_ready()
+  vt_must(st.count("PUT /vault/vaults?copy=1") >= 1 && st.count("PUT /vault/items?copy=1") >= 1, "brought as copies: " + st.seen.join(" | "))
+  vt_must(st.vaults.get(id).is_some() && st.items.length() == 1, "held there again")
+  // a station refusing vaults (no lock pinned there): said on the page, kept no more
+  st.no_vaults = true
+  core.station_stream_opened(vt_addr())
+  let _ = rt.run_ready()
+  let shown = vt_topic(core, 3, "vaults", "")
+  vt_must(shown.contains("\"code\":\"vault_needs_lock\"") && shown.contains("\"name\":\"Station One\""), "refused, said: " + shown)
+}
+
+test "vault: what is left in the plain library is moved into the person's own vault and deleted where it was" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-migrate", st, h)
+  st.plain.set("p1", base_codec::json_obj([
+    ("id", base_codec::json_str("p1")), ("version", base_codec::json_int(0)), ("kind", base_codec::json_str("token")), ("name", base_codec::json_str("Old")),
+    ("fields", base_codec::json_obj([("value", base_codec::json_str("old-secret"))])), ("notes", base_codec::json_str("")), ("at", base_codec::json_int(1)),
+  ]))
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  vt_must(vt_topic(core, 2, "vaults", "").contains("\"plainLeft\":1"), "one left")
+  // nothing is written to the plain library again
+  let refused = vt_call(core, 3, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"plain\",\"plain\":{\"kind\":\"token\",\"name\":\"N\",\"fields\":{}}}")
+  vt_must(vt_code(refused) == "vault_locked", "plain refused: " + base_codec::json_stringify(refused))
+  let opened = vt_ok(vt_call(core, 4, "vault.open", "{" + vt_ws() + ",\"item\":\"p1\"}"))
+  vt_must(base_codec::json_stringify(opened).contains("old-secret") && base_codec::json_get(opened, "shown").is_some(), "opened as kept: " + base_codec::json_stringify(opened))
+  let id = vt_made(core, st)
+  let moved = vt_ok(vt_call(core, 5, "vault.migrate", "{" + vt_ws() + "}"))
+  vt_must(vj_num(moved, "moved") == 1L && vj_num(moved, "left") == 0L, "moved: " + base_codec::json_stringify(moved))
+  match st.plain.get("p1") {
+    Some(r) => vt_must(vj_true(r, "deleted") && !base_codec::json_stringify(r).contains("old-secret"), "deleted where it was: " + base_codec::json_stringify(r))
+    None => panic("plain gone")
+  }
+  let mut in_vault = false
+  for key in st.items.keys() {
+    match st.items.get(key) {
+      Some(i) => if vj_field(i, "vault") == Some(id) && !vj_true(i, "deleted") { in_vault = true }
+      None => ()
+    }
+  }
+  vt_must(in_vault, "in the vault, encrypted")
+  vt_must(!vt_topic(core, 6, "vaults", "").contains("plainLeft"), "none left")
+}
+
+test "vault: calls of later waves refused as unknown; a vault's prompts and browse answered; the account's keys let go of with it" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-misc", st, h)
+  for name in ["vault.withdraw"] {
+    let a = vt_call(core, 1, name, "{" + vt_ws() + "}")
+    vt_must(vt_code(a) == "unknown_call", name + ": " + base_codec::json_stringify(a))
+  }
+  // (a vault call names its workspace: `core/calls.ts` `["workspace", S, "req"]`)
+  vt_must(vt_code(vt_call(core, 2, "vault.prompts", "{}")) == "invalid_params", "a workspace named")
+  let prompts = vt_ok(vt_call(core, 2, "vault.prompts", "{" + vt_ws() + "}"))
+  vt_must(base_codec::json_stringify(prompts) == "{\"asks\":[]}", "no asks: " + base_codec::json_stringify(prompts))
+  let browse = vt_ok(vt_call(core, 3, "vault.browseCandidates", "{" + vt_ws() + "}"))
+  vt_must(base_codec::json_stringify(browse).contains("\"workspaces\":[]"), "nothing to browse: " + base_codec::json_stringify(browse))
+  let _ = vt_topic(core, 4, "vaults", "")
+  let _ = rt.run_ready()
+  let _ = vt_made(core, st)
+  vt_must(core.vault.keys.length() == 1, "kept unsealed")
+  core.clear_account_scoped_runtime_state()
+  vt_must(core.vault.keys.length() == 0, "let go of with the account")
+}
+
+test "vault: an unsealed key ends with UNLOCK_MS, the vault locked again by itself" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-unlock", st, h)
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  let id = vt_made(core, st)
+  let gen = core.auth.vault_gen(LW_WS, id)
+  vt_must(core.vault.keys.length() == 1, "kept")
+  rt.advance(300001)
+  let _ = rt.run_ready()
+  vt_must(core.vault.keys.length() == 0 && core.auth.vault_gen(LW_WS, id) > gen, "wiped and locked at its end")
+}
+
+test "vault: an item's plaintext and listing as a call gives them, checked before anything is sealed" {
+  let lang = "en"
+  match vault_core::plain_of(lang, base_codec::json_obj([("kind", base_codec::json_str("file")), ("name", base_codec::json_str("f")), ("fields", base_codec::json_obj([("content", base_codec::json_str("aGk=")), ("filename", base_codec::json_str("../x"))]))])) {
+    Err(e) => vt_must(e.code == "invalid_params", "a path for a name")
+    Ok(_) => panic("taken")
+  }
+  match vault_core::plain_of(lang, base_codec::json_obj([("kind", base_codec::json_str("car")), ("name", base_codec::json_str("f"))])) {
+    Err(e) => vt_must(e.code == "invalid_params", "no such kind")
+    Ok(_) => panic("taken")
+  }
+  match vault_core::plain_of(lang, base_codec::json_obj([("kind", base_codec::json_str("token")), ("name", base_codec::json_str("t")), ("fields", base_codec::json_obj([("value", base_codec::json_str("v")), ("n", base_codec::json_int(1))])), ("domains", base_codec::json_arr([base_codec::json_str("a"), base_codec::json_int(2)]))])) {
+    Ok(p) => vt_must(base_codec::json_stringify(p) == "{\"kind\":\"token\",\"name\":\"t\",\"fields\":{\"value\":\"v\"},\"domains\":[\"a\"],\"notes\":\"\"}", "as the TypeScript core writes it: " + base_codec::json_stringify(p))
+    Err(e) => panic(e.message)
+  }
+  let long = StringBuilder::new()
+  for _ in 0..<2001 {
+    long.write_string("a")
+  }
+  match vault_core::listing_of(lang, Some(base_codec::json_obj([("name", base_codec::json_str("n")), ("kind", base_codec::json_str("token")), ("about", base_codec::json_str(long.to_string()))]))) {
+    Err(e) => vt_must(e.code == "vault_about_long", "about too long")
+    Ok(_) => panic("taken")
+  }
+  match vault_core::listing_of(lang, Some(base_codec::json_obj([("name", base_codec::json_str("n")), ("kind", base_codec::json_str("token")), ("modes", base_codec::json_arr([base_codec::json_str("env"), base_codec::json_str("fly")])), ("lasts", base_codec::json_str("year")), ("about", base_codec::json_str("  hi  "))]))) {
+    Ok(Some(l)) => vt_must(base_codec::json_stringify(l) == "{\"name\":\"n\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[],\"about\":\"hi\"}", "kept as listed: " + base_codec::json_stringify(l))
+    _ => panic("not taken")
+  }
+  let big = Bytes::new(65537)
+  match vault_core::file_problem(lang, [("content", base_codec::json_str(vt_b64(big)))]) {
+    Some(e) => vt_must(e.code == "vault_file_too_big", "too big")
+    None => panic("taken")
+  }
+}
+
+fn vt_b64(b : Bytes) -> String {
+  let a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i + 2 < b.length() {
+    let n = (b[i].to_int() << 16) | (b[i + 1].to_int() << 8) | b[i + 2].to_int()
+    sb.write_string(a.slice((n >> 18) & 63, ((n >> 18) & 63) + 1))
+    sb.write_string(a.slice((n >> 12) & 63, ((n >> 12) & 63) + 1))
+    sb.write_string(a.slice((n >> 6) & 63, ((n >> 6) & 63) + 1))
+    sb.write_string(a.slice(n & 63, (n & 63) + 1))
+    i += 3
+  }
+  let rest = b.length() - i
+  if rest == 1 {
+    let n = b[i].to_int() << 16
+    sb.write_string(a.slice((n >> 18) & 63, ((n >> 18) & 63) + 1))
+    sb.write_string(a.slice((n >> 12) & 63, ((n >> 12) & 63) + 1))
+    sb.write_string("==")
+  } else if rest == 2 {
+    let n = (b[i].to_int() << 16) | (b[i + 1].to_int() << 8)
+    sb.write_string(a.slice((n >> 18) & 63, ((n >> 18) & 63) + 1))
+    sb.write_string(a.slice((n >> 12) & 63, ((n >> 12) & 63) + 1))
+    sb.write_string(a.slice((n >> 6) & 63, ((n >> 6) & 63) + 1))
+    sb.write_string("=")
+  }
+  sb.to_string()
+}
+
+/// Alice's core outside safe mode (no workspace lock held, the view saying none): her own lock pinned with this device
+/// on it (`pl_genesis`, its signer this app's key), its key's id read by the host.
+fn vt_core_personal(rt : effect::Runtime, name : String, st : VtStation, h : VtHost, ph : PlHost) -> ClientCore {
+  let k = lw_keys()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open: " + e.to_string())
+  }
+  let core = ClientCore::new(LW_WS, LW_WS + "/" + LW_ST, rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core.membership.set_role(LW_WS, "owner")
+  let _ = core.set_device_identity(lw_pub_hex(k.a1_base), Some(ed25519_key_id(k.a1_sign)))
+  core.set_lock_signer(Some(fn(b : Bytes) -> Option[Bytes] {
+    let (_, sig) = mesh::ed25519_sign(k.a1_sign, b)
+    Some(sig)
+  }))
+  ph.id = Some(ed25519_key_id(ph.seed))
+  core.set_personal_host(ph.host())
+  lw_must(core.load_person_lock_json(lw_codec([pl_genesis(ph.seed, Some(ed25519_key_id(k.a1_sign)))]), "u-alice"), "pinned")
+  let raw = "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"locked\":false,\"members\":[{\"sub\":\"u-alice\",\"email\":\"alice@example.com\",\"name\":\"Alice\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"" + LW_ST + "\",\"name\":\"Station One\"}]}"
+  let _ = core.db.run(sql_workspace_put(), params=[base_codec::json_str(LW_WS), base_codec::json_str(raw), base_codec::json_int64(1000L)])
+  h.secure.set("vault-box", vt_box_priv())
+  h.storage.set("vault-box-pub", vt_box_pub().to_bytes())
+  core.set_vault_host(h.host())
+  st.boxes.push(vt_cert(k, 100))
+  core
+}
+
+test "vault: outside safe mode it goes by the person's own lock, waiting until what is kept beside it is read" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let ph = PlHost::new(lw_seed(211))
+  let core = vt_core_personal(rt, "vt-personal", st, h, ph)
+  vt_must(!core.vault_safe(LW_WS), "no safe mode")
+  // (what is kept beside the person's own lock not read yet: the page waits, no call goes by a lock not known)
+  let first = vt_topic(core, 1, "vaults", "")
+  vt_must(first.contains("\"waiting\":true"), "waits on the person's own lock: " + first)
+  let _ = rt.run_ready()
+  let shown = vt_topic(core, 2, "vaults", "")
+  vt_must(shown.contains("\"setUp\":true") && shown.contains("\"locked\":false") && shown.contains("\"canSign\":true"), "by the person's own lock: " + shown)
+  let id = vt_made(core, st)
+  let put = vt_ok(vt_call(core, 3, "vault.putItem", "{" + vt_ws() + ",\"vault\":\"" + id + "\",\"plain\":{\"kind\":\"login\",\"name\":\"Mail\",\"fields\":{\"username\":\"lin@example.com\",\"password\":\"pw-1\"}}}"))
+  let _ = vt_ok(vt_call(core, 4, "vault.lock", "{" + vt_ws() + "}"))
+  let opened = vt_ok(vt_call(core, 5, "vault.open", "{" + vt_ws() + ",\"item\":\"" + vj_text(put, "id") + "\",\"vault\":\"" + id + "\"}"))
+  vt_must(base_codec::json_stringify(opened).contains("pw-1") && h.asked.length() == 1, "opened, the person asked once")
+  // the item looked for in another vault than declared: refused, nothing opened
+  let other = vt_call(core, 6, "vault.open", "{" + vt_ws() + ",\"item\":\"" + vj_text(put, "id") + "\",\"vault\":\"v_other\"}")
+  vt_must(vt_code(other) == "vault_unknown", "declared another vault: " + base_codec::json_stringify(other))
+  // this device on the person's own lock with another signer than the one it says there: told to confirm it (`whyNot`),
+  // nothing signed
+  core.set_lock_signer(Some(fn(_b : Bytes) -> Option[Bytes] { None }))
+  let _ = core.set_device_identity(lw_pub_hex(lw_keys().a1_base), Some(ed25519_key_id(lw_seed(77))))
+  let refused = vt_call(core, 7, "vault.create", "{" + vt_ws() + ",\"name\":\"X\"}")
+  vt_must(vt_code(refused) == "vault_signer_unsaid" && st.vaults.length() == 1, "its signer unsaid: " + base_codec::json_stringify(refused))
+  vt_must(vt_topic(core, 8, "vaults", "").contains("\"confirmText\""), "the page offers confirming it")
+}
+
+test "vault: a chat's vault card answered as this device can, nothing else of the card changed" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let h = VtHost::new()
+  let core = vt_core(rt, "vt-cards", st, h)
+  let _ = vt_topic(core, 1, "vaults", "")
+  let _ = rt.run_ready()
+  let card = fn(ask : String) -> base_codec::Json {
+    match base_codec::json_parse("{\"messages\":[{\"id\":1,\"text\":\"hi\"},{\"id\":2,\"card\":{\"type\":\"\",\"vault\":\"r9\",\"vaultAsk\":" + ask + "}}]}") {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(_) => panic("json")
+    }
+  }
+  // a secret to keep with no vault made yet, set up here: approve
+  let save = base_codec::json_stringify(core.with_vault_cards(card("{\"name\":\"T\",\"reason\":\"r\",\"mode\":\"env\",\"hosts\":[],\"save\":{\"kind\":\"token\"}}"), vt_addr()))
+  vt_must(save.contains("\"answer\":\"approve\"") && save.contains("{\"id\":1,\"text\":\"hi\"}"), "kept here: " + save)
+  // a use of an item of a vault this device holds no key to: noKey
+  let id = vt_made(core, st)
+  let req = base_codec::json_obj([
+    ("id", base_codec::json_str("r9")), ("vault", base_codec::json_str(id)), ("item", base_codec::json_str("i1")), ("status", base_codec::json_str("pending")),
+    ("mode", base_codec::json_str("env")), ("hosts", base_codec::json_arr([])), ("at", base_codec::json_int(3)),
+  ])
+  st.requests.push(req)
+  core.station_memory_told(vt_addr(), "vault-request", req)
+  let _ = rt.run_ready()
+  let usage = base_codec::json_stringify(core.with_vault_cards(card("{\"name\":\"T\",\"reason\":\"r\",\"mode\":\"env\",\"hosts\":[]}"), vt_addr()))
+  vt_must(usage.contains("\"answer\":\"approve\"") && usage.contains("\"lasts\":\"chat\""), "keyed here, its longest grant: " + usage)
+  // another device's key alone in the vault: noKey
+  let _ = core.set_device_identity(lw_pub_hex(lw_seed(29)), Some(ed25519_key_id(lw_keys().a2_sign)))
+  let other = base_codec::json_stringify(core.with_vault_cards(card("{\"name\":\"T\",\"reason\":\"r\",\"mode\":\"env\",\"hosts\":[]}"), vt_addr()))
+  vt_must(other.contains("\"answer\":\"noKey\""), "no key on this device: " + other)
+  // a browse with nothing in other workspaces: empty
+  let browse = base_codec::json_stringify(core.with_vault_cards(card("{\"name\":\"T\",\"reason\":\"r\",\"mode\":\"env\",\"hosts\":[],\"browse\":{}}"), vt_addr()))
+  vt_must(browse.contains("\"browseItems\":0"), "nothing to browse: " + browse)
+}

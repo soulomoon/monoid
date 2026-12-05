@@ -20,6 +20,8 @@ export class CoreError extends Error {
   status?: number;
   /// When it failed (`stamped`), ms.
   at?: number;
+  /// Optional in-memory structured payload (e.g. 409 lock conflict `{ head, entries }`), never serialized in `toJSON()`.
+  data?: unknown;
   constructor(code: string, message: string, status?: number) {
     super(message);
     this.code = code;
@@ -38,6 +40,10 @@ export class CoreError extends Error {
 
   static invalid(message: string): CoreError {
     return new CoreError("invalid_params", message);
+  }
+
+  static unsupported(): CoreError {
+    return new CoreError("unsupported", t("core-logic.mesh.unsupported"));
   }
 
   /// What a host said went wrong (`From<HostError>`): what wake.rs gives up with, and what the core said itself

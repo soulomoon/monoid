@@ -9,7 +9,7 @@
 // `stillfail-station update --apply-delta --app DIR --delta FILE --out FILE`: the applier the running station starts
 // apart from itself (release.ts applyApart), the delta applied to the release in DIR and what it makes written to FILE;
 // why it failed on stderr, exit code 1.
-import { CLOUD_ORIGIN, CloudTransport, cloudEntry } from "../cloud/transport.ts";
+import { CANONICAL_CLOUD_ORIGINS, CloudTransport, cloudEntry } from "../cloud/transport.ts";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -66,7 +66,7 @@ export async function updateCommand(args: string[], data: string, trusted?: Map<
     let raw: any = {};
     if (existsSync(configPath(data))) raw = readJsonFile(configPath(data));
     transport = new CloudTransport(() => cloudEntry(raw));
-    const request = base === CLOUD_ORIGIN ? transport.fetch : fetch;
+    const request = CANONICAL_CLOUD_ORIGINS.has(base) ? transport.fetch : fetch;
     const channel = channelOf(raw, app);
     const installed = releaseChannel(app) ?? channel;
     const override = await readOverrideSoon(app);

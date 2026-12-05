@@ -9,19 +9,56 @@
 // its head moved (`person`), and the stations of the workspaces it was heard in keep each other level (person-sync.ts). So it
 // keeps, by each chain, the workspaces it was heard in, and a few chains a person (each begun anew) at most.
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { readFile, rename, rm } from "node:fs/promises";
 import { type Entry, LockRefusal, asEntry, personChain } from "../../../shared/lock.ts";
 import { type Kept, type LogRules, type OffChain, hashOf, keep, rechoose } from "../../../shared/log-keep.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
 
-/// At most this many chains of one person (a lock begun anew when all their devices were lost): the oldest go.
-export const CHAINS_A_PERSON = 4;
+/// At most this many chains of one person (a lock begun anew when all their devices were lost). Past it a new one is
+/// refused (`PersonFull`), never one kept let go for it: anyone with a member credential can sign a genesis, of any
+/// length, and none of a chain's length, age or workspaces tells theirs from the person's, only that it is kept here.
+/// The station's owner grants a person room for one more (`stillfail lock reset --person`): nothing is let go, so no
+/// peer brings anything back.
+export const CHAINS_A_PERSON = 8;
 /// At most this many entries in a chain: a person's devices, added and removed (as the cloud kept, cloud/src/personal-lock.ts).
 export const CHAIN_MOST = 1024;
 
 /// What a station answers a chain at odds with the one kept (it lost its place where it parts from it): as before it
 /// kept every branch.
 export const AT_ODDS = "this device brought a lock at odds with the one its person has here";
+
+/// The refusal of a chain of a person past `CHAINS_A_PERSON` here: told to their device as `person_full` (their core's
+/// words, with the step: `stillfail lock reset --person <sub>` on this station).
+export const PERSON_FULL = "this station keeps as many locks of this person's as it keeps; its owner can grant room for one more with `stillfail lock reset --person`";
+export class PersonFull extends LockRefusal {
+  readonly sub: string;
+  constructor(sub: string) {
+    super(PERSON_FULL);
+    this.sub = sub;
+  }
+}
+
+/// Where `stillfail lock reset --person` asks the station for room for one more chain of each person it names, once a
+/// name (`{subs: [...]}`), beside the chains' file: the station's own process takes it (`applyResets`), never the command
+/// writing the chains.
+export const resetsPath = (chainsPath: string) => join(dirname(chainsPath), "person-reset.json");
+
+/// What a reset request asks: room for one more of `sub`'s, once an `id` (a request granted is never granted again:
+/// a run cut short after the room was written, or a request read again by a command adding to it).
+export type ResetAsk = { sub: string; id: string };
+export function resetsOf(text: string): ResetAsk[] {
+  try {
+    const said = JSON.parse(text)?.asks;
+    return Array.isArray(said) ? said.filter((a: any): a is ResetAsk => typeof a?.sub === "string" && a.sub.length > 0 && typeof a?.id === "string" && a.id.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+/// How many requests granted are remembered, so none is granted twice.
+const GRANTED_KEPT = 256;
 
 /// Whose a chain is: its entries name the person's lock (`person:<sub>`).
 export function subOf(chain: readonly unknown[]): string | null {
@@ -55,20 +92,104 @@ export class PersonChains {
   /// is written: a write that failed with a newer one after it is made good by that one.
   #latest: string | null = null;
   #writing: Promise<void> | null = null;
+  /// Serialized durable-before-publish commit queue used by cloud presence sync (`takeDurable`).
+  #durable: Promise<void> = Promise.resolve();
   readonly #told = new Set<(genesis: string) => void>();
   readonly #changed = new Set<(genesis: string) => void>();
   /// Moves on with every change of a chain kept (`version`).
   #version = 0;
+  /// Room granted past `CHAINS_A_PERSON` (`stillfail lock reset --person`), by person: each new chain of theirs taken
+  /// past it, from a device or a peer alike, uses one.
+  readonly #room = new Map<string, number>();
+  /// The requests granted (their ids, the latest `GRANTED_KEPT`), kept with the room.
+  #granted: string[] = [];
+  /// The request being taken (`applyResets`, one at a time).
+  #applying: Promise<number> = Promise.resolve(0);
 
   constructor(path: string | null = null) {
     this.#path = path;
     if (path === null) return;
+    this.#load(path);
+  }
+
+  /// The room `stillfail lock reset --person` asked for at the machine (`resetsPath`), granted: taken by rename so two
+  /// runs (a watch's events, the start) never take one request twice, nor one written meanwhile not at all; kept with
+  /// the chains, written by this process alone. Run by the station (`personChainsOf`), never a command at the machine.
+  /// How much room it granted.
+  applyResets(): Promise<number> {
+    const run = this.#applying.then(() => this.#applyResets());
+    this.#applying = run.catch(() => 0);
+    return run;
+  }
+
+  async #applyResets(): Promise<number> {
+    if (this.#path === null) return 0;
+    const at = resetsPath(this.#path);
+    const taking = `${at}.taking`;
+    let n = 0;
+    // (one left taking by a run cut short first, then the one asked now: never one renamed over the other)
+    for (const first of [true, false]) {
+      if (!first) {
+        try {
+          await rename(at, taking);
+        } catch {
+          return n;
+        }
+      }
+      let text: string;
+      try {
+        text = await readFile(taking, "utf8");
+      } catch {
+        continue;
+      }
+      const asks = resetsOf(text).filter((a) => !this.#granted.includes(a.id));
+      if (asks.length > 0) {
+        const granted = this.#granted;
+        for (const a of asks) this.#room.set(a.sub, (this.#room.get(a.sub) ?? 0) + 1);
+        this.#granted = [...granted, ...asks.map((a) => a.id)].slice(-GRANTED_KEPT);
+        this.#persist();
+        try {
+          await this.written();
+        } catch {
+          // (not written: not granted, the request kept to take again; room a chain used meanwhile stays used)
+          for (const a of asks) {
+            const left = (this.#room.get(a.sub) ?? 0) - 1;
+            if (left > 0) this.#room.set(a.sub, left);
+            else this.#room.delete(a.sub);
+          }
+          this.#granted = granted;
+          return n;
+        }
+        n += asks.length;
+        // (a peer's chain refused for want of room is brought again: what the stations are brought level by changed)
+        this.#version++;
+        for (const f of [...this.#changed]) f("");
+      }
+      await rm(taking, { force: true }).catch(() => {});
+    }
+    return n;
+  }
+
+  /// The room granted, as a word that changes when it does (person-sync.ts `headsIn`).
+  roomWord(): string {
+    return [...this.#room].map(([sub, n]) => `${sub}=${n}`).sort().join(",");
+  }
+
+
+  /// The room `sub` has past `CHAINS_A_PERSON` here.
+  roomOf(sub: string): number {
+    return this.#room.get(sub) ?? 0;
+  }
+
+  #load(path: string): void {
     try {
       const read = JSON.parse(readFileSync(path, "utf8")); // sync: read once, before the station serves
       // Written before the workspaces were kept: the chains alone.
       const chains = read?.chains !== undefined && typeof read.chains === "object" ? read.chains : read;
       for (const [genesis, chain] of Object.entries(chains ?? {})) if (Array.isArray(chain)) this.#kept.set(genesis, chain);
       for (const [genesis, ws] of Object.entries(read?.heard ?? {})) if (Array.isArray(ws)) this.#heard.set(genesis, new Set(ws.filter((w): w is string => typeof w === "string")));
+      for (const [sub, n] of Object.entries(read?.room ?? {})) if (typeof n === "number" && Number.isInteger(n) && n > 0) this.#room.set(sub, n);
+      if (Array.isArray(read?.granted)) this.#granted = read.granted.filter((g: unknown): g is string => typeof g === "string").slice(-GRANTED_KEPT);
       // Absent from files of before 2026-11-12 and while none is: the entries kept off each chain, the chain chosen
       // again among all as it is read.
       for (const [genesis, aside] of Object.entries(read?.aside ?? {})) {
@@ -129,17 +250,124 @@ export class PersonChains {
   /// kept, also off the chain gone by; else, brought by a device itself, only what goes on from the chain gone by's head
   /// (#onHead), as cloud/state.ts `keepLock` says why. Whoever listens told when the chain gone by moved (a device taken
   /// off it may be connected still). Throws why where the rules find no chain (its genesis not among them).
-  take(genesis: string, sub: string, brought: unknown[], ws: string | null = null, fork = false): PersonTook {
+  /// `uncapped`: a log a state checked whole is made of (a moved chain pinned with its logs and bodies, moved-pin.ts),
+  /// taken past `CHAINS_A_PERSON` too.
+  /// `spendRoom` false: past the cap refused whatever room is granted (a log taken before what decides whether it counts
+  /// is known, moved-pin.ts `keep`).
+  /// Pure evaluation shared by `take` and `takeDurable` so rules, head-only filtering, and cap checks never diverge.
+  #evalTake(genesis: string, sub: string, brought: unknown[], ws: string | null, fork: boolean, uncapped: boolean) {
     const had = this.#kept.get(genesis);
+    // (a new chain past the cap: refused, unless room was granted, which it uses as it is kept; judged once the rules
+    // took it, so what does not hold is told so)
+    const past = had === undefined && !uncapped && !this.#needed(genesis) && !(ws !== null && (this.needs(ws).has(genesis) || this.boundIn(ws, genesis, sub))) && this.#countable(sub).length >= CHAINS_A_PERSON;
     const was: Kept = { entries: had ?? [], aside: this.#aside.get(genesis) ?? [] };
     const all = entriesOf(brought) ?? brought.map(asEntry).filter((e): e is Entry => e !== null);
     const { line, stop } = fork ? { line: all, stop: null } : this.#onHead(genesis, all);
-    const entries = line;
-    const t = keep(was, entries, personRules(genesis, `person:${sub}`));
+    const t = keep(was, line, personRules(genesis, `person:${sub}`));
     if (stop !== null) t.off.push(stop);
+    return { had, past, t, on: onChain(t.kept.entries, all) && all.length === brought.length };
+  }
+
+  take(genesis: string, sub: string, brought: unknown[], ws: string | null = null, fork = false, uncapped = false, spendRoom = true): PersonTook {
+    const { had, past, t, on } = this.#evalTake(genesis, sub, brought, ws, fork, uncapped);
     if (t.kept.entries.length === 0) return { chain: had ?? [], taken: 0, off: t.off, on: false };
+    if (past && (!spendRoom || this.roomOf(sub) === 0)) throw new PersonFull(sub);
+    if (past) {
+      const left = this.roomOf(sub) - 1;
+      if (left > 0) this.#room.set(sub, left);
+      else this.#room.delete(sub);
+    }
     this.#store(genesis, t.kept, ws, t.changed, t.moved);
-    return { chain: t.kept.entries, taken: t.taken, off: t.off, on: onChain(t.kept.entries, all) && all.length === brought.length };
+    return { chain: t.kept.entries, taken: t.taken, off: t.off, on };
+  }
+
+  /// Serialized durable-before-publish commit for cloud presence sync: shares `#evalTake` and the single `#writing`
+  /// serialization slot with `#flush`, so a candidate write NEVER races with or overwrites a newer acknowledged `take`,
+  /// and a disk failure leaves memory and listeners untouched at the durable head.
+  takeDurable(
+    genesis: string,
+    sub: string,
+    brought: unknown[],
+    ws: string | null = null,
+    write: (path: string, data: string) => Promise<void> = writePrivateSoon,
+  ): Promise<{ took: PersonTook; changed: boolean }> {
+    const run = async (): Promise<{ took: PersonTook; changed: boolean }> => {
+      for (;;) {
+        if (this.#writing !== null) await this.#writing.catch(() => {});
+        const versionBefore = this.#version;
+        const { had, past, t, on } = this.#evalTake(genesis, sub, brought, ws, false, false);
+        if (t.kept.entries.length === 0) return { took: { chain: had ?? [], taken: 0, off: t.off, on: false }, changed: false };
+        if (past) throw new PersonFull(sub);
+        const heardSet = new Set(this.#heard.get(genesis) ?? []);
+        const newlyHeard = ws !== null && !heardSet.has(ws);
+        if (newlyHeard) heardSet.add(ws);
+        const took: PersonTook = { chain: t.kept.entries, taken: t.taken, off: t.off, on };
+        if (!t.changed && !newlyHeard) return { took, changed: false };
+
+        if (this.#path !== null) {
+          const nextKept = new Map(this.#kept);
+          const nextAside = new Map(this.#aside);
+          const nextHeard = new Map(this.#heard);
+          if (t.changed) {
+            nextKept.delete(genesis);
+            nextKept.set(genesis, t.kept.entries);
+            if (t.kept.aside.length > 0) nextAside.set(genesis, t.kept.aside);
+            else nextAside.delete(genesis);
+          }
+          if (newlyHeard) nextHeard.set(genesis, heardSet);
+          const snapshot = this.#serialize(nextKept, nextHeard, nextAside);
+          const path = this.#path;
+          let candidateErr: unknown = null;
+          let flushErr: unknown = null;
+          let flushedConcurrent = false;
+          const slot = (async () => {
+            try {
+              try {
+                await write(path, snapshot);
+              } catch (e) {
+                candidateErr = e;
+              }
+              if (this.#latest !== null) {
+                flushedConcurrent = true;
+                try {
+                  await this.#flushBody(path);
+                } catch (e) {
+                  flushErr = e;
+                }
+              }
+            } finally {
+              this.#writing = null;
+            }
+            if (flushErr !== null) throw flushErr;
+          })();
+          this.#writing = slot;
+          await slot;
+          if (candidateErr !== null) throw candidateErr;
+          if (flushedConcurrent) continue;
+        }
+        if (this.#version !== versionBefore) continue;
+
+        this.#version++;
+        if (t.changed) {
+          this.#kept.delete(genesis);
+          this.#kept.set(genesis, t.kept.entries);
+          if (t.kept.aside.length > 0) this.#aside.set(genesis, t.kept.aside);
+          else this.#aside.delete(genesis);
+        }
+        if (newlyHeard) this.#heard.set(genesis, heardSet);
+        if (t.moved) for (const f of [...this.#told]) f(genesis);
+        for (const f of [...this.#changed]) f(genesis);
+        return { took, changed: true };
+      }
+    };
+    const next = this.#durable.then(run, run);
+    this.#durable = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /// Wait for all queued durable commits (used in tests and shutdown).
+  durableWritten(): Promise<void> {
+    return this.#durable;
   }
 
   /// The chain gone by of the lock: none, none heard.
@@ -166,13 +394,17 @@ export class PersonChains {
   /// member by, each holding an entry of its tag: Cloud's `needs`), which count as heard there.
   needs: (ws: string) => ReadonlySet<string> = () => new Set();
 
+  /// Whether the lock workspace `ws` keeps binds person `sub` by the log of `genesis` (a moved chain or not): that log
+  /// is never counted against `CHAINS_A_PERSON` as it is brought there.
+  boundIn: (ws: string | null, genesis: string, sub: string) => boolean = () => false;
+
   /// The chains heard in workspace `ws`, or that its state is made of, by their genesis.
   heardIn(ws: string): [string, unknown[]][] {
     const needed = this.needs(ws);
     return [...this.#kept].filter(([genesis]) => this.#heard.get(genesis)?.has(ws) === true || needed.has(genesis));
   }
 
-  /// Moves on as any chain kept changes: what is made of them is made again only then (cloud/vault-lock.ts).
+  /// Moves on as any chain kept or the workspaces it was heard in changes: what is made of them is made again only then (cloud/vault-lock.ts).
   version(): number {
     return this.#version;
   }
@@ -201,45 +433,61 @@ export class PersonChains {
 
   /// Checked and let in on it: its entries kept (as heard in `ws`, when said); then whoever listens told when the chain
   /// gone by moved.
-  keep(genesis: string, chain: unknown[], ws: string | null = null, fork = false): void {
+  keep(genesis: string, chain: unknown[], ws: string | null = null, fork = false, uncapped = false): void {
     const sub = subOf(chain);
     if (sub === null) return;
     try {
-      this.take(genesis, sub, chain, ws, fork);
+      this.take(genesis, sub, chain, ws, fork, uncapped);
     } catch {
       // (no chain of that genesis among them: nothing kept)
     }
+  }
+
+  /// Whether a log a workspace's state is made of where it was heard (its root's for good, one it binds someone by:
+  /// `needs`), which it would wait for again: such a log is never counted against `CHAINS_A_PERSON`.
+  #needed(genesis: string): boolean {
+    return [...(this.#heard.get(genesis) ?? [])].some((w) => this.needs(w).has(genesis));
+  }
+
+  /// The chains of `sub`'s kept that count against `CHAINS_A_PERSON`.
+  #countable(sub: string): string[] {
+    // (nor one a workspace's lock binds the person by, moved or not: the home's, or one where it was heard)
+    return [...this.#kept.keys()].filter((g) => subOf(this.#kept.get(g)!) === sub && !this.#needed(g) && ![null, ...(this.#heard.get(g) ?? [])].some((w) => this.boundIn(w, g, sub)));
   }
 
   #store(genesis: string, kept: Kept, ws: string | null, changed: boolean, moved: boolean) {
     const heard = this.#heard.get(genesis) ?? new Set<string>();
     const newly = ws !== null && !heard.has(ws);
     if (!changed && !newly) return;
+    this.#version++;
     if (changed) {
-      this.#version++;
       this.#kept.delete(genesis);
       this.#kept.set(genesis, kept.entries);
       if (kept.aside.length > 0) this.#aside.set(genesis, kept.aside);
       else this.#aside.delete(genesis);
-      // A person's oldest chains go past the few kept (the latest is the one kept last), but a log a workspace's state
-      // is made of where it was heard (its root's for good, one it binds someone by: `needs`), which it would wait for
-      // again (the root's person whose lock was begun anew keeps their old log as the workspace's root).
-      const sub = subOf(kept.entries);
-      const needed = (g: string) => [...(this.#heard.get(g) ?? [])].some((w) => this.needs(w).has(g));
-      const theirs = [...this.#kept.keys()].filter((g) => subOf(this.#kept.get(g)!) === sub && !needed(g));
-      for (const g of theirs.slice(0, Math.max(0, theirs.length - CHAINS_A_PERSON))) {
-        this.#kept.delete(g);
-        this.#aside.delete(g);
-        this.#heard.delete(g);
-      }
     }
     if (newly) this.#heard.set(genesis, heard.add(ws));
-    // Kept in memory at once, so what is taken next is judged by it; written off the main thread, the latest only after
-    // a write on its way. What answers that it was kept waits for it first (`written`).
+    this.#persist();
+    if (moved) for (const f of [...this.#told]) f(genesis);
+    for (const f of [...this.#changed]) f(genesis);
+  }
+
+  #serialize(
+    kept: ReadonlyMap<string, Entry[]>,
+    heard: ReadonlyMap<string, Set<string>>,
+    aside: ReadonlyMap<string, Entry[]>,
+  ): string {
+    const heardOut = Object.fromEntries([...heard].filter(([g]) => kept.has(g)).map(([g, s]) => [g, [...s]]));
+    const asideOut = aside.size === 0 ? {} : { aside: Object.fromEntries([...aside].filter(([g]) => kept.has(g))) };
+    const roomOut = { ...(this.#room.size === 0 ? {} : { room: Object.fromEntries(this.#room) }), ...(this.#granted.length === 0 ? {} : { granted: this.#granted }) };
+    return JSON.stringify({ chains: Object.fromEntries(kept), heard: heardOut, ...asideOut, ...roomOut });
+  }
+
+  /// Kept in memory at once, so what is taken next is judged by it; written off the main thread, the latest only after
+  /// a write on its way. What answers that it was kept waits for it first (`written`).
+  #persist(): void {
     if (this.#path !== null) {
-      const heardOut = Object.fromEntries([...this.#heard].filter(([g]) => this.#kept.has(g)).map(([g, s]) => [g, [...s]]));
-      const asideOut = this.#aside.size === 0 ? {} : { aside: Object.fromEntries([...this.#aside].filter(([g]) => this.#kept.has(g))) };
-      this.#latest = JSON.stringify({ chains: Object.fromEntries(this.#kept), heard: heardOut, ...asideOut });
+      this.#latest = this.#serialize(this.#kept, this.#heard, this.#aside);
       if (this.#writing === null) {
         const writing = this.#flush(this.#path);
         this.#writing = writing;
@@ -247,8 +495,6 @@ export class PersonChains {
         writing.catch((error) => log.warn("mesh", "person chains not written", { error: (error as Error).message }));
       }
     }
-    if (moved) for (const f of [...this.#told]) f(genesis);
-    for (const f of [...this.#changed]) f(genesis);
   }
 
   /// Once what was kept so far is on disk; rejects where it could not be written. What answers a device or a station
@@ -257,22 +503,27 @@ export class PersonChains {
     return this.#writing ?? Promise.resolve();
   }
 
+  /// Drains pending `#latest` snapshots to `path` sequentially; shared by `#flush` and `takeDurable`.
+  async #flushBody(path: string): Promise<void> {
+    let failed: unknown = null;
+    while (this.#latest !== null) {
+      const data = this.#latest;
+      this.#latest = null;
+      try {
+        await writePrivateSoon(path, data);
+        failed = null;
+      } catch (error) {
+        failed = error;
+      }
+    }
+    if (failed !== null) throw failed;
+  }
+
   /// Writes the latest asked until none is left; fails only where the last written failed (as `writeFileSync` threw
   /// here before: nobody is told what is not on disk was kept).
   async #flush(path: string): Promise<void> {
     try {
-      let failed: unknown = null;
-      while (this.#latest !== null) {
-        const data = this.#latest;
-        this.#latest = null;
-        try {
-          await writePrivateSoon(path, data);
-          failed = null;
-        } catch (error) {
-          failed = error;
-        }
-      }
-      if (failed !== null) throw failed;
+      await this.#flushBody(path);
     } finally {
       this.#writing = null;
     }

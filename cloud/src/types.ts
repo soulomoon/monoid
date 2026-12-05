@@ -7,8 +7,9 @@ export interface UserView { sub: string; email: string; name: string; picture: s
  * console's host (ADMIN_ORIGIN), which serves no workspace's calls (index.ts CONSOLE_CALLS). */
 export interface MeView extends UserView { beta?: true; own_picture?: true; console?: true }
 /** `relays`: the workspace's own relays, used besides still.fail's (absent from a cloud from before them). `ways_off`: the
- * ways its devices do not go to its stations (relay URLs, `lan`, `tailnet`, `direct`), only when some are turned off. */
-export interface WorkspaceSummary { id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; stations: number; members: number; relays?: string[]; ways_off?: string[] }
+ * ways its devices do not go to its stations (relay URLs, `lan`, `tailnet`, `direct`), only when some are turned off.
+ * `hub_url`: Monoid Hub WebSocket URL when this workspace is enabled for Hub in the admin console. */
+export interface WorkspaceSummary { id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; stations: number; members: number; relays?: string[]; ways_off?: string[]; hub_url?: string }
 /** One way a workspace's devices reach its stations, on or turned off: a relay (still.fail's, `name` as still.fail calls
  * it; or the workspace's own, `own`), or a kind of way that is no relay (`id` the kind). */
 export interface WayView { id: string; kind: "relay" | "lan" | "tailnet" | "direct"; name?: string; own?: true; on: boolean }
@@ -29,8 +30,19 @@ export interface AddedView { email: string; role: Role; added_by: string; added_
 /** What changed of a workspace's view, as its `workspace` event tells it (directory.ts `#told`): its lists by their
  * entries' keys (members by `sub`, stations, rigs and invitations by `id`, added by `email`). */
 export interface ViewTold { set?: Record<string, unknown>; unset?: string[]; put?: Record<string, unknown[]>; gone?: Record<string, unknown[]> }
+/** An owner of a workspace, shown alongside station workspace memberships so managers know who owns each workspace. */
+export interface WorkspaceOwnerView { name: string; email: string }
+/** One workspace a station (full or tasks-only rig) belongs to, as managers see it in `WorkspaceView.station_memberships`. */
+export interface StationMembershipItem {
+  workspace_name: string;
+  home: boolean;
+  here?: true;
+  owners: WorkspaceOwnerView[];
+}
+/** Every workspace a shared station of this workspace belongs to, home first. Single-workspace stations are omitted. */
+export interface StationMembershipsEntry { id: string; workspaces: StationMembershipItem[] }
 /** rev: the version of what the view says alike to every member (directory.ts `#told`), once a change was told so. */
-export interface WorkspaceView { rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
+export interface WorkspaceView { rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; /** Manager-only, computed live on GET alone (never in mutation responses or pushed events): workspaces each shared station/rig in this workspace belongs to, with each workspace's owners. */ station_memberships?: StationMembershipsEntry[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
 
 /** How far the workspace's lock goes as the cloud keeps it: null, none. */
 export interface LockHead { seq: number; hash: string; genesis: string }
@@ -54,6 +66,8 @@ export type AccountEvent =
    * fields put, `unset` those gone, `put` its lists' entries put, `gone` their keys taken out, ViewTold): a device
    * holding the version before patches it, reading nothing; without, or another version held, the view read again. */
   | ({ type: "workspace"; id: string; lock?: { head: LockHead | null; locked: boolean }; requests?: true; rev?: [number, number] } & ViewTold)
+  /** The account's own personal lock moved on or was replaced (GET /v1/me/personal-lock). */
+  | { type: "personal_lock"; head: LockHead | null }
   | { type: "release" }
   | { type: "relays" }
   /** The operator's console's lists changed (`/v1/admin/users`, `/workspaces`, `/invite-codes`, `/feedback`): those read
@@ -63,7 +77,43 @@ export type AccountEvent =
   | { type: "feedback"; workspace: string };
 
 /** The operator's console's lists (AccountEvent `admin`). */
-export type AdminList = "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys";
+export type AdminList = "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" | "hub/load";
+
+/** How Monoid Hub rollout is controlled from the admin console. */
+export type AdminHubMode = "off" | "allowlist" | "all";
+
+/** Public ML-DSA-87 verification key exposed at `/.well-known/monoid-hub-keys` for Monoid Hub nodes. */
+export interface HubPublicKeyEntry {
+  kid: string;
+  alg: "ML-DSA-87";
+  use: "sig";
+  public_key: string;
+}
+
+/** Monoid Hub configuration managed in the admin console (`GET /v1/admin/hub`). Never exposes the signing seed. */
+export interface AdminHubConfig {
+  url: string;
+  mode: AdminHubMode;
+  key_id: string;
+  public_key: string;
+  keys_url: string;
+  prev_key_id: string | null;
+  prev_expires_at: number | null;
+  enabled_workspaces: number;
+  updated_at: number;
+  updated_by: string;
+  report_url: string;
+  report_token_configured: boolean;
+  report_token_prefix: string | null;
+  report_token_at: number | null;
+}
+
+export interface AdminHubReportToken {
+  report_token: string;
+  report_token_prefix: string;
+  report_token_at: number;
+  report_url: string;
+}
 
 /** An Admin API key listed in the console (never includes the secret or its hash). Times in seconds. */
 export interface AdminKeyView {
@@ -110,8 +160,12 @@ export interface AdminAuditEntry {
 }
 
 /** What a station's presence socket is told besides its state: a release is out (its feed, and its reporters' fixed
- * reports, read again); the models' catalog changed (read again). */
-export type StationEvent = { type: "release" } | { type: "models"; etag: string };
+ * reports, read again); the models' catalog changed (read again); a workspace member's personal lock changed
+ * (stateless wakeup hint: station fetches authoritative entries from Account DO via `person_lock.get`). */
+export type StationEvent =
+  | { type: "release" }
+  | { type: "models"; etag: string }
+  | { type: "person_lock"; sub: string };
 
 // ── the operator's console (/v1/admin/*, the admin account only) ──────────
 
@@ -157,8 +211,10 @@ export interface AdminWorkspace {
   invitations: (InvitationView & { inviter: string })[];
   /** How many people it may hold. Missing from a cloud from before. */
   seats?: number;
-  /** How many stations it may hold. Missing from older clouds. */
+  /** How many full stations it may hold. Missing from older clouds. */
   station_seats?: number;
+  /** How many tasks-only stations (rigs) it may hold. Missing from older clouds. */
+  rig_seats?: number;
   /** Older clouds said this when the free plan had no station limit. */
   stations_unlimited?: true;
   /** Its creator's plan, or `enterprise`: limits of its own, the admin made it for a company. Missing from a cloud from before. */
@@ -169,6 +225,8 @@ export interface AdminWorkspace {
   enrollable?: boolean;
   /** Its machines that only run tasks (each its member's), apart from its stations. None said with none. */
   rigs?: RigView[];
+  /** Whether this workspace is on the Monoid Hub allowlist (admin console). */
+  hub_enabled?: boolean;
 }
 /** What a bug report is about (feedback.ts). */
 export type FeedbackArea = "station" | "web" | "android" | "desktop" | "slack" | "cloud" | "unknown";

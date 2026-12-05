@@ -1,0 +1,719 @@
+import "adb_proto"
+import "adb_wire_proto"
+import "grant_proto"
+import "rig_proto"
+import "rig_signed_proto"
+import "rig_use_proto"
+
+fn test_db_path(tag : String) -> String {
+  "/tmp/host_devices_unit_" + os_self_pid().to_string() + "_" + tag + ".db"
+}
+
+test "1. sqlite grant read error strictly fails closed and never falls back to empty list" {
+  let db = test_db_path("fail_closed")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM adb_requests;").is_ok(), "clean")
+  debug_assert(
+    store.db.exec("INSERT INTO adb_requests (id, session, owner, status, body) VALUES ('bad1', 'sess1', 'lin@example.com', 'granted', '{corrupt-json');").is_ok(),
+    "insert corrupt",
+  )
+  debug_assert(store.load_live_phone_grants("lin@example.com", 2000000L).is_err(), "corrupt JSON must fail closed")
+  debug_assert(store.db.exec("DROP TABLE adb_requests;").is_ok(), "drop table")
+  debug_assert(store.load_live_phone_grants("lin@example.com", 2000000L).is_err(), "SQLite error must fail closed")
+  store.close()
+}
+
+test "2. jobs(session_key, pgid) gating, idle lastUsedAt refresh >1h vs silence expiry, and cross-ws phone_port_owner" {
+  let db = test_db_path("gate_pgid")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM adb_requests; DELETE FROM sessions; DELETE FROM jobs;").is_ok(), "clean")
+  let my_pid = os_self_pid()
+  let my_pgid = os_self_pgid()
+  debug_assert(store.db.exec("INSERT INTO sessions (key, workspace, ws) VALUES ('sess-a', '/nonexistent-a', 'ws-a');").is_ok(), "sess-a")
+  debug_assert(store.db.exec("INSERT INTO sessions (key, workspace, ws) VALUES ('sess-b', '/nonexistent-b', 'ws-b');").is_ok(), "sess-b")
+  debug_assert(store.db.exec("INSERT INTO jobs (id, session_key, state, pgid) VALUES ('job-1', 'sess-a', 'running', " + my_pgid.to_string() + ");").is_ok(), "job-1")
+
+  let t0_ms = 1700000000000L
+  let t0_secs = t0_ms / 1000L
+  let g_req = grant_proto::PhoneRequestRecord::{
+    id: "g-idle-1",
+    session: "sess-a",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "test idle",
+    at: t0_secs,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: Some(grant_proto::GrantScope::Idle),
+    exp: None,
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.create_phone_request(g_req).is_ok(), "create pending")
+  let granted = grant_proto::PhoneRequestRecord::{
+    id: "g-idle-1",
+    session: "sess-a",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "test idle",
+    at: t0_secs,
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Idle),
+    exp: Some(t0_secs + 30L * 86400L),
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: Some(t0_ms),
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.decide_phone_request_atomic(granted, None).is_ok(), "approve")
+  let ctx = GateContext::new(999999)
+  // Active use at t0 + 40m refreshes lastUsedAt:
+  let t40 = t0_ms + 2400000L
+  debug_assert(gate_check(store, ctx, "g-idle-1", "ws-a", [my_pid], t40).is_ok(), "gate_check at t+40m refreshes lastUsedAt")
+  // Active use at t0 + 80m (> 1h after t0, but only 40m after t40) MUST STILL SUCCEED!
+  let t80 = t0_ms + 4800000L
+  debug_assert(gate_check(store, ctx, "g-idle-1", "ws-a", [my_pid], t80).is_ok(), "continuous use >1h stays live")
+  // Silence for > 1h after t80 (at t0 + 145m) MUST EXPIRE!
+  let t145 = t80 + IDLE_FOR_MS + 300000L
+  debug_assert(gate_check(store, ctx, "g-idle-1", "ws-a", [my_pid], t145).is_err(), "idle >1h silence expires")
+  // Cross-workspace rejected:
+  debug_assert(gate_check(store, ctx, "g-idle-1", "ws-b", [my_pid], t80).is_err(), "cross-ws denied")
+  store.close()
+}
+
+test "3. irreversible INSERT OR IGNORE ask creation & WHERE status='pending' approval" {
+  let db = test_db_path("irreversible")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM adb_requests; DELETE FROM adb_revokes; DELETE FROM closed_cards;").is_ok(), "clean")
+  let base = grant_proto::PhoneRequestRecord::{
+    id: "g-rev-1",
+    session: "sess-a",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "test",
+    at: 1000L,
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Idle),
+    exp: Some(9999999L),
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  // create_phone_request forces status='pending' even if caller passed Granted!
+  debug_assert(store.create_phone_request(base).is_ok(), "create pending")
+  match store.get_phone_request("g-rev-1") {
+    Ok(Some(r)) => match r.status {
+      grant_proto::GrantStatus::Pending => ()
+      _ => debug_assert(false, "create_phone_request must force pending status")
+    }
+    _ => debug_assert(false, "row must exist")
+  }
+  let ended = grant_proto::PhoneRequestRecord::{
+    id: "g-rev-1",
+    session: "sess-a",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "test",
+    at: 1000L,
+    status: grant_proto::GrantStatus::Ended,
+    grant_scope: None,
+    exp: Some(5000L),
+    thread: None,
+    card_ts: None,
+    why: Some("revoked"),
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.revoke_phone_request_atomic(ended, 5000L, None).is_ok(), "revoke")
+  // Re-creating with same ID MUST be rejected (INSERT OR IGNORE, never overwrite terminal row)!
+  debug_assert(store.create_phone_request(base).is_err(), "duplicate ask ID must not overwrite terminal row")
+  // Stale approval replay MUST fail WHERE status='pending' and roll back closed_cards!
+  let stale_grant = grant_proto::PhoneRequestRecord::{
+    id: "g-rev-1",
+    session: "sess-a",
+    chat: "CHAT/1",
+    owner: "lin@example.com",
+    reason: "test",
+    at: 1000L,
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Idle),
+    exp: Some(999999L),
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: Some(2000L),
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  let card = Some(ClosedCard::{ thread: 42L, n: 1L, viewer: "lin@example.com", at: 2000L })
+  debug_assert(store.decide_phone_request_atomic(stale_grant, card).is_err(), "stale approval cannot revive revoked grant")
+  store.close()
+}
+
+test "4. P0 real Node personFold chain (person:sub, device, device.remove), monotonicity, & Rig idle lastUsedAt" {
+  let genesis = "0c7b6ddc65633400036f001d57f17c3ffef75226a370574a107323588f798ce4"
+  let chain2 = "[{\"v\":1,\"ws\":\"person:user-lin\",\"seq\":0,\"prev\":null,\"at\":1700000000,\"kind\":\"genesis\",\"body\":{\"sub\":\"user-lin\",\"device\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"label\":\"Lin Phone\"}},\"sig\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"alg\":\"Ed25519\",\"sig\":\"893362cdf4e6c93e2dea712766329604e1a816d231c433bf5630c5e1be0baa42b7471256f71e6339eebe1726b1b96ed1b66bc0c311e7b841593eda8a74a8c70e\"}},{\"v\":1,\"ws\":\"person:user-lin\",\"seq\":1,\"prev\":\"0c7b6ddc65633400036f001d57f17c3ffef75226a370574a107323588f798ce4\",\"at\":1700000100,\"kind\":\"device\",\"body\":{\"key\":\"ed25519:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0\",\"id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"label\":\"Lin Tablet\"},\"sig\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"alg\":\"Ed25519\",\"sig\":\"ba1a43a778c4281ee20ef123a449832c10701e5294befae86f098de3042731ee27c8ef8cf73590b570cf21dba5ed4e2a3dfb3e65e99f6052b644bf7d7491c604\"}}]"
+  let chain3 = "[{\"v\":1,\"ws\":\"person:user-lin\",\"seq\":0,\"prev\":null,\"at\":1700000000,\"kind\":\"genesis\",\"body\":{\"sub\":\"user-lin\",\"device\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"label\":\"Lin Phone\"}},\"sig\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"alg\":\"Ed25519\",\"sig\":\"893362cdf4e6c93e2dea712766329604e1a816d231c433bf5630c5e1be0baa42b7471256f71e6339eebe1726b1b96ed1b66bc0c311e7b841593eda8a74a8c70e\"}},{\"v\":1,\"ws\":\"person:user-lin\",\"seq\":1,\"prev\":\"0c7b6ddc65633400036f001d57f17c3ffef75226a370574a107323588f798ce4\",\"at\":1700000100,\"kind\":\"device\",\"body\":{\"key\":\"ed25519:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0\",\"id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"label\":\"Lin Tablet\"},\"sig\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"alg\":\"Ed25519\",\"sig\":\"ba1a43a778c4281ee20ef123a449832c10701e5294befae86f098de3042731ee27c8ef8cf73590b570cf21dba5ed4e2a3dfb3e65e99f6052b644bf7d7491c604\"}},{\"v\":1,\"ws\":\"person:user-lin\",\"seq\":2,\"prev\":\"2b7efbdef2be7297d176ef31694fa02c923f846d7744b0ed5a3d576dbdbb16bd\",\"at\":1700000200,\"kind\":\"device.remove\",\"body\":{\"key\":\"ed25519:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0\"},\"sig\":{\"key\":\"ed25519:d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"alg\":\"Ed25519\",\"sig\":\"5e13c2f09c31428ed8f7d636917a962e6be642526e5b49053bea2c8f67983e6b9e4ce424528b7460e2c2f7ed8409c560178e0633a9146aeeed8ee700f6e63c01\"}}]"
+  let grant_b_json = "{\"body\":{\"v\":1,\"sub\":\"user-lin\",\"ws\":\"ws-rig\",\"rig\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"station\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"session\":\"sess-1\",\"chat\":\"CHAT/1\",\"request\":\"rigreq-1\",\"title\":\"Run tests\",\"by\":\"lin@example.com\",\"timeout\":{\"kind\":\"idle\",\"seconds\":3600},\"at\":1700000300,\"exp\":1700010000,\"device\":\"0123456789abcdef\"},\"sig\":{\"key\":\"ed25519:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0\",\"sig\":\"d885989ba62fdcb26f80920806ce92e71d9c7db5ecf65a2d41ee3ac07d9d57d8c22d7892184f46262e274ad3d4353dd6b10c7a58188f056807f1a12041e4f005\"}}"
+  let sg = match rig_signed_proto::SignedRigGrant::from_json(grant_b_json) {
+    Ok(g) => g
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let db_rig = test_db_path("rig_p0")
+  let store = match DevicesStore::open(db_rig, "ws-rig") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM rig_person_chains;").is_ok(), "clean chains")
+  let rig = RigState::new(
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ws-rig",
+    "user-lin",
+    genesis,
+    rig_proto::StationMode::Tasks,
+    false,
+  )
+  rig.attach_device(rig_proto::RigDeviceSpec::{ id: "0123456789abcdef", name: "dev", kind: "tcp", target: "127.0.0.1:9999", open: false, settings: 0L, baud: None })
+  // 1. Advance authoritative genesis-keyed chain to chain2 & accept grant_b at t=1700000350:
+  let vc2 = match store.advance_person_chain(genesis, "user-lin", chain2, 1700000350L) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(rig.apply_signed_grant("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sg, vc2.keys, 1700000350L).is_ok(), "grant_b valid under chain2")
+  // 2. Rig idle grant: active at t+2400 (touches lastUsedAt), still valid at t+4800 (>1h from start), expired after >1h silence!
+  debug_assert(rig_check_device_access(rig, "ws-rig", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "sess-1", "0123456789abcdef", 1700002750L, true).is_ok(), "rig idle active at t+40m")
+  debug_assert(rig_check_device_access(rig, "ws-rig", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "sess-1", "0123456789abcdef", 1700005150L, true).is_ok(), "rig idle stays active >1h on continuous use")
+  debug_assert(rig_check_device_access(rig, "ws-rig", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "sess-1", "0123456789abcdef", 1700009000L, false).is_err(), "rig idle expires after >1h silence")
+  // 3. Advance authoritative store to chain3 (device.remove B) and replay stale chain2: B must remain rejected!
+  let _ = rig.verified_grants.remove("rigreq-1")
+  let vc3 = match store.advance_person_chain(genesis, "user-lin", chain3, 1700000360L) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let vc_after_stale = match store.advance_person_chain(genesis, "user-lin", chain2, 1700000370L) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(vc_after_stale.entries.length() == vc3.entries.length(), "stale chain2 must not roll back chain3")
+  debug_assert(rig.apply_signed_grant("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sg, vc_after_stale.keys, 1700000350L).is_err(), "removed device B cannot be restored by stale chain2")
+  store.close()
+  // 4. P1 rig-form.ts wellFormed("grant") bounds & whole-minute checks:
+  let keys_ok = ["ed25519:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"]
+  let bad_non_minute = rig_signed_proto::SignedRigGrant::{
+    body: rig_signed_proto::SignedRigGrantBody::{
+      v: 1, sub: "user-lin", ws: "ws-rig", rig: sg.body.rig, station: sg.body.station, session: "sess-1", chat: "CHAT/1",
+      request: "req-bad1", title: "t", by: "lin@example.com",
+      timeout: rig_signed_proto::RigTimeout::{ kind: "idle", seconds: 90L },
+      at: 1700000300L, exp: 1700003900L, device: sg.body.device,
+    },
+    sig: sg.sig,
+  }
+  debug_assert(verify_signed_rig_grant(bad_non_minute, "ws-rig", sg.body.rig, "user-lin", keys_ok, sg.body.station, 1700000350L).is_err(), "non-whole-minute timeout rejected")
+  let bad_too_long = rig_signed_proto::SignedRigGrant::{
+    body: rig_signed_proto::SignedRigGrantBody::{
+      v: 1, sub: "user-lin", ws: "ws-rig", rig: sg.body.rig, station: sg.body.station, session: "sess-1", chat: "CHAT/1",
+      request: "req-bad2", title: "t", by: "lin@example.com",
+      timeout: rig_signed_proto::RigTimeout::{ kind: "fixed", seconds: 3600L },
+      at: 1700000300L, exp: 1700000300L + RIG_TIMEOUT_MAX + 60L, device: sg.body.device,
+    },
+    sig: sg.sig,
+  }
+  debug_assert(verify_signed_rig_grant(bad_too_long, "ws-rig", sg.body.rig, "user-lin", keys_ok, sg.body.station, 1700000350L).is_err(), ">30d exp rejected")
+  let bad_exp_le_at = rig_signed_proto::SignedRigGrant::{
+    body: rig_signed_proto::SignedRigGrantBody::{
+      v: 1, sub: "user-lin", ws: "ws-rig", rig: sg.body.rig, station: sg.body.station, session: "sess-1", chat: "CHAT/1",
+      request: "req-bad3", title: "t", by: "lin@example.com",
+      timeout: rig_signed_proto::RigTimeout::{ kind: "fixed", seconds: 3600L },
+      at: 1700000300L, exp: 1700000300L, device: sg.body.device,
+    },
+    sig: sg.sig,
+  }
+  debug_assert(verify_signed_rig_grant(bad_exp_le_at, "ws-rig", sg.body.rig, "user-lin", keys_ok, sg.body.station, 1700000200L).is_err(), "exp <= at rejected")
+}
+
+test "5. Node rig_requests DB JSON with chain, RigDialer target parsing, and adb_wire_proto codecs" {
+  let node_json = "{\"id\":\"req-1\",\"ws\":\"ws-a\",\"session\":\"sess-1\",\"chat\":\"CHAT/1\",\"rig\":\"r1\",\"rigName\":\"box\",\"owner\":\"u1\",\"ownerEmail\":\"lin@example.com\",\"reason\":\"build\",\"timeout\":{\"kind\":\"idle\",\"seconds\":3600},\"status\":\"granted\",\"at\":1000,\"until\":4600,\"delivered\":true,\"device\":\"d1\",\"chain\":[{\"seq\":0}]}"
+  match rig_use_proto::StationUseRecord::from_json(node_json) {
+    Ok(r) => {
+      debug_assert(r.ws == "ws-a" && r.rig == "r1" && r.rig_name == Some("box"), "Node fields")
+      match r.chain {
+        Some(_) => ()
+        None => debug_assert(false, "chain must be preserved")
+      }
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(parse_rig_target("tcp", "10.0.0.5:8080") == Ok(("10.0.0.5", 8080)), "IPv4 target")
+  debug_assert(parse_rig_target("tcp", "[::1]:5555") == Ok(("::1", 5555)), "IPv6 tcp target")
+  debug_assert(parse_rig_target("adb", "127.0.0.1:5555") == Ok(("127.0.0.1", 5037)), "network ADB serial still dials local ADB server")
+  debug_assert(parse_rig_target("adb", "emulator-5554", adb_port=15037) == Ok(("127.0.0.1", 15037)), "USB ADB serial respects ANDROID_ADB_SERVER_PORT")
+  debug_assert(parse_rig_target("serial", "/dev/pts/4") == Ok(("/dev/pts/4", -115200)), "serial device defaults to 115200")
+  debug_assert(parse_rig_target("serial", "/dev/pts/4", serial_baud=9600) == Ok(("/dev/pts/4", -9600)), "serial device preserves signed baud")
+  debug_assert(parse_rig_target("airplay", "127.0.0.1:7000").is_err(), "airplay returns control server unavailable")
+  debug_assert(parse_rig_target("android_tv", "127.0.0.1:6466").is_err(), "android_tv returns control server unavailable")
+  let ap_rig = RigState::new("rig-ap", "ws-a", "user-lin", "gen", rig_proto::StationMode::Tasks, false)
+  ap_rig.attach_device(rig_proto::RigDeviceSpec::{ id: "1111222233334444", name: "Apple TV", kind: "airplay", target: "127.0.0.1:7000", open: true, settings: 0L, baud: None })
+  match rig_check_device_access(ap_rig, "ws-a", "st-1", "s-1", "1111222233334444", 1000L, false, for_dial=true) {
+    Err(e) => debug_assert(e.status == 502, "airplay dial unavailable returns 502")
+    Ok(_) => debug_assert(false, "airplay dial must fail")
+  }
+  debug_assert(parse_rig_target("unknown_kind", "/dev/ttyUSB0").is_err(), "non-dialable rejected")
+  let open_json = adb_wire_proto::AdbTunnelOpen::{ tunnel: "connect" }.to_json()
+  debug_assert(open_json.contains("\"tunnel\":\"connect\""), "tunnel open json")
+}
+
+test "6a. Legacy bare rig_grant_usage migration: unique owner migrates, unowned never leaks" {
+  let db_path = "/tmp/host_devices_mig_test_" + os_self_pid().to_string() + ".db"
+  let st0 = match DevicesStore::open(db_path, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  // Seed legacy bare request_id rows directly via SQLite (simulating pre-scoped DB).
+  debug_assert(st0.db.exec("INSERT INTO rig_requests (id, ws, session, rig, owner, status, body) VALUES ('req-owned', 'ws-a', 's1', 'rig-1', 'u1', 'granted', '{}')").is_ok(), "seed rig_requests")
+  debug_assert(st0.db.exec("INSERT INTO rig_requests (id, ws, session, rig, owner, status, body) VALUES ('req-newer', 'ws-a', 's1', 'rig-1', 'u1', 'granted', '{}')").is_ok(), "seed rig_requests newer")
+  debug_assert(st0.db.exec("INSERT INTO rig_grant_usage (request_id, last_used_at) VALUES ('req-owned', 5000)").is_ok(), "seed owned bare")
+  debug_assert(st0.db.exec("INSERT INTO rig_grant_usage (request_id, last_used_at) VALUES ('req-newer', 4000)").is_ok(), "seed older bare")
+  debug_assert(st0.save_rig_grant_last_used("ws-a", "req-newer", 7000L).is_ok(), "seed newer scoped")
+  debug_assert(st0.db.exec("INSERT INTO rig_grant_usage (request_id, last_used_at) VALUES ('req-unowned', 6000)").is_ok(), "seed unowned bare")
+  st0.close()
+
+  // Reopen triggers one-time atomic BEGIN IMMEDIATE migration on `init_schema`.
+  let st1 = match DevicesStore::open(db_path, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(st1.load_rig_grant_last_used("ws-a", "req-owned") == Ok(Some(5000L)), "ws-a keeps migrated owned usage")
+  debug_assert(st1.load_rig_grant_last_used("ws-a", "req-newer") == Ok(Some(7000L)), "migration preserves newer scoped timestamp")
+  debug_assert(st1.load_rig_grant_last_used("ws-b", "req-owned") == Ok(None), "ws-b MUST NOT read ws-a owned usage")
+  debug_assert(st1.load_rig_grant_last_used("ws-a", "req-unowned") == Ok(None), "ws-a MUST NOT fall back to unowned bare row")
+  debug_assert(st1.load_rig_grant_last_used("ws-b", "req-unowned") == Ok(None), "ws-b MUST NOT fall back to unowned bare row")
+  // Second reopen is an idempotent no-op.
+  st1.close()
+  let st2 = match DevicesStore::open(db_path, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(st2.load_rig_grant_last_used("ws-a", "req-owned") == Ok(Some(5000L)), "reopen preserves migrated usage")
+  st2.close()
+}
+
+test "6. adb_revokes 1:1 Node format, 256-cap eviction, read-only revokes_of_owner, and restart persistence" {
+  let db = test_db_path("adb_revokes")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM adb_revokes;").is_ok(), "clean")
+  let now = 1800000000L
+  let mk = fn(req : String, exp : Int64) -> base_codec::Json {
+    base_codec::json_obj([
+      ("body", base_codec::json_obj([
+        ("v", base_codec::json_int(1)),
+        ("station", base_codec::json_str("ws-a/st1")),
+        ("request", base_codec::json_str(req)),
+        ("exp", base_codec::json_int64(exp)),
+      ])),
+      ("sig", base_codec::json_obj([("key", base_codec::json_str("ed25519:aa")), ("sig", base_codec::json_str("bb"))])),
+    ])
+  }
+  // Invalid signatures rejected
+  debug_assert(store.keep_phone_revoke("pat@example.com", base_codec::json_str("bad"), now).is_err(), "non-object rejected")
+  debug_assert(store.keep_phone_revoke("pat@example.com", mk("", now + 60L), now).is_err(), "empty request rejected")
+  // Already expired returns Ok(None) and keeps nothing
+  debug_assert(store.keep_phone_revoke("pat@example.com", mk("old", now), now) == Ok(None), "expired noop")
+  // Persist & read-only under PRAGMA query_only = ON
+  debug_assert(store.keep_phone_revoke("PAT@example.com", mk("p9", now + 3600L), now).is_ok(), "keep p9")
+  debug_assert(store.keep_phone_revoke("other@example.com", mk("p9", now + 60L), now).is_ok(), "other owner keeps own row")
+  debug_assert(store.db.exec("PRAGMA query_only = ON;").is_ok(), "query_only on")
+  match store.revokes_of_owner("pat@example.com", now) {
+    Ok(xs) => debug_assert(xs.length() == 1 && xs[0].contains("\"p9\""), "read-only revokes_of_owner")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(store.is_phone_grant_revoked("pat@example.com", "p9", now) == Ok(true), "is_phone_grant_revoked true")
+  debug_assert(store.db.exec("PRAGMA query_only = OFF;").is_ok(), "query_only off")
+  // Cap at 256 per owner, evicting earliest exp first
+  for i in 0..<270 {
+    debug_assert(store.keep_phone_revoke("pat@example.com", mk("m" + i.to_string(), now + 7200L + i.to_int64()), now).is_ok(), "keep m")
+  }
+  match store.revokes_of_owner("pat@example.com", now) {
+    Ok(xs) => {
+      debug_assert(xs.length() == 256, "capped at 256, got " + xs.length().to_string())
+      debug_assert(!xs[0].contains("\"p9\"") && !xs[0].contains("\"m0\""), "earliest exp evicted")
+      debug_assert(xs[255].contains("\"m269\""), "latest exp kept")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  store.close()
+}
+
+test "7. P1-2 atomic closed_cards + card_outbox rollback/replay + shown chatTitle + P2-3/P2-4" {
+  let db = test_db_path("card_outbox_r2")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  // Prepare sessions (with title) and entries table matching Node phone-outcome-outbox.test.ts
+  let _ = store.db.exec("DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS entries; DELETE FROM adb_requests; DELETE FROM closed_cards;")
+  debug_assert(store.ensure_card_outbox().is_ok(), "install card_outbox lazily")
+  let _ = store.db.exec("DELETE FROM card_outbox; DELETE FROM card_outbox_head; UPDATE card_outbox_meta SET next_id=0 WHERE id=1;")
+  debug_assert(store.db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, workspace TEXT NOT NULL, ws TEXT, archived_at INTEGER, title TEXT);").is_ok(), "create sessions")
+  debug_assert(store.db.exec("INSERT INTO sessions(key, workspace, ws, archived_at, title) VALUES('sess-c1', '/tmp', 'ws-a', NULL, 'Phone Debug Chat');").is_ok(), "insert sess-c1")
+  debug_assert(store.db.exec("CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));").is_ok(), "create entries")
+  debug_assert(store.db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(7, 201, 'message', 'card-ts-1', 'agent', 'sess-c1', 'question', 1000, '{\"type\":\"options\",\"adb\":{\"request\":\"p-outbox-1\",\"reason\":\"debug\"}}');").is_ok(), "insert card entry")
+
+  let preq = grant_proto::PhoneRequestRecord::{
+    id: "p-outbox-1",
+    session: "sess-c1",
+    chat: "CHAT/7",
+    owner: "Lin@Example.com",
+    reason: "debug",
+    at: 1800000000L,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: None,
+    exp: None,
+    thread: Some(7L),
+    card_ts: Some("card-ts-1"),
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  debug_assert(store.create_phone_request(preq).is_ok(), "create pending request")
+
+  // P2-4: EXPLAIN QUERY PLAN must use adb_requests_by_owner index (no LOWER(owner) scan)
+  let plan_stmt = match store.db.prepare("EXPLAIN QUERY PLAN SELECT id, body FROM adb_requests WHERE owner = ?1 AND status IN ('pending', 'granted')") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, sql_err(e)); return }
+  }
+  let _ = plan_stmt.bind_text(1, "lin@example.com")
+  let mut used_idx = false
+  while plan_stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let detail = plan_stmt.column_text(3)
+    if detail.contains("adb_requests_by_owner") { used_idx = true }
+  }
+  let _ = plan_stmt.finalize()
+  debug_assert(used_idx, "adb_requests query must use index adb_requests_by_owner")
+
+  // Verify shown() chatTitle in list_owner_grants_and_revokes_json
+  match store.list_owner_grants_and_revokes_json("LIN@example.com", "ws-a", 1800000000000L) {
+    Ok(body) => debug_assert(body.contains("\"chatTitle\":\"Phone Debug Chat\""), "grants includes chatTitle: " + body)
+    Err(e) => debug_assert(false, e)
+  }
+
+  // Trigger abort on card_outbox must roll back adb_requests + closed_cards atomically!
+  debug_assert(store.db.exec("CREATE TRIGGER fail_outbox BEFORE INSERT ON card_outbox BEGIN SELECT RAISE(ABORT, 'queue failed'); END;").is_ok(), "create fail trigger")
+  let granted = grant_proto::PhoneRequestRecord::{
+    ..preq,
+    owner: "lin@example.com",
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Hour),
+    exp: Some(1800003600L),
+    last_used_at: Some(1800000000000L),
+  }
+  debug_assert(store.settle_phone_request_atomic(granted, true, true, "lin@example.com", 1800000000000L, None).is_err(), "trigger aborts atomic tx")
+  match store.get_phone_request("p-outbox-1") {
+    Ok(Some(r)) => debug_assert(status_to_sql(r.status) == "pending", "status rolled back to pending")
+    _ => debug_assert(false, "missing request after rollback")
+  }
+  debug_assert(store.is_card_closed(7L, 201L) == Ok(false), "closed_cards rolled back")
+  debug_assert(store.card_outcome_heads_count() == Ok(0), "card_outbox_head empty after rollback")
+
+  // Drop trigger -> decide + link + revoke -> replay ordered outcomes onto entries!
+  debug_assert(store.db.exec("DROP TRIGGER fail_outbox;").is_ok(), "drop fail trigger")
+  debug_assert(store.settle_phone_request_atomic(granted, true, true, "lin@example.com", 1800000001000L, None).is_ok(), "decide atomic")
+  debug_assert(store.is_card_closed(7L, 201L) == Ok(true), "card closed immediately in same tx")
+  let linked = grant_proto::PhoneRequestRecord::{ ..granted, link: Some("connected") }
+  debug_assert(store.settle_phone_request_atomic(linked, false, false, "lin@example.com", 1800000002000L, None).is_ok(), "link atomic")
+  let revoked = grant_proto::PhoneRequestRecord::{ ..linked, status: grant_proto::GrantStatus::Ended, why: Some("revoked"), last_used_at: None }
+  debug_assert(store.settle_phone_request_atomic(revoked, false, true, "lin@example.com", 1800000003000L, None).is_ok(), "revoke atomic")
+  debug_assert(store.card_outcome_heads_count() == Ok(1), "one head per card before replay")
+  match store.replay_card_outcomes(1800000004000L) {
+    Ok(n) => debug_assert(n == 3, "replayed all 3 ordered outcomes, got " + n.to_string())
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(store.card_outcome_heads_count() == Ok(0), "outbox drained after replay")
+  let check_stmt = match store.db.prepare("SELECT card FROM entries WHERE thread=7 AND kind='edit' ORDER BY n DESC LIMIT 1") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, sql_err(e)); return }
+  }
+  debug_assert(check_stmt.step() == sqlite_ffi::SQLITE_ROW, "edit entry written")
+  let last_card = check_stmt.column_text(0)
+  let _ = check_stmt.finalize()
+  debug_assert(last_card.contains("\"status\":\"ended\"") && last_card.contains("\"why\":\"revoked\""), "final replayed outcome: " + last_card)
+  store.close()
+
+  // P1-4d: DeviceEventsQueue coalesces by key, stays strictly <= 256, and never emits unknown adb-resync
+  let q = DeviceEventsQueue::new()
+  q.push(DeviceEvent::{ name: "adb-grant", data_json: "{\"v\":1}", workspace: "ws-a", email: "lin@example.com", key: "k1" })
+  q.push(DeviceEvent::{ name: "adb-grant", data_json: "{\"v\":2}", workspace: "ws-a", email: "lin@example.com", key: "k1" })
+  let d1 = q.drain()
+  debug_assert(d1.length() == 1 && d1[0].data_json == "{\"v\":2}", "coalesced duplicate key")
+  for i in 0..<260 {
+    q.push(DeviceEvent::{ name: "adb-grant", data_json: "{}", workspace: "ws-a", email: "lin@example.com", key: "u-" + i.to_string() })
+  }
+  let d2 = q.drain()
+  debug_assert(d2.length() == 256, "queue must stay strictly bounded at 256, got: " + d2.length().to_string())
+  let mut saw_resync = false
+  for ev in d2 { if ev.name == "adb-resync" { saw_resync = true } }
+  debug_assert(!saw_resync, "must never emit unknown adb-resync event")
+  debug_assert(d2[0].key == "u-4" && d2[255].key == "u-259", "oldest evicted cleanly, newest kept")
+  q.close()
+}
+
+test "8. P1-1 workspace-isolated link notify + P1-2 grant_chat_title fallback + P1-4c relay revoke station check" {
+  let db = test_db_path("r3_isolation_title_station")
+  let store = match DevicesStore::open(db, "ws-a", station_id="st-local") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let _ = store.db.exec("DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS threads; DROP TABLE IF EXISTS thread_sessions; DROP TABLE IF EXISTS entries; DELETE FROM adb_requests; DELETE FROM adb_revokes;")
+  debug_assert(store.db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, workspace TEXT NOT NULL, ws TEXT, archived_at INTEGER, title TEXT);").is_ok(), "sessions")
+  debug_assert(store.db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT, channel TEXT, thread_ts TEXT, title TEXT, auto_title TEXT);").is_ok(), "threads")
+  debug_assert(store.db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT, left_at INTEGER);").is_ok(), "thread_sessions")
+  debug_assert(store.db.exec("CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));").is_ok(), "entries")
+  debug_assert(store.db.exec("INSERT INTO sessions VALUES('sess-a', '/tmp', 'ws-a', NULL, NULL);").is_ok(), "sess-a")
+  debug_assert(store.db.exec("INSERT INTO sessions VALUES('sess-b', '/tmp', 'ws-b', NULL, 'Session B Fallback');").is_ok(), "sess-b")
+  debug_assert(store.db.exec("INSERT INTO threads VALUES(10, 'slack', 'C123', '111.2', NULL, 'Slack Auto Title');").is_ok(), "thread 10")
+  debug_assert(store.db.exec("INSERT INTO thread_sessions VALUES(10, 'sess-a', NULL);").is_ok(), "ts 10")
+  debug_assert(store.db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(10, 1, 'message', '111.2', 'person', 'lin', 'First line of chat\nsecond', 1000, NULL);").is_ok(), "entry 10")
+
+  let now_ms = 1800000000000L
+  let now_secs = now_ms / 1000L
+  let g_a = grant_proto::PhoneRequestRecord::{
+    id: "g-ws-a", session: "sess-a", chat: "C123/111.2", owner: "lin@example.com", reason: "a", at: now_secs,
+    status: grant_proto::GrantStatus::Granted, grant_scope: Some(grant_proto::GrantScope::Hour), exp: Some(now_secs + 3600L),
+    thread: Some(10L), card_ts: None, why: None, last_used_at: Some(now_ms), signed: None, link: None, told_link: None,
+  }
+  let g_b = grant_proto::PhoneRequestRecord::{
+    id: "g-ws-b", session: "sess-b", chat: "sess-b", owner: "lin@example.com", reason: "b", at: now_secs,
+    status: grant_proto::GrantStatus::Granted, grant_scope: Some(grant_proto::GrantScope::Hour), exp: Some(now_secs + 3600L),
+    thread: None, card_ts: None, why: None, last_used_at: Some(now_ms), signed: None, link: None, told_link: None,
+  }
+  debug_assert(store.create_phone_request(grant_proto::PhoneRequestRecord::{ ..g_a, status: grant_proto::GrantStatus::Pending }).is_ok(), "create a")
+  debug_assert(store.decide_phone_request_atomic(g_a, None).is_ok(), "approve a")
+  debug_assert(store.create_phone_request(grant_proto::PhoneRequestRecord::{ ..g_b, status: grant_proto::GrantStatus::Pending }).is_ok(), "create b")
+  debug_assert(store.decide_phone_request_atomic(g_b, None).is_ok(), "approve b")
+
+  // P1-2: grant_chat_title resolves threads.auto_title, then first entry text, then sessions.title fallback
+  debug_assert(store.grant_chat_title(g_a) == Some("Slack Auto Title"), "auto_title from threads")
+  debug_assert(store.db.exec("UPDATE threads SET auto_title = NULL WHERE id = 10;").is_ok(), "clear auto_title")
+  debug_assert(store.grant_chat_title(g_a) == Some("First line of chat"), "first entry text fallback")
+  debug_assert(store.grant_chat_title(g_b) == Some("Session B Fallback"), "sessions.title fallback")
+
+  // P1-1: notify_phone_link_change for ws-a MUST NOT touch or emit events for ws-b!
+  let q = DeviceEventsQueue::new()
+  notify_phone_link_change(store, [q], "LIN@example.com", "ws-a", "connected", now_ms + 1000L)
+  let evs = q.drain()
+  debug_assert(evs.length() == 1 && evs[0].workspace == "ws-a" && evs[0].key == "adb-grant\u{0}g-ws-a", "only ws-a grant event emitted")
+  match store.get_phone_request("g-ws-a") {
+    Ok(Some(ra)) => debug_assert(ra.link == Some("connected"), "ws-a grant link updated")
+    _ => debug_assert(false, "missing g-ws-a")
+  }
+  match store.get_phone_request("g-ws-b") {
+    Ok(Some(rb)) => debug_assert(rb.link == None, "ws-b grant link untouched")
+    _ => debug_assert(false, "missing g-ws-b")
+  }
+  q.close()
+
+  // P1-4c: relayed revoke targeting another station MUST NOT revoke local grant with same id; local station revoke MUST revoke!
+  let rev_other = base_codec::json_obj([
+    ("body", base_codec::json_obj([
+      ("v", base_codec::json_int(1)),
+      ("station", base_codec::json_str("st-remote")),
+      ("request", base_codec::json_str("g-ws-a")),
+      ("exp", base_codec::json_int64(now_secs + 3600L)),
+    ])),
+    ("sig", base_codec::json_obj([("key", base_codec::json_str("k")), ("sig", base_codec::json_str("s1"))])),
+  ])
+  debug_assert(store.keep_phone_revoke("lin@example.com", rev_other, now_secs).is_ok(), "keep remote relay revoke")
+  debug_assert(store.is_phone_grant_revoked("lin@example.com", "g-ws-a", now_secs) == Ok(false), "remote station revoke does not invalidate local grant")
+  let rev_local = base_codec::json_obj([
+    ("body", base_codec::json_obj([
+      ("v", base_codec::json_int(1)),
+      ("station", base_codec::json_str("st-local")),
+      ("request", base_codec::json_str("g-ws-a")),
+      ("exp", base_codec::json_int64(now_secs + 3600L)),
+    ])),
+    ("sig", base_codec::json_obj([("key", base_codec::json_str("k")), ("sig", base_codec::json_str("s2"))])),
+  ])
+  debug_assert(store.keep_phone_revoke("lin@example.com", rev_local, now_secs).is_ok(), "keep local revoke")
+  debug_assert(store.is_phone_grant_revoked("lin@example.com", "g-ws-a", now_secs) == Ok(true), "local station revoke invalidates local grant")
+
+  // P1-1: Thread selection orders by last delivery rowid DESC, then joined_at DESC (NOT max thread ID!)
+  debug_assert(store.db.exec("DROP TABLE IF EXISTS deliveries; CREATE TABLE deliveries (session TEXT, thread INTEGER);").is_ok(), "deliveries")
+  debug_assert(store.db.exec("DROP TABLE IF EXISTS thread_sessions; CREATE TABLE thread_sessions (thread INTEGER, session TEXT, joined_at INTEGER, left_at INTEGER);").is_ok(), "thread_sessions with joined_at")
+  debug_assert(store.db.exec("INSERT INTO threads VALUES(20, 'chat', 'CHAT', '20.0', 'Higher ID Older Delivery', NULL);").is_ok(), "thread 20")
+  debug_assert(store.db.exec("INSERT INTO thread_sessions VALUES(10, 'sess-a', 100, NULL);").is_ok(), "join 10")
+  debug_assert(store.db.exec("INSERT INTO thread_sessions VALUES(20, 'sess-a', 200, NULL);").is_ok(), "join 20")
+  debug_assert(store.db.exec("INSERT INTO deliveries VALUES('sess-a', 20);").is_ok(), "deliv 20 first")
+  debug_assert(store.db.exec("INSERT INTO deliveries VALUES('sess-a', 10);").is_ok(), "deliv 10 last")
+  match select_latest_session_thread(store.db, "sess-a") {
+    Some((tid, _, _, _, _, _)) => debug_assert(tid == 10L, "must pick last-delivered thread 10 over higher-id thread 20, got: " + tid.to_string())
+    None => debug_assert(false, "expected latest thread")
+  }
+  store.close()
+}
+
+test "settle_phone_request_atomic commits or rolls back adb_revokes with adb_requests and enforces 256 cap" {
+  let store = match DevicesStore::open(":memory:", "ws-a", station_id="st-atomic") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec(
+    "CREATE TABLE threads (id INTEGER PRIMARY KEY, connect TEXT, channel TEXT, thread_ts TEXT, title TEXT, archived_at INTEGER);"
+    + "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT, author TEXT, text TEXT, at INTEGER, card TEXT, PRIMARY KEY(thread, n));"
+    + "INSERT INTO threads VALUES(11, 'chat', 'CHAT', '11.0', 'Atomic Revoke', NULL);"
+    + "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card) VALUES(11, 301, 'message', '11.1', 'agent', 'sess-a', 'ask', 1800000000000, '{\"type\":\"options\",\"adb\":{\"request\":\"g-atom-1\"}}');"
+  ).is_ok(), "create tables")
+  let now_secs = 1800000000L
+  let now_ms = now_secs * 1000L
+  let granted = grant_proto::PhoneRequestRecord::{
+    id: "g-atom-1",
+    session: "sess-a",
+    chat: "sess-a",
+    owner: "lin@example.com",
+    reason: "atomic revoke test",
+    at: now_secs,
+    status: grant_proto::GrantStatus::Granted,
+    grant_scope: Some(grant_proto::GrantScope::Hour),
+    exp: Some(now_secs + 3600L),
+    why: None,
+    thread: Some(11L),
+    card_ts: Some("11.1"),
+    link: Some("connected"),
+    last_used_at: Some(now_ms),
+    signed: None,
+    told_link: None,
+  }
+  debug_assert(store.create_phone_request(granted).is_ok(), "seed row")
+  debug_assert(store.with_immediate_tx(fn() -> Result[Unit, String] { save_phone_request_in_tx(store.db, granted) }).is_ok(), "set granted")
+
+  // Seed 256 existing revokes (with lower exp) + 1 expired revoke for lin@example.com
+  for i in 0..<256 {
+    let rid = "old-" + i.to_string()
+    let rev = base_codec::json_obj([
+      ("body", base_codec::json_obj([
+        ("v", base_codec::json_int(1)),
+        ("station", base_codec::json_str("st-atomic")),
+        ("request", base_codec::json_str(rid)),
+        ("exp", base_codec::json_int64(now_secs + 100L + i.to_int64())),
+      ])),
+      ("sig", base_codec::json_obj([("key", base_codec::json_str("k")), ("sig", base_codec::json_str("s"))])),
+    ])
+    debug_assert(store.keep_phone_revoke("lin@example.com", rev, now_secs).is_ok(), "seed revoke " + rid)
+  }
+
+  let ended = grant_proto::PhoneRequestRecord::{
+    ..granted,
+    status: grant_proto::GrantStatus::Ended,
+    why: Some("revoked"),
+    last_used_at: None,
+  }
+  let signed_rev_json = base_codec::json_obj([
+    ("body", base_codec::json_obj([
+      ("v", base_codec::json_int(1)),
+      ("station", base_codec::json_str("st-atomic")),
+      ("request", base_codec::json_str("g-atom-1")),
+      ("exp", base_codec::json_int64(now_secs + 9999L)),
+    ])),
+    ("sig", base_codec::json_obj([("key", base_codec::json_str("k")), ("sig", base_codec::json_str("sig-atom"))])),
+  ])
+  let signed_tuple = match validate_signed_revoke(signed_rev_json) {
+    Ok(t) => t
+    Err(e) => { debug_assert(false, e); return }
+  }
+
+  // Trigger failure on adb_revokes MUST roll back adb_requests + closed_cards + card_outbox atomically!
+  debug_assert(store.db.exec("CREATE TRIGGER fail_adb_revokes BEFORE INSERT ON adb_revokes BEGIN SELECT RAISE(ABORT, 'revoke table blocked'); END;").is_ok(), "create adb_revokes fail trigger")
+  debug_assert(
+    store.settle_phone_request_atomic(ended, false, true, "lin@example.com", now_ms, None, signed_revoke=Some(signed_tuple)).is_err(),
+    "adb_revokes failure aborts entire atomic tx",
+  )
+  match store.get_phone_request("g-atom-1") {
+    Ok(Some(r)) => debug_assert(status_to_sql(r.status) == "granted", "adb_requests rolled back to granted")
+    _ => debug_assert(false, "missing g-atom-1 after rollback")
+  }
+  debug_assert(store.is_card_closed(11L, 301L) == Ok(false), "closed_cards rolled back")
+  debug_assert(store.card_outcome_heads_count() == Ok(0), "card_outbox rolled back")
+  debug_assert(store.is_phone_grant_revoked("lin@example.com", "g-atom-1", now_secs) == Ok(false), "adb_revokes not written on rollback")
+
+  // Drop trigger -> retry succeeds atomically, persists adb_requests + adb_revokes, and enforces 256 cap (evicting old-0)!
+  debug_assert(store.db.exec("DROP TRIGGER fail_adb_revokes;").is_ok(), "drop trigger")
+  debug_assert(
+    store.settle_phone_request_atomic(ended, false, true, "lin@example.com", now_ms, None, signed_revoke=Some(signed_tuple)).is_ok(),
+    "retry after trigger drop commits atomically",
+  )
+  match store.get_phone_request("g-atom-1") {
+    Ok(Some(r)) => debug_assert(status_to_sql(r.status) == "ended" && r.why == Some("revoked"), "adb_requests committed as ended")
+    _ => debug_assert(false, "missing g-atom-1 after commit")
+  }
+  debug_assert(store.is_card_closed(11L, 301L) == Ok(true), "closed_cards committed")
+  debug_assert(store.card_outcome_heads_count() == Ok(1), "card_outbox committed")
+  debug_assert(store.is_phone_grant_revoked("lin@example.com", "g-atom-1", now_secs) == Ok(true), "adb_revokes committed in same tx")
+  match store.revokes_of_owner("lin@example.com", now_secs) {
+    Ok(rows) => {
+      debug_assert(rows.length() == 256, "256-row cap enforced, got " + rows.length().to_string())
+      let mut has_new = false
+      let mut has_evicted = false
+      for row in rows {
+        if row.contains("\"g-atom-1\"") { has_new = true }
+        if row.contains("\"old-0\"") { has_evicted = true }
+      }
+      debug_assert(has_new && !has_evicted, "newest revoke kept and oldest old-0 evicted under 256 cap")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  store.close()
+}
+
+test "R12b: handle_ask_station_use_for_mcp rejects forged resolved NUL sentinel when resolved=None and never injects rig_requests" {
+  let db = test_db_path("r12b_sentinel_inject")
+  let store = match DevicesStore::open(db, "ws-a") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(store.db.exec("DELETE FROM rig_requests;").is_ok(), "clean rig_requests")
+  let rigs : Map[String, RigState] = Map::new()
+  let rig_reqs = build_host_rig_requests(store, fn() -> Int64 { 1700000000000L }, [1L])
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let forged = "resolved\u{0000}unvouched-rig\u{0000}x\u{0000}victim\u{0000}v@x"
+  handle_ask_station_use_for_mcp(store, rigs, rig_reqs, 1L, 1700000000L, "sess-attacker", "ws-a", forged, None, "inject", "fixed", 600L, None, reply)
+  match reply.recv() {
+    Some(Err(msg)) => debug_assert(msg == "no matching rig in workspace", "expected no matching rig in workspace, got: " + msg)
+    _ => debug_assert(false, "forged sentinel must be rejected")
+  }
+  match store.db.prepare("SELECT COUNT(*) FROM rig_requests") {
+    Ok(stmt) => {
+      let mut cnt = -1L
+      if stmt.step() == sqlite_ffi::SQLITE_ROW { cnt = stmt.column_int64(0) }
+      stmt.finalize()
+      debug_assert(cnt == 0L, "rig_requests must remain empty after forged sentinel")
+    }
+    Err(e) => debug_assert(false, e.message)
+  }
+  store.close()
+}

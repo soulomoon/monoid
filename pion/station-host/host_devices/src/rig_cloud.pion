@@ -1,0 +1,719 @@
+// Node `cloud.json` (`joined[]` + `rig` object) and `rig/grants.json` (signed devices/settings/grants/revocations)
+// persistence alignment for `host_devices`, strictly partitioned by `(workspace, station)` with fail-closed `open: false` default.
+import "base_codec"
+import "form"
+import "host_runtime"
+import "rig_proto"
+import "rig_signed_proto"
+
+pub struct CloudRigEntry {
+  pub workspace : String
+  pub rig_id : String
+  pub owner : String
+  pub person : String
+}
+
+pub fn rig_map_key(workspace : String, rig_id : String) -> String {
+  workspace + "\u{0}" + rig_id
+}
+
+fn resolve_rig_keys(rigs : Map[String, RigState], ws_opt : Option[String], rig_id : String) -> Array[String] {
+  match ws_opt {
+    Some(ws) if ws.length() > 0 => {
+      let k = rig_map_key(ws, rig_id)
+      if rigs.contains(k) { [k] } else { [] }
+    }
+    _ => {
+      let out : Array[String] = []
+      for k in rigs.keys() {
+        match rigs.get(k) {
+          Some(r) if r.rig_id == rig_id => out.push(k)
+          _ => ()
+        }
+      }
+      out
+    }
+  }
+}
+
+fn parse_rig_self_obj(rig_val : Option[form::Json]) -> Option[(String, String)] {
+  let obj = match rig_val {
+    Some(form::Json::Obj(m)) => m
+    _ => return None
+  }
+  let owner = match form::json_obj_get(obj, "owner") {
+    Some(form::Json::Str(s)) if s.length() > 0 => s
+    _ => return None
+  }
+  let person = match form::json_obj_get(obj, "person") {
+    Some(form::Json::Str(s)) if is_hex_lower(s, 64) => s
+    _ => return None
+  }
+  Some((owner, person))
+}
+
+// Parses Node `<data>/mesh/cloud.json` (`station/src/cloud/state.ts`) into `(ws, station)` rig entries.
+// Supports home `rig` + multi-workspace `joined[].rig`; returns empty when `removed_at` is set.
+pub fn parse_cloud_json_rigs(raw : String) -> Result[Array[CloudRigEntry], String] {
+  let root = match form::parse_json(raw) {
+    Ok(form::Json::Obj(m)) => m
+    Ok(_) => return Err("cloud.json root must be a JSON object")
+    Err(e) => return Err("cloud.json parse failed: " + e)
+  }
+  match form::json_obj_get(root, "removed_at") {
+    Some(form::Json::Num(_)) => return Ok([])
+    _ => ()
+  }
+  let station = match form::json_obj_get(root, "station") {
+    Some(form::Json::Str(s)) if is_hex_lower(s, 64) => s
+    _ => return Ok([])
+  }
+  let out : Array[CloudRigEntry] = []
+  let seen : Map[String, Bool] = Map::new()
+  let home_ws = match form::json_obj_get(root, "workspace") {
+    Some(form::Json::Str(s)) => s
+    _ => ""
+  }
+  if home_ws.length() > 0 {
+    match parse_rig_self_obj(form::json_obj_get(root, "rig")) {
+      Some((owner, person)) => {
+        let k = rig_map_key(home_ws, station)
+        seen.set(k, true)
+        out.push(CloudRigEntry::{ workspace: home_ws, rig_id: station, owner: owner, person: person })
+      }
+      None => ()
+    }
+  }
+  match form::json_obj_get(root, "joined") {
+    Some(form::Json::Arr(items)) => {
+      for item in items {
+        let jm = match item {
+          form::Json::Obj(m) => m
+          _ => continue
+        }
+        let jws = match form::json_obj_get(jm, "workspace") {
+          Some(form::Json::Str(s)) if s.length() > 0 => s
+          _ => continue
+        }
+        match parse_rig_self_obj(form::json_obj_get(jm, "rig")) {
+          Some((owner, person)) => {
+            let k = rig_map_key(jws, station)
+            if !seen.contains(k) {
+              seen.set(k, true)
+              out.push(CloudRigEntry::{ workspace: jws, rig_id: station, owner: owner, person: person })
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(out)
+}
+
+fn record_revoked_map(rebuilt : RigState, obj : Array[(String, form::Json)], now_secs : Int64) -> Unit {
+  for i in 0..<obj.length() {
+    let (req_id, v) = obj[i]
+    match form_safe_int64(Some(v)) {
+      Some(exp) if exp > now_secs => {
+        let prev = rebuilt.revoked_grants.get(req_id).unwrap_or(0L)
+        if exp > prev { rebuilt.revoked_grants.set(req_id, exp) }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn apply_grants_bucket(
+  store : DevicesStore,
+  rebuilt : RigState,
+  bucket : Array[(String, form::Json)],
+  auth_keys : Array[String],
+  now_secs : Int64,
+  backfill : Array[(String, Int64)],
+) -> Result[Unit, String] {
+  for i in 0..<bucket.length() {
+    let (req_id, entry_val) = bucket[i]
+    let entry_obj = match entry_val {
+      form::Json::Obj(m) => m
+      _ => return Err("corrupt grants.json grant entry: " + req_id)
+    }
+    let signed_val = match form::json_obj_get(entry_obj, "signed") {
+      Some(v) => v
+      None => return Err("corrupt grants.json grant missing signed: " + req_id)
+    }
+    let used_ms = match form_safe_int64(form::json_obj_get(entry_obj, "usedAt")) {
+      Some(ms) => ms
+      None => return Err("corrupt grants.json grant missing usedAt: " + req_id)
+    }
+    let bc = match base_codec::json_parse(form::json_stringify(signed_val)) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(e) => return Err("grants.json grant decode failed: " + e)
+    }
+    let sg = match rig_signed_proto::SignedRigGrant::from_json_value(bc) {
+      Ok(s) => s
+      Err(e) => return Err("grants.json signed grant invalid for " + req_id + ": " + e)
+    }
+    if sg.body.ws != rebuilt.workspace || sg.body.rig != rebuilt.rig_id { continue }
+    let json_used_secs = used_ms / 1000L
+    let mut need_backfill = false
+    let effective_used_secs = match store.load_rig_grant_last_used(rebuilt.workspace, sg.body.request)? {
+      Some(db_ts) if db_ts > json_used_secs => {
+        need_backfill = true
+        db_ts
+      }
+      _ => json_used_secs
+    }
+    match rebuilt.apply_signed_grant_with_keys(sg.body.station, sg, auth_keys, effective_used_secs, now_secs) {
+      Ok(_) => if need_backfill { backfill.push((sg.body.request, effective_used_secs * 1000L)) }
+      Err(e) => {
+        if !is_skippable_reload_grant_err(e) {
+          return Err("grants.json grant verify failed for " + req_id + ": " + e)
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// Applies Node `<data>/rig/grants.json` state (`scopedRevoked`/`scopedReleased`/`revoked`, signed `devices`,
+// signed `settings`, signed `deviceSettings`, and `scopedGrants`/`grants`) into `rebuilt` for `(rebuilt.workspace, rebuilt.rig_id)`.
+// Always rebuilds snapshot fields from empty; never copies stale snapshot devices or `open` forward.
+fn apply_rig_grants_json_for_rig(
+  store : DevicesStore,
+  path : String,
+  rebuilt : RigState,
+  auth_keys : Array[String],
+  now_secs : Int64,
+) -> Result[Bool, String] {
+  if path.length() == 0 { return Ok(false) }
+  let raw = match read_optional_file_strict(path)? {
+    None => return Ok(false)
+    Some(s) => s
+  }
+  let root = match form::parse_json(raw) {
+    Ok(form::Json::Obj(m)) => m
+    Ok(_) => return Err("rig/grants.json root must be a JSON object")
+    Err(e) => return Err("rig/grants.json parse failed: " + e)
+  }
+  // 1. Revocations & releases (matches Node `station/src/rig/grants.ts:753-778`):
+  // Even when `scopedRevoked` is present, legacy `revoked` entries NOT covered by any workspace bucket in `scopedRevoked`
+  // are merged into the global revocation set while preserving per-workspace isolation for covered request IDs.
+  match form::json_obj_get(root, "scopedRevoked") {
+    Some(form::Json::Obj(sr)) => {
+      let covered : Map[String, Bool] = Map::new()
+      for i in 0..<sr.length() {
+        match sr[i].1 {
+          form::Json::Obj(bucket) => {
+            for j in 0..<bucket.length() {
+              let (req_id, v) = bucket[j]
+              if form_safe_int64(Some(v)).is_some() {
+                covered.set(req_id, true)
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      match form::json_obj_get(sr, rebuilt.workspace) {
+        Some(form::Json::Obj(bucket)) => record_revoked_map(rebuilt, bucket, now_secs)
+        _ => ()
+      }
+      match form::json_obj_get(root, "globalRevoked") {
+        Some(form::Json::Obj(gr)) => record_revoked_map(rebuilt, gr, now_secs)
+        _ => ()
+      }
+      match form::json_obj_get(root, "revoked") {
+        Some(form::Json::Obj(rr)) => {
+          let uncovered : Array[(String, form::Json)] = []
+          for i in 0..<rr.length() {
+            let (req_id, v) = rr[i]
+            if !covered.contains(req_id) {
+              uncovered.push((req_id, v))
+            }
+          }
+          record_revoked_map(rebuilt, uncovered, now_secs)
+        }
+        _ => ()
+      }
+    }
+    _ => {
+      match form::json_obj_get(root, "revoked") {
+        Some(form::Json::Obj(rr)) => record_revoked_map(rebuilt, rr, now_secs)
+        _ => ()
+      }
+    }
+  }
+  match form::json_obj_get(root, "scopedReleased") {
+    Some(form::Json::Obj(srel)) => {
+      match form::json_obj_get(srel, rebuilt.workspace) {
+        Some(form::Json::Obj(bucket)) => record_revoked_map(rebuilt, bucket, now_secs)
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  // 2. Signed devices (always default `open: false`!)
+  let mut has_devices = false
+  match form::json_obj_get(root, "devices") {
+    Some(form::Json::Obj(dm)) => {
+      has_devices = true
+      let ws_devs : Array[(String, form::Json)] = match form::json_obj_get(dm, rebuilt.workspace) {
+        Some(form::Json::Obj(bucket)) => bucket
+        _ => {
+          // Support legacy flat `{ "<devId>": Signed<DeviceBody> }` format
+          let flat : Array[(String, form::Json)] = []
+          for i in 0..<dm.length() {
+            let (k, v) = dm[i]
+            if form::json_field(Some(v), "body").is_some() {
+              flat.push((k, v))
+            }
+          }
+          flat
+        }
+      }
+      for i in 0..<ws_devs.length() {
+        let (dev_id, dv) = ws_devs[i]
+        if auth_keys.length() == 0 {
+          return Err("cannot verify signed device " + dev_id + " without verified personal lock chain")
+        }
+        let (spec, removed) = verify_signed_rig_device(dv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, auth_keys)?
+        if spec.id != dev_id {
+          return Err("signed device id mismatch for " + dev_id)
+        }
+        if !removed {
+          rebuilt.devices.set(spec.id, spec)
+        }
+      }
+    }
+    Some(form::Json::Null) | None => ()
+    Some(_) => return Err("corrupt rig/grants.json field devices: expected JSON object")
+  }
+  // 3. Rig-wide signed settings (default `open: false`)
+  rebuilt.open = false
+  match form::json_obj_get(root, "settings") {
+    Some(sv) => {
+      let maybe_s : Option[form::Json] = match sv {
+        form::Json::Obj(sm) => {
+          if form::json_obj_get(sm, "body").is_some() {
+            let bws = match form::json_field(form::json_obj_get(sm, "body"), "ws") {
+              Some(form::Json::Str(s)) => s
+              _ => ""
+            }
+            if bws == rebuilt.workspace { Some(sv) } else { None }
+          } else {
+            form::json_obj_get(sm, rebuilt.workspace)
+          }
+        }
+        form::Json::Null => None
+        _ => return Err("corrupt rig/grants.json field settings: expected JSON object")
+      }
+      match maybe_s {
+        Some(s_entry) => {
+          if auth_keys.length() == 0 {
+            return Err("cannot verify signed rig settings without verified personal lock chain")
+          }
+          let (open, seq) = verify_signed_rig_settings(s_entry, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, None, auth_keys)?
+          rebuilt.open = open
+          rebuilt.settings_seq = seq
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  // 4. Per-device signed settings (default `open: false` on each device)
+  match form::json_obj_get(root, "deviceSettings") {
+    Some(form::Json::Obj(dsm)) => {
+      let ws_ds : Array[(String, form::Json)] = match form::json_obj_get(dsm, rebuilt.workspace) {
+        Some(form::Json::Obj(bucket)) => bucket
+        _ => {
+          let flat : Array[(String, form::Json)] = []
+          for i in 0..<dsm.length() {
+            let (k, v) = dsm[i]
+            if form::json_field(Some(v), "body").is_some() {
+              flat.push((k, v))
+            }
+          }
+          flat
+        }
+      }
+      for i in 0..<ws_ds.length() {
+        let (dev_id, dsv) = ws_ds[i]
+        match rebuilt.devices.get(dev_id) {
+          None => continue
+          Some(cur) => {
+            if auth_keys.length() == 0 {
+              return Err("cannot verify signed device settings without verified personal lock chain")
+            }
+            let (open, seq) = verify_signed_rig_settings(dsv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, Some(dev_id), auth_keys)?
+            rebuilt.devices.set(dev_id, rig_proto::RigDeviceSpec::{ ..cur, open: open, settings: seq })
+          }
+        }
+      }
+    }
+    Some(form::Json::Null) | None => ()
+    Some(_) => return Err("corrupt rig/grants.json field deviceSettings: expected JSON object")
+  }
+  // 5. Persisted signed grants (`scopedGrants[ws]` or legacy `grants`)
+  let backfill : Array[(String, Int64)] = []
+  match form::json_obj_get(root, "scopedGrants") {
+    Some(form::Json::Obj(sgm)) => {
+      match form::json_obj_get(sgm, rebuilt.workspace) {
+        Some(form::Json::Obj(bucket)) => apply_grants_bucket(store, rebuilt, bucket, auth_keys, now_secs, backfill)?
+        _ => ()
+      }
+    }
+    _ => {
+      match form::json_obj_get(root, "grants") {
+        Some(form::Json::Obj(gm)) => apply_grants_bucket(store, rebuilt, gm, auth_keys, now_secs, backfill)?
+        _ => ()
+      }
+    }
+  }
+  for item in backfill {
+    let (rid, used_ms) = item
+    persist_rig_grant_used_at_json(path, rebuilt.workspace, rid, used_ms)
+  }
+  Ok(has_devices)
+}
+
+fn handle_set_rig_person_chain(
+  store : DevicesStore,
+  rigs : Map[String, RigState],
+  now_secs : Int64,
+  ws_opt : Option[String],
+  rig_id : String,
+  chain_json : String,
+  reply : Channel[Result[Unit, String]],
+) -> Unit {
+  let keys = resolve_rig_keys(rigs, ws_opt, rig_id)
+  if keys.length() == 0 {
+    let _ = reply.send(Err("unknown rig: " + rig_id))
+    return
+  }
+  for k in keys {
+    match rigs.get(k) {
+      Some(rig) => {
+        match store.advance_person_chain(rig.person, rig.owner, chain_json, now_secs) {
+          Err(e) => { let _ = reply.send(Err(e)); return }
+          Ok(_) => { rig.rev = rig.rev + 1L }
+        }
+      }
+      None => ()
+    }
+  }
+  let _ = reply.send(Ok(()))
+}
+
+fn handle_probe_rig_tunnel(
+  rigs : Map[String, RigState],
+  now_secs : Int64,
+  workspace : String,
+  rig_id : String,
+  station : String,
+  session : String,
+  device_id : String,
+  reply : Channel[Result[Unit, RigTunnelError]],
+) -> Unit {
+  let rig = match rigs.get(rig_map_key(workspace, rig_id)) {
+    Some(r) => r
+    None => {
+      let _ = reply.send(Err(RigTunnelError::{ status: 404, message: "unknown rig" }))
+      return
+    }
+  }
+  // `touch = false`, `for_dial = false`: probe NEVER renews `last_used_at_secs` or rejects non-TCP device targets!
+  match rig_check_device_access(rig, workspace, station, session, device_id, now_secs, false, for_dial=false) {
+    Err(e) => { let _ = reply.send(Err(e)) }
+    Ok(_) => { let _ = reply.send(Ok(())) }
+  }
+}
+
+fn handle_clear_rig_workspace(
+  rigs : Map[String, RigState],
+  rig_tunnels : Map[Int64, ActiveRigTunnel],
+  workspace : String,
+  reply : Channel[Result[Int, String]],
+) -> Unit {
+  let rm_rigs : Array[String] = []
+  for k in rigs.keys() {
+    match rigs.get(k) {
+      Some(r) if r.workspace == workspace => rm_rigs.push(k)
+      _ => ()
+    }
+  }
+  for k in rm_rigs { let _ = rigs.remove(k) }
+  let cut_ids : Array[Int64] = []
+  let dead_ids : Array[Int64] = []
+  for tid in rig_tunnels.keys() {
+    match rig_tunnels.get(tid) {
+      Some(t) => {
+        if is_rig_tunnel_dead(t) {
+          dead_ids.push(tid)
+        } else if t.workspace == workspace {
+          host_runtime::cancel(t.token)
+          cut_ids.push(tid)
+        }
+      }
+      None => ()
+    }
+  }
+  for tid in dead_ids { let _ = rig_tunnels.remove(tid) }
+  for tid in cut_ids { let _ = rig_tunnels.remove(tid) }
+  let _ = reply.send(Ok(cut_ids.length()))
+}
+
+fn handle_sync_rigs_from_cloud(
+  w : World,
+  cfg : DevicesConfig,
+  store : DevicesStore,
+  rigs : Map[String, RigState],
+  rig_tunnels : Map[Int64, ActiveRigTunnel],
+  now_secs : Int64,
+  data_dir : String,
+  reply : Channel[Result[Int, String]],
+) -> Unit {
+  let cloud_path = data_dir + "/mesh/cloud.json"
+  let raw_opt = match read_optional_file_strict(cloud_path) {
+    Ok(v) => v
+    Err(e) => {
+      for k in rigs.keys() {
+        match rigs.get(k) {
+          Some(r) => { r.held = true; cut_rig_tunnels_all(rig_tunnels, r.workspace, r.rig_id) }
+          None => ()
+        }
+      }
+      let _ = reply.send(Err(e))
+      return
+    }
+  }
+  let entries : Array[CloudRigEntry] = match raw_opt {
+    None => []
+    Some(raw) => match parse_cloud_json_rigs(raw) {
+      Ok(es) => es
+      Err(e) => {
+        for k in rigs.keys() {
+          match rigs.get(k) {
+            Some(r) => { r.held = true; cut_rig_tunnels_all(rig_tunnels, r.workspace, r.rig_id) }
+            None => ()
+          }
+        }
+        let _ = reply.send(Err(e))
+        return
+      }
+    }
+  }
+  let wanted : Map[String, CloudRigEntry] = Map::new()
+  for e in entries { wanted.set(rig_map_key(e.workspace, e.rig_id), e) }
+  // Remove any `(ws, station)` rig that left its workspace or switched away from rig mode, and cut its tunnels!
+  let removed_keys : Array[String] = []
+  for k in rigs.keys() {
+    if !wanted.contains(k) {
+      match rigs.get(k) {
+        Some(r) => cut_rig_tunnels_all(rig_tunnels, r.workspace, r.rig_id)
+        None => ()
+      }
+      removed_keys.push(k)
+    }
+  }
+  for k in removed_keys { let _ = rigs.remove(k) }
+  let mut first_err = ""
+  for e in entries {
+    let k = rig_map_key(e.workspace, e.rig_id)
+    match rigs.get(k) {
+      Some(existing) => {
+        if existing.owner != e.owner || existing.person != e.person {
+          cut_rig_tunnels_all(rig_tunnels, existing.workspace, existing.rig_id)
+          rigs.set(k, RigState::new(e.rig_id, e.workspace, e.owner, e.person, rig_proto::StationMode::Tasks, false))
+        }
+      }
+      None => {
+        rigs.set(k, RigState::new(e.rig_id, e.workspace, e.owner, e.person, rig_proto::StationMode::Tasks, false))
+      }
+    }
+    let sub_reply : Channel[Result[Unit, String]] = Channel::new(1)
+    handle_reload_rig_grants(cfg, store, rigs, rig_tunnels, now_secs, Some(e.workspace), e.rig_id, sub_reply)
+    match sub_reply.recv() {
+      Some(Err(err)) if first_err.length() == 0 => first_err = err
+      _ => ()
+    }
+  }
+  if first_err.length() > 0 {
+    let _ = reply.send(Err(first_err))
+  } else {
+    let _ = reply.send(Ok(entries.length()))
+  }
+}
+
+fn update_grant_entry_used_at(entry : form::Json, workspace : String, used_at_ms : Int64) -> Option[form::Json] {
+  let fields = match entry {
+    form::Json::Obj(fs) => fs
+    _ => return None
+  }
+  let ws_match = match form::json_field(form::json_obj_get(fields, "signed"), "body") {
+    Some(body) => match form::json_field(Some(body), "ws") {
+      Some(form::Json::Str(w)) => w == workspace
+      _ => false
+    }
+    None => false
+  }
+  if !ws_match { return None }
+  let prev = form_safe_int64(form::json_obj_get(fields, "usedAt")).unwrap_or(0L)
+  if used_at_ms <= prev { return None }
+  let out : Array[(String, form::Json)] = []
+  let mut replaced = false
+  for i in 0..<fields.length() {
+    let (k, v) = fields[i]
+    if k == "usedAt" {
+      out.push((k, form::Json::Num(used_at_ms.to_double())))
+      replaced = true
+    } else {
+      out.push((k, v))
+    }
+  }
+  if !replaced { out.push(("usedAt", form::Json::Num(used_at_ms.to_double()))) }
+  Some(form::Json::Obj(out))
+}
+
+fn update_json_obj_field(fields : Array[(String, form::Json)], key : String, new_v : form::Json) -> Array[(String, form::Json)] {
+  let out : Array[(String, form::Json)] = []
+  let mut done = false
+  for i in 0..<fields.length() {
+    let (k, v) = fields[i]
+    if k == key {
+      out.push((k, new_v))
+      done = true
+    } else {
+      out.push((k, v))
+    }
+  }
+  if !done { out.push((key, new_v)) }
+  out
+}
+
+// Atomically writes renewed `usedAt` (ms) back to `<data>/rig/grants.json` so Node `RigGrants`
+// observes the same renewal on handover (preserving all other signed fields untouched).
+fn persist_rig_grant_used_at_json(
+  path : String,
+  workspace : String,
+  request_id : String,
+  used_at_ms : Int64,
+) -> Unit {
+  if path.length() == 0 { return }
+  let raw = match read_optional_file_strict(path) {
+    Ok(Some(s)) => s
+    _ => return
+  }
+  let mut root = match form::parse_json(raw) {
+    Ok(form::Json::Obj(m)) => m
+    _ => return
+  }
+  let mut changed = false
+  match form::json_obj_get(root, "scopedGrants") {
+    Some(form::Json::Obj(sgm)) => {
+      match form::json_obj_get(sgm, workspace) {
+        Some(form::Json::Obj(bucket)) => {
+          match form::json_obj_get(bucket, request_id) {
+            Some(entry) => {
+              match update_grant_entry_used_at(entry, workspace, used_at_ms) {
+                Some(updated_entry) => {
+                  let new_bucket = update_json_obj_field(bucket, request_id, updated_entry)
+                  let new_sgm = update_json_obj_field(sgm, workspace, form::Json::Obj(new_bucket))
+                  root = update_json_obj_field(root, "scopedGrants", form::Json::Obj(new_sgm))
+                  changed = true
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  match form::json_obj_get(root, "grants") {
+    Some(form::Json::Obj(gm)) => {
+      match form::json_obj_get(gm, request_id) {
+        Some(entry) => {
+          match update_grant_entry_used_at(entry, workspace, used_at_ms) {
+            Some(updated_entry) => {
+              let new_gm = update_json_obj_field(gm, request_id, updated_entry)
+              root = update_json_obj_field(root, "grants", form::Json::Obj(new_gm))
+              changed = true
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  if !changed { return }
+  let _ = fs_write_atomic_bytes(path, form::json_stringify(form::Json::Obj(root)).to_bytes())
+}
+
+pub fn DevicesService::probe_rig_tunnel(
+  self : DevicesService,
+  workspace : String,
+  rig_id : String,
+  station : String,
+  session : String,
+  device_id : String,
+) -> Result[Unit, RigTunnelError] {
+  let reply : Channel[Result[Unit, RigTunnelError]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ProbeRigTunnel(workspace, rig_id, station, session, device_id, reply)) {
+    return Err(RigTunnelError::{ status: 503, message: "devices actor stopped" })
+  }
+  reply.recv().unwrap_or(Err(RigTunnelError::{ status: 503, message: "devices actor stopped" }))
+}
+
+pub fn DevicesService::sync_rigs_from_cloud_json(self : DevicesService, data_dir : String) -> Result[Int, String] {
+  let reply : Channel[Result[Int, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::SyncRigsFromCloud(data_dir, reply)) {
+    return Err("devices actor stopped")
+  }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::clear_rig_workspace(self : DevicesService, workspace : String) -> Result[Int, String] {
+  let reply : Channel[Result[Int, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ClearRigWorkspace(workspace, reply)) {
+    return Err("devices actor stopped")
+  }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::reload_rig_grants_ws(self : DevicesService, workspace : String, rig_id : String) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::ReloadRigGrants(Some(workspace), rig_id, reply)) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::attach_rig_device_ws(self : DevicesService, workspace : String, rig_id : String, spec : rig_proto::RigDeviceSpec) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::AttachRigDevice(Some(workspace), rig_id, spec, reply)) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::detach_rig_device_ws(self : DevicesService, workspace : String, rig_id : String, device_id : String) -> Result[Int, String] {
+  let reply : Channel[Result[Int, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::DetachRigDevice(Some(workspace), rig_id, device_id, reply)) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::set_rig_held_ws(self : DevicesService, workspace : String, rig_id : String, held : Bool) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::SetRigHeld(Some(workspace), rig_id, held, reply)) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}
+
+pub fn DevicesService::set_rig_person_chain_ws(self : DevicesService, workspace : String, rig_id : String, chain_json : String) -> Result[Unit, String] {
+  let reply : Channel[Result[Unit, String]] = Channel::new(1)
+  if !self.mailbox.send(DeviceCommand::SetRigPersonChain(Some(workspace), rig_id, chain_json, reply)) { return Err("devices actor stopped") }
+  reply.recv().unwrap_or(Err("devices actor stopped"))
+}

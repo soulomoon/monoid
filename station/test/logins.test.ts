@@ -12,11 +12,11 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { type Again, Logins, type Login, Refused, slackPage } from "../src/logins/index.ts";
 import type { Callback } from "../src/logins/relay.ts";
-import { asksEnter, commandWords, deviceCodeIn, deviceUrls, loopbackOf, plainText, programOf, prompts, saysDone, storesSecret, unwrapped, urlsIn } from "../src/ops/command-output.ts";
-import { COLS, LoginRun, QUIET_MS, STALL_MS, TIMEOUT_MS } from "../src/logins/run.ts";
+import { asksEnter, backTo, commandWords, deviceCodeIn, deviceUrls, devicePage, loopbackOf, loopbackPage, plainText, programOf, prompts, saysDone, storesSecret, unwrapped, urlsIn, urlsMarked } from "../src/ops/command-output.ts";
+import { COLS, lastLines, LoginRun, QUIET_MS, STALL_MS, TIMEOUT_MS } from "../src/logins/run.ts";
 import { Fibers } from "../src/ops/fibers.ts";
 import { routes } from "../src/api/routes/logins.ts";
-import { act, againNotice, endedNotice, loginTools, promptNotice, screenFor } from "../src/logins/tool.ts";
+import { act, againNotice, endedNotice, loginTools, promptNotice, screenFor, told } from "../src/logins/tool.ts";
 import { WINDOWS, platform } from "../src/platform/index.ts";
 import { approval, fakeBrowser, script, temp, upon } from "./accounts-fakes.ts";
 import type { LoginPages } from "../src/logins/pages.ts";
@@ -250,6 +250,95 @@ test("a login's step, page and code are told only once its screen shows them, it
   } finally {
     await fibers.close();
   }
+});
+
+test("a page it opens on this machine's loopback (rclone's start page) is its own: the provider's page that comes back to it, printed or opened before, is the person's; with none, its own page is what there is to open (in the station's browser)", async () => {
+  const home = temp("logins-local-page");
+  const time = testClock();
+  const fibers = new Fibers("logins-local-page", time.clock);
+  const local = "http://127.0.0.1:53682/auth?state=S7aTe";
+  const google = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=202264815644.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2F&response_type=code&scope=drive&state=S7aTe";
+  // What it asks of a person once it has opened `opened` and said `said`; `then`, opened and said after that, as a
+  // command run after another (what it asked first looked at before).
+  const read = async (name: string, opened: string[], said: string, then?: [string[], string]) => {
+    const file = join(home, `${name}.opened`);
+    let wake = () => {};
+    let shown = () => {};
+    const run: LoginRun = new LoginRun({
+      id: name, command: ["rclone", "config", "create", "gdrive", "drive"], env: {}, cwd: home, shims: home, opened: file, fibers, lang: "en",
+      changed: () => run.step !== null && wake(),
+      drawn: () => shown(),
+    });
+    const rounds: [string[], string][] = [[opened, said], ...(then ? [then] : [])];
+    for (const [round, [pages, words]] of rounds.entries()) {
+      writeFileSync(file, pages.map((u) => `${u}\n`).join(""));
+      const drawn = new Promise<void>((done) => (shown = done));
+      const told = new Promise<void>((done) => (wake = done));
+      run.output(words);
+      await drawn;
+      await given(told, `${name}: its step told (${round})`);
+    }
+    // (and whether its card could take a code pasted back from its page: never from one on the station's loopback)
+    const at = { step: run.step, url: run.url, loopback: run.loopback, paste: run.askPaste(true) };
+    assert.deepEqual([run.code, run.codeUrl], [null, null], `${name}: no code of a step before`);
+    run.cancel();
+    return at;
+  };
+  const googleWith = (port: number, state: string) => google.replace("53682", String(port)).replace("state=S7aTe", `state=${state}`);
+  try {
+    const back = { host: "127.0.0.1", port: 53682, path: "/", state: "S7aTe", post: false };
+    // rclone run by a script that prints Google's page: its start page opened, Google's printed.
+    assert.deepEqual(await read("printed", [local], `Visit ${google}\r\nWaiting for code...\r\n`), { step: "loopback", url: google, loopback: back, paste: false });
+    // Google's page opened before its start page.
+    assert.deepEqual(await read("opened", [google, local], "Waiting for code...\r\n"), { step: "loopback", url: google, loopback: back, paste: false });
+    // rclone as it is: only its start page, opened and printed. A page to open (the station's browser can: it comes back
+    // to rclone there), never a loopback one the person's device would open, nor one to paste a code back from.
+    const plain = `NOTICE: If your browser doesn't open automatically go to the following link: ${local}\r\nNOTICE: Log in and authorize rclone for access\r\nNOTICE: Waiting for code...\r\n`;
+    assert.deepEqual(await read("plain", [local], plain), { step: "open", url: local, loopback: null, paste: false });
+    // A provider's page no device opens (http, on a host of the station's network) coming back to it, printed or opened
+    // before: no step of the person's (their device could not open it); its start page is what there is to open.
+    const lan = "http://idp.lan/?redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2F&state=S7aTe";
+    assert.deepEqual(await read("lan", [local], `Visit ${lan}\r\n`), { step: "open", url: local, loopback: null, paste: false });
+    assert.deepEqual(await read("lan-opened", [lan, local], "Waiting for code...\r\n"), { step: "open", url: local, loopback: null, paste: false });
+    // A command run after another: the earlier one's page (another port, another state) is not this start page's.
+    const old = googleWith(8085, "OLD");
+    const fresh = "http://127.0.0.1:53682/auth?state=NEW";
+    assert.deepEqual(await read("chained", [old, fresh], `Visit ${old}\r\n`), { step: "open", url: fresh, loopback: null, paste: false });
+    // ...and as it comes: the earlier one's loopback asked first, then this start page, its port and state let go of.
+    assert.deepEqual((await read("before", [old], `Visit ${old}\r\n`)).loopback?.port, 8085);
+    assert.deepEqual(await read("then", [old], `Visit ${old}\r\n`, [[old, fresh], "NOTICE: Waiting for code...\r\n"]), { step: "open", url: fresh, loopback: null, paste: false });
+    // Tried again: its second start page, and the page printed for it, not the first's.
+    const [startA, startB] = ["http://127.0.0.1:53682/auth?state=A", "http://127.0.0.1:53682/auth?state=B"];
+    const [pageA, pageB] = [googleWith(53682, "A"), googleWith(53682, "B")];
+    assert.deepEqual((await read("again", [startA, startB], `Visit ${pageA}\r\nVisit ${pageB}\r\n`)).url, pageB);
+    // A start page naming no state: the newest page printed for its port.
+    const [first, second] = [googleWith(53682, "S1"), googleWith(53682, "S2")];
+    assert.deepEqual((await read("newest", ["http://127.0.0.1:53682/auth"], `Visit ${first}\r\nVisit ${second}\r\n`)).url, second);
+    // Claude Code's (its loopback page opened, its paste-a-code page printed) as before.
+    const claude = "https://claude.ai/oauth/authorize?code=true&client_id=c&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&state=st4";
+    const pasted = "https://claude.ai/oauth/authorize?code=true&client_id=c&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback&state=st4";
+    assert.deepEqual(await read("claude", [claude], `Browser didn't open? Use the url below to sign in:\r\n\r\n${pasted}\r\n`), { step: "loopback", url: claude, loopback: { host: "localhost", port: 54545, path: "/callback", state: "st4", post: false }, paste: false });
+  } finally {
+    await fibers.close();
+  }
+});
+
+test("a page on this machine's loopback is told from a provider's page that comes back to it", () => {
+  assert.equal(loopbackPage("http://127.0.0.1:53682/auth?state=x"), true);
+  assert.equal(loopbackPage("http://localhost:8085/"), true);
+  assert.equal(loopbackPage("http://[::1]:1455/start"), true);
+  assert.equal(loopbackPage("http://localhost/"), false, "no port named");
+  assert.equal(loopbackPage("https://localhost:443/"), false, "443 named is no port named");
+  assert.equal(loopbackPage("http://localhost:0/"), false, "no port 0");
+  // A device opens https on no loopback host, whatever its port (the client core's rule).
+  assert.deepEqual(["https://localhost/start", "https://localhost:443/start", "https://[::1]:8443/", "http://login.example.com/", "https://accounts.google.com/x"].map((u) => devicePage(u)), [false, false, false, false, true]);
+  assert.equal(loopbackPage("https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2F"), false);
+  assert.equal(loopbackPage("not a page"), false);
+  // Only a page a person's device opens comes back to its start page: never an http one, nor one on a loopback host.
+  const start = "http://127.0.0.1:53682/auth?state=S";
+  const to = (page: string) => `${page}?redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2F&state=S`;
+  assert.deepEqual(backTo(to("https://accounts.google.com/o/oauth2/auth"), start), { host: "127.0.0.1", port: 53682, path: "/", state: "S", post: false });
+  assert.deepEqual(["http://idp.lan/", "http://accounts.example.com/auth", "https://localhost:8443/auth", "http://127.0.0.1:53682/next"].map((u) => backTo(to(u), start)), [null, null, null, null]);
 });
 
 const skipped = WINDOWS && "logins run in a pseudo-terminal: script is Unix's";
@@ -556,6 +645,16 @@ test("the screen as the agent reads it: the page and the code hidden, the cursor
   const rows = ["! First copy your one-time code: 1A2B-C3D4", "Press Enter to open https://github.com/login/device in your browser... ", "", "", ""];
   assert.equal(screenFor({ rows, cursor: { x: 70, y: 1 }, echo: true, live: true }, login), "! First copy your one-time code: <code>\nPress Enter to open <link> in your browser...▏");
   assert.equal(screenFor(null, login), "");
+});
+
+test("the screen as the agent reads it: a page hidden up to the next space, the quotes, <>, backticks or sentence's punctuation it ends in kept", () => {
+  const login = {} as Login;
+  const rows = [`token "http://x/" in`, "see <https://a.example/p?q=1>, or `https://b.example/c`.", "(at https://c.example/d).", ""];
+  assert.equal(screenFor({ rows, cursor: { x: 0, y: 3 }, echo: true, live: false }, login), `token "<link>" in\nsee <<link>>, or \`<link>\`.\n(at <link>).`);
+  assert.equal(urlsMarked(`'http://127.0.0.1:53682/auth?state=x' and https://a.example/p...`, "<link>"), "'<link>' and <link>...");
+  // A quote inside a query hides no less of it; a scheme with nothing after it is left.
+  assert.equal(urlsMarked("open https://a.example/cb?u=o'brien@x.com&state=SECRET now", "<link>"), "open <link> now");
+  assert.equal(urlsMarked("see http:// and https://", "<link>"), "see http:// and https://");
 });
 
 test("the screen as the agent reads it: a long page wrapped by the terminal or broken by its program is hidden whole, the cursor's line marked where it is", () => {
@@ -1185,4 +1284,31 @@ test("what a Slack login card shows: a device code's page and code, or a page th
   assert.equal(slackPage({ ...base, step: "device", url: "https://github.com/login/device" }), null);
   assert.equal(slackPage({ ...base, step: "open", url: "https://accounts.google.com/x", paste: true, state: "verifying" }), null);
   assert.equal(slackPage({ ...base, step: "device", url: "https://github.com/login/device", code: "ABCD-1234", endedAt: 2 }), null);
+  // A page only the station opens (its command's own on its loopback, or http): never on a Slack card.
+  assert.equal(slackPage({ ...base, step: "open", url: "https://localhost:8443/start", paste: true }), null);
+  assert.equal(slackPage({ ...base, step: "open", url: "http://login.example.com/x", paste: true }), null);
+  assert.equal(slackPage({ ...base, step: "open", url: "https://localhost/start", paste: true }), null, "a loopback host whatever its port");
+  assert.equal(slackPage({ ...base, step: "open", url: "https://localhost:443/start", paste: true }), null);
+});
+
+test("its agent told when a login's page is the command's own on the station and the station has no browser to open it: log in another way", () => {
+  const logins = { screen: () => null } as unknown as Logins;
+  const base: Login = { id: "l", name: "rclone", command: ["rclone", "config", "create", "gdrive", "drive"], state: "browser", step: "open", url: "http://127.0.0.1:53682/auth?state=x", waiting: false, by: { email: "", name: "" }, startedAt: 0, expiresAt: 1 };
+  assert.match(told(logins, base, null), /no device opens it, and there is no browser on this station to open it in[^]*log in another way, one that gives a link or a code[^]*or tell the person this tool cannot be logged in this way/);
+  assert.match(told(logins, base, null, { station: "st2", name: "willow" }), /Its page is the command's own on willow [^]*no browser on willow/);
+  // Nor told to give its card a field for a code from a page no device opens.
+  assert.doesNotMatch(told(logins, { ...base, browser: true }, null), /paste: true/);
+  assert.match(told(logins, { ...base, url: "https://accounts.google.com/o/oauth2/auth" }, null), /paste: true/);
+  // The station's browser opens it: the card can.
+  assert.match(told(logins, { ...base, browser: true }, null), /The person's browser step is ready/);
+  assert.match(told(logins, { ...base, url: "https://accounts.google.com/o/oauth2/auth" }, null), /The person's browser step is ready/);
+});
+
+test("lastLines keeps trailing error lines instead of front-truncating past a long URL", () => {
+  const longUrl = `https://auth.example.com/authorize?scope=${"a".repeat(780)}`;
+  assert.equal(lastLines(`Visit: ${longUrl}\nError: token exchange failed`), "Error: token exchange failed");
+  const oneHuge = `${"z".repeat(900)}FINAL_ERR`;
+  const trimmed = lastLines(oneHuge);
+  assert.equal([...trimmed].length, 800);
+  assert.ok(trimmed.startsWith("…") && trimmed.endsWith("FINAL_ERR"), trimmed);
 });

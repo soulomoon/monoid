@@ -24,7 +24,7 @@ import { screenCard, screensChanged, screensView } from "../screens.ts";
 import { terminalCard, terminalsChanged, terminalsView } from "../terminals.ts";
 import { isStationAuthor } from "../titles.ts";
 import { down, downWords, isLetter, members } from "../views/views.ts";
-import { type Link, MEMORY, filePeekKey, linkPreviewKey, logKey, messagePeekKey } from "./link.ts";
+import { type Link, MEMORY, chatPeekKey, filePeekKey, linkPreviewKey, logKey, messagePeekKey, workloadKey } from "./link.ts";
 import * as logins from "./machine-logins.ts";
 import { laterSleep } from "../runtime.ts";
 import { timed } from "../spent.ts";
@@ -68,11 +68,11 @@ export function packetsSince(was: LinkNet["packets"], now: LinkNet["packets"]): 
   return { sent: now.sent - was.sent, lost: now.lost - was.lost };
 }
 
-const STATION_TOPICS = new Set(["link", "overview", "sessions", "host", "hostLive", "net", "way", "threads", "chatRows", "jobs", "archivedRows", "stationUsage", "stationRates", "stationResources", "session", "live", "thread", "letters", "slackApp", "jobLog", "job", "drive", "screens", "terminals", "screenCard", "terminalCard", "machineLogins", "machineLogin", "machineLoginScreen", "stationSearch", "memory", "presets", "profilePace", "stationMove", "linkPreview", "filePeek", "messagePeek"]);
+const STATION_TOPICS = new Set(["link", "overview", "sessions", "host", "hostLive", "net", "way", "threads", "chatRows", "jobs", "archivedRows", "stationUsage", "stationWorkload", "stationRates", "stationResources", "session", "live", "thread", "letters", "slackApp", "jobLog", "job", "drive", "screens", "terminals", "screenCard", "terminalCard", "machineLogins", "machineLogin", "machineLoginScreen", "stationSearch", "memory", "presets", "profilePace", "stationMove", "linkPreview", "filePeek", "messagePeek", "chatPeek"]);
 
 const u64 = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
 
-/// Where a chat was left short of its end (`chat.place`).
+/// Where a chat was left (`chat.place`).
 export type LeftAt = { at: number; offset: number | null };
 
 /// A thread topic's window: entries `first ..= last` (`last` null: up to the end as it grows), opened `at` an entry.
@@ -83,7 +83,7 @@ export function placeKey(station: string, thread: number): string {
 }
 
 /// The station topics made from how its link is (up, down, why): made again as it changes.
-const LINKED = new Set(["link", "live", "stationRates", "screens", "terminals", "screenCard", "terminalCard", "drive", "presets", "profilePace", "memory", "stationMove", "linkPreview", "filePeek", "messagePeek", "job", "machineLogins", "machineLogin"]);
+const LINKED = new Set(["link", "live", "stationRates", "stationWorkload", "screens", "terminals", "screenCard", "terminalCard", "drive", "presets", "profilePace", "memory", "stationMove", "linkPreview", "filePeek", "messagePeek", "chatPeek", "job", "machineLogins", "machineLogin"]);
 
 export class StationTopics implements Owner {
   readonly #core: Inner;
@@ -116,6 +116,10 @@ export class StationTopics implements Owner {
   /// its reading (its `way`).
   readonly #sampled = new Set<string>();
   readonly #ways = new Map<string, unknown>();
+  /// Stations whose single-station detail or diagnostics view is currently open, and those for which a P2P warm-up
+  /// has already been kicked off once Hub confirmed the station online during this open session.
+  readonly #p2pWarmWanted = new Set<string>();
+  readonly #p2pWarmTried = new Set<string>();
 
   constructor(core: Inner, sync: StationsSync) {
     this.#core = core;
@@ -149,7 +153,7 @@ export class StationTopics implements Owner {
       host: liveHost || needInitialHost,
       logs: topics.filter((t) => t.topic === "jobLog").map((t) => [t.job as string, t.lines as number] as [string, number]),
       logins: [...new Set(topics.filter((t) => t.topic === "machineLoginScreen").map((t) => t.id as string))],
-      open: [...new Set(topics.filter((t) => t.topic === "live" && this.#core.store.inUse(t)).map((t) => t.key as string))].sort(),
+      open: [...new Set(topics.filter((t) => t.topic === "live" && this.#core.store.watched(t)).map((t) => t.key as string))].sort(),
       rates: this.#core.store.inUse({ topic: "stationRates", station: address }),
     };
   }
@@ -214,6 +218,8 @@ export class StationTopics implements Owner {
       // Its latest not on the device yet: that page alone, at once. What is before it comes with the station's history,
       // in batches behind (sync.ts #history), or as it is scrolled back to.
       // Not where it opens to be read itself (#opening's `bring`, read at once by #thread): that read goes alone.
+      // One the sync has not brought yet (sync.ts PRIORITY_THREADS): what it opens to the same way, what is before as it
+      // is scrolled back to, the rest of it while the lane is idle.
       else if (this.#sync.channels.latestMissing(entries) && openingBring === null) this.#sync.channels.bring(entries, Priority.shown, "latest");
       // No summary held: the chat waits on it (views.ts `#chat`), read with its entries.
       if (!known) this.#sync.summaryOf(station, id);
@@ -221,19 +227,15 @@ export class StationTopics implements Owner {
       // lane (deduplicated per catching epoch and thread) without altering the opening window or unread line.
       else this.#sync.prioritizeOpenedThread(station, id, !evicted && openingBring === null);
       this.#moveOldPlace(station, id);
-      // Used now: its agents' histories are brought whole, behind the rest (channel-kinds.ts `whole`).
-      for (const key of membersOf(this.summary(station, id))) this.#wholeHistory(station, key);
     }
     // An agent's session its station's list has not: read now, what it is or that the station has none (sync.ts
     // `unlisted`).
     if (topic.topic === "session") this.#sync.unlisted(station, topic.key as string);
-    // Shown: what the sync would bring of it next (its latest page, what came after what is held, a hole) comes first,
-    // nothing it would not read anyway; let go for room before, it is the sync's again from now on.
-    if (topic.topic === "live") {
-      this.#core.data.opened("transcript", station, topic.key as string, true);
-      const shown = this.#sync.channels.bring(transcriptOf(station, topic.key as string), Priority.shown, "latest");
-      this.#wholeHistory(station, topic.key as string, shown);
-    }
+    // A job's card none of which is held (one over its station told of before, or let go of here): read now (sync.ts
+    // `jobUnheld`).
+    if (topic.topic === "job" && typeof topic.id === "string") this.#sync.jobUnheld(station, topic.id);
+    // Shown: read from now on (`resume`); let go for room before, it is the sync's again from now on.
+    if (topic.topic === "live") this.#core.data.opened("transcript", station, topic.key as string, true);
     if (topic.topic === "net" || topic.topic === "way") this.#sampleNet(station, topic.topic);
     // A folder of the drive: kept as it is on the station's disk while shown.
     if (topic.topic === "drive") this.#samplers.set(topicKey(topic), this.#core.runner.fork(this.#sync.driveWatch(station, topic.root as string, topic.path as string)));
@@ -242,7 +244,8 @@ export class StationTopics implements Owner {
     this.resume(topic);
     // A job's log: what it is now read once; from then on the station says how it grows, on its stream.
     if (topic.topic === "jobLog") this.#sync.readLog(station, topic.job as string, topic.lines as number);
-    if (["host", "hostLive", "net", "live", "jobLog", "machineLoginScreen", "stationRates"].includes(topic.topic)) this.#sync.openEvents(station, false);
+    // (`live`, `host`, `hostLive`, `net` and `stationRates`: opened by resume above, not again)
+    if (topic.topic === "jobLog" || topic.topic === "machineLoginScreen") this.#sync.openEvents(station, false);
   }
 
   /// Shown, as it starts or again while kept after the last showed it: what is read only while shown is brought up to
@@ -257,6 +260,11 @@ export class StationTopics implements Owner {
     // A folder of the drive: read again each time it is shown (what is held is shown meanwhile); while shown, the station
     // says when something in it changes (sync.ts `driveWatch`).
     if (topic.topic === "drive") this.#sync.driveShown(station, topic.root as string, topic.path as string);
+    // Its screens, terminals and logins: read as its stream opens only where shown then, else once shown (sync.ts
+    // `SHOWN_BY`).
+    if (topic.topic === "screens" || topic.topic === "screenCard") this.#sync.owedShown(station, "screens");
+    if (topic.topic === "terminals" || topic.topic === "terminalCard") this.#sync.owedShown(station, "terminals");
+    if (topic.topic === "machineLogins" || topic.topic === "machineLogin" || topic.topic === "machineLoginScreen") this.#sync.owedShown(station, "machineLogins");
     // What a search finds there: asked once its words settle, while shown (sync.ts `searchShown`).
     if (topic.topic === "stationSearch") this.#sync.searchShown(topic);
     // The agents' memory: read each time it is shown (agents write it as they work), what was read last shown meanwhile.
@@ -267,6 +275,8 @@ export class StationTopics implements Owner {
     if (topic.topic === "profilePace") this.#sync.paceShown(station);
     // What moves to another station: read each time shown, and as its station says it changed.
     if (topic.topic === "stationMove") this.#sync.moveShown(topic);
+    // Windowed concurrency and machine resource curves: read while shown, and as the station tells `workload`.
+    if (topic.topic === "stationWorkload") this.#sync.workloadShown(topic);
     // What a web link in a message is: read each time its card shows (a pull request's state moves), what was read
     // last shown meanwhile.
     if (topic.topic === "linkPreview") this.#sync.linkPreviewShown(station, topic.url as string);
@@ -274,15 +284,41 @@ export class StationTopics implements Owner {
     if (topic.topic === "filePeek") this.#sync.filePeekShown(station, topic.key as string, topic.path as string, typeof topic.line === "number" ? topic.line : null);
     // One message of a chat a link names: read each time its card shows, the same.
     if (topic.topic === "messagePeek") this.#sync.messagePeekShown(station, topic.thread as number, topic.seq as number);
+    // One chat's row (archived or unlisted) a link names: read on demand unless this run already cached an archived
+    // row in the link's memory or the device already holds its archived record locally.
+    if (topic.topic === "chatPeek") {
+      const session = topic.session as string;
+      const link = this.#sync.link(station);
+      const kept = chatPeekKey(session);
+      const cached = link?.memory.get(kept);
+      const haveFreshArchived = link?.memory.fresh(kept) === true && isObject(cached) && isObject(cached.row) && cached.archived === true;
+      const local = this.#core.data.chatNamed(station, session);
+      const haveLocalArchived = local !== undefined && local.archived === true;
+      if (!haveFreshArchived && !haveLocalArchived) {
+        this.#sync.chatPeekShown(station, session);
+      }
+    }
+    // A transcript shown, or shown again: bring its latest page (what came after what is held, or a hole: nothing
+    // tells of a transcript not shown, sync.ts `spare`). Earlier pages load on demand via `history.older`.
+    // Asked on a turn of its own once the page has what it waits on (the chat it is opened with made and gone out
+    // first: store.ts `turn`, `answered`), and only while still shown: a page left meanwhile asks nothing.
     if (topic.topic === "live") {
-      if (this.#sync.isSparing(station)) this.#sync.channels.bring(transcriptOf(station, topic.key as string), Priority.shown, "latest");
-      this.#sync.openEvents(station, false);
+      const core = this.#core;
+      core.runner.fork(Effect.andThen(core.store.turn(), Effect.sync(() => {
+        if (!core.store.inUse(topic)) return;
+        this.#sync.channels.bring(transcriptOf(station, topic.key as string), Priority.shown, "latest");
+        this.#sync.openEvents(station, false);
+      })));
     }
     if (topic.topic === "stationRates" || topic.topic === "hostLive" || topic.topic === "host" || topic.topic === "net") this.#sync.openEvents(station, false);
   }
 
   idle(topic: Topic): void {
     if (topic.topic === "stationSearch") this.#sync.searchPaused(topic);
+    if (topic.topic === "chatPeek") {
+      const station = this.#stationOf(topic);
+      if (station !== null) this.#sync.link(station)?.errors.delete(topicKey(topic));
+    }
     if (topic.topic === "live" || topic.topic === "stationRates" || topic.topic === "hostLive" || topic.topic === "host" || topic.topic === "net") {
       const station = this.#stationOf(topic);
       if (station !== null) this.#sync.openEvents(station, false);
@@ -300,6 +336,7 @@ export class StationTopics implements Owner {
     if (topic.topic === "stationSearch") this.#sync.searchHidden(topic);
     if (topic.topic === "stationUsage") this.#sync.usageHidden(station);
     if (topic.topic === "net" || topic.topic === "way") this.#unsampleNet(station, topic.topic);
+    if (topic.topic === "chatPeek") this.#sync.link(station)?.errors.delete(key);
     this.#core.scheduler.prioritize(key, null);
     this.#windows.delete(key);
     this.#bringing.delete(key);
@@ -331,8 +368,7 @@ export class StationTopics implements Owner {
         link !== undefined &&
         !link.errors.has(topicKey(topic)) &&
         !down(link.state) &&
-        !link.jobsRead &&
-        !(link.state.state !== "online" && this.#core.data.listed(topic.station, "jobs"))
+        ((!link.jobsRead && !(link.state.state !== "online" && this.#core.data.listed(topic.station, "jobs"))) || this.#sync.jobAsked(topic.station, topic.id))
       );
     }
     return false;
@@ -453,6 +489,12 @@ export class StationTopics implements Owner {
         if (link && down(link.state)) return { err: new CoreError("offline", downWords(link.state, this.#core.views.stationName(station))) };
         return error ? { err: error } : undefined;
       }
+      case "stationWorkload": {
+        const v = link?.memory.get(workloadKey(topic.from as number, topic.to as number, topic.stepMs as number));
+        if (v !== undefined) return { ok: v };
+        if (link && down(link.state)) return { err: new CoreError("offline", downWords(link.state, this.#core.views.stationName(station))) };
+        return error ? { err: error } : undefined;
+      }
       case "memory": {
         // As the station said it last (kept: there as the app opens again), with what the clients show of it; nothing
         // read yet, as `drive`.
@@ -481,16 +523,38 @@ export class StationTopics implements Owner {
         if (link && down(link.state)) return { err: new CoreError("offline", downWords(link.state, this.#core.views.stationName(station))) };
         return error ? { err: error } : undefined;
       }
+      case "chatPeek": {
+        const session = topic.session as string;
+        const v = link?.memory.get(chatPeekKey(session));
+        if (isObject(v) && isObject(v.row)) {
+          const shaped = this.#core.views.peekChatRow(station, v.row, v.archived === true);
+          return { ok: shaped };
+        }
+        const local = this.#core.data.chatNamed(station, session);
+        if (local !== undefined) {
+          const shaped = this.#core.views.peekChatRow(station, local.row, local.archived);
+          if (shaped !== null) return { ok: shaped };
+        }
+        if (isObject(v) && "row" in v && v.row === null) return { ok: null };
+        if (link && down(link.state)) return { err: new CoreError("offline", downWords(link.state, this.#core.views.stationName(station))) };
+        return error ? { err: error } : undefined;
+      }
       case "job": {
         // Held: what is held goes out (the store reads it). Nothing held: a station down or not in the list says so at
-        // once, and one up whose jobs' list was answered on this link has no such job (gone, or never its): an answer
-        // either way, so what waits for it (a card in a chat as it opens: the app's chat_opens) waits only while it can
-        // come soon; till that list is answered, nothing (it comes within a lateness). The station up again, its list
-        // answered, or the job told, makes it again.
-        if (error) return { err: error };
+        // once; one up whose jobs' list was answered on this link is asked for the job itself (sync.ts `jobUnheld`: one
+        // over is held only while among the latest kept), and its no (or a list answered before, the link not up yet)
+        // says it is gone: an answer either way, so what waits for it (a card in a chat as it opens: the app's
+        // chat_opens) waits only while it can come soon; till that list is answered, nothing (it comes within a
+        // lateness). The station up again, its list answered, or the job told, makes it again.
         const name = this.#core.views.stationName(station);
+        // (its station has none: gone, as one not in its list is)
+        if (error?.status === 404) return { err: new CoreError("not_found", t("core-views.station.job_gone", { name })) };
         if (!link) return { err: new CoreError("not_found", t("core-views.station.not_listed")) };
         if (down(link.state)) return { err: new CoreError("offline", downWords(link.state, name)) };
+        // (being read, not held, tried again a while apart where not answered: `jobUnheld`)
+        if (typeof topic.id === "string" && this.#sync.jobAsked(station, topic.id)) return undefined;
+        // (its station's other no, or why it did not answer)
+        if (error) return { err: error };
         // Its list answered here before and the link not up yet (waking, coming back): what that list said holds till
         // the stream tells otherwise, so a job not in it is gone, not one to wait on.
         if (link.jobsRead || (link.state.state !== "online" && this.#core.data.listed(station, "jobs"))) return { err: new CoreError("not_found", t("core-views.station.job_gone", { name })) };
@@ -697,13 +761,10 @@ export class StationTopics implements Owner {
   // ── threads ──
 
   /// The thread's summary as the station's lists say.
-  /// A session used now: its history brought whole in the background, down to its first entry, as the sync keeps it so
-  /// while it is used lately (the station says how far each goes).
-  /// `after`: what is shown of it is brought first (one task a channel: asked for while that one waits, this would be it).
-  #wholeHistory(station: string, key: string, after: Deferred.Deferred<void, CoreError> | null = null): void {
-    const whole = () => void this.#sync.channels.bring(transcriptOf(station, key), Priority.background, "whole");
-    if (after === null) whole();
-    else this.#core.runner.fork(Effect.ignore(Deferred.await(after)).pipe(Effect.andThen(Effect.sync(whole))));
+  /// A history page shown (views.ts `#historyShown`): its latest page only; earlier pages load on demand via
+  /// `history.older`.
+  historyShown(station: string, key: string): void {
+    this.#sync.channels.bring(transcriptOf(station, key), Priority.shown, "latest");
   }
 
   summary(station: string, id: number): unknown {
@@ -1141,6 +1202,25 @@ export class StationTopics implements Owner {
     );
   }
 
+  /// One more page of a chat's entries not on the device read onto it (the composer's history going further back than
+  /// is held, `chat.said.mine`), while its station answers, a person waiting on it as `bring`: whether any came. None
+  /// where the station is not reached now, or nothing is left to read.
+  bringPage(station: string, id: number): Effect.Effect<boolean, CoreError> {
+    const reading = Effect.gen({ self: this }, function* () {
+      const channel = entriesOf(station, id);
+      if (!this.#sync.link(station) || !this.#sync.reachable(station)) return false;
+      const read = this.#sync.channels.next(channel);
+      if (read === null) return false;
+      const came = yield* Effect.result(this.#sync.channels.read(channel, read, { quiet: true }));
+      return came._tag === "Success" && came.success > 0;
+    });
+    return Effect.acquireUseRelease(
+      Effect.sync(() => this.#core.scheduler.foregroundBegin(station)),
+      () => reading,
+      (end) => Effect.sync(end),
+    );
+  }
+
   /// The messages of a chat that have every word of `query`, oldest first, with their words and how many times the
   /// words are in them (`chat.find`, `chat.outline.find`); and how much of the chat was looked in (`held`). `bring`:
   /// what is not on the device is read first (`bring`).
@@ -1175,6 +1255,32 @@ export class StationTopics implements Owner {
   /// Samples the station's connection for its `net` (every figure) or its `way` (how it is reached), one sampler for
   /// both: `way` goes out only when that changes, so what shows only how a station is reached (the stations' list) is
   /// not put out again with each reading.
+  /// Single-station detail or diagnostics view opened/closed (`views.ts` `#p2pWarmChanged`).
+  p2pWarmWanted(station: string, wanted: boolean): void {
+    if (!wanted) {
+      this.#p2pWarmWanted.delete(station);
+      this.#p2pWarmTried.delete(station);
+      return;
+    }
+    this.#p2pWarmWanted.add(station);
+    this.#tryWarmP2p(station);
+  }
+
+  /// Kick off a single background P2P warm-up once both conditions hold: single-station detail/diag is open AND Hub
+  /// has confirmed this station online. Checked on view open and on every `way`/`net` sample tick so both arrival
+  /// orders (detail-before-Hub and Hub-before-detail) warm reliably without dialing repeatedly on failure.
+  #tryWarmP2p(station: string): void {
+    if (!this.#p2pWarmWanted.has(station) || this.#p2pWarmTried.has(station)) return;
+    const warmP2p = this.#sync.wire.warmP2p;
+    if (!warmP2p) return;
+    const link = this.#sync.link(station);
+    if (!link) return;
+    const path = this.#sync.wire.way ? (this.#sync.wire.way(link.addr)?.path ?? null) : (this.#sync.wire.net?.(link.addr)?.path ?? null);
+    if (path !== "hub") return;
+    this.#p2pWarmTried.add(station);
+    this.#core.runner.fork(Effect.ignore(warmP2p.call(this.#sync.wire, link.addr)));
+  }
+
   #sampleNet(station: string, by: string): void {
     const running = this.#sampling.get(station);
     if (running) {
@@ -1190,6 +1296,7 @@ export class StationTopics implements Owner {
     let samples: unknown[] = [];
     const bySet = new Set([by]);
     const sampleOnce = () => {
+      this.#tryWarmP2p(station);
       const link = this.#sync.link(station);
       if (!bySet.has("net") && this.#sync.wire.way) {
         // Only `way` is shown (e.g. the stations list): read path/relay on the current link alone instead of polling
@@ -1217,13 +1324,31 @@ export class StationTopics implements Owner {
         value = was;
       } else {
         const since = last !== null && reading.rxBytes >= last[1].rxBytes && reading.txBytes >= last[1].txBytes ? last : null;
+        const p2pDelta = reading.p2p && since !== null ? packetsSince(since[1].p2p?.packets ?? null, reading.p2p.packets) : null;
         if (since) {
           const secs = Math.max((now - since[0]) / 1000, 0.001);
-          samples.push({ at: Math.round(now), rttMs: reading.rttMs, rxBps: Math.round((reading.rxBytes - since[1].rxBytes) / secs), txBps: Math.round((reading.txBytes - since[1].txBytes) / secs), ...packetsSince(since[1].packets, reading.packets) });
+          samples.push({
+            at: Math.round(now),
+            rttMs: reading.rttMs,
+            rxBps: Math.round((reading.rxBytes - since[1].rxBytes) / secs),
+            txBps: Math.round((reading.txBytes - since[1].txBytes) / secs),
+            ...packetsSince(since[1].packets, reading.packets),
+            ...(p2pDelta ? { p2pSent: p2pDelta.sent, p2pLost: p2pDelta.lost } : {}),
+          });
         } else samples = [];
         while (samples.length > NET_KEPT) samples.shift();
         const measured = reading.measured ? { measuring: reading.measured.measuring, relays: reading.measured.relays.map(([relay, ms]) => ({ relay, rttMs: ms })), moved: reading.measured.moved } : null;
-        value = { path: reading.path, relay: reading.relay, rttMs: reading.rttMs, rxBytes: reading.rxBytes, txBytes: reading.txBytes, samples: [...samples], measured, todayRxBytes: reading.today?.[0] ?? null, todayTxBytes: reading.today?.[1] ?? null, lan: reading.lan ?? [] };
+        let p2p: Record<string, unknown> | undefined;
+        if (reading.p2p) {
+          let p2pSent = 0;
+          let p2pLost = 0;
+          for (const s of samples) {
+            p2pSent += typeof get(s, "p2pSent") === "number" ? (get(s, "p2pSent") as number) : 0;
+            p2pLost += typeof get(s, "p2pLost") === "number" ? (get(s, "p2pLost") as number) : 0;
+          }
+          p2p = { path: reading.p2p.path, relay: reading.p2p.relay, rttMs: reading.p2p.rttMs, sent: p2pSent, lost: p2pLost };
+        }
+        value = { path: reading.path, relay: reading.relay, rttMs: reading.rttMs, rxBytes: reading.rxBytes, txBytes: reading.txBytes, samples: [...samples], measured, todayRxBytes: reading.today?.[0] ?? null, todayTxBytes: reading.today?.[1] ?? null, lan: reading.lan ?? [], ...(p2p !== undefined ? { p2p } : {}) };
         last = [now, reading];
       }
       if (!this.#sampled.has(station) || !equal(was, value)) {

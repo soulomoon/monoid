@@ -9,9 +9,11 @@ import { HostWire, type RequestHead, type StationWire } from "../src/station/wir
 import type { StationAddr } from "../src/station/addr.ts";
 import type { FakeHost } from "../src/testing.ts";
 import { apply as applyOps } from "../src/delta.ts";
+import { Core } from "../src/core.ts";
 import { moveWhy } from "../src/move.ts";
 import { call, subscribe } from "./helpers.ts";
-import { overview, started, stationReplies, status } from "./station-fixture.ts";
+import { chatsOf as chatAnswers, overview, started, stationReplies, status } from "./station-fixture.ts";
+import { CoreError } from "../src/error.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -454,4 +456,219 @@ test("a station it may not go to says why and what makes it one", () => {
   assert.equal(moveWhy(true, stable), "正式版：在它的「软件与更新」里打开「测试版」后可选");
   assert.equal(moveWhy(true, { move: { offered: false } }), "正式版：在它的「软件与更新」里打开「测试版」后可选");
   assert.equal(moveWhy(true, { ...stable, updates: [{ id: "station", channel: "beta" }] }), "它的 config.json 关掉了迁移（move: false）：去掉后可选");
+});
+
+test("overview.move.failed drives live chat, chats, and chatRow updates; chat.dismissMoveFailed hides until a newer failure; moving takes precedence", async () => {
+  let moveOverview: Record<string, unknown> = { offered: true, chats: [] };
+  const wire = (host: FakeHost) => {
+    const inner = new HostWire(host);
+    return { request: (station: StationAddr, head: RequestHead, body: Uint8Array) => inner.request(station, { ...head, headers: [...head.headers, [AT, station.station]] }, body) } as StationWire;
+  };
+  const chatData = chatAnswers([{ thread: 1, session: "k1", title: "测试迁移失败" }]);
+  const s = await started(
+    {
+      ...chatData,
+      "GET /threads/1": (chatData["GET /threads"] as J[])[0],
+      "GET /threads/1/entries": { last: 0, entries: [] },
+      "GET /sessions/k1": { session: (chatData["GET /sessions"] as J[])[0], threads: [(chatData["GET /threads"] as J[])[0]], turns: [], jobs: [] },
+    },
+    0,
+    wire,
+    (x) => {
+      x.cloud.role = "owner";
+      x.cloud.also = {
+        stations: [
+          { id: "st", name: "studio", online: true, last_seen: null },
+          { id: "st2", name: "Cedar", online: true, last_seen: null },
+        ],
+      };
+      stationReplies(x.host, (req: HttpRequest) => {
+        const station = req.headers.find(([k]) => k === AT)?.[1] ?? "st";
+        const path = req.url.replace("https://stillfail.test/admin/api", "");
+        if (path === "/overview") return { ...overview, move: station === "st" ? moveOverview : { offered: true, chats: [] } };
+        return undefined;
+      });
+    },
+  );
+  const ui = s.core.connect();
+  const values = new Map<number, J>();
+  const done = new Map<number, J>();
+  const take = () => {
+    for (const [, m] of s.host.takeEmitted()) {
+      const msg = m as Record<string, unknown>;
+      if ("value" in msg) values.set(msg.id as number, msg.value);
+      else if ("delta" in msg) values.set(msg.id as number, applyOps(values.get(msg.id as number), msg.delta as never));
+      else if ("ok" in msg || "error" in msg) done.set(msg.id as number, msg);
+    }
+  };
+  subscribe(s.core, ui, 1, { topic: "chats", scope: "ws" } as never);
+  subscribe(s.core, ui, 2, { topic: "chat", station: S, thread: 1 } as never);
+  subscribe(s.core, ui, 3, { topic: "chatRow", station: S, session: "k1" } as never);
+  await s.host.time.pass(500);
+  take();
+  const rowIn = (v: J) => (v?.days ?? []).flatMap((d: J) => d.items ?? []).find((it: J) => it.session === "k1");
+  assert.equal(values.get(2)?.moveFailed, undefined);
+  assert.equal(rowIn(values.get(1))?.moveFailed, undefined);
+  assert.equal(values.get(3)?.moveFailed, undefined);
+
+  // Push overview update with move.failed -> both chat and chats/chatRow recompute automatically.
+  moveOverview = {
+    offered: true,
+    chats: [],
+    failed: [{ sessions: ["k1"], to: "st2", toName: "fallback", error: "Cedar 磁盘空间不足", at: 1000 }],
+  };
+  s.pushOn([AT, "st"], "overview", { ...overview, move: moveOverview });
+  await s.host.time.pass(500);
+  take();
+  const expected1 = { to: "st2", toName: "Cedar", error: "Cedar 磁盘空间不足", at: 1000 };
+  assert.deepEqual(values.get(2)?.moveFailed, expected1, "chat topic gets moveFailed");
+  assert.deepEqual(rowIn(values.get(1))?.moveFailed, expected1, "chats list row gets moveFailed");
+  assert.deepEqual(values.get(3)?.moveFailed, expected1, "chatRow gets moveFailed");
+
+  // Local dismiss hides it immediately on chat, chats, and chatRow without network.
+  call(s.core, ui, 10, "chat.dismissMoveFailed", { station: S, session: "k1", at: 1000 });
+  await s.host.time.pass(100);
+  take();
+  assert.ok("ok" in (done.get(10) ?? {}), "dismiss call succeeds");
+  assert.equal(values.get(2)?.moveFailed, undefined, "chat topic hides dismissed moveFailed");
+  assert.equal(rowIn(values.get(1))?.moveFailed, undefined, "chats list row hides dismissed moveFailed");
+  assert.equal(values.get(3)?.moveFailed, undefined, "chatRow hides dismissed moveFailed");
+
+  // Newer failure (at > dismissedAt) reappears automatically.
+  moveOverview = {
+    offered: true,
+    chats: [],
+    failed: [{ sessions: ["k1"], to: "st2", toName: "Cedar", error: "连接超时", at: 2000 }],
+  };
+  s.pushOn([AT, "st"], "overview", { ...overview, move: moveOverview });
+  await s.host.time.pass(500);
+  take();
+  const expected2 = { to: "st2", toName: "Cedar", error: "连接超时", at: 2000 };
+  assert.deepEqual(values.get(2)?.moveFailed, expected2);
+  assert.deepEqual(rowIn(values.get(1))?.moveFailed, expected2);
+
+  // While moving, moving takes precedence and moveFailed is omitted.
+  moveOverview = {
+    offered: true,
+    chats: [{ sessions: ["k1"], to: "st2", toName: "Cedar", held: false }],
+    failed: [{ sessions: ["k1"], to: "st2", toName: "Cedar", error: "连接超时", at: 2000 }],
+  };
+  s.pushOn([AT, "st"], "overview", { ...overview, move: moveOverview });
+  await s.host.time.pass(500);
+  take();
+  assert.ok(values.get(2)?.moving != null, "chat shows moving");
+  assert.equal(values.get(2)?.moveFailed, undefined, "chat suppresses moveFailed while moving");
+  assert.equal(rowIn(values.get(1))?.moveFailed, undefined, "chats suppresses moveFailed while moving");
+  s.core.close();
+});
+
+test("GET /move non-HTTP error (status === undefined) records error on stationMove instead of hanging", async () => {
+  const s = await started(undefined, 0, undefined, (x) => {
+    x.cloud.role = "owner";
+    stationReplies(x.host, (req: HttpRequest) => {
+      const path = req.url.replace("https://stillfail.test/admin/api", "");
+      if (path === "/overview") return { ...overview, move: { offered: true, chats: [] } };
+      if (path.startsWith("/move")) throw new CoreError("station", "timed out");
+      return undefined;
+    });
+  });
+  const ui = s.core.connect();
+  let err: unknown = null;
+  subscribe(s.core, ui, 1, { topic: "stationMove", station: S, to: "", module: "" } as never);
+  await s.host.time.pass(500);
+  for (const [, m] of s.host.takeEmitted()) {
+    const msg = m as Record<string, unknown>;
+    if (msg.id === 1 && "error" in msg) err = msg.error;
+  }
+  assert.ok(err !== null, "expected stationMove to emit an error on non-HTTP failure");
+  s.core.close();
+});
+
+test("chat.dismissMoveFailed persists across Core restart on the same AccountDb, while a newer failure still reappears", async () => {
+  let moveOverview: Record<string, unknown> = {
+    offered: true,
+    chats: [],
+    failed: [{ sessions: ["k1"], to: "st2", toName: "Cedar", error: "Cedar 磁盘空间不足", at: 1000 }],
+  };
+  const wire = (host: FakeHost) => {
+    const inner = new HostWire(host);
+    return { request: (station: StationAddr, head: RequestHead, body: Uint8Array) => inner.request(station, { ...head, headers: [...head.headers, [AT, station.station]] }, body) } as StationWire;
+  };
+  const chatData = chatAnswers([{ thread: 1, session: "k1", title: "持久化关闭测试" }]);
+  const s = await started(
+    {
+      ...chatData,
+      "GET /threads/1": (chatData["GET /threads"] as J[])[0],
+      "GET /threads/1/entries": { last: 0, entries: [] },
+      "GET /sessions/k1": { session: (chatData["GET /sessions"] as J[])[0], threads: [(chatData["GET /threads"] as J[])[0]], turns: [], jobs: [] },
+    },
+    0,
+    wire,
+    (x) => {
+      x.cloud.role = "owner";
+      x.cloud.also = {
+        stations: [
+          { id: "st", name: "studio", online: true, last_seen: null },
+          { id: "st2", name: "Cedar", online: true, last_seen: null },
+        ],
+      };
+      stationReplies(x.host, (req: HttpRequest) => {
+        const station = req.headers.find(([k]) => k === AT)?.[1] ?? "st";
+        const path = req.url.replace("https://stillfail.test/admin/api", "");
+        if (path === "/overview") return { ...overview, move: station === "st" ? moveOverview : { offered: true, chats: [] } };
+        return undefined;
+      });
+    },
+  );
+  const ui1 = s.core.connect();
+  const values1 = new Map<number, J>();
+  const take1 = () => {
+    for (const [, m] of s.host.takeEmitted()) {
+      const msg = m as Record<string, unknown>;
+      if ("value" in msg) values1.set(msg.id as number, msg.value);
+      else if ("delta" in msg) values1.set(msg.id as number, applyOps(values1.get(msg.id as number), msg.delta as never));
+    }
+  };
+  subscribe(s.core, ui1, 1, { topic: "chat", station: S, thread: 1 } as never);
+  await s.host.time.pass(500);
+  take1();
+  assert.equal(values1.get(1)?.moveFailed?.at, 1000);
+
+  call(s.core, ui1, 10, "chat.dismissMoveFailed", { station: S, session: "k1", at: 1000 });
+  await s.host.time.pass(100);
+  take1();
+  assert.equal(values1.get(1)?.moveFailed, undefined);
+  s.core.close();
+
+  // Restart Core on the same FakeHost / AccountDb: dismissed failure (at=1000) must stay hidden.
+  const core2 = await Core.create(s.host, { clock: s.host.time.clock, sample: 0, wire: () => wire(s.host) });
+  await s.host.time.pass(500);
+  const ui2 = core2.connect();
+  const values2 = new Map<number, J>();
+  const take2 = () => {
+    for (const [, m] of s.host.takeEmitted()) {
+      const msg = m as Record<string, unknown>;
+      if ("value" in msg) values2.set(msg.id as number, msg.value);
+      else if ("delta" in msg) values2.set(msg.id as number, applyOps(values2.get(msg.id as number), msg.delta as never));
+    }
+  };
+  subscribe(core2, ui2, 1, { topic: "chat", station: S, thread: 1 } as never);
+  subscribe(core2, ui2, 2, { topic: "chatRow", station: S, session: "k1" } as never);
+  await s.host.time.pass(500);
+  take2();
+  assert.equal(values2.get(1)?.moveFailed, undefined, "dismissed moveFailed stays hidden after restart on chat");
+  assert.equal(values2.get(2)?.moveFailed, undefined, "dismissed moveFailed stays hidden after restart on chatRow");
+
+  // Newer failure (at=2000 > dismissedAt=1000) reappears after restart.
+  moveOverview = {
+    offered: true,
+    chats: [],
+    failed: [{ sessions: ["k1"], to: "st2", toName: "Cedar", error: "连接超时", at: 2000 }],
+  };
+  s.pushOn([AT, "st"], "overview", { ...overview, move: moveOverview });
+  await s.host.time.pass(500);
+  take2();
+  assert.deepEqual(values2.get(1)?.moveFailed, { to: "st2", toName: "Cedar", error: "连接超时", at: 2000 });
+  assert.deepEqual(values2.get(2)?.moveFailed, { to: "st2", toName: "Cedar", error: "连接超时", at: 2000 });
+  core2.close();
 });

@@ -10,6 +10,6 @@ export function tempDir(prefix: string): string {
   return data;
 }
 
-/// A database file of its own, for a test whose store's old data is built by the MoonBit program's builders (they
+/// A database file of its own, for a test whose store's old data is built by the reader's builders (they
 /// read the store's file: one in memory has no step in TypeScript to fall back to).
 export const dbFile = (prefix: string): string => join(tempDir(join(tmpdir(), prefix)), "station.db");

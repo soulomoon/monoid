@@ -1,0 +1,607 @@
+import "host_runtime"
+import "net"
+import "screens_proto"
+import "terminals_proto"
+
+extern "C" fn hc_terminal_temp_win(out_len : Ptr) -> Ptr
+extern "C" fn hc_pty_spawn(cmd : Ptr, cwd : Ptr, cols : Int, rows : Int, out_pid : Ptr) -> Int
+extern "C" fn hc_terminal_close(fd : Int) -> Int
+extern "C" fn hc_pty_resize(master_fd : Int, cols : Int, rows : Int) -> Int
+extern "C" fn hc_pty_kill_reap(pid : Int) -> Int
+extern "C" fn hc_pty_poll_exit(pid : Int, out_code : Ptr) -> Int
+extern "C" fn hc_fd_read_nb(fd : Int, max_len : Int, out_len : Ptr) -> Ptr
+extern "C" fn hc_fd_write_nb(fd : Int, data : Ptr, len : Int) -> Int
+
+// ── Trusted Viewer Identity (station/src/terminals/terminals.ts:227,241) ──
+
+pub struct TerminalViewer {
+  pub name : String
+  pub email : String
+  pub workspace : String
+  pub read_only : Bool
+}
+
+// ── Screens Registry (Desktop Screen Enumeration Contract) ──
+
+pub struct ScreensRegistry {
+  sources : Map[String, screens_proto::ScreenInfo]
+}
+
+pub fn ScreensRegistry::new() -> ScreensRegistry {
+  ScreensRegistry::{ sources: Map::new() }
+}
+
+pub fn ScreensRegistry::register(self : ScreensRegistry, info : screens_proto::ScreenInfo) -> Unit {
+  self.sources.set(info.id, info)
+}
+
+pub fn ScreensRegistry::remove(self : ScreensRegistry, id : String) -> Unit {
+  let _ = self.sources.remove(id)
+}
+
+pub fn ScreensRegistry::list(self : ScreensRegistry) -> screens_proto::ScreensListResponse {
+  let list : Array[screens_proto::ScreenInfo] = []
+  for k in self.sources.keys() {
+    match self.sources.get(k) {
+      Some(s) => list.push(s)
+      None => ()
+    }
+  }
+  screens_proto::ScreensListResponse::{ screens: list }
+}
+
+// ── Terminals Wire Framing (matching station/src/terminals/terminals.ts) ──
+
+pub let TERMINAL_CONTENT_TYPE : String = "application/x-stillfail-terminal"
+pub let TERM_KIND_SCREEN : Int = 1
+pub let TERM_KIND_OUT : Int = 2
+pub let TERM_KIND_STATE : Int = 3
+pub let TERM_KIND_INPUT : Int = 16
+pub let TERM_KIND_RESIZE : Int = 17
+pub let TERM_KIND_CONTROL : Int = 18
+pub let TERM_MAX_IN : Int = 65536
+pub let TERM_MAX_FRAME_WIRE : Int = 65541
+pub let TERM_MAX_HEAD : Int = 16384
+pub let TERM_MAX_PTY_TX : Int = 65536
+pub let TERM_MOST : Int = 16
+
+pub fn valid_terminal_size(cols : Int, rows : Int) -> Bool {
+  cols >= 2 && cols <= 1000 && rows >= 1 && rows <= 500
+}
+
+pub fn encode_terminal_frame(kind : Int, payload : String) -> String {
+  let n = payload.length()
+  let hdr = Bytes::new(5)
+  hdr[0] = (kind & 255).to_byte()
+  hdr[1] = ((n >> 24) & 255).to_byte()
+  hdr[2] = ((n >> 16) & 255).to_byte()
+  hdr[3] = ((n >> 8) & 255).to_byte()
+  hdr[4] = (n & 255).to_byte()
+  hdr.to_string() + payload
+}
+
+// Decodes one frame from `buf` if complete; returns Some((kind, payload, rest)).
+pub fn decode_terminal_frame(buf : String, max_len : Int = TERM_MAX_IN) -> Result[Option[(Int, String, String)], String] {
+  if buf.length() < 5 { return Ok(None) }
+  let kind = buf.code_unit_at(0) & 255
+  let b1 = buf.code_unit_at(1) & 255
+  let b2 = buf.code_unit_at(2) & 255
+  let b3 = buf.code_unit_at(3) & 255
+  let b4 = buf.code_unit_at(4) & 255
+  let len = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+  if len < 0 || len > max_len { return Err("terminal frame exceeds max size") }
+  if buf.length() < 5 + len { return Ok(None) }
+  let payload = buf.slice(5, 5 + len)
+  let rest = buf.slice(5 + len, buf.length())
+  Ok(Some((kind, payload, rest)))
+}
+
+// ── Member Terminal Manager & Real PTY Sessions ──
+
+pub struct TerminalRecord {
+  pub id : String
+  pub workspace : String
+  pub by : String
+  pub cwd : String
+  pub mut cols : Int
+  pub mut rows : Int
+  pub mut active : Bool
+}
+
+pub struct TerminalsManager {
+  pub records : Map[String, TerminalRecord]
+  mut next_id : Int
+}
+
+pub fn TerminalsManager::new() -> TerminalsManager {
+  TerminalsManager::{ records: Map::new(), next_id: 1 }
+}
+
+pub fn TerminalsManager::alloc_id(self : TerminalsManager) -> Result[String, String] {
+  let mut active_count = 0
+  for k in self.records.keys() {
+    match self.records.get(k) {
+      Some(r) if r.active => active_count = active_count + 1
+      _ => ()
+    }
+  }
+  if active_count >= TERM_MOST { return Err("terminal limit reached") }
+  let id = "term-" + self.next_id.to_string()
+  self.next_id = self.next_id + 1
+  Ok(id)
+}
+
+// Lists only terminals belonging to the caller's trusted workspace
+// (aligned with station/src/terminals/terminals.ts:128).
+pub fn TerminalsManager::list(self : TerminalsManager, workspace : String) -> terminals_proto::TerminalsListResponse {
+  let out : Array[terminals_proto::TerminalShown] = []
+  if workspace == "" {
+    return terminals_proto::TerminalsListResponse::{ terminals: out }
+  }
+  for k in self.records.keys() {
+    match self.records.get(k) {
+      Some(r) if r.workspace == workspace && r.active => out.push(terminals_proto::TerminalShown::{
+        id: r.id,
+        by: r.by,
+        cwd: r.cwd,
+        cols: r.cols,
+        rows: r.rows,
+        active: r.active,
+      })
+      _ => ()
+    }
+  }
+  terminals_proto::TerminalsListResponse::{ terminals: out }
+}
+
+// ── Real PTY Session for HTTP BodyStream Route (`POST /admin/api/terminals/new/view`) ──
+
+pub struct LivePtySession {
+  pub id : String
+  pub pty_fd : Int
+  pub pid : Int
+  pub types : Bool
+  pub mut cols : Int
+  pub mut rows : Int
+  pub cwd : String
+  pub mut closed : Bool
+}
+
+fn terminal_temp_dir() -> String {
+  if hc_is_windows() == 0 { return "/tmp" }
+  let size = ptr_alloc(4L)
+  let path = hc_terminal_temp_win(size)
+  let dir = if ptr_is_null(path) { "." } else { bytes_from_ptr(path, ptr_read_i32(size, 0L)).to_string() }
+  if !ptr_is_null(path) { ptr_free(path) }
+  ptr_free(size)
+  dir
+}
+
+pub fn LivePtySession::open(
+  id : String,
+  viewer : TerminalViewer,
+  head : terminals_proto::TerminalHead,
+  cmd : String,
+) -> Result[LivePtySession, String] {
+  if viewer.read_only { return Err("a read-only member does not open a terminal") }
+  let cols = head.terminal.cols
+  let rows = head.terminal.rows
+  if !valid_terminal_size(cols, rows) { return Err("invalid terminal size") }
+  let cwd = head.terminal.cwd.unwrap_or(terminal_temp_dir())
+  let ask_control = head.terminal.control.unwrap_or(true)
+  let types = ask_control && !viewer.read_only
+  let pid_p = ptr_alloc(4L)
+  let pty_fd = hc_pty_spawn(cmd.as_cstr(), cwd.as_cstr(), cols, rows, pid_p)
+  let pid = ptr_read_i32(pid_p, 0L)
+  ptr_free(pid_p)
+  if pty_fd < 0 { return Err("cannot spawn PTY") }
+  Ok(LivePtySession::{
+    id: id,
+    pty_fd: pty_fd,
+    pid: pid,
+    types: types,
+    cols: cols,
+    rows: rows,
+    cwd: cwd,
+    closed: false,
+  })
+}
+
+pub fn LivePtySession::state_frame(self : LivePtySession, ended : Option[terminals_proto::TerminalEnded]) -> String {
+  let st = terminals_proto::TerminalStateMsg::{
+    id: self.id,
+    types: self.types,
+    cols: self.cols,
+    rows: self.rows,
+    cwd: self.cwd,
+    inband: true,
+    ended: ended,
+  }
+  encode_terminal_frame(TERM_KIND_STATE, st.to_json())
+}
+
+// ── Full Duplex Reactor Stream Handler (host_runtime::Stream + CancelToken) ──
+// Receives an already-authenticated `TerminalViewer` and accepted duplex `client_fd`
+// from the host authentication / HTTP handoff layer (never parses HTTP headers here).
+// Enters the cancellable `Reactor` before reading the first byte so an idle client
+// exits immediately on `cancel(token)` without hanging `scope`.
+
+enum TermSide {
+  Client
+  Pty
+}
+
+pub fn serve_terminal_duplex(
+  w : World,
+  client_fd : Int,
+  viewer : TerminalViewer,
+  pty_cmd : String,
+  term_id : String,
+  token : host_runtime::CancelToken,
+  idle_timeout_ms : Int,
+  on_open : (String, String, Int, Int) -> Unit,
+  on_close : (String) -> Unit,
+  initial_bytes : Bytes = Bytes::new(0),
+) -> Result[Unit, String] {
+  if !tcp_set_nonblock(w, client_fd, true) { return Err("cannot set client stream nonblocking") }
+  let client = host_runtime::Stream::new(client_fd)
+  if viewer.read_only {
+    let _ = client.enqueue("{\"status\":403,\"error\":\"a read-only member does not open a terminal\"}\n")
+    let _ = client.drain(w)
+    return Err("a read-only member does not open a terminal")
+  }
+  let opened : Result[host_runtime::Reactor[TermSide], String] = host_runtime::Reactor::open(w, token)
+  let reactor = opened?
+  if !reactor.add(w, client.fd, TermSide::Client, net::EV_READ) {
+    reactor.close(w)
+    return Err("cannot watch client stream")
+  }
+  let mut head_buf = if initial_bytes.length() > 0 { initial_bytes.to_string() } else { "" }
+  let mut head_parsed : Option[terminals_proto::TerminalHead] = None
+  let mut carry = ""
+  if head_buf.length() > 0 {
+    if head_buf.length() > TERM_MAX_HEAD {
+      let nl_check = head_buf.index_of("\n")
+      if nl_check < 0 || nl_check > TERM_MAX_HEAD {
+        let _ = client.enqueue("{\"status\":413,\"error\":\"terminal head exceeds max size\"}\n")
+        let _ = client.drain(w)
+        reactor.close(w)
+        return Err("terminal head exceeds max size")
+      }
+    }
+    let nl = head_buf.index_of("\n")
+    if nl >= 0 {
+      if nl > TERM_MAX_HEAD {
+        let _ = client.enqueue("{\"status\":413,\"error\":\"terminal head exceeds max size\"}\n")
+        let _ = client.drain(w)
+        reactor.close(w)
+        return Err("terminal head exceeds max size")
+      }
+      let line = head_buf.slice(0, nl).trim()
+      carry = head_buf.slice(nl + 1, head_buf.length())
+      match terminals_proto::TerminalHead::from_json(line) {
+        Ok(h) => head_parsed = Some(h)
+        Err(e) => {
+          let _ = client.enqueue("{\"status\":400,\"error\":\"invalid terminal head\"}\n")
+          let _ = client.drain(w)
+          reactor.close(w)
+          return Err("invalid terminal head: " + e)
+        }
+      }
+    }
+  }
+  while head_parsed.is_none() && !host_runtime::cancelled(token) {
+    let batch = match reactor.wait(w, idle_timeout_ms) {
+      Ok(xs) => xs
+      Err(e) => { reactor.close(w); return Err(e) }
+    }
+    let mut abort_err : Option[String] = None
+    let mut cancelled_now = false
+    for ev in batch {
+      match ev {
+        Cancelled => { cancelled_now = true }
+        Timeout => { abort_err = Some("timeout waiting for terminal head") }
+        Source(Client, _) => {
+          let sb = StringBuilder()
+          let n = tcp_read_nb(w, client.fd, sb, 8192)
+          if n == 0 {
+            abort_err = Some("unexpected EOF before terminal head")
+          } else if n > 0 {
+            head_buf = head_buf + sb.to_string()
+            let nl = head_buf.index_of("\n")
+            if nl >= 0 {
+              if nl > TERM_MAX_HEAD {
+                abort_err = Some("terminal head exceeds max size")
+              } else {
+                let line = head_buf.slice(0, nl).trim()
+                carry = head_buf.slice(nl + 1, head_buf.length())
+                match terminals_proto::TerminalHead::from_json(line) {
+                  Ok(h) => head_parsed = Some(h)
+                  Err(e) => { abort_err = Some("invalid terminal head: " + e) }
+                }
+              }
+            } else if head_buf.length() > TERM_MAX_HEAD {
+              abort_err = Some("terminal head exceeds max size")
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    if cancelled_now {
+      reactor.close(w)
+      return Ok(())
+    }
+    match abort_err {
+      Some(msg) => {
+        let status_code = if msg.contains("max size") { "413" } else { "400" }
+        let _ = client.enqueue("{\"status\":" + status_code + ",\"error\":\"" + msg + "\"}\n")
+        let _ = client.drain(w)
+        reactor.close(w)
+        return Err(msg)
+      }
+      None => ()
+    }
+  }
+  let head = match head_parsed {
+    Some(h) => h
+    None => { reactor.close(w); return Ok(()) }
+  }
+  let mut cols = head.terminal.cols
+  let mut rows = head.terminal.rows
+  if !valid_terminal_size(cols, rows) {
+    reactor.close(w)
+    return Err("invalid terminal size")
+  }
+  let types = head.terminal.control.unwrap_or(true) && !viewer.read_only
+  let cwd = head.terminal.cwd.unwrap_or(terminal_temp_dir())
+  let pid_p = ptr_alloc(4L)
+  let pty_fd = hc_pty_spawn(pty_cmd.as_cstr(), cwd.as_cstr(), cols, rows, pid_p)
+  let pid = ptr_read_i32(pid_p, 0L)
+  ptr_free(pid_p)
+  if pty_fd < 0 {
+    reactor.close(w)
+    return Err("cannot spawn PTY (errno=" + (-pty_fd).to_string() + ")")
+  }
+  on_open(term_id, cwd, cols, rows)
+  let pty = host_runtime::Stream::new(pty_fd)
+  if !reactor.add(w, pty.fd, TermSide::Pty, net::EV_READ) {
+    let _ = hc_terminal_close(pty_fd)
+    let _ = hc_pty_kill_reap(pid)
+    on_close(term_id)
+    reactor.close(w)
+    return Err("cannot watch PTY fd")
+  }
+  let resp_head = "{\"status\":200,\"headers\":{\"content-type\":\"" + TERMINAL_CONTENT_TYPE + "\"}}\n"
+  let init_state = terminals_proto::TerminalStateMsg::{
+    id: term_id,
+    types: types,
+    cols: cols,
+    rows: rows,
+    cwd: cwd,
+    inband: true,
+    ended: None,
+  }
+  let _ = client.enqueue(resp_head)
+  let _ = client.enqueue(encode_terminal_frame(TERM_KIND_STATE, init_state.to_json()))
+  let _ = client.drain(w)
+
+  let mut in_buf = carry
+  let mut pty_tx = ""
+  let mut client_overflow = ""
+  let mut pty_eof = false
+  let mut pty_removed = false
+  let mut ended_sent = false
+  let mut exit_code_val = 0
+  let mut running = true
+  let mut pty_reaped = false
+  let mut pty_tx_throttled = false
+  let code_p = ptr_alloc(4L)
+  let rlen_p = ptr_alloc(4L)
+  while running && !host_runtime::cancelled(token) {
+    while true {
+      match decode_terminal_frame(in_buf) {
+        Ok(Some((kind, payload, rest))) => {
+          in_buf = rest
+          if kind == TERM_KIND_INPUT && types && payload.length() > 0 {
+            pty_tx = pty_tx + payload
+          } else if kind == TERM_KIND_RESIZE && types {
+            match terminals_proto::TerminalSize::from_json(payload) {
+              Ok(sz) if valid_terminal_size(sz.cols, sz.rows) => {
+                cols = sz.cols
+                rows = sz.rows
+                let _ = hc_pty_resize(pty.fd, sz.cols, sz.rows)
+                let st = terminals_proto::TerminalStateMsg::{
+                  id: term_id,
+                  types: types,
+                  cols: cols,
+                  rows: rows,
+                  cwd: cwd,
+                  inband: true,
+                  ended: None,
+                }
+                let frame = encode_terminal_frame(TERM_KIND_STATE, st.to_json())
+                if client_overflow.length() == 0 && client.enqueue(frame) {
+                  ()
+                } else {
+                  client_overflow = client_overflow + frame
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        Ok(None) => break
+        Err(_) => { running = false; break }
+      }
+    }
+    if !running { break }
+    // Once PTY hits EOF, stop watching pty.fd in the reactor, but keep running the cancellable
+    // reactor until the child actually exits (never synthesize code 0 or SIGKILL a working child).
+    if pty_eof && !pty_removed {
+      reactor.remove(w, pty.fd)
+      pty_removed = true
+    }
+    if pty_eof && !pty_reaped && hc_pty_poll_exit(pid, code_p) == 1 {
+      pty_reaped = true
+      exit_code_val = ptr_read_i32(code_p, 0L)
+    }
+    if pty_eof && pty_reaped && !ended_sent {
+      let end_st = terminals_proto::TerminalStateMsg::{
+        id: term_id,
+        types: types,
+        cols: cols,
+        rows: rows,
+        cwd: cwd,
+        inband: true,
+        ended: Some(terminals_proto::TerminalEnded::{ code: Some(exit_code_val), signal: None }),
+      }
+      let end_frame = encode_terminal_frame(TERM_KIND_STATE, end_st.to_json())
+      if client_overflow.length() == 0 && client.enqueue(end_frame) {
+        ()
+      } else {
+        client_overflow = client_overflow + end_frame
+      }
+      ended_sent = true
+    }
+    // Flush queued client output and advance overflow without ever dropping bytes.
+    if !client.drain(w) { break }
+    if client_overflow.length() > 0 {
+      let pushed = client.enqueue_from(client_overflow, 0)
+      if pushed > 0 {
+        client_overflow = client_overflow.slice(pushed, client_overflow.length())
+        if !client.drain(w) { break }
+      }
+    }
+    if pty_eof && pty_reaped && ended_sent && client.pending() == 0 && client_overflow.length() == 0 {
+      break
+    }
+    if pty_tx.length() > 0 && !pty_eof && !pty_tx_throttled {
+      let wn = hc_fd_write_nb(pty.fd, pty_tx.as_cstr(), pty_tx.length())
+      if wn > 0 {
+        pty_tx = pty_tx.slice(wn, pty_tx.length())
+      } else if wn == -12 {
+        pty_tx_throttled = true
+      }
+    }
+    // Strict bidirectional backpressure:
+    // - Pause PTY EV_READ whenever client write buffer or overflow is non-empty.
+    // - Allow in_buf to accumulate up to TERM_MAX_FRAME_WIRE (65541 B = 65536 + 5) so max valid
+    //   input frames never deadlock; pause Client EV_READ only when pty_tx >= 65536 or in_buf >= 65541.
+    let client_want_write = client.pending() > 0 || client_overflow.length() > 0
+    let client_want_read = pty_tx.length() < TERM_MAX_PTY_TX && in_buf.length() < TERM_MAX_FRAME_WIRE
+    let pty_want_read = !pty_eof && !client_want_write
+    let _ = reactor.interest(w, client.fd, client_want_read, client_want_write)
+    if !pty_removed {
+      let _ = reactor.interest(w, pty.fd, pty_want_read, !pty_eof && pty_tx.length() > 0 && !pty_tx_throttled)
+    }
+    let wait_ms = if pty_tx_throttled { 5 } else if pty_eof && !pty_reaped { 50 } else { 200 }
+    let batch = match reactor.wait(w, wait_ms) {
+      Ok(xs) => xs
+      Err(_) => break
+    }
+    for ev in batch {
+      match ev {
+        Cancelled => { running = false }
+        Timeout => {
+          pty_tx_throttled = false
+          if !pty_reaped && hc_pty_poll_exit(pid, code_p) == 1 {
+            pty_reaped = true
+            exit_code_val = ptr_read_i32(code_p, 0L)
+            if !pty_eof {
+              let p = hc_fd_read_nb(pty.fd, 16384, rlen_p)
+              let n = ptr_read_i32(rlen_p, 0L)
+              if !ptr_is_null(p) {
+                if n > 0 {
+                  let chunk = bytes_from_ptr(p, n).to_string()
+                  let frame = encode_terminal_frame(TERM_KIND_OUT, chunk)
+                  if client_overflow.length() == 0 && client.enqueue(frame) {
+                    ()
+                  } else {
+                    client_overflow = client_overflow + frame
+                  }
+                } else {
+                  pty_eof = true
+                }
+                ptr_free(p)
+              } else {
+                pty_eof = true
+              }
+            }
+          }
+        }
+        Source(Client, mask) => {
+          if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let sb = StringBuilder()
+            let n = tcp_read_nb(w, client.fd, sb, 16384)
+            if n == 0 {
+              running = false
+            } else if n > 0 {
+              in_buf = in_buf + sb.to_string()
+            }
+          }
+          if !client.drain(w) { running = false }
+          if running && client_overflow.length() > 0 {
+            let pushed = client.enqueue_from(client_overflow, 0)
+            if pushed > 0 {
+              client_overflow = client_overflow.slice(pushed, client_overflow.length())
+              if !client.drain(w) { running = false }
+            }
+          }
+        }
+        Source(Pty, mask) => {
+          if (mask & net::EV_READ) != 0 {
+            pty_tx_throttled = false
+          }
+          if !pty_eof && client.pending() == 0 && client_overflow.length() == 0 && (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let p = hc_fd_read_nb(pty.fd, 16384, rlen_p)
+            let n = ptr_read_i32(rlen_p, 0L)
+            if !ptr_is_null(p) {
+              if n > 0 {
+                let chunk = bytes_from_ptr(p, n).to_string()
+                let frame = encode_terminal_frame(TERM_KIND_OUT, chunk)
+                if !client.enqueue(frame) {
+                  client_overflow = client_overflow + frame
+                }
+              } else if n == 0 {
+                pty_eof = true
+              }
+              ptr_free(p)
+            } else if n != -11 {
+              pty_eof = true
+            }
+          }
+          if !pty_eof && pty_tx.length() > 0 && !pty_tx_throttled {
+            let wn = hc_fd_write_nb(pty.fd, pty_tx.as_cstr(), pty_tx.length())
+            if wn > 0 {
+              pty_tx = pty_tx.slice(wn, pty_tx.length())
+            } else if wn == -12 {
+              pty_tx_throttled = true
+            }
+          }
+          if !client.drain(w) { running = false }
+          if running && client_overflow.length() > 0 {
+            let pushed = client.enqueue_from(client_overflow, 0)
+            if pushed > 0 {
+              client_overflow = client_overflow.slice(pushed, client_overflow.length())
+              if !client.drain(w) { running = false }
+            }
+          }
+        }
+      }
+    }
+  }
+  ptr_free(rlen_p)
+  ptr_free(code_p)
+  let _ = hc_terminal_close(pty_fd)
+  if !pty_reaped {
+    let _ = hc_pty_kill_reap(pid)
+  }
+  on_close(term_id)
+  reactor.close(w)
+  Ok(())
+}
+
+pub fn make_socketpair() -> Result[(Int, Int), String] {
+  host_runtime::socketpair(nonblock=true)
+}

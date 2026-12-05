@@ -1,0 +1,243 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "proc"
+import "station_sys"
+
+// The sessions actor watched from a thread of its own: one that has not gone round for `STALL_MS` while it was not
+// waiting for its next event is said once in the log, with the step it was on (and, on macOS, every thread's stack
+// sampled into `<data>/run/`), so a stall is found where it happened, not guessed at after (2026-12-04, a canary whose
+// sessions actor stopped for a minute and said nothing).
+struct ActorWatch {
+  // Gone round: each step the actor begins counts one.
+  rounds : AtomicInt
+  // The step it is on (`STEP_*`): `STEP_WAITING` while it waits for its next event, which is no stall.
+  step : AtomicInt
+  quit : Channel[Bool]
+}
+
+let STEP_WAITING : Int = 0
+let STEP_ROUND : Int = 1
+let STEP_MESH : Int = 2
+let STEP_SYSTEM : Int = 3
+let STEP_REQUEST : Int = 4
+let STEP_SHELL : Int = 5
+let STEP_STOPPING : Int = 6
+let STEP_STARTING : Int = 7
+
+let STALL_MS : Int64 = 10000L
+let WATCH_LOOK_MS : Int64 = 1000L
+// Once told to stop: how long it may take to begin stopping (a healthy actor begins within a round, woken as it is
+// told), and how long its stop may go on (each of its waits bounded: runners settled in 5 s, archive reads in 5 s), before
+// the process ends without it, so the station after it takes over at once instead of after the launcher's 30 s and a
+// SIGKILL (2026-12-04, a canary that stalled and was handed back so).
+let STOP_BEGIN_MS : Int64 = 8000L
+let STOP_MOST_MS : Int64 = 20000L
+// How many stacks sampled of stalls are kept in `<data>/run/` (the newest).
+let SAMPLES_KEPT : Int = 5
+
+fn step_name(step : Int) -> String {
+  if step == STEP_STARTING { "starting (taking up runners, linking transcripts)" }
+  else if step == STEP_ROUND { "its round (store, remote programs, timers, connects)" }
+  else if step == STEP_MESH { "what the mesh handed it (members' asks, peers)" }
+  else if step == STEP_SYSTEM { "a system event (a job's process, a login)" }
+  else if step == STEP_REQUEST { "a request from a door or another actor" }
+  else if step == STEP_SHELL { "a shell completion" }
+  else if step == STEP_STOPPING { "stopping (settling turns, writing the handover, joining workers)" }
+  else { "waiting" }
+}
+
+fn ActorWatch::new() -> ActorWatch {
+  ActorWatch::{ rounds: AtomicInt::new(0), step: AtomicInt::new(STEP_STARTING), quit: Channel::new(1) }
+}
+
+fn ActorWatch::at(self : ActorWatch, step : Int) -> Unit {
+  let _ = self.rounds.fetch_add(1)
+  self.step.store(step)
+}
+
+fn test_env_ms(w : World, name : String) -> Int64 {
+  match env_get(w, name) {
+    Some(s) => match base_codec::parse_int64_str(s.trim()) { Some(v) if v > 0L => v; _ => 0L }
+    None => 0L
+  }
+}
+
+// Test-only: how long the actor stands still on its first round (`STILLFAIL_TEST_SESSIONS_STALL_MS`, 0: not at all), a
+// stall made where a test can see the mesh and the watch go on without it.
+fn test_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_STALL_MS") }
+
+// Test-only: how long the actor stands still during startup recovery (before `take_up_left`).
+fn test_startup_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_STARTUP_STALL_MS") }
+
+// Test-only: how long a worker in the inner scope hangs on shutdown join after `stop` is cancelled.
+fn test_join_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_JOIN_STALL_MS") }
+
+fn ActorWatch::stop(self : ActorWatch) -> Unit {
+  self.quit.close()
+}
+
+// Whether `still_ms` without a round on a step that is not a wait is a stall to say.
+fn stalled(step : Int, still_ms : Int64) -> Bool {
+  step != STEP_WAITING && still_ms >= STALL_MS
+}
+
+// Shutdown started `shutdown_ms` ago (`shutdown_started` or `stop`, whichever came first) and `stop` itself was
+// signalled `enter_ms` ago (-1 if not yet): why the process is to end without the actor, if it is.
+// `shutdown_ms` enforces the single 20 s total cap (`STOP_MOST_MS`) across exporter teardown, `plane.stop`,
+// sessions stop, and worker join; `enter_ms` enforces the 8 s `STOP_BEGIN_MS` cap only once `session_stop` is sent.
+fn stop_overdue(step : Int, shutdown_ms : Int64, enter_ms : Int64) -> Option[String] {
+  if shutdown_ms >= STOP_MOST_MS {
+    Some("still stopping after " + (shutdown_ms / 1000L).to_string() + " s")
+  } else if enter_ms >= STOP_BEGIN_MS && step != STEP_STOPPING {
+    Some("not begun stopping " + (enter_ms / 1000L).to_string() + " s after it was told to")
+  } else {
+    None
+  }
+}
+
+// The stacks sampled before, oldest first, past the newest `keep`: to remove.
+fn samples_past(names : Array[String], keep : Int) -> Array[String] {
+  let mine : Array[String] = []
+  for n in names { if n.starts_with("sessions-stall-") && n.ends_with(".txt") { mine.push(n) } }
+  mine.sort()
+  let out : Array[String] = []
+  let mut i = 0
+  while i + keep < mine.length() {
+    out.push(mine[i])
+    i = i + 1
+  }
+  out
+}
+
+fn sample_written(file : String) -> Bool {
+  match station_sys::lstat_raw(file) {
+    Some(raw) => {
+      let parts = raw.split("|")
+      parts.length() >= 2 && parts[0] == "file" && match base_codec::parse_int64_str(parts[1]) { Some(sz) => sz > 0L; None => false }
+    }
+    None => false
+  }
+}
+
+// On macOS, every thread's stack sampled into a file of `<data>/run/` (0600, the newest few kept) by a `sample` the
+// watch looks at only as it goes round, ended when the watch stops.
+fn start_sample(w : World, data : String, pid : Int) -> Option[(proc::Child, String)] {
+  if station_sys::os_name() != "darwin" { return None }
+  let dir = data + "/run"
+  for old in samples_past(station_sys::read_dir(dir).unwrap_or([]), SAMPLES_KEPT - 1) { let _ = station_sys::unlink(dir + "/" + old) }
+  // (named by the time first, so the newest sort last)
+  let file = dir + "/sessions-stall-" + clock_now_ms(w).to_string() + "-" + pid.to_string() + ".txt"
+  if !station_sys::write_file_mode(file, Bytes::new(0), mode=384) { return None }
+  match proc::child_spawn(w, ["/usr/bin/sample", pid.to_string(), "3", "-file", file], proc::spawn_options()) {
+    Ok(child) => Some((child, file))
+    Err(_) => { let _ = station_sys::unlink(file); None }
+  }
+}
+
+fn discard_sample_file(file : String) -> Unit {
+  let _ = station_sys::unlink(file)
+}
+
+// Preserves and chmods a non-empty sample file produced by an `Exited(0)` `sample` run;
+// otherwise unlinks the empty or failed file.
+fn settle_sample_file(file : String, ok : Bool) -> Bool {
+  if ok && sample_written(file) {
+    let _ = station_sys::chmod(file, 384)
+    true
+  } else {
+    discard_sample_file(file)
+    false
+  }
+}
+
+fn end_sample(w : World, sampling : Option[(proc::Child, String)]) -> Unit {
+  match sampling {
+    Some((child, file)) => match proc::child_try_wait(w, child) {
+      Ok(Some(st)) => {
+        proc::child_close(w, child)
+        let ok = match st { proc::ExitStatus::Exited(0) => true; _ => false }
+        if settle_sample_file(file, ok) {
+          io_eprintln(w, "sessions actor: every thread's stack in " + file)
+        }
+      }
+      _ => {
+        let _ = proc::child_kill_tree(w, child)
+        let _ = proc::child_wait(w, child)
+        proc::child_close(w, child)
+        discard_sample_file(file)
+      }
+    }
+    None => ()
+  }
+}
+
+// The watch's thread: until stopped, the actor looked at each second; a stall said once, again only after it went on.
+// Once `shutdown_started` or `stop` is told, an actor that does not begin stopping, or does not end it, has the process end without it.
+fn ActorWatch::run(self : ActorWatch, w : World, data : String, stop : host_runtime::CancelToken, shutdown_started : Option[host_runtime::CancelToken] = None) -> Unit {
+  let mut seen = self.rounds.load()
+  let mut since = clock_monotonic_us() / 1000L
+  let mut said = false
+  let mut shutdown_at = -1L
+  let mut enter_at = -1L
+  let mut sampling : Option[(proc::Child, String)] = None
+  while true {
+    match self.quit.recv_timeout(WATCH_LOOK_MS) {
+      Ok(None) => break
+      _ => ()
+    }
+    let now = clock_monotonic_us() / 1000L
+    match sampling {
+      Some((child, file)) => match proc::child_try_wait(w, child) {
+        Ok(Some(st)) => {
+          proc::child_close(w, child)
+          let ok = match st { proc::ExitStatus::Exited(0) => true; _ => false }
+          if settle_sample_file(file, ok) {
+            io_eprintln(w, "sessions actor: every thread's stack in " + file)
+          }
+          sampling = None
+        }
+        Err(_) => {
+          let _ = proc::child_kill_tree(w, child)
+          let _ = proc::child_wait(w, child)
+          proc::child_close(w, child)
+          let _ = station_sys::unlink(file)
+          sampling = None
+        }
+        Ok(None) => ()
+      }
+      None => ()
+    }
+    let step = self.step.load()
+    let stop_cancelled = host_runtime::cancelled(stop)
+    let shutdown_triggered = stop_cancelled || match shutdown_started { Some(t) => host_runtime::cancelled(t); None => false }
+    if shutdown_at < 0L && shutdown_triggered { shutdown_at = now }
+    if enter_at < 0L && stop_cancelled { enter_at = now }
+    if shutdown_at >= 0L {
+      let shutdown_ms = now - shutdown_at
+      let enter_ms = if enter_at >= 0L { now - enter_at } else { -1L }
+      match stop_overdue(step, shutdown_ms, enter_ms) {
+        Some(why) => {
+          io_eprintln(w, "sessions actor: " + why + ", on " + step_name(step) + "; the process ends without it, the next station taking over")
+          end_sample(w, sampling)
+          host_shim::exit_process(1)
+        }
+        None => ()
+      }
+    }
+    let rounds = self.rounds.load()
+    if rounds != seen {
+      if said { io_eprintln(w, "sessions actor: went on after a stall") }
+      seen = rounds
+      since = now
+      said = false
+      continue
+    }
+    if said || !stalled(step, now - since) { continue }
+    said = true
+    // (said first: a sample takes seconds, and may not be had at all)
+    io_eprintln(w, "sessions actor: no round for " + ((now - since) / 1000L).to_string() + " s, on " + step_name(step))
+    if sampling is None { sampling = start_sample(w, data, host_shim::pid()) }
+  }
+  end_sample(w, sampling)
+}

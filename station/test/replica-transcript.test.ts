@@ -1,5 +1,5 @@
 // Tests for Phase 2 session transcript 4 MiB chunked CAS incremental backup, GC, `carriedTo` path remapping on
-// restore, `includeTranscripts: false` S3 policy, and workspace exclusion (both TS reference and MoonBit reader).
+// restore, `includeTranscripts: false` S3 policy, and workspace exclusion (both TS reference and reader).
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -12,8 +12,10 @@ import { afterEach, test } from "node:test";
 import { Effect, Exit, Scope, type Clock } from "effect";
 import { TestClock } from "effect/testing";
 import { PeerBus, bytesOf, withBytes } from "../src/mesh/bus.ts";
+import type { Traces } from "../src/mesh/traces.ts";
 import { Fibers } from "../src/ops/fibers.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { hearLines, type Line } from "../src/ops/log.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { claudeProject, resetTranscriptLocateCache } from "../src/read/transcript.ts";
 import type { NormalizedBackupConfig, NormalizedS3Target } from "../src/replica/backup-config.ts";
 import { Copies } from "../src/replica/copies.ts";
@@ -30,8 +32,8 @@ import { decodeBatch } from "./reference/replica-format.ts";
 import { takeBack } from "./reference/replica-restore.ts";
 import { InlineRunner } from "./reference/replica-work.ts";
 
-const binary = mbReaderBinary();
-const skipMb = binary === null ? "the MoonBit program is not built here (station/mb/build.sh)" : false;
+const binary = pionBinary();
+const skipMb = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 
 const scopes: Scope.Closeable[] = [];
 const closing: (() => Promise<void>)[] = [];
@@ -497,11 +499,13 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
     assert.ok(![...s3NoTr.objects.keys()].some((k) => k.includes(tag)), "no encrypted transcript chunk object in r2chat bucket");
   }
 
-  // Verify PeerPlace also received all transcript chunks
+  // A keeper station holds the chats alone: no transcript chunk
   const heldPeer = await copiesB.kept.held(HOME, originId);
   for (const h of tfHashes) {
-    assert.ok(heldPeer.files.includes(h), `PeerPlace has transcript chunk ${h}`);
+    if (attHashes.includes(h)) continue;
+    assert.ok(!heldPeer.files.includes(h), `PeerPlace (a keeper) MUST NOT have transcript chunk ${h}`);
   }
+  for (const h of attHashes) assert.ok(heldPeer.files.includes(h), "PeerPlace has the chat's attachment");
 
   // Append to Claude transcript on A, verify only 1 new tail chunk is uploaded to r2full (prefix chunks reused!)
   const putsBefore = s3WithTr.puts.length;
@@ -603,13 +607,11 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
   await copiesD.restore(HOME, originId, head.gen, { station: peerId });
   const readyPeer = takeBack(dataRestoredPeer, dbRestoredPeer, 1_700_000_200_000);
   assert.ok(readyPeer !== null);
+  // (the chats come back from a keeper, what the runtimes ran by does not: a chat goes on afresh, `resumeLost`)
   const peerClaudeProj = claudeProject(moved(s.claudeRoom, s.data, dataRestoredPeer))!;
-  assert.deepEqual(
-    readFileSync(join(dataRestoredPeer, "transcripts", "claude", peerClaudeProj, `${s.claudeId}.jsonl`)),
-    Buffer.from(claudeAppended),
-    "PeerPlace + TS takeBack restores byte-identical Claude transcript at remapped path",
-  );
-  assert.deepEqual(readFileSync(moved(s.agyDbPath, s.data, dataRestoredPeer)), s.agyDbBytes);
+  assert.ok(existsSync(moved(join(s.claudeRoom, "uploads", "note.txt"), s.data, dataRestoredPeer)), "chat attachment restored from a keeper");
+  assert.ok(!existsSync(join(dataRestoredPeer, "transcripts", "claude", peerClaudeProj, `${s.claudeId}.jsonl`)), "no Claude transcript from a keeper");
+  assert.ok(!existsSync(moved(s.agyDbPath, s.data, dataRestoredPeer)), "no Antigravity conversation database from a keeper");
 
   // ── Restore from `includeTranscripts: false` S3 target succeeds cleanly without 404 ──
   const dataRestoredNoTr = dataDir("tr-restore-notr");
@@ -795,7 +797,7 @@ test("incremental transcript pass budget (files & bytes) and safe tr_del / GC (T
   assert.equal(bigPass.more, false, "single file exceeding transcriptPassBytes completes in 1 pass");
   assert.equal(Object.keys(await loadLocalTranscriptFiles(join(bigData, "replica"), bigPass.heads[HOME]!)).length, 3, "2500B file split into 3 chunks of 1024B");
 
-  // 3. MoonBit reader parity for transcriptPassFiles=2 (when binary is built)
+  // 3. reader parity for transcriptPassFiles=2 (when binary is built)
   if (binary !== null) {
     const mbSrc = makeFiveFileStation("tr-budget-mb");
     const mbReplica = join(mbSrc.data, "replica");
@@ -892,6 +894,185 @@ test("Copies.close() closes runner before awaiting hung pass so closeGraceMs for
   // copies.close() must call runner.close() first, triggering fake.kill() after ~25ms and returning cleanly.
   await copies.close();
   assert.equal(fake.killed, true, "Copies.close() triggered ProgramRunner force-kill without deadlocking on #passing");
+});
+
+test("Copies.close() suppresses false export failure warning, error span, and changed() push on shutdown", async () => {
+  class FakeHungThread extends EventEmitter {
+    killed = false;
+    postMessage(_m: unknown) {}
+    kill() {
+      this.killed = true;
+    }
+  }
+  const fake = new FakeHungThread();
+  const data = dataDir("tr-copies-close-quiet");
+  const clock = testClock();
+  const fibers = new Fibers("copies-close-quiet", clock);
+  closing.push(async () => fibers.close());
+  const runner = new ProgramRunner(
+    { db: join(data, "stillfail.db"), replica: join(data, "replica"), dataDir: data, origin: sid("a") },
+    () => fake,
+    25,
+  );
+  const lines: Line[] = [];
+  const ended: { name: string; attrs: [string, string | number | boolean][]; error: boolean }[] = [];
+  const fakeTraces = {
+    startRoot: () => ({ traceId: "t", spanId: "s", startNs: 0n }),
+    endInternal: (_span: unknown, name: string, attrs: [string, string | number | boolean][], error: boolean) => {
+      ended.push({ name, attrs, error });
+    },
+  } as unknown as Traces;
+  let changedCalls = 0;
+  const copies = new Copies({
+    data,
+    here: () => sid("a"),
+    places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "a" }] }),
+    roster: () => [{ id: sid("a"), name: "a" }],
+    ask: async () => { throw new Error("offline"); },
+    runner,
+    fibers,
+    changed: () => { changedCalls++; },
+    restart: async () => null,
+    traces: () => fakeTraces,
+  });
+
+  hearLines((line) => lines.push(line));
+  try {
+    copies.told({ type: "session", key: "s-close-quiet" });
+    await clock.move(1_000);
+    await copies.close();
+    assert.equal(fake.killed, true);
+    assert.equal(
+      lines.filter((l) => l.level === "WARN" && l.at === "copies" && l.message === "an export failed").length,
+      0,
+      "closing an in-flight export pass must not log 'an export failed'",
+    );
+    assert.equal(changedCalls, 0, "closing an in-flight export pass must not push changed(0)");
+    assert.equal((copies.overview(HOME) as { stopped: unknown }).stopped, null);
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0]!.name, "replica.export");
+    assert.equal(ended[0]!.error, false);
+    assert.ok(ended[0]!.attrs.some(([k, v]) => k === "stillfail.cancelled" && v === true));
+
+    // placesChanged() called after close() must be a quiet no-op.
+    await copies.placesChanged();
+    assert.equal(
+      lines.filter((l) => l.level === "WARN" && l.at === "copies" && l.message === "an export failed").length,
+      0,
+    );
+  } finally {
+    hearLines(null);
+  }
+});
+
+test("Copies.placesChanged() racing with close() handles both resolve and reject without starting #pass or warning", async () => {
+  for (const mode of ["resolve", "reject"] as const) {
+    const data = dataDir(`tr-copies-places-race-${mode}`);
+    const clock = testClock();
+    const fibers = new Fibers(`copies-places-race-${mode}`, clock);
+    closing.push(async () => fibers.close());
+    let settlePlaces!: (err?: Error) => void;
+    let passCalls = 0;
+    const runner = {
+      places: () => new Promise<void>((resolve, reject) => {
+        settlePlaces = (err) => (err ? reject(err) : resolve());
+      }),
+      pass: async () => {
+        passCalls++;
+        throw new Error("the copies' thread is closed");
+      },
+      newGenerations: async () => {},
+      sources: async () => ({}),
+      close: async () => {
+        if (mode === "reject") settlePlaces(new Error("the copies' thread is closed"));
+      },
+    };
+    const lines: Line[] = [];
+    let changedCalls = 0;
+    const copies = new Copies({
+      data,
+      here: () => sid("a"),
+      places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "a" }] }),
+      roster: () => [{ id: sid("a"), name: "a" }],
+      ask: async () => { throw new Error("offline"); },
+      runner,
+      fibers,
+      changed: () => { changedCalls++; },
+      restart: async () => null,
+    });
+
+    hearLines((line) => lines.push(line));
+    try {
+      const p = copies.placesChanged();
+      await copies.close();
+      if (mode === "resolve") settlePlaces();
+      await p;
+      assert.equal(passCalls, 0, `placesChanged() (${mode}) must not invoke #pass() once closed`);
+      assert.equal(changedCalls, 0);
+      assert.equal(
+        lines.filter((l) => l.level === "WARN" && l.at === "copies" && l.message === "an export failed").length,
+        0,
+      );
+    } finally {
+      hearLines(null);
+    }
+  }
+});
+
+test("Copies.settleExport() exits cleanly when close() happens while an in-flight pass resolves", async () => {
+  const data = dataDir("tr-copies-settle-close");
+  const clock = testClock();
+  const fibers = new Fibers("copies-settle-close", clock);
+  closing.push(async () => fibers.close());
+  let resolvePass!: (v: { heads: Record<string, never>; more: boolean; wrote: number; read: number; empty: boolean }) => void;
+  let passCalls = 0;
+  const runner = {
+    places: async () => {},
+    pass: () => {
+      passCalls++;
+      return new Promise<{ heads: Record<string, never>; more: boolean; wrote: number; read: number; empty: boolean }>((resolve) => {
+        resolvePass = resolve;
+      });
+    },
+    newGenerations: async () => {},
+    sources: async () => ({}),
+    close: async () => {
+      // Simulate worker finishing its in-flight pass within closeGraceMs before shutting down.
+      resolvePass({ heads: {}, more: true, wrote: 1, read: 0, empty: false });
+    },
+  };
+  const lines: Line[] = [];
+  let changedCalls = 0;
+  const copies = new Copies({
+    data,
+    here: () => sid("a"),
+    places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "a" }] }),
+    roster: () => [{ id: sid("a"), name: "a" }],
+    ask: async () => { throw new Error("offline"); },
+    runner,
+    fibers,
+    changed: () => { changedCalls++; },
+    restart: async () => null,
+  });
+
+  hearLines((line) => lines.push(line));
+  try {
+    copies.told({ type: "session", key: "s-in-flight" });
+    await clock.move(1_000);
+    assert.equal(passCalls, 1);
+    // Calling settleExport() while pass #1 is in flight sets #again = true.
+    const settled = copies.settleExport();
+    await copies.close();
+    await settled;
+    assert.equal(passCalls, 1, "settleExport() must not spin or start a new pass after close()");
+    assert.equal(changedCalls, 0);
+    assert.equal(
+      lines.filter((l) => l.level === "WARN" && l.at === "copies" && l.message === "an export failed").length,
+      0,
+    );
+  } finally {
+    hearLines(null);
+  }
 });
 
 test("Copies pass failure strictly respects exponential backoff even when told() arrives during retry window", async () => {
@@ -1461,7 +1642,7 @@ test("D71: AGY brain exact pruning (no-descend) + restore parity + legacy backup
   takeBack(legacyDir, join(legacyDir, "stillfail.db"), now + 2000);
   assert.equal(existsSync(legacyPath.replace(s.data, legacyDir)), true, "legacy backup scratch file still restores cleanly");
 
-  // 4. MoonBit reader parity: forbid_readdir proves MoonBit never calls readdir on pruned dirs
+  // 4. reader parity: forbid_readdir proves the reader never calls readdir on pruned dirs
   if (binary !== null) {
     const replicaMb = join(s.data, "replica-mb");
     const mb = await makeMbExportHelper(s.db, replicaMb, s.data, originId, 4096, [
@@ -2188,7 +2369,7 @@ test("D71: tr_del batch throttling drains 7 stale records in 3 passes (3 + 3 + 1
   }
 });
 
-/// Exports `s` to `replica` until it is caught up, in the TS reference (`mode: "ts"`) or the MoonBit reader, a new
+/// Exports `s` to `replica` until it is caught up, in the TS reference (`mode: "ts"`) or the reader, a new
 /// exporter each call (as a station's start): the rounds it took, none past `most`.
 async function exportCaughtUp(mode: "ts" | "mb", s: { db: string; data: string }, replica: string, now: number, most: number) {
   const originId = sid("a");
@@ -2359,7 +2540,7 @@ test("D75: MoonBit exporter validates head.json by content hash, never serves st
 type D76Opts = { files?: number; bytes?: number; deletes?: number; grace?: number };
 type D76Pass = { tr: string[]; trDel: string[]; more: boolean };
 
-/// The TS reference's or the MoonBit reader's exporter of `s`, with the given transcript budgets.
+/// The TS reference's or the reader's exporter of `s`, with the given transcript budgets.
 async function d76Exporter(mode: "ts" | "mb", s: { db: string; data: string }, replica: string, clock: { now: number }, workspaces: { workspace: string; name: string }[], opts: D76Opts = {}) {
   if (mode === "ts") {
     const e = new Exporter({
@@ -3090,4 +3271,55 @@ test("D78: cached Claude finder falls through EACCES, case aliases, and Unicode 
     assert.ok(!mbAfter.has(`${HOME}\0${join(projUniAlias, "s-gone.jsonl")}`), "engine deletes s-gone.jsonl (non-ASCII dir does not trigger failed_dirs protection)");
     assert.deepEqual([...mbAfter].sort(), [...tsAfter].sort(), "engine matches TS reference after deleting s-gone.jsonl");
   }
+});
+
+test("noTranscripts: an export no place wants transcripts of lets go of every one it packed, chunks too, and packs them again once wanted (TS + MoonBit)", async () => {
+  const s = makeAgyBrainStation();
+  closing.push(async () => s.store.close());
+  const modes: ("ts" | "mb")[] = binary !== null ? ["ts", "mb"] : ["ts"];
+  const byMode: Record<string, { dropped: string[]; passes: number; again: string[] }> = {};
+  for (const mode of modes) {
+    const replica = join(s.data, `replica-no-tr-${mode}`);
+    const clock = { now: 1_700_000_000_000 };
+    await d76CaughtUp(mode, s, replica, clock);
+    const packed = d76Rows(replica, HOME);
+    assert.ok(packed.length > 0, `${mode}: transcripts packed`);
+    const chunks = join(replica, "chunks");
+    assert.ok(readdirSync(chunks).length > 0, `${mode}: chunks packed`);
+    const seen = new Set<string>();
+    d76Records(replica, HOME, seen);
+    const e = await d76Exporter(mode, s, replica, clock, [{ workspace: HOME, name: "src" }], { deletes: 2, grace: 0 });
+    try {
+      const dropped: string[] = [];
+      let passes = 0;
+      for (let more = true; more; passes++) {
+        assert.ok(passes < 50, `${mode}: the letting go ends`);
+        clock.now += 10_000;
+        more = (await e.pass({ ...nothingTold(), noTranscripts: true })).more;
+        const r = d76Records(replica, HOME, seen);
+        assert.deepEqual(r.tr, [], `${mode}: nothing packed while none is wanted`);
+        dropped.push(...r.trDel);
+      }
+      assert.deepEqual([...dropped].sort(), packed, `${mode}: every transcript packed let go of`);
+      assert.deepEqual(d76Rows(replica, HOME), [], `${mode}: no row left`);
+      assert.deepEqual(readdirSync(chunks), [], `${mode}: no chunk left`);
+      // Told so again, or told of transcripts: still nothing packed.
+      clock.now += 10_000;
+      await e.pass({ ...nothingTold(), transcripts: true, noTranscripts: true });
+      assert.deepEqual(d76Rows(replica, HOME), [], `${mode}: none packed while told of them`);
+      // Wanted again: packed again, whole.
+      const again: string[] = [];
+      for (let more = true, i = 0; more; i++) {
+        assert.ok(i < 50, `${mode}: packing again ends`);
+        clock.now += 10_000;
+        more = (await e.pass({ ...nothingTold(), noTranscripts: false })).more;
+        again.push(...d76Records(replica, HOME, seen).tr);
+      }
+      assert.deepEqual(d76Rows(replica, HOME), packed, `${mode}: every transcript packed again`);
+      byMode[mode] = { dropped, passes, again };
+    } finally {
+      await e.close();
+    }
+  }
+  if (byMode.mb !== undefined) assert.deepEqual(byMode.mb, byMode.ts, "MoonBit and the TS reference pass for pass");
 });

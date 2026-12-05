@@ -1,0 +1,201 @@
+// A folder of a station's drive kept as it is on the station's disk while it is shown, 1:1 with
+// `client/core-ts/src/station/sync.ts` `driveWatch` (started and stopped with the topic, `topics.ts`' samplers): the
+// station tells of each change on a stream (`GET /drive/watch?root=&path=` as events), and the folder is read again
+// (`drive_shown`). One that ended or failed is opened again after `DRIVE_WATCH_AGAIN_MS`, doubling up to
+// `DRIVE_WATCH_AGAIN_MAX_MS`, the folder read then for what changed meanwhile; a station from before streaming it, or a
+// folder gone, refuses it (4xx): then it is read only as shown. A station not reached, or not to be read now, is
+// followed again as its stream opens (`station_stream_opened`, as `#linkChange`).
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "wire"
+
+let DRIVE_WATCH_AGAIN_MS : Int = 1000
+
+let DRIVE_WATCH_AGAIN_MAX_MS : Int = 30000
+
+/// One folder's watch: its topic, the task following it (none while it waits for its station), how many times its
+/// stream was opened, and its turn (a task of an earlier turn does nothing more).
+struct DriveWatch {
+  topic : protocol::Topic
+  mut fiber : Option[effect::Fiber[Unit]]
+  mut opened : Int
+  mut wait : Int
+  mut turn : Int
+  /// The `authGen` of its station's workspace its stream was opened in.
+  mut gen : Int
+}
+
+/// `w`'s stream let go of (its task interrupted), the watch kept.
+fn DriveWatch::stop(self : DriveWatch) -> Unit {
+  self.turn += 1
+  match self.fiber {
+    Some(f) => {
+      self.fiber = None
+      f.interrupt()
+    }
+    None => ()
+  }
+}
+
+/// Every watch `which` names let go of (its task interrupted).
+fn DriveFolders::stop_watches(self : DriveFolders, which : (DriveWatch) -> Bool) -> Unit {
+  let keys = self.watches.keys()
+  for i in 0..<keys.length() {
+    match self.watches.get(keys[i]) {
+      Some(w) =>
+      if which(w) {
+        w.stop()
+        self.watches.remove(keys[i])
+      }
+      None => ()
+    }
+  }
+}
+
+/// A folder shown: its watch begun where none is (`topics.ts` `start`'s sampler), and begun again where one waits (its
+/// station not to be read when it was shown, its workspace's permissions confirmed again since) or followed a stream of
+/// an authorization before this one.
+fn ClientCore::drive_watch_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let key = protocol::topic_key(topic)
+  match self.drive_folders.watches.get(key) {
+    Some(w) => {
+      if w.fiber.is_none() || w.gen != self.station_gen(topic_text(w.topic, "station")) {
+        w.stop()
+        self.drive_watch_open(key, w)
+      }
+      return
+    }
+    None => ()
+  }
+  let w = DriveWatch::{ topic, fiber: None, opened: 0, wait: DRIVE_WATCH_AGAIN_MS, turn: 0, gen: 0 }
+  self.drive_folders.watches.set(key, w)
+  self.drive_watch_open(key, w)
+}
+
+/// A folder no longer shown by any subscription: its watch let go of (`topics.ts` `stop`).
+fn ClientCore::drive_watch_hidden(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let key = protocol::topic_key(topic)
+  let subs = self.router.active_subs_snapshot()
+  for i in 0..<subs.length() {
+    let (_, t) = subs[i]
+    if t.name == "drive" && protocol::topic_key(t) == key {
+      return
+    }
+  }
+  self.drive_folders.stop_watches(fn(w : DriveWatch) -> Bool { protocol::topic_key(w.topic) == key })
+}
+
+/// A station's stream opened: its folders' watches that wait for it followed again (`#linkChange`).
+fn ClientCore::drive_watch_station_back(self : ClientCore, st : String) -> Unit {
+  let keys = self.drive_folders.watches.keys()
+  for i in 0..<keys.length() {
+    match self.drive_folders.watches.get(keys[i]) {
+      Some(w) => if w.fiber.is_none() && topic_text(w.topic, "station") == st { self.drive_watch_open(keys[i], w) }
+      None => ()
+    }
+  }
+}
+
+/// Whether `w` is still the watch held for `key`, of the turn `turn`.
+fn ClientCore::drive_watch_current(self : ClientCore, key : String, w : DriveWatch, turn : Int) -> Bool {
+  match self.drive_folders.watches.get(key) {
+    Some(now) => now.turn == turn && topic_text(now.topic, "station") == topic_text(w.topic, "station") && w.turn == turn
+    None => false
+  }
+}
+
+/// The station's 4xx of a stream (`events stream status <n>`, as the transports say it), else None.
+fn drive_watch_refused(why : String) -> Bool {
+  let at = why.index_of("status ")
+  if at < 0 {
+    return false
+  }
+  match base_codec::json_parse(why.slice(at + 7, why.length())) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Num(n, _)) => n >= 400.0 && n < 500.0
+    _ => false
+  }
+}
+
+/// The watch's stream opened, followed until it ends; then opened again after its wait, or not where refused.
+fn ClientCore::drive_watch_open(self : ClientCore, key : String, w : DriveWatch) -> Unit {
+  w.turn += 1
+  let turn = w.turn
+  let st = topic_text(w.topic, "station")
+  // (a station not reached, or not to be read now: followed again as its stream opens)
+  if !self.station_read_open(st) {
+    return
+  }
+  let tr = match self.station_transport_of(st) {
+    Some(t) => t
+    None => return
+  }
+  let path = "/drive/watch?root=" + encode_uri_component(topic_text(w.topic, "root")) + "&path=" +
+  encode_uri_component(topic_text(w.topic, "path"))
+  let epoch = self.account_epoch
+  let gen = self.station_gen(st)
+  w.gen = gen
+  let stands = fn() -> Bool {
+    self.drive_watch_current(key, w, turn) && self.account_epoch == epoch && self.station_gen(st) == gen && self.station_read_open(st)
+  }
+  let parser = wire::Sse::new()
+  let counted : Array[Bool] = [false]
+  let f = self.rt.fork_quiet_named("drive-watch:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.stream_k)(path, [("accept", "text/event-stream")], fn(chunk : Bytes) -> Unit {
+      if !stands() {
+        return
+      }
+      if !counted[0] {
+        counted[0] = true
+        w.wait = DRIVE_WATCH_AGAIN_MS
+        // (opened again: what changed while none was open read now)
+        if w.opened > 0 {
+          self.drive_shown(w.topic)
+        }
+        w.opened += 1
+      }
+      match parser.feed(chunk) {
+        wire::FeedResult::Ok(events) => {
+          let mut changed = false
+          for i in 0..<events.length() {
+            if events[i].name == "changed" {
+              changed = true
+            }
+          }
+          if changed {
+            self.drive_shown(w.topic)
+          }
+        }
+        wire::FeedResult::Err(_) => ()
+      }
+    }, fn(ex : effect::Exit[Unit]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if !self.drive_watch_current(key, w, turn) {
+        return
+      }
+      w.fiber = None
+      let refused = match ex {
+        effect::Exit::Failed(e) => drive_watch_refused(effect_error_text(e))
+        effect::Exit::Interrupted => return
+        _ => false
+      }
+      if refused || !stands() {
+        // (refused: read only as shown; its authorization moved: shown again as it is confirmed, `topic_shown`)
+        if refused {
+          self.drive_folders.watches.remove(key)
+        }
+        return
+      }
+      let wait = w.wait
+      w.wait = if wait * 2 > DRIVE_WATCH_AGAIN_MAX_MS { DRIVE_WATCH_AGAIN_MAX_MS } else { wait * 2 }
+      // timer: a failed or ended stream opened again after a backoff (`WATCH_AGAIN_MS`, doubling)
+      self.rt.after_with(wait, fn() -> Unit {
+        if self.drive_watch_current(key, w, turn) && w.fiber.is_none() {
+          self.drive_watch_open(key, w)
+        }
+      }, true, "drive-watch:again")
+    })
+  })
+  w.fiber = Some(f)
+}

@@ -1,0 +1,162 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "nodepath"
+import "sql_db"
+import "station_sys"
+
+// At most this many characters in one message (messages.ts `MAX_TEXT`: a peer request is bounded at 1 MiB).
+let LETTER_MOST : Int = 200000
+// At most this many files in one message (conversations.ts `attach`).
+let LETTER_FILES_MOST : Int = 10
+
+// session_send with files to a chat here (messages.ts `sessionSend`, conversations.ts `attach`): each file copied into
+// the uploads of the chat's first agent on a wait pool thread, never the sessions actor's; the letter then kept by the
+// actor, the store's one writer (`Request::LetterFiled`).
+struct LetterFilesJob {
+  data : String
+  sender : String
+  to : String
+  text : String
+  caller_ws : String
+  target_ws : Option[String]
+  home_ws : String
+  // where the sender's relative paths are, and the room whose uploads the files go to
+  room : String
+  dest : String
+  paths : Array[String]
+  rid : String
+  done : host_http::Pending
+  box : host_runtime::Mailbox[Request]
+}
+
+// What a LetterFilesJob made: the copies (kept as attachments) or why none.
+pub struct LetterFiled {
+  sender : String
+  to : String
+  text : String
+  caller_ws : String
+  target_ws : Option[String]
+  home_ws : String
+  // the copies as their attachments' JSON (kept as text to cross threads), else why none
+  made : String
+  why : String
+  rid : String
+  done : host_http::Pending
+}
+
+// The paths an agent gave (`files`): strings, at most ten.
+fn letter_paths(args : base_codec::Json) -> Result[Array[String],String] {
+  let given = match base_codec::json_get(args,"files") { None | Some(Null) => return Ok([]); Some(Arr(xs)) => xs; Some(_) => return Err("give files by path") }
+  if given.length() > LETTER_FILES_MOST { return Err("at most 10 files per message") }
+  let out : Array[String] = []
+  for g in given { match g { Str(s) if s.trim() != "" => out.push(s); _ => return Err("give files by path") } }
+  Ok(out)
+}
+
+// A copy's name in the uploads (attachment-copy.ts `copyAttachment`): the time it was taken, a count where one of that
+// name is there, and its name with slashes and control characters made `_`.
+fn attachment_copy_name(name : String, now : Int64, n : Int) -> String {
+  let stamp = js_json::format_iso_ms(now).slice(0,19).replace(":","-").replace(".","-")
+  let safe = StringBuilder::new()
+  for p in js_json::points(name) {
+    if p == "/" || p == "\\" || (p.length() == 1 && p.to_bytes()[0].to_int() < 32) { safe.write_string("_") } else { safe.write_string(p) }
+  }
+  stamp + (if n == 1 { "" } else { "-" + n.to_string() }) + "-" + safe.to_string()
+}
+
+// Each file at `paths` (relative ones in `room`) copied into `uploads` (a directory as it really is): its name, where
+// the copy is and its size; the first that is missing, not a file or over 50 MB refuses them all, nothing left behind.
+fn copy_attachments(room : String, uploads : String, paths : Array[String], now : Int64) -> Result[Array[base_codec::Json],String] {
+  let sep = peer_path_sep()
+  let sources : Array[(String,String,String,Int64)] = []
+  for given in paths {
+    let path = if nodepath::is_absolute(sep,given) { given } else { nodepath::join(sep,[room,given]) }
+    let real = match station_sys::realpath(path) { Some(p) => p; None => return Err("no such file: " + given) }
+    let file = match station_sys::file_open_ro_under_nofollow(nodepath::dirname(sep,real),nodepath::basename(sep,real)) {
+      Ok(f) => f
+      Err(code) => return Err(if code == -2 { "no such file: " + given } else { "not a file: " + given })
+    }
+    let size = file.size
+    let _ = file.close()
+    if size > MAX_UPLOAD.to_int64() { return Err("too large (over 50 MB): " + given) }
+    sources.push((given,real,nodepath::basename(sep,path),size))
+  }
+  let out : Array[base_codec::Json] = []
+  let made : Array[String] = []
+  for src in sources {
+    let (given,real,name,size) = src
+    let mut n = 1
+    let mut copy = ""
+    while copy == "" {
+      let into = nodepath::join(sep,[uploads,attachment_copy_name(name,now,n)])
+      match station_sys::clone_file(real,into,true) {
+        Ok(_) => copy = into
+        Err(-7) => n += 1
+        Err(_) => {
+          for m in made { let _ = station_sys::unlink(m) }
+          return Err("could not copy " + given + " into the chat's uploads")
+        }
+      }
+    }
+    made.push(copy)
+    out.push(base_codec::json_obj([("name",base_codec::json_str(name)),("path",base_codec::json_str(copy)),("size",base_codec::json_int64(size))]))
+  }
+  Ok(out)
+}
+
+fn LetterFilesJob::run(self : LetterFilesJob) -> Unit {
+  let files = match uploads_of(self.data,self.dest) {
+    None => Err("cannot open the chat's uploads")
+    Some(_) => {
+      let up = self.dest + "/uploads"
+      if station_sys::lstat_raw(up) is None && !station_sys::mkdir_p(up) { Err("cannot open the chat's uploads") } else {
+        match uploads_of(self.data,self.dest) {
+          Some(real) => match copy_attachments(self.room,real,self.paths,host_shim::wall_ms()) { Ok(made) => Ok(base_codec::json_stringify(base_codec::json_arr(made))); Err(e) => Err(e) }
+          None => Err("cannot open the chat's uploads")
+        }
+      }
+    }
+  }
+  let (made,why) = match files { Ok(m) => (m,""); Err(e) => ("",e) }
+  let filed = LetterFiled::{sender:self.sender,to:self.to,text:self.text,caller_ws:self.caller_ws,target_ws:self.target_ws,home_ws:self.home_ws,made:made,why:why,rid:self.rid,done:self.done}
+  if self.box.try_send(Request::LetterFiled(filed)) { wake() } else {
+    let_copies_go(filed.made)
+    answer(filed.rid,Err("the station is busy or stopping; try again shortly"),filed.done)
+  }
+}
+
+// session_send with files, on the sessions actor: the chat checked as a letter is, then its files copied off this
+// thread (None: the call is answered when they are), else why not at once.
+fn send_letter_files(db : sql_db::Db, waits : WaitPool, data : String, box : host_runtime::Mailbox[Request], sender : String, to : String, text : String, paths : Array[String], rid : String, done : host_http::Pending, now : Int64 = 0L, caller_ws : String = "", target_ws : Option[String] = None, home_ws : String = "") -> Option[String] {
+  if sender == to { return Some("use chat_post for your own conversation") }
+  if text.trim() == "" { return Some("a letter needs text") }
+  let row = match letter_thread(db,sender,to,now=now,caller_ws=caller_ws,target_ws=target_ws,home_ws=home_ws) { Ok(r) => r; Err(e) => return Some(e.message) }
+  let targets = match recipients(db,sql_db::row_val(row,"id"),Some(sql_db::row_val(row,"ws"))) { Ok(t) => t; Err(e) => return Some(e.message) }
+  let dest = match db.first("SELECT workspace FROM sessions WHERE key=?",[base_codec::json_str(targets[0])]) {
+    Ok(Some(r)) => text_column(r,"workspace")
+    Ok(None) => return Some("unknown chat")
+    Err(e) => return Some(e.message)
+  }
+  let job = LetterFilesJob::{data:data,sender:sender,to:to,text:text,caller_ws:caller_ws,target_ws:target_ws,home_ws:home_ws,room:text_column(row,"room"),dest:dest,paths:paths,rid:rid,done:done,box:box}
+  if waits.submit(Job::LetterFiles(job)) { None } else { Some("the station is busy; ask again shortly") }
+}
+
+// What the wait pool copied, kept with its letter here (letter_here); the copies let go if it is not.
+fn letter_filed(w : World, db : sql_db::Db, filed : LetterFiled) -> Unit {
+  if filed.why != "" { answer(filed.rid,Err(filed.why),filed.done); return }
+  let made = filed.made
+  match letter_here(db,filed.sender,filed.to,filed.text,clock_now_ms(w),base_codec::json_str(made),caller_ws=filed.caller_ws,target_ws=filed.target_ws,home_ws=filed.home_ws) {
+    Ok(said) => answer(filed.rid,Ok(said),filed.done)
+    Err(e) => {
+      let_copies_go(made)
+      answer(filed.rid,Err(e.message),filed.done)
+    }
+  }
+}
+
+fn let_copies_go(made : String) -> Unit {
+  match base_codec::json_parse(made) { Ok(Arr(fs)) => { for f in fs { let _ = station_sys::unlink(field(f,"path")) } }; _ => () }
+}

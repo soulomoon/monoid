@@ -1,6 +1,7 @@
 // The accounts module (move/AGENTS.md): an item is one account's login, known across the workspace by the share it is
 // (`share:<id>`), the key it runs with (`key:<hash>`) or, a login of this station's own, its profile here
-// (`own:<profile>@<station>`); this machine's own login (`machine:<id>`) cannot go. Moved by share/index.ts
+// (`own:<profile>@<station>`); this machine's own login (`machine:<id>`) cannot go, but a chat on it can, to a station
+// that has its own login of the same tool, signed in, which it goes on there (`machineThere`). Moved by share/index.ts
 // `moveProfile`, so that the chats still here go on (`usableHere`): one shared is borrowed here after it; one not
 // shared whose login can be (share/index.ts `shareRefusal`: not a SuperGrok, Cursor, Devin or Kimi
 // sign-in) is shared first, with this station and the one it goes to alone, and moved as a shared one, borrowed here
@@ -83,6 +84,10 @@ export function accountsModule(d: AccountsDeps): Module & { cameHome(share: stri
   /// What the other station said it has, as each plan asked it: by item id, its profile there and whether it hosts the
   /// login (false: it borrows it; null: a station from before, which does not say, taken as hosting it); null: none.
   const there = new Map<string, { id: string; hosts: boolean | null } | null>();
+  /// This machine's own logins (`machine:<id>`, which never go) whose tool the other station has a login of its own
+  /// of, signed in, as the last plan asked it: by item id, that login's profile there. A chat on one goes on that one
+  /// there (handover.ts `machineHere`), so it is usable there, though it stays here.
+  const machineThere = new Map<string, string>();
   const local = new Map<string, string>();
   const moving = new Set<string>();
   /// The shares a move made from here, by their id, kept across a start (undone as their login comes back).
@@ -143,6 +148,8 @@ export function accountsModule(d: AccountsDeps): Module & { cameHome(share: stri
     async plan(ws, to) {
       const items: Item[] = [];
       const asked: Record<string, AccountOf> = {};
+      /// This machine's own logins, by item id, with their tool (the other is asked whether it has one of its own).
+      const machines: Record<string, string> = {};
       /// Those its chats name that are no profile here (removed, renamed, or moved away): an item only where the other
       /// station has it (one moved there, what what is stopped here waits for), else no need of anything.
       const gone = new Set<string>();
@@ -153,16 +160,24 @@ export function accountsModule(d: AccountsDeps): Module & { cameHome(share: stri
         if (d.profile !== undefined && d.profile(pid) == null) gone.add(id);
         local.set(id, pid);
         if (a !== null) asked[id] = a;
+        const p = a === null ? d.profile?.(pid) : undefined;
+        if (p?.machine === true && typeof p.runtime === "string") machines[id] = p.runtime;
         items.push({ module: "accounts", id, label: a?.name ?? pid, needs: [], ...(a === null ? { cannot: tr(stationLang(), "station.move.sched.machineLogin") } : {}) });
       }
       // (not answered: what it has is not guessed, the logins asked of it cannot go this turn, nor what needs them)
       let failed: unknown = null;
       // (no station named, the plan of this one alone: nothing asked of anyone)
-      const answer = Object.keys(asked).length === 0 || to === "" ? null : await d.ask(to, { method: "move.accounts", accounts: asked }).catch((e) => ((failed = notAnswered("move.accounts", to, e)), null));
+      const answer = (Object.keys(asked).length === 0 && Object.keys(machines).length === 0) || to === "" ? null : await d.ask(to, { method: "move.accounts", accounts: asked, machines }).catch((e) => ((failed = notAnswered("move.accounts", to, e)), null));
       if (failed !== null) for (const x of items) if (x.id in asked) (x.cannot = unanswered(failed)), (x.again = true);
       for (const id of Object.keys(asked)) {
         const pid = answer?.here?.[id];
         there.set(id, typeof pid === "string" ? { id: pid, hosts: typeof answer?.hosts?.[id] === "boolean" ? answer.hosts[id] : null } : null);
+      }
+      // (a station from before says nothing of them: none there, as before)
+      for (const id of Object.keys(machines)) {
+        const pid = answer?.machines?.[id];
+        if (typeof pid === "string") machineThere.set(id, pid);
+        else machineThere.delete(id);
       }
       // (one this station only borrows, the other not hosting it either, is a third station's (the real run,
       // 2026-11-16: a whole move failed on two logins a third station hosts): no item where the other borrows it too,
@@ -235,7 +250,7 @@ export function accountsModule(d: AccountsDeps): Module & { cameHome(share: stri
     },
     cameHome,
     usableThere(item) {
-      return there.get(item.id) != null || lentTo(item) !== undefined;
+      return there.get(item.id) != null || lentTo(item) !== undefined || machineThere.has(item.id);
     },
     canLend(item) {
       if (lent === null || there.get(item.id) != null) return false;

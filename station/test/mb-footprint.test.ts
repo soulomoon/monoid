@@ -1,4 +1,4 @@
-// A directory's size on disk by the MoonBit program (`--builder footprint`, station/mb src/footprint; the station's
+// A directory's size on disk by the reader (`--builder footprint`, stillfail-pion; the station's
 // sessions/footprint.ts) held to the main thread's walk it replaced (test/footprint-reference.ts) on the same trees:
 // the same bytes, the same rebuildable directories and sizes in the same order, cut short at the same place and for
 // the same reason, stopped past a limit at the same count, failing on the same errors.
@@ -9,14 +9,14 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { after, test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { platform } from "../src/platform/index.ts";
 import { measureRoom, measured, measuredUpTo } from "../src/sessions/footprint.ts";
 import { measureRoomReference, measuredReference, measuredUpToReference } from "./footprint-reference.ts";
 import { measuredMounted, noMounts } from "./footprint-mounts.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 
 const dirs: string[] = [];
 after(() => {
@@ -86,6 +86,24 @@ function workspace(): string {
   writeFileSync(join(root, "rs-info/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.");
   write(join(root, "notrs-tag/debug/deps/x"), 600);
   writeFileSync(join(root, "notrs-tag/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# made by something else\n");
+  // Python virtual environments of any name (PEP 405 pyvenv.cfg + bin/Scripts + lib/Lib), and what only looks like one.
+  write(join(root, "py-venv/bin/python"), 2_000);
+  write(join(root, "py-venv/lib/python3.12/site-packages/pkg.py"), 4_000);
+  writeFileSync(join(root, "py-venv/pyvenv.cfg"), "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.3\n");
+  write(join(root, ".venv/bin/activate"), 500);
+  write(join(root, ".venv/lib/site-packages/mod.py"), 3_000);
+  writeFileSync(join(root, ".venv/pyvenv.cfg"), "include-system-site-packages = false\r\nhome = /opt/py/bin\r\n");
+  write(join(root, "win-venv/Scripts/python.exe"), 1_000);
+  write(join(root, "win-venv/Lib/site-packages/mod.py"), 1_500);
+  writeFileSync(join(root, "win-venv/pyvenv.cfg"), "home = C:\\Python312\r\n");
+  write(join(root, "notpy-no-home/bin/x"), 500);
+  write(join(root, "notpy-no-home/lib/y"), 500);
+  writeFileSync(join(root, "notpy-no-home/pyvenv.cfg"), "version = 3.12\n");
+  write(join(root, "notpy-empty-home/bin/x"), 500);
+  write(join(root, "notpy-empty-home/lib/y"), 500);
+  writeFileSync(join(root, "notpy-empty-home/pyvenv.cfg"), "home =   \n");
+  write(join(root, "notpy-no-lib/bin/x"), 500);
+  writeFileSync(join(root, "notpy-no-lib/pyvenv.cfg"), "home = /usr/bin\n");
   // Never found in a repository's metadata or the attachments, but counted.
   write(join(root, ".git/objects/pack/p"), 40_000);
   write(join(root, ".git/node_modules/meta"), 1_000);
@@ -109,8 +127,8 @@ test("a room's size and what is made again in it are the walk's, each kind of it
   const { program, reference } = await roomOfBoth(root);
   assert.deepEqual(program, reference);
   assert.deepEqual(program.rebuild.map(([p]) => p.slice(root.length + 1)).sort(),
-    ["android/.gradle", "app/node_modules", "ex/_build", "ex/deps", "ios-dd", "kt/build", "mb-new/.mooncakes", "mb-new/_build", "mb-new/src/lib/_build", "mb/.mooncakes", "mb/_build", "mb/src/lib/_build", "py/__pycache__",
-      "rs-info", "rs-out", "rs/target", "web/.next", "web/.turbo"]);
+    [".venv", "android/.gradle", "app/node_modules", "ex/_build", "ex/deps", "ios-dd", "kt/build", "mb-new/.mooncakes", "mb-new/_build", "mb-new/src/lib/_build", "mb/.mooncakes", "mb/_build", "mb/src/lib/_build", "py-venv", "py/__pycache__",
+      "rs-info", "rs-out", "rs/target", "web/.next", "web/.turbo", "win-venv"]);
   assert.equal(await measured(root), await measuredReference(root));
   assert.deepEqual(await measuredUpTo(root, Number.MAX_SAFE_INTEGER), await measuredUpToReference(root, Number.MAX_SAFE_INTEGER));
   // (the file of three names counted once: a measure of where it is alone is as much)

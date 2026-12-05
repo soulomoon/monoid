@@ -86,7 +86,7 @@ const live = (events: RuntimeEvent[]) => events.flatMap((e) => (e.type === "live
 const deltas = (events: RuntimeEvent[]) => live(events).flatMap((e) => (e.kind === "delta" ? [e.text] : []));
 
 /// What each step wrote, its deltas one after another joined: the program holds what a step writes a while and tells it
-/// as one (mb agents.mbt DELTAS_MS), as many as the time it took them to come makes.
+/// as one (mb stillfail-pion DELTAS_MS), as many as the time it took them to come makes.
 const written = (events: RuntimeEvent[]) =>
   live(events).reduce<{ id: string; field: string; text: string }[]>((out, e) => {
     if (e.kind !== "delta") return out;

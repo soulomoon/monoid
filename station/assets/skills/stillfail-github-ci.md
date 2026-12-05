@@ -1,6 +1,6 @@
 ---
 name: stillfail-github-ci
-description: Wait for a GitHub pull request's checks or given workflow runs to finish (any repository): after pushing a PR, before merging, while a release or deploy runs. Use its scripts instead of writing a polling loop.
+description: "Wait for a GitHub pull request's checks or given workflow runs to finish (any repository): after pushing a PR, before merging, while a release or deploy runs. Use its scripts instead of writing a polling loop."
 ---
 
 # Wait for GitHub CI

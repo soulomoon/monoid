@@ -6,8 +6,10 @@ import { test } from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { Effect } from "effect";
 import { STORAGE_KEY } from "../src/accounts.ts";
+import { conformTy } from "../src/conform.ts";
 import { CoreError } from "../src/error.ts";
 import { type Entry, Signer, entryHash, next } from "../src/lock.ts";
+import { bodyHash, wsTag } from "../src/lock-moved.ts";
 import { PERSONAL_KEY, crypto as personCrypto } from "../src/personal-lock.ts";
 import type { HttpRequest } from "../src/host.ts";
 import { hex, utf8 } from "../src/util.ts";
@@ -16,9 +18,9 @@ import {
   rulesCrypto, saveContext, sealWith, sign, signedOk,
 } from "../src/vault/crypto.ts";
 import {
-  BOX_KEY, askAnswers, handoverForApproved, needsBoxForHandover, pairBoxCerts, takeHanded, vaultCome, vaultsView,
+  BOX_KEY, askAnswers, handoverForApproved, needsBoxForHandover, pairBoxCerts, takeHanded, vaultAsks, vaultCome, vaultsView, waitingAs,
 } from "../src/views/vault.ts";
-import { signerKnown } from "../src/views/lock.ts";
+import { signerKnown, stateOf } from "../src/views/lock.ts";
 import { account, call, subscribe } from "./helpers.ts";
 import { withoutMesh } from "./lock-rig.ts";
 import { base, started, stationReplies, status } from "./station-fixture.ts";
@@ -78,6 +80,8 @@ function sharedStation(opts: {
   const vaults = new Map<string, Vault>();
   const items = new Map<string, Item>();
   const boxes = new Map<string, BoxCert>();
+  const extraBoxes: BoxCert[] = [];
+  const asks = new Map<string, any>();
   const requests: Request[] = [];
   const plain = new Map<string, any>();
   const saves: unknown[] = [];
@@ -139,14 +143,22 @@ function sharedStation(opts: {
         items.set(body.id, body);
         return { item: body };
       }
-      case "GET /vault/boxes":
+      case "GET /vault/boxes": {
+        const allBoxes = [...boxes.values(), ...extraBoxes];
         return opts.safeMode
-          ? { boxes: [...boxes.values()] }
-          : { boxes: [...boxes.values()], chains: { ...(opts.chains ?? {}) }, roles: { ...opts.roles } };
+          ? { boxes: allBoxes }
+          : { boxes: allBoxes, chains: { ...(opts.chains ?? {}) }, roles: { ...opts.roles } };
+      }
       case "PUT /vault/boxes":
         if (!signedOk(body, TAG.box)) return status(400, { error: "signature", code: "vault_invalid" });
-        boxes.set(body.device, body);
+        boxes.set(`${body.device}\0${body.sig?.key ?? ""}`, body);
         return { box: body };
+      case "GET /vault/asks":
+        return { asks: [...asks.values()] };
+      case "PUT /vault/asks":
+        if (!signedOk(body, TAG.ask)) return status(400, { error: "signature", code: "vault_invalid" });
+        asks.set(`${body.vault}\0${body.device}\0${body.sig?.key ?? ""}`, body);
+        return { ask: body };
       case "POST /vault/saves": {
         const r = requests.find((q) => q.id === body.request);
         if (!r || !items.has(r.item) || items.get(r.item)!.vault !== body.vault) return status(409, { error: "not here", code: "vault_refused" });
@@ -159,7 +171,7 @@ function sharedStation(opts: {
     }
   };
 
-  return { ws, vaults, items, boxes, requests, plain, saves, replyFor };
+  return { ws, vaults, items, boxes, extraBoxes, asks, requests, plain, saves, replyFor };
 }
 
 let memberDeviceSeq = 0;
@@ -813,5 +825,549 @@ test("non-safe-mode unseen cloud member: creates with all members on new station
     assert.ok(!setErr.message.includes("is not in the lock"), `expected localized error, got: ${setErr.message}`);
   } finally {
     aliceOld.core.close();
+  }
+});
+
+test("malicious member spoofing teammate device id and owner sign_key never blocks personal or workspace vaults in client core", async () => {
+  const aliceSeed = fill(111), bobSeed = fill(112), carolSeed = fill(113);
+  const alicePSeed = fill(121), bobPSeed = fill(122), bobP2Seed = fill(123), carolPSeed = fill(124);
+  const aliceDev = "a9".repeat(32), bobDev = "b9".repeat(32), carolDev = "c9".repeat(32);
+  const aliceKey = edKey(aliceSeed), bobKey = edKey(bobSeed), carolKey = edKey(carolSeed);
+  const wsMembers = [
+    { sub: "alice", email: "alice@x.com", name: "Alice", role: "owner" },
+    { sub: "bob", email: "bob@x.com", name: "Bob", role: "member" },
+    { sub: "carol", email: "carol@x.com", name: "Carol", role: "member" },
+  ];
+  const aliceChain = makePersonalChain("alice", aliceDev, alicePSeed, aliceKey.id);
+  const carolChain = makePersonalChain("carol", carolDev, carolPSeed, carolKey.id);
+  // Bob puts Carol's device id on his genesis AND Alice's sign_key on a second device entry, listed BEFORE Carol in `chains`.
+  const bobP1 = edKey(bobPSeed), bobP2 = edKey(bobP2Seed);
+  const bobChain0 = makePersonalChain("bob", carolDev, bobPSeed, bobKey.id);
+  const bobHead0 = { seq: 0, hash: entryHash(bobChain0[0]!), genesis: entryHash(bobChain0[0]!) };
+  const bobChain = [
+    ...bobChain0,
+    lockEntry(next("person:bob", bobHead0, 1005, "device", { key: bobP2.id, id: bobDev, label: "spoof-key", sign_key: aliceKey.id }), bobP1),
+  ];
+
+  const st = sharedStation({
+    safeMode: false,
+    roles: { alice: "owner", bob: "member", carol: "member" },
+    // Place bob BEFORE carol and alice to maximize collision pressure.
+    chains: { bob: bobChain, carol: carolChain, alice: aliceChain },
+  });
+  const alice = await makeMemberDevice({ sub: "alice", email: "alice@x.com", devId: aliceDev, signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChain });
+  const carol = await makeMemberDevice({ sub: "carol", email: "carol@x.com", devId: carolDev, signerSeed: carolSeed, personalSeed: carolPSeed, st, wsMembers, safeMode: false, personalChain: carolChain });
+  try {
+    const setupA = await alice.ask("vault.setup", {});
+    const setupC = await carol.ask("vault.setup", {});
+    await alice.sync();
+    await carol.sync();
+
+    // Alice creates a shared workspace vault including Carol (whose device id Bob spoofed!) and writes an item.
+    const wsVault = await alice.ask("vault.create", { name: "Shared", scope: "workspace", members: ["alice", "carol"] });
+    const sharedItem = await alice.ask("vault.putItem", {
+      vault: wsVault.id,
+      plain: { kind: "token", name: "SharedTok", fields: { value: "shared_secret_ok" } },
+      listing: { name: "SharedTok", kind: "token", modes: ["env"], hosts: [] },
+    });
+
+    // Carol syncs and decrypts the shared secret despite Bob claiming carolDev before Carol.
+    await carol.sync();
+    assert.equal((await carol.ask("vault.open", { item: sharedItem.id })).plain.fields.value, "shared_secret_ok");
+
+    // Carol also writes and opens her own personal vault secret.
+    const carolItem = await carol.ask("vault.putItem", {
+      vault: setupC.made,
+      plain: { kind: "token", name: "CarolTok", fields: { value: "carol_secret_ok" } },
+      listing: { name: "CarolTok", kind: "token", modes: ["env"], hosts: [] },
+    });
+    assert.equal((await carol.ask("vault.open", { item: carolItem.id })).plain.fields.value, "carol_secret_ok");
+    assert.ok(setupA.made);
+  } finally {
+    alice.core.close();
+    carol.core.close();
+  }
+});
+
+test("R2 (Astra P1-1/P1-4/P1-6): same-cert dual-owner revocation rekeys cleanly, rogue BoxCert never evicts valid cert, and colliding members emit one key per device", async () => {
+  const aliceSeed = fill(131), bobSeed = fill(132), carolSeed = fill(133);
+  const alicePSeed = fill(141), bobPSeed = fill(142), carolPSeed = fill(143), carolP2Seed = fill(144);
+  const aliceDev = "a7".repeat(32), carolDev = "c7".repeat(32), carolDev2 = "c6".repeat(32);
+  const aliceKey = edKey(aliceSeed), bobKey = edKey(bobSeed), carolKey = edKey(carolSeed);
+  const wsMembers = [
+    { sub: "alice", email: "alice@x.com", name: "Alice", role: "owner" },
+    { sub: "bob", email: "bob@x.com", name: "Bob", role: "member" },
+    { sub: "carol", email: "carol@x.com", name: "Carol", role: "member" },
+  ];
+  const aliceChain = makePersonalChain("alice", aliceDev, alicePSeed, aliceKey.id);
+  // Carol has TWO devices on person:carol so she can remove carolDev later while keeping her personal lock alive.
+  const carolP1 = edKey(carolPSeed), carolP2 = edKey(carolP2Seed);
+  const carolChainInitial: Entry[] = [
+    ...makePersonalChain("carol", carolDev, carolPSeed, carolKey.id, 1000),
+  ];
+  const carolHead0 = { seq: 0, hash: entryHash(carolChainInitial[0]!), genesis: entryHash(carolChainInitial[0]!) };
+  const carolAdd2 = lockEntry(next("person:carol", carolHead0, 1002, "device", { key: carolP2.id, id: carolDev2, label: "carol-2", sign_key: edKey(fill(134)).id }), carolP1);
+  carolChainInitial.push(carolAdd2);
+
+  // Malicious Bob copies BOTH Carol's `carolDev` AND Carol's `carolKey.id` onto the SAME device entry on person:bob!
+  // Plus Bob adds a second entry with `carolDev` and `bobKey.id` so Bob can sign a rogue higher-`at` BoxCert for `carolDev`.
+  const bobP1 = edKey(bobPSeed);
+  const bobChain0 = makePersonalChain("bob", carolDev, bobPSeed, carolKey.id, 1001);
+  const bobHead0 = { seq: 0, hash: entryHash(bobChain0[0]!), genesis: entryHash(bobChain0[0]!) };
+  const bobChain: Entry[] = [
+    ...bobChain0,
+    lockEntry(next("person:bob", bobHead0, 1003, "device", { key: edKey(fill(145)).id, id: carolDev, label: "bob-rogue-box", sign_key: bobKey.id }), bobP1),
+  ];
+
+  const chains: Record<string, Entry[]> = { bob: bobChain, carol: [...carolChainInitial], alice: aliceChain };
+  const st = sharedStation({
+    safeMode: false,
+    roles: { alice: "owner", bob: "member", carol: "member" },
+    chains,
+  });
+
+  // P1-4: Untrusted station delivers a newer rogue BoxCert signed by Bob's own key for `carolDev` (`at: 999999`).
+  const rogueBoxCert: BoxCert = sign({
+    v: 1 as const, ws: "ws", device: carolDev, box: boxPublic(fill(77)), at: 999999,
+  }, TAG.box, { id: bobKey.id, signBytes: bobKey.signBytes } as unknown as Signer);
+  st.extraBoxes.push(rogueBoxCert);
+
+  const alice = await makeMemberDevice({ sub: "alice", email: "alice@x.com", devId: aliceDev, signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChain });
+  const carol = await makeMemberDevice({ sub: "carol", email: "carol@x.com", devId: carolDev, signerSeed: carolSeed, personalSeed: carolPSeed, st, wsMembers, safeMode: false, personalChain: carolChainInitial });
+  try {
+    await alice.ask("vault.setup", {});
+    await carol.ask("vault.setup", {});
+    await alice.sync();
+    await carol.sync();
+
+    // P1-4: Carol's valid BoxCert is NOT evicted by Bob's newer rogueBoxCert; Alice seals to Carol and Carol decrypts.
+    const wsVault = await alice.ask("vault.create", { name: "AC-Only", scope: "workspace", members: ["alice", "carol"] });
+    const item = await alice.ask("vault.putItem", {
+      vault: wsVault.id,
+      plain: { kind: "token", name: "DualOwnerTok", fields: { value: "dual_owner_secret" } },
+      listing: { name: "DualOwnerTok", kind: "token", modes: ["env"], hosts: [] },
+    });
+    await carol.sync();
+    assert.equal((await carol.ask("vault.open", { item: item.id })).plain.fields.value, "dual_owner_secret");
+
+    // P1-6: Adding Bob to `wsVault` (where both Bob and Carol match `(carolDev, carolKey.id)`)
+    // MUST NOT emit duplicate keys for `carolDev` ("one key per device").
+    await alice.ask("vault.setMembers", { vault: wsVault.id, members: ["alice", "bob", "carol"] });
+    const teamStored = st.vaults.get(wsVault.id)!;
+    const devCounts = new Map<string, number>();
+    for (const k of teamStored.keys) devCounts.set(k.cert.device, (devCounts.get(k.cert.device) ?? 0) + 1);
+    assert.equal(devCounts.get(carolDev), 1, "colliding members in the same vault must emit at most one key per device");
+
+    // Remove Bob from `wsVault` so only ["alice", "carol"] are members (epoch -> 1).
+    await alice.ask("vault.setMembers", { vault: wsVault.id, members: ["alice", "carol"] });
+    const epochBeforeRevoke = st.vaults.get(wsVault.id)!.epoch;
+    assert.equal(epochBeforeRevoke, 1);
+
+    // P1-1: Carol removes `carolDev` from `person:carol`. Bob is NOT a member of `wsVault` (["alice", "carol"]),
+    // yet Bob's spoofed entry on `person:bob` STILL matches `(carolDev, carolKey.id)`.
+    // Alice's `waitingAs` MUST treat Carol's revoked device cert as GONE (not still valid via non-member Bob)
+    // and rekey `wsVault` to `epochBeforeRevoke + 1` when Alice writes/rekeys!
+    const carolHead1 = { seq: 1, hash: entryHash(carolAdd2), genesis: entryHash(carolChainInitial[0]!) };
+    const carolRemove1 = lockEntry(next("person:carol", carolHead1, 1010, "device.remove", { key: carolP1.id }), carolP2);
+    chains.carol = [...carolChainInitial, carolRemove1];
+    await alice.sync();
+
+    // Verify Alice can still write to `wsVault` (which calls `rekeyGone` via `waitingAs`) and bumps epoch to 2,
+    // dropping `carolDev` cleanly instead of bricking the vault.
+    await alice.ask("vault.putItem", {
+      vault: wsVault.id,
+      plain: { kind: "token", name: "PostRevokeTok", fields: { value: "post_revoke_ok" } },
+      listing: { name: "PostRevokeTok", kind: "token", modes: ["env"], hosts: [] },
+    });
+    const rekeyed = st.vaults.get(wsVault.id)!;
+    assert.equal(rekeyed.epoch, epochBeforeRevoke + 1, "same-cert dual-owner revocation by vault member must trigger rekey");
+    assert.equal(rekeyed.keys.some((k) => k.cert.device === carolDev), false, "revoked carolDev key must be dropped after rekey");
+  } finally {
+    alice.core.close();
+    carol.core.close();
+  }
+});
+
+test("R2 (Astra P1-3): me() strictly matches ownSub and never falls back to another member who copied own sign_key", async () => {
+  const aliceSeed = fill(151), carolSeed = fill(153);
+  const alicePSeed = fill(161), bobPSeed = fill(162), carolPSeed = fill(163);
+  const aliceDev = "a5".repeat(32), bobDev = "b5".repeat(32), carolDev = "c5".repeat(32), carolOtherDev = "c4".repeat(32);
+  const aliceKey = edKey(aliceSeed), carolKey = edKey(carolSeed);
+  const wsMembers = [
+    { sub: "alice", email: "alice@x.com", name: "Alice", role: "owner" },
+    { sub: "bob", email: "bob@x.com", name: "Bob", role: "member" },
+    { sub: "carol", email: "carol@x.com", name: "Carol", role: "member" },
+  ];
+  const aliceChain = makePersonalChain("alice", aliceDev, alicePSeed, aliceKey.id);
+  // Carol's personal lock only lists `carolOtherDev` with a different sign_key (NOT `carolKey.id`!).
+  const carolChain = makePersonalChain("carol", carolOtherDev, carolPSeed, edKey(fill(154)).id);
+  // Malicious Bob copies Carol's local `carolKey.id` onto `person:bob`!
+  const bobChain = makePersonalChain("bob", bobDev, bobPSeed, carolKey.id);
+  const st = sharedStation({
+    safeMode: false,
+    roles: { alice: "owner", bob: "member", carol: "member" },
+    chains: { bob: bobChain, carol: carolChain, alice: aliceChain },
+  });
+  const carol = await makeMemberDevice({ sub: "carol", email: "carol@x.com", devId: carolDev, signerSeed: carolSeed, personalSeed: carolPSeed, st, wsMembers, safeMode: false, personalChain: carolChain });
+  try {
+    await carol.sync();
+    // Because `carolKey.id` is NOT on `person:carol` (only on `person:bob`), `me()` MUST return null
+    // (NOT fall back to Bob's device!). So `vault.create` MUST fail rather than acting as Bob.
+    const err = await carol.askErr("vault.create", { name: "ShouldFail", scope: "personal" });
+    assert.ok(
+      err.code === "vault_not_own" || err.code === "vault_no_device" || err.code === "lock_unconfirmed" || err.code === "vault_refused",
+      `expected device-not-in-lock refusal, got ${err.code}: ${err.message}`,
+    );
+    assert.equal(st.vaults.size, 0, "must not create any vault under Bob's spoofed device entry");
+  } finally {
+    carol.core.close();
+  }
+});
+
+test("R4 (Astra P1-1/P1-2/P1-5/P1-7): colliding members converge without seq oscillation, keep per-sub box clock and extraAsks, and cold-start rekeys revoked dual-owner cert", async () => {
+  const aliceSeed = fill(171), alice2Seed = fill(175), bobSeed = fill(172);
+  const alicePSeed = fill(181), aliceP2Seed = fill(186), bobPSeed = fill(182);
+  const sharedDev = "d1".repeat(32), aliceDev2 = "d2".repeat(32);
+  const aliceKey = edKey(aliceSeed), aliceKey2 = edKey(alice2Seed), bobKey = edKey(bobSeed);
+  const wsMembers = [
+    { sub: "alice", email: "alice@x.com", name: "Alice", role: "owner" },
+    { sub: "bob", email: "bob@x.com", name: "Bob", role: "member" },
+  ];
+  const aliceP1 = edKey(alicePSeed), aliceP2 = edKey(aliceP2Seed);
+  const aliceChain0 = makePersonalChain("alice", sharedDev, alicePSeed, aliceKey.id, 1000);
+  const aliceHead0 = { seq: 0, hash: entryHash(aliceChain0[0]!), genesis: entryHash(aliceChain0[0]!) };
+  const aliceAdd2 = lockEntry(next("person:alice", aliceHead0, 1003, "device", { key: aliceP2.id, id: aliceDev2, label: "alice-2", sign_key: aliceKey2.id }), aliceP1);
+  const aliceChainInitial = [...aliceChain0, aliceAdd2];
+
+  // Bob collides with Alice's `sharedDev` using `bobKey.id`, AND also copies Alice's `(aliceDev2, aliceKey2.id)`!
+  const bobP1 = edKey(bobPSeed);
+  const bobChain0 = makePersonalChain("bob", sharedDev, bobPSeed, bobKey.id, 1001);
+  const bobHead0 = { seq: 0, hash: entryHash(bobChain0[0]!), genesis: entryHash(bobChain0[0]!) };
+  const bobChain: Entry[] = [
+    ...bobChain0,
+    lockEntry(next("person:bob", bobHead0, 1002, "device", { key: edKey(fill(185)).id, id: aliceDev2, label: "bob-copy-alice2", sign_key: aliceKey2.id }), bobP1),
+  ];
+
+  const chains: Record<string, Entry[]> = { bob: bobChain, alice: [...aliceChainInitial] };
+  const roles: Record<string, string> = { alice: "owner", bob: "member" };
+  const st = sharedStation({
+    safeMode: false,
+    roles,
+    chains,
+  });
+
+  // P1-5: Bob pre-publishes a far-future high-`at` BoxCert on `sharedDev` (`2_500_000_000` > FakeHost clock) BEFORE Alice sets up!
+  const bobHighAt = 2_500_000_000;
+  const bobHighCert: BoxCert = sign({
+    v: 1 as const, ws: "ws", device: sharedDev, box: boxPublic(fill(91)), at: bobHighAt,
+  }, TAG.box, { id: bobKey.id, signBytes: bobKey.signBytes } as unknown as Signer);
+  st.boxes.set(`${sharedDev}\0${bobKey.id}`, bobHighCert);
+
+  // Seed a valid BoxCert for Alice's second device `aliceDev2` so Alice's personal vault wraps to BOTH `sharedDev` and `aliceDev2`.
+  const alice2Cert: BoxCert = sign({
+    v: 1 as const, ws: "ws", device: aliceDev2, box: boxPublic(fill(92)), at: 1010,
+  }, TAG.box, { id: aliceKey2.id, signBytes: aliceKey2.signBytes } as unknown as Signer);
+  st.boxes.set(`${aliceDev2}\0${aliceKey2.id}`, alice2Cert);
+
+  const alice = await makeMemberDevice({ sub: "alice", email: "alice@x.com", devId: sharedDev, signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChainInitial });
+  try {
+    const setupA = await alice.ask("vault.setup", {});
+    await alice.sync();
+
+    // P1-5: Alice's published BoxCert timestamp MUST NOT be forced past Bob's colliding `bobHighAt`!
+    const alicePublished = st.boxes.get(`${sharedDev}\0${aliceKey.id}`);
+    assert.ok(alicePublished, "Alice's BoxCert must be stored separately from Bob's colliding cert");
+    assert.ok(alicePublished.at < bobHighAt, `Alice's BoxCert clock (${alicePublished.at}) must not be polluted by Bob's colliding high-at cert (${bobHighAt})`);
+
+    // P1-2: Shared workspace vault including BOTH Alice and Bob (who share `sharedDev` with different valid boxes):
+    // repeated syncs MUST converge without bumping `seq` (zero oscillation).
+    const teamVault = await alice.ask("vault.create", { name: "Converge", scope: "workspace", members: ["alice", "bob"] });
+    await alice.sync();
+    const seqAfterFirst = st.vaults.get(teamVault.id)!.seq;
+    // P1-1 (client `extraAsks`): seed colliding KeyAsks for BOTH Alice and Bob on `(teamVault, sharedDev)` and sync twice.
+    const bobAsk = sign({ v: 1 as const, ws: "ws", vault: teamVault.id, device: sharedDev, box: bobHighCert.box, at: 999_999_998 }, TAG.ask, { id: bobKey.id, signBytes: bobKey.signBytes } as unknown as Signer);
+    const aliceAsk = sign({ v: 1 as const, ws: "ws", vault: teamVault.id, device: sharedDev, box: alicePublished.box, at: 1500 }, TAG.ask, { id: aliceKey.id, signBytes: aliceKey.signBytes } as unknown as Signer);
+    st.asks.set(`${teamVault.id}\0${sharedDev}\0${bobKey.id}`, bobAsk);
+    st.asks.set(`${teamVault.id}\0${sharedDev}\0${aliceKey.id}`, aliceAsk);
+    await alice.sync();
+    await alice.sync();
+    assert.equal(st.vaults.get(teamVault.id)!.seq, seqAfterFirst, "colliding members' differing boxes on sharedDev must NOT cause #missing seq oscillation");
+
+    // R5 P1-5: explicit addDevice on an already-keyed colliding device ID MUST fail with `vault_device_id_conflict`
+    // (never silently return `{ added: 0 }`), and per-member `hidePrompt` MUST keep colliding members independent.
+    const conflictTarget = await alice.askErr("vault.addDevice", { vault: teamVault.id, device: sharedDev, sub: "bob", box: bobHighCert.box });
+    assert.equal(conflictTarget.code, "vault_device_id_conflict", "explicit addDevice targeting Bob on a device ID already occupied by Alice must fail with vault_device_id_conflict");
+    const conflictBare = await alice.askErr("vault.addDevice", { vault: teamVault.id, device: sharedDev });
+    assert.equal(conflictBare.code, "vault_device_id_conflict", "bare addDevice on an occupied colliding device ID must fail with vault_device_id_conflict instead of returning { added: 0 }");
+    // Open `workspaces` view so `vault.prompts` (`vaultAsks`) enumerates `"ws"`.
+    const wsClient = alice.core.connect();
+    subscribe(alice.core, wsClient, 901, { topic: "workspaces" });
+    await alice.host.time.pass(200);
+    const promptsBeforeHide = (await alice.ask("vault.prompts", {})).asks as { vault: string; device: string; sub: string; box: string; at: number }[];
+    const bobPrompt = promptsBeforeHide.find((p) => p.vault === teamVault.id && p.device === sharedDev && p.sub === "bob");
+    assert.ok(bobPrompt, "Bob's colliding prompt must include sub and box identity");
+    assert.equal(bobPrompt!.box, bobHighCert.box);
+    // R6 P1-1: formal output topic contracts (`LockPromptsView` and `VaultsView`) MUST preserve `sub` and `box`
+    // through `conformTy` so mbui prompt buttons and vault device lists receive exact member identity.
+    const conformedPrompts = conformTy("LockPromptsView", { pairing: [], asks: vaultAsks(alice.core.inner) });
+    assert.ok("ok" in conformedPrompts, "LockPromptsView must conform cleanly");
+    const conformedBobAsk = ((conformedPrompts as { ok: { asks: { vault: string; device: string; sub?: string; box?: string }[] } }).ok.asks)
+      .find((a) => a.vault === teamVault.id && a.device === sharedDev && a.sub === "bob");
+    assert.ok(conformedBobAsk, "conformTy(LockPromptsView) MUST preserve sub on colliding VaultKeyAsk");
+    assert.equal(conformedBobAsk!.box, bobHighCert.box, "conformTy(LockPromptsView) MUST preserve box on colliding VaultKeyAsk");
+    const conformedVaults = conformTy("VaultsView", vaultsView(alice.core.inner, "ws"));
+    assert.ok("ok" in conformedVaults, "VaultsView must conform cleanly");
+    const conformedTeam = ((conformedVaults as { ok: { vaults: { id: string; pendingDevices?: { device: string; sub?: string; box?: string }[] }[] } }).ok.vaults)
+      .find((v) => v.id === teamVault.id);
+    const conformedBobPending = conformedTeam?.pendingDevices?.find((d) => d.device === sharedDev && d.sub === "bob");
+    assert.ok(conformedBobPending, "conformTy(VaultsView) MUST preserve sub on colliding pendingDevices row");
+    assert.equal(conformedBobPending!.box, bobHighCert.box, "conformTy(VaultsView) MUST preserve box on colliding pendingDevices row");
+    // Hiding Alice's sub must NOT hide Bob's prompt on the same colliding `(vault, device)`.
+    await alice.ask("vault.hidePrompt", { vault: teamVault.id, device: sharedDev, sub: "alice", at: 999_999_999 });
+    const promptsAfterAliceHide = (await alice.ask("vault.prompts", {})).asks as { vault: string; device: string; sub: string }[];
+    assert.ok(promptsAfterAliceHide.some((p) => p.vault === teamVault.id && p.device === sharedDev && p.sub === "bob"), "hiding Alice's sub must not hide Bob's colliding prompt");
+    await alice.ask("vault.hidePrompt", { vault: teamVault.id, device: sharedDev, sub: "bob", at: bobPrompt!.at });
+    const promptsAfterBobHide = (await alice.ask("vault.prompts", {})).asks as { vault: string; device: string; sub: string }[];
+    assert.equal(promptsAfterBobHide.some((p) => p.vault === teamVault.id && p.device === sharedDev && p.sub === "bob"), false, "hiding Bob's sub hides Bob's prompt");
+    alice.core.disconnect(wsClient);
+
+    // P1-7: Alice's personal vault (`setupA.made`, `members: ["alice"]`) is keyed to BOTH `sharedDev` and `aliceDev2`.
+    const personalId = setupA.made as string;
+    const personalBefore = st.vaults.get(personalId)!;
+    assert.ok(personalBefore.keys.some((k) => k.cert.device === aliceDev2), "precondition: personal vault must hold aliceDev2 key");
+    const epochBefore = personalBefore.epoch;
+    const preRevokeItem = await alice.ask("vault.putItem", {
+      vault: personalId,
+      plain: { kind: "token", name: "PreRevoke", fields: { value: "pre_revoke_val" } },
+      listing: { name: "PreRevoke", kind: "token", modes: ["env"], hosts: [] },
+    });
+
+    // Now Alice's personal lock only lists `sharedDev` (no prefix ever containing `aliceDev2`!), while non-member Bob
+    // STILL holds `(aliceDev2, aliceKey2.id)`. Boot a BRAND-NEW cold-started Alice (zero `vaultTook` and zero prefix
+    // history) — ONLY `signedByCurrent` can recover `personalId`, and it MUST recognize `aliceDev2` is no longer owned
+    // by any vault member (despite `cert_ok_js === null` via non-member Bob), open the item, and rekey cleanly!
+    const aliceChainNoDev2 = makePersonalChain("alice", sharedDev, alicePSeed, aliceKey.id, 2000);
+    chains.alice = aliceChainNoDev2;
+    const aliceCold = await makeMemberDevice({ sub: "alice", email: "alice@x.com", devId: sharedDev, signerSeed: aliceSeed, personalSeed: alicePSeed, st, wsMembers, safeMode: false, personalChain: aliceChainNoDev2 });
+    try {
+      for (const [k, v] of alice.host.secure.entries()) {
+        if (k.startsWith("vault-box")) aliceCold.host.secure.set(k, v);
+      }
+      await aliceCold.sync();
+      assert.equal((await aliceCold.ask("vault.open", { item: preRevokeItem.id })).plain.fields.value, "pre_revoke_val");
+      await aliceCold.ask("vault.putItem", {
+        vault: personalId,
+        plain: { kind: "token", name: "ColdTok", fields: { value: "cold_rekey_ok" } },
+        listing: { name: "ColdTok", kind: "token", modes: ["env"], hosts: [] },
+      });
+      const afterCold = st.vaults.get(personalId)!;
+      assert.equal(afterCold.epoch, epochBefore + 1, "cold-started Alice must rekey revoked dual-owner cert via signedByCurrent member check");
+      assert.equal(afterCold.keys.some((k) => k.cert.device === aliceDev2), false, "revoked aliceDev2 must be removed after cold rekey");
+    } finally {
+      aliceCold.core.close();
+    }
+
+    // R6 P1-2: pairing `handoverForApproved` MUST NOT replace ANOTHER member's (Bob's) slot under the same device ID
+    // with Alice's new device at the same epoch (stations reject cross-member same-epoch replacement via `vault_ok`).
+    chains.alice = [...aliceChainInitial];
+    const bobOwnDev = "88".repeat(32);
+    const bobOwnKey = edKey(fill(93));
+    const bobOwnBox = boxPublic(fill(94));
+    const bobOwnCert = sign(
+      { v: 1 as const, ws: "ws", device: bobOwnDev, box: bobOwnBox, at: 1550 },
+      TAG.box,
+      { id: bobOwnKey.id, signBytes: bobOwnKey.signBytes } as unknown as Signer,
+    );
+    const bobPKey = edKey(bobPSeed);
+    const alicePKey = edKey(alicePSeed);
+    const bobHead1 = { seq: chains.bob.length - 1, hash: entryHash(chains.bob[chains.bob.length - 1]!), genesis: entryHash(chains.bob[0]!) };
+    chains.bob = [
+      ...chains.bob,
+      lockEntry(next("person:bob", bobHead1, 1540, "device", { key: edKey(fill(193)).id, id: bobOwnDev, label: "BobOwn", sign_key: bobOwnKey.id }), bobPKey),
+    ];
+    st.boxes.set(`${bobOwnDev}\0${bobOwnKey.id}`, bobOwnCert);
+    await alice.sync();
+    if (!st.vaults.get(teamVault.id)!.keys.some((k) => k.cert.device === bobOwnDev && k.cert.box === bobOwnBox)) {
+      const addBobOwn = await alice.ask("vault.addDevice", { vault: teamVault.id, device: bobOwnDev, sub: "bob", box: bobOwnBox }) as { added: number };
+      assert.equal(addBobOwn.added, 1, "precondition: Bob's bobOwnDev is keyed in teamVault");
+    }
+    assert.ok(st.vaults.get(teamVault.id)!.keys.some((k) => k.cert.device === bobOwnDev && k.cert.box === bobOwnBox), "precondition: teamVault holds Bob's bobOwnDev slot");
+    const seqBeforeHandover = st.vaults.get(teamVault.id)!.seq;
+    const aliceCollideKey = edKey(fill(95));
+    const aliceHead1 = { seq: chains.alice.length - 1, hash: entryHash(chains.alice[chains.alice.length - 1]!), genesis: entryHash(chains.alice[0]!) };
+    const aliceChainWithCollide = [
+      ...chains.alice,
+      lockEntry(next("person:alice", aliceHead1, 1600, "device", { key: edKey(fill(195)).id, id: bobOwnDev, label: "AliceCollide", sign_key: aliceCollideKey.id }), alicePKey),
+    ];
+    const collideNewCert = sign(
+      { v: 1 as const, ws: "ws", device: bobOwnDev, box: boxPublic(fill(96)), at: 1610 },
+      TAG.box,
+      { id: aliceCollideKey.id, signBytes: aliceCollideKey.signBytes } as unknown as Signer,
+    );
+    const handedCollide = await alice.core.inner.runner.run(handoverForApproved(alice.core.inner, {
+      device: bobOwnDev,
+      signKey: aliceCollideKey.id,
+      subs: ["alice"],
+      workspaces: ["ws"],
+      boxCerts: { ws: collideNewCert },
+      boxPriv: alice.host.secure.get(BOX_KEY)?.value ?? null,
+      chains: { alice: aliceChainWithCollide },
+    }));
+    assert.equal(handedCollide.some((h) => h.vault?.id === teamVault.id), false, "handover MUST skip vault when replacing another member's colliding device slot at same epoch violates vault_ok");
+    assert.equal(
+      (alice.core.inner.data.record("vault", "ws") as { vaults: Record<string, Vault> }).vaults[teamVault.id]?.seq,
+      seqBeforeHandover,
+      "skipped handover MUST leave local held vault seq unchanged",
+    );
+
+    // R5 P1-4: when primary holder (Bob) leaves workspace and colliding member's second device (`aliceDev2`) rotates
+    // its box, `mergeBox` must evict Alice's older entry from `extraBoxes[aliceDev2]` when promoting Alice's newer
+    // cert to primary `boxes[aliceDev2]`, so `#missing` / `#give` is NOT blocked by the stale `extraBoxes` entry!
+    await alice.ask("vault.removeMember", { vault: teamVault.id, sub: "bob" });
+    wsMembers.splice(wsMembers.findIndex((m) => m.sub === "bob"), 1);
+    delete chains.bob;
+    delete roles.bob;
+    const heldBeforeProm = structuredClone(alice.core.inner.data.record("vault", "ws")) as {
+      boxes: Record<string, BoxCert>;
+      extraBoxes?: Record<string, Record<string, BoxCert>>;
+      memberChains?: Record<string, Entry[]>;
+      memberRoles?: Record<string, string>;
+    };
+    if (heldBeforeProm.memberChains) delete heldBeforeProm.memberChains.bob;
+    if (heldBeforeProm.memberRoles) delete heldBeforeProm.memberRoles.bob;
+    // Place Bob's now-revoked cert in primary `boxes[aliceDev2]` and Alice's old `alice2Cert` in `extraBoxes[aliceDev2]`
+    // (the exact state Astra R4 P1-4 identified right before a colliding member leaves).
+    heldBeforeProm.boxes[aliceDev2] = { ...bobHighCert, device: aliceDev2 };
+    (heldBeforeProm.extraBoxes ??= {})[aliceDev2] = { [aliceKey2.id]: alice2Cert };
+    alice.core.inner.data.put("vault", "ws", heldBeforeProm);
+
+    const alice2RotatedBox = boxPublic(fill(77));
+    const alice2RotatedCert = sign(
+      { v: 1 as const, ws: "ws", device: aliceDev2, box: alice2RotatedBox, at: alice2Cert.at + 100 },
+      TAG.box,
+      { id: aliceKey2.id, signBytes: aliceKey2.signBytes } as unknown as Signer,
+    );
+    st.boxes.delete(`${sharedDev}\0${bobKey.id}`);
+    st.boxes.set(`${aliceDev2}\0${aliceKey2.id}`, alice2RotatedCert);
+    await alice.sync();
+    // Promotion invariant: `alice2RotatedCert` promoted to primary `boxes[aliceDev2]` AND stale `extraBoxes` entry evicted!
+    const heldAfterProm = alice.core.inner.data.record("vault", "ws") as { boxes: Record<string, BoxCert>; extraBoxes?: Record<string, Record<string, BoxCert>> };
+    assert.equal(heldAfterProm.boxes[aliceDev2]?.box, alice2RotatedBox, "Alice's rotated cert must promote into primary boxes[aliceDev2]");
+    assert.equal(heldAfterProm.extraBoxes?.[aliceDev2]?.[aliceKey2.id], undefined, "stale extraBoxes entry for Alice's sig.key must be evicted on promotion");
+    // And `teamVault` (which held `alice2Cert.box` from creation) must now advance cleanly to `alice2RotatedBox`!
+    const keyAfterProm = st.vaults.get(teamVault.id)!.keys.find((k) => k.cert.device === aliceDev2)?.cert.box;
+    if (keyAfterProm !== alice2RotatedBox) {
+      const resRot = await alice.ask("vault.addDevice", { vault: teamVault.id, device: aliceDev2, sub: "alice", box: alice2RotatedBox }) as { added: number };
+      assert.equal(resRot.added, 1, "rotated box after primary member removal must not be blocked by stale extraBoxes");
+    }
+    assert.equal(
+      st.vaults.get(teamVault.id)!.keys.find((k) => k.cert.device === aliceDev2)?.cert.box,
+      alice2RotatedBox,
+      "teamVault key on aliceDev2 must advance to alice2RotatedBox",
+    );
+
+    // R8 P2-1: `pairBoxCerts` MUST share the monotonic watermark allocator (including legacy pre-sub-scoped
+    // `vault-box-at-<hex(ws)>-<hex(device)>` migration floor) even under a 3,600s clock rollback.
+    const pairDev = "99".repeat(32);
+    const pairKey = edKey(fill(99));
+    const pairSigner = { id: pairKey.id, signBytes: pairKey.signBytes } as unknown as Signer;
+    const legacyAt = Math.floor(alice.host.time.now() / 1000) + 3600;
+    alice.host.storage.set(`vault-box-at-${hex(utf8("ws"))}-${hex(utf8(pairDev))}`, utf8(String(legacyAt)));
+    const paired1 = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, pairDev, pairSigner, ["alice"], ["ws"]));
+    assert.equal(paired1.certs.ws!.at, legacyAt + 1, "pairBoxCerts must respect legacy pre-sub-scoped watermark under clock rollback");
+    const paired2 = await alice.core.inner.runner.run(pairBoxCerts(alice.core.inner, pairDev, pairSigner, ["alice"], ["ws"]));
+    assert.equal(paired2.certs.ws!.at, legacyAt + 2, "subsequent pairBoxCerts must advance monotonically via shared in-memory watermark");
+
+    // R8 P1-1: moved-workspace `inForce.extraDevices` stores flat `LockDevice` rows (`{ id, sub, label, ... }`).
+    // Verify `deviceLabelOf` resolves Bob's label without throwing TypeError in BOTH `VaultsView` and `LockPromptsView`!
+    const movedDev = sharedDev;
+    const movedBobKey = edKey(fill(101));
+    const movedBobBox = boxPublic(fill(102));
+    const movedBobPKey = edKey(bobPSeed);
+    const movedBobChain = [
+      lockEntry(next("person:bob", null, 1100, "genesis", { sub: "bob", device: { key: movedBobPKey.id, id: movedDev, label: "Bob Moved Laptop", sign_key: movedBobKey.id } }), movedBobPKey),
+    ];
+    const carolKey = edKey(fill(104));
+    const carolPKey = edKey(fill(105));
+    const carolDev = "cc".repeat(32);
+    const carolGenEntry = lockEntry(next("person:carol", null, 1000, "genesis", { sub: "carol", device: { key: carolPKey.id, id: carolDev, label: "Carol Root", sign_key: carolKey.id } }), carolPKey);
+    const carolGenesis = entryHash(carolGenEntry);
+    const aliceGenesis = entryHash(alice.core.inner.adb.personal().pinnedOf("alice")[0]!);
+    const bobGenesis = entryHash(movedBobChain[0]!);
+    const carolChain: Entry[] = [carolGenEntry];
+    const carolBodies: Record<string, unknown>[] = [];
+    let prevStmt: string | null = null;
+    for (const [idx, baseBody] of [
+      { ws: "ws", kind: "open", origins: ["https://app.still.fail"], rp_id: "app.still.fail", cloud_keys: { keys: [] }, email: "carol@x.com" },
+      { ws: "ws", kind: "member", sub: "alice", email: "alice@x.com", role: "owner", lock: aliceGenesis },
+      { ws: "ws", kind: "member", sub: "bob", email: "bob@x.com", role: "member", lock: bobGenesis },
+    ].entries()) {
+      const b: Record<string, unknown> = { ...baseBody, prev: prevStmt, salt: (idx + 1).toString(16).padStart(32, "0") };
+      const h: string | null = bodyHash(b);
+      assert.ok(h, "precondition: statement body hash must compute");
+      carolBodies.push(b);
+      carolChain.push(lockEntry(
+        next("person:carol", { seq: carolChain.length - 1, hash: entryHash(carolChain[carolChain.length - 1]!), genesis: carolGenesis }, 1010 + idx, "ws", { t: wsTag("ws", carolGenesis), h }),
+        carolPKey,
+      ));
+      prevStmt = h;
+    }
+    chains.bob = movedBobChain;
+    roles.bob = "member";
+    wsMembers.push({ sub: "bob", email: "bob@x.com", name: "Bob", role: "member" });
+    const movedBobCert = sign(
+      { v: 1 as const, ws: "ws", device: movedDev, box: movedBobBox, at: 1800 },
+      TAG.box,
+      { id: movedBobKey.id, signBytes: movedBobKey.signBytes } as unknown as Signer,
+    );
+    const movedBobAsk = sign(
+      { v: 1 as const, ws: "ws", vault: teamVault.id, device: movedDev, box: movedBobBox, at: 999_999_999 },
+      TAG.ask,
+      { id: movedBobKey.id, signBytes: movedBobKey.signBytes } as unknown as Signer,
+    );
+    st.boxes.set(`${movedDev}\0${movedBobKey.id}`, movedBobCert);
+    st.asks.set(`${teamVault.id}\0${movedDev}\0${movedBobKey.id}`, movedBobAsk);
+    await alice.sync();
+    // Add Bob back to `teamVault` so Bob's `movedDev` appears in `pendingDevices` and `LockPromptsView`.
+    await alice.ask("vault.addMember", { vault: teamVault.id, sub: "bob" });
+    const origLockRec = structuredClone(alice.core.inner.data.record("lock", "ws"));
+    const origLockLogs = structuredClone(alice.core.inner.data.record("lockLogs", "ws"));
+    const origLockBodies = structuredClone(alice.core.inner.data.record("lockBodies", "ws"));
+    const wsClient2 = alice.core.connect();
+    try {
+      subscribe(alice.core, wsClient2, 902, { topic: "workspaces" });
+      await alice.host.time.pass(200);
+      const movedRootEntry = lockEntry(next("ws", null, 1000, "genesis", {
+        owner: "carol", origins: ["https://app.still.fail"], rp_id: "app.still.fail", cloud_keys: { keys: [] },
+        members: [{ sub: "carol", email: "carol@x.com", role: "owner" }],
+        devices: [{ id: carolDev, sub: "carol", kind: "app", label: "Carol Root", sign_key: carolKey.id }],
+        passkeys: [], stations: [], gateways: [],
+      }), carolKey);
+      const movedEntry = lockEntry(next("ws", { seq: 0, hash: entryHash(movedRootEntry), genesis: entryHash(movedRootEntry) }, 1050, "moved", { root: carolGenesis }), carolKey);
+      alice.core.inner.data.put("lock", "ws", { entries: [movedRootEntry, movedEntry], head: entryHash(movedEntry), genesis: entryHash(movedRootEntry), seq: 1 });
+      alice.core.inner.data.put("lockLogs", "ws", { logs: [{ genesis: carolGenesis, entries: carolChain }, { genesis: bobGenesis, entries: movedBobChain }] });
+      alice.core.inner.data.put("lockBodies", "ws", { bodies: carolBodies });
+      const foldedMoved = stateOf(alice.core.inner, "ws");
+      assert.ok(
+        foldedMoved.extraDevices?.some((d) => d.id === movedDev && d.sub === "bob"),
+        `precondition: moved stateOf must carry Bob in flat extraDevices (got devices=${foldedMoved.devices.size}, extra=${foldedMoved.extraDevices?.length ?? 0})`,
+      );
+      const vView = vaultsView(alice.core.inner, "ws") as { vaults: { id: string; pendingDevices?: { device: string; sub?: string; deviceText: string }[] }[] };
+      const teamRow = vView.vaults.find((v) => v.id === teamVault.id);
+      const bobMovedPending = teamRow?.pendingDevices?.find((d) => d.device === movedDev && d.sub === "bob");
+      assert.ok(bobMovedPending, "VaultsView must render Bob's moved-workspace colliding pendingDevices row without throwing");
+      assert.ok(bobMovedPending!.deviceText.includes("Bob Moved Laptop"), `expected Bob's moved label, got: ${bobMovedPending!.deviceText}`);
+      const movedPrompts = vaultAsks(alice.core.inner) as { vault: string; device: string; sub?: string; deviceText: string }[];
+      const bobMovedPrompt = movedPrompts.find((p) => p.vault === teamVault.id && p.device === movedDev && p.sub === "bob");
+      assert.ok(bobMovedPrompt, "LockPromptsView must render Bob's moved-workspace colliding ask without throwing");
+      assert.ok(bobMovedPrompt!.deviceText.includes("Bob Moved Laptop"), `expected Bob's moved prompt label, got: ${bobMovedPrompt!.deviceText}`);
+    } finally {
+      alice.core.disconnect(wsClient2);
+      alice.core.inner.data.put("lock", "ws", origLockRec);
+      alice.core.inner.data.put("lockLogs", "ws", origLockLogs);
+      alice.core.inner.data.put("lockBodies", "ws", origLockBodies);
+    }
+  } finally {
+    alice.core.close();
   }
 });

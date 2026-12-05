@@ -1,0 +1,806 @@
+// A roster change of a locked workspace signed into its lock by this device, 1:1 with
+// `client/core-ts/src/core/execute.ts` (`op`, cloud target: `rosterOf`, `hooks.roster` before the cloud's write,
+// `hooks.added` and `hooks.enrolled` after it) and `client/core-ts/src/views/lock.ts` `roster`, `added`, `enrolled`:
+// a member taken out (`member.remove`), a member's role (`member`), a station taken out (`station.remove`) signed and
+// committed (the cloud's CAS first, then the stations, `lock_append_k`) before the cloud is asked to change the roster;
+// people added signed in as the cloud's answer names them; an enrollment's commands given the lock's head to pin.
+// An owner or admin signs on the checked workspace chain, or on their personal lock after handover.
+
+import "base_codec"
+import "effect"
+import "form"
+import "i18n"
+import "lock"
+import "protocol"
+
+/// What a write to the cloud changes of a workspace's roster, as its lock has one (`Roster`).
+enum RosterAct {
+  StationOut(String)
+  MemberOut(String)
+  MemberRole(String, String)
+}
+
+/// `rosterOf`: the workspace and what changes of its roster, None for any other write.
+fn roster_act_of(method : String, path : String, body : Option[base_codec::Json]) -> Option[(String, RosterAct)] {
+  let p = cloud_path_parts(path)
+  if p.length() != 5 || p[0] != "v1" || p[1] != "workspaces" {
+    return None
+  }
+  let ws = decode_segment(p[2])
+  let id = decode_segment(p[4])
+  match p[3] {
+    // (one added who has not signed in yet is held in the lock under their email: `pendingOf`)
+    "added" => if method == "DELETE" { Some((ws, RosterAct::MemberOut("pending:" + ascii_lower_trim(id)))) } else { None }
+    "members" =>
+    if method == "DELETE" {
+      Some((ws, RosterAct::MemberOut(id)))
+    } else if method == "PATCH" {
+      match body {
+        Some(b) => match base_codec::json_get(b, "role") {
+          Some(base_codec::Json::Str(r)) => Some((ws, RosterAct::MemberRole(id, r)))
+          _ => None
+        }
+        None => None
+      }
+    } else {
+      None
+    }
+    "stations" => if method == "DELETE" { Some((ws, RosterAct::StationOut(id))) } else { None }
+    _ => None
+  }
+}
+
+fn ascii_lower_trim(s : String) -> String {
+  let t = s.trim()
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    let u = t.code_unit_at(i)
+    sb.write_string(if u >= 65 && u <= 90 { "abcdefghijklmnopqrstuvwxyz".slice(u - 65, u - 64) } else { t.slice(i, i + 1) })
+  }
+  sb.to_string()
+}
+
+/// This device's role in the lock `st` makes, as it signs there with its own key for `sub` (`signerRole`): None where
+/// it signs nothing (no key, a web page, another person's key, or one put in under their name by someone else).
+fn ClientCore::signer_role_in(self : ClientCore, st : lock::LockState, sub : String) -> Option[String] {
+  let key = match self.device_sign_key {
+    Some(k) => k
+    None => return None
+  }
+  if self.device_kind != "app" || self.lock_writes.sign.is_none() {
+    return None
+  }
+  match lock::signer(st, key, Some(self.rt.now().to_double() / 1000.0)) {
+    Some(by) => if by.sub == sub && by.own { Some(by.role) } else { None }
+    None => None
+  }
+}
+
+/// The lock `ws` is changed in by `sub` (`managed`): its state and this device's role there, an owner's or an admin's;
+/// else why the change is refused, the cloud not asked (another account, a view or lock not read, moved, not signed
+/// here).
+fn ClientCore::roster_managed(self : ClientCore, sub : String, ws : String) -> Result[(lock::LockState, String), protocol::CoreError] {
+  let not_signer = protocol::CoreError::{ code: "lock_not_signer", message: i18n::tr(self.lang, "core-misc.lock.notSigner") }
+  if ws.length() == 0 || sub != self.membership.effective_sub() || !self.can_read_workspace(ws) || self.membership.role_of(ws).is_none() {
+    return Err(not_signer)
+  }
+  match self.lock_workspace_view(ws) {
+    Some(v) => match base_codec::json_get(v, "members") {
+      Some(base_codec::Json::Arr(_)) => ()
+      _ => return Err(not_signer)
+    }
+    None => return Err(not_signer)
+  }
+  let st = match self.held_lock_state(ws) {
+    Some(s) => s
+    None => return Err(not_signer)
+  }
+  if st.moved.is_some() {
+    let (force, _) = match self.moved_force(ws) {
+      Some(found) => found
+      None => return Err(lock_moved_err())
+    }
+    if force.on == "off" {
+      if self.lock_reopened(ws) {
+        return Err(self.moved_not_trusted_err())
+      }
+      return Ok((st, self.membership.role_of(ws).unwrap_or("")))
+    }
+    let role = match force.state.members.get(sub) { Some(m) => m.role; None => "" }
+    let begins = self.personal_begins_here(ws)
+    if force.on != "on" || (role != "owner" && role != "admin") || !(begins || self.moved_says_here()) {
+      return Err(lock_moved_err())
+    }
+    let bound = force.state.persons.get(sub).is_some() && force.state.persons.get(sub) == self.personal_root()
+    if !bound && !begins && self.moved_bind_needed(ws, sub).is_none() {
+      return Err(not_signer)
+    }
+    match moved_device_for(force.state, sub, self.device_id) {
+      Some(d) if d.sub == sub && d.kind == "app" && d.sign_key.is_some() => return Ok((force.state, role))
+      _ => return Err(not_signer)
+    }
+  }
+  match self.signer_role_in(st, sub) {
+    Some(r) => if r == "owner" || r == "admin" { Ok((st, r)) } else { Err(not_signer) }
+    None => Err(not_signer)
+  }
+}
+
+/// A cloud operation changing a locked workspace's roster (`execute.ts` `op` with `hooks.roster`, `added`, `enrolled`),
+/// as account `sub` through `exec`: the lock's entry signed and committed first; the cloud's write after it (the call's
+/// failure where the lock's fails, the cloud not asked then); people added and an enrollment's commands after the
+/// cloud's answer. Answers later.
+fn ClientCore::call_cloud_op_signed(
+  self : ClientCore,
+  id : Int64,
+  req : OpRequest,
+  sub : String,
+  ws : String,
+  exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit,
+) -> Option[protocol::CoreEvent] {
+  // (where the chain moved: said as statements in this person's own log, `rosterMoved`, before the cloud's write)
+  match self.held_lock_state(ws) {
+    Some(s) => if s.moved.is_some() && sub == self.membership.effective_sub() && self.can_read_workspace(ws) {
+      return self.call_cloud_op_moved(id, req, ws, exec)
+    }
+    None => ()
+  }
+  let (st, role) = match self.roster_managed(sub, ws) {
+    Ok(x) => x
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let fence = self.lock_fence(ws, sub)
+  // (every answer taken only under what it was asked under: an account, its access or the workspace's authorization
+  // changed meanwhile answers that, never what came for before)
+  let reply = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    if self.account_epoch != fence.epoch {
+      self.reply_later(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
+      return
+    }
+    match r {
+      Ok(v) =>
+      match self.fence_broken(fence) {
+        Some(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+        None => self.reply_later(protocol::CoreEvent::Ok(id, v, None))
+      }
+      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+    }
+  }
+  let p = cloud_path_parts(req.path)
+  let adding = req.method == "POST" && p.length() == 4 && p[3] == "members"
+  let enrolling = req.method == "POST" && p.length() == 4 && (p[3] == "enrollments" || p[3] == "provision-keys")
+  // The cloud's write, CLOUD_WRITE_MS at most; then those added signed in, an enrollment's commands given the head.
+  let write = fn() -> Unit {
+    match self.fence_broken(fence) {
+      Some(e) => {
+        reply(Err(e))
+        return
+      }
+      None => ()
+    }
+    self.cloud_op_bounded_k(fence, req, exec, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      match self.fence_broken(fence) {
+        Some(e) => {
+          reply(Err(e))
+          return
+        }
+        None => ()
+      }
+      match r {
+        Err(e) => reply(Err(e))
+        Ok(answer) =>
+        if adding {
+          let r0 = match req.body {
+            Some(b) => match base_codec::json_get(b, "role") {
+              Some(base_codec::Json::Str(x)) => x
+              _ => "member"
+            }
+            None => "member"
+          }
+          self.roster_added_k(fence, role, r0, requested_emails(req.body), answer, fn(r2 : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+            match r2 {
+              Err(e) => reply(Err(e))
+              Ok(pending) => reply(Ok(with_pending(answer, pending)))
+            }
+          })
+        } else if enrolling {
+          reply(Ok(self.enrolled_with_head(ws, answer)))
+        } else {
+          reply(Ok(answer))
+        }
+      }
+    })
+  }
+  let act = match roster_act_of(req.method, req.path, req.body) {
+    Some((_, a)) => Some(a)
+    None => None
+  }
+  // (what the lock is to say, worked out of the lock held: nothing where it says so already, or does not have them)
+  let signed : Option[(String, form::Json)] = match act {
+    None => None
+    Some(RosterAct::StationOut(key)) => if st.stations.get(key).is_some() { Some(("station.remove", form::Json::Obj([("key", form::Json::Str(key))]))) } else { None }
+    Some(RosterAct::MemberOut(m)) =>
+    if st.members.get(m).is_none() {
+      None
+    } else if m.starts_with("pending:") {
+      // (held under their email, not signed in yet: no device of theirs, no vault key to take back)
+      Some(("member.remove", form::Json::Obj([("sub", form::Json::Str(m))])))
+    } else {
+      // (a member on the lock may hold the vaults' keys: their vaults read first, while they are still in, and keyed
+      // anew without them as part of what the person asked, `levelVaults`, `tookOut`)
+      Some(("member.remove", form::Json::Obj([("sub", form::Json::Str(m))])))
+    }
+    Some(RosterAct::MemberRole(m, r)) => {
+      let had = st.members.get(m)
+      match had {
+        Some(x) => if x.role == r { None } else { Some(("member", member_body(m, x.email, r))) }
+        None => match self.view_member_email(ws, m) {
+          Some(email) => Some(("member", member_body(m, email, r)))
+          None => None
+        }
+      }
+    }
+  }
+  match signed {
+    None => write()
+    Some((kind, body)) => {
+      let append = fn() -> Unit {
+        self.lock_append_k(fence, kind, fn(_s : lock::LockState) -> Result[form::Json, protocol::CoreError] { Ok(body) }, [], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+          match r {
+            Err(e) => reply(Err(e))
+            Ok(_) => write()
+          }
+        })
+      }
+      match form::json_field(Some(body), "sub") {
+        Some(form::Json::Str(m)) => if kind == "member.remove" && !m.starts_with("pending:") {
+          self.vault_level_k(ws, None, fn() -> Bool { self.fence_broken(fence).is_none() }, fn() -> Unit {
+            // (the account or the workspace's access gone while the vaults were read: nothing taken out, nothing signed)
+            match self.fence_broken(fence) {
+              Some(e) => {
+                reply(Err(e))
+                return
+              }
+              None => ()
+            }
+            self.vault_took_out(ws, ("", m))
+            append()
+          })
+        } else {
+          append()
+        }
+        _ => append()
+      }
+    }
+  }
+  None
+}
+
+/// A cloud operation of a moved workspace's roster (`execute.ts` `op` with `hooks.roster` as `rosterMoved`, `added`'s
+/// moved branch): what the lock is to say said first in this person's own log, the cloud's write after it (the call's
+/// failure where saying fails, the cloud not asked then); people added noted for their admission here.
+fn ClientCore::call_cloud_op_moved(
+  self : ClientCore,
+  id : Int64,
+  req : OpRequest,
+  ws : String,
+  exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit,
+) -> Option[protocol::CoreEvent] {
+  let sub = self.membership.effective_sub()
+  // (what it is asked under from the start to its answer, never made anew on the way: the account, the workspace
+  // theirs still, the moved root held still)
+  let mf = match self.held_genesis_of(ws) {
+    Some(g) => self.moved_read_fence(ws, g)
+    None => return Some(protocol::CoreEvent::Err(id, lock_moved_err()))
+  }
+  let fence = self.lock_fence(ws, sub)
+  let off = self.lock_off_statement(ws)
+  let stands = fn() -> Bool {
+    self.moved_read_stands(mf) && !self.lock_reopened(ws) && (off.is_none() || self.lock_off_statement(ws) == off)
+  }
+  let reply = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    if self.account_epoch != mf.epoch {
+      self.reply_later(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
+      return
+    }
+    if !stands() {
+      self.reply_later(protocol::CoreEvent::Err(id, self.gate_err()))
+      return
+    }
+    match r {
+      Ok(v) => self.reply_later(protocol::CoreEvent::Ok(id, v, None))
+      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+    }
+  }
+  let p = cloud_path_parts(req.path)
+  let adding = req.method == "POST" && p.length() == 4 && p[3] == "members"
+  let write = fn() -> Unit {
+    if !stands() {
+      reply(Err(self.gate_err()))
+      return
+    }
+    self.cloud_op_bounded_k(fence, req, exec, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      if !stands() {
+        reply(Err(self.gate_err()))
+        return
+      }
+      match r {
+        Ok(answer) => {
+          if adding {
+            let role = match req.body {
+              Some(b) => match base_codec::json_get(b, "role") {
+                Some(base_codec::Json::Str(x)) => x
+                _ => "member"
+              }
+              None => "member"
+            }
+            self.added_moved(ws, role, answer)
+          }
+          reply(Ok(answer))
+        }
+        Err(e) => reply(Err(e))
+      }
+    }, stands=Some(stands))
+  }
+  match roster_act_of(req.method, req.path, req.body) {
+    Some((_, act)) =>
+    self.roster_moved_k(ws, act, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      if !stands() {
+        reply(Err(self.gate_err()))
+        return
+      }
+      match r {
+        Ok(_) => write()
+        Err(e) => reply(Err(e))
+      }
+    })
+    None => write()
+  }
+  None
+}
+
+/// The emails a `workspace.addMembers` asked for (its body's `emails`), lower case and trimmed.
+fn requested_emails(body : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match body {
+    Some(b) => {
+      let xs = json_arr_of(b, "emails")
+      for i in 0..<xs.length() {
+        match xs[i] {
+          base_codec::Json::Str(e) => out.push(ascii_lower_trim(e))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn member_body(sub : String, email : String, role : String) -> form::Json {
+  form::Json::Obj([("sub", form::Json::Str(sub)), ("email", form::Json::Str(email)), ("role", form::Json::Str(role))])
+}
+
+/// `answer` with what is pending of the lock's beside it (`withPending`); as it is where nothing is.
+fn with_pending(answer : base_codec::Json, pending : base_codec::Json) -> base_codec::Json {
+  match base_codec::json_get(pending, "pending") {
+    Some(row) => match answer {
+      base_codec::Json::Obj(fs) => {
+        let out : Array[(String, base_codec::Json)] = []
+        for i in 0..<fs.length() {
+          if fs[i].0 != "pending" {
+            out.push(fs[i])
+          }
+        }
+        out.push(("pending", row))
+        base_codec::json_obj(out)
+      }
+      _ => base_codec::json_obj([("pending", row)])
+    }
+    None => answer
+  }
+}
+
+/// A member's email as the workspace's view lists them, None where it does not.
+fn ClientCore::view_member_email(self : ClientCore, ws : String, sub : String) -> Option[String] {
+  match self.lock_workspace_view(ws) {
+    Some(v) => {
+      let ms = json_arr_of(v, "members")
+      for i in 0..<ms.length() {
+        if j_str(ms[i], "sub") == sub {
+          return match base_codec::json_get(ms[i], "email") {
+            Some(base_codec::Json::Str(e)) => Some(e)
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+/// One cloud operation through `exec`, CLOUD_WRITE_MS at most (`execute.ts`'s bound for roster writes): past it, the
+/// cloud said nothing (`cloudSilent`). Nothing is sent past that deadline or once `fence` stands no more (`may_send`).
+fn ClientCore::cloud_op_bounded_k(
+  self : ClientCore,
+  fence : LockFence,
+  req : OpRequest,
+  exec : (String, String, String, Option[base_codec::Json], Bool, () -> Bool, (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+  stands : Option[() -> Bool] = None,
+) -> Unit {
+  let answered = [false]
+  let once = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    if answered[0] {
+      return
+    }
+    answered[0] = true
+    k(r)
+  }
+  let silent = self.cloud_silent()
+  let deadline = self.rt.fork_quiet_named("cloud-roster-deadline", fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: a deadline on what a call waits for (`execute.ts` `CLOUD_WRITE_MS`)
+    effect::sleep_k(CLOUD_WRITE_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => once(Err(silent))
+        _ => ()
+      }
+      dk(effect::Exit::Succeeded(()))
+    })
+  })
+  // (by the clock too: a request ready to go as its deadline came is past it, whichever ran first; and none goes once
+  // what it was asked under changed, a token refreshed meanwhile or a `401` asked again)
+  let until : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+  // (`stands`: what a moved workspace's write was asked under, in place of the fence's `authGen`, which its own
+  // statement moved)
+  let may = fn() -> Bool {
+    !answered[0] && self.rt.now() < until && (match stands { Some(st) => st(); None => self.fence_broken(fence).is_none() })
+  }
+  exec(fence.sub, req.method, req.path, req.body, true, may, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    deadline.interrupt()
+    once(r)
+  })
+}
+
+/// Whom an invitation puts in the lock: an account the cloud's view names by its sub and email, or one who has not
+/// signed in yet, held under `pending:` their email, made here alone of an email this device asked to add.
+enum AddedTarget {
+  Account(String, String)
+  Pending(String)
+}
+
+fn added_sub(t : AddedTarget) -> String {
+  match t {
+    AddedTarget::Account(sub, _) => sub
+    AddedTarget::Pending(email) => "pending:" + email
+  }
+}
+
+/// The email `t` stands for, lower case (an account's as asked, one held under their email's own).
+fn added_norm_email(t : AddedTarget) -> String {
+  match t {
+    AddedTarget::Account(_, email) => email
+    AddedTarget::Pending(email) => email
+  }
+}
+
+fn added_email(t : AddedTarget) -> String {
+  match t {
+    AddedTarget::Account(_, email) => email
+    AddedTarget::Pending(_) => ""
+  }
+}
+
+/// Whether `t` may be signed into the lock `st` (`Ok(true)`), is in it already as the same person under the same email
+/// (`Ok(false)`: left as it is, its role being `workspace.setRole`'s), or names someone the lock has otherwise
+/// (`Err`): an account's sub the lock has under another email, its email the lock gives another (held under their
+/// email included), one held under an email the lock gives an account. The one check before anything is signed and
+/// in the turn as each is signed, again as one lost its place.
+fn check_added_binding(st : lock::LockState, t : AddedTarget, lang : String) -> Result[Bool, protocol::CoreError] {
+  let refused = Err(lock_err("forbidden", i18n::tr(lang, "core-misc.lock.notAllowed")))
+  let sub = added_sub(t)
+  let email = match t {
+    AddedTarget::Account(_, e) => ascii_lower_trim(e)
+    AddedTarget::Pending(e) => e
+  }
+  match t {
+    AddedTarget::Account(s, _) => if s.starts_with("pending:") || s.length() == 0 || email.length() == 0 {
+      return refused
+    }
+    AddedTarget::Pending(e) => if e.length() == 0 {
+      return refused
+    }
+  }
+  let ms = st.members.values()
+  for i in 0..<ms.length() {
+    let m = ms[i]
+    if m.sub == sub {
+      continue
+    }
+    if ascii_lower_trim(m.email) == email || m.sub == "pending:" + email {
+      return refused
+    }
+  }
+  match st.members.get(sub) {
+    None => Ok(true)
+    Some(m) =>
+    match t {
+      AddedTarget::Account(_, _) => if ascii_lower_trim(m.email) == email { Ok(false) } else { refused }
+      AddedTarget::Pending(_) => Ok(false)
+    }
+  }
+}
+
+/// People added to a locked workspace (`added`): in its lock as well, with the role given (an owner's only by an
+/// owner), by this device's signature: one with an account under their sub as the answer's view names them, one who
+/// has not signed in yet under `pending:` their email (not for a member: their first device approved makes them one).
+/// Only the emails this device asked to add (`asked`) are taken of the cloud's answer; the whole is refused where the
+/// view gives one email to more than one person, gives one a `pending:` sub, or any of them names someone the lock has
+/// otherwise (`check_added_binding`, asked again of the lock as each is signed). Each signed in turn; the first pending
+/// one's row (`{pending}`), else null. A failure is the call's.
+fn ClientCore::roster_added_k(
+  self : ClientCore,
+  fence : LockFence,
+  my_role : String,
+  role : String,
+  asked : Array[String],
+  answer : base_codec::Json,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+) -> Unit {
+  if role == "owner" && my_role != "owner" {
+    k(Ok(base_codec::json_null()))
+    return
+  }
+  let refused = lock_err("forbidden", i18n::tr(self.lang, "core-misc.lock.notAllowed"))
+  let members = match base_codec::json_get(answer, "view") {
+    Some(v) => json_arr_of(v, "members")
+    None => []
+  }
+  // (only the people this device asked to add: the cloud naming anyone else signs nothing for them)
+  let emails = fn(key : String) -> Array[String] {
+    let out : Array[String] = []
+    let xs = json_arr_of(answer, key)
+    for i in 0..<xs.length() {
+      match xs[i] {
+        base_codec::Json::Str(e) => {
+          let x = ascii_lower_trim(e)
+          if asked.contains(x) && !out.contains(x) {
+            out.push(x)
+          }
+        }
+        _ => ()
+      }
+    }
+    out
+  }
+  let accounts : Array[String] = []
+  let joined = emails("joined")
+  let already = emails("already")
+  for i in 0..<joined.length() {
+    accounts.push(joined[i])
+  }
+  for i in 0..<already.length() {
+    if !accounts.contains(already[i]) {
+      accounts.push(already[i])
+    }
+  }
+  let targets : Array[AddedTarget] = []
+  for i in 0..<accounts.length() {
+    let email = accounts[i]
+    let subs : Array[String] = []
+    for j in 0..<members.length() {
+      match (base_codec::json_get(members[j], "sub"), base_codec::json_get(members[j], "email")) {
+        (Some(base_codec::Json::Str(s)), Some(base_codec::Json::Str(e))) => if ascii_lower_trim(e) == email && !subs.contains(s) { subs.push(s) }
+        _ => ()
+      }
+    }
+    // (one email the view gives to more than one person, or a sub of the core's own making: whom was added is unknown)
+    if subs.length() > 1 || (subs.length() == 1 && subs[0].starts_with("pending:")) {
+      k(Err(refused))
+      return
+    }
+    if subs.length() == 1 {
+      targets.push(AddedTarget::Account(subs[0], email))
+    }
+  }
+  if role != "member" {
+    let added = emails("added")
+    for i in 0..<added.length() {
+      // (a member's sub is 200 long at most)
+      if ("pending:" + added[i]).length() <= 200 {
+        targets.push(AddedTarget::Pending(added[i]))
+      }
+    }
+  }
+  let st0 = match self.held_lock_state(fence.ws) {
+    Some(st) => st
+    None => {
+      k(Err(lock_err("lock_none", "the workspace has no lock")))
+      return
+    }
+  }
+  // (two of them the same person, or one email both: whom each email added is not known, nothing signed)
+  for i in 0..<targets.length() {
+    for j in 0..<i {
+      if added_sub(targets[i]) == added_sub(targets[j]) || added_norm_email(targets[i]) == added_norm_email(targets[j]) {
+        k(Err(refused))
+        return
+      }
+    }
+  }
+  for i in 0..<targets.length() {
+    match check_added_binding(st0, targets[i], self.lang) {
+      Err(e) => {
+        k(Err(e))
+        return
+      }
+      Ok(_) => ()
+    }
+  }
+  let lang = self.lang
+  let first : Array[base_codec::Json] = [base_codec::json_null()]
+  let step = fn(i : Int, again : (Int) -> Unit) -> Unit {
+    if i >= targets.length() {
+      k(Ok(first[0]))
+      return
+    }
+    let t = targets[i]
+    let body = member_body(added_sub(t), added_email(t), role)
+    let skip = match self.held_lock_state(fence.ws) {
+      Some(st) => match check_added_binding(st, t, lang) {
+        Ok(may) => !may
+        Err(e) => {
+          k(Err(e))
+          return
+        }
+      }
+      None => false
+    }
+    if skip {
+      again(i + 1)
+      return
+    }
+    // (asked again of the lock as the turn comes and as it is signed again after another's: never over someone; the
+    // same person there by then is told by this check alone, never by a code another's answer could carry)
+    let local_already = [false]
+    let body_of = fn(now_st : lock::LockState) -> Result[form::Json, protocol::CoreError] {
+      local_already[0] = false
+      match check_added_binding(now_st, t, lang) {
+        Ok(true) => Ok(body)
+        Ok(false) => {
+          local_already[0] = true
+          Err(lock_err(ADDED_ALREADY, "in the lock already"))
+        }
+        Err(e) => Err(e)
+      }
+    }
+    let still_there = fn() -> Bool {
+      match self.held_lock_state(fence.ws) {
+        Some(st) => match check_added_binding(st, t, lang) {
+          Ok(false) => true
+          _ => false
+        }
+        None => false
+      }
+    }
+    self.lock_append_k(fence, "member", body_of, [], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      match r {
+        Err(e) => if local_already[0] && still_there() { again(i + 1) } else { k(Err(e)) }
+        Ok(said) => {
+          match base_codec::json_get(said, "pending") {
+            Some(p) => match first[0] {
+              base_codec::Json::Null => first[0] = base_codec::json_obj([("pending", p)])
+              _ => ()
+            }
+            None => ()
+          }
+          again(i + 1)
+        }
+      }
+    })
+  }
+  added_step(step, 0)
+}
+
+/// The `i`-th of `step` run, the next handed to it as a call of its own (never a closure holding itself).
+fn added_step(step : (Int, (Int) -> Unit) -> Unit, i : Int) -> Unit {
+  step(i, fn(n : Int) -> Unit { added_step(step, n) })
+}
+
+/// What `check_added_binding` says in the turn of one the lock has by then as the same person: nothing signed for them.
+let ADDED_ALREADY : String = "lock_added_already"
+
+/// The head an enrollment names of the lock held on (`enrolled`'s `heads`): as a station the lock names last said it
+/// this run, where that is on the chain held (`onChain`: of its genesis, and the very entry where the chain has its
+/// seq, or past the chain's head); else the head held.
+fn ClientCore::enrolled_station_head(self : ClientCore, ws : String, st : lock::LockState) -> String {
+  let entries = self.lock_kept_entries_for(ws)
+  if entries.length() == 0 {
+    return st.head
+  }
+  let c = native_lock_crypto()
+  let genesis = lock_entry_hash(entries[0], c)
+  let top = lock_entry_seq(entries[entries.length() - 1])
+  let heads = self.lock_read_part(ws).heads
+  // (the stations the state in force names: where the chain moved, its logs', none while it waits)
+  let ids = self.lock_named_stations(ws, self.lock_was(ws))
+  for i in 0..<ids.length() {
+    match heads.get(ids[i]) {
+      Some(Some(h)) => if h.genesis == genesis {
+        let mut found = false
+        let mut same = false
+        for j in 0..<entries.length() {
+          if lock_entry_seq(entries[j]) == h.seq {
+            found = true
+            same = lock_entry_hash(entries[j], c) == h.hash
+          }
+        }
+        if (found && same) || (!found && h.seq > top) {
+          return h.hash
+        }
+      }
+      _ => ()
+    }
+  }
+  st.head
+}
+
+/// A station's enrollment in a locked workspace (`enrolled`): its commands name the lock's head, which it pins
+/// (`--lock`): the head held here, of a lock on or moved; where none is held on, as the workspace's view says it where
+/// it says it is locked; a head that is no 64-hex hash never. For a rig (`rig=true`) in a moved workspace currently
+/// turned off with no station refusal indicating it reopened, `--lock` is omitted so the rig does not deadlock in
+/// `waiting` (FB-118). A reopened workspace still needs the rig to pin the moved chain.
+fn ClientCore::enrolled_with_head(self : ClientCore, ws : String, made : base_codec::Json, rig : Bool = false) -> base_codec::Json {
+  if rig {
+    match self.moved_force(ws) {
+      Some((eff, _)) => if eff.on == "off" && !self.lock_reopened(ws) { return made }
+      None => ()
+    }
+  }
+  // (the lock held on, or moved, decides; none held on, the view's word where it says the workspace is locked)
+  let held = match self.held_lock_state(ws) {
+    Some(st) => if !st.disabled || st.moved.is_some() { Some(self.enrolled_station_head(ws, st)) } else { None }
+    None => None
+  }
+  let head = match held {
+    Some(h) => Some(h)
+    None => match self.lock_workspace_view(ws) {
+      Some(v) => match base_codec::json_get(v, "locked") {
+        Some(base_codec::Json::Bool(true)) => match base_codec::json_get(v, "lock") {
+          Some(l) => match lock_head_of(l) {
+            Some((_, h, _)) => Some(h)
+            None => None
+          }
+          None => None
+        }
+        _ => None
+      }
+      None => None
+    }
+  }
+  // (a head is a hash: anything else never goes into a command a person runs)
+  let hash = match head {
+    Some(h) => if is_hex64(h) { h } else { return made }
+    None => return made
+  }
+  let fields = match made {
+    base_codec::Json::Obj(fs) => fs
+    _ => return made
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  for i in 0..<fields.length() {
+    let (k, v) = fields[i]
+    if k == "lock" {
+      continue
+    }
+    out.push(match (k, v) {
+      ("install", base_codec::Json::Str(s)) | ("installWindows", base_codec::Json::Str(s)) | ("installDocker", base_codec::Json::Str(s)) =>
+      (k, base_codec::json_str(s + " " + hash))
+      ("command", base_codec::Json::Str(s)) => (k, base_codec::json_str(s + " --lock " + hash))
+      _ => (k, v)
+    })
+  }
+  out.push(("lock", base_codec::json_str(hash)))
+  base_codec::json_obj(out)
+}

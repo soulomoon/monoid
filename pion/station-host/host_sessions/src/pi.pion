@@ -1,0 +1,177 @@
+import "base_codec"
+import "host_runtime"
+import "js_json"
+import "parse_pi"
+import "pieces"
+import "proc"
+import "station_drivers"
+import "station_sys"
+
+// Pi (`pi`) host driver over Pi RPC (`pi --mode rpc`, `pi-bridge.mjs`).
+// Reuses `station_drivers::build_pi_launch` / `encode_pi_*` and `parse_pi::Session`.
+
+fn pi_session_exists(w : World, profile_home : String, sid : String) -> Bool {
+  if !is_valid_bridge_session_id(sid) { return false }
+  fs_exists(w, station_drivers::pi_session_file(profile_home, sid, "/"))
+}
+
+fn pi_prepare_launch(profile_home : String, skey : String, instr : String) -> Result[Unit, String] {
+  let _ = station_sys::mkdir_p(profile_home + "/pi/sessions")
+  if instr != "" {
+    let _ = station_sys::mkdir_p(profile_home + "/pi/stillfail")
+    let path = station_drivers::pi_instructions_file_path(profile_home, skey, "/")
+    if !station_sys::write_file_atomic(path, instr.to_bytes()) {
+      return Err("cannot write pi instructions file")
+    }
+  }
+  Ok(())
+}
+
+fn pi_extract_session_id(spec : station_drivers::DriverLaunchSpec, fallback : String) -> String {
+  match spec.opening_meta_json {
+    Some(raw) if raw != "" => match base_codec::json_parse(raw) {
+      Ok(j) => {
+        let sid = field(j, "sessionId")
+        if is_valid_bridge_session_id(sid) { sid } else { fallback }
+      }
+      Err(_) => fallback
+    }
+    _ => fallback
+  }
+}
+
+/// Cancels unattended Pi extension UI dialogs (`select`, `confirm`, `input`, `editor`),
+/// 1:1 with `station/src/agents/pi.ts:242-245`.
+fn pi_dialog_cancel_frame(frame : base_codec::Json) -> Option[String] {
+  if field(frame, "type") != "extension_ui_request" { return None }
+  let method = field(frame, "method")
+  if method != "select" && method != "confirm" && method != "input" && method != "editor" {
+    return None
+  }
+  let id_val = prop(frame, "id")
+  if matches_null(id_val) { return None }
+  Some(
+    base_codec::json_stringify(
+      base_codec::json_obj([
+        ("type", base_codec::json_str("extension_ui_response")),
+        ("id", id_val),
+        ("cancelled", base_codec::json_bool(true)),
+      ]),
+    ) + "\n",
+  )
+}
+
+fn run_pi_turn(
+  w : World,
+  spec : station_drivers::DriverLaunchSpec,
+  prompt : String,
+  stop : host_runtime::CancelToken,
+  input : RunnerInput,
+) -> Result[Unit, String] {
+  let initial_text = bridge_prompt_text(prompt)?
+  let session_id = pi_extract_session_id(spec, input.resume)
+  let redact = bridge_redact_tokens(spec)
+  bridge_spawn_and_run(w, spec, stop, fn(child : proc::Child) -> Result[Unit, String] {
+    write_line(w, child, station_drivers::encode_pi_open())?
+    let parts = pieces::Pieces::new()
+    let stderr_tail = StderrTail::new()
+    let session = parse_pi::Session::new(parse_pi::Turn::new(), parse_pi::Live::new())
+    let deadline = clock_monotonic_us() + BRIDGE_HANDSHAKE_TIMEOUT_US
+    let mut opened = false
+    let mut seq = 0
+    while !host_runtime::cancelled(stop) {
+      if !opened && clock_monotonic_us() >= deadline {
+        return Err("Pi did not answer get_state in time")
+      }
+      if opened {
+        match input.inbox.receive() {
+          Some(raw_steer) => {
+            let steer_text = match bridge_prompt_text(raw_steer) {
+              Ok(t) => t
+              Err(_) => raw_steer
+            }
+            seq = seq + 1
+            write_line(w, child, station_drivers::encode_pi_steer(seq, steer_text))?
+            if !input.report(Request::Written(input.key, input.turn)) {
+              return Err("station stopped")
+            }
+            let _ = input.report(Request::Read(input.key, input.turn))
+          }
+          None => ()
+        }
+      }
+      let err = proc::child_read_stderr_timeout(w, child, 65536, 0)?
+      match err {
+        Data(eb) => stderr_tail.push(eb)
+        _ => ()
+      }
+      match proc::child_read_stdout_timeout(w, child, 16384, match err { Data(_) => 0; _ => 50 })? {
+        Data(bytes) => {
+          for raw in parts.lines(bytes) {
+            if raw.length() > BRIDGE_MAX_FRAME_BYTES {
+              return Err("oversized Pi frame")
+            }
+            let line = raw.to_string()
+            if !opened {
+              match parse_direct_open_reply(station_drivers::RuntimeKind::Pi, line) {
+                Some(Ok(_)) => {
+                  opened = true
+                  if session_id != "" {
+                    if !input.report(Request::RuntimeId(input.key, input.turn, session_id)) {
+                      return Err("station stopped")
+                    }
+                  }
+                  seq = seq + 1
+                  let prompted_evs = session.prompted()
+                  let _ = bridge_emit_events(input, prompted_evs, redact)?
+                  write_line(w, child, station_drivers::encode_pi_prompt(seq, initial_text))?
+                  if !input.report(Request::Written(input.key, input.turn)) {
+                    return Err("station stopped")
+                  }
+                  continue
+                }
+                Some(Err(emsg)) => return Err(bridge_redact_str(emsg, redact))
+                None => ()
+              }
+            }
+            match base_codec::json_parse(line) {
+              Ok(frame) => match pi_dialog_cancel_frame(frame) {
+                Some(reply_frame) => {
+                  write_line(w, child, reply_frame)?
+                  continue
+                }
+                None => ()
+              }
+              Err(_) => ()
+            }
+            if !opened { continue }
+            match js_json::parse(line) {
+              Ok(parsed) => {
+                let said = session.line(parsed)
+                match bridge_emit_events(input, said.events, redact)? {
+                  // (one that ends without a state is nudged by the sessions actor, in a turn of its own: nudge.pion)
+                  Some(BridgeTurnOutcome::Completed) => return Ok(())
+                  Some(other) => return bridge_outcome_to_result(other, "Pi", redact)
+                  None => ()
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          if parts.size > BRIDGE_MAX_FRAME_BYTES {
+            return Err("oversized Pi frame")
+          }
+        }
+        Eof => {
+          let _ = bridge_emit_events(input, session.cut_short(), redact)
+          if !opened {
+            return Err(stderr_tail.format("Pi disconnected before get_state reply", redact))
+          }
+          return Err(stderr_tail.format("Pi disconnected before the turn ended", redact))
+        }
+        Timeout => ()
+      }
+    }
+    Err("agent stopped")
+  })
+}

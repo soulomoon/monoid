@@ -1,11 +1,10 @@
-// Where the export's work runs: a process of its own as the station runs (the MoonBit program, station/mb's
+// Where the export's work runs: a process of its own as the station runs (the reader, stillfail-pion's
 // src/replica), so none of its reads, hashing, compressing or writing is on the main thread; the TypeScript it is held
 // to line by line in the test's thread in tests (test/reference/replica-work.ts `InlineRunner`).
 import { sep } from "node:path";
 import { wall } from "../ops/fibers.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelection, resolveReaderSelectionAsync, resolveReaderSelectionOrPending } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import type { Passed, Places, Told } from "./export.ts";
 
 /// A pass, and whether the station has no chat of its own (a copy is taken back only into such a one).
@@ -36,10 +35,9 @@ export type RunnerOptions = {
   transcriptPassBytes?: number;
   transcriptPassDeletes?: number;
   chunkGcGraceMs?: number;
-  readers?: ReaderSelectConfig | (() => ReaderSelectConfig);
 };
 
-/// What the work runs in: the MoonBit program's process, or a test's own, asked and answering a message each,
+/// What the work runs in: the reader's process, or a test's own, asked and answering a message each,
 /// `{id, answer}` or `{id, error}`.
 type Thread = {
   on(event: "message", f: (m: { id: number; answer?: unknown; error?: string }) => void): unknown;
@@ -50,8 +48,8 @@ type Thread = {
   terminate?(): Promise<number>;
 };
 
-/// The work in the MoonBit/Pion program (`--builder replica-export`).
-export function exportThread(o: RunnerOptions, binary?: string | ResolvedReaderSelection): Thread {
+/// The work in the program (`--builder replica-export`).
+export function exportThread(o: RunnerOptions, binary?: string): Thread {
   const args = ["--builder", "replica-export", "--db", o.db, "--replica", o.replica, "--data-dir", o.dataDir, "--origin", o.origin, "--sep", sep, "--compact-heads"];
   if (o.chunkBytes !== undefined) args.push("--chunk-bytes", String(o.chunkBytes));
   if (o.transcriptPassFiles !== undefined) args.push("--transcript-pass-files", String(o.transcriptPassFiles));
@@ -61,8 +59,8 @@ export function exportThread(o: RunnerOptions, binary?: string | ResolvedReaderS
   if (typeof binary === "string") {
     return new MbProcess(binary, args);
   }
-  const sel = binary ?? resolveReaderSelection("replica-export", { config: o.readers, logAt: "replica" });
-  return new MbProcess(sel.primaryBinary, args, { engine: engineOfSelection(sel), fallbackMode: fallbackModeOf(sel.selection), breaker: breakerOfSelection(sel) });
+  const sel = binary ?? readerBinary();
+  return new MbProcess(sel, args);
 }
 
 /// The work in a process of its own, started again (told the workspaces again) at the next thing asked once
@@ -70,11 +68,10 @@ export function exportThread(o: RunnerOptions, binary?: string | ResolvedReaderS
 /// the time (`now`): the program's clock is the station's.
 export class ProgramRunner implements Runner {
   readonly #o: RunnerOptions;
-  readonly #start: (o: RunnerOptions, binary?: string | ResolvedReaderSelection) => Thread;
+  readonly #start: (o: RunnerOptions, binary?: string) => Thread;
   readonly #isDefaultStart: boolean;
   readonly #closeGraceMs: number;
   #worker: Thread | null = null;
-  #starting: Promise<Thread> | null = null;
   #closing: Thread | null = null;
   readonly #waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; at: number; close?: boolean }>();
   #next = 0;
@@ -88,7 +85,7 @@ export class ProgramRunner implements Runner {
     this.#closeGraceMs = closeGraceMs;
   }
 
-  #begin(resolved?: ResolvedReaderSelection): Thread {
+  #begin(resolved?: string): Thread {
     if (this.#worker !== null) return this.#worker;
     const worker = this.#isDefaultStart ? exportThread(this.#o, resolved) : this.#start(this.#o);
     worker.on("message", (m: { id: number; answer?: unknown; error?: string }) => {
@@ -134,27 +131,13 @@ export class ProgramRunner implements Runner {
     if (this.#closed) return Promise.reject(new Error("the copies' thread is closed"));
     if (this.#worker !== null) return this.#sendAsk(this.#worker, m);
     if (!this.#isDefaultStart) return this.#sendAsk(this.#begin(), m);
-    if (this.#starting === null) {
-      let sync;
-      try {
-        sync = resolveReaderSelectionOrPending("replica-export", { config: this.#o.readers, logAt: "replica" });
-      } catch (e) {
-        return Promise.reject(e);
-      }
-      if (!sync.pending) {
-        return this.#sendAsk(this.#begin(sync), m);
-      }
-      const pending = resolveReaderSelectionAsync("replica-export", { config: this.#o.readers, logAt: "replica" }).then(
-        (resolved) => {
-          if (this.#closed) throw new Error("the copies' thread is closed");
-          return this.#begin(resolved);
-        },
-      ).finally(() => {
-        if (this.#starting === pending) this.#starting = null;
-      });
-      this.#starting = pending;
+    let sync;
+    try {
+      sync = readerBinary();
+    } catch (e) {
+      return Promise.reject(e);
     }
-    return this.#starting.then((worker) => this.#sendAsk(worker, m));
+    return this.#sendAsk(this.#begin(sync), m);
   }
 
   places(places: Places) {

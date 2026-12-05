@@ -18,6 +18,13 @@ export const SAY = "comma.say";
 export const READ_FILE = "comma.read_file";
 /// Another station of the workspace telling that one of its chats moved, so a Comma connect rebuilds its Task index soon.
 export const CHANGED = "comma.changed";
+/// The station of a Comma connect handing one of its Tasks to the station of the workspace Comma asked it to run on
+/// (`task.invite` `start.station`), and what Comma asks of that Task after (relayed.ts): `{ connect, op, params }`.
+export const TASK = "comma.task";
+export const TASK_OPS: readonly string[] = ["task.invite", "task.put", "task.status", "task.leave", "task.posted_file"];
+/// That station asking Comma, through the connect's station, for that Task (what its session posts, a file of a Message).
+export const TASK_BACK = "comma.task_back";
+export const TASK_BACK_OPS: readonly string[] = ["task.post", "task.file"];
 /// An answer of another station's read, at most.
 const ANSWER_MAX = 64 * 1024 * 1024;
 /// Chats a read takes at once.

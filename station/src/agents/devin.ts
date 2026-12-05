@@ -25,6 +25,7 @@ import type { Events, Replayed } from "./own-process.ts";
 import { expandRoute, profileEnv, profileModel } from "./profiles.ts";
 import { cleanEnv, failureOf, uuid, type FailureReason, type OpenOptions, type TurnOutcome } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
+import { applyGitIdentityEnv } from "../ops/git-identity.ts";
 
 type Json = any;
 
@@ -204,6 +205,7 @@ export function devinEnv(options: OpenOptions): Record<string, string> {
   const env: Record<string, string> = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(options.profile, "devin"), options.route) });
   env.DEVIN_SESSIONS_DIR = join(devinHome(options.profile.home), SESSIONS, STORE);
   env.STILLFAIL_PEER_HTTP = peerHttpBase(options.mcpUrl);
+  applyGitIdentityEnv(env, options.gitIdentity);
   return env;
 }
 

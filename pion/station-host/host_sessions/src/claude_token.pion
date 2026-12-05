@@ -1,0 +1,250 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "pieces"
+import "proc"
+import "station_jobs"
+import "station_sys"
+
+// A Claude subscription signed in by a token `claude setup-token` made, and what is asked of a Claude subscription's
+// login, as station/src/accounts/claude-token.ts, claude-probe.ts and profiles.ts (`checkProfile`) do it. Everything
+// here blocks (Anthropic asked, Claude Code run): it runs on the sessions actor's wait pool (profile_jobs.pion), never
+// on the actor.
+
+// How long a token `claude setup-token` makes is good for, as it says (about a year): when one given here is taken to
+// run out (oauth.ts CLAUDE_TOKEN_LIFE_MS).
+let CLAUDE_TOKEN_LIFE_MS : Int64 = 31536000000L
+
+// How long a probe of a token login's allowance may run before it is killed (claude-probe.ts PROBE_TIMEOUT_MS).
+let CLAUDE_PROBE_TIMEOUT_MS : Int64 = 60000L
+
+fn claude_token_space(c : Int) -> Bool {
+  c == 32 || (c >= 9 && c <= 13) || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+  || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+// A pasted token as `claude setup-token` printed it, whitespace a terminal wrapped it with taken out; None when what
+// was pasted is not one (`^sk-ant-oat\d*-[A-Za-z0-9_-]{16,}$`, claude-token.ts `claudeTokenOf`).
+fn claude_token_of(pasted : String) -> Option[String] {
+  let sb = StringBuilder::new()
+  for i in 0..<pasted.length() {
+    let c = pasted.code_unit_at(i)
+    if claude_token_space(c) { continue }
+    if c > 127 { return None }
+    sb.write_byte(c.to_byte())
+  }
+  let token = sb.to_string()
+  if !token.starts_with("sk-ant-oat") { return None }
+  let mut i = 10
+  while i < token.length() && token.code_unit_at(i) >= 48 && token.code_unit_at(i) <= 57 { i = i + 1 }
+  if i >= token.length() || token.code_unit_at(i) != 45 { return None }
+  i = i + 1
+  if token.length() - i < 16 { return None }
+  while i < token.length() {
+    let c = token.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return None }
+    i = i + 1
+  }
+  Some(token)
+}
+
+fn anthropic_origin(w : World) -> String {
+  let base = env_get(w,"STILLFAIL_ANTHROPIC_API").unwrap_or("https://api.anthropic.com")
+  if base.ends_with("/") { base.slice(0,base.length()-1) } else { base }
+}
+
+// Anthropic's model list asked with a login's own token (profiles.ts `claudeModels`): its status (0: not reached) and
+// the models it listed (200 alone).
+fn claude_models(w : World, stop : host_runtime::CancelToken, token : String) -> (Int, Array[String]) {
+  let headers = [("authorization","Bearer " + token),("anthropic-version","2023-06-01"),("anthropic-beta","oauth-2025-04-20")]
+  match host_connects::http_request_cancel(w,stop,"GET",anthropic_origin(w) + "/v1/models?limit=100",headers,"",30000) {
+    Ok((status,body,_)) => {
+      let models : Array[String] = []
+      if status == 200 {
+        match base_codec::json_parse(body) {
+          Ok(j) => match prop(j,"data") { Arr(items) => { for m in items { let id = field(m,"id"); if id != "" { models.push(id) } } }; _ => () }
+          Err(_) => ()
+        }
+      }
+      (status,models)
+    }
+    Err(_) => (0,[])
+  }
+}
+
+// A pasted token checked with Anthropic before it is kept (claude-token.ts `checkedClaudeToken`): the token, else the
+// status and words it is refused with (400: not one, or refused by Anthropic; 502: Anthropic not reached, nothing changed).
+fn checked_claude_token(w : World, stop : host_runtime::CancelToken, data : String, pasted : String) -> Result[String,(Int,String)] {
+  let words = host_upkeep::config_lang(w,data)
+  let token = match claude_token_of(pasted) { Some(t) => t; None => return Err((400,words.tr("station.claudeToken.notToken",[]))) }
+  let (status,_) = claude_models(w,stop,token)
+  if status == 401 || status == 403 { return Err((400,words.tr("station.claudeToken.refused",[("status",status.to_string())]))) }
+  if status != 200 { return Err((502,words.tr("station.claudeToken.unchecked",[("status",if status == 0 { "-" } else { status.to_string() })]))) }
+  Ok(token)
+}
+
+// Token `token` (checked) kept as config directory `home`'s login from `now`, in Claude Code's own form with no refresh
+// token (oauth.ts `saveClaudeToken`), under its own locks; whose account the login before was (`oauthAccount`) is
+// forgotten with it (claude-token.ts `giveClaudeToken`).
+fn give_claude_token(w : World, data : String, home : String, token : String, now : Int64) -> Result[Unit,String] {
+  let failed = host_upkeep::config_lang(w,data).tr("station.claudeToken.saveFailed",[])
+  if !fs_mkdir_p(w,home) { return Err(failed) }
+  let current = home + "/.oauth_refresh.lock"
+  let legacy = (station_sys::realpath(home).unwrap_or(home)) + ".lock"
+  if !claude_lock(w,current) { return Err(failed) }
+  if !claude_lock(w,legacy) { let _ = station_sys::rmdir(current); return Err(failed) }
+  let creds = base_codec::json_obj([("claudeAiOauth",base_codec::json_obj([
+    ("accessToken",base_codec::json_str(token)),
+    ("expiresAt",base_codec::json_int64(now + CLAUDE_TOKEN_LIFE_MS)),
+    ("scopes",base_codec::json_arr([base_codec::json_str("user:inference")])),
+  ]))])
+  let wrote = host_upkeep::write_private(home + "/.credentials.json",base_codec::json_stringify(creds))
+  let _ = station_sys::rmdir(legacy)
+  let _ = station_sys::rmdir(current)
+  if wrote.is_err() { return Err(failed) }
+  for name in [".claude.json","claude.json"] {
+    let file = home + "/" + name
+    let fields = match disk_json(w,file) { Ok(Obj(f)) => f; _ => continue }
+    let kept : Array[(String,base_codec::Json)] = []
+    for kv in fields { if kv.0 != "oauthAccount" { kept.push(kv) } }
+    if kept.length() != fields.length() && host_upkeep::write_private(file,base_codec::json_stringify(base_codec::json_obj(kept))).is_err() { return Err(failed) }
+  }
+  Ok(())
+}
+
+// Claude Code's mkdir lock `path`: taken over once older than a minute (a renewal that died holding it).
+fn claude_lock(w : World, path : String) -> Bool {
+  if station_sys::mkdir_exclusive(path) { return true }
+  match (station_jobs::sys_fs().lstat)(path) {
+    Some(st) if clock_now_ms(w) - st.mtime_ms > 60000L => { let _ = station_sys::rmdir(path); station_sys::mkdir_exclusive(path) }
+    Some(_) => false
+    None => station_sys::mkdir_exclusive(path)
+  }
+}
+
+// What one probe came to (claude-probe.ts `ClaudeProbe`): the frame's `rate_limit_info`; Claude Code ran and said
+// none; it did not end in time; or it failed (not started, or ended in an error, which may be its login refused).
+enum ClaudeProbe {
+  ProbeTold(base_codec::Json)
+  ProbeSilent
+  ProbeTimeout
+  ProbeFailed
+}
+
+// The arguments of a probe: one turn of Haiku, its own short system prompt, no tools, MCP servers, settings, slash
+// commands or session kept (claude-probe.ts PROBE_ARGS).
+fn claude_probe_args() -> Array[String] {
+  ["-p","ok","--model","claude-haiku-4-5-20251001","--effort","low","--system-prompt","Reply only with ok.","--output-format",
+    "stream-json","--verbose","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--tools","","--setting-sources",
+    "","--no-session-persistence","--disable-slash-commands","--no-chrome","--max-turns","1"]
+}
+
+// The `rate_limit_info` a stream-json line says, when it is a `rate_limit_event` (claude-probe.ts `probeTold`).
+fn probe_line_told(line : String) -> Option[base_codec::Json] {
+  if !line.contains("rate_limit_event") { return None }
+  match base_codec::json_parse(line) {
+    Ok(frame) if field(frame,"type") == "rate_limit_event" => match prop(frame,"rate_limit_info") { Obj(f) => Some(base_codec::json_obj(f)); _ => None }
+    _ => None
+  }
+}
+
+// The probe of a token login's allowance (claude-probe.ts `claudeProbe`): Claude Code's own `claude -p` run with the
+// login's config directory `home` and its `token` in its environment alone, never in its arguments, without what would
+// sign it in otherwise, in an empty directory of its own, its stdin closed; killed after CLAUDE_PROBE_TIMEOUT_MS.
+fn claude_probe(w : World, stop : host_runtime::CancelToken, home : String, token : String) -> ClaudeProbe {
+  let dir = station_sys::tmpdir() + "/stillfail-claude-probe-" + station_sys::random_hex(8).unwrap_or(clock_now_ms(w).to_string())
+  match station_sys::mkdir_mode(dir,mode=448) { Ok => (); _ => return ProbeFailed }
+  let env : Map[String,String] = Map::new()
+  env.set("CLAUDE_CONFIG_DIR",home)
+  env.set("CLAUDE_CODE_OAUTH_TOKEN",token)
+  env.set("MAX_THINKING_TOKENS","0")
+  env.set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC","1")
+  let options = proc::SpawnOptions::{..proc::spawn_options(),cwd:dir,env_set:env,env_unset:["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","CLAUDECODE","CLAUDE_CODE_ENTRYPOINT"]}
+  let argv = ["claude"]
+  for a in claude_probe_args() { argv.push(a) }
+  let outcome = match proc::child_spawn(w,argv,options) {
+    Err(_) => ProbeFailed
+    Ok(child) => {
+      proc::child_close_stdin(w,child)
+      let out = drain_child(w,stop,child,CLAUDE_PROBE_TIMEOUT_MS,probe_line_told)
+      let _ = proc::child_kill_tree(w,child)
+      let status = proc::child_wait(w,child)
+      proc::child_close(w,child)
+      match out {
+        (Some(info),_) => ProbeTold(info)
+        (None,false) => ProbeTimeout
+        (None,true) => match status { Ok(Exited(0)) => ProbeSilent; _ => ProbeFailed }
+      }
+    }
+  }
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  outcome
+}
+
+// A child's stdout read to its end or `ms`, its stderr taken off as it comes: the first line `take` says something of,
+// and whether it ended in time.
+fn drain_child(w : World, stop : host_runtime::CancelToken, child : proc::Child, ms : Int64, take : (String) -> Option[base_codec::Json]) -> (Option[base_codec::Json],Bool) {
+  let deadline = clock_monotonic_us() / 1000L + ms
+  let parts = pieces::Pieces::new()
+  let mut found : Option[base_codec::Json] = None
+  while clock_monotonic_us() / 1000L < deadline && !host_runtime::cancelled(stop) {
+    let _ = proc::child_read_stderr_timeout(w,child,65536,0)
+    match proc::child_read_stdout_timeout(w,child,65536,100) {
+      Ok(Data(bytes)) => if found.is_none() { for line in parts.lines(bytes) { if found.is_none() { found = take(line.to_string()) } } }
+      Ok(Timeout) => ()
+      _ => {
+        match parts.rest() { Some(tail) if found.is_none() => found = take(tail.to_string()); _ => () }
+        return (found,true)
+      }
+    }
+  }
+  (found,false)
+}
+
+// `claude auth status` for config directory `home` (profiles.ts): whether it says it is signed in, and its email (None:
+// it did not answer as it does, signed out or not).
+fn claude_auth_status(w : World, stop : host_runtime::CancelToken, home : String) -> Option[(Bool,String)] {
+  let env : Map[String,String] = Map::new()
+  env.set("CLAUDE_CONFIG_DIR",home)
+  let options = proc::SpawnOptions::{..proc::spawn_options(),cwd:home,env_set:env,env_unset:["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN"]}
+  let child = match proc::child_spawn(w,["claude","auth","status"],options) { Ok(c) => c; Err(_) => return None }
+  proc::child_close_stdin(w,child)
+  let text = StringBuilder::new()
+  let deadline = clock_monotonic_us() / 1000L + 30000L
+  while clock_monotonic_us() / 1000L < deadline && !host_runtime::cancelled(stop) {
+    let _ = proc::child_read_stderr_timeout(w,child,65536,0)
+    match proc::child_read_stdout_timeout(w,child,65536,100) {
+      Ok(Data(bytes)) => text.write_string(bytes.to_string())
+      Ok(Timeout) => ()
+      _ => break
+    }
+  }
+  let _ = proc::child_kill_tree(w,child)
+  let _ = proc::child_wait(w,child)
+  proc::child_close(w,child)
+  match base_codec::json_parse(text.to_string().trim()) {
+    Ok(j) => Some((prop(j,"loggedIn") is Bool(true),field(j,"email")))
+    Err(_) => None
+  }
+}
+
+// A local Claude subscription's check (profiles.ts `checkInner`, its Claude subscription's part): signed in as
+// `claude auth status` says, and the models Anthropic lists for its own token. `{state, detail, models, checkedAt}`.
+fn claude_subscription_check(w : World, stop : host_runtime::CancelToken, data : String, home : String) -> base_codec::Json {
+  let words = host_upkeep::config_lang(w,data)
+  let made = fn(state : String, detail : String, models : Option[Array[String]]) -> base_codec::Json {
+    let listed = match models { Some(ms) => { let out : Array[base_codec::Json] = []; for m in ms { out.push(base_codec::json_str(m)) }; base_codec::json_arr(out) }; None => base_codec::json_null() }
+    base_codec::json_obj([("state",base_codec::json_str(state)),("detail",base_codec::json_str(detail)),("models",listed),("checkedAt",base_codec::json_int64(clock_now_ms(w)))])
+  }
+  let (signed,email) = match claude_auth_status(w,stop,home) {
+    Some(s) => s
+    None => return made("failed",words.tr("station.profile.checkError",[("error","claude auth status")]),None)
+  }
+  if !signed { return made("login",words.tr("station.profile.signedOut",[]),None) }
+  let token = match disk_json(w,home + "/.credentials.json") { Ok(c) => field(prop(c,"claudeAiOauth"),"accessToken"); Err(_) => "" }
+  let (status,models) = if token == "" { (0,[]) } else { claude_models(w,stop,token) }
+  if status == 401 || status == 403 { return made("login",words.tr("station.quota.signInExpired",[]),None) }
+  let detail = if email != "" { words.tr("station.profile.signedIn",[]) + words.tr("station.list.comma",[]) + email } else { words.tr("station.profile.signedIn",[]) }
+  made("ok",detail,if status == 200 { Some(models) } else { None })
+}

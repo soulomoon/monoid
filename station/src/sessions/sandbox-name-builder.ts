@@ -1,5 +1,4 @@
 import { MbBackfill } from "../read/mb-reader.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import { log } from "../ops/log.ts";
 import { releaseStoppedBackfill } from "../store/backfill.ts";
 import { runnerNameSessions, runnerTakeUpSessions, sandboxIndexEnabled, sandboxIndexReady, sandboxSessions } from "../store/sandbox-index.ts";
@@ -17,11 +16,10 @@ export class SandboxNameBuilder {
   private readonly store: Store;
   private readonly previous: Promise<boolean>;
   private readonly binary: string | undefined;
-  private readonly readers: (() => ReaderSelectConfig) | undefined;
   private readonly enabled: () => boolean;
   private previousReady = false;
 
-  constructor(store: Store, previous: Promise<void>, enabled: () => boolean = () => true, binary?: string, readers?: () => ReaderSelectConfig) {
+  constructor(store: Store, previous: Promise<void>, enabled: () => boolean = () => true, binary?: string) {
     this.store = store;
     this.previous = previous.then(() => { this.previousReady = true; return true; }, (error) => {
       log.warn("hub", "could not wait for the previous station before preparing sandbox names", { error: (error as Error).message });
@@ -29,7 +27,6 @@ export class SandboxNameBuilder {
     });
     this.enabled = enabled;
     this.binary = binary;
-    this.readers = readers;
   }
 
   async sessions(names: readonly string[]): Promise<Map<string, string> | "fallback" | null> {
@@ -149,10 +146,10 @@ export class SandboxNameBuilder {
       return Promise.resolve(false);
     }
     return new Promise<boolean>((resolve) => {
-      // (by the MoonBit builder, station/mb's src/activity sandbox.mbt: `MbBackfill`)
+      // (by the reader's builder, stillfail-pion: `MbBackfill`)
       let current: MbBackfill;
       try {
-        current = new MbBackfill({ mode: "session-backfill", options: { binary: this.binary, config: this.readers, logAt: "readers" } }, ["--builder", "session-backfill", "--db", path], this.store.backfillPriority, 20);
+        current = new MbBackfill(this.binary, ["--builder", "session-backfill", "--db", path], this.store.backfillPriority, 20);
       }
       catch (error) {
         log.warn("hub", "the sandbox name worker could not start", { error: (error as Error).message });

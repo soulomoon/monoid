@@ -103,6 +103,10 @@ test("parseTopic and parseClientMessage accept all new chats/projects/project/ta
   const t2 = parseTopic({ topic: "chats", scope: "ws", unclassified: true, groupBy: "time" });
   assert.deepEqual(t2, { topic: "chats", scope: "ws", mine: false, unclassified: true, groupBy: "time" });
 
+  const tUnread = parseTopic({ topic: "chats", scope: "ws", mine: true, unread: true });
+  assert.deepEqual(tUnread, { topic: "chats", scope: "ws", mine: true, unread: true });
+  assert.deepEqual(parseTopic({ topic: "chats", scope: "ws", unread: false }), { topic: "chats", scope: "ws", mine: false });
+
   const tCross = parseTopic({ topic: "chats", scope: "ws", project: "" });
   assert.deepEqual(tCross, { topic: "chats", scope: "ws", mine: false, project: "" });
 
@@ -124,8 +128,8 @@ test("parseTopic and parseClientMessage accept all new chats/projects/project/ta
   assert.equal(parseCall("project.rename", { scope: "ws", from: "a", to: "b" }).kind, "projects");
   assert.equal(parseCall("project.merge", { scope: "ws", from: "a", to: "b" }).kind, "projects");
 
-  const winCall = parseCall("chats.window", { scope: "ws", project: "monoid", tag: "bug", groupBy: "project", rows: 40 });
-  assert.ok(winCall.kind === "chatsWindow" && winCall.list.project === "monoid" && winCall.list.tag === "bug" && winCall.list.groupBy === "project");
+  const winCall = parseCall("chats.window", { scope: "ws", unread: true, project: "monoid", tag: "bug", groupBy: "project", rows: 40 });
+  assert.ok(winCall.kind === "chatsWindow" && winCall.list.unread === true && winCall.list.project === "monoid" && winCall.list.tag === "bug" && winCall.list.groupBy === "project");
 });
 
 test("chats topic filters by project/unclassified/tag and groups by project in 4-tier order", async () => {
@@ -216,6 +220,41 @@ test("chats topic filters by project/unclassified/tag and groups by project in 4
     await t.read(uProjs, 7);
     assert.equal(uProjs.value.unclassifiedCount, 2);
     assert.equal(uProjs.value.crossCount, 0);
+
+    // 8. unread=true (alone, combined with tag, combined with project, and combined with groupBy="project")
+    const uUnread = ui();
+    t.subscribe(8, { topic: "chats", scope: "ws", mine: false, unread: true });
+    await t.read(uUnread, 8);
+    assert.deepEqual(uUnread.value.days.flatMap((d: J) => d.items.map((x: J) => x.id)), ["c3"]);
+
+    const uUnreadTag = ui();
+    t.subscribe(9, { topic: "chats", scope: "ws", mine: false, unread: true, tag: "feat" });
+    await t.read(uUnreadTag, 9);
+    assert.deepEqual(uUnreadTag.value.days.flatMap((d: J) => d.items.map((x: J) => x.id)), ["c3"]);
+
+    const uUnreadEmptyTag = ui();
+    t.subscribe(10, { topic: "chats", scope: "ws", mine: false, unread: true, tag: "bug" });
+    await t.read(uUnreadEmptyTag, 10);
+    assert.deepEqual(uUnreadEmptyTag.value.days, []);
+    assert.equal(uUnreadEmptyTag.value.note.empty, true);
+
+    const uUnreadGrp = ui();
+    t.subscribe(11, { topic: "chats", scope: "ws", mine: false, unread: true, groupBy: "project" });
+    await t.read(uUnreadGrp, 11);
+    assert.deepEqual((uUnreadGrp.value.groups as J[]).map((g) => g.key), ["project:beta"]);
+    assert.equal(uUnreadGrp.value.groups[0].chatCount, 1);
+    assert.equal(uUnreadGrp.value.groups[0].unreadCount, 1);
+
+    // Marking c3 read removes it live from unread subscriptions
+    t.set({ topic: "chatRows", station: st }, [
+      mkRow("c1", { pinned: now + 100, project: "alpha", tags: ["bug"], lastActiveAt: now - 500 }),
+      mkRow("c2", { project: "alpha", tags: ["bug", "perf"], lastActiveAt: now - 200, agents: [{ key: "c2", runtime: "claude", process: "running" }] }),
+      mkRow("c3", { project: "beta", tags: ["feat"], lastActiveAt: now - 100, unread: false }),
+      mkRow("c4", { project: "", tags: ["bug"], lastActiveAt: now - 300, agents: [{ key: "c4", runtime: "claude", process: "cold", lastTurn: { endedAt: now - 300, outcome: "failed" } }] }),
+      mkRow("c5", { lastActiveAt: now - 400 }),
+    ]);
+    await t.read(uUnread, 8);
+    assert.deepEqual(uUnread.value.days, []);
   } finally {
     t.store.runner.shutdown();
   }

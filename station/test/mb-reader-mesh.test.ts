@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { readersOf } from "./reference.ts";
-const binary = mbReaderBinary();
+const binary = pionBinary();
 test("native mesh reads isolate scopes, exclude revoked identities, and bound batches", { skip: binary === null ? "MoonBit reader is not built" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-mesh-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));

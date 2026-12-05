@@ -1,0 +1,335 @@
+// Comma's one host-owned account lives in the same RuntimeSession and database pool as still.fail accounts.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sync"
+import "store"
+import "sql"
+import "views"
+
+let COMMA_ACCOUNT_KEY : String = "comma/account"
+let COMMA_SESSION_KEY : String = "comma/session"
+let COMMA_PENDING_SIGNOUT_KEY : String = "comma/pending-signout"
+
+struct CommaProvider {
+  options : CommaOptions
+  mut initializing : Bool
+  mut identifying : Bool
+  mut reading_me : Bool
+  mut account_loaded : Bool
+  mut identify_again : Bool
+  mut generation : Int64
+  mut me : Option[sync::CloudMe]
+  mut reread : Option[effect::Fiber[Unit]]
+  mut retry : Int
+  signouts : Array[(Int64, String)]
+  streams : Map[String, CommaWatchedStream]
+  opening : Map[String, Bool]
+  credentials : Map[String, effect::Deferred[effect::Exit[sync::MemberCredential]]]
+}
+
+fn CommaProvider::new(options : CommaOptions) -> CommaProvider {
+  CommaProvider::{ options: options, initializing: true, identifying: false, reading_me: false, account_loaded: false, identify_again: false, generation: 1L, me: None, reread: None, retry: 0, signouts: [], streams: Map::new(), opening: Map::new(), credentials: Map::new() }
+}
+
+fn CommaProvider::stop(self : CommaProvider) -> Unit {
+  self.generation += 1L
+  self.reading_me = false
+  match self.reread {
+    Some(timer) => { self.reread = None; timer.interrupt() }
+    None => ()
+  }
+  for ws in self.streams.keys() {
+    match self.streams.get(ws) {
+      Some(stream) => { self.streams.remove(ws); stream.close() }
+      None => ()
+    }
+  }
+  self.opening.clear()
+  self.me = None
+  for key in self.credentials.keys() {
+    comma_finish_credential(self, key, effect::Exit::Interrupted)
+  }
+}
+
+fn comma_account(doc : base_codec::Json, session : String) -> Option[AccountInfo] {
+  match (opt_str_param(doc, "sub"), opt_str_param(doc, "email")) {
+    (Some(sub), Some(email)) if sub != "" => Some(AccountInfo::{
+      sub: sub, email: email, name: opt_str_param(doc, "name").unwrap_or(""), picture: "",
+      session: session, access: "", refresh: "", access_expires: 0L,
+    })
+    _ => None
+  }
+}
+
+fn comma_account_session(doc : base_codec::Json, sub : String) -> String {
+  if opt_str_param(doc, "sub") == Some(sub) { opt_str_param(doc, "session").unwrap_or("") } else { "" }
+}
+
+fn comma_account_now(sess : RuntimeSession) -> Option[AccountInfo] {
+  if sess.accounts.length() > 0 { Some(sess.accounts[0]) } else { None }
+}
+
+/// Use the real staging and install path, even when starting offline with a kept account.
+fn comma_mount_k(sess : RuntimeSession, acct : AccountInfo, k : (Result[Unit, String]) -> Unit) -> Unit {
+  runtime_stage_account_db_k(sess, acct.sub, fn(staged : Result[Option[StagedAccountDb], String]) -> Unit {
+    if sess.stopped {
+      match staged { Ok(Some(st)) => pool_unstage(sess, st.sub, st.gen); _ => () }
+      k(Err("runtime stopped"))
+      return
+    }
+    let changed = match staged {
+      Err(e) => { k(Err(e)); return }
+      Ok(Some(st)) => match install_staged_account_db(sess, st, acct.sub, acct.session) {
+        Err(e) => { k(Err(e)); return }
+        Ok(_) => true
+      }
+      Ok(None) => false
+    }
+    sess.accounts.clear()
+    sess.accounts.push(acct)
+    sess.core.auth_store.accounts.clear()
+    if acct.session != "" { sess.core.account_sessions.set(acct.sub, acct.session) }
+    sess.core.auth_store.register_account(views::StoredAccount::{
+      sub: acct.sub, email: acct.email, name: acct.name, picture: "", access: "", refresh: "", access_expires: 0L,
+    })
+    let _ = sess.core.auth_store.switch_account(acct.sub, lang=sess_lang(sess))
+    sess.core.set_viewer(acct.email, sub=acct.sub, role=verified_viewer_role(sess.core))
+    persist_accounts_doc(sess.db, sess.core)
+    if changed {
+      sess.active_account_gen += 1L
+      let _ = bump_runtime_session_gen(sess)
+      let _ = reconcile_station_autodial(sess)
+      sess.core.personal_read_soon(None)
+      let _ = sess.core.auth.bump_all()
+    }
+    emit_account_mount_refresh(sess)
+    k(Ok(()))
+  })
+}
+
+fn comma_unmount(sess : RuntimeSession, comma : CommaProvider, sub : String) -> Unit {
+  let former : Array[String] = []
+  match store::get_account_doc(sess.db, "me") {
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(me) => { for ws in me_workspace_ids(me) { former.push(ws) } }
+      _ => ()
+    }
+    _ => ()
+  }
+  match sess.core.forget_account_credentials(sub, former) {
+    Ok(_) => drain_credential_deletes(sess)
+    Err(e) => log_runtime_warn(e)
+  }
+  comma.stop()
+  sess.accounts.clear()
+  sess.core.auth_store.accounts.clear()
+  sess.core.account_sessions.remove(sub)
+  runtime_switch_to_unauth_memory_db(sess)
+  sess.core.auth_store.accounts.clear()
+  persist_accounts_doc(sess.db, sess.core)
+  emit_account_mount_refresh(sess)
+}
+
+fn comma_log(result : Result[Unit, String]) -> Unit {
+  match result {
+    Err(e) => log_runtime_warn("Comma account storage: " + e)
+    Ok(_) => ()
+  }
+}
+
+fn comma_counted_account(sess : RuntimeSession, comma : CommaProvider, me : sync::CloudMe) -> Unit {
+  let sid = session_now(sess, me.sub).unwrap_or("")
+
+  match sess.core.accept_account_me(me, sid, req_seq=sess.core.membership.next_cloud_seq(), now_ms=sess.sh.rt.now()) {
+    Ok(true) => ()
+    _ => { comma_retry(sess, comma); return }
+  }
+  let kept : Map[String, Bool] = Map::new()
+  for ws in me.workspaces { kept.set(ws.id, true) }
+  // A membership change invalidates the old stream set, including opens still on their way.
+  let mut removed = false
+  for ws in comma.opening.keys() { if !kept.contains(ws) { removed = true } }
+  for ws in comma.streams.keys() { if !kept.contains(ws) { removed = true } }
+  if removed { comma.stop() }
+  comma.retry = 0
+  comma.me = Some(me)
+  emit_refresh_for(sess, sync::RefreshCause::CloudCommit)
+  let _ = reconcile_station_autodial(sess)
+  for ws in me.workspaces {
+    comma_workspace_read_k(sess, comma, ws.id, fn() -> Unit {})
+    comma_watch_workspace(sess, comma, ws.id)
+  }
+  if me.workspaces.length() == 0 { comma_reopen_later(sess, comma, 300000) }
+}
+
+/// Run the provider's identify step after startup and on reconnect. A host-side bearer error can serve the cache.
+fn comma_identify(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if sess.stopped { return }
+  if comma.initializing || comma.identifying {
+    comma.identify_again = true
+    return
+  }
+  comma.identifying = true
+  comma.reading_me = true
+  let gen = comma.generation
+  let valid = fn() -> Bool { !sess.stopped && comma.generation == gen }
+  comma_fetch_k(sess, comma, "GET", "/v1/comma/stations/me", None, valid, fn(result : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
+    if !valid() { return }
+    comma.reading_me = false
+    let done = fn() -> Unit {
+      comma.identifying = false
+      comma_continue(sess, comma)
+      let _ = drain_and_emit(sess)
+    }
+    if comma.identify_again {
+      done()
+      return
+    }
+    match result {
+      Err((401, _)) => comma_forget_k(sess, comma, fn(result : Result[Unit, String]) -> Unit { comma_log(result); done() })
+      Err(_) => { comma_retry(sess, comma); done() }
+      Ok(answer) => match sync::comma_cloud_me(answer) {
+        None => done()
+        Some(me) => comma_adopt_k(sess, comma, me, done)
+      }
+    }
+  })
+}
+
+fn comma_account_loaded(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if comma.account_loaded { return }
+  comma.account_loaded = true
+  recover_account_credentials(sess)
+}
+
+fn start_comma_session(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  comma_load_k(sess, fn(loaded : Result[Option[AccountInfo], String]) -> Unit {
+    if sess.stopped { return }
+    let loaded_done = fn() -> Unit {
+      comma.initializing = false
+      comma.identify_again = true
+      comma_continue(sess, comma)
+    }
+    match loaded {
+      Ok(Some(acct)) => comma_mount_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
+        if result.is_ok() { comma_account_loaded(sess, comma) }
+        comma_log(result)
+        loaded_done()
+      })
+      Err(e) => { comma_log(Err(e)); loaded_done() }
+      Ok(None) => { comma_account_loaded(sess, comma); loaded_done() }
+    }
+  })
+}
+
+/// Start the native runtime for a Pion embedding app with the app's Comma session options.
+pub fn start_comma_runtime(dir : String, cloud_origin : String, options : CommaOptions, beta : Bool = false) -> Int {
+  start_runtime(dir, cloud_origin, beta=beta, comma=Some(options))
+}
+
+/// Tell the runtime the app's session changed. Call on the core thread.
+pub fn refresh_comma_runtime() -> Unit {
+  match g_session[0] {
+    Some(sess) => match sess.comma {
+      Some(comma) => {
+        if !comma.initializing && (!comma.identifying || comma.reading_me) {
+          comma.stop()
+          comma.identifying = false
+          comma.identify_again = false
+        }
+        comma_identify(sess, comma)
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+fn comma_signout_finished(sess : RuntimeSession, comma : CommaProvider, waiting : Array[Int64], result : Result[Unit, String]) -> Unit {
+  if sess.stopped { return }
+  comma.identifying = false
+  if result.is_ok() { comma_account_loaded(sess, comma) }
+  for id in waiting {
+    match result {
+      Ok(_) => emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+      Err(e) => emit_call_err(id, "storage_error", e)
+    }
+  }
+  comma_continue(sess, comma)
+}
+
+fn comma_signout_targets(pending : Array[(Int64, String)], active : Option[String]) -> Array[Int64] {
+  let waiting : Array[Int64] = []
+  for call in pending {
+    let (id, sub) = call
+    if active == Some(sub) { waiting.push(id) } else { emit_reply(protocol::CoreEvent::Ok(id, base_codec::json_null(), None)) }
+  }
+  waiting
+}
+
+/// A failed cold read leaves the identity unknown. Check the kept account before honoring a local sign-out.
+fn comma_signout_unloaded_k(sess : RuntimeSession, comma : CommaProvider, pending : Array[(Int64, String)]) -> Unit {
+  comma_load_k(sess, fn(loaded : Result[Option[AccountInfo], String]) -> Unit {
+    if sess.stopped { return }
+    match loaded {
+      Err(e) => {
+        let waiting : Array[Int64] = []
+        for call in pending { let (id, _) = call; waiting.push(id) }
+        comma_retry(sess, comma)
+        comma_signout_finished(sess, comma, waiting, Err(e))
+      }
+      Ok(None) => {
+        let _ = comma_signout_targets(pending, None)
+        comma_signout_finished(sess, comma, [], Ok(()))
+      }
+      Ok(Some(acct)) => {
+        let waiting = comma_signout_targets(pending, Some(acct.sub))
+        if waiting.length() > 0 {
+          comma_purge_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
+            comma_signout_finished(sess, comma, waiting, result)
+          })
+        } else {
+          comma_mount_k(sess, acct, fn(result : Result[Unit, String]) -> Unit {
+            comma.identify_again = true
+            comma_log(result)
+            comma_signout_finished(sess, comma, [], result)
+          })
+        }
+      }
+    }
+  })
+}
+
+/// Lifecycle storage changes run one at a time. Only the identify network phase is preemptible.
+fn comma_continue(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if sess.stopped || comma.initializing || (comma.identifying && !comma.reading_me) { return }
+  if comma.signouts.length() > 0 {
+    let pending = comma.signouts.copy()
+    comma.signouts.clear()
+    let active = sess.core.db_account_sub
+    if active.is_none() && !comma.account_loaded {
+      comma.stop()
+      comma.identifying = true
+      comma.identify_again = false
+      comma_signout_unloaded_k(sess, comma, pending)
+      return
+    }
+    let waiting = comma_signout_targets(pending, active)
+    if waiting.length() > 0 {
+      // Fence a pending identify before waiting for the sign-out marker write.
+      if comma.reading_me { comma.stop() }
+      comma.identifying = true
+      comma.identify_again = false
+      comma_forget_k(sess, comma, fn(result : Result[Unit, String]) -> Unit {
+        comma_signout_finished(sess, comma, waiting, result)
+      }, local=true)
+      return
+    }
+  }
+  if !comma.identifying && comma.identify_again {
+    comma.identify_again = false
+    comma_identify(sess, comma)
+  }
+}

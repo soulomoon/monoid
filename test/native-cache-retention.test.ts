@@ -128,3 +128,49 @@ test("the native cache trims a burst of versions to its budget, oldest first, ne
   assert.equal(left(), "f01");
   assert.equal(["a", "b", "c", "d", "e"].filter((n) => existsSync(recordOf(n))).join(""), "", "their access records go with them");
 });
+
+test("the native cache evicts superseded versions before a slot's sole copy, and publishable parts before local-only parts", (t) => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const cache = mkdtempSync(join(tmpdir(), "native-trim-slots-test-"));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const MB = 1 << 20, MIN = 60 * 1000, now = Date.now();
+  const put = (part: string, target: string, hex: string, agoMin: number) => {
+    const name = `${target}-${hex.repeat(24)}`;
+    const dir = join(cache, part, name);
+    const rec = join(cache, ".access", part, name);
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(cache, ".access", part), { recursive: true });
+    writeFileSync(join(dir, "data"), Buffer.alloc(MB, 1));
+    writeFileSync(rec, "");
+    const at = new Date(now - agoMin * MIN);
+    utimesSync(rec, at, at);
+    return dir;
+  };
+  // Local-only mesh-relay used 4 h ago (only version for its slot); station-pion has 2 superseded + 1 latest version.
+  const relaySole = put("mesh-relay", "darwin-arm64", "a", 4 * 60);
+  const pionOld1 = put("station-pion", "darwin-arm64", "1", 90);
+  const pionOld2 = put("station-pion", "darwin-arm64", "2", 45);
+  const pionLatest = put("station-pion", "darwin-arm64", "3", 20);
+  const trim = (budget: number) => {
+    const r = spawnSync(process.execPath, [join(root, "scripts/native.ts"), "trim"], {
+      cwd: root, encoding: "utf8", env: { ...process.env, STILLFAIL_NATIVE_CACHE: cache, STILLFAIL_NATIVE_CACHE_MAX_BYTES: String(budget) },
+    });
+    assert.equal(r.status, 0, r.stderr);
+  };
+
+  // Budget fits 2 MB (+ metadata): both superseded station-pion versions go first; 4 h old sole mesh-relay stays.
+  trim(Math.round(2.5 * MB));
+  assert.equal(existsSync(pionOld1), false, "older superseded station-pion should be evicted first");
+  assert.equal(existsSync(pionOld2), false, "newer superseded station-pion should be evicted before sole mesh-relay");
+  assert.equal(existsSync(pionLatest), true, "latest station-pion should remain within budget");
+  assert.equal(existsSync(relaySole), true, "sole mesh-relay version must not be evicted ahead of superseded versions");
+
+  // Budget fits 1 MB (+ metadata): publishable latest station-pion is evicted before local-only mesh-relay.
+  trim(Math.round(1.5 * MB));
+  assert.equal(existsSync(pionLatest), false, "publishable latest part should be evicted before local-only mesh-relay");
+  assert.equal(existsSync(relaySole), true, "local-only mesh-relay should survive while budget allows");
+
+  // Extreme budget (1 byte): even sole local-only mesh-relay older than 15 min is evicted to respect the budget.
+  trim(1);
+  assert.equal(existsSync(relaySole), false, "sole local-only part must still be evicted when still over budget");
+});

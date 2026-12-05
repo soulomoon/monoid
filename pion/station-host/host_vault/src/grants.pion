@@ -1,0 +1,256 @@
+import "base_codec"
+import "jscase"
+import "sql_db"
+import "station_vault"
+
+// Read all session credentials inside the same transaction as the grant change.
+// Older rows without ws belong to the station's configured home workspace.
+pub struct Caller {
+  pub token : String
+  pub workspace : String
+}
+pub enum GrantError {
+  Refused(Int, String)
+  Storage
+}
+fn storage(_ : sql_db::SqlError) -> GrantError { GrantError::Storage }
+fn text(s : String) -> base_codec::Json { base_codec::json_str(s) }
+fn field(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+fn row_text(row : Map[String, base_codec::Json], k : String) -> String {
+  match row.get(k) {
+    Some(Str(s)) => s
+    _ => ""
+  }
+}
+fn from_row(row : Map[String, base_codec::Json], k : String) -> Result[base_codec::Json, GrantError] {
+  match base_codec::json_parse(row_text(row, k)) {
+    Ok(v) => Ok(v)
+    _ => Err(Storage)
+  }
+}
+fn arr(j : base_codec::Json, k : String) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(j, k) {
+    Some(Arr(xs)) => {
+      for x in xs {
+        match x {
+          Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+fn strings(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for x in xs { out.push(text(x)) }
+  base_codec::json_arr(out)
+}
+
+pub fn authenticate(db : sql_db::Db, caller : Caller, home : String) -> Result[String, GrantError] {
+  if !valid_workspace(caller.workspace) { return Err(Refused(400, "invalid workspace")) }
+  if caller.token == "" || caller.token.starts_with("revoked:") {
+    return Err(Refused(401, "session token required"))
+  }
+  match db.first("SELECT key FROM sessions WHERE token=? AND COALESCE(ws,?)=? AND archived_at IS NULL", [text(caller.token), text(home), text(caller.workspace)]) {
+    Ok(Some(row)) => Ok(row_text(row, "key"))
+    Ok(None) => Err(Refused(401, "session token is no longer valid"))
+    Err(_) => Err(Storage)
+  }
+}
+
+// The plain library owner and its listing come from storage, never the request.
+pub struct UseRequest {
+  pub id : String
+  pub item : String
+  pub mode : String
+  pub hosts : Array[String]
+  pub reason : String
+  pub command : String
+}
+struct Item {
+  filename : String
+  username : String
+  owner : String
+  value : String
+  listing : base_codec::Json
+  lasts : String
+  // What a command on another station is sent with it (`vault.run` `secret`): its kind, name and fields.
+  secret : base_codec::Json
+}
+
+// The field of a secret of `kind` its commands are given (keeper.ts `valueOf`).
+fn value_field(kind : String) -> Option[String] {
+  match kind {
+    "token" => Some("value")
+    "login" => Some("password")
+    "ssh_key" => Some("private_key")
+    "file" => Some("content")
+    "browser" => Some("cookies")
+    _ => None
+  }
+}
+fn load_item(db : sql_db::Db, ws : String, id : String) -> Result[Item, GrantError] {
+  let row = match db.first("SELECT p.body,p.owner,l.lasts FROM vault_plain p LEFT JOIN vault_plain_lasts l ON p.ws=l.ws AND p.owner=l.owner WHERE p.ws=? AND p.id=?", [text(ws), text(id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err(Refused(404, "item unavailable"))
+    Err(_) => return Err(Storage)
+  }
+  let body = from_row(row, "body")?
+  match base_codec::json_get(body, "deleted") {
+    Some(Bool(true)) => return Err(Refused(404, "item deleted"))
+    _ => ()
+  }
+  let listing = base_codec::json_get(body, "listing").unwrap_or(base_codec::Json::Null)
+  let owner = row_text(row, "owner")
+  if owner == "" || field(body, "owner") != owner { return Err(Refused(403, "invalid item owner")) }
+  let f = base_codec::json_get(body, "fields").unwrap_or(base_codec::Json::Null)
+  let name = match value_field(field(body, "kind")) { Some(n) => n; None => return Err(Refused(403, "unknown item kind")) }
+  let value = field(f, name)
+  if value == "" { return Err(Refused(403, "item has no value")) }
+  let item_limit = field(listing, "lasts")
+  let lasts = if item_limit == "" { row_text(row, "lasts") } else { item_limit }
+  let secret = base_codec::json_obj([("kind",text(field(body,"kind"))),("name",text(field(body,"name"))),("fields",f)])
+  Ok(Item::{ filename:field(f,"filename"), username:field(f,"username"), owner: owner, value: value, listing: listing, lasts: lasts, secret: secret })
+}
+
+fn check_listing(item : Item, mode : String, hosts : Array[String]) -> Result[Unit, GrantError] {
+  if !arr(item.listing, "modes").contains(mode) { return Err(Refused(403, "delivery mode unavailable")) }
+  let allowed = arr(item.listing, "hosts")
+  if (mode == "proxy" || mode == "browser") && hosts.length() == 0 {
+    return Err(Refused(403, "approved hosts required"))
+  }
+  for h in hosts {
+    if !station_vault::is_valid_vault_host_pattern(h) || !(allowed.contains(h) || (!h.starts_with("*.") && station_vault::host_allowed(h, allowed))) {
+      return Err(Refused(403, "host outside listing"))
+    }
+  }
+  Ok(())
+}
+
+fn insert_request(tx : sql_db::Db, ws : String, session : String, vault_id : String,
+  item : Item, q : UseRequest, box : String, now : Int64) -> Result[Unit, GrantError] {
+  let hosts = if q.hosts.length() == 0 && (q.mode == "proxy" || q.mode == "browser") {
+    arr(item.listing, "hosts")
+  } else { q.hosts }
+  check_listing(item, q.mode, hosts)?
+  let fields = [
+    ("id", text(q.id)), ("ws", text(ws)), ("session", text(session)), ("chat", text(session)),
+    ("vault", text(vault_id)), ("item", text(q.item)), ("mode", text(q.mode)), ("hosts", strings(hosts)),
+    ("reason", text(q.reason)), ("command", text(q.command)), ("box", text(box)),
+    ("at", base_codec::json_int64(now)), ("status", text("pending")),
+  ]
+  if vault_id == "plain" { fields.push(("owner", text(item.owner))) }
+  let sql = "INSERT INTO vault_requests(ws,id,session,status,body) SELECT ?1,?2,?3,'pending',?4 " +
+  "WHERE NOT EXISTS (SELECT 1 FROM vault_grants WHERE ws=?1 AND id=?2) ON CONFLICT(ws,id) DO NOTHING"
+  let body = base_codec::json_stringify(base_codec::json_obj(fields))
+  match write_request(tx, sql, [text(ws), text(q.id), text(session), text(body)]) {
+    Ok(1) => Ok(())
+    Ok(_) => Err(Refused(409, "request already exists"))
+    Err(_) => Err(Storage)
+  }
+}
+
+pub fn request_plain(db : sql_db::Db, caller : Caller, home : String, q : UseRequest, now : Int64, plain_allowed : () -> Bool) -> Result[Unit, GrantError] {
+  db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, GrantError] {
+    let session = authenticate(tx, caller, home)?
+    if !plain_allowed() || q.id == "" || q.reason == "" { return Err(Refused(403, "plain request unavailable")) }
+    let ws = caller.workspace
+    let item = load_item(tx, ws, q.item)?
+    insert_request(tx, ws, session, "plain", item, q, "", now)
+  }, storage)
+}
+
+pub enum Decision {
+  Deny
+  Once
+  Fixed(String, Int)
+  Idle(String, Int)
+}
+fn scope_rank(s : String) -> Int {
+  match s {
+    "once" => 1
+    "hour" => 2
+    "chat" => 3
+    _ => 0
+  }
+}
+
+pub fn decide_plain(db : sql_db::Db, ws : String, home : String, member_email : String, id : String, d : Decision, now : Int64, plain_allowed : () -> Bool) -> Result[Unit, GrantError] {
+  if !valid_workspace(ws) { return Err(Refused(400, "invalid workspace")) }
+  db.tx_err(fn(tx : sql_db::Db) -> Result[Unit, GrantError] {
+    let row = match tx.first("SELECT r.body,r.session FROM vault_requests r JOIN sessions s ON s.key=r.session WHERE r.ws=? AND r.id=? AND r.status='pending' AND s.archived_at IS NULL AND COALESCE(s.ws,?)=r.ws", [text(ws), text(id), text(home)]) {
+      Ok(Some(r)) => r
+      Ok(None) => return Err(Refused(409, "request is no longer pending"))
+      Err(_) => return Err(Storage)
+    }
+    let r = from_row(row, "body")?
+    let session = row_text(row, "session")
+    if field(r, "session") != session || field(r, "ws") != ws || field(r, "id") != id || field(r, "vault") != "plain" || field(r, "owner") != jscase::lower(member_email) || member_email == "" {
+      return Err(Refused(403, "only the owner can decide"))
+    }
+    for key in ["save", "describe", "browse", "cross", "remove"] {
+      match base_codec::json_get(r, key) {
+        None | Some(Null) => ()
+        _ => return Err(Refused(403, "ordinary use requests only"))
+      }
+    }
+    if integer(r, "at").unwrap_or(0L) + 86400L <= now { return Err(Refused(409, "request expired")) }
+    let approved = match d {
+      Deny => false
+      _ => true
+    }
+    let status = if approved { "granted" } else { "denied" }
+    match write_request(tx, "UPDATE vault_requests SET status=?,body=json_set(body,'$.status',?) WHERE ws=? AND id=? AND status='pending'", [text(status), text(status), text(ws), text(id)]) {
+      Ok(1) => ()
+      _ => return Err(Storage)
+    }
+    if !approved { return Ok(()) }
+    if !plain_allowed() { return Err(Refused(403, "plain library unavailable")) }
+    let item = load_item(tx, ws, field(r, "item"))?
+    if item.owner != field(r, "owner") { return Err(Refused(403, "owner changed")) }
+    let hosts = arr(r, "hosts")
+    check_listing(item, field(r, "mode"), hosts)?
+    let seconds = match d {
+      Once => 3600
+      Fixed(_, n) | Idle(_, n) => n
+      Deny => 0
+    }
+    if seconds < 1 || seconds > 2592000 { return Err(Refused(400, "invalid grant timeout")) }
+    let scope_name = match d {
+      Once => "once"
+      Fixed(s, _) | Idle(s, _) => s
+      Deny => ""
+    }
+    if scope_name != "once" && scope_name != "hour" && scope_name != "chat" {
+      return Err(Refused(400, "invalid grant scope"))
+    }
+    match d {
+      Fixed("once", _) | Idle("once", _) => return Err(Refused(400, "once grants have no timeout"))
+      _ => ()
+    }
+    if scope_name == "hour" && seconds > 3600 { return Err(Refused(400, "timeout exceeds the approved hour")) }
+    if item.lasts != "" && scope_rank(item.lasts) < scope_rank(scope_name) {
+      return Err(Refused(403, "scope exceeds item limit"))
+    }
+    let grant : Array[(String, base_codec::Json)] = [("v", base_codec::json_int(1)), ("ws", text(ws)), ("request", text(id)), ("vault", text("plain")), ("item", text(field(r, "item"))), ("mode", text(field(r, "mode"))), ("hosts", strings(hosts)), ("scope", text(scope_name)), ("at", base_codec::json_int64(now)), ("exp", base_codec::json_int64(now + seconds.to_int64()))]
+    match d {
+      Fixed(_, _) | Idle(_, _) => grant.push(("timeout", base_codec::json_obj([("kind", text(match d {
+        Idle(_, _) => "idle"
+        _ => "fixed"
+      })), ("seconds", base_codec::json_int(seconds))])))
+      _ => ()
+    }
+    match tx.run("INSERT INTO vault_grants(ws,id,session,body) SELECT ws,id,session,json_object('request',json(body),'grant',json(?),'uses',0) FROM vault_requests WHERE ws=? AND id=?", [text(base_codec::json_stringify(base_codec::Json::Obj(grant))), text(ws), text(id)]) {
+      Ok(1) => Ok(())
+      _ => Err(Storage)
+    }
+  }, storage)
+}

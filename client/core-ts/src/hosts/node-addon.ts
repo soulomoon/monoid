@@ -27,7 +27,7 @@ type NEndpoint = {
   connect(addr: IrohAddr, alpn: Buffer, additional?: Buffer[]): Promise<NConnection>;
   accept(): Promise<(NConnection & { alpn(): Buffer }) | null>;
   addAddr(addr: IrohAddr): void;
-  networkChange(): Promise<void>;
+  networkChange(reconnectRelays?: boolean): Promise<void>;
   relayStatus(): { url: string; connected: boolean }[];
   close(): Promise<void>;
 };
@@ -43,6 +43,7 @@ export type Addon = {
     lookup?: boolean;
     dht?: boolean;
     relayOnly?: boolean;
+    relayToken?: string;
   }): Promise<NEndpoint>;
 };
 
@@ -70,7 +71,11 @@ export function addonIroh(addon: Addon): Iroh {
         lookup: o.lookup,
         ...(o.dht === false ? { dht: false } : {}),
         relayOnly: o.relayOnly,
+        ...(o.relayToken ? { relayToken: o.relayToken } : {}),
       }) as Promise<BoundEndpoint>,
     (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    // (its `insertRelay` gives the relays a relay token as it comes: `Mesh.relayToken`; with no `setDisabledRelays`
+    // of the shell's shape it keeps no hot relays, `Mesh` asking all three)
+    { relayControls: true },
   );
 }

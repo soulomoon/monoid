@@ -15,6 +15,7 @@ Prints the catalogue's files (sizes and hashes) to put in fonts.ts. --put puts w
 (cloud/'s, logged in); --previews only the previews (the pages' words changed: each is named by its hash, the
 rest stays). A face's files never change once put: a new version of it is a new <version>."""
 import concurrent.futures
+import base64
 import gzip
 import hashlib
 import io
@@ -225,8 +226,8 @@ def make(face) -> dict:
     return {"id": fid, "version": version, "family": family, "files": files, "preview": shown, "previewBytes": size}
 
 
-# The share card's face (apps/mbui/src/sfpages/stations_now.mbt night_look; 2026-10-31 用户 chose it from drawn
-# versions: 霞鹜文楷 with EB Garamond): one file a weight, the app carrying it (apps/mbui/src/sfbase/share_face.mbt), so
+# The share card's face (pion/app's sfpages stations_now night_look; 2026-10-31 用户 chose it from drawn versions:
+# 霞鹜文楷 with EB Garamond): one file a weight, the app carrying it (pion/app/packages/sfapp_assets_native), so
 # the card is the same on every device whatever face its app is set in. A host face is one font (no fallback of its
 # own), so the two are made one: EB Garamond's Latin, grown by SHARE_GROW to stand as tall as 文楷's (its x-height
 # is 400 of 1000, 文楷's 468), and 文楷's characters of the card's words alone (the catalogs' words the core says the
@@ -243,10 +244,10 @@ SHARE_LATIN = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + [0x2013, 0x20
 # 文楷's though under 0x2E80: … as the card's words say it, as Chinese does (「……」, its dots in the middle), not EB
 # Garamond's on the line
 SHARE_FROM_CJK = "…"
-SHARE_OUT = ROOT / "apps/mbui/src/sfbase/share_face.mbt"
-# Looks whose words the app does not carry a face for (千恋＊万花's, apps/mbui/src/sfpages/share_senren.mbt): the face with
+SHARE_OUT = ROOT / "pion/app/packages/sfapp_assets_native/src/share_face.pion"
+# Looks whose words the app does not carry a face for (千恋＊万花's, pion/app's sfpages share_senren): the face with
 # their characters too is put on still.fail's site beside their pictures (SHARE_SITE/face-<weight>.gz, the drawing's
-# number as share_senren.mbt's senren_drawn), had as the card is drawn in one of them (@sfbase.share_face_whole)
+# number as share_senren's senren_drawn), had as the card is drawn in one of them (sfbase's share_face_whole)
 SHARE_SITE_KEYS = ("web-main.stations.shareSenren.", "web-main.stations.shareLook.senren-", "web-main.stations.shareGroup.")
 SHARE_SITE = ROOT / "web/public/share-looks/1"
 
@@ -314,12 +315,14 @@ def share_one(weight: int, latin_url: str, cjk_url: str, site: bool) -> bytes:
 
 
 def share() -> None:
-    """Writes SHARE_OUT: each weight's file, gzipped, as a Bytes literal (as inter_face.mbt keeps Inter); and the site's,
-    each gzipped in SHARE_SITE."""
+    """Writes SHARE_OUT: each weight's file, gzipped, base64 in 16 KB strings (pionc formats and compiles them quickly),
+    what it decodes to said above it (pion/app/scripts/assets checks it); and the site's, each gzipped in SHARE_SITE."""
     lines = [
         "// The share card's face: EB Garamond's Latin (grown to stand as tall as 霞鹜文楷's) and 霞鹜文楷's characters of the",
         "// card's words, one file a weight (SIL Open Font License, both). Made by scripts/fonts.py --share (do not edit: make",
         "// it again when the card's words change; a character not here is drawn in the system's face).",
+        "",
+        'import "base64"',
         "",
     ]
     for weight, latin_url, cjk_url in SHARE_FACE:
@@ -329,8 +332,11 @@ def share() -> None:
         data = share_one(weight, latin_url, cjk_url, False)
         gz = gzip.compress(data, 9, mtime=0)
         print(f"share {weight}: {len(data)} bytes, {len(gz)} gzipped, sha256 {hashlib.sha256(data).hexdigest()}", file=sys.stderr)
-        lit = "".join(chr(b) if 0x20 <= b < 0x7F and b not in (0x22, 0x5C) else "\\x%02x" % b for b in gz)
-        lines += ["///|", "// kept across runs: a file's bytes, never written", f'let share_{weight}_gz : Bytes = b"{lit}"', ""]
+        b64 = base64.b64encode(gz).decode()
+        lines += [f"// Decoded length: {len(gz)} bytes | SHA-256: {hashlib.sha256(gz).hexdigest()}",
+                  f"pub fn share_{weight}_gz() -> Bytes {{", "  let sb = StringBuilder::new()"]
+        lines += [f'  sb.write_string("{b64[i:i + 16384]}")' for i in range(0, len(b64), 16384)]
+        lines += ["  match base64::decode(sb.to_string()) {", "    Ok(b) => b", '    Err(_) => "".to_bytes()', "  }", "}", ""]
     SHARE_OUT.write_text("\n".join(lines))
 
 

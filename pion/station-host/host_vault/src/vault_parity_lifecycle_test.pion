@@ -1,0 +1,277 @@
+import "base_codec"
+import "crypto"
+import "form"
+import "host_runtime"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+fn lc_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)")
+  let _ = db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)")
+  let _ = db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)")
+  let _ = db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, text TEXT, card TEXT, at INTEGER)")
+  match ensure_vault_use_index_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  db
+}
+
+fn lc_seed_plain_grant(
+  db : sql_db::Db,
+  ws : String,
+  id : String,
+  session : String,
+  owner : String,
+  item_id : String,
+  scope_name : String,
+  exp : Int64,
+  until : Int64,
+  idle_secs : Int64,
+  run_on_id : String = "",
+) -> Unit {
+  let run_on = if run_on_id == "" {
+    base_codec::json_null()
+  } else {
+    base_codec::json_obj([("id", text(run_on_id)), ("name", text("remote-st"))])
+  }
+  let req = base_codec::json_obj([
+    ("ws", text(ws)), ("id", text(id)), ("session", text(session)), ("vault", text("plain")),
+    ("item", text(item_id)), ("mode", text("env")), ("owner", text(owner)), ("status", text("granted")),
+    ("runOn", run_on),
+  ])
+  let g_fields : Array[(String, base_codec::Json)] = [
+    ("ws", text(ws)), ("request", text(id)), ("vault", text("plain")), ("item", text(item_id)),
+    ("mode", text("env")), ("hosts", base_codec::json_arr([])), ("scope", text(scope_name)),
+    ("exp", base_codec::json_int64(exp)),
+  ]
+  if idle_secs > 0L {
+    g_fields.push(("timeout", base_codec::json_obj([("kind", text("idle")), ("seconds", base_codec::json_int64(idle_secs))])))
+  }
+  let stored = base_codec::json_obj([
+    ("request", req),
+    ("grant", base_codec::json_obj(g_fields)),
+    ("uses", base_codec::json_int(0)),
+    ("until", base_codec::json_int64(until)),
+  ])
+  let _ = db.run("INSERT OR REPLACE INTO vault_grants(ws,id,session,body) VALUES(?,?,?,?)", [text(ws), text(id), text(session), text(base_codec::json_stringify(stored))])
+  let _ = db.run("INSERT OR REPLACE INTO vault_requests(ws,id,session,status,body) VALUES(?,?,?,'granted',?)", [text(ws), text(id), text(session), text(base_codec::json_stringify(req))])
+}
+
+test "parity(vault-once-handover): claim_plain one-use grant spent once, second claim refused, run_active checks live state" {
+  let db = lc_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", [])
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s2','w1','tok2','bob@x.test',NULL)", [])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_once\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  lc_seed_plain_grant(db, "w1", "g_once", "s1", "alice@x.test", "i1", "once", 2000L, 2000L, 0L)
+  let c1 = Caller::{ token: "tok1", workspace: "w1" }
+  let c2 = Caller::{ token: "tok2", workspace: "w1" }
+  // Other session refused
+  debug_assert(match claim_plain(db, c2, "w1", "g_once", "env", 1000L, fn() -> Bool { true }) { Err(Refused(403, m)) => m.contains("another session"); _ => false }, "cross-session refused")
+  // First claim succeeds
+  let run = match claim_plain(db, c1, "w1", "g_once", "env", 1000L, fn() -> Bool { true }) { Ok(r) => r; Err(e) => panic(grant_error(e)) }
+  debug_assert(run.secret == "sk_once", "secret claimed")
+  debug_assert(run_active(db, c1, "w1", run, 1000L, fn() -> Bool { true }), "run active before expiry")
+  debug_assert(!run_active(db, c1, "w1", run, 2000L, fn() -> Bool { true }), "run inactive at expiry")
+  // Second claim on same one-use grant refused (handover safe: persisted in SQLite uses=1)
+  debug_assert(match claim_plain(db, c1, "w1", "g_once", "env", 1001L, fn() -> Bool { true }) { Err(Refused(403, m)) => m.contains("one use"); _ => false }, "second one-use claim refused")
+  db.close()
+}
+
+test "parity(vault-grant-forget-bounded): revoke_plain deletes only (ws,id) for owner via PK, preserves other workspaces and non-plain grants" {
+  let db = lc_db()
+  lc_seed_plain_grant(db, "w1", "mine", "s1", "alice@x.test", "i1", "chat", 5000L, 5000L, 0L)
+  lc_seed_plain_grant(db, "other", "mine", "s1", "alice@x.test", "i1", "chat", 5000L, 5000L, 0L)
+  let _ = db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w1','enc1','s1',?)", [text("{\"request\":{\"owner\":\"alice@x.test\"},\"grant\":{\"vault\":\"v_enc\"}}")])
+  // EXPLAIN QUERY PLAN uses primary key (ws, id)
+  let plan = match db.all("EXPLAIN QUERY PLAN DELETE FROM vault_grants WHERE ws=? AND id=?", [text("w1"), text("mine")]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut uses_pk = false
+  for r in plan { if row_text(r, "detail").contains("ws=? AND id=?") { uses_pk = true } }
+  debug_assert(uses_pk, "delete uses PK (ws,id)")
+  // Wrong owner cannot revoke
+  debug_assert(match revoke_plain(db, "w1", "mine", "bob@x.test") { Ok(false) => true; _ => false }, "wrong owner no-op")
+  // Non-plain grant untouched by revoke_plain
+  debug_assert(match revoke_plain(db, "w1", "enc1", "alice@x.test") { Ok(false) => true; _ => false }, "non-plain untouched")
+  // Owner revokes w1/mine without touching other/mine
+  debug_assert(match revoke_plain(db, "w1", "mine", "Alice@X.test") { Ok(true) => true; _ => false }, "owner revokes w1/mine")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='other' AND id='mine'", []).unwrap_or(None).is_some(), "other workspace grant preserved")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='enc1'", []).unwrap_or(None).is_some(), "encrypted grant preserved")
+  db.close()
+}
+
+test "parity(vault-restore-startup): restore_plain keyset batching removes expired/archived/missing-session grants, keeps live and non-plain grants" {
+  let db = lc_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_live','w1','t1','a@x',NULL)", [])
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_arch','w1','t2','a@x',100)", [])
+  // Seed expired, archived, missing-session, live-future, and non-plain grants (>32 to exercise keyset batching)
+  let far_future = 4102444800L // year 2100
+  for i in 0..<40 {
+    lc_seed_plain_grant(db, "w1", "g_exp_" + i.to_string(), "s_live", "a@x", "i1", "hour", 10L, 10L, 0L)
+  }
+  lc_seed_plain_grant(db, "w1", "g_arch", "s_arch", "a@x", "i1", "chat", far_future, far_future, 0L)
+  lc_seed_plain_grant(db, "w1", "g_miss", "s_gone", "a@x", "i1", "chat", far_future, far_future, 0L)
+  lc_seed_plain_grant(db, "w1", "g_keep", "s_live", "a@x", "i1", "chat", far_future, far_future, 0L)
+  let _ = db.run("INSERT INTO vault_grants(ws,id,session,body) VALUES('w1','g_enc','s_live',?)", [text("{\"grant\":{\"vault\":\"v_enc\",\"exp\":10}}")])
+  let mut after = 0L
+  let mut batches = 0
+  while true {
+    let next = match restore_plain_batch(db, 1000L, after) { Ok(n) => n; Err(e) => panic(e.message) }
+    if next == after { break }
+    after = next
+    batches = batches + 1
+  }
+  debug_assert(batches >= 2, "keyset pagination ran across >32 grants")
+  let left = match db.all("SELECT id FROM vault_grants WHERE ws='w1' ORDER BY id", []) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let ids : Array[String] = []
+  for r in left { ids.push(row_text(r, "id")) }
+  debug_assert(ids == ["g_enc", "g_keep"], "only non-plain and live grants remain")
+  // Enclosing transaction compatibility: restore_plain_batch runs via savepoint inside db.tx_err and rolls back with outer tx
+  lc_seed_plain_grant(db, "w1", "g_exp_outer", "s_live", "a@x", "i1", "hour", 10L, 10L, 0L)
+  let rolled : Result[Unit, String] = db.tx_err(fn(_tx : sql_db::Db) -> Result[Unit, String] {
+    let mut cur = 0L
+    while true {
+      let nx = match restore_plain_batch(db, 1000L, cur) { Ok(n) => n; Err(e) => return Err(e.message) }
+      if nx == cur { break }
+      cur = nx
+    }
+    debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_exp_outer'", []).unwrap_or(None).is_none(), "deleted inside outer tx")
+    Err("rollback outer")
+  }, fn(e : sql_db::SqlError) -> String { e.message })
+  debug_assert(rolled == Err("rollback outer"), "outer tx rolled back cleanly without nested-tx error")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='g_exp_outer'", []).unwrap_or(None).is_some(), "expired row restored on outer rollback")
+  db.close()
+}
+
+test "parity(vault-keeper-and-held): claim_plain idle renewal vs fixed deadline, GrantStore session isolation/expiry/revoke" {
+  let db = lc_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", [])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_idle\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  // Idle hour grant (seconds=3600) renews `until` on claim; fixed grant keeps original `exp`
+  lc_seed_plain_grant(db, "w1", "g_idle", "s1", "alice@x.test", "i1", "hour", 1500L, 1500L, 3600L)
+  lc_seed_plain_grant(db, "w1", "g_fixed", "s1", "alice@x.test", "i1", "hour", 1500L, 1500L, 0L)
+  let c1 = Caller::{ token: "tok1", workspace: "w1" }
+  let r_idle = match claim_plain(db, c1, "w1", "g_idle", "env", 1000L, fn() -> Bool { true }) { Ok(r) => r; Err(e) => panic(grant_error(e)) }
+  debug_assert(r_idle.until == 4600L, "idle grant renewed to now + 3600")
+  let r_fixed = match claim_plain(db, c1, "w1", "g_fixed", "env", 1000L, fn() -> Bool { true }) { Ok(r) => r; Err(e) => panic(grant_error(e)) }
+  debug_assert(r_fixed.until == 1500L, "fixed grant stays at exp")
+  // station_vault::GrantStore session isolation, list_for_session, revoke_session, and expiry
+  let gs = station_vault::GrantStore::new()
+  let sf : Map[String, String] = Map::new()
+  sf.set("value", "sk_secret_val")
+  let sec = station_vault::VaultSecret::{ kind: "token", name: "Tok", fields: sf }
+  debug_assert(gs.register(station_vault::GrantRecord::{
+    id: "ga",
+    session: "s1",
+    mode: station_vault::DeliveryMode::Env,
+    grant_scope: station_vault::GrantScope::Chat,
+    hosts: [],
+    env_var: None,
+    secret: sec,
+    expires_sec: 5000L,
+    idle_sec: 0L,
+    uses: 0,
+    revoked: false,
+  }, 1000L).is_ok(), "register ga")
+  debug_assert(gs.register(station_vault::GrantRecord::{
+    id: "gb",
+    session: "s2",
+    mode: station_vault::DeliveryMode::Env,
+    grant_scope: station_vault::GrantScope::Chat,
+    hosts: [],
+    env_var: None,
+    secret: sec,
+    expires_sec: 5000L,
+    idle_sec: 0L,
+    uses: 0,
+    revoked: false,
+  }, 1000L).is_ok(), "register gb")
+  debug_assert(gs.list_for_session("s1", 1000L).length() == 1, "s1 sees only ga")
+  debug_assert(gs.list_for_session("s2", 1000L).length() == 1, "s2 sees only gb")
+  debug_assert(gs.revoke_session("s1") == 1, "revoke s1")
+  debug_assert(gs.list_for_session("s1", 1000L).length() == 0 && gs.list_for_session("s2", 1000L).length() == 1, "s2 untouched")
+  debug_assert(gs.purge_expired(6000L) == 1 && gs.len() == 0, "purge_expired clears expired")
+  db.close()
+}
+
+test "parity(vault-elsewhere): RunGrant::incoming validates remote secret payload and claim_plain enforces runOn station metadata" {
+  let ok_sec = base_codec::json_obj([("kind", text("token")), ("name", text("T")), ("fields", base_codec::json_obj([("value", text("v123"))]))])
+  let g = match RunGrant::incoming("g1", "env", ["api.example.com"], ok_sec) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(g.secret == "v123" && g.mode == "env", "incoming token parsed")
+  let empty_sec = base_codec::json_obj([("kind", text("token")), ("name", text("T")), ("fields", base_codec::json_obj([]))])
+  debug_assert(RunGrant::incoming("g1", "env", [], empty_sec).is_err(), "empty value refused")
+  // claim_plain carries runOn station id and refuses malformed non-null runOn without id
+  let db = lc_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", [])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_rem\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  lc_seed_plain_grant(db, "w1", "g_rem", "s1", "alice@x.test", "i1", "hour", 5000L, 5000L, 0L, run_on_id="st_remote_1")
+  let claimed = match claim_plain(db, Caller::{ token: "tok1", workspace: "w1" }, "w1", "g_rem", "env", 1000L, fn() -> Bool { true }) { Ok(r) => r; Err(e) => panic(grant_error(e)) }
+  debug_assert(claimed.run_on == "st_remote_1" && claimed.run_on_name == "remote-st", "runOn preserved")
+  db.close()
+}
+
+test "parity(vault-outcome-outbox): decide_plain and deny_plain_any atomicity, competing decision refused, removed item cannot be granted" {
+  let db = lc_db()
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@x.test',NULL)", [])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,version,body) VALUES('w1','i1','alice@x.test',0,?)", [text("{\"id\":\"i1\",\"owner\":\"alice@x.test\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"sk_1\"},\"listing\":{\"name\":\"API\",\"kind\":\"token\",\"modes\":[\"env\"],\"hosts\":[]}}")])
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let q1 = UseRequest::{ id: "r_out1", item: "i1", mode: "env", hosts: [], reason: "test", command: "" }
+  debug_assert(request_plain(db, caller, "w1", q1, 1000L, fn() -> Bool { true }).is_ok(), "request 1")
+  // Denying closes request; competing grant afterwards is refused
+  debug_assert(deny_plain_any(db, "w1", "w1", "alice@x.test", "r_out1", None).is_ok(), "deny succeeds")
+  debug_assert(decide_plain(db, "w1", "w1", "alice@x.test", "r_out1", Decision::Once, 1001L, fn() -> Bool { true }).is_err(), "competing grant after denial refused")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='r_out1'", []).unwrap_or(None).is_none(), "no grant left after denial")
+  // Removed item cannot be granted
+  let q2 = UseRequest::{ id: "r_out2", item: "i1", mode: "env", hosts: [], reason: "test", command: "" }
+  debug_assert(request_plain(db, caller, "w1", q2, 1002L, fn() -> Bool { true }).is_ok(), "request 2")
+  let _ = db.run("DELETE FROM vault_plain WHERE ws='w1' AND id='i1'", [])
+  debug_assert(decide_plain(db, "w1", "w1", "alice@x.test", "r_out2", Decision::Once, 1003L, fn() -> Bool { true }).is_err(), "removed item cannot be granted")
+  debug_assert(db.first("SELECT 1 FROM vault_grants WHERE ws='w1' AND id='r_out2'", []).unwrap_or(None).is_none(), "no unauthorized grant left")
+  db.close()
+}
+
+test "parity(vault-core-personal-lock-recovery): seal/open context binding, no-lock 409 vault_needs_lock, workspace_check_lock, and recovery convergence" {
+  // 1. Sealed box roundtrip + wrong context rejection
+  let sk = Bytes::new(32)
+  for i in 0..<32 { sk[i] = (i + 11) as Byte }
+  let pk = match crypto::x25519_public_key(sk) { Ok(k) => k; Err(_) => panic("pk") }
+  let pub_str = "x25519:" + base_codec::hex_encode(pk)
+  let ct = match seal_to_box(pub_str, "ctx-a", "hello secret".to_bytes()) { Ok(c) => c; Err(e) => panic(grant_error(e)) }
+  let opened = match open_sealed_bytes(sk, "ctx-a", ct) { Ok(p) => p; Err(e) => panic(grant_error(e)) }
+  debug_assert(sql_db::decode_utf8_lossy_bytes(opened) == "hello secret", "seal/open roundtrip")
+  debug_assert(open_sealed_bytes(sk, "ctx-b", ct).is_err(), "wrong context fails closed")
+  // 2. Routes without pinned lock return 409 vault_needs_lock
+  let (db, store) = p_db()
+  let ctx_nolock = p_ctx(store, fn(_w : String) -> Option[lock::LockState] { None })
+  let r_nl = station_vault::handle_get_vaults(ctx_nolock, p_viewer("w", "alice", "owner", p_rep("11", 32)))
+  debug_assert(r_nl.status == 409 && form::json_stringify(r_nl.body).contains("vault_needs_lock"), "no lock -> 409 vault_needs_lock")
+  // 3. workspace_check_lock outside security mode (genesis == "") admits workspace members added by admin
+  let seed_a = test_seed32(81)
+  let (st, _, dev_a, _) = test_make_signed_genesis("w_pl", "alice", "a@x", p_rep("11", 32), seed_a)
+  let personal_st = lock::LockState::{
+    ws: st.ws, genesis: "", head: st.head, seq: st.seq, origins: st.origins, rp_id: st.rp_id,
+    cloud_keys: st.cloud_keys, signed: st.signed, members: st.members, devices: st.devices,
+    extra_devices: st.extra_devices, stations: st.stations, gateways: st.gateways,
+    passkeys: st.passkeys, sign_keys: st.sign_keys, persons: st.persons, moved: st.moved, disabled: false,
+  }
+  let v_ws = p_make_vault("w_pl", "v_01HZZZZZZZZZZZZZZZZZZZZZZ9", 0.0, "alice", "Team", ["alice", "unseen_member"], 0.0, 100.0, seed_a, vscope="workspace")
+  let widened = station_vault::workspace_check_lock(personal_st, None, v_ws)
+  debug_assert(widened.members.get("unseen_member").is_some(), "workspace_check_lock adds unseen member outside security mode")
+  // 4. Dual-station concurrent recovery convergence via ?copy=1 (deterministic vault_supersedes winner)
+  let ctx_l = p_ctx(store, fn(_w : String) -> Option[lock::LockState] { Some(st) })
+  let vid = "v_01HZZZZZZZZZZZZZZZZZZZZZZ8"
+  let v0 = p_make_vault("w_pl", vid, 0.0, "alice", "Rec", ["alice"], 0.0, 100.0, seed_a)
+  let b1 = p_make_vault("w_pl", vid, 1.0, "alice", "RecB1", ["alice"], 1.0, 101.0, seed_a)
+  let b2 = p_make_vault("w_pl", vid, 1.0, "alice", "RecB2", ["alice"], 1.0, 101.0, seed_a)
+  let (win, lose) = if station_vault::vault_supersedes(b1, b2) { (b1, b2) } else { (b2, b1) }
+  debug_assert(station_vault::handle_put_vault(ctx_l, p_viewer("w_pl", "alice", "owner", dev_a), v0, []).status == 200, "put v0")
+  debug_assert(station_vault::handle_put_vault(ctx_l, p_viewer("w_pl", "alice", "owner", dev_a), lose, []).status == 200, "put lose")
+  debug_assert(station_vault::handle_put_vault(ctx_l, p_viewer("w_pl", "alice", "owner", dev_a), win, [("copy", "1")]).status == 200, "copy=1 converges to deterministic winner")
+  let final_v = match store.vault("w_pl", vid) { Ok(Some(v)) => v; _ => panic("final_v") }
+  debug_assert(form::json_stringify(final_v) == form::json_stringify(win), "converged to winner")
+  db.close()
+}

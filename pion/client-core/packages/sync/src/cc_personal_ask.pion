@@ -1,0 +1,242 @@
+// One `GET /lock/person` out at a time of each station, 1:1 with `client/core-ts/src/views/lock.ts` `personAsk`: reads
+// asked while one is out share the next request, sent once it lands or after `LOCK_OTHERS_MS`, so a `person` event or
+// a call that decides always hears an answer sent after it asked; a read as the stations are first reached (`join`: an
+// account known, a link opened) takes the answer of the one out, and asks as any where that one fails (not where it
+// was refused, `lock_unconfirmed`). Each request sends the newest tag held of that station (`if-none-match`): a `304`
+// is that answer again. The tag kept is the one of the newest read by its number (`nextWord`).
+
+import "base_codec"
+import "effect"
+
+/// What a station answered a read of the person's own lock (`PersonAsked`): its answer and the read's number, its
+/// refusal of this device, or none.
+enum PersonAsked {
+  Answer(base_codec::Json, Int)
+  Unconfirmed
+  // (`answered`: a status came with it, the station's own refusal, `answersOf`'s `answered`; else its link gave none)
+  Failed(Bool)
+}
+
+/// One request of a station's, and those waiting on it.
+struct PersonAskOut {
+  serial : Int
+  waiters : Array[(PersonAsked) -> Unit]
+  mut done : Option[PersonAsked]
+}
+
+/// A station's turn: the request out, and the next one those asking meanwhile share.
+struct PersonAskTurn {
+  serial : Int
+  mut out : Option[PersonAskOut]
+  mut next : Option[PersonAskOut]
+}
+
+fn person_ask_done(d : PersonAskOut, r : PersonAsked) -> Unit {
+  if d.done.is_some() {
+    return
+  }
+  d.done = Some(r)
+  let ws = d.waiters.copy()
+  d.waiters.clear()
+  for i in 0..<ws.length() {
+    (ws[i])(r)
+  }
+}
+
+fn person_header(headers : Array[(String, String)], name : String) -> Option[String] {
+  for i in 0..<headers.length() {
+    if ascii_lower(headers[i].0) == name {
+      return Some(headers[i].1)
+    }
+  }
+  None
+}
+
+/// A read of `ws`/`id` of the person's own lock (`personAsk`).
+fn ClientCore::personal_ask_k(self : ClientCore, ws : String, id : String, join : Bool, k : (PersonAsked) -> Unit) -> Unit {
+  let rd = self.lock_writes.personal.read
+  let key = ws + "/" + id
+  let turn = match rd.asks.get(key) {
+    Some(t) => t
+    None => {
+      let t = PersonAskTurn::{ serial: self.pair_next_serial(), out: None, next: None }
+      rd.asks.set(key, t)
+      t
+    }
+  }
+  match turn.out {
+    Some(out) => if join && out.done.is_none() {
+      out.waiters.push(fn(r : PersonAsked) -> Unit {
+        match r {
+          PersonAsked::Failed(_) => self.personal_ask_k(ws, id, false, k)
+          _ => k(r)
+        }
+      })
+      return
+    }
+    None => ()
+  }
+  // (and the answer of one sent since the station's stream opened, landed already: `personLanded`)
+  if join && self.personal_read_since(key) {
+    match rd.landed.get(key) {
+      Some((_, r)) => {
+        k(r)
+        return
+      }
+      None => ()
+    }
+  }
+  let mine = match turn.next {
+    Some(n) => n
+    None => {
+      let n = PersonAskOut::{ serial: self.pair_next_serial(), waiters: [], done: None }
+      turn.next = Some(n)
+      n
+    }
+  }
+  mine.waiters.push(k)
+  if turn.out.is_none() {
+    self.personal_ask_send(ws, id, turn)
+  }
+}
+
+/// The next request of a station's sent: its waiters told as it lands; the one after it sent once it is in, or has
+/// been out OTHERS_MS.
+fn ClientCore::personal_ask_send(self : ClientCore, ws : String, id : String, turn : PersonAskTurn) -> Unit {
+  let rd = self.lock_writes.personal.read
+  let key = ws + "/" + id
+  let d = match turn.next {
+    Some(n) => n
+    None => return
+  }
+  turn.next = None
+  turn.out = Some(d)
+  let epoch = self.account_epoch
+  let after = fn() -> Unit {
+    let mine = match turn.out {
+      Some(o) => o.serial == d.serial
+      None => false
+    }
+    if mine {
+      turn.out = None
+    }
+    if turn.next.is_some() {
+      if turn.out.is_none() {
+        self.personal_ask_send(ws, id, turn)
+      }
+    } else if turn.out.is_none() {
+      match rd.asks.get(key) {
+        Some(t) => if t.serial == turn.serial { rd.asks.remove(key) }
+        None => ()
+      }
+    }
+  }
+  let landed = [false]
+  let finish = fn(r : PersonAsked) -> Unit {
+    person_ask_done(d, r)
+    if !landed[0] {
+      landed[0] = true
+      after()
+    }
+  }
+  // timer: a deadline on the request out before the next is sent (`OTHERS_MS`)
+  self.pair_after(LOCK_OTHERS_MS, "person ask", fn() -> Unit {
+    if !landed[0] {
+      landed[0] = true
+      after()
+    }
+  })
+  let tr = match self.lock_station_transport(ws, id) {
+    Some(t) => t
+    None => {
+      finish(PersonAsked::Failed(false))
+      return
+    }
+  }
+  let n = self.personal_next_word()
+  // (sent on the station's latest stream: what it hears is all that stream tells again)
+  let stream = match self.station_events(key) {
+    Some(ev) => ev.stream_no()
+    None => 0
+  }
+  let landed_now = fn(r : PersonAsked) -> Unit {
+    // (the latest sent landed: one sent earlier landing later never takes its place)
+    let was_n = match rd.landed.get(key) {
+      Some((_, PersonAsked::Answer(_, m))) => m
+      _ => 0
+    }
+    if n >= was_n {
+      rd.landed.set(key, (stream, r))
+    }
+    finish(r)
+  }
+  let held = rd.tags.get(key)
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  match held {
+    Some((_, Some(tag), _)) => headers.push(("if-none-match", tag))
+    _ => ()
+  }
+  // timer: a deadline on a lock request to a station (`ASKED_MS`)
+  self.pair_after(LOCK_ASKED_MS, "person ask deadline", fn() -> Unit { person_ask_done(d, PersonAsked::Failed(false)) })
+  let _ = self.rt.fork_quiet_named("person-ask:" + id, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if self.account_epoch != epoch {
+      finish(PersonAsked::Failed(false))
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    (tr.request_k)("GET", "/lock/person", headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if self.account_epoch != epoch {
+        finish(PersonAsked::Failed(false))
+        return
+      }
+      match ex {
+        effect::Exit::Succeeded(reply) => {
+          // (unchanged: the answer held of that tag)
+          if reply.status == 304 {
+            match held {
+              Some((_, Some(_), Some(answer))) => {
+                landed_now(PersonAsked::Answer(answer, n))
+                return
+              }
+              _ => {
+                finish(PersonAsked::Failed(true))
+                return
+              }
+            }
+          }
+          let j = match base_codec::json_parse(bytes_to_str(reply.body)) {
+            base_codec::JsonParseResult::Ok(x) => x
+            base_codec::JsonParseResult::Err(_) => {
+              finish(PersonAsked::Failed(reply.status < 200 || reply.status >= 300))
+              return
+            }
+          }
+          if reply.status >= 200 && reply.status < 300 {
+            let tag = person_header(reply.headers, "etag")
+            // (an answer begun before one kept since says nothing of the tag held now)
+            let was_n = match rd.tags.get(key) {
+              Some((m, _, _)) => m
+              None => 0
+            }
+            if n >= was_n {
+              rd.tags.set(key, (n, tag, match tag { Some(_) => Some(j); None => None }))
+            }
+            landed_now(PersonAsked::Answer(j, n))
+          } else if proto_str(j, "code") == Some("lock_unconfirmed") {
+            finish(PersonAsked::Unconfirmed)
+          } else {
+            finish(PersonAsked::Failed(true))
+          }
+        }
+        effect::Exit::Failed(e) =>
+        if effect_error_text(e).contains("lock_unconfirmed") {
+          finish(PersonAsked::Unconfirmed)
+        } else {
+          finish(PersonAsked::Failed(station_mesh_refusal_json(e).is_some()))
+        }
+        effect::Exit::Interrupted => finish(PersonAsked::Failed(false))
+      }
+    })
+  })
+}

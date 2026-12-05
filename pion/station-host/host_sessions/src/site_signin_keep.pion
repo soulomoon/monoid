@@ -1,0 +1,117 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "host_vault"
+import "sql_db"
+
+struct SiteSigninKeep {
+  connects : host_connects::ConnectsHandle
+  door : host_vault::VaultDoor
+  box : host_runtime::Mailbox[Request]
+  caller : host_vault::Caller
+  home : String
+  session : String
+  target : String
+  site : String
+  id : String
+  name : String
+  about : String
+  rid : String
+  done : host_http::Pending
+}
+
+fn SiteSigninKeep::run(self : SiteSigninKeep, w : World) -> Unit {
+  let signed = "Signed in to "+self.site+". "
+  let db = match sql_db::Db::attach(self.door.data+"/stillfail.db") {
+    Ok(db) => db
+    Err(_) => { answer(self.rid,Ok(signed+"The vault could not be opened."),self.done); return }
+  }
+  let saved = self.save(w,db)
+  db.close()
+  answer(self.rid,Ok(signed+match saved {
+    Ok(request) => "The sign-in card asks to keep it in the vault (request "+request+")."
+    Err(why) => "It could not be kept in the vault: "+why
+  }),self.done)
+}
+
+fn SiteSigninKeep::save(self : SiteSigninKeep, w : World, db : sql_db::Db) -> Result[String,String] {
+  let row = match signin_by_id(db,self.id) {
+    Some(row) if field(row,"session") == self.session && field(row,"status") == "done" => row
+    _ => return Err("the sign-in changed")
+  }
+  let capture = fn() -> Result[host_vault::MutationCard,String] {
+    let value = self.connects.capture_signin_state(w,self.session,self.target,self.site)?
+    let reason = host_upkeep::config_lang(w,self.door.data).tr("station.signin.keepReason",[("site",self.site)])
+    let args = base_codec::json_obj([
+      ("kind",base_codec::json_str("browser")),("hosts",base_codec::json_arr([base_codec::json_str(self.site)])),
+      ("cookies",base_codec::json_str(value)),("name",base_codec::json_str(self.name)),("about",base_codec::json_str(self.about)),
+      ("reason",base_codec::json_str(reason)),
+    ])
+    self.door.save(w,self.caller,self.home,args,expected_owner=field(row,"owner"))
+  }
+  match capture() {
+    Ok(card) => {
+      let fields = match row { Obj(fields) => fields; _ => [] }
+      base_codec::json_obj_set(fields,"save",base_codec::json_str(card.request_id))
+      let update = signin_record_state(db,clock_now_ms(w),base_codec::json_obj(fields),"done",box=Some(self.box))
+      if update.is_err() { let _ = self.door.cancel_request(self.caller,self.home,card.request_id) }
+      let _ = update?
+      // The save is requested on the sign-in card itself. Announce the request to its owner using the vault event.
+      if let Ok(Some(saved)) = db.first("SELECT body FROM vault_requests WHERE ws=?1 AND id=?2 LIMIT 1",[base_codec::json_str(self.caller.workspace),base_codec::json_str(card.request_id)]) {
+        let to = base_codec::json_obj([("workspace",base_codec::json_str(self.caller.workspace)),("email",prop(row,"owner"))])
+        if self.box.try_send(Request::Told("vault-request",text_column(saved,"body"),base_codec::json_stringify(to),"vault-request\u{0}"+card.request_id)) { wake() }
+      }
+      Ok(card.request_id)
+    }
+    Err(why) => {
+      let _ = signin_record_state(db,clock_now_ms(w),row,"done",close=true,box=Some(self.box))
+      Err(why)
+    }
+  }
+}
+
+fn site_signin_keep(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, connects : Option[host_connects::ConnectsHandle], vault : Option[host_vault::VaultDoor], row : base_codec::Json, args : base_codec::Json, workspace : Option[String], token : String, rid : base_codec::Json, done : host_http::Pending) -> Option[base_codec::Json] {
+  let site = field(row,"site")
+  let (connects,door) = match (connects,vault) {
+    (Some(connects),Some(door)) => (connects,door)
+    _ => {
+      drop_signin_values(owner,field(row,"id"))
+      let closed = signin_record_state(db,clock_now_ms(w),row,"done",close=true,box=Some(owner.box))
+      return Some(match closed { Ok(_) => text_result("Signed in to "+site+". The station's vault is unavailable.",false); Err(e) => text_result(e,true) })
+    }
+  }
+  let home = home_workspace(w,owner.data).unwrap_or("")
+  let caller = host_vault::Caller::{token,workspace:workspace.unwrap_or(home)}
+  let name = field(args,"name").trim()
+  let about = field(args,"about").trim()
+  if name.length() > 200 || about.length() > 2000 { return Some(text_result("Give the sign-in a name of at most 200 characters and a description of at most 2000.",true)) }
+  let job = SiteSigninKeep::{
+    connects,door,box:owner.box,caller,home,session:field(row,"session"),target:field(row,"tab"),site,id:field(row,"id"),
+    name:if name == "" { site+" browser sign-in" } else { name },
+    about:if about == "" { site } else { about },rid:base_codec::json_stringify(rid),done,
+  }
+  match signin_record_state(db,clock_now_ms(w),row,"done",box=Some(owner.box)) {
+    Ok(_) => {
+      if pool.submit(SiteSigninKeep(job)) { drop_signin_values(owner,field(row,"id")); None }
+      else {
+        let _ = signin_record_state(db,clock_now_ms(w),row,field(row,"status"),why=field(row,"why"),said=field(row,"said"),box=Some(owner.box))
+        Some(text_result("The station is busy. Try confirming the sign-in again shortly.",true))
+      }
+    }
+    Err(why) => Some(text_result(why,true))
+  }
+}
+
+// A vault decision closes the sign-in card that carries its save request.
+fn signin_save_decided(w : World, db : sql_db::Db, box : host_runtime::Mailbox[Request], workspace : String, session : String, request : String) -> Unit {
+  let bound = [base_codec::json_str(workspace),base_codec::json_str(session),base_codec::json_str(request)]
+  let sql = "SELECT s.body, v.status FROM signin_asks s JOIN vault_requests v ON v.session=s.session WHERE v.ws=?1 AND s.session=?2 AND v.id=?3 AND s.status='done' AND json_valid(s.body) AND json_extract(s.body,'$.save')=v.id AND v.status!='pending' LIMIT 1"
+  let saved = match db.first(sql,bound) { Ok(Some(saved)) => saved; _ => return }
+  let fields = match base_codec::json_parse(text_column(saved,"body")) { Ok(Obj(fields)) => fields; _ => return }
+  let status = text_column(saved,"status")
+  if field(base_codec::json_obj(fields),"kept") == status { return }
+  base_codec::json_obj_set(fields,"kept",base_codec::json_str(status))
+  let _ = signin_record_state(db,clock_now_ms(w),base_codec::json_obj(fields),"done",close=true,box=Some(box))
+}

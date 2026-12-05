@@ -1,0 +1,600 @@
+// Typed commands for the Invar UI (open, send, rename, pin, archive, ops, read marks) and derived state.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "shell"
+import "sql"
+import "store"
+import "views"
+
+/// Cold-open a chat from local SQLite only: 0 SQL writes, constant statements, 0 network requests.
+pub fn ClientCore::cold_open_chat(
+  self : ClientCore,
+  thread : Int,
+  now : Int64,
+  rows : Int = 30,
+  at : Option[Int] = None,
+) -> sql::SqlResult[store::ChatOpenView] {
+  store::open_chat(self.md_store, thread, now, rows=rows, at=at)
+}
+
+/// Focus a chat (`client.focus`): raises sync priority and preempts any `idle` prefetch.
+pub fn ClientCore::focus_chat(
+  self : ClientCore,
+  thread : Int,
+  fetch : Bool = true,
+) -> Unit {
+  self.sync.focus_thread(Some(thread))
+  if fetch {
+    let _ = self.rt.fork_quiet_named("focus-thread:" + thread.to_string(), fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.sync.fetch_thread_k(thread, effect::priority_focused(), true, fn(_ex : effect::Exit[Int]) -> Unit {
+        k(effect::Exit::Succeeded(()))
+      })
+    })
+  }
+}
+
+/// Optimistically send a message (writes local `outbox` immediately, zero network wait).
+pub fn ClientCore::send_message(
+  self : ClientCore,
+  thread : Int,
+  client_key : String,
+  author : String,
+  text : String,
+  now : Int64,
+) -> sql::SqlResult[Unit] {
+  self.local_outbox.send_message(self.rt, thread, client_key, author, text, now)
+}
+
+/// Optimistically create a pending chat.
+pub fn ClientCore::create_pending_chat(
+  self : ClientCore,
+  client_key : String,
+  title : String,
+  now : Int64,
+) -> sql::SqlResult[Unit] {
+  self.local_outbox.create_pending_chat(self.rt, client_key, title, now)
+}
+
+/// Optimistically rename a chat via real `ops.ts` `chat.rename` (`PUT /threads/<t>/title` or `POST /sessions/<s>/title`).
+pub fn ClientCore::rename_chat(
+  self : ClientCore,
+  chat_id : String,
+  title : String,
+  thread : Option[Int] = None,
+) -> sql::SqlResult[Int] {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("station", base_codec::json_str(self.station)),
+    ("session", base_codec::json_str(chat_id)),
+    ("title", base_codec::json_str(title)),
+  ]
+  match thread {
+    Some(th) => fields.push(("thread", base_codec::json_int(th)))
+    None => ()
+  }
+  match ops_request("chat.rename", base_codec::json_obj(fields)) {
+    OpResult::Ok(req) => self.local_outbox.apply_op(self.rt, req, chat_id, "chat.rename")
+    _ => sql::SqlResult::Err(shell::ShellError::{ message: "invalid chat.rename params" })
+  }
+}
+
+/// Optimistically pin/unpin a chat via real `ops.ts` `chat.pin` (`PUT`/`DELETE /sessions/<s>/pin`).
+pub fn ClientCore::pin_chat(self : ClientCore, chat_id : String, pinned_at : Option[Int64]) -> sql::SqlResult[Int] {
+  self.viewer_marks.set_pin(self.station, chat_id, pinned_at)
+  let params = base_codec::json_obj([
+    ("station", base_codec::json_str(self.station)),
+    ("session", base_codec::json_str(chat_id)),
+    ("pinned", base_codec::json_bool(pinned_at.is_some())),
+  ])
+  match ops_request("chat.pin", params) {
+    OpResult::Ok(req) => self.local_outbox.apply_op(self.rt, req, chat_id, "chat.pin")
+    _ => sql::SqlResult::Err(shell::ShellError::{ message: "invalid chat.pin params" })
+  }
+}
+
+/// Optimistically archive/unarchive a chat via real `ops.ts` `chat.archive` (`POST`/`DELETE /threads/<t>/archive` with `/sessions/<s>/archive` fallback).
+pub fn ClientCore::archive_chat(
+  self : ClientCore,
+  chat_id : String,
+  archived : Bool = true,
+  thread : Option[Int] = None,
+) -> sql::SqlResult[Int] {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("station", base_codec::json_str(self.station)),
+    ("session", base_codec::json_str(chat_id)),
+    ("archived", base_codec::json_bool(archived)),
+  ]
+  match thread {
+    Some(th) => fields.push(("thread", base_codec::json_int(th)))
+    None => ()
+  }
+  match ops_request("chat.archive", base_codec::json_obj(fields)) {
+    OpResult::Ok(req) => self.local_outbox.apply_op(self.rt, req, chat_id, "chat.archive")
+    _ => sql::SqlResult::Err(shell::ShellError::{ message: "invalid chat.archive params" })
+  }
+}
+
+/// Execute any real `ops.ts` station operation by name, routing strictly to `params.station` (fallback `self.station`).
+pub fn ClientCore::perform_op(
+  self : ClientCore,
+  name : String,
+  params : base_codec::Json,
+  chat_id : String = "",
+) -> Result[Int, String] {
+  let enriched = match base_codec::json_get(params, "station") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { params } else { j_set_field(params, "station", base_codec::json_str(self.station)) }
+    _ => j_set_field(params, "station", base_codec::json_str(self.station))
+  }
+  match ops_request(name, enriched) {
+    OpResult::Unknown => Err("unknown op: " + name)
+    OpResult::Invalid(msg) => Err(msg)
+    OpResult::Ok(req) => {
+      let target_st = match req.target {
+        OpTarget::Cloud(acc) => return Err("cloud_op_requires_cloud_transport: " + name + " (account=" + acc + ")")
+        OpTarget::Station(s) => if s.length() > 0 { s } else { self.station }
+      }
+      if req.method == "GET" {
+        return Err("read_op_not_mutation: " + name)
+      }
+      match self.local_outbox.apply_op(self.rt, req, chat_id, name, station=Some(target_st)) {
+        sql::SqlResult::Ok(op_id) => Ok(op_id)
+        sql::SqlResult::Err(e) => Err(e.to_string())
+      }
+    }
+  }
+}
+
+/// Update read cursor locally in SQLite and notify station via `PUT /threads/<thread>/read` `{ n }`.
+pub fn ClientCore::mark_chat_read(
+  self : ClientCore,
+  thread : Int,
+  read_seq : Int,
+  unread_count : Int = 0,
+  station : Option[String] = None,
+) -> sql::SqlResult[Unit] {
+  let target_st = match station {
+    Some(s) => if s.length() > 0 { s } else { self.station }
+    None => self.station
+  }
+  self.viewer_marks.set_read(target_st, thread, read_seq)
+  self.local_outbox.mark_read(self.rt, thread, read_seq, unread_count, station=Some(target_st))
+}
+
+/// Configure viewer identity & device metadata used by `views::project_*` and `views::project_safe_mode`.
+pub fn ClientCore::set_viewer(
+  self : ClientCore,
+  email : String,
+  sub : String = "",
+  role : String = "member",
+  device_id : String = "",
+  device_kind : String = "app",
+  device_sign_key : Option[String] = None,
+  selves : Option[Array[String]] = None,
+) -> Unit {
+  // Enforce immutable account/DB binding BEFORE mutating any viewer state!
+  if sub.length() > 0 {
+    match self.db_account_sub {
+      Some(existing) => if existing != sub { return }
+      None => ()
+    }
+  }
+  let mut viewer_changed = false
+  let next_me = if email.length() > 0 { email } else { self.viewer_marks.me }
+  if next_me != self.viewer_marks.me {
+    viewer_changed = true
+  }
+  let next_selves = match selves {
+    Some(xs) => {
+      let copy : Array[String] = []
+      for i in 0..<xs.length() {
+        if xs[i].length() > 0 {
+          copy.push(xs[i])
+        }
+      }
+      copy
+    }
+    None => if sub.length() > 0 && self.viewer_marks.selves.length() == 0 { [sub] } else { self.viewer_marks.selves }
+  }
+  if !str_arrays_equal_cc(self.viewer_marks.selves, next_selves) {
+    viewer_changed = true
+  }
+  if viewer_changed {
+    self.events.set_viewer_email(next_me)
+    self.events.set_viewer_selves(next_selves)
+    let eks = self.extra_events.keys()
+    for i in 0..<eks.length() {
+      match self.extra_events.get(eks[i]) {
+        Some(ev) => {
+          ev.set_viewer_email(next_me)
+          ev.set_viewer_selves(next_selves)
+        }
+        None => ()
+      }
+    }
+    let prev = self.viewer_marks
+    self.viewer_marks = views::ViewerMarks::{
+      me: next_me,
+      selves: next_selves,
+      reads: prev.reads,
+      pins: prev.pins,
+      kept: prev.kept,
+      hidden: prev.hidden,
+      muted: prev.muted,
+      dismissed: prev.dismissed,
+      quoted_threads: prev.quoted_threads,
+    }
+    // Full row cache invalidation whenever viewer identity or Slack selves change.
+    self.rows_memo = views::RowsMemo::new()
+    self.pending_dirty_rows.clear()
+  }
+  if sub.length() > 0 {
+    if self.db_account_sub != Some(sub) {
+      match self.set_db_account_sub(sub) {
+        Err(_) => return
+        Ok(_) => ()
+      }
+    }
+    self.viewer_sub = sub
+  }
+  if role.length() > 0 {
+    self.viewer_role = role
+  }
+  if device_id.length() > 0 {
+    self.device_id = device_id
+  }
+  if device_kind.length() > 0 {
+    self.device_kind = device_kind
+  }
+  if device_sign_key.is_some() {
+    self.device_sign_key = device_sign_key
+  }
+}
+
+/// Build `views::StationBrief` list for `ws_scope`, bootstrapping from persisted Cloud
+/// `workspace.json` (`list_workspace_stations`) and merging live `station(addr, "overview")`
+/// fields without leaking `self.station` across workspace boundaries.
+/// Enforces the single unified `MembershipAuthority` O(1) read gate.
+/// A station whose stream said its link (`note_station_link`) is as `views.ts` `rowWords` makes it of that: taken for
+/// up while not `down`, down in words as it says why, coming back or tried again. Else `is_online`, where the host
+/// knows its links to the stations, says which are online: a station's `online`, its offline words
+/// (`core-views.station.offline`) and `reconnecting_text` (none) are then the link's, never what an overview document
+/// kept of them. `lang`, where given, is the language those words are said in (the asking
+/// `TopicHost`'s), else the core's.
+pub fn ClientCore::station_briefs_for_scope(
+  self : ClientCore,
+  ws_scope : String,
+  is_online : Option[(String) -> Bool] = None,
+  lang : Option[String] = None,
+) -> Array[views::StationBrief] {
+  let out : Array[views::StationBrief] = []
+  let said_in = match lang {
+    Some(l) => l
+    None => self.lang
+  }
+  // A brief's link state: as the host's link says where it knows it, else as kept.
+  // (where the station's stream said its link, as `views.ts` `rowWords` makes it of it: taken for up while not
+  // `down`, down in words as it says why, coming back or tried again)
+  let link_state = fn(addr : String, name : String, kept_online : Bool, kept_offline : Option[String], kept_reconnecting : Option[String]) -> (Bool, Option[String], Option[String]) {
+    match self.station_link_json(addr) {
+      Some(link) => {
+        let on = !self.station_down(addr)
+        let w = views::row_words(on, name, link, said_in)
+        (on, w.offline, w.reconnecting)
+      }
+      None =>
+      match is_online {
+        Some(f) => {
+          let on = f(addr)
+          (on, if on { None } else { Some(i18n::tr(said_in, "core-views.station.offline", [("name", name)])) }, None)
+        }
+        None => (kept_online, kept_offline, kept_reconnecting)
+      }
+    }
+  }
+  // (gone for its update, as its link says: `rowWords`' `updating`)
+  let link_updating = fn(addr : String) -> Bool {
+    self.station_down(addr) && match self.station_link_told(addr) {
+      Some(seen) => seen.cause == Some("updating")
+      None => false
+    }
+  }
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return out
+  }
+  if ws_scope.length() > 0 && !self.can_read_workspace(ws_scope) {
+    return out
+  }
+  let prefix = if ws_scope.length() > 0 { ws_scope + "/" } else { "" }
+  let is_own_scope = ws_scope.length() == 0 || ws_scope == self.workspace
+
+  // 1. Collect live `station(addr, "overview")` documents strictly matching `ws_scope`.
+  let overview_by_addr : Map[String, base_codec::Json] = Map::new()
+  let overview_addrs : Array[String] = []
+  match store::station_page_documents(self.db, if is_own_scope && !self.station.contains("/") { "" } else { ws_scope }, "brief") {
+    sql::SqlResult::Ok(rows) => {
+      for i in 0..<rows.length() {
+        let r = rows[i]
+        let matches_scope = if prefix.length() == 0 {
+          true
+        } else if r.address.starts_with(prefix) {
+          true
+        } else if is_own_scope && r.address == self.station && !self.station.contains("/") {
+          true
+        } else {
+          false
+        }
+        if !matches_scope {
+          continue
+        }
+        if !self.can_read_station(r.address) {
+          continue
+        }
+        let doc = match base_codec::json_parse(r.json) {
+          base_codec::JsonParseResult::Ok(j) => j
+          base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+        }
+        if overview_by_addr.get(r.address).is_none() {
+          overview_addrs.push(r.address)
+        }
+        overview_by_addr.set(r.address, doc)
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+
+  let seen_addrs : Map[String, Bool] = Map::new()
+  let mut has_self = false
+
+  // 2. Bootstrap from Cloud `workspace.json` station roster and overlay any live `overview` fields.
+  let cloud_stations = list_workspace_stations(self.db, ws_scope)
+  for i in 0..<cloud_stations.length() {
+    let cs = cloud_stations[i]
+    let addr = canonical_station(ws_scope, cs.id)
+    if addr.length() == 0 || !self.can_read_station(addr) {
+      continue
+    }
+    seen_addrs.set(addr, true)
+    if addr == self.station {
+      has_self = true
+    }
+    match overview_by_addr.get(addr) {
+      Some(doc) => {
+        let sid = match j_opt_str(doc, "id") {
+          Some(s) => s
+          None => cs.id
+        }
+        let sname = match j_opt_str(doc, "name") {
+          Some(s) => s
+          None => if cs.name.length() > 0 { cs.name } else { sid }
+        }
+        let (is_online, offline_text, reconnecting_text) = link_state(
+          addr,
+          sname,
+          match base_codec::json_get(doc, "online") {
+            Some(base_codec::Json::Bool(b)) => b
+            _ => cs.online
+          },
+          j_opt_str(doc, "offlineText"),
+          j_opt_str(doc, "reconnectingText"),
+        )
+        let emoji = match j_opt_str(doc, "emoji") {
+          Some(v) => Some(v)
+          None => cs.emoji
+        }
+        let icon = match j_opt_str(doc, "icon") {
+          Some(v) => Some(v)
+          None => cs.icon
+        }
+        out.push(views::StationBrief::{
+          address: addr,
+          id: sid,
+          name: sname,
+          emoji: emoji,
+          icon: icon,
+          online: is_online,
+          updating: j_bool(doc, "updating") || link_updating(addr),
+          offline_text: offline_text,
+          reconnecting_text: reconnecting_text,
+          running: if addr == self.station { self.running_session_count() } else { 0 },
+        })
+      }
+      None => {
+        let sname = if cs.name.length() > 0 { cs.name } else { cs.id }
+        let (is_online, offline_text, reconnecting_text) = link_state(addr, sname, cs.online, None, None)
+        out.push(views::StationBrief::{
+          address: addr,
+          id: cs.id,
+          name: sname,
+          emoji: cs.emoji,
+          icon: cs.icon,
+          online: is_online,
+          updating: link_updating(addr),
+          offline_text: offline_text,
+          reconnecting_text: reconnecting_text,
+          running: if addr == self.station { self.running_session_count() } else { 0 },
+        })
+      }
+    }
+  }
+
+  // 3. Include any live `overview`-only stations matching `ws_scope`.
+  for i in 0..<overview_addrs.length() {
+    let addr = overview_addrs[i]
+    if seen_addrs.get(addr).is_some() {
+      continue
+    }
+    if addr == self.station {
+      has_self = true
+    }
+    let doc = match overview_by_addr.get(addr) {
+      Some(j) => j
+      None => base_codec::json_null()
+    }
+    // (a station's id is its address within the workspace)
+    let sid = match j_opt_str(doc, "id") {
+      Some(s) => s
+      None => if prefix.length() > 0 && addr.starts_with(prefix) { addr.slice(prefix.length(), addr.length()) } else { addr }
+    }
+    let sname = match j_opt_str(doc, "name") {
+      Some(s) => s
+      None => sid
+    }
+    let (is_online, offline_text, reconnecting_text) = link_state(
+      addr,
+      sname,
+      match base_codec::json_get(doc, "online") {
+        Some(base_codec::Json::Bool(b)) => b
+        _ => true
+      },
+      j_opt_str(doc, "offlineText"),
+      j_opt_str(doc, "reconnectingText"),
+    )
+    out.push(views::StationBrief::{
+      address: addr,
+      id: sid,
+      name: sname,
+      emoji: j_opt_str(doc, "emoji"),
+      icon: j_opt_str(doc, "icon"),
+      online: is_online,
+      updating: j_bool(doc, "updating") || link_updating(addr),
+      offline_text: offline_text,
+      reconnecting_text: reconnecting_text,
+      running: if addr == self.station { self.running_session_count() } else { 0 },
+    })
+  }
+
+  // 4. Fallback to `self.station` ONLY for this workspace's own scope (never inject into another workspace!).
+  if is_own_scope && !has_self && self.can_read_station(self.station) {
+    let self_in_scope = !self.station.contains("/") || prefix.length() == 0 || self.station.starts_with(prefix)
+    if self_in_scope {
+      let (is_online, offline_text, reconnecting_text) = link_state(self.station, self.station, true, None, None)
+      out.push(views::StationBrief::{
+        address: self.station,
+        id: self.station,
+        name: self.station,
+        emoji: None,
+        icon: None,
+        online: is_online,
+        updating: link_updating(self.station),
+        offline_text: offline_text,
+        reconnecting_text: reconnecting_text,
+        running: self.running_session_count(),
+      })
+    }
+  }
+  out
+}
+
+/// Project unified `views::SafeModeView` for this workspace (zero 「个人锁」 leakage).
+pub fn ClientCore::current_safe_mode_view(self : ClientCore) -> views::SafeModeView {
+  self.safe_mode_view_for(self.workspace)
+}
+
+/// The `lock` topic's view of workspace `ws`: its lock as held here (restored on demand, as `held_lock_of`), its
+/// stations, the viewer's role there, and this device. Only the workspace in view keeps pending entries.
+pub fn ClientCore::safe_mode_view_for(self : ClientCore, ws : String) -> views::SafeModeView {
+  // (what is kept beside the person's own lock read as the page is first shown, its failed rows among it: told as read)
+  self.personal_load_shown()
+  // (a moved lock's state made again where the clock left what it stood for, `inForceOf`'s `goodFor`)
+  if self.moved_span.get(if ws.length() == 0 { self.workspace } else { ws }).is_some() || self.moved_unread.length() > 0 {
+    self.moved_effective_check(if ws.length() == 0 { self.workspace } else { ws })
+  }
+  let station_names : Map[String, String] = Map::new()
+  let online_stations : Map[String, Bool] = Map::new()
+  let briefs = self.station_briefs_for_scope(ws)
+  for i in 0..<briefs.length() {
+    let b = briefs[i]
+    station_names.set(b.id, b.name)
+    if b.online {
+      online_stations.set(b.id, true)
+    }
+  }
+  let primary = ws.length() == 0 || ws == self.workspace
+  let (effective, corrupt) = if primary {
+    if self.lock_read_pending {
+      self.restore_lock_state()
+    }
+    (self.lock_effective, self.lock_corrupt)
+  } else {
+    match self.get_or_restore_extra_lock(ws) {
+      Ok(sl) => (sl.lock_effective, sl.lock_corrupt)
+      Err(_) => (None, true)
+    }
+  }
+  let role = if primary {
+    self.viewer_role
+  } else {
+    match self.membership.role_of(ws) {
+      Some(r) => r
+      None => "viewer"
+    }
+  }
+  let inp = views::SafeModeInput::{
+    available: self.lock_available,
+    viewer_sub: self.viewer_sub,
+    viewer_role: role,
+    device_id: self.device_id,
+    device_kind: self.device_kind,
+    device_sign_key: self.device_sign_key,
+    // (where the workspace's state binds this person to the lock pinned alone, `views/lock.ts` `own`/`off`: elsewhere a
+    // device trusted by the workspace's own lock signs there whatever its person's own lock says)
+    personal_standing: if self.lock_rebound(ws, effective) { "rebound" } else { self.personal_standing() },
+    personal_unbound: !self.personal_bound_in(effective),
+    signer_unsaid: self.personal_signer_unsaid_in(effective),
+    no_device_answered: false,
+    rebound_admins: [],
+    station_names: station_names,
+    online_stations: online_stations,
+    pending: self.personal_pending_queue(if primary { self.lock_pending } else { views::LockPendingQueue::new() }, ws=Some(ws)),
+  }
+  self.project_lock_with_refusals(ws, effective, inp, corrupt)
+}
+
+/// Build current `views::NotifyStateInput` from live `ClientCore` notification preferences.
+pub fn ClientCore::current_notify_state(self : ClientCore) -> views::NotifyStateInput {
+  let muted_copy : Array[String] = []
+  for i in 0..<self.notify_muted.length() {
+    muted_copy.push(self.notify_muted[i])
+  }
+  views::NotifyStateInput::{
+    on: self.notify_on,
+    asked: self.notify_asked,
+    push: self.notify_push,
+    kinds: self.notify_kinds,
+    preview: self.notify_preview,
+    muted: muted_copy,
+    permission: self.notify_permission,
+    in_front: self.notify_in_front,
+  }
+}
+
+/// Project `doing` topic items from `self.doing` into `views::DoingItemInput`.
+pub fn ClientCore::current_doing_inputs(self : ClientCore) -> Array[views::DoingItemInput] {
+  let raw = self.doing.entries_snapshot()
+  let out : Array[views::DoingItemInput] = []
+  for i in 0..<raw.length() {
+    let e = raw[i]
+    let stage = match e.failed {
+      Some(_) => "failed"
+      None => "running"
+    }
+    out.push(views::DoingItemInput::{
+      call: e.call,
+      params: e.params,
+      since: e.since,
+      stage: stage,
+      error: e.failed,
+      note: None,
+    })
+  }
+  out
+}
+
+/// Configure optional host persistence hook invoked after `prefs.set` persists to SQLite.
+pub fn ClientCore::set_on_prefs_saved(
+  self : ClientCore,
+  hook : (base_codec::Json) -> Result[Unit, String],
+) -> Unit {
+  self.on_prefs_saved = Some(hook)
+}

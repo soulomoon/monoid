@@ -1,0 +1,261 @@
+import "base_codec"
+
+// The Stats index and the Task index as a Comma connection sends them (station/src/comma/surface.ts `sendIndex`): what
+// Comma holds asked first, what it lacks then a page at a time, and again a second after either changed. The sessions
+// part keeps both indexes and answers for their pages (`CommaIndexAsk`, host_sessions `comma_indexes.pion`); Comma
+// answers `rate_limited` to more than a few pages a second, and any other refusal ends the sending until the next
+// connection.
+
+let INDEX_PAGE_GAP_MS : Int64 = 300L
+let INDEX_SETTLE_MS : Int64 = 1000L
+let INDEX_RATE_LIMITED_MS : Int64 = 1000L
+let INDEX_ASK_WAIT_MS : Int64 = 5000L
+let INDEX_PROBE_RETRY_MS : Int64 = 1000L
+let INDEX_PROBE_RETRY_MAX : Int = 6
+let INDEX_KEEPER_TIMEOUT : String = "the index keeper did not answer"
+pub let INDEX_NEXT : Int = 0
+pub let INDEX_PROBE : Int = 1
+pub let INDEX_NEXT_OR_PROBE : Int = 2
+
+// What is asked of the index keeper. Its answers are a page's JSON, "" when Comma holds all of the index.
+pub enum CommaIndexAsk {
+  // (workspace, method: "stats.index" | "task.index", reply channel, cancelled flag) -> a new reader's token
+  Follow(String, String, Channel[Int64], AtomicInt)
+  // (workspace, method, token, connect, held epoch, held through, what: INDEX_NEXT, INDEX_PROBE (the page that only asks
+  // what Comma holds) or INDEX_NEXT_OR_PROBE)
+  Next(String, String, Int64, String, Option[String], Int64, Int, Channel[Result[String, String]])
+  // (workspace, method, token) the reader's socket closed
+  Gone(String, String, Int64)
+  // (workspace or "" for all of them, fast: chats alone) what moves the indexes moved
+  Changed(String, Bool)
+  // (workspace, chats only, stations unread or -1 when the read failed, Stats rows changed, Task rows changed)
+  Built(String, Bool, Int, Int, Int)
+  // (workspace, op, args JSON, answer, the system event to push once answered) another station's `outflow.read`
+  Read(String, String, String, Channel[Result[String, String]], Int64)
+  // (by workspace, what its other stations are told of this station's reads) the reads moved on
+  Active(String)
+}
+
+enum IndexStep {
+  // initial Follow / probe / next timed out transiently; retry `(at_ms, tries, what)` (bounded by INDEX_PROBE_RETRY_MAX)
+  RetryAt(Int64, Int, Int)
+  // the page is sent at this time
+  SendAt(Int64)
+  // sent as this request, its answer awaited until then (surface.ts `ask`: 30 s, after which the sending ends)
+  Asked(String, Int64)
+  // Comma holds all; a change after `seen` is waited for, then a second
+  Idle
+  SettleUntil(Int64)
+  Ended
+}
+
+struct IndexFollow {
+  method : String
+  mut token : Int64
+  mut pending_follow : Option[(Channel[Int64], AtomicInt)]
+  mut pending_next : Option[(Int, Channel[Result[String, String]])]
+  mut page : String
+  mut held_epoch : Option[String]
+  mut held_through : Int64
+  mut step : IndexStep
+  mut seen : Int
+}
+
+fn index_retry_delay(tries : Int) -> Int64 {
+  let mut d = INDEX_PROBE_RETRY_MS
+  let mut i = 1
+  while i < tries && d < 30000L {
+    d = d * 2L
+    i = i + 1
+  }
+  d
+}
+
+fn index_release_follow(bridge : CommaBridge, ws : String, f : IndexFollow) -> Unit {
+  f.pending_next = None
+  if f.token != 0L {
+    let t = f.token
+    f.token = 0L
+    let _ = bridge.index_in.send(CommaIndexAsk::Gone(ws, f.method, t))
+  }
+  match f.pending_follow {
+    Some((ch, cancelled)) => {
+      f.pending_follow = None
+      cancelled.store(1)
+      match ch.try_recv() {
+        Ok(Some(late_token)) if late_token != 0L => {
+          let _ = bridge.index_in.send(CommaIndexAsk::Gone(ws, f.method, late_token))
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+}
+
+fn index_ask(bridge : CommaBridge, ws : String, f : IndexFollow, connect : String, what : Int, wait_ms : Int64 = INDEX_ASK_WAIT_MS) -> Result[String, String] {
+  let reply = match f.pending_next {
+    Some((pw, ch)) if pw == what => {
+      f.pending_next = None
+      ch
+    }
+    _ => {
+      f.pending_next = None
+      let ch : Channel[Result[String, String]] = Channel::new(1)
+      if !bridge.index_in.send(CommaIndexAsk::Next(ws, f.method, f.token, connect, f.held_epoch, f.held_through, what, ch)) {
+        return Err("the index keeper stopped")
+      }
+      ch
+    }
+  }
+  match reply.recv_timeout(wait_ms) {
+    Ok(Some(r)) => r
+    Ok(None) => Err("the index keeper stopped")
+    Err(_) => {
+      f.pending_next = Some((what, reply))
+      Err(INDEX_KEEPER_TIMEOUT)
+    }
+  }
+}
+
+// Both indexes followed by a new connection: what Comma holds asked at once.
+// On a transient keeper timeout, schedules bounded retry/re-probe while keeping the original Follow channel
+// so a late keeper reply reuses the same reader registration instead of leaking an unregistered token.
+fn index_follow_all(bridge : CommaBridge, ws : String, connect : String, now : Int64, wait_ms : Int64 = INDEX_ASK_WAIT_MS) -> Array[IndexFollow] {
+  let out : Array[IndexFollow] = []
+  if bridge.index_kept.load() == 0 { return out }
+  for method in ["stats.index", "task.index"] {
+    let got : Channel[Int64] = Channel::new(1)
+    let cancelled = AtomicInt::new(0)
+    if !bridge.index_in.send(CommaIndexAsk::Follow(ws, method, got, cancelled)) { continue }
+    let ver = bridge.index_ver.load()
+    match got.recv_timeout(wait_ms) {
+      Ok(Some(token)) => {
+        let f = IndexFollow::{ method: method, token: token, pending_follow: None, pending_next: None, page: "", held_epoch: None, held_through: 0L, step: IndexStep::Ended, seen: ver }
+        match index_ask(bridge, ws, f, connect, INDEX_PROBE, wait_ms=wait_ms) {
+          Ok(p) if p != "" => { f.page = p; f.step = IndexStep::SendAt(now) }
+          Ok(_) => f.step = IndexStep::Idle
+          Err(e) if e == INDEX_KEEPER_TIMEOUT => f.step = IndexStep::RetryAt(now + INDEX_PROBE_RETRY_MS, 1, INDEX_PROBE)
+          Err(_) => ()
+        }
+        out.push(f)
+      }
+      Ok(None) => continue
+      Err(_) => {
+        out.push(IndexFollow::{ method: method, token: 0L, pending_follow: Some((got, cancelled)), pending_next: None, page: "", held_epoch: None, held_through: 0L, step: IndexStep::RetryAt(now + INDEX_PROBE_RETRY_MS, 1, INDEX_PROBE), seen: ver })
+      }
+    }
+  }
+  out
+}
+
+fn index_unfollow_all(bridge : CommaBridge, ws : String, follows : Array[IndexFollow]) -> Unit {
+  for f in follows { index_release_follow(bridge, ws, f) }
+  follows.clear()
+}
+
+// What is due of each index now; false when the socket failed.
+fn index_tick(ws_fd : Int64, bridge : CommaBridge, ws : String, connect : String, follows : Array[IndexFollow], now : Int64, next_req_id : Int, wait_ms : Int64 = INDEX_ASK_WAIT_MS) -> (Int, Bool) {
+  let mut nid = next_req_id
+  let ver = bridge.index_ver.load()
+  for f in follows {
+    match f.step {
+      RetryAt(at, tries, what) if now >= at => {
+        if f.token == 0L {
+          match f.pending_follow {
+            Some((ch, _)) => match ch.recv_timeout(wait_ms) {
+              Ok(Some(t)) => {
+                f.token = t
+                f.pending_follow = None
+                f.seen = ver
+                match index_ask(bridge, ws, f, connect, what, wait_ms=wait_ms) {
+                  Ok(p) if p != "" => { f.page = p; f.step = IndexStep::SendAt(now) }
+                  Ok(_) => f.step = IndexStep::Idle
+                  Err(e) if e == INDEX_KEEPER_TIMEOUT && tries < INDEX_PROBE_RETRY_MAX => {
+                    f.step = IndexStep::RetryAt(now + index_retry_delay(tries), tries + 1, what)
+                  }
+                  Err(_) => { index_release_follow(bridge, ws, f); f.step = IndexStep::Ended }
+                }
+              }
+              Ok(None) => { f.pending_follow = None; f.step = IndexStep::Ended }
+              Err(_) => {
+                if tries >= INDEX_PROBE_RETRY_MAX {
+                  index_release_follow(bridge, ws, f)
+                  f.step = IndexStep::Ended
+                } else {
+                  f.step = IndexStep::RetryAt(now + index_retry_delay(tries), tries + 1, what)
+                }
+              }
+            }
+            None => f.step = IndexStep::Ended
+          }
+        } else {
+          match index_ask(bridge, ws, f, connect, what, wait_ms=wait_ms) {
+            Ok(p) if p != "" => { f.page = p; f.step = IndexStep::SendAt(now) }
+            Ok(_) => f.step = IndexStep::Idle
+            Err(e) if e == INDEX_KEEPER_TIMEOUT && tries < INDEX_PROBE_RETRY_MAX => {
+              f.step = IndexStep::RetryAt(now + index_retry_delay(tries), tries + 1, what)
+            }
+            Err(_) => { index_release_follow(bridge, ws, f); f.step = IndexStep::Ended }
+          }
+        }
+      }
+      Idle => if ver != f.seen { f.seen = ver; f.step = IndexStep::SettleUntil(now + INDEX_SETTLE_MS) }
+      Asked(_, until) if now >= until => f.step = IndexStep::Ended
+      SettleUntil(at) if now >= at => match index_ask(bridge, ws, f, connect, INDEX_NEXT_OR_PROBE, wait_ms=wait_ms) {
+        Ok(p) if p != "" => { f.page = p; f.step = IndexStep::SendAt(now) }
+        Ok(_) => f.step = IndexStep::Idle
+        Err(e) if e == INDEX_KEEPER_TIMEOUT => f.step = IndexStep::RetryAt(now + INDEX_PROBE_RETRY_MS, 1, INDEX_NEXT_OR_PROBE)
+        Err(_) => f.step = IndexStep::Ended
+      }
+      _ => ()
+    }
+    match f.step {
+      SendAt(at) if now >= at => {
+        let rid = "st-" + nid.to_string()
+        nid = nid + 1
+        let params = match base_codec::json_parse(f.page) { Ok(j) => j; Err(_) => { f.step = IndexStep::Ended; continue } }
+        if !ws_send_json(ws_fd, base_codec::json_obj([("type", base_codec::json_str("request")), ("id", base_codec::json_str(rid)), ("method", base_codec::json_str(f.method)), ("params", params)])) {
+          return (nid, false)
+        }
+        f.step = IndexStep::Asked(rid, now + COMMA_ASK_TIMEOUT_MS)
+      }
+      _ => ()
+    }
+  }
+  (nid, true)
+}
+
+// Comma's answer to a page, when it is one of these: true when taken.
+fn index_answered(bridge : CommaBridge, ws : String, connect : String, follows : Array[IndexFollow], mtype : String, msg : base_codec::Json, now : Int64, wait_ms : Int64 = INDEX_ASK_WAIT_MS) -> Bool {
+  let rid = j_str(msg, "id")
+  for f in follows {
+    match f.step {
+      Asked(r, _) if r == rid => {
+        if mtype == "error" {
+          // (`rate_limited`: the same page a second later; any other refusal ends it until the next connection)
+          f.step = if j_str(msg, "error") == "rate_limited" { IndexStep::SendAt(now + INDEX_RATE_LIMITED_MS) } else { IndexStep::Ended }
+          return true
+        }
+        let result = base_codec::json_get(msg, "result").unwrap_or(base_codec::json_null())
+        let fields = match result { Obj(fs) => fs; _ => { f.step = IndexStep::Ended; return true } }
+        let obj = base_codec::json_obj(fields)
+        f.held_epoch = match base_codec::json_get(obj, "epoch") {
+          None | Some(Null) => None
+          Some(Str(e)) => Some(e)
+          Some(_) => { f.step = IndexStep::Ended; return true }
+        }
+        f.held_through = match base_codec::json_get(obj, "through") { Some(Num(d, _)) if d >= 0.0 => d.to_int64(); _ => 0L }
+        f.step = match index_ask(bridge, ws, f, connect, INDEX_NEXT, wait_ms=wait_ms) {
+          Ok(p) if p != "" => { f.page = p; IndexStep::SendAt(now + INDEX_PAGE_GAP_MS) }
+          Ok(_) => IndexStep::Idle
+          Err(e) if e == INDEX_KEEPER_TIMEOUT => IndexStep::RetryAt(now + INDEX_PROBE_RETRY_MS, 1, INDEX_NEXT)
+          Err(_) => IndexStep::Ended
+        }
+        return true
+      }
+      _ => ()
+    }
+  }
+  false
+}

@@ -19,20 +19,20 @@ export type Place = (typeof PLACES)[number];
 /// unzipped.
 type File = { weight: number; file: string; bytes: number; sha256: string };
 /// `hasCjk`: it has the CJK characters (a face for a place's CJK characters, or one that sets them as well).
-type Entry = { id: string; version: string; zh: string; en: string; mono: boolean; hasCjk: boolean; family: string; files: File[]; preview?: string };
+type Entry = { id: string; version: string; zh: string; zhTw?: string; en: string; mono: boolean; hasCjk: boolean; family: string; files: File[]; preview?: string };
 
 /// What scripts/fonts.py made and put (its output, as printed).
 const FACES: Entry[] = [
   { id: "inter", version: "4.001", zh: "Inter", en: "Inter", mono: false, hasCjk: false, family: "SF Inter", preview: "preview-194fa287.ttf", files: [
     { weight: 0, file: "var.ttf.gz", bytes: 457818, sha256: "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031" },
   ] },
-  { id: "noto-sans-sc", version: "2.004", zh: "思源黑体", en: "Noto Sans SC", mono: false, hasCjk: true, family: "SF Noto Sans SC", preview: "preview-f0494178.ttf", files: [
+  { id: "noto-sans-sc", version: "2.004", zh: "思源黑体", zhTw: "思源黑體", en: "Noto Sans SC", mono: false, hasCjk: true, family: "SF Noto Sans SC", preview: "preview-f0494178.ttf", files: [
     { weight: 0, file: "var.ttf.gz", bytes: 11276563, sha256: "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da" },
   ] },
-  { id: "noto-serif-sc", version: "2.003", zh: "思源宋体", en: "Noto Serif SC", mono: false, hasCjk: true, family: "SF Noto Serif SC", preview: "preview-001bbedf.ttf", files: [
+  { id: "noto-serif-sc", version: "2.003", zh: "思源宋体", zhTw: "思源宋體", en: "Noto Serif SC", mono: false, hasCjk: true, family: "SF Noto Serif SC", preview: "preview-001bbedf.ttf", files: [
     { weight: 0, file: "var.ttf.gz", bytes: 15454579, sha256: "050080d9255a86808f2945bffac582b31ef32bc36411ce29563b4961670c66f9" },
   ] },
-  { id: "lxgw-wenkai", version: "1.530", zh: "霞鹜文楷", en: "LXGW WenKai", mono: false, hasCjk: true, family: "SF LXGW WenKai", preview: "preview-d3505af4.ttf", files: [
+  { id: "lxgw-wenkai", version: "1.530", zh: "霞鹜文楷", zhTw: "霞鶩文楷", en: "LXGW WenKai", mono: false, hasCjk: true, family: "SF LXGW WenKai", preview: "preview-d3505af4.ttf", files: [
     { weight: 400, file: "400.ttf.gz", bytes: 12904482, sha256: "2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b" },
     { weight: 500, file: "500.ttf.gz", bytes: 13272430, sha256: "f4b8a34d1f838fe411540cb7c97b1c384ac9738a876c4104500bc42508b2312a" },
   ] },
@@ -119,7 +119,7 @@ function face(e: Entry): Record<string, unknown> {
   const base = `${origin}/releases/fonts/${e.id}/${e.version}`;
   return {
     id: e.id,
-    name: current() === "zh" ? e.zh : e.en,
+    name: current() === "zh" ? e.zh : current() === "zh-TW" ? (e.zhTw ?? e.zh) : e.en,
     mono: e.mono,
     hasCjk: e.hasCjk,
     family: e.family,

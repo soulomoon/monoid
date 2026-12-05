@@ -1,0 +1,396 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "station_common"
+import "station_replica"
+
+// Skills shared with the stations of the home workspace (station/src/share/index.ts, a skill's half of `Sharing`): a
+// team skill of this station's agents (config.json `sharedSkills: {name: {id, allow}}`) is told to each station of the
+// home workspace that may use it (`share.changed`, kind "skill"), which fetches its files (`share.version`,
+// `share.get`) into `<data>/share/<id>/skill` and links them into its agents' skills of the workspace it was had in
+// (share_skill_copies.pion). An edit made where it is copied comes back (`share.put`) and is taken when made on the
+// version the host has; one made on an older copy is kept beside the skill as `SKILL.conflict-<station>.md`. A skill
+// renamed is shared under its new name (the same directory), one deleted is no longer shared. Edits are followed by
+// watches of each directory of a skill (host_connects `follow_shared_skills`, as `SkillWatch` says).
+
+// What the share actor has the watcher follow: a skill's directory by its key (`hosted:<name>`, `borrowed:<id>`), or
+// no longer. A change is told back as `ShareMsg::SkillChanged(key)` once it settled.
+pub enum SkillWatch {
+  Follow(String,String)
+  Unfollow(String)
+}
+
+// A skill of this station's as configured: its share's id, its name in the agents' skills, who may use it.
+struct SkillShare {
+  id : String
+  name : String
+  allow : base_codec::Json
+}
+
+// The agents' home (config.json `agentHome`, under the data directory where it is not absolute; `agent` by default).
+fn agent_home(w : World, data : String) -> String {
+  let given = match read_json(w,data + "/config.json") { Ok(cfg) => jstr(cfg,"agentHome").trim(); Err(_) => "" }
+  let at = if given == "" { "agent" } else { given }
+  if at.starts_with("/") { at } else { data + "/" + at }
+}
+
+fn workspace_id_ok(ws : String) -> Bool {
+  if ws == "" || ws.length() > 128 { return false }
+  for i in 0..<ws.length() {
+    let c = ws.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45) { return false }
+  }
+  true
+}
+
+// The agents' skills of workspace `ws` ("": the home one's, where this station's own shared skills are; a joined
+// one's in its agent home, sessions/agent-home.ts `workspaceAgentHomePath`).
+fn Sharing::skills_root(self : Sharing, w : World, ws : String) -> String {
+  let home = agent_home(w,self.data)
+  if ws == "" || self.rosters.home == "" || ws == self.rosters.home || !workspace_id_ok(ws) { home + "/skills" } else { home + "/workspaces/" + ws + "/skills" }
+}
+
+// The skills this station shares (index.ts `sharedSkills`): an id alone is every station's.
+fn shared_skills(w : World, data : String) -> Array[SkillShare] {
+  let out : Array[SkillShare] = []
+  match read_json(w,data + "/config.json") {
+    Ok(cfg) => {
+      for kv in obj_fields(jget(cfg,"sharedSkills")) {
+        let (name,v) = kv
+        match v {
+          Str(id) => out.push(SkillShare::{id:id,name:name,allow:base_codec::json_null()})
+          Obj(_) if jstr(v,"id") != "" => out.push(SkillShare::{id:jstr(v,"id"),name:name,allow:allow_of(jget(v,"allow"))})
+          _ => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+fn skill_of(shares : Array[SkillShare], id : String) -> Option[SkillShare] {
+  for sk in shares { if sk.id == id { return Some(sk) } }
+  None
+}
+
+fn Sharing::watch(self : Sharing, key : String, dir : String) -> Unit {
+  if self.watched.get(key) == Some(dir) { return }
+  match self.skill_watch { Some(m) => if m.try_send(SkillWatch::Follow(key,dir)) { self.watched.set(key,dir) }; None => () }
+}
+
+fn Sharing::unwatch(self : Sharing, key : String) -> Unit {
+  if !self.watched.contains(key) { return }
+  let _ = self.watched.remove(key)
+  match self.skill_watch { Some(m) => { let _ = m.try_send(SkillWatch::Unfollow(key)) }; None => () }
+}
+
+// Shared skills whose directory is gone (index.ts `followSkills`): shared under the name it was renamed to (the same
+// directory, by its `dir`), or no longer once it is deleted. Not while there are no skills to look in.
+fn Sharing::follow_skills(self : Sharing, w : World) -> Unit {
+  let root = self.skills_root(w,"")
+  let names = match station_sys::read_dir(root) { Some(n) => n; None => return }
+  let shared = shared_skills(w,self.data)
+  let gone : Array[SkillShare] = []
+  for sk in shared { if station_sys::realpath(root + "/" + sk.name).is_none() { gone.push(sk) } }
+  if gone.length() == 0 { return }
+  let free : Map[String,String] = Map::new()
+  for name in names {
+    let mut taken = false
+    for sk in shared { if sk.name == name { taken = true } }
+    if taken { continue }
+    match dir_key(root + "/" + name) { Some(k) => free.set(k,name); None => () }
+  }
+  let result = update_config(w,self.data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    let to = match base_codec::json_obj_get(fields,"sharedSkills") { Some(Obj(f)) => f; _ => [] }
+    for sk in gone {
+      let key = match self.state.hosted.get(sk.id) { Some(h) => jstr(base_codec::json_obj(h),"dir"); None => "" }
+      let was = base_codec::json_obj_get(to,sk.name)
+      remove_key(to,sk.name)
+      match (free.get(key),was) {
+        (Some(now),Some(v)) if key != "" && station_replica::portable_name(now) => {
+          base_codec::json_obj_set(to,now,v)
+          io_eprintln(w,"share: a shared skill renamed is shared under its new name: " + sk.id + " " + sk.name + " → " + now)
+        }
+        _ => io_eprintln(w,"share: a shared skill deleted is no longer shared: " + sk.id + " " + sk.name)
+      }
+      self.unwatch("hosted:" + sk.name)
+    }
+    base_codec::json_obj_set(fields,"sharedSkills",base_codec::json_obj(to))
+    Ok(true)
+  })
+  match result { Err(e) => { self.pending = true; io_eprintln(w,"share: " + e) }; Ok(_) => () }
+}
+
+// Two of a share's `allow` let the same stations use it (null: every one), in whatever order (index.ts `sameStations`).
+fn same_stations(a : base_codec::Json, b : base_codec::Json) -> Bool {
+  match (a,b) {
+    (Arr(_),Arr(_)) => {
+      let x = json_strings(a)
+      let y = json_strings(b)
+      if x.length() != y.length() { return false }
+      for s in y { if !station_common::str_array_contains(x,s) { return false } }
+      for s in x { if !station_common::str_array_contains(y,s) { return false } }
+      true
+    }
+    (Arr(_),_) | (_,Arr(_)) => false
+    _ => true
+  }
+}
+
+fn set_unread(hosted : Array[(String,base_codec::Json)], why : String) -> Bool {
+  let was = jstr(base_codec::json_obj(hosted),"unread")
+  if was == why { return false }
+  if why == "" { remove_key(hosted,"unread") } else { base_codec::json_obj_set(hosted,"unread",base_codec::json_str(why)) }
+  true
+}
+
+// `state.hosted` brought level with the skills shared now (index.ts `syncHostedNow`, a skill's half): read, its
+// version raised where its files or its name changed, the stations it no longer may reach marked to be told so; each
+// followed by a watch. Written before anyone is told.
+fn Sharing::sync_skills(self : Sharing, w : World) -> Array[SkillShare] {
+  let shares = shared_skills(w,self.data)
+  let root = self.skills_root(w,"")
+  for key in self.watched.keys() {
+    if !key.starts_with("hosted:") { continue }
+    let mut still = false
+    for sk in shares { if key == "hosted:" + sk.name { still = true } }
+    if !still { self.unwatch(key) }
+  }
+  let mut dirty = false
+  for sk in shares {
+    let dir = root + "/" + sk.name
+    if dir_key(dir).is_some() { self.watch("hosted:" + sk.name,dir) }
+    let hosted = match self.state.hosted.get(sk.id) {
+      Some(h) => h
+      None => {
+        dirty = true
+        let h : Array[(String,base_codec::Json)] = [("version",base_codec::json_int(0)),("hash",base_codec::json_str("")),("kind",base_codec::json_str("skill")),("name",base_codec::json_str(sk.name)),("allow",sk.allow),("told",base_codec::json_obj([]))]
+        self.state.hosted.set(sk.id,h)
+        h
+      }
+    }
+    match skill_read(dir,false) {
+      Read(hash,_,_) => {
+        if set_unread(hosted,"") { dirty = true }
+        // (its name is part of what it is: a skill renamed is linked under its new name where it is copied)
+        let now = base_codec::json_obj(hosted)
+        if jstr(now,"hash") != hash || jstr(now,"name") != sk.name {
+          let v = match version_of(hosted) { Num(n,_) => n.to_int(); _ => 0 }
+          base_codec::json_obj_set(hosted,"version",base_codec::json_int(v + 1))
+          base_codec::json_obj_set(hosted,"hash",base_codec::json_str(hash))
+          base_codec::json_obj_set(hosted,"name",base_codec::json_str(sk.name))
+          dirty = true
+        }
+        match dir_key(dir) {
+          Some(k) if k != jstr(now,"dir") => { base_codec::json_obj_set(hosted,"dir",base_codec::json_str(k)); dirty = true }
+          _ => ()
+        }
+        let before = base_codec::json_obj_get(hosted,"allow").unwrap_or(base_codec::json_null())
+        if self.rosters.known && base_codec::json_stringify(before) != base_codec::json_stringify(sk.allow) {
+          if !same_stations(before,sk.allow) {
+            let told = told_of(hosted)
+            for peer in self.rosters.of.keys() {
+              if base_codec::json_obj_get(told,peer).is_none() && !may_use(sk.allow,peer) { base_codec::json_obj_set(told,peer,base_codec::json_int(-1)) }
+            }
+          }
+          base_codec::json_obj_set(hosted,"allow",sk.allow)
+          dirty = true
+        }
+      }
+      TooLarge => if set_unread(hosted,"too-large") { dirty = true }
+      Unreadable(e) => {
+        if set_unread(hosted,"unreadable") { dirty = true }
+        io_eprintln(w,"share: a shared skill could not be read: " + sk.name + ": " + e)
+      }
+    }
+  }
+  if dirty { match self.state.save(w,self.data) { Err(e) => { self.pending = true; io_eprintln(w,"share: " + e) }; Ok(_) => () } }
+  shares
+}
+
+fn set_missing(hosted : Array[(String,base_codec::Json)], peer : String, why : String) -> Bool {
+  let missing = match base_codec::json_obj_get(hosted,"missing") { Some(Obj(f)) => f; _ => [] }
+  let was = match base_codec::json_obj_get(missing,peer) { Some(Str(s)) => s; _ => "" }
+  if was == why { return false }
+  if why == "" { remove_key(missing,peer) } else { base_codec::json_obj_set(missing,peer,base_codec::json_str(why)) }
+  if missing.length() == 0 { remove_key(hosted,"missing") } else { base_codec::json_obj_set(hosted,"missing",base_codec::json_obj(missing)) }
+  true
+}
+
+// Whether `peer` is in the home workspace, the one a skill is for (index.ts `reach`, `servesIn`).
+fn Sharing::skill_reaches(self : Sharing, peer : String) -> Bool {
+  match self.rosters.of.get(peer) { Some(wss) => self.rosters.home != "" && station_common::str_array_contains(wss,self.rosters.home); None => false }
+}
+
+// Each station told of each skill as it is now, or that it is not for it (index.ts `runOutboundPeerOnce`, a skill's
+// half); one whose skill cannot be read now is told nothing, so that its stations keep the last of it.
+fn Sharing::tell_skills(self : Sharing, w : World, shares : Array[SkillShare]) -> Unit {
+  let _ = w
+  for sk in shares {
+    let hosted = match self.state.hosted.get(sk.id) { Some(h) => h; None => continue }
+    if jstr(base_codec::json_obj(hosted),"unread") != "" { continue }
+    let version = version_of(hosted)
+    let told = told_of(hosted)
+    for peer in self.rosters.of.keys() {
+      if peer == self.rosters.station { continue }
+      if self.skill_reaches(peer) && may_use(sk.allow,peer) {
+        match base_codec::json_obj_get(told,peer) { Some(v) if base_codec::json_eq(v,version) => continue; _ => () }
+        let request = base_codec::json_obj([("method",base_codec::json_str("share.changed")),("id",base_codec::json_str(sk.id)),("kind",base_codec::json_str("skill")),("name",base_codec::json_str(sk.name)),("version",version),("allow",sk.allow)])
+        self.outstanding += 1
+        self.ask(peer,Some(self.rosters.home),request,SkillTold(sk.id,peer,version))
+      } else {
+        let _ = set_missing(hosted,peer,"")
+        if base_codec::json_obj_get(told,peer).is_some() {
+          self.outstanding += 1
+          self.ask(peer,None,gone_request(sk.id),Tell(sk.id,peer,base_codec::json_null()))
+        }
+      }
+    }
+    for k in keys_of(told) { if !self.rosters.of.contains(k) { remove_key(told,k) } }
+    for k in keys_of(obj_fields(jget(base_codec::json_obj(hosted),"missing"))) { if !self.rosters.of.contains(k) { let _ = set_missing(hosted,k,"") } }
+  }
+}
+
+// A station's answer to a skill told: it has it at that version, shown there or not (one of its own has the name), or
+// why it refused it (index.ts `miss`).
+fn Sharing::skill_told(self : Sharing, w : World, id : String, peer : String, version : base_codec::Json, result : Result[host_mesh::PeerAnswer,String], unreached : Bool) -> Unit {
+  let hosted = match self.state.hosted.get(id) { Some(h) => h; None => return }
+  match result {
+    Ok(a) => {
+      base_codec::json_obj_set(told_of(hosted),peer,version)
+      let _ = set_missing(hosted,peer,if jtrue(a.json(),"hidden") { "same-name" } else { "" })
+    }
+    Err(e) => {
+      self.pending = true
+      io_eprintln(w,"share: a station could not be told of a skill: " + id + " " + peer + ": " + e)
+      if !unreached { let _ = set_missing(hosted,peer,if e.contains("bad skill name") { "name" } else { "refused" }) }
+    }
+  }
+}
+
+fn answer_skill(req : host_mesh::PeerRequest, v : Result[base_codec::Json,String]) -> Unit {
+  match v { Ok(j) => req.answer(Ok(host_mesh::PeerAnswer::of(j,None))); Err(e) => req.answer(Err(e)) }
+}
+
+// Another station's request of a skill of this station's (index.ts `handle`): who may use it is this station's own
+// word (NOT_FOR_IT: its copy is taken away on it); where a station is, the plane's list.
+fn Sharing::serve_skill(self : Sharing, w : World, req : host_mesh::PeerRequest, method : String, sk : SkillShare, request : base_codec::Json) -> Unit {
+  let peer = req.peer
+  if !may_use(sk.allow,peer) { req.answer(Err(NOT_FOR_IT)); return }
+  if !self.rosters.known { req.answer(Err(STATIONS_UNKNOWN)); return }
+  if !self.skill_reaches(peer) { req.answer(Err(NOT_THERE)); return }
+  let version = match self.state.hosted.get(sk.id) { Some(h) => version_of(h); None => base_codec::json_int(0) }
+  let dir = self.skills_root(w,"") + "/" + sk.name
+  match method {
+    "share.version" => {
+      // (a copy not shown there, as one of that station's own has its name, or shown again)
+      match (self.state.hosted.get(sk.id),jget(request,"hidden")) {
+        (Some(h),Bool(hidden)) => if set_missing(h,peer,if hidden { "same-name" } else { "" }) { let _ = self.state.save(w,self.data) }
+        _ => ()
+      }
+      answer_skill(req,Ok(base_codec::json_obj([("version",version),("slotEpoch",base_codec::json_str(self.slots.epoch))])))
+    }
+    "share.get" => match skill_read(dir,true) {
+      Read(hash,_,files) => {
+        // (it has a copy now: it is told when this one changes)
+        match self.state.hosted.get(sk.id) { Some(h) => { base_codec::json_obj_set(told_of(h),peer,version); let _ = self.state.save(w,self.data) }; None => () }
+        answer_skill(req,Ok(base_codec::json_obj([("version",version),("hash",base_codec::json_str(hash)),("files",skill_files_json(files)),("allow",sk.allow)])))
+      }
+      TooLarge => req.answer(Err(SKILL_TOO_LARGE))
+      Unreadable(e) => req.answer(Err(e))
+    }
+    "share.put" => answer_skill(req,self.take_skill_edit(w,peer,sk,dir,request))
+    _ => req.answer(Err("unknown share request " + method))
+  }
+}
+
+// An edit from a station that copies a skill (index.ts `takeEditNow`): taken when made on the current version; else
+// kept beside it. Every file is checked before anything is written, one made on an older copy too.
+fn Sharing::take_skill_edit(self : Sharing, w : World, peer : String, sk : SkillShare, dir : String, request : base_codec::Json) -> Result[base_codec::Json,String] {
+  let hosted = self.state.hosted.get(sk.id)
+  let version = match hosted { Some(h) => match version_of(h) { Num(n,_) => n.to_int(); _ => 0 }; None => 0 }
+  let files = match jget(request,"files") { Obj(f) => base_codec::json_obj(f); _ => base_codec::json_obj([]) }
+  let conflict = match jget(request,"base") { Num(n,_) => n != version.to_double(); _ => true }
+  skill_write(dir,files,conflict)?
+  if conflict {
+    match jget(files,"SKILL.md") { Str(content) => skill_conflict(dir,peer,content)?; _ => () }
+  }
+  let next = version + 1
+  match hosted {
+    Some(h) => {
+      base_codec::json_obj_set(h,"version",base_codec::json_int(next))
+      match skill_read(dir,false) { Read(hash,_,_) => base_codec::json_obj_set(h,"hash",base_codec::json_str(hash)); _ => () }
+      // (the station that sent it has it, unless it conflicted; the others are told)
+      if !conflict { base_codec::json_obj_set(told_of(h),peer,base_codec::json_int(next)) }
+    }
+    None => ()
+  }
+  match self.state.save(w,self.data) { Err(e) => io_eprintln(w,"share: " + e); Ok(_) => () }
+  io_eprintln(w,"share: " + (if conflict { "a skill edit on an older copy kept beside it: " } else { "a skill edit taken: " }) + sk.name + " from " + peer)
+  self.pass(w)
+  Ok(base_codec::json_obj([("version",base_codec::json_int(next)),("conflict",base_codec::json_bool(conflict))]))
+}
+
+fn station_id_ok(s : String) -> Bool {
+  if s.length() != 64 { return false }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn station_ids(j : base_codec::Json) -> Result[base_codec::Json,String] {
+  match j {
+    Null => Ok(base_codec::json_null())
+    Str("all") => Ok(base_codec::json_null())
+    Arr(xs) => {
+      for x in xs {
+        let ok = match x { Str(s) => station_id_ok(s); _ => false }
+        if !ok { return Err("allow must be null or station ids") }
+      }
+      Ok(j)
+    }
+    _ => Err("allow must be null or station ids")
+  }
+}
+
+// A skill of this station's agents shared (with who may use it: null, every station), its stations changed, or no
+// longer shared (`POST /skills/:name/share`, index.ts `shareSkill`): `{}`, or refused in words.
+fn Sharing::share_skill(self : Sharing, w : World, name : String, body : String) -> host_http::Reply {
+  let words = config_lang(w,self.data)
+  if !station_replica::portable_name(name) { return refused(400,words.tr("station.share.skillName",[])) }
+  let input = match base_codec::json_parse(body) { Ok(Obj(f)) => base_codec::json_obj(f); Ok(Null) => base_codec::json_obj([]); _ => return refused(400,"invalid request") }
+  let on = match jget(input,"on") { Bool(false) => false; _ => true }
+  let allow = match station_ids(jget(input,"allow")) { Ok(a) => a; Err(e) => return refused(400,e) }
+  let mut had = ""
+  for sk in shared_skills(w,self.data) { if sk.name == name { had = sk.id } }
+  if on {
+    let dir = self.skills_root(w,"") + "/" + name
+    match entry_kind(dir) {
+      "" => return refused(409,"ENOENT: no such file or directory, lstat '" + dir + "'")
+      "link" => return refused(409,"this skill is another station's")
+      _ => ()
+    }
+    match skill_read(dir,false) {
+      Read(_,true,_) => ()
+      Read(_,false,_) => return refused(409,"no SKILL.md in that skill")
+      TooLarge => return refused(409,SKILL_TOO_LARGE)
+      Unreadable(e) => return refused(409,e)
+    }
+  }
+  let id = if had != "" { had } else { match new_share_id() { Ok(i) => i; Err(e) => return refused(500,e) } }
+  let result = update_config(w,self.data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    let skills = match base_codec::json_obj_get(fields,"sharedSkills") { Some(Obj(f)) => f; _ => [] }
+    if on { base_codec::json_obj_set(skills,name,base_codec::json_obj([("id",base_codec::json_str(id)),("allow",allow)])) } else { remove_key(skills,name) }
+    base_codec::json_obj_set(fields,"sharedSkills",base_codec::json_obj(skills))
+    Ok(true)
+  })
+  match result { Err(e) => return refused(500,e); Ok(_) => () }
+  if !on { self.unwatch("hosted:" + name) }
+  let _ = self.sync_skills(w)
+  self.pass(w)
+  reply_json(200,base_codec::json_obj([]))
+}

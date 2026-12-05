@@ -1,0 +1,174 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "json"
+import "sql_db"
+import "station_common"
+
+fn parse_jval(body : json::JsonValue) -> base_codec::Json {
+  match base_codec::json_parse(json::stringify(body)) {
+    Ok(v) => v
+    _ => base_codec::json_null()
+  }
+}
+
+fn handover_remap_send(item : base_codec::Json, new_tid : Int64) -> base_codec::Json {
+  match item {
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      let mut replaced = false
+      for pair in fs {
+        let k = pair.0
+        let v = pair.1
+        if k == "thread" {
+          out.push(("thread", base_codec::json_int64(new_tid)))
+          replaced = true
+        } else {
+          out.push((k, v))
+        }
+      }
+      if !replaced { out.push(("thread", base_codec::json_int64(new_tid))) }
+      base_codec::json_obj(out)
+    }
+    _ => item
+  }
+}
+
+fn hub_ws_of_reply(w : World, data : String, arg : base_codec::Json) -> host_http::Reply {
+  let home_ws = match fs_read(w, data + "/mesh/cloud.json") {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => station_common::json_str_field(j, "workspace").unwrap_or("")
+      _ => ""
+    }
+    Err(_) => ""
+  }
+  let mut found = ""
+  match arg {
+    Obj(_) => {
+      found = station_common::json_str_field(arg, "ws").unwrap_or("")
+    }
+    Str(key) if key != "" => {
+      match sql_db::Db::attach(data + "/stillfail.db") {
+        Ok(db) => {
+          match db.first("SELECT ws FROM sessions WHERE key=?", [base_codec::json_str(key)]) {
+            Ok(Some(r)) => match sql_db::row_val(r, "ws") {
+              Str(s) => found = s
+              _ => ()
+            }
+            _ => ()
+          }
+          let _ = db.close()
+        }
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+  let ws = if found != "" { found } else { home_ws }
+  let body = if ws != "" { base_codec::json_str(ws) } else { base_codec::json_null() }
+  host_http::Reply::{ status: 200, body: base_codec::json_stringify(body) }
+}
+
+fn register_admin_handover(
+  w : World,
+  routes : host_http::Routes,
+  data : String,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  control_fd : Int,
+  local_admin : Bool,
+  parts : Bool,
+) -> Unit {
+  if local_admin {
+    routes.add("POST", "/admin-api/station/restart", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+      host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
+        if control_fd < 0 {
+          return host_http::Reply::{ status: 409, body: "{\"error\":\"not launched by launcher\"}" }
+        }
+        let msg = "{\"restartFront\":true}\n"
+        if tcp_write(w, control_fd, msg) != msg.length() {
+          return host_http::Reply::{ status: 500, body: "{\"error\":\"launcher channel write failed\"}" }
+        }
+        host_http::Reply::{ status: 202, body: "{\"ok\":true}" }
+      })
+    }))
+  }
+  if !parts { return }
+  let kept_sends : Mutex[Array[String]] = Mutex::new([])
+  routes.add("POST", "/parts/ask/jobs.sessionEnded", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Later(fn(body : json::JsonValue, done : host_http::Pending) -> Unit {
+      let j = parse_jval(body)
+      let sess = match j {
+        Arr(xs) if xs.length() > 0 => match xs[0] { Str(s) => s; _ => "" }
+        Obj(_) => station_common::json_str_field(j, "session").unwrap_or("")
+        _ => ""
+      }
+      if sess == "" { let _ = done.send(host_http::Reply::{ status: 400, body: "{\"error\":\"missing session\"}" }); return }
+      host_sessions::ask_stop_session_jobs(sessions, sess, done)
+    })
+  }))
+  routes.add("POST", "/parts/peer/$admin.keepSends", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(body : json::JsonValue) -> host_http::Reply {
+      let j = parse_jval(body)
+      let incoming = match base_codec::json_get(j, "sends") {
+        Some(Arr(xs)) => xs
+        _ => []
+      }
+      if incoming.length() > 0 {
+        let list = kept_sends.lock()
+        for item in incoming { list.push(base_codec::json_stringify(item)) }
+        kept_sends.unlock()
+      }
+      host_http::Reply::{ status: 200, body: "{\"ok\":true}" }
+    })
+  }))
+  routes.add("POST", "/parts/peer/$admin.keptSends", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(body : json::JsonValue) -> host_http::Reply {
+      let j = parse_jval(body)
+      let pairs : Map[Int64, Int64] = Map::new()
+      match base_codec::json_get(j, "threads") {
+        Some(Arr(xs)) => {
+          for pair in xs {
+            match pair {
+              Arr(p) if p.length() >= 2 => {
+                let old_id = match p[0] { Num(v, _) => v.to_int64(); _ => -1L }
+                let new_id = match p[1] { Num(v, _) => v.to_int64(); _ => -1L }
+                if old_id >= 0L && new_id >= 0L { pairs.set(old_id, new_id) }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let snap : Array[String] = []
+      let list = kept_sends.lock()
+      for raw in list { snap.push(raw) }
+      kept_sends.unlock()
+      let out : Array[base_codec::Json] = []
+      for raw in snap {
+        match base_codec::json_parse(raw) {
+          Ok(item) => {
+            let tid = station_common::json_int64_field(item, "thread").unwrap_or(-1L)
+            match pairs.get(tid) {
+              Some(new_tid) => out.push(handover_remap_send(item, new_tid))
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      host_http::Reply::{ status: 200, body: base_codec::json_stringify(base_codec::json_arr(out)) }
+    })
+  }))
+  routes.add("POST", "/parts/hub/hub.wsOf", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(body : json::JsonValue) -> host_http::Reply {
+      let j = parse_jval(body)
+      let arg = match j {
+        Arr(xs) if xs.length() > 0 => xs[0]
+        _ => j
+      }
+      hub_ws_of_reply(w, data, arg)
+    })
+  }))
+}

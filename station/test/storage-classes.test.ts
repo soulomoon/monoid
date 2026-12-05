@@ -13,7 +13,7 @@ import {
 } from "../src/ops/storage.ts";
 import { testClock } from "./hub-fakes.ts";
 import { readersOf } from "./reference.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { tempDir } from "./temp-dir.ts";
 
@@ -112,8 +112,11 @@ describe("the upkeep", () => {
     writeFileSync(join(marks, "a.json"), JSON.stringify({ reading: 1, state: { path: join(data, "t.jsonl") }, marks: [] }));
     writeFileSync(join(marks, "b.json"), JSON.stringify({ reading: 1, state: { path: join(data, "gone.jsonl") }, marks: [] }));
     writeFileSync(join(marks, "c.json"), "not json");
+    // A transcript put away is not gone: its reading spares reading the whole of it again.
+    writeFileSync(join(data, "p.jsonl.zst"), "");
+    writeFileSync(join(marks, "d.json"), JSON.stringify({ reading: 1, state: { path: join(data, "p.jsonl") }, marks: [] }));
     assert.deepEqual((await orphanMarks(marks)).sort(), ["b.json", "c.json"]);
-    assert.deepEqual(readdirSync(marks), ["a.json"]);
+    assert.deepEqual(readdirSync(marks).sort(), ["a.json", "d.json"]);
   });
 
   test("the database's log past its bound is written into the database once, and only then", async () => {
@@ -127,10 +130,10 @@ describe("the upkeep", () => {
     assert.equal(asked, 1);
   });
 
-  for (const mb of [true, false]) test(`the database's log past its bound is cut to nothing by the readers' checkpoint (${mb ? "the MoonBit program's" : "the reader thread's"})`, { skip: mb && mbReaderBinary() === null && "the MoonBit reader is not built here" }, async () => {
+  for (const mb of [true, false]) test(`the database's log past its bound is cut to nothing by the readers' checkpoint (${mb ? "the reader's" : "the reader thread's"})`, { skip: mb && pionBinary() === null && "the reader is not built here" }, async () => {
     const data = tempDir(join(tmpdir(), "wal-"));
     const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
-    const readers = readersOf(data, mb ? mbReaderBinary() : null);
+    const readers = readersOf(data, mb ? pionBinary() : null);
     try {
       for (let i = 0; i < 200; i++) store.recordProcess(100_000 + i, i, "job", `job: ${"x".repeat(200)}`);
       const wal = join(data, "stillfail.db-wal");

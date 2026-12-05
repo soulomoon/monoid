@@ -3,6 +3,7 @@
 // preserving residual partial frames across `renew`, handling `carried` buffering, and clean EOF.
 
 import "base_codec"
+import "station_common"
 import "station_sys"
 
 /// Maximum single NDJSON control frame size (16 MiB, matching `host_shim::MAX_LINE_BYTES`,
@@ -30,7 +31,7 @@ pub struct LauncherArgs {
 }
 
 fn parse_int_strict(s : String) -> Option[Int] {
-  let t = ascii_trim(s)
+  let t = station_common::trim_ascii(s)
   if t.length() == 0 {
     return None
   }
@@ -57,7 +58,7 @@ fn parse_int_strict(s : String) -> Option[Int] {
 pub fn parse_launcher_args(args : Array[String]) -> LauncherArgs {
   let fds = match flag(args, "--launcher-fds") {
     Some(raw) => {
-      let parts = split_by_byte(raw, 44) // ','
+      let parts = station_common::split_by_byte(raw, 44) // ','
       if parts.length() >= 3 {
         match (parse_int_strict(parts[0]), parse_int_strict(parts[1]), parse_int_strict(parts[2])) {
           (Some(a), Some(b), Some(c)) => Some(LauncherFds::{ mcp: a, loopback: b, control: c })
@@ -72,7 +73,7 @@ pub fn parse_launcher_args(args : Array[String]) -> LauncherArgs {
   let pipe = flag(args, "--launcher-pipe")
   let ports = match flag(args, "--launcher-ports") {
     Some(raw) => {
-      let parts = split_by_byte(raw, 44)
+      let parts = station_common::split_by_byte(raw, 44)
       if parts.length() == 2 {
         match (parse_int_strict(parts[0]), parse_int_strict(parts[1])) {
           (Some(m), Some(a)) => if m > 0 && a > 0 { Some(LauncherPorts::{ mcp: m, admin: a }) } else { None }
@@ -268,22 +269,6 @@ pub fn LauncherChannel::new(
   }
 }
 
-/// Create a `LauncherChannel` with a default warn callback on `Invalid` lines
-/// (logging only `{ length }`, never echoing the line contents which may hold secrets).
-pub fn LauncherChannel::with_logger(
-  args : LauncherArgs,
-  logger : Logger,
-  max_line_bytes : Int = LAUNCHER_MAX_LINE_BYTES,
-) -> LauncherChannel {
-  let ch = LauncherChannel::new(args, max_line_bytes)
-  ch.default_invalid_warn = Some(fn(len : Int) -> Unit {
-    logger.warn("launcher", "unreadable line from the launcher", [
-      ("length", base_codec::json_int(len)),
-    ])
-  })
-  ch
-}
-
 /// Start watching process signals via `station_sys::signal_watch` (aligning with `launcher.ts:68,112`):
 /// - Unlinked (no launcher): `SIGTERM` / `SIGINT` trigger `on("stop", ...)`.
 /// - Linked (under launcher): `SIGTERM` / `SIGINT` / `SIGHUP` / `SIGUSR1` / `SIGUSR2` are ignored
@@ -345,17 +330,6 @@ pub fn LauncherChannel::connect(self : LauncherChannel, event_id : Int64) -> Boo
   }
 }
 
-/// Attach a custom writer (for deterministic unit tests without live fds).
-pub fn LauncherChannel::attach_writer(
-  self : LauncherChannel,
-  w : (String) -> Bool,
-  c : Option[() -> Unit] = None,
-) -> Unit {
-  self.write_fn = Some(w)
-  self.close_fn = c
-  self.closed = false
-}
-
 /// Reattach the control channel across a launcher `renew`, deliberately preserving
 /// `carry_buf` (any residual partial frame) and all registered handlers.
 /// Always replaces `write_fn` (clearing the old writer when `next_write` is `None`).
@@ -371,15 +345,6 @@ pub fn LauncherChannel::renew(
   self.write_fn = next_write
   self.close_fn = next_close
   self.closed = false
-}
-
-/// Reattach a live `station_sys::CtrlChannel` across `renew`, preserving `carry_buf`.
-pub fn LauncherChannel::renew_ctrl(self : LauncherChannel, next_ch : station_sys::CtrlChannel) -> Unit {
-  match self.close_fn {
-    Some(cf) => cf()
-    None => ()
-  }
-  self.bind_ctrl(next_ch)
 }
 
 pub fn LauncherChannel::on(self : LauncherChannel, op : String, f : () -> Unit) -> Unit {
@@ -447,18 +412,6 @@ pub fn LauncherChannel::heartbeat(self : LauncherChannel) -> Bool {
   self.send(LauncherOut::Heartbeat)
 }
 
-pub fn LauncherChannel::restart_front(self : LauncherChannel) -> Bool {
-  self.send(LauncherOut::RestartFront)
-}
-
-pub fn LauncherChannel::run_installer(
-  self : LauncherChannel,
-  script : String,
-  env : Array[(String, String)],
-) -> Bool {
-  self.send(LauncherOut::Installer(script, env))
-}
-
 fn LauncherChannel::dispatch(self : LauncherChannel, ev : LauncherIn) -> Unit {
   match ev {
     LauncherIn::Handover => {
@@ -500,77 +453,6 @@ fn LauncherChannel::dispatch(self : LauncherChannel, ev : LauncherIn) -> Unit {
       }
     }
   }
-}
-
-/// Feed raw byte chunk(s) into the NDJSON frame accumulator (handling arbitrary chunk splits,
-/// empty lines, and `max_line_bytes` overflow guard).
-///
-/// Responsibility boundary:
-/// - In live production over `station_sys::CtrlChannel` (`sts_ctrl_open_fd` / `sts_ctrl_open_pipe`),
-///   the C reader thread splits lines on `\n` and delivers complete lines via `SysEvent::CtrlLine`.
-/// - `feed_chunk` handles arbitrary byte-chunk / partial-frame reassembly (preserving residual
-///   partial bytes in `carry_buf` across `renew`) for chunked transports and deterministic unit tests.
-/// - Once `self.closed` is true, `feed_chunk` ignores further chunks and dispatches nothing.
-pub fn LauncherChannel::feed_chunk(self : LauncherChannel, chunk : String) -> Array[LauncherIn] {
-  if self.closed {
-    return []
-  }
-  let events : Array[LauncherIn] = []
-  let mut pos = 0
-  let n = chunk.length()
-  while pos < n {
-    let mut nl = -1
-    for i in pos..<n {
-      if (chunk.code_unit_at(i) & 0xFF) == 10 {
-        nl = i
-        break
-      }
-    }
-    if nl < 0 {
-      // Partial frame without '\n': append if within limit, else enter overflow mode.
-      let seg_len = n - pos
-      if !self.frame_overflowed {
-        if self.carry_buf.length() + seg_len > self.max_line_bytes {
-          self.carry_buf = ""
-          self.frame_overflowed = true
-        } else {
-          self.carry_buf = self.carry_buf + ops_slice_str(chunk, pos, n)
-        }
-      }
-      break
-    }
-    let seg_len = nl - pos
-    if self.frame_overflowed {
-      self.frame_overflowed = false
-      self.carry_buf = ""
-      let ev = LauncherIn::Invalid(self.max_line_bytes)
-      events.push(ev)
-      self.dispatch(ev)
-    } else if self.carry_buf.length() + seg_len > self.max_line_bytes {
-      self.carry_buf = ""
-      let ev = LauncherIn::Invalid(self.max_line_bytes)
-      events.push(ev)
-      self.dispatch(ev)
-    } else {
-      let raw_line = self.carry_buf + ops_slice_str(chunk, pos, nl)
-      self.carry_buf = ""
-      let rlen = raw_line.length()
-      let end = if rlen > 0 && (raw_line.code_unit_at(rlen - 1) & 0xFF) == 13 { rlen - 1 } else { rlen }
-      let line = ops_slice_str(raw_line, 0, end)
-      match parse_launcher_line(line) {
-        Some(ev) => {
-          events.push(ev)
-          self.dispatch(ev)
-        }
-        None => ()
-      }
-    }
-    pos = nl + 1
-    if self.closed {
-      break
-    }
-  }
-  events
 }
 
 /// Feed a decoded `station_sys::SysEvent` (`CtrlLine`, `CtrlEof`, or `Signal`).

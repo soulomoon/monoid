@@ -1,0 +1,392 @@
+import "base_codec"
+import "host_connects"
+import "station_common"
+import "host_upkeep"
+import "station_connects"
+
+// What relaying a chat asks of each platform (sessions/chat.ts `ChatSurface` as slack/surface.ts, feishu/surface.ts and
+// group/surface.ts answer it: `places`, `openPlaces`, `join`, `peopleIn`, `userOf`, `mention`, `permalink`, `threadOf`,
+// `begin`, `post`), for a connect as config.json has it. Every call blocks: it runs on the wait pool.
+
+// A connect a chat may be relayed through: its id, how its platform is known, its config entry.
+struct RelayVia {
+  id : String
+  kind : String
+  entry : base_codec::Json
+}
+
+fn RelayVia::own(self : RelayVia) -> base_codec::Json { prop(self.entry,if self.kind == "lark" { "feishu" } else { self.kind }) }
+
+// A place as the pages list it (`Place`): its id, name and kind, private where it is.
+fn place_json(id : String, name : String, kind : String, private : Bool) -> base_codec::Json {
+  let fs : Array[(String,base_codec::Json)] = [("id",base_codec::json_str(id)),("name",base_codec::json_str(if name == "" { id } else { name })),("kind",base_codec::json_str(kind))]
+  if private { fs.push(("private",base_codec::json_bool(true))) }
+  base_codec::json_obj(fs)
+}
+
+fn feishu_token(w : World, v : RelayVia) -> Result[String,String] {
+  let f = v.own()
+  let got = feishu_raw(w,host_connects::feishu_base_url(w,field(f,"domain")),"POST","/open-apis/auth/v3/tenant_access_token/internal",base_codec::json_obj([("app_id",prop(f,"appId")),("app_secret",prop(f,"appSecret"))]),"")?
+  match prop(got,"tenant_access_token") { Str(t) if t != "" => Ok(t); _ => Err("feishu gave no tenant_access_token") }
+}
+
+fn feishu_get(w : World, v : RelayVia, token : String, path : String, query : Array[(String,String)]) -> Result[base_codec::Json,String] {
+  let q : Array[String] = []
+  for p in query { q.push(host_connects::url_encode_form_part(p.0) + "=" + host_connects::url_encode_form_part(p.1)) }
+  feishu_raw(w,host_connects::feishu_base_url(w,field(v.own(),"domain")),"GET",path + (if q.length() > 0 { "?" + q.join("&") } else { "" }),base_codec::json_null(),token)
+}
+
+// The places its bot is in (`places`): Slack's channels (users.conversations), Feishu's groups but direct chats, the
+// group spaces.
+fn relay_places_of(w : World, groups : host_connects::GroupBridge, v : RelayVia) -> Result[Array[base_codec::Json],String] {
+  let out : Array[base_codec::Json] = []
+  match v.kind {
+    "slack" => {
+      let mut cursor = ""
+      for _ in 0..<10 {
+        let params : Array[(String,String)] = [("types","public_channel,private_channel"),("exclude_archived","true"),("limit","200")]
+        if cursor != "" { params.push(("cursor",cursor)) }
+        let d = slack_web(w,"users.conversations",field(v.own(),"botToken"),params)?
+        let channels = match prop(d,"channels") { Arr(cs) => cs; _ => [] }
+        for c in channels { if field(c,"id") != "" { out.push(place_json(field(c,"id"),field(c,"name"),"channel",prop(c,"is_private") is Bool(true))) } }
+        cursor = field(prop(d,"response_metadata"),"next_cursor")
+        if cursor == "" { break }
+      }
+    }
+    "group" => {
+      let reply : Channel[Result[String,String]] = Channel::new(1)
+      if !groups.send_outbound(v.id,host_connects::GroupOutboundCmd::Places(reply)) { return Err("the group connect is not connected") }
+      match reply.recv_timeout(15000L) {
+        Ok(Some(Ok(text))) => match base_codec::json_parse(text) { Ok(Arr(xs)) => { for x in xs { out.push(x) } }; _ => () }
+        Ok(Some(Err(e))) => return Err(e)
+        _ => return Err("the group connect did not answer")
+      }
+    }
+    _ => {
+      let token = feishu_token(w,v)?
+      let found : Array[(String,String)] = []
+      let mut page = ""
+      for _ in 0..<10 {
+        let q : Array[(String,String)] = [("page_size","100")]
+        if page != "" { q.push(("page_token",page)) }
+        let d = prop(feishu_get(w,v,token,"/open-apis/im/v1/chats",q)?,"data")
+        let items = match prop(d,"items") { Arr(xs) => xs; _ => [] }
+        for c in items { if field(c,"chat_id") != "" { found.push((field(c,"chat_id"),field(c,"name"))) } }
+        page = field(d,"page_token")
+        if !(prop(d,"has_more") is Bool(true)) || page == "" { break }
+      }
+      for c in found {
+        // (each as Feishu says of it: a direct chat left out, a topic group a topic group; one that cannot be read a group)
+        let info = match feishu_get(w,v,token,"/open-apis/im/v1/chats/" + station_common::encode_uri_component(c.0),[]) { Ok(i) => prop(i,"data"); Err(_) => base_codec::json_null() }
+        if field(info,"chat_mode") == "p2p" { continue }
+        let topics = host_connects::feishu_chat_is_topic(info)
+        out.push(place_json(c.0,if field(info,"name") != "" { field(info,"name") } else { c.1 },if topics { "topics" } else { "group" },false))
+      }
+    }
+  }
+  Ok(out)
+}
+
+// The public channels a Slack bot is not in (`openPlaces`, conversations.list); none elsewhere.
+fn relay_open_places(w : World, v : RelayVia) -> Result[Array[base_codec::Json],String] {
+  let out : Array[base_codec::Json] = []
+  if v.kind != "slack" { return Ok(out) }
+  let mut cursor = ""
+  for _ in 0..<10 {
+    let params : Array[(String,String)] = [("types","public_channel"),("exclude_archived","true"),("limit","200")]
+    if cursor != "" { params.push(("cursor",cursor)) }
+    let d = slack_web(w,"conversations.list",field(v.own(),"botToken"),params)?
+    let channels = match prop(d,"channels") { Arr(cs) => cs; _ => [] }
+    for c in channels { if field(c,"id") != "" && !(prop(c,"is_member") is Bool(true)) { out.push(place_json(field(c,"id"),field(c,"name"),"channel",false)) } }
+    cursor = field(prop(d,"response_metadata"),"next_cursor")
+    if cursor == "" { break }
+  }
+  Ok(out)
+}
+
+// The people of a place, to be mentioned in a note (`peopleIn`): `[{id, name, aka?}]`.
+fn relay_people_of(w : World, groups : host_connects::GroupBridge, v : RelayVia, channel : String) -> Result[Array[base_codec::Json],String] {
+  let out : Array[base_codec::Json] = []
+  match v.kind {
+    "slack" => {
+      let token = field(v.own(),"botToken")
+      let ids : Array[String] = []
+      let mut cursor = ""
+      for _ in 0..<10 {
+        let params : Array[(String,String)] = [("channel",channel),("limit","200")]
+        if cursor != "" { params.push(("cursor",cursor)) }
+        let d = slack_web(w,"conversations.members",token,params)?
+        for id in string_items(prop(d,"members")) { if !ids.contains(id) { ids.push(id) } }
+        cursor = field(prop(d,"response_metadata"),"next_cursor")
+        if cursor == "" { break }
+      }
+      // (named as users.list says: bots, deactivated accounts and Slackbot left out; the full name beside where it differs)
+      let people : Map[String,base_codec::Json] = Map::new()
+      cursor = ""
+      for _ in 0..<50 {
+        let params : Array[(String,String)] = [("limit","200")]
+        if cursor != "" { params.push(("cursor",cursor)) }
+        let d = slack_web(w,"users.list",token,params)?
+        let members = match prop(d,"members") { Arr(ms) => ms; _ => [] }
+        for u in members {
+          let id = field(u,"id")
+          if id == "" || prop(u,"is_bot") is Bool(true) || prop(u,"deleted") is Bool(true) || id == "USLACKBOT" { continue }
+          let p = prop(u,"profile")
+          let full = if field(p,"real_name") != "" { field(p,"real_name") } else { field(u,"real_name") }
+          let shown = if field(p,"display_name").trim() != "" { field(p,"display_name").trim() } else { full }
+          if shown == "" { continue }
+          let fs : Array[(String,base_codec::Json)] = [("id",base_codec::json_str(id)),("name",base_codec::json_str(shown))]
+          let squash = fn(s : String) -> String { station_common::ascii_lower(s.replace(" ","").replace("\t","")) }
+          if full != "" && squash(full) != squash(shown) { fs.push(("aka",base_codec::json_str(full))) }
+          people.set(id,base_codec::json_obj(fs))
+        }
+        cursor = field(prop(d,"response_metadata"),"next_cursor")
+        if cursor == "" { break }
+      }
+      for id in ids { match people.get(id) { Some(p) => out.push(p); None => () } }
+    }
+    "group" => {
+      let reply : Channel[Result[String,String]] = Channel::new(1)
+      if !groups.send_outbound(v.id,host_connects::GroupOutboundCmd::People(channel,reply)) { return Err("the group connect is not connected") }
+      match reply.recv_timeout(15000L) {
+        Ok(Some(Ok(text))) => match base_codec::json_parse(text) { Ok(Arr(xs)) => { for x in xs { out.push(x) } }; _ => () }
+        Ok(Some(Err(e))) => return Err(e)
+        _ => return Err("the group connect did not answer")
+      }
+    }
+    _ => {
+      let token = feishu_token(w,v)?
+      let mut page = ""
+      for _ in 0..<20 {
+        let q : Array[(String,String)] = [("member_id_type","open_id"),("page_size","100")]
+        if page != "" { q.push(("page_token",page)) }
+        let d = prop(feishu_get(w,v,token,"/open-apis/im/v1/chats/" + station_common::encode_uri_component(channel) + "/members",q)?,"data")
+        let items = match prop(d,"items") { Arr(xs) => xs; _ => [] }
+        for i in items { if field(i,"member_id") != "" && field(i,"name") != "" { out.push(base_codec::json_obj([("id",prop(i,"member_id")),("name",prop(i,"name"))])) } }
+        page = field(d,"page_token")
+        if !(prop(d,"has_more") is Bool(true)) || page == "" { break }
+      }
+    }
+  }
+  Ok(out)
+}
+
+// How a person is mentioned there (`mention`).
+fn relay_mention(v : RelayVia, user : String, people : Array[base_codec::Json]) -> String {
+  match v.kind {
+    "slack" => "<@" + user + ">"
+    "group" => { for p in people { if field(p,"id") == user { return "@" + field(p,"name") } }; "@" + user }
+    _ => "<at id=" + user + "></at>"
+  }
+}
+
+// The person there with this email (`userOf`): Slack's users.lookupByEmail, Feishu's contact lookup; none in a group.
+fn relay_user_of(w : World, v : RelayVia, email : String) -> Option[String] {
+  let key = station_common::ascii_lower(email.trim())
+  if key == "" { return None }
+  match v.kind {
+    "slack" => match slack_web(w,"users.lookupByEmail",field(v.own(),"botToken"),[("email",key)]) {
+      Ok(d) if !(at_path(d,["user","deleted"]) is Bool(true)) && field(prop(d,"user"),"id") != "" => Some(field(prop(d,"user"),"id"))
+      _ => None
+    }
+    "group" => None
+    _ => {
+      let token = match feishu_token(w,v) { Ok(t) => t; Err(_) => return None }
+      match feishu_raw(w,host_connects::feishu_base_url(w,field(v.own(),"domain")),"POST","/open-apis/contact/v3/users/batch_get_id?user_id_type=open_id",base_codec::json_obj([("emails",station_common::json_str_arr([key]))]),token) {
+        Ok(d) => {
+          let users = match at_path(d,["data","user_list"]) { Arr(us) => us; _ => [] }
+          for u in users { if station_common::ascii_lower(field(u,"email")) == key && field(u,"user_id") != "" { return Some(field(u,"user_id")) } }
+          None
+        }
+        Err(_) => None
+      }
+    }
+  }
+}
+
+// A Slack bot's workspace address (auth.test `url`), what its threads' links are made of.
+fn slack_home(w : World, v : RelayVia) -> String { match slack_web(w,"auth.test",field(v.own(),"botToken"),[]) { Ok(a) => field(a,"url"); Err(_) => "" } }
+
+// The thread's link where the platform has one (`permalink`).
+fn relay_permalink(w : World, v : RelayVia, channel : String, ts : String) -> Option[String] {
+  match v.kind {
+    "slack" => { let url = station_common::trim_trailing_slashes(slack_home(w,v)); if url == "" { None } else { Some(url + "/archives/" + channel + "/p" + ts.replace(".","")) } }
+    "group" => None
+    _ => Some((if v.kind == "lark" { "https://applink.larksuite.com" } else { "https://applink.feishu.cn" }) + "/client/chat/open?openChatId=" + station_common::encode_uri_component(channel))
+  }
+}
+
+// The thread of a link to a message of this Slack bot's workspace (`threadOf`): its channel and thread ts.
+fn relay_thread_of(w : World, v : RelayVia, link : String) -> Option[(String,String)] {
+  if v.kind != "slack" { return None }
+  let host_of = fn(u : String) -> String {
+    let rest = if u.starts_with("https://") { u.slice(8,u.length()) } else if u.starts_with("http://") { u.slice(7,u.length()) } else { return "" }
+    station_common::ascii_lower(rest.split("/")[0].split("?")[0])
+  }
+  let l = link.trim()
+  let home = host_of(slack_home(w,v))
+  if home == "" || host_of(l) != home { return None }
+  // (what follows the host, whatever case the link's host was written in: after `//` and the host's length)
+  let start = l.index_of("//") + 2 + home.length()
+  let after = l.slice(start,l.length())
+  let path = after.split("?")[0].split("#")[0]
+  let parts : Array[String] = []
+  for p in path.split("/") { if p != "" { parts.push(p) } }
+  if parts.length() != 3 || parts[0] != "archives" || !parts[2].starts_with("p") || parts[2].length() != 17 { return None }
+  let digits = parts[2].slice(1,17)
+  for i in 0..<16 { if !station_common::is_ascii_digit(digits.code_unit_at(i)) { return None } }
+  for i in 0..<parts[1].length() { let c = parts[1].code_unit_at(i); if !(station_common::is_ascii_digit(c) || (c >= 65 && c <= 90)) { return None } }
+  let reply_to = match query_param("/?" + match after.index_of("?") { i if i >= 0 => after.slice(i + 1,after.length()); _ => "" },"thread_ts") { Some(t) => t; None => "" }
+  let ok_ts = reply_to.length() == 17 && reply_to.code_unit_at(10) == 46
+  Some((parts[1],if ok_ts { reply_to } else { digits.slice(0,10) + "." + digits.slice(10,16) }))
+}
+
+// A Slack bot joins a public channel (`join`).
+fn relay_join(w : World, v : RelayVia, channel : String) -> Result[Unit,String] {
+  let _ = slack_web(w,"conversations.join",field(v.own(),"botToken"),[("channel",channel)])?
+  Ok(())
+}
+
+// `message` posted as a reply in thread (`channel`, `thread_ts`) ("": a new message, its thread's root); its ts.
+fn slack_post_in(w : World, v : RelayVia, channel : String, thread_ts : String, message : String) -> Result[String,String] {
+  let mut root = thread_ts
+  let mut first = ""
+  for part in station_connects::split_for_slack(message,3500) {
+    if part == "" { continue }
+    let params : Array[(String,String)] = [("channel",channel),("text",part),("blocks",base_codec::json_stringify(base_codec::json_arr(station_connects::slack_markdown_blocks(part)))),("unfurl_links","false")]
+    if root != "" { params.push(("thread_ts",root)) }
+    let posted = slack_web(w,"chat.postMessage",field(v.own(),"botToken"),params)?
+    let ts = field(posted,"ts")
+    if ts == "" { return Err("slack chat.postMessage gave no ts") }
+    if root == "" { root = ts }
+    if first == "" { first = ts }
+  }
+  if first == "" { Err("nothing to post") } else { Ok(first) }
+}
+
+// Resolve the root message id of a Feishu topic (`omt_…`) from feishu-threads.json or Feishu's message list API.
+fn feishu_resolve_topic_root(w : World, data : String, v : RelayVia, base : String, token : String, topic : String) -> Option[String] {
+  match host_connects::feishu_threads_topic_root(data,v.id,topic) {
+    Some(root) => return Some(root)
+    None => ()
+  }
+  let path = "/open-apis/im/v1/messages?container_id_type=thread&container_id=" + station_common::encode_uri_component(topic) + "&sort_type=ByCreateTimeAsc&page_size=1"
+  match feishu_raw(w,base,"GET",path,base_codec::json_null(),token) {
+    Ok(d) => match prop(prop(d,"data"),"items") {
+      Arr(items) if items.length() > 0 => {
+        let mid = field(items[0],"message_id")
+        if mid != "" { let _ = host_connects::feishu_threads_heard_topic(data,v.id,topic,mid); Some(mid) } else { None }
+      }
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+// `message` said in a conversation of a platform (`post`): a Slack thread's reply, a reply to a Feishu thread/topic's
+// root message (with `reply_in_thread: true`) or flat chat message, or a group topic's message; its ts.
+fn relay_post_in(w : World, data : String, groups : host_connects::GroupBridge, v : RelayVia, ws : String, channel : String, thread_ts : String, message : String) -> Result[String,String] {
+  match v.kind {
+    "slack" => slack_post_in(w,v,channel,thread_ts,message)
+    "group" => {
+      let reply : Channel[Result[String,String]] = Channel::new(1)
+      let meta = host_connects::GroupPostMeta::{session:"",identity:"",state:""}
+      let topic = host_connects::group_topic_of_thread(channel,thread_ts)
+      if !groups.send_outbound(v.id,host_connects::GroupOutboundCmd::Post(ws,channel,topic,message,None,[],meta,clock_monotonic_us() / 1000L + 60000L,AtomicInt::new(0),reply)) { return Err("the group connect is not connected") }
+      match reply.recv_timeout(65000L) { Ok(Some(r)) => r; _ => Err("the group connect did not answer") }
+    }
+    _ => {
+      let token = feishu_token(w,v)?
+      let base = host_connects::feishu_base_url(w,field(v.own(),"domain"))
+      let reply_root : Option[String] = if thread_ts.starts_with("omt_") {
+        match feishu_resolve_topic_root(w,data,v,base,token,thread_ts) {
+          Some(root) => Some(root)
+          None => return Err("feishu topic root message not found for " + thread_ts)
+        }
+      } else {
+        match host_connects::feishu_threads_topic_root(data,v.id,thread_ts) {
+          Some(root) => Some(root)
+          None => if prop(v.own(),"threads") is Bool(true) { Some(thread_ts) } else { None }
+        }
+      }
+      let mut first = ""
+      for post in station_connects::feishu_text_posts(message) {
+        let d = match reply_root {
+          Some(root) => feishu_raw(w,base,"POST","/open-apis/im/v1/messages/" + station_common::encode_uri_component(root) + "/reply",base_codec::json_obj([("msg_type",base_codec::json_str("post")),("content",base_codec::json_str(post)),("reply_in_thread",base_codec::json_bool(true))]),token)?
+          None => feishu_raw(w,base,"POST","/open-apis/im/v1/messages?receive_id_type=chat_id",base_codec::json_obj([("receive_id",base_codec::json_str(channel)),("msg_type",base_codec::json_str("post")),("content",base_codec::json_str(post))]),token)?
+        }
+        if first == "" { first = field(prop(d,"data"),"message_id") }
+      }
+      if first == "" { Err("nothing to post") } else { Ok(first) }
+    }
+  }
+}
+
+// A new conversation begun with `message` in a place (`begin`): its thread (channel, ts) and its first message's ts.
+fn relay_begin(w : World, data : String, groups : host_connects::GroupBridge, v : RelayVia, ws : String, channel : String, place_kind : String, message : String, title : String) -> Result[(String,String,String),String] {
+  match v.kind {
+    "slack" => { let ts = slack_post_in(w,v,channel,"",message)?; Ok((channel,ts,ts)) }
+    "group" => {
+      let topic = "t_" + host_upkeep::random_hex(8)
+      let opened : Channel[Result[Bool,String]] = Channel::new(1)
+      if !groups.send_outbound(v.id,host_connects::GroupOutboundCmd::OpenTopic(channel,topic,group_topic_title(title),opened)) { return Err("the group connect is not connected") }
+      // (where the anchor takes no topic of the station's, the space's lobby)
+      let at = match opened.recv_timeout(30000L) { Ok(Some(Ok(true))) => topic; Ok(Some(Ok(false))) => "lobby"; Ok(Some(Err(e))) => return Err(e); _ => return Err("the group connect did not answer") }
+      let reply : Channel[Result[String,String]] = Channel::new(1)
+      let meta = host_connects::GroupPostMeta::{session:"",identity:"",state:""}
+      let deadline = clock_monotonic_us() / 1000L + 60000L
+      if !groups.send_outbound(v.id,host_connects::GroupOutboundCmd::Post(ws,channel,at,message,None,[],meta,deadline,AtomicInt::new(0),reply)) { return Err("the group connect is not connected") }
+      let ts = match reply.recv_timeout(65000L) { Ok(Some(Ok(t))) => t; Ok(Some(Err(e))) => return Err(e); _ => return Err("the group connect did not answer") }
+      let (ch,thread) = host_connects::group_thread_of(channel,at)
+      Ok((ch,thread,ts))
+    }
+    _ => {
+      let token = feishu_token(w,v)?
+      let base = host_connects::feishu_base_url(w,field(v.own(),"domain"))
+      let posts = station_connects::feishu_text_posts(message)
+      if posts.length() == 0 { return Err("nothing to post") }
+      let first = feishu_raw(w,base,"POST","/open-apis/im/v1/messages?receive_id_type=chat_id",base_codec::json_obj([("receive_id",base_codec::json_str(channel)),("msg_type",base_codec::json_str("post")),("content",base_codec::json_str(posts[0]))]),token)?
+      let id = field(prop(first,"data"),"message_id")
+      if id == "" { return Err("feishu gave no message_id") }
+      let topics = place_kind == "topics"
+      let mut topic = if topics { field(prop(first,"data"),"thread_id") } else { "" }
+      if topics && topic == "" {
+        match feishu_raw(w,base,"GET","/open-apis/im/v1/messages/" + station_common::encode_uri_component(id),base_codec::json_null(),token) {
+          Ok(got) => match prop(prop(got,"data"),"items") { Arr(items) if items.length() > 0 => { topic = field(items[0],"thread_id") }; _ => () }
+          Err(_) => ()
+        }
+      }
+      let thread_ts = if topic != "" {
+        host_connects::feishu_threads_heard_topic(data,v.id,topic,id)?
+        topic
+      } else {
+        if prop(v.own(),"threads") is Bool(true) { host_connects::feishu_threads_heard_topic(data,v.id,id,id)? }
+        else { host_connects::feishu_threads_begin(data,v.id,channel,id)? }
+        id
+      }
+      let in_thread = topic != "" || prop(v.own(),"threads") is Bool(true)
+      for i in 1..<posts.length() {
+        if in_thread {
+          let _ = feishu_raw(w,base,"POST","/open-apis/im/v1/messages/" + station_common::encode_uri_component(id) + "/reply",base_codec::json_obj([("msg_type",base_codec::json_str("post")),("content",base_codec::json_str(posts[i])),("reply_in_thread",base_codec::json_bool(true))]),token)?
+        } else {
+          let _ = feishu_raw(w,base,"POST","/open-apis/im/v1/messages?receive_id_type=chat_id",base_codec::json_obj([("receive_id",base_codec::json_str(channel)),("msg_type",base_codec::json_str("post")),("content",base_codec::json_str(posts[i]))]),token)?
+        }
+      }
+      Ok((channel,thread_ts,id))
+    }
+  }
+}
+
+// A topic's title as the anchor takes one (group/surface.ts `topicTitle`): control characters spaces, trimmed, 60
+// characters at most.
+fn group_topic_title(title : String) -> String {
+  let sb = StringBuilder()
+  let mut at = 0
+  while at < title.length() {
+    let step = host_connects::utf8_char_step(title,at)
+    let c = title.code_unit_at(at)
+    if step == 1 && c < 32 { sb.write_string(" ") } else if !(step == 1 && c == 127) { sb.write_string(title.slice(at,at + step)) }
+    at = at + step
+  }
+  first_chars(sb.to_string().trim(),60).trim()
+}

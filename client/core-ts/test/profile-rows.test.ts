@@ -15,8 +15,8 @@ import type { FakeHost } from "../src/testing.ts";
 import { KEPT } from "../src/db/kept.ts";
 import { work, workSince, type Work } from "../src/work.ts";
 import { held } from "./real-size-asked.ts";
-import { OPENS, UP, fixture, quotaChanged } from "./real-size.ts";
-import { link, setup, ui, workspace } from "./views-rig.ts";
+import { OPENS, UP, fixture, overviewOf, quotaChanged } from "./real-size.ts";
+import { link, overview, setup, ui, workspace } from "./views-rig.ts";
 
 holdLanguage();
 
@@ -27,8 +27,10 @@ type J = any;
 const LIST: Topic = { topic: "profiles", scope: "ws" };
 
 /// The rows of every station of the workspace as the list makes them in each language, and their digest (conform.ts
-/// textKey): another whenever rows are made otherwise, when KEPT.profileRow.making is to be raised with it.
-const MADE: Record<number, string> = { 3: "59701.12oepx.1df1wis", 4: "59759.1le97o7.1k8c4ka" };
+/// textKey): another whenever rows are made otherwise, when KEPT.profileRow.making is to be raised with it. (9: rows
+/// keep each window's `minutes` and `kind`, which the real-size workspace's windows do not say, so its digest is 8's:
+/// rows_keep_each_windows_minutes_and_kind… holds what 9 makes otherwise.)
+const MADE: Record<number, string> = { 3: "59701.12oepx.1df1wis", 4: "59759.1le97o7.1k8c4ka", 5: "59759.1vd21ed.njrp8e", 6: "58567.1f94281.1x2zi9i", 7: "58527.13swlrl.7gb812", 8: "58479.1pevik1.10pckhq", 9: "58479.1pevik1.10pckhq" };
 
 /// The real-size workspace written to a database as a core holds it, the core then stopped; its host, and when.
 async function written(): Promise<{ host: FakeHost; base: number }> {
@@ -84,6 +86,43 @@ test("a_switched_to_workspace_answers_its_accounts_of_rows_kept_beside_their_par
   assert.equal(kept.made.profileRowKept, n, "each station's rows taken as kept");
   assert.equal(kept.made.wholeShaped, 0, "nothing copied, decorated or shaped whole as it went out");
   assert.equal(kept.text, warm.text);
+});
+
+test("the accounts list omits a borrowed copy that does not serve the workspace", async () => {
+  const { host, base } = await written();
+  const { t } = await listAnew(host, base);
+  try {
+    const [source, borrower] = UP;
+    const sourceId = source!.split("/")[1]!;
+    const shared = { id: "withheld-share", host: sourceId };
+    const [sourceOverview, borrowerOverview] = [overviewOf(base, 0), overviewOf(base, 1)];
+    const profile = { ...sourceOverview.profiles[0], email: "withheld@example.test", enabled: true };
+    t.set(overview(source!), {
+      ...sourceOverview, profileWithheld: true,
+      profiles: [{ ...profile, id: "withheld-host", serves: true, share: { ...shared, role: "host" } }],
+    });
+    const copy = {
+      ...profile, id: "withheld-copy", serves: false, withheld: ["ws"],
+      share: { ...shared, role: "user", reachable: true, workspaces: ["ws"] },
+    };
+    t.set(overview(borrower!), { ...borrowerOverview, profiles: [copy], profileWithheld: undefined });
+    const u = ui();
+    t.subscribe(2, LIST);
+    await t.read(u, 2);
+    const place = () => {
+      const value = t.views.value(LIST);
+      assert.ok(value && "ok" in value);
+      const account = (value.ok as J).items.find((item: J) => item.profile.id === "withheld-host");
+      assert.ok(account, "the shared account is listed");
+      return account.places.find((p: J) => p.station === borrower);
+    };
+    assert.equal(place().profileId, "", "legacy stations omit copies that do not serve here");
+
+    t.set(overview(borrower!), { ...borrowerOverview, profiles: [copy], profileWithheld: true });
+    assert.equal(place().profileId, "");
+  } finally {
+    t.store.runner.shutdown();
+  }
 });
 
 test("rows_made_otherwise_are_kept_by_another_key_and_a_station_renamed_or_down_changes_only_the_merge", async () => {
@@ -221,4 +260,94 @@ test("rows_are_made_as_profile_row_making_says", async () => {
   }
   const digest = textKey(out.join("\n"));
   assert.equal(digest, MADE[KEPT.profileRow.making], `rows made otherwise (${digest}): raise KEPT.profileRow.making and write the digest in MADE`);
+});
+
+test("rows_keep_each_windows_minutes_and_kind_as_its_station_said_them_and_the_list_sends_neither", async () => {
+  // The overview's shape carries neither, so the rows take them of the part as it was decorated: what the overview's
+  // pools tell a week from a few hours by, whatever language a window is named in (profiles-overview.ts winOf).
+  const KINDS: Record<string, [string, number]> = { "5 小时": ["rolling", 300], "2 小时": ["rolling", 120], 每周: ["weekly", 10_080], 每月: ["monthly", 43_200] };
+  const { host, base } = await written();
+  const t = setup({ all: true, host });
+  try {
+    const u = ui();
+    t.subscribe(1, LIST);
+    for (const [topic, value] of fixture(base, OPENS)) if (!holds(topic)) t.set(topic, value);
+    const o = overviewOf(base, 0);
+    o.profiles = o.profiles.map((p: J) => {
+      const ws = p?.quota?.windows;
+      if (!Array.isArray(ws)) return p;
+      const told = ws.map((w: J) => (KINDS[w.label] !== undefined ? { ...w, kind: KINDS[w.label]![0], minutes: KINDS[w.label]![1] } : w));
+      return { ...p, quota: { ...p.quota, windows: told } };
+    });
+    t.set(overview(UP[0]!), o);
+    await t.read(u, 1);
+    const kept = (t.views.profileRowsNow(UP[0]!)!.rows.profiles as J[]).flatMap((p) => p?.quota?.windows ?? []);
+    assert.ok(kept.some((w) => w.kind !== undefined), "the station's rows have windows it said the kind of");
+    // (one it said neither of, neither)
+    for (const w of kept) assert.deepEqual([w.kind, w.minutes], KINDS[w.label] ?? [undefined, undefined], `${w.label}: kept as the station said it`);
+    const sent = (u.value.items as J[]).flatMap((e) => e?.profile?.quota?.windows ?? []);
+    assert.ok(sent.length > 0, "the list sends windows");
+    for (const w of sent) assert.ok(!("minutes" in w) && !("kind" in w), `sent as before: ${JSON.stringify(w)}`);
+  } finally {
+    t.store.runner.shutdown();
+  }
+});
+
+test("rows_kept_with_kind_drive_profilesOverview_end_to_end_across_languages", async () => {
+  // End-to-end Views test across locales: station windows with custom label + `kind: "rolling"` (`minutes: null`) and
+  // localized weekly windows (`kind: "weekly"`, `minutes: null`) survive profileRowsOf -> KEPT.profileRow ->
+  // workspaceProfiles -> profilesOverview and match an overview carrying numeric `minutes` (300 / 10080) without `kind`.
+  const runCase = async (lang: "ja" | "ko" | "zh-TW" | "en", mode: "kind" | "minutes" | "neither") => {
+    setCurrent(lang);
+    const { host, base } = await written();
+    const t = setup({ all: true, host });
+    try {
+      const ovUi = ui();
+      t.subscribe(2, { topic: "profilesOverview", scope: "ws" });
+      for (const [topic, value] of fixture(base, OPENS)) if (!holds(topic)) t.set(topic, value);
+      for (let idx = 0; idx < UP.length; idx++) {
+        const o = overviewOf(base, idx);
+        o.profiles = o.profiles.map((p: J) => {
+          const ws = p?.quota?.windows;
+          if (!Array.isArray(ws)) return p;
+          const patched = ws.map((w: J) => {
+            if (w.label === "5 小时") {
+              return {
+                ...w,
+                label: "burst-short",
+                minutes: mode === "minutes" ? 300 : null,
+                resetsAt: base + 2 * 3_600_000,
+                usedPercent: 90,
+                ...(mode === "kind" ? { kind: "rolling" } : {}),
+              };
+            }
+            if (w.label === "每周") {
+              return {
+                ...w,
+                minutes: mode === "minutes" ? 10_080 : null,
+                ...(mode === "kind" ? { kind: "weekly" } : {}),
+              };
+            }
+            return { ...w, minutes: null };
+          });
+          return { ...p, quota: { ...p.quota, windows: patched } };
+        });
+        t.set(overview(UP[idx]!), o);
+      }
+      await t.read(ovUi, 2);
+      const claudePool = (ovUi.value.pools as J[]).find((p) => p.title === "Claude");
+      assert.ok(claudePool, `${lang}/${mode}: Claude pool computed end-to-end from kept rows`);
+      return { nowPct: claudePool.nowPct, traj: claudePool.traj };
+    } finally {
+      setCurrent("zh");
+      t.store.runner.shutdown();
+    }
+  };
+  for (const lang of ["ja", "ko", "zh-TW", "en"] as const) {
+    const withKind = await runCase(lang, "kind");
+    const withMinutes = await runCase(lang, "minutes");
+    const withoutEither = await runCase(lang, "neither");
+    assert.deepEqual(withKind, withMinutes, `${lang}: kind classification matches numeric minutes end-to-end`);
+    assert.notDeepEqual(withKind, withoutEither, `${lang}: omission of kind/minutes changes classification`);
+  }
 });

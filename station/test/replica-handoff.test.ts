@@ -13,7 +13,7 @@ import { Effect, Exit, Scope, type Clock } from "effect";
 import { TestClock } from "effect/testing";
 import { PeerBus, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import { Fibers } from "../src/ops/fibers.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { newestWhole } from "../src/replica/chat.ts";
 import { Copies } from "../src/replica/copies.ts";
 import { type HandedOff, type HandoffDeps, HandoffRefused, Handoffs, openHandoffChat } from "../src/replica/handoff.ts";
@@ -24,8 +24,8 @@ import { InlineRunner } from "./reference/replica-work.ts";
 import { HOME, dataDir, station } from "./replica-fakes.ts";
 
 type Json = any;
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program is not built here (station/mb/build.sh)" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 
 const scopes: Scope.Closeable[] = [];
 const closing: (() => Promise<void>)[] = [];

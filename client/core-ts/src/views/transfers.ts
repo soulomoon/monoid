@@ -2,8 +2,10 @@
 // transfers a person asked, on every station of a workspace, and what they do about them. Each runs on the station the
 // files go to (station/src/drive/transfers.ts), whatever becomes of this device: the core only asks for it, and shows it
 // as its station says it. Held in each station's link's memory (kept, station/memory.ts: there as the app opens again),
-// as the stations say them: read when a station's stream opens (GET
-// /drive/transfers; a station from before answers 404, and has none), told as they change (`drive-transfers`).
+// as the stations say them: read in the background as the list is shown where what is held may have missed a change
+// (none read on the link yet, or its stream opened anew since), and when a station's stream opens anew while it is
+// shown (GET /drive/transfers; a station from before answers 404, and has none), told as they change
+// (`drive-transfers`), shown or not.
 //
 // Topic:
 //   driveTransfers {workspace}   the person's transfers into the workspace's stations, newest first
@@ -37,8 +39,16 @@ type Held = { supported: boolean | null; transfers: J[] };
 
 const KEY = "driveTransfers";
 // The stream's and a shown page's reads can overlap. Keep their order and the updates told during each read
-// on the link alone; each read drops its updates as it ends, including when interrupted.
-const reads = new WeakMap<Link, { next: number; applied: number; pending: Set<Map<string, J>> }>();
+// on the link alone; each read drops its updates as it ends, including when interrupted. `stale`: what is held may
+// have missed a change (no read answered on this link yet, or its stream opened anew since, `marks` counting those),
+// so a page shown reads it; else the stream told every change since the last read and showing it reads nothing.
+type Reads = { next: number; applied: number; pending: Set<Map<string, J>>; stale: boolean; marks: number };
+const reads = new WeakMap<Link, Reads>();
+const readsOf = (link: Link): Reads => {
+  let order = reads.get(link);
+  if (!order) reads.set(link, (order = { next: 0, applied: 0, pending: new Set(), stale: true, marks: 0 }));
+  return order;
+};
 const heldAt = (inner: Inner, address: string) => inner.stations.link(address)?.memory.get(KEY) as Held | undefined;
 const hold = (inner: Inner, address: string, held: Held) => inner.stations.link(address)?.memory.set(KEY, held);
 
@@ -77,9 +87,9 @@ function read(inner: Inner, address: string): Effect.Effect<void, CoreError> {
   return Effect.gen(function* () {
     const link = inner.stations.link(address);
     if (!link || !inner.stations.reachable(address)) return;
-    let order = reads.get(link);
-    if (!order) reads.set(link, (order = { next: 0, applied: 0, pending: new Set() }));
+    const order = readsOf(link);
     const version = ++order.next;
+    const marks = order.marks;
     const changes = new Map<string, J>();
     order.pending.add(changes);
     yield* Effect.gen(function* () {
@@ -87,6 +97,8 @@ function read(inner: Inner, address: string): Effect.Effect<void, CoreError> {
       if (got._tag === "Failure" && got.failure.status !== 404) return;
       if (inner.stations.link(address) !== link || version < order.applied) return;
       order.applied = version;
+      // (current as of this read, unless its stream opened anew while it was on its way)
+      if (order.marks === marks) order.stale = false;
       if (got._tag === "Success") {
         const transfers = new Map(arr(get(got.success, "transfers")).filter(isObject).map((x) => [x.id, x]));
         const added: J[] = [];
@@ -171,16 +183,36 @@ export function transfersView(inner: Inner, ws: string): J {
   return { supported: held.some(([, h]) => h?.supported === true), loaded: held.some(([, h]) => h !== undefined && h.supported !== null), transfers };
 }
 
+/// A station's transfers read, under one key whoever asks (the list shown, a stream opening while it is): one at a time,
+/// in the background (what shows them is a key on the rail or Home, never what a page waits for), once what pages wait
+/// for is out (store `turn`, `answered`), and only while something still shows them and the station's link is the one
+/// asked on.
+function readSoon(inner: Inner, address: string): void {
+  const link = inner.stations.link(address);
+  if (!link) return;
+  const topic: Topic = { topic: KEY, workspace: ofAddress(address) };
+  inner.runner.fork(Effect.andThen(inner.store.turn(), Effect.sync(() => {
+    if (!inner.store.inUse(topic) || inner.stations.link(address) !== link) return;
+    inner.scheduler.enqueue(address, `${address} driveTransfers`, Priority.background, read(inner, address));
+  })));
+}
+
+/// Whether what is held of a station's transfers may have missed a change (`Reads.stale`).
+function stale(inner: Inner, address: string): boolean {
+  const link = inner.stations.link(address);
+  return !link || readsOf(link).stale;
+}
+
 function owner(inner: Inner): Owner {
+  // (shown, or shown again: read where what is held may have missed a change; where the stream told each since, not)
+  const shown = (topic: Topic) => {
+    const ws = topic.workspace as string;
+    for (const s of stationsOf(inner, ws)) if (stale(inner, `${ws}/${s.id}`)) readSoon(inner, `${ws}/${s.id}`);
+  };
   return {
     owns: (topic: Topic) => topic.topic === "driveTransfers",
-    start: (topic: Topic) => {
-      const ws = topic.workspace as string;
-      for (const s of stationsOf(inner, ws)) {
-        const address = `${ws}/${s.id}`;
-        inner.scheduler.enqueue(address, `${address} driveTransfers`, Priority.shown, read(inner, address));
-      }
-    },
+    start: shown,
+    resume: shown,
     compute: (topic: Topic) => ({ ok: transfersView(inner, typeof topic.workspace === "string" ? topic.workspace : "") }),
   };
 }
@@ -227,7 +259,17 @@ function run(inner: Inner, c: Of): Effect.Effect<unknown, CoreError> {
 export function install(inner: Inner): void {
   handlers.driveTransfer = (core, call) => run(core, call as Of);
   inner.stations.also.push({
-    read: (address) => read(inner, address),
+    // (its stream opened anew: what is held may have missed a change; read now while something shows it, else as it is
+    // shown next. The stream tells each change from then on, shown or not)
+    read: (address) =>
+      Effect.sync(() => {
+        const link = inner.stations.link(address);
+        if (!link) return;
+        const order = readsOf(link);
+        order.stale = true;
+        order.marks++;
+        if (inner.store.inUse({ topic: KEY, workspace: ofAddress(address) })) readSoon(inner, address);
+      }),
     event: (address, name, data) => {
       if (name === "drive-transfers" && isObject(get(data, "transfer"))) put(inner, address, get(data, "transfer"), true);
     },

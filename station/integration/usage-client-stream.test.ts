@@ -12,7 +12,7 @@ import { base, started } from "../../client/core-ts/test/station-fixture.ts";
 import { error, json, type Request } from "../src/api/request.ts";
 import { usageRoutes } from "../src/api/routes/usage.ts";
 import { compressed } from "../src/mesh/compress.ts";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { readerBinary } from "../src/read/mb-reader.ts";
 import { readersOf } from "../test/reference.ts";
 import { Store } from "../src/store/store.ts";
 
@@ -20,7 +20,7 @@ test("a client receives compressed usage from the station at once, its rows and 
   const dir = mkdtempSync(join(tmpdir(), "usage-client-stream-"));
   const store = Store.open(join(dir, "stillfail.db"));
   // (the station's readers where the program is built here, else the reads as the reader thread answered them before)
-  const readers = readersOf(dir, mbReaderBinary());
+  const readers = readersOf(dir, readerBinary());
   let opened = 0;
   const tools = { read: async (request: Request, op: string, args: unknown) => {
     try { return json(200, await readers.read(op, args, request.lang, { signal: request.signal })); }

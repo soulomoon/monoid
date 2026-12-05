@@ -1,0 +1,136 @@
+import "base_codec"
+import "host_http"
+import "host_devices"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+fn Remoting::device_pair_route(self : Remoting, s : Scope, stop : host_runtime::CancelToken, ask : host_mesh::MemberAsk, op : String) -> Option[host_http::Reply] {
+  if op != "start" && op != "finish" && op != "cancel" { return Some(said(404,"not found")) }
+  if op == "start" {
+    let kind = field(ask.json(),"kind").trim()
+    if kind != "" && kind != "airplay" && kind != "android_tv" { return Some(said(422,"pair/start supports kind: airplay or android_tv")) }
+  }
+  let desk = match self.device_pairs {
+    Some(desk) => desk
+    None => {
+      let desk = DevicePairDesk::start(self.w,s,self.data,self.assets,stop)
+      self.device_pairs = Some(desk)
+      desk
+    }
+  }
+  if desk.submit(op,ask) { None } else { Some(said(503,"the station is busy; try again shortly")) }
+}
+
+fn Remoting::ready_device_pair(self : Remoting, workspace : String, id : String, kind : String) -> Option[ReadyDevicePair] {
+  let desk = match self.device_pairs { Some(desk) => desk; None => return None }
+  let pair = desk.completed.lock().get(id)
+  desk.completed.unlock()
+  match pair { Some(p) if p.workspace == workspace && p.kind == kind && p.expires > pair_time() => Some(p); _ => None }
+}
+
+fn Remoting::forget_completed_pair(self : Remoting, id : String) -> Unit {
+  if self.device_pairs is Some(desk) {
+    let _ = desk.completed.lock().remove(id)
+    desk.completed.unlock()
+  }
+}
+
+fn pair_target_host(value : String) -> String {
+  let lower = station_common::ascii_lower(value.trim())
+  match station_devices::host_port(lower) { Some(endpoint) => endpoint.host; None => lower }
+}
+
+fn rebind_target_matches(kind : String, target : String, paired : String) -> Bool {
+  if paired == "" { return false }
+  if station_common::ascii_lower(target) == station_common::ascii_lower(paired) { return true }
+  kind == "android_tv" && pair_target_host(target) == pair_target_host(paired)
+}
+
+fn Remoting::rebind_device(self : Remoting, ask : host_mesh::MemberAsk, id : String) -> host_http::Reply {
+  if !station_devices::is_valid_device_id(id) { return said(404,"not found") }
+  let viewer = ask.viewer
+  let keys = [base_codec::json_str(id),base_codec::json_str(viewer.workspace)]
+  let pair_id = field(ask.json(),"pairId").trim()
+  let mut previous : Option[Bytes] = None
+  let mut installed = false
+  let result = self.db.tx_err(fn(db : sql_db::Db) -> Result[base_codec::Json,host_http::Reply] {
+    let row = match db.first("SELECT body FROM devices WHERE id=?1 AND ws=?2",keys) {
+      Ok(Some(row)) => row
+      Ok(None) => return Err(said(404,"no such device on this station"))
+      Err(e) => return Err(said(500,e.message))
+    }
+    let fields = match base_codec::json_parse(text_column(row,"body")) {
+      Ok(Obj(fields)) => fields
+      _ => return Err(said(500,"invalid stored device"))
+    }
+    let kept = base_codec::json_obj(fields)
+    if field(kept,"owner") != viewer.sub && !viewer.manages() {
+      return Err(said(403,"only the device's owner, or the workspace's owners and admins, can re-pair it"))
+    }
+    let kind = field(kept,"kind")
+    if kind != "airplay" && kind != "android_tv" {
+      return Err(said(422,"only airplay and android_tv devices can be re-paired"))
+    }
+    let pair = match self.ready_device_pair(viewer.workspace,pair_id,kind) {
+      Some(p) => p
+      _ => return Err(said(422,"invalid or incomplete pairing session (pairId)"))
+    }
+    let target = field(kept,"target")
+    if !rebind_target_matches(kind,target,pair.identifier) && !rebind_target_matches(kind,target,pair.address) {
+      return Err(said(422,"pairing session target ("+pair.identifier+") does not match device target ("+target+")"))
+    }
+    let paired = match base_codec::json_parse(pair.credentials) {
+      Ok(Obj(items)) if items.length() > 0 => items
+      _ => return Err(said(422,"re-pairing produced no credentials; existing device credentials were kept"))
+    }
+    let protocols = if kind == "android_tv" { host_devices::android_tv_protocols(kept) } else { [] }
+    let credentials = if kind == "android_tv" {
+      let stored = match host_devices::load_device_credentials(self.data,viewer.workspace,id) {
+        Ok(Some(Obj(items))) => items
+        Ok(None) => []
+        _ => return Err(said(500,"cannot read the device's existing pairing credentials"))
+      }
+      for pair in paired { base_codec::json_obj_set(stored,pair.0,pair.1) }
+      base_codec::json_obj(stored)
+    } else { base_codec::json_obj(paired) }
+    for protocol in pair.protocols { if !protocols.contains(protocol) { protocols.push(protocol) } }
+    if pair.model != "" { base_codec::json_obj_set(fields,"model",base_codec::json_str(pair.model)) }
+    base_codec::json_obj_set(fields,"protocols",string_array(protocols))
+    base_codec::json_obj_set(fields,"paired",base_codec::json_bool(true))
+    let updated = base_codec::json_obj(fields)
+    let path = host_devices::DEVICE_CREDENTIAL_DIR+"/"+id+".enc"
+    previous = match station_sys::read_file_under_nofollow_capped(self.data,path,host_devices::DEVICE_CREDENTIAL_LIMIT) {
+      Ok(data) => Some(data)
+      Err(-2) => None
+      Err(_) => return Err(said(500,"cannot read the device's existing pairing credentials"))
+    }
+    if host_devices::keep_device_credentials(self.data,viewer.workspace,id,credentials) is Err(e) { return Err(said(500,e)) }
+    installed = true
+    match db.run("UPDATE devices SET body=?3 WHERE id=?1 AND ws=?2",[keys[0],keys[1],base_codec::json_str(base_codec::json_stringify(updated))]) {
+      Ok(_) => Ok(updated)
+      Err(e) => Err(said(500,e.message))
+    }
+  },fn(e : sql_db::SqlError) -> host_http::Reply { said(500,e.message) })
+  match result {
+    Ok(updated) => {
+      self.forget_completed_pair(pair_id)
+      self.tell_devices(viewer.workspace)
+      reply(200,base_codec::json_stringify(base_codec::json_obj([("device",self.locate_device_row(updated))])))
+    }
+    Err(e) => {
+      if installed {
+        let path = host_devices::DEVICE_CREDENTIAL_DIR+"/"+id+".enc"
+        let restored = match previous {
+          Some(bytes) => station_sys::write_atomic_under_nofollow(self.data,path,bytes)
+          None => station_sys::unlink_under_nofollow(self.data,path)
+        }
+        if restored is Err(_) { return said(500,"could not restore the device's previous pairing credentials") }
+      }
+      e
+    }
+  }
+}

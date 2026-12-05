@@ -864,6 +864,79 @@ fn counts_calls_by_operation() {
     assert_eq!(stats["calls"]["test.op"], json!([2, 1]));
 }
 
+#[test]
+fn stats_json_does_not_block_on_sqls_lock() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let opened = shell.inner.sql("sql.open", &json!({ "name": ":memory:" })).unwrap();
+    let id = opened["id"].as_u64().unwrap();
+    assert_eq!(shell.inner.sqls_count.load(Ordering::Acquire), 1);
+
+    // Hold `inner.sqls` (as a slow `sql.open`/`sql.exec`/`sql.close` WAL checkpoint does).
+    // `stats_json()` must return without waiting for `inner.sqls`, and `tally()` must not stall behind `STATS`.
+    let sqls_guard = shell.inner.sqls.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let stats = stats_json();
+        crate::tally("test.stats.nonblocking");
+        let _ = tx.send(stats);
+    });
+    let stats = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("stats_json blocked while inner.sqls lock was held");
+    assert!(stats["sqls"].as_u64().unwrap() >= 1);
+    drop(sqls_guard);
+    worker.join().unwrap();
+
+    shell.inner.sql("sql.close", &json!({ "id": id })).unwrap();
+    assert_eq!(shell.inner.sqls_count.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn stats_json_tracks_sqls_count_across_lifecycle() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let check_sync = |expected: usize| {
+        assert_eq!(shell.inner.sqls_count.load(Ordering::Acquire), expected);
+        assert_eq!(shell.inner.sqls.lock().unwrap().len(), expected);
+    };
+    check_sync(0);
+
+    let mem_id = shell.inner.sql("sql.open", &json!({ "name": ":memory:" })).unwrap()["id"].as_u64().unwrap();
+    check_sync(1);
+
+    let file_id = shell.inner.sql("sql.open", &json!({ "name": "acct_a" })).unwrap()["id"].as_u64().unwrap();
+    check_sync(2);
+
+    let attach_path = dir.path().join("attached.db");
+    let attach_id = shell
+        .inner
+        .sql("sql.attach", &json!({ "path": attach_path.to_string_lossy(), "create": true, "wait": 0 }))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    check_sync(3);
+    assert!(stats_json()["sqls"].as_u64().unwrap() >= 3);
+
+    // Closing an unknown id must not drift the count.
+    shell.inner.sql("sql.close", &json!({ "id": 999_999_999 })).unwrap();
+    check_sync(3);
+
+    // Deleting `acct_a` drops its open connection and decrements the count.
+    shell.inner.sql("sql.delete", &json!({ "name": "acct_a" })).unwrap();
+    check_sync(2);
+
+    // Closing the already-deleted id is a no-op.
+    shell.inner.sql("sql.close", &json!({ "id": file_id })).unwrap();
+    check_sync(2);
+
+    shell.inner.sql("sql.close", &json!({ "id": attach_id })).unwrap();
+    check_sync(1);
+
+    shell.inner.sql("sql.close", &json!({ "id": mem_id })).unwrap();
+    check_sync(0);
+}
+
 // The DHT's lines as the core takes them: none kept until it takes with `keep`, none once it takes without.
 #[test]
 fn dht_said() {
@@ -923,17 +996,36 @@ fn a_closed_endpoint_is_bound_again_at_its_fixed_port_at_once() {
             let _theirs = dialer.connect(addr.clone(), &alpn).await.unwrap();
             let taken = taking.await.unwrap()["id"].as_u64().unwrap();
             // the next one coming held unanswered, its dial never done
+            let held_transport = iroh::endpoint::QuicTransportConfig::builder()
+                .initial_rtt(std::time::Duration::from_millis(1))
+                .build();
+            let held_dialer = Endpoint::builder(Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .transport_config(held_transport)
+                .bind()
+                .await
+                .unwrap();
             inner.run("iroh.holdIncoming", json!({ "id": id, "n": 1 }), None).await.unwrap();
             let held = {
-                let (dialer, addr, alpn) = (dialer.clone(), addr.clone(), alpn.clone());
+                let (dialer, addr, alpn) = (held_dialer.clone(), addr.clone(), alpn.clone());
                 tokio::spawn(async move { dialer.connect(addr, &alpn).await })
             };
             while kept.held.lock().unwrap().1.is_empty() {
+                assert!(!held.is_finished(), "round {round}: held dial ended before endpoint held it");
                 tokio::task::yield_now().await;
             }
+            // Stop the held dialer before closing and rebinding `fixed`: dropping `Connecting` sends an Initial
+            // `CONNECTION_CLOSE` that otherwise lands on the next round's endpoint at `fixed`, where it can consume
+            // `holdIncoming(1)` and let the next round's held dial complete into `accepted`. The endpoint keeps its
+            // unanswered `Incoming` in `kept.held` until `iroh.close` drops it.
+            held.abort();
+            let _ = held.await;
+            held_dialer.close().await;
+            assert_eq!(kept.held.lock().unwrap().1.len(), 1, "round {round}: held incoming gone before close");
             // an `iroh.accept` waiting (holding what it waits on) as it closes
             let waiting = accept(id);
             while kept.accepted.try_lock().is_ok() {
+                assert!(!waiting.is_finished(), "round {round}: waiting accept returned before close");
                 tokio::task::yield_now().await;
             }
             inner.run("iroh.close", json!({ "id": id, "forget": forget }), None).await.unwrap();
@@ -946,7 +1038,6 @@ fn a_closed_endpoint_is_bound_again_at_its_fixed_port_at_once() {
             assert!(!crate::iroh_ops::closed_lately(fixed.parse().unwrap()), "kept as closed once bound again");
             assert_eq!(waiting.await.unwrap(), json!({ "end": true }));
             assert_eq!(inner.handle(id).is_ok(), !forget);
-            held.abort();
             id = again.json["id"].as_u64().unwrap();
         }
         inner.run("iroh.close", json!({ "id": id, "forget": true }), None).await.unwrap();
@@ -1227,7 +1318,33 @@ fn pipes_a_stream_into_a_socket_in_frames() {
         piping.await.unwrap().unwrap();
         assert!(!socket_close.is_closed(), "istream.pipe ownership transfer must not trigger SocketClose");
 
-        // the socket ending without its end resets the stream; the other end's reset is said as what failed it
+        // the other end's reset is said as what failed it
+        let stream = inner.run("conn.openBi", json!({ "id": id }), None).await.unwrap().json["id"].as_u64().unwrap();
+        let (ours, node) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = ours.into_split();
+        let socket = inner.keep(Handle::tcp(read, write));
+        let piping = {
+            let inner = inner.clone();
+            tokio::spawn(async move { inner.run("istream.pipe", json!({ "id": stream, "to": socket }), None).await })
+        };
+        let (mut node_read, mut node_write) = node.into_split();
+        node_write.write_all(&[0, 0, 0, 1, 7]).await.unwrap();
+        let (mut send, mut recv) = theirs.accept_bi().await.unwrap();
+        let mut one = [0u8; 1];
+        recv.read_exact(&mut one).await.unwrap();
+        send.reset(5u32.into()).unwrap();
+        let mut head = [0u8; 8];
+        node_read.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head[..4], &PIPE_FAILED.to_be_bytes());
+        let mut words = vec![0u8; u32::from_be_bytes(head[4..8].try_into().unwrap()) as usize];
+        node_read.read_exact(&mut words).await.unwrap();
+        assert!(String::from_utf8_lossy(&words).contains('5'), "{}", String::from_utf8_lossy(&words));
+        node_write.write_all(&PIPE_END.to_be_bytes()).await.unwrap();
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), Vec::<u8>::new());
+        piping.await.unwrap().unwrap();
+
+        // the socket ending without its end (its program gone) resets the stream and stops the other end's sending,
+        // though nothing more comes on it, and the socket is told its end
         let stream = inner.run("conn.openBi", json!({ "id": id }), None).await.unwrap().json["id"].as_u64().unwrap();
         let (ours, node) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = ours.into_split();
@@ -1243,11 +1360,10 @@ fn pipes_a_stream_into_a_socket_in_frames() {
         recv.read_exact(&mut one).await.unwrap();
         drop(node_write);
         assert!(recv.read_to_end(1024).await.is_err());
-        send.reset(5u32.into()).unwrap();
+        assert!(matches!(send.stopped().await, Ok(Some(_))));
         let mut got = Vec::new();
         node_read.read_to_end(&mut got).await.unwrap();
-        assert_eq!(&got[..4], &PIPE_FAILED.to_be_bytes());
-        assert!(String::from_utf8_lossy(&got[8..]).contains('5'), "{}", String::from_utf8_lossy(&got[8..]));
+        assert!(got.is_empty(), "{got:?}");
         piping.await.unwrap().unwrap();
     });
 }
@@ -1423,6 +1539,157 @@ fn open_unix_retries_transient_connection_refused_and_fails_fast_when_missing() 
         });
         crate::net::tell_unix(tell_path.to_str().unwrap(), b"skip").await.expect("tell_unix should recover from transient ECONNREFUSED");
         assert_eq!(&server.await.unwrap(), b"skip");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn open_unix_recovers_past_three_second_stall_and_bounds_retries_deterministically() {
+    let dir = TempDir::new();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    rt.block_on(async move {
+        // 1. Socket refuses connections for 3.2 s of virtual time (exceeding the legacy ~2 s budget,
+        //    within the ~5 s budget), then starts listening: open_unix must deliver the head without failing.
+        let path = dir.path().join("virtual-stall-recover.sock");
+        let fd = bind_unlistening_unix(&path);
+        let mut fut = Box::pin(crate::net::open_unix(path.to_str().unwrap(), b"hello"));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // Advance 3.2 s in 100 ms virtual steps while still refusing connections.
+        for _ in 0..32 {
+            assert!(fut.as_mut().poll(&mut cx).is_pending(), "open_unix must keep retrying through a 3.2 s stall");
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        }
+        // Now Node recovers and calls listen(): next backoff step must connect and deliver `hello`.
+        let listener = start_listening_unix(fd);
+        let accept = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = [0u8; 5];
+            sock.read_exact(&mut got).await.unwrap();
+            got
+        });
+        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        let (_r, _w) = fut.await.expect("open_unix must recover once listener accepts after 3.2 s stall");
+        assert_eq!(&accept.await.unwrap(), b"hello");
+
+        // 2. Persistently unlistening socket exhausts the ~5 s retry budget cleanly (bounded cap).
+        let stuck = dir.path().join("virtual-stall-exhaust.sock");
+        let _stuck_fd = bind_unlistening_unix(&stuck);
+        let err = crate::net::open_unix(stuck.to_str().unwrap(), b"hello").await.err().expect("must fail after retry cap");
+        assert!(err.contains("Connection refused") || err.contains("refused"), "unexpected error: {err}");
+
+        // 3. Routed worker socket has a short retry budget (~315 ms), much shorter than the ~5 s Node budget.
+        let stale = dir.path().join("virtual-routed-stale.sock");
+        let _stale_fd = bind_unlistening_unix(&stale);
+        let before = tokio::time::Instant::now();
+        assert!(crate::net::open_unix_routed(stale.to_str().unwrap(), b"hello").await.is_err());
+        let elapsed = before.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(300) && elapsed < std::time::Duration::from_secs(1), "routed retry budget should be ~315 ms, got {elapsed:?}");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn istream_hand_exits_immediately_on_stream_reset_during_econnrefused_retry() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    shell.runtime.block_on(async move {
+        let alpn = b"stillfail/test".to_vec();
+        let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
+        let (a, b) = (bind(vec![]).await.unwrap(), bind(vec![alpn.clone()]).await.unwrap());
+        let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
+        let addr = endpoint_addr(&json!({ "id": hex::encode(b.id().as_bytes()), "ips": [format!("127.0.0.1:{port}")] })).unwrap();
+        let b_accept = b.clone();
+        let taken = tokio::spawn(async move { b_accept.accept().await.unwrap().await.unwrap() });
+        let conn_id = inner.keep_conn(a.connect(addr, &alpn).await.unwrap());
+        let _theirs = taken.await.unwrap();
+        let opened = inner.run("conn.openBi", json!({ "id": conn_id }), None).await.unwrap();
+        let stream_id = opened.json["id"].as_u64().unwrap();
+
+        // Bound-but-unlistening socket would otherwise retry for ~5 s.
+        let unlistening = dir.path().join("hand-reset.sock");
+        let _fd = bind_unlistening_unix(&unlistening);
+
+        let hand_inner = inner.clone();
+        let path_str = unlistening.to_str().unwrap().to_string();
+        let hand_task = tokio::spawn(async move {
+            hand_inner.run("istream.hand", json!({ "id": stream_id, "path": path_str }), Some(vec![0u8; 17])).await
+        });
+
+        // Yield so istream.hand enters its connect_unix retry loop, then reset the stream; it must abort
+        // well before the ~5 s retry cap.
+        tokio::task::yield_now().await;
+        inner.run("istream.reset", json!({ "id": stream_id, "code": 0 }), None).await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), hand_task)
+            .await
+            .expect("istream.hand must exit promptly on stream reset instead of waiting 5 s")
+            .unwrap();
+        assert!(res.is_err());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn conn_hand_exits_immediately_on_conn_close_during_econnrefused_retry() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    shell.runtime.block_on(async move {
+        let alpn = b"stillfail/test".to_vec();
+        let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
+        let (a, b) = (bind(vec![]).await.unwrap(), bind(vec![alpn.clone()]).await.unwrap());
+        let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
+        let addr = endpoint_addr(&json!({ "id": hex::encode(b.id().as_bytes()), "ips": [format!("127.0.0.1:{port}")] })).unwrap();
+        let b_accept = b.clone();
+        let taken = tokio::spawn(async move { b_accept.accept().await.unwrap().await.unwrap() });
+        let conn_id = inner.keep_conn(a.connect(addr, &alpn).await.unwrap());
+        let theirs = taken.await.unwrap();
+
+        let unlistening = dir.path().join("conn-hand-close.sock");
+        let _fd = bind_unlistening_unix(&unlistening);
+
+        let hand_inner = inner.clone();
+        let path_str = unlistening.to_str().unwrap().to_string();
+        let handing = tokio::spawn(async move {
+            hand_inner.run("conn.hand", json!({ "id": conn_id, "path": path_str }), None).await
+        });
+
+        let (mut send0, _recv0) = theirs.open_bi().await.unwrap();
+        send0.write_all(b"{\"hello\":1}\n").await.unwrap();
+        send0.finish().unwrap();
+
+        // Wait deterministically until conn.hand has accepted stream 0 and registered its IStream handle
+        // (so its spawned task is actively inside open_unix's ~5 s retry loop).
+        let stream_registered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if inner.handles.lock().unwrap().values().any(|h| matches!(h, crate::Handle::IStream(_))) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(stream_registered.is_ok(), "conn.hand must accept and register stream 0");
+
+        theirs.close(0u32.into(), b"peer gone");
+        tokio::time::timeout(std::time::Duration::from_secs(2), handing)
+            .await
+            .expect("conn.hand must finish promptly when peer closes during ECONNREFUSED retry")
+            .unwrap()
+            .unwrap();
+        let stream_cleared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !inner.handles.lock().unwrap().values().any(|h| matches!(h, crate::Handle::IStream(_))) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(stream_cleared.is_ok(), "spawned stream handoff task must abort retry and drop IStream promptly on conn.closed()");
+        let _ = (a, b);
     });
 }
 
@@ -3214,6 +3481,112 @@ fn tls_upgrade_server_with_head_and_tls_connect_bidirectional_and_sni_check() {
 }
 
 #[test]
+fn mldsa87_matches_openssl_and_rejects_invalid_inputs() {
+    use sha2::{Digest, Sha256};
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let call = |op: &str, a: Value| {
+        serde_json::from_slice::<Value>(&shell.call_sync(op, a.to_string().as_bytes())).unwrap()
+    };
+    let seed = "42".repeat(32);
+    let challenge = b"monoid-hub:v1:test-nonce:client-test:0:workspace-test";
+    let message = hex::encode(challenge);
+    let generated = call("crypto.mldsa87Keygen", json!({ "seed": seed }));
+    assert_eq!(generated["value"]["seed"], seed);
+    let public_key = generated["value"]["publicKey"].as_str().unwrap();
+    let signed = call("crypto.mldsa87Sign", json!({ "seed": seed, "message": message }));
+    let signature = signed["value"]["signature"].as_str().unwrap();
+    let pk_bytes = hex::decode(public_key).unwrap();
+    let mut sig_bytes = hex::decode(signature).unwrap();
+    assert_eq!(pk_bytes.len(), 2592);
+    assert_eq!(sig_bytes.len(), 4627);
+
+    // OpenSSL 3.5 derived the raw public key from the PKCS#8 seed and signed this challenge
+    // with `pkeyutl -sign -rawin -pkeyopt deterministic:1`.
+    assert_eq!(hex::encode(Sha256::digest(&pk_bytes)), "45a9a541defc3959ee916f5fa0a692dd5fb2141256e8ae59d700cf1fea16aafa");
+    assert_eq!(hex::encode(Sha256::digest(&sig_bytes)), "53ca81a3b6b30e627a9814da5677232662ac4d2032a7b876af7ddc75543150ce");
+
+    let verify = |key: &str, message: &str, signature: &str| {
+        call("crypto.mldsa87Verify", json!({ "publicKey": key, "message": message, "signature": signature }))["value"]["ok"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(verify(public_key, &message, signature));
+    assert!(!verify(public_key, &hex::encode(b"another challenge"), signature));
+    sig_bytes[0] ^= 1;
+    assert!(!verify(public_key, &message, &hex::encode(sig_bytes)));
+    assert!(!verify(public_key, &message, &signature[2..]));
+    assert!(!verify(&public_key[2..], &message, signature));
+    assert!(call("crypto.mldsa87Sign", json!({ "seed": "00", "message": message }))["error"].is_string());
+    assert!(call("crypto.mldsa87Keygen", json!({ "seed": "00" }))["error"].is_string());
+
+    let random_key = call("crypto.mldsa87Keygen", json!({}));
+    let random_seed = random_key["value"]["seed"].as_str().unwrap();
+    assert_eq!(hex::decode(random_seed).unwrap().len(), 32);
+    assert_eq!(call("crypto.mldsa87Keygen", json!({ "seed": random_seed })), random_key);
+}
+
+#[test]
+fn ws_binary_mode_round_trips_text_and_binary_frames_in_order() {
+    use futures::StreamExt;
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    shell.runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frames = [
+            Message::text("challenge"),
+            Message::binary(Vec::new()),
+            Message::binary(vec![0xA5; 32 * 1024]),
+            Message::text("end"),
+        ];
+        let expected = frames.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for expected in expected {
+                let frame = socket.next().await.unwrap().unwrap();
+                assert_eq!(frame, expected);
+                socket.send(frame).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+
+        let opened = inner.run("ws.open", json!({ "url": format!("ws://{addr}/"), "binary": true }), None).await.unwrap();
+        let id = &opened.json["id"];
+        for frame in &frames {
+            match frame {
+                Message::Text(text) => inner.run("ws.send", json!({ "id": id, "text": text.as_str() }), None).await.unwrap(),
+                Message::Binary(bytes) => inner.run("ws.send", json!({ "id": id }), Some(bytes.to_vec())).await.unwrap(),
+                _ => unreachable!(),
+            };
+        }
+        for frame in frames {
+            let got = inner.run("ws.next", json!({ "id": id }), None).await.unwrap();
+            match frame {
+                Message::Text(text) => {
+                    assert_eq!(got.json, json!({ "text": text.as_str() }));
+                    assert!(got.bytes.is_none());
+                }
+                Message::Binary(bytes) => {
+                    assert_eq!(got.json, json!({ "binary": true }));
+                    assert_eq!(got.bytes.as_deref(), Some(bytes.as_ref()));
+                }
+                _ => unreachable!(),
+            }
+        }
+        let ended = inner.run("ws.next", json!({ "id": id }), None).await.unwrap();
+        assert_eq!(ended.json, json!({ "end": true }));
+        assert!(ended.bytes.is_none());
+        inner.run("ws.close", json!({ "id": id }), None).await.unwrap();
+        server.await.unwrap();
+    });
+}
+
+#[test]
 fn ws_bounded_outgoing_backpressure_and_incoming_full_close_no_deadlock() {
     use futures::StreamExt;
     use tokio::net::TcpListener;
@@ -3415,6 +3788,79 @@ fn ws_send_then_close_delivers_accepted_message_before_close() {
             .unwrap();
         assert_eq!(first, Message::text("last"));
         assert!(matches!(second, Message::Close(_)), "expected Close frame second, got: {second:?}");
+    });
+}
+
+#[test]
+fn ws_open_rejects_invalid_dscp() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+
+    shell.runtime.block_on(async move {
+        for bad in [json!(0), json!(64), json!(-1), json!("43")] {
+            let err = inner
+                .run("ws.open", json!({ "url": "ws://127.0.0.1:1/ws", "dscp": bad }), None)
+                .await
+                .err()
+                .expect("invalid dscp must fail");
+            assert!(err.contains("must be 1 to 63"), "{bad}: {err}");
+        }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn ws_open_and_tcp_connect_mark_dscp_on_ipv4_and_ipv6() {
+    use futures::StreamExt;
+    use std::os::fd::AsRawFd;
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+
+    shell.runtime.block_on(async move {
+        for (bind_ip, host, ipv4) in [("127.0.0.1:0", "127.0.0.1", true), ("[::1]:0", "[::1]", false)] {
+            let listener = TcpListener::bind(bind_ip).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+            let marked = crate::net::tcp_connect_keepalive_dscp(host, port, Some(43)).await.unwrap();
+            let (level, option) = if ipv4 {
+                (libc::IPPROTO_IP, libc::IP_TOS)
+            } else {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+            };
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: getsockopt reads one `c_int` from a live socket fd.
+            let rc = unsafe { libc::getsockopt(marked.as_raw_fd(), level, option, (&mut val as *mut libc::c_int).cast(), &mut len) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!((val as u8) & !0b11, 43 << 2, "{host}");
+            drop(marked);
+            let _ = accept.await.unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await.expect("must receive marked message").unwrap()
+        });
+        let opened = inner
+            .run("ws.open", json!({ "url": format!("ws://127.0.0.1:{port}/ws"), "dscp": 43 }), None)
+            .await
+            .unwrap();
+        let wid = opened.json["id"].as_u64().unwrap();
+        inner.run("ws.send", json!({ "id": wid, "text": "marked" }), None).await.unwrap();
+        inner.run("ws.close", json!({ "id": wid }), None).await.unwrap();
+        // timer: test assertion deadline verifying marked WebSocket frame arrives
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("server must receive marked message")
+            .unwrap();
+        assert_eq!(msg, Message::text("marked"));
     });
 }
 
@@ -4216,4 +4662,59 @@ fn image_thumb_ffi_rejects_oversized_bytes_before_copy() {
     let (_, err_out, bytes_out) = answer(98_326);
     assert!(err_out.contains("exceed maximum size"), "unexpected err: {err_out}");
     assert!(bytes_out.is_none());
+}
+
+#[test]
+fn iroh_relay_token_rides_every_relay_config() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let call = |id: u64, op: &str, a: Value, bytes: Option<Vec<u8>>| {
+        shell.call(id, op.into(), a.to_string().as_bytes(), bytes);
+        let (json, error, _) = answer(id);
+        assert_eq!(error, "", "{op}");
+        serde_json::from_str::<Value>(&json).unwrap()
+    };
+    let endpoint_of = |ep: u64| match shell.inner.handles.lock().unwrap().get(&ep) {
+        Some(Handle::Endpoint(endpoint, _)) => endpoint.clone(),
+        _ => panic!("expected endpoint handle"),
+    };
+    // (what the endpoint's map holds for a relay, read by taking it out)
+    let taken = |endpoint: &iroh::Endpoint, url: &str| shell.runtime.block_on(endpoint.remove_relay(&url.parse().unwrap())).expect("relay in the map");
+    let r1 = "https://r1.invalid/";
+    let r2 = "https://r2.invalid/";
+    let r3 = "https://r3.invalid/";
+    let r4 = "https://r4.invalid/";
+    let entry = "https://entry1.invalid/";
+    let bound = call(
+        97_201,
+        "iroh.bind",
+        json!({ "relayUrls": [r1, r2, r4], "relayEntries": [{ "entry": entry, "relay": r1 }], "relayToken": "t-bound", "alpns": [], "lookup": false, "relayOnly": true }),
+        Some(vec![9; 32]),
+    );
+    let ep = bound["id"].as_u64().unwrap();
+    let endpoint = endpoint_of(ep);
+    // Bound with it: on every relay from its first connect.
+    assert_eq!(taken(&endpoint, r4).auth_token.as_deref(), Some("t-bound"));
+    // Changed entrances keep it.
+    call(97_202, "iroh.setRelayEntries", json!({ "id": ep, "entries": [{ "entry": entry, "relay": r2 }] }), None);
+    assert_eq!(taken(&endpoint, r2).auth_token.as_deref(), Some("t-bound"));
+    // A new token brought by one insertRelay: on that relay, its entrances kept.
+    call(97_203, "iroh.setRelayEntries", json!({ "id": ep, "entries": [{ "entry": entry, "relay": r1 }] }), None);
+    call(97_204, "iroh.insertRelay", json!({ "id": ep, "url": r1, "token": "t-new" }), None);
+    let r1_config = taken(&endpoint, r1);
+    assert_eq!(r1_config.auth_token.as_deref(), Some("t-new"));
+    assert_eq!(r1_config.entries.iter().map(|u| u.to_string()).collect::<Vec<_>>(), vec![entry.to_string()]);
+    // A relay inserted later without one carries the endpoint's latest.
+    call(97_205, "iroh.insertRelay", json!({ "id": ep, "url": r3 }), None);
+    assert_eq!(taken(&endpoint, r3).auth_token.as_deref(), Some("t-new"));
+    call(97_206, "iroh.close", json!({ "id": ep, "forget": true }), None);
+
+    // Bound without one: none, an empty one bringing none either.
+    let bare = call(97_207, "iroh.bind", json!({ "relayUrls": [r1], "alpns": [], "lookup": false, "relayOnly": true }), Some(vec![8; 32]));
+    let bare_ep = bare["id"].as_u64().unwrap();
+    let bare_endpoint = endpoint_of(bare_ep);
+    call(97_208, "iroh.insertRelay", json!({ "id": bare_ep, "url": r2, "token": "" }), None);
+    assert_eq!(taken(&bare_endpoint, r1).auth_token, None);
+    assert_eq!(taken(&bare_endpoint, r2).auth_token, None);
+    call(97_209, "iroh.close", json!({ "id": bare_ep, "forget": true }), None);
 }

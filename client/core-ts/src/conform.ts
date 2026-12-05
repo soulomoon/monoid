@@ -7,6 +7,7 @@ import { shaped, shapedAs } from "./util.ts";
 import { walked } from "./work.ts";
 
 export type { Field, Shape, Ty } from "./shapes/dsl.ts";
+export type ShapeDrop = (path: string, error: string) => void;
 
 class Wrong extends Error {
   readonly path: string;
@@ -58,12 +59,17 @@ export function forgetUnknownWords(): void {
   if (tys.length > 0) tellUnknown(tys);
 }
 
-/// `walk` of an item that an unknown word of an open set leaves out: `left` then.
-function orLeft<T>(v: unknown, ty: Ty, path: string, left: T): unknown | T {
+/// `walk` of an item that an unknown word of an open set (or any shape mismatch when `onDrop` is given) leaves out:
+/// `left` then.
+function orLeft<T>(v: unknown, ty: Ty, path: string, left: T, onDrop?: ShapeDrop): unknown | T {
   try {
-    return walk(v, ty, path);
+    return walk(v, ty, path, onDrop);
   } catch (e) {
     if (e instanceof Unknown) return left;
+    if (onDrop !== undefined && e instanceof Wrong) {
+      onDrop(e.path === "" ? "." : e.path, e.inner);
+      return left;
+    }
     throw e;
   }
 }
@@ -176,8 +182,8 @@ export function shapedBeside(v: object, ty: string, out: object): void {
 }
 const beside = new WeakMap<object, Map<string, unknown>>();
 
-function walk(v: unknown, ty: Ty, path: string): unknown {
-  if (typeof ty === "object" && "opt" in ty) return v === null || v === undefined ? null : orLeft(v, ty.opt, path, null);
+function walk(v: unknown, ty: Ty, path: string, onDrop?: ShapeDrop): unknown {
+  if (typeof ty === "object" && "opt" in ty) return v === null || v === undefined ? null : orLeft(v, ty.opt, path, null, onDrop);
   // What already went out through its shape (output.ts) is as it went.
   if (wentOut(v, ty)) return v;
   if (typeof ty === "object") {
@@ -185,7 +191,7 @@ function walk(v: unknown, ty: Ty, path: string): unknown {
       if (!Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a sequence`);
       const out: unknown[] = [];
       for (let i = 0; i < v.length; i++) {
-        const item = orLeft(v[i], ty.vec, at(path, i), LEFT);
+        const item = orLeft(v[i], ty.vec, at(path, i), LEFT, onDrop);
         if (item !== LEFT) out.push(item);
       }
       return out;
@@ -193,12 +199,12 @@ function walk(v: unknown, ty: Ty, path: string): unknown {
     if ("tuple" in ty) {
       if (!Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a tuple of size ${ty.tuple.length}`);
       if (v.length !== ty.tuple.length) throw new Wrong(path, `invalid length ${v.length}, expected a tuple of size ${ty.tuple.length}`);
-      return ty.tuple.map((t, i) => walk(v[i], t, at(path, i)));
+      return ty.tuple.map((t, i) => walk(v[i], t, at(path, i), onDrop));
     }
     if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a map`);
     const out: Record<string, unknown> = {};
     for (const [k, item] of Object.entries(v)) {
-      const one = orLeft(item, ty.map, at(path, k), LEFT);
+      const one = orLeft(item, ty.map, at(path, k), LEFT, onDrop);
       if (one !== LEFT) out[k] = one;
     }
     return out;
@@ -242,7 +248,7 @@ function walk(v: unknown, ty: Ty, path: string): unknown {
     if (tag === undefined) throw new Wrong(path, `missing field \`${shape.tag}\``);
     if (typeof tag !== "string" || !(tag in shape.variants)) throw new Wrong(path, `unknown variant \`${String(tag)}\`, ${oneOf(Object.keys(shape.variants))}`);
     if (!(shape.content in obj)) throw new Wrong(path, `missing field \`${shape.content}\``);
-    return { [shape.tag]: tag, [shape.content]: walk(obj[shape.content], shape.variants[tag], at(path, shape.content)) };
+    return { [shape.tag]: tag, [shape.content]: walk(obj[shape.content], shape.variants[tag], at(path, shape.content), onDrop) };
   }
   const out: Record<string, unknown> = {};
   // serde reads the fields as the object has them (a wrong one is said before a missing one).
@@ -251,7 +257,7 @@ function walk(v: unknown, ty: Ty, path: string): unknown {
   for (const key of Object.keys(obj).sort()) {
     const f = fields.get(key);
     if (!f) continue;
-    read.set(key, walk(obj[key], f.ty, at(path, key)));
+    read.set(key, walk(obj[key], f.ty, at(path, key), onDrop));
   }
   for (const f of shape.fields) {
     let value: unknown;
@@ -313,14 +319,14 @@ export function conform(ty: Ty, value: unknown): { ok: unknown } | { error: stri
 
 /// `conform` of a value found at `at` (its errors say where in the whole it is). Most values fit: they go through
 /// `fit`, which keeps no path and sorts no keys; only one that does not is walked again to say where and why.
-export function conformTy(ty: Ty, value: unknown, at = ""): { ok: unknown } | { error: string } {
+export function conformTy(ty: Ty, value: unknown, at = "", onDrop?: ShapeDrop): { ok: unknown } | { error: string } {
   try {
     return { ok: fit(value, ty) };
   } catch (e) {
     if (e !== MISFIT) throw e;
   }
   try {
-    return { ok: walk(value, ty, at) };
+    return { ok: walk(value, ty, at, onDrop) };
   } catch (e) {
     if (e instanceof Wrong) return { error: `${e.path === "" ? "." : e.path}: ${e.inner}` };
     throw e;

@@ -1,0 +1,582 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "js_json"
+import "jscase"
+import "nodepath"
+import "reader_serve"
+import "sql_db"
+import "station_cloud"
+import "station_drivers"
+import "station_ops"
+import "station_sys"
+
+// Members' routes of the station's own business that Node serves through its parts (api/routes/usage.ts,
+// accounts.ts, links.ts, rigs/module.ts): a session's calls and the machine's workload,
+// a chat's process ended, the station's automatic chats and runtimes, a link's preview, the station turned task-only.
+// What reads the store goes on the sessions actor's connection (member_reads.pion `answer_read`); what waits on
+// another thread or the network goes on the wait pool.
+
+/// What the members' routes here reach beyond the sessions actor (main.pion hands them on).
+pub struct MemberOps {
+  // What of the machine the station uses (host_upkeep's process watch): None where processes are not read.
+  resources : Option[host_upkeep::ProcessWatchHandle]
+  // The station's and its runtimes' updates (host_main `updates.pion`): None where there are none to update.
+  updates : Option[host_upkeep::UpdatesDoor]
+  // Whole-machine 15m workload sampler (`host_workload.pion`): flushed before `GET /usage/workload` and on shutdown.
+  workload : Option[WorkloadSampler]
+  // Windows elevation controller (`host_upkeep/src/elevation.pion`): Some on Windows, None elsewhere.
+  elevation : Option[host_upkeep::ElevationDoor]
+  // Single-flight coordinator for automatic-decisions review sweeps.
+  decisions_sweep : ReviewSweep
+  // Cancellation channels for no-watcher / Windows `GET /resources` SSE streams, closed on `MemberNote::Gone`.
+  sse_cancels : Mutex[Map[Int64, Channel[Bool]]]
+}
+
+pub fn MemberOps::none() -> MemberOps { MemberOps::{ resources: None, updates: None, workload: None, elevation: None, decisions_sweep: ReviewSweep::new(), sse_cancels: Mutex::new(Map::new()) } }
+
+pub fn MemberOps::new(
+  resources : host_upkeep::ProcessWatchHandle,
+  updates : host_upkeep::UpdatesDoor,
+  workload : Option[WorkloadSampler] = None,
+  elevation : Option[host_upkeep::ElevationDoor] = None,
+) -> MemberOps {
+  MemberOps::{ resources: Some(resources), updates: Some(updates), workload: workload, elevation: elevation, decisions_sweep: ReviewSweep::new(), sse_cancels: Mutex::new(Map::new()) }
+}
+
+fn MemberOps::sse_gone(self : MemberOps, token : Int64) -> Unit {
+  let m = self.sse_cancels.lock()
+  let ch = m.get(token)
+  let _ = m.remove(token)
+  self.sse_cancels.unlock()
+  match ch { Some(c) => c.close(); None => () }
+}
+
+// Who asks' words (request.ts `langOfCore`: `stillfail-lang`, else Chinese), with the plane's brand.
+fn member_words(w : World, data : String, headers : String) -> host_upkeep::Words {
+  let lang = match base_codec::json_parse(headers) { Ok(h) => field(h, "stillfail-lang"); Err(_) => "" }
+  host_upkeep::config_lang(w, data).in_lang(if lang == "" { "zh" } else { lang })
+}
+
+// The `stillfail-lang` a member's device said, as the reader is asked in it (member_reads.pion).
+fn reader_lang(headers : String) -> String {
+  match base_codec::json_parse(headers) { Ok(h) => match field(h, "stillfail-lang") { "" => "en"; l => l }; Err(_) => "en" }
+}
+
+// The path's parts with empty ones dropped (Node's `/+`, `/*` in these routes' patterns).
+fn segments_of(path : String) -> Array[String] {
+  let out : Array[String] = []
+  for p in path.split("/") { if p != "" { out.push(p) } }
+  out
+}
+
+// A route whose pattern takes any slashes around its words (`^/*a/+b/*$`).
+fn loose_path(path : String, words : Array[String]) -> Bool {
+  let parts = segments_of(path)
+  if parts.length() != words.length() { return false }
+  for i in 0..<words.length() { if parts[i] != words[i] { return false } }
+  true
+}
+
+/// The members' routes of this file: Some(Some(answer)), Some(None) where the wait pool answers later, None where the
+/// path is not one of them.
+fn ops_route(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, plane : Option[host_mesh::PlaneInbox], ops : MemberOps, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild, changed : () -> Unit, pending : PendingOverviews) -> Option[Option[host_http::Reply]] {
+  let at = ask.path.index_of("?")
+  let path = path_of(ask)
+  let query = if at >= 0 { ask.path.slice(at + 1, ask.path.length()) } else { "" }
+  let pairs = reader_serve::query_pairs(query)
+  let later = fn(job : OpsJob) -> Option[Option[host_http::Reply]] { submit_ops(pool, job) }
+  if ask.method == "GET" && path == "/usage" {
+    return Some(get_usage(w, db, owner, ask, pairs))
+  }
+  if ask.method == "GET" && path == "/resources" {
+    let copied : Map[String, String] = Map::new()
+    for k in owner.names.keys() { match owner.names.get(k) { Some(v) => copied.set(k, v); None => () } }
+    if wants_sse(ask.headers) {
+      start_resources_sse(w, s, owner.stop, owner.data, copied, ops.resources, ops.sse_cancels, ask)
+      return Some(None)
+    }
+    return later(OpsJob::{ ask: ask, data: owner.data, names: copied, stop: owner.stop, work: GetResources(ops.resources) })
+  }
+  if ask.method == "GET" && path == "/usage/workload" {
+    return Some(Some(usage_workload(w, db, owner, ops, ask, pairs)))
+  }
+  if ask.method == "GET" && path == "/usage/workload/" { return Some(Some(usage_workload(w, db, owner, ops, ask, pairs))) }
+  if ask.method == "PUT" && (path == "/archiving" || loose_path(path, ["archiving"])) { return Some(put_archiving(w, db, owner, ask, overview, changed, pending)) }
+  if ask.method == "PUT" && (path == "/auto-chats" || loose_path(path, ["auto-chats"])) { return Some(put_auto_chats(w, db, owner, ask, overview, changed, pending)) }
+  if ask.method == "PUT" && (path == "/runtimes" || loose_path(path, ["runtimes"])) { return Some(put_runtimes(w, db, owner, ask, overview, changed, pending)) }
+  if ask.method == "GET" && path == "/link-preview" {
+    return later(OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: LinkPreview(find_param(pairs, "url").unwrap_or("")) })
+  }
+  if ask.method == "POST" && path == "/mode" { return post_mode(w, owner, pool, plane, ask) }
+  if ask.method == "PUT" && path == "/elevation" {
+    match ops.elevation {
+      Some(elev) => return Some(Some(put_elevation(w, owner, pool, elev, ask, changed)))
+      None => return None
+    }
+  }
+  match decisions_route(w, db, owner, pool, ops.decisions_sweep, ask, path, overview, changed, pending) {
+    Some(r) => return Some(r)
+    None => ()
+  }
+  segment_route(w, db, owner, pool, ops, ask, path, pairs)
+}
+
+fn submit_ops(pool : WaitPool, job : OpsJob) -> Option[Option[host_http::Reply]] {
+  if pool.submit(OpsAsked(job)) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+}
+
+/// Those of them with a segment of their own (`/usage/calls/:session`, `/resources/processes/:pid/end`), then the updates'.
+fn segment_route(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ops : MemberOps, ask : host_mesh::MemberAsk, path : String, pairs : Array[(String, String)]) -> Option[Option[host_http::Reply]] {
+  let raw = path.split("/")
+  if ask.method == "GET" && raw.length() == 4 && raw[1] == "usage" && raw[2] == "calls" && raw[3] != "" {
+    return Some(Some(usage_calls(w, db, owner, ask, reader_serve::segment(raw[3]), pairs)))
+  }
+  if ask.method == "GET" && raw.length() == 5 && raw[1] == "usage" && raw[2] == "calls" && raw[3] != "" && raw[4] == "" {
+    return Some(Some(usage_calls(w, db, owner, ask, reader_serve::segment(raw[3]), pairs)))
+  }
+  if ask.method == "POST" && raw.length() == 5 && raw[1] == "resources" && raw[2] == "processes" && raw[4] == "end" && reader_serve::digits(raw[3]) {
+    return process_end(w, db, owner, pool, ops, ask, raw[3])
+  }
+  updates_route(w, owner, pool, ops, ask, path)
+}
+
+fn find_param(pairs : Array[(String, String)], name : String) -> Option[String] {
+  for p in pairs { if p.0 == name { return Some(p.1) } }
+  None
+}
+
+// ---- usage (api/routes/usage.ts `usageRoutes`) ----
+
+let I64_MIN : Int64 = -9223372036854775807L - 1L
+let I64_MAX : Int64 = 9223372036854775807L
+
+/// `cursorInteger`: a page cursor as an exact SQLite i64 (None: not given); 400 where it is not one.
+fn cursor_integer(pairs : Array[(String, String)], name : String) -> Result[Option[Int64], String] {
+  let v = match find_param(pairs, name) { Some(v) => v; None => return Ok(None) }
+  let body = if v.starts_with("+") || v.starts_with("-") { v.slice(1, v.length()) } else { v }
+  if !reader_serve::digits(body) || body.length() > 19 { return Err(name + " must be an integer") }
+  match sql_db::parse_int64_strict(if v.starts_with("+") { body } else { v }) {
+    Some(n) => Ok(Some(n))
+    None => Err(name + " is out of range")
+  }
+}
+
+/// `number`: `v.parse::<f64>().ok().map(|v| v as i64)` (Rust's float syntax; NaN 0, beyond i64 its ends, the fraction
+/// dropped), None where it does not read.
+fn number_param(pairs : Array[(String, String)], name : String) -> Option[Int64] {
+  let v = find_param(pairs, name)?
+  let body = jscase::ascii_lower(if v.starts_with("+") || v.starts_with("-") { v.slice(1, v.length()) } else { v })
+  let neg = v.starts_with("-")
+  if body == "nan" { return Some(0L) }
+  if body == "inf" || body == "infinity" { return Some(if neg { I64_MIN } else { I64_MAX }) }
+  if !float_syntax(body) { return None }
+  let x = js_json::js_number_parse(v)
+  if x != x { return Some(0L) }
+  if x >= 9223372036854775808.0 { return Some(I64_MAX) }
+  if x < -9223372036854775808.0 { return Some(I64_MIN) }
+  Some(x.to_int64())
+}
+
+// `(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?`
+fn float_syntax(s : String) -> Bool {
+  let b = s.to_bytes()
+  let n = b.length()
+  let digit = fn(i : Int) -> Bool { i < n && (b[i].to_int() & 0xFF) >= 48 && (b[i].to_int() & 0xFF) <= 57 }
+  let mut i = 0
+  let mut mant = 0
+  while digit(i) { i += 1; mant += 1 }
+  if i < n && (b[i].to_int() & 0xFF) == 46 {
+    i += 1
+    let mut frac = 0
+    while digit(i) { i += 1; frac += 1 }
+    if mant == 0 && frac == 0 { return false }
+  } else if mant == 0 { return false }
+  if i < n && ((b[i].to_int() & 0xFF) == 101 || (b[i].to_int() & 0xFF) == 69) {
+    i += 1
+    if i < n && ((b[i].to_int() & 0xFF) == 43 || (b[i].to_int() & 0xFF) == 45) { i += 1 }
+    if !digit(i) { return false }
+    while digit(i) { i += 1 }
+  }
+  i == n
+}
+
+// A whole number as JS hands it on (`String(bigint)` where the reader is given text, `Number(bigint)` where a number).
+fn int_text(n : Int64) -> base_codec::Json { base_codec::json_str(n.to_string()) }
+
+fn int_number(n : Int64) -> base_codec::Json {
+  if n >= -9007199254740991L && n <= 9007199254740991L { base_codec::json_int64(n) } else { base_codec::json_num(n.to_double()) }
+}
+
+/// GET /usage/calls/:session: a bounded page of one session's original calls.
+fn usage_calls(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, session : String, pairs : Array[(String, String)]) -> host_http::Reply {
+  let bound = fn(name : String, none : Int64) -> Result[base_codec::Json, String] { Ok(int_text(cursor_integer(pairs, name)?.unwrap_or(none))) }
+  let fields : Array[(String, base_codec::Json)] = [("session", base_codec::json_str(session))]
+  for b in [("from", I64_MIN), ("to", I64_MAX), ("beforeAt", I64_MAX), ("beforeSeq", I64_MAX)] {
+    match bound(b.0, b.1) { Ok(v) => fields.push((b.0, v)); Err(e) => return said(400, e) }
+  }
+  fields.push(("limit", int_number(number_param(pairs, "limit").unwrap_or(100L))))
+  fields.push(("viewer", viewer_json(ask.viewer)))
+  answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "usageCalls", fields)
+}
+
+let QUARTER_MS : Int64 = 900000L
+let WORKLOAD_SPAN_MS : Int64 = 3024000000L
+
+/// GET /usage/workload: the machine's and the agents' workload by `stepMs` from `from` until `to`, as of `asOf`.
+fn usage_workload(w : World, db : sql_db::Db, owner : TurnOwner, ops : MemberOps, ask : host_mesh::MemberAsk, pairs : Array[(String, String)]) -> host_http::Reply {
+  let got = fn(name : String) -> Result[Option[Int64], String] { cursor_integer(pairs, name) }
+  let (from_o, to_o, step_o, as_of_o) = match (got("from"), got("to"), got("stepMs"), got("asOf")) {
+    (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d)
+    (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => return said(400, e)
+  }
+  let (from, to, step) = match (from_o, to_o, step_o) { (Some(f), Some(t), Some(s)) => (f, t, s); _ => return said(400, "from, to and stepMs are required") }
+  // (BigInt's: a span past the most refused, never wrapped)
+  let too_long = to > from && from <= I64_MAX - WORKLOAD_SPAN_MS && to > from + WORKLOAD_SPAN_MS
+  if step < QUARTER_MS || step % QUARTER_MS != 0L || from % QUARTER_MS != 0L || to % QUARTER_MS != 0L || to <= from || too_long {
+    return said(400, "invalid workload window")
+  }
+  if (to - from + step - 1L) / step > 160L { return said(400, "too many workload buckets") }
+  let server_now = clock_now_ms(w)
+  match ops.workload { Some(wl) => wl.flush_buffered(db, server_now); None => () }
+  let upper = if to < server_now { to } else { server_now }
+  let asked = as_of_o.unwrap_or(upper)
+  let as_of = if asked < from { from } else if asked > upper { upper } else { asked }
+  answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "usageWorkload", [
+    ("from", int_text(from)), ("to", int_text(to)), ("stepMs", int_text(step)), ("asOf", int_text(as_of)), ("viewer", viewer_json(ask.viewer)),
+  ])
+}
+
+// ---- a chat's process ended (api/routes/usage.ts `resourceRoutes`) ----
+
+fn process_end(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ops : MemberOps, ask : host_mesh::MemberAsk, raw_pid : String) -> Option[Option[host_http::Reply]] {
+  let watch = match ops.resources { Some(h) if station_sys::os_name() != "win32" => h; _ => return Some(Some(said(404, "processes are not read here"))) }
+  let session = if ask.body.length() == 0 { base_codec::json_null() } else {
+    match base_codec::json_parse(ask.body) { Ok(j) => match base_codec::json_get(j, "session") { Some(v) => v; None => base_codec::json_null() }; Err(_) => return Some(Some(said(400, "invalid JSON"))) }
+  }
+  let key = match session { Str(s) if s != "" => s; _ => return Some(Some(said(400, "session required"))) }
+  // (its chat as the asker sees it: none, another workspace's, no such process for them)
+  let named = answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "resourceChats", [("sessions", base_codec::json_arr([base_codec::json_str(key)])), ("viewer", viewer_json(ask.viewer))])
+  if named.status != 200 { return Some(Some(named)) }
+  match base_codec::json_parse(named.body) {
+    Ok(chats) => match base_codec::json_get(chats, key) { None | Some(Null) => return Some(Some(said(404, "no such process"))); _ => () }
+    Err(_) => return Some(Some(said(500, "the chats were not read")))
+  }
+  let pid = match sql_db::parse_int64_strict(raw_pid) { Some(n) if n <= 2147483647L => n.to_int(); _ => return Some(Some(said(409, "gone"))) }
+  if pool.submit(OpsAsked(OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: EndProcess(watch, pid, key) })) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+}
+
+// ---- the station's automatic chats and runtimes (accounts/index.ts `putAutoChats`, `putDisabledRuntimes`) ----
+
+// Kept in config.json (`save`: config.json's one writer in this process), then the overview told anew; answered with it
+// (or parked until background `session_counts` backfill completes; permanent errors return 500).
+fn saved_view(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, change : (Array[(String, base_codec::Json)]) -> Unit, overview : () -> OverviewBuild, changed : () -> Unit, pending : PendingOverviews) -> Option[host_http::Reply] {
+  match pending.admit_write(db, true) { Some(r) => return Some(r); None => () }
+  match host_upkeep::update_config(w, owner.data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] { change(fields); Ok(true) }) {
+    Ok(_) => ()
+    Err(e) => return Some(said(500, e))
+  }
+  changed()
+  pending.answer_or_park(ask, Direct, overview())
+  None
+}
+
+fn put_auto_chats(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild, changed : () -> Unit, pending : PendingOverviews) -> Option[host_http::Reply] {
+  let words = member_words(w, owner.data, ask.headers)
+  if !ask.viewer.manages() { return Some(said(403, words.tr("station.autoChats.managersOnly", []))) }
+  let body = match input_of(ask.body) { Some(b) => b; None => return Some(said(400, "invalid JSON")) }
+  let enabled = match base_codec::json_get(body, "enabled") { Some(Bool(b)) => b; _ => return Some(said(400, words.tr("station.autoChats.badSettings", []))) }
+  let answer = saved_view(w, db, owner, ask, fn(fields : Array[(String, base_codec::Json)]) -> Unit { base_codec::json_obj_set(fields, "acceptAutoChats", base_codec::json_bool(enabled)) }, overview, changed, pending)
+  // (this station's word on itself told to the workspace's other stations at once: index.ts `notifyAutoChats`)
+  match owner.borrow.share { Some(sh) if answer is None => sh.config_changed(); _ => () }
+  answer
+}
+
+fn put_runtimes(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild, changed : () -> Unit, pending : PendingOverviews) -> Option[host_http::Reply] {
+  let words = member_words(w, owner.data, ask.headers)
+  if !ask.viewer.manages() { return Some(said(403, words.tr("station.runtimes.managersOnly", []))) }
+  let body = match input_of(ask.body) { Some(b) => b; None => return Some(said(400, "invalid JSON")) }
+  let runtime = match base_codec::json_get(body, "runtime") { Some(Str(r)) => station_drivers::runtime_kind_from_str(r); _ => None }
+  let (kind, enabled) = match (runtime, base_codec::json_get(body, "enabled")) { (Some(k), Some(Bool(e))) => (k, e); _ => return Some(said(400, words.tr("station.runtimes.badSettings", []))) }
+  saved_view(w, db, owner, ask, fn(fields : Array[(String, base_codec::Json)]) -> Unit {
+    let current = match base_codec::json_obj_get(fields, "disabledRuntimes") { Some(v) => string_items(v); None => [] }
+    let next = station_drivers::apply_disabled_runtime_toggle(station_drivers::normalize_disabled_runtime_names(current), station_drivers::runtime_kind_to_str(kind), enabled).unwrap_or([])
+    if next.length() == 0 {
+      let kept : Array[(String, base_codec::Json)] = []
+      for f in fields { if f.0 != "disabledRuntimes" { kept.push(f) } }
+      fields.clear()
+      for f in kept { fields.push(f) }
+    } else {
+      let names : Array[base_codec::Json] = []
+      for n in next { names.push(base_codec::json_str(n)) }
+      base_codec::json_obj_set(fields, "disabledRuntimes", base_codec::json_arr(names))
+    }
+  }, overview, changed, pending)
+}
+
+/// The overview's `disabledRuntimes` (overview.ts `disabledRuntimesView`): those config.json turns off, known ones alone,
+/// in the runtimes' own order.
+fn disabled_runtimes_view(cfg : base_codec::Json) -> base_codec::Json {
+  let names : Array[base_codec::Json] = []
+  for n in station_drivers::normalize_disabled_runtime_names(string_items(prop(cfg, "disabledRuntimes"))) { names.push(base_codec::json_str(n)) }
+  base_codec::json_arr(names)
+}
+
+/// sessions/accounts.ts `runOn`: a runtime config.json turns off runs nothing here, said in the station's words.
+fn runtime_refused(w : World, data : String, cfg : base_codec::Json, runtime : String) -> Option[String] {
+  let kind = station_drivers::runtime_kind_from_str(runtime)?
+  if !station_drivers::is_runtime_disabled(kind, string_items(prop(cfg, "disabledRuntimes"))) { return None }
+  Some(host_upkeep::config_lang(w, data).tr("station.runtime.disabled", [("runtime", station_drivers::runtime_label(kind))]))
+}
+
+// ---- this station to run only tasks (rigs/module.ts `POST /mode`) ----
+
+fn lower_hex64(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 64 { return false }
+  for i in 0..<b.length() { let c = b[i].to_int() & 0xFF; if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+  true
+}
+
+fn post_mode(w : World, owner : TurnOwner, pool : WaitPool, plane : Option[host_mesh::PlaneInbox], ask : host_mesh::MemberAsk) -> Option[Option[host_http::Reply]] {
+  let body = match base_codec::json_parse(if ask.body == "" { "{}" } else { ask.body }) { Ok(Obj(fs)) => base_codec::json_obj(fs); Ok(_) => base_codec::json_obj([]); Err(_) => return Some(Some(said(400, "invalid JSON"))) }
+  let person = match base_codec::json_get(body, "person") { Some(Str(p)) if lower_hex64(p) => p; _ => return Some(Some(said(400, "mode tasks, with its person's own lock"))) }
+  if !(base_codec::json_get(body, "mode") is Some(Str("tasks"))) { return Some(Some(said(400, "mode tasks, with its person's own lock"))) }
+  let p = match plane { Some(p) => p; None => return Some(Some(said(409, "this station is not a whole station in this workspace"))) }
+  let v = ask.viewer
+  let rig = station_cloud::RigSelf::{ owner: v.sub, owner_email: v.email, owner_name: v.name, person: person }
+  submit_ops(pool, OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: SetMode(p, v.workspace, rig, clock_now_ms(w) / 1000L) })
+}
+
+// ---- Windows administrator elevation (elevation/module.ts `PUT /elevation`) ----
+
+fn put_elevation(w : World, owner : TurnOwner, pool : WaitPool, elev : host_upkeep::ElevationDoor, ask : host_mesh::MemberAsk, changed : () -> Unit) -> host_http::Reply {
+  let words = member_words(w, owner.data, ask.headers)
+  if !ask.viewer.manages() { return said(403, words.tr("station.elevation.managersOnly", [])) }
+  let body = match base_codec::json_parse(if ask.body == "" { "{}" } else { ask.body }) {
+    Ok(j) => j
+    Err(_) => return said(400, "invalid JSON")
+  }
+  let on = match base_codec::json_get(body, "on") {
+    Some(Bool(b)) => b
+    _ => return said(400, "on is true or false")
+  }
+  match elev.begin_change(clock_now_ms(w), on) {
+    Err("error") => said(500, words.tr("station.elevation.error", []))
+    Err(key) => said(409, words.tr("station.elevation." + key, []))
+    Ok((apply_path, elevate_uac)) => {
+      if !pool.submit(OpsAsked(OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: ElevationFinish(elev, on, apply_path, elevate_uac, owner.box) })) {
+        elev.rollback_asking()
+        return said(503, "the station is busy; try again shortly")
+      }
+      changed()
+      reply(200, base_codec::json_stringify(elev.view(true)))
+    }
+  }
+}
+
+// ---- what runs on the wait pool ----
+
+enum OpsWork {
+  // GET /resources: snapshot from ProcessWatchHandle + resourceChats readop off actor.
+  GetResources(Option[host_upkeep::ProcessWatchHandle])
+  // A chat's process ended on the watch's thread: the watch, its pid and chat.
+  EndProcess(host_upkeep::ProcessWatchHandle, Int, String)
+  // GET /link-preview?url=
+  LinkPreview(String)
+  // POST /updates…: the updates and the path asked.
+  UpdatesAsked(host_upkeep::UpdatesDoor, String)
+  // POST /mode: persist rig_pending on the plane off the sessions actor.
+  SetMode(host_mesh::PlaneInbox, String, station_cloud::RigSelf, Int64)
+  // POST /automatic-decisions/refresh: probe enabled profiles and report back to actor.
+  RefreshDecisions(ImmArray[String], host_runtime::Mailbox[Request])
+  // POST /automatic-decisions/review: gather undecided sessions and review them off-thread, reporting back to actor.
+  ReviewDecisionsGather(String, ImmArray[(String, DecisionConfig)], ReviewSweep, host_runtime::Mailbox[Request])
+  // PUT /elevation: run UAC prompt and follow run/elevation.json off-thread.
+  ElevationFinish(host_upkeep::ElevationDoor, Bool, String, Bool, host_runtime::Mailbox[Request])
+}
+
+struct OpsJob {
+  ask : host_mesh::MemberAsk
+  data : String
+  names : Map[String, String]
+  stop : host_runtime::CancelToken
+  work : OpsWork
+}
+
+fn OpsJob::run(self : OpsJob, w : World) -> Unit {
+  let r = match self.work {
+    GetResources(watch) => {
+      run_get_resources(w, self.stop, self.data, self.names, watch, self.ask)
+      return
+    }
+    EndProcess(watch, pid, session) => match watch.end(pid, session) {
+      Ok(name) => {
+        io_eprintln(w, "resources: a chat's process ended from its station's page pid=" + pid.to_string() + " session=" + session)
+        reply(200, base_codec::json_stringify(base_codec::json_obj([("pid", base_codec::json_int(pid)), ("name", base_codec::json_str(name))])))
+      }
+      Err(e) => if e == "gone" || e == "not a chat's" { said(409, e) } else { said(503, e) }
+    }
+    LinkPreview(href) => { let (status, body) = link_preview_answer(w, self.stop, href); reply(status, body) }
+    UpdatesAsked(door, path) => updates_asked(w, self.data, door, self.ask, path)
+    SetMode(p, ws, rig, now_s) => match p.persist_rig_pending(ws, rig, now_s) {
+      Ok(_) => reply(200, "{\"ok\":true}")
+      Err((status, e)) => said(status, e)
+    }
+    RefreshDecisions(profiles, box) => {
+      let results = run_refresh_decisions(w, self.stop, self.data, profiles)
+      if box.send(Request::Decisions(DecisionsDone::Refreshed(self.ask, results))) { wake() }
+      return
+    }
+    ReviewDecisionsGather(model, cands, sweep, box) => {
+      let gathered : Result[Array[ReviewTask], String] = match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
+        Ok(rdb) => {
+          let res = dec_gather_undecided(w, rdb, self.data, model, cands)
+          rdb.close()
+          res
+        }
+        Err(e) => Err("cannot open database: " + e.message)
+      }
+      match gathered {
+        Err(why) => {
+          if box.send(Request::Decisions(DecisionsDone::ReviewQueued(self.ask, Err(why)))) { wake() }
+          return
+        }
+        Ok(tasks) => {
+          if box.send(Request::Decisions(DecisionsDone::ReviewQueued(self.ask, Ok(tasks.length())))) { wake() }
+          if tasks.length() > 0 && !host_runtime::cancelled(self.stop) && sweep.try_begin() {
+            run_decisions_sweep_loop(w, self.stop, self.data, sweep, box)
+          }
+          return
+        }
+      }
+    }
+    ElevationFinish(elev, on, apply_path, elevate_uac, box) => {
+      elev.finish_change(w, self.stop, on, apply_path, elevate_uac, fn() -> Unit {
+        if box.send(Request::PublishOverview) { wake() }
+      })
+      return
+    }
+  }
+  self.ask.answer(r.status, "application/json", r.body)
+}
+
+/// Runs review passes under `sweep`, reloading live enabled/model/candidates on every pass (including manual pass 1)
+/// and waiting for the sessions actor to persist each pass before starting any coalesced follow-up pass.
+fn run_decisions_sweep_loop(w : World, stop : host_runtime::CancelToken, data : String, sweep : ReviewSweep, box : host_runtime::Mailbox[Request]) -> Unit {
+  while !host_runtime::cancelled(stop) {
+    let tasks = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=2000) {
+      Ok(rdb) => {
+        let ts = match dec_current_rule_and_candidates(w, rdb, data) {
+          Some((model, cands)) => dec_gather_undecided(w, rdb, data, model, cands).unwrap_or([])
+          None => []
+        }
+        rdb.close()
+        ts
+      }
+      Err(_) => []
+    }
+    if tasks.length() > 0 && !host_runtime::cancelled(stop) {
+      let outcomes = run_review_tasks(w, stop, data, tasks.to_imm())
+      if outcomes.length() > 0 {
+        let ack : Channel[Bool] = Channel::new(1)
+        if box.send(Request::Decisions(DecisionsDone::Reviewed(outcomes, ack))) {
+          wake()
+          while !host_runtime::cancelled(stop) {
+            match ack.recv_timeout(100L) {
+              Ok(Some(_)) | Ok(None) => break
+              Err(_) => ()
+            }
+          }
+        }
+      }
+    }
+    if !sweep.finish() { break }
+  }
+}
+
+struct OpsSweepJob {
+  data : String
+  stop : host_runtime::CancelToken
+  sweep : ReviewSweep
+  box : host_runtime::Mailbox[Request]
+}
+
+fn OpsSweepJob::run(self : OpsSweepJob, w : World) -> Unit {
+  run_decisions_sweep_loop(w, self.stop, self.data, self.sweep, self.box)
+}
+
+fn dec_with_accepted(detail_json : String, accepted : Bool, stale : Bool) -> String {
+  match base_codec::json_parse(detail_json) {
+    Ok(Obj(fs)) => {
+      let next : Array[(String, base_codec::Json)] = []
+      for kv in fs { if kv.0 != "accepted" && kv.0 != "stale" { next.push(kv) } }
+      next.push(("accepted", base_codec::json_bool(accepted)))
+      if stale { next.push(("stale", base_codec::json_bool(true))) }
+      base_codec::json_stringify(base_codec::json_obj(next))
+    }
+    _ => detail_json
+  }
+}
+
+fn dec_apply_review_outcome_tx(db : sql_db::Db, o : ReviewOutcome, cur_policy_at : Int64, now_enabled : Bool, now_model : String, now : Int64) -> Result[Bool, String] {
+  let mut versions_ok = o.versions.length() > 0
+  for v in o.versions {
+    let cur = match db.first("SELECT COALESCE(MAX(n), 0) AS m FROM entries WHERE thread = ?1", [sql_db::int64_to_json(v.0)]) {
+      Ok(Some(mr)) => match sql_db::row_val(mr, "m") { Num(x, _) => x.to_int64(); _ => -1L }
+      Ok(None) => -1L
+      Err(e) => return Err("failed to read entries max: " + e.message)
+    }
+    if cur != v.1 { versions_ok = false; break }
+  }
+  let unchanged = versions_ok && now_enabled && now_model == o.rule_model && cur_policy_at == o.policy_at
+  let detail_out = dec_with_accepted(o.record_detail_json, o.accepted && unchanged, !unchanged)
+  match db.run(
+    "INSERT INTO decision_checks(session, created_at, result) VALUES(?1, ?2, ?3)",
+    [base_codec::json_str(o.session), sql_db::int64_to_json(now), base_codec::json_str(detail_out)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err("failed to insert decision_checks: " + e.message)
+  }
+  if !unchanged { return Ok(false) }
+  for v in o.versions {
+    match db.run(
+      "INSERT INTO archive_verdicts(thread, version, at, verdict) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(thread) DO UPDATE SET version=excluded.version, at=excluded.at, verdict=excluded.verdict",
+      [sql_db::int64_to_json(v.0), sql_db::int64_to_json(v.1), sql_db::int64_to_json(now), base_codec::json_str(o.verdict_json)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err("failed to upsert archive_verdicts: " + e.message)
+    }
+    if o.accepted {
+      match db.run(
+        "INSERT INTO archive_suggestions(thread, version, at) VALUES(?1, ?2, ?3) ON CONFLICT(thread) DO UPDATE SET version=excluded.version, at=excluded.at",
+        [sql_db::int64_to_json(v.0), sql_db::int64_to_json(v.1), sql_db::int64_to_json(now)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err("failed to upsert archive_suggestions: " + e.message)
+      }
+    } else {
+      match db.run("DELETE FROM archive_suggestions WHERE thread = ?1", [sql_db::int64_to_json(v.0)]) {
+        Ok(_) => ()
+        Err(e) => return Err("failed to delete archive_suggestions: " + e.message)
+      }
+    }
+  }
+  Ok(true)
+}
+
+fn dec_apply_review_outcome_with_policy(db : sql_db::Db, o : ReviewOutcome, cur_policy_at : Int64, now_enabled : Bool, now_model : String, now : Int64) -> Result[Bool, String] {
+  match db.exec("BEGIN IMMEDIATE") {
+    Ok(_) => ()
+    Err(e) => return Err("failed to begin review transaction: " + e.message)
+  }
+  match dec_apply_review_outcome_tx(db, o, cur_policy_at, now_enabled, now_model, now) {
+    Ok(applied) => match db.exec("COMMIT") {
+      Ok(_) => Ok(applied)
+      Err(e) => { let _ = db.exec("ROLLBACK"); Err("failed to commit review transaction: " + e.message) }
+    }
+    Err(e) => { let _ = db.exec("ROLLBACK"); Err(e) }
+  }
+}

@@ -29,7 +29,7 @@ import { hex, utf8 } from "../src/util.ts";
 import { held, read } from "../src/views/lock.ts";
 import { dialer } from "../src/views/pair.ts";
 import { call } from "./helpers.ts";
-import { MbLockStation } from "./mb-lock-station.ts";
+import { LockStation } from "./lock-station.ts";
 import { grant, pipe, rig, unhex } from "./lock-rig.ts";
 import { stationReplies } from "./station-fixture.ts";
 
@@ -110,7 +110,7 @@ export async function world(mode: Mode, trusted = 1, o: { web?: boolean; w2?: bo
   inner.mesh = () => Effect.succeed({ deviceId: () => base.hex, sign: () => ({ publicKey: new Uint8Array(32), signature: new Uint8Array(64) }), link: () => Effect.fail(CoreError.plainly("mesh", "no station link here")) } as never);
   inner.cloudSync.credential = () => Effect.succeed({ credential: "signed-member", issued_at: 1000, expires_at: 4102444800, relay_url: "https://relay.example" });
   const data = mkdtempSync(join(tmpdir(), "lock-pair-world-"));
-  const c = await MbLockStation.create(data, { origin: "https://stillfail.test", station: A, workspace: "ws", workspace_name: "W", name: "a", relay_url: "", relay_urls: [], grant_keys: g.keys, peers: [{ id: A, name: "a" }], revocations: [] }, clock);
+  const c = await LockStation.create(data, { origin: "https://stillfail.test", station: A, workspace: "ws", workspace_name: "W", name: "a", relay_url: "", relay_urls: [], grant_keys: g.keys, peers: [{ id: A, name: "a" }], revocations: [] }, clock);
   await c.takeLock([first]);
   if (moving) await c.takeLock([first, moved], null, true);
   /// What the cloud keeps of s1's own lock (for the devices from before): what a trusted device brought it too.

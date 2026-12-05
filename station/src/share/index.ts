@@ -43,6 +43,7 @@
 // Config: a shared profile has `share: {id, allow, allowAuto?}` on its host and `share: {id, borrowed: true, host}` where copied
 // (`paused`: this station does not use the copy, `hostOff`: its host disabled it; accounts/index.ts putProfile);
 // (made and removed only here). Shared skills are config.json `sharedSkills: {name: {id, allow}}`.
+import { find as findSource } from "../agents/providers.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, watch } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, rm, stat, unlink } from "node:fs/promises";
@@ -52,7 +53,7 @@ import { copilotToken, NOT_SIGNED_IN, SCRUBBED } from "../agents/copilot.ts";
 import type { Clock } from "effect";
 import type { Env, MachineToken } from "../agents/machine-logins.ts";
 import { codexAuthFile } from "../agents/machine-logins.ts";
-import { CONSOLE_FILE, ProfileLoginOver, RenewRefused } from "../accounts/console.ts";
+import { CONSOLE_FILE, ProfileLoginOver, RenewRefused, ShareNotLent } from "../accounts/console.ts";
 import { authFile as cursorAuthFile } from "../accounts/cursor.ts";
 import { KIMI_FILE, KIMI_TOKEN_FILE } from "../accounts/kimi.ts";
 import { devinAccountFile, grokAuthFile } from "../accounts/profiles.ts";
@@ -61,6 +62,7 @@ import { DEFAULT_SERVICES, defaultServiceShareRefusal, serviceOf, type ServiceRe
 import { agyAccountFile, agyExpiryIn, agyLentFile, agyToken } from "../agents/agy.ts";
 import { LEND_BOUND_MS } from "../accounts/oauth.ts";
 import { devinData } from "../agents/devin.ts";
+import { kiroAccountFile, kiroData } from "../agents/kiro.ts";
 import { kimiSignedIn, machineProxy } from "../agents/profiles.ts";
 import type { Cloud } from "../cloud/state.ts";
 import { Refused } from "../mesh/bus.ts";
@@ -75,9 +77,9 @@ import { profileFetch } from "../ops/agent-env.ts";
 import { workspaceAgentHomePath } from "../sessions/agent-home.ts";
 import { SKIPPED } from "./memory.ts";
 import { MemoryProgram, MemoryProgramStopped } from "./memory-mb.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 import { allowedIn } from "../sessions/config.ts";
-import { type Lang, Said, stationLang, tr } from "../ops/i18n.ts";
+import { type Lang, Said, isLang, stationLang, tr } from "../ops/i18n.ts";
+import { code } from "../ops/notice-code.ts";
 
 type Json = any;
 
@@ -110,11 +112,15 @@ const SKILL_DIRS_MOST = 200;
 /// What could not be done because another station did not answer is tried again after this, then twice as long each
 /// time up to RETRY_MAX_MS (only while there is).
 const RETRY_MS = 60_000;
-const RETRY_MAX_MS = 30 * 60_000;
+/// (as often as borrowers ask their allowances: a host back sooner is found then, not up to half an hour later)
+const RETRY_MAX_MS = 5 * 60_000;
 /// How long a remote station's concurrency slot lease lasts without renewal (reclaims crashed borrowers automatically).
 const SLOT_LEASE_MS = 5 * 60_000;
 /// How often a borrower renews its active concurrency slot leases while holding at least one slot (no timer when idle).
 const SLOT_RENEW_MS = 2 * 60_000;
+/// How long a turn on a borrowed profile waits for its host to answer `share.slotClaim` before it starts under the
+/// local cap. The person's message waits on this, so it is far below the mesh's 30 s ask timeout; the ask goes on.
+const SLOT_CLAIM_WAIT_MS = 3000;
 const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token";
 
@@ -155,13 +161,15 @@ export type SharingDeps = {
   /// A profile's check and allowance as this station has them, its allowance asked again when old (for the stations
   /// borrowing it). `recheck`: a borrower was refused on it, so its login is asked of its provider again first.
   /// `restricted`: a borrower hit a provider account-restriction error (e.g. Anthropic Verification Portal, FB-68).
-  status: (profileId: string, recheck?: boolean, restricted?: string) => Promise<{ check: Json; quota: Json }>;
+  status: (profileId: string, recheck?: boolean, restricted?: string) => Promise<{ check: Json; quota: Json; quotaUnanswered?: boolean }>;
   /// A borrowed profile's host said its login is over (LOGIN_OVER): its check here says to sign in again at once.
   loginExpired?: (id: string) => void;
+  /// Called when a borrowed profile could not be lent by its host and no cached token remains.
+  borrowUnavailable?: (id: string) => void;
   /// Something the overview shows changed.
   changed: () => void;
-  /// A host that had not answered answers again: what is borrowed from it is checked again.
-  recheck?: () => void;
+  /// A host that had not answered answers again: what is borrowed from it is checked again (`host`: that host's alone).
+  recheck?: (host?: string) => void;
   /// A shared profile was newly copied onto this station.
   profileAdded?: (id: string) => void;
   /// A copied profile changed on its host; refresh its login and, for a reset, its allowance.
@@ -180,10 +188,8 @@ export type SharingDeps = {
   /// Tests: Codex's token endpoint.
   codexTokenUrl?: string;
   copilotExchange?: typeof profileFetch;
-  /// Tests: the MoonBit program that reads and writes the skills' files (readerBinary's where none is given).
+  /// Tests: the reader that reads and writes the skills' files (readerBinary's where none is given).
   binary?: string;
-  /// Live `config.json` `readers` snapshot getter for `--builder memory`.
-  readers?: () => ReaderSelectConfig;
   /// Service profile adapters for non-agent-runtime accounts (`access.kind === "service"`).
   services?: ServiceRegistry;
   /// Canonical account key for a local profile id (e.g. `account:<email>` or `profile:<id>`).
@@ -239,11 +245,15 @@ const NOT_FOR_IT = "that share is not for this station";
 const NOT_THERE = "that share is not for this station's workspaces";
 const STATIONS_UNKNOWN = "this station does not know its workspaces' stations yet";
 const NOT_SHARED = "this station does not share that";
+const HOST_DISABLED = "this profile is disabled on its host";
 /// Whether a host answered that its `allow` leaves this station out (NOT_FOR_IT): the copy it has is not its to keep, as
 /// the `gone` its host tells (share.changed) would have said had it got here. Only that, the host's own word: what the
 /// cloud's list says (NOT_THERE, STATIONS_UNKNOWN) it can hold back or lose a station of a while, a host that forgot a
 /// move answers NOT_SHARED till the new one says it, and a copy taken away loses what was set on it here (`paused`).
 const notOurs = (e: unknown) => e instanceof Error && e.message === NOT_FOR_IT;
+/// Whether a host answered that it disabled the shared profile (`HOST_DISABLED`): the borrower keeps its copy, stops
+/// using cached tokens or local fallback, and pulls the updated hostOff state.
+const hostDisabled = (e: unknown) => e instanceof Error && e.message === HOST_DISABLED;
 /// What a host answers `share.lend` when its own login of the profile is over (refused by its provider, none kept, run
 /// out and not renewed), followed by its words: the host answered, so it is not one that did not (`unreachable`), and
 /// nothing lent before is used (it is of the same login), FB-44.
@@ -282,6 +292,7 @@ export function signInFiles(p: Json, services: ServiceRegistry = DEFAULT_SERVICE
     else if (r === "cursor") out.push(cursorAuthFile(""));
     else if (r === "devin") out.push(join(devinData(""), "devin", "credentials.toml"), devinAccountFile(""));
     else if (r === "agy") out.push(agyToken(""), agyAccountFile(""));
+    else if (r === "kiro") out.push(join(kiroData(""), "kiro-cli", "data.sqlite3"), kiroAccountFile(""));
   }
   // (an OpenCode Go profile signed in to the OpenCode Console, a Kimi Code one to Kimi: accounts/console.ts, kimi.ts)
   if (kind === "opencode-go" && p.access.login === true) out.push(CONSOLE_FILE);
@@ -294,7 +305,7 @@ const keyed = (kind: unknown) => kind === "opencode-go" || kind === "anthropic-a
 /// A profile as another station gets it: what it is, its key when it has one, never where its files are or a login.
 export function portable(p: Json, moving = false): Json {
   const out: Json = {};
-  for (const k of ["name", "runtime", "access", "env", "model", "models", "backgroundOnMessage", "fast", "enabled", "maxConcurrentSessions", "newAccountProtection", "directQuota"]) if (p[k] !== undefined) out[k] = structuredClone(p[k]);
+  for (const k of ["name", "runtime", "access", "env", "model", "models", "disabledModels", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "maxConcurrentSessions", "newAccountProtection", "directQuota", "priority"]) if (p[k] !== undefined) out[k] = structuredClone(p[k]);
   if (isObject(out.access) && !keyed(out.access.kind)) delete out.access.key;
   // A proxy is this machine's, not the profile's: the other station has its own way out, or none.
   if (isObject(out.env)) for (const k of Object.keys(out.env)) if (machineProxy(k)) delete out.env[k];
@@ -338,7 +349,7 @@ async function dirKey(dir: string): Promise<string | null> {
   }
 }
 
-/// What the memory's program says of a skill's files (mb/src/memory skills.mbt `skill_read`; what it replaced is
+/// What the memory's program says of a skill's files (stillfail-pion `skill_read`; what it replaced is
 /// test/reference/share-skills.ts `readSkill`, `skillHash`): its hash and whether it has its SKILL.md, with `bytes` its
 /// files too (path → base64), as another station is sent them.
 type SkillRead = { hash: string; hasSkillMd: boolean; files?: Record<string, string> };
@@ -380,8 +391,12 @@ export function shareRefusal(p: Json, services: ServiceRegistry = DEFAULT_SERVIC
   if (p?.access?.kind === "subscription" && p.runtime === "cursor") return "a Cursor account cannot be shared with other stations yet";
   // Nor Devin's.
   if (p?.access?.kind === "subscription" && p.runtime === "devin") return "a Devin account cannot be shared with other stations yet";
+  // Nor Kiro's.
+  if (p?.access?.kind === "subscription" && p.runtime === "kiro") return "a Kiro account cannot be shared with other stations yet";
   // Nor a Kimi sign-in (its token is renewed every few minutes here, accounts/kimi.ts).
   if (p?.access?.provider === "kimi-code" && p?.access?.login === true) return "a Kimi Code sign-in cannot be shared with other stations yet";
+  // Nor a model server this station starts itself (agents/model-servers.ts): it runs on this machine, for its sessions.
+  if (p?.access?.kind === "api-provider" && typeof p.access.provider === "string" && findSource(p.access.provider)?.served === true) return "a model server this station runs serves this station's sessions alone";
   return null;
 }
 
@@ -406,8 +421,11 @@ export class Sharing {
   private borrowedCopilot = new BorrowedCopilotLeases();
   /// The Claude token each borrowed profile was last lent (Codex keeps its own in its home's auth.json).
   private lentClaude = new Map<string, MachineToken>();
-  private reconciling: Promise<void> | null = null;
-  private again = false;
+  private localSyncing: Promise<void> | null = null;
+  private localAgain = false;
+  private peerLanes = new Map<string, { run: Promise<void>; again: boolean }>();
+  private hostLanes = new Map<string, { run: Promise<void>; again: boolean }>();
+  private pendingPeers = new Set<string>();
   /// Copies asked about in this run (what changed while this station was away is found that way).
   private checked = new Set<string>();
   /// Stations heard from this run on whether they are on the whitelist (share.autoChats, `describe`): one not heard
@@ -420,7 +438,7 @@ export class Sharing {
   private autoUntold = new Set<string>();
   /// What this station told of itself last (null: nothing yet this run).
   private autoSaid: string | null = null;
-  /// The skills' files read, hashed and written off the station's thread (mb/src/memory skills.mbt), let go idle.
+  /// The skills' files read, hashed and written off the station's thread (stillfail-pion), let go idle.
   private program: MemoryProgram;
   /// What reads the skills shared from here and changes `state.hosted` by it (`syncHosted`, `takeEdit`, a skill
   /// sent): one at a time, so that what one read is not written over by another that read before it.
@@ -439,6 +457,8 @@ export class Sharing {
   private borrowedHostCap = new Map<string, number | null>();
   /// Active borrowed concurrency slots currently held by local sessions, keyed by local session key.
   private borrowedHeldSlots = new Map<string, { host: string; shareId: string; profileId: string }>();
+  /// When each host last answered a share request: a late slot claim failing after it does not mark it unreachable.
+  private heardAt = new Map<string, number>();
   /// Last observed `slotEpoch` per host station (detects host restarts to re-register active slots).
   private hostSlotEpoch = new Map<string, string>();
   /// Hosts whose borrowed slot state has been reconciled once in this process run.
@@ -453,7 +473,6 @@ export class Sharing {
     this.time = new Fibers("share", deps.clock);
     this.program = new MemoryProgram(this.root, {
       ...(deps.binary === undefined ? {} : { binary: deps.binary }),
-      ...(deps.readers === undefined ? {} : { readers: deps.readers }),
     });
     this.readState();
   }
@@ -885,170 +904,352 @@ export class Sharing {
     this.loginDirs.clear();
   }
 
-  /// Brings what is here in line with what is configured and what the hosts say: one at a time, again if asked meanwhile.
+  /// Brings what is here in line with what is configured and what the hosts say. Local state and file hashes run first
+  /// without network waits; outbound peer notifications and inbound host pulls each run on their own per-station lane so
+  /// an unanswered peer never delays updates to or from reachable stations.
   reconcile(): Promise<void> {
-    if (this.reconciling) {
-      this.again = true;
-      return this.reconciling;
-    }
-    // (set before the pass begins: what a pass asks may be answered here at once, by this station itself, which asks for
-    // one again; begun inside it, each began another inside it until the stack ran out, 2026-11-14)
-    this.reconciling = Promise.resolve().then(async () => {
-      do {
-        this.again = false;
-        try {
-          await this.reconcileOnce();
-        } catch (e) {
-          log.warn("share", "bringing shares in line failed", { error: (e as Error).message });
-        }
-      } while (this.again);
-    }).finally(() => (this.reconciling = null));
-    return this.reconciling;
+    const kicked = this.syncLocal()
+      .then(() => this.kickAllLanes())
+      .catch((e) => {
+        log.warn("share", "bringing shares in line failed", { error: (e as Error).message });
+      });
+    return kicked.then(() => this.waitLanes());
   }
 
-  private async reconcileOnce() {
+  private async waitLanes(): Promise<void> {
+    while (this.localSyncing !== null || this.peerLanes.size > 0 || this.hostLanes.size > 0) {
+      await Promise.all([
+        ...(this.localSyncing ? [this.localSyncing] : []),
+        ...[...this.peerLanes.values()].map((l) => l.run),
+        ...[...this.hostLanes.values()].map((l) => l.run),
+      ]);
+    }
+  }
+
+  private syncLocal(): Promise<void> {
+    if (this.localSyncing) {
+      this.localAgain = true;
+      return this.localSyncing;
+    }
+    this.localSyncing = Promise.resolve().then(async () => {
+      do {
+        this.localAgain = false;
+        try {
+          await this.syncLocalOnce();
+        } catch (e) {
+          log.warn("share", "bringing local shares in line failed", { error: (e as Error).message });
+        }
+      } while (this.localAgain);
+    }).finally(() => (this.localSyncing = null));
+    return this.localSyncing;
+  }
+
+  private async syncLocalOnce() {
     const me = this.me();
     if (me === null || this.deps.cloud.removed()) return;
     const rosters = this.rosters();
     const state = this.readState();
     await this.followSkills(state);
-    let pending = false;
-    const silent = new Set(this.unreachable.keys());
-    const itself = (station: string) => this.deps.itself?.(station) === true;
-    // What this station says of itself: told once the stations are known, again to one that did not answer.
     if (rosters !== null) {
       if (this.autoSaid === null) this.notifyAutoChats(false);
-      if (this.autoUntold.size > 0 && !(await this.tellAuto(rosters))) pending = true;
-    }
-    // Where a profile here follows the workspace's whitelist: each station not heard from this run asked whether it is
-    // on it, before who may use it is worked out (syncHosted); one that does not answer keeps what it said last (a
-    // station never heard of is left out) and is asked again later.
-    if (rosters !== null && [...this.shares().values()].some((x) => x.allowAuto === true)) {
-      const unheard = [...rosters.keys()].filter((peer) => !itself(peer) && !this.autoPeersChecked.has(peer));
-      await Promise.all(unheard.map((peer) => this.describeAuto(peer, rosters.get(peer)?.[0] ?? null).catch((e) => {
-        pending = true;
-        log.info("share", "a station did not say whether it is on the workspace's whitelist", { station: peer.slice(0, 8), error: (e as Error).message });
-      })));
-      // (stations no longer of this station's workspaces: what they said forgotten)
       for (const peer of Object.keys(state.autoPeers ?? {})) if (!rosters.has(peer)) delete state.autoPeers![peer];
-    }
-    /// Its answer; a refusal kept on what it was of (`hosted`: shown where it is shared, till it is taken).
-    const tell = async (peer: string, ws: string | null, request: Json, hosted?: Hosted): Promise<Json | Error> => {
-      try {
-        const answer = (await this.deps.ask(peer, ws, request)) ?? {};
-        if (hosted) miss(hosted, peer, answer.hidden === true ? "same-name" : null);
-        return answer;
-      } catch (e) {
-        pending = true;
-        // Said, as a copy that could not be had is: else nothing on the host says why a station never got a share.
-        log.info("share", "a station could not be told of a share", { id: request.id, peer, by: whoSaid(e), error: (e as Error).message });
-        // One that did not answer is asked again; what it was before stands meanwhile.
-        if (hosted && e instanceof Refused) miss(hosted, peer, /bad skill name/.test(e.message) ? "name" : "refused");
-        return e as Error;
+      for (const key of [...this.pendingPeers]) {
+        const station = key.slice(key.indexOf(":") + 1);
+        if (!rosters.has(station)) this.pendingPeers.delete(key);
       }
-    };
-
-    // What this station shares: its version raised when what it is changed, each station that may use it told
-    // (again, one that did not answer), in a workspace it is for, one that no longer may told so.
+    }
     const own = await this.syncHosted(state);
-    for (const [id, now] of own) {
-      if (this.unannounced.has(id) || now.hash === null || rosters === null) continue;
-      const hosted = state.hosted[id];
-      if (!hosted) continue;
-      const peers: Promise<void>[] = [];
-      for (const peer of rosters.keys()) {
-        // (a station retired into this one: its copies came here with it)
-        if (itself(peer)) continue;
-        const ws = this.reach(now, peer, rosters);
-        if (ws !== null && this.mayUse(now.allow, peer)) {
-          const version = hosted.version;
-          if (hosted.told[peer] === version) continue;
-          peers.push(
-            tell(peer, ws, { method: "share.changed", id, kind: now.kind, name: now.name, version, allow: now.allow, ...(now.allowAuto ? { allowAuto: true } : {}) }, hosted).then((r) => {
-              if (!(r instanceof Error)) hosted.told[peer] = version;
-            }),
-          );
-        } else {
-          miss(hosted, peer, null);
-          if (peer in hosted.told) {
-            peers.push(
-              tell(peer, null, { method: "share.changed", id, gone: true }).then((r) => {
-                if (!(r instanceof Error)) delete hosted.told[peer];
-              }),
-            );
-          }
-        }
+    if (rosters !== null) {
+      for (const hosted of Object.values(state.hosted)) {
+        for (const peer of Object.keys(hosted.told)) if (!rosters.has(peer)) delete hosted.told[peer];
+        for (const peer of Object.keys(hosted.missing ?? {})) if (!rosters.has(peer)) miss(hosted, peer, null);
       }
-      if (peers.length > 0) await Promise.all(peers);
-      // Stations in none of this station's workspaces now: forgotten.
-      for (const peer of Object.keys(hosted.told)) if (!rosters.has(peer)) delete hosted.told[peer];
-      for (const peer of Object.keys(hosted.missing ?? {})) if (!rosters.has(peer)) miss(hosted, peer, null);
     }
-    // No longer shared: each station told is told so, then it is forgotten.
-    // Shared now, after awaiting peer notifications, so a share turned on while peers were told is kept.
-    const currentOwn = this.shares();
+    const itself = (station: string) => this.deps.itself?.(station) === true;
     for (const [id, hosted] of Object.entries(state.hosted)) {
-      if (currentOwn.has(id)) continue;
-      const peers: Promise<void>[] = [];
+      if (own.has(id)) continue;
       for (const peer of Object.keys(hosted.told)) {
         if (itself(peer) || (rosters !== null && !rosters.has(peer))) delete hosted.told[peer];
-        else {
-          peers.push(
-            tell(peer, null, { method: "share.changed", id, gone: true }).then((r) => {
-              if (!(r instanceof Error)) delete hosted.told[peer];
-            }),
-          );
-        }
       }
-      if (peers.length > 0) await Promise.all(peers);
       if (!this.shares().has(id) && Object.keys(hosted.told).length === 0) {
         delete state.hosted[id];
         this.clearHostedSlotsForShare(id);
       }
     }
-    // Handed to another station: the stations told of it hear where it went.
     for (const [id, moved] of Object.entries(state.moved)) {
-      const left: string[] = [];
-      const peers: Promise<void>[] = [];
-      for (const peer of moved.tell) {
-        if (peer === moved.to || itself(peer) || (rosters !== null && !rosters.has(peer))) continue;
-        peers.push(
-          tell(peer, null, { method: "share.changed", id, host: moved.to }).then((r) => {
-            if (r instanceof Error) left.push(peer);
+      moved.tell = moved.tell.filter((peer) => peer !== moved.to && !itself(peer) && (rosters === null || rosters.has(peer)));
+      if (moved.tell.length === 0) delete state.moved[id];
+    }
+    if (rosters !== null) {
+      for (const [id, had] of Object.entries(state.borrowed)) {
+        if (!this.hostThere(had, rosters)) {
+          log.info("share", "the station a share was from left the workspace; its copy is taken away", { id, host: had.host });
+          delete state.borrowed[id];
+          await this.drop(id, had);
+        }
+      }
+    }
+    for (const host of [...this.unreachable.keys()]) {
+      if (itself(host) || (rosters !== null && !rosters.has(host))) this.unreachable.delete(host);
+    }
+    this.forgetTaken(state);
+    this.writeState(state);
+    await this.linkBorrowedSkills(state);
+    if (this.pendingPeers.size === 0) this.retryMs = RETRY_MS;
+    this.deps.changed();
+  }
+
+  private kickAllLanes() {
+    if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
+    const rosters = this.rosters();
+    const state = this.readState();
+    const itself = (station: string) => this.deps.itself?.(station) === true;
+    if (rosters !== null) {
+      const peers = new Set<string>(rosters.keys());
+      for (const hosted of Object.values(state.hosted)) for (const p of Object.keys(hosted.told)) peers.add(p);
+      for (const moved of Object.values(state.moved)) for (const p of moved.tell) peers.add(p);
+      for (const p of this.autoUntold) peers.add(p);
+      for (const peer of peers) {
+        if (!itself(peer) && rosters.has(peer)) this.kickOutboundPeer(peer);
+      }
+    }
+    const hosts = new Set<string>();
+    for (const [id, had] of Object.entries(state.borrowed)) {
+      if (itself(had.host)) continue;
+      if (rosters !== null && !this.hostThere(had, rosters)) continue;
+      if (!had.stale && !had.pending && !had.profileUpdate && !had.resetPending?.length && this.checked.has(id)) continue;
+      hosts.add(had.host);
+    }
+    for (const host of this.unreachable.keys()) {
+      if (!itself(host)) hosts.add(host);
+    }
+    for (const host of hosts) this.kickBorrowedHost(host);
+  }
+
+  private kickOutboundPeer(peer: string) {
+    if (this.closed) return;
+    const existing = this.peerLanes.get(peer);
+    if (existing) {
+      existing.again = true;
+      return;
+    }
+    const lane = { run: Promise.resolve(), again: false };
+    lane.run = Promise.resolve().then(async () => {
+      do {
+        lane.again = false;
+        try {
+          await this.runOutboundPeerOnce(peer);
+        } catch (e) {
+          log.warn("share", "telling a station of shares failed", { peer: peer.slice(0, 8), error: (e as Error).message });
+        }
+      } while (lane.again && !this.closed);
+    }).finally(() => {
+      if (this.peerLanes.get(peer) === lane) this.peerLanes.delete(peer);
+    });
+    this.peerLanes.set(peer, lane);
+  }
+
+  private kickBorrowedHost(host: string) {
+    if (this.closed) return;
+    const existing = this.hostLanes.get(host);
+    if (existing) {
+      existing.again = true;
+      return;
+    }
+    const lane = { run: Promise.resolve(), again: false };
+    lane.run = Promise.resolve().then(async () => {
+      do {
+        lane.again = false;
+        try {
+          await this.runBorrowedHostOnce(host);
+        } catch (e) {
+          log.warn("share", "bringing borrowed shares from a host in line failed", { host: host.slice(0, 8), error: (e as Error).message });
+        }
+      } while (lane.again && !this.closed);
+    }).finally(() => {
+      if (this.hostLanes.get(host) === lane) this.hostLanes.delete(host);
+    });
+    this.hostLanes.set(host, lane);
+  }
+
+  private notePendingKey(key: string, pending: boolean) {
+    if (pending) {
+      this.pendingPeers.add(key);
+      this.scheduleRetry();
+    } else {
+      this.pendingPeers.delete(key);
+      if (this.pendingPeers.size === 0) this.retryMs = RETRY_MS;
+    }
+  }
+
+  private async runOutboundPeerOnce(peer: string) {
+    if (this.localSyncing) await this.localSyncing;
+    if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
+    if (this.deps.itself?.(peer) === true) return;
+    let rosters = this.rosters();
+    if (rosters === null || !rosters.has(peer)) {
+      this.notePendingKey(`out:${peer}`, false);
+      return;
+    }
+    let pending = false;
+    if (this.autoUntold.has(peer)) {
+      const self = this.autoSelf();
+      if (self !== null) {
+        try {
+          await this.deps.ask(peer, null, { method: "share.autoChats", ...self });
+          this.autoUntold.delete(peer);
+        } catch (e) {
+          if (e instanceof Refused) this.autoUntold.delete(peer);
+          else pending = true;
+        }
+      }
+    }
+    if ([...this.shares().values()].some((x) => x.allowAuto === true) && !this.autoPeersChecked.has(peer)) {
+      try {
+        await this.describeAuto(peer, rosters.get(peer)?.[0] ?? null);
+        if (this.localSyncing) await this.localSyncing;
+      } catch (e) {
+        pending = true;
+        log.info("share", "a station did not say whether it is on the workspace's whitelist", { station: peer.slice(0, 8), error: (e as Error).message });
+      }
+    }
+    rosters = this.rosters();
+    if (rosters === null || !rosters.has(peer)) {
+      this.notePendingKey(`out:${peer}`, false);
+      return;
+    }
+    const state = this.readState();
+    const own = this.shares();
+    let dirty = false;
+    const tell = async (ws: string | null, request: Json, hosted?: Hosted): Promise<Json | Error> => {
+      try {
+        const answer = (await this.deps.ask(peer, ws, request)) ?? {};
+        if (hosted) {
+          miss(hosted, peer, answer.hidden === true ? "same-name" : null);
+          dirty = true;
+        }
+        return answer;
+      } catch (e) {
+        pending = true;
+        log.info("share", "a station could not be told of a share", { id: request.id, peer, by: whoSaid(e), error: (e as Error).message });
+        if (hosted && e instanceof Refused) {
+          miss(hosted, peer, /bad skill name/.test(e.message) ? "name" : "refused");
+          dirty = true;
+        }
+        return e as Error;
+      }
+    };
+    const tasks: Promise<void>[] = [];
+    for (const [id, now] of own) {
+      if (this.unannounced.has(id)) continue;
+      const hosted = state.hosted[id];
+      if (!hosted || hosted.unread !== undefined) continue;
+      const ws = this.reach(now, peer, rosters);
+      if (ws !== null && this.mayUse(now.allow, peer)) {
+        const version = hosted.version;
+        if (hosted.told[peer] === version) continue;
+        tasks.push(
+          tell(ws, { method: "share.changed", id, kind: now.kind, name: now.name, version, allow: now.allow, ...(now.allowAuto ? { allowAuto: true } : {}) }, hosted).then((r) => {
+            if (!(r instanceof Error)) {
+              hosted.told[peer] = version;
+              dirty = true;
+            }
           }),
         );
+      } else {
+        if (hosted.missing && peer in hosted.missing) {
+          miss(hosted, peer, null);
+          dirty = true;
+        }
+        if (peer in hosted.told) {
+          tasks.push(
+            tell(null, { method: "share.changed", id, gone: true }).then((r) => {
+              if (!(r instanceof Error)) {
+                delete hosted.told[peer];
+                dirty = true;
+              }
+            }),
+          );
+        }
       }
-      if (peers.length > 0) await Promise.all(peers);
-      if (left.length === 0) delete state.moved[id];
-      else moved.tell = left;
     }
+    for (const [id, hosted] of Object.entries(state.hosted)) {
+      if (own.has(id) || !(peer in hosted.told)) continue;
+      tasks.push(
+        tell(null, { method: "share.changed", id, gone: true }).then((r) => {
+          if (!(r instanceof Error)) {
+            delete hosted.told[peer];
+            if (!this.shares().has(id) && Object.keys(hosted.told).length === 0) {
+              delete state.hosted[id];
+              this.clearHostedSlotsForShare(id);
+            }
+            dirty = true;
+          }
+        }),
+      );
+    }
+    for (const [id, moved] of Object.entries(state.moved)) {
+      if (peer === moved.to || !moved.tell.includes(peer)) continue;
+      tasks.push(
+        tell(null, { method: "share.changed", id, host: moved.to }).then((r) => {
+          if (!(r instanceof Error)) {
+            moved.tell = moved.tell.filter((p) => p !== peer);
+            if (moved.tell.length === 0) delete state.moved[id];
+            dirty = true;
+          }
+        }),
+      );
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+    if (dirty) {
+      this.writeState(state);
+      this.deps.changed();
+    }
+    this.notePendingKey(`out:${peer}`, pending);
+  }
 
-    // What this station uses of others': fetched when its host said it changed, asked once a run, and taken away when
-    // its host is gone from the workspace it was had in (any of this station's, for a profile).
+  private async runBorrowedHostOnce(host: string) {
+    if (this.localSyncing) await this.localSyncing;
+    if (this.closed || this.me() === null || this.deps.cloud.removed()) return;
+    if (this.deps.itself?.(host) === true) {
+      this.unreachable.delete(host);
+      this.notePendingKey(`in:${host}`, false);
+      return;
+    }
+    const rosters = this.rosters();
+    const state = this.readState();
+    const wasUnreachable = this.unreachable.has(host);
+    let pending = false;
+    let hostTransportFailed = false;
+    let skillFetched = false;
+    let dirty = false;
+
     for (const [id, had] of Object.entries(state.borrowed)) {
+      if (had.host !== host) continue;
       if (rosters !== null && !this.hostThere(had, rosters)) {
         log.info("share", "the station a share was from left the workspace; its copy is taken away", { id, host: had.host });
         delete state.borrowed[id];
         await this.drop(id, had);
+        dirty = true;
         continue;
       }
       if (!had.stale && !had.pending && !had.profileUpdate && !had.resetPending?.length && this.checked.has(id)) continue;
-      // (its host retired into this station: nobody to ask, it comes here as its accounts do, `share.take`)
-      if (itself(had.host)) continue;
       try {
         for (const key of [...(had.resetPending ?? [])]) {
           try {
             await this.deps.ask(had.host, this.askIn(had), { method: "share.quotaReset", id, key });
-            had.resetPending = had.resetPending?.filter((pending) => pending !== key);
+            had.resetPending = had.resetPending?.filter((p) => p !== key);
             this.writeState(state);
           } catch (e) {
-            // An older host may not know this request yet. Retry it, without holding up other profile updates.
             pending = true;
             log.info("share", "an allowance reset could not be sent to its host", { id, host: had.host, by: whoSaid(e), error: (e as Error).message });
             break;
           }
         }
-        if (had.pending && had.kind === "skill") await this.sendSkillEdit(id, had);
+        if (had.pending && had.kind === "skill") {
+          await this.sendSkillEdit(id, had);
+          dirty = true;
+        }
         if (!had.stale && !had.profileUpdate) {
           const now = await this.deps.ask(had.host, this.askIn(had), { method: "share.version", id, ...(had.kind === "skill" ? { hidden: !(await this.skillLinked(id, had)) } : {}) });
           this.unreachable.delete(had.host);
@@ -1056,6 +1257,9 @@ export class Sharing {
           if (typeof now?.moved === "string") {
             had.host = now.moved;
             had.stale = true;
+            this.writeState(state);
+            this.kickBorrowedHost(now.moved);
+            continue;
           } else if (now?.version === had.version) {
             if (had.kind === "profile") this.ensureHostSlotsSynced(had.host);
             this.checked.add(id);
@@ -1083,6 +1287,7 @@ export class Sharing {
             had.quotaRevision = revision;
           } else {
             await this.placeSkill(id, had, got);
+            skillFetched = true;
             if (state.borrowed[id] !== had) continue;
           }
           had.version = Number(got?.version ?? 0);
@@ -1091,6 +1296,7 @@ export class Sharing {
           else delete had.allowAuto;
           had.stale = false;
           this.writeState(state);
+          dirty = true;
         }
         if (firstProfile) {
           const profile = this.profiles().find((p) => p.share?.id === id && p.share?.borrowed === true);
@@ -1101,52 +1307,44 @@ export class Sharing {
           if (profile) await this.deps.profileChanged?.(String(profile.id), had.profileUpdate.reset);
           delete had.profileUpdate;
           this.writeState(state);
+          dirty = true;
         }
         this.checked.add(id);
       } catch (e) {
-        // Its host says who may use it leaves this station out (notOurs) and the word of it never got here: a host told
-        // nothing of a station the cloud's list left out a while, nor of one that did not answer when it was left out
-        // and was then gone from that list. Taken away as that word would have taken it; any other refusal (the
-        // host's list of stations not known, or leaving this one out) is taken as the host not answering.
         if (notOurs(e)) {
           log.info("share", "its host says a share is not this station's; its copy is taken away", { id, host: had.host });
           this.unreachable.delete(had.host);
           delete state.borrowed[id];
           await this.drop(id, had);
           this.writeState(state);
+          dirty = true;
           continue;
         }
         pending = true;
+        if (!(e instanceof Refused)) hostTransportFailed = true;
         this.unreachable.set(had.host, this.time.now());
         log.info("share", "a share could not be had from its host", { id, host: had.host, by: whoSaid(e), error: (e as Error).message });
       }
     }
-    // Hosts of borrowed subscriptions that did not answer: asked whether they do now.
-    for (const host of [...this.unreachable.keys()]) {
-      if (itself(host)) {
-        this.unreachable.delete(host);
-        continue;
-      }
+
+    if (this.unreachable.has(host) && !hostTransportFailed) {
       const borrowed = this.profiles().find((p) => this.borrowedSubscription(p) && p.share.host === host);
       if (!borrowed) {
         this.unreachable.delete(host);
-        continue;
-      }
-      try {
-        await this.deps.ask(host, null, { method: "share.status", id: borrowed.share.id });
-        this.unreachable.delete(host);
-      } catch {
-        pending = true;
+      } else {
+        try {
+          await this.deps.ask(host, null, { method: "share.status", id: borrowed.share.id });
+          this.unreachable.delete(host);
+        } catch {
+          pending = true;
+        }
       }
     }
-    if ([...silent].some((h) => !this.unreachable.has(h))) this.deps.recheck?.();
-    this.forgetTaken(state);
-    this.writeState(state);
-    await this.linkBorrowedSkills(state);
-    // What did not get through is tried again, less often the longer it does not.
-    if (!pending) this.retryMs = RETRY_MS;
-    else this.scheduleRetry();
-    this.deps.changed();
+    if (wasUnreachable && !this.unreachable.has(host)) this.deps.recheck?.(host);
+    if (dirty) this.writeState(state);
+    if (skillFetched) await this.linkBorrowedSkills(state);
+    if (dirty || skillFetched || (wasUnreachable && !this.unreachable.has(host))) this.deps.changed();
+    this.notePendingKey(`in:${host}`, pending);
   }
 
   private scheduleRetry(): void {
@@ -1272,7 +1470,7 @@ export class Sharing {
             // Where links are refused, a junction will do: its target is the copy's own directory, which stays where it is.
             await link(target, at, { junction: true });
             // Its host hears it is shown here (it may have been told otherwise).
-            if (this.checked.delete(id)) this.again = true;
+            if (this.checked.delete(id)) this.kickBorrowedHost(had.host);
           } else if (there === "other" || there.link !== target) continue;
         } catch (e) {
           // This copy's alone: the others are linked all the same.
@@ -1467,7 +1665,10 @@ export class Sharing {
         this.lastToldSlots.set(`${id}\0${peer}`, `${otherActive}:${hostCap ?? ""}`);
         return { version: at, profile: portable(now.profile), email, allow: now.allow, ...(now.allowAuto ? { allowAuto: true } : {}), workspaces: this.sharedIn(now.profile), quotaRevision: state.hosted[id]?.quotaRevision ?? 0, otherActive, hostCap, slotEpoch: this.slotEpoch };
       }
-      if (method === "share.slotClaim") return this.handleSlotClaim(peer, id, p, request);
+      if (method === "share.slotClaim") {
+        if (p.enabled === false) throw new Error(HOST_DISABLED);
+        return this.handleSlotClaim(peer, id, p, request);
+      }
       if (method === "share.copilotLease") {
         if (p.runtime !== "copilot" || p.access?.kind !== "subscription" || p.share?.borrowed || p.enabled === false || this.moving.has(id)) throw new Error("Copilot subscription unavailable");
         const login = await copilotToken({ ...p, home: this.home(p) });
@@ -1478,6 +1679,7 @@ export class Sharing {
         return lease;
       }
       if (method === "share.lend") {
+        if (p.enabled === false) throw new Error(HOST_DISABLED);
         if (this.moving.has(id)) throw new Error("the login is being moved to another station");
         return this.lend(p, typeof request.rejected === "string" ? request.rejected : undefined);
       }
@@ -1580,7 +1782,7 @@ export class Sharing {
       return s !== undefined ? ((await this.services.get(s)?.identity(home)) ?? null) : null;
     }
     // (read again only once its file changed: accounts/index.ts emailKept)
-    if (p.runtime === "grok" || p.runtime === "cursor" || p.runtime === "devin" || p.runtime === "agy") return accountEmailSoon(p.runtime, home);
+    if (p.runtime === "grok" || p.runtime === "cursor" || p.runtime === "devin" || p.runtime === "agy" || p.runtime === "kiro") return accountEmailSoon(p.runtime, home);
     if (p.runtime === "codex") {
       try {
         const auth = JSON.parse(await readFile(join(home, "auth.json"), "utf8"));
@@ -1654,7 +1856,9 @@ export class Sharing {
     let auth = JSON.parse(await readFile(file, "utf8"));
     let expiresAt = jwtExpiry(auth?.tokens?.access_token) ?? 0;
     let over: Error | null = null;
-    if (expiresAt - this.time.now() < CODEX_LEND_MS) {
+    const startedAt = this.time.now();
+    let bounded = false;
+    if (expiresAt - startedAt < CODEX_LEND_MS) {
       // By the Codex running on it, asked to (else it would only when its own token runs out, the station's borrowers
       // refused till then), or here where none runs.
       const renewed = this.renewOnce(p, "Codex", expiresAt, async () => {
@@ -1663,14 +1867,18 @@ export class Sharing {
       // One that still lasts CODEX_MIN_MS waits for its renewal LEND_BOUND_MS at most, then is lent as it is, the renewal
       // going on behind: the station that asked waits 30 s for the answer (mesh/peer.ts ANSWER_MS), as long as the
       // renewal's call may take (Claude's lend, 2026-11-14). One with less waits for it.
-      over = expiresAt - this.time.now() >= CODEX_MIN_MS ? await this.withinBound(p, "Codex", expiresAt, renewed) : await renewed;
+      bounded = expiresAt - startedAt >= CODEX_MIN_MS;
+      over = bounded ? await this.withinBound(p, "Codex", expiresAt, renewed) : await renewed;
       // Read again either way: Codex may have renewed it and then failed a step after (it answers with that error).
       auth = JSON.parse(await readFile(file, "utf8"));
       expiresAt = jwtExpiry(auth?.tokens?.access_token) ?? 0;
     }
+    const now = this.time.now();
     // (its renewal refused for good: the login here is over, LOGIN_OVER; failed for now: refused as before)
-    if (expiresAt - this.time.now() < CODEX_MIN_MS && over !== null) throw over;
-    if (expiresAt - this.time.now() < CODEX_MIN_MS) throw new Error("the Codex login here runs out soon and cannot be renewed now");
+    if (expiresAt - now < CODEX_MIN_MS && over !== null) throw over;
+    // A token that cleared CODEX_MIN_MS before waiting in `withinBound` stays lendable after LEND_BOUND_MS elapses.
+    const refNow = bounded ? startedAt : now;
+    if (expiresAt - refNow < CODEX_MIN_MS || expiresAt <= now) throw new Error("the Codex login here runs out soon and cannot be renewed now");
     const tokens = auth.tokens ?? {};
     return { runtime: "codex", tokens: { id_token: tokens.id_token, access_token: tokens.access_token, account_id: tokens.account_id }, expiresAt };
   }
@@ -1683,17 +1891,23 @@ export class Sharing {
     let text = await readFile(file, "utf8");
     let expiresAt = agyExpiryIn(text);
     let over: Error | null = null;
-    if (expiresAt - this.time.now() < AGY_LEND_MS) {
+    const startedAt = this.time.now();
+    let bounded = false;
+    if (expiresAt - startedAt < AGY_LEND_MS) {
       const renewed = this.renewOnce(p, "Antigravity CLI", expiresAt, () => {
         if (!this.deps.agyRenew) throw new Error("this station renews no Antigravity CLI sign-in");
         return this.deps.agyRenew(this.home(p));
       });
-      over = expiresAt - this.time.now() >= AGY_MIN_MS ? await this.withinBound(p, "Antigravity CLI", expiresAt, renewed) : await renewed;
+      bounded = expiresAt - startedAt >= AGY_MIN_MS;
+      over = bounded ? await this.withinBound(p, "Antigravity CLI", expiresAt, renewed) : await renewed;
       text = await readFile(file, "utf8");
       expiresAt = agyExpiryIn(text);
     }
-    if (expiresAt - this.time.now() < AGY_MIN_MS && over !== null) throw over;
-    if (expiresAt - this.time.now() < AGY_MIN_MS) throw new Error("the Antigravity CLI sign-in here runs out soon and cannot be renewed now");
+    const now = this.time.now();
+    if (expiresAt - now < AGY_MIN_MS && over !== null) throw over;
+    // A token that cleared AGY_MIN_MS before waiting in `withinBound` stays lendable after LEND_BOUND_MS elapses.
+    const refNow = bounded ? startedAt : now;
+    if (expiresAt - refNow < AGY_MIN_MS || expiresAt <= now) throw new Error("the Antigravity CLI sign-in here runs out soon and cannot be renewed now");
     const had = JSON.parse(text);
     const { refresh_token: _, ...token } = had.token ?? {};
     // `stored`: the rest of its file (a company's project, region and tier) for the borrower's (agents/agy.ts
@@ -1748,15 +1962,16 @@ export class Sharing {
   /// Codex's own renewal of its ChatGPT login, done here while no Codex runs on it (it would hold the old refresh token).
   private async renewCodex(file: string, auth: Json): Promise<Json> {
     const refresh = auth?.tokens?.refresh_token;
-    if (typeof refresh !== "string" || refresh === "") throw new RenewRefused(null, "no refresh token");
+    if (typeof refresh !== "string" || refresh === "") throw new RenewRefused(null, code("station.quota.codexLogin"), undefined, "no refresh token");
     const response = await profileFetch(this.deps.codexTokenUrl ?? CODEX_TOKEN_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ client_id: CODEX_CLIENT_ID, grant_type: "refresh_token", refresh_token: refresh, scope: "openid profile email" }),
       signal: AbortSignal.timeout(30_000),
     });
-    // (refused: the login is over; any other answer is the provider's trouble, for now)
-    if (response.status === 400 || response.status === 401 || response.status === 403) throw new RenewRefused(response.status, `the token endpoint answered ${response.status}`);
+    // (refused: the login is over; any other answer is the provider's trouble, for now. Its words as before codes: a
+    // client of codes says the code's)
+    if (response.status === 400 || response.status === 401 || response.status === 403) throw new RenewRefused(response.status, code("station.quota.codexLogin"), undefined, `the token endpoint answered ${response.status}`);
     if (!response.ok) throw new Error(`the token endpoint answered ${response.status}`);
     const got = await response.json();
     const next = structuredClone(auth);
@@ -2141,22 +2356,72 @@ export class Sharing {
     this.ensureSlotRenewTimer();
   }
 
+  /// A borrower's request to `host` was answered. One that had not answered is checked again at once for what is
+  /// borrowed from it: accounts marked unavailable meanwhile (`borrowUnavailable`) would otherwise stay out of the pool
+  /// until the next retry, and sessions fall over to accounts paid by use.
+  private reachable(host: string) {
+    this.heardAt.set(host, this.time.now());
+    if (!this.unreachable.delete(host)) return;
+    this.deps.recheck?.(host);
+    this.deps.changed();
+  }
+
+  /// Whether a borrowed profile's host station failed to answer a recent share request and is retrying.
+  isHostUnreachable(profile: Json): boolean {
+    return this.unreachable.has(this.hostOf(profile));
+  }
+
   /// Atomically claims a concurrency slot on `profile`'s host station before starting a turn on a borrowed profile.
   async claimBorrowedSlot(profile: Json, session: string, force = false): Promise<SlotClaimResult> {
     const host = this.hostOf(profile);
     const shareId = String(profile.share.id);
     if (this.slotUnsupportedHosts.has(host)) return { ok: true, fallback: true };
+    if (this.unreachable.has(host)) {
+      this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
+      return { ok: true, fallback: true };
+    }
+    const sentAt = this.time.now();
+    const asked = this.deps.ask(host, null, { method: "share.slotClaim", id: shareId, session, ...(force ? { force: true } : {}) });
+    let stop = () => {};
+    const slow = new Promise<"slow">((resolve) => {
+      stop = this.time.after(SLOT_CLAIM_WAIT_MS, () => resolve("slow")); // timer: a deadline for the host's answer
+    });
+    const first = await Promise.race([asked.then(() => "answered" as const, () => "answered" as const), slow]);
+    stop();
+    if (first === "slow") {
+      // Start now under the local cap; the late answer or failure is still taken as it comes.
+      log.info("share", "host slow to answer concurrency slot claim; starting under the local cap", { profile: profile.id });
+      this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
+      void this.claimAnswered(asked, profile, host, shareId, session, sentAt).catch(() => {});
+      return { ok: true, fallback: true };
+    }
+    return this.claimAnswered(asked, profile, host, shareId, session);
+  }
+
+  /// Takes the host's answer to `share.slotClaim`. A `late` one comes after the turn began under the local cap: the
+  /// slot is kept only while that turn still holds it, else given back, so a turn ended meanwhile leaves no lease.
+  private async claimAnswered(asked: Promise<Json>, profile: Json, host: string, shareId: string, session: string, lateFrom: number | null = null): Promise<SlotClaimResult> {
+    const late = lateFrom !== null;
+    const hold = () => {
+      const held = this.borrowedHeldSlots.get(session);
+      if (late && (held?.host !== host || held?.shareId !== shareId)) {
+        void this.deps.ask(host, null, { method: "share.slotRelease", id: shareId, session }).catch(() => {});
+        return;
+      }
+      this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
+    };
     try {
-      const got = await this.deps.ask(host, null, { method: "share.slotClaim", id: shareId, session, ...(force ? { force: true } : {}) });
+      const got = await asked;
+      this.reachable(host);
       this.applyBorrowedSlotSnapshot(shareId, got?.otherActive, got?.cap);
       if (typeof got?.slotEpoch === "string") this.noteHostSlotEpoch(host, got.slotEpoch);
       if (got?.ok === false && got?.capped === true) {
         return { ok: false, capped: true, active: Number(got.active ?? 0), cap: Number(got.cap ?? 0), protection: got.protection === true };
       }
-      this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
+      hold();
       return { ok: true };
     } catch (e) {
-      if (notOurs(e)) {
+      if (notOurs(e) || hostDisabled(e)) {
         this.askAgain(shareId);
         throw e;
       }
@@ -2164,8 +2429,13 @@ export class Sharing {
         this.slotUnsupportedHosts.add(host);
         return { ok: true, fallback: true };
       }
+      // A late claim failing after the host answered something newer (it came back meanwhile) says nothing of it now.
+      if (late && (this.heardAt.get(host) ?? -Infinity) > lateFrom) return { ok: true, fallback: true };
+      this.unreachable.set(host, this.time.now());
+      this.scheduleRetry();
+      this.deps.changed();
       log.warn("share", "host did not answer concurrency slot claim; falling back to local cap", { profile: profile.id, error: (e as Error).message });
-      this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
+      if (!late) this.setBorrowedHeldSlot(session, { host, shareId, profileId: String(profile.id) });
       return { ok: true, fallback: true };
     }
   }
@@ -2261,16 +2531,16 @@ export class Sharing {
     if (!before || before.token === rejected || before.expiresAt - this.time.now() < KEEP_LENT_MS) await this.rosterSaid();
     try {
       const got = await this.deps.ask(host, null, { method: "share.lend", id: profile.share.id, ...(rejected !== undefined ? { rejected } : {}) });
-      this.unreachable.delete(host);
+      this.reachable(host);
       if (typeof got?.token !== "string") throw new Error("the host lent no token");
       const token = { token: got.token, expiresAt: Number(got.expiresAt ?? 0) };
       this.lentClaude.set(profile.id, token);
       return token;
     } catch (e) {
       if (loginOver(e)) throw this.overThere(profile, e, () => this.lentClaude.delete(profile.id));
-      // Left out by who may use it (notOurs): nothing lent before is used, and the copy is asked of again, which takes
-      // it away. Any other refusal is the host not answering, as before.
-      const ours = !notOurs(e);
+      // Left out by who may use it (notOurs) or disabled on its host (hostDisabled): nothing lent before is used, and
+      // the copy is asked of again. Any other refusal is the host not answering, as before.
+      const ours = !notOurs(e) && !hostDisabled(e);
       if (ours) {
         this.unreachable.set(host, this.time.now());
         this.scheduleRetry();
@@ -2285,7 +2555,7 @@ export class Sharing {
         return kept;
       }
       log.warn("share", "the host did not lend it", { profile: profile.id, error: (e as Error).message });
-      throw new Said(tr(stationLang(), "station.share.notLent"));
+      throw this.notLent(profile);
     }
   }
 
@@ -2298,23 +2568,27 @@ export class Sharing {
     let got: Json;
     try {
       got = await this.deps.ask(host, null, { method: "share.lend", id: profile.share.id });
-      this.unreachable.delete(host);
+      this.reachable(host);
     } catch (e) {
       if (loginOver(e)) throw this.overThere(profile, e);
-      // Left out by who may use it (notOurs): as lendClaude.
-      const ours = !notOurs(e);
+      // Left out by who may use it (notOurs) or disabled on its host (hostDisabled): nothing lent before is reused,
+      // and the on-disk login is removed so a later transient failure cannot fall back to it.
+      const ours = !notOurs(e) && !hostDisabled(e);
       if (ours) {
         this.unreachable.set(host, this.time.now());
         this.scheduleRetry();
-      } else this.askAgain(profile.share.id);
+      } else {
+        await rm(join(home, "auth.json"), { force: true }).catch(() => {});
+        this.askAgain(profile.share.id);
+      }
       this.deps.changed();
-      const kept = await keptCodexExpiry(join(home, "auth.json"));
+      const kept = ours ? await keptCodexExpiry(join(home, "auth.json")) : 0;
       if (ours && !rejected && kept - this.time.now() >= KEEP_LENT_MS) {
         log.warn("share", "the host did not lend a new login; the one lent before is used", { profile: profile.id, error: (e as Error).message });
         return kept;
       }
       log.warn("share", "the host did not lend it", { profile: profile.id, error: (e as Error).message });
-      throw new Said(tr(stationLang(), "station.share.notLent"));
+      throw this.notLent(profile);
     }
     const auth = {
       auth_mode: "chatgpt",
@@ -2337,15 +2611,18 @@ export class Sharing {
     let got: Json;
     try {
       got = await this.deps.ask(host, null, { method: "share.lend", id: profile.share.id });
-      this.unreachable.delete(host);
+      this.reachable(host);
     } catch (e) {
       if (loginOver(e)) throw this.overThere(profile, e);
-      // Left out by who may use it (notOurs): as lendClaude.
-      const ours = !notOurs(e);
+      // Left out by who may use it (notOurs) or disabled on its host (hostDisabled): as lendCodex.
+      const ours = !notOurs(e) && !hostDisabled(e);
       if (ours) {
         this.unreachable.set(host, this.time.now());
         this.scheduleRetry();
-      } else this.askAgain(profile.share.id);
+      } else {
+        await rm(file, { force: true }).catch(() => {});
+        this.askAgain(profile.share.id);
+      }
       this.deps.changed();
       const until = ours ? await kept() : 0;
       if (ours && !rejected && until - this.time.now() >= KEEP_AGY_MS) {
@@ -2353,9 +2630,9 @@ export class Sharing {
         return until;
       }
       log.warn("share", "the host did not lend it", { profile: profile.id, error: (e as Error).message });
-      throw new Said(tr(stationLang(), "station.share.notLent"));
+      throw this.notLent(profile);
     }
-    if (got?.runtime !== "agy" || typeof got?.token?.access_token !== "string") throw new Said(tr(stationLang(), "station.share.notLent"));
+    if (got?.runtime !== "agy" || typeof got?.token?.access_token !== "string") throw this.notLent(profile);
     await writePrivateSoon(file, agyLentFile(got));
     if (typeof got.email === "string" && got.email !== "") await writePrivateSoon(agyAccountFile(this.home(profile)), `${JSON.stringify({ email: got.email })}\n`);
     return Number(got.expiresAt ?? 0);
@@ -2365,18 +2642,26 @@ export class Sharing {
   /// lent before is of that login and not used (`forget`); its check here says to sign in again, and a session that could
   /// not start on it goes on on another (ProfileLoginOver).
   private overThere(profile: Json, e: unknown, forget?: () => void): Error {
-    this.unreachable.delete(this.hostOf(profile));
+    this.reachable(this.hostOf(profile));
     forget?.();
     this.deps.loginExpired?.(profile.id);
     this.deps.changed();
     log.warn("share", "the host's login of a borrowed profile is over", { profile: profile.id, error: (e as Error).message });
-    return new ProfileLoginOver(profile.id, tr(stationLang(), "station.quota.signInExpired"));
+    return new ProfileLoginOver(profile.id);
+  }
+
+  /// A borrowed profile's host did not lend a sign-in (and no usable cached one remains): mark it unavailable now so
+  /// a session that could not start on it goes on on another profile without revoking the login.
+  private notLent(profile: Json): Error {
+    const id = String(profile.id);
+    this.deps.borrowUnavailable?.(id);
+    return new ShareNotLent(id);
   }
 
   /// A borrowed profile's check and allowance, as its host has them; `recheck`: its login asked of its provider again
   /// there first (a host from before asks nothing again: its answer is what it had). `restricted`: the provider
   /// restriction error hit by this borrower, so an upgraded host blocks the account for every borrower at once (FB-68).
-  async status(profile: Json, recheck = false, restricted?: string): Promise<{ check: Json; quota: Json }> {
+  async status(profile: Json, recheck = false, restricted?: string): Promise<{ check: Json; quota: Json; quotaUnanswered?: boolean }> {
     const host = this.hostOf(profile);
     await this.rosterSaid();
     try {
@@ -2386,8 +2671,8 @@ export class Sharing {
         ...(recheck ? { recheck: true } : {}),
         ...(typeof restricted === "string" && restricted !== "" ? { restricted } : {}),
       });
-      this.unreachable.delete(host);
-      return { check: got?.check ?? null, quota: got?.quota ?? null };
+      this.reachable(host);
+      return { check: got?.check ?? null, quota: got?.quota ?? null, ...(got?.quotaUnanswered === true ? { quotaUnanswered: true } : {}) };
     } catch (e) {
       this.unreachable.set(host, this.time.now());
       this.scheduleRetry();
@@ -2447,7 +2732,7 @@ export class Sharing {
     } else {
       let hosted = state.hosted[id];
       if (!hosted) {
-        await this.reconcile();
+        await this.syncHosted(state);
         hosted = state.hosted[id];
       }
       if (!hosted || hosted.resetKeys?.includes(key)) return;
@@ -2504,10 +2789,11 @@ export class Sharing {
   }
 
   /// Who may use profile `p` once a person chose among stations `among` (shareProfile): those of them `allow` names
-  /// (null: all of them), and every other station as it was. Every station it reaches allowed so (those of the workspaces
-  /// it is shared in, as the cloud said last) is every station again (null: those to come too), as all of them ticked in
-  /// a station's one workspace says; one left out where there were none makes the others it reaches a list, which needs
-  /// them said (refused till they are).
+  /// (null: all of them, including future stations), and every other station as it was. Every station it reaches
+  /// allowed so (those of the workspaces it is shared in, as the cloud said last) becomes every station again (null:
+  /// those to come too) only when `allow` is null; an explicit station list keeps a fixed list even if it names every
+  /// current station, so stations added later are not added automatically. Narrowing or pinning an explicit list where
+  /// every station was allowed before needs the reachable stations said (refused till they are).
   private allowAmong(p: Json, allow: string[] | null, among: string[]): string[] | null {
     const me = this.me();
     const shown = new Set(among);
@@ -2516,12 +2802,12 @@ export class Sharing {
     const before: string[] | null = isObject(p.share) && p.share.allowAuto === true ? this.autoAllow(p.share.allow) : isObject(p.share) && Array.isArray(p.share.allow) ? p.share.allow : null;
     const rosters = this.rosters();
     const reached = rosters === null ? null : [...rosters.keys()].filter((peer) => this.reach({ kind: "profile", profile: p }, peer, rosters) !== null);
-    if (before === null && among.every((s) => s === me || yes.has(s))) return null;
-    if (before === null && reached === null) throw new Said(tr(stationLang(), "station.share.stationsUnknown"));
+    if (before === null && allow === null) return null;
+    if (before === null && reached === null) throw new Said(code("station.share.stationsUnknown"));
     const next = new Set((before ?? reached!).filter((s) => !shown.has(s)));
     if (me !== null) next.add(me);
     for (const s of among) if (yes.has(s)) next.add(s);
-    if (reached !== null && reached.every((s) => next.has(s))) return null;
+    if (allow === null && reached !== null && reached.every((s) => next.has(s))) return null;
     return [...next];
   }
 
@@ -2560,12 +2846,12 @@ export class Sharing {
   async moveProfile(profileId: string, to: string, lang = stationLang(), shareFirst?: (share: string) => Promise<void>): Promise<{ id: string; share?: string }> {
     const t = (key: string, args?: Record<string, unknown>) => tr(lang, key, args);
     const p = this.profiles().find((x) => x.id === profileId);
-    if (!p) throw new Said(t("station.share.moveUnknown"));
-    if (p.machine === true) throw new Said(t("station.share.moveMachine"));
-    if (isObject(p.share) && p.share.borrowed === true) throw new Said(t("station.share.moveBorrowed"));
+    if (!p) throw new Said(code("station.share.moveUnknown"), lang);
+    if (p.machine === true) throw new Said(code("station.share.moveMachine"), lang);
+    if (isObject(p.share) && p.share.borrowed === true) throw new Said(code("station.share.moveBorrowed"), lang);
     if (to === this.me()) return { id: profileId };
     const ws = this.reach({ kind: "profile", profile: p }, to);
-    if (ws === null) throw new Said(t("station.share.moveWhere"));
+    if (ws === null) throw new Said(code("station.share.moveWhere"), lang);
     const credentials: Record<string, string> = {};
     const home = this.home(p);
     for (const name of signInFiles(p, this.services)) {
@@ -2580,7 +2866,7 @@ export class Sharing {
     const sharing = !isObject(p.share) && shareFirst !== undefined && shareRefusal(p, this.services) === null && me !== null;
     if (!isObject(p.share) && !sharing) return this.moveOwn(p, to, ws, credentials, t, lang);
     const id = sharing ? newId() : (p.share.id as string);
-    if (this.moving.has(id)) throw new Said(t("station.share.moving"));
+    if (this.moving.has(id)) throw new Said(code("station.share.moving"), lang);
     // (one that follows the whitelist: the stations it makes now, said to the station it goes to with what it follows,
     // and to one from before as the list it is)
     const auto = !sharing && p.share.allowAuto === true;
@@ -2762,12 +3048,12 @@ export class Sharing {
   /// A profile not shared moved to `to`: the other station takes it as its own, then it is gone from here.
   private async moveOwn(p: Json, to: string, ws: string, credentials: Record<string, string>, t: (key: string, args?: Record<string, unknown>) => string, lang: Lang): Promise<{ id: string }> {
     const key = `own:${p.id}`;
-    if (this.moving.has(key)) throw new Said(t("station.share.moving"));
+    if (this.moving.has(key)) throw new Said(code("station.share.moving"), lang);
     this.moving.add(key);
     let there: string;
     try {
       const answer = await this.deps.ask(to, ws, { method: "share.take", own: true, profileId: p.id, profile: { ...portable(p, true), access: p.access }, served: this.sharedIn(p), lang, email: await this.emailOf(p), credentials });
-      if (answer?.taken !== true || typeof answer.id !== "string") throw new Said(t("station.share.moveNotTaken"));
+      if (answer?.taken !== true || typeof answer.id !== "string") throw new Said(code("station.share.moveNotTaken"), lang);
       there = answer.id;
       // (the other has it now: the login here goes, so that one station alone renews it)
       const home = this.home(p);
@@ -2793,18 +3079,12 @@ export class Sharing {
     return id;
   }
 
-  /// The joined workspaces of this station's a profile handed over is withheld from: those of them it did not serve on
+  /// The workspaces of this station's a profile handed over is withheld from: those of them it did not serve on
   /// the station it came from (`served`, as `sharedIn` says them there), so that it serves here no workspace it did not
-  /// serve there. Refused, in words, where it did not serve this station's home workspace (which no profile is withheld
-  /// from). Null where the other station did not say (one from before): as before.
-  private withheldFor(served: unknown, lang: unknown): string[] | null {
+  /// serve there (including this station's home workspace). Null where the other station did not say (one from before): as before.
+  private withheldFor(served: unknown, _lang: unknown): string[] | null {
     if (!Array.isArray(served)) return null;
-    const home = this.deps.cloud.home();
-    if (home !== null && !served.includes(home)) {
-      const l: Lang = lang === "zh" || lang === "en" ? lang : stationLang();
-      throw new Refused(tr(l, "station.share.moveHome", { workspaces: served.join(", ") }));
-    }
-    return this.deps.cloud.fullMemberships().map((m) => m.workspace).filter((w) => w !== home && !served.includes(w));
+    return this.deps.cloud.fullMemberships().map((m) => m.workspace).filter((w) => !served.includes(w));
   }
 
   /// The login files handed over with a profile, written in its home here (only those its runtime signs in with).
@@ -2945,7 +3225,8 @@ export class Sharing {
       // The allowance is the host's, naming the stations of each of its workspaces: only this one's and the viewer's.
       const host = String(p.share.host ?? "");
       const had = this.readState().borrowed[id];
-      return { id, role: "user", host, allow: had?.allow?.filter(seen) ?? null, ...(had?.allowAuto === true ? { allowAuto: true as const } : {}), reachable: !this.unreachable.has(host), pausable: true };
+      const hostOff = p.share.hostOff === true || (p.enabled === false && p.share.paused !== true);
+      return { id, role: "user", host, allow: had?.allow?.filter(seen) ?? null, ...(had?.allowAuto === true ? { allowAuto: true as const } : {}), reachable: !this.unreachable.has(host), ...(hostOff ? {} : { pausable: true as const }) };
     }
     const told = this.readState().hosted[id]?.told ?? {};
     const users = Object.entries(told).filter(([k, v]) => v >= 0 && seen(k)).map(([k]) => k);

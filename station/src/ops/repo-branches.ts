@@ -2,14 +2,15 @@
 // Reclaims branches that are already on a remote, upstream-applied (cherry / merge-tree), process-file-only, or stale
 // unpushed (> 14 days, archived into a verified git bundle before deletion). Used both by `Upkeep` (once per day) and
 // by `relieveRepos` (unthrottled on candidate clones before checking whether any unpushed branches remain).
-import { lstat, mkdir, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, readdir, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { startEnv } from "./agent-env.ts";
 import { wall } from "./fibers.ts";
 import { log } from "./log.ts";
 import { endCommand, startCommand } from "./processes.ts";
 import { platform } from "../platform/index.ts";
-import { inside } from "./paths.ts";
+import { clean, inside } from "./paths.ts";
 import { yieldLoop } from "./walk.ts";
 
 const HOUR = 3_600_000;
@@ -31,13 +32,123 @@ export const REPO_GIT_TIMEOUT_MS = 15_000;
 /// Deadline for the station's own `git gc --auto` in a shared clone (30 minutes: a first repack of a large clone
 /// with many worktrees on a small machine takes minutes; one stopped at the deadline is done again the next round).
 export const REPO_GC_TIMEOUT_MS = 30 * 60_000;
+/// Maximum discovery depth under `<data>/repos` (covers `<repo>`, `<org>/<repo>`, `<host>/<org>/<repo>`, `<a/b/c/repo>`).
+export const MAX_REPO_DISCOVERY_DEPTH = 4;
+/// Hard directory-entry budget for `<data>/repos` BFS discovery.
+export const MAX_REPO_DISCOVERY_ENTRIES = 4096;
+
+export type DiscoveredClone = {
+  /// POSIX-slash relative path under `<data>/repos` (e.g. `"monoid"` or `"AFK-surf/monoid"`).
+  name: string;
+  /// Resolved `realpath` of the clone directory (strictly inside `realpath(data)`).
+  path: string;
+  /// Unresolved path joined onto `<data>/repos`.
+  rawPath: string;
+};
+
+/// Encodes a POSIX relative clone name into a collision-free single-segment directory key under `<data>/repo-bundles/`:
+/// - Legacy single-segment names (`!startsWith(".")`, `!includes("/")`, `!includes("\\")`, `<= 200B`)
+///   are preserved verbatim (e.g. `"monoid"` -> `"monoid"`, literal `"a%2Fb"` -> `"a%2Fb"`).
+/// - Multi-segment, dot-prefixed, or overlong names encode into reserved `".r-" + <ascii_slug_max_120B> + "~" + <sha256_16>`,
+///   which legacy `repos/*` discovery never accepted (since dot-prefixed entries are always skipped).
+export function repoBundleKey(repoName: string): string {
+  const raw = Buffer.from(repoName, "utf8");
+  if (
+    raw.length > 0 &&
+    raw.length <= 200 &&
+    !repoName.startsWith(".") &&
+    !repoName.includes("/") &&
+    !repoName.includes("\\")
+  ) {
+    return repoName;
+  }
+  const slugChars: string[] = [];
+  const limit = Math.min(raw.length, 120);
+  for (let i = 0; i < limit; i++) {
+    const b = raw[i]!;
+    if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b === 0x2e || b === 0x5f || b === 0x2d) {
+      slugChars.push(String.fromCharCode(b));
+    } else if (b === 0x2f || b === 0x5c) {
+      slugChars.push("_");
+    } else {
+      slugChars.push("-");
+    }
+  }
+  const hash16 = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `.r-${slugChars.join("")}~${hash16}`;
+}
+
+/// Deterministic sorted BFS discovery of shared git clones under `<data>/repos` up to depth 4:
+/// - rejects a symlinked `<data>/repos` root and constrains all children strictly inside `realpath(<data>/repos)`;
+/// - skips dot-entries (`.cloning-*`), symlinks, non-directories, and cross-filesystem mounts;
+/// - emits directories whose `.git` child is a real directory (`!isSymbolicLink`) and stops descending;
+/// - skips worktree/submodule directories (`.git` file/symlink) and bare repos (`HEAD` file + `objects` dir)
+///   and stops descending.
+export async function listSharedClones(data: string): Promise<DiscoveredClone[]> {
+  const rawRepos = clean(join(data, "repos"));
+  const rawRootSt = await lstat(rawRepos).catch(() => null);
+  if (rawRootSt === null || !rawRootSt.isDirectory() || rawRootSt.isSymbolicLink()) return [];
+  const realData = await realpath(data).catch(() => null);
+  if (realData === null) return [];
+  const realRepos = await realpath(rawRepos).catch(() => null);
+  if (realRepos === null || !inside(realRepos, realData)) return [];
+  const rootSt = await lstat(realRepos).catch(() => null);
+  if (rootSt === null || !rootSt.isDirectory() || rootSt.isSymbolicLink()) return [];
+  const rootDev = Number(rootSt.dev);
+
+  const out: DiscoveredClone[] = [];
+  const queue: { rel: string; realDir: string; rawDir: string; depth: number }[] = [
+    { rel: "", realDir: realRepos, rawDir: rawRepos, depth: 0 },
+  ];
+  let qi = 0;
+  let visited = 0;
+
+  while (qi < queue.length && visited < MAX_REPO_DISCOVERY_ENTRIES) {
+    const cur = queue[qi++]!;
+    const entries = (await readdir(cur.realDir).catch(() => [] as string[])).sort();
+    for (const entry of entries) {
+      if (visited >= MAX_REPO_DISCOVERY_ENTRIES) break;
+      visited++;
+      if (entry === "" || entry.startsWith(".")) continue;
+      const childRealCand = join(cur.realDir, entry);
+      const childRaw = join(cur.rawDir, entry);
+      const st = await lstat(childRealCand).catch(() => null);
+      if (st === null || !st.isDirectory() || st.isSymbolicLink() || Number(st.dev) !== rootDev) continue;
+      const realChild = await realpath(childRealCand).catch(() => null);
+      if (realChild === null || !inside(realChild, realRepos)) continue;
+
+      const childRel = cur.rel === "" ? entry : `${cur.rel}/${entry}`;
+      const gitSt = await lstat(join(realChild, ".git")).catch(() => null);
+      if (gitSt !== null) {
+        if (gitSt.isDirectory() && !gitSt.isSymbolicLink()) {
+          out.push({ name: childRel, path: realChild, rawPath: childRaw });
+        }
+        continue;
+      }
+
+      const [headSt, objSt] = await Promise.all([
+        lstat(join(realChild, "HEAD")).catch(() => null),
+        lstat(join(realChild, "objects")).catch(() => null),
+      ]);
+      if (headSt?.isFile() && !headSt.isSymbolicLink() && objSt?.isDirectory() && !objSt.isSymbolicLink()) {
+        continue;
+      }
+
+      if (cur.depth + 1 < MAX_REPO_DISCOVERY_DEPTH) {
+        queue.push({ rel: childRel, realDir: realChild, rawDir: childRaw, depth: cur.depth + 1 });
+      }
+    }
+  }
+  return out;
+}
 /// git's own thresholds, given only to the station's gc (`gc.auto=0` in the clone turns them off for everyone else).
 const GC_LOOSE_MOST = 6700;
 const GC_PACKS_MOST = 50;
 /// Written into every shared clone's config when it is cloned (given after `clone`), as `keepSharedClonePacks` keeps
-/// it: no gc or maintenance started by git on its own, and none detached.
-export const SHARED_REPO_CLONE_CONFIG_ARGS = ["--config", "maintenance.auto=false", "--config", "gc.auto=0", "--config", "gc.autoDetach=false"] as const;
-const SHARED_REPO_CONFIG = [["maintenance.auto", "false"], ["gc.auto", "0"], ["gc.autoDetach", "false"]] as const;
+/// it: no gc or maintenance started by git on its own, none detached, and no reachability bitmaps (partial clones with
+/// `core.bare=true` lack full non-promisor object closure, so bitmap writing fails every repack and leaks temp packs).
+export const SHARED_REPO_CLONE_CONFIG_ARGS = ["--config", "maintenance.auto=false", "--config", "gc.auto=0", "--config", "gc.autoDetach=false", "--config", "repack.writeBitmaps=false"] as const;
+const SHARED_REPO_CONFIG = [["maintenance.auto", "false"], ["gc.auto", "0"], ["gc.autoDetach", "false"], ["repack.writeBitmaps", "false"]] as const;
 /// `.tmp-<pid>-pack-*` (pack-objects) and `tmp_*` (index-pack's `tmp_pack_`, `tmp_idx_`, `tmp_rev_`, `tmp_mtimes_`,
 /// `tmp_bitmap_`) files a repack or fetch killed midway leaves in `objects/pack`.
 const TEMP_PACK_RE = /^(\.tmp-\d+-pack|tmp_)/;
@@ -60,10 +171,22 @@ export function isProcessFile(relPath: string): boolean {
   return PROCESS_FILE_RE.test(base);
 }
 
-export type RepoGitRun = (dir: string, args: string[], timeoutMs?: number, background?: boolean) => Promise<{ ok: boolean; stdout: string }>;
+export type RepoGitRun = (dir: string, args: string[], timeoutMs?: number, background?: boolean) => Promise<{ ok: boolean; stdout: string; stderr?: string }>;
 
 /// How long git is given to end on SIGTERM past its deadline (removing its temporary packs) before SIGKILL.
 const REPO_GIT_TERM_GRACE_MS = 10_000;
+const REPO_GIT_STDERR_MAX = 4096;
+const REPO_GIT_ERR_SUMMARY_MAX = 240;
+
+function summarizeGitError(stderr?: string): string {
+  if (!stderr) return "";
+  const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+  if (lines.length === 0) return "";
+  const keyLines = lines.filter((l) => /^(?:fatal|error):/i.test(l));
+  const picked = keyLines.length > 0 ? keyLines.join("; ") : lines[lines.length - 1]!;
+  const cleanText = picked.replace(/[^\s'"`()\[\]{}<>,;]*[/\\][^\s'"`()\[\]{}<>,;:]*/g, "<path>").replace(/\s+/g, " ").trim();
+  return cleanText.length <= REPO_GIT_ERR_SUMMARY_MAX ? cleanText : `${cleanText.slice(0, REPO_GIT_ERR_SUMMARY_MAX - 3)}...`;
+}
 
 /// Runs a local git command in `dir` with interactive prompts disabled and a hard timeout, `background` as the
 /// system's background work (platform.backgrounded). git runs as a group of its own and is ended whole at the
@@ -73,8 +196,9 @@ export const runRepoGit: RepoGitRun = (dir, args, timeoutMs = REPO_GIT_TIMEOUT_M
   new Promise((resolve) => {
     const env = { ...startEnv(), GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: "ssh -oBatchMode=yes -oStrictHostKeyChecking=accept-new" };
     const [program, argv] = background ? platform.backgrounded("git", ["-C", dir, ...args]) : ["git", ["-C", dir, ...args]];
-    const child = startCommand(program, argv, { env, stdio: ["ignore", "pipe", "ignore"] });
+    const child = startCommand(program, argv, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
+    let stderr = "";
     let late = false;
     let kill: (() => void) | undefined;
     // timer: a deadline to a process (local git check / bundle / gc given timeoutMs at most)
@@ -87,7 +211,7 @@ export const runRepoGit: RepoGitRun = (dir, args, timeoutMs = REPO_GIT_TIMEOUT_M
     const done = (ok: boolean) => {
       stop();
       kill?.();
-      resolve({ ok, stdout });
+      resolve({ ok, stdout, stderr });
     };
     // (heard before its streams: one not started (ENFILE, EMFILE) has none, and its error told to none ends the station)
     child.on("error", () => done(false));
@@ -95,6 +219,10 @@ export const runRepoGit: RepoGitRun = (dir, args, timeoutMs = REPO_GIT_TIMEOUT_M
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (d: string) => {
       if (stdout.length < 512 * 1024) stdout += d;
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (d: string) => {
+      if (stderr.length < REPO_GIT_STDERR_MAX) stderr += d.slice(0, REPO_GIT_STDERR_MAX - stderr.length);
     });
   });
 
@@ -296,7 +424,8 @@ export async function pruneRepoBranchesIn(
 
   // Create & verify one bundle per clone per round for all stale unpushed branches; delete only if create + verify + txt succeed.
   if (staleBatch.length > 0) {
-    const bundleDir = join(data, "repo-bundles", repoName);
+    const bKey = repoBundleKey(repoName);
+    const bundleDir = join(data, "repo-bundles", bKey);
     let bundleFile = "";
     let manifestFile = "";
     try {
@@ -315,6 +444,7 @@ export async function pruneRepoBranchesIn(
           await rm(bundleFile, { force: true }).catch(() => undefined);
         } else {
           const lines = [
+            ...(bKey !== repoName ? [`# Clone: ${repoName}`] : []),
             ...staleBatch.map((b) => `${b.shortName} ${b.sha}`),
             `# Restore: git fetch ${bundleFile} 'refs/heads/*:refs/heads/*'`,
           ];
@@ -355,8 +485,8 @@ export async function pruneRepoBranchesIn(
   return summary;
 }
 
-/// Cleans local branches across all shared clones in `<data>/repos` (skipping symlinks, dotfiles / `.cloning-*`, and
-/// whenever a clone is in progress). Yields between clones.
+/// Cleans local branches across all shared clones in `<data>/repos` (up to depth 4, skipping symlinks,
+/// dotfiles / `.cloning-*`, and whenever a clone is in progress). Yields between clones.
 export async function pruneAllRepoBranches(
   data: string,
   now: number,
@@ -370,57 +500,141 @@ export async function pruneAllRepoBranches(
   },
 ): Promise<RepoBranchCleanupSummary[]> {
   if (options?.clonesActive?.()) return [];
-  const realData = await realpath(data).catch(() => null);
-  if (realData === null) return [];
-  const realRepos = await realpath(join(realData, "repos")).catch(() => null);
-  if (realRepos === null || !inside(realRepos, realData)) return [];
+  const clones = await listSharedClones(data);
+  if (clones.length === 0) return [];
 
   if (options?.pruneWorktrees) await options.pruneWorktrees(data);
 
   const results: RepoBranchCleanupSummary[] = [];
-  for (const name of await readdir(realRepos).catch(() => [] as string[])) {
+  for (const clone of clones) {
     if (options?.clonesActive?.()) break;
-    if (name.startsWith(".")) continue;
-    const repoPath = join(realRepos, name);
-    const st = await lstat(repoPath).catch(() => null);
-    if (st === null || !st.isDirectory() || st.isSymbolicLink()) continue;
-    const realRepo = await realpath(repoPath).catch(() => null);
-    if (realRepo === null || !inside(realRepo, realData)) continue;
-    const summary = await pruneRepoBranchesIn(data, name, realRepo, now, options);
+    const summary = await pruneRepoBranchesIn(data, clone.name, clone.path, now, options);
     if (summary !== null) results.push(summary);
     await yieldLoop();
   }
   return results;
 }
 
-/// `keepSharedClonePacks` for every shared clone in `<data>/repos` (as `pruneAllRepoBranches` finds them), one at a
-/// time, each `Upkeep` round; `daily` on the round that also cleans branches. `failed` holds the clones whose last gc
-/// failed or was stopped at its deadline: only the daily round tries those again, not every round for 30 minutes.
+async function ensureSharedCloneConfigAndTempPacks(
+  repoName: string,
+  repoPath: string,
+  daily: boolean,
+  git: RepoGitRun,
+  now: number,
+): Promise<void> {
+  for (const [key, value] of SHARED_REPO_CONFIG) {
+    const has = await git(repoPath, ["config", "--local", "--get-all", key]);
+    const lines = has.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+    if (has.ok && lines.length === 1 && lines[0] === value) continue;
+    if (!(await git(repoPath, ["config", "--local", "--replace-all", key, value])).ok) {
+      log.warn("upkeep", "could not turn off git's automatic maintenance in shared clone", { repo: repoName, key });
+    }
+  }
+  if (daily) {
+    const gone = await pruneStaleTempPacksIn(repoPath, now);
+    if (gone.length > 0) log.info("upkeep", "removed stale temporary packs in shared clone", { repo: repoName, count: gone.length });
+  }
+}
+
+async function runSharedCloneGcIfNeeded(
+  repoName: string,
+  repoPath: string,
+  daily: boolean,
+  git: RepoGitRun,
+  timeoutMs: number,
+): Promise<{ ran: boolean; ok: boolean }> {
+  if (!daily && (await packsCounted(repoPath)) <= GC_PACKS_MOST) return { ran: false, ok: true };
+  const gc = await git(
+    repoPath,
+    ["-c", `gc.auto=${GC_LOOSE_MOST}`, "-c", `gc.autoPackLimit=${GC_PACKS_MOST}`, "-c", "gc.autoDetach=false", "-c", "maintenance.auto=false", "-c", "repack.writeBitmaps=false", "gc", "--auto", "--quiet"],
+    timeoutMs,
+    true,
+  );
+  if (!gc.ok) {
+    const error = summarizeGitError(gc.stderr);
+    log.warn("upkeep", "git gc --auto failed in shared clone", error ? { repo: repoName, error } : { repo: repoName });
+  }
+  return { ran: true, ok: gc.ok };
+}
+
+/// `keepSharedClonePacks` for every shared clone in `<data>/repos` (up to depth 4):
+/// - Pass 1 configures `SHARED_REPO_CONFIG` and prunes day-old temporary packs across ALL clones first;
+/// - Pass 2 runs `git gc --auto` bounded by `roundBudgetMs` (default `REPO_GC_TIMEOUT_MS` = 30m) with a
+///   round-robin `cursor` and per-clone `dailyPending` tracking so budget-truncated daily rounds resume
+///   without re-running already-finished clones.
 export async function keepAllSharedClonePacks(
   data: string,
-  options?: { daily?: boolean; now?: number; failed?: Set<string>; clonesActive?: () => boolean; git?: RepoGitRun },
-): Promise<void> {
-  if (options?.clonesActive?.()) return;
-  const realData = await realpath(data).catch(() => null);
-  if (realData === null) return;
-  const realRepos = await realpath(join(realData, "repos")).catch(() => null);
-  if (realRepos === null || !inside(realRepos, realData)) return;
-  for (const name of await readdir(realRepos).catch(() => [] as string[])) {
-    if (options?.clonesActive?.()) return;
-    if (name.startsWith(".")) continue;
-    const repoPath = join(realRepos, name);
-    const st = await lstat(repoPath).catch(() => null);
-    if (st === null || !st.isDirectory() || st.isSymbolicLink()) continue;
-    const realRepo = await realpath(repoPath).catch(() => null);
-    if (realRepo === null || !inside(realRepo, realData)) continue;
-    if ((await stat(join(realRepo, ".git")).catch(() => null)) === null) continue;
-    const daily = options?.daily ?? false;
-    if (!daily && options?.failed?.has(realRepo)) continue;
-    const ok = await keepSharedClonePacks(name, realRepo, daily, options?.git, options?.now);
-    if (ok) options?.failed?.delete(realRepo);
-    else options?.failed?.add(realRepo);
+  options?: {
+    daily?: boolean;
+    dailySeedPending?: { value: boolean };
+    dailyPending?: Set<string>;
+    now?: number;
+    failed?: Set<string>;
+    clonesActive?: () => boolean;
+    git?: RepoGitRun;
+    roundBudgetMs?: number;
+    cursor?: { index: number };
+    elapsedMs?: () => number;
+  },
+): Promise<boolean> {
+  if (options?.daily && options.dailySeedPending) options.dailySeedPending.value = true;
+  if (options?.clonesActive?.()) return false;
+  const clones = await listSharedClones(data);
+  if (clones.length === 0) {
+    if (options?.dailySeedPending) options.dailySeedPending.value = false;
+    options?.dailyPending?.clear();
+    return true;
+  }
+
+  const seedDaily = (options?.daily ?? false) || (options?.dailySeedPending?.value ?? false);
+  const dailyPending = options?.dailyPending;
+  if (seedDaily) {
+    if (dailyPending) {
+      for (const c of clones) dailyPending.add(c.path);
+    }
+    if (options?.dailySeedPending) options.dailySeedPending.value = false;
+  }
+  const daily = seedDaily;
+  const git = options?.git ?? runRepoGit;
+  const now = options?.now ?? wall.now();
+
+  // Pass 1: fast config enforcement + daily stale temp pack cleanup across all clones.
+  for (const clone of clones) {
+    if (options?.clonesActive?.()) return false;
+    const cloneDaily = daily || (dailyPending?.has(clone.path) ?? false);
+    await ensureSharedCloneConfigAndTempPacks(clone.name, clone.path, cloneDaily, git, now);
     await yieldLoop();
   }
+
+  // Pass 2: `git gc --auto` bounded by round wall-clock budget and round-robin cursor.
+  const roundBudgetMs = options?.roundBudgetMs ?? REPO_GC_TIMEOUT_MS;
+  const readClock = options?.elapsedMs ?? (() => wall.now());
+  const startWall = readClock();
+  const startIdx = options?.cursor ? options.cursor.index % clones.length : 0;
+  let gcRanCount = 0;
+
+  for (let offset = 0; offset < clones.length; offset++) {
+    if (options?.clonesActive?.()) return false;
+    const idx = (startIdx + offset) % clones.length;
+    const clone = clones[idx]!;
+    const cloneDaily = dailyPending ? dailyPending.has(clone.path) : daily;
+    if (!cloneDaily && options?.failed?.has(clone.path)) continue;
+    const elapsed = readClock() - startWall;
+    const remainingBudget = roundBudgetMs - Math.max(0, elapsed);
+    if (gcRanCount > 0 && remainingBudget <= 0) {
+      if (options?.cursor) options.cursor.index = idx;
+      return false;
+    }
+    const timeoutMs = Math.max(5_000, Math.min(REPO_GC_TIMEOUT_MS, remainingBudget));
+    const { ran, ok } = await runSharedCloneGcIfNeeded(clone.name, clone.path, cloneDaily, git, timeoutMs);
+    if (ran) gcRanCount++;
+    dailyPending?.delete(clone.path);
+    if (ok) options?.failed?.delete(clone.path);
+    else options?.failed?.add(clone.path);
+    if (options?.cursor) options.cursor.index = (idx + 1) % clones.length;
+    await yieldLoop();
+  }
+  return true;
 }
 
 /// The packs of a clone git counts toward `gc.autoPackLimit`: its `pack-*.pack` without a `.keep` (never a
@@ -474,29 +688,12 @@ export async function keepSharedClonePacks(
   git: RepoGitRun = runRepoGit,
   now: number = wall.now(),
 ): Promise<boolean> {
-  for (const [key, value] of SHARED_REPO_CONFIG) {
-    const has = await git(repoPath, ["config", "--local", "--get-all", key]);
-    const lines = has.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
-    if (has.ok && lines.length === 1 && lines[0] === value) continue;
-    if (!(await git(repoPath, ["config", "--local", "--replace-all", key, value])).ok) log.warn("upkeep", "could not turn off git's automatic maintenance in shared clone", { repo: repoName, key });
-  }
-  if (daily) {
-    const gone = await pruneStaleTempPacksIn(repoPath, now);
-    if (gone.length > 0) log.info("upkeep", "removed stale temporary packs in shared clone", { repo: repoName, count: gone.length });
-  }
-  if (!daily && (await packsCounted(repoPath)) <= GC_PACKS_MOST) return true;
-  const gc = await git(
-    repoPath,
-    ["-c", `gc.auto=${GC_LOOSE_MOST}`, "-c", `gc.autoPackLimit=${GC_PACKS_MOST}`, "-c", "gc.autoDetach=false", "-c", "maintenance.auto=false", "gc", "--auto", "--quiet"],
-    REPO_GC_TIMEOUT_MS,
-    true,
-  );
-  if (!gc.ok) log.warn("upkeep", "git gc --auto failed in shared clone", { repo: repoName });
-  return gc.ok;
+  await ensureSharedCloneConfigAndTempPacks(repoName, repoPath, daily, git, now);
+  return (await runSharedCloneGcIfNeeded(repoName, repoPath, daily, git, REPO_GC_TIMEOUT_MS)).ok;
 }
 
 /// Removes `.bundle` and `.txt` files under `<data>/repo-bundles/<clone>` older than `maxAgeMs` (30 days),
-/// and removes empty `<clone>` subdirectories.
+/// and removes empty `<clone>` subdirectories via non-recursive `rmdir`.
 export async function pruneExpiredRepoBundles(data: string, now: number, maxAgeMs = REPO_BUNDLE_MS): Promise<string[]> {
   const realData = await realpath(data).catch(() => null);
   if (realData === null) return [];
@@ -506,7 +703,7 @@ export async function pruneExpiredRepoBundles(data: string, now: number, maxAgeM
 
   const gone: string[] = [];
   for (const cloneName of await readdir(bundlesDir).catch(() => [] as string[])) {
-    if (cloneName.startsWith(".")) continue;
+    if (cloneName.startsWith(".") && !cloneName.startsWith(".r-")) continue;
     const cloneDir = join(bundlesDir, cloneName);
     const cloneSt = await lstat(cloneDir).catch(() => null);
     if (cloneSt === null || !cloneSt.isDirectory() || cloneSt.isSymbolicLink()) continue;
@@ -527,7 +724,7 @@ export async function pruneExpiredRepoBundles(data: string, now: number, maxAgeM
     if (remaining <= 0) {
       const after = await readdir(cloneDir).catch(() => null);
       if (after !== null && after.length === 0) {
-        await rm(cloneDir, { recursive: true, force: true }).catch(() => undefined);
+        await rmdir(cloneDir).catch(() => undefined);
       }
     }
   }

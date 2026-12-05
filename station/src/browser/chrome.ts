@@ -12,7 +12,8 @@
 // browsers.ts), Google's sign-in goes on to its next step (Chrome 156, 2026-10-31; a browser embedding Chromium, CEF
 // 156 off-screen, was refused there).
 import { createServer } from "node:net";
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, rm, stat } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { Clock, Effect } from "effect";
 import { liveClock, wall } from "../ops/fibers.ts";
@@ -21,7 +22,7 @@ import { log } from "../ops/log.ts";
 import { startLasting } from "../ops/processes.ts";
 import { niced } from "../ops/nice.ts";
 import { platform } from "../platform/index.ts";
-import { endGroup, groupAlive, startTimeOf } from "../ops/group.ts";
+import { endGroup, groupAlive, pidAlive, startTimeOf } from "../ops/group.ts";
 import { type Cdp, connectCdp } from "./cdp.ts";
 
 /// A Chrome that runs: its DevTools (`port`, the browser's WebSocket `ws`), the program, how it was started.
@@ -94,10 +95,32 @@ export function chromeArgs(o: { profile: string; port: number; headless: boolean
 /// The user agent a headless Chrome is given: its own, as the headful one says it.
 export const headfulAgent = (agent: string): string => agent.replace(/HeadlessChrome\//g, "Chrome/");
 
+/// Chromium's exit code when ProcessSingleton refuses to open a profile directory (`RESULT_CODE_PROFILE_IN_USE`).
+export const PROFILE_IN_USE_EXIT = 21;
+
+/// Files Chrome places in its profile directory to hold the POSIX ProcessSingleton lock.
+export const SINGLETON_FILES = ["SingletonLock", "SingletonSocket", "SingletonCookie"] as const;
+
+/// Parses Chrome's `SingletonLock` symlink target (`<hostname>-<pid>`), splitting on the last `-` so hostnames with
+/// hyphens parse cleanly.
+export function parseSingletonLock(target: string): { host: string; pid: number } | null {
+  const dash = target.lastIndexOf("-");
+  if (dash <= 0) return null;
+  const host = target.slice(0, dash);
+  const rawPid = target.slice(dash + 1);
+  if (!/^[1-9]\d*$/.test(rawPid)) return null;
+  const pid = Number(rawPid);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  return { host, pid };
+}
+
 /// How long Chrome is given to come up (its DevToolsActivePort), and to end once asked.
 const START_MS = 30_000;
 const GIVEN_PORT_MS = 10_000;
+const VERSION_MS = 3_000;
+const RECLAIM_PROBE_MS = 10_000;
 const END_MS = 5_000;
+const KILL_WAIT_MS = 2_000;
 const LOOK_MS = 100;
 
 /// What is kept in <data>/browser/state.json: the Chrome started last (while it runs), its port (asked for again, so
@@ -160,9 +183,9 @@ function free(port: number): Promise<boolean> {
 }
 
 /// The browser's DevTools as it says them at `port`: its WebSocket and user agent; null when nothing answers there.
-async function version(port: number): Promise<{ ws: string; agent: string } | null> {
+async function version(port: number, timeoutMs = VERSION_MS): Promise<{ ws: string; agent: string } | null> {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) });
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
     const v = (await res.json()) as any;
     return typeof v?.webSocketDebuggerUrl === "string" ? { ws: v.webSocketDebuggerUrl, agent: String(v["User-Agent"] ?? "") } : null;
@@ -211,13 +234,13 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
     }
   };
 
-  async function find(): Promise<Running | null> {
+  async function find(timeoutMs = VERSION_MS): Promise<Running | null> {
     // Where it said it is (DevToolsActivePort: written when it chose its port), else where it was recorded (one given
     // its port writes none).
     const recorded = (await state.read()).running;
     const active = (await readActive()) ?? (recorded ? { port: recorded.port, path: new URL(recorded.ws).pathname } : null);
     if (active === null) return null;
-    const v = await version(active.port);
+    const v = await version(active.port, timeoutMs);
     // What answers there is this profile's Chrome (its browser's path is the one it said), not another program given
     // the port since.
     if (v === null || new URL(v.ws).pathname !== active.path) return null;
@@ -233,15 +256,117 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
     };
   }
 
-  /// `retried`: started again for its user agent; `anyPort`: the port it had last time was not had; `windowless`:
-  /// headless whatever the machine says.
-  async function launch(retried = false, anyPort = false, windowless = false): Promise<Running> {
+  async function hasSingletonFiles(): Promise<boolean> {
+    for (const name of SINGLETON_FILES) {
+      try {
+        await lstat(join(profile, name));
+        return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  async function clearSingletonFiles(): Promise<boolean> {
+    let removed = false;
+    for (const name of SINGLETON_FILES) {
+      const p = join(profile, name);
+      try {
+        await lstat(p);
+      } catch {
+        continue;
+      }
+      await rm(p, { force: true });
+      removed = true;
+    }
+    return removed;
+  }
+
+  async function endPids(pids: number[]): Promise<boolean> {
+    if (pids.length === 0) return true;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
+    for (let waited = 0; waited < END_MS && pids.some(pidAlive); waited += LOOK_MS) await wall.sleep(LOOK_MS); // timer: polling external Chrome processes to exit
+    const stubborn = pids.filter(pidAlive);
+    if (stubborn.length > 0) {
+      for (const pid of stubborn) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      for (let waited = 0; waited < KILL_WAIT_MS && stubborn.some(pidAlive); waited += LOOK_MS) await wall.sleep(LOOK_MS); // timer: waiting for OS reaping after SIGKILL
+    }
+    return !pids.some(pidAlive);
+  }
+
+  /// Stops any unreachable Chrome still holding `profile` (never touching unrelated Chrome profiles) and removes stale
+  /// `Singleton*` files only once no local process holds `profile`. Returns true when something was reclaimed.
+  async function reclaimProfile(recorded?: Running): Promise<boolean> {
+    let reclaimed = false;
+    const clearRecorded = async () => {
+      if (recorded === undefined) return;
+      await state.change((s) => {
+        if (s.running === undefined || s.running.pid !== recorded.pid || s.running.port !== recorded.port) return s;
+        const { running: _, ...rest } = s;
+        return rest;
+      });
+    };
+    if (recorded && recorded.pid !== null && (await stillThere(recorded))) {
+      log.warn("browser", "stopping recorded unreachable Chrome before launching", { pid: recorded.pid, profile });
+      await Effect.runPromise(endGroup(recorded.pid, END_MS).pipe(Effect.provideService(Clock.Clock, liveClock)));
+      for (let waited = 0; waited < KILL_WAIT_MS && groupAlive(recorded.pid); waited += LOOK_MS) await wall.sleep(LOOK_MS); // timer: waiting for OS reaping after endGroup
+      if (groupAlive(recorded.pid)) {
+        log.warn("browser", "recorded unreachable Chrome did not exit; keeping its lock files", { pid: recorded.pid, profile });
+        return false;
+      }
+      reclaimed = true;
+    }
+    const pids = await platform.chromeProfilePids(profile);
+    if (pids === null) {
+      // Cannot inspect the process table: only unlink SingletonLock when it names this host and a dead pid.
+      const lockTarget = await readlink(join(profile, "SingletonLock")).catch(() => null);
+      const lock = lockTarget === null ? null : parseSingletonLock(lockTarget);
+      if (lock !== null && lock.host === hostname() && !pidAlive(lock.pid)) {
+        if (await clearSingletonFiles()) reclaimed = true;
+      }
+      if (reclaimed) await clearRecorded();
+      return reclaimed;
+    }
+    if (pids.length > 0) {
+      log.warn("browser", "stopping unreachable Chrome holding the profile", { pids, profile });
+      const ended = await endPids(pids);
+      if (!ended) {
+        log.warn("browser", "unreachable Chrome holding the profile did not exit; keeping its lock files", { pids: pids.filter(pidAlive), profile });
+        return false;
+      }
+      reclaimed = true;
+    }
+    if (await clearSingletonFiles()) {
+      log.warn("browser", "removed stale Chrome singleton lock files", { profile });
+      reclaimed = true;
+    }
+    await clearRecorded();
+    return reclaimed;
+  }
+
+  /// `retried`: started again for its user agent; `anyPort`: the port it had last time was not had; `recovered`:
+  /// already reclaimed a profile lock once on exit 21.
+  async function launch(retried = false, anyPort = false, recovered = false): Promise<Running> {
     const binary = o.binary ?? (await look());
     if (binary === undefined) throw new Error("There is no Chrome on this machine: install Google Chrome (or Chromium or Edge) and ask again.");
-    const headless = windowless || (o.headless ?? true);
+    const headless = o.headless ?? true;
     await mkdir(profile, { recursive: true });
-    await rm(activePort, { force: true });
     const had = await state.read();
+    if ((had.running !== undefined && (await stillThere(had.running))) || (await hasSingletonFiles())) {
+      // Give a sluggish Chrome (for example right after sleep/wake) a longer probe window before reclaiming its
+      // profile; a dead DevTools port refuses immediately with ECONNREFUSED.
+      const existing = await find(RECLAIM_PROBE_MS);
+      if (existing !== null) return existing;
+      await reclaimProfile(had.running);
+    }
+    await rm(activePort, { force: true });
     const port = !anyPort && had.port !== undefined && (await free(had.port)) ? had.port : 0;
     let mtimeMs = 0;
     try {
@@ -262,13 +387,21 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
     let at = port === 0 ? null : port;
     let v: { ws: string; agent: string } | null = null;
     for (let waited = 0; v === null; waited += LOOK_MS) {
-      if (ended !== undefined) throw new Error(`Chrome (${binary}) ended as it started (exit ${ended}); is this profile open in another Chrome? ${profile}`);
+      if (ended !== undefined) {
+        if (ended === PROFILE_IN_USE_EXIT && !recovered) {
+          const existing = await find(RECLAIM_PROBE_MS);
+          if (existing !== null) return existing;
+          log.warn("browser", "Chrome exited with profile-in-use (21); reclaiming profile lock and retrying", { binary, profile });
+          if (await reclaimProfile(had.running)) return launch(retried, anyPort, true);
+        }
+        throw new Error(`Chrome (${binary}) ended as it started (exit ${ended}); is this profile open in another Chrome? ${profile}`);
+      }
       // The port it had is not answered on (taken meanwhile): any other, then.
       if (port !== 0 && waited >= GIVEN_PORT_MS) {
         if (pid !== null) platform.signalGroup(pid, "SIGKILL");
         log.warn("browser", "Chrome did not answer on the port it had; starting it on another", { port });
         await wall.sleep(END_MS);
-        return launch(retried, true, windowless);
+        return launch(retried, true, recovered);
       }
       if (waited >= START_MS) {
         if (pid !== null) platform.signalGroup(pid, "SIGKILL");
@@ -284,7 +417,7 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
     if (headless && agent === undefined && /HeadlessChrome/.test(said.agent) && !retried) {
       await state.change((s) => ({ ...s, headlessAgent: { binary, mtimeMs, agent: headfulAgent(said.agent) } }));
       await closeAndKill(running);
-      return launch(true, anyPort, windowless);
+      return launch(true, anyPort, recovered);
     }
     await state.change((s) => ({ ...s, running, port: running.port }));
     log.info("browser", "Chrome started", { binary, port: running.port, pid, headless });
@@ -303,7 +436,10 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
   async function kill(running: Running) {
     if (running.pid !== null && (await stillThere(running))) {
       for (let waited = 0; waited < END_MS && groupAlive(running.pid); waited += LOOK_MS) await wall.sleep(LOOK_MS);
-      if (groupAlive(running.pid)) await Effect.runPromise(endGroup(running.pid, END_MS).pipe(Effect.provideService(Clock.Clock, liveClock)));
+      if (groupAlive(running.pid)) {
+        await Effect.runPromise(endGroup(running.pid, END_MS).pipe(Effect.provideService(Clock.Clock, liveClock)));
+        for (let waited = 0; waited < KILL_WAIT_MS && groupAlive(running.pid); waited += LOOK_MS) await wall.sleep(LOOK_MS); // timer: waiting for OS reaping after endGroup
+      }
     }
     // Its record and its DevToolsActivePort (Chrome takes that away when it ends well; one killed leaves it), unless
     // they are already another's (one started since).
@@ -316,23 +452,13 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
   }
 
   return {
-    find,
+    find: () => find(),
     installed() {
       if (best === null) return true;
       if (wall.now() - best.at >= BROWSERS_MS) void look();
       return best.binary !== undefined;
     },
-    async launch() {
-      try {
-        return await launch();
-      } catch (e) {
-        // A machine said to show windows that shows none to this process (a Mac's station with no one logged in):
-        // headless, then.
-        if (o.headless !== undefined || !platform.hasDisplay(process.env)) throw e;
-        log.warn("browser", "Chrome did not start with windows; starting it headless", { error: (e as Error).message });
-        return launch(false, false, true);
-      }
-    },
+    launch: () => launch(),
     kill,
     connect: connectCdp,
     state,

@@ -7,9 +7,9 @@ import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// `stillfail admin` (bin/stillfail, bin/stillfail.ps1) runs Node's admin CLI wherever a release or a clone has Node and
-// it, and the MoonBit reader's port only when STILLFAIL_ADMIN_ENGINE=moonbit asks for it or a release has no Node or no
-// admin CLI: a reader shipped beside Node must not take every admin command from it.
+// `stillfail admin` (bin/stillfail, bin/stillfail.ps1) runs Node's admin CLI, a release's or a clone's: there is no other
+// engine. A release without Node or the admin CLI says to update or reinstall, and never runs the `stillfail-reader` an
+// older release left beside it.
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const unix = process.platform !== "win32";
@@ -162,65 +162,15 @@ test("station/admin-cli.js is taken before bin/admin-cli.ts where both are there
   assert.equal(parseReport(r.stdout).who, "admin-cli.js");
 });
 
-function readerSaw(l: Layout): string[] {
-  return readFileSync(l.readerLog, "utf8").trimEnd().split("\n");
-}
-
-test("a release with no admin CLI runs the reader, told --data before the person's arguments", { skip: skipUnix }, async (t) => {
-  const l = layout(t, { reader: true, node: true });
-  const r = await run(join(l.app, "bin", "stillfail"), ["admin", ...args], envFor(l, { FAKE_EXIT: "4" }));
-  assert.equal(r.code, 4, r.stderr);
-  assert.equal(r.stdout, "");
-  assert.equal(r.stderr, "reader ran\n");
-  assert.deepEqual(readerSaw(l), ["reader", "cmd=stillfail", `data=${l.data}`, "arg=admin", "arg=--data", `arg=${l.data}`, ...args.map((a) => `arg=${a}`)]);
-});
-
-test("a release with admin-cli.js but no Node anywhere runs the reader", { skip: skipUnix }, async (t) => {
-  const l = layout(t, { js: true, reader: true });
-  const r = await run(join(l.app, "bin", "stillfail"), ["admin", "whoami"], envFor(l));
-  assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(readerSaw(l), ["reader", "cmd=stillfail", `data=${l.data}`, "arg=admin", "arg=--data", `arg=${l.data}`, "arg=whoami"]);
-});
-
-test("STILLFAIL_ADMIN_ENGINE=moonbit runs the reader where Node and admin-cli.js are there", { skip: skipUnix }, async (t) => {
-  const l = layout(t, { js: true, ts: true, reader: true, node: true });
-  const r = await run(join(l.app, "bin", "stillfail"), ["admin", ...args], envFor(l, { STILLFAIL_ADMIN_ENGINE: "moonbit", FAKE_EXIT: "5" }));
-  assert.equal(r.code, 5, r.stderr);
-  assert.equal(r.stdout, "");
-  assert.deepEqual(readerSaw(l), ["reader", "cmd=stillfail", `data=${l.data}`, "arg=admin", "arg=--data", `arg=${l.data}`, ...args.map((a) => `arg=${a}`)]);
-});
-
-test("STILLFAIL_MB_READER names the reader the fallback runs", { skip: skipUnix }, async (t) => {
-  const l = layout(t, { js: true, node: true });
-  const reader = join(l.base, "elsewhere", "reader");
-  mkdirSync(dirname(reader));
-  writeFileSync(reader, readerSh);
-  chmodSync(reader, 0o755);
-  const r = await run(join(l.app, "bin", "stillfail"), ["admin", "whoami"], envFor(l, { STILLFAIL_ADMIN_ENGINE: "moonbit", STILLFAIL_MB_READER: reader }));
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(readerSaw(l)[0], "reader");
-});
-
-test("what cannot run says what is missing and how to go on, exit 1; an unknown engine exits 2", { skip: skipUnix }, async (t) => {
-  const none = layout(t, { node: true });
-  const neither = await run(join(none.app, "bin", "stillfail"), ["admin", "whoami"], envFor(none));
-  assert.equal(neither.code, 1);
-  assert.match(neither.stderr, /^stillfail admin: neither Node with admin-cli .* nor .*stillfail-reader is here; reinstall still\.fail\n$/);
-
-  const noReader = layout(t, { js: true, node: true });
-  const moonbit = await run(join(noReader.app, "bin", "stillfail"), ["admin", "whoami"], envFor(noReader, { STILLFAIL_ADMIN_ENGINE: "moonbit" }));
-  assert.equal(moonbit.code, 1);
-  assert.match(moonbit.stderr, /^stillfail admin: STILLFAIL_ADMIN_ENGINE=moonbit, but .*stillfail-reader is not there \(unset it to use Node's admin-cli\)\n$/);
-
-  const readerOnly = layout(t, { reader: true });
-  const node = await run(join(readerOnly.app, "bin", "stillfail"), ["admin", "whoami"], envFor(readerOnly, { STILLFAIL_ADMIN_ENGINE: "node" }));
-  assert.equal(node.code, 1);
-  assert.match(node.stderr, /^stillfail admin: STILLFAIL_ADMIN_ENGINE=node, but no Node with admin-cli in .* \(unset it to use .*stillfail-reader\)\n$/);
-  assert.equal(existsSync(readerOnly.readerLog), false, "the reader did not run");
-
-  const bad = await run(join(readerOnly.app, "bin", "stillfail"), ["admin", "whoami"], envFor(readerOnly, { STILLFAIL_ADMIN_ENGINE: "rust" }));
-  assert.equal(bad.code, 2);
-  assert.equal(bad.stderr, "stillfail admin: STILLFAIL_ADMIN_ENGINE must be node or moonbit, not rust\n");
+test("a release without Node or the admin CLI says to update or reinstall, exit 1, and never runs a reader left there", { skip: skipUnix }, async (t) => {
+  for (const parts of [{ reader: true, node: true }, { js: true, reader: true }, { node: true }]) {
+    const l = layout(t, parts);
+    const r = await run(join(l.app, "bin", "stillfail"), ["admin", "whoami"], envFor(l));
+    assert.equal(r.code, 1, JSON.stringify(parts));
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /^stillfail admin: no Node with admin-cli in .*\/station or .*\/bin; update \(stillfail update\) or reinstall still\.fail\n$/);
+    assert.equal(existsSync(l.readerLog), false, "the reader did not run");
+  }
 });
 
 // This clone's own command and admin CLI against a cloud on 127.0.0.1: what `stillfail admin` prints and exits with is
@@ -244,12 +194,11 @@ test("bin/stillfail admin is bin/admin-cli.ts run directly, against a local clou
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const data = join(base, "data");
   mkdirSync(data);
-  // No proxy of this machine's in between; no reader of this clone's taken even where one is built.
+  // No proxy of this machine's in between.
   const env = {
     PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
     HOME: base,
     STILLFAIL_NODE: process.execPath,
-    STILLFAIL_MB_READER: join(base, "no-reader"),
     STILLFAIL_DATA: data,
   };
   const cases: { argv: string[]; env?: Record<string, string> }[] = [
@@ -287,14 +236,11 @@ test("bin/stillfail admin is bin/admin-cli.ts run directly, against a local clou
   assert.ok(calls.includes("GET /v1/admin/me Bearer sfa_wrong"), calls.join("\n"));
 });
 
-test("STILLFAIL_CMD the caller gave is kept, to admin-cli and to the reader", { skip: skipUnix }, async (t) => {
-  const l = layout(t, { js: true, reader: true, node: true });
+test("STILLFAIL_CMD the caller gave is kept, to admin-cli", { skip: skipUnix }, async (t) => {
+  const l = layout(t, { js: true, node: true });
   const byNode = await run(join(l.app, "bin", "stillfail"), ["admin", "whoami"], envFor(l, { STILLFAIL_CMD: "monoid" }));
   assert.equal(byNode.code, 0, byNode.stderr);
   assert.equal(parseReport(byNode.stdout).cmd, "monoid");
-  const byReader = await run(join(l.app, "bin", "stillfail"), ["admin", "whoami"], envFor(l, { STILLFAIL_CMD: "monoid", STILLFAIL_ADMIN_ENGINE: "moonbit" }));
-  assert.equal(byReader.code, 0, byReader.stderr);
-  assert.equal(readerSaw(l)[1], "cmd=monoid");
 });
 
 test("a STILLFAIL_NODE that is not there gives way to the release's Node before the PATH's", { skip: skipUnix }, async (t) => {
@@ -336,7 +282,7 @@ test("admin-cli takes --data, the last one given, over STILLFAIL_DATA; --data wi
     return dir;
   };
   const [envData, first, last] = [await dataWith("env"), await dataWith("first"), await dataWith("last")];
-  const env = { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_MB_READER: join(base, "no-reader"), STILLFAIL_DATA: envData, STILLFAIL_ADMIN_KEY: "sfa_k" };
+  const env = { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter), HOME: base, STILLFAIL_NODE: process.execPath, STILLFAIL_DATA: envData, STILLFAIL_ADMIN_KEY: "sfa_k" };
   const cli = join(root, "bin", "admin-cli.ts");
   const byEnv = await run(process.execPath, [cli, "whoami"], env);
   assert.equal(byEnv.code, 0, byEnv.stderr);
@@ -405,7 +351,7 @@ function adminBlock(): string {
   return ps1.slice(start, end);
 }
 
-test("bin/stillfail.ps1's admin branch takes Node's admin CLI before the reader, as bin/stillfail does", () => {
+test("bin/stillfail.ps1's admin branch runs Node's admin CLI alone, as bin/stillfail does", () => {
   const block = adminBlock();
   const at = (s: string) => {
     const i = block.indexOf(s);
@@ -414,19 +360,16 @@ test("bin/stillfail.ps1's admin branch takes Node's admin CLI before the reader,
   };
   const cmd = at("if (-not $env:STILLFAIL_CMD) { $env:STILLFAIL_CMD = ");
   const rest = at("$rest = @(if ($a.Count -gt 1)");
-  const refuse = at("if ($engine -cnotin '', 'node', 'moonbit')");
   const native = at("$start.UseShellExecute = $false");
-  const nodeOnly = at("if ($engine -cne 'moonbit') {");
   const nodeOrder = at("@($env:STILLFAIL_NODE, (Join-Path $here 'node\\node.exe'))");
   const byPath = at("Get-Command node");
   const built = at("Join-Path $here 'station\\admin-cli.js'");
   const src = at("Join-Path $here 'bin\\admin-cli.ts'");
   const byNode = at("RunNative $node (@($entry) + $rest)");
-  const nodeAsked = at("if ($engine -ceq 'node')");
-  const byReader = at("RunNative $reader (@('admin', '--data', $data) + $rest)");
-  assert.ok(cmd < rest && rest < refuse && refuse < native && native < nodeOnly && nodeOnly < nodeOrder && nodeOrder < byPath && byPath < built && built < src && src < byNode && byNode < nodeAsked && nodeAsked < byReader);
-  assert.equal(block.split("RunNative ").length, 3, "Node and the reader are each called in one place");
-  assert.doesNotMatch(block, /-(notin|ne|eq) '(node|moonbit)'/, "the engine is matched by case, as bin/stillfail does");
+  const told = at("update ($($env:STILLFAIL_CMD) update) or reinstall still.fail");
+  assert.ok(cmd < rest && rest < native && native < nodeOrder && nodeOrder < byPath && byPath < built && built < src && src < byNode && byNode < told);
+  assert.equal(block.split("RunNative ").length, 2, "Node is called in one place, and nothing else is");
+  assert.doesNotMatch(block, /stillfail-reader|STILLFAIL_ADMIN_ENGINE|STILLFAIL_MB_READER/);
 });
 
 test("bin/stillfail.ps1 guards every trailing argument slice so short invocations never pass $null", () => {
@@ -455,15 +398,11 @@ test("bin/stillfail.ps1 admin under Windows PowerShell 5.1 and PowerShell 7", { 
   copyFileSync(join(root, "bin", "stillfail.ps1"), script);
   const adminJs = join(app, "station", "admin-cli.js");
   writeFileSync(adminJs, reportJs("admin-cli.js"));
-  // The reader: a .cmd that runs Node on what reports what it was given.
-  writeFileSync(join(base, "reader.js"), reportJs("reader"));
-  const reader = join(base, "reader.cmd");
-  writeFileSync(reader, `@"${process.execPath}" "${join(base, "reader.js")}" %*\r\n@exit /b %ERRORLEVEL%\r\n`);
   const data = join(base, "data dir");
   mkdirSync(data);
   // (Windows' own variables kept, cmd.exe's among them; none of the station's)
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && !/^STILLFAIL_|^FAKE_/i.test(e[0])));
-  Object.assign(env, { STILLFAIL_DATA: data, STILLFAIL_NODE: process.execPath, STILLFAIL_MB_READER: reader });
+  Object.assign(env, { STILLFAIL_DATA: data, STILLFAIL_NODE: process.execPath });
 
   const shells: { exe: string; version: string }[] = [];
   for (const exe of ["powershell.exe", "pwsh.exe"]) {
@@ -495,39 +434,28 @@ test("bin/stillfail.ps1 admin under Windows PowerShell 5.1 and PowerShell 7", { 
         assert.equal(r.code, 0, `${JSON.stringify(argv)}: ${r.stderr}`);
         assert.deepEqual(parseReport(r.stdout).args, argv);
       }
-      // Started from one folder, moved to another: Node and the reader run in the one PowerShell is at, where a relative
-      // --data (cfg) is found.
+      // Started from one folder, moved to another: Node runs in the one PowerShell is at, where a relative --data (cfg)
+      // is found.
       const started = join(base, "started");
       const moved = join(base, "moved");
       mkdirSync(started, { recursive: true });
       mkdirSync(moved, { recursive: true });
-      const inMoved = (engine: string) => {
-        const command = `Set-Location -LiteralPath ${psLiteral(moved)}; & ${psLiteral(script)} admin --data cfg whoami; exit $LASTEXITCODE`;
-        return run(exe, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")], { ...env, FAKE_CWD: "1", ...(engine ? { STILLFAIL_ADMIN_ENGINE: engine } : {}) }, started);
-      };
-      for (const engine of ["", "moonbit"]) {
-        const r = await inMoved(engine);
-        assert.equal(r.code, 0, `${engine}: ${r.stderr}`);
-        const report = parseReport(r.stdout) as { cwd?: string; args: string[] };
-        assert.equal(realpathSync.native(report.cwd!).toLowerCase(), realpathSync.native(moved).toLowerCase(), engine || "node");
-        assert.deepEqual(report.args.slice(-3), ["--data", "cfg", "whoami"]);
-      }
+      const command = `Set-Location -LiteralPath ${psLiteral(moved)}; & ${psLiteral(script)} admin --data cfg whoami; exit $LASTEXITCODE`;
+      const inMoved = await run(exe, ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")], { ...env, FAKE_CWD: "1" }, started);
+      assert.equal(inMoved.code, 0, inMoved.stderr);
+      const report = parseReport(inMoved.stdout) as { cwd?: string; args: string[] };
+      assert.equal(realpathSync.native(report.cwd!).toLowerCase(), realpathSync.native(moved).toLowerCase());
+      assert.deepEqual(report.args.slice(-3), ["--data", "cfg", "whoami"]);
       const kept = await byFile(["whoami"], { STILLFAIL_CMD: "monoid" });
       assert.equal(parseReport(kept.stdout).cmd, "monoid");
       const failed = await byFile(["whoami"], { FAKE_EXIT: "3" });
       assert.equal(failed.code, 3, failed.stderr);
       assert.equal(failed.stderr.trim(), "to stderr from admin-cli.js");
-      const moonbit = await byCall(["whoami", "pre", "", "post"], { STILLFAIL_ADMIN_ENGINE: "moonbit", FAKE_EXIT: "4" });
-      assert.equal(moonbit.code, 4, moonbit.stderr);
-      assert.deepEqual(parseReport(moonbit.stdout), { who: "reader", args: ["admin", "--data", data, "whoami", "pre", "", "post"], cmd: "stillfail", data });
-      const cased = await byFile(["whoami"], { STILLFAIL_ADMIN_ENGINE: "MoonBit" });
-      assert.equal(cased.code, 2);
-      assert.equal(cased.stderr.trim(), "stillfail admin: STILLFAIL_ADMIN_ENGINE must be node or moonbit, not MoonBit");
       rmSync(adminJs);
       try {
-        const fallback = await byFile(["whoami"]);
-        assert.equal(fallback.code, 0, fallback.stderr);
-        assert.equal(parseReport(fallback.stdout).who, "reader");
+        const missing = await byFile(["whoami"]);
+        assert.equal(missing.code, 1);
+        assert.match(missing.stderr.trim(), /^stillfail admin: no Node with admin-cli in .*; update \(stillfail update\) or reinstall still\.fail$/);
       } finally {
         writeFileSync(adminJs, reportJs("admin-cli.js"));
       }

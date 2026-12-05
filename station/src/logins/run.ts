@@ -17,7 +17,7 @@ import { withShellCommand } from "../ops/shell-path.ts";
 import { endCommand, startCommand } from "../ops/processes.ts";
 import { platform } from "../platform/index.ts";
 import { started } from "../platform/processes.ts";
-import { type Loopback, asksEnter, assignmentsOf, deviceCodeIn, deviceUrls, loopbackOf, plainText, prompts, saysDone, secretAsked, storesSecret, unwrapped, urlsIn } from "../ops/command-output.ts";
+import { type Loopback, asksEnter, assignmentsOf, backTo, deviceCodeIn, devicePage, deviceUrls, loopbackOf, loopbackPage, plainText, prompts, saysDone, secretAsked, storesSecret, tailLines, unwrapped, urlsIn } from "../ops/command-output.ts";
 
 /// Wide enough that a long OAuth page (a PKCE challenge, scopes and state: some 300 to 1000 characters) stays on one
 /// line; one longer still is wrapped by the terminal (`wrapped`), put together again where its agent reads it.
@@ -303,29 +303,41 @@ export class LoginRun {
     const said = unwrapped(this.#said, COLS);
     const printed = urlsIn(said);
     // The page it opens, over what it prints: they may differ (Claude Code prints its paste-a-code page and opens its
-    // loopback one; codex prints localhost and comes back to 127.0.0.1).
+    // loopback one; codex prints localhost and comes back to 127.0.0.1). A page it opens on this machine's loopback
+    // (rclone's start page, sending the browser on to Google's) is its own, not the person's: the provider's page that
+    // comes back to that start page (its port, its state), opened or printed, newest first, is; none, its start page is
+    // what there is to open (in the station's browser).
     const page = this.#opened.at(-1) ?? null;
-    const back = page !== null ? loopbackOf(page) : null;
-    const printedBack = page === null ? printed.find((u) => loopbackOf(u) !== null) ?? null : null;
+    const start = page !== null && loopbackPage(page) ? page : null;
+    const back = page !== null && start === null ? loopbackOf(page) : null;
+    const printedBack = start !== null
+      ? [...this.#opened].reverse().concat([...printed].reverse()).find((u) => backTo(u, start) !== null) ?? null
+      : page === null ? printed.find((u) => loopbackOf(u) !== null) ?? null : null;
     const code = deviceCodeIn(said, this.#opened);
     if (this.state === "verifying") {
       // The browser came back: nothing more to do but wait for it to finish.
     } else if (back !== null || printedBack !== null) {
-      this.url = page !== null && back !== null ? page : printedBack;
+      this.url = back !== null ? page : printedBack;
       this.loopback = back ?? loopbackOf(printedBack!);
       this.step = "loopback";
       this.state = "browser";
       this.code = null;
+      this.codeUrl = null;
     } else if (!this.paste && code !== null) {
       // A code the person pastes from its page (paste) stays theirs to enter: what it says after is not a device code.
       const urls = deviceUrls([...this.#opened, ...printed], code);
       this.code = code;
       this.url = urls.url;
       this.codeUrl = urls.codeUrl;
+      this.loopback = null;
       this.step = "device";
       this.state = "code";
     } else if (page !== null || printed.some((u) => u.startsWith("https://"))) {
+      // (what a step before it came back to, or gave as a code, is not this page's: a command run after another)
       this.url = page ?? printed.filter((u) => u.startsWith("https://")).at(-1)!;
+      this.loopback = null;
+      this.code = null;
+      this.codeUrl = null;
       this.step = "open";
       this.state = "browser";
     }
@@ -403,7 +415,8 @@ export class LoginRun {
   /// Whether the person enters what its page gives on their card (its agent says so): only once it has given a page to
   /// open, and never at a prompt that reads a secret.
   askPaste(on: boolean): boolean {
-    if (!this.active || (on && (this.step !== "open" || this.url === null || this.secret))) return false;
+    // (a page the person's device opens only: never one on the station's loopback, nor http)
+    if (!this.active || (on && (this.step !== "open" || !devicePage(this.url) || this.secret))) return false;
     // Asked again (what was entered was refused): it waits on the person once more, no longer finishing.
     const again = on && this.state === "verifying";
     if (again) this.state = "browser";
@@ -501,10 +514,5 @@ export function keychainOutOfGit(env: Record<string, string>): void {
 
 /// The last few lines of what a command said, for why it failed.
 export function lastLines(said: string): string {
-  const lines = said
-    .trim()
-    .split("\n")
-    .map((l) => l.trimEnd())
-    .filter((l) => l.trim() !== "");
-  return [...lines.slice(Math.max(0, lines.length - 6)).join("\n")].slice(0, 800).join("");
+  return tailLines(said, 6, 800);
 }

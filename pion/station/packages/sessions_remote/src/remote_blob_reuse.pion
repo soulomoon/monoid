@@ -1,0 +1,281 @@
+// Same-room `sync.have` CoW blob reuse (Direction 3A): target (`sync_have_k`) + source (`dirsync_reuse_blobs_k`).
+
+let MAX_REUSE_BATCH : Int = 2000
+let MAX_REUSE_FILES_PER_SYNC : Int = 50000
+let MAX_REUSE_VERIFY_BYTES_PER_SYNC : Double = 536870912.0
+let MAX_REUSE_WALL_MS_PER_SYNC : Double = 5000.0
+
+fn is_blob_id_reuse(s : String) -> Bool {
+  if s.length() != 40 { return false }
+  for i in 0..<40 {
+    let c = s.code_unit_at(i) & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn reuse_slice(s : String, end : Int) -> String {
+  let cap = if s.length() < end { s.length() } else { end }
+  let out = StringBuilder::new()
+  for i in 0..<cap { out.write_byte((s.code_unit_at(i) & 0xFF).to_byte()) }
+  out.to_string()
+}
+
+fn RemoteCtx::sync_have_k(
+  self : RemoteCtx,
+  room : String,
+  work : String,
+  current_mirror : String,
+  syncing : String,
+  sync_id : String,
+  blobs_req : base_codec::Json,
+  check_active_k : ((effect::Exit[Unit]) -> Unit) -> Unit,
+  k : (effect::Exit[base_codec::Json]) -> Unit,
+) -> Unit {
+  let req_items = match blobs_req {
+    base_codec::Json::Arr(a) => a
+    _ => { k(effect::Exit::Failed(refusal("blobs array is required"))); return }
+  }
+  if req_items.length() > MAX_REUSE_BATCH {
+    k(effect::Exit::Failed(refusal("too many blobs in sync.have")))
+    return
+  }
+  let seen_req : Map[String, Bool] = Map::new()
+  let wanted : Array[(String, Double)] = []
+  let wanted_json : Array[base_codec::Json] = []
+  for i in 0..<req_items.length() {
+    match req_items[i] {
+      base_codec::Json::Arr(pair) => {
+        if pair.length() < 2 { k(effect::Exit::Failed(refusal("bad sync.have entry"))); return }
+        let hash = match pair[0] { base_codec::Json::Str(s) => s; _ => "" }
+        let sz = match pair[1] { base_codec::Json::Num(n, _) => n; _ => -1.0 }
+        if !is_blob_id_reuse(hash) || sz < 0.0 || sz > MAX_FILE || sz.floor() != sz {
+          k(effect::Exit::Failed(refusal("bad sync.have entry")))
+          return
+        }
+        if !seen_req.contains(hash) {
+          seen_req.set(hash, true)
+          wanted.push((hash, sz))
+          wanted_json.push(base_codec::json_arr([sessions_core::jstr(hash), sessions_core::jnum(sz)]))
+        }
+      }
+      _ => { k(effect::Exit::Failed(refusal("bad sync.have entry"))); return }
+    }
+  }
+  let blobs_dir = self.rjoin([syncing, "blobs"])
+  let budget_path = self.rjoin([syncing, "reuse_budget.json"])
+  self.mkdirs_k(blobs_dir, fn(mkex) {
+    bind_k(mkex, k, fn(_) {
+      self.remote_now_k(fn(now0ex) {
+        bind_k(now0ex, k, fn(now0) {
+          self.read_json_k(budget_path, fn(bex) {
+            let prev = match bex { effect::Exit::Succeeded(v) => v; _ => base_codec::json_null() }
+            let same_id = sessions_core::text_of(prev, "id") == sync_id
+            let mut used_files = if same_id { (as_u64(sessions_core::field_of(prev, "files"))).unwrap_or(0.0).to_int() } else { 0 }
+            let mut used_bytes = if same_id { (as_u64(sessions_core::field_of(prev, "bytes"))).unwrap_or(0.0) } else { 0.0 }
+            let started_at = if same_id { (as_u64(sessions_core::field_of(prev, "startedAt"))).unwrap_or(now0) } else { now0 }
+            let rem_wall = MAX_REUSE_WALL_MS_PER_SYNC - (now0 - started_at)
+            if used_files >= MAX_REUSE_FILES_PER_SYNC || used_bytes >= MAX_REUSE_VERIFY_BYTES_PER_SYNC || rem_wall <= 0.0 {
+              k(effect::Exit::Succeeded(base_codec::json_obj([("have", base_codec::json_arr([])), ("cow", sessions_core::jnum(0.0)), ("copy", sessions_core::jnum(0.0)), ("budgetExhausted", sessions_core::jbool(true))])))
+              return
+            }
+            self.fs_k("fs.reuse_donors", [("room", sessions_core::jstr(room)), ("selfMirror", sessions_core::jstr(current_mirror)), ("wanted", base_codec::json_arr(wanted_json)), ("maxWallMs", sessions_core::jnum(rem_wall))], None, fn(dex) {
+              let donors_json = match dex { effect::Exit::Succeeded(v) => v; _ => base_codec::json_obj([]) }
+              let donor_roots : Map[String, Option[String]] = Map::new()
+              let have : Array[base_codec::Json] = []
+              let mut cow_hits = 0
+              let mut copy_hits = 0
+              let mut exhausted = false
+              let sid_short = reuse_slice(sync_id, 8)
+              for_each_k(wanted, fn(wi, item, wk) {
+                if exhausted { wk(effect::Exit::Succeeded(())); return }
+                let (hash, sz) = item
+                self.remote_now_k(fn(n1ex) {
+                  bind_k(n1ex, wk, fn(n1) {
+                    if used_files >= MAX_REUSE_FILES_PER_SYNC || (n1 - started_at) >= MAX_REUSE_WALL_MS_PER_SYNC {
+                      exhausted = true; wk(effect::Exit::Succeeded(())); return
+                    }
+                    used_files = used_files + 1
+                    let final_blob = self.rjoin([blobs_dir, hash])
+                    self.fs_k("fs.stat", [("path", sessions_core::jstr(final_blob)), ("link", sessions_core::jbool(true))], None, fn(sex) {
+                      match sex {
+                        effect::Exit::Succeeded(base_codec::Json::Null) => ()
+                        effect::Exit::Succeeded(_) => { have.push(sessions_core::jstr(hash)); wk(effect::Exit::Succeeded(())); return }
+                        effect::Exit::Interrupted => { wk(effect::Exit::Interrupted); return }
+                        _ => ()
+                      }
+                      let cands = match sessions_core::field_of(donors_json, hash) {
+                        base_codec::Json::Arr(a) => a
+                        _ => []
+                      }
+                      if cands.length() == 0 { wk(effect::Exit::Succeeded(())); return }
+                      let mut done_hash = false
+                      for_each_k(cands, fn(ci, cand, ck) {
+                        if done_hash || exhausted { ck(effect::Exit::Succeeded(())); return }
+                        let pair = match cand { base_codec::Json::Arr(a) => a; _ => [] }
+                        if pair.length() < 3 { ck(effect::Exit::Succeeded(())); return }
+                        let donor_name = match pair[0] { base_codec::Json::Str(s) => s; _ => "" }
+                        let donor_rel = match pair[1] { base_codec::Json::Str(s) => s; _ => "" }
+                        let donor_sz = match pair[2] { base_codec::Json::Num(n, _) => n; _ => -1.0 }
+                        if donor_name.length() == 0 || donor_sz != sz { ck(effect::Exit::Succeeded(())); return }
+                        self.remote_now_k(fn(nc_ex) {
+                          bind_k(nc_ex, ck, fn(nc_now) {
+                            if used_bytes + sz > MAX_REUSE_VERIFY_BYTES_PER_SYNC || (nc_now - started_at) >= MAX_REUSE_WALL_MS_PER_SYNC {
+                              exhausted = true; ck(effect::Exit::Succeeded(())); return
+                            }
+                            let resolve_root_k = fn(rk : (Option[String]) -> Unit) -> Unit {
+                              match donor_roots.get(donor_name) {
+                                Some(cached) => rk(cached)
+                                None => {
+                                  self.file_path_k(work, donor_name, false, true, fn(fex) {
+                                    let res = match fex { effect::Exit::Succeeded(p) => Some(p); _ => None }
+                                    donor_roots.set(donor_name, res)
+                                    rk(res)
+                                  })
+                                }
+                              }
+                            }
+                            resolve_root_k(fn(root_opt) {
+                              match root_opt {
+                                None => ck(effect::Exit::Succeeded(()))
+                                Some(donor_root) => {
+                                  used_bytes = used_bytes + sz
+                                  let tmp_name = ".reuse-" + reuse_slice(hash, 12) + "-" + sid_short + "-" + wi.to_string() + "-" + ci.to_string() + ".tmp"
+                                  let tmp_path = self.rjoin([blobs_dir, tmp_name])
+                                  self.fs_k("fs.clone_verified", [("donorRoot", sessions_core::jstr(donor_root)), ("donorRel", sessions_core::jstr(donor_rel)), ("size", sessions_core::jnum(sz)), ("hash", sessions_core::jstr(hash)), ("blobsDir", sessions_core::jstr(blobs_dir)), ("tmpName", sessions_core::jstr(tmp_name))], None, fn(cvex) {
+                                    let (ok, kind) = match cvex {
+                                      effect::Exit::Succeeded(cv) => (sessions_core::truthy(sessions_core::field_of(cv, "ok")), sessions_core::text_of(cv, "kind"))
+                                      effect::Exit::Interrupted => { ck(effect::Exit::Interrupted); return }
+                                      _ => (false, "miss")
+                                    }
+                                    if !ok {
+                                      self.remote_now_k(fn(n2ex) {
+                                        let n2 = match n2ex { effect::Exit::Succeeded(v) => v; _ => started_at }
+                                        if used_bytes >= MAX_REUSE_VERIFY_BYTES_PER_SYNC || (n2 - started_at) >= MAX_REUSE_WALL_MS_PER_SYNC { exhausted = true }
+                                        ck(effect::Exit::Succeeded(()))
+                                      })
+                                      return
+                                    }
+                                    check_active_k(fn(aex) {
+                                      match aex {
+                                        effect::Exit::Succeeded(_) => {
+                                          self.fs_k("fs.rename", [("from", sessions_core::jstr(tmp_path)), ("to", sessions_core::jstr(final_blob))], None, fn(rex) {
+                                            match rex {
+                                              effect::Exit::Succeeded(_) => {
+                                                have.push(sessions_core::jstr(hash))
+                                                if kind == "cow" { cow_hits = cow_hits + 1 } else { copy_hits = copy_hits + 1 }
+                                                done_hash = true
+                                                ck(effect::Exit::Succeeded(()))
+                                              }
+                                              effect::Exit::Interrupted => ck(effect::Exit::Interrupted)
+                                              effect::Exit::Failed(_) => {
+                                                self.fs_k("fs.rm", [("path", sessions_core::jstr(tmp_path)), ("recursive", sessions_core::jbool(false)), ("force", sessions_core::jbool(true))], None, fn(_) {
+                                                  self.fs_k("fs.stat", [("path", sessions_core::jstr(final_blob)), ("link", sessions_core::jbool(true))], None, fn(s2ex) {
+                                                    match s2ex {
+                                                      effect::Exit::Succeeded(base_codec::Json::Null) => ()
+                                                      effect::Exit::Succeeded(_) => { have.push(sessions_core::jstr(hash)); done_hash = true }
+                                                      _ => ()
+                                                    }
+                                                    ck(effect::Exit::Succeeded(()))
+                                                  })
+                                                })
+                                              }
+                                            }
+                                          })
+                                        }
+                                        effect::Exit::Failed(e) => self.fs_k("fs.rm", [("path", sessions_core::jstr(tmp_path)), ("recursive", sessions_core::jbool(false)), ("force", sessions_core::jbool(true))], None, fn(_) { ck(effect::Exit::Failed(e)) })
+                                        effect::Exit::Interrupted => self.fs_k("fs.rm", [("path", sessions_core::jstr(tmp_path)), ("recursive", sessions_core::jbool(false)), ("force", sessions_core::jbool(true))], None, fn(_) { ck(effect::Exit::Interrupted) })
+                                      }
+                                    })
+                                  })
+                                }
+                              }
+                            })
+                          })
+                        })
+                      }, wk)
+                    })
+                  })
+                })
+              }, fn(wex) {
+                bind_k(wex, k, fn(_) {
+                  let next_budget = base_codec::json_obj([("id", sessions_core::jstr(sync_id)), ("files", sessions_core::jnum(used_files.to_double())), ("bytes", sessions_core::jnum(used_bytes)), ("startedAt", sessions_core::jnum(started_at))])
+                  self.write_json_k(budget_path, next_budget, fn(_) {
+                    k(effect::Exit::Succeeded(base_codec::json_obj([("have", base_codec::json_arr(have)), ("cow", sessions_core::jnum(cow_hits.to_double())), ("copy", sessions_core::jnum(copy_hits.to_double())), ("budgetExhausted", sessions_core::jbool(exhausted))])))
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+  })
+}
+
+fn dirsync_reuse_blobs_k(
+  ask_k : (String, Array[(String, base_codec::Json)], (effect::Exit[base_codec::Json]) -> Unit) -> Unit,
+  id : String,
+  blob_reuse : Bool,
+  need_list : Array[DirsyncLocal],
+  k : (effect::Exit[(Array[DirsyncLocal], base_codec::Json)]) -> Unit,
+) -> Unit {
+  if !blob_reuse || need_list.length() == 0 {
+    k(effect::Exit::Succeeded((need_list, base_codec::json_obj([("files", sessions_core::jnum(0.0)), ("bytes", sessions_core::jnum(0.0)), ("cow", sessions_core::jnum(0.0)), ("copy", sessions_core::jnum(0.0))]))))
+    return
+  }
+  let cands : Array[DirsyncLocal] = []
+  for i in 0..<need_list.length() { if need_list[i].mode != LINK_MODE { cands.push(need_list[i]) } }
+  let batches : Array[Array[base_codec::Json]] = []
+  let mut ci = 0
+  while ci < cands.length() {
+    let end = if ci + MAX_PIECES < cands.length() { ci + MAX_PIECES } else { cands.length() }
+    let batch : Array[base_codec::Json] = []
+    for j in ci..<end { batch.push(base_codec::json_arr([sessions_core::jstr(cands[j].hash), sessions_core::jnum(cands[j].size.to_double())])) }
+    batches.push(batch)
+    ci = end
+  }
+  let reused_hashes : Map[String, Bool] = Map::new()
+  let mut reused_cow = 0
+  let mut reused_copy = 0
+  let mut stop = false
+  for_each_k(batches, fn(_bi, batch, bk) {
+    if stop { bk(effect::Exit::Succeeded(())); return }
+    ask_k("sync.have", [("id", sessions_core::jstr(id)), ("blobs", base_codec::json_arr(batch))], fn(hex) {
+      match hex {
+        effect::Exit::Succeeded(res) => {
+          reused_cow = reused_cow + (sessions_core::num_of(sessions_core::jget(res, "cow"))).unwrap_or(0.0).to_int()
+          reused_copy = reused_copy + (sessions_core::num_of(sessions_core::jget(res, "copy"))).unwrap_or(0.0).to_int()
+          match sessions_core::field_of(res, "have") {
+            base_codec::Json::Arr(hits) => {
+              for hi in 0..<hits.length() {
+                match hits[hi] { base_codec::Json::Str(h) => reused_hashes.set(h, true); _ => () }
+              }
+            }
+            _ => ()
+          }
+          if sessions_core::truthy(sessions_core::field_of(res, "budgetExhausted")) { stop = true }
+          bk(effect::Exit::Succeeded(()))
+        }
+        effect::Exit::Failed(_) => { stop = true; bk(effect::Exit::Succeeded(())) }
+        effect::Exit::Interrupted => bk(effect::Exit::Interrupted)
+      }
+    })
+  }, fn(bex) {
+    bind_k(bex, k, fn(_) {
+      let remaining : Array[DirsyncLocal] = []
+      let mut reused_files = 0
+      let mut reused_bytes = 0.0
+      for i in 0..<need_list.length() {
+        let f = need_list[i]
+        if f.mode != LINK_MODE && reused_hashes.contains(f.hash) {
+          reused_files = reused_files + 1
+          reused_bytes = reused_bytes + f.size.to_double()
+        } else {
+          remaining.push(f)
+        }
+      }
+      k(effect::Exit::Succeeded((remaining, base_codec::json_obj([("files", sessions_core::jnum(reused_files.to_double())), ("bytes", sessions_core::jnum(reused_bytes)), ("cow", sessions_core::jnum(reused_cow.to_double())), ("copy", sessions_core::jnum(reused_copy.to_double()))]))))
+    })
+  })
+}

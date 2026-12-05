@@ -229,6 +229,8 @@ export class Devices {
   readonly #env: DevicesEnv;
   /// What each whole station last said of the devices attached to it and the phones lent to it, by its address.
   readonly #said = new Map<string, { workspace: string; devices: J[]; phones: J[] }>();
+  /// How many events of its list each station told: a read begun before the last one is older than it.
+  readonly #told = new Map<string, number>();
 
   constructor(env: DevicesEnv) {
     this.#env = env;
@@ -238,8 +240,10 @@ export class Devices {
   read(station: string): Effect.Effect<void, CoreError> {
     return Effect.suspend(() => {
       const at = StationAddr.parse(station);
+      // (an event told while it was on its way says what is newer: its answer is dropped then)
+      const told = this.#told.get(station) ?? 0;
       return Effect.map(Effect.orElseSucceed(this.#env.call(at, "GET", "/devices", null), () => null), (r) => {
-        if (r !== null) this.#take(station, at.workspace, r);
+        if (r !== null && (this.#told.get(station) ?? 0) === told) this.#take(station, at.workspace, r);
       });
     });
   }
@@ -247,6 +251,7 @@ export class Devices {
   /// A station's event: `devices`, those attached to it and the phones lent to it as they are now.
   heard(station: string, name: string, data: unknown): void {
     if (name !== "devices") return;
+    this.#told.set(station, (this.#told.get(station) ?? 0) + 1);
     let workspace: string;
     try {
       workspace = StationAddr.parse(station).workspace;

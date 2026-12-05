@@ -107,6 +107,9 @@ test("a prepared old message lookup serves the station, readers and search while
       const unread = station!.db.prepare(`SELECT COUNT(*) c FROM entries WHERE thread=? AND n>1 AND kind='message'
         AND letter IS NULL AND NOT (author_kind='person' AND author='viewer')`).get(thread)!.c;
       assert.equal(station!.unreadCount("viewer", thread), unread);
+      const total = station!.db.prepare(`SELECT COUNT(*) c FROM entries WHERE thread=? AND kind='message'
+        AND letter IS NULL`).get(thread)!.c;
+      assert.equal(station!.messageCount(thread), total);
       const said = station!.db.prepare(`SELECT n,author_kind,author FROM entries WHERE thread=? AND kind='message'
         AND letter IS NULL ORDER BY n DESC LIMIT 1`).get(thread) as { n: number; author_kind: string; author: string } | undefined;
       const other = said?.author_kind !== "person" ? said?.n : station!.db.prepare(`SELECT n FROM entries WHERE thread=?
@@ -158,6 +161,9 @@ test("a large old store answers while its message lookup is prepared in batches"
       const unread = station!.db.prepare(`SELECT COUNT(*) c FROM entries WHERE thread=? AND n>90 AND kind='message'
         AND letter IS NULL AND NOT (author_kind='person' AND author='viewer')`).get(thread)!.c;
       assert.equal(station!.unreadCount("viewer", thread), unread);
+      const total = station!.db.prepare(`SELECT COUNT(*) c FROM entries WHERE thread=? AND kind='message'
+        AND letter IS NULL`).get(thread)!.c;
+      assert.equal(station!.messageCount(thread), total);
       assert.equal(threadDocs(read, thread).filter((doc) => doc.kind === "message").length, expected.length);
       const chat = threadDocs(read, thread).find((doc) => doc.kind === "chat");
       assert.deepEqual([...stationDocSteps(read, dir, {}, new Set(["chat"]))].find((doc) => doc?.key === `c:${thread}`), chat);

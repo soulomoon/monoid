@@ -1,0 +1,375 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_upkeep"
+import "jscase"
+import "sql_db"
+import "station_drivers"
+import "station_replica"
+
+// The station's settings as members change them over the mesh (api/routes/workspace-settings.ts, progress.ts,
+// network.ts, agent-env.ts, context.ts, diagnostics.ts, search.ts, tools.ts): kept where Node keeps them (the store's
+// `workspace_settings` and `progress_prefs`, config.json through host_upkeep's `update_config`), what they change told
+// as Node tells it. Answered on the sessions actor, the store's one writer; what waits on another actor (the cloud
+// origin, the plane's) on the wait pool.
+
+enum SettingsRouted {
+  SettingsAnswered(host_http::Reply)
+  SettingsLater
+  SettingsNot
+}
+
+// What of a member's request a setting is changed by (a `MemberAsk`'s, `settings_ask`).
+struct SettingsAsk {
+  viewer : host_mesh::Viewer
+  method : String
+  body : String
+  headers : String
+}
+
+fn settings_ask(ask : host_mesh::MemberAsk) -> SettingsAsk { SettingsAsk::{viewer:ask.viewer,method:ask.method,body:ask.body,headers:ask.headers} }
+
+let SETTINGS_BODY_MOST : Int = 4096
+let MONOID_ORIGIN : String = "https://app.monoid.build"
+
+// Who asks' words (request.ts `langOfCore`: `stillfail-lang`, else Chinese), with the plane's brand.
+fn ask_words(w : World, data : String, ask : SettingsAsk) -> host_upkeep::Words {
+  member_words(w,data,ask.headers)
+}
+
+// `JSON.parse(body)` (`or_empty`: of `body || "{}"`), None where it is not JSON.
+fn body_of(ask : SettingsAsk, or_empty : Bool) -> Option[base_codec::Json] {
+  let text = if or_empty && ask.body == "" { "{}" } else { ask.body }
+  match base_codec::json_parse(text) { Ok(v) => Some(v); Err(_) => None }
+}
+
+fn is_obj(j : base_codec::Json) -> Bool { j is Obj(_) }
+
+// Whether `j` is a JS object (`typeof j === "object" && j !== null`: an array is one too).
+fn js_object(j : base_codec::Json) -> Bool { match j { Obj(_) | Arr(_) => true; _ => false } }
+
+// `Number.isSafeInteger(n) && n >= least`.
+fn safe_count(j : Option[base_codec::Json], least : Int64) -> Option[Int64] {
+  match j {
+    Some(Num(n,_)) if n >= least.to_double() && n <= 9007199254740991.0 && n.to_int64().to_double() == n => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn fields_drop(fields : Array[(String,base_codec::Json)], key : String) -> Unit {
+  let kept : Array[(String,base_codec::Json)] = []
+  for kv in fields { if kv.0 != key { kept.push(kv) } }
+  fields.truncate(0)
+  for kv in kept { fields.push(kv) }
+}
+
+// An object of config.json's to change (`{...raw.x}`): its fields, none where it is not an object.
+fn fields_of(j : Option[base_codec::Json]) -> Array[(String,base_codec::Json)] {
+  let out : Array[(String,base_codec::Json)] = []
+  match j { Some(Obj(f)) => { for kv in f { out.push(kv) } }; _ => () }
+  out
+}
+
+fn config_now(w : World, data : String) -> base_codec::Json { disk_json(w,data + "/config.json").unwrap_or(base_codec::json_obj([])) }
+
+// config.json changed: the overview told again (`events.overviewChanged`).
+fn overview_changed(owner : TurnOwner) -> Unit { if owner.box.try_send(Request::PublishOverview) { wake() } }
+
+fn Remoting::settings_route(self : Remoting, w : World, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, path : String) -> SettingsRouted {
+  let a = settings_ask(ask)
+  match (ask.method,path) {
+    ("GET","/workspace-settings") | ("PUT","/workspace-settings") => SettingsAnswered(workspace_settings(self.db,self.events,a))
+    ("GET","/progress") | ("PUT","/progress") => SettingsAnswered(progress_prefs(self.db,self.events,a))
+    ("PUT","/network/settings") => SettingsAnswered(network_settings(w,owner,self.plane,a))
+    ("PUT","/agent-env") => SettingsAnswered(agent_env_put(w,owner,a))
+    ("PUT","/context/settings") => SettingsAnswered(context_settings(w,owner,a))
+    ("PUT","/diagnostics/settings") => SettingsAnswered(diagnostics_settings(w,owner,a))
+    ("PUT","/search/settings") => SettingsAnswered(search_settings(w,owner,a))
+    ("GET","/tools/access") | ("PUT","/tools/access") => SettingsAnswered(tools_access(w,owner,a))
+    _ => SettingsNot
+  }
+}
+
+// ── workspace settings (workspace-settings.ts) ──
+
+fn ws_settings_of(j : base_codec::Json) -> Result[station_replica::WorkspaceSettings,String] {
+  if !js_object(j) { return Err("workspaceSettings: {agyFileInput, rev, at}") }
+  let on = match base_codec::json_get(j,"agyFileInput") { Some(Bool(b)) => b; _ => return Err("workspaceSettings: agyFileInput is a boolean") }
+  match (safe_count(base_codec::json_get(j,"rev"),1L),safe_count(base_codec::json_get(j,"at"),0L)) {
+    (Some(rev),Some(at)) => Ok(station_replica::WorkspaceSettings::{agy_file_input:on,rev:rev,at:at})
+    _ => Err("workspaceSettings: rev and at are whole numbers")
+  }
+}
+
+fn ws_settings_json(s : station_replica::WorkspaceSettings) -> base_codec::Json {
+  base_codec::json_obj([("agyFileInput",base_codec::json_bool(s.agy_file_input)),("rev",base_codec::json_int64(s.rev)),("at",base_codec::json_int64(s.at))])
+}
+
+fn workspace_settings(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk) -> host_http::Reply {
+  let v = ask.viewer
+  let ws = base_codec::json_str(v.workspace)
+  let kept = match db.first("SELECT json FROM workspace_settings WHERE ws=?1",[ws]) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r,"json")) { Ok(j) => match ws_settings_of(j) { Ok(s) => Some(s); Err(_) => None }; Err(_) => None }
+    Ok(None) => None
+    Err(_) => return said(500,"cannot read workspace settings")
+  }
+  if ask.method == "GET" {
+    if v.workspace == "" || v.sub == "" { return said(403,"workspace settings belong to a workspace") }
+    return reply(200,base_codec::json_stringify(base_codec::json_obj([("workspaceSettings",match kept { Some(s) => ws_settings_json(s); None => base_codec::json_null() })])))
+  }
+  if v.workspace == "" || v.sub == "" || !v.manages() { return said(403,"only workspace owners and admins can change workspace settings") }
+  if ask.body.to_bytes().length() > SETTINGS_BODY_MOST { return said(413,"request too large") }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let given = match ws_settings_of(prop(body,"workspaceSettings")) { Ok(s) => s; Err(e) => return said(400,e) }
+  let now = match kept { Some(was) => station_replica::newer_workspace_settings(was,given); None => given }
+  let text = base_codec::json_stringify(ws_settings_json(now))
+  let same = match kept { Some(was) => base_codec::json_stringify(ws_settings_json(was)) == text; None => false }
+  if !same {
+    if db.run("INSERT INTO workspace_settings (ws, json) VALUES (?1, ?2) ON CONFLICT (ws) DO UPDATE SET json = excluded.json",[ws,base_codec::json_str(text)]).is_err() {
+      return said(500,"cannot save workspace settings")
+    }
+    events.tell("workspaceSettings",base_codec::json_obj([("workspace",ws)]),base_codec::json_obj([("workspace",ws)]),Some("workspaceSettings\u{0}" + v.workspace))
+  }
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("workspaceSettings",ws_settings_json(now))])))
+}
+
+// ── how a person's agents are asked for progress (progress.ts) ──
+
+fn progress_of(j : base_codec::Json) -> Result[station_replica::ProgressPrefs,String] {
+  if !js_object(j) { return Err("progress: {minutes, strength, rev, at}") }
+  let minutes = match safe_count(base_codec::json_get(j,"minutes"),5L) { Some(n) if n <= 1440L => n.to_int(); _ => return Err("progress: minutes is 5 to 1440") }
+  let strength = match base_codec::json_get(j,"strength") { Some(Str("require")) => "require"; Some(Str("remind")) => "remind"; _ => return Err("progress: strength is require or remind") }
+  match (safe_count(base_codec::json_get(j,"rev"),1L),safe_count(base_codec::json_get(j,"at"),0L)) {
+    (Some(rev),Some(at)) => Ok(station_replica::ProgressPrefs::{minutes:minutes,strength:strength,rev:rev,at:at})
+    _ => Err("progress: rev and at are whole numbers")
+  }
+}
+
+fn progress_json(p : station_replica::ProgressPrefs) -> base_codec::Json {
+  base_codec::json_obj([("minutes",base_codec::json_int(p.minutes)),("strength",base_codec::json_str(p.strength)),("rev",base_codec::json_int64(p.rev)),("at",base_codec::json_int64(p.at))])
+}
+
+fn progress_prefs(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk) -> host_http::Reply {
+  let v = ask.viewer
+  if v.sub == "" { return said(403,"progress settings are a person's own") }
+  let keys = [base_codec::json_str(v.workspace),base_codec::json_str(v.sub)]
+  let kept = match db.first("SELECT json FROM progress_prefs WHERE ws=?1 AND sub=?2",keys) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r,"json")) { Ok(j) => match progress_of(j) { Ok(p) => Some(p); Err(_) => None }; Err(_) => None }
+    Ok(None) => None
+    Err(_) => return said(500,"cannot read progress settings")
+  }
+  if ask.method == "GET" {
+    return reply(200,base_codec::json_stringify(base_codec::json_obj([("progress",match kept { Some(p) => progress_json(p); None => base_codec::json_null() })])))
+  }
+  if ask.body.to_bytes().length() > SETTINGS_BODY_MOST { return said(413,"request too large") }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let given = match progress_of(prop(body,"progress")) { Ok(p) => p; Err(e) => return said(400,e) }
+  let now = match kept { Some(was) => station_replica::newer_progress(was,given); None => given }
+  let text = base_codec::json_stringify(progress_json(now))
+  let same = match kept { Some(was) => base_codec::json_stringify(progress_json(was)) == text; None => false }
+  if !same {
+    let email = base_codec::json_str(jscase::lower(jscase::trim(v.email)))
+    if db.run("INSERT INTO progress_prefs (ws, sub, email, json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ws, sub) DO UPDATE SET email = excluded.email, json = excluded.json",[keys[0],keys[1],email,base_codec::json_str(text)]).is_err() {
+      return said(500,"cannot save progress settings")
+    }
+    events.tell("progress",base_codec::json_obj([("workspace",keys[0])]),base_codec::json_obj([("workspace",keys[0]),("subs",base_codec::json_arr([keys[1]]))]),
+      Some("progress\u{0}" + v.workspace + "\u{0}" + v.sub))
+  }
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("progress",progress_json(now))])))
+}
+
+// ── the station's own settings in config.json ──
+
+fn save_config(w : World, owner : TurnOwner, change : (Array[(String,base_codec::Json)]) -> Unit) -> Result[Unit,String] {
+  host_upkeep::update_config(w,owner.data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] { change(fields); Ok(true) })
+}
+
+// The congestion controller (network.ts): saved, and set on the running endpoint for its connections from now on.
+fn network_settings(w : World, owner : TurnOwner, plane : Option[host_mesh::PlaneInbox], ask : SettingsAsk) -> host_http::Reply {
+  if !ask.viewer.manages() { return said(403,ask_words(w,owner.data,ask).tr("station.network.managersOnly",[])) }
+  let body = match body_of(ask,false) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let congestion = match body {
+    Obj(_) => match base_codec::json_get(body,"congestion") {
+      Some(Str("cubic")) => "cubic"
+      Some(Str("bbr")) => "bbr"
+      Some(_) => return said(400,"congestion: expected cubic or bbr")
+      None => return said(400,"expected congestion")
+    }
+    _ => return said(400,"expected congestion")
+  }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    let net = fields_of(base_codec::json_obj_get(fields,"network"))
+    base_codec::json_obj_set(net,"congestion",base_codec::json_str(congestion))
+    base_codec::json_obj_set(fields,"network",base_codec::json_obj(net))
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  match plane { Some(p) => { let _ = p.network_changed() }; None => () }
+  overview_changed(owner)
+  let now = if field(prop(config_now(w,owner.data),"network"),"congestion") == "cubic" { "cubic" } else { "bbr" }
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("congestion",base_codec::json_str(now))])))
+}
+
+// The variables the station's agents run with (agent-env.ts): `{text}` all of them as a .env file's lines, or `{env}` a
+// patch. Every session's process taking them now if idle, else before its next turn (hub.ts `everyChanged`).
+fn agent_env_put(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_http::Reply {
+  let words = ask_words(w,owner.data,ask)
+  if !ask.viewer.manages() { return said(403,words.tr("station.agentEnv.managersOnly",[])) }
+  let body = match body_of(ask,true) { Some(b) => if is_obj(b) { b } else { base_codec::json_obj([]) }; None => return said(400,"invalid JSON") }
+  let before = agent_env_of(config_now(w,owner.data))
+  let next = match (base_codec::json_get(body,"text"),base_codec::json_get(body,"env")) {
+    (Some(Str(text)),_) => match parse_env_text(text,before) {
+      Ok(env) => env
+      Err(e) => return said(400,match e.why {
+        "tooMany" => words.tr("station.agentEnv.tooMany",[("most",AGENT_ENV_MOST_VARS.to_string())])
+        "badName" => words.tr("station.agentEnv.badName",[("line",e.line.to_string()),("name",e.name)])
+        "tooLong" => words.tr("station.agentEnv.tooLong",[("line",e.line.to_string()),("most",AGENT_ENV_MOST_VALUE.to_string())])
+        _ => words.tr("station.agentEnv.notPair",[("line",e.line.to_string())])
+      })
+    }
+    (_,Some(Obj(patch))) => {
+      let env : Array[(String,String)] = []
+      for kv in before { env.push(kv) }
+      for kv in patch {
+        if !env_name_ok(kv.0) { return said(400,"invalid environment variable name " + kv.0) }
+        match kv.1 {
+          Null => env_drop(env,kv.0)
+          Str(value) => env_put(env,kv.0,value)
+          _ => return said(400,"env." + kv.0 + ": a string, or null to remove it")
+        }
+      }
+      env
+    }
+    _ => return said(400,"text: the variables as NAME=value lines; or env: a map of variables to a value, or null to remove one")
+  }
+  match check_agent_env(next) { Some(e) => return said(400,e); None => () }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    if next.length() > 0 { base_codec::json_obj_set(fields,"agentEnv",env_json(next)) } else { fields_drop(fields,"agentEnv") }
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  let cfg = config_now(w,owner.data)
+  if base_codec::json_stringify(env_json(agent_env_of(cfg))) != base_codec::json_stringify(env_json(before)) { every_changed(owner) }
+  overview_changed(owner)
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("env",agent_env_view(cfg))])))
+}
+
+// How a session goes on once its prompt cache is over (context.ts).
+fn context_view(cfg : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([
+    ("afreshWhenCold",base_codec::json_bool(prop(cfg,"afreshWhenCold") is Bool(true))),
+    ("afreshAbove",match prop(cfg,"afreshAbove") { Num(n,r) if n >= 0.0 && n == n && n - n == 0.0 => base_codec::Json::Num(n,r); _ => base_codec::json_int(1) }),
+  ])
+}
+
+fn context_settings(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_http::Reply {
+  if !ask.viewer.manages() { return said(403,ask_words(w,owner.data,ask).tr("station.context.managersOnly",[])) }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  if !is_obj(body) { return said(400,"expected an object") }
+  let on = base_codec::json_get(body,"afreshWhenCold")
+  let above = base_codec::json_get(body,"afreshAbove")
+  if on.is_none() && above.is_none() { return said(400,"no context setting given") }
+  match on { Some(Bool(_)) | None => (); _ => return said(400,"afreshWhenCold is true or false") }
+  match above { Some(Num(n,_)) if n >= 0.0 && n - n == 0.0 => (); None => (); _ => return said(400,"afreshAbove is a nonnegative amount in USD") }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    match on { Some(Bool(true)) => base_codec::json_obj_set(fields,"afreshWhenCold",base_codec::json_bool(true)); Some(_) => fields_drop(fields,"afreshWhenCold"); None => () }
+    match above { Some(Num(n,r)) => if n == 1.0 { fields_drop(fields,"afreshAbove") } else { base_codec::json_obj_set(fields,"afreshAbove",base_codec::Json::Num(n,r)) }; _ => () }
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  overview_changed(owner)
+  reply(200,base_codec::json_stringify(context_view(config_now(w,owner.data))))
+}
+
+// Whether the station's log goes to the cloud (diagnostics.ts): `telemetry.logs`, on unless false.
+fn diagnostics_settings(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_http::Reply {
+  if !ask.viewer.manages() { return said(403,ask_words(w,owner.data,ask).tr("station.context.managersOnly",[])) }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let on = match base_codec::json_get(body,"logs") { Some(Bool(b)) if is_obj(body) => b; _ => return said(400,"logs is true or false") }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    let t = fields_of(base_codec::json_obj_get(fields,"telemetry"))
+    if on { fields_drop(t,"logs") } else { base_codec::json_obj_set(t,"logs",base_codec::json_bool(false)) }
+    if t.length() > 0 { base_codec::json_obj_set(fields,"telemetry",base_codec::json_obj(t)) } else { fields_drop(fields,"telemetry") }
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  overview_changed(owner)
+  let logs = !(prop(prop(config_now(w,owner.data),"telemetry"),"logs") is Bool(false))
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("logs",base_codec::json_bool(logs))])))
+}
+
+// Whether the station's search finds the machine's person's own things too (search.ts `search.personal`).
+fn search_settings(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_http::Reply {
+  if !ask.viewer.manages() { return said(403,"only the workspace's owners and admins set what the station's search finds") }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let personal = match base_codec::json_get(body,"personal") { Some(Bool(b)) if is_obj(body) => b; _ => return said(400,"personal is true or false") }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    let s = fields_of(base_codec::json_obj_get(fields,"search"))
+    base_codec::json_obj_set(s,"personal",base_codec::json_bool(personal))
+    base_codec::json_obj_set(fields,"search",base_codec::json_obj(s))
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  overview_changed(owner)
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("personal",base_codec::json_bool(personal))])))
+}
+
+// How far the control plane's device tools may go here (tools.ts, device/tools.ts `READ_OPS`, `ABOUT`).
+fn tools_view(access : String) -> base_codec::Json {
+  let strs = fn(xs : Array[String]) -> base_codec::Json { let out : Array[base_codec::Json] = []; for x in xs { out.push(base_codec::json_str(x)) }; base_codec::json_arr(out) }
+  base_codec::json_obj([
+    ("access",base_codec::json_str(access)),
+    ("levels",strs(["off","read","full"])),
+    ("read_ops",strs(["fs.read","fs.list","fs.stat","runtime.probe","process.list","process.tail","session.status"])),
+    ("about",base_codec::json_obj([
+      ("off",base_codec::json_str("The control plane's agents cannot use this machine.")),
+      ("read",base_codec::json_str("Agents can read every file this machine's user can read, except the station's own data, and see processes, runtimes and chat states.")),
+      ("full",base_codec::json_str("Agents can also run commands, write files, manage processes and start chats as this machine's user.")),
+    ])),
+  ])
+}
+
+fn tools_access(w : World, owner : TurnOwner, ask : SettingsAsk) -> host_http::Reply {
+  if ask.method == "GET" {
+    let access = match field(prop(config_now(w,owner.data),"tools"),"access") { "read" => "read"; "full" => "full"; _ => "off" }
+    return reply(200,base_codec::json_stringify(tools_view(access)))
+  }
+  if !ask.viewer.manages() { return said(403,"only the workspace's owners and admins set the device tools' access") }
+  let body = match body_of(ask,true) { Some(b) => b; None => return said(400,"invalid JSON") }
+  let access = match base_codec::json_get(body,"access") { Some(Str(a)) if is_obj(body) && (a == "off" || a == "read" || a == "full") => a; _ => return said(400,"access is one of off, read, full") }
+  match save_config(w,owner,fn(fields : Array[(String,base_codec::Json)]) -> Unit {
+    let t = fields_of(base_codec::json_obj_get(fields,"tools"))
+    base_codec::json_obj_set(t,"access",base_codec::json_str(access))
+    base_codec::json_obj_set(fields,"tools",base_codec::json_obj(t))
+  }) { Err(e) => return said(400,e); Ok(_) => () }
+  overview_changed(owner)
+  reply(200,base_codec::json_stringify(tools_view(access)))
+}
+
+// What every runtime process starts with changed (hub.ts `everyChanged`): each idle one ends now, one under a turn
+// before its next (its settings no longer the ones it was started for).
+fn every_changed(owner : TurnOwner) -> Unit {
+  for key in owner.warm.keys() {
+    match owner.warm.get(key) {
+      Some(r) => if r.idle_at >= 0L { host_runtime::cancel(r.stop) } else { r.signature = "" }
+      None => ()
+    }
+  }
+  // (and those left running by the process before, idle by then: never taken up with what they started with)
+  let runners = station_drivers::runners_dir(owner.data,"/")
+  let now = clock_monotonic_us() / 1000L
+  for id in owner.left.keys() {
+    if end_left_runner_hard(runners,id).is_ok() { let _ = owner.left.remove(id) } else { owner.keep_left(id,now) }
+  }
+}
+
+// ── off the actor ──
+
+// A switch of the cloud origin to monoid's, kept by the plane, which owns cloud.json.
+struct MemberSettingsJob {
+  ask : host_mesh::MemberAsk
+  plane : host_mesh::PlaneInbox
+  words : host_upkeep::Words
+  box : host_runtime::Mailbox[Request]
+}
+
+fn MemberSettingsJob::run(self : MemberSettingsJob) -> Unit {
+  match self.plane.switch_origin(MONOID_ORIGIN) {
+    Ok(changed) => {
+      if changed && self.box.try_send(Request::PublishOverview) { wake() }
+      self.ask.answer(200,"application/json",base_codec::json_stringify(base_codec::json_obj([("origin",base_codec::json_str(MONOID_ORIGIN))])))
+    }
+    Err((409,_)) => self.ask.answer(409,"application/json",said(409,self.words.tr("station.cloudOrigin.cannot",[])).body)
+    Err((code,e)) => self.ask.answer(code,"application/json",said(code,e).body)
+  }
+}

@@ -1,0 +1,170 @@
+// A file sent up into a station's drive a part at a time (`drive.upload.part`, 1:1 with `client/core-ts/src/core/calls.ts`
+// `drive.upload.part`, `client/core-ts/src/station/calls.ts` `handlers.driveUploadPart` and
+// `client/core-ts/src/station/requests.ts` `driveUploadPart`): a part's bytes beside the call put at `offset` of the file
+// `id` names (`PUT /drive/upload?root=&path=&id=&offset=&total=(&replace=1)`), answered `{have, entry}`: how much the
+// station has, and once it is whole and in its place its entry, the folder it went into read again first. A part that
+// left a gap, or whose earlier parts the station let go of (`409 upload_lost`), is answered with what it has (`have`), the
+// next part to start there. A protected write: refused where its station may not be written now; its answer taken only
+// while the account, the station's reading and its workspace's `authGen` stand, else `auth_stale`.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+
+/// `drive.upload.part {station, root, path, id, offset, total, replace?}` with the part's bytes beside it.
+fn ClientCore::call_drive_upload_part(self : ClientCore, id : Int64, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  let p = match read_params(self.lang, params, [
+    param("station", ParamKind::Str, ParamMode::Req),
+    param("root", ParamKind::Str, ParamMode::Req),
+    param("path", ParamKind::Str, ParamMode::Req),
+    param("id", ParamKind::Str, ParamMode::Req),
+    param("offset", ParamKind::U64, ParamMode::Req),
+    param("total", ParamKind::U64, ParamMode::Req),
+    param("replace", ParamKind::Bool, ParamMode::Default),
+  ]) {
+    Ok(p) => p
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let st = param_str(p, "station")
+  match station_addr_error(self.lang, st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  match self.write_refused(st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  if self.station_transport_of(st).is_none() {
+    return Some(protocol::CoreEvent::Err(id, if self.station_read_open(st) { self.drive_up_offline(st) } else { self.gate_err() }))
+  }
+  if !self.station_read_open(st) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  let root = param_str(p, "root")
+  let path = param_str(p, "path")
+  let offset = param_num(p, "offset").to_int64()
+  let body = match bytes {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+  let asked = "/drive/upload?root=" + encode_uri_component(root) + "&path=" + encode_uri_component(path) + "&id=" +
+  encode_uri_component(param_str(p, "id")) + "&offset=" + offset.to_string() + "&total=" + param_num(p, "total").to_int64().to_string() +
+  (if param_bool(p, "replace") { "&replace=1" } else { "" })
+  // (a part with bytes goes as bulk, as `requests.ts` marks it)
+  let bulk = body.length() > 0
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  let epoch = self.account_epoch
+  let stands = fn() -> Bool { self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) }
+  let stale = protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") })
+  let _ = self.station_bytes_k(st, "PUT", asked, body, bulk, "drive-upload-part", fn(got : StationGot) -> Unit {
+    match got {
+      StationGot::Answered(status, data) => {
+        let have_said = match base_codec::json_get(data, "have") {
+          Some(base_codec::Json::Num(n, _)) => Some(n)
+          _ => None
+        }
+        let lost = match base_codec::json_get(data, "code") {
+          Some(base_codec::Json::Str("upload_lost")) => status == 409
+          _ => false
+        }
+        if lost {
+          self.reply_later(protocol::CoreEvent::Ok(id, drive_up_answer(have_said.unwrap_or(0.0), base_codec::json_null()), None))
+        } else if status < 200 || status >= 300 {
+          self.reply_later(protocol::CoreEvent::Err(id, self.station_refusal(status, data)))
+        } else {
+          let have = have_said.unwrap_or((offset + body.length().to_int64()).to_double())
+          let entry = match base_codec::json_get(data, "entry") {
+            Some(e) => e
+            None => base_codec::json_null()
+          }
+          match entry {
+            base_codec::Json::Null => self.reply_later(protocol::CoreEvent::Ok(id, drive_up_answer(have, entry), None))
+            _ => {
+              // (whole: the folder it went into, as it is now, before the call answers: `afterWrite`'s `drive`)
+              let topic = protocol::Topic::{
+                name: "drive",
+                params: [("station", base_codec::json_str(st)), ("root", base_codec::json_str(root)), ("path", base_codec::json_str(drive_folder_of(path)))],
+              }
+              self.drive_read(topic, fn() -> Unit {
+                self.reply_later(if stands() { protocol::CoreEvent::Ok(id, drive_up_answer(have, entry), None) } else { stale })
+              })
+            }
+          }
+        }
+      }
+      StationGot::NotAnswered(why) => self.reply_later(protocol::CoreEvent::Err(id, self.drive_transfer_unreached(st, why)))
+    }
+  }, on_drop=fn() -> Unit { self.reply_later(stale) })
+  None
+}
+
+/// One request of station `st` with `bytes` as its body (`requests.ts` `exchange` of an `application/octet-stream`;
+/// `bulk` marks it as such, `stillfail-bulk`), as `station_send_k` sends one with JSON: only where the station may be
+/// read and written now and its transport mounted (false, nothing sent, otherwise), looked at again as its task runs,
+/// `k` called only while what it was asked under stands, `on_drop` where it moved on.
+fn ClientCore::station_bytes_k(
+  self : ClientCore,
+  st : String,
+  method : String,
+  path : String,
+  bytes : Bytes,
+  bulk : Bool,
+  label : String,
+  k : (StationGot) -> Unit,
+  on_drop~ : () -> Unit = fn() -> Unit { () },
+) -> Bool {
+  if !self.station_read_open(st) || self.write_refused(st).is_some() {
+    return false
+  }
+  let tr = match self.station_transport_of(st) {
+    Some(t) => t
+    None => return false
+  }
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  let epoch = self.account_epoch
+  let stands = fn() -> Bool { self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) }
+  let headers = if bulk { [("content-type", "application/octet-stream"), ("stillfail-bulk", "1")] } else { [("content-type", "application/octet-stream")] }
+  let _ = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if !stands() || self.write_refused(st).is_some() {
+      fk(effect::Exit::Succeeded(()))
+      on_drop()
+      return
+    }
+    (tr.request_k)(method, path, headers, bytes, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      if !stands() {
+        on_drop()
+        return
+      }
+      match ex {
+        effect::Exit::Succeeded(r) => {
+          let said = if r.body.length() == 0 {
+            base_codec::json_obj([])
+          } else {
+            match base_codec::json_parse(bytes_to_str(r.body)) {
+              base_codec::JsonParseResult::Ok(j) => j
+              base_codec::JsonParseResult::Err(_) => base_codec::json_obj([("error", base_codec::json_str(bytes_to_str(r.body)))])
+            }
+          }
+          k(StationGot::Answered(r.status, said))
+        }
+        effect::Exit::Failed(e) => k(StationGot::NotAnswered(effect_error_text(e)))
+        effect::Exit::Interrupted => on_drop()
+      }
+    })
+  })
+  true
+}
+
+/// `{have, entry}` as `driveUploadPart` answers it.
+fn drive_up_answer(have : Double, entry : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([("have", base_codec::json_num(have)), ("entry", entry)])
+}
+
+/// A station with no link up, said by its name.
+fn ClientCore::drive_up_offline(self : ClientCore, st : String) -> protocol::CoreError {
+  protocol::CoreError::{ code: "offline", message: i18n::tr(self.lang, "core-views.station.offline", [("name", self.station_display_name(st))]) }
+}

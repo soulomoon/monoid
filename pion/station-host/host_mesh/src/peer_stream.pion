@@ -1,0 +1,806 @@
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "host_shim"
+import "mesh_door"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// A request's bytes of any size, both ways, a piece in memory at a time (station/src/mesh/peer.ts `sendBytes`,
+// `Incoming`; replica/sending.ts `receiveFile`): a file asked with (`ask_file`) is read a piece at a time as the stream
+// takes it while concurrently listening for an early answer (`Promise.race([sending, answered])`); the bytes after a
+// request of a method its part takes as a file (`serve`'s `spooled`) are written as they come, hashed as they are
+// written, into a file of their own in the part's spool directory under the data directory as it really is, created
+// there alone, which the part is handed by its path and takes away; whatever is left there is removed once it is
+// answered, and all of it as the part registers (a station killed as bytes came leaves none for its next start). Only a
+// request the part's gate admits is written at all; any refusal, disk-budget breach, write error or cancellation
+// immediately cleans up the temporary file and reservation without draining the rest of the stream to EOF.
+
+// What one write to a stream carries of a file (Node's 64 KiB `PIECE`, four of them: fewer calls through the plane).
+let FILE_PIECE : Int64 = 262144L
+// The most a spooled request may carry: past it, refused (the hand-over said its room before; this is its backstop).
+let SPOOL_MOST : Int64 = 68719476736L
+// What a spool leaves free on its disk at the least (handover.ts HEADROOM: a full disk fails all else the station
+// writes), enforced pre-write across all concurrent writers on the same filesystem (`SpoolBudget`) and refreshed at
+// least every `SPOOL_LOOK` bytes or whenever effective headroom approaches the floor.
+let SPOOL_FLOOR : Int64 = 1073741824L
+let SPOOL_LOOK : Int64 = 16777216L
+// How long an asker of a file waits for its answer at the most: the plane answers it within its own deadlines (each
+// piece taken within 30 s, the answer within 30 s after the last; a stop answers what is queued), so this only stands
+// for a plane gone.
+let FILE_WAIT_MS : Int64 = 21600000L
+// Stream reset codes matching station/src/mesh/peer.ts (`STOPPED`, `FAILED`).
+let STREAM_STOPPED : Int = 1
+let STREAM_FAILED : Int = 2
+
+// The bytes after a spooled request as its part is handed them: the file they were written into and their SHA-256
+// (hex); or, `error` not empty, why they were not kept (not admitted, this station's disk failing them), nothing kept.
+pub struct Spooled {
+  pub path : String
+  pub sha256 : String
+  pub error : String
+}
+
+// Which requests a part's spool takes bytes of, as the part says (its own thread) and the plane asks (its): by the
+// station asking, the workspace it was admitted in and the request's `id`. Active streams attach their `CancelToken`
+// when admitted so closing or resetting the gate immediately cancels in-flight writes.
+// Lock order: `open` then `watches` (never reversed).
+pub struct SpoolGate {
+  open : Mutex[Array[String]]
+  watches : Mutex[Map[Int64, (String, host_runtime::CancelToken)]]
+  next_id : AtomicInt
+  rig_check : Option[Channel[(String, String, String, Channel[Result[Unit, String]])]]
+}
+
+pub fn SpoolGate::new() -> SpoolGate {
+  SpoolGate::{ open: Mutex::new([]), watches: Mutex::new(Map::new()), next_id: AtomicInt::new(0), rig_check: None }
+}
+
+pub fn SpoolGate::for_rig_check(ch : Channel[(String, String, String, Channel[Result[Unit, String]])]) -> SpoolGate {
+  SpoolGate::{ open: Mutex::new([]), watches: Mutex::new(Map::new()), next_id: AtomicInt::new(0), rig_check: Some(ch) }
+}
+
+fn gate_key(peer : String, ws : String, id : String) -> String { peer + "\n" + ws + "\n" + id }
+
+// The requests of `id` from station `peer` in workspace `ws` taken (`true`) or not any more.
+// Closing a key immediately cancels all attached in-flight stream tokens for that key.
+pub fn SpoolGate::set(self : SpoolGate, peer : String, ws : String, id : String, open : Bool) -> Unit {
+  let key = gate_key(peer, ws, id)
+  let was = self.open.lock()
+  let now : Array[String] = []
+  for k in was { if k != key { now.push(k) } }
+  if open { now.push(key) }
+  self.open.set(now)
+  let to_cancel : Array[host_runtime::CancelToken] = []
+  if !open {
+    let wm = self.watches.lock()
+    for wid in wm.keys() {
+      match wm.get(wid) {
+        Some((k, tok)) if k == key => {
+          let _ = wm.remove(wid)
+          to_cancel.push(tok)
+        }
+        _ => ()
+      }
+    }
+    self.watches.unlock()
+  }
+  self.open.unlock()
+  for tok in to_cancel { host_runtime::cancel(tok) }
+}
+
+// Only these are taken, all others not. Any in-flight stream whose key is no longer open is cancelled immediately.
+pub fn SpoolGate::reset(self : SpoolGate, open : Array[(String,String,String)]) -> Unit {
+  let now : Array[String] = []
+  for o in open { let (p, w, i) = o; now.push(gate_key(p, w, i)) }
+  let _ = self.open.lock()
+  self.open.set(now)
+  let to_cancel : Array[host_runtime::CancelToken] = []
+  let wm = self.watches.lock()
+  for wid in wm.keys() {
+    match wm.get(wid) {
+      Some((k, tok)) if !now.contains(k) => {
+        let _ = wm.remove(wid)
+        to_cancel.push(tok)
+      }
+      _ => ()
+    }
+  }
+  self.watches.unlock()
+  self.open.unlock()
+  for tok in to_cancel { host_runtime::cancel(tok) }
+}
+
+pub fn SpoolGate::admits(self : SpoolGate, peer : String, ws : String, id : String) -> Bool {
+  let key = gate_key(peer, ws, id)
+  let open = self.open.lock()
+  let found = open.contains(key)
+  self.open.unlock()
+  found
+}
+
+// Atomically checks admission and attaches `token` so a concurrent drop/reset cancels it without a TOCTOU window.
+// Returns a non-zero watch id when admitted, or 0L when refused.
+fn SpoolGate::admit_watch(self : SpoolGate, peer : String, ws : String, id : String, token : host_runtime::CancelToken) -> Int64 {
+  let key = gate_key(peer, ws, id)
+  let open = self.open.lock()
+  if !open.contains(key) {
+    self.open.unlock()
+    return 0L
+  }
+  let wid = (self.next_id.fetch_add(1) + 1).to_int64()
+  let wm = self.watches.lock()
+  wm.set(wid, (key, token))
+  self.watches.unlock()
+  self.open.unlock()
+  wid
+}
+
+fn SpoolGate::unwatch(self : SpoolGate, wid : Int64) -> Unit {
+  if wid == 0L { return }
+  let wm = self.watches.lock()
+  let _ = wm.remove(wid)
+  self.watches.unlock()
+}
+
+fn SpoolGate::active_watches(self : SpoolGate) -> Int {
+  let wm = self.watches.lock()
+  let n = wm.length()
+  self.watches.unlock()
+  n
+}
+
+struct FsBudget {
+  mut reserved : Int64
+  mut last_free : Int64
+  mut spent_since : Int64
+  mut has_sample : Bool
+}
+
+// Shared per-filesystem pre-write disk headroom budget (default 1 GiB floor).
+// Tracks in-flight pre-write reservations (`reserved`) and bytes committed since the last `statvfs` sample
+// (`spent_since`) per filesystem key (`st_dev`, falling back to canonical path when `st_dev` is 0).
+// Fails closed whenever `disk_of_json` / `statvfs` or filesystem identification fails.
+struct SpoolBudget {
+  fs : Mutex[Map[String, FsBudget]]
+  probe : Option[(String) -> Option[Int64]]
+}
+
+fn SpoolBudget::new() -> SpoolBudget {
+  SpoolBudget::{ fs: Mutex::new(Map::new()), probe: None }
+}
+
+fn SpoolBudget::with_probe(probe : (String) -> Option[Int64]) -> SpoolBudget {
+  SpoolBudget::{ fs: Mutex::new(Map::new()), probe: Some(probe) }
+}
+
+fn disk_free_bytes(path : String) -> Option[Int64] {
+  let raw = match station_sys::disk_of_json(path) { Some(t) => t; None => return None }
+  let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => return None }
+  match base_codec::json_get(j, "free") {
+    Some(Num(n, _)) => {
+      if n != n || n < 0.0 { return None }
+      if n >= 9223372036854775000.0 { Some(9223372036854775807L) } else { Some(n.to_int64()) }
+    }
+    _ => None
+  }
+}
+
+fn fs_key_of(path : String, root : String) -> Option[String] {
+  let raw = match station_sys::lstat_raw(path) { Some(s) => s; None => return None }
+  let parts = raw.split("|")
+  if parts.length() < 5 || parts[4] == "" { return None }
+  if parts[4] != "0" {
+    Some("dev:" + parts[4])
+  } else {
+    Some("path:" + station_sys::realpath(root).unwrap_or(root))
+  }
+}
+
+fn SpoolBudget::reserve(self : SpoolBudget, fs_key : String, path : String, need : Int64, floor : Int64) -> Result[Unit, String] {
+  if fs_key == "" {
+    return Err("this station cannot identify the spool filesystem: it takes no more files now")
+  }
+  let map = self.fs.lock()
+  let st = match map.get(fs_key) {
+    Some(v) => v
+    None => FsBudget::{ reserved: 0L, last_free: 0L, spent_since: 0L, has_sample: false }
+  }
+  let projected_used = st.spent_since + st.reserved + need
+  let near_floor = !st.has_sample || st.last_free < projected_used || (st.last_free - projected_used) < floor
+  let must_probe = near_floor || need == 0L || (st.spent_since + need) >= SPOOL_LOOK
+  if must_probe {
+    let queried = match self.probe { Some(f) => f(path); None => disk_free_bytes(path) }
+    match queried {
+      None => {
+        st.has_sample = false
+        map.set(fs_key, st)
+        self.fs.unlock()
+        return Err("this station cannot check free disk space: it takes no more files now")
+      }
+      Some(free) => {
+        st.last_free = free
+        st.spent_since = 0L
+        st.has_sample = true
+      }
+    }
+  }
+  let used = st.spent_since + st.reserved + need
+  if st.last_free < used || (st.last_free - used) < floor {
+    map.set(fs_key, st)
+    self.fs.unlock()
+    return Err("this station's disk has less than " + (floor / 1048576L).to_string() + " MiB free: it takes no more files now")
+  }
+  st.reserved = st.reserved + need
+  map.set(fs_key, st)
+  self.fs.unlock()
+  Ok(())
+}
+
+fn SpoolBudget::commit(self : SpoolBudget, fs_key : String, bytes : Int64) -> Unit {
+  if fs_key == "" || bytes <= 0L { return }
+  let map = self.fs.lock()
+  match map.get(fs_key) {
+    Some(st) => {
+      st.reserved = if st.reserved > bytes { st.reserved - bytes } else { 0L }
+      st.spent_since = st.spent_since + bytes
+      map.set(fs_key, st)
+    }
+    None => ()
+  }
+  self.fs.unlock()
+}
+
+fn SpoolBudget::release(self : SpoolBudget, fs_key : String, bytes : Int64, invalidate : Bool = false) -> Unit {
+  if fs_key == "" { return }
+  let map = self.fs.lock()
+  match map.get(fs_key) {
+    Some(st) => {
+      if bytes > 0L {
+        st.reserved = if st.reserved > bytes { st.reserved - bytes } else { 0L }
+      }
+      if invalidate {
+        st.has_sample = false
+        st.spent_since = 0L
+      }
+      map.set(fs_key, st)
+    }
+    None => ()
+  }
+  self.fs.unlock()
+}
+
+fn SpoolBudget::total_reserved(self : SpoolBudget) -> Int64 {
+  let map = self.fs.lock()
+  let mut sum = 0L
+  for k in map.keys() {
+    match map.get(k) { Some(st) => { sum = sum + st.reserved }; None => () }
+  }
+  self.fs.unlock()
+  sum
+}
+
+// The bytes after one request, written and hashed as they come; `handle` 0 and `error` set: rejected/aborted.
+struct Spool {
+  mut handle : Int64
+  path : String
+  rel : String
+  root : String
+  fs_key : String
+  mut size : Int64
+  max_bytes : Int64
+  mut looked : Int64
+  floor : Int64
+  budget : SpoolBudget
+  cancel : host_runtime::CancelToken
+  hash : crypto::Sha256
+  // Why it is not taken (not admitted, its file not made or not written, disk budget breached, cancelled).
+  mut error : String
+}
+
+fn spool_open(
+  root : String,
+  dir : String,
+  serial : Int64,
+  wall : Int64,
+  floor : Int64 = SPOOL_FLOOR,
+  max_bytes : Int64 = SPOOL_MOST,
+  budget : Option[SpoolBudget] = None,
+  cancel : Option[host_runtime::CancelToken] = None,
+) -> Spool {
+  let b = budget.unwrap_or(SpoolBudget::new())
+  let tok = cancel.unwrap_or(host_runtime::CancelToken::new())
+  if host_runtime::cancelled(tok) {
+    return spool_refused(root, "stream cancelled", budget=Some(b), cancel=Some(tok))
+  }
+  let name = wall.to_string() + "-" + (if serial < 0L { -serial } else { serial }).to_string() + ".part"
+  let rel = dir + "/" + name
+  match station_sys::create_excl_open_under_nofollow(root, rel) {
+    Ok(h) => {
+      let full = root + "/" + rel
+      let fs_key = match fs_key_of(full, root) {
+        Some(k) => k
+        None => {
+          let _ = station_sys::file_rw_close(h)
+          let _ = station_sys::unlink_under_nofollow(root, rel)
+          return spool_refused(root, "this station cannot identify the spool filesystem: it takes no more files now", budget=Some(b), cancel=Some(tok))
+        }
+      }
+      let s = Spool::{
+        handle: h,
+        path: full,
+        rel: rel,
+        root: root,
+        fs_key: fs_key,
+        size: 0L,
+        max_bytes: max_bytes,
+        looked: 0L,
+        floor: floor,
+        budget: b,
+        cancel: tok,
+        hash: crypto::Sha256::new(),
+        error: "",
+      }
+      match s.budget.reserve(s.fs_key, s.path, 0L, s.floor) {
+        Ok(_) => ()
+        Err(why) => s.fail(why)
+      }
+      s
+    }
+    Err(rc) => spool_refused(root, "this station cannot take a file now (" + rc.to_string() + ")", budget=Some(b), cancel=Some(tok))
+  }
+}
+
+// Bytes nothing of which is written, `why` reported immediately without draining EOF.
+fn spool_refused(
+  root : String,
+  why : String,
+  budget : Option[SpoolBudget] = None,
+  cancel : Option[host_runtime::CancelToken] = None,
+) -> Spool {
+  Spool::{
+    handle: 0L,
+    path: "",
+    rel: "",
+    root: root,
+    fs_key: "",
+    size: 0L,
+    max_bytes: SPOOL_MOST,
+    looked: 0L,
+    floor: SPOOL_FLOOR,
+    budget: budget.unwrap_or(SpoolBudget::new()),
+    cancel: cancel.unwrap_or(host_runtime::CancelToken::new()),
+    hash: crypto::Sha256::new(),
+    error: why,
+  }
+}
+
+fn Spool::put(self : Spool, chunk : Bytes) -> Unit {
+  if self.error != "" { return }
+  if host_runtime::cancelled(self.cancel) {
+    self.fail("stream cancelled")
+    return
+  }
+  if chunk.length() == 0 { return }
+  let need = chunk.length().to_int64()
+  if self.size + need > self.max_bytes {
+    self.fail(if self.max_bytes < SPOOL_MOST { "file limit exceeded" } else { "more came than one file here may be" })
+    return
+  }
+  match self.budget.reserve(self.fs_key, self.path, need, self.floor) {
+    Ok(_) => ()
+    Err(why) => {
+      self.fail(why)
+      return
+    }
+  }
+  match station_sys::file_pwrite(self.handle, self.size, chunk) {
+    Ok(_) => {
+      self.budget.commit(self.fs_key, need)
+      self.size = self.size + need
+      self.hash.update(chunk)
+      if self.size - self.looked >= SPOOL_LOOK { self.looked = self.size }
+    }
+    Err(rc) => {
+      self.budget.release(self.fs_key, need, invalidate=true)
+      self.fail("this station could not write what came (" + rc.to_string() + ")")
+    }
+  }
+}
+
+fn Spool::fail(self : Spool, why : String) -> Unit {
+  if self.error == "" { self.error = why }
+  self.discard()
+}
+
+// All of it came (or failed early): its file closed, to be handed on by its path with its hash, or why it was not kept.
+fn Spool::finish(self : Spool) -> Spooled {
+  if self.error == "" && host_runtime::cancelled(self.cancel) {
+    self.fail("stream cancelled")
+  }
+  if self.error == "" {
+    let h = self.handle
+    self.handle = 0L
+    if !station_sys::file_rw_close(h) { self.fail("this station could not write what came") }
+  }
+  if self.error != "" { return Spooled::{ path: "", sha256: "", error: self.error } }
+  Spooled::{ path: self.path, sha256: self.hash.finalize_hex(), error: "" }
+}
+
+// Its file closed and removed, if it is still there (the part may have taken it away).
+fn Spool::discard(self : Spool) -> Unit {
+  if self.handle > 0L { let _ = station_sys::file_rw_close(self.handle); self.handle = 0L }
+  if self.rel != "" {
+    let removed = station_sys::unlink_under_nofollow(self.root, self.rel)
+    if removed.is_ok() && self.fs_key != "" {
+      self.budget.release(self.fs_key, 0L, invalidate=true)
+    }
+  }
+}
+
+// What earlier runs of this station left in a spool directory, removed.
+fn spool_clear(root : String, dir : String) -> Unit {
+  if root == "" || dir == "" { return }
+  for name in station_sys::read_dir(root + "/" + dir).unwrap_or([]) {
+    if name == "." || name == ".." { continue }
+    let _ = station_sys::unlink_under_nofollow(root,dir + "/" + name)
+  }
+}
+
+// The data directory as it really is: the spool is walked from it without following a link, and a data directory is
+// often named through one.
+fn spool_root(data : String) -> String {
+  if data == "" { return "" }
+  station_sys::realpath(data).unwrap_or(data)
+}
+
+// Asks station `peer` `request` with the bytes of `file` (opened by the asker, as it is now: `size` of them go) after
+// its head, waited for on the calling thread (never an actor's). The plane reads it a piece at a time as the stream
+// takes it and closes it once the ask ended, whatever way. A file that ends before `size` fails it ("got shorter");
+// one that changed as it was read is refused there by its hash. `unreached` as for `ask_to`.
+pub fn PlaneInbox::ask_file(self : PlaneInbox, ws : Option[String], peer : String, request : base_codec::Json, file : station_sys::ReadOnlyFile) -> PeerReply {
+  let queue = ReplyQueue::new(1)
+  let message = PlaneMessage::AskFile(ws,peer,base_codec::json_stringify(request),file.handle,file.size,Reply::{queue:queue,token:0L,wake:0L})
+  if !self.input.send(move message) {
+    let _ = file.close()
+    return PeerReply::{token:0L,result:Err("station mesh stopped"),unreached:false}
+  }
+  match queue.recv_timeout(FILE_WAIT_MS) {
+    Ok(Some(r)) => r
+    Ok(None) => PeerReply::{token:0L,result:Err("station mesh stopped"),unreached:false}
+    Err(_) => PeerReply::{token:0L,result:Err("peer request timed out"),unreached:true}
+  }
+}
+
+// A message left in the plane's inbox as it stopped: whoever waits on it told the mesh stopped, a file it carried
+// closed.
+fn refuse_left(message : PlaneMessage) -> Unit {
+  let gone : Result[PeerAnswer,String] = Err("station mesh stopped")
+  match message {
+    AskFile(_,_,_,handle,size,reply) => { let _ = station_sys::ReadOnlyFile::{handle:handle,size:size}.close(); reply.tell(gone) }
+    Ask(_,_,_,_,_,reply) => reply.tell(gone)
+    ConnectorStream(_,_,_,body,_,reply) => { close_connector_body(body); reply.tell(gone) }
+    List(_,_,reply) => reply.tell(gone)
+    Fanout(_,_,_,reply) => reply.tell(gone)
+    MeshRosters(reply) => reply.tell(gone)
+    MeshOp(_,_,reply) => reply.tell(gone)
+    WaysRelays(_,_,_,_,reply) => reply.tell(gone)
+    RescueTarget(_,_,reply) => reply.tell(gone)
+    RescueDial(_,_,_,reply) => reply.tell(gone)
+    Forward(_,reply) => reply.tell(gone)
+    Roster(_,reply) => reply.tell(gone)
+    Rosters(reply) => reply.tell(gone)
+    Stop(done) => { let _ = done.send(true) }
+    CommitRigDue(_,_,reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigPendingLock(_,_,reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigFullPending(_,_,reply) => { let _ = reply.send(Err("station mesh stopped")) }
+    PersistRigPending(_,_,_,_,_,_,reply) => { let _ = reply.send(Err((503, "station mesh stopped"))) }
+    VerifyRigAdd(_,_,reply) => { let _ = reply.send(Some(false)) }
+    TakeRigAdd(_,_,_,_,_,reply) => { let _ = reply.send(Err((503, "plane actor stopped"))) }
+    ReloadCloud(reply) => { let _ = reply.send(()) }
+    SwitchOrigin(_,reply) => { let _ = reply.send(Err((503, "station mesh stopped"))) }
+    _ => ()
+  }
+}
+
+// The next piece of the file an ask sends, or its stream finished once all went.
+fn Plane::send_piece(self : Plane, q : Exchange, now : Int64) -> Unit {
+  if host_runtime::cancelled(q.cancel) {
+    let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+    if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+    self.remove_active(q)
+    self.end_exchange(q, Err(why))
+    return
+  }
+  let f = match q.source { Some(f) => f; None => return }
+  if q.source_at >= f.size {
+    let _ = f.close()
+    q.source = None
+    q.deadline = now + ANSWER_MS
+    self.exchange_write(q, Finish, mesh_door::direct_istream_finish(q.stream))
+    return
+  }
+  let left = f.size - q.source_at
+  let want = if left < FILE_PIECE { left } else { FILE_PIECE }
+  let why = match f.pread(q.source_at, want) {
+    Ok(b) if b.length() > 0 => {
+      q.source_at = q.source_at + b.length().to_int64()
+      q.deadline = now + ANSWER_MS
+      self.exchange_write(q, WriteBody, mesh_door::direct_istream_write(q.stream, b))
+      return
+    }
+    Ok(_) => "the file got shorter while it was sent"
+    Err(rc) => "the file could not be read as it was sent (" + rc.to_string() + ")"
+  }
+  // (its bytes failed at their source: stop sending, reset stream with FAILED, preserve any early peer answer)
+  let _ = f.close()
+  q.source = None
+  q.source_err = why
+  let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_FAILED))
+  if q.read_call_id == 0L {
+    self.remove_active(q)
+    self.end_exchange(q, Err(why))
+  }
+}
+
+// What a read of a stream gave (`None`: its end): taken in. Only bytes its part's spool admitted and keeps move the
+// read's deadline on, so a long transfer of a file that keeps moving is never cut (peer.ts `IDLE_MS`); a head, a body
+// held in memory or bytes refused keep the 30 s they had (peer.ts `headReadMs`), so a station cannot hold a request
+// open by trickling what is not taken.
+fn Exchange::came(self : Exchange, bytes : Option[Bytes], now : Int64) -> Result[Unit,String] {
+  match bytes {
+    Some(b) => {
+      self.frame.feed(b)?
+      match self.frame.spool { Some(s) if s.error == "" && b.length() > 0 => self.deadline = now + ANSWER_MS; _ => () }
+    }
+    None => self.frame.eof = true
+  }
+  Ok(())
+}
+
+fn Exchange::spool_failed(self : Exchange) -> Bool {
+  match self.frame.spool { Some(s) => s.error != ""; None => false }
+}
+
+fn Exchange::detach_gate(self : Exchange) -> Unit {
+  match self.spool_gate {
+    Some(g) => {
+      g.unwatch(self.spool_watch)
+      self.spool_watch = 0L
+      self.spool_gate = None
+    }
+    None => ()
+  }
+}
+
+// The file an ask was sending, the bytes a request was taking, and any gate watch, let go as its exchange ends.
+fn Exchange::let_go(self : Exchange) -> Unit {
+  match self.source { Some(f) => { let _ = f.close(); self.source = None }; None => () }
+  match self.frame.spool { Some(s) => { s.discard(); self.frame.spool = None }; None => () }
+  self.detach_gate()
+}
+
+// Once a request's head came: whether the bytes after it go into a file (its method one its part takes so, its station
+// admitted in its workspace), what came of them already written there first. Returns `Some(why)` when the request
+// should be rejected immediately without draining the body (invalid head, peer not admitted, or unsupported method).
+fn Plane::spool_decide(self : Plane, q : Exchange, secs : Int64) -> Option[String] {
+  q.frame.decided = true
+  let head = match q.frame.head { Some(h) => h; None => return None }
+  let env = match station_mesh::decode_peer_request(head) {
+    Ok(v) => v
+    Err(_) => return if q.frame.wants_body() { Some("invalid request") } else { None }
+  }
+  q.workspace = env.workspace
+  if !q.frame.wants_body() { return None }
+  let asked = station_common::json_str_field(env.request, "method").unwrap_or("")
+  // (a file staged for a chat shared with another workspace, its share checked by the part keeping them: outside.pion)
+  let outside = (q.outsider || (eligible(self.client.store, env.workspace, q.peer, secs).is_none() && eligible_rig_peer(self.client.store, env.workspace, q.peer, secs).is_none())) &&
+  outside_admits(self.client.store, self.client.key.id, self.net.outside.is_some(), env.workspace, q.peer, asked, true, secs)
+  if q.outsider && !outside { return Some("peer not admitted") }
+  // (and a station of another workspace's file is written only where this station reaches it in the workspace it names:
+  // a guest of a share, a host answering a session here; never one of any station that only asks)
+  let outside_caller = station_common::json_str_field(env.request, "as").unwrap_or("")
+  if outside && !self.inbox.reach.has(q.peer, outside_caller) { return Some("this station shares no chat with your workspace") }
+  q.outside = outside
+  if outside { q.outside_as = outside_caller }
+  if !outside && eligible(self.client.store, env.workspace, q.peer, secs).is_none() {
+    if eligible_rig_peer(self.client.store, env.workspace, q.peer, secs).is_none() {
+      return Some("peer not admitted")
+    }
+    let m = station_common::json_str_field(env.request, "method").unwrap_or("")
+    if !is_rig_allowed_rpc_method(m) {
+      return Some("method not allowed on rig: " + m)
+    }
+    q.allow_rig = true
+  }
+  let method = station_common::json_str_field(env.request, "method").unwrap_or("")
+  match select_sink(self.net.sinks, method) {
+    None => Some("unsupported peer request")
+    Some(s) if s.spooled.contains(method) && self.net.data != "" => {
+      // (a sync's packed pieces are PACKED at most, dirsync.ts: as the bytes kept in memory are)
+      let max_b = if method == "file.put" { 1073741824L } else if method == "sync.put" { MAX_BODY.to_int64() } else if method == "session.put" {
+        match outside_session_put_check(self.inbox.reach, q, env, outside) { Ok(sz) => sz; Err(why) => return Some(why) }
+      } else { SPOOL_MOST }
+      if method == "file.put" {
+        match base_codec::json_get(env.request, "size") {
+          Some(Num(n, _)) => {
+            let sz = n.to_int64()
+            if sz < 0L || sz > 1073741824L { return Some("file limit exceeded") }
+          }
+          _ => ()
+        }
+      }
+      let id = station_common::json_str_field(env.request, "id").unwrap_or("")
+      let mut early_refuse : Option[String] = None
+      let admitted = match s.gate {
+        Some(g) => match g.rig_check {
+          Some(ch) => {
+            if !q.allow_rig {
+              true
+            } else {
+              let sess = station_common::json_str_field(env.request, "session").unwrap_or("")
+              if sess.length() == 0 {
+                early_refuse = Some("missing session")
+                false
+              } else {
+                let ans : Channel[Result[Unit, String]] = Channel::new(1)
+                if !ch.send((env.workspace, q.peer, sess, ans)) {
+                  early_refuse = Some("rig authorization service unavailable")
+                  false
+                } else {
+                  match ans.recv_timeout(5000L) {
+                    Ok(Some(Ok(_))) => true
+                    Ok(Some(Err(why))) => { early_refuse = Some(why); false }
+                    _ => { early_refuse = Some("rig authorization check timed out"); false }
+                  }
+                }
+              }
+            }
+          }
+          None => {
+            let wid = g.admit_watch(q.peer, env.workspace, id, q.cancel)
+            if wid != 0L {
+              q.spool_gate = Some(g)
+              q.spool_watch = wid
+              true
+            } else {
+              false
+            }
+          }
+        }
+        None => true
+      }
+      match early_refuse { Some(why) => return Some(why); None => () }
+      let spool = if admitted {
+        spool_open(self.net.data, s.spool_dir, self.serial, host_shim::wall_ms(), max_bytes=max_b, budget=Some(self.net.spool_budget), cancel=Some(q.cancel))
+      } else {
+        spool_refused(self.net.data, "not taken here: not begun, or no longer coming", budget=Some(self.net.spool_budget), cancel=Some(q.cancel))
+      }
+      for part in q.frame.body_parts {
+        if spool.error != "" { break }
+        spool.put(part)
+      }
+      q.frame.body_parts.clear()
+      q.frame.spool = Some(spool)
+      None
+    }
+    _ => None
+  }
+}
+
+// Checks all in-flight peer exchanges against current membership/lock state; immediately cancels and tears down any
+// exchange whose peer was revoked or whose workspace was left, releasing temp files, fds, gate watches, and budgets.
+fn Plane::peer_exchanges_check(self : Plane, secs : Int64) -> Unit {
+  let store = self.client.store
+  let still_any = fn(peer : String) -> Bool {
+    if store.removed() { return false }
+    if !store.peers_current { return true }
+    for m in store.full_memberships(secs.to_double()) {
+      if eligible(store, m.workspace, peer, secs).is_some() { return true }
+    }
+    for m in store.memberships(secs.to_double()) {
+      if eligible_rig_peer(store, m.workspace, peer, secs).is_some() { return true }
+    }
+    match store.state {
+      Some(st) => {
+        if off_eligible(store, self.client.key.id, st.workspace, peer).is_some() { return true }
+        for j in st.joined {
+          if off_eligible(store, self.client.key.id, j.workspace, peer).is_some() { return true }
+        }
+      }
+      None => ()
+    }
+    false
+  }
+  let revoked = fn(q : Exchange) -> Bool {
+    // (one of another workspace's, as outside.pion lets it in; one whose head has not come yet, waited for)
+    if q.outside { return !outside_still(store, self.inbox.reach, q, secs) }
+    if q.outsider && q.workspace == "" { return store.removed() }
+    if q.workspace != "" {
+      if q.allow_lock_off {
+        store.removed() || (store.peers_current && peer_exchange_eligible(store, self.client.key.id, q.workspace, q.peer, secs, true).is_none())
+      } else {
+        let ws_gone = store.removed() || store.membership(q.workspace, secs.to_double()).is_none()
+        let peer_gone = store.peers_current && eligible(store, q.workspace, q.peer, secs).is_none() && !(q.allow_rig && (rig_peer(store, q.workspace, q.peer, secs).is_some() || eligible_rig_peer(store, q.workspace, q.peer, secs).is_some()))
+        ws_gone || peer_gone
+      }
+    } else {
+      !still_any(q.peer)
+    }
+  }
+  for id in self.net.active.keys() {
+    let q = match self.net.active.get(id) { Some(v) => v; None => continue }
+    if q.stage is End || ((q.stage is Reply || q.stage is ReplyBody) && !q.outside_reply_ok) { continue }
+    if q.stage is Handle {
+      if q.outside && revoked(q) { match q.req_cancelled { Some(flag) => flag.store(1); None => () } }
+      continue
+    }
+    if !revoked(q) { continue }
+    q.body = None
+    q.cancel_reason = "peer membership changed"
+    host_runtime::cancel(q.cancel)
+    // Retain a late-connect slot until completion so its arriving native handle is always closed.
+    if q.stage is Connect && q.connection < 0L {
+      q.let_go()
+      match q.answer { Some(reply) => { self.give_up_dial(q.call_id); q.answer = None; deliver(reply, Err("peer membership changed")) }; None => () }
+      continue
+    }
+    self.remove_active(q)
+    if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+    self.end_exchange(q, Err("peer membership changed"))
+  }
+}
+
+fn Plane::give_up_dial(self : Plane, serial : Int64) -> Unit {
+  if self.front.is_some() {
+    self.front_give_up_dial(serial)
+  } else {
+    // The native shell treats the signed completion id as a uint64_t.
+    let id = (serial as UInt64).to_string()
+    let _ = host_shim::shell_sync("fetch.cancel","{\"id\":"+id+"}")
+  }
+}
+
+fn Plane::active_tick(self : Plane, now : Int64) -> Unit {
+  let net = self.net
+  for id in net.active.keys() {
+    let q = match net.active.get(id) { Some(v) => v; None => continue }
+    if host_runtime::cancelled(q.cancel) {
+      // Exchanges already replying/finishing keep progressing to `End` (bounded by `q.deadline` below).
+      if q.stage is Reply || q.stage is ReplyBody || q.stage is End || q.stage is Handle {
+        if q.deadline <= now {
+          self.remove_active(q)
+          self.end_unreached(q, "peer request timed out")
+        }
+        continue
+      }
+      // Retain a late-connect slot until completion so its native handle is always closed.
+      if q.stage is Connect && q.connection < 0L {
+        let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
+        q.let_go()
+        match q.answer { Some(reply) => { self.give_up_dial(q.call_id); q.answer = None; deliver(reply, Err(why)) }; None => () }
+        continue
+      }
+      self.remove_active(q)
+      q.let_go()
+      let why = if q.cancel_reason != "" { q.cancel_reason } else { "not taken here: not begun, or no longer coming" }
+      if q.answer.is_none() && q.listed.is_none() && q.stream >= 0L {
+        self.reply(q, station_mesh::encode_peer_answer_err(why, true), None)
+      } else {
+        if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+        self.end_exchange(q, Err(why))
+      }
+      continue
+    }
+    if q.deadline > now { continue }
+    // A late connect resolves to a new native handle. Retain its slot until
+    // completion so the handle is always closed and retries remain bounded.
+    if q.stage is Connect && q.connection < 0L {
+      match q.answer { Some(reply) => { self.give_up_dial(q.call_id); q.answer = None; reply.tell_unreached("the other station did not answer: its connection timed out") }; None => () }
+      continue
+    }
+    self.remove_active(q)
+    self.end_unreached(q, "peer request timed out")
+  }
+}

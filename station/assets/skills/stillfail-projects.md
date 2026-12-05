@@ -1,6 +1,6 @@
 ---
 name: stillfail-projects
-description: Manage workspace chat projects and tags (`project_manage` and `chat_configure`): inspect all projects and tags across stations, propose new projects, maintain project descriptions/paths/GitHub links, rename or merge projects, and bulk reclassify chats. Read before managing projects or tags.
+description: "Manage workspace chat projects and tags (`project_manage` and `chat_configure`): inspect all projects and tags across stations, propose new projects, maintain project descriptions/paths/GitHub links, rename or merge projects, and bulk reclassify chats. Read before managing projects or tags."
 ---
 
 # Workspace Projects & Tags (`stillfail-projects`)

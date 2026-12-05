@@ -1,12 +1,13 @@
 // Saving a controller choice must survive restart, reject invalid values and remain manager-only.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Cloud } from "../src/cloud/state.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { checkNetwork, congestionOf } from "../src/mesh/settings.ts";
-import { routes } from "../src/api/routes/network.ts";
+import { MONOID_ORIGIN, routes } from "../src/api/routes/network.ts";
 import type { Request } from "../src/api/request.ts";
 
 test("network choices persist, validate and belong to station managers", async () => {
@@ -15,7 +16,7 @@ test("network choices persist, validate and belong to station managers", async (
     const config = new ConfigFile(dir);
     config.check = (raw) => checkNetwork(raw.network);
     config.update((raw) => { raw.unrelated = true; });
-    assert.equal(congestionOf(config.raw()), "cubic");
+    assert.equal(congestionOf(config.raw()), "bbr");
     let changed = 0;
     const route = routes({ config, changed: () => changed++ })[0]!;
     const request = (role: string, congestion: unknown): Request => ({
@@ -23,11 +24,11 @@ test("network choices persist, validate and belong to station managers", async (
       body: Buffer.from(JSON.stringify({ congestion })),
       viewer: { sub: "a", email: "a@x", name: "A", role, workspace: "w", device: "d" },
     });
-    assert.equal((await route.handle(request("member", "bbr"), [])).status, 403);
-    assert.equal(congestionOf(config.raw()), "cubic");
+    assert.equal((await route.handle(request("member", "cubic"), [])).status, 403);
+    assert.equal(congestionOf(config.raw()), "bbr");
     for (const bad of ["reno", null, 3]) assert.equal((await route.handle(request("owner", bad), [])).status, 400);
     assert.equal(changed, 0);
-    for (const choice of ["bbr", "cubic"]) {
+    for (const choice of ["cubic", "bbr"]) {
       assert.equal((await route.handle(request("admin", choice), [])).status, 200);
       const restarted = new ConfigFile(dir);
       assert.equal(congestionOf(restarted.raw()), choice);
@@ -35,7 +36,7 @@ test("network choices persist, validate and belong to station managers", async (
     }
     assert.equal(changed, 2);
     assert.throws(() => config.update((raw) => { raw.network.congestion = "bad"; }), /cubic or bbr/);
-    assert.equal(congestionOf(new ConfigFile(dir).raw()), "cubic");
+    assert.equal(congestionOf(new ConfigFile(dir).raw()), "bbr");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -120,12 +121,105 @@ test("the running mesh takes the network settings as they are saved, each once i
     const off = applyNetwork({ setCongestion: (c) => void said.push(`congestion ${c}`) }, config);
     config.update((raw) => { raw.unrelated = 1; });
     assert.deepEqual(said, []);
-    config.update((raw) => { raw.network = { congestion: "bbr" }; });
-    config.update((raw) => { raw.network = { congestion: "bbr", other: true }; });
     config.update((raw) => { raw.network = { congestion: "cubic" }; });
-    assert.deepEqual(said, ["congestion bbr", "congestion cubic"]);
-    off();
+    config.update((raw) => { raw.network = { congestion: "cubic", other: true }; });
     config.update((raw) => { raw.network = { congestion: "bbr" }; });
+    assert.deepEqual(said, ["congestion cubic", "congestion bbr"]);
+    off();
+    config.update((raw) => { raw.network = { congestion: "cubic" }; });
     assert.equal(said.length, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("POST /station/cloud-origin switches legacy still.fail origins to monoid, enforces manager/provider/origin checks, and is idempotent", async () => {
+  const mkCloud = (dir: string, state: Record<string, unknown>) => {
+    mkdirSync(join(dir, "mesh"), { recursive: true });
+    writeFileSync(join(dir, "mesh", "cloud.json"), JSON.stringify({
+      origin: "https://app.still.fail",
+      station: "st1",
+      workspace: "ws1",
+      workspace_name: "Demo",
+      name: "box",
+      relay_url: "https://relay.monoid.build",
+      relay_urls: ["https://relay.monoid.build"],
+      grant_keys: { keys: [] },
+      peers: [],
+      revocations: [],
+      ...state,
+    }));
+    return new Cloud(dir);
+  };
+  const req = (role: string, body: unknown, home?: boolean): Request => ({
+    method: "POST", path: "/station/cloud-origin", query: [], headers: {}, lang: "zh",
+    body: Buffer.from(typeof body === "string" ? body : JSON.stringify(body)),
+    viewer: { sub: "a", email: "lin@example.com", name: "Lin", role, workspace: "ws1", device: "d", ...(home === undefined ? {} : { home }) },
+  });
+
+  // 1. Legacy origins switch cleanly, persist to disk, and are idempotent on repeat.
+  for (const legacy of ["https://app.still.fail", "https://app.still.fail/", "https://app.youdid.wtf", "https://ember.3720.org"]) {
+    const dir = mkdtempSync(join(tmpdir(), "cloud-origin-"));
+    const cloud = mkCloud(dir, { origin: legacy });
+    try {
+      let changed = 0;
+      const route = routes({ config: new ConfigFile(dir), cloud, changed: () => changed++ }).find((r) => String(r.pattern).includes("cloud-origin"))!;
+      assert.equal((await route.handle(req("member", { origin: MONOID_ORIGIN }), [])).status, 403);
+      assert.equal((await route.handle(req("admin", { origin: MONOID_ORIGIN }, false), [])).status, 403);
+      assert.equal((await route.handle(req("owner", { origin: MONOID_ORIGIN }, false), [])).status, 403);
+      for (const bad of ["{not-json", {}, { origin: "https://evil.example" }, { origin: "https://app.still.fail" }]) {
+        assert.equal((await route.handle(req("owner", bad), [])).status, 400);
+      }
+      assert.equal(changed, 0);
+      const ok = await route.handle(req("admin", { origin: MONOID_ORIGIN }), []);
+      assert.equal(ok.status, 200);
+      assert.deepEqual(JSON.parse(ok.body.toString()), { origin: MONOID_ORIGIN });
+      assert.equal(changed, 1);
+      assert.equal(cloud.state?.origin, MONOID_ORIGIN);
+      const reloaded = new Cloud(dir);
+      try { assert.equal(reloaded.state?.origin, MONOID_ORIGIN); } finally { reloaded.close(); }
+      // Idempotent second call does not trigger changed() again.
+      const again = await route.handle(req("owner", { origin: MONOID_ORIGIN }), []);
+      assert.equal(again.status, 200);
+      assert.equal(changed, 1);
+    } finally {
+      cloud.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Non-stillfail provider, custom origin, or removed station are refused with 409.
+  for (const badState of [
+    { provider: "comma", origin: "https://app.still.fail" },
+    { origin: "https://custom.example.com" },
+    { origin: "https://app.still.fail", removed_at: 1700000000 },
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), "cloud-origin-refuse-"));
+    const cloud = mkCloud(dir, badState);
+    try {
+      const route = routes({ config: new ConfigFile(dir), cloud }).find((r) => String(r.pattern).includes("cloud-origin"))!;
+      assert.equal((await route.handle(req("owner", { origin: MONOID_ORIGIN }), [])).status, 409);
+    } finally {
+      cloud.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Disk write failure rolls back in-memory cloud.state.origin and notifies no listeners.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "cloud-origin-rollback-"));
+    const cloud = mkCloud(dir, { origin: "https://app.still.fail" });
+    let heard = 0;
+    const unlisten = cloud.listen(() => { heard++; });
+    try {
+      // Remove the mesh directory and place a regular file at `<dir>/mesh` so writePrivate fails deterministically even as root.
+      rmSync(join(dir, "mesh"), { recursive: true, force: true });
+      writeFileSync(join(dir, "mesh"), "blocker");
+      assert.throws(() => cloud.update((s) => { s.origin = MONOID_ORIGIN; }));
+      assert.equal(cloud.state?.origin, "https://app.still.fail");
+      assert.equal(heard, 0);
+    } finally {
+      unlisten();
+      cloud.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

@@ -13,11 +13,22 @@ holdLanguage();
 type J = any;
 
 /// As #openedState made it before: every agent presented whole, every row through presentRow.
-function was(row: J): { mark: string | null; text: string | null; lead: string | null } {
+function was(row: J): present.OpenedState {
   const agents: J[] = Array.isArray(row?.agents) ? row.agents : [];
-  const shown = decisions.presentRow({ ...row, unread: false, agents: agents.map((a: J) => present.session(a)) });
+  const state = present.rowState(agents);
+  const shown = decisions.presentRow({ ...row, unread: false, state, agents: agents.map((a: J) => present.session(a)) });
   const line = present.rowStateLine(shown);
-  return { mark: present.rowState(agents), text: line === null ? null : line[0], lead: line === null || line[3] === null ? null : line[3].kind };
+  const lead = line === null ? null : line[3];
+  return {
+    mark: state,
+    tone: typeof shown?.tone === "string" ? shown.tone : null,
+    text: line === null ? null : line[0],
+    lead: lead === null ? null : lead.kind,
+    leadText: lead?.text ?? null,
+    rest: lead === null ? null : lead.rest,
+    last: null,
+    agents: agents.map((a: J) => present.listedAgent(a)),
+  };
 }
 
 const agent = (key: string, patch: J = {}): J => ({
@@ -94,6 +105,7 @@ test("a_chat_opened_is_read_never_written", () => {
 });
 
 test("a_chat_opened_given_no_record_stands_nowhere", () => {
-  for (const r of [null, undefined, {}]) assert.deepEqual(present.openedState(r), { mark: null, text: null, lead: null }, String(r));
+  const empty: present.OpenedState = { mark: null, tone: null, text: null, lead: null, leadText: null, rest: null, last: null, agents: [] };
+  for (const r of [null, undefined, {}]) assert.deepEqual(present.openedState(r), empty, String(r));
   assert.deepEqual(present.openedState({}), was({}));
 });

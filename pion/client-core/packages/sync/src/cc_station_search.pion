@@ -1,0 +1,184 @@
+// What a search finds on a station (`stationSearch { station, q, kind?, limit?, archived? }`), 1:1 with
+// `client/core-ts/src/station/sync.ts` `searchShown` / `#search` / `searchPaused` / `searchHidden` and
+// `client/core-ts/src/station/topics.ts` (`case "stationSearch"`): asked a moment after the words stop changing, while
+// shown, and again each time it is shown; held in memory while shown, the station's answer as it came; let go as it is
+// no longer shown. A station that refused it (4xx: one from before search) is not asked again while shown.
+
+import "base_codec"
+import "effect"
+import "protocol"
+
+/// How long the words must stay as they are before a station is asked (`SEARCH_SETTLE_MS`).
+let SEARCH_SETTLE_MS : Int = 150
+
+/// One search of a station's, by its topic's key.
+struct SearchHeld {
+  station : String
+  topic : protocol::Topic
+  /// The station's answer, as it came.
+  mut found : Option[base_codec::Json]
+  /// Why it was not answered: the status (0 where none came) and the error said.
+  mut refused : Option[(Int, protocol::CoreError)]
+  /// The ask on its way (its number), 0 where none is.
+  mut asking : Int64
+  /// The `authGen` of its station's workspace what it holds was asked in.
+  mut gen : Int
+}
+
+/// The searches of every station held while shown (`link.memory`, `link.errors`, `#searches`, `#searchTimers`).
+struct StationSearches {
+  held : Map[String, SearchHeld]
+  mut next : Int64
+}
+
+fn StationSearches::new() -> StationSearches {
+  StationSearches::{ held: Map::new(), next: 0L }
+}
+
+fn StationSearches::clear(self : StationSearches) -> Unit {
+  self.held.clear()
+}
+
+/// What a station is asked for a search (`#search`): `GET /search?q=&kinds=&limit=&archived=1&again=1`.
+fn station_search_path(topic : protocol::Topic, again : Bool) -> String {
+  let params : Array[String] = ["q=" + encode_uri_component(topic_text(topic, "q"))]
+  match topic.param("kind") {
+    Some(base_codec::Json::Str(k)) => params.push("kinds=" + encode_uri_component(k))
+    _ => ()
+  }
+  match topic.param("limit") {
+    Some(base_codec::Json::Num(n, _)) => params.push("limit=" + n.to_int().to_string())
+    _ => ()
+  }
+  match topic.param("archived") {
+    Some(base_codec::Json::Bool(true)) => params.push("archived=1")
+    _ => ()
+  }
+  if again {
+    params.push("again=1")
+  }
+  "/search?" + params.join("&")
+}
+
+/// A search shown (subscribed to, `searchShown`): those of its station no longer shown let go, its ask begun again
+/// after SEARCH_SETTLE_MS (what was found before shown meanwhile); a station that refused it is not asked again.
+fn ClientCore::search_shown(self : ClientCore, topic : protocol::Topic, again : Bool) -> Unit {
+  let st = topic_text(topic, "station")
+  let key = protocol::topic_key(topic)
+  let keys = self.station_searches.held.keys()
+  for i in 0..<keys.length() {
+    match self.station_searches.held.get(keys[i]) {
+      Some(h) => if h.station == st && keys[i] != key && !self.topic_held_now(keys[i]) {
+        self.station_searches.held.remove(keys[i])
+      }
+      None => ()
+    }
+  }
+  let h = match self.station_searches.held.get(key) {
+    Some(h) => h
+    None => {
+      let h = SearchHeld::{ station: st, topic, found: None, refused: None, asking: 0L, gen: self.station_gen(st) }
+      self.station_searches.held.set(key, h)
+      h
+    }
+  }
+  // (what was found or refused in an authorization before this one is none, and asked anew)
+  let gen = self.station_gen(st)
+  if h.gen != gen {
+    h.found = None
+    h.refused = None
+    h.asking = 0L
+    h.gen = gen
+  }
+  match h.refused {
+    // (a station from before search refuses it as it is: not asked again while shown)
+    Some((status, _)) => if status >= 400 && status < 500 {
+      return
+    }
+    None => ()
+  }
+  // (one not answered is asked again: what it said goes meanwhile)
+  h.refused = None
+  self.station_searches.next += 1L
+  let n = self.station_searches.next
+  h.asking = n
+  let _ = self.rt.fork_quiet_named("search-settle:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: debounce search typing (`SEARCH_SETTLE_MS`)
+    effect::sleep_k(SEARCH_SETTLE_MS, fn(_ex : effect::Exit[Unit]) -> Unit {
+      self.search_ask(key, n, again)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+/// The ask `n` of search `key` once its words settled (`#search`): sent only while it is still the latest and shown,
+/// its station may be read and its transport is mounted; what it brings held only while both still stand.
+fn ClientCore::search_ask(self : ClientCore, key : String, n : Int64, again : Bool) -> Unit {
+  let h = match self.station_searches.held.get(key) {
+    Some(h) => h
+    None => return
+  }
+  if h.asking != n {
+    return
+  }
+  if !self.topic_held_now(key) {
+    self.station_searches.held.remove(key)
+    return
+  }
+  let sent = self.station_get_k(h.station, station_search_path(h.topic, again), "search", fn(got : StationGot) -> Unit {
+    match self.station_searches.held.get(key) {
+      Some(now) => if now.asking == n && now.gen == self.station_gen(now.station) && self.topic_held_now(key) {
+        now.asking = 0L
+        match got {
+          StationGot::Answered(status, said) =>
+          if status >= 200 && status < 300 {
+            now.found = Some(said)
+            now.refused = None
+          } else {
+            now.refused = Some((status, self.station_refusal(status, said)))
+          }
+          StationGot::NotAnswered(why) => now.refused = Some((0, host_failure(self.lang, why)))
+        }
+        self.push_subs_where(fn(t : protocol::Topic) -> Bool { protocol::topic_key(t) == key || t.name == "chatSubchats" })
+      }
+      None => ()
+    }
+  })
+  if !sent {
+    h.asking = 0L
+  }
+}
+
+/// A search no longer shown (`searchHidden`): its ask stopped, what it found let go.
+fn ClientCore::search_hidden(self : ClientCore, topic : protocol::Topic) -> Unit {
+  let key = protocol::topic_key(topic)
+  if !self.topic_held_now(key) {
+    self.station_searches.held.remove(key)
+  }
+}
+
+/// The `stationSearch` topic: the station's answer as it came; why it was not answered; else nothing yet (`Waiting`).
+/// Nothing is shown of a station that may not be read; `Waiting` while its workspace's permissions are confirmed again.
+fn ClientCore::evaluate_station_search_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let st = topic_text(topic, "station")
+  if st.length() == 0 {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_params", message: "missing station" }))
+  }
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() || !self.can_read_station(st) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  if !self.station_read_open(st) {
+    return Some(protocol::CoreEvent::Waiting(id))
+  }
+  match self.station_searches.held.get(protocol::topic_key(topic)) {
+    // (nothing of an authorization before this one)
+    Some(h) if h.gen != self.station_gen(st) => Some(protocol::CoreEvent::Waiting(id))
+    Some(h) =>
+    match (h.found, h.refused) {
+      (_, Some((_, e))) => Some(protocol::CoreEvent::Err(id, e))
+      (Some(v), None) => Some(protocol::CoreEvent::Value(id, v, None))
+      (None, None) => Some(protocol::CoreEvent::Waiting(id))
+    }
+    None => Some(protocol::CoreEvent::Waiting(id))
+  }
+}

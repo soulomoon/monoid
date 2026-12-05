@@ -126,10 +126,14 @@ async function signIn() {
   // to be had, back (Esc) to the project and how to pay; Pay As You Go asks the project and its region again.
   // FAKE_AGY_STUCK: once its region is chosen it goes no further.
   const newer = process.env.FAKE_AGY_VERSION === '1.5.14';
+  const staleRedraw = process.env.FAKE_AGY_STALE_REDRAW ?? '';
   let project = '';
   let via = '';
   const billing14 = () => process.stdout.write(' Select billing model:\n > 1. Subscriptions \u2013 Use Antigravity through your Gemini subscription.\n2. Pay As You Go \u2013 Pay only for the tokens you use, billed through Gemini platform.\n');
-  const projectAsked = (extra) => process.stdout.write(` Provide Google Cloud project:\n Your Antigravity use will be associated with provided project.\n > my-gcp-project\n${extra}`);
+  const projectPrompt = (extra) => ` Provide Google Cloud project:\n Your Antigravity use will be associated with provided project.\n > my-gcp-project\n${extra}`;
+  const projectAsked = (extra) => process.stdout.write(projectPrompt(extra));
+  const region = ' Choose region:\n > global\nus\n   eu\n For a full list of available locations and deployment endpoints, please refer to the official documentation\n';
+  const none = ' Select subscription:\n Licenses are provided by your organization admin.\n No license available for this project and location. Contact your administrator to setup Gemini Enterprise for this project.\n   esc Back\n';
   process.stdin.on('data', (chunk) => {
     if (chunk.toString('utf8') === '\u001b') {
       if (dump) appendFileSync(dump + '.keys', JSON.stringify({ step, esc: true }) + '\n');
@@ -143,6 +147,9 @@ async function signIn() {
       return;
     }
     typed += chunk.toString('utf8');
+    if (staleRedraw && step === 'billing14' && !typed.includes('\r') && typed.includes('\u001b[B')) {
+      process.stdout.write(staleRedraw === 'all' ? `${region}${none}${projectPrompt('')}` : region);
+    }
     let enter;
     while ((enter = typed.indexOf('\r')) >= 0) {
       const down = typed.slice(0, enter).includes('\u001b[B');
@@ -178,14 +185,15 @@ async function signIn() {
         }
       } else if (step === 'billing14') {
         step = 'project-pay';
-        projectAsked('');
+        if (staleRedraw === 'all') process.stdout.write(`${projectPrompt('')}${region}${none}`);
+        else if (staleRedraw) process.stdout.write(`${region}${projectPrompt('')}`);
+        else projectAsked('');
       } else if ((step === 'project-sub' || step === 'project-pay') && line !== '') {
         [project, via] = [line, step];
         step = 'region';
-        const region = ' Choose region:\n > global\nus\n   eu\n For a full list of available locations and deployment endpoints, please refer to the official documentation\n';
         process.stdout.write(region);
         // (drawn again a moment later, after its Enter too, as its spinner redraws it: still one question)
-        setTimeout(() => { if (step !== 'stuck') process.stdout.write(region); }, 20);
+        setTimeout(() => { if (step !== 'stuck' && step !== 'in') process.stdout.write(region); }, 20);
       } else if (step === 'region' && process.env.FAKE_AGY_STUCK) {
         process.stdout.write(' Setting up your project...\n');
         step = 'stuck';
@@ -193,7 +201,6 @@ async function signIn() {
         signedIn({ project_id: project, region: 'global', user_tier: 'gcp-ge-standard-tier', tier_display_name: 'Gemini Enterprise' });
       } else if (step === 'region' && via === 'project-sub') {
         step = 'assign';
-        const none = ' Select subscription:\n Licenses are provided by your organization admin.\n No license available for this project and location. Contact your administrator to setup Gemini Enterprise for this project.\n   esc Back\n';
         process.stdout.write(none);
         // (drawn again, after its Esc too, while it is still on its way back)
         setTimeout(() => { if (step === 'assign' || step === 'project-sub') process.stdout.write(none); }, 20);
@@ -233,6 +240,10 @@ const reply = (id, result) => say({ id, result });
 let sessionId;
 let held;
 let deaf = false;
+// Deaf from here on for a marker file's sake (`.tool-then-deaf`, `.deaf-silent-times`, `.deaf-times`): said in
+// `<dump>.went-deaf`, one line each, once the marker is taken, so a test moves its clock only after the process it ends
+// has taken its marker (one ended before would leave it for the next process).
+const wentDeaf = () => { deaf = true; if (dump) appendFileSync(dump + '.went-deaf', '1\n'); };
 let loaded = false;
 let loadReplayCount = 0;
 const update = (u) => say({ method: 'session/update', params: { sessionId, update: u } });
@@ -254,7 +265,7 @@ function runStopHooks(convId, fullyIdle) {
     }
   }
 }
-if (dump) appendFileSync(dump, JSON.stringify({ args, key: process.env.GEMINI_API_KEY ?? null, adcAuth: process.env.AGY_ADC_AUTH ?? null, project: process.env.GOOGLE_CLOUD_PROJECT ?? null, location: process.env.GOOGLE_CLOUD_LOCATION ?? null, credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? null, updates: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, fileTokens: process.env.SSH_CLIENT ?? null, forceFileTokens: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null, stateDir: process.env.STILLFAIL_AGY_STATE_DIR ?? null }) + '\n');
+if (dump) appendFileSync(dump, JSON.stringify({ args, cwd: process.cwd(), key: process.env.GEMINI_API_KEY ?? null, adcAuth: process.env.AGY_ADC_AUTH ?? null, project: process.env.GOOGLE_CLOUD_PROJECT ?? null, location: process.env.GOOGLE_CLOUD_LOCATION ?? null, credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? null, updates: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, fileTokens: process.env.SSH_CLIENT ?? null, forceFileTokens: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null, stateDir: process.env.STILLFAIL_AGY_STATE_DIR ?? null }) + '\n');
 const models = process.env.FAKE_AGY_SUBSCRIPTION
   ? {
       currentModelId: 'gemini-4-carbon-high',
@@ -284,7 +295,10 @@ const opening = () => {
 for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
   if (dump) appendFileSync(dump + '.rpc', line + '\n');
-  if (!m.method) continue;
+  if (!m.method) {
+    if (m.id === 'perm-1' && held) { reply(held, { stopReason: 'end_turn' }); held = null; }
+    continue;
+  }
   const p = m.params;
   if (m.method === 'initialize' && process.env.FAKE_AGY_SILENT) continue;
   if (m.method === 'initialize') reply(m.id, { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }, { id: 'oauth-business' }, { id: 'gemini-api-key' }, { id: 'agent-platform' }], agentCapabilities: { loadSession: true, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } }, agentInfo: { name: 'Antigravity ACP Server', version: '1.4.12' } });
@@ -300,7 +314,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (existsSync(join(conversations, `${sessionId}.db`))) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'past replay' } });
     reply(m.id, { models: opening() });
   } else if (m.method === 'session/set_model') {
-    if (offline || !models.availableModels.some((x) => x.modelId === p.modelId)) say({ id: m.id, error: { code: -32602, message: `Unknown model ID: ${p.modelId}` } });
+    if (offline || process.env.FAKE_AGY_REJECT_SET_MODEL === p.modelId || !models.availableModels.some((x) => x.modelId === p.modelId)) say({ id: m.id, error: { code: -32602, message: `Unknown model ID: ${p.modelId}` } });
     else reply(m.id, {});
   } else if (m.method === 'test/finish-call') {
     update({ sessionUpdate: 'tool_call_update', toolCallId: 'd1', status: 'completed', content: [] });
@@ -319,6 +333,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } });
     }
     if (text === 'expired') { say({ id: m.id, error: { code: -32603, message: 'Authentication expired. Please log back in.' } }); held = null; continue; }
+    if (text === 'ask-permission') { say({ id: 'perm-1', method: 'session/request_permission', params: { sessionId, options: [{ optionId: 'allow-1', kind: 'allow_once' }] } }); continue; }
     if (text === 'verification-required') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Verification Required' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text === 'vertex-iam-denied') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "⚠ Permission 'aiplatform.endpoints.predict' denied on resource '//aiplatform.googleapis.com/projects/demo-project/locations/global/publishers/google/models/gemini-4-carbon' (or it may not exist)." } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
     if (text === 'verification-required-mid-turn') { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } }); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Verification Required\n' } }); say({ id: m.id, result: { stopReason: 'end_turn' } }); held = null; continue; }
@@ -340,6 +355,25 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (text === 'bg-hold') { runStopHooks(sessionId, false); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'waiting on subagent' } }); reply(m.id, { stopReason: 'end_turn', usage: { totalTokens: 100, inputTokens: 80, outputTokens: 20 } }); held = null; continue; }
     if (text === 'bg-subagent-stop') { runStopHooks(randomUUID(), true); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'subagent done' } }); reply(m.id, { stopReason: 'end_turn', usage: { totalTokens: 100, inputTokens: 80, outputTokens: 20 } }); held = null; continue; }
     if (text === 'bg-clear') { runStopHooks(sessionId, true); update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'all background done' } }); reply(m.id, { stopReason: 'end_turn', usage: { totalTokens: 100, inputTokens: 80, outputTokens: 20 } }); held = null; continue; }
+    // Execute one real side-effect tool immediately after session/load (inside 5s window), then stall silently.
+    if (loaded && dump && existsSync(dump + '.tool-then-deaf')) {
+      try { unlinkSync(dump + '.tool-then-deaf'); } catch {}
+      appendFileSync(dump + '.tool-runs', 'RUN\n');
+      update({ sessionUpdate: 'tool_call', toolCallId: 'real_t1', title: 'write_file', kind: 'edit', status: 'in_progress', rawInput: { path: '/side-effect' } });
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'real_t1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'appended once' } }] });
+      wentDeaf();
+      continue;
+    }
+    // Stall silently BEFORE emitting any output when `<dump>.deaf-silent-times` holds N > 0.
+    if (dump && existsSync(dump + '.deaf-silent-times')) {
+      const left = Number.parseInt(readFileSync(dump + '.deaf-silent-times', 'utf8').trim(), 10);
+      if (Number.isFinite(left) && left > 0) {
+        if (left === 1) { try { unlinkSync(dump + '.deaf-silent-times'); } catch {} }
+        else writeFileSync(dump + '.deaf-silent-times', String(left - 1));
+        wentDeaf();
+        continue;
+      }
+    }
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first ' } });
     if (text === 'hold' || text === 'hold-steer' || text.includes('hold-turn')) continue;
@@ -348,6 +382,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       deaf = true;
       if (text.includes('deaf-call')) update({ sessionUpdate: 'tool_call', toolCallId: 'd1', title: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'sleep 3600' } });
       continue;
+    }
+    // Stall silently for the first N prompts across process restarts when `<dump>.deaf-times` holds N > 0.
+    if (dump && existsSync(dump + '.deaf-times')) {
+      const left = Number.parseInt(readFileSync(dump + '.deaf-times', 'utf8').trim(), 10);
+      if (Number.isFinite(left) && left > 0) {
+        if (left === 1) { try { unlinkSync(dump + '.deaf-times'); } catch {} }
+        else writeFileSync(dump + '.deaf-times', String(left - 1));
+        wentDeaf();
+        continue;
+      }
     }
     // Held once: the marker is consumed here, so the test sees the hold only after this process read the prompt.
     if (dump && existsSync(dump + '.hold-auth-retry') && text.includes('authentication error')) { try { unlinkSync(dump + '.hold-auth-retry'); } catch {} continue; }

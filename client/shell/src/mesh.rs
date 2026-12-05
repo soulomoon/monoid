@@ -1,7 +1,7 @@
 //! Native mesh scopes outlive the Node process that configures the front.
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
-use iroh::{Watcher, Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, endpoint::presets::Minimal};
+use iroh::{Watcher, Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets::Minimal};
 use mesh_transport::{
     announcement::bounded_address,
     hub::Hub,
@@ -22,6 +22,9 @@ pub struct Scopes {
     configure_lock:Mutex<()>,
     bootstrap_opening:Arc<tokio::sync::Semaphore>,
     bootstrap_changes:Arc<tokio::sync::Notify>,
+    /// The relay token of the endpoint these scopes are of (bound with, or the latest `insertRelay` brought): each
+    /// scope's endpoints carry it on their relays, handed on to a neighbor key (`set_relay_token`, `relay_mode`).
+    relay_token: std::sync::Mutex<Option<String>>,
     #[cfg(test)]
     scopes_lock_wait: Arc<tokio::sync::Notify>,
 }
@@ -33,6 +36,7 @@ impl Default for Scopes {
             changed: tokio::sync::watch::channel(0).0, subscriptions: std::sync::Mutex::new(BTreeMap::new()),
             configure_lock:Mutex::new(()),bootstrap_opening:Arc::new(tokio::sync::Semaphore::new(4)),
             bootstrap_changes:Arc::new(tokio::sync::Notify::new()),
+            relay_token: std::sync::Mutex::new(None),
             #[cfg(test)]
             scopes_lock_wait: Arc::new(tokio::sync::Notify::new()) }
     }
@@ -56,6 +60,16 @@ struct Bootstrap { generation:u64, address:EndpointAddr, version:u64, _task:Task
 struct GivenPeer {
     binding: Binding,
     address: EndpointAddr,
+}
+/// A scope endpoint's config of `relay`: the root endpoint's relay token on it, handed on to `own` where that is not the
+/// root's key (a neighbor key, `neighbor_secret`), as still.fail's relays admit only the endpoint a token names.
+pub(crate) fn scope_relay(relay: &RelayUrl, root: &SecretKey, own: &SecretKey, token: Option<&str>) -> RelayConfig {
+    let config = RelayConfig::from(relay.clone());
+    match token {
+        Some(token) if own.public() == root.public() => config.with_auth_token(token),
+        Some(token) => config.with_auth_token(iroh_relay::delegate::delegate(root, token, own.public())),
+        None => config,
+    }
 }
 fn scope(value: &Value) -> Result<Scope, String> {
     hex::decode(
@@ -159,6 +173,31 @@ impl Scopes {
     pub(crate) fn scopes_lock_wait(&self) -> Arc<tokio::sync::Notify> {
         self.scopes_lock_wait.clone()
     }
+    /// The endpoint's relay token from now on (`root`: its key), on the relays of every scope's endpoints now and of
+    /// those made after (a relay already connected presents it from its next dial).
+    pub async fn set_relay_token(&self, root: &SecretKey, token: Option<String>) {
+        {
+            let mut held = self.relay_token.lock().unwrap();
+            if *held == token { return; }
+            *held = token.clone();
+        }
+        let scopes = self.scopes.lock().await;
+        // (the latest once in turn: a token given meanwhile, after this one, is the one put on)
+        let token = self.relay_token.lock().unwrap().clone();
+        for kept in scopes.values() {
+            for endpoint in std::iter::once(&kept.endpoint).chain(kept.bootstrap_endpoint.as_ref()) {
+                for relay in &kept.relays {
+                    endpoint.insert_relay(relay.clone(), Arc::new(scope_relay(relay, root, endpoint.secret_key(), token.as_deref()))).await;
+                }
+            }
+        }
+    }
+    /// The relays of a scope's endpoint under `own`, with the root endpoint's relay token (`scope_relay`).
+    fn relay_mode(&self, root: &SecretKey, own: &SecretKey, relays: &[RelayUrl]) -> RelayMode {
+        if relays.is_empty() { return RelayMode::Disabled; }
+        let token = self.relay_token.lock().unwrap().clone();
+        RelayMode::Custom(RelayMap::from_iter(relays.iter().map(|relay| scope_relay(relay, root, own, token.as_deref()))))
+    }
     /// Called only with the station's admitted directory. A self-signed binding
     /// confirms identities; it does not grant workspace membership.
     pub async fn configure(&self, key: &SecretKey, value: &Value) -> Result<Value, String> {
@@ -238,14 +277,12 @@ impl Scopes {
         }
         for peer in &mut peers {restrict_peer(peer,&relays)?;}
         let binding = Binding::sign(key, scope, policy.digest(), generation, transit);
+        let own = neighbor_secret(key, scope, policy.digest());
         let endpoint = Endpoint::builder(Minimal)
-            .secret_key(neighbor_secret(key, scope, policy.digest()))
+            .relay_mode(self.relay_mode(key, &own, &relays))
+            .secret_key(own)
             .alpns(vec![ALPN.to_vec()])
-            .relay_allowlist(relays.clone()).relay_mode(if relays.is_empty() {
-                RelayMode::Disabled
-            } else {
-                RelayMode::custom(relays.clone())
-            })
+            .relay_allowlist(relays.clone())
             .bind()
             .await
             .map_err(|e| e.to_string())?;
@@ -310,7 +347,7 @@ impl Scopes {
         kept.runtime.directory_proven(kept.private_peers.iter().cloned().chain(kept.public_peers.values().cloned()).collect(),kept.binding.clone()).await?;
         if !globals.is_empty() && kept.bootstrap_endpoint.is_none() {
             kept.bootstrap_endpoint=Some(Endpoint::builder(Minimal).secret_key(root.secret_key().clone())
-                .relay_allowlist(kept.relays.clone()).relay_mode(if kept.relays.is_empty(){RelayMode::Disabled}else{RelayMode::custom(kept.relays.clone())})
+                .relay_allowlist(kept.relays.clone()).relay_mode(self.relay_mode(root.secret_key(),root.secret_key(),&kept.relays))
                 .bind().await.map_err(|e|e.to_string())?);
         }
         let opening=self.bootstrap_opening.clone();
@@ -558,6 +595,51 @@ mod tests {
         assert_eq!(peer.address.addrs.len(), 1);
         peer.address.addrs.insert(iroh::TransportAddr::Custom(mesh_transport::transport::address([1;32], mesh_transport::policy::TransitPolicy::empty().digest(), peer.node)));
         assert!(restrict_peer(&mut peer, &[]).is_err());
+    }
+
+    /// A scope's endpoint (a neighbor key of its own) carries the root endpoint's relay token handed on to it, the
+    /// one it was made with and each one given after; none before any.
+    #[tokio::test]
+    async fn a_scope_endpoint_carries_the_roots_relay_token_handed_on() {
+        let scopes = Scopes::default();
+        let root = SecretKey::from([33; 32]);
+        let relay: RelayUrl = "https://relay.example.test/".parse().unwrap();
+        let scope = [10; 32];
+        let handed = |scopes: &Scopes| {
+            let scopes = scopes.scopes.try_lock().unwrap();
+            let kept = scopes.get(&scope).unwrap();
+            (kept.endpoint.id(), kept.endpoint.clone())
+        };
+        let token_on = |endpoint: Endpoint| {
+            let relay = relay.clone();
+            async move {
+                let config = endpoint.remove_relay(&relay).await.unwrap();
+                endpoint.insert_relay(relay, config.clone()).await;
+                config.auth_token.clone()
+            }
+        };
+        let config = json!({"scope": hex::encode(scope), "peers": [], "relayUrls": [relay.to_string()]});
+        scopes.configure(&root, &config).await.unwrap();
+        let (own, endpoint) = handed(&scopes);
+        assert_ne!(own, root.public());
+        assert_eq!(token_on(endpoint.clone()).await, None);
+        for token in ["h.p.s", "h.p.t"] {
+            scopes.set_relay_token(&root, Some(token.into())).await;
+            let carried = token_on(endpoint.clone()).await.unwrap();
+            let (said, signature) = iroh_relay::delegate::split(&carried).unwrap();
+            assert_eq!(said, token);
+            assert!(root.public().verify(&iroh_relay::delegate::message(own, said), &signature).is_ok());
+        }
+        // One made after a token was given carries it from the start.
+        let later = Scopes::default();
+        later.set_relay_token(&root, Some("h.p.s".into())).await;
+        later.configure(&root, &config).await.unwrap();
+        let (own, endpoint) = handed(&later);
+        let carried = token_on(endpoint).await.unwrap();
+        let (said, signature) = iroh_relay::delegate::split(&carried).unwrap();
+        assert!(root.public().verify(&iroh_relay::delegate::message(own, said), &signature).is_ok());
+        scopes.clear().await;
+        later.clear().await;
     }
 
     #[tokio::test]

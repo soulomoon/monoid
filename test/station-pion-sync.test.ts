@@ -26,12 +26,19 @@ test("requiresPionSync targets live station/src TS files and exempts reader/heap
   assert.equal(requiresPionSync("pion/station-main/packages/station_vault/src/vault.pion"), false);
 });
 
-test("isPionStationSource requires .pion/.c/.h source files under pion/station-main/", () => {
+test("isPionStationSource requires .pion/.c/.h source files under pion/station-host/, pion/station-main/ or pion/station/packages/", () => {
+  assert.equal(isPionStationSource("pion/station-host/host_sessions/src/runner.pion"), true);
+  assert.equal(isPionStationSource("pion/station-host/host_sessions/native/runner_socket.c"), true);
+  assert.equal(isPionStationSource("pion/station/packages/sessions_actors/src/actors.pion"), true);
+  assert.equal(isPionStationSource("pion/station-host/AGENTS.md"), false);
+  assert.equal(isPionStationSource("pion/station-host/tests/e2e/harness.ts"), false);
+  assert.equal(isPionStationSource("pion/station/scripts/build.sh"), false);
   assert.equal(isPionStationSource("pion/station-main/packages/station_vault/src/vault.pion"), true);
   assert.equal(isPionStationSource("pion/station-main/packages/station_sys/c/station_sys.c"), true);
   assert.equal(isPionStationSource("pion/station-main/packages/station_sys/c/station_sys.h"), true);
   assert.equal(isPionStationSource("pion/station-main/AGENTS.md"), false);
-  assert.equal(isPionStationSource("pion/station/packages/base/src/base.pion"), false);
+  assert.equal(isPionStationSource("pion/station/packages/base/src/base.pion"), true);
+  assert.equal(isPionStationSource("pion/base/packages/base_codec/src/codec.pion"), false);
 });
 
 test("parseChangedPaths ignores pure R100 renames and keeps modified renames/adds/mods", () => {
@@ -185,6 +192,7 @@ test("nodeOnlyReasonsInMessage enforces strict case-sensitive trailer block pars
 test("judge allows synced changes, exempt paths, and explicit trailers; refuses drift and vague reasons", () => {
   assert.equal(judge(["station/src/vault/store.ts"], ["feat(vault): add join"]).ok, false);
   assert.equal(judge(["station/src/vault/store.ts", "pion/station-main/AGENTS.md"], ["feat(vault): add join"]).ok, false);
+  assert.equal(judge(["station/src/vault/store.ts", "pion/station-host/host_vault/src/vault.pion"], ["feat(vault): add join"]).ok, true);
   assert.equal(
     judge(["station/src/vault/store.ts", "pion/station-main/packages/station_vault/src/vault.pion"], ["feat(vault): add join"]).ok,
     true,

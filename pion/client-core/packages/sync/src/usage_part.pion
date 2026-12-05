@@ -1,0 +1,626 @@
+// Incremental station usage part merge and timezone day/year windows, 1:1 with
+// `client/core-ts/src/station/usage-part.ts` (`dayOf`, `usageHistoryRange`, `holdsWhole`,
+// `sameDetailCoverage`, `withPart`), plus zero-polling reactive `prefs.staleBuild` rollover wake.
+
+import "base_codec"
+import "effect"
+import "views"
+
+pub let USAGE_DAY_MS : Int64 = 86400000L
+pub let USAGE_WEEKS : Int = 52
+
+fn up_floor_div(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  let r = a % b
+  if r != 0L && ((r < 0L) != (b < 0L)) { q - 1L } else { q }
+}
+
+fn up_pad2(n : Int64) -> String {
+  if n < 10L { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn up_pad4(y : Int64) -> String {
+  if y < 0L {
+    "-" + up_pad4(0L - y)
+  } else if y < 10L {
+    "000" + y.to_string()
+  } else if y < 100L {
+    "00" + y.to_string()
+  } else if y < 1000L {
+    "0" + y.to_string()
+  } else {
+    y.to_string()
+  }
+}
+
+/// Civil `YYYY-MM-DD` from days since `1970-01-01` UTC (Howard Hinnant's proleptic Gregorian formula).
+fn up_civil_ymd(days_since_epoch : Int64) -> String {
+  let z = days_since_epoch + 719468L
+  let era = up_floor_div(z, 146097L)
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let mut y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  if m <= 2L {
+    y += 1L
+  }
+  up_pad4(y) + "-" + up_pad2(m) + "-" + up_pad2(d)
+}
+
+/// `usage-part.ts` `dayOf`: `(day, from)` where `day` is `YYYY-MM-DD` in `offset_min` minutes east of UTC
+/// and `from` is UTC ms when that local day began.
+pub fn usage_day_of(at : Int64, offset_min : Int) -> (String, Int64) {
+  let off_ms = offset_min.to_int64() * 60000L
+  let local = at + off_ms
+  let rem = ((local % USAGE_DAY_MS) + USAGE_DAY_MS) % USAGE_DAY_MS
+  let start = local - rem
+  let day_idx = up_floor_div(start, USAGE_DAY_MS)
+  (up_civil_ymd(day_idx), start - off_ms)
+}
+
+/// `usage-part.ts` `usageHistoryRange`: starts on Sunday `USAGE_WEEKS - 1` (51) weeks before this week's Sunday,
+/// and ends at the next local midnight (`(from, to)` in UTC ms).
+pub fn usage_history_range(now : Int64, offset_min : Int) -> (Int64, Int64) {
+  let (_, today) = usage_day_of(now, offset_min)
+  let off_ms = offset_min.to_int64() * 60000L
+  let local_days = up_floor_div(today + off_ms, USAGE_DAY_MS)
+  let weekday = (((local_days + 4L) % 7L) + 7L) % 7L
+  let span_days = weekday + ((USAGE_WEEKS - 1) * 7).to_int64()
+  (today - span_days * USAGE_DAY_MS, today + USAGE_DAY_MS)
+}
+
+fn up_is_obj(v : base_codec::Json) -> Bool {
+  match v {
+    base_codec::Json::Obj(_) => true
+    _ => false
+  }
+}
+
+fn up_get_opt(v : base_codec::Json, k : String) -> Option[base_codec::Json] {
+  base_codec::json_get(v, k)
+}
+
+fn up_is_true(v : base_codec::Json, k : String) -> Bool {
+  match base_codec::json_get(v, k) {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+}
+
+fn up_num(v : base_codec::Json, k : String) -> Double {
+  match base_codec::json_get(v, k) {
+    Some(base_codec::Json::Num(d, _)) => if d == d && d < 1.0e308 * 10.0 && d > -1.0e308 * 10.0 { d } else { 0.0 }
+    _ => 0.0
+  }
+}
+
+fn up_str_as_js(v : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(v, k) {
+    Some(base_codec::Json::Str(s)) => s
+    Some(base_codec::Json::Null) | None => "undefined"
+    Some(other) => base_codec::json_stringify(other)
+  }
+}
+
+fn up_obj_arr(v : Option[base_codec::Json]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  match v {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        if up_is_obj(xs[i]) {
+          out.push(xs[i])
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn up_json_num_exact(d : Double) -> base_codec::Json {
+  if d == d.floor() && d >= -9007199254740991.0 && d <= 9007199254740991.0 {
+    base_codec::json_int64(d.to_int64())
+  } else {
+    base_codec::json_num(d)
+  }
+}
+
+/// `usage-part.ts` `holdsWhole`: whether `held` is a complete read of usage from `from` with its history
+/// (or `historyUnavailable: true`) and neither `detailsPreparing` nor `historyPending`.
+pub fn usage_holds_whole(held : base_codec::Json, from : Int64) -> Bool {
+  if !up_is_obj(held) {
+    return false
+  }
+  let from_ok = match base_codec::json_get(held, "from") {
+    Some(base_codec::Json::Num(d, _)) => d == from.to_double()
+    _ => false
+  }
+  if !from_ok {
+    return false
+  }
+  let rows_ok = match base_codec::json_get(held, "rows") {
+    Some(base_codec::Json::Arr(_)) => true
+    _ => false
+  }
+  if !rows_ok || up_is_true(held, "detailsPreparing") || up_is_true(held, "historyPending") {
+    return false
+  }
+  let has_hist = match base_codec::json_get(held, "history") {
+    Some(h) => up_is_obj(h)
+    None => false
+  }
+  has_hist || up_is_true(held, "historyUnavailable")
+}
+
+/// `usage-part.ts` `sameDetailCoverage`: `(get(held, "detailSince") ?? null) === (get(part, "detailSince") ?? null)`.
+pub fn usage_same_detail_coverage(held : base_codec::Json, part : base_codec::Json) -> Bool {
+  let a = match base_codec::json_get(held, "detailSince") {
+    None | Some(base_codec::Json::Null) => base_codec::Json::Null
+    Some(v) => v
+  }
+  let b = match base_codec::json_get(part, "detailSince") {
+    None | Some(base_codec::Json::Null) => base_codec::Json::Null
+    Some(v) => v
+  }
+  base_codec::json_stringify(a) == base_codec::json_stringify(b)
+}
+
+struct UpDayDelta {
+  mut tokens : Double
+  mut calls : Double
+}
+
+fn up_merge_objs(a : Option[base_codec::Json], b : Option[base_codec::Json]) -> base_codec::Json {
+  let keys : Array[String] = []
+  let m : Map[String, base_codec::Json] = Map::new()
+  match a {
+    Some(base_codec::Json::Obj(fs)) => {
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if m.get(k).is_none() {
+          keys.push(k)
+        }
+        m.set(k, v)
+      }
+    }
+    _ => ()
+  }
+  match b {
+    Some(base_codec::Json::Obj(fs)) => {
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if m.get(k).is_none() {
+          keys.push(k)
+        }
+        m.set(k, v)
+      }
+    }
+    _ => ()
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  for i in 0..<keys.length() {
+    let k = keys[i]
+    match m.get(k) {
+      Some(v) => out.push((k, v))
+      None => ()
+    }
+  }
+  base_codec::json_obj(out)
+}
+
+fn up_coalesce(a : Option[base_codec::Json], b : Option[base_codec::Json]) -> Option[base_codec::Json] {
+  match a {
+    Some(base_codec::Json::Null) | None =>
+    match b {
+      Some(base_codec::Json::Null) | None => None
+      Some(v) => Some(v)
+    }
+    Some(v) => Some(v)
+  }
+}
+
+fn up_row_tokens(r : base_codec::Json) -> Double {
+  up_num(r, "input") + up_num(r, "cacheRead") + up_num(r, "cacheWrite") + up_num(r, "output")
+}
+
+/// `usage-part.ts` `withPart`: splice refreshed `part` days (`>= day`, `since` ms) into `held`.
+pub fn usage_with_part(
+  held : base_codec::Json,
+  part : base_codec::Json,
+  day : String,
+  since : Int64,
+) -> base_codec::Json {
+  if !up_is_obj(held) || !up_is_obj(part) {
+    return held
+  }
+  let held_rows = up_obj_arr(up_get_opt(held, "rows"))
+  let part_rows = up_obj_arr(up_get_opt(part, "rows"))
+  let rows : Array[base_codec::Json] = []
+  for i in 0..<held_rows.length() {
+    if up_str_as_js(held_rows[i], "day") < day {
+      rows.push(held_rows[i])
+    }
+  }
+  for i in 0..<part_rows.length() {
+    rows.push(part_rows[i])
+  }
+
+  let change_keys : Array[String] = []
+  let change : Map[String, UpDayDelta] = Map::new()
+  let accum = fn(records : Array[base_codec::Json], sign : Double) -> Unit {
+    for i in 0..<records.length() {
+      let r = records[i]
+      let d = up_str_as_js(r, "day")
+      if d < day {
+        continue
+      }
+      let slot = match change.get(d) {
+        Some(s) => s
+        None => {
+          let s = UpDayDelta::{ tokens: 0.0, calls: 0.0 }
+          change_keys.push(d)
+          change.set(d, s)
+          s
+        }
+      }
+      slot.tokens += sign * up_row_tokens(r)
+      slot.calls += sign * up_num(r, "calls")
+    }
+  }
+  accum(held_rows, -1.0)
+  accum(part_rows, 1.0)
+
+  let full_opt = up_get_opt(held, "history")
+  let has_full = match full_opt {
+    Some(f) => up_is_obj(f)
+    None => false
+  }
+  let history_opt = if has_full { full_opt } else { up_get_opt(held, "partialHistory") }
+  let has_history = match history_opt {
+    Some(h) => up_is_obj(h)
+    None => false
+  }
+  let history_j = match history_opt {
+    Some(h) => h
+    None => base_codec::json_null()
+  }
+
+  let by_day_keys : Array[String] = []
+  let by_day : Map[String, UpDayDelta] = Map::new()
+  let kept_days : Array[base_codec::Json] = []
+  let hist_days = up_obj_arr(up_get_opt(history_j, "days"))
+  for i in 0..<hist_days.length() {
+    let hd = hist_days[i]
+    let at = up_str_as_js(hd, "day")
+    if at < day {
+      kept_days.push(hd)
+      continue
+    }
+    let sum = match by_day.get(at) {
+      Some(s) => s
+      None => {
+        let s = UpDayDelta::{ tokens: 0.0, calls: 0.0 }
+        by_day_keys.push(at)
+        by_day.set(at, s)
+        s
+      }
+    }
+    sum.tokens += up_num(hd, "tokens")
+    sum.calls += up_num(hd, "calls")
+  }
+  for i in 0..<change_keys.length() {
+    let d = change_keys[i]
+    match change.get(d) {
+      Some(c) => {
+        let sum = match by_day.get(d) {
+          Some(s) => s
+          None => {
+            let s = UpDayDelta::{ tokens: 0.0, calls: 0.0 }
+            by_day_keys.push(d)
+            by_day.set(d, s)
+            s
+          }
+        }
+        sum.tokens += c.tokens
+        sum.calls += c.calls
+      }
+      None => ()
+    }
+  }
+
+  let mut updated_days : Array[base_codec::Json] = []
+  for i in 0..<kept_days.length() {
+    updated_days.push(kept_days[i])
+  }
+  for i in 0..<by_day_keys.length() {
+    let d = by_day_keys[i]
+    match by_day.get(d) {
+      Some(sum) =>
+      if sum.tokens != 0.0 || sum.calls != 0.0 {
+        updated_days.push(base_codec::json_obj([
+          ("day", base_codec::json_str(d)),
+          ("runtime", base_codec::json_str("")),
+          ("model", base_codec::json_null()),
+          ("tokens", up_json_num_exact(sum.tokens)),
+          ("calls", up_json_num_exact(sum.calls)),
+        ]))
+      }
+      None => ()
+    }
+  }
+  // Stable insertion sort ascending by `day`.
+  for i in 1..<updated_days.length() {
+    let cur = updated_days[i]
+    let cur_day = up_str_as_js(cur, "day")
+    let mut j = i - 1
+    while j >= 0 && up_str_as_js(updated_days[j], "day") > cur_day {
+      updated_days[j + 1] = updated_days[j]
+      j -= 1
+    }
+    updated_days[j + 1] = cur
+  }
+
+  let mut bounded_total : Option[Double] = None
+  match (up_get_opt(history_j, "beforeDay"), up_get_opt(history_j, "tokens")) {
+    (Some(base_codec::Json::Str(before_day)), Some(base_codec::Json::Num(prev_tot, _))) =>
+    if prev_tot == prev_tot && prev_tot < 1.0e308 * 10.0 && prev_tot > -1.0e308 * 10.0 {
+      let mut old_tok = 0.0
+      for i in 0..<held_rows.length() {
+        let rd = up_str_as_js(held_rows[i], "day")
+        if rd >= day && rd < before_day {
+          old_tok += up_row_tokens(held_rows[i])
+        }
+      }
+      let mut new_tok = 0.0
+      for i in 0..<part_rows.length() {
+        let rd = up_str_as_js(part_rows[i], "day")
+        if rd >= day && rd < before_day {
+          new_tok += up_row_tokens(part_rows[i])
+        }
+      }
+      bounded_total = Some(prev_tot - old_tok + new_tok)
+      let filtered : Array[base_codec::Json] = []
+      for i in 0..<updated_days.length() {
+        if up_str_as_js(updated_days[i], "day") < before_day {
+          filtered.push(updated_days[i])
+        }
+      }
+      updated_days = filtered
+    }
+    _ => ()
+  }
+
+  let held_prices = up_get_opt(held, "prices")
+  let part_prices = up_get_opt(part, "prices")
+  let held_price_rows = match held_prices {
+    Some(hp) => up_obj_arr(up_get_opt(hp, "rows"))
+    None => []
+  }
+  let part_price_rows = match part_prices {
+    Some(pp) => up_obj_arr(up_get_opt(pp, "rows"))
+    None => []
+  }
+  let priced_order : Array[String] = []
+  let priced_map : Map[String, base_codec::Json] = Map::new()
+  for i in 0..<held_price_rows.length() {
+    let mk = up_str_as_js(held_price_rows[i], "model")
+    if priced_map.get(mk).is_none() {
+      priced_order.push(mk)
+    }
+    priced_map.set(mk, held_price_rows[i])
+  }
+  for i in 0..<part_price_rows.length() {
+    let mk = up_str_as_js(part_price_rows[i], "model")
+    if priced_map.get(mk).is_none() {
+      priced_order.push(mk)
+    }
+    priced_map.set(mk, part_price_rows[i])
+  }
+  let merged_price_rows : Array[base_codec::Json] = []
+  for i in 0..<priced_order.length() {
+    match priced_map.get(priced_order[i]) {
+      Some(pr) => merged_price_rows.push(pr)
+      None => ()
+    }
+  }
+  let prices_base = up_merge_objs(held_prices, part_prices)
+  let prices_fields : Array[(String, base_codec::Json)] = []
+  let mut put_price_rows = false
+  match prices_base {
+    base_codec::Json::Obj(fs) => {
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if k == "rows" {
+          prices_fields.push(("rows", base_codec::json_arr(merged_price_rows)))
+          put_price_rows = true
+        } else {
+          prices_fields.push((k, v))
+        }
+      }
+    }
+    _ => ()
+  }
+  if !put_price_rows {
+    prices_fields.push(("rows", base_codec::json_arr(merged_price_rows)))
+  }
+
+  let detail_since_opt = match up_coalesce(up_get_opt(part, "detailSince"), up_get_opt(held, "detailSince")) {
+    Some(base_codec::Json::Num(d, raw)) => Some(base_codec::Json::Num(d, raw))
+    _ => None
+  }
+  let remote_runs_opt : Option[base_codec::Json] = match (up_get_opt(held, "remoteRuns"), up_get_opt(part, "remoteRuns")) {
+    (Some(base_codec::Json::Arr(_)), Some(base_codec::Json::Arr(_))) => {
+      let hr = up_obj_arr(up_get_opt(held, "remoteRuns"))
+      let pr = up_obj_arr(up_get_opt(part, "remoteRuns"))
+      let rr : Array[base_codec::Json] = []
+      let since_f = since.to_double()
+      for i in 0..<hr.length() {
+        if up_num(hr[i], "at") < since_f {
+          rr.push(hr[i])
+        }
+      }
+      for i in 0..<pr.length() {
+        rr.push(pr[i])
+      }
+      Some(base_codec::json_arr(rr))
+    }
+    _ => None
+  }
+
+  let since_val = match up_coalesce(up_get_opt(part, "since"), up_get_opt(held, "since")) {
+    Some(v) => v
+    None => base_codec::json_null()
+  }
+  let reading_opt = up_coalesce(up_get_opt(part, "reading"), up_get_opt(held, "reading"))
+  let profiles_opt = up_coalesce(up_get_opt(part, "profiles"), up_get_opt(held, "profiles"))
+  let threads_obj = up_merge_objs(up_get_opt(held, "threads"), up_get_opt(part, "threads"))
+  let people_obj = up_merge_objs(up_get_opt(held, "people"), up_get_opt(part, "people"))
+
+  let out_keys : Array[String] = []
+  let out_map : Map[String, base_codec::Json] = Map::new()
+  let set_out = fn(k : String, v : base_codec::Json) -> Unit {
+    if out_map.get(k).is_none() {
+      out_keys.push(k)
+    }
+    out_map.set(k, v)
+  }
+
+  match held {
+    base_codec::Json::Obj(fs) => {
+      for i in 0..<fs.length() {
+        let (k, v) = fs[i]
+        if k != "remoteRuns" && k != "history" && k != "partialHistory" && k != "detailSince" {
+          set_out(k, v)
+        }
+      }
+    }
+    _ => ()
+  }
+  set_out("since", since_val)
+  match detail_since_opt {
+    Some(ds) => set_out("detailSince", ds)
+    None => ()
+  }
+  match reading_opt {
+    Some(rv) => set_out("reading", rv)
+    None => ()
+  }
+  set_out("prices", base_codec::json_obj(prices_fields))
+  set_out("rows", base_codec::json_arr(rows))
+  set_out("threads", threads_obj)
+  set_out("people", people_obj)
+  match profiles_opt {
+    Some(pv) => set_out("profiles", pv)
+    None => ()
+  }
+  match remote_runs_opt {
+    Some(rr) => set_out("remoteRuns", rr)
+    None => ()
+  }
+  if has_history {
+    let h_fields : Array[(String, base_codec::Json)] = []
+    let mut put_tokens = false
+    let mut put_days = false
+    match history_j {
+      base_codec::Json::Obj(fs) => {
+        for i in 0..<fs.length() {
+          let (hk, hv) = fs[i]
+          if hk == "days" {
+            h_fields.push(("days", base_codec::json_arr(updated_days)))
+            put_days = true
+          } else if hk == "tokens" {
+            match bounded_total {
+              Some(tot) => {
+                h_fields.push(("tokens", up_json_num_exact(tot)))
+                put_tokens = true
+              }
+              None => h_fields.push((hk, hv))
+            }
+          } else {
+            h_fields.push((hk, hv))
+          }
+        }
+      }
+      _ => ()
+    }
+    match bounded_total {
+      Some(tot) => if !put_tokens { h_fields.push(("tokens", up_json_num_exact(tot))) }
+      None => ()
+    }
+    if !put_days {
+      h_fields.push(("days", base_codec::json_arr(updated_days)))
+    }
+    set_out(if has_full { "history" } else { "partialHistory" }, base_codec::json_obj(h_fields))
+  }
+
+  let final_fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<out_keys.length() {
+    let k = out_keys[i]
+    match out_map.get(k) {
+      Some(v) => final_fields.push((k, v))
+      None => ()
+    }
+  }
+  base_codec::json_obj(final_fields)
+}
+
+// ── Reactive zero-polling `prefs.staleBuild` rollover wake (per-`ClientCore` instance, zero module globals) ──
+
+/// Read this `ClientCore` instance's own build timestamp (`0` in dev).
+pub fn ClientCore::own_built_at(self : ClientCore) -> Int64 {
+  self.own_built_at
+}
+
+/// Arm a single one-shot `effect::sleep_ms` wake when `self.own_built_at > 0` has not yet crossed `STALE_BUILD_MS`.
+/// Spawns zero timers in dev (`builtAt == 0`) or when already stale.
+pub fn ClientCore::arm_stale_build_wake(self : ClientCore) -> Unit {
+  let built = self.own_built_at
+  if built <= 0L {
+    self.stale_build_armed_for = 0L
+    return
+  }
+  let now = self.rt.now()
+  let deadline = built + views::STALE_BUILD_MS
+  if now >= deadline {
+    self.stale_build_armed_for = 0L
+    return
+  }
+  if self.stale_build_armed_for == built {
+    return
+  }
+  self.stale_build_armed_for = built
+  let wait = deadline - now
+  let delay = if wait < 1L { 1 } else if wait > 2147483647L { 2147483647 } else { wait.to_int() }
+  let account = self.account_epoch
+  // timer: the app's own build crosses STALE_BUILD_MS by the clock, no station saying so (`#moments.reached`)
+  self.rt.after_with(delay, fn() -> Unit {
+    if self.stale_build_armed_for == 0L || self.account_epoch != account {
+      return
+    }
+    if self.own_built_at == built && views::is_build_stale(built, self.rt.now()) {
+      self.stale_build_armed_for = 0L
+      self.device_touch("prefs")
+      let frames = self.refresh_topic_wire("prefs")
+      for i in 0..<frames.length() {
+        let (json_text, bytes) = frames[i]
+        self.emit_wire_out(json_text, bytes=bytes)
+      }
+    }
+  }, true, "prefs:stale-build")
+}
+
+/// Update `self.own_built_at`, arm any future 7-day rollover wake, and refresh active `prefs` subscribers.
+pub fn ClientCore::set_own_built_at(self : ClientCore, built_at : Int64) -> Unit {
+  self.own_built_at = if built_at > 0L { built_at } else { 0L }
+  self.stale_build_armed_for = 0L
+  self.arm_stale_build_wake()
+  self.device_touch("prefs")
+  let frames = self.refresh_topic_wire("prefs")
+  for i in 0..<frames.length() {
+    let (json_text, bytes) = frames[i]
+    self.emit_wire_out(json_text, bytes=bytes)
+  }
+}

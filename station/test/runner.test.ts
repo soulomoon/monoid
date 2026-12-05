@@ -1,13 +1,14 @@
 // Agents under runners (src/agents/runner.ts) with the real runner binary (STILLFAIL_RUNNER or native/runner's build):
 // lines in order, taken up again after a detach exactly where acknowledged, stdin, the exit after all output.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { ackedOffset, endRunner, findRunner, outFile } from "../src/agents/process.ts";
+import { ackedOffset, endRunner, findRunner, groupAlive as processGroupAlive, outFile } from "../src/agents/process.ts";
+import { groupAlive as opsGroupAlive } from "../src/ops/group.ts";
 import { RunnerConnection, liveRunners, runnersDir, startRunner } from "../src/agents/runner.ts";
 import { platform } from "../src/platform/index.ts";
 import { existingRunners } from "./runners-kept.ts";
@@ -193,4 +194,114 @@ test("endRunner waits for a dying runner whose socket is already unlinked, and s
     assert.equal(await endRunner(data, "reused", "test-reused"), false);
     assert.ok(performance.now() - before < 1000, "did not wait on a reused pid");
   }
+});
+
+test("long data dir (>104 bytes) + 32-hex key starts, hands over, and cleans up short socket", { skip: process.platform === "win32" && "runner-windows.test.ts" }, async () => {
+  const base = tempDir(join(tmpdir(), "runner-long-sunlen-"));
+  const data = join(base, "a_very_long_data_dir_segment_exceeding_macos_sun_len_104_bytes_0123456789");
+  mkdirSync(data, { recursive: true });
+  const id = "claude-chat_c-0123456789abcdef0123456789abcdef";
+  const directSock = join(runnersDir(data), `${id}.sock`);
+  assert.ok(Buffer.byteLength(directSock) > 104, `expected direct socket path > 104 bytes, got ${Buffer.byteLength(directSock)}`);
+
+  const info = await startRunner(data, id, "/bin/sh", ["-c", "echo ready; read x; echo got:$x; exit 0"], process.env, data);
+  assert.notEqual(info.socket, directSock, "must fall back to short socket path");
+  assert.ok(Buffer.byteLength(info.socket) < 96, `short socket path must stay < 96 bytes: ${info.socket}`);
+  assert.equal(existsSync(info.socket), true, "short socket file exists while runner is live");
+
+  const first: string[] = [];
+  const c1 = new RunnerConnection(info, (stream, text) => void (stream === "out" && first.push(text)));
+  await until(() => first.includes("ready"));
+  await c1.detach();
+
+  // Handover: rediscover from <data>/run/runners/<id>.json and re-attach using info.socket.
+  const found = await findRunner(data, id);
+  assert.equal(found?.socket, info.socket);
+  const second: string[] = [];
+  const c2 = new RunnerConnection(found!, (stream, text) => void (stream === "out" && second.push(text)));
+  c2.write("ping\n");
+  const exit = await c2.exited;
+  assert.deepEqual(exit, { code: 0, signal: null });
+  assert.deepEqual(second, ["got:ping"]);
+  c2.done();
+  await until(() => existingRunners(data).length === 0);
+  assert.equal(existsSync(info.socket), false, "short socket file removed on runner exit");
+});
+
+test("endRunner escalates TERM to KILL when exit has not arrived even if groupAlive(pgid) is false, and skips KILL after clean exit", async (t) => {
+  assert.equal(processGroupAlive, opsGroupAlive);
+  const runCase = async (name: string, exitOnTerm: boolean) => {
+    const data = tempDir(join(tmpdir(), `${name}-`));
+    const dir = runnersDir(data);
+    mkdirSync(dir, { recursive: true });
+    const sockPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(data)}` : join(dir, `${name}.sock`);
+    const gonePgid = spawnSync(process.execPath, ["-e", ""]).pid!;
+    assert.equal(processGroupAlive(gonePgid), false, "precondition: pgid is not alive");
+
+    const runnerProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], { stdio: "ignore" });
+    const runnerExited = new Promise<void>((resolve) => runnerProc.once("exit", () => resolve()));
+    t.after(async () => {
+      try { runnerProc.kill("SIGKILL"); } catch {}
+      await runnerExited;
+    });
+    assert.ok(runnerProc.pid !== undefined);
+
+    const ops: string[] = [];
+    const termSeen = Promise.withResolvers<void>();
+    const server = createServer((conn) => {
+      let carry = "";
+      conn.on("data", (chunk) => {
+        carry += chunk.toString("utf8");
+        for (let i = carry.indexOf("\n"); i >= 0; i = carry.indexOf("\n")) {
+          const msg = JSON.parse(carry.slice(0, i)) as { op: string; signal?: string };
+          carry = carry.slice(i + 1);
+          if (msg.op === "signal") {
+            ops.push(`signal:${msg.signal}`);
+            if (msg.signal === "TERM") {
+              termSeen.resolve();
+              if (exitOnTerm) conn.write(JSON.stringify({ op: "exit", code: 0, signal: null }) + "\n");
+            } else if (msg.signal === "KILL") {
+              conn.write(JSON.stringify({ op: "exit", code: null, signal: "KILL" }) + "\n");
+            }
+          } else if (msg.op === "done") {
+            ops.push("done");
+            conn.end();
+            try { runnerProc.kill("SIGKILL"); } catch {}
+          }
+        }
+      });
+      conn.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    t.after(() => { server.close(); });
+
+    writeFileSync(join(dir, `${name}.json`), JSON.stringify({
+      id: name,
+      runner: runnerProc.pid,
+      pid: gonePgid,
+      pgid: gonePgid,
+      startedAt: Date.now(),
+      program: process.execPath,
+      args: [],
+      socket: sockPath,
+    }));
+
+    const neverTerm = Promise.withResolvers<void>();
+    const neverKill = Promise.withResolvers<void>();
+    t.after(() => {
+      neverTerm.resolve();
+      neverKill.resolve();
+    });
+
+    const ended = await endRunner(data, name, `test-${name}`, undefined, {
+      termGrace: () => (exitOnTerm ? neverTerm.promise : termSeen.promise),
+      killWait: () => neverKill.promise,
+    });
+    assert.equal(ended, true);
+    await runnerExited;
+    return ops;
+  };
+
+  assert.deepEqual(await runCase("esc-kill", false), ["signal:TERM", "signal:KILL", "done"]);
+  assert.deepEqual(await runCase("esc-clean", true), ["signal:TERM", "done"]);
 });

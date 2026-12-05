@@ -1,0 +1,212 @@
+// What the host gives the core's asks and its changelog (`sync::AsksHost`, `client/core-ts/src/asks.ts` and
+// `changelog.ts`): the shell's `fetch` of any address (still.fail cloud's changelog and release feeds, a picture
+// wherever it is), its host storage (the device's `device/changelog`, `pictures` and `picture-<name>`), the wall clock and
+// whether the app runs on the test channel. Each shell call is a task of its own (`fork_quiet_named`), never made outside
+// one. And a dev cloud's sign-in (`dev.signIn`), which holds the accounts as the runtime does.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "shell"
+import "sync"
+import "views"
+
+fn asks_fetch_k(
+  sh : shell::Shell,
+  method : String,
+  url : String,
+  headers : Array[(String, String)],
+  body : Option[Bytes],
+  k : (Result[sync::AskReply, String]) -> Unit,
+) -> Unit {
+  let _ = sh.rt.fork_quiet_named("asks:fetch", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    sh.fetch_k(method, url, headers, body, fn(ex : effect::Exit[shell::FetchResponse]) -> Unit {
+      fk(effect::Exit::Succeeded(()))
+      match ex {
+        effect::Exit::Succeeded(r) => k(Ok(sync::AskReply::{ status: r.status, headers: r.headers, body: r.body }))
+        effect::Exit::Failed(e) => k(Err(effect_err_msg(e)))
+        effect::Exit::Interrupted => k(Err("interrupted"))
+      }
+    })
+  })
+}
+
+/// The asks' and the changelog's host handed to `core` (`beta`: the app runs on the test channel, `x-stillfail-channel`).
+fn wire_asks_host(core : sync::ClientCore, sh : shell::Shell, beta : Bool) -> Unit {
+  core.set_asks_host(sync::AsksHost::{
+    fetch_k: fn(method : String, url : String, headers : Array[(String, String)], body : Option[Bytes], k : (Result[sync::AskReply, String]) -> Unit) -> Unit {
+      asks_fetch_k(sh, method, url, headers, body, k)
+    },
+    kept: sync::KeptHost::{
+      get_k: fn(key : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit { kept_storage_get_k(sh, key, k) },
+      set_k: fn(key : String, v : Bytes, k : (Result[Unit, String]) -> Unit) -> Unit { kept_storage_set_k(sh, key, v, k) },
+      delete_k: fn(key : String, k : (Result[Unit, String]) -> Unit) -> Unit { kept_storage_delete_k(sh, key, k) },
+      saved_read_k: None,
+      random: fn(n : Int) -> Bytes { sh.random(n) },
+    },
+    now_ms: fn() -> Int64 { pion_core_wall_now_ms() },
+    beta,
+    // (a native app fetches a picture from its own address: `pictureVia` is the web's)
+    picture_via: None,
+  })
+}
+
+/// A dev cloud on this machine (`devCloud`) signs one in as `user` (`asks.ts` `devSignIn`): its `/__dev/account` read,
+/// and the account it gives taken as `accounts.ts` `migrate` takes one (`sub`, `email`, `access`, `refresh` and
+/// `accessExpires`, a `name` and `picture` where given; anything else skipped): with no account mounted, signed in and
+/// mounted as `auth.complete` mounts one; else put after the others (`migrate_account_cas_k`: one signed in here takes
+/// newer tokens alone, its session kept), the one mounted staying mounted. Answered `null`, only while nothing else moved
+/// the sign-ins on meanwhile (`login_gen`). Any other cloud refuses it.
+fn handle_dev_sign_in_call(sess : RuntimeSession, id : Int64, params : base_codec::Json) -> Unit {
+  let lang = sess_lang(sess)
+  let user = match opt_str_param(params, "user") {
+    Some(u) => if u.length() > 0 { u } else { "" }
+    None => ""
+  }
+  if user.length() == 0 {
+    emit_call_err(id, "invalid_params", i18n::tr(lang, "core-misc.params.missing", [("field", "user")]))
+    return
+  }
+  let origin = if sess.origin.length() > 0 { sess.origin } else { sess.core.cloud_origin }
+  if !sync::ask_dev_cloud(origin) {
+    emit_call_err(id, "invalid_params", i18n::tr(lang, "core-misc.ask.dev_only"))
+    return
+  }
+  let url = origin + "/__dev/account?user=" + sync::encode_uri_component(user)
+  let req_login_gen = sess.login_gen
+  asks_fetch_k(sess.sh, "GET", url, [], None, fn(got : Result[sync::AskReply, String]) -> Unit {
+    let reply = match got {
+      Err(said) => {
+        emit_call_err(id, "dev_cloud", i18n::tr(lang, "core-misc.ask.dev_cloud", [("error", said)]))
+        let _ = drain_and_emit(sess)
+        return
+      }
+      Ok(r) => r
+    }
+    let account = if reply.status == 200 {
+      match base_codec::json_parse(sync::ask_text_of(reply.body)) {
+        base_codec::JsonParseResult::Ok(j) => Some(j)
+        base_codec::JsonParseResult::Err(_) => None
+      }
+    } else {
+      None
+    }
+    let a = match account {
+      Some(j) => j
+      None => {
+        emit_call_err(id, "dev_cloud", i18n::tr(lang, "core-misc.ask.dev_cloud", [("error", reply.status.to_string())]))
+        let _ = drain_and_emit(sess)
+        return
+      }
+    }
+    match dev_account_of(a) {
+      // (not an account as `migrate` takes one: nothing done, as it skips it)
+      None => {
+        emit_reply(protocol::CoreEvent::Ok(id, base_codec::Json::Null, None))
+        let _ = drain_and_emit(sess)
+      }
+      // (either way taken only while `login_gen` stands: `migrate_account_cas_k`'s check, `auth.complete`'s own)
+      Some(stored) =>
+      if sess.core.db_account_sub.is_some() {
+        dev_migrate_k(sess, id, req_login_gen, stored)
+      } else {
+        finish_verified_auth_complete_k(
+          sess,
+          id,
+          req_login_gen,
+          origin,
+          stored,
+          sync::generate_ulid(pion_core_wall_now_ms(), sess.sh.random(16)),
+          "",
+          fn() -> Unit { let _ = drain_and_emit(sess) },
+          answer_null=true,
+        )
+      }
+    }
+  })
+}
+
+/// `accounts.ts` `migrate` of one account beside the one mounted: written to `<dir>/accounts` under the coordinator, the
+/// runtime's accounts taken from what was written, the `accounts` topic told, answered `null`.
+fn dev_migrate_k(sess : RuntimeSession, id : Int64, req_login_gen : Int64, stored : views::StoredAccount) -> Unit {
+  let lang = sess_lang(sess)
+  sess.refresh_coord.migrate_account_cas_k(
+    // (what a 401 refused, of any account, left out before the new tokens are held against what is kept, so it is
+    // neither written back nor held in memory, and an old refused one of the same account never stands over them)
+    fn(rk : (sync::HostStorageRead) -> Unit) -> Unit {
+      match read_accounts_file_state(sess.dir) {
+        sync::HostStorageRead::Found(j) => rk(sync::HostStorageRead::Found(filter_rejected_tuples_from_doc(sess.rejected_tuples_in_memory, j)))
+        other => rk(other)
+      }
+    },
+    fn(doc : base_codec::Json, wk : (Result[Unit, String]) -> Unit) -> Unit {
+      let rc = write_accounts_file_raw(sess.dir, doc)
+      if rc == 0 || (rc == -2 && sync_accounts_dir(sess.dir) == 0) {
+        wk(Ok(()))
+      } else {
+        sess.accounts_dir_sync_needed = rc == -2
+        wk(Err("accounts atomic write failed"))
+      }
+    },
+    stored,
+    sync::generate_ulid(pion_core_wall_now_ms(), sess.sh.random(16)),
+    fn(r : Result[(Array[views::StoredAccount], Map[String, String]), String]) -> Unit {
+      match r {
+        Err(msg) => emit_call_err(id, if msg == "login_expired" { "login_expired" } else { "storage_error" }, if msg == "login_expired" { i18n::tr(lang, "core-logic.accounts.login.expired") } else { msg })
+        Ok((list, sessions)) => {
+          sync_mem_accounts_from_list(sess, list, sessions)
+          persist_accounts_doc(sess.db, sess.core)
+          // (the account mounted given newer tokens: the cloud asked with them, as `on_adopt_or_update` does)
+          let active_sub = sess.core.membership.effective_sub()
+          if !sess.core.membership.is_unauthenticated() && stored.sub == active_sub {
+            for a in list {
+              if a.sub == stored.sub && a.access == stored.access && a.access.length() > 0 {
+                sess.bearer_gen += 1L
+                match sess.cloud {
+                  Some(cs) => {
+                    cs.set_origin_and_token("", a.access)
+                    requeue_pending_cloud_confirmations(sess)
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
+          emit_topic_refresh(sess, "accounts")
+          emit_reply(protocol::CoreEvent::Ok(id, base_codec::Json::Null, None))
+        }
+      }
+      let _ = drain_and_emit(sess)
+    },
+    pre_write_check=Some(fn() -> Result[Unit, String] {
+      if sess.login_gen != req_login_gen { Err("login_expired") } else { Ok(()) }
+    }),
+  )
+}
+
+/// An account as `accounts.ts` `migrate` takes one, else none.
+fn dev_account_of(item : base_codec::Json) -> Option[views::StoredAccount] {
+  let s = fn(k : String) -> Option[String] {
+    match base_codec::json_get(item, k) {
+      Some(base_codec::Json::Str(v)) => Some(v)
+      _ => None
+    }
+  }
+  let opt = fn(k : String) -> Option[String] {
+    match base_codec::json_get(item, k) {
+      None => Some("")
+      Some(base_codec::Json::Str(v)) => Some(v)
+      _ => None
+    }
+  }
+  let expires = match base_codec::json_get(item, "accessExpires") {
+    Some(base_codec::Json::Num(d, _)) => d
+    _ => return None
+  }
+  match (s("sub"), s("email"), s("access"), s("refresh"), opt("name"), opt("picture")) {
+    (Some(sub), Some(email), Some(access), Some(refresh), Some(name), Some(picture)) =>
+    Some(views::StoredAccount::{ sub, email, name, picture, access, refresh, access_expires: expires.to_int64() })
+    _ => None
+  }
+}

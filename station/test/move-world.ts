@@ -20,6 +20,7 @@ import type { Request } from "../src/api/request.ts";
 import { plainStore } from "../src/vault/plain.ts";
 import { vaultStore } from "../src/vault/store.ts";
 import { METHOD, fromPeer } from "../src/sessions/messages.ts";
+import { NOTICE, noticeForPeer } from "../src/sessions/opened.ts";
 import { READ, forPeer } from "../src/sessions/others.ts";
 import { Rig, testClock } from "./hub-fakes.ts";
 import { MANUAL } from "../src/store/rows.ts";
@@ -51,6 +52,8 @@ export type Station = {
   /// The holds of its self-update now (updates/holds.ts, its own here); a move of an account that never ends.
   holds: number;
   profileHangs?: boolean;
+  /// Whether its machine's own logins are signed in (none: they are).
+  machineSignedIn?: boolean;
   /// Called as its config.json is written by a module (a setting taken).
   onUpdate?: () => void;
   /// Waited for before a hand-over's files are placed here (each placing, its index's path): a placing that takes long.
@@ -182,6 +185,7 @@ export function world(ids: string[] = [A, B], o: { answerMs?: boolean; packMost?
           stopNamed: async (s, n) => void (st.jobs = st.jobs.filter((j) => !(j.session === s && j.name === n))),
         },
         profiles: () => rig.raw.profiles,
+        machineSignedIn: () => st.machineSignedIn !== false,
         moveProfile: async (pid, to) => {
           if (st.profileHangs) return await new Promise<never>(() => {});
           const p = rig.raw.profiles.find((x: Json) => x.id === pid);
@@ -270,6 +274,7 @@ export function world(ids: string[] = [A, B], o: { answerMs?: boolean; packMost?
     // (a letter to a chat of another station's, and one there coming here: messages.ts)
     rig.hub.onPeer((station, request) => st.bus.ask(station, request));
     st.bus.on(METHOD, (peer, request, ws) => fromPeer(rig.hub, peer, request, ws ?? null));
+    st.bus.on(NOTICE, (peer, request, ws) => noticeForPeer(rig.hub, peer, request, ws ?? null));
     st.bus.on(READ, (peer, request, ws) => forPeer(rig.hub, peer, request, ws ?? null));
     // (a station heard from again: what is owed to it is told now, as move/live.ts has it)
     st.bus.heard((peer) => {

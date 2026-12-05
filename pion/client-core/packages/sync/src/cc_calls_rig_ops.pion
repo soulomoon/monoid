@@ -1,0 +1,872 @@
+// The rest of a rig's calls as its person makes them, 1:1 with `client/core-ts/src/rigs.ts` (`parseRig`'s `rig.add`,
+// `rig.revoke`, `rig.setOpen`, `rig.setMode`, `rig.vouch`; `setDeviceOpen`, `#add`, `#revoke`, `#setOpen`, `#vouch`,
+// `#toTasks`, `#toFull`, `#person`, `#sub`) and the parts of `client/core-ts/src/views/lock.ts` they read (`signsAs`,
+// `onBoundPerson`, `pinHash`) and `client/core-ts/src/core.ts` gives them (`signAdd`, `cloud`): what is signed on the
+// person's own lock goes through `rig_sign_k` (read first, the person asked once, `adb_sign_k`), what this device signs
+// with its key on the workspace's own lock is checked against that key before it goes, and every request goes only
+// while what the call was asked under stands (`RigFence`), a station's through `rig_call_k` / `rig_via_k`, the cloud's
+// through the host's executor (`may_send` looked at before it goes, its answer taken only while the fence stands).
+
+import "base_codec"
+import "i18n"
+import "lock"
+import "present"
+import "protocol"
+
+// ── what they read ──
+
+/// `#sub`: the account that holds `ws` here, else the refusal that the rig is not known.
+fn ClientCore::rig_sub(self : ClientCore, ws : String) -> Result[String, protocol::CoreError] {
+  let sub = self.membership.effective_sub()
+  if sub.length() == 0 || self.membership.is_unauthenticated() || !self.choose_ws_held(ws) {
+    Err(protocol::CoreError::{ code: "rig_unknown", message: i18n::tr(self.lang, "core-misc.rig.unknown") })
+  } else {
+    Ok(sub)
+  }
+}
+
+/// A number's value as `Number(x ?? 0)` reads a station's field: none, 0; one that is no number, NaN (which `Math.max`
+/// carries on, so it never numbers anything after it).
+fn rig_number(j : base_codec::Json, k : String) -> Double {
+  match base_codec::json_get(j, k) {
+    None | Some(base_codec::Json::Null) => 0.0
+    Some(base_codec::Json::Num(n, _)) => n
+    Some(base_codec::Json::Bool(b)) => if b { 1.0 } else { 0.0 }
+    Some(base_codec::Json::Str(s)) =>
+    if present::js_trim(s).length() == 0 {
+      0.0
+    } else {
+      match present::rig_js_number(s) { Some(n) => n; None => 0.0 / 0.0 }
+    }
+    Some(_) => 0.0 / 0.0
+  }
+}
+
+/// `Math.max` as JavaScript takes it: NaN where either is.
+fn rig_max(a : Double, b : Double) -> Double {
+  if a != a || b != b {
+    0.0 / 0.0
+  } else if a > b {
+    a
+  } else {
+    b
+  }
+}
+
+/// What each station of `ws` said of rig `rig` (`#said`'s of the workspace, the rig among them), in the order said.
+fn ClientCore::rig_told(self : ClientCore, ws : String, rig : String) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let said = self.rigs_devices_said("rigs", ws)
+  for i in 0..<said.length() {
+    let rigs = rd_list_of(said[i].2, "rigs")
+    for j in 0..<rigs.length() {
+      if present::cj_text(rigs[j], "id") == Some(rig) {
+        out.push(rigs[j])
+      }
+    }
+  }
+  out
+}
+
+/// The number of settings a rig's person signs next (`#setOpen`, `setDeviceOpen`): after those the rig has as far as a
+/// station said (`known`), after those signed here last under `key` (two in one second) and never behind this device's
+/// clock, as a rig takes only settings newer than its own; kept as signed here.
+fn ClientCore::rig_next_seq(self : ClientCore, key : String, known : Double, now : Int64) -> Double {
+  let last = self.rigs_devices.numbered.get(key).unwrap_or(0L).to_double()
+  rig_max(rig_max(known + 1.0, last + 1.0), now.to_double())
+}
+
+/// Whether `n` is a number `canonical` signs (`Number.isSafeInteger`): whole, finite, within 2^53 - 1 either way.
+fn rig_safe_seq(n : Double) -> Bool {
+  n == n && n.floor() == n && n >= -9007199254740991.0 && n <= 9007199254740991.0
+}
+
+/// The devices of `ws`'s rigs as the `devices` topic says them (`rigs.devices`).
+fn ClientCore::rig_devices(self : ClientCore, ws : String) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let all = present::cj_arr(self.rigs_devices_value(ws, false), "devices")
+  for i in 0..<all.length() {
+    if present::cj_text(all[i], "via") == Some("rig") {
+      out.push(all[i])
+    }
+  }
+  out
+}
+
+/// The device `device` of rig `rig` as `rigs.devices` says it, None where it is not.
+fn ClientCore::rig_device_of(self : ClientCore, ws : String, rig : String, device : String) -> Option[base_codec::Json] {
+  let ds = self.rig_devices(ws)
+  for i in 0..<ds.length() {
+    if present::cj_text(ds[i], "station") == Some(rig) && present::cj_text(ds[i], "id") == Some(device) {
+      return Some(ds[i])
+    }
+  }
+  None
+}
+
+/// The workspace's lock as `stateOf` makes it of what is held here: where the chain moved, the state in force.
+fn ClientCore::rig_lock_state(self : ClientCore, ws : String) -> Option[lock::LockState] {
+  let held = self.held_lock_state(ws)
+  let eff = if ws == self.workspace {
+    self.lock_effective
+  } else {
+    match self.get_or_restore_extra_lock(ws) {
+      Ok(sl) => sl.lock_effective
+      Err(_) => None
+    }
+  }
+  match (held, eff) {
+    (Some(_), Some(e)) => if e.moved { Some(e.state) } else { held }
+    _ => held
+  }
+}
+
+/// `signsAs`: whether `ws` is in security mode here (`locked`: a lock held with a head, not turned off), and how this
+/// device signs for its person there: `person` with a key on their own lock where they are bound to it there and this
+/// device is on it (`onBoundPerson`), `lock` with this app's own lock key where it is one of their own devices that
+/// signs in the workspace's lock, None where it signs nothing there (a web page, a device not confirmed yet).
+fn ClientCore::rig_signs_as(self : ClientCore, ws : String) -> (Bool, Option[String]) {
+  let held = match self.held_lock_state(ws) {
+    Some(h) => h
+    None => return (false, None)
+  }
+  let f = match self.rig_lock_state(ws) {
+    Some(s) => s
+    None => return (false, None)
+  }
+  let locked = held.head.length() > 0 && !f.disabled
+  if !locked || self.device_app == "web" {
+    return (locked, None)
+  }
+  let sub = self.membership.effective_sub()
+  if sub.length() == 0 {
+    return (locked, None)
+  }
+  // (`onBoundPerson`: on their own lock, which is the one the workspace binds them to)
+  match (self.personal_root(), f.persons.get(sub)) {
+    (Some(root), Some(bound)) => if self.personal_standing() == "member" && root == bound { return (locked, Some("person")) }
+    _ => ()
+  }
+  let signer = match self.device_sign_key {
+    Some(k) => k
+    None => return (locked, None)
+  }
+  match f.devices.get(self.device_id) {
+    Some(mine) => if self.device_id.length() > 0 && mine.sub == sub && mine.sign_key == Some(signer) && mine.own { (locked, Some("lock")) } else { (locked, None) }
+    None => (locked, None)
+  }
+}
+
+/// `pinHash`: the entry of `ws`'s lock a rig that pins none yet is to pin, its head as held here where it is on (or
+/// moved); None where none is.
+fn ClientCore::rig_pin_hash(self : ClientCore, ws : String) -> Option[String] {
+  match self.held_lock_state(ws) {
+    Some(h) => if h.head.length() > 0 && (h.moved.is_some() || !h.disabled) { Some(h.head) } else { None }
+    None => None
+  }
+}
+
+/// `signAdd`: `body` signed by this device's key on the workspace's own lock under `add`'s tag (`signedBytes`), as
+/// `{key, sig}`; the signature the host answers checked against that key before it is used.
+fn ClientCore::rig_sign_add(self : ClientCore, body : base_codec::Json) -> Result[base_codec::Json, protocol::CoreError] {
+  let none = protocol::CoreError::{ code: "lock_no_signer", message: i18n::tr(self.lang, "core-misc.rig.notSigner") }
+  let key = match self.device_sign_key {
+    Some(k) => k
+    None => return Err(none)
+  }
+  let sign = match self.lock_writes.sign {
+    Some(s) => s
+    None => return Err(none)
+  }
+  let tag = match present::rig_tag("add") {
+    Some(t) => t
+    None => return Err(none)
+  }
+  let bytes = match adb_signed_bytes(tag, body) {
+    Some(b) => b
+    None => return Err(none)
+  }
+  let sig = match sign(bytes) {
+    Some(s) => base_codec::hex_encode(s)
+    None => return Err(none)
+  }
+  if !verify_ed25519_key_id(key, bytes, sig) {
+    return Err(none)
+  }
+  Ok(base_codec::json_obj([("key", base_codec::json_str(key)), ("sig", base_codec::json_str(sig))]))
+}
+
+/// `#person`: the root of the person's own lock, which a rig of theirs pins, read first of their stations: begun here
+/// where they have none yet and every station that may keep it answered keeping none (`heardNone`), this device its
+/// first, the person asked once; an app's alone. Off it, in `f.ws` in safe mode, where on this device it is joined.
+fn ClientCore::rig_person_k(self : ClientCore, f : RigFence, k : (Result[String, protocol::CoreError]) -> Unit) -> Unit {
+  if self.device_app == "web" {
+    k(Err(protocol::CoreError::{ code: "rig_app_only", message: i18n::tr(self.lang, "core-misc.rig.appOnly") }))
+    return
+  }
+  match self.rig_fence_err(f) {
+    Some(e) => {
+      k(Err(e))
+      return
+    }
+    None => ()
+  }
+  let pf = self.personal_fence()
+  let outside = fn() -> protocol::CoreError {
+    if self.rig_signs_as(f.ws).0 {
+      personal_err("personal_outside", i18n::tr(self.lang, "core-misc.personal.outsideSafe"))
+    } else {
+      personal_err("personal_outside", i18n::tr(self.lang, "core-misc.personal.outside"))
+    }
+  }
+  // (the root as it stands once read or begun: what the call goes on under, and what it is refused by if it moves;
+  // one read as another root than the call was asked under is `rig_fence_err`'s refusal)
+  let root_now = fn() -> Unit {
+    match self.rig_fence_err(f) {
+      Some(e) => {
+        k(Err(e))
+        return
+      }
+      None => ()
+    }
+    match self.personal_root() {
+      Some(root) => {
+        f.root = root
+        k(Ok(root))
+      }
+      None => k(Err(outside()))
+    }
+  }
+  self.personal_refresh_k(pf, None, fn(r : Result[Option[LockRead], protocol::CoreError]) -> Unit {
+    match self.personal_fence_broken(pf) {
+      Some(e) => {
+        k(Err(e))
+        return
+      }
+      None => ()
+    }
+    match self.rig_fence_err(f) {
+      Some(e) => {
+        k(Err(e))
+        return
+      }
+      None => ()
+    }
+    let standing = self.personal_standing()
+    // (not heard from the stations or the cloud, no lock known here is not no lock: one begun now would take its place)
+    let read = match r {
+      Ok(x) => x
+      Err(e) => if standing == "none" {
+        k(Err(e))
+        return
+      } else {
+        None
+      }
+    }
+    if standing == "outside" {
+      k(Err(outside()))
+      return
+    }
+    if standing == "replaced" {
+      k(Err(personal_err("personal_replaced", i18n::tr(self.lang, "core-misc.personal.replaced"))))
+      return
+    }
+    if standing != "none" {
+      root_now()
+      return
+    }
+    // (none yet: begun here, this device its first, only where the read heard none, `heardNone`)
+    if !self.personal_heard_none(false, read) {
+      k(Err(self.personal_not_known_none(read)))
+      return
+    }
+    match self.personal_blocked_err() {
+      Some(e) => {
+        k(Err(e))
+        return
+      }
+      None => ()
+    }
+    let decided = match read {
+      Some(x) => x.no
+      None => self.lock_writes.personal.read.read_no
+    }
+    self.personal_begin_with_k(pf, i18n::tr(self.lang, "core-misc.personal.reason.open"), decided, fn(b : Result[Int, protocol::CoreError]) -> Unit {
+      match b {
+        Err(e) => k(Err(e))
+        Ok(h) => {
+          // (the seed it began with let go of at once: nothing more is signed with it here)
+          match self.lock_writes.personal_host {
+            Some(host) => (host.release)(h)
+            None => ()
+          }
+          root_now()
+        }
+      }
+    })
+  })
+}
+
+/// One cloud request of the account `f` was asked under through the host's executor (`env.cloud`): sent only while
+/// `f` stands (`may_send`), its answer taken only while it still does.
+fn ClientCore::rig_cloud_k(
+  self : ClientCore,
+  f : RigFence,
+  method : String,
+  path : String,
+  body : base_codec::Json,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+) -> Unit {
+  let exec = match self.cloud_op_exec {
+    Some(e) => e
+    None => {
+      k(Err(protocol::CoreError::{ code: "cloud_transport_required", message: method + " " + path }))
+      return
+    }
+  }
+  match self.rig_fence_err(f) {
+    Some(e) => {
+      k(Err(e))
+      return
+    }
+    None => ()
+  }
+  exec(f.sub, method, path, Some(body), method == "PATCH", fn() -> Bool { self.rig_fence_err(f).is_none() }, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    match self.rig_fence_err(f) {
+      Some(e) => k(Err(e))
+      None => k(r)
+    }
+  })
+}
+
+/// `/v1/workspaces/<ws>/stations/<station>` as the cloud names a station of a workspace.
+fn rig_station_path(ws : String, station : String) -> String {
+  "/v1/workspaces/" + present::encode_uri_component(ws) + "/stations/" + present::encode_uri_component(station)
+}
+
+/// `/rigs/<rig>/<what>`: a rig's id one part of its path.
+fn rig_path(rig : String, what : String) -> String {
+  "/rigs/" + present::encode_uri_component(rig) + "/" + what
+}
+
+// ── the calls ──
+
+/// `rig.add`, `rig.revoke`, `rig.setOpen`, `rig.setMode`, `rig.vouch` (`parseRig`, `run`).
+fn ClientCore::call_rig_more(self : ClientCore, id : Int64, name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let refused = fn(e : protocol::CoreError) -> Option[protocol::CoreEvent] { Some(protocol::CoreEvent::Err(id, e)) }
+  let later = fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit { self.rig_reply(id, r) }
+  let need = fn(field : String) -> Result[String, protocol::CoreError] { self.rig_need(params, field, false) }
+  match name {
+    "rig.add" => {
+      let ws = match need("workspace") { Ok(v) => v; Err(e) => return refused(e) }
+      let rname = match need("name") { Ok(v) => v; Err(e) => return refused(e) }
+      match self.rig_sub(ws) {
+        Ok(_) => ()
+        Err(e) => return refused(e)
+      }
+      self.rig_add_k(self.rig_fence(ws), rname, later)
+      None
+    }
+    "rig.revoke" => {
+      let ws = match need("workspace") { Ok(v) => v; Err(e) => return refused(e) }
+      let rig = match need("rig") { Ok(v) => v; Err(e) => return refused(e) }
+      let request = match need("request") { Ok(v) => v; Err(e) => return refused(e) }
+      let station = rig_text(params, "station", false)
+      self.rig_revoke_k(ws, rig, request, station, later)
+      None
+    }
+    "rig.setOpen" => {
+      let open = match base_codec::json_get(params, "open") {
+        Some(base_codec::Json::Bool(b)) => b
+        _ => return refused(self.rig_missing("open"))
+      }
+      let ws = match need("workspace") { Ok(v) => v; Err(e) => return refused(e) }
+      let rig = match need("rig") { Ok(v) => v; Err(e) => return refused(e) }
+      self.rig_settings_k(ws, rig, None, open, later)
+      None
+    }
+    "rig.setMode" => {
+      let mode = match base_codec::json_get(params, "mode") {
+        Some(base_codec::Json::Str(m)) if m == "full" || m == "tasks" => m
+        _ => return refused(self.rig_missing("mode"))
+      }
+      let ws = match need("workspace") { Ok(v) => v; Err(e) => return refused(e) }
+      let station = match need("station") { Ok(v) => v; Err(e) => return refused(e) }
+      if mode == "tasks" {
+        self.rig_to_tasks_k(ws, station, later)
+      } else {
+        self.rig_to_full_k(ws, station, later)
+      }
+      None
+    }
+    "rig.vouch" => {
+      let ws = match need("workspace") { Ok(v) => v; Err(e) => return refused(e) }
+      let rig = match need("rig") { Ok(v) => v; Err(e) => return refused(e) }
+      let code = match need("code") { Ok(v) => v; Err(e) => return refused(e) }
+      self.rig_vouch_k(ws, rig, code, later)
+      None
+    }
+    _ => refused(protocol::CoreError::{ code: "unknown_call", message: name })
+  }
+}
+
+/// `#add`: a rig added to `f.ws` by the person, named `name`: their own lock's root read (begun here where none is),
+/// the cloud asked for a rig's enrollment, its commands given the workspace's lock's head to pin (`enrolled`) and
+/// their own lock's root (`person`, `rig:<root>`, `--rig <root>`).
+fn ClientCore::rig_add_k(self : ClientCore, f : RigFence, name : String, k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit) -> Unit {
+  let fail = fn(e : protocol::CoreError) -> Unit { k(Err((e, 0))) }
+  self.rig_person_k(f, fn(p : Result[String, protocol::CoreError]) -> Unit {
+    let root = match p {
+      Ok(r) => r
+      Err(e) => {
+        fail(e)
+        return
+      }
+    }
+    let path = "/v1/workspaces/" + present::encode_uri_component(f.ws) + "/rigs/enrollments"
+    self.rig_cloud_k(f, "POST", path, base_codec::json_obj([("name", base_codec::json_str(name))]), fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      let got = match r {
+        Ok(m) => m
+        Err(e) => {
+          fail(e)
+          return
+        }
+      }
+      self.enroll_lock_read_k(f.ws, fn() -> Unit {
+        match self.rig_fence_err(f) {
+          Some(e) => {
+            fail(e)
+            return
+          }
+          None => ()
+        }
+        let made = self.enrolled_with_head(f.ws, got, rig=true)
+        let fields = match made {
+          base_codec::Json::Obj(fs) => fs
+          _ => []
+        }
+        let out : Array[(String, base_codec::Json)] = []
+        let mut person = false
+        for i in 0..<fields.length() {
+          let (key, v) = fields[i]
+          let said = match v {
+            base_codec::Json::Str(s) =>
+            match key {
+              "install" | "installWindows" | "installDocker" => base_codec::json_str(s + " rig:" + root)
+              "command" => base_codec::json_str(s + " --rig " + root)
+              _ => v
+            }
+            _ => v
+          }
+          if key == "person" {
+            person = true
+            out.push(("person", base_codec::json_str(root)))
+          } else {
+            out.push((key, said))
+          }
+        }
+        if !person {
+          out.push(("person", base_codec::json_str(root)))
+        }
+        k(Ok(base_codec::json_obj(out)))
+      })
+    })
+  })
+}
+
+/// `#revoke`: a grant of rig `rig` taken back by its person on what they sign, a request still asked refused with no
+/// signature; its chat's own station (`station`) ends it there at once, any station of the workspace carrying it to
+/// the rig where that one is away.
+fn ClientCore::rig_revoke_k(
+  self : ClientCore,
+  ws : String,
+  rig : String,
+  request : String,
+  station : String,
+  k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit,
+) -> Unit {
+  let (_, rname) = match self.rig_mine(ws, rig) {
+    Ok(m) => m
+    Err(e) => {
+      k(Err((e, 0)))
+      return
+    }
+  }
+  let path = "/rigs/requests/" + present::encode_uri_component(request) + "/revoke"
+  // (a request still asked, as a station said it: refused with no signature)
+  let mut pending = false
+  let told = self.rig_told(ws, rig)
+  for i in 0..<told.length() {
+    let qs = present::cj_arr(told[i], "requests")
+    for j in 0..<qs.length() {
+      if present::cj_text(qs[j], "id") == Some(request) && present::cj_text(qs[j], "status") == Some("pending") {
+        pending = true
+      }
+    }
+  }
+  // (its chat's own station: a whole address, or an id of the workspace's; one that is no address, none)
+  let own = if station.length() == 0 {
+    None
+  } else {
+    let whole = if station.contains("/") { station } else { ws + "/" + station }
+    match rig_addr(whole) {
+      Some(_) => Some(whole)
+      None => None
+    }
+  }
+  let send = fn(f : RigFence, said : base_codec::Json) -> Unit {
+    let via = fn() -> Unit {
+      if pending {
+        k(Err((protocol::CoreError::{ code: "rig_no_station", message: i18n::tr(self.lang, "core-misc.rig.noStation") }, 0)))
+      } else {
+        self.rig_via_k(f, "POST", path, said, "rig-revoke", k)
+      }
+    }
+    match own {
+      Some(st) =>
+      self.rig_call_k(st, "POST", path, said, "rig-revoke", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+        match r {
+          Ok(_) => k(r)
+          Err((_, status)) =>
+          // (refused where it was heard: its words; what it was asked under gone: said so; else carried by any station)
+          if status >= 400 && status < 500 {
+            k(r)
+          } else {
+            match self.rig_fence_err(f) {
+              Some(gone) => k(Err((gone, 0)))
+              None => via()
+            }
+          }
+        }
+      }, may=fn() -> Option[protocol::CoreError] { self.rig_fence_err(f) })
+      None => via()
+    }
+  }
+  // (a request still asked is known only of what a station may be read for now: its fence, taken now, stands)
+  if pending {
+    send(self.rig_fence_unsigned(ws), base_codec::json_obj([("rig", base_codec::json_str(rig))]))
+    return
+  }
+  let f = self.rig_fence(ws)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("ws", base_codec::json_str(ws)),
+    ("rig", base_codec::json_str(rig)),
+    ("request", base_codec::json_str(request)),
+    ("at", base_codec::json_int64(self.rig_now())),
+  ]
+  let reason = i18n::tr(self.lang, "core-misc.rig.reason.revoke", [("name", rname)])
+  self.rig_sign_k(f, "revoke", fields, reason, None, fn(s : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    match s {
+      Err(e) => k(Err((e, 0)))
+      Ok(signed) => send(f, base_codec::json_obj([("rig", base_codec::json_str(rig)), ("signed", signed), ("chain", self.rig_chain())]))
+    }
+  })
+}
+
+/// `#setOpen` (`device` None) and `setDeviceOpen`: 免批准 on or off of rig `rig` (or of one of its devices) as its person
+/// signs it (`SettingsBody`), numbered after what the rig has as far as a station said and after what was signed here
+/// last, carried to the rig by a station.
+fn ClientCore::rig_settings_k(
+  self : ClientCore,
+  ws : String,
+  rig : String,
+  device : Option[String],
+  open : Bool,
+  k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit,
+) -> Unit {
+  let (_, rname) = match self.rig_mine(ws, rig) {
+    Ok(m) => m
+    Err(e) => {
+      k(Err((e, 0)))
+      return
+    }
+  }
+  let f = self.rig_fence(ws)
+  let mut known = 0.0
+  let told = self.rig_told(ws, rig)
+  for i in 0..<told.length() {
+    match device {
+      None => known = rig_max(known, rig_number(told[i], "settings"))
+      Some(d) => {
+        let ds = present::cj_arr(told[i], "devices")
+        for j in 0..<ds.length() {
+          if present::cj_text(ds[j], "id") == Some(d) {
+            known = rig_max(known, rig_number(ds[j], "settings"))
+          }
+        }
+      }
+    }
+  }
+  // (what it was asked under gone already: nothing numbered, read or signed)
+  match self.rig_fence_err(f) {
+    Some(e) => {
+      k(Err((e, 0)))
+      return
+    }
+    None => ()
+  }
+  let now = self.rig_now()
+  let key = match device { Some(d) => rig + "\n" + d; None => rig }
+  let seq = self.rig_next_seq(key, known, now)
+  // (signed only as a whole number a lock form holds, `canonical`'s safe integers: a station's word that made it
+  // otherwise signs nothing and numbers nothing)
+  if !rig_safe_seq(seq) {
+    k(Err((protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.invalidReply") }, 0)))
+    return
+  }
+  self.rigs_devices.numbered.set(key, seq.to_int64())
+  let fields : Array[(String, base_codec::Json)] = [
+    ("ws", base_codec::json_str(ws)),
+    ("rig", base_codec::json_str(rig)),
+    ("seq", base_codec::json_int64(seq.to_int64())),
+    ("open", base_codec::json_bool(open)),
+    ("at", base_codec::json_int64(now)),
+  ]
+  let reason = match device {
+    None => i18n::tr(self.lang, "core-misc.rig.reason.settings", [("name", rname)])
+    Some(d) => {
+      fields.push(("device", base_codec::json_str(d)))
+      let dname = match self.rig_device_of(ws, rig, d) {
+        Some(x) => present::cj_text(x, "name").unwrap_or("")
+        None => ""
+      }
+      i18n::tr(self.lang, "core-misc.device.reason.settings", [("name", dname)])
+    }
+  }
+  self.rig_sign_k(f, "settings", fields, reason, None, fn(s : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    match s {
+      Err(e) => k(Err((e, 0)))
+      Ok(signed) => self.rig_via_k(f, "POST", rig_path(rig, "settings"), base_codec::json_obj([("signed", signed), ("chain", self.rig_chain())]), "rig-settings", k)
+    }
+  })
+}
+
+/// `#toTasks`: a whole station made one that only runs tasks by who added it, or by a workspace owner or admin, whose
+/// rig it then is: the station asked first, by this device itself, and told their own lock's root to pin; then the
+/// cloud lists it so (its answer what is answered).
+fn ClientCore::rig_to_tasks_k(self : ClientCore, ws : String, station : String, k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit) -> Unit {
+  match self.rig_sub(ws) {
+    Ok(_) => ()
+    Err(e) => {
+      k(Err((e, 0)))
+      return
+    }
+  }
+  let f = self.rig_fence(ws)
+  self.rig_person_k(f, fn(p : Result[String, protocol::CoreError]) -> Unit {
+    let person = match p {
+      Ok(r) => r
+      Err(e) => {
+        k(Err((e, 0)))
+        return
+      }
+    }
+    let body = base_codec::json_obj([("mode", base_codec::json_str("tasks")), ("person", base_codec::json_str(person))])
+    self.rig_call_k(ws + "/" + station, "POST", "/mode", body, "rig-mode", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+      match r {
+        Err(_) => k(r)
+        Ok(_) =>
+        self.rig_cloud_k(f, "PATCH", rig_station_path(ws, station), base_codec::json_obj([("mode", base_codec::json_str("tasks"))]), fn(c : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+          match c {
+            Ok(v) => k(Ok(v))
+            Err(e) => k(Err((e, 0)))
+          }
+        })
+      }
+    }, may=fn() -> Option[protocol::CoreError] { self.rig_fence_err(f) })
+  })
+}
+
+/// `#toFull`: a rig made a whole station again by its person (`FullBody`), carried to it by a station, then the cloud
+/// lists it as a station (its answer what is answered).
+fn ClientCore::rig_to_full_k(self : ClientCore, ws : String, rig : String, k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit) -> Unit {
+  let (_, rname) = match self.rig_mine(ws, rig) {
+    Ok(m) => m
+    Err(e) => {
+      k(Err((e, 0)))
+      return
+    }
+  }
+  let f = self.rig_fence(ws)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("ws", base_codec::json_str(ws)),
+    ("rig", base_codec::json_str(rig)),
+    ("at", base_codec::json_int64(self.rig_now())),
+  ]
+  self.rig_sign_k(f, "full", fields, i18n::tr(self.lang, "core-misc.rig.reason.full", [("name", rname)]), None, fn(s : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    match s {
+      Err(e) => k(Err((e, 0)))
+      Ok(signed) =>
+      self.rig_via_k(f, "POST", rig_path(rig, "full"), base_codec::json_obj([("signed", signed), ("chain", self.rig_chain())]), "rig-full", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+        match r {
+          Err(_) => k(r)
+          Ok(_) =>
+          self.rig_cloud_k(f, "PATCH", rig_station_path(ws, rig), base_codec::json_obj([("mode", base_codec::json_str("full"))]), fn(c : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+            match c {
+              Ok(v) => k(Ok(v))
+              Err(e) => k(Err((e, 0)))
+            }
+          })
+        }
+      })
+    }
+  })
+}
+
+/// `code` as `code.trim().toUpperCase()` reads it (a rig's code is of ASCII letters and digits alone).
+fn rig_code_of(code : String) -> String {
+  let t = present::js_trim(code)
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    let u = t.code_unit_at(i)
+    sb.write_string(if u >= 97 && u <= 122 { "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(u - 97, u - 96) } else { t.slice(i, i + 1) })
+  }
+  sb.to_string()
+}
+
+/// `#vouch`: in a workspace in security mode, the rig's code compared and the rig signed for by its person (`AddBody`),
+/// with a key on their own lock where the workspace binds them to it (`person`), else with this app's own key on the
+/// workspace's lock (`lock`) beside their own lock's `pin` where the rig is to pin the workspace's lock and they are on
+/// it; to every station at once, each checking it against the lock it pinned.
+fn ClientCore::rig_vouch_k(self : ClientCore, ws : String, rig : String, code : String, k : (Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit) -> Unit {
+  let fail = fn(e : protocol::CoreError) -> Unit { k(Err((e, 0))) }
+  let (sub, rname) = match self.rig_mine(ws, rig) {
+    Ok(m) => m
+    Err(e) => {
+      fail(e)
+      return
+    }
+  }
+  if lock_short_code(rig) != rig_code_of(code) {
+    fail(protocol::CoreError::{ code: "rig_wrong_code", message: i18n::tr(self.lang, "core-misc.rig.wrongCode") })
+    return
+  }
+  let f = self.rig_fence(ws)
+  let pin_hash = self.rig_pin_hash(ws)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("ws", base_codec::json_str(ws)),
+    ("rig", base_codec::json_str(rig)),
+    ("at", base_codec::json_int64(self.rig_now())),
+  ]
+  match pin_hash {
+    Some(h) => fields.push(("lock", base_codec::json_str(h)))
+    None => ()
+  }
+  let (_, how) = self.rig_signs_as(ws)
+  let how = match how {
+    Some(h) => h
+    None => {
+      fail(protocol::CoreError::{ code: "lock_no_signer", message: i18n::tr(self.lang, "core-misc.rig.notSigner") })
+      return
+    }
+  }
+  match self.rig_fence_err(f) {
+    Some(e) => {
+      fail(e)
+      return
+    }
+    None => ()
+  }
+  let reason = i18n::tr(self.lang, "core-misc.rig.reason.add", [("name", rname)])
+  let send = fn(said : base_codec::Json) -> Unit { self.rig_via_k(f, "POST", rig_path(rig, "add"), said, "rig-add", k) }
+  if how == "person" {
+    self.rig_sign_k(f, "add", fields, reason, None, fn(s : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      match s {
+        Err(e) => fail(e)
+        Ok(signed) => {
+          let said : Array[(String, base_codec::Json)] = [("signed", signed)]
+          if self.person_lock_entries.length() > 0 {
+            said.push(("chain", self.rig_chain()))
+          }
+          send(base_codec::json_obj(said))
+        }
+      }
+    })
+    return
+  }
+  // (signed with this app's own key on the workspace's lock, the person's own lock's `pin` beside it where any)
+  // (called only right after the fence was looked at: as the call begins, as her lock's read ends, or as the pin is
+  // signed)
+  let with_pin = fn(pin : Option[(base_codec::Json, base_codec::Json)]) -> Unit {
+    let body_fields : Array[(String, base_codec::Json)] = [("v", base_codec::json_int(1)), ("sub", base_codec::json_str(sub))]
+    for i in 0..<fields.length() {
+      body_fields.push(fields[i])
+    }
+    let body = base_codec::json_obj(body_fields)
+    let sig = match self.rig_sign_add(body) {
+      Ok(s) => s
+      Err(e) => {
+        fail(e)
+        return
+      }
+    }
+    let said : Array[(String, base_codec::Json)] = [("signed", base_codec::json_obj([("body", body), ("sig", sig)]))]
+    match pin {
+      Some((p, chain)) => {
+        said.push(("pin", p))
+        said.push(("chain", chain))
+      }
+      None => ()
+    }
+    send(base_codec::json_obj(said))
+  }
+  if pin_hash.is_none() {
+    with_pin(None)
+    return
+  }
+  // (the rig to pin the workspace's lock: their own lock read first; off it, asked where on this device it is joined
+  // before anything is sent, so the rig is not marked checked without what it pins by)
+  let pf = self.personal_fence()
+  self.personal_refresh_k(pf, None, fn(r : Result[Option[LockRead], protocol::CoreError]) -> Unit {
+    match self.personal_fence_broken(pf) {
+      Some(e) => {
+        fail(e)
+        return
+      }
+      None => ()
+    }
+    // (what it was asked under gone while her lock was read: nothing more, whatever it came to)
+    match self.rig_fence_err(f) {
+      Some(e) => {
+        fail(e)
+        return
+      }
+      None => ()
+    }
+    let outside = fn() -> protocol::CoreError {
+      let words = if self.rig_signs_as(ws).0 { i18n::tr(self.lang, "core-misc.personal.outsideSafe") } else { i18n::tr(self.lang, "core-misc.personal.outside") }
+      personal_err("personal_outside", words)
+    }
+    // (this device's key on her lock not read: with a lock of hers pinned, not on it, as `standing` says it with no key
+    // of its own; with none, not known to be none, so no add goes without what the rig would pin by)
+    let key_unread = match self.lock_writes.personal_host {
+      Some(h) => match (h.key_id)() { Err(_) => true; Ok(_) => false }
+      None => false
+    }
+    if key_unread {
+      if self.person_lock_entries.length() > 0 {
+        fail(outside())
+      } else {
+        fail(personal_err("personal_unknown", i18n::tr(self.lang, "core-misc.personal.unknown")))
+      }
+      return
+    }
+    match self.personal_standing() {
+      "outside" => fail(outside())
+      "replaced" => fail(personal_err("personal_replaced", i18n::tr(self.lang, "core-misc.personal.replaced")))
+      "member" =>
+      self.rig_sign_k(f, "add", fields, reason, None, fn(s : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        match s {
+          Err(e) => fail(e)
+          Ok(pin) => with_pin(Some((pin, self.rig_chain())))
+        }
+      })
+      // (none of hers: only where her stations were read; a read that failed says no lock is none)
+      _ =>
+      match r {
+        Err(e) => fail(e)
+        Ok(_) => with_pin(None)
+      }
+    }
+  })
+}

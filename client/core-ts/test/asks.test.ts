@@ -291,6 +291,60 @@ test("a_windows_build_signed_by_a_key_the_app_adds_is_offered_and_parsed_from_th
   assert.deepEqual(parseAsk("app.update", { platform: "win", versionCode: 1100 }), { kind: "appUpdate", platform: "win", version: 1100, now: false, keys: [] });
 });
 
+test("windows_on_arm64_asks_its_own_feed_and_takes_only_what_is_signed_as_a_windows_build", async () => {
+  // (win-arm64: the ARM64 app's feed, beside x64's win; its installers signed --kind stillfail-desktop-win as x64's)
+  const secret = ed25519.utils.randomSecretKey();
+  const key = base64(ed25519.getPublicKey(secret));
+  const sha = "a".repeat(64);
+  const sign = (kind: string) => {
+    const words = utf8(JSON.stringify({ kind, version: "0.1.1200", build: 1200, file: "stillfail-beta-0.1.1200-arm64-win.exe", sha256: sha, size: 9 }));
+    return { release: base64(words), signature: base64(ed25519.sign(words, secret)), key: keyIdOf(ed25519.getPublicKey(secret)) };
+  };
+  let signed: J = undefined;
+  const asked: string[] = [];
+  const host = new FakeHost();
+  host.onFetch((req) => {
+    asked.push(req.url);
+    return req.url === "https://stillfail.test/releases/win-arm64/beta/latest.json"
+      ? jsonResponse(200, { versionCode: 1200, versionName: "0.1.1200", file: "desktop/stillfail-beta-0.1.1200-arm64-win.exe", sha256: sha, size: 9, signed })
+      : jsonResponse(404, {});
+  });
+  const asks = new Asks(host, nothing);
+  // unsigned: never offered, as x64's
+  assert.equal(await run(asks.update("win-arm64", 1100, false, true, [key])), null);
+  await assert.rejects(run(asks.update("win-arm64", 1100, true, true, [key])), /签名校验/);
+  // signed as another platform's: not a Windows build
+  signed = sign("stillfail-desktop-linux");
+  await assert.rejects(run(asks.update("win-arm64", 1100, true, true, [key])), /签名校验/);
+  signed = sign("stillfail-desktop-win");
+  const got = await run(asks.update("win-arm64", 1100, true, true, [key]));
+  assert.equal(got.versionCode, 1200);
+  assert.equal(got.file, "desktop/stillfail-beta-0.1.1200-arm64-win.exe");
+  assert.ok(asked.every((u) => u === "https://stillfail.test/releases/win-arm64/beta/latest.json"));
+});
+
+test("a_windows_feed_refuses_the_other_machine_s_installer_signed_whole", async () => {
+  // (x64's and ARM64's installers signed with the same kind: what binds one to its feed is its signed file's name)
+  const secret = ed25519.utils.randomSecretKey();
+  const key = base64(ed25519.getPublicKey(secret));
+  const sha = "a".repeat(64);
+  const signedFor = (file: string) => {
+    const words = utf8(JSON.stringify({ kind: "stillfail-desktop-win", version: "0.1.1200", build: 1200, file, sha256: sha, size: 9 }));
+    return { versionCode: 1200, versionName: "0.1.1200", file: `desktop/${file}`, sha256: sha, size: 9, signed: { release: base64(words), signature: base64(ed25519.sign(words, secret)), key: keyIdOf(ed25519.getPublicKey(secret)) } };
+  };
+  const x64 = "stillfail-0.1.1200-x64-win.exe", arm = "stillfail-0.1.1200-arm64-win.exe";
+  for (const [feed, wrong, right] of [["win", arm, x64], ["win-arm64", x64, arm]] as const) {
+    let served = wrong;
+    const host = new FakeHost();
+    host.onFetch((req) => (req.url === `https://stillfail.test/releases/${feed}/latest.json` ? jsonResponse(200, signedFor(served)) : jsonResponse(404, {})));
+    const asks = new Asks(host, nothing);
+    assert.equal(await run(asks.update(feed, 1100, false, false, [key])), null, `${feed} takes no ${wrong}`);
+    await assert.rejects(run(asks.update(feed, 1100, true, false, [key])), /签名校验/);
+    served = right;
+    assert.equal((await run(asks.update(feed, 1100, true, false, [key]))).file, `desktop/${right}`);
+  }
+});
+
 test("a_newer_build_comes_with_the_delta_from_the_build_asking_and_none_for_another", async () => {
   const sha = (c: string) => c.repeat(64);
   const host = new FakeHost();
@@ -465,4 +519,76 @@ test("interrupting the leader of Asks.picture cleans up the unsettled entry for 
   const [sharedType, sharedBytes] = await run(Fiber.join(waiter));
   assert.deepEqual([sharedType, [...sharedBytes]], ["image/png", [7, 8, 9]]);
   assert.equal(host.requests.filter((r) => r.url === "https://p.test/shared.png").length, 2);
+});
+
+test("signed macOS and Linux feeds bind deltas strictly to signed raw and respect manifest expiry in cache", async () => {
+  const secret = ed25519.utils.randomSecretKey();
+  const key = base64(ed25519.getPublicKey(secret));
+  const sha = (c: string) => c.repeat(64);
+  const makeMacFeed = (signedRaw: J, expires: number) => {
+    const wordsObj: Record<string, unknown> = {
+      kind: "stillfail-desktop-mac",
+      version: "0.1.70001",
+      build: 70001,
+      file: "stillfail-0.1.70001-arm64-mac.zip",
+      sha256: sha("a"),
+      size: 9000,
+      expires,
+    };
+    if (signedRaw) wordsObj.raw = signedRaw;
+    const words = utf8(JSON.stringify(wordsObj));
+    const signed = { release: base64(words), signature: base64(ed25519.sign(words, secret)), key: keyIdOf(ed25519.getPublicKey(secret)) };
+    return {
+      versionCode: 70001,
+      versionName: "0.1.70001",
+      file: "desktop/stillfail-0.1.70001-arm64-mac.zip",
+      sha256: sha("a"),
+      size: 9000,
+      signed,
+      raw: { sha256: sha("f"), size: 50_000 },
+      deltas: [{ from: 70000, file: "desktop/stillfail-0.1.70001-arm64-mac.zip.from-70000.delta", sha256: sha("1"), size: 700 }],
+    };
+  };
+
+  let nowSec = 1_800_000_000;
+  let served: J = makeMacFeed(null, nowSec + 60);
+  const host = new FakeHost();
+  host.nowMs = () => nowSec * 1000;
+  host.onFetch(() => jsonResponse(200, served));
+  const asks = new Asks(host, nothing);
+
+  // 1. Signed macOS feed WITHOUT signed.raw MUST NOT fall back to unauthenticated outer feed.raw
+  const noRaw = await run(asks.update("mac", 70000, false, false, [key]));
+  assert.equal(noRaw.versionCode, 70001);
+  assert.equal(noRaw.delta, null);
+  assert.equal(host.requests.length, 1);
+
+  // 2. While within expires, cache hits (no second fetch)
+  nowSec += 30;
+  const cached = await run(asks.update("mac", 70000, false, false, [key]));
+  assert.equal(cached.versionCode, 70001);
+  assert.equal(host.requests.length, 1);
+
+  // 3. Once nowSec > expires, cache invalidates, refetches, and rejects expired feed
+  nowSec += 31;
+  const expired = await run(asks.update("mac", 70000, false, false, [key]));
+  assert.equal(expired, null);
+  assert.equal(host.requests.length, 2);
+
+  // 4. Fresh signed macOS feed WITH signed.raw offers delta bound to signed.raw (not outer feed.raw)
+  served = makeMacFeed({ sha256: sha("c"), size: 40_000 }, nowSec + 3600);
+  const withRaw = await run(asks.update("mac", 70000, false, false, [key]));
+  assert.equal(withRaw.versionCode, 70001);
+  assert.equal(withRaw.delta.makesSha256, sha("c"));
+  assert.equal(withRaw.delta.makesSize, 40_000);
+
+  // 5. Stripped-signature unsigned macOS/Linux feeds >= SIGNED_DESKTOP_FROM_BUILD MUST be rejected
+  const { signed: _drop, ...unsignedMac } = served;
+  served = unsignedMac;
+  assert.deepEqual(await run(asks.update("mac", 70000, false, false, [key])), withRaw); // still cached valid release
+  await assert.rejects(run(asks.update("mac", 70000, true, false, [key])), /签名校验/);
+  const linuxAsks = new Asks(host, nothing);
+  served = { versionCode: 70002, versionName: "0.1.70002", file: "linux/stillfail-mbui-70002-x64-linux.tar.gz", sha256: sha("a"), size: 9000 };
+  assert.equal(await run(linuxAsks.update("linux", 70000, false, false, [key])), null);
+  await assert.rejects(run(linuxAsks.update("linux", 70000, true, false, [key])), /签名校验/);
 });

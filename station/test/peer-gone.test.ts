@@ -283,6 +283,7 @@ test("mayHaveRun is false for pre-write openBi timeouts/failures and explicit Re
 
     const timedOut = await settled(call(target.id(), "ws", { method: "hang" }));
     assert.ok("e" in timedOut && /peer request timed out/.test(timedOut.e.message));
+    assert.equal(timedOut.e.message, "peer request timed out; execution may have happened", "no task key for a request that is no task");
     assert.equal(mayHaveRun(timedOut.e), true, "post-write timeout is marked mayHaveRun");
     assert.equal(mayHaveTaken(timedOut.e), true, "post-write timeout must pin instead of failing over");
   } finally {

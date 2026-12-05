@@ -8,10 +8,10 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { LiveHub } from "../src/sessions/live.ts";
 
-const skip = mbReaderBinary() === null ? "the MoonBit program is not built here" : false;
+const skip = pionBinary() === null ? "the reader is not built here" : false;
 const said = (text: string, id: string) =>
   `${JSON.stringify({ type: "assistant", timestamp: "2026-11-16T00:00:00Z", message: { id, content: [{ type: "text", text }] } })}\n`;
 

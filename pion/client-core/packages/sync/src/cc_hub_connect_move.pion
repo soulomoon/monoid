@@ -1,0 +1,273 @@
+import "base_codec"
+import "effect"
+import "present"
+
+struct HubMoveIn {
+  io : HubConnectIo
+  local_id : String
+  id : String
+  token : base_codec::Json
+  routes : Array[base_codec::Json]
+  threads : base_codec::Json
+  done : (Result[base_codec::Json, HubConnectFault]) -> Unit
+  mut revision : Int64
+}
+
+fn hub_move_find(frame : base_codec::Json, id : String) -> base_codec::Json {
+  for row in present::cj_arr(frame, "connects") {
+    if j_str(row, "connectId") == id { return row }
+  }
+  base_codec::Json::Null
+}
+
+fn hub_move_lookup(io : HubConnectIo, id : String, k : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  (io.hub)("connect.list", [], fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match r {
+      Ok(j) if !(base_codec::json_get(j, "connects") is Some(base_codec::Json::Arr(_))) =>
+      k(Err(hub_connect_fault(io.lang, "hub_connectors_unavailable")))
+      _ => k(hub_result_map(r, fn(j) { hub_move_find(j, id) }))
+    }
+  })
+}
+
+fn hub_move_upsert(io : HubConnectIo, id : String, rev : Int64, cfg : base_codec::Json, k : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  (io.hub)("connect.upsert", [
+    ("connectId", base_codec::json_str(id)), ("expectedRev", base_codec::json_int64(rev)), ("config", cfg),
+  ], k)
+}
+
+fn hub_move_enabled(enabled : Bool) -> base_codec::Json {
+  base_codec::json_obj([("enabled", base_codec::json_bool(enabled))])
+}
+
+fn hub_move_stopped(row : base_codec::Json) -> Bool {
+  base_codec::json_eq(hub_field(row, "enabled"), base_codec::json_bool(false)) && base_codec::json_eq(hub_field(row, "leaseHeld"), base_codec::json_bool(false))
+}
+
+fn hub_move_in(io : HubConnectIo, local_id : String, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  (io.station)(local_id, "prepare", base_codec::json_obj([]), fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    let prepared = match r { Ok(j) => j; Err(e) => { done(Err(e)); return } }
+    let id = j_str(prepared, "id")
+    let token = hub_field(prepared, "token")
+    let cfg = hub_field(prepared, "config")
+    if !hub_connect_id(id) || j_str(prepared, "token") == "" || !present::cj_is_obj(cfg) || !(hub_field(prepared, "threads") is base_codec::Json::Arr(_)) {
+      done(Err(hub_connect_fault(io.lang, "hub_migration_pending")))
+      return
+    }
+    let mv = HubMoveIn::{
+      io, local_id, id, token, routes: present::cj_arr(prepared, "threads"), threads: hub_field(prepared, "feishuThreads"),
+      done, revision: 0L,
+    }
+    hub_move_lookup(io, id, fn(found : Result[base_codec::Json, HubConnectFault]) -> Unit {
+      let row = match found { Ok(j) => j; Err(e) => { hub_move_abort(mv, e); return } }
+      let rev = j_int64(row, "revision")
+      if present::cj_is_obj(row) && (!hub_move_stopped(row) || rev <= 0L) {
+        hub_move_abort(mv, hub_connect_fault(io.lang, "hub_connector_changed"))
+        return
+      }
+      hub_move_upsert(io, id, rev, j_set_field(cfg, "enabled", base_codec::json_bool(false)), fn(staged : Result[base_codec::Json, HubConnectFault]) -> Unit {
+        let row = match staged { Ok(j) => j; Err(e) => { hub_move_abort(mv, e); return } }
+        mv.revision = j_int64(row, "revision")
+        if mv.revision <= 0L {
+          hub_move_abort(mv, hub_connect_fault(io.lang, "hub_connector_changed"))
+        } else if present::cj_is_obj(mv.threads) {
+          (io.hub)("connect.admin", [
+            ("connectId", base_codec::json_str(id)), ("action", base_codec::json_str("importThreads")), ("params", mv.threads),
+          ], fn(imported : Result[base_codec::Json, HubConnectFault]) -> Unit {
+            match imported { Ok(_) => hub_move_routes(mv, 0); Err(e) => hub_move_abort(mv, e) }
+          })
+        } else {
+          hub_move_routes(mv, 0)
+        }
+      })
+    })
+  })
+}
+
+fn hub_move_routes(mv : HubMoveIn, index : Int) -> Unit {
+  if index >= mv.routes.length() {
+    hub_move_activate(mv)
+    return
+  }
+  let row = mv.routes[index]
+  let target = j_str(row, "station")
+  if !present::cj_is_obj(row) || target == "" {
+    hub_move_abort(mv, hub_connect_fault(mv.io.lang, "hub_connector_changed"))
+    return
+  }
+  let key = [
+    ("connectId", base_codec::json_str(mv.id)), ("channel", hub_field(row, "channel")), ("threadTs", hub_field(row, "threadTs")),
+  ]
+  let fields = key.copy()
+  fields.push(("station", base_codec::json_str(target)))
+  fields.push(("expectedRev", base_codec::json_int(0)))
+  (mv.io.hub)("connect.route", fields, fn(added : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match added {
+      Ok(_) => hub_move_routes(mv, index + 1)
+      Err(e) => {
+        key.push(("read", base_codec::json_bool(true)))
+        (mv.io.hub)("connect.route", key, fn(found : Result[base_codec::Json, HubConnectFault]) -> Unit {
+          match found {
+            Ok(j) if j_bool(j, "found") && j_str(j, "station") == target => hub_move_routes(mv, index + 1)
+            _ => hub_move_abort(mv, e)
+          }
+        })
+      }
+    }
+  })
+}
+
+fn hub_move_abort(mv : HubMoveIn, failure : HubConnectFault) -> Unit {
+  (mv.io.station)(mv.local_id, "abort", base_codec::json_obj([("token", mv.token)]), fn(aborted : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match aborted {
+      Err(e) => (mv.done)(Err(e))
+      Ok(_) => {
+        if mv.revision > 0L {
+          (mv.io.hub)("connect.delete", [
+            ("connectId", base_codec::json_str(mv.id)), ("expectedRev", base_codec::json_int64(mv.revision)),
+            ("cleanup", base_codec::json_bool(true)),
+          ], fn(_) { (mv.done)(Err(failure)) })
+        } else {
+          (mv.done)(Err(failure))
+        }
+      }
+    }
+  })
+}
+
+fn hub_move_activate(mv : HubMoveIn) -> Unit {
+  hub_move_upsert(mv.io, mv.id, mv.revision, hub_move_enabled(true), fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match r {
+      Ok(_) => hub_move_finish(mv)
+      Err(e) if e.refused && ["conflict", "duplicate", "forbidden", "invalid", "not_found"].contains(e.error.code) => hub_move_abort(mv, e)
+      Err(e) => hub_move_lookup(mv.io, mv.id, fn(read : Result[base_codec::Json, HubConnectFault]) -> Unit {
+        match read {
+          Ok(j) if j_bool(j, "enabled") => hub_move_finish(mv)
+          _ => {
+            // Fence a lost activation reply before allowing Station to resume.
+            hub_move_upsert(mv.io, mv.id, mv.revision, hub_move_enabled(false), fn(fenced : Result[base_codec::Json, HubConnectFault]) -> Unit {
+              match fenced {
+                Ok(j) => { mv.revision = j_int64(j, "revision"); hub_move_abort(mv, e) }
+                Err(_) => (mv.done)(Err(hub_connect_fault(mv.io.lang, "hub_migration_pending")))
+              }
+            })
+          }
+        }
+      })
+    }
+  })
+}
+
+fn hub_move_finish(mv : HubMoveIn) -> Unit {
+  (mv.io.station)(mv.local_id, "finish", base_codec::json_obj([("token", mv.token)]), fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    (mv.done)(hub_result_map(r, fn(_) { base_codec::json_obj([("id", base_codec::json_str(mv.id))]) }))
+  })
+}
+
+fn hub_move_out(io : HubConnectIo, id : String, revision : Int64, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  hub_move_lookup(io, id, fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match r {
+      Err(e) => done(Err(e))
+      Ok(row) if j_int64(row, "revision") != revision => done(Err(hub_connect_fault(io.lang, "hub_connector_changed")))
+      Ok(row) if hub_move_stopped(row) => hub_move_export(io, id, revision, done)
+      Ok(row) if base_codec::json_eq(hub_field(row, "enabled"), base_codec::json_bool(false)) => hub_move_wait_export(io, id, revision, done)
+      Ok(_) => hub_move_upsert(io, id, revision, hub_move_enabled(false), fn(stopped : Result[base_codec::Json, HubConnectFault]) -> Unit {
+        match stopped {
+          Ok(j) if j_int64(j, "revision") > 0L => hub_move_wait_export(io, id, j_int64(j, "revision"), done)
+          Ok(_) => done(Err(hub_connect_fault(io.lang, "hub_connector_changed")))
+          Err(e) => done(Err(e))
+        }
+      })
+    }
+  })
+}
+
+fn hub_move_wait_export(io : HubConnectIo, id : String, revision : Int64, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  hub_wait_stopped(io, id, revision, 0, false, fn(r : Result[Option[Int64], HubConnectFault]) -> Unit {
+    match r {
+      Ok(Some(rev)) => hub_move_export(io, id, rev, done)
+      Ok(None) => done(Err(hub_connect_fault(io.lang, "hub_connector_changed")))
+      Err(e) => done(Err(e))
+    }
+  })
+}
+
+fn hub_wait_stopped(io : HubConnectIo, id : String, revision : Int64, attempt : Int, deleting : Bool, done : (Result[Option[Int64], HubConnectFault]) -> Unit) -> Unit {
+  hub_move_lookup(io, id, fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    let row = match r { Ok(j) => j; Err(e) => { done(Err(e)); return } }
+    if deleting && row is base_codec::Json::Null {
+      done(Ok(None))
+      return
+    }
+    let next = j_int64(row, "revision")
+    let valid_revision = if deleting && attempt == 0 { next >= revision } else { next == revision }
+    if !valid_revision || !base_codec::json_eq(hub_field(row, "enabled"), base_codec::json_bool(false)) {
+      done(Err(hub_connect_fault(io.lang, "hub_connector_changed")))
+    } else if hub_move_stopped(row) {
+      done(Ok(Some(next)))
+    } else if attempt < 23 {
+      // timer: bounded retry while the runner releases its lease.
+      effect::sleep_k(250, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(_) => hub_wait_stopped(io, id, next, attempt + 1, deleting, done)
+          _ => done(Err(hub_connect_fault(io.lang, "hub_connector_stopping")))
+        }
+      })
+    } else {
+      done(Err(hub_connect_fault(io.lang, "hub_connector_stopping")))
+    }
+  })
+}
+
+fn hub_delete(io : HubConnectIo, id : String, revision : Int64, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  hub_delete_once(io, id, revision, fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    match r {
+      Err(e) if e.refused && e.error.code == "unavailable" =>
+      hub_wait_stopped(io, id, revision, 0, true, fn(stopped : Result[Option[Int64], HubConnectFault]) -> Unit {
+        match stopped {
+          Ok(Some(next)) => hub_delete_once(io, id, next, done)
+          Ok(None) => done(Ok(base_codec::Json::Null))
+          Err(fault) => done(Err(fault))
+        }
+      })
+      _ => done(r)
+    }
+  })
+}
+
+fn hub_delete_once(io : HubConnectIo, id : String, revision : Int64, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  (io.hub)("connect.delete", [
+    ("connectId", base_codec::json_str(id)), ("expectedRev", base_codec::json_int64(revision)),
+    ("cleanup", base_codec::json_bool(true)),
+  ], done)
+}
+
+fn hub_move_export(io : HubConnectIo, id : String, revision : Int64, done : (Result[base_codec::Json, HubConnectFault]) -> Unit) -> Unit {
+  (io.hub)("connect.admin", [
+    ("connectId", base_codec::json_str(id)), ("action", base_codec::json_str("exportForStation")),
+  ], fn(r : Result[base_codec::Json, HubConnectFault]) -> Unit {
+    let reply = match r { Ok(j) => hub_field(j, "result"); Err(e) => { done(Err(e)); return } }
+    let cfg = hub_field(reply, "config")
+    if j_str(reply, "connectId") != id || j_int64(reply, "revision") != revision || !present::cj_is_obj(cfg) {
+      done(Err(hub_connect_fault(io.lang, "hub_connector_changed")))
+      return
+    }
+    let fields = [("config", cfg)]
+    let threads = hub_field(reply, "feishuThreads")
+    if present::cj_is_obj(threads) { fields.push(("feishuThreads", threads)) }
+    (io.station)(id, "import", base_codec::json_obj(fields), fn(imported : Result[base_codec::Json, HubConnectFault]) -> Unit {
+      let value = match imported { Ok(j) => j; Err(e) => { done(Err(e)); return } }
+      hub_delete_once(io, id, revision, fn(deleted : Result[base_codec::Json, HubConnectFault]) -> Unit {
+        match deleted {
+          Ok(_) => done(Ok(value))
+          Err(e) => hub_move_lookup(io, id, fn(read : Result[base_codec::Json, HubConnectFault]) -> Unit {
+            match read {
+              Ok(base_codec::Json::Null) => done(Ok(value))
+              _ => done(Err(e))
+            }
+          })
+        }
+      })
+    })
+  })
+}

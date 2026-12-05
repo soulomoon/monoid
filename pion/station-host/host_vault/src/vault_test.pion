@@ -1,0 +1,436 @@
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_vault"
+
+test "installed vault indexes need no write permission" {
+  let db = match sql_db::Db::create("") {
+    Ok(db) => db
+    Err(e) => panic(e.message)
+  }
+  match ensure_vault_use_index_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  debug_assert(db.exec("PRAGMA query_only = ON").is_ok(), "query-only connection")
+  debug_assert(ensure_vault_use_index_schema(db).is_ok(), "schema already installed")
+  db.close()
+}
+
+test "workspace components exclude paths" {
+  debug_assert(valid_workspace("ws_4-A"), "workspace")
+  for ws in ["", "../outside", "x/y", "x\\y", "%2f"] { debug_assert(!valid_workspace(ws), "component") }
+}
+
+test "a request waiting is shown only to whom decides it: a secret to keep or a plain one to its owner alone" {
+  let db = match sql_db::Db::create("") { Ok(db) => db; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE vaults (ws TEXT, id TEXT, body TEXT)")
+  let _ = db.run("INSERT INTO vaults(ws,id,body) VALUES('w1','v1',?)", [base_codec::json_str("{\"members\":[\"alice\",\"bob\"]}")])
+  let member = fn(sub : String, email : String) -> Member { Member::{ sub: sub, email: email, workspace: "w1", role: "member", device: "d", lock_base: None, lock_proof: None } }
+  let req = fn(fields : Array[(String, base_codec::Json)]) -> base_codec::Json { base_codec::json_obj(fields) }
+  let alice = member("alice", "Alice@Example.com")
+  let carol = member("carol", "carol@example.com")
+  let use_v1 = req([("vault", base_codec::json_str("v1")), ("owner", base_codec::json_str("bob@example.com"))])
+  debug_assert(decides(use_v1, alice, Map::new(), db) && !decides(use_v1, carol, Map::new(), db), "a vault's use: its members")
+  for owned in [("save", base_codec::json_bool(true)), ("browse", base_codec::json_obj([])), ("cross", base_codec::json_obj([]))] {
+    let (k, v) = owned
+    let r = req([("vault", base_codec::json_str("v1")), ("owner", base_codec::json_str("bob@example.com")), (k, v)])
+    debug_assert(!decides(r, alice, Map::new(), db), "another member never sees " + k)
+    debug_assert(decides(r, member("bob", "BOB@example.com"), Map::new(), db), "its owner does: " + k)
+  }
+  let plain = req([("vault", base_codec::json_str("plain")), ("owner", base_codec::json_str("alice@example.com"))])
+  debug_assert(decides(plain, alice, Map::new(), db) && !decides(plain, member("bob", "bob@example.com"), Map::new(), db), "a plain one: its owner")
+  debug_assert(!decides(req([("vault", base_codec::json_str("plain"))]), alice, Map::new(), db), "a plain one with no owner: nobody")
+  db.close()
+}
+
+test "secret_cancel withdraws pending vault_requests row for its session and refuses cross-session or repeat cancel" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)")
+  let _ = db.exec("CREATE TABLE vault_plain (ws TEXT, id TEXT, owner TEXT, body TEXT)")
+  let _ = db.exec("CREATE TABLE vault_plain_lasts (ws TEXT, owner TEXT, lasts TEXT)")
+  match ensure_vault_use_index_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@example.com',NULL)", [])
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s2','w1','tok2','bob@example.com',NULL)", [])
+  let _ = db.run("INSERT INTO vault_plain(ws,id,owner,body) VALUES('w1','i_1','alice@example.com',?)", [text("{\"owner\":\"alice@example.com\",\"kind\":\"token\",\"name\":\"API\",\"fields\":{\"value\":\"tok-val\"},\"listing\":{\"name\":\"API\",\"modes\":[\"env\"]}}")])
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let other_caller = Caller::{ token: "tok2", workspace: "w1" }
+  let req_id = "r_" + ulid(1700000000000L)
+  let q = UseRequest::{ id: req_id, item: "i_1", mode: "env", hosts: [], reason: "deploy", command: "" }
+  match request_plain(db, caller, "w1", q, 1700000000L, fn() -> Bool { true }) {
+    Ok(_) => ()
+    Err(e) => panic("request_plain failed: " + grant_error(e))
+  }
+  // Another session cannot cancel s1's request; missing request returns Err
+  debug_assert(cancel_request_in_db(db, other_caller, "w1", req_id).is_err(), "other session cannot cancel request")
+  debug_assert(cancel_request_in_db(db, caller, "w1", "r_missing").is_err(), "missing request returns Err")
+  // Owner session cancels once (Ok), second cancel fails (Err)
+  debug_assert(cancel_request_in_db(db, caller, "w1", req_id).is_ok(), "valid cancel succeeds")
+  debug_assert(cancel_request_in_db(db, caller, "w1", req_id).is_err(), "second cancel returns Err")
+  db.close()
+}
+
+test "secret_save, secret_describe, and secret_delete end-to-end member approval lifecycle and adversarial isolation" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)")
+  let _ = db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)")
+  let _ = db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)")
+  let _ = db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, at INTEGER)")
+  let _ = db.exec("CREATE TABLE vaults (ws TEXT, id TEXT, body TEXT)")
+  let _ = db.exec("CREATE TABLE vault_plain (ws TEXT, id TEXT, owner TEXT, version INTEGER NOT NULL DEFAULT 0, body TEXT, PRIMARY KEY(ws, id))")
+  let _ = db.exec("CREATE TABLE vault_plain_lasts (ws TEXT, owner TEXT, lasts TEXT)")
+  match ensure_vault_use_index_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@example.com',NULL)", [])
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let now_ms = 1700000000000L
+  let now = 1700000000L
+  let unsaved : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+  // 1a. Valueless secret_save marks save.typed=true, stores zero plaintext in SQLite,
+  //     refuses wrong owner/workspace/empty fields, and approves with typed fields + hour idle 3600s grant.
+  let save_args = base_codec::json_obj([
+    ("kind", text("token")),
+    ("name", text("Stripe Key")),
+    ("about", text("Test key")),
+    ("reason", text("Run billing tests")),
+  ])
+  let saved_card = match request_save_in_db(db, caller, "w1", save_args, now_ms, true, Some(unsaved)) {
+    Ok(c) => c
+    Err(e) => panic("request_save_in_db failed: " + grant_error(e))
+  }
+  debug_assert(saved_card.owner == "alice@example.com", "save owner matches starter")
+  let req_body1 = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(saved_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing vault_requests row")
+  }
+  debug_assert(req_body1.contains("\"typed\":true"), "valueless save must set save.typed=true")
+  debug_assert(!req_body1.contains("\"fields\""), "vault_requests.body must never contain fields")
+
+  let extra = base_codec::json_obj([("value", text("sk_test_123"))])
+  debug_assert(approve_plain_save(db, "w1", "w1", "bob@example.com", saved_card.request_id, extra, now, fn() -> Bool { true }, Some(unsaved)).is_err(), "wrong owner refused")
+  debug_assert(approve_plain_save(db, "w2", "w1", "alice@example.com", saved_card.request_id, extra, now, fn() -> Bool { true }, Some(unsaved)).is_err(), "wrong workspace refused")
+  debug_assert(approve_plain_save(db, "w1", "w1", "alice@example.com", saved_card.request_id, base_codec::json_obj([]), now, fn() -> Bool { true }, Some(unsaved)).is_err(), "missing secret value refused")
+  debug_assert(approve_plain_save(db, "w1", "w1", "alice@example.com", saved_card.request_id, extra, now, fn() -> Bool { false }, Some(unsaved)).is_err(), "safe mode refuses plain save")
+
+  // Owner approves save with value -> item stored & immediate grant issued (hour idle 3600s); replay refused
+  let save_ok = match approve_plain_save(db, "w1", "w1", "Alice@Example.com", saved_card.request_id, extra, now, fn() -> Bool { true }, Some(unsaved)) {
+    Ok(s) => s
+    Err(e) => panic("approve_plain_save failed: " + grant_error(e))
+  }
+  debug_assert(save_ok.contains("\"ok\":true"), "save approval returns ok")
+  debug_assert(approve_plain_save(db, "w1", "w1", "alice@example.com", saved_card.request_id, extra, now, fn() -> Bool { true }, Some(unsaved)).is_err(), "replay save approval refused")
+  let grant_body1 = match db.first("SELECT body FROM vault_grants WHERE ws='w1' AND id=?", [text(saved_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing immediate grant row")
+  }
+  debug_assert(grant_body1.contains("\"scope\":\"hour\"") && grant_body1.contains("\"kind\":\"idle\"") && grant_body1.contains("3600"), "default immediate grant is hour idle 3600s")
+
+  // 1b. Staged-value secret_save keeps plaintext ONLY in memory unsaved map (never in SQLite),
+  //     respects vault_plain_lasts='once' (scope='once' with no timeout), and refuses after restart.
+  let _ = db.run("INSERT INTO vault_plain_lasts(ws,owner,lasts) VALUES('w1','alice@example.com','once')", [])
+  let staged_args = base_codec::json_obj([
+    ("kind", text("token")),
+    ("name", text("Staged Token")),
+    ("about", text("Memory-only staged")),
+    ("reason", text("Keep token")),
+    ("value", text("sk_mem_only_999")),
+  ])
+  let staged_card = match request_save_in_db(db, caller, "w1", staged_args, now_ms + 500L, true, Some(unsaved)) {
+    Ok(c) => c
+    Err(e) => panic("staged request_save_in_db failed: " + grant_error(e))
+  }
+  let staged_req_body = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(staged_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing staged request row")
+  }
+  debug_assert(!staged_req_body.contains("sk_mem_only_999"), "staged plaintext MUST NEVER be persisted to SQLite")
+  debug_assert(!staged_req_body.contains("\"typed\":true"), "staged save is not typed")
+  // Simulate restart with empty unsaved map -> refused!
+  let empty_unsaved : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  debug_assert(approve_plain_save(db, "w1", "w1", "alice@example.com", staged_card.request_id, base_codec::json_obj([]), now, fn() -> Bool { true }, Some(empty_unsaved)).is_err(), "missing in-memory secret after restart refused")
+  // Approve with live unsaved map -> succeeds, clears unsaved, and issues scope='once' grant without timeout!
+  debug_assert(approve_plain_save(db, "w1", "w1", "alice@example.com", staged_card.request_id, base_codec::json_obj([]), now, fn() -> Bool { true }, Some(unsaved)).is_ok(), "staged save approval succeeds from memory")
+  debug_assert(unsaved_get(Some(unsaved), "w1", staged_card.request_id).is_none(), "unsaved cleared after approval")
+  let grant_body2 = match db.first("SELECT body FROM vault_grants WHERE ws='w1' AND id=?", [text(staged_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing staged grant row")
+  }
+  debug_assert(grant_body2.contains("\"scope\":\"once\"") && !grant_body2.contains("\"timeout\""), "vault_plain_lasts=once yields scope=once without timeout")
+
+  // 1c. Safe mode (is_plain=false) refuses explicit vault='plain' and selects encrypted vault with real signed lock.
+  let _ = db.run("INSERT INTO vaults(ws,id,body) VALUES('w1','v_enc','{\"members\":[\"sub_alice\"]}')", [])
+  let (lock_st, _, _, _) = test_make_signed_genesis("w1", "sub_alice", "alice@example.com", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", test_seed32(15))
+  let bad_plain_args = base_codec::json_obj([
+    ("kind", text("token")), ("name", text("Safe Token")), ("about", text("Safe")), ("reason", text("Test")), ("vault", text("plain")),
+  ])
+  debug_assert(request_save_in_db(db, caller, "w1", bad_plain_args, now_ms + 700L, false, Some(unsaved), lock_state=Some(lock_st)).is_err(), "safe mode refuses explicit vault=plain")
+  let safe_card = match request_save_in_db(db, caller, "w1", save_args, now_ms + 800L, false, Some(unsaved), lock_state=Some(lock_st)) {
+    Ok(c) => c
+    Err(e) => panic("safe mode save failed: " + grant_error(e))
+  }
+  let safe_body = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(safe_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing safe request row")
+  }
+  debug_assert(safe_body.contains("\"vault\":\"v_enc\"") && !safe_body.contains("\"vault\":\"plain\""), "safe mode selects encrypted vault, never plain")
+
+  let listed1 = match list_plain(db, caller, "w1", "", now) { Ok(s) => s; Err(e) => panic(grant_error(e)) }
+  debug_assert(listed1.contains("Stripe Key") && listed1.contains("Test key") && listed1.contains(saved_card.request_id), "saved item and immediate grant visible in secret_list")
+  debug_assert(!listed1.contains("sk_test_123") && !listed1.contains("sk_mem_only_999"), "secret value never exposed in secret_list")
+
+  // 2. secret_describe -> owner approves -> updated name/about visible
+  let desc_args = base_codec::json_obj([
+    ("item", text("Stripe Key")),
+    ("name", text("Stripe Sandbox")),
+    ("about", text("Updated sandbox token")),
+    ("reason", text("Clarify environment")),
+  ])
+  let desc_card = match request_describe_in_db(db, caller, "w1", desc_args, now_ms + 1000L) {
+    Ok(c) => c
+    Err(e) => panic("request_describe_in_db failed: " + grant_error(e))
+  }
+  debug_assert(approve_plain_describe(db, "w1", "w1", "bob@example.com", desc_card.request_id, now + 1L, fn() -> Bool { true }).is_err(), "wrong owner cannot approve describe")
+  debug_assert(approve_plain_describe(db, "w1", "w1", "alice@example.com", desc_card.request_id, now + 1L, fn() -> Bool { true }).is_ok(), "owner approves describe")
+  let listed2 = match list_plain(db, caller, "w1", "", now + 1L) { Ok(s) => s; Err(e) => panic(grant_error(e)) }
+  debug_assert(listed2.contains("Stripe Sandbox") && listed2.contains("Updated sandbox token"), "updated name/about visible")
+
+  // 3. secret_delete -> owner approves -> item gone and grants revoked
+  let del_args = base_codec::json_obj([
+    ("item", text("Stripe Sandbox")),
+    ("reason", text("Key rotated")),
+  ])
+  let del_card = match request_delete_in_db(db, caller, "w1", del_args, now_ms + 2000L) {
+    Ok(c) => c
+    Err(e) => panic("request_delete_in_db failed: " + grant_error(e))
+  }
+  debug_assert(approve_plain_delete(db, "w1", "w1", "bob@example.com", del_card.request_id, now + 2L, fn() -> Bool { true }).is_err(), "wrong owner cannot approve delete")
+  debug_assert(approve_plain_delete(db, "w1", "w1", "alice@example.com", del_card.request_id, now + 2L, fn() -> Bool { true }).is_ok(), "owner approves delete")
+  let listed3 = match list_plain(db, caller, "w1", "", now + 2L) { Ok(s) => s; Err(e) => panic(grant_error(e)) }
+  debug_assert(!listed3.contains("Stripe Sandbox") && !listed3.contains(saved_card.request_id), "deleted item and its grant removed")
+  db.close()
+}
+
+// A PKCS#1 (`BEGIN RSA PRIVATE KEY`) test key; its blob as `ssh-keygen -y` gives it and its rsa-sha2-256 signature of
+// TEST_RSA_MESSAGE as `openssl dgst -sha256 -sign` gives it (PKCS#1 v1.5 signatures are deterministic).
+fn test_rsa_pem() -> String {
+  "-----BEGIN RSA PRIVATE KEY-----\n" +
+  "MIIEpQIBAAKCAQEAqywRwRlfcc/LNl8wsiaPJTEHCpQM/ZjKqQXy///B+l3sVb0d\n" +
+  "4lWkTyFPBCCEHLcQ4PMJqFnENuAk+9k23cKUR2v1TLB5+OFEHxbGhZb4hxQWaZfm\n" +
+  "0VCQnI9VF/YSRxNKFf/ifL/kzFGkWRKdG+Iooq7kMbP4BTvMd1SIsiqCvIYPI+4F\n" +
+  "BZDZzqVS3JUBZv07ze5UNLex4ZS1DZQd4nhl9XB+3szdmSuWZvNTrBxJOGA/JjKw\n" +
+  "PscNDUMoNr/JvZN291nseTLeHUG8fOS5bFmVwkSEJWd+kpMEUJq4WS2Ab1/5X9kv\n" +
+  "ANwlh3sn84p4X3cIAe5RCVG4ga9pY35nBx2pYQIDAQABAoIBAANNLWxSE6uSQHxv\n" +
+  "G9VLJdk9FQ0PeQwroM4KMQszvkSuAComWdpqQIntAyqEgN59FUM3dieuz+MR50Ng\n" +
+  "ckeBnSKfBWX6JJIdWyxhKrP71ark+JUxt+LwjjzSIr1Rx/1iX3w65B4NRUm/vInM\n" +
+  "xdEPvMJS2VB674Up/PoOEaMOa5jcp3gblE9hAnAFGg48xFkV/sVkewQEAFhGxJW0\n" +
+  "FEkmG8wrXfpAHKj9LtAOwb0ifzgNtsVVs4kpSOukWoH56jBVHUrgtUHRyQw/qrzR\n" +
+  "01wfrylE5DIH3BIFizI2DQCE8i1KNEomfwyz9PsrSNHRORfdr1Bp+bFD6kK4SnvT\n" +
+  "7bFS8uECgYEA5QQZulWuullK1qtinahuQPVIC5OY4d3B3MW4JdDuEd1rmuTwWlXl\n" +
+  "Ynm0WHPyP+s7UbR+mVzOFWX002vCmg8rdAVm7OJUOO15mNtKja+0cNqnFxFNOLDn\n" +
+  "Bp5DQaAyz5NNwca//slBUI5kMQ92Sc5PiYETILyrn3FPSHo7vwP94BECgYEAv1cz\n" +
+  "mtYYhWgqG8oDNZcMGgyn7Cke8Sw61fUciNPia7uiZl6vDjmghLxy4Jv8kLrMvx+i\n" +
+  "yGgjs1MZ8rzg6t+8VFP2dvJpLIReUHFQAqbFm8vd51oUqospgQH+YIpTHMH4MYjs\n" +
+  "QTssSJSvTsQjhkAwcdnQ1HTLZBjycgPm2WkxhFECgYEA0g/lzW2kPFeE9szzQqto\n" +
+  "nfqeH8g9dgejN27ATyeKByby+Xu/Hw0kvyPlETEg5hJNMc9+RAvFGAmR/I8eS5NY\n" +
+  "hy4hT2z2VdU1MMkMZFPjDZTxqI39J9/TuNVX2Y0org9uRiyYlQpi95H0Qq/tDxvH\n" +
+  "Btg3BFMqlLApSdCclsQBjRECgYEAn+uLJxNf5Uh9QUKjUgwPwknno5tu0BWuixrV\n" +
+  "IYsuR+rIPhVO7G2/upEi1pWpD3IBJJCVZjib9gozusygk84xwq12Zk4PF3T+uu8p\n" +
+  "9z1aFe/bZLzGXw/2vWtkJ14VPwjjnssY4yBIz9TtfMC0DEXj95QcVSXUxLGRGTgn\n" +
+  "nnisOTECgYEAmoSm6Hd07L012ZQ0dboWcCWxOJ5FMFAKka2WJ5BiUK5N2r/TRvw7\n" +
+  "bZEsCSnDUiTx3Pata+oLZg6iSfYEmnUFTZG8ZMPI6vW9J30LlNpBNKdfte9pDm1d\n" +
+  "EDrOF92+cdXcWFQ8TLVL6r+7VXa7NXCLmGyMB/eZa4Z6LnU6C+j8NXY=\n" +
+  "-----END RSA PRIVATE KEY-----\n"
+}
+
+let TEST_RSA_BLOB : String = "000000077373682d727361000000030100010000010100ab2c11c1195f71cfcb365f30b2268f2531070a940cfd98caa905f2ffffc1fa5dec55bd1de255a44f214f0420841cb710e0f309a859c436e024fbd936ddc294476bf54cb079f8e1441f16c68596f88714166997e6d150909c8f5517f61247134a15ffe27cbfe4cc51a459129d1be228a2aee431b3f8053bcc775488b22a82bc860f23ee050590d9cea552dc950166fd3bcdee5434b7b1e194b50d941de27865f5707edeccdd992b9666f353ac1c4938603f2632b03ec70d0d432836bfc9bd9376f759ec7932de1d41bc7ce4b96c5995c2448425677e929304509ab8592d806f5ff95fd92f00dc25877b27f38a785f770801ee510951b881af69637e67071da961"
+let TEST_RSA_MESSAGE : String = "hello ssh-rsa challenge"
+let TEST_RSA_SIG : String = "a69aec2e13354fb2cdcb8ca31fa6905a4894161254cde04b7e7b7a45e89bc426e6cdf7966772dec32b77088a760fd3344413348354254df3ee54d1f560ac7fa7415b12abfae1a39ef10618a4751b91f9745a8af07e526f3b901e732d98d01a47d10ab4ef38a8aba3659ec1f706d0f761a4f4f61ddc36d9a3e3fc7e9da1765a51a9831e47ec95b33d9a9c3ea8b77558529f375554570daed45848e6f08f69768f193f3221690794d8363104b8ab6b31e3e8996d4ebc57a5f0015cd1bcaff43476e15bc49a74816e5a0347c18e3a1733be3b5d71fe0c125b853e8ad656e445486ca044474dba4e2ad958689d5cbba6fc73ece96df0c12b9696d29e71a89a7a520d"
+
+test "SSH grants take a PKCS#1 RSA key and sign rsa-sha2-256 as OpenSSL does; rsa-sha2-512 and SHA-1 fail closed" {
+  let pem = test_rsa_pem()
+  // station_vault takes PKCS#8 alone; the vault puts a PKCS#1 key in PKCS#8's envelope first.
+  debug_assert(station_vault::parse_ssh_private_key(pem).is_err(), "PKCS#1 is not station_vault's own format")
+  let (kind, blob_hex) = match inspect_ssh_pem(pem) {
+    Ok(pair) => pair
+    Err(e) => panic("inspect_ssh_pem failed on RSA PEM: " + e)
+  }
+  debug_assert(kind == "ssh-rsa", "RSA PEM kind must be ssh-rsa, got " + kind)
+  debug_assert(blob_hex == TEST_RSA_BLOB, "the public blob is ssh-keygen's")
+  let key = match ssh_key(pem) { Ok(k) => k; Err(e) => panic(e) }
+  let ask = fn(flags : Int) -> Bytes {
+    let req = station_vault::SshBuf::new()
+    req.write_byte(station_vault::SSH_AGENTC_SIGN_REQUEST)
+    req.write_bytes(key.blob)
+    req.write_bytes(TEST_RSA_MESSAGE.to_bytes())
+    req.write_u32_be(flags)
+    let (answer, _) = station_vault::handle_agent_message(key, req.to_bytes(), true)
+    answer
+  }
+  let answer = ask(2)
+  debug_assert(answer[0].to_int() == station_vault::SSH_AGENT_SIGN_RESPONSE, "rsa-sha2-256 is signed")
+  let r = station_vault::SshReader::new(answer.slice(1, answer.length()))
+  let signed = match r.read_bytes() { Ok(b) => b; Err(e) => panic(e) }
+  let sr = station_vault::SshReader::new(signed)
+  debug_assert(sr.read_string().unwrap_or("") == "rsa-sha2-256", "signature names rsa-sha2-256")
+  let sig = match sr.read_bytes() { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(crypto::bytes_to_hex(sig) == TEST_RSA_SIG, "the rsa-sha2-256 signature is OpenSSL's")
+  for flags in [4, 6, 0] {
+    debug_assert(ask(flags)[0].to_int() == station_vault::SSH_AGENT_FAILURE, "flags=" + flags.to_string() + " fails closed")
+  }
+  key.scrub()
+}
+
+test "R2 P1-4: security-mode secret_save seals to device vault_boxes or fails closed; describe/delete search vault_items" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  let _ = db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)")
+  let _ = db.exec("CREATE TABLE threads (id INTEGER PRIMARY KEY, surface TEXT)")
+  let _ = db.exec("CREATE TABLE thread_sessions (thread INTEGER, session TEXT)")
+  let _ = db.exec("CREATE TABLE entries (thread INTEGER, n INTEGER, kind TEXT, author_kind TEXT, author TEXT, at INTEGER)")
+  let _ = db.exec("CREATE TABLE vaults (ws TEXT, id TEXT, body TEXT)")
+  let _ = db.exec("CREATE TABLE vault_items (ws TEXT, vault TEXT, id TEXT, body TEXT)")
+  let _ = db.exec("CREATE TABLE vault_boxes (ws TEXT, device TEXT, body TEXT)")
+  let _ = db.exec("CREATE TABLE vault_plain (ws TEXT, id TEXT, owner TEXT, version INTEGER NOT NULL DEFAULT 0, body TEXT, PRIMARY KEY(ws, id))")
+  let _ = db.exec("CREATE TABLE vault_plain_lasts (ws TEXT, owner TEXT, lasts TEXT)")
+  match ensure_vault_use_index_schema(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  let _ = db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w1','tok1','alice@example.com',NULL)", [])
+  let _ = db.run("INSERT INTO vaults(ws,id,body) VALUES('w1','v_enc','{\"epoch\":1,\"members\":[\"sub_alice\"]}')", [])
+  let owner_seed = test_seed32(19)
+  let (lock_st, _, dev_id, _) = test_make_signed_genesis("w1", "sub_alice", "alice@example.com", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", owner_seed)
+  let caller = Caller::{ token: "tok1", workspace: "w1" }
+  let now_ms = 1700001000000L
+  let unsaved : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+  // 1. Safe-mode secret_save with a value and NO vault_boxes fails closed (409) and writes NO vault_requests row.
+  let staged_args = base_codec::json_obj([
+    ("kind", text("token")),
+    ("name", text("Prod Token")),
+    ("about", text("Production API key")),
+    ("reason", text("Store prod token")),
+    ("value", text("sk_live_secret_42")),
+  ])
+  let no_box_res = request_save_in_db(db, caller, "w1", staged_args, now_ms, false, Some(unsaved), lock_state=Some(lock_st))
+  match no_box_res {
+    Err(Refused(code, _)) => debug_assert(code == 409, "missing vault_boxes returns 409")
+    _ => panic("safe-mode save with value and no device boxes MUST fail closed")
+  }
+  let cnt_after_fail = match db.first("SELECT COUNT(*) AS c FROM vault_requests WHERE ws='w1'", []) {
+    Ok(Some(r)) => match r.get("c") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(cnt_after_fail == 0, "failed safe-mode save must not leave an unapprovable vault_requests row")
+
+  // 2. Register a real lock-signed X25519 device box cert -> safe-mode save succeeds, emits real sealed ciphertext, zero plaintext in SQLite,
+  //    and device private key decrypts exact staged fields JSON with saveContext AAD.
+  let dev_priv = Bytes::new(32)
+  for i in 0..<32 { dev_priv[i] = (i + 11) as Byte }
+  let dev_pub = match crypto::x25519_public_key(dev_priv) { Ok(b) => b; Err(_) => panic("x25519_public_key failed") }
+  let box_key = "x25519:" + crypto::bytes_to_hex(dev_pub)
+  let box_cert = test_make_box_cert("w1", dev_id, box_key, owner_seed)
+  let _ = db.run("INSERT INTO vault_boxes(ws,device,body) VALUES('w1',?,?)", [text(dev_id), text(base_codec::json_stringify(box_cert))])
+
+  let saved = match request_save_in_db(db, caller, "w1", staged_args, now_ms + 100L, false, Some(unsaved), lock_state=Some(lock_st)) {
+    Ok(c) => c
+    Err(e) => panic("safe-mode save with vault_box failed: " + grant_error(e))
+  }
+  let req_raw = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(saved.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing safe-mode vault_requests row")
+  }
+  debug_assert(!req_raw.contains("sk_live_secret_42"), "plaintext MUST NOT appear in SQLite body")
+  let req_j = match base_codec::json_parse(req_raw) { Ok(j) => j; Err(_) => panic("bad request JSON") }
+  let sealed_ct = match base_codec::json_get(req_j, "sealed") {
+    Some(Arr(xs)) if xs.length() == 1 => {
+      debug_assert(field(xs[0], "device") == dev_id && field(xs[0], "box") == box_key, "sealed entry matches device & box")
+      field(xs[0], "secret")
+    }
+    _ => panic("expected 1 sealed entry in vault_requests.body")
+  }
+  let aad = "stillfail-vault-save/1\x00w1\x00" + saved.request_id
+  let opened = match open_sealed_bytes(dev_priv, aad, sealed_ct) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("device failed to decrypt sealed save: " + grant_error(e))
+  }
+  debug_assert(opened.contains("\"value\":\"sk_live_secret_42\""), "decrypted sealed payload matches staged fields")
+
+  // 3. Safe-mode secret_describe & secret_delete resolve items from encrypted vault_items JOIN vaults (never vault_plain).
+  let item_body = "{\"epoch\":1,\"listing\":{\"name\":\"Encrypted Key\",\"about\":\"Old desc\",\"kind\":\"token\",\"modes\":[\"env\"]}}"
+  let _ = db.run("INSERT INTO vault_items(ws,vault,id,body) VALUES('w1','v_enc','i_enc_1',?)", [text(item_body)])
+  let desc_args = base_codec::json_obj([
+    ("item", text("Encrypted Key")),
+    ("name", text("Encrypted Key V2")),
+    ("about", text("New desc")),
+    ("reason", text("Rename encrypted item")),
+  ])
+  let desc_card = match request_describe_in_db(db, caller, "w1", desc_args, now_ms + 200L, is_plain=false, lock_state=Some(lock_st)) {
+    Ok(c) => c
+    Err(e) => panic("safe-mode describe failed: " + grant_error(e))
+  }
+  let desc_body = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(desc_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing describe request")
+  }
+  debug_assert(desc_body.contains("\"vault\":\"v_enc\"") && desc_body.contains("\"item\":\"i_enc_1\"") && desc_body.contains("\"was\""), "describe targets encrypted vault v_enc with describe.was")
+
+  let del_args = base_codec::json_obj([("item", text("Encrypted Key")), ("reason", text("Retire encrypted key"))])
+  let del_card = match request_delete_in_db(db, caller, "w1", del_args, now_ms + 300L, is_plain=false, lock_state=Some(lock_st)) {
+    Ok(c) => c
+    Err(e) => panic("safe-mode delete failed: " + grant_error(e))
+  }
+  let del_body = match db.first("SELECT body FROM vault_requests WHERE ws='w1' AND id=?", [text(del_card.request_id)]) {
+    Ok(Some(r)) => row_text(r, "body")
+    _ => panic("missing delete request")
+  }
+  debug_assert(del_body.contains("\"vault\":\"v_enc\"") && del_body.contains("\"item\":\"i_enc_1\""), "delete targets encrypted vault v_enc")
+  db.close()
+}
+
+test "vault_uses index schema and legacy lookup trigger upgrade" {
+  let db = match sql_db::Db::create("") {
+    Ok(d) => d
+    Err(e) => panic("open memory db failed: " + e.message)
+  }
+  let _ = db.exec(
+    "CREATE TABLE sessions(key TEXT PRIMARY KEY, ws TEXT, token TEXT UNIQUE, archived_at INTEGER);" +
+    "CREATE TABLE vault_requests(ws TEXT,id TEXT,session TEXT,status TEXT,body TEXT,thread INTEGER,card_ts TEXT,PRIMARY KEY(ws,id));" +
+    "CREATE TABLE vault_plain(ws TEXT,id TEXT,owner TEXT,version INTEGER,body TEXT,PRIMARY KEY(ws,id));" +
+    "CREATE TABLE vault_plain_lasts(ws TEXT,owner TEXT,lasts TEXT,at INTEGER,PRIMARY KEY(ws,owner));",
+  )
+  match ensure_vault_use_index_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("ensure_vault_use_index_schema failed: " + e.message)
+  }
+  debug_assert(!has_legacy_lookup_triggers(db).unwrap_or(true), "fresh schema has json_valid-guarded lookup triggers")
+
+  // Simulate pre-upgrade Node handover triggers without json_valid guard.
+  let _ = db.exec(
+    "DROP TRIGGER vault_use_lookup_add;" +
+    "DROP TRIGGER vault_use_lookup_change;" +
+    "CREATE TRIGGER vault_use_lookup_add AFTER INSERT ON vault_requests BEGIN DELETE FROM vault_use_lookup WHERE ws = NEW.ws AND id = NEW.id; INSERT OR REPLACE INTO vault_use_lookup SELECT NEW.ws, NEW.id, json_extract(NEW.body, '$.vault'), json_extract(NEW.body, '$.owner'), json_extract(NEW.body, '$.at') WHERE NEW.status IN ('granted', 'denied') AND json_extract(NEW.body, '$.save') IS NULL; END;" +
+    "CREATE TRIGGER vault_use_lookup_change AFTER UPDATE ON vault_requests BEGIN DELETE FROM vault_use_lookup WHERE ws = OLD.ws AND id = OLD.id; INSERT OR REPLACE INTO vault_use_lookup SELECT NEW.ws, NEW.id, json_extract(NEW.body, '$.vault'), json_extract(NEW.body, '$.owner'), json_extract(NEW.body, '$.at') WHERE NEW.status IN ('granted', 'denied') AND json_extract(NEW.body, '$.save') IS NULL; END;",
+  )
+  debug_assert(has_legacy_lookup_triggers(db).unwrap_or(false), "legacy unguarded triggers detected")
+
+  // Writing a request upgrades both triggers atomically and indexes ambiguous duplicate-key rows.
+  let dup_body = "{\"vault\":\"wrong\",\"vault\":\"plain\",\"owner\":\"alice@example.com\",\"session\":\"s\",\"item\":\"dup-key\",\"mode\":\"proxy\",\"at\":42}"
+  match db.tx(fn(tx : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    write_request(tx, "INSERT INTO vault_requests VALUES('team','r1','s','granted',?,NULL,NULL)", [text(dup_body)])
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("write_request upgrade failed: " + e.message)
+  }
+  debug_assert(!has_legacy_lookup_triggers(db).unwrap_or(true), "lookup triggers upgraded with json_valid guard")
+  let guarded_ok = match db.first(
+    "SELECT 1 AS ok WHERE (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('vault_use_lookup_add','vault_use_lookup_change') AND instr(sql,'json_valid') > 0) = 2",
+    [],
+  ) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  debug_assert(guarded_ok, "both lookup triggers carry json_valid guard after upgrade")
+  let amb_ok = match db.first("SELECT 1 AS ok FROM vault_use_ambiguous_v2 WHERE ws='team' AND id='r1' AND dirty=1", []) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  debug_assert(amb_ok, "vault_use_ambiguous_add_v2 queued duplicate-key row for repair")
+  db.close()
+}

@@ -1,0 +1,544 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "station_common"
+import "station_drivers"
+import "station_sys"
+
+// Full multi-runtime profile check (station/src/accounts/profiles.ts `checkProfile`, `checkInner`,
+// `checkApi`, `claudeAuthStatus`, `claudePlan`, `grokModels`, `devinEmailIn`, `cursorMe`, `cursorModels`).
+// Runs on the sessions wait pool (`profile_jobs.pion`) or admin pool (`admin_async.pion`).
+
+pub fn claude_auth_status_code(status : Int) -> Bool {
+  status == 401 || status == 403
+}
+
+/// Claude's Max 20x subscription is now called Ultra (`station/src/accounts/machine.ts` `claudePlan`).
+pub fn claude_plan_name(subscription : String, tier : String) -> Option[String] {
+  let plan = subscription.trim()
+  if plan == "" { return None }
+  let family = station_common::ascii_lower(plan)
+  let rate = station_common::ascii_lower(tier.trim())
+  let is_old_ultra = fn(s : String) -> Bool {
+    s == "default_claude_max_20x" || s == "claude_max_20x" || s == "max_20x"
+  }
+  if is_old_ultra(family) || (family == "max" && is_old_ultra(rate)) {
+    return Some("ultra")
+  }
+  Some(plan)
+}
+
+/// Parses `grok models` output (`* id (default)` or `- id`).
+pub fn grok_models_in(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with("* ") || line.starts_with("- ") {
+      let rest = line.slice(2, line.length()).trim()
+      if rest == "" { continue }
+      let mut end = rest.length()
+      for i in 0..<rest.length() {
+        let c = rest.code_unit_at(i)
+        if c == 32 || c == 9 { end = i; break }
+      }
+      let id = rest.slice(0, end)
+      if id != "" { out.push(id) }
+    }
+  }
+  out
+}
+
+/// Extracts `Email: <addr>` from `devin auth status`.
+pub fn devin_email_in(text : String) -> Option[String] {
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with("Email:") {
+      let addr = line.slice(6, line.length()).trim()
+      if addr.contains("@") && !addr.contains(" ") { return Some(addr) }
+    }
+  }
+  None
+}
+
+/// Parses Cursor `auth.json` (`station/src/accounts/cursor.ts` `cursorIn`).
+pub fn cursor_login_in(text : String) -> Option[(String, String)] {
+  match base_codec::json_parse(text) {
+    Ok(j) => {
+      let key = field(j, "apiKey")
+      if key == "" { return None }
+      Some((key, field(j, "email")))
+    }
+    Err(_) => None
+  }
+}
+
+/// Parses `kiro-cli whoami --format json` output.
+pub fn kiro_whoami_in(text : String) -> (Bool, String) {
+  match base_codec::json_parse(text.trim()) {
+    Ok(j) => {
+      let email = {
+        let e1 = field(j, "email")
+        if e1 != "" { e1 } else { field(prop(j, "account"), "email") }
+      }
+      let logged = (prop(j, "loggedIn") is Bool(true)) || (prop(j, "authenticated") is Bool(true)) || email != ""
+      (logged, email)
+    }
+    Err(_) => {
+      let lower = station_common::ascii_lower(text)
+      if lower.contains("not logged in") || lower.contains("not authenticated") || lower.contains("sign in") {
+        (false, "")
+      } else {
+        (false, "")
+      }
+    }
+  }
+}
+
+/// Whether an Antigravity CLI token file is ready for use (`agents/agy.ts` `agyTokenReady`).
+pub fn agy_token_ready(text : String) -> Bool {
+  match base_codec::json_parse(text) {
+    Ok(j) => {
+      let tok = field(prop(j, "token"), "access_token")
+      if tok == "" { return false }
+      let method = station_common::ascii_lower(field(j, "auth_method"))
+      if method == "company" || method == "enterprise" {
+        return field(j, "project_id") != ""
+      }
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn check_result(w : World, state : String, detail : String, models : Option[Array[String]], plan : Option[String]) -> base_codec::Json {
+  let listed = match models {
+    Some(ms) => {
+      let arr : Array[base_codec::Json] = []
+      for m in ms { arr.push(base_codec::json_str(m)) }
+      base_codec::json_arr(arr)
+    }
+    None => base_codec::json_null()
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("state", base_codec::json_str(state)),
+    ("detail", base_codec::json_str(detail)),
+    ("models", listed),
+    ("checkedAt", base_codec::json_int64(clock_now_ms(w))),
+  ]
+  match plan {
+    Some(p) if p != "" => fields.push(("plan", base_codec::json_str(p)))
+    _ => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn parse_model_ids(body : String, drop_batch : Bool) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_parse(body) {
+    Ok(j) => {
+      let items = match prop(j, "data") {
+        Arr(a) => a
+        _ => match prop(j, "models") {
+          Arr(a) => a
+          _ => match j { Arr(a) => a; _ => [] }
+        }
+      }
+      for m in items {
+        let id = match m { Str(s) => s; _ => field(m, "id") }
+        if id != "" && !(drop_batch && id.ends_with(":batch")) {
+          out.push(id)
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out.sort()
+  out
+}
+
+fn run_status_cmd(w : World, stop : host_runtime::CancelToken, argv : Array[String], env_set : Map[String, String], env_unset : Array[String], cwd : String) -> Option[(Int, String, String)] {
+  let options = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_set: env_set, env_unset: env_unset }
+  let child = match proc::child_spawn(w, argv, options) { Ok(c) => c; Err(_) => return None }
+  proc::child_close_stdin(w, child)
+  let out_sb = StringBuilder::new()
+  let err_sb = StringBuilder::new()
+  let deadline = clock_monotonic_us() / 1000L + 20000L
+  while clock_monotonic_us() / 1000L < deadline && !host_runtime::cancelled(stop) {
+    match proc::child_read_stderr_timeout(w, child, 65536, 0) {
+      Ok(Data(b)) => err_sb.write_string(b.to_string())
+      _ => ()
+    }
+    match proc::child_read_stdout_timeout(w, child, 65536, 100) {
+      Ok(Data(b)) => out_sb.write_string(b.to_string())
+      Ok(Timeout) => ()
+      _ => break
+    }
+  }
+  let _ = proc::child_kill_tree(w, child)
+  let status = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  let code = match status { Ok(Exited(c)) => c; _ => -1 }
+  Some((code, out_sb.to_string(), err_sb.to_string()))
+}
+
+fn opencode_origin(w : World) -> String {
+  let base = env_get(w, "STILLFAIL_OPENCODE_API").unwrap_or("https://opencode.ai/zen/go")
+  if base.ends_with("/") { base.slice(0, base.length() - 1) } else { base }
+}
+
+fn cursor_api_origin(w : World) -> String {
+  let base = env_get(w, "STILLFAIL_CURSOR_API").unwrap_or("https://api.cursor.com")
+  if base.ends_with("/") { base.slice(0, base.length() - 1) } else { base }
+}
+
+fn check_api_provider(w : World, stop : host_runtime::CancelToken, source : station_drivers::Source, endpoint : Option[String], protocol : Option[String], key : String, is_login : Bool, words : host_upkeep::Words) -> base_codec::Json {
+  let at = match station_drivers::resolve_endpoints(source, endpoint, protocol) {
+    Some(e) => e
+    None => return check_result(w, "failed", words.tr("station.profile.addressNeeded", []), None, None)
+  }
+  if source.served && endpoint.is_none() {
+    return check_result(w, "ok", words.tr("station.profile.servedCold", [("provider", source.name)]), None, None)
+  }
+  if is_login && key == "" {
+    return check_result(w, "login", words.tr("station.profile.kimiSignedOut", []), None, None)
+  }
+  if source.id == "google-vertex" {
+    if station_drivers::vertex_account_project(key).is_none() {
+      return check_result(w, "failed", words.tr("station.profile.vertexKeyInvalid", []), None, None)
+    }
+    return check_result(w, "unknown", words.tr("station.profile.vertexUnchecked", []), None, None)
+  }
+  if at.decision.is_some() && at.chat.is_none() && at.responses.is_none() && at.anthropic.is_none() {
+    return check_result(w, "ok", words.tr("station.profile.decisionOnly", [("provider", source.name)]), None, None)
+  }
+  let base = match at.chat {
+    Some(u) => u
+    None => match at.responses {
+      Some(u) => u
+      None => match at.anthropic { Some(u) => u + "/v1"; None => return check_result(w, "failed", words.tr("station.profile.addressNeeded", []), None, None) }
+    }
+  }
+  let anthropic_only = at.chat.is_none() && at.responses.is_none()
+  let headers : Array[(String, String)] = []
+  if key != "" { headers.push(("authorization", "Bearer " + key)) }
+  if anthropic_only {
+    headers.push(("x-api-key", key))
+    headers.push(("anthropic-version", "2023-06-01"))
+  }
+  if source.session_header {
+    headers.push(("x-opencode-session", station_sys::random_hex(16).unwrap_or("stillfail-session")))
+  }
+  let list_at = if source.id == "command-code" { env_get(w, "STILLFAIL_COMMAND_CODE_API").unwrap_or(base) } else { base }
+  if source.id == "command-code" {
+    let ph = headers.copy()
+    ph.push(("content-type", "application/json"))
+    match host_connects::http_request_cancel(w, stop, "POST", list_at + "/chat/completions", ph, "{}", 15000) {
+      Ok((st, _, _)) if st == 401 || st == 403 => {
+        if is_login { return check_result(w, "login", words.tr("station.profile.kimiSignedOut", []), None, None) }
+        return check_result(w, "failed", words.tr("station.profile.keyRefused", [("provider", source.name), ("status", st.to_string())]), None, None)
+      }
+      Ok((st, _, _)) if st >= 500 => return check_result(w, "unknown", words.tr("station.profile.noModelList", [("provider", source.name)]), None, None)
+      Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+      _ => ()
+    }
+  }
+  if source.id == "openrouter" {
+    match host_connects::http_request_cancel(w, stop, "GET", list_at + "/key", headers, "", 15000) {
+      Ok((st, _, _)) if st == 401 || st == 403 => return check_result(w, "failed", words.tr("station.profile.keyRefused", [("provider", source.name), ("status", st.to_string())]), None, None)
+      Ok((st, _, _)) if st < 200 || st >= 300 => return check_result(w, "unknown", words.tr("station.profile.noModelList", [("provider", source.name)]), None, None)
+      Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+      _ => ()
+    }
+  }
+  match host_connects::http_request_cancel(w, stop, "GET", list_at + "/models", headers, "", 15000) {
+    Ok((st, _, _)) if st == 401 || st == 403 => {
+      if is_login { return check_result(w, "login", words.tr("station.profile.kimiSignedOut", []), None, None) }
+      check_result(w, "failed", words.tr("station.profile.keyRefused", [("provider", source.name), ("status", st.to_string())]), None, None)
+    }
+    Ok((st, _, _)) if st < 200 || st >= 300 => check_result(w, "unknown", words.tr("station.profile.noModelList", [("provider", source.name)]), None, None)
+    Ok((_, body, _)) => {
+      let models = parse_model_ids(body, true)
+      check_result(w, "ok", words.tr("station.profile.works", [("n", models.length().to_string())]), Some(models), None)
+    }
+    Err(e) => check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+  }
+}
+
+/// Checks any profile across all runtimes and access kinds (`station/src/accounts/profiles.ts` `checkProfile`).
+pub fn check_profile_full(w : World, stop : host_runtime::CancelToken, data : String, profile : base_codec::Json, recheck : Bool) -> base_codec::Json {
+  let words = host_upkeep::config_lang(w, data)
+  let access = prop(profile, "access")
+  let kind = { let k = field(access, "kind"); if k == "" { "env" } else { k } }
+  let runtime = field(profile, "runtime")
+  let home = home_of_profile(data, profile)
+  let is_machine = prop(profile, "machine") is Bool(true)
+  let is_login = prop(access, "login") is Bool(true)
+  let raw_key = field(access, "key").trim()
+
+  if kind == "service" {
+    let svc = field(access, "service")
+    if svc == "colab" {
+      if fs_exists(w, home + "/colab-auth.json") {
+        return check_result(w, "ok", words.tr("station.profile.signedIn", []), None, None)
+      }
+      return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+    }
+    return check_result(w, "failed", words.tr("station.profile.unknownProvider", []), None, None)
+  }
+
+  if kind == "opencode-go" {
+    let base = opencode_origin(w)
+    let hdrs = [("authorization", "Bearer " + raw_key)]
+    match host_connects::http_request_cancel(w, stop, "GET", base + "/v1/usage", hdrs, "", 15000) {
+      Ok((st, _, _)) if is_login && (st == 401 || st == 403) => return check_result(w, "login", words.tr("station.profile.consoleSignedOut", []), None, None)
+      Ok((st, _, _)) if st < 200 || st >= 300 => return check_result(w, "failed", words.tr("station.profile.keyRefused", [("provider", "OpenCode Go"), ("status", st.to_string())]), None, None)
+      Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+      _ => ()
+    }
+    match host_connects::http_request_cancel(w, stop, "GET", base + "/v1/models", hdrs, "", 15000) {
+      Ok((st, body, _)) if st >= 200 && st < 300 => {
+        let models = parse_model_ids(body, false)
+        return check_result(w, "ok", words.tr("station.profile.works", [("n", models.length().to_string())]), Some(models), None)
+      }
+      Ok((st, _, _)) => return check_result(w, "failed", words.tr("station.profile.modelsUnreadable", [("provider", "OpenCode Go"), ("status", st.to_string())]), None, None)
+      Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+    }
+  }
+
+  if kind == "anthropic-api" {
+    let hdrs = [("x-api-key", raw_key), ("anthropic-version", "2023-06-01")]
+    match host_connects::http_request_cancel(w, stop, "GET", anthropic_origin(w) + "/v1/models?limit=100", hdrs, "", 15000) {
+      Ok((st, body, _)) if st >= 200 && st < 300 => {
+        let models = parse_model_ids(body, false)
+        return check_result(w, "ok", words.tr("station.profile.works", [("n", models.length().to_string())]), Some(models), None)
+      }
+      Ok((st, _, _)) => return check_result(w, "failed", words.tr("station.profile.keyRefused", [("provider", "Anthropic"), ("status", st.to_string())]), None, None)
+      Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+    }
+  }
+
+  if kind == "api-provider" {
+    let provider_id = field(access, "provider")
+    let source = match station_drivers::find_source(provider_id) {
+      Some(s) => s
+      None => return check_result(w, "failed", words.tr("station.profile.unknownProvider", []), None, None)
+    }
+    let key = if is_login && provider_id == "kimi-code" {
+      match fs_read(w, home + "/kimi-code.token") {
+        Ok(t) => t.trim()
+        Err(_) => match disk_json(w, home + "/kimi-code.json") { Ok(j) => field(j, "access"); Err(_) => "" }
+      }
+    } else { raw_key }
+    let ep_raw = field(access, "endpoint")
+    let ep = if ep_raw == "" { None } else { station_drivers::clean_endpoint(ep_raw) }
+    let proto_raw = field(access, "protocol")
+    let proto = if proto_raw == "" { None } else { Some(proto_raw) }
+    return check_api_provider(w, stop, source, ep, proto, key, is_login, words)
+  }
+
+  if kind == "subscription" {
+    match runtime {
+      "claude" => {
+        if is_machine {
+          let mhome = env_get(w, "HOME").unwrap_or("")
+          return claude_subscription_check(w, stop, data, mhome + "/.claude")
+        }
+        let _ = recheck
+        return claude_subscription_check(w, stop, data, home)
+      }
+      "codex" => {
+        let codex_dir = if is_machine {
+          match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => env_get(w, "HOME").unwrap_or("") + "/.codex" }
+        } else { home }
+        let env_set : Map[String, String] = Map::new()
+        env_set.set("CODEX_HOME", codex_dir)
+        match run_status_cmd(w, stop, ["codex", "login", "status"], env_set, ["OPENAI_API_KEY", "CODEX_API_KEY"], codex_dir) {
+          None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "codex login status")]), None, None)
+          Some((code, stdout, stderr)) => {
+            let text = (stdout + stderr).trim()
+            if station_common::ascii_lower(text).contains("not logged in") {
+              return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+            }
+            if code != 0 {
+              return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "codex login status: " + text)]), None, None)
+            }
+            let (_, plan, _) = host_upkeep::codex_auth_email_plan(w, codex_dir)
+            let first_line = match text.index_of("\n") { i if i >= 0 => text.slice(0, i); _ => text }
+            let detail = if first_line != "" { first_line } else { words.tr("station.profile.signedIn", []) }
+            return check_result(w, "ok", detail, None, plan)
+          }
+        }
+      }
+      "grok" => {
+        let env_set : Map[String, String] = Map::new()
+        env_set.set("GROK_HOME", home + "/grok")
+        env_set.set("GROK_DISABLE_AUTOUPDATER", "1")
+        match run_status_cmd(w, stop, ["grok", "models"], env_set, [], home) {
+          None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "grok models")]), None, None)
+          Some((code, stdout, stderr)) => {
+            let text = stdout + stderr
+            let lower = station_common::ascii_lower(text)
+            if lower.contains("not authenticated") || lower.contains("not logged in") || lower.contains("sign in") {
+              return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+            }
+            if code != 0 {
+              return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "grok models")]), None, None)
+            }
+            let models = grok_models_in(text)
+            let email = match disk_json(w, home + "/grok/auth.json") {
+              Ok(Obj(fs)) => { let mut e = ""; for kv in fs { let v = field(kv.1, "email"); if v != "" { e = v; break } }; e }
+              _ => ""
+            }
+            let detail = if email != "" { words.tr("station.profile.signedIn", []) + words.tr("station.list.comma", []) + email } else { words.tr("station.profile.signedIn", []) }
+            return check_result(w, "ok", detail, if models.length() > 0 { Some(models) } else { None }, None)
+          }
+        }
+      }
+      "cursor" => {
+        let login = match fs_read(w, home + "/cursor/auth.json") {
+          Ok(raw) => cursor_login_in(raw)
+          Err(_) => None
+        }
+        let (api_key, kept_email) = match login {
+          Some(l) => l
+          None => return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+        }
+        let auth = "Basic " + base_codec::base64_encode((api_key + ":").to_bytes())
+        let hdrs = [("authorization", auth), ("accept", "application/json")]
+        let base = cursor_api_origin(w)
+        let email = match host_connects::http_request_cancel(w, stop, "GET", base + "/v1/me", hdrs, "", 15000) {
+          Ok((st, _, _)) if st == 401 || st == 403 => return check_result(w, "login", words.tr("station.profile.cursorKeyRevoked", []), None, None)
+          Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+            Ok(j) => { let e = field(j, "userEmail"); if e != "" { e } else { kept_email } }
+            Err(_) => kept_email
+          }
+          Ok((st, _, _)) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "HTTP " + st.to_string())]), None, None)
+          Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+        }
+        let models = match host_connects::http_request_cancel(w, stop, "GET", base + "/v1/models", hdrs, "", 20000) {
+          Ok((st, body, _)) if st >= 200 && st < 300 => {
+            let ms = parse_model_ids(body, false)
+            if ms.length() > 0 { Some(ms) } else { None }
+          }
+          _ => None
+        }
+        let detail = if email != "" { words.tr("station.profile.signedIn", []) + words.tr("station.list.comma", []) + email } else { words.tr("station.profile.signedIn", []) }
+        return check_result(w, "ok", detail, models, None)
+      }
+      "devin" => {
+        let env_set : Map[String, String] = Map::new()
+        env_set.set("XDG_DATA_HOME", home + "/devin/data")
+        match run_status_cmd(w, stop, ["devin", "auth", "status"], env_set, [], home) {
+          None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "devin auth status")]), None, None)
+          Some((code, stdout, stderr)) => {
+            let text = stdout + stderr
+            if station_common::ascii_lower(text).contains("not logged in") {
+              return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+            }
+            if code != 0 { return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "devin auth status")]), None, None) }
+            let email = devin_email_in(text).unwrap_or("")
+            if email != "" {
+              let _ = fs_mkdir_p(w, home + "/devin")
+              let _ = host_upkeep::write_private(home + "/devin/account.json", base_codec::json_stringify(base_codec::json_obj([("email", base_codec::json_str(email))])) + "\n")
+            }
+            let models = match run_status_cmd(w, stop, ["devin", "models", "list", "--format", "json"], env_set, [], home) {
+              Some((0, ms_out, _)) => {
+                let ms = parse_model_ids(ms_out, false)
+                if ms.length() > 0 { Some(ms) } else { None }
+              }
+              _ => None
+            }
+            let detail = if email != "" { words.tr("station.profile.signedIn", []) + words.tr("station.list.comma", []) + email } else { words.tr("station.profile.signedIn", []) }
+            return check_result(w, "ok", detail, models, None)
+          }
+        }
+      }
+      "agy" => {
+        let tok_path = home + "/agy/.gemini/antigravity-cli/antigravity-oauth-token"
+        let text = match fs_read(w, tok_path) {
+          Ok(t) => t
+          Err(_) => return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+        }
+        if !agy_token_ready(text) {
+          return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+        }
+        let j = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => base_codec::json_null() }
+        let email = field(j, "id_token_email")
+        if email != "" {
+          let _ = fs_mkdir_p(w, home + "/agy")
+          let _ = host_upkeep::write_private(home + "/agy/account.json", base_codec::json_stringify(base_codec::json_obj([("email", base_codec::json_str(email))])) + "\n")
+        }
+        let plan_str = field(j, "tier")
+        let plan = if plan_str != "" { Some(plan_str) } else { None }
+        let detail = if email != "" { words.tr("station.profile.signedIn", []) + words.tr("station.list.comma", []) + email } else { words.tr("station.profile.signedIn", []) }
+        return check_result(w, "ok", detail, None, plan)
+      }
+      "kiro" => {
+        let env_set : Map[String, String] = Map::new()
+        env_set.set("KIRO_HOME", home + "/kiro")
+        env_set.set("XDG_DATA_HOME", home + "/kiro/data")
+        env_set.set("KIRO_DATA_DIR", home + "/kiro/data/kiro-cli")
+        env_set.set("KIRO_NO_AUTO_UPDATE", "1")
+        env_set.set("KIRO_DISABLE_TELEMETRY", "1")
+        match run_status_cmd(w, stop, ["kiro-cli", "whoami", "--format", "json"], env_set, [], home) {
+          None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "kiro-cli whoami")]), None, None)
+          Some((code, stdout, stderr)) => {
+            let text = stdout + stderr
+            let (logged, email) = kiro_whoami_in(stdout)
+            if !logged {
+              let lower = station_common::ascii_lower(text)
+              if code == 0 || lower.contains("not logged in") || lower.contains("not authenticated") || lower.contains("sign in") {
+                return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+              }
+              return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "kiro-cli whoami")]), None, None)
+            }
+            if email != "" {
+              let _ = fs_mkdir_p(w, home + "/kiro")
+              let _ = host_upkeep::write_private(home + "/kiro/account.json", base_codec::json_stringify(base_codec::json_obj([("email", base_codec::json_str(email))])) + "\n")
+            }
+            let models = match run_status_cmd(w, stop, ["kiro-cli", "chat", "--list-models", "--format", "json"], env_set, [], home) {
+              Some((0, ms_out, _)) => {
+                let ms = parse_model_ids(ms_out, false)
+                if ms.length() > 0 { Some(ms) } else { None }
+              }
+              _ => None
+            }
+            let detail = if email != "" { words.tr("station.profile.signedIn", []) + words.tr("station.list.comma", []) + email } else { words.tr("station.profile.signedIn", []) }
+            return check_result(w, "ok", detail, models, None)
+          }
+        }
+      }
+      "copilot" => {
+        let tok = match copilot_profile_token(w, home, profile) {
+          Some(t) => t
+          None => return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+        }
+        let hdrs = [("authorization", "token " + tok), ("accept", "application/json"), ("user-agent", "stillfail-station")]
+        let url = env_get(w, "STILLFAIL_COPILOT_USER_URL").unwrap_or("https://api.github.com/copilot_internal/user")
+        match host_connects::http_request_cancel(w, stop, "GET", url, hdrs, "", 15000) {
+          Ok((st, _, _)) if st == 401 || st == 403 => return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
+          Ok((st, _, _)) if st >= 200 && st < 300 => return check_result(w, "ok", words.tr("station.profile.signedIn", []), None, None)
+          Ok((st, _, _)) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "HTTP " + st.to_string())]), None, None)
+          Err(e) => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", e)]), None, None)
+        }
+      }
+      _ => ()
+    }
+  }
+
+  check_result(w, "unknown", words.tr("station.profile.envUnchecked", []), None, None)
+}
+
+fn copilot_profile_token(w : World, home : String, profile : base_codec::Json) -> Option[String] {
+  let base = station_drivers::Profile::default(field(profile, "id"), Some(station_drivers::RuntimeKind::Copilot), home)
+  let env_arr : Array[(String, String)] = []
+  match prop(profile, "env") {
+    Obj(fields) => { for kv in fields { match kv.1 { Str(s) => env_arr.push((kv.0, s)); _ => () } } }
+    _ => ()
+  }
+  let p = station_drivers::Profile::{ ..base, access_key: field(prop(profile, "access"), "key"), env: env_arr }
+  let kept = match fs_read(w, home + "/copilot/github-token") { Ok(t) => Some(t); Err(_) => None }
+  station_drivers::resolve_copilot_token(p, kept)
+}

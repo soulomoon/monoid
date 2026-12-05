@@ -8,7 +8,7 @@ import { DurableObject } from "cloudflare:workers";
 import { AwsClient } from "aws4fetch";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { bearerToken, clock, denied, nowSeconds, readJson, reply } from "./auth";
-import { changelogCacheSeconds, changelogFixesOf, etagOf, parseChangelog, parseReleased, readReleaseFile, type ChangelogEntry, type ChangelogFix, type Channel, type PlatformReleases } from "./changelog";
+import { changelogCacheSeconds, changelogFixesOf, etagOf, parseChangelog, parseReleased, readReleaseFile, responseEntries, type ChangelogEntry, type ChangelogFix, type Channel, type PlatformReleases } from "./changelog";
 import type { Env } from "./env";
 import { relayName, relayUrls, type Relays } from "./relays";
 import { unavailable } from "./releases";
@@ -91,6 +91,7 @@ export class ServiceStatus extends DurableObject<Env> {
   #fixesCache: { fixes: ChangelogFix[]; expiresAt: number; refreshAt: number } | null = null;
   #fixesInFlight: Promise<ChangelogFix[]> | null = null;
   #fixesRefreshInFlight: Promise<void> | null = null;
+  #releasedCache = new Map<string, { released: PlatformReleases; expiresAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -110,6 +111,7 @@ export class ServiceStatus extends DurableObject<Env> {
     this.#fixesCache = null;
     this.#fixesInFlight = null;
     this.#fixesRefreshInFlight = null;
+    this.#releasedCache.clear();
   }
 
   protected async settleChangelog(): Promise<void> {
@@ -216,14 +218,24 @@ export class ServiceStatus extends DurableObject<Env> {
       this.#readReleased(channel, upstream, ttlSeconds, onFail, forceFresh),
     ]);
     if (failure) return { ok: false, file: failure.file, message: failure.message };
-    const body = JSON.stringify({ entries: list.entries, released: have.released });
+    // (the newest entries alone, as changelog.ts serveChangelog answers them read directly; the fixes read the whole)
+    const body = JSON.stringify({ entries: responseEntries(list.entries), released: have.released });
     const etag = await etagOf(body);
-    if (ttlSeconds > 0 && this.#changelogGen === gen && list.expiresAt !== null && have.expiresAt !== null) {
-      const expiresAt = Math.min(list.expiresAt, have.expiresAt);
+    if (ttlSeconds > 0 && this.#changelogGen === gen) {
       const now = clock.now();
-      if (expiresAt > now) {
-        const refreshAt = now + Math.max(1000, Math.floor((expiresAt - now) * 0.75));
-        this.#responseCache.set(cacheKey, { body, etag, expiresAt, refreshAt });
+      if (have.expiresAt !== null && have.expiresAt > now) {
+        this.#releasedCache.set(cacheKey, { released: have.released, expiresAt: have.expiresAt });
+      }
+      if (channel === "beta" && list.expiresAt !== null && list.expiresAt > now) {
+        const refreshAt = now + Math.max(1000, Math.floor((list.expiresAt - now) * 0.75));
+        this.#fixesCache = { fixes: changelogFixesOf(list.entries), expiresAt: list.expiresAt, refreshAt };
+      }
+      if (list.expiresAt !== null && have.expiresAt !== null) {
+        const expiresAt = Math.min(list.expiresAt, have.expiresAt);
+        if (expiresAt > now) {
+          const refreshAt = now + Math.max(1000, Math.floor((expiresAt - now) * 0.75));
+          this.#responseCache.set(cacheKey, { body, etag, expiresAt, refreshAt });
+        }
       }
     }
     return { ok: true, body, etag };
@@ -398,7 +410,20 @@ export class ServiceStatus extends DurableObject<Env> {
   }
 
   async releasedVersions(channel: Channel, upstream: string | null, ttlSeconds: number): Promise<PlatformReleases> {
-    const { released } = await this.#readReleased(channel, upstream, ttlSeconds, (file, error) => console.error(`changelog ${file} unavailable:`, error));
+    const cacheKey = `${channel}\0${upstream ?? ""}`;
+    if (ttlSeconds > 0) {
+      const cached = this.#releasedCache.get(cacheKey);
+      if (cached && cached.expiresAt > clock.now()) return cached.released;
+    }
+    const gen = this.#changelogGen;
+    let failed = false;
+    const { released, expiresAt } = await this.#readReleased(channel, upstream, ttlSeconds, (file, error) => {
+      failed = true;
+      console.error(`changelog ${file} unavailable:`, error);
+    });
+    if (!failed && ttlSeconds > 0 && this.#changelogGen === gen && expiresAt !== null && expiresAt > clock.now()) {
+      this.#releasedCache.set(cacheKey, { released, expiresAt });
+    }
     return released;
   }
 
@@ -486,8 +511,10 @@ async function repositoryClaims(request: Request, env: Env): Promise<({ reposito
 
 const NATIVE_CHUNK_MAX = 32 * 1024 * 1024;
 const NATIVE_UPLOAD_TTL_SECONDS = 120;
+const MBUI_CHECK_REUSABLE_CALLERS = ["pipeline.yml", "mbui-testflight.yml"];
+const MBUI_CHECK_EVENTS = new Set(["push", "workflow_dispatch", "schedule"]);
 
-/** A push of this repository's pipeline can stage a chunk for its other runners. The read receipt names only that chunk. */
+/** A trusted CI workflow can stage a chunk for its other runners. The read receipt names only that chunk. */
 export async function stageNative(request: Request, env: Env): Promise<Response> {
   const direct = request.method === "POST";
   const { RELEASES: releases, CI_NATIVE_R2_SIGNER: signer, CI_NATIVE_R2_ACCOUNT_ID: account } = env;
@@ -497,10 +524,29 @@ export async function stageNative(request: Request, env: Env): Promise<Response>
   const claims = await repositoryClaims(request, env);
   if (claims === undefined) return reply({ error: "not_found" }, 404);
   if (claims === "unavailable") return reply({ error: "jwks_unavailable" }, 503);
-  if (!claims || typeof claims.ref !== "string" || !claims.ref.startsWith("refs/heads/") || claims.ref === "refs/heads/main" ||
-    (claims.event_name !== "push" && claims.event_name !== "workflow_dispatch") ||
-    claims.workflow_ref !== `${claims.repository}/.github/workflows/pipeline.yml@${claims.ref}` ||
-    typeof claims.sha !== "string" || !/^[0-9a-f]{40}$/.test(claims.sha)) return denied();
+  const isBranchRef = typeof claims?.ref === "string" && claims.ref.startsWith("refs/heads/");
+  const isValidSha = typeof claims?.sha === "string" && /^[0-9a-f]{40}$/.test(claims.sha);
+  const pipelineBranchOk =
+    isBranchRef &&
+    claims.ref !== "refs/heads/main" &&
+    (claims.event_name === "push" || claims.event_name === "workflow_dispatch") &&
+    claims.workflow_ref === `${claims.repository}/.github/workflows/pipeline.yml@${claims.ref}`;
+  const mbuiWorkflowRef = claims ? `${claims.repository}/.github/workflows/mbui-check.yml@${claims.ref}` : "";
+  const mbuiEventOk =
+    isBranchRef &&
+    typeof claims?.event_name === "string" &&
+    MBUI_CHECK_EVENTS.has(claims.event_name);
+  // Direct mbui-check.yml runs (push/schedule/workflow_dispatch) may omit job_workflow_ref; when present it must match.
+  const mbuiCheckDirectOk =
+    mbuiEventOk &&
+    claims.workflow_ref === mbuiWorkflowRef &&
+    (claims.job_workflow_ref === undefined || claims.job_workflow_ref === "" || claims.job_workflow_ref === mbuiWorkflowRef);
+  // Reusable calls from pipeline.yml or mbui-testflight.yml must present matching job_workflow_ref at the same ref.
+  const mbuiCheckCallerOk =
+    mbuiEventOk &&
+    claims.job_workflow_ref === mbuiWorkflowRef &&
+    MBUI_CHECK_REUSABLE_CALLERS.some((file) => claims.workflow_ref === `${claims.repository}/.github/workflows/${file}@${claims.ref}`);
+  if (!claims || !isValidSha || (!pipelineBranchOk && !mbuiCheckDirectOk && !mbuiCheckCallerOk)) return denied();
   const length = direct
     ? (await readJson(request, 256).catch(() => null))?.length
     : Number(request.headers.get("content-length"));
@@ -571,11 +617,32 @@ export async function receiveReleased(request: Request, env: Env): Promise<Respo
   await status.invalidateChangelog().catch((error) => console.error("changelog cache invalidate failed:", error));
   // Every device told reads its channel's changelog at once: built here first, they all find it kept.
   const ttl = changelogCacheSeconds(env);
+  let betaWarmed = false;
   if (ttl > 0) {
     const upstream = env.RELEASES_UPSTREAM ?? null;
-    await Promise.all((["beta", "stable"] as const).map((channel) => status.warmChangelog(channel, upstream, ttl).catch((error) => console.error(`changelog ${channel} prewarm failed:`, error))));
+    await Promise.all(
+      (["beta", "stable"] as const).map((channel) =>
+        status
+          .warmChangelog(channel, upstream, ttl)
+          .then(() => {
+            if (channel === "beta") betaWarmed = true;
+          })
+          .catch((error) => console.error(`changelog ${channel} prewarm failed:`, error)),
+      ),
+    );
   }
-  await env.DIRECTORY.getByName("primary").tellAll({ type: "release" }, { type: "release" }, { ephemeral: true });
+  const dir = env.DIRECTORY.getByName("primary");
+  if (betaWarmed) {
+    // Every station told calls POST /v1/feedback/fixed at once: mark newly fixed reports once before waking them.
+    const fixes = await status.changelogFixes(ttl).catch((error) => {
+      console.error("changelog fixes prewarm failed:", error);
+      return null;
+    });
+    if (fixes) {
+      await dir.markFixed(fixes).catch((error) => console.error("directory markFixed prewarm failed:", error));
+    }
+  }
+  await dir.tellAll({ type: "release" }, { type: "release" }, { ephemeral: true });
   return reply({ ok: true });
 }
 

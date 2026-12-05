@@ -1,0 +1,757 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+let PROFILES_PACE_QUOTA_SQL : String = "SELECT hour, at, windows_json FROM profile_quota_hours WHERE profile=?1 AND hour>=?2 ORDER BY hour ASC"
+
+// Async WaitPool jobs for Slice 2 member routes:
+// - P1-5: GET /profiles/pace (v1 + v2/sinceRev, real hourly & 15-min speed buckets, withheld + share.workspaces filter)
+// - P2-1: GET /host (cross-platform station_sys::machine_stats_json off the sessions actor)
+// - P1-3: POST /profiles (strict keyed profile validation + check_profile_full credential probe off actor)
+// - P1-4: POST /profiles/machine (MachineLogins::refresh_now verification + Codex auth.json symlink off actor)
+
+// P2-2: 192h (8 days) window matching station/src/store/profile-hours.ts `PACE_HOURS`.
+let PACE_HOURS_WINDOW : Int64 = 192L
+let PACE_HOUR_MS : Int64 = 3600000L
+let PACE_QUARTER_MS : Int64 = 900000L
+let PACE_SPEED_QUARTER_HOURS : Int64 = 8L
+
+// P1-5: Workspace visibility rule matching launch.pion:160 & accounts/index.ts.
+// Borrowed copies follow `share.workspaces`; owned profiles exclude `withheld` (and respect legacy `workspaces`).
+fn profile_allowed_in_pace(p : base_codec::Json, viewer : host_mesh::Viewer, home : String) -> Bool {
+  let ws = if viewer.workspace != "" { viewer.workspace } else { home }
+  if ws == "" { return true }
+  let share = prop(p, "share")
+  if prop(share, "borrowed") is Bool(true) {
+    return match prop(share, "workspaces") {
+      Arr(items) => {
+        for it in items {
+          match it { Str(s) if s == ws => return true; _ => () }
+        }
+        false
+      }
+      _ => true
+    }
+  }
+  match prop(p, "withheld") {
+    Arr(items) => {
+      for it in items {
+        match it { Str(s) if s == ws => return false; _ => () }
+      }
+    }
+    _ => ()
+  }
+  if !viewer.home {
+    match prop(p, "workspaces") {
+      Arr(items) => {
+        for it in items {
+          match it { Str(s) if s == ws => return true; _ => () }
+        }
+        return false
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+// P2-1: Model-priced spend weight with `fast` × 2 (matching station/src/accounts/pace.ts:169-175).
+// Note: catalog_price_for returns `(input, output, cacheRead)` (releases_catalog.pion:210,237,251).
+fn pace_spend_weight_for(price : Option[(Double, Double, Double)], fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
+  let writes = cw.to_double() * 1.25 + cwl.to_double() * 2.0
+  let dollars = match price {
+    Some((p_in, p_out, p_cr)) => (inp.to_double() * p_in + writes * p_in + cr.to_double() * p_cr + out.to_double() * p_out) / 1000000.0
+    None => (inp.to_double() + cr.to_double() * 0.1 + writes + out.to_double() * 5.0) / 1000000.0
+  }
+  let mult = if fast != 0L { 2.0 } else { 1.0 }
+  let scaled = dollars * mult
+  if scaled > 0.0 { scaled } else { 0.0 }
+}
+
+fn pace_spend_weight(w : World, data : String, model : String, fast : Int64, inp : Int64, out : Int64, cr : Int64, cw : Int64, cwl : Int64) -> Double {
+  pace_spend_weight_for(catalog_price_for(w, data, model), fast, inp, out, cr, cw, cwl)
+}
+
+fn pace_spend_scopes(runtime : String, model : String) -> Array[String] {
+  let lo = station_common::ascii_lower(model.trim())
+  if runtime == "claude" && (lo.contains("fable") || lo.contains("mythos")) {
+    return ["Fable", ""]
+  }
+  if runtime == "agy" {
+    if lo == "" || lo.contains("gemini") || lo.contains("gemma") {
+      return if lo.contains("argon") { ["gemini", "Argon"] } else { ["gemini"] }
+    }
+    return ["3p"]
+  }
+  [""]
+}
+
+fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now_override : Option[Int64] = None) -> base_codec::Json {
+  let now = match now_override { Some(t) => t; None => clock_now_ms(w) }
+  let now_hour = now / PACE_HOUR_MS
+  let from_hour = now_hour - PACE_HOURS_WINDOW
+  let since_ms = from_hour * PACE_HOUR_MS
+  let home = home_workspace(w, data).unwrap_or("")
+  let ps = match disk_json(w, data + "/config.json") {
+    Ok(cfg) => match prop(cfg, "profiles") { Arr(a) => a; _ => [] }
+    Err(_) => []
+  }
+  let allowed : Map[String, String] = Map::new()
+  for p in ps {
+    let id = field(p, "id")
+    if id != "" && profile_allowed_in_pace(p, viewer, home) {
+      allowed.set(id, field(p, "runtime"))
+    }
+  }
+  let profiles_fields : Array[(String, base_codec::Json)] = []
+  let speed_hours : Array[base_codec::Json] = []
+  let speed_quarters : Array[base_codec::Json] = []
+  let sh_out : Map[String, Int64] = Map::new()
+  let sh_ms : Map[String, Int64] = Map::new()
+  let sh_meta : Map[String, (Int64, String)] = Map::new()
+  let sq_out : Map[String, Int64] = Map::new()
+  let sq_ms : Map[String, Int64] = Map::new()
+  let sq_meta : Map[String, (Int64, String)] = Map::new()
+
+  for id in allowed.keys() {
+    let rt = allowed[id]
+    // 1. Hourly quota snapshots from profile_quota_hours.
+    let quotas : Array[base_codec::Json] = []
+    match db.all(
+      PROFILES_PACE_QUOTA_SQL,
+      [base_codec::json_str(id), sql_db::int64_to_json(from_hour)],
+    ) {
+      Ok(rows) => {
+        for r in rows {
+          let h = sql_int64_col(r, "hour")
+          let at = sql_int64_col(r, "at")
+          let wins = match base_codec::json_parse(text_column(r, "windows_json")) { Ok(Arr(a)) => base_codec::json_arr(a); _ => base_codec::json_arr([]) }
+          quotas.push(base_codec::json_obj([("hour", sql_db::int64_to_json(h)), ("at", sql_db::int64_to_json(at)), ("windows", wins)]))
+        }
+      }
+      Err(_) => ()
+    }
+    // 2. Hourly spend buckets (P2-2: prefer `usage_15m` with actual `runtime` over 192h window, fallback to `usage`).
+    let spend_map : Map[String, Double] = Map::new()
+    let spend_meta : Map[String, (Int64, String)] = Map::new()
+    let has_15m = match db.has_schema("table", "usage_15m") { Ok(true) => true; _ => false }
+    let from_qtr = from_hour * 4L
+    let spend_rows = if has_15m {
+      db.all(
+        "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS hr, COALESCE(runtime,'') AS rt, COALESCE(model,'') AS m, fast, SUM(input) AS inp, SUM(output) AS outp, SUM(cache_read) AS cr, SUM(cache_write) AS cw, SUM(cache_write_long) AS cwl, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage_15m WHERE profile=?1 AND quarter>=?2 AND calls>0 GROUP BY 1, 2, 3, 4 ORDER BY hr ASC, m ASC",
+        [base_codec::json_str(id), sql_db::int64_to_json(from_qtr)],
+      )
+    } else {
+      db.all(
+        "SELECT CAST(at / 3600000 AS INTEGER) AS hr, COALESCE(runtime,'') AS rt, COALESCE(model,'') AS m, fast, SUM(input) AS inp, SUM(output) AS outp, SUM(cache_read) AS cr, SUM(cache_write) AS cw, SUM(cache_write_long) AS cwl, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage WHERE profile=?1 AND at>=?2 GROUP BY hr, rt, m, fast ORDER BY hr ASC, m ASC",
+        [base_codec::json_str(id), sql_db::int64_to_json(since_ms)],
+      )
+    }
+    match spend_rows {
+      Ok(rows) => {
+        for r in rows {
+          let hr = sql_int64_col(r, "hr")
+          let row_rt = { let s = text_column(r, "rt"); if s != "" { s } else { rt } }
+          let m = text_column(r, "m")
+          let fast = sql_int64_col(r, "fast")
+          let weight = pace_spend_weight(w, data, m, fast, sql_int64_col(r, "inp"), sql_int64_col(r, "outp"), sql_int64_col(r, "cr"), sql_int64_col(r, "cw"), sql_int64_col(r, "cwl"))
+          if weight > 0.0 {
+            for sc in pace_spend_scopes(row_rt, m) {
+              let k = hr.to_string() + "\u{0}" + sc
+              spend_map.set(k, spend_map.get(k).unwrap_or(0.0) + weight)
+              spend_meta.set(k, (hr, sc))
+            }
+          }
+          let go = sql_int64_col(r, "go")
+          let gm = sql_int64_col(r, "gm")
+          if gm > 0L && go > 0L {
+            let sk = hr.to_string() + "\u{0}" + m
+            sh_out.set(sk, sh_out.get(sk).unwrap_or(0L) + go)
+            sh_ms.set(sk, sh_ms.get(sk).unwrap_or(0L) + gm)
+            sh_meta.set(sk, (hr, m))
+          }
+        }
+      }
+      Err(_) => ()
+    }
+    // 3. Real 15-minute quarter speed buckets (last 8 hours from `usage_15m`, fallback to `usage`).
+    let speed_qtr_from = (now_hour - PACE_SPEED_QUARTER_HOURS) * 4L
+    let speed_qtr_rows = if has_15m {
+      db.all(
+        "SELECT quarter AS qtr, COALESCE(model,'') AS m, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage_15m WHERE profile=?1 AND quarter>=?2 AND model<>'' AND gen_ms>0 GROUP BY qtr, m ORDER BY qtr ASC, m ASC",
+        [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from)],
+      )
+    } else {
+      db.all(
+        "SELECT CAST(at / 900000 AS INTEGER) AS qtr, COALESCE(model,'') AS m, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage WHERE profile=?1 AND at>=?2 AND gen_ms>0 GROUP BY qtr, m ORDER BY qtr ASC, m ASC",
+        [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from * PACE_QUARTER_MS)],
+      )
+    }
+    match speed_qtr_rows {
+      Ok(rows) => {
+        for r in rows {
+          let qtr = sql_int64_col(r, "qtr")
+          let m = text_column(r, "m")
+          let go = sql_int64_col(r, "go")
+          let gm = sql_int64_col(r, "gm")
+          if gm > 0L && go > 0L {
+            let qk = qtr.to_string() + "\u{0}" + m
+            sq_out.set(qk, sq_out.get(qk).unwrap_or(0L) + go)
+            sq_ms.set(qk, sq_ms.get(qk).unwrap_or(0L) + gm)
+            sq_meta.set(qk, (qtr, m))
+          }
+        }
+      }
+      Err(_) => ()
+    }
+    let spend : Array[base_codec::Json] = []
+    for k in spend_meta.keys() {
+      let (hr, sc) = spend_meta[k]
+      let wt = spend_map.get(k).unwrap_or(0.0)
+      spend.push(base_codec::json_obj([("hour", sql_db::int64_to_json(hr)), ("scope", base_codec::json_str(sc)), ("weight", base_codec::json_num(wt))]))
+    }
+    profiles_fields.push((id, base_codec::json_obj([("quotas", base_codec::json_arr(quotas)), ("spend", base_codec::json_arr(spend))])))
+  }
+  for k in sh_meta.keys() {
+    let (at, m) = sh_meta[k]
+    speed_hours.push(base_codec::json_obj([
+      ("at", sql_db::int64_to_json(at)),
+      ("model", base_codec::json_str(m)),
+      ("output", sql_db::int64_to_json(sh_out.get(k).unwrap_or(0L))),
+      ("ms", sql_db::int64_to_json(sh_ms.get(k).unwrap_or(0L))),
+    ]))
+  }
+  for k in sq_meta.keys() {
+    let (at, m) = sq_meta[k]
+    speed_quarters.push(base_codec::json_obj([
+      ("at", sql_db::int64_to_json(at)),
+      ("model", base_codec::json_str(m)),
+      ("output", sql_db::int64_to_json(sq_out.get(k).unwrap_or(0L))),
+      ("ms", sql_db::int64_to_json(sq_ms.get(k).unwrap_or(0L))),
+    ]))
+  }
+  base_codec::json_obj([
+    ("nowAt", sql_db::int64_to_json(now)),
+    ("fromHour", sql_db::int64_to_json(from_hour)),
+    ("profiles", base_codec::json_obj(profiles_fields)),
+    ("speedHours", base_codec::json_arr(speed_hours)),
+    ("speedQuarters", base_codec::json_arr(speed_quarters)),
+  ])
+}
+
+fn pace_rev_of(v1 : base_codec::Json) -> String {
+  let content = base_codec::json_obj([
+    ("fromHour", prop(v1, "fromHour")),
+    ("profiles", prop(v1, "profiles")),
+    ("speedHours", prop(v1, "speedHours")),
+    ("speedQuarters", prop(v1, "speedQuarters")),
+  ])
+  let h = base_codec::hex_encode(crypto::sha256(base_codec::json_stringify(content).to_bytes()))
+  if h.length() >= 16 { h.slice(0, 16) } else { h }
+}
+
+fn build_profile_pace_response(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, query : String, now_override : Option[Int64] = None) -> base_codec::Json {
+  let params = parse_query_map(query)
+  let v1 = build_profile_pace_v1(w, db, data, viewer, now_override=now_override)
+  let is_v2 = params.get("v").unwrap_or("") == "2" || params.get("v2").unwrap_or("") == "1" || params.contains("sinceRev")
+  if !is_v2 { return v1 }
+  let rev = pace_rev_of(v1)
+  let since_rev = params.get("sinceRev").unwrap_or("").trim()
+  if since_rev != "" && since_rev == rev {
+    return base_codec::json_obj([("unchanged", base_codec::json_bool(true)), ("rev", base_codec::json_str(rev))])
+  }
+  base_codec::json_obj([
+    ("rev", base_codec::json_str(rev)),
+    ("nowAt", prop(v1, "nowAt")),
+    ("fromHour", prop(v1, "fromHour")),
+    ("profiles", prop(v1, "profiles")),
+    ("speedHours", prop(v1, "speedHours")),
+    ("speedQuarters", prop(v1, "speedQuarters")),
+  ])
+}
+
+struct MemberPaceJob {
+  stop : host_runtime::CancelToken
+  data : String
+  viewer : host_mesh::Viewer
+  query : String
+  ask : host_mesh::MemberAsk
+}
+
+fn MemberPaceJob::run(self : MemberPaceJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => {
+      self.ask.answer(503, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e.message))])))
+      return
+    }
+  }
+  let out = build_profile_pace_response(w, db, self.data, self.viewer, self.query)
+  db.close()
+  self.ask.answer(200, "application/json", base_codec::json_stringify(out))
+}
+
+// P2-1: Cross-platform native host sampler using station_sys::machine_stats_json() off the sessions actor.
+fn member_host_json(w : World, data : String) -> base_codec::Json {
+  let host_name = { let h = station_sys::hostname(); if h != "" { h } else { "localhost" } }
+  let stats = match base_codec::json_parse(station_sys::machine_stats_json()) {
+    Ok(v) => v
+    Err(_) => base_codec::json_obj([])
+  }
+  let mut cpus = 1
+  let mut cpu_model = ""
+  match base_codec::json_get(stats, "cpus") {
+    Some(Arr(cs)) if cs.length() > 0 => {
+      cpus = cs.length()
+      cpu_model = field(cs[0], "model").trim()
+    }
+    _ => ()
+  }
+  let load_avg : Array[Double] = [0.0, 0.0, 0.0]
+  match base_codec::json_get(stats, "loadavg") {
+    Some(Arr(la)) => {
+      for i in 0..<3 {
+        if i < la.length() {
+          match la[i] { Num(d, _) => load_avg[i] = d; _ => () }
+        }
+      }
+    }
+    _ => ()
+  }
+  let mem_total = match base_codec::json_get(stats, "totalmem") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let mem_free = match base_codec::json_get(stats, "freemem") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let mem_used = if mem_total >= mem_free { mem_total - mem_free } else { 0L }
+  let swap_used = match base_codec::json_get(stats, "swapused") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let uptime = match base_codec::json_get(stats, "uptime") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let (disk_free, disk_total) = host_upkeep::disk_space(data).unwrap_or((0L, 0L))
+  let rss = match base_codec::json_parse(station_sys::process_usage_json([host_shim::pid()])) {
+    Ok(Arr(rows)) if rows.length() > 0 => match base_codec::json_get(rows[0], "rssBytes") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    _ => 0L
+  }
+  let now = clock_now_ms(w)
+  base_codec::json_obj([
+    ("hostname", base_codec::json_str(host_name)),
+    ("os", base_codec::json_str(station_sys::os_name())),
+    ("arch", base_codec::json_str(station_sys::arch_name())),
+    ("cpus", base_codec::json_int(cpus)),
+    ("cpuModel", base_codec::json_str(cpu_model)),
+    ("load", base_codec::json_num(load_avg[0])),
+    ("loadAvg", base_codec::json_arr([base_codec::json_num(load_avg[0]), base_codec::json_num(load_avg[1]), base_codec::json_num(load_avg[2])])),
+    ("uptimeSec", sql_db::int64_to_json(uptime)),
+    ("memTotalBytes", sql_db::int64_to_json(mem_total)),
+    ("memUsedBytes", sql_db::int64_to_json(mem_used)),
+    ("swapUsedBytes", sql_db::int64_to_json(swap_used)),
+    ("diskPath", base_codec::json_str(data)),
+    ("diskTotalBytes", sql_db::int64_to_json(disk_total)),
+    ("diskFreeBytes", sql_db::int64_to_json(disk_free)),
+    ("stationRssBytes", sql_db::int64_to_json(rss)),
+    ("emberRssBytes", sql_db::int64_to_json(rss)),
+    ("checkedAt", sql_db::int64_to_json(now)),
+    ("gpus", base_codec::json_arr([])),
+  ])
+}
+
+struct MemberHostJob {
+  stop : host_runtime::CancelToken
+  data : String
+  ask : host_mesh::MemberAsk
+}
+
+fn MemberHostJob::run(self : MemberHostJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  self.ask.answer(200, "application/json", base_codec::json_stringify(member_host_json(w, self.data)))
+}
+
+// P1-2 R5: Build canonical `station_drivers::Profile` from config.json object and delegate runtime derivation to `station_drivers::profile_runtimes`.
+fn driver_profile_of_json(p : base_codec::Json) -> station_drivers::Profile {
+  let id = field(p, "id")
+  let raw_rt = field(p, "runtime").trim()
+  let access = prop(p, "access")
+  let kind = field(access, "kind").trim()
+  let eff_rt = if raw_rt != "" {
+    station_drivers::runtime_kind_from_str(raw_rt)
+  } else if kind == "openai-api" {
+    Some(station_drivers::RuntimeKind::Codex)
+  } else {
+    None
+  }
+  let base = station_drivers::Profile::default(id, eff_rt, field(p, "home"))
+  let opt_field = fn(k : String) -> Option[String] {
+    let v = field(access, k).trim()
+    if v == "" { None } else { Some(v) }
+  }
+  let svc = field(p, "service").trim()
+  station_drivers::Profile::{
+    ..base,
+    access_kind: station_drivers::access_kind_from_str(kind),
+    access_key: field(access, "key"),
+    access_provider: opt_field("provider"),
+    access_endpoint: opt_field("endpoint"),
+    access_protocol: opt_field("protocol"),
+    access_service: if svc == "" { opt_field("service") } else { Some(svc) },
+    access_login: prop(access, "login") is Bool(true),
+  }
+}
+
+fn resolved_profile_runtimes(p : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  for rk in station_drivers::profile_runtimes(driver_profile_of_json(p)) {
+    let s = station_drivers::runtime_kind_to_str(rk)
+    if !out.contains(s) { out.push(s) }
+  }
+  out
+}
+
+// P1-1 & P1-2 R5: Reuse `station_drivers::protocol_from_str` & `station_drivers::profile_runtimes` (no hand-written provider tables).
+fn validate_keyed_profile_input(body : base_codec::Json) -> Result[(String, String, String, base_codec::Json), String] {
+  let access = prop(body, "access")
+  if !(access is Obj(_)) { return Err("access object is required") }
+  let kind = field(access, "kind").trim()
+  if kind == "" { return Err("access.kind is required") }
+  if kind == "subscription" { return Err("use /logins or /profiles/claude-token for subscription profiles") }
+  if kind != "anthropic-api" && kind != "openai-api" && kind != "api-provider" && kind != "opencode-go" && kind != "env" {
+    return Err("unknown access " + kind)
+  }
+  let raw_rt = field(body, "runtime").trim()
+  if raw_rt != "" && !known_runtime_name(raw_rt) {
+    return Err("unknown runtime " + raw_rt)
+  }
+  if kind == "env" && raw_rt == "" {
+    return Err("runtime is required for env profile")
+  }
+  if kind == "api-provider" {
+    let provider = field(access, "provider").trim()
+    if provider == "" { return Err("access.provider is required for api-provider") }
+    let ep = field(access, "endpoint").trim()
+    if ep != "" && !ep.starts_with("http://") && !ep.starts_with("https://") {
+      return Err("access.endpoint must be an http(s) URL")
+    }
+    let proto = field(access, "protocol").trim()
+    if proto != "" && station_drivers::protocol_from_str(proto).is_none() {
+      return Err("unknown access.protocol " + proto)
+    }
+  }
+  if kind == "anthropic-api" || kind == "openai-api" || kind == "opencode-go" {
+    if field(access, "key").trim() == "" { return Err("access.key is required") }
+  }
+  if kind != "env" {
+    let cand = base_codec::json_obj([
+      ("id", base_codec::json_str("cand")),
+      ("access", access),
+    ])
+    let dp = driver_profile_of_json(cand)
+    let rts = resolved_profile_runtimes(cand)
+    // P1-2 R6 & P2 R7: Distinguish unknown api-provider (400), enforce `!src.key_optional` key requirement, and allow registered decision-only providers like Jev (`at.decision.is_some()`).
+    let has_decision = if kind == "api-provider" {
+      match station_drivers::api_source(station_drivers::profile_via(dp)) {
+        Some((src, at)) => {
+          if !src.key_optional && field(access, "key").trim() == "" {
+            return Err("access.key is required")
+          }
+          match at.decision { Some(d) => d != ""; None => false }
+        }
+        None => return Err("unknown api-provider " + field(access, "provider").trim())
+      }
+    } else {
+      false
+    }
+    if rts.length() == 0 && !has_decision {
+      return Err("no supported runtime for access " + kind)
+    }
+    if raw_rt != "" && !rts.contains(raw_rt) {
+      return Err(kind + " is not supported for " + raw_rt)
+    }
+  }
+  let store_rt = if kind == "env" || raw_rt != "" { raw_rt } else if kind == "openai-api" { "codex" } else { "" }
+  let raw_name = field(body, "name").trim()
+  let label = if raw_name != "" { raw_name } else if kind == "api-provider" { field(access, "provider").trim() } else if store_rt != "" { store_rt + "-" + kind } else { kind }
+  Ok((store_rt, kind, label, access))
+}
+
+// P1-3: Avoid colliding with BOTH config.json profile IDs AND existing directories under `<data>/homes`.
+fn unique_id_in_profiles(data : String, list : Array[base_codec::Json], base : String) -> String {
+  let taken : Map[String, Bool] = Map::new()
+  for p in list {
+    let id = field(p, "id")
+    if id != "" { taken.set(id, true) }
+  }
+  match station_sys::read_dir(data + "/homes") {
+    Some(entries) => { for e in entries { if e != "" { taken.set(e, true) } } }
+    None => ()
+  }
+  if !taken.contains(base) { return base }
+  let mut n = 2
+  while n < 10000 {
+    let cand = base + "-" + n.to_string()
+    if !taken.contains(cand) { return cand }
+    n = n + 1
+  }
+  base + "-" + station_sys::random_hex(4).unwrap_or("x")
+}
+
+struct ProfileCreateJob {
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  data : String
+  runtime : String
+  kind : String
+  label : String
+  body_raw : String
+  ask : host_mesh::MemberAsk
+  reserved : Bool
+}
+
+fn release_profile_slot(box : host_runtime::Mailbox[Request], ask : host_mesh::MemberAsk, reserved : Bool) -> Unit {
+  if reserved { if box.send(Request::ProfileCreated("", ask, true)) { wake() } }
+}
+
+fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    release_profile_slot(self.box, self.ask, self.reserved)
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let body = match base_codec::json_parse(self.body_raw) { Ok(v) => v; Err(_) => { release_profile_slot(self.box, self.ask, self.reserved); self.ask.answer(400, "application/json", "{\"error\":\"invalid JSON\"}"); return } }
+  let access = prop(body, "access")
+  let trial_id = "new-" + station_sys::random_hex(4).unwrap_or(clock_now_ms(w).to_string())
+  let trial_home = self.data + "/homes/" + trial_id
+  if !station_sys::mkdir_p(trial_home) {
+    release_profile_slot(self.box, self.ask, self.reserved)
+    self.ask.answer(500, "application/json", "{\"error\":\"cannot prepare profile home\"}")
+    return
+  }
+  let candidate = base_codec::json_obj([
+    ("id", base_codec::json_str(trial_id)),
+    ("name", base_codec::json_str(self.label)),
+    ("runtime", base_codec::json_str(self.runtime)),
+    ("home", base_codec::json_str("homes/" + trial_id)),
+    ("access", access),
+  ])
+  if self.kind != "env" {
+    let chk = check_profile_full(w, self.stop, self.data, candidate, true)
+    let st = field(chk, "state")
+    let refused = if self.kind == "api-provider" { st == "failed" } else { st != "ok" }
+    if refused {
+      // P2-3: Always clean up temporary homes/new-* directory on probe failure.
+      let _ = (station_jobs::sys_fs().remove_dir_all)(trial_home)
+      let detail = { let d = field(chk, "detail"); if d != "" { d } else { "credential check failed" } }
+      release_profile_slot(self.box, self.ask, self.reserved)
+      self.ask.answer(400, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(detail))])))
+      return
+    }
+  }
+  let slug = slugify_profile_id(self.label, 40)
+  let base_id = if slug == "" { self.runtime } else { slug }
+  let mut assigned_id = ""
+  let mut moved_home = ""
+  // P1-3 & P1-5: Reserve unique ID (avoiding config + disk homes/), rename trial -> final without swallowing errors, rollback on config failure.
+  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    let list : Array[base_codec::Json] = []
+    match base_codec::json_get(base_codec::json_obj(fs), "profiles") { Some(Arr(ps)) => { for p in ps { list.push(p) } }; _ => () }
+    let id = unique_id_in_profiles(self.data, list, base_id)
+    let home = "homes/" + id
+    let final_home = self.data + "/" + home
+    if !station_sys::rename(trial_home, final_home) {
+      let _ = (station_jobs::sys_fs().remove_dir_all)(trial_home)
+      return Err("cannot place profile directory " + home)
+    }
+    moved_home = final_home
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(id)),
+      ("name", base_codec::json_str(self.label)),
+      ("home", base_codec::json_str(home)),
+      ("access", access),
+    ]
+    if self.runtime != "" { fields.push(("runtime", base_codec::json_str(self.runtime))) }
+    for k in ["models", "enabled", "priority", "workspaces", "withheld", "disabledModels", "maxConcurrentSessions"] {
+      match base_codec::json_get(body, k) { Some(v) if !(v is Null) => fields.push((k, v)); _ => () }
+    }
+    list.push(base_codec::json_obj(fields))
+    base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(list))
+    assigned_id = id
+    Ok(true)
+  }) {
+    Ok(_) => {
+      // P0: Answer via sessions actor with workspace-filtered, secret-scrubbed overview & publish!
+      if !self.box.send(Request::ProfileCreated(assigned_id, self.ask, self.reserved)) {
+        self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+      } else {
+        wake()
+      }
+    }
+    Err(e) => {
+      if moved_home != "" {
+        let _ = (station_jobs::sys_fs().remove_dir_all)(moved_home)
+      } else {
+        let _ = (station_jobs::sys_fs().remove_dir_all)(trial_home)
+      }
+      release_profile_slot(self.box, self.ask, self.reserved)
+      self.ask.answer(500, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    }
+  }
+}
+
+// P1-1 R6: Existing `homes/machine-codex/auth.json` may only be reused if it is a live symlink resolving to the exact probed `codex_src`.
+fn codex_auth_matches_source(dst : String, codex_src : String) -> Bool {
+  if station_sys::readlink(dst).is_none() { return false }
+  match (station_sys::realpath_err(dst), station_sys::realpath_err(codex_src)) {
+    (Ok(rp_dst), Ok(rp_src)) => rp_dst != "" && rp_dst == rp_src
+    _ => false
+  }
+}
+
+// P1-3, P1-4, P1-5, P1-1/P2 R6: Verify machine login, atomically check duplicate + verify/link Codex auth.json + persist manager fields inside update_config lock.
+fn finish_adopt_machine_profile_id(w : World, data : String, runtime : String, list_json : String, body_raw : String = "{}") -> Result[String, (Int, String)] {
+  let id = "machine-" + runtime
+  let list : Array[base_codec::Json] = match base_codec::json_parse(list_json) { Ok(Arr(items)) => items; _ => [] }
+  let mut found : Option[base_codec::Json] = None
+  for item in list {
+    if field(item, "runtime") == runtime { found = Some(item); break }
+  }
+  let login = match found { Some(l) => l; None => return Err((400, "not signed in")) }
+  if !(base_codec::json_get(login, "loggedIn") is Some(Bool(true))) { return Err((400, "not signed in")) }
+  if !(base_codec::json_get(login, "usable") is Some(Bool(true))) { return Err((400, "machine login is in keychain")) }
+  let name = match base_codec::json_get(login, "email") {
+    Some(Str(e)) if e != "" => e
+    _ => if runtime == "claude" { "Claude Code" } else { "Codex" }
+  }
+  let body = match base_codec::json_parse(body_raw) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
+  let mut conflict = false
+  let mut placed_home = ""
+  let mut created_link = ""
+  // P1-1 & P2 R6: Exclusive staging via `mkdir_exclusive`, strict existing `auth.json` target check (409 on mismatch), in-lock rollback on write failure.
+  match host_upkeep::update_config(
+    w,
+    data,
+    fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+      let existing_list : Array[base_codec::Json] = []
+      match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+        Some(Arr(ps)) => {
+          for p in ps {
+            if field(p, "id") == id { conflict = true; return Err("machine login already used") }
+            existing_list.push(p)
+          }
+        }
+        _ => ()
+      }
+      let homes_dir = data + "/homes"
+      let _ = station_sys::mkdir_p(homes_dir)
+      let home = homes_dir + "/" + id
+      let existed = station_sys::read_dir(home).is_some()
+      let codex_src = if runtime == "codex" {
+        let user_home = env_get(w, "HOME").unwrap_or(".")
+        let codex_home = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => user_home + "/.codex" }
+        codex_home + "/auth.json"
+      } else {
+        ""
+      }
+      if !existed {
+        let stage = homes_dir + "/.stage-" + id + "-" + station_sys::random_hex(6).unwrap_or("s")
+        if !station_sys::mkdir_exclusive(stage) { return Err("cannot prepare machine profile home") }
+        if runtime == "codex" && !station_sys::symlink(codex_src, stage + "/auth.json") {
+          let _ = (station_jobs::sys_fs().remove_dir_all)(stage)
+          return Err("cannot link Codex auth.json")
+        }
+        if !station_sys::rename(stage, home) {
+          let _ = (station_jobs::sys_fs().remove_dir_all)(stage)
+          return Err("cannot place machine profile home")
+        }
+        placed_home = home
+      } else if runtime == "codex" {
+        let dst = home + "/auth.json"
+        let has_dst = station_sys::readlink(dst).is_some() || !(station_sys::read_file_strict(dst) is Err(station_sys::StrictReadErr::NotFound))
+        if has_dst {
+          if !codex_auth_matches_source(dst, codex_src) {
+            conflict = true
+            return Err("existing machine-codex auth.json points elsewhere")
+          }
+        } else {
+          if !station_sys::symlink(codex_src, dst) {
+            return Err("cannot link Codex auth.json")
+          }
+          created_link = dst
+        }
+      }
+      let made_fields : Array[(String, base_codec::Json)] = [
+        ("id", base_codec::json_str(id)),
+        ("name", base_codec::json_str(name)),
+        ("runtime", base_codec::json_str(runtime)),
+        ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+        ("home", base_codec::json_str("homes/" + id)),
+        ("env", base_codec::json_obj([])),
+        ("machine", base_codec::json_bool(true)),
+      ]
+      append_profile_manager_fields(made_fields, body)
+      existing_list.push(base_codec::json_obj(made_fields))
+      base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(existing_list))
+      Ok(true)
+    },
+    on_fail=Some(fn() {
+      if placed_home != "" {
+        let _ = (station_jobs::sys_fs().remove_dir_all)(placed_home)
+      } else if created_link != "" {
+        let _ = station_sys::unlink(created_link)
+      }
+    }),
+  ) {
+    Ok(_) => Ok(id)
+    Err(e) => Err((if conflict { 409 } else { 500 }, e))
+  }
+}
+
+// P1-4 & P2 R5: Persist validated manager fields on machine profile (excluding `enabled`, matching PUT machine rule).
+fn append_profile_manager_fields(fields : Array[(String, base_codec::Json)], body : base_codec::Json) -> Unit {
+  for k in ["priority", "workspaces", "withheld", "disabledModels", "maxConcurrentSessions"] {
+    match base_codec::json_get(body, k) { Some(v) if !(v is Null) => fields.push((k, v)); _ => () }
+  }
+}
+
+struct MemberMachineProfileJob {
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  data : String
+  runtime : String
+  body_raw : String
+  machine : host_upkeep::MachineLogins
+  ask : host_mesh::MemberAsk
+  reserved : Bool
+}
+
+fn MemberMachineProfileJob::run(self : MemberMachineProfileJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    release_profile_slot(self.box, self.ask, self.reserved)
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let list_json = base_codec::json_stringify(base_codec::json_arr(self.machine.refresh_now(w)))
+  match finish_adopt_machine_profile_id(w, self.data, self.runtime, list_json, body_raw=self.body_raw) {
+    Ok(id) => {
+      // P0: Answer via sessions actor with workspace-filtered, secret-scrubbed overview & publish!
+      if !self.box.send(Request::ProfileCreated(id, self.ask, self.reserved)) {
+        self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+      } else {
+        wake()
+      }
+    }
+    Err((st, msg)) => {
+      release_profile_slot(self.box, self.ask, self.reserved)
+      self.ask.answer(st, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])))
+    }
+  }
+}

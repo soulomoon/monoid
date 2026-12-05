@@ -6,9 +6,6 @@ source = "src"
 
 preferred_target = "native"
 
-// As mbui's own line: a warning is an error or off, never left a warning (libs/ui/AGENTS.md, Before a PR).
+// A warning is an error or off, never left a warning (libs/base/AGENTS.md).
 warnings = "@a-33-79-29"
 
-import {
-  "ui@0.1.0",
-}

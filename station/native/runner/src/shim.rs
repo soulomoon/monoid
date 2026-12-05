@@ -23,7 +23,7 @@ pub enum Runs<'a> {
 }
 
 /// The lines around what an npm or pnpm shim runs (cmd-shim's), case aside, an `@` before them aside.
-const FRAME: [&str; 7] = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", ":start", "setlocal", "call :find_dp0"];
+const FRAME: [&str; 8] = ["echo off", "goto start", ":find_dp0", "set dp0=%~dp0", ":start", "setlocal", "endlocal", "call :find_dp0"];
 
 /// What `text`, a shim's, runs with the arguments it is given (`%*`, last); None for a shim of any other kind, which
 /// cmd has to run.
@@ -41,12 +41,15 @@ pub fn read(text: &str) -> Option<Runs<'_>> {
         .map(|l| l.strip_prefix('@').unwrap_or(l))
         .filter(|l| {
             let l = l.to_ascii_lowercase();
-            !FRAME.contains(&l.as_str()) && !l.starts_with("exit /b")
+            let is_rem = l == "rem" || l.strip_prefix("rem").is_some_and(|r| r.starts_with(char::is_whitespace));
+            !FRAME.contains(&l.as_str()) && !l.starts_with("exit /b") && !l.starts_with("::") && !is_rem
         })
         .collect();
     let [line] = lines.as_slice() else { return None };
     match last_quoted(line)? {
-        ("", program) => Some(Runs::Program(named(program))),
+        (before, program) if before.trim().is_empty() || before.trim().eq_ignore_ascii_case("call") => {
+            Some(Runs::Program(named(program)))
+        }
         _ => None,
     }
 }
@@ -139,6 +142,10 @@ mod tests {
     fn one_that_hands_on_runs_what_it_names() {
         let vite = "@echo off\r\n\"C:\\Users\\a\\.vite-plus\\npm\\said.cmd\" %*\r\nexit /b %ERRORLEVEL%\r\n";
         assert_eq!(read(vite), Some(Runs::Program(Named::At(r"C:\Users\a\.vite-plus\npm\said.cmd"))));
+        let wrapped = "@echo off\r\nsetlocal\r\nREM wrapper comment\r\nrem\r\n:: another comment\r\nCALL \"C:\\tools\\claude.exe\" %*\r\nendlocal\r\nexit /b %ERRORLEVEL%\r\n";
+        assert_eq!(read(wrapped), Some(Runs::Program(Named::At(r"C:\tools\claude.exe"))));
+        let relative_call = "@echo off\r\n@call \"%~dp0\\claude.exe\" %*\r\n";
+        assert_eq!(read(relative_call), Some(Runs::Program(Named::Beside("claude.exe"))));
     }
 
     #[test]
@@ -146,6 +153,9 @@ mod tests {
         assert_eq!(read("@echo said %*\r\n"), None);
         assert_eq!(read("@echo off\r\nset X=1\r\n\"%~dp0\\said.exe\" %*\r\n"), None);
         assert_eq!(read("@\"%~dp0\\said.exe\" --flag %*\r\n"), None);
+        assert_eq!(read("@echo off\r\ncall \"%~dp0\\said.exe\" --flag %*\r\n"), None);
+        assert_eq!(read("@echo off\r\nremtool \"C:\\a\\b.exe\" %*\r\n"), None);
+        assert_eq!(read("@echo off\r\nset X=1\r\ncall \"C:\\tools\\claude.exe\" %*\r\n"), None);
         // What the station writes for a script: Git's sh, through a variable.
         assert_eq!(read("@\"%USERPROFILE%\\Git\\bin\\sh.exe\" \"%~dp0said\" %*\r\n"), None);
         assert_eq!(read("@\"%USERPROFILE%\\bin\\said.exe\" %*\r\n"), None);

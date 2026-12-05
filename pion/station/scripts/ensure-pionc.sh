@@ -9,6 +9,7 @@
 #                      come from the exact same SHA256SUMS-verified pinned TOOLCHAIN_DIR).
 #   PION_QBE           Override path to qbe binary (forces PION_BUILD_SHA=override(qbe=...) if
 #                      different from the verified TOOLCHAIN_DIR/bin/qbe).
+#   PION_TOOLCHAIN_FILE Override the file containing the pinned compiler revision.
 #   PION_TOOLCHAIN_DIR Override install/cache directory (default: $XDG_CACHE_HOME/pion-station-toolchain/<sha>).
 #   PION_RT_DIR        Override runtime source/header directory (forces PION_BUILD_SHA=override(rt=...) if
 #                      different from the verified TOOLCHAIN_DIR/share/pion/runtime).
@@ -39,7 +40,7 @@ done
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 STATION_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
-TOOLCHAIN_FILE="$STATION_DIR/TOOLCHAIN"
+TOOLCHAIN_FILE="${PION_TOOLCHAIN_FILE:-$STATION_DIR/TOOLCHAIN}"
 PINNED_SHA="$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' "$TOOLCHAIN_FILE" | tr -d '[:space:]')"
 if [ "${#PINNED_SHA}" -ne 40 ]; then
   echo "ensure-pionc.sh: invalid commit SHA in $TOOLCHAIN_FILE: '$PINNED_SHA'" >&2

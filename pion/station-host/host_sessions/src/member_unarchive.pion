@@ -1,0 +1,135 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+
+// Chats shown again and archived on a member's pages (api/routes/hub.ts `DELETE /sessions/:key/archive`, `POST|DELETE
+// /threads/:id/archive`; sessions/lifecycle.ts `archiveBy`, `archiveChat`): the store written on the sessions actor at
+// once, the files put away brought back on a thread of their own while the session's room is held (host_upkeep
+// `restore_session`), as hub.ts `trackRestore` restores them in the background. A turn of a session whose room is still
+// cold waits for its files (hub.ts `restoreArchive` before a process opens: `files_wait`).
+
+// Each session's restore by key: "" while one runs, else why the last one failed (said by the next turn, once).
+let RESTORES : Mutex[Map[String,String]] = Mutex::new(Map::new())
+
+// A restore of `key`'s files begun unless one runs: on a thread of the sessions actor's scope, once it holds the
+// session's room (whoever holds it now, a maintenance pass packing it, a command in it, let go first), told back to
+// the actor by `Release`, which hands the session what waited for it.
+fn begin_restore(w : World, s : Scope, owner : TurnOwner, key : String) -> Unit {
+  let held = RESTORES.lock()
+  if held.get(key) == Some("") { RESTORES.unlock(); return }
+  held.set(key,"")
+  RESTORES.unlock()
+  let rooms = owner.rooms
+  let data = owner.data
+  let stop = owner.stop
+  let box = owner.box
+  spawn(s,fn() -> Unit {
+    let mut leased = rooms.start(key,true)
+    while !leased && !host_runtime::cancelled(stop) {
+      // timer: a room held by another (maintenance, a command) has no wake of its own for this thread
+      let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+      match opened { Ok(r) => { let _ = r.wait(w,100); r.close(w) }; Err(_) => break }
+      leased = rooms.start(key,true)
+    }
+    let result = if leased { host_upkeep::restore_session(w,stop,data,key) } else { Err("station stopping") }
+    let left = RESTORES.lock()
+    match result {
+      Ok(_) => { let _ = left.remove(key) }
+      Err(e) => {
+        io_eprintln(w,"an archived session's files not restored: " + key + ": " + e)
+        left.set(key,"restoring the archived workspace: " + e)
+      }
+    }
+    RESTORES.unlock()
+    if leased { if box.send(Request::Release(key)) { wake() } else { rooms.end(key) } }
+  })
+}
+
+// Whether a turn of session `row` waits for its files (hub.ts `archiveIsCold`, `restoreArchive`): None, it goes on;
+// Some(""), it waits for the restore begun or running, handed its input again as that ends; Some(why), the restore
+// failed and the turn fails with why (once: the next input tries again).
+fn files_wait(w : World, s : Scope, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Option[String] {
+  if !(sql_db::row_val(row,"archived_at") is Null) { return None }
+  let room = match host_upkeep::session_room(owner.data,text_column(row,"workspace")) { Some(r) => r; None => return None }
+  if !host_upkeep::room_cold(room) { return None }
+  let key = text_column(row,"key")
+  let held = RESTORES.lock()
+  let state = held.get(key)
+  match state { Some(e) if e != "" => { let _ = held.remove(key) }; _ => () }
+  RESTORES.unlock()
+  match state {
+    Some("") => Some("")
+    Some(e) => Some(e)
+    None => { begin_restore(w,s,owner,key); Some("") }
+  }
+}
+
+fn thread_ids_json(ids : Array[Int64]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for id in ids { out.push(base_codec::json_obj([("type",base_codec::json_str("thread")),("id",sql_db::int64_to_json(id))])) }
+  out
+}
+
+// A session shown again by hand (lifecycle.ts `archiveBy(key, false)`): the store at once, its conversation's chats told
+// changed to the streams, each member's files brought back (a failure before said again, cleared: asked anew).
+fn show_again(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, key : String) -> Result[Unit,String] {
+  let shown = match host_upkeep::show_session(db,key,clock_now_ms(w)) { Ok(v) => v; Err(e) => return Err(e.message) }
+  for k in shown.sessions { told_session(owner,k) }
+  for k in shown.leaders { told_session(owner,k) }
+  events.changed(thread_ids_json(shown.threads))
+  for m in host_upkeep::conversation_members(db,key) {
+    let held = RESTORES.lock()
+    match held.get(m) { Some(e) if e != "" => { let _ = held.remove(m) }; _ => () }
+    RESTORES.unlock()
+    begin_restore(w,s,owner,m)
+  }
+  Ok(())
+}
+
+// `DELETE /sessions/:key/archive`: answered with the session's summary (hub.ts `read(r, "summary")`).
+fn member_show_session(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, lang : String, key : String) -> host_http::Reply {
+  match db.first("SELECT 1 AS x FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(_)) => ()
+    Ok(None) => return said(404,"unknown session " + key)
+    Err(e) => return said(500,e.message)
+  }
+  match show_again(w,s,db,owner,events,key) { Err(e) => return said(500,e); Ok(_) => () }
+  answer_read(w,db,owner.data,owner.names,lang,"summary",[("key",base_codec::json_str(key)),("lang",base_codec::json_str(lang))])
+}
+
+// `POST|DELETE /threads/:id/archive` (lifecycle.ts `archiveChat`): a session's own chat goes with its session; a chat of
+// its own goes alone, its sessions staying as they are, but one shown again with none of them shown brings them back
+// first (lists show a chat through a session that is shown). Answered with the chat as `GET /threads/:id` has it.
+fn member_archive_thread(w : World, s : Scope, db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner, events : MemberEvents, viewer : host_mesh::Viewer, lang : String, raw : String, archived : Bool) -> host_http::Reply {
+  let id = match thread_number(raw) { Some(n) => n; None => return said(404,"unknown thread " + raw) }
+  let row = match db.first("SELECT surface, home FROM threads WHERE id=?1",[sql_db::int64_to_json(id)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return said(404,"unknown thread " + raw)
+    Err(e) => return said(500,e.message)
+  }
+  if text_column(row,"surface") != "chat" { return said(400,"no still.fail chat " + id.to_string()) }
+  let home = text_column(row,"home")
+  let now = clock_now_ms(w)
+  let done = if home != "" {
+    if archived {
+      match archive_chat(w,db,jobs,owner,None,home) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+    } else { show_again(w,s,db,owner,events,home) }
+  } else if archived {
+    match db.run("UPDATE threads SET hidden_at = ?1, hidden_by = 'manual' WHERE id = ?2",[sql_db::int64_to_json(now),sql_db::int64_to_json(id)]) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  } else {
+    fn() -> Result[Unit,String] {
+      let members = match db.all("SELECT ts.session, s.archived_at FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?1",[sql_db::int64_to_json(id)]) { Ok(rs) => rs; Err(e) => return Err(e.message) }
+      let mut none_shown = members.length() > 0
+      for m in members { if sql_db::row_val(m,"archived_at") is Null { none_shown = false } }
+      if none_shown { for m in members { show_again(w,s,db,owner,events,text_column(m,"session"))? } }
+      match db.run("UPDATE threads SET hidden_at = NULL, hidden_by = NULL, shown_at = ?1 WHERE id = ?2",[sql_db::int64_to_json(now),sql_db::int64_to_json(id)]) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+    }()
+  }
+  match done { Err(e) => return said(400,e); Ok(_) => () }
+  events.changed(thread_ids_json([id]))
+  answer_read(w,db,owner.data,owner.names,lang,"thread",[("id",base_codec::json_str(id.to_string())),("viewer",viewer_json(viewer)),("lang",base_codec::json_str(lang))])
+}

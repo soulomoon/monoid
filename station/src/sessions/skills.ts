@@ -10,6 +10,7 @@ import { cursorHome } from "../agents/cursor.ts";
 import { devinHome } from "../agents/devin.ts";
 import { grokHome } from "../agents/grok.ts";
 import { hermesHome } from "../agents/hermes.ts";
+import { kiroHome } from "../agents/kiro.ts";
 import { isMachine } from "../agents/profiles.ts";
 import { runtimeKind, type Profile, type RuntimeKind } from "../agents/runtime.ts";
 import { BUILTIN_SKILLS, FEEDBACK_SKILL, MOVE_SKILL, SKILL_HOMES, agentHomePaths, siteSkills, workspaceAgentHomePath } from "./agent-home.ts";
@@ -341,6 +342,9 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
       } else if (runtime === "devin") {
         await scanSkillDir(c, join(cwd, ".devin", "skills"), "session", { skipInside: skipShared });
         await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+      } else if (runtime === "kiro") {
+        await scanSkillDir(c, join(cwd, ".kiro", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
       } else {
         await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
       }
@@ -402,6 +406,8 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
     await scanSkillDir(c, join(devinHome(profileHome), "skills"), "agent", { skipInside: skipShared });
   } else if (runtime === "hermes" && profileHome !== null) {
     await scanSkillDir(c, join(hermesHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+  } else if (runtime === "kiro" && profileHome !== null) {
+    await scanSkillDir(c, join(kiroHome(profileHome), "skills"), "agent", { skipInside: skipShared });
   } else if (runtime === "dsh" && profileHome !== null) {
     await scanSkillDir(c, join(profileHome, "agents", "skills"), "agent", { skipInside: skipShared });
   }

@@ -1,0 +1,451 @@
+// A chat asked for here (`chat.create`), a message sent again or taken back (`chat.retry`, `chat.discard`) and a
+// card answered in words (`decision.reply`), 1:1 with `client/core-ts/src/core/calls.ts` (their params) and
+// `client/core-ts/src/views/calls.ts` (`chatCreate`, `chatRetry`, `chatRetryIn`, `chatDiscard`, `chatDiscardIn`,
+// `decisionReply`).
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "sql"
+import "views"
+
+fn invalid_params(message : String) -> protocol::CoreError {
+  protocol::CoreError::{ code: "invalid_params", message }
+}
+
+/// Canonicalize a station target on write calls:
+/// - Explicit empty, ambiguous bare station (`is_ambiguous_bare_station`), unbound bare station, or malformed
+///   address immediately fails closed (`Err(self.gate_err())`), NEVER falling back to `self.station`.
+fn ClientCore::canonical_write_station(
+  self : ClientCore,
+  raw_station : String,
+) -> Result[String, protocol::CoreError] {
+  if raw_station.length() == 0 || self.membership.is_ambiguous_bare_station(raw_station) {
+    return Err(self.gate_err())
+  }
+  if raw_station == self.station {
+    return Ok(raw_station)
+  }
+  if raw_station.contains("/") {
+    return match resolve_station_for_workspace("", raw_station) {
+      Ok(s) => Ok(s)
+      Err(_) => Err(self.gate_err())
+    }
+  }
+  let fb_ws = if self.workspace.length() > 0 && self.membership.station_ws.get(self.workspace + "/" + raw_station).is_some() {
+    self.workspace
+  } else {
+    ""
+  }
+  let canon = self.membership.canonicalize(raw_station, fallback_ws=fb_ws)
+  if canon.length() == 0 || !canon.contains("/") {
+    return Err(self.gate_err())
+  }
+  Ok(canon)
+}
+
+/// What a write to `station` is refused for (`views/calls.ts` `ready`, `core.ts` `protectedWrite`): its access gone,
+/// or its workspace's permissions being confirmed again.
+fn ClientCore::write_refused(self : ClientCore, station : String) -> Option[protocol::CoreError] {
+  if !self.can_read_station(station) {
+    return Some(self.gate_err())
+  }
+  let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
+  if ws.length() > 0 && self.membership.has_pending_auth_confirm(ws) {
+    return Some(ClientCore::pending_confirm_err())
+  }
+  None
+}
+
+/// A key for a chat asked for here (`views/local.ts` `pendingKeyMade`: `new:` + `ids.ts` `localId("chat")`, 9 random
+/// bytes in hex), never one already used (a drawn key taken has its last two bytes counted on).
+fn ClientCore::pending_key_made(self : ClientCore) -> String {
+  let drawn = base_codec::hex_encode(self.db.shell.random(9))
+  let mut key = PENDING_PREFIX + "chat-" + drawn
+  let mut n = 0
+  while self.local_outbox.pending_of(key).is_some() {
+    n += 1
+    let hex = "0123456789abcdef"
+    let sb = StringBuilder::new()
+    let mut shift = 12
+    while shift >= 0 {
+      let d = n / (1 << shift) % 16
+      sb.write_string(hex.slice(d, d + 1))
+      shift -= 4
+    }
+    let tail = sb.to_string()
+    key = PENDING_PREFIX + "chat-" + drawn.slice(0, 14) + tail
+  }
+  key
+}
+
+/// A message's key (`outgoing`'s `idem`: 16 random bytes in hex), its tail counted on where the draw is in use already
+/// here (as `pending_key_made` does for a chat's).
+fn ClientCore::message_key_made(self : ClientCore) -> String {
+  let drawn = base_codec::hex_encode(self.db.shell.random(16))
+  let mut key = drawn
+  let mut n = 0
+  while self.local_outbox.message_key_used(key) {
+    n += 1
+    let hex = "0123456789abcdef"
+    let sb = StringBuilder::new()
+    let mut shift = 12
+    while shift >= 0 {
+      let d = n / (1 << shift) % 16
+      sb.write_string(hex.slice(d, d + 1))
+      shift -= 4
+    }
+    key = drawn.slice(0, 28) + sb.to_string()
+  }
+  key
+}
+
+/// `chat.create` (`core/calls.ts`: `station`, `runtime`, optional `model`, `effort`, `profile`, `profiles`): a chat
+/// asked for of its station, shown at once from what is known here; answers `{ key }`, its `new:` key.
+fn ClientCore::call_chat_create(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let raw_station = match proto_str(params, "station") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "station")))
+  }
+  let runtime = match proto_str(params, "runtime") {
+    Some(r) => r
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "runtime")))
+  }
+  let station = match self.canonical_write_station(raw_station) {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match self.write_refused(station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let ask : Array[(String, base_codec::Json)] = [("runtime", base_codec::json_str(runtime))]
+  let keys = ["model", "effort", "profile"]
+  for i in 0..<keys.length() {
+    match proto_str(params, keys[i]) {
+      Some(v) => if v.length() > 0 { ask.push((keys[i], base_codec::json_str(v))) }
+      None => ()
+    }
+  }
+  match base_codec::json_get(params, "profiles") {
+    Some(base_codec::Json::Arr(xs)) => {
+      let ids : Array[base_codec::Json] = []
+      let seen : Map[String, Bool] = Map::new()
+      for i in 0..<xs.length() {
+        match xs[i] {
+          base_codec::Json::Str(s) => if s.length() > 0 && seen.get(s).is_none() {
+            seen.set(s, true)
+            ids.push(base_codec::json_str(s))
+          }
+          _ => ()
+        }
+      }
+      if ids.length() > 0 {
+        ask.push(("profiles", base_codec::json_arr(ids)))
+      }
+    }
+    _ => ()
+  }
+  let key = self.pending_key_made()
+  match self.local_outbox.ask_new_chat(self.rt, key, base_codec::json_obj(ask), self.rt.now(), station) {
+    Ok(_) => Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("key", base_codec::json_str(key))]), None))
+    Err(e) => Some(protocol::CoreEvent::Err(id, invalid_params(e)))
+  }
+}
+
+/// `chat.send` by session (`core/calls.ts` `chatSendTo`: `station`, `session`, `text`, `attachments`, `quotes`,
+/// `client`), as `views/calls.ts` `chatSendTo`: to a chat asked for here and made, its thread's outbox; one not made
+/// yet, kept with it (`pendingQueue`) and sent, in order, once its station makes it, the chat asked for again where its
+/// asking had failed; a listed chat, its thread's outbox. Answers `{ id }` (and the thread's send's fields).
+fn ClientCore::call_chat_send_to(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let raw_station = match proto_str(params, "station") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "station")))
+  }
+  let session = match proto_str(params, "session") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "session")))
+  }
+  let station = match self.canonical_write_station(raw_station) {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match self.write_refused(station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let text = match proto_str(params, "text") {
+    Some(t) => t
+    None => ""
+  }
+  let author = if self.viewer_marks.me.length() > 0 { self.viewer_marks.me } else { "me" }
+  // (its key drawn here, `outgoing`'s `idem`: what the station knows the message by)
+  let idem = self.message_key_made()
+  let attachments = match base_codec::json_get(params, "attachments") {
+    Some(v) => v
+    None => base_codec::json_arr([])
+  }
+  let quotes = match base_codec::json_get(params, "quotes") {
+    Some(v) => v
+    None => base_codec::json_arr([])
+  }
+  let client = base_codec::json_get(params, "client")
+  let uploads = match views::uploads_param(params) {
+    Ok(u) => self.uploads_now(u)
+    Err(e) => return Some(protocol::CoreEvent::Err(id, invalid_params(e)))
+  }
+  let no_chat = Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.call.no_chat"))))
+  let thread = match self.local_outbox.pending_thread(station, session) {
+    Some(Some(th)) => th
+    Some(None) => {
+      let fields : Array[(String, base_codec::Json)] = [
+        ("text", base_codec::json_str(text)),
+        ("attachments", attachments),
+        ("quotes", quotes),
+        ("queued", base_codec::json_bool(true)),
+        ("idem", base_codec::json_str(idem)),
+        ("clientKey", base_codec::json_str(idem)),
+        ("author", base_codec::json_str(author)),
+      ]
+      match client {
+        Some(c) => fields.push(("client", c))
+        None => ()
+      }
+      // (to a chat asked for here as an Antigravity one its words go as a file, `#asFile`)
+      let as_file = with_uploads(self.agy_as_file(text, None, self.agy_target(station, None, Some(session))), uploads)
+      for i in 0..<as_file.length() {
+        fields.push(as_file[i])
+      }
+      // (a chat whose asking failed asked for again with it, in the one write that keeps it)
+      match self.local_outbox.pending_queue(session, base_codec::json_obj(fields), self.rt.now(), again=Some(self.rt)) {
+        Ok(Some(qid)) => return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("id", base_codec::json_str(qid))]), None))
+        Ok(None) => return no_chat
+        Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+      }
+    }
+    None => {
+      if session.starts_with(PENDING_PREFIX) {
+        return no_chat
+      }
+      match self.lookup_thread_for_session(station, session) {
+        Some(th) => th
+        None => return no_chat
+      }
+    }
+  }
+  // (copied to the chat's threads ticked, `chat.cc`: `send`'s `message.cc`)
+  let cc = self.cc_of_send(station, thread)
+  let as_file = with_uploads(self.agy_as_file(text, cc, self.agy_target(station, Some(thread), Some(session))), uploads)
+  match self.local_outbox.send_message(
+    self.rt,
+    thread,
+    idem,
+    author,
+    text,
+    self.rt.now(),
+    station=Some(station),
+    attachments=Some(attachments),
+    quotes=Some(quotes),
+    client=client,
+    cc=cc,
+    extra=as_file,
+  ) {
+    sql::SqlResult::Ok(_) =>
+    Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      ("id", base_codec::json_str(idem)),
+      ("station", base_codec::json_str(station)),
+      ("thread", base_codec::json_int(thread)),
+      ("queued", base_codec::json_bool(true)),
+      ("clientKey", base_codec::json_str(idem)),
+      ("idem", base_codec::json_str(idem)),
+    ]), None))
+    sql::SqlResult::Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+}
+
+/// The outbox's refusal of a retry or a discard in the person's words (`core-misc.call.*`).
+fn outbox_refusal(lang : String, code : String) -> protocol::CoreError {
+  let key = match code {
+    "no_outbox" => "core-misc.call.no_outbox"
+    "refused_for_good" => "core-misc.call.refused_for_good"
+    "discard_sending" => "core-misc.call.discard_sending"
+    "discard_unsure" => "core-misc.call.discard_unsure"
+    _ => "core-misc.call.no_chat"
+  }
+  invalid_params(i18n::tr(lang, key))
+}
+
+/// `chat.retry` / `chat.discard` (`{ station, thread, id }`, or `{ station, session, id }` for a chat asked for here
+/// or not yet listed: `chatRetryIn`, `chatDiscardIn`).
+fn ClientCore::call_chat_outbox(self : ClientCore, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let raw_station = match proto_str(params, "station") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "station")))
+  }
+  let entry = match proto_str(params, "id") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "id")))
+  }
+  let station = match self.canonical_write_station(raw_station) {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match self.write_refused(station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let retry = call_name == "chat.retry"
+  let by_session = base_codec::json_get(params, "session").is_some() && base_codec::json_get(params, "thread").is_none()
+  let thread = if by_session {
+    let session = match proto_str(params, "session") {
+      Some(s) => s
+      None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "session")))
+    }
+    match self.local_outbox.pending_thread(station, session) {
+      Some(Some(th)) => th
+      Some(None) => {
+        // (a chat asked for here and not made: asked for again; what waited for it is this device's alone, dropped
+        // from it, the chat given up once nothing waits for it after it failed: `pendingDiscard`)
+        let kept = if retry {
+          match self.local_outbox.make_pending_again(self.rt, session) {
+            Ok(_) => None
+            Err(e) => Some(e)
+          }
+        } else {
+          match self.local_outbox.pending_discard(session, entry) {
+            Ok(_) => None
+            Err(e) => Some(e)
+          }
+        }
+        return match kept {
+          None => Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          Some(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+        }
+      }
+      None =>
+      if session.starts_with(PENDING_PREFIX) {
+        return Some(protocol::CoreEvent::Err(id, outbox_refusal(self.lang, "no_chat")))
+      } else {
+        match self.lookup_thread_for_session(station, session) {
+          Some(th) => th
+          None => return Some(protocol::CoreEvent::Err(id, outbox_refusal(self.lang, "no_chat")))
+        }
+      }
+    }
+  } else {
+    match proto_int(params, "thread") {
+      Some(th) => th
+      None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "thread")))
+    }
+  }
+  let res = if retry {
+    self.local_outbox.retry_message(self.rt, station, thread, entry)
+  } else {
+    self.local_outbox.discard_message(self.rt, station, thread, entry)
+  }
+  match res {
+    Ok(_) => Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    Err(code) =>
+    if code.starts_with(OUTBOX_STORAGE) {
+      // (what it changes could not be kept: said as it is, nothing changed)
+      Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: code.slice(OUTBOX_STORAGE.length(), code.length()) }))
+    } else {
+      Some(protocol::CoreEvent::Err(id, outbox_refusal(self.lang, code)))
+    }
+  }
+}
+
+/// `decision.reply` (`core/calls.ts`: `station`, `thread`, `seq`, `text`, `attachments`, `quotes`): the card the chat's
+/// row asks at `seq` answered in words (`decisions.ts` `reply`), quoting its message, sent as a message.
+fn ClientCore::call_decision_reply(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let raw_station = match proto_str(params, "station") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "station")))
+  }
+  let th = match proto_int(params, "thread") {
+    Some(t) => t
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "thread")))
+  }
+  let seq = match proto_int(params, "seq") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "seq")))
+  }
+  let raw_text = match proto_str(params, "text") {
+    Some(t) => t
+    None => return Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "text")))
+  }
+  let text = raw_text.trim()
+  let attachments = match base_codec::json_get(params, "attachments") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let quotes = match base_codec::json_get(params, "quotes") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let uploads = match views::uploads_param(params) {
+    Ok(u) => self.uploads_now(u)
+    Err(e) => return Some(protocol::CoreEvent::Err(id, invalid_params(e)))
+  }
+  if text.length() == 0 && attachments.length() == 0 && uploads.length() == 0 && quotes.length() == 0 {
+    return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.empty_reply"))))
+  }
+  let station = match self.canonical_write_station(raw_station) {
+    Ok(s) => s
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match self.write_refused(station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let asked = match self.row_asked_card(station, th, seq) {
+    Ok(Some(d)) => d
+    Ok(None) => return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.call.already_answered"))))
+    Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e }))
+  }
+  // (`decisions.ts` `reply`: a text or options card, words or something beside them, a message to quote)
+  let kind = match base_codec::json_get(asked, "card") {
+    Some(c) => match proto_str(c, "type") { Some(k) => k; None => "" }
+    None => ""
+  }
+  let reply_in_chat = invalid_params(i18n::tr(self.lang, "core-misc.call.reply_in_chat"))
+  if kind != "text" && kind != "options" {
+    return Some(protocol::CoreEvent::Err(id, reply_in_chat))
+  }
+  let quote = match card_quote(asked) {
+    Some(q) => q
+    None => return Some(protocol::CoreEvent::Err(id, reply_in_chat))
+  }
+  let all_quotes : Array[base_codec::Json] = [quote]
+  for i in 0..<quotes.length() {
+    all_quotes.push(quotes[i])
+  }
+  let ck = "reply-" + th.to_string() + "-" + seq.to_string() + "-" + base_codec::hex_encode(self.db.shell.random(6))
+  let author = if self.viewer_marks.me.length() > 0 { self.viewer_marks.me } else { "me" }
+  // (copied to the chat's threads ticked, `chat.cc`: `send`'s `message.cc`)
+  let cc = self.cc_of_send(station, th)
+  let as_file = with_uploads(self.agy_as_file(text, cc, self.agy_target(station, Some(th), None)), uploads)
+  match self.local_outbox.send_message(
+    self.rt,
+    th,
+    ck,
+    author,
+    text,
+    self.rt.now(),
+    station=Some(station),
+    attachments=Some(base_codec::json_arr(attachments)),
+    quotes=Some(base_codec::json_arr(all_quotes)),
+    cc=cc,
+    extra=as_file,
+  ) {
+    sql::SqlResult::Ok(_) =>
+    Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      ("station", base_codec::json_str(station)),
+      ("queued", base_codec::json_bool(true)),
+      ("thread", base_codec::json_int(th)),
+      ("seq", base_codec::json_int(seq)),
+      ("clientKey", base_codec::json_str(ck)),
+    ]), None))
+    sql::SqlResult::Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+}

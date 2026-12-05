@@ -353,7 +353,8 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
 fn start(args: &Args) -> Result<(Arc<Shared>, Listener), String> {
     sys::create_dir(&args.dir).map_err(|e| format!("cannot create {}: {e}", args.dir.display()))?;
     let base = |ext: &str| args.dir.join(format!("{}.{ext}", args.id));
-    let paths = Paths { sock: sys::socket_path(&args.dir, &args.id), json: base("json"), out: base("out"), err: base("err") };
+    let sock = sys::socket_path(&args.dir, &args.id)?;
+    let paths = Paths { sock, json: base("json"), out: base("out"), err: base("err") };
     if let Some(pid) = live_runner(&paths.json) {
         return Err(format!("{} is already kept by runner {pid}", args.id));
     }
@@ -906,5 +907,79 @@ mod tests {
         #[cfg(unix)]
         assert!(!paths.sock.exists(), "{} should be removed", paths.sock.display());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_long_dir_uses_short_private_socket_and_cleans_up() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::os::unix::net::UnixStream;
+
+        assert_eq!(
+            sys::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sys::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // Short dir keeps <dir>/<id>.sock directly.
+        let short_dir = PathBuf::from("/tmp/sf-short");
+        let direct = sys::socket_path(&short_dir, "claude-c-1234567890").unwrap();
+        assert_eq!(direct, short_dir.join("claude-c-1234567890.sock"));
+
+        // Long dir (>104 bytes) + 32-hex key falls back to /tmp/sf-r-<euid>/<24hex>.sock.
+        let base = std::env::temp_dir().join(format!("runner-long-sock-{}", std::process::id()));
+        let long_dir = base
+            .join("a_very_long_macos_var_folders_like_segment_0123456789abcdef")
+            .join("run")
+            .join("runners");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&long_dir).unwrap();
+        let id = "claude-chat_c-0123456789abcdef0123456789abcdef";
+        let raw_len = long_dir.join(format!("{id}.sock")).as_os_str().as_bytes().len();
+        assert!(raw_len > 104, "test setup must exceed macOS SUN_LEN (104), got {raw_len}");
+
+        let sock = sys::socket_path(&long_dir, id).unwrap();
+        assert!(sock.as_os_str().as_bytes().len() < 96, "short socket must stay well under SUN_LEN: {}", sock.display());
+        let parent = sock.parent().unwrap();
+        let meta = fs::symlink_metadata(parent).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+
+        // Deterministic across repeated calls for the same (dir, id).
+        assert_eq!(sock, sys::socket_path(&long_dir, id).unwrap());
+
+        // Real bind + connect + remove works end-to-end.
+        let _ = fs::remove_file(&sock);
+        let listener = Listener::bind(&sock).unwrap();
+        let _client = UnixStream::connect(&sock).unwrap();
+        drop(listener);
+        let paths = Paths {
+            sock: sock.clone(),
+            json: long_dir.join(format!("{id}.json")),
+            out: long_dir.join(format!("{id}.out")),
+            err: long_dir.join(format!("{id}.err")),
+        };
+        for p in [&paths.out, &paths.err, &paths.json] {
+            fs::write(p, b"x").unwrap();
+        }
+        paths.remove();
+        assert!(!sock.exists(), "short socket must be unlinked on Paths::remove");
+        assert!(!paths.json.exists());
+
+        // Symlink dir must be rejected by ensure_private_socket_dir (tested via helper path).
+        let sym_target = base.join("real");
+        let sym_link = base.join("link");
+        fs::create_dir_all(&sym_target).unwrap();
+        symlink(&sym_target, &sym_link).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        assert!(sys::check_private_socket_dir(&sym_link, euid).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

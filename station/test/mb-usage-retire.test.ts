@@ -1,4 +1,4 @@
-// The MoonBit builder of the usage retirement (station/mb, src/usagefill) frees the statistics of before the quarters
+// The reader's builder of the usage retirement (stillfail-pion) frees the statistics of before the quarters
 // as `dropUsageIndexStep` does and takes the calls from before the quarters in as `fillUsage15mStep` does: the same
 // answers and tables, step by step, with calls recorded meanwhile.
 import assert from "node:assert/strict";
@@ -6,13 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
 import { installCompactUsage } from "../src/store/usage-compact.ts";
 import { dropUsageIndexStep, fillUsage15mStep, stopUsageIndexes } from "./reference/backfill/usage-retire.ts";
 import type { UsageCall, UsageFor } from "../src/store/usage.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const HOUR = 3_600_000;
 const of: UsageFor = { turn: null, person: "p", thread: null, profile: "cc" };
 const call = (id: string, at: number, input: number): UsageCall => ({ id, at, model: "m", subagent: false, fast: false,
@@ -59,8 +59,8 @@ function same(ours: string[], theirs: string[], what: string) {
   assert.deepEqual({ ours: ours.filter((r) => !b.has(r)).slice(0, 5), theirs: theirs.filter((r) => !a.has(r)).slice(0, 5) }, { ours: [], theirs: [] }, what);
 }
 
-test("the MoonBit builder frees the old usage statistics and takes in the old calls as the TypeScript does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder frees the old usage statistics and takes in the old calls as the TypeScript does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "usage-retire", "--db", mb.path]);
   const ask = (message: object) => {

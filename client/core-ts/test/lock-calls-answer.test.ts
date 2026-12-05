@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { Effect } from "effect";
 import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, entryHash } from "../src/lock.ts";
+import { CLOUD_WRITE_MS } from "../src/lock-pending.ts";
 import { ASKED_MS, held, lockView, pendingHeld, read } from "../src/views/lock.ts";
 import { serveTrusted, tryOne } from "../src/views/pair.ts";
 import { call } from "./helpers.ts";
@@ -125,17 +126,15 @@ function answeredWithin(what: string, ms: number | null, answer: Record<string, 
   assert.ok(ms <= bound, `${what}: answered after ${ms} ms, more than ${bound}`);
 }
 
-/// What the call signed, no station taking it: pending here (`is` of it, after the head held), the chain held and the
-/// cloud's (`before` its length) without it.
-function pendingOn(what: string, r: Rig, inner: Rig["core"]["inner"], before: number, is: (e: Entry) => boolean) {
-  assert.equal(r.cloud.chains.get("ws")!.length, before, `${what}: the cloud is not sent what no station took`);
+/// What the call signed, committed via Cloud linear CAS even while the station is silent: on Cloud's chain and held
+/// immediately, with zero pending entries.
+function committedOn(what: string, r: Rig, inner: Rig["core"]["inner"], before: number, is: (e: Entry) => boolean) {
+  assert.equal(r.cloud.chains.get("ws")!.length, before + 1, `${what}: committed to cloud CAS`);
   const h = held(inner, "ws")!;
-  assert.equal(h.entries.length, before, `${what}: the chain held is without it`);
-  const waiting = pendingHeld(inner, "ws").filter((x) => x.state === "waiting");
-  assert.equal(waiting.length, 1, `${what}: one pending`);
-  const e = waiting[0]!.entry;
+  assert.equal(h.entries.length, before + 1, `${what}: held immediately after cloud CAS commit`);
+  assert.equal(pendingHeld(inner, "ws").length, 0, `${what}: zero pending`);
+  const e = h.entries.at(-1)!;
   assert.ok(is(e), `${what}: ${e.kind} ${JSON.stringify(e.body)}`);
-  assert.equal(e.prev, h.head!.hash, `${what}: after the head held`);
 }
 
 const CONDITIONS = [
@@ -164,9 +163,8 @@ for (const cond of CONDITIONS) {
       const { ms, answer } = await timedCall(r, c.call, c.params);
       t.diagnostic(`${c.call}, ${cond.name}: ${ms} ms`);
       answeredWithin(`${c.call}, ${cond.name}`, ms, answer, ASKED_MS + SLACK_MS);
-      if (c.entry !== null) pendingOn(`${c.call}, ${cond.name}`, r, inner, before, c.entry);
-      // (not in effect while pending: the page says it is on still, and shows it pending)
-      if (c.call === "lock.disable") assert.equal((lockView(inner, "ws") as { locked: boolean }).locked, true, "the lock's page says it is on still");
+      if (c.entry !== null) committedOn(`${c.call}, ${cond.name}`, r, inner, before, c.entry);
+      if (c.call === "lock.disable") assert.equal((lockView(inner, "ws") as { locked: boolean }).locked, false, "disabled immediately upon cloud CAS commit");
     });
   }
 
@@ -197,13 +195,11 @@ for (const cond of CONDITIONS) {
     t.diagnostic(`${what}: ${ms} ms`);
     answeredWithin(what, ms, out === undefined ? undefined : "ok" in out ? { ok: out.ok } : { error: String((out.err as Error)?.message ?? out.err) }, ASKED_MS + SLACK_MS);
     assert.deepEqual((out as { ok: { approved: { workspaces: string[] } } }).ok.approved.workspaces, ["ws"], what);
-    pendingOn(what, r, inner, before, (e) => e.kind === "device" && (e.body as { id?: string; sign_key?: string }).id === PHONE && (e.body as { sign_key?: string }).sign_key === sign_key);
+    committedOn(what, r, inner, before, (e) => e.kind === "device" && (e.body as { id?: string; sign_key?: string }).id === PHONE && (e.body as { sign_key?: string }).sign_key === sign_key);
   });
 }
 
-test("the cloud losing its answers, the lock's station silent: the removal is pending, not said to have failed, and nothing asks the cloud", async (t) => {
-  // The cloud was what took the entry once the stations' wait was over, and whether it kept one whose answer was lost
-  // (a gateway's 502) was read of it after that wait. It takes none now: the call answers pending whatever it does.
+test("the cloud losing its HTTP response after committing: GET /lock verifies commit and succeeds with zero pending", async (t) => {
   const { r, inner, st } = await setUp([{ id: PHONE, sub: "s2", kind: "app", label: "Pixel 8" }]);
   cloudAs(r, "all");
   st.say.silent = true;
@@ -211,25 +207,25 @@ test("the cloud losing its answers, the lock's station silent: the removal is pe
   const before = r.cloud.chains.get("ws")!.length;
   const { ms, answer } = await timedCall(r, "lock.removeDevice", { workspace: "ws", device: PHONE });
   t.diagnostic(`removeDevice, the cloud's answer lost: ${ms} ms`);
-  assert.equal(r.cloud.lose.posts, 1, "nothing was posted to the cloud");
+  assert.equal(r.cloud.lose.posts, 0, "lost response recovered via GET /lock verification");
   answeredWithin("removeDevice, the cloud's answer lost", ms, answer, ASKED_MS + SLACK_MS);
-  pendingOn("removeDevice, the cloud's answer lost", r, inner, before, (e) => e.kind === "device.remove" && (e.body as { id?: string }).id === PHONE);
+  committedOn("removeDevice, the cloud's answer lost", r, inner, before, (e) => e.kind === "device.remove" && (e.body as { id?: string }).id === PHONE);
 });
 
-test("stations that answer take the entry, the cloud down entirely not waited on: a device taken out at once", async (t) => {
+test("cloud down entirely: lock mutations fail closed with zero pending and never deliver uncoordinated entries to stations", async (t) => {
   const { r, inner, st } = await setUp([{ id: PHONE, sub: "s2", kind: "app", label: "Pixel 8" }]);
   cloudAs(r, "down");
   const { ms, answer } = await timedCall(r, "lock.removeDevice", { workspace: "ws", device: PHONE });
   t.diagnostic(`removeDevice, the cloud down: ${ms} ms`);
-  // (well within ASKED_MS: the station's answers, not the wait's end, are what it went on)
-  answeredWithin("removeDevice, the cloud down", ms, answer, ASKED_MS / 2);
-  assert.deepEqual([st.chain.length, st.chain.at(-1)!.kind, (st.chain.at(-1)!.body as { id: string }).id], [2, "device.remove", PHONE], "the station took it");
-  assert.equal(held(inner, "ws")?.head?.hash, entryHash(st.chain.at(-1)!));
+  assert.ok(ms !== null && ms <= CLOUD_WRITE_MS + 5_000, `failed closed within bounded time (${ms} ms)`);
+  assert.ok(answer !== undefined && "error" in answer, `must fail closed when cloud is down: ${JSON.stringify(answer)}`);
+  assert.equal(st.chain.length, 1, "station did not receive uncoordinated entry");
+  assert.equal(held(inner, "ws")?.head?.seq, 0, "local chain unchanged");
+  assert.equal(pendingHeld(inner, "ws").length, 0, "no offline pending created");
 });
 
-test("the call's wait begins at the stations, not with the call: the lock turned off after the person took 10 s over its prompt, the cloud down, the station takes it", async (t) => {
+test("lock.disable after a 10 s biometric prompt with cloud down fails closed without modifying station or queuing pending", async (t) => {
   const { r, inner, st } = await setUp([]);
-  // The person takes 10 s to answer the system's prompt (a fingerprint), on the core's clock.
   const ask = r.host.secureAsk!;
   r.host.secureAsk = (reason) => Effect.andThen(Effect.sleep(10_000), ask.call(r.host, reason));
   const asked = r.host.secureAsked.length;
@@ -237,10 +233,11 @@ test("the call's wait begins at the stations, not with the call: the lock turned
   const { ms, answer } = await timedCall(r, "lock.disable", { workspace: "ws" });
   t.diagnostic(`disable after a prompt of 10 s, the cloud down: ${ms} ms`);
   assert.equal(r.host.secureAsked.length, asked + 1, "the person was asked");
-  answeredWithin("disable after a prompt of 10 s, the cloud down", ms, answer, 10_000 + ASKED_MS / 2);
-  assert.ok(ms! >= 10_000, `answered after ${ms} ms, before the person did`);
-  assert.equal(st.chain.at(-1)!.kind, "disable", "the station took it");
-  assert.equal((lockView(inner, "ws") as { locked: boolean }).locked, false);
+  assert.ok(ms !== null && ms >= 10_000, `waited for biometric prompt (${ms} ms)`);
+  assert.ok(answer !== undefined && "error" in answer, `must fail closed when cloud is down: ${JSON.stringify(answer)}`);
+  assert.equal(st.chain.length, 1, "station did not receive uncoordinated disable");
+  assert.equal((lockView(inner, "ws") as { locked: boolean }).locked, true, "lock remains active");
+  assert.equal(pendingHeld(inner, "ws").length, 0, "no offline pending created");
 });
 
 test("lock.renew on an unmoved chain refuses an app device as invalid_params without signing an entry", async () => {
@@ -271,9 +268,9 @@ test("lock.disable does not race DELETE /lock against POST /lock, and retries wi
     return (origCall as (...a: unknown[]) => unknown)(addr, method, path, body, ...rest);
   }) as typeof inner.stations.requests.call;
 
-  // Intercept cloud /lock requests: count DELETEs, and enforce sequential seq check (409 lock_does_not_follow on gap).
+  // Intercept cloud /lock requests: count DELETEs, and enforce sequential seq check (409 lock_does_not_follow on gap with `{ entries }`).
   let deletes = 0;
-  const posts: { seqs: number[]; keep: boolean; status: number }[] = [];
+  const posts: { seqs: number[]; cas: boolean; status: number }[] = [];
   const origFetch = r.host.fetch.bind(r.host);
   r.host.fetch = (req) => {
     if (/\/v1\/workspaces\/ws\/lock$/.test(req.url)) {
@@ -282,27 +279,26 @@ test("lock.disable does not race DELETE /lock against POST /lock, and retries wi
         return Effect.succeed({ status: 200, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ ok: true })) });
       }
       if (req.method === "POST") {
-        const parsed = JSON.parse(new TextDecoder().decode(req.body!)) as { entries: Entry[]; keep?: boolean };
+        const parsed = JSON.parse(new TextDecoder().decode(req.body!)) as { entries: Entry[]; cas?: boolean };
         const kept = r.cloud.chains.get("ws") ?? [];
         const seqs = parsed.entries.map((e) => e.seq);
         const firstNew = parsed.entries.find((e) => e.seq >= kept.length);
         if (firstNew && firstNew.seq !== kept.length) {
-          posts.push({ seqs, keep: parsed.keep === true, status: 409 });
-          return Effect.succeed({ status: 409, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ error: "lock_does_not_follow" })) });
+          posts.push({ seqs, cas: parsed.cas === true, status: 409 });
+          return Effect.succeed({ status: 409, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ error: "lock_does_not_follow", entries: kept })) });
         }
         for (const e of parsed.entries) if (e.seq === (r.cloud.chains.get("ws") ?? []).length) r.cloud.chains.set("ws", [...(r.cloud.chains.get("ws") ?? []), e]);
-        posts.push({ seqs, keep: parsed.keep === true, status: 200 });
+        posts.push({ seqs, cas: parsed.cas === true, status: 200 });
         return Effect.succeed({ status: 200, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ ok: true })) });
       }
     }
     return origFetch(req);
   };
 
-  // Put seq 1 (device.remove) on the station without updating the cloud, so cloud stays at seq 0.
+  // Put seq 1 (device.remove) on the station and then drop seq 1 from cloud to simulate rolling-upgrade stale cloud.
   const rm = await timedCall(r, "lock.removeDevice", { workspace: "ws", device: PHONE });
   assert.equal(rm.answer?.error, undefined);
   await r.host.time.pass(200);
-  // Drop seq 1 from cloud to simulate an in-flight/missing earlier mirror from another device.
   r.cloud.chains.set("ws", r.cloud.chains.get("ws")!.slice(0, 1));
   posts.length = 0;
 
@@ -310,8 +306,8 @@ test("lock.disable does not race DELETE /lock against POST /lock, and retries wi
   assert.equal(answer?.error, undefined);
   await r.host.time.pass(500);
   assert.equal(deletes, 0, "disabling the lock must not fire DELETE /lock when the station clears its active lock");
-  assert.equal(posts.length, 2, `expected 409 then keep-chain retry, got ${JSON.stringify(posts)}`);
-  assert.deepEqual(posts[0], { seqs: [2], keep: false, status: 409 });
-  assert.deepEqual(posts[1], { seqs: [0, 1, 2], keep: true, status: 200 });
+  assert.equal(posts.length, 2, `expected 409 then rolling-upgrade CAS catch-up retry, got ${JSON.stringify(posts)}`);
+  assert.deepEqual(posts[0], { seqs: [2], cas: true, status: 409 });
+  assert.deepEqual(posts[1], { seqs: [1, 2], cas: true, status: 200 });
   assert.equal(r.cloud.chains.get("ws")!.at(-1)?.kind, "disable", "cloud received the disable entry");
 });

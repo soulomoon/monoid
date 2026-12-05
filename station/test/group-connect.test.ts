@@ -1,7 +1,7 @@
 // The group connect (src/group): the station as a member of an IM community of AFK-surf/group (`im/2`), against an
 // anchor of its protocol built of the mesh's own door and wire (test/group-im.ts), on a mesh in memory (and once on the
 // addon's endpoints on 127.0.0.1, where it is here), through a hub with scripted runtimes: its events byte for byte
-// the IM's (event.ts, held to vectors of canon.mbt's); joined by a code that is then taken out of config.json; a
+// the IM's (event.ts, held to vectors of stillfail-pion's); joined by a code that is then taken out of config.json; a
 // direct space's every message and a space's mentions waking its agent, each topic a session of its own, the rest
 // going to the session that follows that stream until chat_leave; its answers, files and cards (decisions) going there,
 // a decision's answer coming back; what it does said as the stream's live state, Stop stopping it; a secret handed end

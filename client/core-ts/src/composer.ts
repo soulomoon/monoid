@@ -73,6 +73,9 @@ const named = (f: ComposerFile) => f.ref?.mode === "path" || f.link !== undefine
 /// A new chat's draft: where it runs is known only as its first message goes, so its files wait for that.
 const fresh = (key: string) => key.startsWith("new:");
 
+/// Whether an upload failed because its station was not reached, not for what it sent.
+const unreachedCode = (error: CoreError) => error.status === undefined && (error.code === "host" || error.code === "mesh" || error.code === "timeout");
+
 /// Not waiting any more: going up.
 const going = ({ waits: _, ...f }: ComposerFile): ComposerFile => f;
 
@@ -107,8 +110,14 @@ type State = {
   error: string | null;
   /// Every change, counted: a page waits for the one it made before taking the topic's value again.
   version: number;
-  /// What was taken to send, until it is sent or put back.
-  taken: { text: string; quotes: ComposerQuote[]; files: ComposerFile[]; id: string } | null;
+  /// What was taken to send, until it is sent or put back. `kept`: taken with words of their own (a message said
+  /// before, sent again from the composer's history: `take`'s `text`), the draft's own words left where they were;
+  /// put back, only its quotes and files come back.
+  taken: { text: string; quotes: ComposerQuote[]; files: ComposerFile[]; id: string; kept?: true } | null;
+  /// What was said before in the chat, changed in the composer's history (↑, the page's) and not sent yet, by the
+  /// message it was changed from (the page's key for it: `s:<seq>`, or `o:<outbox id>`): kept with the draft on the
+  /// device, never sent anywhere, so the change is there again after a restart.
+  recall: Record<string, string>;
   /// The draft's own name ("" until asked for: `#id`), kept with it on the device: what is written to a chat between
   /// two sends is one draft, and the next is another (taken to send, or put back empty). What goes up from it is named
   /// by it (the station gives back an upload it finished within the hour by its id), so the same file in the next
@@ -144,7 +153,25 @@ function keepSent(inner: Inner, station: string, path: string, blob: Blob | File
 }
 
 const topicOf = (key: string): Topic => ({ topic: "composer", key });
-const empty = (db?: AccountDb): State => ({ db, edited: 0, joined: null, text: "", rev: 0, quotes: [], focus: null, files: [], starting: false, error: null, version: 0, taken: null, id: "" });
+const empty = (db?: AccountDb): State => ({ db, edited: 0, joined: null, text: "", rev: 0, quotes: [], focus: null, files: [], starting: false, error: null, version: 0, taken: null, id: "", recall: {} });
+
+/// The most messages of the history changed and kept with a draft (`recall`), and the longest key: more are not kept.
+const RECALL_MOST = 50;
+const RECALL_KEY_MOST = 64;
+
+/// What the page says was changed in the composer's history, as kept: each a key and the words, none empty.
+function recallOf(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isObject(v)) return out;
+  let n = 0;
+  for (const [k, w] of Object.entries(v)) {
+    if (n >= RECALL_MOST) break;
+    if (k === "" || k.length > RECALL_KEY_MOST || typeof w !== "string" || w.trim() === "") continue;
+    out[k] = w;
+    n++;
+  }
+  return out;
+}
 const draftKey = (station: string, chat: string) => chat === "new" ? `new:${station}` : `${station}:${chat}`;
 
 export class Composers {
@@ -157,9 +184,11 @@ export class Composers {
   /// A new chat's files as they were handed over, by id, until they leave its draft: each goes up from here to the
   /// station its message goes to (`take`), again should that change once it has (the draft put back).
   #sources = new Map<string, FileIn>();
-  /// Images' sizes as read here, by upload id, until the upload is let go: a message the page sent before it heard of
-  /// one is given it all the same (`sizeOf`).
+  /// Images' and films' sizes as read here, by upload id, until the upload is let go: a message the page sent before
+  /// it heard of one is given it all the same (`sizeOf`).
   #sizes = new Map<string, { width: number; height: number }>();
+  /// In-flight size reads, by upload id, so a waiting file taken to upload does not read its headers twice.
+  #measuring = new Map<string, Promise<{ width: number; height: number } | null>>();
   /// How much of each the station has, by upload id, while it goes up: a message sent part way through starts from there
   /// (`sentOf`).
   #sent = new Map<string, number>();
@@ -305,6 +334,7 @@ export class Composers {
       return quote;
     });
     if (typeof kept.id === "string") s.id = kept.id;
+    s.recall = recallOf(kept.recallEdits);
     for (const l of Array.isArray(kept.links) ? kept.links : []) {
       if (isObject(l) && typeof l.url === "string") s.files.push(linkFile(localId("kept"), l as ComposerLink));
     }
@@ -340,7 +370,7 @@ export class Composers {
       const drive = (held?.file ?? this.#sources.get(id) ?? upload?.file)?.drive;
       return { name, size, ref, station: upload?.station ?? held?.station ?? ref!.station, ...(done ? { done } : {}), ...(drive ? { drive } : {}) };
     });
-    return { text: s.text, quotes: s.quotes.map((q) => sentQuote(q, s.files)), files: upOnce(s.files.filter((f) => f.ref?.mode !== "path")), ...(waiting.length ? { waiting } : {}), ...(links.length ? { links } : {}), ...(paths.length ? { paths } : {}), ...(s.id ? { id: s.id } : {}) };
+    return { text: s.text, quotes: s.quotes.map((q) => sentQuote(q, s.files)), files: upOnce(s.files.filter((f) => f.ref?.mode !== "path")), ...(waiting.length ? { waiting } : {}), ...(links.length ? { links } : {}), ...(paths.length ? { paths } : {}), ...(s.id ? { id: s.id } : {}), ...(Object.keys(s.recall).length ? { recallEdits: s.recall } : {}) };
   }
 
   /// The draft's name, given the first time it is asked for (`State.id`): the core's, as its other names are (random:
@@ -365,7 +395,8 @@ export class Composers {
     if (s.db !== curDb) return;
     const topic = { topic: "draft", station: at[0], chat: at[1] };
     const draft = this.#draft(s);
-    if (!draft.text.trim() && draft.quotes.length === 0 && draft.files.length === 0 && !draft.waiting && !draft.links && !draft.paths) this.#inner.data.forgetTopic(topic);
+    // (kept while a message of the history is changed and not sent, its words empty or not)
+    if (!draft.text.trim() && draft.quotes.length === 0 && draft.files.length === 0 && !draft.waiting && !draft.links && !draft.paths && !draft.recallEdits) this.#inner.data.forgetTopic(topic);
     else if (immediate) this.#inner.data.set(topic, draft, false);
     else this.#inner.data.setSoon(topic, draft);
   }
@@ -397,6 +428,8 @@ export class Composers {
     s.rev = was.rev + 1;
     s.version = was.version;
     s.joined = was.joined;
+    // (what the history has changed is the page's, not the draft API's: kept as it was where it says none)
+    if (!isObject(value) || !isObject((value as J).recallEdits)) s.recall = was.recall;
     this.release(was.files);
     this.#all.set(key, s);
     this.#changed(key, s);
@@ -433,6 +466,21 @@ export class Composers {
     s.text = text;
     // Not counted: the page has the words already (and waits for no answer to them).
     return this.#changed(key, s, false);
+  }
+
+  /// What was said before and changed in the composer's history (`recall`), as the page has it now: kept with the
+  /// draft (`edits`: the whole of it; none: only read). Answers it, as kept.
+  recall(key: string, edits: Record<string, string> | null): { version: number; edits: Record<string, string> } {
+    const s = this.#state(key);
+    if (edits !== null) {
+      const next = recallOf(edits);
+      if (JSON.stringify(next) !== JSON.stringify(s.recall)) {
+        s.recall = next;
+        // Not counted: the page has it (and the topic says nothing of it).
+        this.#changed(key, s, false);
+      }
+    }
+    return { version: s.version, edits: s.recall };
   }
 
   /// Words added after what is written (a visualization's, a pasted text put back), on a line of their own.
@@ -508,12 +556,21 @@ export class Composers {
     return this.#changed(key, s, true, false);
   }
 
+  /// Whether files added to `key` for `station` wait locally instead of uploading immediately: new chats wait until
+  /// sent (the target station may still change), and existing chats wait while their station is down (offline or
+  /// updating) so they upload once it reconnects.
+  #waitsFor(key: string, station: string): boolean {
+    return fresh(key) || this.#inner.stations.down(station);
+  }
+
   /// Files picked, pasted or dropped: each goes up to `station` at once, and waits there in no chat until a message
-  /// takes it; a new chat's waits here, to go up with its message (`#wait`). Too big, it says so and does not go.
+  /// takes it; a new chat's or a down station's waits here, to go up once the station is reached or with its message
+  /// (`#wait`). Too big, it says so and does not go.
   add(key: string, station: string, files: FileIn[]): number {
     const s = this.#state(key);
+    const wait = this.#waitsFor(key, station);
     for (let f of files) {
-      if (fresh(key)) {
+      if (wait) {
         // (one of a station's drive: of the one it was dragged from, whichever the message goes to)
         if (f.drive && f.drive.station === undefined) f = { ...f, drive: { ...f.drive, station } };
         this.#sources.set(f.id, f);
@@ -527,17 +584,17 @@ export class Composers {
       }
       const tooBig = f.size > MAX_FILE;
       const quote = f.quote !== undefined && s.quotes.some((q) => q.id === f.quote) ? { quote: f.quote } : {};
-      const waits = !tooBig && fresh(key) ? { waits: true as const } : {};
+      const waits = !tooBig && wait ? { waits: true as const } : {};
       s.files = [...s.files, { id: f.id, name: f.name, size: f.size, done: null, error: tooBig ? t("core-misc.composer.too_big") : null, ...waits, ...(f.pasted ? { pasted: f.pasted } : {}), ...(ref ? { ref } : {}), ...quote }];
       if (tooBig) { if (f.blob instanceof FileSource) f.blob.close(); }
-      else if (fresh(key)) this.#wait(f);
+      else if (wait) this.#wait(f, fresh(key) ? "" : station);
       else this.#upload(key, station, f);
     }
     return this.#changed(key, s);
   }
 
   /// A file dragged in, named by its path or sent: switched to a file, it goes up (once: back to a path and to a file
-  /// again, what went up is taken); a new chat's waits to go with its message.
+  /// again, what went up is taken); a new chat's or a down station's waits here until sent or reconnected.
   mode(key: string, id: string, mode: "path" | "file"): number {
     const s = this.#state(key);
     const f = s.files.find((x) => x.id === id);
@@ -548,9 +605,11 @@ export class Composers {
     if (mode === "file" && !this.#uploads.has(id)) {
       if (!held) s.files = s.files.map((x) => (x.id === id ? { ...x, error: t("core-misc.composer.upload_missing", { name: x.name }) } : x));
       else if (f.size > MAX_FILE) s.files = s.files.map((x) => (x.id === id ? { ...x, error: t("core-misc.composer.too_big") } : x));
-      else if (fresh(key)) {
+      else if (this.#waitsFor(key, held.station)) {
+        const source = this.#sources.get(id) ?? held.file;
+        this.#sources.set(id, source);
         s.files = s.files.map((x) => (x.id === id ? { ...x, waits: true } : x));
-        this.#wait(this.#sources.get(id) ?? held.file);
+        this.#wait(source, fresh(key) ? "" : held.station);
       } else this.#upload(key, held.station, held.file);
     }
     return this.#changed(key, s);
@@ -599,18 +658,40 @@ export class Composers {
       change({ sent });
       inner.views.local.uploadChanged(f.id, { sent });
     };
+    const onFailure = (e: CoreError) => {
+      upload.error = true;
+      if (!replaced() && unreachedCode(e) && inner.stations.down(station)) {
+        if (!this.#sources.has(f.id)) this.#sources.set(f.id, f);
+        this.#sent.delete(f.id);
+        this.#defer(f.id);
+        Deferred.doneUnsafe(upload.done, Effect.fail(e));
+        if (this.#uploads.get(f.id) === upload) this.#uploads.delete(f.id);
+        return;
+      }
+      change({ error: e.message || t("core-misc.composer.upload_failed") });
+      Deferred.doneUnsafe(upload.done, Effect.fail(e));
+    };
     // An image's or a film's size, read while it goes up: every page holds its place from the first (the outbox's row
     // too, before it is up, even when it was sent before its size was read), and it travels with the file.
     // Another station's file: read from there a part at a time, as a picked one is read from the page.
     const elsewhere = f.drive?.station !== undefined && f.drive.station !== station ? f.drive : null;
-    const blob = f.blob ?? (elsewhere ? remoteSource(inner, elsewhere as { station: string; root: string; path: string }, f.size) : undefined);
+    const blob = f.blob ?? (elsewhere ? remoteSource(inner, elsewhere as { station: string; root: string; path: string }, f.size, f.name) : undefined);
     if (f.drive && !elsewhere) {
       const drive = f.drive;
       inner.runner.fork(
         Effect.flatMap(Effect.try({ try: () => StationAddr.parse(station), catch: asCoreError }), (addr) => inner.stations.requests.driveStage(addr, drive.root, drive.path, null, f.ref?.dir === true)).pipe(
           Effect.match({
-            onSuccess: (done) => { upload.file = null; change({ sent: f.size, done }); Deferred.doneUnsafe(upload.done, Effect.succeed(done)); },
-            onFailure: (e) => { upload.error = true; change({ error: e.message || t("core-misc.composer.upload_failed") }); Deferred.doneUnsafe(upload.done, Effect.fail(e)); },
+            onSuccess: (done) => {
+              upload.file = null;
+              const s = sizeOfDone(done);
+              if (s) {
+                this.#sizes.set(f.id, s);
+                inner.views.local.uploadChanged(f.id, s);
+              }
+              change({ sent: f.size, ...(s ?? {}), done });
+              Deferred.doneUnsafe(upload.done, Effect.succeed(done));
+            },
+            onFailure,
           }),
         ),
       );
@@ -622,17 +703,26 @@ export class Composers {
     // is that; no more once it is up or let go.
     const noted = { station, name: f.name, size: f.size, type: f.blob?.type ?? "" };
     const keeping = f.blob !== undefined && f.kept !== true && f.size > 0 && f.size <= KEEP_OUTBOX_MOST;
-    if (keeping) this.#keepWhole(f, noted, () => this.#uploads.get(f.id) === upload && upload.file !== null);
+    const keepStill = () => (this.#uploads.get(f.id) === upload && upload.file !== null) || this.#sources.get(f.id)?.blob === f.blob;
+    const startKeep = () => { if (keeping && keepStill()) this.#keepWhole(f, noted, keepStill); };
     const kept = keeping || f.kept === true;
-    // (read once: a new chat's was as it was added)
+    // Measure first (deduped across `#wait` -> `#upload`). For a media `FileSource` (backed by a single-threaded host
+    // queue on Android/desktop), wait for header probing before `#keepWhole` or `uploadName`/`uploadPart` enqueue
+    // full-file reads or hashes that would starve a moov-at-end read.
+    const measureSource = !this.#sizes.has(f.id) && (isBlob(blob) || blob instanceof FileSource) && isMeasurable(blob, f.name);
+    const waitSize = blob instanceof FileSource && measureSource;
+    const decodeLocal = f.blob !== undefined;
     const sizing: Promise<{ width: number; height: number } | null> = this.#sizes.has(f.id) ? Promise.resolve(this.#sizes.get(f.id)!)
-      : (isBlob(blob) || blob instanceof FileSource) ? this.#measure(f.id, blob) : Promise.resolve(null);
+      : measureSource ? this.#measureOnce(f.id, blob!, f.name, decodeLocal) : Promise.resolve(null);
+    if (!waitSize) startKeep();
     const run = Effect.gen(function* () {
       const addr = yield* Effect.try({ try: () => StationAddr.parse(station), catch: asCoreError });
       let have = 0;
       let saved: J;
       // Nothing yet, out of its size: said at once.
       went(0);
+      if (waitSize) yield* Effect.promise(() => sizing);
+      if (waitSize) startKeep();
       // Named first: a station that has it already (sent before) copies its own, and nothing more goes. Only one here
       // (another station's would be read across for it).
       const local = f.blob;
@@ -679,11 +769,7 @@ export class Composers {
             change({ done });
             Deferred.doneUnsafe(upload.done, Effect.succeed(done));
           },
-          onFailure: (e) => {
-            upload.error = true;
-            change({ error: e.message || t("core-misc.composer.upload_failed") });
-            Deferred.doneUnsafe(upload.done, Effect.fail(e));
-          },
+          onFailure,
         }),
         // A failed upload retains its source for the outbox's retry; a new chat's file, until it leaves the draft.
         // Success or interruption releases it.
@@ -691,6 +777,53 @@ export class Composers {
       ),
     );
     void key;
+  }
+
+  /// Words sent as a file of their own (agy-file-input.ts), set going up to `station` as a picked file is: kept whole on
+  /// the device until its message is sent (a restart goes on from there), its message's upload.
+  stageInlineText(station: string, name: string, bytes: Uint8Array): { id: string; name: string; size: number } {
+    const id = localId("agi");
+    const blob = new FileSource(bytes.length, "text/plain", (start, end) => Promise.resolve(bytes.slice(start, end).buffer as ArrayBuffer), () => {});
+    this.#upload("", station, { id, name, size: bytes.length, blob });
+    return { id, name, size: bytes.length };
+  }
+
+  /// Puts a file whose upload failed because its station went down back into `waits` so it stays sendable and
+  /// resumes automatically on `stationBack`.
+  #defer(id: string): void {
+    const clear = (x: ComposerFile): ComposerFile => {
+      if (x.id !== id) return x;
+      const { sent: _, ...rest } = x;
+      return { ...rest, error: null, waits: true };
+    };
+    for (const [k, s] of this.#all) {
+      if (s.db !== this.#db(k)) continue;
+      if (s.taken?.files.some((x) => x.id === id)) s.taken.files = s.taken.files.map(clear);
+      if (!s.files.some((x) => x.id === id)) continue;
+      s.files = s.files.map(clear);
+      this.#changed(k, s, true, false);
+    }
+  }
+
+  /// The station is reached again: files waiting in its existing chats' drafts begin uploading now.
+  stationBack(station: string): void {
+    for (const [key, s] of this.#all) {
+      if (fresh(key) || s.db !== this.#db(key)) continue;
+      const at = this.#at(key);
+      if (!at || at[0] !== station) continue;
+      if (!s.files.some((f) => f.waits && !f.done && !f.error && !named(f))) continue;
+      s.files = s.files.map((f) => {
+        if (!f.waits || f.done || f.error || named(f)) return f;
+        const existing = this.#uploads.get(f.id);
+        if (!existing || existing.error) {
+          const source = this.#sources.get(f.id);
+          if (source) this.#upload(key, station, { ...source, kept: source.blob !== undefined && source.size > 0 && source.size <= KEEP_OUTBOX_MOST });
+          else this.#inner.runner.fork(Effect.ignore(this.#fromKept(station, f), { log: "Unhandled", message: "draft file read back" }));
+        }
+        return going(f);
+      });
+      this.#changed(key, s, true, false);
+    }
   }
 
   /// What is said of a file, in whichever composer it is in by then (and in what was taken of it, to be put back).
@@ -704,16 +837,28 @@ export class Composers {
     }
   }
 
+  #measureOnce(id: string, b: Blob | FileSource, name: string, decodeLocal: boolean): Promise<{ width: number; height: number } | null> {
+    const known = this.#sizes.get(id);
+    if (known) return Promise.resolve(known);
+    const pending = this.#measuring.get(id);
+    if (pending) return pending;
+    const p = this.#measure(id, b, name, decodeLocal).finally(() => {
+      if (this.#measuring.get(id) === p) this.#measuring.delete(id);
+    });
+    this.#measuring.set(id, p);
+    return p;
+  }
+
   /// An image's or a film's size, read from what its bytes say first (a few of them, at once: imageSize.ts), decoded
-  /// only when they do not say, and only where this can (Hermes cannot): every page holds its place from the first (the
-  /// outbox's row too, before it is up, even when it was sent before its size was read), and it travels with the file.
-  /// The desktop's and the phone's cores have the file as a FileSource (file-port.ts, the host's), read a part at a time:
-  /// the same way here.
-  #measure(id: string, b: Blob | FileSource): Promise<{ width: number; height: number } | null> {
-    if (!b.type.startsWith("image/") && !b.type.startsWith("video/")) return Promise.resolve(null);
-    const decoded = () => typeof createImageBitmap === "function" && b.type.startsWith("image/")
+  /// only when they do not say, and only for local files where this can (Hermes cannot, and remote drive sources stay
+  /// bounded to header reads): every page holds its place from the first (the outbox's row too, before it is up, even
+  /// when it was sent before its size was read), and it travels with the file.
+  #measure(id: string, b: Blob | FileSource, name: string, decodeLocal: boolean): Promise<{ width: number; height: number } | null> {
+    const type = b.type || mediaMime(name);
+    if (!type.startsWith("image/") && !type.startsWith("video/")) return Promise.resolve(null);
+    const decoded = () => decodeLocal && typeof createImageBitmap === "function" && type.startsWith("image/")
       ? (isBlob(b) ? Promise.resolve(b) : Promise.all(Array.from({ length: Math.ceil(b.size / PART) }, (_, i) => b.slice(i * PART, (i + 1) * PART).arrayBuffer()))
-        .then((parts) => new Blob(parts, { type: b.type })))
+        .then((parts) => new Blob(parts, { type })))
         .then((whole) => createImageBitmap(whole)).then((m) => { const s = { width: m.width, height: m.height }; m.close(); return s; })
       : null;
     return shownSize((start, end) => b.slice(start, end).arrayBuffer().then((part) => new Uint8Array(part)), b.size).then((s) => s ?? decoded()).then((s) => {
@@ -742,13 +887,20 @@ export class Composers {
     }));
   }
 
-  /// A new chat's file waiting for its message: kept whole on the device while it is in the draft, for no station yet
-  /// (its draft comes back with it should the app end; one too big to keep is added again), its size read.
-  #wait(f: FileIn): void {
+  /// A file waiting for its station or message: kept whole on the device while it is in the draft (its draft comes back
+  /// with it should the app end; one too big to keep is added again), its size read.
+  #wait(f: FileIn, station = ""): void {
     const blob = f.blob;
     if (!blob) return;
-    if (f.size > 0 && f.size <= KEEP_OUTBOX_MOST) this.#keepWhole(f, { station: "", name: f.name, size: f.size, type: blob.type }, () => this.#sources.get(f.id)?.blob === blob);
-    void this.#measure(f.id, blob);
+    const measureSource = !this.#sizes.has(f.id) && isMeasurable(blob, f.name);
+    const sizing = measureSource ? this.#measureOnce(f.id, blob, f.name, true) : null;
+    const startKeep = () => {
+      if (f.size > 0 && f.size <= KEEP_OUTBOX_MOST && this.#sources.get(f.id)?.blob === blob) {
+        this.#keepWhole(f, { station, name: f.name, size: f.size, type: blob.type }, () => this.#sources.get(f.id)?.blob === blob);
+      }
+    };
+    if (sizing !== null && blob instanceof FileSource) void sizing.then(startKeep);
+    else startKeep();
   }
 
   /// Outgoing messages hold file ids, independently of the composer or the page that submitted them: one a new chat's
@@ -852,6 +1004,7 @@ export class Composers {
     for (const f of files) {
       this.#unkeep(f.id);
       this.#sizes.delete(f.id);
+      this.#measuring.delete(f.id);
       this.#sent.delete(f.id);
       const held = this.#held.get(f.id)?.file.blob;
       if (held instanceof FileSource && this.#uploads.get(f.id)?.file?.blob !== held) held.close();
@@ -875,7 +1028,9 @@ export class Composers {
   /// (`uploads`: its message waits for it). The page sends them as said here, not as it last drew them: one up in
   /// between went as both, and twice. `station`, the one the message goes to: a new chat's files go up there now, each a
   /// file still going up.
-  take(key: string, station: string | null = null): { text: string; attachments: J[]; quotes: J[]; uploads: { id: string; name: string; size: number }[]; version: number } {
+  /// `text`: words of their own sent in place of the draft's (a message said before, sent again from the composer's
+  /// history, as it shows): the draft's words stay as they are, and only its quotes and files are taken with them.
+  take(key: string, station: string | null = null, text: string | null = null): { text: string; attachments: J[]; quotes: J[]; uploads: { id: string; name: string; size: number; width?: number; height?: number }[]; version: number } {
     const s = this.#state(key);
     // A board draft's files this device has none of (written on another of the person's): sent as its station keeps
     // them, each still to go up.
@@ -888,11 +1043,11 @@ export class Composers {
       }
     }
     if (station !== null) s.files = s.files.map((f) => this.#toward(f, station));
-    const taken = { text: s.text, quotes: s.quotes, files: s.files, id: this.#id(s) };
+    const taken = { text: text ?? s.text, quotes: s.quotes, files: s.files, id: this.#id(s), ...(text !== null ? { kept: true as const } : {}) };
     s.taken = taken;
     // what is written next is another draft
     s.id = "";
-    this.#say(s, "");
+    if (text === null) this.#say(s, "");
     s.quotes = [];
     s.files = [];
     s.error = null;
@@ -908,7 +1063,10 @@ export class Composers {
       text: [taken.text.trim(), ...links.map(linkWords), ...paths.map((f) => pathWords(f.ref!))].filter((w) => w !== "").join("\n"),
       attachments: upOnce(sent),
       quotes: taken.quotes.map(({ mark: _, ...q }) => sentQuote({ ...q, comment: q.comment.trim() }, sent)),
-      uploads: sent.filter((f) => !f.done && !f.error).map(({ id, name, size }) => ({ id, name, size })),
+      uploads: sent.filter((f) => !f.done && !f.error).map(({ id, name, size, width, height }) => {
+        const s = width !== undefined && height !== undefined ? { width, height } : this.sizeOf(id);
+        return { id, name, size, ...(s.width !== undefined && s.height !== undefined ? { width: s.width, height: s.height } : {}) };
+      }),
       version,
     };
   }
@@ -919,6 +1077,7 @@ export class Composers {
     if (named(f)) return f;
     const kept = this.#sources.get(f.id);
     if (f.waits) {
+      if (this.#inner.stations.down(station)) return f;
       if (kept) this.#upload("", station, { ...kept, kept: true });
       else this.#inner.runner.fork(Effect.ignore(this.#fromKept(station, f), { log: "Unhandled", message: "draft file read back" }));
       return going(f);
@@ -937,6 +1096,18 @@ export class Composers {
     const s = this.#state(key);
     const back = s.taken;
     if (!back) return { version: s.version, back: false };
+    // Taken with words of their own (`take`'s `text`): its quotes and files come back after what is there now, the
+    // words written there left as they are, whatever was written since.
+    if (back.kept) {
+      s.taken = null;
+      const quotes = new Set(s.quotes.map((q) => q.id));
+      const files = new Set(s.files.map((f) => f.id));
+      s.quotes = [...s.quotes, ...back.quotes.filter((q) => !quotes.has(q.id))];
+      s.files = [...s.files, ...back.files.filter((f) => !files.has(f.id))];
+      if (s.id === "") s.id = back.id;
+      s.error = error;
+      return { version: this.#changed(key, s), back: true };
+    }
     // Something new written there: it stays, and what was taken is let go (the page says why it did not go).
     if (unlessWritten && (s.text.trim() || s.files.length || s.quotes.length)) {
       s.taken = null;
@@ -962,7 +1133,7 @@ export class Composers {
     if (from === to) return s.version;
     // Counted on from where `to` was: what was shown of it before is older than this.
     const was = this.#state(to);
-    const next = { ...empty(was.db), joined: was.joined, text: s.text, rev: was.rev + 1, quotes: s.quotes, files: s.files, version: was.version, id: s.id, taken: s.taken ?? was.taken };
+    const next = { ...empty(was.db), joined: was.joined, text: s.text, rev: was.rev + 1, quotes: s.quotes, files: s.files, version: was.version, id: s.id, taken: s.taken ?? was.taken, recall: s.recall };
     this.#all.set(to, next);
     this.#all.set(from, { ...empty(s.db), joined: s.joined, rev: s.rev + 1, version: s.version });
     this.#changed(from, this.#all.get(from)!);
@@ -981,13 +1152,61 @@ function linkFile(id: string, link: ComposerLink): ComposerFile {
 
 export const pathWords = (ref: ComposerRef) => t(ref.dir ? "common.folderOn" : "common.pathOn", { station: ref.stationName, path: ref.path });
 
+/// Positive integer dimensions carried back by a staged upload or drive file.
+function sizeOfDone(done: unknown): { width: number; height: number } | null {
+  if (!isObject(done)) return null;
+  const w = (done as Record<string, unknown>).width;
+  const h = (done as Record<string, unknown>).height;
+  return typeof w === "number" && typeof h === "number" && Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0
+    ? { width: w, height: h }
+    : null;
+}
+
+/// MIME type inferred from a filename when a source (`FileSource` from drive or host) carries no `type`.
+function mediaMime(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return "";
+  switch (name.slice(dot + 1).toLowerCase()) {
+    case "png": return "image/png";
+    case "jpg":
+    case "jpeg": return "image/jpeg";
+    case "gif": return "image/gif";
+    case "webp": return "image/webp";
+    case "avif": return "image/avif";
+    case "bmp": return "image/bmp";
+    case "heic": return "image/heic";
+    case "heif": return "image/heif";
+    case "mp4":
+    case "m4v": return "video/mp4";
+    case "mov": return "video/quicktime";
+    case "webm": return "video/webm";
+    case "mkv": return "video/x-matroska";
+    case "avi": return "video/x-msvideo";
+    default: return "";
+  }
+}
+
+/// Whether a file's MIME type (or filename fallback) is an image or video whose dimensions should be probed.
+function isMeasurable(b: Blob | FileSource, name: string): boolean {
+  const type = b.type || mediaMime(name);
+  return type.startsWith("image/") || type.startsWith("video/");
+}
+
 /// Another station's file read from its drive a part at a time (`drive.read`), to be sent up to the chat's station.
-function remoteSource(inner: Inner, at: { station: string; root: string; path: string }, size: number): FileSource {
+/// Caches an initial `<= 64 KiB` prefix read so probing headers before upload never duplicates the first RPC on small files.
+function remoteSource(inner: Inner, at: { station: string; root: string; path: string }, size: number, name: string): FileSource {
   const addr = StationAddr.parse(at.station);
-  return new FileSource(size, "", (start, end) => Effect.runPromise(inner.stations.requests.driveRead(addr, at.root, at.path, start, end - start, null)).then((got) => {
-    const bytes = got.bytes;
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  }), () => {});
+  let head: Uint8Array | null = null;
+  return new FileSource(size, mediaMime(name || at.path), (start, end) => {
+    if (head !== null && start >= 0 && end <= head.length) {
+      return Promise.resolve(head.buffer.slice(head.byteOffset + start, head.byteOffset + end) as ArrayBuffer);
+    }
+    return Effect.runPromise(inner.stations.requests.driveRead(addr, at.root, at.path, start, end - start, null)).then((got) => {
+      const bytes = got.bytes;
+      if (start === 0 && head === null && bytes.length <= 64 * 1024) head = bytes;
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    });
+  }, () => { head = null; });
 }
 
 // ── the calls ──
@@ -1041,17 +1260,18 @@ export function parseComposer(name: string, params: unknown): Call | null {
         const ref = isObject(r) && typeof r.station === "string" && typeof r.path === "string"
           ? { ref: { station: r.station, stationName: typeof r.stationName === "string" ? r.stationName : r.station, path: r.path, dir: r.dir === true, mode: r.mode === "file" ? "file" as const : "path" as const } }
           : {};
+        const known = sizeOfDone(x);
         // A file of a station's drive: where it is (its station, when not the chat's).
         if (isObject(x.drive) && typeof x.drive.root === "string" && typeof x.drive.path === "string") {
           const drive = { ...(typeof x.drive.station === "string" ? { station: x.drive.station } : {}), root: x.drive.root, path: x.drive.path };
           // The file itself too, when the page has it (one from Finder): sent up from there to another station.
           const blob = isBlob(x.blob) || x.blob instanceof FileSource ? { blob: x.blob } : {};
-          return { id: x.id, name: typeof x.name === "string" ? x.name : x.drive.path.split("/").at(-1) ?? "", size: typeof x.size === "number" ? x.size : 0, drive, ...blob, ...ref } as FileIn;
+          return { id: x.id, name: typeof x.name === "string" ? x.name : x.drive.path.split("/").at(-1) ?? "", size: typeof x.size === "number" ? x.size : 0, ...(known ?? {}), drive, ...blob, ...ref } as FileIn;
         }
         // A folder named by its path, with no drive to zip it from: nothing to send.
         if (ref.ref?.dir) return { id: x.id, name: typeof x.name === "string" ? x.name : "", size: 0, ...ref } as FileIn;
         if (!(isBlob(x.blob) || x.blob instanceof FileSource)) throw CoreError.invalid(t("core-misc.params.missing", { field: "files" }));
-        return { id: x.id, name: typeof x.name === "string" ? x.name : x.blob.name ?? "", size: typeof x.size === "number" ? x.size : x.blob.size, blob: x.blob, ...(isObject(x.pasted) ? { pasted: x.pasted } : {}), ...(typeof x.quote === "string" ? { quote: x.quote } : {}), ...ref } as FileIn;
+        return { id: x.id, name: typeof x.name === "string" ? x.name : x.blob.name ?? "", size: typeof x.size === "number" ? x.size : x.blob.size, ...(known ?? {}), blob: x.blob, ...(isObject(x.pasted) ? { pasted: x.pasted } : {}), ...(typeof x.quote === "string" ? { quote: x.quote } : {}), ...ref } as FileIn;
       });
       return { kind: "composer", key, act: { add: list, station: str(p, "station") } };
     }
@@ -1062,7 +1282,9 @@ export function parseComposer(name: string, params: unknown): Call | null {
     case "mode":
       return { kind: "composer", key, act: { mode: str(p, "mode") === "file" ? "file" : "path", file: str(p, "id") } };
     case "take":
-      return { kind: "composer", key, act: { take: true, station: strOr(p, "station") || null } };
+      return { kind: "composer", key, act: { take: true, station: strOr(p, "station") || null, words: strOr(p, "text") } };
+    case "recall":
+      return { kind: "composer", key, act: { recall: isObject(p.edits) ? recallOf(p.edits) : null } };
     case "restore":
       return { kind: "composer", key, act: { restore: true, error: strOr(p, "error"), unlessWritten: p.unlessWritten === true } };
     case "carry":
@@ -1077,7 +1299,7 @@ export function parseComposer(name: string, params: unknown): Call | null {
 export type ComposerAct =
   | { text: string } | { append: string } | { quote: ComposerQuote; focus: boolean; attachment?: J; fileId?: string } | { comment: string; words: string }
   | { unquote: string } | { focused: true } | { error: string | null } | { starting: boolean } | { add: FileIn[]; station: string }
-  | { remove: string } | { retry: string } | { mode: "path" | "file"; file: string } | { take: true; station: string | null } | { restore: true; error: string | null; unlessWritten: boolean } | { carry: string }
+  | { remove: string } | { retry: string } | { mode: "path" | "file"; file: string } | { take: true; station: string | null; words: string | null } | { recall: Record<string, string> | null } | { restore: true; error: string | null; unlessWritten: boolean } | { carry: string }
   | { picture: string };
 
 export function install(): void {
@@ -1100,7 +1322,8 @@ export function install(): void {
       if ("remove" in a) return { version: all.remove(c.key, a.remove) };
       if ("retry" in a) return { version: all.retry(c.key, a.retry) };
       if ("mode" in a) return { version: all.mode(c.key, a.file, a.mode) };
-      if ("take" in a) return all.take(c.key, a.station);
+      if ("take" in a) return all.take(c.key, a.station, a.words);
+      if ("recall" in a) return all.recall(c.key, a.recall);
       if ("restore" in a) return all.restore(c.key, a.error, a.unlessWritten);
       if ("carry" in a) return { version: all.carry(c.key, a.carry) };
       return null;

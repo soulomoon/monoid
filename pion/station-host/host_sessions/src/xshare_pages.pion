@@ -1,0 +1,417 @@
+import "base_codec"
+import "host_mesh"
+import "station_store"
+import "http"
+import "sql_db"
+
+// What the pages and the agents' tools ask of the chats shared across workspaces (api/routes/xshare.ts, index.ts
+// `share`, `add`, `trust`, `borrowed`, `address`, `send`).
+
+// A page's request, with who asks (their email, role, workspace, whether it is the station's home one).
+pub enum XPage {
+  // `PUT /sessions/:key/xshare`: the session key, the body.
+  XShareChat(XViewer, String, String)
+  // `PUT /xshare/hosts`: the body.
+  XTrustHost(XViewer, String)
+}
+
+pub struct XViewer {
+  pub email : String
+  pub role : String
+  pub workspace : String
+  pub home : Bool
+}
+
+fn xs_said(status : Int, words : String) -> (Int, String) {
+  (status, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(words))])))
+}
+
+fn XShares::page(self : XShares, page : XPage) -> (Int, String) {
+  match page {
+    XShareChat(viewer, key, body) => match self.share_page(viewer, key, body) {
+      Ok(shown) => (200, base_codec::json_stringify(base_codec::json_obj([("xshare", shown)])))
+      Err((status, words)) => xs_said(status, words)
+    }
+    XTrustHost(viewer, body) => {
+      let i = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+      match self.trust(field(i, "workspace"), field(i, "name"), field(i, "station"), field(i, "stationName"), if viewer.home { self.home() } else { viewer.workspace }) {
+        Ok(_) => (200, "{\"ok\":true}")
+        Err(e) => xs_said(400, e)
+      }
+    }
+  }
+}
+
+fn xs_400(r : Result[base_codec::Json, String]) -> Result[base_codec::Json, (Int, String)] { match r { Ok(v) => Ok(v); Err(e) => Err((400, e)) } }
+
+fn xs_manager(viewer : XViewer) -> Bool { viewer.role == "owner" || viewer.role == "admin" }
+
+// api/routes/xshare.ts `PUT /sessions/:key/xshare`: which other workspaces a chat is shared with; `to: []` stops.
+fn XShares::share_page(self : XShares, viewer : XViewer, key : String, body : String) -> Result[base_codec::Json, (Int, String)] {
+  let i = match base_codec::json_parse(body) { Ok(j) if j is Obj(_) => j; _ => base_codec::json_obj([]) }
+  // The chat shared: the one the page names (a core from before names none: the one chat that goes by the key). A share
+  // keeps it; one kept for another chat of the key must be stopped first.
+  let known = station_store::session_ws(self.db, key).unwrap_or(None).is_some()
+  let chats = if known { station_store::share_candidates(self.db, key).unwrap_or([]) } else { [] }
+  let kept = station_store::share_thread(self.db, key).unwrap_or(None)
+  let stopping = match prop(i, "to") { Arr(xs) => xs.length() == 0; _ => false }
+  let live = station_store::chat_share(self.db, key, self.now()).unwrap_or(None)
+  if chats.length() == 0 && !(stopping && live.is_some()) { return Err((404, "no chat goes by " + key + " on this station: share the chat from its own page")) }
+  let asked = match prop(i, "thread") { Num(_, _) => station_store::json_i64(prop(i, "thread")); _ => None }
+  let named = match asked {
+    Some(id) => { let mut found : Option[station_store::ShareChat] = None; for c in chats { if c.id == id { found = Some(c) } }; found }
+    None => if chats.length() == 1 { Some(chats[0]) } else { None }
+  }
+  let home = if stopping { match kept { Some(k) => Some(k); None => match named { Some(n) => Some(n); None => if chats.length() > 0 { Some(chats[0]) } else { None } } } } else { named }
+  let chat = match home {
+    Some(c) => c
+    None => {
+      if stopping {
+        if !xs_manager(viewer) { return Err((403, "only a workspace owner or admin may stop this share")) }
+        return xs_400(self.share(key, [], false, viewer.email, None))
+      }
+      return Err((409, if asked.is_some() {
+        "this conversation cannot be shared by itself: it goes by an agent of another chat; start a chat for this work and share it"
+      } else { "this chat's agent goes by more than one conversation: update the app to share it" }))
+    }
+  }
+  // (a share lapsed for every workspace blocks nothing: it is shared no longer)
+  if !stopping && (match kept { Some(k) => k.id != chat.id; None => true }) && live.is_some() {
+    return Err((409, "another chat of this agent is shared: stop sharing that one first"))
+  }
+  if chat.created_by != Some(viewer.email) && !xs_manager(viewer) { return Err((403, "only the chat's starter or a workspace owner or admin may share it")) }
+  // One workspace more (`add`): with whom else and whether to write as the station keeps this chat's share.
+  match prop(i, "add") {
+    Obj(_) => {
+      let t = prop(i, "add")
+      return xs_400(self.add(key, (field(t, "workspace"), field(t, "name"), prop(t, "stations")), viewer.email, chat.id))
+    }
+    _ => ()
+  }
+  let to : Array[(String, String, base_codec::Json)] = []
+  match prop(i, "to") {
+    Arr(items) => { for t in items { to.push((field(t, "workspace"), field(t, "name"), prop(t, "stations"))) } }
+    _ => return Err((400, "to: [{workspace, name, stations: [{id, name}]}]"))
+  }
+  xs_400(self.share(key, to, prop(i, "write") is Bool(true), viewer.email, Some(chat.id)))
+}
+
+// index.ts `share`: chat `chat` shared with workspaces `to` (none: no longer) as `by`, giving its chat `thread`.
+fn XShares::share(self : XShares, chat : String, to : Array[(String, String, base_codec::Json)], write : Bool, by : String, thread : Option[Int64]) -> Result[base_codec::Json, String] {
+  if self.home() == "" { return Err("this station is in no workspace") }
+  if to.length() > XSHARE_MAX_TO { return Err("at most " + XSHARE_MAX_TO.to_string() + " workspaces") }
+  // (its own workspace is the one it is in)
+  let own = self.chat_ws(chat)
+  let given : Array[(String, String, Array[(String, String)])] = []
+  for t in to {
+    let (ws, name, stations) = t
+    if !xs_is_id(ws) || ws == own { return Err("to: other workspaces, each {workspace, name, stations}") }
+    given.push((ws, name, xs_stations_of(stations)?))
+  }
+  let named : Array[(String, String)] = []
+  for g in given { let (ws, name, _) = g; let n = xs_text(base_codec::json_str(name), 80); named.push((ws, if n == "" { ws } else { n })) }
+  // Store client-supplied initial stations strictly per-chat on `hosted[chat].guests` so sharing one chat never
+  // widens or overwrites the guest roster of other chats shared with the same workspace.
+  // Keep SQLite and state.json consistent (fail-closed on revoke; rollback state on write/SQLite error).
+  if given.length() == 0 {
+    let threads = match station_store::set_chat_share(self.db, chat, named, write, by, thread, self.now()) {
+      Ok(th) => th
+      Err(e) => return Err(e.message)
+    }
+    match self.state.hosted.get(chat) {
+      Some(h) => { h.guests.keys.clear(); h.guests.vals.clear() }
+      None => ()
+    }
+    self.views_changed([chat], threads)
+    self.lapse_later()
+    self.sync_reach()
+    self.save_strict()?
+    self.reconcile()
+  } else {
+    let had_hosted = self.state.hosted.get(chat).is_some()
+    let prev_guests : Array[(String, String, Array[(String, String)])] = []
+    match self.state.hosted.get(chat) {
+      Some(h) => {
+        for ws in h.guests.keys {
+          match h.guests.get(ws) {
+            Some(g) => {
+              let sts : Array[(String, String)] = []
+              for id in g.stations.keys { sts.push((id, g.stations.get(id).unwrap_or(id))) }
+              prev_guests.push((ws, g.name, sts))
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    let restore = fn() -> Unit {
+      if !had_hosted {
+        self.state.hosted.remove(chat)
+      } else {
+        match self.state.hosted.get(chat) {
+          Some(h) => {
+            h.guests.keys.clear()
+            h.guests.vals.clear()
+            for pg in prev_guests {
+              let (ws, name, sts) = pg
+              let kept : Kept[String] = Kept::new()
+              for s in sts { let (id, n) = s; kept.set(id, n) }
+              h.guests.set(ws, Guest::{ name: name, stations: kept })
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    let prev_write = match station_store::chat_share(self.db, chat, self.now()).unwrap_or(None) { Some(s) => s.write; None => false }
+    let tightening_write = prev_write && !write
+    let apply_guests = fn() -> Unit {
+      let hosted = match self.state.hosted.get(chat) {
+        Some(h) => h
+        None => { let h = Hosted::{ version: 0L, hash: "", told: Kept::new(), from: "", stale_from: Kept::new(), guests: Kept::new() }; self.state.hosted.set(chat, h); h }
+      }
+      hosted.guests.keys.clear()
+      hosted.guests.vals.clear()
+      for g in given {
+        let (ws, name, stations) = g
+        let kept : Kept[String] = Kept::new()
+        for s in stations { let (id, n) = s; kept.set(id, n) }
+        hosted.guests.set(ws, Guest::{ name: name, stations: kept })
+      }
+    }
+    if tightening_write {
+      // Tighten write permission in SQLite first so a crash can never pair a new roster with an old writable share.
+      let threads = match station_store::set_chat_share(self.db, chat, named, write, by, thread, self.now()) {
+        Ok(th) => th
+        Err(e) => return Err(e.message)
+      }
+      apply_guests()
+      match self.save_strict() {
+        Ok(_) => ()
+        Err(e) => {
+          restore()
+          self.views_changed([chat], threads)
+          self.lapse_later()
+          self.sync_reach()
+          return Err(e)
+        }
+      }
+      self.views_changed([chat], threads)
+    } else {
+      apply_guests()
+      match self.save_strict() {
+        Ok(_) => ()
+        Err(e) => { restore(); return Err(e) }
+      }
+      match station_store::set_chat_share(self.db, chat, named, write, by, thread, self.now()) {
+        Ok(threads) => self.views_changed([chat], threads)
+        Err(e) => { restore(); self.save(); return Err(e.message) }
+      }
+    }
+    self.lapse_later()
+    self.sync_reach()
+    self.reconcile()
+  }
+  match station_store::chat_share(self.db, chat, self.now()) {
+    Ok(Some(now)) => {
+      let shown : Array[base_codec::Json] = []
+      for t in now.to { shown.push(base_codec::json_obj([("workspace", base_codec::json_str(t.workspace)), ("name", base_codec::json_str(t.name))])) }
+      Ok(base_codec::json_obj([("to", base_codec::json_arr(shown)), ("write", base_codec::json_bool(now.write)), ("by", base_codec::json_str(now.by)), ("at", sql_db::int64_to_json(now.at))]))
+    }
+    _ => Ok(base_codec::json_null())
+  }
+}
+
+// index.ts `add`: chat `chat` (its chat `thread`) shared with workspace `target` too, as its share kept with that very
+// chat says (with whom, whether to write); one kept with another chat of the key, or none live, gives nothing to go on.
+fn XShares::add(self : XShares, chat : String, target : (String, String, base_codec::Json), by : String, thread : Int64) -> Result[base_codec::Json, String] {
+  let now = station_store::chat_share(self.db, chat, self.now()).unwrap_or(None)
+  let same = match now { Some(s) => s.thread == Some(thread); None => false }
+  let to : Array[(String, String, base_codec::Json)] = []
+  let mut write = false
+  match now {
+    Some(s) if same => {
+      write = s.write
+      for t in s.to {
+        let listed : Array[base_codec::Json] = []
+        match self.state.chat_guest_stations(chat, t.workspace) {
+          Some(g) => { for id in g.stations.keys { listed.push(base_codec::json_obj([("id", base_codec::json_str(id)), ("name", base_codec::json_str(g.stations.get(id).unwrap_or(id)))])) } }
+          None => ()
+        }
+        to.push((t.workspace, t.name, base_codec::json_arr(listed)))
+      }
+    }
+    _ => ()
+  }
+  let (ws, _, _) = target
+  let mut has = false
+  for t in to { let (w, _, _) = t; if w == ws { has = true } }
+  if !has { to.push(target) }
+  self.share(chat, to, write, by, Some(thread))
+}
+
+// index.ts `trust`: a member of workspace `as_ws` of this station's says it takes chats from `station` of `workspace`.
+fn XShares::trust(self : XShares, workspace : String, name : String, station : String, station_name : String, as_ws : String) -> Result[Unit, String] {
+  if as_ws == "" || !self.world.member(as_ws) { return Err("this station is in no workspace") }
+  if !xs_is_id(workspace) || workspace == as_ws || !xs_is_id(station) { return Err("workspace and station are another workspace's") }
+  let key = as_ws + "/" + station + "/" + workspace
+  let prev_hosts = self.state.hosts_of(station, as_ws, Some(workspace), self.home())
+  let prev_key = self.state.hosts.get(key)
+  for kh in prev_hosts { let (k, _) = kh; self.state.hosts.remove(k) }
+  let n = xs_text(base_codec::json_str(name), 80)
+  self.state.hosts.set(key, Host::{ workspace: workspace, name: if n == "" { workspace } else { n }, station_name: xs_text(base_codec::json_str(station_name), 80), as_ws: as_ws })
+  match self.save_strict() {
+    Ok(_) => ()
+    Err(e) => {
+      match prev_key {
+        Some(h) => self.state.hosts.set(key, h)
+        None => self.state.hosts.remove(key)
+      }
+      for kh in prev_hosts { let (k, h) = kh; self.state.hosts.set(k, h) }
+      return Err(e)
+    }
+  }
+  let _ = self.listed.remove(key)
+  self.sync_reach()
+  self.reconcile()
+  Ok(())
+}
+
+// index.ts `borrowed`: the chats of other workspaces shared with workspace `as_ws` ("": the home one), the latest
+// first: those of other stations, and those of this one's other workspaces.
+fn XShares::borrowed_json(self : XShares, as_ws : String) -> String {
+  let of = if as_ws == "" { self.home() } else { as_ws }
+  let rows : Array[Borrowed] = []
+  for k in self.state.borrowed.keys {
+    match self.state.borrowed.get(k) {
+      Some(b) if as_of(b.as_ws, self.home()) == of && self.state.host_of(b.station, of, Some(b.workspace), self.home()).is_some() => rows.push(b)
+      _ => ()
+    }
+  }
+  if of != "" && self.world.station != "" {
+    for cs in self.shares() {
+      let (chat, share) = cs
+      let ws = self.chat_ws(chat)
+      let link = self.link(chat)
+      if share.thread.is_none() || ws == "" || ws == of || link == "" || !share.with(of) { continue }
+      rows.push(Borrowed::{ workspace: ws, workspace_name: self.world.name_of(ws), station: self.world.station, chat: chat, title: self.title(chat, share.thread), link: link, write: share.write, version: match self.state.hosted.get(chat) { Some(h) => h.version; None => 0L }, as_ws: of })
+    }
+  }
+  let out : Array[base_codec::Json] = []
+  let taken : Array[Bool] = []
+  for _ in rows { taken.push(false) }
+  for _ in rows {
+    let mut best = -1
+    for i in 0..<rows.length() { if !taken[i] && (best < 0 || rows[i].version > rows[best].version) { best = i } }
+    taken[best] = true
+    out.push(borrowed_json(rows[best]))
+  }
+  base_codec::json_stringify(base_codec::json_arr(out))
+}
+
+// index.ts `addressOf`: a request to `station` as it goes, and the workspace it is asked in ("": as it was): one of
+// another workspace's, the shared way, saying for which of this station's (`as`).
+fn XShares::address(self : XShares, station : String, raw : String) -> (String, String) {
+  let request = match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => return (raw, "") }
+  let as_ws = if field(request, "workspace") != "" { field(request, "workspace") } else { self.home() }
+  if as_ws == "" || !self.world.member(as_ws) { return (raw, "") }
+  let to_ws = field(request, "toWorkspace")
+  let delivery = field(request, "method") == "session.message" || field(request, "method") == "session.put"
+  let mut theirs = false
+  for p in self.world.peers.get(as_ws).unwrap_or([]) { let (id, _) = p; if id == station { theirs = true } }
+  if theirs {
+    // (a station of it too: a message for a chat of another of its workspaces goes the shared way where that one is
+    // reachable so; else over this workspace, saying the destination it checks)
+    if !delivery || to_ws == "" || to_ws == as_ws || !self.state.reaches_for(station, as_ws, to_ws, self.home()) { return (raw, "") }
+    return (base_codec::json_stringify(outside_request(request, to_ws, as_ws)), to_ws)
+  }
+  let target = if to_ws != "" { if self.state.reaches_for(station, as_ws, to_ws, self.home()) { to_ws } else { "" } }
+  else if delivery { "" }
+  else {
+    let given = if field(prop(request, "args"), "chat") != "" { field(prop(request, "args"), "chat") } else { field(request, "chat") }
+    match xs_link_parts(given) {
+      Some((ws, st, _)) if st == station && self.state.reaches_for(station, as_ws, ws, self.home()) => ws
+      _ => self.state.workspace_of(station, as_ws, self.home()).unwrap_or("")
+    }
+  }
+  if target == "" { return (raw, "") }
+  (base_codec::json_stringify(outside_request(request, target, as_ws)), target)
+}
+
+// A send that went (`Sent`): its pending grant let go, and kept once that station took it (index.ts `send`).
+fn XShares::sent(self : XShares, session : String, grant : String, took : Bool) -> Unit {
+  let k = session + "\n" + grant
+  let left = self.sending.get(k).unwrap_or(0) - 1
+  if left > 0 { self.sending.set(k, left) } else { let _ = self.sending.remove(k) }
+  if took { self.state.keep_grant(session, grant, self.now()); self.save() }
+}
+
+// An answer taken under a grant kept when it came: that grant goes on from now (index.ts `answered`).
+fn XShares::answered_from(self : XShares, session : String, grant : String) -> Unit {
+  if !self.state.replies.get(session).unwrap_or([]).contains(grant) { return }
+  match self.state.answered.get(session) {
+    Some(a) => a.set(grant, self.now())
+    None => { let a : Kept[Int64] = Kept::new(); a.set(grant, self.now()); self.state.answered.set(session, a) }
+  }
+  self.save()
+}
+
+// ── what other threads ask (each waits for its answer at most a few seconds: the actor never waits on them) ──
+
+fn xs_wait[T](ch : Channel[T], ms : Int64) -> Option[T] { match ch.recv_timeout(ms) { Ok(Some(v)) => Some(v); _ => None } }
+
+// A request to `station` as it goes, and the workspace to ask it in (None: as the caller would).
+pub fn XshareHandle::address(self : XshareHandle, station : String, request : base_codec::Json) -> (base_codec::Json, Option[String]) {
+  let done : Channel[(String, String)] = Channel::new(1)
+  if !self.input.send(XAddress(station, base_codec::json_stringify(request), done)) { return (request, None) }
+  match xs_wait(done, 5000L) {
+    Some((raw, ws)) if ws != "" => (match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => request }, Some(ws))
+    _ => (request, None)
+  }
+}
+
+// index.ts `send`: a request to `station` sent the way it goes (`ask`); a session's message to another workspace's chat
+// lets that station answer it for that workspace from then (its grant pending while it goes, kept once taken).
+pub fn XshareHandle::send_to(self : XshareHandle, plane : host_mesh::PlaneInbox, as_ws : String, station : String, request : base_codec::Json) -> Result[host_mesh::PeerAnswer, String] {
+  let given = match request { Obj(slots) => { let f : Array[(String, base_codec::Json)] = []; for kv in slots { let (k, _) = kv; if k != "workspace" { f.push(kv) } }; f.push(("workspace", base_codec::json_str(as_ws))); base_codec::json_obj(f) }; _ => request }
+  let (addressed, ws) = self.address(station, given)
+  let session = field(addressed, "session")
+  let to_ws = field(addressed, "toWorkspace")
+  if field(addressed, "method") != "session.message" || session == "" || to_ws == "" || (ws.is_none() && to_ws == as_ws) {
+    return plane.ask(Some(ws.unwrap_or(as_ws)), station, addressed, None)
+  }
+  let grant = to_ws + "/" + station
+  let _ = self.input.send(XSending(session, grant))
+  let answer = plane.ask(Some(ws.unwrap_or(as_ws)), station, addressed, None)
+  // (the grant on disk before the send is said to have gone: index.ts `send` awaits `keepGrant`)
+  let kept : Channel[Bool] = Channel::new(1)
+  if self.input.send(XSent(session, grant, answer.is_ok(), kept)) { let _ = xs_wait(kept, 5000L) }
+  answer
+}
+
+// The chats other workspaces share with workspace `as_ws`, as chat_list lists them (never waiting on the actor).
+pub fn XshareHandle::borrowed(self : XshareHandle, as_ws : String) -> Array[base_codec::Json] {
+  let listed = self.listed.lock()
+  let raw = listed.get(as_ws).unwrap_or("[]")
+  self.listed.unlock()
+  match base_codec::json_parse(raw) { Ok(Arr(xs)) => xs; _ => [] }
+}
+
+// A page's request answered as `(status, body)`.
+pub fn XshareHandle::page(self : XshareHandle, page : XPage) -> (Int, String) {
+  let done : Channel[(Int, String)] = Channel::new(1)
+  if !self.input.send(XPageAsk(page, done)) { return xs_said(503, "station stopping") }
+  match xs_wait(done, 10000L) { Some(r) => r; None => xs_said(503, "the station is busy; try again shortly") }
+}
+
+// The page's request a member's is (api/routes/xshare.ts' two routes), if it is one.
+fn xshare_page_of(viewer : host_mesh::Viewer, method : String, path : String, body : String) -> Option[XPage] {
+  if method != "PUT" { return None }
+  let parts : Array[String] = []
+  for p in path.split("/") { if p != "" { parts.push(p) } }
+  let who = XViewer::{ email: viewer.email, role: viewer.role, workspace: viewer.workspace, home: viewer.home }
+  if parts.length() >= 3 && parts[0] == "sessions" && parts[2] == "xshare" { return Some(XShareChat(who, http::url_decode(parts[1].replace("+", "%2B")), body)) }
+  if parts.length() >= 2 && parts[0] == "xshare" && parts[1] == "hosts" { return Some(XTrustHost(who, body)) }
+  None
+}

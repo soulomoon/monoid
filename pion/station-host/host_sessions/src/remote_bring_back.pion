@@ -1,0 +1,458 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "nodepath"
+import "proc"
+import "station_common"
+import "station_jobs"
+import "station_sessions_host"
+import "station_sys"
+
+// Brings back `entry.back` files and `entry.dir` `sync.changes` patches into
+// `<session.workspace>/station-back/<portable_component(key)>/`
+// (matching `station/src/jobs/remote.ts` `bringBack` and `station/src/jobs/dirsync.ts` `patchOf`).
+
+let BRING_BACK_PATCH_MAX : Int = 16777216
+let SYNC_MODE_LINK : String = "120000"
+let SYNC_MODE_EXEC : String = "100755"
+
+// Validates a bringBack target path strictly inside `<work>/station-back/<key>/` before any
+// directory creation or file write, reusing `station_sessions_host::validate_bring_back_path_with`.
+fn bring_back_target_path(work : String, key : String, rel : String) -> Result[String, String] {
+  station_sessions_host::validate_bring_back_path_with(is_link, work, key, rel, "/", false)
+}
+
+struct SyncPatchItem {
+  path : String
+  old : String
+  mode : String
+  after : Option[Bytes]
+  after_mode : Option[String]
+}
+
+fn git_blob_sha1(data : Bytes) -> String {
+  let hdr = ("blob " + data.length().to_string()).to_bytes()
+  let nul = Bytes::new(1)
+  nul[0] = 0 as Byte
+  let full = station_common::bytes_concat_all([hdr, nul, data])
+  crypto::bytes_to_hex(crypto::sha1(full))
+}
+
+fn run_git_capture(w : World, args : Array[String]) -> Option[Bytes] {
+  let argv : Array[String] = ["git"]
+  for a in args { argv.push(a) }
+  let opts = proc::spawn_options()
+  let chunks : Array[Bytes] = []
+  match host_runtime::with_child(w, argv, opts, fn(child : proc::Child) -> Result[Unit, String] {
+    while true {
+      let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
+      match proc::child_read_stdout_timeout(w, child, 65536, 100)? {
+        Data(chunk) => chunks.push(chunk)
+        Timeout => ()
+        Eof => break
+      }
+    }
+    match proc::child_wait(w, child)? {
+      Exited(0) => Ok(())
+      _ => Err("git failed")
+    }
+  }) {
+    Ok(_) => Some(station_common::bytes_concat_all(chunks))
+    Err(_) => None
+  }
+}
+
+// A file of the scratch tree as `patchOf`'s `put` writes it: what was there (a link too) taken away, then the link
+// or the file with its mode. What cannot be written fails the patch, never leaves a change out unsaid.
+fn write_patch_entry(scratch : String, rel : String, data : Bytes, mode : String) -> Result[Unit, String] {
+  let abs = transfer_path_at(scratch, rel, true, true)?
+  let _ = station_sys::unlink(abs)
+  let ok = if mode == SYNC_MODE_LINK {
+    station_sys::symlink(data.to_string(), abs)
+  } else {
+    let fmode = if mode == SYNC_MODE_EXEC { 493 } else { 420 }
+    station_sys::write_file_atomic(abs, data, mode=fmode)
+  }
+  if ok { Ok(()) } else { Err(rel + ": cannot be written to the patch's scratch tree") }
+}
+
+// Builds a binary git diff from the mirrored `old` blobs to the remote `after` contents
+// (matching `station/src/jobs/dirsync.ts` `patchOf`).
+fn build_sync_changes_patch(
+  w : World,
+  dir : String,
+  prefix : String,
+  scratch : String,
+  items : Array[SyncPatchItem],
+) -> Result[Option[(String, Array[String])], String] {
+  if run_git_capture(w, ["--version"]).is_none() { return Ok(None) }
+  let missing : Array[String] = []
+  let _ = station_sys::mkdir_p(scratch)
+  let g_init = run_git_capture(w, ["-C", scratch, "-c", "core.autocrlf=false", "-c", "core.symlinks=true", "-c", "core.filemode=true", "init", "-q"])
+  if g_init.is_none() {
+    let _ = (station_jobs::sys_fs().remove_dir_all)(scratch)
+    return Err("git init failed in the patch's scratch tree")
+  }
+  let kept : Array[SyncPatchItem] = []
+  for item in items {
+    let mut before : Option[Bytes] = None
+    // (the synced directory's own link read as a link: no step before it one)
+    match transfer_path_at(dir, item.path, false, true) {
+      Ok(abs) => {
+        match station_sys::lstat_raw(abs) {
+          Some(raw) => match station_jobs::parse_lstat_str(raw) {
+            Some(st) if st.kind == "link" || st.kind == "dir_link" => {
+              match station_sys::readlink(abs) {
+                Some(target) => {
+                  let b = target.to_bytes()
+                  if git_blob_sha1(b) == item.old { before = Some(b) }
+                }
+                None => ()
+              }
+            }
+            Some(st) if st.is_file() => {
+              match station_sys::read_file_strict(abs) {
+                Ok(b) => if git_blob_sha1(b) == item.old { before = Some(b) }
+                Err(_) => ()
+              }
+            }
+            _ => ()
+          }
+          None => ()
+        }
+      }
+      Err(_) => ()
+    }
+    if before.is_none() && item.old != "" {
+      before = run_git_capture(w, ["-C", dir, "cat-file", "blob", item.old])
+    }
+    match before {
+      None => missing.push(item.path)
+      Some(b) => match write_patch_entry(scratch, item.path, b, item.mode) {
+        Ok(_) => kept.push(item)
+        Err(e) => { let _ = (station_jobs::sys_fs().remove_dir_all)(scratch); return Err(e) }
+      }
+    }
+  }
+  let _ = run_git_capture(w, ["-C", scratch, "-c", "core.autocrlf=false", "-c", "core.symlinks=true", "-c", "core.filemode=true", "add", "-A"])
+  for item in kept {
+    match item.after {
+      None => {
+        match transfer_path_at(scratch, item.path, false, true) {
+          Ok(abs) => { let _ = station_sys::unlink(abs) }
+          Err(_) => ()
+        }
+      }
+      Some(after_bytes) => {
+        let m = item.after_mode.unwrap_or(item.mode)
+        match write_patch_entry(scratch, item.path, after_bytes, m) {
+          Ok(_) => ()
+          Err(e) => { let _ = (station_jobs::sys_fs().remove_dir_all)(scratch); return Err(e) }
+        }
+      }
+    }
+  }
+  let diff_out = run_git_capture(w, [
+    "-C", scratch,
+    "-c", "core.autocrlf=false",
+    "-c", "core.symlinks=true",
+    "-c", "core.filemode=true",
+    "diff", "--binary",
+    "--src-prefix=a/" + prefix,
+    "--dst-prefix=b/" + prefix,
+  ])
+  let _ = (station_jobs::sys_fs().remove_dir_all)(scratch)
+  match diff_out {
+    Some(b) => Ok(Some((b.to_string(), missing)))
+    None => Err("git diff failed in the patch's scratch tree")
+  }
+}
+
+fn Remoting::bring_back_dir_changes(
+  self : Remoting,
+  ws : Option[String],
+  ws_str : String,
+  station : String,
+  session : String,
+  key : String,
+  work : String,
+  dir : String,
+  prefix : String,
+  out_fields : Array[(String, base_codec::Json)],
+  reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit,
+) -> Unit {
+  if dir == "" {
+    reply(Ok(base_codec::json_obj(out_fields)))
+    return
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("sync.changes")),
+    ("workspace", base_codec::json_str(ws_str)),
+    ("session", base_codec::json_str(session)),
+    ("key", base_codec::json_str(key)),
+  ])
+  self.ask(ws, station, req, None, fn(r : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    let found = match r {
+      Ok(a) => a.json()
+      Err(e) => {
+        out_fields.push(("changed", base_codec::json_obj([("error", base_codec::json_str(e))])))
+        reply(Ok(base_codec::json_obj(out_fields)))
+        return
+      }
+    }
+    let changes : Array[base_codec::Json] = match base_codec::json_get(found, "changes") {
+      Some(Arr(xs)) => xs
+      _ => []
+    }
+    if changes.length() == 0 {
+      reply(Ok(base_codec::json_obj(out_fields)))
+      return
+    }
+    let base_dir = field(found, "base")
+    let more = match base_codec::json_get(found, "more") { Some(Bool(true)) => true; _ => false }
+    let items : Array[SyncPatchItem] = []
+    let missing : Array[String] = []
+    let mut pending_fetches = 0
+    for c in changes {
+      let nm = field(c, "newMode")
+      let has_hash = match base_codec::json_get(c, "hash") { Some(Str(s)) if s != "" => true; _ => false }
+      if nm != SYNC_MODE_LINK && has_hash { pending_fetches += 1 }
+    }
+    let total_bytes : Array[Int] = [0]
+    let finalize = fn() -> Unit {
+      let scratch = self.root + "/patch-" + station_sys::random_hex(6).unwrap_or("tmp")
+      let made = match build_sync_changes_patch(self.w, dir, prefix, scratch, items) {
+        Ok(m) => m
+        Err(e) => {
+          out_fields.push(("changed", base_codec::json_obj([("error", base_codec::json_str(e))])))
+          reply(Ok(base_codec::json_obj(out_fields)))
+          return
+        }
+      }
+      let shown_files : Array[base_codec::Json] = []
+      let max_show = if changes.length() < 50 { changes.length() } else { 50 }
+      for i in 0..<max_show { shown_files.push(base_codec::json_str(field(changes[i], "path"))) }
+      let changed_fs : Array[(String, base_codec::Json)] = [
+        ("count", base_codec::json_int(changes.length())),
+        ("more", base_codec::json_bool(more)),
+        ("files", base_codec::json_arr(shown_files)),
+        ("note", base_codec::json_str("the command changed these synced files on that station; nothing here was changed")),
+      ]
+      let left : Array[String] = []
+      for m in missing { left.push(m) }
+      match made {
+        Some((patch_text, patch_missing)) => {
+          for pm in patch_missing { left.push(pm) }
+          if patch_text != "" {
+            match bring_back_target_path(work, key, "changes.patch") {
+              Ok(patch_target) => {
+                let _ = station_sys::mkdir_p(nodepath::dirname("/", patch_target))
+                if station_sys::write_file_atomic(patch_target, patch_text.to_bytes()) {
+                  changed_fs.push(("patch", base_codec::json_str(patch_target)))
+                  changed_fs.push(("apply", base_codec::json_str("review it, then git apply it in " + dir + " if wanted")))
+                } else {
+                  left.push("changes.patch: write failed")
+                }
+              }
+              Err(e) => left.push("changes.patch: " + e)
+            }
+          }
+        }
+        None => {
+          for c in changes { left.push(field(c, "path")) }
+        }
+      }
+      if left.length() > 0 {
+        let left_j : Array[base_codec::Json] = []
+        let lim = if left.length() < 50 { left.length() } else { 50 }
+        for i in 0..<lim { left_j.push(base_codec::json_str(left[i])) }
+        changed_fs.push(("notInPatch", base_codec::json_arr(left_j)))
+      }
+      out_fields.push(("changed", base_codec::json_obj(changed_fs)))
+      reply(Ok(base_codec::json_obj(out_fields)))
+    }
+    if pending_fetches == 0 {
+      for c in changes {
+        let p = field(c, "path")
+        let old = field(c, "old")
+        let mode = field(c, "mode")
+        let nm = field(c, "newMode")
+        let after_mode : Option[String] = if nm == "" { None } else { Some(nm) }
+        let after : Option[Bytes] = if nm == SYNC_MODE_LINK { Some(field(c, "link").to_bytes()) } else { None }
+        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: after, after_mode: after_mode })
+      }
+      finalize()
+      return
+    }
+    let left_n : Array[Int] = [pending_fetches]
+    for c in changes {
+      let p = field(c, "path")
+      let old = field(c, "old")
+      let mode = field(c, "mode")
+      let nm = field(c, "newMode")
+      let after_mode : Option[String] = if nm == "" { None } else { Some(nm) }
+      let has_hash = match base_codec::json_get(c, "hash") { Some(Str(s)) if s != "" => true; _ => false }
+      if nm == SYNC_MODE_LINK {
+        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(field(c, "link").to_bytes()), after_mode: after_mode })
+        continue
+      }
+      if !has_hash {
+        items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: None, after_mode: after_mode })
+        continue
+      }
+      let fpath = if base_dir == "" { p } else { base_dir + "/" + p }
+      let get_req = base_codec::json_obj([
+        ("method", base_codec::json_str("file.get")),
+        ("workspace", base_codec::json_str(ws_str)),
+        ("session", base_codec::json_str(session)),
+        ("key", base_codec::json_str(key)),
+        ("path", base_codec::json_str(fpath)),
+        ("whole", base_codec::json_bool(true)),
+      ])
+      self.ask(ws, station, get_req, None, fn(gr : Result[host_mesh::PeerAnswer, String]) -> Unit {
+        match gr {
+          Ok(ans) => match ans.bytes() {
+            Some(b) if total_bytes[0] + b.length() <= BRING_BACK_PATCH_MAX => {
+              total_bytes[0] += b.length()
+              items.push(SyncPatchItem::{ path: p, old: old, mode: mode, after: Some(b), after_mode: after_mode })
+            }
+            _ => missing.push(p)
+          }
+          Err(_) => missing.push(p)
+        }
+        left_n[0] -= 1
+        if left_n[0] == 0 { finalize() }
+      })
+    }
+  })
+}
+
+// Downloads `entry.back` files and collects `entry.dir` `sync.changes` patches into
+// `<session.workspace>/station-back/<portable_component(key)>/`.
+fn Remoting::bring_back(self : Remoting, entry : base_codec::Json, reply : (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit) -> Unit {
+  let station = field(entry, "station")
+  let key = field(entry, "key")
+  let session = field(entry, "session")
+  let ws_str = field(entry, "workspace")
+  let ws : Option[String] = if ws_str == "" { None } else { Some(ws_str) }
+  let back : Array[base_codec::Json] = match base_codec::json_get(entry, "back") {
+    Some(Arr(xs)) => xs
+    _ => []
+  }
+  let dir = field(entry, "dir")
+  let prefix = field(entry, "prefix")
+  if back.length() == 0 && dir == "" {
+    reply(Ok(base_codec::json_obj([])))
+    return
+  }
+  let work = match self.db.first("SELECT workspace FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(session)]) {
+    Ok(Some(row)) => text_column(row, "workspace")
+    _ => ""
+  }
+  if work == "" {
+    reply(Ok(base_codec::json_obj([("error", base_codec::json_str("the session is gone"))])))
+    return
+  }
+  let dest = work + "/station-back/" + station_sessions_host::portable_component(key)
+  let out_fields : Array[(String, base_codec::Json)] = []
+  if back.length() == 0 {
+    self.bring_back_dir_changes(ws, ws_str, station, session, key, work, dir, prefix, out_fields, reply)
+    return
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("task.files")),
+    ("workspace", base_codec::json_str(ws_str)),
+    ("session", base_codec::json_str(session)),
+    ("key", base_codec::json_str(key)),
+    ("paths", base_codec::json_arr(back)),
+  ])
+  self.ask(ws, station, req, None, fn(r : Result[host_mesh::PeerAnswer, String]) -> Unit {
+    let found = match r {
+      Ok(a) => a.json()
+      Err(e) => { reply(Err(rpc_err(e))); return }
+    }
+    let base_dir = field(found, "base")
+    let fprefix = if base_dir == "" { "" } else { base_dir + "/" }
+    let files_list : Array[(String, Bool)] = []
+    match base_codec::json_get(found, "files") {
+      Some(Arr(rows)) => {
+        for row in rows {
+          match row {
+            Arr(pair) if pair.length() >= 2 => {
+              let p = match pair[0] { Str(s) => s; _ => "" }
+              let ok = match pair[1] { Null => false; _ => true }
+              if p != "" { files_list.push((p, ok)) }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let got : Array[base_codec::Json] = []
+    let missing : Array[base_codec::Json] = []
+    let validated : Array[(String, String)] = []
+    for item in files_list {
+      let (rel, ok) = item
+      if !ok {
+        missing.push(base_codec::json_str(rel + ": not there"))
+      } else {
+        match bring_back_target_path(work, key, rel) {
+          Ok(target) => validated.push((rel, target))
+          Err(e) => missing.push(base_codec::json_str(rel + ": " + e))
+        }
+      }
+    }
+    let finish_back = fn() -> Unit {
+      let shown : Array[base_codec::Json] = []
+      let lim = if got.length() < 50 { got.length() } else { 50 }
+      for i in 0..<lim { shown.push(got[i]) }
+      out_fields.push(("files", base_codec::json_obj([
+        ("dir", base_codec::json_str(dest)),
+        ("count", base_codec::json_int(got.length())),
+        ("files", base_codec::json_arr(shown)),
+        ("missing", base_codec::json_arr(missing)),
+      ])))
+      self.bring_back_dir_changes(ws, ws_str, station, session, key, work, dir, prefix, out_fields, reply)
+    }
+    if validated.length() == 0 { finish_back(); return }
+    let real_work = match station_sys::realpath(work) {
+      Some(rr) => rr
+      None => {
+        for item in validated { missing.push(base_codec::json_str(item.0 + ": workspace missing")) }
+        finish_back()
+        return
+      }
+    }
+    let left : Array[Int] = [validated.length()]
+    for item in validated {
+      let (rel, target) = item
+      let dst_rel = if target.starts_with(real_work + "/") {
+        target.slice(real_work.length() + 1, target.length())
+      } else if target.starts_with(work + "/") {
+        target.slice(work.length() + 1, target.length())
+      } else {
+        missing.push(base_codec::json_str(rel + ": escapes workspace"))
+        left[0] -= 1
+        if left[0] == 0 { finish_back() }
+        continue
+      }
+      let base_fields : Array[(String, base_codec::Json)] = [
+        ("method", base_codec::json_str("file.get")),
+        ("workspace", base_codec::json_str(ws_str)),
+        ("session", base_codec::json_str(session)),
+        ("key", base_codec::json_str(key)),
+        ("path", base_codec::json_str(fprefix + rel)),
+      ]
+      self.download_file_under_root(ws, station, base_fields, real_work, dst_rel, "", 0L, 0L, -1L, true, fn(gr : Result[Int64, String]) -> Unit {
+        match gr {
+          Ok(_) => got.push(base_codec::json_str(rel))
+          Err(e) => missing.push(base_codec::json_str(rel + ": " + e))
+        }
+        left[0] -= 1
+        if left[0] == 0 { finish_back() }
+      })
+    }
+  })
+}

@@ -1,4 +1,4 @@
-// The MoonBit builder of the sign-in lookup (station/mb, src/signin) indexes an older session's sign-ins as
+// The reader's builder of the sign-in lookup (stillfail-pion) indexes an older session's sign-ins as
 // `stepSigninSaveIndex` does: the same answers, lookup and progress, batch by batch, with sign-ins added and changed
 // behind and ahead of the cursor.
 import assert from "node:assert/strict";
@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { installSigninSaveIndex, stepSigninSaveIndex } from "./reference/backfill/signin-save-index.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A store's sign-ins: 300 of one session over three statuses (most naming a save), 100 of another, the lookup made
 /// over them, none indexed.
@@ -41,8 +41,8 @@ function writes(f: ReturnType<typeof old>, n: number) {
 const tables = (db: DatabaseSync) => JSON.stringify([db.prepare("SELECT * FROM signin_save_lookup ORDER BY ask").all(),
   db.prepare("SELECT * FROM signin_save_progress ORDER BY session").all()]);
 
-test("the MoonBit builder indexes an older session's sign-ins as stepSigninSaveIndex does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder indexes an older session's sign-ins as stepSigninSaveIndex does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "signin-save", "--db", mb.path]);
   try {

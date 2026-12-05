@@ -3,7 +3,7 @@
 // the phone, with a fake adb (test/fake/adb) — never a real device.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -11,7 +11,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Clock, Duration, Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
-import { GRACE, PORTS, RETRY, SETTLE, SILENT_MS, Shares, answerAdb, bind, isPackage, keepTcp, text, usualPort } from "../src/adb/link.ts";
+import { GRACE, PORTS, RETRY, SETTLE, SILENT_MS, Shares, adbPath, adbPathAsync, answerAdb, bind, isPackage, keepTcp, text, usualPort } from "../src/adb/link.ts";
+import { GrantServers } from "../src/adb/servers.ts";
 import type { Viewer } from "../src/mesh/credential.ts";
 import type { Connection, Stream } from "../src/mesh/native.ts";
 import { Reader, writeLine } from "../src/mesh/serve.ts";
@@ -803,6 +804,105 @@ test("adbd's plain port is asked for once a boot, and not where the phone is hel
     assert.equal(adb.calls().length, calls);
   } finally {
     await shares.close();
+  }
+});
+
+test("granted phone without adb reports missing and connects in the same grant once adb appears", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "adb-granted-missing-"));
+  const callsPath = join(dir, "calls");
+  // Fake adb that serves `adb -P <port> server nodaemon` and succeeds on connect/get-state.
+  const adbScript = join(dir, "adb");
+  writeFileSync(
+    adbScript,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const net = require("node:net");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");
+if (args[2] === "server" && args[3] === "nodaemon") {
+  net.createServer((c) => c.destroy()).listen(Number(args[1]), "127.0.0.1");
+} else if (args.includes("get-state")) {
+  process.stdout.write(fs.existsSync(${JSON.stringify(join(dir, "connected"))}) ? "device\\n" : "offline\\n");
+} else if (args.includes("connect")) {
+  fs.writeFileSync(${JSON.stringify(join(dir, "connected"))}, "1");
+  process.stdout.write("connected\\n");
+}
+`,
+    { mode: 0o755 },
+  );
+
+  let currentAdb: string | null = null;
+  const servers = new GrantServers(() => currentAdb);
+  const time = testClock();
+  const shares = testShares({
+    adb: () => currentAdb,
+    limits: UNLIMITED,
+    clock: time.clock,
+    granted: () => ["g1"],
+    servers,
+  });
+  const stream = new Memory();
+  let offer: Promise<void> | null = null;
+  try {
+    offer = answerAdb(shares, nowhere, viewer, asking({ op: "share", phone: PHONE, device: "Pixel 8" }), stream as unknown as Stream);
+    const missing = await until(() => stream.lines().find((l) => l.adb === "missing"));
+    assert.equal(missing.message, "此 station 未安装 adb：请安装 Android platform-tools（macOS：brew install android-platform-tools）后重新共享");
+    assert.deepEqual(servers.ids(), [], "missing adb must not cache a null grant server");
+
+    // Install adb on the station without changing the grant id.
+    currentAdb = adbScript;
+    await shares.regrant(viewer.email);
+    const connected = await until(() => stream.lines().find((l) => l.adb === "connected"));
+    assert.equal(connected.serial, missing.serial);
+    assert.deepEqual(servers.ids(), ["g1"]);
+    const s = await servers.ensure("g1");
+    assert.ok(s !== null);
+    const calls = readFileSync(callsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+    assert.ok(calls.some((c) => c[0] === "-P" && c[1] === String(s.port) && c[2] === "connect" && c[3] === missing.serial));
+
+    await stream.reset();
+    await time.asleep(GRACE);
+    await time.adjust(GRACE);
+    await offer;
+  } finally {
+    await servers.close();
+    await shares.close();
+    await time.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("adbPathAsync awaits the off-thread refresh when adb is installed after a cached null", {
+  skip: process.platform === "win32" || ["/opt/homebrew/bin/adb", "/usr/local/bin/adb", "/usr/bin/adb"].some((p) => existsSync(p)),
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "adb-path-async-"));
+  const saved = {
+    PATH: process.env.PATH,
+    ANDROID_HOME: process.env.ANDROID_HOME,
+    ANDROID_SDK_ROOT: process.env.ANDROID_SDK_ROOT,
+    HOME: process.env.HOME,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+  };
+  try {
+    process.env.PATH = dir;
+    delete process.env.ANDROID_HOME;
+    delete process.env.ANDROID_SDK_ROOT;
+    process.env.HOME = dir;
+    delete process.env.LOCALAPPDATA;
+
+    // Initial lookup caches null for this environment.
+    assert.equal(adbPath(), null);
+    // Install adb into the already-configured PATH directory.
+    const bin = join(dir, "adb");
+    writeFileSync(bin, "#!/bin/sh\n", { mode: 0o755 });
+    // First async lookup sees the newly installed binary immediately instead of returning stale null.
+    assert.equal(await adbPathAsync(), bin);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

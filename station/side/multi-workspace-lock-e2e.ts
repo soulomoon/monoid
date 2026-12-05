@@ -11,7 +11,7 @@
 // It prints a line per check and a table at the end, and exits 1 if any check failed. Real processes and a real relay:
 // a side test (scripts/side.sh), not one of the deterministic ones.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const CORE = "../../client/core-ts/src/hosts/node.ts";
 type CoreAuth = { needsAuth(name: string): boolean; whenReady(): Promise<void>; takeMessage(m: unknown): boolean; callAuth(name: string, params: unknown): unknown };
@@ -54,6 +54,21 @@ async function startCloud() {
   if (!up) throw new Error("the dev cloud did not start");
   cloud = p;
 }
+async function stopCloud() {
+  if (!cloud) return;
+  const p = cloud;
+  cloud = null;
+  if (p.exitCode !== null || p.signalCode !== null) return;
+  await new Promise<void>((r) => {
+    const t = setTimeout(r, 1500);
+    t.unref();
+    p.once("exit", () => {
+      clearTimeout(t);
+      r();
+    });
+    p.kill();
+  });
+}
 type Account = { sub: string; email: string; access: string };
 const account = async (user: string): Promise<Account> => (await fetch(`${ORIGIN}/__dev/account?user=${user}`)).json() as Promise<Account>;
 async function api(who: Account, method: string, path: string, body?: unknown): Promise<any> {
@@ -75,12 +90,49 @@ const joinedLock = (ws: string): any[] | null => {
   const path = join(data, "mesh/locks", `${ws}.json`);
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).entries : null;
 };
-function stopStation() {
+let stationProc: ChildProcess | null = null;
+function hasWorkProcs(): boolean {
+  try {
+    execFileSync("pgrep", ["-f", `${WORK}/`], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function stopStation() {
+  if (stationProc) {
+    try {
+      stationProc.kill("SIGTERM");
+    } catch {
+      // Already exited.
+    }
+  }
   try {
     execFileSync("pkill", ["-f", `${WORK}/`], { stdio: "ignore" });
   } catch {
     // None left.
   }
+  const deadline = Date.now() + 1500;
+  let escalated = false;
+  while (Date.now() < deadline) {
+    const trackedAlive = stationProc !== null && stationProc.exitCode === null && stationProc.signalCode === null;
+    if (!trackedAlive && !hasWorkProcs()) break;
+    if (!escalated && deadline - Date.now() <= 1000) {
+      escalated = true;
+      try {
+        stationProc?.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      try {
+        execFileSync("pkill", ["-9", "-f", `${WORK}/`], { stdio: "ignore" });
+      } catch {
+        // None left.
+      }
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  stationProc = null;
 }
 
 function core(name: string) {
@@ -110,7 +162,7 @@ function core(name: string) {
 }
 
 async function main() {
-  stopStation();
+  await stopStation();
   rmSync(WORK, { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
   say("dev cloud; alice's station in Dev; workspaces Lab and Open");
@@ -127,7 +179,12 @@ async function main() {
   writeFileSync(join(data, "config.json"), JSON.stringify({ autoUpdate: false, maxNudges: 0, autoArchiveDays: 0, profiles: [{ id: "fake", runtime: "claude", home: "homes/fake", models: ["claude-opus-4-1"] }] }));
   writeFileSync(join(data, "homes/fake/.credentials.json"), "{}");
   const station = state().station as string;
-  spawn(native("launcher"), ["run", "--app", app, "--data", data], { env: env(), stdio: ["ignore", openSync(join(dir, "station.log"), "a"), openSync(join(dir, "station.log"), "a")] });
+  const stationLog = openSync(join(dir, "station.log"), "a");
+  try {
+    stationProc = spawn(native("launcher"), ["run", "--app", app, "--data", data], { env: env(), stdio: ["ignore", stationLog, stationLog] });
+  } finally {
+    closeSync(stationLog);
+  }
   await until(async () => online(), "station online");
 
   say("alice locks Dev (the station pins it) and Lab");
@@ -169,7 +226,7 @@ try {
 } catch (e) {
   console.error("e2e stopped:", e);
 } finally {
-  (cloud as ChildProcess | null)?.kill();
-  stopStation();
+  await stopCloud();
+  await stopStation();
 }
 process.exit(ok ? 0 : 1);

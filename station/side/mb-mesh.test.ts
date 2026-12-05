@@ -1,4 +1,4 @@
-// The station's endpoint kept by the MoonBit front (station/mb's src/front/mesh.mbt, station/src/mesh/front.ts) against
+// The station's endpoint kept by the reader's front (stillfail-pion, station/src/mesh/front.ts) against
 // the addon's own: the same scenario run on each, a device's endpoint (the addon's) dialing the station, and what each
 // side saw compared, step for step: who connected and on what, a stream's bytes both ways, its end, a reset and its
 // code, what a stream's end is acknowledged with, a stream one way, why a connection went. Then what only the front
@@ -13,7 +13,7 @@ import { closeSync, constants, existsSync, mkdtempSync, openSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { Front, Incoming, withFront } from "../src/mesh/front.ts";
 import { createServer } from "node:net";
 import { hearLines } from "../src/ops/log.ts";
@@ -22,8 +22,8 @@ import type { Socket } from "node:net";
 import { type Connection, type Endpoint, type Mesh, type Stream, loadMesh } from "../src/mesh/native.ts";
 import type { MeshDescriptor } from "../src/mesh/endpoint.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program is not built here (station/mb/build.sh)" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 const ALPN = Buffer.from("stillfail/test/1");
 
 /// The front, listening at a socket of its own; what stops it.

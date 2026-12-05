@@ -1,0 +1,771 @@
+import "base_codec"
+import "comma_proto"
+import "connects_proto"
+import "crypto"
+import "group_proto"
+import "http"
+
+// ── Fatal Auth Classification & Bounded Exponential Backoff ──
+
+pub let INITIAL_BACKOFF_MS : Int64 = 1000L
+pub let MAX_BACKOFF_MS : Int64 = 60000L
+pub let COMMA_TASKS_VERSION : Int = 2
+pub let COMMA_TOOLS_PROTOCOL : String = "comma/tools/1"
+pub let GROUP_IM_ALPN : String = "im/2"
+
+pub enum SocketEvent {
+  Opened(String)
+  Closed(String)
+  AuthFailed(String)
+  TransientError(String)
+}
+
+pub fn is_fatal_auth_error(kind : connects_proto::ConnectKind, code : String) -> Bool {
+  let c = http::ascii_lower(code.trim())
+  match kind {
+    Slack =>
+    c == "invalid_auth" ||
+    c == "account_inactive" ||
+    c == "token_revoked" ||
+    c == "not_authed" ||
+    c == "invalid_app_token" ||
+    c == "token_expired"
+    Feishu =>
+    c == "invalid_auth" ||
+    c == "app_id_invalid" ||
+    c == "invalid_app_secret" ||
+    c == "99991663" ||
+    c == "99991664" ||
+    c == "10003" ||
+    c == "10014"
+    Group =>
+    c == "invalid_auth" || c == "device_removed" || c == "invalid_code" || c == "refused"
+    Comma =>
+    c == "invalid_auth" || c == "unauthorized" || c == "token_revoked"
+  }
+}
+
+pub fn next_backoff(attempts : Int) -> Int64 {
+  let mut ms = INITIAL_BACKOFF_MS
+  let mut i = 0
+  while i < attempts && ms < MAX_BACKOFF_MS {
+    ms = ms * 2L
+    if ms > MAX_BACKOFF_MS { ms = MAX_BACKOFF_MS }
+    i = i + 1
+  }
+  ms
+}
+
+fn kind_eq(a : connects_proto::ConnectKind, b : connects_proto::ConnectKind) -> Bool {
+  match (a, b) {
+    (Slack, Slack) => true
+    (Feishu, Feishu) => true
+    (Group, Group) => true
+    (Comma, Comma) => true
+    _ => false
+  }
+}
+
+// ── Strict URL Normalization & Slack Host Validation (station/src/slack/web.ts:124) ──
+
+struct ParsedUrl {
+  scheme : String
+  host : String
+  origin : String
+  canonical : String
+}
+
+fn parse_port_digits(s : String) -> Result[Int, String] {
+  if s == "" || s.length() > 5 { return Err("invalid port") }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return Err("non-digit port") }
+    v = v * 10 + (c - 48)
+  }
+  if v < 1 || v > 65535 { return Err("port out of range") }
+  Ok(v)
+}
+
+fn parse_and_normalize_url(raw : String) -> Result[ParsedUrl, String] {
+  if raw == "" { return Err("empty url") }
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    // Explicitly reject control chars, whitespace, and backslash (\) to prevent parser confusion.
+    if c <= 32 || c == 127 || c == 92 {
+      return Err("invalid character in url")
+    }
+  }
+  let sep = raw.index_of("://")
+  if sep <= 0 { return Err("invalid url: missing scheme") }
+  let scheme = http::ascii_lower(raw.slice(0, sep))
+  if scheme != "http" && scheme != "https" { return Err("unsupported scheme: " + scheme) }
+  let rest = raw.slice(sep + 3, raw.length())
+  if rest == "" { return Err("invalid url: empty authority") }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  let authority = rest.slice(0, end)
+  let tail = rest.slice(end, rest.length())
+  if authority == "" || authority.contains("@") { return Err("invalid url authority") }
+  let colon = authority.index_of(":")
+  let (raw_host, port_opt) = if colon < 0 {
+    (authority, None)
+  } else {
+    let h = authority.slice(0, colon)
+    let p_str = authority.slice(colon + 1, authority.length())
+    if p_str.contains(":") { return Err("invalid url authority") }
+    let p = parse_port_digits(p_str)?
+    (h, Some(p))
+  }
+  let host = http::ascii_lower(raw_host)
+  if host == "" || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+    return Err("invalid url host")
+  }
+  for i in 0..<host.length() {
+    let c = host.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46
+    if !ok { return Err("invalid host character") }
+  }
+  let is_default_port = match port_opt {
+    None => true
+    Some(p) => (scheme == "https" && p == 443) || (scheme == "http" && p == 80)
+  }
+  let norm_auth = match port_opt {
+    Some(p) if !is_default_port => host + ":" + p.to_string()
+    _ => host
+  }
+  let norm_tail = if tail == "" { "/" } else if tail.starts_with("/") { tail } else { "/" + tail }
+  let origin = scheme + "://" + norm_auth
+  let canonical = origin + norm_tail
+  Ok(ParsedUrl::{ scheme: scheme, host: host, origin: origin, canonical: canonical })
+}
+
+pub fn validate_slack_download_url(url : String, configured_base : String) -> Result[String, String] {
+  let parsed = parse_and_normalize_url(url)?
+  let is_slack_host = parsed.scheme == "https" &&
+  (parsed.host == "slack.com" ||
+    parsed.host.ends_with(".slack.com") ||
+    parsed.host.ends_with(".slack-edge.com"))
+  if is_slack_host { return Ok(parsed.canonical) }
+  if configured_base != "" {
+    let base_parsed = parse_and_normalize_url(configured_base)?
+    if parsed.origin == base_parsed.origin { return Ok(parsed.canonical) }
+  }
+  Err("refusing Slack Bearer on untrusted download origin: " + parsed.origin)
+}
+
+// ── Channel Record & Socket Event State Machine ──
+
+pub struct ChannelRecord {
+  pub id : String
+  pub kind : connects_proto::ConnectKind
+  pub enabled : Bool
+  pub mut has_tokens : Bool
+  pub bot_token : String
+  pub base_url : String
+  pub mut connected : Bool
+  pub mut status : connects_proto::ConnectStatusKind
+  pub mut bot_user_id : String
+  pub mut last_error : Option[String]
+  pub mut auth_stopped : Bool
+  pub mut reconnect_attempts : Int
+  pub mut next_backoff_ms : Option[Int64]
+  pub mut stop_callback_fired : Bool
+  pub mut group_channel : Option[GroupChannel]
+}
+
+pub fn ChannelRecord::new(
+  id : String,
+  kind : connects_proto::ConnectKind,
+  enabled : Bool,
+  bot_token : String,
+  base_url : String,
+) -> ChannelRecord {
+  let has_tokens = bot_token != ""
+  let status = if !enabled {
+    connects_proto::ConnectStatusKind::Disabled
+  } else if !has_tokens {
+    connects_proto::ConnectStatusKind::NoTokens
+  } else {
+    connects_proto::ConnectStatusKind::Starting
+  }
+  ChannelRecord::{
+    id: id,
+    kind: kind,
+    enabled: enabled,
+    has_tokens: has_tokens,
+    bot_token: bot_token,
+    base_url: base_url,
+    connected: false,
+    status: status,
+    bot_user_id: "",
+    last_error: None,
+    auth_stopped: false,
+    reconnect_attempts: 0,
+    next_backoff_ms: None,
+    stop_callback_fired: false,
+    group_channel: None,
+  }
+}
+
+pub fn ChannelRecord::set_group_device_seed(
+  self : ChannelRecord,
+  seed : Bytes,
+  member : String,
+) -> Result[Unit, String] {
+  if seed.length() != 32 {
+    return Err("group device signing key must be 32 bytes")
+  }
+  let gc = GroupChannel::new(self.id, seed)
+  gc.member = member
+  self.bot_user_id = member
+  self.has_tokens = true
+  self.group_channel = Some(gc)
+  Ok(())
+}
+
+pub fn ChannelRecord::mark_connected(self : ChannelRecord, bot_user_id : String) -> Unit {
+  self.connected = true
+  self.status = connects_proto::ConnectStatusKind::Connected
+  self.bot_user_id = bot_user_id
+  self.last_error = None
+  self.auth_stopped = false
+  self.reconnect_attempts = 0
+  self.next_backoff_ms = None
+  self.stop_callback_fired = false
+}
+
+// Returns true if the caller may schedule a reconnect; returns false when
+// fatal auth (e.g. invalid_auth) permanently halts reconnection.
+pub fn ChannelRecord::record_error(self : ChannelRecord, error : String) -> Bool {
+  self.connected = false
+  self.last_error = Some(error)
+  if is_fatal_auth_error(self.kind, error) {
+    self.status = connects_proto::ConnectStatusKind::StoppedAuth
+    self.auth_stopped = true
+    self.next_backoff_ms = None
+    return false
+  }
+  let wait = next_backoff(self.reconnect_attempts)
+  self.reconnect_attempts = self.reconnect_attempts + 1
+  self.status = connects_proto::ConnectStatusKind::Reconnecting
+  self.next_backoff_ms = Some(wait)
+  true
+}
+
+// Drives overview `connected` status and stop-reconnect callback from real socket events.
+pub fn ChannelRecord::on_socket_event(self : ChannelRecord, ev : SocketEvent, on_stop_reconnect : () -> Unit) -> Bool {
+  match ev {
+    Opened(bot_uid) => {
+      self.mark_connected(bot_uid)
+      true
+    }
+    Closed(reason) => {
+      let retry = self.record_error(reason)
+      if !retry && !self.stop_callback_fired {
+        self.stop_callback_fired = true
+        on_stop_reconnect()
+      }
+      retry
+    }
+    AuthFailed(code) => {
+      self.connected = false
+      self.last_error = Some(code)
+      self.status = connects_proto::ConnectStatusKind::StoppedAuth
+      self.auth_stopped = true
+      self.next_backoff_ms = None
+      if !self.stop_callback_fired {
+        self.stop_callback_fired = true
+        on_stop_reconnect()
+      }
+      false
+    }
+    TransientError(err) => {
+      let retry = self.record_error(err)
+      if !retry && !self.stop_callback_fired {
+        self.stop_callback_fired = true
+        on_stop_reconnect()
+      }
+      retry
+    }
+  }
+}
+
+pub fn ChannelRecord::should_reconnect(self : ChannelRecord) -> Bool {
+  self.enabled && self.has_tokens && !self.connected && !self.auth_stopped
+}
+
+pub fn ChannelRecord::overview(self : ChannelRecord) -> connects_proto::ConnectOverview {
+  connects_proto::ConnectOverview::{
+    id: self.id,
+    kind: self.kind,
+    connected: self.connected,
+    status: self.status,
+    bot_user_id: self.bot_user_id,
+    last_error: self.last_error,
+    auth_stopped: self.auth_stopped,
+    reconnect_attempts: self.reconnect_attempts,
+    next_backoff_ms: self.next_backoff_ms,
+  }
+}
+
+// ── Outbound Request Builders (dispatched strictly by registered ch.kind) ──
+
+pub fn build_outbound_request(
+  ch : ChannelRecord,
+  req : connects_proto::ConnectOutboundReq,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  if !kind_eq(ch.kind, req.kind) {
+    return Err("connect kind mismatch with registered channel")
+  }
+  if ch.auth_stopped { return Err("connect stopped due to fatal auth error") }
+  if !ch.has_tokens { return Err("connect has no credentials") }
+  match ch.kind {
+    Slack => build_slack_outbound(ch, req)
+    Feishu => build_feishu_outbound(ch, req)
+    Group => build_group_outbound(ch, req)
+    Comma => build_comma_outbound(ch, req)
+  }
+}
+
+fn build_slack_outbound(
+  ch : ChannelRecord,
+  req : connects_proto::ConnectOutboundReq,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  let base = if ch.base_url == "" { "https://slack.com/api" } else { ch.base_url }
+  let auth = "Bearer " + ch.bot_token
+  match req.action {
+    Edit => {
+      let ts = match req.message_ts { Some(v) if v != "" => v; _ => return Err("slack edit requires messageTs") }
+      let text = req.text.unwrap_or("")
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("channel", base_codec::json_str(req.channel)),
+        ("ts", base_codec::json_str(ts)),
+        ("text", base_codec::json_str(text)),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "POST",
+        url: base + "/chat.update",
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+    CardEnded => {
+      let ts = match req.message_ts { Some(v) if v != "" => v; _ => return Err("slack card_ended requires messageTs") }
+      let reason = req.card_end_reason.unwrap_or("closed")
+      let text = req.text.unwrap_or("")
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("channel", base_codec::json_str(req.channel)),
+        ("ts", base_codec::json_str(ts)),
+        ("text", base_codec::json_str(text)),
+        ("blocks", base_codec::json_arr([
+          base_codec::json_obj([
+            ("type", base_codec::json_str("context")),
+            ("elements", base_codec::json_arr([
+              base_codec::json_obj([
+                ("type", base_codec::json_str("mrkdwn")),
+                ("text", base_codec::json_str(reason)),
+              ]),
+            ])),
+          ]),
+        ])),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "POST",
+        url: base + "/chat.update",
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+    Download => {
+      let raw_url = match req.file_url { Some(v) if v != "" => v; _ => return Err("slack download requires fileUrl") }
+      let safe_url = validate_slack_download_url(raw_url, ch.base_url)?
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "GET",
+        url: safe_url,
+        auth_header: auth,
+        content_type: "",
+        body: "",
+      })
+    }
+    Post => {
+      let text = req.text.unwrap_or("")
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("channel", base_codec::json_str(req.channel)),
+        ("thread_ts", base_codec::json_str(req.thread_ts)),
+        ("text", base_codec::json_str(text)),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "POST",
+        url: base + "/chat.postMessage",
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+  }
+}
+
+// Aligned with station/src/feishu/surface.ts:580,587 (`msg_type: "post"` on edit, card JSON on card_ended).
+fn build_feishu_outbound(
+  ch : ChannelRecord,
+  req : connects_proto::ConnectOutboundReq,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  let base = if ch.base_url == "" { "https://open.feishu.cn/open-apis" } else { ch.base_url }
+  let auth = "Bearer " + ch.bot_token
+  match req.action {
+    Edit => {
+      let mid = match req.message_ts { Some(v) if v != "" => v; _ => return Err("feishu edit requires messageTs") }
+      let text = req.text.unwrap_or("")
+      let post_content = base_codec::json_stringify(base_codec::json_obj([
+        ("zh_cn", base_codec::json_obj([
+          ("content", base_codec::json_arr([
+            base_codec::json_arr([
+              base_codec::json_obj([
+                ("tag", base_codec::json_str("text")),
+                ("text", base_codec::json_str(text)),
+              ]),
+            ]),
+          ])),
+        ])),
+      ]))
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("msg_type", base_codec::json_str("post")),
+        ("content", base_codec::json_str(post_content)),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "PUT",
+        url: base + "/im/v1/messages/" + mid,
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+    CardEnded => {
+      let mid = match req.message_ts { Some(v) if v != "" => v; _ => return Err("feishu card_ended requires messageTs") }
+      let reason = req.card_end_reason.unwrap_or("closed")
+      let said = req.text.unwrap_or("")
+      let card_json = base_codec::json_stringify(base_codec::json_obj([
+        ("schema", base_codec::json_str("2.0")),
+        ("body", base_codec::json_obj([
+          ("elements", base_codec::json_arr([
+            base_codec::json_obj([
+              ("tag", base_codec::json_str("markdown")),
+              ("content", base_codec::json_str(said)),
+            ]),
+            base_codec::json_obj([
+              ("tag", base_codec::json_str("markdown")),
+              ("content", base_codec::json_str("_" + reason + "_")),
+            ]),
+          ])),
+        ])),
+      ]))
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("content", base_codec::json_str(card_json)),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "PATCH",
+        url: base + "/im/v1/messages/" + mid,
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+    Download => {
+      let mid = match req.message_ts { Some(v) if v != "" => v; _ => return Err("feishu download requires messageTs") }
+      let fid = match req.file_id { Some(v) if v != "" => v; _ => return Err("feishu download requires fileId") }
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "GET",
+        url: base + "/im/v1/messages/" + mid + "/resources/" + fid + "?type=file",
+        auth_header: auth,
+        content_type: "",
+        body: "",
+      })
+    }
+    Post => {
+      let text = req.text.unwrap_or("")
+      let body = base_codec::json_stringify(base_codec::json_obj([
+        ("receive_id", base_codec::json_str(req.channel)),
+        ("msg_type", base_codec::json_str("text")),
+        ("content", base_codec::json_str(base_codec::json_stringify(base_codec::json_obj([
+          ("text", base_codec::json_str(text)),
+        ])))),
+      ]))
+      Ok(connects_proto::ConnectOutboundBuilt::{
+        method: "POST",
+        url: base + "/im/v1/messages?receive_id_type=chat_id",
+        auth_header: auth,
+        content_type: "application/json; charset=utf-8",
+        body: body,
+      })
+    }
+  }
+}
+
+// Aligned with station/src/group/surface.ts:299,582,599,791,888 & event.ts:
+// single signing implementation via configured 32-byte Ed25519 device key in `GroupChannel`.
+fn build_group_outbound(
+  ch : ChannelRecord,
+  req : connects_proto::ConnectOutboundReq,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  let gc = match ch.group_channel {
+    Some(g) => g
+    None => return Err("group device signing key is not configured")
+  }
+  if gc.member == "" && ch.bot_user_id != "" {
+    gc.member = ch.bot_user_id
+  }
+  let text = req.text.unwrap_or("")
+  let (kind, body) = match req.action {
+    Post => ("msg.post", base_codec::json_obj([("text", base_codec::json_str(text))]))
+    Edit => {
+      let target = match req.message_ts {
+        Some(t) if t != "" => t
+        _ => return Err("group msg.edit requires target event id in messageTs")
+      }
+      (
+        "msg.edit",
+        base_codec::json_obj([
+          ("target", base_codec::json_str(target)),
+          ("text", base_codec::json_str(text)),
+        ]),
+      )
+    }
+    CardEnded => ("card_ended", base_codec::json_obj([("text", base_codec::json_str(text))]))
+    Download => ("download", base_codec::json_obj([("text", base_codec::json_str(text))]))
+  }
+  let next_seq = gc.space_dseq.get(req.channel).unwrap_or(0L) + 1L
+  let built = gc.build_signed_post_events(req.channel, req.thread_ts, kind, body, next_seq * 1000L, 0L)?
+  Ok(connects_proto::ConnectOutboundBuilt::{
+    method: built.method,
+    url: built.url,
+    auth_header: if ch.bot_token != "" { "Bearer " + ch.bot_token } else { "" },
+    content_type: built.content_type,
+    body: built.body,
+  })
+}
+
+// Aligned with station/src/comma/surface.ts:623: {id, type: "request", method, params}.
+fn build_comma_outbound(
+  ch : ChannelRecord,
+  req : connects_proto::ConnectOutboundReq,
+) -> Result[connects_proto::ConnectOutboundBuilt, String] {
+  let env = comma_proto::CommaWsEnvelope::{
+    id: req.message_ts.unwrap_or("req-1"),
+    msg_type: "request",
+    method: "task.post",
+    params: base_codec::json_obj([
+      ("task", base_codec::json_str(req.thread_ts)),
+      ("text", base_codec::json_str(req.text.unwrap_or(""))),
+    ]),
+  }
+  Ok(connects_proto::ConnectOutboundBuilt::{
+    method: "WS",
+    url: ch.base_url,
+    auth_header: "Bearer " + ch.bot_token,
+    content_type: "application/json",
+    body: env.to_json(),
+  })
+}
+
+// ── Group Canonical JSON & Ed25519 Signing (byte-for-byte with station/src/group/event.ts) ──
+
+fn moon_order_lt(a : String, b : String) -> Bool {
+  if a.length() != b.length() { return a.length() < b.length() }
+  for i in 0..<a.length() {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca != cb { return ca < cb }
+  }
+  false
+}
+
+fn canon_escape_str(s : String) -> String {
+  let sb = StringBuilder()
+  let hex = "0123456789abcdef"
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 { sb.write_string("\\\"") }
+    else if c == 92 { sb.write_string("\\\\") }
+    else if c == 10 { sb.write_string("\\n") }
+    else if c == 13 { sb.write_string("\\r") }
+    else if c == 9 { sb.write_string("\\t") }
+    else if c < 32 {
+      sb.write_string("\\u00")
+      sb.write_string(hex.slice(c / 16, c / 16 + 1))
+      sb.write_string(hex.slice(c % 16, c % 16 + 1))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+pub fn group_canonical_json(j : base_codec::Json) -> String {
+  match j {
+    Null => "null"
+    Bool(true) => "true"
+    Bool(false) => "false"
+    Num(_, repr) => repr
+    Str(s) => canon_escape_str(s)
+    Arr(items) => {
+      let sb = StringBuilder()
+      sb.write_string("[")
+      for i in 0..<items.length() {
+        if i > 0 { sb.write_string(",") }
+        sb.write_string(group_canonical_json(items[i]))
+      }
+      sb.write_string("]")
+      sb.to_string()
+    }
+    Obj(fields) => {
+      let sorted : Array[(String, base_codec::Json)] = []
+      for kv in fields { sorted.push(kv) }
+      // Insertion sort by MoonBit string order (length first, then code unit).
+      for i in 1..<sorted.length() {
+        let cur = sorted[i]
+        let mut j_idx = i
+        while j_idx > 0 && moon_order_lt(cur.0, sorted[j_idx - 1].0) {
+          sorted[j_idx] = sorted[j_idx - 1]
+          j_idx = j_idx - 1
+        }
+        sorted[j_idx] = cur
+      }
+      let sb = StringBuilder()
+      sb.write_string("{")
+      for i in 0..<sorted.length() {
+        if i > 0 { sb.write_string(",") }
+        sb.write_string(canon_escape_str(sorted[i].0))
+        sb.write_string(":")
+        sb.write_string(group_canonical_json(sorted[i].1))
+      }
+      sb.write_string("}")
+      sb.to_string()
+    }
+  }
+}
+
+pub fn group_unsigned_json(frame : group_proto::GroupEventFrame) -> base_codec::Json {
+  let h0 = if frame.hlc.length() >= 1 { frame.hlc[0] } else { 0L }
+  let h1 = if frame.hlc.length() >= 2 { frame.hlc[1] } else { 0L }
+  base_codec::json_obj([
+    ("v", base_codec::json_int(2)),
+    ("space", base_codec::json_str(frame.space)),
+    ("author", base_codec::json_str(frame.author)),
+    ("device", base_codec::json_str(frame.device)),
+    ("dseq", base_codec::json_int64(frame.dseq)),
+    ("hlc", base_codec::json_arr([base_codec::json_int64(h0), base_codec::json_int64(h1)])),
+    ("prev", base_codec::json_str(frame.prev)),
+    ("topic", base_codec::json_str(frame.topic)),
+    ("kind", base_codec::json_str(frame.kind)),
+    ("enc", base_codec::json_int(0)),
+    ("body", frame.body),
+  ])
+}
+
+pub fn group_signed_text(frame : group_proto::GroupEventFrame) -> String {
+  group_canonical_json(group_unsigned_json(frame))
+}
+
+pub fn group_event_id(frame : group_proto::GroupEventFrame) -> String {
+  crypto::sha256_hex(group_signed_text(frame).to_bytes())
+}
+
+pub fn sign_group_event(seed : Bytes, frame : group_proto::GroupEventFrame) -> Result[group_proto::GroupEventFrame, String] {
+  let pub_bytes = match crypto::ed25519_public_key(seed) {
+    Ok(b) => b
+    Err(_) => return Err("ed25519 public key failed")
+  }
+  let device_hex = crypto::bytes_to_hex(pub_bytes)
+  let h0 = if frame.hlc.length() >= 1 { frame.hlc[0] } else { 0L }
+  let h1 = if frame.hlc.length() >= 2 { frame.hlc[1] } else { 0L }
+  let unsigned = group_proto::GroupEventFrame::{
+    v: 2,
+    space: frame.space,
+    author: frame.author,
+    device: device_hex,
+    dseq: frame.dseq,
+    hlc: [h0, h1],
+    prev: frame.prev,
+    topic: frame.topic,
+    kind: frame.kind,
+    enc: 0,
+    body: frame.body,
+    sig: None,
+  }
+  let text = group_signed_text(unsigned)
+  let sig_bytes = match crypto::ed25519_sign(seed, text.to_bytes()) {
+    Ok(b) => b
+    Err(_) => return Err("ed25519 sign failed")
+  }
+  Ok(group_proto::GroupEventFrame::{
+    v: 2,
+    space: unsigned.space,
+    author: unsigned.author,
+    device: device_hex,
+    dseq: unsigned.dseq,
+    hlc: unsigned.hlc,
+    prev: unsigned.prev,
+    topic: unsigned.topic,
+    kind: unsigned.kind,
+    enc: 0,
+    body: unsigned.body,
+    sig: Some(crypto::bytes_to_hex(sig_bytes)),
+  })
+}
+
+fn hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else { -1 }
+}
+
+fn decode_hex_bytes(hex : String) -> Result[Bytes, String] {
+  if (hex.length() % 2) != 0 { return Err("invalid hex length") }
+  let n = hex.length() / 2
+  let p = ptr_alloc(if n > 0 { n.to_int64() } else { 1L })
+  for i in 0..<n {
+    let hi = hex_nibble(hex.code_unit_at(i * 2))
+    let lo = hex_nibble(hex.code_unit_at(i * 2 + 1))
+    if hi < 0 || lo < 0 {
+      ptr_free(p)
+      return Err("invalid hex character")
+    }
+    ptr_write_u8(p, i.to_int64(), (hi * 16) + lo)
+  }
+  let out = bytes_from_ptr(p, n)
+  ptr_free(p)
+  Ok(out)
+}
+
+// Verifies envelope invariants, Ed25519 signature against `device`, and returns computed event ID
+// (matching station/src/group/event.ts:136 `verified(event)` + `eventId(event)`).
+pub fn verify_group_event(frame : group_proto::GroupEventFrame) -> Result[String, String] {
+  if frame.v != 2 || frame.enc != 0 || frame.hlc.length() != 2 || frame.dseq < 1L {
+    return Err("invalid group event envelope")
+  }
+  let pk = decode_hex_bytes(frame.device)?
+  if pk.length() != 32 { return Err("invalid group event device pubkey length") }
+  let sig_hex = match frame.sig {
+    Some(s) if s != "" => s
+    _ => return Err("missing group event signature")
+  }
+  let sig = decode_hex_bytes(sig_hex)?
+  if sig.length() != 64 { return Err("invalid group event signature length") }
+  let text = group_signed_text(frame)
+  if !crypto::ed25519_verify(pk, text.to_bytes(), sig) {
+    return Err("invalid group event ed25519 signature")
+  }
+  Ok(crypto::sha256_hex(text.to_bytes()))
+}

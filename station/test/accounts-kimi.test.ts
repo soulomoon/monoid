@@ -169,8 +169,8 @@ test("Kimi Code's usage answer is its windows: the shorter ones, then the week",
     limits: [{ window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: "100", remaining: "40", resetTime: "2026-10-21T18:00:00Z" } }],
   };
   assert.deepEqual(kimiWindows(body), [
-    { label: "5 小时", usedPercent: 60, resetsAt: Date.parse("2026-10-21T18:00:00Z"), minutes: 300 },
-    { label: "每周", usedPercent: 20, resetsAt: Date.parse("2026-10-28T00:00:00Z"), minutes: 7 * 24 * 60 },
+    { label: "5 小时", kind: "rolling", usedPercent: 60, resetsAt: Date.parse("2026-10-21T18:00:00Z"), minutes: 300 },
+    { label: "每周", kind: "weekly", usedPercent: 20, resetsAt: Date.parse("2026-10-28T00:00:00Z"), minutes: 7 * 24 * 60 },
   ]);
   assert.deepEqual(kimiWindows({ usage: { used: 5, limit: 0 } }), []);
 });

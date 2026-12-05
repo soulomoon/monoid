@@ -10,7 +10,7 @@ process.on("uncaughtException", (error) => void uncaught.push(String((error as E
 process.on("unhandledRejection", (error) => void uncaught.push(`unhandled rejection: ${String((error as Error)?.stack ?? error)}`));
 
 // (all loaded before the descriptors are taken)
-const { MbProcess, setMbReaderBinaryOverrideForTest } = await import("../../src/read/mb-reader.ts");
+const { MbProcess } = await import("../../src/read/mb-reader.ts");
 const { runRepoGit } = await import("../../src/ops/repo-branches.ts");
 const { runGit } = await import("../../src/sessions/clones.ts");
 const { SessionsProgram } = await import("../../src/agents/mb-program.ts");
@@ -111,14 +111,13 @@ try {
 
 // 4. SessionsProgram: its program not started, its users told it ended.
 {
-  setMbReaderBinaryOverrideForTest(() => process.execPath);
   let threw: string | null = null;
   let exited: number | null = null;
   const emfile = exhaust();
   let program: ReturnType<typeof SessionsProgram.of> = null;
   const ended = new Promise<void>((resolve) => {
     try {
-      program = SessionsProgram.of(join(dir, "data"));
+      program = SessionsProgram.of(join(dir, "data"), false, { binary: process.execPath });
       program?.use({ actors: true, said: () => {}, exited: (code) => ((exited = code), resolve()) });
       program?.post({ asked: 1 });
     } catch (error) {
@@ -126,14 +125,11 @@ try {
       resolve();
     }
   });
-  // (held until its users are told: with Pion asked for, `STILLFAIL_READER_ENGINE=pion`, the program is spawned only
-  // once its capability probe answers, which fails as the spawn does and falls back to MoonBit's, failing so too;
-  // given back before, the spawn after the probe would find descriptors and start)
+  // (descriptors held until its users are told it ended)
   if (program !== null) await ended;
   release();
   await tick();
   out.sessionsProgram = { emfile, threw, started: program !== null, exited, ended: (program as { ended?: boolean } | null)?.ended ?? null };
-  setMbReaderBinaryOverrideForTest(undefined);
 }
 
 // 5. vault: a command run with a secret (secret_run) and one taken as a secret (secret_save), its shell found first

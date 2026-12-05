@@ -24,7 +24,7 @@ type Rules = Record<(typeof RULES_FUNCTIONS)[number], Fn>;
 export const RULES_FUNCTIONS = [
   "canonical_of", "entry_text_of", "lower_role", "fold_js", "admit_js", "genesis_js", "apply_js", "signer_js",
   "admit_one_js", "copied_js", "stepped_js", "fold_held_js", "person_fold_js", "admit_person_js", "cert_ok_js",
-  "vault_ok_js", "item_ok_js", "browser_listing_ok_js", "signer_of_js", "vault_supersedes_js", "item_supersedes_js",
+  "vault_ok_js", "item_ok_js", "browser_listing_ok_js", "signer_of_js", "signers_of_js", "vault_supersedes_js", "item_supersedes_js",
   "tie_of_js", "fork_before_js", "lock_chain_js", "person_chain_js", "roster_js", "carried_js", "roster_carried_js",
   "roster_moved_js", "state4_js", "state4_carried_js", "state4_moved_js", "bind_digest_js", "ws_tag_js",
   "body_hash_js", "body_refusal_js",
@@ -222,6 +222,7 @@ export const vault_ok_js = own.vault_ok_js;
 export const item_ok_js = own.item_ok_js;
 export const browser_listing_ok_js = own.browser_listing_ok_js;
 export const signer_of_js = own.signer_of_js;
+export const signers_of_js = own.signers_of_js;
 export const vault_supersedes_js = own.vault_supersedes_js;
 export const item_supersedes_js = own.item_supersedes_js;
 export const tie_of_js = own.tie_of_js;

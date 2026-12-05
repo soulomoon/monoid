@@ -1,0 +1,223 @@
+import "base_codec"
+import "builders_core"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn history_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "schema")
+  debug_assert(station_store::install_card_post_index(db).is_ok(), "card_post index")
+  debug_assert(station_store::install_said_state_index(db).is_ok(), "said_state index")
+  db
+}
+
+fn read_err_str(e : readops_core::ReadError) -> String {
+  match e {
+    readops_core::ReadError::Refused(code, msg) => "refused(" + code.to_string() + "): " + msg
+    readops_core::ReadError::Sql(s) => "sql: " + s.message
+    readops_core::ReadError::App(m) => "app: " + m
+    _ => "read error"
+  }
+}
+
+fn plan_text(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) { Ok(r) => r; Err(e) => panic(e.message) }
+  let parts : Array[String] = []
+  for r in rows { parts.push(text_column(r, "detail")) }
+  parts.join("\n")
+}
+
+test "parity(chat-history-cards-bounded): message-page index seek and bounded card page across 80 intervening edits" {
+  let db = history_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1),(2,'chat','CHAT','2.1',1)", []).is_ok(), "threads")
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at,card,options) VALUES(1,1,'message','1.1','agent','worker','first',1,NULL,'[{\"label\":\"First\"}]'),(1,82,'message','82.1','agent','worker','second',82,'{\"type\":\"options\",\"options\":[{\"label\":\"Second\"}]}',NULL),(2,1,'message','1.1','agent','worker','other chat',1,NULL,NULL)",
+      [],
+    ).is_ok(),
+    "seed messages",
+  )
+  for n in 2..<82 {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,?1,'edit','agent','worker',?2,?1)",
+        [base_codec::json_int(n), base_codec::json_str("other-" + n.to_string())],
+      ).is_ok(),
+      "edit " + n.to_string(),
+    )
+  }
+  // EXPLAIN QUERY PLAN: seeking message-page keys uses entries PK without full scan.
+  let page_sql = "SELECT e.* FROM json_each(?2) k CROSS JOIN entries e ON e.thread = ?1 AND e.n = CAST(k.value AS INTEGER) ORDER BY e.n"
+  let plan = plan_text(db, page_sql, [base_codec::json_int(1), base_codec::json_str("[82,1,99]")])
+  debug_assert(plan.contains("sqlite_autoindex_entries_1 (thread=? AND n=?)"), "plan=" + plan)
+  let sought = match db.all(page_sql, [base_codec::json_int(1), base_codec::json_str("[82,1,99]")]) { Ok(r) => r; Err(e) => panic(e.message) }
+  debug_assert(sought.length() == 2 && text_column(sought[0], "text") == "first" && text_column(sought[1], "text") == "second", "sought exact messages")
+
+  // chat_history_messages returns only the 2 messages, skipping the 80 intervening edits.
+  let args = base_codec::json_obj([("thread", base_codec::json_int(1)), ("limit", base_codec::json_int(2))])
+  let msgs = match readops_core::chat_history_messages(db, args) { Ok(Arr(xs)) => xs; Ok(v) => panic(base_codec::json_stringify(v)); Err(e) => panic(read_err_str(e)) }
+  debug_assert(msgs.length() == 2, "expected 2 messages")
+  debug_assert(field(msgs[0], "text") == "first" && field(msgs[1], "text") == "second", "texts match")
+
+  // Pending card is message 82 (message 1 is no longer pending).
+  while true {
+    match builders_core::card_posts_step(db, 1L, limit=128) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("card_posts_step failed")
+    }
+  }
+  match readops_core::pending_card_number(db, base_codec::json_int(1)) {
+    Ok(Num(n, _)) => debug_assert(n == 82.0, "pending card n=82")
+    Ok(v) => panic("unexpected pending: " + base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+
+  // before="82.1" returns only message 1.
+  let earlier_args = base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("82.1")), ("limit", base_codec::json_int(2))])
+  let earlier = match readops_core::chat_history_messages(db, earlier_args) { Ok(Arr(xs)) => xs; Ok(v) => panic(base_codec::json_stringify(v)); Err(e) => panic(read_err_str(e)) }
+  debug_assert(earlier.length() == 1 && field(earlier[0], "text") == "first", "earlier page has only first")
+  db.close()
+}
+
+test "parity(chat-history-pending-card): options fallback, malformed card, closed_cards, person answer, and pending card_posts preparation" {
+  let db = history_db()
+  let valid_card = "{\"type\":\"options\",\"options\":[{\"label\":\"Pick\"}]}"
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1),(2,'chat','CHAT','2.1',1),(3,'chat','CHAT','3.1',1)", []).is_ok(), "threads")
+  // Empty thread -> null.
+  debug_assert(readops_core::pending_card_number(db, base_codec::json_int(1)) is Ok(Null), "empty -> null")
+
+  // Malformed card with valid legacy options -> pending n=1.
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(1,1,'message','1.1','agent','worker','old options','{','[{\"label\":\"Old\"}]',1)",
+      [],
+    ).is_ok(),
+    "insert options card",
+  )
+  match readops_core::pending_card_number(db, base_codec::json_int(1)) {
+    Ok(Num(n, _)) => debug_assert(n == 1.0, "legacy options n=1")
+    Ok(v) => panic("expected 1, got " + base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+
+  // Newer valid card -> pending n=2.
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(1,2,'message','2.1','agent','worker','new card',?1,NULL,2)",
+      [base_codec::json_str(valid_card)],
+    ).is_ok(),
+    "insert card 2",
+  )
+  match readops_core::pending_card_number(db, base_codec::json_int(1)) {
+    Ok(Num(n, _)) => debug_assert(n == 2.0, "new card n=2")
+    Ok(v) => panic("expected 2, got " + base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+
+  // Closing card 2 via closed_cards -> null.
+  debug_assert(db.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,2,'person',3)", []).is_ok(), "close card")
+  debug_assert(readops_core::pending_card_number(db, base_codec::json_int(1)) is Ok(Null), "closed -> null")
+
+  // Reopen closed_cards, then person message answers it -> null.
+  debug_assert(db.run("DELETE FROM closed_cards WHERE thread=1 AND n=2", []).is_ok(), "reopen")
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,3,'message','3.1','person','p','yes',3)", []).is_ok(), "person answer")
+  debug_assert(readops_core::pending_card_number(db, base_codec::json_int(1)) is Ok(Null), "answered -> null")
+
+  // Malformed card with NULL options -> null.
+  debug_assert(
+    db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(2,1,'message','bad.1','agent','worker','invalid','{',NULL,1)", []).is_ok(),
+    "malformed card",
+  )
+  debug_assert(readops_core::pending_card_number(db, base_codec::json_int(2)) is Ok(Null), "malformed without options -> null")
+
+  // Unprepared thread with >150 card edits -> CARD_POSTS_PENDING, then bring_on prepares it and returns 1.
+  debug_assert(db.run("DELETE FROM card_post_scopes WHERE thread=3", []).is_ok(), "clear scope 3")
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,card,at) VALUES(3,1,'message',NULL,'1.1','agent','worker','ask',?1,1)",
+      [base_codec::json_str(valid_card)],
+    ).is_ok(),
+    "thread 3 msg",
+  )
+  for n in 2..<153 {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,target,ts,author_kind,author,text,card,at) VALUES(3,?1,'edit',1,NULL,'agent','worker','ask',?2,?1)",
+        [base_codec::json_int(n), base_codec::json_str(valid_card)],
+      ).is_ok(),
+      "thread 3 edit",
+    )
+  }
+  debug_assert(db.run("DELETE FROM card_post_scopes WHERE thread=3", []).is_ok(), "ensure unprepared")
+  match readops_core::pending_card_number(db, base_codec::json_int(3)) {
+    Err(readops_core::ReadError::Refused(503, msg)) => {
+      debug_assert(msg.starts_with(readops_core::CARD_POSTS_PENDING), "expected CARD_POSTS_PENDING, got: " + msg)
+      debug_assert(bring_on(db, msg) is Ok(true), "bring_on prepared card_posts")
+    }
+    Ok(v) => panic("expected 503 pending, got " + base_codec::json_stringify(v))
+    Err(e) => panic("unexpected err: " + read_err_str(e))
+  }
+  match readops_core::pending_card_number(db, base_codec::json_int(3)) {
+    Ok(Num(n, _)) => debug_assert(n == 1.0, "prepared thread 3 pending=1")
+    Ok(v) => panic("expected 1, got " + base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+  db.close()
+}
+
+test "parity(chat-history-reader): before boundary uses entries_ts index, preserves 64-bit n, ignores edit ts, returns null for unknown ts" {
+  let db = history_db()
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.1',1),(2,'chat','CHAT','2.1',1)", []).is_ok(), "threads")
+  for n in 1..<4 {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,?1,'message',?2,'agent','worker',?3,?1)",
+        [base_codec::json_int(n), base_codec::json_str(n.to_string() + ".1"), base_codec::json_str("message-" + n.to_string())],
+      ).is_ok(),
+      "msg " + n.to_string(),
+    )
+  }
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,4,'edit','edit.1','agent','worker','edited',4)", []).is_ok(), "edit ts")
+
+  // before="3.1", limit=2 -> ["message-1", "message-2"].
+  let page = match readops_core::chat_history_messages(db, base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("3.1")), ("limit", base_codec::json_int(2))])) {
+    Ok(Arr(xs)) => xs
+    Ok(v) => panic(base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+  debug_assert(page.length() == 2 && field(page[0], "text") == "message-1" && field(page[1], "text") == "message-2", "before 3.1 page")
+
+  // Unknown before ts or edit ts -> null.
+  debug_assert(
+    readops_core::chat_history_messages(db, base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("unknown")), ("limit", base_codec::json_int(2))])) is Ok(Null),
+    "unknown ts -> null",
+  )
+  debug_assert(
+    readops_core::chat_history_messages(db, base_codec::json_obj([("thread", base_codec::json_int(1)), ("before", base_codec::json_str("edit.1")), ("limit", base_codec::json_int(2))])) is Ok(Null),
+    "edit ts -> null",
+  )
+
+  // 64-bit n > MAX_SAFE_INTEGER (9007199254740993) + EXPLAIN QUERY PLAN uses entries_ts index.
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(2,1,'message','1.1','agent','worker','earlier',1),(2,9007199254740993,'message','large.1','agent','worker','boundary',2)",
+      [],
+    ).is_ok(),
+    "64-bit n entries",
+  )
+  let plan = plan_text(
+    db,
+    "SELECT CAST(n AS TEXT) AS n FROM entries WHERE thread = ? AND ts = ? AND kind = 'message'",
+    [base_codec::json_int(2), base_codec::json_str("large.1")],
+  )
+  debug_assert(plan.contains("entries_ts"), "boundary query must use entries_ts: " + plan)
+  let large_page = match readops_core::chat_history_messages(db, base_codec::json_obj([("thread", base_codec::json_int(2)), ("before", base_codec::json_str("large.1")), ("limit", base_codec::json_int(1))])) {
+    Ok(Arr(xs)) => xs
+    Ok(v) => panic(base_codec::json_stringify(v))
+    Err(e) => panic(read_err_str(e))
+  }
+  debug_assert(large_page.length() == 1 && field(large_page[0], "text") == "earlier", "64-bit boundary returns earlier")
+  db.close()
+}

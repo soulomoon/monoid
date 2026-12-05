@@ -1,0 +1,111 @@
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+
+// What an allowance's reset runs on, on real files and a real token endpoint (host_sessions profile_reset.pion,
+// claude_oauth.pion): Codex's app-server on the station's environment less what would sign it in elsewhere
+// (codex.ts `SCRUBBED`), its profile's own over it; a Claude login renewed as oauth.ts `renew` renews it, under Claude
+// Code's locks, saved where it was, 0600, a refused renewal leaving the login as it was.
+
+fn str_of(j : base_codec::Json, key : String) -> String { match base_codec::json_get(j, key) { Some(Str(v)) => v; _ => "<none>" } }
+
+fn env_of(set : Map[String, String], key : String) -> String { set.get(key).unwrap_or("<none>") }
+
+fn test_codex_reset_launch(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/codex-reset"
+  if !fs_mkdir_p(w, data) { return Err("mkdir") }
+  fs_write(w, data + "/config.json", "{\"profiles\":[{\"id\":\"cx\",\"runtime\":\"codex\",\"home\":\"homes/cx\",\"access\":{\"kind\":\"subscription\"},\"env\":{\"FOO\":\"bar\"}}]}")?
+  let station = [("OPENAI_API_KEY", "sk-station"), ("CODEX_HOME", "/elsewhere"), ("PATH", "/usr/bin:/bin"), ("STILLFAIL_MESH_FRONT", "/run/front.sock"), ("HTTPS_PROXY", "http://proxy:8080")]
+  let raw = base_codec::json_obj([("id", base_codec::json_str("cx"))])
+  let (argv, env, home) = host_sessions::codex_reset_launch(w, data, raw, station)?
+  if argv.length() < 2 || argv[0] != "codex" || argv[1] != "app-server" { return Err("argv: " + argv.join(" ")) }
+  if home != data + "/homes/cx" || !fs_exists(w, home) { return Err("home: " + home) }
+  if env.contains("OPENAI_API_KEY") { return Err("the station's OpenAI key reached Codex's reset") }
+  if env.contains("STILLFAIL_MESH_FRONT") { return Err("the station's own variable reached Codex's reset") }
+  if env_of(env, "CODEX_HOME") != home { return Err("CODEX_HOME: " + env_of(env, "CODEX_HOME")) }
+  if env_of(env, "FOO") != "bar" || env_of(env, "PATH") != "/usr/bin:/bin" { return Err("profile's and station's own variables lost") }
+  if !env_of(env, "NO_PROXY").contains("127.0.0.1") { return Err("this machine not kept out of the proxy: " + env_of(env, "NO_PROXY")) }
+  Ok(())
+}
+
+// A token endpoint answering each request with `status` and `body`, telling what it was asked.
+fn serve_tokens(w : World, listener : Int, answers : Array[(Int, String)], asked : Channel[String]) -> Unit {
+  for answer in answers {
+    let fd = tcp_accept(w, listener)
+    if fd < 0 { return }
+    let sb = StringBuilder::new()
+    let mut want = -1
+    while true {
+      let got = tcp_read(w, fd, 65536)
+      if got == "" { break }
+      sb.write_string(got)
+      let text = sb.to_string()
+      let head = text.index_of("\r\n\r\n")
+      if head >= 0 && want < 0 {
+        let lower = text.slice(0, head).replace("Content-Length", "content-length")
+        let at = lower.index_of("content-length:")
+        want = if at >= 0 { lower.slice(at + 15, head).split("\r\n")[0].trim().to_int().unwrap_or(0) } else { 0 }
+        want = want + head + 4
+      }
+      if want >= 0 && text.length() >= want { break }
+    }
+    let text = sb.to_string()
+    let _ = asked.send(text.slice(text.index_of("\r\n\r\n") + 4, text.length()))
+    let (status, body) = answer
+    let _ = tcp_write(w, fd, "HTTP/1.1 " + status.to_string() + " X\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+    tcp_close(w, fd)
+  }
+}
+
+fn creds(token : String, refresh : String, expires : Int64) -> String {
+  "{\"claudeAiOauth\":{\"accessToken\":\"" + token + "\",\"refreshToken\":\"" + refresh + "\",\"expiresAt\":" + expires.to_string() + ",\"scopes\":[\"user:inference\",\"user:profile\"]},\"other\":1}"
+}
+
+fn test_claude_renewal(w : World, base : String) -> Result[Unit, String] {
+  let dir = base + "/claude-home"
+  if !fs_mkdir_p(w, dir) { return Err("mkdir") }
+  let stop = host_runtime::CancelToken::new()
+  let now = clock_now_ms(w)
+  fs_write(w, dir + "/.credentials.json", creds("tok-1", "ref-1", now + 3600000L))?
+  // A login that lasts and is not refused: given as it is, nothing asked.
+  let first = host_sessions::claude_oauth_token_at(w, stop, "http://127.0.0.1:9/never", dir, false, "", "")?
+  if first != "tok-1" { return Err("kept token: " + first) }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { return Err("tcp_listen") }
+  let url = "http://127.0.0.1:" + tcp_local_port(w, listener).to_string() + "/v1/oauth/token"
+  let asked : Channel[String] = Channel::new(4)
+  let result : Channel[Result[Unit, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve_tokens(w, listener, [(200, "{\"access_token\":\"tok-2\",\"refresh_token\":\"ref-2\",\"expires_in\":7200,\"scope\":\"user:inference user:profile\"}"), (400, "{\"error\":\"invalid_grant\"}")], asked) })
+    let _ = result.send(renewals(w, stop, url, dir, asked))
+  })
+  tcp_close(w, listener)
+  result.recv().unwrap_or(Err("no outcome"))
+}
+
+fn renewals(w : World, stop : host_runtime::CancelToken, url : String, dir : String, asked : Channel[String]) -> Result[Unit, String] {
+  // Refused by its provider: renewed with its refresh token, kept where it was with what else it had, 0600.
+  let renewed = host_sessions::claude_oauth_token_at(w, stop, url, dir, false, "tok-1", "2.1.0")?
+  if renewed != "tok-2" { return Err("renewed: " + renewed) }
+  let sent = match base_codec::json_parse(asked.recv().unwrap_or("")) { Ok(j) => j; Err(_) => return Err("no request") }
+  if str_of(sent, "refresh_token") != "ref-1" || str_of(sent, "grant_type") != "refresh_token" { return Err("asked: " + base_codec::json_stringify(sent)) }
+  if str_of(sent, "scope") != "user:inference user:profile" { return Err("scope not asked") }
+  let kept = match base_codec::json_parse(fs_read(w, dir + "/.credentials.json")?) { Ok(j) => j; Err(_) => return Err("unreadable") }
+  let oauth = base_codec::json_get(kept, "claudeAiOauth").unwrap_or(base_codec::json_null())
+  if str_of(oauth, "accessToken") != "tok-2" || str_of(oauth, "refreshToken") != "ref-2" { return Err("not saved: " + base_codec::json_stringify(kept)) }
+  if base_codec::json_stringify(base_codec::json_get(kept, "other").unwrap_or(base_codec::json_null())) != "1" { return Err("what else the login had was lost") }
+  if fs_exists(w, dir + "/.oauth_refresh.lock") || fs_exists(w, dir + ".lock") { return Err("a lock was left") }
+  // Refused again and its renewal refused: an error, the login left as it was.
+  match host_sessions::claude_oauth_token_at(w, stop, url, dir, false, "tok-2", "") {
+    Ok(t) => return Err("a refused renewal gave " + t)
+    Err(_) => ()
+  }
+  let after = fs_read(w, dir + "/.credentials.json")?
+  if !after.contains("\"tok-2\"") || !after.contains("\"ref-2\"") { return Err("a refused renewal changed the login") }
+  Ok(())
+}
+
+pub fn run_profile_reset(w : World, base : String) -> Result[Unit, String] {
+  test_codex_reset_launch(w, base)?
+  test_claude_renewal(w, base)
+}

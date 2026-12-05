@@ -1,6 +1,6 @@
 // Every way the app asks each topic, and a rig holding the workspace of real size (real-size.ts) as the app holds it:
-// what topic-bytes.test.ts weighs, and what real-size-app.test.ts writes for the app's sweep of its screens at that
-// size (apps/mbui/src/sfrealsize).
+// what topic-bytes.test.ts weighs, and what the app's sweep of its screens at that size was given (pion/app's
+// sfrealsize keeps it).
 import { Effect } from "effect";
 import { Changelog } from "../src/changelog.ts";
 import { Choose } from "../src/choose.ts";
@@ -14,8 +14,9 @@ import {
   CHANGELOG_DEVICE, CHANGELOG_SEEN, CHAT, PEOPLE, CHAT_MESSAGES, DRIVE, LETTERS_COUNT, JOB, JOB_LOG_LINES, OPENS, OTHER_WORKSPACE, OUTLINED, PEEKS, PLAIN_WORKSPACE, SEARCH, UP, VAULT_ITEM, cardCame, changelogFeed, changelogReleased,
   chatArchived, chatRenamed, devicesAdded, devicesSaid, driveAdded, fixture, hostReading, jobLogOf, jobsMoved, lettersHeld, listedOf, liveStepped, lockApproved, memberJoined, messageAdded, more,
   netOf, outlinedEdit, outlinedLog, outlinedSaid, outlinedWorking, overviewMoved, othersPresetsChanged, othersPresetsOf, presetRecordsChanged, boardDraftsChanged, presetsChanged, quotaChanged, records, resourcesOf, screensMoved, screensOf, sessionMade, thingSaid, transcriptOf,
-  usageRead, vaultAdded, vaultUsed, ownPendingOf, OWN_LOCK, PERSONAL_VAULT, VAULT_BOX, VAULT_SIGNER, STATIONS, MOVES_ASKED, moveOf, subchatSearchOf,
+  usageRead, vaultAdded, vaultUsed, ownPendingOf, OWN_LOCK, PERSONAL_VAULT, VAULT_BOX, VAULT_SIGNER, STATIONS, MOVES_ASKED, moveOf, subchatSearchOf, workloadOf,
 } from "./real-size.ts";
+import { workloadWindow } from "../src/views/usage-workload.ts";
 import { logged } from "../src/log-lines.ts";
 import type { Inner } from "../src/core.ts";
 import type { Owner } from "../src/core/routing.ts";
@@ -92,10 +93,13 @@ export const ASKED: Record<string, Record<string, unknown> & { topic: string }> 
   "history": { topic: "history", station, key },
   "agentCard": { topic: "agentCard", station, key },
   "usage": { topic: "usage", scope: "ws", days: 7 },
+  "usage all": { topic: "usage", scope: "ws", days: 7, all: true },
+  "usage prices": { topic: "usage", scope: "ws", days: 7, prices: true },
+  "usageWorkload": { topic: "usageWorkload", scope: "ws", days: 7 },
+  "usageWorkload 30d": { topic: "usageWorkload", scope: "ws", days: 30 },
+  "usageWorkload station": { topic: "usageWorkload", scope: "ws", days: 30, station },
   "agentRates": { topic: "agentRates", scope: "ws" },
   "fleet": { topic: "fleet", scope: "ws" },
-  "railCard": { topic: "railCard", scope: "ws", place: "chats" },
-  "railCard usage": { topic: "railCard", scope: "ws", place: "usage" },
   "stationUpdates": { topic: "stationUpdates", scope: "ws" },
   "resources": { topic: "resources", scope: "ws", station },
   "workspace": { topic: "workspace", workspace: "ws" },
@@ -164,6 +168,7 @@ export const ASKED: Record<string, Record<string, unknown> & { topic: string }> 
   "filePeek picture": { topic: "filePeek", station, key, path: PEEKS.picture },
   "filePeek text": { topic: "filePeek", station, key, path: PEEKS.text },
   "messagePeek": { topic: "messagePeek", station, thread: PEEKS.message.thread, seq: PEEKS.message.seq },
+  "chatPeek": { topic: "chatPeek", station, session: key },
   "job": { topic: "job", station, id: "job-maple-3" },
   // (the person's drafts of 待派发, as the device carries them: views/board-drafts.ts; last, so that it moves none of
   // the others' times on the rig's clock)
@@ -207,6 +212,9 @@ function innerOf(parts: { host: FakeHost; store: Store; data: Data; views?: View
     root: () => null,
     chain: () => null,
     pinnedOf: () => OWN_LOCK,
+    // (their stations keeping as many other geneses as are told of at most, CANDIDATE_ROOTS_MAX: the vaults' notice
+    // and its `elsewhereRoots` at their largest)
+    elsewhereRoots: () => Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)),
     signerUnsaid: () => false,
     pendingShown: () => ownPendingOf(parts.host.nowMs()).map((item) => ({ item, row: pendingRow(item, STATIONS.map((s) => s.name)) })),
   };
@@ -398,6 +406,11 @@ export async function held(long = false, on: { host?: FakeHost; cold?: boolean }
     };
     return { t, base, chat, first: new Map<string, J>(), during: async (_f: () => void, _ms: number) => new Map<string, J[]>(), notices: notices!, devices: devices!, presets: presetViews!, screensAre, setLive, names };
   }
+  // Advance 1 ms past `base` before subscribing so early-shaping topics (`station` and opening `chat` topics
+  // prioritized by `Store.#pump`'s OPENINGS_IN_ROW) shape on the same side of `resetExpiries`'s exact-day
+  // boundary (`2 天 23 小时后`, not `3 天后`) as every other topic that shapes after `pass(100)` starts. Keep the
+  // total setup clock unchanged (`1 + 99 = 100`) so recorded timestamps stay identical.
+  await t.host.time.pass(1, 1);
   names.forEach((name, i) => t.store.subscribe(1, i + 1, topicOf(name), true));
   // Set as the topics are watched, and again once the views watch what they found they are made of (a value set of a
   // topic nothing watches is not kept: the core's station topics read what is watched).
@@ -409,7 +422,7 @@ export async function held(long = false, on: { host?: FakeHost; cold?: boolean }
     for (const [i, station] of UP.entries()) devices!.heard(station, "devices", devicesSaid(base, i));
     // (others' presets as Maple gave them at the press that showed them)
     presetViews!.heard("ws", station, othersPresetsOf(base));
-    await t.host.time.pass(100);
+    await t.host.time.pass(round === 0 ? 99 : 100);
     // What this round set going (the stations' answers to the search the views asked as they were watched) taken in
     // before the next, with no time passing: `pass` gives each 10 ms step a few turns of the loop, so whether an answer
     // was in by the time `search` was made again depended on how many topics took their turns first. One more topic
@@ -458,7 +471,7 @@ let lastBase = 0;
 /// made, as the sync would on what its station or the cloud said (what it sets, what the sync sets; where a change goes
 /// through the core's own code, that code: log-lines.ts `logged`, notices.ts `changed`, devices.ts `heard`); then `ms`
 /// of the clock pass (1 s). `long`: done again with the chat's six pages loaded. Each on a rig of its own, so what it
-/// sends is what changed from the values sent whole (real-size-app.test.ts writes it for the app as that).
+/// sends is what changed from the values sent whole.
 /// What changes one item of a station's list is told by that item's key, as the sync takes the station's event
 /// (`listTold`): a chat's row as a list its station makes is written (every station since build 7143, sync.ts `#made`,
 /// one row by its key at its place), a thread as its `thread` event puts it, a session as its `session` event; never the
@@ -468,7 +481,7 @@ export type Cause = { run: (h: Held) => void; ms?: number; long?: true };
 /// The causes told otherwise than the sync takes what their station says, and why.
 export const UNTOLD: Record<string, string> = {
   archived:
-    "its archived rows set whole where a page shows them: the sync reads them only at a snapshot or after this device's own write (sync.ts #archivedChanged, afterWrite), a station's archiving tells it the row gone alone (chat-shared-removed); told so, the archive, fleet and railCard are sent nothing",
+    "its archived rows set whole where a page shows them: the sync reads them only at a snapshot or after this device's own write (sync.ts #archivedChanged, afterWrite), a station's archiving tells it the row gone alone (chat-shared-removed); told so, the archive and fleet are sent nothing",
 };
 const job = (h: Held, j: J) => {
   // (as station/sync.ts `onJob` takes a station's `job` event)
@@ -531,7 +544,7 @@ export const CAUSES: Record<string, Cause> = {
       const { rows, archived } = chatArchived(base, t.host.nowMs());
       listTold(t, base, station, "chatRows", rows);
       // (where a page shows the archived rows, set whole as they were: the sync reads them again only at a snapshot or
-      // after this device's own write, so the archive, fleet and railCard would be sent nothing, `UNTOLD`; where none
+      // after this device's own write, so the archive and fleet would be sent nothing, `UNTOLD`; where none
       // does, nothing is read, as sync.ts `#archivedChanged` reads none)
       if (t.store.inUse({ topic: "archivedRows", station })) t.set({ topic: "archivedRows", station }, archived);
     },
@@ -636,6 +649,15 @@ export const CAUSES: Record<string, Cause> = {
         },
         false,
       );
+    },
+  },
+  // Maple's current workload bucket updated (its `workload` event).
+  workload: {
+    run: ({ t, base }) => {
+      for (const days of [7, 30] as const) {
+        const w = workloadWindow(days, undefined, base, () => 0);
+        t.set({ topic: "stationWorkload", station, from: w.from, to: w.to, stepMs: w.stepMs }, workloadOf(base, 0, days, 1));
+      }
     },
   },
 };

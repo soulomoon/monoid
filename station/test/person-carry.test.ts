@@ -3,17 +3,19 @@
 // event stream; the devices that came listed for a lock's owner.
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { zstdDecompressSync } from "node:zlib";
 import { type Entry, LockRefusal, entryHash, signedBytes } from "../../shared/lock.ts";
 import type { Cloud } from "../src/cloud/state.ts";
 import { CHAINS_A_PERSON, PersonChains } from "../src/mesh/person-chains.ts";
 import { answerPerson, followPersons, personSyncWith } from "../src/mesh/person-sync.ts";
 import { tellLocks } from "../src/mesh/lock-events.ts";
 import { SEEN_SECS, SeenDevices } from "../src/mesh/seen-devices.ts";
-import { lockPartRoute, refusalOf } from "../src/mesh/serve.ts";
+import { type Members, lockPartRoute, personChainsOf, refusalOf, seenDevicesOf, sentOf } from "../src/mesh/serve.ts";
+import { lockCommand } from "../src/cli.ts";
 import type { Viewer } from "../src/mesh/credential.ts";
 
 function ed() {
@@ -84,12 +86,80 @@ test("the chains kept are read back after a restart, the workspaces they were he
   const before = new PersonChains(path);
   assert.equal(before.kept(carol.genesis)?.length, 1);
   assert.deepEqual(before.heardIn("w1"), []);
-  // A person's chains begun anew past the few kept: the oldest go.
+  // A person's chains begun anew past the few kept: the new one is not kept, none kept let go for it.
   const many = new PersonChains(null);
   const locks = Array.from({ length: CHAINS_A_PERSON + 1 }, () => personal("dan"));
   for (const l of locks) many.keep(l.genesis, l.chain, "w1");
-  assert.deepEqual(many.of("dan").map(([g]) => g), locks.slice(1).map((l) => l.genesis));
+  assert.deepEqual(many.of("dan").map(([g]) => g), locks.slice(0, CHAINS_A_PERSON).map((l) => l.genesis));
   assert.ok(JSON.parse(readFileSync(path, "utf8")));
+});
+
+// Anyone with a member credential can sign a genesis of a person's lock, of any length (a device entry signed by its
+// own key after it), and bring as many: none of a chain's length, age or workspaces tells theirs from the person's. So a
+// station never lets a chain it keeps go for a new one: past CHAINS_A_PERSON the new one is refused, `person_full`, the
+// device told the step (`stillfail lock reset --person`), which grants the person room for one more at the machine.
+test("planted locks of a person never push the one kept out: past the cap a new one is refused, `person_full`, even a longer one; `lock reset --person` grants room for one more, nothing let go", async () => {
+  const data = mkdtempSync(join(tmpdir(), "person-cap-"));
+  const cloud = fakeCloud(data);
+  const held = personal("carol");
+  held.added();
+  assert.equal(lockPartRoute(cloud, "person", "POST", body({ chain: held.chain }), viewer("carol"))[0], 200);
+  // Planted: geneses with a second entry each, every one signed by its own key, up to the cap.
+  for (let i = 1; i < CHAINS_A_PERSON; i++) {
+    const planted = personal("carol");
+    planted.added();
+    assert.equal(lockPartRoute(cloud, "person", "POST", body({ chain: planted.chain }), viewer("carol"))[0], 200);
+  }
+  const past = personal("carol");
+  past.added();
+  past.added();
+  const [status, said] = lockPartRoute(cloud, "person", "POST", body({ chain: past.chain }), viewer("carol")) as [number, any];
+  assert.equal(status, 409);
+  assert.equal(said.code, "person_full");
+  const kept = (lockPartRoute(cloud, "person", "GET", Buffer.alloc(0), viewer("carol"))[1] as any).chains.map((c: any) => c.genesis);
+  assert.ok(kept.includes(held.genesis), "the lock kept stays");
+  assert.ok(!kept.includes(past.genesis));
+  assert.equal(kept.length, CHAINS_A_PERSON);
+  // Another's lock is no part of it.
+  assert.equal(lockPartRoute(cloud, "person", "POST", body({ chain: personal("bob").chain }), viewer("bob"))[0], 200);
+  // The step the refusal names: at the machine, room for one more of carol's, granted by the station's own process (as
+  // its watch of the mesh directory tells it was asked); nothing let go.
+  const chains = personChainsOf(cloud);
+  await chains.written();
+  assert.match(lockCommand(data, "reset", undefined, "carol"), /carol/);
+  const request = readFileSync(join(data, "mesh", "person-reset.json"), "utf8");
+  assert.equal(await chains.applyResets(), 1);
+  assert.equal(chains.roomOf("carol"), 1);
+  // The same request again (a run cut short after the room was written, left taking): never granted twice.
+  writeFileSync(join(data, "mesh", "person-reset.json.taking"), request);
+  writeFileSync(join(data, "mesh", "person-reset.json"), request);
+  assert.equal(await chains.applyResets(), 0);
+  assert.equal(chains.roomOf("carol"), 1);
+  assert.ok(!readdirSync(join(data, "mesh")).some((f) => f.startsWith("person-reset.json")), "the request let go of once granted");
+  assert.equal(chains.of("carol").length, CHAINS_A_PERSON, "nothing let go");
+  // Then a lock of carol's is taken, using the room; the next one past it refused again.
+  assert.equal(lockPartRoute(cloud, "person", "POST", body({ chain: past.chain }), viewer("carol"))[0], 200);
+  assert.equal(chains.roomOf("carol"), 0);
+  assert.ok(chains.kept(held.genesis) !== null, "the lock kept stays");
+  assert.equal((lockPartRoute(cloud, "person", "POST", body({ chain: personal("carol").chain }), viewer("carol")) as [number, any])[1].code, "person_full");
+  // The room is kept with the chains: read back as the station starts again.
+  assert.match(lockCommand(data, "reset", undefined, "carol"), /carol/);
+  await chains.applyResets();
+  await chains.written();
+  assert.equal(new PersonChains(join(data, "mesh", "person-chains.json")).roomOf("carol"), 1);
+  // None of a person's kept: said so, nothing asked.
+  assert.match(lockCommand(data, "reset", undefined, "dave"), /dave/);
+  assert.ok(!readdirSync(join(data, "mesh")).includes("person-reset.json"));
+  // Asked while the station was not running: granted as it next starts (the station's, never a command's).
+  const offline = mkdtempSync(join(tmpdir(), "person-cap-off-"));
+  const before = new PersonChains(join(offline, "mesh", "person-chains.json"));
+  before.keep(held.genesis, held.chain, "w1");
+  await before.written();
+  assert.match(lockCommand(offline, "reset", undefined, "carol"), /carol/);
+  const read = new PersonChains(join(offline, "mesh", "person-chains.json"));
+  assert.equal(read.roomOf("carol"), 0, "a command's PersonChains grants nothing");
+  assert.equal(await read.applyResets(), 1);
+  assert.equal(read.roomOf("carol"), 1);
 });
 
 test("stations bring each other level in the person locks heard in their workspace", async () => {
@@ -215,4 +285,91 @@ test("a device refused for the lock is told its person's own lock, for a new one
   assert.equal(refusalOf(cloud, {}, "ee".repeat(32), new LockRefusal("x"), undefined, null).person, undefined);
   assert.equal(refusalOf(cloud, {}, "ee".repeat(32), new LockRefusal("x"), undefined, null).entries, undefined);
   assert.equal(refusalOf(cloud, {}, "ee".repeat(32), new LockRefusal("x"), undefined, "bob").person, undefined);
+});
+
+// A peer refusing one log as it keeps as many of that person's as it keeps refuses that log alone: the others after it,
+// and what follows them, are still brought level.
+test("a peer keeping as many of a person's locks as it keeps: that log alone not brought, the others still are", async () => {
+  const a = new PersonChains(null), b = new PersonChains(null);
+  for (let i = 0; i < CHAINS_A_PERSON; i++) {
+    const l = personal("carol");
+    b.keep(l.genesis, l.chain, "w1");
+  }
+  assert.equal(b.of("carol").length, CHAINS_A_PERSON);
+  const carol = personal("carol"), dan = personal("dan");
+  a.keep(carol.genesis, carol.chain, "w1");
+  a.keep(dan.genesis, dan.chain, "w1");
+  const toB = async (_peer: string, ws: string | null, request: any) => answerPerson(b, request, ws!) as any;
+  await personSyncWith(a, toB, "b", "w1");
+  assert.equal(b.kept(carol.genesis), null, "carol's past the cap not taken");
+  // The log a workspace's lock binds its person by, moved or not: taken past the cap all the same.
+  b.boundIn = (ws, genesis, sub) => ws === "w1" && sub === "carol" && genesis === carol.genesis;
+  b.keep(carol.genesis, carol.chain, "w1");
+  assert.equal(b.kept(carol.genesis)?.length, 1, "the bound log taken");
+  b.boundIn = () => false;
+  assert.equal(b.kept(dan.genesis)?.length, 1, "dan's brought all the same");
+  // Room granted on b: the next sync takes it, using the room as a device's would; none left, a third is refused again.
+  const dir = mkdtempSync(join(tmpdir(), "person-room-"));
+  const c = new PersonChains(join(dir, "mesh", "person-chains.json"));
+  for (let i = 0; i < CHAINS_A_PERSON; i++) {
+    const l = personal("carol");
+    c.keep(l.genesis, l.chain, "w1");
+  }
+  await c.written();
+  assert.match(lockCommand(dir, "reset", undefined, "carol"), /carol/);
+  await c.applyResets();
+  const toC = async (_peer: string, ws: string | null, request: any) => answerPerson(c, request, ws!) as any;
+  await personSyncWith(a, toC, "c", "w1");
+  assert.equal(c.kept(carol.genesis)?.length, 1, "taken with the room");
+  assert.equal(c.roomOf("carol"), 0, "the room used by the peer's");
+  const another = personal("carol");
+  a.keep(another.genesis, another.chain, "w1");
+  await personSyncWith(a, toC, "c", "w1");
+  assert.equal(c.kept(another.genesis), null, "no room left: refused, quietly");
+});
+
+// What a device reads of the locks as it connects goes compressed to a client that asks so (mesh/serve.ts `sentOf`):
+// GET /lock/devices of a team's station was a fifth of all a desktop app read, sent as it was. A client from before,
+// asking nothing, is answered as before.
+test("the locks' answers go compressed to a client that asks so, as they were to one that does not", async () => {
+  const cloud = fakeCloud(mkdtempSync(join(tmpdir(), "lock-sent-")));
+  for (let i = 0; i < 300; i++) seenDevicesOf(cloud).saw(Math.floor(Date.now() / 1000), { workspace: "w1", sub: `s${i % 30}`, email: `${i % 30}@x`, role: "member" }, `e${i}`, `b${i}`, { kind: "app", label: `Mac ${i}` });
+  const members = { cloud, up: () => true } as unknown as Members;
+  const head = (headers: Record<string, string>) => ({ method: "GET", path: "/admin/api/lock/devices", headers });
+  const zstd = await sentOf(members, "GET", "/admin/api/lock/devices", head({ "accept-encoding": "zstd" }), Buffer.alloc(0), viewer("alice", "owner"));
+  assert.equal(zstd.plain, undefined);
+  assert.equal(zstd.sent.headers["content-encoding"], "zstd");
+  const whole = zstdDecompressSync(zstd.sent.body as Buffer);
+  assert.ok((zstd.sent.body as Buffer).length * 4 < whole.length, `compressed: ${(zstd.sent.body as Buffer).length} of ${whole.length} bytes`);
+  assert.equal(JSON.parse(whole.toString()).devices.length, 300);
+  const before = await sentOf(members, "GET", "/admin/api/lock/devices", head({}), Buffer.alloc(0), viewer("alice", "owner"));
+  assert.equal(before.sent.headers["content-encoding"], undefined);
+  assert.deepEqual(JSON.parse((before.sent.body as Buffer).toString()), JSON.parse(whole.toString()));
+});
+
+// A person's chains change seldom, and every device of theirs reads them at every reconnect: one that says what it
+// holds (`if-none-match`) is told only that it is unchanged (mesh/serve.ts `tagged`).
+test("GET /lock/person unchanged since the device last read it is said so, with no body; changed, read whole", async () => {
+  const cloud = fakeCloud(mkdtempSync(join(tmpdir(), "lock-person-tag-")));
+  const carol = personal("carol");
+  const members = { cloud, up: () => true } as unknown as Members;
+  const get = (headers: Record<string, string>) => sentOf(members, "GET", "/admin/api/lock/person", { method: "GET", path: "/admin/api/lock/person", headers }, Buffer.alloc(0), viewer("carol"));
+  assert.equal((await sentOf(members, "POST", "/admin/api/lock/person", { method: "POST", path: "/admin/api/lock/person", headers: {} }, body({ chain: carol.chain }), viewer("carol"))).sent.status, 200);
+  const first = await get({});
+  assert.equal(first.sent.status, 200);
+  const tag = first.sent.headers.etag!;
+  assert.match(tag, /^"[0-9a-f]{32}"$/);
+  const same = await get({ "if-none-match": tag });
+  assert.equal(same.sent.status, 304);
+  assert.equal((same.sent.body as Buffer).length, 0);
+  assert.equal(same.sent.headers.etag, tag);
+  // A device of before, saying nothing: answered whole, as before.
+  assert.deepEqual(JSON.parse(((await get({})).sent.body as Buffer).toString()), JSON.parse((first.sent.body as Buffer).toString()));
+  // Changed (a device added): answered whole, tagged anew.
+  carol.added();
+  assert.equal((await sentOf(members, "POST", "/admin/api/lock/person", { method: "POST", path: "/admin/api/lock/person", headers: {} }, body({ chain: carol.chain }), viewer("carol"))).sent.status, 200);
+  const changed = await get({ "if-none-match": tag });
+  assert.equal(changed.sent.status, 200);
+  assert.notEqual(changed.sent.headers.etag, tag);
+  assert.equal(JSON.parse((changed.sent.body as Buffer).toString()).chains[0].entries.length, 2);
 });

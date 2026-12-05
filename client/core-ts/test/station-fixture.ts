@@ -91,6 +91,7 @@ export function stationHost(answers: Answers) {
   // Whether still.fail cloud lists the station as online; the viewer's role in the workspace (none: a member); more of
   // what its view says (`also`); the account's other workspaces, as their views (`more`, no station in them).
   const cloud: { online: boolean; role?: string; also?: Record<string, unknown>; more?: ({ id: string; name: string } & Record<string, unknown>)[]; me?: Record<string, unknown> } = { online: true };
+  const personalLocks = new Map<string, unknown[]>();
   const answer = (req: HttpRequest): HttpResponse => {
     const path = req.url.replace("https://stillfail.test", "");
     if (path === "/v1/me") return jsonResponse(200, { workspaces: [{ id: "ws", name: "W" }, ...(cloud.more ?? []).map((w) => ({ id: w.id, name: w.name }))], invitations: [], relay_url: null, ...cloud.me });
@@ -138,10 +139,19 @@ export function stationHost(answers: Answers) {
     // The open jobs without their chats (`chats=0`): as a station from before, the list as the test answers it.
     if (!(key in answers) && key === "GET /jobs?chats=0") key = "GET /jobs";
     if (key in answers) return answers[key] instanceof Status ? jsonResponse((answers[key] as Status).code, (answers[key] as Status).body) : jsonResponse(200, answers[key]);
+    if (path === "/v1/me/personal-lock" && req.method === "POST") {
+      const auth = req.headers.find(([k]) => k.toLowerCase() === "authorization")?.[1] ?? "";
+      const sent = (JSON.parse(new TextDecoder().decode(req.body ?? new Uint8Array())) as { entries?: { seq: number; ws?: string }[] }).entries ?? [];
+      const keyFor = typeof sent[0]?.ws === "string" ? sent[0]!.ws : auth;
+      const cur = personalLocks.get(keyFor) ?? [];
+      const next = sent[0]?.seq === 0 ? sent : [...cur, ...sent];
+      personalLocks.set(keyFor, next);
+      return jsonResponse(200, { entries: next });
+    }
     if (path.startsWith("/admin/api/threads/") && path.includes("/entries")) return jsonResponse(200, { last: 0, entries: [] });
-    // (a person's presets, stars, preset-projects, projects/info and drafts of 待派发 as carried, unless the test answers them: a station from before, no
+    // (a person's presets, stars, preset-projects, projects/info, drafts of 待派发, progress and workspace-settings as carried, unless the test answers them: a station from before, no
     // such route)
-    if (/^\/admin\/api\/(presets\/kept|presets\/others|stars|preset-projects|projects\/info|board\/drafts|progress)$/.test(path)) return jsonResponse(404, { error: `no route ${req.method} ${path.replace("/admin/api", "")}` });
+    if (/^\/admin\/api\/(presets\/kept|presets\/others|stars|preset-projects|projects\/info|board\/drafts|progress|workspace-settings)$/.test(path)) return jsonResponse(404, { error: `no route ${req.method} ${path.replace("/admin/api", "")}` });
     return jsonResponse(404, { error: "no" });
   };
   // How its events stream answers: opens, fails (the station is not reached), hangs (a try that takes long), a status
@@ -227,7 +237,7 @@ export const MARKS = { card: {}, need: {}, answered: {}, suggested: [], verdicts
 /// `lastActiveAt`, `last`, `unread`, `need`, `card`), as a station since 0.1.7143 gives them: its shared chat list
 /// (`GET /chats?shared=1`), its sessions, its threads and its viewer marks (`GET /chats?marks=1`). A row made so is
 /// named by its first agent's session.
-export function chatsOf(rows: { id?: string; thread: number | null; session?: string; title?: string | null; agents?: { key: string; process?: string; [k: string]: unknown }[]; lastActiveAt?: number; last?: { seq: number; text?: string } | null; unread?: boolean; mine?: boolean; connect?: string | null; origin?: { channel?: string; threadTs?: string } | null; need?: unknown; card?: unknown; xshare?: unknown; opener?: unknown; creator?: { id: string; [k: string]: unknown } }[]): Answers {
+export function chatsOf(rows: { id?: string; thread: number | null; session?: string; title?: string | null; agents?: { key: string; process?: string; [k: string]: unknown }[]; lastActiveAt?: number; last?: { seq: number; text?: string } | null; unread?: boolean; mine?: boolean; connect?: string | null; origin?: { channel?: string; threadTs?: string } | null; need?: unknown; card?: unknown; xshare?: unknown; opener?: unknown; opened?: unknown[]; creator?: { id: string; [k: string]: unknown } }[]): Answers {
   const sessions = new Map<string, unknown>();
   const threads: unknown[] = [];
   const shared: Record<string, unknown>[] = [];
@@ -281,6 +291,7 @@ export function chatsOf(rows: { id?: string; thread: number | null; session?: st
     }
     if (r.xshare !== undefined) sharedRow.xshare = r.xshare;
     if (r.opener !== undefined) sharedRow.opener = r.opener;
+    if (r.opened !== undefined) sharedRow.opened = r.opened;
     if (r.card !== undefined) {
       sharedRow.card = r.card;
       const cardObj = r.card as Record<string, unknown>;

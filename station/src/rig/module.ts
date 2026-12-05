@@ -13,7 +13,10 @@ import type { Json } from "../store/store.ts";
 import { type Cloud, joinedPendingPath, pendingLockPath } from "../cloud/state.ts";
 import { pendingLock } from "../cloud/presence.ts";
 import { writePrivateSoon } from "../ops/files.ts";
-import { Refused, type PeerBus } from "../mesh/bus.ts";
+import { BOOTSTRAP_PEER, Refused, type PeerBus } from "../mesh/bus.ts";
+import { personChainsOf } from "../mesh/serve.ts";
+import { personFold } from "../../../shared/lock.ts";
+import { addRefusal } from "../rigs/adds.ts";
 import { Fibers } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { CommandLog } from "./log.ts";
@@ -95,6 +98,26 @@ export class Rig {
       ended: (ended) => this.#tell(ended.workspace, ended.station, { ended }),
       changed: (workspace) => this.#tellAll(workspace),
       cut: (workspace, device, station, session) => this.#cut(workspace, device, station, session),
+      verifyAdd: (workspace, signed) => {
+        const self = this.selfFor(workspace);
+        if (self === null) return false;
+        const w = workspace === deps.cloud.home() ? null : workspace;
+        if (deps.cloud.waiting(w)) return null;
+        const lock = deps.cloud.locked(w)?.state ?? null;
+        if (lock === null) return null;
+        const chains = personChainsOf(deps.cloud);
+        const personKeys = (genesis: string, sub: string): Set<string> => {
+          const chain = chains.kept(genesis);
+          if (chain === null) return new Set();
+          try {
+            return new Set(personFold(chain, sub).devices.map((d) => d.key));
+          } catch {
+            return new Set();
+          }
+        };
+        const rigInfo = { id: self.id, name: "", owner: self.owner, owner_email: "", owner_name: "" };
+        return addRefusal(signed, workspace, rigInfo, lock, personKeys, Math.floor(this.#fibers.now() / 1000)) === null;
+      },
       ...(deps.beforeServe !== undefined ? { held: true } : {}),
       fibers: this.#fibers,
     });
@@ -132,7 +155,12 @@ export class Rig {
     this.#tellAll(null, true);
     let prevRigWs = new Set(cloud.rigMemberships().map((m) => m.workspace));
     const waitedByWs = new Map<string, boolean>();
-    for (const ws of prevRigWs) waitedByWs.set(ws, cloud.waiting(ws === cloud.home() ? null : ws));
+    const pinnedByWs = new Map<string, boolean>();
+    for (const ws of prevRigWs) {
+      const w = ws === cloud.home() ? null : ws;
+      waitedByWs.set(ws, cloud.waiting(w));
+      pinnedByWs.set(ws, cloud.chain(w) !== null);
+    }
     this.#unlisten = cloud.listen(() => {
       const nowRigWs = new Set(cloud.rigMemberships().map((m) => m.workspace));
       for (const ws of prevRigWs) {
@@ -144,13 +172,20 @@ export class Rig {
             w.socket.destroy();
           }
           waitedByWs.delete(ws);
+          pinnedByWs.delete(ws);
         }
       }
       for (const ws of nowRigWs) {
-        const was = waitedByWs.get(ws) ?? false;
-        const nowWaited = cloud.waiting(ws === cloud.home() ? null : ws);
-        waitedByWs.set(ws, nowWaited);
-        this.#tellAll(ws, true, !(was && !nowWaited));
+        const w = ws === cloud.home() ? null : ws;
+        const wasWaiting = waitedByWs.get(ws) ?? false;
+        const nowWaiting = cloud.waiting(w);
+        const wasPinned = pinnedByWs.get(ws) ?? false;
+        const nowPinned = cloud.chain(w) !== null;
+        waitedByWs.set(ws, nowWaiting);
+        pinnedByWs.set(ws, nowPinned);
+        this.grants.promotePendingAdd(ws);
+        const becameReady = (wasWaiting && !nowWaiting) || (!wasPinned && nowPinned && !nowWaiting);
+        this.#tellAll(ws, true, !becameReady);
       }
       // Clean up any #untold / #known entries for workspaces no longer rig.
       this.#pruneUntold();
@@ -297,7 +332,7 @@ export class Rig {
           this.grants.device(workspace, request.signed, request.chain);
           return { ok: true };
         case "rig.added":
-          return this.#added(workspace, this.grants.added(workspace, request.signed, request.pin, request.chain).lock);
+          return this.#added(workspace, this.grants.added(workspace, request.signed, request.pin, request.chain, Boolean(request?.[BOOTSTRAP_PEER])).lock);
         case "rig.full": {
           const s = this.grants.full(workspace, request.signed, request.chain);
           this.#d.cloud.update((st) => {

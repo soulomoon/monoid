@@ -59,7 +59,6 @@ impl Station {
             .args(["run", "--app", self.app.to_str().unwrap(), "--data", self.data.to_str().unwrap(), "--port", "0"])
             .env("STILLFAIL_NODE", node())
             .env_remove("STILLFAIL_DATA")
-            .env_remove("STILLFAIL_MB_READER")
             .stdin(Stdio::null())
             .spawn()
             .unwrap();

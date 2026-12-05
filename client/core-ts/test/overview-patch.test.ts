@@ -118,7 +118,7 @@ test("overview-patch merges onto raw overview without baking optimistic model ov
   };
   const s = await started(answers);
   try {
-    assert.equal(s.core.inner.data.beginModels(ST, "p1", ["m1", "m2"]), true);
+    s.core.inner.data.beginModels(ST, "p1", ["m1", "m2"]);
     s.push("overview-patch", { set: { counts: { sessions: 1, running: 1, warm: 0 } } }, "abcdef.25");
     await s.host.settle();
     await run(s.core.inner.data.written);
@@ -160,6 +160,35 @@ test("overview-patch refreshes profilePace only when profiles are touched", asyn
     assert.equal(paceReqs(), before + 1, "profiles overview-patch refreshes /profiles/pace");
 
     s.core.receive(1, { kind: "unsubscribe", id: 1, unsubscribe: true });
+  } finally {
+    s.core.close();
+  }
+});
+
+test("an overview-patch telling only what is held writes nothing; one that changes something writes it", async () => {
+  const answers = base();
+  const held = { ...overview, counts: { sessions: 2, running: 0, warm: 2 }, disk: { freeBytes: 50_000, totalBytes: 100_000 }, processes: [{ pgid: 7, runtime: "claude", rssMb: 100 }] };
+  answers["GET /overview"] = held;
+  const s = await started(answers);
+  try {
+    await s.host.settle();
+    await run(s.core.inner.data.written);
+    const data = s.core.inner.data;
+    const set = data.set.bind(data);
+    let writes = 0;
+    data.set = (topic, value, confirmed, changed) => {
+      if (topic.topic === "overview") writes++;
+      return set(topic, value, confirmed, changed);
+    };
+    // (the station's raw machine, disk and processes as every patch carries them, as held; a key gone that is gone)
+    s.push("overview-patch", { set: { disk: { freeBytes: 50_000, totalBytes: 100_000 }, processes: [{ pgid: 7, runtime: "claude", rssMb: 100 }] }, del: ["interrupted"] }, "abcdef.20");
+    await s.host.settle();
+    assert.equal(writes, 0, "nothing written");
+    s.push("overview-patch", { set: { disk: { freeBytes: 40_000, totalBytes: 100_000 }, processes: [{ pgid: 7, runtime: "claude", rssMb: 100 }] } }, "abcdef.21");
+    await s.host.settle();
+    await run(data.written);
+    assert.equal(writes, 1);
+    assert.deepEqual((data.get({ topic: "overview", station: ST }) as Record<string, unknown>).disk, { freeBytes: 40_000, totalBytes: 100_000 });
   } finally {
     s.core.close();
   }

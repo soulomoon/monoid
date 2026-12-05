@@ -1,0 +1,114 @@
+import "base_codec"
+import "host_runtime"
+import "station_sys"
+
+let CONTEXTS_FILE : String = "browser/contexts.json"
+let CONTEXTS_LIMIT : Int64 = 16777216L
+let CONTEXTS_ERROR : String = "The browser sign-in ledger could not be read. Check browser/contexts.json and try again."
+
+// A new host cannot verify an encrypted grant its predecessor held. Strip the
+// corresponding state while the profile still has no published Farview tabs.
+fn BrowserManager::clean_inherited_farview(self : BrowserManager, w : World, children : Scope, install : FarviewInstall, session : String, chat : String) -> Result[Unit,String] {
+  let raw = match station_sys::read_file_under_nofollow_capped(self.data_dir,CONTEXTS_FILE,CONTEXTS_LIMIT) {
+    Ok(raw) => raw
+    Err(-2) => return Ok(())
+    Err(_) => return Err(CONTEXTS_ERROR)
+  }
+  let document = match base_codec::json_parse(raw.to_string()) { Ok(doc) => doc; Err(_) => return Err(CONTEXTS_ERROR) }
+  let ledger = match document { Obj(doc) => doc; _ => return Err(CONTEXTS_ERROR) }
+  if !(base_codec::json_get(document,"ws") is Some(Str(_))) || !(base_codec::json_get(document,"contexts") is Some(Obj(_))) {
+    return Err(CONTEXTS_ERROR)
+  }
+  let records = match base_codec::json_get(document,"signedIn") {
+    Some(Obj(rows)) => rows
+    None => return Ok(())
+    _ => return Err(CONTEXTS_ERROR)
+  }
+  let history = match base_codec::json_get(base_codec::json_obj(records),session) {
+    Some(Arr(history)) => history
+    None => return Ok(())
+    _ => return Err(CONTEXTS_ERROR)
+  }
+  let sites : Array[String] = []
+  let remaining : Array[base_codec::Json] = []
+  for row in history {
+    let fields = match row { Obj(fields) => fields; _ => return Err(CONTEXTS_ERROR) }
+    if tab_string(row,"request") == "" || !(base_codec::json_get(row,"until") is Some(Num(_,_))) { return Err(CONTEXTS_ERROR) }
+    let engine = match base_codec::json_get(row,"engine") {
+      Some(Str(name)) if name == "chrome" || name == "farview" => name
+      None => ""
+      _ => return Err(CONTEXTS_ERROR)
+    }
+    if engine == "chrome" { remaining.push(row); continue }
+    let names = match base_codec::json_get(row,"sites") { Some(Arr(names)) => names; _ => return Err(CONTEXTS_ERROR) }
+    let names_raw : Array[String] = []
+    for name in names { if let Str(value) = name { names_raw.push(value) } else { return Err(CONTEXTS_ERROR) } }
+    for site in browser_vault_sites(names_raw)? { if !sites.contains(site) { sites.push(site) } }
+    if engine == "" {
+      base_codec::json_obj_set(fields,"engine",base_codec::json_str("chrome"))
+      base_codec::json_obj_set(fields,"revoked",base_codec::json_bool(true))
+      remaining.push(base_codec::json_obj(fields))
+    }
+  }
+  if sites.length() == 0 { return Ok(()) }
+  self.stop_session(session)?
+  self.reap_inherited_farview(w,session)?
+  self.strip_farview_profile(w,children,install.host,chat,sites)?
+  match station_sys::read_file_under_nofollow_capped(self.data_dir,CONTEXTS_FILE,CONTEXTS_LIMIT) {
+    Ok(current) if current == raw => ()
+    _ => return Err("The browser sign-in ledger changed during cleanup. Try opening the browser again.")
+  }
+  base_codec::json_obj_set(records,session,base_codec::json_arr(remaining))
+  base_codec::json_obj_set(ledger,"signedIn",base_codec::json_obj(records))
+  let value = base_codec::json_stringify(base_codec::json_obj(ledger))+"\n"
+  match station_sys::write_atomic_under_nofollow(self.data_dir,CONTEXTS_FILE,value.to_bytes()) {
+    Ok(_) => Ok(())
+    Err(_) => Err("The browser sign-in ledger could not be saved after cleanup. Try opening the browser again.")
+  }
+}
+
+fn BrowserManager::strip_farview_profile(self : BrowserManager, w : World, children : Scope, binary : String, chat : String, sites : Array[String]) -> Result[Unit,String] {
+  let nonce = station_sys::random_hex(12)?
+  let id = ".clean-"+nonce
+  let temp = chat+"/tabs/"+id
+  if !station_sys::mkdir_exclusive(temp) { return Err("could not open a private Farview cleanup tab") }
+  let stop = host_runtime::CancelToken::new()
+  let exited = AtomicInt::new(0)
+  let done : Channel[Bool] = Channel::new(1)
+  let host = spawn_farview_worker(w,children,binary,chat,temp,"fv_clean_"+nonce,BLANK_PAGE,stop,exited,done,self.stop,20000,new_tabs=false)
+  let cleaned = match host { Ok(process) => strip_farview_sites(w,process.agent,stop,sites); Err(e) => Err(e) }
+  host_runtime::cancel(stop)
+  if exited.load() == 0 && !(done.recv_timeout(5000L) is Ok(Some(true))) { return Err("Farview's cleanup tab did not stop") }
+  let relative = "tabs/"+id
+  let _ = station_sys::unlink_under_nofollow(chat,relative+"/host.json")
+  let _ = station_sys::unlink_under_nofollow(chat,relative+"/url")
+  let _ = station_sys::rmdir_under_nofollow(chat,relative)
+  cleaned
+}
+
+fn strip_farview_sites(w : World, agent : Int, stop : host_runtime::CancelToken, sites : Array[String]) -> Result[Unit,String] {
+  let cookies = farview_agent_json(w,agent,stop,FarviewAgentCommand::Cookies("get",""))?
+  let rows = match cookies { Arr(rows) => rows; _ => return Err("Farview could not read its saved cookies") }
+  let domains : Array[String] = []
+  for row in rows {
+    let domain = site_cookie_domain(tab_string(row,"domain"))
+    for site in sites {
+      if signin_host_on_site(domain,site) && !domains.contains(domain) { domains.push(domain); break }
+    }
+  }
+  for domain in domains { farview_state_change(w,agent,stop,FarviewAgentCommand::Cookies("clear",domain))? }
+  let probe = farview_agent(w,agent,stop,FarviewAgentCommand::Eval("typeof PublicKeyCredential === 'function' && typeof navigator.credentials.get === 'function'"))?
+  match probe {
+    Value("false") => ()
+    Value("true") => { for site in sites { farview_state_change(w,agent,stop,FarviewAgentCommand::Passkeys("clear",site))? } }
+    _ => { return Err("Farview could not check its saved passkeys") }
+  }
+  Ok(())
+}
+
+fn farview_state_change(w : World, agent : Int, stop : host_runtime::CancelToken, command : FarviewAgentCommand) -> Result[Unit,String] {
+  match farview_agent(w,agent,stop,command)? {
+    Value(value) if !value.starts_with("error:") => Ok(())
+    _ => Err("Farview could not clear an old browser sign-in")
+  }
+}

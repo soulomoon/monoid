@@ -1,0 +1,249 @@
+// A chat's Farview tab drawn by the app itself, 1:1 with `client/core-ts/src/farview.ts`: `farview.view` holds the
+// stream to the tab's host (`POST /farview/<screen>`, its head line's `farview: {screen}`, carried by the station as it
+// is, bytes both ways) and gives the page what comes, its bytes beside `{data: true}`, and `{state}` as it changes:
+// `connecting`, `live` with how many times it opened (each open a new conversation with the host), `reconnecting`, or
+// what ended it (`gone`, `outdated`, `denied`, `failed`, then the call answers `null`). What the page says goes by
+// `farview.send`, its bytes beside the call, to the stream open now (what is said while none is open belongs to a
+// conversation gone). A stream that drops is opened again as a terminal's is (`REOPEN_MS`). Only the mesh carries one:
+// a station reached otherwise says so (`core-misc.farview.noWire`). The view is held open as `cc_calls_open.pion` says.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+
+/// A view whose stream went is opened again after these waits, one after another; then it has failed
+/// (`terminals.ts` `REOPEN_MS`).
+pub let REOPEN_MS : Array[Int] = [500, 1000, 2000, 4000, 8000, 15000, 30000]
+
+/// A text param that must be there and not empty (`farview.ts` / `terminals.ts` `text`).
+fn view_text(lang : String, params : base_codec::Json, field : String) -> Result[String, protocol::CoreError] {
+  match base_codec::json_get(params, field) {
+    Some(base_codec::Json::Str(v)) => if v.length() > 0 { return Ok(v) }
+    _ => ()
+  }
+  Err(protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.params.missing", [("field", field)]) })
+}
+
+/// What a failure to open says the view is now (`verdict`): done for good (its phase and words), or worth trying again.
+fn open_verdict(r : DuplexOpen) -> Option[(String, String)] {
+  match r {
+    DuplexOpen::Refused(status, e, no_route, _) =>
+    if status == 404 {
+      Some((if no_route { "outdated" } else { "gone" }, e.message))
+    } else if status >= 400 {
+      Some((if status == 403 { "denied" } else { "failed" }, e.message))
+    } else {
+      None
+    }
+    DuplexOpen::Failed(e) => if e.code == "unsupported" || e.code == "invalid_params" { Some(("failed", e.message)) } else { None }
+    DuplexOpen::Open(_) => None
+  }
+}
+
+fn open_failure_text(r : DuplexOpen) -> String {
+  match r {
+    DuplexOpen::Refused(_, e, _, _) | DuplexOpen::Failed(e) => e.message
+    DuplexOpen::Open(_) => ""
+  }
+}
+
+fn farview_state(fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  base_codec::json_obj([("state", base_codec::json_obj(fields))])
+}
+
+/// `farview.view {station, screen, view}`.
+fn ClientCore::call_farview_view(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let st = match view_text(self.lang, params, "station") {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match station_addr_error(self.lang, st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let screen = match view_text(self.lang, params, "screen") {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let view = match view_text(self.lang, params, "view") {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let vkey = view_key("farview", view)
+  if self.open_calls.views.get(vkey).is_some() {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.farview.open") }))
+  }
+  match self.file_read_refused(st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let c = self.open_call_begin(id, st)
+  let w = DuplexWriter::new()
+  // (what holds it now: its open or its read; `turn` moves as it is let go of, so nothing late of it is taken)
+  let holding : Array[() -> Unit] = []
+  let turn : Array[Int] = [0]
+  let let_go = fn() -> Unit {
+    turn[0] = turn[0] + 1
+    w.set(None)
+    let hs : Array[() -> Unit] = []
+    for i in 0..<holding.length() {
+      hs.push(holding[i])
+    }
+    holding.clear()
+    for i in 0..<hs.length() {
+      (hs[i])()
+    }
+  }
+  c.stop = let_go
+  self.open_calls.views.set(vkey, OpenView::{
+    call: c,
+    send: fn(bytes : Bytes) -> Unit { w.write(bytes) },
+    resize: fn(_ : Int, _ : Int) -> Unit { () },
+    take: fn(_ : Option[Bool]) -> Unit { () },
+    listed: fn() -> Unit { () },
+  })
+  let _ = self.open_call_progress(c, farview_state([("phase", base_codec::json_str("connecting"))]))
+  self.farview_attempt(FarviewRun::{ id, st, screen, c, w, holding, turn, opens: 0, misses: 0 })
+  None
+}
+
+/// What a `farview.open` carries from one open of its stream to the next (`holding` and `turn` shared with its
+/// `stop`); each step a call of its own over it, never a closure kept where it reads itself back, which would keep
+/// the call and all it reached.
+struct FarviewRun {
+  id : Int64
+  st : String
+  screen : String
+  c : OpenCall
+  w : DuplexWriter
+  holding : Array[() -> Unit]
+  turn : Array[Int]
+  mut opens : Int
+  mut misses : Int
+}
+
+/// Dropped or not reached: said, then opened again after its wait.
+fn ClientCore::farview_again(self : ClientCore, r : FarviewRun) -> Unit {
+  let c = r.c
+  if !self.open_call_progress(c, farview_state([("phase", base_codec::json_str("reconnecting"))])) {
+    return
+  }
+  let n = if r.misses < REOPEN_MS.length() { r.misses } else { REOPEN_MS.length() - 1 }
+  r.misses = r.misses + 1
+  let my = r.turn[0]
+  // timer: a view's stream that dropped or was not reached is opened again after a backoff (`REOPEN_MS`)
+  self.rt.after_with(REOPEN_MS[n], fn() -> Unit {
+    if !c.over && my == r.turn[0] {
+      self.farview_attempt(r)
+    }
+  }, true, "farview:again")
+}
+
+/// The view's stream opened (again) and read while it is the one held.
+fn ClientCore::farview_attempt(self : ClientCore, r : FarviewRun) -> Unit {
+  let c = r.c
+  let id = r.id
+  let st = r.st
+  let w = r.w
+  let holding = r.holding
+  let turn = r.turn
+  if c.over {
+    return
+  }
+  // (what held it before has ended: only what holds this open is kept)
+  holding.clear()
+  let my = turn[0]
+  let more = [("farview", base_codec::json_obj([("screen", base_codec::json_str(r.screen))]))]
+  let stop = self.station_duplex_k(
+    st,
+    "/farview/" + encode_uri_component(r.screen),
+    more,
+    i18n::tr(self.lang, "core-misc.farview.noWire"),
+    i18n::tr(self.lang, "core-misc.farview.timeout"),
+    fn(res : DuplexOpen) -> Unit {
+      if c.over || my != turn[0] {
+        match res {
+          DuplexOpen::Open(d) => (d.close)()
+          _ => ()
+        }
+        return
+      }
+      match res {
+        DuplexOpen::Open(d) => {
+          w.set(Some(d))
+          r.opens = r.opens + 1
+          if !self.open_call_progress(c, farview_state([("phase", base_codec::json_str("live")), ("opens", base_codec::json_int(r.opens))])) {
+            (d.close)()
+            return
+          }
+          let reading = self.duplex_read(d, "farview:" + st, fn(piece : Bytes) -> Unit {
+            if my == turn[0] {
+              let _ = self.open_call_progress(c, base_codec::json_obj([("data", base_codec::json_bool(true))]), bytes=Some(piece))
+            }
+          }, fn() -> Unit {
+            if c.over || my != turn[0] {
+              return
+            }
+            w.set(None)
+            r.misses = 0
+            self.farview_again(r)
+          })
+          holding.push(reading)
+        }
+        other =>
+        match open_verdict(other) {
+          Some((phase, message)) =>
+          if self.open_call_progress(c, farview_state([("phase", base_codec::json_str(phase)), ("message", base_codec::json_str(message))])) {
+            self.open_call_answer(c, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+          }
+          None =>
+          if r.misses >= REOPEN_MS.length() {
+            if self.open_call_progress(c, farview_state([("phase", base_codec::json_str("failed")), ("message", base_codec::json_str(open_failure_text(other)))])) {
+              self.open_call_answer(c, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+            }
+          } else {
+            self.farview_again(r)
+          }
+        }
+      }
+    },
+  )
+  holding.push(stop)
+}
+
+/// The open view `name` of kind `kind`, only while what it was opened under stands (else ended `auth_stale` and the
+/// call refused so).
+fn ClientCore::open_view_of(self : ClientCore, kind : String, view : String, closed : String) -> Result[OpenView, protocol::CoreError] {
+  match self.open_calls.views.get(view_key(kind, view)) {
+    None => Err(protocol::CoreError::{ code: "not_found", message: i18n::tr(self.lang, closed) })
+    Some(v) =>
+    if self.open_call_stands(v.call) {
+      Ok(v)
+    } else {
+      self.open_call_stale(v.call)
+      Err(protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") })
+    }
+  }
+}
+
+/// `farview.send {view}`, its bytes beside it.
+fn ClientCore::call_farview_send(self : ClientCore, id : Int64, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  let data = match bytes {
+    Some(b) => if b.length() > 0 { b } else { Bytes::new(0) }
+    None => Bytes::new(0)
+  }
+  if data.length() == 0 {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.params.missing", [("field", "bytes")]) }))
+  }
+  let view = match view_text(self.lang, params, "view") {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  match self.open_view_of("farview", view, "core-misc.farview.closed") {
+    Ok(v) => {
+      (v.send)(data)
+      Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    }
+    Err(e) => Some(protocol::CoreEvent::Err(id, e))
+  }
+}

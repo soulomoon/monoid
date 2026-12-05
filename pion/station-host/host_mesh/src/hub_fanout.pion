@@ -1,0 +1,355 @@
+import "base_codec"
+import "host_shim"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// A hub request answered by its id: an ask of every station of a workspace at once (`fanout.ask`), or this station's
+// asking to sleep (`sleep.req`). mesh/hub-client.ts `fanoutAsk`, `sleepReq`; mesh/hub-sleep.ts.
+
+// How long the hub is given for an answer beyond the wait it was told (hub-client.ts `timeoutMs + 5_000`).
+let HUB_ANSWER_MORE_MS : Int64 = 5000L
+// The hub's answer to anything else (hub-client.ts `REQUEST_MS`).
+let HUB_REQUEST_MS : Int64 = 30000L
+// Whether a serverless station is idle is looked at this often (hub-sleep.ts `SAMPLE_MS`).
+let HUB_SAMPLE_MS : Int64 = 30000L
+
+struct HubFanout {
+  reply : Reply
+  deadline : Int64
+  ws : String
+  describe : Bool
+}
+
+// A serverless station's sleep (hub-sleep.ts `HubSleep`): the state, the `sleep.req` under way and its deadline.
+struct HubSleeping {
+  state : station_mesh::HubSleepState
+  mut asked : String
+  mut asked_until : Int64
+  mut next_sample : Int64
+}
+
+// What keeps a station awake: a turn running, a job, a terminal open (hub-sleep.ts `idle`). Each part says its own,
+// read by the plane as it samples; never waited on.
+pub struct StationBusy {
+  turns : AtomicInt
+  jobs : AtomicInt
+  // The terminals' own count (host_connects `ConnectsHandle.open_terminals`), once told where it is.
+  terminals : Mutex[Option[AtomicInt]]
+}
+
+pub fn StationBusy::new() -> StationBusy {
+  StationBusy::{ turns: AtomicInt::new(0), jobs: AtomicInt::new(0), terminals: Mutex::new(None) }
+}
+
+pub fn StationBusy::any(self : StationBusy) -> Bool {
+  if self.turns.load() > 0 || self.jobs.load() > 0 { return true }
+  let open = match self.terminals.lock() { Some(n) => n.load(); None => 0 }
+  self.terminals.unlock()
+  open > 0
+}
+
+// The sessions' turns running and jobs running now.
+pub fn PlaneInbox::busy_sessions(self : PlaneInbox, turns : Int, jobs : Int) -> Unit {
+  self.busy.turns.store(turns)
+  self.busy.jobs.store(jobs)
+}
+
+// Where the member terminals open now are counted.
+pub fn PlaneInbox::busy_terminals(self : PlaneInbox, open : AtomicInt) -> Unit {
+  let _ = self.busy.terminals.lock()
+  self.busy.terminals.set(Some(open))
+  self.busy.terminals.unlock()
+}
+
+// Every station of `ws` online asked `request` at once through the hub (search.query, describe): `to` told the
+// answers by station (`{ok}` or `{error, code}`), or `null` where the hub does not carry `ws` now.
+pub fn PlaneInbox::fanout_to(self : PlaneInbox, ws : String, request : base_codec::Json, timeout_ms : Int64, to : Reply) -> Bool {
+  let message = PlaneMessage::Fanout(ws, base_codec::json_stringify(request), timeout_ms, to)
+  if self.input.send(move message) { return true }
+  to.tell(Err("station mesh stopped"))
+  false
+}
+
+fn Plane::hub_fanout(self : Plane, ws : String, request : base_codec::Json, timeout_ms : Int64, to : Reply, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  let none = Ok(PeerAnswer::of(base_codec::json_null(), None))
+  if h.settings.is_none() || !h.machine.welcomed || !h.announced.contains(ws) || self.hub_locked(ws, secs) {
+    to.tell(none)
+    return
+  }
+  self.serial -= 1L
+  let id = "f" + self.serial.to_string()
+  match station_mesh::hub_encode(station_mesh::hub_fanout_ask(id, ws, request, timeout_ms)) {
+    Ok(text) => {
+      h.fanouts.set(id, HubFanout::{ reply: to, deadline: now + timeout_ms + HUB_ANSWER_MORE_MS, ws, describe: hub_text(request, "method") == "describe" })
+      if !self.hub_enqueue(HubText(text), text.length()) {
+        let _ = h.fanouts.remove(id)
+        to.tell(Err("the hub connection closed"))
+      }
+    }
+    Err((bytes, most)) => to.tell(Err("a fanout.ask of " + bytes.to_string() + " bytes is past the hub's " + most.to_string()))
+  }
+}
+
+// An answer to a request of this file's, by its id: taken here (true), or not one of them.
+fn Plane::hub_answered(self : Plane, frame : base_codec::Json, kind : String, now : Int64, secs : Int64) -> Bool {
+  let h = self.hub
+  let id = hub_text(frame, "id")
+  if kind == "error" && h.puts.contains(id) {
+    self.hub_state_put_answered(frame, "state.put.err")
+    return true
+  }
+  match h.fanouts.get(id) {
+    Some(f) => {
+      let _ = h.fanouts.remove(id)
+      if kind == "fanout.ask.ok" {
+        if f.describe {
+          match base_codec::json_get(frame, "answers") {
+            Some(Obj(all)) => { for kv in all { match base_codec::json_get(kv.1, "ok") { Some(ok) if ok is Obj(_) => self.rescue_heard(f.ws, kv.0, "", ok, secs); _ => () } } }
+            _ => ()
+          }
+        }
+        f.reply.tell(Ok(PeerAnswer::of(base_codec::json_get(frame, "answers").unwrap_or(base_codec::json_obj([])), None)))
+      } else {
+        f.reply.tell(Err(station_common::json_str_field(frame, "error").unwrap_or(hub_text(frame, "code"))))
+      }
+      return true
+    }
+    None => ()
+  }
+  match h.sleep {
+    Some(s) if s.asked != "" && s.asked == id => {
+      s.asked = ""
+      if kind == "sleep.ok" || kind == "sleep.rejected" {
+        self.hub_sleep_answered(s, kind == "sleep.ok", frame, now, secs)
+      } else {
+        // (refused otherwise: as not let, though awake only once the hub is heard again as a later session)
+        self.hub_sleep_unknown(s, "asking the hub to sleep failed: " + hub_text(frame, "code"), now, secs)
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// Unified completion path for every in-flight Hub `state.put` (ok, err, timeout, or disconnect).
+// `h.dir_state` is updated ONLY upon `state.put.ok`, so unconfirmed records never block subsequent retries.
+fn Plane::hub_finish_put(
+  self : Plane,
+  id : String,
+  ok : Bool,
+  seq : Int64,
+  code : String,
+  err_msg : String,
+  current_seq : Option[Int64],
+  unreached : Bool,
+  log_err : Bool,
+) -> Unit {
+  let h = self.hub
+  let p = match h.puts.get(id) { Some(p) => p; None => return }
+  let _ = h.puts.remove(id)
+  if ok {
+    match h.state.get(p.key) { Some(was) if was >= seq => (); _ => h.state.set(p.key, seq) }
+    match p.confirm {
+      Some((map_key, signed, field)) => {
+        let new_v = match hub_dir_version(signed, field) { Some((_, v)) => v; None => 0L }
+        let kept_v = match h.dir_state.get(map_key) {
+          Some(old) => match hub_dir_version(old, field) { Some((_, ov)) => ov; None => 0L }
+          None => 0L
+        }
+        if kept_v < new_v && (h.dir_state.length() < 4096 || h.dir_state.contains(map_key)) {
+          h.dir_state.set(map_key, signed)
+        }
+      }
+      None => ()
+    }
+    if p.ex_id != 0L {
+      match h.dir_exchanges.get(p.ex_id) {
+        Some(ex) => {
+          ex.pending -= 1
+          if ex.pending <= 0 {
+            let _ = h.dir_exchanges.remove(p.ex_id)
+            ex.answer.tell(Ok(PeerAnswer::of(self.hub_dir_reply_json(ex.ws, ex.kind, ex.field, ex.want), None)))
+          }
+        }
+        None => ()
+      }
+    }
+    return
+  }
+  if log_err {
+    self.said.push("the hub refused a state put (" + p.key.split("\n").join("/") + "): " + err_msg)
+  }
+  match current_seq {
+    Some(n) if code == "cas_mismatch" => h.state.set(p.key, n)
+    _ => { let _ = h.state.remove(p.key) }
+  }
+  if p.ex_id != 0L {
+    match h.dir_exchanges.get(p.ex_id) {
+      Some(ex) => {
+        let _ = h.dir_exchanges.remove(p.ex_id)
+        if unreached { ex.answer.tell_unreached(err_msg) } else { ex.answer.tell(Err(err_msg)) }
+      }
+      None => ()
+    }
+  }
+}
+
+// A put's answer (hub-sync.ts `put`): delegates to `hub_finish_put`.
+fn Plane::hub_state_put_answered(self : Plane, frame : base_codec::Json, kind : String) -> Unit {
+  let id = hub_text(frame, "id")
+  if kind == "state.put.ok" {
+    self.hub_finish_put(id, true, hub_number(frame, "seq"), "", "", None, false, false)
+    return
+  }
+  let code = hub_text(frame, "code")
+  let err_msg = station_common::json_str_field(frame, "error").unwrap_or(if code != "" { code } else { "hub state.put rejected" })
+  let current_seq = match base_codec::json_get(frame, "currentSeq") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+  self.hub_finish_put(id, false, 0L, code, err_msg, current_seq, false, true)
+}
+
+fn Plane::hub_answers_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  for id in h.fanouts.keys() {
+    let f = h.fanouts[id]
+    if now >= f.deadline {
+      let _ = h.fanouts.remove(id)
+      f.reply.tell(Err("the hub did not answer fanout.ask in time"))
+    }
+  }
+  let timed_out_puts : Array[String] = []
+  for pid in h.puts.keys() {
+    let p = h.puts[pid]
+    if p.deadline > 0L && now >= p.deadline { timed_out_puts.push(pid) }
+  }
+  for pid in timed_out_puts {
+    self.hub_finish_put(pid, false, 0L, "timeout", "the hub did not answer state.put in time", None, true, false)
+  }
+  match h.sleep {
+    Some(s) => {
+      if s.asked != "" && now >= s.asked_until {
+        s.asked = ""
+        self.hub_sleep_unknown(s, "the hub did not answer sleep.req in time", now, secs)
+        return
+      }
+      if !h.machine.welcomed || now < s.next_sample { return }
+      s.next_sample = now + self.hub_sample_ms()
+      self.hub_sleep_poke(s, now)
+    }
+    None => ()
+  }
+}
+
+// How often idleness is looked at: every 30 s, or as often as a shorter idle wait (a test's) needs.
+fn Plane::hub_sample_ms(self : Plane) -> Int64 { if self.hub.idle_ms < HUB_SAMPLE_MS { self.hub.idle_ms } else { HUB_SAMPLE_MS } }
+
+// Whether nothing runs here now: no turn, job or terminal, no mailbox message being handled.
+fn Plane::hub_idle(self : Plane) -> Bool {
+  if self.inbox.busy.any() || self.hub.machine.inbox.busy() { return false }
+  for token in self.hub.inbound.keys() { if self.hub.inbound[token].seq > 0L { return false } }
+  true
+}
+
+fn Plane::hub_sleep_poke(self : Plane, s : HubSleeping, now : Int64) -> Unit {
+  let h = self.hub
+  if !s.state.sample(self.hub_idle(), h.machine.welcomed, now) { return }
+  self.serial -= 1L
+  let id = "z" + self.serial.to_string()
+  s.asked = id
+  s.asked_until = now + HUB_REQUEST_MS
+  self.hub_send_text(station_mesh::hub_sleep_req(id, h.machine.cursor.last_inbox_seq, h.machine.cursor.epoch))
+}
+
+fn Plane::hub_sleep_answered(self : Plane, s : HubSleeping, let_sleep : Bool, frame : base_codec::Json, now : Int64, secs : Int64) -> Unit {
+  match s.state.answered(let_sleep, self.hub_idle()) {
+    Sleep => {
+      self.said.push("the hub let this station sleep (sleepSeq " + hub_number(frame, "sleepSeq").to_string() + ")")
+      // (its connection let go first, never opened again; then the station stops as at any stop)
+      self.hub_disconnect(now, secs, "asleep")
+      self.hub.retry = 9223372036854775807L
+      self.hub.settings = None
+      let _ = station_sys::proc_kill(host_shim::pid(), 15, false)
+    }
+    AwakeAgain => {
+      self.said.push("work began as this station asked to sleep; staying awake")
+      self.hub_next_epoch(now, secs)
+    }
+    Awake => self.said.push("the hub kept this station awake: " + hub_text(frame, "reason"))
+    Nothing => ()
+  }
+}
+
+// Asked, and not answered: never awake by itself, only once the hub welcomes a later session of it.
+fn Plane::hub_sleep_unknown(self : Plane, s : HubSleeping, why : String, now : Int64, secs : Int64) -> Unit {
+  if s.state.unknown { return }
+  self.said.push(why)
+  s.state.unknown = true
+  self.hub_next_epoch(now, secs)
+}
+
+// A later session of this station, said at the next hello: the connection closed and opened again at once.
+fn Plane::hub_next_epoch(self : Plane, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  h.machine.cursor.epoch += 1L
+  let _ = h.save_cursor()
+  self.hub_disconnect(now, secs, "reconnecting")
+  h.backoff = 0L
+  h.retry = now
+}
+
+// The connection lost: a request of this file's under way fails, and a station asking to sleep is a later session.
+fn Plane::hub_answers_lost(self : Plane, why : String) -> Unit {
+  let h = self.hub
+  self.hub_connector_asks_lost()
+  // (a put not answered is not known kept: roll back optimistic dir_state and let the next sync say)
+  let lost_puts = h.puts.keys()
+  for pid in lost_puts {
+    self.hub_finish_put(pid, false, 0L, "closed", "the hub connection closed (" + why + ")", None, true, false)
+  }
+  for eid in h.dir_exchanges.keys() {
+    let ex = h.dir_exchanges[eid]
+    let _ = h.dir_exchanges.remove(eid)
+    ex.answer.tell_unreached("the hub connection closed (" + why + ")")
+  }
+  for id in h.fanouts.keys() {
+    let f = h.fanouts[id]
+    let _ = h.fanouts.remove(id)
+    f.reply.tell(Err("the hub connection closed (" + why + ")"))
+  }
+  match h.sleep {
+    Some(s) => {
+      s.asked = ""
+      if s.state.disconnected() {
+        h.machine.cursor.epoch += 1L
+        let _ = h.save_cursor()
+      }
+    }
+    None => ()
+  }
+}
+
+fn Plane::hub_answers_welcome(self : Plane, now : Int64) -> Unit {
+  match self.hub.sleep {
+    Some(s) => {
+      if s.state.unknown { self.said.push("awake again as a later session of this station") }
+      s.state.connected()
+      s.next_sample = now + self.hub_sample_ms()
+    }
+    None => ()
+  }
+}
+
+// The sleep a serverless station keeps, none for a resident one; `STILLFAIL_TEST_HUB_IDLE_MS` shortens its idle wait.
+fn hub_sleeping_of(mode : String, idle_ms : Int64) -> Option[HubSleeping] {
+  if mode != "serverless" { return None }
+  Some(HubSleeping::{ state: station_mesh::HubSleepState::new(idle_ms), asked: "", asked_until: 0L, next_sample: 0L })
+}
+
+// A serverless station's idle wait (hub-sleep.ts `IDLE_MS`), shorter only where a test says so.
+fn hub_idle_ms(said : Option[String]) -> Int64 {
+  match said {
+    Some(v) => match base_codec::parse_int64_str(v) { Some(n) if n > 0L => n; _ => station_mesh::HUB_IDLE_MS }
+    None => station_mesh::HUB_IDLE_MS
+  }
+}

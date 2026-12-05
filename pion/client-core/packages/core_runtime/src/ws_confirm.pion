@@ -1,0 +1,423 @@
+// Cloud `/v1/workspaces/<ws>` confirmation: the deduplicated refresh, the single 401 coordinator
+// (rotation budget vs transient backoff) and the replay of confirmations pending across a bearer rotation.
+
+import "effect"
+import "sql"
+import "store"
+import "sync"
+
+fn strip_trailing_slash_rt(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.slice(end - 1, end) == "/" {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+fn ws_confirm_401_key(ws_id : String, boundary_id : Int64) -> String {
+  ws_id + "|" + boundary_id.to_string()
+}
+
+fn clear_ws_confirm_401_counters(sess : RuntimeSession, ws_id : String) -> Unit {
+  let prefix = ws_id + "|"
+  let rks = sess.ws_confirm_401_rotated_count.keys()
+  for i in 0..<rks.length() {
+    if rks[i].starts_with(prefix) {
+      sess.ws_confirm_401_rotated_count.remove(rks[i])
+    }
+  }
+  let iks = sess.ws_confirm_401_inflight_gen.keys()
+  for i in 0..<iks.length() {
+    if iks[i].starts_with(prefix) {
+      sess.ws_confirm_401_inflight_gen.remove(iks[i])
+    }
+  }
+  let tks = sess.ws_confirm_401_transient_count.keys()
+  for i in 0..<tks.length() {
+    if tks[i].starts_with(prefix) {
+      sess.ws_confirm_401_transient_count.remove(tks[i])
+    }
+  }
+}
+
+fn record_live_ws_replay(sess : RuntimeSession, ws_id : String, req_seq : Int64) -> Unit {
+  let prev = match sess.pending_live_ws_replay_seq.get(ws_id) {
+    Some(s) => s
+    None => 0L
+  }
+  let next = if req_seq > prev { req_seq } else { prev }
+  sess.pending_live_ws_replay_seq.set(ws_id, next)
+}
+
+fn clear_ws_confirm_401_state(
+  sess : RuntimeSession,
+  ws_id : String,
+  committed_req_seq : Int64 = -1L,
+) -> Unit {
+  clear_ws_confirm_401_counters(sess, ws_id)
+  if committed_req_seq < 0L {
+    sess.pending_live_ws_replay_seq.remove(ws_id)
+  } else {
+    match sess.pending_live_ws_replay_seq.get(ws_id) {
+      Some(pending_seq) => if committed_req_seq >= pending_seq {
+        sess.pending_live_ws_replay_seq.remove(ws_id)
+      }
+      None => ()
+    }
+  }
+}
+
+fn clear_all_ws_confirm_401_state(sess : RuntimeSession) -> Unit {
+  sess.pending_live_ws_replay_seq.clear()
+  sess.ws_confirm_401_rotated_count.clear()
+  sess.ws_confirm_401_inflight_gen.clear()
+  sess.ws_confirm_401_transient_count.clear()
+}
+
+fn ws_confirm_base_seq(sess : RuntimeSession, ws_id : String) -> Int64 {
+  let cseq = sess.core.membership.cloud_commit_seq()
+  let wseq = sess.core.membership.ws_commit_seq_of(ws_id)
+  if cseq > wseq { cseq } else { wseq }
+}
+
+fn needs_workspace_cloud_confirm(sess : RuntimeSession, ws_id : String) -> Bool {
+  !sess.stopped &&
+  !sess.core.membership.is_session_invalidated() &&
+  sess.core.can_read_workspace(ws_id) &&
+  sess.core.membership.has_pending_auth_confirm(ws_id) &&
+  (!sess.core.can_read_confirmed_key(ws_id, "workspace:" + ws_id) ||
+    !sess.core.can_read_confirmed_key(ws_id, "stations:" + ws_id))
+}
+
+/// Whether a confirmation's read of `ws_id` is out in this session, under whatever it was asked
+/// (`trigger_workspace_confirm_fetch`'s `dkey`: `<session>|<ws>|<base>|<epoch>|<bearer>`).
+fn ws_confirm_out(sess : RuntimeSession, ws_id : String) -> Bool {
+  let prefix = sess.session_gen.to_string() + "|" + ws_id + "|"
+  let keys = sess.inflight_ws_confirm.keys()
+  for i in 0..<keys.length() {
+    if keys[i].starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+/// Hand off any still-live workspace detail replay demand (`pending_live_ws_replay_seq` or
+/// unconfirmed `PendingAuthConfirm`) to the workspace's CURRENT boundary using the live bearer
+/// (deduplicated by `dkey`), without touching or consuming current boundary budgets or
+/// prematurely erasing `pending_live_ws_replay_seq` on a stale/retired event.
+fn hand_off_live_ws_replay_to_current_boundary(sess : RuntimeSession, ws_id : String) -> Unit {
+  if sess.stopped || sess.core.membership.is_session_invalidated() {
+    return
+  }
+  if !sess.core.can_read_workspace(ws_id) {
+    sess.pending_live_ws_replay_seq.remove(ws_id)
+    return
+  }
+  let has_demand = sess.pending_live_ws_replay_seq.get(ws_id).is_some() ||
+  needs_workspace_cloud_confirm(sess, ws_id)
+  if !has_demand {
+    return
+  }
+  trigger_workspace_confirm_fetch(sess, ws_id)
+}
+
+/// Single Cloud `/v1/workspaces/<ws>` 401 coordinator across ALL 3 fetch entrypoints
+/// (`trigger_workspace_confirm_fetch`, `cloud.sync`, and live `CloudSync` WS refreshes).
+/// Keyed on immutable `(ws_id, PendingAuthConfirm.boundary_seq)` (unaffected by mesh `fresh`
+/// `bump_cred_epoch`), gated on live `bearer_gen`, deduplicated per-bearer in-flight, and split
+/// between post-rotation persistent 401 budget (max 2 rotations/boundary) vs transient refresh
+/// failure backoff (max 2 bounded retries, never locking out the current bearer).
+/// Any live workspace detail 401 monotonically records `max(prev, req_seq)` into
+/// `pending_live_ws_replay_seq[ws_id]` and keeps it live until a `commit_cloud_workspace` with
+/// `committed_req_seq >= pending_seq` succeeds (`Ok(true)`) or circuit-breaker / session reset clears it.
+fn handle_workspace_confirm_401(
+  sess : RuntimeSession,
+  ws_id : String,
+  orig_boundary_id : Int64,
+  orig_bearer_gen : Int64,
+  orig_session_gen : Int64,
+  req_seq : Int64,
+) -> Unit {
+  if sess.stopped || sess.session_gen != orig_session_gen || sess.core.membership.is_session_invalidated() {
+    return
+  }
+  if !sess.core.can_read_workspace(ws_id) {
+    sess.pending_live_ws_replay_seq.remove(ws_id)
+    return
+  }
+  let cur_boundary_id = sess.core.membership.pending_auth_boundary_id(ws_id)
+  // Late 401 from an older bearer OR same-bearer 401 crossing a live boundary change (e.g. role
+  // upgrade `boundary_1 -> 0L` or newer downgrade): NEVER consume `cur_boundary_id`'s budget;
+  // record `req_seq` and hand off once to `cur_boundary_id` (deduped by `dkey`).
+  if orig_bearer_gen != sess.bearer_gen || cur_boundary_id != orig_boundary_id {
+    record_live_ws_replay(sess, ws_id, req_seq)
+    hand_off_live_ws_replay_to_current_boundary(sess, ws_id)
+    return
+  }
+  let bkey = ws_confirm_401_key(ws_id, orig_boundary_id)
+  match sess.ws_confirm_401_inflight_gen.get(bkey) {
+    Some(g) => if g == orig_bearer_gen {
+      record_live_ws_replay(sess, ws_id, req_seq)
+      return
+    }
+    None => ()
+  }
+  let rotated_cnt = match sess.ws_confirm_401_rotated_count.get(bkey) { Some(c) => c; None => 0 }
+  if rotated_cnt >= 2 {
+    sess.pending_live_ws_replay_seq.remove(ws_id)
+    return
+  }
+  let sub_now = sess.core.membership.effective_sub()
+  if sub_now.length() == 0 {
+    return
+  }
+  record_live_ws_replay(sess, ws_id, req_seq)
+  sess.ws_confirm_401_inflight_gen.set(bkey, orig_bearer_gen)
+  runtime_refresh_account_token(sess, sub_now, fn(res : Result[String, String]) -> Unit {
+    match sess.ws_confirm_401_inflight_gen.get(bkey) {
+      Some(g) => if g == orig_bearer_gen { sess.ws_confirm_401_inflight_gen.remove(bkey) }
+      None => ()
+    }
+    if sess.stopped ||
+    sess.session_gen != orig_session_gen ||
+    sess.core.membership.is_session_invalidated() {
+      return
+    }
+    if sess.core.membership.pending_auth_boundary_id(ws_id) != orig_boundary_id {
+      hand_off_live_ws_replay_to_current_boundary(sess, ws_id)
+      return
+    }
+    match res {
+      Ok(_) => {
+        sess.ws_confirm_401_transient_count.remove(bkey)
+        if sess.bearer_gen != orig_bearer_gen {
+          let cur_rot = match sess.ws_confirm_401_rotated_count.get(bkey) { Some(c) => c; None => 0 }
+          sess.ws_confirm_401_rotated_count.set(bkey, cur_rot + 1)
+        }
+      }
+      Err(_) => {
+        // Transient refresh failure (bearer did NOT rotate): NEVER increment rotated circuit-breaker
+        // or permanently lock out `orig_bearer_gen`; schedule bounded backoff retry (<= 2 tries).
+        let t_cnt = match sess.ws_confirm_401_transient_count.get(bkey) { Some(c) => c; None => 0 }
+        let want_retry = needs_workspace_cloud_confirm(sess, ws_id) ||
+        sess.pending_live_ws_replay_seq.get(ws_id).is_some()
+        if t_cnt < 2 && sess.bearer_gen == orig_bearer_gen && want_retry {
+          sess.ws_confirm_401_transient_count.set(bkey, t_cnt + 1)
+          let delay_ms = if t_cnt == 0 { 150 } else { 400 }
+          let _ = sess.core.rt.fork_quiet_named("ws-401-retry:" + ws_id, fn(rfk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            // timer: retry after a failure, with a backoff
+            effect::sleep_k(delay_ms, fn(sex : effect::Exit[Unit]) -> Unit {
+              match sex {
+                effect::Exit::Interrupted => rfk(effect::Exit::Interrupted)
+                _ => {
+                  if !sess.stopped &&
+                  sess.session_gen == orig_session_gen &&
+                  !sess.core.membership.is_session_invalidated() {
+                    if sess.core.membership.pending_auth_boundary_id(ws_id) != orig_boundary_id {
+                      hand_off_live_ws_replay_to_current_boundary(sess, ws_id)
+                    } else {
+                      let still_want = needs_workspace_cloud_confirm(sess, ws_id) ||
+                      sess.pending_live_ws_replay_seq.get(ws_id).is_some()
+                      if sess.bearer_gen == orig_bearer_gen && still_want {
+                        trigger_workspace_confirm_fetch(sess, ws_id)
+                      }
+                    }
+                  }
+                  rfk(effect::Exit::Succeeded(()))
+                }
+              }
+            })
+          })
+        }
+      }
+    }
+  })
+}
+
+/// Deduplicated `/v1/workspaces/<ws>` refresh helper keyed on `(session_gen, ws, base_seq, cred_epoch, bearer_gen)`:
+/// guarantees that an in-flight detail response rejected with `Ok(false)` (e.g. because a same-role
+/// `/v1/me` advanced `ws_commit_seq` mid-flight) or a 401 followed by OAuth bearer rotation never
+/// strands `PendingAuthConfirm` Cloud confirmation or live detail replays.
+fn trigger_workspace_confirm_fetch(sess : RuntimeSession, ws_id : String, done : Option[() -> Unit] = None) -> Unit {
+  let now_done = fn() -> Unit {
+    match done {
+      Some(f) => f()
+      None => ()
+    }
+  }
+  if sess.stopped || sess.core.membership.is_session_invalidated() {
+    now_done()
+    return
+  }
+  match sess.comma {
+    Some(comma) => { comma_workspace_read_k(sess, comma, ws_id, now_done); return }
+    None => ()
+  }
+  match sess.cloud {
+    None => now_done()
+    Some(cs) => {
+      let base_seq = ws_confirm_base_seq(sess, ws_id)
+      let captured_cred_epoch = sess.core.membership.cred_epoch_of(ws_id)
+      let captured_boundary_id = sess.core.membership.pending_auth_boundary_id(ws_id)
+      let orig_gen = sess.session_gen
+      let orig_bearer_gen = sess.bearer_gen
+      let dkey = orig_gen.to_string() + "|" + ws_id + "|" + base_seq.to_string() + "|" + captured_cred_epoch.to_string() + "|" + orig_bearer_gen.to_string()
+      // (one read of it at a time: who asks meanwhile waits for that one's end)
+      match sess.inflight_ws_confirm.get(dkey) {
+        Some(waiting) => {
+          match done {
+            Some(f) => waiting.push(f)
+            None => ()
+          }
+          return
+        }
+        None => ()
+      }
+      let waiters : Array[() -> Unit] = []
+      match done {
+        Some(f) => waiters.push(f)
+        None => ()
+      }
+      sess.inflight_ws_confirm.set(dkey, waiters)
+      let req_seq = sess.core.membership.next_cloud_seq()
+      let orig_sub = cs.bound_sub()
+      let orig_session = cs.bound_session()
+      let _ = sess.core.rt.fork_quiet_named("ws-refresh:" + ws_id, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        sync::fetch_workspace_structured_k(
+          sess.sh,
+          cs.origin(),
+          cs.token(),
+          ws_id,
+          fn(ex : effect::Exit[Result[sync::CloudWorkspace, sync::CloudHttpError]]) -> Unit {
+            // (who waited told once what it read is in: after its commit below, or at once where it is not taken)
+            let waited = match sess.inflight_ws_confirm.get(dkey) {
+              Some(w) => w
+              None => []
+            }
+            sess.inflight_ws_confirm.remove(dkey)
+            if sess.session_gen != orig_gen || cs.bound_sub() != orig_sub || cs.bound_session() != orig_session {
+              ws_confirm_told(waited)
+              fk(effect::Exit::Succeeded(()))
+              return
+            }
+            match ex {
+              effect::Exit::Succeeded(Ok(cws)) => {
+                match sess.core.commit_cloud_workspace(cws, req_seq=req_seq, now_ms=pion_core_wall_now_ms(), captured_cred_epoch=captured_cred_epoch) {
+                  Ok(true) => {
+                    clear_ws_confirm_401_state(sess, ws_id, committed_req_seq=req_seq)
+                    sess.core.memberships_workspace_committed(ws_id)
+                    emit_refresh_for(sess, sync::RefreshCause::WorkspaceView)
+                    let _ = reconcile_station_autodial(sess)
+                  }
+                  Ok(false) => {
+                    if (needs_workspace_cloud_confirm(sess, ws_id) ||
+                      sess.pending_live_ws_replay_seq.get(ws_id).is_some()) &&
+                    (ws_confirm_base_seq(sess, ws_id) > base_seq ||
+                      sess.core.membership.cred_epoch_of(ws_id) > captured_cred_epoch) {
+                      trigger_workspace_confirm_fetch(sess, ws_id)
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              effect::Exit::Succeeded(Err(herr)) => {
+                if herr.status == 403 || herr.status == 404 {
+                  cs.trigger_me_reconcile()
+                } else if herr.status == 401 {
+                  handle_workspace_confirm_401(sess, ws_id, captured_boundary_id, orig_bearer_gen, orig_gen, req_seq)
+                }
+              }
+              _ => ()
+            }
+            ws_confirm_told(waited)
+            fk(effect::Exit::Succeeded(()))
+          },
+        )
+      })
+    }
+  }
+}
+
+fn ws_confirm_told(waited : Array[() -> Unit]) -> Unit {
+  for f in waited {
+    f()
+  }
+}
+
+/// Every read of a workspace let go of (the session closed or switched): who waited for one told it ended.
+fn ws_confirm_let_go(sess : RuntimeSession) -> Unit {
+  let keys = sess.inflight_ws_confirm.keys()
+  let waited : Array[() -> Unit] = []
+  for k in keys {
+    match sess.inflight_ws_confirm.get(k) {
+      Some(w) => {
+        for f in w {
+          waited.push(f)
+        }
+      }
+      None => ()
+    }
+  }
+  sess.inflight_ws_confirm.clear()
+  ws_confirm_told(waited)
+}
+
+/// Re-queue any Cloud `/v1/me` or `/v1/workspaces/<ws>` confirmations still pending after a
+/// bearer token rotation/adoption (even if `/v1/events` WebSocket stayed open with no new WS event).
+fn requeue_pending_cloud_confirmations(sess : RuntimeSession) -> Unit {
+  if sess.stopped || sess.core.membership.is_unauthenticated() || sess.core.membership.is_session_invalidated() {
+    return
+  }
+  let cs = match sess.cloud {
+    Some(c) => c
+    None => return
+  }
+  let candidate_ws : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add_ws = fn(wid : String) -> Unit {
+    if wid.length() > 0 && seen.get(wid).is_none() {
+      seen.set(wid, true)
+      candidate_ws.push(wid)
+    }
+  }
+  add_ws(sess.core.workspace)
+  let known = sess.core.membership.known_workspaces()
+  for i in 0..<known.length() {
+    add_ws(known[i])
+  }
+  match store::list_workspaces(sess.db) {
+    sql::SqlResult::Ok(rows) => {
+      for i in 0..<rows.length() {
+        add_ws(rows[i].id)
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  let mut any_pending = false
+  let replayed : Map[String, Bool] = Map::new()
+  for i in 0..<candidate_ws.length() {
+    let wid = candidate_ws[i]
+    if sess.core.membership.has_pending_auth_confirm(wid) {
+      any_pending = true
+    }
+    if needs_workspace_cloud_confirm(sess, wid) {
+      replayed.set(wid, true)
+      trigger_workspace_confirm_fetch(sess, wid)
+    }
+  }
+  // Keep `pending_live_ws_replay_seq` alive across dispatch so a mid-replay `/v1/me` fence (`Ok(false)`)
+  // or an older in-flight commit (`committed_req_seq < pending_seq`) never retires the newer replay demand!
+  let live_ks = sess.pending_live_ws_replay_seq.keys()
+  for i in 0..<live_ks.length() {
+    let wid = live_ks[i]
+    if wid.length() == 0 || !sess.core.can_read_workspace(wid) {
+      sess.pending_live_ws_replay_seq.remove(wid)
+    } else if replayed.get(wid).is_none() {
+      trigger_workspace_confirm_fetch(sess, wid)
+    }
+  }
+  if any_pending {
+    cs.trigger_me_reconcile()
+  }
+}

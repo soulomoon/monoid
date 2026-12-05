@@ -14,6 +14,7 @@ import { exchangeScope, exchangeSignedRecords } from "./scope-exchange.ts";
 import { workspaceScope } from "./enrollment-door.ts";
 import { waysOf, workspaceRelays } from "./ways.ts";
 import { globalRelaysOf } from "./global-relays.ts";
+import { HUB_PEER } from "./hub-protocol.ts";
 /// What a front from before its mesh operations (one saying `streams` under 5, launcher front.rs `STREAMS`) answers them.
 const OLD_FRONT = /no operation mesh(?:Configure|Remove)/i;
 /// What a station from before the directory exchange answers it: a method it does not know, or (one from before
@@ -43,11 +44,14 @@ export class ScopeSync {
   readonly #listeners = new Set<(scope: string) => void>();
   #closed = false;
   #active = 0;
-  constructor(endpoint: Endpoint, db: DatabaseSync, cloud: Cloud, signer: { id: string; sign(text: string): string }, call: PeerCall, read: (args: unknown) => Promise<string>, fibers: Pick<Fibers, "after" | "close"> = new Fibers("mesh-directory"), restartFront?: () => void) {
-    this.#fibers = fibers; this.#restartFront = restartFront;
+  /// Brought level through the hub (mesh/hub-sync.ts): one exchange a scope with HUB_PEER, none with each station.
+  readonly #viaHub: boolean | ((workspace: string) => boolean);
+  constructor(endpoint: Endpoint, db: DatabaseSync, cloud: Cloud, signer: { id: string; sign(text: string): string }, call: PeerCall, read: (args: unknown) => Promise<string>, fibers: Pick<Fibers, "after" | "close"> = new Fibers("mesh-directory"), restartFront?: () => void, viaHub: boolean | ((workspace: string) => boolean) = false, watchHub?: (f: () => void) => () => void) {
+    this.#fibers = fibers; this.#restartFront = restartFront; this.#viaHub = viaHub;
     this.#cloud = cloud; this.#call = call; this.#read = read; this.#relayStore = new RelayRecords(db);
     this.directory = new ScopeDirectory(endpoint, new Announcements(db, async (scope, nodes) => JSON.parse(await read({ kind: "announcements", scope, nodes }))), signer, (scope) => this.#changed(scope), (error) => this.#failed(error));
     this.#off.push(cloud.listen(() => this.#roster()), waysOf(cloud).listen(() => this.#roster()));
+    if (watchHub) this.#off.push(watchHub(() => this.#roster()));
     this.#roster();
   }
   #failed(error: unknown) {
@@ -82,7 +86,9 @@ export class ScopeSync {
       rosters.push({ scope, nodes, relayUrls: workspaceRelays(ways, m.workspace), transit: true,
         globalRelays: off.has("ours") ? [] : globals.filter(g => !off.has(`mesh:${g.node}`)) });
       workspaces.set(m.workspace, scope);
-      for (const peer of nodes) if (peer !== this.directory.signer.id) {
+      const viaHub = typeof this.#viaHub === "function" ? this.#viaHub(m.workspace) : this.#viaHub;
+      if (viaHub) jobs.set(`${scope}:${HUB_PEER}`, { scope, workspace: m.workspace, peer: HUB_PEER });
+      else for (const peer of nodes) if (peer !== this.directory.signer.id) {
         jobs.set(`${scope}:${peer}`, { scope, workspace: m.workspace, peer });
       }
     }
@@ -165,6 +171,15 @@ export class ScopeSync {
         });
       }).finally(() => { job.running = false; this.#active--; this.#pump(); });
     }
+  }
+  /// What the hub keeps of `workspace`'s directory changed (another station's exchange): brought level again now.
+  hubChanged(workspace: string): void {
+    const scope = this.#workspaces.get(workspace);
+    const job = scope === undefined ? undefined : this.#jobs.get(`${scope}:${HUB_PEER}`);
+    if (job === undefined || this.#closed) return;
+    job.done = "";
+    if (job.cancel && !job.running) { job.cancel(); job.cancel = undefined; job.wait = 0; }
+    this.#pump();
   }
   #changed(scope: string) {
     this.#pump();

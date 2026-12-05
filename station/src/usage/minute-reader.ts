@@ -1,15 +1,6 @@
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import {
-  type BackfillOptions,
-  MbProcess,
-  type ResolvedReaderSelection,
-  breakerOfSelection,
-  engineOfSelection,
-  fallbackModeOf,
-  resolveReaderSelectionAsync,
-  resolveReaderSelectionOrPending,
-} from "../read/mb-reader.ts";
+import { type BackfillOptions, MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { readerTelemetry } from "../read/reader-telemetry.ts";
 import type { InWorkspace } from "../store/rows.ts";
 
@@ -20,16 +11,14 @@ export type MinuteResponse = { id?: number; error?: string; complete?: boolean; 
 const IDLE_MS = 60_000;
 
 /// Check whether the statistics kept apart from the usage itself (the remote tasks' index, the chats' and cards' counts)
-/// are complete for a reader, without writing or filling old history, by the MoonBit checker (station/mb, src/usage:
+/// are complete for a reader, without writing or filling old history, by the reader's checker (stillfail-pion, src/usage:
 /// `--builder usage-check`; what was spent is counted as it is written, store/usage-15m.ts, and needs none; `binary`: the program, a test's own where it gives one). One with
 /// nothing asked of it goes after IDLE_MS (or at once: `trimIdle`) and is started again by the next ask: it keeps
 /// nothing between asks (each is answered from the database as it is then), and what this keeps (`complete`) stays.
 export class MinuteReader {
   readonly #path: string;
   readonly #mb: string | undefined;
-  readonly #readers: BackfillOptions["readers"];
   #worker: MbProcess | null = null;
-  #starting: AbortController | null = null;
   #next = 0;
   #closed = false;
   #complete = false;
@@ -42,7 +31,6 @@ export class MinuteReader {
   constructor(path: string, options: BackfillOptions & { after?: (ms: number, f: () => void) => () => void } = {}, binary?: string) {
     this.#path = path;
     this.#mb = binary;
-    this.#readers = options.readers;
     this.#after = options.after ?? wall.after;
   }
 
@@ -76,49 +64,29 @@ export class MinuteReader {
   }
 
   start(): void {
-    if (this.#closed || this.#complete || this.#worker !== null || this.#starting !== null) return;
-    let sync: ReturnType<typeof resolveReaderSelectionOrPending>;
+    if (this.#closed || this.#complete || this.#worker !== null) return;
+    let sync: string;
     try {
-      sync = resolveReaderSelectionOrPending("usage-check", { binary: this.#mb, config: this.#readers, logAt: "readers" });
+      sync = readerBinary(this.#mb);
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       for (const waiting of this.#waiting.values()) waiting.reject(err);
       this.#waiting.clear();
       return;
     }
-    if (!sync.pending) {
-      try {
-        this.#spawnWorker(sync);
-      } catch (error) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        for (const waiting of this.#waiting.values()) waiting.reject(err);
-        this.#waiting.clear();
-        this.#idleLater();
-      }
-      return;
-    }
-    const abort = new AbortController();
-    this.#starting = abort;
-    resolveReaderSelectionAsync("usage-check", { binary: this.#mb, config: this.#readers, logAt: "readers" }, abort.signal).then((resolved) => {
-      if (this.#starting === abort) this.#starting = null;
-      if (this.#closed || this.#complete || this.#worker !== null) return;
-      this.#spawnWorker(resolved);
-    }).catch((error: unknown) => {
-      if (this.#starting === abort) this.#starting = null;
-      if (this.#closed) return;
+    try {
+      this.#spawnWorker(sync);
+    } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       for (const waiting of this.#waiting.values()) waiting.reject(err);
       this.#waiting.clear();
       this.#idleLater();
-    });
+    }
   }
 
-  #spawnWorker(sel: ResolvedReaderSelection): void {
-    const worker = new MbProcess(sel.primaryBinary, ["--builder", "usage-check", "--db", this.#path], {
-      engine: engineOfSelection(sel),
-      fallbackMode: fallbackModeOf(sel.selection),
-      breaker: breakerOfSelection(sel),
-    });
+  #spawnWorker(sel: string): void {
+    const worker = new MbProcess(sel, ["--builder", "usage-check", "--db", this.#path], {
+      });
     this.#worker = worker;
     worker.on("message", (answer: MinuteResponse) => {
       if (answer.complete) {
@@ -212,8 +180,6 @@ export class MinuteReader {
 
   async close(): Promise<void> {
     this.#closed = true;
-    this.#starting?.abort();
-    this.#starting = null;
     this.#idle?.();
     this.#idle = null;
     for (const waiting of this.#waiting.values()) waiting.reject(new Error("station stopping"));

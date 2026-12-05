@@ -41,6 +41,8 @@ test("the words for other parts do not make a commit reach Android", () => {
   assert.deepEqual(partsOf(["web/src/pages/Notifications.tsx", ...words("web-pages")]), ["web"]);
   // The core's logic and its words: every app.
   assert.deepEqual(partsOf(["client/core-ts/src/history.ts", ...words("core-logic")]), ["android", "web"]);
+  // The core's end-to-end runs ship in no app: a desktop change beside them reaches the desktop alone.
+  assert.deepEqual(partsOf(["pion/app/packages/sfdesk/src/x.pion", "client/core-ts/e2e/locks.ts"]), ["desktop"]);
   // Words alone: the parts they are named for.
   assert.deepEqual(partsOf(words("android-settings")), ["android"]);
   assert.deepEqual(partsOf(words("web-main")), ["web"]);
@@ -105,4 +107,15 @@ test("a commit said for the test channel alone is read so, and a channel that is
   assert.equal("channel" in readMessage("X\n\nChangelog: 修复：一件\nChangelog-parts: web\n"), false);
   const wrong = "X\n\nChangelog: 修复：一件\nChangelog-parts: web\nChangelog-channel: stable, nightly\n";
   assert.deepEqual(refused(wrong), ['"Changelog-channel: stable, nightly": only beta is supported']);
+});
+
+test("the pure-Pion app reaches every app; its platforms' own files and the core's host, the ones they are for", () => {
+  const nothing = ["pion/app/e2e/traces/wide-new-chat.trace", "pion/app/packages/sfkept/src/kept.pion", "pion/app/packages/sfapp/src/chat_test.pion", "pion/app/scripts/beta.sh"];
+  assert.deepEqual(partsOf(["pion/app/packages/sfapp/src/chat.pion", ...nothing]), ["android", "desktop", "web"]);
+  assert.deepEqual(partsOf(["pion/ui/packages/sf/src/button_node.pion"]), ["android", "desktop", "web"]);
+  assert.deepEqual(partsOf(["pion/app/packages/sfdesk/src/switcher.pion", ...nothing]), ["desktop"]);
+  assert.deepEqual(partsOf(["pion/app/android/app/src/main/java/dev/mbui/Crashes.java", "client/hermes-host/android_core.c"]), ["android"]);
+  assert.deepEqual(partsOf(["client/hermes-host/win_core.c", "pion/app/macos/shipit.c"]), ["desktop"]);
+  assert.deepEqual(partsOf(["client/hermes-host/core/hermes.ts"]), ["android", "desktop"]);
+  assert.deepEqual(partsOf(["pion/app/ios/Info.plist"]), []);
 });

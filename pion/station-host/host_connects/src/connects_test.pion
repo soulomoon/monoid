@@ -1,0 +1,753 @@
+import "base64"
+import "base_codec"
+import "comma_proto"
+import "connects_proto"
+import "crypto"
+import "drive_io_proto"
+import "drive_transfer_proto"
+import "group_proto"
+import "screens_proto"
+import "signin_proto"
+import "terminals_proto"
+
+extern "C" fn hc_symlink(target : Ptr, linkpath : Ptr) -> Int
+extern "C" fn hc_write_raw(path : Ptr, data : Ptr, len : Int) -> Int
+extern "C" fn getpid() -> Int
+extern "C" fn pipe(fds : Ptr) -> Int
+extern "C" fn write(fd : Int, buf : Ptr, len : Int) -> Int
+extern "C" fn close(fd : Int) -> Int
+
+fn make_temp_dir(tag : String) -> String {
+  let path = "/tmp/host_connects_unit_" + getpid().to_string() + "_" + tag + "_" + clock_monotonic_us().to_string()
+  debug_assert(hc_mkdir_p(path.as_cstr()) == 0, "mkdir temp dir")
+  path
+}
+
+// ── 1. Codecgen Roundtrip & Validation across split proto/* subpackages ──
+
+test "codecgen roundtrips split proto packages" {
+  let ov = connects_proto::ConnectOverview::{
+    id: "sl-1",
+    kind: connects_proto::ConnectKind::Slack,
+    connected: true,
+    status: connects_proto::ConnectStatusKind::Connected,
+    bot_user_id: "U123",
+    last_error: None,
+    auth_stopped: false,
+    reconnect_attempts: 0,
+    next_backoff_ms: None,
+  }
+  let ov2 = match connects_proto::ConnectOverview::from_json(ov.to_json()) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(ov2.id == "sl-1" && ov2.connected && ov2.bot_user_id == "U123", "overview roundtrip")
+
+  let th = terminals_proto::TerminalHead::{
+    terminal: terminals_proto::TerminalHeadInner::{
+      cols: 100,
+      rows: 32,
+      control: Some(true),
+      taken: Some(false),
+      cwd: Some("/tmp"),
+      chat: None,
+    },
+  }
+  let th2 = match terminals_proto::TerminalHead::from_json(th.to_json()) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(th2.terminal.cols == 100 && th2.terminal.rows == 32, "terminal head roundtrip")
+  debug_assert(connects_proto::ConnectOverview::from_json("{\"id\":123}").is_err(), "reject bad overview")
+}
+
+// ── 2. Connects: SocketEvent + Slack URL Normalization (Backslash / Userinfo Defense) ──
+
+test "socket events drive overview connected and stop-reconnect callback on invalid_auth" {
+  let sl = ChannelRecord::new("slack-1", connects_proto::ConnectKind::Slack, true, "xoxb-test", "")
+  let mut stopped_calls = 0
+  let on_stop = fn() -> Unit { stopped_calls = stopped_calls + 1 }
+
+  debug_assert(sl.on_socket_event(SocketEvent::Opened("U_BOT_1"), on_stop), "opened")
+  debug_assert(sl.overview().connected && sl.overview().bot_user_id == "U_BOT_1", "overview connected")
+
+  debug_assert(sl.on_socket_event(SocketEvent::TransientError("ECONNRESET"), on_stop), "transient retries")
+  debug_assert(!sl.overview().connected && sl.next_backoff_ms == Some(1000L) && stopped_calls == 0, "backoff without stop")
+
+  debug_assert(!sl.on_socket_event(SocketEvent::AuthFailed("invalid_auth"), on_stop), "invalid_auth stops")
+  debug_assert(sl.auth_stopped && !sl.should_reconnect() && stopped_calls == 1, "stop callback fired once")
+
+  let fs = ChannelRecord::new("feishu-1", connects_proto::ConnectKind::Feishu, true, "t-secret", "")
+  let mut fs_stopped = 0
+  debug_assert(!fs.on_socket_event(SocketEvent::Closed("99991663"), fn() -> Unit { fs_stopped = fs_stopped + 1 }), "feishu fatal auth")
+  debug_assert(fs.auth_stopped && fs_stopped == 1, "feishu stop callback fired")
+}
+
+test "slack download normalizes url and blocks backslash, userinfo, non-https, and spoofed hosts" {
+  // Canonical normalization strips default :443 and lowercases host
+  let norm = match validate_slack_download_url("HTTPS://FILES.SLACK.COM:443/files-pri/T1/a.png", "") {
+    Ok(u) => u
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(norm == "https://files.slack.com/files-pri/T1/a.png", "canonical normalized slack url")
+  debug_assert(validate_slack_download_url("https://cdn.slack-edge.com/x.png", "").is_ok(), "slack-edge.com ok")
+  debug_assert(validate_slack_download_url("https://slack.test/files/1", "https://slack.test/api").is_ok(), "configured origin ok")
+
+  // P1 #5: Backslash host confusion, userinfo bypass, whitespace/control chars, non-HTTPS, third-party
+  debug_assert(validate_slack_download_url("https://evil.com\\@files.slack.com/a", "").is_err(), "reject backslash userinfo confusion")
+  debug_assert(validate_slack_download_url("https://files.slack.com\\evil.com/a", "").is_err(), "reject backslash in host")
+  debug_assert(validate_slack_download_url("https://files.slack.com@evil.com/a", "").is_err(), "reject @ userinfo bypass")
+  debug_assert(validate_slack_download_url("https://files.slack.com /a", "").is_err(), "reject whitespace in url")
+  debug_assert(validate_slack_download_url("http://files.slack.com/files-pri/T1/a.png", "").is_err(), "reject http slack")
+  debug_assert(validate_slack_download_url("https://evil.example.com/steal", "https://slack.test/api").is_err(), "reject third-party")
+  debug_assert(validate_slack_download_url("https://slack.com.evil.com/steal", "").is_err(), "reject suffix spoof")
+
+  // Mismatched req.kind vs registered ch.kind rejected
+  let sl = ChannelRecord::new("slack-2", connects_proto::ConnectKind::Slack, true, "xoxb-secret", "https://slack.test/api")
+  sl.mark_connected("U99")
+  debug_assert(build_outbound_request(sl, connects_proto::ConnectOutboundReq::{
+    connect_id: "slack-2",
+    kind: connects_proto::ConnectKind::Feishu,
+    action: connects_proto::ConnectActionKind::Edit,
+    channel: "C9",
+    thread_ts: "1.1",
+    message_ts: Some("1.2"),
+    text: Some("hi"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }).is_err(), "reject kind mismatch")
+}
+
+// ── 3. Group (v=2, enc=0, monotonic dseq, hlc=[ms,n]) & Comma ({op,id,context,args} -> {ok,result|error}) ──
+
+test "group signs Node-compatible events with monotonic dseq and comma enforces workspace + args/result" {
+  let g_ch = ChannelRecord::new("grp-out", connects_proto::ConnectKind::Group, true, "", "")
+  // Unconfigured Group device signing key MUST be rejected (never hash bot_token).
+  debug_assert(build_outbound_request(g_ch, connects_proto::ConnectOutboundReq::{
+    connect_id: "grp-out",
+    kind: connects_proto::ConnectKind::Group,
+    action: connects_proto::ConnectActionKind::Post,
+    channel: "s_0123456789abcdef01234567",
+    thread_ts: "lobby",
+    message_ts: None,
+    text: Some("nope"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }).is_err(), "unconfigured group device key rejected")
+  let dev_seed = crypto::sha256("real-configured-device-key".to_bytes())
+  debug_assert(g_ch.set_group_device_seed(dev_seed, "m-bot").is_ok(), "set 32B device seed")
+  let b1 = match build_outbound_request(g_ch, connects_proto::ConnectOutboundReq::{
+    connect_id: "grp-out",
+    kind: connects_proto::ConnectKind::Group,
+    action: connects_proto::ConnectActionKind::Post,
+    channel: "s_0123456789abcdef01234567",
+    thread_ts: "lobby",
+    message_ts: None,
+    text: Some("first"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let b2 = match build_outbound_request(g_ch, connects_proto::ConnectOutboundReq::{
+    connect_id: "grp-out",
+    kind: connects_proto::ConnectKind::Group,
+    action: connects_proto::ConnectActionKind::Edit,
+    channel: "s_0123456789abcdef01234567",
+    thread_ts: "lobby",
+    message_ts: Some("evt-target-1"),
+    text: Some("edited"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(build_outbound_request(g_ch, connects_proto::ConnectOutboundReq::{
+    connect_id: "grp-out",
+    kind: connects_proto::ConnectKind::Group,
+    action: connects_proto::ConnectActionKind::Edit,
+    channel: "s_0123456789abcdef01234567",
+    thread_ts: "lobby",
+    message_ts: None,
+    text: Some("missing target"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }).is_err(), "msg.edit without target rejected")
+  let b_other_space = match build_outbound_request(g_ch, connects_proto::ConnectOutboundReq::{
+    connect_id: "grp-out",
+    kind: connects_proto::ConnectKind::Group,
+    action: connects_proto::ConnectActionKind::Post,
+    channel: "s_fedcba9876543210fedcba98",
+    thread_ts: "lobby",
+    message_ts: None,
+    text: Some("other space"),
+    card_end_reason: None,
+    file_id: None,
+    file_url: None,
+  }) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(b1.url == "/events" && b1.body.contains("\"v\":2") && b1.body.contains("\"enc\":0") && b1.body.contains("\"kind\":\"msg.post\"") && b1.body.contains("\"dseq\":1"), "group msg.post dseq 1")
+  debug_assert(b2.body.contains("\"kind\":\"msg.edit\"") && b2.body.contains("\"target\":\"evt-target-1\"") && b2.body.contains("\"dseq\":2"), "group msg.edit target & dseq 2")
+  debug_assert(b_other_space.body.contains("\"dseq\":1") && b_other_space.body.contains("\"prev\":\"\""), "group independent per-space dseq/prev")
+
+  // Inbound Group Ed25519 signature verification (valid accepted, tampered rejected)
+  let seed = crypto::sha256("grp-verify-seed".to_bytes())
+  let g_rx = GroupChannel::new("grp-rx", seed)
+  g_rx.member = "m_rx"
+  let built_rx = match g_rx.build_signed_post_events("s_0123456789abcdef01234567", "lobby", "msg.post", base_codec::json_obj([("text", base_codec::json_str("ok"))]), 1000L, 0L) {
+    Ok(b) => b
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let good_raw = built_rx.body.slice(11, built_rx.body.length() - 2)
+  let good_ev = match group_proto::GroupEventFrame::from_json(good_raw) {
+    Ok(ev) => ev
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(g_rx.ingest_event_line(good_ev.to_json()).is_ok(), "valid ed25519 group event accepted")
+  let bad_sig_ev = group_proto::GroupEventFrame::{
+    v: good_ev.v, space: good_ev.space, author: good_ev.author, device: good_ev.device,
+    dseq: good_ev.dseq, hlc: good_ev.hlc, prev: good_ev.prev, topic: good_ev.topic,
+    kind: good_ev.kind, enc: good_ev.enc, body: good_ev.body,
+    sig: Some("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"),
+  }
+  debug_assert(g_rx.ingest_event_line(bad_sig_ev.to_json()).is_err(), "tampered ed25519 signature rejected")
+
+  // Comma {op, id, context: {workspace}, args} -> {ok: true, result} | {ok: false, error}
+  // Aligned with station/src/device/tools.ts:286,298,303 (content_base64, size, eof, append).
+  let cm = CommaChannel::new("comma-1", "ws-prod", comma_proto::CommaToolsAccess::Full)
+  let store : Map[String, String] = Map::new()
+  let exec = CommaToolExecutor::{
+    fs_read: fn(p : String, off : Int64, max_len : Int) -> Result[(Bytes, Int64, Bool), String] {
+      match store.get(p) {
+        Some(v) => {
+          let total = v.length().to_int64()
+          let start = if off < 0L { 0 } else if off > total { v.length() } else { off.to_int() }
+          let end = if start + max_len > v.length() { v.length() } else { start + max_len }
+          Ok((v.slice(start, end).to_bytes(), total, end >= v.length()))
+        }
+        None => Err("not found")
+      }
+    },
+    fs_write: fn(p : String, data : Bytes, append : Bool) -> Result[Int64, String] {
+      let prev = if append { store.get(p).unwrap_or("") } else { "" }
+      let next = prev + data.to_string()
+      store.set(p, next)
+      Ok(next.length().to_int64())
+    },
+    fs_list: fn(_p : String) -> Result[Array[CommaFsListEntry], String] {
+      let out : Array[CommaFsListEntry] = []
+      for name in store.keys() {
+        let sz = store.get(name).unwrap_or("").length().to_int64()
+        out.push(CommaFsListEntry::{ name: name, entry_type: "file", size: sz, mtime_ms: 1796140000000L })
+      }
+      Ok(out)
+    },
+    exec_cmd: fn(c : String) -> Result[String, String] { Ok("ran:" + c) },
+  }
+  let bad_ws = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.read",
+    id: Some("r-bad"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-other"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([("path", base_codec::json_str("a.txt"))]),
+  }, exec)
+  debug_assert(!bad_ws.ok && bad_ws.to_json().contains("\"code\":\"forbidden\""), "wrong workspace refused")
+
+  let missing_b64 = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.write",
+    id: Some("w-missing"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([("path", base_codec::json_str("notes.txt"))]),
+  }, exec)
+  debug_assert(!missing_b64.ok && missing_b64.to_json().contains("\"code\":\"invalid_request\""), "missing content_base64 refused")
+
+  let wr1 = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.write",
+    id: Some("w1"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([
+      ("path", base_codec::json_str("notes.txt")),
+      ("content_base64", base_codec::json_str(base64::encode("real-".to_bytes()))),
+    ]),
+  }, exec)
+  let wr2 = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.write",
+    id: Some("w2"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([
+      ("path", base_codec::json_str("notes.txt")),
+      ("content_base64", base_codec::json_str(base64::encode("data".to_bytes()))),
+      ("append", base_codec::json_bool(true)),
+    ]),
+  }, exec)
+  debug_assert(wr1.ok && wr2.ok && wr2.to_json().contains("\"size\":9"), "comma fs.write append size")
+  let rd = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.read",
+    id: Some("r1"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([("path", base_codec::json_str("notes.txt"))]),
+  }, exec)
+  let rd_json = rd.to_json()
+  debug_assert(rd.ok && rd_json.contains(base64::encode("real-data".to_bytes())) && rd_json.contains("\"size\":9") && rd_json.contains("\"eof\":true"), "comma fs.read content_base64/size/eof")
+  let rd0 = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.read",
+    id: Some("r0"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([("path", base_codec::json_str("notes.txt")), ("length", base_codec::json_int(0))]),
+  }, exec)
+  debug_assert(rd0.ok && rd0.to_json().contains("\"content_base64\":\"\"") && rd0.to_json().contains("\"eof\":false"), "comma fs.read length=0 returns empty content")
+  let ls = cm.handle_tool_request(comma_proto::CommaToolRequest::{
+    op: "fs.list",
+    id: Some("l1"),
+    context: comma_proto::CommaToolContext::{ workspace: Some("ws-prod"), user_id: None, user_email: None, agent: None, conversation: None },
+    args: base_codec::json_obj([("path", base_codec::json_str("."))]),
+  }, exec)
+  let ls_json = ls.to_json()
+  debug_assert(ls.ok && ls_json.contains("\"name\":\"notes.txt\"") && ls_json.contains("\"type\":\"file\"") && ls_json.contains("\"mtime_ms\":1796140000000"), "comma fs.list entry objects")
+}
+
+// ── 4. Browser / sign_in refuses unconfigured sink & invokes real callbacks when injected ──
+
+test "sign_in fails explicitly without sink and invokes real post/withdraw callbacks when configured" {
+  let tmp = make_temp_dir("browser")
+  let unconfigured = BrowserManager::new(tmp, "", None)
+  debug_assert(unconfigured.handle_sign_in(signin_proto::SignInRequest::{
+    session: "chat:c-alpha", site: "github.com", reason: Some("ci"), tab: None,
+    again: None, reask: None, done: None, stuck: None, cancel: None, name: None, about: None,
+  }).is_err(), "sign_in must fail without configured card sink")
+
+  let posted : Array[String] = []
+  let withdrawn : Array[String] = []
+  let sink = SignInCardSink::{
+    post_card: fn(c : signin_proto::SignInCardState) -> Result[String, String] {
+      let ts = "msg-" + c.id
+      posted.push(ts)
+      Ok(ts)
+    },
+    withdraw_card: fn(ts : String, _c : signin_proto::SignInCardState) -> Result[Unit, String] {
+      withdrawn.push(ts)
+      Ok(())
+    },
+  }
+  let mgr = BrowserManager::new(tmp, "", Some(sink))
+  let c1 = match mgr.handle_sign_in(signin_proto::SignInRequest::{
+    session: "chat:c-alpha", site: "github.com", reason: Some("check CI"), tab: Some("tab-1"),
+    again: None, reask: None, done: None, stuck: None, cancel: None, name: None, about: None,
+  }) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(c1.card_open && c1.card_ts == Some("msg-signin-1") && posted.length() == 1, "post_card invoked")
+
+  let c2 = match mgr.handle_sign_in(signin_proto::SignInRequest::{
+    session: "chat:c-alpha", site: "github.com", reason: None, tab: None,
+    again: None, reask: None, done: None, stuck: None, cancel: Some(true), name: None, about: None,
+  }) {
+    Ok(v) => v
+    Err(e) => { debug_assert(false, e); return }
+  }
+  debug_assert(!c2.card_open && withdrawn.length() == 1 && withdrawn[0] == "msg-signin-1", "withdraw_card invoked")
+}
+
+// ── 5. Drive P0: batch target uniqueness reservation, trusted roots, overlap, premature EOF ──
+
+test "drive reserves batch target names uniquely and prevents overwrite/double-release" {
+  let tmp = make_temp_dir("drive_batch")
+  let root_src = tmp + "/src"
+  let root_dst = tmp + "/dst"
+  debug_assert(hc_mkdir_p(root_src.as_cstr()) == 0 && hc_mkdir_p(root_dst.as_cstr()) == 0, "mkdir")
+  let roots = DriveRootRegistry::new()
+  debug_assert(roots.register_root("src", root_src, true).is_ok(), "register src")
+  debug_assert(roots.register_root("dst", root_dst, true).is_ok(), "register dst")
+  let rw = DriveCaller::member_rw()
+
+  // Seed dst/a.txt, src/a.txt ("AAA"), and src/a 2.txt ("BBB")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "dst", path: "a.txt", offset: 0L, length: None,
+    data_base64: Some(base64::encode("OLD".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_ok(), "seed dst/a.txt")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "a.txt", offset: 0L, length: None,
+    data_base64: Some(base64::encode("AAA".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_ok(), "seed src/a.txt")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "a 2.txt", offset: 0L, length: None,
+    data_base64: Some(base64::encode("BBB".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_ok(), "seed src/a 2.txt")
+
+  let dm = DriveManager::new()
+
+  // (A) Batch move ["a.txt", "a 2.txt"] with only "a.txt": Keep -> "a.txt" reserves "a 2.txt",
+  // so "a 2.txt" collides in-batch without approval -> entire batch MUST fail, both sources intact!
+  let c_partial : Map[String, drive_transfer_proto::DriveConflict] = Map::new()
+  c_partial.set("a.txt", drive_transfer_proto::DriveConflict::Keep)
+  debug_assert(dm.transfers_post(roots, rw, drive_transfer_proto::DriveTransferPostRequest::{
+    from_root: "src", from_path: "", names: ["a.txt", "a 2.txt"],
+    to_root: "dst", to_path: "", move_files: true, conflicts: c_partial,
+  }).is_err(), "reject unapproved in-batch collision")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "a.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+  }).is_ok(), "src/a.txt intact")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "a 2.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+  }).is_ok(), "src/a 2.txt intact")
+
+  // (B) Both "a.txt": Keep and "a 2.txt": Keep -> lands as distinct "a 2.txt" ("AAA") and "a 2 2.txt" ("BBB")!
+  let c_both : Map[String, drive_transfer_proto::DriveConflict] = Map::new()
+  c_both.set("a.txt", drive_transfer_proto::DriveConflict::Keep)
+  c_both.set("a 2.txt", drive_transfer_proto::DriveConflict::Keep)
+  debug_assert(dm.transfers_post(roots, rw, drive_transfer_proto::DriveTransferPostRequest::{
+    from_root: "src", from_path: "", names: ["a.txt", "a 2.txt"],
+    to_root: "dst", to_path: "", move_files: true, conflicts: c_both,
+  }).is_ok(), "batch keep succeeds with unique targets")
+
+  let p1 = match drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "dst", path: "a 2.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+  }) {
+    Ok(v) => match base64::decode(v.data_base64.unwrap_or("")) { Ok(b) => b.to_string(); Err(_) => "" }
+    Err(_) => ""
+  }
+  let p2 = match drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "dst", path: "a 2 2.txt", offset: 0L, length: Some(16), data_base64: None, create: None, truncate: None,
+  }) {
+    Ok(v) => match base64::decode(v.data_base64.unwrap_or("")) { Ok(b) => b.to_string(); Err(_) => "" }
+    Err(_) => ""
+  }
+  debug_assert(p1 == "AAA" && p2 == "BBB", "both moved files preserved at distinct target names")
+
+  // (C) Keep candidate exhaustion must return conflict error and NEVER overwrite existing `a copy.txt`!
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "dst", path: "a copy.txt", offset: 0L, length: None,
+    data_base64: Some(base64::encode("KEEP_EXISTING".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_ok(), "seed dst/a copy.txt")
+  let to_root = match roots.resolve("dst", "", rw, true, false) {
+    Ok(r) => r
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let res_exhausted = pick_free_name_bounded(to_root, "", "a.txt", false, Map::new(), 3)
+  debug_assert(res_exhausted.is_err(), "exhausted keep candidates must fail with conflict")
+  let still_existing = match drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "dst", path: "a copy.txt", offset: 0L, length: Some(32), data_base64: None, create: None, truncate: None,
+  }) {
+    Ok(v) => match base64::decode(v.data_base64.unwrap_or("")) { Ok(b) => b.to_string(); Err(_) => "" }
+    Err(_) => ""
+  }
+  debug_assert(still_existing == "KEEP_EXISTING", "existing fallback file untouched")
+  roots.close_all()
+}
+
+test "drive enforces trusted roots, rejects symlink/overlap/implicit replace, and preserves source on premature EOF" {
+  let tmp = make_temp_dir("drive")
+  let root_src = tmp + "/src"
+  let root_dst = tmp + "/dst"
+  let outside = tmp + "/outside"
+  debug_assert(hc_mkdir_p((root_src + "/sub").as_cstr()) == 0, "mkdir src/sub")
+  debug_assert(hc_mkdir_p(root_dst.as_cstr()) == 0, "mkdir dst")
+  debug_assert(hc_mkdir_p(outside.as_cstr()) == 0, "mkdir outside")
+  debug_assert(hc_write_raw((outside + "/secret.txt").as_cstr(), "TOP_SECRET".as_cstr(), 10) == 0, "write secret")
+  debug_assert(hc_symlink((outside + "/secret.txt").as_cstr(), (root_src + "/evil_leaf").as_cstr()) == 0, "leaf symlink")
+  debug_assert(hc_symlink(outside.as_cstr(), (root_src + "/evil_dir").as_cstr()) == 0, "dir symlink")
+
+  let roots = DriveRootRegistry::new()
+  debug_assert(roots.register_root("src", root_src, true).is_ok(), "register src")
+  debug_assert(roots.register_root("dst", root_dst, true).is_ok(), "register dst")
+  let rw = DriveCaller::member_rw()
+  let ro = DriveCaller::read_only()
+
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: outside, path: "secret.txt", offset: 0L, length: Some(64), data_base64: None, create: None, truncate: None,
+  }).is_err(), "reject unregistered arbitrary root path")
+  debug_assert(drive_part(roots, ro, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "sub/ro.txt", offset: 0L, length: None, data_base64: Some(base64::encode("x".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_err(), "reject read-only write")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "evil_leaf", offset: 0L, length: Some(64), data_base64: None, create: None, truncate: None,
+  }).is_err(), "reject leaf symlink")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "evil_dir/secret.txt", offset: 0L, length: Some(64), data_base64: None, create: None, truncate: None,
+  }).is_err(), "reject dir symlink")
+
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "sub/hello.txt", offset: 0L, length: None,
+    data_base64: Some(base64::encode("hello drive!".to_bytes())), create: Some(true), truncate: Some(true),
+  }).is_ok(), "write hello.txt")
+
+  let dm = DriveManager::new()
+  let same_conflicts : Map[String, drive_transfer_proto::DriveConflict] = Map::new()
+  same_conflicts.set("hello.txt", drive_transfer_proto::DriveConflict::Replace)
+  debug_assert(dm.transfers_post(roots, rw, drive_transfer_proto::DriveTransferPostRequest::{
+    from_root: "src", from_path: "sub", names: ["hello.txt"],
+    to_root: "src", to_path: "sub", move_files: false, conflicts: same_conflicts,
+  }).is_err(), "reject same-dir same-name replace")
+
+  let eof_res = dm.transfers_post_with_reader(
+    roots, rw,
+    drive_transfer_proto::DriveTransferPostRequest::{
+      from_root: "src", from_path: "sub", names: ["hello.txt"],
+      to_root: "dst", to_path: "", move_files: true, conflicts: Map::new(),
+    },
+    fn(rel : String, off : Int64, _want : Int) -> Result[drive_io_proto::DrivePartResponse, String] {
+      Ok(drive_io_proto::DrivePartResponse::{ path: rel, offset: off, size: 12L, data_base64: Some("") })
+    },
+  )
+  debug_assert(eof_res.is_err(), "premature EOF fails transfer")
+  debug_assert(drive_part(roots, rw, drive_io_proto::DrivePartRequest::{
+    root: "src", path: "sub/hello.txt", offset: 0L, length: Some(64), data_base64: None, create: None, truncate: None,
+  }).is_ok(), "source preserved after premature EOF")
+  roots.close_all()
+}
+
+// ── 6. Screens Registry & Terminal Frame Codec ──
+
+test "screens registry enumerates desktop screens and terminal frame codec roundtrips" {
+  let reg = ScreensRegistry::new()
+  reg.register(screens_proto::ScreenInfo::{
+    id: "desktop:0", kind: "desktop", title: "Main Display",
+    width: 1920, height: 1080, capture: true, control: true,
+  })
+  let listed = reg.list()
+  debug_assert(listed.screens.length() == 1 && listed.screens[0].id == "desktop:0", "screen listed")
+  let f1 = encode_terminal_frame(TERM_KIND_INPUT, "echo hi\n")
+  match decode_terminal_frame(f1) {
+    Ok(Some((k1, p1, rest1))) => debug_assert(k1 == TERM_KIND_INPUT && p1 == "echo hi\n" && rest1 == "", "frame 1")
+    _ => debug_assert(false, "decode frame 1")
+  }
+  // Workspace-isolated terminal listing
+  let tm = TerminalsManager::new()
+  tm.records.set("term-a", TerminalRecord::{ id: "term-a", workspace: "ws-A", by: "alice", cwd: "/tmp/a", cols: 80, rows: 24, active: true })
+  tm.records.set("term-b", TerminalRecord::{ id: "term-b", workspace: "ws-B", by: "bob", cwd: "/tmp/b", cols: 80, rows: 24, active: true })
+  let la = tm.list("ws-A")
+  let lb = tm.list("ws-B")
+  let le = tm.list("")
+  debug_assert(la.terminals.length() == 1 && la.terminals[0].id == "term-a", "ws-A sees only term-a")
+  debug_assert(lb.terminals.length() == 1 && lb.terminals[0].id == "term-b", "ws-B sees only term-b")
+  debug_assert(le.terminals.length() == 0, "empty workspace sees zero terminals")
+}
+
+// ── 7. Feishu Protobuf Frame Codec & Outbound API Security Guardrails ──
+
+test "feishu protobuf frame encodes, decodes, and builds valid ACK with preserved headers" {
+  let payload = "{\"schema\":\"2.0\",\"header\":{\"event_type\":\"im.message.receive_v1\"}}".to_bytes()
+  let frame = FeishuFrame::{
+    seq_id: 42L,
+    log_id: 9001L,
+    service: 7,
+    method: FEISHU_DATA,
+    headers: [("type", "event"), ("message_id", "frame-ev-1"), ("sum", "1"), ("seq", "0"), ("trace_id", "tr-9")],
+    payload_encoding: Some("json"),
+    payload_type: Some("event"),
+    payload: payload,
+    log_id_new: Some("log-new-9"),
+  }
+  let encoded = feishu_frame_encode(frame)
+  match feishu_frame_decode(encoded) {
+    Err(e) => debug_assert(false, "decode failed: " + e)
+    Ok(dec) => {
+      debug_assert(dec.seq_id == 42L && dec.log_id == 9001L, "seq/log id")
+      debug_assert(dec.service == 7 && dec.method == FEISHU_DATA, "service/method")
+      debug_assert(feishu_frame_header(dec, "message_id") == Some("frame-ev-1"), "message_id header")
+      debug_assert(dec.payload.to_string() == payload.to_string(), "payload roundtrip")
+      debug_assert(dec.log_id_new == Some("log-new-9"), "log_id_new")
+      let ack_raw = feishu_frame_ack(dec)
+      match feishu_frame_decode(ack_raw) {
+        Ok(ack) => {
+          debug_assert(ack.method == FEISHU_DATA, "ack method")
+          debug_assert(feishu_frame_header(ack, "message_id") == Some("frame-ev-1"), "ack preserves message_id")
+          debug_assert(ack.payload.to_string() == "{\"code\":200}", "ack payload code 200")
+        }
+        Err(e) => debug_assert(false, "ack decode failed: " + e)
+      }
+    }
+  }
+}
+
+test "connects API guardrails block admin methods, SSRF paths, and normalize station allowlists" {
+  debug_assert(!is_valid_slack_method("../evil"), "reject path traversal in slack method")
+  debug_assert(!is_valid_slack_method("conversations.info?x=1"), "reject query in slack method")
+  debug_assert(is_valid_slack_method("conversations.info"), "allow normal slack method")
+  let norm = normalize_station_list([" w1/s1 ", "w1/s2", "s1", "", "  "])
+  debug_assert(norm.length() == 2 && norm[0] == "s1" && norm[1] == "s2", "normalized station allowlist")
+}
+
+test "http_request_fd aborts immediately when cancel_fd is signalled" {
+  let fds = ptr_alloc(8L)
+  debug_assert(pipe(fds) == 0, "cancel pipe opened")
+  let rfd = ptr_read_i32(fds, 0L)
+  let wfd = ptr_read_i32(fds, 4L)
+  let b = ptr_alloc(1L)
+  ptr_write_u8(b, 0L, 1)
+  let _ = write(wfd, b, 1)
+  ptr_free(b)
+  let started = clock_monotonic_us()
+  let res = http_request_fd("GET", "http://127.0.0.1:1/cancelled", [], "", 10000, rfd)
+  let elapsed_ms = (clock_monotonic_us() - started) / 1000L
+  debug_assert(res.is_err() && elapsed_ms < 1000L, "signalled cancel_fd aborts http_request_fd promptly")
+  let _ = close(rfd)
+  let _ = close(wfd)
+  ptr_free(fds)
+}
+
+test "R9/R10 P1-2: in_credit + drain_tx_box_into_q bound pending to (256 KiB, 64 items) and preserve FIFO" {
+  // Verify atomic (bytes, items) reservation gate used by terminal_view.pion.
+  let gate = new_in_credit()
+  for _ in 0..<term_max_tx_q_items {
+    debug_assert(try_reserve_in_credit(gate, 0, 1), "reserve item up to 64")
+  }
+  debug_assert(!try_reserve_in_credit(gate, 0, 1), "65th item rejected by item cap")
+  release_in_credit(gate, 0, 1)
+  debug_assert(try_reserve_in_credit(gate, MAX_TERM_PENDING_IN_BYTES, 1), "exact 256 KiB + 64th item allowed")
+  release_in_credit(gate, 0, 1)
+  debug_assert(!try_reserve_in_credit(gate, 1, 1), "256 KiB + 1 byte rejected by byte cap")
+  reset_in_credit(gate)
+
+  let box_res : Result[host_runtime::Mailbox[RunnerTx], String] = host_runtime::Mailbox::new(256)
+  let tx_box = match box_res {
+    Ok(b) => b
+    Err(e) => { debug_assert(false, e); return }
+  }
+  let mut sent = 0
+  for i in 1..=200 {
+    if tx_box.try_send(RunnerTx::Resize(80 + i, 24, 1)) { sent += 1 }
+  }
+  debug_assert(sent == 200, "enqueued 200 resize commands")
+  let tx_q : Array[TxItem] = []
+  let out_q : Array[OutRec] = []
+  let pending_in = new_in_credit()
+  let (closed1, killed1) = drain_tx_box_into_q(tx_box, tx_q, 0, pending_in, out_q)
+  debug_assert(!closed1 && !killed1, "not closed or killed")
+  debug_assert(tx_q.length() == term_max_tx_q_items, "tx_q capped strictly at 64 items")
+  // Calling drain again while tx_q is full (pending == 64) must pull 0 items.
+  let _ = drain_tx_box_into_q(tx_box, tx_q, 0, pending_in, out_q)
+  debug_assert(tx_q.length() == term_max_tx_q_items, "tx_q stays capped at 64 while full")
+  // Filling the bounded mailbox while tx_q is full must trigger try_send backpressure.
+  let mut extra = 0
+  for _ in 0..<400 {
+    if tx_box.try_send(RunnerTx::Resize(120, 40, 1)) { extra += 1 } else { break }
+  }
+  debug_assert(extra < 400, "bounded mailbox backpressure triggers when tx_q stops draining")
+  // Advance tx_head by 10 -> next drain pulls exactly 10 items in FIFO order (cols 145..154).
+  let _ = drain_tx_box_into_q(tx_box, tx_q, 10, pending_in, out_q)
+  debug_assert(tx_q.length() - 10 == term_max_tx_q_items, "pending stays strictly <= 64")
+  let ok_fifo = match tx_q[64] {
+    TxItem::RawLine(line, ci) => line.contains("\"cols\":145") && ci == 1
+    _ => false
+  }
+  debug_assert(ok_fifo, "FIFO order and item credit preserved across bounded drains")
+  tx_box.stop()
+  let _ = close(tx_box.fd)
+}
+
+test "R11 P2-2: build_term_runner_argv defaults to $SHELL -l (fallback /bin/sh -l) and preserves explicit pty_cmd" {
+  let a1 = build_term_runner_argv("/bin/runner", "/tmp/r", "term-1", "/tmp", 80, 24, "", "/bin/zsh")
+  let n1 = a1.length()
+  debug_assert(n1 >= 3 && a1[n1 - 3] == "--" && a1[n1 - 2] == "/bin/zsh" && a1[n1 - 1] == "-l", "uses $SHELL -l")
+  let a2 = build_term_runner_argv("/bin/runner", "/tmp/r", "term-2", "/tmp", 80, 24, "", "  ")
+  let n2 = a2.length()
+  debug_assert(n2 >= 3 && a2[n2 - 3] == "--" && a2[n2 - 2] == "/bin/sh" && a2[n2 - 1] == "-l", "falls back to /bin/sh -l")
+  let a3 = build_term_runner_argv("/bin/runner", "/tmp/r", "term-3", "/tmp", 80, 24, "echo hi", "/bin/zsh")
+  let n3 = a3.length()
+  debug_assert(n3 >= 4 && a3[n3 - 4] == "--" && a3[n3 - 3] == "/bin/sh" && a3[n3 - 2] == "-c" && a3[n3 - 1] == "echo hi", "explicit pty_cmd override")
+}
+
+test "R13 P1: TerminalEventsQueue coalesces latest per-workspace snapshot without blocking and wakes cleanly on close" {
+  let q = TerminalEventsQueue::new()
+  // Saturate with 200 bursts while consumer is paused (never calls wait/drain): must NEVER block.
+  for i in 0..<200 {
+    q.push("ws-a", "{\"seq\":" + i.to_string() + "}")
+    q.push("ws-b", "{\"seq\":" + (i * 2).to_string() + "}")
+  }
+  debug_assert(q.wait().is_some(), "single coalesced wakeup delivered")
+  let drained = q.drain()
+  debug_assert(drained.length() == 2, "coalesced to 1 latest snapshot per workspace")
+  let mut got_a = false
+  let mut got_b = false
+  for item in drained {
+    let (ws, body) = item
+    if ws == "ws-a" && body == "{\"seq\":199}" { got_a = true }
+    if ws == "ws-b" && body == "{\"seq\":398}" { got_b = true }
+  }
+  debug_assert(got_a && got_b, "retained final coalesced snapshots")
+  q.close()
+  // Pushing after close must never block, and wait() must return None immediately for clean shutdown.
+  q.push("ws-a", "{\"seq\":999}")
+  debug_assert(q.wait().is_none(), "wait returns None immediately after close")
+}
+
+test "P2-1: parse_osc_cwd handles OSC 7 BEL/ST, URL percent-decoding, OSC 9;9, and cross-chunk splits" {
+  // Normal OSC 7 with BEL and percent-encoded UTF-8 path (matches station/test/terminals.test.ts:322).
+  let (c1, t1) = parse_osc_cwd("\x1b]7;file://mac.local/Users/ann/%E6%96%87%E6%A1%A3\x07$ ")
+  debug_assert(c1 == Some("/Users/ann/文档") && t1 == "", "OSC 7 BEL UTF-8 percent-decode")
+
+  // OSC 7 with ST terminator and Windows drive-letter normalization.
+  let (c2, t2) = parse_osc_cwd("\x1b]7;file://winhost/C:/Users/ann/proj%201\x1b\\prompt ")
+  debug_assert(c2 == Some("C:/Users/ann/proj 1") && t2 == "", "OSC 7 ST + Windows drive strip")
+
+  // OSC 9;9 quoted path with ST terminator (matches station/test/terminals.test.ts:323).
+  let (c3, t3) = parse_osc_cwd("\x1b]9;9;\"C:\\Users\\ann\\proj\"\x1b\\PS> ")
+  debug_assert(c3 == Some("C:\\Users\\ann\\proj") && t3 == "", "OSC 9;9 quoted ST")
+
+  // Cross-chunk split mid-path (matches station/test/terminals.test.ts:324-327).
+  let (c4a, t4a) = parse_osc_cwd("out\x1b]7;file:///Users/ann/wo")
+  debug_assert(c4a.is_none() && t4a == "\x1b]7;file:///Users/ann/wo", "half chunk preserved in tail")
+  let (c4b, t4b) = parse_osc_cwd(t4a + "rk\x07$ ")
+  debug_assert(c4b == Some("/Users/ann/work") && t4b == "", "second chunk completes OSC 7")
+
+  // Cross-chunk split inside ESC / ST (`\x1b` at end of chunk 1, `\\` at start of chunk 2).
+  let (c5a, t5a) = parse_osc_cwd("\x1b]7;file://h/tmp/st-split\x1b")
+  debug_assert(c5a.is_none() && t5a == "\x1b]7;file://h/tmp/st-split\x1b", "trailing ESC kept for split ST")
+  let (c5b, t5b) = parse_osc_cwd(t5a + "\\$ ")
+  debug_assert(c5b == Some("/tmp/st-split") && t5b == "", "split ST completes OSC 7")
+
+  // Cross-chunk split right after ESC.
+  let (c6a, t6a) = parse_osc_cwd("hello\x1b")
+  debug_assert(c6a.is_none() && t6a == "\x1b", "single trailing ESC preserved")
+  let (c6b, t6b) = parse_osc_cwd(t6a + "]7;file:///var/log\x07")
+  debug_assert(c6b == Some("/var/log") && t6b == "", "split ESC + ]7 completes")
+
+  // Malformed percent encoding falls back to raw path without crashing.
+  let (c7, t7) = parse_osc_cwd("\x1b]7;file:///tmp/%ZZbad\x07")
+  debug_assert(c7 == Some("/tmp/%ZZbad") && t7 == "", "malformed percent falls back to raw")
+
+  // Oversized unclosed tail (> 2048 B) is dropped to keep memory bounded.
+  let sb = StringBuilder()
+  sb.write_string("\x1b]7;file:///")
+  for _ in 0..<2100 { sb.write_string("a") }
+  let (c8, t8) = parse_osc_cwd(sb.to_string())
+  debug_assert(c8.is_none() && t8 == "", "oversized unfinished tail dropped")
+}
+
+test "P2-2: TerminalEventsQueue clears notified in drain() so slow consumers avoid spurious empty wakeups" {
+  let q = TerminalEventsQueue::new()
+  q.push("ws-a", "{\"seq\":1}")
+  debug_assert(q.wait().is_some(), "initial wakeup")
+  // Consumer has woken up but has NOT called drain() yet; producer pushes 10 more updates.
+  for i in 2..<12 {
+    q.push("ws-a", "{\"seq\":" + i.to_string() + "}")
+  }
+  // Because `notified` stays 1 until drain(), no extra token was enqueued in `wake`.
+  debug_assert(q.wake.try_recv().is_err(), "no spurious wakeup enqueued before drain")
+  let d1 = q.drain()
+  debug_assert(d1.length() == 1 && d1[0].0 == "ws-a" && d1[0].1 == "{\"seq\":11}", "drain gets latest snapshot")
+  // After drain() clears `notified`, the very next push MUST enqueue a fresh wakeup (no lost notification).
+  q.push("ws-a", "{\"seq\":12}")
+  debug_assert(q.wait().is_some(), "next push after drain wakes consumer")
+  let d2 = q.drain()
+  debug_assert(d2.length() == 1 && d2[0].1 == "{\"seq\":12}", "drain gets post-drain snapshot")
+  // Direct drain() without wait() also consumes any pending wake token so subsequent push never blocks.
+  q.push("ws-a", "{\"seq\":13}")
+  let d3 = q.drain()
+  debug_assert(d3.length() == 1 && d3[0].1 == "{\"seq\":13}", "direct drain gets snapshot")
+  q.push("ws-a", "{\"seq\":14}")
+  debug_assert(q.wait().is_some(), "push after direct drain wakes cleanly")
+  let d4 = q.drain()
+  debug_assert(d4.length() == 1 && d4[0].1 == "{\"seq\":14}", "final snapshot delivered")
+  q.close()
+}

@@ -1,5 +1,5 @@
-// The MoonBit program's gathering and placing of a retired station's files (`--builder replica-carry`, station/mb's
-// src/replica/carry.mbt, started by src/replica/carry.ts) held to the worker thread's from before (carry-reference.ts)
+// The reader's gathering and placing of a retired station's files (`--builder replica-carry`, stillfail-pion's
+// src/replica/stillfail-pion, started by src/replica/carry.ts) held to the worker thread's from before (carry-reference.ts)
 // on the same station: the same lists byte for byte, the same index and answers (a checkout with its own repository and
 // one inside it, a linked worktree with commits no remote has, one of a clone in the room whose fetch writes in its
 // .git, links, what a build makes again, transcripts of each
@@ -10,10 +10,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { claudeProject } from "../src/read/transcript.ts";
 import { type CarryIndex, type Gathered, gatherSoon, inProgram, placeSoon, previewSoon, sizesSoon } from "../src/replica/carry.ts";
 import { type Sending, lackingIn, receiveFile, sendGathered } from "../src/replica/sending.ts";
@@ -21,8 +21,8 @@ import { Store } from "../src/store/store.ts";
 import { gather, linesOf, place, preview, sizes } from "./carry-reference.ts";
 import { HOME, OTHER, chat, dataDir as madeDir, station as madeStation } from "./replica-fakes.ts";
 
-const binary = mbReaderBinary();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here" : false;
+const binary = pionBinary();
+const skip = binary === null ? "stillfail-pion is not built here (pion/station/scripts/build.sh)" : false;
 
 // What ends this file's process, said as it ends (scripts/check.sh shows each `as it ended:` line of a failing slice):
 // CI's Linux slice failed this file whole at 299b40fd64 and b6631c119d, every line of its own out of the tail, nothing
@@ -104,6 +104,14 @@ function world() {
   put(join(aws, "rs-out", "debug", "app"));
   put(join(aws, "other-cache", "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# another program's\n");
   put(join(aws, "other-cache", ".rustc_info.json"), "{}");
+  for (const at of ["py-venv", "a/b/c/d/deep-venv"]) {
+    put(join(aws, at, "pyvenv.cfg"), "home = /usr/bin\nversion = 3.12\n");
+    put(join(aws, at, "bin", "python"), "bin");
+    put(join(aws, at, "lib", "site.py"), "lib");
+  }
+  put(join(aws, "not-venv", "pyvenv.cfg"), "version = 3.12\n");
+  put(join(aws, "not-venv", "bin", "kept.py"), "no home: kept");
+  put(join(aws, "not-venv", "lib", "kept.py"), "no home: kept");
   // what it cannot read
   mkdirSync(join(aws, "closed"));
   writeFileSync(join(aws, "closed", "in.txt"), "behind a closed door");
@@ -314,8 +322,8 @@ test("the program gathers what the worker thread gathered: the same lists, index
   for (const want of ["\u{1F600}.txt", "run-1/subagents/agent-x.jsonl", "run-b.jsonl.zst", "rollout-2026-11-15T00-00-00-cdx-1.jsonl", "session.v2.jsonl", "lone/target/kept.txt", "repo/.git/HEAD", "repo/inner/i.txt", "wt/y.txt", "workspace.tar.zst", "pic-link", "dangling", "conversations/agy-1.db", "conversations/agy-1.db-wal", "annotations/agy-1.pbtxt", "brain/agy-1/notes/plan.md"]) {
     assert.ok(listed.some((p) => p.endsWith(want)), want);
   }
-  for (const not of ["made.bin", "ignored.log", "node_modules", "archive.lock", ".writing", "mine.txt", "session.v1.jsonl", "ex/_build", "ex/deps", "mb/_build", "mb/.mooncakes", "ios-dd/", "rs-out/", "agy-1.db-shm", "other-1", "implicit", "oauth", "agy-2"]) assert.ok(!listed.some((p) => p.includes(not)), not);
-  for (const kept of ["bare/_build/kept-too.txt", "bare/deps/kept.txt", "a/b/c/d/dd/Build/Products/app", "only-products/Build/Products/kept.app", "other-cache/.rustc_info.json"]) assert.ok(listed.some((p) => p.endsWith(kept)), kept);
+  for (const not of ["made.bin", "ignored.log", "node_modules", "archive.lock", ".writing", "mine.txt", "session.v1.jsonl", "ex/_build", "ex/deps", "mb/_build", "mb/.mooncakes", "ios-dd/", "rs-out/", "py-venv/", "agy-1.db-shm", "other-1", "implicit", "oauth", "agy-2"]) assert.ok(!listed.some((p) => p.includes(not)), not);
+  for (const kept of ["bare/_build/kept-too.txt", "bare/deps/kept.txt", "a/b/c/d/dd/Build/Products/app", "a/b/c/d/deep-venv/lib/site.py", "only-products/Build/Products/kept.app", "other-cache/.rustc_info.json", "not-venv/bin/kept.py"]) assert.ok(listed.some((p) => p.endsWith(kept)), kept);
   assert.ok(!listed.includes(join(wt, ".git")), "a linked worktree's .git is made again there, not carried");
   // JavaScript's order, not the bytes': 😀 (U+D83D…) before Ａ (U+FF21)
   assert.ok(listed.indexOf(join(aws, "\u{1F600}.txt")) < listed.indexOf(join(aws, "Ａ.txt")));
@@ -335,7 +343,7 @@ test("the program gathers what the worker thread gathered: the same lists, index
 test("the program sizes what the worker thread's walk would gather (move/sizes.ts): each session's bytes, files, places and whether all of it was walked, bounded or not; the other side's by places", { skip }, async () => {
   const { data, db } = world();
   const keys = ["chat:a", "chat:out", "chat:none"];
-  for (const most of [500_000, 7]) {
+  for (const most of [500_000, 7, 1]) {
     const ref = sizes(data, db, keys, { most });
     const mb = await sizesSoon(data, db, keys, { most });
     assert.deepEqual(mb, ref, `the same sizes at most ${most} entries a session`);
@@ -343,8 +351,32 @@ test("the program sizes what the worker thread's walk would gather (move/sizes.t
     // (the other side's: what is at the same places)
     const places = ref.map((x) => ({ key: x.key, room: x.room, transcripts: x.transcripts }));
     assert.deepEqual(await sizesSoon(data, "", [], { most, places }), sizes(data, "", [], { most, places }), "the same, by places");
+    if (most === 500_000) {
+      const a = mb.find((x) => x.key === "chat:a")!;
+      assert.ok(a.transcriptBytes! > 0 && a.transcriptBytes! < a.bytes, "what its runtimes ran by, apart, a part of the whole");
+    }
   }
   // (what the world closed opened again, as the other tests do)
+  chmodSync(join(wsOf2(data, "chat:a"), "closed"), 0o755);
+  chmodSync(join(wsOf2(data, "chat:a"), "secret.txt"), 0o644);
+});
+
+test("a chat gathered without its history (a move's noHistory) names none of its transcripts, as the worker thread's walk would not", { skip }, async () => {
+  const { data, db } = world();
+  const [r, m] = [dataDir("scratch-ref-nh"), dataDir("scratch-mb-nh")];
+  const ref = gather(data, db, HOME, false, r, null, ["chat:a"], false);
+  const mb = await gatherSoon(data, db, HOME, false, m, undefined, null, ["chat:a"], true);
+  const a = written(ref, r);
+  const b = written(mb, m);
+  assert.deepEqual(b.answer, a.answer, "the same answer");
+  assert.equal(b.index, a.index, "the same index, byte for byte");
+  assert.deepEqual(b.lists, a.lists, "the same lists, byte for byte");
+  const paths = [...linesOf(indexOf(mb).sessions.find((s) => s.key === "chat:a")!.at)].map((l) => JSON.parse(l).path as string);
+  assert.ok(paths.length > 0, "its room goes");
+  assert.ok(!paths.some((p) => p.includes(`${sep}transcripts${sep}`)), "none of its transcripts");
+  const whole = await gatherSoon(data, db, HOME, false, dataDir("scratch-mb-whole"), undefined, null, ["chat:a"]);
+  const wholePaths = [...linesOf(indexOf(whole).sessions.find((s) => s.key === "chat:a")!.at)].map((l) => JSON.parse(l).path as string);
+  assert.ok(wholePaths.some((p) => p.includes(`${sep}transcripts${sep}`)), "with its history, its transcripts go");
   chmodSync(join(wsOf2(data, "chat:a"), "closed"), 0o755);
   chmodSync(join(wsOf2(data, "chat:a"), "secret.txt"), 0o644);
 });
@@ -386,7 +418,11 @@ test("the program puts in what the worker thread put: the same files, modes, tim
     assert.deepEqual(tree(fromM), tree(fromR), `${step}: what was sent linked as the same`);
     assert.equal(said(m.made, toM), said(r.made, toR), `${step}: the same made`);
     assert.equal(said(m.placed, toM), said(r.placed, toR), `${step}: the same placed`);
-    const asideOf = (s: typeof r) => (said(join(s.aside, "list.txt"), s.to) ?? "").split("\n").map((l) => l.split("\t")[0]);
+    const asideOf = (s: typeof r) =>
+      (said(join(s.aside, "list.txt"), s.to) ?? "")
+        .split("\n")
+        .filter((l) => l !== "")
+        .map((l) => JSON.parse(l).path);
     assert.deepEqual(asideOf(m), asideOf(r), `${step}: the same put aside`);
   };
   const both = async (step: string, opts: { made?: boolean; aside?: boolean; placed?: boolean; projects?: boolean } = {}) => {

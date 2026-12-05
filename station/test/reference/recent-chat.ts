@@ -1,4 +1,4 @@
-// The TypeScript reads the station answered before its reader moved to the MoonBit program, kept for the tests
+// The TypeScript reads the station answered before its reader moved to the reader, kept for the tests
 // to compare the program with; what the station itself still runs of it is station/src/read/recent-chat.ts's.
 import type { DatabaseSync } from "node:sqlite";
 import { readPreparedRecentHome } from "./chat-list/chat-list-home-overlap.ts";

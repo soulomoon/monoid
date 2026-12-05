@@ -1,0 +1,105 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+test "P1-1: restore_arrived_holds holds all stopped chats before Serving and releasing ready chat leaves still-waiting chat held" {
+  let dir = "/tmp/host-sessions-arrived-holds-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  let db = wt_setup_db(dir)
+  let room_a = dir + "/sessions/chat/a/workspace"
+  let room_b = dir + "/sessions/chat/b/workspace"
+  debug_assert(station_sys::mkdir_p(room_a) && station_sys::mkdir_p(room_b), "rooms")
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:a','ember','chat:a','claude','max','m',?1,'ta',0,100,100),('chat:b','ember','chat:b','claude','other','m',?2,'tb',0,100,100)",
+    [base_codec::json_str(room_a), base_codec::json_str(room_b)],
+  )
+  let waits_a = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:max@s1")), ("label", base_codec::json_str("Max")), ("at", base_codec::json_str("s1"))])
+  let waits_b = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:other@s1")), ("label", base_codec::json_str("Other")), ("at", base_codec::json_str("s1"))])
+  debug_assert(host_upkeep::note_arrived_stopped(dir, ["chat:a"], "w1", waits_a).is_ok(), "note a")
+  debug_assert(host_upkeep::note_arrived_stopped(dir, ["chat:b"], "w1", waits_b).is_ok(), "note b")
+  // Account `max` is now present in config.json; `other` is still missing.
+  let cfg = "{\"profiles\":[{\"id\":\"max\",\"name\":\"Max\",\"runtime\":\"claude\"}]}\n"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "config.json")
+
+  let owner = wt_test_owner(dir)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  // Step 1: synchronous startup restore BEFORE Serving holds BOTH A and B.
+  restore_arrived_holds(db, jobs, owner, dir, fn(_ : String) -> Unit { () })
+  debug_assert(owner.rooms.held("chat:a"), "chat:a held before Serving")
+  debug_assert(owner.rooms.held("chat:b"), "chat:b held before Serving")
+  // Re-entering hold_for_stopped (e.g. HandIns::show retry) is idempotent.
+  debug_assert(hold_for_stopped(db, jobs, owner, "chat:b"), "hold_for_stopped idempotent on chat:b")
+
+  // Step 2: settle_arrived releases only ready chat A via end_stopped; still-waiting chat B stays held throughout.
+  let ready = match host_upkeep::take_arrived_ready(dir, "w1") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(ready == ["chat:a"], "only chat:a is ready")
+  for k in ready { owner.rooms.end_stopped(k) }
+  debug_assert(!owner.rooms.held("chat:a"), "chat:a released")
+  debug_assert(owner.rooms.held("chat:b"), "chat:b STILL held after chat:a release")
+
+  // Step 3 (R5 P1-1): concurrent move.arrived during re-migration NEVER clears the orthogonal move hold.
+  // chat:b currently holds stopped; acquire orthogonal move hold (`counts = -1`) for hand_over.
+  debug_assert(hold_for_move(db, jobs, owner, "chat:b"), "orthogonal move hold succeeds while stopped")
+  debug_assert(owner.rooms.held("chat:b"), "chat:b held by both stopped and move")
+  // Account arrives mid-migration -> ReleaseStopped clears only `stopped`, NOT `counts = -1`.
+  owner.rooms.end_stopped("chat:b")
+  debug_assert(owner.rooms.held("chat:b"), "chat:b STILL held by move lock after ReleaseStopped")
+  // Only after migration finishes and calls Release (`counts` end) is chat:b schedulable.
+  owner.rooms.end("chat:b")
+  debug_assert(!owner.rooms.held("chat:b"), "chat:b released only once both locks are cleared")
+
+  // Verify the symmetric case: move fails while stopped -> Release clears only move lock, stopped stays held.
+  debug_assert(hold_for_stopped(db, jobs, owner, "chat:b"), "re-mark chat:b stopped")
+  debug_assert(hold_for_move(db, jobs, owner, "chat:b"), "acquire move hold on stopped chat:b")
+  owner.rooms.end("chat:b")
+  debug_assert(owner.rooms.held("chat:b"), "chat:b STILL held by stopped after move Release")
+  owner.rooms.end_stopped("chat:b")
+  debug_assert(!owner.rooms.held("chat:b"), "chat:b finally free after ReleaseStopped")
+
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root("/tmp", dir)
+}
+
+test "R6: startup move.arrived for idle chat B leaves B unlocked for subsequent messages without stale re-hold" {
+  let dir = "/tmp/host-sessions-arrived-r6-" + station_sys::random_hex(6).unwrap_or(clock_monotonic_us().to_string())
+  let db = wt_setup_db(dir)
+  let room_a = dir + "/sessions/chat/a/workspace"
+  let room_b = dir + "/sessions/chat/b/workspace"
+  debug_assert(station_sys::mkdir_p(room_a) && station_sys::mkdir_p(room_b), "rooms")
+  let _ = db.run(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('chat:a','ember','chat:a','claude','max','m',?1,'ta',0,100,100),('chat:b','ember','chat:b','claude','other','m',?2,'tb',0,100,100)",
+    [base_codec::json_str(room_a), base_codec::json_str(room_b)],
+  )
+  let waits_a = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:max@s1")), ("label", base_codec::json_str("Max")), ("at", base_codec::json_str("s1"))])
+  let waits_b = base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("own:other@s1")), ("label", base_codec::json_str("Other")), ("at", base_codec::json_str("s1"))])
+  debug_assert(host_upkeep::note_arrived_stopped(dir, ["chat:a"], "w1", waits_a).is_ok(), "note a")
+  debug_assert(host_upkeep::note_arrived_stopped(dir, ["chat:b"], "w1", waits_b).is_ok(), "note b")
+
+  let owner = wt_test_owner(dir)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+
+  // Actor startup synchronously installs holds for both A and B (no duplicate hold_arrived in turn_loop).
+  restore_arrived_holds(db, jobs, owner, dir, fn(_ : String) -> Unit { () })
+  debug_assert(owner.rooms.held("chat:a") && owner.rooms.held("chat:b"), "both held at startup")
+
+  // During startup, peer thread receives move.arrived for B while B has no pending messages:
+  // take_arrived removes B from stopped.log and sends ReleaseStopped(B).
+  let resumed_b = match host_upkeep::take_arrived(dir, "w1", "accounts", "own:other@s1") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(resumed_b == ["chat:b"], "B resumed by move.arrived")
+  for k in resumed_b { owner.rooms.end_stopped(k) }
+  debug_assert(!owner.rooms.held("chat:b"), "B unlocked immediately on ReleaseStopped")
+  debug_assert(owner.rooms.held("chat:a"), "A still held")
+
+  // Subsequent startup settle_arrived runs without re-holding stale snapshot entries.
+  let ready = match host_upkeep::take_arrived_ready(dir, "w1") { Ok(xs) => xs; Err(e) => panic(e) }
+  debug_assert(ready.length() == 0, "A still missing account; B already removed")
+  // Now a new message arrives for B: B is not held and can start a turn immediately.
+  debug_assert(!owner.rooms.held("chat:b"), "B remains unheld and schedulable for new messages")
+  debug_assert(owner.rooms.start("chat:b", false), "B room is open for turn/message work")
+  owner.rooms.end("chat:b")
+
+  db.close()
+  let _ = host_upkeep::remove_tree_under_root("/tmp", dir)
+}

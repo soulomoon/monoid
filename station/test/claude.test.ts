@@ -2,7 +2,9 @@
 // it) under the real runner: turns, failures and how they are told apart, abort, steer, a turn of its own, the process
 // exiting, background_tools, what it is started with, and a session taken up by a next driver (with a snapshot, and
 // after a crash) with its turn's end told once and no live event twice.
+import { servedAt } from "../src/agents/profiles.ts";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -15,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { ClaudeDriver, type ClaudeDriverOptions, SILENT_SUBAGENTS, SUBAGENT_HOOK, type Turn, backgroundOf, hooksOf } from "../src/agents/claude.ts";
 import { turnAfter } from "./reference/live.ts";
 import { RenewRefused } from "../src/accounts/console.ts";
+import { claudeOAuthToken, saveClaudeToken } from "../src/accounts/oauth.ts";
 import { Said } from "../src/ops/i18n.ts";
 import { REPO_RULES_COMMAND, REPO_RULES_HOOK, hookCommand, hookNode } from "../src/agents/repo-rules.ts";
 import { SLACK_SPOKEN, SPEAKS } from "../src/tools/mcp.ts";
@@ -25,6 +28,7 @@ import { allLeft } from "../src/agents/runner.ts";
 import { existingRunners } from "./runners-kept.ts";
 import { modelLimitOf } from "../src/agents/runtime.ts";
 import type { AgentSession, OpenOptions, RuntimeEvent } from "../src/agents/runtime.ts";
+import { code } from "../src/ops/notice-code.ts";
 
 const fake = join(dirname(fileURLToPath(import.meta.url)), "fake");
 process.env.PATH = `${fake}${delimiter}${process.env.PATH}`;
@@ -64,8 +68,9 @@ after(async () => {
 function driver(
   machineToken?: (env?: unknown, rejected?: string) => Promise<{ token: string; expiresAt: number }>,
   subscriptionToken?: ClaudeDriverOptions["subscriptionToken"],
+  rateLimit?: ClaudeDriverOptions["rateLimit"],
 ) {
-  const d = new ClaudeDriver({ data, machineToken, subscriptionToken });
+  const d = new ClaudeDriver({ data, machineToken, subscriptionToken, rateLimit });
   drivers.push(d);
   return d;
 }
@@ -102,7 +107,7 @@ function listen() {
 const ends = (events: RuntimeEvent[]) => events.filter((e) => e.type === "turnEnded");
 const ended = (k: number) => (events: RuntimeEvent[]) => ends(events).length >= k;
 const deltas = (events: RuntimeEvent[]) => events.flatMap((e) => (e.type === "live" && e.event.kind === "delta" ? [e.event.text] : []));
-/// What the deltas said, joined: read by the MoonBit program, those of a step that come together are told as one.
+/// What the deltas said, joined: read by the reader, those of a step that come together are told as one.
 const said = (events: RuntimeEvent[]) => deltas(events).join("");
 const outcome = (events: RuntimeEvent[], k = 0) => (ends(events)[k] as Extract<RuntimeEvent, { type: "turnEnded" }>).outcome;
 const stdin = (dump: string) => readFileSync(`${dump}.stdin`, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -160,7 +165,7 @@ test("a command a turn waited on and was never told ended does not outlive the t
   assert.deepEqual(turn.tasks, {});
 });
 
-test("its processes are read by the MoonBit program, with nothing read here to fall back to", () => {
+test("its processes are read by the reader, with nothing read here to fall back to", () => {
   assert.ok((driver() as unknown as { agents: unknown }).agents instanceof AgentsHost);
 });
 
@@ -186,6 +191,36 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     await session.dispose();
   });
 
+  test("its temporary files are kept where it is told, a directory made for them", async () => {
+    const d = driver();
+    const tmpDir = join(mkdtempSync(join(tmpdir(), "claude-tmp-")), "room", "tmp");
+    const o = options({ textOnly: true, tmpDir });
+    const session = await d.open(o, listen().push);
+    await eventually(() => existsSync(o.dump) && readFileSync(o.dump, "utf8").endsWith("\n"));
+    const started = JSON.parse(readFileSync(o.dump, "utf8").trim());
+    assert.equal(started.env.CLAUDE_CODE_TMPDIR, tmpDir);
+    assert.ok(existsSync(tmpDir));
+    await session.dispose();
+  });
+
+  test("a chat that names no model on a Portato account is started with the account's model, at its server's address", async () => {
+    const d = driver();
+    const base = options();
+    // The profile as the hub gives it to a session opening on it: its server's address put on it (profiles.ts `servedAt`).
+    const profile = servedAt({ ...base.profile, model: "qwen-local", models: ["qwen-local"], access: { kind: "api-provider", provider: "portato" } }, "http://127.0.0.1:41000");
+    const o = { ...base, profile };
+    assert.equal(o.model, undefined, "the chat names no model");
+    const session = await d.open(o, listen().push);
+    await eventually(() => existsSync(o.dump) && readFileSync(o.dump, "utf8").endsWith("\n"));
+    const started = JSON.parse(readFileSync(o.dump, "utf8").trim());
+    const at = started.argv.indexOf("--model");
+    assert.ok(at >= 0, `--model is given: ${JSON.stringify(started.argv.slice(0, 12))}`);
+    assert.equal(started.argv[at + 1], "qwen-local");
+    assert.equal(started.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:41000");
+    assert.deepEqual([started.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, started.env.ANTHROPIC_SMALL_FAST_MODEL], ["qwen-local", "qwen-local"]);
+    await session.dispose();
+  });
+
   test("a turn completes, from a process started with the flags and environment of claude.rs", async () => {
     const d = driver();
     const o = options({ model: "m1", effort: "high" });
@@ -205,12 +240,14 @@ describe("the Claude Code driver", { concurrency: true }, () => {
 
     const started = JSON.parse(readFileSync(o.dump, "utf8").trim());
     const mcp = JSON.stringify({ mcpServers: { stillfail: { type: "http", url: o.mcpUrl, headers: { Authorization: "Bearer ${STILLFAIL_MCP_TOKEN}" } } } });
+    const expectedInstructionsFile = join(o.profile.home, "stillfail", `${createHash("sha256").update(o.key).digest("hex").slice(0, 16)}.md`);
     assert.deepEqual(started.argv, [
       "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
       "--dangerously-skip-permissions", "--session-id", session.id(), "--model", "m1", "--effort", "high",
-      "--append-system-prompt", "be brief", "--mcp-config", mcp,
+      "--append-system-prompt-file", expectedInstructionsFile, "--mcp-config", mcp,
       "--disallowedTools", "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger", "--settings", started.argv.at(-1),
     ]);
+    assert.equal(readFileSync(expectedInstructionsFile, "utf8"), "be brief");
     // Claude Code's own that a chat agent here cannot use stays out of its context.
     const settings = JSON.parse(started.argv.at(-1));
     assert.equal(settings.disableClaudeAiConnectors, true);
@@ -271,11 +308,67 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     await session.prompt("say:hi");
     await until(ended(1));
     const started = JSON.parse(readFileSync(o.dump, "utf8").trim());
-    assert.ok(!started.argv.includes("--append-system-prompt") && !started.argv.includes("--disallowedTools"));
+    assert.ok(!started.argv.includes("--append-system-prompt-file") && !started.argv.includes("--append-system-prompt") && !started.argv.includes("--disallowedTools"));
     const settings = JSON.parse(started.argv[started.argv.indexOf("--settings") + 1]);
     assert.deepEqual(Object.keys(settings), ["disableAllHooks", "hooks"]);
     assert.equal(settings.disableAllHooks, false);
     assert.deepEqual(settings.hooks, SILENT_SUBAGENTS);
+    assert.equal(settings.enableArtifact, undefined);
+    assert.equal(started.env.CLAUDE_CODE_DISABLE_ARTIFACT, undefined);
+    await session.dispose();
+  });
+
+  test("profile.claudeArtifacts: false disables Claude Code Artifacts in settings and env, and retune refuses a flip", async () => {
+    const d = driver();
+    const baseOff = options();
+    const oOff = { ...baseOff, profile: { ...baseOff.profile, claudeArtifacts: false } };
+    const { push, until } = listen();
+    const sOff = await d.open(oOff, push);
+    await sOff.prompt("say:ok");
+    await until(ended(1));
+    const startedOff = JSON.parse(readFileSync(oOff.dump, "utf8").trim());
+    const argsOff = startedOff.argv as string[];
+    const settingsOff = JSON.parse(argsOff[argsOff.indexOf("--settings") + 1]!);
+    assert.equal(settingsOff.enableArtifact, false);
+    assert.equal(startedOff.env.CLAUDE_CODE_DISABLE_ARTIFACT, "1");
+    // Same profile setting allows retuning model in place; flipping claudeArtifacts back on refuses retune.
+    assert.equal(sOff.retune({ ...oOff, model: "claude-opus-5-5" }), true);
+    assert.equal(sOff.retune({ ...oOff, model: "claude-opus-5-5", profile: { ...oOff.profile, claudeArtifacts: true } }), false);
+    await sOff.dispose();
+
+    // Terminal-continued session (empty instructions) stays untouched even when profile.claudeArtifacts is false.
+    const baseTerm = options({ instructions: "" });
+    const oTerm = { ...baseTerm, profile: { ...baseTerm.profile, claudeArtifacts: false } };
+    const lTerm = listen();
+    const sTerm = await d.open(oTerm, lTerm.push);
+    await sTerm.prompt("say:ok");
+    await lTerm.until(ended(1));
+    const startedTerm = JSON.parse(readFileSync(oTerm.dump, "utf8").trim());
+    const argsTerm = startedTerm.argv as string[];
+    const settingsTerm = JSON.parse(argsTerm[argsTerm.indexOf("--settings") + 1]!);
+    assert.equal(settingsTerm.enableArtifact, undefined);
+    assert.equal(startedTerm.env.CLAUDE_CODE_DISABLE_ARTIFACT, undefined);
+    await sTerm.dispose();
+  });
+
+  test("multiline instructions go in a per-session file so argv never contains CR or LF", async () => {
+    const d = driver();
+    const instructions = 'line one\nline two\r\nline three\n"quoted" %PATH%';
+    const o = options({ instructions });
+    const { push, until } = listen();
+    const session = await d.open(o, push);
+    await session.prompt("say:ok");
+    await until(ended(1));
+    const started = JSON.parse(readFileSync(o.dump, "utf8").trim());
+    const args = started.argv as string[];
+    const idx = args.indexOf("--append-system-prompt-file");
+    assert.ok(idx >= 0, "passes --append-system-prompt-file");
+    assert.ok(!args.includes("--append-system-prompt"), "does not pass inline --append-system-prompt");
+    const file = args[idx + 1]!;
+    const expected = join(o.profile.home, "stillfail", `${createHash("sha256").update(o.key).digest("hex").slice(0, 16)}.md`);
+    assert.equal(file, expected);
+    assert.equal(readFileSync(file, "utf8"), instructions);
+    for (const a of args) assert.ok(!/[\r\n]/.test(a), `argv must not contain CR/LF: ${JSON.stringify(a)}`);
     await session.dispose();
   });
 
@@ -642,7 +735,7 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     const d2 = driver(undefined, async (_p, rejected) => {
       if (transient) {
         transient = false;
-        throw new Said("network down");
+        throw new Said(code("station.claudeAuth.refreshFailed"));
       }
       assert.equal(rejected, "kept-tok");
       return { token: "sub-3", expiresAt: Date.now() + 3600_000 };
@@ -662,7 +755,7 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     // 3. Permanent refusal (RenewRefused) in open() hands over the kept token without RENEWED so a 401 fails on auth
     //    (triggering recheck/failover) instead of throwing in open() or letting Claude Code delete .credentials.json.
     const d3 = driver(undefined, async () => {
-      throw new RenewRefused(400, "revoked");
+      throw new RenewRefused(400);
     });
     const o3 = subOptions();
     const l3 = listen();
@@ -675,6 +768,57 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     assert.equal((outcome(l3.events) as { reason?: string }).reason, "auth");
     assert.equal(readFileSync(join(o3.profile.home, ".credentials.json"), "utf8"), o3.creds);
     await s3.dispose();
+  });
+
+  test("a local subscription on a token `claude setup-token` made runs on it renewed in place: refused, a newer one pasted is given, else it is told none and the turn fails on authentication", async () => {
+    const first = "sk-ant-oat01-FIRSTFIRSTFIRSTFIRSTFIRST";
+    const pasted = "sk-ant-oat01-PASTEDPASTEDPASTEDPASTED";
+    const base = options();
+    const o = { ...base, profile: { ...base.profile, id: "sub", access: { kind: "subscription" as const } } };
+    await saveClaudeToken(o.profile.home, first, Date.now(), "zh");
+    // As the accounts hand a local subscription's token (accounts/index.ts `claudeToken`): its file read, never renewed
+    // at a token endpoint (it has no refresh token to send one).
+    const d = driver(undefined, async (p, rejected) => {
+      const [token, expiresAt] = await claudeOAuthToken({}, p.home, rejected ?? null, "http://127.0.0.1:1/token", "zh", 3_600_000);
+      return { token, expiresAt };
+    });
+    const l = listen();
+    const session = await d.open(o, l.push);
+    await session.prompt("expired");
+    await l.until(ended(1));
+    const env = JSON.parse(readFileSync(o.dump, "utf8").trim()).env;
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, first);
+    assert.equal(env.CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH, "1");
+    assert.equal((outcome(l.events) as { reason?: string }).reason, "auth", "refused, none newer: failed on authentication");
+    assert.equal(stdin(o.dump).filter((m) => m.type === "control_response").at(-1).response.response.reason, "refresh_failed");
+    // A newer token pasted meanwhile (accounts/claude-token.ts): the process goes on with it, not started again.
+    await saveClaudeToken(o.profile.home, pasted, Date.now(), "zh");
+    await session.prompt("expired");
+    await l.until(ended(2));
+    assert.deepEqual(outcome(l.events, 1), { kind: "completed" });
+    assert.equal(said(l.events), `token:${pasted}`);
+    await session.dispose();
+  });
+
+  test("what Claude Code tells of its account's allowance as a turn runs (`rate_limit_event`) goes to what keeps it, with the profile it runs on, and to no one else", async () => {
+    const told: [string, unknown][] = [];
+    const d = driver(undefined, undefined, (p, info) => told.push([p.id, info]));
+    const o = options();
+    const l = listen();
+    const session = await d.open(o, l.push);
+    await session.prompt("limits:8:17 say:hi");
+    await l.until(ended(1));
+    assert.deepEqual(outcome(l.events), { kind: "completed" });
+    assert.equal(said(l.events), "hi");
+    assert.equal(told.length, 1);
+    const [id, info] = told[0] as [string, any];
+    assert.equal(id, o.profile.id);
+    assert.deepEqual([info.status, info.rateLimitType, info.unifiedWindows.five_hour.utilization, info.unifiedWindows.seven_day], ["allowed", "five_hour", 0.08, { utilization: 0.17, resetsAt: 1796313600, status: "allowed" }]);
+    assert.equal(l.events.some((e: any) => e.type === "rateLimit"), false, "the session's events carry none of it");
+    await session.prompt("limits:100:17:rejected say:out");
+    await l.until(ended(2));
+    assert.equal((told[1]![1] as any).status, "rejected");
+    await session.dispose();
   });
 
   for (const crashed of [false, true]) {

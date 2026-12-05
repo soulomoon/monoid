@@ -28,6 +28,8 @@ const shown = (value: Json): string => JSON.stringify(value);
 /// How long an agent may say it waits (kind waiting).
 export const MIN_WAIT_SECONDS = 10;
 export const MAX_WAIT_SECONDS = 3600;
+/// A wait on a watch given no seconds: the watch brings it back, this only bounds its record.
+export const WATCH_WAIT_SECONDS = 60;
 /// How many answers a decision may offer.
 export const MAX_OPTIONS = 6;
 /// The kinds of card a post can carry.

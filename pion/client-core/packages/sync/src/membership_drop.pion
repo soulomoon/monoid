@@ -1,0 +1,446 @@
+// Dropping a workspace's data: the SQL drop plan and pending purge records.
+
+import "base_codec"
+import "sql"
+
+/// Base station-scoped tables whose station key column is `station` in `schema.pion` / `schema.ts`.
+pub fn drop_workspace_station_tables() -> Array[String] {
+  [
+    "slack_app",
+    "list",
+    "chat",
+    "session",
+    "thread",
+    "thread_member",
+    "entry",
+    "transcript",
+    "job",
+    "outbox",
+    "pending",
+    "first",
+    "changing",
+    "draft",
+    "said",
+  ]
+}
+
+/// Optional / lazily ensured tables (`schema.pion:145-187`, `kept-cache.ts:74-81`,
+/// `slack-said.ts:51-57`, and `account.ts:900-916`) that must be deleted in the same
+/// SQLite transaction whenever present in `sqlite_master`.
+pub fn drop_workspace_optional_tables() -> Array[String] {
+  [
+    "file_kept",
+    "md_kept",
+    "log_use",
+    "slack_said",
+    "slack_who",
+    "moved",
+    "shared_sidecar",
+    "shared_meta",
+    "shared_mark",
+    "letter",
+  ]
+}
+
+/// Build the exact SQLite `DELETE` statement plan for `drop_workspace(ws, stations)`,
+/// strictly aligned with `pion/client-core/packages/store/src/schema.pion`,
+/// `client/core-ts/src/db/schema.ts`, and `client/core-ts/src/db/account.ts:895-935`:
+/// - `workspace` (`WHERE id = ?`)
+/// - `workspace_pref` (`WHERE workspace = ?`)
+/// - `account_doc` (`WHERE name = 'usage:' || ?` and `'vaults:' || ?`)
+/// - `draft` workspace-level new-chat draft (`WHERE station = ? AND chat = 'new'`)
+/// - `station` (`WHERE address = ?`, NEVER `station`!)
+/// - All 15 per-station base tables (`WHERE station = ?` and exact `substr(station, ...)` prefix)
+/// - All present optional tables (`md_kept`, `log_use`, `shared_sidecar`, `shared_meta`,
+///   `shared_mark`, `letter`, and `moved` strictly scoped to source `station` owned by `ws` —
+///   NEVER deleting `moved` rows whose source `station` belongs to another workspace!)
+pub fn drop_workspace_sql_plan(
+  ws : String,
+  stations : Array[String],
+  optional_tables : Array[String] = [],
+) -> Array[(String, Array[base_codec::Json])] {
+  let plan : Array[(String, Array[base_codec::Json])] = []
+  if ws.length() == 0 {
+    return plan
+  }
+  let tables = drop_workspace_station_tables()
+  let opt_station_tables : Array[String] = []
+  let mut has_moved = false
+  for i in 0..<optional_tables.length() {
+    let ot = optional_tables[i]
+    if ot == "moved" {
+      has_moved = true
+    } else if ot == "file_kept" || ot == "md_kept" || ot == "log_use" ||
+    ot == "slack_said" || ot == "slack_who" || ot == "shared_sidecar" ||
+    ot == "shared_meta" || ot == "shared_mark" || ot == "letter" {
+      push_unique_str_ma(opt_station_tables, ot)
+    }
+  }
+  let prefix = ws + "/"
+  let dedup_stations : Array[String] = []
+  for i in 0..<stations.length() {
+    let s = stations[i]
+    if s.contains("/") {
+      if s.starts_with(prefix) {
+        push_unique_str_ma(dedup_stations, s)
+      }
+    } else {
+      push_unique_str_ma(dedup_stations, s)
+    }
+  }
+  plan.push(("DELETE FROM workspace WHERE id = ?", [base_codec::json_str(ws)]))
+  plan.push(("DELETE FROM workspace_pref WHERE workspace = ?", [base_codec::json_str(ws)]))
+  plan.push(("DELETE FROM account_doc WHERE name = ?", [base_codec::json_str("usage:" + ws)]))
+  plan.push(("DELETE FROM account_doc WHERE name = ?", [base_codec::json_str("vaults:" + ws)]))
+  plan.push(("DELETE FROM draft WHERE station = ? AND chat = 'new'", [base_codec::json_str(ws)]))
+
+  plan.push((
+    "DELETE FROM station WHERE substr(address, 1, length(?)) = ?",
+    [base_codec::json_str(prefix), base_codec::json_str(prefix)],
+  ))
+  for ti in 0..<tables.length() {
+    let tbl = tables[ti]
+    plan.push((
+      "DELETE FROM " + tbl + " WHERE substr(station, 1, length(?)) = ?",
+      [base_codec::json_str(prefix), base_codec::json_str(prefix)],
+    ))
+  }
+  for ti in 0..<opt_station_tables.length() {
+    let tbl = opt_station_tables[ti]
+    plan.push((
+      "DELETE FROM " + tbl + " WHERE substr(station, 1, length(?)) = ?",
+      [base_codec::json_str(prefix), base_codec::json_str(prefix)],
+    ))
+  }
+  if has_moved {
+    // Only delete `moved` rows whose source `station` belongs to `ws`; preserve rows owned by other workspaces.
+    plan.push((
+      "DELETE FROM moved WHERE substr(station, 1, length(?)) = ?",
+      [base_codec::json_str(prefix), base_codec::json_str(prefix)],
+    ))
+  }
+
+  for si in 0..<dedup_stations.length() {
+    let st = dedup_stations[si]
+    plan.push(("DELETE FROM station WHERE address = ?", [base_codec::json_str(st)]))
+    for ti in 0..<tables.length() {
+      let tbl = tables[ti]
+      plan.push(("DELETE FROM " + tbl + " WHERE station = ?", [base_codec::json_str(st)]))
+    }
+    for ti in 0..<opt_station_tables.length() {
+      let tbl = opt_station_tables[ti]
+      plan.push(("DELETE FROM " + tbl + " WHERE station = ?", [base_codec::json_str(st)]))
+    }
+    if has_moved {
+      plan.push(("DELETE FROM moved WHERE station = ?", [base_codec::json_str(st)]))
+    }
+  }
+  plan
+}
+
+/// Detect which optional tables currently exist in `db` via `sqlite_master`.
+/// Propagates SQLite query errors directly upward (NEVER treats query failure as missing tables!).
+pub fn detect_existing_optional_tables(db : sql::Sql) -> sql::SqlResult[Array[String]] {
+  let found : Array[String] = []
+  let allowed = drop_workspace_optional_tables()
+  match db.all("SELECT name FROM sqlite_master WHERE type = 'table'") {
+    sql::SqlResult::Ok(rows) => {
+      for i in 0..<rows.length() {
+        let name = sql::col_text(rows[i], 0)
+        if contains_str_ma(allowed, name) {
+          push_unique_str_ma(found, name)
+        }
+      }
+      sql::SqlResult::Ok(found)
+    }
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+  }
+}
+
+/// Execute a pre-built `drop_workspace_sql_plan` inside an existing `sql::Burst` transaction.
+pub fn run_drop_plan_in_burst(
+  b : sql::Burst,
+  plan : Array[(String, Array[base_codec::Json])],
+) -> sql::SqlResult[Unit] {
+  for i in 0..<plan.length() {
+    let (stmt, params) = plan[i]
+    match b.run(stmt, params=params) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  sql::SqlResult::Ok(())
+}
+
+/// Execute `drop_workspace_sql_plan` atomically across ALL base AND existing optional tables
+/// inside ONE single `sql::Burst` transaction.
+pub fn exec_drop_workspace_sql(
+  db : sql::Sql,
+  ws : String,
+  stations : Array[String],
+) -> sql::SqlResult[Unit] {
+  let opt_tables = match detect_existing_optional_tables(db) {
+    sql::SqlResult::Ok(ts) => ts
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  let plan = drop_workspace_sql_plan(ws, stations, optional_tables=opt_tables)
+  if plan.length() == 0 {
+    return sql::SqlResult::Ok(())
+  }
+  let burst = sql::Burst::new(db)
+  burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    run_drop_plan_in_burst(b, plan)
+  })
+}
+
+// ── Pending Purge Serialization & Reconciliation ──
+
+/// Single workspace pending-purge record carrying a monotonic `op_gen` so stale host mirrors
+/// (`host.op_gen <= sqlite_meta.completed_purge_gen[ws]`) are discarded on restart instead of
+/// replaying over freshly rejoined workspace data.
+pub struct PendingPurgeEntry {
+  pub op_gen : Int64
+  pub stations : Array[String]
+}
+
+/// Encode `{ "<ws>": ["ws/st1", ...] }` for one account (legacy array helper).
+pub fn encode_account_purges_obj(purges : Map[String, Array[String]]) -> base_codec::Json {
+  let ws_keys = purges.keys()
+  let fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<ws_keys.length() {
+    let ws = ws_keys[i]
+    match purges.get(ws) {
+      Some(sts) => {
+        let arr : Array[base_codec::Json] = []
+        for j in 0..<sts.length() {
+          arr.push(base_codec::json_str(sts[j]))
+        }
+        fields.push((ws, base_codec::json_arr(arr)))
+      }
+      None => ()
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+/// Encode `{ "<ws>": { "op_gen": N, "stations": ["ws/st1", ...] } }` for one account.
+pub fn encode_account_purge_entries_obj(purges : Map[String, PendingPurgeEntry]) -> base_codec::Json {
+  let ws_keys = purges.keys()
+  let fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<ws_keys.length() {
+    let ws = ws_keys[i]
+    match purges.get(ws) {
+      Some(entry) => {
+        let arr : Array[base_codec::Json] = []
+        for j in 0..<entry.stations.length() {
+          arr.push(base_codec::json_str(entry.stations[j]))
+        }
+        fields.push((
+          ws,
+          base_codec::json_obj([
+            ("op_gen", base_codec::json_int64(entry.op_gen)),
+            ("stations", base_codec::json_arr(arr)),
+          ]),
+        ))
+      }
+      None => ()
+    }
+  }
+  base_codec::json_obj(fields)
+}
+
+/// Parse one workspace pending-purge entry:
+/// - New object format `{ "op_gen": N, "stations": ["ws/st1", ...] }` (missing `op_gen` defaults to `0L`).
+/// - Legacy array format `["ws/st1", ...]` (treated as `op_gen = 0L`).
+/// Returns `None` for any other JSON shape (including nested `{ sub: { ws: ... } }` objects).
+pub fn parse_ws_purge_entry(v : base_codec::Json) -> Option[PendingPurgeEntry] {
+  match v {
+    base_codec::Json::Arr(xs) => {
+      let sts : Array[String] = []
+      for j in 0..<xs.length() {
+        match xs[j] {
+          base_codec::Json::Str(s) => push_unique_str_ma(sts, s)
+          _ => ()
+        }
+      }
+      Some(PendingPurgeEntry::{ op_gen: 0L, stations: sts })
+    }
+    base_codec::Json::Obj(_) => match base_codec::json_get(v, "stations") {
+      Some(base_codec::Json::Arr(xs)) => {
+        let sts : Array[String] = []
+        for j in 0..<xs.length() {
+          match xs[j] {
+            base_codec::Json::Str(s) => push_unique_str_ma(sts, s)
+            _ => ()
+          }
+        }
+        let op_gen = match base_codec::json_get(v, "op_gen") {
+          Some(base_codec::Json::Num(n, repr)) => {
+            if repr.length() > 0 && !repr.contains(".") && !repr.contains("e") && !repr.contains("E") {
+              match base_codec::parse_int64_str(repr) {
+                Some(g) => g
+                None => n.to_int64()
+              }
+            } else {
+              n.to_int64()
+            }
+          }
+          _ => 0L
+        }
+        Some(PendingPurgeEntry::{ op_gen: op_gen, stations: sts })
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+/// Parse a flat per-account `{ "<ws>": { "op_gen": N, "stations": [...] } | [...] }` map.
+pub fn extract_flat_ws_purge_entries(doc : base_codec::Json) -> Map[String, PendingPurgeEntry] {
+  let out : Map[String, PendingPurgeEntry] = Map::new()
+  match doc {
+    base_codec::Json::Obj(ws_pairs) => {
+      for i in 0..<ws_pairs.length() {
+        let (ws, entry_v) = ws_pairs[i]
+        if ws.length() == 0 {
+          continue
+        }
+        match parse_ws_purge_entry(entry_v) {
+          Some(entry) => out.set(ws, entry)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Parse a flat per-account `{ "<ws>": ["ws/st1", ...] }` map (stations-only projection).
+pub fn extract_flat_ws_purges(doc : base_codec::Json) -> Map[String, Array[String]] {
+  let entries = extract_flat_ws_purge_entries(doc)
+  let out : Map[String, Array[String]] = Map::new()
+  let ks = entries.keys()
+  for i in 0..<ks.length() {
+    match entries.get(ks[i]) {
+      Some(e) => out.set(ks[i], e.stations)
+      None => ()
+    }
+  }
+  out
+}
+
+/// Merge one account's pending purges into a multi-account `{ "<sub1>": { "<ws>": [...] } }` document.
+pub fn merge_host_pending_purges(
+  existing_doc : Option[base_codec::Json],
+  account_sub : String,
+  purges : Map[String, Array[String]],
+) -> base_codec::Json {
+  let out_fields : Array[(String, base_codec::Json)] = []
+  match existing_doc {
+    Some(base_codec::Json::Obj(pairs)) => {
+      for i in 0..<pairs.length() {
+        let (k, v) = pairs[i]
+        if k.length() > 0 && k != account_sub {
+          match v {
+            base_codec::Json::Obj(_) => out_fields.push((k, v))
+            _ => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  if account_sub.length() > 0 && purges.keys().length() > 0 {
+    out_fields.push((account_sub, encode_account_purges_obj(purges)))
+  }
+  base_codec::json_obj(out_fields)
+}
+
+fn encode_meta_pending_purge_entries_doc(
+  account_sub : String,
+  purges : Map[String, PendingPurgeEntry],
+) -> base_codec::Json {
+  if account_sub.length() == 0 || purges.keys().length() == 0 {
+    return base_codec::json_obj([])
+  }
+  base_codec::json_obj([(account_sub, encode_account_purge_entries_obj(purges))])
+}
+
+/// Strictly extract ONLY `account_sub`'s pending purge entries from a shared/meta document
+/// (`device/pending_purges` or SQLite `meta("membership:pending_purges")`).
+/// ONLY accepts the exact outer key `doc[account_sub]`; NEVER guesses flat `{ws: ...}` shapes!
+pub fn extract_account_pending_purge_entries(
+  doc : base_codec::Json,
+  account_sub : String,
+) -> Map[String, PendingPurgeEntry] {
+  let out : Map[String, PendingPurgeEntry] = Map::new()
+  if account_sub.length() == 0 {
+    return out
+  }
+  match doc {
+    base_codec::Json::Obj(_) =>
+    match base_codec::json_get(doc, account_sub) {
+      Some(sub_obj) =>
+      match sub_obj {
+        base_codec::Json::Obj(_) =>
+        if parse_ws_purge_entry(sub_obj).is_some() {
+          out
+        } else {
+          extract_flat_ws_purge_entries(sub_obj)
+        }
+        _ => out
+      }
+      None => out
+    }
+    _ => out
+  }
+}
+
+/// Extract ONLY `account_sub`'s pending purge station lists from `{ "<sub1>": { "<ws>": ... } }`.
+pub fn extract_account_pending_purges(
+  doc : base_codec::Json,
+  account_sub : String,
+) -> Map[String, Array[String]] {
+  let entries = extract_account_pending_purge_entries(doc, account_sub)
+  let out : Map[String, Array[String]] = Map::new()
+  let ks = entries.keys()
+  for i in 0..<ks.length() {
+    match entries.get(ks[i]) {
+      Some(e) => out.set(ks[i], e.stations)
+      None => ()
+    }
+  }
+  out
+}
+
+/// Extract pending purge entries ONLY from a dedicated per-account host storage document
+/// (`device/pending_purges/<sanitized_sub>`): accepts either flat `{ "<ws>": ... }` OR
+/// account-wrapped `{ "<account_sub>": { "<ws>": ... } }` matching `account_sub`.
+fn extract_per_account_host_purge_entries(
+  doc : base_codec::Json,
+  account_sub : String,
+) -> Map[String, PendingPurgeEntry] {
+  if account_sub.length() == 0 {
+    return Map::new()
+  }
+  match doc {
+    base_codec::Json::Obj(_) => {
+      match base_codec::json_get(doc, account_sub) {
+        Some(sub_obj) =>
+        match sub_obj {
+          base_codec::Json::Obj(_) =>
+          if parse_ws_purge_entry(sub_obj).is_none() {
+            return extract_flat_ws_purge_entries(sub_obj)
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      extract_flat_ws_purge_entries(doc)
+    }
+    _ => Map::new()
+  }
+}
+
+// ── Merged Effective `account_doc("me")` Synthesis (Invariant 3) ──

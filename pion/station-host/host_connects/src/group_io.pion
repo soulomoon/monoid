@@ -1,0 +1,797 @@
+import "base64"
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "http"
+
+// Group iroh `im/2` transport, framing, SSE parser, `<data>/group-threads.json` persistence,
+// bridge types, and pure protocol helpers matching `station/src/group/{link,threads,surface,index}.ts`.
+
+pub let GROUP_LOBBY : String = "lobby"
+pub let GROUP_SECRET_ALPN : String = "im-secret/1"
+pub let GROUP_CHARS_MOST : Int = 10000
+pub let GROUP_FILES_MOST : Int = 10
+pub let GROUP_FILE_MOST : Int64 = 536870912L
+pub let GROUP_PIECE : Int = 1048576
+pub let GROUP_WHOLE_MOST : Int64 = 33554432L
+pub let GROUP_OPTIONS_MOST : Int = 8
+pub let GROUP_OPTION_MOST : Int = 200
+pub let GROUP_TAIL_MOST : Int = 200
+pub let GROUP_DEFAULT_PING_MS : Int64 = 15000L
+pub let GROUP_DEFAULT_STALE_MS : Int64 = 45000L
+pub let GROUP_ASK_TIMEOUT_MS : Int64 = 30000L
+pub let GROUP_FILE_TIMEOUT_MS : Int64 = 1800000L
+
+// ── Cross-Thread Shell Transport (routes through host_sessions -> libstillfail_shell.a) ──
+
+pub struct GroupShellDone {
+  pub error : Option[String]
+  pub json : Option[String]
+  pub bytes_b64 : Option[String]
+}
+
+pub struct GroupShellReq {
+  pub op : String
+  pub args_json : String
+  pub bytes_b64 : Option[String]
+  pub reply : Channel[GroupShellDone]
+}
+
+pub struct GroupShellTransport {
+  pub req_tx : Channel[GroupShellReq]
+}
+
+pub fn GroupShellTransport::new() -> GroupShellTransport {
+  GroupShellTransport::{ req_tx: Channel::new(256) }
+}
+
+pub fn GroupShellTransport::clone(self : GroupShellTransport) -> GroupShellTransport {
+  GroupShellTransport::{ req_tx: self.req_tx }
+}
+
+pub fn GroupShellTransport::call(
+  self : GroupShellTransport,
+  op : String,
+  args : base_codec::Json,
+  bytes : Option[Bytes],
+) -> Result[(Option[base_codec::Json], Option[Bytes]), String] {
+  let reply : Channel[GroupShellDone] = Channel::new(1)
+  let b64 = match bytes { Some(b) => Some(base64::encode(b)); None => None }
+  let req = GroupShellReq::{
+    op: op,
+    args_json: base_codec::json_stringify(args),
+    bytes_b64: b64,
+    reply: reply,
+  }
+  if !self.req_tx.send(move req) {
+    return Err("group shell transport closed")
+  }
+  match reply.recv() {
+    None => Err("group shell transport closed")
+    Some(done) => {
+      match done.error {
+        Some(e) if e != "" => return Err(e)
+        _ => ()
+      }
+      let j = match done.json {
+        Some(s) if s != "" => match base_codec::json_parse(s) { Ok(v) => Some(v); Err(_) => None }
+        _ => None
+      }
+      let b = match done.bytes_b64 {
+        Some(s) => match base64::decode(s) { Ok(raw) => Some(raw); Err(_) => Some(Bytes::new(0)) }
+        None => None
+      }
+      Ok((j, b))
+    }
+  }
+}
+
+// ── Bridge Types (Workers <-> Sessions Actor) ──
+
+pub struct GroupOutFile {
+  pub root_dir : String
+  pub rel_path : String
+  pub name : String
+}
+
+pub struct GroupPostMeta {
+  pub session : String
+  pub identity : String
+  pub state : String
+}
+
+pub enum GroupOutboundCmd {
+  Post(String, String, String, String, Option[String], ImmArray[GroupOutFile], GroupPostMeta, Int64, AtomicInt, Channel[Result[String, String]])
+  Edit(String, String, String, String, String, GroupPostMeta, Int64, AtomicInt, Channel[Result[Unit, String]])
+  CardEnded(String, String, String, String)
+  Live(String, String, String, String, Option[String])
+  DownloadFile(String, String, String, String, String, Channel[Result[String, String]])
+  FindNotice(String, String, String, String, Option[String], Int, Int64, Channel[Result[(Option[String], Option[String], Bool), String]])
+  Disconnect(String)
+  // Where a chat may be relayed (group/surface.ts `places`, `peopleIn`, `begin`): the spaces it is in (a JSON list of
+  // `{id, name, kind: "space"}`); a space's people but its bot (`[{id, name}]`); a topic of its own opened in a space,
+  // called by its title (Ok(false): the anchor refused it).
+  Places(Channel[Result[String, String]])
+  People(String, Channel[Result[String, String]])
+  OpenTopic(String, String, String, Channel[Result[Bool, String]])
+}
+
+pub fn group_post_timeout_ms(w : World) -> Int64 {
+  match env_get(w, "STILLFAIL_GROUP_POST_TIMEOUT_MS") {
+    Some(s) => match base_codec::parse_int64_str(s.trim()) { Some(v) if v >= 500L => v; _ => 60000L }
+    None => 60000L
+  }
+}
+
+pub enum GroupRpcKind {
+  InboundMessage(String, String, String, String, String, String, String, String, Bool, String, String, String, String, String, String)
+  InboundEdited(String, String, String, String, String, String, String)
+  InboundStop(String, String, String, String, String, String)
+  PersistJoined(String, String, String, String, String)
+  LatePost(String, String, String, String, String, String, String, Option[String], GroupPostMeta, Bool)
+}
+
+pub struct GroupInboundRpc {
+  pub connect_id : String
+  pub kind : GroupRpcKind
+  pub reply : Channel[Result[String, String]]
+}
+
+pub struct GroupBridge {
+  pub rpc_in : Channel[GroupInboundRpc]
+  pub reconcile_ver : AtomicInt
+  pub threads_lock : Mutex[Int]
+  workers : Mutex[Map[String, Channel[GroupOutboundCmd]]]
+  worker_stops : Mutex[Map[String, host_runtime::CancelToken]]
+  worker_ended : Mutex[Map[String, Channel[Bool]]]
+  auth_failed : Mutex[Map[String, String]]
+  live_pending : Mutex[Map[String, String]]
+  card_pending : Mutex[Map[String, String]]
+  pending_delete : Mutex[Map[String, Bool]]
+}
+
+pub fn GroupBridge::new() -> GroupBridge {
+  GroupBridge::{
+    rpc_in: Channel::new(128),
+    reconcile_ver: AtomicInt::new(0),
+    threads_lock: Mutex::new(0),
+    workers: Mutex::new(Map::new()),
+    worker_stops: Mutex::new(Map::new()),
+    worker_ended: Mutex::new(Map::new()),
+    auth_failed: Mutex::new(Map::new()),
+    live_pending: Mutex::new(Map::new()),
+    card_pending: Mutex::new(Map::new()),
+    pending_delete: Mutex::new(Map::new()),
+  }
+}
+
+pub fn GroupBridge::clone(self : GroupBridge) -> GroupBridge {
+  GroupBridge::{
+    rpc_in: self.rpc_in,
+    reconcile_ver: self.reconcile_ver,
+    threads_lock: self.threads_lock,
+    workers: self.workers,
+    worker_stops: self.worker_stops,
+    worker_ended: self.worker_ended,
+    auth_failed: self.auth_failed,
+    live_pending: self.live_pending,
+    card_pending: self.card_pending,
+    pending_delete: self.pending_delete,
+  }
+}
+
+pub fn GroupBridge::set_auth_failed(self : GroupBridge, connect_id : String, sig : String) -> Unit {
+  let m = self.auth_failed.lock()
+  m.set(connect_id, sig)
+  self.auth_failed.unlock()
+}
+
+pub fn GroupBridge::clear_auth_failed(self : GroupBridge, connect_id : String) -> Unit {
+  let m = self.auth_failed.lock()
+  let _ = m.remove(connect_id)
+  self.auth_failed.unlock()
+}
+
+pub fn GroupBridge::is_auth_failed(self : GroupBridge, connect_id : String, sig : String) -> Bool {
+  let m = self.auth_failed.lock()
+  let matched = match m.get(connect_id) { Some(s) => s == sig; None => false }
+  self.auth_failed.unlock()
+  matched
+}
+
+pub fn GroupBridge::reconcile_connects(self : GroupBridge) -> Unit {
+  let _ = self.reconcile_ver.fetch_add(1)
+}
+
+pub fn GroupBridge::register_worker(
+  self : GroupBridge,
+  connect_id : String,
+  ch : Channel[GroupOutboundCmd],
+  stop : host_runtime::CancelToken,
+  ended : Channel[Bool],
+) -> Unit {
+  let ms = self.worker_stops.lock(); ms.set(connect_id, stop); self.worker_stops.unlock()
+  let me = self.worker_ended.lock(); me.set(connect_id, ended); self.worker_ended.unlock()
+  let m = self.workers.lock(); m.set(connect_id, ch); self.workers.unlock()
+}
+
+// P1-6: clear stop/ended maps first while `has_worker` is still true, then atomically remove
+// the worker and close its outbound channel under the same lock so no caller can enqueue late
+// and a respawned worker's `ended` channel can never be clobbered.
+pub fn GroupBridge::close_and_unregister_worker(self : GroupBridge, connect_id : String) -> Unit {
+  let ms = self.worker_stops.lock(); let _ = ms.remove(connect_id); self.worker_stops.unlock()
+  let me = self.worker_ended.lock(); let _ = me.remove(connect_id); self.worker_ended.unlock()
+  let m = self.workers.lock()
+  let ch_opt = m.get(connect_id)
+  let _ = m.remove(connect_id)
+  match ch_opt { Some(ch) => ch.close(); None => () }
+  self.workers.unlock()
+}
+
+fn group_cfg_matches(data : String, id : String, sig : String) -> Bool {
+  match find_live_group_cfg(data, id) {
+    Some(latest) => latest.enabled && group_scope_signature(data, latest) == sig
+    None => false
+  }
+}
+
+pub fn GroupBridge::begin_disconnect(self : GroupBridge, connect_id : String) -> Option[Channel[Bool]] {
+  let ms = self.worker_stops.lock()
+  let st_opt = ms.get(connect_id)
+  self.worker_stops.unlock()
+  let me = self.worker_ended.lock()
+  let ended_opt = me.get(connect_id)
+  self.worker_ended.unlock()
+  match st_opt { Some(st) => host_runtime::cancel(st); None => () }
+  ended_opt
+}
+
+pub fn GroupBridge::has_worker(self : GroupBridge, connect_id : String) -> Bool {
+  let m = self.workers.lock()
+  let ok = m.get(connect_id).is_some()
+  self.workers.unlock()
+  ok
+}
+
+pub fn GroupBridge::send_outbound(self : GroupBridge, connect_id : String, cmd : GroupOutboundCmd) -> Bool {
+  let m = self.workers.lock()
+  let ch_opt = m.get(connect_id)
+  self.workers.unlock()
+  match ch_opt {
+    Some(ch) => ch.send(move cmd)
+    None => false
+  }
+}
+
+pub fn GroupBridge::notify_live(
+  self : GroupBridge,
+  connect_id : String,
+  ws : String,
+  space : String,
+  topic : String,
+  status_text : String,
+  mts : Option[String],
+) -> Bool {
+  if !self.has_worker(connect_id) { return false }
+  let payload = base_codec::json_stringify(base_codec::json_obj([
+    ("ws", base_codec::json_str(ws)),
+    ("space", base_codec::json_str(space)),
+    ("topic", base_codec::json_str(topic)),
+    ("status", base_codec::json_str(status_text)),
+    ("mts", base_codec::json_str(mts.unwrap_or(""))),
+  ]))
+  let lp = self.live_pending.lock()
+  lp.set(connect_id + "\n" + group_stream_key(space, topic), payload)
+  self.live_pending.unlock()
+  true
+}
+
+pub fn GroupBridge::drain_live(self : GroupBridge, connect_id : String) -> Array[String] {
+  let prefix = connect_id + "\n"
+  let out : Array[String] = []
+  let lp = self.live_pending.lock()
+  for k in lp.keys() {
+    if k.starts_with(prefix) {
+      match lp.get(k) { Some(item) => out.push(item); None => () }
+      let _ = lp.remove(k)
+    }
+  }
+  self.live_pending.unlock()
+  out
+}
+
+pub fn GroupBridge::notify_card_ended(
+  self : GroupBridge,
+  connect_id : String,
+  ws : String,
+  space : String,
+  topic : String,
+  ts : String,
+) -> Bool {
+  if !self.has_worker(connect_id) { return false }
+  let payload = base_codec::json_stringify(base_codec::json_obj([
+    ("ws", base_codec::json_str(ws)),
+    ("space", base_codec::json_str(space)),
+    ("topic", base_codec::json_str(topic)),
+    ("ts", base_codec::json_str(ts)),
+  ]))
+  let cp = self.card_pending.lock()
+  cp.set(connect_id + "\n" + space + "\n" + topic + "\n" + ts, payload)
+  self.card_pending.unlock()
+  true
+}
+
+pub fn GroupBridge::drain_cards(self : GroupBridge, connect_id : String) -> Array[String] {
+  let prefix = connect_id + "\n"
+  let out : Array[String] = []
+  let cp = self.card_pending.lock()
+  for k in cp.keys() {
+    if k.starts_with(prefix) {
+      match cp.get(k) { Some(item) => out.push(item); None => () }
+      let _ = cp.remove(k)
+    }
+  }
+  self.card_pending.unlock()
+  out
+}
+
+pub fn GroupBridge::mark_pending_delete(self : GroupBridge, connect_id : String) -> Unit {
+  let pd = self.pending_delete.lock()
+  pd.set(connect_id, true)
+  self.pending_delete.unlock()
+}
+
+pub fn GroupBridge::take_pending_delete(self : GroupBridge, connect_id : String) -> Bool {
+  let pd = self.pending_delete.lock()
+  let had = pd.get(connect_id).unwrap_or(false)
+  let _ = pd.remove(connect_id)
+  self.pending_delete.unlock()
+  had
+}
+
+pub fn GroupBridge::disconnect_worker(self : GroupBridge, connect_id : String, _reason : String) -> Unit {
+  let _ = self.begin_disconnect(connect_id)
+}
+
+pub fn GroupBridge::call_rpc(self : GroupBridge, connect_id : String, kind : GroupRpcKind) -> Result[String, String] {
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  if !self.rpc_in.send(GroupInboundRpc::{ connect_id: connect_id, kind: move kind, reply: reply }) {
+    return Err("sessions actor stopped")
+  }
+  reply.recv().unwrap_or(Err("sessions actor stopped"))
+}
+
+// ── Pure Protocol Helpers ──
+
+pub fn group_scope_signature(data : String, cfg : LiveConnectConfig) -> String {
+  let (_, eff_ws) = comma_workspace_in_scope(data, cfg.workspace)
+  let code_part = if cfg.group_code != "" { group_code_hash(cfg.group_code) } else { cfg.group_bound }
+  eff_ws + "\n" + cfg.group_server + "\n" + cfg.group_relays.join(" ") + "\n" + cfg.group_ips.join(" ") + "\n" + cfg.group_key + "\n" + code_part
+}
+
+pub fn group_has_credentials(cfg : LiveConnectConfig) -> Bool {
+  if cfg.group_server.length() != 64 || cfg.group_key.length() != 64 { return false }
+  if cfg.group_relays.length() == 0 && cfg.group_ips.length() == 0 { return false }
+  cfg.group_code != "" || cfg.group_bound != "" || cfg.group_member_id != ""
+}
+
+fn is_ascii_word(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+// Exact match for `mentions(text, name)` in `station/src/group/surface.ts:101-104`.
+pub fn group_mentions(text : String, name : String) -> Bool {
+  if name == "" { return false }
+  let lo_text = http::ascii_lower(text)
+  let needle = "@" + http::ascii_lower(name)
+  let nlen = needle.length()
+  let tlen = lo_text.length()
+  let mut pos = 0
+  while pos + nlen <= tlen {
+    let sub = lo_text.slice(pos, tlen)
+    let rel = sub.index_of(needle)
+    if rel < 0 { return false }
+    let idx = pos + rel
+    let before_ok = idx == 0 || !is_ascii_word(lo_text.code_unit_at(idx - 1))
+    let after_idx = idx + nlen
+    let after_ok = after_idx >= tlen || !is_ascii_word(lo_text.code_unit_at(after_idx))
+    if before_ok && after_ok { return true }
+    pos = idx + 1
+  }
+  false
+}
+
+pub fn group_thread_of(space : String, topic : String) -> (String, String) {
+  let tts = if topic == GROUP_LOBBY || topic == "" { space } else { topic }
+  (space, tts)
+}
+
+pub fn group_stream_key(space : String, topic : String) -> String {
+  if topic == GROUP_LOBBY || topic == "" { space } else { space + "/" + topic }
+}
+
+pub fn group_topic_of_thread(space : String, thread_ts : String) -> String {
+  if thread_ts == "" || thread_ts == space { GROUP_LOBBY } else { thread_ts }
+}
+
+fn truncate_str(s : String, max_len : Int) -> String {
+  if s.length() <= max_len { s } else { s.slice(0, max_len) }
+}
+
+// Matches `decisionBody(text, card)` in `station/src/group/surface.ts:121-133`.
+pub fn group_decision_body(text : String, card : base_codec::Json, files : Array[base_codec::Json]) -> (base_codec::Json, Array[String]) {
+  let ctype = j_str(card, "type")
+  if ctype == "text" {
+    let ph = truncate_str(j_str(card, "placeholder"), GROUP_OPTION_MOST)
+    let body = base_codec::json_obj([
+      ("text", base_codec::json_str(text)),
+      ("input", base_codec::json_str("text")),
+      ("options", base_codec::json_arr([])),
+      ("placeholder", base_codec::json_str(ph)),
+      ("files", base_codec::json_arr(files)),
+    ])
+    return (body, [])
+  }
+  let opts_json : Array[base_codec::Json] = []
+  let labels : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  match base_codec::json_get(card, "options") {
+    Some(Arr(xs)) => {
+      for o in xs {
+        if labels.length() >= GROUP_OPTIONS_MOST { break }
+        let raw_label = j_str(o, "label")
+        if raw_label.trim() == "" { continue }
+        let label = truncate_str(raw_label, GROUP_OPTION_MOST)
+        if seen.get(label).is_some() { continue }
+        seen.set(label, true)
+        labels.push(label)
+        let ofields : Array[(String, base_codec::Json)] = [("label", base_codec::json_str(label))]
+        let detail = j_str(o, "detail")
+        if detail != "" { ofields.push(("detail", base_codec::json_str(truncate_str(detail, GROUP_OPTION_MOST)))) }
+        if j_bool(o, "recommended", false) { ofields.push(("recommended", base_codec::json_bool(true))) }
+        opts_json.push(base_codec::json_obj(ofields))
+      }
+    }
+    _ => ()
+  }
+  let body = base_codec::json_obj([
+    ("text", base_codec::json_str(text)),
+    ("input", base_codec::json_str("options")),
+    ("options", base_codec::json_arr(opts_json)),
+    ("files", base_codec::json_arr(files)),
+  ])
+  (body, labels)
+}
+
+// Fallback numbered card words when anchor refuses `decision.ask` (surface.ts:108-117).
+pub fn group_card_words(text : String, card : base_codec::Json, lang : String = "en") -> (String, Array[String]) {
+  let labels : Array[String] = []
+  let ctype = j_str(card, "type")
+  if ctype == "options" {
+    match base_codec::json_get(card, "options") {
+      Some(Arr(xs)) => {
+        for o in xs {
+          let l = j_str(o, "label")
+          if l != "" { labels.push(l) }
+        }
+      }
+      _ => ()
+    }
+  }
+  let is_zh = lang.starts_with("zh")
+  let sb = StringBuilder()
+  sb.write_string(text.trim())
+  if labels.length() > 0 {
+    sb.write_string("\n")
+    for i in 0..<labels.length() {
+      sb.write_string("\n" + (i + 1).to_string() + ". " + labels[i])
+    }
+    sb.write_string(if is_zh { "\n\n直接回复选项序号即可。" } else { "\n\nReply with the option number." })
+  } else if ctype == "text" {
+    sb.write_string(if is_zh { "\n\n直接回复你的答案即可。" } else { "\n\nReply with your answer." })
+  }
+  (sb.to_string().trim(), labels)
+}
+
+pub fn utf8_char_step(s : String, at : Int) -> Int {
+  let b = s.code_unit_at(at)
+  let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+  if at + step <= s.length() { step } else { s.length() - at }
+}
+
+pub fn utf8_char_count(s : String) -> Int {
+  let mut i = 0
+  let mut n = 0
+  while i < s.length() {
+    i = i + utf8_char_step(s, i)
+    n = n + 1
+  }
+  n
+}
+
+pub fn group_cut_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 { return "" }
+  let mut i = 0
+  let mut n = 0
+  while i < s.length() && n < max_chars {
+    i = i + utf8_char_step(s, i)
+    n = n + 1
+  }
+  s.slice(0, i)
+}
+
+fn clean_upload_part(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let step = utf8_char_step(s, i)
+    if step == 1 {
+      let c = s.code_unit_at(i)
+      if c == 47 || c == 92 || c < 32 {
+        sb.write_byte(95 as Byte)
+      } else {
+        sb.write_byte(c as Byte)
+      }
+    } else {
+      sb.write_string(s.slice(i, i + step))
+    }
+    i = i + step
+  }
+  sb.to_string()
+}
+
+// Exact match for `safeUploadName` in `station/src/store/schema.ts:17-34`.
+pub fn group_safe_upload_name(file_id : String, name : String) -> String {
+  let raw_stem = clean_upload_part(file_id)
+  let stem = if raw_stem != "" { raw_stem } else { "file" }
+  let raw_name = clean_upload_part(name)
+  let safe_name = if raw_name != "" { raw_name } else { "attachment" }
+  let full = stem + "-" + safe_name
+  if full.length() <= 200 { return full }
+  let mut dot = -1
+  for i in 0..<safe_name.length() {
+    if safe_name.code_unit_at(i) == 46 { dot = i }
+  }
+  let ext = if dot > 0 && safe_name.length() - dot <= 24 { safe_name.slice(dot, safe_name.length()) } else { "" }
+  let hash_tag = crypto::sha256_hex(full.to_bytes()).slice(0, 12)
+  let prefix = group_cut_chars(stem, 48) + "-" + hash_tag
+  let room = 196 - (prefix.length() + ext.length())
+  let base_end = if dot > 0 { dot } else { safe_name.length() }
+  let mut i = 0
+  let mut cut_end = 0
+  while i < base_end {
+    let step = utf8_char_step(safe_name, i)
+    if i + step > room { break }
+    i = i + step
+    cut_end = i
+  }
+  if cut_end > 0 { prefix + "-" + safe_name.slice(0, cut_end) + ext } else { prefix + ext }
+}
+
+pub fn group_split_text(text : String, max_chars : Int) -> Array[String] {
+  if max_chars <= 0 || text == "" { return [text] }
+  let out : Array[String] = []
+  let mut start = 0
+  let total = text.length()
+  let half = max_chars / 2
+  while start < total {
+    let mut i = start
+    let mut chars = 0
+    let mut last_nl = -1
+    let mut last_sp = -1
+    while i < total && chars < max_chars {
+      let step = utf8_char_step(text, i)
+      if step == 1 && chars >= half {
+        let c = text.code_unit_at(i)
+        if c == 10 { last_nl = i + 1 }
+        else if c == 32 { last_sp = i + 1 }
+      }
+      i = i + step
+      chars = chars + 1
+    }
+    if i >= total {
+      out.push(text.slice(start, total))
+      break
+    }
+    let cut = if last_nl > start { last_nl } else if last_sp > start { last_sp } else { i }
+    out.push(text.slice(start, cut))
+    start = cut
+  }
+  out
+}
+
+// ── `<data>/group-threads.json` Persistence (exact match for `station/src/group/threads.ts`) ──
+
+pub struct GroupSpaceKept {
+  pub mut aseq : Int64
+  pub mut dseq : Int64
+  pub mut prev : String
+}
+
+pub struct GroupConnectKept {
+  pub spaces : Map[String, GroupSpaceKept]
+  pub last : Map[String, Int64]
+}
+
+pub struct GroupThreadsStore {
+  pub path : String
+  lock : Mutex[Int]
+  kept : Map[String, GroupConnectKept]
+}
+
+fn whole_i64(j : base_codec::Json, key : String) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(Num(d, _)) if d >= 0.0 => d.to_int64()
+    _ => 0L
+  }
+}
+
+fn parse_threads_map(path : String) -> Map[String, GroupConnectKept] {
+  let kept : Map[String, GroupConnectKept] = Map::new()
+  match read_file_bytes(path) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(Obj(entries)) => {
+        for kv in entries {
+          let cid = kv.0
+          let of = kv.1
+          let ver = whole_i64(of, "v")
+          if ver != 2L { continue }
+          let spaces : Map[String, GroupSpaceKept] = Map::new()
+          match base_codec::json_get(of, "spaces") {
+            Some(Obj(slist)) => {
+              for skv in slist {
+                spaces.set(skv.0, GroupSpaceKept::{
+                  aseq: whole_i64(skv.1, "aseq"),
+                  dseq: whole_i64(skv.1, "dseq"),
+                  prev: j_str(skv.1, "prev"),
+                })
+              }
+            }
+            _ => continue
+          }
+          let last : Map[String, Int64] = Map::new()
+          match base_codec::json_get(of, "last") {
+            Some(Obj(llist)) => {
+              for lkv in llist {
+                match lkv.1 { Num(d, _) if d >= 0.0 => last.set(lkv.0, d.to_int64()); _ => () }
+              }
+            }
+            _ => ()
+          }
+          kept.set(cid, GroupConnectKept::{ spaces: spaces, last: last })
+        }
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  kept
+}
+
+fn serialize_threads_map(kept : Map[String, GroupConnectKept]) -> String {
+  let top : Array[(String, base_codec::Json)] = []
+  for cid in kept.keys() {
+    let of = kept[cid]
+    let sp_arr : Array[(String, base_codec::Json)] = []
+    for sid in of.spaces.keys() {
+      let s = of.spaces[sid]
+      sp_arr.push((sid, base_codec::json_obj([
+        ("aseq", base_codec::json_int64(s.aseq)),
+        ("dseq", base_codec::json_int64(s.dseq)),
+        ("prev", base_codec::json_str(s.prev)),
+      ])))
+    }
+    let last_arr : Array[(String, base_codec::Json)] = []
+    for lk in of.last.keys() {
+      last_arr.push((lk, base_codec::json_int64(of.last[lk])))
+    }
+    top.push((cid, base_codec::json_obj([
+      ("v", base_codec::json_int(2)),
+      ("spaces", base_codec::json_obj(sp_arr)),
+      ("last", base_codec::json_obj(last_arr)),
+    ])))
+  }
+  base_codec::json_stringify(base_codec::json_obj(top))
+}
+
+pub fn GroupThreadsStore::load(path : String, lock : Option[Mutex[Int]] = None) -> GroupThreadsStore {
+  let lk = match lock { Some(m) => m; None => Mutex::new(0) }
+  let _ = lk.lock()
+  let kept = parse_threads_map(path)
+  lk.unlock()
+  GroupThreadsStore::{ path: path, lock: lk, kept: kept }
+}
+
+fn GroupThreadsStore::of(self : GroupThreadsStore, connect : String) -> GroupConnectKept {
+  match self.kept.get(connect) {
+    Some(v) => v
+    None => {
+      let v = GroupConnectKept::{ spaces: Map::new(), last: Map::new() }
+      self.kept.set(connect, v)
+      v
+    }
+  }
+}
+
+pub fn GroupThreadsStore::spaces_keys(self : GroupThreadsStore, connect : String) -> Array[String] {
+  match self.kept.get(connect) {
+    Some(v) => v.spaces.keys()
+    None => []
+  }
+}
+
+pub fn GroupThreadsStore::space(self : GroupThreadsStore, connect : String, space : String) -> Option[GroupSpaceKept] {
+  match self.kept.get(connect) {
+    Some(v) => v.spaces.get(space)
+    None => None
+  }
+}
+
+// Serialized per-connect read-modify-write so concurrent Group connects never overwrite each other's cursors (P1-2).
+fn GroupThreadsStore::commit_connect(self : GroupThreadsStore, connect : String) -> Unit {
+  let _ = self.lock.lock()
+  let disk = parse_threads_map(self.path)
+  match self.kept.get(connect) {
+    Some(entry) => disk.set(connect, entry)
+    None => { let _ = disk.remove(connect) }
+  }
+  let raw = serialize_threads_map(disk)
+  let _ = hc_path_write_atomic(self.path.as_cstr(), raw.as_cstr(), raw.length())
+  self.lock.unlock()
+}
+
+pub fn GroupThreadsStore::took(self : GroupThreadsStore, connect : String, space : String, aseq : Int64, stream : Option[String] = None) -> Unit {
+  let of = self.of(connect)
+  let s = match of.spaces.get(space) {
+    Some(v) => v
+    None => {
+      let v = GroupSpaceKept::{ aseq: 0L, dseq: 0L, prev: "" }
+      of.spaces.set(space, v)
+      v
+    }
+  }
+  let mut changed = false
+  if aseq > s.aseq { s.aseq = aseq; changed = true }
+  match stream {
+    Some(st) if of.last.get(st).unwrap_or(0L) < aseq => { of.last.set(st, aseq); changed = true }
+    _ => ()
+  }
+  if changed { self.commit_connect(connect) }
+}
+
+pub fn GroupThreadsStore::said(self : GroupThreadsStore, connect : String, space : String, dseq : Int64, prev : String) -> Unit {
+  let of = self.of(connect)
+  let s = match of.spaces.get(space) {
+    Some(v) => v
+    None => {
+      let v = GroupSpaceKept::{ aseq: 0L, dseq: 0L, prev: "" }
+      of.spaces.set(space, v)
+      v
+    }
+  }
+  if dseq < s.dseq || (dseq == s.dseq && (prev == "" || prev == s.prev)) { return }
+  if prev != "" || dseq > s.dseq { s.prev = prev }
+  s.dseq = dseq
+  self.commit_connect(connect)
+}
+
+pub fn GroupThreadsStore::forget(self : GroupThreadsStore, connect : String, space : String) -> Unit {
+  let of = match self.kept.get(connect) { Some(v) => v; None => return }
+  if of.spaces.get(space).is_none() { return }
+  let _ = of.spaces.remove(space)
+  let prefix = space + "/"
+  for k in of.last.keys() {
+    if k == space || k.starts_with(prefix) { let _ = of.last.remove(k) }
+  }
+  self.commit_connect(connect)
+}
+
+pub fn GroupThreadsStore::drop(self : GroupThreadsStore, connect : String) -> Unit {
+  let _ = self.kept.remove(connect)
+  self.commit_connect(connect)
+}
+
+pub fn drop_group_threads_for(bridge : GroupBridge, data : String, connect_id : String) -> Unit {
+  let store = GroupThreadsStore::load(data + "/group-threads.json", lock=Some(bridge.threads_lock))
+  store.drop(connect_id)
+}

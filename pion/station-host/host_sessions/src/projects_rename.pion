@@ -1,0 +1,577 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "sql_db"
+import "station_common"
+import "station_store"
+
+// Workspace-wide project rename & merge orchestration (POST /projects/rename, POST /projects/merge,
+// project_manage rename/merge, and incoming peer `thread.classify` with `rename`).
+
+struct PeerStationInfo {
+  id : String
+  name : String
+  online : Bool
+}
+
+struct RenameHttpErr {
+  status : Int
+  message : String
+}
+
+fn rename_err(status : Int, message : String) -> RenameHttpErr { RenameHttpErr::{status,message} }
+
+fn full_peer_stations(directory : base_codec::Json, self_id : String) -> Array[PeerStationInfo] {
+  let rig_ids : Array[String] = []
+  for key in ["rigs","rigsWaiting"] {
+    for r in values(prop(directory,key)) {
+      let id = field(r,"id")
+      if id != "" && !rig_ids.contains(id) { rig_ids.push(id) }
+    }
+  }
+  let out : Array[PeerStationInfo] = []
+  for s in values(prop(directory,"stations")) {
+    let id = field(s,"id")
+    if id == "" || id == self_id || id.starts_with("sandbox:") || rig_ids.contains(id) { continue }
+    let mode = field(s,"mode")
+    if mode == "tasks" || mode == "rig" { continue }
+    if !(prop(s,"rig") is Null) { continue }
+    let online = !(prop(s,"online") is Bool(false))
+    out.push(PeerStationInfo::{id,name:field(s,"name"),online})
+  }
+  out
+}
+
+fn is_rig_refusal_msg(msg : String) -> Bool {
+  let low = station_common::ascii_lower(msg)
+  low.contains("a rig does not answer") || low.contains("a rig does not serve")
+}
+
+fn is_unsupported_peer_msg(msg : String) -> Bool {
+  let low = station_common::ascii_lower(msg)
+  (low.contains("unknown") && low.contains("method")) || (low.contains("unsupported") && low.contains("method")) || low.contains("not supported")
+}
+
+fn peer_has_project(plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, project : String, offline_is_uncertain : Bool) -> (Bool,Option[String]) {
+  let p = match plane { Some(v) => v; None => return (false,None) }
+  let raw_dir = match p.list(Some(ws),"") {
+    Ok(s) => s
+    Err(e) => return (false,Some("peer roster lookup failed: " + e))
+  }
+  let directory = match base_codec::json_parse(raw_dir) { Ok(v) => v; Err(_) => return (false,None) }
+  let peers = full_peer_stations(directory,self_id)
+  let mut uncertain : Option[String] = None
+  let online : Array[PeerStationInfo] = []
+  for peer in peers {
+    if !peer.online {
+      if offline_is_uncertain && uncertain.is_none() { uncertain = Some("peer " + peer.id + " is offline") }
+    } else { online.push(peer) }
+  }
+  if online.length() == 0 { return (false,uncertain) }
+  let req = base_codec::json_obj([("method",base_codec::json_str("projects.names")),("check",base_codec::json_str(project))])
+  let q = host_mesh::ReplyQueue::new(0)
+  for i in 0..<online.length() {
+    let _ = p.ask_to(Some(ws),online[i].id,req,None,host_mesh::Reply::{queue:q,token:i.to_int64(),wake:0L})
+  }
+  let deadline = clock_monotonic_us() / 1000L + 8000L
+  let mut got = 0
+  while got < online.length() {
+    let left = deadline - clock_monotonic_us() / 1000L
+    if left <= 0L {
+      if uncertain.is_none() { uncertain = Some("peer project lookup timed out") }
+      break
+    }
+    match q.recv_timeout(left) {
+      Ok(Some(rep)) => {
+        got += 1
+        match rep.result {
+          Ok(ans) => {
+            let j = ans.json()
+            if prop(j,"exists") is Bool(true) { return (true,uncertain) }
+            if base_codec::json_get(j,"exists").is_none() {
+              for item in values(prop(j,"projects")) {
+                if field(item,"name") == project { return (true,uncertain) }
+              }
+            }
+          }
+          Err(msg) => {
+            if !is_rig_refusal_msg(msg) && !is_unsupported_peer_msg(msg) && uncertain.is_none() {
+              uncertain = Some("peer " + online[rep.token.to_int()].id + " lookup failed: " + msg)
+            }
+          }
+        }
+      }
+      _ => break
+    }
+  }
+  (false,uncertain)
+}
+
+fn is_known_project_in_ws(db : sql_db::Db, home_dir : String, home_ws : String, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, project : String, skip_private : Bool, strict_peer : Bool, offline_is_uncertain : Bool) -> Result[Bool,RenameHttpErr] {
+  if project == "" { return Ok(true) }
+  match local_project_exists(db,home_ws,ws,project) {
+    Ok(true) => return Ok(true)
+    _ => ()
+  }
+  if home_dir != "" {
+    let doc = projects_read_best(home_dir)
+    if doc.get(project).is_some() {
+      if !skip_private { return Ok(true) }
+      match projects_snap(projects_info_path(home_dir)) {
+        Ok(snap) if (snap.mode & 63) != 0 => return Ok(true)
+        _ => ()
+      }
+    }
+  }
+  let (exists,uncertain) = peer_has_project(plane,ws,self_id,project,offline_is_uncertain)
+  if exists { return Ok(true) }
+  if strict_peer {
+    match uncertain {
+      Some(u) => return Err(rename_err(503,"cannot verify whether project " + js_stringify(base_codec::json_str(project)) + " exists on peers (" + u + "); retry when peers are reachable"))
+      None => ()
+    }
+  }
+  Ok(false)
+}
+
+fn assert_known_project_in_ws(db : sql_db::Db, home_dir : String, home_ws : String, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, project : String, skip_private : Bool) -> Result[Unit,RenameHttpErr] {
+  if is_known_project_in_ws(db,home_dir,home_ws,plane,ws,self_id,project,skip_private,false,false)? { return Ok(()) }
+  Err(rename_err(404,"unknown project " + js_stringify(base_codec::json_str(project)) + ": agents cannot create new projects directly — use project_manage(action=\"propose\") to propose it, or pick an existing project"))
+}
+
+struct RenamePhase1 {
+  done : Option[base_codec::Json]
+  is_continuation : Bool
+  event_seq : Int64
+  origin_seq : Int64
+  op_id : String
+  renamed_at : Int64
+  wall_at : Int64
+  local_updated : Int
+  pending_peers : Array[String]
+  pending_roster : Bool
+  info_error : Option[String]
+  roster_error : Option[String]
+  all_other_stations : Array[PeerStationInfo]
+}
+
+fn rename_phase1_locked(db : sql_db::Db, events : MemberEvents, home_dir : String, home_ws : Option[String], plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, action : String, from : String, to : String, check_known : Bool, skip_private : Bool, op_key : Option[String], now : Int64) -> Result[RenamePhase1,RenameHttpErr] {
+  let home_str = home_ws.unwrap_or("")
+  let existing_by_op = match op_key {
+    Some(k) => match find_rename_by_op_key(db,ws,k) { Ok(v) => v; Err(e) => return Err(rename_err(500,e.message)) }
+    None => None
+  }
+  match existing_by_op {
+    Some(ex) => {
+      if ex.action != action || ex.from != from || ex.to != to {
+        return Err(rename_err(409,"idempotency key already used for a different project rename/merge"))
+      }
+      if ex.pending_peers.length() == 0 && !ex.pending_roster && ex.pending_info_state == 0 {
+        let done_json = base_codec::json_obj([
+          ("action",base_codec::json_str(action)),("from",base_codec::json_str(ex.from)),("to",base_codec::json_str(ex.to)),
+          ("local",base_codec::json_obj([("updated",base_codec::json_int(0)),("skippedLocked",base_codec::json_int(0))])),
+          ("peers",base_codec::json_arr([])),
+        ])
+        return Ok(RenamePhase1::{done:Some(done_json),is_continuation:true,event_seq:ex.seq,origin_seq:ex.origin_seq,op_id:"",renamed_at:ex.renamed_at,wall_at:ex.wall_at,local_updated:0,pending_peers:[],pending_roster:false,info_error:None,roster_error:None,all_other_stations:[]})
+      }
+    }
+    None => ()
+  }
+  let unfinished = match existing_by_op {
+    Some(ex) => Some(ex)
+    None => match find_unfinished_rename(db,ws,action,from,to) { Ok(v) => v; Err(e) => return Err(rename_err(500,e.message)) }
+  }
+  let is_continuation = unfinished.is_some()
+  if !is_continuation {
+    match has_unfinished_rename_from(db,ws,from,to) {
+      Ok(true) => return Err(rename_err(409,"previous rename/merge from " + js_stringify(base_codec::json_str(from)) + " still has pending work; retry it to completion before renaming " + js_stringify(base_codec::json_str(from)) + " again"))
+      Ok(false) => ()
+      Err(e) => return Err(rename_err(500,e.message))
+    }
+  }
+  if !is_continuation && check_known {
+    assert_known_project_in_ws(db,home_dir,home_str,plane,ws,self_id,from,skip_private)?
+    if action == "merge" && to != "" {
+      assert_known_project_in_ws(db,home_dir,home_str,plane,ws,self_id,to,skip_private)?
+    }
+    if action == "rename" {
+      match has_pending_project_target(db,ws,to) {
+        Ok(true) => return Err(rename_err(409,"project " + js_stringify(base_codec::json_str(to)) + " is already targeted by an unfinished rename/merge"))
+        Ok(false) => ()
+        Err(e) => return Err(rename_err(500,e.message))
+      }
+      if is_known_project_in_ws(db,home_dir,home_str,plane,ws,self_id,to,skip_private,true,true)? {
+        return Err(rename_err(409,"project " + js_stringify(base_codec::json_str(to)) + " already exists; use merge instead"))
+      }
+    }
+  }
+  let mut roster_error : Option[String] = None
+  let mut all_other_stations : Array[PeerStationInfo] = []
+  match plane {
+    Some(p) => match p.list(Some(ws),"") {
+      Ok(raw_dir) => match base_codec::json_parse(raw_dir) {
+        Ok(dir) => all_other_stations = full_peer_stations(dir,self_id)
+        Err(e) => roster_error = Some(e)
+      }
+      Err(e) => roster_error = Some(e)
+    }
+    None => ()
+  }
+  let mut event_seq = 0L
+  let mut origin_seq = 0L
+  let mut op_id = ""
+  let mut renamed_at = now
+  let mut wall_at = now
+  let mut local_updated = 0
+  let mut pending_peers : Array[String] = []
+  let mut pending_roster = false
+  let mut info_error : Option[String] = None
+  match unfinished {
+    Some(u) => {
+      match (op_key,existing_by_op) {
+        (Some(k),None) => { let _ = db.run("INSERT OR IGNORE INTO project_rename_op_keys (workspace, op_key, event_seq) VALUES (?1, ?2, ?3)",[base_codec::json_str(ws),base_codec::json_str(k),sql_db::int64_to_json(u.seq)]) }
+        _ => ()
+      }
+      event_seq = u.seq
+      origin_seq = u.origin_seq
+      op_id = u.op_id.unwrap_or(proposal_uuid())
+      renamed_at = u.renamed_at
+      wall_at = u.wall_at
+      pending_peers = u.pending_peers
+      pending_roster = u.pending_roster
+    }
+    None => {
+      op_id = proposal_uuid()
+      wall_at = now
+      let last_at = match max_project_rename_at(db,ws) { Ok(m) => m; Err(e) => return Err(rename_err(500,e.message)) }
+      renamed_at = if wall_at > last_at { wall_at } else { last_at + 1L }
+      pending_roster = plane.is_some() && roster_error.is_some()
+      if !pending_roster { for st in all_other_stations { pending_peers.push(st.id) } }
+      let committed = match commit_local_project_rename_atomic(db,ws,home_ws,action,from,to,to,None,renamed_at,wall_at,None,op_key,Some(op_id),pending_peers,pending_roster,true) {
+        Ok(c) => c
+        Err(e) => return Err(rename_err(500,e.message))
+      }
+      notify_rename_commit(events,committed)
+      event_seq = committed.seq
+      origin_seq = committed.origin_seq
+      local_updated = committed.updated
+      if home_dir != "" {
+        let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+        match rename_project_info(home_dir,from,to,renamed_at.to_double(),local_updated > 0,Some(op_id),keep) {
+          Ok((_,changed,already)) => {
+            if changed { tell_projects(events,ws) }
+            let next_state = if already || changed || local_updated > 0 || (pending_peers.length() == 0 && !pending_roster) { 0 } else { 2 }
+            let _ = mark_rename_info_state(db,event_seq,next_state)
+            let keep2 = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+            let _ = prune_applied_op_ids(home_dir,[op_id],keep2)
+          }
+          Err(e) => info_error = Some(e)
+        }
+      } else {
+        let _ = mark_rename_info_state(db,event_seq,0)
+      }
+    }
+  }
+  Ok(RenamePhase1::{done:None,is_continuation,event_seq,origin_seq,op_id,renamed_at,wall_at,local_updated,pending_peers,pending_roster,info_error,roster_error,all_other_stations})
+}
+
+fn rename_or_merge_project(db : sql_db::Db, events : MemberEvents, rename_locks : KeyedLocks, home_dir : String, home_ws : Option[String], plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, action : String, from_raw : String, to_raw : String, check_known : Bool, skip_private : Bool, op_key : Option[String], now : Int64) -> Result[base_codec::Json,RenameHttpErr] {
+  let from = match station_store::normalize_project(from_raw) { Ok(v) => v; Err(e) => return Err(rename_err(400,e)) }
+  let to = match station_store::normalize_project(to_raw) { Ok(v) => v; Err(e) => return Err(rename_err(400,e)) }
+  if from == "" { return Err(rename_err(400,"from is required")) }
+  if to == "" && action == "rename" { return Err(rename_err(400,"to is required for rename")) }
+  if from == to { return Err(rename_err(400,"from and to must differ")) }
+  // Phase 1 under workspace mutex (prevents concurrent X->Z and Y->Z racing preflight/watermarks),
+  // released BEFORE Phase 2 peer RPC fan-out to avoid AB-BA deadlocks across stations.
+  rename_locks.acquire(ws)
+  let p1_res = rename_phase1_locked(db,events,home_dir,home_ws,plane,ws,self_id,action,from,to,check_known,skip_private,op_key,now)
+  rename_locks.release(ws)
+  let p1 = p1_res?
+  match p1.done { Some(v) => return Ok(v); None => () }
+  let is_continuation = p1.is_continuation
+  let event_seq = p1.event_seq
+  let origin_seq = p1.origin_seq
+  let op_id = p1.op_id
+  let renamed_at = p1.renamed_at
+  let wall_at = p1.wall_at
+  let local_updated = p1.local_updated
+  let pending_peers = p1.pending_peers
+  let pending_roster = p1.pending_roster
+  let mut info_error = p1.info_error
+  let mut roster_error = p1.roster_error
+  let all_other_stations = p1.all_other_stations
+  let peers_out : Array[base_codec::Json] = []
+  let resolved_peers : Array[String] = []
+  let mut remote_updated_total = 0
+  match plane {
+    None => {
+      if is_continuation && (pending_peers.length() > 0 || pending_roster) {
+        roster_error = Some("peer transport unavailable")
+      }
+    }
+    Some(p) if roster_error.is_none() => {
+      let targets : Array[PeerStationInfo] = []
+      if pending_roster {
+        let ids : Array[String] = []
+        for s in all_other_stations { ids.push(s.id) }
+        if claim_rename_roster_result(db,event_seq,ids).unwrap_or(false) {
+          for s in all_other_stations { targets.push(s) }
+        } else {
+          match get_project_rename_event(db,event_seq) {
+            Ok(Some(latest)) => {
+              for id in latest.pending_peers {
+                let mut found : Option[PeerStationInfo] = None
+                for s in all_other_stations { if s.id == id { found = Some(s) } }
+                targets.push(found.unwrap_or(PeerStationInfo::{id,name:"",online:false}))
+              }
+            }
+            _ => ()
+          }
+        }
+      } else {
+        for id in pending_peers {
+          let mut found : Option[PeerStationInfo] = None
+          for s in all_other_stations { if s.id == id { found = Some(s) } }
+          targets.push(found.unwrap_or(PeerStationInfo::{id,name:"",online:false}))
+        }
+      }
+      let online_targets : Array[PeerStationInfo] = []
+      for t in targets {
+        if !t.online {
+          let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(t.id)),("status",base_codec::json_str("offline"))]
+          if t.name != "" { fs.push(("name",base_codec::json_str(t.name))) }
+          peers_out.push(base_codec::json_obj(fs))
+          if action == "merge" { resolved_peers.push(t.id) }
+        } else { online_targets.push(t) }
+      }
+      if online_targets.length() > 0 {
+        let req = base_codec::json_obj([
+          ("method",base_codec::json_str("thread.classify")),
+          ("rename",base_codec::json_obj([
+            ("from",base_codec::json_str(from)),("to",base_codec::json_str(to)),("action",base_codec::json_str(action)),
+            ("opId",base_codec::json_str(op_id)),("renamedAt",sql_db::int64_to_json(renamed_at)),
+            ("wallAt",sql_db::int64_to_json(wall_at)),("originSeq",sql_db::int64_to_json(origin_seq)),
+          ])),
+        ])
+        let q = host_mesh::ReplyQueue::new(0)
+        for i in 0..<online_targets.length() {
+          let _ = p.ask_to(Some(ws),online_targets[i].id,req,None,host_mesh::Reply::{queue:q,token:i.to_int64(),wake:0L})
+        }
+        let deadline = clock_monotonic_us() / 1000L + 30000L
+        let done_flags : Array[Bool] = []
+        for _ in 0..<online_targets.length() { done_flags.push(false) }
+        let mut got = 0
+        while got < online_targets.length() {
+          let left = deadline - clock_monotonic_us() / 1000L
+          if left <= 0L { break }
+          match q.recv_timeout(left) {
+            Ok(Some(rep)) => {
+              let idx = rep.token.to_int()
+              if idx < 0 || idx >= online_targets.length() || done_flags[idx] { continue }
+              done_flags[idx] = true
+              got += 1
+              let peer = online_targets[idx]
+              let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(peer.id))]
+              if peer.name != "" { fs.push(("name",base_codec::json_str(peer.name))) }
+              match rep.result {
+                Ok(ans) => {
+                  let j = ans.json()
+                  let u = match prop(j,"updated") { Num(v,_) => v.to_int(); _ => 0 }
+                  let sk = match prop(j,"skippedLocked") { Num(v,_) => v.to_int(); _ => 0 }
+                  remote_updated_total += u
+                  fs.push(("status",base_codec::json_str("ok")))
+                  fs.push(("updated",base_codec::json_int(u)))
+                  fs.push(("skippedLocked",base_codec::json_int(sk)))
+                  resolved_peers.push(peer.id)
+                }
+                Err(msg) => {
+                  let low = station_common::ascii_lower(msg)
+                  if is_rig_refusal_msg(msg) {
+                    fs.push(("status",base_codec::json_str("rig")))
+                    resolved_peers.push(peer.id)
+                  } else if is_unsupported_peer_msg(msg) {
+                    fs.push(("status",base_codec::json_str("unsupported")))
+                    resolved_peers.push(peer.id)
+                  } else if low.contains("offline") || low.contains("not connected") || low.contains("unreachable") || low.contains("peergone") {
+                    fs.push(("status",base_codec::json_str("offline")))
+                    fs.push(("error",base_codec::json_str(msg)))
+                    if action == "merge" { resolved_peers.push(peer.id) }
+                  } else {
+                    fs.push(("status",base_codec::json_str("error")))
+                    fs.push(("error",base_codec::json_str(msg)))
+                  }
+                }
+              }
+              peers_out.push(base_codec::json_obj(fs))
+            }
+            _ => break
+          }
+        }
+        for i in 0..<online_targets.length() {
+          if !done_flags[i] {
+            let peer = online_targets[i]
+            let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(peer.id)),("status",base_codec::json_str("error")),("error",base_codec::json_str("peer " + peer.id + " timed out"))]
+            if peer.name != "" { fs.push(("name",base_codec::json_str(peer.name))) }
+            peers_out.push(base_codec::json_obj(fs))
+          }
+        }
+      }
+      let _ = mark_rename_peers_resolved(db,event_seq,resolved_peers,remote_updated_total > 0)
+    }
+    _ => ()
+  }
+  let total_updated = local_updated + remote_updated_total
+  if home_dir != "" {
+    match get_project_rename_event(db,event_seq) {
+      Ok(Some(latest)) => {
+        if latest.pending_info_state == 1 && is_continuation {
+          let evs = list_rename_events_with_op(db,ws).unwrap_or([])
+          let eff_to = forward_resolve_target(evs,to,renamed_at,origin_seq,Some(op_id),wall_at).0
+          let had_any = total_updated > 0 || latest.local_updated > 0 || latest.remote_updated
+          let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+          match rename_project_info(home_dir,from,eff_to,renamed_at.to_double(),had_any,Some(op_id),keep) {
+            Ok((_,changed,already)) => {
+              if changed { tell_projects(events,ws) }
+              let ns = if already || changed || had_any || (latest.pending_peers.length() == 0 && !latest.pending_roster) { 0 } else { 2 }
+              let _ = mark_rename_info_state(db,event_seq,ns)
+              let keep2 = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+              let _ = prune_applied_op_ids(home_dir,[op_id],keep2)
+            }
+            Err(e) => info_error = Some(e)
+          }
+        } else if latest.pending_info_state == 3 {
+          let evs = list_rename_events_with_op(db,ws).unwrap_or([])
+          let eff_to = forward_resolve_target(evs,to,renamed_at,origin_seq,Some(op_id),wall_at).0
+          if eff_to != "" {
+            let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+            match ensure_project_registered(home_dir,eff_to,renamed_at.to_double(),keep) {
+              Ok((_,true)) => tell_projects(events,ws)
+              Ok(_) => ()
+              Err(e) => info_error = Some(e)
+            }
+          }
+          if info_error.is_none() { let _ = mark_rename_info_state(db,event_seq,0) }
+        } else if latest.pending_info_state == 2 && latest.pending_peers.length() == 0 && !latest.pending_roster {
+          let _ = mark_rename_info_state(db,event_seq,0)
+        }
+      }
+      _ => ()
+    }
+  }
+  let res_fs : Array[(String,base_codec::Json)] = [
+    ("action",base_codec::json_str(action)),
+    ("from",base_codec::json_str(from)),
+    ("to",base_codec::json_str(to)),
+    ("local",base_codec::json_obj([("updated",base_codec::json_int(local_updated)),("skippedLocked",base_codec::json_int(0))])),
+  ]
+  match info_error { Some(e) => res_fs.push(("infoError",base_codec::json_str(e))); None => () }
+  match roster_error { Some(e) => res_fs.push(("rosterError",base_codec::json_str(e))); None => () }
+  res_fs.push(("peers",base_codec::json_arr(peers_out)))
+  Ok(base_codec::json_obj(res_fs))
+}
+
+// Incoming peer `thread.classify` with `rename: { from, to, action, opId, renamedAt, wallAt, originSeq }`.
+fn classify_peer_rename(db : sql_db::Db, events : MemberEvents, rename_locks : KeyedLocks, home_ws : Option[String], ws : String, rename_obj : base_codec::Json, now : Int64) -> Result[base_codec::Json,sql_db::SqlError] {
+  let from_raw = match prop(rename_obj,"from") { Str(s) => s; _ => return Err(reject("rename.from and rename.to must be strings")) }
+  let to_raw = match prop(rename_obj,"to") { Str(s) => s; _ => return Err(reject("rename.from and rename.to must be strings")) }
+  let from = match station_store::normalize_project(from_raw) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+  let to = match station_store::normalize_project(to_raw) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+  let action = if field(rename_obj,"action") == "merge" { "merge" } else { "rename" }
+  let op_id = optional(field(rename_obj,"opId").trim())
+  let incoming_at = match prop(rename_obj,"renamedAt") { Num(v,_) => v.to_int64(); _ => now }
+  let incoming_wall = match prop(rename_obj,"wallAt") { Num(v,_) => v.to_int64(); _ => incoming_at }
+  let incoming_origin = match prop(rename_obj,"originSeq") { Num(v,_) => v.to_int64(); _ => 0L }
+  rename_locks.acquire(ws)
+  let committed_res = match list_rename_events_with_op(db,ws) {
+    Err(e) => Err(e)
+    Ok(evs) => {
+      let (eff_to,advanced,r_at,r_wall,r_origin,r_seq) = forward_resolve_target(evs,to,incoming_at,incoming_origin,op_id,incoming_wall)
+      let eff_wm = if advanced {
+        Some(PWatermark::{at:r_at.to_double(),wall_at:Some(r_wall.to_double()),origin_seq:r_origin.to_double(),seq:r_seq.to_double()})
+      } else { None }
+      commit_local_project_rename_atomic(db,ws,home_ws,action,from,to,eff_to,eff_wm,incoming_at,incoming_wall,Some(incoming_origin),None,op_id,[],false,false)
+    }
+  }
+  rename_locks.release(ws)
+  let committed = committed_res?
+  notify_rename_commit(events,committed)
+  Ok(base_codec::json_obj([("updated",base_codec::json_int(committed.updated)),("skippedLocked",base_codec::json_int(committed.skipped_locked))]))
+}
+
+struct MemberProjectRename {
+  data : String
+  home_dir : String
+  home_ws : Option[String]
+  self_id : String
+  events : MemberEvents
+  plane : Option[host_mesh::PlaneInbox]
+  rename_locks : KeyedLocks
+  ask : host_mesh::MemberAsk
+  action : String
+}
+
+fn MemberProjectRename::run(self : MemberProjectRename, w : World) -> Unit {
+  if is_rig_station(w,self.data) {
+    self.ask.answer(403,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str("a rig does not manage workspace projects"))])))
+    return
+  }
+  let ws = if self.ask.viewer.workspace != "" { self.ask.viewer.workspace } else { self.home_ws.unwrap_or("") }
+  if ws == "" {
+    self.ask.answer(400,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str("workspace is required"))])))
+    return
+  }
+  let b = match projects_body(self.ask.body) {
+    Ok(v) => v
+    Err(r) => { self.ask.answer(r.status,"application/json",r.body); return }
+  }
+  let from_raw = match prop(b,"from") { Str(s) => s; _ => { self.ask.answer(400,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str("from and to must be strings"))]))); return } }
+  let to_raw = match prop(b,"to") { Str(s) => s; _ => { self.ask.answer(400,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str("from and to must be strings"))]))); return } }
+  let mut raw_key = ""
+  match base_codec::json_parse(self.ask.headers) {
+    Ok(Obj(fs)) => {
+      for h in fs {
+        if station_common::ascii_lower(h.0) == "idempotency-key" {
+          match h.1 { Str(s) => raw_key = s.trim(); _ => () }
+        }
+      }
+    }
+    _ => ()
+  }
+  let op_key : Option[String] = if raw_key != "" {
+    let who = if self.ask.viewer.sub != "" { self.ask.viewer.sub } else { self.ask.viewer.email }
+    Some(who + "\u{0}" + self.action + "\u{0}" + raw_key)
+  } else { None }
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => { self.ask.answer(500,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str(e.message))]))); return }
+  }
+  let res = rename_or_merge_project(db,self.events,self.rename_locks,self.home_dir,self.home_ws,self.plane,ws,self.self_id,self.action,from_raw,to_raw,true,false,op_key,clock_now_ms(w))
+  db.close()
+  match res {
+    Ok(v) => self.ask.answer(200,"application/json",js_stringify(v))
+    Err(e) => self.ask.answer(e.status,"application/json",js_stringify(base_codec::json_obj([("error",base_codec::json_str(e.message))])))
+  }
+}
+
+// Inbound peer `thread.classify` with `rename`: runs on `WaitPool` with its own SQLite connection
+// so waiting on the per-workspace `rename_locks` mutex never stalls the sessions actor.
+struct PeerProjectRename {
+  ask : host_mesh::PeerRequest
+  data : String
+  home_ws : Option[String]
+  ws : String
+  events : MemberEvents
+  rename_locks : KeyedLocks
+  rename_obj : base_codec::Json
+}
+
+fn PeerProjectRename::run(self : PeerProjectRename, w : World) -> Unit {
+  if self.ask.is_cancelled() { return }
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => { self.ask.answer(Err(e.message)); return }
+  }
+  let res = classify_peer_rename(db,self.events,self.rename_locks,self.home_ws,self.ws,self.rename_obj,clock_now_ms(w))
+  db.close()
+  reply_peer(self.ask,match res { Ok(v) => Ok(v); Err(e) => Err(e.message) })
+}

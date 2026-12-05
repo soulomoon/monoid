@@ -12,7 +12,9 @@ import { type Clock, Duration, Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
 import { killGroups } from "./kill-groups.ts";
 import { Jobs, type Machine } from "../src/jobs/jobs.ts";
-import { GIVE_UP_MS, IDLE_MS, type PeerCall, Refused, Remote, answerPeer, filePath, hash, readJson, written } from "../src/jobs/remote.ts";
+import { GIVE_UP_MS, IDLE_MS, type PeerCall, REMOTE_DISK_LOW_REFUSAL, Refused, Remote, answerPeer, filePath, hash, readJson, written } from "../src/jobs/remote.ts";
+import type { DiskTier } from "../src/ops/disk.ts";
+import { oneBytes } from "../src/mesh/files.ts";
 import { writeJson } from "./remote-records.ts";
 import { type Load, OLDER } from "../src/jobs/load.ts";
 import { type Json, Store } from "../src/store/store.ts";
@@ -75,13 +77,13 @@ async function rounds(_what: string, clock: ReturnType<typeof testClock>, by: Du
 
 type Station = { dir: string; store: Store; jobs: Jobs; remote: Remote; told: [string, string][] };
 
-function station(options: { clock?: Clock.Clock; jobsClock?: Clock.Clock; machine?: Machine; meshWaitMs?: number; dir?: string; store?: Store; jobs?: Jobs; notify?: (s: string, t: string) => void; removeMirror?: (path: string) => Promise<void>; removeTask?: (path: string) => Promise<void>; version?: string } = {}): Station {
+function station(options: { clock?: Clock.Clock; jobsClock?: Clock.Clock; machine?: Machine; meshWaitMs?: number; dir?: string; store?: Store; jobs?: Jobs; notify?: (s: string, t: string) => void; removeMirror?: (path: string) => Promise<void>; removeTask?: (path: string) => Promise<void>; version?: string; diskTier?: () => Promise<DiskTier> } = {}): Station {
   const dir = options.dir ?? tempdir();
   const store = options.store ?? Store.open(":memory:");
   const told: [string, string][] = [];
   const jobs = options.jobs ?? new Jobs({ store, data: dir, notify: () => {}, link: () => null, clock: options.jobsClock, machine: options.machine });
   const remote = new Remote({
-    data: dir, store, jobs, clock: options.clock, meshWaitMs: options.meshWaitMs, removeMirror: options.removeMirror, removeTask: options.removeTask, version: options.version ?? "0.1.1",
+    data: dir, store, jobs, clock: options.clock, meshWaitMs: options.meshWaitMs, removeMirror: options.removeMirror, removeTask: options.removeTask, version: options.version ?? "0.1.1", diskTier: options.diskTier,
     notify: options.notify ?? ((session, text) => void told.push([session, text])),
   });
   cleanup.push(async () => {
@@ -382,7 +384,11 @@ describe("remote", { concurrency: true }, () => {
       await assert.rejects(filePath(dir, path, true), Error, path);
     }
     symlinkSync("/tmp", join(dir, "link"));
-    await assert.rejects(filePath(dir, "link/file", true));
+    // Still refused, saying which part of the path is the link.
+    await assert.rejects(filePath(dir, "link/file", true), (e: Error) => e.message === "file path contains a symbolic link: link. Transfers never follow links: name the file by a path without one");
+    mkdirSync(join(dir, "real"));
+    symlinkSync(join(dir, "real"), join(dir, "real", "loop"));
+    await assert.rejects(filePath(dir, "real/loop/x", false), (e: Error) => e.message.startsWith(`file path contains a symbolic link: ${join("real", "loop")}.`));
     await assert.rejects(filePath(join(dir, "link"), "file", true));
     assert.ok((await filePath(dir, "nested/file", true)).startsWith(dir));
     assert.equal(await filePath(dir, "a/./b", false), join(dir, "a", "b"), "a . inside is no component, as Path::components has it");
@@ -871,11 +877,12 @@ describe("remote", { concurrency: true }, () => {
     writeFileSync(join(nonMirror, "keep"), "work\n");
     const listed = await use("station_task", { station: "B", action: "mirrors" });
     assert.deepEqual(listed.mirrors.map((m: Json) => [m.name, m.busy]).sort(), [["busy", true], ["idle", false]]);
-    await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "busy" }), /in use/);
+    // Refused, saying which task holds it.
+    await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "busy" }), (e: Error) => e.message === "mirror is in use by a task or sync: task two is running in busy on this station; wait for it or stop it");
     assert.ok(existsSync(busyPath), "a running task's directory remains");
     const sync = join(room, "sync", "idle");
     mkdirSync(sync, { recursive: true });
-    await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "idle" }), /in use/);
+    await assert.rejects(use("station_task", { station: "B", action: "clean", mirror: "idle" }), (e: Error) => e.message.startsWith("mirror is in use by a task or sync: "));
     const old = new Date(Date.now() - 2 * 3600 * 1000);
     utimesSync(sync, old, old);
     const syncing = await use("station_task", { station: "B", action: "mirrors" });
@@ -1018,7 +1025,11 @@ describe("remote", { concurrency: true }, () => {
     assert.deepEqual(down, { downloaded: join(home, "out.txt"), bytes: input.length });
     assert.equal(readFileSync(join(home, "out.txt"), "utf8"), input.toUpperCase());
     await assert.rejects(use("station_file", { station: "B", key: "k1", direction: "download", path: "out.txt", local: "out.txt" }), /already exists/);
-    await assert.rejects(use("station_file", { station: "B", key: "k1", direction: "download", path: "out.txt", local: "/elsewhere/out.txt" }), /inside this session workspace/);
+    // Refusals say what to do next: the workspace the local file must be in, a key to prepare first.
+    await assert.rejects(use("station_file", { station: "B", key: "k1", direction: "download", path: "out.txt", local: "/elsewhere/out.txt" }), (e: Error) => e.message === `local file must be inside this session workspace (${home}): name the file by a path in it, or relative to it`);
+    await assert.rejects(use("station_file", { station: "B", key: "unprepared", direction: "download", path: "out.txt", local: "other.txt" }), (e: Error) => e.message === 'unknown task "unprepared" on B: check that station, key, and session match the task whose output you want (station_task action="list" shows this session\'s tasks on that station)');
+    writeFileSync(join(home, "upload.txt"), "in\n");
+    await assert.rejects(use("station_file", { station: "B", key: "unprepared", direction: "upload", path: "in.txt", local: "upload.txt" }), (e: Error) => e.message === 'unknown task "unprepared" on B: call station_task action="prepare" with this key first (not in parallel with station_file) and wait for prepared: true');
     // The chat closed: the target's directory for it goes.
     const room = b.remote.room("ws", "A", "s1");
     assert.ok(existsSync(room));
@@ -1204,7 +1215,7 @@ describe("remote", { concurrency: true }, () => {
     await turn();
     assert.equal(asked.filter((r) => r.method === "task.get").length, asked.slice(0, before).filter((r) => r.method === "task.get").length, "not followed");
     await assert.rejects(use("station_task", { station: "B", key: "", action: "get" }), /station and key are required/);
-    await assert.rejects(use("station_task", { station: "B", key: "k", action: "run" }), /unknown task action/);
+    await assert.rejects(use("station_task", { station: "B", key: "k", action: "launch" }), /unknown task action/);
   });
 
   test("a station is named by its id or by the name station_list shows it by", async () => {
@@ -1385,5 +1396,65 @@ describe("remote", { concurrency: true }, () => {
     for (const path of [unknown, unstarted]) await written(path);
     for (const path of [unknown, unstarted]) assert.deepEqual([readJson(path).delivered, readJson(path).lost], [true, true]);
     assert.equal(readJson(running).delivered, false, "a running one is followed on");
+  });
+
+  test("low disk refuses task.prepare/start, mirror sync, and file.put with zero landed bytes while keeping describe and cleanup open", async () => {
+    const clock = testClock();
+    let tier: DiskTier = "ok";
+    const target = station({ clock, diskTier: async () => tier });
+    // Healthy describe omits diskLow
+    const okDesc = await target.remote.handle("ws", "peer-a", { method: "describe" });
+    assert.equal(okDesc.diskLow, undefined);
+
+    // Transition to low disk via setDiskTier
+    tier = "low";
+    target.remote.setDiskTier("low");
+    assert.equal(target.remote.diskLowPaused(), true);
+
+    const lowDesc = await target.remote.handle("ws", "peer-a", { method: "describe" });
+    assert.equal(lowDesc.diskLow, true);
+
+    const writeReqs: Json[] = [
+      { method: "task.prepare", session: "s1", key: "k1", spec: { command: "echo hi" } },
+      { method: "task.start", session: "s1", key: "k1" },
+      { method: "sync.begin", session: "s1", key: "k1" },
+      withBytes({ method: "sync.put", session: "s1", key: "k1", blobs: [] }, oneBytes(Buffer.from("packed-bytes"))),
+      { method: "sync.commit", session: "s1", key: "k1", final: true },
+      withBytes({ method: "file.put", session: "s1", key: "k1", path: "in.txt", size: 5 }, oneBytes(Buffer.from("hello"))),
+    ];
+    for (const req of writeReqs) {
+      await assert.rejects(
+        target.remote.handle("ws", "peer-a", req),
+        (e: unknown) => e instanceof Refused && e.message === REMOTE_DISK_LOW_REFUSAL,
+        `${req.method} must be refused with REMOTE_DISK_LOW_REFUSAL`,
+      );
+    }
+
+    // Verify ZERO files landed in <data>/remote/landing/<pid> or <data>/remote/incoming
+    const landingPid = join(target.remote.root, "landing", String(process.pid));
+    assert.equal(existsSync(landingPid) ? readdirSync(landingPid).length : 0, 0, "no sync.put bytes landed on disk");
+    assert.equal(readdirSync(join(target.remote.root, "incoming")).length, 0, "no task.prepare records created");
+
+    // Read/list remains open while low disk
+    const listed = await target.remote.handle("ws", "peer-a", { method: "task.list", session: "s1" });
+    assert.deepEqual(listed.tasks, []);
+
+    // Hysteresis: soft stays refused
+    tier = "soft";
+    target.remote.setDiskTier("soft");
+    assert.equal(target.remote.diskLowPaused(), true);
+    await assert.rejects(
+      target.remote.handle("ws", "peer-a", { method: "task.prepare", session: "s1", key: "k1", spec: { command: "echo hi" } }),
+      (e: unknown) => e instanceof Refused && e.message === REMOTE_DISK_LOW_REFUSAL,
+    );
+
+    // Recovery to ok clears refusal
+    tier = "ok";
+    target.remote.setDiskTier("ok");
+    assert.equal(target.remote.diskLowPaused(), false);
+    const recDesc = await target.remote.handle("ws", "peer-a", { method: "describe" });
+    assert.equal(recDesc.diskLow, undefined);
+    const prep = await target.remote.handle("ws", "peer-a", { method: "task.prepare", session: "s1", key: "k1", spec: { command: "echo hi" } });
+    assert.equal(prep.prepared, true);
   });
 });

@@ -8,6 +8,15 @@ import type { Stream } from "./endpoint.ts";
 export const MAX_HEAD = 16 * 1024;
 // Files sent to a session go through here: in parts of 16 MB at most, or whole up to 50 MB (clients before parts).
 export const MAX_BODY = 64 * 1024 * 1024;
+/// Thrown by `Reader.rest(maxBytes)` as soon as streamed body bytes exceed `maxBytes`.
+export class BodyTooLargeError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super("request body too large");
+    this.name = "BodyTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
 /// Headers of one hop, not of what is relayed.
 export const HOP = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer", "host", "content-length"];
 
@@ -56,15 +65,16 @@ export class Reader {
     return JSON.parse(line.toString());
   }
 
-  async rest(): Promise<Buffer> {
+  async rest(maxBytes = MAX_BODY): Promise<Buffer> {
+    if (this.carry.length > maxBytes) throw new BodyTooLargeError(maxBytes);
     const parts = [this.carry];
     let size = this.carry.length;
     for (let more = await this.stream.read(); more; more = await this.stream.read()) {
-      parts.push(more);
       size += more.length;
-      if (size > MAX_BODY) throw new Error("request body too large");
+      if (size > maxBytes) throw new BodyTooLargeError(maxBytes);
+      parts.push(more);
     }
-    return Buffer.concat(parts);
+    return Buffer.concat(parts, size);
   }
 
   /// The rest as it comes, however long (a request passed on as it is: a module's).

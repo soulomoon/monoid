@@ -1,0 +1,158 @@
+// usage_files indexed by (session, path) without scanning the full table at startup or during handover chatPage reads.
+// Mirrors `station/src/store/usage-files-session.ts` and `jobs_store.pion` (`install_job_ended_time` / `backfill_job_ended_time_step`).
+
+fn usage_files_session_installed(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  let has_tbl = db.has_schema("table", "usage_files_session_meta")?
+  if !has_tbl {
+    return Ok(false)
+  }
+  match db.first("SELECT version, complete FROM usage_files_session_meta WHERE id = 1", []) {
+    Ok(Some(r)) => {
+      let ver = row_i64(r, "version", -1L)
+      let comp = row_i64(r, "complete", -1L)
+      if ver != 1L || (comp != 0L && comp != 1L) {
+        return Err(sql_db::sql_error(1, "the usage files' session lookup has an unsupported version"))
+      }
+      Ok(true)
+    }
+    Ok(None) => Err(sql_db::sql_error(1, "the usage files' session lookup has an unsupported version"))
+    Err(e) => Err(e)
+  }
+}
+
+/// Install `usage_files_by_session` / `usage_files_session_by_path` WITHOUT ROWID lookup tables and O(log N) triggers.
+/// `usage_files_session_by_path` (path -> session) lets `AFTER INSERT` evict a superseded `(old_session, path)` row
+/// in O(log N) when `INSERT OR REPLACE` runs under default `recursive_triggers = OFF` (no `AFTER DELETE`, no `OLD.session`).
+pub fn install_usage_files_session(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if usage_files_session_installed(db)? {
+    return Ok(())
+  }
+  with_write_tx(db, "st_install_usage_files_session", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    if usage_files_session_installed(t)? {
+      return Ok(())
+    }
+    t.exec(
+      "CREATE TABLE usage_files_session_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, complete INTEGER NOT NULL, cursor INTEGER, end_id INTEGER) WITHOUT ROWID;" +
+      "CREATE TABLE usage_files_session_by_path(path TEXT PRIMARY KEY, session TEXT NOT NULL) WITHOUT ROWID;" +
+      "CREATE TABLE usage_files_by_session(session TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (session, path)) WITHOUT ROWID;" +
+      "CREATE TRIGGER usage_files_session_path_add AFTER INSERT ON usage_files_session_by_path BEGIN INSERT OR IGNORE INTO usage_files_by_session(session, path) VALUES (NEW.session, NEW.path); END;" +
+      "CREATE TRIGGER usage_files_session_path_drop AFTER DELETE ON usage_files_session_by_path BEGIN DELETE FROM usage_files_by_session WHERE session = OLD.session AND path = OLD.path; END;" +
+      "CREATE TRIGGER usage_files_session_path_change AFTER UPDATE ON usage_files_session_by_path WHEN OLD.session IS NOT NEW.session OR OLD.path IS NOT NEW.path BEGIN DELETE FROM usage_files_by_session WHERE session = OLD.session AND path = OLD.path; INSERT OR IGNORE INTO usage_files_by_session(session, path) VALUES (NEW.session, NEW.path); END;" +
+      "CREATE TRIGGER usage_files_session_add AFTER INSERT ON usage_files BEGIN DELETE FROM usage_files_session_by_path WHERE path = NEW.path; INSERT OR REPLACE INTO usage_files_session_by_path(path, session) SELECT path, session FROM usage_files WHERE path = NEW.path AND path IS NOT NULL AND session IS NOT NULL; END;" +
+      "CREATE TRIGGER usage_files_session_change AFTER UPDATE OF path, session ON usage_files WHEN OLD.path IS NOT NEW.path OR OLD.session IS NOT NEW.session BEGIN DELETE FROM usage_files_session_by_path WHERE path IN (OLD.path, NEW.path); INSERT OR REPLACE INTO usage_files_session_by_path(path, session) SELECT path, session FROM usage_files WHERE path IN (OLD.path, NEW.path) AND path IS NOT NULL AND session IS NOT NULL; END;" +
+      "CREATE TRIGGER usage_files_session_drop AFTER DELETE ON usage_files WHEN OLD.path IS NOT NULL BEGIN DELETE FROM usage_files_session_by_path WHERE path = OLD.path; END;",
+    )?
+    let small = match t.first("SELECT 1 FROM usage_files LIMIT 1 OFFSET 64", []) {
+      Ok(None) => true
+      Ok(Some(_)) => false
+      Err(e) => return Err(e)
+    }
+    if small {
+      t.exec(
+        "INSERT INTO usage_files_session_by_path(path, session) SELECT path, session FROM usage_files WHERE path IS NOT NULL AND session IS NOT NULL ON CONFLICT(path) DO UPDATE SET session = excluded.session;" +
+        "INSERT INTO usage_files_session_meta VALUES (1, 1, 1, NULL, NULL);",
+      )
+    } else {
+      t.exec("INSERT INTO usage_files_session_meta VALUES (1, 1, 0, NULL, (SELECT MAX(rowid) FROM usage_files));")
+    }
+  })
+}
+
+pub fn usage_files_session_ready(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  if !db.has_schema("table", "usage_files_session_meta")? ||
+  !db.has_schema("table", "usage_files_by_session")? ||
+  !db.has_schema("table", "usage_files_session_by_path")? {
+    return Ok(false)
+  }
+  match db.first("SELECT version, complete FROM usage_files_session_meta WHERE id = 1", []) {
+    Ok(Some(r)) => Ok(row_i64(r, "version", 0L) == 1L && row_i64(r, "complete", 0L) == 1L)
+    Ok(None) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+pub let USAGE_FILES_PAGE_INDEXED_SQL : String =
+"SELECT u.* FROM usage_files_by_session k CROSS JOIN usage_files u ON u.path = k.path AND u.session = k.session WHERE k.session = ?1 AND k.path > ?2 ORDER BY k.path LIMIT ?3"
+
+pub fn chat_page_usage_files(
+  db : sql_db::Db,
+  session : base_codec::Json,
+  after_path : String,
+  limit : Int,
+) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] {
+  let sql = if usage_files_session_ready(db)? {
+    USAGE_FILES_PAGE_INDEXED_SQL
+  } else {
+    "SELECT * FROM usage_files WHERE session = ?1 AND path > ?2 ORDER BY path LIMIT ?3"
+  }
+  db.all(sql, [session, base_codec::json_str(after_path), base_codec::json_int(limit)])
+}
+
+/// Bounded 64-row backfill step for `usage_files_by_session` on >64-row stores.
+pub fn backfill_usage_files_session_step(
+  db : sql_db::Db,
+  limit : Int = 64,
+) -> Result[(Bool, Int), sql_db::SqlError] {
+  if !db.has_schema("table", "usage_files_session_meta")? {
+    return Ok((true, 0))
+  }
+  match db.first("SELECT complete FROM usage_files_session_meta WHERE id = 1", []) {
+    Ok(Some(r)) => if row_i64(r, "complete", 0L) == 1L { return Ok((true, 0)) }
+    Ok(None) => return Ok((true, 0))
+    Err(e) => return Err(e)
+  }
+  with_write_tx(db, "st_backfill_usage_files_session", fn(t : sql_db::Db) -> Result[(Bool, Int), sql_db::SqlError] {
+    let state = match t.first("SELECT version, complete, cursor, end_id FROM usage_files_session_meta WHERE id = 1", []) {
+      Ok(Some(r)) => r
+      Ok(None) => return Ok((true, 0))
+      Err(e) => return Err(e)
+    }
+    if row_i64(state, "complete", 0L) == 1L {
+      return Ok((true, 0))
+    }
+    let end_id = match row_i64_opt(state, "end_id") {
+      Some(v) => v
+      None => {
+        let _ = t.run("UPDATE usage_files_session_meta SET complete = 1, cursor = NULL, end_id = NULL WHERE id = 1", [])?
+        return Ok((true, 0))
+      }
+    }
+    let cur_opt = row_i64_opt(state, "cursor")
+    let rows = match cur_opt {
+      None => t.all(
+        "SELECT rowid AS rid, path, session FROM usage_files WHERE rowid <= ?1 ORDER BY rowid LIMIT ?2",
+        [sql_db::int64_to_json(end_id), base_codec::json_int(limit)],
+      )?
+      Some(c) => t.all(
+        "SELECT rowid AS rid, path, session FROM usage_files WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT ?3",
+        [sql_db::int64_to_json(c), sql_db::int64_to_json(end_id), base_codec::json_int(limit)],
+      )?
+    }
+    for i in 0..<rows.length() {
+      let r = rows[i]
+      match (row_str_opt(r, "path"), row_str_opt(r, "session")) {
+        (Some(p), Some(s)) => {
+          let _ = t.run(
+            "INSERT INTO usage_files_session_by_path(path, session) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET session = excluded.session",
+            [base_codec::json_str(p), base_codec::json_str(s)],
+          )?
+        }
+        _ => ()
+      }
+    }
+    let done = rows.length() < limit
+    let next_cur = if done {
+      None
+    } else if rows.length() > 0 {
+      Some(row_i64(rows[rows.length() - 1], "rid", 0L))
+    } else {
+      cur_opt
+    }
+    let next_end = if done { None } else { Some(end_id) }
+    let _ = t.run(
+      "UPDATE usage_files_session_meta SET complete = ?1, cursor = ?2, end_id = ?3 WHERE id = 1",
+      [base_codec::json_int(if done { 1 } else { 0 }), opt_i64_to_json(next_cur), opt_i64_to_json(next_end)],
+    )?
+    Ok((done, rows.length()))
+  })
+}

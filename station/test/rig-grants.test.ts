@@ -467,3 +467,176 @@ test("a device on the rig: attached and taken off only by what its person signed
     await w.close();
   }
 });
+
+test("r8_p1_2_scoped_released_cross_engine_and_cross_workspace_isolation", async () => {
+  const w = await world([WS, WS2]);
+  try {
+    const exp = w.now() + 600;
+    // Simulate a Pion-written grants.json carrying `scopedReleased` for WS (and no entry in `revoked`)
+    const pionSnapshot = {
+      v: 2,
+      chains: { [w.owner.genesis()]: w.owner.chain },
+      settings: {},
+      adds: {},
+      grants: {},
+      revoked: {},
+      scopedReleased: { [WS]: { "req-shared": exp } },
+      devices: {},
+      deviceSettings: {},
+    };
+    writeFileSync(join(w.dir, "grants.json"), JSON.stringify(pionSnapshot));
+
+    const rig = w.make([WS, WS2]);
+    // 1) Replaying "req-shared" in WS MUST be refused by Node!
+    const gWs1 = w.grant("req-shared", "s1", { kind: "fixed", seconds: 600 }, { ws: WS });
+    assert.throws(() => rig.grant(WS, STATION, gWs1), /taken back/);
+
+    // 2) Same request ID in WS2 MUST still be allowed (strict workspace isolation)!
+    const gWs2 = w.grant("req-shared", "s2", { kind: "fixed", seconds: 600 }, { ws: WS2 });
+    assert.deepEqual(rig.grant(WS2, STATION, gWs2), { until: gWs2.body.exp });
+    await rig.written();
+
+    // 3) After Node saves grants.json, WS's `scopedReleased` MUST be preserved on disk (Node -> Pion handover)!
+    const afterNodeWrite = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(join(w.dir, "grants.json"), "utf8")));
+    assert.equal(afterNodeWrite.scopedReleased?.[WS]?.["req-shared"], exp, "Node save MUST preserve Pion scopedReleased");
+
+    // 4) Releasing in Node MUST also persist `scopedReleased[WS2]["req-shared"]` and block replay after restart!
+    assert.equal(rig.release(WS2, STATION, "req-shared"), true);
+    await rig.written();
+    const restarted = w.make([WS, WS2]);
+    assert.throws(() => restarted.grant(WS2, STATION, gWs2), /taken back/);
+  } finally {
+    await w.close();
+  }
+});
+
+test("r9_p1_1_and_p1_5_node_enforces_and_persists_settings_and_device_floors_across_handover", async () => {
+  const w = await world([WS]);
+  try {
+    const personGen = w.owner.genesis();
+    const cam = { id: "0123456789abcdef", name: "cam", kind: "tcp" as const, target: "192.168.1.20:554" };
+    // Simulate a Pion-written snapshot carrying settingsFloors, deviceSettingsFloors, and deviceFloors
+    const pionSnap = {
+      v: 2,
+      chains: { [personGen]: w.owner.chain },
+      settings: {},
+      adds: {},
+      grants: {},
+      revoked: {},
+      scopedReleased: {},
+      devices: {},
+      deviceSettings: {},
+      settingsFloors: { [WS]: { [personGen]: 10 } },
+      deviceSettingsFloors: { [WS]: { [personGen]: { [cam.id]: 7 } } },
+      deviceFloors: { [WS]: { [personGen]: { [cam.id]: 100 } } },
+    };
+    writeFileSync(join(w.dir, "grants.json"), JSON.stringify(pionSnap));
+
+    const rig = w.make([WS]);
+    // 1) Node MUST enforce Pion's settingsFloors (seq=5 <= 10 rejected!)
+    const open5 = w.owner.says("settings", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, seq: 5, open: true, at: w.now() });
+    assert.throws(() => rig.settings(WS, open5), /older than the settings/);
+
+    // 2) Node MUST enforce Pion's deviceFloors (reattach at=90 or at=100 rejected, at=101 allowed!)
+    const devStmt = (at: number, removed: boolean) =>
+      w.owner.says("device", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, device: cam, removed, at });
+    assert.throws(() => rig.device(WS, devStmt(90, false)), /older than what this rig has of the device/);
+    assert.throws(() => rig.device(WS, devStmt(100, false)), /older than what this rig has of the device/);
+    rig.device(WS, devStmt(101, false));
+
+    // 3) Node MUST enforce Pion's deviceSettingsFloors (seq=6 <= 7 rejected, seq=8 allowed!)
+    const dopen6 = w.owner.says("settings", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, device: cam.id, seq: 6, open: true, at: w.now() });
+    assert.throws(() => rig.settings(WS, dopen6), /older than the settings this device has/);
+
+    // 4) Removing cam at at=105 in Node MUST block reattach at=105 and persist all floors across Node -> Pion handover!
+    rig.device(WS, devStmt(105, true));
+    assert.throws(() => rig.device(WS, devStmt(105, false)), /older than what this rig has of the device/);
+    await rig.written();
+    const afterNode = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(join(w.dir, "grants.json"), "utf8")));
+    assert.equal(afterNode.settingsFloors?.[WS]?.[personGen], 10);
+    assert.equal(afterNode.deviceSettingsFloors?.[WS]?.[personGen]?.[cam.id], 7);
+    assert.equal(afterNode.deviceFloors?.[WS]?.[personGen]?.[cam.id], 105);
+  } finally {
+    await w.close();
+  }
+});
+
+test("r9_p2_1_node_rejects_device_scoped_settings_in_top_level_settings", async () => {
+  const w = await world([WS]);
+  try {
+    const devOpen = w.owner.says("settings", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, device: "0123456789abcdef", seq: 1, open: true, at: w.now() });
+    writeFileSync(join(w.dir, "grants.json"), JSON.stringify({
+      chains: { [w.owner.genesis()]: w.owner.chain },
+      settings: { [WS]: devOpen },
+    }));
+    const rig = w.make([WS]);
+    assert.equal(rig.open(WS), false, "device-scoped settings in top-level settings MUST NOT open whole rig in Node");
+  } finally {
+    await w.close();
+  }
+});
+
+test("r9_p2_2_node_scoped_grants_and_scoped_revoked_isolate_same_request_across_workspaces", async () => {
+  const w = await world([WS, WS2]);
+  try {
+    const rig = w.make([WS, WS2]);
+    const g1 = w.grant("req-dup", "s1", { kind: "fixed", seconds: 600 }, { ws: WS });
+    const g2 = w.grant("req-dup", "s2", { kind: "fixed", seconds: 600 }, { ws: WS2 });
+    rig.grant(WS, STATION, g1, w.owner.chain);
+    rig.grant(WS2, STATION, g2);
+    assert.equal(rig.refusal(WS, STATION, "s1"), null, "WS grant active");
+    assert.equal(rig.refusal(WS2, STATION, "s2"), null, "WS2 grant active simultaneously");
+
+    // Revoke ONLY in WS -> WS2 MUST remain active, and survive reload!
+    const rev1 = w.owner.says("revoke", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, request: "req-dup", at: w.now() });
+    rig.revoke(WS, rev1);
+    assert.notEqual(rig.refusal(WS, STATION, "s1"), null, "WS revoked");
+    assert.equal(rig.refusal(WS2, STATION, "s2"), null, "WS2 MUST remain unaffected by WS revocation");
+    await rig.written();
+
+    const reloaded = w.make([WS, WS2]);
+    assert.notEqual(reloaded.refusal(WS, STATION, "s1"), null, "reloaded WS stays revoked");
+    assert.throws(() => reloaded.grant(WS, STATION, g1), /taken back/);
+    assert.equal(reloaded.refusal(WS2, STATION, "s2"), null, "reloaded WS2 stays active");
+  } finally {
+    await w.close();
+  }
+});
+
+test("r10_node_preserves_ws_persons_and_records_floor_on_clear_workspace_and_at_zero_device_floor", async () => {
+  const w = await world([WS2]);
+  try {
+    const personGen = w.owner.genesis();
+    const open10 = w.owner.says("settings", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, seq: 10, open: true, at: w.now() });
+    // WS is NOT in active workspaces (`selfFor(WS)` returns null), but Pion snapshot carries `wsPersons` for WS & WS2
+    writeFileSync(join(w.dir, "grants.json"), JSON.stringify({
+      v: 2,
+      chains: { [personGen]: w.owner.chain },
+      settings: { [WS]: open10 },
+      adds: {},
+      grants: {},
+      revoked: {},
+      wsPersons: { [WS]: personGen, [WS2]: personGen },
+      devices: {},
+      deviceSettings: {},
+    }));
+    const rig = w.make([WS2]);
+    // 1) clearWorkspace(WS) when selfFor(WS) === null MUST still record settingsFloors[WS][personGen]=10 using wsPersons[WS],
+    //    and preserve wsPersons[WS2] across Node save!
+    rig.clearWorkspace(WS);
+    await rig.written();
+    const afterClear = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(join(w.dir, "grants.json"), "utf8")));
+    assert.equal(afterClear.settingsFloors?.[WS]?.[personGen], 10, "clearWorkspace MUST use wsPersons fallback to record settingsFloors");
+    assert.equal(afterClear.wsPersons?.[WS2], personGen, "Node save MUST preserve wsPersons for other workspaces");
+
+    // 2) deviceFloors with at=0: attach at=0, remove at=0 -> reattach at=0 MUST throw!
+    const cam = { id: "0123456789abcdef", name: "cam", kind: "tcp" as const, target: "192.168.1.20:554" };
+    const devStmt = (at: number, removed: boolean) =>
+      w.owner.says("device", { v: 1 as const, sub: "pat", ws: WS2, rig: RIG, device: cam, removed, at });
+    rig.device(WS2, devStmt(0, false));
+    rig.device(WS2, devStmt(0, true));
+    assert.throws(() => rig.device(WS2, devStmt(0, false)), /older than what this rig has of the device/);
+  } finally {
+    await w.close();
+  }
+});

@@ -32,7 +32,17 @@ export class SeenDevices {
     if (path === null) return;
     try {
       const kept = JSON.parse(readFileSync(path, "utf8")) as Seen[]; // sync: read once, before the station serves (mesh.ts makes it before the first hello)
-      for (const r of kept) if (typeof r?.device === "string" && typeof r.sub === "string" && typeof r.workspace === "string") this.#rows.set(key(r), r);
+      let merged = false;
+      for (const r of kept) {
+        if (typeof r?.device !== "string" || typeof r.sub !== "string" || typeof r.workspace !== "string") continue;
+        // (a file from before kept a row for each endpoint a device came from: one a device now, its latest endpoint's)
+        const k = key(r);
+        const had = this.#rows.get(k);
+        if (had !== undefined) merged = true;
+        this.#rows.delete(k);
+        this.#rows.set(k, had === undefined ? r : together(had, r));
+      }
+      if (merged) this.#write();
     } catch {}
   }
 
@@ -41,7 +51,29 @@ export class SeenDevices {
   saw(at: number, who: { workspace: string; sub: string; email: string; role?: string }, device: string, base: string | null, said: unknown): void {
     const kind = (said as { kind?: unknown } | null)?.kind;
     const label = (said as { label?: unknown } | null)?.label;
-    const was = this.#rows.get(`${who.workspace}\0${who.sub}\0${device}`);
+    // (one row a device, by its base key; an older client's, saying none, by its endpoint. A device that came once
+    // without its lock proof is the row of its base key where its endpoint was that row's latest.)
+    const byBase = base !== null && base !== "" ? key({ workspace: who.workspace, sub: who.sub, device, base }) : null;
+    const byEndpoint = `${who.workspace}\0${who.sub}\0d:${device}`;
+    let wasKey = byBase ?? byEndpoint;
+    let was = this.#rows.get(wasKey);
+    let absorbed = false;
+    if (byBase !== null) {
+      // (what it was before its base key was said: taken into its row)
+      const before = this.#rows.get(byEndpoint);
+      if (before !== undefined) {
+        this.#rows.delete(byEndpoint);
+        absorbed = true;
+        was = was === undefined ? before : together(before, was);
+      }
+    } else if (was === undefined) {
+      for (const [k, r] of this.#rows) {
+        if (r.workspace === who.workspace && r.sub === who.sub && r.device === device && typeof r.base === "string" && r.base !== "") {
+          wasKey = k;
+          was = r;
+        }
+      }
+    }
     const role = typeof who.role === "string" && who.role !== "" ? who.role : was?.role;
     if (typeof who.role === "string" && who.role !== "") {
       const viewer = this.#viewers.get(who.workspace)?.get(who.sub);
@@ -58,7 +90,8 @@ export class SeenDevices {
       first_seen: was?.first_seen ?? at,
       last_seen: at,
     };
-    if (was !== undefined && at - was.last_seen < AGAIN_SECS && was.base === next.base && was.kind === next.kind && was.label === next.label && was.email === next.email && was.role === next.role) return;
+    if (was !== undefined && !absorbed && at - was.last_seen < AGAIN_SECS && was.device === device && was.base === next.base && was.kind === next.kind && was.label === next.label && was.email === next.email && was.role === next.role) return;
+    if (wasKey !== key(next)) this.#rows.delete(wasKey);
     this.#rows.delete(key(next));
     this.#rows.set(key(next), next);
     this.#version++;
@@ -130,4 +163,21 @@ export class SeenDevices {
   }
 }
 
-const key = (r: { workspace: string; sub: string; device: string }) => `${r.workspace}\0${r.sub}\0${r.device}`;
+/// A device's row: by its base key (the same device whatever endpoint it came from), else by its endpoint.
+const key = (r: { workspace: string; sub: string; device: string; base: string | null }) =>
+  typeof r.base === "string" && r.base !== "" ? `${r.workspace}\0${r.sub}\0b:${r.base}` : `${r.workspace}\0${r.sub}\0d:${r.device}`;
+
+/// Two rows of one device as one: what the latest said (its endpoint, email, role, kind and label, each where it said
+/// one), since the first seen.
+function together(a: Seen, b: Seen): Seen {
+  const [old, late] = a.last_seen > b.last_seen ? [b, a] : [a, b];
+  const role = late.role ?? old.role;
+  return {
+    ...late,
+    ...(role !== undefined ? { role } : {}),
+    base: late.base ?? old.base ?? null,
+    kind: late.kind ?? old.kind ?? null,
+    label: late.label ?? old.label ?? null,
+    first_seen: Math.min(old.first_seen, late.first_seen),
+  };
+}

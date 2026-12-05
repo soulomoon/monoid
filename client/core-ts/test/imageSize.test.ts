@@ -50,6 +50,58 @@ test("a_film_is_shown_at_its_picture_track_size_turned_as_its_matrix_says", asyn
   assert.deepEqual((await shown(film(1920, 1080, { turn: 270, version: 1 }))).size, { width: 1080, height: 1920 });
   // Its sound track first (0 by 0), then the picture's; a 64-bit data box.
   assert.deepEqual((await shown(film(640, 360, { sound: true, large: true }))).size, { width: 640, height: 360 });
+  // A non-video track (e.g. subtitle) with non-zero tkhd dimensions before the video track is skipped.
+  assert.deepEqual((await shown(film(720, 1652, { subtitle: [300, 50], at: "end" }))).size, { width: 720, height: 1652 });
+  // A video track whose tkhd is 0x0 falls back to stsd visual sample entry dimensions (with tkhd rotation applied).
+  assert.deepEqual((await shown(film(0, 0, { stsd: [1920, 1080], turn: 90, at: "end" }))).size, { width: 1080, height: 1920 });
+  // Slightly rounded quarter-turn matrix (non-zero cosine rounding) still swaps dimensions.
+  assert.deepEqual((await shown(film(1920, 1080, { matrix: [1, 0x10000, 0xffff0000, 1] }))).size, { width: 1080, height: 1920 });
   // Sound alone: nothing.
   assert.equal((await shown(film(0, 0))).size, null);
+});
+
+test("an_avif_is_shown_at_its_primary_ispe_size_turned_by_irot", async () => {
+  const box = (kind: string, body: Uint8Array) => bytes(be32(8 + body.length), kind, [...body]);
+  const ftyp = box("ftyp", bytes("avif", be32(0)));
+  // Plain 160x240 AVIF.
+  const plain = bytes([...ftyp], [...box("meta", bytes([0, 0, 0, 0], [...box("iprp", box("ipco", box("ispe", bytes([0, 0, 0, 0], be32(160), be32(240)))))]))]);
+  assert.deepEqual((await shown(plain)).size, { width: 160, height: 240 });
+  // Thumbnail ispe (80x60, prop 1) before primary ispe (1200x800, prop 2) + irot 90deg (prop 3), linked via pitm=2 + ipma.
+  const pitm = box("pitm", bytes([0, 0, 0, 0, 0, 2]));
+  const ipco = box("ipco", bytes(
+    [...box("ispe", bytes([0, 0, 0, 0], be32(80), be32(60)))],
+    [...box("ispe", bytes([0, 0, 0, 0], be32(1200), be32(800)))],
+    [...box("irot", bytes([1]))],
+  ));
+  const ipma = box("ipma", bytes(
+    [0, 0, 0, 0], be32(2),
+    [0, 1, 1, 0x81],       // item 1 -> prop 1 (thumbnail 80x60)
+    [0, 2, 2, 0x82, 0x83], // item 2 (primary) -> prop 2 (1200x800) + prop 3 (irot 90deg)
+  ));
+  const multi = bytes([...ftyp], [...box("meta", bytes([0, 0, 0, 0], [...pitm], [...box("iprp", bytes([...ipco], [...ipma]))]))]);
+  assert.deepEqual((await shown(multi)).size, { width: 800, height: 1200 });
+  // Cropped + rotated AVIF (matching libavif clap_irot_imir_non_essential: ispe 12x34 -> clap 8x10 -> irot 90deg => 10x8).
+  const clapIpco = box("ipco", bytes(
+    [...box("ispe", bytes([0, 0, 0, 0], be32(12), be32(34)))],
+    [...box("clap", bytes(be32(8), be32(1), be32(10), be32(1), be32(0), be32(1), be32(0), be32(1)))],
+    [...box("irot", bytes([1]))],
+  ));
+  const clapIpma = box("ipma", bytes([0, 0, 0, 0], be32(1), [0, 1, 3, 0x81, 0x02, 0x03]));
+  const cropped = bytes([...ftyp], [...box("meta", bytes([0, 0, 0, 0], [...box("pitm", bytes([0, 0, 0, 0, 0, 1]))], [...box("iprp", bytes([...clapIpco], [...clapIpma]))]))]);
+  assert.deepEqual((await shown(cropped)).size, { width: 10, height: 8 });
+  // Fractional clap cannot be resolved exactly -> returns null rather than wrong encoded dimensions.
+  const badClapIpco = box("ipco", bytes(
+    [...box("ispe", bytes([0, 0, 0, 0], be32(12), be32(34)))],
+    [...box("clap", bytes(be32(15), be32(2), be32(10), be32(1), be32(0), be32(1), be32(0), be32(1)))],
+  ));
+  const badClapIpma = box("ipma", bytes([0, 0, 0, 0], be32(1), [0, 1, 2, 0x81, 0x02]));
+  const badCropped = bytes([...ftyp], [...box("meta", bytes([0, 0, 0, 0], [...box("pitm", bytes([0, 0, 0, 0, 0, 1]))], [...box("iprp", bytes([...badClapIpco], [...badClapIpma]))]))]);
+  assert.equal((await shown(badCropped)).size, null);
+  // Primary item beyond the 256-entry ipma cap must return null rather than falling back to another item's 80x60 ispe.
+  const entries: number[] = [];
+  for (let id = 1; id <= 256; id++) entries.push(id >> 8, id & 255, 1, 0x81);
+  entries.push(257 >> 8, 257 & 255, 2, 0x82, 0x83);
+  const cappedIpma = box("ipma", bytes([0, 0, 0, 0], be32(257), entries));
+  const capped = bytes([...ftyp], [...box("meta", bytes([0, 0, 0, 0], [...box("pitm", bytes([0, 0, 0, 0, 1, 1]))], [...box("iprp", bytes([...ipco], [...cappedIpma]))]))]);
+  assert.equal((await shown(capped)).size, null);
 });

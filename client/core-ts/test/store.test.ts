@@ -9,7 +9,8 @@ import { holdLanguage } from "../src/i18n.ts";
 import { Output } from "../src/output.ts";
 import type { Topic } from "../src/protocol.ts";
 import { Runner } from "../src/runtime.ts";
-import { COALESCE_MS, EVICT_AFTER_MS, KEPT_PER_CLIENT, Store, type Source, type Value } from "../src/store.ts";
+import { COALESCE_MS, EVICT_AFTER_MS, KEPT_PER_CLIENT, OPENINGS_IN_ROW, Store, type Source, type Value } from "../src/store.ts";
+import { spent, spentClock } from "../src/spent.ts";
 import { observe } from "../src/reactive.ts";
 import { FakeHost, flush } from "../src/testing.ts";
 import { token, version } from "../src/digest.ts";
@@ -1263,6 +1264,61 @@ test("new_pages_and_background_updates_both_get_a_turn", async () => {
   store.invalidate(background);
   await pass(COALESCE_MS * 4);
   assert.deepEqual(order, ["first", "page1", "background", "page2", "page3"]);
+});
+
+test("a_chat_being_opened_goes_ahead_of_other_pages_and_updates_and_still_lets_them_have_a_turn", async () => {
+  // A chat being opened waited behind each slow update of the lists shown beside it while the pump took turns one for
+  // one (2026-12-04): chats being opened go first, OPENINGS_IN_ROW in a row, then the rest as before.
+  const { store, pass } = setup();
+  const list: Topic = { topic: "list" };
+  const page: Topic = { topic: "page" };
+  const chats: Topic[] = Array.from({ length: OPENINGS_IN_ROW + 2 }, (_, i) => ({ topic: "chat", station: "ws/st", thread: i }));
+  const order: string[] = [];
+  store.setSource({
+    start() {},
+    stop() {},
+    compute(topic) {
+      order.push(topic.topic === "chat" ? `chat${topic.thread as number}` : topic.topic);
+      return { ok: topicDebug(topic) };
+    },
+  });
+  store.subscribe(1, 1, list);
+  store.set(list, { ok: "old" });
+  await pass(COALESCE_MS * 2);
+  order.length = 0;
+  store.invalidate(list);
+  store.subscribe(1, 2, page);
+  store.invalidate(page);
+  chats.forEach((c, i) => {
+    store.subscribe(1, 10 + i, c);
+    store.invalidate(c);
+  });
+  await pass(COALESCE_MS * 4);
+  const opened = chats.map((_, i) => `chat${i}`);
+  // (the chats being opened count as first values: the one taken after them is the update, then the page)
+  assert.deepEqual(order, [...opened.slice(0, OPENINGS_IN_ROW), "list", ...opened.slice(OPENINGS_IN_ROW), "page"]);
+});
+
+test("a_flush_counts_its_diff_and_its_sending_apart_from_making_and_shaping", async () => {
+  // `core.flush` and `chat.open` tell where a round went by part (spent.ts): the diff against what went out and the
+  // messages to the clients each a part of their own.
+  const { store, pass } = setup();
+  let at = 0;
+  spentClock(() => at++);
+  try {
+    store.subscribe(1, 1, overview());
+    store.set(overview(), { ok: { n: 1 } });
+    await pass(COALESCE_MS * 2);
+    const diffFrom = spent["overview.diff"] ?? 0;
+    const emitFrom = spent["overview.emit"] ?? 0;
+    assert.ok(emitFrom > 0, "the first value's sending counted");
+    store.set(overview(), { ok: { n: 2 } });
+    await pass(COALESCE_MS * 2);
+    assert.ok((spent["overview.diff"] ?? 0) > diffFrom, "the change's diff counted");
+    assert.ok((spent["overview.emit"] ?? 0) > emitFrom, "the change's sending counted");
+  } finally {
+    spentClock(() => 0);
+  }
 });
 
 test("a_topic_nobody_subscribes_to_waits_behind_what_pages_wait_for", async () => {

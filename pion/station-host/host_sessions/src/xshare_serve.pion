@@ -1,0 +1,473 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+// Requests of other stations about chats shared across workspaces (index.ts `inside`, `outside`): the workspace's own
+// stations ask whether one of another workspace is one it takes chats from (`xshare.trusts`); a station of another
+// workspace reads and writes only what is shared with the workspace it says it asks for (`as`), or answers a session here
+// that wrote to that workspace on it. What it reads or writes is done by the same readers and writers the workspace's own
+// stations' requests are (peer_chat_history.pion, peer_chat_files.pion, delivery.pion), on a thread of their own
+// (`XWork`), for the one chat its share gives alone.
+
+let MISSING_CALLER_WORKSPACE : String = "cross-workspace request requires the caller's workspace: update this station and try again"
+let MISSING_TARGET_WORKSPACE : String = "cross-workspace delivery requires a target workspace: update this station and try again"
+
+// What the thread doing reads and writes for stations of other workspaces is handed: the request, the chat and
+// conversation it reads/writes, caller/target workspaces, whether it writes or runs under a reply grant, and for an
+// answer under a live reply grant, the session and `<as>/<peer>` it goes on for.
+pub struct XWork {
+  req : host_mesh::PeerRequest
+  chat : String
+  thread : Int64
+  as_ws : String
+  target_ws : String
+  write : Bool
+  via_grant : Bool
+  grant : Option[(String, String)]
+}
+
+fn xs_refuse(req : host_mesh::PeerRequest, why : String) -> Unit {
+  req.discard_spool()
+  req.answer(Err(why))
+}
+
+fn xs_reply(req : host_mesh::PeerRequest, result : Result[base_codec::Json, String]) -> Unit {
+  match result { Ok(v) => req.answer(Ok(host_mesh::PeerAnswer::of(v, None))); Err(e) => xs_refuse(req, e) }
+}
+
+// others.ts `validateWirePeerRequest`: an object whose method, `as`, `toWorkspace` and `workspace` are text or absent.
+fn xs_wire(raw : String) -> Result[base_codec::Json, String] {
+  let j = match base_codec::json_parse(raw) { Ok(j) if j is Obj(_) => j; _ => return Err("invalid peer request") }
+  for kv in [("method", "invalid peer request method"), ("as", "invalid caller workspace"), ("toWorkspace", "invalid target workspace"), ("workspace", "invalid workspace")] {
+    let (k, why) = kv
+    match base_codec::json_get(j, k) { None | Some(Null) | Some(Str(_)) => (); Some(_) => return Err(why) }
+  }
+  Ok(j)
+}
+
+fn XShares::serve(self : XShares, req : host_mesh::PeerRequest) -> Unit {
+  let request = match xs_wire(req.request) { Ok(j) => j; Err(e) => { xs_refuse(req, e); return } }
+  let method = field(request, "method")
+  if req.outside { self.outside(req, request, method); return }
+  // (a station of one of this station's workspaces: whether a station of another one is one that workspace takes
+  // chats from; the rest as a station of another workspace would ask it)
+  if method == "xshare.trusts" {
+    let from = field(request, "from")
+    let found = self.state.host_of(field(request, "station"), req.workspace, if from == "" { None } else { Some(from) }, self.home())
+    xs_reply(req, Ok(match found {
+      Some((_, h)) => base_codec::json_obj([("trusted", base_codec::json_bool(true)), ("workspace", base_codec::json_str(h.workspace)), ("name", base_codec::json_str(h.name)), ("stationName", base_codec::json_str(h.station_name))])
+      None => base_codec::json_obj([("trusted", base_codec::json_bool(false))])
+    }))
+    return
+  }
+  if method.starts_with("xshare.") { self.outside(req, request, method); return }
+  xs_refuse(req, "unknown request " + method)
+}
+
+// Whether `station` may answer session `session` here for its workspace `as_ws` now (index.ts `canAnswer`).
+fn XShares::can_answer(self : XShares, session : String, station : String, as_ws : String) -> Bool {
+  let grant = as_ws + "/" + station
+  self.sending.get(session + "\n" + grant).unwrap_or(0) > 0 || self.state.grant_kept(session, grant, self.now())
+}
+
+// index.ts `movedError`: where a chat handed over from here is now, and that its shares stayed here.
+fn XShares::moved_error(self : XShares, handed : station_store::HandedChat, chat : String) -> String {
+  let ws = match handed.ws { Some(w) => w; None => self.home() }
+  let link = if self.world.origin == "" || ws == "" { "its link on that station" } else {
+    self.world.origin + "/o/" + readops_core::encode_uri_component(ws) + "/" + readops_core::encode_uri_component(handed.station) + "/" + readops_core::encode_uri_component(chat)
+  }
+  "this chat moved to " + handed.station + "; send again to " + link + ". Its shares did not move with it: if that is refused as not shared with your workspace, ask someone in the chat's workspace to share it with yours again"
+}
+
+// A request of a station of another workspace in workspace `req.workspace` of this station's (index.ts `outside`).
+fn XShares::outside(self : XShares, req : host_mesh::PeerRequest, request : base_codec::Json, method : String) -> Unit {
+  let here = if req.workspace == "" { self.home() } else { req.workspace }
+  if method == "xshare.changed" { self.changed(req, request, here); return }
+  if !host_mesh::OUTSIDE_METHODS.contains(method) {
+    xs_refuse(req, method + " is not open to other workspaces: only reading and writing in the chats shared with them")
+    return
+  }
+  let as_ws = field(request, "as")
+  if as_ws == "" { xs_refuse(req, MISSING_CALLER_WORKSPACE); return }
+  let delivery = method == "session.message" || method == "session.put"
+  let to_ws = field(request, "toWorkspace")
+  if delivery && to_ws == "" { xs_refuse(req, MISSING_TARGET_WORKSPACE); return }
+  if to_ws != "" && here != "" && to_ws != here { xs_refuse(req, "that chat is not in the workspace you addressed"); return }
+  let target_ws = if delivery || to_ws != "" { to_ws } else { here }
+  let to = field(request, "to")
+  let handed = if delivery && to != "" { station_store::handed_chat(self.db, to).unwrap_or(None) } else { None }
+  if delivery {
+    match handed {
+      Some(h) => if as_of(h.ws.unwrap_or(""), self.home()) == target_ws && self.can_answer(to, req.peer, as_ws) { xs_refuse(req, self.moved_error(h, to)); return }
+      None => if self.chat_ws(to) == target_ws && self.can_answer(to, req.peer, as_ws) {
+        // (whether the grant that let it in was kept and live then: one that lapses while the answer is taken goes on)
+        let kept = self.state.grant_kept(to, as_ws + "/" + req.peer, self.now())
+        let grant = if kept && method == "session.message" { Some((to, as_ws + "/" + req.peer)) } else { None }
+        self.work(XWork::{ req: req, chat: to, thread: -1L, as_ws: as_ws, target_ws: target_ws, write: true, via_grant: true, grant: grant })
+        return
+      }
+    }
+  }
+  // (only what is shared with the workspace it says it asks for, when it is one of its stations: never the others the
+  // same station is in)
+  if !self.state.any_guest_has(as_ws, req.peer) {
+    xs_refuse(req, if method == "session.read" || method == "session.file" { "that chat is not shared with your workspace" } else { "this station shares no chat with your workspace" })
+    return
+  }
+  let guests = [as_ws]
+  match method {
+    "describe" => xs_reply(req, Ok(base_codec::json_obj([("protocol", base_codec::json_int(1)), ("outside", base_codec::json_bool(true)), ("reads", base_codec::json_bool(true)), ("messages", base_codec::json_bool(true)), ("files", base_codec::json_bool(true))])))
+    "xshare.list" => xs_reply(req, Ok(self.list(req.peer, here, guests)))
+    "xshare.roster" => xs_reply(req, self.roster_of(req.peer, as_ws, request))
+    "session.read" | "session.file" => match self.check(req.peer, guests, request, false, target_ws, false) {
+      Ok((chat, thread)) => {
+        req.bind_chat(chat)
+        self.work(XWork::{ req: req, chat: chat, thread: thread, as_ws: as_ws, target_ws: target_ws, write: false, via_grant: false, grant: None })
+      }
+      Err(e) => xs_refuse(req, e)
+    }
+    _ => match self.check(req.peer, guests, request, true, target_ws, handed.is_some()) {
+      Ok(_) if handed.is_some() => match handed { Some(h) => xs_refuse(req, self.moved_error(h, to)); None => () }
+      Ok((chat, thread)) => self.work(XWork::{ req: req, chat: chat, thread: thread, as_ws: as_ws, target_ws: target_ws, write: true, via_grant: false, grant: None })
+      Err(e) => xs_refuse(req, e)
+    }
+  }
+}
+
+fn XShares::work(self : XShares, job : XWork) -> Unit {
+  let req = job.req
+  if !self.jobs.send(move job) { xs_refuse(req, "station stopping") }
+}
+
+// others.ts `named` (for a share): the session key a reference gives a chat by (a link or a key), or the conversation a
+// thread address names.
+fn XShares::named(self : XShares, given : String) -> (String, Int64) {
+  let reference = given.trim()
+  match xs_link_parts(reference) { Some((_, _, key)) => return (key, -1L); None => () }
+  let slash = reference.index_of("/")
+  if slash > 0 && slash < reference.length() - 1 {
+    match self.db.first("SELECT id FROM threads WHERE channel = ?1 AND thread_ts = ?2 ORDER BY id LIMIT 1", [base_codec::json_str(reference.slice(0, slash)), base_codec::json_str(reference.slice(slash + 1, reference.length()))]) {
+      Ok(Some(r)) => return ("", station_store::json_i64(sql_db::row_val(r, "id")).unwrap_or(-1L))
+      _ => ()
+    }
+  }
+  (reference, -1L)
+}
+
+// The chats (session keys) a session.* request reads or writes in, each with the chat its share gives (others.ts
+// `chatsTouched`): a session by its own key only where its share gives a chat, a conversation only where its key gives it.
+fn XShares::touches(self : XShares, request : base_codec::Json) -> Array[(String, Int64)] {
+  let given = match field(request, "method") {
+    "session.read" => if field(request, "tool") != "chat_read" { return [] } else { field(prop(request, "args"), "chat") }
+    "session.file" => field(request, "chat")
+    "session.put" | "session.message" => {
+      let to = field(request, "to")
+      let target = field(request, "toWorkspace")
+      if target == "" || station_store::session_ws(self.db, to).unwrap_or(None).is_none() { return [] }
+      match station_store::handed_chat(self.db, to).unwrap_or(None) {
+        Some(h) => return if as_of(h.ws.unwrap_or(""), self.home()) != target { [] } else { [(to, -1L)] }
+        None => ()
+      }
+      if self.chat_ws(to) != target { return [] }
+      match station_store::share_thread(self.db, to).unwrap_or(None) { Some(t) => return [(to, t.id)]; None => return [] }
+    }
+    _ => return []
+  }
+  let (key, thread) = self.named(given)
+  if thread >= 0L {
+    // (the key the conversation goes by, where a share by it gives that very conversation: others.ts `shareKeyOf`)
+    let home = match self.db.first("SELECT COALESCE(t.home, (SELECT session FROM thread_sessions WHERE thread = t.id ORDER BY joined_at, rowid LIMIT 1)) AS k FROM threads t WHERE t.id = ?1", [sql_db::int64_to_json(thread)]) { Ok(Some(r)) => text_column(r, "k"); _ => "" }
+    return match station_store::share_thread(self.db, home).unwrap_or(None) { Some(t) if home != "" && t.id == thread => [(home, thread)]; _ => [] }
+  }
+  match station_store::share_thread(self.db, key).unwrap_or(None) { Some(t) => [(key, t.id)]; None => [] }
+}
+
+// index.ts `check`: whether a request from `peer` reads (or writes in) a chat of `target_ws` shared with one of
+// `workspaces` (and authorized for `peer` on that chat); why not. Its share goes on from now (not for a chat moved away,
+// refused after). Returns `(chat, thread)`.
+fn XShares::check(self : XShares, peer : String, workspaces : Array[String], request : base_codec::Json, write : Bool, target_ws : String, allow_handed : Bool) -> Result[(String, Int64), String] {
+  let scoped : Array[(String, Int64)] = []
+  for c in self.touches(request) {
+    let (chat, _) = c
+    let ws = match (allow_handed, station_store::handed_chat(self.db, chat).unwrap_or(None)) {
+      (true, Some(h)) => as_of(h.ws.unwrap_or(""), self.home())
+      _ => self.chat_ws(chat)
+    }
+    if target_ws == "" || ws == target_ws { scoped.push(c) }
+  }
+  let now = self.now()
+  let shared : Array[(String, Int64, Bool)] = []
+  for c in scoped {
+    let (chat, thread) = c
+    match station_store::chat_share(self.db, chat, now).unwrap_or(None) {
+      Some(s) => {
+        let mut with = false
+        for ws in workspaces { if s.with(ws) && self.state.chat_guest_has(chat, ws, peer) { with = true } }
+        if with { shared.push((chat, thread, s.write)) }
+      }
+      None => ()
+    }
+  }
+  if shared.length() == 0 {
+    for c in scoped {
+      let (chat, _) = c
+      let allowed_ws : Array[String] = []
+      for ws in workspaces { if self.state.chat_guest_has(chat, ws, peer) { allowed_ws.push(ws) } }
+      if allowed_ws.length() > 0 && station_store::chat_share_lapsed(self.db, chat, Some(allowed_ws), now).unwrap_or(false) { return Err(station_store::LAPSED) }
+    }
+    return Err("that chat is not shared with your workspace")
+  }
+  let mut writable = false
+  for s in shared { let (_, _, w) = s; if w { writable = true } }
+  if write && !writable { return Err("that chat is shared with your workspace to read only: nothing can be sent to it") }
+  if !allow_handed { for s in shared { let (chat, _, _) = s; let _ = station_store::used_chat_share(self.db, chat, workspaces, now) } }
+  let (chat, thread, _) = shared[0]
+  Ok((chat, thread))
+}
+
+// `xshare.list`: the chats of workspace `here` shared with the asking station's workspaces (and authorized for `peer`),
+// which it has now.
+fn XShares::list(self : XShares, peer : String, here : String, workspaces : Array[String]) -> base_codec::Json {
+  let chats : Array[base_codec::Json] = []
+  for cs in self.shares() {
+    let (chat, share) = cs
+    let mut with = false
+    for ws in workspaces { if share.with(ws) && self.state.chat_guest_has(chat, ws, peer) { with = true } }
+    // (a share kept with no chat, from before it was kept, gives none: not listed)
+    if share.thread.is_none() || !with || self.chat_ws(chat) != here { continue }
+    let link = self.link(chat)
+    if link == "" { continue }
+    let hosted = self.state.hosted.get(chat)
+    chats.push(base_codec::json_obj([
+      ("chat", base_codec::json_str(chat)), ("title", base_codec::json_str(self.title(chat, share.thread))), ("link", base_codec::json_str(link)),
+      ("write", base_codec::json_bool(share.write)), ("version", sql_db::int64_to_json(match hosted { Some(h) => h.version; None => 0L })),
+    ]))
+    match hosted {
+      Some(h) => { for ws in workspaces { if share.with(ws) && self.state.chat_guest_has(chat, ws, peer) { h.told.set(ws + "/" + peer, h.version) } } }
+      None => ()
+    }
+  }
+  self.save()
+  base_codec::json_obj([("from", base_codec::json_str(here)), ("fromName", base_codec::json_str(if here == "" { "" } else { self.world.name_of(here) })), ("chats", base_codec::json_arr(chats))])
+}
+
+// `xshare.roster`: the stations of the asking station's workspace now, scoped strictly to chats `peer` is already
+// authorized for (never widening unrelated chats shared with `workspace`); the new ones are told.
+fn XShares::roster_of(self : XShares, peer : String, workspace : String, request : base_codec::Json) -> Result[base_codec::Json, String] {
+  let stations = xs_stations_of(prop(request, "stations"))?
+  let mut has = false
+  for s in stations { let (id, _) = s; if id == peer { has = true } }
+  if !has { return Err("the stations given must include the one giving them") }
+  let make_kept = fn() -> Kept[String] {
+    let kept : Kept[String] = Kept::new()
+    for s in stations { let (id, name) = s; kept.set(id, name) }
+    kept
+  }
+  let mut updated = false
+  let prev_hosted : Array[(String, String, Array[(String, String)])] = []
+  for chat in self.state.hosted.keys {
+    match self.state.hosted.get(chat) {
+      Some(h) => match h.guests.get(workspace) {
+        Some(g) if g.stations.has(peer) => {
+          let snap : Array[(String, String)] = []
+          for id in g.stations.keys { snap.push((id, g.stations.get(id).unwrap_or(id))) }
+          prev_hosted.push((chat, g.name, snap))
+          h.guests.set(workspace, Guest::{ name: g.name, stations: make_kept() })
+          updated = true
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  let mut prev_legacy : Option[(String, Array[(String, String)])] = None
+  if self.state.guest_has(workspace, peer) {
+    let mut has_legacy_share = false
+    for pair in station_store::chat_shares(self.db, self.now()).unwrap_or([]) {
+      let (chat, share) = pair
+      let has_per_chat = match self.state.hosted.get(chat) { Some(h) => h.guests.get(workspace).is_some(); None => false }
+      if share.with(workspace) && !has_per_chat { has_legacy_share = true; break }
+    }
+    if has_legacy_share {
+      match self.state.guests.get(workspace) {
+        Some(g) => {
+          let snap : Array[(String, String)] = []
+          for id in g.stations.keys { snap.push((id, g.stations.get(id).unwrap_or(id))) }
+          prev_legacy = Some((g.name, snap))
+          self.state.guests.set(workspace, Guest::{ name: g.name, stations: make_kept() })
+          updated = true
+        }
+        None => ()
+      }
+    }
+  }
+  if !updated { return Err("this station shares no chat with your workspace") }
+  match self.save_strict() {
+    Ok(_) => ()
+    Err(e) => {
+      for ph in prev_hosted {
+        let (chat, name, snap) = ph
+        match self.state.hosted.get(chat) {
+          Some(h) => {
+            let kept : Kept[String] = Kept::new()
+            for s in snap { let (id, n) = s; kept.set(id, n) }
+            h.guests.set(workspace, Guest::{ name: name, stations: kept })
+          }
+          None => ()
+        }
+      }
+      match prev_legacy {
+        Some((name, snap)) => {
+          let kept : Kept[String] = Kept::new()
+          for s in snap { let (id, n) = s; kept.set(id, n) }
+          self.state.guests.set(workspace, Guest::{ name: name, stations: kept })
+        }
+        None => ()
+      }
+      return Err(e)
+    }
+  }
+  self.sync_reach()
+  self.reconcile()
+  Ok(base_codec::json_obj([("ok", base_codec::json_bool(true))]))
+}
+
+fn XShares::hear(self : XShares, key : String) -> Unit { self.heard.set(key, self.heard.get(key).unwrap_or(0) + 1) }
+
+// `xshare.changed`: a host says a chat is shared with workspace `as_ws` of this station's, changed, or no longer is.
+fn XShares::changed(self : XShares, req : host_mesh::PeerRequest, request : base_codec::Json, as_ws : String) -> Unit {
+  if as_ws == "" || !self.world.member(as_ws) { xs_refuse(req, "this station is in no workspace"); return }
+  let from = field(request, "from")
+  let chat = xs_text(prop(request, "chat"), 200)
+  let peer = req.peer
+  if prop(request, "gone") is Bool(true) {
+    let mut removed = false
+    if chat != "" {
+      if from != "" {
+        let matches = self.state.borrowed_matches(peer, chat, as_ws, Some(from), self.home())
+        if matches.length() > 0 || self.state.host_of(peer, as_ws, Some(from), self.home()).is_some() { self.hear(as_ws + "/" + peer + "/" + from) }
+        for k in matches { self.state.borrowed.remove(k); removed = true }
+      } else {
+        let matches = self.state.borrowed_matches(peer, chat, as_ws, None, self.home())
+        if matches.length() == 1 {
+          match self.state.borrowed.get(matches[0]) { Some(b) => self.hear(as_ws + "/" + peer + "/" + b.workspace); None => () }
+          self.state.borrowed.remove(matches[0])
+          removed = true
+        } else if matches.length() == 0 {
+          let hosts = self.state.hosts_of(peer, as_ws, None, self.home())
+          if hosts.length() == 1 { let (_, h) = hosts[0]; self.hear(as_ws + "/" + peer + "/" + h.workspace) }
+        }
+      }
+    }
+    if removed {
+      self.save()
+      self.reconcile()
+    }
+    xs_reply(req, Ok(base_codec::json_obj([("heard", base_codec::json_bool(true))])))
+    return
+  }
+  match self.state.host_of(peer, as_ws, if from != "" { Some(from) } else { None }, self.home()) {
+    Some((_, h)) => self.notice_trusted(req, as_ws, from, Some(h))
+    None => self.ask_trust(peer, as_ws, from, XNotice(req, as_ws, from))
+  }
+}
+
+// A host's notice taken once the host is one a member of `as_ws` said to take chats from (`host`; None: none did).
+fn XShares::notice_trusted(self : XShares, req : host_mesh::PeerRequest, as_ws : String, from : String, host : Option[Host]) -> Unit {
+  let request = match xs_wire(req.request) { Ok(j) => j; Err(e) => { xs_refuse(req, e); return } }
+  let peer = req.peer
+  let h = match host {
+    Some(h) => {
+      if self.state.host_of(peer, as_ws, Some(h.workspace), self.home()).is_none() {
+        for kh in self.state.hosts_of(peer, as_ws, Some(h.workspace), self.home()) { let (k, _) = kh; self.state.hosts.remove(k) }
+        self.state.hosts.set(as_ws + "/" + peer + "/" + h.workspace, Host::{ workspace: h.workspace, name: h.name, station_name: h.station_name, as_ws: as_ws })
+      }
+      h
+    }
+    None => {
+      if from != "" && self.state.hosts_of(peer, as_ws, None, self.home()).length() > 0 { xs_refuse(req, "your station is not of the workspace it was said to be") }
+      else { xs_refuse(req, "no member of this workspace said to take chats from your station") }
+      return
+    }
+  }
+  if from != h.workspace { xs_refuse(req, "your station is not of the workspace it was said to be"); return }
+  let named = xs_text(prop(request, "fromName"), 80)
+  let b = match borrowed_from(peer, from, if named == "" { h.name } else { named }, request) {
+    Some(b) => b
+    None => { xs_refuse(req, "a chat's link must be of the station sharing it"); return }
+  }
+  self.hear(as_ws + "/" + peer + "/" + from)
+  for k in self.state.borrowed_matches(peer, b.chat, as_ws, Some(from), self.home()) { self.state.borrowed.remove(k) }
+  self.state.put_borrowed(as_ws, b, self.home())
+  self.save()
+  self.sync_reach()
+  self.reconcile()
+  xs_reply(req, Ok(base_codec::json_obj([("heard", base_codec::json_bool(true))])))
+}
+
+// ── the thread reading and writing for other workspaces' stations ──
+
+// Re-checks that the specific share (including per-chat guest roster) or reply grant authorizing `job` is still live
+// right before side effects or reply.
+fn xwork_still_allowed(now : Int64, db : sql_db::Db, plane : host_mesh::PlaneInbox, job : XWork) -> Bool {
+  if job.req.is_cancelled() { return false }
+  if job.via_grant {
+    return plane.can_put(job.req.peer, job.as_ws, job.target_ws, job.chat, now)
+  }
+  if !plane.reaches(job.req.peer, job.as_ws) || !plane.can_read(job.req.peer, job.as_ws, job.chat) { return false }
+  if job.write && !plane.can_put(job.req.peer, job.as_ws, job.target_ws, job.chat, now) { return false }
+  match station_store::chat_share(db, job.chat, now) {
+    Ok(Some(s)) => s.with(job.as_ws) && (!job.write || s.write) && s.thread == Some(job.thread)
+    _ => false
+  }
+}
+
+// Its reads and writes, one at a time, as the workspace's own stations' are made (agents.ts `local`); a message under
+// a live reply grant keeps that grant going once it was taken, and wakes the sessions actor to deliver it.
+fn run_xwork(w : World, data : String, plane : host_mesh::PlaneInbox, jobs : Channel[XWork], input : Channel[XshareMsg], box : host_runtime::Mailbox[Request]) -> Unit {
+  while true {
+    let job = match jobs.recv() { Some(j) => j; None => break }
+    let req = job.req
+    if req.is_cancelled() { req.discard_spool(); continue }
+    let request = match base_codec::json_parse(req.request) { Ok(j) => j; Err(e) => { xs_refuse(req, e); continue } }
+    let method = field(request, "method")
+    let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => { xs_refuse(req, e.message); continue } }
+    if !xwork_still_allowed(clock_now_ms(w), db, plane, job) {
+      db.close()
+      xs_refuse(req, "that chat is not shared with your workspace")
+      continue
+    }
+    if method == "session.message" {
+      db.close()
+      let (only_th, share_as) = if job.via_grant { (None, "") } else { (Some(job.thread), job.as_ws) }
+      match letter_from_peer(w, data, home_workspace(w, data).unwrap_or(""), req, only_thread=only_th, share_as=share_as) {
+        Ok(v) => {
+          req.answer(Ok(host_mesh::PeerAnswer::of(v, None)))
+          if box.send(Request::Moved("")) { wake() }
+          match job.grant { Some((session, grant)) => { let _ = input.send(XAnswered(session, grant)) }; None => () }
+        }
+        Err(e) => xs_refuse(req, e)
+      }
+      continue
+    }
+    let cloud = disk_json(w, data + "/mesh/cloud.json").unwrap_or(base_codec::json_null())
+    let thread = if job.thread < 0L { None } else { db.first("SELECT * FROM threads WHERE id = ?1", [sql_db::int64_to_json(job.thread)]).unwrap_or(None) }
+    let result = match (method, thread) {
+      ("session.read", Some(row)) => read_thread_row(db, cloud, req.workspace, row, field(prop(request, "args"), "chat"), prop(request, "args"))
+      ("session.file", Some(row)) => peer_file_in(db, data, cloud, req.workspace, row, request)
+      ("session.put", _) => peer_put(db, data, field(cloud, "workspace"), req, request)
+      _ => Err(reject("that chat is not shared with your workspace"))
+    }
+    let still = xwork_still_allowed(clock_now_ms(w), db, plane, job)
+    db.close()
+    if !still {
+      xs_refuse(req, "that chat is not shared with your workspace")
+      continue
+    }
+    let bound = if !job.via_grant && !job.write { job.chat } else { "" }
+    match result { Ok(v) => req.answer(Ok(host_mesh::PeerAnswer::of(v, None)), outside_chat=bound); Err(e) => xs_refuse(req, e.message) }
+  }
+}

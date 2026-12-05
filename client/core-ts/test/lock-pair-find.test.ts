@@ -17,6 +17,10 @@ import { stationReplies } from "./station-fixture.ts";
 import { pairSession, pakeKeys, pakeStart } from "../src/pair.ts";
 import { hex } from "../src/util.ts";
 import type { IrohConnection, IrohStream } from "../src/iroh.ts";
+import { PersonalLock } from "../src/personal-lock.ts";
+import { Runner } from "../src/runtime.ts";
+import { FakeHost } from "../src/testing.ts";
+import { t } from "../src/i18n.ts";
 const unhex = (h: string) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
 
 /// The mesh's own dial (views/pair.ts `dialer`), before a test puts a line of its own there.
@@ -28,7 +32,11 @@ const LAPTOP_APP = "e2".repeat(32);
 
 /// How a trusted device answers when dialled: not there (the dial fails at once), not answering (the dial hangs), a
 /// code shown, that it approves this one nowhere it asks, or nothing (reached, its answer lost).
-type Way = "away" | "silent" | "code" | "code-ends-on-proof" | "code-ends-after-another" | "credential" | "no" | "mute" | "shows" | "shows-late";
+type Way = "away" | "silent" | "code" | "code-ends-on-proof" | "code-ends-after-another" | "credential" | "no" | "mute" | "shows" | "shows-late" | "shows-gives";
+
+/// What a trusted device of way `shows-gives` brings as it approves: the person's own lock (`person:s1` and its chain),
+/// as one that put this device on it does, whatever it was asked for.
+const gives = { chain: [] as Entry[], confirms: [] as unknown[] };
 
 /// The code a trusted device of way `shows` or `shows-late` shows, and the exchange it answers with it (each another).
 const SHOWN: Record<string, string> = { [PHONE_APP]: "135791", [LAPTOP_APP]: "246802" };
@@ -69,7 +77,7 @@ async function waiting(ways: Record<string, Way>, secondWorkspace = false) {
               if (way === "mute") return;
               // (shows a code of its own and answers the exchange as a trusted device does: approved where it was its
               // code, else wrong with a try less)
-              if (way === "shows" || way === "shows-late") {
+              if (way === "shows" || way === "shows-late" || way === "shows-gives") {
                 if (way === "shows-late") yield* Deferred.await(lateAnswer.gate);
                 const where = (hello as { personal?: unknown }).personal ? ["person:s1"] : ["ws"];
                 yield* there.send({ t: "code", workspaces: where });
@@ -78,7 +86,9 @@ async function waiting(ways: Record<string, Way>, secondWorkspace = false) {
                 const keys = pakeKeys(pk, unhex(m.y), "trusted")!;
                 yield* there.send({ t: "pake", y: hex(pk.share), mac: hex(keys.mine) });
                 const said = (yield* there.next()) as { t: string };
-                yield* there.send(said.t === "confirm" ? { t: "approved", workspaces: where } : { t: "wrong", left: 2 });
+                if (said.t === "confirm") gives.confirms.push(said);
+                const given = way === "shows-gives" ? { workspaces: [...new Set([...where, "person:s1"])], chains: { s1: gives.chain } } : { workspaces: where };
+                yield* there.send(said.t === "confirm" ? { t: "approved", ...given } : { t: "wrong", left: 2 });
                 return;
               }
               const hasCredential = way === "credential" && (hello as { workspaces?: { ws: string; credential: string }[] }).workspaces?.some((w) => w.ws === "ws" && w.credential === "signed-member");
@@ -254,8 +264,8 @@ test("a trusted device opened after the new device asked shows its code: dialled
   const p = await w.pair();
   assert.equal(p.state, "code");
   assert.deepEqual(p.approvers.map((a: { id: string; showing: boolean }) => [a.id, a.showing]), [[PHONE_APP, true], [LAPTOP_APP, false]]);
-  // Each a row of its page's list: a phone or a computer, and which machine.
-  assert.deepEqual(p.approvers.map((a: { kind: string; nameText: string }) => [a.kind, a.nameText]), [["phone", "Pixel 8"], ["computer", "MacBook"]]);
+  // Each a row of its page's list: a phone or a computer, which machine, and which app brand.
+  assert.deepEqual(p.approvers.map((a: { kind: string; nameText: string; appText?: string }) => [a.kind, a.nameText, a.appText]), [["phone", "Pixel 8", "still.fail Android"], ["computer", "MacBook", "still.fail 桌面版"]]);
   assert.equal((w.hellos[0] as { t: string }).t, "hello");
   // The phone kept, not dialled again; the laptop still is, a code shown elsewhere or not, PAIR_DIAL_TRIES times in all.
   await w.host.time.pass(10 * PAIR_REDIAL_MS);
@@ -486,6 +496,17 @@ test("a credential temporarily unavailable: the new device asks again and the tr
   assert.equal((await w.pair()).state, "code", "the trusted device can show a code once the credential is available");
   assert.equal(w.hellos.length, 1, "the trusted device is not asked with an empty credential");
   assert.equal((w.hellos[0] as { workspaces: { credential: string }[] }).workspaces[0]?.credential, "signed-member");
+});
+
+test("the credential's relay token goes to the mesh the trusted devices are dialled from, a new device's with no station too", async () => {
+  const w = await waiting({ [PHONE_APP]: "credential" });
+  const given: unknown[][] = [];
+  w.core.inner.mesh = () => Effect.succeed({ deviceId: () => ME, sign: () => ({ publicKey: new Uint8Array(32), signature: new Uint8Array(64) }), relayToken: (...a: unknown[]) => void given.push(a), link: () => Effect.fail(CoreError.plainly("mesh", "this fixture has no station link")) } as never);
+  w.core.inner.cloudSync.credential = () => Effect.succeed({ credential: "signed-member", issued_at: 1000, expires_at: 4102444800, relay_url: "https://relay.example", relay_token: "t-pair", relay_token_expires_at: 4102444800 });
+  await w.ask("lock.pair", { workspace: "ws" });
+  await w.host.time.pass(2_000);
+  assert.equal((await w.pair()).state, "code");
+  assert.deepEqual(given, [[ME, "t-pair", 4102444800]], "given the mesh as its credential came");
 });
 
 test("a credential unavailable throughout: the waiting page says why rather than claiming no trusted device answered", async () => {
@@ -785,3 +806,154 @@ test("a dial whose handshake comes after PAIR_DIAL_MS is closed as it comes: the
   assert.equal(hellos, 1);
   assert.equal(dials, 2);
 });
+
+/// Another device of s1's (its mesh id `id`, its keys of `fill`), with a lock of its own begun: what it signs, by the
+/// cloud alone (no stations here).
+async function deviceOf(id: string, fill: number) {
+  const host = new FakeHost();
+  host.appKeys = true;
+  host.randomBytes = (b: Uint8Array) => void b.fill(fill);
+  const kept = { entries: [] as Entry[] };
+  const lock = new PersonalLock({
+    host,
+    runner: new Runner(host.time.clock),
+    cloud: (_s, method, _p, body) => Effect.sync(() => (method === "GET" ? kept : (kept.entries = [...kept.entries.slice(0, (body as { entries: Entry[] }).entries[0]!.seq), ...(body as { entries: Entry[] }).entries], kept))),
+    device: () => Effect.succeed(id),
+    label: () => id.slice(0, 4),
+    changed: () => {},
+  });
+  await Effect.runPromise(lock.refresh("s1"));
+  await Effect.runPromise(lock.begin("s1", "why"));
+  return lock;
+}
+
+/// This core's own lock of s1's (the rig's), put on the lock `o` began (by `o`, as an approval does): its root.
+async function onLockOf(w: Awaited<ReturnType<typeof waiting>>, o: PersonalLock) {
+  const personal = w.core.inner.adb.personal();
+  const myKey = await Effect.runPromise(personal.makeKey());
+  const mine = await Effect.runPromise(o.addDevice("s1", { key: myKey, id: ME, label: "this" }, "why"));
+  await Effect.runPromise(personal.joined("s1", mine));
+  assert.equal(personal.standing("s1"), "member");
+  return { personal, myKey, root: personal.root("s1")! };
+}
+
+/// The code `id` shows typed here: what came of it.
+async function typeCode(w: Awaited<ReturnType<typeof waiting>>, typed: Promise<unknown>) {
+  let out: unknown = null;
+  const done = typed.then((x) => (out = { ok: x }), (e) => (out = { error: (e as { code: string }).code }));
+  await w.host.time.passUntil(10_000, () => out !== null);
+  await done;
+  return out as { ok?: unknown; error?: string };
+}
+
+// A workspace's approval of a device on its person's own lock (`member`), its approver adding that person's lock of
+// another genesis unasked (`person:s1`, a chain that holds and names this device): the workspace taken, the lock pinned
+// here as it was (personal-lock.ts `joined`: another genesis is taken only for a join the person began, `by`).
+test("a workspace approval that brings the person's own lock of another genesis unasked: the lock this device is on stays pinned", async () => {
+  const w = await waiting({ [PHONE_APP]: "shows-gives" });
+  const { personal, myKey, root } = await onLockOf(w, await deviceOf("cd".repeat(32), 9));
+  // (a lock of s1's begun elsewhere by a device the approver has, this device put on it there)
+  const forged = await deviceOf(PHONE_APP, 7);
+  gives.chain = await Effect.runPromise(forged.addDevice("s1", { key: myKey, id: ME, label: "this" }, "why"));
+  assert.notEqual(entryHash(gives.chain[0]!), root);
+  await w.ask("lock.pair", { workspace: "ws" });
+  await w.host.time.pass(1_000);
+  assert.equal((await w.pair()).state, "code");
+  const out = await typeCode(w, w.ask("lock.pairCode", { workspace: "ws", code: SHOWN[PHONE_APP]! }));
+  assert.deepEqual(Object.keys(out), ["ok"], `approved: ${JSON.stringify(out)}`);
+  assert.equal(personal.root("s1"), root, "the lock pinned here as it was");
+  assert.equal(personal.standing("s1"), "member");
+});
+
+// The person asks to join the lock their stations keep beside the one this device is on (`adb.personalJoin` on the
+// vaults' `elsewhereText`): the device whose code they typed brings its own lock with this device put on it, which is
+// pinned, and the one pinned before is left in the same step.
+test("joining a lock kept elsewhere by the code its device shows: that lock pinned, the one before left", async () => {
+  const w = await waiting({ [PHONE_APP]: "shows-gives" });
+  const { personal, myKey, root: before } = await onLockOf(w, await deviceOf("cd".repeat(32), 9));
+  const theirs = await deviceOf(PHONE_APP, 7);
+  gives.chain = await Effect.runPromise(theirs.addDevice("s1", { key: myKey, id: ME, label: "this" }, "why"));
+  // (whom it dials: the devices of the lock its stations keep elsewhere, as the read that decided it told them)
+  await Effect.runPromise(personalBegin(w.core.inner, ["s1"], [{ id: PHONE_APP, key: "ed25519:" + "77".repeat(32), label: "phone" }]));
+  await w.host.time.pass(1_000);
+  assert.equal(personalPairState(w.core.inner, "s1").state, "code");
+  assert.deepEqual(personalPairState(w.core.inner, "s1").showing, ["phone"]);
+  // (those names the stations' word alone: said so)
+  assert.equal(typeof personalPairState(w.core.inner, "s1").unverifiedText, "string");
+  // (the hello says only whom it asks for: its keys, name and box certificates go with the confirmation alone)
+  const hello = w.hellos.at(-1) as Record<string, unknown>;
+  assert.deepEqual([hello.label, hello.sign_key, hello.boxCerts, hello.personal], ["", null, undefined, { subs: ["s1"], later: true }]);
+  gives.confirms.length = 0;
+  const out = await typeCode(w, Effect.runPromise(personalProve(w.core.inner, SHOWN[PHONE_APP]!)));
+  assert.deepEqual(Object.keys(out), ["ok"], `approved: ${JSON.stringify(out)}`);
+  const later = (gives.confirms[0] as { later?: { personal?: { key?: string } } }).later;
+  assert.equal(later?.personal?.key, myKey, "its key, with the confirmation");
+  assert.equal(personal.root("s1"), entryHash(gives.chain[0]!), "the lock joined pinned");
+  assert.equal(personal.standing("s1"), "member");
+  // (the one before left: a chain of it read again is no lock of this device's, `#isLeft`)
+  const left = await Effect.runPromise(w.host.storageGet(`personal-lock-left-${hex(new TextEncoder().encode("s1"))}`));
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(left!)), [before]);
+});
+
+// The same join, the device whose code was typed bringing a lock it is not on (a self-signed one naming this device):
+// not pinned, the lock this device is on kept, and the call says what failed.
+test("joining a lock kept elsewhere, the device whose code was typed bringing a lock it is not on: nothing pinned, nothing left", async () => {
+  const w = await waiting({ [PHONE_APP]: "shows-gives" });
+  const { personal, myKey, root } = await onLockOf(w, await deviceOf("cd".repeat(32), 9));
+  const forged = await deviceOf("ab".repeat(32), 5);
+  gives.chain = await Effect.runPromise(forged.addDevice("s1", { key: myKey, id: ME, label: "this" }, "why"));
+  await Effect.runPromise(personalBegin(w.core.inner, ["s1"], [{ id: PHONE_APP, key: "ed25519:" + "77".repeat(32), label: "phone" }]));
+  await w.host.time.pass(1_000);
+  const out = await typeCode(w, Effect.runPromise(personalProve(w.core.inner, SHOWN[PHONE_APP]!)));
+  assert.equal(out.error, "personal_outside", JSON.stringify(out));
+  assert.equal(personal.root("s1"), root);
+  assert.equal(await Effect.runPromise(w.host.storageGet(`personal-lock-left-${hex(new TextEncoder().encode("s1"))}`)), null);
+});
+
+// A trusted device on a build from before hellos whose personal part comes with the confirmation reads the hello of a
+// join of a lock kept elsewhere as asking it nothing (`not_here`, no `later`): the page says to update the app there,
+// never the generic "open the app on your other devices". An ordinary join's refusal says what it said before.
+for (const elsewhere of [true, false]) {
+  test(`a trusted device too old for ${elsewhere ? "a join of a lock kept elsewhere: the page says to update its app" : "nothing new (an ordinary join): its refusal said as before"}`, async () => {
+    const w = await waiting({ [PHONE_APP]: "no" });
+    const personal = w.core.inner.adb.personal();
+    if (elsewhere) await onLockOf(w, await deviceOf("cd".repeat(32), 9));
+    else personal.approvers = () => [{ id: PHONE_APP, key: "ed25519:" + "77".repeat(32), label: "phone" }];
+    await Effect.runPromise(personalBegin(w.core.inner, ["s1"], elsewhere ? [{ id: PHONE_APP, key: "ed25519:" + "77".repeat(32), label: "phone" }] : undefined));
+    await w.host.time.passUntil(PAIR_DIAL_TRIES * PAIR_REDIAL_MS + 10_000, () => personalPairState(w.core.inner, "s1")?.state === "failed" || personalPairState(w.core.inner, "s1")?.state === "none");
+    const state = personalPairState(w.core.inner, "s1");
+    if (elsewhere) assert.deepEqual([state.state, state.error], ["failed", t("core-misc.personal.elsewhereOldApp")]);
+    else assert.notEqual(state?.error, t("core-misc.personal.elsewhereOldApp"));
+  });
+}
+
+// Nothing pinned here and the stations keeping several geneses (personal-lock.ts `approvers`, `approversUnverified`):
+// whichever device's code is typed, its approval's chain is pinned only with that device on it; one it is not on, a
+// self-signed genesis naming this device, is refused, nothing pinned.
+for (const theirs of [true, false]) {
+  test(`nothing pinned, several geneses: an approval ${theirs ? "bringing its own device's lock pins it" : "bringing a lock its device is not on pins nothing"}`, async () => {
+    const w = await waiting({ [PHONE_APP]: "shows-gives" });
+    const personal = w.core.inner.adb.personal();
+    const myKey = await Effect.runPromise(personal.makeKey());
+    const by = await deviceOf(theirs ? PHONE_APP : "ab".repeat(32), 7);
+    gives.chain = await Effect.runPromise(by.addDevice("s1", { key: myKey, id: ME, label: "this" }, "why"));
+    personal.approversUnverified = () => true;
+    personal.approvers = () => [{ id: PHONE_APP, key: "ed25519:" + "77".repeat(32), label: "phone" }];
+    await Effect.runPromise(personalBegin(w.core.inner, ["s1"]));
+    await w.host.time.pass(1_000);
+    assert.equal(typeof personalPairState(w.core.inner, "s1").unverifiedText, "string", "the names the stations' word alone");
+    // (whom it dials the stations' word alone: told only whom it asks for, its key with the confirmation)
+    const hello = w.hellos.at(-1) as Record<string, unknown>;
+    assert.deepEqual([hello.label, hello.sign_key, hello.boxCerts, hello.personal], ["", null, undefined, { subs: ["s1"], later: true }]);
+    gives.confirms.length = 0;
+    const out = await typeCode(w, Effect.runPromise(personalProve(w.core.inner, SHOWN[PHONE_APP]!)));
+    assert.equal((gives.confirms[0] as { later?: { personal?: { key?: string } } }).later?.personal?.key, myKey);
+    if (theirs) {
+      assert.deepEqual(Object.keys(out), ["ok"], JSON.stringify(out));
+      assert.equal(personal.root("s1"), entryHash(gives.chain[0]!));
+    } else {
+      assert.equal(out.error, "personal_outside", JSON.stringify(out));
+      assert.equal(personal.root("s1"), null);
+    }
+  });
+}

@@ -1,0 +1,744 @@
+import "base_codec"
+import "host_connects"
+import "host_upkeep"
+import "http"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Sessions-side RPC handler and outbound helpers for Comma real-time WS workers.
+// Single source of truth for task cursors remains `<data>/comma-tasks.json` (in `host_connects`).
+
+// A chat read here (`viewer` "local": the station's own page, of no one known) in workspace `ws`: Comma told at once
+// when the bucket moved on, and the workspace's other stations a second after (comma_indexes.pion `Active`).
+fn record_owner_active(owner : TurnOwner, viewer_key : String, now_ms : Int64, ws : String = "") -> Unit {
+  let v = viewer_key.trim()
+  if !owner.owner_active.record_local(if v == "" || v == "local" { None } else { Some(v) }, now_ms, ws) { return }
+  owner.comma_bridge.push_metadata_all()
+  tell_activity(owner)
+}
+
+// What the workspaces' other stations are told of this station's reads, as it is now.
+fn tell_activity(owner : TurnOwner) -> Unit {
+  let by : Array[(String, base_codec::Json)] = []
+  let wss : Array[String] = []
+  match home_ws_from_disk(owner.data) { "" => (); h => wss.push(h) }
+  for ws in joined_workspaces(owner.data) { if !wss.contains(ws) { wss.push(ws) } }
+  for ws in wss { match owner.owner_active.payload_for(ws) { Some(p) => by.push((ws, p)); None => () } }
+  if owner.comma_bridge.index_kept.load() > 0 { let _ = owner.comma_bridge.index_in.send(host_connects::CommaIndexAsk::Active(base_codec::json_stringify(base_codec::json_obj(by)))) }
+}
+
+fn owner_active_for(owner : TurnOwner, owner_email : String) -> Option[Int64] { owner.owner_active.get(owner_email) }
+
+// P0: `dial_eff_ws` is the explicit effective workspace snapped at dial time (never blank for live RPCs).
+fn verify_comma_connect_scope(w : World, data : String, connect_id : String, dial_eff_ws : String) -> Result[Option[String], String] {
+  let home_ws = home_workspace(w, data)
+  let home_str = home_ws.unwrap_or("")
+  let live = match host_connects::find_connect_cfg(w, data, "comma", connect_id, dial_eff_ws, home_str) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let cur_eff_ws = if live.workspace != "" { live.workspace } else { home_str }
+  if cur_eff_ws == "" || (dial_eff_ws != "" && cur_eff_ws != dial_eff_ws) {
+    return Err("connect workspace changed; retry")
+  }
+  let target_ws = Some(cur_eff_ws)
+  if !session_member(w, data, target_ws) {
+    return Err("station is not a member of the connect workspace")
+  }
+  Ok(target_ws)
+}
+
+// The workspace a Comma Task of connect `connect_id` is of: the connect's own here (`verify_comma_connect_scope`), or
+// `scoped`, the one another station's connect handed it in (comma_relay.pion), as long as this station is in it.
+fn comma_scope_of(w : World, data : String, connect_id : String, connect_ws : String, scoped : Option[String]) -> Result[Option[String], String] {
+  match scoped {
+    Some(ws) => if ws != "" && session_member(w, data, Some(ws)) { Ok(Some(ws)) } else { Err("station is not a member of the connect workspace") }
+    None => verify_comma_connect_scope(w, data, connect_id, connect_ws)
+  }
+}
+
+fn comma_task_models_map(data : String) -> Map[String, Array[String]] {
+  let out : Map[String, Array[String]] = Map::new()
+  let raw = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => b.to_string()
+    Err(_) => return out
+  }
+  let cfg = match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(_) => return out
+  }
+  let profiles = match base_codec::json_get(cfg, "profiles") {
+    Some(Arr(xs)) => xs
+    _ => return out
+  }
+  for p in profiles {
+    let rt = field(p, "runtime").trim()
+    if rt == "" { continue }
+    let list = match out.get(rt) {
+      Some(xs) => xs
+      None => {
+        let xs : Array[String] = []
+        out.set(rt, xs)
+        xs
+      }
+    }
+    let m = field(p, "model").trim()
+    if m != "" && !list.contains(m) { list.push(m) }
+    match base_codec::json_get(p, "models") {
+      Some(Arr(ms)) => {
+        for item in ms {
+          match item {
+            Str(s) => {
+              let t = s.trim()
+              if t != "" && !list.contains(t) { list.push(t) }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn comma_task_models_json(data : String) -> base_codec::Json {
+  let m = comma_task_models_map(data)
+  let fields : Array[(String, base_codec::Json)] = []
+  for rt in m.keys() {
+    let arr : Array[base_codec::Json] = []
+    for model in m[rt] { arr.push(base_codec::json_str(model)) }
+    fields.push((rt, base_codec::json_arr(arr)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn json_i64_or(obj : base_codec::Json, key : String, def : Int64) -> Int64 {
+  match base_codec::json_get(obj, key) {
+    Some(Num(d, _)) => d.to_int64()
+    _ => def
+  }
+}
+
+fn sort_messages_by_seq(msgs : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let arr : Array[base_codec::Json] = []
+  for m in msgs { arr.push(m) }
+  for i in 1..<arr.length() {
+    let cur = arr[i]
+    let cur_seq = json_i64_or(cur, "seq", 0L)
+    let mut j = i
+    while j > 0 && json_i64_or(arr[j - 1], "seq", 0L) > cur_seq {
+      arr[j] = arr[j - 1]
+      j = j - 1
+    }
+    arr[j] = cur
+  }
+  arr
+}
+
+fn comma_basename(path : String) -> String {
+  let parts = path.split("/")
+  if parts.length() == 0 { return "file" }
+  let last = parts[parts.length() - 1].trim()
+  if last == "" { "file" } else { last }
+}
+
+fn handle_comma_invite(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  connect_ws : String,
+  _task : String,
+  thread_ts : String,
+  runtime : Option[String],
+  links_json : String,
+  scoped : Option[String] = None,
+) -> Result[String, String] {
+  let target_ws = comma_scope_of(w, data, connect_id, connect_ws, scoped)?
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let skey = connect_id + ":TASK:" + thread_ts
+  match db.first("SELECT COALESCE(ws, ?2) AS ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(skey), base_codec::json_str(home_ws)]) {
+    Ok(Some(r)) if text_column(r, "ws") != eff_ws => return Err("session belongs to a different workspace")
+    Err(e) => return Err(e.message)
+    _ => ()
+  }
+  match runtime {
+    Some(rt) if rt != "" => {
+      let models = comma_task_models_map(data)
+      if models.get(rt).is_none() {
+        return Err("runtime \"" + rt + "\" is not configured on this station")
+      }
+    }
+    _ => ()
+  }
+  if links_json != "" {
+    let surface = "comma:" + connect_id
+    let _ = db.run(
+      "UPDATE threads SET links=?1 WHERE surface=?2 AND channel='TASK' AND thread_ts=?3 AND EXISTS (SELECT 1 FROM sessions s WHERE s.key=threads.home AND COALESCE(s.ws,?4)=?5)",
+      [base_codec::json_str(links_json), base_codec::json_str(surface), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
+    )
+  }
+  Ok(skey)
+}
+
+fn handle_comma_put(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  connect_id : String,
+  task : String,
+  thread_ts : String,
+  connect_ws : String,
+  start_json : String,
+  messages_json : String,
+  links_json : String,
+  bind_runtime : String,
+  bind_profile : String,
+  answered : Int64,
+  scoped : Option[String] = None,
+) -> Result[String, String] {
+  let target_ws = comma_scope_of(w, data, connect_id, connect_ws, scoped)?
+  let start = match base_codec::json_parse(start_json) {
+    Ok(j) => j
+    Err(e) => return Err("invalid start json: " + e)
+  }
+  let raw_msgs = match base_codec::json_parse(messages_json) {
+    Ok(Arr(xs)) => xs
+    _ => []
+  }
+  let msgs = sort_messages_by_seq(raw_msgs)
+  let key = connect_id + ":TASK:" + thread_ts
+  let ws_json = match target_ws { Some(v) => base_codec::json_str(v); None => base_codec::json_null() }
+  let now = clock_now_ms(w)
+  let surface = "comma:" + connect_id
+  let req_rt = field(start, "runtime").trim()
+  let req_model = field(start, "model").trim()
+  let requester = field(start, "requester").trim()
+  let title = field(start, "title").trim()
+  let models_map = comma_task_models_map(data)
+  let mut delivered_any = false
+
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let tx_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    // Ensure session row exists and belongs to the connect's current workspace (P0-1)
+    let sess_exists = t.first("SELECT key, COALESCE(ws, ?2) AS ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(home_ws)])?
+    match sess_exists {
+      Some(sr) if text_column(sr, "ws") != eff_ws => return Err(reject("session belongs to a different workspace"))
+      _ => ()
+    }
+    if sess_exists.is_none() {
+      let (rt, prof, prof_model) = if req_rt != "" {
+        resolve_connect_profile(data, req_rt, "")
+      } else {
+        resolve_connect_profile(data, bind_runtime, bind_profile)
+      }
+      // Match surface.ts:882-887: when `start.runtime` is omitted, use connect bind as-is (do not override bind model).
+      let chosen_model : Option[String] = if req_rt == "" {
+        prof_model
+      } else if req_model != "" {
+        match models_map.get(rt) {
+          Some(allowed) if allowed.contains(req_model) => Some(req_model)
+          _ => None
+        }
+      } else {
+        None
+      }
+      let token = match station_sys::random_hex(32) { Ok(v) => v; Err(e) => return Err(reject(e)) }
+      let wd = data + "/sessions/" + sanitize_path_segment(connect_id) + "/" + sanitize_path_segment(key) + "/workspace"
+      if !station_sys::mkdir_p(wd) { return Err(reject("could not create comma workspace")) }
+      let mval = match chosen_model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+      let at = sql_db::int64_to_json(now)
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?10,?11)",
+        [
+          base_codec::json_str(key),
+          base_codec::json_str(connect_id),
+          base_codec::json_str(if title != "" { title } else { task }),
+          base_codec::json_str(if requester != "" { requester } else { "comma" }),
+          base_codec::json_str(rt),
+          base_codec::json_str(prof),
+          mval,
+          base_codec::json_str(wd),
+          base_codec::json_str(token),
+          at,
+          ws_json,
+        ],
+      )?
+    }
+    // Ensure thread row exists and session is actively joined (clearing `left_at` on re-invite!).
+    let at = sql_db::int64_to_json(now)
+    let tid = match t.first(
+      "SELECT id FROM threads WHERE surface=?1 AND channel='TASK' AND thread_ts=?2 LIMIT 1",
+      [base_codec::json_str(surface), base_codec::json_str(thread_ts)],
+    )? {
+      Some(r) => {
+        let id_val = row_id(r, "id")?
+        let _ = t.run(
+          "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4) ON CONFLICT(thread,session) DO UPDATE SET left_at=NULL",
+          [sql_db::int64_to_json(id_val), base_codec::json_str(key), base_codec::json_str(connect_id), at],
+        )?
+        id_val
+      }
+      None => {
+        let ins = match t.first(
+          "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,'TASK',?2,?3,?4,?5,?6) RETURNING id",
+          [
+            base_codec::json_str(surface),
+            base_codec::json_str(thread_ts),
+            base_codec::json_str(if title != "" { title } else { task }),
+            base_codec::json_str(if requester != "" { requester } else { "comma" }),
+            at,
+            base_codec::json_str(key),
+          ],
+        )? {
+          Some(r) => r
+          None => return Err(reject("could not open comma thread"))
+        }
+        let id_val = row_id(ins, "id")?
+        let _ = t.run(
+          "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+          [sql_db::int64_to_json(id_val), base_codec::json_str(key), base_codec::json_str(connect_id), at],
+        )?
+        id_val
+      }
+    }
+    if links_json != "" {
+      let _ = t.run("UPDATE threads SET links=?1 WHERE id=?2", [base_codec::json_str(links_json), sql_db::int64_to_json(tid)])?
+    }
+    // Insert each new inbound message
+    for m in msgs {
+      let seq = json_i64_or(m, "seq", -1L)
+      if seq < 0L { continue }
+      let author_obj = match base_codec::json_get(m, "author") { Some(v) => v; None => base_codec::json_null() }
+      if field(author_obj, "session").trim() != "" { continue }
+      if seq <= answered { continue }
+      let text = field(m, "text")
+      let files_arr = match base_codec::json_get(m, "files") { Some(Arr(xs)) => xs; _ => [] }
+      if text == "" && files_arr.length() == 0 { continue }
+      let mts = host_connects::comma_seq_ts(seq)
+      let dup = t.first(
+        "SELECT 1 FROM entries WHERE thread=?1 AND ts=?2 LIMIT 1",
+        [sql_db::int64_to_json(tid), base_codec::json_str(mts)],
+      )?
+      if dup.is_some() { continue }
+      let raw_kind = field(author_obj, "kind").trim()
+      let raw_id = field(author_obj, "id").trim()
+      let (akind, aid) = if raw_kind == "person" {
+        ("person", if raw_id != "" { raw_id } else { "person" })
+      } else {
+        ("agent", "agent:" + (if raw_id != "" { raw_id } else { "comma" }))
+      }
+      let msg_id_str = field(m, "id").trim()
+      let att_opt : Option[String] = if files_arr.length() > 0 {
+        let aout : Array[base_codec::Json] = []
+        for f in files_arr {
+          let findex = json_i64_or(f, "index", -1L)
+          let fname = field(f, "name")
+          let fsize = json_i64_or(f, "size", -1L)
+          if findex < 0L || fname == "" || fsize < 0L { continue }
+          let fid = task + ":" + seq.to_string() + "-" + findex.to_string()
+          let lfields : Array[(String, base_codec::Json)] = [
+            ("task", base_codec::json_str(task)),
+            ("session", base_codec::json_str(key)),
+            ("seq", base_codec::json_num(seq.to_double())),
+            ("index", base_codec::json_num(findex.to_double())),
+          ]
+          if msg_id_str != "" { lfields.push(("id", base_codec::json_str(msg_id_str))) }
+          let furl = "comma:" + base_codec::json_stringify(base_codec::json_obj(lfields))
+          aout.push(base_codec::json_obj([
+            ("id", base_codec::json_str(fid)),
+            ("name", base_codec::json_str(fname)),
+            ("size", base_codec::json_num(fsize.to_double())),
+            ("url", base_codec::json_str(furl)),
+          ]))
+        }
+        if aout.length() > 0 { Some(base_codec::json_stringify(base_codec::json_arr(aout))) } else { None }
+      } else {
+        None
+      }
+      let msg = station_store::NewMessage::{
+        thread: tid,
+        ts: Some(mts),
+        author_kind: akind,
+        author: aid,
+        agent_identity: None,
+        text: Some(text),
+        attachments: att_opt,
+        quotes: None,
+        declared: None,
+        client: None,
+        card: None,
+        options: None,
+        proposal: None,
+        at: now,
+      }
+      let _ = station_store::insert_message_in_tx(t, msg, deliver_to=[key])?
+      delivered_any = true
+    }
+    Ok(())
+  })
+  match tx_res {
+    Err(e) => return Err(e.message)
+    Ok(_) => ()
+  }
+  if delivered_any {
+    match deliver_pending(w, s, engine, db, owner) {
+      Err(e) => io_eprintln(w, "comma deliver_pending error: " + e)
+      Ok(_) => ()
+    }
+  }
+  Ok("{}")
+}
+
+fn handle_comma_verify_task_ws(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  thread_ts : String,
+  connect_ws : String,
+) -> Result[String, String] {
+  let target_ws = verify_comma_connect_scope(w, data, connect_id, connect_ws)?
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let key = connect_id + ":TASK:" + thread_ts
+  match db.first("SELECT COALESCE(ws, ?2) AS ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(home_ws)]) {
+    Ok(Some(r)) if text_column(r, "ws") == eff_ws => Ok("1")
+    Ok(_) => Ok("0")
+    Err(e) => Err(e.message)
+  }
+}
+
+let COMMA_PENDING_COUNT_SQL : String =
+"SELECT (SELECT COUNT(*) FROM deliveries d INDEXED BY deliveries_pending " +
+"JOIN entries m ON m.thread = d.thread AND m.n = d.n AND m.kind = 'message' " +
+"JOIN threads t ON t.id = d.thread " +
+"JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = d.session " +
+"WHERE d.session = ?1 AND d.delivered_at IS NULL) + " +
+"(SELECT COUNT(*) FROM letter_deliveries d INDEXED BY letter_deliveries_pending " +
+"JOIN letters l ON l.thread = d.thread AND l.n = d.n " +
+"JOIN threads t ON t.id = d.thread " +
+"JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = d.session " +
+"WHERE d.session = ?1 AND d.delivered_at IS NULL) AS n"
+
+fn comma_pending_count(db : sql_db::Db, key : String) -> Int {
+  match db.first(COMMA_PENDING_COUNT_SQL, [base_codec::json_str(key)]) {
+    Ok(Some(pr)) => match sql_db::row_val(pr, "n") { Num(d, _) => d.to_int(); _ => 0 }
+    _ => 0
+  }
+}
+
+fn handle_comma_status(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  thread_ts : String,
+  connect_ws : String,
+  scoped : Option[String] = None,
+) -> Result[String, String] {
+  let target_ws = comma_scope_of(w, data, connect_id, connect_ws, scoped)?
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let key = connect_id + ":TASK:" + thread_ts
+  let srow = match db.first(
+    "SELECT running, COALESCE(ws, ?2) AS ws FROM sessions WHERE key=?1 LIMIT 1",
+    [base_codec::json_str(key), base_codec::json_str(home_ws)],
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(e.message)
+  }
+  match srow {
+    None => Ok("{\"state\":\"idle\",\"pending\":0,\"for_ms\":null,\"last_failure\":null}")
+    Some(r) if text_column(r, "ws") != eff_ws => Ok("{\"state\":\"gone\",\"pending\":0,\"for_ms\":null,\"last_failure\":null}")
+    Some(r) => {
+      let running = match sql_db::row_val(r, "running") { Num(d, _) if d != 0.0 => true; Bool(true) => true; _ => false }
+      let pending = comma_pending_count(db, key)
+      Ok(base_codec::json_stringify(base_codec::json_obj([
+        ("state", base_codec::json_str(if running { "running" } else { "idle" })),
+        ("pending", base_codec::json_int(pending)),
+        ("for_ms", base_codec::json_null()),
+        ("last_failure", base_codec::json_null()),
+      ])))
+    }
+  }
+}
+
+// Scoped strictly to the specific Comma task thread (`surface = 'comma:<id>' AND channel = 'TASK' AND thread_ts = ?`)
+// and verified to belong to the connect's current workspace.
+fn handle_comma_leave(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  thread_ts : String,
+  connect_ws : String,
+  scoped : Option[String] = None,
+) -> Result[String, String] {
+  let target_ws = comma_scope_of(w, data, connect_id, connect_ws, scoped)?
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let eff_ws = target_ws.unwrap_or(home_ws)
+  let key = connect_id + ":TASK:" + thread_ts
+  let surface = "comma:" + connect_id
+  let th = match db.first(
+    "SELECT t.id FROM threads t JOIN sessions s ON s.key=t.home WHERE t.surface=?1 AND t.channel='TASK' AND t.thread_ts=?2 AND COALESCE(s.ws,?3)=?4 LIMIT 1",
+    [base_codec::json_str(surface), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(e.message)
+  }
+  match th {
+    None => Ok("{}")
+    Some(r) => {
+      let tid = match sql_db::row_val(r, "id") { Num(d, _) => d.to_int64(); _ => return Err("invalid thread id") }
+      let now = clock_now_ms(w)
+      match db.run(
+        "UPDATE thread_sessions SET left_at=?1 WHERE thread=?2 AND session=?3 AND left_at IS NULL",
+        [sql_db::int64_to_json(now), sql_db::int64_to_json(tid), base_codec::json_str(key)],
+      ) {
+        Ok(_) => Ok("{}")
+        Err(e) => Err(e.message)
+      }
+    }
+  }
+}
+
+fn handle_comma_rpc(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  remoting : Remoting,
+  rpc : host_connects::CommaInboundRpc,
+) -> Unit {
+  match rpc.kind {
+    RouterRead(cws, tref, after, limit) => {
+      handle_comma_router_read(w, db, data, remoting, rpc.connect_id, cws, tref, after, limit, rpc.reply)
+      return
+    }
+    RouterReadFile(cws, tref, seq, file_name, offset) => {
+      handle_comma_router_read_file(w, s, db, data, owner, remoting, rpc.connect_id, cws, tref, seq, file_name, offset, rpc.reply)
+      return
+    }
+    RouterSay(cws, tref, text, key, req, close_card, exp_seq, req_email) => {
+      handle_comma_router_say(w, s, engine, db, data, owner, remoting, rpc.connect_id, cws, tref, text, key, req, close_card, exp_seq, req_email, rpc.reply)
+      return
+    }
+    Relay(cws, station, op, task, params_j) => {
+      handle_comma_relay(w, data, remoting, rpc.connect_id, cws, station, op, task, params_j, rpc.reply)
+      return
+    }
+    _ => ()
+  }
+  let res = match rpc.kind {
+    Invite(task, tts, cws, _req, _title, rt, _model, _brt, _bprof, links_j) => handle_comma_invite(w, db, data, rpc.connect_id, cws, task, tts, rt, links_j)
+    Put(task, tts, cws, start_j, msgs_j, links_j, brt, bprof, answered) => handle_comma_put(w, s, engine, db, data, owner, rpc.connect_id, task, tts, cws, start_j, msgs_j, links_j, brt, bprof, answered)
+    Status(_task, tts, cws) => handle_comma_status(w, db, data, rpc.connect_id, tts, cws)
+    Leave(_task, tts, cws) => handle_comma_leave(w, db, data, rpc.connect_id, tts, cws)
+    VerifyTaskWorkspace(tts, cws) => handle_comma_verify_task_ws(w, db, data, rpc.connect_id, tts, cws)
+    Capabilities(_cid, cws, owner_email) => {
+      // (CMFT v2 `cmft.dispatch` served: cmft_dispatch.pion)
+      let fields : Array[(String, base_codec::Json)] = [("task_models", comma_task_models_json(data)), ("cmft_v2", base_codec::json_int(1))]
+      if owner.comma_bridge.index_kept.load() > 0 { fields.push(("stats_index", base_codec::json_int(1))) }
+      match comma_workspace_meta_json(w, data, cws) {
+        Some(meta_j) => fields.push(("stillfail_workspace", meta_j))
+        None => ()
+      }
+      match owner_active_for(owner, owner_email) {
+        Some(at_ms) => fields.push(("stillfail_owner_active_at", base_codec::json_num(at_ms.to_double())))
+        None => ()
+      }
+      Ok(base_codec::json_stringify(base_codec::json_obj(fields)))
+    }
+    PersistPeerInfo(dial_server, dial_token, prod, tenant, group) => {
+      let learned = host_connects::CommaPeerInfo::{ product: prod, tenant_name: tenant, group_name: group }
+      match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        Ok(host_connects::apply_comma_peer_info_fields(fields, rpc.connect_id, dial_server, dial_token, learned))
+      }) {
+        Ok(_) => Ok("{}")
+        Err(e) => Err(e)
+      }
+    }
+    CmftDispatch(cws, server, params) => match verify_comma_connect_scope(w, data, rpc.connect_id, cws) {
+      Ok(_) => cmft_dispatch(w, s, engine, db, owner, rpc.connect_id, cws, server, params)
+      Err(_) => Err("cmft.dispatch is not enabled on this station or workspace is out of scope")
+    }
+    RouterRead(_, _, _, _) | RouterReadFile(_, _, _, _, _) | RouterSay(_, _, _, _, _, _, _, _) | Relay(_, _, _, _, _) => Ok("{}")
+  }
+  let _ = rpc.reply.send(res)
+}
+
+fn comma_post_message(
+  w : World,
+  bridge : host_connects::CommaBridge,
+  data : String,
+  connect_id : String,
+  want_ws : String,
+  thread_ts : String,
+  session : String,
+  text : String,
+  card_opt : Option[base_codec::Json],
+  files : Array[String],
+) -> Result[String, String] {
+  let home_ws = home_workspace(w, data).unwrap_or("")
+  let store = host_connects::CommaTasksStore::load_strict(w, data + "/comma-tasks.json")?
+  let rec = match store.by_thread(connect_id, thread_ts) {
+    Some(r) => r
+    None => return Err("unknown comma task for thread " + thread_ts)
+  }
+  // (a Task another station's connect handed here: of the workspace it was handed in, asked of Comma through it)
+  let eff_ws = if rec.extra_str("relayStation") != "" {
+    if want_ws != "" && want_ws != rec.workspace { return Err("comma task belongs to a different workspace") }
+    comma_scope_of(w, data, connect_id, "", Some(rec.workspace))?.unwrap_or(rec.workspace)
+  } else {
+    let cfg = host_connects::find_connect_cfg(w, data, "comma", connect_id, want_ws, home_ws)?
+    verify_comma_connect_scope(w, data, connect_id, cfg.workspace)?.unwrap_or(home_ws)
+  }
+  let post_key = match station_sys::random_hex(16) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  let question_raw : Option[String] = match card_opt {
+    Some(c) => match host_connects::comma_question_of(c, text) {
+      Some(q) => Some(base_codec::json_stringify(q))
+      None => None
+    }
+    None => None
+  }
+  let out_files : Array[host_connects::CommaOutFile] = []
+  let mut idx = 0
+  for p in files {
+    let bytes = match station_sys::read_file_strict(p) {
+      Ok(b) => b
+      Err(_) => return Err("cannot read attachment " + p)
+    }
+    out_files.push(host_connects::CommaOutFile::{
+      index: idx,
+      name: comma_basename(p),
+      path: p,
+      size: bytes.length().to_int64(),
+    })
+    idx = idx + 1
+  }
+  let reply_ch : Channel[Result[String, String]] = Channel::new(1)
+  let cmd = host_connects::CommaOutboundCmd::PostTask(
+    eff_ws,
+    rec.task,
+    session,
+    text,
+    post_key,
+    None,
+    question_raw,
+    out_files.to_imm(),
+    reply_ch,
+  )
+  bridge.send_outbound(connect_id, move cmd)?
+  let raw = match reply_ch.recv() {
+    Some(Ok(v)) => v
+    Some(Err(e)) => return Err(e)
+    None => return Err("comma worker stopped while posting")
+  }
+  match base_codec::json_parse(raw) {
+    Ok(j) => match base_codec::json_get(j, "seq") {
+      Some(Num(d, _)) if d >= 0.0 && d.to_int64().to_double() == d => Ok(host_connects::comma_seq_ts(d.to_int64()))
+      _ => Err("Comma answered without the Message's seq")
+    }
+    Err(_) => Err("Comma answered without the Message's seq")
+  }
+}
+
+fn comma_stands_at(
+  w : World,
+  s_opt : Option[Scope],
+  bridge : host_connects::CommaBridge,
+  data : String,
+  db : sql_db::Db,
+  session_key : String,
+  about_thread_opt : Option[Int64],
+  declared : String,
+  need_text : String,
+) -> Unit {
+  let comma_decl = match declared {
+    "final" | "all_done" => "all_done"
+    "block" | "need_help" => "need_help"
+    _ => return
+  }
+  let row = match about_thread_opt {
+    Some(tid) if tid > 0L => match db.first(
+      "SELECT t.surface, t.thread_ts, COALESCE(s.ws,'') AS sws FROM threads t JOIN thread_sessions ts ON ts.thread=t.id JOIN sessions s ON s.key=ts.session WHERE t.id=?1 AND ts.session=?2 AND ts.left_at IS NULL AND t.surface LIKE 'comma:%' LIMIT 1",
+      [sql_db::int64_to_json(tid), base_codec::json_str(session_key)],
+    ) {
+      Ok(Some(r)) => r
+      _ => return
+    }
+    // P2-2: never blindly guess the most recent Comma thread when `about_thread` is absent;
+    // only proceed when the session has a single unambiguous active Comma thread.
+    _ => match db.all(
+      "SELECT t.surface, t.thread_ts, COALESCE(s.ws,'') AS sws FROM threads t JOIN thread_sessions ts ON ts.thread=t.id JOIN sessions s ON s.key=ts.session WHERE ts.session=?1 AND ts.left_at IS NULL AND t.surface LIKE 'comma:%' LIMIT 2",
+      [base_codec::json_str(session_key)],
+    ) {
+      Ok(xs) if xs.length() == 1 => xs[0]
+      _ => return
+    }
+  }
+  let surf = text_column(row, "surface")
+  if !surf.starts_with("comma:") { return }
+  let connect_id = surf.slice(6, surf.length())
+  let tts = text_column(row, "thread_ts")
+  let sws = text_column(row, "sws")
+  let eff_ws = if sws != "" { sws } else { home_workspace(w, data).unwrap_or("") }
+  let store = match host_connects::CommaTasksStore::load_strict(w, data + "/comma-tasks.json") {
+    Ok(st) => st
+    Err(e) => { io_eprintln(w, "comma standsAt load error: " + e); return }
+  }
+  let rec = match store.by_thread(connect_id, tts) {
+    Some(r) if !r.left => r
+    _ => return
+  }
+  let words = if need_text.trim() != "" {
+    need_text.trim()
+  } else if comma_decl == "all_done" {
+    "done"
+  } else {
+    "waiting for input"
+  }
+  let post_key = match station_sys::random_hex(16) { Ok(h) => h; Err(_) => "stands-" + clock_now_ms(w).to_string() }
+  let reply_ch : Channel[Result[String, String]] = Channel::new(1)
+  let empty_files : Array[host_connects::CommaOutFile] = []
+  let cmd = host_connects::CommaOutboundCmd::PostTask(
+    eff_ws,
+    rec.task,
+    session_key,
+    words,
+    post_key,
+    Some(comma_decl),
+    None,
+    empty_files.to_imm(),
+    reply_ch,
+  )
+  match bridge.send_outbound(connect_id, move cmd) {
+    Ok(_) => match s_opt {
+      Some(s) => {
+        let label = connect_id + "/" + tts
+        spawn(s, fn() -> Unit {
+          match reply_ch.recv() {
+            Some(Ok(_)) => ()
+            Some(Err(e)) => io_eprintln(w, "comma standsAt remote rejected (" + label + "): " + e)
+            None => io_eprintln(w, "comma standsAt worker closed (" + label + ")")
+          }
+        })
+      }
+      None => ()
+    }
+    Err(e) => io_eprintln(w, "comma standsAt send error (" + connect_id + "/" + tts + "): " + e)
+  }
+}

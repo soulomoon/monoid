@@ -1,0 +1,482 @@
+// A save, a player and a background fill can read different, overlapping parts of the same station file, 1:1 with
+// `client/core-ts/src/station/file-ranges.ts` `FileRanges`: the whole interval a reader asks is reserved before
+// anything is asked, each stretch either joining a request already out for it or asked anew; each reader takes its
+// slices in order as their bytes come, including what came before it joined (`heard`: how much it has had so far;
+// `sink`: its bytes handed over as they come, none kept for its answer); only the last reader to leave a range stops
+// its request.
+
+import "i18n"
+import "protocol"
+
+/// What the station says a file is as it answers a part: its type, whole size and (a drive's) version.
+pub struct PartHead {
+  pub type_ : String
+  pub total : Int64
+  pub mtime : Option[Int64]
+}
+
+/// A part as the station answered it.
+pub struct PartGot {
+  pub head : PartHead
+  pub bytes : Bytes
+}
+
+/// Why a station's file was not had: the error, and the status the station answered with (0: it did not answer).
+pub struct FileFail {
+  pub error : protocol::CoreError
+  pub status : Int
+}
+
+fn same_head(a : PartHead, b : PartHead) -> Bool {
+  let m = match (a.mtime, b.mtime) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+  a.total == b.total && m
+}
+
+/// One request of a stretch of a file (`file-ranges.ts` `Fetch`): from `at`, `length` bytes; its bytes to `take` as
+/// they come, what the station says the file is to `said` as its answer begins, and its end to `done` once (what the
+/// station said, or why not). What it gives back stops it (nothing more given after).
+pub struct RangeFetch {
+  /// `run(at, length, no_hedge, take, said, done)`: `no_hedge`, a read kept up in the background (`fill.ts`), which keeps
+  /// no station active (`requests.ts` `NO_HEDGE`).
+  pub run : (Int64, Int64, Bool, (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit)
+}
+
+struct FileRange {
+  at : Int64
+  end : Int64
+  mut users : Int
+  no_hedge : Bool
+  mut started : Bool
+  mut head : Option[PartHead]
+  mut loaded : Int64
+  pieces : Array[(Int64, Bytes)]
+  listeners : Map[Int, () -> Unit]
+  mut next_listener : Int
+  mut result : Option[Result[PartHead, FileFail]]
+  mut stop : Option[() -> Unit]
+}
+
+struct RangeSlice {
+  range : FileRange
+  at : Int64
+  end : Int64
+}
+
+/// A read under way (`read`): `cancel` leaves its ranges (stopping those no one else reads) and answers nothing.
+pub struct RangeRead {
+  mut done : Bool
+  mut leave : () -> Unit
+}
+
+pub fn RangeRead::cancel(self : RangeRead) -> Unit {
+  if self.done {
+    return
+  }
+  self.done = true
+  (self.leave)()
+}
+
+pub struct FileRanges {
+  files : Map[String, Array[FileRange]]
+}
+
+pub fn FileRanges::new() -> FileRanges {
+  FileRanges::{ files: Map::new() }
+}
+
+fn FileRange::notify(self : FileRange) -> Unit {
+  let keys = self.listeners.keys()
+  for i in 0..<keys.length() {
+    match self.listeners.get(keys[i]) {
+      Some(f) => f()
+      None => ()
+    }
+  }
+}
+
+/// Every range let go at once (the account they were read for no longer mounted): each request stopped, every reader
+/// still waiting on one answered `err`.
+pub fn FileRanges::clear(self : FileRanges, err : FileFail) -> Unit {
+  let keys = self.files.keys()
+  let ranges : Array[FileRange] = []
+  for i in 0..<keys.length() {
+    match self.files.get(keys[i]) {
+      Some(a) => {
+        for j in 0..<a.length() {
+          ranges.push(a[j])
+        }
+      }
+      None => ()
+    }
+  }
+  self.files.clear()
+  for i in 0..<ranges.length() {
+    let r = ranges[i]
+    match r.stop {
+      Some(stop) => {
+        r.stop = None
+        stop()
+      }
+      None => ()
+    }
+    if r.result.is_none() {
+      r.result = Some(Err(err))
+      r.notify()
+    }
+  }
+}
+
+/// How many ranges of `key` are reserved now (tests).
+pub fn FileRanges::active(self : FileRanges, key : String) -> Int {
+  match self.files.get(key) {
+    Some(a) => a.length()
+    None => 0
+  }
+}
+
+fn FileRanges::start(self : FileRanges, range : FileRange, fetch : RangeFetch) -> Unit {
+  let _ = self
+  if range.started {
+    return
+  }
+  range.started = true
+  let stop = (fetch.run)(
+    range.at,
+    range.end - range.at,
+    range.no_hedge,
+    fn(bytes : Bytes) -> Unit {
+      if range.result.is_some() || bytes.length() == 0 {
+        return
+      }
+      range.pieces.push((range.at + range.loaded, bytes))
+      range.loaded = range.loaded + bytes.length().to_int64()
+      range.notify()
+    },
+    fn(head : PartHead) -> Unit {
+      if range.result.is_some() {
+        return
+      }
+      range.head = Some(head)
+      range.notify()
+    },
+    fn(r : Result[PartHead, FileFail]) -> Unit {
+      if range.result.is_some() {
+        return
+      }
+      range.result = Some(r)
+      range.stop = None
+      range.notify()
+    },
+  )
+  if range.result.is_none() {
+    range.stop = Some(stop)
+  }
+}
+
+fn FileRanges::reserve(self : FileRanges, key : String, from : Int64, end : Int64, no_hedge : Bool) -> Array[RangeSlice] {
+  let active = match self.files.get(key) {
+    Some(a) => a
+    None => {
+      let a : Array[FileRange] = []
+      self.files.set(key, a)
+      a
+    }
+  }
+  let slices : Array[RangeSlice] = []
+  let mut at = from
+  while true {
+    let mut cover : Option[FileRange] = None
+    let mut next = end
+    for i in 0..<active.length() {
+      let range = active[i]
+      if !no_hedge && range.no_hedge {
+        continue
+      }
+      if range.at <= at && at < range.end {
+        cover = Some(range)
+        break
+      }
+      if range.at > at && range.at < next {
+        next = range.at
+      }
+    }
+    let c = match cover {
+      Some(r) => r
+      None => {
+        let r = FileRange::{
+          at: at,
+          end: next,
+          users: 0,
+          no_hedge: no_hedge,
+          started: false,
+          head: None,
+          loaded: 0L,
+          pieces: [],
+          listeners: Map::new(),
+          next_listener: 0,
+          result: None,
+          stop: None,
+        }
+        active.push(r)
+        r
+      }
+    }
+    c.users += 1
+    let until = if end < c.end { end } else { c.end }
+    slices.push(RangeSlice::{ range: c, at: at, end: until })
+    at = until
+    if at >= end {
+      break
+    }
+  }
+  slices
+}
+
+fn FileRanges::release(self : FileRanges, key : String, slices : Array[RangeSlice]) -> Unit {
+  let active = match self.files.get(key) {
+    Some(a) => a
+    None => return
+  }
+  let last : Array[FileRange] = []
+  for i in 0..<slices.length() {
+    let r = slices[i].range
+    r.users -= 1
+    if r.users == 0 {
+      last.push(r)
+    }
+  }
+  let keep : Array[FileRange] = []
+  for i in 0..<active.length() {
+    if active[i].users > 0 {
+      keep.push(active[i])
+    }
+  }
+  active.clear()
+  for i in 0..<keep.length() {
+    active.push(keep[i])
+  }
+  if active.length() == 0 {
+    self.files.remove(key)
+  }
+  for i in 0..<last.length() {
+    match last[i].stop {
+      Some(stop) => {
+        last[i].stop = None
+        stop()
+      }
+      None => ()
+    }
+  }
+}
+
+/// `length` bytes of the file `key` from `at`, each stretch shared with whatever else reads it (`fetch` asks the
+/// station for one not yet asked): what the station says the file is and the bytes (none with `sink`, which is handed
+/// them as they come; `heard` told how many came so far; `said` what the station says the file is, once, as it is
+/// first said), or why not. A part whose answer says another file than one
+/// before it fails `changed`. Answered once, unless cancelled first.
+pub fn FileRanges::read(
+  self : FileRanges,
+  key : String,
+  at : Int64,
+  length : Int64,
+  fetch : RangeFetch,
+  no_hedge : Bool,
+  lang : String,
+  k : (Result[PartGot, FileFail]) -> Unit,
+  heard : Option[(Int64) -> Unit] = None,
+  sink : Option[(Bytes) -> Unit] = None,
+  said : Option[(PartHead) -> Unit] = None,
+) -> RangeRead {
+  let end = at + if length > 0L { length } else { 0L }
+  // (none asked for is asked of the station all the same, as `file-ranges.ts` does: what it says the file is)
+  let slices = self.reserve(key, at, end, no_hedge)
+  let handle = RangeRead::{ done: false, leave: fn() -> Unit { () } }
+  let detach : Array[() -> Unit] = [fn() -> Unit { () }]
+  handle.leave = fn() -> Unit {
+    (detach[0])()
+    self.release(key, slices)
+  }
+  let chunks : Array[Bytes] = []
+  let held : Array[PartHead] = []
+  let loaded : Array[Int64] = [0L]
+  let finish = fn(r : Result[PartGot, FileFail]) -> Unit {
+    if handle.done {
+      return
+    }
+    handle.done = true
+    (detach[0])()
+    self.release(key, slices)
+    k(r)
+  }
+  let changed = fn() -> Unit {
+    finish(Err(FileFail::{ error: protocol::CoreError::{ code: "changed", message: i18n_file_unreadable(lang) }, status: 0 }))
+  }
+  // (what the station says the file is: the first said, or whether a later one says the same)
+  let receive_head = fn(next : PartHead) -> Bool {
+    if held.length() > 0 {
+      return same_head(held[0], next)
+    }
+    held.push(next)
+    match said {
+      Some(f) => f(next)
+      None => ()
+    }
+    true
+  }
+  let rr = RangeReading::{ key, at, fetch, heard, sink, slices, handle, detach, chunks, held, loaded, finish, changed, receive_head }
+  self.read_step(rr, 0)
+  handle
+}
+
+/// What a `read` carries from one slice to the next.
+struct RangeReading {
+  key : String
+  at : Int64
+  fetch : RangeFetch
+  heard : Option[(Int64) -> Unit]
+  sink : Option[(Bytes) -> Unit]
+  slices : Array[RangeSlice]
+  handle : RangeRead
+  /// What stops the slice read now listening to its range.
+  detach : Array[() -> Unit]
+  chunks : Array[Bytes]
+  held : Array[PartHead]
+  loaded : Array[Int64]
+  finish : (Result[PartGot, FileFail]) -> Unit
+  changed : () -> Unit
+  receive_head : (PartHead) -> Bool
+}
+
+/// `read`'s slice `i` listened to until it is had, then the next, a call of its own each (never a closure kept where it
+/// reads itself back, which would keep the read and its ranges for good).
+fn FileRanges::read_step(self : FileRanges, rr : RangeReading, i : Int) -> Unit {
+  let at = rr.at
+  let fetch = rr.fetch
+  let heard = rr.heard
+  let sink = rr.sink
+  let slices = rr.slices
+  let handle = rr.handle
+  let detach = rr.detach
+  let chunks = rr.chunks
+  let held = rr.held
+  let loaded = rr.loaded
+  let finish = rr.finish
+  let changed = rr.changed
+  let receive_head = rr.receive_head
+  if handle.done {
+    return
+  }
+  if i >= slices.length() {
+    if held.length() == 0 {
+      finish(Ok(PartGot::{ head: PartHead::{ type_: "", total: at, mtime: None }, bytes: Bytes::new(0) }))
+    } else {
+      finish(Ok(PartGot::{ head: held[0], bytes: join_chunks(chunks) }))
+    }
+    return
+  }
+  let s = slices[i]
+  let range = s.range
+  let index : Array[Int] = [0]
+  let over : Array[Bool] = [false]
+  let lid = range.next_listener
+  range.next_listener = lid + 1
+  detach[0] = fn() -> Unit { range.listeners.remove(lid) }
+  // (each piece of the range in turn, the part of it within this slice, to the reader; then whether the slice is had)
+  let drain = fn() -> Unit {
+    if handle.done || over[0] {
+      return
+    }
+    match range.head {
+      Some(h) => if !receive_head(h) {
+        over[0] = true
+        changed()
+        return
+      }
+      None => ()
+    }
+    while index[0] < range.pieces.length() {
+      let (pat, pbytes) = range.pieces[index[0]]
+      index[0] = index[0] + 1
+      let left = if s.at > pat { (s.at - pat).to_int() } else { 0 }
+      let want = (s.end - pat).to_int64()
+      let right = if want < pbytes.length().to_int64() { want.to_int() } else { pbytes.length() }
+      if right <= left {
+        continue
+      }
+      let piece = pbytes.slice(left, right)
+      match sink {
+        Some(f) => f(piece)
+        None => chunks.push(piece)
+      }
+      loaded[0] = loaded[0] + piece.length().to_int64()
+      match heard {
+        Some(f) => f(loaded[0])
+        None => ()
+      }
+      if handle.done {
+        return
+      }
+    }
+    match range.result {
+      Some(Err(e)) => {
+        over[0] = true
+        finish(Err(e))
+        return
+      }
+      _ => ()
+    }
+    let ended = match range.result {
+      Some(Ok(h)) => Some(h)
+      // (a slice short of its range's end is had once its bytes came: the rest is another reader's)
+      _ => if s.end < range.end && range.at + range.loaded >= s.end { range.head } else { None }
+    }
+    match ended {
+      None => ()
+      Some(h) => {
+        over[0] = true
+        (detach[0])()
+        if !receive_head(h) {
+          changed()
+          return
+        }
+        // (short of what was asked, or the file ends here: nothing past it)
+        if loaded[0] < s.end - at || s.end >= h.total {
+          finish(Ok(PartGot::{ head: held[0], bytes: join_chunks(chunks) }))
+          return
+        }
+        self.read_step(rr, i + 1)
+      }
+    }
+  }
+  range.listeners.set(lid, drain)
+  self.start(range, fetch)
+  drain()
+}
+
+fn join_chunks(pieces : Array[Bytes]) -> Bytes {
+  if pieces.length() == 1 {
+    return pieces[0]
+  }
+  let mut n = 0
+  for i in 0..<pieces.length() {
+    n += pieces[i].length()
+  }
+  let out = Bytes::new(n)
+  let mut o = 0
+  for i in 0..<pieces.length() {
+    let p = pieces[i]
+    for j in 0..<p.length() {
+      out[o + j] = p[j]
+    }
+    o += p.length()
+  }
+  out
+}
+
+fn i18n_file_unreadable(lang : String) -> String {
+  i18n::tr(lang, "station.core.fileUnreadable", [])
+}

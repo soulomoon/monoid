@@ -216,16 +216,50 @@ server.on("upgrade", (req, socket, head) => {
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
 });
-server.listen(port, "127.0.0.1", () => console.log(`READY still.fail cloud (dev) on :${port}`));
+function listen(s: ReturnType<typeof createServer>, listenPort: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (err: Error) => {
+      s.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      s.off("error", onError);
+      resolve();
+    };
+    s.once("error", onError);
+    s.once("listening", onListening);
+    s.listen(listenPort, "127.0.0.1");
+  });
+}
+
 // The console's events socket goes to miniflare as the main one's does (its lists read again as they change).
 const adminServer = createServer(handle(adminOrigin));
 adminServer.on("upgrade", (req, socket, head) => server.emit("upgrade", Object.assign(req, { as: adminOrigin }), socket, head));
-adminServer.listen(adminPort, "127.0.0.1", () => console.log(`READY admin console (dev) on :${adminPort}`));
-createServer(handle(previewOrigin)).listen(previewPort, "127.0.0.1", () => console.log(`READY preview host (dev) on :${previewPort}`));
+const previewServer = createServer(handle(previewOrigin));
 // The test channel's events socket goes to miniflare as the main one's does.
 const betaServer = createServer(handle(betaOrigin));
 betaServer.on("upgrade", (req, socket, head) => server.emit("upgrade", req, socket, head));
-betaServer.listen(betaPort, "127.0.0.1", () => console.log(`READY beta (dev) on :${betaPort}`));
+
+// Bind every listener before announcing READY so callers never send HTTP requests to a dev cloud that is about to
+// crash on a secondary port's EADDRINUSE (e.g. pion-station-main 46645804469's login-peer-e2e ECONNRESET).
+try {
+  await Promise.all([
+    listen(server, port),
+    listen(adminServer, adminPort),
+    listen(previewServer, previewPort),
+    listen(betaServer, betaPort),
+  ]);
+} catch (err) {
+  for (const s of [server, adminServer, previewServer, betaServer]) {
+    if (s.listening) s.close();
+  }
+  await h.close().catch(() => {});
+  throw err;
+}
+console.log(`READY still.fail cloud (dev) on :${port}`);
+console.log(`READY admin console (dev) on :${adminPort}`);
+console.log(`READY preview host (dev) on :${previewPort}`);
+console.log(`READY beta (dev) on :${betaPort}`);
 
 /** An account as the web app kept it in localStorage (what `migrate` takes). */
 async function signIn(user: string) {

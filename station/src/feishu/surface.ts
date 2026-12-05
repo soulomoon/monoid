@@ -143,6 +143,22 @@ export class FeishuSurface extends ConnectedSurface {
   private asked = new Map<string, Asked>();
   private parts = new Parts();
   private catchUps = new Map<string, { since: number; through: number; token: string }>();
+  /// What it is doing that writes where its chats' words go (an event taken, a catch-up, a conversation begun): `stop`
+  /// waits for all of it, so that once a connect is stopped to move (connects/workspace.ts `move`) its part of
+  /// feishu-threads.json stays as it is.
+  private readonly writing = new Set<Promise<unknown>>();
+
+  private tracked<T>(work: Promise<T>): Promise<T> {
+    this.writing.add(work);
+    void work.then(() => this.writing.delete(work), () => this.writing.delete(work));
+    return work;
+  }
+
+  /// Stopped: its socket closed, then what it was taking or reading kept to its end, nothing more begun.
+  override async stop() {
+    await super.stop();
+    while (this.writing.size > 0) await Promise.allSettled([...this.writing]);
+  }
 
   constructor(options: FeishuSurfaceOptions) {
     if (options.appId === "" || options.appSecret === "") throw new Error("feishu.appId and feishu.appSecret are required");
@@ -189,6 +205,7 @@ export class FeishuSurface extends ConnectedSurface {
     const ping = (socket: WebSocket) => socket.send(encode({ seqId: 0n, logId: 0n, service, method: CONTROL, headers: [["type", "ping"]] }));
     return this.socketTo(url, {
       opened: (socket) => {
+        if (this.stopped) return;
         try {
           ping(socket);
           socket.ping();
@@ -197,6 +214,7 @@ export class FeishuSurface extends ConnectedSurface {
       },
       ping,
       message: (socket, data, { now }) => {
+        if (this.stopped) return;
         let frame: Frame;
         try {
           frame = decode(new Uint8Array(data as Buffer));
@@ -230,7 +248,13 @@ export class FeishuSurface extends ConnectedSurface {
   }
 
   /// One event, kept: a message goes to the hub; a card's answer too, and Feishu is answered with the card as it is now.
-  async take(envelope: Json, handler: Handler): Promise<Json> {
+  /// Refused once stopped (not acknowledged: Feishu gives it again, to the connection that runs it then).
+  take(envelope: Json, handler: Handler): Promise<Json> {
+    if (this.stopped) return Promise.reject(new Error("this Feishu connect has stopped"));
+    return this.tracked(this.taken(envelope, handler));
+  }
+
+  private async taken(envelope: Json, handler: Handler): Promise<Json> {
     const type = text(envelope?.header?.event_type);
     const tenant = text(envelope?.header?.tenant_key);
     if (tenant !== "" && this.me !== null && this.me.teamId === "") this.me = { ...this.me, teamId: tenant };
@@ -261,7 +285,12 @@ export class FeishuSurface extends ConnectedSurface {
 
   /// What was said in the chats with a conversation while the station was not connected (Feishu keeps no events for a
   /// connection that is not there), heard as if it had come: the store keeps each message once.
-  async catchUp(handler: Handler) {
+  catchUp(handler: Handler): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return this.tracked(this.catchingUp(handler));
+  }
+
+  private async catchingUp(handler: Handler) {
     // Hold every chat before the first request: live messages can arrive while another chat is being read.
     const chats = this.threads.conversations(this.connect).filter(([, since]) => since > 0)
       .map(([chat, since]) => {
@@ -275,7 +304,7 @@ export class FeishuSurface extends ConnectedSurface {
       for (const run of chats) {
         const { chat, read } = run;
         const forget = () => { if (this.catchUps.get(chat) === read) this.catchUps.delete(chat); };
-        for (let page = 0; page < 10; page++) {
+        for (let page = 0; page < 10 && !this.stopped; page++) {
           let d: Json;
           try {
             d = (await this.client.api("GET", "/open-apis/im/v1/messages", null, { container_id_type: "chat", container_id: chat, start_time: String(Math.floor(read.since / 1000)), sort_type: "ByCreateTimeAsc", page_size: "50", ...(read.token ? { page_token: read.token } : {}) }))?.data ?? {};
@@ -284,13 +313,17 @@ export class FeishuSurface extends ConnectedSurface {
             forget();
             throw error;
           }
+          // (stopped meanwhile: what is left is read by the connection that runs it next, from the position kept)
+          let cut = false;
           for (const item of Array.isArray(d.items) ? d.items : []) {
+            if (this.stopped) { cut = true; break; }
             const m = messageOf(listedAsEvent(item), this.botUserId());
             if (m !== null && m.at > read.since) {
               await this.heard(m, handler);
               read.through = Math.max(read.through, m.at);
             }
           }
+          if (cut) break;
           // Advance only after the entire page was kept. A handler failure re-reads this page, including its remainder.
           if (d.has_more !== true) { run.complete = true; forget(); break; }
           const token = text(d.page_token);
@@ -482,18 +515,72 @@ export class FeishuSurface extends ConnectedSurface {
     return `${app}/client/chat/open?openChatId=${encodeURIComponent(thread.channel)}`;
   }
 
-  /// A new message in the chat, as the agent's words are (rich text, or a question's card), its files after it: in a topic
-  /// group a topic of its own; elsewhere the chat's conversation from now on, as a new one asked for in it begins
-  /// (「会话怎么分」), or in thread mode a thread of its own. Every file is uploaded before anything is sent, as `post`'s.
-  async begin(chat: string, message: string, _title?: string, files: Attachment[] = [], card?: Json | null): Promise<{ thread: ThreadRef; ts: string }> {
+  /// Resolves an email address to a Feishu `open_id` for proactive DMs, surfacing scope or lookup errors clearly.
+  private async resolveDirectOpenId(target: string): Promise<string> {
+    if (/^ou_[A-Za-z0-9]+$/.test(target)) return target;
+    const email = target.trim().toLowerCase();
+    const cached = await this.userOf(email);
+    if (cached !== null) return cached;
+    let d: Json;
+    try {
+      d = (await this.client.api("POST", "/open-apis/contact/v3/users/batch_get_id", { emails: [email] }, { user_id_type: "open_id" }))?.data ?? {};
+    } catch (error) {
+      throw new Error(`cannot look up Feishu user by email ${email}: ${(error as Error).message} (enable contact:user.id:readonly or pass their ou_… open_id directly)`);
+    }
+    const found = (Array.isArray(d.user_list) ? d.user_list : []).find((u: any) => text(u?.email).toLowerCase() === email);
+    const id = text(found?.user_id);
+    if (id === "") throw new Error(`no Feishu user found for email ${email}`);
+    return id;
+  }
+
+  /// A new message in the chat (by `oc_…` chat_id) or a proactive direct message (by `ou_…` open_id or email), as the
+  /// agent's words are (rich text, or a question's card), its files after it: in a topic group a topic of its own; in a
+  /// direct chat with `directThreads` on, a thread of its own (`joined: true`); in a flat direct chat (`directThreads`
+  /// off), inserted without clobbering any active conversation (`joined: false`, handled as a cross-session note). Every
+  /// file is uploaded before anything is sent, as `post`'s.
+  begin(chat: string, message: string, title?: string, files: Attachment[] = [], card?: Json | null): Promise<{ thread: ThreadRef; ts: string; joined?: boolean }> {
+    if (this.stopped) return Promise.reject(new Error("this Feishu connect has stopped: it may be moving to another station, try again"));
+    return this.tracked(this.beginning(chat, message, title, files, card));
+  }
+
+  private async beginning(chat: string, message: string, _title?: string, files: Attachment[] = [], card?: Json | null): Promise<{ thread: ThreadRef; ts: string; joined?: boolean }> {
     const lang = stationLang();
     const question = card && (card.type === "options" || card.type === "text") ? card : null;
+    const direct = !/^oc_[A-Za-z0-9]+$/.test(chat);
+    if (direct && question !== null && !this.directThreads) {
+      throw new Error("cannot attach an interactive card when messaging a Feishu user by open_id/email while directThreads is off (their reply goes to their own DM session); ask in plain text or turn on directThreads");
+    }
+    const openId = direct ? await this.resolveDirectOpenId(chat) : null;
     // (a question's buttons name the thread they answer in, known once its message is: changed to it then)
     const sends: [string, string][] = question ? [["interactive", inline(questionCard(message, question, "", lang))]] : textPosts(message).map((p) => ["post", p]);
     if (sends.length === 0 && files.length === 0) throw new Error("nothing to post");
     const uploaded = await this.upload(files);
-    const { topics, p2p } = await this.chatInfo(chat);
     const all = [...sends, ...uploaded];
+    if (direct) {
+      const first = (await this.client.api("POST", "/open-apis/im/v1/messages", { receive_id: openId!, msg_type: all[0]![0], content: all[0]![1] }, { receive_id_type: "open_id" }))?.data ?? {};
+      const id = text(first.message_id);
+      if (id === "") throw new Error("feishu gave no message_id");
+      let chatId = text(first.chat_id);
+      if (chatId === "") chatId = text((await this.client.api("GET", `/open-apis/im/v1/messages/${encodeURIComponent(id)}`))?.data?.items?.[0]?.chat_id);
+      if (chatId === "") throw new Error("feishu gave no chat_id");
+      this.chats.set(chatId, { name: null, topics: false, p2p: true });
+      if (this.directThreads) {
+        this.threads.heardTopic(this.connect, id, id);
+        const thread: ThreadRef = { channel: chatId, threadTs: id };
+        if (question) {
+          this.ask(id, message, question, thread.threadTs);
+          if (question.type === "options") await this.client.api("PATCH", `/open-apis/im/v1/messages/${encodeURIComponent(id)}`, { content: inline(questionCard(message, question, thread.threadTs, lang)) });
+        }
+        for (const [msgType, content] of all.slice(1)) await this.send(thread, msgType, content);
+        return { thread, ts: id, joined: true };
+      }
+      const current = this.threads.current(this.connect, chatId);
+      if (current === null) this.threads.begin(this.connect, chatId, id);
+      const thread: ThreadRef = { channel: chatId, threadTs: current ?? id };
+      for (const [msgType, content] of all.slice(1)) await this.send(thread, msgType, content);
+      return { thread, ts: id, joined: false };
+    }
+    const { topics, p2p } = await this.chatInfo(chat);
     const first = (await this.client.api("POST", "/open-apis/im/v1/messages", { receive_id: chat, msg_type: all[0]![0], content: all[0]![1] }, { receive_id_type: "chat_id" }))?.data ?? {};
     const id = text(first.message_id);
     if (id === "") throw new Error("feishu gave no message_id");

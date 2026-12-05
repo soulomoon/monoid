@@ -1,0 +1,232 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "http"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+struct SigninHeld {
+  attempt : String
+  values : host_connects::SigninValues
+  rule : Option[host_connects::SigninLoginRule]
+  used : ImmArray[String]
+  until : Int64
+  stop : host_runtime::CancelToken
+}
+
+struct SiteSigninFill {
+  connects : host_connects::ConnectsHandle
+  box : host_runtime::Mailbox[Request]
+  id : String
+  session : String
+  target : String
+  origin : String
+  site : String
+  held : SigninHeld
+}
+
+pub struct SiteSigninFilled {
+  attempt : String
+  id : String
+  session : String
+  typed : host_connects::SigninTyped
+}
+
+fn SiteSigninFill::run(self : SiteSigninFill, w : World) -> Unit {
+  let held = self.held
+  let typed = match self.connects.fill_signin_page(w,self.session,self.target,self.site,self.origin,held.values,held.used,held.rule,held.stop) {
+    Ok(typed) => typed
+    Err(_) => host_connects::SigninTyped::{state:"person",why:"stuck",used:held.used}
+  }
+  if self.box.send(Request::SiteSigninFilled(SiteSigninFilled::{attempt:held.attempt,id:self.id,session:self.session,typed})) { wake() }
+}
+
+fn signin_by_id(db : sql_db::Db, id : String) -> Option[base_codec::Json] {
+  match db.first("SELECT body FROM signin_asks WHERE id=?1 LIMIT 1",[base_codec::json_str(id)]) {
+    Ok(Some(row)) => match base_codec::json_parse(text_column(row,"body")) { Ok(doc) => Some(doc); Err(_) => None }
+    _ => None
+  }
+}
+
+fn drop_signin_values(owner : TurnOwner, id : String) -> Unit {
+  if let Some(held) = owner.signin_values.get(id) { host_runtime::cancel(held.stop) }
+  let _ = owner.signin_values.remove(id)
+}
+
+fn drop_signin_values_if_filling(owner : TurnOwner, row : base_codec::Json) -> Unit {
+  if field(row,"status") != "filling" { return }
+  if let Some(held) = owner.signin_values.get(field(row,"id")) { host_runtime::cancel(held.stop) }
+}
+
+fn signin_values_delay(owner : TurnOwner, now : Int64) -> Int64 {
+  let mut left = -1L
+  for id in owner.signin_values.keys() {
+    let held = owner.signin_values[id]
+    let due = held.until-now
+    if due <= 0L { drop_signin_values(owner,id) }
+    else if left < 0L || due < left { left = due }
+  }
+  left
+}
+
+fn signin_say(w : World, db : sql_db::Db, owner : TurnOwner, row : base_codec::Json, words : String) -> Unit {
+  let session = field(row,"session")
+  notify_session(w,db,session,words)
+  if owner.box.try_send(Request::Notified(session)) { wake() }
+}
+
+fn signin_set(w : World, db : sql_db::Db, owner : TurnOwner, row : base_codec::Json, status : String, why : String = "", close : Bool = false) -> host_http::Reply {
+  match signin_record_state(db,clock_now_ms(w),row,status,why=why,close=close,box=Some(owner.box)) {
+    Ok(_) => reply(200,"{\"ok\":true}")
+    Err(e) => signin_refused(e)
+  }
+}
+
+fn end_archived_site_signins(w : World, db : sql_db::Db, owner : TurnOwner, session : String) -> Unit {
+  let rows = match db.all("SELECT id,body FROM signin_asks WHERE session=?1 AND status IN ('pending','filling','code','person','left') ORDER BY rowid",[base_codec::json_str(session)]) {
+    Ok(rows) => rows
+    Err(e) => { io_eprintln(w,"could not read an archived chat's sign-in requests: "+e.message); return }
+  }
+  let now = clock_now_ms(w)
+  for row in rows {
+    let id = text_column(row,"id")
+    drop_signin_values(owner,id)
+    let body = signin_parse_json_or(text_column(row,"body"),base_codec::json_obj([("id",base_codec::json_str(id))]))
+    if let Err(e) = signin_record_state(db,now,body,"ended",close=true,box=Some(owner.box)) {
+      io_eprintln(w,"could not close an archived chat's sign-in request: "+e)
+    }
+  }
+}
+
+fn signin_live_session(db : sql_db::Db, session : String) -> Bool {
+  db.first("SELECT 1 FROM sessions WHERE key=?1 AND archived_at IS NULL LIMIT 1",[base_codec::json_str(session)]) is Ok(Some(_))
+}
+
+fn site_signin_filled(w : World, db : sql_db::Db, owner : TurnOwner, result : SiteSigninFilled) -> Unit {
+  if !signin_live_session(db,result.session) { return }
+  let row = match signin_by_id(db,result.id) { Some(row) if field(row,"status") == "filling" && field(row,"session") == result.session => row; _ => return }
+  let held = match owner.signin_values.get(result.id) { Some(held) if held.attempt == result.attempt && !host_runtime::cancelled(held.stop) => held; _ => return }
+  owner.signin_values.set(result.id,SigninHeld::{ ..held, used:result.typed.used })
+  let rep = signin_set(w,db,owner,row,result.typed.state,why=result.typed.why)
+  if rep.status == 200 && result.typed.state == "left" {
+    signin_say(w,db,owner,row,"The sign-in to "+field(row,"site")+" left its sign-in page on tab "+field(row,"tab")+". Look whether it is signed in, then call sign_in with done: true or stuck.")
+  }
+}
+
+fn signin_fill_fields(args : base_codec::Json) -> host_connects::SigninValues {
+  let accepted = fn(key : String) -> String {
+    let s = field(args,key)
+    if s.length() <= 4096 { s } else { "" }
+  }
+  host_connects::SigninValues::{username:accepted("username"),password:accepted("password"),code:accepted("code")}
+}
+
+fn signin_fill_queue(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, connects : host_connects::ConnectsHandle, row : base_codec::Json, held : SigninHeld) -> host_http::Reply {
+  let id = field(row,"id")
+  let was = field(row,"status")
+  let rep = signin_set(w,db,owner,row,"filling")
+  if rep.status != 200 { return rep }
+  let job = SiteSigninFill::{connects,box:owner.box,id,session:field(row,"session"),target:field(row,"tab"),origin:field(row,"origin"),site:field(row,"site"),held}
+  if !pool.submit(SiteSigninFill(job)) {
+    let _ = signin_set(w,db,owner,row,was)
+    return signin_refused("the station is busy; try filling again")
+  }
+  drop_signin_values(owner,id)
+  owner.signin_values.set(id,held)
+  rep
+}
+
+fn signin_fill_start(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, connects : Option[host_connects::ConnectsHandle], row : base_codec::Json, action : String, args : base_codec::Json) -> host_http::Reply {
+  if field(row,"status") == "filling" { return signin_refused("the sign-in is being filled") }
+  let id = field(row,"id")
+  if owner.signin_values.length() >= 128 && !owner.signin_values.contains(id) { return signin_refused("too many sign-ins are being filled") }
+  let connects = match connects { Some(c) => c; None => return signin_refused("the station's browser is unavailable") }
+  let given = signin_fill_fields(args)
+  if given.username == "" && given.password == "" && given.code == "" { return signin_refused("nothing to fill: give username, password or code") }
+  let now = clock_now_ms(w)
+  let _ = signin_values_delay(owner,now)
+  let before = owner.signin_values.get(id)
+  let fields = match row { Obj(fields) => fields; _ => [] }
+  let mut rule : Option[host_connects::SigninLoginRule] = None
+  if action == "fill-for" {
+    let raw = prop(args,"rule")
+    let login = host_connects::signin_login_rule(field(raw,"uri"),station_common::json_int_field(raw,"match").unwrap_or(-1))
+    if login.is_none() || !(prop(args,"site") is Str(_)) { return signin_refused("give site and rule: {uri, match: 0 or 1}") }
+    if prop(row,"farview") is Bool(true) { return signin_refused_as("signin_farview_unsupported","Bitwarden autofill is not available in Farview yet: switch this chat's browser to Chrome, or sign in on the screen.") }
+    if field(row,"origin") == "" { return signin_refused("the sign-in has no exact origin to fill") }
+    if field(args,"site") != field(row,"origin") { return signin_refused("the sign-in is for "+field(row,"origin")+", not "+field(args,"site")) }
+    if given.password == "" { return signin_refused("a password manager's login gives its password") }
+    rule = login
+    base_codec::json_obj_set(fields,"byLogin",base_codec::json_bool(true))
+  } else if prop(row,"byLogin") is Bool(true) {
+    if given.username != "" || given.password != "" { return signin_refused("the sign-in was filled from a password manager's login: only another such login (fill-for) replaces it") }
+    if let Some(held) = before { rule = held.rule }
+    if rule.is_none() { return signin_refused("the password manager's login is no longer held: pick it again on the card") }
+  }
+  let merged = match before {
+    Some(held) if action != "fill-for" => host_connects::SigninValues::{
+      username:if given.username == "" { held.values.username } else { given.username },
+      password:if given.password == "" { held.values.password } else { given.password },
+      code:if given.code == "" { held.values.code } else { given.code },
+    }
+    _ => given
+  }
+  let used : Array[String] = []
+  if let Some(held) = before {
+    if action != "fill-for" {
+      for kind in held.used { if kind != "code" || given.code == "" { used.push(kind) } }
+    }
+  }
+  if let Some(Bool(keep)) = base_codec::json_get(args,"keep") { base_codec::json_obj_set(fields,"keep",base_codec::json_bool(keep)) }
+  if !(prop(base_codec::json_obj(fields),"keep") is Bool(_)) { base_codec::json_obj_set(fields,"keep",base_codec::json_bool(true)) }
+  let attempt = match station_sys::random_hex(12) { Ok(token) => token; Err(_) => return signin_refused("could not start the sign-in") }
+  let held = SigninHeld::{attempt,values:merged,rule,used:used.to_imm(),until:now+900000L,stop:host_runtime::CancelToken::new()}
+  signin_fill_queue(w,db,owner,pool,connects,base_codec::json_obj(fields),held)
+}
+
+fn site_signin_member(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, connects : Option[host_connects::ConnectsHandle], ask : host_mesh::MemberAsk, path : String) -> host_http::Reply {
+  let parts = path.split("/")
+  if ask.method != "POST" || parts.length() != 5 { return said(404,"no such sign-in route") }
+  let id = http::url_decode(parts[3].replace("+","%2B"))
+  site_signin_member_action(w,db,owner,pool,connects,id,parts[4],ask.viewer.email,ask.viewer.workspace,ask.json())
+}
+
+fn site_signin_member_action(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, connects : Option[host_connects::ConnectsHandle], id : String, action : String, email : String, workspace : String, args : base_codec::Json) -> host_http::Reply {
+  let row = match signin_by_id(db,id) { Some(row) => row; None => return signin_refused("no such sign-in") }
+  let session = field(row,"session")
+  let session_row = match db.first("SELECT ws FROM sessions WHERE key=?1 AND archived_at IS NULL LIMIT 1",[base_codec::json_str(session)]) {
+    Ok(Some(row)) => row
+    _ => return signin_refused("no such sign-in")
+  }
+  let ws = match sql_db::row_val(session_row,"ws") { Str(ws) => ws; _ => home_workspace(w,owner.data).unwrap_or("") }
+  if ws == "" || ws != workspace { return signin_refused("no such sign-in") }
+  let by = station_common::ascii_lower(email.trim())
+  if by == "" || field(row,"owner") != by { return signin_refused("only the person the chat's agent works for signs it in") }
+  let status = field(row,"status")
+  if !["pending","filling","code","person","left"].contains(status) { return signin_refused("the sign-in is "+status+" already") }
+  if status == "pending" && station_common::json_int64_field(row,"at").unwrap_or(0L) < clock_now_ms(w)/1000L-86400L {
+    let _ = signin_set(w,db,owner,row,"expired",close=true)
+    return signin_refused("the sign-in was let go (a day undecided)")
+  }
+  match action {
+    "fill" | "fill-for" => signin_fill_start(w,db,owner,pool,connects,row,action,args)
+    "deny" => {
+      drop_signin_values(owner,id)
+      let rep = signin_set(w,db,owner,row,"denied",close=true)
+      if rep.status == 200 { signin_say(w,db,owner,row,by+" chose not to sign in to "+field(row,"site")+" ("+id+").") }
+      rep
+    }
+    "self" => {
+      drop_signin_values(owner,id)
+      if prop(args,"done") is Bool(true) {
+        let rep = signin_set(w,db,owner,row,"left")
+        if rep.status == 200 { signin_say(w,db,owner,row,by+" says they signed in to "+field(row,"site")+" themselves on tab "+field(row,"tab")+".") }
+        rep
+      } else { signin_set(w,db,owner,row,"person",why="self") }
+    }
+    _ => said(404,"no such sign-in route")
+  }
+}

@@ -1,0 +1,320 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "station_cli"
+import "station_common"
+import "station_drivers"
+import "station_ops"
+import "station_sys"
+
+// The station's and its runtimes' updates (station/src/updates/updates.ts `Updates`), one thread of their own: what
+// versions there are and what is out, read at once and every EVERY_MS after (the station's own release as its feed
+// says it, verified); a newer release installed by the installer the running one carries where the station updates
+// itself (`autoUpdate`, or once its wait conditions are met, `autoUpdateWhen`), one failed installer tried once more;
+// a runtime installed, updated or removed the way it was installed. What blocks (a feed, a registry, an installer, a
+// runtime's command) runs on a worker thread of this one's scope, what it came to handed back under `Works`' lock
+// (`UpdatesDoor::wake`). Pages see the lines through host_upkeep's `UpdatesDoor`.
+
+let EVERY_MS : Int64 = 21600000L
+let FIRST_RETRY_MS : Int64 = 60000L
+let RUNTIME_LIMIT_MS : Int64 = 600000L
+let STATION_LIMIT_MS : Int64 = 1200000L
+let DONE_SHOWN_MS : Int64 = 600000L
+// How often an update under way is looked at: its installer is another program writing run/update.* (Node watches
+// run/ and looks every 5 s besides; here the look is the watch).
+let FOLLOW_LOOK_MS : Int64 = 1000L
+let STATION_RETRY_MS : Int64 = 60000L
+
+/// How something is installed, updated or removed (runtimes.ts `How`): a program and its arguments; `node`, the bin of
+/// a Node the station unpacked for npm, put first on its PATH; `no_update`, the exit that says nothing applies yet.
+struct How {
+  program : String
+  args : ImmArray[String]
+  node : Option[String]
+  no_update : Option[Int]
+}
+
+/// What is known of the station or a runtime (updates.ts `Item`).
+struct Item {
+  mut installed : Bool
+  mut version : Option[String]
+  mut latest : Option[String]
+  mut how : Option[How]
+  mut uninstall : Option[How]
+  // Why it cannot be removed from here (and how to on the machine), where it cannot.
+  mut unremovable : Option[host_upkeep::Said]
+  mut at : Option[String]
+  mut repairable : Bool
+  mut note : Option[host_upkeep::Said]
+  mut updating : Option[Int64]
+  mut progress : Option[host_upkeep::Said]
+  mut step : Option[String]
+  mut percent : Option[Int]
+  mut done : Option[host_upkeep::Said]
+  mut failed : Option[host_upkeep::Said]
+  mut channel : Option[String]
+  mut earlier : Array[station_cli::SignedRelease]
+}
+
+fn empty_item() -> Item {
+  Item::{installed:false,version:None,latest:None,how:None,uninstall:None,unremovable:None,at:None,repairable:false,note:None,updating:None,progress:None,step:None,percent:None,done:None,failed:None,channel:None,earlier:[]}
+}
+
+/// What the included manifest of a release says (override.ts `ReleaseIncluded`): the PRs, fixes and commits in it.
+struct Included { prs : ImmArray[Int64]; fixes : ImmArray[Int64]; commits : ImmArray[String] }
+
+/// What a worker read of the station's release: what runs, why it is not updated from here, the channel and the feed
+/// as it came (verified by the actor), the included manifest where wait conditions need it.
+struct StationSeen { version : Option[String]; note : Option[host_upkeep::Said]; channel : String; feed : Option[String]; included : Option[Included] }
+
+/// What a worker read of a runtime (updates.ts `readRuntime`'s item).
+struct Seen {
+  installed : Bool
+  version : Option[String]
+  latest : Option[String]
+  how : Option[How]
+  uninstall : Option[How]
+  unremovable : Option[host_upkeep::Said]
+  at : Option[String]
+  repairable : Bool
+  note : Option[host_upkeep::Said]
+}
+
+fn item_of(seen : Seen) -> Item {
+  let i = empty_item()
+  i.installed = seen.installed
+  i.version = seen.version
+  i.latest = seen.latest
+  i.how = seen.how
+  i.uninstall = seen.uninstall
+  i.unremovable = seen.unremovable
+  i.at = seen.at
+  i.repairable = seen.repairable
+  i.note = seen.note
+  i
+}
+
+/// What a worker came to.
+enum Work {
+  StationRead(StationSeen)
+  RuntimeRead(String, Seen)
+  // A check ended (`read`'s end).
+  Checked
+  // The station's installer started, or why not (its words), for the update begun at `Int64`.
+  Started(Int64, Result[StartedUpdate, host_upkeep::Said])
+  // A runtime's install or removal says where it is.
+  Progress(String, host_upkeep::Said, Option[Int])
+  // A runtime's install or removal ended: why it failed, what is read of it after, whether it was a removal.
+  RuntimeEnded(String, Option[host_upkeep::Said], Option[Seen], Bool)
+}
+
+struct StartedUpdate { version : String; from : Option[String]; at : Int64 }
+
+/// What workers came to, kept until the actor takes it.
+struct Works { done : Mutex[Array[Work]] }
+
+fn Works::put(self : Works, door : host_upkeep::UpdatesDoor, work : Work) -> Unit {
+  let d = self.done.lock()
+  d.push(work)
+  self.done.unlock()
+  door.wake()
+}
+
+fn Works::take(self : Works) -> Array[Work] {
+  let d = self.done.lock()
+  let out : Array[Work] = []
+  for x in d { out.push(x) }
+  d.clear()
+  self.done.unlock()
+  out
+}
+
+/// The actor's state.
+struct Updates {
+  data : String
+  app : String
+  door : host_upkeep::UpdatesDoor
+  stop : host_runtime::CancelToken
+  works : Works
+  // The keys the station's releases are signed with.
+  trusted : Map[String, String]
+  // The channel the release came from (its CHANNEL), read once: the release is this process's own.
+  release : Option[String]
+  installed : String
+  mut override_meta : Option[station_cli::OverrideMeta]
+  items : Map[String, Item]
+  kinds : Array[String]
+  mut checked_at : Option[Int64]
+  mut last_check : Option[Int64]
+  mut checking : Bool
+  mut again : Bool
+  // Those waiting for the check under way, and for the one after it.
+  waiters : Array[Channel[Result[Unit, (Int, String)]]]
+  waiters_again : Array[Channel[Result[Unit, (Int, String)]]]
+  // An update of the station being planned: who asked, to be answered once it started or was refused.
+  mut planning : Option[Channel[Result[Unit, (Int, String)]]]
+  mut latest_release : Option[station_cli::SignedRelease]
+  mut latest_included : Option[Included]
+  mut tried : Option[String]
+  mut retry_due : Option[String]
+  mut retried : Option[String]
+  mut retry_at : Int64
+  mut retry_wait : Int64
+  mut next_look : Int64
+  // An update followed (`follow`): when it started and from what, and when it is next looked at.
+  mut following : Option[StartedUpdate]
+  mut follow_at : Int64
+  mut done_until : Int64
+  mut last_setting : String
+  // How many turns run now (the store's), what a drain waits on.
+  mut running : Int
+}
+
+fn kind_name(kind : String) -> String {
+  if kind == "station" { return "Station" }
+  match station_drivers::runtime_kind_from_str(kind) { Some(k) => station_drivers::runtime_label(k); None => kind }
+}
+
+fn said(key : String, args : Array[(String, String)]) -> host_upkeep::Said { host_upkeep::Said::Key(key, args.to_imm()) }
+
+// The config as it is now (host_upkeep's one writer keeps it).
+fn config_now(w : World, data : String) -> base_codec::Json {
+  match fs_read(w, data + "/config.json") { Ok(t) => match base_codec::json_parse(t) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }; Err(_) => base_codec::json_obj([]) }
+}
+
+fn Updates::channel(self : Updates, w : World) -> String {
+  match station_common::json_str_field(config_now(w, self.data), "updateChannel") {
+    Some(c) if c == "stable" || c == "beta" => c
+    _ => match self.release { Some(r) => r; None => "stable" }
+  }
+}
+
+fn Updates::auto(self : Updates, w : World) -> Bool { station_common::json_bool_field(config_now(w, self.data), "autoUpdate") == Some(true) }
+
+fn Updates::auto_after(self : Updates, w : World) -> Option[String] {
+  if self.auto(w) { return None }
+  match station_common::json_str_field(config_now(w, self.data), "autoUpdateAfter") {
+    Some(v) if station_cli::version_build(Some(v)) is Some(_) => Some(v)
+    _ => None
+  }
+}
+
+fn Updates::auto_when(self : Updates, w : World) -> Option[station_cli::AutoUpdateWhen] { station_cli::parse_auto_update_when(config_now(w, self.data)) }
+
+fn Updates::setting(self : Updates, w : World) -> String {
+  let when = match self.auto_when(w) { Some(x) => base_codec::json_stringify(station_cli::auto_update_when_to_json(x)); None => "null" }
+  self.channel(w) + " " + self.auto(w).to_string() + " " + self.auto_after(w).unwrap_or("null") + " " + when
+}
+
+fn build_of(version : Option[String]) -> Option[Int64] { station_cli::version_build(version) }
+
+/// versions.ts `newer`: number by number, a longer list with the same start newer.
+fn version_newer(current : String, latest : String) -> Bool {
+  let parts = fn(v : String) -> Array[Int64] {
+    let out : Array[Int64] = []
+    let mut cur = ""
+    let b = v.to_bytes()
+    for i in 0..<(b.length() + 1) {
+      let c = if i < b.length() { b[i].to_int() & 0xFF } else { 46 }
+      if c >= 48 && c <= 57 { cur = cur + c.unsafe_to_char().to_string() } else if cur != "" {
+        out.push(sql_db_digits(cur))
+        cur = ""
+      }
+    }
+    out
+  }
+  let a = parts(latest)
+  let b = parts(current)
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n { if a[i] != b[i] { return a[i] > b[i] } }
+  a.length() > b.length()
+}
+
+fn sql_db_digits(s : String) -> Int64 {
+  let mut v = 0L
+  let b = s.to_bytes()
+  for i in 0..<b.length() { if v < 922337203685477580L { v = v * 10L + ((b[i].to_int() & 0xFF) - 48).to_int64() } }
+  v
+}
+
+/// versions.ts `offer`: [newer, downgrade], by the build alone; back to stable from a beta offered even when older.
+fn offer(version : Option[String], latest : Option[String], channel : String, installed : String) -> (Bool, Bool) {
+  let (v, l) = match (version, latest) { (Some(a), Some(b)) if a != "" && b != "" => (a, b); _ => return (false, false) }
+  let last = fn(s : String) -> Int64 { let ps = s.split("."); sql_db_digits(ps[ps.length() - 1]) }
+  let (from, to) = (last(v), last(l))
+  if to > from { return (true, false) }
+  (false, channel == "stable" && installed == "beta" && to < from)
+}
+
+/// What the pages show (`get`), the station's line first.
+fn Updates::lines(self : Updates, w : World) -> Array[host_upkeep::SoftwareLine] {
+  let channel = self.channel(w)
+  let out : Array[host_upkeep::SoftwareLine] = []
+  for kind in self.kinds {
+    let item = self.items.get(kind).unwrap_or(empty_item())
+    let station = kind == "station"
+    let latest = if station && item.channel != Some(channel) { None } else { item.latest }
+    let (is_newer, downgrade) = if station { offer(item.version, latest, channel, self.installed) } else {
+      match (item.version, latest) { (Some(v), Some(l)) => (version_newer(v, l), false); _ => (false, false) }
+    }
+    let here = station && item.note is None && (item.version is Some(_) || self.override_meta is Some(_))
+    let when = if station { self.auto_when(w) } else { None }
+    let auto_when : Array[String] = []
+    match when { Some(x) if x.wait.length() > 0 => { for c in x.wait { auto_when.push(station_cli::format_wait_condition(c)) } }; _ => () }
+    let held = station && ((self.override_meta is Some(_) && (match when { Some(x) => x.wait.length() == 0; None => true })) || (match when { Some(x) => x.wait.length() == 0; None => false }))
+    let progress = if item.updating is None { None } else if station { self.progress_of(item.step) } else { item.progress }
+    let earlier = if here && station { self.earlier(w) } else { [] }
+    out.push(host_upkeep::SoftwareLine::{
+      id: kind, name: kind_name(kind), installed: item.installed, version: item.version, latest: latest, newer: is_newer, downgrade: downgrade,
+      earlier: earlier.to_imm(), channel: if here { Some(channel) } else { None }, auto: if here { Some(self.auto(w)) } else { None },
+      auto_after: if here { self.auto_after(w) } else { None }, overridden: station && self.override_meta is Some(_),
+      override_base: if station { match self.override_meta { Some(o) => o.base_version; None => None } } else { None },
+      override_kind: if station { match self.override_meta { Some(o) => Some(o.kind); None => None } } else { None },
+      override_note: if station { match self.override_meta { Some(o) => o.note; None => None } } else { None },
+      auto_when: auto_when.to_imm(), auto_held: held, updatable: item.how is Some(_) || here,
+      uninstallable: !station && item.installed && item.uninstall is Some(_), repairable: item.repairable, note: item.note,
+      state: if item.updating is Some(_) { "updating" } else if item.failed is Some(_) { "failed" } else { "idle" },
+      progress: progress, percent: if item.updating is Some(_) { item.percent } else { None }, done: item.done, message: item.failed,
+      checked_at: self.checked_at,
+    })
+  }
+  out
+}
+
+/// `earlier`: the releases the station can go back to now, from the channel it is on (release.ts `backTo`: older than
+/// the one it runs, with a build for this machine).
+fn Updates::earlier(self : Updates, w : World) -> Array[String] {
+  let item = self.items.get("station").unwrap_or(empty_item())
+  if item.channel != Some(self.channel(w)) { return [] }
+  let current = build_of(item.version)
+  let platform = station_sys_platform()
+  let out : Array[String] = []
+  for r in item.earlier {
+    match current { Some(c) if r.build < c => (); _ => continue }
+    if station_cli::expected_build(r, Some(platform)) is Ok(_) { out.push(r.version) }
+  }
+  out
+}
+
+fn Updates::progress_of(self : Updates, step : Option[String]) -> Option[host_upkeep::Said] {
+  match step {
+    Some("download") => Some(said("station.updates.downloadingStation", []))
+    Some("handoff") => Some(said("station.updates.handoff", []))
+    Some("drain") => Some(if self.running == 0 { said("station.updates.restarting", []) } else { said("station.updates.draining", [("n", self.running.to_string())]) })
+    Some("restart") => Some(said("station.updates.restarting", []))
+    _ => None
+  }
+}
+
+/// What changed shown (the overview told once, `UpdatesDoor::show`).
+fn Updates::changed(self : Updates, w : World) -> Unit { self.door.show(self.lines(w)) }
+
+fn Updates::set(self : Updates, w : World, kind : String, f : (Item) -> Unit) -> Unit {
+  match self.items.get(kind) { Some(i) => f(i); None => () }
+  self.changed(w)
+}
+
+fn refused(words : host_upkeep::Words, status : Int, key : String, args : Array[(String, String)]) -> (Int, String) { (status, words.tr(key, args)) }
+
+/// This machine as the station's release builds name it (`darwin-arm64`, `linux-x64`, `win32-x64`).
+fn station_sys_platform() -> String { station_sys::os_name() + "-" + station_sys::arch_name() }

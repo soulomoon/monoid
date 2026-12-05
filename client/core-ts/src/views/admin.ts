@@ -9,6 +9,7 @@ import * as brand from "../brand.ts";
 import type { Topic } from "../protocol.ts";
 import type { Value } from "../store.ts";
 import { arr as arrU, compareKeys, get as getU, toJson } from "../util.ts";
+import { hubLoad } from "./admin-hub-load.ts";
 import { relays } from "./admin-relays.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -34,6 +35,8 @@ export function sources(view: Topic): Topic[] {
       return [of(view.account, "users"), of(view.account, "workspaces"), of(view.account, "invite-codes"), of(view.account, "feedback")];
     case "adminRelays":
       return [of(view.account, "relays")];
+    case "adminHubLoad":
+      return [of(view.account, "hub/load")];
   }
   return [];
 }
@@ -207,6 +210,7 @@ function workspaceKind(now: number, newest: string | null): Kind {
       ["outdated", t("core-views.admin.filter.outdated"), (w) => newest !== null && machinesOf(w).some((s) => typeof get(s, "version") === "string" && compareVersions(versionKey(s.version), versionKey(newest)) < 0)],
       ["invited", t("core-views.admin.filter.invited"), (w) => items(w, "invitations").length > 0],
       ["full", t("core-views.admin.filter.full"), (w) => typeof get(w, "seats") === "number" && w.seats >= 0 && items(w, "members").length >= w.seats],
+      ["hub", "Hub", (w) => get(w, "hub_enabled") === true],
     ],
     sorts: [["active", t("core-views.admin.sort.station_seen")], ["created", t("core-views.admin.sort.created")], ["members", t("core-views.admin.sort.members")], ["name", t("core-views.admin.sort.name")]],
   };
@@ -261,6 +265,7 @@ const AUDIT_KINDS: [string, (action: string) => boolean][] = [
   ["feedback", (a) => a.startsWith("feedback.")],
   ["relays", (a) => a.startsWith("relay.")],
   ["keys", (a) => a.startsWith("key.")],
+  ["hub", (a) => a.startsWith("hub.")],
 ];
 
 function auditKind(): Kind {
@@ -288,6 +293,10 @@ function auditAction(action: string, detail: string): string {
     case "workspace.added_remove":
     case "workspace.enroll":
     case "workspace.delete":
+    case "workspace.hub":
+    case "hub.config":
+    case "hub.rotate_key":
+    case "hub.rotate_report_token":
     case "code.create":
     case "code.revoke":
     case "feedback.status":
@@ -427,20 +436,25 @@ function row(list: string, v: J, now: number): J {
     };
   }
   if (list === "workspaces") {
-    const stations = machinesOf(v);
+    const fullStations = items(v, "stations");
+    const rigs = items(v, "rigs");
+    const machines = machinesOf(v);
     const c = get(v, "created_by");
     const creator = isObj(c) ? strOf(c, "name") || strOf(c, "email") : t("core-views.admin.someone_gone");
     const marks: J[] = [];
     if (strOf(v, "plan") === "enterprise") marks.push(mark(t("core-views.admin.enterprise"), "accent"));
-    if (stations.length === 0) marks.push(mark(t("core-views.admin.no_station"), "amber"));
+    if (get(v, "hub_enabled") === true) marks.push(mark("Hub", "accent"));
+    if (machines.length === 0) marks.push(mark(t("core-views.admin.no_station"), "amber"));
     const latest = latestStation(v);
+    const parts = [t("core-views.admin.created_by", { name: creator }), t("core-views.admin.people", { n: items(v, "members").length }), t("core-views.admin.stations", { n: fullStations.length })];
+    if (rigs.length > 0) parts.push(t("core-views.admin.rigs", { n: rigs.length }));
     return {
       id: strOf(v, "id"),
       title: strOf(v, "name"),
-      line: [t("core-views.admin.created_by", { name: creator }), t("core-views.admin.people", { n: items(v, "members").length }), t("core-views.admin.stations", { n: stations.length })].join(" · "),
+      line: parts.join(" · "),
       marks,
       last_seen: latest,
-      state: stations.length > 0 ? stationState(latest, now) : null,
+      state: machines.length > 0 ? stationState(latest, now) : null,
       created_at: orNull(get(v, "created_at")),
     };
   }
@@ -594,12 +608,15 @@ export function user(id: string, users: J, workspaces: J, codes: J, now: number)
   const theirs = items(u, "workspaces").map((m) => {
     const w = byId.get(strOf(m, "id"));
     const stations = w !== undefined ? items(w, "stations").length : 0;
+    const rigs = w !== undefined ? items(w, "rigs").length : 0;
     const people = w !== undefined ? items(w, "members").length : 0;
+    const parts = [roleLabel(strOf(m, "role")), t("core-views.admin.people", { n: people }), t("core-views.admin.stations", { n: stations })];
+    if (rigs > 0) parts.push(t("core-views.admin.rigs", { n: rigs }));
     return {
       id: strOf(m, "id"),
       name: strOf(m, "name"),
       role: roleLabel(strOf(m, "role")),
-      line: [roleLabel(strOf(m, "role")), t("core-views.admin.people", { n: people }), t("core-views.admin.stations", { n: stations })].join(" · "),
+      line: parts.join(" · "),
     };
   });
   const admission = typeof get(u, "admission") === "string" ? (u.admission as string) : null;
@@ -726,6 +743,7 @@ export function workspace(id: string, workspaces: J, users: J, now: number): J {
   const whole = (v: J): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
   const seats = get(w, "seats");
   const stationSeats = get(w, "station_seats");
+  const rigSeats = get(w, "rig_seats");
   const plan = strOf(w, "plan");
   return {
     id,
@@ -734,8 +752,11 @@ export function workspace(id: string, workspaces: J, users: J, now: number): J {
     created_at: orNull(get(w, "created_at")),
     // Those added count as the cloud counts them: each holds a seat.
     people: whole(seats) ? `${members.length + added.length} / ${seats}` : String(members.length),
-    // (a rig holds a station's place: the cloud's cap counts both)
-    stationCount: whole(stationSeats) ? `${stations.length + rigs.length} / ${stationSeats}` : String(stations.length + rigs.length),
+    // Full stations and rigs have separate caps; older clouds without rig_seats counted both under station_seats.
+    stationCount: whole(stationSeats)
+      ? `${whole(rigSeats) ? stations.length : stations.length + rigs.length} / ${stationSeats}`
+      : String(stations.length),
+    ...(whole(rigSeats) || rigs.length > 0 ? { rigCount: whole(rigSeats) ? `${rigs.length} / ${rigSeats}` : String(rigs.length) } : {}),
     plan: planLabel(plan),
     // Limits of its own (made for a company): they can be given back to its creator's plan.
     customLimits: plan === "enterprise",
@@ -743,6 +764,7 @@ export function workspace(id: string, workspaces: J, users: J, now: number): J {
     limits: whole(seats) && (whole(stationSeats) || get(w, "stations_unlimited") === true) ? { members: seats, stations: whole(stationSeats) ? stationSeats : null } : null,
     // The admin puts a station in only before the company's owners are in (directory.ts adminEnrollment).
     enrollable: get(w, "enrollable") === true,
+    ...(typeof get(w, "hub_enabled") === "boolean" ? { hubEnabled: get(w, "hub_enabled") === true } : {}),
     members,
     added,
     stations,
@@ -978,6 +1000,11 @@ export function admin(view: Topic, read: (account: string, list: string) => Valu
       if (w === undefined || "err" in w) return w;
       const users = okOr(read(account, "users"));
       return attempt(() => workspace(id, w.ok, users, now));
+    }
+    case "adminHubLoad": {
+      const v = read(account, "hub/load");
+      if (v === undefined || "err" in v) return v;
+      return attempt(() => hubLoad(v.ok, view.range, now, offsetMin));
     }
     case "adminRelays": {
       const v = read(account, "relays");

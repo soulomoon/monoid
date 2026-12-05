@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runAdminCli } from "../../bin/admin-cli.ts";
 import type { Held } from "../src/vault/keeper.ts";
-import { Proxy } from "../src/vault/proxy.ts";
+import { Proxy } from "../src/secret-run/proxy.ts";
 import { runWith } from "../src/vault/run.ts";
-import { makeCa, makeLeaf, pem } from "../src/vault/x509.ts";
+import { makeCa, makeLeaf, pem } from "../src/secret-run/x509.ts";
 
 function readBody(req: IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {

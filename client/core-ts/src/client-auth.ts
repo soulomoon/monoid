@@ -125,7 +125,9 @@ export class ClientAuthTracker {
     if (this.#conn <= 0 || !this.needsAuth(name)) return undefined;
     const p = typeof params === "object" && params !== null ? (params as Record<string, unknown>) : null;
     let ws: string | undefined;
-    if (p) {
+    // An operator's `admin.*` call names the workspace it changes, which is no workspace of theirs: the cloud checks
+    // the operator, and a workspace scope here would fail `verifyCallAuth`'s owner check.
+    if (p && !name.startsWith("admin.")) {
       if (name.startsWith("composer.") && typeof p.key === "string") {
         if (p.key.startsWith("new:") && p.key.length > 4) ws = p.key.slice(4);
         else if (p.key.includes("/")) ws = p.key.slice(0, p.key.indexOf("/"));

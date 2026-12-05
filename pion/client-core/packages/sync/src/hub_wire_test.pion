@@ -1,0 +1,767 @@
+import "base_codec"
+import "crypto"
+import "effect"
+import "mesh"
+import "shell"
+
+fn hub_must(ok : Bool, message : String) -> Unit {
+  if !ok { panic("Hub streams-v1: " + message) }
+}
+
+fn hub_test_res(sid : Int64, flags : Int, meta : String, body : Bytes) -> HubFrame {
+  let json = meta.to_bytes()
+  let payload = Bytes::new(4 + json.length() + body.length())
+  hub_put_be(payload, 0, 4, json.length().to_int64())
+  hub_copy(payload, 4, json)
+  hub_copy(payload, 4 + json.length(), body)
+  HubFrame::{ kind: HUB_RES, flags: flags, sid: sid, payload: payload }
+}
+
+fn hub_test_frame(kind : Int, sid : Int64, flags : Int, body : Bytes) -> HubFrame {
+  HubFrame::{ kind: kind, flags: flags, sid: sid, payload: body }
+}
+
+fn hub_test_encoded(frame : HubFrame) -> Bytes {
+  match hub_encode(frame) {
+    Some(data) => data
+    None => panic("invalid Hub test frame")
+  }
+}
+
+fn hub_test_json(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => panic("invalid Hub test JSON")
+  }
+}
+
+test "hub wire exact headers and frame limits" {
+  let payload = match hub_make_open("w", "s", "{}", "body".to_bytes()) {
+    Some(p) => p
+    None => panic("OPEN did not encode")
+  }
+  let frame = hub_test_encoded(hub_test_frame(HUB_OPEN, 0x01020304L, HUB_FIN, payload))
+  hub_must(base_codec::hex_encode(frame) == "0101000101020304000177000173000000027b7d626f6479", "OPEN exact wire bytes")
+  match hub_decode(frame) {
+    Some(f) => match hub_open_payload(f.payload) {
+      Some(p) => hub_must(p.workspace == "w" && p.station == "s" && p.meta.text == "{}" && p.meta.body == "body".to_bytes(), "OPEN round trip")
+      None => panic("missing OPEN payload")
+    }
+    None => panic("missing OPEN")
+  }
+  hub_must(hub_decode(frame.slice(0, 7)).is_none(), "truncated header")
+  hub_must(hub_decode(frame.slice(0, 17)).is_none(), "truncated metadata")
+  hub_must(hub_encode(hub_test_frame(HUB_DATA, HUB_U32_MAX, 0, Bytes::new(HUB_CHUNK))).is_some(), "largest DATA and stream id")
+  hub_must(hub_encode(hub_test_frame(HUB_DATA, 0L, 0, Bytes::new(0))).is_none(), "zero stream id")
+  hub_must(hub_encode(hub_test_frame(HUB_DATA, 1L, 0, Bytes::new(HUB_CHUNK + 1))).is_none(), "oversized DATA")
+  hub_must(hub_encode(hub_test_res(1L, 0, "{}", Bytes::new(HUB_META_FRAME - 14))).is_some(), "largest RES")
+  hub_must(hub_encode(hub_test_res(1L, 0, "{}", Bytes::new(HUB_META_FRAME - 13))).is_none(), "oversized RES")
+  hub_must(hub_make_open("w", "s", "{}", Bytes::new(HUB_META_FRAME - 20)).is_some(), "largest OPEN")
+  hub_must(hub_make_open("w", "s", "{}", Bytes::new(HUB_META_FRAME - 19)).is_none(), "oversized OPEN")
+  hub_must(hub_encode(hub_test_frame(HUB_WIN, 1L, 0, hub_number(0L, 4))).is_none(), "zero WIN")
+  hub_must(hub_encode(hub_test_frame(HUB_RST, 1L, 0, Bytes::new(259))).is_none(), "oversized RST reason")
+}
+
+struct FakeHubCall {
+  id : Int64
+  op : String
+  args : base_codec::Json
+  bytes : Option[Bytes]
+}
+
+struct FakeHub {
+  rt : effect::Runtime
+  sh : shell::Shell
+  pool : HubClientPool
+  station : HubWrappedStation
+  calls : Array[FakeHubCall]
+  sent : Array[HubFrame]
+  text : Array[base_codec::Json]
+  credentials : Array[Bool]
+  signed : Array[String]
+  fallback : Array[String]
+  allowed : Array[Bool]
+  mut scanned : Int
+  mut receive : Int64
+  mut opened : Int
+  mut closed : Int
+  mut unpack_most : Int
+}
+
+fn FakeHub::new() -> FakeHub {
+  let calls : Array[FakeHubCall] = []
+  let signed : Array[String] = []
+  let rt = effect::Runtime::new()
+  let sh = shell::Shell::stood_in(rt, fn(id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+    calls.push(FakeHubCall::{ id: id, op: op, args: args, bytes: bytes })
+  }, fn(op : String, args : base_codec::Json) -> shell::AskResult {
+    if op == "crypto.mldsa87Keygen" {
+      return shell::AskResult::Ok(base_codec::json_obj([
+        ("seed", base_codec::json_str(base_codec::hex_encode(Bytes::new(32)))),
+        ("publicKey", base_codec::json_str(base_codec::hex_encode(Bytes::new(2592)))),
+      ]))
+    }
+    if op == "crypto.mldsa87Sign" {
+      hub_must(j_str(args, "seed").length() == 64, "the shell takes a 32-byte seed as hex")
+      signed.push(j_str(args, "message"))
+      return shell::AskResult::Ok(base_codec::json_obj([
+        ("signature", base_codec::json_str(base_codec::hex_encode(Bytes::new(4627)))),
+      ]))
+    }
+    shell::AskResult::Ok(base_codec::json_obj([]))
+  }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  let pool = HubClientPool::new(sh, fn(hash : String, may : () -> Bool, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+    hub_must(may() && hash == crypto::sha256_hex(Bytes::new(2592)), "grant bound to the raw public key")
+    k(effect::Exit::Succeeded(hub_test_json("{\"hub_url\":\"wss://hub.example.com/v1/hub/ws\",\"client_id\":\"test-client\",\"token\":\"test-grant\",\"workspaces\":[\"b\",\"a\"]}")))
+  })
+  let routes : Map[String, String] = Map::new()
+  routes.set("b", "wss://hub.example.com/v1/hub/ws")
+  routes.set("a", "wss://hub.example.com/v1/hub/ws")
+  pool.configure(routes)
+  let fallback : Array[String] = []
+  let credentials : Array[Bool] = []
+  let allowed = [true]
+  let tr = StationTransport::{
+    request_k: fn(_method : String, path : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      fallback.push(path)
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "mesh".to_bytes() }))
+    },
+    stream_k: fn(path : String, _h : Array[(String, String)], _piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      fallback.push(path)
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let events = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path : String, _h : Array[(String, String)], _head : (Array[(String, String)]) -> Unit, _piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      fallback.push(path)
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let station = HubWrappedStation::new(pool, "a", "station", fn() -> Bool { allowed[0] },
+    fn(fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit {
+      credentials.push(fresh)
+      k(effect::Exit::Succeeded(if fresh { "fresh-credential" } else { "credential" }))
+    }, tr, streams_over(tr), events)
+  FakeHub::{
+    rt: rt, sh: sh, pool: pool, station: station, calls: calls, sent: [], text: [],
+    credentials: credentials, signed: signed, fallback: fallback, allowed: allowed,
+    scanned: 0, receive: 0L, opened: 0, closed: 0, unpack_most: 0,
+  }
+}
+
+fn FakeHub::drain(self : FakeHub) -> Unit {
+  for _ in 0..<300 {
+    let _ = self.rt.run_ready()
+    if self.scanned == self.calls.length() { return }
+    while self.scanned < self.calls.length() {
+      let call = self.calls[self.scanned]
+      self.scanned += 1
+      match call.op {
+        "ws.open" => {
+          self.opened += 1
+          hub_must(j_bool(call.args, "binary"), "mixed frames enabled")
+          self.sh.answer(call.id, base_codec::json_obj([("id", base_codec::json_int(17))]))
+        }
+        "ws.next" => {
+          hub_must(self.receive == 0L, "single reader")
+          self.receive = call.id
+        }
+        "ws.send" => {
+          match call.bytes {
+            Some(bytes) => match hub_decode(bytes) {
+              Some(frame) => self.sent.push(frame)
+              None => panic("mock peer received invalid bytes")
+            }
+            None => self.text.push(hub_test_json(j_str(call.args, "text")))
+          }
+          self.sh.answer(call.id, base_codec::json_obj([]))
+        }
+        "ws.close" => {
+          self.closed += 1
+          if self.receive != 0L {
+            self.sh.answer(self.receive, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+            self.receive = 0L
+          }
+        }
+        "zstd.unpack" => {
+          self.unpack_most = j_int(call.args, "most")
+          if call.bytes == Some("packed".to_bytes()) {
+            self.sh.answer(call.id, base_codec::json_obj([]), bytes=Some("expanded".to_bytes()))
+          } else if call.bytes == Some(Bytes::new(1024)) {
+            self.sh.answer(call.id, base_codec::json_obj([]), bytes=Some(Bytes::new(HUB_CHUNK)))
+          } else {
+            self.sh.refuse(call.id, "more than 2097152 bytes unpacked")
+          }
+        }
+        _ => panic("unexpected shell op " + call.op)
+      }
+    }
+  }
+  panic("mock Hub did not settle")
+}
+
+fn FakeHub::control(self : FakeHub, text : String) -> Unit {
+  hub_must(self.receive != 0L, "control has a reader")
+  let id = self.receive
+  self.receive = 0L
+  self.sh.answer(id, base_codec::json_obj([("text", base_codec::json_str(text))]))
+  self.drain()
+}
+
+fn FakeHub::frame(self : FakeHub, frame : HubFrame) -> Unit {
+  hub_must(self.receive != 0L, "binary frame has a reader")
+  let id = self.receive
+  self.receive = 0L
+  self.sh.answer(id, base_codec::json_obj([("binary", base_codec::json_bool(true))]), bytes=Some(hub_test_encoded(frame)))
+  self.drain()
+}
+
+fn FakeHub::handshake(self : FakeHub) -> Unit {
+  self.drain()
+  self.control("{\"type\":\"challenge\",\"nonce\":\"nonce\"}")
+  self.control("{\"type\":\"welcome\",\"caps\":[\"streams-v1\"]}")
+}
+
+fn FakeHub::welcome(self : FakeHub) -> Unit {
+  self.handshake()
+  self.control("{\"type\":\"client.stations.ok\",\"id\":\"s:a\",\"workspace\":\"a\",\"stations\":[{\"station\":\"station\",\"status\":\"online\"}]}")
+  self.control("{\"type\":\"client.stations.ok\",\"id\":\"s:b\",\"workspace\":\"b\",\"stations\":[]}")
+}
+
+fn FakeHub::meta(self : FakeHub, n : Int) -> base_codec::Json {
+  match hub_open_payload(self.sent[n].payload) {
+    Some(opened) => hub_test_json(opened.meta.text)
+    None => panic("missing OPEN")
+  }
+}
+
+fn FakeHub::stop(self : FakeHub) -> Unit {
+  self.pool.close()
+  self.drain()
+  hub_must(self.closed == self.opened, "every opened handle closed")
+}
+
+test "hub wire signed handshake and streamed batch response with WIN" {
+  let h = FakeHub::new()
+  let streams = h.station.streams()
+  let body : Array[Bytes] = []
+  let heads : Array[Int] = []
+  let done : Array[effect::Exit[Unit]] = []
+  let _ = h.rt.fork_quiet_named("batch", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("POST", "/batch", [], "[]".to_bytes(), fn(status : Int, _ : Array[(String, String)]) -> Unit { heads.push(status) },
+      fn(piece : Bytes) -> Unit { body.push(piece) }, fn(ex : effect::Exit[Unit]) -> Unit { done.push(ex); k(ex) })
+  })
+  h.welcome()
+  hub_must(h.opened == 1 && h.text.length() == 3, "one socket, one hello and two rosters")
+  hub_must(h.signed == [base_codec::hex_encode("monoid-hub:v1:nonce:test-client:0:a,b".to_bytes())], "canonical signature input")
+  let hello = h.text[0]
+  hub_must(j_str(hello, "publicKey").length() == 3456 && j_str(hello, "signature").length() == 6170, "base64url key and signature")
+  hub_must(j_str(hello, "token") == "test-grant" && json_strs(hello, "caps") == ["streams-v1", "connectors"], "hello authenticates and advertises capabilities")
+  h.control("{\"type\":\"ping\",\"id\":\"p1\"}")
+  hub_must(j_str(h.text[3], "type") == "pong" && j_str(h.text[3], "id") == "p1", "pong echoes ping id")
+  hub_must(h.sent.length() == 1 && h.sent[0].kind == HUB_OPEN && h.sent[0].flags == HUB_FIN, "batch OPEN with body and FIN")
+  hub_must(j_str(h.meta(0), "path") == "/admin/api/batch", "batch route")
+  let sid = h.sent[0].sid
+  h.frame(hub_test_res(sid, 0, "{\"status\":201,\"headers\":[[\"content-type\",\"application/x-ndjson\"]]}", "one".to_bytes()))
+  h.frame(hub_test_frame(HUB_DATA, sid, 0, "two!".to_bytes()))
+  hub_must(heads == [201] && body.length() == 2 && done.length() == 0, "batch read delivers pieces before FIN")
+  hub_must(h.sent.length() == 3 && h.sent[1].kind == HUB_WIN && hub_be(h.sent[1].payload, 0, 4) == 3L
+    && h.sent[2].kind == HUB_WIN && hub_be(h.sent[2].payload, 0, 4) == 4L, "WIN returns consumed initial and DATA bytes")
+  h.frame(hub_test_frame(HUB_DATA, sid, HUB_FIN, "last".to_bytes()))
+  hub_must(done.length() == 1 && body.length() == 3 && body[2] == "last".to_bytes(), "FIN completes exactly once")
+  h.stop()
+}
+
+fn FakeHub::request(
+  self : FakeHub, method : String, path : String, out : Array[effect::Exit[HttpReply]],
+  headers : Array[(String, String)] = [],
+) -> Unit {
+  let tr = self.station.transport()
+  let _ = self.rt.fork_quiet_named("get", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)(method, path, headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+      out.push(ex)
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  self.drain()
+}
+
+fn FakeHub::get(self : FakeHub, path : String, out : Array[effect::Exit[HttpReply]]) -> Unit {
+  self.request("GET", path, out)
+}
+
+fn hub_test_status(out : Array[effect::Exit[HttpReply]], i : Int) -> Int {
+  if i >= out.length() { return -1 }
+  match out[i] {
+    effect::Exit::Succeeded(r) => r.status
+    _ => -1
+  }
+}
+
+test "hub wire retries 401 once and respects RST fallback and revocation" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  let first = h.sent[0].sid
+  h.frame(hub_test_res(first, HUB_FIN, "{\"status\":401,\"headers\":[]}", Bytes::new(0)))
+  hub_must(out.length() == 0 && h.credentials == [false, true], "401 refreshes exactly once before exposing the head")
+  let retry = h.sent[1].sid
+  hub_must(retry > first && j_str(h.meta(1), "credential") == "fresh-credential", "fresh stream carries replaced credential")
+  h.frame(hub_test_res(retry, HUB_FIN, "{\"status\":401,\"headers\":[]}", Bytes::new(0)))
+  hub_must(hub_test_status(out, 0) == 401 && h.sent.length() == 2, "second 401 is delivered")
+  for code in [HUB_STATION_OFFLINE, HUB_WORKSPACE_LOCKED, HUB_UNSUPPORTED, HUB_AUTH_REVOKED] {
+    h.get("/overview", out)
+    let sid = h.sent[h.sent.length() - 1].sid
+    h.frame(hub_test_frame(HUB_RST, sid, 0, hub_number(code.to_int64(), 2)))
+  }
+  hub_must(h.fallback.length() == 3 && out.length() == 5, "exactly three routing RSTs fall back")
+  match out[4] {
+    effect::Exit::Failed(effect::EffectError::Custom(s)) => hub_must(s == "hub_rst:3", "AUTH_REVOKED ends the stream")
+    _ => panic("AUTH_REVOKED fell back")
+  }
+  h.control("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"station\",\"status\":\"offline\"}")
+  let sent = h.sent.length()
+  h.get("/overview", out)
+  hub_must(h.sent.length() == sent && h.fallback.length() == 4, "presence routes an offline station to mesh")
+  h.control("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"station\",\"status\":\"online\"}")
+  h.get("/overview", out)
+  hub_must(h.sent.length() == sent + 1, "online presence re-enables Hub")
+  h.get("/lock/devices", out)
+  h.get("/drive/read?path=a", out)
+  h.get("/drive/upload", out)
+  h.get("/preview/80/path", out)
+  h.allowed[0] = false
+  h.get("/overview", out)
+  hub_must(h.sent.length() == sent + 1 && h.fallback.length() == 9, "iroh-only paths and locked workspaces use mesh directly")
+  h.stop()
+}
+
+test "hub wire compressed response and decompression limit" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN | HUB_ZSTD, "{\"status\":200,\"headers\":[]}", "packed".to_bytes()))
+  match out[0] {
+    effect::Exit::Succeeded(reply) => hub_must(reply.body == "expanded".to_bytes(), "decompressed body")
+    _ => panic("compressed response failed")
+  }
+  h.get("/overview", out)
+  let sid = h.sent[h.sent.length() - 1].sid
+  h.frame(hub_test_res(sid, HUB_FIN | HUB_ZSTD, "{\"status\":200,\"headers\":[]}", "over-limit".to_bytes()))
+  let rst = h.sent[h.sent.length() - 1]
+  hub_must(h.unpack_most == 2097152 && rst.kind == HUB_RST && rst.sid == sid && hub_be(rst.payload, 0, 2) == 7L, "decoder limit sends RST(PROTOCOL_ERROR)")
+  hub_must(hub_test_status(out, 1) == -1 && out.length() == 2, "over-limit stream terminated")
+  h.stop()
+}
+
+test "hub wire compressed DATA returns original byte credit across windows" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  let sid = h.sent[0].sid
+  h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let link = match h.pool.links.get("wss://hub.example.com/v1/hub/ws") {
+    Some(value) => value
+    None => panic("no Hub socket")
+  }
+  let packed = Bytes::new(1024)
+  let block = hub_test_frame(HUB_DATA, sid, HUB_ZSTD, packed)
+  let first_window = HUB_WINDOW / HUB_CHUNK
+  let chunks = 12
+  let mut credit = HUB_WINDOW
+  // Spend the initial window before the reader runs, as a station can do.
+  for _ in 0..<first_window {
+    credit -= HUB_CHUNK
+    hub_must(link.dispatch_binary(hub_test_encoded(block)), "compressed DATA parsed")
+  }
+  hub_must(credit == 0 && h.sent.length() == 1, "sender waits for WIN")
+  h.drain()
+  for i in 1..<(first_window + 1) {
+    let win = h.sent[i]
+    hub_must(win.kind == HUB_WIN && win.sid == sid && hub_be(win.payload, 0, 4) == HUB_CHUNK.to_int64(),
+      "WIN returns 32 KiB of original bytes for a 1 KiB wire body")
+    credit += hub_be(win.payload, 0, 4).to_int()
+  }
+  hub_must(credit == HUB_WINDOW, "first window replenished in full")
+  for i in first_window..<chunks {
+    hub_must(credit >= HUB_CHUNK, "sender can make progress past the first window")
+    credit -= HUB_CHUNK
+    h.frame(if i == chunks - 1 { HubFrame::{ ..block, flags: HUB_ZSTD | HUB_FIN } } else { block })
+    if i < chunks - 1 {
+      let win = h.sent[i + 1]
+      hub_must(win.kind == HUB_WIN && win.sid == sid && hub_be(win.payload, 0, 4) == HUB_CHUNK.to_int64(),
+        "subsequent WIN uses the same credit unit")
+      credit += hub_be(win.payload, 0, 4).to_int()
+    }
+  }
+  match out[0] {
+    effect::Exit::Succeeded(reply) => hub_must(out.length() == 1 && reply.body.length() == chunks * HUB_CHUNK,
+      "384 KiB of compressed DATA reaches FIN")
+    _ => panic("compressed DATA failed")
+  }
+  hub_must(h.sent.length() == chunks, "one WIN per consumed chunk before FIN")
+  h.stop()
+}
+
+test "hub wire compressed DATA cannot spend a later WIN" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  let sid = h.sent[0].sid
+  h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let link = match h.pool.links.get("wss://hub.example.com/v1/hub/ws") {
+    Some(value) => value
+    None => panic("no Hub socket")
+  }
+  let block = hub_test_frame(HUB_DATA, sid, HUB_ZSTD, Bytes::new(1024))
+  let first_window = HUB_WINDOW / HUB_CHUNK
+  for _ in 0..<first_window {
+    hub_must(link.dispatch_binary(hub_test_encoded(block)), "compressed DATA parsed")
+  }
+  let excess = HubFrame::{ ..block, flags: HUB_ZSTD | HUB_FIN }
+  hub_must(link.dispatch_binary(hub_test_encoded(excess)), "ninth DATA arrives before the reader runs")
+  hub_must(h.sent.length() == 1, "all 288 KiB arrived before the first WIN")
+  h.drain()
+
+  let rst = h.sent[h.sent.length() - 1]
+  hub_must(rst.kind == HUB_RST && rst.sid == sid && hub_be(rst.payload, 0, 2) == HUB_PROTOCOL_ERROR.to_int64(),
+    "the ninth DATA cannot use credit granted after it arrived")
+  hub_must(out.length() == 1 && hub_test_status(out, 0) == -1, "response fails without delivering the excess")
+  h.stop()
+}
+
+fn FakeHub::events(self : FakeHub, path : String, head : Array[Array[(String, String)]], body : Array[Bytes]) -> effect::Fiber[Unit] {
+  let es = self.station.event_stream()
+  self.rt.fork_quiet_named("events", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (es.open_k)(path, [], fn(headers : Array[(String, String)]) -> Unit { head.push(headers) },
+      fn(piece : Bytes) -> Unit { body.push(piece) }, k)
+  })
+}
+
+test "hub wire resumed SSE has real headers and bypasses cold limit" {
+  let h = FakeHub::new()
+  let headers : Array[Array[(String, String)]] = []
+  let body : Array[Bytes] = []
+  let fibers : Array[effect::Fiber[Unit]] = []
+  for _ in 0..<9 {
+    fibers.push(h.events("/events", [], []))
+  }
+  h.welcome()
+  hub_must(h.sent.length() == 8, "cold start has eight opens")
+  let resumed = h.events("/events?since=12", headers, body)
+  h.drain()
+  hub_must(h.sent.length() == 9 && h.sent[8].flags == (HUB_SSE_PRIO | HUB_FIN), "resumed stream bypasses gate")
+  hub_must(j_str(h.meta(8), "path") == "/admin/api/events?since=12&noping=1", "preserves since and disables station heartbeat")
+  let sid = h.sent[8].sid
+  h.frame(hub_test_res(sid, HUB_SSE_PRIO, "{\"status\":200,\"headers\":[[\"stillfail-resumed\",\"1\"],[\"stillfail-head\",\"14\"],[\"stillfail-follows\",\"1\"],[\"stillfail-build\",\"10267\"]]}", Bytes::new(0)))
+  hub_must(headers.length() == 1 && headers[0].length() == 4 && header_said(headers[0], "stillfail-head") == Some("14")
+    && header_said(headers[0], "stillfail-resumed") == Some("1") && body.length() == 0, "forwards real headers without a fabricated made")
+  let chunk = "event: chat-shared\nid: 13\ndata: {}\n\n".to_bytes()
+  h.frame(hub_test_frame(HUB_DATA, sid, HUB_SSE_PRIO, chunk))
+  hub_must(body == [chunk] && h.sent.length() == 9, "passes exact bytes and emits no WIN for SSE")
+  let cold = h.sent[0].sid
+  h.frame(hub_test_res(cold, HUB_SSE_PRIO, "{\"status\":200,\"headers\":[]}", "event: ma".to_bytes()))
+  hub_must(h.sent.length() == 9, "partial made keeps the slot")
+  h.frame(hub_test_frame(HUB_DATA, cold, HUB_SSE_PRIO, "de\ndata: 1\n\n".to_bytes()))
+  hub_must(h.sent.length() == 10 && h.sent[9].kind == HUB_OPEN, "real made releases a queued cold open")
+  resumed.interrupt()
+  h.drain()
+  let rst = h.sent[h.sent.length() - 1]
+  hub_must(rst.kind == HUB_RST && rst.sid == sid && rst.flags == HUB_SSE_PRIO, "SSE cancellation is sent in the SSE lane")
+  for fiber in fibers { fiber.interrupt() }
+  h.drain()
+  h.stop()
+}
+
+test "hub wire request body waits for outbound credit" {
+  let h = FakeHub::new()
+  let streams = h.station.streams()
+  let ended : Array[effect::Exit[Unit]] = []
+  let _ = h.rt.fork_quiet_named("large batch", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("POST", "/batch", [], Bytes::new(HUB_WINDOW + 5),
+      fn(_ : Int, _ : Array[(String, String)]) -> Unit {}, fn(_ : Bytes) -> Unit {},
+      fn(ex : effect::Exit[Unit]) -> Unit { ended.push(ex); k(ex) })
+  })
+  h.welcome()
+  let sid = h.sent[0].sid
+  hub_must(h.sent[0].flags == 0 && h.sent.length() == 9, "OPEN and eight DATA chunks consume the initial window")
+  for i in 1..<9 {
+    hub_must(h.sent[i].kind == HUB_DATA && h.sent[i].sid == sid && h.sent[i].payload.length() == HUB_CHUNK
+      && h.sent[i].flags == 0, "full chunks share one stream and stop before the window ends")
+  }
+  h.frame(hub_test_frame(HUB_WIN, sid, 0, hub_number(5L, 4)))
+  hub_must(h.sent.length() == 10 && h.sent[9].flags == HUB_FIN && h.sent[9].payload.length() == 5,
+    "peer WIN releases the request's last bytes and half-close")
+  h.frame(hub_test_res(sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  hub_must(ended.length() == 1, "response ends the exchange")
+  h.stop()
+}
+
+test "hub wire closes silent and reconfigured sockets" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  h.rt.advance(HUB_PING_MS)
+  h.drain()
+  hub_must(j_str(h.text[h.text.length() - 1], "type") == "ping", "one socket heartbeat")
+  h.rt.advance(HUB_SILENT_MS.to_int())
+  h.drain()
+  hub_must(h.closed == 1 && h.fallback == ["/overview"], "silent socket closes and a pending read falls back")
+  h.get("/overview", out)
+  h.welcome()
+  hub_must(h.opened == 2, "a later request opens one replacement")
+  let changed : Map[String, String] = Map::new()
+  changed.set("b", "wss://hub.example.com/v1/hub/ws")
+  h.pool.configure(changed)
+  h.drain()
+  hub_must(h.closed == 2 && out.length() == 2, "workspace membership change closes the previous authorization scope")
+  h.stop()
+}
+
+test "hub wire routes a first write only after the matching workspace roster" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.request("POST", "/sessions", out)
+  h.handshake()
+  hub_must(h.sent.length() == 0 && out.length() == 0, "first POST waits for its roster")
+  h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:b\",\"workspace\":\"b\",\"stations\":[{\"station\":\"station\",\"status\":\"online\"}]}")
+  h.control("{\"type\":\"client.stations.ok\",\"id\":\"wrong\",\"workspace\":\"a\",\"stations\":[]}")
+  hub_must(h.sent.length() == 0 && out.length() == 0, "other or unmatched roster cannot release POST")
+  h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:a\",\"workspace\":\"a\",\"stations\":[]}")
+  hub_must(h.sent.length() == 0 && h.fallback == ["/sessions"] && out.length() == 1, "station absent from complete roster uses mesh")
+  h.stop()
+}
+
+test "hub wire refuses DATA over the receive window before any WIN" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  let sid = h.sent[0].sid
+  let link = match h.pool.links.get("wss://hub.example.com/v1/hub/ws") {
+    Some(l) => l
+    None => panic("no Hub socket")
+  }
+  // Deliver a burst before the consumer runs. RES body bytes share DATA credit.
+  let head = hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", "a".to_bytes())
+  hub_must(link.dispatch_binary(hub_test_encoded(head)), "RES received")
+  let data = hub_test_encoded(hub_test_frame(HUB_DATA, sid, 0, Bytes::new(HUB_CHUNK)))
+  for _ in 0..<8 {
+    hub_must(link.dispatch_binary(data), "DATA parsed")
+  }
+  h.drain()
+  hub_must(h.sent.length() == 2 && h.sent[1].kind == HUB_RST
+    && hub_be(h.sent[1].payload, 0, 2) == HUB_PROTOCOL_ERROR.to_int64(),
+    "the frame over 256 KiB resets without a WIN")
+  hub_must(out.length() == 1 && hub_test_status(out, 0) == -1 && h.fallback.length() == 0,
+    "credit violation fails the request")
+  h.stop()
+}
+
+test "hub wire whole response stops at 16 MiB including the final chunk" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  let piece = Bytes::new(HUB_CHUNK)
+  let chunks = mesh::max_body / piece.length()
+  for last in [true, false] {
+    let sid = h.sent[h.sent.length() - 1].sid
+    h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+    for i in 0..<chunks {
+      h.frame(hub_test_frame(HUB_DATA, sid, if last && i == chunks - 1 { HUB_FIN } else { 0 }, piece))
+    }
+    if last {
+      match out[0] {
+        effect::Exit::Succeeded(reply) => hub_must(reply.body.length() == mesh::max_body, "16 MiB is accepted")
+        _ => panic("limit rejected")
+      }
+      h.get("/overview", out)
+    } else {
+      let sent = h.sent.length()
+      h.frame(hub_test_frame(HUB_DATA, sid, HUB_FIN, "x".to_bytes()))
+      hub_must(h.sent.length() == sent + 1 && h.sent[sent].kind == HUB_RST
+        && hub_be(h.sent[sent].payload, 0, 2) == HUB_OVERFLOW.to_int64(),
+        "one byte over the limit sends OVERFLOW even on FIN")
+      hub_must(out.length() == 2 && hub_test_status(out, 1) == -1, "one byte over limit fails")
+    }
+  }
+  h.stop()
+}
+
+test "hub wire socket read error retries only replayable requests" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.welcome()
+  h.request("POST", "/sessions", out)
+  h.request("POST", "/batch", out, headers=[("Idempotency-Key", "retry-once")])
+  let receive = h.receive
+  h.receive = 0L
+  h.sh.refuse(receive, "IO error: Connection reset by peer")
+  h.drain()
+  hub_must(h.fallback.length() == 2 && h.fallback.contains("/overview") && h.fallback.contains("/batch"),
+    "GET and idempotent POST fall back. An uncertain POST does not.")
+  hub_must(out.length() == 3, "each request settles once")
+  h.stop()
+}
+
+test "hub wire routes bulk headers to mesh before stripping local routing marks" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.request("POST", "/batch", out, headers=[("stillfail-bulk", "1")])
+  h.request("GET", "/overview", out, headers=[("Stillfail-Bulk-Lane", "1")])
+  hub_must(h.opened == 0 && h.fallback == ["/batch", "/overview"] && out.length() == 2,
+    "both original bulk markers select mesh")
+  h.stop()
+}
+
+test "hub wire accepts plaintext only on a parsed loopback host" {
+  for url in ["ws://127.0.0.1:8000/v1/hub/ws", "ws://localhost/v1/hub/ws", "ws://[::1]:8000/v1/hub/ws", "wss://hub.example/v1/hub/ws"] {
+    hub_must(hub_url_allowed(url), "allows " + url)
+  }
+  for url in ["ws://hub.example/v1/hub/ws", "ws://localhost.example", "ws://127.0.0.1@example.com", "ws://localhost\\@example.com", "wss://"] {
+    hub_must(!hub_url_allowed(url), "refuses " + url)
+  }
+}
+
+test "hub wire reports Hub way/net with inner P2P reading and deduplicates warm_p2p" {
+  let h = FakeHub::new()
+  let mut p2p_reading : Option[base_codec::Json] = None
+  let mut warm_calls = 0
+  let mut measure_calls = 0
+  let warm_done : Array[(effect::Exit[Unit]) -> Unit] = []
+  let wrapped = HubWrappedStation::new(
+    h.pool, "a", "station", fn() -> Bool { h.allowed[0] },
+    fn(_fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit { k(effect::Exit::Succeeded("cred")) },
+    h.station.mesh_transport, h.station.mesh_streams, h.station.mesh_events,
+    mesh_way=Some(fn() -> Option[(Option[String], Option[String])] { Some((Some("direct"), None)) }),
+    mesh_net=Some(fn() -> Option[base_codec::Json] { p2p_reading }),
+    mesh_warm_k=Some(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      warm_calls += 1
+      warm_done.push(k)
+    }),
+    mesh_measure_k=Some(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      measure_calls += 1
+      k(effect::Exit::Succeeded(()))
+    }),
+  )
+  // Before Hub connects, way/net delegate to mesh.
+  hub_must(wrapped.way() == Some((Some("direct"), None)), "pre-hub way delegates")
+  hub_must(wrapped.net().is_none(), "pre-hub net is none")
+  // Open Hub link via a request on h.station (same pool/workspace/station).
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.rt.advance(40)
+  h.welcome()
+  // Hub is now active: way is hub + host, net reports hub without p2p.
+  match wrapped.way() {
+    Some((Some("hub"), Some("hub.example.com"))) => ()
+    _ => panic("expected hub way")
+  }
+  let hub_only = match wrapped.net() {
+    Some(j) => base_codec::json_stringify(j)
+    None => panic("expected hub net")
+  }
+  hub_must(hub_only.contains("\"path\":\"hub\"") && hub_only.contains("\"relay\":\"hub.example.com\"") && !hub_only.contains("\"p2p\""),
+    "hub net before p2p: " + hub_only)
+  // warm_p2p deduplicates concurrent calls.
+  wrapped.warm_p2p()
+  wrapped.warm_p2p()
+  h.drain()
+  hub_must(warm_calls == 1 && warm_done.length() == 1, "warm_p2p runs once while in flight")
+  p2p_reading = Some(hub_test_json("{\"path\":\"direct\",\"relay\":null,\"rttMs\":21.0,\"rxBytes\":100,\"txBytes\":50,\"packets\":null,\"today\":[4096,2048]}"))
+  (warm_done[0])(effect::Exit::Succeeded(()))
+  h.drain()
+  // Once P2P is up, net() carries p2p without swapping Hub's top-level today; warm_p2p becomes a no-op.
+  let with_p2p_json = match wrapped.net() {
+    Some(j) => j
+    None => panic("expected hub+p2p net")
+  }
+  let with_p2p = base_codec::json_stringify(with_p2p_json)
+  hub_must(with_p2p.contains("\"path\":\"hub\"") && with_p2p.contains("\"p2p\":{") && with_p2p.contains("\"rttMs\":21"),
+    "hub+p2p net: " + with_p2p)
+  match base_codec::json_get(with_p2p_json, "today") {
+    Some(base_codec::Json::Null) => ()
+    _ => panic("Hub net must keep its own today=null instead of swapping to P2P today: " + with_p2p)
+  }
+  wrapped.warm_p2p()
+  h.drain()
+  hub_must(warm_calls == 1, "warm_p2p skips when p2p already present")
+  // measure_k warms P2P first when Hub is active and P2P is absent.
+  p2p_reading = None
+  let mut measured = false
+  wrapped.measure_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => measured = true
+      _ => ()
+    }
+  })
+  hub_must(warm_calls == 2 && measure_calls == 0 && !measured, "measure_k warms P2P before measuring")
+  (warm_done[1])(effect::Exit::Succeeded(()))
+  hub_must(measure_calls == 1 && measured, "measure_k runs inner measure after warm")
+  // measure_k propagates warm_p2p failure and interruption instead of running inner measure and masking the error.
+  let mut failed_err = ""
+  wrapped.measure_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Failed(effect::EffectError::Custom(e)) => failed_err = e
+      _ => ()
+    }
+  })
+  hub_must(warm_calls == 3 && measure_calls == 1, "measure_k started warm before failing")
+  (warm_done[2])(effect::Exit::Failed(effect::EffectError::Custom("credential_denied")))
+  hub_must(failed_err == "credential_denied" && measure_calls == 1, "measure_k propagates warm failure: " + failed_err)
+  let mut interrupted = false
+  wrapped.measure_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Interrupted => interrupted = true
+      _ => ()
+    }
+  })
+  hub_must(warm_calls == 4 && measure_calls == 1, "measure_k started warm before interrupt")
+  (warm_done[3])(effect::Exit::Interrupted)
+  hub_must(interrupted && measure_calls == 1, "measure_k propagates warm interrupt")
+  h.stop()
+}
+
+test "Hub connector negotiation gates control calls and filters status by workspace" {
+  for supported in [false, true] {
+    let h = FakeHub::new()
+    let changes : Array[(String, Bool)] = []
+    h.pool.set_connector_changed(fn(ws, ready) { changes.push((ws, ready)) })
+    let out : Array[effect::Exit[base_codec::Json]] = []
+    let _ = h.rt.fork_quiet_named("hub-test-list", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      h.pool.connector_request_k("a", "connect.list", [], fn() { true }, fn(r) {
+        out.push(r)
+        done(effect::Exit::Succeeded(()))
+      })
+    })
+    h.drain()
+    h.control("{\"type\":\"challenge\",\"nonce\":\"nonce\"}")
+    h.control(if supported { "{\"type\":\"welcome\",\"caps\":[\"streams-v1\",\"connectors\"]}" } else { "{\"type\":\"welcome\",\"caps\":[\"streams-v1\"]}" })
+    h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:a\",\"workspace\":\"a\",\"stations\":[]}")
+    h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:b\",\"workspace\":\"b\",\"stations\":[]}")
+    if supported {
+      hub_must(h.pool.connectors_available("a") && changes.length() == 2 && out.length() == 0, "capability is ready")
+      let sent = h.text[h.text.length() - 1]
+      hub_must(j_str(sent, "type") == "connect.list" && j_str(sent, "workspace") == "a", "request used the authenticated socket")
+      h.control("{\"type\":\"connect.status.event\",\"workspace\":\"other\",\"connectId\":\"demo\"}")
+      hub_must(changes.length() == 2, "another workspace cannot invalidate the list")
+      h.control("{\"type\":\"connect.status.event\",\"workspace\":\"a\",\"connectId\":\"demo\"}")
+      hub_must(changes.length() == 3 && changes[2] == ("a", true), "status invalidates the matching list")
+      h.control("{\"type\":\"connect.list.ok\",\"id\":\"" + j_str(sent, "id") + "\",\"connects\":[]}")
+      hub_must(out.length() == 1 && out[0] is effect::Exit::Succeeded(_), "reply matched its caller")
+    } else {
+      hub_must(!h.pool.connectors_available("a") && changes.length() == 0, "old Hub leaves connector views untouched")
+      for frame in h.text { hub_must(j_str(frame, "type") != "connect.list", "old Hub receives no connector request") }
+      hub_must(out.length() == 1 && out[0] is effect::Exit::Failed(_), "old Hub refused locally")
+    }
+    h.stop()
+  }
+}

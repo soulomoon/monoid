@@ -81,6 +81,11 @@ test("still.fail and youdid.wtf build the classic single-page site with real app
       assert.match(html, new RegExp(`href="${statusUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}">状态</a>`));
       assert.match(html, /我来指挥/);
       assert.match(html, /开喷/);
+      // Center vertical ruby directly on the 1em-wide vertical-rl box (.dot-words) rather than an auto-width
+      // horizontal-tb parent (.dot-say), which WebKit collapses to width: 0 under orthogonal flow.
+      assert.match(html, /\.dot-say\{[^}]*width:\s*0;\s*height:\s*0;[^}]*\}/);
+      assert.ok(!/\.dot-say\{[^}]*translateX/.test(html), `${site}: .dot-say must not rely on orthogonal shrink-to-fit width for translateX`);
+      assert.match(html, /\.dot-words\{[^}]*block-size:\s*1em;[^}]*transform:\s*translateX\(-50%\);[^}]*writing-mode:\s*vertical-rl;/);
       assert.match(html, /\/assets\/shots\/chat-dark\.webp/);
       assert.match(html, /\/assets\/shots\/viz-dark\.webp/);
       assert.match(html, /\/assets\/shots\/station-dark\.webp/);

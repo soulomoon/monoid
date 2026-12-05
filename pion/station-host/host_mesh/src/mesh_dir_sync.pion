@@ -1,0 +1,299 @@
+import "base_codec"
+import "station_common"
+import "station_sys"
+
+// The directory's configuration of the endpoint (scope-directory.ts `reconcile`) and its answers to the peers'
+// exchanges (scope-sync.ts `answer`, scope-directory.ts `exchange`).
+
+/// The announcements of `sid` the endpoint takes: its roster's, none older than a relay's registered generation.
+fn MeshDir::records(self : MeshDir, sid : String) -> Array[SignedRecord] {
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return [] }
+  let kept = match announcements(self.db, sid, s.nodes) { Ok(xs) => xs; Err(e) => { self.said.push(e); return [] } }
+  let out : Array[SignedRecord] = []
+  for a in kept {
+    match announcement_of(a, sid, s.nodes) {
+      Ok(v) if v.generation >= s.generations.get(v.node).unwrap_or(0L) => out.push(a)
+      _ => ()
+    }
+  }
+  out
+}
+
+/// What a peer and this station must agree on for `sid` (scope-sync.ts `#word`): each announcement's revision and
+/// each relay record's generation.
+fn MeshDir::word(self : MeshDir, sid : String) -> String {
+  let parts : Array[String] = []
+  for a in self.records(sid) { parts.push("a:" + a.node() + ":" + a.number("revision").to_string()) }
+  match self.scopes.get(sid) { Some(s) => { for r in s.records { parts.push("r:" + r.node() + ":" + r.number("generation").to_string()) } }; None => () }
+  parts.sort()
+  parts.join(",")
+}
+
+fn MeshDir::config_of(self : MeshDir, s : DirScope) -> base_codec::Json {
+  let peers : Array[base_codec::Json] = []
+  for a in self.records(s.sid) {
+    match announcement_of(a, s.sid, s.nodes) { Ok(v) if v.node != self.id => peers.push(v.descriptor); _ => () }
+  }
+  let urls : Array[base_codec::Json] = []
+  for u in s.relay_urls { urls.push(base_codec::json_str(u)) }
+  base_codec::json_obj([
+    ("scope", base_codec::json_str(s.sid)), ("peers", base_codec::json_arr(peers)), ("transit", base_codec::json_bool(true)),
+    ("relayUrls", base_codec::json_arr(urls)), ("globalRelays", s.globals),
+  ])
+}
+
+/// scope-directory.ts `reconcile`, one endpoint call at a time: scopes no roster wants removed, then each wanted one
+/// configured where what it would be told changed; this station's descriptor announced as the endpoint answers.
+fn MeshDir::reconcile(self : MeshDir) -> Unit {
+  if self.configuring { self.reconcile_again = true; return }
+  if self.old_front { return }
+  self.reconcile_again = false
+  for sid in self.known {
+    if !self.scopes.contains(sid) {
+      self.configuring = true
+      let _ = self.plane.mesh_op_to("iroh.meshRemove", base_codec::json_obj([("scope", base_codec::json_str(sid))]), self.ask(Remove(sid)))
+      return
+    }
+  }
+  for sid in self.scopes.keys() {
+    let config = self.config_of(self.scopes[sid])
+    let word = base_codec::json_stringify(config)
+    if self.applied.get(sid) == Some(word) { continue }
+    // (remembered unanswered too: a later removal must reach a front that may have taken it)
+    if !self.known.contains(sid) { self.known.push(sid) }
+    self.configuring = true
+    let _ = self.plane.mesh_op_to("iroh.meshConfigure", config, self.ask(Configure(sid, word)))
+    return
+  }
+  // All scopes reconciled cleanly against the front: reset roster/front backoff (scope-sync.ts:122).
+  self.roster_wait = 0L
+}
+
+fn MeshDir::configured(self : MeshDir, sid : String, word : String, result : Result[PeerAnswer, String], now : Int64) -> Unit {
+  self.configuring = false
+  match result {
+    Ok(a) => {
+      self.on_mesh = true
+      self.applied.set(sid, word)
+      self.publish(sid, a.json())
+      self.reconcile()
+    }
+    // (tried again with the roster, after a pause: never at once, which would ask the endpoint in a loop)
+    Err(e) => self.front_failed(e, now)
+  }
+}
+
+/// This station's descriptor in `sid` announced (scope-directory.ts `#addresses`): a new revision only where it
+/// changed, which the peers are brought level with.
+fn MeshDir::publish(self : MeshDir, sid : String, descriptor : base_codec::Json) -> Unit {
+  if !self.scopes.contains(sid) { return }
+  match announcement_publish(self.db, sid, self.id, descriptor, self.seed) {
+    Ok((_, true)) => self.changed(sid)
+    Ok(_) => ()
+    Err(e) => self.said.push("this station's announcement was not kept: " + e)
+  }
+}
+
+fn MeshDir::scopes_said(self : MeshDir, result : Result[PeerAnswer, String]) -> Unit {
+  let said = match result { Ok(a) => a.json(); Err(_) => return }
+  match base_codec::json_get(said, "scopes") {
+    Some(Arr(xs)) => {
+      for x in xs {
+        let sid = station_common::json_str_field(x, "scope").unwrap_or("")
+        match base_codec::json_get(x, "descriptor") { Some(d) if self.scopes.contains(sid) => self.publish(sid, d); _ => () }
+      }
+      // (a scope the front keeps that no roster wants: let go)
+      for x in xs {
+        let sid = station_common::json_str_field(x, "scope").unwrap_or("")
+        if sid != "" && !self.scopes.contains(sid) && !self.known.contains(sid) { self.known.push(sid); self.reconcile() }
+      }
+    }
+    _ => ()
+  }
+}
+
+// What changed in `sid`: every peer's exchange looked at again, and active relay watchers notified.
+fn MeshDir::changed(self : MeshDir, sid : String) -> Unit {
+  for key in self.jobs.keys() {
+    let j = self.jobs[key]
+    if j.sid == sid && !j.running && j.wait == 0L { j.due = 0L }
+  }
+  self.watchers_notify(sid)
+}
+
+/// scope-sync.ts `#takeRegistrations`: relay records of `sid` checked whole against this station and its roster's
+/// stations as issuers, then kept where newer, the directory applied again.
+fn MeshDir::take_registrations(self : MeshDir, sid : String, records : Array[SignedRecord]) -> Result[Unit, String] {
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return Err("relay workspace removed") }
+  for r in records { let _ = relay_record_of(r, sid, s.members)? }
+  for r in records { let _ = relay_take(self.db, r, sid, s.members)? }
+  if records.length() > 0 { self.apply_rosters()?; self.changed(sid) }
+  Ok(())
+}
+
+/// scope-directory.ts `take`: announcements of `sid` checked whole, then kept where newer.
+fn MeshDir::take_announcements(self : MeshDir, sid : String, records : Array[SignedRecord]) -> Result[Unit, String] {
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return Err("invalid mesh directory exchange") }
+  if records.length() > 256 { return Err("invalid mesh directory exchange") }
+  for r in records {
+    let v = announcement_of(r, sid, s.nodes)?
+    if v.generation < s.generations.get(v.node).unwrap_or(0L) { return Err("stale mesh binding generation") }
+  }
+  let mut changed = false
+  for r in records { if announcement_take(self.db, r, sid, s.nodes, 0L)? { changed = true } }
+  if changed { self.changed(sid); self.reconcile() }
+  Ok(())
+}
+
+fn signed_list(v : base_codec::Json, key : String) -> Result[Array[SignedRecord], String] {
+  let out : Array[SignedRecord] = []
+  match base_codec::json_get(v, key) {
+    None | Some(Null) => ()
+    Some(Arr(xs)) if xs.length() <= 16 => {
+      for x in xs { match SignedRecord::of(x) { Some(r) => out.push(r); None => return Err("invalid mesh directory exchange") } }
+    }
+    _ => return Err("invalid mesh directory exchange")
+  }
+  Ok(out)
+}
+
+fn wanted_nodes(v : base_codec::Json) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  match base_codec::json_get(v, "want") {
+    None | Some(Null) => ()
+    Some(Arr(xs)) if xs.length() <= 16 => { for x in xs { match x { Str(n) if is_mesh_key(n) => out.push(n); _ => return Err("invalid mesh directory exchange") } } }
+    _ => return Err("invalid mesh directory exchange")
+  }
+  Ok(out)
+}
+
+fn versions_and(records : Array[SignedRecord], field : String, want : Array[String]) -> base_codec::Json {
+  let versions : Array[(String, base_codec::Json)] = []
+  let given : Array[base_codec::Json] = []
+  for r in records {
+    let node = r.node()
+    versions.push((node, base_codec::json_int64(r.number(field))))
+    if want.contains(node) { given.push(r.to_json()) }
+  }
+  base_codec::json_obj([("versions", base_codec::json_obj(versions)), ("records", base_codec::json_arr(given))])
+}
+
+/// scope-sync.ts `answer`: a peer's exchange or revocation, answered only while it is on the workspace's roster.
+fn MeshDir::serve(self : MeshDir, req : PeerRequest, _now : Int64) -> Unit {
+  let request = match base_codec::json_parse(req.request) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  let method = station_common::json_str_field(request, "method").unwrap_or("")
+  let admitted = fn() -> Option[String] {
+    match self.by_ws.get(req.workspace) {
+      Some(sid) => match self.scopes.get(sid) { Some(s) if s.members.contains(req.peer) && req.peer != self.id => Some(sid); _ => None }
+      None => None
+    }
+  }
+  let sid = match admitted() { Some(s) => s; None => { req.answer(Err("mesh workspace membership required")); return } }
+  let result : Result[base_codec::Json, String] = if method == "meshRelays.revoke" {
+    let node = station_common::json_str_field(request, "node").unwrap_or("")
+    self.revoke_own(sid, node)
+  } else if method == "meshRelays.exchange" {
+    match (signed_list(request, "give"), wanted_nodes(request)) {
+      (Ok(give), Ok(want)) => match self.take_registrations(sid, give) {
+        Ok(_) => Ok(versions_and(match self.scopes.get(sid) { Some(s) => s.records; None => [] }, "generation", want))
+        Err(e) => Err(e)
+      }
+      _ => Err("invalid relay record exchange")
+    }
+  } else if method == "meshScopes.exchange" {
+    let nodes = match self.scopes.get(sid) { Some(s) => s.nodes; None => [] }
+    match (signed_list(request, "give"), wanted_nodes(request)) {
+      (Ok(give), Ok(want)) if all_in(want, nodes) => match self.take_announcements(sid, give) {
+        Ok(_) => Ok(versions_and(self.records(sid), "revision", want))
+        Err(e) => Err(e)
+      }
+      _ => Err("invalid mesh directory exchange")
+    }
+  } else {
+    Err("mesh workspace membership required")
+  }
+  // (membership can change while the exchange is answered: never give the previous roster's records after it)
+  match (result, admitted()) {
+    (Ok(v), Some(_)) => req.answer(Ok(PeerAnswer::of(v, None)))
+    (Ok(_), None) => req.answer(Err("mesh workspace membership removed"))
+    (Err(e), _) => req.answer(Err(e))
+  }
+}
+
+/// This station's own registration of `node` revoked (scope-sync.ts `revoke` as the issuer): kept, and its signed record.
+fn MeshDir::revoke_own(self : MeshDir, sid : String, node : String) -> Result[base_codec::Json, String] {
+  if !is_mesh_key(node) { return Err("invalid relay workspace or identity") }
+  let s = match self.scopes.get(sid) { Some(s) => s; None => return Err("invalid relay workspace or identity") }
+  let mut kept : Option[SignedRecord] = None
+  for r in s.records { if r.node() == node { kept = Some(r) } }
+  let signed = match kept { Some(r) => r; None => return Err("relay is not registered in this workspace") }
+  let issuer = match base_codec::json_parse(signed.body) { Ok(v) => station_common::json_str_field(v, "issuer").unwrap_or(""); Err(_) => "" }
+  if issuer != self.id { return Err("only the issuing station can revoke this relay") }
+  let revoked = relay_registration_revoke(self.db, self.id, sid, node)?
+  let reply = sign_relay_record(revoked, self.seed)?
+  self.take_registrations(sid, [reply])?
+  Ok(reply.to_json())
+}
+
+/// The `relays` tool's `list` (each registered relay of the workspace), `revoke` (through its issuer, which must be
+/// reached) and `enroll` (a one-use token, and how this station is dialed).
+fn MeshDir::tool(self : MeshDir, action : String, ws : String, node : String, name : String, by : String, reply : Channel[Result[String, String]]) -> Unit {
+  let sid = match self.by_ws.get(ws) { Some(s) => s; None => { let _ = reply.send(Err("mesh workspace is not ready")); return } }
+  let s = self.scopes[sid]
+  if action == "list" {
+    let out : Array[base_codec::Json] = []
+    for r in s.records { match base_codec::json_parse(r.body) { Ok(v) => out.push(v); Err(_) => () } }
+    let _ = reply.send(Ok(base_codec::json_stringify(base_codec::json_arr(out))))
+    return
+  }
+  if action == "enroll" {
+    let secret = match station_sys::random_bytes(32) { Ok(b) => b; Err(e) => { let _ = reply.send(Err(e)); return } }
+    let res = match relay_token_issue(self.db, self.id, sid, name, by, clock_now_ms_wall(), secret) {
+      Ok(v) => {
+        match v { Obj(fs) => base_codec::json_obj_set(fs, "endpoint", s.endpoint); _ => () }
+        Ok(base_codec::json_stringify(v))
+      }
+      Err(e) => Err(e)
+    }
+    let _ = reply.send(res)
+    return
+  }
+  if action != "revoke" { let _ = reply.send(Err("action: list, add, remove, enroll or revoke")); return }
+  if !is_mesh_key(node) { let _ = reply.send(Err("invalid relay workspace or identity")); return }
+  let mut kept : Option[SignedRecord] = None
+  for r in s.records { if r.node() == node { kept = Some(r) } }
+  let signed = match kept { Some(r) => r; None => { let _ = reply.send(Err("relay is not registered in this workspace")); return } }
+  let issuer = match base_codec::json_parse(signed.body) { Ok(v) => station_common::json_str_field(v, "issuer").unwrap_or(""); Err(_) => "" }
+  if issuer == self.id {
+    let _ = reply.send(match self.revoke_own(sid, node) { Ok(v) => Ok(base_codec::json_stringify(v)); Err(e) => Err(e) })
+    return
+  }
+  let request = base_codec::json_obj([("method", base_codec::json_str("meshRelays.revoke")), ("node", base_codec::json_str(node))])
+  let _ = self.plane.ask_to(Some(ws), issuer, request, None, self.ask(Revoke(ws, node, signed.number("generation"), issuer, reply)))
+}
+
+fn MeshDir::revoke_heard(self : MeshDir, ws : String, node : String, generation : Int64, issuer : String, reply : Channel[Result[String, String]], result : Result[PeerAnswer, String]) -> Unit {
+  let res = match result {
+    Err(e) => Err(e)
+    Ok(a) => match (SignedRecord::of(a.json()), self.by_ws.get(ws)) {
+      (Some(signed), Some(sid)) => match relay_record_of(signed, sid, [issuer]) {
+        Ok(r) if r.node == node && r.revoked == 1 && r.generation >= generation => match self.take_registrations(sid, [signed]) {
+          Ok(_) => Ok(base_codec::json_stringify(signed.to_json()))
+          Err(e) => Err(e)
+        }
+        Ok(_) => Err("invalid relay revocation reply")
+        Err(e) => Err(e)
+      }
+      (None, _) => Err("invalid relay revocation reply")
+      (_, None) => Err("invalid relay workspace or identity")
+    }
+  }
+  let _ = reply.send(res)
+}
+
+fn clock_now_ms_wall() -> Int64 { host_shim::wall_ms() }
+
+fn all_in(xs : Array[String], of : Array[String]) -> Bool {
+  for x in xs { if !of.contains(x) { return false } }
+  true
+}

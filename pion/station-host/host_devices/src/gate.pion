@@ -1,0 +1,267 @@
+import "sqlite_ffi"
+
+extern "C" fn hd_self_pid() -> Int
+extern "C" fn hd_self_pgid() -> Int
+extern "C" fn hd_local_port(fd : Int) -> Int
+extern "C" fn hd_peer_port(fd : Int) -> Int
+extern "C" fn hd_tcp_fd_pids(accepted_fd : Int, out_pids : Ptr, cap : Int) -> Int
+extern "C" fn hd_proc_ppid(pid : Int) -> Int
+extern "C" fn hd_proc_pgid(pid : Int) -> Int
+extern "C" fn hd_proc_cwd(pid : Int, out_buf : Ptr, cap : Int) -> Int
+extern "C" fn hd_realpath(path : Ptr, out_buf : Ptr, cap : Int) -> Int
+extern "C" fn hd_cwd_inside(dir : Ptr, own : Ptr) -> Int
+extern "C" fn hd_count_open_fds() -> Int
+
+pub fn os_self_pid() -> Int { hd_self_pid() }
+pub fn os_self_pgid() -> Int { hd_self_pgid() }
+pub fn os_local_port(fd : Int) -> Int { hd_local_port(fd) }
+pub fn os_peer_port(fd : Int) -> Int { hd_peer_port(fd) }
+pub fn os_count_open_fds() -> Int { hd_count_open_fds() }
+
+// The OS looks up the reverse TCP 4-tuple of the accepted socket. A probe
+// error fails the gate closed.
+pub fn os_tcp_fd_pids(accepted_fd : Int) -> Result[Array[Int], String] {
+  let cap = 64
+  let buf = ptr_alloc((cap * 4).to_int64())
+  let n = hd_tcp_fd_pids(accepted_fd, buf, cap)
+  if n < 0 {
+    sqlite_ffi::free_ptr(buf)
+    return Err("process 4-tuple socket probe unavailable on this platform")
+  }
+  let out : Array[Int] = []
+  for i in 0..<n {
+    out.push(ptr_read_i32(buf, (i * 4).to_int64()))
+  }
+  sqlite_ffi::free_ptr(buf)
+  Ok(out)
+}
+
+pub fn os_proc_ppid(pid : Int) -> Result[Int, String] {
+  let v = hd_proc_ppid(pid)
+  if v < 0 { Err("cannot read ppid for pid " + pid.to_string()) } else { Ok(v) }
+}
+
+pub fn os_proc_pgid(pid : Int) -> Result[Int, String] {
+  let v = hd_proc_pgid(pid)
+  if v < 0 { Err("cannot read pgid for pid " + pid.to_string()) } else { Ok(v) }
+}
+
+pub fn os_proc_cwd(pid : Int) -> Result[String, String] {
+  let cap = 4096
+  let buf = ptr_alloc(cap.to_int64())
+  let n = hd_proc_cwd(pid, buf, cap)
+  if n < 0 {
+    sqlite_ffi::free_ptr(buf)
+    return Err("cannot read cwd for pid " + pid.to_string())
+  }
+  let bytes = bytes_from_ptr(buf, n)
+  sqlite_ffi::free_ptr(buf)
+  Ok(bytes.to_string())
+}
+
+pub fn os_realpath(path : String) -> Result[String, String] {
+  let cap = 4096
+  let buf = ptr_alloc(cap.to_int64())
+  let n = hd_realpath(path.as_cstr(), buf, cap)
+  let _ = path.length()
+  if n < 0 {
+    sqlite_ffi::free_ptr(buf)
+    return Err("realpath failed for " + path)
+  }
+  let bytes = bytes_from_ptr(buf, n)
+  sqlite_ffi::free_ptr(buf)
+  Ok(bytes.to_string())
+}
+
+fn hex_nibble(v : Int) -> String {
+  let digits = "0123456789abcdef"
+  digits.slice(v & 15, (v & 15) + 1)
+}
+
+fn hex4(n : Int) -> String {
+  hex_nibble(n >> 12) + hex_nibble(n >> 8) + hex_nibble(n >> 4) + hex_nibble(n)
+}
+
+// ADB wire FAIL frame: "FAIL" + 4 lowercase hex digits of byte length + UTF-8 message.
+pub fn adb_failure_frame(message : String) -> String {
+  let bytes = message.to_bytes()
+  let max_len = if bytes.length() > 65535 { 65535 } else { bytes.length() }
+  let said = if max_len == bytes.length() { message } else { message.slice(0, max_len) }
+  let blen = said.to_bytes().length()
+  "FAIL" + hex4(blen) + said
+}
+
+pub struct GateContext {
+  pub self_pid : Int
+  pub runners : Map[String, Array[Int]]
+}
+
+pub fn GateContext::new(self_pid : Int) -> GateContext {
+  GateContext::{ self_pid: self_pid, runners: Map::new() }
+}
+
+pub fn GateContext::set_runners(self : GateContext, session_key : String, pids : Array[Int]) -> Unit {
+  self.runners.set(session_key, pids)
+}
+
+fn array_contains_int(xs : Array[Int], target : Int) -> Bool {
+  for x in xs {
+    if x == target { return true }
+  }
+  false
+}
+
+// Strict fail-closed gate matching Node `adb/door.ts` + `adb/grants.ts:258` (1h idle expiry):
+// 1. Queries grant, session, and `jobs(session_key, pgid)` from SQLite; any error immediately returns Err.
+// 2. Verifies grant is live (status == Granted, exp > now_secs, 1-hour idle not expired), session not archived,
+//    and session workspace matches `expected_workspace`.
+// 3. Verifies at least one holder PID belongs to the grant's session.
+pub fn gate_check(
+  store : DevicesStore,
+  ctx : GateContext,
+  grant_id : String,
+  expected_workspace : String,
+  holders : Array[Int],
+  now_ms : Int64,
+  extra_allowed_pid : Int = 0,
+) -> Result[Unit, String] {
+  let grant = match store.get_phone_request(grant_id)? {
+    Some(g) => g
+    None => return Err("this phone is granted to another chat: unknown grant")
+  }
+  if store.is_phone_grant_revoked(grant.owner, grant_id, now_ms / 1000L)? {
+    return Err("this phone grant was revoked")
+  }
+  if !is_phone_grant_live(grant, now_ms) {
+    return Err("this phone grant is expired or idle-expired")
+  }
+  let session = match store.get_session_info(grant.session)? {
+    Some(s) => s
+    None => return Err("grant session does not exist")
+  }
+  if session.archived_at != None {
+    return Err("grant session is archived")
+  }
+  let session_ws = session.ws.unwrap_or(store.home_workspace)
+  if session_ws != expected_workspace {
+    return Err("cross-workspace access denied")
+  }
+  if holders.length() == 0 {
+    return Err("could not tell who asks: no process holds this connection")
+  }
+  if extra_allowed_pid > 0 && array_contains_int(holders, extra_allowed_pid) {
+    store.touch_phone_grant(grant_id, now_ms)?
+    return Ok(())
+  }
+  let jobs = store.load_running_jobs()?
+  let runners = ctx.runners.get(grant.session).unwrap_or([])
+
+  for pid in holders {
+    let ppid = match os_proc_ppid(pid) {
+      Ok(v) => v
+      Err(e) => return Err("could not tell who asks: " + e)
+    }
+    let pgid = match os_proc_pgid(pid) {
+      Ok(v) => v
+      Err(e) => return Err("could not tell who asks: " + e)
+    }
+    let mut in_any_job = false
+    for j in jobs {
+      if j.pgid == pgid {
+        in_any_job = true
+        break
+      }
+    }
+    if ppid == ctx.self_pid && !in_any_job {
+      store.touch_phone_grant(grant_id, now_ms)?
+      return Ok(())
+    }
+    let mut cur_pid = pid
+    let mut cur_ppid = ppid
+    let mut cur_pgid = pgid
+    let mut step = 0
+    while cur_pid > 0 && step < 256 {
+      if array_contains_int(runners, cur_pid) {
+        store.touch_phone_grant(grant_id, now_ms)?
+        return Ok(())
+      }
+      for j in jobs {
+        if j.pgid == cur_pgid && j.session_key == grant.session {
+          store.touch_phone_grant(grant_id, now_ms)?
+          return Ok(())
+        }
+      }
+      if cur_ppid <= 1 || cur_ppid == cur_pid { break }
+      let next_pid = cur_ppid
+      let next_ppid = match os_proc_ppid(next_pid) {
+        Ok(v) => v
+        Err(_) => break
+      }
+      let next_pgid = match os_proc_pgid(next_pid) {
+        Ok(v) => v
+        Err(_) => break
+      }
+      cur_pid = next_pid
+      cur_ppid = next_ppid
+      cur_pgid = next_pgid
+      step = step + 1
+    }
+  }
+
+  if session.workspace_dir == "" || session.workspace_dir == "/" {
+    return Err("this phone is granted to another chat: ask for it with phone_use in this chat")
+  }
+  let own = match os_realpath(session.workspace_dir) {
+    Ok(r) => r
+    Err(_) => session.workspace_dir
+  }
+  for pid in holders {
+    match os_proc_cwd(pid) {
+      Ok(cwd) => if hd_cwd_inside(cwd.as_cstr(), own.as_cstr()) == 1 {
+        store.touch_phone_grant(grant_id, now_ms)?
+        return Ok(())
+      }
+      Err(_) => ()
+    }
+  }
+  Err("this phone is granted to another chat (runs under its agent or from " + session.workspace_dir + ")")
+}
+
+// Fail-closed phone port owner check matching Node `adb/servers.ts owner()` + `adb/link.ts:485`:
+// - Checks ALL live grants of `owner_email` across ALL workspaces (not just `expected_workspace`).
+// - Returns `Ok(None)` ONLY when the owner has ZERO live grants anywhere (legacy switch-only lending).
+// - If ANY live grant exists (even in another workspace!), requires an exact address-family + 4-tuple
+//   PID match on `accepted_fd` against a registered grant server in `expected_workspace`; otherwise returns `Err(...)`.
+pub fn phone_port_owner(
+  store : DevicesStore,
+  owner_email : String,
+  expected_workspace : String,
+  grant_server_pids : Map[String, Int],
+  accepted_fd : Int,
+  now_ms : Int64,
+) -> Result[Option[String], String] {
+  let all_grants = store.load_live_phone_grants(owner_email, now_ms)?
+  if all_grants.length() == 0 {
+    return Ok(None)
+  }
+  let holders = os_tcp_fd_pids(accepted_fd)?
+  for g in all_grants {
+    let ws = match store.session_workspace(g.session)? {
+      Some(w) => w
+      None => continue
+    }
+    if ws != expected_workspace {
+      continue
+    }
+    match grant_server_pids.get(g.id) {
+      Some(spid) => {
+        if array_contains_int(holders, spid) {
+          store.touch_phone_grant(g.id, now_ms)?
+          return Ok(Some(g.id))
+        }
+      }
+      None => ()
+    }
+  }
+  Err("connection to granted phone port from unauthorized process or workspace")
+}

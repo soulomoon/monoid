@@ -229,7 +229,12 @@ function handle(msg) {
     return void (mcpHeld ??= gate(`${dump}.mcp.a`)).then(() => handle({ ...msg, params: { ...params, held: true } }));
   }
   if (method === "mcpServerStatus/list") {
-    if (params.threadId === undefined) return reply({ data: process.env.FAKE_MCP_CONFIGURED === "1" || process.env.FAKE_MCP_UNAVOIDABLE === "1" ? [{ name: "configured" }] : [], nextCursor: null });
+    if (params.threadId === undefined) {
+      const data = process.env.FAKE_MCP_CONFIGURED === "1" || process.env.FAKE_MCP_UNAVOIDABLE === "1" ? [{ name: "configured" }] : [];
+      if (process.env.FAKE_MCP_PLUGIN) data.push({ name: "example-tool", pluginId: "example@marketplace", runtimeStatus: null });
+      if (process.env.FAKE_CODEX_APPS) data.push({ name: "codex_apps", runtimeStatus: process.env.FAKE_CODEX_APPS === "synthetic" ? null : "connected" });
+      return reply({ data, nextCursor: null });
+    }
     return reply({ data: thread(params.threadId).mcp === null ? [] : [{ name: process.env.FAKE_MCP_CONFIGURED === "1" || process.env.FAKE_MCP_PROJECT === "1" || process.env.FAKE_MCP_UNAVOIDABLE === "1" ? "configured" : "stillfail", runtimeStatus: thread(params.threadId).mcp, tools: {} }], nextCursor: null });
   }
   if (method === "account/rateLimits/read") return reply({ rateLimits: { primary: { usedPercent: 5 } } });

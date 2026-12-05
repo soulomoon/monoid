@@ -2,10 +2,11 @@
 // pinning, archiving. Each takes effect here at once (local.ts: the outbox, a chat asked for, a change laid over its
 // row) and answers once its station has it; nothing a person does waits on the network to show (rule 4). What was on
 // its way when the core stopped goes on as it starts again, under the same idempotency key.
-import { Deferred, Effect } from "effect";
+import { Deferred, Effect, Exit } from "effect";
 import type { Inner } from "../core.ts";
 import { handlers, hooks } from "../core/execute.ts";
 import type { Call } from "../core/calls.ts";
+import { AGY_FILE_INPUT_NAME, isThreadCommand, makeAgyFileInputName } from "../agy-file-input.ts";
 import * as chatTabs from "../chat-tabs.ts";
 import * as decisions from "../decisions.ts";
 import { CoreError, asCoreError } from "../error.ts";
@@ -19,7 +20,7 @@ import { StationAddr } from "../station/addr.ts";
 import { ofAddress } from "../workspace.ts";
 import { MOVED } from "../station/requests.ts";
 import type { SendTraceHandle } from "../station/send-trace.ts";
-import { arr as arrU, get as getU, hex } from "../util.ts";
+import { arr as arrU, get as getU, hex, isObject, utf8 } from "../util.ts";
 import { PENDING_PREFIX, sentAs } from "./local.ts";
 import type { Views } from "./views.ts";
 import type { AccountDb } from "../db/account.ts";
@@ -58,6 +59,19 @@ function outgoing(inner: Inner, station: string, text: string, attachments: unkn
   return message;
 }
 
+/// One profile's `profileModels` writes: the one on the wire (`tail`) and those coalesced behind it (`pending`).
+type ProfileModelsSlot = {
+  tail: Deferred.Deferred<unknown, CoreError>;
+  tailDone: boolean;
+  pending: {
+    op: ops.Request;
+    body: Record<string, unknown>;
+    // What the writes waiting in it change, later ones over earlier: all the overlay keeps where the write before fails.
+    edit: { models?: unknown; disabledModels?: unknown };
+    done: Deferred.Deferred<unknown, CoreError>;
+  } | null;
+};
+
 export class ViewCalls {
   readonly #inner: Inner;
   readonly #resumed = new WeakSet<AccountDb>();
@@ -65,6 +79,7 @@ export class ViewCalls {
   readonly #deliveries = new Map<string, Deferred.Deferred<unknown, CoreError>>();
   readonly #tails = new Map<string, Deferred.Deferred<unknown, CoreError>>();
   readonly #writes = new Map<string, Deferred.Deferred<unknown, CoreError>>();
+  readonly #profileModels = new Map<string, ProfileModelsSlot>();
   readonly #pendingTraces = new Map<string, { trace: SendTraceHandle; queueKey: string }>();
 
   #sessionFor(station: string, thread: number): string | null {
@@ -74,6 +89,67 @@ export class ViewCalls {
     const raw = this.#views.threadOf(station, thread);
     const first = arr(get(raw, "sessions")).map((m) => get(m, "session")).find((s) => typeof s === "string" && s !== "");
     return typeof first === "string" ? first : null;
+  }
+
+  /// Whether a message to this chat goes as a file its agent reads (workspace-wide experimental `agyFileInput`): one
+  /// of its agents is an Antigravity one, or a chat asked for here is to be one. In a mixed-runtime thread that
+  /// includes an `agy` session, the shared thread message goes in file form so the `agy` session still reads it via
+  /// tool; checks both persisted chat rows (`agents[].runtime`, available immediately on cold start) and loaded
+  /// session records.
+  #agyTarget(station: string, thread: number | null, session: string | null): boolean {
+    if (!this.#inner.workspaceSettings.agyFileInput(ofAddress(station))) return false;
+    if (session !== null && session.startsWith(PENDING_PREFIX)) {
+      const ask = this.#local.pending(session)?.ask;
+      const runtime = get(ask, "runtime");
+      if (typeof runtime === "string" && runtime !== "") return runtime === "agy";
+      const presetId = get(ask, "preset");
+      if (typeof presetId === "string" && presetId !== "") {
+        const presetStation = typeof get(ask, "presetStation") === "string" && get(ask, "presetStation") !== "" ? String(get(ask, "presetStation")) : station;
+        const list = arr(get(this.#views.ok({ topic: "presets", station: presetStation }), "presets"));
+        const found = list.find((p) => get(p, "id") === presetId);
+        if (get(found, "runtime") === "agy") return true;
+      }
+      return false;
+    }
+    const keys = new Set<string>();
+    const rows: unknown[] = [];
+    if (session !== null) {
+      keys.add(session);
+      rows.push(this.#inner.data.chatForSession(station, session));
+    }
+    if (thread !== null) {
+      rows.push(this.#inner.data.chatOfThread(station, thread));
+      const own = this.#sessionFor(station, thread);
+      if (own !== null) keys.add(own);
+      for (const m of arr(get(this.#views.threadOf(station, thread), "sessions"))) {
+        const key = get(m, "session");
+        if (typeof key === "string" && key !== "") keys.add(key);
+      }
+    }
+    for (const row of rows) {
+      if (get(row, "runtime") === "agy") return true;
+      for (const a of arr(get(row, "agents"))) {
+        if (get(a, "runtime") === "agy") return true;
+        const key = get(a, "key");
+        if (typeof key === "string" && key !== "") keys.add(key);
+      }
+    }
+    for (const key of keys) if (get(get(this.#views.agent(station, key), "session"), "runtime") === "agy") return true;
+    return false;
+  }
+
+  /// A message as it goes to such a chat: its words up as a file of their own, none sent beside it (`sentAs`); its own
+  /// still here, as the outbox shows it. Control commands (`-stop`/`-compact`/`-clear`) and CC messages stay plain
+  /// text so station command handling and external platform copies keep working; `/<skill>` prompts intentionally stay
+  /// file-wrapped so Antigravity reads the full prompt via tool.
+  #asFile(station: string, message: J, agy: boolean): J {
+    const text = typeof message.text === "string" ? message.text : "";
+    if (!agy || typeof message.inlineUpload === "string" || text.trim() === "" || isThreadCommand(text)) return message;
+    if (Array.isArray(message.cc) && message.cc.length > 0) return message;
+    const random = new Uint8Array(16);
+    this.#inner.host.randomBytes(random);
+    const upload = this.#inner.composers.stageInlineText(station, makeAgyFileInputName(random), utf8(text));
+    return { ...message, uploads: [...arr(message.uploads), upload], inlineUpload: upload.id };
   }
 
   #takeTrace(id: string): SendTraceHandle | null {
@@ -197,6 +273,8 @@ export class ViewCalls {
       }
       let restoring = false;
       const result = yield* Effect.result(Effect.gen({ self: this }, function* () {
+        // Its station down: not tried (each try waits for a station that is not there), sent once it is reached.
+        if (!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) return yield* Effect.fail(new CoreError("mesh", t("core-misc.call.waitingStation")));
         if (entry.uploads?.length) {
           const files = yield* this.#inner.composers.uploaded(station, entry.uploads, retry);
           // The user may discard the queued message while its uploads are running.
@@ -204,10 +282,14 @@ export class ViewCalls {
           this.#local.outboxUploaded(station, thread, id, files);
           this.#inner.composers.release(entry.uploads);
           entry = this.#local.outboxGet(station, thread, id)!;
+          // Its words, as the file that carries them: what every page shows in its place, from the moment it is in the chat.
+          if (typeof entry.inlineUpload === "string" && typeof entry.text === "string") {
+            const file = files.find((f) => AGY_FILE_INPUT_NAME.test(String(get(f, "name") ?? "")));
+            const path = get(file, "path");
+            if (typeof path === "string") this.#local.agyTexts.put(station, path, entry.text, this.#inner.data.of(station));
+          }
         }
         if (!this.#local.outboxGet(station, thread, id)) return null;
-        // Its station down: not tried (each try waits for a station that is not there), sent once it is reached.
-        if (!this.#inner.stations.reachable(station)) return yield* Effect.fail(new CoreError("mesh", t("core-misc.call.waitingStation")));
         yield* parse(station);
         if (typeof entry.restore === "string") {
           restoring = true;
@@ -279,7 +361,7 @@ export class ViewCalls {
     if (tried === null) return;
     const [station, ask] = tried;
     // Its station down as it was asked for: asked once it is reached again (`stationBack`).
-    if (!this.#inner.stations.reachable(station)) {
+    if (!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) {
       this.#local.pendingFailed(key, t("core-misc.call.waitingStation"), true);
       this.#failPendingTraces(`p:${key}`);
       return;
@@ -413,9 +495,10 @@ export class ViewCalls {
       // Copied to the chat's Slack and Feishu threads ticked (`chat.cc`).
       const ccTo = views.ccTo(station, thread);
       if (ccTo.length > 0) message.cc = ccTo;
+      const prepared = this.#asFile(station, message, this.#agyTarget(station, thread, session ?? null));
       const restore = this.#restoreTarget(station, thread);
-      if (restore !== null) message.restore = restore;
-      const id = views.outboxAdd(station, thread, message);
+      if (restore !== null) prepared.restore = restore;
+      const id = views.outboxAdd(station, thread, prepared);
       const trace = inner.sendTrace.start(station, { thread, session: session ?? this.#sessionFor(station, thread) });
       return this.deliver(station, thread, id, ctx, false, trace);
     };
@@ -462,8 +545,12 @@ export class ViewCalls {
         if (typeof pending === "number") return send(c.station, pending, message, ctx, c.session);
         if (pending === null) {
           const failed = local.pendingFailedNow(c.session);
-          const id = local.pendingQueue(c.session, message);
-          if (id === null) return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
+          const queued = this.#asFile(c.station, message, this.#agyTarget(c.station, null, c.session));
+          const id = local.pendingQueue(c.session, queued);
+          if (id === null) {
+            if (typeof queued.inlineUpload === "string") inner.composers.release([{ id: queued.inlineUpload }]);
+            return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
+          }
           const trace = inner.sendTrace.start(c.station, { session: c.session, onEnd: () => { this.#pendingTraces.delete(id); } });
           if (trace !== null) this.#pendingTraces.set(id, { trace, queueKey: `p:${c.session}` });
           if (failed) this.makeChat(c.session);
@@ -472,7 +559,8 @@ export class ViewCalls {
         if (c.session.startsWith(PENDING_PREFIX)) return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
         const bound = local.firstWaits(c.station, c.session) ? null : views.boundThread(c.station, c.session);
         if (bound !== null) return send(c.station, bound, message, ctx, c.session);
-        const [id, ask] = local.firstQueue(c.station, c.session, message);
+        const queued = this.#asFile(c.station, message, this.#agyTarget(c.station, null, c.session));
+        const [id, ask] = local.firstQueue(c.station, c.session, queued);
         const trace = inner.sendTrace.start(c.station, { session: c.session, onEnd: () => { this.#pendingTraces.delete(id); } });
         if (trace !== null) this.#pendingTraces.set(id, { trace, queueKey: `f:${c.station}\u0000${c.session}` });
         if (ask) this.makeFirst(c.station, c.session);
@@ -596,15 +684,18 @@ export class ViewCalls {
       return Effect.gen(function* () {
         yield* ready(c.station);
         const card = yield* self.#pendingCard(c.station, c.thread, c.seq);
-        const answer = decisions.answer(card, c.option);
-        if (answer === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
-        if (decisions.closes(card, c.option)) {
-          const op = yield* request("decision.close", { station: c.station, thread: c.thread, seq: c.seq, option: c.option });
+        const picked = decisions.resolveOption(card, c.option);
+        if (picked === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
+        if (picked.closes) {
+          // (the card's own label and its id: the station keeps and decides by those, not by the words shown here)
+          const op = yield* request("decision.close", { station: c.station, thread: c.thread, seq: c.seq, option: picked.label, ...(picked.id !== undefined ? { optionId: picked.id } : {}) });
           const change = local.changing(c.station, c.thread, "", { card: null, decision: null }, null);
           const result = yield* Effect.result(handlers.op!(inner, { kind: "op", op }, progress, at, ctx));
           local.changed(change, result._tag === "Success", inner.data.rowsRev(c.station));
           return yield* settle(result);
         }
+        const answer = decisions.answer(card, c.option);
+        if (answer === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
         const [text, quotes] = answer;
         return yield* send(c.station, c.thread, outgoing(inner, c.station, text, [], quotes, null), ctx);
       });
@@ -645,13 +736,150 @@ export class ViewCalls {
     };
     handlers.profileModels = (_inner, call, progress, at, ctx) => {
       const c = call as Of<"profileModels">;
-      return Effect.gen(function* () {
-        if (!("station" in c.op.target)) return yield* Effect.fail(CoreError.invalid(t("core-misc.params.missing_station")));
+      const self = this;
+      return Effect.suspend((): Effect.Effect<unknown, CoreError> => {
+        if (!("station" in c.op.target)) return Effect.fail(CoreError.invalid(t("core-misc.params.missing_station")));
         const station = c.op.target.station;
-        if (!inner.data.beginModels(station, c.id, c.models)) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.models_saving")));
-        const result = yield* Effect.result(handlers.op!(inner, { kind: "op", op: c.op }, progress, at, ctx));
-        inner.data.endModels(station, c.id);
-        return yield* settle(result);
+        const key = JSON.stringify([station, c.id]);
+        inner.data.beginModels(station, c.id, c.models, c.disabledModels);
+        const slot = self.#profileModels.get(key);
+        // A write that failed with later ones waiting: the overlay shows only what those still change, not what failed.
+        const failedBefore = (s: ProfileModelsSlot) => {
+          if (s.pending === null) return;
+          inner.data.endModels(station, c.id);
+          inner.data.beginModels(station, c.id, s.pending.edit.models, s.pending.edit.disabledModels);
+        };
+        if (slot !== undefined) {
+          const patch = isObject(c.op.body) ? c.op.body : {};
+          if (slot.pending !== null) {
+            slot.pending.body = { ...slot.pending.body, ...patch };
+            slot.pending.op = { ...c.op, body: slot.pending.body };
+            if (c.models !== undefined) slot.pending.edit.models = c.models;
+            if (c.disabledModels !== undefined) slot.pending.edit.disabledModels = c.disabledModels;
+            return Deferred.await(slot.pending.done);
+          }
+          const body = { ...patch };
+          const batch = {
+            op: { ...c.op, body },
+            body,
+            edit: { models: c.models, disabledModels: c.disabledModels },
+            done: Deferred.makeUnsafe<unknown, CoreError>(),
+          };
+          slot.pending = batch;
+          const wait = slot.tail;
+          let started = false;
+          return Effect.andThen(
+            Effect.ignore(Deferred.await(wait)),
+            Effect.suspend(() => {
+              started = true;
+              if (slot.pending === batch) slot.pending = null;
+              slot.tail = batch.done;
+              slot.tailDone = false;
+              return handlers.op!(inner, { kind: "op", op: batch.op }, progress, at, ctx);
+            }),
+          ).pipe(
+            Effect.onExit((exit) => Effect.sync(() => {
+              if (!started) {
+                if (slot.pending === batch) slot.pending = null;
+                Deferred.doneUnsafe(batch.done, exit);
+                if (slot.tailDone && slot.pending === null && self.#profileModels.get(key) === slot) {
+                  self.#profileModels.delete(key);
+                  inner.data.endModels(station, c.id);
+                }
+                return;
+              }
+              slot.tailDone = true;
+              if (Exit.isFailure(exit)) failedBefore(slot);
+              Deferred.doneUnsafe(batch.done, exit);
+              if (slot.tail === batch.done && slot.pending === null && self.#profileModels.get(key) === slot) {
+                self.#profileModels.delete(key);
+                inner.data.endModels(station, c.id);
+              }
+            })),
+          );
+        }
+        const done = Deferred.makeUnsafe<unknown, CoreError>();
+        const own: ProfileModelsSlot = { tail: done, tailDone: false, pending: null };
+        self.#profileModels.set(key, own);
+        return handlers.op!(inner, { kind: "op", op: c.op }, progress, at, ctx).pipe(
+          Effect.onExit((exit) => Effect.sync(() => {
+            own.tailDone = true;
+            if (Exit.isFailure(exit)) failedBefore(own);
+            Deferred.doneUnsafe(done, exit);
+            if (own.tail === done && own.pending === null && self.#profileModels.get(key) === own) {
+              self.#profileModels.delete(key);
+              inner.data.endModels(station, c.id);
+            }
+          })),
+        );
+      });
+    };
+    handlers.profilesReorder = (_inner, call, progress, at, ctx) => {
+      const c = call as Of<"profilesReorder">;
+      const self = this;
+      return Effect.gen(function* () {
+        // Group `{ profileId: priorityRank }` by target station.
+        const byStation = new Map<string, Record<string, number>>();
+        const push = (station: string, id: string, rank: number) => {
+          if (station === "" || id === "") return;
+          let map = byStation.get(station);
+          if (!map) {
+            map = {};
+            byStation.set(station, map);
+          }
+          map[id] = rank;
+        };
+        if (c.station !== null) {
+          for (let i = 0; i < c.keys.length; i++) push(c.station, c.keys[i]!, i);
+        } else {
+          const whole = self.#views.ok({ topic: "profilesWhole", scope: c.scope });
+          const items = arr(get(whole, "items"));
+          const byKey = new Map<string, J>();
+          for (const item of items) {
+            const k = get(item, "key");
+            if (typeof k === "string") byKey.set(k, item);
+          }
+          for (let i = 0; i < c.keys.length; i++) {
+            const item = byKey.get(c.keys[i]!);
+            if (!item) continue;
+            const members = arr(get(item, "members"));
+            let added = false;
+            for (const m of members) {
+              if (get(m, "role") === "user") continue;
+              const st = get(m, "station");
+              const pid = get(m, "profileId");
+              if (typeof st === "string" && typeof pid === "string" && pid !== "" && get(m, "online") === true) {
+                push(st, pid, i);
+                added = true;
+              }
+            }
+            if (!added && get(item, "editable") === true) {
+              const st = get(item, "station");
+              const pid = get(get(item, "profile"), "id");
+              if (typeof st === "string" && typeof pid === "string" && pid !== "") push(st, pid, i);
+            }
+          }
+        }
+        let updated = 0;
+        for (const [station, priorities] of byStation) {
+          const batchOp = yield* request("profile.setPriorities", { station, priorities });
+          const batchRes = yield* Effect.result(handlers.op!(inner, { kind: "op", op: batchOp }, progress, at, ctx));
+          if (batchRes._tag === "Success") {
+            updated += Object.keys(priorities).length;
+            continue;
+          }
+          // Older stations that don't expose PUT /profiles/priorities return 404: fall back to PUT /profiles/:id.
+          if (batchRes.failure.code === "http" && batchRes.failure.status === 404) {
+            for (const [id, priority] of Object.entries(priorities)) {
+              const singleOp = yield* request("profile.put", { station, id, input: { priority } });
+              yield* handlers.op!(inner, { kind: "op", op: singleOp }, progress, at, ctx);
+              updated += 1;
+            }
+            continue;
+          }
+          return yield* Effect.fail(batchRes.failure);
+        }
+        return { updated };
       });
     };
     handlers.chatTabs = (_inner, call) => {
@@ -672,6 +900,11 @@ export class ViewCalls {
         },
         catch: asCoreError,
       });
+    };
+    handlers.chatDismissMoveFailed = (_inner, call) => {
+      const c = call as Of<"chatDismissMoveFailed">;
+      this.#local.dismissMoveFailed(c.station, c.session, c.at);
+      return Effect.succeed(null);
     };
     hooks.updateNoticeOpen = (_inner, station, open) => views.updateNoticeOpen(station, open);
   }

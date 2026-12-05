@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
-import { DEFAULT_POLICY } from "../src/sessions/archive-policy.ts";
+import { defaultPolicy } from "../src/sessions/archive-policy.ts";
 import { fingerprint } from "../src/sessions/decision.ts";
 import { review } from "../src/sessions/review.ts";
 import { Rig, say, settle } from "./hub-fakes.ts";
@@ -16,7 +16,7 @@ test("an archive review reads its pending card without holding the station's sto
     req.on("data", (part) => { body += part; });
     req.on("end", () => {
       evidence = JSON.parse(JSON.parse(body).state);
-      const probabilities = { ...Object.fromEntries(DEFAULT_POLICY.options.map((o) => [o.id, 0.005])), answered: 0.96, awaiting_review: 0.01 };
+      const probabilities = { ...Object.fromEntries(defaultPolicy().options.map((o) => [o.id, 0.005])), answered: 0.96, awaiting_review: 0.01 };
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model: "test-jev", answers: { decision: { type: "choice", probabilities } } }));
     });
   });

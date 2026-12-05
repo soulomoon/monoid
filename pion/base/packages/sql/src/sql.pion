@@ -11,7 +11,20 @@ pub enum SqlResult[T] {
 pub struct Sql {
   pub shell : shell::Shell
   pub id : Int
+  /// Optional tables whose definitions the caller verified on this connection.
+  pub verified_tables : Map[String, Bool]
+  pub temporary : Bool
+  mut on_failure : Option[(String) -> Unit]
+  mut trace_reads : Option[(String) -> Unit]
+  pub mut full_error : Option[String]
+  mut full_changed : Bool
+  mut page_bytes : Int64
+  mut generation : Int64
+  mut occupied : Option[Int64]
   mut closed : Bool
+  /// Held read-only (a database another, newer program wrote): every `exec` and `run` is answered as done and never
+  /// sent, so nothing is written through this handle; reads go as ever.
+  mut read_only : Bool
 }
 
 fn handle_of(op : String, answer : base_codec::Json) -> SqlResult[Int] {
@@ -27,7 +40,7 @@ pub fn Sql::open(sh : shell::Shell, name : String) -> SqlResult[Sql] {
     shell::AskResult::Ok(ans) =>
     match handle_of("sql.open", ans) {
       SqlResult::Err(e) => SqlResult::Err(e)
-      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, closed: false })
+      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: name == ":memory:", on_failure: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, page_bytes: 0L, occupied: None, generation: 0L })
     }
   }
 }
@@ -48,19 +61,52 @@ pub fn Sql::attach(
     shell::AskResult::Ok(ans) =>
     match handle_of("sql.attach", ans) {
       SqlResult::Err(e) => SqlResult::Err(e)
-      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, closed: false })
+      SqlResult::Ok(id) => SqlResult::Ok(Sql::{ shell: sh, id: id, verified_tables: Map::new(), temporary: false, on_failure: None, trace_reads: None, full_error: None, full_changed: false, closed: false, read_only: false, page_bytes: 0L, occupied: None, generation: 0L })
     }
   }
+}
+
+/// Invalidates derived reads across writes and transaction boundaries, including rollback.
+pub fn Sql::write_generation(self : Sql) -> Int64 {
+  self.generation
 }
 
 pub fn Sql::is_closed(self : Sql) -> Bool {
   self.closed
 }
 
+/// Hold this handle read-only from now (or writable again): see `read_only`.
+pub fn Sql::set_read_only(self : Sql, read_only : Bool) -> Unit {
+  self.read_only = read_only
+}
+
+pub fn Sql::is_read_only(self : Sql) -> Bool {
+  self.read_only
+}
+
+pub fn Sql::observe_errors(self : Sql, f : (String) -> Unit) -> Unit {
+  self.on_failure = Some(f)
+}
+
+fn Sql::failed[T](self : Sql, e : shell::ShellError) -> SqlResult[T] {
+  if e.message == "database or disk is full" || e.message == "SQLITE_FULL" || e.message.starts_with("SQLITE_FULL:") {
+    if self.full_error.is_none() { self.full_changed = true }
+    self.full_error = Some(e.message)
+  }
+  match self.on_failure { Some(f) => f(e.message); None => () }
+  SqlResult::Err(e)
+}
+
+pub fn Sql::take_full_changed(self : Sql) -> Bool {
+  let changed = self.full_changed
+  self.full_changed = false
+  changed
+}
+
 pub fn Sql::in_transaction(self : Sql) -> SqlResult[Bool] {
   let args = base_codec::json_obj([("id", base_codec::json_int(self.id))])
   match self.shell.ask("sql.inTransaction", args) {
-    shell::AskResult::Err(e) => SqlResult::Err(e)
+    shell::AskResult::Err(e) => self.failed(e)
     shell::AskResult::Ok(ans) =>
     match ans {
       base_codec::Json::Bool(b) => SqlResult::Ok(b)
@@ -71,21 +117,38 @@ pub fn Sql::in_transaction(self : Sql) -> SqlResult[Bool] {
 }
 
 pub fn Sql::exec(self : Sql, sql : String) -> SqlResult[Unit] {
+  if self.read_only {
+    return SqlResult::Ok(())
+  }
+  self.generation += 1L
+  self.occupied = None
+  // Arbitrary DDL may contain a VACUUM that applies a new page size.
+  if self.page_bytes > 0L && sql != "BEGIN IMMEDIATE" && sql != "COMMIT" && sql != "ROLLBACK" {
+    self.page_bytes = 0L
+  }
   let args = base_codec::json_obj([("id", base_codec::json_int(self.id)), ("sql", base_codec::json_str(sql))])
   match self.shell.ask("sql.exec", args) {
-    shell::AskResult::Err(e) => SqlResult::Err(e)
-    shell::AskResult::Ok(_) => SqlResult::Ok(())
+    shell::AskResult::Err(e) => self.failed(e)
+    shell::AskResult::Ok(_) => {
+      if sql == "COMMIT" && self.full_error.is_some() { self.full_error = None; self.full_changed = true }
+      SqlResult::Ok(())
+    }
   }
 }
 
 pub fn Sql::run(self : Sql, sql : String, params : Array[base_codec::Json] = []) -> SqlResult[Int] {
+  if self.read_only {
+    return SqlResult::Ok(0)
+  }
+  self.generation += 1L
+  self.occupied = None
   let args = base_codec::json_obj([
     ("id", base_codec::json_int(self.id)),
     ("sql", base_codec::json_str(sql)),
     ("params", base_codec::json_arr(params)),
   ])
   match self.shell.ask("sql.run", args) {
-    shell::AskResult::Err(e) => SqlResult::Err(e)
+    shell::AskResult::Err(e) => self.failed(e)
     shell::AskResult::Ok(ans) =>
     match ans {
       base_codec::Json::Num(n, _) => SqlResult::Ok(n.to_int())
@@ -94,14 +157,27 @@ pub fn Sql::run(self : Sql, sql : String, params : Array[base_codec::Json] = [])
   }
 }
 
+/// Observe the statements of one synchronous evaluation, including nested evaluations.
+pub fn Sql::with_read_trace[T](self : Sql, trace : (String) -> Unit, read : () -> T) -> T {
+  let outer = self.trace_reads
+  self.trace_reads = match outer {
+    Some(parent) => Some(fn(q : String) -> Unit { parent(q); trace(q) })
+    None => Some(trace)
+  }
+  let result = read()
+  self.trace_reads = outer
+  result
+}
+
 pub fn Sql::all(self : Sql, sql : String, params : Array[base_codec::Json] = []) -> SqlResult[Array[Array[base_codec::Json]]] {
+  match self.trace_reads { Some(trace) => trace(sql); None => () }
   let args = base_codec::json_obj([
     ("id", base_codec::json_int(self.id)),
     ("sql", base_codec::json_str(sql)),
     ("params", base_codec::json_arr(params)),
   ])
   match self.shell.ask("sql.all", args) {
-    shell::AskResult::Err(e) => SqlResult::Err(e)
+    shell::AskResult::Err(e) => self.failed(e)
     shell::AskResult::Ok(ans) =>
     match ans {
       base_codec::Json::Arr(rows) => {
@@ -119,11 +195,36 @@ pub fn Sql::all(self : Sql, sql : String, params : Array[base_codec::Json] = [])
   }
 }
 
+/// For a database whose writes all pass through this handle's exec/run. A failed measurement is retried.
+pub fn Sql::local_used_bytes(self : Sql) -> Int64 {
+  match self.occupied {
+    Some(n) => return n
+    None => ()
+  }
+  let measure = fn(q : String) -> Int64 {
+    match self.all(q) {
+      SqlResult::Ok(rows) if rows.length() == 1 => col_opt_int64(rows[0], 0).unwrap_or(-1L)
+      _ => -1L
+    }
+  }
+  if self.page_bytes <= 0L {
+    self.page_bytes = measure("PRAGMA page_size")
+    if self.page_bytes <= 0L { return 0L }
+  }
+  let pages = measure("PRAGMA page_count")
+  let free = measure("PRAGMA freelist_count")
+  if free < 0L || pages < free { return 0L }
+  let used = (pages - free) * self.page_bytes
+  self.occupied = Some(used)
+  used
+}
+
 pub fn Sql::close(self : Sql) -> Unit {
   if self.closed {
     return
   }
   self.closed = true
+  self.on_failure = None
   let _ = self.shell.ask("sql.close", base_codec::json_obj([("id", base_codec::json_int(self.id))]))
 }
 

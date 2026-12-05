@@ -35,10 +35,6 @@ pub fn ServerCallbacks::new(on_request : (HttpRequest) -> HandlerAction) -> Serv
   }
 }
 
-pub fn ServerCallbacks::from_router(router : Router) -> ServerCallbacks {
-  ServerCallbacks::new(fn(req : HttpRequest) -> HandlerAction { router.handle(req) })
-}
-
 enum ConnMode {
   ReadingHead
   ReadingFixedBody(http1::Request, Bytes, Int64, Array[Bytes], Int)
@@ -66,6 +62,8 @@ struct HttpConn {
   mut ws_open : Bool
   mut close_after_flush : Bool
   mut closed : Bool
+  // What a deferred request's answer becomes before it is sent (`HttpServer::rewrite_deferred_reply`).
+  mut rewrite : Option[(HandlerAction) -> HandlerAction]
 }
 
 fn HttpConn::new(id : Int, gen : Int64, peer : String, now_ms : Int64) -> HttpConn {
@@ -82,6 +80,7 @@ fn HttpConn::new(id : Int, gen : Int64, peer : String, now_ms : Int64) -> HttpCo
     peer_eof: false,
     sse_open: false,
     ws_open: false,
+    rewrite: None,
     close_after_flush: false,
     closed: false,
   }
@@ -203,12 +202,19 @@ pub struct HttpServer {
   mut pending_rx_conns : Array[Int]
   mut pending_close_conns : Array[Int]
   mut next_gen : Int64
-  mut total_accepted : Int64
-  mut total_requests : Int64
   mut on_conn_closed : Option[(Int) -> Unit]
+  tok_offset : Int
 }
 
 pub fn HttpServer::new(mux : builders_core::ShellMux, limits : ServerLimits) -> HttpServer {
+  HttpServer::with_tok_offset(mux, limits, 0)
+}
+
+pub fn HttpServer::with_tok_offset(
+  mux : builders_core::ShellMux,
+  limits : ServerLimits,
+  tok_offset : Int,
+) -> HttpServer {
   HttpServer::{
     mux: mux,
     limits: limits,
@@ -225,9 +231,8 @@ pub fn HttpServer::new(mux : builders_core::ShellMux, limits : ServerLimits) -> 
     pending_rx_conns: [],
     pending_close_conns: [],
     next_gen: 0L,
-    total_accepted: 0L,
-    total_requests: 0L,
     on_conn_closed: None,
+    tok_offset: tok_offset,
   }
 }
 
@@ -246,10 +251,6 @@ pub fn HttpServer::is_listening(self : HttpServer) -> Bool {
 
 pub fn HttpServer::is_listen_pending(self : HttpServer) -> Bool {
   self.listen_pending
-}
-
-pub fn HttpServer::is_closing(self : HttpServer) -> Bool {
-  self.closing
 }
 
 pub fn HttpServer::port(self : HttpServer) -> Int {
@@ -275,14 +276,6 @@ pub fn HttpServer::abort_response(self : HttpServer, conn_id : Int, gen : Int64,
 
 pub fn HttpServer::active_connections(self : HttpServer) -> Int {
   self.conns.length()
-}
-
-pub fn HttpServer::total_accepted(self : HttpServer) -> Int64 {
-  self.total_accepted
-}
-
-pub fn HttpServer::total_requests(self : HttpServer) -> Int64 {
-  self.total_requests
 }
 
 fn HttpServer::has_pending_rx(self : HttpServer, conn_id : Int) -> Bool {
@@ -325,7 +318,7 @@ pub fn HttpServer::listen(self : HttpServer, source : ListenSource) -> Unit {
     ListenSource::Loopback(port) => {
       let args = "{\"port\":" + port.to_string() + "}"
       let _ = self.mux.call_async_raw(
-        builders_core::MuxToken::Tagged(0, HTTP_TOK_LISTEN, 0L),
+        builders_core::MuxToken::Tagged(0, self.tok_offset + HTTP_TOK_LISTEN, 0L),
         "tcp.listen",
         args,
         None,
@@ -335,7 +328,7 @@ pub fn HttpServer::listen(self : HttpServer, source : ListenSource) -> Unit {
       // Launcher fd ownership is transferred directly to `client/shell`; never close raw fd here.
       let args = "{\"fd\":" + fd.to_string() + "}"
       let _ = self.mux.call_async_raw(
-        builders_core::MuxToken::Tagged(0, HTTP_TOK_LISTEN, 0L),
+        builders_core::MuxToken::Tagged(0, self.tok_offset + HTTP_TOK_LISTEN, 0L),
         "tcp.listen",
         args,
         None,
@@ -346,7 +339,7 @@ pub fn HttpServer::listen(self : HttpServer, source : ListenSource) -> Unit {
         base_codec::json_obj([("path", base_codec::json_str(path))]),
       )
       let _ = self.mux.call_async_raw(
-        builders_core::MuxToken::Tagged(0, HTTP_TOK_LISTEN, 0L),
+        builders_core::MuxToken::Tagged(0, self.tok_offset + HTTP_TOK_LISTEN, 0L),
         "unix.listen",
         args,
         None,
@@ -363,8 +356,24 @@ pub fn HttpServer::listen_fd(self : HttpServer, fd : Int) -> Unit {
   self.listen(ListenSource::InheritedFd(fd))
 }
 
-pub fn HttpServer::listen_unix(self : HttpServer, path : String) -> Unit {
-  self.listen(ListenSource::UnixPath(path))
+pub fn HttpServer::listen_unix_mode(self : HttpServer, path : String, mode : Int) -> Unit {
+  if self.listening || self.listen_pending || self.closing {
+    return ()
+  }
+  self.listen_pending = true
+  self.listen_error = None
+  let args = base_codec::json_stringify(
+    base_codec::json_obj([
+      ("path", base_codec::json_str(path)),
+      ("mode", base_codec::json_int(mode)),
+    ]),
+  )
+  let _ = self.mux.call_async_raw(
+    builders_core::MuxToken::Tagged(0, self.tok_offset + HTTP_TOK_LISTEN, 0L),
+    "unix.listen",
+    args,
+    None,
+  )
 }
 
 fn HttpServer::start_accept(self : HttpServer, lid : Int) -> Unit {
@@ -372,7 +381,7 @@ fn HttpServer::start_accept(self : HttpServer, lid : Int) -> Unit {
     return ()
   }
   let _ = self.mux.call_async_raw(
-    builders_core::MuxToken::Tagged(lid, HTTP_TOK_ACCEPT, 0L),
+    builders_core::MuxToken::Tagged(lid, self.tok_offset + HTTP_TOK_ACCEPT, 0L),
     "tcp.accept",
     "{\"id\":" + lid.to_string() + "}",
     None,
@@ -381,7 +390,7 @@ fn HttpServer::start_accept(self : HttpServer, lid : Int) -> Unit {
 
 fn HttpServer::start_read(self : HttpServer, conn_id : Int, gen : Int64) -> Unit {
   let _ = self.mux.call_async_raw(
-    builders_core::MuxToken::Tagged(conn_id, HTTP_TOK_READ, gen),
+    builders_core::MuxToken::Tagged(conn_id, self.tok_offset + HTTP_TOK_READ, gen),
     "tcp.read",
     "{\"id\":" + conn_id.to_string() + "}",
     None,
@@ -390,7 +399,7 @@ fn HttpServer::start_read(self : HttpServer, conn_id : Int, gen : Int64) -> Unit
 
 fn HttpServer::send_tcp_close(self : HttpServer, conn_id : Int, gen : Int64) -> Unit {
   let _ = self.mux.call_async_raw(
-    builders_core::MuxToken::Tagged(conn_id, HTTP_TOK_CLOSE, gen),
+    builders_core::MuxToken::Tagged(conn_id, self.tok_offset + HTTP_TOK_CLOSE, gen),
     "tcp.close",
     "{\"id\":" + conn_id.to_string() + "}",
     None,
@@ -410,7 +419,7 @@ fn HttpServer::enqueue_write(self : HttpServer, conn : HttpConn, data : Bytes) -
   let _ = self.outbox.send_raw(
     self.mux,
     conn.id,
-    builders_core::MuxToken::Tagged(conn.id, HTTP_TOK_WRITE, conn.gen),
+    builders_core::MuxToken::Tagged(conn.id, self.tok_offset + HTTP_TOK_WRITE, conn.gen),
     "tcp.write",
     "{\"id\":" + conn.id.to_string() + "}",
     Some(data),
@@ -489,25 +498,13 @@ fn HttpServer::close_listener_handle(self : HttpServer) -> Unit {
     Some(lid) => {
       self.listen_id = None
       let _ = self.mux.call_async_raw(
-        builders_core::MuxToken::Tagged(lid, HTTP_TOK_LISTEN_CLOSE, 0L),
+        builders_core::MuxToken::Tagged(lid, self.tok_offset + HTTP_TOK_LISTEN_CLOSE, 0L),
         "listen.close",
         "{\"id\":" + lid.to_string() + "}",
         None,
       )
     }
     None => ()
-  }
-}
-
-/// Gracefully stop accepting new connections and immediately close all active connections.
-pub fn HttpServer::close(self : HttpServer) -> Unit {
-  self.closing = true
-  self.close_listener_handle()
-  let ids = self.conns.keys()
-  let mut i = 0
-  while i < ids.length() {
-    self.close_conn_silent(ids[i])
-    i = i + 1
   }
 }
 
@@ -571,17 +568,6 @@ pub fn HttpServer::sweep_idle(
     wi = wi + 1
   }
   expired_http.length() + expired_ws.length()
-}
-
-fn has_header_named(headers : Array[http1::Header], name : String) -> Bool {
-  let mut i = 0
-  while i < headers.length() {
-    if ascii_eq_ci(headers[i].name, name) {
-      return true
-    }
-    i = i + 1
-  }
-  false
 }
 
 fn is_nonneg_decimal_ascii(s : String) -> Bool {
@@ -875,9 +861,49 @@ fn HttpServer::apply_handler_action(
   }
 }
 
+/// Whether `conn_id` is still open (neither closed nor peer-EOF disconnected) and awaiting a deferred reply (`ConnMode::Deferred`).
+pub fn HttpServer::is_deferred_open(self : HttpServer, conn_id : Int) -> Bool {
+  match self.conns.get(conn_id) {
+    Some(c) if !c.closed && !c.peer_eof => c.mode is ConnMode::Deferred(_, _, _)
+    _ => false
+  }
+}
+
+/// Close and release a connection currently in `ConnMode::Deferred` (e.g. when `peer_eof`
+/// causes a deferred handler to abandon its reply so the socket never leaks in `self.conns`).
+pub fn HttpServer::cancel_deferred(
+  self : HttpServer,
+  conn_id : Int,
+  callbacks : ServerCallbacks,
+) -> Unit {
+  match self.conns.get(conn_id) {
+    Some(c) if !c.closed => match c.mode {
+      ConnMode::Deferred(_, _, _) => self.close_conn_with_callbacks(conn_id, callbacks, false)
+      _ => ()
+    }
+    _ => ()
+  }
+}
+
 /// Complete a previously deferred request (`HandlerAction::Defer`) with `Respond`, `StartChunked`, or `UpgradeSse`,
 /// immediately resuming any buffered pipelined HTTP requests in `rx_buf`.
 /// Must be called after `on_request` has returned `HandlerAction::Defer` (not re-entrantly inside `on_request`).
+/// Rewrite the answer of the request on `conn_id` that its handler deferred, once, as it is given
+/// (`respond_with_callbacks`), wherever it is given from. False when the connection is gone.
+pub fn HttpServer::rewrite_deferred_reply(
+  self : HttpServer,
+  conn_id : Int,
+  f : (HandlerAction) -> HandlerAction,
+) -> Bool {
+  match self.conns.get(conn_id) {
+    Some(c) if !c.closed => {
+      c.rewrite = Some(f)
+      true
+    }
+    _ => false
+  }
+}
+
 pub fn HttpServer::respond_with_callbacks(
   self : HttpServer,
   conn_id : Int,
@@ -896,6 +922,13 @@ pub fn HttpServer::respond_with_callbacks(
       match action {
         HandlerAction::Defer | HandlerAction::UpgradeWs(_) => return false
         _ => ()
+      }
+      let action = match conn.rewrite {
+        Some(f) => {
+          conn.rewrite = None
+          f(action)
+        }
+        None => action
       }
       let req_method = if is_head { "HEAD" } else { "GET" }
       self.apply_handler_action(conn, req_method, req_ka, is_http10, None, action, callbacks)
@@ -942,7 +975,6 @@ fn HttpServer::dispatch_request(
   body : Bytes,
   callbacks : ServerCallbacks,
 ) -> Unit {
-  self.total_requests = self.total_requests + 1L
   let (path, query_raw, query) = parse_request_target(raw_req.path)
   let req = HttpRequest::{
     conn_id: conn.id,
@@ -1440,10 +1472,7 @@ pub fn HttpServer::sse_send(
   }
   match conn.mode {
     ConnMode::Sse(use_chunked) => {
-      let wire = match encode_sse_event(event_type, data, id, retry) {
-        Ok(b) => b
-        Err(e) => return Err(e)
-      }
+      let wire = encode_sse_event(event_type, data, id, retry)?
       let framed = if use_chunked { http1::encode_chunk(wire) } else { wire }
       if !self.enqueue_write(conn, framed) {
         conn.mode = ConnMode::Closing
@@ -1550,34 +1579,6 @@ pub fn HttpServer::ws_send_binary(self : HttpServer, conn_id : Int, data : Bytes
   }
 }
 
-/// Send a WebSocket ping frame (payload <= 125 bytes) on an upgraded connection.
-pub fn HttpServer::ws_send_ping(
-  self : HttpServer,
-  conn_id : Int,
-  payload : Bytes,
-) -> Result[Bool, String] {
-  let frame = match encode_ws_ping(payload) {
-    Ok(b) => b
-    Err(e) => return Err(e)
-  }
-  let conn = match self.conns.get(conn_id) {
-    Some(c) => c
-    None => return Ok(false)
-  }
-  match conn.mode {
-    ConnMode::WebSocket(_) => {
-      if !self.enqueue_write(conn, frame) {
-        conn.mode = ConnMode::Closing
-        conn.close_after_flush = true
-        self.enqueue_pending_close(conn_id)
-        return Ok(false)
-      }
-      Ok(true)
-    }
-    _ => Ok(false)
-  }
-}
-
 /// Initiate RFC 6455 closing handshake: validates code/reason, rejects further `ws_send_*`,
 /// flushes the Close frame, and waits up to 5s for the peer's Close reply before closing TCP.
 pub fn HttpServer::ws_close(
@@ -1586,10 +1587,7 @@ pub fn HttpServer::ws_close(
   code : Int,
   reason : String,
 ) -> Result[Bool, String] {
-  let frame = match encode_ws_close(code, reason) {
-    Ok(b) => b
-    Err(e) => return Err(e)
-  }
+  let frame = encode_ws_close(code, reason)?
   let conn = match self.conns.get(conn_id) {
     Some(c) => c
     None => return Ok(false)
@@ -1627,7 +1625,8 @@ pub fn HttpServer::handle_done(
   callbacks : ServerCallbacks,
 ) -> Bool {
   match tok {
-    builders_core::MuxToken::Tagged(owner_id, kind, gen) => {
+    builders_core::MuxToken::Tagged(owner_id, raw_kind, gen) => {
+      let kind = raw_kind - self.tok_offset
       if kind == HTTP_TOK_LISTEN {
         self.listen_pending = false
         match builders_core::decode_shell_done(done) {
@@ -1718,7 +1717,6 @@ pub fn HttpServer::handle_done(
             }
             self.next_gen = self.next_gen + 1L
             let cgen = self.next_gen
-            self.total_accepted = self.total_accepted + 1L
             let conn = HttpConn::new(conn_id, cgen, peer, self.mux.now_ms())
             self.conns.set(conn_id, conn)
             self.start_read(conn_id, cgen)
@@ -1955,38 +1953,4 @@ pub fn HttpServer::tick(self : HttpServer, callbacks : ServerCallbacks) -> Bool 
   }
   let swept = self.sweep_idle(now, callbacks)
   progressed || swept > 0
-}
-
-/// Run one event-loop tick on the underlying `ShellMux`, dispatching HTTP/SSE/WS events,
-/// draining pipelined RX continuations, firing transient `tcp.accept` backoff retries,
-/// and sweeping idle keep-alive / WS closing-handshake timeouts.
-/// Note: `step` is intended for dedicated-mux callers; shared-mux event loops should use `next_wake_ms` + `tick`.
-/// Caller contract: `wait_ms` MUST be `<= self.limits.idle_timeout_ms` so idle sweeps run on time.
-pub fn HttpServer::step(
-  self : HttpServer,
-  wait_ms : Int64,
-  callbacks : ServerCallbacks,
-) -> Bool {
-  let mut progressed = self.tick(callbacks)
-  let mut eff_wait = wait_ms
-  match self.next_wake_ms() {
-    Some(w) => {
-      if w < eff_wait {
-        eff_wait = if w < 0L { 0L } else { w }
-      }
-    }
-    None => ()
-  }
-  let mux_progressed = self.mux.step(
-    eff_wait,
-    fn(_line : String) -> Unit {},
-    fn() -> Unit {},
-    fn(tok : builders_core::MuxToken, done : host_shim::ShellDone) -> Unit {
-      let _ = self.handle_done(tok, done, callbacks)
-    },
-  )
-  if self.tick(callbacks) {
-    progressed = true
-  }
-  progressed || mux_progressed
 }

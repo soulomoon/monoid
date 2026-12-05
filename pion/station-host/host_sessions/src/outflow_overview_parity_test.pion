@@ -1,0 +1,542 @@
+// Track Test-Matrix-O: parity tests for overview-count-maintained, overview-count-scope,
+// outflow-index, old-first-delivery-startup, old-thread-state-startup, and old-turn-count-startup.
+
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_requested"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_shim"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn oo_counts(db : sql_db::Db, sight : Option[OverviewScope], connects : Array[String]) -> (Int, Map[String, Int]) {
+  match scoped_session_counts(db, sight, connects) {
+    Ok(v) => v
+    Err(e) => panic("scoped_session_counts failed: " + e)
+  }
+}
+
+fn oo_open_db() -> sql_db::Db {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("oo_open_db: " + e.message)
+  }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  db
+}
+
+fn oo_int(db : sql_db::Db, sql : String, params : Array[base_codec::Json] = []) -> Int {
+  match db.first(sql, params) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(Num(v, _)) => v.to_int()
+      _ => panic("oo_int: non-numeric n for " + sql)
+    }
+    _ => panic("oo_int: no row for " + sql)
+  }
+}
+
+fn oo_plan_lines(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Array[String] {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let out : Array[String] = []
+  for r in rows {
+    out.push(text_column(r, "detail"))
+  }
+  out
+}
+
+fn oo_insert_session(db : sql_db::Db, key : String, connect : String, ws : Option[String], at : Int64) -> Unit {
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,'thread','claude','cc','/work',?3,?4,?4,?5)",
+      [base_codec::json_str(key), base_codec::json_str(connect), base_codec::json_str("tok-" + key), base_codec::json_num(at.to_double()), ws_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+}
+
+// ── overview-count-maintained.test.ts ─────────────────────────────────────────
+
+test "parity(overview-count-maintained): new station reads maintained session counts without scanning sessions, and old DB backfills in bounded steps" {
+  let db = oo_open_db()
+  debug_assert(station_store::install_session_counts(db).is_ok(), "install_session_counts")
+  debug_assert(oo_int(db, "SELECT complete AS n FROM session_count_meta WHERE id = 1") == 1, "empty store complete=1")
+  let _ = db.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<1536 {
+        let key = "session-" + i.to_string()
+        let connect = if i % 2 == 1 { "a" } else { "b" }
+        let ws = if i < 512 { Some("mine") } else if i < 768 { None } else { Some("elsewhere") }
+        oo_insert_session(tx, key, connect, ws, i.to_int64())
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  let (j_total, j_by) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), ["a", "b"])
+  debug_assert(j_total == 512, "joined total 512")
+  debug_assert(j_by.get("a") == Some(256) && j_by.get("b") == Some(256), "joined by connect 256/256")
+  let (h_total, h_by) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: true }), ["a", "b"])
+  debug_assert(h_total == 768, "home total 768")
+  debug_assert(h_by.get("a") == Some(384) && h_by.get("b") == Some(384), "home by connect 384/384")
+  let (all_total, all_by) = oo_counts(db, None, ["a", "b"])
+  debug_assert(all_total == 1536 && all_by.get("a") == Some(768) && all_by.get("b") == Some(768), "all total 1536")
+
+  // Mutation-proof: verify scoped_session_counts actually reads session_count_totals (NOT sessions fallback).
+  debug_assert(db.exec("UPDATE session_count_totals SET n = n + 100 WHERE kind = 1 AND ws = 'mine'").is_ok(), "bump maintained total")
+  let (bumped_total, _) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), ["a", "b"])
+  debug_assert(bumped_total == 612, "must read maintained session_count_totals, not scan sessions")
+  debug_assert(db.exec("UPDATE session_count_totals SET n = n - 100 WHERE kind = 1 AND ws = 'mine'").is_ok(), "restore maintained total")
+
+  // Verify the exported production SQL constants use exact full PRIMARY KEY point seeks (never prefix range scans or sessions scans).
+  let total_plan = oo_plan_lines(db, SESSION_COUNT_TOTAL_SQL, [base_codec::json_int(1), base_codec::json_str("mine")]).join("\n")
+  debug_assert(total_plan.contains("SEARCH session_count_totals USING PRIMARY KEY (kind=? AND ws=?)"), "total must seek exact 2-col PK: " + total_plan)
+  debug_assert(!total_plan.contains("SCAN session_count_totals") && !total_plan.contains("sessions"), "total no scan: " + total_plan)
+  let conn_plan = oo_plan_lines(db, SESSION_COUNT_CONNECT_SQL, [base_codec::json_int(1), base_codec::json_str("mine"), base_codec::json_str("a")]).join("\n")
+  debug_assert(conn_plan.contains("SEARCH session_count_groups USING PRIMARY KEY (kind=? AND ws=? AND connect=?)"), "connect must seek exact 3-col PK: " + conn_plan)
+  debug_assert(!conn_plan.contains("SCAN session_count_groups") && !conn_plan.contains("sessions"), "connect no scan: " + conn_plan)
+
+  // P1-2: Local overview (sight=None) uses O(1) 3-col PK point lookups per visible connect via session_count_totals scopes (never full-scans historical connects).
+  let _ = db.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for k in 0..<200 {
+        let _ = tx.run("INSERT INTO session_count_groups(kind,ws,connect,n) VALUES(1,'mine',?1,1)", [base_codec::json_str("hist-" + k.to_string())])?
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  let (loc_total, loc_by) = oo_counts(db, None, ["a"])
+  debug_assert(loc_total == 1536 && loc_by.get("a") == Some(768) && loc_by.keys().length() == 1, "local overview only looks up visible connects via PK")
+
+  // P1-2 / P2-2: Member SSE reconnect uses typed Option[String] (None skips overview, Some emits even if a connect is legally named "__overview_error").
+  let me = MemberEvents::{ data: "", db: db, log: host_http::EventLog::new("run-1"), clients: Map::new(), local_clients: Map::new(), next_local: 1L, last_overview: None, overview_seq: 0L, live_now: Map::new(), handed: Map::new(), listened: 0L, local_listened: false, next_ping: 0L, samples: EventSamples::new(), told_overviews: Map::new() }
+  let v = viewer_of("mine", false, "member")
+  let (none_sse, _) = me.first_told(v, "en", Some(me.log.at()), fn(_ : host_mesh::Viewer) -> Option[String] { None })
+  debug_assert(!none_sse.contains("event: overview"), "SSE reconnect skips overview when OverviewBuild is NotReady/Err (None)")
+  let (named_sse, _) = me.first_told(v, "en", Some(me.log.at()), fn(_ : host_mesh::Viewer) -> Option[String] { Some("{\"connects\":[{\"id\":\"__overview_error\"}]}") })
+  debug_assert(named_sse.contains("event: overview") && named_sse.contains("__overview_error"), "SSE reconnect emits healthy overview even when a connect is named __overview_error")
+
+  // Error propagation (P2-1): invalid metadata version and missing session_count_groups must return Err (never 200 zero).
+  debug_assert(db.exec("UPDATE session_count_meta SET version = 2 WHERE id = 1").is_ok(), "set version=2")
+  debug_assert(scoped_session_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), ["a"]).is_err(), "version != 1 must error")
+  debug_assert(db.exec("UPDATE session_count_meta SET version = 1 WHERE id = 1").is_ok(), "restore version=1")
+  debug_assert(db.exec("DROP TABLE session_count_groups").is_ok(), "drop session_count_groups")
+  debug_assert(scoped_session_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), ["a"]).is_err(), "missing groups table must error")
+
+  // Old DB background worker path + non-blocking write-lock contention (P1-1):
+  let dir = "/tmp/sf-wave4-o-sc-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/old.db"
+  let old = match sql_db::Db::create(db_path, wait_ms=50) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(old, 1).is_ok(), "init old")
+  let _ = old.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<40 {
+        oo_insert_session(tx, "old-" + i.to_string(), if i % 2 == 0 { "a" } else { "b" }, if i < 10 { Some("mine") } else { None }, i.to_int64())
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  // Existing read indexes are already installed; only session_count_* is absent (old v13 DB upgrade).
+  debug_assert(read_indexes(old).is_ok(), "pre-existing read_indexes installed")
+  debug_assert(!readops_core::exists_in(old, "table", "session_count_meta").unwrap_or(true), "read_indexes must NOT install session_counts")
+  // Another connection holds BEGIN IMMEDIATE write lock: read_indexes MUST NOT block,
+  // scoped_session_counts MUST return SESSION_COUNTS_NOT_READY (never synchronous GROUP BY on sessions), and worker yields "busy".
+  let holder = match sql_db::Db::create(db_path, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(holder.exec("BEGIN IMMEDIATE").is_ok(), "holder acquires write lock")
+  let reader = match sql_db::Db::create(db_path, wait_ms=20) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(read_indexes(reader).is_ok(), "read_indexes does not block on session_counts write lock")
+  match scoped_session_counts(reader, Some(OverviewScope::{ ws: "mine", home: true }), ["a", "b"]) {
+    Err(e) if e == SESSION_COUNTS_NOT_READY => ()
+    _ => panic("must not synchronously scan sessions while unready")
+  }
+  let locked_step = session_counts_worker_step(reader, limit=8)
+  debug_assert(locked_step == Err("busy"), "worker yields busy under write lock")
+  debug_assert(holder.exec("COMMIT").is_ok(), "holder releases write lock")
+  holder.close()
+  reader.close()
+  // Once unlocked, bounded worker steps install + backfill to complete=1.
+  let mut steps = 0
+  while true {
+    steps = steps + 1
+    debug_assert(steps < 20, "bounded convergence")
+    match session_counts_worker_step(old, limit=8) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(e) => panic("session_counts_worker_step failed: " + e)
+    }
+  }
+  debug_assert(oo_int(old, "SELECT complete AS n FROM session_count_meta WHERE id = 1") == 1, "complete=1 after backfill")
+  let (old_total, old_by) = oo_counts(old, Some(OverviewScope::{ ws: "mine", home: true }), ["a", "b"])
+  debug_assert(old_total == 40 && old_by.get("a") == Some(20) && old_by.get("b") == Some(20), "backfilled totals match")
+  old.close()
+  db.close()
+}
+
+// ── overview-count-scope.test.ts ──────────────────────────────────────────────
+
+test "parity(overview-count-scope): counts only sessions visible in viewer's workspace, including archived and empty connect" {
+  let db = oo_open_db()
+  debug_assert(station_store::install_session_counts(db).is_ok(), "install_session_counts")
+  let names = ["", "a", "å", "中"]
+  // Empty station has 0 in all scopes.
+  debug_assert(oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), names).0 == 0, "empty joined")
+  debug_assert(oo_counts(db, Some(OverviewScope::{ ws: "mine", home: true }), names).0 == 0, "empty home")
+  debug_assert(oo_counts(db, None, names).0 == 0, "empty all")
+
+  let _ = db.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 0..<400 {
+        let ws = if n < 2 { Some("mine") } else if n == 2 { None } else { Some("elsewhere") }
+        oo_insert_session(tx, "session-" + n.to_string(), names[n % names.length()], ws, n.to_int64())
+      }
+      let _ = tx.run("UPDATE sessions SET archived_at = 1 WHERE key = 'session-1'", [])?
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  let (jt, jb) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), names)
+  debug_assert(jt == 2, "joined total 2 (includes archived)")
+  debug_assert(jb.get("") == Some(1) && jb.get("a") == Some(1) && jb.get("å").is_none() && jb.get("中").is_none(), "joined per connect")
+
+  let (ht, hb) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: true }), names)
+  debug_assert(ht == 3, "home total 3")
+  debug_assert(hb.get("") == Some(1) && hb.get("a") == Some(1) && hb.get("å") == Some(1) && hb.get("中").is_none(), "home per connect")
+
+  debug_assert(oo_counts(db, Some(OverviewScope::{ ws: "absent", home: false }), names).0 == 0, "absent ws 0")
+
+  // P2-2: real connects overview config reader preserves empty-string connect id.
+  let cfg_dir = "/tmp/sf-wave4-o-cfg-" + host_shim::wall_ms().to_string()
+  let _ = station_sys::mkdir_p(cfg_dir)
+  let cfg_path = cfg_dir + "/config.json"
+  let _ = station_sys::write_file_atomic(
+    cfg_path,
+    "{\"connects\":[{\"id\":\"\",\"type\":\"ember\",\"workspace\":\"mine\"},{\"id\":\"a\",\"type\":\"ember\",\"workspace\":\"mine\"}]}".to_bytes(),
+  )
+  let ov_cfgs = host_connects::read_connects_config_path(cfg_dir, include_empty_id=true)
+  debug_assert(ov_cfgs.length() == 2 && ov_cfgs[0].id == "" && ov_cfgs[1].id == "a", "overview preserves empty connect id")
+
+  debug_assert(db.exec("UPDATE sessions SET ws='elsewhere' WHERE key='session-0'; UPDATE sessions SET connect='中' WHERE key='session-1'").is_ok(), "move & rebind")
+  let (mt, mb) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), names)
+  debug_assert(mt == 1 && mb.get("").is_none() && mb.get("a").is_none() && mb.get("中") == Some(1), "after move")
+
+  debug_assert(db.exec("DELETE FROM sessions WHERE key='session-1'; UPDATE sessions SET ws='mine' WHERE key='session-2'").is_ok(), "delete & adopt")
+  let (ct, cb) = oo_counts(db, Some(OverviewScope::{ ws: "mine", home: false }), names)
+  debug_assert(ct == 1 && cb.get("å") == Some(1) && cb.get("中").is_none(), "after delete")
+  db.close()
+}
+
+// ── outflow-index.test.ts ─────────────────────────────────────────────────────
+
+fn oo_assert_outflow_exact(db : sql_db::Db) -> Unit {
+  let ref_sql = "SELECT DISTINCT CASE WHEN s.ws IS NULL THEN 'H' ELSE 'W' || s.ws END AS scope, t.id AS thread, MAX(t.created_at, COALESCE(e.at, 0)) AS at FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session LEFT JOIN thread_state st ON st.thread=t.id LEFT JOIN entries e ON e.thread=t.id AND e.n=st.said_n AND e.kind='message'"
+  // Strict bidirectional COUNT(*) == 0 (never left-associative A EXCEPT B UNION B EXCEPT A).
+  let extra = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT scope, thread, at FROM outflow_chat_order EXCEPT " + ref_sql + ")")
+  let missing = oo_int(db, "SELECT COUNT(*) AS n FROM (" + ref_sql + " EXCEPT SELECT scope, thread, at FROM outflow_chat_order)")
+  debug_assert(extra == 0 && missing == 0, "outflow_chat_order mismatch: extra=" + extra.to_string() + " missing=" + missing.to_string())
+}
+
+fn oo_settle_outflow(db : sql_db::Db) -> Unit {
+  for sc in ["WA", "WB", "H"] {
+    let mut steps = 0
+    while true {
+      steps = steps + 1
+      debug_assert(steps < 40, "outflow_step converges for " + sc)
+      match builders_index::outflow_step(db, sc, limit=1) {
+        Ok(true) => break
+        Ok(false) => ()
+        Err(_) => panic("outflow_step error")
+      }
+    }
+  }
+  oo_assert_outflow_exact(db)
+}
+
+test "parity(outflow-index): outflow chat order follows writes, replacements by unique key, and recursive triggers OFF/ON" {
+  for recursive in [false, true] {
+    let db = oo_open_db()
+    debug_assert(db.exec(if recursive { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }).is_ok(), "pragma")
+    oo_insert_session(db, "a", "chat", Some("A"), 1L)
+    oo_insert_session(db, "b", "chat", Some("B"), 1L)
+    oo_insert_session(db, "home", "chat", None, 1L)
+    debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','shared','shared','ann@x',10),(2,'chat','CHAT','other','other','ann@x',10)", []).is_ok(), "threads")
+    debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','chat',1),(1,'b','chat',1),(1,'home','chat',1),(2,'a','chat',1)", []).is_ok(), "members")
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','ann@x','body',20),(1,2,'message','person','ann@x','body',30)", []).is_ok(), "msgs")
+
+    debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+    debug_assert(oo_int(db, "SELECT COUNT(*) AS n FROM outflow_chat_order") == 0, "install does not backfill eagerly")
+    match builders_index::outflow_step(db, "WA", limit=1) {
+      Ok(false) => ()
+      _ => panic("first step with limit=1 should not finish")
+    }
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,3,'message','person','ann@x','body',40)", []).is_ok(), "msg 3")
+    debug_assert(db.run("UPDATE threads SET created_at=15 WHERE id=2", []).is_ok(), "update other")
+    oo_settle_outflow(db)
+
+    // INSERT OR REPLACE same n, UPDATE at, session ws change, member drop, session REPLACE, entry delete, thread delete
+    debug_assert(db.run("INSERT OR REPLACE INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,3,'message','person','ann@x','rep',65)", []).is_ok(), "replace msg 3")
+    oo_settle_outflow(db)
+    debug_assert(db.run("UPDATE entries SET at=75 WHERE thread=1 AND n=3", []).is_ok(), "update at")
+    oo_settle_outflow(db)
+    debug_assert(db.run("UPDATE sessions SET ws='B' WHERE key='a'", []).is_ok(), "move session ws")
+    oo_settle_outflow(db)
+    debug_assert(db.run("DELETE FROM thread_sessions WHERE thread=1 AND session='b'", []).is_ok(), "drop member b")
+    oo_settle_outflow(db)
+    debug_assert(db.run("INSERT OR REPLACE INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('replacement','chat','thread','claude','cc','/work','tok-home',1,1,'A')", []).is_ok(), "replace by token")
+    oo_settle_outflow(db)
+    debug_assert(db.run("DELETE FROM entries WHERE thread=1 AND n=3", []).is_ok(), "delete entry")
+    oo_settle_outflow(db)
+    debug_assert(db.run("DELETE FROM threads WHERE id=2", []).is_ok(), "delete thread 2")
+    oo_settle_outflow(db)
+
+    // Replacements by another unique key: entries(thread, ts) and threads(surface, channel, thread_ts)
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,10,'message','last-ts','person','ann@x','b',100)", []).is_ok(), "ts msg")
+    oo_settle_outflow(db)
+    debug_assert(db.run("INSERT OR REPLACE INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,9,'message','last-ts','person','ann@x','r',90)", []).is_ok(), "replace by ts")
+    oo_settle_outflow(db)
+    debug_assert(db.run("INSERT OR REPLACE INTO threads(id,surface,channel,thread_ts,created_at) VALUES(999,'chat','CHAT','shared',5)", []).is_ok(), "replace thread by addr")
+    oo_settle_outflow(db)
+    db.close()
+  }
+}
+
+test "parity(outflow-index): production outflow_chats paginates descending by (at, thread) via covering index" {
+  let db = oo_open_db()
+  oo_insert_session(db, "sA", "chat", Some("A"), 1L)
+  oo_insert_session(db, "sB", "chat", Some("B"), 1L)
+  let _ = db.tx_err(
+    fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..<6 {
+        let _ = tx.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(?1,'chat','CHAT',?2,?2,'ann@x',10)", [base_codec::json_int(n), base_codec::json_str("t-" + n.to_string())])?
+        let _ = tx.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sA','chat',1)", [base_codec::json_int(n)])?
+        let _ = tx.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','ann@x','hi',10)", [base_codec::json_int(n)])?
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  debug_assert(builders_index::outflow_install(db).is_ok(), "outflow_install")
+  let mut steps = 0
+  while true {
+    steps = steps + 1
+    debug_assert(steps < 20, "outflow_step converges")
+    match builders_index::outflow_step(db, "WA", limit=10) {
+      Ok(true) => break
+      Ok(false) => ()
+      Err(_) => panic("outflow_step failed")
+    }
+  }
+  let ask_page = fn(before : Option[String]) -> base_codec::Json {
+    let args_fields : Array[(String, base_codec::Json)] = [
+      ("since", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])),
+      ("limit", base_codec::json_int(2)),
+    ]
+    match before { Some(b) => args_fields.push(("before", base_codec::json_str(b))); None => () }
+    let ask = base_codec::json_obj([("args", base_codec::json_obj(args_fields))])
+    match readops_usage::outflow_chats(db, builders_core::ShellClient::new(), "/no-station-config", "/", ask) {
+      Ok(v) => v
+      Err(e) => panic("outflow_chats failed: " + readops_core::read_error_message(e))
+    }
+  }
+  let page1 = ask_page(None)
+  let titles1 : Array[String] = []
+  match prop(page1, "chats") {
+    Arr(cs) => { for c in cs { titles1.push(field(c, "title")) } }
+    _ => panic("page1 chats not Arr")
+  }
+  debug_assert(titles1 == ["t-5", "t-4"], "page1 descending: t-5, t-4")
+  let next1 = field(page1, "next")
+  debug_assert(next1 == "10.4", "page1 next == 10.4, got " + next1)
+  let page2 = ask_page(Some(next1))
+  let titles2 : Array[String] = []
+  match prop(page2, "chats") {
+    Arr(cs) => { for c in cs { titles2.push(field(c, "title")) } }
+    _ => panic("page2 chats not Arr")
+  }
+  debug_assert(titles2 == ["t-3", "t-2"], "page2 descending after cursor 10.4: t-3, t-2")
+  let next2 = field(page2, "next")
+  debug_assert(next2 == "10.2", "page2 next == 10.2")
+
+  // Mutation-proof (P1-3): dropping outflow_chat_scope_order MUST cause production outflow_chats to fail
+  // (proves both production SQL queries enforce INDEXED BY outflow_chat_scope_order, never NOT INDEXED).
+  debug_assert(db.exec("DROP INDEX outflow_chat_scope_order").is_ok(), "drop outflow_chat_scope_order")
+  let dropped_ask1 = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("since", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])),
+      ("limit", base_codec::json_int(2)),
+    ])),
+  ])
+  debug_assert(readops_usage::outflow_chats(db, builders_core::ShellClient::new(), "/no-station-config", "/", dropped_ask1).is_err(), "outflow_chats page1 must require outflow_chat_scope_order")
+  let dropped_ask2 = base_codec::json_obj([
+    ("args", base_codec::json_obj([
+      ("since", base_codec::json_int(0)),
+      ("ws", base_codec::json_obj([("workspace", base_codec::json_str("A")), ("home", base_codec::json_bool(false))])),
+      ("limit", base_codec::json_int(2)),
+      ("before", base_codec::json_str("10.4")),
+    ])),
+  ])
+  debug_assert(readops_usage::outflow_chats(db, builders_core::ShellClient::new(), "/no-station-config", "/", dropped_ask2).is_err(), "outflow_chats page2 must require outflow_chat_scope_order")
+  db.close()
+}
+
+// ── old-first-delivery-startup.test.ts & old-thread-state-startup.test.ts ─────
+
+test "parity(old-first-delivery & old-thread-state): session_first and thread_state triggers match direct aggregation including REPLACE and 64-bit rowid" {
+  let db = oo_open_db()
+  debug_assert(db.run("INSERT INTO deliveries(rowid,thread,n,session) VALUES(-10,1,5,''),(20,2,1,''),(30,100,1,'orphan'),(9007199254741001,7,2,'large-rowid')", []).is_ok(), "deliveries")
+  let extra_sf = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT session, thread, n FROM session_first EXCEPT SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session))")
+  let missing_sf = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session) EXCEPT SELECT session, thread, n FROM session_first)")
+  debug_assert(extra_sf == 0 && missing_sf == 0, "session_first exact match")
+  debug_assert(db.run("INSERT OR REPLACE INTO deliveries(thread,n,session) VALUES(1,5,'')", []).is_ok(), "replace delivery")
+  let extra_sf2 = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT session, thread, n FROM session_first EXCEPT SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session))")
+  let missing_sf2 = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT session, thread, n FROM (SELECT session, thread, n, MIN(rowid) FROM deliveries GROUP BY session) EXCEPT SELECT session, thread, n FROM session_first)")
+  debug_assert(extra_sf2 == 0 && missing_sf2 == 0, "session_first exact after REPLACE")
+
+  // thread_state & thread_people parity
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,kind,author_kind,author,letter,at) VALUES(-5,1,'message','agent','a',NULL,1),(77,1,'edit','agent','a','not-msg',1),(78,4,'message','person','p','letter',1),(78,8,'message','agent','a','letter',2),(78,9,'message','person','q',NULL,3),(78,11,'message','person','p',NULL,4)",
+      [],
+    ).is_ok(),
+    "entries",
+  )
+  let ref_ts = "SELECT thread, MAX(n) AS last_n, MAX(CASE WHEN kind='message' AND letter IS NULL THEN n END) AS said_n, MIN(CASE WHEN kind='message' AND author_kind='person' THEN n END) AS person_n, COUNT(CASE WHEN kind='message' AND letter IS NOT NULL THEN 1 END) AS letters FROM entries GROUP BY thread"
+  let extra_ts = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT thread, last_n, said_n, person_n, letters FROM thread_state EXCEPT " + ref_ts + ")")
+  let missing_ts = oo_int(db, "SELECT COUNT(*) AS n FROM (" + ref_ts + " EXCEPT SELECT thread, last_n, said_n, person_n, letters FROM thread_state)")
+  debug_assert(extra_ts == 0 && missing_ts == 0, "thread_state exact match")
+  let ref_tp = "SELECT thread, author, MIN(n) AS first_n FROM entries WHERE kind='message' AND author_kind='person' GROUP BY thread, author"
+  let extra_tp = oo_int(db, "SELECT COUNT(*) AS n FROM (SELECT thread, author, first_n FROM thread_people EXCEPT " + ref_tp + ")")
+  let missing_tp = oo_int(db, "SELECT COUNT(*) AS n FROM (" + ref_tp + " EXCEPT SELECT thread, author, first_n FROM thread_people)")
+  debug_assert(extra_tp == 0 && missing_tp == 0, "thread_people exact match")
+  db.close()
+}
+
+// ── old-turn-count-startup.test.ts ────────────────────────────────────────────
+
+test "parity(old-turn-count-startup): turn_counts_step converges bounded slices, handles concurrent mutations and recursive_triggers OFF/ON" {
+  for recursive in [false, true] {
+    let db = oo_open_db()
+    debug_assert(db.exec(if recursive { "PRAGMA recursive_triggers=ON" } else { "PRAGMA recursive_triggers=OFF" }).is_ok(), "pragma")
+    oo_insert_session(db, "long", "ember", None, 1L)
+    oo_insert_session(db, "short", "ember", None, 1L)
+    let _ = db.tx_err(
+      fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+        for n in 0..<150 {
+          let _ = tx.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'long','input',1)", [base_codec::json_int(n - 75), base_codec::json_str("old-" + n.to_string())])?
+        }
+        for n in 0..<5 {
+          let _ = tx.run("INSERT INTO turns(rowid,id,session_key,kind,started_at) VALUES(?1,?2,'short','input',?3)", [base_codec::json_int(n + 200), base_codec::json_str("short-" + n.to_string()), base_codec::json_int(n)])?
+        }
+        Ok(())
+      },
+      fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    )
+    // Simulate upgraded DB whose session_turns was cleared and guard table installed.
+    debug_assert(db.exec("DELETE FROM session_turns").is_ok(), "clear session_turns")
+    debug_assert(
+      db.exec("CREATE TABLE IF NOT EXISTS session_turns_guard (session TEXT PRIMARY KEY, token TEXT NOT NULL, old_max INTEGER NOT NULL, stale INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID").is_ok(),
+      "create guard",
+    )
+    let mut seq = 0
+    let make_tok = fn() -> String {
+      seq = seq + 1
+      "tok-" + seq.to_string()
+    }
+    let may = fn() -> Bool { true }
+    let mut scan : Option[builders_requested::TurnScan] = None
+    let mut steps = 0
+    while true {
+      steps = steps + 1
+      debug_assert(steps < 20, "turn_counts_step converges")
+      match builders_requested::turn_counts_step(db, "long", scan, make_tok, may, limit=64) {
+        Ok((true, _)) => break
+        Ok((false, next_scan)) => scan = next_scan
+        Err(_) => panic("turn_counts_step failed")
+      }
+    }
+    debug_assert(oo_int(db, "SELECT n FROM session_turns WHERE session='long'") == 150, "long count == 150")
+    // Subsequent insert & delete keep count exact.
+    debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at) VALUES('after','long','input',2)", []).is_ok(), "insert after")
+    debug_assert(oo_int(db, "SELECT n FROM session_turns WHERE session='long'") == 151, "long count == 151")
+    debug_assert(db.run("DELETE FROM turns WHERE id='after'", []).is_ok(), "delete after")
+    debug_assert(oo_int(db, "SELECT n FROM session_turns WHERE session='long'") == 150, "long count == 150 again")
+    db.close()
+  }
+}
+
+test "PendingOverviews::admit_write bounds detached_writes including parked keyed writes" {
+  let db = oo_open_db()
+  debug_assert(
+    db.exec(
+      "DROP TRIGGER IF EXISTS session_count_seen_add; DROP TRIGGER IF EXISTS session_count_seen_drop;" +
+      "DROP TRIGGER IF EXISTS session_count_before_add; DROP TRIGGER IF EXISTS session_count_add;" +
+      "DROP TRIGGER IF EXISTS session_count_before_change; DROP TRIGGER IF EXISTS session_count_change;" +
+      "DROP TRIGGER IF EXISTS session_count_drop;" +
+      "DROP TABLE IF EXISTS session_count_meta; DROP TABLE IF EXISTS session_count_seen;" +
+      "DROP TABLE IF EXISTS session_count_replaced; DROP TABLE IF EXISTS session_count_groups;" +
+      "DROP TABLE IF EXISTS session_count_totals;",
+    ).is_ok(),
+    "drop count tables to simulate NotReady",
+  )
+  let p = PendingOverviews::new()
+  let book = host_mesh::OnceBook::new()
+  let inbox = host_mesh::PlaneInbox::new()
+  let viewer = host_mesh::Viewer::{
+    sub: "u1",
+    email: "lin@example.com",
+    name: "Lin",
+    role: "owner",
+    workspace: "w1",
+    device: "d1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+  debug_assert(p.admit_write(db, true) is None, "empty queue admits member write")
+  debug_assert(match p.admit_write(db, false) { Some(r) => r.status == 503; None => false }, "local write rejected 503 when NotReady")
+  // Fill 31 detached keyed writes (items == 0, reserved == 0).
+  for i in 1..<MAX_DETACHED_WRITES {
+    let tok = i.to_int64()
+    let raw = host_mesh::MemberAsk::new(viewer, "POST", "/profiles", "{\"idempotency-key\":\"k-" + i.to_string() + "\"}", "{}", tok, inbox)
+    let keyed = match book.take(raw, "/profiles") { Some(a) => a; None => panic("expected keyed ask") }
+    debug_assert(p.admit_write(db, true) is None, "admit before cap")
+    p.answer_or_park(keyed, PendingOverviewKind::Direct, OverviewBuild::NotReady)
+    p.gone(tok)
+  }
+  debug_assert(p.items.length() == 0, "all 31 disconnected")
+  debug_assert(p.reserved == 0, "no reserved slots")
+  debug_assert(p.detached_writes.length() == MAX_DETACHED_WRITES - 1, "31 detached writes recorded")
+  // Admit 1 live keyed write and park it in items (items == 1 < 32, reserved == 0, detached + parked_once == 32).
+  let live_tok = MAX_DETACHED_WRITES.to_int64()
+  let live_raw = host_mesh::MemberAsk::new(viewer, "POST", "/profiles", "{\"idempotency-key\":\"k-live-32\"}", "{}", live_tok, inbox)
+  let live_keyed = match book.take(live_raw, "/profiles") { Some(a) => a; None => panic("expected live keyed ask") }
+  debug_assert(p.admit_write(db, true) is None, "32nd keyed write admitted")
+  p.answer_or_park(live_keyed, PendingOverviewKind::Direct, OverviewBuild::NotReady)
+  debug_assert(p.items.length() == 1 && p.reserved == 0, "items + reserved == 1 < 32")
+  // Next write MUST be rejected 503 even though items + reserved == 1 < 32 and detached + reserved == 31 < 32.
+  debug_assert(
+    match p.admit_write(db, true) { Some(r) => r.status == 503; None => false },
+    "31 detached + 1 parked_once must reject new write with 503 before side effects",
+  )
+  // Disconnecting the 32nd keyed write lands at exact cap (32, never 33) and stays rejected.
+  p.gone(live_tok)
+  debug_assert(p.detached_writes.length() == MAX_DETACHED_WRITES, "detached_writes capped at exactly MAX_DETACHED_WRITES")
+  debug_assert(
+    match p.admit_write(db, true) { Some(r) => r.status == 503; None => false },
+    "32 detached_writes must reject new write with 503",
+  )
+  db.close()
+}

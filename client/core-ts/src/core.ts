@@ -53,6 +53,7 @@ import { StationsSync } from "./station/sync.ts";
 import { SendTrace } from "./station/send-trace.ts";
 import { StationTopics } from "./station/topics.ts";
 import type { StationWire } from "./station/wire.ts";
+import { HubConnectors } from "./station/hub-connectors.ts";
 import type { Mesh } from "./mesh.ts";
 import { credentialsFor, meshWire } from "./station/mesh-wire.ts";
 import type { Iroh } from "./iroh.ts";
@@ -75,8 +76,8 @@ import { Rigs } from "./rigs.ts";
 import { Devices } from "./devices.ts";
 import { Signer } from "./lock.ts";
 import { EarlyReads, PersonalLock } from "./personal-lock.ts";
-import { answersOf, asked, bindPerson, enrolled, inForceOf, keepToPerson, lockSeen, movedBySelf, movedHere, ownLockEnv, ownLockFor, personStations, personalStations, pinHash, refusedAgain, safeNow, signerKnown, signerOf, signsAs, takeOffBound, tellStations, tookOrRefused, withBound } from "./views/lock.ts";
-import { personalBegin, personalCancel, personalPairState, personalProve } from "./views/pair.ts";
+import { answersOf, asked, bindPerson, enrolled, inForceOf, keepToPerson, lockSeen, movedBySelf, movedHere, ownLockEnv, ownLockFor, personStations, personalStations, pinHash, refusedAgain, safeNow, signerKnown, signerLoading, signerOf, signsAs, takeOffBound, tellStations, tookOrRefused, withBound } from "./views/lock.ts";
+import { personalBegin, personalCancel, personalDialled, personalPairState, personalProve, personalUnverified } from "./views/pair.ts";
 import { envOf, Views } from "./views/views.ts";
 import * as xshare from "./views/xshare.ts";
 import * as memberships from "./views/memberships.ts";
@@ -84,19 +85,22 @@ import * as publish from "./views/publish.ts";
 import * as lockCalls from "./views/lock.ts";
 import * as pairing from "./views/pair.ts";
 import * as vaultCalls from "./views/vault.ts";
+import * as passwordCalls from "./views/passwords.ts";
 import * as waysCalls from "./views/ways-stations.ts";
 import * as stationMarkCalls from "./views/station-marks.ts";
 import * as presetCalls from "./views/presets.ts";
 import * as projectCalls from "./views/projects.ts";
 import * as boardDraftCalls from "./views/board-drafts.ts";
 import * as progressCalls from "./views/progress.ts";
+import * as workspaceSettingsCalls from "./views/workspace-settings.ts";
+import * as gitIdentityCalls from "./views/git-identity.ts";
 import * as movedChats from "./views/moved.ts";
 import { MOVED } from "./station/requests.ts";
 import * as transferCalls from "./views/transfers.ts";
 import * as browseCalls from "./views/browse.ts";
 import * as downloads from "./views/downloads.ts";
 import * as fill from "./fill.ts";
-import { get, isObject, sha256 } from "./util.ts";
+import { get, hex, isObject, sha256 } from "./util.ts";
 
 /// Where a device's member credentials are kept (`credential/<account>/<workspace>`), and how long one serves.
 export const CREDENTIAL_KEY = "credential";
@@ -186,6 +190,7 @@ export class Inner {
   scheduler!: Scheduler;
   cloudSync!: CloudSync;
   stations!: StationsSync;
+  hubConnectors!: HubConnectors;
   stationTopics!: StationTopics;
   views!: Views;
   /// The iroh this host has, and the mesh over it once up (mesh.ts).
@@ -201,6 +206,10 @@ export class Inner {
   boardDrafts!: boardDraftCalls.BoardDraftViews;
   /// How a person's agents are asked for progress, as their devices carry it (views/progress.ts).
   progress!: progressCalls.ProgressViews;
+  /// Workspace-wide shared settings carried across each workspace's stations (views/workspace-settings.ts).
+  workspaceSettings!: workspaceSettingsCalls.WorkspaceSettingsViews;
+  /// A person's own Git commit identity carried across all stations of their workspaces (views/git-identity.ts).
+  gitIdentity!: gitIdentityCalls.GitIdentityViews;
   changelog!: Changelog;
   forms!: Forms;
   adb!: Adb;
@@ -213,6 +222,11 @@ export class Inner {
   downloads!: downloads.Downloads;
   /// What was opened and let go, brought whole after everything else (fill.ts).
   fill!: fill.Fill;
+  /// Notified when a station link comes online so live `memberships` subscriptions can fetch station-authorized workspace IDs.
+  membershipsBack?: (station: string) => void;
+  /// Notified when a no-diff or plain `workspace` event arrives (e.g. a peer workspace changing a station's mode) so
+  /// live `memberships` subscriptions can refresh station-authorized workspace modes.
+  membershipsHint?: (workspace: string) => void;
   router!: Router;
   /// The calls under way that a UI can stop, by `client/id`.
   calls = new Map<string, Fiber.Fiber<unknown, unknown>>();
@@ -288,6 +302,16 @@ const START_TOLD_MS = 30_000;
 /// Process-wide monotonic connection instance counter (seeded from persisted device storage on `Core.make`),
 /// ensuring Core restarts never regress `conn` to a value `<=` the client's previous `conn_id`.
 let nextConnSeq = 0;
+
+/// Whether a workspace's `rigs` or `devices` is shown (core.ts: their stations' reads wait for it).
+function shownOf(inner: Inner, topic: "rigs" | "devices", workspace: string): boolean {
+  return inner.store.inUse({ topic, workspace });
+}
+
+/// A station's rigs or devices read, under one key whoever asks (a page shown, its stream opening): one at a time.
+function readOf(inner: Inner, address: string, what: "rigs" | "devices", priority: number): void {
+  inner.scheduler.enqueue(address, `${address} ${what}`, priority, what === "rigs" ? inner.rigs.read(address) : inner.devices.read(address));
+}
 
 export class Core {
   readonly inner: Inner;
@@ -370,6 +394,7 @@ export class Core {
           return sub !== null && !inner.cloudSync?.hasEarlierDeferred(sub);
         },
         derive: chatDerive,
+        phone: () => prefs.devicePhone(inner.data),
       });
       // What the former records store and the Rust core's kept chunks held, brought into an account's new database once
       // before the database is published in `#dbs` (so a concurrent sign-out cannot close it mid-import).
@@ -453,10 +478,10 @@ export class Core {
       prefs.followLang(inner.data);
       prefs.followApp(inner.data);
       // What goes out is what the clients' types say (client/core-ts/src/shapes/schema.ts).
-      store.setShaped();
-      store.setHeld((topic) => topic.topic === "draft"
+      store.setShaped((path, error) => console.warn(`[shape] dropped ${path}: ${error}`));
+      store.setHeld((topic, forUi) => topic.topic === "draft"
         ? inner.composers.readDraft(String(topic.station), String(topic.chat))
-        : inner.data.shared(topic), (topic) => inner.data.release(topic));
+        : forUi ? inner.data.held(topic) : inner.data.shared(topic), (topic) => inner.data.release(topic));
       inner.data.onChange((topic) => {
         if (topic.topic === "*") {
           for (const [ws] of inner.workspaces.owned()) syncWorkspaceAuth(inner, ws);
@@ -478,6 +503,7 @@ export class Core {
       store.setSource(inner.router);
       inner.iroh = options.iroh ?? null;
       inner.stations = new StationsSync(inner, options.wire ? options.wire(inner) : meshWire(inner));
+      inner.hubConnectors = new HubConnectors(inner);
       inner.stationTopics = new StationTopics(inner, inner.stations);
       inner.router.owners.push(inner.stationTopics);
       installStationCalls();
@@ -505,12 +531,15 @@ export class Core {
       lockCalls.install(inner);
       pairing.install(inner);
       vaultCalls.install(inner);
+      passwordCalls.install(inner);
       waysCalls.install(inner);
       stationMarkCalls.install(inner);
       inner.presets = presetCalls.install(inner);
       projectCalls.install(inner);
       inner.boardDrafts = boardDraftCalls.install(inner);
       inner.progress = progressCalls.install(inner);
+      inner.workspaceSettings = workspaceSettingsCalls.install(inner);
+      inner.gitIdentity = gitIdentityCalls.install(inner);
       movedChats.install(inner);
       transferCalls.install(inner);
       browseCalls.install(inner);
@@ -555,8 +584,10 @@ export class Core {
           early,
           cloud: (sub, method, path, body) => inner.provider.request(sub, method, path, body),
           device: () => Effect.map(inner.mesh(), (m) => m.deviceId()),
+          signBase: (bytes) => Effect.flatMap(inner.mesh(), (m) => (typeof m.sign === "function" ? Effect.succeed(hex(m.sign(bytes).signature)) : Effect.fail(new CoreError("personal_no_key", "mesh signer unavailable")))),
           label: () => prefs.deviceName(inner.data) ?? "",
           signKey: () => signerOf(inner),
+          signerReady: () => inner.host.appKeys === true && signerLoading(inner) === null,
           makeSignKey: () => (inner.host.appKeys ? Effect.map(Effect.orElseSucceed(Signer.make(inner.host), () => null), (signer) => {
             if (signer) signerKnown(inner, signer.id);
             return signer?.id ?? null;
@@ -591,12 +622,15 @@ export class Core {
         stationsOf: (sub) => personStations(inner, sub).map(String),
         subs: () => inner.accounts.list().map((a) => ({ sub: a.sub, email: a.email })),
         pair: {
-          begin: (subs) => personalBegin(inner, subs),
+          begin: (subs, elsewhere) => personalBegin(inner, subs, elsewhere),
           code: (typed) => personalProve(inner, typed),
           cancel: () => personalCancel(inner),
           state: (sub) => personalPairState(inner, sub),
+          dialled: (sub) => personalDialled(inner, sub),
+          unverified: (sub) => personalUnverified(inner, sub),
         },
       });
+      inner.cloudSync.onPersonalLock = (sub, head) => inner.adb.personal().cloudNotified(sub, head);
       handlers.adb = (_i, call) => inner.adb.run((call as Extract<Call, { kind: "adb" }>).call);
       // The workspaces' rigs (a station that only runs tasks), as their stations say them; what their person signs for them.
       inner.rigs = new Rigs({
@@ -618,7 +652,7 @@ export class Core {
         first: (asks, at) => answersOf(inner, asks, tookOrRefused, at),
         lock: {
           locked: (workspace) => signsAs(inner, workspace).locked,
-          enrolled: (sub, workspace, made) => enrolled(inner, sub, workspace, made),
+          enrolled: (sub, workspace, made) => enrolled(inner, sub, workspace, made, true),
           signsAs: (workspace) => signsAs(inner, workspace).as,
           pinHash: (workspace) => pinHash(inner, workspace),
           signAdd: (_workspace, bytes) =>
@@ -630,7 +664,7 @@ export class Core {
       handlers.rig = (_i, call) => inner.rigs.run((call as Extract<Call, { kind: "rig" }>).call);
       // (read whole as a station is first read; after that its `rigs` event says each change, a stream that was away
       // told the last of them as it goes on)
-      inner.stations.also.push({ read: (address) => inner.rigs.read(address), event: (address, name, data) => inner.rigs.heard(address, name, data) });
+      inner.stations.also.push({ read: (address) => Effect.sync(() => (shownOf(inner, "rigs", ofAddress(address)) || shownOf(inner, "devices", ofAddress(address))) && readOf(inner, address, "rigs", Priority.background)), event: (address, name, data) => inner.rigs.heard(address, name, data) });
       // The workspaces' devices: the whole stations' own, the rigs' (as the rigs say them), the phones lent to stations.
       inner.devices = new Devices({
         host: inner.host,
@@ -646,7 +680,24 @@ export class Core {
         call: (station, method, path, body) => inner.stations.requests.call(station, method, path, body, { quiet: true }),
       });
       handlers.device = (_i, call) => inner.devices.run((call as Extract<Call, { kind: "device" }>).call);
-      inner.stations.also.push({ read: (address) => inner.devices.read(address), event: (address, name, data) => inner.devices.heard(address, name, data) });
+      inner.stations.also.push({ read: (address) => Effect.sync(() => shownOf(inner, "devices", ofAddress(address)) && readOf(inner, address, "devices", Priority.background)), event: (address, name, data) => inner.devices.heard(address, name, data) });
+      // The rigs and devices each station says: only for a workspace whose `rigs` or `devices` a page shows (共享调试,
+      // 设备, a rig's card in a chat), every station of it as one is shown (again: what changed while none was is not
+      // known) and as a stream opens while it is, one read of each at a time (`readOf`); told as they change meanwhile
+      // (their events). Nothing else reads them.
+      const shown = (topic: Topic) => {
+        const ws = String(topic.workspace);
+        const view = inner.data.shared({ topic: "workspace", workspace: ws });
+        for (const s of isObject(view) && Array.isArray(view.stations) ? view.stations : []) {
+          if (!isObject(s) || typeof s.id !== "string") continue;
+          const address = `${ws}/${s.id}`;
+          if (!inner.stations.reachable(address)) continue;
+          // (the devices' list has the rigs' devices too)
+          readOf(inner, address, "rigs", Priority.shown);
+          if (topic.topic === "devices") readOf(inner, address, "devices", Priority.shown);
+        }
+      };
+      inner.router.owners.push({ owns: (topic) => topic.topic === "rigs" || topic.topic === "devices", start: shown, resume: shown });
       // This person's chats' grants of their phone, as each station says them.
       inner.stations.also.push({
         read: (address) => inner.adb.readGrants(address),
@@ -1292,6 +1343,11 @@ export class Core {
     try {
       // (the trees read and not yet written, and what is written and not yet committed: kept for the core that follows)
       this.inner.sendTrace.close();
+      try {
+        this.inner.stations?.flushLastSeen();
+      } catch {
+        // Best-effort last-seen flush must not skip closing databases or flushing /v1/me.
+      }
       data.closing();
       liveMeError = this.inner.cloudSync.flushLiveMe();
     } catch (e) {
@@ -1353,7 +1409,7 @@ function callAuthTarget(
   switch (call.kind) {
     case "vault": {
       const action = call.name;
-      const readOnly = action === "state" || action === "prompts";
+      const readOnly = action === "state" || action === "prompts" || action === "setupPreview";
       const ws = call.workspace;
       const v = typeof call.params.vault === "string" && call.params.vault.length > 0 ? call.params.vault : undefined;
       return {
@@ -1458,6 +1514,8 @@ function callAuthTarget(
       const account = "cloud" in call.op.target && call.op.target.cloud ? call.op.target.cloud : undefined;
       return { protectedWrite: true, ...(ws ? { workspace: ws } : {}), ...(account ? { account } : {}) };
     }
+    case "hubConnect":
+      return { protectedWrite: true, workspace: call.op.workspace };
     default: {
       if (name.startsWith("vault.") || name.startsWith("lock.")) {
         const st = callStation(call);
@@ -1543,6 +1601,7 @@ export function syncWorkspaceAuth(inner: Inner, ws: string): void {
   const alreadySeeded = prevDigest !== undefined;
   const deps = vaultCalls.dependentVaultWorkspaces(inner, ws);
   if (owner === null || wsView === undefined) {
+    inner.hubConnectors?.discover(ws);
     if (!alreadySeeded) return;
     const nextTuple: [string | null, unknown, boolean, boolean, boolean] = [owner, null, false, false, false];
     const digest = JSON.stringify(nextTuple);
@@ -1593,6 +1652,7 @@ export function syncWorkspaceAuth(inner: Inner, ws: string): void {
       inner.pendingAuthConfirm.delete(ws);
     }
   }
+  inner.hubConnectors?.discover(ws);
 }
 
 export function gone(): CoreError {

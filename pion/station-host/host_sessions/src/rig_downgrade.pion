@@ -1,0 +1,633 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_cloud"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+extern "C" fn usleep(us : Int) -> Int
+extern "C" fn unlink(path : Ptr) -> Int
+extern "C" fn rename(old_path : Ptr, new_path : Ptr) -> Int
+extern "C" fn host_reap_nohang(pid : Int) -> Int
+extern "C" fn close(fd : Int) -> Int
+
+fn rig_cloud_fs() -> station_cloud::CloudFs {
+  station_cloud::CloudFs::{
+    read_text: fn(p : String) -> Result[Option[String], String] {
+      match station_sys::read_file_strict(p) {
+        Ok(b) => Ok(Some(b.to_string()))
+        Err(NotFound) => Ok(None)
+        Err(_) => Err("cannot read " + p)
+      }
+    },
+    write_private_text: fn(p : String, content : String) -> Result[Unit, String] {
+      if station_sys::write_file_atomic(p, content.to_bytes()) { Ok(()) } else { Err("cannot write " + p) }
+    },
+    remove_file: fn(p : String) -> Result[Unit, String] {
+      let _ = unlink(p.as_cstr())
+      Ok(())
+    },
+    rename_file: fn(src : String, dst : String) -> Result[Unit, String] {
+      if rename(src.as_cstr(), dst.as_cstr()) == 0 { Ok(()) } else { Err("cannot rename " + src) }
+    },
+    mkdir_p: fn(p : String) -> Result[Unit, String] {
+      if station_sys::mkdir_p(p) { Ok(()) } else { Err("cannot mkdir " + p) }
+    },
+    exists: fn(p : String) -> Bool {
+      match station_sys::read_file_strict(p) { Ok(_) => true; Err(NotFound) => false; Err(_) => true }
+    },
+  }
+}
+
+// Shared socket-termination protocol (1:1 with `runner_socket.pion:108-115`):
+// sends `signal(KILL, group=true)` FIRST so the Rust runner kills the agent process group,
+// then sends `done`, closes the socket fd in ONE single place, and returns `wait_exit_fn()`'s Result
+// (never double-closes `fd` whether `wait_exit_fn` succeeds or times out, and closes `eh` on write error).
+fn close_runner_via_socket_with(
+  write_fn : (String) -> Bool,
+  close_fn : () -> Unit,
+  close_eh_on_err : () -> Unit,
+  wait_exit_fn : () -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let kill_line = station_drivers::encode_runner_signal("KILL", true)
+  if !write_fn(kill_line) {
+    close_fn()
+    close_eh_on_err()
+    return Err("failed to send KILL signal to runner socket")
+  }
+  let done_line = station_drivers::encode_runner_done()
+  if !write_fn(done_line) {
+    close_fn()
+    close_eh_on_err()
+    return Err("failed to send done command to runner socket")
+  }
+  close_fn()
+  wait_exit_fn()
+}
+
+// Decides whether an unreachable runner's metadata may be cleaned:
+// - `!pid_alive` (ESRCH): confirmed dead -> Ok(())
+// - `pid_alive` + `os_start_time_ms == Some(ms)` + `started_at > 0` + mismatch: confirmed PID reuse -> Ok(())
+// - `pid_alive` + missing `os_start_time_ms` or missing `started_at` or verified match: insufficient evidence or still alive -> Err!
+fn decide_unreachable_runner_cleanup(
+  id : String,
+  pid : Int,
+  pid_alive : Bool,
+  started_at : Int64,
+  os_start_time_ms : Option[Int64],
+) -> Result[Unit, String] {
+  if !pid_alive { return Ok(()) }
+  if started_at <= 0L {
+    return Err("runner pid " + pid.to_string() + " is alive with missing startedAt")
+  }
+  match os_start_time_ms {
+    None => Err("cannot read OS start time for live runner pid " + pid.to_string())
+    Some(os_ms) => {
+      let rinfo = station_drivers::RunnerInfo::{
+        id: id, runner_pid: pid, pid: pid, pgid: pid, started_at: started_at,
+        program: "", args: [], socket: "", keeps: false, pty: false, cwd: None,
+      }
+      if station_drivers::is_runner_live_strict(rinfo, true, Some(os_ms)) {
+        Err("runner socket unreachable while runner pid " + pid.to_string() + " is still alive")
+      } else {
+        Ok(())
+      }
+    }
+  }
+}
+
+fn wait_pid_exited(pid : Int, timeout_ms : Int64) -> Result[Unit, String] {
+  let deadline = clock_monotonic_us() / 1000L + timeout_ms
+  while true {
+    let _ = host_reap_nohang(pid)
+    if station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false)) {
+      return Ok(())
+    }
+    if clock_monotonic_us() / 1000L >= deadline {
+      return Err("timed out waiting for runner pid " + pid.to_string() + " to exit")
+    }
+    let _ = usleep(20000)
+  }
+  Ok(())
+}
+
+// Unlinks only the deterministically derived out-of-dir short socket for `(runners, id)`
+// after verifying `/tmp/sf-r-<euid>` is a non-symlink `0700` dir owned by `euid` and the
+// target is a Unix socket (`S_IFSOCK`). Never trusts the `socket` field from `.json`.
+fn unlink_derived_short_socket(runners : String, id : String) -> Unit {
+  let euid = station_sys::geteuid()
+  let canonical = station_sys::realpath(runners).unwrap_or(runners)
+  match station_drivers::derive_short_runner_socket(runners, canonical, id, euid, "/") {
+    Some((short_dir, sock_path)) => {
+      let _ = station_sys::unlink_private_short_socket(short_dir, sock_path)
+    }
+    None => ()
+  }
+}
+
+// Gracefully stops a left-over runner via its runner socket (`signal(KILL, group=true)` then `done` + exit wait).
+// Fails closed (retaining tracking & metadata) on unreadable/corrupt metadata, unreachable socket with a live
+// runner, or inability to verify OS process start time. Cleans metadata only when confirmed dead or PID-reused.
+fn end_left_runner_hard(runners : String, id : String) -> Result[Unit, String] {
+  let info_path = runners + "/" + id + ".json"
+  let raw = match station_sys::read_file_strict(info_path) {
+    Ok(b) => b.to_string()
+    Err(NotFound) => {
+      unlink_derived_short_socket(runners, id)
+      let _ = unlink((runners + "/" + id + ".sock").as_cstr())
+      forget_who(runners, id)
+      return Ok(())
+    }
+    Err(PermissionDenied) => return Err("cannot read runner metadata " + id + ": permission denied")
+    Err(TooLarge) => return Err("cannot read runner metadata " + id + ": file too large")
+    Err(Other) => return Err("cannot read runner metadata " + id + ": I/O error")
+  }
+  let doc = match base_codec::json_parse(raw) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    Ok(_) => return Err("corrupt runner metadata " + id + ": root is not an object")
+    Err(e) => return Err("corrupt runner metadata " + id + ": " + e)
+  }
+  let pid = match base_codec::json_get(doc, "runner") {
+    Some(Num(n, _)) if n > 1.0 && n.to_int().to_double() == n => n.to_int()
+    _ => 0
+  }
+  if pid <= 1 {
+    return Err("corrupt runner metadata " + id + ": missing or invalid runner pid")
+  }
+  let socket = field(doc, "socket").trim()
+  let started_at = {
+    let s1 = json_int64_field(doc, "startedAt")
+    if s1 > 0L { s1 } else { json_int64_field(doc, "started_at") }
+  }
+  if socket != "" {
+    let fd = host_runner_connect(socket.as_cstr(), pid)
+    if fd >= 0 {
+      let eh = host_runner_exit_handle(fd)
+      // Single-place close: `close(fd)` runs once; `eh` is closed on write error or consumed by `wait_exit`.
+      close_runner_via_socket_with(
+        fn(line : String) -> Bool {
+          host_runner_write(fd, line.as_cstr(), line.to_bytes().length().to_int64()) >= 0
+        },
+        fn() -> Unit { let _ = close(fd) },
+        fn() -> Unit { if eh >= 0 { let _ = close(eh) } },
+        fn() -> Result[Unit, String] {
+          host_runner_wait_exit(eh)
+          wait_pid_exited(pid, 3000L)
+        },
+      )?
+      unlink_derived_short_socket(runners, id)
+      let _ = unlink((runners + "/" + id + ".sock").as_cstr())
+      let _ = unlink(info_path.as_cstr())
+      forget_who(runners, id)
+      return Ok(())
+    }
+  }
+  // Socket missing or unreachable: clean ONLY if confirmed dead (ESRCH) or confirmed PID-reused.
+  let _ = host_reap_nohang(pid)
+  let alive = !station_sys::proc_kill_is_esrch(station_sys::proc_kill(pid, station_sys::SIG_PROBE, false))
+  decide_unreachable_runner_cleanup(id, pid, alive, started_at, station_sys::proc_start_time_ms(pid))?
+  unlink_derived_short_socket(runners, id)
+  let _ = unlink((runners + "/" + id + ".sock").as_cstr())
+  let _ = unlink(info_path.as_cstr())
+  forget_who(runners, id)
+  Ok(())
+}
+
+enum RigApplyOutcome {
+  NoChange
+  WriteFailed
+  MixedMode
+  YieldRigOnly
+}
+
+struct RigDowngradePlan {
+  due_ws : Array[String]
+  home_ws : String
+  rig_only : Bool
+  persons_json : String
+}
+
+fn json_obj_get_map(j : base_codec::Json, key : String) -> Array[(String, base_codec::Json)] {
+  let out : Array[(String, base_codec::Json)] = []
+  match base_codec::json_get(j, key) {
+    Some(Obj(fs)) => { for kv in fs { out.push(kv) } }
+    _ => ()
+  }
+  out
+}
+
+fn json_int64_field(j : base_codec::Json, key : String) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(Num(d, _)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+// Aligned 1:1 with station/src/rig/grants.ts `clearWorkspace(ws)`:
+// records `settingsFloors[ws][person]` and `deviceSettingsFloors[ws][person][devId]` before deleting
+// `ws` from `scopedGrants`, `settings`, `adds`, `devices`, `deviceSettings`, and `wsPersons`.
+// Distinguishes ENOENT (missing file -> Ok) from unreadable/corrupt grants file (Err, aborts downgrade).
+fn clear_rig_grants_workspace(data : String, ws : String, person_override : String) -> Result[Unit, String] {
+  let path = data + "/rig/grants.json"
+  let raw = match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(NotFound) => return Ok(())
+    Err(PermissionDenied) => return Err("cannot read rig/grants.json: permission denied")
+    Err(TooLarge) => return Err("cannot read rig/grants.json: file too large")
+    Err(Other) => return Err("cannot read rig/grants.json: I/O error")
+  }
+  let root = match base_codec::json_parse(raw) {
+    Ok(j) => j
+    Err(e) => return Err("corrupt rig/grants.json: " + e)
+  }
+  let doc = match root {
+    Obj(fs) => fs
+    _ => return Err("rig/grants.json root is not an object")
+  }
+  let mut fields : Array[(String, base_codec::Json)] = []
+  for kv in doc { fields.push(kv) }
+
+  let mut person = person_override.trim()
+  if person == "" {
+    match base_codec::json_get(root, "wsPersons") {
+      Some(wp) => person = field(wp, ws).trim()
+      None => ()
+    }
+  }
+  let mut changed = false
+  if person != "" {
+    match base_codec::json_get(root, "settings") {
+      Some(s_all) => match base_codec::json_get(s_all, ws) {
+        Some(ws_s) => {
+          let seq = match base_codec::json_get(ws_s, "body") {
+            Some(b) => json_int64_field(b, "seq")
+            None => 0L
+          }
+          if seq > 0L {
+            let sf_all = json_obj_get_map(root, "settingsFloors")
+            let sf_ws = json_obj_get_map(base_codec::json_obj(sf_all), ws)
+            let prev = json_int64_field(base_codec::json_obj(sf_ws), person)
+            if seq > prev {
+              base_codec::json_obj_set(sf_ws, person, base_codec::json_int64(seq))
+              base_codec::json_obj_set(sf_all, ws, base_codec::json_obj(sf_ws))
+              base_codec::json_obj_set(fields, "settingsFloors", base_codec::json_obj(sf_all))
+              changed = true
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    match base_codec::json_get(root, "deviceSettings") {
+      Some(ds_all) => match base_codec::json_get(ds_all, ws) {
+        Some(Obj(devs)) => {
+          let dsf_all = json_obj_get_map(root, "deviceSettingsFloors")
+          let dsf_ws = json_obj_get_map(base_codec::json_obj(dsf_all), ws)
+          let dsf_p = json_obj_get_map(base_codec::json_obj(dsf_ws), person)
+          let mut dsf_changed = false
+          for dkv in devs {
+            let dev_id = dkv.0
+            let seq = match base_codec::json_get(dkv.1, "body") {
+              Some(b) => json_int64_field(b, "seq")
+              None => 0L
+            }
+            if dev_id != "" && seq > 0L {
+              let prev = json_int64_field(base_codec::json_obj(dsf_p), dev_id)
+              if seq > prev {
+                base_codec::json_obj_set(dsf_p, dev_id, base_codec::json_int64(seq))
+                dsf_changed = true
+              }
+            }
+          }
+          if dsf_changed {
+            base_codec::json_obj_set(dsf_ws, person, base_codec::json_obj(dsf_p))
+            base_codec::json_obj_set(dsf_all, ws, base_codec::json_obj(dsf_ws))
+            base_codec::json_obj_set(fields, "deviceSettingsFloors", base_codec::json_obj(dsf_all))
+            changed = true
+          }
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+
+  let next_fields : Array[(String, base_codec::Json)] = []
+  for kv in fields {
+    let k = kv.0
+    if k == "scopedGrants" || k == "settings" || k == "adds" || k == "devices" || k == "deviceSettings" || k == "wsPersons" {
+      match kv.1 {
+        Obj(sub) => {
+          let kept : Array[(String, base_codec::Json)] = []
+          for skv in sub {
+            if skv.0 == ws { changed = true } else { kept.push(skv) }
+          }
+          next_fields.push((k, base_codec::json_obj(kept)))
+        }
+        _ => next_fields.push(kv)
+      }
+    } else {
+      next_fields.push(kv)
+    }
+  }
+  if changed {
+    if !station_sys::write_file_atomic(path, (base_codec::json_stringify(base_codec::json_obj(next_fields)) + "\n").to_bytes()) {
+      return Err("cannot write rig/grants.json")
+    }
+  }
+  Ok(())
+}
+
+// Kills all live jobs and waits (up to 5s) until every stopped job's process group has actually exited.
+fn stop_all_live_jobs(db : sql_db::Db, jobs : station_jobs::JobManager, why : String) -> Result[Array[base_codec::Json], String] {
+  let now = host_shim::wall_ms()
+  let ids : Array[base_codec::Json] = []
+  let pgids : Array[Int] = []
+  let note = "\n[still.fail] stopped: " + (if why == "" { "station stopped" } else { why }) + "\n"
+  for j in jobs.list(None) {
+    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() {
+      match jobs.stop(j.id, now, true) {
+        Ok(_) => {
+          match j.pgid { Some(pg) if pg > 0 => pgids.push(pg); _ => () }
+          let exit_i64 = match j.exit_code { Some(c) => Some(c.to_int64()); None => None }
+          let _ = station_store::update_job_state(db, j.id, "stopped", None, exit_i64, Some(now), j.ran_at, Some(j.restarts.to_int64()), Some(j.token))
+          let _ = station_sys::write_file_mode(j.log_path, note.to_bytes(), 384, true)
+          ids.push(base_codec::json_str(j.id))
+        }
+        Err(e) => return Err("failed to stop job " + j.id + ": " + e)
+      }
+    }
+  }
+  if pgids.length() > 0 {
+    let deadline = clock_monotonic_us() / 1000L + 5000L
+    while true {
+      let mut any_alive = false
+      for pg in pgids {
+        let _ = host_reap_nohang(-pg) // reap zombie members of process group
+        let _ = host_reap_nohang(pg)
+        let rc = station_sys::proc_kill(pg, station_sys::SIG_PROBE, true)
+        if !station_sys::proc_kill_is_esrch(rc) {
+          any_alive = true
+          let _ = station_sys::proc_kill(pg, station_sys::SIG_KILL, true)
+        }
+      }
+      let _ = jobs.poll_followed(host_shim::wall_ms())
+      let _ = jobs.tick_stops(host_shim::wall_ms())
+      if !any_alive { break }
+      if clock_monotonic_us() / 1000L >= deadline {
+        return Err("timed out waiting for stopped jobs to exit")
+      }
+      let _ = usleep(20000)
+    }
+  }
+  Ok(ids)
+}
+
+// Terminates a WarmRunner WITHOUT cancelling `leave` (cancelling `leave` would send a handover
+// leave command and keep the runner process alive!) and collects `(key, joined)`.
+// Keeps `key` in `owner.warm` until exit is confirmed so a retry after timeout keeps tracking it.
+fn stop_warm_runner_hard(owner : TurnOwner, key : String, wait_chs : Array[(String, Channel[Bool])]) -> Unit {
+  match owner.warm.get(key) {
+    Some(r) => {
+      // Never cancel `r.leave`: only cancel `r.stop` + close `r.box` so `spawned()` kills and reaps the child.
+      host_runtime::cancel(r.stop)
+      r.box.stop()
+      wait_chs.push((key, r.joined))
+    }
+    None => ()
+  }
+}
+
+fn wait_warm_runners_exited(owner : TurnOwner, wait_chs : Array[(String, Channel[Bool])], timeout_ms : Int64 = 5000L) -> Result[Unit, String] {
+  let mut unconfirmed = false
+  for pair in wait_chs {
+    let (key, ch) = pair
+    match ch.recv_timeout(timeout_ms) {
+      Ok(Some(true)) => { let _ = owner.warm.remove(key) }
+      Ok(Some(false)) => {
+        // Worker thread exited without confirming real runner exit: hand off atomically to `owner.left`.
+        match owner.warm.get(key) { Some(r) => owner.leave_runner(r.id, key, clock_monotonic_us() / 1000L); None => () }
+        let _ = owner.warm.remove(key)
+        unconfirmed = true
+      }
+      _ => { unconfirmed = true }
+    }
+  }
+  if unconfirmed {
+    return Err("warm runner process exit unconfirmed or timed out")
+  }
+  Ok(())
+}
+
+fn apply_rig_downgrade_in_actor(
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  data : String,
+  due_ws : Array[String],
+  home_ws : String,
+  rig_only : Bool,
+  persons_json : String,
+  warm_wait_ms : Int64 = 5000L,
+) -> Result[Unit, String] {
+  let persons = match base_codec::json_parse(persons_json) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+  let wait_chs : Array[(String, Channel[Bool])] = []
+  let runners = station_drivers::runners_dir(owner.data, "/")
+  if rig_only {
+    // Whole station becoming rig-only (station/src/sessions/agents.ts#L999-1003):
+    // cancel all active sessions, hard-terminate all warm/left runners, and stop all live jobs.
+    for key in owner.active.keys() {
+      match owner.active.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+    }
+    for key in owner.warm.keys() {
+      stop_warm_runner_hard(owner, key, wait_chs)
+    }
+    wait_warm_runners_exited(owner, wait_chs, timeout_ms=warm_wait_ms)?
+    // Whole-station downgrade uses disk `<data>/runners/` as single source of truth (fail-closed on unreadable dir),
+    // unioned with `owner.left` so no detached/unconfirmed runner can ever escape cleanup.
+    let disk_names = read_runners_dir_strict(runners)?
+    let seen : Map[String, Bool] = Map::new()
+    let all_left : Array[String] = []
+    for id in owner.left.keys() {
+      if !seen.contains(id) { seen.set(id, true); all_left.push(id) }
+    }
+    for name in disk_names {
+      if name.ends_with(".json") {
+        let id = name.slice(0, name.length() - 5)
+        if warm_kind_of_id(id).is_some() && !seen.contains(id) { seen.set(id, true); all_left.push(id) }
+      }
+    }
+    for id in all_left {
+      end_left_runner_hard(runners, id)?
+      let _ = owner.left.remove(id)
+    }
+    let _ = stop_all_live_jobs(db, jobs, "this station only runs tasks now")?
+    let sql_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("UPDATE sessions SET running=0 WHERE running<>0", [])?
+      Ok(())
+    })
+    match sql_res { Err(e) => return Err(e.message); Ok(_) => () }
+  } else {
+    // Mixed mode (station/src/sessions/agents.ts#L1004-1007):
+    // tag old home sessions, cancel active sessions and hard-terminate warm/left runners of downgraded workspaces.
+    for ws in due_ws {
+      let sql_res = db.tx(fn(t : sql_db::Db) -> Result[Array[String], sql_db::SqlError] {
+        if ws == home_ws {
+          let _ = t.run("UPDATE sessions SET ws=?1 WHERE ws IS NULL", [base_codec::json_str(ws)])?
+        }
+        let rows = t.all(
+          "SELECT key FROM sessions WHERE COALESCE(ws, ?2)=?1",
+          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
+        )?
+        let keys : Array[String] = []
+        for r in rows {
+          let k = text_column(r, "key")
+          if k != "" { keys.push(k) }
+        }
+        let _ = t.run(
+          "UPDATE sessions SET running=0 WHERE COALESCE(ws, ?2)=?1",
+          [base_codec::json_str(ws), base_codec::json_str(home_ws)],
+        )?
+        Ok(keys)
+      })
+      let keys = match sql_res { Ok(ks) => ks; Err(e) => return Err(e.message) }
+      for k in keys {
+        match owner.active.get(k) { Some(r) => host_runtime::cancel(r.stop); None => () }
+        stop_warm_runner_hard(owner, k, wait_chs)
+        for kind in warm_kinds() {
+          let rid = station_drivers::runner_id(kind, k)
+          end_left_runner_hard(runners, rid)?
+          let _ = owner.left.remove(rid)
+        }
+      }
+    }
+    wait_warm_runners_exited(owner, wait_chs, timeout_ms=warm_wait_ms)?
+  }
+  for ws in due_ws {
+    clear_rig_grants_workspace(data, ws, field(persons, ws))?
+  }
+  Ok(())
+}
+
+// Inspects an in-memory `cloud.json` snapshot string through `station_cloud::CloudStore` (no second disk read).
+fn plan_rig_due_from_raw(raw : String) -> Option[RigDowngradePlan] {
+  if raw == "" { return None }
+  let mem_fs = station_cloud::CloudFs::{
+    read_text: fn(p : String) -> Result[Option[String], String] {
+      if p.ends_with("/mesh/cloud.json") { Ok(Some(raw)) } else { Ok(None) }
+    },
+    write_private_text: fn(_p : String, _c : String) -> Result[Unit, String] { Err("read-only") },
+    remove_file: fn(_p : String) -> Result[Unit, String] { Ok(()) },
+    rename_file: fn(_s : String, _d : String) -> Result[Unit, String] { Err("read-only") },
+    mkdir_p: fn(_p : String) -> Result[Unit, String] { Ok(()) },
+    exists: fn(p : String) -> Bool { p.ends_with("/mesh/cloud.json") },
+  }
+  let store = station_cloud::CloudStore::open("/mem", mem_fs)
+  let st = match store.state {
+    Some(s) => s
+    None => return None
+  }
+  if st.rig_due.length() == 0 { return None }
+  let due_ws : Array[String] = []
+  let person_entries : Array[(String, base_codec::Json)] = []
+  for ws in st.rig_due {
+    match st.rig_pending.get(ws) {
+      Some(entry) => {
+        due_ws.push(ws)
+        person_entries.push((ws, base_codec::json_str(entry.rig.person)))
+      }
+      None => ()
+    }
+  }
+  if due_ws.length() == 0 { return None }
+  let home_is_full = st.workspace != "" && st.rig.is_none() && !due_ws.contains(st.workspace)
+  let mut joined_has_full = false
+  for j in st.joined {
+    if j.workspace != "" && j.rig.is_none() && !due_ws.contains(j.workspace) {
+      joined_has_full = true
+      break
+    }
+  }
+  Some(RigDowngradePlan::{
+    due_ws: due_ws,
+    home_ws: st.workspace,
+    rig_only: !home_is_full && !joined_has_full,
+    persons_json: base_codec::json_stringify(base_codec::json_obj(person_entries)),
+  })
+}
+
+fn plan_rig_due(data : String) -> Option[RigDowngradePlan] {
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => plan_rig_due_from_raw(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn apply_rig_due_with_hooks(
+  data : String,
+  before_commit : (RigDowngradePlan) -> Result[Unit, String],
+  commit_cloud : (Array[String], Bool) -> Result[Bool, String],
+  cloud_snapshot : Option[String] = None,
+) -> RigApplyOutcome {
+  let plan = match cloud_snapshot {
+    Some(raw) => match plan_rig_due_from_raw(raw) { Some(p) => p; None => return RigApplyOutcome::NoChange }
+    None => match plan_rig_due(data) { Some(p) => p; None => return RigApplyOutcome::NoChange }
+  }
+  match before_commit(plan) {
+    Err(_) => return RigApplyOutcome::WriteFailed
+    Ok(_) => ()
+  }
+  match commit_cloud(plan.due_ws, plan.rig_only) {
+    Ok(true) => RigApplyOutcome::YieldRigOnly
+    Ok(false) => RigApplyOutcome::MixedMode
+    Err(_) => RigApplyOutcome::WriteFailed
+  }
+}
+
+fn apply_rig_due_via_box(
+  data : String,
+  box : Option[host_runtime::Mailbox[Request]],
+  plane : Option[host_mesh::PlaneInbox],
+  cloud_snapshot : Option[String] = None,
+) -> RigApplyOutcome {
+  apply_rig_due_with_hooks(
+    data,
+    fn(plan : RigDowngradePlan) -> Result[Unit, String] {
+      match box {
+        Some(b) => {
+          let reply : Channel[Result[Unit, String]] = Channel::new(1)
+          if !b.send(Request::RigDowngrade(plan.due_ws.join(","), plan.home_ws, plan.rig_only, plan.persons_json, reply)) {
+            return Err("sessions actor stopped")
+          }
+          wake()
+          match reply.recv_timeout(15000L) {
+            Ok(Some(r)) => r
+            _ => Err("rig downgrade actor reply timed out")
+          }
+        }
+        None => {
+          let persons = match base_codec::json_parse(plan.persons_json) { Ok(j) => j; Err(_) => base_codec::json_obj([]) }
+          for ws in plan.due_ws {
+            clear_rig_grants_workspace(data, ws, field(persons, ws))?
+          }
+          Ok(())
+        }
+      }
+    },
+    fn(due_ws : Array[String], rig_only_cleaned : Bool) -> Result[Bool, String] {
+      match plane {
+        Some(p) => p.commit_rig_due(due_ws, rig_only_cleaned)
+        None => {
+          let store = station_cloud::CloudStore::open(data, rig_cloud_fs())
+          host_mesh::commit_rig_due_in_store(store, due_ws, rig_only_cleaned)
+        }
+      }
+    },
+    cloud_snapshot=cloud_snapshot,
+  )
+}

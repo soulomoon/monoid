@@ -2,7 +2,7 @@
 // held to WAL_CAP by Upkeep's checkpoints: one past twice that is a checkpoint that does not get through), the
 // process's descriptors, and a relay saying another endpoint holds this station's key. Looked at with each sample of
 // the main thread (main.ts HELD_EVERY_MS), said as each starts and again every SAY_AGAIN_MS while it lasts (a relay's
-// conflict once, until it ends); the same numbers in `memory: now`. mb/src/ops_platform/forewarn.mbt is this, line for
+// conflict once, until it ends); the same numbers in `memory: now`. stillfail-pion is this, line for
 // line (station/test/mb-ops-platform.test.ts).
 import { readdir, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";

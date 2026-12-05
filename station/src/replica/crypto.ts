@@ -1,5 +1,5 @@
 // SFB1 streaming end-to-end encryption for S3/R2 backups (ChaCha20-Poly1305 + HMAC-SHA256 nonces).
-// Binary layout (100% byte-identical with station/mb/src/replica_coord/s3_crypto.mbt):
+// Binary layout (100% byte-identical with stillfail-pion):
 //   Header (20 bytes): "SFB1" (4 bytes) || salt (16 bytes)
 //   Frames (i = 0, 1, ...):
 //     plainLen (uint32 BE, 4 bytes) || flags (1 byte: 0x00 non-final, 0x01 final) || ciphertext (plainLen) || tag (16)

@@ -129,3 +129,31 @@ test("two stations brought level: each one's own reaches the other, which gives 
   assert.equal(asked, was, "not asked again for nothing");
   stop();
 });
+
+test("followMarks syncs a local mutation that arrives while an earlier stationMarks.put is in flight", async () => {
+  const a = station(A);
+  const b = station(B);
+  const pending: (() => void)[] = [];
+  const call = (peer: string, ws: string | null, request: any) =>
+    new Promise<any>((resolve) => {
+      const target = peer === B ? b.marks : a.marks;
+      const run = () => resolve(answerMarks(target, request, ws ?? WS));
+      if (request.method === "stationMarks.put") pending.push(run);
+      else run();
+    });
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  const stop = followMarks(a.marks, call, () => () => {});
+  await settle();
+  stationMarksRoute(a.cloud, "PUT", body({ name: "first" }), viewer(), true);
+  await settle();
+  assert.equal(pending.length, 1, "first stationMarks.put is in flight");
+  // Second mark mutation arrives while first put is still in flight.
+  stationMarksRoute(a.cloud, "PUT", body({ name: "second" }), viewer(), true);
+  pending.shift()!();
+  await settle();
+  assert.equal(pending.length, 1, "second stationMarks.put must be sent after in-flight mutation");
+  pending.shift()!();
+  await settle();
+  assert.equal(b.marks.record(A)?.name, "second");
+  stop();
+});

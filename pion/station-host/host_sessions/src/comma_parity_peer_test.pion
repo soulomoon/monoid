@@ -1,0 +1,166 @@
+import "base_codec"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// Parity tests for:
+// - station/test/comma-peer-incomplete.test.ts
+// - station/test/comma-router-once.test.ts
+// - station/test/comma-status-count.test.ts
+// - station/test/comma-task-read.test.ts
+
+test "comma-peer-incomplete: incomplete usage/chats/cursors are refused, legacy unpaged and null fields accepted" {
+  let ok_usage = "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":\"p\",\"account\":\"a\",\"runtime\":\"claude\",\"model\":\"m\",\"calls\":1}],\"people\":{}}"
+  let ok_chats = "{\"chats\":[{\"thread\":7,\"title\":\"kept\"}],\"more\":false}"
+  let bad_cases : Array[(String, String, String)] = [
+    ("usage without rows", "{\"rows\":null}", ok_chats),
+    ("usage row without key", "{\"rows\":[{\"day\":\"2026-11-08\"}]}", ok_chats),
+    ("usage row without person", "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"account\":\"a\",\"runtime\":\"claude\",\"model\":\"m\"}]}", ok_chats),
+    ("usage row without account", "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":\"p\",\"runtime\":\"claude\",\"model\":\"m\"}]}", ok_chats),
+    ("usage row without runtime", "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":\"p\",\"account\":\"a\",\"model\":\"m\"}]}", ok_chats),
+    ("usage row without model", "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":\"p\",\"account\":\"a\",\"runtime\":\"claude\"}]}", ok_chats),
+    ("chats without array", ok_usage, "{\"chats\":null,\"more\":false}"),
+    ("chat without thread", ok_usage, "{\"chats\":[{\"title\":\"partial\"}],\"more\":false}"),
+    ("more without cursor", ok_usage, "{\"chats\":[],\"more\":true,\"next\":null}"),
+    ("invalid more flag", ok_usage, "{\"chats\":[],\"more\":\"true\"}"),
+  ]
+  for tc in bad_cases {
+    let (label, u_resp, c_resp) = tc
+    let res = comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+      Ok(if op == "outflowUsage" { u_resp } else { c_resp })
+    }, Some("away"), 1000L, 2000L, true)
+    debug_assert(res.is_err(), "expected err for " + label)
+  }
+
+  // Repeating peer cursor cycle one -> two -> one stops at 3 requests.
+  let mut pages = 0
+  let cyc = comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    if op == "outflowUsage" { return Ok(ok_usage) }
+    pages = pages + 1
+    debug_assert(pages <= 3, "must stop before 4th request")
+    Ok("{\"chats\":[],\"more\":true,\"next\":\"" + (if pages == 2 { "two" } else { "one" }) + "\"}")
+  }, Some("away"), 1000L, 2000L, true)
+  debug_assert(cyc.is_err() && pages == 3, "cursor cycle rejected after 3 pages")
+
+  // Legacy unpaged answer without more/next remains readable.
+  let legacy = comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    Ok(if op == "outflowUsage" { ok_usage } else { "{\"chats\":[{\"thread\":7,\"title\":\"kept\"}]}" })
+  }, Some("away"), 1000L, 2000L, true)
+  debug_assert(match legacy { Ok(sr) => sr.chats.length() == 1; Err(_) => false }, "legacy unpaged readable")
+
+  // Usage row with null person, account, model is valid.
+  let nulls = comma_station_rows(fn(op : String, _args : base_codec::Json) -> Result[String, String] {
+    Ok(if op == "outflowUsage" { "{\"rows\":[{\"day\":\"2026-11-08\",\"session\":\"s\",\"person\":null,\"account\":null,\"runtime\":\"claude\",\"model\":null,\"calls\":1}]}" } else { "{\"chats\":[]}" })
+  }, Some("away"), 1000L, 2000L, true)
+  debug_assert(nulls.is_ok(), "null person/account/model accepted")
+}
+
+test "comma-router-once: idempotent key, closeCard silent close, reply-action delivery, and expectedCardSeq CAS" {
+  let root = scratch("comma-router-once")
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mesh dir")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"workspace\":\"home\",\"station\":\"st1\"}".to_bytes()), "cloud.json")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','A','ann@x','claude','cc','/w','a',1,1,NULL)", [])
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'ember','CHAT','1.0','A chat','ann@x',1,'a')", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1)", [])
+
+  // 1. Router write treats legacy ws=NULL session as home, retries interrupted delivery, and is idempotent once completed.
+  let r1 = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "send once", "cm:k1", "Router", false, None, "", 1000L) { Ok(v) => v; Err(e) => panic(e) }
+  // Before pending=0 (interrupted before delivery completes), retry keeps same seq and re-requests delivery.
+  let r1_interrupted = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "different text", "cm:k1", "Router", false, None, "", 1001L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r1.0 == r1_interrupted.0 && r1.1 && r1_interrupted.1, "interrupted retry keeps same seq and re-delivers")
+  match r1.2 {
+    Some(oid) => { let _ = db.run("UPDATE comma_router_once SET pending=0 WHERE id=?1", [sql_db::int64_to_json(oid)]) }
+    None => panic("expected complete_once_id")
+  }
+  let r1_done = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "different text", "cm:k1", "Router", false, None, "", 1002L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(r1.0 == r1_done.0 && !r1_done.1, "completed key returns same seq without re-delivering")
+  // Different workspace refused.
+  let wrong_ws = comma_router_say_in_db(db, root, "other-ws", 1L, "cm", "st1/cm", "nope", "cm:k_ws", "Router", false, None, "", 1002L)
+  debug_assert(wrong_ws.is_err(), "other workspace refused")
+
+  // 2. Options card with close-action & reply-action + expectedCardSeq CAS.
+  let card = "{\"type\":\"options\",\"assignee\":\"ann@x\",\"options\":[{\"label\":\"Proceed\",\"action\":\"reply\"},{\"label\":\"Skip deploy\",\"action\":\"close\"}]}"
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,10,'message','agent','a','Deploy?',?1,2000)", [base_codec::json_str(card)])
+  // Wrong expectedCardSeq fails with stale_card.
+  let stale = comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Proceed", "cm:cas-wrong", "Router", false, Some(99L), "", 2001L)
+  debug_assert(match stale { Err(e) => e.contains("stale_card"); Ok(_) => false }, "wrong seq fails stale_card")
+  // Mismatched label for closeCard fails stale_card.
+  let bad_close = comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Proceed", "cm:cas-close-bad", "Router", true, Some(10L), "", 2002L)
+  debug_assert(match bad_close { Err(e) => e.contains("stale_card"); Ok(_) => false }, "non-close label fails stale_card")
+  // Matching closeCard silently closes card 10 without waking agent.
+  let closed = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Skip deploy", "cm:cas-close-ok", "Router", true, Some(10L), "", 2003L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(closed.0 == 10L && !closed.1, "silent close returns card seq 10 and does not wake agent")
+  // Retrying same key returns 10 idempotently even after card closed.
+  let closed_retry = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Skip deploy", "cm:cas-close-ok", "Router", true, Some(10L), "", 2004L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(closed_retry.0 == 10L, "idempotent retry of closed card")
+  // New key targeting already-closed card 10 fails stale_card.
+  let after_close = comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Skip deploy", "cm:cas-close-after", "Router", true, Some(10L), "", 2005L)
+  debug_assert(match after_close { Err(e) => e.contains("stale_card"); Ok(_) => false }, "new request against closed card fails stale_card")
+
+  // 3. Reply-action option delivers normally and wakes agent.
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,card,at) VALUES(1,11,'message','agent','a','Deploy v2?',?1,3000)", [base_codec::json_str(card)])
+  let replied = match comma_router_say_in_db(db, root, "home", 1L, "cm", "st1/cm", "Proceed", "cm:reply-1", "Router", false, Some(11L), "  Alice@Example.COM ", 3001L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(replied.0 > 11L && replied.1, "reply-action appends message and wakes agent")
+
+  // 4. Helper checks (comma-task-read & P1-2 requester_email Unicode / 200 UTF-16 code unit bounds).
+  debug_assert(parse_chat_ref("7") == Some((7L, None)), "local chat ref")
+  debug_assert(parse_chat_ref("7@other") == Some((7L, Some("other"))), "peer chat ref")
+  debug_assert(parse_chat_ref("not-a-chat") is None, "invalid chat ref")
+  debug_assert(valid_router_email("  Alice@Example.COM ") == Some("alice@example.com"), "normalized email")
+  debug_assert(valid_router_email("\u{00A0}\u{00C9}@X\u{00A0}") == Some("\u{00E9}@x"), "Unicode trim + lowercase (É@X -> é@x)")
+  debug_assert(valid_router_email("a\u{00A0}b@x") is None, "internal NBSP rejected")
+  debug_assert(valid_router_email("bad:email@x") is None, "colon email rejected")
+  debug_assert(valid_router_email("a@b@c") is None, "multiple @ rejected")
+  let ok_200 = ad_repeat("a", 198) + "@x"
+  let bad_201 = ad_repeat("a", 199) + "@x"
+  debug_assert(valid_router_email(ok_200) == Some(ok_200), "200 UTF-16 code units accepted")
+  debug_assert(valid_router_email(bad_201) is None, "201 UTF-16 code units rejected")
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}
+
+test "comma-status-count: task.status pending counts only readable pending messages and letters, excluding edits/orphans/unjoined" {
+  let root = scratch("comma-status-count")
+  debug_assert(station_sys::mkdir_p(root + "/mesh"), "mesh dir")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/cloud.json", "{\"workspace\":\"home\",\"station\":\"st1\"}".to_bytes()), "cloud.json")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"connects\":[{\"id\":\"cm\",\"kind\":\"comma\",\"enabled\":true,\"comma\":{\"server\":\"https://a.example\",\"token\":\"tok\"}}]}".to_bytes()), "config.json")
+  let db = match sql_db::Db::create(root + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let key = "cm:TASK:100.000001"
+  let _ = db.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'cm','s','T','u','claude','cc','/w',?1,1,1,'home')", [base_codec::json_str(key)])
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(1,'comma:cm','TASK','100.000001',NULL,NULL,1,?1)", [base_codec::json_str(key)])
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'cm',1)", [base_codec::json_str(key)])
+  // 1 readable pending message (n=1), 1 edit (n=2), 1 already-delivered message (n=3), 1 orphan delivery (n=99999)
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','person','u','msg',1)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(1,2,'edit',1,'person','u','edited',2)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,3,'message','person','u','read',3)", [])
+  let _ = db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(1,1,?1,NULL),(1,2,?1,NULL),(1,3,?1,10),(1,99999,?1,NULL)", [base_codec::json_str(key)])
+  // 1 readable pending letter (n=1) + 1 orphan letter delivery (n=99999)
+  let _ = db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,letter,at) VALUES(1,1,'2.1','person','u','letter','{\"way\":\"in\"}',4)", [])
+  let _ = db.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(1,1,?1,NULL),(1,99999,?1,NULL)", [base_codec::json_str(key)])
+  // 1 unjoined thread message delivery
+  let _ = db.run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home) VALUES(2,'comma:cm','TASK','elsewhere',NULL,NULL,1,NULL)", [])
+  let _ = db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(2,1,'message','person','u','unjoined',5)", [])
+  let _ = db.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(2,1,?1,NULL)", [base_codec::json_str(key)])
+
+  debug_assert(comma_pending_count(db, key) == 2, "expected pending=2 (1 message + 1 letter)")
+
+  // Mark both delivered -> pending becomes 0.
+  let _ = db.run("UPDATE deliveries SET delivered_at = 20 WHERE thread = 1 AND n = 1 AND session = ?1", [base_codec::json_str(key)])
+  let _ = db.run("UPDATE letter_deliveries SET delivered_at = 20 WHERE thread = 1 AND n = 1 AND session = ?1", [base_codec::json_str(key)])
+  debug_assert(comma_pending_count(db, key) == 0, "expected pending=0 after delivery")
+
+  // Verify EXPLAIN QUERY PLAN uses both partial pending indexes without scanning entries/letters.
+  let plan_rows = match db.all("EXPLAIN QUERY PLAN " + COMMA_PENDING_COUNT_SQL, [base_codec::json_str(key)]) { Ok(rs) => rs; Err(e) => panic(e.message) }
+  let mut plan_text = ""
+  for r in plan_rows { plan_text = plan_text + " | " + text_column(r, "detail") }
+  debug_assert(plan_text.contains("deliveries_pending (session=?)"), "plan must use deliveries_pending: " + plan_text)
+  debug_assert(plan_text.contains("letter_deliveries_pending (session=?)"), "plan must use letter_deliveries_pending: " + plan_text)
+
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(root)
+}

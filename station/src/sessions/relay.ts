@@ -3,10 +3,11 @@
 // itself (who relayed it, from which chat, their note), or joins a Slack thread a person gave the link of, makes it one of the agent's conversations, says so in the chat
 // it came from, and tells the agent, who writes people there what they need to pick it up: its first post there is
 // added to the station's first message (`openings`, taken by chat_post). The chat it came from goes on as before.
-import { tr, stationLang } from "../ops/i18n.ts";
+import { stationLang } from "../ops/i18n.ts";
+import { code, type NoticeArg, render, restingAt } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import type { ThreadRow } from "../store/rows.ts";
-import { titleOf } from "../read/views.ts";
+import { titleArg } from "../read/views.ts";
 import { threadAddress } from "../agents/instructions.ts";
 import { type ChatSurface, type Member, type Place, type ThreadRef, markNotice } from "./chat.ts";
 import type { Connect } from "./config.ts";
@@ -109,6 +110,9 @@ export async function relayPlaces(hub: Hub, thread: ThreadRow): Promise<RelayCon
 }
 
 /// What a place is called in the station's words: #channel for Slack, the group's name for Feishu.
+/// `label` as a Markdown link to `link` (`station.relay.linked`): a label of the station's words said in each reader's.
+const linked = (label: NoticeArg, link: string) => code("station.relay.linked", { label, link });
+
 const placeName = (place: Place) => (place.kind === "channel" ? `#${place.name}` : place.name);
 
 /// Where a person relays a chat: a connect's place (a new conversation there), or a link to a message of a thread
@@ -197,37 +201,45 @@ export async function relay(hub: Hub, thread: ThreadRow, relayer: Relayer, targe
     if (members.length > 0) throw new Error("another chat's agent is in that thread: it cannot be relayed there");
   }
   const lang = stationLang();
-  const title = titleOf(thread, null, null);
+  // (its title, or the station's word for a chat with none as a code; in a link, its label without brackets)
+  const titled = titleArg(thread, null, null);
+  const title = typeof titled === "string" ? titled : render(titled, lang);
   const page = hub.link(session) ?? null;
-  const from = page !== null ? `[${title.replace(/[[\]]/g, "")}](${page})` : title;
+  const from = page !== null ? linked(typeof titled === "string" ? titled.replace(/[[\]]/g, "") : titled, page) : titled;
   // Those @-mentioned in it by name, as the platform mentions them (asked of it only then).
   const people = note.includes("@") ? ((await c.chat.peopleIn?.(channel).catch(() => null)) ?? []) : [];
   const said = mentioned(note.trim(), people, (id) => c.chat.mention?.(id) ?? `<@${id}>`);
   // There they are mentioned, as the account the platform has with their email (as a 抄送 does); else named.
   const user = (await c.chat.userOf?.(relayer.email).catch(() => null)) ?? null;
   const who = user !== null ? (c.chat.mention?.(user) ?? `<@${user}>`) : by;
-  const opening = tr(lang, "station.relay.opening", { who, chat: from }) + (said === "" ? "" : `\n\n${said}`);
+  // (the person's note after the station's words, quoted as they wrote it)
+  const openingCode = code("station.relay.opening", { who, chat: from });
+  const head = render(openingCode, lang);
+  const opening = head + (said === "" ? "" : `\n\n${said}`);
   // (a group space's conversation is a topic of its own, called as the chat is)
   const begun = existing !== null ? { thread: existing, ts: await c.chat.post(existing, opening, []) } : await c.chat.begin!(channel, opening, title);
   const there = hub.store.openThread(surface, begun.thread.channel, begun.thread.threadTs, null, by);
   hub.store.noteRelayed(c.id, channel);
   hub.store.joinThread(there.id, session, c.id);
   // Kept as the station's words there; the agent hears of it in its notice below, not as a message.
-  hub.store.insertMessage({ thread: there.id, ts: begun.ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text: opening, attachments: [] });
+  const notice = said === "" ? openingCode : restingAt(openingCode, head.length + 2);
+  hub.store.insertMessage({ thread: there.id, ts: begun.ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text: opening, attachments: [], notice });
   // The agent's first post there goes into it, so people see what it is about without opening the thread.
   const into = c.chat.edit !== undefined;
-  if (into) hub.openings.set(there.id, { session, ts: begun.ts });
+  if (into) hub.openings.set(there.id, { session, ts: begun.ts, text: opening, notice });
   const to = threadAddress(begun.thread.channel, begun.thread.threadTs);
   const link = c.chat.permalink?.(begun.thread) ?? null;
-  const name = existing !== null ? tr(lang, "station.relay.threadIn", { place: placeName(place) }) : placeName(place);
-  // Said in the chat it came from, for its people: where it went on.
-  const named = link !== null ? `[${name}](${link})` : name;
+  const name: NoticeArg = existing !== null ? code("station.relay.threadIn", { place: placeName(place) }) : placeName(place);
+  // Said in the chat it came from, for its people: where it went on (one linked a Markdown link, its label in each
+  // reader's words where they are the station's).
+  const placeArg = link !== null ? linked(name, link) : name;
   const here = hub.store.threadSessions(thread.id).find((m) => m.session === session);
   if (here !== undefined) {
-    const text = `↗ ${tr(lang, "station.relay.relayed", { who: by, place: named })}`;
+    const notice = code("station.relay.relayed", { who: by, place: placeArg });
+    const text = `↗ ${render(notice, lang)}`;
     try {
       const ts = await hub.chat(here.connect).post({ channel: thread.channel, threadTs: thread.threadTs }, markNotice(text), []);
-      hub.store.insertMessage({ thread: thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [] });
+      hub.store.insertMessage({ thread: thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, attachments: [], notice });
     } catch (error) {
       log.warn("hub", "a relay was not said in the chat it came from", { thread: thread.id, error: (error as Error).message });
     }
@@ -252,5 +264,5 @@ export async function relay(hub: Hub, thread: ThreadRow, relayer: Relayer, targe
       `${said === "" ? "" : `Their note: ${JSON.stringify(said)}. `}Keep answering the chat it came from too.`,
   );
   log.info("hub", "chat relayed", { thread: thread.id, session, connect: c.id, to });
-  return { thread: there.id, to, place: name, link };
+  return { thread: there.id, to, place: typeof name === "string" ? name : render(name, lang), link };
 }

@@ -35,8 +35,9 @@ import { ErrorReports, builtKey } from "./ops/telemetry.ts";
 import { answer, langOfBrowser } from "./ops/loopback.ts";
 import { ownPorts } from "./ops/own.ts";
 import { version } from "./ops/version.ts";
-import { AdminApi, AgentsSide, AdminHost, CheckpointsLive, ControlPlane, DeviceSources, Events, Grants, Helper, HelperFolders, Key, MeshNative, MeshSide, Own, Parts, Paths, Peers, Previous, ReaderConfig, Readers, ReadersAndStore, RigSide, ScreenRegistry, StationConfig, StationDrive, StationPacked, Up, restoreReaderConfig } from "./services.ts";
+import { AdminApi, AgentsSide, AdminHost, CheckpointsLive, ControlPlane, DeviceSources, Events, Grants, Helper, HelperFolders, Key, MeshNative, MeshSide, Own, Parts, Paths, Peers, Previous, Readers, ReadersAndStore, RigSide, ScreenRegistry, StationConfig, StationDrive, StationPacked, Up } from "./services.ts";
 import { VaultLive } from "./vault/module.ts";
+import { PasswordsLive } from "./passwords/module.ts";
 import { AdbLive } from "./adb/module.ts";
 import { TerminalsLive } from "./terminals/module.ts";
 import { BrowserLive } from "./browser/module.ts";
@@ -45,6 +46,7 @@ import { FeaturesLive } from "./features.ts";
 import { FeedbackLive } from "./feedback/module.ts";
 import { AgentHomeLive } from "./agenthome/module.ts";
 import { LoginsLive } from "./logins/module.ts";
+import { GitIdentityLive } from "./git-identity/module.ts";
 import { DriveTransfersLive } from "./drive/module.ts";
 import { UsageLive } from "./usage/module.ts";
 import { ElevationLive } from "./elevation/module.ts";
@@ -62,7 +64,20 @@ import { MovesLive } from "./move/live.ts";
 import { takeBackSoon } from "./replica/restore.ts";
 import { PROVIDERS, type Provider } from "./cloud/provider.ts";
 import { wall } from "./ops/fibers.ts";
-import { writeHealth } from "./ops/health.ts";
+import {
+  LOOP_LAG_RESOLUTION_MS,
+  PEER_PROBE_HEARTBEAT_MS,
+  PEER_PROBE_MIN_INTERVAL_MS,
+  PEER_PROBE_TIMEOUT_MS,
+  computeMeshReachable,
+  loopLagFromHistogram,
+  pickProbeTargets,
+  writeHealth,
+  type LoopLag,
+  type PeerProbe,
+  type ProbeCandidate,
+} from "./ops/health.ts";
+import { answerCpuProfileRequests, cpuProfileCommand, parseCpuProfileSeconds } from "./ops/cpu-profile.ts";
 import { answerHeapRequests, heapCommand } from "./ops/heap.ts";
 import { timeFiles, timeProcesses } from "./ops/file-waits.ts";
 import { longestWaits } from "./ops/waits.ts";
@@ -100,7 +115,7 @@ const command =
     ? "worktree"
     : args.find((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--") && args[i - 1] !== "--with-parent"));
 /// Flags that take a value: what follows them is no command's argument.
-const VALUED = ["--data", "--provider", "--lock", "--rig", "--workspace"];
+const VALUED = ["--data", "--provider", "--lock", "--rig", "--workspace", "--person"];
 /// How often the main thread's longest hold is looked at, and from how long a hold is said.
 const HELD_EVERY_MS = 10_000;
 const HELD_MS = 1_000;
@@ -112,7 +127,7 @@ try {
 } catch {}
 
 function usage(): never {
-  console.error("usage: stillfail-station run --app DIR [--port N] [--data DIR] | enroll <cloud> <token> [--provider stillfail|comma] [--lock HASH] [--rig HASH] [--join | --stay] | status | id | channel [stable|beta] | update [--beta|--stable] --app DIR | lock status | lock reset [--workspace ID] | heap");
+  console.error("usage: stillfail-station run --app DIR [--port N] [--data DIR] | enroll <cloud> <token> [--provider stillfail|comma] [--lock HASH] [--rig HASH] [--join | --stay] | status | id | channel [stable|beta] | update [--beta|--stable] --app DIR | lock status | lock reset [--workspace ID | --person ACCOUNT] | heap | cpu-profile [seconds]");
   process.exit(2);
 }
 
@@ -238,13 +253,13 @@ function run() {
   });
   hearLines((line) => stationLog.add(line));
   // A lost station's chats brought here to take back (replica/restore.ts): put in before the store opens.
-  const beforeStore = () => takeBackSoon(data, join(data, "stillfail.db"), wall.now(), undefined, { readers: restoreReaderConfig(settings.raw(), app, data) }).then(
+  const beforeStore = () => takeBackSoon(data, join(data, "stillfail.db"), wall.now()).then(
     (restored) => { if (restored !== null) log.info("copies", "a lost station's chats taken back", { station: restored.origin, from: restored.from }); },
     (e: Error) => log.error("copies", "a lost station's chats not taken back", { error: e.message }),
   );
   const paths = Layer.succeed(Paths)({ data, app, beforeStore, ...(control.restartFront ? { restartFront: control.restartFront } : {}) });
   // still.fail Helper, one for the screens and the drive, and one look at its grants.
-  const configLayer = StationPacked.layer.pipe(Layer.provideMerge(ReaderConfig.layer), Layer.provideMerge(StationConfig.layer));
+  const configLayer = StationPacked.layer.pipe(Layer.provideMerge(StationConfig.layer));
   const base = Layer.mergeAll(Key.layer, ReadersAndStore, MeshNative.layer, Up.layer, ScreenRegistry.layer.pipe(Layer.provideMerge(Grants.layer), Layer.provideMerge(Helper.layer))).pipe(Layer.provideMerge(configLayer), Layer.provideMerge(Previous.layer), Layer.provideMerge(paths));
   const parts = ControlPlane.layer.pipe(Layer.provideMerge(base));
   // A rig (a station that only runs tasks: cloud.json's `rig`, written by `enroll --rig`) is another program of the same release: of a station's
@@ -261,7 +276,7 @@ function run() {
   );
   const station = Layer.mergeAll(MeshLive, Loopback(control), StatusLive, AwakeLive, CheckpointsLive, BecameRig).pipe(
     // The station's parts in its own process (parts.ts), made before the mesh answers anyone: each says what it adds.
-    Layer.provideMerge(Layer.mergeAll(VaultLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
+    Layer.provideMerge(Layer.mergeAll(VaultLive, PasswordsLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, GitIdentityLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
     Layer.provideMerge(AdminApi.layer),
     Layer.provideMerge(AgentsLive(control)),
     Layer.provideMerge(RigSide.layer),
@@ -303,29 +318,127 @@ function run() {
     // How this process is (ops/health.ts), said now (before it is ready: a handover's new process says it before the
     // one before stops saying it), with each sample of its thread, and as the cloud is heard or not.
     const mesh = yield* MeshNative;
+    const peers = yield* Peers;
     let heldMs = 0;
+    let lastLoopLag: LoopLag | null = null;
+    let lastPeerProbe: PeerProbe | null = null;
+    let probeInFlight = false;
+    let lastProbeAt = 0;
+    let probeCursor = 0;
     let lastOpenFds: number | null = null;
     let online = plane.state.reached;
+    let lastFront = mesh.frontLink?.() ?? ("direct" as const);
+    let lastFrontAttached = peers.isAttached() && lastFront !== "reconnecting";
     let healthWritten: Promise<void> = Promise.resolve();
     const sayHealth = () => {
       if (!healthSaid) return;
+      const front = mesh.frontLink?.() ?? ("direct" as const);
+      const frontAttached = peers.isAttached() && front !== "reconnecting";
+      const relayConflict = mesh.relayConflict?.() === true;
+      const meshReachable = computeMeshReachable({ front, frontAttached, relayConflict, peerProbe: lastPeerProbe });
       const health = {
         pid: process.pid,
         updatedAt: wall.now(),
         heldMaxMs: Math.round(heldMs),
-        front: mesh.frontLink?.() ?? "direct" as const,
+        front,
         presenceOnline: plane.state.reached,
-        relayConflict: mesh.relayConflict?.() === true,
+        frontAttached,
+        meshReachable,
+        ...(lastLoopLag !== null ? { loopLag: lastLoopLag } : {}),
+        ...(lastPeerProbe !== null ? { peerProbe: lastPeerProbe } : {}),
+        relayConflict,
         rssBytes: process.memoryUsage.rss(),
         ...(lastOpenFds !== null ? { openFds: lastOpenFds } : {}),
       };
       healthWritten = healthWritten.then(() => writeHealth(data, health)).catch((e: Error) => log.warn("station", "health.json not written", { error: e.message }));
     };
+    const runPeerProbe = async (reason: "attach" | "front" | "online" | "heartbeat") => {
+      if (!healthSaid || probeInFlight || !peers.isAttached()) return;
+      const front = mesh.frontLink?.() ?? ("direct" as const);
+      if (front === "reconnecting") return;
+      const now = wall.now();
+      if (!(reason === "attach" && lastProbeAt === 0) && lastProbeAt > 0 && now - lastProbeAt < PEER_PROBE_MIN_INTERVAL_MS) return;
+      const liveIds = new Set(peers.rtts().map((r) => r.key));
+      const candidates: ProbeCandidate[] = [];
+      for (const m of plane.state.memberships()) {
+        if (!m.home) continue;
+        for (const p of m.peers ?? []) {
+          if (typeof p?.id === "string" && p.id.length > 0) {
+            candidates.push({
+              id: p.id,
+              workspace: m.workspace,
+              home: m.home,
+              ...(typeof p.online === "boolean" ? { online: p.online } : {}),
+              live: liveIds.has(p.id),
+            });
+          }
+        }
+      }
+      const { targets, total } = pickProbeTargets(
+        candidates,
+        stationKey,
+        probeCursor,
+        2,
+        (id, ws) => peers.cameHere(id, ws),
+      );
+      if (targets.length === 0) {
+        lastProbeAt = now;
+        return;
+      }
+      probeInFlight = true;
+      lastProbeAt = now;
+      probeCursor = (probeCursor + 1) % total;
+      try {
+        let lastErr = "";
+        let lastTarget = targets[0]!;
+        for (const target of targets) {
+          lastTarget = target;
+          const t0 = wall.now();
+          try {
+            await wall.within(
+              PEER_PROBE_TIMEOUT_MS,
+              peers.ask(target.id, { method: "describe", workspace: target.workspace }),
+              "peer describe timed out",
+            );
+            lastPeerProbe = {
+              ok: true,
+              checkedAt: wall.now(),
+              peer: target.id,
+              rttMs: Math.max(0, wall.now() - t0),
+            };
+            sayHealth();
+            return;
+          } catch (e) {
+            lastErr = (e as Error)?.message ?? String(e);
+          }
+        }
+        lastPeerProbe = {
+          ok: false,
+          checkedAt: wall.now(),
+          peer: lastTarget.id,
+          error: lastErr.slice(0, 160),
+        };
+        sayHealth();
+      } finally {
+        probeInFlight = false;
+      }
+    };
     sayHealth();
-    plane.state.listen(() => {
-      if (plane.state.reached === online) return;
-      online = plane.state.reached;
+    peers.whenAttached(() => {
+      lastFront = mesh.frontLink?.() ?? ("direct" as const);
+      lastFrontAttached = peers.isAttached() && lastFront !== "reconnecting";
       sayHealth();
+      void runPeerProbe("attach");
+    });
+    plane.state.listen(() => {
+      const becameOnline = plane.state.reached && !online;
+      if (plane.state.reached !== online) {
+        online = plane.state.reached;
+        sayHealth();
+      }
+      if (becameOnline && (lastPeerProbe === null || !lastPeerProbe.ok)) {
+        void runPeerProbe("online");
+      }
     });
     control.ready(version());
     log.info("station", asRig ? "rig up" : "station up", { version: version(), data });
@@ -338,6 +451,8 @@ function run() {
     const readers = yield* Readers;
     // `stillfail heap`: a snapshot of this thread's heap, asked for from the command line.
     answerHeapRequests(data);
+    // `stillfail cpu-profile [seconds]`: a V8 CPU profile of this thread, asked for from the command line.
+    timers.push(answerCpuProfileRequests(data));
     // The main thread held (a query of seconds, a long parse): said as it is let go, with how long (`heldMs`, the
     // longest one hold of the window). Every device's requests wait meanwhile. What may have held it is said two ways,
     // never to be added up against `heldMs`:
@@ -360,7 +475,7 @@ function run() {
     }, () => {});
     const files = timeFiles();
     const processes = timeProcesses();
-    const held = monitorEventLoopDelay({ resolution: 50 });
+    const held = monitorEventLoopDelay({ resolution: LOOP_LAG_RESOLUTION_MS });
     held.enable();
     const gc = { ms: 0, longest: 0 };
     new PerformanceObserver((list) => {
@@ -378,11 +493,23 @@ function run() {
     timers.push(wall.every(HELD_EVERY_MS, () => { // timer: a sample of this thread
       // Its loop runs: said to the launcher, which ends a process that says nothing for long (lifecycle.rs heartbeat).
       control.heartbeat();
-      const ms = held.max / 1e6;
-      heldMs = ms;
-      sayHealth();
-      forewarned();
       const now = wall.now();
+      const ms = held.max > 0 ? held.max / 1e6 : 0;
+      heldMs = ms;
+      lastLoopLag = loopLagFromHistogram(held, now - sampled);
+      const curFront = mesh.frontLink?.() ?? ("direct" as const);
+      const curFrontAttached = peers.isAttached() && curFront !== "reconnecting";
+      const frontChanged = curFront !== lastFront || curFrontAttached !== lastFrontAttached;
+      lastFront = curFront;
+      lastFrontAttached = curFrontAttached;
+      sayHealth();
+      if (frontChanged && curFrontAttached) {
+        void runPeerProbe("front");
+      } else if (curFrontAttached && (lastProbeAt === 0 || now - lastProbeAt >= PEER_PROBE_HEARTBEAT_MS)) {
+        // timer: low-frequency mesh peer describe heartbeat (5m)
+        void runPeerProbe("heartbeat");
+      }
+      forewarned();
       const used = process.cpuUsage(cpu);
       const own = process.threadCpuUsage(ownCpu);
       const nowUsage = process.resourceUsage();
@@ -439,8 +566,7 @@ function run() {
           ...(l.diskFree !== null && l.diskTotal !== null ? { diskFreeMb: mb(l.diskFree), diskTotalMb: mb(l.diskTotal) } : {}),
           walBytes: l.walBytes,
           ...(rss.pionRssBytes !== null ? { pionRssMb: mb(rss.pionRssBytes) } : {}),
-          ...(rss.mbRssBytes !== null ? { mbRssMb: mb(rss.mbRssBytes) } : {}),
-          pionProcs: rss.pionProcs, mbProcs: rss.mbProcs,
+          pionProcs: rss.pionProcs,
         });
       });
     }));
@@ -528,8 +654,12 @@ switch (command) {
   case "lock": {
     const [, what] = positionals(args, VALUED);
     const workspace = flag(args, "--workspace");
-    if ((what !== "status" && what !== "reset") || (workspace !== undefined && what !== "reset")) usage();
-    console.log(lockCommand(data, what, workspace));
+    const person = flag(args, "--person");
+    // (a flag named with no value is no request for the whole lock reset)
+    const none = (v: string | undefined) => !v || v.startsWith("--");
+    if ((args.includes("--person") && none(person)) || (args.includes("--workspace") && none(workspace))) usage();
+    if ((what !== "status" && what !== "reset") || ((workspace !== undefined || person !== undefined) && what !== "reset") || (workspace !== undefined && person !== undefined)) usage();
+    console.log(lockCommand(data, what, workspace, person));
     break;
   }
   case "status":
@@ -558,6 +688,13 @@ switch (command) {
   case "heap":
     process.exitCode = await heapCommand(data);
     break;
+  // A V8 CPU profile of the running station (ops/cpu-profile.ts).
+  case "cpu-profile": {
+    const seconds = parseCpuProfileSeconds(args, [...VALUED, "--app"]);
+    if (seconds === null) usage();
+    process.exitCode = await cpuProfileCommand(data, seconds, { json: args.includes("--json") });
+    break;
+  }
   // Lockless CoW git worktree helper (sessions/worktree-cow.ts).
   case "worktree": {
     const { worktreeCommand } = await import("./sessions/worktree-cow.ts");

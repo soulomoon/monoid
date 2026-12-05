@@ -1,0 +1,205 @@
+import "base_codec"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+// A chat that goes where what it needs is not usable yet arrives there stopped, waiting for it (station/src/move/
+// scheduler.ts `arriveStopped`, `noteStopped`, `arrived`; replica/handover.ts `stoppedFor`). The sender asks whether the
+// login the chat runs on is there (`move.accounts`); the station taking it keeps it stopped, held like a chat handed over
+// (no turn starts, what is said waits), in `<data>/move/stopped.log` (`KeptLog<Stopped>` JSONL, reading legacy
+// `<data>/move/stopped.json` when no log exists yet) till the station that has its need moves it there and says so
+// (`move.arrived`), and holds it again as it starts.
+
+let ARRIVED_LOCK : Mutex[Int] = Mutex::new(0)
+
+fn stopped_file(data : String) -> String { data + "/move/stopped.log" }
+
+fn stopped_before(data : String) -> String { data + "/move/stopped.json" }
+
+// The login chat `key` runs on where station `to` has none of it (`move.accounts`, asked by `ask`): its item and name
+// (scheduler.ts `waits`), None where it needs none there (none, this machine's own, one that does not serve `ws`, or
+// one `to` has already).
+pub fn chat_need_there(w : World, data : String, db : sql_db::Db, here : String, home : String, ws : String, key : String, ask : (base_codec::Json) -> Result[base_codec::Json,String]) -> Result[Option[(String,String)],String] {
+  let pid = match db.first("SELECT profile FROM sessions WHERE key=?1",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r,"profile") { Str(p) if p != "" => p; _ => return Ok(None) }
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(e.message)
+  }
+  let cfg = read_json(w,data + "/config.json")?
+  let p = match profile_in(match jget(cfg,"profiles") { Arr(a) => a; _ => [] },pid) { Some(p) => p; None => return Ok(None) }
+  let a = match account_of(p,here) { Some(a) => a; None => return Ok(None) }
+  if !share_allowed_in(p,ws,home) { return Ok(None) }
+  let item = account_item_of(p,pid,here)
+  let answer = ask(base_codec::json_obj([("method",base_codec::json_str("move.accounts")),("accounts",base_codec::json_obj([(item,a)])),("machines",base_codec::json_obj([]))]))?
+  match jget(jget(answer,"here"),item) {
+    Str(_) => Ok(None)
+    _ => Ok(Some((item,if jstr(a,"name") != "" { jstr(a,"name") } else { pid })))
+  }
+}
+
+fn load_stopped(data : String) -> station_replica::KeptLog {
+  match station_sys::read_file_strict(stopped_file(data)) {
+    Ok(b) => return station_replica::KeptLog::from_jsonl(b.to_string())
+    Err(_) => ()
+  }
+  let log = station_replica::KeptLog::new()
+  match station_sys::read_file_strict(stopped_before(data)) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(Arr(items)) => {
+        for s in items {
+          let item = jget(s,"item")
+          let m = jstr(item,"module")
+          let id = jstr(item,"id")
+          if m != "" && id != "" { let _ = log.set(m + " " + id,base_codec::json_stringify(s)) }
+        }
+      }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  log
+}
+
+fn save_stopped(data : String, log : station_replica::KeptLog) -> Result[Unit,String] {
+  if !station_sys::mkdir_p(data + "/move") { return Err("cannot make " + data + "/move") }
+  if station_sys::write_file_atomic(stopped_file(data),log.compact_jsonl().to_bytes()) { Ok(()) } else { Err("cannot write " + stopped_file(data)) }
+}
+
+fn parse_stopped_chat(raw : String) -> Option[(String,base_codec::Json)] {
+  match base_codec::json_parse(raw) {
+    Ok(Obj(fs)) => {
+      let s = base_codec::json_obj(fs)
+      let item = jget(s,"item")
+      let id = jstr(item,"id")
+      if jstr(item,"module") == "chats" && id != "" { Some((id,s)) } else { None }
+    }
+    _ => None
+  }
+}
+
+// The chats kept stopped here, each with its Stopped record (`{item, waitsFor, ws}`).
+pub fn arrived_stopped(data : String) -> Array[(String,base_codec::Json)] {
+  let _ = ARRIVED_LOCK.lock()
+  let log = load_stopped(data)
+  let out : Array[(String,base_codec::Json)] = []
+  for k in log.keys() {
+    match log.get(k) {
+      Some(v) => match parse_stopped_chat(v) { Some(pair) => out.push(pair); None => () }
+      None => ()
+    }
+  }
+  ARRIVED_LOCK.unlock()
+  out
+}
+
+// Chats `keys` in workspace `ws` arrived stopped, waiting for `waits` (`{module, id, label, at}`).
+pub fn note_arrived_stopped(data : String, keys : Array[String], ws : String, waits : base_codec::Json) -> Result[Unit,String] {
+  let _ = ARRIVED_LOCK.lock()
+  let log = load_stopped(data)
+  for k in keys {
+    let entry = base_codec::json_obj([
+      ("item",base_codec::json_obj([("module",base_codec::json_str("chats")),("id",base_codec::json_str(k))])),
+      ("waitsFor",waits),
+      ("ws",base_codec::json_str(ws)),
+    ])
+    let _ = log.set("chats " + k,base_codec::json_stringify(entry))
+  }
+  let res = save_stopped(data,log)
+  ARRIVED_LOCK.unlock()
+  res
+}
+
+// What arrived here in workspace `ws` (scheduler.ts `arrived`): the chats of `ws` waiting for item `module`/`id`, no longer kept stopped.
+pub fn take_arrived(data : String, ws : String, module : String, id : String) -> Result[Array[String],String] {
+  let _ = ARRIVED_LOCK.lock()
+  let log = load_stopped(data)
+  let going : Array[String] = []
+  let drop_keys : Array[String] = []
+  for k in log.keys() {
+    match log.get(k) {
+      Some(v) => match parse_stopped_chat(v) {
+        Some((chat_id,s)) => {
+          let wf = jget(s,"waitsFor")
+          if jstr(s,"ws") == ws && jstr(wf,"module") == module && jstr(wf,"id") == id {
+            going.push(chat_id)
+            drop_keys.push(k)
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  for k in drop_keys { let _ = log.remove(k) }
+  let res = if going.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
+  ARRIVED_LOCK.unlock()
+  res
+}
+
+// A chat gone from here again (handed on, or back): no longer kept stopped here.
+pub fn forget_arrived(data : String, keys : Array[String]) -> Unit {
+  let _ = ARRIVED_LOCK.lock()
+  let log = load_stopped(data)
+  let mut changed = false
+  for k in keys {
+    let entry_key = "chats " + k
+    if log.has(entry_key) {
+      let _ = log.remove(entry_key)
+      changed = true
+    }
+  }
+  if changed { let _ = save_stopped(data,log) }
+  ARRIVED_LOCK.unlock()
+}
+
+// Reconciles stopped.log against locally available accounts (scheduler.ts `settleStopped`): recovers from lost
+// `move.arrived` notifications at startup and on reconnect/reconcile. Returns chat keys now ready to resume.
+pub fn take_arrived_ready(data : String, home : String) -> Result[Array[String],String] {
+  let _ = ARRIVED_LOCK.lock()
+  let profiles = match station_sys::read_file_strict(data + "/config.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(cfg) => match jget(cfg,"profiles") { Arr(a) => a; _ => [] }
+      Err(_) => []
+    }
+    Err(_) => []
+  }
+  let log = load_stopped(data)
+  let going : Array[String] = []
+  let drop_keys : Array[String] = []
+  for k in log.keys() {
+    match log.get(k) {
+      Some(v) => match parse_stopped_chat(v) {
+        Some((chat_id,s)) => {
+          let wf = jget(s,"waitsFor")
+          let ws = jstr(s,"ws")
+          if jstr(wf,"module") == "accounts" {
+            let id = jstr(wf,"id")
+            let acct = if id.starts_with("share:") { Some(base_codec::json_obj([("share",base_codec::json_str(id.slice(6,id.length())))])) }
+            else if id.starts_with("key:") { Some(base_codec::json_obj([("key",base_codec::json_str(id.slice(4,id.length())))])) }
+            else if id.starts_with("own:") { Some(base_codec::json_obj([("own",base_codec::json_str(id.slice(4,id.length())))])) }
+            else { None }
+            match acct {
+              Some(a) => match account_here(profiles,a) {
+                Some(pid) => match profile_in(profiles,pid) {
+                  Some(p) if share_allowed_in(p,ws,home) => {
+                    going.push(chat_id)
+                    drop_keys.push(k)
+                  }
+                  _ => ()
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  for k in drop_keys { let _ = log.remove(k) }
+  let res = if going.length() > 0 { match save_stopped(data,log) { Ok(_) => Ok(going); Err(e) => Err(e) } } else { Ok(going) }
+  ARRIVED_LOCK.unlock()
+  res
+}

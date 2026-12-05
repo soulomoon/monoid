@@ -25,8 +25,8 @@ test("the station in a release starts", { skip: !process.env.STATION_BUNDLE }, (
   } finally { rmSync(data, { recursive: true, force: true }); }
 });
 
-/// The release's MoonBit program, beside its main.js.
-const program = () => join(process.env.STATION_BUNDLE!, platform.exe("stillfail-reader"));
+/// The release's reader (`stillfail-pion`), beside its main.js.
+const program = () => join(process.env.STATION_BUNDLE!, platform.exe("stillfail-pion"));
 
 test("the bundled Pion reader runs and reports its modes", { skip: !process.env.STATION_BUNDLE }, () => {
   const pionProgram = join(process.env.STATION_BUNDLE!, platform.exe("stillfail-pion"));

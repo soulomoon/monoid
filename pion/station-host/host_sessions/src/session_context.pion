@@ -1,0 +1,157 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_drivers"
+
+// A session's context cleared by a person (hub.ts `clear`, the actor's `clear_now`), and what its next conversation is
+// told (actor.ts `openAgent` `wasCleared`, afresh.ts `toldCleared`, `toldLongChat`, instructions.ts `cleared`,
+// `afresh`, `longChat`).
+
+let RECENT_THREADS : Int = 20
+let LONG_CHAT : Int64 = 20L
+let OLDER_THREADS : String = "and older ones (chat_list finds them)"
+
+// The addresses of a session's threads its agent is told to read back (afresh.ts `threadsToldOf`): its recent ones
+// (store.ts `recentThreadRows`: all of them where it has few, else its own chat and those it joined last), and where it
+// takes part in more, where it finds those. Each with its id.
+fn threads_told_of(db : sql_db::Db, key : String) -> Result[(Array[(Int64,String)],Bool),sql_db::SqlError] {
+  let k = base_codec::json_str(key)
+  let lim = base_codec::json_int(RECENT_THREADS + 1)
+  let joined = db.all("SELECT t.id, t.channel, t.thread_ts FROM thread_sessions ts CROSS JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 ORDER BY ts.rowid DESC LIMIT ?2",[k,lim])?
+  let rows = if joined.length() <= RECENT_THREADS {
+    db.all("SELECT t.id, t.channel, t.thread_ts FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 ORDER BY ts.joined_at DESC, ts.rowid DESC LIMIT ?2",[k,base_codec::json_int(RECENT_THREADS)])?
+  } else {
+    let out : Array[Map[String,base_codec::Json]] = []
+    match db.first("SELECT t.id, t.channel, t.thread_ts FROM threads t CROSS JOIN thread_sessions ts WHERE t.home = COALESCE((SELECT NULLIF(conv, '') FROM sessions WHERE key = ?1), ?1) AND ts.thread = t.id AND ts.session = ?1 ORDER BY ts.joined_at DESC, ts.rowid DESC LIMIT 1",[k])? {
+      Some(home) => out.push(home)
+      None => ()
+    }
+    for r in joined { out.push(r) }
+    out
+  }
+  let seen : Map[Int64,Bool] = Map::new()
+  let told : Array[(Int64,String)] = []
+  for r in rows {
+    if told.length() == RECENT_THREADS { break }
+    let id = int_column(r,"id")
+    if seen.contains(id) { continue }
+    seen.set(id,true)
+    told.push((id,text_column(r,"channel") + "/" + text_column(r,"thread_ts")))
+  }
+  Ok((told,joined.length() > RECENT_THREADS))
+}
+
+fn told_addresses(told : (Array[(Int64,String)],Bool)) -> Array[String] {
+  let (threads,more) = told
+  let out : Array[String] = []
+  for t in threads { out.push(t.1) }
+  if more { out.push(OLDER_THREADS) }
+  out
+}
+
+// What a session whose context was cleared is told as its new conversation starts (instructions.ts `cleared`, or
+// `afresh` where it was cleared to go on afresh), its long chats' note before it (`longChat`); None for one not cleared:
+// one with no conversation of its runtime now that ran in one before (actor.ts `wasCleared`).
+fn cleared_note(db : sql_db::Db, owner : TurnOwner, key : String) -> Option[String] {
+  let k = base_codec::json_str(key)
+  let cleared = match db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND COALESCE(s.runtime_session_id,'')='' AND EXISTS (SELECT 1 FROM runtime_sessions r WHERE r.session_key=s.key)",[k]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+  if !cleared { let _ = owner.read_back.remove(key); return None }
+  let none : Array[(Int64,String)] = []
+  let told = match threads_told_of(db,key) { Ok(t) => t; Err(_) => (none,false) }
+  let threads = told_addresses(told)
+  let list = threads.join(", ")
+  // (kept until the turn it is told to starts: `start_runner` lets it go, a start that failed tells it again)
+  let read_back = owner.read_back.get(key).unwrap_or(false)
+  let note = if read_back {
+    "This is a new conversation: your earlier one in this session is no longer used. Before you act on what comes below, read back from it what you need: session_history with chat " + key + " (the latest entries first; older ones with before)" + (if threads.length() == 0 { "" } else { ", and chat_history for " + list }) + "."
+  } else {
+    "People cleared your context: this is a new conversation in the same chat, and your earlier one in this session is no longer loaded. Read the chat back before you act on what comes below" + (if threads.length() == 0 { "" } else { ": chat_history for " + list }) + ". Your earlier work (session_history with chat " + key + ") is not to be read back by default: only when you need something from it."
+  }
+  // (a long chat's people's words read back too: afresh.ts `toldLongChat`)
+  let mut count = 0L
+  for t in told.0 {
+    match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread = ?1 AND kind = 'message' AND letter IS NULL",[sql_db::int64_to_json(t.0)]) {
+      Ok(Some(r)) => count = count + int_column(r,"c")
+      _ => ()
+    }
+  }
+  if count <= LONG_CHAT { return Some(note) }
+  let long = "This chat is long (" + count.to_string() + " messages), and most of it is no longer in front of you. Before you go on, read back what people said in it" + (if threads.length() == 0 { "" } else { " (chat_history for " + list + ", older pages with before)" }) + ": their requests, decisions and corrections from the start. Check that what you are doing still follows them, so that you do not drift from what they asked."
+  Some(note + "\n\n" + long)
+}
+
+// A prompt line (runner.pion `user_line`) with `note` before what it says (actor.ts `promptFor`).
+fn noted_prompt(prompt : String, note : String) -> String {
+  let j = match base_codec::json_parse(prompt.trim()) { Ok(j) => j; Err(_) => return prompt }
+  match prop(prop(j,"message"),"content") {
+    Arr(items) if items.length() > 0 => user_line(note + "\n\n" + field(items[0],"text"))
+    _ => prompt
+  }
+}
+
+// The person's clear (hub.ts `clear`, `readBack`: to go on afresh): refused while it runs or holds nothing; else its
+// wait let go, its process ended, its runtime conversation kept as one it ran in (`ranIn`) and none now, said in its
+// chat. Its next turn starts a new conversation told so (`cleared_note`).
+fn clear_session(w : World, db : sql_db::Db, owner : TurnOwner, key : String, body : String, lang : String) -> Result[Unit,(Int,String)] {
+  let words = host_upkeep::config_lang(w,owner.data).in_lang(lang)
+  let k = base_codec::json_str(key)
+  let row = match db.first("SELECT runtime_session_id FROM sessions WHERE key=?1",[k]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err((404,"unknown session " + key))
+    Err(e) => return Err((500,e.message))
+  }
+  if owner.active.contains(key) || owner.rooms.held(key) { return Err((409,words.tr("station.context.busy",[]))) }
+  let left = text_column(row,"runtime_session_id")
+  if left == "" { return Err((409,words.tr("station.context.empty",[]))) }
+  let read_back = match base_codec::json_parse(if body == "" { "{}" } else { body }) { Ok(j) => prop(j,"readBack") is Bool(true); Err(_) => false }
+  cancel_waiting(owner,key)
+  let _ = stop_wait_in_db(db,key)
+  let _ = owner.nudging.remove(key)
+  match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+  let now = sql_db::int64_to_json(clock_now_ms(w))
+  let done = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    let _ = t.run("INSERT INTO runtime_sessions (session_key, id, profile, at, runtime) VALUES (?1, ?2, NULL, ?3, (SELECT runtime FROM sessions WHERE key = ?1)) ON CONFLICT (session_key, id) DO UPDATE SET profile = COALESCE(excluded.profile, profile)",[k,base_codec::json_str(left),now])?
+    let _ = t.run("UPDATE sessions SET compactions = CASE WHEN runtime_session_id IS NULL THEN compactions ELSE NULL END, runtime_session_id = NULL WHERE key = ?1",[k])?
+    Ok(())
+  })
+  match done { Err(e) => return Err((500,e.message)); Ok(_) => () }
+  if read_back { owner.read_back.set(key,true) } else { let _ = owner.read_back.remove(key) }
+  match post_session_notice(w,db,owner.data,key,if read_back { "station.notice.afresh" } else { "station.notice.cleared" }) {
+    Err(e) => Err((500,e.message))
+    Ok(_) => Ok(())
+  }
+}
+
+// The session's runtime started ahead of a message (hub.ts `warm`, the actor's `warm`): a process this host keeps warm
+// between turns (`is_warm_kind`) opened now on its runner and left waiting for its first turn, its settings and
+// sign-in as a turn's would be. Nothing where one runs or is warm already, the session is archived, held or busy, or
+// its runtime's process is a turn's own.
+fn warm_now(w : World, s : Scope, db : sql_db::Db, owner : TurnOwner, key : String) -> Result[Unit,String] {
+  // (none kept warm here: one started would only be ended again, `trim_warm_runners`)
+  if owner.warm_count <= 0 { return Ok(()) }
+  if owner.active.contains(key) || owner.warm.contains(key) || owner.rooms.held(key) { return Ok(()) }
+  let row = match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND running=0",[base_codec::json_str(key)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Ok(())
+    Err(e) => return Err(e.message)
+  }
+  let kind = match station_drivers::runtime_kind_from_str(text_column(row,"runtime")) { Some(k) => k; None => return Ok(()) }
+  if !is_warm_kind(kind) { return Ok(()) }
+  let bin = match runner_binary(w,owner.assets) { Some(b) if b != "" => b; _ => return Ok(()) }
+  let lent = owner.borrow.take(w,owner,text_column(row,"profile"),text_column(row,"runtime"),text_column(row,"ws"))?
+  let (spec,home,instructions) = plan(w,db,owner.data,owner.assets,owner.port,owner.site_instructions,row,lent)?
+  let inbox : host_runtime::Mailbox[String] = host_runtime::Mailbox::new(4)?
+  let input = RunnerInput::{compact:false,data:owner.data,profile_home:home,mcp_url:"http://127.0.0.1:"+owner.port.to_string()+"/mcp",credential:text_column(row,"token"),model:asked_model(w,owner.data,row),effort:text_column(row,"effort"),instructions:instructions,resume:text_column(row,"runtime_session_id"),sessions:owner.box,inbox:inbox,events:owner.events,key:key,turn:"",stop:host_runtime::CancelToken::new()}
+  match warm_start(w,s,owner,row,bin,spec,WarmTurn::{input:input,prompt:"",warm_only:true}) {
+    Err(e) => { inbox.release(w); Err(e) }
+    Ok(_) => {
+      match owner.warm.get(key) { Some(r) => r.idle_at = clock_monotonic_us() / 1000L; None => () }
+      Ok(())
+    }
+  }
+}

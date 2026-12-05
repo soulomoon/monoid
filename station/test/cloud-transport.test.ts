@@ -77,11 +77,39 @@ test("cancel and owner shutdown destroy pending candidates and reject new dials"
   assert(r.attempts.every((a) => a.socket.destroyed)); assert.equal(r.waits.size, 0);
   await assert.rejects(owner.fetch(`${CLOUD_ORIGIN}/x`), /closed/);
 });
-test("origin and provider scope exclude Comma and third parties", async () => {
-  const owner = new CloudTransport(() => entry);
-  assert(owner.eligible(`${CLOUD_ORIGIN}/x`)); assert(!owner.eligible(`${CLOUD_ORIGIN}/x`, "comma"));
-  assert(!owner.eligible("https://other.test/x")); assert(!owner.eligible("https://app.still.fail:444/x"));
-  assert.equal(cloudEntry({}), null); assert.throws(() => cloudEntry({ cloudEntry: { ...entry, origin: "https://other.test" } })); await owner.close();
+test("origin and provider scope exclude Comma and third parties while keeping monoid eligible", async () => {
+  const r = rig();
+  const owner = new CloudTransport(() => entry, undefined, r.io);
+  try {
+    assert(owner.eligible(`${CLOUD_ORIGIN}/x`));
+    assert(owner.eligible("https://app.monoid.build/x"));
+    assert(owner.eligible("wss://app.monoid.build/v1/stations/connect"));
+    assert(!owner.eligible(`${CLOUD_ORIGIN}/x`, "comma"));
+    assert(!owner.eligible("https://app.monoid.build/x", "comma"));
+    assert(!owner.eligible("https://other.test/x"));
+    assert(!owner.eligible("https://app.still.fail:444/x"));
+    assert.equal(cloudEntry({}), null);
+    assert.deepEqual(cloudEntry({ cloudEntry: { ...entry, origin: "https://app.monoid.build" } }), { ...entry, origin: "https://app.monoid.build" });
+    assert.throws(() => cloudEntry({ cloudEntry: { ...entry, origin: "https://other.test" } }));
+
+    // A station configured with a legacy still.fail cloudEntry that switches to app.monoid.build
+    // must keep using the regional entry with SNI and Host set to app.monoid.build.
+    const res = owner.fetch("https://app.monoid.build/v1/stations/notify");
+    const direct = await r.dial();
+    assert.equal(r.attempts[0]!.servername, "app.monoid.build");
+    direct.emit("error", new Error("direct blocked"));
+    const edged = await r.dial(1);
+    assert.equal(r.attempts[1]!.host, entry.host);
+    assert.equal(r.attempts[1]!.port, entry.port);
+    assert.equal(r.attempts[1]!.servername, "app.monoid.build");
+    const written = once(edged, "request");
+    edged.written = (bytes) => { if (bytes.includes("\r\n\r\n")) edged.emit("request"); };
+    edged.emit("secureConnect");
+    await written;
+    assert.match(edged.writes, /host: app\.monoid\.build/i);
+    edged.push("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert.equal(await (await res).text(), "ok");
+  } finally { await owner.close(); }
 });
 // Undici and ws speak their real HTTP protocols on a scripted Duplex; no sockets or native addons.
 test("HTTP pool survives request A abort and serves B with canonical Host", async () => {

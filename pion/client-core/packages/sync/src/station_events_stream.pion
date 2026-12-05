@@ -1,0 +1,1490 @@
+// `StationEvents` marks, SSE batches, lock events and the `/events` stream loop with reconnect backoff.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "shell"
+import "store"
+import "wire"
+
+fn push_unique_str(xs : Array[String], seen : Map[String, Bool], v : String) -> Unit {
+  if v.length() > 0 && seen.get(v).is_none() {
+    seen.set(v, true)
+    xs.push(v)
+  }
+}
+
+/// Apply a real `GET /chats?marks=1&own=1` payload atomically into SQLite `shared_mark`
+/// (and patch matching `chat`/`thread` rows in the same `sql::Burst` transaction),
+/// then invoke `on_marks_applied` so `ClientCore::viewer_marks` stays synchronized and
+/// only affected `(station, id)` / `thread` entries refresh.
+pub fn StationEvents::apply_marks_to_db(
+  self : StationEvents,
+  answer : base_codec::Json,
+  is_whole : Bool,
+  scoped_sessions : Array[String] = [],
+  scoped_threads : Array[Int] = [],
+  journal : Map[String, SharedMarkChange] = Map::new(),
+  shared_fence : String = "",
+) -> sql::SqlResult[Array[String]] {
+  if !valid_station_marks(answer) {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "malformed_chat_marks" })
+  }
+  let payload = retell_station_marks(answer, journal)
+  let staged = if is_whole { self.staged_shared } else { None }
+  let ready = match staged {
+    Some(snapshot) if snapshot.fence == shared_fence => Some(snapshot)
+    _ => None
+  }
+  let staged_delta = if is_whole { self.woke.staged_delta_changed } else { None }
+  let ready_delta = match staged_delta {
+    Some(rows) if self.woke.staged_delta_fence == shared_fence => Some(rows)
+    _ => None
+  }
+  let incoming_selves : Array[String] = []
+  for value in shared_items(payload, "selves") {
+    match value {
+      base_codec::Json::Str(s) => incoming_selves.push(s)
+      _ => ()
+    }
+  }
+  let selves = incoming_selves
+  let hidden_known = shared_field(payload, "hidden") is base_codec::Json::Arr(_)
+  let muted_known = shared_field(payload, "muted") is base_codec::Json::Arr(_)
+  let affected : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let staged_delta_reading = self.woke.staged_delta_reading
+  let staged_ids : Array[String] = []
+  let staged_first = [false]
+  if is_whole { self.rows_told_clear() }
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[(SharedViewer, Bool)] {
+    let old_hidden : Array[Int] = []
+    let old_muted : Array[Int] = []
+    if is_whole {
+      match b.all("SELECT kind, k FROM shared_mark WHERE station = ? AND kind IN ('hidden', 'muted')", params=[base_codec::json_str(self.station)]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(rows) => {
+          for i in 0..<rows.length() {
+            let kind = sql::col_text(rows[i], 0)
+            match base_codec::parse_int64_str(sql::col_text(rows[i], 1)) {
+              Some(th_i64) => {
+                if kind == "hidden" {
+                  old_hidden.push(th_i64.to_int())
+                } else if kind == "muted" {
+                  old_muted.push(th_i64.to_int())
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+      match b.run("DELETE FROM shared_mark WHERE station = ?", params=[base_codec::json_str(self.station)]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    } else {
+      for si in 0..<scoped_sessions.length() {
+        let sess = scoped_sessions[si]
+        if sess.length() > 0 {
+          match b.run(
+            "DELETE FROM shared_mark WHERE station = ? AND kind = 'pin' AND k = ?",
+            params=[base_codec::json_str(self.station), base_codec::json_str(sess)],
+          ) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => ()
+          }
+          push_unique_str(affected, seen, sess)
+        }
+      }
+      for ti in 0..<scoped_threads.length() {
+        let tid = scoped_threads[ti]
+        let tk = tid.to_string()
+        match b.run(
+          "DELETE FROM shared_mark WHERE station = ? AND kind IN ('read', 'kept', 'hidden', 'muted') AND k = ?",
+          params=[base_codec::json_str(self.station), base_codec::json_str(tk)],
+        ) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match b.run(
+          "DELETE FROM shared_mark WHERE station = ? AND kind = 'dismissed' AND k >= ? AND k < ?",
+          params=[base_codec::json_str(self.station), base_codec::json_str(tk + ":"), base_codec::json_str(tk + ";")],
+        ) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match patch_chats_for_thread_bool_in_burst(b, self.station, tid, "hidden", false) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(ids) => {
+            for ci in 0..<ids.length() {
+              push_unique_str(affected, seen, ids[ci])
+            }
+          }
+        }
+        match patch_chats_for_thread_bool_in_burst(b, self.station, tid, "muted", false) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(ids) => {
+            for ci in 0..<ids.length() {
+              push_unique_str(affected, seen, ids[ci])
+            }
+          }
+        }
+        push_unique_str(affected, seen, "thread:" + tk)
+      }
+    }
+    match base_codec::json_get(payload, "reads") {
+      Some(base_codec::Json::Obj(fs)) => {
+        for i in 0..<fs.length() {
+          let (th_s, val_j) = fs[i]
+          match val_j {
+            base_codec::Json::Num(n, _) => {
+              let rn = n.to_int()
+              match upsert_shared_mark_in_burst(b, self.station, "read", th_s, Some(rn.to_string())) {
+                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                sql::SqlResult::Ok(_) => ()
+              }
+              match base_codec::parse_int64_str(th_s) {
+                Some(th_i64) => {
+                  match set_read_in_burst(b, self.station, th_i64.to_int(), rn) {
+                    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                    sql::SqlResult::Ok(_) => ()
+                  }
+                  push_unique_str(affected, seen, "thread:" + th_i64.to_string())
+                }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    match base_codec::json_get(payload, "pins") {
+      Some(base_codec::Json::Obj(fs)) => {
+        for i in 0..<fs.length() {
+          let (sess, val_j) = fs[i]
+          let at_opt : Option[Int64] = match val_j {
+            base_codec::Json::Num(n, repr) =>
+            if repr.length() > 0 && !repr.contains(".") {
+              match base_codec::parse_int64_str(repr) {
+                Some(v) => Some(v)
+                None => Some(n.to_int64())
+              }
+            } else {
+              Some(n.to_int64())
+            }
+            _ => None
+          }
+          match at_opt {
+            Some(at_v) => {
+              match upsert_shared_mark_in_burst(b, self.station, "pin", sess, Some(at_v.to_string())) {
+                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                sql::SqlResult::Ok(_) => ()
+              }
+              push_unique_str(affected, seen, sess)
+            }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let new_hidden : Map[Int, Bool] = Map::new()
+    let new_muted : Map[Int, Bool] = Map::new()
+    let bool_lists : Array[(String, String)] = [
+      ("kept", "kept"),
+      ("hidden", "hidden"),
+      ("muted", "muted"),
+    ]
+    for bi in 0..<bool_lists.length() {
+      let (field, kind) = bool_lists[bi]
+      match base_codec::json_get(payload, field) {
+        Some(base_codec::Json::Arr(xs)) => {
+          for i in 0..<xs.length() {
+            match xs[i] {
+              base_codec::Json::Num(n, _) => {
+                let th = n.to_int()
+                match upsert_shared_mark_in_burst(b, self.station, kind, th.to_string(), Some("1")) {
+                  sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                  sql::SqlResult::Ok(_) => ()
+                }
+                if kind == "hidden" {
+                  new_hidden.set(th, true)
+                } else if kind == "muted" {
+                  new_muted.set(th, true)
+                }
+                if kind == "hidden" || kind == "muted" {
+                  match patch_chats_for_thread_bool_in_burst(b, self.station, th, kind, true) {
+                    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                    sql::SqlResult::Ok(ids) => {
+                      for ci in 0..<ids.length() {
+                        push_unique_str(affected, seen, ids[ci])
+                      }
+                    }
+                  }
+                }
+                push_unique_str(affected, seen, "thread:" + th.to_string())
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    if is_whole {
+      for i in 0..<old_hidden.length() {
+        let th = old_hidden[i]
+        if hidden_known && new_hidden.get(th).is_none() {
+          match patch_chats_for_thread_bool_in_burst(b, self.station, th, "hidden", false) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(ids) => {
+              for ci in 0..<ids.length() {
+                push_unique_str(affected, seen, ids[ci])
+              }
+            }
+          }
+          push_unique_str(affected, seen, "thread:" + th.to_string())
+        }
+      }
+      for i in 0..<old_muted.length() {
+        let th = old_muted[i]
+        if muted_known && new_muted.get(th).is_none() {
+          match patch_chats_for_thread_bool_in_burst(b, self.station, th, "muted", false) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(ids) => {
+              for ci in 0..<ids.length() {
+                push_unique_str(affected, seen, ids[ci])
+              }
+            }
+          }
+          push_unique_str(affected, seen, "thread:" + th.to_string())
+        }
+      }
+    }
+    match base_codec::json_get(payload, "dismissed") {
+      Some(base_codec::Json::Arr(xs)) => {
+        for i in 0..<xs.length() {
+          match xs[i] {
+            base_codec::Json::Str(dk) => {
+              if dk.length() > 0 {
+                match upsert_shared_mark_in_burst(b, self.station, "dismissed", dk, Some("1")) {
+                  sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                  sql::SqlResult::Ok(_) => ()
+                }
+                push_unique_str(affected, seen, "dismissed:" + dk)
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    let (was_hidden_known, was_muted_known) = self.shared_visibility_in_burst(b)
+    let viewer = SharedViewer::{
+      me: self.viewer_email, selves,
+      hidden_known: hidden_known || (!is_whole && was_hidden_known),
+      muted_known: muted_known || (!is_whole && was_muted_known),
+    }
+    let changed = match self.shared_identity_changed(b, viewer) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(value) => value
+    }
+    match ready {
+      Some(snapshot) => {
+        let rows = self.retold_shared_rows(snapshot.rows)
+        match self.apply_retold_shared_removals(b, staged_ids) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match self.drop_unlisted_shared_in_burst(b, rows, staged_ids) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        match self.write_chat_listing_in_burst(b, rows, staged_ids, staged_first, viewer=Some(viewer)) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+      None => {
+        // Reproject marks only under the identity that made the on-disk rows. A new identity or discarded stale staged
+        // snapshot/delta needs the raw list (and must NOT confirm `chats:<station>`).
+        if changed || staged.is_some() || (staged_delta.is_some() && ready_delta.is_none()) {
+          return sql::SqlResult::Ok((viewer, true))
+        }
+        match ready_delta {
+          Some(delta_rows) => {
+            match self.apply_shared_delta_in_burst(b, delta_rows, self.woke.staged_delta_gone, viewer, staged_ids) {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+          }
+          None => {
+            if is_whole && !self.shared_list_read {
+              match self.apply_retold_shared_rows(b, viewer, staged_ids) {
+                sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                sql::SqlResult::Ok(_) => ()
+              }
+            }
+          }
+        }
+        match self.reproject_shared_marks_in_burst(b, is_whole, scoped_sessions, scoped_threads, selves, viewer.hidden_known, viewer.muted_known, affected, seen) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+    }
+    match self.put_shared_meta(b, viewer) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok((viewer, false))
+    }
+  })
+  match res {
+    sql::SqlResult::Err(e) => {
+      self.burst_rolled_back()
+      if is_whole { self.rows_told_clear() }
+      sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok((viewer, refetch)) => {
+      self.burst_committed()
+      self.shared_viewer = Some(viewer)
+      self.shared_refetch = refetch
+      if is_whole {
+        self.marks_pending = false
+        self.staged_shared = None
+        self.clear_staged_delta()
+      }
+      for id in staged_ids { push_unique_str(affected, seen, id) }
+      let cb = self.on_marks_applied
+      cb(payload, is_whole, affected, scoped_sessions, scoped_threads)
+      if affected.length() > 0 {
+        self.outbox.tell(CoreEvent::ChatsChanged(self.station, affected))
+        match self.woke.on_chats_changed {
+          Some(cb) => cb(self.station, affected)
+          None => ()
+        }
+      }
+      if is_whole && !refetch && !self.shared_list_read {
+        self.shared_events.clear()
+        self.take_rows_told(staged_first[0])
+      }
+      match ready {
+        Some(snapshot) => self.heard_list_read("chats", snapshot.reading, true)
+        None => if ready_delta.is_some() && !refetch {
+          self.heard_list_read("chats", staged_delta_reading, true)
+        }
+      }
+      sql::SqlResult::Ok(affected)
+    }
+  }
+}
+
+/// Apply a batch of parsed real Station SSE events in a SINGLE `sql::Burst` transaction,
+/// matching `client/core-ts/src/station/sync.ts:1848-2164`.
+/// Advances `self.last_event_id` ONLY after the SQLite transaction commits successfully.
+pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire::Event], already_coalesced : Bool = false) -> sql::SqlResult[Int] {
+  if events.length() == 0 {
+    return sql::SqlResult::Ok(0)
+  }
+  let changed_chats : Array[String] = []
+  let retold_marks : Array[SharedMarkChange] = []
+  let deferred_rows : Array[(String, Option[base_codec::Json])] = []
+  let pending_events : Array[CoreEvent] = []
+  let missed_flag : Array[Bool] = [false]
+  let marks_dirty : Array[(String, base_codec::Json)] = []
+  let newly_dirty : Array[Int] = []
+  let lock_payloads : Array[base_codec::Json] = []
+  let staged_job_ops : Array[StagedJobOp] = []
+  let workload_flag : Array[Bool] = [false]
+  let memory_events : Array[(String, base_codec::Json, Bool)] = []
+  let removed_peek_sessions : Array[String] = []
+  let removed_peek_threads : Array[Int] = []
+  let changed_peek_sessions : Array[String] = []
+  let changed_peek_threads : Array[Int] = []
+  let mut pending_last_event_id : Option[String] = None
+  let hold_shared = self.marks_pending || self.shared_refetch || (self.shared_viewer.is_none() && self.is_running())
+  // (where the device is, as it was before this burst: put back where its writes are rolled back)
+  let cursor_was = self.cursor.copy()
+  // (rows told before a station's are listed are where it starts from, as none is told then: `chats.ts` `putChat`)
+  let unlisted : Array[Bool] = [false]
+  self.rows_told_clear()
+  // Advance the SSE cursor for every received event first, and validate JSON + workspace scope
+  // BEFORE coalescing so corrupt or other-workspace frames can never overwrite valid events.
+  let valid_events : Array[wire::Event] = []
+  for i in 0..<events.length() {
+    let ev = events[i]
+    match ev.id {
+      Some(eid) => {
+        if eid.length() > 0 {
+          pending_last_event_id = Some(eid)
+          self.cursor.heard(eid)
+        }
+      }
+      None => ()
+    }
+    if ev.name == "workload" {
+      valid_events.push(ev)
+      continue
+    }
+    if ev.data.length() == 0 {
+      continue
+    }
+    let payload = match base_codec::json_parse(ev.data) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(_) => continue
+    }
+    match j_opt_str(payload, "workspace") {
+      Some(ws) => {
+        if ws.length() > 0 && ws != self.workspace {
+          continue
+        }
+      }
+      None => ()
+    }
+    valid_events.push(ev)
+  }
+  let told = if already_coalesced {
+    let direct : Array[Option[wire::Event]] = []
+    for i in 0..<valid_events.length() {
+      direct.push(Some(valid_events[i]))
+    }
+    direct
+  } else {
+    coalesce_sse_burst(valid_events)
+  }
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let mut applied = 0
+    for i in 0..<told.length() {
+      let ev = match told[i] {
+        Some(e) => e
+        None => continue
+      }
+      let ev_name = ev.name
+      let ev_data = ev.data
+      if ev_name == "workload" {
+        workload_flag[0] = true
+        applied += 1
+        continue
+      }
+      if ev_data.length() == 0 {
+        continue
+      }
+      let payload = match base_codec::json_parse(ev_data) {
+        base_codec::JsonParseResult::Ok(j) => j
+        base_codec::JsonParseResult::Err(_) => continue
+      }
+      if is_memory_event(ev_name) {
+        let again = match (ev.id, self.woke.told_head) {
+          (Some(eid), Some(head)) => store::cursor_up_to(eid, head)
+          _ => false
+        }
+        memory_events.push((ev_name, payload, again))
+        continue
+      }
+      if hold_shared || self.shared_list_read {
+        if (ev_name == "chat-shared" && is_shared_chat_row(payload)) || ev_name == "chat-shared-removed" {
+          match j_opt_str(payload, "id") {
+            Some(id) => deferred_rows.push((id, if ev_name == "chat-shared" { Some(payload) } else { None }))
+            None => ()
+          }
+          if hold_shared { continue }
+        }
+      }
+      match station_mark_change(ev_name, payload) {
+        Some(mark) => {
+          match write_station_mark(b, self.station, mark) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(current) => if self.marks_reads.length() > 0 { retold_marks.push(current) }
+          }
+        }
+        None => ()
+      }
+      match self.apply_one_sse_event(b, ev_name, payload, changed_chats, pending_events, missed_flag, marks_dirty, newly_dirty, lock_payloads, staged_job_ops) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(n) => {
+          applied += n
+          if n > 0 {
+            if ev_name == "session-removed" {
+              match j_opt_str(payload, "key") {
+                Some(k) => if k.length() > 0 { removed_peek_sessions.push(k) }
+                None => ()
+              }
+            } else if ev_name == "thread-removed" {
+              match j_opt_u64(payload, "id") {
+                Some(th) => removed_peek_threads.push(th.to_int())
+                None => ()
+              }
+            } else if ev_name == "chat-shared" || ev_name == "chat-shared-removed" || ev_name == "chat-changed" || ev_name == "chat-mark" || ev_name == "said" || ev_name == "made" || ev_name == "session" || ev_name == "thread" {
+              match j_opt_str(payload, "id") {
+                Some(s) => if s.length() > 0 { changed_peek_sessions.push(s) }
+                None => ()
+              }
+              match j_opt_str(payload, "session") {
+                Some(s) => if s.length() > 0 { changed_peek_sessions.push(s) }
+                None => ()
+              }
+              match j_opt_str(payload, "key") {
+                Some(s) => if s.length() > 0 { changed_peek_sessions.push(s) }
+                None => ()
+              }
+              match j_opt_u64(payload, "thread") {
+                Some(th) => changed_peek_threads.push(th.to_int())
+                None => ()
+              }
+              if ev_name == "thread" || ev_name == "chat-changed" || ev_name == "said" || ev_name == "made" {
+                match j_opt_u64(payload, "id") {
+                  Some(th) => changed_peek_threads.push(th.to_int())
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // Written down in the same write as what the events changed (`link.ts` `toKeep`): a core after this one takes up
+    // from it. Not where the station said it missed some (read afresh now, `snapshot`'s `reading`).
+    // Keep the old cursor while it would pass a shared row still waiting for marks in memory.
+    let shared_not_saved = hold_shared && (deferred_rows.length() > 0 || self.shared_events.length() > 0)
+    if !missed_flag[0] && !shared_not_saved {
+      match self.cursor.to_keep() {
+        Some(id) => match store::heard_put_in_burst(b, self.workspace, self.heard_address(), id) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+        None => ()
+      }
+    }
+    if self.rows_told.length() > 0 {
+      match chats_listed_in_burst(b, self.station) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(l) => unlisted[0] = !l
+      }
+    }
+    sql::SqlResult::Ok(applied)
+  })
+  match res {
+    sql::SqlResult::Err(e) => {
+      self.burst_rolled_back()
+      self.cursor.put_back(cursor_was)
+      self.rows_told_clear()
+      sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok(applied) => {
+      self.burst_committed()
+      for item in deferred_rows { self.shared_events.set(item.0, item.1) }
+      if retold_marks.length() > 0 {
+        for ticket in self.marks_reads.keys() {
+          match self.marks_reads.get(ticket) {
+            Some(journal) => remember_station_marks(journal, retold_marks)
+            None => ()
+          }
+        }
+      }
+      match pending_last_event_id {
+        Some(eid) => self.last_event_id = Some(eid)
+        None => ()
+      }
+      for i in 0..<staged_job_ops.length() {
+        self.apply_committed_job_op(staged_job_ops[i])
+      }
+      if changed_chats.length() > 0 {
+        self.outbox.tell(CoreEvent::ChatsChanged(self.station, changed_chats))
+      }
+      self.take_rows_told(unlisted[0])
+      if changed_chats.length() > 0 {
+        match self.woke.on_chats_changed {
+          Some(cb) => cb(self.station, changed_chats)
+          None => ()
+        }
+      }
+      let mut overview_written = false
+      let mut origin_changed = false
+      for i in 0..<pending_events.length() {
+        match pending_events[i] {
+          CoreEvent::EntryAdded(_, th, entry, _) => (self.on_entry_written)(th, entry.n)
+          CoreEvent::OverviewChanged(_, cols) => {
+            overview_written = true
+            for col in cols { if col == "origin" { origin_changed = true } }
+          }
+          _ => ()
+        }
+        self.outbox.tell(pending_events[i])
+      }
+      if overview_written {
+        let cb = self.on_overview_written
+        cb(self.station, origin_changed)
+      }
+      for i in 0..<lock_payloads.length() {
+        let _ = self.notify_lock_payload_result(lock_payloads[i])
+      }
+      for i in 0..<marks_dirty.length() {
+        self.marks_dirty_count += 1
+        let cb = self.on_marks_dirty
+        cb(marks_dirty[i].0, marks_dirty[i].1)
+      }
+      for i in 0..<newly_dirty.length() {
+        let cb = self.on_thread_dirty
+        cb(newly_dirty[i])
+      }
+      if missed_flag[0] {
+        self.resync_needed += 1
+        let cb = self.on_missed
+        cb()
+      }
+      if workload_flag[0] {
+        let cb = self.on_workload_changed
+        cb()
+      }
+      for i in 0..<memory_events.length() {
+        let cb = self.on_memory_event
+        self.woke.again_now = memory_events[i].2
+        cb(memory_events[i].0, memory_events[i].1)
+        self.woke.again_now = false
+      }
+      self.read_overview_unread()
+      if removed_peek_sessions.length() > 0 || removed_peek_threads.length() > 0 {
+        let cb = self.on_chat_peek_invalidate
+        cb(removed_peek_sessions, removed_peek_threads, true)
+      }
+      if changed_peek_sessions.length() > 0 || changed_peek_threads.length() > 0 {
+        let cb = self.on_chat_peek_invalidate
+        cb(changed_peek_sessions, changed_peek_threads, false)
+      }
+      sql::SqlResult::Ok(applied)
+    }
+  }
+}
+
+/// The stream opened again after a wait behind the workspace in view: not where it was stopped, reset or opened anew
+/// meanwhile (`epoch`, the stream it waited for).
+fn StationEvents::stream_loop_after_wait_k(self : StationEvents, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit, epoch : Int64) -> Unit {
+  if self.stream_epoch != epoch {
+    // (another stream is this station's now: it says the link, never this one)
+    k(effect::Exit::Interrupted)
+    return
+  }
+  if self.stopped || effect::is_interrupted() {
+    self.set_state(ConnectionState::Disconnected("stopped"))
+    k(effect::Exit::Interrupted)
+    return
+  }
+  self.stream_loop_k(rt, k)
+}
+
+/// Runs directly inside `self.stream_fiber` (NEVER spawns an orphan reconnect fiber!).
+/// Double-checks `self.stopped || effect::is_interrupted()` before and after backoff sleep.
+fn StationEvents::schedule_reconnect_k(self : StationEvents, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  if self.stopped || effect::is_interrupted() {
+    self.set_state(ConnectionState::Disconnected("stopped"))
+    k(effect::Exit::Interrupted)
+    return
+  }
+  // (a stream that took over and did not open is opened as any other: what it may have missed is read)
+  self.clear_handover()
+  // (a wake takes it out of its wait: `station_events_wake.pion`)
+  let delay = reconnect_backoff_ms(self.attempts)
+  self.attempts += 1
+  self.set_state(ConnectionState::Reconnecting(delay))
+  self.wait_or_wake_k(delay, fn(sex : effect::Exit[Bool]) -> Unit {
+    if self.stopped || effect::is_interrupted() {
+      self.set_state(ConnectionState::Disconnected("stopped"))
+      k(effect::Exit::Interrupted)
+      return
+    }
+    match sex {
+      effect::Exit::Interrupted => {
+        self.set_state(ConnectionState::Disconnected("stopped"))
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Succeeded(woken) => {
+        // (taken out of its wait by a wake: tried again now, `#retrying`)
+        if woken {
+          self.link.woken()
+          // (woken with the others: of a workspace not in view, behind those of the one in view, `link.ts`)
+          self.behind_in_view_k(rt, k)
+          return
+        }
+        self.stream_loop_k(rt, k)
+      }
+      _ => self.stream_loop_k(rt, k)
+    }
+  })
+}
+
+/// Whether an SSE `event: lock` payload carries either inline lock entries (`entries: [...]`)
+/// or a real station change notification (`{ workspace, head }` per `station/src/mesh/lock-events.ts:27`).
+/// Empty `{}` and `{"entries":[]}` payloads are silently ignored without triggering `LockRejected`.
+fn is_actionable_lock_payload(payload : base_codec::Json) -> Bool {
+  match base_codec::json_get(payload, "entries") {
+    Some(base_codec::Json::Arr(xs)) => {
+      if xs.length() > 0 {
+        return true
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_get(payload, "head").is_some()
+}
+
+fn StationEvents::dispatch_lock_sse_event(self : StationEvents, ev : wire::Event) -> Unit {
+  if ev.data.length() == 0 {
+    return
+  }
+  let payload = match base_codec::json_parse(ev.data) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return
+  }
+  match j_opt_str(payload, "workspace") {
+    Some(ws) => {
+      if ws.length() > 0 && ws != self.workspace {
+        return
+      }
+    }
+    None => ()
+  }
+  if !is_actionable_lock_payload(payload) {
+    return
+  }
+  let _ = self.notify_lock_payload_result(payload)
+}
+
+/// Process a parsed SSE chunk segmented at `event: lock` boundaries under `stream_cap`:
+/// - `event: lock` control frames are ALWAYS dispatched immediately (never blocked by `authGen`),
+///   including both inline `entries` and real station `{workspace, head}` notifications.
+/// - Non-`lock` data segments before and after any `event: lock` are validated against
+///   `stream_cap.is_valid(tracker)` right before commit: if `stream_cap` is stale (including
+///   when an earlier `event: lock` in the SAME chunk bumped `authGen`), subsequent data events
+///   are dropped with 0 SQLite writes and without advancing `last_event_id`, returning `Ok(false)`
+///   so the stream immediately reconnects with a fresh `WorkspaceCapability`.
+fn StationEvents::process_sse_chunk_with_cap(
+  self : StationEvents,
+  evs : Array[wire::Event],
+  stream_cap : Option[WorkspaceCapability],
+  expected_link_uid : Int = 0,
+  already_coalesced : Bool = false,
+) -> Result[Bool, String] {
+  let is_stale = fn() -> Bool {
+    if !self.is_admitted_for_current_auth() {
+      return true
+    }
+    if expected_link_uid != 0 && self.current_serving_link_uid() != expected_link_uid {
+      return true
+    }
+    match (self.auth, stream_cap) {
+      (Some(tracker), Some(cap)) => !cap.is_valid(tracker)
+      _ => false
+    }
+  }
+  let has_meaningful_data = fn(seg : Array[wire::Event]) -> Bool {
+    for i in 0..<seg.length() {
+      if seg[i].data.length() > 0 || seg[i].id.is_some() {
+        return true
+      }
+    }
+    false
+  }
+  let segment : Array[wire::Event] = []
+  let mut need_reconnect = false
+  let flush_segment = fn() -> Result[Unit, String] {
+    if segment.length() == 0 {
+      return Ok(())
+    }
+    if need_reconnect || is_stale() {
+      if has_meaningful_data(segment) {
+        need_reconnect = true
+      }
+      segment.clear()
+      return Ok(())
+    }
+    match self.apply_sse_batch(segment, already_coalesced=already_coalesced) {
+      sql::SqlResult::Ok(_) => {
+        segment.clear()
+        Ok(())
+      }
+      sql::SqlResult::Err(e) => {
+        segment.clear()
+        Err(e.to_string())
+      }
+    }
+  }
+  for i in 0..<evs.length() {
+    let ev = evs[i]
+    if ev.name == "lock" {
+      match flush_segment() {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      self.dispatch_lock_sse_event(ev)
+    } else if need_reconnect {
+      if ev.data.length() > 0 || ev.id.is_some() {
+        need_reconnect = true
+      }
+    } else {
+      segment.push(ev)
+    }
+  }
+  match flush_segment() {
+    Ok(_) => Ok(!need_reconnect)
+    Err(e) => Err(e)
+  }
+}
+
+fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  // (what a stream before said it tells again is that stream's alone: one whose heads never come tells nothing again)
+  self.woke.told_head = None
+  if self.stopped || effect::is_interrupted() {
+    self.set_state(ConnectionState::Disconnected("stopped"))
+    k(effect::Exit::Interrupted)
+    return
+  }
+  // Pause SSE cleanly with zero reconnect timers while awaiting post-downgrade admission!
+  if !self.is_admitted_for_current_auth() {
+    self.paused_for_admission = true
+    self.clear_handover()
+    self.stream_fiber = None
+    self.link.held_for_lock(None)
+    self.set_state(ConnectionState::Disconnected("awaiting_admission"))
+    let on_need = self.on_admission_needed
+    on_need(self.station)
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  self.paused_for_admission = false
+  if self.reopening {
+    self.reopening = false
+  } else if !self.handing_over {
+    self.set_state(ConnectionState::Connecting)
+  }
+  let headers : Array[(String, String)] = [("accept", "text/event-stream")]
+  let sent_since = self.last_event_id.is_some()
+  let path = events_path(self.wants_host, self.wants_open, self.last_event_id, logins=self.wants_logins, logs=self.wants_logs)
+  let my_epoch = self.stream_epoch
+  let stream_account_epoch = self.current_account_epoch()
+  let stream_link_uid_box : Array[Int] = [self.current_serving_link_uid()]
+  let stream_cap : Option[WorkspaceCapability] = match self.auth {
+    Some(tracker) => Some(tracker.capture_workspace(self.workspace))
+    None => None
+  }
+  let parser = wire::Sse::new()
+  let mut marked_connected = false
+  // (whether it opened, read where it ended: `link.ts` `opened`)
+  let opened_box : Array[Bool] = [false]
+  let stream_resumed : Array[Bool] = [false]
+  let aborted : Array[Bool] = [false]
+  let done_sig : effect::Deferred[Bool] = effect::Deferred::new()
+  // (how it ended and what it failed with, for whether the next opens at once: `station_events_wake.pion`)
+  let start_wake_gen = self.woke.gen
+  let ended : Array[Int] = [ENDED_PLAIN]
+  let ended_err : Array[Option[effect::EffectError]] = [None]
+  let began = rt.now()
+  let began_wall = self.wall(rt)
+  let stream_fn = self.transport.stream_k
+  let ev_stream = self.event_stream
+  let hub_watched : Array[Bool] = [false]
+  let local_health : Array[Option[effect::Fiber[Unit]]] = [None]
+  let pending_evs : Array[wire::Event] = []
+  let pending_head : Array[Int] = [0]
+  let burst_draining : Array[Bool] = [false]
+  let burst_fiber : Array[Option[effect::Fiber[Unit]]] = [None]
+  let burst_told : Array[Int] = [0]
+  let eof_pending : Array[Option[Bool]] = [None]
+  let stop_local_health = fn() -> Unit {
+    match local_health[0] {
+      Some(f) => {
+        local_health[0] = None
+        f.interrupt()
+      }
+      None => ()
+    }
+    if self.stream_epoch == my_epoch {
+      self.woke.health_watch = None
+    }
+  }
+  let stop_local_burst = fn() -> Unit {
+    pending_evs.clear()
+    pending_head[0] = 0
+    burst_draining[0] = false
+    eof_pending[0] = None
+    match burst_fiber[0] {
+      Some(f) => {
+        burst_fiber[0] = None
+        f.interrupt()
+      }
+      None => ()
+    }
+  }
+  let span_closed : Array[Bool] = [false]
+  let emit_open_span = fn(status_code : Int, interrupted : Bool) -> Unit {
+    if span_closed[0] {
+      return
+    }
+    span_closed[0] = true
+    match self.woke.on_stream_span {
+      Some(cb) => cb(StreamSpanRecord::{
+        name: "GET " + admin_api_path(path),
+        status_code,
+        interrupted,
+        stream: true,
+      })
+      None => ()
+    }
+  }
+  let child = rt.fork_quiet_named("sse-stream:" + self.station, fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let on_headers = fn(resp_headers : Array[(String, String)]) -> Unit {
+      if aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
+        return
+      }
+      // 2xx response headers mean the stream open succeeded (`requests.ts:473`): end open span immediately!
+      opened_box[0] = true
+      emit_open_span(1, false)
+      match header_said(resp_headers, BUILD_HEADER) {
+        Some(b) => self.note_station_build(b)
+        None => ()
+      }
+      stream_resumed[0] = sent_since && header_said(resp_headers, "stillfail-resumed") == Some("1")
+      self.woke.told_head = if stream_resumed[0] { header_said(resp_headers, "stillfail-head") } else { None }
+    }
+    let on_chunk = fn(chunk : Bytes) -> Unit {
+      if aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
+        return
+      }
+      if !self.is_admitted_for_current_auth() {
+        // Pause without firing `on_connected` or scheduling reconnect timers!
+        self.paused_for_admission = true
+        self.clear_handover()
+        aborted[0] = true
+        self.cancel_active_stream()
+        let _ = done_sig.succeed(false)
+        return
+      }
+      self.heard_at = rt.now()
+      self.heard_wall_at = self.wall(rt)
+      let cur_uid = self.current_serving_link_uid()
+      if stream_link_uid_box[0] == 0 && cur_uid != 0 {
+        stream_link_uid_box[0] = cur_uid
+      }
+      if !hub_watched[0] && stream_link_uid_box[0] != 0 && cur_uid != stream_link_uid_box[0] {
+        ended[0] = ENDED_REPLACED
+        aborted[0] = true
+        self.cancel_active_stream()
+        let _ = done_sig.succeed(true)
+        return
+      }
+      if !marked_connected {
+        marked_connected = true
+        opened_box[0] = true
+        emit_open_span(1, false)
+        self.attempts = 0
+        self.stream_numbered()
+        if self.handing_over {
+          // (taken over from a stream open and heard: the records are current, its link stays as it was)
+          self.handing_over = false
+          self.last_stream_resumed = false
+        } else {
+          self.last_stream_resumed = stream_resumed[0]
+          self.link.opened()
+          self.set_state(ConnectionState::Connected)
+          let on_conn = self.on_connected
+          on_conn()
+        }
+        // Start mesh healthChange watcher only when NOT via Hub (`link.ts:1043-1058`, `#10279`).
+        stop_local_health()
+        if !hub_watched[0] {
+          match self.woke.mesh_health_k {
+            Some(hk) => {
+              let hf = rt.fork_quiet_named("sse-health:" + self.station, fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                self.run_health_watch_k(hk, my_epoch, true, wk)
+              })
+              local_health[0] = Some(hf)
+              if self.stream_epoch == my_epoch {
+                self.woke.health_watch = Some(hf)
+              }
+            }
+            None => ()
+          }
+        }
+      } else if self.link.state == "reconnecting" {
+        // Live SSE data arrived after mesh `healthChange(false)` marked the link reconnecting (`link.ts:1124-1129`):
+        // restore Connected immediately without re-running initial snapshot / `on_connected`.
+        self.link.opened()
+        self.set_state(ConnectionState::Connected)
+      }
+      match parser.feed(chunk) {
+        wire::FeedResult::Ok(raw_evs) => {
+          let evs = self.prepare_sse_chunk(raw_evs)
+          let expected_uid = if hub_watched[0] { 0 } else { stream_link_uid_box[0] }
+          let abort_stream = fn() -> Unit {
+            aborted[0] = true
+            self.cancel_active_stream()
+            if !self.is_admitted_for_current_auth() {
+              self.paused_for_admission = true
+              self.clear_handover()
+              let _ = done_sig.succeed(false)
+            } else {
+              let _ = done_sig.succeed(true)
+            }
+          }
+          let limit = if self.woke.burst_slice_limit > 0 { self.woke.burst_slice_limit } else { DEFAULT_EVENTS_BURST_SLICE }
+          if !burst_draining[0] && evs.length() <= limit && self.woke.is_page_waiting.is_none() {
+            match self.process_sse_chunk_with_cap(evs, stream_cap, expected_link_uid=expected_uid, already_coalesced=true) {
+              Ok(true) => ()
+              Ok(false) | Err(_) => abort_stream()
+            }
+          } else {
+            for i in 0..<evs.length() {
+              pending_evs.push(evs[i])
+            }
+            if pending_evs.length() > self.woke.burst_max_queue_len {
+              self.woke.burst_max_queue_len = pending_evs.length()
+            }
+            if !burst_draining[0] {
+              burst_draining[0] = true
+              burst_told[0] = 0
+              let on_drained = fn() -> Unit {
+                match eof_pending[0] {
+                  Some(reconnect) => {
+                    eof_pending[0] = None
+                    let _ = done_sig.succeed(reconnect)
+                  }
+                  None => ()
+                }
+              }
+              burst_fiber[0] = Some(
+                rt.fork_quiet_named("sse-burst:" + self.station, fn(bk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                  self.drain_sse_burst_k(
+                    pending_evs, pending_head, stream_cap, hub_watched, stream_link_uid_box,
+                    my_epoch, stream_account_epoch, aborted, burst_draining, burst_told, abort_stream, on_drained, bk,
+                  )
+                }),
+              )
+            }
+          }
+        }
+        wire::FeedResult::Err(_) => ()
+      }
+    }
+    let on_done = fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Interrupted => {
+          if !opened_box[0] {
+            emit_open_span(2, true)
+          }
+          let reconnect = aborted[0] && !self.paused_for_admission && self.is_admitted_for_current_auth()
+          let _ = done_sig.succeed(reconnect)
+          ck(effect::Exit::Interrupted)
+        }
+        effect::Exit::Succeeded(_) | effect::Exit::Failed(_) => {
+          match ex {
+            effect::Exit::Failed(e) => {
+              if !opened_box[0] {
+                emit_open_span(2, false)
+              }
+              ended_err[0] = Some(e)
+            }
+            _ => if !opened_box[0] { emit_open_span(1, false) }
+          }
+          let reconnect = !self.paused_for_admission && self.is_admitted_for_current_auth()
+          if burst_draining[0] && pending_head[0] < pending_evs.length() && !aborted[0] && !self.stopped && self.stream_epoch == my_epoch && self.current_account_epoch() == stream_account_epoch {
+            // Transport ended (EOF or I/O read error) while complete received events are still draining:
+            // finish draining queued events in order before signalling `done_sig` to reconnect!
+            eof_pending[0] = Some(reconnect)
+          } else {
+            let _ = done_sig.succeed(reconnect)
+          }
+          ck(effect::Exit::Succeeded(()))
+        }
+      }
+    }
+    match ev_stream {
+      Some(es) => match es.open_live_k {
+        Some(open) => open(path, headers, on_headers, on_chunk, fn() -> Unit {
+          if !aborted[0] && self.stream_epoch == my_epoch {
+            hub_watched[0] = true
+            self.stop_idle_watch()
+            stop_local_health()
+          }
+        }, on_done)
+        None => (es.open_k)(path, headers, on_headers, on_chunk, on_done)
+      }
+      None => stream_fn(path, headers, on_chunk, on_done)
+    }
+  })
+  if aborted[0] || self.stopped {
+    child.interrupt()
+  } else {
+    self.active_stream_fiber = Some(child)
+    // (silent `STREAM_IDLE_MS`, it is let go and opened again: `idle`)
+    self.stop_idle_watch()
+    if !hub_watched[0] {
+      self.woke.idle = Some(
+        rt.fork_quiet_named("sse-idle:" + self.station, fn(ik : (effect::Exit[Unit]) -> Unit) -> Unit {
+          self.idle_wait_k(rt, began, began_wall, fn(iex : effect::Exit[Bool]) -> Unit {
+            match iex {
+              effect::Exit::Succeeded(frozen) =>
+              if !aborted[0] && !self.stopped && self.stream_epoch == my_epoch {
+                // (its own end: let go of before the stream it watched, never interrupted from inside)
+                self.woke.idle = None
+                ended[0] = if frozen { ENDED_IDLE_FROZEN } else { ENDED_IDLE }
+                aborted[0] = true
+                self.cancel_active_stream()
+                let _ = done_sig.succeed(true)
+              }
+              _ => ()
+            }
+            match iex {
+              effect::Exit::Interrupted => ik(effect::Exit::Interrupted)
+              _ => ik(effect::Exit::Succeeded(()))
+            }
+          })
+        }),
+      )
+    }
+  }
+  done_sig.wait_k(fn(wex : effect::Exit[Bool]) -> Unit {
+    stop_local_burst()
+    if self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
+      if !opened_box[0] {
+        emit_open_span(2, true)
+      }
+      // Only stop THIS expired stream's own health watcher — never clobber a newer stream's watcher!
+      stop_local_health()
+      k(effect::Exit::Interrupted)
+      return
+    }
+    self.cancel_marks_retry()
+    self.stop_idle_watch()
+    stop_local_health()
+    self.active_stream_fiber = None
+    self.active_cancel = None
+    if self.stopped || effect::is_interrupted() {
+      if !opened_box[0] {
+        emit_open_span(2, true)
+      }
+      self.set_state(ConnectionState::Disconnected("stopped"))
+      k(effect::Exit::Interrupted)
+      return
+    }
+    if self.paused_for_admission || !self.is_admitted_for_current_auth() {
+      self.paused_for_admission = true
+      self.clear_handover()
+      self.stream_fiber = None
+      self.link.held_for_lock(ended_err[0])
+      self.set_state(ConnectionState::Disconnected("awaiting_admission"))
+      let on_need = self.on_admission_needed
+      on_need(self.station)
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+    match wex {
+      effect::Exit::Interrupted => {
+        self.set_state(ConnectionState::Disconnected("stopped"))
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Succeeded(should_reconnect) => {
+        if should_reconnect || (!self.paused_for_admission && self.is_admitted_for_current_auth()) {
+          let again = self.again_at_once(rt, start_wake_gen, ended[0], ended_err[0])
+          // (how it ended says what the link is now: `link.ts`'s `setLink` as a stream ends, or fails to open but
+          // where it is opened again at once after a wake, `{ again: true }` before `misses++` and `setLink`)
+          if opened_box[0] || !again {
+            self.link.ended(opened_box[0], ended[0] == ENDED_IDLE || ended[0] == ENDED_IDLE_FROZEN, ended[0] == ENDED_REPLACED, ended_err[0])
+          }
+          if again {
+            // (`link.ts` `again`: opened again now, its backoff neither waited nor counted; dropped by a wake, one of a
+            // workspace not in view behind those of the one in view, as it was first dialed, not with them all at once)
+            self.clear_handover()
+            if ended[0] != ENDED_REPLACED && ended[0] != ENDED_IDLE_FROZEN {
+              self.behind_in_view_k(rt, k)
+            } else {
+              self.stream_loop_k(rt, k)
+            }
+          } else {
+            self.schedule_reconnect_k(rt, k)
+          }
+        } else {
+          self.set_state(ConnectionState::Disconnected("stopped"))
+          k(effect::Exit::Interrupted)
+        }
+      }
+      effect::Exit::Failed(_) => {
+        self.link.ended(opened_box[0], false, false, ended_err[0])
+        self.schedule_reconnect_k(rt, k)
+      }
+    }
+  })
+}
+
+/// The stream's path (`link.ts` `#path`): the station's own events (`station/src/api/routes/events.ts`), its
+/// machine's readings where they are wanted (`host=1`), the terminals of the logins shown (each `login=`), the live
+/// events of the sessions shown alone (`spare=1` and each `open=`), from the last event heard (`since=`).
+pub fn events_path(host : Bool, open : Option[Array[String]], since : Option[String], logins : Array[String] = [], logs : Array[(String, Int)] = []) -> String {
+  let query : Array[String] = ["overviewPatch=1"]
+  if host {
+    query.push("host=1")
+  }
+  // (the jobs' logs shown: `job=&lines=`)
+  for l in logs {
+    query.push("job=" + encode_uri_component(l.0) + "&lines=" + l.1.to_string())
+  }
+  for id in logins {
+    query.push("login=" + encode_uri_component(id))
+  }
+  match open {
+    Some(keys) => {
+      query.push("spare=1")
+      for k in keys {
+        query.push("open=" + encode_uri_component(k))
+      }
+    }
+    None => ()
+  }
+  match since {
+    Some(eid) => query.push("since=" + encode_uri_component(eid))
+    None => ()
+  }
+  if query.length() == 0 {
+    return "/events"
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("/events?")
+  for i in 0..<query.length() {
+    if i > 0 {
+      sb.write_string("&")
+    }
+    sb.write_string(query[i])
+  }
+  sb.to_string()
+}
+
+/// How long a stream may go unheard and still be taken over quietly (`link.ts` `STREAM_QUIET_MS`).
+pub let STREAM_QUIET_MS : Int64 = 30000L
+
+/// A handover or a quiet reopen under way let go of: the next stream opened is opened as any other.
+fn StationEvents::clear_handover(self : StationEvents) -> Unit {
+  self.handing_over = false
+  self.reopening = false
+}
+
+/// Whether the stream asks for its station's machine's readings (`host=1`).
+pub fn StationEvents::wants_host(self : StationEvents) -> Bool {
+  self.wants_host
+}
+
+/// What the stream asks for its station's machine changed (`link.ts` `openEvents`, `covers`): a stream open takes a new
+/// one over from where it heard last, a quiet handover that reads nothing again; one not running asks so as it opens.
+pub fn StationEvents::set_wants_host(self : StationEvents, rt : effect::Runtime, want : Bool) -> Unit {
+  if self.wants_host == want {
+    return
+  }
+  self.wants_host = want
+  self.wants_moved(rt)
+}
+
+/// The sessions whose live events the stream asks for alone changed (`#wanted`'s `open`), taken over as
+/// `set_wants_host` takes a change over.
+pub fn StationEvents::set_wants_open(self : StationEvents, rt : effect::Runtime, open : Option[Array[String]]) -> Unit {
+  let same = match (self.wants_open, open) {
+    (None, None) => true
+    (Some(a), Some(b)) => {
+      let mut eq = a.length() == b.length()
+      if eq {
+        for i in 0..<a.length() {
+          if a[i] != b[i] {
+            eq = false
+          }
+        }
+      }
+      eq
+    }
+    _ => false
+  }
+  if same {
+    return
+  }
+  self.wants_open = open
+  self.wants_moved(rt)
+}
+
+/// The logins whose terminals the stream asks for changed (`#wanted`'s `logins`), taken over as `set_wants_host`
+/// takes a change over.
+pub fn StationEvents::set_wants_logins(self : StationEvents, rt : effect::Runtime, logins : Array[String]) -> Unit {
+  let mut same = self.wants_logins.length() == logins.length()
+  if same {
+    for i in 0..<logins.length() {
+      if self.wants_logins[i] != logins[i] {
+        same = false
+      }
+    }
+  }
+  if same {
+    return
+  }
+  self.wants_logins = logins
+  self.wants_moved(rt)
+}
+
+/// The jobs' logs the stream asks for changed (`#wanted`'s `logs`), taken over as `set_wants_host` takes a change over.
+pub fn StationEvents::set_wants_logs(self : StationEvents, rt : effect::Runtime, logs : Array[(String, Int)]) -> Unit {
+  let mut same = self.wants_logs.length() == logs.length()
+  if same {
+    for i in 0..<logs.length() {
+      if self.wants_logs[i].0 != logs[i].0 || self.wants_logs[i].1 != logs[i].1 {
+        same = false
+      }
+    }
+  }
+  if same {
+    return
+  }
+  self.wants_logs = logs
+  self.wants_moved(rt)
+}
+
+/// The logins whose terminals the stream asks for (`login=…`).
+pub fn StationEvents::wants_logins(self : StationEvents) -> Array[String] {
+  self.wants_logins
+}
+
+/// The sessions whose live events the stream asks for alone (`spare=1&open=…`); none: every session's.
+pub fn StationEvents::wants_open(self : StationEvents) -> Option[Array[String]] {
+  self.wants_open
+}
+
+/// What the stream is opened for changed: one running is taken over by a new one (quietly where it was heard within
+/// `STREAM_QUIET_MS`), one not running asks so as it opens.
+fn StationEvents::wants_moved(self : StationEvents, rt : effect::Runtime) -> Unit {
+  if self.stopped || self.paused_for_admission || self.stream_fiber.is_none() {
+    return
+  }
+  // (taken over quietly only from a stream heard within `STREAM_QUIET_MS`: one quiet longer may have died unnoticed,
+  // and what it missed is read as a stream opened anew reads it)
+  let heard = self.heard_at >= 0L && rt.now() - self.heard_at < STREAM_QUIET_MS
+  let handover = match self.state {
+    ConnectionState::Connected => heard
+    ConnectionState::Connecting => false
+    // (waiting to open again: its next try asks as it is now)
+    _ => return
+  }
+  if !handover { self.cancel_marks_retry() }
+  self.stream_epoch += 1L
+  self.cancel_active_stream()
+  match self.stream_fiber {
+    Some(f) => {
+      self.stream_fiber = None
+      f.interrupt()
+    }
+    None => ()
+  }
+  self.attempts = 0
+  self.handing_over = handover
+  self.reopening = !handover
+  self.start(rt)
+}
+
+/// Whether the `/events` stream fiber is currently active.
+pub fn StationEvents::is_running(self : StationEvents) -> Bool {
+  self.stream_fiber.is_some()
+}
+
+/// Swap the underlying `StationTransport`. If the `/events` stream is currently running,
+/// cleanly stops the old stream fiber and restarts on the new transport (when `rt` is given).
+pub fn StationEvents::set_transport(
+  self : StationEvents,
+  transport : StationTransport,
+  rt : Option[effect::Runtime] = None,
+) -> Unit {
+  let was_running = self.stream_fiber.is_some()
+  if was_running {
+    self.stop()
+  }
+  self.stream_epoch += 1L
+  self.serving_link_getter = None
+  self.transport = transport
+  self.attempts = 0
+  if was_running {
+    match rt {
+      Some(r) => self.start(r)
+      None => ()
+    }
+  }
+}
+
+/// Start consuming `GET /events` on a scoped fiber of `rt`.
+pub fn StationEvents::start(self : StationEvents, rt : effect::Runtime) -> Unit {
+  match self.stream_fiber {
+    Some(_) => return
+    None => ()
+  }
+  self.stopped = false
+  // (only a wake after this one hurries a stream opened again: `hurriedWakeGen`)
+  self.woke.hurried = self.woke.gen
+  // (a stream taking over from one open keeps its link said as it was: up)
+  if !self.handing_over {
+    self.state = ConnectionState::Connecting
+  }
+  let f = rt.fork_quiet_named("station-events:" + self.station, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.stream_loop_k(rt, k)
+  })
+  self.stream_fiber = Some(f)
+}
+
+/// Reset all in-memory stream state (`sessions`, `jobs`, `dirty_threads`, `last_event_id`)
+/// and bump `stream_epoch` so late callbacks from prior streams are discarded.
+pub fn StationEvents::reset_state(self : StationEvents) -> Unit {
+  self.stream_epoch += 1L
+  self.overview_refused = None
+  self.clear_handover()
+  self.heard_at = -1L
+  self.heard_wall_at = -1L
+  self.drop_wait()
+  self.last_event_id = None
+  self.cursor = store::EventCursor::new(None)
+  self.heard_readings.clear()
+  self.clear_shared_reconciliation()
+  self.last_stream_resumed = false
+  self.attempts = 0
+  self.link.forget()
+  self.paused_for_admission = false
+  self.sessions.clear()
+  self.session_order.clear()
+  self.jobs.clear()
+  self.job_order.clear()
+  self.authoritative_jobs_loaded = false
+  self.authoritative_jobs_by_id.clear()
+  self.authoritative_jobs_order.clear()
+  self.jobs_sse_seq = 0L
+  self.jobs_reset_gen += 1L
+  self.jobs_snapshot_inflight = 0
+  self.jobs_sse_journal_overflow = false
+  self.jobs_sse_journal.clear()
+  self.dirty_threads.clear()
+  self.resync_needed = 0
+  self.marks_dirty_count = 0
+}
+
+/// Stop the `/events` stream fiber and immediately cancel any active underlying stream & backoff sleep.
+pub fn StationEvents::stop(self : StationEvents) -> Unit {
+  self.clear_shared_reconciliation()
+  self.stopped = true
+  self.clear_handover()
+  self.drop_wait()
+  self.stop_idle_watch()
+  self.stop_health_watch()
+  self.stream_epoch += 1L
+  self.cancel_active_stream()
+  match self.stream_fiber {
+    Some(f) => {
+      self.stream_fiber = None
+      f.interrupt()
+    }
+    None => ()
+  }
+  // (a link let go of says nothing more: a new one is as one never opened, `link.ts` `close`)
+  self.link.forget()
+  self.set_state(ConnectionState::Disconnected("stopped"))
+}

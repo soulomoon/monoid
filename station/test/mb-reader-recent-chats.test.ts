@@ -1,5 +1,5 @@
-// The first page of chat_list (`recentChatList`) by the MoonBit reader (station/mb src/readops/recent.mbt, src/recent
-// page.mbt; read/pool.ts MOVED) as the worker reads it, on the same database: the station's page, the home
+// The first page of chat_list (`recentChatList`) by the reader (stillfail-pion, src/recent
+// stillfail-pion; read/pool.ts MOVED) as the worker reads it, on the same database: the station's page, the home
 // workspace's (its default part and its own joined), another workspace's; chats named and not, edited, of several
 // sessions, of none, in both of home's parts; limits of none, a few and more than there are; with and without the edits'
 // index.
@@ -8,14 +8,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
-test("the MoonBit reader reads the first page of chat_list as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads the first page of chat_list as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-recent-chats-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   for (const [key, ws] of [["h1", "home"], ["h2", null], ["w1", "w"], ["w2", "w"], ["gone", "w"]] as const)

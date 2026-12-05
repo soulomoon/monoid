@@ -70,6 +70,33 @@ async function met(inLock?: { sign_key?: string }, others: Record<string, unknow
   return { ...r, g, prompts, phone, run, hello, prove };
 }
 
+test("a checked first admission accepts only its requested workspace and that workspace's vaults", async () => {
+  const m = await met();
+  await m.hello();
+  const code = (await m.prompts()).pairing[0].code;
+  const next = m.phone.next.bind(m.phone);
+  const scopedVault = { ws: "ws" };
+  const device = {
+    ...m.phone,
+    next: () => Effect.map(next(), (message) => message?.t === "approved"
+      ? { ...message, workspaces: ["ws", "other", "person:s2"], vaults: [scopedVault, { ws: "other" }], chains: { s2: [] }, pending: 1 }
+      : message),
+  };
+  const result = await m.run(tryOne(m.core.inner, { id: ME, d: device, workspaces: ["ws"], first: "ws" }, PHONE, code));
+  assert.deepEqual(result, { ok: { approved: { t: "approved", workspaces: ["ws"], vaults: [scopedVault] } } });
+});
+
+test("a checked first admission keeps the station wait notice for its workspace", async () => {
+  const m = await met();
+  await m.hello();
+  const code = (await m.prompts()).pairing[0].code;
+  const pending = { id: "entry", state: "waiting", text: "Waiting for the station", stations: ["Station"] };
+  const next = m.phone.next.bind(m.phone);
+  const device = { ...m.phone, next: () => Effect.map(next(), (message) => message?.t === "approved" ? { ...message, pending } : message) };
+  const result = await m.run(tryOne(m.core.inner, { id: ME, d: device, workspaces: ["ws"], first: "ws" }, PHONE, code));
+  assert.deepEqual(result, { ok: { approved: { t: "approved", workspaces: ["ws"], vaults: [], pending } } });
+});
+
 test("a new device met face to face: the code the trusted device shows, typed right, signs it in", async () => {
   const m = await met();
   assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"] } });
@@ -587,7 +614,7 @@ test("a trusted device can show a pairing code when its clock has fractional mil
 });
 
 test("a new device can show the pairing prompt when its clock has fractional milliseconds", async () => {
-  const r = await rig((me) => ({ ws: genesis("ws", me, false) }));
+  const r = await rig(() => ({ ws: genesis("ws", elsewhere(), true, [], grant().keys, "ef".repeat(32)) }));
   const lock = await r.watch({ topic: "lock", workspace: "ws" });
   useFractionalAppClock(r.host);
   const [, phone] = await pipe();
@@ -1292,11 +1319,12 @@ test("a station of the lock that does not say it knows the entry, or does not an
   await run(bindPerson(inner, "ws"));
   await run(read(inner, "ws"));
   assert.equal(persons(), undefined);
-  // All of them know it: signed (pending here, these stations taking no entry: what is signed waits for one that does).
+  // All of them know it: committed via Cloud CAS immediately (zero pending).
   said.set(B, knows);
   inner.runner.fork(bindPerson(inner, "ws"));
   await r.host.time.pass(TAKEN_MS + 500);
-  assert.deepEqual(pendingHeld(inner, "ws").map((p) => [p.entry.kind, (p.entry.body as { person?: string }).person]), [["person", personal.root("s1")]]);
+  assert.equal(persons(), personal.root("s1"), "person bound via Cloud CAS immediately");
+  assert.equal(pendingHeld(inner, "ws").length, 0, "no offline pending");
 });
 
 test("serveTrusted answers {t: 'no', error: 'off'} for a verified member when safe mode is disabled, and 'not_here' for wrong key, wrong device, or wrong workspace credentials", async () => {

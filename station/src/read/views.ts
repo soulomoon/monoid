@@ -1,13 +1,15 @@
 // What the station still makes of the pages' views on its main thread (views.ts was the sidebar, GET /chats, and thread
 // entries, GET /threads/:id/entries, ported from the Rust station's admin/views.rs with the same JSON, field for field):
 // a chat's title by the core's rule, and entries with their authors' names as the event stream tells them (`said`,
-// services.ts), in the language asked (`spokenIn`). The rest of the pages' views are the MoonBit reader's; the
+// services.ts), in the language asked (`spokenIn`). The rest of the pages' views are the reader's; the
 // TypeScript that answered them is the tests' (test/reference/views.ts).
 import { type Lang, tr as translate } from "../ops/i18n.ts";
 import * as store from "./store.ts";
 import { Refused as HttpError } from "../api/request.ts";
 import { entryJson } from "../store/archive.ts";
 import * as titles from "../../../client/core-ts/src/titles.ts";
+import { CMFT_CHANNEL_PREFIX, cmftChannelAuthorName, extractLegacyCmftDisplay, isGenericChannelAuthor } from "../../../client/core-ts/src/cmft-display.ts";
+import type { NoticeCode } from "../ops/notice-code.ts";
 import type { KnownNames, Person } from "./slack-known.ts";
 import { type AuthorKind, type EntryRow, type Json, type SessionRow, type Store, type ThreadRow, STILLFAIL_SURFACE } from "./store.ts";
 import { STATION_AUTHOR, STILLFAIL_CONNECT } from "../store/rows.ts";
@@ -77,6 +79,18 @@ export function titleOf(thread: ThreadRow, firstText: string | null, channelName
   return titles.chatTitle(thread, firstText, channelName, { untitled: untitled(), directMessage: tr("station.chat.directMessage") });
 }
 
+/// `titleOf` as a value of a notice's code (ops/notice-code.ts): a title as it is; one with none the station's word for
+/// an untitled chat or a direct message, as a code, said in each reader's language.
+export function titleArg(thread: ThreadRow, firstText: string | null, channelName: string | null): string | NoticeCode {
+  const t = titles.chatTitle(thread, firstText, channelName, { untitled: NO_TITLE, directMessage: NO_TITLE_DM });
+  return t === NO_TITLE ? { key: "station.chat.untitled" } : t === NO_TITLE_DM ? { key: "station.chat.directMessage" } : t;
+}
+// (asked of `chatTitle` as its words for none: it gives either back whole, never in a title of its own
+// (client/core-ts/src/titles.ts `chatTitle` returns `words.untitled` or `words.directMessage` as they are), and a NUL
+// is in no chat's title, so the answer is one of these exactly or the chat's own)
+const NO_TITLE = "\u0000untitled";
+const NO_TITLE_DM = "\u0000directMessage";
+
 /// An author's name; `picture`, where given, their picture's address (a Slack person's own, as their Slack shows it).
 export type Names = ((kind: AuthorKind, author: string) => string | null) & { picture?: (kind: AuthorKind, author: string) => string | null };
 
@@ -114,6 +128,8 @@ export function authorNames(api: Api, thread: number, admin: string | null = nul
         } else {
           name = api.store.names.get(author) ?? author;
         }
+      } else if (author.startsWith(CMFT_CHANNEL_PREFIX)) {
+        name = cmftChannelAuthorName(author);
       } else {
         name = api.store.names.get(author) ?? author;
       }
@@ -157,6 +173,13 @@ export function entryViews(api: Api, thread: number, entries: EntryRow[]): Json[
   return entries.map((e) => {
     const v = entryJson(e);
     v.authorName = names(e.authorKind, e.author);
+    if (e.authorKind === "person" && typeof v.text === "string" && v.text.startsWith("<cmft-event ")) {
+      const legacy = extractLegacyCmftDisplay(v.text);
+      if (legacy !== null) {
+        v.text = legacy.text;
+        if (isGenericChannelAuthor(e.author)) v.authorName = legacy.sender;
+      }
+    }
     pictureView(v, names, e.authorKind, e.author);
     if (e.authorKind === "agent") {
       if (!sessions.has(e.author)) sessions.set(e.author, store.getSession(api.store, e.author));

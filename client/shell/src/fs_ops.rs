@@ -941,6 +941,84 @@ impl Inner {
             std::fs::copy(str_of(a, "from")?, str_of(a, "to")?).map_err(err)?;
             return Ok(Some(Value::Null));
         }
+        if op == "fs.clone" {
+            let from = str_of(a, "from")?;
+            let to = str_of(a, "to")?;
+            let excl = a.get("excl").and_then(Value::as_bool).unwrap_or(false);
+            #[cfg(any(feature = "station", test))]
+            {
+                match crate::station_fs::clone_file_rs(from, to, excl) {
+                    Ok(1) => return Ok(Some(json!({ "kind": "cow" }))),
+                    Ok(_) => return Ok(Some(json!({ "kind": "copy" }))),
+                    Err(rc) => return Err(format!("fs.clone failed (rc={rc})")),
+                }
+            }
+            #[cfg(not(any(feature = "station", test)))]
+            {
+                let _ = excl;
+                std::fs::copy(from, to).map_err(err)?;
+                return Ok(Some(json!({ "kind": "copy" })));
+            }
+        }
+        if op == "fs.clone_verified" {
+            let donor_root = str_of(a, "donorRoot")?;
+            let donor_rel = str_of(a, "donorRel")?;
+            let size = a
+                .get("size")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "size is required".to_string())?;
+            let hash = str_of(a, "hash")?;
+            let blobs_dir = str_of(a, "blobsDir")?;
+            let tmp_name = str_of(a, "tmpName")?;
+            #[cfg(any(feature = "station", test))]
+            {
+                let rc = crate::station_fs::clone_verified_rs(
+                    donor_root, donor_rel, size, hash, blobs_dir, tmp_name,
+                );
+                return match rc {
+                    1 => Ok(Some(json!({ "ok": true, "kind": "cow" }))),
+                    2 => Ok(Some(json!({ "ok": true, "kind": "copy" }))),
+                    0 => Ok(Some(json!({ "ok": false, "kind": "miss" }))),
+                    _ => Err(format!("fs.clone_verified failed (rc={rc})")),
+                };
+            }
+            #[cfg(not(any(feature = "station", test)))]
+            {
+                let _ = (donor_root, donor_rel, size, hash, blobs_dir, tmp_name);
+                return Ok(Some(json!({ "ok": false, "kind": "miss" })));
+            }
+        }
+        if op == "fs.reuse_donors" {
+            let room_dir = str_of(a, "room")?;
+            let self_mirror = str_of(a, "selfMirror")?;
+            let mut wanted: Vec<(String, i64)> = Vec::new();
+            if let Some(arr) = a.get("wanted").and_then(Value::as_array) {
+                for it in arr {
+                    if let Some(pair) = it.as_array() {
+                        if pair.len() >= 2 {
+                            if let (Some(h), Some(sz)) = (pair[0].as_str(), pair[1].as_i64()) {
+                                wanted.push((h.to_string(), sz));
+                            }
+                        }
+                    }
+                }
+            }
+            let max_wall_ms = a.get("maxWallMs").and_then(Value::as_u64);
+            #[cfg(any(feature = "station", test))]
+            {
+                return Ok(Some(crate::worktree_warm::find_room_donors_rs(
+                    std::path::Path::new(room_dir),
+                    self_mirror,
+                    &wanted,
+                    max_wall_ms,
+                )));
+            }
+            #[cfg(not(any(feature = "station", test)))]
+            {
+                let _ = (room_dir, self_mirror, wanted, max_wall_ms);
+                return Ok(Some(json!({})));
+            }
+        }
         if op == "fs.read" {
             let Ok(mut bytes) = std::fs::read(str_of(a, "path")?) else { return Ok(Some(Value::Null)) };
             // `zstd`: a file that is zstd's frames, read as what they hold (a copy's batch: station/mb src/replica).

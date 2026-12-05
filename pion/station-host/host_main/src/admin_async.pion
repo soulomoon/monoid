@@ -1,0 +1,391 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+
+struct AdminSearchReq {
+  query : String
+  viewer : host_upkeep::UpkeepViewer
+  kinds : ImmArray[String]
+  has_kinds : Bool
+  limit : Int
+  offset : Int
+  archived : Option[Bool]
+  typist : String
+  again : Bool
+}
+
+// Bounded worker pool for slow admin/parts routes (Git cleanup, upkeep passes,
+// local search, profile HTTP/ACP checks) so the single host_http reactor never blocks.
+enum AdminTask {
+  UpkeepPass(Int64, host_http::Pending)
+  PruneRepoWorktrees(host_http::Pending)
+  PruneRepoBranches(Int64, host_http::Pending)
+  RelieveRepos(Int64, Int64, host_http::Pending)
+  PruneOrphanRooms(Int64, host_http::Pending)
+  RelieveOrphanTranscripts(Int64, Int64, Bool, host_http::Pending)
+  PackUnfinishedArchived(Int64, Int, host_http::Pending)
+  CleanIdleRebuildable(Int64, Int64, Int, Option[Int64], host_http::Pending)
+  RunArchiveUpkeepIfDue(Int64, host_http::Pending)
+  CheckProfile(String, host_http::Pending)
+  Search(AdminSearchReq, host_http::Pending)
+  Drive(host_connects::DriveViewer, String, ImmArray[(String, String)], String, host_http::Pending)
+  UiAsk(String, host_http::Pending)
+  Screens(String, String, String, host_http::Pending)
+  ChangeScreenService(String, host_http::Pending)
+  CheckUpdates(String, host_upkeep::UpdatesDoor, host_http::Pending)
+  AccountsState(host_http::Pending)
+  ShareState(Option[host_upkeep::ShareHandle], host_http::Pending)
+  ShareStatus(Option[host_upkeep::ShareHandle], String, String, String, host_http::Pending)
+}
+
+struct AdminPool {
+  queue : Channel[AdminTask]
+  held : AtomicInt
+  search_cache : Mutex[Map[String, (Int64, String)]]
+  threads : Int
+  most : Int
+}
+
+fn AdminPool::new(threads : Int, most : Int) -> AdminPool {
+  AdminPool::{ queue: Channel::new(most), held: AtomicInt::new(0), search_cache: Mutex::new(Map::new()), threads: threads, most: most }
+}
+
+fn AdminPool::submit(self : AdminPool, task : AdminTask) -> Bool {
+  if self.held.fetch_add(1) >= self.most {
+    let _ = self.held.fetch_add(-1)
+    return false
+  }
+  if self.queue.send(task) { return true }
+  let _ = self.held.fetch_add(-1)
+  false
+}
+
+fn AdminPool::stop(self : AdminPool) -> Unit {
+  self.queue.close()
+}
+
+fn AdminPool::start(
+  self : AdminPool,
+  w : World,
+  s : Scope,
+  data : String,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  upkeep : host_upkeep::UpkeepHandle,
+  drive_state : host_connects::DriveHttpState,
+  ui_ctx : UiAskCtx,
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  for _ in 0..<self.threads {
+    let queue = self.queue
+    let held = self.held
+    let search_cache = self.search_cache
+    let w_ctx = UiAskCtx::{
+      data: ui_ctx.data,
+      station_id: ui_ctx.station_id,
+      vault: ui_ctx.vault,
+      connects: ui_ctx.connects.clone(),
+      devices: ui_ctx.devices.clone(),
+      carried: ui_ctx.carried,
+      stop: ui_ctx.stop,
+      io_held: ui_ctx.io_held,
+      next_proxy_id: ui_ctx.next_proxy_id,
+    }
+    spawn(s, fn() -> Unit {
+      let local_ctx = move w_ctx
+      let make_owner = fn() -> host_upkeep::SessionMaintenance {
+        host_sessions::session_maintenance_for_box(w, data, sessions)
+      }
+      while true {
+        match queue.recv() {
+          None => break
+          Some(task) => {
+            if host_runtime::cancelled(stop) {
+              reply_admin_task_cancelled(task)
+            } else {
+              run_admin_task(w, s, data, sessions, upkeep, drive_state, local_ctx, stop, make_owner, search_cache, task)
+            }
+            let _ = held.fetch_add(-1)
+          }
+        }
+      }
+    })
+  }
+}
+
+fn reply_admin_task_cancelled(task : AdminTask) -> Unit {
+  let r = upkeep_err(503, "station stopping")
+  let done = match task {
+    UpkeepPass(_, d) => d
+    PruneRepoWorktrees(d) => d
+    PruneRepoBranches(_, d) => d
+    RelieveRepos(_, _, d) => d
+    PruneOrphanRooms(_, d) => d
+    RelieveOrphanTranscripts(_, _, _, d) => d
+    PackUnfinishedArchived(_, _, d) => d
+    CleanIdleRebuildable(_, _, _, _, d) => d
+    RunArchiveUpkeepIfDue(_, d) => d
+    CheckProfile(_, d) => d
+    Search(_, d) => d
+    Drive(_, _, _, _, d) => d
+    UiAsk(_, d) => d
+    Screens(_, _, _, d) => d
+    ChangeScreenService(_, d) => d
+    CheckUpdates(_, _, d) => d
+    AccountsState(d) => d
+    ShareState(_, d) => d
+    ShareStatus(_, _, _, _, d) => d
+  }
+  let _ = done.send(r)
+}
+
+fn str_list_reply(res : Result[Array[String], String]) -> host_http::Reply {
+  match res {
+    Ok(items) => {
+      let arr : Array[base_codec::Json] = []
+      for s in items { arr.push(base_codec::json_str(s)) }
+      upkeep_json_ok(base_codec::json_arr(arr))
+    }
+    Err(e) => upkeep_err(500, e)
+  }
+}
+
+fn run_admin_task(
+  w : World,
+  s : Scope,
+  data : String,
+  sessions : host_runtime::Mailbox[host_sessions::Request],
+  upkeep : host_upkeep::UpkeepHandle,
+  drive_state : host_connects::DriveHttpState,
+  ui_ctx : UiAskCtx,
+  stop : host_runtime::CancelToken,
+  make_owner : () -> host_upkeep::SessionMaintenance,
+  search_cache : Mutex[Map[String, (Int64, String)]],
+  task : AdminTask,
+) -> Unit {
+  match task {
+    ChangeScreenService(raw,done) => {
+      let reply = match ui_ctx.connects.screen_service {
+        Some(service) => service.request(raw,true,host_upkeep::config_lang(w,data))
+        None => parts_err(404,"not found")
+      }
+      let _ = done.send(reply)
+    }
+    Screens(method,path,raw,done) => {
+      let _ = done.send(local_screens(w,stop,data,ui_ctx.connects,method,path,raw))
+    }
+    UpkeepPass(now, done) => {
+      let _ = host_sessions::ask_job_upkeep(sessions)
+      let r = match host_upkeep::run_upkeep_pass(w, stop, data, now, upkeep.state_lock) {
+        Ok(v) => upkeep_json_ok(v)
+        Err(e) => upkeep_err(500, e)
+      }
+      let _ = done.send(r)
+    }
+    PruneRepoWorktrees(done) => {
+      let _ = done.send(str_list_reply(host_upkeep::prune_repo_worktrees_all(w, stop, data)))
+    }
+    PruneRepoBranches(now, done) => {
+      let r = match host_upkeep::prune_repo_branches_all(w, stop, data, now) {
+        Ok(items) => {
+          let arr : Array[base_codec::Json] = []
+          for item in items { arr.push(item.to_json_value()) }
+          upkeep_json_ok(base_codec::json_arr(arr))
+        }
+        Err(e) => upkeep_err(500, e)
+      }
+      let _ = done.send(r)
+    }
+    RelieveRepos(now, low, done) => {
+      let res = with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Array[String], String] {
+        host_upkeep::relieve_repos_now(w, stop, db, data, now, low)
+      })
+      let _ = done.send(str_list_reply(res))
+    }
+    PruneOrphanRooms(now, done) => {
+      let lease = host_sessions::orphan_room_lease(sessions)
+      let res = with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Array[String], String] {
+        host_upkeep::prune_orphan_rooms_now(w, stop, db, data, now, lease)
+      })
+      let _ = done.send(str_list_reply(res))
+    }
+    RelieveOrphanTranscripts(now, low, full, done) => {
+      let res = with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Array[String], String] {
+        host_upkeep::relieve_orphan_transcripts_now(w, stop, db, data, now, low, full)
+      })
+      let _ = done.send(str_list_reply(res))
+    }
+    PackUnfinishedArchived(now, limit, done) => {
+      let ttl = archived_workspace_ttl_ms(w, data)
+      let low = if ttl > 0L { now - ttl } else { -1L }
+      let owner = make_owner()
+      let r = match with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Int, String] {
+        let (cur_at, cur_key) = upkeep.archive_cursor.lock()
+        let cad = host_upkeep::ArchiveCadence::from_cursor(upkeep.started_ms, cur_at, cur_key)
+        let res = cad.pack_unfinished_archived_limit(w, stop, db, data, low, limit, owner)
+        let next_cur = cad.cursor()
+        upkeep.archive_cursor.set(next_cur)
+        upkeep.archive_cursor.unlock()
+        res
+      }) {
+        Ok(n) => upkeep_json_ok(base_codec::json_int(n))
+        Err(e) => upkeep_err(500, e)
+      }
+      let _ = done.send(r)
+    }
+    CleanIdleRebuildable(now, idle_ms, limit, low_opt, done) => {
+      let owner = make_owner()
+      let r = match with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Int, String] {
+        host_upkeep::clean_idle_custom(w, stop, db, data, now, idle_ms, limit, owner, upkeep.state_lock, low_opt)
+      }) {
+        Ok(n) => upkeep_json_ok(base_codec::json_int(n))
+        Err(e) => upkeep_err(500, e)
+      }
+      let _ = done.send(r)
+    }
+    RunArchiveUpkeepIfDue(now, done) => {
+      let ttl = archived_workspace_ttl_ms(w, data)
+      let owner = make_owner()
+      let r = match with_upkeep_db(data, fn(db : sql_db::Db) -> Result[Bool, String] {
+        let (cur_at, cur_key) = upkeep.archive_cursor.lock()
+        let cad = host_upkeep::ArchiveCadence::from_cursor(upkeep.started_ms, cur_at, cur_key)
+        let res = cad.run_archive_upkeep_if_due_locked(w, stop, db, data, now, ttl, owner, upkeep.state_lock)
+        let next_cur = cad.cursor()
+        upkeep.archive_cursor.set(next_cur)
+        upkeep.archive_cursor.unlock()
+        res
+      }) {
+        Ok(ran) => upkeep_json_ok(base_codec::json_bool(ran))
+        Err(e) => upkeep_err(500, e)
+      }
+      let _ = done.send(r)
+    }
+    CheckProfile(id, done) => {
+      let _ = done.send(execute_profile_check(w, stop, data, id))
+    }
+    Search(req, done) => {
+      let _ = done.send(execute_search_http(w, data, stop, search_cache, req))
+    }
+    Drive(viewer, action, params_imm, body_raw, done) => {
+      let pmap : Map[String, String] = Map::new()
+      for kv in params_imm.to_array() { pmap.set(kv.0, kv.1) }
+      host_connects::execute_drive_http(w, data, viewer, drive_state, action, pmap, body_raw, done, stage_into=Some(fn(name : String) -> Result[(String, String), String] { host_sessions::upload_place(data, name, clock_now_ms(w)) }))
+    }
+    UiAsk(raw, done) => {
+      let _ = done.send(execute_ui_ask(w, s, ui_ctx, raw))
+    }
+    // (on this pool's thread, never the upkeep actor's: its feed and runtimes' versions take seconds)
+    // (the updates' reading, asked and waited for: updates.ts `check`, then what it says)
+    CheckUpdates(_, updates, done) => {
+      let reply = match updates.ask(120000L, fn(r : Channel[Result[Unit, (Int, String)]]) -> host_upkeep::UpdatesAsk { host_upkeep::UpdatesAsk::CheckNow("", r) }) {
+        Ok(_) => host_http::Reply::{ status: 200, body: base_codec::json_stringify(updates.view(w, data, "")) }
+        Err((status, e)) => upkeep_err(status, e)
+      }
+      let _ = done.send(reply)
+    }
+    AccountsState(done) => {
+      let _ = done.send(accounts_state_reply(data))
+    }
+    ShareState(share, done) => {
+      let _ = done.send(share_state_reply(w, data, share))
+    }
+    ShareStatus(share, from_peer, from_ws, raw, done) => {
+      let _ = done.send(share_status_peer_reply(share, from_peer, from_ws, raw))
+    }
+  }
+}
+
+fn search_cache_key(typist : String, query : String, viewer : host_upkeep::UpkeepViewer, limit : Int) -> String {
+  typist + "\n" + viewer.workspace + "\n" + viewer.home.to_string() + "\n" + query + "\n" + viewer.scopes.to_array().join(",") + "\n" + limit.to_string()
+}
+
+fn execute_search_http(
+  w : World,
+  data : String,
+  stop : host_runtime::CancelToken,
+  search_cache : Mutex[Map[String, (Int64, String)]],
+  req : AdminSearchReq,
+) -> host_http::Reply {
+  let ks = req.kinds.to_array()
+  let only_files = req.has_kinds && ks.length() == 1 && ks[0] == "file"
+  let cache_key = search_cache_key(req.typist, req.query, req.viewer, req.limit)
+  let now = clock_now_ms(w)
+  if req.again && only_files && req.typist != "" {
+    let m = search_cache.lock()
+    let cached = m.get(cache_key)
+    search_cache.unlock()
+    match cached {
+      Some((ts, body)) if now - ts < 5000L => return host_http::Reply::{ status: 200, body: body }
+      _ => ()
+    }
+  }
+  let qfields : Array[(String, base_codec::Json)] = [
+    ("query", base_codec::json_str(req.query)),
+    ("limit", base_codec::json_int(req.limit)),
+  ]
+  if req.has_kinds && ks.length() > 0 {
+    let arr : Array[base_codec::Json] = []
+    for k in ks { arr.push(base_codec::json_str(k)) }
+    qfields.push(("kinds", base_codec::json_arr(arr)))
+  }
+  match req.archived { Some(b) => qfields.push(("archived", base_codec::json_bool(b))); None => () }
+  if req.offset > 0 { qfields.push(("offset", base_codec::json_int(req.offset))) }
+  let raw = base_codec::json_stringify(base_codec::json_obj(qfields))
+  let res = match sql_db::Db::attach(data + "/stillfail.db") {
+    Ok(db) => {
+      let r = host_upkeep::run_local_search(w, db, data, stop, req.viewer, raw)
+      db.close()
+      r
+    }
+    Err(e) => Err(e.message)
+  }
+  match res {
+    Ok(body) => {
+      if only_files && req.typist != "" {
+        let m = search_cache.lock()
+        m.set(cache_key, (now, body))
+        search_cache.unlock()
+      }
+      host_http::Reply::{ status: 200, body: body }
+    }
+    Err(e) => parts_err(400, e)
+  }
+}
+
+fn execute_profile_check(w : World, stop : host_runtime::CancelToken, data : String, id : String) -> host_http::Reply {
+  let mut found : Option[base_codec::Json] = None
+  match parts_read_json(w, data + "/config.json") {
+    Some(cfg) => match base_codec::json_get(cfg, "profiles") {
+      Some(Arr(ps)) => {
+        for p in ps {
+          if station_common::json_str_field(p, "id") == Some(id) { found = Some(p); break }
+        }
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  let profile = match found { Some(p) => p; None => return parts_err(404, "unknown profile") }
+  let access = base_codec::json_get(profile, "access").unwrap_or(base_codec::json_null())
+  let kind = station_common::json_str_field(access, "kind").unwrap_or("")
+  let provider = station_common::json_str_field(access, "provider").unwrap_or("")
+  let now = clock_now_ms(w)
+  let res = if kind == "api-provider" && provider == "google-vertex" {
+    let (state, models) = check_vertex_agy_profile(w, data, profile)
+    let marr : Array[base_codec::Json] = []
+    for m in models { marr.push(base_codec::json_str(m)) }
+    base_codec::json_obj([
+      ("state", base_codec::json_str(state)),
+      ("models", base_codec::json_arr(marr)),
+      ("checkedAt", base_codec::json_int64(now)),
+    ])
+  } else {
+    host_sessions::check_profile_full(w, stop, data, profile, false)
+  }
+  save_profile_check(data, id, res, now)
+  parts_json_ok(res)
+}

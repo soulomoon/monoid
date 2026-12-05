@@ -222,8 +222,9 @@ function normalizeTsInForce(inf) {
   return {
     moved: inf.root !== null,
     movedRoot: inf.root,
-    on: inf.said === "chain" ? (inf.f.disabled ? "off" : "on") : inf.said === "waiting" ? "no root" : inf.said,
-    safeMode: inf.said === "on" || (inf.said === "chain" && !inf.f.disabled),
+    on: inf.said === "chain" ? (inf.f.disabled ? "off" : "on") : inf.said,
+    // (views/lock.ts `safeMode`: of a moved chain the state in force, `off` out and `waiting` in, since it lets nobody in)
+    safeMode: inf.said === "chain" ? !inf.f.disabled : inf.said !== "off",
     members,
     devices,
     stations,

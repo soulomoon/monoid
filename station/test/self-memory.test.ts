@@ -1,4 +1,4 @@
-// The station's watch over its own memory (ops/self-memory.ts) and what it stands on: the MoonBit programs it runs
+// The station's watch over its own memory (ops/self-memory.ts) and what it stands on: the reader programs it runs
 // counted as they start and end (MbProcess.live), one that stops reading its stdin ended (STDIN_MOST), what is idle let
 // go at once and nothing under way (Readers.trimIdle), when the launcher is asked to hand over, and the front counted
 // apart. Node's memory, the programs', the front's and the machine's pressure are the test's; time is a TestClock.
@@ -11,7 +11,7 @@ import { Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
 import type { Pressure } from "../src/jobs/admit.ts";
 import { type NodeMemory, SelfMemoryGovernor, hardFrontOf, hardRssOf, softLimitOf } from "../src/ops/self-memory.ts";
-import { MbProcess, MbReader, STDIN_BEHIND, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, MbReader, STDIN_BEHIND, pionBinary } from "../src/read/mb-reader.ts";
 import { type Line, hearLines } from "../src/ops/log.ts";
 import { sep } from "node:path";
 import { frontIn, programsIn } from "../src/resources/module.ts";
@@ -21,7 +21,7 @@ import { readersOf } from "./reference.ts";
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
 const unix = process.platform !== "win32";
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 const scopes: Scope.Closeable[] = [];
 after(async () => {
@@ -66,12 +66,12 @@ test("a program falling behind its stdin is said once, and its end says what it 
     const end = ended(p);
     p.postLine(JSON.stringify({ big: "x".repeat(STDIN_BEHIND + MiB) }));
     p.postLine(JSON.stringify({ more: "y" }));
-    const behind = lines.filter((l) => l.message === "a MoonBit program is behind what it is asked");
+    const behind = lines.filter((l) => l.message === "a reader program is behind what it is asked");
     assert.equal(behind.length, 1, "said once while it stays behind");
     assert.ok(MbProcess.live().some((l) => l.pid === behind[0]!.fields.pid), "behind, not ended");
     p.postLine(JSON.stringify({ big: "z".repeat(STDIN_BEHIND) }));
     assert.equal(await end, 1, "ended past stdinMost");
-    const gone = lines.find((l) => l.message === "a MoonBit program stopped reading what it is asked; ending it")!;
+    const gone = lines.find((l) => l.message === "a reader program stopped reading what it is asked; ending it")!;
     assert.ok(typeof gone.fields.behindMs === "number" && gone.fields.behindMs >= 0);
     assert.ok(typeof gone.fields.readBytes === "number" && gone.fields.readBytes < MiB, `read next to nothing: ${gone.fields.readBytes}`);
   } finally {
@@ -79,7 +79,7 @@ test("a program falling behind its stdin is said once, and its end says what it 
   }
 });
 
-test("trimming lets idle readers go and never a read under way", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("trimming lets idle readers go and never a read under way", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "self-memory-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const thread = store.openThread("ember", "CHAT", "t", "T", null).id;
@@ -114,7 +114,7 @@ test("trimming lets idle readers go and never a read under way", { skip: binary 
   }
 });
 
-test("asks written faster than the reader reads are all answered, in order, its queue of stdin bounded", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("asks written faster than the reader reads are all answered, in order, its queue of stdin bounded", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "self-memory-stdin-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const thread = store.openThread("ember", "CHAT", "t", "T", null).id;

@@ -33,7 +33,8 @@ export type MemberAsk = { conn: Connection; viewer: Viewer; head: any; stream: S
 export type CardAt = { thread: number; n: number; ts: string | null };
 export type CardChoice = {
   may(viewer: Viewer, card: any, at: CardAt): string | null;
-  chosen(viewer: Viewer, card: any, option: string, at: CardAt): void;
+  /// `option` is the card's own label of the chosen option, `optionId` its id when the card gives one.
+  chosen(viewer: Viewer, card: any, option: string, at: CardAt, optionId?: string): void;
 };
 
 export class StationParts {

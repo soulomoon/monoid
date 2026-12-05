@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { after, test } from "node:test";
-import { AGY_SKILL_BUDGET, AGY_STOP_COMMAND, AGY_STOP_HOOK, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, SESSIONS, agyAccountFile, agyBringIn, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure } from "../src/agents/agy.ts";
+import { AGY_SKILL_BUDGET, AGY_STALL_MS, AGY_STOP_COMMAND, AGY_STOP_HOOK, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, refreshAgySkillLinks, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, SESSIONS, agyAccountFile, agyBringIn, agyRebase, agyRebased, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure } from "../src/agents/agy.ts";
 import { REPO_RULES_HOOK } from "../src/agents/repo-rules.ts";
 import { ACP_STALL_MS } from "../src/agents/acp.ts";
 import { STOP_GRACE_MS } from "../src/agents/own-process.ts";
@@ -28,8 +29,8 @@ import { platform } from "../src/platform/index.ts";
 import { transcriptPath, readTimeline, isPosting } from "./reference/transcript.ts";
 import { callsOf } from "./usage-counter-reference.ts";
 import { CHAT_CREATE } from "../src/tools/chat.ts";
-import { failureOf } from "../src/agents/runtime.ts";
-import { cannotStartWords } from "../src/sessions/actor.ts";
+import { failureOf, ModelUnsupportedError } from "../src/agents/runtime.ts";
+import { cannotStartWords, isNonSessionOpenError } from "../src/sessions/actor.ts";
 import { settle, testClock } from "./hub-fakes.ts";
 import { CORE, HIDDEN, INDIRECT, McpEndpoint } from "../src/tools/mcp.ts";
 import { stationTools } from "./station-tools.ts";
@@ -61,6 +62,31 @@ async function until(f: () => boolean | Promise<boolean>) {
     if (Date.now() > end) throw new Error("timed out");
     await new Promise((r) => setTimeout(r, 20));
   }
+}
+// How many processes went deaf for a marker file (fake/agy.mjs `wentDeaf`): a stall test moves its clock only after the
+// process it ends has taken its marker. The fake writes the prompt to `.rpc` and says its first chunks before it takes
+// the marker, so a process ended in between left the marker to the next process, which then went deaf in its place.
+const wentDeaf = (dump: string) => {
+  try {
+    return readFileSync(dump + ".went-deaf", "utf8").split("\n").filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+};
+// The sessions a test's driver opened, and `allClosed()` once each has said `closed`: its real process's exit, which
+// comes when the machine gets to it (a deadline on it only failed loaded runs).
+function openings() {
+  let opened = 0;
+  let closed = 0;
+  let wake: (() => void) | null = null;
+  return {
+    opened: () => void opened++,
+    closed: () => {
+      closed++;
+      if (closed >= opened) wake?.();
+    },
+    allClosed: () => (closed >= opened ? Promise.resolve() : new Promise<void>((r) => (wake = r))),
+  };
 }
 const ended = (events: RuntimeEvent[]) => events.filter((e) => e.type === "turnEnded");
 // (only complete newline-terminated lines: until() reads .rpc while fake/agy.mjs appends to it)
@@ -148,6 +174,87 @@ test("a conversation the station kept but its CLI does not is not taken up: fail
   await resumed.prompt("again");
   await until(() => ended(events).length === 1);
   await resumed.dispose();
+});
+
+// A protobuf message of `[field, value]`: a string or a message (an array) length-delimited, a number a varint.
+type Proto = [number, string | number | Proto][];
+const varint = (n: number): number[] => {
+  const out: number[] = [];
+  do {
+    let x = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) x |= 0x80;
+    out.push(x);
+  } while (n > 0);
+  return out;
+};
+const proto = (fields: Proto): Buffer =>
+  Buffer.concat(fields.map(([f, v]) => {
+    if (typeof v === "number") return Buffer.from([...varint(f * 8), ...varint(v)]);
+    const b = typeof v === "string" ? Buffer.from(v) : proto(v);
+    return Buffer.concat([Buffer.from([...varint(f * 8 + 2), ...varint(b.length)]), b]);
+  }));
+// What agy 1.5.22 keeps of a conversation's workspace (trajectory_metadata_blob, FB-109), and beside it what must stay.
+const OLD_ROOM = "/Users/alice/.stillfail/sessions/chat/c-0123456789/workspace";
+const kept = (room: string): Proto => [
+  [1, [[1, `file://${room}`], [2, 3]]],
+  [3, "a1b2c3"],
+  [5, `Command output:\n${room}\nhere.txt`],
+  [7, `file://${room}`],
+  [8, [[1, `file://${room}/src/main.ts`], [4, 42]]],
+];
+
+test("a conversation's kept workspace said under another (FB-109): every field that is the old URI or a path under it, in messages at any depth with their lengths written again; text that only mentions it, and all else, stays", () => {
+  const room = "/Users/bob/.stillfail/sessions/chat/c-0123456789/workspace";
+  assert.deepEqual(agyRebased(proto(kept(OLD_ROOM)), `file://${OLD_ROOM}`, `file://${room}`), proto([
+    [1, [[1, `file://${room}`], [2, 3]]],
+    [3, "a1b2c3"],
+    [5, `Command output:\n${OLD_ROOM}\nhere.txt`],
+    [7, `file://${room}`],
+    [8, [[1, `file://${room}/src/main.ts`], [4, 42]]],
+  ]));
+  // (a longer name than 127 bytes: its length's varint grows a byte, the message holding it too)
+  const long = `/Users/bob/${"deep/".repeat(40)}workspace`;
+  const rebased = agyRebased(proto(kept(OLD_ROOM)), `file://${OLD_ROOM}`, `file://${long}`);
+  assert.deepEqual(rebased, proto(kept(long).map(([f, v]) => (f === 5 ? [f, `Command output:\n${OLD_ROOM}\nhere.txt`] : [f, v])) as Proto));
+  assert.equal(agyRebased(proto(kept(OLD_ROOM)), `file://${OLD_ROOM}-other`, `file://${room}`), null, "none is: nothing said");
+  assert.equal(agyRebased(proto([[7, `file://${OLD_ROOM}2`]]), `file://${OLD_ROOM}`, `file://${room}`), null, "a sibling directory of the same prefix is not under it");
+});
+
+test("a conversation moved here from a station whose data directory is another (FB-109) is opened with the workspace it keeps said as its chat's working directory here, so its run_command runs there; one already there is not written", async () => {
+  const { options, events, driver, dump } = setup();
+  const session = await driver.open(options, (e) => events.push(e));
+  await session.prompt("hello");
+  await until(() => ended(events).length === 1);
+  const id = session.id();
+  await session.dispose();
+  // Its CLI's database as it came from the other station: its workspace under alice's home there.
+  const file = join(agyConversations(options.profile.home), `${id}.db`);
+  rmSync(file);
+  const made = new DatabaseSync(file);
+  made.exec("CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main', data blob, PRIMARY KEY (id)); CREATE TABLE steps (idx integer PRIMARY KEY, step_payload blob)");
+  made.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(proto(kept(OLD_ROOM)));
+  made.prepare("INSERT INTO steps (idx, step_payload) VALUES (0, ?)").run(proto([[19, [[12, `file://${OLD_ROOM}`]]]]));
+  made.close();
+  const room = mkdtempSync(join(data, "moved-room-"));
+  const read = () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      return [Buffer.from((db.prepare("SELECT data FROM trajectory_metadata_blob").get() as { data: Uint8Array }).data), Buffer.from((db.prepare("SELECT step_payload FROM steps").get() as { step_payload: Uint8Array }).step_payload)];
+    } finally {
+      db.close();
+    }
+  };
+  const resumed = await driver.open({ ...options, cwd: room, resume: id }, (e) => events.push(e));
+  const here = pathToFileURL(room).href.slice("file://".length);
+  const [meta, step] = read();
+  assert.deepEqual(meta, proto(kept(here).map(([f, v]) => (f === 5 ? [f, `Command output:\n${OLD_ROOM}\nhere.txt`] : [f, v])) as Proto));
+  assert.deepEqual(step, proto([[19, [[12, `file://${OLD_ROOM}`]]]]), "what it did then, as it was");
+  assert.equal(rpc(dump).filter((m) => m.method === "session/load").at(-1).params.cwd, room);
+  await resumed.dispose();
+  // Opened again in the same place: already said so, nothing written.
+  assert.equal(await agyRebase(options.profile.home, id, room), false);
+  assert.deepEqual(read()[0], meta);
 });
 
 test("a conversation that went from one profile to another and back (P1, P2, P1): the home that wrote it last is brought in whole, what P1 kept of it before gone, its old -wal and -shm too; one P1 wrote last stays as it is", async () => {
@@ -257,6 +364,7 @@ test("a process that never reaches its backend fails as the network after its wa
   }
   await opening;
   assert.ok(failed instanceof AgyNoCatalog, String(failed));
+  assert.ok(!(failed instanceof ModelUnsupportedError), "offline empty catalog must stay AgyNoCatalog, not ModelUnsupportedError");
   assert.equal(readFileSync(dump + ".offline", "utf8"), String(AGY_CATALOG_RETRY_MS.length + 1), "opened once and once again after each wait");
   assert.equal(rpc(dump).filter((m) => m.method === "session/set_model").length, 0, "no model asked of a process that offers none");
   assert.equal(failureOf((failed as Error).message), "network");
@@ -376,6 +484,9 @@ test("cancel, a signed-out account, an expired sign-in and a spent quota", async
   // Its spent quota after the turn's own words (2026-11-24): a spent account, not the agent's last words.
   assert.equal(noticeFailure("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 56m33s."), "rate_limit");
   assert.equal(noticeFailure("All 7 lines are still running.\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h46m59s.\n"), "rate_limit");
+  // FB-91: third-party model quota reached (single line or after partial output).
+  assert.equal(noticeFailure("⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 51h30m25s."), "rate_limit");
+  assert.equal(noticeFailure("Checked the build log.\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 51h30m25s.\n"), "rate_limit");
 });
 
 // FB-80: `agy acp` stuck in a request upstream (46 minutes on streamGenerateContent at 0% CPU) never read 停止, and its
@@ -419,18 +530,20 @@ test("a turn asked to stop whose process never stops it ends aborted, its proces
   assert.equal(keptEnd(again.options.profile.home, s2.id()).status, "cancelled");
 });
 
-test("an ACP turn that hears nothing for ACP_STALL_MS with no call open fails, its process ended; one with a call open may be quiet for longer (FB-80)", async () => {
+test("an agy turn that hears nothing for AGY_STALL_MS with no call open fails as stalled, its process ended; one with a call open may be quiet for longer (FB-80)", async () => {
+  assert.equal(ACP_STALL_MS, 15 * 60_000);
+  assert.equal(AGY_STALL_MS, 4 * 60_000);
   const time = testClock();
   const driver = new AgyDriver({ data, clock: time.clock });
   drivers.push(driver);
   // A call open (a long command), taken over across a handover too: quiet for twice as long while open, then ended once
-  // the call completes and ACP_STALL_MS passes with nothing else heard.
+  // the call completes and AGY_STALL_MS passes with nothing else heard.
   const busy = setup();
   const s1 = await driver.open(busy.options, (e) => busy.events.push(e));
   await s1.prompt("deaf-call");
   await until(() => busy.events.some((e) => e.type === "live" && e.event.kind === "start" && e.event.step === "tool"));
   await settle(5);
-  await time.adjust(ACP_STALL_MS * 2);
+  await time.adjust(AGY_STALL_MS * 2);
   await settle(20);
   assert.deepEqual(ended(busy.events), []);
   assert.equal(closed(busy.events), false);
@@ -443,29 +556,439 @@ test("an ACP turn that hears nothing for ACP_STALL_MS with no call open fails, i
   const later: RuntimeEvent[] = [];
   const adopted = await next.adopt(busy.options, snap, (e) => later.push(e));
   await settle(5);
-  await time.adjust(ACP_STALL_MS * 2);
+  await time.adjust(AGY_STALL_MS * 2);
   await settle(20);
   assert.deepEqual(ended(later), [], "seeded open call still holds off the stall deadline");
   adopted.hostedProc().write(JSON.stringify({ jsonrpc: "2.0", method: "test/finish-call" }));
   await until(() => later.some((e) => e.type === "live" && e.event.kind === "end" && e.event.id === "call:d1"));
   await settle(5);
-  await time.adjust(ACP_STALL_MS);
+  await time.adjust(AGY_STALL_MS);
   await until(() => closed(later));
-  assert.deepEqual(ended(later), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${ACP_STALL_MS / 60_000} minutes with no tool running: its process was ended` } }]);
+  assert.deepEqual(ended(later), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`, stalled: true } }]);
 
-  // Nothing open: ended once ACP_STALL_MS passes since it heard something last.
+  // Nothing open: ended once AGY_STALL_MS passes since it heard something last.
   const { options, events } = setup();
   const s = await driver.open(options, (e) => events.push(e));
   await s.prompt("deaf");
   await until(() => heardDelta(events, "first "));
   await settle(5);
-  await time.adjust(ACP_STALL_MS - 1);
+  await time.adjust(AGY_STALL_MS - 1);
   await settle(20);
   assert.deepEqual(ended(events), [], "not yet");
   await time.adjust(1);
   await until(() => closed(events));
-  assert.deepEqual(ended(events), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${ACP_STALL_MS / 60_000} minutes with no tool running: its process was ended` } }]);
+  assert.deepEqual(ended(events), [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: `Antigravity CLI heard nothing from its model for ${AGY_STALL_MS / 60_000} minutes with no tool running: its process was ended`, stalled: true } }]);
   assert.equal(keptEnd(options.profile.home, s.id()).status, "error");
+});
+
+test("non-agy ACP session keeps 15-minute stall timeout and omits stalled flag so it surfaces the failure notice immediately", async () => {
+  const { AcpDriver, AcpSession } = await import("../src/agents/acp.ts");
+  const { driverCapabilities } = await import("../src/agents/runtime.ts");
+  const time = testClock();
+  class PlainAcpSession extends AcpSession {}
+  class PlainAcpDriver extends AcpDriver<PlainAcpSession> {
+    runtime(): "devin" {
+      return "devin";
+    }
+    capabilities() {
+      return driverCapabilities("devin");
+    }
+    protected session(_options: OpenOptions, events: (event: RuntimeEvent) => void) {
+      return new PlainAcpSession(this, events);
+    }
+    protected starting(options: OpenOptions) {
+      const profileEnv = (options.profile.env as Record<string, string> | undefined) ?? {};
+      return {
+        command: "agy",
+        args: ["acp"],
+        env: { ...(process.env as Record<string, string>), ...profileEnv },
+      };
+    }
+  }
+  const plainDriver = new PlainAcpDriver(data, undefined, time.clock);
+  try {
+    const plain = setup();
+    const s = await plainDriver.open(plain.options, (e) => plain.events.push(e));
+    await s.prompt("deaf");
+    await until(() => heardDelta(plain.events, "first "));
+    await settle(5);
+    await time.adjust(AGY_STALL_MS);
+    await settle(20);
+    assert.deepEqual(ended(plain.events), [], "non-agy ACP runtime does not stall at AGY_STALL_MS");
+    await time.adjust(ACP_STALL_MS - AGY_STALL_MS - 1);
+    await settle(20);
+    assert.deepEqual(ended(plain.events), [], "still open 1 ms before ACP_STALL_MS");
+    await time.adjust(1);
+    await until(() => closed(plain.events));
+    const endEvents = ended(plain.events);
+    assert.equal(endEvents.length, 1);
+    const outcome = endEvents[0]!.outcome;
+    assert.equal(outcome.kind, "failed");
+    assert.equal(outcome.reason, "network");
+    assert.equal("stalled" in outcome, false, "non-agy stall must not set stalled: true");
+    assert.match(outcome.message, /15 minutes/);
+  } finally {
+    await plainDriver.shutdown();
+  }
+});
+
+test("hub automatically reopens and continues silently stalled agy turns (zero-output, mid-turn, and cap exhaustion)", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { FakeChat, message, reply, settle: hubSettle } = await import("./hub-fakes.ts");
+  const hubDir = mkdtempSync(join(data, "hub-agy-stall-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  mkdirSync(home, { recursive: true });
+  const raw = {
+    askToName: false,
+    profiles: [{ id: "ag", runtime: "agy", home, access: { kind: "api-provider", provider: "google", key: "gemini-key" }, env: { PATH: fake, FAKE_DUMP: dump } }],
+    connects: [{ id: "cl", bind: { runtime: "agy" } }],
+  };
+  const cfg = hubConfig(raw, hubDir);
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const time = testClock();
+  const driver = new AgyDriver({ data: hubDir, clock: time.clock });
+  const sessions = openings();
+  let heardFirstChunks = 0;
+  // How many waits were begun on the clock as the station heard each "first " chunk: a turn's stall deadline is armed
+  // after what it heard (acp.ts `heardHosted`), and moving the clock reaches only a deadline already armed.
+  const askedAtFirstChunk: number[] = [];
+  const open = driver.open.bind(driver);
+  driver.open = (options, events) => {
+    sessions.opened();
+    return open(options, (event) => {
+      if (event.type === "closed") sessions.closed();
+      if (event.type === "live" && event.event.kind === "delta" && event.event.text.includes("first ")) {
+        heardFirstChunks++;
+        askedAtFirstChunk.push(time.asked());
+      }
+      events(event);
+    });
+  };
+  // The `n`th "first " chunk heard, counted from the test's start, and the stall deadline armed after it on the clock.
+  // Counted from the start, not from a count read when the last turn ended: the chunks reach the station apart from
+  // the turn's end (sessions_actors), so a chunk of the turn before can come after it.
+  const armedAfterChunk = async (n: number) => {
+    await until(() => heardFirstChunks >= n);
+    assert.equal(heardFirstChunks, n, "no chunk beyond the one waited for");
+    await time.begun(askedAtFirstChunk[n - 1]! + 1);
+  };
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [driver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 0;
+    const { GO_ON_AFTER_STALL } = await import("../src/agents/instructions.ts");
+    const safeRpc = () => {
+      try { return rpc(dump); } catch { return []; }
+    };
+    const opens = () => safeRpc().filter((m) => m.method === "initialize").length;
+    const loads = () => safeRpc().filter((m) => m.method === "session/load").length;
+    const prompts = () => safeRpc().filter((m) => m.method === "session/prompt").map((m) => m.params.prompt[0].text as string);
+
+    // 1. Zero-output silent stall: killed at AGY_STALL_MS before any chunk arrives, reopened via session/load, resends original prompt.
+    writeFileSync(dump + ".deaf-silent-times", "1");
+    const m0 = message({ text: "zero-output-check" });
+    await hub.accept("cl", m0);
+    await until(() => opens() === 1 && prompts().length === 1 && wentDeaf(dump) === 1);
+    await settle(20);
+    assert.equal(heardFirstChunks, 0, "no output emitted before zero-output stall");
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 2 && prompts().length === 2 && !store.listSessions()[0]!.running);
+    await hubSettle();
+    assert.equal(loads(), 1);
+    assert.equal(prompts().length, 2);
+    assert.ok(prompts()[1]!.includes("zero-output-check"), "zero-output stall resends original prompt");
+    assert.equal(prompts()[1]!.includes(GO_ON_AFTER_STALL), false, "zero-output stall does not use GO_ON_AFTER_STALL");
+    assert.equal(chat.texts().some((t) => t.includes("heard nothing") || t.includes("网络")), false);
+    const sid0 = store.listSessions()[0]!.runtimeSessionId!;
+    const t0Entries = readFileSync(transcriptPath("agy", home, sid0)!, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(t0Entries.filter((e) => e.type === "user" && String(e.text).includes("zero-output-check")).length, 1, "zero-output resend does not duplicate user line in kept transcript");
+
+    // 2. Mid-turn silent stall after output: killed at AGY_STALL_MS, reopened via session/load, prompted GO_ON_AFTER_STALL.
+    // (the resent prompt's answer: chunk 1)
+    const promptsMidBefore = prompts().length;
+    writeFileSync(dump + ".deaf-times", "1");
+    await hub.accept("cl", reply(m0, "2000.1", "<@UBOT> analyze logs", { addressed: true }));
+    await armedAfterChunk(2);
+    await until(() => wentDeaf(dump) === 2);
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 3 && prompts().length >= promptsMidBefore + 2 && !store.listSessions()[0]!.running);
+    await hubSettle();
+    assert.equal(loads(), 2);
+    assert.ok(prompts()[prompts().length - 1]!.includes(GO_ON_AFTER_STALL), "mid-turn stall auto-reopens with GO_ON_AFTER_STALL");
+    assert.equal(chat.texts().some((t) => t.includes("heard nothing") || t.includes("网络")), false);
+
+    // 3. Three consecutive silent stalls: auto-retries twice (opens 4 and 5), then fails with network notice on the 3rd.
+    // (the GO_ON_AFTER_STALL answer: chunk 3)
+    writeFileSync(dump + ".deaf-times", "3");
+    await hub.accept("cl", reply(m0, "2000.2", "<@UBOT> keep checking", { addressed: true }));
+    await armedAfterChunk(4);
+    await until(() => wentDeaf(dump) === 3);
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 4);
+    await armedAfterChunk(5);
+    await until(() => wentDeaf(dump) === 4);
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 5);
+    await armedAfterChunk(6);
+    await until(() => wentDeaf(dump) === 5);
+    await time.adjust(AGY_STALL_MS);
+    await until(() => !store.listSessions()[0]!.running && chat.texts().some((t) => t.includes("heard nothing") || t.includes("4 minutes")));
+    await hubSettle();
+    assert.equal(opens(), 5, "exhausted after STALL_RETRY_MOST (2) retries");
+  } finally {
+    await hub.shutdown();
+    await driver.shutdown();
+    await sessions.allClosed();
+    store.close();
+  }
+});
+
+test("hub stall recovery ignores agy session/load ghost history replay and still exhausts STALL_RETRY_MOST", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { FakeChat, message, settle: hubSettle } = await import("./hub-fakes.ts");
+  const { GO_ON_AFTER_STALL } = await import("../src/agents/instructions.ts");
+  const hubDir = mkdtempSync(join(data, "hub-stall-replay-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  mkdirSync(home, { recursive: true });
+  const raw = {
+    askToName: false,
+    profiles: [
+      {
+        id: "ag",
+        runtime: "agy",
+        home,
+        access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        env: { PATH: fake, FAKE_DUMP: dump, FAKE_AGY_LOAD_REPLAY: "1" },
+      },
+    ],
+    connects: [{ id: "cl", bind: { runtime: "agy" } }],
+  };
+  const cfg = hubConfig(raw, hubDir);
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const time = testClock();
+  const driver = new AgyDriver({ data: hubDir, clock: time.clock });
+  const sessions = openings();
+  const open = driver.open.bind(driver);
+  driver.open = (options, events) => {
+    sessions.opened();
+    return open(options, (event) => {
+      if (event.type === "closed") sessions.closed();
+      events(event);
+    });
+  };
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [driver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 0;
+    const safeRpc = () => {
+      try { return rpc(dump); } catch { return []; }
+    };
+    const opens = () => safeRpc().filter((m) => m.method === "initialize").length;
+    const prompts = () => safeRpc().filter((m) => m.method === "session/prompt").map((m) => m.params.prompt[0].text as string);
+
+    // Blackholed upstream (3 consecutive silent stalls) with FAKE_AGY_LOAD_REPLAY=1 replaying a completed ghost tool call on each session/load.
+    writeFileSync(dump + ".deaf-silent-times", "3");
+    await hub.accept("cl", message({ text: "replay-blackhole-check" }));
+    await until(() => opens() === 1 && prompts().length === 1 && wentDeaf(dump) === 1);
+    await settle(20);
+
+    // Stall #1 -> reopen #1 (session/load triggers ghost tool replay + loadReplay resend, then stalls silently).
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 2 && prompts().length === 3 && wentDeaf(dump) === 2);
+    await settle(20);
+    assert.ok(prompts()[2]!.includes("replay-blackhole-check"), "reopen #1 after zero-output stall resends original prompt");
+    assert.equal(prompts()[2]!.includes(GO_ON_AFTER_STALL), false, "ghost replay does not mark turn_had_output");
+
+    // Stall #2 -> reopen #2 (session/load triggers ghost tool replay + loadReplay resend, then stalls silently).
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 3 && prompts().length === 5 && wentDeaf(dump) === 3);
+    await settle(20);
+    assert.ok(prompts()[4]!.includes("replay-blackhole-check"), "reopen #2 still resends original prompt despite ghost replay");
+    assert.equal(prompts()[4]!.includes(GO_ON_AFTER_STALL), false, "ghost replay still does not mark turn_had_output");
+
+    // Stall #3 -> STALL_RETRY_MOST (2) exhausted; posts failure notice instead of reopening forever.
+    await time.adjust(AGY_STALL_MS);
+    await until(() => !store.listSessions()[0]!.running && chat.texts().some((t) => t.includes("heard nothing") || t.includes("4 minutes")));
+    await hubSettle();
+    assert.equal(opens(), 3, "blackholed upstream with ghost load replay stops after STALL_RETRY_MOST (2) reopens");
+    const sidR = store.listSessions()[0]!.runtimeSessionId!;
+    const trEntries = readFileSync(transcriptPath("agy", home, sidR)!, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(trEntries.filter((e) => e.type === "user" && String(e.text).includes("replay-blackhole-check")).length, 1, "zero-output stall resends + ghost replay write only one user line in kept transcript");
+  } finally {
+    await hub.shutdown();
+    await driver.shutdown();
+    await sessions.allClosed();
+    store.close();
+  }
+});
+
+test("hub stall recovery does not re-run a real tool that completed within 5s of session/load before stalling", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { FakeChat, message, settle: hubSettle } = await import("./hub-fakes.ts");
+  const { GO_ON_AFTER_STALL } = await import("../src/agents/instructions.ts");
+  const hubDir = mkdtempSync(join(data, "hub-stall-realtool-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  mkdirSync(home, { recursive: true });
+  const raw = {
+    askToName: false,
+    profiles: [
+      {
+        id: "ag",
+        runtime: "agy",
+        home,
+        access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        env: { PATH: fake, FAKE_DUMP: dump },
+      },
+    ],
+    connects: [{ id: "cl", bind: { runtime: "agy" } }],
+  };
+  const cfg = hubConfig(raw, hubDir);
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const time = testClock();
+  const driver = new AgyDriver({ data: hubDir, clock: time.clock });
+  const sessions = openings();
+  // How many waits were begun on the clock when the station heard the real tool's end: its stall deadline is armed
+  // after that (acp.ts `heardHosted`), and moving the clock reaches only a deadline already armed.
+  let askedAtToolEnd: number | null = null;
+  const open = driver.open.bind(driver);
+  driver.open = (options, events) => {
+    sessions.opened();
+    return open(options, (event) => {
+      if (event.type === "closed") sessions.closed();
+      if (event.type === "live" && event.event.kind === "end" && event.event.id === "call:real_t1") askedAtToolEnd = time.asked();
+      events(event);
+    });
+  };
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [driver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 0;
+    const safeRpc = () => {
+      try { return rpc(dump); } catch { return []; }
+    };
+    const opens = () => safeRpc().filter((m) => m.method === "initialize").length;
+    const prompts = () => safeRpc().filter((m) => m.method === "session/prompt").map((m) => m.params.prompt[0].text as string);
+
+    // 1. Initial prompt stalls with zero output; reopened session has NO replay and executes a real tool within <5s before stalling.
+    writeFileSync(dump + ".deaf-silent-times", "1");
+    writeFileSync(dump + ".tool-then-deaf", "1");
+    await hub.accept("cl", message({ text: "append-once-side-effect" }));
+    await until(() => opens() === 1 && prompts().length === 1 && wentDeaf(dump) === 1);
+    await settle(20);
+
+    // Stall #1 (zero output) -> Reopen #1 resends original prompt; fake executes real tool once (<5s) and stalls.
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 2 && prompts().length === 2 && existsSync(dump + ".tool-runs"));
+    // The fake writes `.tool-runs` before it says the tool's start and end. Until the station hears the end, the call is
+    // open and no stall deadline is armed, so moving the clock then reaches none and the turn waits for good.
+    await until(() => askedAtToolEnd !== null && wentDeaf(dump) === 2);
+    await time.begun(askedAtToolEnd! + 1);
+    assert.ok(prompts()[1]!.includes("append-once-side-effect"), "zero-output stall resends original prompt");
+
+    // Stall #2 (after real fast tool completed) -> Reopen #2 MUST send GO_ON_AFTER_STALL, NOT resend original prompt.
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 3 && prompts().length === 3 && !store.listSessions()[0]!.running);
+    await hubSettle();
+    assert.ok(prompts()[2]!.includes(GO_ON_AFTER_STALL), "after real tool completed within 5s of session/load, next reopen continues with GO_ON_AFTER_STALL");
+    assert.equal(prompts()[2]!.includes("append-once-side-effect"), false, "never resends original instruction after a real tool ran");
+    const runs = readFileSync(dump + ".tool-runs", "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(runs.length, 1, "side-effect tool executed exactly once");
+    const sid = store.listSessions()[0]!.runtimeSessionId!;
+    const entries = readFileSync(transcriptPath("agy", home, sid)!, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(entries.filter((e) => e.type === "user" && String(e.text).includes("append-once-side-effect")).length, 1, "only one user line in kept transcript");
+  } finally {
+    await hub.shutdown();
+    await driver.shutdown();
+    await sessions.allClosed();
+    store.close();
+  }
+});
+
+test("hub stall recovery keeps the user line in the new transcript when session/load is refused for a missing CLI db", async () => {
+  const { Hub } = await import("../src/sessions/hub.ts");
+  const { InternalChat } = await import("../src/sessions/internal.ts");
+  const { FakeChat, message, settle: hubSettle } = await import("./hub-fakes.ts");
+  const hubDir = mkdtempSync(join(data, "hub-stall-fresh-"));
+  const dump = join(hubDir, "dump");
+  const home = join(hubDir, "homes", "ag");
+  mkdirSync(home, { recursive: true });
+  const raw = {
+    askToName: false,
+    profiles: [
+      {
+        id: "ag",
+        runtime: "agy",
+        home,
+        access: { kind: "api-provider", provider: "google", key: "gemini-key" },
+        env: { PATH: fake, FAKE_DUMP: dump },
+      },
+    ],
+    connects: [{ id: "cl", bind: { runtime: "agy" } }],
+  };
+  const cfg = hubConfig(raw, hubDir);
+  const store = Store.open(join(hubDir, "stillfail.db"));
+  const chat = new FakeChat("UBOT");
+  const time = testClock();
+  const driver = new AgyDriver({ data: hubDir, clock: time.clock });
+  const sessions = openings();
+  const open = driver.open.bind(driver);
+  driver.open = async (options, events) => {
+    const s = await open(options, (event) => {
+      if (event.type === "closed") sessions.closed();
+      events(event);
+    });
+    sessions.opened();
+    return s;
+  };
+  const hub = new Hub({ config: () => cfg, store, chats: (id) => (id === "cl" ? chat : undefined), drivers: [driver], mcpUrl: "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+  hub.skillsLinker = async () => "";
+  try {
+    cfg.maxNudges = 0;
+    const safeRpc = () => {
+      try { return rpc(dump); } catch { return []; }
+    };
+    const opens = () => safeRpc().filter((m) => m.method === "initialize").length;
+    const prompts = () => safeRpc().filter((m) => m.method === "session/prompt").map((m) => m.params.prompt[0].text as string);
+
+    writeFileSync(dump + ".deaf-silent-times", "1");
+    await hub.accept("cl", message({ text: "fresh-reopen-keeps-user" }));
+    // (taken its marker: past its look for the conversation's db, which the test removes next)
+    await until(() => opens() === 1 && prompts().length === 1 && wentDeaf(dump) === 1);
+    await settle(20);
+    const sid1 = store.listSessions()[0]!.runtimeSessionId!;
+    assert.ok(sid1);
+    // Remove the CLI store db so agy.ts refuses session/load and the actor falls back to a fresh session/new.
+    rmSync(join(agyConversations(home), `${sid1}.db`), { force: true });
+
+    await time.adjust(AGY_STALL_MS);
+    await until(() => opens() === 2 && prompts().length === 2 && !store.listSessions()[0]!.running);
+    await hubSettle();
+    const sid2 = store.listSessions()[0]!.runtimeSessionId!;
+    assert.notEqual(sid2, sid1, "refused session/load opens a fresh conversation");
+    assert.equal(safeRpc().filter((m) => m.method === "session/load").length, 0, "no session/load attempted when CLI db is absent");
+    assert.equal(safeRpc().filter((m) => m.method === "session/new").length, 2, "reopen used session/new");
+    assert.ok(prompts()[1]!.includes("fresh-reopen-keeps-user"), "fresh reopen resends original prompt");
+    const entries = readFileSync(transcriptPath("agy", home, sid2)!, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(
+      entries.filter((e) => e.type === "user" && String(e.text).includes("fresh-reopen-keeps-user")).length,
+      1,
+      "fresh conversation transcript keeps the person's user line even though actor passed resend: true",
+    );
+  } finally {
+    await hub.shutdown();
+    await driver.shutdown();
+    await sessions.allClosed();
+    store.close();
+  }
 });
 
 test("a borrowed Google account: a process opens on a sign-in lent anew once the one it has runs out soon, and goes on with one that lasts", async () => {
@@ -1141,6 +1664,31 @@ test("agy 1.5.14, no licence to be had for the project: back to how to pay, Pay 
   }
 });
 
+test("agy 1.5.14, stale Subscriptions redraws during billing switch or Pay As You Go project prompt do not consume Pay As You Go's region or fail sign-in", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
+  for (const mode of ["region", "all"] as const) {
+    const id = `p14-stale-${mode}`;
+    const { home, env, keys } = agy14(id, { FAKE_AGY_STALE_REDRAW: mode });
+    const logins = new LoginManager(data, { claude: "claude", codex: "codex", agy: "agy" }, () => env);
+    const wait = async (state: LoginState) => until(() => logins.get(id)?.state === state);
+    try {
+      await logins.start({ id, runtime: "agy", home, enterprise: true }, "en");
+      await wait("needs_code");
+      await logins.submitCode(id, "4/0Ab-paygo14-stale", "en");
+      await wait("needs_project");
+      await logins.submitCode(id, "my-project", "en");
+      await wait("done");
+      assert.deepEqual(keys().slice(3), [
+        ["billing14", false], ["project-sub", false], ["region", false], ["assign", "esc"], ["project-sub", "esc"],
+        ["billing14", true], ["project-pay", false], ["region", false],
+      ]);
+      const file = JSON.parse(readFileSync(agyToken(home), "utf8"));
+      assert.deepEqual([file.project_id, file.region, file.auth_method, file.user_tier], ["my-project", "global", "gcp", undefined]);
+    } finally {
+      await logins.close();
+    }
+  }
+});
+
 test("agy stopped after its code: what it shows is said, not the code blamed; a code it never took still is", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
   const { home, env } = agy14("stuck14", { FAKE_AGY_STUCK: "1" });
   const time = testClock();
@@ -1675,7 +2223,35 @@ test("an Antigravity CLI limit that names no model passes over its model's group
   assert.equal(pool.runOn("s-argon").id, "ag1");
 });
 
-test("an Antigravity CLI account's nearly full Claude / GPT five hours does not move its Gemini sessions off it; a window due to refill counts as refilled", () => {
+test("an Antigravity CLI session stays on its account when quota is temporarily unavailable even if cheapToLeave is true", () => {
+  const models = ["gemini-4-neon"];
+  const { pool, t, session } = agyPool(models);
+  t.compacted = true;
+  session("s-gem", "gemini-4-neon", "ag1");
+  let ag1Check: "ok" | "failed" = "ok";
+  pool.setHealth((id) => ({
+    account: id,
+    check: { state: id === "ag1" ? ag1Check : "ok", detail: "ok", models, checkedAt: 9_000 },
+    quota:
+      id === "ag1"
+        ? { state: "unavailable", windows: [], detail: "无法连接服务商", checkedAt: 10_000 }
+        : {
+            state: "ok",
+            checkedAt: 10_000,
+            windows: [
+              { label: "5 小时 · Gemini", usedPercent: 5, resetsAt: 200_000, minutes: 300, scope: "gemini" },
+              { label: "每周 · Gemini", usedPercent: 5, resetsAt: 900_000, minutes: 10080, scope: "gemini" },
+            ],
+          },
+  }));
+  // Even with cheapToLeave (recentlyCompacted=true) and another nearly empty account, stays on ag1 while check is ok.
+  assert.equal(pool.runOn("s-gem").id, "ag1");
+  // Once ag1's login check actually fails, moves immediately.
+  ag1Check = "failed";
+  assert.equal(pool.runOn("s-gem").id, "ag2");
+});
+
+test("an Antigravity CLI account's used-up Claude / GPT five hours does not move its Gemini sessions off it, and a nearly full one moves none; a window due to refill counts as refilled", () => {
   const models = ["gemini-4-carbon-medium", "claude-opus-5-5-medium"];
   const { pool, t, session } = agyPool(models);
   const hour = 60 * 60 * 1000;
@@ -1689,12 +2265,18 @@ test("an Antigravity CLI account's nearly full Claude / GPT five hours does not 
       { label: "每周 · Claude / GPT", usedPercent: 40, resetsAt: 100 * hour, minutes: 10080, scope: "3p" },
     ],
   });
-  pool.setHealth((id) => ({ check: { state: "ok", models }, quota: id === "ag1" ? quota(20, 95) : quota(20, 10) }));
+  let p5h = 95;
+  pool.setHealth((id) => ({ check: { state: "ok", models }, quota: id === "ag1" ? quota(20, p5h) : quota(20, 10) }));
   t.compacted = true;
   session("s-gemini", "gemini-4-carbon-medium");
   session("s-claude", "claude-opus-5-5-medium");
   assert.equal(pool.runOn("s-gemini").id, "ag1");
-  // Its Claude session, where that five hours does weigh, moves as before (it loses little: just compacted).
+  // Its Claude session, where that five hours does weigh, stays too: a nearly full window alone moves nothing, even
+  // when leaving loses little (just compacted).
+  assert.equal(pool.runOn("s-claude").id, "ag1");
+  // That five hours used up: the Claude session moves, the Gemini one stays.
+  p5h = 100;
+  assert.equal(pool.runOn("s-gemini").id, "ag1");
   assert.equal(pool.runOn("s-claude").id, "ag2");
 
   // Read before its five hours refilled: due by now, it is not crowded and weighs as a whole window again.
@@ -2441,6 +3023,115 @@ test("agy subscription falls back to google-vertex when spent (notifying billedF
   assert.equal(sessions.get("s-fb").profile, "ag-sub");
 });
 
+test("agy scopeSpent is not cleared by a near-exhausted or unavailable quota poll, and Vertex fallback does not return to a near-exhausted subscription", () => {
+  const sa = JSON.stringify({
+    type: "service_account",
+    project_id: "proj-thrash",
+    client_email: "bot@proj-thrash.iam.gserviceaccount.com",
+    private_key: "-----BEGIN PRIVATE KEY-----\nk\n-----END PRIVATE KEY-----\n",
+  });
+  const cfg = hubConfig(
+    {
+      profiles: [
+        { id: "ag-sub1", name: "Sub 1", runtime: "agy", home: "/h/sub1", access: { kind: "subscription" }, models: ["gemini-4-neon", "claude-opus-5-5"] },
+        { id: "ag-sub2", name: "Sub 2", runtime: "agy", home: "/h/sub2", access: { kind: "subscription" }, models: ["gemini-4-neon", "claude-opus-5-5"] },
+        { id: "ag-vertex", name: "Google Vertex AI", home: "/h/vx", access: { kind: "api-provider", provider: "google-vertex", key: sa }, models: ["gemini-4-neon"] },
+      ],
+    },
+    "/x",
+  );
+  const sessions = new Map<string, any>([
+    ["s-gem", { key: "s-gem", runtime: "agy", profile: "ag-sub1", profilePinned: false, model: "gemini-4-neon", effort: "medium" }],
+    ["s-3p", { key: "s-3p", runtime: "agy", profile: "ag-sub1", profilePinned: false, model: "claude-opus-5-5", effort: "medium" }],
+  ]);
+  let now = 10_000;
+  const hour = 60 * 60 * 1000;
+  const agyQuota = (checkedAt: number, gemWeek: number, gemReset = now + 76 * hour, p3Week = 20) => ({
+    state: "ok",
+    checkedAt,
+    windows: [
+      { label: "每周 · Gemini", usedPercent: gemWeek, resetsAt: gemReset, minutes: 10080, scope: "gemini" },
+      { label: "5 小时 · Gemini", usedPercent: 2, resetsAt: now + 3 * hour, minutes: 300, scope: "gemini" },
+      { label: "每周 · Claude / GPT", usedPercent: p3Week, resetsAt: now + 76 * hour, minutes: 10080, scope: "3p" },
+      { label: "5 小时 · Claude / GPT", usedPercent: 5, resetsAt: now + 3 * hour, minutes: 300, scope: "3p" },
+    ],
+  });
+  let sub1Quota: any = agyQuota(9_000, 99);
+  let sub2Quota: any = agyQuota(9_000, 100);
+  const pool = new SessionAccounts({
+    config: () => cfg,
+    store: {
+      getSession: (k: string) => sessions.get(k),
+      setSessionProfile: (k: string, p: string, pinned: boolean) => {
+        const row = sessions.get(k);
+        if (row) {
+          row.profile = p;
+          row.profilePinned = pinned;
+        }
+      },
+      lastTurn: () => ({ endedAt: 1000 }),
+      recentlyCompacted: () => false,
+      compactionsReady: () => false,
+      lastContexts: () => [],
+      compactionPoints: () => new Map(),
+    } as never,
+    running: () => [],
+    clock: { currentTimeMillisUnsafe: () => now } as never,
+  });
+  pool.setHealth((id) => ({
+    account: id,
+    check: { state: "ok", detail: "ok", models: id === "ag-vertex" ? ["gemini-4-neon"] : ["gemini-4-neon", "claude-opus-5-5"], checkedAt: 9_000 },
+    quota: id === "ag-sub1" ? sub1Quota : id === "ag-sub2" ? sub2Quota : { state: "unsupported", windows: [], checkedAt: 9_000 },
+  }));
+
+  // Sub 1 at 99% hits Individual quota reached -> moves to Google Vertex AI (Sub 2 is 100%).
+  assert.deepEqual(pool.spend("s-gem", "ag-sub1"), ["Sub 1", "Google Vertex AI"]);
+  assert.equal(sessions.get("s-gem").profile, "ag-vertex");
+  // The other group (Claude / GPT) on Sub 1 is still unaffected.
+  assert.equal(pool.runOn("s-3p").id, "ag-sub1");
+
+  // 5 minutes later, quota polls return 99%, unavailable, 100%, and bounce back to 98% / 99%:
+  // neither clears Sub 1's scopeSpent nor pulls the Vertex session onto near-exhausted Sub 2 (99% / 98% / 96%).
+  now += 5 * 60_000;
+  sub1Quota = agyQuota(now, 99);
+  sub2Quota = agyQuota(now, 99);
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex", "99% poll does not clear scopeSpent or pull off Vertex");
+
+  now += 5 * 60_000;
+  sub1Quota = { state: "unavailable", windows: [], checkedAt: now };
+  sub2Quota = agyQuota(now, 96);
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex", "unavailable poll does not clear scopeSpent and 96% Sub 2 stays too full");
+
+  // Sub 1 briefly reads 100% then drips back to 98%: scopeSpent was not prematurely deleted at 100%.
+  now += 5 * 60_000;
+  sub1Quota = agyQuota(now, 100);
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex");
+  now += 5 * 60_000;
+  sub1Quota = agyQuota(now, 98);
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex", "100% -> 98% drip does not clear scopeSpent");
+
+  // Even after SPENT_FOR_MS (1h) expires, Vertex does not jump back to 98% Sub 1.
+  now += hour + 1000;
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex", "expired scopeSpent still does not return off Vertex to 98% subscription");
+
+  // Once Sub 2 genuinely recovers to <= 95% (at least 5% headroom), runOn returns from Vertex immediately.
+  sub2Quota = agyQuota(now, 95);
+  assert.equal(pool.runOn("s-gem").id, "ag-sub2");
+  assert.equal(sessions.get("s-gem").profile, "ag-sub2");
+
+  // Returning to Sub 1 when its weekly window resets (resetsAt <= now) clears scopeSpent immediately on a newer poll.
+  sessions.get("s-gem").profile = "ag-sub1";
+  const resetAt = now + 20 * 60_000;
+  sub1Quota = agyQuota(now, 99, resetAt);
+  sub2Quota = agyQuota(now, 100);
+  assert.deepEqual(pool.spend("s-gem", "ag-sub1"), ["Sub 1", "Google Vertex AI"]);
+  now += 5 * 60_000;
+  sub1Quota = agyQuota(now, 100, resetAt);
+  assert.equal(pool.runOn("s-gem").id, "ag-vertex");
+  now = resetAt + 1000;
+  assert.equal(pool.runOn("s-gem").id, "ag-sub1", "past resetsAt with checked > at clears scopeSpent and returns off Vertex");
+});
+
 test("agy is given the skills that fit beside the station's tools: the session's own first, then the shared ones smallest first", async () => {
   assert.equal(agySkillBytes("---\nname: a\ndescription: bb\n---\nbody that is not declared", "/w/.agent/skills/a/SKILL.md"), "name: a\ndescription: bb".length + "/w/.agent/skills/a/SKILL.md".length + 64);
   const { kept, left } = agySkillsFitted([
@@ -2471,6 +3162,34 @@ test("agy is given the skills that fit beside the station's tools: the session's
     const bytes = given.reduce((n, name) => n + agySkillBytes(readFileSync(join(ws, ".agent", "skills", name, "SKILL.md"), "utf8"), join(ws, ".agent", "skills", name, "SKILL.md")), 0);
     assert.ok(given.length > 10 && given.length < 149, `${given.length} given`);
     assert.ok(bytes <= AGY_SKILL_BUDGET, `${bytes} bytes`);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+    rmSync(shared, { recursive: true, force: true });
+  }
+});
+
+test("refreshAgySkillLinks relinks materialized .agent/skills hard links after atomic rename and prunes removed skills", async () => {
+  const ws = mkdtempSync(join(tmpdir(), "agy-refresh-ws-"));
+  const shared = mkdtempSync(join(tmpdir(), "agy-refresh-shared-"));
+  try {
+    mkdirSync(join(shared, "alpha"), { recursive: true });
+    mkdirSync(join(shared, "beta"), { recursive: true });
+    writeFileSync(join(shared, "alpha", "SKILL.md"), "---\nname: alpha\ndescription: v1\n---\nold body\n");
+    writeFileSync(join(shared, "beta", "SKILL.md"), "---\nname: beta\ndescription: keep\n---\n");
+    await agySkills(ws, shared);
+
+    const alphaDst = join(ws, ".agent", "skills", "alpha", "SKILL.md");
+    assert.equal(readFileSync(alphaDst, "utf8"), "---\nname: alpha\ndescription: v1\n---\nold body\n");
+
+    // Atomic rename creates a new inode, leaving the session's hard link pointing at the old version until refreshed.
+    writeFileSync(join(shared, "alpha", "SKILL.md.tmp"), "---\nname: alpha\ndescription: v2\n---\nnew body\n");
+    renameSync(join(shared, "alpha", "SKILL.md.tmp"), join(shared, "alpha", "SKILL.md"));
+    rmSync(join(shared, "beta"), { recursive: true, force: true });
+
+    await refreshAgySkillLinks(ws, shared);
+    assert.equal(readFileSync(alphaDst, "utf8"), "---\nname: alpha\ndescription: v2\n---\nnew body\n");
+    assert.equal(statSync(alphaDst).ino, statSync(join(shared, "alpha", "SKILL.md")).ino);
+    assert.equal(existsSync(join(ws, ".agent", "skills", "beta")), false);
   } finally {
     rmSync(ws, { recursive: true, force: true });
     rmSync(shared, { recursive: true, force: true });
@@ -2630,4 +3349,66 @@ test("Antigravity dispose waits for in-flight stateDir removal triggered by exit
   for (let i = 0; i < 200; i++) writeFileSync(join(stateDir, `pad-${i}.tmp`), "x");
   await s.dispose();
   assert.equal(existsSync(stateDir), false, "dispose must await stateDir removal started by exited()");
+});
+
+test("Antigravity textOnly session isolates cwd, drops approvals, cancels permissions, skips transcript, and cleans up files on dispose", async () => {
+  const { options, events, driver, dump } = setup();
+  const s = await driver.open({ ...options, mcpUrl: "", mcpToken: "", textOnly: true }, (e) => events.push(e));
+  const started = JSON.parse(readFileSync(dump, "utf8").trim().split("\n")[0]!);
+  assert.deepEqual(started.args, ["acp", "--gemini-dir", geminiDir(options.profile.home), "--disable-telemetry"]);
+  assert.notEqual(started.cwd, options.cwd);
+  assert.equal(existsSync(started.cwd), true);
+  const opened = rpc(dump).find((m) => m.method === "session/new").params;
+  assert.deepEqual(opened.mcpServers, []);
+  assert.equal(realpathSync(opened.cwd), realpathSync(started.cwd));
+  await s.prompt("ask-permission");
+  await until(() => ended(events).length === 1);
+  const permReply = rpc(dump).find((m) => m.id === "perm-1");
+  assert.deepEqual(permReply?.result, { outcome: { outcome: "cancelled" } });
+  const id = s.id();
+  const transcriptFile = join(agyHome(options.profile.home), "sessions", `${id}.jsonl`);
+  assert.equal(existsSync(transcriptFile), false);
+  const cli = join(geminiDir(options.profile.home), "antigravity-cli");
+  const dbFile = join(cli, "conversations", `${id}.db`);
+  const annFile = join(cli, "annotations", `${id}.pbtxt`);
+  const brainDir = join(cli, "brain", id);
+  mkdirSync(join(cli, "annotations"), { recursive: true });
+  mkdirSync(brainDir, { recursive: true });
+  writeFileSync(annFile, "annotation");
+  writeFileSync(join(brainDir, "note.md"), "note");
+  assert.equal(existsSync(dbFile), true);
+  await s.dispose();
+  assert.equal(existsSync(started.cwd), false);
+  assert.equal(existsSync(dbFile), false);
+  assert.equal(existsSync(annFile), false);
+  assert.equal(existsSync(brainDir), false);
+});
+
+test("Antigravity open() throws ModelUnsupportedError (not AgyNoCatalog) when non-empty availableModels omits the requested model or session/set_model returns Unknown model ID", async () => {
+  // 1. Non-empty availableModels omits claude-opus-5-5 -> immediate ModelUnsupportedError without sending session/set_model
+  const { options, events, driver, dump } = setup();
+  let missingErr: unknown = null;
+  await driver.open({ ...options, model: "claude-opus-5-5" }, (e) => events.push(e)).then(
+    () => assert.fail("expected ModelUnsupportedError"),
+    (e) => (missingErr = e),
+  );
+  assert.ok(missingErr instanceof ModelUnsupportedError, String(missingErr));
+  assert.ok(!(missingErr instanceof AgyNoCatalog));
+  assert.equal((missingErr as ModelUnsupportedError).profileId, options.profile.id);
+  assert.match((missingErr as Error).message, /Unknown model ID: claude-opus-5-5/);
+  assert.equal(rpc(dump).filter((m) => m.method === "session/set_model").length, 0, "no doomed session/set_model RPC when catalog already omits the model");
+  assert.equal(isNonSessionOpenError(missingErr), true, "resume must not fall back to a fresh open on the same profile");
+
+  // 2. Model is listed in availableModels, but session/set_model rejects it with Unknown model ID -> ModelUnsupportedError
+  const rejected = setup({ FAKE_AGY_REJECT_SET_MODEL: "gemini-3.1-pro" });
+  let setErr: unknown = null;
+  await rejected.driver.open({ ...rejected.options, model: "gemini-3.1-pro" }, (e) => rejected.events.push(e)).then(
+    () => assert.fail("expected ModelUnsupportedError"),
+    (e) => (setErr = e),
+  );
+  assert.ok(setErr instanceof ModelUnsupportedError, String(setErr));
+  assert.equal((setErr as ModelUnsupportedError).profileId, rejected.options.profile.id);
+  assert.match((setErr as Error).message, /Unknown model ID: gemini-3\.1-pro/);
+  assert.equal(rpc(rejected.dump).filter((m) => m.method === "session/set_model").length, 1);
+  assert.equal(isNonSessionOpenError(setErr), true);
 });

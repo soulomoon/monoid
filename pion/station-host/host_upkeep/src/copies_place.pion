@@ -1,0 +1,367 @@
+import "base_codec"
+import "crypto"
+import "station_common"
+import "station_replica"
+import "station_sys"
+
+// The copies this station keeps of the other stations of its workspaces (station/src/replica/places.ts `FolderPlace`):
+// `<data>/replicas/<ws>/<origin>/<gen>/{head.json,log/<batch>}` and `<data>/replicas/<ws>/<origin>/files/<hash>`, held
+// opaquely. A batch and a file are never written over (what each holds is what its name says), a head never goes back
+// and names only what is here, and only the station a copy is of says what of it goes. Every path is made of names the
+// format's patterns admit, and every file is read, written and removed through descriptors opened from the root a part
+// at a time without following a link. One thread (`copies_serve.pion`) writes here.
+
+// A batch, a head or a listing at most (peers.ts `MOST`); a head at most.
+let KEPT_MOST : Int = 268435456
+let HEAD_MOST : Int = 16777216
+
+pub fn kept_root(data : String) -> String { data + "/replicas" }
+
+// `<base36 time>-<hex>`: when a generation was begun (format.ts `genMade`).
+pub fn gen_made(gen : String) -> Int64 {
+  let mut n = 0L
+  for i in 0..<gen.length() {
+    let c = gen.code_unit_at(i)
+    if c == 45 { return n }
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 122 { c - 87 } else { return n }
+    n = n * 36L + d.to_int64()
+  }
+  n
+}
+
+fn sorted_gens(gens : Array[station_replica::Holding]) -> Array[station_replica::Holding] {
+  let out : Array[station_replica::Holding] = []
+  for g in gens { out.push(g) }
+  // (by when each was begun, then by name: insertion, a station keeps few generations)
+  for i in 1..<out.length() {
+    let mut j = i
+    while j > 0 {
+      let (a, b) = (out[j - 1], out[j])
+      let (ma, mb) = (gen_made(a.gen), gen_made(b.gen))
+      if ma < mb || (ma == mb && station_replica::str_cmp(a.gen, b.gen) <= 0) { break }
+      out[j - 1] = b
+      out[j] = a
+      j -= 1
+    }
+  }
+  out
+}
+
+// Whether a copy's workspace and station are names (every public entry checks them first).
+fn copy_named(ws : String, origin : String) -> Result[Unit, String] {
+  if !station_replica::is_workspace(ws) || !station_replica::is_station(origin) { return Err("not a copy's name") }
+  Ok(())
+}
+
+// Whether no part of `rel` under `root` is a link (or a parent not a directory): listed and looked at as it is.
+fn no_link_along(root : String, rel : String) -> Bool {
+  let parts = rel.split("/")
+  let mut cur = root
+  for i in 0..<parts.length() {
+    if parts[i] == "" { continue }
+    cur = cur + "/" + parts[i]
+    match stat(cur).kind {
+      0 => return true
+      1 => ()
+      2 => if i + 1 < parts.length() { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+fn is_file_under(root : String, rel : String) -> Bool {
+  if !no_link_along(root, rel) { return false }
+  stat(root + "/" + rel).kind == 2
+}
+
+// The bytes of a regular file kept under `root`, at most `most`, read through one descriptor opened without following
+// a link at any part; None where it is not there.
+fn read_under(root : String, rel : String, most : Int) -> Result[Option[Bytes], String] {
+  match station_sys::read_file_under_nofollow_capped(root, rel, most.to_int64()) {
+    Ok(b) => Ok(Some(b))
+    Err(-2) => Ok(None)
+    Err(-6) => Err("too large")
+    // (a directory or other no-file in its place)
+    Err(-4) => Err("not a file: " + rel)
+    // (a directory on the way not there yet is nothing there; a link is refused)
+    Err(-5) => if no_link_along(root, rel) && !is_file_under(root, rel) { Ok(None) } else { Err("a link in a copy's path") }
+    Err(_) => Err("unreadable: " + rel)
+  }
+}
+
+fn own_file_location(path : String, win : Bool) -> Option[(String,String)] {
+  let clean = slashed_on(path,win)
+  let parts = clean.split("/")
+  let name = parts[parts.length() - 1]
+  let letter = if clean.length() > 0 { clean.code_unit_at(0) | 32 } else { 0 }
+  let drive = win && letter >= 97 && letter <= 122 && clean.length() >= 3 && clean.slice(1,3) == ":/"
+  if !(clean.starts_with("/") || drive) || name == "" || name == "." || name == ".." || clean.contains("\x00") { return None }
+  let slash = clean.length() - name.length() - 1
+  let end = if slash == 0 || (drive && slash == 2) { slash + 1 } else { slash }
+  Some((clean.slice(0,end),name))
+}
+
+// A file of this station's own (a batch of its copy, a file the export named, which the export alone says may go:
+// path_guard.pion `export_attachment_allowed`), at most `most`, read as Node's sender reads it (verified-file.ts
+// `openVerifiedFile`): its directory as it really is, the file itself opened without following a link and checked
+// regular on that one descriptor; None where it is not there. What is sent of it is checked by its hash as read.
+fn read_own(path : String, most : Int) -> Result[Option[Bytes], String] {
+  let (dir,name) = match own_file_location(path,windows()) {
+    Some(loc) => loc
+    None => return Err("not a file: " + path)
+  }
+  match real_path(dir) {
+    Some(r) => read_under(r, name, most)
+    None => if stat(dir).kind == 0 { Ok(None) } else { Err("unreadable: " + path) }
+  }
+}
+
+// The data directory as it really is, a link in its name resolved (once, as the copies start).
+pub fn real_data(data : String) -> String { real_path(data).unwrap_or(data) }
+
+fn real_path(path : String) -> Option[String] { real(path) }
+
+// The names in a directory kept under `root`: none where it is not there; one that cannot be read (or is reached
+// through a link) is an error, never taken for an empty one (places.ts `#listStrict`).
+fn names_strict(root : String, rel : String) -> Result[Array[String], String] {
+  if !no_link_along(root, rel) { return Err("a link in a copy's path") }
+  match stat(root + "/" + rel).kind {
+    0 => Ok([])
+    1 => match station_sys::read_dir(root + "/" + rel) { Some(xs) => Ok(xs); None => Err("unreadable: " + rel) }
+    _ => Err("not a directory: " + rel)
+  }
+}
+
+// The same for listing what is kept (places.ts `#list`): one that cannot be read lists nothing.
+fn names_under(root : String, rel : String) -> Array[String] { names_strict(root, rel).unwrap_or([]) }
+
+// Written beside and renamed into place, synced: whole or not at all (places.ts `#whole`), its directories made from
+// the root a part at a time, none of them a link.
+fn whole(w : World, root : String, rel : String, bytes : Bytes) -> Result[Unit, String] {
+  if !fs_mkdir_p(w, root) { return Err("cannot make " + root) }
+  match station_sys::write_atomic_under_nofollow(root, rel, bytes, mode=420) {
+    Ok(_) => Ok(())
+    Err(-5) => Err("a link in a copy's path")
+    Err(_) => Err("cannot write " + rel)
+  }
+}
+
+fn gone_under(root : String, rel : String) -> Unit { let _ = station_sys::unlink_under_nofollow(root, rel) }
+
+fn parse_head(bytes : Bytes) -> Option[station_replica::Head] {
+  match base_codec::json_parse(bytes.to_string()) {
+    Ok(j) => station_replica::as_head(j)
+    Err(_) => None
+  }
+}
+
+// The head of generation `gen` of a copy, read strictly: None only where there is none; one that cannot be read, does
+// not read as a head or is another copy's is an error.
+fn strict_head(root : String, ws : String, origin : String, gen : String) -> Result[Option[station_replica::Head], String] {
+  match read_under(root, ws + "/" + origin + "/" + gen + "/head.json", HEAD_MOST)? {
+    None => Ok(None)
+    Some(b) => match parse_head(b) {
+      Some(h) if h.gen == gen && h.origin == origin && h.workspace == ws => Ok(Some(h))
+      _ => Err("corrupted head.json for " + ws + "/" + origin + "/" + gen)
+    }
+  }
+}
+
+// What is kept of `origin`'s copy in `ws`: each generation's head and batches, and the files (places.ts `held`).
+pub fn kept_held(root : String, ws : String, origin : String) -> station_replica::Held {
+  if copy_named(ws, origin).is_err() { return station_replica::nothing_held() }
+  let base = ws + "/" + origin
+  let gens : Array[station_replica::Holding] = []
+  for gen in names_under(root, base) {
+    if !station_replica::is_gen(gen) { continue }
+    let batches : Array[String] = []
+    for b in station_replica::sort_strings(names_under(root, base + "/" + gen + "/log")) {
+      if station_replica::is_batch(b) { batches.push(b) }
+    }
+    let head = match strict_head(root, ws, origin, gen) { Ok(h) => h; Err(_) => None }
+    gens.push(station_replica::Holding::{gen:gen,head:head,batches:batches})
+  }
+  let files : Array[String] = []
+  for f in names_under(root, base + "/files") { if station_replica::is_hash(f) { files.push(f) } }
+  station_replica::Held::{gens:sorted_gens(gens),files:files,has_unverified_head:false,unverified_gens:[]}
+}
+
+pub fn held_json(held : station_replica::Held) -> base_codec::Json {
+  let gens : Array[base_codec::Json] = []
+  for g in held.gens {
+    let batches : Array[base_codec::Json] = []
+    for b in g.batches { batches.push(base_codec::json_str(b)) }
+    let head = match g.head { Some(h) => station_replica::head_to_json(h); None => base_codec::json_null() }
+    gens.push(base_codec::json_obj([("gen",base_codec::json_str(g.gen)),("head",head),("batches",base_codec::json_arr(batches))]))
+  }
+  let files : Array[base_codec::Json] = []
+  for f in held.files { files.push(base_codec::json_str(f)) }
+  base_codec::json_obj([("gens",base_codec::json_arr(gens)),("files",base_codec::json_arr(files))])
+}
+
+// Every station whose copies are kept here in `ws`, each generation's head (places.ts `origins`).
+pub fn kept_origins(root : String, ws : String) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  if !station_replica::is_workspace(ws) { return base_codec::json_arr(out) }
+  for origin in station_replica::sort_strings(names_under(root, ws)) {
+    if !station_replica::is_station(origin) { continue }
+    let heads : Array[base_codec::Json] = []
+    for g in kept_held(root, ws, origin).gens { match g.head { Some(h) => heads.push(station_replica::head_to_json(h)); None => () } }
+    if heads.length() > 0 { out.push(base_codec::json_obj([("origin",base_codec::json_str(origin)),("heads",base_codec::json_arr(heads))])) }
+  }
+  base_codec::json_arr(out)
+}
+
+fn file_map_union(h : station_replica::Head, more : Option[Map[String,Int64]]) -> Map[String,Int64] {
+  let out : Map[String,Int64] = Map::new()
+  match h.transcript_files { Some(tf) => { for k in tf.keys() { out.set(k,tf[k]) } }; None => () }
+  match more { Some(m) => { for k in m.keys() { out.set(k,m[k]) } }; None => () }
+  out
+}
+
+// A head's manifest as it is kept here, every part of it read (places.ts `#resolveHeadManifest`): its chunks, and
+// every object it is made of (its root and leaves, manifest.ts `manifestAllRefs` less the chunks).
+fn manifest_of(root : String, base : String, h : station_replica::Head) -> Result[Option[(Map[String,Int64], Array[String])], String] {
+  match h.transcript_manifest {
+    None => Ok(None)
+    Some(m) => {
+      let loaded = station_replica::load_transcript_manifest(m, fn(hash : String, most : Int) -> Result[Option[Bytes], String] {
+        if !station_replica::is_hash(hash) { return Err("not a hash") }
+        read_under(root, base + "/files/" + hash, most)
+      })?
+      let parts = [loaded.root_hash]
+      for l in loaded.leaf_hashes { parts.push(l) }
+      Ok(Some((loaded.files, parts)))
+    }
+  }
+}
+
+fn chunks_of(m : Option[(Map[String,Int64], Array[String])]) -> Option[Map[String,Int64]] {
+  match m { Some((files, _)) => Some(files); None => None }
+}
+
+// A batch or a head put in (places.ts `put`): a batch is never written over; a head names only batches and transcript
+// chunks here, is never older than the one held, and one of the same `to` replaces only a partial one it covers.
+pub fn kept_put(w : World, root : String, ws : String, origin : String, gen : String, kind : String, name : String, bytes : Bytes) -> Result[Unit, String] {
+  copy_named(ws, origin)?
+  if !station_replica::is_gen(gen) { return Err("not a copy's name") }
+  let base = ws + "/" + origin
+  if kind == "batch" {
+    if !station_replica::is_batch(name) { return Err("not a batch's name") }
+    if bytes.length() > KEPT_MOST { return Err("too large") }
+    if is_file_under(root, base + "/" + gen + "/log/" + name) { return Ok(()) }
+    return whole(w, root, base + "/" + gen + "/log/" + name, bytes)
+  }
+  if kind != "head" { return Err("not a kind of copy") }
+  if bytes.length() > HEAD_MOST { return Err("too large") }
+  let head = match parse_head(bytes) { Some(h) => h; None => return Err("not a head of this copy") }
+  if head.gen != gen || head.origin != origin || head.workspace != ws { return Err("not a head of this copy") }
+  if head.partial && head.transcript_manifest is Some(_) { return Err("partial head must not reference transcriptManifest") }
+  let was = strict_head(root, ws, origin, gen)?
+  match was { Some(prev) if prev.to > head.to => return Ok(()); _ => () }
+  for b in head.batches {
+    if !station_replica::is_batch(b) || !is_file_under(root, base + "/" + gen + "/log/" + b) { return Err("batch " + b + " is not here yet") }
+  }
+  let incoming = match manifest_of(root, base, head) {
+    Ok(m) => chunks_of(m)
+    Err(_) => return Err("transcript manifest could not be resolved")
+  }
+  match incoming {
+    Some(m) => { for c in m.keys() { if !is_file_under(root, base + "/files/" + c) { return Err("transcript chunk " + c + " is not here yet") } } }
+    None => ()
+  }
+  match was {
+    Some(prev) if prev.to == head.to => {
+      let existing = match manifest_of(root, base, prev) {
+        Ok(m) => file_map_union(prev, chunks_of(m))
+        Err(_) => return Err("head conflict: existing same-to head manifest unreadable")
+      }
+      let incoming_tf = file_map_union(head, incoming)
+      let same_core = station_replica::same_batches(head.batches, prev.batches) && station_replica::same_file_map(head.files, prev.files)
+      if !prev.partial {
+        if same_core && station_replica::is_subset_file_map(incoming_tf, existing) { return Ok(()) }
+        return Err("head conflict: existing same-to full head does not cover incoming head")
+      }
+      if !same_core || !station_replica::is_subset_file_map(existing, incoming_tf) {
+        return Err("head conflict: incoming head does not cover existing same-to partial head")
+      }
+    }
+    _ => ()
+  }
+  whole(w, root, base + "/" + gen + "/head.json", bytes)
+}
+
+// A file put in by its hash, checked before it is published (places.ts `putFileFrom`).
+pub fn kept_put_file(w : World, root : String, ws : String, origin : String, hash : String, bytes : Bytes) -> Result[Unit, String] {
+  copy_named(ws, origin)?
+  if !station_replica::is_hash(hash) { return Err("not a file's hash") }
+  if bytes.length() > KEPT_MOST { return Err("too large") }
+  let rel = ws + "/" + origin + "/files/" + hash
+  if is_file_under(root, rel) { return Ok(()) }
+  let actual = crypto::sha256_hex(bytes)
+  if actual != hash { return Err("refusing to store CAS object with sha256 mismatch: expected " + hash + ", got " + actual) }
+  whole(w, root, rel, bytes)
+}
+
+// What the station a copy is of says goes (places.ts `drop`): batches its head of `gen` does not name, and files no
+// generation kept names (their chunks, manifests' roots and leaves). A head or manifest that cannot be read keeps
+// every batch and file.
+pub fn kept_drop(root : String, ws : String, origin : String, gen : String, batches : Array[String], files : Array[String]) -> Result[Unit, String] {
+  copy_named(ws, origin)?
+  if !station_replica::is_gen(gen) { return Err("not a copy's name") }
+  let base = ws + "/" + origin
+  let named : Map[String,Bool] = Map::new()
+  match strict_head(root, ws, origin, gen)? { Some(h) => { for b in h.batches { named.set(b,true) } }; None => () }
+  for b in batches {
+    if station_replica::is_batch(b) && !named.contains(b) { gone_under(root, base + "/" + gen + "/log/" + b) }
+  }
+  if files.length() == 0 { return Ok(()) }
+  let live : Map[String,Bool] = Map::new()
+  for g in names_strict(root, base)? {
+    if !station_replica::is_gen(g) { continue }
+    let h = match strict_head(root, ws, origin, g)? { Some(h) => h; None => continue }
+    for k in h.files.keys() { live.set(k,true) }
+    match manifest_of(root, base, h) {
+      Ok(m) => {
+        for k in file_map_union(h, chunks_of(m)).keys() { live.set(k,true) }
+        match m { Some((_, parts)) => { for p in parts { live.set(p,true) } }; None => () }
+      }
+      Err(e) => return Err("corrupted transcript manifest: " + e)
+    }
+  }
+  for f in files {
+    if station_replica::is_hash(f) && !live.contains(f) { gone_under(root, base + "/files/" + f) }
+  }
+  Ok(())
+}
+
+// A batch, a head (`gen` its generation) or a file (`gen` empty) kept here, whole; None where it is not.
+pub fn kept_read(root : String, ws : String, origin : String, gen : String, name : String) -> Result[Option[Bytes], String] {
+  copy_named(ws, origin)?
+  let base = ws + "/" + origin
+  let rel = if gen == "" {
+    if !station_replica::is_hash(name) { return Ok(None) }
+    base + "/files/" + name
+  } else if !station_replica::is_gen(gen) {
+    return Err("not a copy's name")
+  } else if name == "head.json" {
+    base + "/" + gen + "/head.json"
+  } else if station_replica::is_batch(name) {
+    base + "/" + gen + "/log/" + name
+  } else {
+    return Ok(None)
+  }
+  read_under(root, rel, KEPT_MOST)
+}
+
+// What is kept of a workspace this station left, gone (copies.ts `placesChanged`).
+pub fn kept_forget_workspaces(data : String, workspaces : Array[String]) -> Unit {
+  for root in [kept_root(data), data + "/replica/own"] {
+    for ws in station_sys::read_dir(root).unwrap_or([]) {
+      if station_replica::is_workspace(ws) && !station_common::str_array_contains(workspaces, ws) {
+        let _ = remove_tree_under_root(data, root + "/" + ws)
+      }
+    }
+  }
+}

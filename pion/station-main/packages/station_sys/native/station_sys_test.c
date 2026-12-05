@@ -53,27 +53,6 @@ static void assert_js_lower_str(const char *in, const char *expected) {
         (const uint8_t *)expected, strlen(expected));
 }
 
-#ifndef _WIN32
-static void *ro_pread_worker(void *arg) {
-    int64_t fh = *(int64_t *)arg;
-    for (int i = 0; i < 64; i++) {
-        int64_t rlen = 0;
-        int32_t rerr = -1;
-        uint8_t *chunk = (uint8_t *)sts_file_pread(fh, (int64_t)(i % 4) * 4096, 4096, &rlen, &rerr);
-        if (chunk != NULL) {
-            assert(rerr == 0);
-            for (int64_t k = 0; k < rlen; k++) {
-                assert(chunk[k] == 'B');
-            }
-            sts_free(chunk);
-        } else {
-            assert(rerr == -2);
-            break;
-        }
-    }
-    return NULL;
-}
-#endif
 
 static void test_js_lower_utf8(void) {
     // 1. Empty & ASCII fast paths
@@ -209,10 +188,6 @@ static int32_t read_i32_le(const uint8_t *p) {
     return (int32_t)v;
 }
 
-static uint16_t read_u16_le(const uint8_t *p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
 static void drain_queue(void) {
     for (;;) {
         int64_t len = 0;
@@ -311,24 +286,9 @@ static void test_win_fs_watch(void) {
     assert(sts_fs_watch_close(h) == 0);
     drain_queue();
 
-    assert(sts_unlink(f1) == 1);
+    assert(DeleteFileA(f1) != 0);
     assert(RemoveDirectoryA(dir) != 0);
     printf("  [PASS] win fs.watch (dir in-place append + close + unlink)\n");
-}
-
-static void test_win_flock(void) {
-    char dir[256], lock_path[320];
-    win_make_temp_dir(dir, sizeof(dir));
-    snprintf(lock_path, sizeof(lock_path), "%s\\test.lock", dir);
-
-    int64_t h1 = sts_flock_try(lock_path);
-    assert(h1 > 0);
-    assert(sts_flock_try(lock_path) == 0); // contended
-    assert(sts_flock_unlock(h1) == 1);
-    assert(sts_flock_unlock(h1) == 0);
-    assert(sts_unlink(lock_path) == 1);
-    assert(RemoveDirectoryA(dir) != 0);
-    printf("  [PASS] win flock (LockFileEx contention + unlock + unlink)\n");
 }
 
 static void test_win_proc_and_pty(void) {
@@ -408,84 +368,23 @@ static void test_win_proc_and_pty(void) {
     drain_queue();
     assert(sts_wait_detached_for_test(5000) == 1);
 
-    // 3. ConPTY: STS_SIG_PROBE must NOT kill the child; write + resize + close work.
-    const uint8_t pty_args[] = "/k\0echo PTY_READY\0";
-    int64_t ppid = 0;
-    int64_t ph = sts_pty_spawn(
-        501, "cmd.exe", pty_args, (int64_t)(sizeof(pty_args) - 1), NULL, 0, NULL,
-        80, 24, 0, &ppid, err, sizeof(err));
-    assert(ph > 0 && ppid > 0);
-    assert(sts_pty_kill(ph, STS_SIG_PROBE) == 1);
-    assert(sts_pty_kill(ph, STS_SIG_PROBE) == 1); // still alive after probe!
-    assert(sts_pty_resize(ph, 100, 30) == 1);
-    const char *exit_cmd = "exit\r\n";
-    assert(sts_pty_write(ph, (const uint8_t *)exit_cmd, (int64_t)strlen(exit_cmd)) == 1);
-    assert(sts_pty_close(ph) == 1);
-    drain_queue();
-    assert(sts_wait_detached_for_test(5000) == 1);
-    printf("  [PASS] win proc + full-queue close + ConPTY STS_SIG_PROBE\n");
+    printf("  [PASS] win proc + full-queue close\n");
 }
 
-static void test_win_udp_and_info(void) {
+static void test_win_info(void) {
     drain_queue();
-    assert(sts_udp_bind(600, NULL, 0, NULL) < 0);
-    assert(sts_udp_bind(600, "", 0, NULL) < 0);
-    assert(sts_udp_bind(600, "127.0.0.1", -1, NULL) < 0);
-    assert(sts_udp_bind(600, "127.0.0.1", 65536, NULL) < 0);
-    int64_t p2 = 0;
-    int64_t u2 = sts_udp_bind(602, "127.0.0.1", 0, &p2);
-    assert(u2 > 0 && p2 > 0);
-    const char *msg = "win_udp_once";
-    assert(sts_udp_send_once("127.0.0.1", (int32_t)p2, (const uint8_t *)msg, (int64_t)strlen(msg)) == 0);
-    int got = 0;
-    int64_t deadline = sth_now_ms() + 5000;
-    while (!got && sth_now_ms() < deadline) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(500, &len);
-        if (ev == NULL) continue;
-        if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 602 && len >= 14 && ev[9] == STS_EV_UDP_RECV) {
-            uint16_t src_port = read_u16_le(ev + 10);
-            uint16_t alen = read_u16_le(ev + 12);
-            assert(src_port > 0);
-            assert(len >= (int64_t)(14 + alen));
-            assert(alen == 9 && memcmp(ev + 14, "127.0.0.1", 9) == 0);
-            if (contains_substr((const char *)(ev + 14 + alen), (size_t)(len - 14 - alen), msg)) got = 1;
-        }
-        sth_free(ev);
-    }
-    assert(got == 1);
-    assert(sts_udp_close(u2) == 1);
-    assert(sts_udp_close(u2) == 0);
-    // Wait for worker exit, then drain entire queue and assert strictly 1 STS_EV_UDP_CLOSED.
-    assert(sts_wait_detached_for_test(5000) == 1);
-    int closed_cnt = 0;
-    for (;;) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(0, &len);
-        if (ev == NULL) break;
-        if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 602 && len == 10 && ev[9] == STS_EV_UDP_CLOSED) {
-            closed_cnt += 1;
-        }
-        sth_free(ev);
-    }
-    assert(closed_cnt == 1);
-
     assert(sts_os_kind() == 2);
-    assert(sts_env_set("STS_WIN_VAR", "ok_val") == 1);
+    assert(SetEnvironmentVariableA("STS_WIN_VAR", "ok_val") != 0);
     int64_t len = 0;
     char *v = (char *)sts_env_get("STS_WIN_VAR", &len);
     assert(v != NULL && len == 6 && memcmp(v, "ok_val", 6) == 0);
     sts_free(v);
-    assert(sts_env_unset("STS_WIN_VAR") == 1);
+    assert(SetEnvironmentVariableA("STS_WIN_VAR", NULL) != 0);
     assert(sts_env_get("STS_WIN_VAR", &len) == NULL);
 
     char *ms = (char *)sts_machine_stats(&len);
     assert(ms != NULL && contains_substr(ms, (size_t)len, "\"cpus\":["));
     sts_free(ms);
-
-    char *ifaces = (char *)sts_network_interfaces(&len);
-    assert(ifaces != NULL && contains_substr(ifaces, (size_t)len, "\"address\":\"127.0.0.1\""));
-    sts_free(ifaces);
 
     int32_t pids[1] = { (int32_t)GetCurrentProcessId() };
     char *usage = (char *)sts_process_usage(pids, 1, &len);
@@ -494,220 +393,19 @@ static void test_win_udp_and_info(void) {
 
     assert(sts_signal_watch(401) == 1);
     assert(sts_signal_unwatch() == 1);
-    printf("  [PASS] win udp + env + machine/ifaces/usage + signals\n");
-}
-
-static void test_win_drive_io_and_reparse(void) {
-    char dir[256];
-    win_make_temp_dir(dir, sizeof(dir));
-
-    // Exclusive directory creation: succeeds once, fails on duplicate.
-    char ex_dir[320];
-    snprintf(ex_dir, sizeof(ex_dir), "%s\\excl", dir);
-    assert(sts_mkdir_exclusive(ex_dir) == 1);
-    assert(sts_mkdir_exclusive(ex_dir) == 0);
-
-    // Target regular file for `.part` symlink reparse-point test.
-    char target_path[384], part_sym[384];
-    snprintf(target_path, sizeof(target_path), "%s\\target.bin", ex_dir);
-    snprintf(part_sym, sizeof(part_sym), "%s\\evil.part", ex_dir);
-    const char *keep = "KEEP_ME_INTACT_12345";
-    int64_t sz = 0;
-    int32_t is_short = 0;
-    assert(sts_write_at(target_path, 0, (const uint8_t *)keep, 20, 1, 0, 0, 0, 0, 1, &sz, &is_short) == 0);
-    assert(sz == 20 && is_short == 0);
-    assert(sts_sync_file(target_path) == 0);
-
-    // Directory MUST return -4 (EISDIR, POSIX parity) on read_range_meta and -5 on write_at / sync_file.
-    {
-        int64_t rlen = 0, rtot = 0, rmtime = 0;
-        int32_t rerr = 0;
-        assert(sts_write_at(ex_dir, 0, (const uint8_t *)"x", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        assert(sts_write_at(ex_dir, 0, (const uint8_t *)"x", 1, 1, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        assert(sts_sync_file(ex_dir) == -5);
-        assert(sts_read_range_meta(ex_dir, 0, 16, &rlen, &rtot, &rmtime, &rerr) == NULL && rerr == -4);
-    }
-
-    // Non-disk device (\\.\NUL) MUST return -5 across write_at / sync_file / read_range_meta.
-    {
-        int64_t rlen = 0, rtot = 0, rmtime = 0;
-        int32_t rerr = 0;
-        assert(sts_write_at("\\\\.\\NUL", 0, (const uint8_t *)"x", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        assert(sts_sync_file("\\\\.\\NUL") == -5);
-        assert(sts_read_range_meta("\\\\.\\NUL", 0, 16, &rlen, &rtot, &rmtime, &rerr) == NULL && rerr == -5);
-    }
-
-    // Read-only regular file MUST still return -3 (EACCES) on sts_write_at.
-    {
-        char ro_path[384];
-        snprintf(ro_path, sizeof(ro_path), "%s\\readonly.bin", ex_dir);
-        assert(sts_write_at(ro_path, 0, (const uint8_t *)"ro", 2, 1, 0, 0, 0, 0, 0, &sz, &is_short) == 0);
-        int wro_n = MultiByteToWideChar(CP_UTF8, 0, ro_path, -1, NULL, 0);
-        assert(wro_n > 0);
-        wchar_t *wro = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wro_n);
-        assert(wro != NULL);
-        assert(MultiByteToWideChar(CP_UTF8, 0, ro_path, -1, wro, wro_n) > 0);
-        assert(SetFileAttributesW(wro, FILE_ATTRIBUTE_READONLY) != 0);
-        assert(sts_write_at(ro_path, 0, (const uint8_t *)"x", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -3);
-        assert(SetFileAttributesW(wro, FILE_ATTRIBUTE_NORMAL) != 0);
-        free(wro);
-        assert(sts_unlink(ro_path) == 1);
-    }
-    printf("  [PASS] win drive_io (dir read -> -4 / write+sync -> -5, \\\\.\\NUL -> -5, readonly file -> -3)\n");
-
-    // Attempt to create a Windows symlink `evil.part -> target.bin`.
-    int wt_n = MultiByteToWideChar(CP_UTF8, 0, target_path, -1, NULL, 0);
-    int wl_n = MultiByteToWideChar(CP_UTF8, 0, part_sym, -1, NULL, 0);
-    assert(wt_n > 0 && wl_n > 0);
-    wchar_t *wtarget = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wt_n);
-    wchar_t *wlink = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)wl_n);
-    assert(wtarget != NULL && wlink != NULL);
-    assert(MultiByteToWideChar(CP_UTF8, 0, target_path, -1, wtarget, wt_n) > 0);
-    assert(MultiByteToWideChar(CP_UTF8, 0, part_sym, -1, wlink, wl_n) > 0);
-
-    DWORD sym_flags = 0x2; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
-    BOOLEAN sym_ok = CreateSymbolicLinkW(wlink, wtarget, sym_flags);
-    DWORD sym_err = sym_ok ? 0 : GetLastError();
-    if (!sym_ok && sym_err == ERROR_INVALID_PARAMETER) {
-        sym_ok = CreateSymbolicLinkW(wlink, wtarget, 0);
-        sym_err = sym_ok ? 0 : GetLastError();
-    }
-    if (sym_ok) {
-        // create_new != 0 MUST NOT follow or truncate target_path; must return -5.
-        assert(sts_write_at(part_sym, 0, (const uint8_t *)"X", 1, 1, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        // create_new == 0 MUST also reject reparse point with -5.
-        assert(sts_write_at(part_sym, 0, (const uint8_t *)"X", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        // sts_sync_file MUST also reject reparse point with -5.
-        assert(sts_sync_file(part_sym) == -5);
-        // Verify target_path was NOT truncated or modified.
-        int64_t rlen = 0, rtot = 0, rmtime = 0;
-        int32_t rerr = -1;
-        void *rbuf = sts_read_range_meta(target_path, 0, 32, &rlen, &rtot, &rmtime, &rerr);
-        assert(rbuf != NULL && rerr == 0 && rlen == 20 && rtot == 20);
-        assert(memcmp(rbuf, keep, 20) == 0);
-        sts_free(rbuf);
-        assert(DeleteFileW(wlink) != 0);
-        printf("  [PASS] win drive_io + reparse-point .part anti-truncate (-5)\n");
-    } else if (sym_err == ERROR_PRIVILEGE_NOT_HELD) {
-        printf("  [SKIP] win reparse-point symlink test (ERROR_PRIVILEGE_NOT_HELD)\n");
-    } else {
-        fprintf(stderr, "CreateSymbolicLinkW failed unexpectedly: err=%lu\n", (unsigned long)sym_err);
-        assert(sym_ok != 0);
-    }
-    free(wtarget);
-    free(wlink);
-
-    assert(sts_unlink(target_path) == 1);
-    assert(sts_rmdir(ex_dir) == 1);
-    assert(sts_rmdir(dir) == 1);
-}
-
-static void test_win_cli_prims(void) {
-    char dir[256];
-    win_make_temp_dir(dir, sizeof(dir));
-
-    // 200-byte basename atomic write + strict read roundtrip (independent short temp filename).
-    char name200[201];
-    memset(name200, 'a', 196);
-    memcpy(name200 + 196, ".bin", 5);
-    char long_file[512];
-    int n = snprintf(long_file, sizeof(long_file), "%s\\%s", dir, name200);
-    assert(n > 0 && (size_t)n < sizeof(long_file));
-    const uint8_t payload[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
-    assert(sts_write_file_atomic(long_file, payload, 4, -1) == 1);
-    int64_t rlen = 0;
-    int32_t rerr = 0;
-    uint8_t *got = (uint8_t *)sts_read_file_strict(long_file, &rlen, &rerr);
-    assert(got != NULL && rlen == 4 && rerr == 0 && memcmp(got, payload, 4) == 0);
-    sts_free(got);
-    assert(sts_unlink(long_file) == 1);
-
-    // Drive-relative path atomic write (e.g. "C:sf_drive_rel_test_<pid>.bin"): temp file stays on same drive.
-    {
-        int64_t cwd_len = 0;
-        char *cwd = (char *)sts_getcwd(&cwd_len);
-        assert(cwd != NULL && cwd_len >= 2 && cwd[1] == ':');
-        char drive_rel[64];
-        snprintf(drive_rel, sizeof(drive_rel), "%c:sf_drive_rel_test_%lu.bin", cwd[0], (unsigned long)GetCurrentProcessId());
-        sts_free(cwd);
-        assert(sts_write_file_atomic(drive_rel, payload, 4, -1) == 1);
-        int64_t dlen = 0;
-        int32_t derr = 0;
-        uint8_t *dgot = (uint8_t *)sts_read_file_strict(drive_rel, &dlen, &derr);
-        assert(dgot != NULL && dlen == 4 && derr == 0 && memcmp(dgot, payload, 4) == 0);
-        sts_free(dgot);
-        assert(sts_unlink(drive_rel) == 1);
-    }
-
-    // Dangling directory symlink & dangling file symlink (`sts_is_dir_symlink` without following target).
-    char dlink[320], flink[320];
-    snprintf(dlink, sizeof(dlink), "%s\\dangling_dir_link", dir);
-    snprintf(flink, sizeof(flink), "%s\\dangling_file_link", dir);
-    if (sts_symlink("nonexistent_dir_target", dlink, 1) == 1) {
-        assert(sts_is_dir_symlink(dlink) == 1);
-        assert(RemoveDirectoryA(dlink) != 0);
-    } else if (GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
-        printf("  [SKIP] win dangling dir symlink (ERROR_PRIVILEGE_NOT_HELD)\n");
-    } else {
-        fprintf(stderr, "sts_symlink(dir) failed unexpectedly: err=%lu\n", (unsigned long)GetLastError());
-        assert(0);
-    }
-    if (sts_symlink("nonexistent_file_target", flink, 0) == 1) {
-        assert(sts_is_dir_symlink(flink) == 0);
-        assert(DeleteFileA(flink) != 0);
-    } else if (GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
-        printf("  [SKIP] win dangling file symlink (ERROR_PRIVILEGE_NOT_HELD)\n");
-    } else {
-        fprintf(stderr, "sts_symlink(file) failed unexpectedly: err=%lu\n", (unsigned long)GetLastError());
-        assert(0);
-    }
-
-    assert(RemoveDirectoryA(dir) != 0);
-    printf("  [PASS] win cli prims (200B atomic write + dangling dir/file symlink)\n");
-}
-
-static void test_win_utimes_now(void) {
-    int64_t tlen = 0;
-    char *tmp = (char *)sts_tmpdir(&tlen);
-    assert(tmp != NULL && tlen > 0);
-    char dir[512], fpath[1024], miss[1024];
-    int dn = snprintf(dir, sizeof(dir), "%s\\sts-utimes-%lu", tmp, (unsigned long)GetCurrentProcessId());
-    assert(dn > 0 && dn < (int)sizeof(dir));
-    int fn = snprintf(fpath, sizeof(fpath), "%s\\file.txt", dir);
-    assert(fn > 0 && fn < (int)sizeof(fpath));
-    int mn = snprintf(miss, sizeof(miss), "%s\\missing.txt", dir);
-    assert(mn > 0 && mn < (int)sizeof(miss));
-    sts_free(tmp);
-    assert(sts_mkdir_p(dir) == 1);
-    const uint8_t msg[] = "utimes";
-    assert(sts_write_file_atomic(fpath, msg, (int64_t)(sizeof(msg) - 1), 420) == 1);
-    assert(sts_utimes_now(fpath) == 1);
-    assert(sts_utimes_now(dir) == 1);
-    assert(sts_utimes_now(miss) == 0);
-    assert(sts_utimes_now(NULL) == 0);
-    assert(sts_utimes_now("") == 0);
-    assert(DeleteFileA(fpath) != 0);
-    assert(RemoveDirectoryA(dir) != 0);
-    printf("  [PASS] win sts_utimes_now (file, dir, missing, null/empty)\n");
+    printf("  [PASS] win env + machine/usage + signals\n");
 }
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_win_fs_watch();
-    test_win_flock();
     test_win_proc_and_pty();
-    test_win_udp_and_info();
-    test_win_drive_io_and_reparse();
-    test_win_cli_prims();
-    test_win_utimes_now();
+    test_win_info();
     test_js_lower_utf8();
-    assert(sts_selftest_verified_send_cancel() == 0);
-    printf("  [PASS] verified_send cancel state machine selftest\n");
     assert(sts_wait_detached_for_test(5000) == 1);
     printf("station_sys_test (windows): ALL PASSED\n");
     return 0;
 }
-
 #else
 // ===========================================================================
 //                         POSIX TEST SUITE (Linux + macOS)
@@ -916,7 +614,7 @@ static void test_fs_watch_single_file(void) {
 
     assert(sts_fs_watch_close(h) == 1);
     drain_queue();
-    assert(sts_unlink(fmoved) == 1);
+    assert(unlink(fmoved) == 0);
     assert(rmdir(dir) == 0);
     printf("  [PASS] fs.watch (single-file append + rename + close)\n");
 }
@@ -927,8 +625,8 @@ static void test_fs_watch_single_file(void) {
 
 static void test_proc_pipes_exit_and_env_strip(void) {
     drain_queue();
-    assert(sts_env_set("MallocSpaceEfficient", "1") == 1);
-    assert(sts_env_set("STS_TEST_KEEP", "yes42") == 1);
+    assert(setenv("MallocSpaceEfficient", "1", 1) == 0);
+    assert(setenv("STS_TEST_KEEP", "yes42", 1) == 0);
 
     const char *script =
         "read line; "
@@ -1008,8 +706,8 @@ static void test_proc_pipes_exit_and_env_strip(void) {
     assert(sts_proc_kill_handle(h, STS_SIG_PROBE, 0) == -ESRCH);
 
     assert(sts_proc_close(h) == 1);
-    assert(sts_env_unset("MallocSpaceEfficient") == 1);
-    assert(sts_env_unset("STS_TEST_KEEP") == 1);
+    assert(unsetenv("MallocSpaceEfficient") == 0);
+    assert(unsetenv("STS_TEST_KEEP") == 0);
     drain_queue();
 
     // Test process group kill + signal exit reporting via handle-bound kill.
@@ -1123,7 +821,7 @@ static void test_proc_adversarial(void) {
     char err[256] = "";
 
     // 1. Explicit empty env (STS_PROC_EXPLICIT_ENV with env_len=0) MUST NOT inherit parent env.
-    assert(sts_env_set("STS_SECRET_PARENT_ENV", "leaked_if_bug") == 1);
+    assert(setenv("STS_SECRET_PARENT_ENV", "leaked_if_bug", 1) == 0);
     const char *env_script = "printf 'VAL=%s\\n' \"${STS_SECRET_PARENT_ENV:-EMPTY}\"";
     size_t el = strlen(env_script);
     uint8_t *eargs = (uint8_t *)malloc(3 + el + 1);
@@ -1158,7 +856,7 @@ static void test_proc_adversarial(void) {
     assert(got_out_eof && got_eexit && contains_substr(eout, eout_len, "VAL=EMPTY"));
     assert(!contains_substr(eout, eout_len, "leaked_if_bug"));
     assert(sts_proc_close(eh) == 1);
-    assert(sts_env_unset("STS_SECRET_PARENT_ENV") == 1);
+    assert(unsetenv("STS_SECRET_PARENT_ENV") == 0);
     drain_queue();
 
     // 2. Bare program NOT in PATH must NOT execute same-named executable in child cwd.
@@ -1172,7 +870,7 @@ static void test_proc_adversarial(void) {
         211, "sts_rogue_bin_xyz", NULL, 0, NULL, 0, dir,
         STS_PROC_PIPE_STDOUT, &rpid, err, sizeof(err));
     assert(rh < 0);
-    assert(sts_unlink(trap_bin) == 1);
+    assert(unlink(trap_bin) == 0);
     assert(rmdir(dir) == 0);
 
     // 3. Relative cwd + relative PATH must resolve without double-prefixing `work/work/bin/tool`.
@@ -1217,7 +915,7 @@ static void test_proc_adversarial(void) {
     }
     assert(got_rout_eof && got_rexit && contains_substr(rout, rout_len, "REL_PATH_OK"));
     assert(sts_proc_close(rel_h) == 1);
-    assert(sts_unlink(rtool) == 1);
+    assert(unlink(rtool) == 0);
     assert(rmdir(rbin) == 0);
     assert(rmdir(rwork) == 0);
     assert(rmdir(rdir) == 0);
@@ -1539,50 +1237,9 @@ static void test_signals(void) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Advisory file lock (flock_try / flock_unlock / unlink)
-// ---------------------------------------------------------------------------
-
-static void test_flock(void) {
-    char dir[128], lock_path[256];
-    make_temp_dir(dir, sizeof(dir));
-    snprintf(lock_path, sizeof(lock_path), "%s/test.lock", dir);
-
-    int64_t h1 = sts_flock_try(lock_path);
-    assert(h1 > 0);
-    int64_t h2 = sts_flock_try(lock_path);
-    assert(h2 == 0);
-
-    assert(sts_flock_unlock(h1) == 1);
-    assert(sts_flock_unlock(h1) == 0);
-
-    int64_t h3 = sts_flock_try(lock_path);
-    assert(h3 > 0);
-    assert(sts_flock_unlock(h3) == 1);
-
-    assert(sts_unlink(lock_path) == 1);
-    assert(sts_unlink(lock_path) == 0);
-    assert(rmdir(dir) == 0);
-    printf("  [PASS] flock (try/contention/unlock/reacquire/unlink)\n");
-}
-
 // ---------------------------------------------------------------------------
 // 6. Unix peer_process
 // ---------------------------------------------------------------------------
-
-static void test_peer_process(void) {
-    int sv[2] = { -1, -1 };
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-    int64_t len = 0;
-    char *json = (char *)sts_peer_process(sv[0], &len);
-    assert(json != NULL && len > 0);
-    char expected[64];
-    snprintf(expected, sizeof(expected), "\"pid\":%d", (int)getpid());
-    assert(contains_substr(json, (size_t)len, expected));
-    sts_free(json);
-    close(sv[0]);
-    close(sv[1]);
-    printf("  [PASS] peer_process (AF_UNIX socketpair -> self pid)\n");
-}
 
 // ---------------------------------------------------------------------------
 // 7. process_usage
@@ -1605,232 +1262,6 @@ static void test_process_usage(void) {
 // 8. PTY echo + resize + exit + early close zero-zombie
 // ---------------------------------------------------------------------------
 
-static void test_pty(void) {
-    drain_queue();
-    const char *script = "read line; echo \"PTY:$line\"; exit 0";
-    size_t slen = strlen(script);
-    uint8_t *args = (uint8_t *)malloc(3 + slen + 1);
-    memcpy(args, "-c", 3);
-    memcpy(args + 3, script, slen + 1);
-
-    int64_t pid = 0;
-    char err[256] = "";
-    int64_t h = sts_pty_spawn(
-        501, "/bin/sh", args, (int64_t)(3 + slen + 1), NULL, 0, NULL,
-        80, 24, 0, &pid, err, sizeof(err));
-    free(args);
-    assert(h > 0 && pid > 0);
-
-    assert(sts_pty_resize(h, 120, 40) == 1);
-    const char *input = "hello_pty\n";
-    assert(sts_pty_write(h, (const uint8_t *)input, (int64_t)strlen(input)) == 1);
-
-    char out[1024] = "";
-    size_t out_len = 0;
-    int got_exit = 0;
-    int32_t code = -1;
-    int64_t deadline = sth_now_ms() + 5000;
-    while ((!got_exit || !contains_substr(out, out_len, "PTY:hello_pty")) && sth_now_ms() < deadline) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(500, &len);
-        if (ev == NULL) continue;
-        if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 501 && len >= 10) {
-            if (ev[9] == STS_EV_PTY_DATA) {
-                size_t n = (size_t)(len - 10);
-                if (out_len + n < sizeof(out)) { memcpy(out + out_len, ev + 10, n); out_len += n; out[out_len] = '\0'; }
-            } else if (ev[9] == STS_EV_PTY_EXIT) {
-                code = read_i32_le(ev + 10);
-                got_exit = 1;
-            }
-        }
-        sth_free(ev);
-    }
-    assert(got_exit && code == 0);
-    assert(contains_substr(out, out_len, "PTY:hello_pty"));
-    assert(sts_pty_close(h) == 1);
-
-    // Early close on PTY child -> must still reap (zero zombie).
-    const char *zscript = "exit 0";
-    size_t zl = strlen(zscript);
-    uint8_t *zargs = (uint8_t *)malloc(3 + zl + 1);
-    memcpy(zargs, "-c", 3);
-    memcpy(zargs + 3, zscript, zl + 1);
-    int64_t zpid = 0;
-    int64_t zh = sts_pty_spawn(
-        502, "/bin/sh", zargs, (int64_t)(3 + zl + 1), NULL, 0, NULL,
-        80, 24, 0, &zpid, err, sizeof(err));
-    free(zargs);
-    assert(zh > 0 && zpid > 0);
-    assert(sts_pty_close(zh) == 1);
-
-    // Opus N2: close a PTY whose interactive child is blocked in `read x` WITHOUT killing it ->
-    // closing master_fd immediately sends SIGHUP so child exits and reaper finishes cleanly.
-    const char *iscript = "read x; echo got";
-    size_t il = strlen(iscript);
-    uint8_t *iargs = (uint8_t *)malloc(3 + il + 1);
-    memcpy(iargs, "-c", 3);
-    memcpy(iargs + 3, iscript, il + 1);
-    int64_t ipid = 0;
-    int64_t ih = sts_pty_spawn(
-        503, "/bin/sh", iargs, (int64_t)(3 + il + 1), NULL, 0, NULL,
-        80, 24, 0, &ipid, err, sizeof(err));
-    free(iargs);
-    assert(ih > 0 && ipid > 0);
-    assert(sts_pty_close(ih) == 1);
-
-    for (int i = 0; i < 100; i++) {
-        drain_queue();
-        if (sts_wait_detached_for_test(50) == 1) break;
-    }
-    test_js_lower_utf8();
-
-    {
-        char ip[128];
-        // Pure user-space literal IP & localhost checks (0 syscalls, 0 FDs).
-        assert(sts_resolve_host_for_tunnel("127.0.0.1", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("127.0.0.2", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("0.0.0.0", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("::1", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("[::1]", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("::", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("[::ffff:127.0.0.1]", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("[::ffff:127.0.0.2]", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("::ffff:0.0.0.0", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("2130706433", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("0x7f000001", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("0177.0.0.1", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("localhost", 1, ip, sizeof(ip)) == -2);
-        assert(sts_resolve_host_for_tunnel("LOCALHOST.", 1, ip, sizeof(ip)) == -2);
-        // When reject_loopback_or_unspec=0, loopback resolves cleanly to canonical literal IP.
-        assert(sts_resolve_host_for_tunnel("127.0.0.2", 0, ip, sizeof(ip)) == 1);
-        assert(strcmp(ip, "127.0.0.2") == 0);
-        assert(sts_resolve_host_for_tunnel("2130706433", 0, ip, sizeof(ip)) == 1);
-        assert(strcmp(ip, "127.0.0.1") == 0);
-        assert(sts_resolve_host_for_tunnel("[::1]", 0, ip, sizeof(ip)) == 1);
-        assert(strcmp(ip, "::1") == 0);
-        // Non-loopback literal passes even with reject_loopback_or_unspec=1.
-        assert(sts_resolve_host_for_tunnel("192.0.2.10", 1, ip, sizeof(ip)) == 1);
-        assert(strcmp(ip, "192.0.2.10") == 0);
-        // Non-literal hostname returns 0 (needs async DNS worker, never blocks sync path).
-        assert(sts_resolve_host_for_tunnel("printer.example.invalid", 1, ip, sizeof(ip)) == 0);
-
-        // Async DNS worker thread test via sth_wait (numeric hosts exercise real detached worker
-        // + getaddrinfo + STS_EV_DNS_RESOLVED without triggering platform mDNSResponder lazy sockets).
-        assert(sts_resolve_host_for_tunnel_async(9901, "127.0.0.2", 1) == 1);
-        assert(sts_resolve_host_for_tunnel_async(9902, "192.0.2.10", 1) == 1);
-        int got9901 = 0, got9902 = 0;
-        for (int iter = 0; iter < 50 && (!got9901 || !got9902); iter++) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(200, &ev_len);
-            if (ev == NULL) continue;
-            if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_DNS_RESOLVED) {
-                uint64_t eid = read_u64_le(ev + 1);
-                int32_t rc = read_i32_le(ev + 10);
-                if (eid == 9901) {
-                    assert(rc == -2);
-                    got9901 = 1;
-                } else if (eid == 9902) {
-                    assert(rc == 1);
-                    assert(ev_len == 14 + 10);
-                    assert(memcmp(ev + 14, "192.0.2.10", 10) == 0);
-                    got9902 = 1;
-                }
-            }
-            sth_free(ev);
-        }
-        assert(got9901 == 1 && got9902 == 1);
-        printf("  [PASS] resolve_host_for_tunnel (0-FD user-space literal + async DNS worker)\n");
-    }
-
-    assert(sts_wait_detached_for_test(5000) == 1);
-    drain_queue();
-    int st = 0;
-    assert(waitpid((pid_t)zpid, &st, WNOHANG) == -1 && errno == ECHILD);
-    assert(waitpid((pid_t)ipid, &st, WNOHANG) == -1 && errno == ECHILD);
-    printf("  [PASS] pty (echo, resize, exit, interactive-close SIGHUP (N2), zero-zombie)\n");
-}
-
-// ---------------------------------------------------------------------------
-// 9. UDP loopback send/recv + bind NULL/empty rejection + send_once + close
-// ---------------------------------------------------------------------------
-
-static void test_udp(void) {
-    drain_queue();
-    assert(sts_udp_bind(600, NULL, 0, NULL) < 0);
-    assert(sts_udp_bind(600, "", 0, NULL) < 0);
-    assert(sts_udp_bind(600, "127.0.0.1", -1, NULL) < 0);
-    assert(sts_udp_bind(600, "127.0.0.1", 65536, NULL) < 0);
-
-    int64_t p1 = 0, p2 = 0;
-    int64_t u1 = sts_udp_bind(601, "127.0.0.1", 0, &p1);
-    int64_t u2 = sts_udp_bind(602, "127.0.0.1", 0, &p2);
-    assert(u1 > 0 && p1 > 0);
-    assert(u2 > 0 && p2 > 0);
-
-    const char *payload = "udp_hello_lan";
-    assert(sts_udp_send_to(u1, "127.0.0.1", (int32_t)p2, (const uint8_t *)payload, (int64_t)strlen(payload)) == 0);
-
-    int got_pkt = 0;
-    int64_t deadline = sth_now_ms() + 5000;
-    while (!got_pkt && sth_now_ms() < deadline) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(500, &len);
-        if (ev == NULL) continue;
-        if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 602 && len >= 14 && ev[9] == STS_EV_UDP_RECV) {
-            uint16_t src_port = read_u16_le(ev + 10);
-            uint16_t alen = read_u16_le(ev + 12);
-            assert(src_port == (uint16_t)p1);
-            assert(len >= (int64_t)(14 + alen));
-            assert(alen == 9 && memcmp(ev + 14, "127.0.0.1", 9) == 0);
-            size_t plen = (size_t)(len - 14 - alen);
-            assert(plen == strlen(payload) && memcmp(ev + 14 + alen, payload, plen) == 0);
-            got_pkt = 1;
-        }
-        sth_free(ev);
-    }
-    assert(got_pkt);
-
-    // Ephemeral one-shot send (for mesh/lan.ts multicast/broadcast without persistent bind).
-    const char *once = "udp_send_once_ok";
-    assert(sts_udp_send_once("127.0.0.1", (int32_t)p2, (const uint8_t *)once, (int64_t)strlen(once)) == 0);
-    int got_once = 0;
-    deadline = sth_now_ms() + 5000;
-    while (!got_once && sth_now_ms() < deadline) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(500, &len);
-        if (ev == NULL) continue;
-        if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 602 && len >= 14 && ev[9] == STS_EV_UDP_RECV) {
-            if (contains_substr((const char *)ev, (size_t)len, once)) got_once = 1;
-        }
-        sth_free(ev);
-    }
-    assert(got_once);
-
-    assert(sts_udp_close(u1) == 1);
-    assert(sts_udp_close(u2) == 1);
-    assert(sts_udp_close(u2) == 0); // double close is a no-op
-    // Wait for both UDP reader threads to exit, then drain entire queue and assert strictly 1 closed per ID.
-    assert(sts_wait_detached_for_test(5000) == 1);
-    int closed_601 = 0, closed_602 = 0;
-    for (;;) {
-        int64_t len = 0;
-        uint8_t *ev = (uint8_t *)sth_wait(0, &len);
-        if (ev == NULL) break;
-        if (ev[0] == STH_EV_SYS && len == 10 && ev[9] == STS_EV_UDP_CLOSED) {
-            uint64_t eid = read_u64_le(ev + 1);
-            if (eid == 601) closed_601 += 1;
-            if (eid == 602) closed_602 += 1;
-        }
-        sth_free(ev);
-    }
-    assert(closed_601 == 1 && closed_602 == 1);
-    printf("  [PASS] udp (bind/port guard, loopback send/recv, send_once, explicit UdpClosed)\n");
-}
-
-// ---------------------------------------------------------------------------
-// 10. Machine / OS info
-// ---------------------------------------------------------------------------
-
 static void test_machine_and_os_info(void) {
     assert(sts_os_kind() == 0 || sts_os_kind() == 1);
     assert(sts_arch_kind() == 0 || sts_arch_kind() == 1);
@@ -1848,7 +1279,7 @@ static void test_machine_and_os_info(void) {
     assert(tmp != NULL && len > 0);
     sts_free(tmp);
 
-    assert(sts_env_set("STS_UNIT_VAR", "val_123") == 1);
+    assert(setenv("STS_UNIT_VAR", "val_123", 1) == 0);
     char *v = (char *)sts_env_get("STS_UNIT_VAR", &len);
     assert(v != NULL && len == 7 && memcmp(v, "val_123", 7) == 0);
     sts_free(v);
@@ -1858,7 +1289,7 @@ static void test_machine_and_os_info(void) {
     assert(contains_substr(env_all, (size_t)len, "STS_UNIT_VAR=val_123"));
     sts_free(env_all);
 
-    assert(sts_env_unset("STS_UNIT_VAR") == 1);
+    assert(unsetenv("STS_UNIT_VAR") == 0);
     v = (char *)sts_env_get("STS_UNIT_VAR", &len);
     assert(v == NULL && len == 0);
 
@@ -1894,16 +1325,7 @@ static void test_machine_and_os_info(void) {
 #endif
     sts_free(psi);
 
-    char *ifaces = (char *)sts_network_interfaces(&len);
-    assert(ifaces != NULL && len > 2);
-    assert(ifaces[0] == '[' && ifaces[len - 1] == ']');
-    assert(contains_substr(ifaces, (size_t)len, "\"address\":\"127.0.0.1\""));
-    assert(contains_substr(ifaces, (size_t)len, "\"family\":\"IPv4\""));
-    assert(contains_substr(ifaces, (size_t)len, "\"netmask\":"));
-    assert(contains_substr(ifaces, (size_t)len, "\"internal\":true"));
-    sts_free(ifaces);
-
-    printf("  [PASS] machine/os info (env, is_executable, disk_of, machine_stats, psi_pressure, network_interfaces)\n");
+    printf("  [PASS] machine/os info (env, is_executable, disk_of, machine_stats, psi_pressure)\n");
 }
 
 static void *noop_thread(void *arg) {
@@ -1940,76 +1362,10 @@ int main(void) {
     test_proc_adversarial();
     test_ctrl_channel();
     test_signals();
-    test_flock();
-    test_peer_process();
     test_process_usage();
-    test_pty();
-    test_udp();
     test_machine_and_os_info();
 
-    // Test new fs/random/signal primitives: rmdir, realpath, lstat (with ino), truncate, read_range, write_file_mode, random_bytes
     {
-        char root[256];
-        snprintf(root, sizeof(root), "/tmp/sts_fs_test_%d_%lld", (int)getpid(), (long long)sth_now_ms());
-        char sub[300], file_p[320], link_p[320];
-        snprintf(sub, sizeof(sub), "%s/a/b", root);
-        snprintf(file_p, sizeof(file_p), "%s/data.log", sub);
-        snprintf(link_p, sizeof(link_p), "%s/sym", root);
-        assert(sts_mkdir_p(sub) == 1);
-        const char *msg = "0123456789ABCDEF";
-        assert(sts_write_file_mode(file_p, (const uint8_t *)msg, 16, 0600, 0) == 1);
-        int64_t rlen = 0;
-        char *chunk = (char *)sts_read_range(file_p, 10, 6, &rlen);
-        assert(chunk != NULL && rlen == 6 && memcmp(chunk, "ABCDEF", 6) == 0);
-        sts_free(chunk);
-        int64_t llen = 0;
-        char *lst1 = (char *)sts_lstat(file_p, &llen);
-        assert(lst1 != NULL && llen > 0 && strncmp(lst1, "file|16|", 8) == 0);
-        assert(sts_truncate_in_place(file_p, 0) == 1);
-        int64_t llen2 = 0;
-        char *lst2 = (char *)sts_lstat(file_p, &llen2);
-        assert(lst2 != NULL && strncmp(lst2, "file|0|", 7) == 0);
-        sts_free(lst1);
-        sts_free(lst2);
-        assert(symlink(sub, link_p) == 0);
-        int64_t rllen = 0;
-        char *rl = (char *)sts_readlink(link_p, &rllen);
-        assert(rl != NULL && rllen == (int64_t)strlen(sub) && memcmp(rl, sub, (size_t)rllen) == 0);
-        sts_free(rl);
-        // Dangling symlink: readlink succeeds, realpath returns NULL.
-        char dangle_p[320];
-        snprintf(dangle_p, sizeof(dangle_p), "%s/dangle", root);
-        assert(symlink("/nonexistent_sts_target_xyz", dangle_p) == 0);
-        int64_t dllen = 0;
-        char *dl = (char *)sts_readlink(dangle_p, &dllen);
-        assert(dl != NULL && dllen == 27 && memcmp(dl, "/nonexistent_sts_target_xyz", 27) == 0);
-        sts_free(dl);
-        int64_t drplen = 0;
-        assert(sts_realpath(dangle_p, &drplen) == NULL);
-        assert(sts_unlink(dangle_p) == 1);
-        int64_t rplen = 0;
-        char *rp = (char *)sts_realpath(link_p, &rplen);
-        assert(rp != NULL && rplen > 0);
-        sts_free(rp);
-        int64_t dlen = 0;
-        char *ents = (char *)sts_read_dir(sub, &dlen);
-        assert(ents != NULL && dlen > 0);
-        sts_free(ents);
-        assert(sts_unlink(link_p) == 1);
-        assert(sts_unlink(file_p) == 1);
-        assert(sts_rmdir(sub) == 1);
-        char parent_a[300];
-        snprintf(parent_a, sizeof(parent_a), "%s/a", root);
-        assert(sts_rmdir(parent_a) == 1);
-        assert(sts_rmdir(root) == 1);
-
-        uint8_t r1[24], r2[24];
-        memset(r1, 0, sizeof(r1));
-        memset(r2, 0, sizeof(r2));
-        assert(sts_random_bytes(r1, 24) == 1);
-        assert(sts_random_bytes(r2, 24) == 1);
-        assert(memcmp(r1, r2, 24) != 0);
-
         // Verify STS_SIG_STOP / STS_SIG_CONT pause and resume a child without killing it.
         const char *sc_script = "sleep 30";
         size_t sc_len = strlen(sc_script);
@@ -2044,287 +1400,6 @@ int main(void) {
     }
 
     drain_queue();
-    // FD-level TOCTOU-safe read/write under root (`sts_read_under_nofollow` / `sts_write_under_nofollow`).
-    {
-        char root_dir[256];
-        snprintf(root_dir, sizeof(root_dir), "/tmp/sts-nofollow-%d", (int)getpid());
-        assert(sts_mkdir_p(root_dir) == 1);
-        const uint8_t msg1[] = "hello ";
-        const uint8_t msg2[] = "world!";
-        assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg1, 6, 0, 0600, 0) == 1);
-        assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 99, 0600, 1) == -2);
-        assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
-        // Same-offset retry and shorter overwrite at offset 0 with truncate_end=1.
-        assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
-        int64_t rlen = 0, rsz = 0;
-        void *rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
-        assert(rbuf != NULL && rlen == 12 && rsz == 12);
-        assert(memcmp(rbuf, "hello world!", 12) == 0);
-        sts_free(rbuf);
-        assert(sts_write_under_nofollow(root_dir, "sub/a.txt", (const uint8_t *)"hi", 2, 0, 0600, 1) == 1);
-        rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
-        assert(rbuf != NULL && rlen == 2 && rsz == 2 && memcmp(rbuf, "hi", 2) == 0);
-        sts_free(rbuf);
-        assert(sts_read_under_nofollow(root_dir, "../etc/passwd", 0, 16, &rlen, &rsz) == NULL);
-        char link_path[320];
-        snprintf(link_path, sizeof(link_path), "%s/sym.txt", root_dir);
-        assert(symlink("/etc/hosts", link_path) == 0);
-        assert(sts_read_under_nofollow(root_dir, "sym.txt", 0, 16, &rlen, &rsz) == NULL);
-        assert(sts_write_under_nofollow(root_dir, "sym.txt", msg1, 6, 0, 0600, 1) == 0);
-        unlink(link_path);
-        // FIFO leaf MUST fail immediately via O_NONBLOCK + !S_ISREG without hanging.
-        char fifo_path[320];
-        snprintf(fifo_path, sizeof(fifo_path), "%s/pipe.fifo", root_dir);
-        assert(mkfifo(fifo_path, 0600) == 0);
-        assert(sts_read_under_nofollow(root_dir, "pipe.fifo", 0, 16, &rlen, &rsz) == NULL);
-        assert(sts_write_under_nofollow(root_dir, "pipe.fifo", msg1, 6, 0, 0600, 1) == 0);
-        unlink(fifo_path);
-        char sub_file[320], sub_dir[320];
-        snprintf(sub_file, sizeof(sub_file), "%s/sub/a.txt", root_dir);
-        snprintf(sub_dir, sizeof(sub_dir), "%s/sub", root_dir);
-        unlink(sub_file);
-        rmdir(sub_dir);
-        rmdir(root_dir);
-    }
-
-    // Positioned DriveFs primitives: `sts_stat`, `sts_read_range_meta`, `sts_write_at`, `sts_sync_file`.
-    {
-        char drv_file[256];
-        snprintf(drv_file, sizeof(drv_file), "/tmp/sts-drive-io-%d.bin", (int)getpid());
-        unlink(drv_file);
-        int64_t sz = 0;
-        int32_t is_short = 0;
-        // Missing file without create -> -2 (ENOENT)
-        assert(sts_write_at(drv_file, 0, (const uint8_t *)"abc", 3, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -2);
-        // Create + write at offset 0
-        assert(sts_write_at(drv_file, 0, (const uint8_t *)"0123456789", 10, 1, 0, 0, 0, 0, 1, &sz, &is_short) == 0);
-        assert(sz == 10 && is_short == 0);
-        // at_least > current size -> short == 1, no write
-        assert(sts_write_at(drv_file, 10, (const uint8_t *)"ZZ", 2, 0, 1, 20, 0, 0, 0, &sz, &is_short) == 0);
-        assert(sz == 10 && is_short == 1);
-        // pwrite middle + truncate + fsync
-        assert(sts_write_at(drv_file, 4, (const uint8_t *)"ABCD", 4, 0, 1, 10, 1, 9, 1, &sz, &is_short) == 0);
-        assert(sz == 9 && is_short == 0);
-        assert(sts_sync_file(drv_file) == 0);
-        assert(sts_sync_file("/tmp/sts-drive-io-nonexistent-999999") == -2);
-        // sts_stat + sts_read_range_meta
-        int64_t st_len = 0;
-        void *st_s = sts_stat(drv_file, &st_len);
-        assert(st_s != NULL && st_len > 0 && contains_substr((const char *)st_s, (size_t)st_len, "file|9|"));
-        sts_free(st_s);
-        int64_t rlen = 0, rtot = 0, rmtime = 0;
-        int32_t rerr = -1;
-        void *r = sts_read_range_meta(drv_file, 3, 5, &rlen, &rtot, &rmtime, &rerr);
-        assert(r != NULL && rerr == 0 && rlen == 5 && rtot == 9 && rmtime > 0);
-        assert(memcmp(r, "3ABCD", 5) == 0);
-        sts_free(r);
-        // Directory rejected with -4 (EISDIR)
-        assert(sts_read_range_meta("/tmp", 0, 4, &rlen, &rtot, &rmtime, &rerr) == NULL && rerr == -4);
-        // Overflow rejected with -6
-        assert(sts_read_range_meta(drv_file, INT64_MAX - 2, 10, &rlen, &rtot, &rmtime, &rerr) == NULL && rerr == -6);
-        assert(sts_write_at(drv_file, INT64_MAX - 2, (const uint8_t *)"abc", 3, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -6);
-        // FIFO MUST fail immediately without blocking (-5 non-regular)
-        char drv_fifo[256];
-        snprintf(drv_fifo, sizeof(drv_fifo), "/tmp/sts-drive-fifo-%d.pipe", (int)getpid());
-        unlink(drv_fifo);
-        assert(mkfifo(drv_fifo, 0600) == 0);
-        assert(sts_read_range_meta(drv_fifo, 0, 8, &rlen, &rtot, &rmtime, &rerr) == NULL && rerr == -5);
-        assert(sts_write_at(drv_fifo, 0, (const uint8_t *)"x", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        assert(sts_sync_file(drv_fifo) == -5);
-        unlink(drv_fifo);
-        // `.part` symlink rejected via O_NOFOLLOW (-5)
-        char part_sym[256];
-        snprintf(part_sym, sizeof(part_sym), "/tmp/sts-drive-sym-%d.part", (int)getpid());
-        unlink(part_sym);
-        assert(symlink(drv_file, part_sym) == 0);
-        assert(sts_write_at(part_sym, 0, (const uint8_t *)"Z", 1, 0, 0, 0, 0, 0, 0, &sz, &is_short) == -5);
-        unlink(part_sym);
-        // Large offset > 4 GiB sparse pwrite + pread
-        int64_t big_off = ((int64_t)1 << 32) + 123;
-        assert(sts_write_at(drv_file, big_off, (const uint8_t *)"OVER4G!", 7, 0, 0, 0, 0, 0, 1, &sz, &is_short) == 0);
-        assert(sz == big_off + 7 && is_short == 0);
-        void *r4g = sts_read_range_meta(drv_file, big_off, 7, &rlen, &rtot, &rmtime, &rerr);
-        assert(r4g != NULL && rerr == 0 && rlen == 7 && rtot == big_off + 7);
-        assert(memcmp(r4g, "OVER4G!", 7) == 0);
-        sts_free(r4g);
-        // EACCES (-3) vs ENOENT (-2) on stat_err / lstat_err / realpath_err
-        int32_t serr = 0;
-        assert(sts_stat_err("/tmp/sts-no-such-file-999999", &st_len, &serr) == NULL && serr == -2);
-        assert(sts_lstat_err("/tmp/sts-no-such-file-999999", &st_len, &serr) == NULL && serr == -2);
-        assert(sts_realpath_err("/tmp/sts-no-such-file-999999", &st_len, &serr) == NULL && serr == -2);
-        if (geteuid() != 0) {
-            char locked_dir[256], locked_child[320];
-            snprintf(locked_dir, sizeof(locked_dir), "/tmp/sts-eacces-%d", (int)getpid());
-            snprintf(locked_child, sizeof(locked_child), "%s/secret.txt", locked_dir);
-            assert(sts_mkdir_p(locked_dir) == 1);
-            assert(sts_write_at(locked_child, 0, (const uint8_t *)"s", 1, 1, 0, 0, 0, 0, 0, &sz, &is_short) == 0);
-            assert(chmod(locked_dir, 0000) == 0);
-            assert(sts_stat_err(locked_child, &st_len, &serr) == NULL && serr == -3);
-            assert(sts_lstat_err(locked_child, &st_len, &serr) == NULL && serr == -3);
-            assert(sts_realpath_err(locked_child, &st_len, &serr) == NULL && serr == -3);
-            assert(chmod(locked_dir, 0700) == 0);
-            unlink(locked_child);
-            rmdir(locked_dir);
-        }
-        // POSIX uid / euid & sts_mkdir_exclusive
-        assert(sts_getuid() >= 0 && sts_geteuid() >= 0);
-        char excl_dir[256];
-        snprintf(excl_dir, sizeof(excl_dir), "/tmp/sts-excl-%d-%lld", (int)getpid(), (long long)sth_now_ms());
-        assert(sts_mkdir_exclusive(excl_dir) == 1);
-        assert(sts_mkdir_exclusive(excl_dir) == 0);
-        assert(sts_rmdir(excl_dir) == 1);
-        unlink(drv_file);
-    }
-
-    // 10. Atomic sts_mkdir_mode, sts_symlink, sts_getcwd, sts_read_file_strict, sts_write_file_atomic
-    {
-        int64_t cwd_len = 0;
-        char *cwd = (char *)sts_getcwd(&cwd_len);
-        assert(cwd != NULL && cwd_len > 0 && cwd[0] == '/');
-        sts_free(cwd);
-
-        char tmp_dir[256];
-        snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/sts_cli_prims_%ld", (long)getpid());
-        rmdir(tmp_dir);
-        assert(sts_mkdir_mode(tmp_dir, 0700) == 1);
-        assert(sts_mkdir_mode(tmp_dir, 0700) == -2); // EEXIST
-        struct stat dst;
-        assert(stat(tmp_dir, &dst) == 0 && (dst.st_mode & 0777) == 0700);
-
-        char sec_file[320];
-        snprintf(sec_file, sizeof(sec_file), "%s/secret.bin", tmp_dir);
-        const uint8_t bin_payload[4] = { 0x00, 0xFF, 0x7F, 0x80 };
-        assert(sts_write_file_atomic(sec_file, bin_payload, 4, 0600) == 1);
-        assert(stat(sec_file, &dst) == 0 && (dst.st_mode & 0777) == 0600 && dst.st_size == 4);
-
-        int64_t flen = 0;
-        int32_t ferr = 0;
-        uint8_t *got = (uint8_t *)sts_read_file_strict(sec_file, &flen, &ferr);
-        assert(got != NULL && flen == 4 && ferr == 0 && memcmp(got, bin_payload, 4) == 0);
-        sts_free(got);
-
-        char missing_file[320];
-        snprintf(missing_file, sizeof(missing_file), "%s/missing.bin", tmp_dir);
-        assert(sts_read_file_strict(missing_file, &flen, &ferr) == NULL && ferr == 1); // ENOENT
-
-        if (geteuid() != 0) {
-            assert(chmod(sec_file, 0000) == 0);
-            assert(sts_read_file_strict(sec_file, &flen, &ferr) == NULL && ferr == 2); // EACCES
-            assert(chmod(sec_file, 0600) == 0);
-        }
-
-        char sym_p[320];
-        snprintf(sym_p, sizeof(sym_p), "%s/link.bin", tmp_dir);
-        assert(sts_symlink("./secret.bin", sym_p, 0) == 1);
-        assert(sts_is_dir_symlink(sym_p) == 0);
-        int64_t rl_len = 0;
-        char *rl = (char *)sts_readlink(sym_p, &rl_len);
-        assert(rl != NULL && rl_len == 12 && strcmp(rl, "./secret.bin") == 0);
-        sts_free(rl);
-
-        // Long basename (240 B & 255 B = NAME_MAX) atomic write must never fail with ENAMETOOLONG.
-        const size_t long_lens[2] = { 240, 255 };
-        for (int li = 0; li < 2; li++) {
-            size_t blen = long_lens[li];
-            char bname[256];
-            memset(bname, 'x', blen - 4);
-            memcpy(bname + blen - 4, ".bin", 4);
-            bname[blen] = '\0';
-            char lpath[640];
-            snprintf(lpath, sizeof(lpath), "%s/%s", tmp_dir, bname);
-            assert(sts_write_file_atomic(lpath, bin_payload, 4, -1) == 1);
-            int64_t llen = 0;
-            int32_t lerr = 0;
-            uint8_t *lgot = (uint8_t *)sts_read_file_strict(lpath, &llen, &lerr);
-            assert(lgot != NULL && llen == 4 && lerr == 0 && memcmp(lgot, bin_payload, 4) == 0);
-            sts_free(lgot);
-            assert(unlink(lpath) == 0);
-        }
-
-        // Negative mode (-1) must respect process umask without fchmod override.
-        {
-            char um_file[320];
-            snprintf(um_file, sizeof(um_file), "%s/umask_test.cfg", tmp_dir);
-            mode_t saved_um = umask(0077);
-            assert(sts_write_file_atomic(um_file, bin_payload, 4, -1) == 1);
-            assert(stat(um_file, &dst) == 0 && (dst.st_mode & 0777) == 0600);
-            assert(unlink(um_file) == 0);
-            umask(0022);
-            assert(sts_write_file_atomic(um_file, bin_payload, 4, -1) == 1);
-            assert(stat(um_file, &dst) == 0 && (dst.st_mode & 0777) == 0644);
-            assert(unlink(um_file) == 0);
-            umask(saved_um);
-        }
-
-        unlink(sym_p);
-        unlink(sec_file);
-
-        // Single-open read-only handle (`sts_file_open_ro`/`pread`/`close`) tear-free across atomic rename
-        {
-            char fa[512], fb[512], fsym[512];
-            snprintf(fa, sizeof(fa), "%s/ro_a.bin", tmp_dir);
-            snprintf(fb, sizeof(fb), "%s/ro_b.bin", tmp_dir);
-            snprintf(fsym, sizeof(fsym), "%s/ro_sym.bin", tmp_dir);
-            const size_t sz = 512 * 1024;
-            uint8_t *buf_a = (uint8_t *)malloc(sz);
-            uint8_t *buf_b = (uint8_t *)malloc(sz);
-            assert(buf_a != NULL && buf_b != NULL);
-            memset(buf_a, 'A', sz);
-            memset(buf_b, 'B', sz);
-            assert(sts_write_file_atomic(fa, buf_a, (int64_t)sz, 0644) == 1);
-            assert(sts_write_file_atomic(fb, buf_b, (int64_t)sz, 0644) == 1);
-            assert(sts_symlink(fa, fsym, 0) == 1);
-
-            int64_t fsz = 0;
-            int32_t ferr = 0;
-            // Symlink rejected (-5), dir rejected (-4), ENOENT (-2)
-            assert(sts_file_open_ro(fsym, &fsz, &ferr) < 0 && ferr == -5);
-            assert(sts_file_open_ro(tmp_dir, &fsz, &ferr) < 0 && ferr == -4);
-            assert(sts_file_open_ro("/nonexistent_sts_ro_path_xyz", &fsz, &ferr) < 0 && ferr == -2);
-
-            int64_t fh = sts_file_open_ro(fa, &fsz, &ferr);
-            assert(fh > 0 && ferr == 0 && fsz == (int64_t)sz);
-            // Atomically replace `fa` with `fb` BEFORE reading from `fh`!
-            assert(sts_rename(fb, fa) == 1);
-            int64_t off = 0;
-            while (off < fsz) {
-                int64_t rlen = 0;
-                int32_t rerr = -1;
-                uint8_t *chunk = (uint8_t *)sts_file_pread(fh, off, 256 * 1024, &rlen, &rerr);
-                assert(chunk != NULL && rerr == 0 && rlen > 0);
-                for (int64_t k = 0; k < rlen; k++) {
-                    assert(chunk[k] == 'A');
-                }
-                sts_free(chunk);
-                off += rlen;
-            }
-            assert(off == fsz);
-            assert(sts_file_close(fh) == 1);
-            assert(sts_file_close(fh) == 0);
-
-            // Concurrent `sts_file_pread` + `sts_file_close` refcount stress (TSan + ASan)
-            for (int iter = 0; iter < 32; iter++) {
-                int64_t cfh = sts_file_open_ro(fa, &fsz, &ferr);
-                assert(cfh > 0 && ferr == 0);
-                pthread_t ths[4];
-                for (int t = 0; t < 4; t++) {
-                    assert(pthread_create(&ths[t], NULL, ro_pread_worker, &cfh) == 0);
-                }
-                assert(sts_file_close(cfh) == 1);
-                for (int t = 0; t < 4; t++) {
-                    pthread_join(ths[t], NULL);
-                }
-            }
-
-            free(buf_a);
-            free(buf_b);
-            unlink(fsym);
-            unlink(fa);
-        }
-
-        rmdir(tmp_dir);
-    }
-
     test_js_lower_utf8();
 
     {
@@ -2357,32 +1432,7 @@ int main(void) {
         // Non-literal hostname returns 0 (needs async DNS worker, never blocks sync path).
         assert(sts_resolve_host_for_tunnel("printer.example.invalid", 1, ip, sizeof(ip)) == 0);
 
-        // Async DNS worker thread test via sth_wait (numeric hosts exercise real detached worker
-        // + getaddrinfo + STS_EV_DNS_RESOLVED without triggering platform mDNSResponder lazy sockets).
-        assert(sts_resolve_host_for_tunnel_async(9901, "127.0.0.2", 1) == 1);
-        assert(sts_resolve_host_for_tunnel_async(9902, "192.0.2.10", 1) == 1);
-        int got9901 = 0, got9902 = 0;
-        for (int iter = 0; iter < 50 && (!got9901 || !got9902); iter++) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(200, &ev_len);
-            if (ev == NULL) continue;
-            if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_DNS_RESOLVED) {
-                uint64_t eid = read_u64_le(ev + 1);
-                int32_t rc = read_i32_le(ev + 10);
-                if (eid == 9901) {
-                    assert(rc == -2);
-                    got9901 = 1;
-                } else if (eid == 9902) {
-                    assert(rc == 1);
-                    assert(ev_len == 14 + 10);
-                    assert(memcmp(ev + 14, "192.0.2.10", 10) == 0);
-                    got9902 = 1;
-                }
-            }
-            sth_free(ev);
-        }
-        assert(got9901 == 1 && got9902 == 1);
-        printf("  [PASS] resolve_host_for_tunnel (0-FD user-space literal + async DNS worker)\n");
+        printf("  [PASS] resolve_host_for_tunnel (0-FD user-space literal)\n");
     }
 
     {
@@ -2428,366 +1478,59 @@ int main(void) {
         printf("  [PASS] sts_exec_replace (inherited FD + exit 42 + ENOENT 127)\n");
     }
 
+
+#ifdef __linux__
     {
-        // CoW clone primitives: sts_clones_at, sts_same_cloneable_volume, sts_clone_file, sts_clone_tree.
-        char cdir[256];
-        make_temp_dir(cdir, sizeof(cdir));
-        int32_t can_clone = sts_clones_at(cdir);
-        assert(can_clone == 0 || can_clone == 1);
-        assert(sts_clones_at("/nonexistent/stillfail_no_such_dir_xyz") == -1);
-        assert(sts_same_cloneable_volume(cdir, cdir) == (can_clone == 1 ? 1 : 0));
-
-        char src[320], dst[320], sym[320];
-        snprintf(src, sizeof(src), "%s/src.bin", cdir);
-        snprintf(dst, sizeof(dst), "%s/dst.bin", cdir);
-        snprintf(sym, sizeof(sym), "%s/sym.bin", cdir);
-        const size_t payload_len = 128u * 1024u;
-        uint8_t *payload = (uint8_t *)malloc(payload_len);
-        assert(payload != NULL);
-        memset(payload, 0x5A, payload_len);
-        assert(sts_write_file_mode(src, payload, (int64_t)payload_len, 0644, 0) == 1);
-        assert(symlink(src, sym) == 0);
-        assert(sts_clone_file(sym, dst, 1) == -5);
-
-        int32_t crc = sts_clone_file(src, dst, 1);
-        assert(crc == (can_clone == 1 ? 1 : 2));
-        // excl=1 on existing dst MUST return -7 (EEXIST) without overwriting.
-        assert(sts_clone_file(src, dst, 1) == -7);
-        // excl=0 overwrites cleanly.
-        int32_t crc2 = sts_clone_file(src, dst, 0);
-        assert(crc2 == (can_clone == 1 ? 1 : 2));
-
-        // sts_clone_file_only: O(1) CoW only, returns 1 on CoW volumes and -8 on non-CoW (leaving zero residue).
-        char dst_only[320];
-        snprintf(dst_only, sizeof(dst_only), "%s/dst_only.bin", cdir);
-        int32_t orc = sts_clone_file_only(src, dst_only, 1);
-        if (can_clone == 1) {
-            assert(orc == 1);
-            assert(sts_clone_file_only(src, dst_only, 1) == -7);
-            assert(sts_clone_file_only(src, dst_only, 0) == 1);
-            assert(unlink(dst_only) == 0);
-        } else {
-            assert(orc == -8);
-            struct stat st_none;
-            assert(lstat(dst_only, &st_none) != 0);
+        // P1-3: 160 simultaneous directory watches MUST share 1 inotify fd + 1 thread (exceeds default max_user_instances=128 if per-dir!).
+        char mroot[] = "/tmp/sts_multi_watch_XXXXXX";
+        assert(mkdtemp(mroot) != NULL);
+        int32_t fds_w0 = sth_open_fd_count();
+        int32_t ths_w0 = sth_open_thread_count();
+        int64_t wh[160];
+        char dpath[256];
+        for (int i = 0; i < 160; i++) {
+            snprintf(dpath, sizeof(dpath), "%s/d%d", mroot, i);
+            assert(mkdir(dpath, 0700) == 0);
+            wh[i] = sts_fs_watch_open(50000ULL + (uint64_t)i, dpath);
+            assert(wh[i] > 0);
         }
-
-        if (can_clone == 1) {
-#ifdef __APPLE__
-            struct log2phys l_src, l_dst;
-            memset(&l_src, 0, sizeof(l_src));
-            memset(&l_dst, 0, sizeof(l_dst));
-            int f1 = open(src, O_RDONLY);
-            int f2 = open(dst, O_RDONLY);
-            assert(f1 >= 0 && f2 >= 0);
-            assert(fcntl(f1, F_LOG2PHYS, &l_src) != -1);
-            assert(fcntl(f2, F_LOG2PHYS, &l_dst) != -1);
-            close(f1);
-            close(f2);
-            assert(l_src.l2p_devoffset > 0 && l_src.l2p_devoffset == l_dst.l2p_devoffset);
-#elif defined(__linux__)
-            // FS_IOC_FIEMAP physical extent sharing check on Btrfs/XFS
-            uint8_t req1[88], req2[88];
-            memset(req1, 0, sizeof(req1));
-            memset(req2, 0, sizeof(req2));
-            uint64_t fmlen = 1ULL << 60;
-            uint32_t fmext = 1;
-            memcpy(req1 + 8, &fmlen, 8);
-            memcpy(req1 + 24, &fmext, 4);
-            memcpy(req2 + 8, &fmlen, 8);
-            memcpy(req2 + 24, &fmext, 4);
-            int f1 = open(src, O_RDONLY);
-            int f2 = open(dst, O_RDONLY);
-            assert(f1 >= 0 && f2 >= 0);
-            if (ioctl(f1, 0xC020660BUL, req1) == 0 && ioctl(f2, 0xC020660BUL, req2) == 0) {
-                uint32_t m1 = 0, m2 = 0;
-                uint64_t p1 = 0, p2 = 0;
-                memcpy(&m1, req1 + 20, 4);
-                memcpy(&m2, req2 + 20, 4);
-                memcpy(&p1, req1 + 32 + 8, 8);
-                memcpy(&p2, req2 + 32 + 8, 8);
-                assert(m1 >= 1 && m2 >= 1 && p1 > 0 && p1 == p2);
+        int32_t fds_w1 = sth_open_fd_count();
+        int32_t ths_w1 = sth_open_thread_count();
+        assert(fds_w1 - fds_w0 <= 5);
+        assert(ths_w1 - ths_w0 <= 2);
+        // Trigger an event on directory 159 and verify it routes to event_id 50159
+        char fpath[280];
+        snprintf(fpath, sizeof(fpath), "%s/d159/ping.txt", mroot);
+        FILE *fp = fopen(fpath, "wb");
+        assert(fp != NULL);
+        fputs("ok", fp);
+        fclose(fp);
+        int got_ping = 0;
+        int64_t dl_w = sth_now_ms() + 3000;
+        while (!got_ping && sth_now_ms() < dl_w) {
+            int64_t elen = 0;
+            uint8_t *ev = (uint8_t *)sth_wait(200, &elen);
+            if (ev == NULL) continue;
+            if (ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 50159ULL && elen >= 11 && ev[9] == STS_EV_FS_CHANGE) {
+                got_ping = 1;
             }
-            close(f1);
-            close(f2);
+            sth_free(ev);
+        }
+        assert(got_ping == 1);
+        for (int i = 0; i < 160; i++) {
+            assert(sts_fs_watch_close(wh[i]) == 1);
+        }
+        drain_queue();
+        assert(unlink(fpath) == 0);
+        for (int i = 0; i < 160; i++) {
+            snprintf(dpath, sizeof(dpath), "%s/d%d", mroot, i);
+            assert(rmdir(dpath) == 0);
+        }
+        assert(rmdir(mroot) == 0);
+        printf("  [PASS] Linux single-inotify-fd 160-dir watch multiplex (fds +%d, threads +%d)\n",
+               fds_w1 - fds_w0, ths_w1 - ths_w0);
+    }
 #endif
-            // sts_clone_tree with 0555 read-only subdir + symlink + regular file.
-            char tsrc[320], tdst[320], tro[360], tf[400], ts[400], dtf[400], dts[400], dro[360];
-            snprintf(tsrc, sizeof(tsrc), "%s/tsrc", cdir);
-            snprintf(tdst, sizeof(tdst), "%s/tdst", cdir);
-            snprintf(tro, sizeof(tro), "%s/ro", tsrc);
-            snprintf(tf, sizeof(tf), "%s/big.bin", tro);
-            snprintf(ts, sizeof(ts), "%s/link", tsrc);
-            snprintf(dro, sizeof(dro), "%s/ro", tdst);
-            snprintf(dtf, sizeof(dtf), "%s/big.bin", dro);
-            snprintf(dts, sizeof(dts), "%s/link", tdst);
-            assert(sts_mkdir_p(tro) == 1);
-            assert(sts_write_file_mode(tf, payload, (int64_t)payload_len, 0444, 0) == 1);
-            assert(symlink("ro/big.bin", ts) == 0);
-            assert(chmod(tro, 0555) == 0);
-            assert(sts_clone_tree(tsrc, tdst) == 1);
-            struct stat st_ro, st_lnk;
-            assert(lstat(dro, &st_ro) == 0 && (st_ro.st_mode & 0777) == 0555);
-            assert(lstat(dts, &st_lnk) == 0 && S_ISLNK(st_lnk.st_mode));
-            // sts_clone_tree with multi-level non-existent parent dirs (nearest existing ancestor check).
-            char deep_dst[360], deep_p1[340], deep_p2[350], deep_ro[400], deep_f[440], deep_l[440];
-            snprintf(deep_p1, sizeof(deep_p1), "%s/deep1", cdir);
-            snprintf(deep_p2, sizeof(deep_p2), "%s/deep1/deep2", cdir);
-            snprintf(deep_dst, sizeof(deep_dst), "%s/deep1/deep2/tdst", cdir);
-            snprintf(deep_ro, sizeof(deep_ro), "%s/ro", deep_dst);
-            snprintf(deep_f, sizeof(deep_f), "%s/big.bin", deep_ro);
-            snprintf(deep_l, sizeof(deep_l), "%s/link", deep_dst);
-            assert(sts_clone_tree(tsrc, deep_dst) == 1);
-            struct stat st_dro;
-            assert(lstat(deep_ro, &st_dro) == 0 && (st_dro.st_mode & 0777) == 0555);
-            assert(chmod(deep_ro, 0700) == 0);
-            assert(unlink(deep_f) == 0 && unlink(deep_l) == 0 && rmdir(deep_ro) == 0);
-            assert(rmdir(deep_dst) == 0 && rmdir(deep_p2) == 0 && rmdir(deep_p1) == 0);
-
-            // Cleanup tree (restore dir perms first)
-            assert(chmod(tro, 0700) == 0);
-            assert(chmod(dro, 0700) == 0);
-            assert(unlink(tf) == 0 && unlink(ts) == 0 && rmdir(tro) == 0 && rmdir(tsrc) == 0);
-            assert(unlink(dtf) == 0 && unlink(dts) == 0 && rmdir(dro) == 0 && rmdir(tdst) == 0);
-        }
-        free(payload);
-        assert(unlink(sym) == 0 && unlink(dst) == 0 && unlink(src) == 0 && rmdir(cdir) == 0);
-        printf("  [PASS] CoW clone primitives (clones_at=%d, clone_file, clone_tree, extent sharing)\n", can_clone);
-    }
-
-    {
-        char udir[256], uf[300], umiss[300];
-        snprintf(udir, sizeof(udir), "/tmp/sts-utimes-%ld", (long)getpid());
-        snprintf(uf, sizeof(uf), "%s/file.txt", udir);
-        snprintf(umiss, sizeof(umiss), "%s/missing.txt", udir);
-        assert(sts_mkdir_p(udir) == 1);
-        const uint8_t msg[] = "utimes";
-        assert(sts_write_file_atomic(uf, msg, (int64_t)(sizeof(msg) - 1), 0644) == 1);
-        struct timespec old_ts[2];
-        old_ts[0].tv_sec = 1000000000;
-        old_ts[0].tv_nsec = 0;
-        old_ts[1].tv_sec = 1000000000;
-        old_ts[1].tv_nsec = 0;
-        assert(utimensat(AT_FDCWD, uf, old_ts, 0) == 0);
-        struct stat st_before, st_after;
-        assert(stat(uf, &st_before) == 0 && st_before.st_mtime == 1000000000);
-        assert(sts_utimes_now(uf) == 1);
-        assert(stat(uf, &st_after) == 0 && st_after.st_mtime > 1000000000);
-        assert(sts_utimes_now(udir) == 1);
-        assert(sts_utimes_now(umiss) == 0);
-        assert(sts_utimes_now(NULL) == 0);
-        assert(sts_utimes_now("") == 0);
-        // Symlink target mtime MUST remain untouched (`AT_SYMLINK_NOFOLLOW`).
-        char usym[300], utgt[300];
-        snprintf(utgt, sizeof(utgt), "%s/target.txt", udir);
-        snprintf(usym, sizeof(usym), "%s/link.txt", udir);
-        assert(sts_write_file_atomic(utgt, msg, (int64_t)(sizeof(msg) - 1), 0644) == 1);
-        assert(utimensat(AT_FDCWD, utgt, old_ts, 0) == 0);
-        assert(symlink(utgt, usym) == 0);
-        (void)sts_utimes_now(usym);
-        struct stat st_tgt;
-        assert(stat(utgt, &st_tgt) == 0 && st_tgt.st_mtime == 1000000000);
-        // Dirfd-relative `sts_utimes_dir_children_now`: refreshes child & dir, rejects symlinked parent dir.
-        char ulinkdir[300];
-        snprintf(ulinkdir, sizeof(ulinkdir), "%s_sym", udir);
-        assert(symlink(udir, ulinkdir) == 0);
-        assert(sts_utimes_dir_children_now(ulinkdir) == 0);
-        assert(sts_utimes_dir_children_now(udir) == 1);
-        assert(unlink(ulinkdir) == 0);
-        // Dirfd-relative `sts_cleanup_stale_tar_extracts_dir`: unlinks regular tar-extract-*.bin, skips dir/symlink, rejects symlink parent.
-        char tfile[300], tkeep[300], tsym[300], tsub[300];
-        snprintf(tfile, sizeof(tfile), "%s/tar-extract-stale.bin", udir);
-        snprintf(tkeep, sizeof(tkeep), "%s/keep.bin", udir);
-        snprintf(tsym, sizeof(tsym), "%s/tar-extract-sym.bin", udir);
-        snprintf(tsub, sizeof(tsub), "%s/tar-extract-sub.bin", udir);
-        assert(sts_write_file_atomic(tfile, msg, (int64_t)(sizeof(msg) - 1), 0644) == 1);
-        assert(sts_write_file_atomic(tkeep, msg, (int64_t)(sizeof(msg) - 1), 0644) == 1);
-        assert(symlink(tkeep, tsym) == 0);
-        assert(mkdir(tsub, 0755) == 0);
-        assert(symlink(udir, ulinkdir) == 0);
-        assert(sts_cleanup_stale_tar_extracts_dir(ulinkdir, 2000000000000LL, 0) == -1);
-        assert(sts_cleanup_stale_tar_extracts_dir(udir, 2000000000000LL, 0) == 1);
-        assert(access(tfile, F_OK) != 0);
-        assert(access(tkeep, F_OK) == 0);
-        assert(access(tsym, F_OK) == 0);
-        assert(access(tsub, F_OK) == 0);
-        assert(unlink(ulinkdir) == 0 && unlink(tsym) == 0 && rmdir(tsub) == 0 && unlink(tkeep) == 0);
-        assert(unlink(usym) == 0 && unlink(utgt) == 0);
-        assert(unlink(uf) == 0 && rmdir(udir) == 0);
-        printf("  [PASS] sts_utimes_now & dirfd-relative cleanup/utimes (symlink parent/child nofollow)\n");
-    }
-
-    assert(sts_selftest_verified_send_cancel() == 0);
-    printf("  [PASS] verified_send cancel state machine selftest\n");
-
-    // Wave 17E-2A R3: dirfd-anchored exclusive create, positioned write+fsync, atomic no-replace publish, unlink.
-    {
-        char rdir[128], outside[256], sym_parent[256], existing[256], published[256];
-        make_temp_dir(rdir, sizeof(rdir));
-        snprintf(outside, sizeof(outside), "%s_outside", rdir);
-        assert(mkdir(outside, 0755) == 0);
-        snprintf(sym_parent, sizeof(sym_parent), "%s/symdir", rdir);
-        assert(symlink(outside, sym_parent) == 0);
-
-        assert(sts_create_excl_under_nofollow(rdir, "sub/file.part", 0600) == 0);
-        assert(sts_create_excl_under_nofollow(rdir, "sub/file.part", 0600) == -7);
-        assert(sts_create_excl_under_nofollow(rdir, "symdir/escape.part", 0600) == -5);
-        assert(sts_create_excl_under_nofollow(rdir, "../escape.part", 0600) == -5);
-
-        const uint8_t c1[] = "hello ";
-        const uint8_t c2[] = "world";
-        assert(sts_write_at_under_nofollow(rdir, "sub/file.part", c1, 6, 0, 0) == 0);
-        assert(sts_write_at_under_nofollow(rdir, "sub/file.part", c2, 5, 6, 1) == 0);
-
-        snprintf(existing, sizeof(existing), "%s/sub/existing.txt", rdir);
-        write_file_str(existing, "ORIGINAL");
-        assert(sts_publish_noreplace_under_nofollow(rdir, "sub/file.part", "sub/existing.txt") == -7);
-        int64_t rlen = 0;
-        int32_t rerr = 0;
-        char *orig_read = (char *)sts_read_file_strict(existing, &rlen, &rerr);
-        assert(orig_read != NULL && rerr == 0 && rlen == 8 && memcmp(orig_read, "ORIGINAL", 8) == 0);
-        sts_free(orig_read);
-
-        assert(sts_publish_noreplace_under_nofollow(rdir, "sub/file.part", "symdir/escape.txt") == -5);
-
-        assert(sts_publish_noreplace_under_nofollow(rdir, "sub/file.part", "sub/final.txt") == 0);
-        snprintf(published, sizeof(published), "%s/sub/final.txt", rdir);
-        rlen = 0;
-        rerr = 0;
-        char *fin_read = (char *)sts_read_file_strict(published, &rlen, &rerr);
-        assert(fin_read != NULL && rerr == 0 && rlen == 11 && memcmp(fin_read, "hello world", 11) == 0);
-        sts_free(fin_read);
-        assert(sts_unlink_under_nofollow(rdir, "sub/file.part") == -2);
-
-        assert(sts_unlink_under_nofollow(rdir, "sub/final.txt") == 0);
-        assert(sts_unlink_under_nofollow(rdir, "sub/existing.txt") == 0);
-
-        /* R4 P1-1: single-open streaming handles (open_ro_under_nofollow + create_excl_open + pwrite + async fsync_close) */
-        int32_t rw_err = 0;
-        int64_t rwh = sts_create_excl_open_under_nofollow(rdir, "sub/stream.part", 0600, &rw_err);
-        assert(rwh > 0 && rw_err == 0);
-        assert(sts_create_excl_open_under_nofollow(rdir, "sub/stream.part", 0600, &rw_err) == -1 && rw_err == -7);
-        assert(sts_create_excl_open_under_nofollow(rdir, "symdir/escape.part", 0600, &rw_err) == -1 && rw_err == -5);
-        assert(sts_file_pwrite(rwh, c1, 6, 0) == 0);
-        assert(sts_file_pwrite(rwh, c2, 5, 6) == 0);
-        uint64_t fsync_ev_id = 999101ULL;
-        assert(sts_file_fsync_close_async(fsync_ev_id, rwh) == 1);
-        /* Double-close after async handoff must be a safe no-op */
-        assert(sts_file_rw_close(rwh) == 0);
-        int got_fsync = 0;
-        int64_t fdl = sth_now_ms() + 3000;
-        while (!got_fsync && sth_now_ms() < fdl) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(200, &ev_len);
-            if (ev != NULL) {
-                if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_FSYNC_DONE) {
-                    int32_t frc = (int32_t)((uint32_t)ev[10] | ((uint32_t)ev[11] << 8) | ((uint32_t)ev[12] << 16) | ((uint32_t)ev[13] << 24));
-                    assert(frc == 0);
-                    got_fsync = 1;
-                }
-                sth_free(ev);
-            }
-        }
-        assert(got_fsync == 1);
-        assert(sts_publish_noreplace_under_nofollow(rdir, "sub/stream.part", "sub/streamed.txt") == 0);
-        int64_t ro_sz = 0;
-        int32_t ro_err = 0;
-        int64_t roh = sts_open_ro_under_nofollow(rdir, "sub/streamed.txt", &ro_sz, &ro_err);
-        assert(roh > 0 && ro_err == 0 && ro_sz == 11);
-        assert(sts_open_ro_under_nofollow(rdir, "symdir/streamed.txt", &ro_sz, &ro_err) == -1 && ro_err == -5);
-        int64_t pread_len = 0;
-        int32_t pread_err = 0;
-        char *pread_buf = (char *)sts_file_pread(roh, 0, 11, &pread_len, &pread_err);
-        assert(pread_buf != NULL && pread_err == 0 && pread_len == 11 && memcmp(pread_buf, "hello world", 11) == 0);
-        sts_free(pread_buf);
-        assert(sts_file_close(roh) == 1);
-        assert(sts_unlink_under_nofollow(rdir, "sub/streamed.txt") == 0);
-
-        /* R5 P1-3: identity-bound fsync+publish_noreplace_async + concurrent staging replacement rejection */
-        int64_t rwh2 = sts_create_excl_open_under_nofollow(rdir, "sub/idpub.part", 0600, &rw_err);
-        assert(rwh2 > 0 && rw_err == 0);
-        assert(sts_file_pwrite(rwh2, c1, 6, 0) == 0);
-        assert(sts_file_pwrite(rwh2, c2, 5, 6) == 0);
-        assert(sts_file_fsync_publish_noreplace_async(999102ULL, rwh2, rdir, "sub/idpub.part", "sub/idpub_final.txt") == 1);
-        int pub_rc = -999;
-        fdl = sth_now_ms() + 3000;
-        while (pub_rc == -999 && sth_now_ms() < fdl) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(200, &ev_len);
-            if (ev != NULL) {
-                if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_FSYNC_DONE) {
-                    pub_rc = (int32_t)((uint32_t)ev[10] | ((uint32_t)ev[11] << 8) | ((uint32_t)ev[12] << 16) | ((uint32_t)ev[13] << 24));
-                }
-                sth_free(ev);
-            }
-        }
-        assert(pub_rc == 0);
-        assert(sts_unlink_under_nofollow(rdir, "sub/idpub.part") == -2);
-        assert(sts_unlink_under_nofollow(rdir, "sub/idpub_final.txt") == 0);
-
-        /* Concurrent replacement attack: replace sub/race.part with a different inode before publish.
-         * On Linux, `/proc/self/fd/<fd>` directly links the legitimate open `fd` ("hello ", NEVER "IMPOSTER");
-         * on non-Linux fallback, inode mismatch rejects with -5. In ALL cases "IMPOSTER" is never published! */
-        int64_t rwh3 = sts_create_excl_open_under_nofollow(rdir, "sub/race.part", 0600, &rw_err);
-        assert(rwh3 > 0 && rw_err == 0);
-        assert(sts_file_pwrite(rwh3, c1, 6, 0) == 0);
-        assert(sts_unlink_under_nofollow(rdir, "sub/race.part") == 0);
-        char race_imposter[512];
-        snprintf(race_imposter, sizeof(race_imposter), "%s/sub/race.part", rdir);
-        write_file_str(race_imposter, "IMPOSTER");
-        assert(sts_file_fsync_publish_noreplace_async(999103ULL, rwh3, rdir, "sub/race.part", "sub/race_dst.txt") == 1);
-        int race_rc = -999;
-        fdl = sth_now_ms() + 3000;
-        while (race_rc == -999 && sth_now_ms() < fdl) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(200, &ev_len);
-            if (ev != NULL) {
-                if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_FSYNC_DONE) {
-                    race_rc = (int32_t)((uint32_t)ev[10] | ((uint32_t)ev[11] << 8) | ((uint32_t)ev[12] << 16) | ((uint32_t)ev[13] << 24));
-                }
-                sth_free(ev);
-            }
-        }
-        if (race_rc == 0) {
-            /* Linux /proc/self/fd direct link: MUST have published legitimate "hello " and left imposter untouched */
-            char race_dst[512];
-            snprintf(race_dst, sizeof(race_dst), "%s/sub/race_dst.txt", rdir);
-            rlen = 0;
-            rerr = 0;
-            char *rd = (char *)sts_read_file_strict(race_dst, &rlen, &rerr);
-            assert(rd != NULL && rerr == 0 && rlen == 6 && memcmp(rd, "hello ", 6) == 0);
-            sts_free(rd);
-            assert(sts_unlink_under_nofollow(rdir, "sub/race_dst.txt") == 0);
-        } else {
-            assert(race_rc == -5);
-            assert(sts_unlink_under_nofollow(rdir, "sub/race_dst.txt") == -2);
-        }
-        assert(sts_unlink_under_nofollow(rdir, "sub/race.part") == 0);
-
-        /* R6 P1-3: deterministic atomic cancel gate prevents publish and cleans up .part */
-        assert(sts_selftest_fsync_cancel_gate(rdir) == 0);
-        int cancel_rc = -999;
-        fdl = sth_now_ms() + 1000;
-        while (cancel_rc == -999 && sth_now_ms() < fdl) {
-            int64_t ev_len = 0;
-            uint8_t *ev = (uint8_t *)sth_wait(100, &ev_len);
-            if (ev != NULL) {
-                if (ev_len >= 14 && ev[0] == STH_EV_SYS && ev[9] == STS_EV_FSYNC_DONE) {
-                    cancel_rc = (int32_t)((uint32_t)ev[10] | ((uint32_t)ev[11] << 8) | ((uint32_t)ev[12] << 16) | ((uint32_t)ev[13] << 24));
-                }
-                sth_free(ev);
-            }
-        }
-        assert(cancel_rc == -9);
-
-        char subdir[256];
-        snprintf(subdir, sizeof(subdir), "%s/sub", rdir);
-        assert(rmdir(subdir) == 0);
-        assert(unlink(sym_parent) == 0);
-        assert(rmdir(outside) == 0);
-        assert(rmdir(rdir) == 0);
-        printf("  [PASS] dirfd no-replace atomic publish (O_CREAT|O_EXCL, linkat+unlinkat, symlink/EEXIST guards)\n");
-    }
 
     assert(sts_wait_detached_for_test(5000) == 1);
     drain_queue();
@@ -2819,6 +1562,39 @@ int main(void) {
         return 1;
     }
 #endif
+    {
+        // P1-2: Windows .cmd/.bat command-line quoting (BatBadBut + %VAR% protection).
+        char err[128] = "";
+        const uint8_t ok_args[] = "--flag\0hello world\0&calc\0a|b>out\0C:\\dir\\\0";
+        char *line = sts_win_build_batch_cmdline("C:\\Program Files\\tool.cmd", ok_args, (int64_t)(sizeof(ok_args) - 1), err, sizeof(err));
+        assert(line != NULL);
+        assert(strcmp(line, "cmd.exe /d /v:off /s /c \"\"C:\\Program Files\\tool.cmd\" --flag \"hello world\" \"&calc\" \"a|b>out\" C:\\dir\\\"") == 0);
+        sts_free(line);
+
+        const uint8_t bs_space[] = "C:\\my dir\\\0";
+        line = sts_win_build_batch_cmdline("tool.cmd", bs_space, (int64_t)(sizeof(bs_space) - 1), err, sizeof(err));
+        assert(line != NULL);
+        assert(strcmp(line, "cmd.exe /d /v:off /s /c \"tool.cmd \"C:\\my dir\\\\\"\"") == 0);
+        sts_free(line);
+
+        const uint8_t pct_arg[] = "%PATH%\0";
+        err[0] = '\0';
+        assert(sts_win_build_batch_cmdline("tool.cmd", pct_arg, (int64_t)(sizeof(pct_arg) - 1), err, sizeof(err)) == NULL);
+        assert(err[0] != '\0');
+
+        const uint8_t quote_arg[] = "foo\" & calc\0";
+        err[0] = '\0';
+        assert(sts_win_build_batch_cmdline("tool.cmd", quote_arg, (int64_t)(sizeof(quote_arg) - 1), err, sizeof(err)) == NULL);
+        assert(err[0] != '\0');
+
+        const uint8_t nl_arg[] = "foo\ncalc\0";
+        err[0] = '\0';
+        assert(sts_win_build_batch_cmdline("tool.cmd", nl_arg, (int64_t)(sizeof(nl_arg) - 1), err, sizeof(err)) == NULL);
+        assert(err[0] != '\0');
+
+        printf("  [PASS] Windows batch cmdline quoting blocks BatBadBut & %%VAR%% expansion\n");
+    }
+
     printf("station_sys_test: ALL PASSED (fds=%d->%d, threads=%d->%d)\n",
            fd_before, fd_after, th_before, th_after);
     return 0;

@@ -1,5 +1,5 @@
-// The agents' memory and this machine's own Claude Code and Codex sessions read by the MoonBit reader (station/mb
-// src/readops/memory.mbt, machine.mbt; read/pool.ts MOVED) as the worker reads them, on the same files: skills of every
+// The agents' memory and this machine's own Claude Code and Codex sessions read by the reader (stillfail-pion
+// read/pool.ts MOVED) as the worker reads them, on the same files: skills of every
 // kind of sharing, frontmatter and file, a joined workspace's and a refused one; transcripts of both runtimes with
 // what is not said, names given and kept, lines too long or not UTF-8, ends past the part read of the start, files
 // written at the same moment, a thread in two files, and the limits a person may ask.
@@ -8,12 +8,12 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { mbReaderBinary } from "../src/read/mb-reader.ts";
+import { pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import { Store } from "../src/store/store.ts";
 import { REFERENCE, readersOf } from "./reference.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 const put = (path: string, text: string | Buffer, at?: number) => {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
@@ -99,7 +99,7 @@ function machineFiles(home: string) {
   return { codex };
 }
 
-test("the MoonBit reader reads the agents' memory and the machine's sessions as the worker does", { skip: binary === null ? "the MoonBit program is not built here" : false }, async () => {
+test("the reader reads the agents' memory and the machine's sessions as the worker does", { skip: binary === null ? "the reader is not built here" : false }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-reader-machine-"));
   const home = join(data, "home");
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));

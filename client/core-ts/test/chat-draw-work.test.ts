@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dbName } from "../src/data.ts";
+import * as format from "../src/format.ts";
+import * as present from "../src/present.ts";
 import type { NodeSql } from "../src/hosts/node-sql.ts";
 import type { SqlRow, SqlValue } from "../src/host.ts";
 import { cloneOf } from "../src/hosts/hermes-globals.ts";
@@ -457,6 +459,25 @@ test("a_chat_leading_mostly_archived_chats_opens_cold_reading_no_archived_record
     const k = Number(r.id.slice(1)) % 6;
     return [r.id, k === 0 || k === 3 ? "run" : k === 1 ? "block" : k === 2 ? "failed" : null, k === 1 ? "need" : k === 3 ? "wait" : k === 4 || k === 5 ? "done" : null];
   }).sort());
+  // Each listed one as a chat list's row says it (#listRow): its tone (no viewer's card: asking waits for whoever looks;
+  // done never, read by its leader), what follows its line's lead, its last line, its agents, its station by name; the
+  // archived ones their titles alone.
+  for (const r of m.listed) {
+    const o = of(r.id)!;
+    const k = Number(r.id.slice(1)) % 6;
+    assert.equal(o.tone ?? null, k === 0 || k === 3 ? "busy" : k === 1 ? "wait" : k === 2 ? "alert" : null, `${r.id}'s tone`);
+    assert.equal(o.stationName, "alpha");
+    assert.equal(o.stationEmoji, undefined, "one station: no mark");
+    assert.deepEqual(o.agents.map((a: J) => [a.runtime, a.agentText]), [["claude", present.listedAgent(r.agents[0]).agentText]], `${r.id}'s agents`);
+    // (its last line as far as its row shows it, cut short so)
+    const said = Array.from(format.cleanText(format.plainText(r.last.text)));
+    assert.equal(o.last?.preview, said.length > 40 ? `${said.slice(0, 40).join("")}…` : said.join(""), `${r.id}'s last line`);
+    if (o.stateLead !== undefined) assert.equal(typeof o.stateRest, "string", `${r.id}: what follows its lead`);
+    if (k === 1) assert.equal(o.stateRest, "要你看一下");
+  }
+  for (const o of opened.filter((x) => x.archived === true)) {
+    assert.deepEqual(Object.keys(o).sort(), ["archived", "led", "note", "session", "station", "stationName", "title"], `${o.session}: its title alone`);
+  }
 
   // Made again as its agent works: nothing of them read again.
   const hot = counted.chat;
@@ -537,4 +558,45 @@ test("a_chat_leading_mostly_archived_chats_opened_cold_again_and_again_takes_wha
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
   const said = (xs: number[]) => `median ${median(xs).toFixed(2)} ms (${xs.map((x) => x.toFixed(1)).join(", ")})`;
   console.log(`chat-led: opened cold ${took.length} times (Node): chat.opened ${said(opened)}; chat.make ${said(made)}; the whole read ${said(took)}`);
+});
+
+test("a_chat_s_opened_chats_say_their_card_lead_and_station_mark_as_a_list_row_does", async () => {
+  // Two stations, the leading chat's with an emoji: each chat it opened marked by its station as a list's row is
+  // (#placeOf: with several stations), one asked to decide a card waiting (待处理's word bold, its tone wait), one at work.
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic);
+  const now = t.host.nowMs();
+  t.set(workspace(), {
+    id: "ws",
+    stations: [
+      { id: "a", name: "alpha", emoji: "🍁", last_seen: Math.trunc(now / 1000) - 10, version: "0.4.0" },
+      { id: "b", name: "beta", last_seen: Math.trunc(now / 1000) - 10, version: "0.4.0" },
+    ],
+  });
+  const options = [{ label: "合", recommended: true }, { label: "先不改" }];
+  const card = { seq: 9, options, card: { type: "options", options }, message: { seq: 9, thread: 13, ts: "9.0", authorKind: "agent", author: "c0", authorName: null, text: "要合吗？", attachments: [], quotes: [], declared: null, createdAt: 1, editedAt: null, options }, before: [] };
+  t.set(threads(ST), [thread(now)]);
+  t.set(pageOf, { first: 1, last: 1, entries: [entry(1, "好了")], end: true, thread: thread(now) });
+  t.set(sessionOf("k"), { session: fullSession("k"), threads: [thread(now)], turns: [] });
+  t.set(overview(ST), overviewOf());
+  t.set(link(ST), { state: "online" });
+  t.set(rows(ST), [
+    rowOf("k", { thread: 7, title: "领头的", opened: [{ session: "c0", title: "给的 0", led: true }, { session: "c1", title: "给的 1", led: true }] }),
+    rowOf("c0", { thread: 13, title: "要决定的", decision: card, last: { seq: 9, text: "要合吗？", author: "c0", authorKind: "agent" } }),
+    rowOf("c1", { thread: 14, title: "在干的", agents: [agentOf("c1", { process: "running" })] }),
+  ]);
+  await t.read(u, 1);
+  const of = (s: string) => (u.value.opened as J[]).find((o) => o.session === s)!;
+  for (const s of ["c0", "c1"]) {
+    assert.deepEqual([of(s).stationName, of(s).stationEmoji], ["alpha", "🍁"], `${s}: its station by name and mark`);
+  }
+  assert.equal(of("c0").tone, "wait", "a card waiting: waits for whoever looks");
+  assert.equal(of("c0").stateLead, "decision");
+  assert.equal(typeof of("c0").stateLeadText, "string");
+  assert.ok(of("c0").stateText.startsWith(of("c0").stateLeadText), "its lead word leads its line");
+  assert.equal(of("c0").last.preview, "要合吗？");
+  assert.equal(of("c1").tone, "busy");
+  assert.equal(of("c1").stateText, undefined, "at work: nothing to say but its mark");
+  t.store.runner.shutdown();
 });

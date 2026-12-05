@@ -1,0 +1,656 @@
+// In-memory keeper for third-party password-manager requests and grants in `stillfail-station-pion`.
+// Mirrors `station/src/passwords/keeper.ts` 1:1:
+// - Single shared `lease: Mutex[Int64]` per grant for live expiry, idle renewal, and immediate revocation
+// - Two-phase `prepare_accept` + `commit_accept` so SQLite commits atomically before memory publication
+// - Wrong-session checks refuse without evicting another session's grant
+// - `sweep_expired` evicts expired grants; `carried_json` / `carry_json` support cross-engine memory handover
+
+import "base_codec"
+import "crypto"
+import "form"
+import "lock"
+import "station_rules_bridge"
+import "vault"
+
+let SLACK_SEC : Int64 = 60L
+
+pub fn password_scope_max_sec(grant_scope : String) -> Option[Int64] {
+  if grant_scope == "once" || grant_scope == "hour" {
+    Some(3600L)
+  } else if grant_scope == "chat" {
+    Some(2592000L)
+  } else {
+    None
+  }
+}
+
+pub struct PasswordRequest {
+  pub id : String
+  pub ws : String
+  pub session : String
+  pub owner : String
+  pub query : String
+  pub kind : Option[String]
+  pub mode : String
+  pub hosts : Array[String]
+  pub has_timeout : Bool
+  pub status : String
+}
+
+pub struct HeldPasswordGrant {
+  pub request_id : String
+  pub ws : String
+  pub session : String
+  pub mode : String
+  pub hosts : ImmArray[String]
+  pub grant_scope : String
+  pub provider : String
+  pub matched_name : String
+  pub secret : PasswordSecret
+  pub at : Int64
+  pub exp : Int64
+  pub until : Option[Int64]
+  pub timeout_kind : Option[String]
+  pub timeout_seconds : Option[Int64]
+  pub uses : Int
+  /// Shared revocation/renewal lease (`0L` = revoked; updated on idle renewal).
+  pub lease : Mutex[Int64]
+  /// Serialized `PasswordRequest` and `PasswordGrant` JSON for lossless Node/Pion handover.
+  pub request_json : String
+  pub grant_json : String
+}
+
+pub struct PasswordKeeper {
+  mu : Mutex[Int]
+  frozen : Mutex[Bool]
+  boxes : Mutex[Map[String, String]]
+  held : Mutex[Map[String, HeldPasswordGrant]]
+  /// In-flight single-use (`scope == "once"`) grants: `(session, lease)`.
+  /// Removed from `held` on `spend` so a second `password_run` cannot reuse them, while
+  /// `archive` / `sweep_expired` can zero `lease` immediately to cut active proxy/SSH sockets.
+  in_flight_once : Mutex[Map[String, (String, Mutex[Int64])]]
+}
+
+pub fn PasswordKeeper::new() -> PasswordKeeper {
+  PasswordKeeper::{
+    mu: Mutex::new(0),
+    frozen: Mutex::new(false),
+    boxes: Mutex::new(Map::new()),
+    held: Mutex::new(Map::new()),
+    in_flight_once: Mutex::new(Map::new()),
+  }
+}
+
+pub fn PasswordKeeper::is_frozen(self : PasswordKeeper) -> Bool {
+  let v = self.frozen.lock()
+  self.frozen.unlock()
+  v
+}
+
+/// Register a one-time X25519 private key for `request_id` and return its public key (`x25519:<hex>`).
+pub fn PasswordKeeper::open_box(
+  self : PasswordKeeper,
+  request_id : String,
+  priv_key : Bytes,
+) -> Result[String, String] {
+  let pub_key = match box_public(priv_key) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let _ = self.mu.lock()
+  if self.is_frozen() {
+    self.mu.unlock()
+    return Err("station is handing over")
+  }
+  let boxes = self.boxes.lock()
+  boxes.set(request_id, crypto::bytes_to_hex(priv_key))
+  self.boxes.unlock()
+  self.mu.unlock()
+  Ok(pub_key)
+}
+
+pub fn PasswordKeeper::has_box(self : PasswordKeeper, request_id : String) -> Bool {
+  let _ = self.mu.lock()
+  let boxes = self.boxes.lock()
+  let ok = boxes.contains(request_id)
+  self.boxes.unlock()
+  self.mu.unlock()
+  ok
+}
+
+pub fn PasswordKeeper::drop_box(self : PasswordKeeper, request_id : String) -> Unit {
+  let _ = self.mu.lock()
+  let boxes = self.boxes.lock()
+  let _ = boxes.remove(request_id)
+  self.boxes.unlock()
+  self.mu.unlock()
+}
+
+fn lock_view_of(l : lock::LockState) -> vault::LockView {
+  let members : form::OrderedMap[Bool] = form::OrderedMap::new()
+  let roles : form::OrderedMap[String] = form::OrderedMap::new()
+  let m_entries = l.members.entries()
+  for i in 0..<m_entries.length() {
+    let (sub, m) = m_entries[i]
+    members.set(sub, true)
+    roles.set(sub, m.role)
+  }
+  let devices : form::OrderedMap[vault::Device] = form::OrderedMap::new()
+  let d_entries = l.devices.entries()
+  for i in 0..<d_entries.length() {
+    let (id, d) = d_entries[i]
+    devices.set(id, vault::Device::{ sub: d.sub, kind: d.kind, sign_key: d.sign_key, own: d.own })
+  }
+  let extra_devices : Array[(String, vault::Device, Array[String])] = []
+  for i in 0..<l.extra_devices.length() {
+    let (d, ks) = l.extra_devices[i]
+    extra_devices.push((d.id, vault::Device::{ sub: d.sub, kind: d.kind, sign_key: d.sign_key, own: d.own }, ks))
+  }
+  vault::LockView::{
+    ws: l.ws,
+    members: members,
+    roles: roles,
+    devices: devices,
+    sign_keys: l.sign_keys,
+    extra_devices: extra_devices,
+  }
+}
+
+/// Whether `expected_sub` has an own app device in `state` signing with `key_id` via `vault::signers_of`.
+fn signer_matches_sub(state : lock::LockState, key_id : String, expected_sub : String) -> Bool {
+  let signers = vault::signers_of(lock_view_of(state), key_id)
+  for i in 0..<signers.length() {
+    if signers[i].0 == expected_sub {
+      return true
+    }
+  }
+  false
+}
+
+fn field_str(obj : form::Json, key : String) -> Option[String] {
+  match form::json_field(Some(obj), key) {
+    Some(form::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn field_int64(obj : form::Json, key : String) -> Option[Int64] {
+  match form::json_field(Some(obj), key) {
+    Some(form::Json::Num(n)) if n == n.floor() && n >= 0.0 => Some(n.to_int64())
+    _ => None
+  }
+}
+
+/// Phase 1: Verify a signed `PasswordGrant` and open its sealed secret without mutating keeper state.
+/// Returns `(held, box_priv_hex)` for atomic `commit_accept` after durable SQLite commit.
+pub fn PasswordKeeper::prepare_accept(
+  self : PasswordKeeper,
+  state : lock::LockState,
+  req : PasswordRequest,
+  grant : form::Json,
+  expected_sub : String,
+  now_sec : Int64,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+  request_json : String = "",
+  grant_json : String = "",
+) -> Result[(HeldPasswordGrant, String), String] {
+  match field_int64(grant, "v") {
+    Some(v) if v == 1L => ()
+    _ => return Err("a grant is {v: 1, …}")
+  }
+  if req.status != "pending" {
+    return Err("the request is " + req.status)
+  }
+  let g_ws = match field_str(grant, "ws") { Some(s) => s; None => return Err("the grant is not for this request as asked") }
+  let g_req = match field_str(grant, "request") { Some(s) => s; None => return Err("the grant is not for this request as asked") }
+  let g_mode = match field_str(grant, "mode") { Some(s) => s; None => return Err("the grant is not for this request as asked") }
+  if g_ws != req.ws || g_req != req.id || g_mode != req.mode {
+    return Err("the grant is not for this request as asked")
+  }
+  if g_mode != "proxy" && g_mode != "ssh" && g_mode != "env" && g_mode != "file" {
+    return Err("unsupported mode " + g_mode)
+  }
+  let grant_scope = match field_str(grant, "scope") { Some(s) => s; None => return Err("scope is once, hour or chat") }
+  let max_sec = match password_scope_max_sec(grant_scope) {
+    Some(m) => m
+    None => return Err("scope is once, hour or chat")
+  }
+  let at = match field_int64(grant, "at") { Some(v) => v; None => return Err("invalid grant at") }
+  let exp = match field_int64(grant, "exp") { Some(v) => v; None => return Err("the grant's expiry is out of range for its scope") }
+  let mut timeout_kind : Option[String] = None
+  let mut timeout_seconds : Option[Int64] = None
+  match form::json_field(Some(grant), "timeout") {
+    Some(t_obj) => {
+      if grant_scope == "once" {
+        return Err("invalid grant timeout")
+      }
+      let tk = match field_str(t_obj, "kind") { Some(s) => s; None => return Err("invalid grant timeout") }
+      let ts = match field_int64(t_obj, "seconds") { Some(v) => v; None => return Err("invalid grant timeout") }
+      if (tk != "idle" && tk != "fixed") || ts < 1L || ts > max_sec || exp != at + ts {
+        return Err("invalid grant timeout")
+      }
+      timeout_kind = Some(tk)
+      timeout_seconds = Some(ts)
+    }
+    None => {
+      if req.has_timeout && grant_scope != "once" {
+        return Err("this request needs an approval with its timeout; update the app")
+      }
+    }
+  }
+  if exp <= now_sec || exp > now_sec + max_sec + SLACK_SEC {
+    return Err("the grant's expiry is out of range for its scope")
+  }
+  let hosts : Array[String] = []
+  match form::json_field(Some(grant), "hosts") {
+    Some(form::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          form::Json::Str(h) if valid_host_pattern(h) => hosts.push(h)
+          _ => return Err("the grant's hosts must be lowercase hostnames or *.domain patterns")
+        }
+      }
+    }
+    _ => return Err("the grant's hosts must be lowercase hostnames or *.domain patterns")
+  }
+  if g_mode == "proxy" && hosts.length() == 0 {
+    return Err("a grant through the proxy names its hosts")
+  }
+  if req.hosts.length() > 0 {
+    for i in 0..<hosts.length() {
+      let h = hosts[i]
+      let mut exact = false
+      for j in 0..<req.hosts.length() {
+        if req.hosts[j] == h {
+          exact = true
+          break
+        }
+      }
+      if !exact && (h.starts_with("*.") || !host_allowed(h, req.hosts)) {
+        return Err("the grant's hosts must stay within the requested hosts")
+      }
+    }
+  }
+  let provider = match field_str(grant, "provider") {
+    Some(s) if is_valid_password_provider(s) => s
+    _ => return Err("the grant must name a supported password provider (typed, bitwarden, 1password) and matched item")
+  }
+  let matched_name = match field_str(grant, "matchedName") {
+    Some(s) if s.trim().length() > 0 => s
+    _ => return Err("the grant must name the password manager provider and matched item")
+  }
+  let sig_key = match form::json_field(Some(grant), "sig") {
+    Some(sig_obj) => match field_str(sig_obj, "key") { Some(k) => k; None => "" }
+    None => ""
+  }
+  if !signer_matches_sub(state, sig_key, expected_sub) {
+    return Err("a password grant must be signed by a device of the owner currently on their lock")
+  }
+  if !password_record_signed_ok(grant, TAG_PASSWORD_GRANT, verify_fn=verify_fn) {
+    return Err("the grant's signature is invalid")
+  }
+  let _ = self.mu.lock()
+  let boxes = self.boxes.lock()
+  let priv_hex = boxes.get(req.id)
+  self.boxes.unlock()
+  self.mu.unlock()
+  let (priv_str, priv_key) = match priv_hex {
+    Some(h) => match crypto::hex_to_bytes(h) {
+      Some(b) => (h, b)
+      None => return Err("this station no longer holds the request's box (it restarted): ask again")
+    }
+    None => return Err("this station no longer holds the request's box (it restarted): ask again")
+  }
+  let sealed_s = match field_str(grant, "secret") {
+    Some(s) => s
+    None => return Err("the grant's secret does not open")
+  }
+  let plain = match open_password_seal(priv_key, sealed_s, password_grant_context(req.ws, req.id)) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  let secret = match parse_password_secret(plain) {
+    Ok(sec) => sec
+    Err(e) => return Err(e)
+  }
+  if secret.provider != provider {
+    return Err("the grant's secret provider does not match the grant provider")
+  }
+  if g_mode == "ssh" && secret.kind != "ssh_key" {
+    return Err("an ssh grant requires an ssh_key item")
+  }
+  match req.kind {
+    Some(rk) if rk.length() > 0 && secret.kind != rk =>
+    return Err("this request requires a " + rk + " item")
+    _ => ()
+  }
+  let held = HeldPasswordGrant::{
+    request_id: req.id,
+    ws: req.ws,
+    session: req.session,
+    mode: g_mode,
+    hosts: hosts.to_imm(),
+    grant_scope: grant_scope,
+    provider: provider,
+    matched_name: matched_name,
+    secret: secret,
+    at: at,
+    exp: exp,
+    until: None,
+    timeout_kind: timeout_kind,
+    timeout_seconds: timeout_seconds,
+    uses: 0,
+    lease: Mutex::new(exp),
+    request_json: request_json,
+    grant_json: grant_json,
+  }
+  Ok((held, priv_str))
+}
+
+/// Phase 2: Publish `held` in memory and drop the one-time box (only called after SQLite commit).
+pub fn PasswordKeeper::commit_accept(
+  self : PasswordKeeper,
+  req_id : String,
+  expected_priv_hex : String,
+  held : HeldPasswordGrant,
+) -> Result[Unit, String] {
+  let _ = self.mu.lock()
+  if self.is_frozen() {
+    self.mu.unlock()
+    return Err("station is handing over")
+  }
+  let boxes = self.boxes.lock()
+  let still_held = boxes.get(req_id) == Some(expected_priv_hex)
+  if still_held {
+    let _ = boxes.remove(req_id)
+  }
+  self.boxes.unlock()
+  if !still_held {
+    self.mu.unlock()
+    return Err("this station no longer holds the request's box (it restarted): ask again")
+  }
+  let held_map = self.held.lock()
+  held_map.set(req_id, held)
+  self.held.unlock()
+  self.mu.unlock()
+  Ok(())
+}
+
+/// Convenience one-step accept (used by unit tests without SQLite).
+pub fn PasswordKeeper::accept(
+  self : PasswordKeeper,
+  state : lock::LockState,
+  req : PasswordRequest,
+  grant : form::Json,
+  expected_sub : String,
+  now_sec : Int64,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Result[HeldPasswordGrant, String] {
+  let (held, priv_hex) = self.prepare_accept(state, req, grant, expected_sub, now_sec, verify_fn=verify_fn)?
+  self.commit_accept(req.id, priv_hex, held)?
+  Ok(held)
+}
+
+/// Verify a signed `PasswordDeny` from a device of `expected_sub` currently on `lock` without mutating state.
+pub fn PasswordKeeper::check_deny(
+  self : PasswordKeeper,
+  state : lock::LockState,
+  req : PasswordRequest,
+  deny : form::Json,
+  expected_sub : String,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Option[String] {
+  match field_int64(deny, "v") {
+    Some(v) if v == 1L => ()
+    _ => return Some("a denial is {v: 1, …}")
+  }
+  if req.status != "pending" {
+    return Some("the request is " + req.status)
+  }
+  let d_ws = match field_str(deny, "ws") { Some(s) => s; None => return Some("the denial is not for this request") }
+  let d_req = match field_str(deny, "request") { Some(s) => s; None => return Some("the denial is not for this request") }
+  if d_ws != req.ws || d_req != req.id {
+    return Some("the denial is not for this request")
+  }
+  let sig_key = match form::json_field(Some(deny), "sig") {
+    Some(sig_obj) => match field_str(sig_obj, "key") { Some(k) => k; None => "" }
+    None => ""
+  }
+  if !signer_matches_sub(state, sig_key, expected_sub) {
+    return Some("a password denial must be signed by a device of the owner currently on their lock")
+  }
+  if !password_record_signed_ok(deny, TAG_PASSWORD_DENY, verify_fn=verify_fn) {
+    return Some("the denial's signature is invalid")
+  }
+  None
+}
+
+/// Verify a signed `PasswordDeny` and drop the request's box (unit tests).
+pub fn PasswordKeeper::verify_deny(
+  self : PasswordKeeper,
+  state : lock::LockState,
+  req : PasswordRequest,
+  deny : form::Json,
+  expected_sub : String,
+  verify_fn : Option[(String, Bytes, Bytes, Bytes) -> Bool] = None,
+) -> Option[String] {
+  match self.check_deny(state, req, deny, expected_sub, verify_fn=verify_fn) {
+    Some(e) => Some(e)
+    None => {
+      self.drop_box(req.id)
+      None
+    }
+  }
+}
+
+pub fn effective_exp(h : HeldPasswordGrant) -> Int64 {
+  match h.until {
+    Some(u) => u
+    None => h.exp
+  }
+}
+
+fn revoke_lease(lease : Mutex[Int64]) -> Unit {
+  let _ = lease.lock()
+  lease.set(0L)
+  lease.unlock()
+}
+
+pub fn PasswordKeeper::is_active(
+  self : PasswordKeeper,
+  session : String,
+  id : String,
+  now_sec : Int64,
+) -> Bool {
+  let _ = self.mu.lock()
+  let held_map = self.held.lock()
+  match held_map.get(id) {
+    Some(h) => {
+      if h.session != session {
+        // P2-1: wrong session must never evict another session's valid grant.
+        self.held.unlock()
+        self.mu.unlock()
+        return false
+      }
+      if effective_exp(h) > now_sec {
+        self.held.unlock()
+        self.mu.unlock()
+        return true
+      }
+      revoke_lease(h.lease)
+      let _ = held_map.remove(id)
+    }
+    None => ()
+  }
+  self.held.unlock()
+  let flight = self.in_flight_once.lock()
+  let mut active = false
+  match flight.get(id) {
+    Some((sess, lease)) => {
+      if sess != session {
+        // P2-1: wrong session must never evict another session's in-flight grant.
+        self.in_flight_once.unlock()
+        self.mu.unlock()
+        return false
+      }
+      let exp = lease.lock()
+      lease.unlock()
+      if exp > now_sec {
+        active = true
+      } else {
+        revoke_lease(lease)
+        let _ = flight.remove(id)
+      }
+    }
+    None => ()
+  }
+  self.in_flight_once.unlock()
+  self.mu.unlock()
+  active
+}
+
+pub fn PasswordKeeper::spend(
+  self : PasswordKeeper,
+  session : String,
+  id : String,
+  now_sec : Int64,
+) -> Option[HeldPasswordGrant] {
+  let _ = self.mu.lock()
+  if self.is_frozen() {
+    self.mu.unlock()
+    return None
+  }
+  let held_map = self.held.lock()
+  let h = match held_map.get(id) {
+    Some(v) => {
+      if v.session != session {
+        // P2-1: wrong session must never evict another session's valid grant.
+        self.held.unlock()
+        self.mu.unlock()
+        return None
+      }
+      if effective_exp(v) <= now_sec {
+        revoke_lease(v.lease)
+        let _ = held_map.remove(id)
+        self.held.unlock()
+        self.mu.unlock()
+        return None
+      }
+      v
+    }
+    None => {
+      self.held.unlock()
+      self.mu.unlock()
+      return None
+    }
+  }
+  let next_uses = h.uses + 1
+  if h.grant_scope == "once" {
+    let _ = held_map.remove(id)
+    self.held.unlock()
+    let flight = self.in_flight_once.lock()
+    flight.set(id, (session, h.lease))
+    self.in_flight_once.unlock()
+    self.mu.unlock()
+    return Some(HeldPasswordGrant::{ ..h, uses: next_uses })
+  }
+  let mut next_until = h.until
+  match (h.timeout_kind, h.timeout_seconds, password_scope_max_sec(h.grant_scope)) {
+    (Some("idle"), Some(secs), Some(max_sec)) => {
+      let cap = h.at + max_sec
+      let cand = now_sec + secs
+      let next = if cand < cap { cand } else { cap }
+      if next > effective_exp(h) {
+        next_until = Some(next)
+        // P1-4: propagate idle renewal to the shared live lease immediately.
+        let cur = h.lease.lock()
+        if cur > 0L {
+          h.lease.set(next)
+        }
+        h.lease.unlock()
+      }
+    }
+    _ => ()
+  }
+  let updated = HeldPasswordGrant::{ ..h, until: next_until, uses: next_uses }
+  held_map.set(id, updated)
+  self.held.unlock()
+  self.mu.unlock()
+  Some(updated)
+}
+
+/// Clear an in-flight `once` grant once its `password_run` command has finished.
+pub fn PasswordKeeper::finish_once(self : PasswordKeeper, id : String) -> Unit {
+  let _ = self.mu.lock()
+  let flight = self.in_flight_once.lock()
+  match flight.get(id) {
+    Some((_, lease)) => {
+      revoke_lease(lease)
+      let _ = flight.remove(id)
+    }
+    None => ()
+  }
+  self.in_flight_once.unlock()
+  self.mu.unlock()
+}
+
+/// Evict all expired grants from memory and zero their leases (P2-1).
+pub fn PasswordKeeper::sweep_expired(self : PasswordKeeper, now_sec : Int64) -> Unit {
+  let _ = self.mu.lock()
+  let held_map = self.held.lock()
+  for k in held_map.keys() {
+    match held_map.get(k) {
+      Some(h) if effective_exp(h) <= now_sec => {
+        revoke_lease(h.lease)
+        let _ = held_map.remove(k)
+      }
+      _ => ()
+    }
+  }
+  self.held.unlock()
+  let flight = self.in_flight_once.lock()
+  for k in flight.keys() {
+    match flight.get(k) {
+      Some((_, lease)) => {
+        let exp = lease.lock()
+        lease.unlock()
+        if exp <= now_sec {
+          revoke_lease(lease)
+          let _ = flight.remove(k)
+        }
+      }
+      None => ()
+    }
+  }
+  self.in_flight_once.unlock()
+  self.mu.unlock()
+}
+
+/// Drop all active and in-flight grants for an archived or deleted session,
+/// immediately zeroing every live `lease` (P1-4).
+pub fn PasswordKeeper::archive(self : PasswordKeeper, session : String) -> Unit {
+  let _ = self.mu.lock()
+  let held_map = self.held.lock()
+  for k in held_map.keys() {
+    match held_map.get(k) {
+      Some(h) if h.session == session => {
+        revoke_lease(h.lease)
+        let _ = held_map.remove(k)
+      }
+      _ => ()
+    }
+  }
+  self.held.unlock()
+  let flight = self.in_flight_once.lock()
+  for k in flight.keys() {
+    match flight.get(k) {
+      Some((sess, lease)) if sess == session => {
+        revoke_lease(lease)
+        let _ = flight.remove(k)
+      }
+      _ => ()
+    }
+  }
+  self.in_flight_once.unlock()
+  self.mu.unlock()
+}

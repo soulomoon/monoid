@@ -1,6 +1,6 @@
 ---
 name: stillfail-vault
-description: Keep and use credentials through the person's still.fail vault (secret_save, secret_use, secret_run). Read it when a password, token, API key or SSH key turns up or is needed (an item read with op or bw, a token a person pastes, a key you created, one only the person has, a script that logs in somewhere): what to offer, how to keep it without seeing it, how to ask them to type one in, and what to do when their vault is not turned on.
+description: "Keep and use credentials through the person's still.fail vault (secret_save, secret_use, secret_run). Read it when a password, token, API key or SSH key turns up or is needed (an item read with op or bw, a token a person pastes, a key you created, one only the person has, a script that logs in somewhere): what to offer, how to keep it without seeing it, how to ask them to type one in, and what to do when their vault is not turned on."
 ---
 
 # Credentials through the still.fail vault

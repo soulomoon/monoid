@@ -1,0 +1,189 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "station_cloud"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+// This station's side of `stillfail-rescue` (station/src/rescue/trust.ts, client.ts): its rescue's id bound by the
+// station's key in `describe`, the offline trust snapshot the rescue admits callers by (`<data>/rescue/trust.json`,
+// written a second after the roster or the ways change), the peers' bindings verified as their describes come
+// (`<data>/rescue/peers.json`), and one-shot dials of a peer's rescue over `stillfail/rescue/1`, on a connection of
+// their own, never a peer request's.
+
+let RESCUE_TRUST_DEBOUNCE_MS : Int64 = 1000L
+let RESCUE_FILE_MOST : Int64 = 16384L
+
+struct RescueDial {
+  reply : Reply
+  rescue_id : String
+  frame : Bytes
+  mut stage : Int
+  mut conn : Int64
+  mut stream : Int64
+  got : Array[Bytes]
+  mut total : Int
+  mut head_len : Int
+  mut expected : Int
+  mut deadline : Int64
+  total_deadline : Int64
+  exec_ms : Int64
+}
+
+pub struct RescueSide {
+  // The one-shot dials under way, by the shell call each waits on.
+  dials : Map[Int64, RescueDial]
+  // Stage-0 connect calls that timed out before answering: if a conn handle arrives late, close it.
+  timed_out_connects : Map[Int64, Bool]
+  mut peers : Option[station_cloud::RescuePeerCache]
+  mut trust_dirty : Bool
+  mut trust_at : Int64
+}
+
+pub fn RescueSide::new() -> RescueSide { RescueSide::{ dials: Map::new(), timed_out_connects: Map::new(), peers: None, trust_dirty: false, trust_at: 0L } }
+
+// A rescue's id this station's rescue said, or none (trust.ts `readOwnRescueId`: a file of its own, not a link).
+fn rescue_file(path : String) -> Option[String] {
+  match station_sys::lstat_raw(path) { Some(raw) if raw.starts_with("file|") => (); _ => return None }
+  match station_sys::read_file_strict_capped(path, RESCUE_FILE_MOST) { Ok(b) => Some(b.to_string()); Err(_) => None }
+}
+
+/// trust.ts `readOwnRescueBinding`: `{rescueId, rescueBindSig}`, and the v2 binding of its direct addresses while they
+/// hold (`writtenAtMs` + a day), for `describe`.
+fn Plane::rescue_binding(self : Plane, now_ms : Int64) -> Array[(String, base_codec::Json)] {
+  let dir = self.tools.data_dir + "/rescue"
+  let rescue_id = match rescue_file(dir + "/node_id") {
+    Some(t) if station_cloud::is_valid_rescue_node_id(t.trim()) => t.trim()
+    _ => return []
+  }
+  let key = self.client.key
+  let direct = match rescue_file(dir + "/direct_addrs.json") {
+    Some(raw) => match base_codec::json_parse(raw) {
+      Ok(o) if station_common::json_str_field(o, "rescueId") == Some(rescue_id) && station_common::json_int64_field(o, "v") == Some(1L) => {
+        let written = station_common::json_int64_field(o, "writtenAtMs").unwrap_or(0L)
+        let addrs : Array[String] = []
+        match base_codec::json_get(o, "addrs") { Some(Arr(xs)) => { for x in xs { match x { Str(s) => addrs.push(s); _ => () } } }; _ => () }
+        if written > 0L && now_ms <= written + station_cloud::RESCUE_BIND_V2_TTL_MS { Some((addrs, written + station_cloud::RESCUE_BIND_V2_TTL_MS)) } else { None }
+      }
+      _ => None
+    }
+    None => None
+  }
+  let v1 = match station_cloud::sign_rescue_binding(key, rescue_id) { Ok((_, sig)) => sig; Err(_) => return [] }
+  let out = [("rescueId", base_codec::json_str(rescue_id)), ("rescueBindSig", base_codec::json_str(v1))]
+  match direct {
+    Some((addrs, expiry)) => match station_cloud::sign_rescue_binding_v2(key, rescue_id, addrs, expiry) {
+      Ok((kept, sig)) => {
+        let arr : Array[base_codec::Json] = []
+        for a in kept { arr.push(base_codec::json_str(a)) }
+        out.push(("rescueDirectAddrs", base_codec::json_arr(arr)))
+        out.push(("rescueDirectExpiryMs", base_codec::json_int64(expiry)))
+        out.push(("rescueBindV2Sig", base_codec::json_str(sig)))
+      }
+      Err(_) => ()
+    }
+    None => ()
+  }
+  out
+}
+
+// The roster or the ways changed: the trust snapshot written a second after the last change (trust.ts
+// `RescueTrustSync.schedule`), at once for a station removed.
+fn Plane::rescue_trust_changed(self : Plane, now : Int64) -> Unit {
+  // timer: debounce trust.json writes on bursty cloud/ways updates
+  self.rescue.trust_dirty = true
+  self.rescue.trust_at = if self.client.store.removed() { now } else { now + RESCUE_TRUST_DEBOUNCE_MS }
+}
+
+fn Plane::rescue_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  if self.rescue.trust_dirty && now >= self.rescue.trust_at {
+    self.rescue.trust_dirty = false
+    self.rescue.trust_at = 0L
+    match self.write_rescue_trust(secs) { Err(e) => self.said.push("failed to write rescue trust.json: " + e); Ok(_) => () }
+  }
+  for id in self.rescue.dials.keys() {
+    let d = self.rescue.dials[id]
+    if now >= d.deadline {
+      if d.stage == 0 { self.rescue.timed_out_connects.set(id, true) }
+      let _ = self.rescue.dials.remove(id)
+      self.rescue_end(d, Err("rescue request timed out"))
+    }
+  }
+}
+
+fn Plane::rescue_stop_all(self : Plane) -> Unit {
+  for id in self.rescue.dials.keys() {
+    match self.rescue.dials.get(id) {
+      Some(d) => {
+        let _ = self.rescue.dials.remove(id)
+        self.rescue_end(d, Err("station stopping"))
+      }
+      None => ()
+    }
+  }
+  self.rescue.timed_out_connects.clear()
+}
+
+/// trust.ts `buildTrustSnapshot` and `writeTrustSnapshot`: the snapshot written 0600 in a 0700 `<data>/rescue/`, the
+/// one before kept as `.bak` only where it was a valid one; a removed station's written to both.
+fn Plane::write_rescue_trust(self : Plane, secs : Int64) -> Result[Unit, String] {
+  let ways = self.effective_ways(secs)
+  let roster = self.ways_roster(secs)
+  let snap = match station_cloud::build_rescue_trust_snapshot(self.client.store, self.client.key.id, secs.to_double(), secs * 1000L,
+    fn(ws : String) -> Array[String] { ways.workspace_relays(ws) }, fn(ws : String) -> Array[String] { ways.off_relays(ws) },
+    station_mesh::ours_off(roster, ways)) {
+    Some(s) => s
+    None => return Ok(())
+  }
+  let dir = self.tools.data_dir + "/rescue"
+  let _ = station_sys::mkdir_mode(dir, mode=448)
+  let _ = station_sys::chmod(dir, 448)
+  let next = base_codec::json_stringify(station_cloud::rescue_trust_to_json(snap)) + "\n"
+  let primary = dir + "/trust.json"
+  let bak = dir + "/trust.json.bak"
+  if snap.workspaces.length() == 0 {
+    if !station_sys::write_file_atomic(primary, next.to_bytes(), mode=384) || !station_sys::write_file_atomic(bak, next.to_bytes(), mode=384) { return Err("not written") }
+    return Ok(())
+  }
+  match rescue_file_capped(primary) {
+    Some(prev) if station_cloud::is_valid_rescue_trust_json(prev) => { let _ = station_sys::write_file_atomic(bak, prev.to_bytes(), mode=384) }
+    _ => ()
+  }
+  if station_sys::write_file_atomic(primary, next.to_bytes(), mode=384) { Ok(()) } else { Err("not written") }
+}
+
+fn rescue_file_capped(path : String) -> Option[String] {
+  match station_sys::lstat_raw(path) { Some(raw) if raw.starts_with("file|") => (); _ => return None }
+  match station_sys::read_file_strict_capped(path, 4194304L) { Ok(b) => Some(b.to_string()); Err(_) => None }
+}
+
+fn Plane::rescue_peers(self : Plane) -> station_cloud::RescuePeerCache {
+  match self.rescue.peers {
+    Some(c) => c
+    None => {
+      let c = match rescue_file_capped(self.tools.data_dir + "/rescue/peers.json") {
+        Some(raw) => station_cloud::RescuePeerCache::from_json(raw, now_ms=station_sys_wall_ms())
+        None => station_cloud::RescuePeerCache::new()
+      }
+      self.rescue.peers = Some(c)
+      c
+    }
+  }
+}
+
+/// jobs/remote.ts `recordRescueFromDescribe`: a peer's binding kept only as its station's own signature verifies it.
+fn Plane::rescue_heard(self : Plane, ws : String, id : String, name : String, described : base_codec::Json, secs : Int64) -> Unit {
+  if !(base_codec::json_get(described, "rescueId") is Some(Str(_))) { return }
+  let addr = self.dial_addr(ws, id, secs)
+  let cache = self.rescue_peers()
+  if cache.record_from_describe(id, name, described, addr.relays, addr.disabled_relays, secs * 1000L) {
+    let dir = self.tools.data_dir + "/rescue"
+    let _ = station_sys::mkdir_mode(dir, mode=448)
+    if !station_sys::write_file_atomic(dir + "/peers.json", (base_codec::json_stringify(cache.to_json()) + "\n").to_bytes(), mode=384) {
+      self.said.push("the verified rescue peers were not kept")
+    }
+  }
+}
+
+fn station_sys_wall_ms() -> Int64 { host_shim::wall_ms() }

@@ -1,0 +1,419 @@
+// The loops that once kept a closure in a cell it read itself back from (Core Wave 7C-2), run many rounds: each still
+// goes step by step in the order it did, ends once, and lets go of what it read (`FileRanges` keeps no range after),
+// with nothing of the round before held (each round's answer captures a buffer of its own, which the old cells kept
+// until the process ended). Every check panics on its own, kept in `--release`.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn rc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+let RC_ROUNDS : Int = 2000
+
+test "rc loops: loop_int runs each step in order, each handed the next, until a step stops" {
+  for round in 0..<RC_ROUNDS {
+    let seen : Array[Int] = []
+    let ballast = Bytes::new(4096)
+    let body = fn(i : Int, again : (Int) -> Unit) -> Unit {
+      seen.push(i)
+      if i + 1 < 8 + round % 3 && ballast.length() == 4096 {
+        again(i + 1)
+      }
+    }
+    loop_int(body, 0)
+    rc_must(seen.length() == 8 + round % 3, "every step run once")
+    for j in 0..<seen.length() {
+      rc_must(seen[j] == j, "in order")
+    }
+  }
+}
+
+test "rc loops: loop_unit runs again only as a step asks" {
+  for _round in 0..<RC_ROUNDS {
+    let left : Array[Int] = [5]
+    let runs : Array[Int] = [0]
+    let ballast = Bytes::new(4096)
+    let body = fn(again : () -> Unit) -> Unit {
+      runs[0] = runs[0] + 1
+      left[0] = left[0] - 1
+      if left[0] > 0 && ballast.length() > 0 {
+        again()
+      }
+    }
+    loop_unit(body)
+    rc_must(runs[0] == 5 && left[0] == 0, "five runs, then none")
+  }
+}
+
+test "rc loops: cred_attempt runs once more for each retry asked, with the epoch it is handed" {
+  for round in 0..<RC_ROUNDS {
+    let calls : Array[(Int64, Int)] = []
+    let ballast = Bytes::new(4096)
+    let run = fn(ep : Int64, left : Int, again : (Int64, Int) -> Unit) -> Unit {
+      calls.push((ep, left))
+      // (the credential moved as it ran: once more while retries are left, as `run_attempt`'s answer does)
+      if left > 0 && ballast.length() > 0 {
+        again(ep + 1L, left - 1)
+      }
+    }
+    cred_attempt(run, round.to_int64(), 1)
+    rc_must(calls.length() == 2, "the attempt and its one retry")
+    rc_must(calls[0].0 == round.to_int64() && calls[0].1 == 1, "first with the epoch it began under")
+    rc_must(calls[1].0 == round.to_int64() + 1L && calls[1].1 == 0, "then the one it was handed, no retry left")
+    let none : Array[Int] = [0]
+    cred_attempt(fn(_e : Int64, _l : Int, _again : (Int64, Int) -> Unit) -> Unit { none[0] = none[0] + 1 }, 0L, 0)
+    rc_must(none[0] == 1, "no retry asked: run once")
+  }
+}
+
+/// A stand-in station answering each stretch of a file at once, in two pieces, of `total` bytes in all.
+fn rc_fetch(total : Int64, asked : Array[(Int64, Int64)]) -> RangeFetch {
+  RangeFetch::{
+    run: fn(at : Int64, n : Int64, _no_hedge : Bool, take : (Bytes) -> Unit, said : (PartHead) -> Unit, k : (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit) {
+      asked.push((at, n))
+      let head = PartHead::{ type_: "application/octet-stream", total, mtime: None }
+      said(head)
+      let end = if at + n < total { at + n } else { total }
+      let half = at + (end - at) / 2L
+      let first = Bytes::new((half - at).to_int())
+      let second = Bytes::new((end - half).to_int())
+      for i in 0..<first.length() {
+        first[i] = ((at.to_int() + i) % 251).to_byte()
+      }
+      for i in 0..<second.length() {
+        second[i] = ((half.to_int() + i) % 251).to_byte()
+      }
+      take(first)
+      take(second)
+      k(Ok(head))
+      fn() -> Unit { () }
+    },
+  }
+}
+
+test "rc loops: FileRanges reads, round after round, each answered once whole and let go of" {
+  let ranges = FileRanges::new()
+  for round in 0..<RC_ROUNDS {
+    let asked : Array[(Int64, Int64)] = []
+    let got : Array[Result[PartGot, FileFail]] = []
+    let ballast = Bytes::new(16384)
+    let key = "f" + (round % 7).to_string()
+    let r = ranges.read(key, 10L, 300L, rc_fetch(1000L, asked), false, "en", fn(res : Result[PartGot, FileFail]) -> Unit {
+      if ballast.length() == 16384 {
+        got.push(res)
+      }
+    })
+    rc_must(r.done, "ended")
+    rc_must(got.length() == 1, "answered once")
+    match got[0] {
+      Ok(p) => {
+        rc_must(p.head.total == 1000L && p.bytes.length() == 300, "the stretch asked")
+        for i in 0..<p.bytes.length() {
+          rc_must(p.bytes[i] == ((10 + i) % 251).to_byte(), "its bytes in order")
+        }
+      }
+      Err(_) => rc_must(false, "not failed")
+    }
+    rc_must(asked.length() == 1 && asked[0].0 == 10L && asked[0].1 == 300L, "asked of the station once")
+    rc_must(ranges.active(key) == 0, "no range kept after")
+  }
+}
+
+test "rc loops: a FileRanges read over a range another reads goes slice by slice, then lets both go" {
+  let ranges = FileRanges::new()
+  for round in 0..<RC_ROUNDS {
+    let held : Array[(Result[PartHead, FileFail]) -> Unit] = []
+    let takes : Array[(Bytes) -> Unit] = []
+    let asked : Array[(Int64, Int64)] = []
+    let head = PartHead::{ type_: "text/plain", total: 100L, mtime: None }
+    let fetch = RangeFetch::{
+      run: fn(at : Int64, n : Int64, _no_hedge : Bool, take : (Bytes) -> Unit, said : (PartHead) -> Unit, k : (Result[PartHead, FileFail]) -> Unit) -> (() -> Unit) {
+        asked.push((at, n))
+        said(head)
+        takes.push(take)
+        held.push(k)
+        fn() -> Unit { () }
+      },
+    }
+    let key = "g" + round.to_string()
+    let first : Array[Result[PartGot, FileFail]] = []
+    let second : Array[Result[PartGot, FileFail]] = []
+    let ballast = Bytes::new(8192)
+    // (the first reads 20..40; the second 0..60 shares it: three slices, 0..20, 20..40 and 40..60)
+    let _ = ranges.read(key, 20L, 20L, fetch, false, "en", fn(res : Result[PartGot, FileFail]) -> Unit { first.push(res) })
+    let _ = ranges.read(key, 0L, 60L, fetch, false, "en", fn(res : Result[PartGot, FileFail]) -> Unit {
+      if ballast.length() > 0 {
+        second.push(res)
+      }
+    })
+    rc_must(asked.length() == 2 && asked[0].0 == 20L && asked[1].0 == 0L, "the shared stretch and the first new one asked")
+    (takes[1])(Bytes::new(20))
+    (held[1])(Ok(head))
+    rc_must(second.length() == 0, "the second waits for the shared slice")
+    (takes[0])(Bytes::new(20))
+    (held[0])(Ok(head))
+    rc_must(first.length() == 1, "the first answered as its range ends")
+    rc_must(asked.length() == 3 && asked[2].0 == 40L && asked[2].1 == 20L, "then the second's last slice asked")
+    (takes[2])(Bytes::new(20))
+    (held[2])(Ok(head))
+    rc_must(second.length() == 1, "the second answered once, after its three slices")
+    match second[0] {
+      Ok(p) => rc_must(p.bytes.length() == 60 && p.head.total == 100L, "all three slices")
+      Err(_) => rc_must(false, "not failed")
+    }
+    rc_must(ranges.active(key) == 0, "both let go of")
+  }
+}
+
+test "rc loops: a file sent up a part at a time goes on from what the station has, then answers once" {
+  let rt = effect::Runtime::new()
+  for round in 0..<200 {
+    let size = 4500 + round % 400
+    let bytes = Bytes::new(size)
+    let posted : Array[String] = []
+    let went : Array[Int] = []
+    let out : Array[UploadOut] = []
+    let tr = StationTransport::{
+      request_k: fn(method : String, path : String, _h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+        posted.push(method + " " + path)
+        let at = path.index_of("&offset=")
+        let offset = if at < 0 { -1 } else { base_codec::parse_int64_str(path.slice(at + 8, path.length())).unwrap_or(-1L).to_int() }
+        // (it keeps a thousand bytes of each part: the next part goes on from there)
+        let kept = if body.length() < 1000 { body.length() } else { 1000 }
+        let have = offset + kept
+        let told = if have >= size {
+          base_codec::json_obj([("file", base_codec::json_obj([("path", base_codec::json_str("/up/a.bin"))]))])
+        } else {
+          base_codec::json_obj([("have", base_codec::json_int(have))])
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(told).to_bytes() }))
+      },
+      stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        k(effect::Exit::Succeeded(()))
+      },
+    }
+    station_upload_k(rt, tr, "up", "key" + round.to_string(), "a.bin", upload_source_of(bytes), fn(n : Int) -> Unit { went.push(n) }, fn(o : UploadOut) -> Unit { out.push(o) })
+    let _ = rt.run_ready()
+    rc_must(out.length() == 1, "answered once")
+    match out[0] {
+      UploadOut::Up(_) => ()
+      _ => rc_must(false, "up")
+    }
+    rc_must(posted.length() == 5 && posted[0].contains("&offset=0") && posted[4].contains("&offset=4000"), "a part at a time from its start, each from what the station has")
+    rc_must(went[went.length() - 1] == size, "all of it said gone")
+    for i in 1..<went.length() {
+      rc_must(went[i] > went[i - 1], "each part further on")
+    }
+  }
+}
+
+/// A pairing line that only counts what is done with it.
+fn rc_duplex(closed : Array[Int]) -> PairDuplex {
+  PairDuplex::new(fn(_m : base_codec::Json) -> Unit { () }, fn(_on : (Option[base_codec::Json]) -> Unit) -> Unit { () }, fn() -> Unit {
+    closed[0] = closed[0] + 1
+  })
+}
+
+test "rc loops: a pairing served lets go of its asking as it ends (its on_end and on_away hold the serve)" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let (core, _station) = jk_core(rt, sim_db, AgStation::new())
+  let closed : Array[Int] = [0]
+  let ended : Array[Int] = [0]
+  let s = PairServe::{
+    d: rc_duplex(closed),
+    peer: "peer",
+    me: "me",
+    epoch: core.account_epoch,
+    phase: 1,
+    asking: None,
+    session: Bytes::new(0),
+    tries: 0,
+    expect: None,
+    held: [],
+    away: false,
+    beat: 0,
+  }
+  let asking = PairAsking::{
+    uid: 4242,
+    epoch: s.epoch,
+    account: "",
+    device: "peer",
+    name: "",
+    email: "",
+    kind: "app",
+    label: "",
+    build: "",
+    sign_key: None,
+    code: "000000",
+    at: 0L,
+    until: 1L,
+    places: [],
+    hidden: false,
+    on_away: fn() -> Unit { () },
+    on_end: fn() -> Unit { () },
+    pending: None,
+    personal: None,
+    chains: [],
+    adopt_root: None,
+    box_certs: None,
+  }
+  asking.on_end = fn() -> Unit {
+    ended[0] = ended[0] + 1
+    core.pair_serve_over(s)
+  }
+  s.asking = Some(asking)
+  (asking.on_end)()
+  rc_must(s.phase == 3 && s.asking.is_none(), "over, its asking let go of")
+  rc_must(ended[0] == 1 && closed[0] == 1, "its line closed once")
+  core.pair_serve_over(s)
+  rc_must(closed[0] == 1, "over once")
+}
+
+test "rc loops: a pairing line closed lets go of what it does while idle, after telling its waiter" {
+  let closed : Array[Int] = [0]
+  let line = PairLine::new(rc_duplex(closed))
+  let told : Array[Int] = [0]
+  let idle_saw : Array[Bool] = [false]
+  line.idle = Some(fn(m : Option[base_codec::Json]) -> Bool {
+    idle_saw[0] = line.idle.is_some() && m.is_none()
+    false
+  })
+  line.waiter = Some(fn(m : Option[base_codec::Json]) -> Unit {
+    if m.is_none() && line.closed && line.idle.is_none() {
+      told[0] = told[0] + 1
+    }
+  })
+  line.close()
+  rc_must(line.closed && line.idle.is_none() && line.waiter.is_none(), "closed, nothing held")
+  rc_must(told[0] == 1 && closed[0] == 1 && !idle_saw[0], "its waiter told its end once, its idle never")
+  line.came(None)
+  rc_must(told[0] == 1, "nothing more taken")
+}
+
+test "rc loops: a core stopped lets go of its jobs' count's way back to it; started, it lets jobs go again" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let (core, _station) = jk_core(rt, sim_db, AgStation::new())
+  let _ = rt.run_ready()
+  core.stop()
+  core.jobs_kept.count.wrote(store::CLOSED_JOBS_KEPT)
+  rc_must(!core.jobs_pruning(), "stopped: the count full starts nothing")
+  core.start()
+  core.jobs_kept.count.wrote(1)
+  rc_must(core.jobs_pruning(), "started: begun as it fills")
+  let _ = rt.run_ready()
+  rc_must(!core.jobs_pruning(), "done")
+}
+
+test "rc loops: a station wired while the core is stopped arms nothing; it lets jobs go only once started again" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = AgStation::new()
+  let (core, _station) = jk_core(rt, sim_db, st)
+  core.stop()
+  // (the default station wired again and another attached, both while stopped)
+  core.rebind_default_station(ch_st("st1"), CH_WS)
+  core.attach_station_transport(ch_st("st2"), AgStation::new().transport(), workspace=CH_WS)
+  core.jobs_kept.count.wrote(store::CLOSED_JOBS_KEPT)
+  rc_must(!core.jobs_pruning(), "stopped: the count full starts nothing")
+  core.start()
+  core.jobs_kept.count.wrote(1)
+  rc_must(core.jobs_pruning(), "started: begun as it fills")
+  let _ = rt.run_ready()
+  rc_must(!core.jobs_pruning(), "done")
+}
+
+test "rc loops: a station's events let go of for good drop every hook; a stop then a start keeps them" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let (core, _station) = jk_core(rt, sim_db, AgStation::new())
+  let st2 = ch_st("st2")
+  core.attach_station_transport(st2, AgStation::new().transport(), workspace=CH_WS)
+  let ev = match core.extra_events.get(st2) {
+    Some(e) => e
+    None => panic("attached")
+  }
+  rc_must(ev.on_lock_apply.is_some() && ev.admitted_gate.is_some() && ev.account_epoch_getter.is_some(), "wired")
+  // (a stop and a start, as the session's: every hook kept)
+  core.stop()
+  core.start()
+  rc_must(ev.on_lock_apply.is_some() && ev.admitted_gate.is_some() && ev.account_epoch_getter.is_some(), "kept across a stop")
+  rc_must(core.events.on_lock_apply.is_some() && core.events.admitted_gate.is_some(), "the default station's kept too")
+  // (detached: let go of for good)
+  core.detach_station_transport(st2)
+  rc_must(core.extra_events.get(st2).is_none(), "removed")
+  rc_must(ev.on_lock_apply.is_none() && ev.admitted_gate.is_none() && ev.account_epoch_getter.is_none() && ev.serving_link_getter.is_none(), "every hook let go of")
+  rc_must(!(ev.job_shown)(st2, "j1"), "nothing of the core asked")
+  (ev.on_missed)()
+  (ev.on_connected)()
+  let _ = rt.run_ready()
+  rc_must(ev.closed_jobs.count(false) == 0, "its own count, none of the core's")
+  // (the default station's replaced: the one before let go of)
+  let before = core.events
+  core.rebind_default_station(ch_st("st3"), CH_WS)
+  rc_must(before.on_lock_apply.is_none() && before.admitted_gate.is_none(), "the replaced one let go of")
+  rc_must(core.events.on_lock_apply.is_some() && core.events.admitted_gate.is_some(), "the new one wired")
+}
+
+/// A station `id` attached to `core` and its events, as wired.
+fn rc_attached(core : ClientCore, id : String) -> StationEvents {
+  core.attach_station_transport(ch_st(id), AgStation::new().transport(), workspace=CH_WS)
+  match core.extra_events.get(ch_st(id)) {
+    Some(e) => {
+      rc_must(e.on_lock_apply.is_some() && e.admitted_gate.is_some(), "wired")
+      e
+    }
+    None => panic("attached")
+  }
+}
+
+fn rc_let_go(ev : StationEvents, what : String) -> Unit {
+  rc_must(ev.on_lock_apply.is_none() && ev.admitted_gate.is_none() && ev.account_epoch_getter.is_none(), what + ": every hook let go of")
+  rc_must(!(ev.job_shown)(ev.station, "j1"), what + ": nothing of the core asked")
+  (ev.on_missed)()
+  (ev.on_connected)()
+  rc_must(ev.closed_jobs.count(false) == 0, what + ": its own count, none of the core's")
+}
+
+/// An account's database whose `/v1/me` names it a member of `CH_WS`.
+fn rc_account_db(rt : effect::Runtime, name : String, sub : String) -> sql::Sql {
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  let me = "{\"user\":{\"sub\":\"" + sub + "\",\"email\":\"" + sub + "@example.com\"},\"workspaces\":[{\"id\":\"" + CH_WS + "\",\"name\":\"W\",\"role\":\"member\"}]}"
+  let _ = db.run(sql_account_doc_put(), params=[base_codec::json_str("me"), base_codec::json_str(me), base_codec::json_int64(1000L)])
+  db
+}
+
+test "rc loops: an account database mounted anew (switch_account_db) and a sign-out let go of every attached station's events" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let (core, _station) = jk_core(rt, sim_db, AgStation::new())
+  let before_switch = rc_attached(core, "st2")
+  match core.switch_account_db(rc_account_db(rt, "acct-rc-alice2", "u-alice"), "u-alice") {
+    Ok(_) => ()
+    Err(e) => panic("switch: " + e)
+  }
+  let _ = rt.run_ready()
+  rc_must(core.extra_events.get(ch_st("st2")).is_none(), "switched: none attached")
+  rc_let_go(before_switch, "switched")
+  let before_out = rc_attached(core, "st3")
+  let mem = SimAccountDb::new(rt)
+  let mem_db = match sql::Sql::open(mem.sh, ":memory:") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("open")
+  }
+  core.switch_to_unauthenticated_db(mem_db)
+  let _ = rt.run_ready()
+  rc_must(core.extra_events.get(ch_st("st3")).is_none(), "signed out: none attached")
+  rc_let_go(before_out, "signed out")
+}

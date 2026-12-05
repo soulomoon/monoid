@@ -45,6 +45,10 @@ export const ACTIONS: Record<string, Spec> = {
   // the message a person said before (after) the one the chat's list is at (Alt+Up, Alt+Down are the chats')
   "chat.said.prev": { group: "chat", keys: ["Alt+Shift+Up"], typing: "empty" },
   "chat.said.next": { group: "chat", keys: ["Alt+Shift+Down"], typing: "empty" },
+  // what the viewer said in the chat before (after) the one its composer shows, from the composer's first (last) line
+  // (its history, the composer's own: the key moves the cursor elsewhere in its words)
+  "composer.recall.older": { group: "chat", keys: ["Up"], typing: "yes" },
+  "composer.recall.newer": { group: "chat", keys: ["Down"], typing: "yes" },
   "chat.archive": { group: "chat", keys: ["Mod+Shift+E"], typing: "yes" },
   "panel.close": { group: "chat", keys: ["Escape"], typing: "yes" },
   "panel.tab.close": { group: "chat", keys: [], desktop: ["Mod+Shift+W"], typing: "yes" },

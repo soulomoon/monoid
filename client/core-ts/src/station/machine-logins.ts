@@ -104,8 +104,11 @@ export function when(ms: number, now: number, offsetMin: number): string {
   return localDay(ms, offsetMin) === localDay(now, offsetMin) ? time : `${month}/${d} ${time}`;
 }
 const person = (by: J) => str(get(by, "name")) || str(get(by, "email")) || "";
-/// Only an https page is opened.
-const https = (url: unknown) => (typeof url === "string" && url.startsWith("https://") ? url : null);
+/// A page on a loopback host (localhost, 127.0.0.1, [::1]): a login command's own on its station, never this device's
+/// to open (read without URL: Hermes has none).
+const LOOPBACK_PAGE = /^https?:\/\/(?:[^/?#@]*@)?(?:localhost|127\.0\.0\.1|\[::1\])(?::\d*)?(?:[/?#]|$)/i;
+/// Only an https page is opened here, and none on a loopback (its station's browser opens that).
+export const devicePage = (url: unknown): string | null => (typeof url === "string" && url.startsWith("https://") && !LOOPBACK_PAGE.test(url) ? url : null);
 
 /// A login as the panel and the card show it. `listening`: this device takes its callback now; `refused`: why it could
 /// not, the last time it was opened here.
@@ -116,8 +119,12 @@ export function loginShown(l: J, station: string, stationName: string, now: numb
   const code = str(l.code);
   const name = str(l.name) ?? "";
   // Waiting for what its page gives (a code): the person's to enter, from the card, not its agent's to answer.
-  const paste = l.paste === true && active && step === "open" && https(l.url) !== null;
+  const paste = l.paste === true && active && step === "open" && devicePage(l.url) !== null;
   const waiting = l.waiting === true && active && !paste;
+  const browser = l.browser === true && active;
+  // A page to open that is not one to open here (a login command's own page on the station's loopback, rclone's start
+  // page, or an http one): only the station's browser opens it; with none, the person is told what to ask for instead.
+  const stationOnly = active && step === "open" && typeof l.url === "string" && devicePage(l.url) === null;
   const statusText = !active
     ? state === "done"
       ? t("core-logic.machineLogin.done")
@@ -133,9 +140,13 @@ export function loginShown(l: J, station: string, stationName: string, now: numb
           : step === "loopback"
             ? listening ? t("core-logic.machineLogin.comingBack") : t("core-logic.machineLogin.openBrowser")
             : step === "open"
-              ? paste ? t("core-logic.machineLogin.paste") : t("core-logic.machineLogin.finishInBrowser")
+              ? paste
+                ? t("core-logic.machineLogin.paste")
+                : stationOnly
+                  ? t(browser ? "core-logic.machineLogin.stationOnly" : "core-logic.machineLogin.stationOnlyAsk", { station: stationName })
+                  : t("core-logic.machineLogin.finishInBrowser")
               : t("core-logic.machineLogin.starting");
-  const url = https(l.url);
+  const url = devicePage(l.url);
   const command = Array.isArray(l.command) ? l.command.filter((w: unknown) => typeof w === "string").join(" ") : String(l.command ?? "");
   return {
     id: String(l.id),
@@ -150,14 +161,15 @@ export function loginShown(l: J, station: string, stationName: string, now: numb
     ...(url !== null ? { url } : {}),
     ...(str(l.domain) !== null ? { domain: l.domain } : {}),
     ...(code !== null && active ? { code } : {}),
-    ...(https(l.codeUrl) !== null && active ? { codeUrl: l.codeUrl } : {}),
+    ...(devicePage(l.codeUrl) !== null && active ? { codeUrl: l.codeUrl } : {}),
     ...(typeof get(l.callback, "port") === "number" ? { port: get(l.callback, "port") } : {}),
     // Its page in the station's own browser: offered while it can be, back to its tab while that is open.
-    ...(l.browser === true && active
+    ...(browser
       ? { browser: true, ...(str(l.screen) !== null ? { screen: l.screen } : {}), browserText: t(str(l.screen) !== null ? "common.login.backToStation" : "common.login.openInStation", { station: stationName }) }
       : {}),
     waiting,
     ...(paste ? { paste: true } : {}),
+    ...(stationOnly ? { stationOnly: true } : {}),
     listening: listening && active,
     ...(l.byCode === true && active && step === "loopback" ? { byCode: true } : {}),
     ...(refused !== null && active && !listening && step === "loopback" ? { relayText: refused } : {}),

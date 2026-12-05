@@ -5,6 +5,7 @@ import type { ModelSpeed } from "../../../client/core-ts/src/model-speed.ts";
 
 import type { SandboxPlace } from "../agents/sandbox.ts";
 import { LEGACY_SAID_LATEST } from "./legacy-said-build.ts";
+import type { NoticeCode } from "../ops/notice-code.ts";
 
 export type Json = any;
 
@@ -269,6 +270,9 @@ export type EntryRow = {
   /// The station's notice that a session's run changed (sessions/lifecycle.ts `configure`): how it ran before and how it
   /// runs from its next turn on. Absent on every other entry.
   change?: RunChange;
+  /// The station's own words of a notice as a code (entries.notice, ops/notice-code.ts): a client says them in its
+  /// reader's language. Absent on every other entry and every notice from before.
+  noticeCode?: NoticeCode;
   /// Inline project-creation proposal (entries.proposal): never triggers pending_cards. Absent on every other entry.
   proposal?: ProjectProposal;
 };
@@ -389,7 +393,7 @@ export type NewMessage = {
   thread: number; ts: string; authorKind: AuthorKind; author: string; text: string; attachments?: Attachment[];
   quotes?: Quote[]; declared?: string | null; client?: string | null; profile?: string | null; runtime?: string | null; card?: Json | null;
   options?: Json | null; at?: number | null; letter?: Letter;
-  agentIdentity?: Json; change?: RunChange; proposal?: ProjectProposal;
+  agentIdentity?: Json; change?: RunChange; notice?: NoticeCode; proposal?: ProjectProposal;
 };
 
 export const newMessage = (thread: number, ts: string, authorKind: AuthorKind, author: string, text: string): NewMessage => ({
@@ -420,6 +424,15 @@ export type WidgetModel = { path: string; name: string; thread: [string, string]
 
 /// Whom a turn works for (Store::startTurnFor).
 export type TurnFor = { profile: string | null; person: string | null; thread: number | null };
+
+/// Whom a turn no person started works for: one no person's message started that is no going on with the turn before
+/// it (a job ending, a watch or notice waking it, another agent's letter, its runtime starting one by itself). Its own
+/// row in usage, never the last person who spoke (store.ts startTurnFor, client/core-ts/src/views/usage.ts AUTOMATED).
+export const AUTOMATED_PERSON = "system:auto";
+
+/// The kinds of turn something other than a person starts afresh; every other kind (resume, nudge, title, ...) goes on
+/// with the work of the turn before it.
+export const AUTOMATED_TURN_KINDS = ["input", "job"] as const;
 
 /// What the store says changed, for whoever follows it (the admin API's /events, the hub).
 export type StoreChange =
@@ -468,6 +481,8 @@ export type StoreChange =
   /// Model calls were recorded (store/usage.ts), of these sessions; `from`, when the earliest of them was made (ms):
   /// what a page holding the usage reads again of it, from that day on.
   | { type: "usage"; sessions: string[]; from?: number; statisticsOnly?: boolean }
+  /// Session/turn or job running state changed: workload views refresh on the station's coalesced `workload` schedule.
+  | { type: "workload" }
   /// A session went on in another runtime session, or in none (its context cleared): where its context stands changed.
   | { type: "conversation"; key: string };
 
@@ -625,7 +640,8 @@ export const LAPSED = "that chat's share with your workspace lapsed, unused for 
 
 /// A chat shared with other workspaces (chat_shares): each workspace with when its agents last read
 /// it or wrote to it, or it was shared with them (`used`).
-export type ChatShare = { to: { workspace: string; name: string; used: number }[]; write: boolean; by: string; at: number };
+/// `thread`: the one chat it gives (chat_shares.thread; null: shared before it was kept, which gives none).
+export type ChatShare = { to: { workspace: string; name: string; used: number }[]; write: boolean; by: string; at: number; thread: number | null };
 
 /// A chat_shares row as stored: every workspace it names, those whose share lapsed too (one kept from before `used`
 /// was used when it was shared).
@@ -637,7 +653,7 @@ export function toChatShare(r: Json): ChatShare {
   const list = Array.isArray(to)
     ? to.filter((t: Json) => typeof t?.workspace === "string").map((t: Json) => ({ workspace: t.workspace as string, name: String(t.name ?? t.workspace), used: typeof t.used === "number" ? t.used : r.at }))
     : [];
-  return { to: list, write: r.write === 1, by: r.by, at: r.at };
+  return { to: list, write: r.write === 1, by: r.by, at: r.at, thread: typeof r.thread === "number" ? r.thread : null };
 }
 
 /// Whether a workspace's share is still on at `now`: used within XSHARE_IDLE_MS.
@@ -690,6 +706,7 @@ export function entryColumns(e: EntryRow): Json {
     card: e.card === undefined ? null : JSON.stringify(e.card), at: e.at,
     agent_identity: e.agentIdentity === undefined ? null : JSON.stringify(e.agentIdentity), letter: e.letter === undefined ? null : JSON.stringify(e.letter),
     change: e.change === undefined ? null : JSON.stringify(e.change),
+    notice: e.noticeCode === undefined ? null : JSON.stringify(e.noticeCode),
     proposal: e.proposal === undefined ? null : JSON.stringify(e.proposal),
   };
 }
@@ -703,7 +720,7 @@ export function toEntry(r: Json): EntryRow {
     target: r.target, ts: r.ts, authorKind: authorKind(r.author_kind), author: r.author, text: r.text,
     attachments: fromJsonList(r.attachments, attachment), quotes: fromJsonList(r.quotes, quote), declared: r.declared,
     client: r.client, profile: r.profile, runtime: r.runtime ?? null, options: parsed(r.options), card: parsed(r.card), at: r.at,
-    ...withLetter(r.letter), ...withChange(r.change), ...withProposal(r.proposal),
+    ...withLetter(r.letter), ...withChange(r.change), ...withNoticeCode(r.notice), ...withProposal(r.proposal),
   };
 }
 
@@ -723,6 +740,13 @@ export const withLetter = (v: unknown): { letter?: Letter } => {
 export const withChange = (v: unknown): { change?: RunChange } => {
   const change = typeof v === "string" ? parsed(v) : v;
   return change !== null && typeof change === "object" && change.was !== null && typeof change.was === "object" && change.now !== null && typeof change.now === "object" ? { change } : {};
+};
+
+/// `noticeCode` when there is one (a notice's, EntryRow `noticeCode`), to spread into a row: an object whose `key` is a
+/// string, as it was stored (the reader's rule, readops_views `notice_code_of`; a client checks the rest).
+export const withNoticeCode = (v: unknown): { noticeCode?: NoticeCode } => {
+  const c = typeof v === "string" ? parsed(v) : v;
+  return c !== null && typeof c === "object" && !Array.isArray(c) && typeof c.key === "string" ? { noticeCode: c } : {};
 };
 
 /// A row of the letters' own log (schema.ts LETTERS) as an entry: a message, never edited, numbered in that log.

@@ -1,0 +1,395 @@
+import "base_codec"
+import "js_json"
+import "jscase"
+import "sql_db"
+import "vault"
+
+// The plain library's own routes for members (api/routes/vault-requests.ts, vault/plain.ts `PlainStore`): GET
+// vault/plain (the viewer's items without their fields, whether the workspace's vault is locked, their longest grant),
+// GET vault/plain/item?id= (one, with them), PUT vault/plain (a version: once security mode is on only a deletion) and
+// PUT vault/plain/lasts ({lasts, at}: the longest grant of the viewer's items that say none, the latest word kept).
+
+let FILE_MOST : Int = 65536
+let ABOUT_MOST : Int = 2000
+let MAX_SAFE : Double = 9007199254740991.0
+
+fn plain_said(status : Int, code : String, error : String, more : Array[(String, base_codec::Json)] = []) -> (Int, String) {
+  let fields : Array[(String, base_codec::Json)] = [("error", base_codec::json_str(error)), ("code", base_codec::json_str(code))]
+  for kv in more { fields.push(kv) }
+  (status, base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+// A string's length as JavaScript counts it (UTF-16 code units).
+fn js_length(s : String) -> Int { js_json::utf16_len(s) }
+
+// The bytes of `s` as numbers: the shapes checked here are ASCII alone, any other byte failing them.
+fn codes(s : String) -> Array[Int] {
+  let b = s.to_bytes()
+  let out : Array[Int] = []
+  for i in 0..<b.length() { out.push(b[i].to_int()) }
+  out
+}
+
+fn digit(c : Int) -> Bool { c >= 48 && c <= 57 }
+fn upper(c : Int) -> Bool { c >= 65 && c <= 90 }
+fn lower_ascii(c : Int) -> Bool { c >= 97 && c <= 122 }
+
+// `isStr(v, max)`: a string of at most `max` UTF-16 code units.
+fn is_str(v : Option[base_codec::Json], max : Int = 100000) -> Bool {
+  match v { Some(Str(s)) => js_length(s) <= max; _ => false }
+}
+
+fn str_of(v : Option[base_codec::Json]) -> String { match v { Some(Str(s)) => s; _ => "" } }
+
+// `Number.isSafeInteger`.
+fn safe_integer(v : Option[base_codec::Json]) -> Bool {
+  match v {
+    Some(Num(d, _)) => d == d.floor() && d <= MAX_SAFE && d >= -MAX_SAFE
+    _ => false
+  }
+}
+
+fn kinds() -> Array[String] { ["token", "ssh_key", "login", "file", "browser"] }
+
+fn modes() -> Array[String] { ["proxy", "ssh", "env", "file", "browser"] }
+
+fn scopes() -> Array[String] { ["once", "hour", "chat"] }
+
+fn fields_of_kind(kind : String) -> Array[String] {
+  match kind {
+    "token" => ["value"]
+    "ssh_key" => ["private_key", "public_key"]
+    "login" => ["username", "password", "totp"]
+    "file" => ["content", "filename"]
+    "browser" => ["cookies"]
+    _ => []
+  }
+}
+
+// `/^i_[0-9A-Z]{26}$/`.
+fn item_id_ok(id : String) -> Bool {
+  if id.length() != 28 || !id.starts_with("i_") { return false }
+  let cs = codes(id)
+  for i in 2..<cs.length() { if !(digit(cs[i]) || upper(cs[i])) { return false } }
+  true
+}
+
+// `/^[A-Za-z0-9+/]*={0,2}$/`.
+fn base64_shape(s : String) -> Bool {
+  let mut pads = 0
+  for c in codes(s) {
+    if c == 61 { pads = pads + 1; if pads > 2 { return false }; continue }
+    if pads > 0 { return false }
+    if !(upper(c) || lower_ascii(c) || digit(c) || c == 43 || c == 47) { return false }
+  }
+  true
+}
+
+// `Buffer.byteLength(content, "base64")`: three bytes a four characters, less what pads the end.
+fn base64_bytes(s : String) -> Int {
+  let n = s.length()
+  let mut pads = 0
+  if n > 0 && s.ends_with("=") { pads = pads + 1 }
+  if n > 1 && s.ends_with("==") { pads = pads + 1 }
+  (n * 3) / 4 - pads
+}
+
+// `fileOk`: why a file's fields are not one, or None.
+fn file_ok(fields : base_codec::Json) -> Option[String] {
+  let content = str_of(base_codec::json_get(fields, "content"))
+  if content.length() % 4 != 0 || !base64_shape(content) { return Some("a file's content is its bytes in base64") }
+  if base64_bytes(content) > FILE_MOST { return Some("a file is at most " + (FILE_MOST / 1024).to_string() + " KB") }
+  match base_codec::json_get(fields, "filename") {
+    Some(Str(name)) => {
+      if js_length(name) > 200 || name.contains("/") || name.contains("\\") || name.contains("\u{0}") || name == "." || name == ".." {
+        return Some("a file's name is a name, not a path")
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+// `/^(\*\.)?[a-z0-9.-]+$/`.
+fn host_shape(h : String) -> Bool {
+  let rest = if h.starts_with("*.") { h.slice(2, h.length()) } else { h }
+  if rest.length() == 0 { return false }
+  for c in codes(rest) { if !(lower_ascii(c) || digit(c) || c == 46 || c == 45) { return false } }
+  true
+}
+
+// `/^[A-Za-z_][A-Za-z0-9_]*$/`.
+fn env_shape(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  let mut first = true
+  for c in codes(s) {
+    let letter = upper(c) || lower_ascii(c) || c == 95
+    if first { if !letter { return false } } else if !(letter || digit(c)) { return false }
+    first = false
+  }
+  true
+}
+
+fn strings_in(v : Option[base_codec::Json]) -> Option[Array[String]] {
+  match v {
+    Some(Arr(xs)) => {
+      let out : Array[String] = []
+      for x in xs { match x { Str(s) => out.push(s); _ => return None } }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+fn is_object(v : Option[base_codec::Json]) -> Bool {
+  match v { Some(Obj(_)) | Some(Arr(_)) => true; _ => false }
+}
+
+fn deleted_said(j : base_codec::Json) -> Bool {
+  match base_codec::json_get(j, "deleted") { Some(Bool(true)) => true; _ => false }
+}
+
+fn trimmed_empty(s : String) -> Bool { jscase::trim(s) == "" }
+
+// `plainOk(prev, next, owner)`: whether `next` may follow `prev` (none: a new one) for `owner`; why not, or None.
+pub fn plain_ok(prev : Option[base_codec::Json], next : base_codec::Json, owner : String) -> Option[String] {
+  let id = base_codec::json_get(next, "id")
+  if !is_str(id, max=64) || !item_id_ok(str_of(id)) { return Some("an item is {id: i_<ULID>, …}") }
+  if str_of(base_codec::json_get(next, "owner")) != owner { return Some("an item is its owner's own") }
+  match prev {
+    Some(p) => {
+      if str_of(base_codec::json_get(p, "owner")) != owner { return Some("no such item here, or not yours") }
+      if deleted_said(p) { return Some("the item is deleted") }
+    }
+    None => ()
+  }
+  if !safe_integer(base_codec::json_get(next, "at")) { return Some("at is unix seconds") }
+  if deleted_said(next) { return None }
+  let kind = match base_codec::json_get(next, "kind") { Some(Str(k)) if kinds().contains(k) => k; _ => return Some("kind is token, ssh_key, login, file or browser") }
+  let name = base_codec::json_get(next, "name")
+  if !is_str(name, max=200) || trimmed_empty(str_of(name)) { return Some("an item has a name") }
+  if !is_str(base_codec::json_get(next, "notes"), max=10000) { return Some("notes are text") }
+  let allowed = fields_of_kind(kind)
+  let fields = base_codec::json_get(next, "fields")
+  let fields_bad = match fields {
+    Some(Obj(fs)) => {
+      let mut bad = false
+      for kv in fs {
+        let (k, v) = kv
+        if !allowed.contains(k) || !is_str(Some(v)) { bad = true }
+      }
+      bad
+    }
+    // (an array is an object too: one with nothing in it holds no field)
+    Some(Arr(xs)) => xs.length() > 0
+    _ => true
+  }
+  if fields_bad { return Some("a " + kind + "'s fields are " + allowed.join(", ")) }
+  if kind == "file" {
+    match file_ok(fields.unwrap_or(base_codec::json_obj([]))) { Some(why) => return Some(why); None => () }
+  }
+  match base_codec::json_get(next, "listing") {
+    None => ()
+    Some(l) => {
+      if !is_object(Some(l)) || !is_str(base_codec::json_get(l, "name"), max=200) || str_of(base_codec::json_get(l, "kind")) != kind {
+        return Some("a listing names the item and its kind")
+      }
+      let ms = match strings_in(base_codec::json_get(l, "modes")) { Some(ms) => ms; None => [] }
+      let mut modes_ok = ms.length() > 0
+      for mo in ms { if !modes().contains(mo) { modes_ok = false } }
+      if !modes_ok { return Some("a listing's modes are proxy, ssh, env, file or browser") }
+      if ms.contains("file") != (kind == "file") || (kind == "file" && ms.length() > 1) {
+        return Some("a file is given as a file, and only a file is")
+      }
+      let hosts = match base_codec::json_get(l, "hosts") {
+        Some(Arr(xs)) => {
+          let out : Array[String] = []
+          for x in xs {
+            match x {
+              Str(h) if js_length(h) <= 253 && host_shape(h) => out.push(h)
+              _ => return Some("a listing's hosts are host names")
+            }
+          }
+          out
+        }
+        _ => return Some("a listing's hosts are host names")
+      }
+      if ms.contains("proxy") && hosts.length() == 0 { return Some("given through the proxy, it names its hosts") }
+      match vault::browser_listing_ok(kind, ms, hosts) { Some(why) => return Some(why); None => () }
+      match base_codec::json_get(l, "env") {
+        None => ()
+        Some(e) => if !(is_str(Some(e), max=100) && env_shape(str_of(Some(e)))) { return Some("env is a variable's name") }
+      }
+      match base_codec::json_get(l, "lasts") {
+        None => ()
+        Some(Str(s)) if scopes().contains(s) => ()
+        Some(_) => return Some("lasts is once, hour or chat")
+      }
+      match base_codec::json_get(l, "about") {
+        None => ()
+        Some(a) => if !is_str(Some(a), max=ABOUT_MOST) { return Some("about is at most " + ABOUT_MOST.to_string() + " characters of text") }
+      }
+    }
+  }
+  None
+}
+
+// `shown(i)`: an item as the pages are told it, all but its fields.
+pub fn plain_shown(i : base_codec::Json) -> base_codec::Json {
+  match i {
+    Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs { let (k, _) = kv; if k != "fields" { out.push(kv) } }
+      base_codec::json_obj(out)
+    }
+    other => other
+  }
+}
+
+fn plain_row(db : sql_db::Db, ws : String, id : String) -> Option[base_codec::Json] {
+  match db.first("SELECT body FROM vault_plain WHERE ws=? AND id=?", [base_codec::json_str(ws), base_codec::json_str(id)]) {
+    Ok(Some(r)) => match base_codec::json_parse(row_text(r, "body")) { Ok(v) => Some(v); Err(_) => None }
+    _ => None
+  }
+}
+
+// `PlainStore.lasts`.
+pub fn plain_lasts(db : sql_db::Db, ws : String, owner : String) -> Option[(String, Int64)] {
+  match db.first("SELECT lasts, at FROM vault_plain_lasts WHERE ws=? AND owner=?", [base_codec::json_str(ws), base_codec::json_str(owner)]) {
+    Ok(Some(r)) => {
+      let at = match r.get("at") { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+      Some((row_text(r, "lasts"), at))
+    }
+    _ => None
+  }
+}
+
+// `PlainStore.setLasts`: kept unless what is kept was said later; why not, or None.
+pub fn plain_set_lasts(db : sql_db::Db, ws : String, owner : String, lasts : Option[base_codec::Json], at : Option[base_codec::Json]) -> Result[Option[String], sql_db::SqlError] {
+  let l = match lasts { Some(Str(s)) if scopes().contains(s) => s; _ => return Ok(Some("lasts is once, hour or chat")) }
+  if !safe_integer(at) { return Ok(Some("at is unix seconds")) }
+  let at_n = match at { Some(Num(d, _)) => d.to_int64(); _ => 0L }
+  let _ = db.tx(fn(tx : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    tx.run(
+      "INSERT INTO vault_plain_lasts (ws, owner, lasts, at) VALUES (?, ?, ?, ?) ON CONFLICT (ws, owner) DO UPDATE SET lasts = excluded.lasts, at = excluded.at WHERE excluded.at >= vault_plain_lasts.at",
+      [base_codec::json_str(ws), base_codec::json_str(owner), base_codec::json_str(l), base_codec::json_int64(at_n)],
+    )
+  })?
+  Ok(None)
+}
+
+// `PlainStore.put`: a new version in place of the one before; a deleted one keeps nothing of what it held.
+pub fn plain_put(db : sql_db::Db, i : base_codec::Json) -> Result[Unit, sql_db::SqlError] {
+  let ws = str_of(base_codec::json_get(i, "ws"))
+  let id = str_of(base_codec::json_get(i, "id"))
+  let owner = str_of(base_codec::json_get(i, "owner"))
+  let version = base_codec::json_get(i, "version").unwrap_or(base_codec::json_int(0))
+  let kept = if deleted_said(i) {
+    base_codec::json_obj([
+      ("ws", base_codec::json_str(ws)),
+      ("id", base_codec::json_str(id)),
+      ("owner", base_codec::json_str(owner)),
+      ("version", version),
+      ("kind", base_codec::json_get(i, "kind").unwrap_or(base_codec::json_null())),
+      ("name", base_codec::json_str("")),
+      ("fields", base_codec::json_obj([])),
+      ("notes", base_codec::json_str("")),
+      ("at", base_codec::json_get(i, "at").unwrap_or(base_codec::json_null())),
+      ("deleted", base_codec::json_bool(true)),
+    ])
+  } else { i }
+  let _ = db.tx(fn(tx : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    tx.run(
+      "INSERT INTO vault_plain (ws, id, owner, version, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (ws, id) DO UPDATE SET version = excluded.version, body = excluded.body",
+      [base_codec::json_str(ws), base_codec::json_str(id), base_codec::json_str(owner), version, base_codec::json_str(base_codec::json_stringify(kept))],
+    )
+  })?
+  Ok(())
+}
+
+// What a vault route has members' streams told (api/events.ts `tell`): the event, its data, to whom, its key.
+pub struct VaultTold {
+  pub name : String
+  pub data : base_codec::Json
+  pub to : base_codec::Json
+  pub key : String
+}
+
+// The plain library's routes of member `m`; None for another route. `told`: an item kept, to tell its owner's devices.
+fn plain_route(
+  db : sql_db::Db,
+  m : Member,
+  method : String,
+  rest : String,
+  query : Array[(String, String)],
+  raw : String,
+  locked : Bool,
+  told : (VaultTold) -> Unit,
+) -> Option[(Int, String)] {
+  let owner = jscase::lower(m.email)
+  let ws = m.workspace
+  match (method, rest) {
+    ("GET", "/plain") => {
+      let items : Array[base_codec::Json] = []
+      match db.all("SELECT body FROM vault_plain WHERE ws = ? AND owner = ? ORDER BY id", [base_codec::json_str(ws), base_codec::json_str(owner)]) {
+        Ok(rows) => { for r in rows { match base_codec::json_parse(row_text(r, "body")) { Ok(v) => items.push(plain_shown(v)); Err(_) => () } } }
+        Err(_) => return Some(plain_said(500, "vault_error", "vault storage unavailable"))
+      }
+      let out : Array[(String, base_codec::Json)] = [("items", base_codec::json_arr(items)), ("locked", base_codec::json_bool(locked))]
+      match plain_lasts(db, ws, owner) {
+        Some((l, at)) => { out.push(("lasts", base_codec::json_str(l))); out.push(("lastsAt", base_codec::json_int64(at))) }
+        None => ()
+      }
+      Some((200, base_codec::json_stringify(base_codec::json_obj(out))))
+    }
+    ("PUT", "/plain/lasts") => {
+      let o = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
+      let (lasts, at) = match o { Obj(_) => (base_codec::json_get(o, "lasts"), base_codec::json_get(o, "at")); _ => (None, None) }
+      match plain_set_lasts(db, ws, owner, lasts, at) {
+        Ok(None) => Some((200, "{\"ok\":true}"))
+        Ok(Some(why)) => Some(plain_said(400, "vault_invalid", why))
+        Err(_) => Some(plain_said(500, "vault_error", "vault storage unavailable"))
+      }
+    }
+    ("GET", "/plain/item") => {
+      let mut id = ""
+      for kv in query { let (k, v) = kv; if k == "id" { id = v; break } }
+      match plain_row(db, ws, id) {
+        Some(i) if str_of(base_codec::json_get(i, "owner")) == owner && !deleted_said(i) =>
+        Some((200, base_codec::json_stringify(base_codec::json_obj([("item", i)]))))
+        _ => Some(plain_said(404, "vault_unknown", "no such item here, or not yours"))
+      }
+    }
+    ("PUT", "/plain") => {
+      let o = match base_codec::json_parse(raw) { Ok(Obj(fs)) => fs; _ => return Some(plain_said(400, "vault_invalid", "an item, as JSON")) }
+      // (`{...o, ws, owner}`: the body's own keys in their order, these two set where they stand)
+      let fields : Array[(String, base_codec::Json)] = []
+      for kv in o { fields.push(kv) }
+      base_codec::json_obj_set(fields, "ws", base_codec::json_str(ws))
+      base_codec::json_obj_set(fields, "owner", base_codec::json_str(owner))
+      let next = base_codec::json_obj(fields)
+      // Security mode on, the plain library only empties: what it held goes into the person's vault, encrypted.
+      if locked && !deleted_said(next) { return Some(plain_said(409, "vault_locked", "secrets now go into the encrypted vault")) }
+      let id = str_of(base_codec::json_get(next, "id"))
+      let prev = plain_row(db, ws, id)
+      match prev {
+        Some(p) if str_of(base_codec::json_get(p, "owner")) != owner => return Some(plain_said(404, "vault_unknown", "no such item here, or not yours"))
+        _ => ()
+      }
+      let follows : Int64 = match prev { None => 0L; Some(p) => match base_codec::json_get(p, "version") { Some(Num(d, _)) => d.to_int64() + 1L; _ => 1L } }
+      let version_ok = match base_codec::json_get(next, "version") { Some(Num(d, _)) => d == follows.to_double(); _ => false }
+      if !version_ok {
+        let shown = match prev { Some(p) => plain_shown(p); None => base_codec::json_null() }
+        return Some(plain_said(409, "vault_conflict", "version " + follows.to_string() + " is the one that follows", more=[("item", shown)]))
+      }
+      match plain_ok(prev, next, owner) { Some(why) => return Some(plain_said(400, "vault_invalid", why)); None => () }
+      match plain_put(db, next) { Ok(_) => (); Err(_) => return Some(plain_said(500, "vault_error", "vault storage unavailable")) }
+      let kept = match plain_row(db, ws, id) { Some(k) => k; None => return Some(plain_said(500, "vault_error", "vault storage unavailable")) }
+      let shown = plain_shown(kept)
+      let to = base_codec::json_obj([("workspace", base_codec::json_str(ws)), ("email", base_codec::json_str(owner))])
+      told(VaultTold::{ name: "vault-plain", data: shown, to: to, key: "vault-plain\u{0}" + id })
+      Some((200, base_codec::json_stringify(base_codec::json_obj([("item", shown)]))))
+    }
+    _ => None
+  }
+}

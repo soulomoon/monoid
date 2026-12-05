@@ -21,8 +21,10 @@ import { cleanEnv, type AgentDriver, type AgentSession, type OpenOptions, type P
 import { liveRunners, listeningSoon, type RunnerInfo } from "./runner.ts";
 import { REPO_RULES_COMMAND } from "./repo-rules.ts";
 import { Fibers, wall } from "../ops/fibers.ts";
+import { codexGitIdentityConfig } from "../ops/git-identity.ts";
 import type { Clock } from "effect";
-import { Said, stationLang, tr } from "../ops/i18n.ts";
+import { Said } from "../ops/i18n.ts";
+import { code } from "../ops/notice-code.ts";
 import { findCommandSoon, run } from "../updates/runtimes.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
 import { versionIn } from "../updates/versions.ts";
@@ -113,12 +115,12 @@ export class ModelCatalog {
   }
 }
 
-/// A thread's live steps as the program has them (mb/src/codex `Live::state`): the items started and not completed, and
+/// A thread's live steps as the program has them (stillfail-pion `Live::state`): the items started and not completed, and
 /// where its turn stands with the model.
 export type CodexLiveState = { open: string[]; phase: string | null };
 const NO_LIVE: CodexLiveState = { open: [], phase: null };
 
-/// A thread's share of its app-server's notifications: its events as the program read them (mb agents_codex.mbt), with
+/// A thread's share of its app-server's notifications: its events as the program read them (stillfail-pion), with
 /// its live steps as they stand after them, and whether its actor in the program is given them there (`routed`).
 type Notice = { kind: "events"; events: Json[]; live: CodexLiveState; routed: boolean } | { kind: "hostExited"; reason: string };
 type Sink = (notice: Notice) => void;
@@ -129,7 +131,7 @@ type Recovered = { busy: boolean; turnId: string | null; live: CodexLiveState };
 const BEFORE = "\0before";
 
 /// While sessions are being taken up, what the app-server says of a thread not taken up yet waits this long for it (in
-/// the program: mb agents_codex.mbt `orphans`).
+/// the program: stillfail-pion `orphans`).
 const ORPHANS_MS = 60_000;
 /// The most of an app-server's output kept for reading turns again after a crash (Host `reckon`), and how much of it is
 /// kept once that is passed.
@@ -249,7 +251,7 @@ class Host {
     this.ready = ready;
   }
 
-  /// Its output read by the MoonBit program (mb-agents.ts, mb agents_codex.mbt): what answers its requests, asks it
+  /// Its output read by the reader (mb-agents.ts, stillfail-pion): what answers its requests, asks it
   /// something or is a turn's error given here as the lines they are, each thread's notifications as its events.
   /// `orphans`: taken up while its sessions are, what comes for a thread not taken up yet held for it there.
   hostedOptions(label: string, orphans = false) {
@@ -415,7 +417,7 @@ class Host {
     this.proc.keepFrom(at);
   }
 
-  /// A line of its output the program gives here (mb agents_codex.mbt `codex_line`): an answer to a request, a
+  /// A line of its output the program gives here (stillfail-pion `codex_line`): an answer to a request, a
   /// request of the app-server's, what is not JSON, a turn's error.
   private onLine(line: string) {
     let msg: Json;
@@ -556,7 +558,7 @@ export type CodexDriverOptions = {
   /// A missing code-mode host (tests can supply a probe); told so the station refreshes its software status.
   missingHost?: typeof findMissingCodexHost;
   incompleteInstallation?: () => void;
-  /// What reads its app-servers' output off the station's thread: the MoonBit program by default.
+  /// What reads its app-servers' output off the station's thread: the reader by default.
   agents?: AgentsHost;
   /// Bytes of output an app-server may have before it is replaced (OUTPUT_LIMIT).
   outputLimit?: number;
@@ -595,7 +597,7 @@ const TAKE_UP_LINES = 4096;
 /// with it, and the next began from the same place, killed some 20 times in 35 minutes (2026-11-13).
 const TAKE_UP_BYTES = 16 * 1024 * 1024;
 
-/// What an app-server writes most of and that says nothing of where a thread stands (its live steps, mb/src/codex
+/// What an app-server writes most of and that says nothing of where a thread stands (its live steps, stillfail-pion
 /// `Live`, keep no state of either): not decoded or parsed again when its output is read after a crash, told by how its
 /// line begins.
 const UNTOLD = ['{"method":"turn/diff/updated"', '{"method":"item/commandExecution/outputDelta"'].map((m) => Buffer.from(m));
@@ -1107,7 +1109,7 @@ export class CodexDriver implements AgentDriver {
     const { at, keep } = await ackedOffset(info, out, this.options.clock ? this.time : undefined);
     const recovered = new Map<string, Recovered>();
     const began = new Map<string, number>();
-    // (each thread's live steps read again by the program, which is given what they are made of: mb agents_codex.mbt
+    // (each thread's live steps read again by the program, which is given what they are made of: stillfail-pion
     // `replay`)
     const replay = this.agents.replay();
     let lives: Record<string, Json>;
@@ -1193,7 +1195,7 @@ export class CodexDriver implements AgentDriver {
       const missing = await (this.options.missingHost ?? findMissingCodexHost)(this.command, env);
       if (missing) {
         this.options.incompleteInstallation?.();
-        throw new Said(tr(stationLang(), "station.updates.codexMissingHostChat"));
+        throw new Said(code("station.updates.codexMissingHostChat"));
       }
     }
     return this.lease(options.profile, (host) => this.openOn(host, options, events), options.key, options.cwd, options.mcpUrl);
@@ -1234,7 +1236,10 @@ export class CodexDriver implements AgentDriver {
       // since its working directory may add servers absent from this host-level inventory.
       try {
         const servers = await mcpInventory(host);
-        config.mcp_servers = Object.fromEntries(servers.map((s) => [s.name, { enabled: false }]));
+        // Disabling plugins and apps removes their synthetic servers. Adding an entry for one creates a
+        // server with no transport. The inventory check below still verifies the thread before its first prompt.
+        const configured = servers.filter((s) => !s.pluginId && (s.name !== "codex_apps" || s.runtimeStatus != null));
+        config.mcp_servers = Object.fromEntries(configured.map((s) => [s.name, { enabled: false }]));
       } catch {
         throw new Error("cannot open a text-only Codex session");
       }
@@ -1243,6 +1248,9 @@ export class CodexDriver implements AgentDriver {
     // The most context it runs with: it compacts on its own at it.
     if (options.context !== undefined) config.model_auto_compact_token_limit = options.context;
     if (skillsOff.length > 0) config["skills.config"] = skillsOff;
+    if (!options.textOnly && options.gitIdentity) {
+      Object.assign(config, codexGitIdentityConfig(options.gitIdentity));
+    }
     const common: Json = { cwd: options.cwd, approvalPolicy: "never", sandbox: "danger-full-access", developerInstructions: options.instructions, config };
     if (options.textOnly) {
       common.sandbox = "read-only";
@@ -1470,14 +1478,16 @@ async function modelsOf(host: Host): Promise<ModelCatalog> {
   return catalog;
 }
 
-/// Names and runtime states only: unlike config/read this does not return configured MCP credentials.
-async function mcpInventory(host: Host, threadId?: string): Promise<{ name: string; runtimeStatus: unknown }[]> {
-  const servers: { name: string; runtimeStatus: unknown }[] = [];
+type McpInventoryEntry = { name: string; runtimeStatus: unknown; pluginId?: string | null };
+
+/// Read server identities and activation state without reading configured MCP credentials.
+async function mcpInventory(host: Host, threadId?: string): Promise<McpInventoryEntry[]> {
+  const servers: McpInventoryEntry[] = [];
   let cursor: string | null = null;
   do {
     const inventory = await host.request("mcpServerStatus/list", { ...(threadId === undefined ? {} : { threadId }), cursor, detail: "toolsAndAuthOnly" });
     if (!Array.isArray(inventory?.data) || inventory.data.some((s: Json) => typeof s?.name !== "string")) throw new Error("invalid MCP inventory");
-    servers.push(...inventory.data.map((s: Json) => ({ name: s.name, runtimeStatus: s.runtimeStatus })));
+    servers.push(...inventory.data.map((s: Json) => ({ name: s.name, runtimeStatus: s.runtimeStatus, pluginId: s.pluginId })));
     cursor = typeof inventory.nextCursor === "string" ? inventory.nextCursor : null;
   } while (cursor !== null);
   return servers;
@@ -1540,7 +1550,7 @@ export class CodexSession implements AgentSession {
     this.driver.hostIdle(this.host);
   }
 
-  /// A thread's share of its app-server's notifications, as the program read them (mb/src/codex `events`): its live
+  /// A thread's share of its app-server's notifications, as the program read them (stillfail-pion `events`): its live
   /// steps and what else it says given on, its turn's start and end kept here too (the turn's id, where in the output it
   /// began). `routed`: its actor in the program is given them there: here only what the station's own parts take.
   sink(): Sink {
@@ -1632,7 +1642,7 @@ export class CodexSession implements AgentSession {
     const fast = this.driver.options.fast?.(this.threadId);
     const speed = this.driver.options.speed?.(this.threadId);
     const p = this.driver.options.currentProfile ? this.driver.options.currentProfile(this.host.profile) : this.profile;
-    if (speed === "ultrafast" && (!p || accessKind(p) !== "subscription")) throw new Said(tr(stationLang(), "station.speed.ultrafast_unavailable"));
+    if (speed === "ultrafast" && (!p || accessKind(p) !== "subscription")) throw new Said(code("station.speed.ultrafast_unavailable"));
     // Codex was updated under its app-server, whose tools would all fail, or it runs with what its profile said before:
     // opened again on a new one, unless another turn runs on it yet.
     const outdated = this.host.loginStale || this.host.runtimeStale || (this.host.turns.size === 0 && (await this.driver.outdated(this.host, p)));

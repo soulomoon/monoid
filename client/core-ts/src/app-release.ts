@@ -22,14 +22,38 @@ export function keyIdOf(raw: Uint8Array): string {
   return hex(sha256(raw)).slice(0, 16);
 }
 
-/// Why the feed's Windows release is not to be taken, "" when its signed words are it (`keys`: raw public keys, base64).
-export function winReleaseUnverified(release: J, keys: readonly string[] = RELEASE_KEYS): string {
-  const words = winReleaseWords(release, keys);
+export type DesktopReleaseKind = "stillfail-desktop-win" | "stillfail-desktop-mac" | "stillfail-desktop-linux";
+
+/// First build from which macOS and Linux desktop feeds MUST carry a verified Ed25519 manifest
+/// (Windows feeds are always required to be signed regardless of build number). Prevents
+/// signature-stripping downgrade attacks on all builds published after unified signing landed,
+/// while preserving compatibility with historical pre-cutover builds.
+export const SIGNED_DESKTOP_FROM_BUILD = 12680;
+
+const KIND_LABELS: Record<DesktopReleaseKind, string> = {
+  "stillfail-desktop-win": "Windows",
+  "stillfail-desktop-mac": "macOS",
+  "stillfail-desktop-linux": "Linux",
+};
+
+/// Why a desktop feed release (`win`, `mac`, or `linux`) is not to be taken, "" when its signed words verify.
+export function desktopReleaseUnverified(
+  release: J,
+  expectedKind: DesktopReleaseKind,
+  keys: readonly string[] = RELEASE_KEYS,
+  nowSec?: number,
+): string {
+  const words = desktopReleaseWords(release, expectedKind, keys, nowSec);
   return "why" in words ? words.why : "";
 }
 
-/// The feed's Windows release's signed words where they verify and are it, else why not (winReleaseUnverified's).
-export function winReleaseWords(release: J, keys: readonly string[] = RELEASE_KEYS): { words: J } | { why: string } {
+/// A desktop feed release's signed words where they verify and match the outer feed, else why not.
+export function desktopReleaseWords(
+  release: J,
+  expectedKind: DesktopReleaseKind,
+  keys: readonly string[] = RELEASE_KEYS,
+  nowSec?: number,
+): { words: J } | { why: string } {
   const why = (why: string) => ({ why });
   const signed = release?.signed;
   if (typeof signed?.release !== "string" || typeof signed?.signature !== "string") return why("the release is not signed");
@@ -48,11 +72,35 @@ export function winReleaseWords(release: J, keys: readonly string[] = RELEASE_KE
   } catch {
     return why("the release's words are not JSON");
   }
-  if (r?.kind !== "stillfail-desktop-win" || !Number.isSafeInteger(r.build) || !new RegExp(`^0\\.\\d+\\.${r.build}$`).test(r.version)) return why("the words are not a Windows release");
+  const label = KIND_LABELS[expectedKind];
+  if (r?.kind !== expectedKind || !Number.isSafeInteger(r.build) || r.build <= 0 || !new RegExp(`^0\\.\\d+\\.${r.build}$`).test(r.version)) {
+    return why(`the words are not a ${label} release`);
+  }
   if (r.build !== release.versionCode) return why(`the installer is signed as ${r.version}, offered as build ${release.versionCode}`);
   const file = String(release.file ?? "").split("/").pop();
   if (r.file !== file || r.sha256 !== release.sha256 || r.size !== release.size) return why("the feed's installer is not the one signed");
+  if (r.expires !== undefined) {
+    if (typeof r.expires !== "number" || !Number.isSafeInteger(r.expires) || r.expires <= 0) {
+      return why("the release's expiry is malformed");
+    }
+    if (nowSec !== undefined && nowSec > r.expires) {
+      return why("the release manifest has expired");
+    }
+  }
+  if (r.min_os !== undefined && (typeof r.min_os !== "string" || !/^[0-9]+(\.[0-9]+){0,3}$/.test(r.min_os))) {
+    return why("the release's min_os is malformed");
+  }
   return { words: r };
+}
+
+/// Why the feed's Windows release is not to be taken, "" when its signed words are it (`keys`: raw public keys, base64).
+export function winReleaseUnverified(release: J, keys: readonly string[] = RELEASE_KEYS): string {
+  return desktopReleaseUnverified(release, "stillfail-desktop-win", keys);
+}
+
+/// The feed's Windows release's signed words where they verify and are it, else why not (winReleaseUnverified's).
+export function winReleaseWords(release: J, keys: readonly string[] = RELEASE_KEYS): { words: J } | { why: string } {
+  return desktopReleaseWords(release, "stillfail-desktop-win", keys);
 }
 
 /// A delta the feed offers: from build `from`, its file under /releases/.

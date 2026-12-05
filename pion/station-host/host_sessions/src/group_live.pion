@@ -1,0 +1,655 @@
+import "base_codec"
+import "host_connects"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Sessions-side inbound RPC handler, workspace/binding routing, edit preservation,
+// active-turn Stop scoping, and non-blocking Live/CardEnded notifications for Group iroh `im/2`.
+
+fn verify_group_connect_scope(
+  w : World,
+  data : String,
+  connect_id : String,
+  dial_eff_ws : String,
+  dial_server : String,
+  dial_key : String,
+) -> Result[(Option[String], String, Bool), String] {
+  let home_ws = home_workspace(w, data)
+  let home_str = home_ws.unwrap_or("")
+  let live = host_connects::find_connect_cfg(w, data, "group", connect_id, dial_eff_ws, home_str)?
+  let cur_eff_ws = if live.workspace != "" { live.workspace } else { home_str }
+  if cur_eff_ws == "" || (dial_eff_ws != "" && cur_eff_ws != dial_eff_ws) {
+    return Err("group connect workspace changed")
+  }
+  if dial_server != "" && live.group_server != dial_server {
+    return Err("group connect server changed")
+  }
+  if dial_key != "" && live.group_key != dial_key {
+    return Err("group connect key changed")
+  }
+  let target_ws = Some(cur_eff_ws)
+  if !session_member(w, data, target_ws) {
+    return Err("station is not a member of the group connect workspace")
+  }
+  Ok((target_ws, live.mode, live.require_mention))
+}
+
+fn json_int64_or_null(v : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(v, key) {
+    Some(Num(d, _)) if d >= 0.0 => sql_db::int64_to_json(d.to_int64())
+    _ => base_codec::json_null()
+  }
+}
+
+fn insert_group_deferred_files_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  entry_n : Int64,
+  files_json : String,
+) -> Result[Unit, sql_db::SqlError] {
+  if files_json == "" { return Ok(()) }
+  let xs = match base_codec::json_parse(files_json) {
+    Ok(Arr(arr)) => arr
+    _ => return Ok(())
+  }
+  let mut ord = 0L
+  for f in xs {
+    let fid = field(f, "id").trim()
+    if fid == "" { continue }
+    let fname = {
+      let s = field(f, "name").trim()
+      if s != "" { s } else { fid }
+    }
+    let url = field(f, "url")
+    let upload_name = host_connects::group_safe_upload_name(fid, fname)
+    let _ = t.run(
+      "INSERT OR REPLACE INTO deferred_files(thread,n,file_id,name,size,url,ord,width,height,upload_name) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+      [
+        sql_db::int64_to_json(tid),
+        sql_db::int64_to_json(entry_n),
+        base_codec::json_str(fid),
+        base_codec::json_str(fname),
+        json_int64_or_null(f, "size"),
+        base_codec::json_str(url),
+        sql_db::int64_to_json(ord),
+        json_int64_or_null(f, "width"),
+        json_int64_or_null(f, "height"),
+        base_codec::json_str(upload_name),
+      ],
+    )?
+    ord = ord + 1L
+  }
+  Ok(())
+}
+
+// P1-3: text edits carry forward the latest effective `attachments` and `quotes`
+// (matching `station/src/store/store.ts:3687`) so `merged` view never drops resolved attachments.
+fn append_group_edit_in_tx(
+  t : sql_db::Db,
+  tid : Int64,
+  target_ts : String,
+  author_kind : String,
+  fallback_author : String,
+  text : String,
+  now : Int64,
+) -> Result[Int64, sql_db::SqlError] {
+  let orig = match t.first(
+    "SELECT n, author, author_kind, attachments, quotes FROM entries WHERE thread=?1 AND ts=?2 AND kind='message' ORDER BY n DESC LIMIT 1",
+    [sql_db::int64_to_json(tid), base_codec::json_str(target_ts)],
+  )? {
+    Some(r) => r
+    None => return Ok(0L)
+  }
+  let target_n = row_id(orig, "n")?
+  let orig_author = text_column(orig, "author")
+  let orig_kind = text_column(orig, "author_kind")
+  let latest = t.first(
+    "SELECT attachments, quotes FROM entries WHERE thread=?1 AND target=?2 AND n>?2 AND kind='edit' ORDER BY n DESC LIMIT 1",
+    [sql_db::int64_to_json(tid), sql_db::int64_to_json(target_n)],
+  )?
+  let att_val = match latest {
+    Some(lr) if !matches_null(sql_db::row_val(lr, "attachments")) => sql_db::row_val(lr, "attachments")
+    _ => sql_db::row_val(orig, "attachments")
+  }
+  let quotes_val = match latest {
+    Some(lr) if !matches_null(sql_db::row_val(lr, "quotes")) => sql_db::row_val(lr, "quotes")
+    _ => sql_db::row_val(orig, "quotes")
+  }
+  let next_n = match t.first(
+    "SELECT COALESCE(MAX(n),0)+1 AS next_n FROM entries WHERE thread=?1",
+    [sql_db::int64_to_json(tid)],
+  )? {
+    Some(r) => match sql_db::row_val(r, "next_n") { Num(d, _) => d.to_int64(); _ => target_n + 1L }
+    None => target_n + 1L
+  }
+  let _ = t.run(
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,attachments,quotes,at,target) VALUES(?1,?2,'edit',NULL,?3,?4,?5,?6,?7,?8,?9)",
+    [
+      sql_db::int64_to_json(tid),
+      sql_db::int64_to_json(next_n),
+      base_codec::json_str(if orig_kind != "" { orig_kind } else { author_kind }),
+      base_codec::json_str(if orig_author != "" { orig_author } else { fallback_author }),
+      base_codec::json_str(text),
+      att_val,
+      quotes_val,
+      sql_db::int64_to_json(now),
+      sql_db::int64_to_json(target_n),
+    ],
+  )?
+  Ok(next_n)
+}
+
+fn handle_group_inbound_message(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  connect_ws : String,
+  server : String,
+  key_hex : String,
+  space : String,
+  topic : String,
+  ts : String,
+  author : String,
+  text : String,
+  addressed : Bool,
+  files_json : String,
+  quoted_ts : String,
+  quoted_text : String,
+  quoted_files_json : String,
+  bind_runtime : String,
+  bind_profile : String,
+) -> Result[Bool, String] {
+  let (target_ws, live_mode, live_require_mention) = verify_group_connect_scope(w, data, connect_id, connect_ws, server, key_hex)?
+  let (channel, thread_ts) = host_connects::group_thread_of(space, topic)
+  let surface = "group:" + connect_id
+  let single = live_mode == "single-session"
+  let home_ws_str = home_workspace(w, data).unwrap_or("")
+  let target_ws_str = target_ws.unwrap_or("")
+  let ws_json = match target_ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let now = clock_now_ms(w)
+  let res = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    // P1-1: verify bound session's workspace matches connect.workspace; if moved to another joined
+    // workspace, look up or create a single-session binding in the new workspace instead of dropping!
+    let mut bound_opt : Option[String] = None
+    let mut needs_rebind = false
+    if single {
+      match t.first(
+        "SELECT b.session_key, s.connect, COALESCE(s.ws, ?2) AS eff_ws FROM bindings b LEFT JOIN sessions s ON s.key=b.session_key WHERE b.connect=?1 LIMIT 1",
+        [base_codec::json_str(connect_id), base_codec::json_str(home_ws_str)],
+      )? {
+        Some(br) => {
+          let sk = text_column(br, "session_key")
+          let sc = text_column(br, "connect")
+          let sws = text_column(br, "eff_ws")
+          if sk != "" && sc == connect_id && (target_ws_str == "" || sws == target_ws_str) {
+            bound_opt = Some(sk)
+          } else {
+            needs_rebind = true
+          }
+        }
+        None => ()
+      }
+      if bound_opt.is_none() {
+        match t.first(
+          "SELECT key FROM sessions WHERE connect=?1 AND scope='all' AND (?2='' OR COALESCE(ws,?3)=?2) ORDER BY created_at DESC LIMIT 1",
+          [base_codec::json_str(connect_id), base_codec::json_str(target_ws_str), base_codec::json_str(home_ws_str)],
+        )? {
+          Some(er) => {
+            let ek = text_column(er, "key")
+            if ek != "" {
+              bound_opt = Some(ek)
+              needs_rebind = true
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    let (existing_opt, create_surf) = find_workspace_thread_in_tx(
+      t,
+      surface,
+      channel,
+      thread_ts,
+      target_ws_str,
+      home_ws_str,
+      connect_id,
+    )?
+    let mut existing_tid = 0L
+    let mut thread_hidden_at = false
+    let mut thread_hidden_by_hand = false
+    let members : Array[(String, Bool, String)] = []
+    match existing_opt {
+      Some((found_tid, hidden_by)) => {
+        existing_tid = found_tid
+        thread_hidden_by_hand = hidden_by == "manual"
+        match t.first("SELECT hidden_at FROM threads WHERE id=?1 LIMIT 1", [sql_db::int64_to_json(found_tid)])? {
+          Some(tr) => { thread_hidden_at = !matches_null(sql_db::row_val(tr, "hidden_at")) }
+          None => ()
+        }
+        let mrows = t.all(
+          "SELECT m.session, m.left_at, m.connect FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=?1 AND (?2='' OR COALESCE(s.ws,?3)=?2) ORDER BY m.joined_at DESC",
+          [sql_db::int64_to_json(found_tid), base_codec::json_str(target_ws_str), base_codec::json_str(home_ws_str)],
+        )?
+        for mr in mrows {
+          members.push((text_column(mr, "session"), !matches_null(sql_db::row_val(mr, "left_at")), text_column(mr, "connect")))
+        }
+      }
+      None => ()
+    }
+    let own = connect_id + ":" + channel + ":" + thread_ts
+    let mut target_key = ""
+    if single {
+      target_key = match bound_opt {
+        Some(bk) => bk
+        None => connect_id + ":single:" + station_sys::random_hex(6).unwrap_or(now.to_string())
+      }
+    } else {
+      let mut active_same = ""
+      let mut own_same = ""
+      let mut first_same = ""
+      for m in members {
+        if m.2 == connect_id {
+          if first_same == "" { first_same = m.0 }
+          if !m.1 && active_same == "" { active_same = m.0 }
+          if m.0 == own && own_same == "" { own_same = m.0 }
+        }
+      }
+      target_key = if active_same != "" {
+        active_same
+      } else if own_same != "" {
+        own_same
+      } else if first_same != "" {
+        first_same
+      } else {
+        // P1-1: if fallback key `own` is already owned by another workspace (after connect workspace switch),
+        // allocate a workspace-scoped key in `target_ws_str` so old workspace history stays intact and isolated.
+        match t.first("SELECT connect, COALESCE(ws, ?2) AS eff_ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(own), base_codec::json_str(home_ws_str)])? {
+          Some(occ) if text_column(occ, "connect") != connect_id || (target_ws_str != "" && text_column(occ, "eff_ws") != target_ws_str) => {
+            connect_id + ":" + target_ws_str + ":" + channel + ":" + thread_ts
+          }
+          _ => own
+        }
+      }
+    }
+    let sess_row = t.first(
+      "SELECT archived_at, archived_by, connect, COALESCE(ws, ?2) AS eff_ws FROM sessions WHERE key=?1 LIMIT 1",
+      [base_codec::json_str(target_key), base_codec::json_str(home_ws_str)],
+    )?
+    let exists = sess_row.is_some()
+    let mut self_archived_at = false
+    let mut self_manually_archived = false
+    match sess_row {
+      Some(sr) => {
+        if text_column(sr, "connect") != connect_id || (target_ws_str != "" && text_column(sr, "eff_ws") != target_ws_str) {
+          // P1-1: return Err (not Ok(false)) so group_state.pion never advances cursors on workspace mismatch.
+          return Err(reject("group session workspace mismatch"))
+        }
+        self_archived_at = !matches_null(sql_db::row_val(sr, "archived_at"))
+        self_manually_archived = text_column(sr, "archived_by") == "manual"
+      }
+      None => ()
+    }
+    let mut left = false
+    let mut has_member_for_key = false
+    for m in members {
+      if m.0 == target_key {
+        has_member_for_key = true
+        if m.1 { left = true }
+      }
+    }
+    let out = left || self_manually_archived || thread_hidden_by_hand
+    let wanted = addressed || (!out && (if single { !live_require_mention || (exists && has_member_for_key) } else { exists }))
+    if !wanted && members.length() == 0 { return Ok(false) }
+    if addressed && (self_manually_archived || thread_hidden_at) {
+      if existing_tid > 0L && ts != "" {
+        let already = t.first(
+          "SELECT 1 FROM entries e JOIN deliveries d ON d.thread=e.thread AND d.n=e.n WHERE e.thread=?1 AND e.ts=?2 AND d.session=?3 AND d.delivered_at IS NOT NULL LIMIT 1",
+          [sql_db::int64_to_json(existing_tid), base_codec::json_str(ts), base_codec::json_str(target_key)],
+        )?
+        if already.is_some() { return Ok(false) }
+      }
+      if self_archived_at {
+        let _ = t.run("UPDATE sessions SET archived_at=NULL, archived_by=NULL WHERE key=?1", [base_codec::json_str(target_key)])?
+      }
+      if thread_hidden_at && existing_tid > 0L {
+        let _ = t.run("UPDATE threads SET hidden_at=NULL, hidden_by=NULL WHERE id=?1", [sql_db::int64_to_json(existing_tid)])?
+      }
+    }
+    if wanted && !exists {
+      let (rt, prof, model_opt) = resolve_connect_profile(data, bind_runtime, bind_profile)
+      let token = match station_sys::random_hex(32) { Ok(s) => s; Err(e) => return Err(reject(e)) }
+      let wd = data + "/sessions/" + sanitize_path_segment(connect_id) + "/" + sanitize_path_segment(target_key) + "/workspace"
+      if !station_sys::mkdir_p(wd) { return Err(reject("could not create group workspace")) }
+      let mval = match model_opt { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
+      let at = sql_db::int64_to_json(now)
+      // P2-1: normal thread sessions use scope='thread'; single-session uses scope='all' (hub.ts:1758).
+      let scope_val = if single { "all" } else { "thread" }
+      let _ = t.run(
+        "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9,?10,?11,?11,?12)",
+        [
+          base_codec::json_str(target_key),
+          base_codec::json_str(connect_id),
+          base_codec::json_str(scope_val),
+          base_codec::json_str(channel),
+          base_codec::json_str(author),
+          base_codec::json_str(rt),
+          base_codec::json_str(prof),
+          mval,
+          base_codec::json_str(wd),
+          base_codec::json_str(token),
+          at,
+          ws_json,
+        ],
+      )?
+      if single {
+        let _ = t.run(
+          "INSERT OR REPLACE INTO bindings(connect,session_key) VALUES(?1,?2)",
+          [base_codec::json_str(connect_id), base_codec::json_str(target_key)],
+        )?
+      }
+    } else if wanted && single && needs_rebind {
+      let _ = t.run(
+        "INSERT OR REPLACE INTO bindings(connect,session_key) VALUES(?1,?2)",
+        [base_codec::json_str(connect_id), base_codec::json_str(target_key)],
+      )?
+    }
+    let mut tid = existing_tid
+    if tid == 0L {
+      let at = sql_db::int64_to_json(now)
+      let inserted = match t.first(
+        "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,?2,?3,?4,?5,?6,?7) RETURNING id",
+        [
+          base_codec::json_str(create_surf),
+          base_codec::json_str(channel),
+          base_codec::json_str(thread_ts),
+          base_codec::json_str(channel),
+          base_codec::json_str(author),
+          at,
+          base_codec::json_str(target_key),
+        ],
+      )? {
+        Some(r) => r
+        None => return Err(reject("could not open group thread"))
+      }
+      tid = row_id(inserted, "id")?
+    }
+    if wanted {
+      if left {
+        let _ = t.run("UPDATE thread_sessions SET left_at=NULL WHERE thread=?1 AND session=?2", [sql_db::int64_to_json(tid), base_codec::json_str(target_key)])?
+      } else if !has_member_for_key {
+        let _ = t.run(
+          "INSERT OR IGNORE INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,?3,?4)",
+          [sql_db::int64_to_json(tid), base_codec::json_str(target_key), base_codec::json_str(connect_id), sql_db::int64_to_json(now)],
+        )?
+      }
+    }
+    let mut final_text = text
+    let mut final_files_json = files_json
+    if quoted_ts != "" && (quoted_text != "" || quoted_files_json != "") {
+      let has_quoted = station_store::message_number_at(t, tid, quoted_ts)?
+      if has_quoted.is_none() {
+        if quoted_text != "" {
+          let block = "> " + quoted_text.replace("\n", "\n> ")
+          final_text = if final_text != "" { block + "\n\n" + final_text } else { block }
+        }
+        if quoted_files_json != "" {
+          // P2 (R7): deduplicate ONLY parent-quoted attachments by (thread, file_id);
+          // explicit attachments on new messages are always recorded per entry (store.ts:3745).
+          let combined : Array[base_codec::Json] = []
+          match base_codec::json_parse(quoted_files_json) {
+            Ok(Arr(xs)) => {
+              for x in xs {
+                let qfid = field(x, "id").trim()
+                if qfid == "" { continue }
+                let dup = t.first("SELECT 1 FROM deferred_files WHERE thread=?1 AND file_id=?2 LIMIT 1", [sql_db::int64_to_json(tid), base_codec::json_str(qfid)])?
+                if dup.is_none() { combined.push(x) }
+              }
+            }
+            _ => ()
+          }
+          if final_files_json != "" {
+            match base_codec::json_parse(final_files_json) { Ok(Arr(xs)) => { for x in xs { combined.push(x) } }; _ => () }
+          }
+          final_files_json = if combined.length() > 0 { base_codec::json_stringify(base_codec::json_arr(combined)) } else { "" }
+        }
+      }
+    }
+    let msg = station_store::NewMessage::{
+      thread: tid,
+      ts: optional(ts),
+      author_kind: "person",
+      author: author,
+      agent_identity: None,
+      text: Some(final_text),
+      attachments: None,
+      quotes: optional(quoted_ts),
+      declared: None,
+      client: None,
+      card: None,
+      options: None,
+      proposal: None,
+      at: now,
+    }
+    let targets : Array[String] = if wanted { [target_key] } else { [] }
+    let (entry_n, _) = station_store::insert_message_in_tx(t, msg, deliver_to=targets)?
+    insert_group_deferred_files_in_tx(t, tid, entry_n, final_files_json)?
+    Ok(wanted)
+  })
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn handle_group_rpc(
+  w : World,
+  s : Scope,
+  engine : SessionEngine,
+  db : sql_db::Db,
+  data : String,
+  owner : TurnOwner,
+  rpc : host_connects::GroupInboundRpc,
+) -> Unit {
+  let out : Result[String, String] = match rpc.kind {
+    InboundMessage(cws, server, key_hex, space, topic, ts, author, text, addressed, files_j, quoted, q_text, q_files_j, brt, bprof) => {
+      match handle_group_inbound_message(w, db, data, rpc.connect_id, cws, server, key_hex, space, topic, ts, author, text, addressed, files_j, quoted, q_text, q_files_j, brt, bprof) {
+        Ok(delivered) => {
+          if delivered {
+            match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
+          }
+          Ok("ok")
+        }
+        Err(e) => Err(e)
+      }
+    }
+    InboundEdited(cws, server, key_hex, space, topic, ts, text) => {
+      match verify_group_connect_scope(w, data, rpc.connect_id, cws, server, key_hex) {
+        Err(e) => Err(e)
+        Ok((target_ws, _, _)) => {
+          let (channel, thread_ts) = host_connects::group_thread_of(space, topic)
+          let home_ws = home_workspace(w, data).unwrap_or("")
+          let tws = target_ws.unwrap_or("")
+          let now = clock_now_ms(w)
+          let upd = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            let (existing_opt, _) = find_workspace_thread_in_tx(t, "group:" + rpc.connect_id, channel, thread_ts, tws, home_ws, rpc.connect_id)?
+            match existing_opt {
+              Some((tid, _)) => {
+                let _ = append_group_edit_in_tx(t, tid, ts, "person", "", text, now)?
+              }
+              None => ()
+            }
+            Ok(())
+          })
+          match upd { Ok(_) => Ok("ok"); Err(e) => Err(e.message) }
+        }
+      }
+    }
+    InboundStop(cws, server, key_hex, space, topic, mts) => {
+      match verify_group_connect_scope(w, data, rpc.connect_id, cws, server, key_hex) {
+        Err(e) => Err(e)
+        Ok((target_ws, _, _)) => {
+          let (channel, thread_ts) = host_connects::group_thread_of(space, topic)
+          let home_ws = home_workspace(w, data).unwrap_or("")
+          let tws = target_ws.unwrap_or("")
+          let base_surf = "group:" + rpc.connect_id
+          let scoped_surf = base_surf + "@" + (if tws != "" { tws } else { rpc.connect_id })
+          // P1-5: bind Stop strictly to the target thread_id so single-session Stop on Space A
+          // never cancels an active turn currently serving Space B (hub.ts:1571).
+          let matched : Array[(Int64, String)] = []
+          match db.all(
+            "SELECT DISTINCT t.id AS tid, m.session FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE (t.surface=?1 OR t.surface=?2) AND t.channel=?3 AND t.thread_ts=?4 AND m.connect=?5 AND m.left_at IS NULL AND (?6='' OR COALESCE(s.ws,?7)=?6)",
+            [
+              base_codec::json_str(base_surf),
+              base_codec::json_str(scoped_surf),
+              base_codec::json_str(channel),
+              base_codec::json_str(thread_ts),
+              base_codec::json_str(rpc.connect_id),
+              base_codec::json_str(tws),
+              base_codec::json_str(home_ws),
+            ],
+          ) {
+            Ok(rows) => {
+              for r in rows {
+                let tid_v = match sql_db::row_val(r, "tid") { Num(d, _) => d.to_int64(); _ => 0L }
+                let sk = text_column(r, "session")
+                if tid_v > 0L && sk != "" { matched.push((tid_v, sk)) }
+              }
+            }
+            Err(_) => ()
+          }
+          if mts != "" {
+            match db.all(
+              "SELECT DISTINCT t.id AS tid, e.author FROM entries e JOIN threads t ON t.id=e.thread JOIN thread_sessions m ON m.thread=t.id AND m.session=e.author AND m.connect=?6 AND m.left_at IS NULL JOIN sessions s ON s.key=m.session WHERE (t.surface=?1 OR t.surface=?2) AND t.channel=?3 AND t.thread_ts=?4 AND e.ts=?5 AND e.author_kind='agent' AND (?7='' OR COALESCE(s.ws,?8)=?7)",
+              [
+                base_codec::json_str(base_surf),
+                base_codec::json_str(scoped_surf),
+                base_codec::json_str(channel),
+                base_codec::json_str(thread_ts),
+                base_codec::json_str(mts),
+                base_codec::json_str(rpc.connect_id),
+                base_codec::json_str(tws),
+                base_codec::json_str(home_ws),
+              ],
+            ) {
+              Ok(rows) => {
+                for r in rows {
+                  let tid_v = match sql_db::row_val(r, "tid") { Num(d, _) => d.to_int64(); _ => 0L }
+                  let sk = text_column(r, "author")
+                  if tid_v > 0L && sk != "" { matched.push((tid_v, sk)) }
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          for pair in matched {
+            let (tid_v, sk) = pair
+            match owner.active.get(sk) {
+              Some(run) if run.thread_id == tid_v => {
+                let trig_ok = mts == "" || run.trigger_ts == "" || run.trigger_ts == mts
+                if trig_ok { host_runtime::cancel(run.stop) }
+              }
+              _ => ()
+            }
+          }
+          Ok("ok")
+        }
+      }
+    }
+    PersistJoined(server, key_hex, member_id, bot_name, used_code_hash) => {
+      match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+        Ok(host_connects::apply_group_joined_fields(fields, rpc.connect_id, server, key_hex, member_id, bot_name, used_code_hash))
+      }) {
+        Ok(_) => Ok("ok")
+        Err(e) => Err(e)
+      }
+    }
+    LatePost(cws, server, key_hex, space, topic, ts, text, card_raw, meta, is_edit) => {
+      match verify_group_connect_scope(w, data, rpc.connect_id, cws, server, key_hex) {
+        Err(e) => Err(e)
+        Ok((target_ws, _, _)) => {
+          let (channel, thread_ts) = host_connects::group_thread_of(space, topic)
+          let home_ws = home_workspace(w, data).unwrap_or("")
+          let tws = target_ws.unwrap_or("")
+          let now = clock_now_ms(w)
+          let rec = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+            let (existing_opt, _) = find_workspace_thread_in_tx(t, "group:" + rpc.connect_id, channel, thread_ts, tws, home_ws, rpc.connect_id)?
+            match existing_opt {
+              Some((tid, _)) => {
+                let edit_opt = if is_edit { Some(ts) } else { None }
+                let _ = persist_group_outbound_in_tx(t, tid, meta.session, meta.identity, meta.state, card_raw, edit_opt, ts, text, now)?
+              }
+              None => ()
+            }
+            Ok(())
+          })
+          match rec { Ok(_) => Ok("ok"); Err(e) => Err(e.message) }
+        }
+      }
+    }
+  }
+  let _ = rpc.reply.send(out)
+}
+
+fn group_notify_live(
+  bridge : host_connects::GroupBridge,
+  db : sql_db::Db,
+  home_ws : String,
+  session_key : String,
+  thread_id : Int64,
+  status_text : String,
+  trigger_ts : Option[String] = None,
+) -> Unit {
+  let row_res = if thread_id > 0L {
+    db.first(
+      "SELECT t.channel, t.thread_ts, m.connect, COALESCE(s.ws, ?3) AS eff_ws FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND t.id=?2 AND m.left_at IS NULL AND t.surface LIKE 'group:%' LIMIT 1",
+      [base_codec::json_str(session_key), sql_db::int64_to_json(thread_id), base_codec::json_str(home_ws)],
+    )
+  } else {
+    db.first(
+      "SELECT t.channel, t.thread_ts, m.connect, COALESCE(s.ws, ?2) AS eff_ws FROM thread_sessions m JOIN threads t ON t.id=m.thread JOIN sessions s ON s.key=m.session WHERE m.session=?1 AND m.left_at IS NULL AND t.surface LIKE 'group:%' ORDER BY m.joined_at DESC LIMIT 1",
+      [base_codec::json_str(session_key), base_codec::json_str(home_ws)],
+    )
+  }
+  match row_res {
+    Ok(Some(r)) => {
+      let space = text_column(r, "channel")
+      let thread_ts = text_column(r, "thread_ts")
+      let connect_id = text_column(r, "connect")
+      let eff_ws = text_column(r, "eff_ws")
+      if space != "" && connect_id != "" {
+        let topic = host_connects::group_topic_of_thread(space, thread_ts)
+        let _ = bridge.notify_live(connect_id, eff_ws, space, topic, status_text, trigger_ts)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn group_notify_card_ended(
+  bridge : host_connects::GroupBridge,
+  db : sql_db::Db,
+  home_ws : String,
+  thread_id : Int64,
+  card_ts : String,
+) -> Unit {
+  if card_ts == "" { return }
+  match db.first(
+    "SELECT t.channel, t.thread_ts, m.connect, COALESCE(s.ws, ?2) AS eff_ws FROM threads t JOIN thread_sessions m ON m.thread=t.id JOIN sessions s ON s.key=m.session WHERE t.id=?1 AND t.surface LIKE 'group:%' ORDER BY m.joined_at DESC LIMIT 1",
+    [sql_db::int64_to_json(thread_id), base_codec::json_str(home_ws)],
+  ) {
+    Ok(Some(r)) => {
+      let space = text_column(r, "channel")
+      let thread_ts = text_column(r, "thread_ts")
+      let connect_id = text_column(r, "connect")
+      let eff_ws = text_column(r, "eff_ws")
+      if space != "" && connect_id != "" {
+        let topic = host_connects::group_topic_of_thread(space, thread_ts)
+        let _ = bridge.notify_card_ended(connect_id, eff_ws, space, topic, card_ts)
+      }
+    }
+    _ => ()
+  }
+}

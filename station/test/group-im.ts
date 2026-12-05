@@ -104,7 +104,7 @@ export class ImServer {
   passed: string[] = [];
   /// An anchor from before decisions: `decision.ask` and `decision.resolve` refused as kinds it does not know.
   noDecisions = false;
-  /// What came of files put a piece at a time, by `<sha256>.part.<member>` (anchor.mbt `part_path`); the largest body a
+  /// What came of files put a piece at a time, by `<sha256>.part.<member>` (stillfail-pion `part_path`); the largest body a
   /// file's ask carried; an anchor from before pieces (`GET …/uploads/…` no request of its, a piece's query not read).
   parts = new Map<string, Buffer>();
   largestPut = 0;
@@ -502,7 +502,7 @@ export class ImServer {
     return json(404, { error: "no such request" });
   }
 
-  /// A piece of a file put a piece at a time (anchor.mbt `upload_piece`): appended where `from` is what came of it, kept
+  /// A piece of a file put a piece at a time (stillfail-pion `upload_piece`): appended where `from` is what came of it, kept
   /// as the file once all of it came and it is what its sha256 says.
   #piece(s: Space, member: string, url: URL, body: Buffer): Answer {
     const q = (k: string) => url.searchParams.get(k) ?? "";

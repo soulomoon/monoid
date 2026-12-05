@@ -1,0 +1,586 @@
+// A dial's admission to a workspace's leaf scope (`mesh-leaf.ts` `LeafLinks.prepare`, `#awaitInFlight`,
+// `#postAndCommit`): the scope a target is dialled in once the ingress attached it, none for a target dialled as before,
+// a wait for the ingress's handover where the target is in the active policy lane, never an unscoped dial of it.
+
+import "base_codec"
+import "effect"
+import "mesh"
+
+/// What a step under the slot's lock came to (`Step`).
+enum LeafStep {
+  Retry
+  Done(Option[String])
+  Join(InFlightPost, effect::Deferred[Unit])
+  Post(PostJob)
+}
+
+/// What a wait for the ingress came to.
+enum LeafWait {
+  Changed
+  Timeout
+}
+
+/// What a POST (or a wait on another's) came to while the ingress could abort it.
+enum LeafPostWait {
+  Came(effect::Exit[base_codec::Json])
+  Ended(effect::Exit[PostEnd])
+  Aborted
+  Timeout
+}
+
+/// The scope a dial of `address` (`<workspace>/<target>`) on `endpoint` goes in, none to dial it as before (`prepare`).
+pub fn LeafLinks::prepare_k(self : LeafLinks, address : String, endpoint : base_codec::Json, k : (effect::Exit[Option[String]]) -> Unit) -> Unit {
+  let at = address.index_of("/")
+  if at < 1 {
+    k(effect::Exit::Succeeded(None))
+    return
+  }
+  let workspace = address.slice(0, at)
+  let target = address.slice(at + 1, address.length())
+  let slot = match self.slot_of(endpoint, workspace, false) {
+    Some(s) => s
+    None => {
+      k(effect::Exit::Succeeded(None))
+      return
+    }
+  }
+  let deadline = self.sh.rt.now() + ATTACH_TIMEOUT_MS.to_int64()
+  self.prepare_loop(slot, target, deadline, [false], k)
+}
+
+/// The owner, if it is one that has not answered its first config in time, marked stalled and aborted where another
+/// link waits to take over.
+fn mark_unresponsive(slot : LeafSlot, now : Int64) -> Unit {
+  match slot.owner {
+    Some(cur) =>
+    if !cur.aborted && cur.config.is_none() && now - cur.started_at >= FOLLOW_INIT_TIMEOUT_MS.to_int64() {
+      cur.stalled = true
+      if slot.waiters > 0 {
+        abort_state(cur)
+      }
+    }
+    None => ()
+  }
+}
+
+fn LeafLinks::prepare_loop(self : LeafLinks, slot : LeafSlot, target : String, deadline : Int64, known : Array[Bool], k : (effect::Exit[Option[String]]) -> Unit) -> Unit {
+  let in_lane = match slot.handover_policy {
+    Some(h) => h.targets.contains(target)
+    None => false
+  }
+  if in_lane {
+    known[0] = true
+  }
+  let ready = match slot.owner {
+    Some(st) => if st.aborted || leaf_ended(st) || st.config.is_none() { None } else { Some(st) }
+    None => None
+  }
+  let state = match ready {
+    Some(st) => st
+    None => {
+      let alive = slot.owner.is_some() || slot.active_links > 0 || slot.removing.is_some()
+      let should_wait = known[0] || (in_lane && alive)
+      if !should_wait {
+        k(effect::Exit::Succeeded(None))
+        return
+      }
+      // (the active lane kept across a handover and retries: the ingress waited for, or the dial failed to retry)
+      if !alive {
+        k(effect::Exit::Failed(leaf_error("leaf ingress unavailable")))
+        return
+      }
+      let now = self.sh.rt.now()
+      let remaining = deadline - now
+      if remaining <= 0L {
+        mark_unresponsive(slot, now)
+        k(effect::Exit::Failed(leaf_error("leaf ingress timed out")))
+        return
+      }
+      let changed = slot.owner_changed
+      effect::race_first_k(
+        fn(rk : (effect::Exit[LeafWait]) -> Unit) -> Unit {
+          changed.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+              _ => rk(effect::Exit::Succeeded(LeafWait::Changed))
+            }
+          })
+        },
+        fn(rk : (effect::Exit[LeafWait]) -> Unit) -> Unit {
+          // timer: bound waiting for a replacement leaf ingress handover
+          effect::sleep_k(remaining.to_int(), fn(ex : effect::Exit[Unit]) -> Unit {
+            match ex {
+              effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+              _ => rk(effect::Exit::Succeeded(LeafWait::Timeout))
+            }
+          })
+        },
+        fn(ex : effect::Exit[LeafWait]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(LeafWait::Changed) => self.prepare_loop(slot, target, deadline, known, k)
+            effect::Exit::Succeeded(LeafWait::Timeout) => {
+              mark_unresponsive(slot, self.sh.rt.now())
+              k(effect::Exit::Failed(leaf_error("leaf ingress timed out")))
+            }
+            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          }
+        },
+      )
+      return
+    }
+  }
+  let config = match state.config {
+    Some(c) => c
+    None => {
+      k(effect::Exit::Succeeded(None))
+      return
+    }
+  }
+  let ingress = state.link.peer
+  if target == ingress {
+    k(effect::Exit::Succeeded(None))
+    return
+  }
+  // A target with no descriptor here is dialled as before, not through this station: an older station, one enrolled
+  // but not yet in the lock, one not protected, or one this station has not heard of from the cloud yet. This station
+  // grants no access and may not refuse a device's dial to another (the lock guards against stations): the TLS
+  // endpoint key and the core's own lock rules authenticate the target. A descriptor-bearing peer in the active
+  // policy lane always attaches, and a signing, policy or ingress failure there is never downgraded to an unscoped
+  // dial.
+  let peer = match leaf_peer_binding(config, target) {
+    Some(p) => p
+    None => {
+      k(effect::Exit::Succeeded(None))
+      return
+    }
+  }
+  let issuer = leaf_peer_binding(config, ingress)
+  let off_lane = !leaf_truthy(leaf_field(issuer, "transit")) ||
+  !leaf_same_bytes(base_codec::json_get(peer, "policy"), leaf_field(issuer, "policy")) ||
+  (match slot.descriptor {
+    Some(d) => !leaf_same_bytes(base_codec::json_get(peer, "policy"), leaf_field(base_codec::json_get(d, "binding"), "policy"))
+    None => false
+  })
+  if off_lane {
+    k(effect::Exit::Succeeded(None))
+    return
+  }
+  known[0] = true
+  let owned : Array[Option[PostJob]] = [None]
+  // (a job this dial began, let go of however it ends: its waiters told to ask again)
+  let finish = fn(ex : effect::Exit[Option[String]], again : Bool) -> Unit {
+    match owned[0] {
+      Some(job) => {
+        owned[0] = None
+        match slot.in_flight.get(target) {
+          Some(e) => if e.uid == job.entry.uid { slot.in_flight.remove(target) }
+          None => ()
+        }
+        let _ = job.entry.done.succeed(PostEnd::Retry)
+      }
+      None => ()
+    }
+    if !again {
+      k(ex)
+      return
+    }
+    // Its ingress retired, stalled or gone, or its config's epoch moved on: asked again of the next, else failed to
+    // be retried.
+    if slot.owner.is_none() && slot.active_links == 0 && slot.removing.is_none() {
+      k(effect::Exit::Failed(leaf_error("leaf ingress unavailable")))
+      return
+    }
+    if deadline - self.sh.rt.now() <= 0L {
+      k(effect::Exit::Failed(leaf_error("leaf attach timed out")))
+      return
+    }
+    self.prepare_loop(slot, target, deadline, known, k)
+  }
+  slot.lock.with_permit_k(
+    fn(pk : (effect::Exit[LeafStep]) -> Unit) -> Unit {
+      slot.lock_holder = "prepare:" + leaf_short(target)
+      self.prepare_step(slot, state, target, ingress, deadline, owned, fn(ex : effect::Exit[LeafStep]) -> Unit {
+        slot.lock_holder = ""
+        pk(ex)
+      })
+    },
+    fn(ex : effect::Exit[LeafStep]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(LeafStep::Done(d)) => finish(effect::Exit::Succeeded(d), false)
+        effect::Exit::Succeeded(LeafStep::Retry) => finish(effect::Exit::Succeeded(None), true)
+        effect::Exit::Succeeded(LeafStep::Join(entry, epoch_abort)) =>
+        self.await_in_flight_k(state, entry, epoch_abort, deadline, fn(jex : effect::Exit[PostEnd]) -> Unit {
+          match jex {
+            effect::Exit::Succeeded(PostEnd::Scope(s)) => finish(effect::Exit::Succeeded(Some(s)), false)
+            effect::Exit::Succeeded(PostEnd::Retry) => finish(effect::Exit::Succeeded(None), true)
+            effect::Exit::Failed(e) => finish(effect::Exit::Failed(e), false)
+            effect::Exit::Interrupted => finish(effect::Exit::Interrupted, false)
+          }
+        })
+        effect::Exit::Succeeded(LeafStep::Post(job)) =>
+        self.post_and_commit_k(slot, state, target, job, deadline, fn(pex : effect::Exit[PostEnd]) -> Unit {
+          match pex {
+            effect::Exit::Succeeded(PostEnd::Scope(s)) => finish(effect::Exit::Succeeded(Some(s)), false)
+            effect::Exit::Succeeded(PostEnd::Retry) => finish(effect::Exit::Succeeded(None), true)
+            effect::Exit::Failed(e) => finish(effect::Exit::Failed(e), false)
+            effect::Exit::Interrupted => finish(effect::Exit::Interrupted, false)
+          }
+        })
+        effect::Exit::Failed(e) => finish(effect::Exit::Failed(e), false)
+        effect::Exit::Interrupted => finish(effect::Exit::Interrupted, false)
+      }
+    },
+  )
+}
+
+/// `prepare`'s step under the slot's lock: the workspace's policy configured on the endpoint where it is not yet (an
+/// unused workspace's left alone until a descriptor-bearing peer needs its inner route), what waits to be detached
+/// sent, then the target cached, joined to a POST under way, or a POST of its own begun.
+fn LeafLinks::prepare_step(
+  self : LeafLinks,
+  slot : LeafSlot,
+  state : LeafState,
+  target : String,
+  ingress : String,
+  deadline : Int64,
+  owned : Array[Option[PostJob]],
+  k : (effect::Exit[LeafStep]) -> Unit,
+) -> Unit {
+  let config = match state.config {
+    Some(c) => c
+    None => {
+      k(effect::Exit::Succeeded(LeafStep::Retry))
+      return
+    }
+  }
+  if !leaf_state_is(slot.owner, state) || state.aborted || leaf_ended(state) {
+    k(effect::Exit::Succeeded(LeafStep::Retry))
+    return
+  }
+  let sc = leaf_scope_of(config)
+  let after_configured = fn() -> Unit {
+    self.drain_detaches_k(slot, fn(dex : effect::Exit[Unit]) -> Unit {
+      match dex {
+        effect::Exit::Succeeded(_) => ()
+        effect::Exit::Failed(e) => {
+          k(effect::Exit::Failed(e))
+          return
+        }
+        effect::Exit::Interrupted => {
+          k(effect::Exit::Interrupted)
+          return
+        }
+      }
+      let descriptor = match slot.descriptor {
+        Some(d) => d
+        None => {
+          k(effect::Exit::Succeeded(LeafStep::Retry))
+          return
+        }
+      }
+      if !leaf_state_is(slot.owner, state) || state.aborted || state.config.is_none() || leaf_ended(state) {
+        k(effect::Exit::Succeeded(LeafStep::Retry))
+        return
+      }
+      let latest = match state.config {
+        Some(c) => c
+        None => config
+      }
+      let latest_peer = match leaf_peer_binding(latest, target) {
+        Some(p) => p
+        None => {
+          k(effect::Exit::Succeeded(LeafStep::Done(None)))
+          return
+        }
+      }
+      let latest_issuer = leaf_peer_binding(latest, ingress)
+      let policy = leaf_field(base_codec::json_get(descriptor, "binding"), "policy")
+      if !leaf_truthy(leaf_field(latest_issuer, "transit")) ||
+      !leaf_same_bytes(leaf_field(latest_issuer, "policy"), policy) ||
+      !leaf_same_bytes(base_codec::json_get(latest_peer, "policy"), policy) {
+        k(effect::Exit::Succeeded(LeafStep::Done(None)))
+        return
+      }
+      let latest_scope = leaf_scope_of(latest)
+      if slot.attachments.contains(target) {
+        k(effect::Exit::Succeeded(LeafStep::Done(Some(latest_scope))))
+        return
+      }
+      match slot.in_flight.get(target) {
+        Some(existing) =>
+        if existing.epoch == slot.config_epoch {
+          k(effect::Exit::Succeeded(LeafStep::Join(existing, slot.epoch_abort)))
+          return
+        }
+        None => ()
+      }
+      // (its time used up queued on the lock before a POST was sent: this dial fails alone, a healthy owner kept)
+      if deadline - self.sh.rt.now() <= 0L {
+        k(effect::Exit::Failed(leaf_error("leaf attach timed out")))
+        return
+      }
+      self.uids += 1
+      let entry = InFlightPost::{ uid: self.uids, epoch: slot.config_epoch, done: effect::Deferred::new() }
+      let job = PostJob::{ entry, epoch: slot.config_epoch, epoch_abort: slot.epoch_abort, sc: latest_scope, descriptor }
+      slot.in_flight.set(target, entry)
+      owned[0] = Some(job)
+      k(effect::Exit::Succeeded(LeafStep::Post(job)))
+    })
+  }
+  if slot.descriptor.is_some() && slot.sc == Some(sc) {
+    after_configured()
+    return
+  }
+  advance_epoch(slot)
+  let configure = fn() -> Unit {
+    self.configure_k(slot, config, fn(cex : effect::Exit[base_codec::Json]) -> Unit {
+      match cex {
+        effect::Exit::Succeeded(d) => {
+          slot.descriptor = Some(d)
+          slot.sc = Some(sc)
+          after_configured()
+        }
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    })
+  }
+  match (slot.sc, slot.descriptor) {
+    (Some(old), Some(_)) =>
+    if old != sc {
+      self.remove_k(slot, old, fn(rex : effect::Exit[base_codec::Json]) -> Unit {
+        match rex {
+          effect::Exit::Succeeded(_) => {
+            slot.descriptor = None
+            slot.sc = None
+            slot.attachments.clear()
+            slot.pending_detach.clear()
+            configure()
+          }
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        }
+      })
+    } else {
+      configure()
+    }
+    _ => configure()
+  }
+}
+
+/// A POST under way of another dial's waited for (`#awaitInFlight`): its end, or asked again as the ingress or its
+/// epoch is aborted or it outlives this dial's time.
+fn LeafLinks::await_in_flight_k(
+  self : LeafLinks,
+  state : LeafState,
+  entry : InFlightPost,
+  epoch_abort : effect::Deferred[Unit],
+  deadline : Int64,
+  k : (effect::Exit[PostEnd]) -> Unit,
+) -> Unit {
+  let remaining = deadline - self.sh.rt.now()
+  if remaining <= 0L {
+    k(effect::Exit::Failed(leaf_error("leaf attach timed out")))
+    return
+  }
+  leaf_race_post(
+    fn(rk : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+      entry.done.wait_k(fn(ex : effect::Exit[PostEnd]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          other => rk(effect::Exit::Succeeded(LeafPostWait::Ended(other)))
+        }
+      })
+    },
+    state,
+    epoch_abort,
+    // timer: bound waiting on a coalesced in-flight leaf attach POST
+    remaining.to_int(),
+    fn(ex : effect::Exit[LeafPostWait]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(LeafPostWait::Ended(done)) => k(done)
+        effect::Exit::Succeeded(_) => k(effect::Exit::Succeeded(PostEnd::Retry))
+        effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    },
+  )
+}
+
+/// `body` raced against the ingress's abort, its epoch's and `ms`.
+fn leaf_race_post(
+  body : ((effect::Exit[LeafPostWait]) -> Unit) -> Unit,
+  state : LeafState,
+  epoch_abort : effect::Deferred[Unit],
+  ms : Int,
+  k : (effect::Exit[LeafPostWait]) -> Unit,
+) -> Unit {
+  let aborted = fn(d : effect::Deferred[Unit]) -> ((effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+    fn(rk : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+      d.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          _ => rk(effect::Exit::Succeeded(LeafPostWait::Aborted))
+        }
+      })
+    }
+  }
+  effect::race_first_k(body, fn(rk : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+    effect::race_first_k(aborted(state.abort), fn(rk2 : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+      effect::race_first_k(aborted(epoch_abort), fn(rk3 : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+        effect::sleep_k(ms, fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Interrupted => rk3(effect::Exit::Interrupted)
+            _ => rk3(effect::Exit::Succeeded(LeafPostWait::Timeout))
+          }
+        })
+      }, rk2)
+    }, rk)
+  }, k)
+}
+
+/// A target's attachment asked of the ingress and taken up by the endpoint (`#postAndCommit`); what it came to told to
+/// those joined on it. A POST stalled past `ATTACH_TIMEOUT_MS` marks its ingress stalled, aborted at once where another
+/// link waits to take over, else kept until one does or its link goes.
+fn LeafLinks::post_and_commit_k(
+  self : LeafLinks,
+  slot : LeafSlot,
+  state : LeafState,
+  target : String,
+  job : PostJob,
+  deadline : Int64,
+  k : (effect::Exit[PostEnd]) -> Unit,
+) -> Unit {
+  let finish = fn(ex : effect::Exit[PostEnd]) -> Unit {
+    match slot.in_flight.get(target) {
+      Some(e) => if e.uid == job.entry.uid { slot.in_flight.remove(target) }
+      None => ()
+    }
+    match ex {
+      effect::Exit::Succeeded(v) => {
+        let _ = job.entry.done.succeed(v)
+      }
+      effect::Exit::Failed(e) => {
+        let _ = job.entry.done.fail(e)
+      }
+      effect::Exit::Interrupted => {
+        let _ = job.entry.done.succeed(PostEnd::Retry)
+      }
+    }
+    k(ex)
+  }
+  if !leaf_state_is(slot.owner, state) || state.aborted || slot.config_epoch != job.epoch || leaf_ended(state) {
+    finish(effect::Exit::Succeeded(PostEnd::Retry))
+    return
+  }
+  let remaining = deadline - self.sh.rt.now()
+  if remaining <= 0L {
+    let _ = job.entry.done.succeed(PostEnd::Retry)
+    finish(effect::Exit::Failed(leaf_error("leaf attach timed out")))
+    return
+  }
+  let started = self.sh.rt.now()
+  let body = base_codec::json_stringify(base_codec::json_obj([("target", base_codec::json_str(target)), ("descriptor", job.descriptor)])).to_bytes()
+  leaf_race_post(
+    fn(rk : (effect::Exit[LeafPostWait]) -> Unit) -> Unit {
+      self.request_k(state.link, "POST", "", body, fn(rex : effect::Exit[mesh::Reply]) -> Unit {
+        match rex {
+          effect::Exit::Succeeded(reply) =>
+          leaf_json_k(reply, fn(jex : effect::Exit[base_codec::Json]) -> Unit {
+            match jex {
+              effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+              other => rk(effect::Exit::Succeeded(LeafPostWait::Came(other)))
+            }
+          })
+          effect::Exit::Failed(e) => rk(effect::Exit::Succeeded(LeafPostWait::Came(effect::Exit::Failed(e))))
+          effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+        }
+      })
+    },
+    state,
+    job.epoch_abort,
+    // timer: bound a stalled ingress POST so it yields ownership instead of blocking all workspace dials
+    remaining.to_int(),
+    fn(ex : effect::Exit[LeafPostWait]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(LeafPostWait::Aborted) => finish(effect::Exit::Succeeded(PostEnd::Retry))
+        effect::Exit::Succeeded(LeafPostWait::Timeout) => {
+          if self.sh.rt.now() - started >= ATTACH_TIMEOUT_MS.to_int64() {
+            state.stalled = true
+            // (aborted at once only where a link waits to take over; else the scope kept until one does or it goes)
+            if slot.waiters > 0 {
+              abort_state(state)
+            }
+          }
+          finish(effect::Exit::Succeeded(PostEnd::Retry))
+        }
+        effect::Exit::Succeeded(LeafPostWait::Came(effect::Exit::Failed(e))) =>
+        if state.aborted || leaf_ended(state) {
+          abort_state(state)
+          finish(effect::Exit::Succeeded(PostEnd::Retry))
+        } else {
+          finish(effect::Exit::Failed(e))
+        }
+        effect::Exit::Succeeded(LeafPostWait::Came(effect::Exit::Succeeded(value))) => {
+          state.stalled = false
+          let attachment = base_codec::json_get(value, "attachment")
+          let ok = match attachment {
+            Some(base_codec::Json::Obj(_)) => leaf_bytes_hex(leaf_field(attachment, "target")) == target
+            _ => false
+          }
+          if !ok {
+            finish(effect::Exit::Failed(leaf_error("leaf attachment has another target")))
+            return
+          }
+          let att = attachment.unwrap_or(base_codec::json_null())
+          slot.lock.with_permit_k(
+            fn(pk : (effect::Exit[PostEnd]) -> Unit) -> Unit {
+              slot.lock_holder = "use:" + leaf_short(target)
+              let done = fn(r : effect::Exit[PostEnd]) -> Unit {
+                slot.lock_holder = ""
+                pk(r)
+              }
+              if !leaf_state_is(slot.owner, state) || state.aborted || state.config.is_none() || slot.config_epoch != job.epoch || slot.sc != Some(job.sc) || leaf_ended(state) {
+                done(effect::Exit::Succeeded(PostEnd::Retry))
+                return
+              }
+              if slot.attachments.contains(target) {
+                done(effect::Exit::Succeeded(PostEnd::Scope(job.sc)))
+                return
+              }
+              self.native_k(
+                "iroh.meshUseLeaf",
+                [("scope", base_codec::json_str(job.sc)), ("attachment", att)],
+                slot.endpoint,
+                fn(uex : effect::Exit[base_codec::Json]) -> Unit {
+                  match uex {
+                    effect::Exit::Succeeded(_) => done(effect::Exit::Succeeded(PostEnd::Scope(job.sc)))
+                    effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+                    effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+                  }
+                },
+                // (held as the endpoint took it, the dial cut short meanwhile or not)
+                commit=fn(_j : base_codec::Json) -> Unit { slot.attachments.set(target, att) },
+              )
+            },
+            fn(cex : effect::Exit[PostEnd]) -> Unit {
+              match cex {
+                // (its taking up failed: those joined on it ask again, this dial fails)
+                effect::Exit::Failed(e) => {
+                  let _ = job.entry.done.succeed(PostEnd::Retry)
+                  finish(effect::Exit::Failed(e))
+                }
+                other => finish(other)
+              }
+            },
+          )
+        }
+        effect::Exit::Succeeded(LeafPostWait::Came(effect::Exit::Interrupted)) => finish(effect::Exit::Interrupted)
+        effect::Exit::Succeeded(LeafPostWait::Ended(_)) => finish(effect::Exit::Succeeded(PostEnd::Retry))
+        effect::Exit::Failed(e) => finish(effect::Exit::Failed(e))
+        effect::Exit::Interrupted => finish(effect::Exit::Interrupted)
+      }
+    },
+  )
+}

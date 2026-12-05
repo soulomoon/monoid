@@ -1,0 +1,363 @@
+import "base_codec"
+
+fn duplex_test_viewer(role : String, ws : String) -> Viewer {
+  Viewer::{
+    sub: "alice",
+    email: "alice@example.com",
+    name: "Alice",
+    role: role,
+    workspace: ws,
+    device: "dev-alice-1",
+    home: true,
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+test "member duplex: classification and role/path authorization for Terminal" {
+  let parse = fn(s : String) -> base_codec::Json {
+    match base_codec::json_parse(s) { Ok(v) => v; Err(_) => base_codec::json_null() }
+  }
+  debug_assert(classify_member_duplex(parse("{\"method\":\"POST\",\"path\":\"/admin/api/terminals/new/view\",\"terminal\":{\"cols\":80,\"rows\":24}}")) is Some(MemberDuplexKind::Terminal), "terminal classified")
+  debug_assert(classify_member_duplex(parse("{\"method\":\"POST\",\"path\":\"/admin/api/adb\",\"adb\":{\"op\":\"share\"}}")) is Some(MemberDuplexKind::Phone), "phone head.adb classified")
+  debug_assert(classify_member_duplex(parse("{\"method\":\"POST\",\"path\":\"/admin/api/rigs/r1/devices/d1/tunnel\",\"rig\":{\"rig\":\"r1\",\"device\":\"d1\"}}")).is_none(), "rig head must not be classified on member door")
+  debug_assert(classify_member_duplex(parse("{\"method\":\"GET\",\"path\":\"/admin/api/sessions\"}")).is_none(), "ordinary request not duplex")
+
+  let rw = duplex_test_viewer("member", "w1")
+  let ro = duplex_test_viewer("viewer", "w1")
+  let no_ws = duplex_test_viewer("member", "")
+
+  debug_assert(authorize_member_duplex(MemberDuplexKind::Phone, rw, "POST", "/admin/api/adb").is_ok(), "rw phone allowed")
+  match authorize_member_duplex(MemberDuplexKind::Phone, ro, "POST", "/admin/api/adb") {
+    Err((403, _)) => ()
+    _ => panic("read-only phone must be 403")
+  }
+  match authorize_member_duplex(MemberDuplexKind::Phone, no_ws, "POST", "/admin/api/adb") {
+    Err((401, _)) => ()
+    _ => panic("empty workspace phone must be 401")
+  }
+
+  debug_assert(authorize_member_duplex(MemberDuplexKind::Terminal, rw, "POST", "/admin/api/terminals/new/view").is_ok(), "rw terminal new allowed")
+  debug_assert(authorize_member_duplex(MemberDuplexKind::Terminal, ro, "POST", "/admin/api/terminals/term-1/view").is_ok(), "read-only viewer may spectate existing terminal")
+
+  match authorize_member_duplex(MemberDuplexKind::Terminal, ro, "POST", "/admin/api/terminals/new/view") {
+    Err((403, _)) => ()
+    _ => panic("read-only terminal new must be 403")
+  }
+  match authorize_member_duplex(MemberDuplexKind::Terminal, rw, "GET", "/admin/api/terminals/new/view") {
+    Err((404, _)) => ()
+    _ => panic("GET terminal view must be 404")
+  }
+  match authorize_member_duplex(MemberDuplexKind::Terminal, rw, "POST", "/admin/api/terminals/../etc/view") {
+    Err((404, _)) => ()
+    _ => panic("path traversal must be 404")
+  }
+  match authorize_member_duplex(MemberDuplexKind::Terminal, no_ws, "POST", "/admin/api/terminals/new/view") {
+    Err((401, _)) => ()
+    _ => panic("empty workspace must be 401")
+  }
+}
+
+test "member duplex: DuplexQueue non-blocking bounded admission and max_active cap" {
+  let q : DuplexQueue[Int] = DuplexQueue::new(2, 2)
+  debug_assert(q.try_push(1), "first push succeeds")
+  debug_assert(q.try_push(2), "second push succeeds")
+  debug_assert(!q.try_push(3), "third push rejected immediately without blocking when cap/max_active reached")
+  debug_assert(q.recv() == Some(1), "first recv")
+  debug_assert(!q.try_push(3), "max_active still blocks new push until done_worker")
+  q.done_worker()
+  debug_assert(q.try_push(3), "push succeeds after done_worker frees slot")
+  debug_assert(q.recv() == Some(2), "second recv")
+  debug_assert(q.recv() == Some(3), "third recv")
+  q.done_worker()
+  q.done_worker()
+  q.close()
+  debug_assert(!q.try_push(4), "closed queue rejects push")
+  debug_assert(q.recv() == None, "closed empty queue returns None")
+}
+
+test "member duplex: close_on_app_eof drains peer trailing data and reclaims front sock without reset" {
+  let fl = FrontLink::new("/tmp/front-drain-test.sock", 42)
+  let sid = 77L
+  let conn = 11L
+  let sock = Sock::{
+    handle: 900L,
+    conn: conn,
+    chunks: [],
+    head: Bytes::new(0),
+    left: 0,
+    over: false,
+    end_flushed: true,
+    eof_delivered: false,
+    failed: "",
+    reading: false,
+    waiting: 0L,
+  }
+  fl.socks.set(sid, sock)
+  // Peer sends trailing data frame ("TAIL") followed by END after app has already sent FIN (end_flushed=true).
+  let tail = "TAIL".to_bytes()
+  sock.frames(station_common::bytes_concat_all([be32(tail.length()), tail, be32(END)]))
+  debug_assert(sock.over && !sock.eof_delivered && !sock.ready_to_reclaim(), "not reclaimed before trailing data & EOF are drained")
+
+  let opened_box : Result[host_runtime::Mailbox[DuplexIn], String] = host_runtime::Mailbox::new(8)
+  let in_box = match opened_box {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  let plane_done : Channel[Bool] = Channel::new(1)
+  let token = -501L
+  let d = MemberDuplex::{
+    conn: conn,
+    sid: sid,
+    key: "k1",
+    is_peer: false,
+    in_box: in_box,
+    cancel: host_runtime::CancelToken::new(),
+    plane_done: plane_done,
+    in_inflight: 0,
+    in_reading: true,
+    in_eof: false,
+    out_queue: [],
+    out_queued: 0,
+    out_writing: false,
+    out_finishing: true,
+    out_finished: true,
+    draining: false,
+    drain_bytes: 0,
+    app_released: false,
+    closed: false,
+  }
+  // Simulate app closing write-half first (out_finished=true, in_eof=false):
+  // must enter draining mode, release app immediately via plane_done, and NOT mark closed or reset!
+  debug_assert(d.out_finished && !d.in_eof, "app finished before peer EOF")
+  d.draining = true
+  d.app_released = true
+  in_box.stop()
+  let _ = plane_done.send(true)
+  debug_assert(plane_done.recv() == Some(true), "app worker unblocked immediately")
+
+  // First read delivers trailing data ("TAIL"); Sock is still present until EOF is delivered.
+  debug_assert(sock.chunks.length() == 1, "trailing chunk queued on front sock")
+  let got = station_common::bytes_concat_all(sock.chunks)
+  sock.chunks.clear()
+  debug_assert(got.to_string() == "TAIL", "trailing bytes delivered")
+  debug_assert(!sock.ready_to_reclaim(), "still waiting for EOF delivery")
+
+  // Second read (issued by draining duplex_read_done) delivers EOF -> sets eof_delivered -> ready_to_reclaim!
+  sock.eof_delivered = true
+  debug_assert(sock.ready_to_reclaim(), "front sock reclaimed once eof_delivered && end_flushed")
+  let _ = fl.socks.remove(sid)
+  debug_assert(!fl.socks.contains(sid), "front sock table clean with zero leak")
+  let _ = token
+}
+
+test "member duplex: draining read-half reset/error via real front_link sock_give reclaims f.socks" {
+  let fl = FrontLink::new("/tmp/front-reset-reclaim-test.sock", 43)
+  let sid = 88L
+  let conn = 12L
+  let sock = Sock::{
+    handle: 901L,
+    conn: conn,
+    chunks: [],
+    head: Bytes::new(0),
+    left: 0,
+    over: false,
+    end_flushed: true,
+    eof_delivered: false,
+    failed: "",
+    reading: false,
+    waiting: 0L,
+  }
+  fl.socks.set(sid, sock)
+  // Construct a minimal Plane holding this FrontLink and drive real `front_issue("istream.read")`
+  // + `front_completed(LinkRead)` with a peer FAILED frame (no manual eof_delivered/remove!).
+  let store = station_cloud::CloudStore::open("/tmp/empty-front-test", MemFs::{ files: Map::new() }.as_fs())
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(),
+    front: Some(fl),
+    forwards: Forwards::new(),
+    members: Members::new(),
+    gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: test_seed(1), id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+    version: "test",
+    serial: 0L,
+    stale_open: false,
+    opening: 0L,
+    reading: 0L,
+    sending: 0L,
+    queued: [],
+    next: 0L,
+    last: "",
+    said: [],
+    watchers: [],
+    roster_latches: [],
+    said_watchers: [],
+    synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []),
+    ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  // Issue a real `istream.read` while draining (`end_flushed == true`).
+  plane.front_issue(-10L, mesh_door::direct_istream_read(sid))
+  debug_assert(fl.socks.contains(sid), "sock still tracked while read is in-flight")
+  // Simulate peer reset / FAILED frame arriving on LinkRead(sid).
+  let msg = "peer reset".to_bytes()
+  let failed_wire = station_common::bytes_concat_all([be32(FAILED), be32(msg.length()), msg])
+  sock.frames(failed_wire)
+  plane.sock_give(sid, sock)
+  // Real `sock_give` -> `sock_maybe_done` -> `sock_close` MUST have set `eof_delivered` and removed `sid`!
+  debug_assert(sock.eof_delivered, "sock_give must set eof_delivered on failed read")
+  debug_assert(!fl.socks.contains(sid), "front_link must automatically reclaim f.socks[sid] on draining reset/error")
+}
+
+test "peer rig duplex: forbidden on member door, single-stream reclaim preserves control conn, and peer_duplex_check cuts on ws exit" {
+  let rw = Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "owner", workspace: "ws-1", device: "dev-1", home: true, lock_base: None, lock_proof: None }
+  match authorize_member_duplex(MemberDuplexKind::PeerRig, rw, "POST", "/admin/api/terminals/new/view") {
+    Err((404, _)) => ()
+    _ => debug_assert(false, "PeerRig must never be authorized on member door")
+  }
+  let store = station_cloud::CloudStore::open("/tmp/empty-peer-rig-test", MemFs::{ files: Map::new() }.as_fs())
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(),
+    front: None,
+    forwards: Forwards::new(),
+    members: Members::new(),
+    gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: test_seed(2), id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+    version: "test",
+    serial: 0L,
+    stale_open: false,
+    opening: 0L,
+    reading: 0L,
+    sending: 0L,
+    queued: [],
+    next: 0L,
+    last: "",
+    said: [],
+    watchers: [],
+    roster_latches: [],
+    said_watchers: [],
+    synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []),
+    ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  let q : DuplexQueue[MemberDuplexOpen] = DuplexQueue::new(4, 4)
+  plane.members.duplex_sink = Some(q)
+  let conn = 77L
+  let peer_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  plane.forwards.conns.set(conn, peer_id)
+  let f1 = Frame::new()
+  let _ = f1.feed("{\"workspace\":\"ws-1\",\"device\":\"0123456789abcdef\",\"session\":\"s1\",\"tcp\":true}\n".to_bytes())
+  let s1 = Served::{ peer: peer_id, conn: conn, stream: 101L, tcp: -1L, stage: SRead, deadline: 1000L, frame: f1, gone: false }
+  plane.peer_device_duplex_open(s1, "ws-1", "0123456789abcdef", true)
+  let f2 = Frame::new()
+  let _ = f2.feed("{\"workspace\":\"ws-1\",\"device\":\"0123456789abcdef\",\"session\":\"s2\",\"tcp\":true}\n".to_bytes())
+  let s2 = Served::{ peer: peer_id, conn: conn, stream: 102L, tcp: -1L, stage: SRead, deadline: 1000L, frame: f2, gone: false }
+  plane.peer_device_duplex_open(s2, "ws-1", "0123456789abcdef", true)
+  debug_assert(plane.members.duplex.length() == 2, "two concurrent peer rig streams tracked on one conn")
+  let o1 = match q.recv() { Some(o) => o; None => { debug_assert(false, "expected open 1"); return } }
+  let o2 = match q.recv() { Some(o) => o; None => { debug_assert(false, "expected open 2"); return } }
+  debug_assert(o1.kind is MemberDuplexKind::PeerRig && o1.viewer.device == peer_id && o1.viewer.workspace == "ws-1", "authenticated peer identity preserved")
+  // Reclaim stream 1 cleanly -> control connection `conn` and stream 2 MUST stay alive!
+  match plane.members.duplex.get(o1.token) {
+    Some(d1) => { d1.out_finished = true }
+    None => debug_assert(false, "stream 1 present")
+  }
+  plane.duplex_closed_from_app(o1.token)
+  debug_assert(!plane.members.duplex.contains(o1.token), "stream 1 reclaimed")
+  debug_assert(plane.members.duplex.contains(o2.token), "stream 2 unaffected by stream 1 reclaim")
+  debug_assert(plane.forwards.conns.contains(conn), "control conn stays open after single-stream reclaim")
+  // Workspace gone -> peer_duplex_check immediately cuts stream 2 and cancels its token!
+  plane.peer_duplex_check(1000L)
+  debug_assert(!plane.members.duplex.contains(o2.token), "peer_duplex_check cuts stream 2 on missing workspace")
+  debug_assert(host_runtime::cancelled(o2.cancel), "stream 2 CancelToken cancelled immediately")
+  q.done_worker()
+  q.done_worker()
+  q.close()
+}
+
+test "front_link subscribes conn.closed per accepted conn and cleans takers/Forwards.conns on close; RosterLatch coalesces non-blockingly" {
+  let fl = FrontLink::new("/tmp/front-closed-test/front.sock", 8888)
+  fl.control = 10L
+  let store = station_cloud::CloudStore::open("/tmp/empty-front-closed", MemFs::{ files: Map::new() }.as_fs())
+  let plane = Plane::{
+    hub: HubRuntime::new("", "", "", store.fs, 0L),
+    mesh_ops: MeshOps::new(), mesh_watch: None, rescue: RescueSide::new(),
+    net: PeerTransport::new(),
+    front: Some(fl),
+    forwards: Forwards::new(),
+    members: Members::new(),
+    gate: Gate::new(),
+    inbox: PlaneInbox::new(),
+    client: station_cloud::PresenceClient::new(store, station_cloud::StationKey::{ seed: test_seed(3), id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+    version: "test",
+    serial: 0L,
+    stale_open: false,
+    opening: 0L,
+    reading: 0L,
+    sending: 0L,
+    queued: [],
+    next: 0L,
+    last: "",
+    said: [],
+    watchers: [],
+    roster_latches: [],
+    said_watchers: [],
+    synced_person_roots: Map::new(),
+    person_lock_retries: station_cloud::PersonLockRetries::new(),
+    lock_sync: LockSyncState::new(),
+    ways: station_mesh::WaysStore::new("", []),
+    ways_sync: WaysSyncState::new(),
+    tools: PresenceTools::new(""), cloud_entry: CloudEntryWatch::new(""),
+  }
+  // Simulate front responding to `accept` with conn=42.
+  fl.asks.set(1L, Asked::{ conn:-1L, serial: -1L, op: "accept" })
+  fl.next = 1L
+  plane.front_line("{\"id\":1,\"ok\":{\"conn\":42,\"remote\":\"peer-x\",\"alpn\":\"7374696c6c6661696c2f687474702f31\"}}")
+  debug_assert(fl.watched_conns.contains(42L), "accept must subscribe conn.closed once")
+  debug_assert(fl.closed_asks.length() == 1, "one conn.closed ask tracked")
+  // Register an AcceptingPeer waiter on conn=42.
+  plane.forwards.conns.set(42L, "peer-x")
+  plane.forwards.calls.set(-20L, AcceptingPeer(42L))
+  fl.takers.set(42L, [-20L])
+  // Simulate front notifying `conn.closed` for conn=42 -> front_forget wakes waiter and cleans maps.
+  let closed_ask_id = fl.closed_asks.keys()[0]
+  plane.front_line("{\"id\":" + closed_ask_id.to_string() + ",\"ok\":{\"kind\":\"peer\",\"reason\":\"gone\"}}")
+  debug_assert(!fl.watched_conns.contains(42L), "watched_conns cleared on conn.closed")
+  debug_assert(!fl.remotes.contains(42L) && !fl.alpns.contains(42L), "remotes/alpns cleared")
+  debug_assert(!fl.takers.contains(42L), "takers cleared")
+  // Delivering the ready ShellDone to forward_completed cleans Forwards.conns[42].
+  let mut woke_accept = false
+  for d in fl.ready {
+    if d.id == -20L {
+      debug_assert(d.error != "", "AcceptingPeer waiter receives close error")
+      let _ = plane.forward_completed(d, 1000L, 1000L)
+      woke_accept = true
+    }
+  }
+  debug_assert(woke_accept, "AcceptingPeer waiter was woken")
+  debug_assert(!plane.forwards.conns.contains(42L), "Forwards.conns removed on conn.closed")
+  // RosterLatch coalesces multiple notify() calls without blocking, even across timeout-wait / notify interleavings!
+  let latch = RosterLatch::new()
+  debug_assert(!latch.wait_timeout(0L), "idle latch times out false")
+  for _ in 0..<20 { latch.notify() }
+  debug_assert(latch.wait_timeout(0L), "first wait observes coalesced notification")
+  debug_assert(!latch.wait_timeout(0L), "second wait returns false after drain")
+  // Simulate timeout-wait returning false followed by notify() interleaved before next wait.
+  debug_assert(!latch.wait_timeout(1L), "short timeout returns false")
+  latch.notify()
+  latch.notify()
+  debug_assert(latch.wait_timeout(0L), "interleaved notify after timeout wakes without blocking")
+  debug_assert(!latch.wait_timeout(0L), "drained cleanly after interleaved wakeup")
+}

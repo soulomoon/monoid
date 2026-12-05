@@ -3,9 +3,21 @@
 // 1:1 with `station/src/cloud/presence.ts` (zero dependency on `station_http` server).
 
 import "base_codec"
+import "station_common"
 import "form"
 import "nodepath"
 import "station_rules_bridge"
+
+/// Convert `http://` -> `ws://` and `https://` -> `wss://`.
+pub fn http_to_ws_origin(origin : String) -> String {
+  if origin.starts_with("https://") {
+    "wss://" + origin.slice(8, origin.length())
+  } else if origin.starts_with("http://") {
+    "ws://" + origin.slice(7, origin.length())
+  } else {
+    origin
+  }
+}
 
 pub let PING_MS : Int64 = 30000.to_int64()
 pub let CLOSE_REMOVED : Int = 4004
@@ -50,17 +62,6 @@ pub fn ReplacedTracker::ended(self : ReplacedTracker, code : Option[Int], held :
   None
 }
 
-/// Record that the current socket answered its first heartbeat ping.
-/// Returns `Some(false)` if a previous conflict just cleared.
-pub fn ReplacedTracker::steady(self : ReplacedTracker) -> Option[Bool] {
-  self.in_a_row = 0
-  if !self.conflict {
-    return None
-  }
-  self.conflict = false
-  Some(false)
-}
-
 // ── Reconnect backoff state machine ──
 
 pub struct BackoffState {
@@ -70,10 +71,6 @@ pub struct BackoffState {
 
 pub fn BackoffState::new() -> BackoffState {
   BackoffState::{ next_ms: BACKOFF_MIN_MS, connected_at_ms: 0.to_int64() }
-}
-
-pub fn BackoffState::reset(self : BackoffState) -> Unit {
-  self.next_ms = BACKOFF_MIN_MS
 }
 
 pub fn BackoffState::on_connect_start(self : BackoffState, now_ms : Int64) -> Unit {
@@ -191,10 +188,7 @@ pub fn plane_on_chain(store : CloudStore, ws : Option[String], seq : Int64) -> B
 
 fn plane_parted(store : CloudStore, ws : Option[String], out : Array[base_codec::Json]) -> Unit {
   let key = opt_ws_key(ws)
-  let hash = match store.plane_lock_hashes.get(key) {
-    Some(h) => h
-    None => ""
-  }
+  let hash = store.plane_lock_hashes.get(key).unwrap_or("")
   let chain = store.lock_after(-1.to_int64(), ws=ws)
   let head_h = if chain.length() == 0 { "" } else { hash_of_entry(chain[chain.length() - 1]) }
   let both = hash + ">" + head_h
@@ -573,66 +567,98 @@ fn parse_revocations_all_valid(j : Option[base_codec::Json]) -> Option[Array[Rev
   }
 }
 
-/// Replay the last `state` frame if `cloud.json` now has local `RigSelf` for any workspace
-/// that was skipped because the plane listed it as rig-mode before `RigSelf` was written.
-pub fn replay_skipped_rig_frame(store : CloudStore, now_secs : Int64) -> Option[ApplyFrameResult] {
-  if store.skipped_rig_ws.length() == 0 {
-    return None
-  }
-  let frame = match store.skipped_rig_frame {
-    Some(f) => f
-    None => return None
-  }
-  let mut ready = false
-  let mut i = 0
-  while i < store.skipped_rig_ws.length() {
-    match store.rig_in(store.skipped_rig_ws[i]) {
-      Some(_) => {
-        ready = true
-        break
-      }
-      None => ()
-    }
-    i = i + 1
-  }
-  if !ready {
-    return None
-  }
-  store.skipped_rig_ws = []
-  store.skipped_rig_frame = None
-  Some(apply_frame(store, frame, now_secs))
-}
-
 // ── Frame application (`apply_frame`, 1:1 with `presence.ts`) ──
 
 pub struct ApplyFrameResult {
   pub outbound : Array[base_codec::Json]
   pub cloud_said : Option[CloudSaid]
   pub tool_call : Option[(String, base_codec::Json)]
+  pub control_frame : Option[(String, base_codec::Json)]
+  pub person_changed : Array[(String, String, Int)]
+  pub moved_ws_changed : Array[String]
+  pub person_persist_failed : Bool
+  pub person_wakeup_sub : Option[String]
+  pub person_reply_root : Option[(String, String)]
+  pub person_retry : Option[(String, String)]
+  /// The station's relay token and when it expires (seconds), as the cloud gives it (`{ type: "relay_token", token,
+  /// expires_at }`, cloud/src/station.ts; Node `station/src/mesh/relay-token.ts`).
+  pub relay_token : Option[(String, Int64)]
 }
 
-pub fn apply_frame(
-  store : CloudStore,
-  body : base_codec::Json,
-  now_secs : Int64,
-) -> ApplyFrameResult {
+fn plain_frame_res(out : Array[base_codec::Json]) -> ApplyFrameResult {
+  ApplyFrameResult::{
+    outbound: out,
+    cloud_said: None,
+    tool_call: None,
+    control_frame: None,
+    person_changed: [],
+    moved_ws_changed: [],
+    person_persist_failed: false,
+    person_wakeup_sub: None,
+    person_reply_root: None,
+    person_retry: None,
+    relay_token: None,
+  }
+}
+
+/// `{ token, expires_at }` as the cloud says it (expires_at in seconds), or none (Node `relay-token.ts` `tokenOf`).
+pub fn relay_token_of(body : base_codec::Json) -> Option[(String, Int64)] {
+  let token = match base_codec::json_get(body, "token") {
+    Some(base_codec::Json::Str(t)) => t
+    _ => return None
+  }
+  if token.length() == 0 || token.length() > 8192 {
+    return None
+  }
+  match base_codec::json_get(body, "expires_at") {
+    Some(base_codec::Json::Num(n, _)) => Some((token, n.to_int64()))
+    _ => None
+  }
+}
+
+/// The token `<data>/mesh/relay-token.json` keeps (`text`), unless it expired by `now_wall_ms` or none is readable
+/// ("").
+pub fn relay_token_kept(text : String, now_wall_ms : Int64) -> String {
+  match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match relay_token_of(j) {
+      Some((token, expires_at)) => if expires_at * 1000L > now_wall_ms { token } else { "" }
+      None => ""
+    }
+    base_codec::JsonParseResult::Err(_) => ""
+  }
+}
+
+/// `{"token":...,"expires_at":...}` as Node writes `<data>/mesh/relay-token.json`.
+pub fn relay_token_file_text(token : String, expires_at : Int64) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([("token", base_codec::json_str(token)), ("expires_at", base_codec::json_int64(expires_at))]),
+  )
+}
+
+/// Whether the endpoint bound with (or last given) `bound` is owed the token held now (`now`).
+pub fn relay_token_owed(bound : String, now : String) -> Bool {
+  now.length() > 0 && now != bound
+}
+
+pub fn apply_frame(store : CloudStore, body : base_codec::Json, now_secs : Int64) -> ApplyFrameResult {
   let out : Array[base_codec::Json] = []
   match parse_cloud_said(body) {
-    Some(said) => return ApplyFrameResult::{ outbound: out, cloud_said: Some(said), tool_call: None }
+    Some(said) => return ApplyFrameResult::{ ..plain_frame_res(out), cloud_said: Some(said) }
     None => ()
   }
   let typ = match base_codec::json_get(body, "type") {
     Some(base_codec::Json::Str(t)) => t
-    _ => return ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: None }
+    _ => return plain_frame_res(out)
+  }
+  if is_control_frame_type(typ) {
+    return ApplyFrameResult::{ ..plain_frame_res(out), control_frame: apply_control_frame(store, typ, body, now_secs, out) }
   }
   if typ == "tool" {
     match base_codec::json_get(body, "id") {
       Some(base_codec::Json::Str(id)) => {
         let now_f = now_secs.to_double()
-        let allowed = spec_of(store.provider()).tools && match store.locked(now_f, ws=None) {
-          None => true
-          Some(_) => false
-        }
+        let allowed = spec_of(store.provider()).tools && match store.locked(now_f, ws=None) { None => true, Some(_) => false }
         if !allowed {
           out.push(base_codec::json_obj([
             ("type", base_codec::json_str("tool_result")),
@@ -645,24 +671,18 @@ pub fn apply_frame(
               ])),
             ])),
           ]))
-          return ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: None }
+          return plain_frame_res(out)
         }
-        let req = match base_codec::json_get(body, "request") {
-          Some(r) => r
-          None => base_codec::json_null()
-        }
-        return ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: Some((id, req)) }
+        let req = match base_codec::json_get(body, "request") { Some(r) => r, None => base_codec::json_null() }
+        return ApplyFrameResult::{ ..plain_frame_res(out), tool_call: Some((id, req)) }
       }
-      _ => return ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: None }
+      _ => return plain_frame_res(out)
     }
   }
   if typ == "state" {
     let now_f = now_secs.to_double()
     let incoming_joined = parse_joined(base_codec::json_get(body, "workspaces"))
-    let body_ws = match base_codec::json_get(body, "workspace") {
-      Some(base_codec::Json::Str(w)) => Some(w)
-      _ => None
-    }
+    let body_ws = station_common::json_str_field(body, "workspace")
     let was_ws = match store.state {
       Some(s) => s.workspace
       None => ""
@@ -685,10 +705,7 @@ pub fn apply_frame(
             i = i + 1
           }
           if old_still_in {
-            took = match store.succeed(new_ws, demote_old_home=true) {
-              Ok(b) => b
-              Err(_) => false
-            }
+            took = store.succeed(new_ws, demote_old_home=true).unwrap_or(false)
           } else {
             let mut was_joined = false
             match store.state {
@@ -715,10 +732,7 @@ pub fn apply_frame(
               Some(_) => false
             }
             if kept_there || was_joined {
-              took = match store.succeed(new_ws, demote_old_home=false) {
-                Ok(b) => b
-                Err(_) => false
-              }
+              took = store.succeed(new_ws, demote_old_home=false).unwrap_or(false)
             }
           }
         }
@@ -741,12 +755,10 @@ pub fn apply_frame(
       Some(base_codec::Json::Arr(_)) => Some(json_str_array(base_codec::json_get(body, "gateway_keys")))
       _ => None
     }
-    store.set_plane_lists(body_peers, body_gws)
-    store.peers_current = has_peers
-    store.reached = has_peers
-    store.rosters_said = store.rosters_said + 1
     let cleared_rig_ws : Array[String] = []
     let skipped_rig_ws : Array[String] = []
+    let mut committed_home_roster = false
+    let mut wrong_home = false
     match store.state {
       Some(st) => {
         // Save existing local RigSelf per workspace
@@ -765,7 +777,7 @@ pub fn apply_frame(
           }
           wi = wi + 1
         }
-        let wrong_home = locked && match body_ws {
+        wrong_home = locked && match body_ws {
           Some(w) => w != st.workspace && !took
           None => false
         }
@@ -775,13 +787,15 @@ pub fn apply_frame(
             None => ()
           }
         }
-        match base_codec::json_get(body, "workspace_name") {
-          Some(base_codec::Json::Str(v)) => st.workspace_name = v
-          _ => ()
-        }
-        match base_codec::json_get(body, "name") {
-          Some(base_codec::Json::Str(v)) => st.name = v
-          _ => ()
+        if !wrong_home {
+          match base_codec::json_get(body, "workspace_name") {
+            Some(base_codec::Json::Str(v)) => st.workspace_name = v
+            _ => ()
+          }
+          match base_codec::json_get(body, "name") {
+            Some(base_codec::Json::Str(v)) => st.name = v
+            _ => ()
+          }
         }
         if !locked {
           match base_codec::json_get(body, "origin") {
@@ -806,14 +820,37 @@ pub fn apply_frame(
           Some(base_codec::Json::Arr(_)) => st.stillfail_relays = Some(json_str_array(base_codec::json_get(body, "stillfail_relays")))
           _ => st.stillfail_relays = None
         }
-        st.ways = parse_ways_said(base_codec::json_get(body, "ways"))
+        match base_codec::json_get(body, "relay_entries") {
+          Some(base_codec::Json::Arr(_)) => st.relay_entries = json_str_array(base_codec::json_get(body, "relay_entries"))
+          _ => st.relay_entries = []
+        }
+        let next_targets : Map[String, String] = Map::new()
+        match base_codec::json_get(body, "relay_entry_targets") {
+          Some(base_codec::Json::Obj(tfs)) => {
+            for ti in 0..<tfs.length() {
+              let (tk, tv) = tfs[ti]
+              match tv {
+                base_codec::Json::Str(ts) => next_targets.set(tk, ts)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        st.relay_entry_targets = next_targets
+        if !wrong_home {
+          st.ways = parse_ways_said(base_codec::json_get(body, "ways"))
+        }
+        st.hub = cloud_hub_field(base_codec::json_get(body, "hub"))
         match base_codec::json_get(body, "grant_keys") {
           Some(base_codec::Json::Obj(fs)) => st.grant_keys = base_codec::json_obj(fs)
           _ => ()
         }
-        match parse_revocations_all_valid(base_codec::json_get(body, "revocations")) {
-          Some(revs) => st.revocations = revs
-          None => ()
+        if !wrong_home {
+          match parse_revocations_all_valid(base_codec::json_get(body, "revocations")) {
+            Some(revs) => st.revocations = revs
+            None => ()
+          }
         }
         // Prune expired rig_pending / rig_due / full_pending
         let rp_keys = st.rig_pending.keys()
@@ -856,7 +893,7 @@ pub fn apply_frame(
             while lwi < wss.length() {
               match base_codec::json_get(wss[lwi], "workspace") {
                 Some(base_codec::Json::Str(jws)) => {
-                  if jws != "" {
+                  if jws != "" && (!wrong_home || jws != st.workspace) {
                     listed_by_ws.set(jws, listed_rig_of(base_codec::json_get(wss[lwi], "rig")))
                     raw_rigs_by_ws.set(jws, parse_rigs(base_codec::json_get(wss[lwi], "rigs")))
                   }
@@ -962,14 +999,16 @@ pub fn apply_frame(
           pi = pi + 1
         }
         st.joined = next_joined
-        let (f_peers, f_gws) = store.filtered(st, now_f)
-        st.peers = if has_peers { f_peers } else { [] }
-        match body_gws {
-          Some(_) => st.gateway_keys = f_gws
-          None => ()
-        }
+        store.commit_home_roster(
+          body_ws,
+          if has_peers { Some(body_peers) } else { None },
+          body_gws,
+          now_f,
+          wrong_home=wrong_home,
+        )
+        committed_home_roster = true
         // Mode transitions per workspace BEFORE assigning `rigs` (1:1 with `checkMode` in `presence.ts`)
-        if st.workspace != "" && listed_by_ws.contains(st.workspace) {
+        if !wrong_home && st.workspace != "" && listed_by_ws.contains(st.workspace) {
           let listed_rig = match listed_by_ws.get(st.workspace) {
             Some(v) => v
             None => None
@@ -978,7 +1017,7 @@ pub fn apply_frame(
             None => {
               match (st.rig_pending.get(st.workspace), listed_rig) {
                 (Some(pend), Some(owner)) => {
-                  if owner == pend.rig.owner && !str_array_contains(st.rig_due, st.workspace) {
+                  if owner == pend.rig.owner && !station_common::str_array_contains(st.rig_due, st.workspace) {
                     st.rig_due.push(st.workspace)
                   }
                 }
@@ -1011,7 +1050,7 @@ pub fn apply_frame(
               None => {
                 match (st.rig_pending.get(j.workspace), listed_rig) {
                   (Some(pend), Some(owner)) => {
-                    if owner == pend.rig.owner && !str_array_contains(st.rig_due, j.workspace) {
+                    if owner == pend.rig.owner && !station_common::str_array_contains(st.rig_due, j.workspace) {
                       st.rig_due.push(j.workspace)
                     }
                   }
@@ -1047,13 +1086,15 @@ pub fn apply_frame(
           cji = cji + 1
         }
         // Assign `rigs` per workspace AFTER mode transitions so `rig -> full` keeps this frame's `rigs`
-        let home_rigs = match raw_rigs_by_ws.get(st.workspace) {
-          Some(rs) => rs
-          None => parse_rigs(base_codec::json_get(body, "rigs"))
-        }
-        st.rigs = match st.rig {
-          None => home_rigs
-          Some(_) => []
+        if !wrong_home {
+          let home_rigs = match raw_rigs_by_ws.get(st.workspace) {
+            Some(rs) => rs
+            None => parse_rigs(base_codec::json_get(body, "rigs"))
+          }
+          st.rigs = match st.rig {
+            None => home_rigs
+            Some(_) => []
+          }
         }
         let mut rji = 0
         while rji < st.joined.length() {
@@ -1085,6 +1126,14 @@ pub fn apply_frame(
       }
       None => ()
     }
+    if !committed_home_roster {
+      store.commit_home_roster(
+        body_ws,
+        if has_peers { Some(body_peers) } else { None },
+        body_gws,
+        now_f,
+      )
+    }
     if skipped_rig_ws.length() > 0 {
       store.skipped_rig_ws = skipped_rig_ws
       store.skipped_rig_frame = Some(body)
@@ -1092,10 +1141,9 @@ pub fn apply_frame(
       store.skipped_rig_ws = []
       store.skipped_rig_frame = None
     }
-    if cleared_rig_ws.length() > 0 && store.rig_memberships(now_f).length() == 0 {
-      let _ = (store.fs.remove_file)(rig_grants_path(store.data, sep=store.sep))
+    if !wrong_home {
+      sync_lock(store, base_codec::json_get(body, "lock"), None, now_f, out)
     }
-    sync_lock(store, base_codec::json_get(body, "lock"), None, now_f, out)
     match base_codec::json_get(body, "workspaces") {
       Some(base_codec::Json::Arr(wss)) => {
         let mut wi = 0
@@ -1132,10 +1180,7 @@ pub fn apply_frame(
       Some(rev) => {
         match store.state {
           Some(st) => {
-            let named_ws = match base_codec::json_get(body, "workspace") {
-              Some(base_codec::Json::Str(w)) => Some(w)
-              _ => None
-            }
+            let named_ws = station_common::json_str_field(body, "workspace")
             let elsewhere = match named_ws {
               Some(w) => w != st.workspace
               None => false
@@ -1212,50 +1257,25 @@ pub fn apply_frame(
       }
       _ => ()
     }
-  }
-  ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: None }
-}
-
-/// Apply a raw text frame, parsing `type == "lock"` directly via lossless WTF-8 `form::parse_json`
-/// so lone surrogates (e.g. `\ud800`) inside lock entries never collapse to U+FFFD and corrupt hashes.
-pub fn apply_text_frame(
-  store : CloudStore,
-  text : String,
-  now_secs : Int64,
-) -> ApplyFrameResult {
-  match form::parse_json(text) {
-    Ok(f_body) => {
-      match form::json_field(Some(f_body), "type") {
-        Some(form::Json::Str(t)) => {
-          if t == "lock" {
-            let out : Array[base_codec::Json] = []
-            match form::json_field(Some(f_body), "entries") {
-              Some(form::Json::Arr(entries)) => {
-                let ws : Option[String] = match form::json_field(Some(f_body), "workspace") {
-                  Some(form::Json::Str(w)) => {
-                    match store.state {
-                      Some(st) => if w != st.workspace { Some(w) } else { None }
-                      None => Some(w)
-                    }
-                  }
-                  _ => None
-                }
-                take_from_plane_form(store, entries, ws, now_secs.to_double(), out)
-              }
-              _ => ()
-            }
-            return ApplyFrameResult::{ outbound: out, cloud_said: None, tool_call: None }
-          }
-        }
-        _ => ()
-      }
+  } else if typ == "person_lock" && provider_eq(store.provider(), Provider::Stillfail) {
+    let o = handle_person_lock_frame(store, station_rules_bridge::base_to_form(body), now_secs.to_double(), out)
+    return ApplyFrameResult::{
+      ..plain_frame_res(out),
+      person_changed: o.changed,
+      moved_ws_changed: o.moved_ws,
+      person_persist_failed: o.persist_failed,
+      person_wakeup_sub: o.wakeup_sub,
+      person_reply_root: o.reply_root,
     }
-    Err(_) => ()
+  } else if typ == "person_lock_retry" && provider_eq(store.provider(), Provider::Stillfail) {
+    return ApplyFrameResult::{
+      ..plain_frame_res(out),
+      person_retry: parse_person_lock_retry_form(store, station_rules_bridge::base_to_form(body)),
+    }
+  } else if typ == "relay_token" {
+    return ApplyFrameResult::{ ..plain_frame_res(out), relay_token: relay_token_of(body) }
   }
-  match base_codec::json_parse(text) {
-    base_codec::JsonParseResult::Ok(body) => apply_frame(store, body, now_secs)
-    base_codec::JsonParseResult::Err(_) => ApplyFrameResult::{ outbound: [], cloud_said: None, tool_call: None }
-  }
+  plain_frame_res(out)
 }
 
 // ── PresenceClient state machine ──
@@ -1313,10 +1333,7 @@ pub fn PresenceClient::prepare_connect(
   }
   let prov = self.store.provider()
   let spec = spec_of(prov)
-  let headers = match connect_ws_headers(spec, st.origin, st.station, version, now_secs, self.key) {
-    Ok(h) => h
-    Err(e) => return Err(e)
-  }
+  let headers = connect_ws_headers(spec, st.origin, st.station, version, now_secs, self.key)?
   let url = http_to_ws_origin(st.origin) + spec.connect_path
   self.phase = PresencePhase::Connecting
   self.backoff.on_connect_start(now_ms)
@@ -1381,7 +1398,7 @@ pub fn PresenceClient::on_text_frame(
         _ => ()
       }
     }
-    return ApplyFrameResult::{ outbound: [], cloud_said: None, tool_call: None }
+    return plain_frame_res([])
   }
   apply_text_frame(self.store, text, now_secs)
 }
@@ -1391,6 +1408,21 @@ pub fn PresenceClient::lapse(self : PresenceClient, rosters_before : Int) -> Uni
   if self.store.rosters_said == rosters_before {
     self.store.reached = false
   }
+}
+
+/// Immediately transition to `PresencePhase::Removed` (e.g. after `cloud.json` hot-reload
+/// observes `removedAt`), clearing `reached` and `peers_current` and refreshing `last_presence_json`.
+pub fn PresenceClient::mark_removed(self : PresenceClient, now_secs : Int64) -> Unit {
+  self.ws_handle = None
+  self.store.reached = false
+  self.store.peers_current = false
+  self.phase = PresencePhase::Removed
+  self.last_presence_json = format_presence_json(
+    false,
+    now_secs,
+    Some("removed from its workspace; enroll it again to bring it back"),
+    conflict=false,
+  )
 }
 
 /// Handle an unexpected HTTP status during WebSocket upgrade (e.g. 404 = station removed).
@@ -1459,4 +1491,13 @@ pub fn PresenceClient::on_close(
   let delay = self.backoff.on_disconnect(now_ms, self.replaced.conflict)
   self.phase = PresencePhase::BackingOff(delay)
   self.phase
+}
+
+pub fn ReplacedTracker::steady(self : ReplacedTracker) -> Option[Bool] {
+  self.in_a_row = 0
+  if !self.conflict {
+    return None
+  }
+  self.conflict = false
+  Some(false)
 }

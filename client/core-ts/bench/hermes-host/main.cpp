@@ -26,7 +26,7 @@
 #include <hermes/hermes.h>
 #include <jsi/instrumentation.h>
 #include <jsi/jsi.h>
-#include "../../../../apps/mbui/engine/ready_queue.h"
+#include "../../../hermes-host/engine/ready_queue.h"
 
 namespace jsi = facebook::jsi;
 

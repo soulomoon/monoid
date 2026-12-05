@@ -1,0 +1,680 @@
+// Background job persistence, restart adoption/relaunch, follow/stop ticks, and upkeep.
+
+import "base_codec"
+
+import "nodepath"
+
+import "station_common"
+
+import "station_sys"
+
+fn job_state_persist_json(j : JobRecord) -> String {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(j.id)),
+    ("session", base_codec::json_str(j.session)),
+    ("name", base_codec::json_str(j.name)),
+    ("command", base_codec::json_str(j.command)),
+    ("cwd", base_codec::json_str(j.cwd)),
+    (
+      "port",
+      match j.port {
+        Some(p) => base_codec::json_int(p)
+        None => base_codec::json_null()
+      },
+    ),
+    ("token", base_codec::json_str(j.token)),
+    ("state", base_codec::json_str(job_state_to_str(j.state))),
+    (
+      "pgid",
+      match j.pgid {
+        Some(p) => base_codec::json_int(p)
+        None => base_codec::json_null()
+      },
+    ),
+    (
+      "exitCode",
+      match j.exit_code {
+        Some(c) => base_codec::json_int(c)
+        None => base_codec::json_null()
+      },
+    ),
+    ("startedAt", base_codec::json_int64(j.started_at)),
+    ("startTimeMs", opt_i64_json(j.start_time_ms)),
+    ("endedAt", opt_i64_json(j.ended_at)),
+    ("restarts", base_codec::json_int(j.restarts)),
+    ("log", base_codec::json_str(j.log_path)),
+    ("watch", base_codec::json_bool(j.watch)),
+    ("queued", base_codec::json_bool(j.queued)),
+    ("screen", base_codec::json_bool(j.screen)),
+    ("small", base_codec::json_bool(j.small)),
+    ("ranAt", opt_i64_json(j.ran_at)),
+  ]
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn parse_persisted_job(text : String) -> Option[JobRecord] {
+  let j = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(v) => v
+    _ => return None
+  }
+  let id = station_common::json_str_field(j, "id").unwrap_or("")
+  if id.length() == 0 {
+    return None
+  }
+  let port = match station_common::json_int64_field(j, "port") {
+    Some(p) => Some(p.to_int())
+    None => None
+  }
+  let pgid = match station_common::json_int64_field(j, "pgid") {
+    Some(p) => Some(p.to_int())
+    None => None
+  }
+  let exit_code = match station_common::json_int64_field(j, "exitCode") {
+    Some(c) => Some(c.to_int())
+    None => None
+  }
+  let started_at = station_common::json_int64_field(j, "startedAt").unwrap_or(0.to_int64())
+  let restarts = match station_common::json_int64_field(j, "restarts") {
+    Some(r) => r.to_int()
+    None => 0
+  }
+  Some(JobRecord::{
+    id: id,
+    session: station_common::json_str_field(j, "session").unwrap_or(""),
+    name: station_common::json_str_field(j, "name").unwrap_or(""),
+    command: station_common::json_str_field(j, "command").unwrap_or(""),
+    cwd: station_common::json_str_field(j, "cwd").unwrap_or(""),
+    port: port,
+    token: station_common::json_str_field(j, "token").unwrap_or(""),
+    state: job_state_from_str(station_common::json_str_field(j, "state").unwrap_or("")),
+    pgid: pgid,
+    start_time_ms: station_common::json_int64_field(j, "startTimeMs"),
+    exit_code: exit_code,
+    started_at: started_at,
+    ended_at: station_common::json_int64_field(j, "endedAt"),
+    restarts: restarts,
+    log_path: station_common::json_str_field(j, "log").unwrap_or(""),
+    watch: station_common::json_bool_field(j, "watch").unwrap_or(false),
+    queued: station_common::json_bool_field(j, "queued").unwrap_or(false),
+    screen: station_common::json_bool_field(j, "screen").unwrap_or(false),
+    small: station_common::json_bool_field(j, "small").unwrap_or(false),
+    ran_at: station_common::json_int64_field(j, "ranAt"),
+    notices: [],
+    next_restart_at: None,
+    stop_deadline_at: None,
+  })
+}
+
+pub fn JobManager::detach_all_for_handover(self : JobManager) -> Unit {
+  let keys = self.active_by_job.keys()
+  for i in 0..<keys.length() {
+    let k = keys[i]
+    match self.active_by_job.get(k) {
+      Some(active) => {
+        let _ = (self.backend.close_handle)(active.child)
+        self.event_to_job.remove(active.event_id)
+      }
+      None => ()
+    }
+    self.active_by_job.remove(k)
+  }
+}
+
+/// Station restart/handover adoption (`jobs.ts` `relaunch`):
+/// loads persisted job records from `<data>/jobs/state/*.json`, checks `.exit` files and
+/// `still_ours(job, pgid)` (start-time check within 5s, preventing PID-reuse hijacking),
+/// adopts still-running jobs into `followed_jobs`, finalizes jobs that ended while the station
+/// was down, marks lost `remote_*` jobs as `Failed` (never re-spawning remote tasks), and
+/// relaunches non-remote jobs whose process died without an exit file (e.g. machine reboot).
+pub fn JobManager::relaunch(
+  self : JobManager,
+  now_ms : Int64,
+  lookup_job : Option[(String) -> Result[Option[(String, Option[Int], Option[Int64])], String]] = None,
+) -> JobRelaunchReport {
+  let adopted : Array[String] = []
+  let finished : Array[String] = []
+  let relaunched : Array[String] = []
+  let state_dir = nodepath::join(self.fs.sep, [self.jobs_dir, "state"])
+  let files = match (self.fs.read_dir)(state_dir) {
+    Some(fs_list) => fs_list
+    None => return JobRelaunchReport::{ adopted: adopted, finished: finished, relaunched: relaunched }
+  }
+  for i in 0..<files.length() {
+    let fname = files[i]
+    if !station_common::str_has_suffix(fname, ".json") {
+      continue
+    }
+    let full = nodepath::join(self.fs.sep, [state_dir, fname])
+    let text = match (self.fs.read_file)(full) {
+      Some(t) => t
+      None => continue
+    }
+    let job = match parse_persisted_job(text) {
+      Some(j) => j
+      None => continue
+    }
+    if !self.jobs.contains(job.id) {
+      self.jobs.set(job.id, job)
+      self.job_ids.push(job.id)
+      if job.token.length() > 0 {
+        self.token_to_job.set(job.token, job.id)
+      }
+    }
+    if !job_state_is_up(job.state) {
+      continue
+    }
+    let was_stopping = job.state is JobState::Stopping
+    let ours = match job.pgid {
+      Some(pgid) => self.still_ours(job, pgid)
+      None => false
+    }
+    // When the process is no longer ours, check authoritative SQLite terminal state BEFORE
+    // exit files or `remote_` Failed fallback so we never overwrite a persisted `exited`/`stopped`
+    // row in SQLite with `failed` or leave stale `Failed` in memory.
+    if !ours {
+      let mut adopted_from_db = false
+      match lookup_job {
+        Some(f) => match f(job.id) {
+          Ok(Some((jst, jec, jended))) => {
+            if jst == "exited" || jst == "stopped" || jst == "failed" {
+              job.pgid = None
+              job.state = if jst == "exited" {
+                JobState::Exited
+              } else if jst == "stopped" {
+                JobState::Stopped
+              } else {
+                JobState::Failed
+              }
+              job.exit_code = jec
+              job.ended_at = match jended {
+                Some(e) => Some(e)
+                None => Some(now_ms)
+              }
+              job.next_restart_at = None
+              job.stop_deadline_at = None
+              self.persist_job(job)
+              finished.push(job.id)
+              adopted_from_db = true
+            }
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      if adopted_from_db {
+        continue
+      }
+    }
+    if job.queued && job.state is JobState::Running && job.pgid.is_none() { continue }
+    match self.read_exit_file(job.id) {
+      Some(code) => {
+        if !ours {
+          job.pgid = None
+        }
+        self.finalize_job_exit(job, Some(code), was_stopping, now_ms)
+        finished.push(job.id)
+        continue
+      }
+      None => ()
+    }
+    if ours {
+      match job.pgid {
+        Some(pgid) => {
+          self.followed_jobs.set(job.id, pgid)
+          adopted.push(job.id)
+        }
+        None => ()
+      }
+    } else if was_stopping {
+      // Clear pgid so finalize_job_exit never signals a reused PID!
+      job.pgid = None
+      self.finalize_job_exit(job, None, true, now_ms)
+      finished.push(job.id)
+    } else if station_common::str_has_prefix(job.id, "remote_") || station_common::str_has_prefix(job.session, "remote:") {
+      // Remote tasks are never re-spawned after loss (`jobs*.mbt:787-791`).
+      job.pgid = None
+      job.exit_code = None
+      job.state = JobState::Failed
+      job.ended_at = Some(now_ms)
+      job.next_restart_at = None
+      job.stop_deadline_at = None
+      self.persist_job(job)
+      (self.on_remote_changed)(job)
+      finished.push(job.id)
+    } else {
+      // Non-remote process gone without exit file (machine restarted): relaunch in persistent mode.
+      job.pgid = None
+      job.restarts = job.restarts + 1
+      match self.spawn_job_record(job, now_ms, false) {
+        Ok(_) => {
+          relaunched.push(job.id)
+          self.tell_job(job, job_named(job) + " was started again after restart.")
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  JobRelaunchReport::{
+    adopted: adopted,
+    finished: finished,
+    relaunched: relaunched,
+  }
+}
+
+/// Loads a persisted `JobRecord` into the in-memory catalog without adopting its process
+/// lifecycle (no `followed_jobs`, no `.exit` reconciliation, no `finalize_job_exit`, no
+/// signals, and no restart or stop timers). Used in whole mode where `#jobs` is the sole
+/// job lifecycle owner and reads/updates job records through the host bridge.
+pub fn JobManager::load_from_store(
+  self : JobManager,
+  rec : JobRecord,
+) -> Bool {
+  if self.jobs.contains(rec.id) {
+    return false
+  }
+  self.jobs.set(rec.id, rec)
+  self.job_ids.push(rec.id)
+  if rec.token.length() > 0 {
+    self.token_to_job.set(rec.token, rec.id)
+  }
+  true
+}
+
+/// Adopts a `JobRecord` hydrated from `stillfail.db` (e.g. a live job started by Node `RigLive`
+/// prior to handover that does not have a Pion `<data>/jobs/state/<id>.json` file).
+/// Follows live process groups via `followed_jobs` or reconciles `.exit` files / dead processes.
+pub fn JobManager::adopt_from_store(
+  self : JobManager,
+  rec : JobRecord,
+  now_ms : Int64,
+) -> Bool {
+  if self.jobs.contains(rec.id) {
+    return false
+  }
+  self.jobs.set(rec.id, rec)
+  self.job_ids.push(rec.id)
+  if rec.token.length() > 0 {
+    self.token_to_job.set(rec.token, rec.id)
+  }
+  let is_remote = station_common::str_has_prefix(rec.session, "remote:") || station_common::str_has_prefix(rec.id, "remote_")
+  // A task still in the admission queue has no process to adopt.
+  if is_remote && rec.queued && rec.state is JobState::Running && rec.pgid.is_none() { return true }
+  // Node's `JOBS_UP` contract stores a web service waiting for restart backoff as
+  // `state = 'exited' AND port IS NOT NULL`. Adopt it as `Queued` and schedule restart.
+  match rec.state {
+    JobState::Exited => {
+      if rec.port is Some(_) && !is_remote {
+        rec.state = JobState::Queued
+        rec.pgid = None
+        rec.restarts = rec.restarts + 1
+        rec.next_restart_at = Some(now_ms)
+        return true
+      }
+      return true
+    }
+    _ => ()
+  }
+  if job_state_is_up(rec.state) {
+    let was_stopping = rec.state is JobState::Stopping
+    if was_stopping {
+      match rec.pgid {
+        Some(pg) => {
+          if pg > 0 && self.still_ours(rec, pg) {
+            self.followed_jobs.set(rec.id, pg)
+            // Re-arm stop grace timer on handover so an adopted stopping job always finishes stopping.
+            let _ = (self.backend.kill_pid)(pg, station_sys::SIG_TERM, true)
+            rec.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
+            return true
+          }
+        }
+        None => ()
+      }
+      rec.state = JobState::Stopped
+      rec.exit_code = self.read_exit_file(rec.id)
+      rec.ended_at = Some(now_ms)
+      rec.pgid = None
+      rec.stop_deadline_at = None
+      self.persist_job(rec)
+      if station_common::str_has_prefix(rec.session, "remote:") {
+        (self.on_remote_changed)(rec)
+      }
+      return true
+    }
+    // `Queued` service in restart backoff: check BEFORE `.exit` file so a leftover `.exit` from
+    // the previous run never demotes a restarting service into terminal `Exited`/`Failed`.
+    match rec.state {
+      JobState::Queued => {
+        if rec.port is Some(_) && !is_remote {
+          rec.pgid = None
+          rec.next_restart_at = Some(now_ms)
+          return true
+        }
+      }
+      _ => ()
+    }
+    match rec.pgid {
+      Some(pg) => {
+        if pg > 0 && self.still_ours(rec, pg) {
+          self.followed_jobs.set(rec.id, pg)
+          return true
+        }
+      }
+      None => ()
+    }
+    // Process is no longer alive: clear `pgid` before finalizing so `endGroup` never signals a reused PID.
+    rec.pgid = None
+    match self.read_exit_file(rec.id) {
+      Some(code) => {
+        // Delegate to `finalize_job_exit` so web services schedule restart and one-shot jobs notify their session.
+        self.finalize_job_exit(rec, Some(code), false, now_ms)
+      }
+      None => {
+        if rec.port is Some(_) && !is_remote {
+          rec.state = JobState::Queued
+          rec.restarts = rec.restarts + 1
+          rec.next_restart_at = Some(now_ms)
+          self.persist_job(rec)
+        } else {
+          rec.state = JobState::Failed
+          rec.ended_at = Some(now_ms)
+          self.persist_job(rec)
+          self.tell_job(rec, job_named(rec) + " ended while the station was stopped.")
+        }
+      }
+    }
+  }
+  true
+}
+
+/// Stops following an adopted job here, as another owner (the whole station's `#jobs`) follows it to
+/// its end: two followers would both end it, with different states and notices. Answers whether it
+/// was followed.
+pub fn JobManager::unfollow(self : JobManager, id : String) -> Bool {
+  if !self.followed_jobs.contains(id) {
+    return false
+  }
+  self.followed_jobs.remove(id)
+  (self.on_unfollowed)(id)
+  true
+}
+
+/// Checks adopted (followed) jobs for `.exit` file appearance or leader exit (`leaderGone`).
+pub fn JobManager::poll_followed(self : JobManager, now_ms : Int64) -> Array[String] {
+  let ended : Array[String] = []
+  for i in 0..<self.job_ids.length() {
+    let id = self.job_ids[i]
+    let pgid = match self.followed_jobs.get(id) {
+      Some(p) => p
+      None => continue
+    }
+    let job = match self.jobs.get(id) {
+      Some(j) => j
+      None => {
+        self.followed_jobs.remove(id)
+        continue
+      }
+    }
+    let was_stopping = job.state is JobState::Stopping
+    match self.read_exit_file(id) {
+      Some(code) => {
+        self.followed_jobs.remove(id)
+        self.finalize_job_exit(job, Some(code), was_stopping, now_ms)
+        ended.push(id)
+        continue
+      }
+      None => ()
+    }
+    if (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, false) != 0 {
+      self.followed_jobs.remove(id)
+      let code = self.read_exit_file(id)
+      self.finalize_job_exit(job, code, was_stopping, now_ms)
+      ended.push(id)
+      continue
+    }
+    // Guard against PID reuse: if leader PID's start time no longer matches ours, the original
+    // leader is gone — clear `pgid` before finalizing so `endGroup` never signals an unrelated process.
+    let expected = match job.start_time_ms {
+      Some(t) => t
+      None => job.started_at
+    }
+    match (self.backend.proc_start_time_ms)(pgid) {
+      Some(actual) => {
+        let diff = if actual >= expected { actual - expected } else { expected - actual }
+        if diff >= STILL_OURS_TOLERANCE_MS {
+          self.followed_jobs.remove(id)
+          job.pgid = None
+          let code = self.read_exit_file(id)
+          self.finalize_job_exit(job, code, was_stopping, now_ms)
+          ended.push(id)
+        }
+      }
+      None => ()
+    }
+  }
+  ended
+}
+
+/// Restarts any web-service jobs whose backoff pause has elapsed.
+/// On spawn failure, `next_restart_at` is cleared so it never spin-loops.
+pub fn JobManager::tick_restarts(self : JobManager, now_ms : Int64) -> Array[String] {
+  let restarted : Array[String] = []
+  for i in 0..<self.job_ids.length() {
+    match self.jobs.get(self.job_ids[i]) {
+      Some(job) => {
+        match job.next_restart_at {
+          Some(due) => {
+            if now_ms >= due && !self.active_by_job.contains(job.id) && !self.followed_jobs.contains(job.id) {
+              job.next_restart_at = None
+              match self.spawn_job_record(job, now_ms, false) {
+                Ok(_) => restarted.push(job.id)
+                Err(_) => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  restarted
+}
+
+/// Escalates stopping jobs and lingering exited process groups (`endGroup`) past `JOB_STOP_GRACE_MS`
+/// from `SIG_TERM` to `SIG_KILL` on the process group.
+pub fn JobManager::tick_stops(self : JobManager, now_ms : Int64) -> Array[String] {
+  let escalated : Array[String] = []
+  for i in 0..<self.job_ids.length() {
+    let id = self.job_ids[i]
+    let job = match self.jobs.get(id) {
+      Some(j) => j
+      None => continue
+    }
+    match job.stop_deadline_at {
+      Some(deadline) => {
+        if now_ms < deadline {
+          continue
+        }
+        job.stop_deadline_at = None
+        let already_killed = self.kill_sent_jobs.get(id) is Some(true)
+        match self.active_by_job.get(id) {
+          Some(active) => {
+            if !already_killed {
+              let _ = (self.backend.kill_handle)(active.child, station_sys::SIG_KILL, true)
+              self.kill_sent_jobs.set(id, true)
+              job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
+              escalated.push(id)
+            } else {
+              // Second grace window expired after SIGKILL: force-finalize so an unkillable/unreaped
+              // handle never leaves the job stuck in `stopping` forever.
+              let _ = (self.backend.close_handle)(active.child)
+              self.active_by_job.remove(id)
+              self.event_to_job.remove(active.event_id)
+              job.pgid = None
+              self.finalize_job_exit(job, self.read_exit_file(id), true, now_ms)
+              escalated.push(id)
+            }
+          }
+          None => {
+            match self.followed_jobs.get(id) {
+              Some(pgid) => {
+                if !already_killed && self.still_ours(job, pgid) {
+                  let _ = (self.backend.kill_pid)(pgid, station_sys::SIG_KILL, true)
+                  self.kill_sent_jobs.set(id, true)
+                  job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
+                  escalated.push(id)
+                } else {
+                  // Either process is gone, PID was reused, or 2nd grace expired after SIGKILL
+                  // (e.g. unreaped zombie under another parent): force-finalize to `Stopped`.
+                  self.followed_jobs.remove(id)
+                  job.pgid = None
+                  let was_stopping = job.state is JobState::Stopping
+                  self.finalize_job_exit(job, self.read_exit_file(id), was_stopping, now_ms)
+                  if already_killed {
+                    escalated.push(id)
+                  }
+                }
+              }
+              None => {
+                self.kill_sent_jobs.remove(id)
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // Escalate lingering process groups from `finalize_job_exit` (`endGroup`) past grace period.
+  let kept_pgids : Array[Int] = []
+  for i in 0..<self.ending_group_pgids.length() {
+    let pgid = self.ending_group_pgids[i]
+    match self.ending_groups.get(pgid) {
+      Some(deadline) => {
+        if (self.backend.kill_pid)(pgid, station_sys::SIG_PROBE, true) != 0 {
+          self.ending_groups.remove(pgid)
+        } else if now_ms >= deadline {
+          let _ = (self.backend.kill_pid)(pgid, station_sys::SIG_KILL, true)
+          self.ending_groups.remove(pgid)
+          escalated.push("pgid:" + pgid.to_string())
+        } else {
+          kept_pgids.push(pgid)
+        }
+      }
+      None => ()
+    }
+  }
+  self.ending_group_pgids = kept_pgids
+  escalated
+}
+
+fn log_file_job_id(name : String) -> Option[String] {
+  if station_common::str_has_suffix(name, ".log.1.tmp") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 10))
+  } else if station_common::str_has_suffix(name, ".log.1") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 6))
+  } else if station_common::str_has_suffix(name, ".log") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 4))
+  } else {
+    None
+  }
+}
+
+fn exit_file_job_id(name : String) -> Option[String] {
+  if name.length() == 0 {
+    return None
+  }
+  if station_common::str_has_suffix(name, ".lost") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 5))
+  } else if station_common::str_has_suffix(name, ".tmp") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 4))
+  } else {
+    Some(name)
+  }
+}
+
+fn state_file_job_id(name : String) -> Option[String] {
+  if station_common::str_has_suffix(name, ".json.tmp") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 9))
+  } else if station_common::str_has_suffix(name, ".json") {
+    Some(station_common::slice_bytes_str(name.to_bytes(), 0, name.length() - 5))
+  } else {
+    None
+  }
+}
+
+/// Rotates running job logs in place (`JOB_LOG_CAP`) and collects expired/orphan files in
+/// `jobs/logs/` (`.log`, `.log.1`, `.log.1.tmp`), `jobs/exit/` (`<id>`, `<id>.tmp`, `<id>.lost`),
+/// and `jobs/state/` (`<id>.json`, `<id>.json.tmp`).
+pub fn JobManager::upkeep(self : JobManager, now_ms : Int64) -> JobUpkeepResult {
+  let mut capped = 0
+  for i in 0..<self.job_ids.length() {
+    match self.jobs.get(self.job_ids[i]) {
+      Some(j) => {
+        if job_state_is_up(j.state) {
+          match rotate_in_place(self.fs, j.log_path, JOB_LOG_CAP) {
+            Ok(true) => capped = capped + 1
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let collected_map : Map[String, Bool] = Map::new()
+  let collected : Array[String] = []
+  let subs : Array[(String, Int)] = [("logs", 0), ("exit", 1), ("state", 2)]
+  for si in 0..<subs.length() {
+    let (sub, kind) = subs[si]
+    let dir = nodepath::join(self.fs.sep, [self.jobs_dir, sub])
+    let names = match (self.fs.read_dir)(dir) {
+      Some(ns) => ns
+      None => continue
+    }
+    for i in 0..<names.length() {
+      let name = names[i]
+      let id_opt = if kind == 0 {
+        log_file_job_id(name)
+      } else if kind == 1 {
+        exit_file_job_id(name)
+      } else {
+        state_file_job_id(name)
+      }
+      let id = match id_opt {
+        Some(v) => if v.length() > 0 { v } else { continue }
+        None => continue
+      }
+      let full = nodepath::join(self.fs.sep, [dir, name])
+      let should_remove = match self.jobs.get(id) {
+        Some(j) => {
+          if job_state_is_up(j.state) {
+            false
+          } else {
+            match j.ended_at {
+              Some(ended) => now_ms - ended >= JOB_LOGS_KEPT_MS
+              None => false
+            }
+          }
+        }
+        None => {
+          match (self.fs.lstat)(full) {
+            Some(st) => now_ms - st.mtime_ms >= JOB_FILES_ORPHAN_MS
+            None => false
+          }
+        }
+      }
+      if should_remove {
+        let _ = (self.fs.remove_file)(full)
+        if !collected_map.contains(id) {
+          collected_map.set(id, true)
+          collected.push(id)
+        }
+      }
+    }
+  }
+  JobUpkeepResult::{ capped: capped, collected: collected }
+}
+
+// ---------------------------------------------------------------------------
+// Preview target & WebSocket frame codec (`station/src/jobs/preview.ts`)
+// ---------------------------------------------------------------------------

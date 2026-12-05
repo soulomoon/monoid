@@ -120,7 +120,7 @@ export function stamp(ms: number, c: Clock): Record<string, unknown> {
 
 /// Times kept in seconds (still.fail cloud's) and in milliseconds (the station's).
 const SECONDS = new Set(["created_at", "expires_at", "used_at", "last_used_at", "revoked_at", "last_seen", "lastSeen", "updated_at", "delivered_at", "added_at"]);
-const MILLIS = new Set(["createdAt", "lastActiveAt", "lastUsedAt", "checkedAt", "resetsAt"]);
+const MILLIS = new Set(["createdAt", "lastActiveAt", "lastUsedAt", "checkedAt", "resetsAt", "seenAt"]);
 /// The fields `times` says in words (`time`), each a moment.
 export const TIME_KEYS: readonly string[] = [...SECONDS, ...MILLIS];
 
@@ -144,13 +144,13 @@ export function leftLevel(used: number): [number, string] {
 
 function windows(list: Record<string, unknown>[], c: Clock): Record<string, unknown>[] {
   byMinute();
-  const marks = format.windowMarks(list.map((w) => str(w.label) ?? ""));
+  // (named and marked by what the station says each is and whose, else by its label: format.ts windowNameFor)
+  const marks = format.windowMarksFor(list);
   const out = list.map((w, i) => {
-    const label = str(w.label) ?? "";
     const used = typeof w.usedPercent === "number" ? w.usedPercent : 0;
     const [mark, order] = marks[i]!;
     const [left, level] = leftLevel(used);
-    return { ...w, label: format.windowName(label), mark, order, left, level, ...refillsOf(w.resetsAt, left, c.now) };
+    return { ...w, label: format.windowNameFor(w), mark, order, left, level, ...refillsOf(w.resetsAt, left, c.now) };
   });
   // A stable sort, as Rust's sort_by_key.
   return out.sort((a, b) => (u64(a.order) ?? 1) - (u64(b.order) ?? 1));
@@ -255,13 +255,15 @@ export function times(value: unknown, c: Clock): unknown {
       const text =
         credits.unlimited === true
           ? t("core-views.present.credits.unlimited")
-          : cuMatch !== null
-            ? `${format.decimal(cuMatch[1]!)} CU`
-            : typeof credits.balance === "string"
-              ? t("core-views.present.credits.balance", { balance: format.decimal(credits.balance) })
-              : credits.hasCredits === false
-                ? t("core-views.present.credits.none")
-                : t("core-views.present.credits.unknown");
+          : credits.overage === true
+            ? t("core-views.present.credits.overage")
+            : cuMatch !== null
+              ? `${format.decimal(cuMatch[1]!)} CU`
+              : typeof credits.balance === "string"
+                ? t("core-views.present.credits.balance", { balance: format.decimal(credits.balance) })
+                : credits.hasCredits === false
+                  ? t("core-views.present.credits.none")
+                  : t("core-views.present.credits.unknown");
       (map ??= { ...from }).creditsText = text;
     }
     const count = u64((map ?? from).resetCount);
@@ -301,6 +303,7 @@ export function shapeOf(topic: Topic): Ty | undefined {
     const ty = typeof topic.part === "string" && STATION_PARTS.includes(topic.part) ? fieldOf("Overview", topic.part) : undefined;
     return ty === undefined ? undefined : typeof ty === "object" && "opt" in ty ? ty : { opt: ty };
   }
+  if (topic.topic === "usage" && topic.prices === true) return "UsagePricesView";
   return TOPIC_SHAPES[topic.topic];
 }
 
@@ -326,7 +329,7 @@ export function decorateItem(topic: Topic, item: unknown, c: Clock): unknown {
 }
 
 export function conformTopic(topic: Topic, value: unknown): { ok: unknown } | { error: string } {
-  const ty = TOPIC_SHAPES[topic.topic];
+  const ty = shapeOf(topic);
   if (ty === undefined) return { ok: value };
   return conform(ty, value);
 }
@@ -363,6 +366,8 @@ export function sessionStatus(s: J): string {
   if (e === "all_done") return "final";
   if (e === "need_help") return "block";
   const outcome = str(turn.outcome);
+  // A capacity pause ends the attempt while the station keeps the session in its queue.
+  if (outcome === "failed" && turn.detail === "other: session_cap") return "queued";
   return outcome === "failed" ? "failed" : outcome === "aborted" ? "aborted" : "unexpected";
 }
 
@@ -547,17 +552,56 @@ export function rowStateLine(row: J, cards = true, alreadySaid: (agent: J) => bo
   return [text, about, text, doneLead];
 }
 
-/// Where a chat a chat's agent opened stands (views.ts #openedState): its mark and its row's second line and what leads
-/// it, made of its record alone. Its agents as the line reads them (agentStated, not all session() says of them), and its
-/// card, if any, as a list shows it (decisions.presentRow, which copies it); with neither card nor decision, presentRow
-/// would change nothing the line reads (only `state`, `tone`), so the row is read as it is. `unread` cleared: a led chat
-/// read by its leader still says it is done.
-export function openedState(row: J): { mark: string | null; text: string | null; lead: string | null } {
+/// How many characters of an opened chat's last message its row is given (openedState), past them cut short with `…`: as
+/// many as a sub-chat's row shows on its one line in the side panel (the chat's topic, held to its bar, carries them all).
+const OPENED_LAST_MOST = 40;
+
+export type OpenedState = {
+  mark: string | null;
+  tone: string | null;
+  text: string | null;
+  lead: string | null;
+  leadText: string | null;
+  rest: string | null;
+  last: J | null;
+  agents: J[];
+};
+
+/// Where a chat a chat's agent opened stands (views.ts #openedState), as a chat list's row says it (#listRow): its mark,
+/// its tone, its row's second line and what leads it (its card's lead word, what follows the lead), its last line and its
+/// agents (listedAgent), made of its record alone. Its agents as the line reads them (agentStated, not all session() says
+/// of them), and its card, if any, as a list shows it (decisions.presentRow, which copies it); with neither card nor
+/// decision, presentRow would change nothing the line reads (only `state`, `tone`), so the row is read as it is and its
+/// tone worked out as presentRow would. `unread` cleared: a led chat read by its leader still says it is done, and is
+/// not marked unread. No viewer: a card waiting waits for whoever looks (decisions.tone).
+export function openedState(row: J): OpenedState {
   const agents: J[] = arr(get(row, "agents")) ?? [];
-  const stated = { ...row, unread: false, agents: agents.map((a: J) => agentStated(a)) };
-  const shown = get(row, "card") !== undefined || get(row, "decision") !== undefined ? decisions.presentRow(stated) : stated;
+  const state = rowState(agents);
+  const stated = { ...row, unread: false, state, agents: agents.map((a: J) => agentStated(a)) };
+  const carded = get(row, "card") !== undefined || get(row, "decision") !== undefined;
+  const shown = carded ? decisions.presentRow(stated) : stated;
   const line = rowStateLine(shown);
-  return { mark: rowState(agents), text: line === null ? null : line[0], lead: line === null || line[3] === null ? null : line[3].kind };
+  const lead = line === null ? null : line[3];
+  const tone = carded ? (str(get(shown, "tone")) ?? null) : decisions.tone(shown);
+  const raw = get(row, "last");
+  let last: J | null = null;
+  if (isObject(raw)) {
+    const text = format.cleanText(format.plainText(str(raw.text) ?? ""));
+    // (no more than its row's one line shows, cut short so: the chat's topic carries each chat it opened)
+    const chars = text.length > OPENED_LAST_MOST ? Array.from(text) : null;
+    const line = chars !== null && chars.length > OPENED_LAST_MOST ? `${chars.slice(0, OPENED_LAST_MOST).join("")}…` : text;
+    last = { ...(raw.seq !== undefined ? { seq: raw.seq } : {}), preview: line === "" ? t("core-views.file") : line };
+  }
+  return {
+    mark: state,
+    tone,
+    text: line === null ? null : line[0],
+    lead: lead === null ? null : lead.kind,
+    leadText: lead?.text ?? null,
+    rest: lead === null ? null : lead.rest,
+    last,
+    agents: agents.map((a: J) => listedAgent(a)),
+  };
 }
 
 /// What a chat's agent needs a person for, let go by the viewer (忽略): its words, kept at the end of its messages,
@@ -881,9 +925,25 @@ export function connect(c: J): J {
   const words = modeWords(kind);
   const single = mode === "single-session";
   const feishu = kind === "feishu";
+  const comma = kind === "comma" ? get(o, "comma") : null;
+  const commaProduct =
+    kind === "comma"
+      ? (str(get(comma, "product")) ??
+        (str(o.name) === "Comma for Teams" ? "cft" : str(o.name) === "Personal Comma" ? "personal" : null))
+      : null;
+  const commaName =
+    commaProduct === "cft"
+      ? t("web-pages.connect.comma.cft")
+      : commaProduct === "personal"
+        ? t("web-pages.connect.comma.personal")
+        : null;
+  const commaServer = kind === "comma" ? str(get(comma, "server")) : null;
+  const commaHostMatch = commaServer !== undefined && commaServer !== null ? /^https?:\/\/([^/?#]+)/i.exec(commaServer.trim()) : null;
+  const commaHost = commaHostMatch !== null && commaHostMatch[1] !== "" ? commaHostMatch[1]! : null;
   const way = !single && feishu && get(o.feishu, "threads") === true ? words.threads : words.multi;
   return {
     ...o,
+    ...(commaName !== null ? { name: commaName } : {}),
     statusText: text,
     presence,
     modeText,
@@ -893,10 +953,22 @@ export function connect(c: J): J {
     modeSentence: single
       ? words.single.description + t(o.requireMention === false ? "web-pages.connect.everyMessageSentence" : "web-pages.connect.mentionOnlySentence")
       : way.description,
-    placeText: str(o.team) ?? (feishu ? (str(get(o.feishu, "domain")) === "lark" ? "Lark" : t("web-pages.connect.feishu.name")) : kind === "comma" ? "Comma" : kind === "group" ? t("web-pages.connect.group.name") : "Slack"),
+    placeText:
+      str(o.team) ??
+      (feishu
+        ? str(get(o.feishu, "domain")) === "lark"
+          ? "Lark"
+          : t("web-pages.connect.feishu.name")
+        : kind === "comma"
+          ? (commaHost ?? commaName ?? "Comma")
+          : kind === "group"
+            ? t("web-pages.connect.group.name")
+            : "Slack"),
     runtimeText: format.runtimeLabel(runtime),
     runText: `${format.runtimeLabel(runtime)} · ${label}`,
     modelName: bm ? model.name(bm) : null,
+    // (a station that takes a Comma connect's `workerBind` says it, null while unset; one from before says nothing)
+    ...(kind === "comma" && "workerBind" in o ? { workerBindOn: isObject(o.workerBind) } : {}),
     ...(isObject(o.feishu) ? { feishu: feishuApp(o.feishu) } : {}),
   };
 }
@@ -1025,6 +1097,18 @@ export function profileName(p: J): string {
   return str(get(p, "id")) ?? "";
 }
 
+/// A profile on a model server its station starts itself (Portato): the server's state as its row says it, in place of
+/// its check's (which asks nothing of a server not running). None while nothing of it runs, or for any other profile.
+function servingText(serving: unknown): [string, string] | null {
+  const state = get(serving, "state");
+  if (state === "starting") return [t("core-views.present.profile.serving.starting"), "neutral"];
+  if (state === "using") return [t("core-views.present.profile.serving.using"), "neutral"];
+  if (state === "warm") return [t("core-views.present.profile.serving.warm"), "neutral"];
+  if (state !== "failed") return null;
+  const error = get(serving, "error");
+  return [typeof error === "string" && error !== "" ? t("core-views.present.profile.serving.failed_why", { error }) : t("core-views.present.profile.serving.failed"), "red"];
+}
+
 /// A profile with its last check in words, its models' makers and series, what it can do, and its trouble.
 export function profile(p: J): J {
   if (!isObject(p)) return p;
@@ -1036,7 +1120,7 @@ export function profile(p: J): J {
   if (isObject(o.quota)) o.quota = legacyCodexQuota(o);
   if (get(o.access, "kind") === "env" && typeof get(o.access, "provider") === "string") o.access = { ...o.access, kind: "api-provider" };
   const blocked = get(o.quota, "state") === "blocked";
-  const [text, tone] = o.enabled === false ? [t("core-views.present.profile.disabled"), "neutral"] : blocked ? [t("core-views.present.profile.blocked"), "red"] : format.checkText(o.check ?? null);
+  const [text, tone] = o.enabled === false ? [t("core-views.present.profile.disabled"), "neutral"] : blocked ? [t("core-views.present.profile.blocked"), "red"] : (servingText(o.serving) ?? format.checkText(o.check ?? null));
   o.checkText = text;
   o.checkTone = tone;
   o.trouble = o.enabled === false ? null : profileTrouble(o);
@@ -1044,12 +1128,27 @@ export function profile(p: J): J {
   o.group = profileGroup(o);
   o.groupTitle = profileGroupTitle(o.group);
   const strs = (list: J[]) => list.filter((m): m is string => typeof m === "string");
-  // What it runs: those named in config.json, then the rest its check found (the station's `models`).
-  const all = strs(arr(o.models) ?? []);
+  // What it runs (`models`) plus those explicitly disabled on this profile (`disabledModels`), so its page lists all
+  // models the profile offers and lets each be toggled on or off independently of other profiles.
+  const enabled = strs(arr(o.models) ?? []);
+  const disabled = strs(arr(o.disabledModels) ?? []);
+  const allSeen = new Set(enabled.map(model.key));
+  const all = [...enabled];
+  for (const m of disabled) {
+    const k = model.key(m);
+    if (m === "" || allSeen.has(k)) continue;
+    allSeen.add(k);
+    all.push(m);
+  }
   const found = new Set(strs(arr(get(o.check, "models")) ?? []).map(model.key));
   const makers: Record<string, J> = {};
   for (const m of all) makers[m] = maker(m);
-  const modelsText = all.length === 0 ? t("core-views.present.profile.no_models") : t("core-views.present.profile.models", { n: all.length });
+  const modelsText =
+    all.length === 0
+      ? t("core-views.present.profile.no_models")
+      : enabled.length === all.length
+        ? t("core-views.present.profile.models", { n: all.length })
+        : t("core-views.present.profile.models_enabled", { enabled: enabled.length, total: all.length });
   const bySeries = series([...all].sort());
   // Named by hand and not listed by its provider: the ones that can be taken off.
   const added = strs(arr(o.named) ?? []).filter((m) => !found.has(model.key(m)));
@@ -1088,19 +1187,16 @@ export function profile(p: J): J {
   o.series = bySeries;
   o.modelsText = modelsText;
   o.available = all;
+  o.disabledModels = disabled;
   o.added = added;
   o.modelsReading = !isObject(o.check) && !decisionOnly && kind !== "service";
   // What it is, in a word (a page's facts): the machine's own login, its provider, else its kind of account.
   o.kindText = o.machine === true ? t("core-views.present.profile.machine") : (o.providerName ?? accessLabel(str(kind) ?? ""));
-  // Who a sign-in goes to: OpenCode for OpenCode Go, Kimi for Kimi Code, Google Colab for Colab service, else its runtime's vendor.
-  o.signInProvider =
-    serviceId === "colab"
-      ? "Google Colab"
-      : kind === "opencode-go"
-        ? "OpenCode"
-        : get(o.access, "provider") === "kimi-code"
-          ? "Kimi"
-          : (SIGN_IN[str(o.runtime) ?? ""] ?? "");
+  // Who a sign-in goes to and the steps' words for it, as the add-profile pages say them (`signInOf`).
+  const signInAccess = kind === "opencode-go" ? "opencode-go" : get(o.access, "provider") === "kimi-code" ? "kimi-code" : "";
+  const signIn = signInOf(str(o.runtime) ?? "", signInAccess, serviceId ?? "");
+  o.signInProvider = signIn.provider;
+  o.signInKind = signIn.kind;
   // Its last check in a line (its detail, without the 可用 (Works) a working one starts with: its state says that, nor the
   // address it signed in as where that is its name: its head says it), or that it has none yet.
   const detailOf = str(get(o.check, "detail"));
@@ -1165,8 +1261,35 @@ function withoutPart(line: string, part: string): string {
   return kept.join("");
 }
 
-/// Who a runtime's subscription signs in to.
-const SIGN_IN: Record<string, string> = { claude: "Claude", codex: "ChatGPT", grok: "Grok", cursor: "Cursor", devin: "Devin", agy: "Google" };
+/// Who a runtime's subscription signs in to, as the steps name it, and its kind of sign-in (which steps' words it takes).
+const SIGN_IN: Record<string, [string, string]> = {
+  claude: ["Claude", "claude"],
+  codex: ["ChatGPT", "chatgpt"],
+  grok: ["Grok", "grok"],
+  cursor: ["Cursor", "cursor"],
+  devin: ["Devin", "devin"],
+  copilot: ["GitHub", "copilot"],
+  kiro: ["Kiro", "kiro"],
+  agy: ["Google", "google"],
+};
+/// How a Kiro account is signed in to (`login.new` access), as the steps name it.
+export const KIRO_SIGN_IN: Record<string, string> = { "kiro-google": "Google", "kiro-github": "GitHub", "kiro-builder-id": "AWS Builder ID" };
+
+/// A sign-in, for a profile's page (`signInProvider`, `signInKind`) and the add-profile pages (`FlowSignIn`) alike: who
+/// it goes to as the steps name it, and its kind, which steps' words the app shows (claude, chatgpt, grok, cursor, devin,
+/// copilot, kiro, google, colab, opencode, kimi; both empty for a runtime with no subscription). `access`, `service` as
+/// `login.new` takes them: OpenCode Go, Kimi Code and Colab sign in to their own; Kiro's ways each to whom its account is.
+export function signInOf(runtime: string, access = "", service = ""): { provider: string; kind: string } {
+  if (service === "colab") return { provider: "Google Colab", kind: "colab" };
+  if (access === "opencode-go") return { provider: "OpenCode", kind: "opencode" };
+  if (access === "kimi-code") return { provider: "Kimi", kind: "kimi" };
+  // (own keys alone: a profile whose runtime or access is `constructor` is no sign-in, never a prototype's)
+  const own = <T>(o: Record<string, T>, k: string): T | undefined => (Object.hasOwn(o, k) ? o[k] : undefined);
+  const kiro = runtime === "kiro" ? own(KIRO_SIGN_IN, access) : undefined;
+  if (kiro !== undefined) return { provider: kiro, kind: "kiro" };
+  const [provider, kind] = own(SIGN_IN, runtime) ?? ["", ""];
+  return { provider, kind };
+}
 
 /// A kind of account in words.
 function accessLabel(kind: string): string {
@@ -1221,6 +1344,12 @@ export function profileTrouble(p: J): J {
   const issue = (title: string, d: string, next: string, action: string, label: string) => ({ title, detail: d, next, action, label });
   if (get(quota, "state") === "blocked")
     return issue(t("core-views.present.trouble.blocked"), detail(quota, t("core-views.present.trouble.blocked_detail")), t("core-views.present.trouble.blocked_next"), "quota", t("core-views.present.trouble.quota_again"));
+  // A model server its station starts itself (Portato) that did not start: why, and a check to start it again.
+  const serving = get(p, "serving");
+  if (get(serving, "state") === "failed") {
+    const title = t("core-views.present.profile.serving.failed");
+    return issue(title, detail({ detail: get(serving, "error") }, title), t("core-views.present.trouble.serving_next", { name: providers.find(str(get(get(p, "access"), "provider")) ?? "")?.name ?? "" }), "check", t("core-views.present.trouble.check_label"));
+  }
   const state = get(check, "state");
   if (state === "login" || state === "failed") {
     const title = state === "login" ? t("core-views.present.trouble.login") : t("core-views.present.trouble.check_failed");
@@ -1382,15 +1511,19 @@ function reached(r: J, relayName: (host: string) => string | null): { path: stri
       ? t("core-views.present.net.direct")
       : r.path === "tailnet"
         ? t("core-views.present.net.tailnet")
-        : r.path === "relay"
-        ? relayHost !== null
-          ? (() => {
-              const name = relayName(relayHost);
-              return name !== null ? t("core-views.present.net.relay_named", { name }) : t("core-views.present.net.relay_host", { host: relayHost });
-            })()
-          : t("core-views.present.net.relay")
-        : t("core-views.present.net.choosing");
-  return { path, via: r.path === "direct" || r.path === "tailnet" ? "direct" : r.path === "relay" ? "relay" : "choosing" };
+        : r.path === "hub"
+          ? relayHost !== null
+            ? t("core-views.present.net.hub_host", { host: relayHost })
+            : t("core-views.present.net.hub")
+          : r.path === "relay"
+          ? relayHost !== null
+            ? (() => {
+                const name = relayName(relayHost);
+                return name !== null ? t("core-views.present.net.relay_named", { name }) : t("core-views.present.net.relay_host", { host: relayHost });
+              })()
+            : t("core-views.present.net.relay")
+          : t("core-views.present.net.choosing");
+  return { path, via: r.path === "direct" || r.path === "tailnet" || r.path === "hub" ? "direct" : r.path === "relay" ? "relay" : "choosing" };
 }
 
 /// How a station is reached as the places that name it show it (`StationWay`), from its `way`.
@@ -1423,6 +1556,7 @@ export function net(raw: J, relayName: (host: string) => string | null): J {
           // "direct": the way that goes straight there, no relay.
           if (h === "direct") return [{ name: t("core-views.present.net.direct"), rtt: typeof ms === "number" ? figure(ms) : null, current: r.path === "direct" }];
           if (h === "tailnet") return [{ name: t("core-views.present.net.tailnet"), rtt: typeof ms === "number" ? figure(ms) : null, current: r.path === "tailnet" }];
+          if (h === "hub") return [{ name: t("core-views.present.net.hub"), rtt: typeof ms === "number" ? figure(ms) : null, current: r.path === "hub" }];
           return [{ name: named(h), rtt: typeof ms === "number" ? figure(ms) : null, current: through === h }];
         }),
         moved: typeof m.moved === "string" ? named(m.moved) : null,
@@ -1444,13 +1578,28 @@ export function net(raw: J, relayName: (host: string) => string | null): J {
   const daily = typeof r.todayRxBytes === "number";
   const [rx, tx] = daily ? [num("todayRxBytes"), num("todayTxBytes")] : [num("rxBytes"), num("txBytes")];
   // Over a minute of a quiet link a lost packet or two is most of what there is to count: shown once enough went.
-  const loss =
-    sent >= 100 && lost / sent >= 0.01
+  const lossOf = (s: number, l: number) =>
+    s >= 100 && l / s >= 0.01
       ? (() => {
-          const pct = (lost / sent) * 100;
+          const pct = (l / s) * 100;
           return { text: t("core-views.present.net.loss", { percent: format.fixed1(pct) }), level: pct >= 10 ? "red" : "amber" };
         })()
       : null;
+  const loss = lossOf(sent, lost);
+  const p2pRaw = r.p2p;
+  const p2p = isObject(p2pRaw)
+    ? (() => {
+        const p2pReached = reached(p2pRaw, relayName);
+        const p2pSent = typeof p2pRaw.sent === "number" ? p2pRaw.sent : 0;
+        const p2pLost = typeof p2pRaw.lost === "number" ? p2pRaw.lost : 0;
+        return {
+          path: p2pReached.path,
+          via: p2pReached.via,
+          rtt: typeof p2pRaw.rttMs === "number" ? figure(p2pRaw.rttMs) : null,
+          loss: lossOf(p2pSent, p2pLost),
+        };
+      })()
+    : null;
   return {
     path,
     via,
@@ -1466,6 +1615,8 @@ export function net(raw: J, relayName: (host: string) => string | null): J {
     loss,
     measured,
     lan: (arr(r.lan) ?? []).filter((a: J) => typeof a === "string"),
+    ...(r.path === "hub" ? { hub: true } : {}),
+    ...(p2p !== null ? { p2p } : {}),
   };
 }
 
@@ -1593,9 +1744,30 @@ function overview(value: J, c: Clock, station: string | null): J {
   const updates = arr(v.updates);
   if (updates) v.updates = updates.map((u) => software(get(u, "id") === "station" ? { ...u, name: "Station" } : u));
   const listed = arr(v.profiles);
-  // A stable sort: by kind of account (a station's list is a section each), those in trouble first in each.
+  // A stable sort: by kind of account (a station's list is a section each). API keys follow explicit priority (unset last, then name);
+  // other account kinds put those in trouble first.
   const kindOf = (p: J) => PROFILE_GROUPS.indexOf(get(p, "group"));
-  const profiles = listed?.map(profile).sort((a, b) => kindOf(a) - kindOf(b) || Number(get(a, "trouble") === null) - Number(get(b, "trouble") === null));
+  const keyPrio = (p: J) => {
+    const n = get(p, "priority");
+    return typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : Number.POSITIVE_INFINITY;
+  };
+  const profiles = listed?.map(profile).sort((a, b) => {
+    const byKind = kindOf(a) - kindOf(b);
+    if (byKind !== 0) return byKind;
+    if (get(a, "group") === "key") {
+      const pa = keyPrio(a);
+      const pb = keyPrio(b);
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      if (pa === Number.POSITIVE_INFINITY) {
+        const byTrouble = Number(get(a, "trouble") === null) - Number(get(b, "trouble") === null);
+        if (byTrouble !== 0) return byTrouble;
+      }
+      const na = String(get(a, "name") ?? "");
+      const nb = String(get(b, "name") ?? "");
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    return Number(get(a, "trouble") === null) - Number(get(b, "trouble") === null);
+  });
   if (profiles) v.profiles = profiles;
   const logins = arr(v.machineLogins);
   if (logins) v.machineLogins = loginsOffered(logins, profiles ?? []);

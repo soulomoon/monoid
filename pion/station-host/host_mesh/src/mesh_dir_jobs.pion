@@ -1,0 +1,254 @@
+import "base_codec"
+import "station_common"
+import "station_mesh"
+
+// Each peer of each scope brought level (scope-sync.ts `#pump`, scope-exchange.ts `exchangeSignedRecords`): relay
+// records first (membership grants and revocations come before addresses), then announcements; at most four at once,
+// and again only once what this station keeps of the scope changed. A peer that fails is tried again after a pause
+// that grows to ten minutes; one from before the exchange is taken as level until the word changes.
+
+let PEER_RETRY_MS : Int64 = 5000L
+let PEER_RETRY_MOST_MS : Int64 = 600000L
+let EXCHANGES_AT_ONCE : Int = 4
+let PAGE : Int = 16
+
+struct DirJob {
+  key : String
+  sid : String
+  workspace : String
+  peer : String
+  mut done : Option[String]
+  mut running : Bool
+  mut wait : Int64
+  mut due : Int64
+  mut word : String
+  // The exchange under way: 0 relay records, 1 announcements; its stage (0 asked their versions, 1 wanting, 2 giving).
+  mut phase : Int
+  mut stage : Int
+  mut theirs : base_codec::Json
+  mut pages : Array[Array[String]]
+  mut gives : Array[Array[SignedRecord]]
+  mut asked : Array[String]
+  // Which run of it an answer is of: one of a job let go and made again is not this run's.
+  mut run : Int
+  // Generation bumped on `hub_changed` so updates arriving mid-exchange are never clobbered by old `j.word`.
+  mut hub_gen : Int
+  mut run_hub_gen : Int
+}
+
+fn MeshDir::jobs_for_rosters(self : MeshDir) -> Unit {
+  let wanted : Array[String] = []
+  for sid in self.scopes.keys() {
+    let s = self.scopes[sid]
+    if s.via_hub {
+      let peer = station_mesh::HUB_PEER
+      let key = sid + ":" + peer
+      wanted.push(key)
+      if !self.jobs.contains(key) {
+        self.jobs.set(key, DirJob::{
+          key, sid, workspace: s.workspace, peer, done: None, running: false, wait: 0L, due: 0L, word: "",
+          phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], gives: [], asked: [], run: 0, hub_gen: 0, run_hub_gen: 0,
+        })
+      }
+    } else {
+      for peer in s.members {
+        if peer == self.id { continue }
+        let key = sid + ":" + peer
+        wanted.push(key)
+        if !self.jobs.contains(key) {
+          self.jobs.set(key, DirJob::{
+            key, sid, workspace: s.workspace, peer, done: None, running: false, wait: 0L, due: 0L, word: "",
+            phase: 0, stage: 0, theirs: base_codec::json_null(), pages: [], gives: [], asked: [], run: 0, hub_gen: 0, run_hub_gen: 0,
+          })
+        }
+      }
+    }
+  }
+  for key in self.jobs.keys() { if !wanted.contains(key) { let _ = self.jobs.remove(key) } }
+}
+
+/// scope-sync.ts `hubChanged`: the hub's mirror for `ws` changed, so re-exchange with HUB_PEER immediately.
+fn MeshDir::hub_changed(self : MeshDir, ws : String) -> Unit {
+  let sid = match self.by_ws.get(ws) { Some(s) => s; None => return }
+  let key = sid + ":" + station_mesh::HUB_PEER
+  let j = match self.jobs.get(key) { Some(j) => j; None => return }
+  j.hub_gen += 1
+  j.done = None
+  if !j.running {
+    j.wait = 0L
+    j.due = 0L
+  }
+}
+
+fn MeshDir::pump(self : MeshDir, now : Int64) -> Unit {
+  // (no peer is asked before this station is on the mesh: asked then, it would only say it is not)
+  if !self.on_mesh && !self.old_front { return }
+  for key in self.jobs.keys() {
+    if self.active >= EXCHANGES_AT_ONCE { break }
+    let j = self.jobs[key]
+    if j.running || j.due > now { continue }
+    let word = self.word(j.sid)
+    if j.done == Some(word) { continue }
+    j.running = true
+    j.run = self.next.to_int() + 1
+    j.word = word
+    j.run_hub_gen = j.hub_gen
+    j.phase = 0
+    self.active += 1
+    self.exchange_send(j, base_codec::json_obj([]), 0)
+  }
+}
+
+fn method_of(phase : Int) -> String { if phase == 0 { "meshRelays.exchange" } else { "meshScopes.exchange" } }
+fn field_of(phase : Int) -> String { if phase == 0 { "generation" } else { "revision" } }
+
+fn MeshDir::exchange_send(self : MeshDir, j : DirJob, body : base_codec::Json, stage : Int) -> Unit {
+  j.stage = stage
+  let fields = [("method", base_codec::json_str(method_of(j.phase))), ("workspace", base_codec::json_str(j.workspace))]
+  match body { Obj(fs) => { for f in fs { fields.push(f) } }; _ => () }
+  let _ = self.plane.ask_to(Some(j.workspace), j.peer, base_codec::json_obj(fields), None, self.ask(Exchange(j.key, j.run)))
+}
+
+fn MeshDir::ours(self : MeshDir, j : DirJob) -> Array[SignedRecord] {
+  if j.phase == 0 { match self.scopes.get(j.sid) { Some(s) => s.records; None => [] } } else { self.records(j.sid) }
+}
+
+/// scope-exchange.ts `response`: versions of at most 256 identities, at most 16 records.
+fn exchange_reply(raw : base_codec::Json) -> Result[(base_codec::Json, Array[SignedRecord]), String] {
+  let versions = match base_codec::json_get(raw, "versions") { Some(Obj(fs)) if fs.length() <= 256 => fs; _ => return Err("invalid mesh exchange reply") }
+  for f in versions {
+    match f.1 { Num(n, _) if is_mesh_key(f.0) && n == n.floor() && n >= 1.0 && n <= 9007199254740991.0 => (); _ => return Err("invalid mesh revision") }
+  }
+  let records : Array[SignedRecord] = []
+  match base_codec::json_get(raw, "records") {
+    Some(Arr(xs)) if xs.length() <= PAGE => { for x in xs { match SignedRecord::of(x) { Some(r) => records.push(r); None => return Err("invalid mesh exchange reply") } } }
+    _ => return Err("invalid mesh exchange reply")
+  }
+  Ok((base_codec::json_obj(versions), records))
+}
+
+fn version_in(v : base_codec::Json, node : String) -> Int64 {
+  match base_codec::json_get(v, node) { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+}
+
+fn MeshDir::exchange_heard(self : MeshDir, key : String, run : Int, r : PeerReply, now : Int64) -> Unit {
+  let j = match self.jobs.get(key) { Some(j) if j.running && j.run == run => j; _ => { self.active -= 1; return } }
+  let raw = match r.result {
+    Ok(a) => a.json()
+    Err(e) => { self.exchange_failed(j, e, true, now); return }
+  }
+  let (versions, records) = match exchange_reply(raw) { Ok(v) => v; Err(e) => { self.exchange_failed(j, e, true, now); return } }
+  match j.stage {
+    0 => {
+      if records.length() > 0 { self.exchange_failed(j, "unsolicited mesh records", true, now); return }
+      j.theirs = versions
+      // (a node the peer keeps that this roster does not yet have is not asked for: taking it would refuse the page)
+      let nodes = match self.scopes.get(j.sid) { Some(s) => s.nodes; None => [] }
+      let mine : Map[String, Int64] = Map::new()
+      for o in self.ours(j) { mine.set(o.node(), o.number(field_of(j.phase))) }
+      let want : Array[String] = []
+      match versions {
+        Obj(fs) => { for f in fs { if (j.phase == 0 || nodes.contains(f.0)) && mine.get(f.0).unwrap_or(0L) < version_in(versions, f.0) { want.push(f.0) } } }
+        _ => ()
+      }
+      j.pages = []
+      let mut i = 0
+      while i < want.length() {
+        let page : Array[String] = []
+        for k in i..<(if i + PAGE < want.length() { i + PAGE } else { want.length() }) { page.push(want[k]) }
+        j.pages.push(page)
+        i += PAGE
+      }
+      self.exchange_next(j, now)
+    }
+    1 => {
+      for rec in records {
+        if !j.asked.contains(rec.node()) { self.exchange_failed(j, "unsolicited mesh identity", true, now); return }
+      }
+      let taken = if j.phase == 0 { self.take_registrations(j.sid, records) } else { self.take_announcements(j.sid, records) }
+      match taken { Ok(_) => (); Err(e) => { self.exchange_failed(j, e, false, now); return } }
+      j.theirs = versions
+      self.exchange_next(j, now)
+    }
+    _ => {
+      if records.length() > 0 { self.exchange_failed(j, "unsolicited mesh records", true, now); return }
+      self.exchange_next(j, now)
+    }
+  }
+}
+
+// The next page wanted, then each page given, then the next exchange, then the job done.
+fn MeshDir::exchange_next(self : MeshDir, j : DirJob, now : Int64) -> Unit {
+  if j.pages.length() > 0 {
+    let page = j.pages[0]
+    j.pages = rest_of(j.pages)
+    j.asked = page
+    let want : Array[base_codec::Json] = []
+    for n in page { want.push(base_codec::json_str(n)) }
+    self.exchange_send(j, base_codec::json_obj([("want", base_codec::json_arr(want))]), 1)
+    return
+  }
+  if j.stage < 2 {
+    let give : Array[SignedRecord] = []
+    for o in self.ours(j) { if version_in(j.theirs, o.node()) < o.number(field_of(j.phase)) { give.push(o) } }
+    j.gives = []
+    let mut i = 0
+    while i < give.length() {
+      let page : Array[SignedRecord] = []
+      for k in i..<(if i + PAGE < give.length() { i + PAGE } else { give.length() }) { page.push(give[k]) }
+      j.gives.push(page)
+      i += PAGE
+    }
+  }
+  if j.gives.length() > 0 {
+    let page = j.gives[0]
+    j.gives = rest_of(j.gives)
+    let given : Array[base_codec::Json] = []
+    for r in page { given.push(r.to_json()) }
+    self.exchange_send(j, base_codec::json_obj([("give", base_codec::json_arr(given))]), 2)
+    return
+  }
+  if j.phase == 0 {
+    j.phase = 1
+    self.exchange_send(j, base_codec::json_obj([]), 0)
+    return
+  }
+  j.running = false
+  j.wait = 0L
+  self.active -= 1
+  if j.hub_gen != j.run_hub_gen {
+    j.done = None
+    j.due = 0L
+  } else {
+    j.done = Some(j.word)
+  }
+  let _ = now
+}
+
+// scope-sync.ts `#pump`'s failure: a station from before the exchange taken as level; else tried again later.
+fn MeshDir::exchange_failed(self : MeshDir, j : DirJob, why : String, peer_failed : Bool, now : Int64) -> Unit {
+  j.running = false
+  self.active -= 1
+  let lower = station_common::ascii_lower(why)
+  if peer_failed && (lower.contains("unknown") && lower.contains("method") || lower.contains("no such method") || lower.contains("unsupported peer method") || lower.contains("session and task key")) {
+    j.done = Some(j.word)
+    j.wait = 0L
+    return
+  }
+  if peer_failed {
+    let peer_tag = if j.peer.length() > 12 { j.peer.slice(0, 12) } else { j.peer }
+    self.said.push("a station's mesh directory was not brought level (" + peer_tag + ", " + j.workspace + "): " + why)
+    j.wait = if j.wait == 0L { PEER_RETRY_MS } else if j.wait * 2L > PEER_RETRY_MOST_MS { PEER_RETRY_MOST_MS } else { j.wait * 2L }
+  } else {
+    self.said.push("mesh directory update failed: " + why)
+    j.wait = if j.wait == 0L { 1000L } else if j.wait * 2L > 60000L { 60000L } else { j.wait * 2L }
+  }
+  // timer: retry after failed directory exchange, with backoff
+  j.due = now + j.wait
+}
+
+fn[T] rest_of(xs : Array[T]) -> Array[T] {
+  let out : Array[T] = []
+  for i in 1..<xs.length() { out.push(xs[i]) }
+  out
+}

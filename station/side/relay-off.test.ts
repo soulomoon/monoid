@@ -3,7 +3,7 @@
 // as a station is bound, each taking still.fail's off as keepRelays does (`removeRelay`), and dialing the other as the
 // station transport does (relays.ts `stationAddr`: the workspace's relays on, those off disabled). They talk through
 // the workspace's relay alone: still.fail's is no path of theirs even where an old address names it, the station is no
-// longer reached through it, and its relay stopped changes nothing. On the addon and on the MoonBit front (the shell's
+// longer reached through it, and its relay stopped changes nothing. On the addon and on the reader's front (the shell's
 // endpoint), real processes and time: the side run's. Before zzj3720/iroh#17 the relay transport home on still.fail's
 // relay was never told it was removed: the station stayed home there, named it, and was reached through it.
 import assert from "node:assert/strict";
@@ -20,14 +20,14 @@ import type { Addr, Connection, Endpoint, Mesh, Stream } from "../src/mesh/nativ
 import { stationAddr } from "../src/mesh/relays.ts";
 import { sameUrl } from "../src/mesh/ways.ts";
 import { wall } from "../src/ops/fibers.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 
 // Never skipped: `test:side` brings both (native.ts `iroh-relay`, `reader`); one not there is a failure, not a pass.
 const RELAY_BIN = process.env.STILLFAIL_RELAY_BIN;
-const reader = mbReaderBinary();
+const reader = pionBinary();
 const needs = () => {
   assert.ok(RELAY_BIN && existsSync(RELAY_BIN), "no iroh-relay here (STILLFAIL_RELAY_BIN: node ../scripts/native.ts run … iroh-relay)");
-  assert.ok(reader !== null, "the MoonBit program is not built here (station/mb/build.sh)");
+  assert.ok(reader !== null, "stillfail-pion is not built here (pion/station/scripts/build.sh)");
 };
 const ALPN = Buffer.from("stillfail/test/1");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -81,7 +81,7 @@ async function relays(t: After) {
   return { ours, own };
 }
 
-/// A MoonBit front of its own, the mesh a station has through it.
+/// A reader's front of its own, the mesh a station has through it.
 async function front(t: After): Promise<Mesh> {
   const dir = mkdtempSync(join(tmpdir(), "relay-off-front-"));
   const socket = join(dir, "front.sock");
@@ -205,7 +205,7 @@ test("still.fail's relays turned off: two stations on the addon talk through the
   await turnedOff(t, { target: loadMesh(), dialer: loadMesh() });
 });
 
-test("so do two on the MoonBit front, as the station has it", async (t) => {
+test("so do two on the reader's front, as the station has it", async (t) => {
   needs();
   await turnedOff(t, { target: await front(t), dialer: await front(t) });
 });
@@ -252,7 +252,7 @@ test("live policy removes a direct connection's relay backup on the addon", asyn
   await narrowedWhileKept(t, loadMesh());
 });
 
-test("live policy removes a direct connection's relay backup through the MoonBit front", async (t) => {
+test("live policy removes a direct connection's relay backup through the reader's front", async (t) => {
   needs();
   await narrowedWhileKept(t, await front(t));
 });

@@ -1,4 +1,4 @@
-// The MoonBit builder of the session list's index (station/mb, src/sessions) copies the old sessions as
+// The reader's builder of the session list's index (stillfail-pion) copies the old sessions as
 // `sessionListStep` does, and visits them again for search as `auditSessionListStep` does: the same sessions, batch by
 // batch, give the same answers and the same tables.
 import assert from "node:assert/strict";
@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { SessionListBuilder } from "../src/read/session-list-builder.ts";
 import { auditSessionListStep, installSessionListIndex, sessionListReady, sessionListStep } from "./reference/backfill/session-list-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose sessions are from before the list's index: 650 of them in three workspaces and none,
 /// some archived, some with a key holding a NUL, some gone again (gaps).
@@ -43,8 +43,8 @@ function tables(store: Store): string {
   ].join("\n");
 }
 
-test("the MoonBit builder copies the old sessions, then visits them for search, as the TypeScript steps do", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader's builder copies the old sessions, then visits them for search, as the TypeScript steps do", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = old(), mb = old();
   const builder = new MbProcess(binary!, ["--builder", "session-list", "--db", mb.path]);
   try {

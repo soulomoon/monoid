@@ -341,6 +341,33 @@ export function movingOf(chats: J, keys: string[], named: (id: string) => string
   return { to, text: t("core-logic.looks.moving", { station: to }), held };
 }
 
+/// A chat's latest failed or refused move to another station (`move.failed`), matching any session in `keys` and newer
+/// than `dismissedAt` (per-session lookup); null when none matches or already dismissed.
+export function moveFailedOf(failed: J, keys: string[], named: (id: string) => string, dismissedAt: (session: string) => number = () => 0): J {
+  const mine = keys.filter((k) => k !== "");
+  if (mine.length === 0) return null;
+  let best: { to: string; toName: string; error: string; at: number; sessions: string[] } | null = null;
+  for (const item of arrU(failed) ?? []) {
+    const sessions = (arrU(getU(item, "sessions")) ?? []).filter((k): k is string => typeof k === "string" && k !== "");
+    if (!sessions.some((k) => mine.includes(k))) continue;
+    const at = getU(item, "at");
+    const error = typeof getU(item, "error") === "string" ? (getU(item, "error") as string) : "";
+    if (typeof at !== "number" || at <= 0 || error === "") continue;
+    if (best !== null && at <= best.at) continue;
+    const id = typeof getU(item, "to") === "string" ? (getU(item, "to") as string) : "";
+    const given = typeof getU(item, "toName") === "string" ? (getU(item, "toName") as string) : "";
+    const listed = named(id);
+    const toName = listed !== "" && listed !== id ? listed : given !== "" ? given : id.slice(0, 12);
+    best = { to: id, toName, error, at, sessions };
+  }
+  if (best === null) return null;
+  let cutoff = 0;
+  for (const k of mine) cutoff = Math.max(cutoff, dismissedAt(k));
+  for (const k of best.sessions) cutoff = Math.max(cutoff, dismissedAt(k));
+  if (best.at <= cutoff) return null;
+  return { to: best.to, toName: best.toName, error: best.error, at: best.at };
+}
+
 /// Kept overview progress survives a handover's disconnected interval. No update is inferred from a disconnect.
 /// `name` is the station's as its workspace has it, so people can tell which one it is.
 export function stationUpdate(overview: J, chat: J, dismissed: string | null, open: boolean, manager: boolean, name = ""): J {

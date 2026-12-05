@@ -1,4 +1,4 @@
-// A station letting go of a process the MoonBit program reads (mb-agents.ts `detach`): where a runner's socket has no
+// A station letting go of a process the reader reads (mb-agents.ts `detach`): where a runner's socket has no
 // one-way close (a Windows pipe, `platform.runnerSaysLeave`) the program asks it to close (`leave`) after what it wrote
 // before, and the next takes it up from there. The runner here is a fake that never closes on a one-way close, as a
 // pipe's cannot see one: let go without `leave`, it would keep the connection.
@@ -17,7 +17,7 @@ import { platform } from "../src/platform/index.ts";
 const until = async (f: () => boolean) => {
   while (!f()) await new Promise((r) => setTimeout(r, 20));
 };
-const skip = (process.platform === "win32" && "runner-windows.test.ts takes it up with the real runner's pipe") || (!sessionsBinaryAvailable() && "no stillfail-reader/stillfail-pion built");
+const skip = (process.platform === "win32" && "runner-windows.test.ts takes it up with the real runner's pipe") || (!sessionsBinaryAvailable() && "no stillfail-pion built");
 
 test("let go where its runner cannot see a one-way close, it is asked to leave and taken up again", { skip }, async () => {
   // Short: a Unix socket's path is 104 bytes at most on macOS.

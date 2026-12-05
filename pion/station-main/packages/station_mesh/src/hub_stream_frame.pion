@@ -1,0 +1,315 @@
+// One streams-v1 frame per binary WebSocket message (shared/hub-stream-frame.ts).
+import "base_codec"
+import "host_shim"
+import "station_common"
+
+pub let HUB_STREAMS_V1 : String = "streams-v1"
+pub let HUB_FIN : Int = 1
+pub let HUB_ZSTD : Int = 2
+pub let HUB_SSE : Int = 4
+pub let HUB_HEAD_MAX : Int = 65536
+pub let HUB_CHUNK_MAX : Int = 32768
+pub let HUB_TARGETS_MAX : Int = 1024
+pub let HUB_WINDOW : Int64 = 262144L
+pub let HUB_EXPANDED_MAX : Int = 2097152
+pub let HUB_ID_MAX : Int64 = 4294967295L
+pub let HUB_CONNECTOR_STREAM_START : Int64 = 2147483648L
+pub let HUB_CONNECTOR_FILE_MAX : Int = 50000000
+
+pub let HUB_CANCEL : Int = 0
+pub let HUB_STATION_OFFLINE : Int = 1
+pub let HUB_CLIENT_GONE : Int = 2
+pub let HUB_AUTH_REVOKED : Int = 3
+pub let HUB_WORKSPACE_LOCKED : Int = 4
+pub let HUB_FORBIDDEN : Int = 5
+pub let HUB_UNSUPPORTED : Int = 6
+pub let HUB_PROTOCOL_ERROR : Int = 7
+pub let HUB_OVERFLOW : Int = 8
+pub let HUB_INTERNAL_ERROR : Int = 9
+
+pub struct HubOpenMeta {
+  pub method : String
+  pub path : String
+  pub headers : Array[(String, String)]
+  pub credential : Option[String]
+  pub sse : Bool
+}
+
+pub struct HubResMeta {
+  pub status : Int
+  pub headers : Array[(String, String)]
+}
+
+pub enum HubPayload {
+  Open(String, String, HubOpenMeta, Bytes)
+  Res(HubResMeta, Bytes)
+  ConnectorOpen(String, String, base_codec::Json)
+  ConnectorRes(base_codec::Json, Bytes)
+  Data(Bytes)
+  Mdata(Array[Int64], Bytes)
+  Win(Int64)
+  Reset(Int, String)
+}
+
+pub struct HubFrame {
+  pub flags : Int
+  pub id : Int64
+  pub payload : HubPayload
+}
+
+fn hub_read_be(bytes : Bytes, start : Int, n : Int) -> Int64 {
+  let mut v = 0L
+  for i in start..<start + n {
+    v = (v << 8) | bytes[i].to_int().to_int64()
+  }
+  v
+}
+
+fn hub_write_be(bytes : Bytes, start : Int, n : Int, value : Int64) -> Unit {
+  for i in 0..<n {
+    bytes[start + i] = ((value >> ((n - 1 - i) * 8)) & 255L).to_int().to_byte()
+  }
+}
+
+fn hub_valid_id(id : Int64) -> Bool { id > 0L && id <= HUB_ID_MAX }
+
+pub fn hub_frame_address(bytes : Bytes) -> Option[(Int64, Int)] {
+  if bytes.length() < 8 || bytes[0].to_int() != 1 { return None }
+  Some((hub_read_be(bytes, 4, 4), hub_read_be(bytes, 2, 2).to_int()))
+}
+
+fn hub_take_field(bytes : Bytes, at : Int, width : Int) -> Result[(Bytes, Int), String] {
+  if bytes.length() - at < width { return Err("truncated Hub field length") }
+  let length = hub_read_be(bytes, at, width)
+  let start = at + width
+  if length > (bytes.length() - start).to_int64() { return Err("truncated Hub field") }
+  let end = start + length.to_int()
+  Ok((bytes.slice(start, end), end))
+}
+
+fn hub_parse_headers(j : base_codec::Json) -> Result[Array[(String, String)], String] {
+  let headers : Array[(String, String)] = []
+  match base_codec::json_get(j, "headers") {
+    Some(Arr(items)) => {
+      for item in items {
+        match item {
+          Arr(pair) if pair.length() == 2 =>
+          match (pair[0], pair[1]) {
+            (Str(k), Str(v)) => headers.push((k, v))
+            _ => return Err("invalid Hub header")
+          }
+          _ => return Err("invalid Hub header")
+        }
+      }
+    }
+    _ => return Err("invalid Hub headers")
+  }
+  Ok(headers)
+}
+
+fn hub_utf8(bytes : Bytes) -> Result[String, String] {
+  if host_shim::first_invalid_utf8_offset(bytes) >= 0 { Err("invalid UTF-8 in Hub frame") }
+  else { Ok(bytes.to_string()) }
+}
+
+fn hub_open_meta(raw : Bytes) -> Result[HubOpenMeta, String] {
+  let j = match base_codec::json_parse(hub_utf8(raw)?) {
+    Ok(v) => v
+    Err(_) => return Err("invalid OPEN metadata")
+  }
+  let method = match station_common::json_str_field(j, "method") { Some(v) => v; None => return Err("invalid Hub method") }
+  let path = match station_common::json_str_field(j, "path") { Some(v) => v; None => return Err("invalid Hub path") }
+  let headers = hub_parse_headers(j)?
+  let credential = match base_codec::json_get(j, "credential") {
+    Some(Str(text)) => Some(text)
+    None => None
+    _ => return Err("invalid Hub credential")
+  }
+  let sse = match station_common::json_bool_field(j, "sse") { Some(v) => v; None => return Err("invalid Hub sse flag") }
+  Ok(HubOpenMeta::{ method, path, headers, credential, sse })
+}
+
+fn hub_res_meta(raw : Bytes) -> Result[HubResMeta, String] {
+  let j = match base_codec::json_parse(hub_utf8(raw)?) {
+    Ok(v) => v
+    Err(_) => return Err("invalid RES metadata")
+  }
+  let status = match base_codec::json_get(j, "status") {
+    Some(Num(n, _)) if n >= 100.0 && n < 600.0 && n.to_int().to_double() == n => n.to_int()
+    _ => return Err("invalid Hub status")
+  }
+  Ok(HubResMeta::{ status, headers: hub_parse_headers(j)? })
+}
+
+pub fn hub_frame_decode(bytes : Bytes) -> Result[HubFrame, String] {
+  let (id, flags) = match hub_frame_address(bytes) { Some(v) => v; None => return Err("invalid Hub frame header") }
+  let kind = bytes[1].to_int()
+  let n = bytes.length()
+  if flags > 7 || (if kind == 4 { id != 0L } else { !hub_valid_id(id) }) { return Err("invalid Hub frame header") }
+  let payload = match kind {
+    1 if n <= HUB_HEAD_MAX => {
+      let (workspace, to_ws) = hub_take_field(bytes, 8, 2)?
+      let (station, to_station) = hub_take_field(bytes, to_ws, 2)?
+      let (meta, to_meta) = hub_take_field(bytes, to_station, 4)?
+      let ws = hub_utf8(workspace)?
+      let to = hub_utf8(station)?
+      if id >= HUB_CONNECTOR_STREAM_START && to.starts_with("$connect:") {
+        if to.length() <= 9 || to_meta != n { return Err("invalid connector OPEN target or body") }
+        let obj = match base_codec::json_parse(hub_utf8(meta)?) { Ok(Obj(f)) => base_codec::json_obj(f); _ => return Err("invalid connector OPEN metadata") }
+        HubPayload::ConnectorOpen(ws,to.slice(9,to.length()),obj)
+      } else { HubPayload::Open(ws,to,hub_open_meta(meta)?,bytes.slice(to_meta,n)) }
+    }
+    2 if n <= HUB_HEAD_MAX => {
+      let (meta, to_meta) = hub_take_field(bytes, 8, 4)?
+      if id >= HUB_CONNECTOR_STREAM_START {
+        let obj = match base_codec::json_parse(hub_utf8(meta)?) { Ok(Obj(f)) => base_codec::json_obj(f); _ => return Err("invalid connector response metadata") }
+        HubPayload::ConnectorRes(obj, bytes.slice(to_meta, n))
+      } else { HubPayload::Res(hub_res_meta(meta)?, bytes.slice(to_meta, n)) }
+    }
+    3 if n - 8 <= HUB_CHUNK_MAX => HubPayload::Data(bytes.slice(8, n))
+    4 if n >= 10 => {
+      let count = hub_read_be(bytes, 8, 2).to_int()
+      let at = 10 + count * 4
+      if count < 1 || count > HUB_TARGETS_MAX || n < at || n - at > HUB_CHUNK_MAX { return Err("invalid MDATA targets") }
+      let targets : Array[Int64] = []
+      for i in 0..<count {
+        let target = hub_read_be(bytes, 10 + i * 4, 4)
+        if !hub_valid_id(target) { return Err("invalid MDATA stream id") }
+        targets.push(target)
+      }
+      HubPayload::Mdata(targets, bytes.slice(at, n))
+    }
+    5 if n == 12 => HubPayload::Win(hub_read_be(bytes, 8, 4))
+    6 if n >= 10 && n <= 266 => {
+      let code = hub_read_be(bytes, 8, 2).to_int()
+      if code > HUB_INTERNAL_ERROR { return Err("invalid Hub reset code") }
+      HubPayload::Reset(code, hub_utf8(bytes.slice(10, n))?)
+    }
+    _ => return Err("invalid Hub frame payload")
+  }
+  Ok(HubFrame::{ flags, id, payload })
+}
+
+fn hub_field(value : Bytes, width : Int) -> Bytes {
+  let length = Bytes::new(width)
+  hub_write_be(length, 0, width, value.length().to_int64())
+  station_common::bytes_concat_all([length, value])
+}
+
+fn hub_headers_json(headers : Array[(String, String)]) -> base_codec::Json {
+  let h : Array[base_codec::Json] = []
+  for pair in headers { h.push(base_codec::json_arr([s(pair.0), s(pair.1)])) }
+  base_codec::json_arr(h)
+}
+
+pub fn hub_frame_encode(frame : HubFrame) -> Result[Bytes, String] {
+  let (kind, payload) = match frame.payload {
+    Open(workspace, station, m, body) => {
+      let fields = [("method", s(m.method)), ("path", s(m.path)), ("headers", hub_headers_json(m.headers))]
+      match m.credential {
+        Some(value) => fields.push(("credential", s(value)))
+        None => ()
+      }
+      fields.push(("sse", base_codec::json_bool(m.sse)))
+      let meta = base_codec::json_stringify(base_codec::json_obj(fields)).to_bytes()
+      let w = workspace.to_bytes()
+      let t = station.to_bytes()
+      if 16 + w.length() + t.length() + meta.length() + body.length() > HUB_HEAD_MAX { return Err("OPEN too large") }
+      (1, station_common::bytes_concat_all([hub_field(w, 2), hub_field(t, 2), hub_field(meta, 4), body]))
+    }
+    Res(m, body) => {
+      let meta = base_codec::json_stringify(base_codec::json_obj([
+        ("status", base_codec::json_int(m.status)), ("headers", hub_headers_json(m.headers)),
+      ])).to_bytes()
+      if 12 + meta.length() + body.length() > HUB_HEAD_MAX { return Err("RES too large") }
+      (2, station_common::bytes_concat_all([hub_field(meta, 4), body]))
+    }
+    ConnectorOpen(workspace, connect, metadata) => {
+      let w = workspace.to_bytes()
+      let t = ("$connect:" + connect).to_bytes()
+      let meta = base_codec::json_stringify(metadata).to_bytes()
+      if frame.id < HUB_CONNECTOR_STREAM_START || 16 + w.length() + t.length() + meta.length() > HUB_HEAD_MAX { return Err("Invalid Hub connector OPEN") }
+      (1, station_common::bytes_concat_all([hub_field(w, 2), hub_field(t, 2), hub_field(meta, 4)]))
+    }
+    ConnectorRes(metadata, body) => {
+      let meta = base_codec::json_stringify(metadata).to_bytes()
+      if frame.id < HUB_CONNECTOR_STREAM_START || 12 + meta.length() + body.length() > HUB_HEAD_MAX { return Err("Invalid Hub connector RES") }
+      (2, station_common::bytes_concat_all([hub_field(meta, 4), body]))
+    }
+    Data(body) => {
+      if body.length() > HUB_CHUNK_MAX { return Err("DATA too large") }
+      (3, body)
+    }
+    Mdata(ids, body) => {
+      if ids.length() < 1 || ids.length() > HUB_TARGETS_MAX || body.length() > HUB_CHUNK_MAX { return Err("MDATA too large") }
+      let targets = Bytes::new(2 + ids.length() * 4)
+      hub_write_be(targets, 0, 2, ids.length().to_int64())
+      for i in 0..<ids.length() {
+        if !hub_valid_id(ids[i]) { return Err("invalid MDATA stream id") }
+        hub_write_be(targets, 2 + i * 4, 4, ids[i])
+      }
+      (4, station_common::bytes_concat_all([targets, body]))
+    }
+    Win(credit) => {
+      if credit < 0L || credit > HUB_ID_MAX { return Err("invalid credit") }
+      let data = Bytes::new(4)
+      hub_write_be(data, 0, 4, credit)
+      (5, data)
+    }
+    Reset(code, reason) => {
+      let text = reason.to_bytes()
+      if code < 0 || code > HUB_INTERNAL_ERROR || text.length() > 256 { return Err("invalid reset") }
+      let data = Bytes::new(2)
+      hub_write_be(data, 0, 2, code.to_int64())
+      (6, station_common::bytes_concat_all([data, text]))
+    }
+  }
+  if frame.flags < 0 || frame.flags > 7 || (if kind == 4 { frame.id != 0L } else { !hub_valid_id(frame.id) }) { return Err("invalid Hub frame header") }
+  let header = Bytes::new(8)
+  header[0] = 1.to_byte()
+  header[1] = kind.to_byte()
+  hub_write_be(header, 2, 2, frame.flags.to_int64())
+  hub_write_be(header, 4, 4, frame.id)
+  Ok(station_common::bytes_concat_all([header, payload]))
+}
+
+// Bound the decoder's window and require one complete RFC 8878 frame.
+pub fn hub_zstd_frame(bytes : Bytes) -> Bool {
+  if bytes.length() < 8 || hub_zstd_octet(bytes, 0) != 40 || hub_zstd_octet(bytes, 1) != 181 ||
+  hub_zstd_octet(bytes, 2) != 47 || hub_zstd_octet(bytes, 3) != 253 { return false }
+  let descriptor = hub_zstd_octet(bytes, 4)
+  if (descriptor & 8) != 0 { return false }
+  let single = (descriptor & 32) != 0
+  let checksum = (descriptor & 4) != 0
+  let mut at = 5
+  if !single {
+    let window = hub_zstd_octet(bytes, at)
+    let exponent = 10 + (window >> 3)
+    if exponent > 21 { return false }
+    let base = 1 << exponent
+    if base + (base / 8) * (window & 7) > HUB_EXPANDED_MAX { return false }
+    at += 1
+  }
+  at += [0, 1, 2, 4][descriptor & 3]
+  let size_code = descriptor >> 6
+  let width = if size_code == 0 { if single { 1 } else { 0 } } else { 1 << size_code }
+  if at + width > bytes.length() { return false }
+  let mut length = 0
+  for i in 0..<width {
+    length = length * 256 + hub_zstd_octet(bytes, at + width - i - 1)
+    if length > HUB_EXPANDED_MAX { return false }
+  }
+  if width == 2 && length + 256 > HUB_EXPANDED_MAX { return false }
+  at += width
+  while at + 3 <= bytes.length() {
+    let header = hub_zstd_octet(bytes, at) | (hub_zstd_octet(bytes, at + 1) << 8) | (hub_zstd_octet(bytes, at + 2) << 16)
+    let kind = (header >> 1) & 3
+    let size = header >> 3
+    if kind == 3 || size > 131072 { return false }
+    at += 3 + (if kind == 1 { 1 } else { size })
+    if (header & 1) != 0 { return at + (if checksum { 4 } else { 0 }) == bytes.length() }
+  }
+  false
+}
+
+fn hub_zstd_octet(bytes : Bytes, at : Int) -> Int { bytes[at].to_int() & 255 }

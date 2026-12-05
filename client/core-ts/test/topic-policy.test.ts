@@ -16,6 +16,7 @@ import {
 const EXPECTED_SENSITIVE = [
   "accounts",
   "admin",
+  "adminHubLoad",
   "adminItem",
   "adminList",
   "adminOverview",
@@ -30,6 +31,7 @@ const EXPECTED_SENSITIVE = [
   "machineLoginScreen",
   "machineLogins",
   "memberships",
+  "passwords",
   "rigs",
   "slackTokens",
   "vaultItems",
@@ -72,10 +74,10 @@ const EXPECTED_VIEWS_KEPT: Record<string, number> = {
   profilesOverview: 4,
   project: 16,
   projects: 8,
-  railCard: 16,
   releases: 4,
   station: 16,
   tags: 8,
+  usageWorkload: 8,
 };
 
 const EXPECTED_B2B_POLICY_GATED = [
@@ -86,13 +88,14 @@ const EXPECTED_B2B_POLICY_GATED = [
   "presets",
   "profilesOverview",
   "releases",
+  "usageWorkload",
 ];
 
 describe("topic-policy SSOT", () => {
-  it("matches TOPICS bidirectionally across all 125 protocol topics", () => {
+  it("matches TOPICS bidirectionally across all 129 protocol topics", () => {
     const protocolKeys = Object.keys(TOPICS).sort();
     const policyKeys = Object.keys(TOPIC_POLICY).sort();
-    assert.equal(protocolKeys.length, 125);
+    assert.equal(protocolKeys.length, 129);
     assert.deepEqual(policyKeys, protocolKeys);
     assert.deepEqual([...TOPIC_NAMES].sort(), protocolKeys);
     for (const name of protocolKeys) {
@@ -127,9 +130,9 @@ describe("topic-policy SSOT", () => {
     );
   });
 
-  it("enforces all 21 unconditional sensitive topics and stationPart byParam branches", () => {
+  it("enforces all 23 unconditional sensitive topics and stationPart byParam branches", () => {
     const sensitive = [...topicsWhere((p) => p.retention === "sensitive")].sort();
-    assert.equal(sensitive.length, 21);
+    assert.equal(sensitive.length, 23);
     assert.deepEqual(sensitive, EXPECTED_SENSITIVE);
     for (const name of EXPECTED_SENSITIVE) {
       for (const topicPolicy of [true, false]) {
@@ -170,6 +173,26 @@ describe("topic-policy SSOT", () => {
       assert.equal(ev.sensitive, false);
       assert.equal(ev.keep, 24);
       assert.equal(ev.showKept, true);
+    }
+
+    // stationMove byParam branches: overview banner (`to: ""`) uses SWR under topicPolicy, interactive target stays live
+    const moveOverviewOn = evaluateTopicPolicy("stationMove", { station: "w1/s1", to: "" }, { topicPolicy: true });
+    assert.equal(moveOverviewOn.retention, "swr");
+    assert.equal(moveOverviewOn.sensitive, false);
+    assert.equal(moveOverviewOn.keep, 8);
+    assert.equal(moveOverviewOn.showKept, true);
+    const moveOverviewOff = evaluateTopicPolicy("stationMove", { station: "w1/s1", to: "" }, { topicPolicy: false });
+    assert.equal(moveOverviewOff.retention, "live");
+    assert.equal(moveOverviewOff.keep, 0);
+    assert.equal(moveOverviewOff.showKept, false);
+    for (const params of [{ station: "w1/s1", to: "w1/s2" }, { station: "w1/s1" }]) {
+      for (const topicPolicy of [true, false]) {
+        const ev = evaluateTopicPolicy("stationMove", params, { topicPolicy });
+        assert.equal(ev.retention, "live");
+        assert.equal(ev.sensitive, false);
+        assert.equal(ev.keep, 0);
+        assert.equal(ev.showKept, false);
+      }
     }
   });
 
@@ -327,6 +350,7 @@ describe("topic-policy SSOT", () => {
       ["otherPresets", 8],
       ["releases", 4],
       ["fonts", 4],
+      ["usageWorkload", 8],
     ] as const) {
       const ev = evaluateTopicPolicy(name, { scope: "w1" });
       assert.equal(ev.retention, "swr");

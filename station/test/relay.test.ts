@@ -16,6 +16,7 @@ import { installLegacyEdits, legacyEditDrain, legacyEditStep } from "./reference
 import { addClientColumn, repairMergedEditLookup } from "../src/store/schema.ts";
 import { Store } from "../src/store/store.ts";
 import { Rig, message, settle, testClock, type Setup } from "./hub-fakes.ts";
+import { codeProblems } from "./notice-code-check.ts";
 import { FakeSlack } from "./slack-fake.ts";
 
 /// Who relays the chats here.
@@ -117,6 +118,18 @@ test("relaying starts the conversation there, makes it the agent's, says so wher
   const back = r.said(thread.id).at(-1)!;
   assert.equal(back.authorKind, "station");
   assert.ok(back.text.startsWith("↗ ") && back.text.includes("Ada") && back.text.includes("[#cue-dev](https://acme.slack.com/archives/C1/p1700000100)"), back.text);
+  // (each kept with its code: the opening of the new thread resting at the end of the station's words, where the note follows)
+  const opened = r.store.entriesBefore(there.id, null, 1)[0]!;
+  const chatLink = `https://ember.test/o/ws/st/${key.replaceAll(":", "%3A")}`;
+  assert.deepEqual(opened.noticeCode, {
+    key: "station.relay.opening",
+    args: { who: "Ada", chat: { key: "station.relay.linked", args: { label: { key: "station.chat.untitled" }, link: chatLink } } },
+    restAt: opened.text!.length - "@Bo could you look?".length,
+  });
+  assert.deepEqual(codeProblems(opened.noticeCode, opened.text!), []);
+  const relayed = r.store.entriesBefore(thread.id, null, 1)[0]!;
+  assert.deepEqual(relayed.noticeCode, { key: "station.relay.relayed", args: { who: "Ada", place: { key: "station.relay.linked", args: { label: "#cue-dev", link: "https://acme.slack.com/archives/C1/p1700000100" } } } });
+  assert.deepEqual(codeProblems(relayed.noticeCode, relayed.text!), []);
   // The agent is told, and posts there with chat_post.
   await settle();
   const told = r.claude.last().prompts.at(-1)!;
@@ -131,6 +144,13 @@ test("relaying starts the conversation there, makes it the agent's, says so wher
   assert.equal(r.chat.posts.length, posts, "not a reply");
   assert.deepEqual(r.chat.edits, [[{ channel: "C1", threadTs: "1700.000100" }, "1700.000100", `${begun[0]![1]}\n\nContext: …`]]);
   assert.deepEqual(r.said(there.id).map((m) => [m.authorKind, m.text]), [["station", `${begun[0]![1]}\n\nContext: …`]]);
+  // (the edit keeps the opening's code, the note and the post after the station's words both quoted as they are, so a
+  // reader goes on reading the station's words in their own language)
+  const into = r.store.entriesBefore(there.id, null, 1)[0]!;
+  assert.equal(into.kind, "edit");
+  assert.equal(into.text, `${begun[0]![1]}\n\nContext: …`);
+  assert.deepEqual(into.noticeCode, opened.noticeCode);
+  assert.deepEqual(codeProblems(into.noticeCode, into.text!), []);
   // The next is a reply.
   assert.equal(await r.call(key, "chat_post", { to: "C1/1700.000100", text: "More" }), "Posted to C1/1700.000100.");
   assert.deepEqual(r.chat.posts.at(-1), [{ channel: "C1", threadTs: "1700.000100" }, "More"]);
@@ -208,10 +228,27 @@ test("a relayed chat's first post is a reply where it would not fit in the stati
   assert.equal(r.chat.edits.length, 0);
   assert.equal(r.hub.openings.size, 0, "only the first post is taken");
   // Another agent's post there is its own.
-  r.hub.openings.set(r.thread("C1", "1700.000100").id, { session: "someone-else", ts: "1700.000100" });
+  r.hub.openings.set(r.thread("C1", "1700.000100").id, { session: "someone-else", ts: "1700.000100", text: "", notice: { key: "station.relay.opening" } });
   await r.call(key, "chat_post", { to: "C1/1700.000100", text: "short" });
   assert.equal(r.chat.lastText(), "short");
   assert.equal(r.chat.edits.length, 0);
+  await r.close();
+});
+
+test("a relayed chat's first post going into an opening with no note keeps its code, resting where the post begins", async () => {
+  const { r, begun } = relayRig();
+  const [key, thread] = await newSession(r.hub, { runtime: "claude", createdBy: "ada@x.com" });
+  await relay(r.hub, thread, ADA, { connect: "cl", channel: "C1" }, "");
+  await settle();
+  const there = r.thread("C1", "1700.000100");
+  const opening = r.store.entriesBefore(there.id, null, 1)[0]!;
+  assert.equal(opening.noticeCode?.restAt, undefined);
+  await r.call(key, "chat_post", { to: "C1/1700.000100", text: "Context: …" });
+  const into = r.store.entriesBefore(there.id, null, 1)[0]!;
+  assert.equal(into.kind, "edit");
+  assert.equal(into.text, `${begun[0]![1]}\n\nContext: …`);
+  assert.deepEqual(into.noticeCode, { ...opening.noticeCode, restAt: begun[0]![1].length + 2 });
+  assert.deepEqual(codeProblems(into.noticeCode, into.text!), []);
   await r.close();
 });
 
@@ -221,6 +258,12 @@ test("the station's first message there mentions who relayed it, where the platf
   r.chat.people.set("ada@x.com", "UADA");
   await relay(r.hub, thread, ADA, { connect: "cl", channel: "C1" }, "");
   assert.equal(begun[0]![1], tr(stationLang(), "station.relay.opening", { who: "<@UADA>", chat: begun[0]![1].match(/\[.*\]\(.*\)/)![0] }));
+  // (no note after it: the code rests nowhere)
+  const bare = r.store.entriesBefore(r.thread("C1", "1700.000100").id, null, 1)[0]!;
+  assert.equal(bare.noticeCode?.key, "station.relay.opening");
+  assert.deepEqual(bare.noticeCode?.args?.who, "<@UADA>");
+  assert.equal(bare.noticeCode?.restAt, undefined);
+  assert.deepEqual(codeProblems(bare.noticeCode, bare.text!), []);
   // The chat it came from names them as still.fail does.
   assert.ok(r.said(thread.id).at(-1)!.text.includes("Ada"));
   // One the platform has no account for is named.
@@ -287,6 +330,9 @@ test("relaying to a Slack thread by a message's link joins that thread: the stat
   assert.deepEqual(r.store.threadSessions(r.thread("C1", "1650000000.000100").id).map((m) => m.session), [key]);
   const back = r.said(thread.id).at(-1)!.text;
   assert.ok(back.includes(`[${tr(stationLang(), "station.relay.threadIn", { place: "#cue-dev" })}](https://acme.slack.com/archives/C1/p1650000000000100)`), back);
+  const joined = r.store.entriesBefore(thread.id, null, 1)[0]!;
+  assert.deepEqual(joined.noticeCode?.args?.place, { key: "station.relay.linked", args: { label: { key: "station.relay.threadIn", args: { place: "#cue-dev" } }, link: "https://acme.slack.com/archives/C1/p1650000000000100" } });
+  assert.deepEqual(codeProblems(joined.noticeCode, joined.text!), []);
   await settle();
   assert.ok(r.claude.last().prompts.at(-1)!.includes("conversations.replies"), "told to read what was said there");
   await assert.rejects(relay(r.hub, thread, ADA, { link: "https://acme.slack.com/archives/C1/p1650000000000100" }, ""), /in that thread already/);

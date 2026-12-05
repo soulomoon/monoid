@@ -57,7 +57,7 @@ fn failed(error: impl std::fmt::Display) -> napi::Error {
 /// iroh's own (5 s, 15 s; 30 s for a relay's) held a connection on a way that was gone that long (a relay down, a path
 /// punched through that stopped answering), every stream on it waiting.
 const PATH_KEEP_ALIVE: Duration = Duration::from_secs(1);
-const PATH_IDLE: Duration = Duration::from_secs(3);
+const PATH_IDLE: Duration = Duration::from_secs(6);
 /// How long a connection may hear nothing before it is given up: with iroh's 30 s, a phone's app frozen in the background
 /// that long came back to every link timed out and dialled each anew (2026-11-08). The peers take the lower of theirs.
 const CONNECTION_IDLE_MS: u32 = 10 * 60_000;
@@ -121,6 +121,9 @@ pub struct Options {
     pub congestion: Option<String>,
     /// The DSCP (1 to 63) every iroh packet of this process is marked with from this bind on (dscp.rs); none: unmarked.
     pub dscp: Option<u32>,
+    /// The relay token still.fail's relays ask of this endpoint (cloud/src/grants.ts `signRelayToken`), on every relay
+    /// from the first connect; none: relays that ask for one refuse it once they enforce it.
+    pub relay_token: Option<String>,
 }
 
 #[napi(object)]
@@ -143,6 +146,10 @@ pub struct Endpoint {
     held: Arc<StdMutex<(u32, Vec<iroh::endpoint::Incoming>)>>,
     /// The connections whose handshakes are done, as each finishes (`accept`), once one was first asked for.
     accepted: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<IrohConnection>>>>,
+    /// The latest relay token (bound with, or brought by `insert_relay`): every relay inserted carries it.
+    relay_token: Arc<StdMutex<Option<String>>>,
+    /// The latest forwarding entrances (`(entry, relay)`, bound with or set since): a relay inserted keeps its own.
+    entries: StdMutex<Vec<(RelayUrl, RelayUrl)>>,
     /// Relay URLs permitted in DHT/mDNS address lookup responses for `lookup: true` client endpoints.
     lookup_relays: Option<Arc<StdRwLock<BTreeSet<RelayUrl>>>>,
 }
@@ -277,6 +284,15 @@ pub async fn bind(options: Options) -> napi::Result<Endpoint> {
 }
 
 /// `insecure`: relays whose certificates are not checked (the tests' own, self-signed, on this machine).
+/// A relay's config: its forwarding entrances and, when there is one, the endpoint's relay token.
+fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = RelayUrl>, token: Option<&str>) -> iroh::RelayConfig {
+    let config = iroh::RelayConfig::from(url.clone()).with_entries(entries);
+    match token {
+        Some(token) => config.with_auth_token(token),
+        None => config,
+    }
+}
+
 async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) -> napi::Result<Endpoint> {
     dscp::apply(options.dscp).map_err(failed)?;
     let bytes: [u8; 32] = options.secret_key.as_ref().try_into().map_err(|_| failed("the key is not 32 bytes"))?;
@@ -297,11 +313,14 @@ async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) 
     } else {
         None
     };
+    let relay_token = options.relay_token.clone().filter(|t| !t.is_empty());
     let relay_map = iroh::RelayMap::from_iter(relays.iter().map(|relay| {
-        iroh::RelayConfig::from(relay.clone()).with_entries(entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()))
+        relay_config(relay, entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()), relay_token.as_deref())
     }));
-    let transport = transport(options.congestion.as_deref().unwrap_or("cubic"))?;
+    let transport = transport(options.congestion.as_deref().unwrap_or("bbr"))?;
     let mesh = mesh::Scopes::default();
+    // (its mesh scopes' endpoints carry its relay token too, handed on to their own keys)
+    mesh.set_relay_token(&key, relay_token.clone()).await;
     let mut builder = IrohEndpoint::builder(Minimal)
         .add_custom_transport(mesh.hub.clone())
         .path_selector(Arc::new(mesh_transport::selection::Selector::new(mesh.hub.clone())))
@@ -339,7 +358,7 @@ async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) 
             builder = builder.address_lookup(Optional("the DHT", FilteredLookup(None, iroh_mainline_address_lookup::DhtAddressLookup::builder().dht_builder(dht()).secret_key(key))));
         }
     }
-    Ok(Endpoint { inner: builder.bind().await.map_err(failed)?, mesh, keepers: Arc::default(), homes: StdMutex::new(relays.clone()), bound: relays, held: Arc::default(), accepted: Arc::default(), lookup_relays })
+    Ok(Endpoint { inner: builder.bind().await.map_err(failed)?, mesh, keepers: Arc::default(), homes: StdMutex::new(relays.clone()), bound: relays, held: Arc::default(), accepted: Arc::default(), lookup_relays, relay_token: Arc::new(StdMutex::new(relay_token)), entries: StdMutex::new(entries) })
 }
 
 #[napi(object)]
@@ -433,10 +452,21 @@ impl Endpoint {
         self.inner.home_relay_status().get().first().map(|s| s.url().to_string())
     }
 
+    /// A relay put in (again), with the endpoint's relay token: a `token` given is the endpoint's from now on, for every
+    /// relay inserted after it too.
     #[napi]
-    pub async fn insert_relay(&self, url: String) -> napi::Result<()> {
+    pub async fn insert_relay(&self, url: String, token: Option<String>) -> napi::Result<()> {
         let url = relay_url(&url)?;
-        self.inner.insert_relay(url.clone(), Arc::new(iroh::RelayConfig::from(url.clone()))).await;
+        let token = {
+            let mut kept = self.relay_token.lock().unwrap();
+            if let Some(token) = token.filter(|t| !t.is_empty()) {
+                *kept = Some(token);
+            }
+            kept.clone()
+        };
+        let matching: Vec<RelayUrl> = self.entries.lock().unwrap().iter().filter(|(_, target)| target == &url).map(|(entry, _)| entry.clone()).collect();
+        self.inner.insert_relay(url.clone(), Arc::new(relay_config(&url, matching, token.as_deref()))).await;
+        self.mesh.set_relay_token(self.inner.secret_key(), token).await;
         // (one it was bound with is home again: iroh's relay transport bound for it takes it back)
         let mut homes = self.homes.lock().unwrap();
         if self.bound.contains(&url) && !homes.contains(&url) {
@@ -506,9 +536,13 @@ impl Endpoint {
             }
             named
         });
+        // (each hold's keeper given the endpoint's relay token as it is then, handed on to it)
+        let held = self.relay_token.clone();
+        let token: keep::Token = Arc::new(move || held.lock().unwrap().clone());
         for relay in relays {
             let endpoint = self.inner.clone();
-            keepers.entry(relay.to_string()).or_insert_with(|| napi::bindgen_prelude::spawn(keep::keep(endpoint, relay)));
+            let token = token.clone();
+            keepers.entry(relay.to_string()).or_insert_with(|| napi::bindgen_prelude::spawn(keep::keep(endpoint, relay, token)));
         }
         Ok(())
     }
@@ -592,9 +626,13 @@ impl Endpoint {
     #[napi]
     pub async fn set_relay_entries(&self, entries: Vec<RelayEntry>) -> napi::Result<()> {
         let mut grouped = BTreeMap::<RelayUrl, Vec<RelayUrl>>::new();
+        let mut pairs = Vec::new();
         for entry in entries {
-            grouped.entry(relay_url(&entry.relay)?).or_default().push(relay_url(&entry.entry)?);
+            let (target, entrance) = (relay_url(&entry.relay)?, relay_url(&entry.entry)?);
+            pairs.push((entrance.clone(), target.clone()));
+            grouped.entry(target).or_default().push(entrance);
         }
+        *self.entries.lock().unwrap() = pairs;
         if let Some(allowed) = &self.lookup_relays {
             let mut guard = allowed.write().unwrap();
             for (relay, list) in &grouped {
@@ -608,8 +646,8 @@ impl Endpoint {
 
     /// The network changed (a phone's, after it slept): its sockets and relay connection looked at anew.
     #[napi]
-    pub async fn network_change(&self) {
-        self.inner.network_change().await;
+    pub async fn network_change(&self, reconnect_relays: Option<bool>) {
+        self.inner.wake(reconnect_relays.unwrap_or(false)).await;
     }
 
     /// Its home relays, and whether it is connected to each now (and held inactive there for another endpoint of its id).
@@ -624,7 +662,8 @@ impl Endpoint {
     #[napi]
     pub async fn probe_relay(&self, url: String) -> napi::Result<ProbeRelayResult> {
         let relay = relay_url(&url)?;
-        Ok(ProbeRelayResult::of(keep::probe(&self.inner, &relay).await))
+        let token = self.relay_token.lock().unwrap().clone();
+        Ok(ProbeRelayResult::of(keep::probe(&self.inner, &relay, token).await))
     }
 
     /// Whether its streams take a view's frames as datagrams (`Stream.receiveMediaDatagrams`): an addon from before has
@@ -1411,6 +1450,7 @@ mod tests {
                 relay_only: None,
                 congestion: None,
                 dscp: None,
+                relay_token: None,
             };
             let station = bind_with(options, true).await.unwrap();
             let peer = IrohEndpoint::builder(Minimal)
@@ -1599,6 +1639,7 @@ mod tests {
                 relay_only: Some(false),
                 congestion: None,
                 dscp: None,
+                relay_token: None,
             },
             true,
         )
@@ -1628,6 +1669,7 @@ mod tests {
                 relay_only: Some(false),
                 congestion: None,
                 dscp: None,
+                relay_token: None,
             },
             true,
         )
@@ -1636,6 +1678,81 @@ mod tests {
         station.inner.insert_relay(unlisted.clone(), Arc::new(iroh::RelayConfig::from(unlisted.clone()))).await;
         assert!(station.inner.remove_relay(&unlisted).await.is_some(), "unrestricted station endpoint must still admit inserted relays");
         station.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_relay_keeps_the_relays_entrances() {
+        let r1 = relay_url("https://relay-a.example.test/").unwrap();
+        let entry = relay_url("https://entry-a.example.test:8443/").unwrap();
+        let entry2 = relay_url("https://entry-b.example.test:8443/").unwrap();
+        let station = bind_with(
+            Options {
+                secret_key: vec![24u8; 32].into(),
+                alpns: vec![],
+                relay_urls: vec![r1.to_string()],
+                relay_entries: Some(vec![RelayEntry { entry: entry.to_string(), relay: r1.to_string() }]),
+                relay_allowlist: None,
+                allow_public_relays: None,
+                discovery: Some(false),
+                dht: None,
+                bind_addr: Some("127.0.0.1:0".into()),
+                lookup: Some(false),
+                relay_only: Some(true),
+                congestion: None,
+                dscp: None,
+                relay_token: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        // Put in again (a new token): its entrances as bound kept.
+        station.insert_relay(r1.to_string(), Some("t".into())).await.unwrap();
+        assert_eq!(station.inner.remove_relay(&r1).await.unwrap().entries, vec![entry.clone()]);
+        // Entrances changed, then put in again: the latest kept.
+        station.set_relay_entries(vec![RelayEntry { entry: entry2.to_string(), relay: r1.to_string() }]).await.unwrap();
+        station.insert_relay(r1.to_string(), None).await.unwrap();
+        assert_eq!(station.inner.remove_relay(&r1).await.unwrap().entries, vec![entry2]);
+        station.close().await;
+    }
+
+    #[tokio::test]
+    async fn relay_token_rides_every_relay_config() {
+        let r1 = relay_url("https://relay-a.example.test/").unwrap();
+        let r2 = relay_url("https://relay-b.example.test/").unwrap();
+        let r3 = relay_url("https://relay-c.example.test/").unwrap();
+        let options = |relay_token: Option<String>| Options {
+            secret_key: vec![23u8; 32].into(),
+            alpns: vec![],
+            relay_urls: vec![r1.to_string(), r2.to_string()],
+            relay_entries: None,
+            relay_allowlist: None,
+            allow_public_relays: None,
+            discovery: Some(false),
+            dht: None,
+            bind_addr: Some("127.0.0.1:0".into()),
+            lookup: Some(false),
+            relay_only: Some(true),
+            congestion: None,
+            dscp: None,
+            relay_token,
+        };
+        let station = bind_with(options(Some("t-bound".into())), true).await.unwrap();
+        // Bound with it: on every relay from its first connect.
+        assert_eq!(station.inner.remove_relay(&r2).await.unwrap().auth_token.as_deref(), Some("t-bound"));
+        // A token brought by one insert: on that relay and every one inserted after it.
+        station.insert_relay(r1.to_string(), Some("t-new".into())).await.unwrap();
+        assert_eq!(station.inner.remove_relay(&r1).await.unwrap().auth_token.as_deref(), Some("t-new"));
+        station.insert_relay(r3.to_string(), None).await.unwrap();
+        assert_eq!(station.inner.remove_relay(&r3).await.unwrap().auth_token.as_deref(), Some("t-new"));
+        station.close().await;
+
+        // Bound without one, an empty one brings none.
+        let bare = bind_with(options(None), true).await.unwrap();
+        bare.insert_relay(r3.to_string(), Some(String::new())).await.unwrap();
+        assert_eq!(bare.inner.remove_relay(&r1).await.unwrap().auth_token, None);
+        assert_eq!(bare.inner.remove_relay(&r3).await.unwrap().auth_token, None);
+        bare.close().await;
     }
 
     #[tokio::test]

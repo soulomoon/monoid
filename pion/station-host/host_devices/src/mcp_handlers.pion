@@ -1,0 +1,416 @@
+import "base_codec"
+import "grant_proto"
+import "host_runtime"
+import "net"
+import "rig_use_proto"
+import "station_rig"
+
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn json_str_field(obj : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(obj, key) {
+    Some(Str(s)) => s.trim()
+    _ => ""
+  }
+}
+
+fn parse_mcp_use_timeout(args : base_codec::Json) -> Result[(String, Int64), String] {
+  match base_codec::json_get(args, "timeout") {
+    None => Ok(("idle", 3600L))
+    Some(Null) => Ok(("idle", 3600L))
+    Some(tobj) => match tobj {
+      Obj(_) => {
+        let kind = json_str_field(tobj, "kind")
+        if kind != "idle" && kind != "fixed" {
+          return Err("timeout.kind must be 'idle' or 'fixed'")
+        }
+        let secs = match base_codec::json_get(tobj, "seconds") {
+          Some(Num(f, _)) => {
+            let n = f.to_int64()
+            if n.to_double() != f {
+              return Err("timeout.seconds must be an integer")
+            }
+            n
+          }
+          _ => return Err("timeout.seconds is required")
+        }
+        if secs < 60L || secs > 2592000L || secs % 60L != 0L {
+          return Err("timeout.seconds must be whole minutes between 60 and 2592000")
+        }
+        Ok((kind, secs))
+      }
+      _ => Err("timeout must be an object {kind, seconds}")
+    }
+  }
+}
+
+fn enrich_granted_phone_json(
+  store : DevicesStore,
+  rec : grant_proto::PhoneRequestRecord,
+  serial : String,
+  adb_state : String,
+  server_port : Int,
+) -> String {
+  let shown = phone_request_shown_json(store, rec)
+  match base_codec::json_parse(shown) {
+    Ok(Obj(fs)) => {
+      let next : Array[(String, base_codec::Json)] = []
+      for p in fs {
+        if p.0 != "serial" && p.0 != "adb" && p.0 != "serverPort" && p.0 != "adbArgs" { next.push(p) }
+      }
+      next.push(("serial", base_codec::json_str(serial)))
+      next.push(("adb", base_codec::json_str(adb_state)))
+      if server_port > 0 {
+        next.push(("serverPort", base_codec::json_int(server_port)))
+        next.push(("adbArgs", base_codec::json_arr([
+          base_codec::json_str("-P"),
+          base_codec::json_str(server_port.to_string()),
+          base_codec::json_str("-s"),
+          base_codec::json_str(serial),
+        ])))
+      } else {
+        next.push(("serverPort", base_codec::json_null()))
+      }
+      base_codec::json_stringify(base_codec::json_obj(next))
+    }
+    _ => shown
+  }
+}
+
+fn handle_resolve_authorized_phone(
+  store : DevicesStore,
+  phones : Map[String, ActivePhone],
+  now_ms : Int64,
+  now_secs : Int64,
+  session : String,
+  workspace : String,
+  device : String,
+  reply : Channel[Result[(String, String), String]],
+) -> Unit {
+  let live = match store.load_live_phone_grants_for_session(session, now_ms) {
+    Ok(gs) => gs
+    Err(e) => { let _ = reply.send(Err("grant check failed: " + e)); return }
+  }
+  let target = device.trim()
+  let target_lc = ascii_lower(target)
+  for g in live {
+    if store.session_workspace(g.session) != Ok(Some(workspace)) { continue }
+    match store.is_phone_grant_revoked(g.owner, g.id, now_secs) {
+      Ok(true) => continue
+      _ => ()
+    }
+    let owner_lc = ascii_lower(g.owner)
+    for k in phones.keys() {
+      match phones.get(k) {
+        Some(ph) if ph.alive.load() != 0 && ph.workspace == workspace && ascii_lower(ph.owner_email) == owner_lc => {
+          let matched = target == "" || owner_lc == target_lc || ph.serial == target || ph.device_name == target || ph.key == target
+          if matched {
+            let _ = reply.send(Ok((own_str(ph.key), own_str(g.id))))
+            return
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  let _ = reply.send(Err("this chat holds no live grant for an online phone in workspace"))
+}
+
+fn handle_ask_phone_grant_for_mcp(
+  w : World,
+  s : Scope,
+  actor_mailbox : host_runtime::Mailbox[DeviceCommand],
+  store : DevicesStore,
+  doors : Map[String, ActiveDoor],
+  grant_server_pids : Mutex[Map[String, Int]],
+  phones : Map[String, ActivePhone],
+  event_subs : Array[DeviceEventsQueue],
+  seq : Int64,
+  session : String,
+  workspace : String,
+  requester : String,
+  device : String,
+  reason : String,
+  at_ms : Int64,
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  if workspace == "" {
+    let _ = reply.send(Err("workspace is required"))
+    return
+  }
+  let target = device.trim()
+  let target_lc = ascii_lower(target)
+  let req_lc = ascii_lower(requester.trim())
+  if target == "" && req_lc == "" {
+    let _ = reply.send(Err("device or session requester email is required"))
+    return
+  }
+  let mut matched_phone : Option[ActivePhone] = None
+  for k in phones.keys() {
+    match phones.get(k) {
+      Some(ph) if ph.alive.load() != 0 && ph.workspace == workspace => {
+        let owner_lc = ascii_lower(ph.owner_email)
+        let matched = if target == "" {
+          owner_lc == req_lc
+        } else {
+          owner_lc == target_lc || ph.serial == target || ph.device_name == target || ph.key == target
+        }
+        if matched {
+          matched_phone = Some(ph)
+          break
+        }
+      }
+      _ => ()
+    }
+  }
+  // P0-2: Cold-start borrow (0 grants, 0 online phone offers): resolve owner from explicit email
+  // or chat starter so a pending request + approval card is created and Android `wanted()` can auto-share!
+  let resolved_owner = match matched_phone {
+    Some(p) => ascii_lower(p.owner_email)
+    None => {
+      if target_lc.contains("@") {
+        target_lc
+      } else if target == "" && req_lc != "" {
+        req_lc
+      } else {
+        let _ = reply.send(Err("no matching online phone in workspace"))
+        return
+      }
+    }
+  }
+  let now_secs = at_ms / 1000L
+  // P0: If this session ALREADY holds a live, non-revoked grant for this owner,
+  // expose a real gated ADB transport + dedicated private-IPC `adb -P` server port (or report `adb: "gone"` if phone not yet offered).
+  match store.load_live_phone_grants_for_session(session, at_ms) {
+    Ok(gs) => {
+      for g in gs {
+        if ascii_lower(g.owner) == resolved_owner {
+          match store.is_phone_grant_revoked(resolved_owner, g.id, now_secs) {
+            Ok(true) => continue
+            _ => ()
+          }
+          match matched_phone {
+            Some(ph) if ph.reverse_handoff.is_some() => {
+              let (port, init_server_port, door_ref) = match doors.get(g.id) {
+                Some(existing) if !host_runtime::cancelled(existing.token) => (existing.port, existing.adb_server_port, existing)
+                _ => {
+                  let lfd = tcp_listen(w, "127.0.0.1", 0)
+                  if lfd < 0 {
+                    let _ = reply.send(Err("cannot bind authorized phone adb proxy"))
+                    return
+                  }
+                  let p = tcp_local_port(w, lfd)
+                  let dtok = host_runtime::CancelToken::new()
+                  let new_door = ActiveDoor::{
+                    grant_id: own_str(g.id),
+                    port: p,
+                    adb_server_port: 0,
+                    adb_server_pid: 0,
+                    adb_door_token: None,
+                    token: dtok,
+                    tunnel_tokens: [],
+                  }
+                  doors.set(g.id, new_door)
+                  let pk = own_str(ph.key)
+                  let ws_s = own_str(workspace)
+                  let sk = own_str(session)
+                  let gid = own_str(g.id)
+                  spawn(s, fn() -> Unit {
+                    run_reverse_grant_door_loop(w, lfd, pk, ws_s, sk, gid, "", actor_mailbox, dtok)
+                  })
+                  (p, 0, new_door)
+                }
+              }
+              let serial = "127.0.0.1:" + port.to_string()
+              let mut server_port = init_server_port
+              if server_port == 0 {
+                match find_adb_bin(w) {
+                  Some(adb_bin) => {
+                    match start_dedicated_grant_adb_server(w, s, adb_bin, g.id, workspace, serial, "", actor_mailbox, grant_server_pids, door_ref.token) {
+                      Some((sport, cpid, adb_tok)) => {
+                        door_ref.adb_server_port = sport
+                        door_ref.adb_server_pid = cpid
+                        door_ref.adb_door_token = Some(adb_tok)
+                        server_port = sport
+                      }
+                      None => ()
+                    }
+                  }
+                  None => ()
+                }
+              }
+              let _ = reply.send(Ok(enrich_granted_phone_json(store, g, serial, ph.state.adb, server_port)))
+              return
+            }
+            Some(ph) => {
+              let _ = reply.send(Ok(enrich_granted_phone_json(store, g, ph.serial, ph.state.adb, 0)))
+              return
+            }
+            None => {
+              let _ = reply.send(Ok(enrich_granted_phone_json(store, g, "", "gone", 0)))
+              return
+            }
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  if reason.trim() == "" {
+    let _ = reply.send(Err("workspace and reason are required"))
+    return
+  }
+  // P1-1: Reuse existing pending request for `(session, resolved_owner)` instead of duplicating.
+  match store.find_pending_phone_request(session, resolved_owner) {
+    Ok(Some(existing_pending)) => {
+      let _ = reply.send(Ok(phone_request_shown_json(store, existing_pending)))
+      return
+    }
+    Err(e) => {
+      let _ = reply.send(Err(e))
+      return
+    }
+    Ok(None) => ()
+  }
+  let id = random_id("adb_", seq)
+  let pending_req = grant_proto::PhoneRequestRecord::{
+    id: id,
+    session: session,
+    chat: session,
+    owner: resolved_owner,
+    reason: reason.trim(),
+    at: now_secs,
+    status: grant_proto::GrantStatus::Pending,
+    grant_scope: None,
+    exp: None,
+    thread: None,
+    card_ts: None,
+    why: None,
+    last_used_at: None,
+    signed: None,
+    link: None,
+    told_link: None,
+  }
+  match store.create_phone_request_with_card(pending_req, at_ms) {
+    Ok(saved) => {
+      let shown = phone_request_shown_json(store, saved)
+      emit_device_event(event_subs, DeviceEvent::{
+        name: "adb-grant",
+        data_json: shown,
+        workspace: workspace,
+        email: resolved_owner,
+        key: "adb-grant\u{0}" + saved.id,
+      })
+      let _ = reply.send(Ok(shown))
+    }
+    Err(e) => { let _ = reply.send(Err(e)) }
+  }
+}
+
+fn handle_ask_station_use_for_mcp(
+  store : DevicesStore,
+  rigs : Map[String, RigState],
+  rig_reqs : RigReqHostState,
+  seq : Int64,
+  now_secs : Int64,
+  session : String,
+  workspace : String,
+  station : String,
+  device : Option[String],
+  reason : String,
+  timeout_kind : String,
+  timeout_secs : Int64,
+  resolved : Option[(String, String, String, String)],
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  if workspace == "" || reason.trim() == "" {
+    let _ = reply.send(Err("workspace and reason are required"))
+    return
+  }
+  if timeout_kind != "idle" && timeout_kind != "fixed" {
+    let _ = reply.send(Err("timeout.kind must be 'idle' or 'fixed'"))
+    return
+  }
+  if timeout_secs < 60L || timeout_secs > 2592000L || timeout_secs % 60L != 0L {
+    let _ = reply.send(Err("timeout.seconds must be whole minutes between 60 and 2592000"))
+    return
+  }
+  match resolved {
+    Some((rid, rname, rowner, remail)) => {
+      let target = station_rig::RigTarget::{
+        id: rid,
+        name: if rname != "" { rname } else { rid },
+        owner: rowner,
+        owner_email: remail,
+      }
+      let tk = if timeout_kind == "idle" { station_rig::TimeoutKind::Idle } else { station_rig::TimeoutKind::Fixed }
+      let to = station_rig::Timeout::{ kind: tk, seconds: timeout_secs }
+      let dev_id = match device { Some(d) if d != "" => Some(d); _ => None }
+      let dev_t = match dev_id { Some(d) => Some(station_rig::DeviceTarget::{ id: d, name: d }); None => None }
+      // If a delivered Granted request exists locally, reconcile against live `rig.describe` so an
+      // expired/ended grant on the rig never returns a dead grant instead of opening a fresh request.
+      let existing = rig_reqs.reqs.of(session, rid, dev_id)
+      if existing.length() > 0 && (existing[0].status is station_rig::RequestStatus::Granted) && existing[0].delivered {
+        let desc_rpc : Array[(String, base_codec::Json)] = [
+          ("method", base_codec::json_str("rig.describe")),
+          ("workspace", base_codec::json_str(workspace)),
+        ]
+        match forward_rig_rpc_raw(store.rig_host_bridge, workspace, rid, desc_rpc) {
+          Ok(desc_j) => if rig_snapshot_order_accept(rig_reqs.outbox, workspace, rid, desc_j) {
+            reconcile_rig_snapshot(store, rig_reqs, workspace, rid, desc_j)
+          }
+          Err(_) => ()
+        }
+      }
+      match rig_reqs.reqs.ask(session, target, workspace, reason.trim(), Some(to), dev_t) {
+        Ok(r) => {
+          let _ = reply.send(Ok(base_codec::json_stringify(rig_req_host_json(r, rig_reqs.cards.get(r.id), store.station_id))))
+        }
+        Err(e) => { let _ = reply.send(Err(e)) }
+      }
+      return
+    }
+    None => ()
+  }
+  let mut resolved_rig = ""
+  let mut resolved_owner = ""
+  let target_lc = ascii_lower(station.trim())
+  for k in rigs.keys() {
+    match rigs.get(k) {
+      Some(r) if r.workspace == workspace => {
+        if target_lc != "" && ascii_lower(r.rig_id) == target_lc {
+          resolved_rig = r.rig_id
+          resolved_owner = r.owner
+          break
+        }
+      }
+      _ => ()
+    }
+  }
+  if resolved_rig == "" {
+    let _ = reply.send(Err("no matching rig in workspace"))
+    return
+  }
+  let req_station = if store.station_id != "" { store.station_id } else { resolved_rig }
+  let req = rig_use_proto::StationUseRequest::{
+    workspace: workspace,
+    station: req_station,
+    session: session,
+    rig_id: resolved_rig,
+    device_id: device,
+    reason: reason.trim(),
+    timeout_secs: timeout_secs,
+  }
+  handle_ask_station_use(store, seq, now_secs, req, resolved_owner, timeout_kind, reply)
+}

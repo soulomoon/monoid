@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 export function replies(): string[] {
   const root = join(import.meta.dirname, "..", "..", "..");
-  const files = ["README.md", "CONTRIBUTING.md", "docs/development.md", "docs/operations.md", "apps/mbui/README.md", "apps/mbui/AGENTS.md"];
+  const files = ["README.md", "CONTRIBUTING.md", "docs/development.md", "docs/operations.md", "pion/app/AGENTS.md", "pion/ui/AGENTS.md"];
   const out: string[] = [];
   for (const f of files) {
     let text: string;

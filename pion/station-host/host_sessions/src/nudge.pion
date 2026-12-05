@@ -1,0 +1,123 @@
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+
+// A session's turns that ended without a state since its last message (sessions_actors actor_run_turn.pion
+// `maxNudges`): how many nudge turns it was given, and the first result it said, forwarded if they all end without one.
+struct Nudging {
+  mut count : Int
+  mut answer : String
+  // When the first of them started: an agent's post since then is a reply, and nothing is forwarded.
+  mut since : base_codec::Json
+  // Whether its process was told the station's tools at a station before this one's address (a turn taken up under way
+  // after the door moved): what it said reached nobody, so it goes on in a process of its own with the TOOLS_LOST
+  // words, once, as sessions_actors' `continue_undeclared_end_k` does for a turn that reached nobody.
+  mut lost : Bool
+}
+
+// A turn's result, said by its runner before its end (runner.pion).
+fn heard_answer(owner : TurnOwner, key : String, turn : String, text : String) -> Unit {
+  match owner.active.get(key) { Some(r) if r.turn == turn => (); _ => return }
+  match owner.nudging.get(key) {
+    Some(n) => { if n.answer == "" { n.answer = text } }
+    None => owner.nudging.set(key,Nudging::{count:0,answer:text,since:base_codec::json_null(),lost:false})
+  }
+}
+
+fn max_nudges(w : World, data : String) -> Int {
+  match disk_json(w,data+"/config.json") {
+    Ok(cfg) => match prop(cfg,"maxNudges") { Num(n,_) if n>=0.0 && n<=100.0 => n.to_int(); _ => 2 }
+    _ => 2
+  }
+}
+
+// Whether a turn that ended as it should (not failed, not a compaction) still owes its state: none declared, or one
+// that ended it before a progress post that must be said again (as the Claude CLI's turn is held to it).
+fn owes_state(row : Map[String,base_codec::Json], progress : Bool) -> Bool {
+  if text_column(row,"kind") == "compact" { return false }
+  match text_column(row,"declared") { "" => true; "all_done" | "need_help" | "final" | "block" => progress; _ => false }
+}
+
+// The runner of a turn that ended with no state is given a turn of its own to say one (kind `nudge`, the NUDGE words,
+// as sessions_actors' `continue_undeclared_end_k` starts it): the turn that ended is closed as completed first, the
+// session kept running between them. Past `maxNudges` the first result it said is forwarded in its place
+// (`fallback_reply`) and the turn ends as it is. True when a nudge turn runs now.
+fn nudge_undeclared(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, key : String, run : Running) -> Bool {
+  let id = base_codec::json_str(run.turn)
+  let k = base_codec::json_str(key)
+  let row = match db.first("SELECT kind,declared,started_at,thread FROM turns WHERE id=?1 AND session_key=?2 AND ended_at IS NULL",[id,k]) {
+    Ok(Some(r)) => r
+    _ => { let _ = owner.nudging.remove(key); return false }
+  }
+  if !owes_state(row,run.progress_post) { let _ = owner.nudging.remove(key); return false }
+  let n = match owner.nudging.get(key) {
+    Some(n) => n
+    None => { let fresh = Nudging::{count:0,answer:"",since:base_codec::json_null(),lost:false}; owner.nudging.set(key,fresh); fresh }
+  }
+  if matches_null(n.since) { n.since = sql_db::row_val(row,"started_at") }
+  let session = if (n.lost || n.count < max_nudges(w,owner.data)) && !owner.rooms.held(key) {
+    match db.first("SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=?1)",[k]) {
+      Ok(Some(r)) => Some(r)
+      _ => None
+    }
+  } else { None }
+  let srow = match session {
+    Some(r) => r
+    None => {
+      // (what it said, forwarded as Node forwards it: a token it was handed and says is its own words)
+      if n.answer.trim() != "" {
+        match fallback_reply(db,key,run.turn,n.answer,n.since,clock_now_ms(w)) { Err(err) => io_eprintln(w,err.message); _ => () }
+      }
+      let _ = owner.nudging.remove(key)
+      return false
+    }
+  }
+  let (kind, words) = nudge_words(n,n.lost && replied_since(db,key,sql_db::row_val(row,"thread"),n.since))
+  let turn = new_id(w)
+  if turn == "" { return false }
+  match finish(w,e,db,key,run.turn,None,keep_running=true) { Err(err) => { io_eprintln(w,err); return false }; _ => () }
+  let by = nudge_by(srow,row)
+  e.app.gen().counters.now = clock_now_ms(w).to_double()
+  match e.store("startTurnFor",[base_codec::json_str(turn),k,base_codec::json_str(kind),by]) {
+    Err(err) => { io_eprintln(w,err); let _ = owner.nudging.remove(key); let _ = e.store("setRunning",[k,base_codec::json_bool(false)]); return false }
+    _ => ()
+  }
+  match start_runner(w,s,e,db,owner,srow,key,turn,user_line(words),false) {
+    Err(err) => {
+      let _ = finish(w,e,db,key,turn,Some(err),comma_bridge=Some(owner.comma_bridge.clone()),group_bridge=Some(owner.group_bridge.clone()),data=owner.data,s_opt=Some(s),opener=owner.opener)
+      let _ = owner.nudging.remove(key)
+      false
+    }
+    Ok(_) => {
+      owner.active[key].thread_id = run.thread_id
+      owner.active[key].trigger_ts = run.trigger_ts
+      true
+    }
+  }
+}
+
+// The turn that follows one ended with no state, and its words: the station's tools lost before it replied (a `resume`
+// turn, the TOOLS_LOST words, not counted against `maxNudges`), else a nudge: one whose reply is in the thread owes its
+// state alone, and the TOOLS_LOST words would have it say its reply again.
+fn nudge_words(n : Nudging, replied : Bool) -> (String, String) {
+  if n.lost {
+    n.lost = false
+    if !replied { return ("resume", station_drivers::TOOLS_LOST) }
+  }
+  n.count = n.count + 1
+  ("nudge", station_drivers::NUDGE)
+}
+
+// Who a nudge turn is by: the session's profile, and the thread of the turn it follows (startTurnFor would take the
+// session's latest turn's alone), where it answers and its fallback is posted.
+fn nudge_by(session : Map[String,base_codec::Json], turn : Map[String,base_codec::Json]) -> base_codec::Json {
+  base_codec::json_obj([("profile",sql_db::row_val(session,"profile")),("thread",sql_db::row_val(turn,"thread"))])
+}
+
+// Whether the agent of session `key` posted in `thread` since `since` (the first of its turns since the last message).
+fn replied_since(db : sql_db::Db, key : String, thread : base_codec::Json, since : base_codec::Json) -> Bool {
+  match db.first("SELECT 1 FROM entries WHERE thread=?1 AND at>=?2 AND author_kind='agent' AND author=?3 LIMIT 1",[thread,since,base_codec::json_str(key)]) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}

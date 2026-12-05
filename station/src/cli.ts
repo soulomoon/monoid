@@ -3,11 +3,14 @@
 import { CloudTransport, cloudEntry } from "./cloud/transport.ts";
 import { ConfigFile } from "./ops/config.ts";
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { loadKey } from "./cloud/key.ts";
-import { Cloud, joinedLockPath, joinedPendingPath, lockPath, pendingLockPath, readLock, readState, writeState, type CloudState, type RigSelf } from "./cloud/state.ts";
+import { Cloud, bodiesPath, joinedLockPath, joinedPendingPath, lockPath, meshDir, pendingLockPath, readLock, readState, resetReceiptPath, writeResetReceiptFor, writeState, type CloudState, type RigSelf } from "./cloud/state.ts";
+import { LockBodies } from "./cloud/lock-bodies.ts";
+import { PersonChains, resetsOf, resetsPath, subOf } from "./mesh/person-chains.ts";
 import { nowSecs, writePrivate } from "./ops/files.ts";
-import { entryHash, shortCode } from "../../shared/lock.ts";
+import { entryHash, shortCode, state4Moved } from "../../shared/lock.ts";
 import { rmSync } from "node:fs";
 import { type Provider, specOf } from "./cloud/provider.ts";
 import { stationLang, tr } from "./ops/i18n.ts";
@@ -38,10 +41,18 @@ export async function enroll(data: string, origin: string, token: string, provid
   if (rig !== undefined && typeof body.rig?.owner !== "string") throw new Error(`${plane.name} did not say whose rig this is`);
   const text = (k: string) => (typeof body[k] === "string" ? body[k] : "");
   const relays = strings(body.relay_urls);
+  const relayEntries = strings(body.relay_entries);
+  const relayEntryTargets: Record<string, string> = {};
+  if (body.relay_entry_targets && typeof body.relay_entry_targets === "object" && !Array.isArray(body.relay_entry_targets)) {
+    for (const [k, v] of Object.entries(body.relay_entry_targets)) if (typeof v === "string") relayEntryTargets[k] = v;
+  }
   const state: CloudState = {
     origin, station: key.id, workspace: text("workspace"), workspace_name: text("workspace_name"), name: text("name"),
     // Comma names no relay of its own apart from the list: its first is the station's home.
-    relay_url: text("relay_url") || (provider === "comma" ? (relays[0] ?? "") : ""), relay_urls: relays, grant_keys: body.grant_keys ?? null, peers: [], revocations: [],
+    relay_url: text("relay_url") || (provider === "comma" ? (relays[0] ?? "") : ""), relay_urls: relays,
+    ...(relayEntries.length > 0 ? { relay_entries: relayEntries } : {}),
+    ...(Object.keys(relayEntryTargets).length > 0 ? { relay_entry_targets: relayEntryTargets } : {}),
+    grant_keys: body.grant_keys ?? null, peers: [], revocations: [],
   };
   if (provider !== "stillfail") {
     state.provider = provider;
@@ -118,6 +129,7 @@ export async function joinWorkspace(
       for (const [from, to] of [
         [lockPath(data), joinedLockPath(data, oldHome)],
         [`${lockPath(data)}.off`, `${joinedLockPath(data, oldHome)}.off`],
+        [resetReceiptPath(lockPath(data)), resetReceiptPath(joinedLockPath(data, oldHome))],
         [pendingLockPath(data), joinedPendingPath(data, oldHome)],
       ] as const) {
         if (existsSync(from)) renameSync(from, to);
@@ -201,7 +213,9 @@ export function nameJoinedLock(data: string, ws: string, hash: string, atMachine
   mkdirSync(dirname(joinedPendingPath(data, ws)), { recursive: true });
   writePrivate(joinedPendingPath(data, ws), JSON.stringify({ hash }));
   if (kept === null) return "pending";
-  renameSync(joinedLockPath(data, ws), `${joinedLockPath(data, ws)}.reset-${nowSecs()}`);
+  const at = nowSecs();
+  writeResetReceiptFor(data, joinedLockPath(data, ws), at);
+  renameSync(joinedLockPath(data, ws), `${joinedLockPath(data, ws)}.reset-${at}`);
   return "set aside";
 }
 
@@ -248,8 +262,12 @@ async function redeem(data: string, origin: string, token: string, provider: Pro
 /// it), the control plane trusted again — for when every device that could sign is lost. The running station follows.
 /// `workspace`: of a workspace it joined, its lock (and the one joining named to pin) taken away alike: the lock the
 /// control plane's word alone never lets go (Cloud.leftJoined), reset by the person at the machine.
-export function lockCommand(data: string, what: "status" | "reset", workspace?: string): string {
+export function lockCommand(data: string, what: "status" | "reset", workspace?: string, person?: string): string {
   const say = (key: string, args?: Record<string, unknown>) => tr(stationLang(), key, args);
+  if (what === "reset" && person !== undefined) {
+    const n = resetPersonChains(data, person);
+    return say(n > 0 ? "station.cli.lock.resetPerson" : "station.cli.lock.nonePerson", { person, n });
+  }
   if (what === "reset" && workspace !== undefined && workspace !== readState(data)?.workspace) {
     return say(resetJoinedLock(data, workspace) ? "station.cli.lock.resetWorkspace" : "station.cli.lock.noneWorkspace", { workspace });
   }
@@ -257,8 +275,17 @@ export function lockCommand(data: string, what: "status" | "reset", workspace?: 
   const lock = readLock(data);
   if (lock === null) return unpinned(data, say);
   if (lock.state === null) return say("station.cli.lock.broken");
-  const s = lock.state;
-  const status = say("station.cli.lock.status", { seq: s.seq, hash: s.head.slice(0, 16), members: s.members.size, devices: s.devices.size, stations: s.stations.size });
+  let s = lock.state;
+  if (s.moved !== undefined) {
+    const logs = new PersonChains(join(meshDir(data), "person-chains.json")).every();
+    const bodies = [...new LockBodies(bodiesPath(data, s.ws)).all().values()];
+    const moved = state4Moved(s.ws, lock.entries, logs.map(([, es]) => es), bodies, nowSecs());
+    if (moved.on === "off") return unpinned(data, say);
+    if (moved.on === "on") s = moved.state;
+  } else if (s.disabled) {
+    return unpinned(data, say);
+  }
+  const status = say("station.cli.lock.status", { seq: lock.state.seq, hash: lock.state.head.slice(0, 16), members: s.members.size, devices: s.devices.size, stations: s.stations.size });
   // (the entries kept off the chain it goes by: cloud/log-keep.ts)
   const aside = lock.aside?.length ?? 0;
   return aside === 0 ? status : `${status}${say("station.cli.lock.aside", { n: aside })}`;
@@ -276,12 +303,44 @@ function unpinned(data: string, say: (key: string, args?: Record<string, unknown
   return `${say("station.cli.lock.none")}\n${say("station.cli.lock.code", { code })}`;
 }
 
+/// Room for one more chain of person `sub`'s own lock past mesh/person-chains.ts `CHAINS_A_PERSON` on this station
+/// (which refuses theirs past it, never letting one it keeps go for another): asked of the station's own process, the
+/// chains' one writer (`resetsPath`, `PersonChains.applyResets`, as it runs or as it next starts). How many of theirs it
+/// keeps (none: nothing asked).
+export function resetPersonChains(data: string, sub: string): number {
+  const path = join(meshDir(data), "person-chains.json");
+  if (!existsSync(path)) return 0;
+  let read: any;
+  try {
+    read = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return 0;
+  }
+  const raw = read?.chains !== undefined ? read.chains : read;
+  const chains: Record<string, unknown> = raw !== null && typeof raw === "object" ? raw : {};
+  const n = Object.values(chains).filter((c) => Array.isArray(c) && subOf(c) === sub).length;
+  if (n === 0) return 0;
+  const asked = resetsPath(path);
+  let asks: ReturnType<typeof resetsOf> = [];
+  try {
+    asks = resetsOf(readFileSync(asked, "utf8"));
+  } catch {
+    // (none, or the station took it meanwhile)
+  }
+  writePrivate(asked, JSON.stringify({ asks: [...asks, { sub, id: randomBytes(12).toString("hex") }] }));
+  return n;
+}
+
 /// A joined workspace's lock taken away on this machine, kept beside as <file>.reset-<time>, and the lock joining named
 /// to pin there forgotten; the running station reads it again (Cloud.reloadJoined). Whether there was either.
 export function resetJoinedLock(data: string, ws: string): boolean {
   const lock = joinedLockPath(data, ws);
   const had = existsSync(lock) || existsSync(joinedPendingPath(data, ws));
-  if (existsSync(lock)) renameSync(lock, `${lock}.reset-${nowSecs()}`);
+  if (existsSync(lock)) {
+    const at = nowSecs();
+    writeResetReceiptFor(data, lock, at);
+    renameSync(lock, `${lock}.reset-${at}`);
+  }
   rmSync(joinedPendingPath(data, ws), { force: true });
   return had;
 }

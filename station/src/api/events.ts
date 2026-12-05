@@ -45,7 +45,7 @@ import { type FSWatcher, watch } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type Viewer, managesStation, readOnly } from "../mesh/credential.ts";
-import type { Lang } from "../ops/i18n.ts";
+import { type Lang, isLang } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import type { Readers } from "../read/pool.ts";
 import { type EntryRow, type InWorkspace, type StoreChange, sees } from "../store/rows.ts";
@@ -61,6 +61,7 @@ const HOST_MS = 10_000;
 /// changes with every model call, some seconds apart while agents work, and each telling has a page showing usage read
 /// again what changed (every client from before it, all of it: some 200 KB).
 const USAGE_EVERY_MS = 60_000;
+const WORKLOAD_EVERY_MS = 60_000;
 /// Background overview changes (process state, profile checks, backup progress, decision checks) coalesce so bursts
 /// emit one full overview at most this often; direct `overviewChanged()` calls remain immediate.
 const OVERVIEW_SOON_MS = 10_000;
@@ -460,6 +461,52 @@ export function serializeOverviewPatch(
   return `{${parts.join(",")}}`;
 }
 
+/// Merges two consecutive top-level `overview-patch` JSON payloads (`{"set":{...},"del":[...]}`) into a single patch
+/// equivalent to applying `prevJson` followed by `nextJson`: a later `set` overrides an earlier `set` and removes the
+/// key from `del`; a later `del` removes the key from `set` and adds it to `del`.
+export function mergeOverviewPatchJson(prevJson: string, nextJson: string): string | null {
+  let prev: unknown;
+  let next: unknown;
+  try {
+    prev = JSON.parse(prevJson);
+    next = JSON.parse(nextJson);
+  } catch {
+    return null;
+  }
+  if (prev === null || typeof prev !== "object" || Array.isArray(prev) || next === null || typeof next !== "object" || Array.isArray(next)) return null;
+  const p = prev as { set?: unknown; del?: unknown };
+  const n = next as { set?: unknown; del?: unknown };
+  const setMap = new Map<string, unknown>();
+  const delSet = new Set<string>();
+  if (p.set !== undefined && p.set !== null && typeof p.set === "object" && !Array.isArray(p.set)) {
+    for (const [k, v] of Object.entries(p.set as Record<string, unknown>)) setMap.set(k, v);
+  }
+  if (Array.isArray(p.del)) {
+    for (const k of p.del) if (typeof k === "string") delSet.add(k);
+  }
+  if (n.set !== undefined && n.set !== null && typeof n.set === "object" && !Array.isArray(n.set)) {
+    for (const [k, v] of Object.entries(n.set as Record<string, unknown>)) {
+      setMap.set(k, v);
+      delSet.delete(k);
+    }
+  }
+  if (Array.isArray(n.del)) {
+    for (const k of n.del) {
+      if (typeof k === "string") {
+        setMap.delete(k);
+        delSet.add(k);
+      }
+    }
+  }
+  const setKeys = [...setMap.keys()].sort();
+  const delKeys = [...delSet].sort();
+  if (setKeys.length === 0 && delKeys.length === 0) return null;
+  const parts: string[] = [];
+  if (setKeys.length > 0) parts.push(`"set":{${setKeys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(setMap.get(k))}`).join(",")}}`);
+  if (delKeys.length > 0) parts.push(`"del":${JSON.stringify(delKeys)}`);
+  return `{${parts.join(",")}}`;
+}
+
 /// Top-level keys whose serialized value differs between two comparable overview snapshots (names only, never values).
 export function overviewChangedKeys(previous: string, next: string): string[] {
   try {
@@ -537,7 +584,7 @@ export type EventsDeps = {
   seer?(of: { session: string } | { thread: number } | { job: string }): (viewer: Viewer) => boolean;
   /// A login's terminal: `send` given its screen now and as it changes, until the returned
   /// function is called.
-  loginScreen?(id: string, send: (screen: { rows: string[]; cursor: { x: number; y: number }; echo: boolean; live: boolean }) => void): () => void;
+  loginScreen?(id: string, send: (screen: { rows: string[]; cursor: { x: number; y: number }; echo: boolean; live: boolean }) => void, viewer: Viewer): () => void;
   /// Whether `viewer` is a member of that vault of their workspace now (vault/secrets.ts `inVault`): whom its requests
   /// are told to. None: of none.
   inVault?(viewer: Viewer, vault: string): boolean;
@@ -605,6 +652,7 @@ type Handed = {
   pid: number; at: number; log: Kept<To>; overviews: [string, string][]; last: { viewer: Viewer; lang: Lang } | null;
   overviewSeqs?: [string, number][];
   shared?: { rows: [string, string][]; until: number };
+  names?: [string, string][];
   langs?: Lang[];
 };
 
@@ -617,11 +665,20 @@ async function removeHanded(file: string): Promise<void> {
   }
 }
 
+export type HubEventStream = {
+  id: number;
+  send(ids: number[], text: string): void;
+};
+
+type EventOptions = { noping?: boolean; signal?: AbortSignal; hub?: HubEventStream };
+
 type Client = {
   id: number;
   viewer: Viewer;
   lang: Lang;
   host: boolean;
+  noping: boolean;
+  hub?: HubEventStream;
   /// Told what every session at work its viewer sees does (`running=1`, FOLLOWS).
   running: boolean;
   /// When non-null (`spare=1`), only these open session keys receive `live` events.
@@ -632,6 +689,12 @@ type Client = {
   heldWaits?: Map<string, unknown[]>;
   send(event: string, data: unknown): void;
   raw(text: string): void;
+  /// Enqueues an overview (`full=true`) or `overview-patch` (`full=false`). A full overview supersedes any
+  /// unconsumed overview / overview-patch still queued; an incoming `overview-patch` merges with any unconsumed
+  /// queued `overview-patch` at the tail using the newer `id` so bursts never amplify healthy streams to full.
+  rawOverview(text: string, full: boolean, patchJson?: string, id?: string): void;
+  /// True when this stream still has an unconsumed *full* overview waiting in its queue.
+  hasPendingFullOverview(): boolean;
   /// What it follows besides (live sessions, job logs): ended with it.
   stops: (() => void)[];
   /// Ends its stream from this side: its client opens another.
@@ -641,6 +704,7 @@ type Client = {
 export class Events {
   private clients: Client[] = [];
   private next = 1;
+  private stopPing: (() => void) | null = null;
   /// What is told to everyone, kept for a stream that takes over from another or comes back (event-log.ts), or the
   /// process before this one's, gone on with (`takeUp`).
   private log = new EventLog<To>();
@@ -701,6 +765,8 @@ export class Events {
   private usageTold = -Infinity;
   private usageLater: (() => void) | null = null;
   private usageFrom: number | null | undefined = undefined;
+  private workloadTold = -Infinity;
+  private workloadLater: (() => void) | null = null;
   /// When a broadcast overview was last flushed and any pending coalesced flush for background changes.
   private overviewToldAt = -Infinity;
   private overviewLater: (() => void) | null = null;
@@ -768,7 +834,7 @@ export class Events {
             const legacyUnscoped = typeof e?.text === "string" && e.text.includes("\nevent: screens\n") && e.to?.workspace === undefined && e.to?.sees === undefined;
             if (!legacyKey && !legacyUnscoped) return true;
             const lang = e.to?.lang ?? (typeof e.of === "string" ? (e.of.slice("screens\0".length) as Lang) : undefined);
-            if (lang === "zh" || lang === "en") droppedScreenLangs.add(lang);
+            if (isLang(lang)) droppedScreenLangs.add(lang);
             return false;
           });
           const taken = EventLog.from({ ...handed.log, events: filteredEvents }, now);
@@ -782,10 +848,17 @@ export class Events {
           this.clearOverviewCountsLater();
           this.last = handed.last;
           if (handed.last?.lang) this.langs.add(handed.last.lang);
-          if (Array.isArray(handed.langs)) for (const l of handed.langs) if (l === "zh" || l === "en") this.langs.add(l);
+          if (Array.isArray(handed.langs)) for (const l of handed.langs) if (isLang(l)) this.langs.add(l);
           for (const lang of droppedScreenLangs) this.langs.add(lang);
           if (handed.shared && (handed.shared.until === undefined || handed.shared.until === null || now <= handed.shared.until)) {
             this.sharedTold = new Map(handed.shared.rows);
+          }
+          if (Array.isArray(handed.names) && this.deps.readers?.names) {
+            for (const pair of handed.names) {
+              if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string" && !this.deps.readers.names.has(pair[0])) {
+                this.deps.readers.names.set(pair[0], pair[1]);
+              }
+            }
           }
           this.linger();
           if (droppedScreenLangs.size > 0) this.deps.refreshScreens?.([...droppedScreenLangs]);
@@ -821,6 +894,11 @@ export class Events {
       this.usageLater = null;
       this.tellUsage();
     }
+    if (this.workloadLater !== null) {
+      this.workloadLater();
+      this.workloadLater = null;
+      this.tellWorkload();
+    }
     if (this.overviewLater !== null) {
       this.overviewLater();
       this.overviewLater = null;
@@ -845,6 +923,7 @@ export class Events {
     // Who followed last, to read a thread's entries with: not their device's lock proof.
     const last = this.last && { viewer: { ...this.last.viewer, lockDevice: undefined }, lang: this.last.lang };
     const shared = this.sharedTold !== null ? { rows: [...this.sharedTold] as [string, string][], until: at + KEPT_MS } : undefined;
+    const names = this.deps.readers?.names ? [...this.deps.readers.names] as [string, string][] : [];
     const langs = [...this.langs];
     const active = new Set(this.clients.map((c) => overviewKey(c.viewer, c.lang)));
     const overviews: [string, string][] = [];
@@ -872,6 +951,7 @@ export class Events {
       ...(overviewSeqs.length > 0 ? { overviewSeqs } : {}),
       last,
       shared,
+      ...(names.length > 0 ? { names } : {}),
       ...(langs.length > 0 ? { langs } : {}),
     };
     try {
@@ -933,9 +1013,9 @@ export class Events {
 
   /// A login changed: told to everyone as `machine-logins`, a read-only member given `limited`
   /// (how it stands only).
-  machineLogins(data: { login: unknown }, limited: { login: unknown }, of: string) {
-    this.emit("machine-logins", data, { readOnly: false }, `machine-logins\0${of}`);
-    this.emit("machine-logins", limited, { readOnly: true }, `machine-logins-limited\0${of}`);
+  machineLogins(data: { login: unknown }, limited: { login: unknown }, of: string, workspace: string | null = null) {
+    this.emit("machine-logins", data, { readOnly: false, sees: { ws: workspace } }, `machine-logins\0${of}`);
+    this.emit("machine-logins", limited, { readOnly: true, sees: { ws: workspace } }, `machine-logins-limited\0${of}`);
   }
 
   /// The presets, or the folders offered for one, changed (routes/presets.ts): told to everyone as `presets`, each
@@ -991,14 +1071,15 @@ export class Events {
   heldTold(key: string, message: unknown) {
     const whose = this.whose();
     // Made once for every stream it is told to (each stream's `send` made it again).
-    let text: string | undefined;
+    const recipients: Client[] = [];
     for (const c of this.clients) {
       if (!c.running || !(whose.seen?.(c.viewer, { session: key }) ?? true)) continue;
       if (c.spare !== null && !c.spare.has(key)) continue;
       const waits = c.heldWaits?.get(key);
       if (waits !== undefined) waits.push(message);
-      else c.raw((text ??= `event: live\ndata: ${JSON.stringify({ ...(message as object), key })}\n\n`));
+      else recipients.push(c);
     }
+    if (recipients.length > 0) this.deliver(recipients, `event: live\ndata: ${JSON.stringify({ ...(message as object), key })}\n\n`);
   }
 
   /// Whether what is told is made and kept: someone follows, or may come back to what they missed.
@@ -1060,7 +1141,7 @@ export class Events {
   /// told after it is told first, and their sidebar and overview as they are now (RESUMED says so), or `missed`.
   /// `brief`: the sessions followed have their transcript entries in brief (read/transcript.ts `brief`).
   /// `logins`: those logins' terminals, each a `login-screen` event (all its rows first, then the rows that changed).
-  async open(viewer: Viewer, lang: Lang, host: boolean, live: [string, number, number | null][], logs: [string, number][], since: string | null = null, brief = false, logins: string[] = [], running = false, spare: string[] | null = null, overviewPatch = false): Promise<Answer> {
+  async open(viewer: Viewer, lang: Lang, host: boolean, live: [string, number, number | null][], logs: [string, number][], since: string | null = null, brief = false, logins: string[] = [], running = false, spare: string[] | null = null, overviewPatch = false, options: EventOptions = {}): Promise<Answer> {
     // Following the sessions at work itself, it follows none by name: a client that asks both is one that does not know
     // yet whether this station does (an older one follows those it names).
     const follows = running && this.deps.held !== undefined;
@@ -1074,7 +1155,13 @@ export class Events {
     this.openingShared++;
     try { while (this.sharedTold === null) await this.prepareShared(); }
     catch (error) { this.openingShared--; throw error; }
-    const queue: string[] = [];
+    type QueueEntry =
+      | { kind: "other"; text: string }
+      | { kind: "full"; text: string }
+      | { kind: "patch"; text: string; patchJson: string };
+    const queue: QueueEntry[] = [];
+    let pendingFull = 0;
+    let pendingPatch = 0;
     let wakeReader: (() => void) | null = null;
     let closed = false;
     // Given what carries it (`relay`): each piece handed it at once, no queue between.
@@ -1082,7 +1169,51 @@ export class Events {
     const push = (text: string) => {
       if (closed) return;
       if (carried !== null) return carried.send(text);
-      queue.push(text);
+      queue.push({ kind: "other", text });
+      wakeReader?.();
+    };
+    const pushOverview = (text: string, full: boolean, patchJson?: string, id?: string) => {
+      if (closed) return;
+      if (carried !== null) return carried.send(text);
+      if (full) {
+        if (pendingFull > 0 || pendingPatch > 0) {
+          let w = 0;
+          for (let r = 0; r < queue.length; r++) {
+            const entry = queue[r]!;
+            if (entry.kind === "other") queue[w++] = entry;
+          }
+          queue.length = w;
+          pendingFull = 0;
+          pendingPatch = 0;
+        }
+        queue.push({ kind: "full", text });
+        pendingFull = 1;
+        wakeReader?.();
+        return;
+      }
+      if (pendingPatch > 0 && patchJson !== undefined && id !== undefined) {
+        let prevPatch: string | null = null;
+        let w = 0;
+        for (let r = 0; r < queue.length; r++) {
+          const entry = queue[r]!;
+          if (entry.kind === "patch") {
+            prevPatch = prevPatch === null ? entry.patchJson : (mergeOverviewPatchJson(prevPatch, entry.patchJson) ?? entry.patchJson);
+          } else {
+            queue[w++] = entry;
+          }
+        }
+        queue.length = w;
+        pendingPatch = 0;
+        const mergedJson = prevPatch !== null ? mergeOverviewPatchJson(prevPatch, patchJson) : patchJson;
+        if (mergedJson !== null) {
+          queue.push({ kind: "patch", text: `id: ${id}\nevent: overview-patch\ndata: ${mergedJson}\n\n`, patchJson: mergedJson });
+          pendingPatch = 1;
+          wakeReader?.();
+          return;
+        }
+      }
+      queue.push({ kind: "patch", text, patchJson: patchJson ?? "" });
+      pendingPatch++;
       wakeReader?.();
     };
     const client: Client = {
@@ -1090,12 +1221,15 @@ export class Events {
       viewer,
       lang,
       host,
+      noping: options.noping === true,
       running: follows,
       spare: spared,
       overviewPatch,
       // Its own (a session's steps, a log, a host sample, `missed`): not of the log, and without an id (event-log.ts).
       send: (event, data) => push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
       raw: push,
+      rawOverview: pushOverview,
+      hasPendingFullOverview: () => pendingFull > 0,
       stops: [],
       end: () => remove(),
     };
@@ -1153,7 +1287,7 @@ export class Events {
         });
         client.send("login-screen", { id, rows, cursor: screen.cursor, echo: screen.echo, live: screen.live, ...(told === null ? { full: true } : {}) });
         told = screen.rows;
-      });
+      }, viewer);
       if (stop) client.stops.push(stop);
     }
     if (host) void this.deps.host().then((info) => client.send("host", info), () => {});
@@ -1162,6 +1296,7 @@ export class Events {
     // link cut read the whole station again (a dozen reads). Clients from before skip a block without data.
     if (!resumes) client.raw(`id: ${this.log.at()}\n\n`);
     this.clients.push(client);
+    this.syncPing();
     this.langs.add(lang);
     this.openingShared--;
     this.last = { viewer, lang };
@@ -1191,13 +1326,18 @@ export class Events {
       closed = true;
       wakeReader?.();
       carried?.ended();
+      client.hub = undefined;
+      options.signal?.removeEventListener("abort", remove);
       this.clients = this.clients.filter((c) => c !== client);
+      this.syncPing();
       client.stops.forEach((stop) => stop());
       if (!this.clients.some((c) => overviewKey(c.viewer, c.lang) === ok)) this.clearOverviewCountsLater(ok);
       if (this.clients.length > 0) return;
       this.stopTimers();
       this.linger();
     };
+    if (options.signal?.aborted) remove();
+    else options.signal?.addEventListener("abort", remove, { once: true });
     // The stream lasts as long as its reader: when it goes (the mesh stream closed), the client does, at once (an
     // async generator would end only once its pending wait woke up).
     const body: AsyncIterableIterator<Buffer> = {
@@ -1206,20 +1346,26 @@ export class Events {
         while (!closed && queue.length === 0) await new Promise<void>((resolve) => (wakeReader = resolve));
         wakeReader = null;
         if (queue.length === 0) return { done: true, value: undefined };
-        return { done: false, value: Buffer.from(queue.shift()!) };
+        const entry = queue.shift()!;
+        if (entry.kind === "full") pendingFull--;
+        else if (entry.kind === "patch") pendingPatch--;
+        return { done: false, value: Buffer.from(entry.text) };
       },
       return: async () => {
         remove();
         return { done: true, value: undefined };
       },
     };
-    // What carries the stream elsewhere (mesh/served.ts: the MoonBit program writes it) takes each piece as it is told,
+    // What carries the stream elsewhere (mesh/served.ts: the reader writes it) takes each piece as it is told,
     // what is waiting first; told when it ends from this side. The same text told several streams at once is one
     // string, which it gives the program once.
     (body as AsyncIterableIterator<Buffer> & { relay?: unknown }).relay = (send: (text: string) => void, ended: () => void) => {
-      for (const text of queue.splice(0)) send(text);
+      pendingFull = 0;
+      pendingPatch = 0;
+      for (const entry of queue.splice(0)) send(entry.text);
       carried = { send, ended };
       if (closed) ended();
+      else client.hub = options.hub;
     };
     return {
       status: 200,
@@ -1292,8 +1438,18 @@ export class Events {
     };
   }
 
+  private syncPing() {
+    if (!this.clients.some((c) => !c.noping)) {
+      this.stopPing?.();
+      this.stopPing = null;
+    } else if (this.stopPing === null) {
+      this.stopPing = this.time.every(PING_MS, () => { // timer: SSE heartbeat for direct connections
+        for (const c of this.clients) if (!c.noping) c.raw(": ping\n\n");
+      });
+    }
+  }
+
   private startTimers() {
-    this.timers.push(this.time.every(PING_MS, () => this.clients.forEach((c) => c.raw(": ping\n\n"))));
     this.timers.push(
       this.time.every(HOST_MS, () => {
         if (!this.clients.some((c) => c.host)) return;
@@ -1302,13 +1458,15 @@ export class Events {
           const key = JSON.stringify(shown);
           if (key === this.lastHost) return;
           this.lastHost = key;
-          for (const c of this.clients) if (c.host) c.send("host", info);
+          this.deliver(this.clients.filter((c) => c.host), `event: host\ndata: ${JSON.stringify(info)}\n\n`);
         }, () => {});
       }),
     );
   }
 
   private stopTimers() {
+    this.stopPing?.();
+    this.stopPing = null;
     for (const stop of this.timers) stop();
     this.timers = [];
     this.lastHost = "";
@@ -1382,60 +1540,116 @@ export class Events {
     if (!this.listening()) return;
     const { text } = this.log.append(event, data, to, this.time.now(), of);
     const whose = this.whose();
-    for (const c of this.clients) if (isFor(to, c, whose)) c.raw(text);
+    this.deliver(this.clients.filter((c) => isFor(to, c, whose)), text);
   }
 
-  /// Tells one device's streams an `overview` (or top-level `overview-patch` to opted-in synced streams) with a
-  /// monotonic `EventLog` sequence id, without pinning ~160 KB snapshots per device in `EventLog.#kept` (resuming
-  /// streams compare `overviewToldSeq` instead and receive a full `overview` catch-up).
-  private emitOverview(
-    value: unknown,
-    prevMemo: OverviewKeyMemo | undefined,
-    nextMemo: OverviewKeyMemo,
-    changedKeys: readonly string[] | null,
-    cache: OverviewJsonCache,
-    ok: string,
-    vk: string,
-    device: string,
-    roundNow: number,
-    missed?: readonly Client[],
-  ): { bytes: number; patched: boolean } {
-    if (!this.listening()) return { bytes: 0, patched: false };
-    const n = this.log.nextSeq();
-    this.overviewToldSeq.set(ok, n);
-    const to: To = { viewer: vk, device };
-    const missedSet = missed !== undefined && missed.length > 0 ? new Set(missed) : null;
-    const canPatch = prevMemo !== undefined && changedKeys !== null;
-    const patchClients: Client[] = [];
-    const fullClients: Client[] = [];
-    for (const c of this.clients) {
-      if (!isFor(to, c, this.deps)) continue;
-      if (canPatch && c.overviewPatch && !(missedSet?.has(c))) patchClients.push(c);
-      else fullClients.push(c);
+  private deliver(clients: Client[], text: string) {
+    let groups: Map<HubEventStream["send"], number[]> | undefined;
+    for (const c of clients) {
+      if (c.hub === undefined) {
+        c.raw(text);
+        continue;
+      }
+      groups ??= new Map();
+      const ids = groups.get(c.hub.send);
+      if (ids === undefined) groups.set(c.hub.send, [c.hub.id]);
+      else ids.push(c.hub.id);
     }
+    if (groups !== undefined) for (const [send, ids] of groups) send(ids, text);
+  }
+
+  /// Emits prepared overview updates for one round synchronously (no `await`s, so no other event can interleave
+  /// between seq allocation and delivery). Devices in the same round whose serialized `overview-patch` (or full
+  /// `overview`) payload is byte-identical share one monotonic `EventLog` seq and are delivered consecutively in the
+  /// same microtask so `served.ts` `#piece` coalesces them into a single `{ pieces, to }` stdin write; devices with
+  /// distinct payloads each allocate their own `nextSeq()`.
+  private emitOverviewBatch(
+    items: readonly {
+      value: unknown;
+      prevMemo: OverviewKeyMemo | undefined;
+      nextMemo: OverviewKeyMemo;
+      changedKeys: readonly string[] | null;
+      ok: string;
+      vk: string;
+      device: string;
+      missed?: readonly Client[];
+    }[],
+    cache: OverviewJsonCache,
+    roundNow: number,
+  ): { pushed: number; patched: number; bytes: number } {
+    if (!this.listening() || items.length === 0) return { pushed: 0, patched: 0, bytes: 0 };
+    type Delivery = { ok: string; clients: Client[] };
+    const patchGroups = new Map<string, Delivery[]>();
+    const fullGroups = new Map<string, Delivery[]>();
+    const emptyDevices: string[] = [];
+    let pushed = 0;
+    let patched = 0;
     let bytes = 0;
-    let patched = false;
-    if (patchClients.length > 0) {
-      const patchJson = serializeOverviewPatch(value, prevMemo!, nextMemo, changedKeys!, cache);
-      if (patchJson !== null) {
-        const patchSse = `id: ${this.log.run}.${n}\nevent: overview-patch\ndata: ${patchJson}\n\n`;
-        for (const c of patchClients) c.raw(patchSse);
-        bytes += Buffer.byteLength(patchJson);
-        patched = true;
-        this.clearOverviewCountsLater(ok);
-      } else {
-        for (const c of patchClients) fullClients.push(c);
+    for (const item of items) {
+      // Guard against an afresh (`!resumes`) stream opening during an async batch yield and clearing `overviewMemo`.
+      const memoUnchanged = this.overviewMemo.get(item.ok) === item.prevMemo;
+      this.overviewMemo.set(item.ok, item.nextMemo);
+      this.overviewTold.delete(item.ok);
+      const to: To = { viewer: item.vk, device: item.device };
+      const missedSet = item.missed !== undefined && item.missed.length > 0 ? new Set(item.missed) : null;
+      const canPatch = memoUnchanged && item.prevMemo !== undefined && item.changedKeys !== null;
+      const patchClients: Client[] = [];
+      const fullClients: Client[] = [];
+      for (const c of this.clients) {
+        if (!isFor(to, c, this.deps)) continue;
+        // Only streams with an unconsumed *full* overview queued stay on full overview (replacing it); streams with a
+        // queued `overview-patch` merge consecutive patches instead of amplifying healthy bursts to full snapshots.
+        if (canPatch && c.overviewPatch && !(missedSet?.has(c)) && !c.hasPendingFullOverview()) patchClients.push(c);
+        else fullClients.push(c);
+      }
+      pushed++;
+      let devicePatched = false;
+      if (patchClients.length > 0) {
+        const patchJson = serializeOverviewPatch(item.value, item.prevMemo!, item.nextMemo, item.changedKeys!, cache);
+        if (patchJson !== null) {
+          let group = patchGroups.get(patchJson);
+          if (group === undefined) patchGroups.set(patchJson, (group = []));
+          group.push({ ok: item.ok, clients: patchClients });
+          bytes += Buffer.byteLength(patchJson);
+          devicePatched = true;
+        } else {
+          for (const c of patchClients) fullClients.push(c);
+        }
+      }
+      if (devicePatched) patched++;
+      if (fullClients.length > 0) {
+        const rawJson = serializeRawOverview(item.value, item.nextMemo, cache);
+        let group = fullGroups.get(rawJson);
+        if (group === undefined) fullGroups.set(rawJson, (group = []));
+        group.push({ ok: item.ok, clients: fullClients });
+        bytes += Buffer.byteLength(rawJson);
+      }
+      if (!devicePatched && fullClients.length === 0) emptyDevices.push(item.ok);
+    }
+    for (const [patchJson, group] of patchGroups) {
+      const n = this.log.nextSeq();
+      const id = `${this.log.run}.${n}`;
+      const patchSse = `id: ${id}\nevent: overview-patch\ndata: ${patchJson}\n\n`;
+      for (const d of group) {
+        this.overviewToldSeq.set(d.ok, n);
+        this.clearOverviewCountsLater(d.ok);
+        for (const c of d.clients) c.rawOverview(patchSse, false, patchJson, id);
       }
     }
-    if (fullClients.length > 0) {
-      const rawJson = serializeRawOverview(value, nextMemo, cache);
+    for (const [rawJson, group] of fullGroups) {
+      const n = this.log.nextSeq();
       const fullSse = `id: ${this.log.run}.${n}\nevent: overview\ndata: ${rawJson}\n\n`;
-      for (const c of fullClients) c.raw(fullSse);
-      bytes += Buffer.byteLength(rawJson);
-      this.overviewFullSentAt.set(ok, roundNow);
-      this.clearOverviewCountsLater(ok);
+      for (const d of group) {
+        this.overviewToldSeq.set(d.ok, n);
+        this.overviewFullSentAt.set(d.ok, roundNow);
+        this.clearOverviewCountsLater(d.ok);
+        for (const c of d.clients) c.rawOverview(fullSse, true);
+      }
     }
-    return { bytes, patched };
+    for (const ok of emptyDevices) {
+      this.overviewToldSeq.set(ok, this.log.nextSeq());
+    }
+    return { pushed, patched, bytes };
   }
 
   /// `seen` and `inVault` for one event told to every stream: the session, thread or job it names looked up once
@@ -1561,6 +1775,9 @@ export class Events {
         this.usageFrom = this.usageFrom === null || change.from === undefined ? null : Math.min(this.usageFrom ?? Infinity, change.from);
         this.usageChanged();
         break;
+      case "workload":
+        this.workloadChanged();
+        break;
       case "chatMark": {
         // As written, to those who see the chat (`chat-mark`): a device that makes its sidebar itself puts it in place.
         const { type: _, ...mark } = change;
@@ -1606,6 +1823,24 @@ export class Events {
     this.usageFrom = undefined;
     this.usageTold = this.time.now();
     this.emit("usage", typeof from === "number" ? { from } : {});
+  }
+
+  /// Coalesced low-frequency notification that concurrency or `host_15m` aggregates changed (at most once per minute;
+  /// never triggered by token streaming).
+  workloadChanged() {
+    if (this.workloadLater !== null) return;
+    const tell = () => {
+      this.workloadLater = null;
+      this.tellWorkload();
+    };
+    const wait = this.workloadTold + WORKLOAD_EVERY_MS - this.time.now();
+    if (wait <= 0) tell();
+    else this.workloadLater = this.time.after(wait, tell); // timer: coalesce workload SSE invalidations to at most once a minute
+  }
+
+  private tellWorkload() {
+    this.workloadTold = this.time.now();
+    this.emit("workload", {}, {}, "workload");
   }
 
   /// Changes gathered into one round: after what happens now, once.
@@ -1672,11 +1907,18 @@ export class Events {
       const jsonCache = newOverviewJsonCache();
       const now = this.time.now();
       const changedKeys = new Set<string>();
-      let pushed = 0;
-      let patched = 0;
+      const prepared: {
+        value: unknown;
+        prevMemo: OverviewKeyMemo | undefined;
+        nextMemo: OverviewKeyMemo;
+        changedKeys: readonly string[] | null;
+        ok: string;
+        vk: string;
+        device: string;
+        missed?: readonly Client[];
+      }[] = [];
       let suppressed = 0;
       let initial = 0;
-      let totalBytes = 0;
       // A few devices at a time, the event loop let go between them: station-wide and workspace-scoped parts are shared
       // in `round` and serialized once via `jsonCache`, while each device keeps its own `viewer` state and comparison.
       for (let i = 0; i < targets.length; i += OVERVIEW_VIEWER_BATCH) {
@@ -1719,7 +1961,7 @@ export class Events {
                     const n = this.log.nextSeq();
                     const rawJson = serializeRawOverview(value, next, jsonCache);
                     const sse = `id: ${this.log.run}.${n}\nevent: overview\ndata: ${rawJson}\n\n`;
-                    for (const c of active) c.raw(sse);
+                    for (const c of active) c.rawOverview(sse, true);
                     this.overviewFullSentAt.set(ok, now);
                   }
                 }
@@ -1751,12 +1993,7 @@ export class Events {
                 }
               }
               if (deviceChangedKeys !== null) for (const key of deviceChangedKeys) changedKeys.add(key);
-              this.overviewMemo.set(ok, next);
-              this.overviewTold.delete(ok);
-              const delivered = this.emitOverview(value, prevMemo, next, deviceChangedKeys, jsonCache, ok, vk, viewer.device, now, missed);
-              pushed++;
-              if (delivered.patched) patched++;
-              totalBytes += delivered.bytes;
+              prepared.push({ value, prevMemo, nextMemo: next, changedKeys: deviceChangedKeys, ok, vk, device: viewer.device, missed });
             } catch (error) {
               log.warn("events", "overview not told", { error: (error as Error).message });
             }
@@ -1764,6 +2001,7 @@ export class Events {
         );
         if (i + OVERVIEW_VIEWER_BATCH < targets.length) await new Promise<void>((resolve) => setImmediate(resolve));
       }
+      const { pushed, patched, bytes: totalBytes } = this.emitOverviewBatch(prepared, jsonCache, now);
       if (pushed > 0) {
         const triggers = [...dirty.overviewReasons].sort();
         log.info("events", "overview pushed", {

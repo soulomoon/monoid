@@ -1,5 +1,5 @@
 // What sessions/archive.ts packed and unpacked a workspace with before the shell did (client/shell `tar.pack`,
-// `tar.unpack`, `tar.file`, asked through station/mb src/packed, `--builder packed`): a GNU tar as the tar crate writes
+// `tar.unpack`, `tar.file`, asked through stillfail-pion, `--builder packed`): a GNU tar as the tar crate writes
 // it (the Rust station's archive.rs, test/archive-rs), zstd level 3 with its checksum, streamed through Node's zlib. The
 // station keeps none of it: test/mb-packed.test.ts holds the shell to it both ways (what either packs, the other
 // unpacks and reads a file of), and test/cold-compat.test.ts holds both to the Rust station's.
@@ -32,7 +32,7 @@ const compressor = () =>
 
 /// A workspace's archive decompressed, as it comes: its frames whole (a cut stream fails, as the Rust's decoder's
 /// "incomplete frame"; Node's decompressor ends quietly at a cut), their checksums verified. One frame, as both stations
-/// write it (Node's zstd before 24.22 reads only the first of several): a transcript, in segments, is the MoonBit
+/// write it (Node's zstd before 24.22 reads only the first of several): a transcript, in segments, is the reader's
 /// program's to read (`packedProgram`).
 function unzstd(path: string): Readable {
   return Readable.from(

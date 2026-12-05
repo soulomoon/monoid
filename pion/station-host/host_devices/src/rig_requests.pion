@@ -1,0 +1,746 @@
+// Station-side rig access request lifecycle converged onto `station_rig::RigRequests`
+// (1:1 with `station/src/rigs/requests.ts`, `client/core-ts/src/decisions.ts`, and `whole_daemon_rigs.pion`).
+import "base_codec"
+import "form"
+import "rig_use_proto"
+import "sqlite_ffi"
+import "station_rig"
+
+struct RigReqHostState {
+  reqs : station_rig::RigRequests
+  cards : Map[String, (Int64, Int64, String)]
+  outbox : RigOutboxState
+}
+
+fn host_base_to_form(j : base_codec::Json) -> form::Json {
+  match form::parse_json(base_codec::json_stringify(j)) {
+    Ok(v) => v
+    Err(_) => form::Json::Null
+  }
+}
+
+fn host_form_to_base(j : form::Json) -> base_codec::Json {
+  match base_codec::json_parse(form::json_stringify(j)) {
+    Ok(v) => v
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn host_pad6(n : Int64) -> String {
+  let s = n.to_string()
+  if s.length() >= 6 { return s }
+  let sb = StringBuilder()
+  for _i in 0..<(6 - s.length()) { sb.write_byte(48.to_byte()) }
+  sb.write_string(s)
+  sb.to_string()
+}
+
+fn query_one_text(db : sqlite_ffi::Db, sql : String, p1 : String) -> Option[String] {
+  let stmt = match db.prepare(sql) { Ok(s) => s; Err(_) => return None }
+  let _ = stmt.bind_text(1, p1)
+  let mut out : Option[String] = None
+  if stmt.step() == sqlite_ffi::SQLITE_ROW && stmt.column_type(0) != 5 {
+    let v = stmt.column_text(0)
+    if v != "" { out = Some(v) }
+  }
+  stmt.finalize()
+  out
+}
+
+fn query_session_archived(db : sqlite_ffi::Db, sess : String) -> Bool {
+  let stmt = match db.prepare("SELECT archived_at FROM sessions WHERE key = ?1 LIMIT 1") {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let _ = stmt.bind_text(1, sess)
+  let mut archived = false
+  if stmt.step() == sqlite_ffi::SQLITE_ROW {
+    archived = stmt.column_type(0) != 5
+  }
+  stmt.finalize()
+  archived
+}
+
+fn query_session_thread_chat(db : sqlite_ffi::Db, sess : String) -> Option[(Int64, String, String)] {
+  let stmt = match db.prepare(
+    "SELECT t.id, t.channel, t.thread_ts, COALESCE(t.title, '') FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ?1 AND ts.left_at IS NULL ORDER BY t.id DESC LIMIT 1",
+  ) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let _ = stmt.bind_text(1, sess)
+  let mut out : Option[(Int64, String, String)] = None
+  if stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let tid = stmt.column_int64(0)
+    let ch = if stmt.column_type(1) != 5 { stmt.column_text(1) } else { "CHAT" }
+    let ts = if stmt.column_type(2) != 5 { stmt.column_text(2) } else { sess }
+    let title = if stmt.column_type(3) != 5 { stmt.column_text(3) } else { "" }
+    out = Some((tid, ch + "/" + ts, title))
+  }
+  stmt.finalize()
+  out
+}
+
+fn next_thread_entry_n(db : sqlite_ffi::Db, thread_id : Int64) -> Int64 {
+  let n_stmt = match db.prepare("SELECT COALESCE(MAX(n), 0) + 1 FROM entries WHERE thread = ?1") {
+    Ok(s) => s
+    Err(_) => return 1L
+  }
+  let _ = n_stmt.bind_int64(1, thread_id)
+  let mut next_n = 1L
+  if n_stmt.step() == sqlite_ffi::SQLITE_ROW {
+    next_n = n_stmt.column_int64(0)
+  }
+  n_stmt.finalize()
+  next_n
+}
+
+// 1:1 with `station/src/rigs/requests.ts:241-254` and `client/core-ts/src/decisions.ts:291-334`.
+fn post_rig_request_card_host(store : DevicesStore, r : station_rig::RigRequest, now_ms : Int64) -> Option[(Int64, Int64, String)] {
+  let (thread_id, _, _) = match query_session_thread_chat(store.db, r.session) {
+    Some(triple) => triple
+    None => return None
+  }
+  let next_n = next_thread_entry_n(store.db, thread_id)
+  let card_ts = (now_ms / 1000L).to_string() + "." + host_pad6((now_ms % 1000L) * 1000L)
+  let rig_fields : Array[(String, base_codec::Json)] = [
+    ("request", base_codec::json_str(r.id)),
+    ("rig", base_codec::json_str(r.rig)),
+    ("name", base_codec::json_str(r.rig_name)),
+    ("owner", base_codec::json_str(r.owner)),
+    ("reason", base_codec::json_str(r.reason)),
+    ("timeout", host_form_to_base(station_rig::timeout_to_json(r.timeout))),
+    ("ws", base_codec::json_str(r.ws)),
+    ("station", base_codec::json_str(store.station_id)),
+    ("session", base_codec::json_str(r.session)),
+    ("chat", base_codec::json_str(r.chat)),
+    ("title", base_codec::json_str(r.title)),
+    ("by", base_codec::json_str(r.by)),
+  ]
+  match r.device {
+    Some(d) => {
+      rig_fields.push(("device", base_codec::json_str(d)))
+      rig_fields.push(("deviceName", base_codec::json_str(r.device_name.unwrap_or(""))))
+    }
+    None => ()
+  }
+  let allow_detail = if r.device is Some(_) {
+    "Approve access to this device"
+  } else {
+    "Approve access to this tasks-only station"
+  }
+  let card_json = base_codec::json_stringify(base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", base_codec::json_arr([
+      base_codec::json_obj([
+        ("label", base_codec::json_str("Allow")),
+        ("detail", base_codec::json_str(allow_detail)),
+        ("recommended", base_codec::json_bool(true)),
+      ]),
+      base_codec::json_obj([
+        ("label", base_codec::json_str("Deny")),
+        ("detail", base_codec::json_str("Refuse this request")),
+      ]),
+    ])),
+    ("assignee", base_codec::json_str(r.owner_email)),
+    ("rig", base_codec::json_obj(rig_fields)),
+  ]))
+  let text = "Requested access to " + r.rig_name + ": " + r.reason
+  let ins = match store.db.prepare(
+    "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, card) VALUES(?1, ?2, 'message', ?3, 'agent', ?4, ?5, ?6, ?7)",
+  ) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let _ = ins.bind_int64(1, thread_id)
+  let _ = ins.bind_int64(2, next_n)
+  let _ = ins.bind_text(3, card_ts)
+  let _ = ins.bind_text(4, r.session)
+  let _ = ins.bind_text(5, text)
+  let _ = ins.bind_int64(6, now_ms)
+  let _ = ins.bind_text(7, card_json)
+  let ok = ins.step() == sqlite_ffi::SQLITE_DONE
+  ins.finalize()
+  if ok { Some((thread_id, next_n, card_ts)) } else { None }
+}
+
+fn rig_req_outcome_json_host(r : station_rig::RigRequest) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("status", base_codec::json_str(station_rig::request_status_str(r.status))),
+  ]
+  match r.why {
+    Some(w) if w != "" => fs.push(("why", base_codec::json_str(w)))
+    _ => ()
+  }
+  if r.status is station_rig::RequestStatus::Granted {
+    let eff_to = match r.signed { Some(s) => s.body.timeout; None => r.timeout }
+    fs.push(("timeout", host_form_to_base(station_rig::timeout_to_json(eff_to))))
+    fs.push(("delivered", base_codec::json_bool(r.delivered)))
+    match r.until {
+      Some(u) => fs.push(("until", base_codec::json_int64(u)))
+      None => match r.signed { Some(s) => fs.push(("until", base_codec::json_int64(s.body.exp))); None => () }
+    }
+  }
+  base_codec::json_obj(fs)
+}
+
+fn update_and_close_rig_card_host(
+  store : DevicesStore,
+  r : station_rig::RigRequest,
+  card_opt : Option[(Int64, Int64, String)],
+  viewer : String,
+  now_ms : Int64,
+) -> Unit {
+  let (thread_id, n, _) = match card_opt { Some(c) => c; None => return }
+  // 1. Update `rig.outcome` on the posted card in `entries` (1:1 with `requests.ts:257-270`).
+  match store.db.prepare("SELECT card FROM entries WHERE thread = ?1 AND n = ?2 LIMIT 1") {
+    Ok(sel) => {
+      let _ = sel.bind_int64(1, thread_id)
+      let _ = sel.bind_int64(2, n)
+      let mut updated_card : Option[String] = None
+      if sel.step() == sqlite_ffi::SQLITE_ROW && sel.column_type(0) != 5 {
+        let raw = sel.column_text(0)
+        match base_codec::json_parse(raw) {
+          Ok(Obj(top)) => {
+            let next_top : Array[(String, base_codec::Json)] = []
+            for kv in top {
+              if kv.0 == "rig" {
+                match kv.1 {
+                  Obj(rfs) => {
+                    let next_rfs : Array[(String, base_codec::Json)] = []
+                    for rk in rfs { if rk.0 != "outcome" { next_rfs.push(rk) } }
+                    next_rfs.push(("outcome", rig_req_outcome_json_host(r)))
+                    next_top.push(("rig", base_codec::json_obj(next_rfs)))
+                  }
+                  _ => next_top.push(kv)
+                }
+              } else {
+                next_top.push(kv)
+              }
+            }
+            updated_card = Some(base_codec::json_stringify(base_codec::json_obj(next_top)))
+          }
+          _ => ()
+        }
+      }
+      sel.finalize()
+      match updated_card {
+        Some(cstr) => match store.db.prepare("UPDATE entries SET card = ?1 WHERE thread = ?2 AND n = ?3") {
+          Ok(upd) => {
+            let _ = upd.bind_text(1, cstr)
+            let _ = upd.bind_int64(2, thread_id)
+            let _ = upd.bind_int64(3, n)
+            let _ = upd.step()
+            let _ = upd.finalize()
+          }
+          Err(_) => ()
+        }
+        None => ()
+      }
+    }
+    Err(_) => ()
+  }
+  // 2. Mark card closed in `closed_cards`.
+  match store.db.prepare("INSERT OR IGNORE INTO closed_cards(thread, n, viewer, at) VALUES(?1, ?2, ?3, ?4)") {
+    Ok(stmt) => {
+      let _ = stmt.bind_int64(1, thread_id)
+      let _ = stmt.bind_int64(2, n)
+      let _ = stmt.bind_text(3, viewer)
+      let _ = stmt.bind_int64(4, now_ms)
+      let _ = stmt.step()
+      let _ = stmt.finalize()
+    }
+    Err(_) => ()
+  }
+}
+
+// Deliver `station_rig::said(r)` notice to the session's active thread (`entries` + `deliveries`).
+fn notify_session_host(store : DevicesStore, session : String, text : String, now_ms : Int64) -> Result[Unit, String] {
+  if text == "" { return Ok(()) }
+  let (thread_id, _, _) = match query_session_thread_chat(store.db, session) {
+    Some(triple) => triple
+    None => return Ok(())
+  }
+  let next_n = next_thread_entry_n(store.db, thread_id)
+  let notice_ts = (now_ms / 1000L).to_string() + "." + host_pad6((now_ms % 1000L) * 1000L)
+  let ins = match store.db.prepare(
+    "INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES(?1, ?2, 'message', ?3, 'station', 'station', ?4, ?5)",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err("entries prepare failed: " + e.message)
+  }
+  let _ = ins.bind_int64(1, thread_id)
+  let _ = ins.bind_int64(2, next_n)
+  let _ = ins.bind_text(3, notice_ts)
+  let _ = ins.bind_text(4, text)
+  let _ = ins.bind_int64(5, now_ms)
+  let ok = ins.step() == sqlite_ffi::SQLITE_DONE
+  let _ = ins.finalize()
+  if !ok { return Err("entries insert failed: " + store.db.errmsg()) }
+  let deliv = match store.db.prepare("INSERT OR IGNORE INTO deliveries(thread, n, session, delivered_at) VALUES(?1, ?2, ?3, NULL)") {
+    Ok(s) => s
+    Err(e) => return Err("deliveries prepare failed: " + e.message)
+  }
+  let _ = deliv.bind_int64(1, thread_id)
+  let _ = deliv.bind_int64(2, next_n)
+  let _ = deliv.bind_text(3, session)
+  let rc = deliv.step()
+  let _ = deliv.finalize()
+  if rc != sqlite_ffi::SQLITE_DONE {
+    return Err("deliveries insert failed: " + store.db.errmsg())
+  }
+  Ok(())
+}
+
+fn rig_req_host_json(
+  r : station_rig::RigRequest,
+  card_opt : Option[(Int64, Int64, String)],
+  station_id : String,
+  include_signed : Bool = false,
+) -> base_codec::Json {
+  let eff_timeout = match r.signed { Some(s) => s.body.timeout; None => r.timeout }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(r.id)),
+    ("ws", base_codec::json_str(r.ws)),
+    ("session", base_codec::json_str(r.session)),
+    ("chat", base_codec::json_str(r.chat)),
+    ("station", base_codec::json_str(station_id)),
+    ("rig", base_codec::json_str(r.rig)),
+    ("rigName", base_codec::json_str(r.rig_name)),
+    ("owner", base_codec::json_str(r.owner)),
+    ("ownerEmail", base_codec::json_str(r.owner_email)),
+    ("reason", base_codec::json_str(r.reason)),
+    ("timeout", host_form_to_base(station_rig::timeout_to_json(eff_timeout))),
+    ("at", base_codec::json_int64(r.at)),
+    ("status", base_codec::json_str(station_rig::request_status_str(r.status))),
+    ("title", base_codec::json_str(r.title)),
+    ("by", base_codec::json_str(r.by)),
+    ("delivered", base_codec::json_bool(r.delivered)),
+  ]
+  if r.told_away { fields.push(("toldAway", base_codec::json_bool(true))) }
+  match r.signed {
+    Some(s) => fields.push(("exp", base_codec::json_int64(s.body.exp)))
+    None => ()
+  }
+  match r.until {
+    Some(u) => fields.push(("until", base_codec::json_int64(u)))
+    None => match r.signed { Some(s) => fields.push(("until", base_codec::json_int64(s.body.exp))); None => () }
+  }
+  match r.why { Some(w) => fields.push(("why", base_codec::json_str(w))); None => () }
+  match r.device { Some(d) => fields.push(("device", base_codec::json_str(d))); None => () }
+  match r.device_name { Some(dn) => fields.push(("deviceName", base_codec::json_str(dn))); None => () }
+  if include_signed {
+    match r.signed_json { Some(sj) => fields.push(("signed", host_form_to_base(sj))); None => () }
+    match r.chain {
+      Some(xs) => {
+        let arr : Array[base_codec::Json] = []
+        for x in xs { arr.push(host_form_to_base(x)) }
+        fields.push(("chain", base_codec::json_arr(arr)))
+      }
+      None => ()
+    }
+  }
+  match card_opt {
+    Some((th, n, ts)) => {
+      fields.push(("thread", base_codec::json_int64(th)))
+      fields.push(("cardN", base_codec::json_int64(n)))
+      fields.push(("cardTs", base_codec::json_str(ts)))
+    }
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn persist_rig_req_host_sql(
+  store : DevicesStore,
+  r : station_rig::RigRequest,
+  card_opt : Option[(Int64, Int64, String)],
+) -> Unit {
+  let body_str = base_codec::json_stringify(rig_req_host_json(r, card_opt, store.station_id, include_signed=true))
+  let stmt = match store.db.prepare(
+    "INSERT OR REPLACE INTO rig_requests (id, ws, session, rig, owner, status, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+  ) {
+    Ok(s) => s
+    Err(_) => return
+  }
+  let _ = stmt.bind_text(1, r.id)
+  let _ = stmt.bind_text(2, r.ws)
+  let _ = stmt.bind_text(3, r.session)
+  let _ = stmt.bind_text(4, r.rig)
+  let _ = stmt.bind_text(5, r.owner)
+  let _ = stmt.bind_text(6, station_rig::request_status_str(r.status))
+  let _ = stmt.bind_text(7, body_str)
+  let _ = stmt.step()
+  stmt.finalize()
+}
+
+fn parse_status_str(s : String) -> station_rig::RequestStatus {
+  match s {
+    "granted" => station_rig::RequestStatus::Granted
+    "denied" => station_rig::RequestStatus::Denied
+    "ended" => station_rig::RequestStatus::Ended
+    _ => station_rig::RequestStatus::Pending
+  }
+}
+
+fn parse_timeout_from_json(j : base_codec::Json) -> station_rig::Timeout {
+  let kind_s = match base_codec::json_get(j, "kind") { Some(Str(s)) => s; _ => "idle" }
+  let secs = match base_codec::json_get(j, "seconds") { Some(Num(n, _)) if n.to_int64() > 0L => n.to_int64(); _ => 3600L }
+  let tk = if kind_s == "fixed" { station_rig::TimeoutKind::Fixed } else { station_rig::TimeoutKind::Idle }
+  station_rig::Timeout::{ kind: tk, seconds: secs }
+}
+
+fn lookup_entry_n_by_ts(db : sqlite_ffi::Db, thread_id : Int64, ts : String) -> Int64 {
+  let stmt = match db.prepare("SELECT n FROM entries WHERE thread = ?1 AND ts = ?2 LIMIT 1") {
+    Ok(s) => s
+    Err(_) => return 0L
+  }
+  let _ = stmt.bind_int64(1, thread_id)
+  let _ = stmt.bind_text(2, ts)
+  let mut n = 0L
+  if stmt.step() == sqlite_ffi::SQLITE_ROW { n = stmt.column_int64(0) }
+  stmt.finalize()
+  n
+}
+
+// Hydrate all persisted `rig_requests` rows on station startup (supports Pion restarts & Node->Pion handover).
+fn hydrate_rig_requests_from_sql(store : DevicesStore, state : RigReqHostState, now_ms : Int64) -> Unit {
+  let stmt = match store.db.prepare("SELECT body FROM rig_requests ORDER BY rowid ASC") {
+    Ok(s) => s
+    Err(_) => return
+  }
+  while stmt.step() == sqlite_ffi::SQLITE_ROW {
+    let raw = stmt.column_text(0)
+    let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => continue }
+    let sget = fn(k : String) -> String { match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" } }
+    let id = sget("id")
+    let ws = sget("ws")
+    let session = sget("session")
+    let rig = sget("rig")
+    let owner = sget("owner")
+    if id == "" || ws == "" || session == "" || rig == "" { continue }
+    let row_station = sget("station")
+    // Local rig requests (hosted on this station or requested by another station) stay on the local rig approval path,
+    // never hydrated into the remote-rig `RigRequests` manager.
+    if store.station_id != "" && ((row_station != "" && row_station != store.station_id) || rig == store.station_id) {
+      continue
+    }
+    let chat = { let c = sget("chat"); if c != "" { c } else { "CHAT/" + session } }
+    let rig_name = { let rn = sget("rigName"); if rn != "" { rn } else { let rn2 = sget("rig_name"); if rn2 != "" { rn2 } else { rig } } }
+    let owner_email = { let oe = sget("ownerEmail"); if oe != "" { oe } else { sget("owner_email") } }
+    let timeout = match base_codec::json_get(j, "timeout") {
+      Some(tj) => parse_timeout_from_json(tj)
+      None => station_rig::timeout_default()
+    }
+    let at = match base_codec::json_get(j, "at") { Some(Num(n, _)) => n.to_int64(); _ => 0L }
+    let status = parse_status_str(sget("status"))
+    let why = { let w = sget("why"); if w != "" { Some(w) } else { None } }
+    let delivered = match base_codec::json_get(j, "delivered") { Some(Bool(b)) => b; _ => false }
+    let told_away = match base_codec::json_get(j, "toldAway") { Some(Bool(b)) => b; _ => false }
+    let until = match base_codec::json_get(j, "until") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+    let device = { let d = sget("device"); if d != "" { Some(d) } else { None } }
+    let device_name = { let dn = sget("deviceName"); if dn != "" { Some(dn) } else { None } }
+    let mut signed : Option[station_rig::Signed[station_rig::GrantBody]] = None
+    let mut signed_json : Option[form::Json] = None
+    match base_codec::json_get(j, "signed") {
+      Some(sj) => {
+        let sf = host_base_to_form(sj)
+        match station_rig::parse_signed_grant(sf) {
+          Some(parsed) => { signed = Some(parsed); signed_json = Some(sf) }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    let chain : Option[Array[form::Json]] = match base_codec::json_get(j, "chain") {
+      Some(Arr(xs)) => {
+        let arr : Array[form::Json] = []
+        for x in xs { arr.push(host_base_to_form(x)) }
+        Some(arr)
+      }
+      _ => None
+    }
+    let req = station_rig::RigRequest::{
+      id: id,
+      ws: ws,
+      session: session,
+      chat: chat,
+      rig: rig,
+      rig_name: rig_name,
+      owner: owner,
+      owner_email: owner_email,
+      reason: sget("reason"),
+      timeout: timeout,
+      at: at,
+      status: status,
+      why: why,
+      title: sget("title"),
+      by: sget("by"),
+      signed: signed,
+      signed_json: signed_json,
+      chain: chain,
+      delivered: delivered,
+      until: until,
+      told_away: told_away,
+      device: device,
+      device_name: device_name,
+    }
+    state.reqs.restore(req)
+    if (status is station_rig::RequestStatus::Granted) && !delivered {
+      rig_carry_schedule_startup(state.outbox, ws, rig, now_ms)
+    }
+    match (base_codec::json_get(j, "thread"), base_codec::json_get(j, "cardTs")) {
+      (Some(Num(th, _)), Some(Str(cts))) if cts != "" => {
+        let tid = th.to_int64()
+        let cn = match base_codec::json_get(j, "cardN") {
+          Some(Num(n, _)) if n.to_int64() > 0L => n.to_int64()
+          _ => lookup_entry_n_by_ts(store.db, tid, cts)
+        }
+        if cn > 0L { state.cards.set(id, (tid, cn, cts)) }
+      }
+      _ => ()
+    }
+  }
+  stmt.finalize()
+}
+
+fn forward_rig_rpc_raw(
+  bridge_opt : Option[Channel[RigHostOp]],
+  ws : String,
+  rig_id : String,
+  rpc_fields : Array[(String, base_codec::Json)],
+) -> Result[base_codec::Json, String] {
+  let bridge = match bridge_opt {
+    Some(ch) => ch
+    None => return Err("rig host bridge unavailable")
+  }
+  let fwd_reply : Channel[Result[String, String]] = Channel::new(1)
+  if !bridge.send(RigHostOp::ForwardRigGrant(ws, rig_id, base_codec::json_stringify(base_codec::json_obj(rpc_fields)), fwd_reply)) {
+    return Err("rig host bridge stopped")
+  }
+  match fwd_reply.recv().unwrap_or(Err("rig host bridge stopped")) {
+    Ok(raw) => match base_codec::json_parse(raw) {
+      Ok(j) => Ok(j)
+      Err(_) => Ok(base_codec::json_obj([]))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn build_host_rig_requests(store : DevicesStore, now_ms_fn : () -> Int64, seq_ref : Array[Int64]) -> RigReqHostState {
+  let cards : Map[String, (Int64, Int64, String)] = Map::new()
+  let outbox = RigOutboxState::new()
+  let reqs = station_rig::RigRequests::new(station_rig::RequestsDeps::{
+    self_station: fn() -> String { store.station_id },
+    now_ms: now_ms_fn,
+    session_archived: fn(sess : String) -> Bool { query_session_archived(store.db, sess) },
+    session_chat: fn(sess : String) -> Option[String] {
+      match query_session_thread_chat(store.db, sess) {
+        Some((_, chat, _)) => Some(chat)
+        None => Some("CHAT/" + sess)
+      }
+    },
+    session_starter: fn(sess : String) -> Option[String] {
+      query_one_text(store.db, "SELECT created_by FROM sessions WHERE key = ?1 LIMIT 1", sess)
+    },
+    chat_title: fn(sess : String, _chat : String) -> Option[String] {
+      match query_session_thread_chat(store.db, sess) {
+        Some((_, _, title)) if title != "" => Some(title)
+        _ => None
+      }
+    },
+    next_id: fn() -> String {
+      seq_ref[0] = seq_ref[0] + 1L
+      random_id("rq_", seq_ref[0])
+    },
+    bring: fn(r : station_rig::RigRequest) -> Result[Int64, station_rig::BringError] {
+      let signed_b = match r.signed_json { Some(sj) => host_form_to_base(sj); None => return Err(station_rig::BringError::Refused("missing signed grant")) }
+      let rpc_fields : Array[(String, base_codec::Json)] = [
+        ("method", base_codec::json_str("rig.grant")),
+        ("workspace", base_codec::json_str(r.ws)),
+        ("signed", signed_b),
+      ]
+      match r.chain {
+        Some(xs) => {
+          let arr : Array[base_codec::Json] = []
+          for x in xs { arr.push(host_form_to_base(x)) }
+          rpc_fields.push(("chain", base_codec::json_arr(arr)))
+        }
+        None => ()
+      }
+      match forward_rig_rpc_raw(store.rig_host_bridge, r.ws, r.rig, rpc_fields) {
+        Ok(res) => {
+          let _ = rig_snapshot_order_accept(outbox, r.ws, r.rig, res)
+          let fallback = match r.signed { Some(s) => s.body.exp; None => r.at + r.timeout.seconds }
+          let confirmed = match base_codec::json_get(res, "until") {
+            Some(Num(u, _)) if u.to_int64() > 0L => u.to_int64()
+            _ => fallback
+          }
+          Ok(confirmed)
+        }
+        Err(msg) => {
+          if is_transient_rig_rpc_err(msg) {
+            Err(station_rig::BringError::Unavailable(msg))
+          } else {
+            Err(station_rig::BringError::Refused(msg))
+          }
+        }
+      }
+    },
+    unreached: fn(r : station_rig::RigRequest) -> Unit {
+      rig_carry_schedule_later(outbox, r.ws, r.rig, now_ms_fn())
+    },
+    release_remote: fn(
+      r : station_rig::RigRequest,
+      rev : Option[(station_rig::Signed[station_rig::RevokeBody], form::Json, Option[Array[form::Json]])],
+    ) -> Unit {
+      let now_ms = now_ms_fn()
+      let (kind, body_fields) : (String, Array[(String, base_codec::Json)]) = match rev {
+        Some((_, sj, ch_opt)) => {
+          let fs : Array[(String, base_codec::Json)] = [
+            ("signed", host_form_to_base(sj)),
+          ]
+          match ch_opt {
+            Some(xs) => {
+              let arr : Array[base_codec::Json] = []
+              for x in xs { arr.push(host_form_to_base(x)) }
+              fs.push(("chain", base_codec::json_arr(arr)))
+            }
+            None => ()
+          }
+          ("revoke", fs)
+        }
+        None => ("release", [("request", base_codec::json_str(r.id))])
+      }
+      let body_str = base_codec::json_stringify(base_codec::json_obj(body_fields))
+      let _ = rig_outbox_queue(store.db, r.ws, r.rig, kind, body_str)
+      if !rig_outbox_drain_rows(store, r.ws, r.rig) {
+        rig_carry_schedule_later(outbox, r.ws, r.rig, now_ms)
+      }
+    },
+    notify: fn(sess : String, text : String) -> Unit {
+      let _ = notify_session_host(store, sess, text, now_ms_fn())
+    },
+    told: fn(r : station_rig::RigRequest) -> Unit {
+      let now_ms = now_ms_fn()
+      match r.status {
+        station_rig::RequestStatus::Pending => {
+          if !cards.contains(r.id) {
+            match post_rig_request_card_host(store, r, now_ms) {
+              Some(triple) => cards.set(r.id, triple)
+              None => ()
+            }
+          }
+          persist_rig_req_host_sql(store, r, cards.get(r.id))
+        }
+        _ => {
+          let card_opt = cards.get(r.id)
+          persist_rig_req_host_sql(store, r, card_opt)
+          update_and_close_rig_card_host(store, r, card_opt, r.owner, now_ms)
+        }
+      }
+    },
+  })
+  let state = RigReqHostState::{ reqs: reqs, cards: cards, outbox: outbox }
+  let boot_ms = now_ms_fn()
+  hydrate_rig_requests_from_sql(store, state, boot_ms)
+  rig_outbox_hydrate_carry(store.db, state.outbox, boot_ms)
+  state
+}
+
+fn handle_release_station_use_mcp(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  session : String,
+  rig_id_opt : Option[String],
+  device_opt : Option[String],
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  let filter = match device_opt {
+    Some(d) if d != "" => station_rig::DeviceFilter::SpecificDevice(d)
+    _ => station_rig::DeviceFilter::RigOnly
+  }
+  let ended = rig_reqs.reqs.release(session, rig_id_opt, filter)
+  let arr : Array[base_codec::Json] = []
+  for r in ended {
+    arr.push(rig_req_host_json(r, rig_reqs.cards.get(r.id), store.station_id))
+  }
+  let _ = reply.send(Ok(base_codec::json_stringify(base_codec::json_obj([
+    ("released", base_codec::json_int(ended.length())),
+    ("requests", base_codec::json_arr(arr)),
+  ]))))
+}
+
+fn handle_revoke_station_use_remote(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  req_id : String,
+  ws : String,
+  sub : String,
+  signed_json : Option[String],
+  chain_json : Option[String],
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  let signed_f : Option[form::Json] = match signed_json {
+    Some(sj) => match form::parse_json(sj) {
+      Ok(v) => Some(v)
+      Err(_) => { let _ = reply.send(Err("invalid signed revoke JSON")); return }
+    }
+    None => None
+  }
+  let chain_f : Option[Array[form::Json]] = match chain_json {
+    Some(cj) => match form::parse_json(cj) {
+      Ok(form::Json::Arr(xs)) => Some(xs)
+      _ => { let _ = reply.send(Err("invalid chain JSON")); return }
+    }
+    None => None
+  }
+  match rig_reqs.reqs.revoke(sub, req_id, ws, signed_f, chain_f) {
+    Some(why) => { let _ = reply.send(Err(why)); return }
+    None => ()
+  }
+  match rig_reqs.reqs.get(req_id) {
+    Some(r) => {
+      let _ = reply.send(Ok(base_codec::json_stringify(rig_req_host_json(r, rig_reqs.cards.get(r.id), store.station_id))))
+    }
+    None => { let _ = reply.send(Err("no such request")) }
+  }
+}
+
+fn handle_decide_via_rig_reqs(
+  store : DevicesStore,
+  rig_reqs : RigReqHostState,
+  dec : rig_use_proto::StationUseDecision,
+  owner : String,
+  reply : Channel[Result[String, String]],
+) -> Unit {
+  let signed_f : Option[form::Json] = if dec.approve {
+    match dec.signed_grant {
+      Some(sj) => Some(host_base_to_form(sj))
+      None => { let _ = reply.send(Err("rig approval requires owner-signed grant")); return }
+    }
+  } else {
+    None
+  }
+  let chain_f : Option[Array[form::Json]] = match dec.chain_json {
+    Some(cj) => match form::parse_json(cj) {
+      Ok(form::Json::Arr(xs)) => Some(xs)
+      _ => { let _ = reply.send(Err("invalid chain_json")); return }
+    }
+    None => None
+  }
+  match rig_reqs.reqs.decide(owner, dec.request_id, dec.workspace, signed_f, chain_f) {
+    Some(why) => { let _ = reply.send(Err(why)); return }
+    None => ()
+  }
+  match rig_reqs.reqs.get(dec.request_id) {
+    Some(r) => {
+      if dec.approve && !(r.status is station_rig::RequestStatus::Granted) {
+        let _ = reply.send(Err(r.why.unwrap_or("rig refused grant")))
+        return
+      }
+      let _ = reply.send(Ok(base_codec::json_stringify(rig_req_host_json(r, rig_reqs.cards.get(r.id), store.station_id))))
+    }
+    None => { let _ = reply.send(Err("no such request")) }
+  }
+}

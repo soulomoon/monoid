@@ -26,6 +26,7 @@ import { ensureSharedSidecar } from "../../../client/core-ts/src/db/schema.ts";
 import { Runner } from "../../../client/core-ts/src/runtime.ts";
 import { TestTime } from "../../../client/core-ts/src/testing.ts";
 import { sentAs as tsSentAs } from "../../../client/core-ts/src/views/local.ts";
+import { bodiesOf as tsBodiesOf, byHash as tsByHash, plan as tsPlan } from "../../../client/core-ts/src/lock-statements.ts";
 
 holdLanguage();
 
@@ -257,10 +258,62 @@ test("Gate #3: ops.ts request(name, params) 1:1 parity (target, method, path, bo
     // decision.*
     ["decision.dismiss", { station: "ws-1/st-1", thread: 12, seq: 5 }],
     ["decision.close", { station: "ws-1/st-1", thread: 12, seq: 5, option: "不需要部署" }],
+    ["decision.close", { station: "ws-1/st-1", thread: 12, seq: 5, option: "Approve and apply", optionId: "confirm" }],
+    ["decision.close", { station: "ws-1/st-1", thread: 12, seq: 5, option: "Approve and apply", optionId: "" }],
     // job.*
     ["job.get", { station: "ws-1/st-1", id: "job/1" }],
     ["job.log", { station: "ws-1/st-1", id: "job/1", lines: 200 }],
     ["job.stop", { station: "ws-1/st-1", id: "job/1" }],
+    // The 18 station operations of 4H-16a (ops_more.pion)
+    ["mcpServers.save", { station: "ws-1/st-1", servers: [{ name: "gh", command: "x" }] }],
+    ["mcpServers.reload", { station: "ws-1/st-1" }],
+    ["mcpServers.reload", { station: "ws-1/st-1", name: "" }],
+    ["mcpServers.reload", { station: "ws-1/st-1", name: "git hub/x" }],
+    ["mcpServers.reload", { station: "ws-1/st-1", name: null }],
+    ["copies.handoff", { station: "ws-1/st-1", origin: "ws-1/st-2", thread: 7 }],
+    ["copies.handoff", { station: "ws-1/st-1", origin: "ws-1/st-2", thread: 7, key: "k1", runtime: "codex", model: null }],
+    ["copies.handoff", { station: "ws-1/st-1", thread: 7 }],
+    ["copies.handoff", { station: "ws-1/st-1", origin: "o", thread: -1 }],
+    ["station.switchToMonoid", { station: "ws-1/st-1" }],
+    ["station.switchToMonoid", {}],
+    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", messageTs: "1.2", author: "lin" }],
+    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc" }],
+    ["chat.selectionIntent", { station: "ws-1/st-1", selection: "abc" }],
+    ["chat.skills", { station: "ws-1/st-1", session: "s/1 x" }],
+    ["chat.skills", { station: "ws-1/st-1", runtime: "claude", preset: "p 1" }],
+    ["chat.skills", { station: "ws-1/st-1", preset: "p1" }],
+    ["chat.skills", { station: "ws-1/st-1" }],
+    ["chat.skills", { station: "ws-1/st-1", session: 4, runtime: "agy" }],
+    ["runtime.setEnabled", { station: "ws-1/st-1", runtime: "codex", enabled: false }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c/1", input: { name: "Bot", icon: "x", color: "red", desc: [1, 2] }, from: { name: "Bot", icon: "x", color: "blue", desc: [1, 2] } }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c1", input: { name: "Bot" } }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c1", input: { name: "Bot", n: 1 }, from: null }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c1", input: { name: "Bot", 0: "a" }, from: ["a"] }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c1", input: null, from: {} }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", connect: "c1" }],
+    ["connect.putSlackApp", { station: "ws-1/st-1", input: {} }],
+    ["slack.dropApp", { station: "ws-1/st-1", appId: "A 1" }],
+    ["slack.dropApp", { station: "ws-1/st-1" }],
+    ["slack.installed", { station: "ws-1/st-1", code: "c", state: "s" }],
+    ["slack.installed", { station: "ws-1/st-1" }],
+    ["slack.removeConfigToken", { station: "ws-1/st-1", team: "T/1" }],
+    ["profile.setPriorities", { station: "ws-1/st-1", priorities: ["p1", "p2"] }],
+    ["profile.setPriorities", { station: "ws-1/st-1", priorities: null }],
+    ["profile.loginToken", { station: "ws-1/st-1", id: "p/1", token: "t" }],
+    ["profile.loginToken", { station: "ws-1/st-1", token: "t" }],
+    ["profile.newClaudeToken", { station: "ws-1/st-1", token: "t", login: "l1" }],
+    ["profile.newClaudeToken", { station: "ws-1/st-1", token: "t" }],
+    ["screen.chrome", { station: "ws-1/st-1", screen: "s 1", panel: 2, turn: 9 }],
+    ["screen.chrome", { station: "ws-1/st-1", screen: "s1", panel: 2 }],
+    ["screen.chrome", { station: "ws-1/st-1", screen: "s1", panel: 1.5, turn: 9 }],
+    ["signin.fill", { station: "ws-1/st-1", id: "i/1", login: { username: "u", password: "", code: 4, extra: "x" }, keep: true }],
+    ["signin.fill", { station: "ws-1/st-1", id: "i1", login: null }],
+    ["signin.fill", { station: "ws-1/st-1", id: "i1", login: ["u"], keep: "yes" }],
+    ["signin.fill", { station: "ws-1/st-1", id: "i1" }],
+    ["software.uninstall", { station: "ws-1/st-1", id: "codex" }],
+    ["software.uninstall", { station: "ws-1/st-1" }],
+    ["machineLogin.code", { station: "ws-1/st-1", id: "l/1" }],
+    ["machineLogin.code", { station: "ws-1/st-1" }],
     // Unknown / fabricated ops must return null / unknown in BOTH TS and Pion
     ["message.send", { station: "ws-1/st-1", thread: 1, text: "hi" }],
     ["message.edit", { station: "ws-1/st-1", thread: 1, target: 1, text: "x" }],
@@ -741,7 +794,7 @@ test("Gate #5b: chat-shared viewer-mark preservation, chat-shared-removed archiv
   acct.close();
 });
 
-test("Gate #7b: dual-station (ws-1/st-a vs ws-1/st-b, both thread=1) isolation + decision.answer quotes:[{ts}] + chat.send full payload", async () => {
+test("Gate #7b: dual-station (ws-1/st-a vs ws-1/st-b, both thread=1) isolation + decision.answer quoting the row card + chat.send full payload", async () => {
   const stA = "ws-1/st-a";
   const stB = "ws-1/st-b";
   const time = new TestTime();
@@ -752,8 +805,12 @@ test("Gate #7b: dual-station (ws-1/st-a vs ws-1/st-b, both thread=1) isolation +
     acct.setThreads(st, [{ id: 1, surface: "chat", last: 5, read: 1, unread: 4, createdAt: 100, sessions: [{ session: "s-1" }] }], 1000);
   }
   acct.putLog("entry", stB, "1", [
-    [2, { n: 2, thread: 1, ts: "1795450000.123000", kind: "message", authorKind: "agent", author: "bot", text: "Pick one", card: { type: "options", options: [{ label: "Ship it" }] } }],
+    [2, { n: 2, thread: 1, ts: "1795450000.123000", kind: "message", authorKind: "agent", author: "bot", text: "Pick one", card: { type: "options", options: [{ label: "Ship it" }, { label: "No deploy", action: "close" }] } }],
   ]);
+  // (the card is answered as st-b's chat row asks it, views/calls.ts `#pendingCard`; st-a's row asks nothing)
+  const card = { type: "options", options: [{ label: "Ship it" }, { label: "No deploy", action: "close" }] };
+  acct.setChats(stB, false, [{ id: "c-b", session: "c-b", thread: 1, card: { seq: 2, card, message: { seq: 2, ts: "1795450000.123000", text: "Pick one", authorName: "bot" } } }], 1000);
+  acct.setChats(stA, false, [{ id: "c-a", session: "c-a", thread: 1 }], 1000);
   acct.commitNow();
 
   const res = await rpc.call(
@@ -818,11 +875,11 @@ test("Gate #7b: dual-station (ws-1/st-a vs ws-1/st-b, both thread=1) isolation +
   assert.deepEqual(readA[0], [1, 4], "st-a thread read cursor MUST remain untouched");
   assert.deepEqual(readB[0], [5, 0], "st-b thread read cursor MUST be updated to (5, 0)");
 
-  // 3. decision.answer reply resolved card ts from st-b SQLite entry and sent quotes:[{ts}]!
+  // 3. decision.answer replied quoting st-b's row card message (decisions.ts `quoteOf`)!
   assert.equal(res.requestsB[2].method, "POST");
   assert.equal(res.requestsB[2].path, "/threads/1/messages");
   assert.equal(res.requestsB[2].body.text, "Ship it");
-  assert.deepEqual(res.requestsB[2].body.quotes, [{ ts: "1795450000.123000" }]);
+  assert.deepEqual(res.requestsB[2].body.quotes, [{ author: "bot", text: "Pick one", comment: "", role: "agent", ts: "1795450000.123000" }]);
 
   // 4. decision.answer close hit PUT /threads/1/closed-card on st-b!
   assert.equal(res.requestsB[3].method, "PUT");
@@ -1135,5 +1192,138 @@ test("W25b-v3 P1-3: strict single-thread FIFO head-of-line blocking on HTTP 503 
     );
     counts.gate7Outbox += 1;
     acct.close();
+  }
+});
+
+test("Moved lock records: a real SQLite file's lockLogs/lockBodies/lockSafe written by TS AccountDb, read and kept by Pion through its own entries, read back by TS after close and reopen", async () => {
+  const ws = "ws-moved";
+  const dbPath = path.join(os.tmpdir(), `pion-moved-lock-${process.pid}.db`);
+  try {
+    const time = new TestTime();
+    const fx = await rpc.call("l5real.movedFixture", { ws });
+    // TS keeps the root's log and what it says of safe mode, then closes the file.
+    {
+      const sql = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-ts-write", sql, new Runner(time.clock), makeDummyDerive());
+      acct.putWorkspacePref(ws, "lockLogs", { logs: [fx.rootLog] });
+      acct.putWorkspacePref(ws, "lockBodies", { bodies: [fx.open] });
+      acct.putWorkspacePref(ws, "lockSafe", { on: true, stations: [], keys: [], moved: false });
+      acct.commitNow();
+      acct.close();
+    }
+    // Pion opens the same file anew: reads the log, keeps another person's log and the statement's body its root log
+    // commits to, and holds the workspace's moved chain.
+    {
+      const sql = makeNodeSql(dbPath);
+      const res = await rpc.call("l5real.movedKeep", { ws, logs: [fx.otherLog, fx.rootLog], bodies: [fx.open, fx.station], chain: fx.chain }, { sql });
+      sql.close();
+      assert.equal(res.heldLogs, 1, "Pion reads the log TS wrote");
+      assert.equal(res.heldBodies, 1, "Pion reads the body TS wrote");
+      assert.equal(res.kept, true, "Pion keeps the new log");
+      assert.equal(res.bodiesKept, true, "Pion keeps the other body its root log commits to");
+      assert.equal(res.on, "on", "the state in force said");
+    }
+    // TS reopens the file: both logs, the body whole, and its own word on safe mode let go of to be made again.
+    {
+      const sql = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-ts-read", sql, new Runner(time.clock), makeDummyDerive());
+      const logs = acct.workspacePref(ws, "lockLogs");
+      assert.ok(Array.isArray(logs?.logs) && logs.logs.length === 2, "two logs");
+      assert.deepEqual(logs.logs[0], fx.rootLog, "the log TS wrote, as it was");
+      assert.equal(logs.logs[1].genesis, fx.otherLog.genesis, "Pion's log by its genesis");
+      assert.deepEqual(logs.logs[1].entries, fx.otherLog.entries, "Pion's log's entries");
+      assert.equal("aside" in logs.logs[1], false, "nothing aside written as none");
+      assert.deepEqual(acct.workspacePref(ws, "lockBodies"), { bodies: [fx.open, fx.station] }, "the body TS wrote and the one Pion kept, field for field");
+      assert.equal(acct.workspacePref(ws, "lockSafe") ?? null, null, "lockSafe let go of as the chain moved");
+      acct.close();
+    }
+    // A record TS left in another shape: Pion refuses it and writes nothing over it.
+    {
+      const sql = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-ts-odd", sql, new Runner(time.clock), makeDummyDerive());
+      acct.putWorkspacePref(ws, "lockLogs", { logs: "corrupt" });
+      acct.commitNow();
+      acct.close();
+      const sql2 = makeNodeSql(dbPath);
+      await assert.rejects(rpc.call("l5real.movedKeep", { ws, logs: [fx.otherLog] }, { sql: sql2 }), /logs not read/);
+      sql2.close();
+      const sql3 = makeNodeSql(dbPath);
+      const acct3 = new AccountDb("sub-1", "moved-ts-odd-read", sql3, new Runner(time.clock), makeDummyDerive());
+      assert.deepEqual(acct3.workspacePref(ws, "lockLogs"), { logs: "corrupt" }, "left as it was");
+      acct3.close();
+    }
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(dbPath + suffix, { force: true });
+  }
+});
+
+test("Moved writes: a statement planned and made by Pion is the TypeScript core's, its bodies kept on a real SQLite file read back by TS, and a lock ended there read by TS as it ends one", async () => {
+  const ws = "ws-moved-write";
+  const dbPath = path.join(os.tmpdir(), `pion-moved-write-${process.pid}.db`);
+  try {
+    const time = new TestTime();
+    const fx = await rpc.call("l5real.movedFixture", { ws });
+    const own = { genesis: fx.rootGenesis, sub: "u-a", key: fx.rootKey };
+    const bodies = [fx.open, fx.station];
+    const now = 1_000;
+    const salts = ["73616c7430303030303030303030303030", "73616c7431313131313131313131313131"].map((x) => x.slice(0, 32));
+    const cases = [
+      [{ kind: "off" }],
+      [{ kind: "station.remove", key: fx.station.key }],
+      [{ kind: "open", origins: ["https://app.monoid.build"], rp_id: "app.monoid.build", cloud_keys: {}, email: "a@example.com" }],
+    ];
+    for (const meant of cases) {
+      const pion = await rpc.call("l5real.movedSay", { ws, root: fx.rootGenesis, chains: [fx.rootLog], bodies, own, meant, now, moved: fx.chain, rootOut: false, salts });
+      const chains = new Map([[fx.rootLog.genesis, fx.rootLog.entries]]);
+      const p = tsPlan(ws, fx.rootGenesis, chains, bodies, own, meant, now, fx.chain, false);
+      assert.ok("says" in p, `TS plans ${meant[0].kind}: ${p.why}`);
+      assert.deepEqual(pion.says, p.says, `the same statements said for ${meant[0].kind}`);
+      let at = 0;
+      const ts = tsBodiesOf(ws, p.says, fx.rootLog.entries, tsByHash(bodies), () => salts[at++] ?? "", undefined);
+      assert.deepEqual(pion.bodies, ts, `the same bodies, field for field, for ${meant[0].kind}`);
+    }
+    // a change that would do nothing, or that the rules would not make, is refused by both (or said by both)
+    for (const odd of [[{ kind: "station", key: fx.station.key }], [{ kind: "member.remove", sub: "u-a" }]]) {
+      const tsOdd = tsPlan(ws, fx.rootGenesis, new Map([[fx.rootLog.genesis, fx.rootLog.entries]]), bodies, own, odd, now, fx.chain, false);
+      const pionOdd = await rpc.call("l5real.movedSay", { ws, root: fx.rootGenesis, chains: [fx.rootLog], bodies, own, meant: odd, now, moved: fx.chain, rootOut: false, salts }).then(() => "said", (e) => String(e));
+      assert.equal("why" in tsOdd, pionOdd !== "said", `both refuse or both say ${odd[0].kind}: TS ${JSON.stringify(tsOdd)}, Pion ${pionOdd}`);
+    }
+    // Pion keeps a said body before the cloud is asked; TS reads it back, field for field, beside what TS wrote
+    const said = await rpc.call("l5real.movedSay", { ws, root: fx.rootGenesis, chains: [fx.rootLog], bodies, own, meant: [{ kind: "off" }], now, moved: fx.chain, rootOut: false, salts });
+    {
+      const sql = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-write-ts", sql, new Runner(time.clock), makeDummyDerive());
+      acct.putWorkspacePref(ws, "lockLogs", { logs: [fx.rootLog] });
+      acct.putWorkspacePref(ws, "lockBodies", { bodies });
+      acct.commitNow();
+      acct.close();
+    }
+    {
+      const sql = makeNodeSql(dbPath);
+      const res = await rpc.call("l5real.movedSayKeep", { ws, chain: fx.chain, bodies: said.bodies }, { sql });
+      sql.close();
+      assert.equal(res.added.length, 1, "the new body kept");
+    }
+    {
+      const sql = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-write-ts-read", sql, new Runner(time.clock), makeDummyDerive());
+      assert.deepEqual(acct.workspacePref(ws, "lockBodies"), { bodies: [...bodies, ...said.bodies] }, "TS reads what TS wrote and the body Pion kept");
+      acct.close();
+    }
+    // Pion ends the lock (as the cloud confirmed it): TS reads the record as TS writes an ended one
+    {
+      const sql = makeNodeSql(dbPath);
+      const res = await rpc.call("l5real.movedEnd", { ws, chain: fx.chain }, { sql });
+      sql.close();
+      assert.equal(res.ended, true, "ended");
+      const sql2 = makeNodeSql(dbPath);
+      const acct = new AccountDb("sub-1", "moved-end-ts-read", sql2, new Runner(time.clock), makeDummyDerive());
+      assert.deepEqual(acct.workspacePref(ws, "lock"), { head: null, entries: [] }, "no lock held, as TS writes it");
+      assert.deepEqual(acct.workspacePref(ws, "lockServes")?.resetGenesis, { genesis: res.genesis, head: res.head }, "the cleanup TS would finish");
+      assert.equal(acct.workspacePref(ws, "lockSafe") ?? null, null, "lockSafe let go of");
+      acct.close();
+    }
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(dbPath + suffix, { force: true });
   }
 });

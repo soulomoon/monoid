@@ -102,16 +102,36 @@ export function unwrapped(text: string, cols: number): string {
   return out.join("\n");
 }
 
+/// An http(s) address in some text, up to what it cannot hold (a space, a quote, <>, a backtick).
+const URL_IN = /https?:\/\/[^\s"'<>`]+/g;
+/// An address as a mask takes it: up to the next (ASCII) space, quotes and all (a quote in a query hides no more of it).
+const URL_WORD = /https?:\/\/[^ \t\n\r\v\f]+/g;
+
+/// An address as found, without the punctuation, quotes and brackets that end a sentence around it.
+function bareUrl(found: string): string {
+  let url = found;
+  while (/[.,;:!?)\]}'"…<>`]$/.test(url) && !(url.endsWith(")") && url.includes("("))) url = url.slice(0, -1);
+  return url;
+}
+
 /// The http(s) addresses in some text, in order, without the punctuation that ends a sentence around them.
 export function urlsIn(text: string): string[] {
   const found: string[] = [];
-  for (const m of text.matchAll(/https?:\/\/[^\s"'<>`]+/g)) {
-    let url = m[0];
-    while (/[.,;:!?)\]}'"…]$/.test(url) && !(url.endsWith(")") && url.includes("("))) url = url.slice(0, -1);
-    url = url.replace(/\.\.\.$/, "");
+  for (const m of text.matchAll(URL_IN)) {
+    const url = bareUrl(m[0]);
     if (url.length > "https://".length) found.push(url);
   }
   return found;
+}
+
+/// Some text with each address in it put as `mark`: all of it up to the next space, but the quotes and punctuation
+/// it ends in (`"http://x/" in` is `"<link>" in`; `?u=o'brien&state=…` hidden whole). A scheme with nothing after it
+/// is left.
+export function urlsMarked(text: string, mark: string): string {
+  return text.replace(URL_WORD, (found) => {
+    const url = bareUrl(found);
+    return /^https?:\/\/$/.test(url) ? found : mark + found.slice(url.length);
+  });
 }
 
 /// Where a login's browser comes back to on this machine: `redirect_uri` (or a parameter like it) at localhost,
@@ -154,6 +174,35 @@ export function loopbackOf(url: string, depth = 0): Loopback | null {
   return null;
 }
 
+/// Whether a page is on this machine's own loopback (localhost, 127.0.0.1 or [::1], on a port of 1 to 65535): a login
+/// command's own page (rclone's start page, sending the browser on to its provider's), never one for a person's device
+/// to open. One with no port named (80, 443) is no command's own: they listen on ports of their own, as `loopbackOf`
+/// asks of a callback.
+export function loopbackPage(url: string): boolean {
+  const page = parsed(url);
+  const port = Number(page?.port);
+  return page !== null && (page.protocol === "http:" || page.protocol === "https:") && LOOPBACK.has(page.hostname) && Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+/// Where a provider's page `url` comes back to, when that is the command's own start page `start` (`loopbackPage`):
+/// its port, and its state where the start page names one (an earlier login's page, or another port's, is not). Only a
+/// page a person's device opens (`devicePage`): one it cannot (http, or on a loopback host) is no step of theirs, and
+/// the start page is what there is to open (in the station's browser).
+export function backTo(url: string, start: string): Loopback | null {
+  const page = parsed(start);
+  const back = devicePage(url) ? loopbackOf(url) : null;
+  if (page === null || back === null || back.port !== Number(page.port)) return null;
+  const state = page.searchParams.get("state");
+  return state === null || back.state === state ? back : null;
+}
+
+/// A page a person's device opens: https, on no loopback host whatever its port (one there is the station's to open), as
+/// the client core's own `devicePage` has it.
+export function devicePage(url: string | null | undefined): url is string {
+  const page = typeof url === "string" ? parsed(url) : null;
+  return page !== null && page.protocol === "https:" && !LOOPBACK.has(page.hostname);
+}
+
 /// A page's host, as shown beside its button (github.com).
 export function domainOf(url: string): string | null {
   return parsed(url)?.host ?? null;
@@ -174,7 +223,7 @@ export function deviceCodeIn(said: string, opened: readonly string[] = []): stri
   }
   const given = /[?&]user_code=([A-Za-z0-9]{4,12}(?:-[A-Za-z0-9]{3,8})?)(?![A-Za-z0-9_-])/.exec(said);
   if (given) return given[1]!;
-  const text = said.replace(/https?:\/\/[^\s"'<>`]+/g, " ");
+  const text = said.replace(URL_IN, " ");
   for (const word of text.split(/[^A-Za-z0-9_-]/)) {
     const parts = word.split("-");
     const code = (s: string, min: number, max: number) => s.length >= min && s.length <= max && /^[A-Z0-9]+$/.test(s);
@@ -324,3 +373,33 @@ export function commandWords(line: string): string[] | null {
 
 /// Whether `url` is a web page (http or https), as a login's page must be to open in a browser.
 export const webPage = (url: string | null | undefined): url is string => typeof url === "string" && /^https?:\/\//i.test(url);
+
+/// The last `maxLines` non-empty lines of what a command said, kept within `maxChars` code points from the end: a long
+/// earlier line (such as an OAuth authorize URL) is dropped rather than pushing the trailing error off the end, and a
+/// single last line past `maxChars` keeps its tail with a leading `…`.
+export function tailLines(output: string, maxLines: number, maxChars: number): string {
+  if (maxLines <= 0 || maxChars <= 0) return "";
+  const lines = output
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim() !== "");
+  if (lines.length === 0) return "";
+  const kept: string[] = [];
+  let total = 0;
+  for (let i = lines.length - 1; i >= 0 && kept.length < maxLines; i--) {
+    const line = lines[i]!;
+    const points = [...line];
+    if (kept.length === 0) {
+      if (points.length > maxChars) return `…${points.slice(points.length - (maxChars - 1)).join("")}`;
+      kept.push(line);
+      total = points.length;
+    } else {
+      if (total + 1 + points.length > maxChars) break;
+      kept.push(line);
+      total += 1 + points.length;
+    }
+  }
+  kept.reverse();
+  return kept.join("\n");
+}

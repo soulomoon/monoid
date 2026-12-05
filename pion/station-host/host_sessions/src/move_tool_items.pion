@@ -1,0 +1,594 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_sys"
+
+// Single-item `move` and `back` execution for `repos`, `jobs`, and `settings` modules in `station_move` / `move.tool`,
+// aligned 1:1 with Node `station/src/move/repos.ts`, `jobs.ts`, and `settings.ts`.
+
+fn MoveHandle::move_single_repo(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, to : String, ws : String, item : String, done : Array[base_codec::Json]) -> base_codec::Json {
+  let (_, home) = here_of(plane)
+  let lang = host_upkeep::config_lang(w, data)
+  if !item.starts_with("repo:") || item.length() <= 5 {
+    return failed_item("repos", item, "repository " + item + " is not here")
+  }
+  let url = item.slice(5, item.length())
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return failed_item("repos", item, e.message) }
+  let wts = host_upkeep::repo_worktree_map(w, db, home, ws)
+  db.close()
+  let list = match wts { Ok(l) => l; Err(e) => return failed_item("repos", item, e) }
+  let mut repo_dir = ""
+  let mut label = ""
+  for entry in list {
+    let (id, dir, lbl) = entry
+    if id == item { repo_dir = dir; label = lbl; break }
+  }
+  if repo_dir == "" {
+    return failed_item("repos", item, "repository " + item + " is not here")
+  }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("repos")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(label)), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  let waiter = repo_made_register(url)
+  let mk_res = ask_station(lang, plane, ws, to, base_codec::json_obj([
+    ("method", base_codec::json_str("move.repo.make")),
+    ("workspace", base_codec::json_str(ws)),
+    ("url", base_codec::json_str(url)),
+    ("name", base_codec::json_str(label)),
+  ]), None)
+  match mk_res {
+    Err(e) => { repo_made_unregister(url); return failed_item("repos", item, e) }
+    Ok(ans) => {
+      if prop(ans, "cloning") is Bool(true) {
+        let waited = waiter.recv_timeout(120000L)
+        repo_made_unregister(url)
+        match waited {
+          Ok(Some(Ok(_))) => ()
+          Ok(Some(Err(e))) => return failed_item("repos", item, e)
+          _ => return failed_item("repos", item, "clone of " + url + " timed out on target station")
+        }
+      } else {
+        repo_made_unregister(url)
+      }
+    }
+  }
+  let _ = station_sys::mkdir_p(data + "/move")
+  let bundle = data + "/move/" + host_upkeep::random_hex(4) + ".bundle"
+  let made_bundle = match host_upkeep::repo_git(w, repo_dir, ["bundle", "create", "-q", bundle, "--branches", "--tags", "--not", "--remotes"]) { Ok(_) => true; Err(_) => false }
+  if made_bundle {
+    match station_sys::file_open_ro(bundle) {
+      Ok(f) => {
+        if f.size > 0L {
+          let req = base_codec::json_obj([("method", base_codec::json_str("move.repo.bundle")), ("workspace", base_codec::json_str(ws)), ("url", base_codec::json_str(url))])
+          let sent = ask_station_file(lang, plane, ws, to, req, f)
+          let _ = station_sys::unlink(bundle)
+          match sent { Err(e) => return failed_item("repos", item, e); Ok(_) => () }
+        } else {
+          let _ = f.close()
+          let _ = station_sys::unlink(bundle)
+        }
+      }
+      Err(_) => { let _ = station_sys::unlink(bundle) }
+    }
+  } else {
+    let _ = station_sys::unlink(bundle)
+  }
+  let _ = host_upkeep::move_repos_moved_set(data, ws, to, item, true)
+  done.push(base_codec::json_str("repos " + item))
+  base_codec::json_null()
+}
+
+fn MoveHandle::back_single_repo(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, from : String, ws : String, item : String) -> Result[Unit, String] {
+  let lang = host_upkeep::config_lang(w, data)
+  if !item.starts_with("repo:") || item.length() <= 5 {
+    return Err("repository " + item + " is not a valid repo item")
+  }
+  let url = item.slice(5, item.length())
+  let told = "repodrop:" + host_upkeep::random_hex(6)
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.repo.drop")),
+    ("workspace", base_codec::json_str(ws)),
+    ("url", base_codec::json_str(url)),
+    ("told", base_codec::json_str(told)),
+  ])
+  let _ = self.ask_step(lang, plane, ws, from, req, told)?
+  let _ = host_upkeep::move_repos_moved_set(data, ws, from, item, false)
+  Ok(())
+}
+
+fn MoveHandle::move_single_job(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], to : String, to_name : String, ws : String, item : String, with_needs : Bool, done : Array[base_codec::Json], lent : Array[String]) -> base_codec::Json {
+  let (_, home) = here_of(plane)
+  let lang = host_upkeep::config_lang(w, data)
+  let hash_i = item.index_of("#")
+  if hash_i <= 0 || hash_i + 1 >= item.length() {
+    return failed_item("jobs", item, "job " + item + " is not kept here")
+  }
+  let session = item.slice(0, hash_i)
+  let name = item.slice(hash_i + 1, item.length())
+  // (validate that the selected job currently exists — kept in jobs.log or running now — BEFORE moving its chat or stopping any other job, Node scheduler.ts:525)
+  let mut has_job = match host_upkeep::move_jobs_get(data, item) {
+    Some(entry) => match prop(entry, "kept") { Obj(_) => true; _ => false }
+    None => false
+  }
+  if !has_job {
+    for up in jobs_up(box, session) {
+      if field(up, "name") == name { has_job = true; break }
+    }
+  }
+  if !has_job {
+    return failed_item("jobs", item, "job " + item + " is not kept here")
+  }
+  // (check whether the job's chat is already on `to` before touching any running job!)
+  let chat_on_to = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let ok = match db.first("SELECT 1 FROM handed_over WHERE session=?1 AND station=?2", [base_codec::json_str(session), base_codec::json_str(to)]) { Ok(Some(_)) => true; _ => false }
+      db.close()
+      ok
+    }
+    Err(_) => false
+  }
+  if !chat_on_to {
+    if !with_needs {
+      return failed_item("jobs", item, "move chats " + session + " first (or pass withNeeds: true)")
+    }
+    match movable(data, home, ws, session) {
+      Err(e) => return failed_item("chats", session, e)
+      Ok(_) => ()
+    }
+    match self.ensure_chat_vaults(w, data, plane, to, ws, session, true, done) {
+      Err(e) => return failed_item("chats", session, e)
+      Ok(_) => ()
+    }
+    let chat_lend = match self.lend_needs(w, data, plane, home, ws, to, session) {
+      Ok(l) => l
+      Err(e) => return failed_item("chats", session, e)
+    }
+    match self.hand(w, data, plane, box, to, to_name, ws, session) {
+      Ok(_) => {
+        for n in chat_lend.names { if !lent.contains(n) { lent.push(n) } }
+        done.push(named(session))
+        self.told_unused(w, data, plane, ws, session)
+      }
+      Err(e) => {
+        if self.hand_end(data, session, to) == host_upkeep::HandEnd::NotGone { self.lent_undo(w, data, plane, ws, session, chat_lend) }
+        return failed_item("chats", session, e)
+      }
+    }
+  }
+  let mut carried = base_codec::json_null()
+  let mut stop_id = ""
+  match host_upkeep::move_jobs_get(data, item) {
+    Some(entry) => match prop(entry, "kept") { Obj(_) => carried = prop(entry, "kept"); _ => () }
+    None => ()
+  }
+  if carried is Null {
+    for up in jobs_up(box, session) {
+      if field(up, "name") == name {
+        stop_id = field(up, "id")
+        let fs : Array[(String, base_codec::Json)] = [
+          ("session", base_codec::json_str(session)),
+          ("name", base_codec::json_str(name)),
+          ("command", base_codec::json_str(field(up, "command"))),
+        ]
+        if field(up, "cwd") != "" { fs.push(("cwd", base_codec::json_str(field(up, "cwd")))) }
+        match prop(up, "port") { Num(p, _) => fs.push(("port", base_codec::json_int(p.to_int()))); _ => () }
+        if prop(up, "watch") is Bool(true) { fs.push(("watch", base_codec::json_bool(true))) }
+        carried = base_codec::json_obj(fs)
+        break
+      }
+    }
+  }
+  if carried is Null {
+    return failed_item("jobs", item, "job " + item + " is not kept here")
+  }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("jobs")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(name)), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  if stop_id != "" {
+    let sr = ask_jobs(box, Command::StopJob(stop_id))
+    if sr.status != 200 { return failed_item("jobs", item, reply_error(sr)) }
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.job.start")),
+    ("workspace", base_codec::json_str(ws)),
+    ("fromData", base_codec::json_str(data)),
+    ("job", carried),
+  ])
+  match ask_station(lang, plane, ws, to, req, None) {
+    Err(e) => {
+      if stop_id != "" {
+        let port = match prop(carried, "port") { Num(p, _) => Some(p.to_int()); _ => None }
+        let watch = prop(carried, "watch") is Bool(true)
+        let _ = ask_jobs(box, Command::StartJobRaw(session, name, field(carried, "command"), field(carried, "cwd"), port, watch))
+      }
+      return failed_item("jobs", item, e)
+    }
+    Ok(_) => ()
+  }
+  match host_upkeep::move_jobs_set_moved(data, item, carried, to) {
+    Err(e) => return failed_item("jobs", item, e)
+    Ok(_) => ()
+  }
+  done.push(base_codec::json_str("jobs " + item))
+  base_codec::json_null()
+}
+
+fn MoveHandle::back_single_job(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], from : String, ws : String, item : String) -> Result[Unit, String] {
+  let _ = self
+  let lang = host_upkeep::config_lang(w, data)
+  let entry = match host_upkeep::move_jobs_get(data, item) { Some(e) => e; None => return Err("job " + item + " did not move from here") }
+  let carried = match prop(entry, "moved") { Obj(_) => prop(entry, "moved"); _ => return Err("job " + item + " did not move from here") }
+  let session = field(carried, "session")
+  let name = field(carried, "name")
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.job.stop")),
+    ("workspace", base_codec::json_str(ws)),
+    ("session", base_codec::json_str(session)),
+    ("name", base_codec::json_str(name)),
+  ])
+  let _ = ask_station(lang, plane, ws, from, req, None)?
+  // (if the chat is still handed away, keep the job stopped locally; otherwise start it here again)
+  let handed = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let h = match db.first("SELECT 1 FROM handed_over WHERE session=?1", [base_codec::json_str(session)]) { Ok(Some(_)) => true; _ => false }
+      db.close()
+      h
+    }
+    Err(_) => false
+  }
+  if handed {
+    host_upkeep::move_jobs_set_kept(data, item, carried)?
+  } else {
+    host_upkeep::move_jobs_delete(data, item)?
+    let port = match prop(carried, "port") { Num(p, _) => Some(p.to_int()); _ => None }
+    let watch = prop(carried, "watch") is Bool(true)
+    let _ = ask_jobs(box, Command::StartJobRaw(session, name, field(carried, "command"), field(carried, "cwd"), port, watch))
+  }
+  Ok(())
+}
+
+fn MoveHandle::move_single_setting(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, to : String, ws : String, item : String, done : Array[base_codec::Json]) -> base_codec::Json {
+  let lang = host_upkeep::config_lang(w, data)
+  if !item.starts_with("setting:") || item.length() <= 8 {
+    return failed_item("settings", item, "not a setting that moves")
+  }
+  let key = item.slice(8, item.length())
+  if !host_upkeep::moved_settings_list().contains(key) {
+    return failed_item("settings", item, "not a setting that moves")
+  }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  let setting_val = prop(cfg, key)
+  if setting_val is Null {
+    return failed_item("settings", item, "setting " + key + " is not set on this station")
+  }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("settings")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(key)), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.setting.put")),
+    ("workspace", base_codec::json_str(ws)),
+    ("key", base_codec::json_str(key)),
+    ("value", setting_val),
+  ])
+  match ask_station(lang, plane, ws, to, req, None) {
+    Err(e) => return failed_item("settings", item, e)
+    Ok(_) => ()
+  }
+  let _ = host_upkeep::move_settings_moved_set(data, item, true)
+  done.push(base_codec::json_str("settings " + item))
+  base_codec::json_null()
+}
+
+fn MoveHandle::back_single_setting(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, from : String, ws : String, item : String) -> Result[Unit, String] {
+  let _ = self
+  let lang = host_upkeep::config_lang(w, data)
+  if !item.starts_with("setting:") || item.length() <= 8 {
+    return Err("not a setting that moves")
+  }
+  let key = item.slice(8, item.length())
+  if !host_upkeep::moved_settings_list().contains(key) {
+    return Err("not a setting that moves")
+  }
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.setting.back")),
+    ("workspace", base_codec::json_str(ws)),
+    ("key", base_codec::json_str(key)),
+  ])
+  let _ = ask_station(lang, plane, ws, from, req, None)?
+  let _ = host_upkeep::move_settings_moved_set(data, item, false)
+  Ok(())
+}
+
+// Stops and keeps running jobs of `session` in `move/jobs.log` before handing over the chat (Node `jobs.ts:86-95`).
+fn keep_jobs_for_chat(w : World, data : String, box : host_runtime::Mailbox[Request], session : String) -> Array[String] {
+  let kept_ids : Array[String] = []
+  for up in jobs_up(box, session) {
+    let jid = field(up, "id")
+    let name = field(up, "name")
+    if jid == "" || name == "" { continue }
+    let item_id = session + "#" + name
+    let fs : Array[(String, base_codec::Json)] = [
+      ("session", base_codec::json_str(session)),
+      ("name", base_codec::json_str(name)),
+      ("command", base_codec::json_str(field(up, "command"))),
+    ]
+    if field(up, "cwd") != "" { fs.push(("cwd", base_codec::json_str(field(up, "cwd")))) }
+    match prop(up, "port") { Num(p, _) => fs.push(("port", base_codec::json_int(p.to_int()))); _ => () }
+    if prop(up, "watch") is Bool(true) { fs.push(("watch", base_codec::json_bool(true))) }
+    let carried = base_codec::json_obj(fs)
+    let _ = host_upkeep::move_jobs_set_kept(data, item_id, carried)
+    let _ = ask_jobs(box, Command::StopJob(jid))
+    kept_ids.push(item_id)
+  }
+  if kept_ids.length() > 0 {
+    let mut tries = 0
+    while tries < 40 && jobs_up(box, session).length() > 0 {
+      sleep_ms(w, 50)
+      tries += 1
+    }
+  }
+  kept_ids
+}
+
+fn handover_left_session_here(data : String, session : String) -> Bool {
+  match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let stayed = db.first("SELECT 1 FROM sessions s WHERE s.key=?1 AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=s.key)", [base_codec::json_str(session)]) is Ok(Some(_))
+      db.close()
+      stayed
+    }
+    Err(_) => false
+  }
+}
+
+// Restarts jobs kept for `session` when its chat hand-over did not go (Node `jobs.ts:98-102`).
+fn restore_kept_jobs_for_chat(data : String, box : host_runtime::Mailbox[Request], kept_ids : Array[String]) -> Unit {
+  for item_id in kept_ids {
+    match host_upkeep::move_jobs_get(data, item_id) {
+      Some(entry) => match prop(entry, "kept") {
+        Obj(_) => {
+          let carried = prop(entry, "kept")
+          let _ = host_upkeep::move_jobs_delete(data, item_id)
+          let port = match prop(carried, "port") { Num(p, _) => Some(p.to_int()); _ => None }
+          let watch = prop(carried, "watch") is Bool(true)
+          let _ = ask_jobs(box, Command::StartJobRaw(field(carried, "session"), field(carried, "name"), field(carried, "command"), field(carried, "cwd"), port, watch))
+        }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+}
+
+// Follows a chat's kept jobs onto `to` immediately after the chat moved there (Node `tools/move.ts:193` `follow: ["jobs"]`).
+// Any follow-job failure is appended to `failures` (never silently dropped, Node `scheduler.ts:778`).
+fn MoveHandle::follow_jobs_out(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], to : String, to_name : String, ws : String, session : String, done : Array[base_codec::Json], lent : Array[String], failures : Array[base_codec::Json]) -> Unit {
+  let prefix = session + "#"
+  for kv in host_upkeep::move_jobs_load(data) {
+    let (item_id, entry) = kv
+    if !item_id.starts_with(prefix) { continue }
+    match prop(entry, "kept") {
+      Obj(_) => {
+        let f = self.move_single_job(w, data, plane, box, to, to_name, ws, item_id, false, done, lent)
+        if !(f is Null) { failures.push(f) }
+      }
+      _ => ()
+    }
+  }
+}
+
+// Ensures any `vault` items needed by chat `key` are on `to` before handing the chat over (Node `chats.ts:149`).
+// If already moved (`vault-moved.json`), passes; if missing and `with_needs == true`, moves them first; else refuses.
+fn MoveHandle::ensure_chat_vaults(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, to : String, ws : String, key : String, with_needs : Bool, done : Array[base_codec::Json]) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let wanted = host_upkeep::chat_needs(db, ws, key)
+  db.close()
+  let needs = wanted?
+  if needs.length() == 0 { return Ok(()) }
+  let moved = host_upkeep::move_vault_moved_load(data)
+  let missing : Array[String] = []
+  for v in needs { if !moved.contains(v) { missing.push(v) } }
+  if missing.length() == 0 { return Ok(()) }
+  if !with_needs {
+    return Err("move " + missing.join(", ") + " first (or pass withNeeds: true)")
+  }
+  for v in missing {
+    let f = self.move_single_vault(w, data, plane, to, ws, v, done)
+    if !(f is Null) { return Err(field(f, "error")) }
+  }
+  Ok(())
+}
+
+// Follows a chat's moved jobs back from `from` and resumes any jobs kept locally waiting for the chat (Node `jobs.ts:156`).
+fn MoveHandle::follow_jobs_back(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], from : String, ws : String, session : String, done : Array[base_codec::Json]) -> Unit {
+  let prefix = session + "#"
+  for kv in host_upkeep::move_jobs_load(data) {
+    let (item_id, entry) = kv
+    if !item_id.starts_with(prefix) { continue }
+    match prop(entry, "moved") {
+      Obj(_) if field(entry, "to") == from => {
+        if self.back_single_job(w, data, plane, box, from, ws, item_id).is_ok() {
+          done.push(base_codec::json_str("jobs " + item_id))
+        }
+      }
+      _ => match prop(entry, "kept") {
+        Obj(_) => {
+          let carried = prop(entry, "kept")
+          let _ = host_upkeep::move_jobs_delete(data, item_id)
+          let port = match prop(carried, "port") { Num(p, _) => Some(p.to_int()); _ => None }
+          let watch = prop(carried, "watch") is Bool(true)
+          let _ = ask_jobs(box, Command::StartJobRaw(field(carried, "session"), field(carried, "name"), field(carried, "command"), field(carried, "cwd"), port, watch))
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+// Fetches peer `to`'s values for all local MOVED_SETTINGS so `plan`/`status` marks conflicts as `cannot` (Node `settings.ts:63`).
+// On peer timeout/failure returns `(empty, err)` so `setting_items` marks them `cannot` instead of silently showing `here`.
+fn fetch_peer_settings(w : World, data : String, plane : host_mesh::PlaneInbox, ws : String, to : String) -> (Map[String, base_codec::Json], String) {
+  let out : Map[String, base_codec::Json] = Map::new()
+  if to == "" { return (out, "") }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  let keys : Array[base_codec::Json] = []
+  for k in host_upkeep::moved_settings_list() {
+    if !(prop(cfg, k) is Null) { keys.push(base_codec::json_str(k)) }
+  }
+  if keys.length() == 0 { return (out, "") }
+  let lang = host_upkeep::config_lang(w, data)
+  let req = base_codec::json_obj([
+    ("method", base_codec::json_str("move.setting.values")),
+    ("workspace", base_codec::json_str(ws)),
+    ("key", base_codec::json_str("agentEnv")),
+    ("keys", base_codec::json_arr(keys)),
+  ])
+  match ask_station(lang, plane, ws, to, req, None) {
+    Ok(ans) => {
+      match prop(ans, "values") {
+        Obj(fs) => { for kv in fs { out.set(kv.0, kv.1) } }
+        _ => ()
+      }
+      (out, "")
+    }
+    Err(e) => (out, if e != "" { e } else { "peer did not answer move.setting.values" })
+  }
+}
+
+fn parse_vault_item(item : String) -> Option[(String, String)] {
+  if !item.starts_with("vault:") { return None }
+  let rest = item.slice(6, item.length())
+  let mut at = -1
+  for i in 0..<rest.length() { if rest.code_unit_at(i) == 64 { at = i } }
+  if at <= 0 || at + 1 >= rest.length() { return None }
+  Some((rest.slice(0, at), rest.slice(at + 1, rest.length())))
+}
+
+// Single-item `move` for `vault` module (Node `station/src/move/vault.ts:69-78`).
+fn MoveHandle::move_single_vault(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, to : String, ws : String, item : String, done : Array[base_codec::Json]) -> base_codec::Json {
+  let lang = host_upkeep::config_lang(w, data)
+  let (owner, item_ws) = match parse_vault_item(item) { Some(p) => p; None => return failed_item("vault", item, "invalid vault item " + item) }
+  if item_ws != ws { return failed_item("vault", item, "vault item belongs to another workspace") }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return failed_item("vault", item, e.message) }
+  let plain_all : Array[base_codec::Json] = []
+  match db.all("SELECT body FROM vault_plain WHERE ws=?1 AND owner=?2", [base_codec::json_str(ws), base_codec::json_str(owner)]) {
+    Ok(rows) => { for r in rows { match sql_db::row_val(r, "body") { Str(b) => match base_codec::json_parse(b) { Ok(j) => plain_all.push(j); Err(_) => () }; _ => () } } }
+    Err(_) => ()
+  }
+  let vaults_all : Array[(String, base_codec::Json)] = []
+  match db.all("SELECT id, body FROM vaults WHERE ws=?1 AND json_extract(body,'$.owner')=?2", [base_codec::json_str(ws), base_codec::json_str(owner)]) {
+    Ok(rows) => {
+      for r in rows {
+        let vid = text_column(r, "id")
+        match sql_db::row_val(r, "body") { Str(b) => match base_codec::json_parse(b) { Ok(j) => vaults_all.push((vid, j)); Err(_) => () }; _ => () }
+      }
+    }
+    Err(_) => ()
+  }
+  self.set("moving", base_codec::json_obj([("module", base_codec::json_str("vault")), ("id", base_codec::json_str(item)), ("label", base_codec::json_str(owner + "'s secrets")), ("progress", base_codec::json_null()), ("ws", base_codec::json_str(ws))]))
+  let mut i = 0
+  while i < plain_all.length() || i == 0 {
+    let batch : Array[base_codec::Json] = []
+    let end = if i + 200 < plain_all.length() { i + 200 } else { plain_all.length() }
+    for j in i..<end { batch.push(plain_all[j]) }
+    let req = base_codec::json_obj([("method", base_codec::json_str("move.vault.put")), ("workspace", base_codec::json_str(ws)), ("ws", base_codec::json_str(ws)), ("owner", base_codec::json_str(owner)), ("plain", base_codec::json_arr(batch))])
+    match ask_station(lang, plane, ws, to, req, None) { Err(e) => { db.close(); return failed_item("vault", item, e) }; Ok(_) => () }
+    i += 200
+  }
+  for vp in vaults_all {
+    let (vid, vj) = vp
+    let vitems : Array[base_codec::Json] = []
+    match db.all("SELECT body FROM vault_items WHERE ws=?1 AND vault=?2", [base_codec::json_str(ws), base_codec::json_str(vid)]) {
+      Ok(rows) => { for r in rows { match sql_db::row_val(r, "body") { Str(b) => match base_codec::json_parse(b) { Ok(j) => vitems.push(j); Err(_) => () }; _ => () } } }
+      Err(_) => ()
+    }
+    let mut k = 0
+    while k < vitems.length() || k == 0 {
+      let batch : Array[base_codec::Json] = []
+      let end = if k + 200 < vitems.length() { k + 200 } else { vitems.length() }
+      for j in k..<end { batch.push(vitems[j]) }
+      let req = base_codec::json_obj([("method", base_codec::json_str("move.vault.put")), ("workspace", base_codec::json_str(ws)), ("ws", base_codec::json_str(ws)), ("owner", base_codec::json_str(owner)), ("vault", vj), ("items", base_codec::json_arr(batch))])
+      match ask_station(lang, plane, ws, to, req, None) { Err(e) => { db.close(); return failed_item("vault", item, e) }; Ok(_) => () }
+      k += 200
+    }
+  }
+  db.close()
+  let _ = host_upkeep::move_vault_moved_set(data, item, true)
+  done.push(base_codec::json_str("vault " + item))
+  base_codec::json_null()
+}
+
+// Single-item `back` for `vault` module (Node `station/src/move/vault.ts:80-84` + `scheduler.ts:795-839`).
+// Checks chats currently handed to `from` that depend on `item`:
+// - `with_needs == false`: refuses without touching the vault, chat, or jobs on `from`.
+// - `with_needs == true`: brings dependent chats (and their following jobs) back first; if any fails, refuses the vault.
+fn MoveHandle::back_single_vault_with_deps(self : MoveHandle, w : World, data : String, plane : host_mesh::PlaneInbox, box : host_runtime::Mailbox[Request], from : String, ws : String, item : String, with_needs : Bool, done_back : Array[base_codec::Json], refused : Array[base_codec::Json], failures : Array[base_codec::Json]) -> Result[Bool, String] {
+  let (here, home) = here_of(plane)
+  let lang = host_upkeep::config_lang(w, data)
+  let (owner, item_ws) = match parse_vault_item(item) { Some(p) => p; None => return Err("invalid vault item " + item) }
+  if item_ws != ws { return Err("vault item belongs to another workspace") }
+  let dep_chats : Array[String] = []
+  match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) {
+    Ok(db) => {
+      let rows = db.all("SELECT h.session, h.ws, s.ws AS sws FROM handed_over h JOIN sessions s ON s.key=h.session WHERE h.station=?1 ORDER BY h.session", [base_codec::json_str(from)]).unwrap_or([])
+      for r in rows {
+        let sk = text_column(r, "session")
+        let hws = text_column(r, "ws")
+        let sws = text_column(r, "sws")
+        let shown = if hws != "" { hws } else if sws.starts_with("handed:") { sws.slice(7, sws.length()) } else if sws == "" { home } else { sws }
+        if shown != ws { continue }
+        match host_upkeep::chat_needs(db, ws, sk) {
+          Ok(needs) if needs.contains(item) => dep_chats.push(sk)
+          _ => ()
+        }
+      }
+      db.close()
+    }
+    Err(e) => return Err(e.message)
+  }
+  if dep_chats.length() > 0 {
+    if !with_needs {
+      refused.push(base_codec::json_obj([
+        ("item", base_codec::json_obj([("module", base_codec::json_str("vault")), ("id", base_codec::json_str(item))])),
+        ("why", base_codec::json_str("chats " + dep_chats.join(", ") + " on the other station still need " + item + ": move them back first (or pass withNeeds: true)")),
+      ]))
+      return Ok(false)
+    }
+    let failed_chats : Array[(String, String)] = []
+    for ck in dep_chats {
+      // (stop checked before every item, Node scheduler.ts:813)
+      if self.stopping() { return Ok(false) }
+      let told = "back:chats:" + ck + ":" + host_upkeep::random_hex(6)
+      let req = base_codec::json_obj([
+        ("method", base_codec::json_str("move.back")),
+        ("workspace", base_codec::json_str(ws)),
+        ("module", base_codec::json_str("chats")),
+        ("id", base_codec::json_str(ck)),
+        ("to", base_codec::json_str(here)),
+        ("told", base_codec::json_str(told)),
+      ])
+      match self.ask_step(lang, plane, ws, from, req, told) {
+        Ok(_) => {
+          self.lent_back(w, data, plane, ws, ck, [])
+          done_back.push(named(ck))
+          self.follow_jobs_back(w, data, plane, box, from, ws, ck, done_back)
+        }
+        Err(e) => {
+          // (record failure and continue to independent remaining chats, Node scheduler.ts:827)
+          failures.push(base_codec::json_obj([("item", named(ck)), ("error", base_codec::json_str(e))]))
+          failed_chats.push((ck, e))
+        }
+      }
+    }
+    if self.stopping() { return Ok(false) }
+    if failed_chats.length() > 0 {
+      let (fck, ferr) = failed_chats[0]
+      refused.push(base_codec::json_obj([
+        ("item", base_codec::json_obj([("module", base_codec::json_str("vault")), ("id", base_codec::json_str(item))])),
+        ("why", base_codec::json_str("chats " + fck + " did not come back: " + ferr)),
+      ]))
+      return Err(ferr)
+    }
+  }
+  if self.stopping() { return Ok(false) }
+  let req = base_codec::json_obj([("method", base_codec::json_str("move.vault.back")), ("workspace", base_codec::json_str(ws)), ("ws", base_codec::json_str(ws)), ("owner", base_codec::json_str(owner))])
+  let _ = ask_station(lang, plane, ws, from, req, None)?
+  let _ = host_upkeep::move_vault_moved_set(data, item, false)
+  Ok(true)
+}

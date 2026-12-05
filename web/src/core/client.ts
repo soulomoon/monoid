@@ -35,6 +35,8 @@ export type Topic =
   | { topic: "filePeek"; station: string; key: string; path: string; line?: number }
   // One message of a chat a link names, read as its card shows (what was read last shows meanwhile).
   | { topic: "messagePeek"; station: string; thread: number; seq: number }
+  // One chat's row (active or archived) a link names, read on demand as its card shows.
+  | { topic: "chatPeek"; station: string; session: string }
   | { topic: "threads"; station: string }
   | { topic: "slackApp"; station: string; connect: string }
   // A station's background jobs still up, each with the chat it is in.
@@ -48,12 +50,13 @@ export type Topic =
   | { topic: "machineLoginScreen"; station: string; id: string }
   | { topic: "loginSessions"; account: string }
   // `feedback`: bug reports about still.fail (a cloud from before has none: an error).
-  | { topic: "admin"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" }
+  | { topic: "admin"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" }
   | { topic: "adminList"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys"; query: string; filter?: string; sort?: string; limit?: number; messages?: number }
   | { topic: "adminItem"; account: string; list: "users" | "workspaces" | "feedback"; id: string }
   | { topic: "adminOverview"; account: string }
   // still.fail's relays and the load on each over the last day or week (a cloud from before has none: a 404).
   | { topic: "adminRelays"; account: string; range?: "day" | "week" }
+  | { topic: "adminHubLoad"; account: string; range?: "day" | "week" }
   // Views: put together by the core from the topics above.
   | { topic: "chats"; scope: string; mine: boolean; watching?: boolean }
   // With `drive`: those with a drive, this machine's (`here`) first.
@@ -112,7 +115,7 @@ export type Topic =
   | { topic: "profiles"; scope: string }
   // What the agents of a scope's stations spent over its last `days` (7 or 30), by day, person, chat, profile and model
   // (client/core-ts/src/views/usage.ts). A core from before it answers an error.
-  | { topic: "usage"; scope: string; days?: number; split?: string; only?: { list: string; key: string }; day?: string }
+  | { topic: "usage"; scope: string; days?: number; split?: string; only?: { list: string; key: string }; day?: string; all?: boolean; prices?: boolean }
   // What the settings say of the scope as a whole: how many stations have the automatic decisions on
   // (client/core-ts/src/views/settings.ts).
   | { topic: "settings"; scope: string }
@@ -551,7 +554,8 @@ export class CoreClient {
     if (this.#authConn <= 0 || !this.#needsAuthQueue(name)) return undefined;
     const p = typeof params === "object" && params !== null ? (params as Record<string, unknown>) : null;
     let ws: string | undefined;
-    if (p) {
+    // (an operator's `admin.*` call names the workspace it changes, not a scope of theirs: client-auth.ts)
+    if (p && !name.startsWith("admin.")) {
       if (typeof p.workspace === "string" && p.workspace !== "") ws = p.workspace;
       else if (typeof p.scope === "string" && p.scope !== "") ws = p.scope;
       else if (typeof p.station === "string" && p.station.includes("/")) ws = p.station.slice(0, p.station.indexOf("/"));

@@ -1,4 +1,4 @@
-// How a process the MoonBit program reads (mb-agents.ts, mb agents.mbt) is told ended: its last words on stderr kept
+// How a process the reader reads (mb-agents.ts, stillfail-pion) is told ended: its last words on stderr kept
 // where it wrote no newline after them (a runtime that would not start says why on one line and exits), what was held
 // of a step's words told before a runner gone with no end said (killed, the machine short of memory), and a handover's
 // hold that the program's end does not leave waiting. The runner here is a fake on a Unix socket, as
@@ -18,7 +18,7 @@ import type { RunnerInfo } from "../src/agents/runner.ts";
 const until = async (f: () => boolean) => {
   while (!f()) await new Promise((r) => setTimeout(r, 20));
 };
-const skip = (process.platform === "win32" && "runner-windows.test.ts takes it up with the real runner's pipe") || (!sessionsBinaryAvailable() && "no stillfail-reader/stillfail-pion built");
+const skip = (process.platform === "win32" && "runner-windows.test.ts takes it up with the real runner's pipe") || (!sessionsBinaryAvailable() && "no stillfail-pion built");
 
 /// What a runner says: `stream`'s bytes from `at`.
 const out = (stream: "out" | "err", at: number, text: string) => JSON.stringify({ op: "out", stream, at, data: Buffer.from(text).toString("base64") }) + "\n";
@@ -161,6 +161,34 @@ test("a process being killed whose socket closes before its runner has exited is
     assert.equal(handed, false, "its own kill is no other station's takeover");
   } finally {
     runner.kill("SIGKILL");
+    await w.end();
+  }
+});
+
+test("HostedProcess.kill escalates TERM to KILL when exit has not arrived even if groupAlive(pgid) is false", { skip }, async () => {
+  const ops: string[] = [];
+  const w = await world("mbke", () => {}, (conn, message: { op: string; signal?: string }) => {
+    if (message.op === "signal") {
+      ops.push(`signal:${message.signal}`);
+      if (message.signal === "KILL") {
+        conn.write(JSON.stringify({ op: "exit", code: null, signal: "KILL" }) + "\n");
+      }
+    } else if (message.op === "done") {
+      ops.push("done");
+      conn.end();
+    }
+  });
+  try {
+    let ended: string | null = null;
+    const options: HostedOptions = { label: "test", heard: () => {}, exit: (said) => void (ended = said) };
+    const p = HostedProcess.adopt(w.host, w.info, options, null, null);
+    await until(() => w.conns.length === 1);
+    await p.kill(50);
+    await until(() => ops.includes("done"));
+    assert.equal(await p.exited, "SIGKILL");
+    assert.equal(ended, "SIGKILL");
+    assert.deepEqual(ops, ["signal:TERM", "signal:KILL", "done"]);
+  } finally {
     await w.end();
   }
 });

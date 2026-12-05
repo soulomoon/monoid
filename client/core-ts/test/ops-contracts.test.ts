@@ -3,12 +3,16 @@
 // the core ignores, would be a bug either way.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PARAMS, request } from "../src/ops.ts";
+import { PARAMS, hubOperation, request } from "../src/ops.ts";
 
 const CLOUD = ["workspace", "invitation", "loginSession", "account", "admin"];
 const SAMPLE: Record<string, unknown> = { string: "x", number: 1, boolean: true, strings: ["x"], json: {} };
 
-/// The params' fields `request` reads, the params as given.
+function operation(name: string, params: Record<string, unknown>) {
+  return hubOperation(name, params) ?? request(name, params);
+}
+
+/// The params' fields the operation reads, the params as given.
 function read(name: string, params: Record<string, unknown>): Set<string> {
   const seen = new Set<string>();
   const watched = new Proxy(params, {
@@ -16,12 +20,10 @@ function read(name: string, params: Record<string, unknown>): Set<string> {
     has: (t, k) => (typeof k === "string" && seen.add(k), Reflect.has(t, k)),
   });
   try {
-    request(name, watched);
+    operation(name, watched);
   } catch {
     // A field left out that it needs: what it read up to there still counts.
   }
-  // Where it goes: a station's address, or the account still.fail cloud is asked as.
-  seen.delete(CLOUD.includes(name.slice(0, name.indexOf("."))) ? "account" : "station");
   return seen;
 }
 
@@ -37,8 +39,13 @@ test("every_operation_reads_what_its_contract_names_and_nothing_else", () => {
       all[f.replace(/\?$/, "")] = SAMPLE[type];
       if (!f.endsWith("?")) needed[f] = SAMPLE[type];
     }
+    if (name === "connect.hubAdmin") Object.assign(all, { kind: "slack", action: "overview" });
+    if (name === "connect.hubResume") all.resume = "abort";
+    if (name === "slack.installed") all.state = "x/hub~A123~nonce";
     const seen = new Set([...read(name, all), ...read(name, needed)]);
-    assert.ok(request(name, all) !== null, `${name}: no such operation`);
+    const route = Object.keys(where)[0]!;
+    if (!declared.has(route)) seen.delete(route);
+    assert.ok(operation(name, all) !== null, `${name}: no such operation`);
     assert.deepEqual([...seen].filter((f) => !declared.has(f)).sort(), [], `${name} reads what its contract does not name`);
     assert.deepEqual([...declared].filter((f) => !seen.has(f)).sort(), [], `${name}'s contract names what it does not read`);
   }
@@ -49,6 +56,13 @@ test("an_accounts_own_picture_is_put_up_and_taken_away_on_still_fail_cloud_as_th
   assert.deepEqual([set?.target, set?.method, set?.path, set?.body], [{ cloud: "a" }, "PUT", "/v1/me/picture", { picture: "data:image/jpeg;base64,/9j/" }]);
   const remove = request("account.removePicture", { account: "a" });
   assert.deepEqual([remove?.target, remove?.method, remove?.path, remove?.body], [{ cloud: "a" }, "DELETE", "/v1/me/picture", null]);
+});
+
+test("a_card_is_closed_with_its_options_id_only_when_one_is_given", () => {
+  const close = (params: Record<string, unknown>) => request("decision.close", { station: "w/s", thread: 3, seq: 4, option: "批准并应用", ...params })?.body;
+  assert.deepEqual(close({ optionId: "confirm" }), { n: 4, option: "批准并应用", optionId: "confirm" });
+  assert.deepEqual(close({}), { n: 4, option: "批准并应用" });
+  assert.deepEqual(close({ optionId: "" }), { n: 4, option: "批准并应用" });
 });
 
 test("a_chat_is_kept_by_put_and_let_go_by_delete", () => {
@@ -83,4 +97,15 @@ test("runtime.setEnabled sends PUT /runtimes with runtime and enabled", () => {
 test("software.uninstall sends POST /updates/uninstall with the runtime's id", () => {
   const op = request("software.uninstall", { station: "w/s", id: "claude" });
   assert.deepEqual([op?.method, op?.path, op?.body], ["POST", "/updates/uninstall", { id: "claude" }]);
+});
+
+test("gitIdentity operations map to /git-identities endpoints and query strings", () => {
+  assert.deepEqual(
+    [request("gitIdentity.list", { station: "w/s" })?.method, request("gitIdentity.list", { station: "w/s" })?.path],
+    ["GET", "/git-identities"],
+  );
+  const set = request("gitIdentity.set", { station: "w/s", email: "a@b.com", gitName: "Alice", gitEmail: "alice@b.com" });
+  assert.deepEqual([set?.method, set?.path, set?.body], ["PUT", "/git-identities", { email: "a@b.com", gitName: "Alice", gitEmail: "alice@b.com" }]);
+  const del = request("gitIdentity.delete", { station: "w/s", email: "a@b.com" });
+  assert.deepEqual([del?.method, del?.path, del?.body], ["DELETE", "/git-identities?email=a%40b.com", null]);
 });

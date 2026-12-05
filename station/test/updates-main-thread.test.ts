@@ -256,8 +256,11 @@ test("a Windows station's update started: windows.json read, the runner and the 
   });
   assert.deepEqual(calls, []);
   assert.equal(started, false);
-  assert.deepEqual(readdirSync(run).sort(), ["install.ps1", "stillfail-update-w.exe", "update.ps1"], "update.err of the update before taken away");
-  assert.equal(readFileSync(join(run, "stillfail-update-w.exe"), "utf8"), "runner");
+  assert.deepEqual(readdirSync(run).sort(), ["install.ps1", "stillfail-run-w.exe", "update.ps1"], "update.err of the update before taken away");
+  assert.equal(readFileSync(join(run, "stillfail-run-w.exe"), "utf8"), "runner");
+  for (const name of readdirSync(run).filter((f) => f.toLowerCase().endsWith(".exe"))) {
+    assert.doesNotMatch(name, /install|setup|update|patch/i, "avoid Windows UAC installer-detection keywords in the unmanifested runner copy");
+  }
   assert.match(readFileSync(join(run, "update.ps1"), "utf8"), /still\.fail station \(b\) update/, "the task windows.json names");
   // The runner missing (an update before still runs from it): not started, and nothing waited on either.
   rmSync(join(app, "mesh"), { recursive: true });

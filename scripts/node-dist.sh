@@ -2,9 +2,9 @@
 # The Node a station runs on (.node-version's), for PLATFORM, as the releases keep it apart from the station's own
 # (cloud/src/install.ts gets it once per version, when the machine lacks it): DIR/node/node-v<version>-<platform>.tar.gz
 # (bin/node and its LICENSE, as nodejs.org builds them, checked against its SHASUMS256) and its .sha256.
-#   node-dist.sh DIR [darwin-arm64|linux-x64|linux-arm64|win32-x64]   prints the tarball's path
-# win32-x64: nodejs.org's own node-v<version>-win-x64.zip as it is (checked the same way), which install.ps1
-# (cloud/src/install-windows.ts) takes node.exe out of.
+#   node-dist.sh DIR [darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64]   prints the tarball's path
+# win32-x64, win32-arm64: nodejs.org's own node-v<version>-win-x64.zip / -win-arm64.zip as it is (checked the same
+# way), which install.ps1 (cloud/src/install-windows.ts) takes node.exe out of.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: node-dist.sh DIR [PLATFORM]}
@@ -23,8 +23,8 @@ sums() {
   got=$(shasum -a 256 "$1" | cut -d' ' -f1)
   [ -n "$want" ] && [ "$want" = "$got" ] || { rm -f "$1"; echo "$2: checksum does not match" >&2; exit 1; }
 }
-if [ "$platform" = win32-x64 ]; then
-  zip="node-v$version-win-x64.zip"
+if [ "$platform" = win32-x64 ] || [ "$platform" = win32-arm64 ]; then
+  zip="node-v$version-win-${platform#win32-}.zip"
   if [ ! -f "$cache/$zip" ]; then
     curl -fsSL --retry 5 --retry-all-errors "https://nodejs.org/dist/v$version/$zip" -o "$cache/$zip.part.$$"
     sums "$cache/$zip.part.$$" "$zip"

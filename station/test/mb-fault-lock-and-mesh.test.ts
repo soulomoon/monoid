@@ -1,4 +1,4 @@
-// The MoonBit station (`stillfail-reader run`, no Node on its PATH) holding a workspace's lock against the faults
+// The full Pion station (`stillfail-station-pion run`, STILLFAIL_MB_STATION_BIN, no Node on its PATH) holding a workspace's lock against the faults
 // around it, on real iroh from real devices: with a lock pinned, a device the lock does not name and a member's new
 // device refused at the hello (`lock_unconfirmed`, closed as refused) and told the chain alone; entries signed by a
 // key not on the lock, tampered after signing, after a parent it does not keep or past its head refused without
@@ -15,7 +15,7 @@
 // lock-left-out, lock-told-out, door, lock-moved, lock-bodies, lock-moved-pin, device-builds).
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, sign as nodeSign, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign as nodeSign, verify as nodeVerify, type KeyObject } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
@@ -25,10 +25,10 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { type Entry, bodyHash, endpointBytes, entryHash, signedBytes, wsTag } from "../../shared/lock.ts";
+import { type Entry, bodyHash, endpointBytes, entryHash, lockResetMessage, parseLockResetReceipt, signedBytes, wsTag } from "../../shared/lock.ts";
 import { loadMesh, type Connection, type Endpoint, type Stream as MeshStream } from "../src/mesh/native.ts";
 import { Reader } from "../src/mesh/wire.ts";
-import { mbStationBinary } from "./mb-harness.ts";
+import { NO_STATION, mbStationBinary, readerEnv } from "./mb-harness.ts";
 import { GrantKey } from "./fake-control-plane.ts";
 
 const binary = mbStationBinary();
@@ -39,7 +39,7 @@ const addon = (() => {
     return null;
   }
 })();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here"
+const skip = binary === null ? NO_STATION
   : addon === null ? "the mesh addon is not built here (scripts/native.ts run mesh)"
   : process.platform === "win32" ? "the launcher's descriptors are Unix's"
   : false;
@@ -75,7 +75,7 @@ function toolsPath(): string {
   assert.equal(existsSync(join(dir, "node")), false);
   return dir;
 }
-const noNode = (more: Record<string, string> = {}) => ({ PATH: toolsPath(), HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir(), ...more });
+const noNode = (more: Record<string, string> = {}) => ({ PATH: toolsPath(), HOME: process.env.HOME ?? tmpdir(), TMPDIR: tmpdir(), ...readerEnv(), ...more });
 
 /// Looked at until `f` gives something (real processes: every 50 ms), failing with `what` after `ms`.
 async function given<T>(what: string, f: () => T | null | undefined | false | Promise<T | null | undefined | false>, ms = 20_000, detail: () => string = () => ""): Promise<T> {
@@ -120,6 +120,7 @@ type Peer = { id: string; name: string; ips: string[] };
 /// to a station as the plane would push them.
 async function controlPlane(ws: string, peers: () => Peer[]) {
   const sockets: { station: string; socket: WebSocket }[] = [];
+  const handlers: ((station: string, frame: any, reply: (f: unknown) => void) => void)[] = [];
   const server = httpServer((req, res) => {
     req.resume();
     req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
@@ -131,7 +132,18 @@ async function controlPlane(ws: string, peers: () => Peer[]) {
     wss.handleUpgrade(req, socket, head, (w) => {
       sockets.push({ station, socket: w });
       w.on("message", (m) => {
-        if (String(m) === "ping") w.send("pong");
+        const text = String(m);
+        if (text === "ping") {
+          w.send("pong");
+          return;
+        }
+        try {
+          const parsed = JSON.parse(text);
+          const reply = (f: unknown) => {
+            if (w.readyState === 1) w.send(JSON.stringify(f));
+          };
+          for (const h of handlers) h(station, parsed, reply);
+        } catch {}
       });
       const me = peers().find((p) => p.id === station);
       w.send(JSON.stringify({ type: "state", workspace: ws, workspace_name: "Team", name: me?.name ?? "s", peers: peers(), relay_urls: [], revocations: [] }));
@@ -151,11 +163,14 @@ async function controlPlane(ws: string, peers: () => Peer[]) {
       assert.ok(open.length > 0, `a presence socket of ${station.slice(0, 8)} open`);
       for (const s of open) s.socket.send(JSON.stringify(frame));
     },
+    onMessage(fn: (station: string, frame: any, reply: (f: unknown) => void) => void) {
+      handlers.push(fn);
+    },
   };
 }
 
 type Launched = { child: ChildProcess; next: (what: string, ok: (m: any) => boolean) => Promise<any>; err: () => string; stop: () => Promise<void> };
-/// `stillfail-reader run` under the test as its launcher (its listeners handed over as descriptors, its channel's lines).
+/// `run` under the test as its launcher (its listeners handed over as descriptors, its channel's lines).
 async function launch(data: string, app: string, env: Record<string, string>): Promise<Launched> {
   const listener = () => new Promise<Server>((resolve) => {
     const s = tcpServer();
@@ -532,20 +547,21 @@ test("a workspace whose chain moved: pinned from what its owner's device brings,
     assert.deepEqual(Object.keys(r).filter((k) => !["error", "code", "lock", "entries", "person", "left"].includes(k)), [], `${what}: no other field (${Object.keys(r)})`);
     assert.equal(r.out, undefined, `${what}: nothing of a removal`);
     assert.equal(JSON.stringify(r).includes("dan@x"), false, `${what}: no name only a body says`);
-    assert.deepEqual(Object.keys(r.left ?? {}).sort(), ["approvers", "apps"], `${what}: only whom to ask and whether its person has an app`);
+    assert.deepEqual(Object.keys(r.left ?? {}).sort(), ["approvers", "apps", "first", "v"], `${what}: only whom to ask, whether its person has an app, and protocol version`);
   };
   const erin = await device(new Log("erin"));
   const erinLine = await refusedForLock(await enter(erin, "member"), "a device of someone the list does not name");
-  assert.deepEqual(new Set(erinLine.left?.approvers), new Set([alice.app.base.hex, bob.app.base.hex]), `the owners' and admins' apps: ${JSON.stringify(erinLine.left)}`);
+  assert.deepEqual(erinLine.left?.approvers, [alice.app.base.hex, bob.app.base.hex], `the owners' and admins' apps: ${JSON.stringify(erinLine.left)}`);
   assert.equal(erinLine.left?.apps, false);
+  assert.equal(erinLine.left?.v, 2);
   holdsNothingElse(erinLine, "erin");
   const carolsNew = await device(carol, dev());
   const newLine = await refusedForLock(await enter(carolsNew, "member"), "a new device of a member the list names");
-  assert.deepEqual(newLine.left, { approvers: [carol.app.base.hex], apps: true }, "carol's own app alone");
+  assert.deepEqual(newLine.left, { approvers: [carol.app.base.hex], apps: true, first: false, v: 2 }, "carol's own app alone");
   holdsNothingElse(newLine, "carol's new device");
   const dans = await device(new Log("dan"));
   const danLine = await refusedForLock(await enter(dans, "member"), "a member with no app device");
-  assert.deepEqual(danLine.left, { approvers: [], apps: false }, "nobody to ask, no app of his");
+  assert.deepEqual(danLine.left, { approvers: [], apps: false, first: false, v: 2 }, "nobody to ask, no app of his");
   holdsNothingElse(danLine, "dan");
 
   // ── a statement's body no kept log commits to: refused, never kept, nobody let in by it ──
@@ -655,4 +671,182 @@ test("two stations of one lock: an entry one takes reaches the other over the re
   assert.equal((await ask(laptopOnB.conn, "GET", "/admin/api/overview"))[0], 200);
   assert.equal((await ask(ownerA.conn, "GET", "/admin/api/overview"))[0], 200);
   for (const s of [a!, b!]) assert.doesNotMatch(s.run.err(), /panic|SQLITE_BUSY|database is locked/i);
+});
+
+
+test("two stations of one workspace: a person's own lock a device brought to one reaches the other over the real mesh (lock.person.kept/offer/get), and an entry the other takes later comes back", { skip, timeout: 120_000 }, async () => {
+  const WS = "01HPERSONPAIRPERSONPAIR004";
+  const { grant, stations: [a, b] } = await stations(WS, ["alpha", "beta"]);
+  const alice = new Log("alice");
+  const app = await bindClient();
+  const enter = (s: Station) => hello(s, { endpoint: app, dev: alice.app, sub: "alice" }, memberCred(grant, WS, "alice", "owner", app.id()), WS);
+  const keptOn = (s: Station) => JSON.stringify(readJson(join(s.data, "mesh", "person-chains.json")) ?? {});
+  const onA = await enter(a!);
+  assert.equal(onA.line.ok, true, JSON.stringify(onA.line));
+  const [brought, said] = await ask(onA.conn, "POST", "/admin/api/lock/person", { chain: alice.entries });
+  assert.equal(brought, 200, JSON.stringify(said));
+  assert.equal(said.genesis, alice.genesis, JSON.stringify(said));
+  await given("beta keeps alice's lock from alpha", () => keptOn(b!).includes(alice.genesis), 30_000, () => `${a!.run.err().slice(-1500)}\n${b!.run.err().slice(-1500)}`);
+  // a laptop added on beta (its device brings the longer chain there): alpha takes it from beta
+  const laptop = dev();
+  const added = alice.add("device", { key: laptop.key.id, id: laptop.base.hex, label: "laptop", sign_key: laptop.signer.id });
+  const onB = await enter(b!);
+  assert.equal(onB.line.ok, true, JSON.stringify(onB.line));
+  const [more, moreSaid] = await ask(onB.conn, "POST", "/admin/api/lock/person", { chain: alice.entries });
+  assert.equal(more, 200, JSON.stringify(moreSaid));
+  assert.equal(moreSaid.length, 2, JSON.stringify(moreSaid));
+  await given("alpha takes the entry beta took", () => keptOn(a!).includes(added.sig.sig), 30_000, () => `${a!.run.err().slice(-1500)}\n${b!.run.err().slice(-1500)}`);
+  for (const s of [a!, b!]) assert.doesNotMatch(s.run.err(), /panic|SQLITE_BUSY|database is locked/i);
+});
+
+test("presence person_lock sync on real Pion binary: wakeup-before-import catches up on first save, live wakeup evicts removed device, and reconnect catches up after offline removal", { skip, timeout: 120_000 }, async () => {
+  const WS = "01HPERSONPRESENCESYNC00004";
+  const { plane, grant, stations: [a], restart } = await stations(WS, ["alpha"]);
+  const alice = new Log("alice");
+  const devEarly = dev();
+  const dev2 = dev();
+  const dev3 = dev();
+  alice.add("device", { key: devEarly.key.id, id: devEarly.base.hex, label: "alice-early", sign_key: devEarly.signer.id });
+  alice.add("device", { key: dev2.key.id, id: dev2.base.hex, label: "alice-dev2", sign_key: dev2.signer.id });
+  alice.add("device", { key: dev3.key.id, id: dev3.base.hex, label: "alice-dev3", sign_key: dev3.signer.id });
+  const olderPrefix = [...alice.entries]; // seq 0..3 (still authorizes devEarly, dev2, dev3)
+  // Cloud already holds seq 4 removing devEarly BEFORE station has Alice's root.
+  alice.add("device.remove", { key: devEarly.key.id });
+
+  // Serve alice's current personal log on `person_lock.get` (flat or batched).
+  const seenGets: any[] = [];
+  plane.onMessage((_station, frame, reply) => {
+    if (frame?.type !== "person_lock.get") return;
+    const asks = Array.isArray(frame.asks) ? frame.asks : [frame];
+    for (const q of asks) {
+      seenGets.push(q);
+      if (q.sub !== "alice" || q.root !== alice.genesis) continue;
+      const after = typeof q.after === "number" ? q.after : -1;
+      const delta = alice.entries.filter((e) => e.seq > after);
+      if (delta.length === 0) continue;
+      const head = alice.entries.at(-1)!;
+      reply({ type: "person_lock", sub: "alice", head: { seq: head.seq, hash: entryHash(head), genesis: alice.genesis }, entries: delta });
+    }
+  });
+
+  const genesis = genesisOf(WS, alice.app.signer, [{ sub: "alice", role: "owner", dev: alice.app }], [a!], grant);
+  const bindAlice = after1(genesis, "person", { sub: "alice", person: alice.genesis }, alice.app.signer);
+  const device = async (d: Dev): Promise<Device> => ({ endpoint: await bindClient(), dev: d, sub: "alice" });
+  const [d1, dEarly, d2, d3] = [await device(alice.app), await device(devEarly), await device(dev2), await device(dev3)];
+  const enter = (d: Device, person?: Entry[]) => hello(a!, d, memberCred(grant, WS, "alice", "owner", d.endpoint.id()), WS, person ? { person } : {});
+
+  // 0. Wakeup arrives BEFORE first local import on the open socket -> ignored by kept-roots-only gate.
+  plane.push(a!.id, { type: "person_lock", sub: "alice" });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(seenGets.length, 0, "no person_lock.get sent before root is kept");
+
+  // Local authorized path imports older prefix [seq 0..3] on the SAME open socket (NO second wakeup, NO reconnect).
+  // Station MUST automatically send one catch-up ask (after=3) and pull seq 4 removing devEarly!
+  const c1 = await enter(d1);
+  assert.equal(c1.line.ok, true, JSON.stringify(c1.line));
+  assert.equal((await ask(c1.conn, "POST", "/admin/api/lock/person", { chain: olderPrefix }))[0], 200);
+  await given("station caught up devEarly removal after first local import on same socket", () => {
+    const doc = readJson(join(a!.data, "mesh", "person-chains.json"));
+    const ch = doc?.chains?.[alice.genesis] ?? doc?.[alice.genesis];
+    return Array.isArray(ch) && ch.length === 5;
+  }, 15_000, () => a!.run.err().slice(-2000));
+  assert.ok(seenGets.some((q) => q.sub === "alice" && q.root === alice.genesis && q.after === 3), `expected after=3 catch-up ask: ${JSON.stringify(seenGets)}`);
+
+  assert.equal((await ask(c1.conn, "POST", "/admin/api/lock", { entries: [genesis, bindAlice] }))[0], 200);
+  await refusedForLock(await enter(dEarly), "devEarly refused after first-import catch-up");
+  const c2 = await enter(d2);
+  assert.equal(c2.line.ok, true, JSON.stringify(c2.line));
+  const c3 = await enter(d3);
+  assert.equal(c3.line.ok, true, JSON.stringify(c3.line));
+
+  // 1. Live wakeup: dev2 is removed on Cloud; NO device pushes to station; presence wakeup -> person_lock.get -> live eviction!
+  const atLive = Date.now();
+  alice.add("device.remove", { key: dev2.key.id });
+  plane.push(a!.id, { type: "person_lock", sub: "alice" });
+  const end2 = await endOf(c2.conn, atLive, 15_000);
+  assert.deepEqual(end2.why, { kind: "application", reason: "lock_unconfirmed" }, JSON.stringify(end2));
+  await refusedForLock(await enter(d2), "dev2 refused after presence wakeup removal");
+  assert.ok(seenGets.some((q) => q.sub === "alice" && q.root === alice.genesis && q.after === 4), `expected after=4 ask: ${JSON.stringify(seenGets)}`);
+
+  // 2. Offline reconnect catch-up: dev3 is removed before restart (no wakeup sent); on reconnect station pulls delta and refuses dev3!
+  alice.add("device.remove", { key: dev3.key.id });
+  await restart(a!);
+  await given("station pulled dev3 removal on reconnect", () => {
+    const doc = readJson(join(a!.data, "mesh", "person-chains.json"));
+    const ch = doc?.chains?.[alice.genesis] ?? doc?.[alice.genesis];
+    return Array.isArray(ch) && ch.length === 7;
+  }, 20_000, () => a!.run.err().slice(-2000));
+  await refusedForLock(await enter(d3), "dev3 refused after reconnect catch-up");
+  const c1After = await enter(d1);
+  assert.equal(c1After.line.ok, true, "remaining device dev1 still admitted");
+  assert.doesNotMatch(a!.run.err(), /panic|SQLITE_BUSY|database is locked/i);
+});
+
+test("real Pion binary `lock reset` signs Ed25519 reset receipt served on GET /lock while unpinned and cleared on repin", { skip: skip || !process.env.STILLFAIL_MB_STATION_BIN ? (skip || "requires Pion station binary (STILLFAIL_MB_STATION_BIN)") : false, timeout: 120_000 }, async () => {
+  const WS = "ws_reset_pion";
+  const { grant, stations: [a], restart } = await stations(WS, ["alpha"]);
+  const owner = dev();
+  const genesis = genesisOf(WS, owner.signer, [{ sub: "alice", role: "owner", dev: owner }], [a!], grant);
+  const genesisHash = entryHash(genesis);
+  const d1: Device = { endpoint: await bindClient(), dev: owner, sub: "alice" };
+  const enter = () => hello(a!, d1, memberCred(grant, WS, "alice", "owner", d1.endpoint.id()), WS);
+
+  const c1 = await enter();
+  assert.equal(c1.line.ok, true, JSON.stringify(c1.line));
+  assert.equal((await ask(c1.conn, "POST", "/admin/api/lock", { entries: [genesis] }))[0], 200);
+  const [stPinned, bodyPinned] = await ask(c1.conn, "GET", "/admin/api/lock");
+  assert.equal(stPinned, 200);
+  assert.equal(bodyPinned?.head?.genesis, genesisHash);
+  assert.equal(bodyPinned?.reset, undefined, "pinned station omits reset receipt");
+
+  // Run the real Pion station binary's `lock reset --data <dir>` CLI command.
+  const resetOut = spawnSync(binary!, ["lock", "reset", "--data", a!.data], { env: noNode(), encoding: "utf8" });
+  assert.equal(resetOut.status, 0, `pion lock reset failed: ${resetOut.stdout}\n${resetOut.stderr}`);
+  const receiptPath = join(a!.data, "mesh", "lock.json.reset-receipt");
+  assert.equal(existsSync(receiptPath), true, "reset receipt written beside lock.json");
+
+  const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(a!.id, "hex")]);
+  const pubKey = createPublicKey({ key: spki, format: "der", type: "spki" });
+  const verifyServedReceipt = (bodyReset: any, label: string) => {
+    assert.equal(bodyReset?.head, null, `${label}: head is null`);
+    const parsed = parseLockResetReceipt(bodyReset?.reset);
+    assert.ok(parsed !== null, `${label}: GET /lock served invalid reset receipt: ${JSON.stringify(bodyReset)}`);
+    assert.equal(parsed.ws, WS);
+    assert.equal(parsed.station, a!.id);
+    assert.equal(parsed.genesis, genesisHash);
+    assert.equal(
+      nodeVerify(null, Buffer.from(lockResetMessage(WS, a!.id, genesisHash, parsed.at), "utf8"), pubKey, Buffer.from(parsed.sig, "hex")),
+      true,
+      `${label}: real Pion reset receipt verifies with station Ed25519 public key`,
+    );
+  };
+
+  // 1. Live daemon reload WITHOUT restarting `a`: GET /admin/api/lock immediately observes the reset & serves the signed receipt.
+  const liveBody = await given("live Pion daemon serves reset receipt without restart", async () => {
+    const [st, body] = await ask(c1.conn, "GET", "/admin/api/lock");
+    return st === 200 && body?.head === null && body?.reset ? body : null;
+  }, 15_000, () => a!.run.err().slice(-2000));
+  verifyServedReceipt(liveBody, "live no-restart reload");
+
+  // 2. Receipt also persists across daemon restart.
+  await restart(a!);
+  const c2 = await enter();
+  assert.equal(c2.line.ok, true, JSON.stringify(c2.line));
+  const [stReset, bodyReset] = await ask(c2.conn, "GET", "/admin/api/lock");
+  assert.equal(stReset, 200);
+  verifyServedReceipt(bodyReset, "after restart");
+
+  // Re-pinning a fresh genesis immediately clears the receipt on disk and omits it from GET /lock.
+  const owner2 = dev();
+  const genesis2 = genesisOf(WS, owner2.signer, [{ sub: "alice", role: "owner", dev: owner2 }], [a!], grant);
+  const d2: Device = { endpoint: await bindClient(), dev: owner2, sub: "alice" };
+  const c3 = await hello(a!, d2, memberCred(grant, WS, "alice", "owner", d2.endpoint.id()), WS);
+  assert.equal(c3.line.ok, true, JSON.stringify(c3.line));
+  assert.equal((await ask(c3.conn, "POST", "/admin/api/lock", { entries: [genesis2] }))[0], 200);
+  assert.equal(existsSync(receiptPath), false, "repin deletes reset receipt file");
+  const [stRepinned, bodyRepinned] = await ask(c3.conn, "GET", "/admin/api/lock");
+  assert.equal(stRepinned, 200);
+  assert.equal(bodyRepinned?.head?.genesis, entryHash(genesis2));
+  assert.equal(bodyRepinned?.reset, undefined, "repinned station omits reset receipt");
+  assert.doesNotMatch(a!.run.err(), /panic|SQLITE_BUSY|database is locked/i);
 });

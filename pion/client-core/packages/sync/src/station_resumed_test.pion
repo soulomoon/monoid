@@ -1,0 +1,648 @@
+// Resumed `/events` streams (`stillfail-resumed: 1`, `StationEventStream`): a stream reopened with `since=`
+// and `stillfail-resumed: 1` skips re-reading `GET /chats`, `GET /threads`, and `GET /sessions` and preserves
+// the persisted `heard` cursor, while non-resumed streams, `missed` events, and unpaid owed lists still read afresh.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "shell"
+import "sql"
+import "store"
+import "views"
+
+struct ResumedStreamOpen {
+  path : String
+  on_headers : (Array[(String, String)]) -> Unit
+  on_chunk : (Bytes) -> Unit
+  k : (effect::Exit[Unit]) -> Unit
+}
+
+struct ResumedStation {
+  seen : Array[String]
+  streams : Array[ResumedStreamOpen]
+  mut fail_threads : Bool
+  mut shared_json : String
+  mut marks_json : String
+  mut hold_passwords : Bool
+  mut password_reply : Option[(effect::Exit[HttpReply]) -> Unit]
+  mut hold_shared : Bool
+  mut shared_reply : Option[(effect::Exit[HttpReply]) -> Unit]
+}
+
+fn ResumedStation::new() -> ResumedStation {
+  ResumedStation::{
+    seen: [], streams: [], fail_threads: false, shared_json: "[]",
+    marks_json: "{\"reads\":{},\"pins\":{}}", hold_shared: false, shared_reply: None,
+    hold_passwords: false, password_reply: None,
+  }
+}
+
+fn ResumedStation::transport(self : ResumedStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(
+      m : String,
+      p : String,
+      _h : Array[(String, String)],
+      _b : Bytes,
+      k : (effect::Exit[HttpReply]) -> Unit,
+    ) -> Unit {
+      self.seen.push(m + " " + p)
+      if p.starts_with("/chats?marks=1") && self.marks_json == "review503" {
+        self.marks_json = "{\"reads\":{},\"pins\":{}}"
+        k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "{}".to_bytes() }))
+        return
+      }
+      if p.starts_with("/chats?marks=1") && self.marks_json == "reviewHold" {
+        self.shared_reply = Some(k)
+        return
+      }
+      if self.marks_json == "reviewPersistent503" && p.starts_with("/chats?marks=1") {
+        if p == "/chats?marks=1&own=1" {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "{}".to_bytes() }))
+        } else {
+          self.shared_reply = Some(k)
+        }
+        return
+      }
+      if p == "/threads" && self.fail_threads {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 500, headers: [], body: "{\"error\":\"boom\"}".to_bytes() }))
+        return
+      }
+      if p == "/chats?shared=1" && self.hold_shared {
+        self.shared_reply = Some(k)
+        return
+      }
+      if p == "/passwords/requests" && self.hold_passwords {
+        self.password_reply = Some(k)
+        return
+      }
+      let body = if p.starts_with("/chats?marks=1") {
+        self.marks_json
+      } else if p == "/passwords/requests" {
+        "{\"requests\":[{\"id\":\"before-cursor\",\"status\":\"pending\",\"at\":1}],\"history\":[]}"
+      } else if p == "/chats?shared=1" {
+        self.shared_json
+      } else if p == "/threads" || p == "/sessions" {
+        "[]"
+      } else {
+        "{}"
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: body.to_bytes() }))
+    },
+    stream_k: fn(
+      _p : String,
+      _h : Array[(String, String)],
+      _c : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("unused stream_k")))
+    },
+  }
+}
+
+fn ResumedStation::event_stream(self : ResumedStation) -> StationEventStream {
+  StationEventStream::{
+    open_live_k: None,
+    open_k: fn(
+      p : String,
+      _h : Array[(String, String)],
+      on_headers : (Array[(String, String)]) -> Unit,
+      on_chunk : (Bytes) -> Unit,
+      k : (effect::Exit[Unit]) -> Unit,
+    ) -> Unit {
+      self.streams.push(ResumedStreamOpen::{ path: p, on_headers, on_chunk, k })
+    },
+  }
+}
+
+fn rs_count(st : ResumedStation, exact : String) -> Int {
+  let mut n = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i] == exact {
+      n += 1
+    }
+  }
+  n
+}
+
+fn rs_count_prefix(st : ResumedStation, prefix : String) -> Int {
+  let mut n = 0
+  for i in 0..<st.seen.length() {
+    if st.seen[i].starts_with(prefix) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn rs_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station resumed: " + msg)
+  }
+}
+
+fn rs_open_db(rt : effect::Runtime, name : String, sim : Option[SimAccountDb] = None) -> sql::Sql {
+  let sim_db = match sim { Some(d) => d; None => SimAccountDb::new(rt) }
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if op == "sql.all" {
+        match base_codec::json_get(args, "sql") {
+          Some(base_codec::Json::Str("SELECT id FROM thread WHERE station = ? AND listed = 1")) =>
+          return shell::AskResult::Ok(base_codec::json_arr([]))
+          _ => ()
+        }
+      }
+      sim_db.answer(op, args)
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  match sql::Sql::open(sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+}
+
+fn rs_core(rt : effect::Runtime, db : sql::Sql, st : ResumedStation) -> ClientCore {
+  let station = OPS_WS + "/st-res"
+  let core = ClientCore::new(OPS_WS, station, rt, db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-res")
+  core.auth_store.register_account(views::StoredAccount::{
+    sub: "u-res",
+    email: "res@example.com",
+    name: "Res",
+    picture: "",
+    access: "acc-1",
+    refresh: "ref-1",
+    access_expires: 0L,
+  })
+  core.attach_station_transport(station, st.transport(), workspace=OPS_WS, event_stream=Some(st.event_stream()))
+  core
+}
+
+test "station resumed: stillfail-resumed=1 skips full list refresh and preserves heard cursor across reconnect and restart" {
+  let rt = effect::Runtime::new()
+  let db = rs_open_db(rt, "acct-resumed-1")
+  let station = OPS_WS + "/st-res"
+  let st = ResumedStation::new()
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  rs_must(st.streams.length() == 1, "first stream opened")
+
+  // 1. Initial connect (no since): reads chats, threads, sessions afresh and commits event cursor abcdef.1.
+  let s0 = st.streams[0]
+  rs_must(!s0.path.contains("since="), "first stream has no since: " + s0.path)
+  (s0.on_headers)([("content-type", "text/event-stream")])
+  (s0.on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st, "GET /chats?shared=1") == 1, "initial GET /chats: " + st.seen.join(" | "))
+  rs_must(rs_count(st, "GET /chats?marks=1&own=1") == 1, "initial marks read")
+  rs_must(rs_count(st, "GET /threads") == 1, "initial GET /threads: " + st.seen.join(" | "))
+  rs_must(rs_count(st, "GET /sessions") == 1, "initial GET /sessions: " + st.seen.join(" | "))
+  rs_must(store::heard_read(db, OPS_WS, station) == Some("abcdef.1"), "heard persisted after initial snapshot")
+
+  // 2. Drop stream and reconnect with stillfail-resumed: 1 -> skips chats/threads/sessions!
+  (s0.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  rt.advance(3000)
+  let _ = rt.run_ready()
+  rs_must(st.streams.length() == 2, "second stream opened")
+  let s1 = st.streams[1]
+  rs_must(s1.path.contains("since=abcdef.1"), "second stream sends since=abcdef.1: " + s1.path)
+  let chats_before = rs_count(st, "GET /chats?shared=1")
+  let threads_before = rs_count(st, "GET /threads")
+  let sessions_before = rs_count(st, "GET /sessions")
+  (s1.on_headers)([("stillfail-resumed", "1")])
+  (s1.on_chunk)("id: abcdef.2\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st, "GET /chats?shared=1") == chats_before, "resumed reconnect skipped GET /chats")
+  rs_must(rs_count(st, "GET /threads") == threads_before, "resumed reconnect skipped GET /threads")
+  rs_must(rs_count(st, "GET /sessions") == sessions_before, "resumed reconnect skipped GET /sessions")
+  rs_must(store::heard_read(db, OPS_WS, station) == Some("abcdef.2"), "heard cursor preserved and advanced to abcdef.2")
+
+  // 3. `event: missed` on that resumed stream still forces full afresh refresh.
+  (s1.on_chunk)("event: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st, "GET /chats?shared=1") == chats_before + 1, "missed re-fetched GET /chats")
+  rs_must(rs_count(st, "GET /threads") == threads_before + 1, "missed re-fetched GET /threads")
+  rs_must(rs_count(st, "GET /sessions") == sessions_before + 1, "missed re-fetched GET /sessions")
+  (s1.on_chunk)("id: abcdef.3\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(store::heard_read(db, OPS_WS, station) == Some("abcdef.3"), "heard persisted as abcdef.3")
+  core.stop()
+
+  // 4. Cold restart on same SQLite DB restores abcdef.3; resumed stream skips full list fetches and reads marks.
+  let st2 = ResumedStation::new()
+  let core2 = rs_core(rt, db, st2)
+  rs_must(core2.events.heard_restored(), "restored cursor from SQLite on cold restart")
+  core2.start()
+  let _ = rt.run_ready()
+  rs_must(st2.streams.length() == 1, "cold restart opened stream")
+  let sr = st2.streams[0]
+  rs_must(sr.path.contains("since=abcdef.3"), "cold restart sent since=abcdef.3: " + sr.path)
+  (sr.on_headers)([("Stillfail-Resumed", "1")])
+  (sr.on_chunk)(": keepalive\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st2, "GET /passwords/requests") == 1, "cold resumed must restore earlier pending password requests")
+  rs_must(base_codec::json_stringify(core2.passwords_view(OPS_WS)).contains("before-cursor"), "pending request visible after restart")
+  rs_must(!core2.events.heard_restored(), "restored flag cleared after resumed stream open")
+  rs_must(rs_count(st2, "GET /chats?shared=1") == 0, "cold resumed skipped GET /chats")
+  rs_must(rs_count(st2, "GET /threads") == 0, "cold resumed skipped GET /threads")
+  rs_must(rs_count(st2, "GET /sessions") == 0, "cold resumed skipped GET /sessions")
+  rs_must(rs_count_prefix(st2, "GET /chats?marks=1") >= 1, "cold resumed refreshed viewer marks")
+  core2.stop()
+}
+
+test "password events arriving during the first snapshot survive its reply and the resumed stream" {
+  let rt = effect::Runtime::new()
+  let st = ResumedStation::new()
+  st.hold_passwords = true
+  let core = rs_core(rt, rs_open_db(rt, "password-snapshot"), st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([])
+  (stream.on_chunk)(": ready\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let reply = match st.password_reply { Some(k) => k; None => panic("expected first password GET in flight") }
+  let event = fn(seq : Int, id : String, status : String) -> Unit {
+    (stream.on_chunk)(("id: abcdef." + seq.to_string() + "\nevent: password-request\ndata: {\"id\":\"" + id + "\",\"status\":\"" + status + "\"}\n\n").to_bytes())
+  }
+  event(1, "still-waiting", "pending")
+  event(2, "withdrawn", "pending")
+  event(3, "withdrawn", "expired")
+  let _ = rt.run_ready()
+  let check = fn(stage : String) -> Unit {
+    let view = core.passwords_view(OPS_WS)
+    let rows = match base_codec::json_get(view, "requests") { Some(base_codec::Json::Arr(a)) => a; _ => panic("expected requests") }
+    rs_must(rows.length() == 1 && pw_text(Some(rows[0]), "id") == Some("still-waiting"), stage + ": only the live pending request remains")
+    let history = match base_codec::json_get(view, "history") { Some(base_codec::Json::Arr(a)) => a; _ => panic("expected history") }
+    let mut expired = false
+    for h in history {
+      if pw_text(Some(h), "id") == Some("withdrawn") { expired = pw_text(Some(h), "status") == Some("expired") }
+    }
+    rs_must(expired, stage + ": history keeps the last event for the withdrawn request")
+  }
+  check("before reply")
+  reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"requests\":[],\"history\":[{\"id\":\"withdrawn\",\"status\":\"pending\"}]}".to_bytes() }))
+  let _ = rt.run_ready()
+  check("after stale snapshot")
+  (stream.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  rt.advance(40000)
+  let _ = rt.run_ready()
+  let resumed = st.streams[1]
+  rs_must(resumed.path.contains("since=abcdef.3"), "resume from the last password event")
+  (resumed.on_headers)([("stillfail-resumed", "1")])
+  (resumed.on_chunk)(": resumed\n\n".to_bytes())
+  let _ = rt.run_ready()
+  check("after resume")
+  rs_must(rs_count(st, "GET /passwords/requests") == 1, "warm resume keeps the loaded snapshot")
+  core.stop()
+}
+
+test "station resumed: owed list from failed snapshot forces full refresh even with stillfail-resumed=1" {
+  let rt = effect::Runtime::new()
+  let db = rs_open_db(rt, "acct-resumed-owed")
+  let st = ResumedStation::new()
+  st.fail_threads = true
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+
+  // Initial connect fails GET /threads -> cursor owes "threads".
+  let s0 = st.streams[0]
+  (s0.on_headers)([])
+  (s0.on_chunk)("id: abcdef.10\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(core.events.heard_needs_refresh(), "cursor owes threads after failed GET /threads")
+
+  // Reconnect gets stillfail-resumed: 1, but because threads is owed, it MUST still read afresh!
+  st.fail_threads = false
+  (s0.k)(effect::Exit::Succeeded(()))
+  let _ = rt.run_ready()
+  rt.advance(3000)
+  let _ = rt.run_ready()
+  rs_must(st.streams.length() == 2, "reconnected")
+  let chats_before = rs_count(st, "GET /chats?shared=1")
+  let threads_before = rs_count(st, "GET /threads")
+  let s1 = st.streams[1]
+  (s1.on_headers)([("stillfail-resumed", "1")])
+  (s1.on_chunk)(": ok\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st, "GET /chats?shared=1") == chats_before + 1, "owed list forced GET /chats")
+  rs_must(rs_count(st, "GET /threads") == threads_before + 1, "owed list forced GET /threads")
+  rs_must(!core.events.heard_needs_refresh(), "owed list cleared once refresh succeeded")
+  core.stop()
+}
+
+test "resumed station compares Slack identity to persisted shared metadata before replacing it" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "shared-identity", sim=Some(sim))
+  let address = OPS_WS + "/st-res"
+  let first = ResumedStation::new()
+  first.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[{\"id\":\"T1:U1\",\"via\":\"slack\"}],\"answeredBy\":[{\"seq\":4,\"by\":{\"id\":\"T1:U1\",\"via\":\"slack\"}}]}]"
+  first.marks_json = "{\"reads\":{},\"pins\":{},\"selves\":[\"U1\"]}"
+  let old = rs_core(rt, db, first)
+  old.set_viewer("res@example.com")
+  old.start()
+  let _ = rt.run_ready()
+  (first.streams[0].on_headers)([("content-type", "text/event-stream")])
+  (first.streams[0].on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let key = address + ":0:row-key"
+  let old_row = shared_fixture_row(sim, key)
+  rs_must(j_bool(old_row, "mine") && shared_items(old_row, "answered").length() == 1, "old alias projected")
+  rs_must(sim.shared_identity.get(address) == Some(("res@example.com", "[\"U1\"]")), "old identity committed")
+  rs_must(store::heard_read(db, OPS_WS, address) == Some("abcdef.1"), "cursor persisted")
+  old.stop()
+
+  let next = ResumedStation::new()
+  next.shared_json = first.shared_json
+  next.marks_json = "{\"reads\":{},\"pins\":{},\"selves\":[]}"
+  next.hold_shared = true
+  let core = rs_core(rt, db, next)
+  core.set_viewer("res@example.com")
+  core.start()
+  let _ = rt.run_ready()
+  let stream = next.streams[0]
+  rs_must(stream.path.contains("since=abcdef.1"), "uses restored cursor")
+  (stream.on_headers)([("stillfail-resumed", "1")])
+  (stream.on_chunk)(": resumed\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(next, "GET /chats?shared=1") == 1 && rs_count(next, "GET /threads") == 0, "resumed marks alone trigger an identity refresh")
+  rs_must(sim.shared_identity.get(address) == Some(("res@example.com", "[\"U1\"]")), "metadata still belongs to the old rows while the snapshot is held")
+  match next.shared_reply {
+    Some(reply) => reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: next.shared_json.to_bytes() }))
+    None => panic("identity refresh did not request the shared snapshot")
+  }
+  let _ = rt.run_ready()
+  let row = shared_fixture_row(sim, key)
+  rs_must(!j_bool(row, "mine") && !j_has(row, "answered"), "deleted alias and its answers removed")
+  rs_must(sim.shared_identity.get(address) == Some(("res@example.com", "[]")), "new baseline committed with the reprojected rows")
+  core.stop()
+}
+
+fn shared_fixture_row(sim : SimAccountDb, key : String) -> base_codec::Json {
+  match sim.chats.get(key) {
+    Some(row) => sim_shared_json(row.json)
+    None => panic("missing fixture row " + key)
+  }
+}
+
+test "a malformed HTTP 200 marks answer preserves stored marks and leaves the read owed" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "malformed-marks", sim=Some(sim))
+  let address = OPS_WS + "/st-res"
+  let st = ResumedStation::new()
+  st.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[]}]"
+  st.marks_json = "{\"reads\":{},\"pins\":{\"row-key\":1200},\"hidden\":[2]}"
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([("content-type", "text/event-stream")])
+  (stream.on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let key = address + ":0:row-key"
+  let before = shared_fixture_row(sim, key)
+  rs_must(j_bool(before, "hidden") && j_int(before, "pinned") == 1200, "fixture started marked")
+  st.marks_json = "{}"
+  (stream.on_chunk)("id: abcdef.2\nevent: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(sim.shared_marks.get(address + ":hidden:2") == Some("1"), "bad answer kept hidden mark")
+  rs_must(sim.shared_marks.get(address + ":pin:row-key") == Some("1200"), "bad answer kept pin")
+  rs_must(protocol::json_equal(before, shared_fixture_row(sim, key)), "bad answer left the original chat row intact")
+  rs_must(core.events.heard_needs_refresh(), "marks list remains owed")
+  rs_must(store::heard_read(db, OPS_WS, address) != Some("abcdef.2"), "new cursor was not confirmed")
+  core.stop()
+}
+
+test "R3review marks retries on a healthy stream" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "r3-review-503", sim=Some(sim))
+  let st = ResumedStation::new()
+  st.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[]}]"
+  st.marks_json = "review503"
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([("content-type", "text/event-stream")])
+  (stream.on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  for i in 0..<60 {
+    (stream.on_chunk)(": keepalive\n\n".to_bytes())
+    rt.advance(1000)
+    let _ = rt.run_ready()
+  }
+  (stream.on_chunk)("id: abcdef.2\nevent: chat-shared\ndata: {\"id\":\"row-key\",\"thread\":2,\"title\":\"Updated\",\"mineOf\":[]}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let count = rs_count_prefix(st, "GET /chats?marks=1")
+  let row = sim.chats.get(OPS_WS + "/st-res:0:row-key")
+  rs_must(row.is_some(), "row absent after 60 seconds; marks HTTP reads=" + count.to_string() + ", staged=" + core.events.staged_shared.is_some().to_string() + ", deferred SSE ids=" + core.events.shared_events.length().to_string())
+  core.stop()
+}
+
+test "R3review missed snapshot replaces old shared rows" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "r3-review-missed", sim=Some(sim))
+  let st = ResumedStation::new()
+  st.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[]}]"
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([("content-type", "text/event-stream")])
+  (stream.on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let key = OPS_WS + "/st-res:0:row-key"
+  rs_must(sim.chats.get(key).is_some(), "fixture did not install row")
+  st.shared_json = "[]"
+  (stream.on_chunk)("id: abcdef.2\nevent: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(sim.chats.get(key).is_none(), "stale chat after empty authoritative snapshot; shared GETs=" + rs_count(st, "GET /chats?shared=1").to_string() + ", owed=" + core.events.heard_needs_refresh().to_string())
+  core.stop()
+}
+
+test "R3review missed while baseline in flight" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "r3-review-coalesce", sim=Some(sim))
+  let st = ResumedStation::new()
+  st.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[]}]"
+  st.hold_shared = true
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([("content-type", "text/event-stream")])
+  (stream.on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let old_reply = st.shared_reply
+  st.hold_shared = false
+  (stream.on_chunk)("id: abcdef.2\nevent: missed\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  match old_reply {
+    Some(reply) => reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "[]".to_bytes() }))
+    None => panic("fixture missing old request")
+  }
+  let _ = rt.run_ready()
+  let key = OPS_WS + "/st-res:0:row-key"
+  rs_must(sim.chats.get(key).is_some(), "new epoch row absent; shared GETs=" + rs_count(st, "GET /chats?shared=1").to_string() + ", owed=" + core.events.heard_needs_refresh().to_string())
+  core.stop()
+}
+
+test "R3review delayed shared create ack clears pending" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "r3-review-clientkey", sim=Some(sim))
+  let address = OPS_WS + "/st-res"
+  let _ = store::heard_put(db, OPS_WS, address, "abcdef.1")
+  let st = ResumedStation::new()
+  st.marks_json = "reviewHold"
+  let core = rs_core(rt, db, st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_headers)([("stillfail-resumed", "1")])
+  (stream.on_chunk)(": resumed\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(st,"GET /chats?shared=1") == 0 && st.shared_reply.is_some(), "fixture needs resumed stream")
+  core.local_outbox.set_online(false)
+  let _ = core.local_outbox.create_pending_chat(rt, "new:review", "Delivery", 1000L, station=Some(address))
+  rs_must(core.local_outbox.pending_of("new:review").is_some(), "pending fixture missing")
+  (stream.on_chunk)("id: abcdef.2\nevent: chat-shared\ndata: {\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"clientKey\":\"new:review\",\"mineOf\":[]}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(core.events.shared_events.length() == 1, "expected buffered ack")
+  match st.shared_reply {
+    Some(reply) => reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"reads\":{},\"pins\":{}}".to_bytes() }))
+    None => panic("expected marks request")
+  }
+  let _ = rt.run_ready()
+  rs_must(sim.chats.get(address + ":0:row-key").is_some(), "server row should be installed")
+  rs_must(core.local_outbox.pending_of("new:review").is_none(), "confirmed chat installed alongside its pending create")
+  core.stop()
+}
+
+test "whole marks retries survive a seamless stream handover and stop when the core stops" {
+  for stop in [false, true] {
+    let rt = effect::Runtime::new()
+    let sim = SimAccountDb::new(rt)
+    let db = rs_open_db(rt, "marks-retry-link", sim=Some(sim))
+    let st = ResumedStation::new()
+    st.marks_json = "review503"
+    st.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[]}]"
+    let core = rs_core(rt, db, st)
+    core.start()
+    let _ = rt.run_ready()
+    (st.streams[0].on_chunk)(": connected\n\n".to_bytes())
+    let _ = rt.run_ready()
+    rs_must(core.events.marks_retry.is_some(), "first whole marks response schedules one retry")
+    if stop {
+      core.stop()
+      rs_must(core.events.marks_retry.is_none(), "stop cancels the timer")
+    } else {
+      core.events.set_wants_host(rt, true)
+      let _ = rt.run_ready()
+      rs_must(st.streams.length() == 2, "the stream is replaced to add host readings")
+      (st.streams[1].on_chunk)(": connected\n\n".to_bytes())
+      let _ = rt.run_ready()
+      rs_must(rs_count_prefix(st, "GET /chats?marks=1") == 1, "handover keeps the existing backoff")
+    }
+    rt.advance(2000)
+    let _ = rt.run_ready()
+    rs_must(rs_count_prefix(st, "GET /chats?marks=1") == (if stop { 1 } else { 2 }), "only a live link retries")
+    rs_must(sim.chats.get(OPS_WS + "/st-res:0:row-key").is_some() == !stop, "a live retry publishes the staged snapshot")
+    core.stop()
+  }
+}
+
+test "R4probe identity refresh accepts a legacy empty chat snapshot" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = rs_open_db(rt, "shared-identity", sim=Some(sim))
+  let address = OPS_WS + "/st-res"
+  let first = ResumedStation::new()
+  first.shared_json = "[{\"id\":\"row-key\",\"thread\":2,\"title\":\"Delivery\",\"mineOf\":[{\"id\":\"T1:U1\",\"via\":\"slack\"}],\"answeredBy\":[{\"seq\":4,\"by\":{\"id\":\"T1:U1\",\"via\":\"slack\"}}]}]"
+  first.marks_json = "{\"reads\":{},\"pins\":{},\"selves\":[\"U1\"]}"
+  let old = rs_core(rt, db, first)
+  old.set_viewer("res@example.com")
+  old.start()
+  let _ = rt.run_ready()
+  (first.streams[0].on_headers)([("content-type", "text/event-stream")])
+  (first.streams[0].on_chunk)("id: abcdef.1\nevent: overview\ndata: {}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let key = address + ":0:row-key"
+  let old_row = shared_fixture_row(sim, key)
+  rs_must(j_bool(old_row, "mine") && shared_items(old_row, "answered").length() == 1, "old alias projected")
+  rs_must(sim.shared_identity.get(address) == Some(("res@example.com", "[\"U1\"]")), "old identity committed")
+  rs_must(store::heard_read(db, OPS_WS, address) == Some("abcdef.1"), "cursor persisted")
+  old.stop()
+
+  let next = ResumedStation::new()
+  next.shared_json = "{\"chats\":[]}"
+  next.marks_json = "{\"reads\":{},\"pins\":{},\"selves\":[]}"
+  next.hold_shared = true
+  let core = rs_core(rt, db, next)
+  core.set_viewer("res@example.com")
+  core.start()
+  let _ = rt.run_ready()
+  let stream = next.streams[0]
+  rs_must(stream.path.contains("since=abcdef.1"), "uses restored cursor")
+  (stream.on_headers)([("stillfail-resumed", "1")])
+  (stream.on_chunk)(": resumed\n\n".to_bytes())
+  let _ = rt.run_ready()
+  rs_must(rs_count(next, "GET /chats?shared=1") == 1 && rs_count(next, "GET /threads") == 0, "resumed marks alone trigger an identity refresh")
+  rs_must(sim.shared_identity.get(address) == Some(("res@example.com", "[\"U1\"]")), "metadata still belongs to the old rows while the snapshot is held")
+  match next.shared_reply {
+    Some(reply) => reply(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: next.shared_json.to_bytes() }))
+    None => panic("identity refresh did not request the shared snapshot")
+  }
+  let _ = rt.run_ready()
+
+  (stream.on_chunk)("id: abcdef.2\nevent: chat-shared\ndata: {\"id\":\"new-key\",\"thread\":3,\"mineOf\":[]}\n\n".to_bytes())
+  let _ = rt.run_ready()
+  let old_kept = sim.chats.get(key).is_some()
+  let new_kept = sim.chats.get(address + ":0:new-key").is_some()
+  let meta_old = sim.shared_identity.get(address) == Some(("res@example.com", "[\"U1\"]"))
+  rs_must(!old_kept && new_kept && !meta_old, "old=" + old_kept.to_string() + ", new=" + new_kept.to_string() + ", prior identity=" + meta_old.to_string() + ", refetch=" + core.events.shared_refetch.to_string())
+  core.stop()
+}
+
+test "R4probe scoped requests preserve whole retry budget" {
+  let rt = effect::Runtime::new()
+  let st = ResumedStation::new()
+  st.marks_json = "reviewPersistent503"
+  let core = rs_core(rt, rs_open_db(rt, "review-retry-budget"), st)
+  core.start()
+  let _ = rt.run_ready()
+  let stream = st.streams[0]
+  (stream.on_chunk)(": connected\n\n".to_bytes())
+  let _ = rt.run_ready()
+  for i in 0..<7 {
+    (stream.on_chunk)(("id: abcdef." + (i + 1).to_string() + "\nevent: chat-mark\ndata: {\"thread\":2,\"read\":7}\n\n").to_bytes())
+    let _ = rt.run_ready()
+    rt.advance(500)
+    let _ = rt.run_ready()
+    rt.advance(1500)
+    let _ = rt.run_ready()
+    match st.shared_reply {
+      Some(k) => {
+        st.shared_reply = None
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"reads\":{},\"pins\":{}}".to_bytes() }))
+      }
+      None => panic("no scoped request at retry deadline")
+    }
+    let _ = rt.run_ready()
+  }
+  let n = rs_count(st, "GET /chats?marks=1&own=1")
+  rs_must(n <= 6, "whole GETs over 14 seconds=" + n.to_string())
+  core.stop()
+}

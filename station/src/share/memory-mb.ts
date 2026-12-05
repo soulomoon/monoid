@@ -1,6 +1,5 @@
-// The agents' memory's files and merges in the `--builder memory` program (MoonBit `station/mb/src/memory` by default,
-// or Pion `pion/station/packages/memory` via `STILLFAIL_READER_MEMORY=pion` / `STILLFAIL_READER_ENGINE=pion`; shadow
-// is strictly forbidden because of filesystem writes), in place of share/memory.ts's own: a workspace's memory read
+// The agents' memory's files and merges in the reader's `--builder memory` program (`stillfail-pion`,
+// pion/station/packages/memory), in place of share/memory.ts's own: a workspace's memory read
 // and hashed, what changed kept in blobs/, and two versions made apart merged (three-way by lines, or each line once)
 // there, none of their bytes on the station's thread; and a skill shared on its own (share/index.ts, a program of its
 // own there) read, hashed and written. Started at its first ask, it goes after IDLE_MS with nothing asked of it (or at
@@ -10,9 +9,8 @@
 import { sep } from "node:path";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
-import { MbProcess, type ResolvedReaderSelection, breakerOfSelection, engineOfSelection, fallbackModeOf, resolveReaderSelection } from "../read/mb-reader.ts";
+import { MbProcess, readerBinary } from "../read/mb-reader.ts";
 import { readerTelemetry } from "../read/reader-telemetry.ts";
-import type { ReaderSelectConfig } from "../read/reader-select.ts";
 
 /// How long a program with nothing asked of it is kept.
 export const IDLE_MS = 60_000;
@@ -64,7 +62,6 @@ export class MemoryProgram {
   readonly #binary: string | null;
   readonly #shellDir: string;
   readonly #after: (ms: number, f: () => void) => () => void;
-  readonly #readers: (() => ReaderSelectConfig) | undefined;
   #process: MbProcess | null = null;
   #termination: Promise<number> | null = null;
   #next = 0;
@@ -76,18 +73,16 @@ export class MemoryProgram {
 
   /// `shellDir`: where the program's shell keeps its own files (the memory's directory). `binary`: the program
   /// (readerBinary's where none is given). `after`: the timer of IDLE_MS (a test's own; else the wall's).
-  /// `readers`: live `config.json` `readers` snapshot getter read on each spawn.
-  constructor(shellDir: string, options: { binary?: string; after?: (ms: number, f: () => void) => () => void; readers?: () => ReaderSelectConfig } = {}) {
+  constructor(shellDir: string, options: { binary?: string; after?: (ms: number, f: () => void) => () => void } = {}) {
     this.#binary = options.binary ?? null;
     this.#shellDir = shellDir;
     this.#after = options.after ?? wall.after;
-    this.#readers = options.readers;
   }
 
   /// Whether a program runs now.
   get running(): boolean { return this.#process !== null; }
 
-  /// What the program answers `op` with `args` (mb/src/memory answer.mbt); its `error` thrown.
+  /// What the program answers `op` with `args` (stillfail-pion); its `error` thrown.
   ask<A = Json>(op: string, args: Record<string, unknown>): Promise<A> {
     if (this.#closed) return Promise.reject(new MemoryProgramStopped("station stopping"));
     const id = ++this.#next;
@@ -115,18 +110,14 @@ export class MemoryProgram {
     });
   }
 
-  #resolveSelection(): ResolvedReaderSelection {
-    return resolveReaderSelection("memory", {
-      binary: this.#binary,
-      config: this.#readers,
-      logAt: "memory",
-    });
+  #resolveSelection(): string {
+    return readerBinary(this.#binary);
   }
 
   #start(): MbProcess {
     if (this.#process !== null) return this.#process;
     const sel = this.#resolveSelection();
-    const child = new MbProcess(sel.primaryBinary, ["--builder", "memory", "--sep", sep, "--shell-dir", this.#shellDir], { engine: engineOfSelection(sel), fallbackMode: fallbackModeOf(sel.selection), breaker: breakerOfSelection(sel) });
+    const child = new MbProcess(sel, ["--builder", "memory", "--sep", sep, "--shell-dir", this.#shellDir]);
     this.started++;
     this.#process = child;
     child.on("message", (answer: Json) => {

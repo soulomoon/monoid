@@ -1,0 +1,619 @@
+import "base_codec"
+import "proc"
+import "station_cloud"
+import "station_common"
+import "station_devices"
+import "station_sys"
+
+// Presence-socket device tools (`process.list`, `process.start`, `process.write`, `process.tail`, `process.stop`)
+// with strictly non-blocking bounded stdin (`STDIN_MOST` = 64 MiB), bounded 4 MiB output ring buffer,
+// exited-process slot eviction (32 max), and process-group teardown without PID-reuse races (#7777).
+// Never blocks `Plane` or `status.sock`, and never touches `host_shim::wait` (owned by `host_sessions`).
+
+extern "C" fn usleep(us : Int) -> Int
+
+let PRESENCE_STDIN_MOST : Int = 67108864
+
+struct StdinBox {
+  chunks : ImmArray[String]
+  queued_bytes : Int
+  eof : Bool
+  stop : Bool
+  killed : Bool
+  closed : Bool
+}
+
+struct OutSnap {
+  chunks : ImmArray[String]
+  base : Int
+  total : Int
+  exited : Bool
+  exit_code : Option[Int]
+}
+
+struct KeptPresenceProc {
+  id : String
+  command : String
+  pid : Int
+  started_at_ms : Int64
+  stdin_mu : Mutex[StdinBox]
+  stdin_wake : RosterLatch
+  out_mu : Mutex[OutSnap]
+  // Protects `reaped` so signals are only delivered before `child_wait` (zero PID-reuse window).
+  kill_mu : Mutex[Bool]
+}
+
+pub struct PresenceTools {
+  data_dir : String
+  proc_scope : Option[Scope]
+  procs : Map[String, KeptPresenceProc]
+  mut next_id : Int64
+}
+
+pub fn PresenceTools::new(data_dir : String, proc_scope : Option[Scope] = None) -> PresenceTools {
+  PresenceTools::{
+    data_dir: data_dir,
+    proc_scope: proc_scope,
+    procs: Map::new(),
+    next_id: 1L,
+  }
+}
+
+fn imm_push(xs : ImmArray[String], v : String) -> ImmArray[String] {
+  let out : Array[String] = []
+  for i in 0..<xs.length() { out.push(xs[i]) }
+  out.push(v)
+  out.to_imm()
+}
+
+fn imm_pop(xs : ImmArray[String]) -> (Option[String], ImmArray[String]) {
+  if xs.length() == 0 { return (None, xs) }
+  let head = xs[0]
+  let rest : Array[String] = []
+  for i in 1..<xs.length() { rest.push(xs[i]) }
+  (Some(head), rest.to_imm())
+}
+
+fn out_snap_push(snap : OutSnap, chunk : String) -> OutSnap {
+  if chunk.length() == 0 { return snap }
+  let chunks : Array[String] = []
+  for i in 0..<snap.chunks.length() { chunks.push(snap.chunks[i]) }
+  chunks.push(chunk)
+  let total = snap.total + chunk.length()
+  let mut base = snap.base
+  let mut head = 0
+  while total - base > station_devices::DEVICE_TOOL_PROCESS_KEEP && chunks.length() - head > 1 {
+    base = base + chunks[head].length()
+    head = head + 1
+  }
+  let kept : Array[String] = []
+  for i in head..<chunks.length() { kept.push(chunks[i]) }
+  OutSnap::{ chunks: kept.to_imm(), base: base, total: total, exited: snap.exited, exit_code: snap.exit_code }
+}
+
+fn out_snap_slice(snap : OutSnap, since_raw : Int) -> Bytes {
+  let since = if since_raw > snap.base { since_raw } else { snap.base }
+  let mut total_len = 0
+  for i in 0..<snap.chunks.length() { total_len = total_len + snap.chunks[i].length() }
+  let offset = since - snap.base
+  if offset >= total_len { return Bytes::new(0) }
+  let out = Bytes::new(total_len - offset)
+  let mut pos = 0
+  let mut out_pos = 0
+  for i in 0..<snap.chunks.length() {
+    let cb = snap.chunks[i].to_bytes()
+    let clen = cb.length()
+    if pos + clen <= offset {
+      pos = pos + clen
+      continue
+    }
+    let start_in = if offset > pos { offset - pos } else { 0 }
+    for j in start_in..<clen {
+      out[out_pos] = cb[j]
+      out_pos = out_pos + 1
+    }
+    pos = pos + clen
+  }
+  out
+}
+
+fn signal_proc_group_guarded(pid : Int, kill_mu : Mutex[Bool], sig : Int) -> Unit {
+  let reaped = kill_mu.lock()
+  if !reaped {
+    let _ = station_sys::proc_kill(pid, sig, true)
+    let _ = station_sys::proc_kill(pid, sig, false)
+  }
+  kill_mu.unlock()
+}
+
+fn read_tools_config_json(w : World, data_dir : String) -> base_codec::Json {
+  match fs_read(w, config_path(w, data_dir)) {
+    Ok(text) => match base_codec::json_parse(text) {
+      Ok(j) => j
+      Err(_) => base_codec::json_obj([])
+    }
+    Err(_) => base_codec::json_obj([])
+  }
+}
+
+/// Dedicated per-process stdin writer thread: sole owner of `pt_proc_write` and `pt_proc_close_stdin`.
+/// Decoupled from stdout/stderr/wait so a full pipe never deadlocks `cat` or delays `SIGKILL` escalation.
+fn run_presence_stdin_writer(
+  h : Int64,
+  fd : Int,
+  stdin_mu : Mutex[StdinBox],
+  stdin_wake : RosterLatch,
+  stdin_stop : AtomicInt,
+) -> Unit {
+  while true {
+    let mut chunk_opt : Option[String] = None
+    let mut should_close = false
+    {
+      let box = stdin_mu.lock()
+      if box.stop || box.closed {
+        should_close = true
+        if !box.closed {
+          stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: box.stop, killed: box.killed, closed: true })
+        }
+      } else {
+        let (head_opt, tail) = imm_pop(box.chunks)
+        match head_opt {
+          Some(c) => {
+            chunk_opt = Some(c)
+            stdin_mu.set(StdinBox::{ ..box, chunks: tail })
+          }
+          None => if box.eof {
+            should_close = true
+            stdin_mu.set(StdinBox::{ ..box, closed: true })
+          }
+        }
+      }
+      stdin_mu.unlock()
+    }
+    if should_close {
+      pt_proc_close_stdin(h)
+      break
+    }
+    match chunk_opt {
+      Some(s) => {
+        let raw = s.to_bytes()
+        let n = raw.length()
+        let ok = if fd < 0 && station_sys::os_name() == "win32" { pt_write_all_proc(h, raw, stdin_stop) } else { pt_write_all(fd, raw, stdin_stop) }
+        let box = stdin_mu.lock()
+        let next_q = if box.queued_bytes > n { box.queued_bytes - n } else { 0 }
+        if !ok {
+          stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: box.stop, killed: box.killed, closed: true })
+          stdin_mu.unlock()
+          pt_proc_close_stdin(h)
+          break
+        } else {
+          stdin_mu.set(StdinBox::{ ..box, queued_bytes: next_q })
+          stdin_mu.unlock()
+        }
+      }
+      // (nothing to write: woken by the next write, its end, a stop or the child's exit, never on a clock)
+      None => {
+        if stdin_stop.load() != 0 {
+          pt_proc_close_stdin(h)
+          break
+        }
+        let _ = stdin_wake.wait()
+      }
+    }
+  }
+}
+
+fn drain_proc_stream_nonblocking(h : Int64, stream : Int, out_mu : Mutex[OutSnap]) -> Unit {
+  for _ in 0..<32 {
+    match pt_read_stream(h, stream, 16384, 0) {
+      Ok(Data(chunk)) if chunk.length() > 0 => {
+        let snap = out_mu.lock()
+        out_mu.set(out_snap_push(snap, chunk.to_string()))
+        out_mu.unlock()
+      }
+      _ => break
+    }
+  }
+}
+
+fn run_presence_proc_worker(
+  w : World,
+  cmd : String,
+  cwd : String,
+  env_keys : ImmArray[String],
+  env_vals : ImmArray[String],
+  started : Channel[Result[Int, String]],
+  stdin_mu : Mutex[StdinBox],
+  stdin_wake : RosterLatch,
+  out_mu : Mutex[OutSnap],
+  kill_mu : Mutex[Bool],
+) -> Unit {
+  let spawned = match tool_shell(w, env_keys, env_vals) {
+    Ok(sh) => pt_spawn_sh(sh, cmd, cwd, env_keys, env_vals)
+    Err(e) => Err(e)
+  }
+  let h = match spawned {
+    Ok(v) => v
+    Err(e) => {
+      let _ = started.send(Err(e))
+      return
+    }
+  }
+  let pid = pt_proc_pid(h)
+  let stdin_fd = mesh_stdin_writer_of(pid)
+  let _ = started.send(Ok(pid))
+  let stdin_stop = AtomicInt::new(0)
+  // (the writer's thread, so a write under way can be called off on Windows, and whether it has left)
+  let writer_thread = AtomicInt::new(0)
+  let writer_done = AtomicInt::new(0)
+  scope(w, fn(inner : Scope) -> Unit {
+    spawn(inner, fn() -> Unit {
+      writer_thread.store(mesh_io_thread_self())
+      run_presence_stdin_writer(h, stdin_fd, stdin_mu, stdin_wake, stdin_stop)
+      writer_done.store(1)
+    })
+    let mut stdout_eof = false
+    let mut stderr_eof = false
+    let mut stop_sent_at = 0L
+    while true {
+      // 1. Check stop / killed and run 200 ms SIGTERM -> SIGKILL escalation (never blocked on stdin!)
+      let mut stop_now = false
+      let mut killed_now = false
+      {
+        let box = stdin_mu.lock()
+        stop_now = box.stop
+        killed_now = box.killed
+        stdin_mu.unlock()
+      }
+      if stop_now {
+        stdin_stop.store(1)
+        stdin_wake.notify()
+        let now_ms = clock_monotonic_us() / 1000L
+        if killed_now {
+          signal_proc_group_guarded(pid, kill_mu, station_sys::SIG_KILL)
+          pt_signal_tree_force(h)
+        } else if stop_sent_at == 0L {
+          stop_sent_at = now_ms
+          signal_proc_group_guarded(pid, kill_mu, station_sys::SIG_TERM)
+        } else if now_ms - stop_sent_at >= 200L {
+          signal_proc_group_guarded(pid, kill_mu, station_sys::SIG_KILL)
+          pt_signal_tree_force(h)
+        }
+      }
+      // 2. Continuously drain stdout / stderr into bounded 4 MiB ring buffer (never blocks!)
+      if !stdout_eof {
+        match pt_read_stream(h, 0, 16384, 15) {
+          Ok(Data(chunk)) if chunk.length() > 0 => {
+            let snap = out_mu.lock()
+            out_mu.set(out_snap_push(snap, chunk.to_string()))
+            out_mu.unlock()
+          }
+          Ok(Data(_)) | Ok(Timeout) => ()
+          Ok(Eof) | Err(_) => { stdout_eof = true }
+        }
+      }
+      if !stderr_eof {
+        match pt_read_stream(h, 1, 16384, if stdout_eof { 15 } else { 0 }) {
+          Ok(Data(chunk)) if chunk.length() > 0 => {
+            let snap = out_mu.lock()
+            out_mu.set(out_snap_push(snap, chunk.to_string()))
+            out_mu.unlock()
+          }
+          Ok(Data(_)) | Ok(Timeout) => ()
+          Ok(Eof) | Err(_) => { stderr_eof = true }
+        }
+      }
+      // 3. Non-blocking wait INSIDE `kill_mu` so `reaped` flips atomically on reap (zero PID-reuse window).
+      let _ = kill_mu.lock()
+      let wait_res = pt_try_wait(h)
+      match wait_res {
+        Ok(Some(status)) => {
+          kill_mu.set(true)
+          kill_mu.unlock()
+          drain_proc_stream_nonblocking(h, 0, out_mu)
+          drain_proc_stream_nonblocking(h, 1, out_mu)
+          let code = match status {
+            proc::ExitStatus::Exited(c) => c
+            proc::ExitStatus::Signaled(sig) => 128 + sig
+          }
+          let snap = out_mu.lock()
+          out_mu.set(OutSnap::{ ..snap, exited: true, exit_code: Some(code) })
+          out_mu.unlock()
+          let box = stdin_mu.lock()
+          stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: box.stop, killed: box.killed, closed: true })
+          stdin_mu.unlock()
+          stdin_stop.store(1)
+          stdin_wake.notify()
+          break
+        }
+        Ok(None) => {
+          kill_mu.unlock()
+          if stdout_eof && stderr_eof {
+            let _ = usleep(15000)
+          }
+        }
+        Err(_) => {
+          kill_mu.set(true)
+          kill_mu.unlock()
+          let snap = out_mu.lock()
+          out_mu.set(OutSnap::{ ..snap, exited: true })
+          out_mu.unlock()
+          stdin_stop.store(1)
+          stdin_wake.notify()
+          break
+        }
+      }
+    }
+    // (the stdin writer, told to stop, leaves within a full pipe's wait even where a grandchild of another session
+    // still holds the pipe: the scope's join waits for no reader. On Windows its write through std/proc's pipe
+    // blocks, and is called off until it has left; elsewhere that is a no-op and the wait its own bound.)
+    stdin_stop.store(1)
+    stdin_wake.notify()
+    while writer_done.load() == 0 {
+      mesh_io_cancel(writer_thread.load())
+      // timer: a cancelled write's leaving, looked at again (a writer that had not yet begun its write)
+      let _ = usleep(5000)
+    }
+  })
+  mesh_io_thread_close(writer_thread.load())
+  // Only close the proc handle AFTER `scope(inner)` has joined `run_presence_stdin_writer`.
+  pt_proc_close(h)
+}
+
+fn proc_out_status(p : KeptPresenceProc) -> (Bool, Option[Int]) {
+  let snap = p.out_mu.lock()
+  let res = (snap.exited, snap.exit_code)
+  p.out_mu.unlock()
+  res
+}
+
+fn PresenceTools::evict_exited(self : PresenceTools) -> Unit {
+  let drop : Array[String] = []
+  for k in self.procs.keys() {
+    match self.procs.get(k) {
+      Some(p) => {
+        let (ex, _) = proc_out_status(p)
+        if ex { drop.push(k) }
+      }
+      None => ()
+    }
+  }
+  for k in drop { let _ = self.procs.remove(k) }
+}
+
+pub fn PresenceTools::stop_all(self : PresenceTools, _w : World) -> Unit {
+  for k in self.procs.keys() {
+    match self.procs.get(k) {
+      Some(p) => {
+        let box = p.stdin_mu.lock()
+        p.stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: true, killed: true, closed: true })
+        p.stdin_mu.unlock()
+        signal_proc_group_guarded(p.pid, p.kill_mu, station_sys::SIG_KILL)
+        p.stdin_wake.notify()
+      }
+      None => ()
+    }
+  }
+  self.procs.clear()
+}
+
+pub fn PresenceTools::dispatch_process_op(
+  self : PresenceTools,
+  w : World,
+  op : String,
+  args : base_codec::Json,
+) -> Option[base_codec::Json] {
+  if op == "process.list" {
+    let items : Array[base_codec::Json] = []
+    for k in self.procs.keys() {
+      match self.procs.get(k) {
+        Some(p) => {
+          let (ex, ec) = proc_out_status(p)
+          items.push(station_devices::dt_process_list_item(p.id, p.command, p.pid, p.started_at_ms, ex, ec))
+        }
+        None => ()
+      }
+    }
+    return Some(station_devices::dt_ok(base_codec::json_obj([("processes", base_codec::json_arr(items))])))
+  }
+  if op == "process.start" {
+    let cmd = match station_common::json_str_field(args, "command") {
+      Some(s) if s.length() > 0 => s
+      _ => return Some(station_devices::dt_err("invalid_args", "command is required"))
+    }
+    let cwd = match station_common::json_str_field(args, "cwd") {
+      Some(s) if s.length() > 0 => s
+      _ => ""
+    }
+    if self.procs.length() >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+      self.evict_exited()
+    }
+    if self.procs.length() >= station_devices::DEVICE_TOOL_MAX_PROCESSES {
+      return Some(station_devices::dt_err("too_many_processes", "too many running processes"))
+    }
+    let env_entries = match station_devices::dt_parse_env_entries(args) {
+      Ok(v) => v
+      Err(err_j) => return Some(err_j)
+    }
+    let ek : Array[String] = []
+    let ev : Array[String] = []
+    match env_entries {
+      Some(pairs) => { for kv in pairs { ek.push(kv.0); ev.push(kv.1) } }
+      None => ()
+    }
+    let env_keys = ek.to_imm()
+    let env_vals = ev.to_imm()
+    let sc = match self.proc_scope {
+      Some(s) => s
+      None => return Some(station_devices::dt_err("unavailable", "process scope unavailable"))
+    }
+    let started : Channel[Result[Int, String]] = Channel::new(1)
+    let stdin_mu = Mutex::new(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: false, killed: false, closed: false })
+    let stdin_wake = RosterLatch::new()
+    let out_mu = Mutex::new(OutSnap::{ chunks: [].to_imm(), base: 0, total: 0, exited: false, exit_code: None })
+    let kill_mu = Mutex::new(false)
+    spawn(sc, fn() -> Unit {
+      run_presence_proc_worker(w, cmd, cwd, env_keys, env_vals, started, stdin_mu, stdin_wake, out_mu, kill_mu)
+    })
+    let pid = match started.recv() {
+      Some(Ok(id)) => id
+      Some(Err(e)) => return Some(station_devices::dt_err("failed", e))
+      None => return Some(station_devices::dt_err("failed", "process failed to start"))
+    }
+    let pid_str = "p" + self.next_id.to_string()
+    self.next_id = self.next_id + 1L
+    let kept = KeptPresenceProc::{
+      id: pid_str,
+      command: cmd,
+      pid: pid,
+      started_at_ms: clock_now_ms(w),
+      stdin_mu: stdin_mu,
+      stdin_wake: stdin_wake,
+      out_mu: out_mu,
+      kill_mu: kill_mu,
+    }
+    self.procs.set(pid_str, kept)
+    return Some(station_devices::dt_ok(base_codec::json_obj([("process_id", base_codec::json_str(pid_str))])))
+  }
+  if op == "process.write" {
+    let pid_str = match station_common::json_str_field(args, "process_id") {
+      Some(s) if s.length() > 0 => s
+      _ => return Some(station_devices::dt_err("invalid_args", "process_id is required"))
+    }
+    let p = match self.procs.get(pid_str) {
+      Some(v) => v
+      None => return Some(station_devices::dt_err("not_found", "unknown process " + pid_str))
+    }
+    let (ex, _) = proc_out_status(p)
+    if ex {
+      return Some(station_devices::dt_err("failed", "process " + pid_str + " has exited"))
+    }
+    let data = match station_common::json_str_field(args, "data_base64") {
+      Some(b64) => match base_codec::base64_decode(b64) {
+        Some(b) => b
+        None => return Some(station_devices::dt_err("invalid_args", "invalid data_base64"))
+      }
+      None => match station_common::json_str_field(args, "data") {
+        Some(s) => s.to_bytes()
+        None => Bytes::new(0)
+      }
+    }
+    let close_after = station_common::json_bool_field(args, "eof").unwrap_or(false)
+    let data_len = data.length()
+    let mut overflow = false
+    let mut already_closed = false
+    {
+      let box = p.stdin_mu.lock()
+      if box.killed || box.closed || box.stop {
+        already_closed = true
+      } else if box.queued_bytes + data_len > PRESENCE_STDIN_MOST {
+        overflow = true
+        p.stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: true, killed: true, closed: true })
+      } else {
+        let next_chunks = if data_len > 0 { imm_push(box.chunks, data.to_string()) } else { box.chunks }
+        p.stdin_mu.set(StdinBox::{
+          chunks: next_chunks,
+          queued_bytes: box.queued_bytes + data_len,
+          eof: box.eof || close_after,
+          stop: false,
+          killed: false,
+          closed: false,
+        })
+      }
+      p.stdin_mu.unlock()
+    }
+    if already_closed {
+      return Some(station_devices::dt_err("failed", "process input is closed"))
+    }
+    if overflow {
+      signal_proc_group_guarded(p.pid, p.kill_mu, station_sys::SIG_KILL)
+      p.stdin_wake.notify()
+      return Some(station_devices::dt_err("failed", "process input is closed"))
+    }
+    p.stdin_wake.notify()
+    return Some(station_devices::dt_ok(base_codec::json_obj([("written", base_codec::json_int(data_len))])))
+  }
+  if op == "process.stop" {
+    let pid_str = match station_common::json_str_field(args, "process_id") {
+      Some(s) if s.length() > 0 => s
+      _ => return Some(station_devices::dt_err("invalid_args", "process_id is required"))
+    }
+    let p = match self.procs.get(pid_str) {
+      Some(v) => v
+      None => return Some(station_devices::dt_err("not_found", "unknown process " + pid_str))
+    }
+    let (ex, _) = proc_out_status(p)
+    if ex {
+      return Some(station_devices::dt_ok(base_codec::json_obj([
+        ("process_id", base_codec::json_str(pid_str)),
+        ("exited", base_codec::json_bool(true)),
+        ("stopped", base_codec::json_bool(true)),
+      ])))
+    }
+    {
+      let _ = p.stdin_mu.lock()
+      p.stdin_mu.set(StdinBox::{ chunks: [].to_imm(), queued_bytes: 0, eof: false, stop: true, killed: false, closed: true })
+      p.stdin_mu.unlock()
+    }
+    // Immediate SIGTERM to process group; worker escalates to SIGKILL after 200 ms.
+    signal_proc_group_guarded(p.pid, p.kill_mu, station_sys::SIG_TERM)
+    p.stdin_wake.notify()
+    return Some(station_devices::dt_ok(base_codec::json_obj([
+      ("process_id", base_codec::json_str(pid_str)),
+      ("exited", base_codec::json_bool(false)),
+      ("stopped", base_codec::json_bool(true)),
+    ])))
+  }
+  if op == "process.tail" {
+    let pid_str = match station_common::json_str_field(args, "process_id") {
+      Some(s) if s.length() > 0 => s
+      _ => return Some(station_devices::dt_err("invalid_args", "process_id is required"))
+    }
+    let p = match self.procs.get(pid_str) {
+      Some(v) => v
+      None => return Some(station_devices::dt_err("not_found", "unknown process " + pid_str))
+    }
+    let since_raw = match station_common::json_int_field(args, "since") {
+      Some(n) if n >= 0 => n
+      _ => 0
+    }
+    let snap = p.out_mu.lock()
+    let slice = out_snap_slice(snap, since_raw)
+    let total = snap.total
+    let ex = snap.exited
+    let ec = snap.exit_code
+    p.out_mu.unlock()
+    let data_b64 = base_codec::base64_encode(slice)
+    return Some(station_devices::dt_tail_result(data_b64, total, ex, ec))
+  }
+  None
+}
+
+fn PresenceTools::handle(
+  self : PresenceTools,
+  w : World,
+  cloud : station_cloud::CloudStore,
+  req_j : base_codec::Json,
+) -> base_codec::Json {
+  let cfg_raw = read_tools_config_json(w, self.data_dir)
+  let (has_cloud, home_ws, gws) = match cloud.state {
+    Some(cs) => (true, cs.workspace, cs.gateway_keys.unwrap_or([]))
+    None => (false, "", [])
+  }
+  let (op, _req_ws, args) = match station_devices::validate_device_tools_admission_raw(
+    has_cloud,
+    cloud.removed(),
+    home_ws,
+    gws,
+    cfg_raw,
+    req_j,
+    None,
+  ) {
+    Ok(v) => v
+    Err(err_j) => return err_j
+  }
+  match self.dispatch_process_op(w, op, args) {
+    Some(resp) => resp
+    None => station_devices::dt_err("unavailable", "device tool " + op + " is not yet wired on Pion station")
+  }
+}

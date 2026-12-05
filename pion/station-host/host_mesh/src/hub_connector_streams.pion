@@ -1,0 +1,184 @@
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_mesh"
+import "station_sys"
+
+let CONNECTOR_IDLE_MS : Int64 = 30000L
+let CONNECTOR_STREAM_LIMIT : Int = 4
+
+struct HubConnectorTransfer {
+  ws : String
+  stop : host_runtime::CancelToken
+  reply : Reply
+  mut deadline : Int64
+  mut send_credit : Int64
+  mut recv_credit : Int64
+  mut sent : Int
+  mut send_body : Option[station_sys::ReadOnlyFile]
+  mut meta : Option[base_codec::Json]
+  mut received : Int
+  chunks : Array[Bytes]
+}
+
+fn close_connector_body(body : Option[station_sys::ReadOnlyFile]) -> Unit {
+  match body { Some(file) => { let _ = file.close() }; None => () }
+}
+
+fn HubConnectorTransfer::close_body(self : HubConnectorTransfer) -> Unit {
+  close_connector_body(self.send_body)
+  self.send_body = None
+}
+
+// Takes ownership of the file even if the caller stops waiting for its reply.
+pub fn PlaneInbox::connector_stream(self : PlaneInbox, stop : host_runtime::CancelToken, ws : String, id : String, method : String, args : base_codec::Json, body : Option[station_sys::ReadOnlyFile]) -> Result[PeerAnswer, String] {
+  if host_runtime::cancelled(stop) { close_connector_body(body); return Err("station stopping") }
+  if match body { Some(file) => file.size > station_mesh::HUB_CONNECTOR_FILE_MAX.to_int64(); None => false } {
+    close_connector_body(body)
+    return Err("The Hub connector file exceeds 50 MB")
+  }
+  let queue = ReplyQueue::new(1)
+  let reply = Reply::{queue, token: 0L, wake: 0L}
+  let request = base_codec::json_stringify(base_codec::json_obj([("method", base_codec::json_str(method)), ("params", args)]))
+  let message = PlaneMessage::ConnectorStream(ws, id, request, body, stop, reply)
+  if !self.input.send(move message) { close_connector_body(body); return Err("station mesh stopped") }
+  wait_peer_reply(stop, queue, 300000L)
+}
+
+fn Plane::hub_connector_open(self : Plane, ws : String, connect : String, request : base_codec::Json, body : Option[station_sys::ReadOnlyFile], stop : host_runtime::CancelToken, reply : Reply, now : Int64, secs : Int64) -> Unit {
+  let h = self.hub
+  if host_runtime::cancelled(stop) || !self.hub_connectors_in(ws, secs) || !h.machine.streams {
+    close_connector_body(body)
+    reply.tell(Err("Hub connector streams are unavailable"))
+    return
+  }
+  if h.connector_streams.length() >= CONNECTOR_STREAM_LIMIT || h.connector_next > station_mesh::HUB_ID_MAX {
+    close_connector_body(body)
+    reply.tell(Err("The Hub connector has no file streams available"))
+    return
+  }
+  let id = h.connector_next
+  h.connector_next += 1L
+  let send_body = match body { Some(file) if file.size > 0L => Some(file); _ => None }
+  if send_body.is_none() { close_connector_body(body) }
+  let flags = if send_body.is_some() { 0 } else { station_mesh::HUB_FIN }
+  let frame = station_mesh::HubFrame::{id, flags, payload: station_mesh::HubPayload::ConnectorOpen(ws, connect, request)}
+  if !self.hub_connector_send(frame) {
+    close_connector_body(send_body)
+    reply.tell(Err("The Hub connector stream could not be opened"))
+    return
+  }
+  let transfer = HubConnectorTransfer::{ws, stop, reply, deadline: now + CONNECTOR_IDLE_MS, send_credit: station_mesh::HUB_WINDOW,
+    recv_credit: station_mesh::HUB_WINDOW, sent: 0, send_body, meta: None, received: 0, chunks: []}
+  h.connector_streams.set(id, transfer)
+  self.hub_connector_upload(id, transfer)
+}
+
+fn Plane::hub_connector_send(self : Plane, frame : station_mesh::HubFrame) -> Bool {
+  match station_mesh::hub_frame_encode(frame) {
+    Ok(bytes) => { let size = bytes.length(); self.hub_enqueue(HubBinary(bytes), size) }
+    Err(_) => false
+  }
+}
+
+fn Plane::hub_connector_upload(self : Plane, id : Int64, transfer : HubConnectorTransfer) -> Unit {
+  let file = match transfer.send_body { Some(file) => file; None => return }
+  while transfer.sent.to_int64() < file.size && transfer.send_credit > 0L {
+    let left = file.size.to_int() - transfer.sent
+    let credit = transfer.send_credit.to_int()
+    let limit = if credit < station_mesh::HUB_CHUNK_MAX { credit } else { station_mesh::HUB_CHUNK_MAX }
+    let count = if left < limit { left } else { limit }
+    let fin = count == left
+    let flags = if fin { station_mesh::HUB_FIN } else { 0 }
+    let bytes = match file.pread(transfer.sent.to_int64(),count.to_int64()) {
+      Ok(bytes) if bytes.length() == count => bytes
+      _ => { self.hub_connector_fail(id,"The file changed during the Hub connector upload",Some(station_mesh::HUB_CANCEL)); return }
+    }
+    let frame = station_mesh::HubFrame::{id, flags, payload: station_mesh::HubPayload::Data(bytes)}
+    transfer.sent += count
+    transfer.send_credit -= count.to_int64()
+    if fin { transfer.close_body() }
+    if !self.hub_connector_send(frame) { self.hub_connector_fail(id, "Hub connector upload closed", None); return }
+  }
+}
+
+fn Plane::hub_connector_frame(self : Plane, frame : station_mesh::HubFrame, now : Int64, secs : Int64) -> Unit {
+  let id = frame.id
+  let transfer = match self.hub.connector_streams.get(id) { Some(t) => t; None => return }
+  if host_runtime::cancelled(transfer.stop) {
+    self.hub_connector_fail(id, "The Hub connector transfer ended", Some(station_mesh::HUB_CANCEL))
+    return
+  }
+  if !self.hub_connectors_in(transfer.ws, secs) { self.hub_connector_fail(id, "Hub connector access ended", Some(station_mesh::HUB_AUTH_REVOKED)); return }
+  if frame.flags > station_mesh::HUB_FIN { self.hub_connector_fail(id, "Invalid Hub connector stream flags", Some(station_mesh::HUB_PROTOCOL_ERROR)); return }
+  transfer.deadline = now + CONNECTOR_IDLE_MS
+  let fin = frame.flags == station_mesh::HUB_FIN
+  match frame.payload {
+    Reset(_, why) => self.hub_connector_fail(id, if why == "" { "The Hub reset the connector stream" } else { why }, None)
+    Win(credit) if !fin && credit > 0L && transfer.send_credit + credit <= station_mesh::HUB_WINDOW => {
+      transfer.send_credit += credit
+      self.hub_connector_upload(id, transfer)
+    }
+    ConnectorRes(meta, body) if transfer.meta.is_none() => {
+      transfer.meta = Some(meta)
+      self.hub_connector_receive(id, transfer, body, fin)
+    }
+    Data(body) if transfer.meta.is_some() => self.hub_connector_receive(id, transfer, body, fin)
+    _ => self.hub_connector_fail(id, "Unexpected Hub connector response", Some(station_mesh::HUB_PROTOCOL_ERROR))
+  }
+}
+
+fn Plane::hub_connector_receive(self : Plane, id : Int64, transfer : HubConnectorTransfer, body : Bytes, fin : Bool) -> Unit {
+  let size = body.length()
+  if size.to_int64() > transfer.recv_credit || transfer.received + size > station_mesh::HUB_CONNECTOR_FILE_MAX {
+    self.hub_connector_fail(id, "The Hub connector exceeded its file or window limit", Some(station_mesh::HUB_OVERFLOW))
+    return
+  }
+  transfer.recv_credit -= size.to_int64()
+  transfer.received += size
+  if size > 0 { transfer.chunks.push(body) }
+  if fin {
+    let meta = transfer.meta.unwrap_or(base_codec::json_null())
+    match station_common::json_str_field(meta, "error") {
+      Some(why) => self.hub_connector_fail(id, why, if transfer.send_body.is_some() { Some(station_mesh::HUB_CANCEL) } else { None })
+      None if transfer.send_body.is_some() => self.hub_connector_fail(id,"The Hub ended the upload before the file was sent",Some(station_mesh::HUB_CANCEL))
+      None => {
+        let _ = self.hub.connector_streams.remove(id)
+        let bytes = if transfer.received > 0 { Some(station_common::bytes_concat_all(transfer.chunks)) } else { None }
+        transfer.reply.tell(Ok(PeerAnswer::of(meta, bytes)))
+      }
+    }
+    return
+  }
+  if transfer.recv_credit <= station_mesh::HUB_WINDOW / 2L {
+    let credit = station_mesh::HUB_WINDOW - transfer.recv_credit
+    transfer.recv_credit += credit
+    let frame = station_mesh::HubFrame::{id, flags: 0, payload: station_mesh::HubPayload::Win(credit)}
+    if !self.hub_connector_send(frame) { self.hub_connector_fail(id, "Hub connector download closed", None) }
+  }
+}
+
+fn Plane::hub_connector_fail(self : Plane, id : Int64, why : String, reset : Option[Int]) -> Unit {
+  let transfer = match self.hub.connector_streams.get(id) { Some(t) => t; None => return }
+  let _ = self.hub.connector_streams.remove(id)
+  transfer.close_body()
+  transfer.reply.tell(Err(why))
+  match reset {
+    Some(code) => { let _ = self.hub_connector_send(station_mesh::HubFrame::{id, flags: 0, payload: station_mesh::HubPayload::Reset(code, "")}) }
+    None => ()
+  }
+}
+
+fn Plane::hub_connector_streams_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
+  for id in self.hub.connector_streams.keys() {
+    let t = self.hub.connector_streams[id]
+    if now >= t.deadline || host_runtime::cancelled(t.stop) || !self.hub_connectors_in(t.ws, secs) {
+      self.hub_connector_fail(id, "The Hub connector transfer ended", Some(station_mesh::HUB_CANCEL))
+    }
+  }
+}
+
+fn Plane::hub_connector_streams_lost(self : Plane, why : String) -> Unit {
+  for id in self.hub.connector_streams.keys() { self.hub_connector_fail(id, why, None) }
+  self.hub.connector_next = station_mesh::HUB_CONNECTOR_STREAM_START
+}

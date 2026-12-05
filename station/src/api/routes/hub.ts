@@ -11,10 +11,10 @@ import { cloneFile } from "../../ops/clone.ts";
 import { clean, fileName as nameOf, inside } from "../../ops/paths.ts";
 import { type Answer, type Request, error, json, param, segment, ok, Refused, input } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
-import { tr } from "../../ops/i18n.ts";
+import { stationLang, tr } from "../../ops/i18n.ts";
 import { moveFile } from "../../ops/files.ts";
 import { log } from "../../ops/log.ts";
-import { type MachineSession, roots as machineRoots } from "../../read/machine.ts";
+import { agyMachineRoot, type MachineSession, roots as machineRoots } from "../../read/machine.ts";
 import { STILLFAIL_SURFACE, handedWs, normalizeProject } from "../../store/rows.ts";
 import type { Attachment, Quote, SessionRow } from "../../store/rows.ts";
 import type { Store } from "../../store/store.ts";
@@ -254,7 +254,7 @@ export function quotesOf(given: unknown): Quote[] {
   const out: Quote[] = [];
   for (const q of given.slice(0, 20)) {
     const o = q !== null && typeof q === "object" && !Array.isArray(q) ? (q as Record<string, unknown>) : {};
-    const quote: Quote = { author: field(o, "author", "消息", 100), text: field(o, "text", "", 4000), comment: field(o, "comment", "", 4000) };
+    const quote: Quote = { author: field(o, "author", tr(stationLang(), "station.quote.author"), 100), text: field(o, "text", "", 4000), comment: field(o, "comment", "", 4000) };
     if (typeof o.ts === "string" && /^[0-9]+\.[0-9]+$/.test(o.ts)) quote.ts = o.ts;
     if (typeof o.role === "string" && ["agent", "person", "page", "image", "pdf", "file"].includes(o.role)) quote.role = o.role;
     if (typeof o.file === "string" && o.file !== "") quote.file = chars(o.file, 200);
@@ -277,7 +277,7 @@ class Moved extends Refused {
 }
 
 /// What a person's message to thread `thread` is answered where a chat in it was handed to another station (409, with
-/// `moved`), as POST /threads/:id/messages answers it: also the MoonBit program's way to it (admin.ts `claimSay`).
+/// `moved`), as POST /threads/:id/messages answers it: also the reader's way to it (admin.ts `claimSay`).
 export function movedAnswer(s: Store, thread: number, lang: Request["lang"]): Answer | null {
   try {
     movedOf(s, s.threadSessions(thread).map((m) => m.session), { lang } as Request);
@@ -301,8 +301,8 @@ function movedOf(s: Store, keys: readonly string[], r: Request): void {
 export const routes = (tools: Tools): Route[] => {
   const { read, store } = tools;
   /// One of the machine's own sessions with where its transcript is, as the readers find it; none where there is none.
-  const foundMachineSession = async (r: Request, runtime: "claude" | "codex", id: string): Promise<MachineSession | null> => {
-    const a = await read(r, "machineSession", { lang: r.lang, runtime, id, found: true });
+  const foundMachineSession = async (r: Request, runtime: MachineSession["runtime"], id: string): Promise<MachineSession | null> => {
+    const a = await read(r, "machineSession", { ...agyMachineRoot(r.viewer), lang: r.lang, runtime, id, found: true });
     if (a.status === 404) return null;
     const said = JSON.parse(String(a.body));
     if (a.status !== 200) throw new Refused(a.status, said.error ?? "machine session not read");
@@ -555,9 +555,7 @@ export const routes = (tools: Tools): Route[] => {
           const kind = runtime(r, i);
           const id = text(i.id);
           const roots = machineRoots();
-          // Only Claude Code's and Codex's terminal sessions are read, found by the readers (mb/src/readops/machine.mbt
-          // `machine_session`): a walk of every project or rollout and their heads read, never on this thread.
-          const found = kind === "claude" || kind === "codex" ? await foundMachineSession(r, kind, id) : null;
+          const found = kind === "claude" || kind === "codex" || (kind === "agy" && agyMachineRoot(r.viewer).agyRoot) ? await foundMachineSession(r, kind, id) : null;
           if (found === null) throw new Refused(404, tr(r.lang, "station.admin.noLocalSession", { id }));
           const [key, chat] = await as(400, () => continueMachineSession(a.hub, roots, found, r.viewer.email, r.lang, r.viewer.home === false ? r.viewer.workspace : null));
           log.info("admin", "machine session continued from the admin page", { session: key, from: id, by: r.viewer.email });

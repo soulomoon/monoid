@@ -66,7 +66,7 @@ const BASE = [
 /// base file says, in words that name no program (the peer is "the server", what runs the base "the app"). A program
 /// gives its own over them (src/lang.ts `words`): still.fail's are its catalog's, where each of these keys is written
 /// as still.fail says it (src/i18n.ts; test/base-words.test.ts holds every one of them to the catalog's text there).
-const WORDS = ["src/lang.zh.json", "src/lang.en.json"];
+const WORDS = ["src/lang.zh.json", "src/lang.zh-TW.json", "src/lang.en.json", "src/lang.ja.json", "src/lang.ko.json"];
 
 /// The catalog still.fail's words are in, a directory a language. Nothing of the base imports it; it is read here for
 /// its keys alone: one of them said in a base file is the base's to say, so in WORDS.
@@ -76,7 +76,7 @@ const CATALOG = "../i18n/catalog";
 /// went with the words, the host's messages and `dateClockSeconds` given their own place. It stays empty.
 const STILL: [file: string, imports: string, until: string][] = [];
 
-/// What an import begins with that the app's bundler resolves to a directory (apps/mbui/scripts/core.sh `--alias`):
+/// What an import begins with that the app's bundler resolves to a directory (pion/app/scripts/core.sh `--alias`):
 /// which file one names is not said where it is written, so a base file imports by none. `@core` is this package's
 /// src/ (ALIAS_SRC: an import by it is read as the file it names, for what is held of the files outside the base).
 /// `@stillfail` is the checkout (ALIAS_REPO), read so too.
@@ -92,8 +92,8 @@ const LANG = "src/lang.ts";
 const SAYS = "src/i18n.ts";
 
 /// Where the files are that are built into an app with the core's (from the package's root), each held to importing
-/// LANG through SAYS: the core's own, the mbui app's entry of it (apps/mbui/core), the web's sources.
-const CARRIED = ["src", "../../apps/mbui/core", "../../web/src"];
+/// LANG through SAYS: the core's own, the apps' entry of it (client/hermes-host/core), the web's sources.
+const CARRIED = ["src", "../hermes-host/core", "../../web/src"];
 
 /// The repository, from the package's root: every code file of it that git tracks, outside the base, that loads a
 /// base file which says a word is held to loading SAYS too (`unsaid`).
@@ -113,7 +113,7 @@ const ALONE: [file: string, why: string][] = [
 /// falls. (With its dot, still.fail, a comment says whose a thing given is: let be.)
 const NAMED: [file: string, text: string, times: number, until: string][] = [
   ["src/mesh.ts", '"stillfail/relay-endpoint/1\\0"', 1, "the label the key of a relay's own endpoint is made under (`pinnedKey`) given as a field of `MeshEnv` by src/station/mesh-wire.ts, the same bytes: another label is another key, and every id the stations saw of a device's endpoints on a relay changes"],
-  ["src/runtime.ts", "__stillfail_later", 2, "`laterSleep` telling a function its host's clock gives it, in place of a global the mbui app's clock reads (apps/mbui/core/clock.ts, which is run before the core's modules: what the app's bundle runs first changes with it)"],
+  ["src/runtime.ts", "__stillfail_later", 2, "`laterSleep` telling a function its host's clock gives it, in place of a global the apps' clock reads (client/hermes-host/core/clock.ts, which is run before the core's modules: what the app's bundle runs first changes with it)"],
   ["src/util.ts", "STILLFAIL_CHECK_SHARED", 2, "whether shared values are frozen (`sharedValue`) said by what starts the core (a test's setup, the web's development build), in place of a variable of the environment read here"],
 ];
 
@@ -434,7 +434,7 @@ function found(): { refused: string[]; unused: string[] } {
   const words = new Set(WORDS);
   const imported = new Set<string>();
   const own = keysOf(WORDS);
-  const all = keysOf(["zh", "en"].flatMap((lang) => readdirSync(join(ROOT, CATALOG, lang)).filter((f) => f.endsWith(".json")).map((f) => `${CATALOG}/${lang}/${f}`)));
+  const all = keysOf(["zh", "zh-TW", "en", "ja", "ko"].flatMap((lang) => readdirSync(join(ROOT, CATALOG, lang)).filter((f) => f.endsWith(".json")).map((f) => `${CATALOG}/${lang}/${f}`)));
   /// Every text written in a base file, to find the keys of WORDS nothing says.
   const texts: Said[] = [];
   for (const path of WORDS) if (!existsSync(join(ROOT, path))) refused.push(`WORDS names a file that is not there: ${path}\n  take it out of WORDS, or name where it went`);

@@ -27,6 +27,7 @@ pub(all) struct LockView {
   roles : Map[String, String]
   devices : Map[String, Device]
   sign_keys : Map[String, Array[String]]
+  extra_devices : Array[(String, Device, Array[String])]
 }
 
 ///|
@@ -275,49 +276,85 @@ fn signed_ok(o : Json, tag : String, c : &Crypto) -> Bool {
 // ── the rules ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 ///|
-/// The member and lock device whose app `sign_key` is `key`; none when no app device in the lock signs with it, or the
-/// one that does is not its person's own.
-pub fn signer_of(lock : LockView, key : String) -> (String, String)? {
+/// All `(sub, device_id)` pairs of own app devices in `lock` whose current `sign_key` is `key` (order-independent
+/// across members: another member copying a public `sign_key` onto their own personal log never shadows the real owner).
+pub fn signers_of(lock : LockView, key : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
   for id, d in lock.devices {
     if @role.device_signs(d.kind == "app", d.sign_key == Some(key), d.own, lock.members.contains(d.sub)) {
-      return Some((d.sub, id))
+      out.push((d.sub, id))
     }
   }
-  None
+  for entry in lock.extra_devices {
+    let (id, d, _) = entry
+    if @role.device_signs(d.kind == "app", d.sign_key == Some(key), d.own, lock.members.contains(d.sub)) {
+      out.push((d.sub, id))
+    }
+  }
+  out
+}
+
+///|
+/// The first member and lock device whose app `sign_key` is `key`; none when no app device in the lock signs with it, or
+/// the one that does is not its person's own.
+pub fn signer_of(lock : LockView, key : String) -> (String, String)? {
+  let all = signers_of(lock, key)
+  if all.length() > 0 {
+    Some(all[0])
+  } else {
+    None
+  }
+}
+
+///|
+fn cert_owners_checked(lock : LockView, cert : Json?, ever : Bool, c : &Crypto) -> Result[Array[String], String] {
+  let shape = "a box certificate is {v: 1, ws, device, box, at, sig} of this workspace"
+  if !is_object(cert) || num(field(cert, "v")) != 1.0 || !(field(cert, "v") is Some(Number(_, ..))) || text_of(field(cert, "ws")) != Some(lock.ws) {
+    return Err(shape)
+  }
+  let device = js_string(field(cert, "device"))
+  if !hex32(device) || !box_key(js_string(field(cert, "box"))) || !int(field(cert, "at")) || !sig_shape(field(cert, "sig")) {
+    return Err(shape)
+  }
+  // (a device id read off a value that is not a string finds no device, as a JS Map's `get` finds none)
+  let candidates : Array[(Device, Array[String])] = []
+  if field(cert, "device") is Some(String(id)) {
+    if lock.devices.get(id) is Some(d) {
+      candidates.push((d, lock.sign_keys.get(id).unwrap_or([])))
+    }
+    for entry in lock.extra_devices {
+      if entry.0 == id {
+        candidates.push((entry.1, entry.2))
+      }
+    }
+  }
+  let app_devs = candidates.filter(fn(p) { p.0.kind == "app" && lock.members.contains(p.0.sub) })
+  if app_devs.length() == 0 {
+    return Err("the box certificate's device is not an app device in the lock")
+  }
+  let own_devs = app_devs.filter(fn(p) { @role.cert_device_ok(p.0.own, ever) })
+  if own_devs.length() == 0 {
+    return Err("the box certificate's device was put in the lock by someone else, not its person")
+  }
+  let key = text_of(field(field(cert, "sig"), "key")).unwrap()
+  let key_devs = own_devs.filter(fn(p) { @role.cert_key_ok(p.0.sign_key == Some(key), ever, p.1.contains(key)) })
+  if key_devs.length() == 0 {
+    return Err("a box certificate is signed by its own device's key")
+  }
+  if !signed_ok(cert.unwrap(), "stillfail-vault-box/1", c) {
+    return Err("the box certificate's signature is invalid")
+  }
+  Ok(key_devs.map(fn(p) { p.0.sub }))
 }
 
 ///|
 /// Why a box certificate is not a lock app device's for the workspace, or none when it is (station/src/vault/crypto.ts
 /// `certOk`; `ever`: signed by any signing key the device has had, and kept by a device no longer its person's own).
 pub fn cert_ok(lock : LockView, cert : Json?, ever : Bool, c : &Crypto) -> String? {
-  let shape = "a box certificate is {v: 1, ws, device, box, at, sig} of this workspace"
-  if !is_object(cert) || num(field(cert, "v")) != 1.0 || !(field(cert, "v") is Some(Number(_, ..))) || text_of(field(cert, "ws")) != Some(lock.ws) {
-    return Some(shape)
+  match cert_owners_checked(lock, cert, ever, c) {
+    Ok(_) => None
+    Err(why) => Some(why)
   }
-  let device = js_string(field(cert, "device"))
-  if !hex32(device) || !box_key(js_string(field(cert, "box"))) || !int(field(cert, "at")) || !sig_shape(field(cert, "sig")) {
-    return Some(shape)
-  }
-  // (a device id read off a value that is not a string finds no device, as a JS Map's `get` finds none)
-  let d = match field(cert, "device") {
-    Some(String(id)) => lock.devices.get(id)
-    _ => None
-  }
-  guard d is Some(d) && d.kind == "app" && lock.members.contains(d.sub) else {
-    return Some("the box certificate's device is not an app device in the lock")
-  }
-  if !@role.cert_device_ok(d.own, ever) {
-    return Some("the box certificate's device was put in the lock by someone else, not its person")
-  }
-  let key = text_of(field(field(cert, "sig"), "key")).unwrap()
-  let had = lock.sign_keys.get(device).unwrap_or([])
-  if !@role.cert_key_ok(d.sign_key == Some(key), ever, had.contains(key)) {
-    return Some("a box certificate is signed by its own device's key")
-  }
-  if !signed_ok(cert.unwrap(), "stillfail-vault-box/1", c) {
-    return Some("the box certificate's signature is invalid")
-  }
-  None
 }
 
 ///|
@@ -382,10 +419,7 @@ pub fn vault_ok(lock : LockView, prev : Json?, next : Json, copy : Bool, c : &Cr
       }
       if text_of(field(p, "owner")) != Some(owner) {
         let key = text_of(field(field(v, "sig"), "key")).unwrap()
-        let takeover = is_workspace && (match signer_of(lock, key) {
-          Some((sub, _)) => is_admin(lock, sub) && owner == sub
-          None => false
-        })
+        let takeover = is_workspace && signers_of(lock, key).iter().any(fn(b) { is_admin(lock, b.0) && owner == b.0 })
         if !takeover {
           return Some("a vault's owner does not change")
         }
@@ -397,10 +431,31 @@ pub fn vault_ok(lock : LockView, prev : Json?, next : Json, copy : Bool, c : &Cr
       if !@history.epoch_ok(false, held_epoch, epoch.to_int64()) {
         return Some("the epoch does not go back")
       }
-      let devices = keys.map(fn(k) { field(field(Some(k), "cert"), "device") })
-      let kept = fn(d : Json?) { devices.iter().any(fn(x) { x == d }) }
+      let kept = fn(pk : Json) -> Bool {
+        let pcert = field(Some(pk), "cert")
+        let pd = field(pcert, "device")
+        let pbox = field(pcert, "box")
+        keys.iter().any(fn(nk) {
+          let ncert = field(Some(nk), "cert")
+          if field(ncert, "device") != pd {
+            return false
+          }
+          if field(ncert, "box") == pbox {
+            return true
+          }
+          match cert_owners_checked(lock, ncert, true, c) {
+            // Invalid `ncert` fails with its own cert error in the `keys` loop below.
+            Err(_) => true
+            Ok(n_owners) => match cert_owners_checked(lock, pcert, true, c) {
+              Ok(p_owners) =>
+                p_owners.iter().any(fn(sub) { members.contains(sub) && n_owners.contains(sub) })
+              Err(_) => false
+            }
+          }
+        })
+      }
       let gone = strings(field(p, "members")).iter().any(fn(m) { !(m is String(s) && members.contains(s)) }) ||
-        strings(field(p, "keys")).iter().any(fn(k) { !kept(field(field(Some(k), "cert"), "device")) })
+        strings(field(p, "keys")).iter().any(fn(k) { !kept(k) })
       if !@history.epoch_ok(gone, held_epoch, epoch.to_int64()) {
         return Some("removing a member or device takes a new epoch (a new vault key)")
       }
@@ -417,30 +472,30 @@ pub fn vault_ok(lock : LockView, prev : Json?, next : Json, copy : Bool, c : &Cr
     if !is_object(k) || !b64(field(k, "wrapped"), 200) {
       return Some("a key is {cert, wrapped}")
     }
-    if cert_ok(lock, field(k, "cert"), true, c) is Some(why) {
-      return Some(why)
+    let owners = match cert_owners_checked(lock, field(k, "cert"), true, c) {
+      Ok(subs) => subs
+      Err(why) => return Some(why)
     }
     let device = text_of(field(field(k, "cert"), "device")).unwrap()
-    let member = members.contains(lock.devices.get(device).unwrap().sub)
-    if !@role.key_ok(seen.contains(device), member) {
+    let in_members = owners.iter().any(fn(sub) { members.contains(sub) })
+    if !@role.key_ok(seen.contains(device), in_members) {
       return Some(if seen.contains(device) { "one key per device" } else { "a key is for a member's device" })
     }
     seen[device] = ()
   }
   let key = text_of(field(field(v, "sig"), "key")).unwrap()
-  let by = signer_of(lock, key)
-  let signer_ok = match by {
-    None => false
-    Some((sub, _)) =>
-      if is_workspace {
-        members.contains(sub) &&
-        is_admin(lock, sub) &&
-        (if prev is None && seq == 0.0 { sub == owner } else { true })
-      } else {
-        sub == owner
-      }
-  }
-  guard @role.signed_by(by is Some(_), signer_ok) else {
+  let signers = signers_of(lock, key)
+  let signer_ok = signers.iter().any(fn(b) {
+    let sub = b.0
+    if is_workspace {
+      members.contains(sub) &&
+      is_admin(lock, sub) &&
+      (if prev is None && seq == 0.0 { sub == owner } else { true })
+    } else {
+      sub == owner
+    }
+  })
+  guard @role.signed_by(signers.length() > 0, signer_ok) else {
     return Some(
       if is_workspace {
         "a workspace vault is signed by a workspace owner or admin in the lock"
@@ -555,8 +610,8 @@ pub fn item_ok(lock : LockView, vault : Json, prev : Json?, next : Json, copy : 
   }
   let key = text_of(field(field(i, "sig"), "key")).unwrap()
   let members = strings(field(vault, "members"))
-  let by = signer_of(lock, key)
-  guard @role.signed_by(by is Some(_), by.map(fn(b) { has_text(members, b.0) }).unwrap_or(false)) else {
+  let signers = signers_of(lock, key)
+  guard @role.signed_by(signers.length() > 0, signers.iter().any(fn(b) { has_text(members, b.0) })) else {
     return Some("an item is signed by a vault member's device in the lock")
   }
   if !signed_ok(next, "stillfail-vault-item/1", c) {

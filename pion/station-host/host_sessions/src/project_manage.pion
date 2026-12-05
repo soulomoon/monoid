@@ -1,0 +1,428 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_store"
+import "station_sys"
+
+// `project_manage` MCP tool (station/src/tools/projects.ts + station/src/sessions/projects.ts `projectManage`):
+// supports all 6 actions (`list`, `propose`, `set_info`, `rename`, `merge`, `reclassify`), enforcing workspace
+// boundaries, known-project checks (agents cannot create projects directly), and cross-station fan-out.
+
+let MAX_RECLASSIFY_BATCH : Int = 500
+let PROPOSAL_REMINDER : String = "A project proposal is NOT a blocking question — do not end your turn with need_human for it."
+
+struct ProjectManageJob {
+  data : String
+  session : String
+  workspace : Option[String]
+  events : MemberEvents
+  plane : Option[host_mesh::PlaneInbox]
+  comma_bridge : host_connects::CommaBridge
+  group_bridge : host_connects::GroupBridge
+  rename_locks : KeyedLocks
+  propose_locks : KeyedLocks
+  id : String
+  args : String
+  done : host_http::Pending
+}
+
+fn ProjectManageJob::run(self : ProjectManageJob, w : World) -> Unit {
+  answer(self.id,run_project_manage(w,self),self.done)
+}
+
+fn run_project_manage(w : World, job : ProjectManageJob) -> Result[String,String] {
+  if is_rig_station(w,job.data) {
+    return Err("this station cannot run project actions for this chat's workspace (unbound, left workspace, retiring, or rig-only)")
+  }
+  let cloud = disk_json(w,job.data + "/mesh/cloud.json").unwrap_or(base_codec::json_obj([]))
+  let home_ws = field(cloud,"workspace")
+  let self_id = field(cloud,"station")
+  let ws = job.workspace.unwrap_or(home_ws)
+  if ws == "" || ws == "*" {
+    return Err("this station is not bound to a workspace: project actions require an active workspace")
+  }
+  let home_dir = match presets_at(w,job.data,Some(ws)) { Ok(at) => at.home; Err(_) => "" }
+  let raw = match base_codec::json_parse(job.args) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+  let action = field(raw,"action").trim()
+  let args = match prop(raw,"args") { Obj(_) => prop(raw,"args"); _ => base_codec::json_obj([]) }
+  let db = match sql_db::Db::attach(job.data + "/stillfail.db",wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let now = clock_now_ms(w)
+  let out = match action {
+    "list" => pm_list(db,home_dir,home_ws,job.plane,ws,self_id)
+    "propose" => pm_propose_core(db,job.events,job.propose_locks,host_upkeep::config_lang(w,job.data),cloud,ws,job.session,args,now,fn(surf : String, conn : String, ch : String, tts : String, txt : String) -> ExternalSendOutcome {
+      send_external_proposal_live(w,job.data,home_ws,ws,job.session,job.comma_bridge,job.group_bridge,surf,conn,ch,tts,txt)
+    },fn(surf : String, conn : String, ch : String, tts : String, pid : String, since : Int64, cur : Option[String]) -> Result[HistoryNoticeMatch,String] {
+      find_external_proposal_history_live(w,job.data,home_ws,ws,job.group_bridge,surf,conn,ch,tts,pid,since,cur)
+    })
+    "set_info" => pm_set_info(db,job.events,home_dir,home_ws,job.plane,ws,self_id,args,now)
+    "rename" | "merge" => pm_rename_or_merge(db,job.events,job.rename_locks,home_dir,home_ws,job.plane,ws,self_id,action,args,now)
+    "reclassify" => pm_reclassify(db,job.events,home_dir,home_ws,cloud,job.plane,ws,self_id,job.session,args)
+    "create" => Err("creating a project directly is not allowed: use action \"propose\" to post a confirmation bar for a member")
+    _ => Err("unknown action " + js_stringify(base_codec::json_str(action)) + ": expected list, propose, set_info, rename, merge, or reclassify")
+  }
+  db.close()
+  out
+}
+
+fn pm_list(db : sql_db::Db, home_dir : String, home_ws : String, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String) -> Result[String,String] {
+  let sql_args = [base_codec::json_str(home_ws),base_codec::json_str(ws)]
+  let proj_counts : Map[String,Int] = Map::new()
+  let proj_capped : Array[String] = []
+  let tag_counts : Map[String,Int] = Map::new()
+  let tag_capped : Array[String] = []
+  match db.all("SELECT t.project AS name, COUNT(*) AS n FROM threads t WHERE t.project IS NOT NULL AND t.project<>'' AND " + OWNED_PROJECT_THREAD + " GROUP BY t.project ORDER BY t.project LIMIT 200",sql_args) {
+    Ok(rows) => {
+      for r in rows {
+        let name = text_column(r,"name")
+        let n = match sql_db::row_val(r,"n") { Num(v,_) => v.to_int(); _ => 0 }
+        proj_counts.set(name,proj_counts.get(name).unwrap_or(0) + n)
+        if n > 10000 && !proj_capped.contains(name) { proj_capped.push(name) }
+      }
+    }
+    Err(e) => return Err(e.message)
+  }
+  match db.all("SELECT j.value AS name, COUNT(DISTINCT t.id) AS n FROM threads t JOIN json_each(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END) j WHERE j.type='text' AND " + OWNED_PROJECT_THREAD + " GROUP BY j.value ORDER BY j.value LIMIT 200",sql_args) {
+    Ok(rows) => {
+      for r in rows {
+        let name = text_column(r,"name")
+        let n = match sql_db::row_val(r,"n") { Num(v,_) => v.to_int(); _ => 0 }
+        tag_counts.set(name,tag_counts.get(name).unwrap_or(0) + n)
+        if n > 10000 && !tag_capped.contains(name) { tag_capped.push(name) }
+      }
+    }
+    Err(e) => return Err(e.message)
+  }
+  let info = if home_dir != "" { projects_read_best(home_dir) } else { PDoc::empty() }
+  for name in info.names { if !proj_counts.contains(name) { proj_counts.set(name,0) } }
+  let peer_report : Array[base_codec::Json] = []
+  match plane {
+    Some(p) => match p.list(Some(ws),"") {
+      Ok(raw_dir) => match base_codec::json_parse(raw_dir) {
+        Ok(dir) => {
+          let peers = full_peer_stations(dir,self_id)
+          let online : Array[PeerStationInfo] = []
+          for peer in peers {
+            if !peer.online {
+              let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(peer.id)),("status",base_codec::json_str("offline"))]
+              if peer.name != "" { fs.push(("name",base_codec::json_str(peer.name))) }
+              peer_report.push(base_codec::json_obj(fs))
+            } else { online.push(peer) }
+          }
+          if online.length() > 0 {
+            let req = base_codec::json_obj([("method",base_codec::json_str("projects.names"))])
+            let q = host_mesh::ReplyQueue::new(0)
+            for i in 0..<online.length() {
+              let _ = p.ask_to(Some(ws),online[i].id,req,None,host_mesh::Reply::{queue:q,token:i.to_int64(),wake:0L})
+            }
+            let deadline = clock_monotonic_us() / 1000L + 8000L
+            let done_flags : Array[Bool] = []
+            for _ in 0..<online.length() { done_flags.push(false) }
+            let mut got = 0
+            while got < online.length() {
+              let left = deadline - clock_monotonic_us() / 1000L
+              if left <= 0L { break }
+              match q.recv_timeout(left) {
+                Ok(Some(rep)) => {
+                  let idx = rep.token.to_int()
+                  if idx < 0 || idx >= online.length() || done_flags[idx] { continue }
+                  done_flags[idx] = true
+                  got += 1
+                  let peer = online[idx]
+                  let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(peer.id))]
+                  if peer.name != "" { fs.push(("name",base_codec::json_str(peer.name))) }
+                  match rep.result {
+                    Ok(ans) => {
+                      let j = ans.json()
+                      for item in values(prop(j,"projects")) {
+                        let name = field(item,"name")
+                        let count = match prop(item,"count") { Num(v,_) => v.to_int(); _ => -1 }
+                        if name != "" && count >= 0 {
+                          proj_counts.set(name,proj_counts.get(name).unwrap_or(0) + count)
+                          if prop(item,"countCapped") is Bool(true) && !proj_capped.contains(name) { proj_capped.push(name) }
+                        }
+                      }
+                      for item in values(prop(j,"tags")) {
+                        let name = field(item,"name")
+                        let count = match prop(item,"count") { Num(v,_) => v.to_int(); _ => -1 }
+                        if name != "" && count >= 0 {
+                          tag_counts.set(name,tag_counts.get(name).unwrap_or(0) + count)
+                          if prop(item,"countCapped") is Bool(true) && !tag_capped.contains(name) { tag_capped.push(name) }
+                        }
+                      }
+                      fs.push(("status",base_codec::json_str("ok")))
+                    }
+                    Err(msg) => {
+                      let low = station_common::ascii_lower(msg)
+                      if is_rig_refusal_msg(msg) { fs.push(("status",base_codec::json_str("rig"))) }
+                      else if is_unsupported_peer_msg(msg) { fs.push(("status",base_codec::json_str("unsupported"))) }
+                      else if low.contains("timed out") || low.contains("offline") || low.contains("not connected") || low.contains("unreachable") || low.contains("peergone") {
+                        fs.push(("status",base_codec::json_str("offline")))
+                        fs.push(("error",base_codec::json_str(msg)))
+                      } else {
+                        fs.push(("status",base_codec::json_str("error")))
+                        fs.push(("error",base_codec::json_str(msg)))
+                      }
+                    }
+                  }
+                  peer_report.push(base_codec::json_obj(fs))
+                }
+                _ => break
+              }
+            }
+            for i in 0..<online.length() {
+              if !done_flags[i] {
+                let peer = online[i]
+                let fs : Array[(String,base_codec::Json)] = [("station",base_codec::json_str(peer.id)),("status",base_codec::json_str("offline")),("error",base_codec::json_str("peer " + peer.id + " timed out"))]
+                if peer.name != "" { fs.push(("name",base_codec::json_str(peer.name))) }
+                peer_report.push(base_codec::json_obj(fs))
+              }
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+    None => ()
+  }
+  let p_names = sort_by_count_desc(proj_counts)
+  let projects_out : Array[base_codec::Json] = []
+  for name in p_names {
+    let fs : Array[(String,base_codec::Json)] = [("name",base_codec::json_str(name)),("count",base_codec::json_int(proj_counts[name]))]
+    if proj_capped.contains(name) { fs.push(("countCapped",base_codec::json_bool(true))) }
+    match info.get(name) {
+      Some(meta) => {
+        match meta.text("note") { Some(n) if n != "" => fs.push(("note",base_codec::json_str(n))); _ => () }
+        let rs = meta.refs()
+        if rs.length() > 0 { fs.push(("refs",strs(rs))) }
+      }
+      None => ()
+    }
+    projects_out.push(base_codec::json_obj(fs))
+  }
+  let t_names = sort_by_count_desc(tag_counts)
+  let tags_out : Array[base_codec::Json] = []
+  for name in t_names {
+    let fs : Array[(String,base_codec::Json)] = [("name",base_codec::json_str(name)),("count",base_codec::json_int(tag_counts[name]))]
+    if tag_capped.contains(name) { fs.push(("countCapped",base_codec::json_bool(true))) }
+    tags_out.push(base_codec::json_obj(fs))
+  }
+  Ok(js_stringify(base_codec::json_obj([
+    ("projects",base_codec::json_arr(projects_out)),
+    ("tags",base_codec::json_arr(tags_out)),
+    ("peers",base_codec::json_arr(peer_report)),
+  ])))
+}
+
+fn sort_by_count_desc(items : Map[String,Int]) -> Array[String] {
+  let names : Array[String] = []
+  for name in items.keys() { names.push(name) }
+  for i in 1..<names.length() {
+    let name = names[i]
+    let mut j = i
+    while j > 0 {
+      let before = names[j - 1]
+      if items[before] > items[name] || (items[before] == items[name] && before <= name) { break }
+      names[j] = before
+      j -= 1
+    }
+    names[j] = name
+  }
+  names
+}
+
+fn pm_set_info(db : sql_db::Db, events : MemberEvents, home_dir : String, home_ws : String, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, args : base_codec::Json, now : Int64) -> Result[String,String] {
+  let name_raw = match prop(args,"name") { Str(s) => s; _ => return Err("args.name is required") }
+  let name = station_store::normalize_project(name_raw)?
+  if name == "" { return Err("args.name must be a non-empty project name") }
+  let note = given_note(args)?
+  let refs = given_refs(args)?
+  let delete = prop(args,"delete") is Bool(true)
+  if !delete {
+    match assert_known_project_in_ws(db,home_dir,home_ws,plane,ws,self_id,name,false) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+  }
+  let keep = match pending_rename_op_ids(db,ws) { Ok(k) => Some(k); Err(_) => None }
+  let (doc,_) = update_project_info(home_dir,name,note,refs,delete,now.to_double(),keep)?
+  tell_projects(events,ws)
+  let pub_obj = public_projects(doc)
+  let info_val = match base_codec::json_get(pub_obj,name) { Some(v) => v; None => base_codec::json_null() }
+  Ok(js_stringify(base_codec::json_obj([("updated",base_codec::json_bool(true)),("project",base_codec::json_str(name)),("info",info_val)])))
+}
+
+fn pm_rename_or_merge(db : sql_db::Db, events : MemberEvents, rename_locks : KeyedLocks, home_dir : String, home_ws : String, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, action : String, args : base_codec::Json, now : Int64) -> Result[String,String] {
+  let from_raw = match prop(args,"from") { Str(s) => s; _ => return Err("args.from must be a string") }
+  let to_raw = match prop(args,"to") { Str(s) => s; _ => return Err("args.to must be a string") }
+  match rename_or_merge_project(db,events,rename_locks,home_dir,optional(home_ws),plane,ws,self_id,action,from_raw,to_raw,true,false,None,now) {
+    Ok(v) => Ok(js_stringify(v))
+    Err(e) => Err(e.message)
+  }
+}
+
+struct ReclassifyItem {
+  idx : Int
+  chat : String
+  target_chat : String
+  station : Option[String]
+  item_json : base_codec::Json
+  project : String
+}
+
+fn pm_reclassify(db : sql_db::Db, events : MemberEvents, home_dir : String, home_ws : String, cloud : base_codec::Json, plane : Option[host_mesh::PlaneInbox], ws : String, self_id : String, session : String, args : base_codec::Json) -> Result[String,String] {
+  let items = match prop(args,"items") { Arr(xs) => xs; _ => [] }
+  if items.length() == 0 { return Err("args.items must be a non-empty array of { chat, station?, project?, tags?, tags_add?, tags_remove? }") }
+  if items.length() > MAX_RECLASSIFY_BATCH { return Err("args.items supports at most " + MAX_RECLASSIFY_BATCH.to_string() + " chats per call") }
+  let results : Array[base_codec::Json] = []
+  for _ in 0..<items.length() { results.push(base_codec::json_null()) }
+  let prepared : Array[ReclassifyItem] = []
+  let distinct_projects : Array[String] = []
+  for i in 0..<items.length() {
+    let item = items[i]
+    if !(item is Obj(_)) {
+      results[i] = base_codec::json_obj([("ok",base_codec::json_bool(false)),("error",base_codec::json_str("item must be an object"))])
+      continue
+    }
+    let chat_raw = field(item,"chat").trim()
+    if chat_raw == "" {
+      results[i] = base_codec::json_obj([("chat",base_codec::json_str("")),("ok",base_codec::json_bool(false)),("error",base_codec::json_str("chat is required (pass a chat address, session key, link, or \"self\")"))])
+      continue
+    }
+    let proj = match base_codec::json_get(item,"project") {
+      None => ""
+      Some(Str(s)) => match station_store::normalize_project(s) {
+        Ok(p) => p
+        Err(e) => { results[i] = base_codec::json_obj([("chat",base_codec::json_str(chat_raw)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e))]); continue }
+      }
+      Some(_) => { results[i] = base_codec::json_obj([("chat",base_codec::json_str(chat_raw)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str("project must be a string (use \"\" for unclassified)"))]); continue }
+    }
+    if proj != "" && !distinct_projects.contains(proj) { distinct_projects.push(proj) }
+    let is_self = station_common::ascii_lower(chat_raw) == "self"
+    let station_hint = field(item,"station").trim()
+    let mut station : Option[String] = if station_hint != "" { Some(station_hint) } else if is_self { None } else {
+      match remote_chat_reference(chat_raw,self_id) { Some((_,st)) => Some(st); None => None }
+    }
+    let mut target_chat = if is_self { session } else { chat_raw }
+    if !is_self && station.is_none() {
+      let ref_key = moved_read_key(chat_raw,self_id,ws)
+      match handed_to(db,session,home_ws,ref_key) {
+        Some((st,there)) if there == ws => { station = Some(st); target_chat = ref_key }
+        _ => ()
+      }
+    }
+    match station {
+      Some(st) if st == self_id => station = None
+      Some(st) => match workspace_station(plane,Some(ws),st) {
+        Ok("") => station = None
+        Ok(resolved_id) => station = Some(resolved_id)
+        Err(_) => ()
+      }
+      None => ()
+    }
+    prepared.push(ReclassifyItem::{idx:i,chat:chat_raw,target_chat,station,item_json:item,project:proj})
+  }
+  let project_errors : Map[String,String] = Map::new()
+  for proj in distinct_projects {
+    match assert_known_project_in_ws(db,home_dir,home_ws,plane,ws,self_id,proj,false) {
+      Ok(_) => ()
+      Err(e) => project_errors.set(proj,e.message)
+    }
+  }
+  let local_known : Array[String] = []
+  for proj in distinct_projects { if !project_errors.contains(proj) { local_known.push(proj) } }
+  let by_station : Map[String,Array[ReclassifyItem]] = Map::new()
+  for entry in prepared {
+    match project_errors.get(entry.project) {
+      Some(err) => { results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str(err))]); continue }
+      None => ()
+    }
+    match entry.station {
+      None => {
+        let req = classified_request(session,entry.target_chat,entry.item_json)
+        match classify_one(db,cloud,ws,req,local_known) {
+          Ok(res) => {
+            if prop(res,"updated") is Bool(true) {
+              let tid = prop(res,"thread")
+              events.tell("thread",base_codec::json_obj([("id",tid),("entries",base_codec::json_arr([]))]),base_codec::json_obj([("sees",base_codec::json_obj([("thread",tid)]))]),None)
+              events.changed([base_codec::json_obj([("type",base_codec::json_str("thread")),("id",tid)])])
+            }
+            results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(true)),("result",res)])
+          }
+          Err(e) => results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e.message))])
+        }
+      }
+      Some(peer_id) => {
+        let list = match by_station.get(peer_id) { Some(xs) => xs; None => { let xs : Array[ReclassifyItem] = []; by_station.set(peer_id,xs); xs } }
+        list.push(entry)
+      }
+    }
+  }
+  for peer_id in by_station.keys() {
+    let list = by_station[peer_id]
+    match plane {
+      None => {
+        for entry in list {
+          results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str("other stations cannot be reached from this one yet"))])
+        }
+      }
+      Some(p) => {
+        let batch : Array[base_codec::Json] = []
+        for entry in list {
+          let fs : Array[(String,base_codec::Json)] = [("chat",base_codec::json_str(entry.target_chat))]
+          for k in CLASSIFICATION_FIELDS { match base_codec::json_get(entry.item_json,k) { Some(v) => fs.push((k,v)); None => () } }
+          batch.push(base_codec::json_obj(fs))
+        }
+        let req = base_codec::json_obj([("method",base_codec::json_str("thread.classify")),("session",base_codec::json_str(session)),("batch",base_codec::json_arr(batch))])
+        match p.ask(Some(ws),peer_id,req,None) {
+          Ok(ans) => {
+            let res_arr = values(prop(ans.json(),"results"))
+            if res_arr.length() == list.length() {
+              for j in 0..<list.length() {
+                let entry = list[j]
+                let r = res_arr[j]
+                if prop(r,"ok") is Bool(true) {
+                  results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(true)),("result",prop(r,"result"))])
+                } else {
+                  let err_s = optional(field(r,"error")).unwrap_or("classify failed")
+                  results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str(err_s))])
+                }
+              }
+            } else {
+              for entry in list {
+                results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str("classify request to station " + peer_id + " returned unexpected batch length"))])
+              }
+            }
+          }
+          Err(why) => {
+            for entry in list {
+              results[entry.idx] = base_codec::json_obj([("chat",base_codec::json_str(entry.chat)),("ok",base_codec::json_bool(false)),("error",base_codec::json_str("classify request to station " + peer_id + " failed: " + why))])
+            }
+          }
+        }
+      }
+    }
+  }
+  let mut ok_count = 0
+  let mut updated_count = 0
+  for r in results {
+    if prop(r,"ok") is Bool(true) {
+      ok_count += 1
+      if prop(prop(r,"result"),"updated") is Bool(true) { updated_count += 1 }
+    }
+  }
+  Ok(js_stringify(base_codec::json_obj([
+    ("total",base_codec::json_int(results.length())),
+    ("ok",base_codec::json_int(ok_count)),
+    ("updated",base_codec::json_int(updated_count)),
+    ("failed",base_codec::json_int(results.length() - ok_count)),
+    ("results",base_codec::json_arr(results)),
+  ])))
+}

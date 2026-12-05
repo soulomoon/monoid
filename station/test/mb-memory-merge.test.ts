@@ -1,4 +1,4 @@
-// The agents' memory's files and merges by the MoonBit program (`--builder memory`, station/mb src/memory; the
+// The agents' memory's files and merges by the reader (`--builder memory`, stillfail-pion; the
 // station's share/memory-mb.ts) held to the TypeScript it replaced (test/reference/memory-merge.ts) on the same input:
 // byte for byte the same text of each function, the same decision of two records (its record, the merged content kept
 // in blobs/, the version kept beside it), and the same files read of a workspace's memory, in the same order, held

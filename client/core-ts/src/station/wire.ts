@@ -87,6 +87,8 @@ export interface StationWire {
   diag?(station: StationAddr): PeerDiag | null;
   /// Measures the ways to the station now.
   measure?(station: StationAddr): Effect.Effect<void, CoreError>;
+  /// Warms a P2P (iroh) link to a Hub-routed station on demand (e.g. while its detail page is open) so P2P latency is visible.
+  warmP2p?(station: StationAddr): Effect.Effect<void, CoreError>;
   /// A preview page's WebSocket. Only the mesh carries one.
   socket?(station: StationAddr, head: RequestHead): Effect.Effect<WireSocket, CoreError, Scope.Scope>;
   /// A view of one of the station's screens: the head line carries `screen`, and the stream

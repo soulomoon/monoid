@@ -1,0 +1,701 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "sql_db"
+import "station_common"
+import "station_conv"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+// A chat handed here by another station of the workspace (station/src/replica/handover.ts `answers`, the side that
+// takes it): `handover.begin`, its files (`lacking`, `put`, `place`), its rows a page at a time, hidden as coming
+// (`comingWs`), `counts`, then `show`; `drop` takes out what it put in until it is shown. Each request is admitted for
+// the station and workspace the mesh authenticated, never the ones its body names. What it put in is kept with each
+// page's rows (`handover_in`, handover_ctx.pion); the rest of its state is `<data>/replica/handover/in/<id>.json`.
+
+pub let HANDOVER_ROWS_MOST : Int = 500
+pub let HANDOVER_LACK_MOST : Int = 2000
+
+let CHAT_TABLES : Array[String] = ["letter_deliveries","threads","sessions","thread_sessions","entries","letters","turns","runtime_sessions","closed_cards","entry_proposals","proposal_outcomes","deferred_files","reads","hidden_chats","muted_chats","kept_chats","dismissed","pins","opened_chats","deliveries","usage","usage_files","session_usage"]
+// What may still come after it was shown: what was said where it was meanwhile (handover.ts `AFTER_SHOWN`).
+let AFTER_SHOWN : Array[String] = ["letter_deliveries","entries","letters","deferred_files","deliveries","usage","usage_files","session_usage"]
+
+pub struct HandIns {
+  pub data : String
+  // This station's id and home workspace as the plane says them.
+  pub mut here : String
+  pub mut home : String
+  // The station's language as its config says it now.
+  pub mut lang : Words
+  // The keys shown here, for the sessions to take up (their turns, devices told).
+  pub shown : (Array[String]) -> Unit
+  // Hold/release a chat before it becomes schedulable (for `stoppedFor` handovers, move_arrive.pion).
+  pub hold : (String) -> Bool
+  pub release : (String) -> Unit
+  // What is known of this machine's own logins (`MachineLogins::snapshot`), taken once for a hand-over.
+  pub machines : () -> Map[String,Bool]
+}
+
+// The station's words as its config and its control plane's brand say them now (move/AGENTS.md: words to people
+// come from `station.move.*`). Read where they are said: the process-wide language and brand are the main thread's.
+pub struct Words {
+  pub lang : station_ops::Lang
+  pub product : station_ops::Product
+}
+
+pub fn config_lang(w : World, data : String) -> Words {
+  let lang = match read_json(w,data + "/config.json") { Ok(cfg) => station_ops::lang_of(Some(jstr(cfg,"language"))); Err(_) => station_ops::lang_of(None) }
+  let product = match read_json(w,data + "/mesh/cloud.json") { Ok(c) if jstr(c,"origin") != "" => station_ops::product_of(jstr(c,"origin")); _ => station_ops::stillfail_product() }
+  Words::{lang:lang,product:product}
+}
+
+// The same words in who asks' language (`stillfail-lang`), "" keeping the station's.
+pub fn Words::in_lang(self : Words, lang : String) -> Words { if lang == "" { self } else { Words::{ lang: station_ops::lang_of(Some(lang)), product: self.product } } }
+
+pub fn Words::tr(self : Words, key : String, args : Array[(String,String)]) -> String { station_ops::tr_with_product(self.lang,self.product,key,args) }
+
+pub fn handover_dir(data : String) -> String { data + "/replica/handover" }
+
+fn in_meta(data : String, id : String) -> String { handover_dir(data) + "/in/" + id + ".json" }
+
+pub fn in_files(data : String, id : String) -> String { handover_dir(data) + "/in/" + id + "/files" }
+
+pub fn valid_handover_id(id : String) -> Bool {
+  let b = id.to_bytes()
+  if b.length() == 0 || b.length() > 80 { return false }
+  for i in 0..<b.length() { let x = b[i].to_int(); if !((x >= 48 && x <= 57) || (x >= 97 && x <= 122) || x == 45) { return false } }
+  true
+}
+
+pub fn valid_hash(h : String) -> Bool {
+  let b = h.to_bytes()
+  if b.length() != 64 { return false }
+  for i in 0..<b.length() { let x = b[i].to_int(); if !((x >= 48 && x <= 57) || (x >= 97 && x <= 102)) { return false } }
+  true
+}
+
+fn strs(j : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match j { Arr(xs) => { for x in xs { match x { Str(s) => out.push(s); _ => () } } }; _ => () }
+  out
+}
+
+fn keys_live(data : String, home : String, ws : String, keys : Array[String]) -> Result[Bool,String] {
+  if keys.length() == 0 { return Ok(false) }
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let r = match db.first("SELECT 1 FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND archived_at IS NULL AND COALESCE(ws,?2)=?3 LIMIT 1",[base_codec::json_str(base_codec::json_stringify(station_common::json_str_arr(keys))),base_codec::json_str(home),base_codec::json_str(ws)]) { Ok(Some(_)) => Ok(true); Ok(None) => Ok(false); Err(e) => Err(e.message) }
+  db.close()
+  r
+}
+
+// A hand-over's step here, each one's next as `answer_from` takes them: coming (shown, or dropped), shown (done, or
+// recycled), recycled (done), done and dropped (ends). Recycled: shown, what maps its late pages let go here
+// (handover_recycle.pion), never said to its sender as all of it come (`done`), which only its sender says.
+enum InStep { Coming, Shown, Recycled, Done, Dropped }
+
+struct InMeta {
+  origin : String
+  ws : String
+  keys : Array[String]
+  step : InStep
+  raw : base_codec::Json
+}
+
+// A record of the shape this station writes, or why not: never one taken for none or for another's.
+fn parse_in_meta(raw : base_codec::Json) -> Result[InMeta,String] {
+  let origin = jstr(raw,"origin")
+  let ws = jstr(raw,"ws")
+  let keys = strs(jget(raw,"keys"))
+  let step = match jstr(raw,"step") { "coming" => Coming; "shown" => Shown; "recycled" => Recycled; "done" => Done; "dropped" => Dropped; s => return Err("a hand-over kept here in an unknown step: " + s) }
+  if origin == "" || ws == "" || keys.length() == 0 { return Err("a hand-over kept here without its station, workspace or chats") }
+  Ok(InMeta::{origin:origin,ws:ws,keys:keys,step:step,raw:raw})
+}
+
+// Whether `m` was begun by the station and in the workspace asking now.
+fn same_asker(m : base_codec::Json, req : HandoverAsk) -> Bool { jstr(m,"origin") == req.peer && jstr(m,"ws") == req.workspace }
+
+fn read_meta(w : World, data : String, id : String) -> Option[base_codec::Json] {
+  match meta_of(w,data,id) { Ok(m) => m; Err(_) => None }
+}
+
+// Hand-over `id`'s record here: none only where there is none; one that cannot be read is an error, never none.
+fn meta_of(w : World, data : String, id : String) -> Result[Option[base_codec::Json],String] {
+  if !fs_exists(w,in_meta(data,id)) { return Ok(None) }
+  match fs_read(w,in_meta(data,id)) { Ok(t) => match base_codec::json_parse(t) { Ok(j) => Ok(Some(j)); Err(e) => Err("hand-over " + id + " kept unreadable here: " + e) }; Err(e) => Err(e) }
+}
+
+fn save_meta(data : String, id : String, meta : base_codec::Json) -> Result[Unit,String] {
+  write_private(in_meta(data,id),base_codec::json_stringify(meta))
+}
+
+fn with_step(meta : base_codec::Json, step : String) -> base_codec::Json {
+  match meta { Obj(fields) => { let copy : Array[(String,base_codec::Json)] = []; for f in fields { copy.push(f) }; base_codec::json_obj_set(copy,"step",base_codec::json_str(step)); base_codec::json_obj(copy) }; other => other }
+}
+
+// Sessions of `keys` live here: in sight, not handed away nor coming (store.ts `liveOf`).
+fn live_of(db : sql_db::Db, keys : Array[String]) -> Result[Array[String],String] {
+  let rows = match db.all("SELECT key FROM sessions WHERE key IN (SELECT value FROM json_each(?1)) AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%' AND ws NOT LIKE 'retired:%'))",[base_codec::json_str(base_codec::json_stringify(station_common::json_str_arr(keys)))]) { Ok(r) => r; Err(e) => return Err(e.message) }
+  let out : Array[String] = []
+  for r in rows { match sql_db::row_val(r,"key") { Str(k) => out.push(k); _ => () } }
+  Ok(out)
+}
+
+fn counts_zero() -> base_codec::Json {
+  base_codec::json_obj([("sessions",base_codec::json_int(0)),("entries",base_codec::json_obj([])),("letters",base_codec::json_obj([])),("rows",base_codec::json_obj([]))])
+}
+
+fn bump(o : base_codec::Json, k : String, by : Int) -> base_codec::Json {
+  let fields : Array[(String,base_codec::Json)] = match o { Obj(f) => { let c : Array[(String,base_codec::Json)] = []; for x in f { c.push(x) }; c }; _ => [] }
+  let was = match base_codec::json_obj_get(fields,k) { Some(Num(d,_)) => d.to_int(); _ => 0 }
+  base_codec::json_obj_set(fields,k,base_codec::json_int(was+by))
+  base_codec::json_obj(fields)
+}
+
+// The counts after a page of `table` (store/handover.ts `importPages` counts, as the sender counts what it sent).
+fn counted(c : base_codec::Json, table : String, rows : Array[Map[String,base_codec::Json]]) -> base_codec::Json {
+  if table == "threads" { return c }
+  if table == "sessions" { return bump(c,"sessions",rows.length()) }
+  if table == "entries" || table == "letters" {
+    let mut per = jget(c,table)
+    for r in rows { per = bump(per,base_codec::json_stringify(sql_db::row_val(r,"thread")),1) }
+    return match c { Obj(f) => { let copy : Array[(String,base_codec::Json)] = []; for x in f { copy.push(x) }; base_codec::json_obj_set(copy,table,per); base_codec::json_obj(copy) }; o => o }
+  }
+  match c { Obj(f) => { let copy : Array[(String,base_codec::Json)] = []; for x in f { copy.push(x) }; base_codec::json_obj_set(copy,"rows",bump(jget(c,"rows"),table,rows.length())); base_codec::json_obj(copy) }; o => o }
+}
+
+fn strs_of_nums(j : base_codec::Json) -> Array[String] { strs(j) }
+
+// Why a page names what is not this hand-over's (none: all of it is): a session of another chat, or a thread none
+// of its sessions takes part in (`threads`: those its `thread_sessions` brought, by the sender's ids, grown here).
+fn rows_ours(table : String, rows : Array[Map[String,base_codec::Json]], keys : Array[String], threads : Map[String,Bool]) -> Option[String] {
+  let by_session = ["letter_deliveries","sessions","turns","runtime_sessions","pins","deliveries","usage","usage_files","session_usage"]
+  for r in rows {
+    if table == "threads" {
+      // (a thread of its own chats: their home thread, never another's or a platform's this station has no connect of)
+      let surface = match sql_db::row_val(r,"surface") { Str(x) => x; _ => "" }
+      match sql_db::row_val(r,"home") {
+        Str(h) if keys.contains(h) => ()
+        _ => return Some("a thread that is not this hand-over's (" + surface + ")")
+      }
+      if surface != station_store::STILLFAIL_SURFACE && surface != "stillfail" && surface != "ember" { return Some("a platform thread, whose connect does not move with it") }
+      continue
+    }
+    if table == "thread_sessions" {
+      match sql_db::row_val(r,"session") { Str(k) if keys.contains(k) => threads.set(base_codec::json_stringify(sql_db::row_val(r,"thread")),true); _ => return Some("a session that is not this hand-over's") }
+      continue
+    }
+    if table == "opened_chats" {
+      let child = sql_db::row_val(r,"child_station") is Str("") && (sql_db::row_val(r,"child") is Str(k) && keys.contains(k))
+      let parent = sql_db::row_val(r,"parent_station") is Str("") && (sql_db::row_val(r,"parent") is Str(k) && keys.contains(k))
+      if !child && !parent { return Some("a chat that is not this hand-over's") }
+      continue
+    }
+    if by_session.contains(table) {
+      let col = if table == "sessions" { "key" } else if table == "turns" || table == "runtime_sessions" { "session_key" } else { "session" }
+      match sql_db::row_val(r,col) { Str(k) if keys.contains(k) => (); _ => return Some("a session that is not this hand-over's") }
+      continue
+    }
+    if !threads.contains(base_codec::json_stringify(sql_db::row_val(r,"thread"))) { return Some("a thread that is not this hand-over's") }
+  }
+  None
+}
+
+// Letters for the chat's sessions not taken where it was, to be taken here: by its threads and letters as they are
+// numbered here (this host keeps them apart from `deliveries`).
+fn letters_for(t : sql_db::Db, state : station_store::HandoverImportState, rows : Array[Map[String,base_codec::Json]]) -> Result[Array[Array[(String,base_codec::Json)]],sql_db::SqlError] {
+  let made : Array[Array[(String,base_codec::Json)]] = []
+  for r in rows {
+    let remote = match sql_db::row_val(r,"thread") { Num(d,_) => d.to_int64(); _ => continue }
+    let n = match sql_db::row_val(r,"n") { Num(d,_) => d.to_int64(); _ => continue }
+    for tm in state.threads {
+      if tm.remote_id != remote { continue }
+      let mut here = n
+      for p in tm.ls { let (a,b) = p; if a == n { here = b } }
+      // (what it put in, kept for its drop to take out)
+      if t.run("INSERT OR IGNORE INTO letter_deliveries(thread,n,session) VALUES(?1,?2,?3)",[sql_db::int64_to_json(tm.local_id),sql_db::int64_to_json(here),sql_db::row_val(r,"session")])? > 0 {
+        made.push([("thread",sql_db::int64_to_json(tm.local_id)),("n",sql_db::int64_to_json(here)),("session",sql_db::row_val(r,"session"))])
+      }
+    }
+  }
+  Ok(made)
+}
+
+fn rows_of(j : base_codec::Json) -> Option[Array[Map[String,base_codec::Json]]] {
+  match j {
+    Arr(xs) => {
+      let out : Array[Map[String,base_codec::Json]] = []
+      for x in xs { match x { Obj(f) => { let m : Map[String,base_codec::Json] = Map::new(); for kv in f { let (k,v) = kv; m.set(k,v) }; out.push(m) }; _ => return None } }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+pub fn HandIns::answer(self : HandIns, w : World, req : host_mesh::PeerRequest) -> Result[base_codec::Json,String] {
+  self.answer_from(w,req.peer,req.workspace,req.request,req.raw,spool=req.spool)
+}
+
+// Where the mesh writes a hand-over's files as they come, under the data directory beside where they are put
+// (`in/<id>/files`): one disk, so each is put in place by a rename.
+pub let HANDOVER_SPOOL : String = "replica/handover/spool"
+
+// Whether hand-over `id` here takes files now (begun, coming or shown): its station and workspace; None when it has no
+// record here.
+pub fn hand_in_taking(w : World, data : String, id : String) -> Option[(String,String,Bool)] {
+  // (only a hand-over's id names a record: never a path made of what a request said)
+  if !valid_handover_id(id) { return None }
+  match read_meta(w,data,id) {
+    Some(m) => Some((jstr(m,"origin"),jstr(m,"ws"),jstr(m,"step") == "coming" || jstr(m,"step") == "shown"))
+    None => None
+  }
+}
+
+// The hand-overs here that take files now: their station, workspace and id.
+pub fn hand_ins_taking(w : World, data : String) -> Array[(String,String,String)] {
+  let out : Array[(String,String,String)] = []
+  for name in fs_list_dir(w,handover_dir(data) + "/in") {
+    if !name.ends_with(".json") { continue }
+    let id = name.slice(0,name.length() - 5)
+    match hand_in_taking(w,data,id) { Some((o,ws,true)) => out.push((o,ws,id)); _ => () }
+  }
+  out
+}
+
+// A request of station `peer` admitted in workspace `ws` by the mesh (its JSON text and its bytes, or the file the
+// mesh wrote them into as they came: `spool`).
+pub fn HandIns::answer_from(self : HandIns, w : World, peer : String, ws : String, text : String, raw : Option[String], spool : Option[host_mesh::Spooled]=None) -> Result[base_codec::Json,String] {
+  let req = HandoverAsk::{peer:peer,workspace:ws,raw:raw,spool:spool}
+  let request = match base_codec::json_parse(text) { Ok(v) => v; Err(_) => return Err(why_in(self.lang,"badRequest",[("detail","not JSON")])) }
+  let method = jstr(request,"method")
+  let id = jstr(request,"id")
+  // (the station and workspace the mesh admitted it for: its body only repeats them)
+  if req.workspace == "" || jstr(request,"workspace") != req.workspace || jstr(request,"origin") != req.peer { return Err(why_in(self.lang,"notStationOfWs",[])) }
+  if !valid_handover_id(id) { return Err(why_in(self.lang,"badRequest",[("detail","not a hand-over")])) }
+  if method == "handover.begin" { return self.begin(w,req,request,id) }
+  // (its record read whole, or an error: a record of the wrong shape never reads as none)
+  let meta = match meta_of(w,self.data,id)? { Some(raw) => Some(parse_in_meta(raw)?); None => None }
+  if method == "handover.held" {
+    let answer = match meta {
+      Some(m) if m.origin == req.peer && m.ws == req.workspace => match m.step {
+        Coming => [("held",true),("shown",false)]
+        Shown | Recycled => [("held",true),("shown",true)]
+        Done => [("held",true),("shown",true),("done",true)]
+        Dropped => [("held",false)]
+      }
+      Some(_) => [("held",false)]
+      None => if keys_live(self.data,self.home,req.workspace,strs(jget(request,"keys")))? { return Err("hand-over " + id + " has no record here though its chat is in sight: ask again later") } else { [("held",false)] }
+    }
+    let fields : Array[(String,base_codec::Json)] = []
+    for x in answer { let (k,v) = x; fields.push((k,base_codec::json_bool(v))) }
+    return Ok(base_codec::json_obj(fields))
+  }
+  let not_begun = why_in(self.lang,"badRequest",[("detail","not begun: handover.begin first")])
+  if method == "handover.drop" {
+    match meta {
+      None => return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+      Some(m) if m.origin != req.peer || m.ws != req.workspace => return Err(not_begun)
+      Some(m) => match m.step {
+        Dropped => return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+        Shown | Recycled | Done => return Err(why_in(self.lang,"shownHere",[]))
+        Coming => { self.drop(w,id,m.raw)?; return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) }
+      }
+    }
+  }
+  let im = match meta { Some(m) if m.origin == req.peer && m.ws == req.workspace => m; _ => return Err(not_begun) }
+  let m = im.raw
+  match im.step {
+    Dropped => return Err(why_in(self.lang,"droppedThere",[]))
+    // (all of it came and was let go: a show asked again is the same, nothing else is taken)
+    Done => return if method == "handover.show" { Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))])) } else { Err(why_in(self.lang,"shownAlready",[])) }
+    // (shown, its mapping let go: a show is the same, its sender's word that all of it came ends it; a late page is
+    // refused, never put in without what maps it)
+    Recycled => return if method != "handover.show" { Err(why_in(self.lang,"shownAlready",[])) } else {
+      match base_codec::json_get(request,"done") { Some(Bool(true)) => save_meta(self.data,id,with_step(m,"done"))?; _ => () }
+      Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+    }
+    Coming | Shown => ()
+  }
+  let r = match method {
+    "handover.lacking" => self.lacking(w,id,request)
+    "handover.put" => self.put(id,request,req.raw,req.spool)
+    "handover.place" => self.place(w,id,m,request)
+    // (one pass of its files, its chat held: nothing there that this one's lists no longer name)
+    "handover.prune" => prune_carried(w,self.data,id,jstr(m,"carry"),strs(jget(m,"keys")),jget(m,"runtimeSessions"))
+    "handover.rows" => self.rows(id,m,request)
+    "handover.counts" => self.counts(id,m)
+    "handover.show" => self.show(w,id,m,match base_codec::json_get(request,"done") { Some(Bool(t)) => t; _ => false })
+    _ => Err(why_in(self.lang,"badRequest",[("detail","no such hand-over request")]))
+  }
+  match r {
+    // (this station's own disk failing what it is sent: nothing of the chat kept here, dropped by this station itself;
+    // a file that changed as it was read is only refused, left for its sender's next pass)
+    Err(e) if method != "handover.show" && jstr(m,"step") == "coming" && !e.starts_with(CHANGED_THERE) => {
+      let _ = self.drop(w,id,m)
+      Err(e)
+    }
+    other => other
+  }
+}
+
+struct HandoverAsk {
+  peer : String
+  workspace : String
+  raw : Option[String]
+  spool : Option[host_mesh::Spooled]
+}
+
+fn HandIns::begin(self : HandIns, w : World, req : HandoverAsk, request : base_codec::Json, id : String) -> Result[base_codec::Json,String] {
+  match read_meta(w,self.data,id) {
+    Some(m) if jstr(m,"step") != "coming" => return Err(why_in(self.lang,"wasAlready",[("step",jstr(m,"step"))]))
+    // (begun again only by the same station, in the same workspace, for the same chats: a repeat of the same)
+    Some(m) if !same_asker(m,req) || base_codec::json_stringify(jget(m,"keys")) != base_codec::json_stringify(jget(request,"keys")) => return Err(why_in(self.lang,"badRequest",[("detail","another hand-over of that id")]))
+    _ => ()
+  }
+  let keys = strs(jget(request,"keys"))
+  if keys.length() == 0 { return Err(why_in(self.lang,"badRequest",[("detail","no chat named")])) }
+  for k in keys { if k == "" || k.to_bytes().length() > 400 { return Err(why_in(self.lang,"badRequest",[("detail","not a chat's key")])) } }
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let live = live_of(db,keys)
+  db.close()
+  if live?.length() > 0 { return Err(why_in(self.lang,"liveThere",[("station",self.here)])) }
+  // (a chat of the same key handed from here before comes back only from where it went, in its workspace)
+  let db2 = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  for k in keys {
+    match db2.first("SELECT s.ws, h.station FROM sessions s LEFT JOIN handed_over h ON h.session=s.key WHERE s.key=?1",[base_codec::json_str(k)]) {
+      Ok(Some(r)) => {
+        let ws = match sql_db::row_val(r,"ws") { Str(x) => x; _ => "" }
+        let at = match sql_db::row_val(r,"station") { Str(x) => x; _ => "" }
+        // (any other kept form of that key — handed elsewhere, retired, coming in another hand-over — is not merged into;
+        // only this same hand-over begun again finds its own rows coming)
+        let back = ws == "handed:" + req.workspace && at == req.peer
+        let again = ws == "coming:" + req.workspace && read_meta(w,self.data,id).is_some()
+        if ws != "" && !back && !again { db2.close(); return Err(why_in(self.lang,"liveThere",[("station",self.here)])) }
+      }
+      Ok(None) => ()
+      Err(e) => { db2.close(); return Err(e.message) }
+    }
+  }
+  db2.close()
+  // (one chat comes in one hand-over at a time: another still coming of it is dropped first by its sender)
+  for name in fs_list_dir(w,handover_dir(self.data) + "/in") {
+    if !name.ends_with(".json") || name == id + ".json" { continue }
+    match read_meta(w,self.data,name.slice(0,name.length() - 5)) {
+      Some(o) if jstr(o,"step") == "coming" => { for k in strs(jget(o,"keys")) { if keys.contains(k) { return Err(why_in(self.lang,"handingAlready",[])) } } }
+      _ => ()
+    }
+  }
+  // Its accounts as they are here; one not here refused, named (a login of no station's, nowhere here either, is
+  // no need of the chat's).
+  let profiles = config_profiles(w,self.data)
+  let nowhere = strs(jget(request,"nowhere"))
+  let machines = jget(request,"machines")
+  // (this machine's own logins as known now, taken once for all of them, only where the chat runs on one)
+  let known : Map[String,Bool] = match machines { Obj(f) if f.length() > 0 => (self.machines)(); _ => Map::new() }
+  let mapped : Array[(String,base_codec::Json)] = []
+  let missing : Array[String] = []
+  match jget(request,"accounts") {
+    Obj(fields) => { for f in fields {
+      let (pid,a) = f
+      // (that machine's own login (none said of it): this station's own of the same tool is the one it goes on here)
+      let here = match a { Obj(_) => account_here(profiles,a); _ => None }
+      let here = match (here,a,jget(machines,pid)) { (None,Null,Str(runtime)) => machine_here(profiles,runtime,known); _ => here }
+      match here {
+        Some(h) => mapped.push((pid,base_codec::json_str(h)))
+        None => if !nowhere.contains(pid) { missing.push(if jstr(a,"name") != "" { jstr(a,"name") } else { pid }) }
+      }
+    } }
+    _ => ()
+  }
+  // (one arriving stopped, waiting for what it needs, comes without it: handover.ts `stoppedFor`)
+  let stopped_for = match jget(request,"stoppedFor") {
+    Obj(_) if jstr(jget(request,"stoppedFor"),"module") != "" && jstr(jget(request,"stoppedFor"),"id") != "" => {
+      let sf = jget(request,"stoppedFor")
+      let fs : Array[(String,base_codec::Json)] = [("module",base_codec::json_str(jstr(sf,"module"))),("id",base_codec::json_str(jstr(sf,"id")))]
+      match jget(sf,"label") { Str(l) => fs.push(("label",base_codec::json_str(l))); _ => () }
+      base_codec::json_obj(fs)
+    }
+    _ => base_codec::json_null()
+  }
+  if missing.length() > 0 && stopped_for is Null { return Err(why_in(self.lang,"accountsMissing",[("names",missing.join(", "))])) }
+  let runtime_sessions : Array[base_codec::Json] = []
+  match jget(request,"runtimeSessions") {
+    Arr(xs) => { for rs in xs { if keys.contains(jstr(rs,"key")) && jstr(rs,"runtime") != "" && jstr(rs,"id") != "" { runtime_sessions.push(rs) } } }
+    _ => ()
+  }
+  if !fs_mkdir_p(w,in_files(self.data,id)) { return Err(why_in(self.lang,"fullThere",[("station",self.here),("free","?"),("error","EACCES")])) }
+  let meta = base_codec::json_obj([
+    ("v",base_codec::json_int(1)),("id",base_codec::json_str(id)),("origin",base_codec::json_str(req.peer)),("ws",base_codec::json_str(req.workspace)),
+    ("keys",station_common::json_str_arr(keys)),("step",base_codec::json_str("coming")),("fromData",base_codec::json_str(jstr(request,"dataDir"))),
+    ("connects",jget(request,"connects")),("profiles",base_codec::json_obj(mapped)),("runtimeSessions",base_codec::json_arr(runtime_sessions)),
+    ("stoppedFor",stopped_for),
+  ])
+  // (begun here for these chats, every check passed: what earlier hand-overs of them here kept let go)
+  self.recycle(w,keys)
+  save_meta(self.data,id,meta)?
+  let (free,total) = match disk_space(self.data) { Some(ft) => { let (f,t) = ft; (base_codec::json_int64(f),base_codec::json_int64(t)) }; None => (base_codec::json_null(),base_codec::json_null()) }
+  Ok(base_codec::json_obj([
+    ("ok",base_codec::json_bool(true)),("free",free),("total",total),("git",base_codec::json_bool(false)),("usage",base_codec::json_bool(true)),
+    ("rows",base_codec::json_str("batched")),("projects",base_codec::json_bool(true)),("deferredFiles",base_codec::json_bool(true)),("letterDeliveries",base_codec::json_bool(true)),
+  ]))
+}
+
+fn HandIns::lacking(self : HandIns, w : World, id : String, request : base_codec::Json) -> Result[base_codec::Json,String] {
+  let hashes = strs(jget(request,"hashes"))
+  if hashes.length() > HANDOVER_LACK_MOST { return Err(why_in(self.lang,"badRequest",[("detail","too many hashes")])) }
+  let lacking : Array[base_codec::Json] = []
+  for h in hashes {
+    if !valid_hash(h) { return Err(why_in(self.lang,"badRequest",[("detail","too many hashes")])) }
+    if !fs_exists(w,in_files(self.data,id) + "/" + h) { lacking.push(base_codec::json_str(h)) }
+  }
+  Ok(base_codec::json_obj([("lacking",base_codec::json_arr(lacking))]))
+}
+
+// What a file whose bytes are not its name is refused with (sending.ts `receiveFile`): its sender leaves it for its
+// next pass, by these words.
+let CHANGED_THERE : String = "changed: its bytes are not what its name says"
+// One file of it, kept by its hash once its bytes are that hash (sending.ts `receiveFile`): the file the mesh wrote
+// them into as they came, hashed as they were written, put in place by a rename or removed; never a file in place
+// that is not whole. The mesh not keeping them (this station's disk failing what came) is said as it is.
+fn HandIns::put(self : HandIns, id : String, request : base_codec::Json, raw : Option[String], spool : Option[host_mesh::Spooled]) -> Result[base_codec::Json,String] {
+  let name = jstr(request,"name")
+  if !valid_hash(name) || jstr(request,"pack") != "" || (raw.is_none() && spool.is_none()) { return Err(why_in(self.lang,"badRequest",[("detail","not a file's hash")])) }
+  let to = in_files(self.data,id) + "/" + name
+  match spool {
+    Some(s) if s.error != "" => return Err(s.error)
+    Some(s) => {
+      let gone = fn(why : String) -> Result[base_codec::Json,String] { let _ = station_sys::unlink(s.path); Err(why) }
+      if s.sha256 != name { return gone(CHANGED_THERE) }
+      if !station_sys::rename(s.path,to) { return gone("cannot write " + to) }
+    }
+    None => {
+      let bytes = raw.unwrap_or("")
+      if crypto::sha256_hex(bytes.to_bytes()) != name { return Err(CHANGED_THERE) }
+      write_private(to,bytes)?
+    }
+  }
+  Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+}
+
+fn HandIns::place(self : HandIns, w : World, id : String, meta : base_codec::Json, request : base_codec::Json) -> Result[base_codec::Json,String] {
+  let carry = jstr(request,"carry")
+  if !valid_hash(carry) { return Err(why_in(self.lang,"badRequest",[("detail","not a copy's name")])) }
+  let placed = place_carried(w,self.data,id,carry,strs(jget(meta,"keys")),jget(meta,"runtimeSessions"),jstr(meta,"fromData"))?
+  // (the copy placed last, for what the room here has that it no longer names: `handover.prune`)
+  match meta { Obj(f) => { let c : Array[(String,base_codec::Json)] = []; for x in f { c.push(x) }; base_codec::json_obj_set(c,"carry",base_codec::json_str(carry)); save_meta(self.data,id,base_codec::json_obj(c))? }; _ => () }
+  Ok(placed)
+}
+
+fn HandIns::rows(self : HandIns, id : String, meta : base_codec::Json, request : base_codec::Json) -> Result[base_codec::Json,String] {
+  let pages : Array[(String,Array[Map[String,base_codec::Json]])] = []
+  let bad = why_in(self.lang,"badRequest",[("detail","not a page of a chat's rows")])
+  let page_of = fn(t : base_codec::Json) -> Result[Unit,String] {
+    let table = jstr(t,"table")
+    if !CHAT_TABLES.contains(table) { return Err(bad) }
+    if jstr(meta,"step") != "coming" && (jstr(meta,"step") != "shown" || !AFTER_SHOWN.contains(table)) { return Err(why_in(self.lang,"shownAlready",[])) }
+    match rows_of(jget(t,"rows")) { Some(rs) => { pages.push((table,rs)); Ok(()) }; None => Err(bad) }
+  }
+  match jget(request,"tables") { Arr(ts) => { for t in ts { page_of(t)? } }; _ => page_of(request)? }
+  let mut all = 0
+  for p in pages { let (_,rs) = p; all += rs.length() }
+  if pages.length() == 0 || all > HANDOVER_ROWS_MOST { return Err(bad) }
+  let page = jstr(request,"page")
+  let keys = strs(jget(meta,"keys"))
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let ws = jstr(meta,"ws")
+  let r = db.tx_err(fn(t : sql_db::Db) -> Result[Unit,String] {
+    let kept = match station_store::load_handover_in(t,id) { Ok(k) => k; Err(e) => return Err(e.message) }
+    let note = match kept {
+      Some(raw) => match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => return Err(e) }
+      // (shown, and what maps it let go since (handover_recycle.pion): refused, never put in without it)
+      None if jstr(meta,"step") == "shown" => return Err(why_in(self.lang,"shownAlready",[]))
+      None => base_codec::json_obj([])
+    }
+    // (a page asked again, its answer lost: not taken twice)
+    if page != "" && jstr(note,"page") == page { return Ok(()) }
+    let mut state = match base_codec::json_get(note,"state") {
+      Some(s) => import_state_of(s)
+      None => {
+        let s = station_store::HandoverImportState::new(jstr(meta,"origin"),jstr(meta,"fromData"),self.data,"coming:" + ws,here_station=Some(self.here))
+        match jget(meta,"connects") { Obj(f) => { for kv in f { let (k,v) = kv; match v { Str(x) => s.connects.set(k,x); _ => () } } }; _ => () }
+        match jget(meta,"profiles") { Obj(f) => { for kv in f { let (k,v) = kv; match v { Str(x) => s.profiles.set(k,x); _ => () } } }; _ => () }
+        s
+      }
+    }
+    let mut counts = base_codec::json_get(note,"counts").unwrap_or(counts_zero())
+    // (only this hand-over's chats: its sessions' rows, and the threads they take part in as it sends them)
+    let threads : Map[String,Bool] = Map::new()
+    for t in strs_of_nums(jget(note,"threads")) { threads.set(t,true) }
+    for p in pages {
+      let (table,rs) = p
+      match rows_ours(table,rs,keys,threads) { Some(why) => return Err(why_in(self.lang,"badRequest",[("detail",why)])); None => () }
+      if table == "letter_deliveries" { match letters_for(t,state,rs) { Ok(made) => { for kvs in made { state.added_rows.push(("letter_deliveries",kvs)) } }; Err(e) => return Err(e.message) } }
+      else { state = match station_store::import_rows_in_tx(t,state,table,rs) { Ok(pair) => { let (_,next) = pair; next }; Err(e) => return Err(e.message) } }
+      counts = counted(counts,table,rs)
+    }
+    let ids : Array[base_codec::Json] = []
+    for t in threads.keys() { ids.push(base_codec::json_str(t)) }
+    let kept_now = base_codec::json_obj([("state",import_state_json(state)),("counts",counts),("page",base_codec::json_str(page)),("threads",base_codec::json_arr(ids))])
+    match station_store::save_handover_in(t,id,base_codec::json_stringify(kept_now)) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  },fn(e : sql_db::SqlError) -> String { e.message })
+  db.close()
+  r?
+  if jstr(meta,"step") == "shown" { (self.shown)(strs(jget(meta,"keys"))) }
+  Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+}
+
+fn HandIns::counts(self : HandIns, id : String, meta : base_codec::Json) -> Result[base_codec::Json,String] {
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let kept = station_store::load_handover_in(db,id)
+  let homes : Array[(String,base_codec::Json)] = []
+  for k in strs(jget(meta,"keys")) {
+    let home = match db.first("SELECT t.id FROM thread_sessions ts JOIN threads t ON t.id=ts.thread WHERE ts.session=?1 AND t.surface IN ('chat','stillfail','ember') ORDER BY t.id LIMIT 1",[base_codec::json_str(k)]) { Ok(Some(r)) => sql_db::row_val(r,"id"); _ => base_codec::json_null() }
+    homes.push((k,home))
+  }
+  db.close()
+  let note = match kept { Ok(Some(raw)) => match base_codec::json_parse(raw) { Ok(j) => j; Err(e) => return Err(e) }; Ok(None) => base_codec::json_obj([]); Err(e) => return Err(e.message) }
+  let counts = match base_codec::json_get(note,"counts").unwrap_or(counts_zero()) { Obj(f) => { let c : Array[(String,base_codec::Json)] = []; for x in f { c.push(x) }; c }; _ => [] }
+  base_codec::json_obj_set(counts,"homes",base_codec::json_obj(homes))
+  Ok(base_codec::json_obj([("counts",base_codec::json_obj(counts))]))
+}
+
+// Shown here: in sight in its workspace (none: this station's home one), no longer said handed from here, its
+// conversations settled; what came for it let go (handover.ts `#show`, store.ts `showChat`).
+fn HandIns::show(self : HandIns, w : World, id : String, meta : base_codec::Json, done : Bool) -> Result[base_codec::Json,String] {
+  let keys = strs(jget(meta,"keys"))
+  if jstr(meta,"step") == "shown" {
+    (self.shown)(keys)
+    // (shown before, what only a drop would undo maybe not let go yet: let go now)
+    if !done { self.keep_shown_now(w,id) }
+    // (its sender says all of it came: what it put in, and its record, let go together)
+    if done {
+      let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let r = forget_import(db,id)
+      db.close()
+      match r { Err(e) => return Err(e.message); Ok(_) => () }
+      save_meta(self.data,id,with_step(meta,"done"))?
+    }
+    return Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+  }
+  let ws = jstr(meta,"ws")
+  let now = base_codec::json_int64(clock_now_ms(w))
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  // (a chat whose room had nothing in it brings no file: its room made here before any hold or start)
+  for k in keys {
+    match db.first("SELECT workspace FROM sessions WHERE key=?1",[base_codec::json_str(k)]) {
+      Ok(Some(row)) => match sql_db::row_val(row,"workspace") { Str(room) if room.starts_with(self.data + "/sessions/") && !room.contains("/../") && !room.ends_with("/..") => { let _ = fs_mkdir_p(w,room) }; _ => () }
+      _ => ()
+    }
+  }
+  // Check whether any key is still in `coming:<ws>`: if none are, a previous attempt already committed `db.tx`
+  // (and failed later in `save_meta`), so we must NEVER delete `stopped.log` or release holds on retry.
+  let mut any_coming = false
+  for k in keys {
+    match db.first("SELECT 1 FROM sessions WHERE key=?1 AND ws=?2",[base_codec::json_str(k),base_codec::json_str("coming:" + ws)]) {
+      Ok(Some(_)) => { any_coming = true }
+      _ => ()
+    }
+  }
+  // (one that arrived stopped: acquire HoldStopped synchronously FIRST, then persist stopped.log, BEFORE clearing `coming:`.
+  // That guarantees reconcile / move.arrived can only see stopped.log AFTER HoldStopped is installed, eliminating orphan holds.)
+  let held_stopped : Array[String] = []
+  let mut noted_stopped = false
+  match jget(meta,"stoppedFor") {
+    Obj(sf) => {
+      for k in keys {
+        if !(self.hold)(k) {
+          if any_coming { for hk in held_stopped { (self.release)(hk) } }
+          db.close()
+          return Err("cannot hold arrived-stopped chat " + k)
+        }
+        held_stopped.push(k)
+      }
+      let waits : Array[(String,base_codec::Json)] = []
+      for x in sf { waits.push(x) }
+      waits.push(("at",base_codec::json_str(jstr(meta,"origin"))))
+      match note_arrived_stopped(self.data,keys,ws,base_codec::json_obj(waits)) {
+        Ok(_) => { noted_stopped = true }
+        Err(e) => {
+          if any_coming { for hk in held_stopped { (self.release)(hk) } }
+          db.close()
+          return Err(e)
+        }
+      }
+    }
+    _ => ()
+  }
+  let r = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    for k in keys {
+      let key = base_codec::json_str(k)
+      let _ = t.run("UPDATE sessions SET ws=?1 WHERE key=?2 AND ws=?3",[if ws == self.home { base_codec::json_null() } else { base_codec::json_str(ws) },key,base_codec::json_str("coming:" + ws)])?
+      let _ = t.run("DELETE FROM handed_over WHERE session=?1 AND station=?2",[key,base_codec::json_str(jstr(meta,"origin"))])?
+      for tid in station_conv::birth_threads_of(t,k)? { let _ = station_conv::settle_conversation_in_tx(t,tid,now)? }
+    }
+    // (what it put in stays known while what was said where it was meanwhile may still come; let go at start)
+    Ok(())
+  })
+  db.close()
+  match r {
+    Err(e) => {
+      if any_coming {
+        for hk in held_stopped { (self.release)(hk) }
+        if noted_stopped { forget_arrived(self.data,keys) }
+      }
+      return Err(e.message)
+    }
+    Ok(_) => ()
+  }
+  let shown = match with_step(meta,"shown") { Obj(f) => { let c : Array[(String,base_codec::Json)] = []; for x in f { c.push(x) }; base_codec::json_obj_set(c,"shownAt",base_codec::json_int64(clock_now_ms(w))); base_codec::json_obj(c) }; o => o }
+  save_meta(self.data,id,shown)?
+  // (shown kept first; only then what only a drop would undo let go: a chat shown here is never dropped, and a stop
+  // between the two leaves it shown, its undo let go at its next show or start)
+  self.keep_shown_now(w,id)
+  let _ = upkeep_rm_rf_one_fs(handover_dir(self.data).as_cstr(),(handover_dir(self.data) + "/in/" + id).as_cstr(),-1,30000)
+  (self.shown)(keys)
+  Ok(base_codec::json_obj([("ok",base_codec::json_bool(true))]))
+}
+
+// Not to be shown here: its rows out (the import's own record of what it put in, overwrote or numbered), the files
+// its placing made taken away, what it came with let go (handover.ts `#dropSoon`).
+fn HandIns::drop(self : HandIns, w : World, id : String, meta : base_codec::Json) -> Result[Unit,String] {
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let r = db.tx_err(fn(t : sql_db::Db) -> Result[Unit,String] {
+    match station_store::load_handover_in(t,id) {
+      Ok(Some(raw)) => match base_codec::json_parse(raw) {
+        // (what it put in as this host keeps it, or as Node kept it before the station's engine changed; anything else
+        // is kept as it is and the drop refused, never let go unrolled)
+        Ok(note) => {
+          let state = match base_codec::json_get(note,"state") {
+            Some(s) => import_state_of(s)
+            None => match node_import_state(note) { Some(s) => s; None => return Err("hand-over " + id + " kept in a form this station does not read: kept for the station that wrote it") }
+          }
+          match station_store::drop_import_in_tx(t,state) { Ok(_) => (); Err(e) => return Err(e.message) }
+        }
+        Err(e) => return Err(e)
+      }
+      Ok(None) => ()
+      Err(e) => return Err(e.message)
+    }
+    match forget_import(t,id) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  },fn(e : sql_db::SqlError) -> String { e.message })
+  db.close()
+  r?
+  unplace_carried(w,self.data,id)?
+  save_meta(self.data,id,with_step(meta,"dropped"))
+}
+
+// At start: a hand-over still coming here when this station stopped is dropped (its sender asks again or fails it);
+// what shown ones kept and are done with let go (handover_recycle.pion).
+pub fn HandIns::settle(self : HandIns, w : World) -> Unit {
+  let dir = handover_dir(self.data) + "/in"
+  if !fs_mkdir_p(w,dir) { return }
+  for name in fs_list_dir(w,dir) {
+    if !name.ends_with(".json") { continue }
+    let id = name.slice(0,name.length() - 5)
+    match read_meta(w,self.data,id) {
+      Some(m) if jstr(m,"step") == "coming" && valid_handover_id(id) => match self.drop(w,id,m) { Err(e) => io_eprintln(w,"handover: " + id + " not dropped: " + e); Ok(_) => () }
+      _ => ()
+    }
+  }
+  self.recycle(w,[])
+}

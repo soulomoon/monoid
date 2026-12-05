@@ -1,5 +1,5 @@
 // Persistent state for periodic station upkeep (`<data>/upkeep-state.json`), shared between Upkeep and Hub
-// (and byte-compatible with the MoonBit station). Survives frequent restarts so idle rebuildable scanning
+// (and byte-compatible with the Pion station, pion/station-main `upkeep.pion`). Survives frequent restarts so idle rebuildable scanning
 // advances across restarts and daily-once tasks do not re-run on every restart.
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,7 +7,8 @@ import { renameRetrying, type RenameRetry } from "./files.ts";
 
 export const UPKEEP_STATE_FILE = "upkeep-state.json";
 export const IDLE_MEASURED_MAX = 4096;
-export const IDLE_MEASURED_VERSION = 2;
+/// Bump whenever rebuildable-directory rules expand so previously measured idle sessions re-scan once.
+export const IDLE_MEASURED_VERSION = 3;
 
 export type UpkeepState = {
   idleMeasuredVersion: number;
@@ -16,6 +17,7 @@ export type UpkeepState = {
   lastOrphanRoomsAt: number | null;
   lastFullRelieveAt: number | null;
   lastArchiveUpkeepAt: number | null;
+  lastExternalCachesAt: number | null;
 };
 
 export type UpkeepStatePatch = Partial<UpkeepState>;
@@ -28,6 +30,7 @@ export function emptyUpkeepState(): UpkeepState {
     lastOrphanRoomsAt: null,
     lastFullRelieveAt: null,
     lastArchiveUpkeepAt: null,
+    lastExternalCachesAt: null,
   };
 }
 
@@ -60,6 +63,7 @@ export function parseUpkeepState(text: string): UpkeepState {
       lastOrphanRoomsAt: finiteNumberOrNull(obj.lastOrphanRoomsAt),
       lastFullRelieveAt: finiteNumberOrNull(obj.lastFullRelieveAt),
       lastArchiveUpkeepAt: finiteNumberOrNull(obj.lastArchiveUpkeepAt),
+      lastExternalCachesAt: finiteNumberOrNull(obj.lastExternalCachesAt),
     };
   } catch {
     return emptyUpkeepState();
@@ -93,6 +97,7 @@ function sameUpkeepState(a: UpkeepState, b: UpkeepState): boolean {
     a.lastOrphanRoomsAt === b.lastOrphanRoomsAt &&
     a.lastFullRelieveAt === b.lastFullRelieveAt &&
     a.lastArchiveUpkeepAt === b.lastArchiveUpkeepAt &&
+    a.lastExternalCachesAt === b.lastExternalCachesAt &&
     sameIdleMeasured(a.idleMeasured, b.idleMeasured)
   );
 }
@@ -122,6 +127,7 @@ export function patchUpkeepState(dataDir: string, patch: UpkeepStatePatch, opts?
       lastOrphanRoomsAt: patch.lastOrphanRoomsAt !== undefined ? finiteNumberOrNull(patch.lastOrphanRoomsAt) : current.lastOrphanRoomsAt,
       lastFullRelieveAt: patch.lastFullRelieveAt !== undefined ? finiteNumberOrNull(patch.lastFullRelieveAt) : current.lastFullRelieveAt,
       lastArchiveUpkeepAt: patch.lastArchiveUpkeepAt !== undefined ? finiteNumberOrNull(patch.lastArchiveUpkeepAt) : current.lastArchiveUpkeepAt,
+      lastExternalCachesAt: patch.lastExternalCachesAt !== undefined ? finiteNumberOrNull(patch.lastExternalCachesAt) : current.lastExternalCachesAt,
     };
     if (sameUpkeepState(current, next)) return false;
     // This process's own: two of them write it during a handover.

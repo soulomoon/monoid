@@ -60,7 +60,7 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
     if (policies === undefined) throw new Refusal(503, "station starting");
     let changed: string | null;
     try {
-      changed = savePolicy(policies.store, input(r), { kind: "person", email: r.viewer.email, name: r.viewer.name || null }, r.viewer.workspace);
+      changed = savePolicy(policies.store, input(r), { kind: "person", email: r.viewer.email, name: r.viewer.name || null }, r.viewer.workspace, r.lang);
     } catch (e) {
       if (e instanceof Refusal) throw e;
       throw new Refusal(400, (e as Error).message);
@@ -76,6 +76,13 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
     route("POST", /^\/profiles\/machine$/, (r) =>
       answer(async (a) => {
         const id = await a.newMachineProfile(input(r), r.viewer, r.lang);
+        return ok({ id, overview: await view(r) });
+      }),
+    ),
+    // A Claude subscription made of a token `claude setup-token` made, once Anthropic takes it (accounts/claude-token.ts).
+    route("POST", /^\/profiles\/claude-token$/, (r) =>
+      answer(async (a) => {
+        const id = await a.newClaudeTokenProfile(input(r), r.viewer, r.lang);
         return ok({ id, overview: await view(r) });
       }),
     ),
@@ -131,13 +138,26 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
         return ok(await view(r));
       }),
     ),
+    route("PUT", /^\/*profiles\/+priorities\/*$/, (r) =>
+      answer(async (a) => {
+        await a.putPriorities(input(r).priorities, r.viewer, r.lang);
+        return ok(await view(r));
+      }),
+    ),
     route("PUT", /^\/*profiles\/+([^/]+)\/*$/, (r, [id]) =>
       answer(async (a) => {
         const profile = segment(id!);
-        await a.putProfile(profile, input(r), r.viewer, r.lang);
+        const body = input(r);
+        await a.putProfile(profile, body, r.viewer, r.lang);
         const answered = ok(await view(r));
-        // Its new state is reported once known.
-        void a.check(profile).catch(() => {});
+        // Its new state is reported once known (skip external check when only priority changed, or when only
+        // disabledModels changed on a profile with no decision capability to re-probe).
+        const keys = Object.keys(body);
+        const onlyScopeOrPriority =
+          keys.length > 0 &&
+          keys.every((k) => k === "priority" || k === "withheld" || k === "workspaces" || (k === "disabledModels" && !a.hasDecisionCapability(profile)));
+        const skipCheck = onlyScopeOrPriority || a.profiles().find((p) => p.id === profile)?.enabled === false;
+        if (!skipCheck) void a.check(profile).catch(() => {});
         return answered;
       }),
     ),
@@ -147,9 +167,10 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
         return ok(await view(r));
       }),
     ),
-    // Each account's last hours, as the Profile overview draws them (accounts/pace.ts): read as it is shown.
-    route("GET", /^\/*profiles\/+pace\/*$/, (r) => answer((a) => ok(a.paceResponse(r.viewer, { v: param(r, "v"), sinceRev: param(r, "sinceRev") })))),
-    route("POST", /^\/*profiles\/+([^/]+)\/+check(?:\/.*)?$/, (r, [id]) => answer(async (a) => ok(await a.askedCheck(segment(id!), r.lang)))),
+    // Each account's last hours, as the Profile overview draws them (accounts/pace.ts): read off the main thread when
+    // the station's readers are wired, else synchronously from the store.
+    route("GET", /^\/*profiles\/+pace\/*$/, (r) => answer(async (a) => ok(await a.paceResponseAsync(r.viewer, { v: param(r, "v"), sinceRev: param(r, "sinceRev") })))),
+    route("POST", /^\/*profiles\/+([^/]+)\/+check(?:\/.*)?$/, (r, [id]) => answer(async (a) => ok(await a.askedCheck(segment(id!), r.lang, input(r).byPerson === true)))),
     route("GET", /^\/*profiles\/+([^/]+)\/+fusion(?:\/.*)?$/, (_r, [id]) => answer((a) => ok({ fusion: a.fusionView(segment(id!)) }))),
     route("POST", /^\/*profiles\/+([^/]+)\/+reset-quota(?:\/.*)?$/, (r, [id]) =>
       answer(async (a) => {
@@ -179,6 +200,14 @@ export const routes = ({ accounts, sharing, overview, policies }: AccountsRouteD
       }),
     ),
     route("POST", /^\/*profiles\/+([^/]+)\/+login(?:\/.*)?$/, (r, [id]) => answer(async (a) => ok({ job: await a.startLogin(segment(id!), r.viewer, r.lang) }))),
+    // Signed in anew by a token `claude setup-token` made, once Anthropic takes it (accounts/claude-token.ts).
+    route("POST", /^\/*profiles\/+([^/]+)\/+login-token\/*$/, (r, [id]) =>
+      answer(async (a) => {
+        const profile = segment(id!);
+        await a.giveClaudeTokenTo(profile, input(r), r.viewer, r.lang);
+        return ok({ id: profile, overview: await view(r) });
+      }),
+    ),
     route("POST", /^\/*profiles\/+([^/]+)\/+login-code(?:\/.*)?$/, (r, [id]) =>
       answer(async (a) => {
         const i = input(r);

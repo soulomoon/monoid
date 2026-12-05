@@ -1,0 +1,257 @@
+import "base_codec"
+import "host_mesh"
+import "proc"
+import "station_replica"
+import "station_sys"
+
+// One chat of a copy this station keeps (station/src/replica/chat.ts, copies.ts `chat`, peers.ts `replica.chat`), read
+// for a handoff on another station while the station it is of is away: from the copy's newest whole generation, by
+// `--builder replica-chat` (builders_replica's `chat.pion`) in a process of its own, killed past CHAT_READ_MS, its
+// scratch database `<data>/replica/chat-<12 hex>.db` gone after. One reading at a time, CHAT_READS_WAITING at most
+// waiting (one more refused, busy); the same chat of the same copy asked again gets the reading done (the last
+// CHATS_KEPT). The copies' serving thread never waits on one: it hands the request to the readings' own thread.
+
+// chat.ts: what a reading takes at most.
+let CHAT_ENTRIES : Int = 60
+let CHAT_TEXT : Int = 4000
+let CHAT_BYTES : Int = 131072
+// copies.ts: readings kept as done, readings waiting at most, how long one may take.
+let CHATS_KEPT : Int = 4
+let CHAT_READS_WAITING : Int = 3
+let CHAT_READ_MS : Int64 = 120000L
+// format.ts VERSION: the newest copy format this station reads.
+let COPY_VERSION : Int = 1
+
+pub struct ChatJob {
+  // Who asked: another station (its request), or this one for a handoff of its own (`read_here`).
+  req : Option[host_mesh::PeerRequest]
+  back : Option[Channel[Result[String, String]]]
+  key : String
+  dir : String
+  origin : String
+  gen : String
+  thread : Int64
+}
+
+pub struct ChatReads {
+  jobs : Channel[ChatJob]
+  waiting : AtomicInt
+  // The readings done, by copy and chat (`key`), as their JSON; their order, oldest first.
+  done : Mutex[Map[String, String]]
+  order : Mutex[Array[String]]
+  // The readings under way or waiting, by copy and chat, with the asks of the same that came meanwhile: each answered
+  // as that reading ends (copies.ts `#chats`: one asked again shares the reading under way).
+  reading : Mutex[Map[String, Array[host_mesh::PeerRequest]]]
+}
+
+pub fn ChatReads::new() -> ChatReads {
+  ChatReads::{ jobs: Channel::new(CHAT_READS_WAITING + 1), waiting: AtomicInt::new(0), done: Mutex::new(Map::new()), order: Mutex::new([]), reading: Mutex::new(Map::new()) }
+}
+
+fn answer_chat(req : host_mesh::PeerRequest, text : String) -> Unit {
+  let bytes = text.to_bytes()
+  req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([("kept", base_codec::json_bool(true)), ("size", base_codec::json_int(bytes.length()))]), Some(bytes))))
+}
+
+fn not_kept(req : host_mesh::PeerRequest, newer : Bool) -> Unit {
+  let fs : Array[(String, base_codec::Json)] = [("kept", base_codec::json_bool(false))]
+  if newer { fs.push(("newer", base_codec::json_bool(true))) }
+  req.answer(Ok(host_mesh::PeerAnswer::of(base_codec::json_obj(fs), None)))
+}
+
+fn ChatReads::kept(self : ChatReads, key : String) -> Option[String] {
+  let m = self.done.lock()
+  let v = m.get(key)
+  self.done.unlock()
+  v
+}
+
+// Whether generation `gen`'s head is of a format newer than this station reads.
+fn newer_head(root : String, ws : String, origin : String, gen : String) -> Bool {
+  match station_sys::read_file_strict_capped(root + "/" + ws + "/" + origin + "/" + gen + "/head.json", 1048576L) {
+    Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(h) => match base_codec::json_get(h, "v") { Some(Num(v, _)) => v.to_int() > COPY_VERSION; _ => false }; Err(_) => false }
+    Err(_) => false
+  }
+}
+
+// The newest whole generation of `origin`'s copy kept in `root`, or why there is none to read: a newer format (true), none
+// kept (false).
+fn newest_kept(root : String, ws : String, origin : String) -> Result[(String, station_replica::Head), Bool] {
+  let held = kept_held(root, ws, origin)
+  // (the newest generation's head not read: of a newer format, this station to be updated; else not there yet)
+  if held.gens.length() > 0 {
+    let last = held.gens[held.gens.length() - 1]
+    if last.head.is_none() && newer_head(root, ws, origin, last.gen) { return Err(true) }
+  }
+  let mut newest : Option[(String, station_replica::Head)] = None
+  for g in held.gens {
+    match g.head {
+      Some(h) if h.gen == g.gen && h.origin == origin && h.workspace == ws => {
+        let mut whole = true
+        for b in h.batches { if !g.batches.contains(b) { whole = false } }
+        if whole { newest = Some((g.gen, h)) }
+      }
+      _ => ()
+    }
+  }
+  match newest { Some(n) => Ok(n); None => Err(false) }
+}
+
+fn chat_key(ws : String, origin : String, gen : String, head : station_replica::Head, thread : Int64) -> String {
+  base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(ws), base_codec::json_str(origin), base_codec::json_str(gen), base_codec::json_int64(head.to), base_codec::json_int64(head.made), base_codec::json_int64(thread)]))
+}
+
+// Chat `thread` of `origin`'s copy kept here, for a handoff asked of this station (copies.ts `chat`): read in turn with
+// the other stations' asks, waited for (on the wait pool).
+pub fn ChatReads::read_here(self : ChatReads, root : String, ws : String, origin : String, thread : Int64) -> HandoffReading {
+  if !station_replica::is_workspace(ws) || !station_replica::is_station(origin) { return NoCopy }
+  let (gen, head) = match newest_kept(root, ws, origin) { Ok(n) => n; Err(true) => return Newer; Err(false) => return NoCopy }
+  let key = chat_key(ws, origin, gen, head, thread)
+  match self.kept(key) { Some(text) => return Copy(text); None => () }
+  if self.waiting.fetch_add(1) >= CHAT_READS_WAITING {
+    let _ = self.waiting.fetch_add(-1)
+    return Unreached("busy reading other chats from copies: try again in a minute")
+  }
+  let back : Channel[Result[String, String]] = Channel::new(1)
+  let job = ChatJob::{ req: None, back: Some(back), key: key, dir: root + "/" + ws + "/" + origin + "/" + gen, origin: origin, gen: gen, thread: thread }
+  if !self.jobs.send(move job) { let _ = self.waiting.fetch_add(-1); return Unreached("station stopping") }
+  match back.recv() { Some(Ok(text)) => Copy(text); Some(Err(e)) => Unreached(e); None => Unreached("station stopping") }
+}
+
+// `replica.chat`, as the copies' serving thread takes it: answered at once where nothing is to be read (no copy, a newer
+// one, one read already) or it is busy, else handed to the readings' thread.
+pub fn ChatReads::asked(self : ChatReads, root : String, ws : String, origin : String, req : host_mesh::PeerRequest, request : base_codec::Json) -> Unit {
+  let thread = match base_codec::json_get(request, "thread") {
+    Some(Num(t, _)) if t > 0.0 && t <= 9007199254740991.0 && t.to_int64().to_double() == t => t.to_int64()
+    _ => { req.answer(Err("not a chat's id")); return }
+  }
+  let (gen, head) = match newest_kept(root, ws, origin) { Ok(n) => n; Err(newer) => { not_kept(req, newer); return } }
+  let key = chat_key(ws, origin, gen, head, thread)
+  match self.kept(key) { Some(text) => { answer_chat(req, text); return }; None => () }
+  let r = self.reading.lock()
+  match r.get(key) {
+    Some(others) => { others.push(req); r.set(key, others); self.reading.unlock(); return }
+    None => ()
+  }
+  self.reading.unlock()
+  if self.waiting.fetch_add(1) >= CHAT_READS_WAITING {
+    let _ = self.waiting.fetch_add(-1)
+    req.answer(Err("busy reading other chats from copies: try again in a minute"))
+    return
+  }
+  let r2 = self.reading.lock()
+  r2.set(key, [])
+  self.reading.unlock()
+  let job = ChatJob::{ req: Some(req), back: None, key: key, dir: root + "/" + ws + "/" + origin + "/" + gen, origin: origin, gen: gen, thread: thread }
+  if !self.jobs.send(move job) { let _ = self.waiting.fetch_add(-1); let _ = self.sharing(key) }
+}
+
+pub fn ChatReads::close(self : ChatReads) -> Unit { self.jobs.close() }
+
+// The readings' thread: one at a time, in the order asked.
+pub fn ChatReads::serve(self : ChatReads, w : World, data : String) -> Unit {
+  let leftover = station_sys::read_dir(data + "/replica").unwrap_or([])
+  // (the scratch databases of readings a station ended in the middle of, let go as it starts)
+  for name in leftover { if name.starts_with("chat-") && name.contains(".db") { let _ = station_sys::unlink(data + "/replica/" + name) } }
+  while true {
+    let job = match self.jobs.recv() { Some(j) => j; None => break }
+    let answer : Result[String, String] = match self.kept(job.key) {
+      Some(text) => Ok(text)
+      None => match read_chat_copy(w, data, job.dir, job.thread) {
+        Ok(text) => {
+          let chat = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+          if jstr(chat, "origin") != job.origin || jstr(chat, "gen") != job.gen { Err("the reading was of another copy") } else {
+            self.keep(job.key, text)
+            Ok(text)
+          }
+        }
+        Err(e) => Err(e)
+      }
+    }
+    // (every ask of it that came meanwhile answered with it; one that failed is read again when asked again)
+    let asks : Array[host_mesh::PeerRequest] = []
+    match job.req { Some(q) => asks.push(q); None => () }
+    // (one asked here shares nothing: what it read is kept for the next)
+    if job.req.is_some() { for o in self.sharing(job.key) { asks.push(o) } }
+    for q in asks { match answer { Ok(text) => answer_chat(q, text); Err(e) => q.answer(Err(e)) } }
+    match job.back { Some(b) => { let _ = b.send(answer) }; None => () }
+    let _ = self.waiting.fetch_add(-1)
+  }
+}
+
+// The asks that shared the reading of `key`, no longer under way.
+fn ChatReads::sharing(self : ChatReads, key : String) -> Array[host_mesh::PeerRequest] {
+  let r = self.reading.lock()
+  let out = r.get(key).unwrap_or([])
+  let _ = r.remove(key)
+  self.reading.unlock()
+  out
+}
+
+fn ChatReads::keep(self : ChatReads, key : String, text : String) -> Unit {
+  let m = self.done.lock()
+  m.set(key, text)
+  let o = self.order.lock()
+  o.push(key)
+  if o.length() > CHATS_KEPT {
+    let kept : Array[String] = []
+    for i in 0..<o.length() { if i < o.length() - CHATS_KEPT { let _ = m.remove(o[i]) } else { kept.push(o[i]) } }
+    o.clear()
+    for k in kept { o.push(k) }
+  }
+  self.order.unlock()
+  self.done.unlock()
+}
+
+// The program a reading runs in: the reader a run names, else this program, which links the same builders
+// (host_main `commands.pion` `run_replica_builder`).
+fn chat_program(w : World) -> String {
+  for name in ["STILLFAIL_PION_READER", "STILLFAIL_MB_READER"] {
+    match env_get(w, name) { Some(p) if p != "" && fs_exists(w, p) => return p; _ => () }
+  }
+  let args = world_args(w)
+  if args.length() > 0 && args[0].starts_with("/") { return args[0] }
+  station_sys::readlink("/proc/self/exe").unwrap_or(if args.length() > 0 { args[0] } else { "" })
+}
+
+// One reading (chat.ts `readChatSoon`): the chat as the program says it, its JSON; killed past CHAT_READ_MS.
+fn read_chat_copy(w : World, data : String, dir : String, thread : Int64) -> Result[String, String] {
+  let _ = station_sys::mkdir_p(data + "/replica")
+  let work = data + "/replica/chat-" + random_hex(6) + ".db"
+  let argv = [chat_program(w), "--builder", "replica-chat", "--dir", dir, "--work", work, "--thread", thread.to_string(), "--entries", CHAT_ENTRIES.to_string(), "--text", CHAT_TEXT.to_string(), "--bytes", CHAT_BYTES.to_string(), "--sep", "/", "--shell-dir", data + "/shell"]
+  let line : Mutex[Map[String, String]] = Mutex::new(Map::new())
+  let started = clock_monotonic_us() / 1000L
+  let ran = host_runtime::with_child(w, argv, proc::spawn_options(), fn(child : proc::Child) -> Result[Unit, String] {
+    proc::child_close_stdin(w, child)
+    let out = StringBuilder()
+    while true {
+      if clock_monotonic_us() / 1000L - started > CHAT_READ_MS { return Err("the chat's reading took too long") }
+      let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
+      match proc::child_read_stdout_timeout(w, child, 65536, 200)? {
+        Data(b) => {
+          out.write_string(b.to_string())
+          let text = out.to_string()
+          let nl = text.index_of("\n")
+          if nl >= 0 { let m = line.lock(); m.set("line", text.slice(0, nl)); line.unlock(); return Ok(()) }
+        }
+        Timeout => ()
+        Eof => { let m = line.lock(); m.set("line", out.to_string()); line.unlock(); return Ok(()) }
+      }
+    }
+    Ok(())
+  })
+  let _ = station_sys::unlink(work)
+  for s in ["-wal", "-shm", "-journal"] { let _ = station_sys::unlink(work + s) }
+  ran?
+  let m = line.lock()
+  let said = m.get("line").unwrap_or("")
+  line.unlock()
+  match base_codec::json_parse(said) {
+    // (its reading as the program wrote it, byte for byte)
+    Ok(j) => match base_codec::json_get(j, "chat") {
+      Some(c) => Ok(if said.starts_with("{\"chat\":") && said.ends_with("}") { said.slice(8, said.length() - 1) } else { base_codec::json_stringify(c) })
+      None => Err(if jstr(j, "error") != "" { jstr(j, "error") } else { "the chat's reading said nothing of the copy" })
+    }
+    Err(_) => Err("the chat's reading ended saying nothing")
+  }
+}

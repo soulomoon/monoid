@@ -100,3 +100,46 @@ test("the few models offered before anything is typed: the first, the person's m
   assert.deepEqual(few(all, [], []), [all[0]]);
   assert.equal(few(all, [], all).length, FEW_MOST);
 });
+
+test("candidates, choose, and few deduplicate aliases across runtimes while preserving first-seen spelling and order", () => {
+  const multi = profiles([
+    { id: "c1", runtime: "claude", home: "h1", models: ["anthropic/claude-opus-5.5", "claude-sonnet-4-5-20260101"] },
+    { id: "c2", runtime: "claude", home: "h2", models: ["claude-opus-5-5", "anthropic/claude-sonnet-4.5", "claude-haiku-5"] },
+    { id: "c3", runtime: "claude", home: "h3" },
+    { id: "c4", runtime: "claude", home: "h4" },
+    { id: "x1", runtime: "codex", home: "h5", models: ["claude-opus-5-5"] },
+  ]);
+  const cands = candidates(multi, null);
+  assert.deepEqual(cands, [
+    { runtime: "claude", model: "anthropic/claude-opus-5.5" },
+    { runtime: "claude", model: "claude-sonnet-4-5-20260101" },
+    { runtime: "claude", model: "claude-haiku-5" },
+    { runtime: "claude", model: null },
+    { runtime: "codex", model: "claude-opus-5-5" },
+  ]);
+  // Alias usage counts toward the first-seen spelling; unknown model falls back to runtime default.
+  assert.deepEqual(
+    choose(cands, [
+      { runtime: "claude", model: "claude-opus-5-5", n: 4 },
+      { runtime: "claude", model: "anthropic/claude-opus-5.5", n: 3 },
+      { runtime: "claude", model: "unknown-claude-model", n: 2 },
+    ]),
+    { pick: { runtime: "claude", model: "anthropic/claude-opus-5.5" } },
+  );
+  // few() resolves alias names in both used and named against the indexed list.
+  const many = [
+    ...cands,
+    ...Array.from({ length: FEW_MOST }, (_, i) => ({ runtime: "codex", model: `gpt-extra-${i}` as string | null })),
+  ];
+  const picked = few(
+    many,
+    [{ runtime: "claude", model: "anthropic/claude-sonnet-4.5", n: 5 }],
+    [{ runtime: "claude", model: "claude-haiku-5" }, { runtime: "claude", model: null }],
+  );
+  assert.deepEqual(picked.map((c) => [c.runtime, c.model]), [
+    ["claude", "anthropic/claude-opus-5.5"],
+    ["claude", "claude-sonnet-4-5-20260101"],
+    ["claude", "claude-haiku-5"],
+    ["claude", null],
+  ]);
+});

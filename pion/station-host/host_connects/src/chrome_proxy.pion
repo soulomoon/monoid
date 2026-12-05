@@ -1,0 +1,123 @@
+import "base_codec"
+import "host_runtime"
+import "net"
+import "websocket"
+
+let CHROME_MAX_MESSAGE : Int = 268435456
+
+pub fn chrome_upgrade(key : String) -> Result[String,String] {
+  match websocket::try_build_server_handshake(key,None) {
+    Ok(head) => Ok(head)
+    Err(e) => Err(websocket::ws_error_string(e))
+  }
+}
+
+pub fn serve_chrome_websocket(w : World, fd : Int, initial : Bytes, stop : host_runtime::CancelToken, connects : ConnectsHandle, session : String, head : String) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => return }
+  if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+    let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false}
+    let _ = chrome_proxy(w,link,connects,session,head,initial)
+  }
+  reactor.close(w)
+}
+
+fn browser_upgrade_failure(w : World, link : SocketStream, code : String, error : String) -> Result[Unit,String] {
+  link.write(w,"HTTP/1.1 "+code+"\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "+error.to_bytes().length().to_string()+"\r\n\r\n"+error)
+}
+
+fn chrome_proxy(w : World, link : SocketStream, connects : ConnectsHandle, session : String, head : String, initial : Bytes) -> Result[Unit,String] {
+  let opened = match connects.chrome_open(session) {
+    Ok(target) => target
+    Err(e) => return browser_upgrade_failure(w,link,"503 Service Unavailable","the station's browser could not be started: "+e)
+  }
+  let url = opened.ws
+  let con = hc_ws_connect(url.as_cstr(),5000)
+  let _ = url.length()
+  if con == 0L { return browser_upgrade_failure(w,link,"502 Bad Gateway","the browser's DevTools did not answer") }
+  let wake = host_runtime::subscribe(link.stop)
+  if wake < 0 {
+    hc_ws_close(con)
+    return Err("station stopping")
+  }
+  let result = match link.write(w,head) {
+    Ok(_) => chrome_pass(w,link,opened,con,wake,initial,connects.screen_views)
+    Err(e) => Err(e)
+  }
+  host_runtime::unsubscribe(w,link.stop,wake)
+  hc_ws_close(con)
+  result
+}
+
+fn chrome_wire(w : World, link : SocketStream, conn : Int64, frames : GatePassed) -> Result[Unit,String] {
+  for text in frames.up {
+    if !ws_write_bytes(conn,1,text.to_bytes()) { return Err("Chrome closed its DevTools connection") }
+  }
+  for text in frames.down {
+    let encoded = websocket::encode_message(websocket::Message::Text(text),None)
+    link.write(w,encoded.to_string())?
+  }
+  Ok(())
+}
+
+fn chrome_pass(w : World, link : SocketStream, upstream : ChromeProxyInfo, conn : Int64, wake : Int, initial : Bytes, views : ScreenViews) -> Result[Unit,String] {
+  let gate = Gate::new(upstream.context,GateHooks::{
+    context_of:fn(id : String) -> Option[String] {
+      for known in upstream.tabs { if known == id { return Some(upstream.context) } }
+      None
+    },
+    on_opened:fn(_ : String) -> Unit { views.changed() },
+    on_used:fn(_ : String,_ : Option[String]) -> Unit { () },
+    on_act:fn(target : String,_ : String) -> Option[String] {
+      match views.acting("browser:"+target,true) { Some(who) => Some(who+" took the tab back; wait until they say it is done"); None => None }
+    },
+  })
+  let input = websocket::Decoder::new(websocket::Role::Server,CHROME_MAX_MESSAGE)
+  input.feed(initial)
+  while !host_runtime::cancelled(link.stop) && !host_runtime::cancelled(upstream.stop) {
+    while true {
+      match input.next_message() {
+        Ok(Some(websocket::Message::Text(text))) => chrome_wire(w,link,conn,gate.from_client(text))?
+        Ok(Some(websocket::Message::Ping(payload))) =>
+        link.write(w,websocket::encode_message(websocket::Message::Pong(payload),None).to_string())?
+        Ok(Some(websocket::Message::Close(reason))) =>
+        return link.write(w,websocket::encode_message(websocket::Message::Close(reason),None).to_string())
+        Ok(Some(_)) => ()
+        Ok(None) => break
+        Err(e) => return Err(websocket::ws_error_string(e))
+      }
+    }
+    if link.eof { break }
+    let (op,data) = ws_read_once(conn,wake,12)
+    match op {
+      1 => {
+        let checked = gate.from_chrome(data.to_string())
+        for text in checked.down {
+          if let Ok(doc) = base_codec::json_parse(text) {
+            if ["Target.targetCreated","Target.targetInfoChanged","Target.targetDestroyed","Page.frameNavigated"].contains(tab_string(doc,"method")) { views.changed() }
+          }
+        }
+        chrome_wire(w,link,conn,checked)?
+      }
+      2 => link.write(w,websocket::encode_message(websocket::Message::Binary(data),None).to_string())?
+      8 | -2 => break
+      _ => ()
+    }
+    // timer: the shell's WebSocket already waits for inbound DevTools traffic.
+    link.wait_input(w,0)?
+    input.feed(link.received.to_bytes())
+    link.received = ""
+  }
+  Ok(())
+}
+
+pub fn reject_browser_websocket(w : World, fd : Int, stop : host_runtime::CancelToken, status : Int, message : String) -> Unit {
+  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
+  if let Ok(reactor) = opened {
+    if tcp_set_nonblock(w,fd,true) && reactor.add(w,fd,0,net::EV_READ) {
+      let link = SocketStream::{fd,reactor,stream:host_runtime::Stream::new(fd),stop,received:"",eof:false}
+      let _ = browser_upgrade_failure(w,link,status.to_string()+" Not Found",message)
+    }
+    reactor.close(w)
+  }
+}

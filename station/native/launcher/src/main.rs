@@ -23,6 +23,8 @@ mod ports;
 /// The entrances Windows' launcher keeps for Node (built and tested everywhere; run where Node cannot be handed sockets).
 #[cfg_attr(unix, allow(dead_code))]
 mod proxy;
+#[cfg_attr(unix, allow(dead_code))]
+mod renew_win;
 #[cfg_attr(windows, path = "run_windows.rs")]
 mod run;
 
@@ -47,12 +49,6 @@ const NODE_IN_APP: &str = "node/bin/node";
 #[cfg(windows)]
 const NODE_IN_APP: &str = "node/node.exe";
 const MAIN_IN_APP: &str = "station/main.js";
-/// The MoonBit station in the release: the whole station where there is no `MAIN_IN_APP` (and its front either way,
-/// front.rs).
-#[cfg(unix)]
-const READER_IN_APP: &str = "station/stillfail-reader";
-#[cfg(windows)]
-const READER_IN_APP: &str = "station/stillfail-reader.exe";
 /// The Pion full station in the release (`stillfail-station-pion`).
 #[cfg(unix)]
 const PION_STATION_IN_APP: &str = "station/stillfail-station-pion";
@@ -60,7 +56,7 @@ const PION_STATION_IN_APP: &str = "station/stillfail-station-pion";
 const PION_STATION_IN_APP: &str = "station/stillfail-station-pion.exe";
 /// Node to run instead of the release's (tests, development).
 const NODE_VAR: &str = "STILLFAIL_NODE";
-/// Station engine override (`node` | `pion` | `moonbit`).
+/// Station engine override (`node` | `pion`).
 const STATION_ENGINE_VAR: &str = "STILLFAIL_STATION_ENGINE";
 /// Override path to `stillfail-station-pion` binary.
 const STATION_PION_VAR: &str = "STILLFAIL_STATION_PION";
@@ -86,6 +82,7 @@ pub enum Invocation<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StationPionCaps {
+    version: String,
     roles: Vec<String>,
     commands: Vec<String>,
 }
@@ -125,6 +122,17 @@ impl ProbeStamp {
             #[cfg(unix)]
             mode: meta.mode(),
         })
+    }
+
+    fn key(&self) -> String {
+        #[cfg(unix)]
+        {
+            format!("{}:{}.{}:{}", self.size, self.mtime_sec, self.mtime_nsec, self.ino)
+        }
+        #[cfg(not(unix))]
+        {
+            format!("{}:{}.{}", self.size, self.mtime_sec, self.mtime_nsec)
+        }
     }
 }
 
@@ -174,7 +182,7 @@ fn parse_station_pion_version(text: &str) -> Option<StationPionCaps> {
     let cmds_csv = parts[3].strip_prefix("commands:")?;
     let roles = roles_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     let commands = cmds_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-    Some(StationPionCaps { roles, commands })
+    Some(StationPionCaps { version: parts[1].to_string(), roles, commands })
 }
 
 #[cfg(unix)]
@@ -290,10 +298,11 @@ fn probe_station_pion_uncached(program: &Path, within: Duration) -> Result<Stati
         .ok_or_else(|| ProbeError::Deterministic(format!("--version invalid handshake ({})", text.trim())))
 }
 
-fn probe_station_pion_caps_at(program: &Path, within: Duration, timeout_cooldown: Duration, now: Instant) -> Result<StationPionCaps, String> {
+fn probe_station_pion_caps_at(program: &Path, within: Duration, timeout_cooldown: Duration, now: Instant) -> Result<(StationPionCaps, String), String> {
     let Some(stamp) = ProbeStamp::of(program) else {
         return Err("binary does not exist or is not a regular file".to_string());
     };
+    let stamp_key = stamp.key();
     {
         let guard = STATION_PION_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cache) = guard.as_ref()
@@ -301,7 +310,7 @@ fn probe_station_pion_caps_at(program: &Path, within: Duration, timeout_cooldown
             && *cached_stamp == stamp
         {
             match cached_entry {
-                CachedProbe::Ok(caps) => return Ok(caps.clone()),
+                CachedProbe::Ok(caps) => return Ok((caps.clone(), stamp_key)),
                 CachedProbe::Deterministic(err) => return Err(err.clone()),
                 CachedProbe::TimedOut { message, retry_after } if now < *retry_after => return Err(message.clone()),
                 CachedProbe::TimedOut { .. } => {}
@@ -312,7 +321,7 @@ fn probe_station_pion_caps_at(program: &Path, within: Duration, timeout_cooldown
         Ok(caps) => {
             let mut guard = STATION_PION_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             guard.get_or_insert_with(HashMap::new).insert(program.to_path_buf(), (stamp, CachedProbe::Ok(caps.clone())));
-            Ok(caps)
+            Ok((caps, stamp_key))
         }
         Err(ProbeError::Deterministic(msg)) => {
             let mut guard = STATION_PION_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -354,7 +363,6 @@ pub fn main_js(app: &Path) -> PathBuf {
 pub enum StationEngine {
     Node,
     Pion,
-    MoonBit,
 }
 
 /// What runs the station of the release at `app`: its program, engine kind, and (for Node) the script it is given first.
@@ -375,12 +383,11 @@ impl Station {
         command
     }
 
-    /// Short engine label for lifecycle logs (`"Node"`, `"Pion"`, `"MoonBit"`).
+    /// Short engine label for lifecycle logs (`"Node"`, `"Pion"`).
     pub fn engine_label(&self) -> &'static str {
         match self.engine {
             StationEngine::Node => "Node",
             StationEngine::Pion => "Pion",
-            StationEngine::MoonBit => "MoonBit",
         }
     }
 }
@@ -404,6 +411,61 @@ pub fn station_of(app: &Path, data: &Path, invocation: Invocation<'_>) -> Result
     )
 }
 
+/// Returns the three-state status of `stillfail-station-pion` (`Pion(id)` / `ConfiguredNonPion` / `Unavailable`)
+/// for G6 circuit breaker reconciliation. Transient config read errors or probe failures return `Unavailable`
+/// so an already-tripped breaker is never cleared accidentally.
+pub fn pion_status(app: &Path, data: &Path) -> data::PionStatus {
+    let env_engine = std::env::var_os(STATION_ENGINE_VAR);
+    let env_pion = std::env::var_os(STATION_PION_VAR);
+    pion_status_with_now(
+        app,
+        data,
+        env_engine.as_deref(),
+        env_pion.as_deref(),
+        PROBE_VERSION_WITHIN,
+        PROBE_TIMEOUT_COOLDOWN,
+        Instant::now(),
+    )
+}
+
+fn pion_status_with_now(
+    app: &Path,
+    data: &Path,
+    env_engine: Option<&OsStr>,
+    env_pion: Option<&OsStr>,
+    probe_within: Duration,
+    timeout_cooldown: Duration,
+    now: Instant,
+) -> data::PionStatus {
+    let env_choice = env_engine
+        .and_then(OsStr::to_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let requested = if let Some(engine) = env_choice {
+        engine
+    } else {
+        match data::read_engine(data) {
+            Ok(Some(engine)) => engine,
+            Ok(None) => return data::PionStatus::ConfiguredNonPion,
+            Err(_) => return data::PionStatus::Unavailable,
+        }
+    };
+    if requested != "pion" {
+        return data::PionStatus::ConfiguredNonPion;
+    }
+    let pion_path = env_pion
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app.join(PION_STATION_IN_APP));
+    match probe_station_pion_caps_at(&pion_path, probe_within, timeout_cooldown, now) {
+        Ok((caps, stamp_key)) => data::PionStatus::Pion(data::PionIdentity {
+            version: caps.version,
+            stamp: Some(stamp_key),
+        }),
+        Err(_) => data::PionStatus::Unavailable,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn station_of_with_now(
     app: &Path,
@@ -421,34 +483,39 @@ fn station_of_with_now(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let requested = if let Some(engine) = env_choice {
-        engine
+    let (requested, explicit_non_pion) = if let Some(engine) = env_choice {
+        let is_non_pion = engine != "pion";
+        (engine, is_non_pion)
     } else {
         match data::read_engine(data) {
-            Ok(Some(engine)) => engine,
-            Ok(None) => "node".to_string(),
+            Ok(Some(engine)) => {
+                let is_non_pion = engine != "pion";
+                (engine, is_non_pion)
+            }
+            Ok(None) => ("node".to_string(), true),
             Err(err) => {
                 if strict {
                     return Err(format!("could not read engine from config.json: {err}"));
                 }
                 log::warn(&format!("could not read engine from config.json ({err}); falling back to Node"));
-                "node".to_string()
+                ("node".to_string(), false)
             }
         }
     };
 
-    let script = main_js(app);
+    if matches!(invocation, Invocation::Run) && explicit_non_pion {
+        let run = data.join("run");
+        if run.join(data::ENGINE_BREAKER_FILE).exists() && data::clear_engine_circuit_breaker(&run) {
+            log::info(&format!("station engine configured as '{requested}'; cleared persisted pion circuit breaker"));
+        }
+    }
+
     match requested.as_str() {
         "node" => Ok(station(app)),
+        // The whole station in MoonBit is gone from the release, but a config.json (or STILLFAIL_STATION_ENGINE) may
+        // still name it: such a station runs Node, said rather than refused (strict too), so it keeps starting.
         "moonbit" => {
-            if script.is_file() {
-                log::info(r#"config.json sets "engine": "moonbit", which is retired; starting Node instead"#);
-                return Ok(Station { program: node(app), script: Some(script), engine: StationEngine::Node });
-            }
-            let reader = app.join(READER_IN_APP);
-            if reader.is_file() {
-                return Ok(Station { program: reader, script: None, engine: StationEngine::MoonBit });
-            }
+            log::info(r#"the station engine "moonbit" is retired; starting Node instead"#);
             Ok(station(app))
         }
         "pion" => {
@@ -456,8 +523,8 @@ fn station_of_with_now(
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| app.join(PION_STATION_IN_APP));
-            let caps = match probe_station_pion_caps_at(&pion_path, probe_within, timeout_cooldown, now) {
-                Ok(caps) => caps,
+            let (caps, stamp_key) = match probe_station_pion_caps_at(&pion_path, probe_within, timeout_cooldown, now) {
+                Ok(probed) => probed,
                 Err(err) => {
                     let reason = format!("stillfail-station-pion ({}) is not usable: {err}", pion_path.display());
                     if strict {
@@ -471,6 +538,25 @@ fn station_of_with_now(
                 Invocation::Run => {
                     let role = if data::is_rig(data) { "rig" } else { "whole" };
                     if caps.roles.iter().any(|r| r == role) {
+                        let run = data.join("run");
+                        if let Some(record) = data::read_engine_circuit_breaker(&run) {
+                            let current = data::PionIdentity {
+                                version: caps.version.clone(),
+                                stamp: Some(stamp_key),
+                            };
+                            if record.matches_pion(&current) {
+                                log::warn(&format!(
+                                    "G6 pion circuit breaker is open for stillfail-station-pion {} (trippedAtMs={}: {}); staying on Node until upgraded or reset",
+                                    caps.version, record.tripped_at_ms, record.reason
+                                ));
+                                return Ok(station(app));
+                            }
+                            log::info(&format!(
+                                "stillfail-station-pion upgraded ({} -> {}); auto-resetting engine circuit breaker",
+                                record.pion_version, caps.version
+                            ));
+                            data::clear_engine_circuit_breaker(&run);
+                        }
                         Ok(Station { program: pion_path, script: None, engine: StationEngine::Pion })
                     } else {
                         let reason = format!(
@@ -517,20 +603,13 @@ fn station_of_with_now(
     }
 }
 
-/// The MoonBit station where the release has it and no Node script; else Node and the script (a release from
-/// before the MoonBit station, rolled back to, and the tests' stand-in), which needs Node in the release.
+/// Node and the station's script in the release.
 pub fn station(app: &Path) -> Station {
-    let script = main_js(app);
-    let reader = app.join(READER_IN_APP);
-    if !script.is_file() && reader.is_file() {
-        Station { program: reader, script: None, engine: StationEngine::MoonBit }
-    } else {
-        Station { program: node(app), script: Some(script), engine: StationEngine::Node }
-    }
+    Station { program: node(app), script: Some(main_js(app)), engine: StationEngine::Node }
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  stillfail-station run --app DIR [--port N] [--data DIR] [--with-parent]\n  stillfail-station enroll <cloud-origin> <token> [--data DIR]\n  stillfail-station status [--data DIR]\n  stillfail-station id [--data DIR]\n  stillfail-station lock status|reset [--data DIR]\n  stillfail-station channel [stable|beta] [--app DIR] [--data DIR]\n  stillfail-station update [--beta|--stable] [--app DIR] [--data DIR]\n  stillfail-station heap [--data DIR]\n  stillfail-station handoff-version\n\n--data: default ~/.stillfail ($STILLFAIL_DATA).\nrun: --app is the release; --port the loopback port's (default 4760, a free one when it is taken); --with-parent: end when the parent does.\n${NODE_VAR}: the Node to run instead of <app>/{NODE_IN_APP}, for a release with {MAIN_IN_APP}.");
+    eprintln!("usage:\n  stillfail-station run --app DIR [--port N] [--data DIR] [--with-parent]\n  stillfail-station enroll <cloud-origin> <token> [--data DIR]\n  stillfail-station status [--data DIR]\n  stillfail-station id [--data DIR]\n  stillfail-station lock status|reset [--data DIR]\n  stillfail-station channel [stable|beta] [--app DIR] [--data DIR]\n  stillfail-station update [--beta|--stable] [--app DIR] [--data DIR]\n  stillfail-station heap [--data DIR]\n  stillfail-station cpu-profile [seconds] [--data DIR]\n  stillfail-station handoff-version\n\n--data: default ~/.stillfail ($STILLFAIL_DATA).\nrun: --app is the release; --port the loopback port's (default 4760, a free one when it is taken); --with-parent: end when the parent does.\n${NODE_VAR}: the Node to run instead of <app>/{NODE_IN_APP}, for a release with {MAIN_IN_APP}.");
     std::process::exit(2);
 }
 
@@ -571,9 +650,9 @@ fn main() {
             std::process::exit(run::run(run::Options { data, app: PathBuf::from(app), port, named, with_parent, resume }));
         }
         Some("handoff-version") => println!("{HANDOFF_VERSION}"),
-        Some(cmd @ ("enroll" | "status" | "id" | "channel" | "update" | "lock" | "heap")) => {
+        Some(cmd @ ("enroll" | "status" | "id" | "channel" | "update" | "lock" | "heap" | "cpu-profile")) => {
             let app = app.map(PathBuf::from).or_else(app_of_this_binary).unwrap_or_else(|| {
-                eprintln!("the release this binary belongs to (with {PION_STATION_IN_APP}, {READER_IN_APP} or {MAIN_IN_APP}) was not found; give it as --app DIR");
+                eprintln!("the release this binary belongs to (with {PION_STATION_IN_APP} or {MAIN_IN_APP}) was not found; give it as --app DIR");
                 std::process::exit(1);
             });
             let data = data::data_dir(&data::home(), data.or_else(|| data::var("DATA")).map(PathBuf::from));
@@ -602,7 +681,7 @@ fn main() {
 }
 
 /// The release this binary is in, when not given (`stillfail status` gives none): the nearest directory above it that
-/// has the station (Pion station, MoonBit reader, or Node's script).
+/// has the station (Pion station or Node's script).
 fn app_of_this_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     app_above(&exe)
@@ -611,16 +690,17 @@ fn app_of_this_binary() -> Option<PathBuf> {
 fn app_above(exe: &Path) -> Option<PathBuf> {
     exe.ancestors()
         .skip(1)
-        .find(|dir| main_js(dir).is_file() || dir.join(READER_IN_APP).is_file() || dir.join(PION_STATION_IN_APP).is_file())
+        .find(|dir| main_js(dir).is_file() || dir.join(PION_STATION_IN_APP).is_file())
         .map(Path::to_path_buf)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    #[cfg(unix)]
     const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -632,14 +712,34 @@ mod tests {
         dir
     }
 
+    /// Writes an executable (or non-executable) script in a short-lived child process so the parent test binary never
+    /// holds a writable fd to the file across another test thread's `fork()` (which otherwise fails `execve` on Linux
+    /// with `ETXTBSY`).
+    #[cfg(unix)]
+    pub(crate) fn write_test_executable(path: &Path, body: &str, executable: bool) {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let tmp = path.with_extension(format!("tmp-{}", TEST_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\" && mv \"$1\" \"$3\"", "sh"])
+            .arg(&tmp)
+            .arg(if executable { "0755" } else { "0644" })
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write test script");
+        let write_err = child.stdin.take().unwrap().write_all(body.as_bytes()).err();
+        let status = child.wait().expect("wait sh writing test script");
+        assert!(status.success(), "write_test_executable failed for {}: {status} (write: {write_err:?})", path.display());
+        assert!(write_err.is_none(), "write_test_executable write failed for {}: {write_err:?}", path.display());
+    }
+
     #[cfg(unix)]
     fn write_fake_pion(path: &Path, version_output: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let script = format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{version_output}'\n  exit 0\nfi\nexit 2\n");
-        std::fs::write(path, script).unwrap();
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).unwrap();
+        write_test_executable(path, &script, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -676,43 +776,24 @@ mod tests {
     }
 
     #[test]
-    fn a_release_with_the_moonbit_station_alone_is_found_and_runs_it() {
-        let dir = temp_dir("app-mb");
-        std::fs::create_dir_all(dir.join("mesh/target/release")).unwrap();
-        std::fs::write(dir.join(READER_IN_APP), "").unwrap();
-        assert_eq!(app_above(&dir.join("mesh/target/release/stillfail-station")), Some(dir.clone()));
-        let st = station(&dir);
-        assert_eq!((st.program, st.script), (dir.join(READER_IN_APP), None));
-        std::fs::write(dir.join("station/main.js"), "").unwrap();
-        let st = station(&dir);
-        assert_eq!(st.script, Some(dir.join("station/main.js")));
-        assert_ne!(st.program, dir.join(READER_IN_APP));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_station_with_retired_moonbit_engine_starts_node_when_main_js_exists() {
-        let dir = temp_dir("retired-mb");
+    fn a_station_configured_with_the_retired_engine_starts_node() {
+        let dir = temp_dir("retired-engine");
         let data = dir.join("data");
         std::fs::write(dir.join("station/main.js"), "").unwrap();
-        std::fs::write(dir.join(READER_IN_APP), "").unwrap();
-        assert_eq!(
-            station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap().script,
-            Some(dir.join("station/main.js"))
-        );
-        std::fs::write(data.join("config.json"), r#"{"engine":"moonbit"}"#).unwrap();
-        assert_eq!(
-            station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap().script,
-            Some(dir.join("station/main.js"))
-        );
-        // Even in strict mode, retired "engine": "moonbit" preserves Node cutover semantics.
-        assert_eq!(
-            station_of_with(&dir, &data, Invocation::Run, None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap().script,
-            Some(dir.join("station/main.js"))
-        );
+        let retired = r#"{"engine":"moonbit"}"#;
+        std::fs::write(data.join("config.json"), retired).unwrap();
+        let node_station = Station { program: node(&dir), script: Some(dir.join("station/main.js")), engine: StationEngine::Node };
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        // Strict too: it is said, not refused.
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        // Its commands too, and the same named by the environment instead.
+        assert_eq!(station_of_with(&dir, &data, Invocation::Command("status"), None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        std::fs::remove_file(data.join("config.json")).unwrap();
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("MoonBit")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        // Without main.js it is still Node the launcher runs (nothing else of the station is in a release now).
         std::fs::remove_file(dir.join("station/main.js")).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
-        assert_eq!((st.program, st.script), (dir.join(READER_IN_APP), None));
+        std::fs::write(data.join("config.json"), retired).unwrap();
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -864,7 +945,11 @@ mod tests {
         std::fs::write(dir.join("station/main.js"), "").unwrap();
 
         let bin = dir.join("recoverable-station-pion");
-        std::fs::write(&bin, "#!/bin/sh\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n").unwrap();
+        write_test_executable(
+            &bin,
+            "#!/bin/sh\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n",
+            false,
+        );
         // Initially non-executable (0644) -> fails with EACCES (transient, not cached).
         let err = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), Some(bin.as_os_str()), true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("is not usable"), "unexpected err: {err}");
@@ -882,7 +967,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_is_cooled_down_temporarily_and_not_permanently_locked() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("timeout-cooldown");
         let data = dir.join("data");
         std::fs::write(dir.join("station/main.js"), "").unwrap();
@@ -894,10 +978,7 @@ mod tests {
             flag.display(),
             flag.display()
         );
-        std::fs::write(&bin, script).unwrap();
-        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&bin, perms).unwrap();
+        write_test_executable(&bin, &script, true);
 
         let t0 = Instant::now();
         let err = station_of_with_now(
@@ -952,7 +1033,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_cache_reuses_result_for_same_stamp() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("probe-cache");
         let data = dir.join("data");
         std::fs::write(dir.join("station/main.js"), "").unwrap();
@@ -962,15 +1042,85 @@ mod tests {
             "#!/bin/sh\necho 1 >> '{}'\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n",
             count_file.display()
         );
-        std::fs::write(&pion, script).unwrap();
-        let mut perms = std::fs::metadata(&pion).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&pion, perms).unwrap();
+        write_test_executable(&pion, &script, true);
 
         let _ = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
         let _ = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
         let probes = std::fs::read_to_string(&count_file).unwrap().lines().count();
         assert_eq!(probes, 1, "unchanged binary stamp must only invoke --version once");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_circuit_breaker_holds_node_until_pion_upgrades_or_engine_reconfigured() {
+        let dir = temp_dir("breaker-persist");
+        let data = dir.join("data");
+        let run = data.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(dir.join("station/main.js"), "").unwrap();
+        std::fs::write(data.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
+
+        let pion = dir.join(PION_STATION_IN_APP);
+        write_fake_pion(&pion, "stillfail-station-pion 0.1.0 roles:whole commands:status");
+        let id = match pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
+            data::PionStatus::Pion(id) => id,
+            other => panic!("expected PionStatus::Pion, got {other:?}"),
+        };
+        assert_eq!(id.version, "0.1.0");
+        assert!(id.stamp.is_some());
+
+        // Write a tripped breaker record matching the current binary.
+        let record = data::EngineCircuitBreakerRecord {
+            tripped_at_ms: 1_795_977_600_000,
+            reason: "stillfail-station-pion crashed 3 times within 300s (last: exited with 70)".into(),
+            crashes: vec![
+                data::BreakerCrash { at_ms: 1_795_977_500_000, how: "exited with 1".into(), pid: 101 },
+                data::BreakerCrash { at_ms: 1_795_977_540_000, how: "exited with 70".into(), pid: 102 },
+                data::BreakerCrash { at_ms: 1_795_977_600_000, how: "exited with 70".into(), pid: 103 },
+            ],
+            fallback_engine: "node".into(),
+            pion_version: id.version.clone(),
+            pion_stamp: id.stamp.clone(),
+        };
+        data::write_engine_circuit_breaker(&run, &record).unwrap();
+
+        // Corrupt config.json returns Unavailable and MUST NOT clear the persisted breaker.
+        std::fs::write(data.join("config.json"), "{broken json").unwrap();
+        assert_eq!(
+            pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()),
+            data::PionStatus::Unavailable
+        );
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        assert_eq!(st.engine_label(), "Node");
+        assert!(data::read_engine_circuit_breaker(&run).is_some(), "corrupt config.json must not clear persisted breaker");
+        std::fs::write(data.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
+
+        // While tripped on same version+stamp, Invocation::Run stays on Node.
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        assert_eq!(st.engine_label(), "Node");
+        assert!(data::read_engine_circuit_breaker(&run).is_some(), "breaker file stays persisted during hysteresis");
+
+        // Upgrading stillfail-station-pion (new version) auto-resets the breaker and selects Pion.
+        write_fake_pion(&pion, "stillfail-station-pion 0.2.0 roles:whole commands:status");
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        assert_eq!(st.engine_label(), "Pion");
+        assert_eq!(data::read_engine_circuit_breaker(&run), None, "upgrade must clear persisted breaker");
+
+        // Re-trip on 0.2.0, then reconfigure config.json back to "node" -> clears persisted breaker.
+        let id2 = match pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
+            data::PionStatus::Pion(id) => id,
+            other => panic!("expected PionStatus::Pion, got {other:?}"),
+        };
+        let mut record2 = record;
+        record2.pion_version = id2.version;
+        record2.pion_stamp = id2.stamp;
+        data::write_engine_circuit_breaker(&run, &record2).unwrap();
+        std::fs::write(data.join("config.json"), r#"{"engine":"node"}"#).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        assert_eq!(st.engine_label(), "Node");
+        assert_eq!(data::read_engine_circuit_breaker(&run), None, "reconfiguring away from pion clears persisted breaker");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

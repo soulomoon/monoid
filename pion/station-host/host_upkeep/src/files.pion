@@ -1,0 +1,222 @@
+import "host_runtime"
+
+extern "C" fn upkeep_stat(path : Ptr, dev : Ptr, mtime : Ptr) -> Int
+extern "C" fn upkeep_file_size(path : Ptr) -> Int64
+extern "C" fn upkeep_real(path : Ptr, length : Ptr) -> Ptr
+extern "C" fn upkeep_disk_space(path : Ptr, free_out : Ptr, total_out : Ptr) -> Int
+extern "C" fn upkeep_is_macos() -> Int
+extern "C" fn upkeep_copy_mode(src : Ptr, dst : Ptr) -> Int
+extern "C" fn upkeep_has_mount_within(path : Ptr) -> Int
+extern "C" fn upkeep_rm_rf_one_fs(trusted_root : Ptr, path : Ptr, wake : Int, timeout_ms : Int) -> Int
+extern "C" fn upkeep_rm_rf_one_fs_checked(trusted_root : Ptr, path : Ptr, require_dev : Int64, wake : Int, timeout_ms : Int) -> Int
+extern "C" fn upkeep_workspace_manifest(path : Ptr, length : Ptr, wake : Int, timeout_ms : Int) -> Ptr
+extern "C" fn upkeep_compare_trees(src : Ptr, dst : Ptr, wake : Int, timeout_ms : Int) -> Int
+
+fn file_size(path : String) -> Int64 { upkeep_file_size(path.as_cstr()) }
+
+pub fn disk_space(path : String) -> Option[(Int64, Int64)] {
+  let f = ptr_alloc(8L)
+  let t = ptr_alloc(8L)
+  let rc = upkeep_disk_space(path.as_cstr(), f, t)
+  let out = if rc == 0 { Some((ptr_read_i64(f, 0L), ptr_read_i64(t, 0L))) } else { None }
+  ptr_free(f)
+  ptr_free(t)
+  out
+}
+
+struct Stat { kind : Int; dev : Int64; mtime : Int64 }
+
+fn stat(path : String) -> Stat {
+  let dev = ptr_alloc(8L)
+  let ms = ptr_alloc(8L)
+  let k = upkeep_stat(path.as_cstr(),dev,ms)
+  let s = Stat::{ kind:k, dev:if k > 0 { ptr_read_i64(dev,0L) } else { -1L }, mtime:if k > 0 { ptr_read_i64(ms,0L) } else { 0L } }
+  ptr_free(dev)
+  ptr_free(ms)
+  s
+}
+
+// A path with `/` between its names, as real() answers and the package joins them: Windows' own `\` too (a
+// workspace Node stored there, a data directory named so).
+fn slashed(path : String) -> String { slashed_on(path, windows()) }
+
+fn slashed_on(path : String, win : Bool) -> String { if win { path.replace("\\", "/") } else { path } }
+
+fn real(path : String) -> Option[String] {
+  let n = ptr_alloc(4L)
+  let p = upkeep_real(path.as_cstr(),n)
+  if ptr_is_null(p) { ptr_free(n); return None }
+  let text = bytes_from_ptr(p,ptr_read_i32(n,0L)).to_string()
+  ptr_free(n)
+  ptr_free(p)
+  Some(text)
+}
+
+struct Clone { name : String; path : String }
+
+fn discover(w : World, data : String) -> Array[Clone] {
+  let repos = data + "/repos"
+  let root = stat(repos)
+  let out : Array[Clone] = []
+  if root.kind != 1 { return out }
+  let queue = [("",0)]
+  let mut index = 0
+  let mut visited = 0
+  while index < queue.length() && visited < 4096 {
+    let (prefix,depth) = queue[index]
+    index += 1
+    let dir = if prefix == "" { repos } else { repos + "/" + prefix }
+    let names = fs_list_dir(w,dir)
+    names.sort()
+    for entry in names {
+      if visited >= 4096 { break }
+      visited += 1
+      if entry.starts_with(".") { continue }
+      let name = if prefix == "" { entry } else { prefix + "/" + entry }
+      let path = repos + "/" + name
+      let s = stat(path)
+      if s.kind != 1 || s.dev != root.dev || real(path) != Some(path) { continue }
+      let gitdir = stat(path + "/.git").kind
+      if gitdir == 1 { out.push(Clone::{name:name,path:path}); continue }
+      if gitdir != 0 || (stat(path + "/HEAD").kind == 2 && stat(path + "/objects").kind == 1) { continue }
+      if depth < 3 { queue.push((name,depth+1)) }
+    }
+  }
+  out
+}
+
+fn safe_absolute(path : String) -> Bool {
+  path.starts_with("/") && !path.contains("\x00") && !path.split("/").contains("..") && !path.split("/").contains(".") && !path.contains("//")
+}
+
+fn within(path : String, root : String) -> Bool { path == root || path.starts_with(root + "/") }
+
+// Resolve the deepest existing ancestor too: a missing .git can still sit
+// below a symlink into a local room. Unreadable ancestors retain the record.
+fn resolved_parent(path : String) -> Option[String] {
+  if !safe_absolute(path) { return None }
+  let parts = path.split("/")
+  let mut current = ""
+  let mut missing = false
+  for part in parts {
+    if part == "" { continue }
+    current = current + "/" + part
+    if !missing {
+      match stat(current).kind {
+        0 => missing = true
+        -1 => return None
+        _ => current = real(current)?
+      }
+    }
+  }
+  Some(current)
+}
+
+fn prune_worktrees_named(w : World,t : host_runtime::CancelToken,root : String,repo : String,repo_name : String) -> Result[Array[String],String] {
+  let dirs = repo + "/.git/worktrees"
+  let removed : Array[String] = []
+  if stat(dirs).kind != 1 || real(dirs) != Some(dirs) { return Ok(removed) }
+  let sessions = root + "/sessions"
+  let real_sessions = resolved_parent(sessions).unwrap_or(sessions)
+  for name in fs_list_dir(w,dirs) {
+    if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+    let admin = dirs + "/" + name
+    if stat(admin).kind != 1 || stat(admin + "/gitdir").kind != 2 { continue }
+    let target = fs_read(w,admin + "/gitdir").unwrap_or("").trim()
+    if !safe_absolute(target) || stat(target).kind != 0 { continue }
+    let resolved = match resolved_parent(target) { Some(s) => s; None => continue }
+    let local = within(target,sessions) || within(resolved,real_sessions)
+    match stat(admin + "/locked").kind {
+      0 => if !local || !within(resolved,real_sessions) { continue }
+      2 => {
+        let prefix = "still.fail archived workspace: "
+        let lock = fs_read(w,admin + "/locked").unwrap_or("").trim()
+        if !lock.starts_with(prefix) || local { continue }
+        let room = lock.slice(prefix.length(),lock.length()).trim()
+        let rr = match resolved_parent(room) { Some(r) => r; None => continue }
+        if within(room,sessions) || within(rr,real_sessions) { continue }
+      }
+      _ => continue
+    }
+    remove_tree_under_root_cancellable(w,t,root,admin,15000)?
+    removed.push(repo_name + "/" + name)
+  }
+  Ok(removed)
+}
+
+fn prune_worktrees(w : World,t : host_runtime::CancelToken,root : String,repo : String) -> Result[Int,String] {
+  Ok(prune_worktrees_named(w,t,root,repo,"")?.length())
+}
+
+pub fn remove_tree_under_root(root : String,path : String) -> Result[Unit,String] {
+  if !safe_absolute(root) || !safe_absolute(path) || path == "/" || path == root || !within(path,root) {
+    return Err("refusing to remove invalid path")
+  }
+  if upkeep_rm_rf_one_fs(root.as_cstr(),path.as_cstr(),-1,60000) == 0 {
+    Ok(())
+  } else {
+    Err("failed to remove " + path)
+  }
+}
+
+fn remove_tree_under_root_cancellable(w : World,t : host_runtime::CancelToken,root : String,path : String,timeout_ms : Int) -> Result[Unit,String] {
+  if !safe_absolute(root) || !safe_absolute(path) || path == "/" || path == root || !within(path,root) {
+    return Err("refusing to remove invalid path")
+  }
+  if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+  let wake = host_runtime::subscribe(t)
+  if wake < 0 { return Err("cannot subscribe to cancellation") }
+  let rc = upkeep_rm_rf_one_fs(root.as_cstr(),path.as_cstr(),wake,timeout_ms)
+  host_runtime::unsubscribe(w,t,wake)
+  if host_runtime::cancelled(t) || rc == -2 { return Err("upkeep cancelled") }
+  if rc == 0 { Ok(()) } else { Err("failed to remove " + path) }
+}
+
+fn workspace_manifest(w : World,t : host_runtime::CancelToken,path : String,timeout_ms : Int) -> Result[String,String] {
+  if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+  let wake = host_runtime::subscribe(t)
+  if wake < 0 { return Err("cannot subscribe to cancellation") }
+  let n = ptr_alloc(4L)
+  let p = upkeep_workspace_manifest(path.as_cstr(),n,wake,timeout_ms)
+  let len = ptr_read_i32(n,0L)
+  ptr_free(n)
+  host_runtime::unsubscribe(w,t,wake)
+  if ptr_is_null(p) {
+    if host_runtime::cancelled(t) || len == -4 { return Err("upkeep cancelled") }
+    if len == -3 { return Err("workspace manifest exceeds 8 MiB limit") }
+    return if len == -1 { Err("workspace contains a mount or special file") } else { Err("failed to inspect workspace") }
+  }
+  let text = bytes_from_ptr(p,len).to_string()
+  ptr_free(p)
+  Ok(text)
+}
+
+fn compare_trees(w : World,t : host_runtime::CancelToken,src : String,dst : String,timeout_ms : Int) -> Result[Unit,String] {
+  if host_runtime::cancelled(t) { return Err("upkeep cancelled") }
+  let wake = host_runtime::subscribe(t)
+  if wake < 0 { return Err("cannot subscribe to cancellation") }
+  let rc = upkeep_compare_trees(src.as_cstr(),dst.as_cstr(),wake,timeout_ms)
+  host_runtime::unsubscribe(w,t,wake)
+  if host_runtime::cancelled(t) || rc == -2 { return Err("upkeep cancelled") }
+  if rc == 0 { Ok(()) } else { Err("workspace archive content mismatch") }
+}
+
+// Device IDs alone do not distinguish a bind mount on the same filesystem.
+// macOS uses getfsstat(MNT_NOWAIT); Linux reads /proc/self/mountinfo.
+pub fn check_mounts(w : World,t : host_runtime::CancelToken,path : String) -> Result[Unit,String] {
+  let native = upkeep_has_mount_within(path.as_cstr())
+  if native == 1 { return Err("workspace contains a mount point") }
+  if native == -1 { return Err("invalid mount table") }
+  if native == 0 {
+    return if host_runtime::cancelled(t) { Err("upkeep cancelled") } else { Ok(()) }
+  }
+  let mountinfo = fs_read(w,"/proc/self/mountinfo")?
+  for line in mountinfo.split("\n") {
+    if line == "" { continue }
+    let f = line.split(" ")
+    if f.length() < 6 { return Err("invalid mount table") }
+    let mount = f[4].replace("\\040"," ").replace("\\011","\t").replace("\\012","\n").replace("\\134","\\")
+    if within(mount,path) { return Err("workspace contains a mount point") }
+  }
+  if host_runtime::cancelled(t) { Err("upkeep cancelled") } else { Ok(()) }
+}

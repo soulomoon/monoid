@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { after, mock, test } from "node:test";
 import { type GrantBody, type Kind, latest, signedBytes } from "../../client/core-ts/src/rig-form.ts";
 import { PhoneDisplays } from "../src/adb/displays.ts";
-import { adbPath } from "../src/adb/link.ts";
+import { adbPath, adbPathAsync } from "../src/adb/link.ts";
 import { GrantServers, type Server } from "../src/adb/servers.ts";
 import { type Entry, entryHash, signedBytes as entryBytes } from "../../shared/lock.ts";
 import { DeviceTools } from "../src/device/tools.ts";
@@ -73,6 +73,7 @@ test("the machine's adb, asked for as each phone is offered: looked for on the t
   assert.deepEqual(await syncCalls(async () => {
     // (each looked for again off the thread, for the next ask)
     for (let i = 0; i < 3; i++) adbPath();
+    await adbPathAsync();
   }), []);
 });
 

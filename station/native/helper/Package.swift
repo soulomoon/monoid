@@ -24,6 +24,13 @@ let package = Package(
       ]
     ),
     // `swift test` here: what of SystemAudio needs no capture (its packets, their times, silence, the encoder).
-    .testTarget(name: "StillfailHelperTests", dependencies: ["StillfailHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(
+      name: "StillfailHelperTests",
+      dependencies: [
+        "StillfailHelper",
+        .product(name: "PermissionFlow", package: "PermissionFlow"),
+      ],
+      swiftSettings: [.swiftLanguageMode(.v5)]
+    ),
   ]
 )

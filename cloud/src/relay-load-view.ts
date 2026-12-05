@@ -88,6 +88,12 @@ export type RelayMinute = {
   /** Packets dropped: the destination gone, its queue full, or one that waited there over 200 ms (zzj3720/iroh#1). */
   dropped: number;
   load1?: number;
+  /** Its relay token checks this minute (Load `tokens`), where both samples say them: how many connections came with a
+   * valid token, with none, with a bad one, and were refused for it. */
+  token_valid?: number;
+  token_missing?: number;
+  token_invalid?: number;
+  token_denied?: number;
 };
 
 export function relayMinute(before: Sample | null, after: Sample): RelayMinute | null {
@@ -106,6 +112,14 @@ export function relayMinute(before: Sample | null, after: Sample): RelayMinute |
     packets: by("packets"),
     dropped: by("dropped"),
     ...(b.load.load1 !== undefined ? { load1: b.load.load1 } : {}),
+    ...(a.load.tokens && b.load.tokens
+      ? {
+          token_valid: grew(a.load.tokens.valid, b.load.tokens.valid),
+          token_missing: grew(a.load.tokens.missing, b.load.tokens.missing),
+          token_invalid: grew(a.load.tokens.invalid, b.load.tokens.invalid),
+          token_denied: grew(a.load.tokens.denied, b.load.tokens.denied),
+        }
+      : {}),
   };
 }
 
@@ -118,7 +132,7 @@ export function relayLoadView(url: string, received: Sample[], now: number): Rel
   if (recent.length >= 2 && recent.at(-1)!.at > recent[0]!.at) {
     const secs = recent.at(-1)!.at - recent[0]!.at;
     // Step by step: a restart between two of them counts from zero there.
-    const sum = (key: keyof Load) => recent.slice(1).reduce((n, b, i) => n + grew(recent[i]!.load[key], b.load[key]), 0);
+    const sum = (key: Exclude<keyof Load, "tokens">) => recent.slice(1).reduce((n, b, i) => n + grew(recent[i]!.load[key], b.load[key]), 0);
     const machine = (key: "rx" | "tx") => (recent.every((s) => s.load[key] !== undefined) ? Math.round(sum(key) / secs) : null);
     const packets = sum("packets"), dropped = sum("dropped");
     current = {

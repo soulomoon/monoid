@@ -1,0 +1,166 @@
+import "host_runtime"
+import "proc"
+import "station_devices"
+import "station_sys"
+
+struct AndroidAdb {
+  binary : String
+  socket : String
+  port : Int
+  keys : String
+}
+
+fn android_error(code : String, message : String) -> station_devices::AndroidTvError {
+  station_devices::AndroidTvError::{code,message}
+}
+
+fn AndroidAdb::options(self : AndroidAdb) -> proc::SpawnOptions {
+  let env : Map[String,String] = Map::new()
+  env.set("ADB_SERVER_SOCKET",if self.port > 0 { "tcp:127.0.0.1:"+self.port.to_string() } else { "localfilesystem:"+self.socket })
+  env.set("ADB_VENDOR_KEYS",self.keys)
+  env.set("ANDROID_USER_HOME",self.keys)
+  env.set("ANDROID_SDK_HOME",self.keys)
+  env.set("HOME",self.keys)
+  env.set("ADB_MDNS_AUTO_CONNECT","0")
+  proc::SpawnOptions::{ ..proc::spawn_options(), env_set:env, env_unset:["ANDROID_ADB_SERVER_ADDRESS","ANDROID_ADB_SERVER_PORT","ADB_SERVER_PORT"] }
+}
+
+fn AndroidAdb::socket_connect(self : AndroidAdb, w : World) -> Int {
+  if self.port > 0 { tcp_connect(w,"127.0.0.1",self.port) } else { unix_connect_path(self.socket) }
+}
+
+fn AndroidAdb::command(self : AndroidAdb, args : Array[String]) -> Array[String] {
+  let argv = [self.binary]
+  if self.port > 0 { argv.push("-P"); argv.push(self.port.to_string()) }
+  for arg in args { argv.push(arg) }
+  argv
+}
+
+// The ADB server owns a private socket and reads its default key from the
+// station's device key directory instead of the machine user's home.
+fn[T] with_android_adb(w : World, stop : host_runtime::CancelToken, data : String, use : (AndroidAdb) -> Result[T,station_devices::AndroidTvError]) -> Result[T,station_devices::AndroidTvError] {
+  let binary = match find_adb_bin(w) {
+    Some(path) => path
+    None => return Err(android_error("adb_missing","adb is not installed on this station"))
+  }
+  let failed = android_error("adb_failed","failed to start isolated Android TV adb server")
+  if station_sys::ensure_dir_mode_under_nofollow(data,"devices/adb-keys").is_err() { return Err(failed) }
+  if station_sys::ensure_dir_mode_under_nofollow(data,"devices/adb-keys/.android").is_err() { return Err(failed) }
+  let lock = lock_android_adb_keys(w,stop,data+"/devices/adb-keys/host.lock")?
+  let windows = adb_windows(station_sys::os_name())
+  let dir = if windows { "" } else {
+    match make_private_adb_dir("tv") { Some(d) => d; None => { let _ = lock.unlock(); return Err(failed) } }
+  }
+  let port = if windows {
+    let listener = tcp_listen(w,"127.0.0.1",0)
+    if listener < 0 { let _ = lock.unlock(); return Err(failed) }
+    let port = tcp_local_port(w,listener)
+    tcp_close(w,listener)
+    if port <= 0 { let _ = lock.unlock(); return Err(failed) }
+    port
+  } else { 0 }
+  let adb = AndroidAdb::{binary,socket:if windows { "" } else { dir+"/s" },port,keys:data+"/devices/adb-keys"}
+  let mut out : Result[T,station_devices::AndroidTvError] = Err(failed)
+  let mut locked = true
+  let run = host_runtime::with_child(w,adb.command(["server","nodaemon"]),adb.options(),fn(child : proc::Child) -> Result[Unit,String] {
+    proc::child_close_stdin(w,child)
+    let until = clock_monotonic_us()+5000000L
+    while !host_runtime::cancelled(stop) && clock_monotonic_us() < until {
+      match proc::child_try_wait(w,child)? { Some(_) => break; None => () }
+      let fd = adb.socket_connect(w)
+      if fd >= 0 {
+        tcp_close(w,fd)
+        let _ = lock.unlock()
+        locked = false
+        out = use(adb)
+        return Ok(())
+      }
+      // timer: bounded readiness check of the external ADB process.
+      let _ = sleep_ms(w,25)
+    }
+    Ok(())
+  })
+  if locked { let _ = lock.unlock() }
+  if dir != "" { cleanup_private_adb_dir(dir,adb.socket) }
+  match run { Ok(_) => out; Err(e) => Err(android_error("adb_failed",e)) }
+}
+
+fn lock_android_adb_keys(w : World, stop : host_runtime::CancelToken, path : String) -> Result[station_sys::FlockHandle,station_devices::AndroidTvError] {
+  let end = clock_monotonic_us()+6000000L
+  while !host_runtime::cancelled(stop) && clock_monotonic_us() < end {
+    match station_sys::flock_try_nofollow(path,true) {
+      Acquired(lock) => return Ok(lock)
+      Busy => {
+        // timer: serialize external ADB daemons that may initialize the same key.
+        let _ = sleep_ms(w,25)
+      }
+      _ => return Err(android_error("adb_failed","cannot lock the Android TV key directory"))
+    }
+  }
+  Err(android_error("adb_failed","the Android TV key directory is busy"))
+}
+
+struct AndroidAdbOutput { code : Int; stdout : Bytes; stderr : String }
+
+fn AndroidAdbOutput::details(self : AndroidAdbOutput) -> String {
+  let msg = self.stderr.trim()
+  if msg != "" { return msg }
+  let output = self.stdout.to_string().trim()
+  if output != "" { output } else { "exit "+self.code.to_string() }
+}
+
+fn AndroidAdb::exec(self : AndroidAdb, w : World, stop : host_runtime::CancelToken, args : Array[String], max : Int, timeout : Int, stdin : String = "") -> Result[AndroidAdbOutput,station_devices::AndroidTvError] {
+  let mut output : Option[AndroidAdbOutput] = None
+  let argv = self.command(args)
+  let run = host_runtime::with_child(w,argv,self.options(),fn(child : proc::Child) -> Result[Unit,String] {
+    if stdin != "" { let _ = proc::child_write_stdin_str(w,child,stdin)? }
+    proc::child_close_stdin(w,child)
+    let stdout = StringBuilder()
+    let stderr = StringBuilder()
+    let mut bytes = 0
+    let mut errors = 0
+    let mut in_eof = false
+    let mut err_eof = false
+    let until = clock_monotonic_us()+timeout.to_int64()*1000L
+    while !host_runtime::cancelled(stop) && clock_monotonic_us() < until {
+      if !err_eof {
+        match proc::child_read_stderr_timeout(w,child,8192,if in_eof { 25 } else { 0 })? {
+          Data(data) => {
+            if errors+data.length() <= 65536 { stderr.write_string(data.to_string()); errors += data.length() }
+          }
+          Eof => err_eof = true
+          Timeout => ()
+        }
+      }
+      if !in_eof {
+        match proc::child_read_stdout_timeout(w,child,32768,25)? {
+          Data(data) => {
+            if bytes+data.length() > max { return Err("ADB output exceeded the size limit") }
+            stdout.write_string(data.to_string())
+            bytes += data.length()
+          }
+          Eof => in_eof = true
+          Timeout => ()
+        }
+      }
+      if in_eof && err_eof {
+        match proc::child_try_wait(w,child)? {
+          Some(exit) => {
+            output = Some(AndroidAdbOutput::{code:match exit { proc::ExitStatus::Exited(code) => code; _ => -1 },stdout:stdout.to_string().to_bytes(),stderr:stderr.to_string()})
+            return Ok(())
+          }
+          None => {
+            // timer: both pipes closed before the external ADB client exited.
+            let _ = sleep_ms(w,10)
+          }
+        }
+      }
+    }
+    Err(if host_runtime::cancelled(stop) { "station stopping" } else { "ADB command timed out" })
+  })
+  match (run,output) {
+    (Ok(_),Some(result)) => Ok(result)
+    (Err(e),_) => Err(android_error(if e == "ADB output exceeded the size limit" { "payload_too_large" } else { "adb_failed" },e))
+    _ => Err(android_error("adb_failed","ADB did not return an exit status"))
+  }
+}

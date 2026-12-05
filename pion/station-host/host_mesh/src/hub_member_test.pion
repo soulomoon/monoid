@@ -1,0 +1,222 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "station_mesh"
+import "station_sys"
+
+fn hub_test_plane() -> Plane {
+  let p = stream_test_plane("/hub-unit", "", false)
+  p.hub.handle = Some(1)
+  // Keep socket sends in the outbox, where the tests can read their wire bytes.
+  p.hub.sending = 1L
+  p
+}
+
+fn hub_test_member(p : Plane, id : Int64, expires : Int64, method : String, priority : Int = 0) -> HubMember {
+  let viewer = Viewer::{ sub: "lin", email: "lin@example.com", role: "owner", device: "device-lin", workspace: "w1", home: true, name: "Lin", lock_base: None, lock_proof: None }
+  let meta = station_mesh::HubOpenMeta::{ method, path: "/ways", headers: [], credential: None, sse: priority != 0 }
+  let st = HubMember::{
+    id, token: -id, viewer, expires, issued: 1L, sid: "test", priority, meta, credit: station_mesh::HubCredit::new(),
+    chunks: [], size: 0, unpack_call: 0L, fin_seen: false, arrived: false, inbound_size: 0, inbound: [],
+    res: false, ending: false, sent_fin: false, want: false, parts: [], part_at: 0, pending_bytes: 0,
+  }
+  p.hub.streams.set(id, st)
+  p.hub.members.set(st.token, id)
+  st
+}
+
+fn hub_test_last(p : Plane) -> station_mesh::HubFrame {
+  match p.hub.outbox[p.hub.outbox.length() - 1] {
+    HubBinary(bytes) => match station_mesh::hub_frame_decode(bytes) { Ok(f) => f; Err(why) => panic(why) }
+    _ => panic("expected binary outbox frame")
+  }
+}
+
+test "Hub token response must name the active Hub" {
+  let p = hub_test_plane()
+  p.hub.handle = None
+  p.hub.cloud_managed = true
+  p.hub.settings = Some(station_mesh::HubSettings::{ url: "wss://hub-a.example/v1/hub/ws", mode: "resident", token: None, fallback: true })
+  let cases = [("https://hub-b.example", false), ("https://hub-a.example", true)]
+  for entry in cases {
+    let (url, accepted) = entry
+    p.hub.obtaining = -100L
+    let answer = "{\"hub_url\":\"" + url + "\",\"token\":\"test-token\",\"expires_at\":3600}"
+    let done = host_shim::ShellDone::{ id: -100L, error: "", json: "{\"status\":200}", bytes: Some(answer.to_bytes()) }
+    if !p.hub_completed(done, 0L, 1L) { panic("expected Hub token response to be handled") }
+    if p.hub.token.is_some() != accepted { panic("Hub token accepted for the wrong URL") }
+  }
+}
+
+test "Hub mailbox sends the workspace and its own message ID" {
+  let p = hub_test_plane()
+  let request = base_codec::json_obj([("method", base_codec::json_str("ways.put"))])
+  p.hub_peer_tell(HubAsk::{
+    ws: "w1", peer: "peer-test", request, listed: None,
+    answer: Reply::{ queue: ReplyQueue::new(2), token: 0L, wake: 0L },
+    fallback: true, telling: false, deadline: 0L,
+  }, 0L)
+  let frame = match p.hub.outbox[0] { HubText(t) => decoded(t); _ => panic("expected mailbox frame") }
+  debug_assert(hub_text(frame, "workspace") == "w1", "the workspace is the admitted workspace")
+  debug_assert(hub_text(frame, "msgId").length() == 32, "the mailbox ID is an independent generated ID")
+}
+
+test "Hub and direct door replay the same keyed write" {
+  let p = hub_test_plane()
+  let headers = "{\"idempotency-key\":\"hub-first\"}"
+  let st = hub_test_member(p, 1L, 200L, "POST")
+  p.hub_door_request(st, "/ways", headers, "{}", 0L, 100L)
+  let first = hub_test_last(p)
+  let original = match first.payload { Res(meta, b) if meta.status == 400 => b.to_string(); _ => panic("expected handled ways error") }
+  let retry = hub_test_member(p, 2L, 200L, "POST")
+  p.hub_door_request(retry, "/ways", headers, "invalid", 0L, 100L)
+  debug_assert(match hub_test_last(p).payload { Res(meta, b) => meta.status == 400 && b.to_string() == original; _ => false }, "the Hub retry returns the first answer")
+  let (_, kept, waits) = p.members.take_door_write(st.viewer, "POST", headers, "/ways", 20L)
+  debug_assert(!waits && match kept { Some(k) => k.status == 400 && k.body == original; None => false }, "the direct door finds the Hub answer")
+  let other_key = "{\"idempotency-key\":\"direct-first\"}"
+  let (slot, _, _) = p.members.take_door_write(st.viewer, "POST", other_key, "/ways", 21L)
+  p.once_settled(slot, 400, "application/json", "{\"error\":\"direct answer\"}")
+  let again = hub_test_member(p, 3L, 200L, "POST")
+  p.hub_door_request(again, "/ways", other_key, "{}", 0L, 100L)
+  debug_assert(match hub_test_last(p).payload { Res(meta, b) => meta.status == 400 && b.to_string() == "{\"error\":\"direct answer\"}"; _ => false }, "the Hub replays the direct answer")
+}
+
+test "an idle Pion Hub event stream expires without a cloud change" {
+  let p = hub_test_plane()
+  let st = hub_test_member(p, 1L, 200L, "GET", priority=station_mesh::HUB_SSE)
+  p.hub_result(st, 200, "text/event-stream", "", false, true)
+  p.hub_tick(0L, 199L)
+  debug_assert(p.hub.streams.contains(1L), "the active response still has its credential")
+  p.hub_tick(1000L, 200L)
+  let frame = hub_test_last(p)
+  debug_assert(frame.flags == station_mesh::HUB_SSE && match frame.payload { Reset(code, _) => code == station_mesh::HUB_AUTH_REVOKED; _ => false }, "the deadline sends an auth reset")
+  debug_assert(!p.hub.streams.contains(1L) && !p.hub.members.contains(st.token), "the deadline removes the stream")
+}
+
+test "Hub requests share the direct door budget and release it on cancel" {
+  let p = hub_test_plane()
+  let direct = MEMBERS_BUFFERED - 8
+  p.members.buffered = direct
+  let a = hub_test_member(p, 1L, 200L, "POST")
+  let b = hub_test_member(p, 2L, 200L, "POST")
+  p.hub_hear_body(a, 0, "aaaa".to_bytes(), 0L, 100L)
+  b.unpack_call = -100L
+  p.hub_hear_body(b, 0, "bbbb".to_bytes(), 0L, 100L)
+  debug_assert(p.members.buffered == MEMBERS_BUFFERED && a.size == 4 && b.inbound_size == 4, "both expanded and queued bytes occupy the same budget")
+  let c = hub_test_member(p, 3L, 200L, "POST")
+  p.hub_hear_body(c, 0, "c".to_bytes(), 0L, 100L)
+  debug_assert(match hub_test_last(p).payload { Reset(code, _) => code == station_mesh::HUB_OVERFLOW; _ => false }, "the combined request budget is enforced")
+  p.hub_close_members()
+  debug_assert(p.members.buffered == direct, "cancelling returns both reservations without touching the direct door")
+}
+
+test "Hub checks queued body data against credit issued before its arrival" {
+  let p = hub_test_plane()
+  let st = hub_test_member(p, 1L, 200L, "POST")
+  st.unpack_call = -100L
+  st.credit.receive = 4L
+  p.hub_hear_body(st, 0, "first".to_bytes(), 0L, 100L)
+  st.credit.receive = station_mesh::HUB_WINDOW
+  st.unpack_call = 0L
+  p.hub_decode_body(st, 0L, 100L)
+  debug_assert(match hub_test_last(p).payload { Reset(code, _) => code == station_mesh::HUB_PROTOCOL_ERROR; _ => false }, "a later grant cannot authorize buffered data")
+  debug_assert(p.members.buffered == 0, "the refused stream returns all credit on its body budget")
+}
+
+test "a Hub refusal before registering the member sends its HTTP status" {
+  let p = hub_test_plane()
+  p.hub_res(1L, 0, 403, "application/json", "{\"error\":\"floor\"}".to_bytes(), true, early=true)
+  let frame = hub_test_last(p)
+  debug_assert(frame.flags == station_mesh::HUB_FIN && match frame.payload { Res(meta, _) => meta.status == 403; _ => false }, "a pre-registration denial reaches its caller")
+}
+
+test "Hub cancellation holds the decoder's memory until the shell answers" {
+  let p = hub_test_plane()
+  let st = hub_test_member(p, 1L, 200L, "POST")
+  let call = -200L
+  st.unpack_call = call
+  st.inbound_size = 12
+  st.size = 16
+  p.hub.unpacking.set(call, HubUnpack::{ stream: st.id, wire: 8, budget: 24, fin: false, budget_limited: false })
+  p.members.buffered = 52
+  p.hub_close_members()
+  debug_assert(p.hub.unpacking.contains(call) && p.members.buffered == 32, "the wire bytes and output room remain reserved")
+  let again = hub_test_member(p, 1L, 200L, "POST")
+  let done = host_shim::ShellDone::{ id: call, error: "", json: "", bytes: Some("decoded".to_bytes()) }
+  debug_assert(p.hub_codec_done(done, 0L, 100L), "late unpack result is consumed")
+  debug_assert(p.members.buffered == 0 && !p.hub.unpacking.contains(call), "completion returns exactly the remaining reservation")
+  debug_assert(again.size == 0 && again.inbound_size == 0, "a reused stream ID never receives the old result")
+}
+
+test "Hub ws.open carries STILLFAIL_MESH_DSCP and refuses invalid DSCP values" {
+  let plain = base_codec::json_stringify(base_codec::json_obj(hub_ws_open_args("wss://hub.example/v1/hub/ws", None)))
+  debug_assert(!plain.contains("\"dscp\""), plain)
+  let marked = base_codec::json_stringify(base_codec::json_obj(hub_ws_open_args("wss://hub.example/v1/hub/ws", Some(43))))
+  debug_assert(marked.contains("\"dscp\":43"), marked)
+  let ok = HubRuntime::new("/hub-unit", "", "", stream_test_plane("/hub-unit", "", false).hub.fs, 0L, dscp_env=Some("43"))
+  debug_assert(ok.dscp == Some(43) && ok.dscp_refused == "", "valid DSCP stored on HubRuntime")
+  let bad = HubRuntime::new("/hub-unit", "", "", stream_test_plane("/hub-unit", "", false).hub.fs, 0L, dscp_env=Some("99"))
+  debug_assert(bad.dscp.is_none() && bad.dscp_refused.contains("1 to 63"), bad.dscp_refused)
+  let p = stream_test_plane("/hub-unit", "", false, dscp_env=Some("99"))
+  p.hub.settings = Some(station_mesh::HubSettings::{ url: "wss://hub.example/v1/hub/ws", mode: "resident", token: None, fallback: true })
+  p.hub.workspaces = ["w1"]
+  p.hub.key = Some(HubIdentity::{ seed: "00", public_key: "pk", fingerprint: "fp" })
+  p.hub_tick(100L, 1L)
+  debug_assert(p.hub.opening == 0L, "invalid DSCP must refuse to open an unmarked Hub socket")
+}
+
+test "a connector mailbox delivery retries twice then advances the cursor without closing the Hub" {
+  let p = hub_test_plane()
+  p.hub.announced = ["w1"]
+  p.hub.machine.welcomed = true
+  p.hub.machine.connectors = true
+  let queue = PeerQueue::new()
+  p.serve(["connect.event"], base_codec::json_null(), queue, 0L, [], "", None)
+  let frame = decoded("{\"workspace\":\"w1\",\"from\":\"hub\",\"seq\":1,\"msgId\":\"event\",\"request\":{\"type\":\"connect.event\"}}")
+  p.hub_peer_in(frame, true, 1L, 1L)
+  let first = match queue.try_take() { Some(q) => q; _ => panic("no delivery") }
+  p.hub_connector_retry(first.token, "busy", 1L, 1L)
+  p.hub_peer_tick(100L, 1L)
+  debug_assert(queue.try_take().is_none(), "waits for the backoff")
+  p.hub_peer_tick(101L, 1L)
+  let second = match queue.try_take() { Some(q) => q; _ => panic("no second delivery") }
+  p.hub_connector_retry(second.token, "busy", 101L, 1L)
+  debug_assert(p.hub.machine.inbox.take(2L, "later") is Handle, "the next inbox message starts")
+  debug_assert(p.hub.machine.inbox.handled(2L, "later").is_none(), "the cursor waits for the outstanding event")
+  p.hub_peer_tick(351L, 1L)
+  let third = match queue.try_take() { Some(q) => q; _ => panic("no third delivery") }
+  p.hub_connector_retry(third.token, "busy", 351L, 1L)
+  debug_assert(p.hub.machine.inbox.acked == 2L && p.hub.handle == Some(1), "the cursor advances on the same socket")
+  p.hub_peer_tick(601L, 1L)
+  debug_assert(queue.try_take().is_none(), "the delivery is finished")
+}
+
+test "a connector upload owns its file until the Plane handles cancellation" {
+  let path = spool_scratch("connector-cancel") + "/upload"
+  debug_assert(station_sys::write_file_atomic(path, Bytes::new(station_mesh::HUB_WINDOW.to_int() + 1)), "made upload")
+  let p = hub_test_plane()
+  p.hub.announced = ["w1"]
+  p.hub.machine.welcomed = true
+  p.hub.machine.connectors = true
+  p.hub.machine.streams = true
+  let stop = host_runtime::CancelToken::new()
+  let queue = ReplyQueue::new(1)
+  let reply = Reply::{ queue, token: 0L, wake: 0L }
+  let file = match station_sys::file_open_ro(path) { Ok(f) => f; Err(_) => panic("no upload file") }
+  let id = p.hub.connector_next
+  p.hub_connector_open("w1", "support", base_codec::json_obj([]), Some(file), stop, reply, 0L, 1L)
+  debug_assert(p.hub.connector_streams[id].sent.to_int64() == station_mesh::HUB_WINDOW, "waiting for more credit")
+  host_runtime::cancel(stop)
+  debug_assert(wait_peer_reply(stop, queue, 300000L).is_err(), "the caller stopped waiting")
+  debug_assert(file.pread(0L, 1L).is_ok(), "the Plane still owns the file")
+  p.hub_connector_frame(station_mesh::HubFrame::{ id, flags: 0, payload: station_mesh::HubPayload::Win(1L) }, 1L, 1L)
+  debug_assert(file.pread(0L, 1L).is_err() && !p.hub.connector_streams.contains(id), "the Plane closed the upload before reading on renewed credit")
+
+  let unused = match station_sys::file_open_ro(path) { Ok(f) => f; Err(_) => panic("no upload file") }
+  debug_assert(p.inbox.connector_stream(stop, "w1", "support", "upload", base_codec::json_null(), Some(unused)).is_err(), "cancelled before sending")
+  debug_assert(unused.pread(0L, 1L).is_err(), "the unopened stream closed its file")
+  let queued = match station_sys::file_open_ro(path) { Ok(f) => f; Err(_) => panic("no upload file") }
+  refuse_left(PlaneMessage::ConnectorStream("w1", "support", "{}", Some(queued), stop, reply))
+  debug_assert(queued.pread(0L, 1L).is_err(), "shutdown closed a queued file")
+  let _ = station_sys::unlink(path)
+}

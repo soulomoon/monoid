@@ -1,0 +1,230 @@
+import "base_codec"
+import "cookie"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+pub struct SigninLoginRule {
+  pub uri : String
+  pub mode : Int
+}
+
+pub fn signin_login_rule(uri : String, mode : Int) -> Option[SigninLoginRule] {
+  let clean = uri.trim()
+  if clean == "" || clean.length() > 2048 || (mode != 0 && mode != 1) { return None }
+  match valid_http_url(if clean.contains("://") { clean } else { "http://"+clean }) {
+    Some(_) => Some(SigninLoginRule::{uri:clean,mode})
+    None => None
+  }
+}
+
+fn signin_login_matches(rule : SigninLoginRule, address : String) -> Bool {
+  let raw = rule.uri
+  let expected = match valid_http_url(if raw.contains("://") { raw } else { "http://"+raw }) { Some(u) => u; None => return false }
+  let actual = match valid_http_url(address) { Some(u) => u; None => return false }
+  let host = signin_hostname(actual.hostname())
+  let source = signin_hostname(expected.hostname())
+  if rule.mode == 1 { return host == source && actual.port() == expected.port() }
+  let want = cookie::registrable_domain(source).unwrap_or(source)
+  let got = cookie::registrable_domain(host).unwrap_or(host)
+  want == got && !(got == "google.com" && host == "script.google.com")
+}
+
+pub struct SigninValues {
+  pub username : String
+  pub password : String
+  pub code : String
+}
+
+pub struct SigninTyped {
+  pub state : String
+  pub why : String
+  pub used : ImmArray[String]
+}
+
+struct SigninForm {
+  inspect : () -> Result[base_codec::Json,String]
+  type_fields : (String,Array[(String,String)]) -> Result[Array[String],String]
+  submit : (String,Bool) -> Result[Bool,String]
+}
+
+fn signin_form_result(state : String, why : String, used : Array[String]) -> SigninTyped {
+  SigninTyped::{state,why,used:used.to_imm()}
+}
+
+fn signin_drive(w : World, stop : host_runtime::CancelToken, form : SigninForm, site : String, pinned : String, values : SigninValues, used_before : ImmArray[String], rule : Option[SigninLoginRule]) -> Result[SigninTyped,String] {
+  let used = used_before.to_array()
+  for step in 0..<5 {
+    if host_runtime::cancelled(stop) { return Err("the sign-in stopped") }
+    let view = (form.inspect)()?
+    let address = tab_string(view,"url")
+    let origin = signin_origin(address)
+    let allowed = match rule {
+      Some(rule) => origin == pinned && signin_login_matches(rule,address)
+      None => signin_on_site(address,site)
+    }
+    if origin == "" || !allowed { return Ok(if step == 0 { signin_form_result("person","elsewhere",used) } else { signin_form_result("left","",used) }) }
+    if station_common::json_bool_field(view,"blocked") == Some(true) { return Ok(signin_form_result("person","blocked",used)) }
+    let next : Array[(String,String)] = []
+    let mut has_field = false
+    let mut asks_code = false
+    for item in [("username",values.username),("password",values.password),("code",values.code)] {
+      if station_common::json_bool_field(view,item.0) != Some(true) { continue }
+      has_field = true
+      if used.contains(item.0) { continue }
+      if item.0 == "code" { asks_code = true }
+      if item.1 != "" { next.push(item) }
+    }
+    if !has_field { return Ok(signin_form_result("left","",used)) }
+    let typed = (form.type_fields)(origin,next)?
+    if typed.length() == 0 { return Ok(if asks_code { signin_form_result("code","",used) } else { signin_form_result("person","refused",used) }) }
+    for kind in typed { used.push(kind) }
+    let before = base_codec::json_stringify(view)
+    let moved = fn() -> Bool {
+      let until = clock_monotonic_us()+8000000L
+      while clock_monotonic_us() < until && !host_runtime::cancelled(stop) {
+        // timer: an external page can change its form after submitting a value.
+        let _ = sleep_ms(w,300)
+        let current = (form.inspect)()
+        match current { Ok(current) if base_codec::json_stringify(current) == before => (); _ => return true }
+      }
+      false
+    }
+    let first = (form.submit)(origin,false)?
+    if first && moved() { continue }
+    if !(form.submit)(origin,true)? || !moved() { return Ok(signin_form_result("person","stuck",used)) }
+  }
+  Ok(signin_form_result("person","stuck",used))
+}
+
+fn signin_inspect_script() -> String {
+  "(() => { const f = "+SIGNIN_FORM_FINDER+"; return {url: location.href, username: !!f.username, password: !!f.password, code: !!f.code, blocked: f.blocked}; })()"
+}
+
+fn chrome_signin_fill(w : World, tab : SigninTab, site : String, origin : String, values : SigninValues, used : ImmArray[String], rule : Option[SigninLoginRule]) -> Result[SigninTyped,String] {
+  let run = fn(script : String) -> Result[base_codec::Json,String] {
+    chrome_signin_evaluate(w,tab,fn(eval : (String) -> Result[base_codec::Json,String]) -> Result[base_codec::Json,String] { eval(script) })
+  }
+  let form = SigninForm::{
+    inspect:fn() -> Result[base_codec::Json,String] { run(signin_inspect_script()) },
+    type_fields:fn(expected : String, fields : Array[(String,String)]) -> Result[Array[String],String] {
+      let typed : Array[String] = []
+      for field in fields {
+        let kind = base_codec::json_stringify(base_codec::json_str(field.0))
+        let value = base_codec::json_stringify(base_codec::json_str(field.1))
+        let match_origin = base_codec::json_stringify(base_codec::json_str(expected))
+        let script = SIGNIN_ATOMIC_TYPE.replace("/*finder*/",SIGNIN_FORM_FINDER)+"("+kind+","+value+","+match_origin+",true)"
+        if run(script)? is Str("done") { typed.push(field.0) }
+      }
+      Ok(typed)
+    },
+    submit:fn(expected : String, alternate : Bool) -> Result[Bool,String] {
+      let encoded = base_codec::json_stringify(base_codec::json_str(expected))
+      let script = "(() => { if (location.origin !== "+encoded+") return false; const el = document.activeElement; " +
+      "const f = el?.form; if (f && !"+(if alternate { "true" } else { "false" })+") { f.requestSubmit(); return true; }"+
+      "const b = (f || document).querySelector('button[type=submit], input[type=submit], button:not([type])');"+
+      "if (!b || b.disabled) return false; b.click(); return true; })()"
+      Ok(run(script)? is Bool(true))
+    },
+  }
+  signin_drive(w,tab.stop,form,site,origin,values,used,rule)
+}
+
+fn farview_signin_fill(w : World, tab : SigninTab, site : String, values : SigninValues, used : ImmArray[String]) -> Result[SigninTyped,String] {
+  let eval = fn(script : String) -> Result[base_codec::Json,String] { farview_agent_json(w,tab.agent,tab.stop,FarviewAgentCommand::Eval(script)) }
+  let mut last = ""
+  let form = SigninForm::{
+    inspect:fn() -> Result[base_codec::Json,String] { eval(signin_inspect_script()) },
+    type_fields:fn(expected : String, fields : Array[(String,String)]) -> Result[Array[String],String] {
+      let typed : Array[String] = []
+      for field in fields {
+        let attr = "data-stillfail-signin-"+station_sys::random_hex(8)?
+        let name = base_codec::json_stringify(base_codec::json_str(field.0))
+        let mark = base_codec::json_stringify(base_codec::json_str(attr))
+        let match_origin = base_codec::json_stringify(base_codec::json_str(expected))
+        let script = "(() => { if (location.origin !== "+match_origin+") return false; const el = "+SIGNIN_FORM_FINDER+"["+name+"]; if (!el) return false; el.setAttribute("+mark+",''); return true; })()"
+        if !(eval(script)? is Bool(true)) { continue }
+        let now = eval("location.origin")?
+        if !(now is Str(actual) && actual == expected) { continue }
+        let selector = "["+attr+"]"
+        if farview_agent(w,tab.agent,tab.stop,FarviewAgentCommand::Act("type",selector,field.1))? is FarviewAgentReply::Seen(_,_,_) {
+          last = selector
+          typed.push(field.0)
+        }
+      }
+      Ok(typed)
+    },
+    submit:fn(expected : String, alternate : Bool) -> Result[Bool,String] {
+      if last == "" { return Ok(false) }
+      let current = eval("location.origin")?
+      if !(current is Str(actual) && actual == expected) { return Ok(false) }
+      if !alternate { return Ok(farview_agent(w,tab.agent,tab.stop,FarviewAgentCommand::Act("key",last,"Enter"))? is FarviewAgentReply::Seen(_,_,_)) }
+      let attr = "data-stillfail-signin-btn-"+station_sys::random_hex(8)?
+      let json = fn(s : String) -> String { base_codec::json_stringify(base_codec::json_str(s)) }
+      let mark = SIGNIN_MARK_BUTTON+"("+json(last)+","+json(attr)+","+json(expected)+")"
+      if !(eval(mark)? is Bool(true)) { return Ok(false) }
+      if !(eval("location.origin")? is Str(actual) && actual == expected) { return Ok(false) }
+      Ok(farview_agent(w,tab.agent,tab.stop,FarviewAgentCommand::Act("click","["+attr+"]",""))? is FarviewAgentReply::Seen(_,_,_))
+    },
+  }
+  signin_drive(w,tab.stop,form,site,"",values,used,None)
+}
+
+pub fn ConnectsHandle::fill_signin_page(self : ConnectsHandle, w : World, session : String, target : String, site : String, origin : String, values : SigninValues, used : ImmArray[String], rule : Option[SigninLoginRule], stop : host_runtime::CancelToken) -> Result[SigninTyped,String] {
+  let answer : Channel[Result[SigninTab,String]] = Channel::new(1)
+  if !self.browser.try_send(BrowserCmd::SigninTabFor(session,target,site,answer)) { return Err("the station's browser is busy or stopping") }
+  let tab = answer.recv().unwrap_or(Err("the station's browser stopped"))?
+  if host_runtime::cancelled(stop) || host_runtime::cancelled(tab.stop) { return Err("the sign-in stopped") }
+  let tab = SigninTab::{ ..tab, stop }
+  if tab.agent > 0 {
+    if rule.is_some() { return Err("Bitwarden autofill is not available in Farview yet: switch this chat's browser to Chrome, or sign in on the screen.") }
+    farview_signin_fill(w,tab,site,values,used)
+  } else {
+    chrome_signin_fill(w,tab,site,origin,values,used,rule)
+  }
+}
+
+let SIGNIN_ATOMIC_TYPE : String =
+#|((kind, value, expectedOrigin, focusField) => {
+#|  const secure = location.protocol === "https:" || (location.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname));
+#|  if (!secure || location.origin !== expectedOrigin) return "mismatch";
+#|  let el = null;
+#|  if (focusField) {
+#|    el = /*finder*/[kind];
+#|    if (!el) return "missing";
+#|    el.focus();
+#|    try { el.select(); } catch {}
+#|    if (document.activeElement !== el && el.getRootNode().activeElement !== el) return "missing";
+#|  }
+#|  try {
+#|    if (typeof document.execCommand === "function" && document.execCommand("insertText", false, value)) return "done";
+#|  } catch {}
+#|  let target = el;
+#|  if (!target) {
+#|    target = document.activeElement;
+#|    while (target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
+#|  }
+#|  if (!target || target.tagName !== "INPUT" || target.disabled || target.readOnly) return "missing";
+#|  const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+#|  if (!desc || typeof desc.set !== "function") return "mismatch";
+#|  desc.set.call(target, focusField ? value : String(target.value || "") + value);
+#|  target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+#|  target.dispatchEvent(new Event("change", { bubbles: true }));
+#|  return "done";
+#|})
+
+// non-ui: matches the submit labels a web page may use.
+let SIGNIN_MARK_BUTTON : String =
+#|((selector, attr, expectedOrigin) => {
+#|  if (location.origin !== expectedOrigin) return false;
+#|  const a = document.querySelector(selector) || document.activeElement;
+#|  const scope = a?.form || document;
+#|  const all = Array.from(scope.querySelectorAll("button, input[type=submit], [role=button]"))
+#|    .filter(el => !el.disabled && el.getClientRects().length > 0);
+#|  const said = el => (el.innerText || el.value || el.getAttribute("aria-label") || "").trim();
+#|  const b = all.find(el => (el.type || "").toLowerCase() === "submit" && el.tagName !== "DIV")
+#|    || all.find(el => /^(sign in|log in|login|next|continue|verify|submit|登录|登入|下一步|继续|验证|确定)$/i.test(said(el)));
+#|  if (!b) return false;
+#|  b.setAttribute(attr, "");
+#|  return true;
+#|})

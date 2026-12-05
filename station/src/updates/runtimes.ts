@@ -20,7 +20,7 @@ export const KINDS: Kind[] = ["station", ...RUNTIME_KINDS];
 export const RUNTIMES: Exclude<Kind, "station">[] = RUNTIME_KINDS;
 
 export const kindName = (k: Kind) => (k === "station" ? "Station" : runtimeLabel(k));
-export const kindCommand = (k: Kind) => (k === "station" ? "stillfail-station" : k);
+export const kindCommand = (k: Kind) => (k === "station" ? "stillfail-station" : k === "kiro" ? "kiro-cli" : k);
 /// Where the latest is said: the npm registry's latest of the runtime's package (none for Devin: its manifest says it,
 /// DEVIN_MANIFEST).
 export const kindPackage = (k: Kind) => (k === "claude" ? "@anthropic-ai/claude-code" : k === "codex" ? "@openai/codex" : k === "dsh" ? "@deepseek-ai/dsh" : k === "grok" ? "@xai-official/grok" : k === "cursor" ? "@cursor/sdk" : k === "copilot" ? "@microsoft/copilot-sdk" : k === "pi" ? "@earendil-works/pi-coding-agent" : "");
@@ -136,6 +136,8 @@ export async function howToUpdateSoon(kind: Kind, found: Found, env: Env): Promi
   if (kind === "codebuddy") return new Unable("station.updates.codebuddyExternal");
   // The Antigravity CLI updates itself on asking (it would in the background too, which its sessions here are kept from).
   if (kind === "agy") return { program: found.onPath, args: ["update"] };
+  // Kiro CLI updates itself natively (`kiro-cli update`).
+  if (kind === "kiro") return { program: found.onPath, args: ["update"] };
   if (kind === "hermes") return new Unable("station.updates.hermesExternal");
   // The Devin CLI's installer keeps its versions under its data directory (devin/cli/_versions), the command a link to
   // the current one: the installer again fetches the latest and switches it (`devin update` wants a terminal: without
@@ -228,6 +230,8 @@ export async function howToUninstallSoon(kind: Kind, found: Found, env: Env): Pr
   if (kind === "hermes") return new Unable("station.updates.uninstallHermes");
   // The Antigravity CLI says no way to remove it (docs: antigravity.google/docs/cli).
   if (kind === "agy") return new Unable("station.updates.uninstallAgy", { path: realPath });
+  // Kiro CLI does not provide a non-interactive uninstall command here.
+  if (kind === "kiro") return new Unable("station.updates.uninstallKiro", { path: realPath });
   // The Devin CLI's installer's, removed by itself (docs.devin.ai/cli/reference/commands: `--force` asks nothing, and
   // without `--clean` its sign-in and history stay).
   if (kind === "devin") return realPath.includes("/devin/cli/_versions/") ? { program: found.onPath, args: ["uninstall", "--force"] } : elsewhere;
@@ -318,6 +322,7 @@ export async function howToInstallSoon(kind: Kind, env: Env, node: OwnNode | nul
   if (kind === "hermes") return new Unable("station.updates.hermesExternal");
   if (kind === "claude") return platform.claudeInstall;
   if (kind === "agy") return platform.agyInstall;
+  if (kind === "kiro") return platform.kiroInstall ?? new Unable("station.updates.kiroUnsupported");
   if (kind === "devin") return platform.devinInstall;
   // DeepSeek Harness is an npm package (it runs on the Node npm is of: 22.19 or newer), Pi too (22.19 too; it needs none
   // of its dependencies' install scripts, which it says to leave out).

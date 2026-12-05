@@ -1,0 +1,267 @@
+// Authoritative lock selection for password-manager grants and denials (P1-2).
+// Mirrors `station/src/cloud/state.ts` (`vaultLock`) and `station/src/passwords/module.ts`:
+// - Workspace lock active & healthy -> use workspace lock.
+// - Workspace lock pending / waiting / corrupt / station not admitted / rig -> FAIL CLOSED (`None`),
+//   never silently falling back to a personal lock.
+// - Workspace lock genuinely not enabled -> use `station_cloud::personal_vault_lock` with
+//   read-only vault records and box certificates from `stillfail.db` (`cert_ok_for_lock`).
+
+import "base_codec"
+import "host_native"
+import "jscase"
+import "lock"
+import "sql_db"
+import "station_cloud"
+import "station_rules_bridge"
+import "station_vault"
+
+fn is_no_such_table(msg : String) -> Bool {
+  jscase::lower(msg).contains("no such table")
+}
+
+fn box_sig_key(j : base_codec::Json) -> String {
+  match base_codec::json_get(j, "sig") {
+    Some(s) => jstr(s, "key")
+    None => ""
+  }
+}
+
+/// P1-3: Merge `vault_box_signers` and legacy `vault_boxes` by `(device, sig.key)` keeping the
+/// highest `at` (1:1 with `station/src/vault/store.ts:437` and `station_vault/src/store.pion:1118`).
+/// Fails closed (`Err`) on any SQLite read error other than a missing table on a fresh DB.
+fn load_vault_summaries(db : sql_db::Db, ws : String) -> Result[(Array[station_cloud::VaultRecordSummary], Array[station_cloud::BoxCertSummary]), String] {
+  let vaults : Array[station_cloud::VaultRecordSummary] = []
+  match db.all("SELECT body FROM vaults WHERE ws = ?1", [base_codec::json_str(ws)]) {
+    Ok(rows) => {
+      for row in rows {
+        let raw = match sql_db::row_val(row, "body") { Str(s) => s; _ => continue }
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => continue }
+        let owner = jstr(j, "owner")
+        let deleted = base_codec::json_get(j, "deleted") is Some(Bool(true))
+        let sig_key = box_sig_key(j)
+        let members = jstr_arr(j, "members")
+        vaults.push(station_cloud::VaultRecordSummary::{
+          owner: owner,
+          deleted: deleted,
+          sig_key: sig_key,
+          members: members,
+        })
+      }
+    }
+    Err(e) => if !is_no_such_table(e.message) { return Err(e.message) }
+  }
+  let by_slot : Map[String, (String, String, Int64, station_cloud::BoxCertSummary)] = Map::new()
+  match db.all("SELECT body FROM vault_box_signers WHERE ws = ?1 ORDER BY device, signer", [base_codec::json_str(ws)]) {
+    Ok(rows) => {
+      for row in rows {
+        let raw = match sql_db::row_val(row, "body") { Str(s) => s; _ => continue }
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => continue }
+        let dev = jstr(j, "device")
+        if dev == "" { continue }
+        let sk = box_sig_key(j)
+        let at = ji64_opt(j, "at").unwrap_or(0L)
+        let summary = station_cloud::BoxCertSummary::{
+          device: dev,
+          at: at,
+          raw: station_rules_bridge::base_to_form(j),
+        }
+        by_slot.set(dev + "\x00" + sk, (dev, sk, at, summary))
+      }
+    }
+    Err(e) => if !is_no_such_table(e.message) { return Err(e.message) }
+  }
+  match db.all("SELECT device, body FROM vault_boxes WHERE ws = ?1 ORDER BY device", [base_codec::json_str(ws)]) {
+    Ok(rows) => {
+      for row in rows {
+        let dev_col = match sql_db::row_val(row, "device") { Str(s) => s; _ => "" }
+        let raw = match sql_db::row_val(row, "body") { Str(s) => s; _ => continue }
+        let j = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => continue }
+        let dev = {
+          let body_dev = jstr(j, "device")
+          if body_dev != "" { body_dev } else { dev_col }
+        }
+        if dev == "" { continue }
+        let sk = box_sig_key(j)
+        let at = ji64_opt(j, "at").unwrap_or(0L)
+        let summary = station_cloud::BoxCertSummary::{
+          device: dev,
+          at: at,
+          raw: station_rules_bridge::base_to_form(j),
+        }
+        let slot = dev + "\x00" + sk
+        match by_slot.get(slot) {
+          Some((_, _, cur_at, _)) => if at >= cur_at { by_slot.set(slot, (dev, sk, at, summary)) }
+          None => by_slot.set(slot, (dev, sk, at, summary))
+        }
+      }
+    }
+    Err(e) => if !is_no_such_table(e.message) { return Err(e.message) }
+  }
+  let items : Array[(String, String, station_cloud::BoxCertSummary)] = []
+  for k in by_slot.keys() {
+    match by_slot.get(k) {
+      Some((d, sk, _, s)) => items.push((d, sk, s))
+      None => ()
+    }
+  }
+  let mut si = 1
+  while si < items.length() {
+    let cur = items[si]
+    let mut sj = si - 1
+    while sj >= 0 && (items[sj].0 > cur.0 || (items[sj].0 == cur.0 && items[sj].1 > cur.1)) {
+      items[sj + 1] = items[sj]
+      sj = sj - 1
+    }
+    items[sj + 1] = cur
+    si = si + 1
+  }
+  let boxes : Array[station_cloud::BoxCertSummary] = []
+  for item in items {
+    boxes.push(item.2)
+  }
+  Ok((vaults, boxes))
+}
+
+/// Resolve the authoritative lock for `ws` with explicit `CloudFs` and `now_ms` (unit-testable).
+pub fn resolve_password_lock_with(
+  db_path : String,
+  data : String,
+  station_id : String,
+  ws : String,
+  viewer_sub : String,
+  viewer_email : String,
+  viewer_role : String,
+  files : station_cloud::CloudFs,
+  now_ms : Int64,
+) -> Option[lock::LockState] {
+  if ws == "" {
+    return None
+  }
+  let store = station_cloud::CloudStore::open(data, files)
+  let s = match store.state {
+    Some(st) if st.removed_at.is_none() && (station_id == "" || st.station == station_id) => st
+    _ => return None
+  }
+  if s.rig_due.contains(ws) {
+    return None
+  }
+  let now = now_ms.to_double() / 1000.0
+  let is_home = s.workspace == ws
+  match store.membership(ws, now) {
+    Some(m) if m.rig.is_none() => ()
+    _ => return None
+  }
+  let pending_path = if is_home {
+    station_cloud::pending_lock_path(data)
+  } else {
+    station_cloud::joined_pending_path(data, ws)
+  }
+  let lock_file = if is_home {
+    station_cloud::lock_path(data)
+  } else {
+    station_cloud::joined_lock_path(data, ws)
+  }
+  // Fail closed whenever a workspace lock is pending activation.
+  if (files.exists)(pending_path) {
+    return None
+  }
+  // Check workspace lock state. If a lock file exists or the cloud marks a joined workspace locked,
+  // NEVER fall back to a personal lock when the workspace lock is waiting, corrupt, or refuses this station.
+  let joined_claims_locked = if is_home {
+    false
+  } else {
+    let mut jl = false
+    for j in s.joined {
+      if j.workspace == ws && j.locked {
+        jl = true
+      }
+    }
+    jl
+  }
+  let has_lock_file = (files.exists)(lock_file)
+  match store.locked(now, ws=Some(ws)) {
+    Some(e) => {
+      if e.waiting {
+        return None
+      }
+      match e.state {
+        Some(l) if l.ws == ws && !l.disabled && (station_id == "" || l.stations.contains(station_id)) => return Some(l)
+        _ => return None
+      }
+    }
+    None => {
+      // If a workspace lock file exists on disk (e.g. corrupt/unreadable) or the joined workspace
+      // claims to be locked, fail closed instead of downgrading to a personal lock.
+      // Exception (P1-3): a signed moved-v4 chain whose `state4_moved` explicitly evaluated to `off`
+      // (`CloudStore::list` returns a non-waiting state while `CloudStore::locked` returns `None`)
+      // does not require a legacy `.off` sidecar file.
+      let off_file = station_cloud::turned_off_path(lock_file)
+      let moved_signed_off = match store.list(now, ws=Some(ws)) {
+        Some(e) if !e.waiting && e.state.is_some() => true
+        _ => false
+      }
+      if joined_claims_locked || (has_lock_file && !(files.exists)(off_file) && !moved_signed_off) {
+        return None
+      }
+    }
+  }
+  // Workspace lock is genuinely not enabled: build personal lock from kept personal chains + vault/box-cert records.
+  if store.person_chains.length() == 0 {
+    return None
+  }
+  let emails : Map[String, String] = Map::new()
+  let roles : Map[String, String] = Map::new()
+  if viewer_sub != "" && viewer_email != "" {
+    emails.set(viewer_sub, jscase::lower(viewer_email.trim()))
+    if viewer_role != "" {
+      roles.set(viewer_sub, viewer_role)
+    }
+  }
+  let mut vaults : Array[station_cloud::VaultRecordSummary] = []
+  let mut boxes : Array[station_cloud::BoxCertSummary] = []
+  if db_path != "" {
+    let db = match sql_db::Db::attach(db_path, wait_ms=2000) {
+      Ok(d) => d
+      Err(_) => return None
+    }
+    match load_vault_summaries(db, ws) {
+      Ok((vs, bs)) => {
+        vaults = vs
+        boxes = bs
+        db.close()
+      }
+      Err(_) => {
+        db.close()
+        return None
+      }
+    }
+  }
+  let sources = station_cloud::PersonalLockSources::{
+    chains: store.person_chains,
+    member_emails: emails,
+    member_roles: roles,
+    vaults: vaults,
+    boxes: boxes,
+    cert_ok: fn(l : lock::LockState, c : station_cloud::BoxCertSummary) -> Bool {
+      station_vault::cert_ok_for_lock(l, c.raw)
+    },
+  }
+  let pl = station_cloud::personal_vault_lock(ws, sources)
+  if pl.devices.entries().length() == 0 && pl.extra_devices.length() == 0 {
+    return None
+  }
+  Some(pl)
+}
+
+pub fn resolve_password_lock(
+  w : World,
+  db_path : String,
+  data : String,
+  station_id : String,
+  ws : String,
+  viewer_sub : String,
+  viewer_email : String,
+  viewer_role : String,
+) -> Option[lock::LockState] {
+  resolve_password_lock_with(db_path, data, station_id, ws, viewer_sub, viewer_email, viewer_role, host_native::cloud_files(w), clock_now_ms(w))
+}

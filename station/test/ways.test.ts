@@ -252,6 +252,38 @@ test("a workspace's rigs are brought level as its stations are: they keep its re
   stop();
 });
 
+test("followWays syncs a local mutation that arrives while an earlier ways.put is in flight", async () => {
+  const a = station(A);
+  const b = station(B);
+  const pending: { method: string; finish: () => void }[] = [];
+  const call = (peer: string, ws: string | null, request: any) =>
+    new Promise<any>((resolve) => {
+      const target = peer === B ? b.ways : a.ways;
+      const run = () => resolve(answerWays(target, request, ws ?? WS));
+      if (request.method === "ways.put") pending.push({ method: request.method, finish: run });
+      else run();
+    });
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  const stop = followWays(a.ways, call, () => () => {});
+  await settle();
+  // First change: ways.put(r1) starts and pauses in flight.
+  const r1 = addRelay(a.ways, WS, "https://own.example", "Ada");
+  await settle();
+  assert.equal(pending.length, 1, "first ways.put is in flight");
+  // Second change arrives on A before the first ways.put response returns.
+  const r2 = setWay(a.ways, WS, "ours", false);
+  assert.ok(r2.at >= r1.at);
+  assert.deepEqual(r2.off, ["ours"]);
+  // Finish the first ways.put; followWays must immediately push r2 instead of marking r2 already level.
+  pending.shift()!.finish();
+  await settle();
+  assert.equal(pending.length, 1, "second ways.put must be sent after in-flight mutation");
+  pending.shift()!.finish();
+  await settle();
+  assert.deepEqual(b.ways.record(WS), r2);
+  stop();
+});
+
 
 test("relay tool lists mesh identities and scopes revocation to the current workspace", async () => {
   const s = station(A);

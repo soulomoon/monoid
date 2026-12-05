@@ -1,0 +1,440 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "reader_serve"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+// Member door `POST /threads/:id/report` aligned 1:1 with `station/src/feedback/notice.ts`:
+// reports a station failure notice entry (`⚠️…`) to still.fail cloud `/v1/feedback` on `WaitPool`.
+// Read-only members are permitted (nothing on the station changes).
+
+struct NoticeReportJob {
+  stop : host_runtime::CancelToken
+  data : String
+  thread_id : Int64
+  channel : String
+  thread_ts : String
+  entry_n : Int64
+  entry_at : Int64
+  entry_text : String
+  viewer : host_mesh::Viewer
+  lang : host_upkeep::Words
+  updates : Option[host_upkeep::UpdatesDoor]
+  ask : host_mesh::MemberAsk
+}
+
+fn is_report_path(path : String) -> Bool {
+  let parts = segments_of(path)
+  parts.length() == 3 && parts[0] == "threads" && parts[2] == "report"
+}
+
+fn quote_notice(text : String) -> String {
+  let out : Array[String] = []
+  for l in text.split("\n") { out.push("> " + l) }
+  out.join("\n")
+}
+
+fn strip_warning_prefix(text : String) -> String {
+  let t = text.trim()
+  if t.starts_with("⚠️") { t.slice("⚠️".length(), t.length()).trim() } else { t }
+}
+
+fn first_nonempty_line(text : String) -> String {
+  for l in text.split("\n") {
+    let t = l.trim()
+    if t != "" { return t }
+  }
+  ""
+}
+
+let REPORT_LOG_TAIL : Int64 = 8388608L
+let REPORT_LOG_LINES : Int = 300
+let REPORT_LOG_MOST : Int = 49152
+
+fn report_env_names(w : World, data : String) -> Array[String] {
+  let out : Array[String] = []
+  match disk_json(w, data + "/config.json") {
+    Ok(cfg) => match prop(cfg, "agentEnv") {
+      Obj(fs) => { for kv in fs { if kv.0 != "" { out.push(kv.0) } } }
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+let REPORT_NO_TURN_MS : Int64 = 1800000L
+let REPORT_BEFORE_MS : Int64 = 60000L
+let REPORT_AFTER_MS : Int64 = 60000L
+
+fn parse_two_digits(s : String, i : Int) -> Int64 {
+  if i + 2 > s.length() { return -1L }
+  let c0 = s[i].to_int()
+  let c1 = s[i + 1].to_int()
+  if c0 < 48 || c0 > 57 || c1 < 48 || c1 > 57 { return -1L }
+  ((c0 - 48) * 10 + (c1 - 48)).to_int64()
+}
+
+fn parse_four_digits(s : String, i : Int) -> Int64 {
+  let hi = parse_two_digits(s, i)
+  let lo = parse_two_digits(s, i + 2)
+  if hi < 0L || lo < 0L { return -1L }
+  hi * 100L + lo
+}
+
+// Parses an ISO-8601 UTC timestamp prefix (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) to epoch ms (-1 on invalid).
+fn parse_iso_utc_ms(token : String) -> Int64 {
+  if token.length() < 20 || token[4] != 45 || token[7] != 45 || token[10] != 84 || token[13] != 58 || token[16] != 58 {
+    return -1L
+  }
+  let y = parse_four_digits(token, 0)
+  let mo = parse_two_digits(token, 5)
+  let d = parse_two_digits(token, 8)
+  let hh = parse_two_digits(token, 11)
+  let mm = parse_two_digits(token, 14)
+  let ss = parse_two_digits(token, 17)
+  if y < 1970L || mo < 1L || mo > 12L || d < 1L || d > 31L || hh > 23L || mm > 59L || ss > 59L { return -1L }
+  let mut ms = 0L
+  let mut idx = 19
+  if idx < token.length() && token[idx] == 46 {
+    idx += 1
+    let mut mult = 100L
+    while idx < token.length() && token[idx] >= 48 && token[idx] <= 57 {
+      if mult > 0L { ms += (token[idx] - 48).to_int64() * mult; mult /= 10L }
+      idx += 1
+    }
+  }
+  if idx >= token.length() || token[idx] != 90 { return -1L }
+  // Civil-from-days inverse (Howard Hinnant algorithm) for UTC epoch days
+  let y0 = if mo <= 2L { y - 1L } else { y }
+  let era = y0 / 400L
+  let yoe = y0 - era * 400L
+  let m_adj = if mo > 2L { mo - 3L } else { mo + 9L }
+  let doy = (153L * m_adj + 2L) / 5L + d - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  let days = era * 146097L + doe - 719468L
+  ((days * 86400L + hh * 3600L + mm * 60L + ss) * 1000L) + ms
+}
+
+fn scrub_home_path(line : String, home : String) -> String {
+  let mut out = if home != "" && home != "/" { line.replace(home, "~") } else { line }
+  // Scrub Windows `X:\Users\<name>` / `X:/Users/<name>` / `X:\\Users\\<name>` segments first (Node `ops/telemetry.ts:31`).
+  for sep in ["\\\\", "\\", "/"] {
+    let needle = ":" + sep + "Users" + sep
+    let mut start = 0
+    while true {
+      let rest = out.slice(start, out.length())
+      let at = rest.index_of(needle)
+      if at < 0 { break }
+      let abs = start + at
+      if abs == 0 { start = abs + 1; continue }
+      let drv = out[abs - 1]
+      if !((drv >= 65 && drv <= 90) || (drv >= 97 && drv <= 122)) { start = abs + 1; continue }
+      let after = abs + needle.length()
+      let mut end = after
+      while end < out.length() {
+        let ch = out[end]
+        if ch == 92 || ch == 47 || ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 58 || ch == 39 || ch == 34 || ch == 40 || ch == 41 { break }
+        end += 1
+      }
+      if end == after { start = after; continue }
+      out = out.slice(0, abs - 1) + "~" + out.slice(end, out.length())
+      start = abs
+    }
+  }
+  // Also scrub POSIX `/Users/<name>/` and `/home/<name>/` segments (matching Node `scrubPaths`).
+  for prefix in ["/Users/", "/home/"] {
+    let mut start = 0
+    while true {
+      let rest = out.slice(start, out.length())
+      let at = rest.index_of(prefix)
+      if at < 0 { break }
+      let abs = start + at
+      let after = abs + prefix.length()
+      let mut end = after
+      while end < out.length() {
+        let ch = out[end]
+        if ch == 47 || ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 58 || ch == 39 || ch == 34 || ch == 40 || ch == 41 { break }
+        end += 1
+      }
+      if end == after { start = after; continue }
+      out = out.slice(0, abs) + "~" + out.slice(end, out.length())
+      start = abs + 1
+    }
+  }
+  out
+}
+
+fn report_log_tail(data : String, from_ms : Int64, to_ms : Int64, names : Array[String], runtime : String, home : String) -> String {
+  let path = data + "/stillfail.log"
+  let size = match station_sys::stat_raw(path) {
+    Some(raw) => match station_jobs::parse_lstat_str(raw) { Some(st) if st.kind == "file" => st.size; _ => return "" }
+    None => return ""
+  }
+  if size <= 0L { return "" }
+  let from = if size > REPORT_LOG_TAIL { size - REPORT_LOG_TAIL } else { 0L }
+  let want = size - from
+  let raw_bytes = match station_sys::read_range(path, from, want) { Some(b) => b; None => return "" }
+  let mut text = raw_bytes.to_string()
+  if from > 0L {
+    let nl = text.index_of("\n")
+    if nl >= 0 { text = text.slice(nl + 1, text.length()) }
+  }
+  let rt_tag = "agents::" + runtime
+  let kept : Array[String] = []
+  for line in text.split("\n") {
+    if line == "" { continue }
+    let sp = line.index_of(" ")
+    if sp <= 0 { continue }
+    let at_ms = parse_iso_utc_ms(line.slice(0, sp))
+    if at_ms < 0L || at_ms < from_ms || at_ms > to_ms { continue }
+    let mut matched = (line.contains(" WARN " + rt_tag) || line.contains(" ERROR " + rt_tag))
+    if !matched {
+      for n in names {
+        if n != "" && line.contains(n) { matched = true; break }
+      }
+    }
+    if matched { kept.push(scrub_home_path(line, home)) }
+  }
+  let start = if kept.length() > REPORT_LOG_LINES { kept.length() - REPORT_LOG_LINES } else { 0 }
+  let mut out : Array[String] = []
+  for i in start..<kept.length() { out.push(kept[i]) }
+  while out.length() > 0 && out.join("\n").to_bytes().length() > REPORT_LOG_MOST {
+    let drop = if out.length() / 10 > 0 { out.length() / 10 } else { 1 }
+    let next : Array[String] = []
+    for i in drop..<out.length() { next.push(out[i]) }
+    out = next
+  }
+  out.join("\n")
+}
+
+fn NoticeReportJob::run(self : NoticeReportJob, w : World) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
+    return
+  }
+  let text = strip_warning_prefix(self.entry_text)
+  let mut sess_key = ""
+  let mut sess_connect = ""
+  let mut sess_runtime = ""
+  let mut sess_profile = ""
+  let mut sess_model = ""
+  let mut sess_ws = ""
+  let mut turn_kind = ""
+  let mut turn_detail = ""
+  let mut turn_started = 0L
+  let mut turn_ended = 0L
+  let rt_sessions : Array[String] = []
+  match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
+    Ok(db) => {
+      let from = self.entry_at - 600000L
+      let to = self.entry_at + 5000L
+      let best = db.first(
+        "SELECT s.key, s.connect, s.runtime, s.profile, s.model, s.ws, t.kind, t.detail, t.started_at, t.ended_at, ABS(?2 - t.ended_at) AS off " +
+        "FROM thread_sessions ts JOIN sessions s ON s.key=ts.session " +
+        "JOIN turns t ON t.session_key=s.key " +
+        "WHERE ts.thread=?1 AND t.outcome='failed' AND t.ended_at IS NOT NULL AND t.ended_at>=?3 AND t.ended_at<=?4 " +
+        "ORDER BY off ASC LIMIT 1",
+        [sql_db::int64_to_json(self.thread_id), sql_db::int64_to_json(self.entry_at), sql_db::int64_to_json(from), sql_db::int64_to_json(to)],
+      )
+      match best {
+        Ok(Some(r)) => {
+          sess_key = text_column(r, "key")
+          sess_connect = text_column(r, "connect")
+          sess_runtime = text_column(r, "runtime")
+          sess_profile = text_column(r, "profile")
+          sess_model = text_column(r, "model")
+          sess_ws = text_column(r, "ws")
+          turn_kind = text_column(r, "kind")
+          turn_detail = text_column(r, "detail")
+          turn_started = match sql_db::row_val(r, "started_at") { Num(d, _) => d.to_int64(); _ => 0L }
+          turn_ended = match sql_db::row_val(r, "ended_at") { Num(d, _) => d.to_int64(); _ => 0L }
+        }
+        _ => match db.first(
+          "SELECT s.key, s.connect, s.runtime, s.profile, s.model, s.ws FROM thread_sessions ts JOIN sessions s ON s.key=ts.session WHERE ts.thread=?1 LIMIT 1",
+          [sql_db::int64_to_json(self.thread_id)],
+        ) {
+          Ok(Some(r)) => {
+            sess_key = text_column(r, "key")
+            sess_connect = text_column(r, "connect")
+            sess_runtime = text_column(r, "runtime")
+            sess_profile = text_column(r, "profile")
+            sess_model = text_column(r, "model")
+            sess_ws = text_column(r, "ws")
+          }
+          _ => ()
+        }
+      }
+      if sess_key != "" {
+        match db.all("SELECT id FROM runtime_sessions WHERE session_key=?1", [base_codec::json_str(sess_key)]) {
+          Ok(rows) => { for r in rows { let id = text_column(r, "id"); if id != "" { rt_sessions.push(id) } } }
+          Err(_) => ()
+        }
+      }
+      db.close()
+    }
+    Err(_) => ()
+  }
+  let said_text = if turn_detail != "" { turn_detail } else { text }
+  let raw_title = first_nonempty_line(said_text)
+  let title = if raw_title == "" { "failure notice" } else { first_chars(raw_title, 200) }
+  let key_seed = "notice\n" + sess_key + "\n" + self.thread_id.to_string() + "\n" + self.entry_n.to_string()
+  let report_key = crypto::sha256_hex(key_seed.to_bytes()).slice(0, 32)
+  let ver = current_station_version(w, self.data)
+  let sw_fields : Array[(String, base_codec::Json)] = []
+  let sw_parts : Array[String] = []
+  match self.updates {
+    Some(u) => {
+      match u.view(w, self.data, "en") {
+        Arr(vs) => {
+          for v in vs {
+            let vid = field(v, "id")
+            let vver = field(v, "version")
+            if vid != "" && vver != "" && prop(v, "installed") is Bool(true) {
+              sw_fields.push((vid, base_codec::json_str(vver)))
+              sw_parts.push(vid + " " + vver)
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  if sw_fields.length() == 0 {
+    sw_fields.push(("station", base_codec::json_str(ver)))
+    sw_parts.push("station " + ver)
+  }
+  let env_names = report_env_names(w, self.data)
+  let env_json : Array[base_codec::Json] = []
+  for en in env_names { env_json.push(base_codec::json_str(en)) }
+  let body_lines : Array[String] = [
+    "Reported from a failure notice in a chat (its 上报), by a person who takes it for a problem in still.fail.",
+    "",
+    "**Notice**",
+    quote_notice(text),
+    "",
+    "**When**: " + self.entry_at.to_string(),
+  ]
+  if turn_kind != "" {
+    let end_str = if turn_ended > 0L { turn_ended.to_string() } else { "?" }
+    body_lines.push("**Turn**: " + turn_kind + ", " + turn_started.to_string() + " to " + end_str)
+    if turn_detail != "" { body_lines.push("**Failure**: " + turn_detail) }
+  } else {
+    body_lines.push("**Turn**: none found")
+  }
+  if sess_key != "" {
+    let model_part = if sess_model != "" { ", model " + sess_model } else { "" }
+    body_lines.push("**Agent**: " + sess_runtime + ", profile " + sess_profile + model_part)
+  }
+  body_lines.push("**Versions**: " + sw_parts.join(", "))
+  body_lines.push("**Variables set for agents** (names only): " + (if env_names.length() > 0 { env_names.join(", ") } else { "none" }))
+  let cloud = match disk_json(w, self.data + "/mesh/cloud.json") { Ok(c) => c; Err(_) => base_codec::json_null() }
+  let eff_ws = if sess_ws != "" { sess_ws } else { field(cloud, "workspace") }
+  let ctx_fields : Array[(String, base_codec::Json)] = [
+    ("notice", base_codec::json_obj([("thread", sql_db::int64_to_json(self.thread_id)), ("n", sql_db::int64_to_json(self.entry_n))])),
+    ("os", base_codec::json_str(platform_os())),
+    ("arch", base_codec::json_str(platform_arch())),
+    ("software", base_codec::json_obj(sw_fields)),
+    ("agentEnv", base_codec::json_arr(env_json)),
+    ("version", base_codec::json_str(ver)),
+    ("thread", base_codec::json_str(self.channel + "/" + self.thread_ts)),
+  ]
+  if eff_ws != "" { ctx_fields.push(("workspace", base_codec::json_str(eff_ws))) }
+  if sess_key != "" {
+    ctx_fields.push(("session", base_codec::json_str(sess_key)))
+    ctx_fields.push(("connect", base_codec::json_str(sess_connect)))
+    ctx_fields.push(("runtime", base_codec::json_str(sess_runtime)))
+    ctx_fields.push(("profile", base_codec::json_str(sess_profile)))
+    if sess_model != "" { ctx_fields.push(("model", base_codec::json_str(sess_model))) }
+    if eff_ws != "" {
+      let link = peer_chat_link(cloud, eff_ws, sess_key)
+      if link != "" { ctx_fields.push(("link", base_codec::json_str(link))) }
+    }
+  }
+  let vname = if self.viewer.name != "" { self.viewer.name } else { self.viewer.email }
+  let out_fields : Array[(String, base_codec::Json)] = [
+    ("key", base_codec::json_str(report_key)),
+    ("title", base_codec::json_str(title)),
+    ("body", base_codec::json_str(body_lines.join("\n"))),
+    ("area", base_codec::json_str("station")),
+    ("reporter", base_codec::json_str(vname + " (" + self.viewer.email + "), from the chat")),
+    ("context", base_codec::json_obj(ctx_fields)),
+  ]
+  if sess_ws != "" { out_fields.push(("workspace", base_codec::json_str(sess_ws))) }
+  if sess_key != "" {
+    let log_names : Array[String] = [sess_key, "profile=" + sess_profile]
+    for rs in rt_sessions { log_names.push(rs) }
+    let log_from = (if turn_started > 0L { turn_started } else { self.entry_at - REPORT_NO_TURN_MS }) - REPORT_BEFORE_MS
+    let log_to = self.entry_at + REPORT_AFTER_MS
+    let logs = report_log_tail(self.data, log_from, log_to, log_names, sess_runtime, station_sys::homedir())
+    if logs != "" { out_fields.push(("logs", base_codec::json_str(logs))) }
+  }
+  match signed_cloud_post(w, self.stop, self.data, "/v1/feedback", "stillfail-station-feedback-v1", base_codec::json_obj(out_fields)) {
+    Err(e) => {
+      let msg = self.lang.tr("station.feedback.notSent", [("error", e)])
+      self.ask.answer(502, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])))
+    }
+    Ok(answer) => {
+      match prop(answer, "number") {
+        Num(n, _) if n >= 0.0 && n.to_int64().to_double() == n => {
+          let resp_fields : Array[(String, base_codec::Json)] = [("number", sql_db::int64_to_json(n.to_int64()))]
+          if prop(answer, "duplicate") is Bool(true) { resp_fields.push(("duplicate", base_codec::json_bool(true))) }
+          self.ask.answer(200, "application/json", base_codec::json_stringify(base_codec::json_obj(resp_fields)))
+        }
+        _ => {
+          let msg = self.lang.tr("station.feedback.notSent", [("error", base_codec::json_stringify(answer))])
+          self.ask.answer(502, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(msg))])))
+        }
+      }
+    }
+  }
+}
+
+fn member_thread_report(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, raw_id : String, updates : Option[host_upkeep::UpdatesDoor] = None) -> Option[host_http::Reply] {
+  if !reader_serve::digits(raw_id) { return Some(said(404, "unknown thread " + raw_id)) }
+  let tid = match sql_db::parse_int64_strict(raw_id) { Some(n) => n; None => return Some(said(404, "unknown thread " + raw_id)) }
+  let thread = match db.first("SELECT id, channel, thread_ts FROM threads WHERE id=?1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Some(said(404, "unknown thread " + raw_id))
+    Err(e) => return Some(said(500, e.message))
+  }
+  let words = member_words(w, owner.data, ask.headers)
+  let body = if ask.body == "" { base_codec::json_obj([]) } else {
+    match base_codec::json_parse(ask.body) { Ok(j) => j; Err(_) => return Some(said(400, "invalid JSON")) }
+  }
+  let n = match prop(body, "n") {
+    Num(d, _) if d >= 1.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => d.to_int64()
+    _ => return Some(said(400, words.tr("station.admin.badN", [])))
+  }
+  let entry = match db.first("SELECT n, at, author_kind, text FROM entries WHERE thread=?1 AND n=?2 LIMIT 1", [sql_db::int64_to_json(tid), sql_db::int64_to_json(n)]) {
+    Ok(Some(r)) => r
+    Ok(None) => return Some(said(404, words.tr("station.feedback.notAFailure", [])))
+    Err(e) => return Some(said(500, e.message))
+  }
+  let etext = text_column(entry, "text")
+  if text_column(entry, "author_kind") != "station" || !etext.starts_with("⚠️") {
+    return Some(said(404, words.tr("station.feedback.notAFailure", [])))
+  }
+  let eat = match sql_db::row_val(entry, "at") { Num(d, _) => d.to_int64(); _ => 0L }
+  let job = NoticeReportJob::{
+    stop: owner.stop,
+    data: owner.data,
+    thread_id: tid,
+    channel: text_column(thread, "channel"),
+    thread_ts: text_column(thread, "thread_ts"),
+    entry_n: n,
+    entry_at: eat,
+    entry_text: etext,
+    viewer: ask.viewer,
+    lang: words,
+    updates: updates,
+    ask: ask,
+  }
+  if pool.submit(Job::NoticeReport(job)) { None } else { Some(said(503, "the station is busy; try again shortly")) }
+}

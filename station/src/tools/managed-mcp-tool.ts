@@ -4,10 +4,12 @@
 import { randomBytes } from "node:crypto";
 import { managesStation } from "../mesh/credential.ts";
 import { maskValue } from "../ops/agent-env.ts";
+import { stationLang, tr } from "../ops/i18n.ts";
 import type { ConfigFile } from "../ops/config.ts";
 import type { ManagedMcp } from "./managed-mcp.ts";
 import { managedMcpConfig, mergeManagedMcpPatch } from "./managed-mcp-config.ts";
 import type { Tool } from "./mcp.ts";
+import { choiceConfirms } from "../store/card-choice.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
@@ -40,37 +42,44 @@ type McpAsk = {
 };
 
 const MAX_PENDING_ASKS = 32;
-const CONFIRM_LABEL = "批准并应用";
-const DECLINE_LABEL = "拒绝";
 
 function formatServerSummary(name: string, raw: Record<string, unknown>, isUpdate: boolean, reason: string): string {
+  const lang = stationLang();
+  const say = (key: string, args: Record<string, unknown> = {}) => tr(lang, `station.mcp.summary.${key}`, args);
   const transport = raw.type === "http" ? "HTTP" : raw.type === "sse" ? "SSE" : "stdio";
-  const lines: string[] = [
-    `**${isUpdate ? "更新" : "注册"} MCP 服务：\`${name}\`**（${transport}）`,
-  ];
+  const lines: string[] = [say(isUpdate ? "update" : "register", { name, transport })];
   if (transport === "stdio") {
     const cmd = typeof raw.command === "string" ? raw.command : "";
     const args = Array.isArray(raw.args) ? raw.args.filter((a): a is string => typeof a === "string").join(" ") : "";
-    lines.push(`- 命令：\`${args ? `${cmd} ${args}` : cmd}\``);
+    lines.push(say("command", { command: args ? `${cmd} ${args}` : cmd }));
     if (raw.env && typeof raw.env === "object" && !Array.isArray(raw.env)) {
       const keys = Object.entries(raw.env as Record<string, unknown>)
         .filter(([, v]) => typeof v === "string")
         .map(([k, v]) => `${k}=${maskValue(v as string)}`);
-      if (keys.length > 0) lines.push(`- 环境变量：${keys.map((k) => `\`${k}\``).join(", ")}`);
+      if (keys.length > 0) lines.push(say("env", { keys: keys.map((k) => `\`${k}\``).join(", ") }));
     }
   } else {
     const url = typeof raw.url === "string" ? raw.url : "";
-    lines.push(`- 地址：\`${url}\``);
+    lines.push(say("url", { url }));
     if (raw.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
       const keys = Object.entries(raw.headers as Record<string, unknown>)
         .filter(([, v]) => typeof v === "string")
         .map(([k, v]) => `${k}: ${maskValue(v as string)}`);
-      if (keys.length > 0) lines.push(`- 请求头：${keys.map((k) => `\`${k}\``).join(", ")}`);
+      if (keys.length > 0) lines.push(say("headers", { keys: keys.map((k) => `\`${k}\``).join(", ") }));
     }
   }
-  lines.push(`- 启用：${raw.enabled === false ? "否" : "是"} · 跨 Station 共享：${raw.shared === true ? "是" : "否"}`);
-  if (reason) lines.push(`- 说明：${reason}`);
-  lines.push("", "需工作区管理员/所有者点击下方按钮确认后生效。");
+  lines.push(say("flags", { enabled: say(raw.enabled === false ? "no" : "yes"), shared: say(raw.shared === true ? "yes" : "no") }));
+  if (reason) lines.push(say("note", { reason }));
+  lines.push("", say("approve"));
+  return lines.join("\n");
+}
+
+/// What a remove or reload card says: its title, the reason, and that an owner or admin must confirm.
+function formatChange(title: string, reason: string): string {
+  const lang = stationLang();
+  const lines = [title];
+  if (reason) lines.push(tr(lang, "station.mcp.summary.note", { reason }));
+  lines.push("", tr(lang, "station.mcp.summary.approve"));
   return lines.join("\n");
 }
 
@@ -118,10 +127,7 @@ export class ManagedMcpAsks {
         throw new Error(`no managed MCP server named "${name}" on this station`);
       }
       const patch: Record<string, unknown> = { [name]: null };
-      const lines = [`**删除 MCP 服务：\`${name}\`**`];
-      if (reason) lines.push(`- 说明：${reason}`);
-      lines.push("", "需工作区管理员/所有者点击下方按钮确认后生效。");
-      return await this.#postAsk(session, ws, "remove", name, patch, lines.join("\n"));
+      return await this.#postAsk(session, ws, "remove", name, patch, formatChange(tr(stationLang(), "station.mcp.summary.remove", { name }), reason));
     }
 
     if (action === "reload") {
@@ -132,10 +138,7 @@ export class ManagedMcpAsks {
           throw new Error(`no managed MCP server named "${name}" on this station`);
         }
       }
-      const lines = [name ? `**重新连接 MCP 服务：\`${name}\`**` : "**重新连接全部 MCP 服务**"];
-      if (reason) lines.push(`- 说明：${reason}`);
-      lines.push("", "需工作区管理员/所有者点击下方按钮确认后生效。");
-      return await this.#postAsk(session, ws, "reload", name, undefined, lines.join("\n"));
+      return await this.#postAsk(session, ws, "reload", name, undefined, formatChange(name ? tr(stationLang(), "station.mcp.summary.reloadOne", { name }) : tr(stationLang(), "station.mcp.summary.reloadAll"), reason));
     }
 
     throw new Error("action must be one of list, upsert, remove, reload");
@@ -168,6 +171,8 @@ export class ManagedMcpAsks {
     patch: Record<string, unknown> | undefined,
     text: string,
   ): Promise<Json> {
+    const lang = stationLang();
+    const confirmLabel = tr(lang, "station.mcp.card.confirm");
     const a: McpAsk = {
       id: `mcp_${randomBytes(6).toString("hex")}`,
       session,
@@ -175,7 +180,8 @@ export class ManagedMcpAsks {
       action,
       name,
       ...(patch !== undefined ? { patch } : {}),
-      confirmLabel: CONFIRM_LABEL,
+      // The label as this card words it: a decision is compared to it (`chosen`), whatever language the station speaks now.
+      confirmLabel,
       state: "asked",
       thread: null,
       ts: null,
@@ -184,8 +190,8 @@ export class ManagedMcpAsks {
     const card = {
       type: "options",
       options: [
-        { label: CONFIRM_LABEL, detail: "立即应用此 MCP 服务变更", action: "close", recommended: true },
-        { label: DECLINE_LABEL, detail: "取消此次变更", action: "close" },
+        { id: "confirm", label: confirmLabel, detail: tr(lang, "station.mcp.card.confirmDetail"), action: "close", recommended: true },
+        { id: "decline", label: tr(lang, "station.mcp.card.decline"), detail: tr(lang, "station.mcp.card.declineDetail"), action: "close" },
       ],
       mcpServer: { ask: a.id, action, name },
     };
@@ -196,7 +202,7 @@ export class ManagedMcpAsks {
     return {
       ask: a.id,
       card: "posted",
-      say: `A confirmation card is in this chat: a workspace owner or admin must approve it (${CONFIRM_LABEL}) before the MCP change takes effect. End your turn with need_human or wait for their decision.`,
+      say: `A confirmation card is in this chat: a workspace owner or admin must approve it (${confirmLabel}) before the MCP change takes effect. End your turn with need_human or wait for their decision.`,
     };
   }
 
@@ -213,12 +219,13 @@ export class ManagedMcpAsks {
     return null;
   }
 
-  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt): void {
+  /// Confirmed by the option's id when the card gives one (cards from before ids: by the label it was posted with).
+  chosen(viewer: { email: string }, card: Json, option: string, at: CardAt, optionId?: string): void {
     const a = this.#askAt(card, at);
     if (a === null || a.state !== "asked") return;
     a.by = viewer.email;
-    const picked = option.trim();
-    if (picked !== a.confirmLabel) {
+    const confirmed = choiceConfirms(option, a.confirmLabel, optionId);
+    if (!confirmed) {
       a.state = "declined";
       this.#d.notify(a.session, `${viewer.email} declined the MCP server change (${a.action}${a.name ? ` ${a.name}` : ""}): nothing was changed.`);
       return;

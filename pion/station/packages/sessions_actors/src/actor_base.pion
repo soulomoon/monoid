@@ -9,6 +9,58 @@
 import "base_codec"
 import "effect"
 import "sessions_core"
+import "sql_db"
+
+let LOCAL_STORE_BUSY_MAX_RETRIES : Int = 20
+let LOCAL_STORE_BUSY_INITIAL_MS : Int = 10
+let LOCAL_STORE_BUSY_MAX_MS : Int = 250
+
+fn ActorsGen::local_store_retry_k(
+  self : ActorsGen,
+  a : Actor,
+  check_closed : Bool,
+  f : String,
+  args : Array[base_codec::Json],
+  attempt : Int,
+  delay_ms : Int,
+  on_none : () -> Unit,
+  k : (effect::Exit[base_codec::Json]) -> Unit,
+) -> Unit {
+  if self.gen.counters.sealed || (check_closed && a.phase == "closed") {
+    k(effect::Exit::Interrupted)
+    return
+  }
+  match self.local_store(f, args) {
+    Ok(Some(v)) => {
+      if self.gen.counters.sealed {
+        k(effect::Exit::Interrupted)
+        return
+      }
+      self.mirror(a)
+      k(effect::Exit::Succeeded(v))
+    }
+    Ok(None) => on_none()
+    Err(e) => {
+      if sql_db::is_busy(e) && attempt < LOCAL_STORE_BUSY_MAX_RETRIES {
+        let next_delay = if delay_ms * 2 > LOCAL_STORE_BUSY_MAX_MS {
+          LOCAL_STORE_BUSY_MAX_MS
+        } else {
+          delay_ms * 2
+        }
+        // timer: SQLITE_BUSY/SQLITE_LOCKED exponential backoff retry for local actor_store writes
+        effect::sleep_k(delay_ms, fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(_) =>
+            self.local_store_retry_k(a, check_closed, f, args, attempt + 1, next_delay, on_none, k)
+            _ => k(effect::Exit::Interrupted)
+          }
+        })
+      } else {
+        k(effect::Exit::Failed(effect::EffectError::IoError(e.message)))
+      }
+    }
+  }
+}
 
 /// Query or mutate the station store: handled locally on this generation's SQLite DB when attached
 /// (`actor_store.pion`), otherwise asked of Node via `store.<f>` RPC.
@@ -20,22 +72,16 @@ pub fn ActorsGen::store_k(
   args : Array[base_codec::Json],
   k : (effect::Exit[base_codec::Json]) -> Unit,
 ) -> Unit {
-  if self.gen.counters.sealed || a.phase == "closed" {
-    k(effect::Exit::Interrupted)
-    return
-  }
-  match self.local_store(f, args) {
-    Ok(Some(v)) => {
-      if self.gen.counters.sealed {
-        k(effect::Exit::Interrupted)
-        return
-      }
-      self.mirror(a)
-      k(effect::Exit::Succeeded(v))
-    }
-    Ok(None) => self.rpc_k(a.key, "store." + f, args, k)
-    Err(e) => k(effect::Exit::Failed(effect::EffectError::IoError(e.message)))
-  }
+  self.local_store_retry_k(
+    a,
+    true,
+    f,
+    args,
+    0,
+    LOCAL_STORE_BUSY_INITIAL_MS,
+    fn() -> Unit { self.rpc_k(a.key, "store." + f, args, k) },
+    k,
+  )
 }
 
 /// Store call guarded ONLY by generation `sealed` (never blocked by `a.phase == "closed"`).
@@ -47,22 +93,16 @@ pub fn ActorsGen::store_direct_k(
   args : Array[base_codec::Json],
   k : (effect::Exit[base_codec::Json]) -> Unit,
 ) -> Unit {
-  if self.gen.counters.sealed {
-    k(effect::Exit::Interrupted)
-    return
-  }
-  match self.local_store(f, args) {
-    Ok(Some(v)) => {
-      if self.gen.counters.sealed {
-        k(effect::Exit::Interrupted)
-        return
-      }
-      self.mirror(a)
-      k(effect::Exit::Succeeded(v))
-    }
-    Ok(None) => self.rpc_direct_k(a.key, "store." + f, args, k)
-    Err(e) => k(effect::Exit::Failed(effect::EffectError::IoError(e.message)))
-  }
+  self.local_store_retry_k(
+    a,
+    false,
+    f,
+    args,
+    0,
+    LOCAL_STORE_BUSY_INITIAL_MS,
+    fn() -> Unit { self.rpc_direct_k(a.key, "store." + f, args, k) },
+    k,
+  )
 }
 
 /// Ask a hub dependency (`deps.<f>`).
@@ -322,8 +362,23 @@ pub fn failed_again(turn : base_codec::Json) -> Bool {
   let detail = sessions_core::text_of(turn, "detail")
   detail.starts_with("network:") ||
   detail.starts_with("model:") ||
+  detail.starts_with("model_unsupported:") ||
   detail.starts_with("other:") ||
   detail.starts_with("exited:")
+}
+
+pub fn failed_continue(turn : base_codec::Json) -> Bool {
+  if !opt_str_eq(sessions_core::str_of(sessions_core::jget(turn, "outcome")), "failed") {
+    return false
+  }
+  if !is_missing_or_null(sessions_core::jget(turn, "declared")) {
+    return false
+  }
+  let detail = sessions_core::text_of(turn, "detail")
+  detail.starts_with("rate_limit:") ||
+  detail.starts_with("blocked:") ||
+  detail.starts_with("denied:") ||
+  detail.starts_with("context:")
 }
 
 /// A turn Codex's backend refused with nothing but `{"detail":"Bad Request"}` (FB-26).
@@ -374,7 +429,7 @@ pub fn cut_off_by_restart(turn : base_codec::Json) -> Bool {
 }
 
 pub fn retryable(turn : base_codec::Json) -> Bool {
-  failed_again(turn) || given_up(turn) || cut_off_by_restart(turn)
+  failed_again(turn) || failed_continue(turn) || given_up(turn) || cut_off_by_restart(turn)
 }
 
 /// `actor.ts` `retryAfter`.
@@ -445,14 +500,8 @@ pub fn working_json(w : Working) -> base_codec::Json {
 
 pub fn working_of(v : base_codec::Json) -> Working {
   let ts = sessions_core::field_of(v, "ts")
-  let first_ts = match sessions_core::jget(v, "firstTs") {
-    Some(f) => f
-    None => ts
-  }
-  let since = match sessions_core::num_of(sessions_core::jget(v, "since")) {
-    Some(n) => n
-    None => 0.0
-  }
+  let first_ts = (sessions_core::jget(v, "firstTs")).unwrap_or(ts)
+  let since = (sessions_core::num_of(sessions_core::jget(v, "since"))).unwrap_or(0.0)
   Working::{
     connect: sessions_core::text_of(v, "connect"),
     channel: sessions_core::text_of(v, "channel"),

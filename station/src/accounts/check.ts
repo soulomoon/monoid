@@ -50,6 +50,9 @@ const optional = (v: unknown, type: "string" | "boolean" | "number", what: strin
 /// Throws what parse_config refuses in `raw` (config.json as written); `data` is the data directory homes are under.
 export function checkConfig(raw: any, _data: string, services: ServiceRegistry = DEFAULT_SERVICES): void {
   if (!isObject(raw)) throw new Error(`invalid type: ${describe(raw)}, expected struct RawConfig`);
+  if (raw.machine !== undefined && raw.machine !== null) {
+    variant(raw.machine, ["personal", "dedicated"], "a machine role");
+  }
   // The device tools' access (src/device/tools.ts).
   if (raw.tools !== undefined && raw.tools !== null) {
     if (!isObject(raw.tools)) throw new Error(`invalid type: ${describe(raw.tools)}, expected struct RawTools`);
@@ -118,12 +121,17 @@ export function checkConfig(raw: any, _data: string, services: ServiceRegistry =
       variant(p.access.kind, ACCESS_KINDS, "an access kind");
       for (const f of ["key", "provider", "endpoint", "protocol", "service"]) optional(p.access[f], "string", "a string");
     }
-    for (const f of ["machine", "backgroundOnMessage", "fast", "enabled", "newAccountProtection", "directQuota"]) optional(p[f], "boolean", "a boolean");
+    for (const f of ["machine", "backgroundOnMessage", "claudeArtifacts", "fast", "enabled", "newAccountProtection", "directQuota"]) optional(p[f], "boolean", "a boolean");
     optional(p.name, "string", "a string");
     optional(p.model, "string", "a string");
     if (p.maxConcurrentSessions !== undefined && p.maxConcurrentSessions !== null) {
       if (typeof p.maxConcurrentSessions !== "number" || !Number.isInteger(p.maxConcurrentSessions) || p.maxConcurrentSessions < 0) {
         throw new Error(`profile ${p.id}: maxConcurrentSessions must be a non-negative integer`);
+      }
+    }
+    if (p.priority !== undefined && p.priority !== null) {
+      if (typeof p.priority !== "number" || !Number.isInteger(p.priority) || p.priority < 0) {
+        throw new Error(`profile ${p.id}: priority must be a non-negative integer`);
       }
     }
     if (p.models !== undefined && p.models !== null && (!Array.isArray(p.models) || p.models.some((m: unknown) => typeof m !== "string"))) {
@@ -155,6 +163,8 @@ export function checkConfig(raw: any, _data: string, services: ServiceRegistry =
       const source = provider === undefined ? undefined : find(provider);
       if (!source) throw new Error(`profile ${p.id}: api-provider needs a known provider`);
       if (endpoints(source, endpoint, protocol) === undefined) throw new Error(`profile ${p.id}: ${source.name} needs an endpoint address`);
+      // A server the station starts itself: where it listens is the station's to choose, and it asks for no key.
+      if (source.served && (access?.endpoint !== undefined || access?.protocol !== undefined || String(access?.key ?? "").trim() !== "")) throw new Error(`profile ${p.id}: ${source.name} is started by the station and takes no endpoint, protocol or key`);
     } else if (runtimes.length === 0) {
       throw new Error(`profile ${p.id}: ${kind} needs a runtime (claude, codex or dsh)`);
     }
@@ -206,10 +216,8 @@ export function checkConfig(raw: any, _data: string, services: ServiceRegistry =
   const decisions = raw.automaticDecisions;
   if (decisions !== undefined && decisions !== null) checkAutomaticDecisions(decisions);
 
-  // `raw.readers` (src/read/reader-select.ts) is intentionally left unchecked here so invalid values,
-  // unknown mode keys, or non-object shapes never block `ConfigFile.update` on unrelated settings
-  // (language, channel, connects, etc.); `resolveReaderEngine` safely ignores unknown keys and
-  // falls back to `"mb"` with a deduplicated warning on invalid values.
+  // `raw.readers` is an old key that chose the reader's engine: nothing reads it any more, and it is left unchecked so
+  // a config.json that still has it (`{"*": "mb"}` and the like) starts as any other.
 }
 
 /// decision.rs `AutomaticDecisions` as serde reads it: `{completion?: {enabled?: bool, model?: string|null}}`, nothing

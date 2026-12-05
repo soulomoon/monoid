@@ -1,5 +1,5 @@
-// The network's faults and a child's stalled stdin as the MoonBit program runs the station (station/mb
-// src/station_main), held through `stillfail-reader run` itself with the launcher's descriptors, never the TypeScript
+// The network's faults and a child's stalled stdin as the full Pion station runs (`stillfail-station-pion run`, given by
+// STILLFAIL_MB_STATION_BIN: test/mb-harness.ts) with the launcher's descriptors, never the TypeScript
 // station, every program run with a PATH that names no Node:
 // - a config.json whose `cloudEntry` is not right refused in presence.json's words, no socket dialed past it
 //   (cloud-transport.test.ts's "public presence reports an invalid entry and connects after its config is corrected";
@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { mbStationBinary } from "./mb-harness.ts";
+import { NO_STATION, mbStationBinary } from "./mb-harness.ts";
 import { loadMesh, type Connection } from "../src/mesh/native.ts";
 import { Reader } from "../src/mesh/wire.ts";
 import { GrantKey } from "./fake-control-plane.ts";
@@ -36,7 +36,7 @@ const addon = (() => {
     return null;
   }
 })();
-const skip = binary === null ? "the MoonBit program (stillfail-reader) is not built here"
+const skip = binary === null ? NO_STATION
   : process.platform === "win32" ? "the launcher's descriptors and signals are Unix's"
   : false;
 const skipMesh = skip !== false ? skip : addon === null ? "the mesh addon is not built here (scripts/native.ts run mesh)" : false;

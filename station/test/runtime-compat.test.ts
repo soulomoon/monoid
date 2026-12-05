@@ -150,3 +150,280 @@ test("an agentIdentity naming a runtime an older core does not know is left out 
   const sent = json(200, JSON.stringify(hits));
   assert.equal(runtimeCompatible(request("/search", modern), sent), sent);
 });
+
+test("runtime-compat projects overview-patch identically to full overview for pre-Kiro and pre-profile-services clients", async () => {
+  const { Events } = await import("../src/api/events.ts");
+  const { settle, testClock } = await import("./hub-fakes.ts");
+  const preKiroKinds = RUNTIME_KINDS.filter((k) => k !== "kiro");
+  const preKiroHeaders = { "stillfail-runtimes": preKiroKinds.join(","), "stillfail-profile-services": "1" };
+  const noServicesHeaders = { "stillfail-runtimes": preKiroKinds.join(",") };
+
+  const baseOverview = () => {
+    const v = structuredClone(data);
+    v.disabledRuntimes = ["claude", "kiro"];
+    v.profiles.push(
+      { ...structuredClone(v.profiles[0]), id: "kiro-1", runtime: "kiro", runtimes: ["kiro"] },
+      { ...structuredClone(v.profiles[0]), id: "svc-1", runtime: null, runtimes: [], access: { kind: "service", key: "", service: "colab" }, service: "colab" },
+      { ...structuredClone(v.profiles[0]), id: "jev-1", runtime: null, runtimes: [] },
+    );
+    v.logins = [
+      { id: "l-claude", runtime: "claude" },
+      { id: "l-kiro", runtime: "kiro" },
+      { id: "l-svc", runtime: null, service: "colab" },
+    ];
+    v.move = { state: "idle" };
+    return v;
+  };
+
+  const applyPatch = (base: Record<string, unknown>, patch: { set?: Record<string, unknown>; del?: string[] }) => {
+    const next: Record<string, unknown> = { ...base };
+    if (patch.set) for (const [k, v] of Object.entries(patch.set)) next[k] = v;
+    if (patch.del) for (const k of patch.del) delete next[k];
+    return next;
+  };
+
+  const readFrames = (body: AsyncIterable<Buffer>) => {
+    const it = body[Symbol.asyncIterator]();
+    const got: { id?: string; event: string; data: any }[] = [];
+    let buf = "";
+    const done = (async () => {
+      for (;;) {
+        const next = await it.next();
+        if (next.done) break;
+        buf += next.value.toString("utf8");
+        for (let at; (at = buf.indexOf("\n\n")) >= 0; ) {
+          const raw = buf.slice(0, at);
+          buf = buf.slice(at + 2);
+          let id: string | undefined;
+          let event = "";
+          let payload = "";
+          for (const line of raw.split("\n")) {
+            if (line.startsWith("id: ")) id = line.slice(4);
+            else if (line.startsWith("event: ")) event = line.slice(7);
+            else if (line.startsWith("data: ")) payload = line.slice(6);
+          }
+          if (event) got.push({ id, event, data: JSON.parse(payload) });
+        }
+      }
+    })();
+    return { got, stop: async () => { await it.return?.(); await done; } };
+  };
+
+  for (const [label, headers] of [["pre-kiro", preKiroHeaders], ["no-profile-services", noServicesHeaders]] as const) {
+    let current = baseOverview();
+    const time = testClock();
+    const events = new Events({
+      readers: { read: async (op: string) => (op === "sharedOf" ? JSON.stringify({ rows: [], scope: null }) : "[]") } as any,
+      said: () => [],
+      subscribe: () => () => {},
+      host: async () => ({ cpu: 1 }),
+      jobLog: () => null,
+      logNow: async () => null,
+      sessionExists: () => true,
+      clock: time.clock,
+    });
+    events.follow({ overview: async () => structuredClone(current) });
+    const vPatch = { ...viewer, device: `dev-patch-${label}` };
+    const vFull = { ...viewer, device: `dev-full-${label}` };
+
+    const rawPatch = await events.open(vPatch, "en", false, [], [], null, false, [], false, null, true);
+    const rawFull = await events.open(vFull, "en", false, [], [], null, false, [], false, null, false);
+    const compatPatch = runtimeCompatible(request("/events", headers), rawPatch);
+    const compatFull = runtimeCompatible(request("/events", headers), rawFull);
+    const rPatch = readFrames(compatPatch.body as AsyncIterable<Buffer>);
+    const rFull = readFrames(compatFull.body as AsyncIterable<Buffer>);
+
+    // 1. Baseline full overview
+    events.overviewChanged();
+    await settle();
+    const baseFromPatch = rPatch.got.find((e) => e.event === "overview")?.data;
+    const baseFromFull = rFull.got.find((e) => e.event === "overview")?.data;
+    assert.ok(baseFromPatch && baseFromFull, `${label}: baseline overviews delivered`);
+    assert.equal(JSON.stringify(baseFromPatch), JSON.stringify(baseFromFull), `${label}: baseline byte-identical`);
+
+    // 2. Mutate profiles (add another kiro + claude profile), logins, disabledRuntimes, counts, and delete `move`
+    const updated = baseOverview();
+    updated.counts = { sessions: 42, running: 3, warm: 5 };
+    updated.disabledRuntimes = ["codex", "kiro"];
+    updated.profiles.push(
+      { ...structuredClone(data.profiles[0]), id: "kiro-2", runtime: "kiro", runtimes: ["kiro"] },
+      { ...structuredClone(data.profiles[0]), id: "claude-2", runtime: "claude", runtimes: ["claude"] },
+    );
+    updated.logins.push({ id: "l-kiro-2", runtime: "kiro" });
+    delete updated.move;
+    current = updated;
+    events.overviewChanged();
+    await settle();
+
+    const patches = rPatch.got.filter((e) => e.event === "overview-patch");
+    const fulls = rFull.got.filter((e) => e.event === "overview");
+    assert.equal(patches.length, 1, `${label}: opted-in client received overview-patch`);
+    assert.equal(fulls.length, 2, `${label}: legacy full client received second full overview`);
+
+    const applied = applyPatch(baseFromPatch, patches[0]!.data);
+    const fullAfter = fulls[1]!.data;
+    assert.equal(JSON.stringify(applied), JSON.stringify(fullAfter), `${label}: patched overview is byte-for-byte identical to full projected overview`);
+    assert.ok(!JSON.stringify(applied).includes('"kiro"'), `${label}: kiro runtime is completely filtered out`);
+
+    const beforeShape = SHAPES.RuntimeKind;
+    SHAPES.RuntimeKind = { kind: "enum", values: [...preKiroKinds], default: null, client: beforeShape.client, doc: beforeShape.doc };
+    try {
+      const checked = conform("Overview", applied);
+      assert.ok("ok" in checked, `${label}: patched overview conforms to pre-Kiro schema (${"error" in checked ? checked.error : ""})`);
+    } finally {
+      SHAPES.RuntimeKind = beforeShape;
+    }
+
+    await Promise.all([rPatch.stop(), rFull.stop()]);
+  }
+});
+
+test("runtimeCompatible /events frameOnce caches by (vocabulary, event, data) without id: and preserves each frame's id", async () => {
+  const preKiroKinds = RUNTIME_KINDS.filter((k) => k !== "kiro");
+  const req = {
+    method: "GET",
+    path: "/events",
+    query: {},
+    headers: {
+      "stillfail-runtimes": preKiroKinds.join(","),
+      "stillfail-profile-services": "1",
+    },
+    body: Buffer.alloc(0),
+    lang: "zh" as const,
+    viewer: { email: "a@example.com", workspace: "ws-1", sub: "u1", role: "owner", home: true, device: "dev-1" } as any,
+  };
+
+  type Relayed = AsyncIterableIterator<Buffer> & { relay?: (send: (text: string) => void, ended: () => void) => void };
+  const makeStream = () => {
+    let emit: ((text: string) => void) | null = null;
+    const body: Relayed = {
+      [Symbol.asyncIterator]: () => body,
+      next: async () => ({ done: true, value: undefined }),
+      return: async () => ({ done: true, value: undefined }),
+      relay: (send) => { emit = send; },
+    };
+    const compat = runtimeCompatible(req as any, { status: 200, headers: { "content-type": "text/event-stream" }, body });
+    const received: string[] = [];
+    (compat.body as Relayed).relay!((text) => received.push(text), () => {});
+    return { send: (text: string) => emit!(text), received };
+  };
+
+  const s1 = makeStream();
+  const s2 = makeStream();
+
+  // Unique payload per test run so no prior cache entry interferes.
+  const patchData = JSON.stringify({
+    set: {
+      profiles: [
+        { id: "p-claude-cache", runtime: "claude", runtimes: ["claude"] },
+        { id: "p-kiro-cache", runtime: "kiro", runtimes: ["kiro"] },
+      ],
+    },
+  });
+  const sessData = JSON.stringify({ key: "k-kiro-cache", runtime: "kiro" });
+
+  let parses = 0;
+  const origParse = JSON.parse;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parses++;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    s1.send(`id: run.101\nevent: overview-patch\ndata: ${patchData}\n\n`);
+    s2.send(`id: run.102\nevent: overview-patch\ndata: ${patchData}\n\n`);
+    s2.send(`id: run.101\nevent: overview-patch\ndata: ${patchData}\n\n`);
+    assert.equal(parses, 1, "identical overview-patch data across differing ids parses only once");
+    assert.ok(s1.received[0]!.startsWith("id: run.101\nevent: overview-patch\ndata: "));
+    assert.ok(s2.received[0]!.startsWith("id: run.102\nevent: overview-patch\ndata: "));
+    assert.ok(!s1.received[0]!.includes('"kiro"') && !s2.received[0]!.includes('"kiro"'));
+    assert.equal(s1.received[0], s2.received[1], "matching id reuses cached string output");
+
+    s1.send(`id: run.201\nevent: session\ndata: ${sessData}\n\n`);
+    s2.send(`id: run.202\nevent: session\ndata: ${sessData}\n\n`);
+    assert.equal(parses, 2, "omitted session across differing ids parses only once");
+    assert.equal(s1.received[1], 'id: run.201\nevent: session-removed\ndata: {"key":"k-kiro-cache"}\n\n');
+    assert.equal(s2.received[2], 'id: run.202\nevent: session-removed\ndata: {"key":"k-kiro-cache"}\n\n');
+  } finally {
+    JSON.parse = origParse;
+  }
+});
+
+test("invariant: an older client advertising a subset of RUNTIME_KINDS on GET /events?overviewPatch=1 still receives overview-patch", async () => {
+  const { Events } = await import("../src/api/events.ts");
+  const { routes } = await import("../src/api/routes/events.ts");
+  const { settle, testClock } = await import("./hub-fakes.ts");
+  // Drop the newest runtime (and omit profile-services) so any future RUNTIME_KINDS addition or capability gate
+  // regression immediately fails CI instead of silently degrading older clients to full overview pushes.
+  const olderRuntimes = RUNTIME_KINDS.slice(0, -1);
+  const newestRuntime = RUNTIME_KINDS.at(-1)!;
+  let count = 1;
+  const time = testClock();
+  const events = new Events({
+    readers: { read: async (op: string) => (op === "sharedOf" ? JSON.stringify({ rows: [], scope: null }) : "[]") } as any,
+    said: () => [],
+    subscribe: () => () => {},
+    host: async () => ({ cpu: 1 }),
+    jobLog: () => null,
+    logNow: async () => null,
+    sessionExists: () => true,
+    clock: time.clock,
+  });
+  events.follow({
+    overview: async () => ({
+      counts: { running: count },
+      disabledRuntimes: [olderRuntimes[0], newestRuntime],
+      profiles: [
+        { id: "p-old", runtime: olderRuntimes[0] },
+        { id: "p-new", runtime: newestRuntime },
+      ],
+    }),
+  });
+  const handler = routes({ events, sessionExists: () => true } as any)[0]!.handle;
+  const req = {
+    method: "GET",
+    path: "/events",
+    query: [["overviewPatch", "1"]],
+    headers: { "stillfail-runtimes": olderRuntimes.join(",") },
+    body: Buffer.alloc(0),
+    lang: "zh" as const,
+    viewer: { email: "a@example.com", workspace: "ws-1", sub: "u1", role: "owner", home: true, device: "dev-old" } as any,
+  };
+  const answer = runtimeCompatible(req as any, await handler(req as any, [] as any));
+  assert.equal(answer.status, 200);
+  const it = (answer.body as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
+  const got: { event: string; data: any }[] = [];
+  let buf = "";
+  const reading = (async () => {
+    for (;;) {
+      const next = await it.next();
+      if (next.done) break;
+      buf += next.value.toString("utf8");
+      for (let at; (at = buf.indexOf("\n\n")) >= 0; ) {
+        const raw = buf.slice(0, at);
+        buf = buf.slice(at + 2);
+        let event = "";
+        let payload = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event: ")) event = line.slice(7);
+          else if (line.startsWith("data: ")) payload = line.slice(6);
+        }
+        if (event) got.push({ event, data: JSON.parse(payload) });
+      }
+    }
+  })();
+
+  events.overviewChanged();
+  await settle();
+  count = 2;
+  events.overviewChanged();
+  await settle();
+
+  assert.equal(got.filter((e) => e.event === "overview").length, 1, "baseline only; older client must not fall back to full overview");
+  const patches = got.filter((e) => e.event === "overview-patch");
+  assert.equal(patches.length, 1, "older client must receive overview-patch on subsequent update");
+  assert.equal(patches[0]!.data.set.counts.running, 2);
+  assert.ok(!JSON.stringify(got).includes(`"${newestRuntime}"`), "newest unknown runtime stays projected out");
+
+  await it.return?.();
+  await reading;
+});

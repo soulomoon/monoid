@@ -44,10 +44,23 @@ export type Release = {
   included?: ReleaseIncludedRef;
 };
 
+/// A rescue daemon platform build in `rescue.json` (independent slow release channel).
+export type RescueBuild = { file: string; sha256: string; size: number };
+
+/// A rescue release's signed words, as `scripts/release-sign.ts rescue` writes them.
+export type RescueRelease = {
+  kind: "stillfail-rescue-release";
+  version: string;
+  build: number;
+  commit: string;
+  builds: Record<string, RescueBuild>;
+};
+
 export class Unverified extends Error {}
 
 const SHA = /^[0-9a-f]{64}$/;
 const INCLUDED_FILE = /^station\/included\/[0-9]+-[0-9a-f]{16}\.json$/;
+const RESCUE_FILE = /^rescue\/stillfail-rescue-[0-9.]+-(darwin-arm64|linux-x64|linux-arm64|win32-x64|win32-arm64)(\.exe)?$/;
 
 const publicKey = (raw: string) => createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(raw, "base64").toString("base64url") }, format: "jwk" });
 
@@ -93,6 +106,22 @@ export function verifyFeed(feed: any, trusted: Map<string, string> = trustedKeys
       throw new Unverified("the release's included manifest is not well formed");
   }
   return r as Release;
+}
+
+/// The rescue daemon slow-channel feed (`rescue.json`), verified with the same Ed25519 release keys.
+export function verifyRescueFeed(feed: any, trusted: Map<string, string> = trustedKeys()): RescueRelease {
+  const r = verifySigned(feed, trusted);
+  if (r?.kind !== "stillfail-rescue-release" || typeof r.version !== "string" || !Number.isSafeInteger(r.build) || r.build <= 0 || typeof r.builds !== "object" || r.builds === null)
+    throw new Unverified("the release's words are not a rescue release");
+  if (!new RegExp(`^0\\.\\d+\\.${r.build}$`).test(r.version) || (feed.version !== undefined && feed.version !== r.version))
+    throw new Unverified("the rescue feed's version is not the signed one");
+  const entries = Object.entries<any>(r.builds);
+  if (entries.length === 0) throw new Unverified("the rescue release has no platform builds");
+  for (const [p, b] of entries) {
+    if (typeof b?.file !== "string" || !RESCUE_FILE.test(b.file) || !SHA.test(b?.sha256 ?? "") || !Number.isSafeInteger(b?.size) || b.size <= 0)
+      throw new Unverified(`the rescue release's ${p} build is not well formed`);
+  }
+  return r as RescueRelease;
 }
 
 /// Whether going from the release built `current` (from `installed`'s channel) to `release` on `channel` is allowed: a

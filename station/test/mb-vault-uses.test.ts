@@ -1,4 +1,4 @@
-// The MoonBit program in the vault use reader's place (station/mb, src/vaultuses; vault/use-reader-mb.ts) prepares and
+// The reader in the vault use reader's place (stillfail-pion; vault/use-reader-mb.ts) prepares and
 // reads as the use index worker did (test/workers/use-index-worker.ts): step by step the same answers and the same lookups (exceptional bodies read as
 // JavaScript reads them: duplicate keys, lone surrogates, NULs in keys, odd times), the pending lookup and the
 // recovery lookup alike, and the same pages through `UseIndex`, for identities with lone surrogates too.
@@ -8,12 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { backfillPendingPreparation, initializePendingIndex } from "../src/vault/pending-index.ts";
 import { backfillReboxIndex, initializeReboxIndex } from "../src/vault/rebox-index.ts";
 import { backfillNextWorkspace, backfillUsePreparation, initializeUseIndex, tryReadUses, UseIndex } from "../src/vault/use-index.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 const fields = [
   '"vault":"v","at":20', '"vault":"wrong","vault":"v","at":21', '"vault":"v","at":99,"at":19', '"vault":"v","vault":"wrong","at":100',
@@ -63,8 +63,8 @@ const reads = [
   { id: 7, ws: "x", vault: "v", owner: null, limit: 50 },
 ];
 
-test("the MoonBit program prepares and reads the vault's uses, pending and recovery lookups as the TypeScript does", async () => {
-  assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+test("the reader prepares and reads the vault's uses, pending and recovery lookups as the TypeScript does", async () => {
+  assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
   const ts = store(), mb = store();
   const program = new MbProcess(binary!, ["--builder", "vault-uses", "--db", mb.path]);
   const ask = (op: string, q?: object) => new Promise<Record<string, unknown>>((resolve) => { program.once("message", resolve); program.postMessage({ op, ...(q ? { q } : {}) }); });
@@ -107,7 +107,7 @@ test("the MoonBit program prepares and reads the vault's uses, pending and recov
   }
 });
 
-test("UseIndex reads through the MoonBit program what it reads on its own", async () => {
+test("UseIndex reads through the reader what it reads on its own", async () => {
   assert.notEqual(binary, null);
   const f = store(), mem = store();
   const index = new UseIndex(f.db);

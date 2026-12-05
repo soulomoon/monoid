@@ -39,7 +39,7 @@
 //   iroh.bind {relayUrls, lookup, dht?, relayOnly, alpns: [hex]} + key → {id}; iroh.connect {id, addr, additional: [hex]} +
 //     alpn → {id}; iroh.accept {id} → {id, alpn: hex} (the next connection coming, its handshake done; {end} once the
 //     endpoint is gone); iroh.networkChange {id}; iroh.setRelayEntries {id, entries}; iroh.disabledRelays {id, peer, relays};
-//     iroh.insertRelay {id, url}; iroh.removeRelay {id, url}; iroh.close {id}
+//     iroh.insertRelay {id, url, token?}; iroh.removeRelay {id, url}; iroh.close {id}
 //   conn.openBi / conn.acceptBi / conn.openUni {id} → {id} (acceptBi: {end} once gone); conn.closed {id} → reason;
 //     conn.close {id, code, reason}
 //   istream.read {id} → bytes or {end}; istream.write {id} + bytes; istream.finish {id}; istream.stopped {id} → {code};
@@ -63,7 +63,7 @@ import { FileSource } from "../file-source.ts";
 import { HostError } from "../error.ts";
 import type { CloseReason, Iroh, IrohAddr, IrohConnection, IrohEndpoint, IrohPath, IrohStats, IrohStream } from "../iroh.ts";
 import { createAccessCache } from "../iroh-access.ts";
-import { SOCKET_PING, SOCKET_PING_MS, type DbRange, type Host, type HttpRequest, type HttpResponse, type LoopbackRequest, type Pull, type Sql, type SqlRow, type SqlValue, type StreamResponse, type TcpConnection, type SqlError, type Unzstd, sqlError } from "../host.ts";
+import { SOCKET_PING, SOCKET_PING_MS, type DbRange, type DuplexSocket, type Host, type HttpRequest, type HttpResponse, type LoopbackRequest, type Pull, type Sql, type SqlRow, type SqlValue, type StreamResponse, type TcpConnection, type SqlError, type Unzstd, sqlError } from "../host.ts";
 import type { ClientId, CoreMessage } from "../protocol.ts";
 import { t } from "../i18n.ts";
 import { service } from "../trace.ts";
@@ -97,6 +97,7 @@ export class Bridge {
   #next = 1;
   readonly #waiting = new Map<number, Waiting>();
   readonly #orphanedBinds = new Set<number>();
+  readonly #orphanedStreams = new Set<number>();
 
   constructor(native: Native) {
     this.native = native;
@@ -104,10 +105,10 @@ export class Bridge {
 
   /// Operation `op`; interrupted, its answer is let go. A fetch and a dial (iroh.connect) are also cancelled in the
   /// shell: dropping only this waiter would leave its HTTP exchange alive through every subsequent retry on a weak
-  /// network, and a dial retransmitting for ten minutes. An interrupted `iroh.bind` cannot be cancelled mid-flight,
-  /// so its late handle is closed and forgotten as soon as the shell completes it. `givenUp`: once it succeeds, the
-  /// call is cancelled in the shell (`fetch.cancel`) and its answer still waited for, the cancellation's error or what
-  /// came first.
+  /// network, and a dial retransmitting for ten minutes. An interrupted `iroh.bind` or stream open/accept cannot be
+  /// cancelled mid-flight, so its late handle is closed/reset as soon as the shell completes it. `givenUp`: once it
+  /// succeeds, the call is cancelled in the shell (`fetch.cancel`) and its answer still waited for, the cancellation's
+  /// error or what came first.
   call(op: string, json: unknown, bytes: Uint8Array | null = null, givenUp?: Effect.Effect<void>): Effect.Effect<Answer, HostError> {
     return Effect.suspend(() => {
       const id = this.#next++;
@@ -120,6 +121,7 @@ export class Bridge {
           if (this.#waiting.delete(id)) {
             if (op === "fetch" || op === "iroh.connect") cancel();
             else if (op === "iroh.bind") this.#orphanedBinds.add(id);
+            else if (op === "conn.openBi" || op === "conn.openUni" || op === "conn.acceptBi") this.#orphanedStreams.add(id);
           }
         });
       });
@@ -150,6 +152,15 @@ export class Bridge {
           }
         } catch {
           // Ignore malformed JSON from a late orphaned bind answer.
+        }
+      } else if (this.#orphanedStreams.delete(id) && error === null && json !== null && json !== "") {
+        try {
+          const parsed = JSON.parse(json) as { id?: unknown };
+          if (typeof parsed?.id === "number") {
+            this.native.call(this.#next++, "istream.reset", JSON.stringify({ id: parsed.id, code: 0 }), null);
+          }
+        } catch {
+          // Ignore malformed JSON from a late orphaned stream answer.
         }
       }
       return;
@@ -239,6 +250,41 @@ export class BridgeHost implements Host {
     return null;
   }
 
+  /// The shell's Argon2id (`crypto.argon2id`), until it says it has none.
+  #argon2 = true;
+  argon2id(password: Uint8Array, salt: Uint8Array, opts: { iterations: number; memoryKiB: number; parallelism: number; length: number }): Uint8Array | null {
+    if (!this.#argon2) return null;
+    try {
+      const out = this.#bridge.sync("crypto.argon2id", {
+        password: hex(password),
+        salt: hex(salt),
+        iterations: opts.iterations,
+        memoryKiB: opts.memoryKiB,
+        parallelism: opts.parallelism,
+        length: opts.length,
+      });
+      if (typeof out === "string") return unhex(out);
+    } catch {
+      // A shell from before it.
+    }
+    this.#argon2 = false;
+    return null;
+  }
+
+  /// The shell's PBKDF2-HMAC-SHA256 (`crypto.pbkdf2Sha256`), until it says it has none.
+  #pbkdf2 = true;
+  pbkdf2Sha256(password: Uint8Array, salt: Uint8Array, iterations: number, length: number): Uint8Array | null {
+    if (!this.#pbkdf2) return null;
+    try {
+      const out = this.#bridge.sync("crypto.pbkdf2Sha256", { password: hex(password), salt: hex(salt), iterations, length });
+      if (typeof out === "string") return unhex(out);
+    } catch {
+      // A shell from before it.
+    }
+    this.#pbkdf2 = false;
+    return null;
+  }
+
   /// The shell's Ed25519 (`ed25519.sign`), until it says it has none.
   #signs = true;
   ed25519Sign(seed: Uint8Array, message: Uint8Array): { publicKey: Uint8Array; signature: Uint8Array } | null {
@@ -302,6 +348,23 @@ export class BridgeHost implements Host {
       // The host's ping.
       yield* Effect.forkScoped(Effect.forever(laterSleep(SOCKET_PING_MS).pipe(Effect.andThen(Effect.ignore(bridge.call("ws.send", { id, text: SOCKET_PING }), { log: "Unhandled", message: "socket pinged" })))));
       return { take: Effect.map(bridge.call("ws.next", { id }), (a) => ((a.json as J)?.end === true ? null : String((a.json as J).text))) };
+    });
+  }
+
+  websocketDuplex(url: string, protocols: string[]): Effect.Effect<DuplexSocket, HostError, Scope.Scope> {
+    const bridge = this.#bridge;
+    return Effect.gen(function* () {
+      const opened = yield* Effect.acquireRelease(bridge.call("ws.open", { url, protocols, binary: true }), (a) => Effect.ignore(bridge.call("ws.close", { id: (a.json as J).id }), { log: "Unhandled", message: "socket closed" }));
+      const id = (opened.json as J).id as number;
+      return {
+        take: Effect.map(bridge.call("ws.next", { id }), ({ json, bytes }) => {
+          const frame = json as J;
+          if (frame.end === true) return null;
+          if (frame.binary === true) return bytes ?? new Uint8Array();
+          return String(frame.text);
+        }),
+        send: (frame) => Effect.asVoid(typeof frame === "string" ? bridge.call("ws.send", { id, text: frame }) : bridge.call("ws.send", { id }, frame)),
+      };
     });
   }
 
@@ -676,11 +739,14 @@ export function bridgeIroh(bridge: Bridge, now?: () => number): Iroh {
         if (endpointClosed) return;
         void bridge.sync("iroh.addAddr", { id, addr });
       },
-      networkChange: () =>
+      networkChange: (reconnectRelays?: boolean) =>
         Effect.suspend(() =>
           endpointClosed
             ? Effect.void
-            : Effect.ensuring(Effect.ignore(bridge.call("iroh.networkChange", { id }), { log: "Unhandled", message: "network change told" }), Effect.sync(access.clear)),
+            : Effect.ensuring(
+                Effect.ignore(bridge.call("iroh.networkChange", reconnectRelays ? { id, reconnectRelays: true } : { id }), { log: "Unhandled", message: "network change told" }),
+                Effect.sync(access.clear),
+              ),
         ),
       relayStatus: () => (endpointClosed ? [] : access.readStatus()),
       dhtSaid: (keep) => (bridge.sync("dht.said", { keep }) as ReturnType<NonNullable<IrohEndpoint["dhtSaid"]>> | null) ?? { lines: [], dropped: 0 },
@@ -720,11 +786,11 @@ export function bridgeIroh(bridge: Bridge, now?: () => number): Iroh {
             ? Effect.fail(new HostError("the endpoint is closed"))
             : Effect.asVoid(bridge.call("iroh.disabledRelays", { id, peer, relays })),
         ),
-      insertRelay: (url) =>
+      insertRelay: (url, token) =>
         Effect.suspend(() =>
           endpointClosed
             ? Effect.fail(new HostError("the endpoint is closed"))
-            : Effect.ensuring(Effect.asVoid(bridge.call("iroh.insertRelay", { id, url })), Effect.sync(access.clear)),
+            : Effect.ensuring(Effect.asVoid(bridge.call("iroh.insertRelay", { id, url, ...(token ? { token } : {}) })), Effect.sync(access.clear)),
         ),
       removeRelay: (url) =>
         Effect.suspend(() =>
@@ -787,6 +853,7 @@ export function bridgeIroh(bridge: Bridge, now?: () => number): Iroh {
             ...(o.dht === false ? { dht: false } : {}),
             relayOnly: o.relayOnly,
             alpns: (o.alpns ?? []).map(hex),
+            ...(o.relayToken ? { relayToken: o.relayToken } : {}),
           },
           o.secretKey,
         ),
@@ -811,11 +878,12 @@ export function startBridged(native: Native, cloudOrigin: string, beta: boolean,
   const ready = Core.create(host, { iroh: bridgeIroh(bridge), ...(boot !== undefined ? { boot } : {}) }).then((core) => {
     // A database found damaged on the way is marked first: the core that follows makes it again (data.ts).
     core.inner.runner.onDefect = (error) => void core.inner.data.damageKept().then(() => fatal(error));
-    core.keepTime();
+    if (!dead) core.keepTime();
     return core;
   });
   ready.catch(fatal);
   let next = 1;
+  let closing: Promise<void> | null = null;
   let chain: Promise<unknown> = ready;
   const later = (job: (core: Core) => void) => {
     chain = chain.then(() => ready.then((core) => !dead && job(core))).catch(fatal);
@@ -869,6 +937,10 @@ export function startBridged(native: Native, cloudOrigin: string, beta: boolean,
     },
     disconnect(client: number): void {
       later((core) => core.disconnect(client));
+    },
+    close(): Promise<void> {
+      dead = true;
+      return (closing ??= ready.then((core) => core.close(), () => {}));
     },
   };
 }

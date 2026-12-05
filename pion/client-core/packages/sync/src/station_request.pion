@@ -1,0 +1,177 @@
+// A station request that can be cut short, and a request read as it comes bounded by how long it may be silent,
+// 1:1 with `client/core-ts/src/station/requests.ts` (`exchange`'s `within` of `JSON_IDLE_MS` / `BODY_IDLE_MS`, its
+// request interrupted as its fiber is): a request runs in a task of its own, so interrupting that task lets go of what
+// it holds at once (the mesh's stream reset, the shell's call given up), and whatever it answers after is not taken.
+
+import "effect"
+
+/// How long a JSON answer may be silent, before its head and between its pieces (`requests.ts` `JSON_IDLE_MS`).
+pub let JSON_IDLE_MS : Int = 60000
+
+/// How long a finite body may be silent between its pieces, and a read before its head (`requests.ts` `BODY_IDLE_MS`).
+pub let BODY_IDLE_MS : Int = 20000
+
+/// What a request read as it comes says once it was silent too long (as the transports' own failures are said).
+pub let IDLE_TIMEOUT : String = "idle_timeout"
+
+/// One request on its way (`StationTransport::request_cancelable_k`): `cancel` lets go of it, at most once. Its answer
+/// is handed on once, either what the station said or `Interrupted` where it was let go of first; nothing after.
+pub struct RequestHandle {
+  mut over : Bool
+  mut fiber : Option[effect::Fiber[Unit]]
+  mut k : Option[(effect::Exit[HttpReply]) -> Unit]
+}
+
+/// Hands `ex` on, once; the request's task and its answer's callback let go of then, so neither holds the other.
+fn RequestHandle::settle(self : RequestHandle, ex : effect::Exit[HttpReply]) -> Unit {
+  if self.over {
+    return
+  }
+  self.over = true
+  self.fiber = None
+  let k = self.k
+  self.k = None
+  match k {
+    Some(f) => f(ex)
+    None => ()
+  }
+}
+
+/// Whether it ended (answered or let go of).
+pub fn RequestHandle::is_over(self : RequestHandle) -> Bool {
+  self.over
+}
+
+/// Lets go of the request: its task interrupted (what the transport holds of it let go of as it is interrupted), its
+/// caller answered `Interrupted` now, and whatever comes of it after dropped. Again, or after its answer, nothing.
+pub fn RequestHandle::cancel(self : RequestHandle) -> Unit {
+  if self.over {
+    return
+  }
+  let fiber = self.fiber
+  self.settle(effect::Exit::Interrupted)
+  match fiber {
+    Some(f) => f.interrupt()
+    None => ()
+  }
+}
+
+/// `request_k` in a task of its own on `rt` (named `label`), so it can be cut short (`RequestHandle::cancel`). `before`:
+/// asked in that task right before it is sent; false, it is not sent and its caller answered `Interrupted`.
+pub fn StationTransport::request_cancelable_k(
+  self : StationTransport,
+  rt : effect::Runtime,
+  label : String,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  k : (effect::Exit[HttpReply]) -> Unit,
+  before : () -> Bool = fn() -> Bool { true },
+) -> RequestHandle {
+  let h = RequestHandle::{ over: false, fiber: None, k: Some(k) }
+  let fiber = rt.fork_quiet_named(label, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if h.over {
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    if !before() {
+      h.settle(effect::Exit::Interrupted)
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    (self.request_k)(method_name, path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      h.settle(ex)
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  if !h.over && !fiber.is_done() {
+    h.fiber = Some(fiber)
+  }
+  h
+}
+
+/// How long a request read as it comes may wait for its head and then between its pieces (`exchange`'s
+/// `headIdleMs` / `bodyIdleMs`; 0: as long as it takes): a JSON answer `JSON_IDLE_MS` each; else a read (`GET` or
+/// `HEAD`, not a preview's page) `BODY_IDLE_MS` for its head, any other none, and `BODY_IDLE_MS` between pieces.
+pub fn read_idle_bounds(method_name : String, path : String, json : Bool) -> (Int, Int) {
+  if json {
+    return (JSON_IDLE_MS, JSON_IDLE_MS)
+  }
+  let m = se_ascii_lower(method_name)
+  let preview = path.starts_with("/preview/") || path.starts_with("/admin/api/preview/")
+  let read = (m == "get" || m == "head") && !preview
+  (if read { BODY_IDLE_MS } else { 0 }, BODY_IDLE_MS)
+}
+
+/// Waits until the read was silent past its bound (`last[0]`: when it last said something; `headed[0]`: its head
+/// came), then fails it. While no bound holds yet (a write's head), it looks again `body_ms` later.
+fn idle_watch_k(last : Array[Int64], headed : Array[Bool], head_ms : Int, body_ms : Int, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let bound = if headed[0] { body_ms } else { head_ms }
+  let wait = if bound <= 0 {
+    body_ms
+  } else {
+    let left = last[0] + bound.to_int64() - effect::now()
+    if left <= 0L {
+      k(effect::Exit::Failed(effect::EffectError::Custom(IDLE_TIMEOUT)))
+      return
+    }
+    left.to_int()
+  }
+  // timer: a deadline on a read silent too long (`requests.ts` `within`)
+  effect::sleep_k(wait, fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => idle_watch_k(last, headed, head_ms, body_ms, k)
+      other => k(other)
+    }
+  })
+}
+
+/// `streams.read_k`, failed `IDLE_TIMEOUT` once silent past `read_idle_bounds` (the request let go of then, as its
+/// task is interrupted): a half-open connection never holds it for good; not `bounded`, as it is. Run it in the task
+/// that reads it.
+pub fn read_within_k(
+  streams : StationStreams,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  on_head : (Int, Array[(String, String)]) -> Unit,
+  on_piece : (Bytes) -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+  json : Bool = false,
+  bounded : Bool = true,
+) -> Unit {
+  // (one handed on as it comes, a preview's stream, waits as long as it is open: `requests.ts` `previewStream`)
+  if !bounded {
+    (streams.read_k)(method_name, path, headers, body, on_head, on_piece, k)
+    return
+  }
+  let (head_ms, body_ms) = read_idle_bounds(method_name, path, json)
+  // (its pieces may be handed on outside any task, as a host's callback: the clock read of the runtime itself)
+  let rt = effect::runtime()
+  let last : Array[Int64] = [rt.now()]
+  let headed : Array[Bool] = [false]
+  effect::race_first_k(
+    fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      (streams.read_k)(
+        method_name,
+        path,
+        headers,
+        body,
+        fn(s : Int, h : Array[(String, String)]) -> Unit {
+          headed[0] = true
+          last[0] = rt.now()
+          on_head(s, h)
+        },
+        fn(piece : Bytes) -> Unit {
+          last[0] = rt.now()
+          on_piece(piece)
+        },
+        done,
+      )
+    },
+    fn(done : (effect::Exit[Unit]) -> Unit) -> Unit { idle_watch_k(last, headed, head_ms, body_ms, done) },
+    k,
+  )
+}

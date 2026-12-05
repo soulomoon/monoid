@@ -1,0 +1,565 @@
+// The loopback relay of a station's logins, 1:1 with `client/core-ts/src/station/machine-logins.ts` (`Relays`,
+// `expectOf`, `isCallback`, `AFTER_MS`, `RELAY_MOST_MS`) and `client/core-ts/src/station/calls.ts`
+// `handlers.machineLoginOpen`: a login whose browser comes back to a loopback port (gcloud, aws, az…) has this device
+// listen on that port, on loopback only, from the moment it is opened here (`machineLogin.open`); the first request with
+// the login's path and state (and Host) goes to the station (`POST /machine-logins/<id>/callback`), which hands it to
+// the command; anything else is answered 404 and never sent. After it, the page is told the login is done here, and the
+// listeners close `RELAY_AFTER_MS` later, or as the login ends, or `RELAY_MOST_MS` after they opened. The listeners are
+// the host's (`ListenHost`, `core_runtime`'s `app_calls.pion`: `listen.*`); a host that cannot listen (none set, or
+// one saying so) relays nothing, and the `machineLogins` topic says `canRelay` false.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "vault_core"
+import "views"
+
+/// How long a relay stays after the callback went (for the pages that follow it).
+pub let RELAY_AFTER_MS : Int = 10000
+/// How long a relay listens at most.
+pub let RELAY_MOST_MS : Int = 900000
+
+/// A request that came to a loopback listener (`LoopbackRequest`): its number there, what it asked and its body.
+pub struct LoopbackAsked {
+  request : Int64
+  method : String
+  path : String
+  headers : Array[(String, String)]
+  body : Bytes
+}
+
+/// The host's loopback listeners (`Host.listen`, hosts/bridge.ts `listen.*`), each answered once on the core's thread.
+pub struct ListenHost {
+  /// Listens on `host` (127.0.0.1 or ::1) at `port`: the listener's id, or why not (the port taken there).
+  open_k : (Int, String, (Result[Int, String]) -> Unit) -> Unit
+  /// The next request of listener `lid`; None once it is closed.
+  next_k : (Int, (Option[LoopbackAsked]) -> Unit) -> Unit
+  /// Answers request `request` of listener `lid` (once: the connection closes after it).
+  respond : (Int, Int64, Int, Array[(String, String)], Bytes) -> Unit
+  /// Stops listener `lid`: what waits for its next request is told it ended.
+  close : (Int) -> Unit
+}
+
+/// Where a login's callback is to come (`Expect`): its port and the loopback addresses to listen on (localhost: both,
+/// for the browser may try either), its path, its state, and whether it is a form posted.
+pub struct LoginExpect {
+  port : Int
+  hosts : Array[String]
+  path : String
+  state : String
+  post : Bool
+}
+
+/// A relay listening (`#open`'s entry): its listeners, whether the callback went, its turn (one started since takes
+/// its place).
+struct LoginRelay {
+  lids : Array[Int]
+  mut relayed : Bool
+  turn : Int
+  mut serving : Int
+}
+
+/// The relays of logins this device takes the callbacks of, by `<station>\n<id>` (`Relays`).
+struct LoginRelays {
+  mut host : Option[ListenHost]
+  open : Map[String, LoginRelay]
+  /// The relays being opened, by key: the one opening and who waits for it (stopped, or the login ended, before it
+  /// opened: gone, and what it opens closed as it comes).
+  opening : Map[String, RelayWait]
+  /// Why this device could not listen for a login's callback when it was last opened here, said on its card until it
+  /// is opened again.
+  refused : Map[String, String]
+  mut turn : Int
+  /// Moved as every relay is let go of (`relays_close`: the session stops or the account goes): a listener opened, a
+  /// refusal or a request that comes of a relay begun before is closed and taken by nothing.
+  mut gen : Int
+}
+
+/// A relay being opened (`#opening`): its turn and everyone who asked for it meanwhile, each told once how it came out
+/// (the same login asked again while it opens waits for it, never opening its port a second time).
+struct RelayWait {
+  turn : Int
+  waiters : Array[(Result[Unit, protocol::CoreError]) -> Unit]
+}
+
+/// Everyone waiting on relay `w` told `r`, once.
+fn relay_told(w : RelayWait, r : Result[Unit, protocol::CoreError]) -> Unit {
+  let waiting = w.waiters.copy()
+  w.waiters.clear()
+  for i in 0..<waiting.length() {
+    (waiting[i])(r)
+  }
+}
+
+fn LoginRelays::new() -> LoginRelays {
+  LoginRelays::{ host: None, open: Map::new(), opening: Map::new(), refused: Map::new(), turn: 0, gen: 0 }
+}
+
+/// The host's loopback listeners, given once the app's host is (none: no relay, `canRelay` false).
+pub fn ClientCore::set_listen_host(self : ClientCore, host : ListenHost) -> Unit {
+  self.login_relays.host = Some(host)
+}
+
+/// Whether this device listens for a login's callback (`canRelay`: `host.listen` given).
+fn ClientCore::relay_can(self : ClientCore) -> Bool {
+  self.login_relays.host.is_some()
+}
+
+/// Of login `id` of station `st`: whether this device takes its callback now, and why it could not the last time it
+/// was opened here.
+fn ClientCore::relay_said(self : ClientCore, st : String, id : String) -> (Bool, Option[String]) {
+  let key = st + "\n" + id
+  (self.login_relays.open.contains(key), self.login_relays.refused.get(key))
+}
+
+/// `expectOf`: where a login's callback is to come, None where it names no port or no state.
+pub fn login_expect_of(login : base_codec::Json) -> Option[LoginExpect] {
+  let c = match base_codec::json_get(login, "callback") {
+    Some(base_codec::Json::Obj(fs)) => base_codec::Json::Obj(fs)
+    _ => return None
+  }
+  let port = match base_codec::json_get(c, "port") {
+    Some(base_codec::Json::Num(n, _)) => n
+    _ => return None
+  }
+  let state = match base_codec::json_get(c, "state") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return None
+  }
+  let host = match base_codec::json_get(c, "host") {
+    Some(base_codec::Json::Str(h)) => h
+    _ => "localhost"
+  }
+  let hosts = if host == "localhost" { ["127.0.0.1", "::1"] } else if host == "[::1]" || host == "::1" { ["::1"] } else { ["127.0.0.1"] }
+  let path = match base_codec::json_get(c, "path") {
+    Some(base_codec::Json::Str(p)) => p
+    _ => "/"
+  }
+  let post = match base_codec::json_get(c, "post") {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+  Some(LoginExpect::{ port: port.to_int(), hosts, path, state, post })
+}
+
+/// `isCallback`: whether a request that came to the listener is the login's callback: its Host (a page elsewhere
+/// cannot make the browser send one here: DNS rebinding), its method, its path and its state.
+pub fn login_is_callback(expect : LoginExpect, r : LoopbackAsked) -> Bool {
+  let mut host = ""
+  for h in r.headers {
+    if vault_core::js_lower(h.0) == "host" {
+      host = h.1
+      break
+    }
+  }
+  let p = expect.port.to_string()
+  let host_low = vault_core::js_lower(host)
+  if host_low != "localhost:" + p && host_low != "127.0.0.1:" + p && host_low != "[::1]:" + p {
+    return false
+  }
+  let method = vault_core::js_lower(r.method)
+  if method != (if expect.post { "post" } else { "get" }) {
+    return false
+  }
+  let at = r.path.index_of("?")
+  let path = if at < 0 { r.path } else { r.path.slice(0, at) }
+  if (if path == "" { "/" } else { path }) != expect.path {
+    return false
+  }
+  let query = if at < 0 { "" } else { r.path.slice(at + 1, r.path.length()) }
+  let state = if expect.post {
+    match views::query_param(bytes_to_str(r.body), "state") {
+      Some(s) => Some(s)
+      None => views::query_param(query, "state")
+    }
+  } else {
+    views::query_param(query, "state")
+  }
+  state == Some(expect.state)
+}
+
+/// A small page the browser is shown (`page`).
+fn relay_page(title : String, words : String) -> Bytes {
+  ("<!doctype html><meta charset=\"utf-8\"><title>" + title + "</title><body style=\"font:16px system-ui;margin:48px;color:#333\"><h1 style=\"font-size:20px\">" + title + "</h1><p>" + words + "</p></body>").to_bytes()
+}
+
+fn relay_html() -> Array[(String, String)] {
+  [("content-type", "text/html; charset=utf-8"), ("cache-control", "no-store")]
+}
+
+/// A relay's change told (`onChange`: the station's logins shown again).
+fn ClientCore::relay_changed(self : ClientCore, st : String) -> Unit {
+  self.push_machine_logins(st)
+}
+
+/// `Relays.start`: listens for login `id`'s callback of station `st`, until it is relayed (and `RELAY_AFTER_MS` after),
+/// the login ends, or `RELAY_MOST_MS`; `k` told Ok once it listens (or already did), else the refusal (no host to listen
+/// with; the port taken on this device) before anything is opened.
+fn ClientCore::relay_start(self : ClientCore, st : String, id : String, expect : LoginExpect, k : (Result[Unit, protocol::CoreError]) -> Unit) -> Unit {
+  let key = st + "\n" + id
+  let host = match self.login_relays.host {
+    Some(h) => h
+    None => {
+      k(Err(protocol::CoreError::{ code: "unsupported", message: i18n::tr_branded(self.lang, "core-logic.machineLogin.cannotRelay", self.cloud_origin) }))
+      return
+    }
+  }
+  if self.login_relays.open.contains(key) {
+    k(Ok(()))
+    return
+  }
+  // (being opened already: told with it, `#opening`)
+  match self.login_relays.opening.get(key) {
+    Some(w) => {
+      w.waiters.push(k)
+      return
+    }
+    None => ()
+  }
+  self.login_relays.turn += 1
+  let turn = self.login_relays.turn
+  let wait = RelayWait::{ turn, waiters: [k] }
+  self.login_relays.opening.set(key, wait)
+  self.relay_open_step(RelayOpening::{ st, id, key, expect, host, at: 0, lids: [], wait, turn, gen: self.login_relays.gen, epoch: self.account_epoch })
+}
+
+/// Whether what a relay was begun under stands (`gen`: no `relays_close` since; the account it was begun under).
+fn ClientCore::relay_fence(self : ClientCore, gen : Int, epoch : Int64) -> Bool {
+  self.login_relays.gen == gen && self.account_epoch == epoch
+}
+
+/// Whether relay `o` is still the one being opened for its login (not stopped, nor its login ended, nor every relay
+/// let go of, nor its account gone).
+fn ClientCore::relay_opening_stands(self : ClientCore, o : RelayOpening) -> Bool {
+  self.relay_fence(o.gen, o.epoch) && self.relay_opening_is(o.key, o.turn)
+}
+
+/// Whether the relay of `key` being opened is the one of `turn`.
+fn ClientCore::relay_opening_is(self : ClientCore, key : String, turn : Int) -> Bool {
+  match self.login_relays.opening.get(key) {
+    Some(w) => w.turn == turn
+    None => false
+  }
+}
+
+/// A relay that no longer stands as it opened: what it opened closed, nothing of it kept or said, its asker told.
+fn ClientCore::relay_open_dropped(self : ClientCore, o : RelayOpening) -> Unit {
+  for lid in o.lids {
+    (o.host.close)(lid)
+  }
+  if self.relay_opening_is(o.key, o.turn) {
+    self.login_relays.opening.remove(o.key)
+  }
+  relay_told(o.wait, Err(protocol::CoreError::{ code: "auth_stale", message: i18n::tr_branded(self.lang, "core-logic.machineLogin.cannotRelay", self.cloud_origin) }))
+}
+
+/// What `relay_open_step` carries from one address opened to the next.
+struct RelayOpening {
+  st : String
+  id : String
+  key : String
+  expect : LoginExpect
+  host : ListenHost
+  at : Int
+  lids : Array[Int]
+  /// Who waits for it to open.
+  wait : RelayWait
+  /// Its turn among the relays being opened, and what it was begun under.
+  turn : Int
+  gen : Int
+  epoch : Int64
+}
+
+/// The next of the login's loopback addresses listened on; all of them tried, the relay set going. The first address
+/// refused is this device's port taken (another program on it): what was opened closed, why said on its card; the
+/// second (::1 for localhost) may be a machine without IPv6, and is let be.
+fn ClientCore::relay_open_step(self : ClientCore, o : RelayOpening) -> Unit {
+  if o.at >= o.expect.hosts.length() {
+    self.relay_serve(o)
+    return
+  }
+  let addr = o.expect.hosts[o.at]
+  (o.host.open_k)(o.expect.port, addr, fn(got : Result[Int, String]) -> Unit {
+    // (stopped, its login ended, every relay let go of or its account gone as it opened: a listener opened closed,
+    // nothing written)
+    if !self.relay_opening_stands(o) {
+      match got {
+        Ok(lid) => (o.host.close)(lid)
+        Err(_) => ()
+      }
+      self.relay_open_dropped(o)
+      return
+    }
+    match got {
+      Ok(lid) => {
+        o.lids.push(lid)
+        self.relay_open_step(RelayOpening::{ ..o, at: o.at + 1 })
+      }
+      Err(_) => if o.at == 0 {
+        for lid in o.lids {
+          (o.host.close)(lid)
+        }
+        let why = i18n::tr(self.lang, "core-logic.machineLogin.portTaken", [("port", o.expect.port.to_string())])
+        self.login_relays.opening.remove(o.key)
+        self.login_relays.refused.set(o.key, why)
+        self.relay_changed(o.st)
+        relay_told(o.wait, Err(protocol::CoreError::{ code: "port_taken", message: why }))
+      } else {
+        self.relay_open_step(RelayOpening::{ ..o, at: o.at + 1 })
+      }
+    }
+  })
+}
+
+/// The relay set going over its listeners: each request served in turn (`serve`), the whole let go of
+/// `RELAY_MOST_MS` after (`raceFirst`), or once every listener ended.
+fn ClientCore::relay_serve(self : ClientCore, o : RelayOpening) -> Unit {
+  if !self.relay_opening_stands(o) {
+    self.relay_open_dropped(o)
+    return
+  }
+  self.login_relays.opening.remove(o.key)
+  // (one opened again while this one opened: it stands, these let go of)
+  if self.login_relays.open.contains(o.key) {
+    for lid in o.lids {
+      (o.host.close)(lid)
+    }
+    relay_told(o.wait, Ok(()))
+    return
+  }
+  self.login_relays.refused.remove(o.key)
+  let entry = LoginRelay::{ lids: o.lids, relayed: false, turn: o.turn, serving: o.lids.length() }
+  self.login_relays.open.set(o.key, entry)
+  let turn = entry.turn
+  let key = o.key
+  self.rt.after_with(RELAY_MOST_MS, fn() -> Unit { self.relay_stop_turn(key, turn) }, true, "login-relay:most")
+  for lid in o.lids {
+    self.relay_take(RelayServing::{ st: o.st, id: o.id, key: o.key, expect: o.expect, host: o.host, lid, entry, gen: o.gen, epoch: o.epoch })
+  }
+  self.relay_changed(o.st)
+  relay_told(o.wait, Ok(()))
+}
+
+/// What `relay_take` carries from one request of a listener to the next.
+struct RelayServing {
+  st : String
+  id : String
+  key : String
+  expect : LoginExpect
+  host : ListenHost
+  lid : Int
+  entry : LoginRelay
+  gen : Int
+  epoch : Int64
+}
+
+/// Whether relay `s` is still the one listening for its login, under what it was begun under.
+fn ClientCore::relay_serving_stands(self : ClientCore, s : RelayServing) -> Bool {
+  if !self.relay_fence(s.gen, s.epoch) {
+    return false
+  }
+  match self.login_relays.open.get(s.key) {
+    Some(e) => e.turn == s.entry.turn
+    None => false
+  }
+}
+
+/// The next request of one of a relay's listeners, answered; its end the end of that listener's serving (the last one
+/// ending, the relay's).
+fn ClientCore::relay_take(self : ClientCore, s : RelayServing) -> Unit {
+  (s.host.next_k)(s.lid, fn(got : Option[LoopbackAsked]) -> Unit {
+    // (a request that came after its relay stopped, was replaced or every relay was let go of: its listener closed,
+    // nothing sent on nor written)
+    if !self.relay_serving_stands(s) {
+      match got {
+        Some(_) => (s.host.close)(s.lid)
+        None => ()
+      }
+      return
+    }
+    match got {
+      Some(r) => {
+        self.relay_answer(s, r)
+        self.relay_take(s)
+      }
+      None => {
+        s.entry.serving -= 1
+        if s.entry.serving <= 0 {
+          self.relay_stop_turn(s.key, s.entry.turn)
+        }
+      }
+    }
+  })
+}
+
+/// One request answered (`answer`): after the callback went, the page saying it is done here; one not the login's
+/// callback, 404 and never sent; the callback sent to the station, its answer handed back as it said it, or 502 with
+/// why it could not be.
+fn ClientCore::relay_answer(self : ClientCore, s : RelayServing, r : LoopbackAsked) -> Unit {
+  if s.entry.relayed {
+    (s.host.respond)(s.lid, r.request, 200, relay_html(), relay_page(i18n::tr(self.lang, "core-logic.machineLogin.pageDoneTitle"), i18n::tr(self.lang, "core-logic.machineLogin.pageDone")))
+    return
+  }
+  if !login_is_callback(s.expect, r) {
+    (s.host.respond)(s.lid, r.request, 404, relay_html(), relay_page(i18n::tr(self.lang, "core-logic.machineLogin.pageNotTitle"), i18n::tr_branded(self.lang, "core-logic.machineLogin.pageNot", self.cloud_origin)))
+    return
+  }
+  s.entry.relayed = true
+  let key = s.key
+  let turn = s.entry.turn
+  self.rt.after_with(RELAY_AFTER_MS, fn() -> Unit { self.relay_stop_turn(key, turn) }, true, "login-relay:after")
+  let heads : Array[(String, base_codec::Json)] = []
+  for h in r.headers {
+    let name = vault_core::js_lower(h.0)
+    // (later of a name over earlier, `Object.fromEntries`)
+    let mut at = -1
+    for i in 0..<heads.length() {
+      if heads[i].0 == name {
+        at = i
+        break
+      }
+    }
+    if at >= 0 {
+      heads[at] = (name, base_codec::json_str(h.1))
+    } else {
+      heads.push((name, base_codec::json_str(h.1)))
+    }
+  }
+  let fs : Array[(String, base_codec::Json)] = [
+    ("method", base_codec::json_str(r.method)),
+    ("path", base_codec::json_str(r.path)),
+    ("headers", base_codec::json_obj(heads)),
+  ]
+  if r.body.length() > 0 {
+    fs.push(("body", base_codec::json_str(base_codec::base64_encode(r.body))))
+  }
+  let failed = fn(why : String) -> Unit {
+    (s.host.respond)(s.lid, r.request, 502, relay_html(), relay_page(i18n::tr(self.lang, "core-logic.machineLogin.pageFailedTitle"), relay_escape_lt(why)))
+  }
+  let sent = self.station_send_k(s.st, "POST", "/machine-logins/" + encode_uri_component(s.id) + "/callback", base_codec::json_obj(fs), "login-relay", fn(got : StationGot) -> Unit {
+    match got {
+      StationGot::Answered(status, said) =>
+      if status >= 200 && status < 300 {
+        let told : Array[(String, String)] = []
+        match base_codec::json_get(said, "headers") {
+          Some(base_codec::Json::Obj(hs)) => {
+            for h in hs {
+              match h.1 {
+                base_codec::Json::Str(v) => told.push((h.0, v))
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        let code = match base_codec::json_get(said, "status") {
+          Some(base_codec::Json::Num(n, _)) => n.to_int()
+          _ => 502
+        }
+        let body = match base_codec::json_get(said, "body") {
+          Some(base_codec::Json::Str(b)) => base_codec::base64_decode(b).unwrap_or(Bytes::new(0))
+          _ => Bytes::new(0)
+        }
+        (s.host.respond)(s.lid, r.request, code, told, body)
+      } else {
+        failed(self.station_refusal(status, said).message)
+      }
+      StationGot::NotAnswered(why) => failed(why)
+    }
+  }, on_drop=fn() -> Unit { failed(i18n::tr(self.lang, "core-misc.composer.upload_failed")) })
+  if !sent {
+    failed(i18n::tr(self.lang, "core-misc.call.waitingStation"))
+  }
+}
+
+/// `replaceAll("<", "&lt;")`.
+fn relay_escape_lt(s : String) -> String {
+  let parts = s.split("<")
+  let sb = StringBuilder::new()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_string("&lt;")
+    }
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+/// The relay of `key` stopped where it is still the one of `turn` (`stop`): its listeners closed, its card told.
+fn ClientCore::relay_stop_turn(self : ClientCore, key : String, turn : Int) -> Unit {
+  match self.login_relays.open.get(key) {
+    Some(e) => if e.turn == turn { self.relay_stop_key(key) }
+    None => ()
+  }
+}
+
+fn ClientCore::relay_stop_key(self : ClientCore, key : String) -> Unit {
+  // (one being opened goes no further: what it opens is closed as it comes)
+  self.login_relays.opening.remove(key)
+  let e = match self.login_relays.open.get(key) {
+    Some(e) => e
+    None => return
+  }
+  self.login_relays.open.remove(key)
+  match self.login_relays.host {
+    Some(h) => {
+      for lid in e.lids {
+        (h.close)(lid)
+      }
+    }
+    None => ()
+  }
+  let at = key.index_of("\n")
+  self.relay_changed(if at < 0 { key } else { key.slice(0, at) })
+}
+
+/// `Relays.stop`: login `id`'s relay of station `st` stopped.
+pub fn ClientCore::relay_stop(self : ClientCore, st : String, id : String) -> Unit {
+  self.relay_stop_key(st + "\n" + id)
+}
+
+/// `Relays.ended`: the login ended; its relay stops, unless its callback was relayed (it stays the `RELAY_AFTER_MS`
+/// after, for the pages that follow it).
+fn ClientCore::relay_ended(self : ClientCore, st : String, id : String) -> Unit {
+  self.login_relays.opening.remove(st + "\n" + id)
+  match self.login_relays.open.get(st + "\n" + id) {
+    Some(e) => if !e.relayed { self.relay_stop(st, id) }
+    None => ()
+  }
+}
+
+/// `Relays.close`: every relay let go of (the core closes, or the account goes).
+fn ClientCore::relays_close(self : ClientCore) -> Unit {
+  self.login_relays.gen += 1
+  self.login_relays.opening.clear()
+  self.login_relays.refused.clear()
+  let keys = self.login_relays.open.keys()
+  for k in keys {
+    match self.login_relays.open.get(k) {
+      Some(e) => {
+        self.login_relays.open.remove(k)
+        match self.login_relays.host {
+          Some(h) => {
+            for lid in e.lids {
+              (h.close)(lid)
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+/// The relays' `listening` of a login put again where it ended (`putMachineLogin`).
+fn ClientCore::relay_login_put(self : ClientCore, st : String, login : base_codec::Json) -> Unit {
+  let id = match base_codec::json_get(login, "id") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return
+  }
+  match base_codec::json_get(login, "endedAt") {
+    Some(base_codec::Json::Num(_, _)) => self.relay_ended(st, id)
+    _ => ()
+  }
+}

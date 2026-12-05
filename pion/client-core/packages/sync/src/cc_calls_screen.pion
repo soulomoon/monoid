@@ -1,0 +1,773 @@
+// A station's screen viewed and driven, 1:1 with `client/core-ts/src/screens.ts` (`screen.view`, `screen.ack`,
+// `screen.keyframe`, `screen.sound`, `screen.micOn`, `screen.mic`, `screen.input`, `screen.control`, `screen.bounds`,
+// `screen.look`, `screen.clipboard`): a view is a stream to the station (`POST /screens/<id>/view`, its head line's
+// `screen` saying what it asks, `ScreenAsk`), frames each way (`screen_frames.pion`). What comes goes to the page as it
+// comes, its bytes beside the JSON (`{config}` with the decoder's description, `{frame: {key, ts}}`, `{audioConfig}`,
+// `{audio: {ts}}`, `{clipboard}`, `{cursor}`, `{cursorImage}`) and `{state}` whole each time it changes. The link
+// dropping opens the view again after `REOPEN_MS`; another mode or size asked opens the next stream before the one it
+// takes the place of is let go of. Before each open the station must have said its screens in this authorization and the
+// screen be among them (`checkConfirmedTarget`), and the viewer drives only where their role lets them (`mayDrive`). The
+// view is held open as `cc_calls_open.pion` says, ended `auth_stale` the moment what it was asked under moves.
+// Its picture and sound are read by the shell and said to the app itself where it can (`socket.tap`, the shell's
+// `istream.tap`, for the page's call; `cursor`: the pointer too, for a page that takes it alone): what it leaves here is
+// the config (its size, for the state) and a video frame's head after it, none said to the page from here. Its sound is
+// asked as Opus where what taps the view decodes it, and its frames as datagrams under a token the stream takes them by
+// where the shell takes them (`StationStreams::screen_k`, `mesh-wire.ts` `screen`); a station from before, or a shell
+// that takes none, sends them on the stream, read here as to a page without a tap.
+
+import "base_codec"
+import "i18n"
+import "protocol"
+import "views"
+
+/// A screen's view open (`screens.ts` `Open`): what its calls do.
+struct ScreenOpen {
+  call : OpenCall
+  ack : (Double, Double) -> Unit
+  keyframe : () -> Unit
+  sound : (Bool) -> Unit
+  mic_on : (Bool) -> Unit
+  mic : (Int64, Bytes) -> Unit
+  input : (base_codec::Json) -> Unit
+  control : (Bool) -> Unit
+  bounds : (Int, Int, Option[String], Option[Int64], Option[Int], Bool) -> Unit
+  look : (Option[Region], Int, Int) -> Unit
+  /// Why it is refused (not driving, no such clipboard), or none.
+  clipboard : (String, Bytes, Bool, Option[String]) -> Option[protocol::CoreError]
+  /// The station's list changed: who is on it may have.
+  listed : () -> Unit
+}
+
+/// How a view's stream ended (`Outcome`).
+enum ScreenOutcome {
+  /// Its screen went (`gone`) or the station ended it (its words, none: its own).
+  Ended(Option[String], Bool)
+  /// Opened again with the next stream, opened already.
+  Reopen
+  /// The stream went (`seen`: a frame came on it first).
+  Dropped(Bool)
+  Failed(DuplexOpen)
+  Denied
+  Outdated
+}
+
+fn obj_del(fields : Array[(String, base_codec::Json)], key : String) -> Unit {
+  let kept : Array[(String, base_codec::Json)] = []
+  for i in 0..<fields.length() {
+    if fields[i].0 != key {
+      kept.push(fields[i])
+    }
+  }
+  if kept.length() != fields.length() {
+    fields.clear()
+    for i in 0..<kept.length() {
+      fields.push(kept[i])
+    }
+  }
+}
+
+fn strs_json(xs : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<xs.length() {
+    out.push(base_codec::json_str(xs[i]))
+  }
+  base_codec::json_arr(out)
+}
+
+fn sj_true(j : base_codec::Json, k : String) -> Bool {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+}
+
+fn sj_str(j : base_codec::Json, k : String) -> Option[String] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn sj_num(j : base_codec::Json, k : String) -> Option[Double] {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Num(n, _)) => Some(n)
+    _ => None
+  }
+}
+
+fn is_obj(j : Option[base_codec::Json]) -> Bool {
+  match j {
+    Some(base_codec::Json::Obj(_)) => true
+    _ => false
+  }
+}
+
+fn cut_str(s : String, most : Int) -> String {
+  if s.length() > most { s.slice(0, most) } else { s }
+}
+
+/// What a failure to open a view says the view is now (`verdict`): done for good (a phase and its words), or worth
+/// trying again (none).
+fn screen_verdict(lang : String, r : DuplexOpen, outdated : Bool) -> Option[(String, String)] {
+  match r {
+    DuplexOpen::Refused(status, e, no_route, _) =>
+    if status == 404 {
+      if outdated || no_route || e.message.starts_with("no route ") {
+        Some(("outdated", i18n::tr(lang, "core-views.screen.outdated")))
+      } else {
+        Some(("gone", i18n::tr(lang, "core-views.screen.gone")))
+      }
+    } else if status == 401 || status == 403 || status == 501 || status == 503 {
+      Some(("denied", if e.message.length() > 0 { e.message } else { i18n::tr(lang, "core-views.screen.denied") }))
+    } else if status >= 400 {
+      Some(("failed", e.message))
+    } else {
+      None
+    }
+    DuplexOpen::Failed(e) => if e.code == "unsupported" || e.code == "invalid_params" || e.code == "gone" { Some(("failed", e.message)) } else { None }
+    DuplexOpen::Open(_) => None
+  }
+}
+
+/// The device this view is on, as its prefs say (`deviceName`, `deviceApp`).
+fn ClientCore::device_said(self : ClientCore, field : String) -> Option[String] {
+  let prefs = match store::get_device_prefs(self.db) {
+    sql::SqlResult::Ok(p) => p
+    sql::SqlResult::Err(_) => return None
+  }
+  match base_codec::json_get(prefs, "device") {
+    Some(d) => match sj_str(d, field) {
+      Some(s) => if s.length() > 0 { Some(s) } else { None }
+      None => None
+    }
+    None => None
+  }
+}
+
+/// What the station listed of a screen as held, whatever authorization it was said in (`listedItem`).
+fn ClientCore::screen_listed_item(self : ClientCore, st : String, screen : String) -> base_codec::Json {
+  match self.screens.held.get(screens_key("screens", st)) {
+    Some(h) => {
+      for i in 0..<h.list.length() {
+        if sj_str(h.list[i], "id") == Some(screen) {
+          return h.list[i]
+        }
+      }
+    }
+    None => ()
+  }
+  base_codec::json_null()
+}
+
+/// What the station said of a screen in this authorization, not one still opening (`confirmedItem`).
+fn ClientCore::screen_confirmed_item(self : ClientCore, st : String, screen : String) -> Option[base_codec::Json] {
+  match self.station_memory_now("screens", st) {
+    Some(h) => {
+      for i in 0..<h.list.length() {
+        if sj_str(h.list[i], "id") == Some(screen) && !sj_true(h.list[i], "opening") {
+          return Some(h.list[i])
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+/// `screen.view {station, screen, view, …}` (`screens.ts` `view`).
+fn ClientCore::call_screen_view(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let p = match screen_view_params(self.lang, params) {
+    Ok(v) => v
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let st = p.station
+  let vkey = view_key("screen", p.view)
+  if self.open_calls.screens.get(vkey).is_some() {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.screen.open") }))
+  }
+  match self.file_read_refused(st) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let lang = self.lang
+  let env = self.screens_env(st)
+  let may = env.control
+  let mine : Array[String] = []
+  for i in 0..<env.my_names.length() {
+    mine.push(ascii_lower(env.my_names[i]))
+  }
+  let device = self.device_id
+  // What the page is told (`ScreenViewState`), as it is now.
+  let state : Array[(String, base_codec::Json)] = [
+    ("phase", base_codec::json_str("connecting")),
+    ("title", base_codec::json_str("")),
+    ("control", base_codec::json_bool(false)),
+    ("may", base_codec::json_bool(may)),
+    ("others", base_codec::json_arr([])),
+    ("line", base_codec::json_str("")),
+  ]
+  let set = fn(k : String, v : base_codec::Json) -> Unit { base_codec::json_obj_set(state, k, v) }
+  let del = fn(k : String) -> Unit { obj_del(state, k) }
+  let has = fn(k : String) -> Bool { base_codec::json_obj_get(state, k).is_some() }
+  let control_now = fn() -> Bool {
+    match base_codec::json_obj_get(state, "control") {
+      Some(base_codec::Json::Bool(b)) => b
+      _ => false
+    }
+  }
+  let phase_now = fn() -> String {
+    match base_codec::json_obj_get(state, "phase") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+  }
+  let access_lacks_control = fn() -> Bool {
+    match base_codec::json_obj_get(state, "access") {
+      Some(a) => match base_codec::json_get(a, "control") { Some(base_codec::Json::Bool(false)) => true; _ => false }
+      None => false
+    }
+  }
+  let count_up = fn(k : String) -> Unit {
+    let n = match base_codec::json_obj_get(state, k) {
+      Some(base_codec::Json::Num(n, _)) => n.to_int()
+      _ => 0
+    }
+    set(k, base_codec::json_int(n + 1))
+  }
+  // Who is on it, who drives it, every view on it, as the view's own stream says (else as the station's list does).
+  let on_it : Array[Option[Array[String]]] = [None]
+  let driving : Array[Option[Array[String]]] = [None]
+  let on_views : Array[Option[base_codec::Json]] = [None]
+  let display_scale : Array[Option[base_codec::Json]] = [None]
+  let display_size : Array[Option[base_codec::Json]] = [None]
+  let can_open_url : Array[Option[Bool]] = [None]
+  let wanted : Array[Bool] = [p.ask.control && may]
+  let auto : Array[Bool] = [p.auto]
+  let bounds : Array[ScreenAsk] = [p.ask.copy()]
+  bounds[0].client = self.device_said("name")
+  bounds[0].app = self.device_said("app")
+  bounds[0].cursors = p.cursor_updates && !p.ask.peek
+  let sound_on : Array[Bool] = [p.sound]
+  let mic_on : Array[Bool] = [false]
+  let w = DuplexWriter::new()
+  // (the stream opened again with what is asked now, `screen_reopen`; none between streams)
+  let reopen : Array[Option[ScreenStream]] = [None]
+  // (the view waits for a tab this device is opening to be listed: looked at again as the station's list changes)
+  let relisted : Array[Bool] = [false]
+  let denied : Array[Bool] = [false]
+  let c = self.open_call_begin(id, st)
+  // (what holds it now; `turn` moves as all is let go of, so nothing late of it is taken)
+  let holding : Array[() -> Unit] = []
+  let turn : Array[Int] = [0]
+  let let_go = fn() -> Unit {
+    turn[0] = turn[0] + 1
+    w.set(None)
+    reopen[0] = None
+    let hs : Array[() -> Unit] = []
+    for i in 0..<holding.length() {
+      hs.push(holding[i])
+    }
+    holding.clear()
+    for i in 0..<hs.length() {
+      (hs[i])()
+    }
+  }
+  c.stop = let_go
+  let listed_item = fn() -> base_codec::Json { self.screen_listed_item(st, p.screen) }
+  let tell = fn() -> Bool {
+    let item = listed_item()
+    match (base_codec::json_obj_get(state, "title"), sj_str(item, "title")) {
+      (Some(base_codec::Json::Str("")), Some(t)) => set("title", base_codec::json_str(t))
+      _ => ()
+    }
+    if !has("kind") {
+      match sj_str(item, "kind") { Some(k) => set("kind", base_codec::json_str(k)); None => () }
+    }
+    if !has("model") {
+      match sj_str(item, "model") { Some(m) => if m.length() > 0 { set("model", base_codec::json_str(m)) }; None => () }
+    }
+    if !has("site") {
+      match sj_str(item, "site") { Some(m) => if m.length() > 0 { set("site", base_codec::json_str(m)) }; None => () }
+    }
+    if !has("userTab") && sj_true(item, "userTab") {
+      set("userTab", base_codec::json_bool(true))
+    }
+    set("debug", base_codec::json_bool(sj_true(item, "debug") && may))
+    let open_url = control_now() && match can_open_url[0] {
+      Some(b) => b
+      None => sj_true(item, "openUrl") || sj_true(item, "debug")
+    }
+    if open_url { set("openUrl", base_codec::json_bool(true)) } else { del("openUrl") }
+    set("install", base_codec::json_str(if may { sj_str(item, "install").unwrap_or("") } else { "" }))
+    set("poses", base_codec::json_bool(sj_true(item, "poses") && may))
+    set("panels", match base_codec::json_get(item, "panels") { Some(base_codec::Json::Null) | None => base_codec::json_arr([]); Some(v) => v })
+    set("chrome", match base_codec::json_get(item, "chrome") { Some(base_codec::Json::Null) | None => base_codec::json_arr([]); Some(v) => v })
+    let others_raw = screen_others_of(match on_it[0] { Some(n) => n; None => screen_names(base_codec::json_get(item, "viewers")) }, mine)
+    let others : Array[String] = []
+    for i in 0..<others_raw.length() {
+      others.push(views::person_shown(others_raw[i], lang))
+    }
+    let drivers = screen_others_of(match driving[0] { Some(n) => n; None => screen_names(base_codec::json_get(item, "controlledBy")) }, mine)
+    let controllers : Array[String] = []
+    for i in 0..<drivers.length() {
+      controllers.push(views::person_shown(drivers[i], lang))
+    }
+    set("others", strs_json(others))
+    set("controllers", strs_json(controllers))
+    let ctl = control_now()
+    set("takeOver", base_codec::json_bool(!ctl && may && controllers.length() > 0 && !access_lacks_control()))
+    let parts : Array[String] = [if ctl { i18n::tr(lang, "core-views.screen.control") } else { i18n::tr(lang, "core-views.screen.watch") }]
+    if !ctl && controllers.length() > 0 {
+      parts.push(i18n::tr(lang, "core-views.screen.driving", [("names", views::listed_names(controllers, lang))]))
+    }
+    if ctl {
+      let agents : Array[String] = []
+      let people : Array[String] = []
+      for i in 0..<drivers.length() {
+        if drivers[i].starts_with("agent: ") {
+          agents.push(views::person_shown(drivers[i], lang))
+        } else {
+          people.push(drivers[i])
+        }
+      }
+      if agents.length() > 0 {
+        parts.push(i18n::tr(lang, "core-views.screen.paused", [("names", views::listed_names(agents, lang))]))
+      }
+      if people.length() > 0 {
+        parts.push(i18n::tr(lang, "core-views.screen.alsoDriving", [("names", views::listed_names(people, lang))]))
+      }
+    }
+    let watching : Array[String] = []
+    for i in 0..<others.length() {
+      if !controllers.contains(others[i]) {
+        watching.push(others[i])
+      }
+    }
+    if watching.length() > 0 {
+      parts.push(i18n::tr(lang, "core-views.screen.alsoOn", [("names", views::listed_names(watching, lang))]))
+    }
+    // (how long ago each view came, as of now: the view stays open)
+    let env_now = views::ScreensEnv::{
+      control: env.control,
+      device: env.device,
+      my_names: env.my_names,
+      now_ms: self.rt.now(),
+      utc_offset_min: env.utc_offset_min,
+      lang: env.lang,
+      link_of: env.link_of,
+      chat_of: env.chat_of,
+    }
+    let vs = views::screen_views_of(env_now, match on_views[0] { Some(v) => Some(v); None => base_codec::json_get(item, "views") })
+    let elsewhere : Array[String] = []
+    let other_views : Array[base_codec::Json] = []
+    for i in 0..<vs.length() {
+      let v = vs[i]
+      let here = sj_true(v, "here")
+      if !here && !sj_true(v, "agent") && mine.contains(ascii_lower(sj_str(v, "name").unwrap_or(""))) {
+        let d = sj_str(v, "device").unwrap_or("")
+        if !elsewhere.contains(d) {
+          elsewhere.push(d)
+        }
+      }
+      if !here && sj_true(v, "may") {
+        other_views.push(v)
+      }
+    }
+    if elsewhere.length() > 0 {
+      parts.push(i18n::tr(lang, "core-views.screen.elsewhere", [("names", views::listed_names(elsewhere, lang))]))
+    }
+    set("line", base_codec::json_str(parts.join(" · ")))
+    set("clipboard", strs_json(if ctl { views::screen_clip_types(base_codec::json_get(item, "clipboard")) } else { [] }))
+    match if ctl { screen_drop_of(base_codec::json_get(item, "drop")) } else { None } {
+      Some(d) => set("drop", d)
+      None => del("drop")
+    }
+    match if ctl { display_scale[0] } else { None } {
+      Some(sc) => set("scale", sc)
+      None => del("scale")
+    }
+    match if ctl { display_size[0] } else { None } {
+      Some(sz) => set("resolution", sz)
+      None => del("resolution")
+    }
+    let out : Array[(String, base_codec::Json)] = []
+    for i in 0..<state.length() {
+      out.push(state[i])
+    }
+    out.push(("otherViews", base_codec::json_arr(other_views)))
+    self.open_call_progress(c, base_codec::json_obj([("state", base_codec::json_obj(out))]))
+  }
+  let controlled_by_mine = fn() -> Bool {
+    let names = match self.screen_confirmed_item(st, p.screen) {
+      Some(item) => screen_names(base_codec::json_get(item, "controlledBy"))
+      None => []
+    }
+    for i in 0..<names.length() {
+      if !mine.contains(ascii_lower(names[i])) {
+        return false
+      }
+    }
+    true
+  }
+  let write = fn(bytes : Bytes) -> Unit { w.write(bytes) }
+  // The part of the screen the page shows as it last said, and the part the station was asked for (none: the whole;
+  // each stream starts with the whole): asked once it stayed `SCREEN_LOOK_MS`.
+  let looking : Array[(Option[Region], Int, Int)] = [(None, 0, 0)]
+  let look_json = fn(l : (Option[Region], Int, Int)) -> String {
+    let (r, mw, mh) = l
+    base_codec::json_stringify(base_codec::json_arr([match r { Some(x) => x.json(); None => base_codec::json_null() }, base_codec::json_int(mw), base_codec::json_int(mh)]))
+  }
+  let whole = look_json((None, 0, 0))
+  let asked : Array[String] = [whole]
+  let looks : Array[Int] = [0]
+  let ask = fn() -> Unit {
+    let now = look_json(looking[0])
+    if now == asked[0] || w.to.is_none() {
+      return
+    }
+    asked[0] = now
+    let (r, mw, mh) = looking[0]
+    write(screen_look_frame(r, mw, mh))
+  }
+  let view_denied = fn() -> Bool { denied[0] || self.station_memory_denied("screens", st) }
+  // (done for good: its phase said, the call answered `null`)
+  let finish = fn(phase : String, message : String) -> Unit {
+    let_go()
+    set("phase", base_codec::json_str(phase))
+    set("message", base_codec::json_str(message))
+    del("cursor")
+    if tell() {
+      self.open_call_answer(c, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    }
+  }
+  let mark_denied = fn() -> Unit {
+    if c.over {
+      return
+    }
+    denied[0] = true
+    finish("denied", i18n::tr(lang, "core-views.screen.denied"))
+  }
+  let r = ScreenRun::{
+    c,
+    p,
+    st,
+    may,
+    device,
+    lang,
+    state,
+    bounds,
+    wanted,
+    auto,
+    sound_on,
+    mic_on,
+    w,
+    reopen,
+    relisted,
+    holding,
+    turn,
+    asked,
+    whole,
+    on_it,
+    driving,
+    on_views,
+    display_scale,
+    display_size,
+    can_open_url,
+    tell,
+    ask,
+    finish,
+    mark_denied,
+    view_denied,
+    controlled_by_mine,
+    let_go,
+    mine,
+    misses: 0,
+    ready: None,
+  }
+  self.open_calls.screens.set(vkey, ScreenOpen::{
+    call: c,
+    ack: fn(ts : Double, wait_us : Double) -> Unit { write(screen_ack_frame(ts, wait_us)) },
+    keyframe: fn() -> Unit { write(screen_keyframe_frame()) },
+    sound: fn(on : Bool) -> Unit {
+      if sound_on[0] != on {
+        sound_on[0] = on
+        write(screen_sound_frame(on))
+      }
+    },
+    mic_on: fn(on : Bool) -> Unit {
+      if mic_on[0] != on {
+        mic_on[0] = on
+        write(screen_mic_on_frame(on))
+      }
+    },
+    // Only while driving, shared, and something on the screen records its virtual microphone in that recording.
+    mic: fn(epoch : Int64, data : Bytes) -> Unit {
+      match base_codec::json_obj_get(state, "mic") {
+        Some(m) => if control_now() && mic_on[0] && sj_true(m, "active") && sj_num(m, "epoch") == Some(epoch.to_double()) {
+          write(screen_mic_frame(data, epoch))
+        }
+        None => ()
+      }
+    },
+    // Only while driving: what the view only looks at takes no input (but which of a desktop's windows it shows).
+    input: fn(input : base_codec::Json) -> Unit {
+      let t = sj_str(input, "t").unwrap_or("")
+      if control_now() && t == "gamepadMode" {
+        match base_codec::json_get(input, "mouse") {
+          Some(base_codec::Json::Bool(m)) => {
+            let next = bounds[0].copy()
+            next.gamepad_mouse = m
+            bounds[0] = next
+          }
+          _ => ()
+        }
+      }
+      if control_now() || t == "window" {
+        write(screen_input_frame(input))
+      }
+    },
+    control: fn(on : Bool) -> Unit {
+      auto[0] = false
+      let next = on && may
+      // Asked by its person: over having been made to only look, then and when it opens again.
+      if next {
+        let b = bounds[0].copy()
+        b.taken = true
+        bounds[0] = b
+      }
+      if next == wanted[0] {
+        return
+      }
+      wanted[0] = next
+      self.screen_reopen(r)
+    },
+    bounds: fn(mw : Int, mh : Int, quality : Option[String], bitrate : Option[Int64], fps : Option[Int], chroma444 : Bool) -> Unit {
+      let next = bounds[0].copy()
+      next.max_width = mw
+      next.max_height = mh
+      // (a preview's are none, as it opened)
+      next.quality = if p.ask.peek { None } else { quality }
+      next.bitrate = if p.ask.peek { None } else { bitrate }
+      next.fps = if p.ask.peek { None } else { fps }
+      next.chroma444 = chroma444 && !p.ask.peek
+      if same_ask(next, bounds[0]) {
+        return
+      }
+      bounds[0] = next
+      self.screen_reopen(r)
+    },
+    // Shown as large as the page shows it, no larger than the view asked for the whole screen.
+    look: fn(region : Option[Region], width : Int, height : Int) -> Unit {
+      looking[0] = match region {
+        None => (None, 0, 0)
+        Some(r) => (Some(r), if width < bounds[0].max_width { width } else { bounds[0].max_width }, if height < bounds[0].max_height { height } else { bounds[0].max_height })
+      }
+      looks[0] = looks[0] + 1
+      let mine_look = looks[0]
+      // timer: a pinch or a pan asks once, as it settles (`LOOK_MS`), not at each step of it
+      self.rt.after_with(SCREEN_LOOK_MS, fn() -> Unit {
+        if !c.over && looks[0] == mine_look {
+          ask()
+        }
+      }, true, "screen:look")
+    },
+    clipboard: fn(type_ : String, data : Bytes, paste : Bool, privacy : Option[String]) -> Option[protocol::CoreError] {
+      if !control_now() || w.to.is_none() {
+        return Some(protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.screen.notDriving") })
+      }
+      if !views::screen_clip_types(base_codec::json_get(listed_item(), "clipboard")).contains(type_) {
+        return Some(protocol::CoreError::{ code: "unsupported", message: i18n::tr(lang, "core-misc.screen.noClipboard") })
+      }
+      write(screen_clipboard_frame(type_, data, paste, privacy))
+      None
+    },
+    listed: fn() -> Unit {
+      if c.over {
+        return
+      }
+      if !self.open_call_stands(c) {
+        self.open_call_stale(c)
+        return
+      }
+      if self.station_memory_denied("screens", st) {
+        mark_denied()
+        return
+      }
+      self.screen_resume(r)
+      let _ = tell()
+      self.screen_relisted(r)
+    },
+  })
+  // Already refused its screens in this authorization: done at once.
+  if view_denied() {
+    mark_denied()
+    return None
+  }
+  self.screen_view_run(r)
+  None
+}
+
+/// What a view holds as it runs (the state of `view` the TypeScript core keeps in its closure). None of its closures
+/// holds it: what runs over it is a call of its own (`cc_screen_view_run.pion`).
+struct ScreenRun {
+  c : OpenCall
+  p : ScreenViewParams
+  st : String
+  may : Bool
+  device : String
+  lang : String
+  state : Array[(String, base_codec::Json)]
+  bounds : Array[ScreenAsk]
+  wanted : Array[Bool]
+  auto : Array[Bool]
+  sound_on : Array[Bool]
+  mic_on : Array[Bool]
+  w : DuplexWriter
+  reopen : Array[Option[ScreenStream]]
+  relisted : Array[Bool]
+  holding : Array[() -> Unit]
+  turn : Array[Int]
+  asked : Array[String]
+  whole : String
+  on_it : Array[Option[Array[String]]]
+  driving : Array[Option[Array[String]]]
+  on_views : Array[Option[base_codec::Json]]
+  display_scale : Array[Option[base_codec::Json]]
+  display_size : Array[Option[base_codec::Json]]
+  can_open_url : Array[Option[Bool]]
+  tell : () -> Bool
+  ask : () -> Unit
+  finish : (String, String) -> Unit
+  mark_denied : () -> Unit
+  view_denied : () -> Bool
+  controlled_by_mine : () -> Bool
+  let_go : () -> Unit
+  mine : Array[String]
+  /// Streams dropped or not opened in a row (`REOPEN_MS`'s step).
+  mut misses : Int
+  /// The next stream, opened before the one it takes the place of was let go of: its stream and what it asked.
+  mut ready : Option[(StationDuplex, ScreenAsk, Option[ScreenSocket])]
+}
+
+/// `screen.ack`, `screen.keyframe`, `screen.sound`, `screen.micOn`, `screen.mic`, `screen.input`, `screen.control`,
+/// `screen.bounds`, `screen.look`, `screen.clipboard` (`screens.ts` `install`): read as `parseScreen` reads them, then
+/// done by the view the page names. One of a view gone: nothing to do for what only goes to its stream (an ack, a key
+/// frame, its sound or microphone, a look), else `not_found`.
+fn ClientCore::call_screen(self : ClientCore, id : Int64, name : String, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  let lang = self.lang
+  let err = fn(e : protocol::CoreError) -> Option[protocol::CoreEvent] { Some(protocol::CoreEvent::Err(id, e)) }
+  let missing = fn(field : String) -> Option[protocol::CoreEvent] { err(sp_missing(lang, field)) }
+  let ok = Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+  let view = match view_text(lang, params, "view") {
+    Ok(v) => v
+    Err(e) => return err(e)
+  }
+  let quiet = name == "screen.ack" || name == "screen.keyframe" || name == "screen.sound" || name == "screen.micOn" || name == "screen.mic" || name == "screen.look"
+  // (the view, read once the call's params are: one gone is no refusal of what only goes to its stream)
+  let target = fn() -> Result[ScreenOpen, Option[protocol::CoreEvent]] {
+    match self.open_calls.screens.get(view_key("screen", view)) {
+      Some(t) => Ok(t)
+      None => Err(if quiet { ok } else { err(protocol::CoreError::{ code: "not_found", message: i18n::tr(lang, "core-misc.screen.closed") }) })
+    }
+  }
+  if name == "screen.ack" {
+    let ts = match sp_num(params, "ts") {
+      Some(t) => if t >= 0.0 { t } else { return missing("ts") }
+      None => return missing("ts")
+    }
+    let wait_us = match sp_num(params, "waitUs") { Some(w) => if w > 0.0 { w } else { 0.0 }; None => 0.0 }
+    match target() { Ok(t) => (t.ack)(ts, wait_us); Err(e) => return e }
+    return ok
+  }
+  if name == "screen.keyframe" {
+    match target() { Ok(t) => (t.keyframe)(); Err(e) => return e }
+    return ok
+  }
+  if name == "screen.sound" || name == "screen.micOn" || name == "screen.control" {
+    let field = if name == "screen.control" { "control" } else { "on" }
+    let on = match base_codec::json_get(params, field) {
+      Some(base_codec::Json::Bool(b)) => b
+      _ => return missing(field)
+    }
+    match target() {
+      Ok(t) => if name == "screen.sound" { (t.sound)(on) } else if name == "screen.micOn" { (t.mic_on)(on) } else { (t.control)(on) }
+      Err(e) => return e
+    }
+    return ok
+  }
+  if name == "screen.mic" {
+    let epoch = match sp_num(params, "epoch") {
+      Some(e) => if e == e.floor() && e >= 0.0 && e <= 4294967295.0 { e.to_int64() } else { return missing("epoch") }
+      None => return missing("epoch")
+    }
+    let data = match bytes {
+      Some(b) => if b.length() < 2 || b.length() > SCREEN_MIC_PCM_MAX || b.length() % 2 != 0 { return missing("bytes") } else { b }
+      None => return missing("bytes")
+    }
+    match target() { Ok(t) => (t.mic)(epoch, data); Err(e) => return e }
+    return ok
+  }
+  if name == "screen.input" {
+    let input = match check_screen_input(lang, base_codec::json_get(params, "input")) {
+      Ok(i) => i
+      Err(e) => return err(e)
+    }
+    match target() { Ok(t) => (t.input)(input); Err(e) => return e }
+    return ok
+  }
+  if name == "screen.bounds" {
+    let mw = match screen_bounds_size(lang, params, "maxWidth") { Ok(n) => n; Err(e) => return err(e) }
+    let mh = match screen_bounds_size(lang, params, "maxHeight") { Ok(n) => n; Err(e) => return err(e) }
+    match target() {
+      Ok(t) => (t.bounds)(mw, mh, screen_quality_of(base_codec::json_get(params, "quality")), screen_bitrate_of(base_codec::json_get(params, "bitrate")), screen_fps_of(base_codec::json_get(params, "fps")), screen_true(params, "chroma444"))
+      Err(e) => return e
+    }
+    return ok
+  }
+  if name == "screen.look" {
+    let (region, width, height) = screen_look_params(params)
+    match target() { Ok(t) => (t.look)(region, width, height); Err(e) => return e }
+    return ok
+  }
+  if name == "screen.clipboard" {
+    let paste = match base_codec::json_get(params, "paste") { Some(base_codec::Json::Bool(false)) => false; _ => true }
+    let privacy = match base_codec::json_get(params, "privacy") {
+      Some(base_codec::Json::Str(pv)) => if pv == "concealed" || pv == "transient" || pv == "auto" { Some(pv) } else { None }
+      _ => None
+    }
+    let (type_, data) = match base_codec::json_get(params, "text") {
+      Some(base_codec::Json::Str(said)) => {
+        if said.length() == 0 {
+          return missing("text")
+        }
+        let d = said.to_bytes()
+        if d.length() > SCREEN_CLIP_TEXT_MAX {
+          return err(protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.screen.clipTooLarge") })
+        }
+        ("text", d)
+      }
+      _ => {
+        let d = match (screen_true(params, "png"), bytes) {
+          (true, Some(b)) => if b.length() > 0 { b } else { return missing("text") }
+          _ => return missing("text")
+        }
+        if d.length() > SCREEN_CLIP_PNG_MAX {
+          return err(protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.screen.clipTooLarge") })
+        }
+        if !png_at(d, 0) {
+          return err(protocol::CoreError::{ code: "invalid_params", message: i18n::tr(lang, "core-misc.screen.notPng") })
+        }
+        ("png", d)
+      }
+    }
+    match target() {
+      Ok(t) => match (t.clipboard)(type_, data, paste, privacy) {
+        Some(e) => return err(e)
+        None => ()
+      }
+      Err(e) => return e
+    }
+    return ok
+  }
+  None
+}

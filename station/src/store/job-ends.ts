@@ -2,7 +2,7 @@
 // for up to 500 jobs at once, and reading those rows from cold pages held the station's thread for seconds. Without
 // building an index over an old store in one long write: a store of more jobs than BATCH installs the table and its
 // writers empty, and the session backfill copies the jobs it had in bounded steps off the station's thread
-// (`job-ends`: station/mb/src/legacy `job_ends_step`, pion/station builders_legacy, legacy-said-builder.ts).
+// (`job-ends`: stillfail-pion `job_ends_step`, pion/station builders_legacy, legacy-said-builder.ts).
 import type { DatabaseSync } from "node:sqlite";
 
 export const VERSION = 1;
@@ -89,6 +89,21 @@ export function hasJobEnds(db: DatabaseSync): boolean {
 /// Whether job_ends holds every job (false where it is not installed).
 export function jobEndsReady(db: DatabaseSync): boolean {
   return hasJobEnds(db) && jobEndsMeta(db)?.complete === 1;
+}
+
+/// A job's state and end time, as Jobs.collect and the remote tasks' expiry read them.
+export type JobEnd = { state: string; endedAt: number | null };
+
+/// The state and end time of each job of `ids` the store has (a job it has not is left out): from job_ends once it holds
+/// every job (`ready`, else asked of the store), from jobs until then. The station's writer (Store.jobsEnds) and the
+/// readers' reference (test/reference-worker.ts `internalJobsEnds`) read it so; the readers' own is readops `jobs_ends`.
+export function readJobsEnds(db: DatabaseSync, ids: readonly string[], ready?: boolean): Record<string, JobEnd> {
+  const out: Record<string, JobEnd> = {};
+  if (ids.length === 0) return out;
+  const rows = db.prepare(ready ?? jobEndsReady(db) ? JOBS_ENDS : JOBS_ENDS_BEFORE_BACKFILL).all(JSON.stringify(ids)) as
+    { id: string; state: string; ended_at: number | null }[];
+  for (const r of rows) out[r.id] = { state: r.state, endedAt: r.ended_at };
+  return out;
 }
 
 export function jobEndsNeedsWork(db: DatabaseSync): boolean {

@@ -1,4 +1,4 @@
-// The MoonBit builder of the posts that carry a card or options (station/mb, src/cards) prepares an old thread as
+// The reader's builder of the posts that carry a card or options (stillfail-pion) prepares an old thread as
 // `cardPostsStep` does: the same entries, batch by batch and phase by phase, give the same answers and the same tables.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CardPostsBuilder } from "../src/read/card-posts-builder.ts";
-import { MbProcess, mbReaderBinary } from "../src/read/mb-reader.ts";
+import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
 import { cardPostsReady, cardPostsStep, installCardPosts } from "./reference/backfill/card-post-index.ts";
 import { Store } from "../src/store/store.ts";
 
-const binary = mbReaderBinary();
+const binary = pionBinary();
 
 /// A station's database whose entries are from before the card posts' index: a long thread of cards, options, both,
 /// edits of them (which the cards' index holds too) and plain messages, and a short one; `lose` drops the options'
@@ -47,8 +47,8 @@ function tables(store: Store): string {
 }
 
 for (const lose of [false, true]) {
-  test(`the MoonBit builder prepares an old thread's card posts as cardPostsStep does${lose ? ", by the primary key without the options' index" : ""}`, async () => {
-    assert.notEqual(binary, null, "the MoonBit reader is built (station/mb/build.sh, or STILLFAIL_MB_READER)");
+  test(`the reader's builder prepares an old thread's card posts as cardPostsStep does${lose ? ", by the primary key without the options' index" : ""}`, async () => {
+    assert.notEqual(binary, null, "the reader is built (pion/station/scripts/build.sh, or STILLFAIL_PION_READER)");
     const ts = old(lose), mb = old(lose);
     const builder = new MbProcess(binary!, ["--builder", "card-posts", "--db", mb.path]);
     try {

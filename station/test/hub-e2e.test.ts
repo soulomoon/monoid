@@ -74,7 +74,7 @@ test("a message in the station's chat: a turn starts, the agent posts through th
   }
 });
 
-// A Codex app-server's thread's notifications read in the program (mb agents_codex.mbt) are given its session's actor
+// A Codex app-server's thread's notifications read in the program (mb stillfail-pion) are given its session's actor
 // there too: Node only says each batch taken, and keeps where each turn began.
 test("a message to a Codex session: its turns' events go to its actor in the program, none through Node", async () => {
   const data = mkdtempSync(process.platform === "win32" ? join(tmpdir(), "hx-") : "/tmp/hx-");
@@ -242,7 +242,7 @@ test("a Codex handover routes events written before the next station takes up", 
 });
 
 
-// DeepSeek Harness', Cursor's and the ACP runtimes' processes read in the program (mb agents_own.mbt) give their
+// DeepSeek Harness', Cursor's and the ACP runtimes' processes read in the program (mb stillfail-pion) give their
 // sessions' actors there their events as Claude Code's do: Node only says each batch taken.
 const OWN: { runtime: string; profile: Record<string, unknown>; driver: (data: string) => AgentDriver }[] = [
   { runtime: "dsh", profile: { access: { kind: "opencode-go", key: "k1" }, model: "m1" }, driver: (data) => new DshDriver({ data }) },
@@ -297,7 +297,7 @@ for (const own of OWN.filter((o) => o.runtime === "dsh" || o.runtime === "grok")
       let next: Awaited<ReturnType<typeof ownStation>> | null = null;
       try {
         const [key, thread] = await newSession(first.hub, { runtime: own.runtime as never, createdBy: "ada@x.com" });
-        // Its reply read by the first station's program and taken by Node, which told the runner so (mb agents.mbt
+        // Its reply read by the first station's program and taken by Node, which told the runner so (mb stillfail-pion
         // `take`, before the live view is given the batch): its runner having written it is not enough, the program
         // may not have read it yet, and a crash then reads none of its turn again (the next station is given it live).
         let told = false;

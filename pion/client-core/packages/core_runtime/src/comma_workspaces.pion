@@ -1,0 +1,219 @@
+// Comma station lists and SSE. Commit through the runtime's normal membership and topic paths.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "store"
+import "sql"
+import "sync"
+import "wire"
+
+fn comma_workspace_path(ws : String) -> String {
+  "/v1/comma/workspaces/" + sync::encode_uri_component(ws)
+}
+
+fn comma_workspace_stands(sess : RuntimeSession, comma : CommaProvider, ws : String, gen : Int64, epoch : Int64) -> Bool {
+  !sess.stopped && comma.generation == gen && sess.core.can_read_workspace(ws) && sess.core.membership.cred_epoch_of(ws) == epoch
+}
+
+fn comma_workspace_commit(sess : RuntimeSession, view : sync::CloudWorkspace, seq : Int64, epoch : Int64, full : Bool) -> Unit {
+  match sess.core.commit_cloud_workspace(view, req_seq=seq, now_ms=sess.sh.rt.now(), captured_cred_epoch=epoch, full_read=full) {
+    Ok(true) => {
+      sess.core.memberships_workspace_committed(view.id)
+      emit_refresh_for(sess, sync::RefreshCause::WorkspaceView)
+      let _ = reconcile_station_autodial(sess)
+    }
+    _ => ()
+  }
+}
+
+fn comma_workspace_read_k(sess : RuntimeSession, comma : CommaProvider, ws : String, done : () -> Unit) -> Unit {
+  let me = match comma.me { Some(me) => me; None => { done(); return } }
+  let gen = comma.generation
+  let epoch = sess.core.membership.cred_epoch_of(ws)
+  let seq = sess.core.membership.next_cloud_seq()
+  let still = fn() -> Bool { comma_workspace_stands(sess, comma, ws, gen, epoch) }
+  comma_fetch_k(sess, comma, "GET", comma_workspace_path(ws) + "/stations", None, still, fn(res : Result[base_codec::Json, (Int, protocol::CoreError)]) -> Unit {
+    if still() {
+      match res {
+        Ok(raw) => comma_workspace_commit(sess, sync::comma_cloud_workspace(ws, raw, me.raw), seq, epoch, true)
+        Err((401, _)) => comma_identify(sess, comma)
+        _ => ()
+      }
+    }
+    done()
+    let _ = drain_and_emit(sess)
+  })
+}
+
+fn comma_retry(sess : RuntimeSession, comma : CommaProvider) -> Unit {
+  if sess.stopped || comma.reread.is_some() { return }
+  let wait = sync::cloud_ws_backoff_ms(comma.retry)
+  if comma.retry < 6 { comma.retry += 1 }
+  comma_reopen_later(sess, comma, wait)
+}
+
+fn comma_reopen_later(sess : RuntimeSession, comma : CommaProvider, delay : Int) -> Unit {
+  if sess.stopped || comma.reread.is_some() { return }
+  comma.reread = Some(sess.sh.rt.fork_quiet_named("comma:reopen", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(delay, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) if !sess.stopped => { comma.reread = None; comma_identify(sess, comma) }
+        _ => ()
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  }))
+}
+
+fn comma_workspace_event(sess : RuntimeSession, comma : CommaProvider, ws : String, event : wire::Event) -> Unit {
+  if !sess.core.can_read_workspace(ws) { return }
+  if event.name == "stations" {
+    comma_workspace_read_k(sess, comma, ws, fn() -> Unit {})
+    return
+  }
+  if event.name != "station" { return }
+  let data = match base_codec::json_parse(event.data) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => return
+  }
+  let id = match opt_str_param(data, "id") { Some(s) => s; None => return }
+  let online = match base_codec::json_get(data, "online") { Some(base_codec::Json::Bool(b)) => b; _ => return }
+  if sess.core.membership.has_pending_auth_confirm(ws) {
+    comma_workspace_read_k(sess, comma, ws, fn() -> Unit {})
+    return
+  }
+  match store::get_workspace(sess.db, ws) {
+    sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(doc) => match sync::comma_station_online(ws, doc, id, online, sess.sh.rt.now() / 1000L) {
+        Some(view) => comma_workspace_commit(sess, view, 0L, 0L, false)
+        None => ()
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+  if opt_str_param(data, "name").is_some() || opt_str_param(data, "version").is_some() {
+    comma_workspace_read_k(sess, comma, ws, fn() -> Unit {})
+  }
+}
+
+struct CommaWatchedStream {
+  stream : CommaStream
+  mut pull : Option[effect::Deferred[Option[Bytes]]]
+}
+
+fn CommaWatchedStream::close(self : CommaWatchedStream) -> Unit {
+  match self.pull {
+    Some(pull) => {
+      self.pull = None
+      let _ = pull.succeed(None)
+    }
+    None => ()
+  }
+  (self.stream.close)()
+}
+
+fn comma_stream_chunk_k(comma : CommaProvider, watch : CommaWatchedStream, k : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+  let pull : effect::Deferred[Option[Bytes]] = effect::Deferred::new()
+  watch.pull = Some(pull)
+  // The host's callback owns only this read's signal. A late answer cannot reach a replacement stream.
+  (watch.stream.next_k)(fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(bytes) => { let _ = pull.succeed(bytes) }
+      effect::Exit::Failed(e) => { let _ = pull.fail(e) }
+      effect::Exit::Interrupted => { let _ = pull.succeed(None) }
+    }
+  })
+  match comma.options.session {
+    CommaSession::Transport(_) =>
+    // timer: close an idle host event stream after sixty seconds without a chunk.
+    effect::timeout_k(60000, fn(done : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+      pull.wait_k(done)
+    }, fn(ex : effect::Exit[Option[Option[Bytes]]]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(Some(chunk)) => k(effect::Exit::Succeeded(chunk))
+        _ => {
+          let _ = pull.succeed(None)
+          k(effect::Exit::Succeeded(None))
+        }
+      }
+    })
+    CommaSession::Bearer(_) => pull.wait_k(k)
+  }
+}
+
+fn comma_watch_next_k(sess : RuntimeSession, comma : CommaProvider, ws : String, gen : Int64, watch : CommaWatchedStream, parser : wire::Sse, done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  comma_stream_chunk_k(comma, watch, fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+    watch.pull = None
+    if sess.stopped || comma.generation != gen || !comma.streams.contains(ws) {
+      done(effect::Exit::Succeeded(()))
+      return
+    }
+    match ex {
+      effect::Exit::Succeeded(Some(chunk)) => match parser.feed(chunk) {
+        wire::FeedResult::Ok(events) => {
+          for event in events { comma_workspace_event(sess, comma, ws, event) }
+          let _ = drain_and_emit(sess)
+          // Each pull runs in a fresh task turn, including an embedding host that replies immediately.
+          let _ = sess.sh.rt.fork_quiet_named("comma:events:" + ws, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+            if sess.stopped || comma.generation != gen || !comma.streams.contains(ws) { fk(effect::Exit::Succeeded(())) } else {
+              comma_watch_next_k(sess, comma, ws, gen, watch, parser, fk)
+            }
+          })
+          done(effect::Exit::Succeeded(()))
+          return
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+    comma.streams.remove(ws)
+    watch.close()
+    comma_retry(sess, comma)
+    done(effect::Exit::Succeeded(()))
+  })
+}
+
+fn comma_watch_workspace(sess : RuntimeSession, comma : CommaProvider, ws : String) -> Unit {
+  if comma.streams.contains(ws) || comma.opening.contains(ws) { return }
+  comma.opening.set(ws, true)
+  let gen = comma.generation
+  let current = fn() -> Bool { !sess.stopped && comma.generation == gen && sess.core.can_read_workspace(ws) }
+  let _ = sess.sh.rt.fork_quiet_named("comma:open:" + ws, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    comma_headers_k(comma, sess_lang(sess), [("accept", "text/event-stream")], fn(headers : Result[Array[(String, String)], protocol::CoreError]) -> Unit {
+      if !current() {
+        if comma.generation == gen { comma.opening.remove(ws) }
+        fk(effect::Exit::Succeeded(()))
+        return
+      }
+      match headers {
+        Err(_) => {
+          comma.opening.remove(ws)
+          comma_retry(sess, comma)
+          fk(effect::Exit::Succeeded(()))
+        }
+        Ok(h) => comma_open_k(sess.sh, comma, comma_base(comma.options.origin) + comma_workspace_path(ws) + "/stations/events", h,
+          fn(result : effect::Exit[CommaStream]) -> Unit {
+            if comma.generation == gen { comma.opening.remove(ws) }
+            match result {
+              effect::Exit::Succeeded(stream) if current() && stream.status == 200 => {
+                let watch = CommaWatchedStream::{ stream: stream, pull: None }
+                comma.streams.set(ws, watch)
+                comma_watch_next_k(sess, comma, ws, gen, watch, wire::Sse::new(), fk)
+                return
+              }
+              effect::Exit::Succeeded(stream) => {
+                (stream.close)()
+                if current() && stream.status == 401 { comma_identify(sess, comma) }
+              }
+              _ => ()
+            }
+            if current() { comma_retry(sess, comma) }
+            fk(effect::Exit::Succeeded(()))
+          },
+        )
+      }
+    })
+  })
+}

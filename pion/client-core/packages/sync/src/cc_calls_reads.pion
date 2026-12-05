@@ -1,0 +1,361 @@
+// Local read calls (workspaces, stations, chats, account docs, settings, search).
+
+import "base_codec"
+import "protocol"
+import "sql"
+import "store"
+
+/// `workspace.get`.
+fn ClientCore::call_workspace_get(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let ws = match proto_str(params, "workspace") {
+    Some(s) => if s.length() > 0 { s } else { self.workspace }
+    None => match proto_str(params, "id") {
+      Some(s) => if s.length() > 0 { s } else { self.workspace }
+      None => match proto_str(params, "scope") {
+        Some(s) => if s.length() > 0 { s } else { self.workspace }
+        None => self.workspace
+      }
+    }
+  }
+  if !self.can_read_workspace(ws) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  if !self.can_read_confirmed_key(ws, "workspace:" + ws) {
+    return Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
+  }
+  match store::get_workspace(self.db, ws) {
+    sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+    sql::SqlResult::Ok(None) => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    sql::SqlResult::Ok(Some(row)) => {
+      let doc = match base_codec::json_parse(row.json) {
+        base_codec::JsonParseResult::Ok(j) => j
+        base_codec::JsonParseResult::Err(_) => base_codec::json_str(row.json)
+      }
+      let conf = match row.confirmed {
+        Some(ts) => base_codec::json_int64(ts)
+        None => base_codec::json_null()
+      }
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("id", base_codec::json_str(row.id)),
+        ("doc", doc),
+        ("confirmed", conf),
+      ]), None))
+    }
+  }
+}
+
+/// `workspaces.list`.
+fn ClientCore::call_workspaces_list(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("workspaces", base_codec::json_arr([]))]), None))
+  }
+  match store::list_workspaces(self.db) {
+    sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+    sql::SqlResult::Ok(rows) => {
+      let items : Array[base_codec::Json] = []
+      for i in 0..<rows.length() {
+        let r = rows[i]
+        if !self.can_read_workspace(r.id) {
+          continue
+        }
+        let doc = match base_codec::json_parse(r.json) {
+          base_codec::JsonParseResult::Ok(j) => j
+          base_codec::JsonParseResult::Err(_) => base_codec::json_str(r.json)
+        }
+        let conf = match r.confirmed {
+          Some(ts) => base_codec::json_int64(ts)
+          None => base_codec::json_null()
+        }
+        items.push(base_codec::json_obj([
+          ("id", base_codec::json_str(r.id)),
+          ("doc", doc),
+          ("confirmed", conf),
+        ]))
+      }
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("workspaces", base_codec::json_arr(items))]), None))
+    }
+  }
+}
+
+/// `chat.open`.
+fn ClientCore::call_chat_open(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let req_st = match proto_str(params, "station") {
+    Some(s) => if s.length() > 0 { s } else { self.station }
+    None => self.station
+  }
+  let req_th = proto_int(params, "thread")
+  let req_sess = proto_str(params, "session")
+  let (final_st, final_th, final_sess) = match self.resolve_consistent_chat_target(req_st, req_th, req_sess) {
+    Ok(t) => t
+    Err(msg) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "chat_selector_mismatch", message: msg }))
+  }
+  if !self.can_read_station(req_st) || !self.can_read_station(final_st) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  let eff_th = match final_th {
+    Some(t) => Some(t)
+    None => match final_sess {
+      Some(sk) => self.lookup_thread_for_session(final_st, sk)
+      None => None
+    }
+  }
+  let open_key = match eff_th {
+    Some(th) => "chat:" + final_st + "/" + th.to_string()
+    None => "chats:" + final_st
+  }
+  if !self.can_read_station_key(final_st, open_key) {
+    self.ensure_confirmed_station_refresh(final_st, open_key, thread=eff_th)
+    return Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
+  }
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `chats.window`: as the pages tell it, a list and its rows (`calls.ts` `chatsWindow`, `cc_chats_window.pion`); else
+/// the first slice's own `{stations, limit}`, a list's rows read at once.
+fn ClientCore::call_chats_window(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  if base_codec::json_get(params, "scope").is_some() || base_codec::json_get(params, "rows").is_some() {
+    return self.call_chats_window_told(id, params)
+  }
+  let allowed_sts : Array[base_codec::Json] = []
+  match base_codec::json_get(params, "stations") {
+    Some(base_codec::Json::Arr(arr)) => {
+      for i in 0..<arr.length() {
+        match arr[i] {
+          base_codec::Json::Str(s) => if self.can_read_station_key(s, "chats:" + s) {
+            allowed_sts.push(base_codec::json_str(s))
+          } else {
+            self.ensure_confirmed_station_refresh(s, "chats:" + s)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => {
+      if self.can_read_station_key(self.station, "chats:" + self.station) {
+        allowed_sts.push(base_codec::json_str(self.station))
+      } else {
+        self.ensure_confirmed_station_refresh(self.station, "chats:" + self.station)
+      }
+    }
+  }
+  if allowed_sts.length() == 0 {
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("rows", base_codec::json_arr([]))]), None))
+  }
+  let gated_params = j_set_field(params, "stations", base_codec::json_arr(allowed_sts))
+  return self.router.handle(protocol::CoreRequest::Call(id, call_name, gated_params, bytes))
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `stations.list`.
+fn ClientCore::call_stations_list(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let ws_scope = match proto_str(params, "workspace") {
+    Some(w) => w
+    None => match proto_str(params, "scope") {
+      Some(sc) => sc
+      None => ""
+    }
+  }
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() || (ws_scope.length() > 0 && !self.can_read_confirmed_key(ws_scope, "stations:" + ws_scope)) {
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("stations", base_codec::json_arr([]))]), None))
+  }
+  match self.router.handle(req) {
+    Some(protocol::CoreEvent::Ok(_, payload, b)) => {
+      let filtered : Array[base_codec::Json] = []
+      match base_codec::json_get(payload, "stations") {
+        Some(base_codec::Json::Arr(xs)) => {
+          for i in 0..<xs.length() {
+            let addr = j_str(xs[i], "address")
+            let st_ws = self.membership.station_workspace(addr, fallback_ws=self.workspace)
+            if self.can_read_station(addr) && (st_ws.length() == 0 || self.can_read_confirmed_key(st_ws, "stations:" + st_ws)) {
+              filtered.push(xs[i])
+            }
+          }
+        }
+        _ => ()
+      }
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("stations", base_codec::json_arr(filtered))]), b))
+    }
+    other => return other
+  }
+}
+
+/// `account.doc`.
+fn ClientCore::call_account_doc(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let doc_name = match proto_str(params, "name") {
+    Some(s) => s
+    None => ""
+  }
+  if self.membership.is_unauthenticated() {
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+  }
+  if self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "access_revoked", message: "session invalidated" }))
+  }
+  if doc_name.starts_with("usage:") {
+    let ws = doc_name.slice(6, doc_name.length())
+    if !self.can_read_confirmed_key(ws, "workspace:" + ws) {
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    }
+  } else if doc_name.starts_with("vaults:") {
+    let ws = doc_name.slice(7, doc_name.length())
+    if !self.can_read_confirmed_key(ws, "workspace:" + ws) {
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+    }
+  } else if doc_name == "vault_secrets" {
+    // Red line: the vault is always encrypted; a plain `vault_secrets` document is never answered.
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+  } else if doc_name == "me" {
+    match store::get_account_doc(self.db, "me") {
+      sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+      sql::SqlResult::Ok(None) => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+      sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fs)) => {
+          let out_fs : Array[(String, base_codec::Json)] = []
+          for i in 0..<fs.length() {
+            let (k, v) = fs[i]
+            if k == "workspaces" {
+              match v {
+                base_codec::Json::Arr(xs) => {
+                  let kept_ws : Array[base_codec::Json] = []
+                  for j in 0..<xs.length() {
+                    let wid = j_str(xs[j], "id")
+                    if wid.length() == 0 || self.can_read_workspace(wid) {
+                      kept_ws.push(xs[j])
+                    }
+                  }
+                  out_fs.push((k, base_codec::json_arr(kept_ws)))
+                }
+                _ => out_fs.push((k, v))
+              }
+            } else {
+              out_fs.push((k, v))
+            }
+          }
+          return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj(out_fs), None))
+        }
+        base_codec::JsonParseResult::Ok(other) => return Some(protocol::CoreEvent::Ok(id, other, None))
+        base_codec::JsonParseResult::Err(_) => return Some(protocol::CoreEvent::Ok(id, base_codec::json_str(raw), None))
+      }
+    }
+  }
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `chat.draft`.
+fn ClientCore::call_chat_draft(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let raw_st = match proto_str(params, "station") {
+    Some(s) => if s.length() > 0 { s } else { self.station }
+    None => self.station
+  }
+  let chat = match proto_str(params, "chat") {
+    Some(c) => c
+    None => ""
+  }
+  if !self.can_read_draft_target(None, raw_st, chat) {
+    return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `settings.get` / `settings.set`.
+fn ClientCore::call_settings(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let explicit_ws = match proto_str(params, "workspace") {
+    Some(w) => if w.length() > 0 { Some(w) } else { None }
+    None => match proto_str(params, "scope") {
+      Some(sc) => if sc.length() > 0 { Some(sc) } else { None }
+      None => None
+    }
+  }
+  match explicit_ws {
+    Some(ws) => if !self.can_read_workspace(ws) {
+      return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+    }
+    None => {
+      // Unscoped device-level settings on ephemeral `:memory:` DB during unauthenticated smoke boot
+      // remain allowed (zero on-disk private data); invalidated/revoked workspaces stay blocked!
+      if !self.membership.is_unauthenticated() && !self.can_read_workspace(self.workspace) {
+        return Some(protocol::CoreEvent::Err(id, self.gate_err()))
+      }
+    }
+  }
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `search.chats`.
+fn ClientCore::call_search_chats(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
+  let allowed_sts : Array[base_codec::Json] = []
+  match base_codec::json_get(params, "stations") {
+    Some(base_codec::Json::Arr(arr)) => {
+      for i in 0..<arr.length() {
+        match arr[i] {
+          base_codec::Json::Str(s) => if self.can_read_station_key(s, "chats:" + s) {
+            allowed_sts.push(base_codec::json_str(s))
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => {
+      let st = match proto_str(params, "station") {
+        Some(s) => if s.length() > 0 { s } else { self.station }
+        None => self.station
+      }
+      if self.can_read_station_key(st, "chats:" + st) {
+        allowed_sts.push(base_codec::json_str(st))
+      }
+    }
+  }
+  if allowed_sts.length() == 0 {
+    let q = match proto_str(params, "query") { Some(s) => s; None => match proto_str(params, "q") { Some(s) => s; None => "" } }
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      ("query", base_codec::json_str(q)),
+      ("items", base_codec::json_arr([])),
+    ]), None))
+  }
+  let gated_params = j_set_field(params, "stations", base_codec::json_arr(allowed_sts))
+  return self.router.handle(protocol::CoreRequest::Call(id, call_name, gated_params, bytes))
+  self.call_station_op_or_router(req, id, call_name, params)
+}
+
+/// `search.messages`.
+fn ClientCore::call_search_messages(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    let q = match proto_str(params, "query") { Some(s) => s; None => match proto_str(params, "q") { Some(s) => s; None => "" } }
+    return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+      ("query", base_codec::json_str(q)),
+      ("messages", base_codec::json_arr([])),
+    ]), None))
+  }
+  match proto_str(params, "station") {
+    Some(st) => if st.length() > 0 && !self.can_read_station_key(st, "chats:" + st) {
+      let q = match proto_str(params, "query") { Some(s) => s; None => match proto_str(params, "q") { Some(s) => s; None => "" } }
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("query", base_codec::json_str(q)),
+        ("messages", base_codec::json_arr([])),
+      ]), None))
+    }
+    None => ()
+  }
+  match self.router.handle(req) {
+    Some(protocol::CoreEvent::Ok(_, payload, b)) => {
+      let q = j_str(payload, "query")
+      let filtered : Array[base_codec::Json] = []
+      match base_codec::json_get(payload, "messages") {
+        Some(base_codec::Json::Arr(xs)) => {
+          for i in 0..<xs.length() {
+            let ms = j_str(xs[i], "station")
+            if self.can_read_station_key(ms, "chats:" + ms) {
+              filtered.push(xs[i])
+            }
+          }
+        }
+        _ => ()
+      }
+      return Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([
+        ("query", base_codec::json_str(q)),
+        ("messages", base_codec::json_arr(filtered)),
+      ]), b))
+    }
+    other => return other
+  }
+}

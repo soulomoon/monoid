@@ -7,6 +7,8 @@
 import "base_codec"
 import "effect"
 import "outbox"
+import "protocol"
+import "shell"
 import "sql"
 import "store"
 
@@ -55,6 +57,16 @@ pub struct PendingChatOp {
   pub client_key : String
   pub title : String
   pub created_at : Int64
+  // What `POST /sessions` is sent (`chat.create`, `views/local.ts` `Pending.ask`); None for a title-only chat.
+  pub ask : Option[base_codec::Json]
+  // Its session and thread once its station made it, why it could not be made the last time it was tried, and whether
+  // it is to be asked for (again) when its station is reached.
+  pub mut made : Option[(String, Int)]
+  pub mut failed : Option[String]
+  pub mut making : Bool
+  // What was sent to it before its station made it (`views/local.ts` `Pending.queue`), oldest first: each goes to the
+  // chat's outbox, in order, once it is made (`pendingMade`).
+  pub mut queue : Array[base_codec::Json]
 }
 
 pub struct ChangingOverlay {
@@ -86,7 +98,18 @@ pub struct LocalOutbox {
   in_flight_pending : Map[String, Bool]
   in_flight_overlays : Map[String, Bool]
   station_epochs : Map[String, Int64]
+  mut pending_load_failed : Bool
+  staged_pending_reconciles : Array[StagedPendingReconcile]
+  staged_entry_reconciles : Array[(String, Int, String, Int)]
   mut on_error : (String, String) -> Unit
+  /// A message's words gone up as a file of their own (`inlineUpload`): its station, the file's path there, the words.
+  pub mut on_inline_uploaded : (String, String, String) -> Unit
+  /// A message's files once each is up at its station (`composers.uploaded`), whether a station is down now, and the
+  /// files of a message once it took them (`release`): `local_outbox_upload.pion` `dispatch_uploads`.
+  pub mut uploads_k : (String, Array[(String, String)], (Result[Array[base_codec::Json], protocol::CoreError]) -> Unit) -> Unit
+  pub mut station_down : (String) -> Bool
+  pub mut on_uploads_sent : (Array[String]) -> Unit
+  pub mut on_pending_made : (String, String) -> Unit
 }
 
 fn thread_flight_key(station : String, thread : Int) -> String {
@@ -148,7 +171,19 @@ pub fn LocalOutbox::new(
     in_flight_pending: Map::new(),
     in_flight_overlays: Map::new(),
     station_epochs: Map::new(),
+    pending_load_failed: true,
+    staged_pending_reconciles: [],
+    staged_entry_reconciles: [],
     on_error: fn(_code : String, _msg : String) -> Unit {},
+    on_inline_uploaded: fn(_st : String, _path : String, _text : String) -> Unit {},
+    uploads_k: fn(
+      _st : String,
+      _files : Array[(String, String)],
+      k : (Result[Array[base_codec::Json], protocol::CoreError]) -> Unit,
+    ) -> Unit { k(Ok([])) },
+    station_down: fn(_st : String) -> Bool { false },
+    on_uploads_sent: fn(_ids : Array[String]) -> Unit {},
+    on_pending_made: fn(_st : String, _ckey : String) -> Unit {},
   }
   let _ = ob.load_from_db()
   ob
@@ -156,6 +191,17 @@ pub fn LocalOutbox::new(
 
 /// Switch backing SQLite handle atomically, clearing queues from the prior DB and loading from `new_db`.
 pub fn LocalOutbox::switch_db(self : LocalOutbox, new_db : sql::Sql) -> Unit {
+  // Every station something is queued or on its way for moves on, so an answer for the prior database (a message
+  // reconciled, a chat made, an overlay settled) is dropped rather than written to `new_db`.
+  for i in 0..<self.queued_messages.length() {
+    self.station_epochs.set(self.queued_messages[i].station, self.station_epoch(self.queued_messages[i].station))
+  }
+  for i in 0..<self.queued_pending.length() {
+    self.station_epochs.set(self.queued_pending[i].station, self.station_epoch(self.queued_pending[i].station))
+  }
+  for i in 0..<self.queued_overlays.length() {
+    self.station_epochs.set(self.queued_overlays[i].station, self.station_epoch(self.queued_overlays[i].station))
+  }
   self.db = new_db
   self.queued_messages.clear()
   self.queued_pending.clear()
@@ -163,6 +209,9 @@ pub fn LocalOutbox::switch_db(self : LocalOutbox, new_db : sql::Sql) -> Unit {
   self.in_flight_threads.clear()
   self.in_flight_pending.clear()
   self.in_flight_overlays.clear()
+  self.pending_load_failed = true
+  self.staged_pending_reconciles.clear()
+  self.staged_entry_reconciles.clear()
   let eks = self.station_epochs.keys()
   for i in 0..<eks.length() {
     self.station_epochs.set(eks[i], self.station_epoch(eks[i]) + 1L)
@@ -241,6 +290,7 @@ pub fn LocalOutbox::clear_station(self : LocalOutbox, station : String) -> Unit 
   }
   self.station_epochs.set(station, self.station_epoch(station) + 1L)
   self.station_transports.remove(station)
+  self.clear_staged_pending_station(station)
   let kept_msgs : Array[OutboxMessage] = []
   for i in 0..<self.queued_messages.length() {
     if self.queued_messages[i].station != station {
@@ -377,14 +427,19 @@ fn LocalOutbox::load_outbox_rows(self : LocalOutbox, rows : Array[store::OutboxR
 }
 
 fn LocalOutbox::load_pending_and_changing(self : LocalOutbox) -> Unit {
+  let mut all_pending_ok = false
   let prows = match store::list_all_pending(self.db) {
-    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Ok(rs) => {
+      all_pending_ok = true
+      rs
+    }
     sql::SqlResult::Err(_) =>
     match store::list_pending_for_station(self.db, self.station) {
       sql::SqlResult::Ok(rs) => rs
       sql::SqlResult::Err(_) => []
     }
   }
+  self.pending_load_failed = !all_pending_ok
   for i in 0..<prows.length() {
     let pr = prows[i]
     let mut dup = false
@@ -396,19 +451,7 @@ fn LocalOutbox::load_pending_and_changing(self : LocalOutbox) -> Unit {
     }
     if !dup {
       match base_codec::json_parse(pr.json) {
-        base_codec::JsonParseResult::Ok(pj) => {
-          let title = j_str(pj, "title")
-          let at = match j_opt_int64(pj, "createdAt") {
-            Some(ts) => ts
-            None => j_int64(pj, "at")
-          }
-          self.queued_pending.push(PendingChatOp::{
-            station: pr.station,
-            client_key: pr.key,
-            title: title,
-            created_at: at,
-          })
-        }
+        base_codec::JsonParseResult::Ok(pj) => self.queued_pending.push(pending_op_of_row(pr.station, pr.key, pj))
         base_codec::JsonParseResult::Err(_) => ()
       }
     }
@@ -436,8 +479,16 @@ fn LocalOutbox::load_pending_and_changing(self : LocalOutbox) -> Unit {
     if !dup {
       match base_codec::json_parse(cr.json) {
         base_codec::JsonParseResult::Ok(cj) => {
+          let kind_s = j_str(cj, "kind")
           let method_s = j_str(cj, "method")
           let path_s = j_str(cj, "path")
+          let body_raw = base_codec::json_get(cj, "body")
+          // (a classification a run before asked: its answer never came, the station's row stands; login/profile/credential
+          // mutations never belong in SQLite `changing` and any legacy row is scrubbed on cold start)
+          if kind_s == "classify" || is_credential_changing_op(kind_s) || is_credential_changing_path(path_s) || is_credential_changing_body(body_raw) {
+            let _ = self.db.run(sql_changing_delete(), params=[base_codec::json_str(cr.station), base_codec::json_int(cr.id)])
+            continue
+          }
           if method_s.length() > 0 && path_s.length() > 0 {
             let body_opt = match base_codec::json_get(cj, "body") {
               Some(base_codec::Json::Null) | None => None
@@ -470,7 +521,10 @@ pub fn LocalOutbox::load_from_db(self : LocalOutbox) -> sql::SqlResult[Int] {
     sql::SqlResult::Ok(rs) => rs
     sql::SqlResult::Err(_) =>
     match store::list_outbox_for_station(self.db, self.station) {
-      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Err(e) => {
+        self.pending_load_failed = true
+        return sql::SqlResult::Err(e)
+      }
       sql::SqlResult::Ok(rs) => rs
     }
   }
@@ -590,16 +644,17 @@ fn LocalOutbox::write_thread_outbox_in_burst(
   }
 }
 
-fn LocalOutbox::remove_queued_message(
+fn LocalOutbox::remove_queued_message_in_thread(
   self : LocalOutbox,
   station : String,
+  thread : Int,
   client_key : String,
 ) -> Option[OutboxMessage] {
   let mut found : Option[OutboxMessage] = None
   let kept : Array[OutboxMessage] = []
   for i in 0..<self.queued_messages.length() {
     let m = self.queued_messages[i]
-    if m.station == station && m.client_key == client_key && found.is_none() {
+    if m.station == station && m.thread == thread && m.client_key == client_key && found.is_none() {
       found = Some(m)
     } else {
       kept.push(m)
@@ -680,7 +735,8 @@ fn parse_station_error(body : Bytes, status : Int) -> (String, String) {
   (code, recovery)
 }
 
-/// Reconcile an incoming server entry carrying an exact `client_key` / `idem` inside the caller's `Burst`.
+/// Reconcile an incoming server entry carrying an exact `client_key` / `idem` inside the caller's `Burst`,
+/// filtering against the transaction's latest SQLite `outbox` JSON array and deferring `queued_messages` mutation until `COMMIT`.
 pub fn LocalOutbox::reconcile_entry_in_burst(
   self : LocalOutbox,
   b : sql::Burst,
@@ -688,33 +744,35 @@ pub fn LocalOutbox::reconcile_entry_in_burst(
   server_n : Int,
   client_key : String,
   station : Option[String] = None,
-) -> Unit {
-  let st = resolve_station(self.station, station)
-  match self.remove_queued_message(st, client_key) {
-    Some(_) => {
-      let _ = self.write_thread_outbox_in_burst(b, st, thread)
-      self.outbox.tell(CoreEvent::OutboxResolved(st, thread, client_key, server_n))
-    }
-    None => ()
-  }
+) -> sql::SqlResult[Unit] {
+  self.stage_entry_reconcile_in_burst(b, resolve_station(self.station, station), thread, server_n, client_key)
 }
 
-/// Reconcile an incoming server chat carrying an exact `client_key` inside the caller's `Burst`.
+/// Reconcile an incoming server chat carrying an exact `client_key` inside the caller's `Burst`,
+/// atomically transferring any `op.queue` messages into SQLite `outbox` before deleting `pending`
+/// and deferring all in-memory `LocalOutbox` mutations + `CoreEvent` emissions until `COMMIT`.
 pub fn LocalOutbox::reconcile_pending_chat_in_burst(
   self : LocalOutbox,
   b : sql::Burst,
   chat_id : String,
   client_key : String,
   station : Option[String] = None,
-) -> Unit {
-  let st = resolve_station(self.station, station)
-  match self.remove_queued_pending(st, client_key) {
-    Some(_) => {
-      let _ = b.run(sql_pending_delete(), params=[base_codec::json_str(client_key), base_codec::json_str(st)])
-      self.outbox.tell(CoreEvent::OverlayApplied(st, chat_id, "pending_resolved"))
-    }
-    None => ()
-  }
+) -> sql::SqlResult[Unit] {
+  self.stage_pending_reconcile_in_burst(b, resolve_station(self.station, station), chat_id, client_key)
+}
+
+/// What a write the person is told was kept refuses where the account's database is a newer core's, held read-only
+/// (`Sql::is_read_only`): nothing of it would outlive the run, so it is never said queued.
+pub fn outbox_read_only_refusal() -> shell::ShellError {
+  shell::ShellError::{ message: "database is read-only (written by a newer version)" }
+}
+
+/// The one gate of what the outbox keeps for the person (a message, a chat asked for, a message to it, a change of a
+/// chat): refused before anything of it is held in memory where its database is held read-only, so the person is
+/// told so and nothing is said queued that a restart would lose. Every entry that answers the person with something
+/// kept looks here first (`send_message`, `add_pending`, `pending_queue`, `apply_op`), as does `keep_pending`.
+pub fn LocalOutbox::keep_refused(self : LocalOutbox) -> Option[shell::ShellError] {
+  if self.db.is_read_only() { Some(outbox_read_only_refusal()) } else { None }
 }
 
 /// Optimistically queue a message in local SQLite `outbox` and push to `FrameOutbox` immediately.
@@ -732,7 +790,12 @@ pub fn LocalOutbox::send_message(
   quotes : Option[base_codec::Json] = None,
   client : Option[base_codec::Json] = None,
   cc : Option[base_codec::Json] = None,
+  extra : Array[(String, base_codec::Json)] = [],
 ) -> sql::SqlResult[Unit] {
+  match self.keep_refused() {
+    Some(e) => return sql::SqlResult::Err(e)
+    None => ()
+  }
   let st = resolve_station(self.station, station)
   let msg_id = if client_key.length() > 0 {
     client_key
@@ -759,6 +822,10 @@ pub fn LocalOutbox::send_message(
   ]
   match client { Some(v) => raw_fields.push(("client", v)); None => () }
   match cc { Some(v) => raw_fields.push(("cc", v)); None => () }
+  // (its words' file going up, `uploads` / `inlineUpload`: local_outbox_upload.pion)
+  for i in 0..<extra.length() {
+    raw_fields.push(extra[i])
+  }
   let msg = OutboxMessage::{
     station: st,
     id: msg_id,
@@ -780,7 +847,7 @@ pub fn LocalOutbox::send_message(
     self.write_thread_outbox_in_burst(b, st, thread)
   }) {
     sql::SqlResult::Err(e) => {
-      let _ = self.remove_queued_message(st, client_key)
+      let _ = self.remove_queued_message_in_thread(st, thread, client_key)
       return sql::SqlResult::Err(e)
     }
     sql::SqlResult::Ok(_) => ()
@@ -836,7 +903,7 @@ fn build_send_http_body(msg : OutboxMessage) -> Bytes {
     None => base_codec::json_arr([])
   }
   let fields : Array[(String, base_codec::Json)] = [
-    ("text", base_codec::json_str(msg.text)),
+    ("text", base_codec::json_str(sent_words(msg))),
     ("attachments", att_j),
     ("quotes", q_j),
     ("idem", base_codec::json_str(msg.client_key)),
@@ -891,6 +958,24 @@ fn LocalOutbox::dispatch_message(self : LocalOutbox, rt : effect::Runtime, msg :
       return
     }
   }
+  // Its station down: not tried, sent once it is reached (`#deliver`, #9811).
+  if (self.station_down)(msg.station) {
+    self.in_flight_threads.remove(fk)
+    self.mark_message_transient_failed(msg, "waiting_station", network_error_hint(msg.station))
+    return
+  }
+  // (its words go up as a file first: sent once it is up)
+  match inline_upload_due(msg) {
+    Some((uid, name)) => {
+      self.dispatch_inline_upload(rt, msg, transport, uid, name, fn(next : OutboxMessage) -> Unit { self.dispatch_message(rt, next) })
+      return
+    }
+    None => ()
+  }
+  // (its files still going up waited for: sent once all are up)
+  if self.dispatch_uploads(rt, msg) {
+    return
+  }
   let req_fn = transport.request_k
   let send_epoch = self.station_epoch(msg.station)
   let body = build_send_http_body(msg)
@@ -903,6 +988,20 @@ fn LocalOutbox::dispatch_message(self : LocalOutbox, rt : effect::Runtime, msg :
     req_fn("POST", path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
       self.in_flight_threads.remove(fk)
       if self.station_epoch(msg.station) != send_epoch {
+        k(effect::Exit::Succeeded(()))
+        return
+      }
+      match ex {
+        effect::Exit::Interrupted => {
+          k(effect::Exit::Interrupted)
+          return
+        }
+        _ => ()
+      }
+      if self.outbox_entry(msg.station, msg.thread, msg.client_key).is_none() {
+        if self.online {
+          self.pump_thread(rt, msg.station, msg.thread)
+        }
         k(effect::Exit::Succeeded(()))
         return
       }
@@ -938,11 +1037,15 @@ fn LocalOutbox::dispatch_message(self : LocalOutbox, rt : effect::Runtime, msg :
                     if ack_key == msg.client_key {
                       // NEVER insert a synthetic half-baked `entry` row here; real entries arrive via SSE `thread` or fetch.
                       let burst = sql::Burst::new(self.db)
-                      let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+                      match burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
                         self.reconcile_entry_in_burst(b, msg.thread, server_n, msg.client_key, station=Some(msg.station))
-                        reconciled = true
-                        sql::SqlResult::Ok(())
-                      })
+                      }) {
+                        sql::SqlResult::Ok(_) => {
+                          self.commit_staged_pending(rt=Some(rt))
+                          reconciled = true
+                        }
+                        sql::SqlResult::Err(_) => self.rollback_staged_pending()
+                      }
                     }
                   }
                   None => ()
@@ -956,7 +1059,7 @@ fn LocalOutbox::dispatch_message(self : LocalOutbox, rt : effect::Runtime, msg :
           } else if reply.status >= 400 && reply.status < 500 {
             // Permanent station refusal: roll back local `outbox` and notify UI with recovery hint.
             let (code, recovery) = parse_station_error(reply.body, reply.status)
-            let _ = self.remove_queued_message(msg.station, msg.client_key)
+            let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
             let burst = sql::Burst::new(self.db)
             let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
               self.write_thread_outbox_in_burst(b, msg.station, msg.thread)
@@ -982,120 +1085,6 @@ fn LocalOutbox::dispatch_message(self : LocalOutbox, rt : effect::Runtime, msg :
   })
 }
 
-/// Optimistically create a pending chat in local SQLite `pending` table (`POST /sessions`).
-pub fn LocalOutbox::create_pending_chat(
-  self : LocalOutbox,
-  rt : effect::Runtime,
-  client_key : String,
-  title : String,
-  now : Int64,
-  station : Option[String] = None,
-) -> sql::SqlResult[Unit] {
-  let st = resolve_station(self.station, station)
-  let op = PendingChatOp::{ station: st, client_key: client_key, title: title, created_at: now }
-  self.queued_pending.push(op)
-  let raw = base_codec::json_stringify(base_codec::json_obj([
-    ("clientKey", base_codec::json_str(client_key)),
-    ("title", base_codec::json_str(title)),
-    ("at", base_codec::json_int64(now)),
-  ]))
-  let burst = sql::Burst::new(self.db)
-  match burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-    match b.run(sql_pending_put(), params=[base_codec::json_str(client_key), base_codec::json_str(st), base_codec::json_str(raw)]) {
-      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
-    }
-  }) {
-    sql::SqlResult::Err(e) => {
-      let _ = self.remove_queued_pending(st, client_key)
-      return sql::SqlResult::Err(e)
-    }
-    sql::SqlResult::Ok(_) => ()
-  }
-  self.outbox.tell(CoreEvent::OverlayApplied(st, client_key, "pending_chat"))
-  if self.online {
-    self.dispatch_pending_chat(rt, op)
-  }
-  sql::SqlResult::Ok(())
-}
-
-fn LocalOutbox::dispatch_pending_chat(self : LocalOutbox, rt : effect::Runtime, op : PendingChatOp) -> Unit {
-  let pk = station_item_key(op.station, op.client_key)
-  if self.in_flight_pending.get(pk).is_some() {
-    return
-  }
-  let transport = match self.transport_for(op.station) {
-    Some(t) => t
-    None => {
-      self.outbox.tell(CoreEvent::OverlayRolledBack(
-        op.station,
-        op.client_key,
-        "session.new",
-        "station_unregistered",
-        station_unregistered_hint(op.station),
-      ))
-      return
-    }
-  }
-  self.in_flight_pending.set(pk, true)
-  let req_fn = transport.request_k
-  let send_epoch = self.station_epoch(op.station)
-  let body = base_codec::json_stringify(base_codec::json_obj([
-    ("clientKey", base_codec::json_str(op.client_key)),
-    ("title", base_codec::json_str(op.title)),
-  ])).to_bytes()
-  let headers = [
-    ("content-type", "application/json"),
-    ("idempotency-key", op.client_key),
-  ]
-  let _ = rt.fork_quiet_named("pending-chat:" + op.station + ":" + op.client_key, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
-    req_fn("POST", "/sessions", headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
-      self.in_flight_pending.remove(pk)
-      if self.station_epoch(op.station) != send_epoch {
-        k(effect::Exit::Succeeded(()))
-        return
-      }
-      match ex {
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-        effect::Exit::Failed(_) => k(effect::Exit::Succeeded(()))
-        effect::Exit::Succeeded(reply) => {
-          if reply.status >= 200 && reply.status < 300 {
-            match base_codec::json_parse(bytes_to_str(reply.body)) {
-              base_codec::JsonParseResult::Ok(j) => {
-                let cid = j_str(j, "key", fallback=j_str(j, "id", fallback=op.client_key))
-                let burst = sql::Burst::new(self.db)
-                let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-                  self.reconcile_pending_chat_in_burst(b, cid, op.client_key, station=Some(op.station))
-                  sql::SqlResult::Ok(())
-                })
-              }
-              base_codec::JsonParseResult::Err(_) => ()
-            }
-          } else if reply.status >= 400 && reply.status < 500 {
-            let (code, recovery) = parse_station_error(reply.body, reply.status)
-            let _ = self.remove_queued_pending(op.station, op.client_key)
-            let burst = sql::Burst::new(self.db)
-            let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-              match b.run(sql_pending_delete(), params=[base_codec::json_str(op.client_key), base_codec::json_str(op.station)]) {
-                sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-                sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
-              }
-            })
-            self.outbox.tell(CoreEvent::OverlayRolledBack(
-              op.station,
-              op.client_key,
-              "session.new",
-              code,
-              recovery,
-            ))
-          }
-          k(effect::Exit::Succeeded(()))
-        }
-      }
-    })
-  })
-}
-
 /// Execute any real `ops.ts` station operation optimistically: records overlay in `changing`
 /// for the exact target station (`station` param or `req.station` or `self.station`),
 /// saves prior chat JSON for rollback on 4xx refusal, emits `OverlayApplied`, and dispatches
@@ -1108,6 +1097,14 @@ pub fn LocalOutbox::apply_op(
   op_kind : String,
   station : Option[String] = None,
 ) -> sql::SqlResult[Int] {
+  match self.keep_refused() {
+    Some(e) => return sql::SqlResult::Err(e)
+    None => ()
+  }
+  // Never accept login/profile/credential operations into SQLite `changing`; cc_calls routes them directly.
+  if is_credential_changing_op(op_kind) || is_credential_changing_path(req.path) || is_credential_changing_body(req.body) {
+    return sql::SqlResult::Err(shell::ShellError::{ message: op_kind + " cannot be queued in outbox" })
+  }
   let req_st = match req.target {
     OpTarget::Station(s) => if s.length() > 0 { Some(s) } else { None }
     _ => None
@@ -1195,6 +1192,14 @@ fn LocalOutbox::settle_overlay_reply(self : LocalOutbox, ov : ChangingOverlay, r
       }
     })
     self.outbox.tell(CoreEvent::ChatsChanged(ov.station, [ov.chat_id]))
+    // (a move or a move back asked, taken: what it stands at read again where shown, `afterWrite`'s `move`)
+    if ov.op_kind.starts_with("move.") {
+      self.outbox.tell(CoreEvent::OverlayApplied(ov.station, ov.chat_id, "move"))
+    }
+    // (a connect's or Slack's write taken: its connects' Slack apps read again, `afterWrite`'s `connect` / `slack`)
+    if ov.op_kind.starts_with("connect.") || ov.op_kind.starts_with("slack.") {
+      self.outbox.tell(CoreEvent::OverlayApplied(ov.station, ov.chat_id, "slackApp"))
+    }
   } else if reply.status >= 400 && reply.status < 500 {
     let (code, recovery) = parse_station_error(reply.body, reply.status)
     let _ = self.remove_queued_overlay(ov.station, ov.op_id)

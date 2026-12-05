@@ -1,0 +1,478 @@
+// Station transports over streams-v1, with the station's normal mesh transport for excluded routes.
+import "base_codec"
+import "effect"
+import "mesh"
+import "wire"
+
+struct HubRequest {
+  workspace : String
+  station : String
+  method_name : String
+  path : String
+  headers : Array[(String, String)]
+  body : Bytes
+  sse : Bool
+}
+
+pub struct HubWrappedStation {
+  pool : HubClientPool
+  workspace : String
+  station : String
+  eligible : () -> Bool
+  get_credential_k : (Bool, (effect::Exit[String]) -> Unit) -> Unit
+  mesh_transport : StationTransport
+  mesh_streams : StationStreams
+  mesh_events : StationEventStream
+  mesh_way : Option[() -> Option[(Option[String], Option[String])]]
+  mesh_net : Option[() -> Option[base_codec::Json]]
+  mesh_warm_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit]
+  mesh_measure_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit]
+  mut warming_p2p : Bool
+}
+
+pub fn HubWrappedStation::new(
+  pool : HubClientPool,
+  workspace : String,
+  station : String,
+  eligible : () -> Bool,
+  get_credential_k : (Bool, (effect::Exit[String]) -> Unit) -> Unit,
+  mesh_transport : StationTransport,
+  mesh_streams : StationStreams,
+  mesh_events : StationEventStream,
+  mesh_way : Option[() -> Option[(Option[String], Option[String])]] = None,
+  mesh_net : Option[() -> Option[base_codec::Json]] = None,
+  mesh_warm_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit] = None,
+  mesh_measure_k : Option[((effect::Exit[Unit]) -> Unit) -> Unit] = None,
+) -> HubWrappedStation {
+  HubWrappedStation::{
+    pool: pool, workspace: workspace, station: station, eligible: eligible,
+    get_credential_k: get_credential_k, mesh_transport: mesh_transport,
+    mesh_streams: mesh_streams, mesh_events: mesh_events,
+    mesh_way: mesh_way, mesh_net: mesh_net, mesh_warm_k: mesh_warm_k,
+    mesh_measure_k: mesh_measure_k,
+    warming_p2p: false,
+  }
+}
+
+fn HubWrappedStation::active_hub_link(self : HubWrappedStation) -> Option[SharedHubLink] {
+  if !self.eligible() {
+    return None
+  }
+  match self.pool.active_link(self.workspace) {
+    Some(link) if link.welcomed && !link.closed && link.online.get(self.workspace + "/" + self.station) == Some(true) => Some(link)
+    _ => None
+  }
+}
+
+pub fn HubWrappedStation::way(self : HubWrappedStation) -> Option[(Option[String], Option[String])] {
+  match self.active_hub_link() {
+    Some(link) => Some((Some("hub"), if link.host != "" { Some(link.host) } else { None }))
+    None => match self.mesh_way {
+      Some(f) => f()
+      None => None
+    }
+  }
+}
+
+pub fn HubWrappedStation::net(self : HubWrappedStation) -> Option[base_codec::Json] {
+  let inner = match self.mesh_net {
+    Some(f) => f()
+    None => None
+  }
+  match self.active_hub_link() {
+    Some(link) => Some(link.net_fields(base_codec::json_null(), inner))
+    None => inner
+  }
+}
+
+pub fn HubWrappedStation::warm_p2p(self : HubWrappedStation) -> Unit {
+  if self.warming_p2p || self.active_hub_link().is_none() {
+    return
+  }
+  let has_p2p = match self.mesh_net {
+    Some(f) => f().is_some()
+    None => false
+  }
+  if has_p2p {
+    return
+  }
+  match self.mesh_warm_k {
+    Some(warm_k) => {
+      self.warming_p2p = true
+      let _ = self.pool.sh.rt.fork_quiet_named("hub-warm-p2p", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        warm_k(fn(_ : effect::Exit[Unit]) -> Unit {
+          self.warming_p2p = false
+          k(effect::Exit::Succeeded(()))
+        })
+      })
+    }
+    None => ()
+  }
+}
+
+pub fn HubWrappedStation::measure_k(self : HubWrappedStation, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let run_measure = fn() -> Unit {
+    match self.mesh_measure_k {
+      Some(measure_k) => measure_k(k)
+      None => k(effect::Exit::Failed(effect::EffectError::Custom("not_connected")))
+    }
+  }
+  let has_p2p = match self.mesh_net {
+    Some(f) => f().is_some()
+    None => false
+  }
+  if self.active_hub_link().is_some() && !has_p2p {
+    match self.mesh_warm_k {
+      Some(warm_k) => {
+        warm_k(fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(_) => run_measure()
+            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          }
+        })
+        return
+      }
+      None => ()
+    }
+  }
+  run_measure()
+}
+
+fn hub_route(path : String) -> String {
+  let no_query = path.split("?")[0]
+  if no_query.starts_with("/admin/api/") { no_query.slice(10, no_query.length()) } else { no_query }
+}
+
+fn hub_iroh_only(path : String, headers : Array[(String, String)]) -> Bool {
+  let route = hub_route(path)
+  if route == "/lock" || route.starts_with("/lock/") || route.starts_with("/mesh/leaf")
+  || route == "/drive/read" || route == "/drive/upload" || route.starts_with("/preview/") {
+    return true
+  }
+  for pair in headers {
+    let name = se_ascii_lower(pair.0)
+    if name == "stillfail-bulk" || name == "stillfail-bulk-lane" {
+      return true
+    }
+  }
+  false
+}
+
+fn hub_query_has(path : String, name : String) -> Bool {
+  let at = path.index_of("?")
+  if at < 0 {
+    return false
+  }
+  for pair in path.slice(at + 1, path.length()).split("&") {
+    if pair == name || pair.starts_with(name + "=") {
+      return true
+    }
+  }
+  false
+}
+
+fn hub_events_path(path : String) -> String {
+  if hub_route(path) != "/events" {
+    return path
+  }
+  let at = path.index_of("?")
+  if at < 0 {
+    return path + "?noping=1"
+  }
+  let keys : Array[String] = []
+  for pair in path.slice(at + 1, path.length()).split("&") {
+    if pair != "" && pair != "noping" && !pair.starts_with("noping=") {
+      keys.push(pair)
+    }
+  }
+  keys.push("noping=1")
+  path.slice(0, at) + "?" + keys.join("&")
+}
+
+fn HubWrappedStation::request_of(
+  self : HubWrappedStation,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  sse : Bool,
+) -> HubRequest {
+  HubRequest::{
+    workspace: self.workspace, station: self.station, method_name: method_name,
+    path: admin_api_path(if sse { hub_events_path(path) } else { path }),
+    headers: headers, body: body, sse: sse,
+  }
+}
+
+fn hub_can_fallback(ex : effect::Exit[Unit], started : Bool, exposed : Bool, req : HubRequest) -> Bool {
+  if exposed {
+    return false
+  }
+  let error = match ex {
+    effect::Exit::Failed(effect::EffectError::Custom(text)) => text
+    _ => return false
+  }
+  if error == "hub_rst:4" || error == "hub_rst:6" {
+    return true
+  }
+  if error != HUB_UNAVAILABLE && error != "hub_rst:1" {
+    return false
+  }
+  // A disconnection with a write in flight can hide a committed response.
+  !started || req.method_name == "GET" || req.method_name == "HEAD" ||
+  header_said(req.headers, "idempotency-key").is_some()
+}
+
+fn HubWrappedStation::attempt_k(
+  self : HubWrappedStation,
+  link : SharedHubLink,
+  req : HubRequest,
+  fresh : Bool,
+  started : Array[Bool],
+  on_head : (Int, Array[(String, String)]) -> Bool,
+  on_piece : (Bytes) -> Bool,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if effect::is_interrupted() || !self.eligible() {
+    k(effect::Exit::Interrupted)
+    return
+  }
+  self.get_credential_k(fresh, fn(ex : effect::Exit[String]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(credential) => {
+        if credential == "" {
+          k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
+          return
+        }
+        let mut retry = false
+        link.exchange_k(req, credential, fn(status : Int, headers : Array[(String, String)]) -> Bool {
+          if status == 401 && !fresh {
+            retry = true
+            false
+          } else {
+            on_head(status, headers)
+          }
+        }, on_piece, started, self.eligible, fn(end : effect::Exit[Unit]) -> Unit {
+          match end {
+            effect::Exit::Succeeded(_) if retry => {
+              started[0] = false
+              self.attempt_k(link, req, true, started, on_head, on_piece, k)
+            }
+            _ => k(end)
+          }
+        })
+      }
+      effect::Exit::Failed(_) if !fresh => k(effect::Exit::Failed(hub_error(HUB_UNAVAILABLE)))
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+fn HubWrappedStation::route_k(
+  self : HubWrappedStation,
+  req : HubRequest,
+  on_head : (Int, Array[(String, String)]) -> Bool,
+  on_piece : (Bytes) -> Bool,
+  fallback : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !self.eligible() || hub_iroh_only(req.path, req.headers) {
+    fallback()
+    return
+  }
+  let link = match self.pool.link(req.workspace) {
+    Some(l) => l
+    None => {
+      fallback()
+      return
+    }
+  }
+  let ready = match link.rosters.get(req.workspace) {
+    Some(roster) => roster
+    None => {
+      fallback()
+      return
+    }
+  }
+  ready.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(_) => {
+        if link.closed || link.online.get(req.workspace + "/" + req.station) != Some(true) {
+          fallback()
+          return
+        }
+        let cold = req.sse && hub_route(req.path) == "/events" && !hub_query_has(req.path, "since")
+        let gate = self.pool.cold_events
+        if cold {
+          gate.acquire_k(fn(acquired : effect::Exit[Unit]) -> Unit {
+            match acquired {
+              effect::Exit::Succeeded(_) => self.routed_k(link, req, on_head, on_piece, fallback, k, Some(gate))
+              other => k(other)
+            }
+          })
+        } else {
+          self.routed_k(link, req, on_head, on_piece, fallback, k, None)
+        }
+      }
+      effect::Exit::Failed(_) => fallback()
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+fn HubWrappedStation::routed_k(
+  self : HubWrappedStation,
+  link : SharedHubLink,
+  req : HubRequest,
+  on_head : (Int, Array[(String, String)]) -> Bool,
+  on_piece : (Bytes) -> Bool,
+  fallback : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+  gate : Option[effect::Semaphore],
+) -> Unit {
+  let mut held = gate
+  let give_back = fn() -> Unit {
+    match held {
+      Some(g) => {
+        held = None
+        g.release()
+      }
+      None => ()
+    }
+  }
+  let cold_parser = if gate.is_some() { Some(wire::Sse::new()) } else { None }
+  let started = [false]
+  let mut exposed = false
+  let sent = HubRequest::{ ..req, headers: wire_only_stripped(req.headers) }
+  self.attempt_k(link, sent, false, started, fn(status : Int, headers : Array[(String, String)]) -> Bool {
+    exposed = true
+    on_head(status, headers)
+  }, fn(piece : Bytes) -> Bool {
+    match (held, cold_parser) {
+      (Some(_), Some(parser)) => match parser.feed(piece) {
+        wire::FeedResult::Ok(events) => {
+          for event in events {
+            if event.name == "made" {
+              give_back()
+              break
+            }
+          }
+        }
+        wire::FeedResult::Err(_) => ()
+      }
+      _ => ()
+    }
+    on_piece(piece)
+  }, fn(end : effect::Exit[Unit]) -> Unit {
+    give_back()
+    if hub_can_fallback(end, started[0], exposed, req) {
+      fallback()
+    } else {
+      k(end)
+    }
+  })
+}
+
+pub fn HubWrappedStation::transport(self : HubWrappedStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(method_name : String, path : String, headers : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      let mut status = 0
+      let mut received : Array[(String, String)] = []
+      let chunks : Array[Bytes] = []
+      let mut size = 0
+      self.route_k(self.request_of(method_name, path, headers, body, false),
+        fn(code : Int, hs : Array[(String, String)]) -> Bool {
+          status = code
+          received = hs
+          true
+        }, fn(chunk : Bytes) -> Bool {
+          if chunk.length() > mesh::max_body - size {
+            return false
+          }
+          chunks.push(chunk)
+          size += chunk.length()
+          true
+        }, fn() -> Unit { (self.mesh_transport.request_k)(method_name, path, headers, body, k) },
+        fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(_) => {
+              let bytes = Bytes::new(size)
+              let mut offset = 0
+              for chunk in chunks {
+                hub_copy(bytes, offset, chunk)
+                offset += chunk.length()
+              }
+              k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: received, body: bytes }))
+            }
+            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+          }
+      })
+    },
+    stream_k: fn(path : String, headers : Array[(String, String)], on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.events_k(path, headers, fn(_ : Array[(String, String)]) -> Unit {}, on_chunk,
+        fn() -> Unit { (self.mesh_transport.stream_k)(path, headers, on_chunk, k) }, fn() -> Unit {}, k)
+    },
+  }
+}
+
+pub fn HubWrappedStation::streams(self : HubWrappedStation) -> StationStreams {
+  StationStreams::{
+    read_k: fn(method_name : String, path : String, headers : Array[(String, String)], body : Bytes,
+      on_head : (Int, Array[(String, String)]) -> Unit, on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.route_k(self.request_of(method_name, path, headers, body, false), fn(s : Int, hs : Array[(String, String)]) -> Bool {
+        on_head(s, hs)
+        true
+      }, fn(piece : Bytes) -> Bool { on_piece(piece); true },
+      fn() -> Unit { (self.mesh_streams.read_k)(method_name, path, headers, body, on_head, on_piece, k) }, k)
+    },
+    duplex_k: self.mesh_streams.duplex_k,
+    screen_k: self.mesh_streams.screen_k,
+  }
+}
+
+fn HubWrappedStation::events_k(
+  self : HubWrappedStation,
+  path : String,
+  headers : Array[(String, String)],
+  on_headers : (Array[(String, String)]) -> Unit,
+  on_piece : (Bytes) -> Unit,
+  fallback : () -> Unit,
+  on_live : () -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let mut status = 0
+  self.route_k(self.request_of("GET", path, headers, Bytes::new(0), true),
+    fn(code : Int, hs : Array[(String, String)]) -> Bool {
+      status = if station_too_old(hs, path) { 426 } else { code }
+      if status < 200 || status >= 300 {
+        return false
+      }
+      on_live()
+      on_headers(hs)
+      true
+    }, fn(piece : Bytes) -> Bool { on_piece(piece); true }, fallback, fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) if status < 200 || status >= 300 =>
+        k(effect::Exit::Failed(hub_error("events stream status " + status.to_string())))
+        _ => k(ex)
+      }
+  })
+}
+
+pub fn HubWrappedStation::event_stream(self : HubWrappedStation) -> StationEventStream {
+  let open = fn(path : String, headers : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit,
+    on_piece : (Bytes) -> Unit, on_live : () -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.events_k(path, headers, on_headers, on_piece,
+      fn() -> Unit { (self.mesh_events.open_k)(path, headers, on_headers, on_piece, k) }, on_live, k)
+  }
+  StationEventStream::{
+    open_k: fn(path : String, headers : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit,
+      on_piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      open(path, headers, on_headers, on_piece, fn() -> Unit {}, k)
+    },
+    open_live_k: Some(open),
+  }
+}

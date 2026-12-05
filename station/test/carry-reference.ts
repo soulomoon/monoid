@@ -1,5 +1,5 @@
-// The gathering and placing of a retired station's files as a worker thread did them before they were the MoonBit
-// program's (station/src/replica/carry.ts, station/mb src/replica/carry.mbt): the tests' only, what the program is
+// The gathering and placing of a retired station's files as a worker thread did them before they were the reader's
+// program's (station/src/replica/carry.ts, stillfail-pion): the tests' only, what the program is
 // compared with on the same data (mb-replica-carry.test.ts), and the files the tests make to give it. What it does is
 // carry.ts's to say.
 import { execFileSync } from "node:child_process";
@@ -21,7 +21,7 @@ export type { CarriedFile, CarryIndex, Gathered };
 const denied = (e: unknown) => ["EACCES", "EPERM"].includes((e as NodeJS.ErrnoException)?.code ?? "");
 
 /// A session of the workspace as the gathering reads it.
-type SessionAt = { key: string; workspace: string; cwd: string | null; runtime: string; profile: string; runtime_session_id: string | null; archived_at: number | null };
+type SessionAt = { key: string; workspace: string; cwd: string | null; runtime: string; original_runtime: string | null; profile: string; runtime_session_id: string | null; archived_at: number | null };
 
 const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
@@ -109,8 +109,8 @@ const git = (dir: string, args: string[], timeout?: number): string | null => {
 /// station's home workspace, whose sessions say none); `keys`: those sessions alone (a chat handed over, handover.ts),
 /// whatever their `ws`.
 const sessionsIn = (home: boolean, keys: readonly string[] | null = null) => keys !== null
-  ? "SELECT key, workspace, cwd, runtime, profile, runtime_session_id, archived_at FROM sessions WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key"
-  : `SELECT key, workspace, cwd, runtime, profile, runtime_session_id, archived_at FROM sessions WHERE ${home ? "(ws = ? OR ws IS NULL)" : "ws = ?"} ORDER BY key`;
+  ? "SELECT key, workspace, cwd, runtime, original_runtime, profile, runtime_session_id, archived_at FROM sessions WHERE key IN (SELECT value FROM json_each(?)) ORDER BY key"
+  : `SELECT key, workspace, cwd, runtime, original_runtime, profile, runtime_session_id, archived_at FROM sessions WHERE ${home ? "(ws = ? OR ws IS NULL)" : "ws = ?"} ORDER BY key`;
 
 /// A session's room under `dataDir` as its files go along (footprint-reference.ts `roomOf`, said under `dataDir` as given,
 /// `realData` its real path), null where its directory is not the station's own (it stays, `skipped`).
@@ -167,8 +167,9 @@ class Tally {
 /// the gathering before that has the same size and time is not read again (its hash from that session's list then).
 /// `agent`: the workspace's agent home here, whose own files go along too (`homeFiles`). `keys`: those sessions alone,
 /// not the workspace's (a chat handed over: its scratch is its own).
-export function gather(dataDir: string, db: string, ws: string, home: boolean, scratch: string, agent: string | null = null, keys: readonly string[] | null = null): Gathered {
-  return walked(dataDir, db, ws, home, scratch, agent, keys, null) as Gathered;
+/// `history: false`: none of what the runtimes ran by (a chat moved alone, `noHistory`).
+export function gather(dataDir: string, db: string, ws: string, home: boolean, scratch: string, agent: string | null = null, keys: readonly string[] | null = null, history = true): Gathered {
+  return walked(dataDir, db, ws, home, scratch, agent, keys, null, history) as Gathered;
 }
 
 /// The sessions `keys` sized as a move would gather them (`Sizing`); with `places`, what this station has where those
@@ -177,7 +178,7 @@ export function sizes(dataDir: string, db: string, keys: readonly string[], sizi
   return walked(dataDir, db, "", false, "", null, keys, sizing) as Sized[];
 }
 
-function walked(dataDir: string, db: string, ws: string, home: boolean, scratch: string, agent: string | null, keys: readonly string[] | null, sizing: Sizing | null): Gathered | Sized[] {
+function walked(dataDir: string, db: string, ws: string, home: boolean, scratch: string, agent: string | null, keys: readonly string[] | null, sizing: Sizing | null, history = true): Gathered | Sized[] {
   const d = sizing?.places !== undefined ? null : new DatabaseSync(db, { readOnly: true, timeout: 30_000 });
   const gits: CarriedGit[] = [];
   const sessions: CarriedSession[] = [];
@@ -402,6 +403,7 @@ function walked(dataDir: string, db: string, ws: string, home: boolean, scratch:
       const tally = new Tally();
       list = tally;
       let complete = true;
+      let trBytes: number | null = null;
       try {
         for (const t of p.transcripts.slice(0, SIZED_TRANSCRIPTS)) {
           let st;
@@ -413,13 +415,15 @@ function walked(dataDir: string, db: string, ws: string, home: boolean, scratch:
           if (st.isDirectory()) whole(t);
           else add(t);
         }
+        trBytes = tally.bytes;
         if (p.room !== null) roomWalk(p.room);
       } catch (e) {
         if (e !== CUT) throw e;
         complete = false;
       }
       list = null;
-      sized.push({ ...p, bytes: tally.bytes, files: tally.files, complete });
+      // (cut among the transcripts: what was walked of them, as the program says it)
+      sized.push({ ...p, bytes: tally.bytes, transcriptBytes: trBytes ?? tally.bytes, files: tally.files, complete });
     }
     return sized;
   }
@@ -447,15 +451,17 @@ function walked(dataDir: string, db: string, ws: string, home: boolean, scratch:
       let complete = true;
       /// (a sizing's: where its transcripts are, which the other station is asked to size of its own)
       const tplaces: string[] = [];
+      /// (a sizing's: the bytes of what the runtimes ran by, its transcripts and an Antigravity CLI's own store)
+      let trBytes: number | null = null;
       try {
         // Its transcripts: each runtime session's, where the station keeps them (its shared place), and a Claude one's
         // subagents beside it.
-        const ids = (runs.all(s.key) as { id: string; profile: string | null; runtime: string | null }[]).map((r) => ({ id: r.id, profile: r.profile, runtime: r.runtime ?? s.runtime }));
+        const ids = (runs.all(s.key) as { id: string; profile: string | null; runtime: string | null }[]).map((r) => ({ id: r.id, profile: r.profile, runtime: r.runtime ?? s.original_runtime ?? s.runtime }));
         if (s.runtime_session_id !== null && !ids.some((r) => r.id === s.runtime_session_id)) ids.push({ id: s.runtime_session_id, profile: s.profile, runtime: s.runtime });
         // (looked for first where the runtime resumes it: under the project of the room's real path; another of the same
         // id elsewhere is an older copy)
         const places = sessionPlaces(s);
-        const found = transcriptSources(dataDir, [], ids.filter((r) => runtimeKind(r.runtime) !== null), [...new Set([...places.map(realOf), ...places])]);
+        const found = history ? transcriptSources(dataDir, [], ids.filter((r) => runtimeKind(r.runtime) !== null), [...new Set([...places.map(realOf), ...places])]) : { paths: [] };
         for (const t of found.paths) {
           add(storage(t.path));
           if (tplaces.length < SIZED_TRANSCRIPTS) tplaces.push(storage(t.path));
@@ -466,12 +472,13 @@ function walked(dataDir: string, db: string, ws: string, home: boolean, scratch:
           }
         }
         // An Antigravity CLI conversation's own store in its profile's home: what `session/load` takes it up from.
-        for (const r of ids) {
+        for (const r of history ? ids : []) {
           if (r.runtime !== "agy" || r.profile === null) continue;
           const kept = cliKeptOf(dataDir, r.profile, r.id);
           for (const f of kept.files) add(f);
           for (const dir of kept.dirs) if (existsSync(dir)) whole(dir);
         }
+        trBytes = list!.bytes;
         // Its room, whole (an archived one's workspace packed in it): one that is not the station's goes nowhere.
         const room = roomFor(dataDir, realData, s.workspace);
         if (room === null) skipped.push(s.key);
@@ -485,7 +492,7 @@ function walked(dataDir: string, db: string, ws: string, home: boolean, scratch:
       const done = list!;
       if (sizing !== null) {
         list = null;
-        sized.push({ key: s.key, room: roomFor(dataDir, realData, s.workspace), transcripts: tplaces, bytes: done.bytes, files: done.files, complete });
+        sized.push({ key: s.key, room: roomFor(dataDir, realData, s.workspace), transcripts: tplaces, bytes: done.bytes, transcriptBytes: trBytes ?? done.bytes, files: done.files, complete });
         continue;
       }
       list = null;
@@ -592,32 +599,45 @@ export function place(dataDir: string, indexPath: string, from: string, made: st
   // (what is there that is this placing's own already, made or put aside before: replaced, not put aside again)
   const ours = new Set<string>();
   for (const at of [made, aside === null ? null : join(aside, "list.txt")]) {
-    if (at !== null && existsSync(at)) for (const line of linesOf(at)) if (line !== "") ours.add(line.split("\t")[0]!);
+    if (at !== null && existsSync(at)) {
+      for (const line of linesOf(at)) {
+        if (line === "") continue;
+        try {
+          const v = JSON.parse(line);
+          if (v !== null && typeof v === "object" && typeof v.path === "string") ours.add(v.path);
+        } catch {}
+      }
+    }
   }
   const known = new Map<string, string>();
-  if (placed !== null && existsSync(placed)) for (const line of linesOf(placed)) {
-    const tab = line.indexOf("\t");
-    if (tab > 0) known.set(line.slice(0, tab), line.slice(tab + 1));
+  if (placed !== null && existsSync(placed)) {
+    for (const line of linesOf(placed)) {
+      if (line === "") continue;
+      try {
+        const v = JSON.parse(line);
+        if (v !== null && typeof v === "object" && typeof v.path === "string" && typeof v.same === "string") known.set(v.path, v.same);
+      } catch {}
+    }
   }
   const placedFd = placed === null ? null : openSync(placed, "a");
   const same = (_path: string, f: { hash: string; size: number; mtimeMs: number }) => `${f.hash}\t${f.size}\t${Math.trunc(f.mtimeMs)}`;
   const seen = {
     before: (path: string, f: { hash: string; size: number; mtimeMs: number }) => known.get(path) === same(path, f),
     now: (path: string, f: { hash: string; size: number; mtimeMs: number }) => {
-      if (placedFd !== null && known.get(path) !== same(path, f)) writeSync(placedFd, `${path}\t${same(path, f)}\n`);
+      if (placedFd !== null && known.get(path) !== same(path, f)) writeSync(placedFd, `${JSON.stringify({ path, same: same(path, f) })}\n`);
     },
   };
   const madeFd = made === null ? null : openSync(made, "a");
   const fresh = (path: string) => {
     ours.add(path);
-    if (madeFd !== null) writeSync(madeFd, `${path}\n`);
+    if (madeFd !== null) writeSync(madeFd, `${JSON.stringify({ path })}\n`);
   };
   const away = (path: string) => {
     if (aside === null || ours.has(path)) return void rmSync(path, { recursive: true, force: true });
     mkdirSync(aside, { recursive: true });
     const name = `${createHash("sha256").update(path).digest("hex").slice(0, 32)}-${randomBytes(4).toString("hex")}`;
     renameSync(path, join(aside, name));
-    appendFileSync(join(aside, "list.txt"), `${path}\t${name}\n`);
+    appendFileSync(join(aside, "list.txt"), `${JSON.stringify({ path, name })}\n`);
     ours.add(path);
   };
   try {
@@ -679,7 +699,7 @@ function placeAll(index: CarryIndex, dataDir: string, from: string, fresh: (path
         there = lstatSync(path);
       } catch {}
       if ("link" in f) {
-        const target = isAbsolute(f.link) ? moved(f.link, index.dataDir, dataDir) : f.link;
+        const target = isAbsolute(f.link) || /^[A-Za-z]:[\\/]/.test(f.link) ? moved(f.link, index.dataDir, dataDir) : f.link;
         if (there !== null) {
           if (there.isSymbolicLink() && readlinkSync(path) === target) {
             kept++;
@@ -693,7 +713,8 @@ function placeAll(index: CarryIndex, dataDir: string, from: string, fresh: (path
         placed++;
         continue;
       }
-      if (there !== null && there.isFile() && there.size === f.size && (Math.trunc(there.mtimeMs) === Math.trunc(f.mtimeMs) || hashFile(path) === f.hash)) {
+      // (the same size and time are no proof of the same bytes: kept only once its hash is the copy's)
+      if (there !== null && there.isFile() && there.size === f.size && hashFile(path) === f.hash) {
         seen?.now(path, f);
         kept++;
         continue;
@@ -706,7 +727,7 @@ function placeAll(index: CarryIndex, dataDir: string, from: string, fresh: (path
       mkdirSync(dirname(path), { recursive: true });
       const tmp = `${path}.${randomBytes(4).toString("hex")}.carrying`;
       putFile(blob, tmp);
-      chmodSync(tmp, f.mode);
+      chmodSync(tmp, f.mode & 0o777);
       utimesSync(tmp, f.mtimeMs / 1000, f.mtimeMs / 1000);
       if (there !== null) away(path);
       renameSync(tmp, path);
@@ -725,14 +746,6 @@ function placeAll(index: CarryIndex, dataDir: string, from: string, fresh: (path
 /// bytes on APFS (measured 2026-11-14: a station's disk filled as a retirement's 55 GB were placed), so no clone is
 /// asked for.
 export function putFile(blob: string, tmp: string): void {
-  if (lstatSync(blob).nlink === 1) {
-    try {
-      linkSync(blob, tmp);
-      return;
-    } catch (e) {
-      if (!["EXDEV", "EPERM", "ENOTSUP", "EMLINK", "ENOSYS"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
-    }
-  }
   copyFileSync(blob, tmp);
 }
 

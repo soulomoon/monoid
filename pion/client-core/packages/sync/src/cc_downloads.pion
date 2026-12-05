@@ -1,0 +1,1041 @@
+// What the core does to bring a file on a station onto this device and hand it to the system, 1:1 with
+// `client/core-ts/src/views/downloads.ts` `Downloads`: a chat's file a message names, a file of a station's drive, or
+// a folder of it (zipped on the station first, `POST /drive/zip`), whatever page asked and whatever becomes of it. It
+// fetches the file a part at a time, each part kept as a reader of it keeps it (`DriveKept`: a chat's `chat`, a
+// drive's `file`), and goes on from what is kept. Each download is written down until it is saved (`download`), and
+// goes on as the account it was asked under is mounted again (`downloads_resume`). Once all of it is here the app
+// takes it (`download.take`), reads it a part at a time (`download.read`: off the device) and says it is done
+// (`download.done`).
+// Calls: `download.start`, `download.retry`, `download.take`, `download.read`, `download.done`, `download.cancel`,
+// `download.saved`; topic `downloads` (its `keeping`: what `cc_fill.pion` brings after everything else, none a download
+// fetches).
+// A download is the account's: nothing of a station of a workspace the mounted account does not hold, or may not read,
+// is fetched, shown, resumed or read (`station_is_accounts`), and each is written down with the account it was asked
+// under (`sub`), gone on with for that account alone; every request is the station's file reads' (`station_file_request`: never while its
+// workspace's permissions are confirmed again, its answer taken only while what it was asked under stands); an account
+// let go of stops every download of it (`downloads_let_go`) and a workspace left stops and forgets its own
+// (`downloads_drop_workspace`). A station not reached, or one whose permissions are being confirmed again, makes a
+// download wait (`waiting`) until its stream opens again (`downloads_station_back`).
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "views"
+
+/// The most a station from before parts sends whole.
+let DOWNLOAD_WHOLE_MAX : Int64 = 52428800L
+/// How long a part not answered while its station's link is up waits to be asked again.
+pub let DOWNLOAD_AGAIN_MS : Int = 5000
+/// How far back what came is counted (`flow.ts` `FLOW_WINDOW_MS`), how long it must have come before a speed is said
+/// (`FLOW_MIN_MS`), and how often at most a file still coming is told again for its speed alone (`FLOW_TELL_MS`).
+let FLOW_WINDOW_MS : Int64 = 4000L
+let FLOW_MIN_MS : Int64 = 1000L
+let FLOW_TELL_MS : Int64 = 1000L
+
+/// How fast a file comes off the wire (`flow.ts` `Flow`): the bytes that came over the last FLOW_WINDOW_MS, per second.
+struct Flow {
+  at : Array[Int64]
+  n : Array[Int64]
+  mut since : Int64
+}
+
+fn Flow::new() -> Flow {
+  Flow::{ at: [], n: [], since: 0L }
+}
+
+fn Flow::trim(self : Flow, now : Int64) -> Unit {
+  let mut drop = 0
+  while drop < self.at.length() && self.at[drop] <= now - FLOW_WINDOW_MS {
+    drop += 1
+  }
+  if drop == 0 {
+    return
+  }
+  let at : Array[Int64] = []
+  let n : Array[Int64] = []
+  for i in drop..<self.at.length() {
+    at.push(self.at[i])
+    n.push(self.n[i])
+  }
+  self.at.clear()
+  self.n.clear()
+  for i in 0..<at.length() {
+    self.at.push(at[i])
+    self.n.push(n[i])
+  }
+}
+
+fn Flow::came(self : Flow, now : Int64, bytes : Int64) -> Unit {
+  if bytes <= 0L {
+    return
+  }
+  self.trim(now)
+  if self.at.length() == 0 {
+    self.since = now
+  }
+  self.at.push(now)
+  self.n.push(bytes)
+}
+
+fn Flow::per_second(self : Flow, now : Int64) -> Int64 {
+  self.trim(now)
+  if self.at.length() == 0 {
+    return 0L
+  }
+  let span = if now - self.since < FLOW_WINDOW_MS { now - self.since } else { FLOW_WINDOW_MS }
+  if span < FLOW_MIN_MS {
+    return 0L
+  }
+  let mut sum = 0L
+  for i in 0..<self.n.length() {
+    sum += self.n[i]
+  }
+  ((sum.to_double() * 1000.0) / span.to_double() + 0.5).floor().to_int64()
+}
+
+/// Where a folder's zip is once its station has made it.
+struct MadeZip {
+  root : String
+  path : String
+  mut mtime : Int64
+}
+
+/// One download (`downloads.ts` `Download`): what it fetches (`kind` `chat`: its session `key`, its name there `file`;
+/// `drive`: a file of the drive as its folder lists it, `root`, `path`, `mtime`; `zip`: a folder, `made` once zipped).
+struct Download {
+  serial : Int
+  id : String
+  station : String
+  kind : String
+  key : String
+  file : String
+  root : String
+  path : String
+  mut mtime : Int64
+  mut made : Option[MadeZip]
+  mut name : String
+  mut size : Int64
+  mut loaded : Int64
+  mut state : String
+  mut error : Option[String]
+  started_at : Int64
+  opened : Option[base_codec::Json]
+  mut told : Int
+  mut told_at : Int64
+  mut rate : Int64
+  flow : Flow
+  /// Its go now: each `go` a new one, none (-1) once called off; what answers an older one is dropped.
+  mut run : Int
+  /// Its reads out now (stopped as it is called off).
+  reads : Array[RangeRead]
+}
+
+/// This device's downloads, by id, in the order they were asked (`#held`).
+struct Downloads {
+  held : Map[String, Download]
+  order : Array[String]
+  mut serial : Int
+}
+
+fn Downloads::new() -> Downloads {
+  Downloads::{ held: Map::new(), order: [], serial: 0 }
+}
+
+fn Downloads::put(self : Downloads, d : Download) -> Unit {
+  if self.held.get(d.id).is_none() {
+    self.order.push(d.id)
+  }
+  self.held.set(d.id, d)
+}
+
+fn Downloads::remove(self : Downloads, id : String) -> Unit {
+  self.held.remove(id)
+  let keep : Array[String] = []
+  for i in 0..<self.order.length() {
+    if self.order[i] != id {
+      keep.push(self.order[i])
+    }
+  }
+  self.order.clear()
+  for i in 0..<keep.length() {
+    self.order.push(keep[i])
+  }
+}
+
+fn Downloads::list(self : Downloads) -> Array[Download] {
+  let out : Array[Download] = []
+  for i in 0..<self.order.length() {
+    match self.held.get(self.order[i]) {
+      Some(d) => out.push(d)
+      None => ()
+    }
+  }
+  out
+}
+
+/// Whether `d` is the one held under its id (not one called off and asked again since).
+fn Downloads::is_held(self : Downloads, d : Download) -> Bool {
+  match self.held.get(d.id) {
+    Some(h) => h.serial == d.serial
+    None => false
+  }
+}
+
+/// The kept file a download fetches into and is read from: its id among those kept, its kind there, as it was (the
+/// mtime its folder said); None for a folder not zipped yet.
+fn download_kept(d : Download) -> Option[(String, String, Int64)] {
+  if d.kind == "chat" {
+    Some((chat_kept_id(d.station, d.key, d.file), "chat", 0L))
+  } else if d.kind == "drive" {
+    Some((kept_id(d.station, d.root, d.path), "file", d.mtime))
+  } else {
+    match d.made {
+      Some(m) => Some((kept_id(d.station, m.root, m.path), "file", m.mtime))
+      None => None
+    }
+  }
+}
+
+/// A download's own id: what it fetches for a file, the folder it zips for a folder.
+fn download_id_of(station : String, kind : String, key : String, file : String, root : String, path : String) -> String {
+  if kind == "chat" {
+    chat_kept_id(station, key, file)
+  } else if kind == "zip" {
+    "zip\n" + kept_id(station, root, path)
+  } else {
+    kept_id(station, root, path)
+  }
+}
+
+/// Not reached (the station, the mesh, a time out), as the outbox takes it: tried again once it is. Here also a
+/// station whose workspace's permissions are being confirmed again (`auth_confirm_pending`, `auth_stale`): it goes on
+/// once they are.
+fn download_unreached(f : FileFail) -> Bool {
+  let c = f.error.code
+  f.status == 0 && (c == "host" || c == "mesh" || c == "timeout" || c == "auth_confirm_pending" || c == "auth_stale")
+}
+
+fn download_row(d : Download) -> views::DownloadRow {
+  views::DownloadRow::{
+    id: d.id,
+    station: d.station,
+    kind: d.kind,
+    key: d.key,
+    file: d.file,
+    root: d.root,
+    path: d.path,
+    zipping: d.made.is_none(),
+    name: d.name,
+    size: d.size,
+    loaded: d.loaded,
+    state: d.state,
+    error: d.error,
+    started_at: d.started_at,
+    rate: d.rate,
+    opened: d.opened,
+  }
+}
+
+/// What `from` is written down as (`Noted.from`).
+fn download_from_json(d : Download) -> base_codec::Json {
+  if d.kind == "chat" {
+    base_codec::json_obj([("kind", base_codec::json_str("chat")), ("key", base_codec::json_str(d.key)), ("file", base_codec::json_str(d.file))])
+  } else if d.kind == "drive" {
+    base_codec::json_obj([
+      ("kind", base_codec::json_str("drive")),
+      ("root", base_codec::json_str(d.root)),
+      ("path", base_codec::json_str(d.path)),
+      ("mtime", base_codec::json_int64(d.mtime)),
+    ])
+  } else {
+    let made = match d.made {
+      Some(m) => base_codec::json_obj([("root", base_codec::json_str(m.root)), ("path", base_codec::json_str(m.path)), ("mtime", base_codec::json_int64(m.mtime))])
+      None => base_codec::json_null()
+    }
+    base_codec::json_obj([("kind", base_codec::json_str("zip")), ("root", base_codec::json_str(d.root)), ("path", base_codec::json_str(d.path)), ("made", made)])
+  }
+}
+
+fn ClientCore::download_shown(self : ClientCore, d : Download) -> base_codec::Json {
+  views::download_shown(download_row(d), lang=self.lang)
+}
+
+/// The `downloads` topic: this account's downloads, newest first; none of a station it may not read.
+fn ClientCore::evaluate_downloads_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let _ = topic
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return Some(protocol::CoreEvent::Value(id, views::project_downloads([], [], lang=self.lang), None))
+  }
+  let rows : Array[views::DownloadRow] = []
+  let all = self.downloads.list()
+  for i in 0..<all.length() {
+    if self.station_is_accounts(all[i].station) {
+      rows.push(download_row(all[i]))
+    }
+  }
+  Some(protocol::CoreEvent::Value(id, views::project_downloads(rows, self.fill_shown(), lang=self.lang), None))
+}
+
+/// The list told again where it is shown, by key (`#invalidate`: a keyed change of what changed).
+fn ClientCore::downloads_changed(self : ClientCore) -> Unit {
+  let out = self.refresh_topic_wire("downloads")
+  for i in 0..<out.length() {
+    let (j, b) = out[i]
+    self.emit_wire_out(j, bytes=b)
+  }
+}
+
+fn ClientCore::download_percent(self : ClientCore, d : Download) -> Int {
+  let _ = self
+  views::download_percent(d.size, d.loaded, d.state)
+}
+
+/// How far it has come: told again as it moves on a whole percent, or as its speed changes FLOW_TELL_MS after it was
+/// last told.
+fn ClientCore::download_moved(self : ClientCore, d : Download, loaded : Int64) -> Unit {
+  d.loaded = if loaded < d.size { loaded } else { d.size }
+  let now = self.rt.now()
+  let rate = d.flow.per_second(now)
+  let percent = self.download_percent(d)
+  if percent == d.told && (rate == d.rate || now - d.told_at < FLOW_TELL_MS) {
+    return
+  }
+  d.told = percent
+  d.told_at = now
+  d.rate = rate
+  self.downloads_changed()
+}
+
+/// Written down (again), while it is the one held.
+fn ClientCore::download_note(self : ClientCore, d : Download) -> Unit {
+  if !self.downloads.is_held(d) {
+    return
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(d.id)),
+    ("station", base_codec::json_str(d.station)),
+    ("from", download_from_json(d)),
+    ("name", base_codec::json_str(d.name)),
+    ("size", base_codec::json_int64(d.size)),
+    ("startedAt", base_codec::json_int64(d.started_at)),
+  ]
+  match d.opened {
+    Some(o) => fields.push(("opened", o))
+    None => ()
+  }
+  // (whose: the account it was asked under, the only one it goes on for; the TypeScript core reads past it)
+  match self.db_account_sub {
+    Some(sub) => fields.push(("sub", base_codec::json_str(sub)))
+    None => ()
+  }
+  self.drive_kept.note_download(d.id, base_codec::json_obj(fields))
+}
+
+/// Out of the list and no longer written down; what was fetched for it stays kept (never asked of its station
+/// again). The same file asked again meanwhile has a new download: its record stays.
+fn ClientCore::download_drop(self : ClientCore, d : Download) -> Unit {
+  if self.downloads.is_held(d) {
+    self.downloads.remove(d.id)
+    self.downloads_changed()
+  }
+  if self.downloads.held.get(d.id).is_none() {
+    self.drive_kept.drop_download(d.id)
+  }
+}
+
+/// Its reads out now stopped (only the last reader of a range stops its request).
+fn download_stop_reads(d : Download) -> Unit {
+  for i in 0..<d.reads.length() {
+    d.reads[i].cancel()
+  }
+  d.reads.clear()
+}
+
+/// Whether what answers go `run` of `d` still counts.
+fn ClientCore::download_current(self : ClientCore, d : Download, run : Int) -> Bool {
+  d.run == run && self.downloads.is_held(d)
+}
+
+/// The whole of it here, a part at a time (`#fetchAll`): each part read as kept, or fetched and kept. A folder is
+/// zipped on the station first; a chat's file from a station from before parts comes whole (as long as it is not too
+/// big for that).
+fn ClientCore::download_fetch_all(self : ClientCore, d : Download, run : Int, k : (Result[Unit, FileFail]) -> Unit) -> Unit {
+  if !self.download_current(d, run) {
+    return
+  }
+  let st = d.station
+  // (a zip the station made in this go: one not found then is not made again)
+  let zipped = d.kind == "zip" && d.made.is_none()
+  if zipped {
+    let body = base_codec::json_stringify(base_codec::json_obj([("root", base_codec::json_str(d.root)), ("path", base_codec::json_str(d.path))])).to_bytes()
+    let stop = self.station_file_request(st, "POST", "/drive/zip", body, "drive.zip", fn(r : Result[HttpReply, FileFail]) -> Unit {
+      if !self.download_current(d, run) {
+        return
+      }
+      match r {
+        Err(f) => k(Err(f))
+        Ok(reply) => {
+          if reply.status < 200 || reply.status >= 300 {
+            k(Err(file_fail(station_http_error(self.lang, reply.status, reply.body), reply.status)))
+            return
+          }
+          let z = match base_codec::json_parse(bytes_to_str(reply.body)) {
+            base_codec::JsonParseResult::Ok(j) => j
+            base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+          }
+          match (base_codec::json_get(z, "root"), base_codec::json_get(z, "path"), base_codec::json_get(z, "size")) {
+            (Some(base_codec::Json::Str(zr)), Some(base_codec::Json::Str(zp)), Some(base_codec::Json::Num(zs, _))) => {
+              d.made = Some(MadeZip::{ root: zr, path: zp, mtime: 0L })
+              match base_codec::json_get(z, "name") {
+                Some(base_codec::Json::Str(n)) => if n.length() > 0 { d.name = n }
+                _ => ()
+              }
+              d.size = zs.to_int64()
+              d.told = -1
+              self.download_moved(d, 0L)
+              self.download_note(d)
+              self.download_fetch_file(d, run, zipped, k)
+            }
+            _ => k(Err(file_fail(self.file_unreadable(), 0)))
+          }
+        }
+      }
+    })
+    // (stopped as it is called off, as its reads are)
+    d.reads.push(RangeRead::{ done: false, leave: stop })
+    return
+  }
+  // A file of the drive whose size nobody said: as the station has it.
+  if d.kind == "drive" && d.size == 0L {
+    let read = self.drive_read_k(st, d.root, d.path, 0L, 1L, None, fn(r : Result[PartGot, FileFail]) -> Unit {
+      if !self.download_current(d, run) {
+        return
+      }
+      match r {
+        Err(f) => k(Err(f))
+        Ok(first) => {
+          d.size = first.head.total
+          d.mtime = first.head.mtime.unwrap_or(0L)
+          self.download_note(d)
+          self.download_fetch_file(d, run, zipped, k)
+        }
+      }
+    })
+    d.reads.push(read)
+    return
+  }
+  self.download_fetch_file(d, run, zipped, k)
+}
+
+/// The file it fetches into known (`#fetchAll` from `const file = kept(...)` on).
+fn ClientCore::download_fetch_file(self : ClientCore, d : Download, run : Int, zipped : Bool, k : (Result[Unit, FileFail]) -> Unit) -> Unit {
+  let (fid, _, fmtime) = match download_kept(d) {
+    Some(f) => f
+    None => {
+      k(Err(file_fail(self.file_unreadable(), 0)))
+      return
+    }
+  }
+  // Old messages can omit a file's size (0): ask what is kept of it, else its first part, before taking it as ready.
+  if d.kind == "chat" && d.size == 0L {
+    d.size = self.drive_kept.size_of(fid).unwrap_or(0L)
+  }
+  self.drive_kept.saved_here_k(fid, fmtime, d.size, fn(saved : Bool) -> Unit {
+    if !self.download_current(d, run) {
+      return
+    }
+    if saved {
+      k(Ok(()))
+      return
+    }
+    if d.kind == "chat" {
+      let sent = sent_kept_id(d.station, d.file)
+      if d.size == 0L {
+        d.size = self.drive_kept.size_of(sent).unwrap_or(0L)
+      }
+      if self.drive_kept.whole(sent, d.size) {
+        k(Ok(()))
+        return
+      }
+    }
+    if d.kind == "chat" && d.size == 0L {
+      let read = self.download_received_part(
+        fn(heard : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+          self.file_part_k(d.station, d.key, d.file, 0L, DOWNLOAD_PART, kk, heard=heard, sink=Some(take), said=Some(said))
+        },
+        fn(_ : Int64) -> Unit { () },
+        // (cut short: what came kept, its size as the station says it)
+        fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
+          if head.total < came.length().to_int64() || !self.download_current(d, run) {
+            done()
+            return
+          }
+          d.size = head.total
+          self.drive_kept.keep_k(fid, "chat", 0L, d.size, head.type_, 0L, came, fn() -> Unit {
+            if self.download_current(d, run) {
+              self.download_note(d)
+            }
+            done()
+          })
+        },
+        fn(r : Result[(PartHead, Bytes), FileFail]) -> Unit {
+          if !self.download_current(d, run) {
+            return
+          }
+          match r {
+            Err(f) => k(Err(f))
+            Ok((first_head, first_bytes)) => {
+              let first = PartGot::{ head: first_head, bytes: first_bytes }
+              d.size = first.head.total
+              if first.bytes.length() == 0 && d.size > 0L {
+                k(Err(file_fail(self.file_unreadable(), 0)))
+                return
+              }
+              let next = fn() -> Unit {
+                if !self.download_current(d, run) {
+                  return
+                }
+                self.download_note(d)
+                self.download_moved(d, first.bytes.length().to_int64())
+                self.download_parts(d, run, zipped, fid, fmtime, k)
+              }
+              if first.bytes.length() > 0 {
+                self.drive_kept.keep_k(fid, "chat", 0L, d.size, first.head.type_, 0L, first.bytes, next)
+              } else {
+                next()
+              }
+            }
+          }
+        },
+      )
+      d.reads.push(read)
+      return
+    }
+    self.download_parts(d, run, zipped, fid, fmtime, k)
+  })
+}
+
+/// What is not kept of it asked of its station, a part at a time, each kept as it comes; done once nothing is missing.
+fn ClientCore::download_parts(
+  self : ClientCore,
+  d : Download,
+  run : Int,
+  zipped : Bool,
+  fid : String,
+  fmtime : Int64,
+  k : (Result[Unit, FileFail]) -> Unit,
+) -> Unit {
+  if !self.download_current(d, run) {
+    return
+  }
+  let expected = d.size
+  let mut first_missing : Option[(Int64, Int64)] = None
+  let mut kept_done = 0L
+  let mut scan = 0L
+  while scan < expected {
+    // what is kept from here on, however it came: taken as it is, never asked again
+    let until = self.drive_kept.kept_until(fid, fmtime, expected, scan, expected)
+    if until > scan {
+      kept_done += until - scan
+      scan = until
+      continue
+    }
+    let next = self.drive_kept.next_kept(fid, fmtime, expected, scan, expected)
+    if first_missing.is_none() {
+      let length = if next - scan < DOWNLOAD_PART { next - scan } else { DOWNLOAD_PART }
+      first_missing = Some((scan, length))
+    }
+    scan = next
+  }
+  self.download_moved(d, kept_done)
+  let (at, length) = match first_missing {
+    Some(m) => m
+    None => {
+      k(Ok(()))
+      return
+    }
+  }
+  // (how much of the part came so far, told as it comes: `#came`, `inflight`)
+  let heard_n : Array[Int64] = [0L]
+  let heard = fn(n : Int64) -> Unit {
+    if !self.download_current(d, run) {
+      return
+    }
+    d.flow.came(self.rt.now(), n - heard_n[0])
+    heard_n[0] = n
+    self.download_moved(d, kept_done + n)
+  }
+  let came_part = fn(type_ : String, kind : String, mtime : Int64, size : Int64, bytes : Bytes) -> Unit {
+    self.drive_kept.keep_k(fid, kind, mtime, size, type_, at, bytes, fn() -> Unit {
+      if !self.download_current(d, run) {
+        return
+      }
+      d.flow.came(self.rt.now(), bytes.length().to_int64() - heard_n[0])
+      self.download_moved(d, kept_done + bytes.length().to_int64())
+      self.download_parts(d, run, zipped, fid, fmtime, k)
+    })
+  }
+  if d.kind == "chat" {
+    let read = self.download_received_part(
+      fn(h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+        self.file_part_k(d.station, d.key, d.file, at, length, kk, heard=h, sink=Some(take), said=Some(said))
+      },
+      heard,
+      // (cut short: what came kept where it is of the file as the message said it)
+      fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
+        if head.total == expected && at + came.length().to_int64() <= expected && self.station_is_accounts(d.station) {
+          self.drive_kept.keep_k(fid, "chat", 0L, expected, head.type_, at, came, done)
+        } else {
+          done()
+        }
+      },
+      fn(rr : Result[(PartHead, Bytes), FileFail]) -> Unit {
+        let r : Result[PartGot, FileFail] = match rr { Ok((h, b)) => Ok(PartGot::{ head: h, bytes: b }); Err(f) => Err(f) }
+        if !self.download_current(d, run) {
+          return
+        }
+        d.reads.clear()
+        match r {
+          Err(f) =>
+          if at == 0L && f.error.code == "unsupported" && expected <= DOWNLOAD_WHOLE_MAX {
+            self.download_whole(d, run, fid, k)
+          } else {
+            k(Err(f))
+          }
+          Ok(ans) => {
+            // (the station says how big it is: what the message said may be short of it)
+            if ans.head.total != d.size {
+              d.size = ans.head.total
+            }
+            if ans.bytes.length() == 0 {
+              if at < d.size {
+                k(Err(file_fail(self.file_unreadable(), 0)))
+              } else {
+                self.download_parts(d, run, zipped, fid, fmtime, k)
+              }
+              return
+            }
+            came_part(ans.head.type_, "chat", 0L, d.size, ans.bytes)
+          }
+        }
+      },
+    )
+    d.reads.push(read)
+    return
+  }
+  let (wroot, wpath) = match d.made {
+    Some(m) => if d.kind == "zip" { (m.root, m.path) } else { (d.root, d.path) }
+    None => (d.root, d.path)
+  }
+  let read = self.download_received_part(
+    fn(h : Option[(Int64) -> Unit], take : (Bytes) -> Unit, said : (PartHead) -> Unit, kk : (Result[PartGot, FileFail]) -> Unit) -> RangeRead {
+      self.drive_read_k(d.station, wroot, wpath, at, length, Some((fmtime, expected)), kk, heard=h, sink=Some(take), said=Some(said))
+    },
+    heard,
+    // (cut short: what came kept where it is the file as its folder said it)
+    fn(head : PartHead, came : Bytes, done : () -> Unit) -> Unit {
+      let same = match head.mtime { Some(m) => m == fmtime; None => true }
+      if head.total == expected && same && at + came.length().to_int64() <= expected && self.station_is_accounts(d.station) {
+        self.drive_kept.keep_k(fid, "file", fmtime, expected, head.type_, at, came, done)
+      } else {
+        done()
+      }
+    },
+    fn(rr : Result[(PartHead, Bytes), FileFail]) -> Unit {
+      let r : Result[PartGot, FileFail] = match rr { Ok((h, b)) => Ok(PartGot::{ head: h, bytes: b }); Err(f) => Err(f) }
+      if !self.download_current(d, run) {
+        return
+      }
+      d.reads.clear()
+      match r {
+        Err(f) =>
+        // the station lets a zip go after an hour: one gone by the time this goes on is made again
+        if d.kind == "zip" && !zipped && f.status == 404 {
+          self.drive_kept.forget_k(fid, fn() -> Unit {
+            if !self.download_current(d, run) {
+              return
+            }
+            d.made = None
+            self.download_note(d)
+            self.download_fetch_all(d, run, k)
+          })
+        } else {
+          k(Err(f))
+        }
+        Ok(ans) => {
+          // changed on the station since its folder was read (or the zip's first part): what it is now, from its start
+          let changed = match ans.head.mtime {
+            Some(m) => m != fmtime
+            None => false
+          }
+          if changed || ans.head.total != expected {
+            let restart = fn() -> Unit {
+              if !self.download_current(d, run) {
+                return
+              }
+              let now_mtime = ans.head.mtime.unwrap_or(0L)
+              match d.made {
+                Some(m) => if d.kind == "zip" { m.mtime = now_mtime } else { d.mtime = now_mtime }
+                None => d.mtime = now_mtime
+              }
+              d.size = ans.head.total
+              self.download_note(d)
+              self.download_fetch_all(d, run, k)
+            }
+            if fmtime != 0L || kept_done > 0L {
+              self.drive_kept.forget_k(fid, restart)
+            } else {
+              restart()
+            }
+            return
+          }
+          if ans.bytes.length() == 0 {
+            if at < expected {
+              k(Err(file_fail(self.file_unreadable(), 0)))
+            } else {
+              self.download_parts(d, run, zipped, fid, fmtime, k)
+            }
+            return
+          }
+          came_part(ans.head.type_, "file", fmtime, expected, ans.bytes)
+        }
+      }
+    },
+  )
+  d.reads.push(read)
+}
+
+/// A part received as it comes (`downloads.ts` `receivedPart`): its pieces gathered (`heard` told how many came) and
+/// its answer with them. Cut short (it failed, or it was let go of), what came is kept first (`keep_cut`, where the
+/// station said what the file is, and only while the account holds its station's workspace) and is not asked again.
+fn ClientCore::download_received_part(
+  self : ClientCore,
+  read : (Option[(Int64) -> Unit], (Bytes) -> Unit, (PartHead) -> Unit, (Result[PartGot, FileFail]) -> Unit) -> RangeRead,
+  heard : (Int64) -> Unit,
+  keep_cut : (PartHead, Bytes, () -> Unit) -> Unit,
+  k : (Result[(PartHead, Bytes), FileFail]) -> Unit,
+) -> RangeRead {
+  let _ = self
+  let pieces : Array[Bytes] = []
+  let head : Array[PartHead] = []
+  let cut_once : Array[Bool] = [false]
+  let cut = fn(then : () -> Unit) -> Unit {
+    if cut_once[0] || head.length() == 0 || pieces.length() == 0 {
+      then()
+      return
+    }
+    cut_once[0] = true
+    keep_cut(head[0], join_pieces(pieces), then)
+  }
+  let handle = RangeRead::{ done: false, leave: fn() -> Unit { () } }
+  let inner = read(Some(heard), fn(piece : Bytes) -> Unit { pieces.push(piece) }, fn(h : PartHead) -> Unit {
+    if head.length() == 0 {
+      head.push(h)
+    }
+  }, fn(r : Result[PartGot, FileFail]) -> Unit {
+    // (answered: whole or not, it is over, and nothing of it is kept again as it is let go of)
+    handle.done = true
+    match r {
+      Ok(got) => {
+        cut_once[0] = true
+        let whole = join_pieces(pieces)
+        pieces.clear()
+        k(Ok((got.head, whole)))
+      }
+      Err(f) => cut(fn() -> Unit { k(Err(f)) })
+    }
+  })
+  if inner.done {
+    handle.done = true
+  }
+  handle.leave = fn() -> Unit {
+    inner.cancel()
+    cut(fn() -> Unit { () })
+  }
+  handle
+}
+
+/// A chat's file from a station from before parts: whole (`wholeFile`), kept whole.
+fn ClientCore::download_whole(self : ClientCore, d : Download, run : Int, fid : String, k : (Result[Unit, FileFail]) -> Unit) -> Unit {
+  self.whole_file_k(d.station, d.key, d.file, fn(r : Result[(String, Bytes), FileFail]) -> Unit {
+    if !self.download_current(d, run) {
+      return
+    }
+    match r {
+      Err(f) => k(Err(f))
+      Ok((type_, whole)) => {
+        d.size = whole.length().to_int64()
+        self.drive_kept.keep_k(fid, "chat", 0L, d.size, type_, 0L, whole, fn() -> Unit {
+          if !self.download_current(d, run) {
+            return
+          }
+          self.download_moved(d, d.size)
+          k(Ok(()))
+        })
+      }
+    }
+  })
+}
+
+/// All of it here (`#fetching`), a part not answered while its station's link is up asked again after
+/// DOWNLOAD_AGAIN_MS, not left waiting for a station that never went: only its link found down (or its workspace's
+/// permissions being confirmed again) makes it wait, and `downloads_station_back` is told as it comes up.
+fn ClientCore::download_fetching(self : ClientCore, d : Download, run : Int, k : (Result[Unit, FileFail]) -> Unit) -> Unit {
+  self.download_fetch_all(d, run, fn(r : Result[Unit, FileFail]) -> Unit {
+    match r {
+      Err(f) => {
+        let c = f.error.code
+        let online = self.station_transport_of(d.station).is_some()
+        if f.status == 0 && (c == "host" || c == "mesh" || c == "timeout") && online {
+          // timer: a failure's retry, AGAIN_MS after a part its station's link did not answer
+          self.rt.after(DOWNLOAD_AGAIN_MS, fn() -> Unit {
+            if self.download_current(d, run) {
+              self.download_fetching(d, run, k)
+            }
+          })
+          return
+        }
+        k(r)
+      }
+      Ok(_) => k(r)
+    }
+  })
+}
+
+/// Fetching it, in the core's own scope (`#go`): on by itself until it is all here, has failed, its station is not
+/// reached, or it is called off.
+fn ClientCore::download_go(self : ClientCore, d : Download) -> Unit {
+  download_stop_reads(d)
+  d.state = "going"
+  d.error = None
+  d.told = -1
+  d.rate = 0L
+  d.run += 1
+  let run = d.run
+  self.download_moved(d, 0L)
+  let _ = self.rt.fork_quiet_named("download", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    fk(effect::Exit::Succeeded(()))
+    self.download_fetching(d, run, fn(r : Result[Unit, FileFail]) -> Unit {
+      if !self.download_current(d, run) {
+        return
+      }
+      d.reads.clear()
+      match r {
+        Ok(_) => {
+          d.state = "ready"
+          d.loaded = d.size
+        }
+        Err(f) =>
+        if download_unreached(f) {
+          d.state = "waiting"
+        } else {
+          d.state = "failed"
+          d.error = Some(f.error.message)
+        }
+      }
+      self.downloads_changed()
+    })
+  })
+}
+
+/// Whether one fetches the kept file `id` (fill.ts leaves it to it).
+pub fn ClientCore::downloads_has(self : ClientCore, id : String) -> Bool {
+  self.downloads.held.get(id).is_some()
+}
+
+/// What was asked and not yet saved goes on (`resume`): each written down as it was asked, those of a station the
+/// mounted account may read now (another account's left written down for it). One asked again before this was read
+/// is that one.
+pub fn ClientCore::downloads_resume(self : ClientCore) -> Unit {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return
+  }
+  let rows = self.drive_kept.downloads()
+  for i in 0..<rows.length() {
+    let n = rows[i]
+    let (id, station, name, size) = match (base_codec::json_get(n, "id"), base_codec::json_get(n, "station"), base_codec::json_get(n, "name"), base_codec::json_get(n, "size")) {
+      (Some(base_codec::Json::Str(a)), Some(base_codec::Json::Str(b)), Some(base_codec::Json::Str(c)), Some(base_codec::Json::Num(s, _))) => (a, b, c, s.to_int64())
+      _ => continue
+    }
+    if self.downloads.held.get(id).is_some() || !self.station_is_accounts(station) {
+      continue
+    }
+    // (another account's, asked on this device: left written down for it)
+    match (base_codec::json_get(n, "sub"), self.db_account_sub) {
+      (Some(base_codec::Json::Str(by)), Some(sub)) => if by != sub { continue }
+      (Some(_), None) => continue
+      _ => ()
+    }
+    // (one only to be kept, written down before fill.ts brought those: brought by it, from what is kept)
+    match base_codec::json_get(n, "keep") {
+      Some(base_codec::Json::Bool(true)) => {
+        // (a chat's, by its `from` or, written down before drives were downloaded, its session and name)
+        let chat = match base_codec::json_get(n, "from") {
+          Some(f) =>
+          match (base_codec::json_get(f, "kind"), base_codec::json_get(f, "key"), base_codec::json_get(f, "file")) {
+            (Some(base_codec::Json::Str("chat")), Some(base_codec::Json::Str(k)), Some(base_codec::Json::Str(file))) => Some((k, file))
+            _ => None
+          }
+          None =>
+          match base_codec::json_get(n, "key") {
+            Some(base_codec::Json::Str(k)) => Some((k, name))
+            _ => None
+          }
+        }
+        match chat {
+          Some((k, file)) => {
+            let opened = match base_codec::json_get(n, "opened") {
+              Some(o) => views::conform_kept_from(o)
+              None => None
+            }
+            self.fill_want(station, k, file, size, opened)
+            self.drive_kept.drop_download(id)
+            continue
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    let s = fn(j : base_codec::Json, k : String) -> String {
+      match base_codec::json_get(j, k) {
+        Some(base_codec::Json::Str(v)) => v
+        _ => ""
+      }
+    }
+    let num = fn(j : base_codec::Json, k : String) -> Int64 {
+      match base_codec::json_get(j, k) {
+        Some(base_codec::Json::Num(v, _)) => v.to_int64()
+        _ => 0L
+      }
+    }
+    // (a chat's written down before drives were downloaded: its session and name)
+    let (kind, key, file, root, path, mtime, made) = match base_codec::json_get(n, "from") {
+      Some(f) => {
+        let kd = s(f, "kind")
+        if kd == "chat" {
+          ("chat", s(f, "key"), s(f, "file"), "", "", 0L, None)
+        } else if kd == "drive" {
+          ("drive", "", "", s(f, "root"), s(f, "path"), num(f, "mtime"), None)
+        } else if kd == "zip" {
+          let m = match base_codec::json_get(f, "made") {
+            Some(base_codec::Json::Obj(_)) => {
+              let mo = base_codec::json_get(f, "made").unwrap_or(base_codec::json_null())
+              Some(MadeZip::{ root: s(mo, "root"), path: s(mo, "path"), mtime: num(mo, "mtime") })
+            }
+            _ => None
+          }
+          ("zip", "", "", s(f, "root"), s(f, "path"), 0L, m)
+        } else {
+          continue
+        }
+      }
+      None =>
+      match base_codec::json_get(n, "key") {
+        Some(base_codec::Json::Str(k)) => ("chat", k, name, "", "", 0L, None)
+        _ => continue
+      }
+    }
+    self.downloads.serial += 1
+    let d = Download::{
+      serial: self.downloads.serial,
+      id: id,
+      station: station,
+      kind: kind,
+      key: key,
+      file: file,
+      root: root,
+      path: path,
+      mtime: mtime,
+      made: made,
+      name: name,
+      size: size,
+      loaded: 0L,
+      state: "going",
+      error: None,
+      started_at: num(n, "startedAt"),
+      opened: base_codec::json_get(n, "opened"),
+      told: -1,
+      told_at: 0L,
+      rate: 0L,
+      flow: Flow::new(),
+      run: 0,
+      reads: [],
+    }
+    self.downloads.put(d)
+    self.download_go(d)
+  }
+  // (what was opened and let go goes on coming after everything else, for this account)
+  self.fill_start()
+}
+
+/// Its station reached again (its stream opened, its workspace's permissions confirmed): those waiting for it go on.
+pub fn ClientCore::downloads_station_back(self : ClientCore, st : String) -> Unit {
+  let all = self.downloads.list()
+  for i in 0..<all.length() {
+    if all[i].station == st && all[i].state == "waiting" && self.station_is_accounts(st) && self.station_read_open(st) {
+      self.download_go(all[i])
+    }
+  }
+}
+
+/// Every download of the account let go of (it is no longer mounted): each stopped, none shown, all still written
+/// down for it to go on as it is mounted again.
+pub fn ClientCore::downloads_let_go(self : ClientCore) -> Unit {
+  let all = self.downloads.list()
+  for i in 0..<all.length() {
+    all[i].run = -1
+    download_stop_reads(all[i])
+  }
+  self.downloads.held.clear()
+  self.downloads.order.clear()
+}
+
+/// The downloads of a workspace left (`stations`): stopped and out of the list at once (nothing of it held in
+/// memory), then, in a task of its own after what dropped it, no longer written down and what was kept of its
+/// stations' files let go.
+fn ClientCore::downloads_drop_workspace(self : ClientCore, stations : Array[String]) -> Unit {
+  let all = self.downloads.list()
+  let mut dropped = false
+  for i in 0..<all.length() {
+    let d = all[i]
+    if stations.contains(d.station) {
+      d.run = -1
+      download_stop_reads(d)
+      self.downloads.remove(d.id)
+      dropped = true
+    }
+  }
+  if stations.length() > 0 {
+    let kept = self.drive_kept
+    let sub = self.db_account_sub
+    let _ = self.rt.fork_quiet_named("downloads:drop", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let rows = kept.downloads()
+      for i in 0..<rows.length() {
+        // (this account's, or one whose account was not written down; another account's on this device stays its)
+        let mine = match (base_codec::json_get(rows[i], "sub"), sub) {
+          (Some(base_codec::Json::Str(by)), Some(s)) => by == s
+          (Some(_), None) => false
+          _ => true
+        }
+        match (base_codec::json_get(rows[i], "id"), base_codec::json_get(rows[i], "station")) {
+          (Some(base_codec::Json::Str(id)), Some(base_codec::Json::Str(st))) => if mine && stations.contains(st) { kept.drop_download(id) }
+          _ => ()
+        }
+      }
+      forget_stations_k(kept, stations, 0, fn() -> Unit { fk(effect::Exit::Succeeded(())) })
+    })
+  }
+  if dropped {
+    self.downloads_changed()
+  }
+}
+
+fn forget_stations_k(kept : DriveKept, stations : Array[String], i : Int, k : () -> Unit) -> Unit {
+  if i >= stations.length() {
+    k()
+    return
+  }
+  kept.forget_station_k(stations[i], fn() -> Unit { forget_stations_k(kept, stations, i + 1, k) })
+}
